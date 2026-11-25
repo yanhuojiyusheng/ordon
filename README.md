@@ -67,7 +67,10 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 pnpm install
 pnpm typecheck
 pnpm dev           # pi -e .
+pnpm e2e           # 在伪终端里真跑一遍 `/steward start 修复 README 里的错字`，逐项断言闭环
 ```
+
+`pnpm e2e` 会新建临时目录、写一个带错字的 README、用真 TUI 跑一遍，然后检查：进了 boss 全屏、招了人、成员跑过工具、报告 status: done、`[reply from …]` 回到对话、README 真的改对了。任一不满足退出码为 1。
 
 ## Roadmap
 

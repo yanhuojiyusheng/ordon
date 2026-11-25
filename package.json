@@ -21,6 +21,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "e2e": "python3 scripts/e2e-tui.py",
     "dev": "pi -e ."
   },
   "peerDependencies": {
