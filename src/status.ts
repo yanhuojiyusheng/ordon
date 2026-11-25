@@ -1,0 +1,202 @@
+import { getStatus, setStatus, loadTeam } from "./team.js";
+import type { StewardPaths } from "./paths.js";
+import type { MemberState, MemberStatus, StewardConfig } from "./types.js";
+
+/**
+ * 双时钟状态跟踪。
+ *
+ * 两个独立的时钟，缺一不可：
+ * - **token 时钟**：多久没看到任何 token / 事件；
+ * - **工具时钟**：当前有几个工具正在执行。
+ *
+ * 只有「工具时钟为 0」且「token 时钟超时」才算卡死。工具在跑的时候再久也不算——
+ * 那可能只是一条很慢的 `pnpm test`。这一条就是整个判定的核心，别把两个时钟合并。
+ */
+export class StatusTracker {
+	private states = new Map<string, MemberStatus>();
+	private activeTools = new Map<string, number>();
+	private stuckWarned = new Set<string>();
+	private timer: NodeJS.Timeout | undefined;
+
+	constructor(
+		private readonly paths: StewardPaths,
+		private readonly config: StewardConfig,
+		private readonly onChange: () => void,
+		private readonly onStuck: (status: MemberStatus) => void,
+	) {}
+
+	start(): void {
+		if (this.timer) return;
+		this.timer = setInterval(() => this.tick(), 5000);
+		this.timer.unref?.();
+	}
+
+	stop(): void {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
+	}
+
+	get(name: string): MemberStatus | undefined {
+		return this.states.get(name) ?? getStatus(this.paths, name);
+	}
+
+	all(): MemberStatus[] {
+		return [...this.states.values()];
+	}
+
+	/** 从花名册里补齐还没有内存状态的成员（进程刚起时用）。 */
+	hydrate(): void {
+		for (const name of Object.keys(loadTeam(this.paths).members)) {
+			if (this.states.has(name)) continue;
+			const existing = getStatus(this.paths, name);
+			this.states.set(
+				name,
+				existing ?? { name, state: "idle", lastEventAt: Date.now() },
+			);
+		}
+	}
+
+	private flush(status: MemberStatus, persist = true): void {
+		this.states.set(status.name, status);
+		if (persist) setStatus(this.paths, status);
+		this.onChange();
+	}
+
+	/** 一轮开始。 */
+	begin(name: string, taskId?: string): MemberStatus {
+		const now = Date.now();
+		const status: MemberStatus = {
+			name,
+			state: "running",
+			lastEventAt: now,
+			runStartedAt: now,
+			...(taskId ? { taskId } : {}),
+		};
+		this.activeTools.set(name, 0);
+		this.stuckWarned.delete(name);
+		this.flush(status);
+		return status;
+	}
+
+	/** 减少成员（fire 时清掉内存痕迹）。 */
+	drop(name: string): void {
+		this.states.delete(name);
+		this.activeTools.delete(name);
+		this.stuckWarned.delete(name);
+		this.onChange();
+	}
+
+	/** 消费一条 rack 事件。 */
+	observe(name: string, event: { kind: string; [k: string]: unknown }): void {
+		const now = Date.now();
+		const status = this.states.get(name) ?? { name, state: "running" as MemberState, lastEventAt: now };
+
+		switch (event.kind) {
+			case "tool_start": {
+				const running = (this.activeTools.get(name) ?? 0) + 1;
+				this.activeTools.set(name, running);
+				status.currentTool = String(event.tool ?? "?");
+				status.lastEventAt = now;
+				// 工具一动，之前的静默就作废了。
+				if (status.state === "stuck") status.state = "running";
+				this.stuckWarned.delete(name);
+				break;
+			}
+			case "tool_end": {
+				const running = Math.max(0, (this.activeTools.get(name) ?? 1) - 1);
+				this.activeTools.set(name, running);
+				if (running === 0) delete status.currentTool;
+				status.lastEventAt = now;
+				break;
+			}
+			case "text_delta": {
+				status.lastEventAt = now;
+				const text = String(event.text ?? "");
+				status.lastText = `${status.lastText ?? ""}${text}`.slice(-2000);
+				if (status.state === "stuck") status.state = "running";
+				this.stuckWarned.delete(name);
+				break;
+			}
+			case "agent_end":
+			case "settled": {
+				if (event.kind === "settled") {
+					status.state = "idle";
+					status.lastEventAt = now;
+					delete status.runStartedAt;
+					delete status.currentTool;
+					this.activeTools.set(name, 0);
+				}
+				break;
+			}
+			default:
+				status.lastEventAt = now;
+		}
+
+		this.states.set(name, status);
+		setStatus(this.paths, status);
+		this.onChange();
+	}
+
+	/** 一轮结束：clean 收工 / error 或 abort 也按 idle 处理，卡死由 tick 判。 */
+	finish(name: string, note?: string): void {
+		const status = this.states.get(name);
+		if (!status) return;
+		status.state = "idle";
+		status.lastEventAt = Date.now();
+		delete status.runStartedAt;
+		delete status.currentTool;
+		if (note) status.note = note;
+		this.activeTools.set(name, 0);
+		this.flush(status);
+	}
+
+	/** 标记死亡（rack 崩了、进程没了）。 */
+	markDead(name: string, note: string): void {
+		const status = this.states.get(name) ?? { name, state: "dead" as MemberState, lastEventAt: Date.now() };
+		status.state = "dead";
+		status.note = note;
+		status.lastEventAt = Date.now();
+		this.activeTools.set(name, 0);
+		this.flush(status);
+	}
+
+	/** 恢复（重拉成功）。 */
+	markAlive(name: string): void {
+		const status = this.states.get(name);
+		if (!status) return;
+		if (status.state === "dead") status.state = "idle";
+		delete status.note;
+		status.lastEventAt = Date.now();
+		this.flush(status);
+	}
+
+	/**
+	 * 判定卡死。每 5s 一次；同一轮里只告警一次。
+	 * 返回本次新判定为 stuck 的成员，便于调用方立刻推给 boss。
+	 */
+	tick(now = Date.now()): MemberStatus[] {
+		const freshlyStuck: MemberStatus[] = [];
+		for (const status of this.states.values()) {
+			if (status.state !== "running") continue;
+			if ((this.activeTools.get(status.name) ?? 0) > 0) continue; // 工具在跑，不判
+			if (now - status.lastEventAt <= this.config.stallTimeoutMs) continue;
+			if (this.stuckWarned.has(status.name)) continue;
+
+			const silentSeconds = Math.round((now - status.lastEventAt) / 1000);
+			status.state = "stuck";
+			status.note = `no tokens or tools for ${silentSeconds}s`;
+			this.stuckWarned.add(status.name);
+			setStatus(this.paths, status);
+			this.states.set(status.name, status);
+			freshlyStuck.push(status);
+			this.onStuck(status);
+		}
+		if (freshlyStuck.length > 0) this.onChange();
+		return freshlyStuck;
+	}
+
+	/** 当前活跃工具数（测试用）。 */
+	activeToolCount(name: string): number {
+		return this.activeTools.get(name) ?? 0;
+	}
+}
