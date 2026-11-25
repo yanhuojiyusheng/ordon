@@ -49,7 +49,12 @@ export default function (pi: ExtensionAPI) {
 				},
 				deliverToBoss: (text) => {
 					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
-					pi.sendUserMessage(text, { deliverAs: "followUp" });
+					// sendUserMessage 是同步投递；会话已换掉时它自己会抛，这里兜住异常即可。
+					try {
+						pi.sendUserMessage(text, { deliverAs: "followUp" });
+					} catch {
+						// 没有收件人（会话已关闭/切换）：丢掉这条回复，别让后台任务崩掉进程。
+					}
 				},
 				onChange: () => ui?.refresh(),
 				onStuck: (status) => {
