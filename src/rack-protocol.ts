@@ -40,7 +40,7 @@ export type RackFrame =
 	| { type: "fatal"; error: string };
 
 /** 员工允许使用的工具；hire/fire/talk 不在其中，所以员工无法自己扩张团队。 */
-export const WORKER_TOOLS = ["read", "write", "edit", "grep", "glob", "bash", "ls"] as const;
+export const WORKER_TOOLS = ["read", "write", "edit", "grep", "find", "bash", "ls"] as const;
 
 /** 全屏面板里一个成员的一行摘要。 */
 export interface MemberLine {

@@ -24,7 +24,7 @@ import { dirname } from "node:path";
 import { mkdirSync } from "node:fs";
 
 /** 员工允许的工具集。hire/fire/talk 不在其中，所以员工没有雇人的能力。 */
-const WORKER_TOOLS = ["read", "write", "edit", "grep", "glob", "bash", "ls"];
+const WORKER_TOOLS = ["read", "write", "edit", "grep", "find", "bash", "ls"];
 
 interface SessionEntry {
 	name: string;

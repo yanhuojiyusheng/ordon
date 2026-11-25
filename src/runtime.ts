@@ -88,6 +88,11 @@ export class StewardRuntime {
 		return Object.keys(this.team.members);
 	}
 
+	/** 是否有成员正在干活（面板据此决定 esc 能不能退出）。 */
+	busy(): boolean {
+		return this.tracker.all().some((status) => status.state === "running" || status.state === "waiting");
+	}
+
 	/** 雇佣。超过阈值走审批，超时降级，超硬上限直接拒。 */
 	async hire(input: { name: string; role?: Role; department?: string }): Promise<{ ok: boolean; message: string }> {
 		const name = assertSafeName(input.name, "member name");

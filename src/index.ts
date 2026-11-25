@@ -1,35 +1,237 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { agentFile, stewardPaths } from "./paths.js";
+import { StewardRuntime } from "./runtime.js";
+import { StewardUI } from "./ui.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
+
+/** 默认的 boss 人设；`/steward init` 写到 `.steward/agents/boss.md` 后可以随便改。 */
+const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss。
+
+你手下有一支由进程内 session 组成的团队，通过三个工具管理：
+
+- hire({ name, role?, department? })：招人。新成员默认是 worker，工具集只有 read/write/edit/grep/find/bash/ls。
+- fire({ name })：开人。会话文件保留，同名再招可以接着聊。
+- talk({ target, text, needReply? })：派活或传话。它立刻返回 taskId，不会阻塞你。
+
+工作方式：
+
+1. 拿到任务先判断要不要招人。人少、活小就自己干或者用现有人手。
+2. 派活时把要求写清楚：目标、验收标准、别碰哪些文件。
+3. talk 返回后不要空等，继续做你手上的事；成员交回结果时会以 \`[reply from <name>]\` 的形式出现在对话里。
+4. 结果写进交接笔记：把「干了什么 / 现在什么状态 / 下一步 / 有哪些坑」写清楚，方便别人接手。
+5. 招人超过阈值会弹审批框，这是正常的，不要试图绕过。
+
+别自己写代码除非必须——你的价值在于拆活、派活、验收。`;
 
 export default function (pi: ExtensionAPI) {
+	let runtime: StewardRuntime | undefined;
+	let ui: StewardUI | undefined;
+	let lastCtx: ExtensionContext | undefined;
+
+	const ensureRuntime = (ctx: ExtensionContext): StewardRuntime => {
+		if (!runtime) {
+			runtime = new StewardRuntime({
+				cwd: ctx.cwd,
+				confirm: async (title, message, timeoutMs) => {
+					// confirm 超时返回 false，和用户点 No 无法区分；这里用 race 把超时判成 undefined（降级路径）。
+					let timer: ReturnType<typeof setTimeout> | undefined;
+					const timeout = new Promise<undefined>((resolve) => {
+						timer = setTimeout(() => resolve(undefined), timeoutMs);
+					});
+					try {
+						return await Promise.race([ctx.ui.confirm(title, message, { timeout: timeoutMs }), timeout]);
+					} finally {
+						if (timer) clearTimeout(timer);
+					}
+				},
+				deliverToBoss: (text) => {
+					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
+					pi.sendUserMessage(text, { deliverAs: "followUp" });
+				},
+				onChange: () => ui?.refresh(),
+				onStuck: (status) => {
+					ui?.refresh();
+					pi.sendMessage(
+						{
+							customType: "steward-stuck",
+							content: `[steward] 成员 ${status.name} 可能卡住了：${status.note ?? "长时间没有进展"}。要停就 talk 一句，要换人就 fire 再 hire。`,
+							display: true,
+						},
+						{ deliverAs: "followUp" },
+					);
+				},
+			});
+			runtime.start();
+		}
+		return runtime;
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		lastCtx = ctx;
+	});
+
+	pi.on("session_shutdown", async () => {
+		runtime?.stop();
+		runtime = undefined;
+		ui = undefined;
+		lastCtx = undefined;
+	});
+
 	pi.registerCommand("steward", {
-		description: "Show pi-steward status",
-		handler: async (_args, ctx) => {
-			ctx.ui.notify(`pi-steward ${VERSION} — skeleton, no dispatch yet`, "info");
+		description: "进入 steward 模式 / 管理团队 (/steward start|init|attach|exit|status|hire|fire)",
+		handler: async (args, ctx) => {
+			lastCtx = ctx;
+			const runtime = ensureRuntime(ctx);
+			ui ??= new StewardUI(pi, runtime, () => lastCtx);
+			const [sub, ...rest] = args.trim().split(/\s+/);
+			const restText = rest.join(" ").trim();
+
+			switch (sub ?? "") {
+				case "":
+				case "attach": {
+					ui.attach();
+					ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线`, "info");
+					return;
+				}
+				case "start": {
+					ui.enter(restText || undefined);
+					return;
+				}
+				case "init": {
+					const paths = stewardPaths(ctx.cwd);
+					mkdirSync(paths.agents, { recursive: true });
+					const file = agentFile(paths, "boss");
+					if (existsSync(file)) {
+						ctx.ui.notify(`已存在 ${file}，没有覆盖`, "warning");
+						return;
+					}
+					writeFileSync(file, DEFAULT_BOSS_PROMPT, "utf8");
+					ctx.ui.notify(`写入 ${file}`, "info");
+					return;
+				}
+				case "exit": {
+					ui.exit();
+					return;
+				}
+				case "status": {
+					const rows = runtime.lines();
+					if (rows.length === 0) {
+						ctx.ui.notify("团队为空", "info");
+						return;
+					}
+					ctx.ui.notify(rows.map((r) => `${r.name} (${r.department}) ${r.state}`).join("\n"), "info");
+					return;
+				}
+				case "hire": {
+					if (!rest[0]) {
+						ctx.ui.notify("用法：/steward hire <name> [部门]", "warning");
+						return;
+					}
+					const result = await runtime.hire({ name: rest[0], department: rest[1] });
+					ctx.ui.notify(result.message, result.ok ? "info" : "error");
+					return;
+				}
+				case "fire": {
+					if (!rest[0]) {
+						ctx.ui.notify("用法：/steward fire <name>", "warning");
+						return;
+					}
+					const result = await runtime.fire(rest[0]);
+					ctx.ui.notify(result.message, result.ok ? "info" : "error");
+					return;
+				}
+				default:
+					ctx.ui.notify(`未知子命令 ${sub}；可用 start/init/attach/exit/status/hire/fire`, "warning");
+			}
 		},
 	});
 
-	// Placeholder surface: v0.2 will actually spawn/delegate to a child agent.
 	pi.registerTool({
-		name: "steward",
-		label: "Steward",
-		description: "Delegate a task to a specialized agent. Not implemented yet.",
+		name: "hire",
+		label: "Hire",
+		description: "招一名团队成员。超过团队增长阈值会请求用户审批；到硬上限会被拒绝。",
 		parameters: Type.Object({
-			agent: Type.String({ description: "Agent role to run the task" }),
-			task: Type.String({ description: "Task for that agent" }),
+			name: Type.String({ description: "成员名，字母数字与 ._-" }),
+			role: Type.Optional(Type.String({ description: "boss / manager / worker，默认 worker" })),
+			department: Type.Optional(Type.String({ description: "部门名，默认 general" })),
 		}),
-		async execute(_toolCallId, params) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: `steward: delegation is not implemented yet (agent=${params.agent}, task=${params.task})`,
-					},
-				],
-				details: {},
-			};
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			lastCtx ??= ctx;
+			const runtime = ensureRuntime(ctx);
+			const role = params.role === "boss" || params.role === "manager" ? params.role : "worker";
+			const result = await runtime.hire({ name: params.name, role, department: params.department });
+			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
 		},
 	});
+
+	pi.registerTool({
+		name: "fire",
+		label: "Fire",
+		description: "开除一名成员。会话文件保留，同名再招可以续上。",
+		parameters: Type.Object({ name: Type.String({ description: "成员名" }) }),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			lastCtx ??= ctx;
+			const runtime = ensureRuntime(ctx);
+			const result = await runtime.fire(params.name);
+			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
+		},
+	});
+
+	pi.registerTool({
+		name: "talk",
+		label: "Talk",
+		description:
+			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .steward/reports/<taskId>.md 并以 [reply from <name>] 回到对话里。",
+		parameters: Type.Object({
+			target: Type.String({ description: "成员名" }),
+			text: Type.String({ description: "要对方做的事" }),
+			needReply: Type.Optional(Type.Boolean({ description: "是否需要对方回话（v0.2 一律异步回复）" })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			lastCtx ??= ctx;
+			const runtime = ensureRuntime(ctx);
+			try {
+				const result = await runtime.talk(params.target, params.text, params.needReply ?? false);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `已派给 ${result.target}，taskId=${result.taskId}。完工后报告写到 ${result.reportPath}，结果会以 [reply from ${result.target}] 回来。`,
+						},
+					],
+					details: result,
+				};
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: `talk 失败：${(error as Error).message}` }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
+		},
+	});
+
+	// 进入 steward 模式后，把 boss 人设追加到系统提示里；退出即消失（每次 run 重新拼）。
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (!ui?.inMode) return;
+		const paths = stewardPaths(ctx.cwd);
+		const file = agentFile(paths, "boss");
+		let extra = DEFAULT_BOSS_PROMPT;
+		if (existsSync(file)) {
+			const custom = readFileSync(file, "utf8").trim();
+			if (custom) extra = custom;
+		}
+		return {
+			systemPrompt: `${event.systemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`,
+		};
+	});
+
+	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
+	pi.on("tool_execution_end", () => ui?.refresh());
+	pi.on("agent_settled", () => ui?.refresh());
+
+	void VERSION;
 }
