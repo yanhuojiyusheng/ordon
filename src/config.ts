@@ -1,0 +1,65 @@
+import { readFileSync } from "node:fs";
+import { DEFAULT_CONFIG, type StewardConfig } from "./types.js";
+import type { StewardPaths } from "./paths.js";
+
+/** 配置读取失败时抛出，消息里带上出问题的路径，方便定位。 */
+export class ConfigError extends Error {
+	readonly path: string;
+
+	constructor(message: string, path: string) {
+		super(`${message} (${path})`);
+		this.name = "ConfigError";
+		this.path = path;
+	}
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 从任意对象里挑出合法的配置字段，缺失或类型不符的一律回退到默认值。
+ *
+ * 这里刻意不抛错：配置文件是人手写的，一个笔误不该让整个扩展起不来。
+ * 只有 JSON 本身语法错误才抛 ConfigError。
+ */
+export function pickConfig(raw: unknown, path: string): StewardConfig {
+	if (raw === undefined) return { ...DEFAULT_CONFIG };
+	if (!isRecord(raw)) throw new ConfigError("config must be a JSON object", path);
+
+	const pickNumber = (key: keyof StewardConfig, min: number, int = false): number => {
+		const value = raw[key];
+		const fallback = DEFAULT_CONFIG[key];
+		if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+		if (value < min) return fallback;
+		return int ? Math.floor(value) : value;
+	};
+
+	return {
+		rackSize: pickNumber("rackSize", 1, true),
+		maxTeamSize: pickNumber("maxTeamSize", 1, true),
+		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
+		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
+		approvalTimeoutMs: pickNumber("approvalTimeoutMs", 1, true),
+		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
+	};
+}
+
+/** 读取 `.steward/config.json`；文件不存在时返回默认配置。 */
+export function loadConfig(paths: StewardPaths): StewardConfig {
+	let text: string;
+	try {
+		text = readFileSync(paths.config, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ...DEFAULT_CONFIG };
+		throw new ConfigError(`cannot read config: ${(error as Error).message}`, paths.config);
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		throw new ConfigError(`invalid JSON in config: ${(error as Error).message}`, paths.config);
+	}
+	return pickConfig(parsed, paths.config);
+}
