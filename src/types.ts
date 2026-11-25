@@ -1,5 +1,13 @@
-/** Role of a team member. `boss` is the single top-level coordinator. */
-export type Role = "boss" | "manager" | "worker";
+/**
+ * Role of a team member.
+ *
+ * - `boss`     — 前台会话本身，唯一对用户负责的人
+ * - `manager`  — 部门主管：收 boss 的活，拆给本部门成员，向上汇报
+ * - `worker`   — 干活的人
+ * - `reviewer` — 只读 + 跑测试的审查者，不能改文件
+ * - `planner`  — 只读出计划的人，可越级上报 boss
+ */
+export type Role = "boss" | "manager" | "worker" | "reviewer" | "planner";
 
 /**
  * Lifecycle state of a member.
@@ -13,7 +21,10 @@ export type Role = "boss" | "manager" | "worker";
 export type MemberState = "idle" | "running" | "waiting" | "stuck" | "dead";
 
 export interface Member {
+	/** Stable ASCII id; also the on-disk file stem. Never changes once hired. */
 	name: string;
+	/** Human-facing name the user and boss actually say out loud. */
+	codename: string;
 	role: Role;
 	department: string;
 	hiredAt: string;
@@ -53,6 +64,17 @@ export interface MemberStatus {
 	taskId?: string;
 	/** Set when state is `stuck` or `dead`. */
 	note?: string;
+}
+
+/** 一个成员的累计用量（由 rack 从 session stats 读出）。 */
+export interface MemberUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	total: number;
+	/** 目录价估算的总费用（美元）。 */
+	cost: number;
 }
 
 export interface StewardConfig {

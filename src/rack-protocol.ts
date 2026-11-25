@@ -3,13 +3,16 @@
  *
  * 与 `src/rack.ts` 中的实现一一对应。rack.ts 被 node 直接执行（不经过 tsc，
  * 也不做 `.js` → `.ts` 重写），所以它刻意不 import 任何本地模块，这里就是那份
- * 协议的唯一可读文档。
+ * 协议的唯一可读文档。角色的工具集刻意在两边各写一份：rack 侧不需要 import，
+ * 前台侧只能从这里读——改的时候两边一起改。
  */
+
+import type { MemberUsage, Role } from "./types.js";
 
 /** 前台发给 rack 的命令。 */
 export type RackCommand =
 	| { id: string; type: "hello" }
-	| { id: string; type: "spawn"; name: string; cwd: string; sessionFile?: string; tools?: string[] }
+	| { id: string; type: "spawn"; name: string; cwd: string; sessionFile?: string; role?: Role; tools?: string[]; systemPrompt?: string }
 	| { id: string; type: "prompt"; name: string; text: string; streaming?: "steer" | "followUp" }
 	| { id: string; type: "abort"; name: string }
 	| { id: string; type: "status"; name: string }
@@ -31,7 +34,8 @@ export type RackEvent =
 	| { kind: "tool_start"; tool: string; args?: unknown }
 	| { kind: "tool_end"; tool: string; isError: boolean }
 	| { kind: "agent_end" }
-	| { kind: "settled" };
+	| { id: string; type: "settled" }
+	| { kind: "usage"; usage: MemberUsage };
 
 /** rack 推送的帧。 */
 export type RackFrame =
@@ -39,12 +43,54 @@ export type RackFrame =
 	| { type: "event"; name: string; event: RackEvent }
 	| { type: "fatal"; error: string };
 
-/** 员工允许使用的工具；hire/fire/talk 不在其中，所以员工无法自己扩张团队。 */
-export const WORKER_TOOLS = ["read", "write", "edit", "grep", "find", "bash", "ls"] as const;
+/**
+ * 角色 → 工具集。
+ *
+ * 角色不是靠 prompt 立规矩，而是从 SDK 层就不给工具：
+ * - `manager` 额外拿到 hire/fire/talk/note/report，所以它真能拆活派人（但只能派给本部门）；
+ * - `reviewer` 只读 + 跑测试，`write`/`edit` 根本不在允许列表里；
+ * - `planner` 纯只读，只擅长出计划。
+ *
+ * 这些工具由 rack 在子进程里自己注册（见 src/rack.ts），前台不参与。
+ */
+export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
+	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "report"],
+	planner: ["read", "grep", "find", "ls", "report"],
+};
+
+/** 兼容旧名字：worker 的工具集就是默认工具集。 */
+export const WORKER_TOOLS = ROLE_TOOLS.worker;
+
+/** 取某个角色的工具集；未知角色一律按 worker 处理（角色是花名册里的自由字段）。 */
+export function toolsForRole(role: string | undefined): string[] {
+	if (role === "manager" || role === "reviewer" || role === "planner" || role === "worker") {
+		return [...ROLE_TOOLS[role]];
+	}
+	return [...ROLE_TOOLS.worker];
+}
+
+/** 角色的人话说明，报错与面板用。 */
+export function roleLabel(role: string): string {
+	switch (role) {
+		case "manager":
+			return "主管";
+		case "reviewer":
+			return "审查";
+		case "planner":
+			return "规划";
+		case "boss":
+			return "boss";
+		default:
+			return "成员";
+	}
+}
 
 /** 全屏面板里一个成员的一行摘要。 */
 export interface MemberLine {
 	name: string;
+	codename: string;
 	role: string;
 	department: string;
 	state: string;

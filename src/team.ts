@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { stewardPaths, sessionFile, statusFile, assertSafeName, type StewardPaths } from "./paths.js";
+import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "./paths.js";
 import type { Department, Member, MemberStatus, Role, Team } from "./types.js";
 
 /** team.json 结构不合法时抛出。 */
@@ -19,6 +19,8 @@ export function ensureDirs(paths: StewardPaths): void {
 	for (const dir of [paths.root, paths.agents, paths.status, paths.reports, paths.notes, paths.sessions]) {
 		mkdirSync(dir, { recursive: true });
 	}
+	// 共享黑板：空文件即可，boss 第一次写时再填内容。
+	if (!existsSync(boardFile(paths))) writeFileSync(boardFile(paths), "", "utf8");
 }
 
 /** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */
@@ -81,13 +83,14 @@ export function findMember(team: Team, name: string): Member | undefined {
 export function hireMember(
 	team: Team,
 	paths: StewardPaths,
-	input: { name: string; role: Role; department: string; manager?: string },
+	input: { name: string; codename?: string; role: Role; department: string; manager?: string },
 ): Member {
 	const name = assertSafeName(input.name, "member name");
 	if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
 
 	const member: Member = {
 		name,
+		codename: input.codename?.trim() || name,
 		role: input.role,
 		department: input.department,
 		hiredAt: new Date().toISOString(),
@@ -168,4 +171,20 @@ export function listStatus(paths: StewardPaths): MemberStatus[] {
 export function teamAt(root: string): { paths: StewardPaths; team: Team } {
 	const paths = stewardPaths(root);
 	return { paths, team: loadTeam(paths) };
+}
+
+/** 读共享黑板；不存在时返回空串。 */
+export function readBoard(paths: StewardPaths): string {
+	try {
+		return readFileSync(boardFile(paths), "utf8");
+	} catch {
+		return "";
+	}
+}
+
+/** 写共享黑板（boss 用）。 */
+export function writeBoard(paths: StewardPaths, content: string): string {
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(boardFile(paths), content, "utf8");
+	return boardFile(paths);
 }

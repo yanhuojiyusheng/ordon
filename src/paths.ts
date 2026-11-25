@@ -27,6 +27,8 @@ export interface StewardPaths {
 	config: string;
 	/** 部门内部分工的计划文件 */
 	plan: string;
+	/** 共享黑板：boss 写目标/约束/进度，成员只读 */
+	board: string;
 }
 
 /** 由项目根目录推导出 `.steward/` 的完整布局。 */
@@ -42,7 +44,13 @@ export function stewardPaths(root: string): StewardPaths {
 		sessions: join(base, "sessions"),
 		config: join(base, "config.json"),
 		plan: join(base, "plan.json"),
+		board: join(base, "board.md"),
 	};
+}
+
+/** 共享黑板路径（与 `StewardPaths.board` 同一个值，方便单独引入）。 */
+export function boardFile(paths: StewardPaths): string {
+	return paths.board;
 }
 
 /** 需要交给 git 的目录（sessions 不在此列）。 */
