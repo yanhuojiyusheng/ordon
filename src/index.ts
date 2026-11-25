@@ -265,6 +265,29 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "board",
+		label: "Board",
+		description:
+			"共享黑板 .steward/board.md：写目标、约束、当前进度。成员在每次派活时会看到它（只读）。传 content 就写，不传就读。",
+		parameters: Type.Object({
+			content: Type.Optional(Type.String({ description: "要写入的 markdown；不传则返回当前黑板" })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			lastCtx ??= ctx;
+			const runtime = ensureRuntime(ctx);
+			if (params.content === undefined) {
+				const text = runtime.readBoard();
+				return {
+					content: [{ type: "text", text: text.trim() ? text : "(黑板是空的)" }],
+					details: { length: text.length },
+				};
+			}
+			const path = runtime.writeBoard(params.content);
+			return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
+		},
+	});
+
+	pi.registerTool({
 		name: "talk",
 		label: "Talk",
 		description:

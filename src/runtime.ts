@@ -3,7 +3,16 @@ import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "./paths.js";
 import { loadConfig } from "./config.js";
-import { ensureDirs, loadTeam, saveTeam, hireMembers, fireMembers, assertCodename } from "./team.js";
+import {
+	ensureDirs,
+	loadTeam,
+	saveTeam,
+	hireMembers,
+	fireMembers,
+	assertCodename,
+	readBoard,
+	writeBoard,
+} from "./team.js";
 import { RackPool } from "./host.js";
 import { StatusTracker } from "./status.js";
 import { requestHireApproval, type ApprovalRecord } from "./hire.js";
@@ -259,14 +268,17 @@ export class StewardRuntime {
 		const startedAt = Date.now();
 		let reply = "";
 		let error: string | undefined;
+		// 把共享黑板拼在派活文本前面：boss 写目标/约束/进度，成员只读。
+		// 黑板空的时候不拼，避免每份 prompt 都背一顶空标题。
+		const prompt = withBoard(readBoard(this.paths), text);
 		try {
-			reply = await this.pool.prompt(target, text);
+			reply = await this.pool.prompt(target, prompt);
 		} catch (cause) {
 			error = (cause as Error).message;
 			// 先让面板看到 dead（进程可能刚被杀），重试会自动重拉并接回 session。
 			this.tracker.markDead(target, error);
 			try {
-				reply = await this.pool.prompt(target, text);
+				reply = await this.pool.prompt(target, prompt);
 				error = undefined;
 			} catch (retry) {
 				error = (retry as Error).message;
@@ -309,6 +321,18 @@ export class StewardRuntime {
 		return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 	}
 
+	/** 读共享黑板（全队可见）。 */
+	readBoard(): string {
+		return readBoard(this.paths);
+	}
+
+	/** 写共享黑板：目标 / 约束 / 进度，成员下次派活就会看到。 */
+	writeBoard(content: string): string {
+		const path = writeBoard(this.paths, content);
+		this.options.onChange?.();
+		return path;
+	}
+
 	/** 面板数据：一行一个成员。 */
 	lines(): Array<{ name: string; role: string; department: string; state: string; currentTool?: string; lastText?: string }> {
 		this.reload();
@@ -329,6 +353,18 @@ export class StewardRuntime {
 function makeTaskId(): string {
 	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
 	return `t-${stamp}-${randomBytes(2).toString("hex")}`;
+}
+
+/**
+ * 把共享黑板拼到任务前面。
+ *
+ * 黑板是**全队可见**的一段文字，不是聊天记录：每次派活现读现拼，所以 boss 改完
+ * 立刻就对下一个开工的人生效；不用等成员重启会话。
+ */
+export function withBoard(board: string, task: string): string {
+	const trimmed = board.trim();
+	if (!trimmed) return task;
+	return `<steward-board>\n${trimmed}\n</steward-board>\n\n${task}`;
 }
 
 function renderReport(input: {

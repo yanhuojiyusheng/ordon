@@ -34,6 +34,7 @@ const { stewardPaths } = await load("paths.js");
 const { evaluateHire } = await load("hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
+const { withBoard } = await load("runtime.js");
 
 let failed = 0;
 const check = (name, fn) => {
@@ -165,6 +166,16 @@ check("批次审批：整批超硬上限就整批拒", () => {
 	}
 	const verdict = evaluateHire(team, DEFAULT_CONFIG, 5);
 	assert(!verdict.allowed, "超上限应硬拒");
+});
+
+// ---- 黑板拼进派活文本 ----
+check("黑板：内容非空时包在 <steward-board> 里拼到任务前面", () => {
+	assert(withBoard("", "干活") === "干活", "空黑板不该拼");
+	assert(withBoard("   ", "干活") === "干活", "全空白也不该拼");
+	const out = withBoard("# 目标\n修 README\n", "改错字");
+	assert(out.startsWith("<steward-board>"), "应有 <steward-board> 前缀");
+	assert(out.includes("修 README"), "黑板内容应可见");
+	assert(out.trimEnd().endsWith("改错字"), "任务应在后面");
 });
 
 // ---- 角色工具集 ----
