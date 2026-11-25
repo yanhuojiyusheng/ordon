@@ -6,7 +6,7 @@
  *
  * 协议（前台 → rack）
  *   { id, type: "hello" }
- *   { id, type: "spawn",  name, cwd, sessionFile, role, tools? }
+ *   { id, type: "spawn",  name, cwd, sessionFile, role, tools?, systemPrompt? }
  *   { id, type: "prompt", name, text, streaming?: "steer" | "followUp" }
  *   { id, type: "abort",  name }
  *   { id, type: "say",    name, text }       —— 追加一条用户消息，不触发新一轮
@@ -20,11 +20,77 @@
  */
 
 import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { dirname } from "node:path";
 import { mkdirSync } from "node:fs";
 
-/** 员工允许的工具集。hire/fire/talk 不在其中，所以员工没有雇人的能力。 */
-const WORKER_TOOLS = ["read", "write", "edit", "grep", "find", "bash", "ls"];
+/**
+ * 角色 → 工具集。
+ *
+ * 与 `src/rack-protocol.ts` 里的 ROLE_TOOLS 是同一张表，故意抄两份：这个文件
+ * 会被 node 直接执行，不能 import 本地模块（见文件头注释）。改的时候两边一起改。
+ */
+const ROLE_TOOLS = {
+	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "report"],
+	planner: ["read", "grep", "find", "ls", "report"],
+};
+
+/** 角色只决定工具集，取不到就当 worker（显式给了 tools 就以它为准）。 */
+function toolsForRole(role: string | undefined, explicit: unknown): string[] {
+	if (Array.isArray(explicit)) return explicit.map(String);
+	if (role && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, role)) {
+		return [...ROLE_TOOLS[role as keyof typeof ROLE_TOOLS]];
+	}
+	return [...ROLE_TOOLS.worker];
+}
+
+/**
+ * 员工侧的 report 工具。
+ *
+ * 它在 rack 里造而不是 import `agent-tools.ts`，同样是为了让本文件零本地依赖；
+ * 两份实现的行为约定：`to === "boss"` 算越级，其余投给直属上级。
+ */
+interface ReportTargets {
+	self: string;
+	codename: string;
+	up: string;
+}
+
+const reportParams = () =>
+	Type.Object({
+		text: Type.String({ description: "要汇报的内容（markdown）" }),
+		to: Type.Optional(Type.String({ description: "收件人：'up'（默认，直属上级）或 'boss'（越级）" })),
+	});
+
+function createReportTool(targets: ReportTargets): ToolDefinition<ReturnType<typeof reportParams>> {
+	return {
+		name: "report",
+		label: "Report",
+		description:
+			"向上级汇报：结论、发现、风险、建议都走这里。to 默认是直属上级；reviewer/planner 可以直接 to=\"boss\" 越级上报。",
+		parameters: reportParams(),
+		async execute(_id, params) {
+			const text = String(params.text ?? "").trim();
+			if (!text) {
+				return { content: [{ type: "text", text: "report 的 text 不能为空" }], details: { ok: false }, isError: true };
+			}
+			const escalate = params.to === "boss";
+			const to = escalate ? "boss" : targets.up;
+			send({
+				type: "event",
+				name: targets.self,
+				event: { kind: "report", from: targets.codename, to, text, escalate },
+			});
+			return {
+				content: [{ type: "text", text: `已上报给 ${to}${escalate ? "（越级）" : ""}` }],
+				details: { to, escalate },
+			};
+		},
+	};
+}
 
 interface SessionEntry {
 	name: string;
@@ -77,7 +143,16 @@ function forwardEvent(name: string, event: unknown): void {
 	}
 	if (kind === "agent_end" || kind === "agent_settled") {
 		const entry = sessions.get(name);
-		if (entry) entry.busy = false;
+		if (entry) {
+			entry.busy = false;
+			// 每轮结束把累计用量报上去：前台据此算 /steward cost。
+			try {
+				const stats = entry.session.getSessionStats();
+				send({ type: "event", name, event: { kind: "usage", usage: stats.tokens, cost: stats.cost } });
+			} catch {
+				// 拿不到统计不影响主流程。
+			}
+		}
 		send({ type: "event", name, event: { kind: kind === "agent_end" ? "agent_end" : "settled" } });
 	}
 }
@@ -86,7 +161,10 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const name = String(cmd.name ?? "");
 	const cwd = String(cmd.cwd ?? process.cwd());
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
-	const tools = Array.isArray(cmd.tools) ? cmd.tools.map(String) : WORKER_TOOLS;
+	const role = typeof cmd.role === "string" ? cmd.role : "worker";
+	const tools = toolsForRole(role, cmd.tools);
+	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
+	const up = typeof cmd.up === "string" ? cmd.up : "boss";
 
 	if (sessions.has(name)) {
 		const existing = sessions.get(name)!;
@@ -106,14 +184,24 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: getAgentDir(),
+		// 角色的规矩走 append system prompt（不是覆盖）：宿主那套工具说明书还留着，
+		// 我们的角色约束追加在后面。
+		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt
+			? { appendSystemPrompt: [cmd.systemPrompt] }
+			: {}),
 	});
 	await loader.reload();
+
+	const customTools = tools.includes("report")
+		? [createReportTool({ self: name, codename, up })]
+		: [];
 
 	const { session } = await createAgentSession({
 		cwd,
 		sessionManager: manager,
 		resourceLoader: loader,
 		tools,
+		customTools,
 	});
 
 	session.subscribe((event) => forwardEvent(name, event));
@@ -164,12 +252,15 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			}
 			case "status": {
 				const entry = requireSession(String(cmd.name));
+				const stats = entry.session.getSessionStats();
 				reply(id, true, {
 					name: entry.name,
 					busy: entry.busy,
 					sessionFile: entry.session.sessionFile,
 					messages: entry.session.messages.length,
 					tools: entry.session.getActiveToolNames(),
+					usage: stats.tokens,
+					cost: stats.cost,
 				});
 				return;
 			}

@@ -32,6 +32,9 @@ export interface Member {
 	sessionFile: string;
 	/** Rack process currently hosting this member, if any. */
 	rack?: string;
+	/** 累计用量与费用（rack 每轮结束上报，落盘到 team.json）。 */
+	usage?: MemberUsage;
+	cost?: MemberCost;
 }
 
 export interface Department {
@@ -73,9 +76,20 @@ export interface MemberUsage {
 	cacheRead: number;
 	cacheWrite: number;
 	total: number;
-	/** 目录价估算的总费用（美元）。 */
-	cost: number;
 }
+
+/** 一个成员的累计费用（美元，按目录价估算）。 */
+export interface MemberCost {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	total: number;
+}
+
+/** 零值，用作累计起点。 */
+export const ZERO_USAGE: MemberUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+export const ZERO_COST: MemberCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
 export interface StewardConfig {
 	/** Sessions hosted per rack process. */

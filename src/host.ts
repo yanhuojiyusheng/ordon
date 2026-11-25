@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { join } from "node:path";
-import { WORKER_TOOLS } from "./rack-protocol.js";
 
 /** 前台与某一个成员的通信把手。 */
 export interface Host {
@@ -39,6 +38,13 @@ class RackProcess {
 	private pending = new Map<string, Pending>();
 	/** 成员 → session 文件（跨进程重拉都要保留）。 */
 	private sessions = new Map<string, string>();
+	/** 成员 → 角色名（决定工具集，重拉后要照原样重建）。 */
+	private roles = new Map<string, string>();
+	/** 成员 → 角色 system prompt（若有）。 */
+	private prompts = new Map<string, string>();
+	/** 成员 → 代号 / 直属上级（report 的落款与默认收件人）。 */
+	private codenames = new Map<string, string>();
+	private ups = new Map<string, string>();
 	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
 	private spawned = new Set<string>();
 	/** 正在 spawn 的成员，避免并发重复 spawn。 */
@@ -156,7 +162,18 @@ class RackProcess {
 		if (inflight) return inflight;
 		if (this.spawned.has(name)) return Promise.resolve();
 		const sessionFile = this.sessions.get(name);
-		const task = this.send({ type: "spawn", name, cwd: this.cwd, sessionFile, tools: [...WORKER_TOOLS] })
+		const role = this.roles.get(name) ?? "worker";
+		const systemPrompt = this.prompts.get(name);
+		const task = this.send({
+			type: "spawn",
+			name,
+			cwd: this.cwd,
+			sessionFile,
+			role,
+			...(systemPrompt ? { systemPrompt } : {}),
+			codename: this.codenames.get(name) ?? name,
+			up: this.ups.get(name) ?? "boss",
+		})
 			.then(() => {
 				this.spawned.add(name);
 				if (!this.pendingRecover.delete(name)) return;
@@ -265,6 +282,20 @@ class RackProcess {
 		this.sessions.set(name, sessionFile);
 	}
 
+	/** 记下成员的角色与专属 prompt（重拉后要照原样重建会话）。 */
+	rememberRole(
+		name: string,
+		role: string,
+		systemPrompt?: string,
+		identity?: { codename?: string; up?: string },
+	): void {
+		this.roles.set(name, role);
+		if (systemPrompt) this.prompts.set(name, systemPrompt);
+		else this.prompts.delete(name);
+		if (identity?.codename) this.codenames.set(name, identity.codename);
+		if (identity?.up) this.ups.set(name, identity.up);
+	}
+
 	/** 进程重拉前，把它承载的 session 全部忘掉，好让 spawn 重新走一遍。 */
 	forgetAllSessions(): void {
 		this.sessions.clear();
@@ -312,6 +343,7 @@ export class RackPool implements Host {
 	private racks = new Map<string, RackProcess>();
 	private memberRack = new Map<string, string>();
 	private memberSession = new Map<string, string>();
+	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string }>();
 	private eventHandlers: Array<(member: string, event: { kind: string; [k: string]: unknown }) => void> = [];
 	private seq = 0;
 
@@ -373,8 +405,20 @@ export class RackPool implements Host {
 		const rack = this.rackFor(member);
 		const sessionFile = this.memberSession.get(member);
 		if (sessionFile) rack.rememberSession(member, sessionFile);
+		const role = this.memberRole.get(member);
+		if (role) rack.rememberRole(member, role.role, role.systemPrompt, { codename: role.codename, up: role.up });
 		await rack.spawnMember(member);
 		return rack;
+	}
+
+	/** 成员的角色、专属 prompt、代号与上级随会话一起记住，进程重拉后照原样重建。 */
+	bindRole(member: string, role: string, systemPrompt?: string, identity?: { codename?: string; up?: string }): void {
+		this.memberRole.set(member, {
+			role,
+			...(systemPrompt ? { systemPrompt } : {}),
+			...(identity?.codename ? { codename: identity.codename } : {}),
+			...(identity?.up ? { up: identity.up } : {}),
+		});
 	}
 
 	/** 绑定成员的 session 文件（成员被 hire 时就知道自己的文件路径）。 */
@@ -448,6 +492,7 @@ export class RackPool implements Host {
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
 		this.memberSession.delete(member);
+		this.memberRole.delete(member);
 		this.memberRack.delete(member);
 	}
 
@@ -456,5 +501,6 @@ export class RackPool implements Host {
 		this.racks.clear();
 		this.memberRack.clear();
 		this.memberSession.clear();
+		this.memberRole.clear();
 	}
 }

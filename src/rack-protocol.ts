@@ -7,12 +7,24 @@
  * 前台侧只能从这里读——改的时候两边一起改。
  */
 
-import type { MemberUsage, Role } from "./types.js";
+import type { MemberCost, MemberUsage, Role } from "./types.js";
 
 /** 前台发给 rack 的命令。 */
 export type RackCommand =
 	| { id: string; type: "hello" }
-	| { id: string; type: "spawn"; name: string; cwd: string; sessionFile?: string; role?: Role; tools?: string[]; systemPrompt?: string }
+	| {
+			id: string;
+			type: "spawn";
+			name: string;
+			cwd: string;
+			sessionFile?: string;
+			role?: Role;
+			tools?: string[];
+			systemPrompt?: string;
+			codename?: string;
+			/** 直属上级：report 默认投给谁。 */
+			up?: string;
+	  }
 	| { id: string; type: "prompt"; name: string; text: string; streaming?: "steer" | "followUp" }
 	| { id: string; type: "abort"; name: string }
 	| { id: string; type: "status"; name: string }
@@ -34,8 +46,10 @@ export type RackEvent =
 	| { kind: "tool_start"; tool: string; args?: unknown }
 	| { kind: "tool_end"; tool: string; isError: boolean }
 	| { kind: "agent_end" }
-	| { id: string; type: "settled" }
-	| { kind: "usage"; usage: MemberUsage };
+	| { kind: "settled" }
+	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
+	/** 员工调 report 工具：上报一段文字（escalate 表示越级直达 boss）。 */
+	| { kind: "report"; from: string; to: string; text: string; escalate: boolean };
 
 /** rack 推送的帧。 */
 export type RackFrame =

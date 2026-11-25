@@ -16,7 +16,21 @@ import {
 import { RackPool } from "./host.js";
 import { StatusTracker } from "./status.js";
 import { requestHireApproval, type ApprovalRecord } from "./hire.js";
-import type { Member, Role, StewardConfig, Team, MemberStatus } from "./types.js";
+import {
+	ZERO_COST,
+	ZERO_USAGE,
+	type Member,
+	type MemberCost,
+	type MemberStatus,
+	type MemberUsage,
+	type Role,
+	type StewardConfig,
+	type Team,
+} from "./types.js";
+import type { RackEvent } from "./rack-protocol.js";
+
+type ReportEvent = Extract<RackEvent, { kind: "report" }>;
+type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 
 /** 一次 hire 请求里的一个人。 */
 export interface HireInput {
@@ -79,17 +93,23 @@ export class StewardRuntime {
 
 	/** 启动：给已有成员绑 session 文件、恢复状态、开始双时钟。 */
 	start(): void {
-		for (const member of Object.values(this.team.members)) {
-			this.pool.bindSession(member.name, member.sessionFile);
-		}
+		for (const member of Object.values(this.team.members)) this.wire(member);
 		this.tracker.hydrate();
 		this.tracker.start();
 		this.pool.onMemberEvent((member, event) => {
+			if (event.kind === "report") {
+				// report 是成员与上级之间的一条消息，不改变运行状态，只决定投递给谁。
+				this.deliverReport(event as unknown as ReportEvent);
+				return;
+			}
 			this.tracker.observe(member, event);
 			this.tracker.markAlive(member);
+			if (event.kind === "usage") this.absorbUsage(member, event as unknown as UsageEvent);
+			this.options.onChange?.();
 		});
 		// rack 崩了：先报死，再把没跑完的活重派（重派会唤醒已重拉的进程）。
 		this.pool.onRackCrash((members, reason) => this.handleRackCrash(members, reason));
+	
 		// 成员被重拉回来：dead → idle，面板上看得到「先死再活」。
 		this.pool.onMemberRecovered((member) => {
 			this.tracker.markAlive(member);
@@ -100,6 +120,20 @@ export class StewardRuntime {
 	stop(): void {
 		this.tracker.stop();
 		this.pool.shutdown();
+	}
+
+	/**
+	 * 把花名册里的一条成员接到 pool 上：会话文件 + 角色 + 专属 prompt。
+	 *
+	 * 角色决定工具集（SDK 层 allowlist），直属上级决定 report 默认投给谁；
+	 * 两者都随会话记住，进程被重拉后照原样重建。
+	 */
+	private wire(member: Member): void {
+		this.pool.bindSession(member.name, member.sessionFile);
+		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member), {
+			codename: member.codename,
+			up: upOf(this.team, member),
+		});
 	}
 
 	/** 重新读花名册（面板刷新前调用，文件可能被 boss 或人手改过）。 */
@@ -163,7 +197,7 @@ export class StewardRuntime {
 		}
 		this.save();
 		for (const member of hired) {
-			this.pool.bindSession(member.name, member.sessionFile);
+			this.wire(member);
 			this.tracker.markAlive(member.name);
 		}
 		this.options.onChange?.();
@@ -321,6 +355,43 @@ export class StewardRuntime {
 		return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 	}
 
+	/**
+	 * 投递一条 report。
+	 *
+	 * 投给 boss 时走 `deliverToBoss`（和任务报告同一条通道：以 `[reply from X]` 落进 boss 对话）；
+	 * 投给 manager 时以 followUp 塞进主管会话（不触发新一轮，等它下次醒来就能看到）。
+	 */
+	private deliverReport(event: ReportEvent): void {
+		const header = event.escalate
+			? `[reply from ${event.from}] (越级上报）`
+			: `[reply from ${event.from}] (上报给 ${event.to}）`;
+		if (event.to === "boss") {
+			this.options.deliverToBoss(`${header}\n${event.text}`);
+			return;
+		}
+		// 收件人不在就算了：主管被开除后旧成员的报告无处可去。
+		if (!this.team.members[event.to]) return;
+		void this.pool.say(event.to, `${header}\n${event.text}`).catch(() => {});
+	}
+
+	/** 累计成员用量：rack 每轮结束报一次会话总量，这里写入花名册并落盘。 */
+	private absorbUsage(member: string, event: UsageEvent): void {
+		const entry = this.team.members[member];
+		if (!entry) return;
+		entry.usage = { ...ZERO_USAGE, ...event.usage };
+		entry.cost = { ...ZERO_COST, ...(event.cost ?? {}) };
+		saveTeam(this.paths, this.team);
+	}
+
+	/** 每成员累计用量（面板 / `/steward cost` 用）。 */
+	usageOf(member: string): { usage: MemberUsage; cost: MemberCost } {
+		const entry = this.team.members[member];
+		return {
+			usage: { ...ZERO_USAGE, ...(entry?.usage ?? {}) },
+			cost: { ...ZERO_COST, ...(entry?.cost ?? {}) },
+		};
+	}
+
 	/** 读共享黑板（全队可见）。 */
 	readBoard(): string {
 		return readBoard(this.paths);
@@ -348,6 +419,44 @@ export class StewardRuntime {
 			};
 		});
 	}
+}
+
+/**
+ * 角色的规矩：追加到宿主 system prompt 后面，不覆盖。
+ *
+ * 这里只写「你是谁、向谁汇报、不能干什么」，具体活由 boss 派的 prompt 决定。
+ */
+export function upOf(team: Team, member: Member): string {
+	if (member.role === "manager" || member.role === "boss") return "boss";
+	const manager = team.departments.find((d) => d.name === (member.department || "general"))?.manager;
+	return manager || "boss";
+}
+
+export function rolePrompt(team: Team, member: Member): string {
+	const dept = member.department || "general";
+	const up = upOf(team, member);
+	const lines = [
+		`你是 pi-steward 团队里的成员：名字「${member.name}」，代号「${member.codename}」，角色 ${member.role}，部门 ${dept}。`,
+		`向 ${up} 汇报：用 report({ text, to })，默认 to 就是「${up}」。`,
+	];
+	if (member.role === "manager") {
+		lines.push(
+			`你是部门 ${dept} 的主管：只派活给本部门成员，用 talk({ target, task })；本部门没人就先 hire，招进来的人部门写 ${dept}。`,
+			"你自己不动手改文件（工具集里没有 write/edit），把活拆给成员，收齐结果后向上汇报。",
+		);
+	}
+	if (member.role === "reviewer") {
+		lines.push("你是审查者：只读、跑测试、给结论，不能写文件。发现问题时点明位置与理由，不要自己动手修。");
+		lines.push("重大风险可以直接 report({ text, to: \"boss\" }) 越级上报。");
+	}
+	if (member.role === "planner") {
+		lines.push("你是规划者：只读代码与文档，产出可执行的计划（步骤、验收、风险），不要动手改。");
+		lines.push("计划涉及跨部门或阻塞时可以 report({ text, to: \"boss\" }) 越级上报。");
+	}
+	if (member.role === "worker") {
+		lines.push("你负责动手实现：改文件、跑命令、验证结果，做完用 report 交结论（改了什么、怎么验证的）。");
+	}
+	return lines.join("\n");
 }
 
 function makeTaskId(): string {
