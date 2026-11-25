@@ -177,8 +177,9 @@ export class StewardEditor extends CustomEditor {
 
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape")) {
-			// 有人在跑就不退出：吞掉按键，横幅上写着「（有人在跑）」，要强退用 /steward exit。
-			if (!this.escape()) return;
+			// 有人在跑就不退出：按键被吞掉（不能落到 CustomEditor，否则会触发它自己的退出），
+			// 横幅上写着「（有人在跑）」，要强行退用 /steward exit。
+			this.escape();
 			return;
 		}
 		super.handleInput(data);

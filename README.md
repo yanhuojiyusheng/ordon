@@ -24,11 +24,15 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 进入模式后所有输入都直接给 boss。退出后 boss 仍然在线，只是不再显示面板。
 
+**模式内 boss 不亲自改文件**：`write` / `edit` / `bash` / `powershell` 会被 `tool_call` 钩子拦下并提示改用 `talk` 派活；`read` / `grep` / `find` / `ls` 不拦，派活前后要看文件、验收结果。这样「派活给 worker」是默认路径，而不是靠 prompt 求 boss 配合。
+
+有人正在干活时 `esc` 会被吞掉（横幅提示「有人在跑」），要强行退出用 `/steward exit`。
+
 ## 三个工具（boss 用）
 
 | 工具 | 作用 |
 | --- | --- |
-| `hire({name, role?, department?})` | 招人。默认 worker，工具集只有 read/write/edit/grep/find/bash/ls |
+| `hire({name, role?, department?})` | 招人。默认 worker，工具集只有 read/write/edit/grep/find/bash/ls（pi 里没有 `glob`，对应工具名是 `find`） |
 | `fire({name})` | 开除。会话文件保留，同名再招能续上 |
 | `talk({target, text, needReply?})` | 派活。**立刻返回 taskId 不阻塞**；完工后报告写到 `.steward/reports/<taskId>.md`，结果以 `[reply from <name>]` 回到 boss 对话 |
 | `note({name, content})` | 写交接笔记到 `.steward/notes/<name>.md` |
@@ -39,6 +43,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
 - **崩溃自愈**：rack 被 kill 后成员状态 `dead → idle`，进程自动重拉、按 session 文件重放，未跑完的活重试同一 taskId。
 - **招人审批**：增幅 >30% 或总数 >8 弹 `ctx.ui.confirm`（300s 超时）；超时只在「≤30% 且总数 ≤8」的小额度时自批；总数到 30 硬拒。
+- **串行排队**：同一个成员身上连派两条不会撞 `Agent is already processing`，后一条排队等前一条跑完；完工报告按 taskId 各一份。
 - **双时钟卡死判定**：有工具在跑就以工具为准；无工具时 token 静默 >120s 判 `stuck`，面板显示并在 boss 侧告警一次，不自动杀。
 
 ## 布局
