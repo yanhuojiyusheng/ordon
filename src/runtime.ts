@@ -31,6 +31,8 @@ import type { RackEvent } from "./rack-protocol.js";
 
 type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
+type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
+type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 
 /** 一次 hire 请求里的一个人。 */
 export interface HireInput {
@@ -100,6 +102,18 @@ export class StewardRuntime {
 			if (event.kind === "report") {
 				// report 是成员与上级之间的一条消息，不改变运行状态，只决定投递给谁。
 				this.deliverReport(event as unknown as ReportEvent);
+				return;
+			}
+			if (event.kind === "delegate") {
+				// manager 派活：前台执行，出队、串行、落报告都复用 boss 那条路。
+				void this.handleDelegate(event as unknown as DelegateEvent);
+				return;
+			}
+			if (event.kind === "note") {
+				const note = event as unknown as NoteEvent;
+				if (this.team.members[note.target]) {
+					this.writeNotes(note.target, `${note.text}\n\n—— ${note.from}\n`);
+				}
 				return;
 			}
 			this.tracker.observe(member, event);
@@ -372,6 +386,56 @@ export class StewardRuntime {
 		// 收件人不在就算了：主管被开除后旧成员的报告无处可去。
 		if (!this.team.members[event.to]) return;
 		void this.pool.say(event.to, `${header}\n${event.text}`).catch(() => {});
+	}
+
+	/**
+	 * 处理 manager 的派活请求。
+	 *
+	 * 只放行本部门成员（层级规则），越界就回一条失败提示到主管会话；
+	 * hire/fire 请求同样走这里，这样主管真能组队但落盘仍由前台单点完成。
+	 */
+	private async handleDelegate(event: DelegateEvent): Promise<void> {
+		if (event.hire?.length) {
+			const result = await this.hire(
+				event.hire.map((m) => ({
+					name: m.name,
+					codename: m.codename,
+					role: (m.role as Role) ?? "worker",
+					department: this.team.members[event.from]?.department ?? "general",
+				})),
+			);
+			await this.replyToManager(event.from, result.message);
+			return;
+		}
+		if (event.fire?.length) {
+			const result = await this.fire(event.fire);
+			await this.replyToManager(event.from, result.message);
+			return;
+		}
+
+		const manager = Object.values(this.team.members).find((m) => m.codename === event.from || m.name === event.from);
+		const target = this.team.members[event.target];
+		if (!manager) return;
+		if (!target) {
+			await this.replyToManager(event.from, `派活失败：没有成员 "${event.target}"`);
+			return;
+		}
+		if (target.department !== manager.department) {
+			await this.replyToManager(
+				event.from,
+				`派活失败：${target.codename} 属于部门 ${target.department}，你只能派给本部门（${manager.department}）`,
+			);
+			return;
+		}
+		const result = await this.talk(target.name, event.task);
+		await this.replyToManager(event.from, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
+	}
+
+	/** 给 manager 的会话塞一条系统口吻的回执（不触发新一轮）。 */
+	private async replyToManager(codename: string, text: string): Promise<void> {
+		const member = Object.values(this.team.members).find((m) => m.codename === codename || m.name === codename);
+		if (!member) return;
+		await this.pool.say(member.name, text).catch(() => {});
 	}
 
 	/** 累计成员用量：rack 每轮结束报一次会话总量，这里写入花名册并落盘。 */

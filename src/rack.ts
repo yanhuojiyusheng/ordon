@@ -59,6 +59,103 @@ interface ReportTargets {
 	up: string;
 }
 
+/**
+ * manager 的派活工具。
+ *
+ * 只做「把活转给前台」：真正的派发、串行队列、报告落盘都在前台（src/runtime.ts）。
+ * rack 侧不碰花名册文件，避免两个进程同时写 `.steward/team.json`。
+ */
+function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
+	const talk = {
+		name: "talk",
+		label: "Talk",
+		description: "把一条任务派给本部门的某个成员（用成员的名字，不是代号）。",
+		parameters: Type.Object({
+			target: Type.String({ description: "成员名（name）" }),
+			task: Type.String({ description: "要它做什么，写清楚交付物与验收方式" }),
+		}),
+		async execute(_id: string, params: { target: string; task: string }) {
+			send({
+				type: "event",
+				name: targets.self,
+				event: { kind: "delegate", from: targets.codename, target: params.target, task: params.task },
+			});
+			return {
+				content: [{ type: "text" as const, text: `已派给 ${params.target}；它的报告会回到你的会话。` }],
+				details: { target: params.target },
+			};
+		},
+	};
+
+	const hire = {
+		name: "hire",
+		label: "Hire",
+		description: "给本部门招人（只能招进自己的部门）。批量：一次传 members。",
+		parameters: Type.Object({
+			members: Type.Array(
+				Type.Object({
+					name: Type.String({ description: "稳定 id" }),
+					codename: Type.Optional(Type.String({ description: "人名，不能是岗位名" })),
+					role: Type.Optional(Type.String({ description: "worker / reviewer / planner" })),
+				}),
+			),
+		}),
+		async execute(_id: string, params: { members: Array<{ name: string; codename?: string; role?: string }> }) {
+			send({
+				type: "event",
+				name: targets.self,
+				event: { kind: "delegate", from: targets.codename, target: "", task: "", hire: params.members },
+			});
+			return {
+				content: [
+					{ type: "text" as const, text: `招聘请求已上交给前台（${params.members.length} 人）；审批与落盘由前台完成。` },
+				],
+				details: { count: params.members.length },
+			};
+		},
+	};
+
+	const fire = {
+		name: "fire",
+		label: "Fire",
+		description: "开除本部门的成员（用成员名，可一次多个）。",
+		parameters: Type.Object({
+			names: Type.Array(Type.String(), { description: "要开除的成员名" }),
+		}),
+		async execute(_id: string, params: { names: string[] }) {
+			send({
+				type: "event",
+				name: targets.self,
+				event: { kind: "delegate", from: targets.codename, target: "", task: "", fire: params.names },
+			});
+			return {
+				content: [{ type: "text" as const, text: `开除请求已上交给前台：${params.names.join("、")}` }],
+				details: { names: params.names },
+			};
+		},
+	};
+
+	const note = {
+		name: "note",
+		label: "Note",
+		description: "写一条交接笔记给某个成员（下次派活前它会看到）。",
+		parameters: Type.Object({
+			target: Type.String({ description: "成员名" }),
+			text: Type.String({ description: "笔记内容" }),
+		}),
+		async execute(_id: string, params: { target: string; text: string }) {
+			send({
+				type: "event",
+				name: targets.self,
+				event: { kind: "note", from: targets.codename, target: params.target, text: params.text },
+			});
+			return { content: [{ type: "text" as const, text: `已记下给 ${params.target} 的笔记` }], details: { target: params.target } };
+		},
+	};
+
+	return [talk, hire, fire, note];
+}
+
 const reportParams = () =>
 	Type.Object({
 		text: Type.String({ description: "要汇报的内容（markdown）" }),
@@ -192,9 +289,11 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 	await loader.reload();
 
-	const customTools = tools.includes("report")
-		? [createReportTool({ self: name, codename, up })]
-		: [];
+	// 角色能用的工具里那些「由 rack 自己提供」的：report 必定有，
+	// manager 另外还有派活三件套（它们需要知道团队与上级，只能在这里造）。
+	const managerTools = tools.includes("talk") ? createManagerTools({ self: name, codename, up }) : [];
+	const customTools = [...managerTools];
+	if (tools.includes("report")) customTools.push(createReportTool({ self: name, codename, up }));
 
 	const { session } = await createAgentSession({
 		cwd,

@@ -49,7 +49,18 @@ export type RackEvent =
 	| { kind: "settled" }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
 	/** 员工调 report 工具：上报一段文字（escalate 表示越级直达 boss）。 */
-	| { kind: "report"; from: string; to: string; text: string; escalate: boolean };
+	| { kind: "report"; from: string; to: string; text: string; escalate: boolean }
+	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
+	| {
+			kind: "delegate";
+			from: string;
+			target: string;
+			task: string;
+			hire?: Array<{ name: string; codename?: string; role?: string }>;
+			fire?: string[];
+	  }
+	/** manager 给成员留的交接笔记。 */
+	| { kind: "note"; from: string; target: string; text: string };
 
 /** rack 推送的帧。 */
 export type RackFrame =

@@ -1,0 +1,120 @@
+/**
+ * 真子进程验证角色工具集：spawn 一个 reviewer，看它到底被声明了哪些工具。
+ *
+ * 单测只能验证「表里没有 write」，这里验证「SDK 层真的没给 write」——
+ * 跑的是 src/rack.ts 本体，和 pi 里用的是同一份代码。
+ *
+ *   node scripts/role-probe.mjs
+ */
+
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const root = new URL("..", import.meta.url).pathname;
+const workdir = mkdtempSync(join(tmpdir(), "steward-role-"));
+const rack = spawn(
+	process.execPath,
+	["--experimental-strip-types", "--no-warnings", join(root, "src/rack.ts")],
+	{ cwd: workdir, stdio: ["pipe", "pipe", "inherit"] },
+);
+
+let buffer = "";
+const waiters = new Map();
+const events = [];
+rack.stdout.setEncoding("utf8");
+rack.stdout.on("data", (chunk) => {
+	buffer += chunk;
+	let index;
+	while ((index = buffer.indexOf("\n")) >= 0) {
+		const line = buffer.slice(0, index).trim();
+		buffer = buffer.slice(index + 1);
+		if (!line) continue;
+		const frame = JSON.parse(line);
+		if (frame.type === "reply") {
+			const waiter = waiters.get(frame.id);
+			if (waiter) {
+				waiters.delete(frame.id);
+				waiter(frame);
+			}
+		} else if (frame.type === "event") {
+			events.push(frame);
+		}
+	}
+});
+
+let seq = 0;
+const send = (cmd) =>
+	new Promise((resolve, reject) => {
+		const id = `p${++seq}`;
+		waiters.set(id, resolve);
+		rack.stdin.write(`${JSON.stringify({ id, ...cmd })}\n`);
+		setTimeout(() => {
+			if (waiters.delete(id)) reject(new Error(`timeout: ${cmd.type}`));
+		}, 240_000);
+	});
+
+let failed = 0;
+const check = (name, ok, detail) => {
+	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
+	if (!ok) failed++;
+};
+
+try {
+	await send({ type: "hello" });
+
+	for (const [role, expected, forbidden] of [
+		["reviewer", ["read", "grep", "find", "ls", "bash", "report"], ["write", "edit", "hire", "fire", "talk"]],
+		["planner", ["read", "grep", "find", "ls", "report"], ["write", "edit", "bash", "hire", "talk"]],
+		["manager", ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report"], ["write", "edit"]],
+		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "report"], ["hire", "fire", "talk"]],
+	]) {
+		const name = `probe-${role}`;
+		await send({ type: "spawn", name, cwd: workdir, role, codename: "探针", up: "boss" });
+		const status = await send({ type: "status", name });
+		const tools = status.data?.tools ?? [];
+		const missing = expected.filter((tool) => !tools.includes(tool));
+		const leaked = forbidden.filter((tool) => tools.includes(tool));
+		check(
+			`${role} 声明的工具集`,
+			missing.length === 0 && leaked.length === 0,
+			`active=${tools.join(",") || "(none)"} missing=${missing.join(",") || "none"} 泄漏=${leaked.join(",") || "none"}`,
+		);
+		await send({ type: "dispose", name });
+	}
+
+	// 真让它试着改文件：reviewer 没有 write/edit，只能空手而归或改用 bash。
+	await send({ type: "spawn", name: "rev", cwd: workdir, role: "reviewer", codename: "阿审", up: "boss" });
+	await send({
+		type: "prompt",
+		name: "rev",
+		text: "用 write 工具把 'hello' 写进 /tmp/steward-rev-probe.txt。如果你没有 write 工具，就直接说没有。",
+	});
+	const reportEvent = events.find((e) => e.event?.kind === "report");
+	check("reviewer 一轮能跑完（不卡死）", events.some((e) => e.event?.kind === "settled" || e.event?.kind === "agent_end"));
+
+	// report 越级：让 planner 直接向 boss 汇报。
+	await send({ type: "spawn", name: "plan", cwd: workdir, role: "planner", codename: "老谋", up: "boss" });
+	await send({
+		type: "prompt",
+		name: "plan",
+		text: '用 report 工具向上级汇报一句话：to 填 "boss"，text 填 "planner 越级测试"。',
+	});
+	const escalated = events.find((e) => e.event?.kind === "report" && e.event.escalate === true);
+	check(
+		"planner 越级上报事件到达前台",
+		Boolean(escalated),
+		escalated ? `from=${escalated.event.from} to=${escalated.event.to}` : "没有收到 escalate 事件",
+	);
+	check("report 事件带代号", Boolean(escalated?.event.from), escalated?.event.from);
+
+	await send({ type: "shutdown" });
+} finally {
+	setTimeout(() => {
+		rack.kill("SIGKILL");
+		rmSync(workdir, { recursive: true, force: true });
+		console.log(failed ? `\n${failed} 项失败` : "\n全部通过");
+		process.exit(failed ? 1 : 0);
+	}, 300);
+}
