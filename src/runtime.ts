@@ -14,6 +14,7 @@ import {
 	writeBoard,
 } from "./team.js";
 import { RackPool } from "./host.js";
+import { buildStewardContext } from "./inject.js";
 import { StatusTracker } from "./status.js";
 import { requestHireApproval, type ApprovalRecord } from "./hire.js";
 import {
@@ -78,6 +79,11 @@ export class StewardRuntime {
 	private pending = new Map<string, { target: string; text: string }>();
 	/** 每成员一条串行队列：busy 的 session 不能并发 prompt。 */
 	private queues = new Map<string, Promise<void>>();
+	/** 当前任务、是否已出编制计划、boss 亲自动手的计数。 */
+	private task: string | undefined;
+	private planned = false;
+	private selfEdit: { tool: string; path?: string; at: number } | undefined;
+	private selfEditCount = 0;
 
 	constructor(private readonly options: StewardRuntimeOptions) {
 		this.paths = stewardPaths(options.cwd);
@@ -260,6 +266,8 @@ export class StewardRuntime {
 
 		const taskId = makeTaskId();
 		const reportPath = reportFile(this.paths, taskId);
+		// 派过活就算计划落地了：注入块不再催「先出编制计划」。
+		this.planned = true;
 		this.pending.set(taskId, { target, text });
 		this.tracker.begin(target, taskId);
 		this.options.onChange?.();
@@ -346,6 +354,7 @@ export class StewardRuntime {
 			startedAt,
 			finishedAt: Date.now(),
 			sessionFile: this.pool.sessionOf(target) ?? sessionFile(this.paths, target),
+			selfEdits: this.selfEditCount,
 		});
 		mkdirSync(this.paths.reports, { recursive: true });
 		writeFileSync(reportPath, body, "utf8");
@@ -447,6 +456,21 @@ export class StewardRuntime {
 		saveTeam(this.paths, this.team);
 	}
 
+	/** `/steward cost` 的行：每成员累计 token 与费用。 */
+	costReport(): Array<{ who: string; tokens: number; cost: number }> {
+		this.reload();
+		return Object.values(this.team.members)
+			.map((member) => {
+				const { usage, cost } = this.usageOf(member.name);
+				return {
+					who: `${member.codename}(${member.name})`,
+					tokens: usage.total,
+					cost: cost.total,
+				};
+			})
+			.sort((a, b) => b.cost - a.cost);
+	}
+
 	/** 每成员累计用量（面板 / `/steward cost` 用）。 */
 	usageOf(member: string): { usage: MemberUsage; cost: MemberCost } {
 		const entry = this.team.members[member];
@@ -454,6 +478,52 @@ export class StewardRuntime {
 			usage: { ...ZERO_USAGE, ...(entry?.usage ?? {}) },
 			cost: { ...ZERO_COST, ...(entry?.cost ?? {}) },
 		};
+	}
+
+	/** 记一次 boss 亲自动手（面板亮警示，下一次注入也带这一行）。 */
+	noteSelfEdit(tool: string, path?: string): void {
+		this.selfEdit = { tool, path, at: Date.now() };
+		this.selfEditCount += 1;
+		this.options.onChange?.();
+	}
+
+	/** 最近一次 boss 亲自动手的痕迹（给注入用；太旧就不提了）。 */
+	recentSelfEdit(): { tool: string; path?: string } | undefined {
+		if (!this.selfEdit) return undefined;
+		// 只在最近一分钟内提示，避免一直唠叨。
+		if (Date.now() - this.selfEdit.at > 60_000) return undefined;
+		return { tool: this.selfEdit.tool, path: this.selfEdit.path };
+	}
+
+	get selfEdits(): number {
+		return this.selfEditCount;
+	}
+
+	/** 当前任务（`/steward <任务>` 的那句话）。 */
+	setTask(task: string | undefined): void {
+		this.task = task;
+		this.options.onChange?.();
+	}
+
+	get currentTask(): string | undefined {
+		return this.task;
+	}
+
+	/** 本轮的 boss 状态块（注入用）。 */
+	promptContext(): string {
+		return buildStewardContext({
+			task: this.task,
+			team: this.team,
+			statuses: this.tracker.all(),
+			board: this.readBoard(),
+			planned: this.planned,
+			selfEdit: this.recentSelfEdit(),
+		});
+	}
+
+	/** boss 已经出过编制计划（团队非空 + 至少派过一次活）。 */
+	markPlanned(): void {
+		this.planned = true;
 	}
 
 	/** 读共享黑板（全队可见）。 */
@@ -549,6 +619,8 @@ function renderReport(input: {
 	startedAt: number;
 	finishedAt: number;
 	sessionFile: string;
+	/** boss 自己动手的次数（报告里记一笔）。 */
+	selfEdits: number;
 }): string {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
 	return [
@@ -559,6 +631,7 @@ function renderReport(input: {
 		`- finished: ${new Date(input.finishedAt).toISOString()} (${seconds}s)`,
 		`- session: ${input.sessionFile}`,
 		`- status: ${input.error ? "FAILED" : "done"}`,
+		`- boss 亲自动手: ${input.selfEdits} 次`,
 		"",
 		"## Task",
 		"",

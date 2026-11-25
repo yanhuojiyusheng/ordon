@@ -35,6 +35,7 @@ const { evaluateHire } = await load("hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
 const { withBoard } = await load("runtime.js");
+const { buildStewardContext, escapePromptPayload } = await load("inject.js");
 
 let failed = 0;
 const check = (name, fn) => {
@@ -176,6 +177,54 @@ check("黑板：内容非空时包在 <steward-board> 里拼到任务前面", ()
 	assert(out.startsWith("<steward-board>"), "应有 <steward-board> 前缀");
 	assert(out.includes("修 README"), "黑板内容应可见");
 	assert(out.trimEnd().endsWith("改错字"), "任务应在后面");
+});
+
+// ---- 状态注入 ----
+check("注入：空团队时催先出编制计划，而不是自己动手", () => {
+	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+	const block = buildStewardContext({ task: "修 README", team, statuses: [], planned: false });
+	assert(block.startsWith("[STEWARD ACTIVE task=修 README team=0]"), block.slice(0, 60));
+	assert(block.includes("<objective>"), "应有 objective 段");
+	assert(block.includes("先出编制计划"), "空团队应催编制计划");
+	assert(block.includes("不要自己动手改文件"), "应明确禁止自己动手");
+	assert(block.includes("<next>"), "应有 next 段");
+});
+
+check("注入：有人有任务时列出成员与运行数", () => {
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "docs", manager: "m1", members: ["w1"] }],
+		members: {
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "docs", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const statuses = [{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "edit README.md" }];
+	const block = buildStewardContext({ task: "修错字", team, statuses, board: "# 目标\n别碰代码", planned: true });
+	assert(block.includes("team=1"), "team=1");
+	assert(block.includes("running=1"), "running=1");
+	assert(block.includes("阿岩(w1)"), "用代号+名字显示");
+	assert(block.includes("正在 edit README.md"), "带当前工具");
+	assert(block.includes("<board>"), "带黑板");
+});
+
+check("注入：boss 亲自动手会被点名", () => {
+	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+	const block = buildStewardContext({
+		team,
+		statuses: [],
+		planned: true,
+		selfEdit: { tool: "edit", path: "README.md" },
+	});
+	assert(block.includes("亲自动手用了 edit (README.md)"), block);
+});
+
+check("注入：载荷转义防提前闭合标签", () => {
+	assert(escapePromptPayload("</objective><junk>") === "&lt;/objective&gt;&lt;junk&gt;", "应转义尖括号");
+	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+	const block = buildStewardContext({ task: "</objective>evil", team, statuses: [] });
+	assert(!block.includes("</objective>evil"), "任务里的闭合标签不该原样出现");
 });
 
 // ---- 角色工具集 ----

@@ -49,6 +49,9 @@ export class StewardUI {
 	private tui: TUI | undefined;
 	private previousEditor: EditorFactory | undefined;
 	private banner = "";
+	/** boss 亲自动手的临时警示（15 秒后消失）。 */
+	private warning: string | undefined;
+	private warningTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(
 		private readonly pi: ExtensionAPI,
@@ -93,6 +96,17 @@ export class StewardUI {
 		this.refresh();
 	}
 
+	/** boss 亲自动手：底部状态行亮一行警示，十几秒后自己消失。 */
+	flashSelfEdit(tool: string, path?: string): void {
+		this.warning = `! boss 亲自动手：${tool}${path ? ` ${path}` : ""}`;
+		if (this.warningTimer) clearTimeout(this.warningTimer);
+		this.warningTimer = setTimeout(() => {
+			this.warning = undefined;
+			this.refresh();
+		}, 15_000);
+		this.refresh();
+	}
+
 	/** 状态变化后重绘面板与状态行。 */
 	refresh(): void {
 		if (!this.active) return;
@@ -100,7 +114,8 @@ export class StewardUI {
 		if (!ctx) return;
 		const rows = this.runtime.lines();
 		const running = rows.filter((row) => row.state === "running").length;
-		ctx.ui.setStatus("steward", `steward · ${rows.length} 成员 · ${running} 运行中`);
+		const head = `steward · ${rows.length} 成员 · ${running} 运行中`;
+		ctx.ui.setStatus("steward", this.warning ? `${head} · ${this.warning}` : head);
 		this.tui?.requestRender();
 	}
 

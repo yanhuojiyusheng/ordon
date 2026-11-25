@@ -106,17 +106,23 @@ export default function (pi: ExtensionAPI) {
 		lastCtx = ctx;
 	});
 
-	// boss 只做调度：模式内它自己的写操作一律拦下，把活逼给 worker。
-	// 读类工具（read/grep/find/ls）不拦，派活前后要看代码/验收结果。
-	const BOSS_BLOCKED_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
+	// boss 有全部的权限（用户才是唯一权威），但「亲自动手」必须可见：
+	// 面板亮一行警示，报告里记一笔，下一轮的注入块也会点它一句。不拦工具。
+	const SELF_EDIT_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
 	pi.on("tool_call", async (event) => {
 		if (!ui?.inMode) return;
-		const name = (event as { toolName?: string }).toolName ?? "";
-		if (!BOSS_BLOCKED_TOOLS.has(name)) return;
-		return {
-			block: true,
-			reason: `steward 模式下 boss 不亲自改文件（${name} 已拦截）。用 talk({ target, text }) 把活派给 worker，需要读文件验收可以用 read/grep/find/ls。`,
-		};
+		const record = event as { toolName?: string; args?: Record<string, unknown> };
+		const name = record.toolName ?? "";
+		if (!SELF_EDIT_TOOLS.has(name)) return;
+		const path =
+			typeof record.args?.path === "string"
+				? record.args.path
+				: typeof record.args?.file_path === "string"
+					? record.args.file_path
+					: undefined;
+		runtime?.noteSelfEdit(name, path);
+		ui?.flashSelfEdit(name, path);
+		return undefined;
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -138,11 +144,13 @@ export default function (pi: ExtensionAPI) {
 			switch (sub ?? "") {
 				case "":
 				case "attach": {
+					runtime.setTask(undefined);
 					ui.attach();
 					ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线`, "info");
 					return;
 				}
 				case "start": {
+					runtime.setTask(restText || undefined);
 					ui.enter(restText || undefined);
 					return;
 				}
@@ -180,6 +188,18 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(result.message, result.ok ? "info" : "error");
 					return;
 				}
+				case "cost": {
+					const rows = runtime.costReport();
+					if (rows.length === 0) {
+						ctx.ui.notify("还没有人干过活：团队为空或成员没有跑过任务", "info");
+						return;
+					}
+					ctx.ui.notify(
+						rows.map((row) => `${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}`).join("\n"),
+						"info",
+					);
+					return;
+				}
 				case "fire": {
 					if (!rest[0]) {
 						ctx.ui.notify("用法：/steward fire <name> [name ...]", "warning");
@@ -190,7 +210,10 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				default:
-					ctx.ui.notify(`未知子命令 ${sub}；可用 start/init/attach/exit/status/hire/fire`, "warning");
+					ctx.ui.notify(
+						`未知子命令 ${sub}；可用 start/init/attach/exit/status/hire/fire/cost。想直接派活就直接写任务：/steward 修复 README 的错字`,
+						"warning",
+					);
 			}
 		},
 	});
@@ -333,6 +356,29 @@ export default function (pi: ExtensionAPI) {
 		}
 		return {
 			systemPrompt: `${event.systemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`,
+		};
+	});
+
+	/**
+	 * 每轮请求前插一条隐藏的状态块（仿 pi-goal-x）。
+	 *
+	 * 用 custom 消息而不是改 system prompt：`display:false` 不会刷屏，也不落盘，
+	 * 每轮重新生成，所以面板上看到的团队状态与模型看到的一致。
+	 */
+	pi.on("context_with_system", (event) => {
+		if (!ui?.inMode || !runtime) return;
+		const block = runtime.promptContext();
+		return {
+			messages: [
+				...event.messages,
+				{
+					role: "custom" as const,
+					customType: "steward-context",
+					content: block,
+					display: false,
+					timestamp: 0,
+				},
+			],
 		};
 	});
 
