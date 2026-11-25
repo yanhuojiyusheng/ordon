@@ -222,11 +222,10 @@ export class StewardRuntime {
 		}
 		this.options.onChange?.();
 
-		const note = record.outcome === "approved" ? " (approved)" : "";
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
 		return {
 			ok: true,
-			message: `hired ${hired.length}: ${who} → ${pending[0]?.department ?? "general"} (${record.outcome}${note})`,
+			message: `hired ${hired.length}: ${who} → ${pending[0]?.department ?? "general"} (${record.outcome})`,
 			members: hired,
 		};
 	}

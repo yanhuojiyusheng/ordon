@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 /** 前台与某一个成员的通信把手。 */
@@ -119,7 +120,9 @@ class RackProcess {
 
 	private ensure(): void {
 		if (this.isUp) return;
-		const entry = join(import.meta.dirname, "rack.ts");
+		// 源码运行时是 rack.ts；被 tsc 编过（单测/手工验证）时是 rack.js。
+		const dir = import.meta.dirname;
+		const entry = existsSync(join(dir, "rack.ts")) ? join(dir, "rack.ts") : join(dir, "rack.js");
 		const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "inherit"],
