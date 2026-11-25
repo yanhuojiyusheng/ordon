@@ -2,7 +2,7 @@
 
 给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
 
-Status: **v0.2** — 前台 pi 会话即 boss，通过 `hire` / `fire` / `talk` / `note` 四个工具管理一个进程内 session 团队，`/steward start` 进入 boss 全屏，底部面板实时显示成员状态，完工后落盘报告。
+Status: **v0.3** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、上下边框壳界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费。
 
 ## Install
 
@@ -13,72 +13,139 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 ## 用法
 
 ```bash
-/steward init                      # 生成 .steward/agents/boss.md（可改）
-/steward start 修复 README 里的错字   # 进入 boss 全屏并把任务交给它
-/steward                          # 等同 attach：重新挂上面板
-/steward status                   # 一行一个成员
-/steward hire w1 backend          # 手册招人（boss 自己也能用 hire 工具招）
-/steward fire w1                  # 开除；session 文件保留
-/steward exit                     # 退出模式（esc 也行；有人干活时 esc 会被拦）
+/steward 修复 README 里的错字   # 说完就干：首词不是子命令，整串当任务
+/steward start                  # 只进模式，不给任务
+/steward init                   # 生成 .steward/agents/boss.md（可改）
+/steward                        # 等同 attach：挂上面板，不动当前任务
+/steward status                 # 一行一个成员（代号 · 角色/部门 · 状态 · 当前工具）
+/steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招
+/steward fire w1                # 开除；会话文件保留，同名再招能续上
+/steward cost                   # 每成员累计 token 与费用
+/steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```
 
-进入模式后所有输入都直接给 boss。退出后 boss 仍然在线，只是不再显示面板。
+进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
 
-**模式内 boss 不亲自改文件**：`write` / `edit` / `bash` / `powershell` 会被 `tool_call` 钩子拦下并提示改用 `talk` 派活；`read` / `grep` / `find` / `ls` 不拦，派活前后要看文件、验收结果。这样「派活给 worker」是默认路径，而不是靠 prompt 求 boss 配合。
+## 界面
 
-有人正在干活时 `esc` 会被吞掉（横幅提示「有人在跑」），要强行退出用 `/steward exit`。
+```
+┏ steward · 修复 README 里的错字 ━━━━━━━━━━━━━━━━━━━━━━━━━━━ esc 退出 ┓
+   … 原生聊天区（表格、代码块、工具调用都还是 pi 原生渲染）…
+  ● 阿岩(w1)  [docs]      running · edit README.md
+  ○ 小满(w2)  [docs]      idle
+┗ steward · 2 成员 · 1 运行中 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ esc 退出 ┛
+```
 
-## 三个工具（boss 用）
+- 上框是 `setWidget(…, {placement:"aboveEditor"})`，下框是 `setFooter`；聊天区一行不改（逐条消息加竖线会破坏 markdown）。
+- 编辑器换成主题 accent 色粗边框。`esc` **无条件**退出模式，正在跑的活不受影响。
+- boss 亲自动手时，底框亮一行 `! boss 亲自动手：edit README.md`（15 秒后消失）。
+
+## 角色（工具集是硬限制，不靠 prompt 自律）
+
+| 角色 | 工具集 | 职责 |
+| --- | --- | --- |
+| boss | 前台会话，全套工具 | 评估难度、出编制计划、组建团队、派活、验收 |
+| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report | 带一个部门；只能派活给本部门成员；向上汇报 |
+| worker | read/write/edit/grep/find/bash/ls/report | 干活 |
+| reviewer | read/grep/find/ls/bash/report | 只读 + 跑测试，**没有写权限** |
+| planner | read/grep/find/ls/report | 只读出计划 |
+
+- `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
+- 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
+- 扁平和层级并存：部门只是标签，不招 manager 时成员直接对 boss。
+
+## 命名
+
+每个成员两个名字：
+
+- `name`：稳定 ASCII id（`w1` / `docs`），用于目录与会话文件名。
+- `codename`：真正叫出口的人名（阿岩 / 小满 / 老陈）。岗位名（`docs` / `worker` / `fixer` / `dev` 及带 `bot`/数字后缀的变体）**会被打回**。
+
+面板与对话里一律用 codename，文件系统一律用 name。
+
+## 批量招人 / 开除
+
+```jsonc
+hire({ members: [
+  { name: "w1", codename: "阿岩", role: "worker",   department: "docs" },
+  { name: "w2", codename: "小满", role: "reviewer", department: "docs" }
+]})
+fire({ names: ["w1", "w2"] })
+```
+
+- 审批按**批次总量**算一次：3→6 人只弹 1 个框，列出整批人。
+- 硬上限仍按人算（默认 30），超了整批拒绝。
+
+## boss 用的工具
 
 | 工具 | 作用 |
 | --- | --- |
-| `hire({name, role?, department?})` | 招人。默认 worker，工具集只有 read/write/edit/grep/find/bash/ls（pi 里没有 `glob`，对应工具名是 `find`） |
-| `fire({name})` | 开除。会话文件保留，同名再招能续上 |
-| `talk({target, text, needReply?})` | 派活。**立刻返回 taskId 不阻塞**；完工后报告写到 `.steward/reports/<taskId>.md`，结果以 `[reply from <name>]` 回到 boss 对话 |
-| `note({name, content})` | 写交接笔记到 `.steward/notes/<name>.md` |
+| `hire({ members: [...] })` | 批量招人；整批只弹一次审批 |
+| `fire({ names: [...] })` | 批量开除；会话文件保留，同名再招能续上 |
+| `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到对话 |
+| `note({ name, content })` | 写交接笔记到 `.steward/notes/<name>.md` |
+| `board({ content? })` | 读写共享黑板 `.steward/board.md`（不传就读） |
+
+成员侧另有 `report({ text, to? })`：默认交给直属上级，`to: "boss"` 越级。
+
+## 状态注入（仿 pi-goal-x）
+
+每轮请求前，`context_with_system` 往对话尾部插一条 `display:false` 的 custom 消息，模型每次都能看到、界面上不刷屏、也不落盘：
+
+```
+[STEWARD ACTIVE task=修复 README 里的错字 team=2]
+<objective>修复 README 里的错字</objective>
+<team members=2 running=1>
+- 阿岩(w1) · worker/docs · running 正在 edit README.md
+- 小满(w2) · reviewer/docs · idle
+</team>
+<board># 目标 …</board>
+<next>按计划推进：派活、验收、写 note 收尾。</next>
+```
+
+团队为空或还没派过活时，`<next>` 会明确要求「先出编制计划再招人，不要自己动手改文件」——这是 v0.3 针对「boss 绕过组队直接改文件」的修法。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。
 
 ## 架构
 
-- **前台即 boss**：不为 boss 另开 session。`before_agent_start` 在模式内把 `boss.md` 追加进系统提示，退出即恢复。
+- **前台即 boss**：不为 boss 另开 session。`before_agent_start` 在模式内把 `agents/boss.md` 追加进系统提示，退出即恢复。
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
-- **崩溃自愈**：rack 被 kill 后成员状态 `dead → idle`，进程自动重拉、按 session 文件重放，未跑完的活重试同一 taskId。
-- **招人审批**：增幅 >30% 或总数 >8 弹 `ctx.ui.confirm`（300s 超时）；超时只在「≤30% 且总数 ≤8」的小额度时自批；总数到 30 硬拒。
-- **串行排队**：同一个成员身上连派两条不会撞 `Agent is already processing`，后一条排队等前一条跑完；完工报告按 taskId 各一份。
+- **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
+- **招人审批**：增幅 >30% 或总数 >8 弹 `ctx.ui.confirm`（300s 超时）；超时只在「≤30% 且总数 ≤8」的小额度时自批。
+- **串行排队**：同一个成员身上连派两条不会撞 `Agent is already processing`，后一条等前一条。
 - **双时钟卡死判定**：有工具在跑就以工具为准；无工具时 token 静默 >120s 判 `stuck`，面板显示并在 boss 侧告警一次，不自动杀。
 
 ## 布局
 
 ```
 .steward/
-  agents/boss.md      # boss 人设（可改）
-  team.json           # departments + members 双表
-  status/<name>.json  # 每成员状态
-  reports/<task-id>.md# 每任务报告
-  notes/<name>.md     # 交接笔记
+  agents/boss.md        # boss 人设（可改）
+  board.md              # 共享黑板：boss 写，成员只读（每次派活自动带上）
+  team.json             # departments + members 双表（含 usage/cost 累计）
+  status/<name>.json    # 每成员状态
+  reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
+  notes/<name>.md       # 交接笔记
   sessions/<name>.jsonl # 会话 transcript（不入 git）
-  config.json         # 可选：覆盖 rackSize/maxTeamSize/阈值/超时
+  config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时
 ```
 
-跑两个以上的 boss 之间不共享状态；一个项目目录一套 `.steward/`。
+一个项目目录一套 `.steward/`；两个 boss 之间不共享状态。
 
 ## Develop
 
 ```bash
 pnpm install
-pnpm typecheck
-pnpm dev           # pi -e .
-pnpm e2e           # 在伪终端里真跑一遍 `/steward start 修复 README 里的错字`，逐项断言闭环
+pnpm typecheck      # tsc --noEmit
+pnpm unit           # 纯逻辑自检（codename 校验、批量增删、批次审批、黑板、注入块、角色工具集）
+pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
+pnpm e2e            # tmux 里真跑一遍闭环
+pnpm dev            # pi -e .
 ```
 
-`pnpm e2e` 会新建临时目录、写一个带错字的 README、用真 TUI 跑一遍，然后检查：进了 boss 全屏、招了人、成员跑过工具、报告 status: done、`[reply from …]` 回到对话、README 真的改对了。任一不满足退出码为 1。
+`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 12 项：不带 `start` 也能进模式、上框带任务名、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from …]` 回到对话、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
 
 ## Roadmap
 
-- [ ] reviewer / audit 角色，审批与执行分离
-- [ ] 部门主管层级与跨部门路由
 - [ ] worktree 隔离（并行改同一仓库）
-- [ ] 成本统计
-
-## License
-
-MIT
+- [ ] `/steward log` / `pause` / `tell`
+- [ ] reviewer 必审模式（现在是选审）
+- [ ] 跨部门路由（现在越界派活会报错）

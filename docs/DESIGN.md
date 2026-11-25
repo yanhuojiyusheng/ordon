@@ -35,7 +35,19 @@
 <next>先评估难度：如果任务需要改文件，必须先 hire 组建团队再 talk 派活。</next>
 ```
 
-首轮要求 boss 先出编制计划（招谁、干什么、怎么验收）再动手。团队为空而 boss 亲自动手时：面板亮 `! boss 未组建团队`，报告记一笔。**不拦工具**。
+首轮要求 boss 先出编制计划（招谁、干什么、怎么验收）再动手。boss 亲自动手时（`write`/`edit`/`bash`/`powershell`）：
+底框状态行亮 `! boss 亲自动手：edit README.md`（15 秒后消失），报告里记 `- boss 亲自动手: N 次`，下一轮注入的 `<next>` 点名。**不拦工具**。
+
+实现见 `src/inject.ts` 的 `buildStewardContext()` / `escapePromptPayload()`，注入点在 `src/index.ts` 的 `context_with_system` 处理器。
+状态块形状：
+
+```
+[STEWARD ACTIVE task=… team=N]
+<objective>…</objective>
+<team members=N running=M>- 阿岩(w1) · worker/docs · running 正在 edit README.md</team>
+<board>…</board>
+<next>…</next>
+```
 
 ## 命名
 
@@ -54,7 +66,8 @@
 
 上下边框壳，聊天区保持原生：
 
-- **顶部**：`setHeader` 替换 logo 块，画 `┏━ steward · <任务> ━━━ esc 退出 ┓`（会话开头一次，fullscreen 下随滚动）。
+- **顶部**：`setWidget(KEY, …, {placement:"aboveEditor"})` 画 `┏━ steward · <任务> ━━━ esc 退出 ┓`。
+  注意：**不能用 `setHeader`** —— header 是会话开头的横幅，聊天内容一滚就出可视区（实测裸 pty 里 `┏` 出现 0 次）。
 - **底部**：`setFooter` 常驻 `┗━ steward · N 成员 · M 运行中 ━━━ esc 退出 ┛` + 成员面板（codename / 部门 / 状态 / 当前工具）。
 - **编辑器**：accent 粗边框（注意 `setCustomEditorComponent` 会覆盖 `borderColor`，需在 factory 里重设）。
 - `esc` **无条件退出模式**，后台任务继续跑完，报告照旧写。
@@ -63,7 +76,10 @@
 
 - `/steward <任意文字>`：首词不是子命令就当任务，进入模式并派活。
 - 子命令：`start` / `init` / `attach` / `exit` / `status` / `hire` / `fire` / `cost`。
-- `/steward cost`：每个成员累计 token / 费用（需要 usage 从 rack 透传上来）。
+- `/steward cost`：每个成员累计 token / 费用（usage 从 rack 的 `getSessionStats()` 透传上来；
+  注意 pi 的 `cost` 是**一个美元数**，不是分项对象——早期实现按对象写入，导致 team.json 里全是 0）。
+
+命令路由实现：`src/index.ts` 的 `SUBCOMMANDS` 白名单，首词命中才当子命令。
 
 ## 共享黑板
 
