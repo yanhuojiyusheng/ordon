@@ -92,11 +92,12 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         # 所以这里两条线索都认：状态行的 `N 运行中` 或面板里的 running。
         deadline = time.time() + 90
         while time.time() < deadline:
+            # 先抓再判，避免拿上一轮的旧快照做判断。
+            capture(screen)
             text = open(screen, encoding="utf-8").read()
-            if "running" in text or re.search(r"· [1-9]\d* 运行中", text) or "亲自动手" in text:
+            if "running" in text or re.search(r"· [1-9]\d* 运行中", text):
                 break
             time.sleep(2)
-            capture(screen)
         snapshots["busy"] = open(screen, encoding="utf-8").read()
 
         tm("send-keys", "-t", TMUX_SESSION, "Escape")
