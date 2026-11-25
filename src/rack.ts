@@ -9,6 +9,7 @@
  *   { id, type: "spawn",  name, cwd, sessionFile, role, tools? }
  *   { id, type: "prompt", name, text, streaming?: "steer" | "followUp" }
  *   { id, type: "abort",  name }
+ *   { id, type: "say",    name, text }       —— 追加一条用户消息，不触发新一轮
  *   { id, type: "status", name }
  *   { id, type: "dispose", name }
  *
@@ -152,6 +153,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				await entry.session.abort();
 				entry.busy = false;
 				reply(id, true);
+				return;
+			}
+			case "say": {
+				// 把一条「用户消息」塞进成员会话且不触发新一轮（needReply 的回复走这里）。
+				const entry = requireSession(String(cmd.name));
+				await entry.session.sendUserMessage(String(cmd.text ?? ""), { deliverAs: "followUp" });
+				reply(id, true, { messages: entry.session.messages.length });
 				return;
 			}
 			case "status": {

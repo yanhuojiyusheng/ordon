@@ -1,0 +1,278 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { randomBytes } from "node:crypto";
+import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "./paths.js";
+import { loadConfig } from "./config.js";
+import { ensureDirs, loadTeam, saveTeam, hireMember, fireMember } from "./team.js";
+import { RackPool } from "./host.js";
+import { StatusTracker } from "./status.js";
+import { requestHireApproval, type ApprovalRecord } from "./hire.js";
+import { WORKER_TOOLS } from "./rack-protocol.js";
+import type { Role, StewardConfig, Team, MemberStatus } from "./types.js";
+
+export interface TalkResult {
+	taskId: string;
+	target: string;
+	/** needReply=false 时这里为空，结果稍后以 `[reply from …]` 的形式回到 boss。 */
+	reply: string;
+	reportPath: string;
+}
+
+export interface StewardRuntimeOptions {
+	cwd: string;
+	/** 审批对话框；返回 undefined 表示超时或没有 UI。 */
+	confirm: (title: string, message: string, timeoutMs: number) => Promise<boolean | undefined>;
+	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）。 */
+	deliverToBoss: (text: string) => void;
+	/** 状态或团队发生变化时的钩子，用于刷面板。 */
+	onChange?: () => void;
+	/** 卡死告警。 */
+	onStuck?: (status: MemberStatus) => void;
+}
+
+/**
+ * steward 的运行时：把配置、花名册、rack 池、状态跟踪串起来。
+ *
+ * 这里不碰任何 UI，UI 通过回调注入，方便单独测试。
+ */
+export class StewardRuntime {
+	readonly paths: StewardPaths;
+	readonly config: StewardConfig;
+	readonly pool: RackPool;
+	readonly tracker: StatusTracker;
+	team: Team;
+	/** 最近一次审批记录，面板和日志用。 */
+	lastApproval: ApprovalRecord | undefined;
+	private pending = new Map<string, { target: string; text: string }>();
+
+	constructor(private readonly options: StewardRuntimeOptions) {
+		this.paths = stewardPaths(options.cwd);
+		this.config = loadConfig(this.paths);
+		ensureDirs(this.paths);
+		this.team = loadTeam(this.paths);
+		this.pool = new RackPool({ cwd: options.cwd, rackSize: this.config.rackSize, sessionsDir: this.paths.sessions });
+		this.tracker = new StatusTracker(
+			this.paths,
+			this.config,
+			() => this.options.onChange?.(),
+			(status) => this.options.onStuck?.(status),
+		);
+	}
+
+	/** 启动：给已有成员绑 session 文件、恢复状态、开始双时钟。 */
+	start(): void {
+		for (const member of Object.values(this.team.members)) {
+			this.pool.bindSession(member.name, member.sessionFile);
+		}
+		this.tracker.hydrate();
+		this.tracker.start();
+		this.pool.onMemberEvent((member, event) => this.tracker.observe(member, event));
+	}
+
+	stop(): void {
+		this.tracker.stop();
+		this.pool.shutdown();
+	}
+
+	/** 重新读花名册（面板刷新前调用，文件可能被 boss 或人手改过）。 */
+	reload(): Team {
+		this.team = loadTeam(this.paths);
+		return this.team;
+	}
+
+	private save(): void {
+		saveTeam(this.paths, this.team);
+	}
+
+	members(): string[] {
+		return Object.keys(this.team.members);
+	}
+
+	/** 雇佣。超过阈值走审批，超时降级，超硬上限直接拒。 */
+	async hire(input: { name: string; role?: Role; department?: string }): Promise<{ ok: boolean; message: string }> {
+		const name = assertSafeName(input.name, "member name");
+		this.reload();
+		if (this.team.members[name]) return { ok: false, message: `member "${name}" already exists` };
+
+		const { verdict, record } = await requestHireApproval(
+			this.team,
+			this.config,
+			name,
+			this.options.confirm,
+		);
+		this.lastApproval = record;
+		if (!verdict.allowed) {
+			return { ok: false, message: `hire ${name} refused: ${verdict.reason}` };
+		}
+
+		const department = input.department ?? "general";
+		const member = hireMember(this.team, this.paths, {
+			name,
+			role: input.role ?? "worker",
+			department,
+			manager: this.team.departments.find((d) => d.name === department)?.manager ?? name,
+		});
+		this.save();
+		this.pool.bindSession(name, member.sessionFile);
+		this.tracker.markAlive(name);
+		this.options.onChange?.();
+
+		const note = record.outcome === "approved" ? " (approved)" : record.outcome === "refused-by-cap" ? " (at cap)" : "";
+		return {
+			ok: true,
+			message: `hired ${name} into ${department} (${record.outcome}${note}); tools: ${WORKER_TOOLS.join(", ")}`,
+		};
+	}
+
+	/** 解雇：进程侧 dispose，花名册里删除，session 文件保留。 */
+	async fire(name: string): Promise<{ ok: boolean; message: string }> {
+		this.reload();
+		assertSafeName(name, "member name");
+		if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
+		const kept = this.team.members[name]?.sessionFile ?? sessionFile(this.paths, name);
+
+		await this.pool.abort(name).catch(() => {});
+		fireMember(this.team, this.paths, name);
+		this.save();
+		this.pool.forget(name);
+		this.tracker.drop(name);
+		this.options.onChange?.();
+		return { ok: true, message: `fired ${name}; session file kept at ${kept}` };
+	}
+
+	/**
+	 * 派活 / 传话。
+	 *
+	 * `needReply=false`：后台跑，立刻返回，完成后仍会写报告并通知 boss。
+	 * `needReply=true`：同样不阻塞调用方；回复稍后以 `[reply from <name>]` 用户消息回到 boss。
+	 */
+	async talk(target: string, text: string, needReply = false): Promise<TalkResult> {
+		this.reload();
+		assertSafeName(target, "member name");
+		if (!this.team.members[target]) {
+			const known = this.members().join(", ") || "(none)";
+			throw new Error(`unknown member "${target}"; team: ${known}`);
+		}
+
+		const taskId = makeTaskId();
+		const reportPath = reportFile(this.paths, taskId);
+		this.pending.set(taskId, { target, text });
+		this.tracker.begin(target, taskId);
+		this.options.onChange?.();
+
+		// 不 await：调用方（boss）不该被一次派活卡住。
+		void this.runTask(taskId, target, text, reportPath);
+
+		return {
+			taskId,
+			target,
+			reply: "",
+			reportPath,
+		};
+	}
+
+	private async runTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
+		const startedAt = Date.now();
+		let reply = "";
+		let error: string | undefined;
+		try {
+			reply = await this.pool.prompt(target, text);
+		} catch (cause) {
+			error = (cause as Error).message;
+			// 一次重拉重试：rack 崩了之后 ensureMember 会自动重启进程。
+			try {
+				reply = await this.pool.prompt(target, text);
+				error = undefined;
+			} catch (retry) {
+				error = (retry as Error).message;
+			}
+		}
+
+		this.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
+		if (error) this.tracker.markDead(target, error);
+		this.pending.delete(taskId);
+
+		const body = renderReport({
+			taskId,
+			member: target,
+			task: text,
+			reply,
+			error,
+			startedAt,
+			finishedAt: Date.now(),
+			sessionFile: this.pool.sessionOf(target) ?? sessionFile(this.paths, target),
+		});
+		mkdirSync(this.paths.reports, { recursive: true });
+		writeFileSync(reportPath, body, "utf8");
+		this.options.onChange?.();
+
+		const summary = error ? `[task ${taskId} failed] ${error}` : reply.trim();
+		this.options.deliverToBoss(`[reply from ${target}] (task ${taskId}, report ${basename(reportPath)})\n${summary}`);
+	}
+
+	/** 成员交接笔记（boss 写）。 */
+	writeNotes(name: string, content: string): string {
+		assertSafeName(name, "member name");
+		const path = notesFile(this.paths, name);
+		mkdirSync(this.paths.notes, { recursive: true });
+		writeFileSync(path, content, "utf8");
+		return path;
+	}
+
+	readNotes(name: string): string | undefined {
+		const path = notesFile(this.paths, name);
+		return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+	}
+
+	/** 面板数据：一行一个成员。 */
+	lines(): Array<{ name: string; role: string; department: string; state: string; currentTool?: string; lastText?: string }> {
+		this.reload();
+		return Object.values(this.team.members).map((member) => {
+			const status = this.tracker.get(member.name);
+			return {
+				name: member.name,
+				role: member.role,
+				department: member.department,
+				state: status?.state ?? "idle",
+				...(status?.currentTool ? { currentTool: status.currentTool } : {}),
+				...(status?.lastText ? { lastText: status.lastText.split("\n").pop() } : {}),
+			};
+		});
+	}
+}
+
+function makeTaskId(): string {
+	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+	return `t-${stamp}-${randomBytes(2).toString("hex")}`;
+}
+
+function renderReport(input: {
+	taskId: string;
+	member: string;
+	task: string;
+	reply: string;
+	error?: string;
+	startedAt: number;
+	finishedAt: number;
+	sessionFile: string;
+}): string {
+	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
+	return [
+		`# ${input.taskId}`,
+		"",
+		`- member: ${input.member}`,
+		`- started: ${new Date(input.startedAt).toISOString()}`,
+		`- finished: ${new Date(input.finishedAt).toISOString()} (${seconds}s)`,
+		`- session: ${input.sessionFile}`,
+		`- status: ${input.error ? "FAILED" : "done"}`,
+		"",
+		"## Task",
+		"",
+		input.task,
+		"",
+		"## Result",
+		"",
+		input.error ? `error: ${input.error}` : input.reply.trim() || "(no text returned)",
+		"",
+	].join("\n");
+}

@@ -6,6 +6,8 @@ import { WORKER_TOOLS } from "./rack-protocol.js";
 export interface Host {
 	/** 让成员开工；返回它这一轮的最终文本。 */
 	prompt(name: string, text: string): Promise<string>;
+	/** 往成员会话追加一条用户消息，不触发新一轮。 */
+	say(name: string, text: string): Promise<void>;
 	/** 中断成员当前这一轮。 */
 	abort(name: string): Promise<void>;
 	/** 成员当前是否还活着（session 还在 rack 里）。 */
@@ -273,6 +275,12 @@ export class RackPool implements Host {
 
 	sessionOf(member: string): string | undefined {
 		return this.memberSession.get(member);
+	}
+
+	/** 往成员会话里追加一条用户消息，不会触发新一轮。 */
+	async say(name: string, text: string): Promise<void> {
+		const rack = await this.ensureMember(name);
+		await rack.send({ type: "say", name, text }, 30_000);
 	}
 
 	async prompt(name: string, text: string): Promise<string> {
