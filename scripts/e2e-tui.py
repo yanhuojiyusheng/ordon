@@ -17,7 +17,7 @@
   4. 成员真的跑过工具（面板出现过 `running`）
   5. 有成员在跑时按 esc：模式立刻退出（壳消失）且进程不退出
   6. 退出后任务继续跑完：报告 status: done
-  7. 报告以 `[reply from <name>]` 回到 boss 对话
+  7. 报告以 `[reply from <codename>]` 回到 boss 对话（不是内部 name）
   8. README 里的错字被改掉
 """
 
@@ -99,6 +99,7 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
                 break
             time.sleep(2)
         snapshots["busy"] = open(screen, encoding="utf-8").read()
+        snapshots["busy_at"] = str(time.time())
 
         tm("send-keys", "-t", TMUX_SESSION, "Escape")
         time.sleep(3)
@@ -136,6 +137,47 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
     return snapshots
+
+
+def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
+    """在会话记录里看「讲计划」和「第一次 hire」谁先发生。
+
+    pi 把会话写在 `~/.pi/agent/sessions/--<cwd 转义>--/*.jsonl`；找不到就返回 None，
+    让断言如实报「无法判断」而不是假装通过。
+    """
+    sessions_root = os.environ.get("PI_SESSION_ROOT") or os.path.expanduser("~/.pi/agent/sessions")
+    tag = "--" + cwd.strip("/").replace("/", "-") + "--"
+    folder = os.path.join(sessions_root, tag)
+    if not os.path.isdir(folder):
+        return None, f"没有会话目录 {folder}"
+    files = sorted((f for f in os.listdir(folder) if f.endswith(".jsonl")), reverse=True)
+    if not files:
+        return None, "会话目录是空的"
+    first_hire = None
+    plan_text = None
+    for line in open(os.path.join(folder, files[0]), encoding="utf-8"):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = entry.get("message") or {}
+        if message.get("role") != "assistant":
+            continue
+        for block in message.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "toolCall" and block.get("name") == "hire" and first_hire is None:
+                first_hire = True
+                continue
+            text = block.get("text") if block.get("type") == "text" else ""
+            if text and first_hire is None and plan_text is None:
+                if any(word in text for word in ("编制", "计划", "负责", "验收")):
+                    plan_text = text.strip().splitlines()[0][:60]
+    if first_hire is None:
+        return None, "这一轮根本没招人"
+    if plan_text is None:
+        return False, "第一次 hire 之前没有任何计划文本"
+    return True, f"先讲计划：{plan_text}"
 
 
 def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
@@ -194,6 +236,19 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     finished = snapshots.get("finished", "")
     replies = [ln.strip() for ln in finished.splitlines() if "[reply from" in ln and "reports/" not in ln]
     add("报告回到 boss 对话", bool(replies), replies[0][:90] if replies else "对话里没有 `[reply from …]`")
+
+    # 回执里的人名必须是代号，不能漏出内部 name（codex 审计抓到的真实回归）。
+    everyone = {n: m.get("codename") for n, m in members.items()}
+    bad = [n for n in everyone if f"[reply from {n}]" in finished]
+    add(
+        "回执用代号而不是内部 name",
+        not bad,
+        f"漏出了内部 name：{bad}" if bad else f"对话里只用代号：{list(everyone.values())}",
+    )
+
+    # 编制计划必须先于第一次 hire 出现。
+    planned_ok, planned_detail = planned_before_hire(cwd)
+    add("boss 先出编制计划再招人", planned_ok is True, planned_detail)
 
     cost = snapshots.get("cost", "")
     cost_hit = re.search(r"(\S+\(\S+\))\s+(\d+) tok\s+\$([0-9.]+)", cost)

@@ -45,12 +45,14 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
 | boss | 前台会话，全套工具 | 评估难度、出编制计划、组建团队、派活、验收 |
-| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report | 带一个部门；只能派活给本部门成员；向上汇报 |
+| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report（**没有 write/edit**） | 带一个部门；只能派活给本部门成员；向上汇报 |
 | worker | read/write/edit/grep/find/bash/ls/report | 干活 |
 | reviewer | read/grep/find/ls/bash/report | 只读 + 跑测试，**没有写权限** |
 | planner | read/grep/find/ls/report | 只读出计划 |
 
+- manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker。
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
+- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.steward/sessions/<name>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
 - 扁平和层级并存：部门只是标签，不招 manager 时成员直接对 boss。
 

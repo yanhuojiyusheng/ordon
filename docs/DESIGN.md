@@ -11,10 +11,10 @@
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
 | boss | 前台会话，全套工具 | 评估难度、组建团队、拆活、派活、验收；**不强制拦截**，但"亲自动手"必须可见 |
-| manager（部长） | read/grep/find/ls + talk/hire/fire/note/report | 部门负责人：收 boss 的活、拆给本部门成员、向上汇报 |
-| worker | read/write/edit/grep/find/bash/ls | 干活 |
-| reviewer | read/grep/find/ls + bash | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由 |
-| planner | read/grep/find/ls | 只读出计划；**可越级上报**给 boss（绕过 manager） |
+| manager（部长） | read/grep/find/ls/bash + talk/hire/fire/note/report（**无 write/edit**） | 部门负责人：收 boss 的活、拆给本部门成员、向上汇报 |
+| worker | read/write/edit/grep/find/bash/ls + report | 干活 |
+| reviewer | read/grep/find/ls/bash + report | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由 |
+| planner | read/grep/find/ls + report | 只读出计划；**可越级上报**给 boss（绕过 manager） |
 
 规则：
 - reviewer / planner 可以越级上报（`report({ to: "boss", text })`），不经 manager。

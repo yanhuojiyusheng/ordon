@@ -329,7 +329,13 @@ class RackProcess {
 		this.fireCrash(`rack ${rackName} killed externally`, alive);
 	}
 
+	/** 有没有真的拉起过子进程（没拉起就不用发 shutdown）。 */
+	get isSpawned(): boolean {
+		return this.child !== undefined;
+	}
+
 	shutdown(): void {
+		if (!this.child) return;
 		void this.send({ type: "shutdown" }, 2000)
 			.catch(() => {})
 			.finally(() => this.kill());

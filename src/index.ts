@@ -362,7 +362,7 @@ export default function (pi: ExtensionAPI) {
 		name: "talk",
 		label: "Talk",
 		description:
-			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .steward/reports/<taskId>.md 并以 [reply from <name>] 回到对话里。",
+			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .steward/reports/<taskId>.md 并以 [reply from <codename>] 回到对话里。",
 		parameters: Type.Object({
 			target: Type.String({ description: "成员名" }),
 			text: Type.String({ description: "要对方做的事" }),
@@ -377,7 +377,7 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: `已派给 ${result.target}，taskId=${result.taskId}。完工后报告写到 ${result.reportPath}，结果会以 [reply from ${result.target}] 回来。`,
+							text: `已派给 ${runtime.codenameOf(result.target)}，taskId=${result.taskId}。完工后报告写到 ${result.reportPath}，结果会以 [reply from ${runtime.codenameOf(result.target)}] 回来。`,
 						},
 					],
 					details: result,

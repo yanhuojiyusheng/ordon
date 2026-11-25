@@ -253,7 +253,7 @@ export class StewardRuntime {
 	 * 派活 / 传话。
 	 *
 	 * `needReply=false`：后台跑，立刻返回，完成后仍会写报告并通知 boss。
-	 * `needReply=true`：同样不阻塞调用方；回复稍后以 `[reply from <name>]` 用户消息回到 boss。
+	 * `needReply=true`：同样不阻塞调用方；回复稍后以 `[reply from <codename>]` 用户消息回到 boss。
 	 */
 	async talk(target: string, text: string, needReply = false): Promise<TalkResult> {
 		this.reload();
@@ -360,7 +360,16 @@ export class StewardRuntime {
 		this.options.onChange?.();
 
 		const summary = error ? `[task ${taskId} failed] ${error}` : reply.trim();
-		this.options.deliverToBoss(`[reply from ${target}] (task ${taskId}, report ${basename(reportPath)})\n${summary}`);
+		// 对话里一律用代号称呼人；name 是文件系统用的 id，不该露给用户看。
+		this.options.deliverToBoss(
+			`[reply from ${this.codenameOf(target)}] (task ${taskId}, report ${basename(reportPath)})\n${summary}`,
+		);
+	}
+
+	/** 成员的对外称呼：codename 优先，缺了才退回 name。 */
+	codenameOf(name: string): string {
+		const member = this.team.members[name];
+		return member?.codename?.trim() || name;
 	}
 
 	/** 成员交接笔记（boss 写）。 */
@@ -386,7 +395,7 @@ export class StewardRuntime {
 	private deliverReport(event: ReportEvent): void {
 		const header = event.escalate
 			? `[reply from ${event.from}] (越级上报）`
-			: `[reply from ${event.from}] (上报给 ${event.to}）`;
+			: `[reply from ${event.from}] (上报给 ${this.codenameOf(event.to)}）`;
 		if (event.to === "boss") {
 			this.options.deliverToBoss(`${header}\n${event.text}`);
 			return;
