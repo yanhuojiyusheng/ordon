@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
-"""端到端验收：在真 TUI 里跑 `/steward start 修复 README 里的错字`，检查闭环。
+"""端到端验收：在真 TUI 里跑 `/steward 修复 README 里的错字`，检查闭环。
 
 用法：
     python3 scripts/e2e-tui.py            # 临时目录里跑，跑完保留现场并打印路径
     python3 scripts/e2e-tui.py --keep DIR # 指定工作目录
 
+为什么用 tmux 而不是裸 pty：
+  裸 pty 只能拿到「终端写入了什么」，退出模式后重绘的画面会混在历史输出里，
+  分不清某个边框是「现在还在」还是「刚刚被擦掉」。tmux capture-pane 拿的是
+  整个屏幕的当前快照，能真正断言「esc 之后壳没了」。
+
 检查项（任一不满足则退出码非 0）：
-  1. 进入 boss 全屏（首行是 `┏ steward · <任务>` 边框）
-  2. boss 招了人（.steward/team.json 有 members）
-  3. 成员真的跑过工具（面板出现过 `running · <tool>`）
-  4. 完工报告存在且 status: done
-  5. 报告以 `[reply from <name>]` 回到 boss 对话
-  6. README 里的错字被改掉
+  1. 不带 start 也能进模式：出现 `┏ steward · <任务>` 上边框
+  2. 底框 `┗ steward · … ┛` 出现
+  3. boss 招了人（.steward/team.json 有 members，且都有 codename）
+  4. 成员真的跑过工具（面板出现过 `running`）
+  5. 有成员在跑时按 esc：模式立刻退出（壳消失）且进程不退出
+  6. 退出后任务继续跑完：报告 status: done
+  7. 报告以 `[reply from <name>]` 回到 boss 对话
+  8. README 里的错字被改掉
 """
 
 import argparse
 import json
 import os
-import pty
 import re
-import select
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,75 +44,150 @@ def strip_ansi(raw: str) -> str:
     return s.replace("\r", "\n")
 
 
-def drive(cwd: str, screen: str, budget: int) -> None:
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(cwd)
-        os.execvp("pi", ["pi", "-ne", "-e", REPO])
+TMUX_SESSION = "steward-e2e"
 
-    buf = []
 
-    def pump(seconds: float) -> None:
-        end = time.time() + seconds
-        while time.time() < end:
-            ready, _, _ = select.select([fd], [], [], 0.2)
-            if not ready:
-                continue
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                return
-            if not chunk:
-                return
-            buf.append(chunk)
+def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["tmux", *args], check=check, capture_output=True, text=True)
 
-    pump(12)
-    os.write(fd, f"/steward start {TASK}\r".encode())
-    pump(5)
-    pump(budget)  # 等 boss 招人、派活、worker 干活
-    os.write(fd, b"y")  # 万一弹审批框
-    pump(60)
-    os.write(fd, b"\x1b")
-    pump(3)
-    os.write(fd, b"/exit\r")
-    pump(3)
 
+def capture(screen: str) -> None:
+    """把当前屏幕整屏快照写进 screen（不追加，覆盖式取最后一次）。"""
+    out = tm("capture-pane", "-p", "-t", TMUX_SESSION)
     with open(screen, "w", encoding="utf-8") as fh:
-        fh.write(b"".join(buf).decode("utf-8", "replace"))
+        fh.write(out.stdout)
 
 
-def check(cwd: str, screen: str) -> list[tuple[str, bool, str]]:
-    text = strip_ansi(open(screen, encoding="utf-8", errors="replace").read())
-    lines = [ln.strip() for ln in text.splitlines()]
-    steward = os.path.join(cwd, ".steward")
-    results = []
+def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
+    """在 tmux 里真跑一遍，返回几个关键时刻的屏幕快照。"""
+    snapshots: dict[str, str] = {}
+    tm("kill-session", "-t", TMUX_SESSION, check=False)
+    tm(
+        "new-session",
+        "-d",
+        "-s",
+        TMUX_SESSION,
+        "-x",
+        "120",
+        "-y",
+        "45",
+        "-c",
+        cwd,
+        f"pi -ne -e {REPO}",
+    )
+    try:
+        time.sleep(9)  # 等 pi 起来并完成首屏渲染
+        # 关键：不带 start。首词不是子命令就当任务。
+        tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}", "C-m")
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            time.sleep(2)
+            capture(screen)
+            snapshots["entered"] = open(screen, encoding="utf-8").read()
+            if "┏ steward ·" in snapshots["entered"]:
+                break
+
+        # 等有人真的开始干活，再按 esc。
+        # 注意：面板每 15 秒才重绘一次，而「状态行」(setStatus) 是每次事件都刷的，
+        # 所以这里两条线索都认：状态行的 `N 运行中` 或面板里的 running。
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            text = open(screen, encoding="utf-8").read()
+            if "running" in text or re.search(r"· [1-9]\d* 运行中", text) or "亲自动手" in text:
+                break
+            time.sleep(2)
+            capture(screen)
+        snapshots["busy"] = open(screen, encoding="utf-8").read()
+
+        tm("send-keys", "-t", TMUX_SESSION, "Escape")
+        time.sleep(3)
+        capture(screen)
+        snapshots["after_esc"] = open(screen, encoding="utf-8").read()
+        snapshots["alive_after_esc"] = "true" if tm("has-session", "-t", TMUX_SESSION, check=False).returncode == 0 else "false"
+
+        # 退出模式后任务继续：等报告落盘。
+        deadline = time.time() + budget
+        reports_dir = os.path.join(cwd, ".steward", "reports")
+
+        def done_reports() -> list[str]:
+            if not os.path.isdir(reports_dir):
+                return []
+            out = []
+            for name in os.listdir(reports_dir):
+                if not name.endswith(".md"):
+                    continue
+                if "status: done" in open(os.path.join(reports_dir, name), encoding="utf-8").read():
+                    out.append(name)
+            return out
+
+        while time.time() < deadline:
+            if done_reports():
+                break
+            time.sleep(3)
+        time.sleep(5)
+        capture(screen)
+        snapshots["finished"] = open(screen, encoding="utf-8").read()
+    finally:
+        tm("kill-session", "-t", TMUX_SESSION, check=False)
+    return snapshots
+
+
+def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
+    results: list[tuple[str, bool, str]] = []
 
     def add(name: str, ok: bool, detail: str) -> None:
         results.append((name, ok, detail))
 
-    banner = next((ln for ln in lines if ln.startswith("┏ steward ·")), "")
-    add("进入 boss 全屏", bool(banner), banner[:70] or "没找到 `┏ steward · …` 边框")
+    entered = snapshots.get("entered", "")
+    header = next((ln.strip() for ln in entered.splitlines() if "┏ steward ·" in ln), "")
+    add("不带 start 也能进模式", bool(header), header[:100] or "没找到 `┏ steward · …` 上边框")
+    add(
+        "上边框带任务名",
+        TASK in header,
+        header[:100] if TASK in header else f"边框里没有任务名：{header[:100]}",
+    )
+    footer = next((ln.strip() for ln in entered.splitlines() if "┗ steward ·" in ln), "")
+    add("底框 `┗ steward · … ┛` 出现", bool(footer), footer[:100] or "没找到下边框")
 
+    steward = os.path.join(cwd, ".steward")
     team_path = os.path.join(steward, "team.json")
-    members = []
+    members = {}
     if os.path.exists(team_path):
-        members = list(json.load(open(team_path, encoding="utf-8")).get("members", {}))
-    add("boss 招了人", bool(members), f"members={members}" if members else "team.json 不存在或为空")
+        members = json.load(open(team_path, encoding="utf-8")).get("members", {})
+    named = {name: m.get("codename") for name, m in members.items()}
+    add("boss 招了人", bool(members), f"members={list(members)}" if members else "team.json 不存在或为空")
+    add(
+        "每个人都带代号",
+        bool(members) and all(named.values()),
+        f"codename={named}" if members else "没有人",
+    )
 
-    tools_seen = sorted({m.group(1) for ln in lines for m in [re.search(r"running\s+·\s+(\w+)", ln)] if m})
-    add("成员跑过工具", bool(tools_seen), f"面板出现过的 tool: {tools_seen}" if tools_seen else "面板从未出现 `running · <tool>`")
+    busy = snapshots.get("busy", "")
+    seen_running = "running" in busy or bool(re.search(r"· [1-9]\d* 运行中", busy))
+    detail = "面板/状态行里有运行中" if seen_running else "从未看到运行中"
+    add("出现 running（成员在干活）", seen_running, detail)
+
+    after_esc = snapshots.get("after_esc", "")
+    shell_gone = "┏ steward ·" not in after_esc and "┗ steward ·" not in after_esc
+    add("esc 立刻退出模式", shell_gone, "按 esc 后壳消失" if shell_gone else "按 esc 后边框还在")
+    add(
+        "esc 没有杀掉 pi（后台继续）",
+        snapshots.get("alive_after_esc") == "true",
+        f"has-session={snapshots.get('alive_after_esc')}",
+    )
 
     reports_dir = os.path.join(steward, "reports")
-    reports = sorted(os.listdir(reports_dir)) if os.path.isdir(reports_dir) else []
+    reports = sorted(n for n in os.listdir(reports_dir) if n.endswith(".md")) if os.path.isdir(reports_dir) else []
     done = []
     for name in reports:
         body = open(os.path.join(reports_dir, name), encoding="utf-8").read()
         if "status: done" in body:
             done.append(name)
-    add("完工报告 status: done", bool(done), f"{done}" if done else f"reports={reports}")
+    add("退出后任务跑完（报告 status: done）", bool(done), f"{done}" if done else f"reports={reports}")
 
-    replies = sorted({ln for ln in lines if ln.startswith("[reply from")})
-    add("报告回到 boss 对话", bool(replies), replies[0][:80] if replies else "对话里没有 `[reply from …]`")
+    finished = snapshots.get("finished", "")
+    replies = [ln.strip() for ln in finished.splitlines() if "[reply from" in ln and "reports/" not in ln]
+    add("报告回到 boss 对话", bool(replies), replies[0][:90] if replies else "对话里没有 `[reply from …]`")
 
     readme = open(os.path.join(cwd, "README.md"), encoding="utf-8").read()
     add("README 错字已修", "hello world" in readme, readme.strip().replace("\n", " ⏎ "))
@@ -129,9 +210,9 @@ def main() -> int:
 
     print(f"工作目录: {cwd}")
     print(f"屏幕记录: {screen}")
-    drive(cwd, screen, args.budget)
+    snapshots = drive(cwd, screen, args.budget)
 
-    results = check(cwd, screen)
+    results = check(cwd, screen, snapshots)
     print()
     for name, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")

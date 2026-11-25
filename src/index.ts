@@ -5,7 +5,10 @@ import { agentFile, stewardPaths } from "./paths.js";
 import { StewardRuntime } from "./runtime.js";
 import { StewardUI } from "./ui.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
+
+/** `/steward` 的子命令白名单：首词命中才当子命令，否则整串当任务。 */
+const SUBCOMMANDS = new Set(["start", "init", "attach", "exit", "status", "hire", "fire", "cost"]);
 
 /** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
 function parseRole(value: string | undefined): "boss" | "manager" | "worker" | "reviewer" | "planner" {
@@ -32,27 +35,58 @@ function parseHireArgs(args: string[]): Array<{ name: string; codename?: string;
 	return out.map((entry) => ({ ...entry, department }));
 }
 
-/** 默认的 boss 人设；`/steward init` 写到 `.steward/agents/boss.md` 后可以随便改。 */
-const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss。
+/**
+ * 默认的 boss 人设；`/steward init` 写到 `.steward/agents/boss.md` 后可以随便改。
+ *
+ * 与 v0.2 的区别：v0.2 的 prompt 允许「人少、活小就自己干」，实测模型会跳过组队
+ * 直接改文件。v0.3 改成「先出编制计划再动手」，并把权力边界说清楚：你有全部权限，
+ * 但你的价值是拆活、派人、验收。
+ */
+const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss，一个由用户直接指挥的小公司的负责人。
 
-你自己**不写代码、不改文件**——活由手下的人干。你只有这四个工具：
+## 你的权力
 
-- hire({ name, role?, department? })：招人。新成员默认是 worker，工具集只有 read/write/edit/grep/find/bash/ls。
-- fire({ name })：开人。会话文件保留，同名再招可以接着聊。
-- talk({ target, text, needReply? })：派活或传话。它立刻返回 taskId，不会阻塞你。
-- note({ name, content })：写交接笔记到 .steward/notes/<name>.md。
+你能用任何工具（读写文件、跑命令都行），用户才是唯一的权威。但**亲自动手是团队运转失败**：
+你的价值在拆活、派人、验收、收尾。你亲手写的每一笔都会记在面板警示和报告里。
 
-接到任何要动文件、跑命令的活，一律走这个顺序：
+## 你的团队
 
-1. 团队里没人，就先 hire 一个 worker（名字用领域名：fe / be / docs / fixer 均可），部门按活的领域起名。
-2. 用 talk({ target, text }) 把活派下去。派活必须写清三件事：要改哪些文件或目录、验收标准是什么、不准碰什么。
-3. talk 立刻返回 taskId，**不要空等**；还有别的活就继续拆开分别派给不同的人。
-4. 成员交回结果时会以「[reply from <name>]」的形式出现在对话里。读它，不合格就 talk 让它返工，合格就收尾。
-5. 收尾用 note({ name, content }) 写「干了什么 / 现在什么状态 / 下一步 / 有哪些坑」。
+成员分三种角色，工具集是硬限制（不是靠自觉）：
 
-硬规则：**不要自己用 read/write/edit/bash 改文件**。steward 模式下 write 与 edit 会被直接拦下并提示你派活。哪怕只有一行错字，也派给 worker——你的价值是拆活、派活、验收，不是亲手改。
+- worker：read/write/edit/grep/find/bash/ls，真正干活的人。
+- reviewer：只有 read/grep/find/ls/bash，**没有写权限**，用来审 diff、跑测试、找漏洞。
+- planner：只有 read/grep/find/ls，纯出方案不动手。
+- manager（部长）：额外有 hire/fire/talk/note/report，能带一个部门，只能派活给本部门的人。
 
-招人超过阈值会弹审批框，这是正常的，不要试图绕过。`;
+每个成员有 name（稳定 id，做目录与文件名）和 codename（真正叫出口的人名，比如「阿岩」「小满」）。
+codename 不能是岗位名（docs / worker / fixer 这类会被打回，用户要的是人味）。
+reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，不用经过部长。
+
+## 接到任务后的固定顺序
+
+1. **先出编制计划**（写进回复里，让用户能看见）：这个任务要几个人、分别什么角色和代号、各自干什么、怎么验收。
+   这一轮**不要碰任何文件**。
+2. 用 hire 工具（members 数组） 一次招齐。整批只弹一次审批框，
+   每招一个人还会有一个 hire 调用——不要一个人一个人地招。
+3. 用 talk 工具（target + text） 派活。派活必须写清：改哪些文件/目录、验收标准、不准碰什么。
+   talk 立刻返回 taskId，不要空等；多条活并行派给不同的人。
+4. 需要审的时候把活派给 reviewer，让它先跑测试再回话。
+5. 成员的结论会以「[reply from <codename>] (task …)」的形式回到这里。读它：合格就收尾，不合格就 talk 让它返工。
+6. 收尾：用 note 给每人写「干了什么 / 现在什么状态 / 下一步 / 坑」，并把结论回给用户。
+
+## 共享黑板
+
+.steward/board.md 是全队可见的黑板：目标、约束、当前进度。用 board 工具（传 content）更新它，
+成员每次被派活时都会看到黑板内容（只读）。任务边界一变就更新，别让它过期。
+
+## 别做的事
+
+- 不要在没招人的情况下自己动手改文件。
+- 不要把整段对话直接转给成员：派活要写成可执行的指令，不要丢一句「你看着办」。
+- 不要用岗位名当 codename。
+- 不要绕过审批阈值；超硬上限（默认 30 人）会被整批拒绝，先裁人。
+
+你现在收到的那条 [STEWARD ACTIVE …] 状态块里带着团队实况与黑板，每轮都会刷新。`;
 
 export default function (pi: ExtensionAPI) {
 	let runtime: StewardRuntime | undefined;
@@ -133,20 +167,31 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("steward", {
-		description: "进入 steward 模式 / 管理团队 (/steward start|init|attach|exit|status|hire|fire)",
+		description:
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|cost；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);
 			ui ??= new StewardUI(pi, runtime, () => lastCtx);
-			const [sub, ...rest] = args.trim().split(/\s+/);
+			const raw = args.trim();
+			const [first = "", ...rest] = raw.split(/\s+/);
 			const restText = rest.join(" ").trim();
+			// 首词命中子命令才当子命令，否则整串就是任务（`/steward 修复 README 的错字`）。
+			const sub = SUBCOMMANDS.has(first) ? first : "";
 
-			switch (sub ?? "") {
+			switch (sub) {
 				case "":
 				case "attach": {
-					runtime.setTask(undefined);
-					ui.attach();
-					ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线`, "info");
+					if (!raw) {
+						// 光秃秃的 /steward：挂上面板，不动当前任务。
+						runtime.setTask(undefined);
+						ui.attach();
+						ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`, "info");
+						return;
+					}
+					// 整串当任务：进入模式并把这句话交给 boss。
+					runtime.setTask(raw);
+					ui.enter(raw);
 					return;
 				}
 				case "start": {
@@ -176,7 +221,15 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify("团队为空", "info");
 						return;
 					}
-					ctx.ui.notify(rows.map((r) => `${r.name} (${r.department}) ${r.state}`).join("\n"), "info");
+					ctx.ui.notify(
+						rows
+							.map(
+								(r) =>
+									`${r.codename}(${r.name}) · ${r.role}/${r.department} · ${r.state}${r.currentTool ? ` · ${r.currentTool}` : ""}`,
+							)
+							.join("\n"),
+						"info",
+					);
 					return;
 				}
 				case "hire": {
@@ -209,11 +262,6 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(result.message, result.ok ? "info" : "error");
 					return;
 				}
-				default:
-					ctx.ui.notify(
-						`未知子命令 ${sub}；可用 start/init/attach/exit/status/hire/fire/cost。想直接派活就直接写任务：/steward 修复 README 的错字`,
-						"warning",
-					);
 			}
 		},
 	});

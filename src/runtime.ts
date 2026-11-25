@@ -539,12 +539,21 @@ export class StewardRuntime {
 	}
 
 	/** 面板数据：一行一个成员。 */
-	lines(): Array<{ name: string; role: string; department: string; state: string; currentTool?: string; lastText?: string }> {
+	lines(): Array<{
+		name: string;
+		codename: string;
+		role: string;
+		department: string;
+		state: string;
+		currentTool?: string;
+		lastText?: string;
+	}> {
 		this.reload();
 		return Object.values(this.team.members).map((member) => {
 			const status = this.tracker.get(member.name);
 			return {
 				name: member.name,
+				codename: member.codename || member.name,
 				role: member.role,
 				department: member.department,
 				state: status?.state ?? "idle",

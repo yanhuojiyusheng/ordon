@@ -6,6 +6,7 @@ import type { StewardRuntime } from "./runtime.js";
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
 const PANEL_KEY = "steward-panel";
+const HEADER_KEY = "steward-header";
 /** 底部至少留一行的状态行；更多成员时按需增长，最多这么多行。 */
 const MAX_PANEL_ROWS = 12;
 
@@ -42,13 +43,14 @@ function fitLine(left: string, right: string, width: number, fill = "─"): stri
  * steward 模式的界面层。
  *
  * 前台会话本身就是 boss，因此「进入模式」只改外观与提示注入：
- * 编辑框换成彩色粗边框、横幅显示当前状态、编辑器下方挂成员面板；退出即全部还原。
+ * 顶部换成一整行 `┏━ steward · <任务> ━ esc 退出 ┓`，底部 footer 变成
+ * `成员行…` + `┗━ N 成员 · M 运行中 ━ esc 退出 ┛`，编辑器边框染成 accent 色。
+ * chat 区保持 pi 原生渲染。退出时三处一起还原。
  */
 export class StewardUI {
 	private active = false;
 	private tui: TUI | undefined;
 	private previousEditor: EditorFactory | undefined;
-	private banner = "";
 	/** boss 亲自动手的临时警示（15 秒后消失）。 */
 	private warning: string | undefined;
 	private warningTimer: ReturnType<typeof setTimeout> | undefined;
@@ -65,7 +67,6 @@ export class StewardUI {
 
 	/** 进入 steward 模式。`task` 非空时同时把它作为第一条指令发给 boss。 */
 	enter(task?: string): void {
-		if (task) this.banner = task;
 		if (!this.active) {
 			this.active = true;
 			this.apply();
@@ -81,6 +82,8 @@ export class StewardUI {
 		const ctx = this.getCtx();
 		if (!ctx) return;
 		ctx.ui.setWidget(PANEL_KEY, undefined);
+		ctx.ui.setWidget(HEADER_KEY, undefined);
+		ctx.ui.setFooter(undefined);
 		ctx.ui.setEditorComponent(this.previousEditor);
 		this.previousEditor = undefined;
 		ctx.ui.setStatus("steward", undefined);
@@ -128,9 +131,8 @@ export class StewardUI {
 		}
 
 		this.previousEditor = ctx.ui.getEditorComponent();
-		const banner = () => this.banner;
+		// esc 无条件退出模式：后台任务继续跑完，报告照旧写。
 		const escape = () => {
-			if (this.runtime.busy()) return false;
 			this.exit();
 			return true;
 		};
@@ -138,43 +140,43 @@ export class StewardUI {
 		const themeOf = () => ctx.ui.theme;
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			this.tui = tui;
-			return new StewardEditor(tui, theme, keybindings, {
-				banner,
-				escape,
-				themeOf,
-				blocked: () => this.runtime.busy(),
-			});
+			return new StewardEditor(tui, theme, keybindings, { escape, themeOf });
 		});
 
+		// 上边框：贴在编辑器正上方（`aboveEditor`）。
+		// 不能用 setHeader：它替换的是会话开头的横幅，一旦聊天内容把它顶出可视区
+		// 就再也画不出来了（实测 `┏` 一次都没出现）。widget 在 live region 里，随时可重绘。
 		ctx.ui.setWidget(
-			PANEL_KEY,
+			HEADER_KEY,
 			(tui, theme) => {
 				this.tui = tui;
-				return new StewardPanel(this.runtime, theme);
+				return new StewardHeader(this.runtime, theme);
 			},
-			{ placement: "belowEditor" },
+			{ placement: "aboveEditor" },
 		);
+
+		// 下边框 + 成员面板：自带底部一行 ┗━ … ┛，上面的成员行由面板画。
+		ctx.ui.setFooter((tui, theme) => {
+			this.tui = tui;
+			return new StewardFooter(this.runtime, theme);
+		});
 	}
 }
 
 /** 带彩色粗边框与横幅的编辑框。 */
 export class StewardEditor extends CustomEditor {
-	private readonly banner: () => string;
 	private readonly escape: () => boolean;
 	private readonly themeStyle: EditorTheme;
-	private readonly blocked: () => boolean;
 
 	constructor(
 		tui: TUI,
 		theme: EditorTheme,
 		keybindings: KeybindingsManager,
-		options: { banner: () => string; escape: () => boolean; themeOf: () => Theme; blocked: () => boolean },
+		options: { escape: () => boolean; themeOf: () => Theme },
 	) {
 		super(tui, theme, keybindings, { paddingX: 0 });
 		this.themeStyle = theme;
-		this.banner = options.banner;
 		this.escape = options.escape;
-		this.blocked = options.blocked;
 		// 边框换成主题 accent 色，一眼能看出还在 steward 模式里。
 		this.borderColor = (text: string) => {
 			try {
@@ -185,15 +187,10 @@ export class StewardEditor extends CustomEditor {
 		};
 	}
 
-	/** esc 被拦住时横幅上要说明原因，否则用户会以为键坏了。 */
-	private escapeBlocked(): boolean {
-		return this.blocked();
-	}
-
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape")) {
-			// 有人在跑就不退出：按键被吞掉（不能落到 CustomEditor，否则会触发它自己的退出），
-			// 横幅上写着「（有人在跑）」，要强行退用 /steward exit。
+			// 无论有没有人在跑，esc 都只退出 steward 模式（不落到 CustomEditor，
+			// 否则会触发 pi 自己的退出流程）。后台任务不受影响。
 			this.escape();
 			return;
 		}
@@ -201,19 +198,82 @@ export class StewardEditor extends CustomEditor {
 	}
 
 	render(width: number): string[] {
-		const lines = super.render(width);
-		if (lines.length < 2 || width < 8) return lines;
-
-		const title = this.banner() ? ` steward · ${this.banner()} ` : " steward · boss ";
-		const hint = ` esc 退出${this.escapeBlocked() ? "（有人在跑）" : ""} `;
-		lines[0] = fitLine(title, hint, width - 2, "━");
-		lines[0] = `┏${lines[0]}┓`;
-		lines[lines.length - 1] = `┗${"━".repeat(width - 2)}┛`;
-		return lines;
+		// 只保留编辑器自己的边框（accent 色）。壳的上下沿由 header/footer 画，
+		// 这里不再叠加第二层框，否则会出现「双框」。
+		return super.render(width);
 	}
 }
 
-/** 成员状态面板，挂在编辑器下方。 */
+/** 上边框：`┏━ steward · <任务> ━━━ esc 退出 ┓`。 */
+export class StewardHeader implements Component {
+	constructor(
+		private readonly runtime: StewardRuntime,
+		private readonly theme: Theme,
+	) {}
+
+	render(width: number): string[] {
+		const paint = (color: string, text: string) => {
+			try {
+				return this.theme.fg(color as never, text);
+			} catch {
+				return text;
+			}
+		};
+		const task = this.runtime.currentTask;
+		const left = task ? ` steward · ${task} ` : " steward · boss ";
+		const right = " esc 退出 ";
+		const inner = width - 2;
+		if (inner <= 0) return [];
+		const body = fitLine(left, right, inner, "━");
+		return [paint("accent", `┏${body}┓`)];
+	}
+
+	invalidate(): void {}
+}
+
+/** 下边框 + 成员面板：成员行在上，最后一行是 `┗━ … ┛`。 */
+export class StewardFooter implements Component {
+	constructor(
+		private readonly runtime: StewardRuntime,
+		private readonly theme: Theme,
+	) {}
+
+	render(width: number): string[] {
+		const paint = (color: string, text: string) => {
+			try {
+				return this.theme.fg(color as never, text);
+			} catch {
+				return text;
+			}
+		};
+		const rows = this.runtime.lines();
+		const running = rows.filter((row) => row.state === "running").length;
+		const out: string[] = [];
+
+		// 成员行：代号（名字）· 部门 · 状态 · 当前工具。
+		const visible = rows.slice(0, MAX_PANEL_ROWS);
+		for (const row of visible) {
+			const { icon, color } = stateStyle(row.state);
+			const who = `${row.codename}(${row.name})`.padEnd(16);
+			const dept = `[${row.department}]`.padEnd(12);
+			const tool = row.currentTool ? ` · ${row.currentTool}` : "";
+			out.push(paint(color, ` ${icon} ${who}${dept}${row.state.padEnd(8)}${tool}`));
+		}
+		if (rows.length > visible.length) out.push(paint("dim", ` … 另有 ${rows.length - visible.length} 名成员`));
+		if (rows.length === 0) out.push(paint("muted", " 还没有成员 · 让 boss 先出编制计划再招人"));
+
+		// 底部边框一行：任务进度摘要 + esc 提示。
+		const left = ` steward · ${rows.length} 成员 · ${running} 运行中 `;
+		const right = " esc 退出 ";
+		const inner = width - 2;
+		if (inner > 0) out.push(paint("accent", `┗${fitLine(left, right, inner, "━")}┛`));
+		return out;
+	}
+
+	invalidate(): void {}
+}
+
+/** 兼容旧名字：成员面板现在由 footer 承担。 */
 export class StewardPanel implements Component {
 	constructor(
 		private readonly runtime: StewardRuntime,
