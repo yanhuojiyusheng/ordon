@@ -44,6 +44,8 @@ export class StewardRuntime {
 	/** 最近一次审批记录，面板和日志用。 */
 	lastApproval: ApprovalRecord | undefined;
 	private pending = new Map<string, { target: string; text: string }>();
+	/** 每成员一条串行队列：busy 的 session 不能并发 prompt。 */
+	private queues = new Map<string, Promise<void>>();
 
 	constructor(private readonly options: StewardRuntimeOptions) {
 		this.paths = stewardPaths(options.cwd);
@@ -176,6 +178,8 @@ export class StewardRuntime {
 		this.options.onChange?.();
 
 		// 不 await：调用方（boss）不该被一次派活卡住。
+		// 同一个人身上已有的活会串行排队（busy 的 session 不能并发 prompt），
+		// 所以 boss 连派两条也不会撞 "Agent is already processing"。
 		void this.runTask(taskId, target, text, reportPath);
 
 		return {
@@ -203,6 +207,25 @@ export class StewardRuntime {
 	}
 
 	private async runTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
+		await this.enqueue(target, async () => this.executeTask(taskId, target, text, reportPath));
+	}
+
+	/** 同一成员的任务串行执行；前一条没跑完时后一条等它。 */
+	private async enqueue(member: string, job: () => Promise<void>): Promise<void> {
+		const previous = this.queues.get(member) ?? Promise.resolve();
+		const next = previous.then(job, job);
+		// 队列本身不该让异常冒出来（job 内部已经兜住），这里只保序。
+		this.queues.set(
+			member,
+			next.then(
+				() => undefined,
+				() => undefined,
+			),
+		);
+		await next;
+	}
+
+	private async executeTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
 		const startedAt = Date.now();
 		let reply = "";
 		let error: string | undefined;

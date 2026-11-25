@@ -143,7 +143,7 @@ export class StewardUI {
 }
 
 /** 带彩色粗边框与横幅的编辑框。 */
-class StewardEditor extends CustomEditor {
+export class StewardEditor extends CustomEditor {
 	private readonly banner: () => string;
 	private readonly escape: () => boolean;
 	private readonly themeStyle: EditorTheme;
@@ -176,7 +176,11 @@ class StewardEditor extends CustomEditor {
 	}
 
 	handleInput(data: string): void {
-		if (matchesKey(data, "escape") && this.escape()) return;
+		if (matchesKey(data, "escape")) {
+			// 有人在跑就不退出：吞掉按键，横幅上写着「（有人在跑）」，要强退用 /steward exit。
+			if (!this.escape()) return;
+			return;
+		}
 		super.handleInput(data);
 	}
 
@@ -194,7 +198,7 @@ class StewardEditor extends CustomEditor {
 }
 
 /** 成员状态面板，挂在编辑器下方。 */
-class StewardPanel implements Component {
+export class StewardPanel implements Component {
 	constructor(
 		private readonly runtime: StewardRuntime,
 		private readonly theme: Theme,

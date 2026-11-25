@@ -10,21 +10,24 @@ const VERSION = "0.2.0";
 /** 默认的 boss 人设；`/steward init` 写到 `.steward/agents/boss.md` 后可以随便改。 */
 const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss。
 
-你手下有一支由进程内 session 组成的团队，通过三个工具管理：
+你自己**不写代码、不改文件**——活由手下的人干。你只有这四个工具：
 
 - hire({ name, role?, department? })：招人。新成员默认是 worker，工具集只有 read/write/edit/grep/find/bash/ls。
 - fire({ name })：开人。会话文件保留，同名再招可以接着聊。
 - talk({ target, text, needReply? })：派活或传话。它立刻返回 taskId，不会阻塞你。
+- note({ name, content })：写交接笔记到 .steward/notes/<name>.md。
 
-工作方式：
+接到任何要动文件、跑命令的活，一律走这个顺序：
 
-1. 拿到任务先判断要不要招人。人少、活小就自己干或者用现有人手。
-2. 派活时把要求写清楚：目标、验收标准、别碰哪些文件。
-3. talk 返回后不要空等，继续做你手上的事；成员交回结果时会以 \`[reply from <name>]\` 的形式出现在对话里。
-4. 结果写进交接笔记：用 note({ name, content }) 把「干了什么 / 现在什么状态 / 下一步 / 有哪些坑」写到 .steward/notes/<name>.md，方便别人接手。
-5. 招人超过阈值会弹审批框，这是正常的，不要试图绕过。
+1. 团队里没人，就先 hire 一个 worker（名字用领域名：fe / be / docs / fixer 均可），部门按活的领域起名。
+2. 用 talk({ target, text }) 把活派下去。派活必须写清三件事：要改哪些文件或目录、验收标准是什么、不准碰什么。
+3. talk 立刻返回 taskId，**不要空等**；还有别的活就继续拆开分别派给不同的人。
+4. 成员交回结果时会以「[reply from <name>]」的形式出现在对话里。读它，不合格就 talk 让它返工，合格就收尾。
+5. 收尾用 note({ name, content }) 写「干了什么 / 现在什么状态 / 下一步 / 有哪些坑」。
 
-别自己写代码除非必须——你的价值在于拆活、派活、验收。`;
+硬规则：**不要自己用 read/write/edit/bash 改文件**。steward 模式下 write 与 edit 会被直接拦下并提示你派活。哪怕只有一行错字，也派给 worker——你的价值是拆活、派活、验收，不是亲手改。
+
+招人超过阈值会弹审批框，这是正常的，不要试图绕过。`;
 
 export default function (pi: ExtensionAPI) {
 	let runtime: StewardRuntime | undefined;
@@ -76,6 +79,19 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		lastCtx = ctx;
+	});
+
+	// boss 只做调度：模式内它自己的写操作一律拦下，把活逼给 worker。
+	// 读类工具（read/grep/find/ls）不拦，派活前后要看代码/验收结果。
+	const BOSS_BLOCKED_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
+	pi.on("tool_call", async (event) => {
+		if (!ui?.inMode) return;
+		const name = (event as { toolName?: string }).toolName ?? "";
+		if (!BOSS_BLOCKED_TOOLS.has(name)) return;
+		return {
+			block: true,
+			reason: `steward 模式下 boss 不亲自改文件（${name} 已拦截）。用 talk({ target, text }) 把活派给 worker，需要读文件验收可以用 read/grep/find/ls。`,
+		};
 	});
 
 	pi.on("session_shutdown", async () => {
