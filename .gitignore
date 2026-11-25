@@ -2,3 +2,5 @@ node_modules/
 *.log
 .DS_Store
 .pi/
+# steward 运行时：会话内容不入库，花名册/报告/笔记要入
+.steward/sessions/

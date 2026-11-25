@@ -114,16 +114,21 @@ export class StewardUI {
 
 		this.previousEditor = ctx.ui.getEditorComponent();
 		const banner = () => this.banner;
-		const requestRender = () => this.tui?.requestRender();
 		const escape = () => {
 			if (this.runtime.busy()) return false;
 			this.exit();
 			return true;
 		};
 
+		const themeOf = () => ctx.ui.theme;
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			this.tui = tui;
-			return new StewardEditor(tui, theme, keybindings, { banner, escape, requestRender });
+			return new StewardEditor(tui, theme, keybindings, {
+				banner,
+				escape,
+				themeOf,
+				blocked: () => this.runtime.busy(),
+			});
 		});
 
 		ctx.ui.setWidget(
@@ -142,19 +147,32 @@ class StewardEditor extends CustomEditor {
 	private readonly banner: () => string;
 	private readonly escape: () => boolean;
 	private readonly themeStyle: EditorTheme;
+	private readonly blocked: () => boolean;
 
 	constructor(
 		tui: TUI,
 		theme: EditorTheme,
 		keybindings: KeybindingsManager,
-		options: { banner: () => string; escape: () => boolean; requestRender: () => void },
+		options: { banner: () => string; escape: () => boolean; themeOf: () => Theme; blocked: () => boolean },
 	) {
 		super(tui, theme, keybindings, { paddingX: 0 });
 		this.themeStyle = theme;
 		this.banner = options.banner;
 		this.escape = options.escape;
-		// 默认边框用 accent 色，与普通模式区分开。
-		this.borderColor = (text: string) => this.themeStyle.borderColor(text);
+		this.blocked = options.blocked;
+		// 边框换成主题 accent 色，一眼能看出还在 steward 模式里。
+		this.borderColor = (text: string) => {
+			try {
+				return options.themeOf().fg("accent", text);
+			} catch {
+				return this.themeStyle.borderColor(text);
+			}
+		};
+	}
+
+	/** esc 被拦住时横幅上要说明原因，否则用户会以为键坏了。 */
+	private escapeBlocked(): boolean {
+		return this.blocked();
 	}
 
 	handleInput(data: string): void {
@@ -167,7 +185,7 @@ class StewardEditor extends CustomEditor {
 		if (lines.length < 2 || width < 8) return lines;
 
 		const title = this.banner() ? ` steward · ${this.banner()} ` : " steward · boss ";
-		const hint = ` esc 退出 `;
+		const hint = ` esc 退出${this.escapeBlocked() ? "（有人在跑）" : ""} `;
 		lines[0] = fitLine(title, hint, width - 2, "━");
 		lines[0] = `┏${lines[0]}┓`;
 		lines[lines.length - 1] = `┗${"━".repeat(width - 2)}┛`;

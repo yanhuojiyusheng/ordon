@@ -21,7 +21,7 @@ const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss。
 1. 拿到任务先判断要不要招人。人少、活小就自己干或者用现有人手。
 2. 派活时把要求写清楚：目标、验收标准、别碰哪些文件。
 3. talk 返回后不要空等，继续做你手上的事；成员交回结果时会以 \`[reply from <name>]\` 的形式出现在对话里。
-4. 结果写进交接笔记：把「干了什么 / 现在什么状态 / 下一步 / 有哪些坑」写清楚，方便别人接手。
+4. 结果写进交接笔记：用 note({ name, content }) 把「干了什么 / 现在什么状态 / 下一步 / 有哪些坑」写到 .steward/notes/<name>.md，方便别人接手。
 5. 招人超过阈值会弹审批框，这是正常的，不要试图绕过。
 
 别自己写代码除非必须——你的价值在于拆活、派活、验收。`;
@@ -177,6 +177,30 @@ export default function (pi: ExtensionAPI) {
 			const runtime = ensureRuntime(ctx);
 			const result = await runtime.fire(params.name);
 			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
+		},
+	});
+
+	pi.registerTool({
+		name: "note",
+		label: "Note",
+		description: "写成员的交接笔记到 .steward/notes/<name>.md。建议格式：干了什么 / 当前状态 / 下一步 / 坑。",
+		parameters: Type.Object({
+			name: Type.String({ description: "成员名" }),
+			content: Type.String({ description: "笔记正文（markdown）" }),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			lastCtx ??= ctx;
+			const runtime = ensureRuntime(ctx);
+			try {
+				const path = runtime.writeNotes(params.name, params.content);
+				return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: `note 失败：${(error as Error).message}` }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
 		},
 	});
 
