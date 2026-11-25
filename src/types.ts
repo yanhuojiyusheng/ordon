@@ -78,18 +78,17 @@ export interface MemberUsage {
 	total: number;
 }
 
-/** 一个成员的累计费用（美元，按目录价估算）。 */
-export interface MemberCost {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	total: number;
-}
+/**
+ * 一个成员的累计费用。
+ *
+ * pi 的 `getSessionStats().cost` 是一个美元数（不是分项对象），所以这里也只存一个数。
+ * v0.3 之前误写成 `{input,output,…}` 对象，导致写进 team.json 的全是 0。
+ */
+export type MemberCost = number;
 
 /** 零值，用作累计起点。 */
 export const ZERO_USAGE: MemberUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-export const ZERO_COST: MemberCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+export const ZERO_COST: MemberCost = 0;
 
 export interface StewardConfig {
 	/** Sessions hosted per rack process. */

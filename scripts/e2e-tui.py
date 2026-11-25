@@ -126,7 +126,12 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
             time.sleep(3)
         time.sleep(5)
         capture(screen)
-        snapshots["finished"] = open(screen, encoding="utf-8").read()
+        # `/steward cost` 走的是 notify，会在对话区留一条可读的消息。
+        tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
+        time.sleep(4)
+        capture(screen)
+        snapshots["cost"] = open(screen, encoding="utf-8").read()
+        snapshots["finished"] = snapshots["cost"]
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
     return snapshots
@@ -188,6 +193,14 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     finished = snapshots.get("finished", "")
     replies = [ln.strip() for ln in finished.splitlines() if "[reply from" in ln and "reports/" not in ln]
     add("报告回到 boss 对话", bool(replies), replies[0][:90] if replies else "对话里没有 `[reply from …]`")
+
+    cost = snapshots.get("cost", "")
+    cost_hit = re.search(r"(\S+\(\S+\))\s+(\d+) tok\s+\$([0-9.]+)", cost)
+    add(
+        "/steward cost 打印每成员 token 与费用",
+        bool(cost_hit),
+        f"{cost_hit.group(1)} {cost_hit.group(2)} tok ${cost_hit.group(3)}" if cost_hit else "没找到 `… (…) N tok $X.XXXX`",
+    )
 
     readme = open(os.path.join(cwd, "README.md"), encoding="utf-8").read()
     add("README 错字已修", "hello world" in readme, readme.strip().replace("\n", " ⏎ "))

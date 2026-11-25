@@ -179,6 +179,14 @@ check("黑板：内容非空时包在 <steward-board> 里拼到任务前面", ()
 	assert(out.trimEnd().endsWith("改错字"), "任务应在后面");
 });
 
+// ---- 用量与费用 ----
+check("用量：cost 是数字（对齐 pi 的 getSessionStats().cost）", async () => {
+	const { ZERO_COST, ZERO_USAGE } = await load("types.js");
+	assert(ZERO_COST === 0, "ZERO_COST 应该是 0");
+	assert(ZERO_USAGE.total === 0, "ZERO_USAGE.total 应该是 0");
+	assert(typeof ZERO_USAGE.input === "number", "usage 分项仍是数字");
+});
+
 // ---- 状态注入 ----
 check("注入：空团队时催先出编制计划，而不是自己动手", () => {
 	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };

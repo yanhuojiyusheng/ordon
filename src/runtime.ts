@@ -452,7 +452,7 @@ export class StewardRuntime {
 		const entry = this.team.members[member];
 		if (!entry) return;
 		entry.usage = { ...ZERO_USAGE, ...event.usage };
-		entry.cost = { ...ZERO_COST, ...(event.cost ?? {}) };
+		entry.cost = event.cost ?? 0;
 		saveTeam(this.paths, this.team);
 	}
 
@@ -465,7 +465,7 @@ export class StewardRuntime {
 				return {
 					who: `${member.codename}(${member.name})`,
 					tokens: usage.total,
-					cost: cost.total,
+					cost,
 				};
 			})
 			.sort((a, b) => b.cost - a.cost);
@@ -476,7 +476,7 @@ export class StewardRuntime {
 		const entry = this.team.members[member];
 		return {
 			usage: { ...ZERO_USAGE, ...(entry?.usage ?? {}) },
-			cost: { ...ZERO_COST, ...(entry?.cost ?? {}) },
+			cost: entry?.cost ?? ZERO_COST,
 		};
 	}
 
