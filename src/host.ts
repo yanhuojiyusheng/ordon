@@ -37,10 +37,23 @@ class RackProcess {
 	private buffer = "";
 	private seq = 0;
 	private pending = new Map<string, Pending>();
+	/** 成员 → session 文件（跨进程重拉都要保留）。 */
 	private sessions = new Map<string, string>();
+	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
+	private spawned = new Set<string>();
+	/** 正在 spawn 的成员，避免并发重复 spawn。 */
+	private spawning = new Map<string, Promise<void>>();
 	/** 已分配给本进程的成员（含尚未 spawn 的），用于容量规划。 */
 	private assigned = new Set<string>();
 	private listeners: Array<(session: string, event: unknown) => void> = [];
+	private crashListeners: Array<(reason: string, members: string[]) => void> = [];
+	private recoverListeners: Array<(member: string) => void> = [];
+	/** 主动关闭（shutdown）时置位：此时退出不算崩溃，不重拉。 */
+	private disposed = false;
+	/** 本代进程已退出、尚未接回会话：此时对外报「不在线」。 */
+	private dead = false;
+	/** 崩溃前活着、需要在重拉后接回的成员；接回成功时通知上层「活过来了」。 */
+	private pendingRecover = new Set<string>();
 
 	constructor(
 		name: string,
@@ -49,16 +62,39 @@ class RackProcess {
 		this.name = name;
 	}
 
-	onEvent(listener: (session: string, event: unknown) => void): void {
+		onEvent(listener: (session: string, event: unknown) => void): void {
 		this.listeners.push(listener);
+	}
+
+	/** 订阅「成员重新上线」（重拉后重放 spawn 成功）。 */
+	onRecover(listener: (member: string) => void): void {
+		this.recoverListeners.push(listener);
+	}
+
+	/** 订阅「本进程没了」——重拉之前先让上层把成员标成 dead、把未完成的活重派。 */
+	onCrash(listener: (reason: string, members: string[]) => void): void {
+		this.crashListeners.push(listener);
+	}
+
+	private fireCrash(reason: string, members = [...this.assigned]): void {
+		for (const listener of this.crashListeners) listener(reason, members);
 	}
 
 	get isUp(): boolean {
 		return this.child !== undefined && this.child.exitCode === null;
 	}
 
+	/** 进程在线且会话已接回（可以立刻干活）。 */
+	get isReady(): boolean {
+		return this.isUp && !this.dead && this.spawned.size > 0;
+	}
+
 	get sessionNames(): string[] {
 		return [...this.sessions.keys()];
+	}
+
+	get spawnedNames(): string[] {
+		return [...this.spawned];
 	}
 
 	get memberCount(): number {
@@ -72,6 +108,7 @@ class RackProcess {
 	unassign(member: string): void {
 		this.assigned.delete(member);
 		this.sessions.delete(member);
+		this.spawned.delete(member);
 	}
 
 	private ensure(): void {
@@ -82,18 +119,72 @@ class RackProcess {
 			stdio: ["pipe", "pipe", "inherit"],
 		});
 		this.child = child;
+		this.dead = false;
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => this.ingest(chunk));
-		child.on("exit", () => {
+		child.on("exit", (code, signal) => {
 			// 只有「当前这个」进程退出才清理；否则会误伤刚重拉起来的新进程。
 			if (this.child !== child) return;
+			if (this.disposed) return;
 			this.child = undefined;
-			this.failAll(`rack ${this.name} exited`);
+			const reason = `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+			const wasSpawned = [...this.spawned];
+			this.failAll(reason);
+			// 新进程对旧会话一无所知：作废本代 spawn 记录，稍后按 session 文件重放。
+			this.spawned.clear();
+			this.spawning.clear();
+			this.dead = true;
+			this.pendingRecover = new Set(wasSpawned);
+			// 先报死（上层标记 dead、重派未完成的活），再立刻重拉并把会话接回来。
+			this.fireCrash(reason, wasSpawned);
+			this.respawn();
+			for (const name of wasSpawned) {
+				void this.spawnMember(name).catch(() => {
+					// 重拉失败留给下一次 prompt 的 ensureMember 再补。
+				});
+			}
 		});
 		child.on("error", (error) => {
 			if (this.child !== child) return;
 			this.failAll(`rack ${this.name}: ${error.message}`);
 		});
+	}
+
+	/** 在本进程里 spawn 一个成员（幂等：并发调用共享同一个 promise）。 */
+	spawnMember(name: string): Promise<void> {
+		const inflight = this.spawning.get(name);
+		if (inflight) return inflight;
+		if (this.spawned.has(name)) return Promise.resolve();
+		const sessionFile = this.sessions.get(name);
+		const task = this.send({ type: "spawn", name, cwd: this.cwd, sessionFile, tools: [...WORKER_TOOLS] })
+			.then(() => {
+				this.spawned.add(name);
+				if (!this.pendingRecover.delete(name)) return;
+				for (const listener of this.recoverListeners) listener(name);
+			})
+			.finally(() => {
+				this.spawning.delete(name);
+			});
+		this.spawning.set(name, task);
+		return task;
+	}
+
+	/** 重拉之后把已知会话重新 spawn 回来（否则进程是空的，成员没法接活）。 */
+	resumeSessions(names = this.sessionNames): void {
+		for (const name of names) {
+			void this.spawnMember(name).catch(() => {
+				// 单个成员失败不影响其它成员；下一次 prompt 还会再补。
+			});
+		}
+	}
+
+	/** 立刻重拉（不依赖下一次调用）。 */
+	private respawn(): void {
+		try {
+			this.ensure();
+		} catch (error) {
+			this.fireCrash(`rack ${this.name}: respawn failed: ${(error as Error).message}`, [...this.assigned]);
+		}
 	}
 
 	private ingest(chunk: string): void {
@@ -177,14 +268,31 @@ class RackProcess {
 	/** 进程重拉前，把它承载的 session 全部忘掉，好让 spawn 重新走一遍。 */
 	forgetAllSessions(): void {
 		this.sessions.clear();
+		this.spawned.clear();
 	}
 
+	/** 主动关闭：之后的退出不再算崩溃，也不会重拉。 */
 	kill(): void {
 		const child = this.child;
+		this.disposed = true;
 		this.child = undefined;
 		this.buffer = "";
 		this.failAll(`rack ${this.name} killed`);
 		child?.kill("SIGKILL");
+	}
+
+	/**
+	 * 记下「这个进程用来以谁的名义报死」。
+	 *
+	 * 内部自杀（crash()）时用得上：SIGKILL 之前没有任何机会上报，
+	 * 于是先把崩溃通知发出去，再让退出流程照常重拉。
+	 */
+	reportCrashBeforeDeath(rackName: string): void {
+		const alive = this.spawnedNames;
+		this.child?.kill("SIGKILL");
+		// 进程已死但 node 还没派发 exit，这里主动补一次崩溃回调；
+		// exit 处理器会用 pendingRecover 去重，不会把同一批成员报两次。
+		this.fireCrash(`rack ${rackName} killed externally`, alive);
 	}
 
 	shutdown(): void {
@@ -214,6 +322,19 @@ export class RackPool implements Host {
 		this.eventHandlers.push(handler);
 	}
 
+	/** 订阅成员恢复（重拉后重新 spawn 成功）。 */
+	onMemberRecovered(handler: (member: string) => void): void {
+		this.recoverHandlers.push(handler);
+	}
+
+	/** 订阅 rack 崩溃（重拉之前）。上层据此把成员标 dead、重派未完成的活。 */
+	onRackCrash(handler: (members: string[], reason: string) => void): void {
+		this.crashHandlers.push(handler);
+	}
+
+	private crashHandlers: Array<(members: string[], reason: string) => void> = [];
+	private recoverHandlers: Array<(member: string) => void> = [];
+
 	private rackFor(member: string): RackProcess {
 		const name = this.memberRack.get(member);
 		const rack = name ? this.racks.get(name) : undefined;
@@ -235,6 +356,12 @@ export class RackPool implements Host {
 		rack.onEvent((session, event) => {
 			for (const handler of this.eventHandlers) handler(session, event as { kind: string; [k: string]: unknown });
 		});
+		rack.onCrash((reason, members) => {
+			for (const handler of this.crashHandlers) handler(members, reason);
+		});
+		rack.onRecover((member) => {
+			for (const handler of this.recoverHandlers) handler(member);
+		});
 		rack.assign(member);
 		this.racks.set(name, rack);
 		this.memberRack.set(member, name);
@@ -244,26 +371,9 @@ export class RackPool implements Host {
 	/** 确保成员已在某个 rack 里 spawn 过；进程刚被重拉时会重放 spawn。 */
 	async ensureMember(member: string): Promise<RackProcess> {
 		const rack = this.rackFor(member);
-		const wasUp = rack.isUp;
-		const known = rack.sessionNames.includes(member);
-		if (wasUp && known) return rack;
-		if (!wasUp) {
-			// 进程刚起（或刚被重拉）：它对新进程而言是空的，得重新 spawn 一次。
-			rack.forgetAllSessions();
-		}
 		const sessionFile = this.memberSession.get(member);
-		const data = await rack.send({
-			type: "spawn",
-			name: member,
-			cwd: this.options.cwd,
-			sessionFile,
-			tools: [...WORKER_TOOLS],
-		});
-		const actual = String(data.sessionFile ?? sessionFile ?? "");
-		if (actual) {
-			this.memberSession.set(member, actual);
-			rack.rememberSession(member, actual);
-		}
+		if (sessionFile) rack.rememberSession(member, sessionFile);
+		await rack.spawnMember(member);
 		return rack;
 	}
 
@@ -307,10 +417,12 @@ export class RackPool implements Host {
 		}
 	}
 
+	/** 外部 kill 模拟：走崩溃路径（成员标 dead 并自动重拉）。 */
 	killRack(name: string): void {
 		const rackName = this.memberRack.get(name);
 		if (!rackName) return;
-		this.racks.get(rackName)?.kill();
+		const rack = this.racks.get(rackName);
+		if (rack) rack.reportCrashBeforeDeath(rackName);
 	}
 
 	/** 成员所在的 rack 进程名（用于面板/日志）。 */

@@ -199,4 +199,5 @@ export class StatusTracker {
 	activeToolCount(name: string): number {
 		return this.activeTools.get(name) ?? 0;
 	}
+
 }

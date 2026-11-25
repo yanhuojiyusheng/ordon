@@ -66,7 +66,17 @@ export class StewardRuntime {
 		}
 		this.tracker.hydrate();
 		this.tracker.start();
-		this.pool.onMemberEvent((member, event) => this.tracker.observe(member, event));
+		this.pool.onMemberEvent((member, event) => {
+			this.tracker.observe(member, event);
+			this.tracker.markAlive(member);
+		});
+		// rack 崩了：先报死，再把没跑完的活重派（重派会唤醒已重拉的进程）。
+		this.pool.onRackCrash((members, reason) => this.handleRackCrash(members, reason));
+		// 成员被重拉回来：dead → idle，面板上看得到「先死再活」。
+		this.pool.onMemberRecovered((member) => {
+			this.tracker.markAlive(member);
+			this.options.onChange?.();
+		});
 	}
 
 	stop(): void {
@@ -176,6 +186,22 @@ export class StewardRuntime {
 		};
 	}
 
+	/**
+	 * rack 崩溃后的收尾：把该进程里的成员标成 dead。
+	 *
+	 * 未完成的活不用在这里重派——崩溃会让在途的 prompt 立刻失败，
+	 * runTask 的 catch 分支本来就是「标 dead + 自动重拉重试同一 taskId」，
+	 * 两边都做会跑两遍。
+	 */
+	private handleRackCrash(members: string[], reason: string): void {
+		for (const member of members) {
+			if (!this.team.members[member]) continue;
+			// 受影响成员（进程里已经开过会话的那批）先标 dead，等重放 spawn 成功后恢复 idle。
+			this.tracker.markDead(member, reason);
+		}
+		this.options.onChange?.();
+	}
+
 	private async runTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
 		const startedAt = Date.now();
 		let reply = "";
@@ -184,7 +210,8 @@ export class StewardRuntime {
 			reply = await this.pool.prompt(target, text);
 		} catch (cause) {
 			error = (cause as Error).message;
-			// 一次重拉重试：rack 崩了之后 ensureMember 会自动重启进程。
+			// 先让面板看到 dead（进程可能刚被杀），重试会自动重拉并接回 session。
+			this.tracker.markDead(target, error);
 			try {
 				reply = await this.pool.prompt(target, text);
 				error = undefined;
