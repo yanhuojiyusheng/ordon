@@ -90,7 +90,7 @@ export function hireMember(
 
 	const member: Member = {
 		name,
-		codename: input.codename?.trim() || name,
+		codename: assertCodename(input.codename, name),
 		role: input.role,
 		department: input.department,
 		hiredAt: new Date().toISOString(),
@@ -143,6 +143,45 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 	return member;
 }
 
+/**
+ * 批量雇佣。先把整批跑完校验（重名/代码码冲突），任何一条不合法就整批不落盘——
+ * 半批人上了花名册比整批失败更难收拾。
+ */
+export function hireMembers(
+	team: Team,
+	paths: StewardPaths,
+	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string }>,
+): Member[] {
+	const planned = new Map<string, string>();
+	for (const input of inputs) {
+		const name = assertSafeName(input.name, "member name");
+		if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
+		if (planned.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
+		const code = assertCodename(input.codename, name);
+		const clash = findCodename(team, code) ?? [...planned.entries()].find(([, c]) => c === code)?.[0];
+		if (clash) throw new TeamError(`codename 「${code}」已被 ${clash} 占用，换一个`, paths.team);
+		planned.set(name, code);
+	}
+	return inputs.map((input) => hireMember(team, paths, input));
+}
+
+/** 按 codename 反查成员名。 */
+export function findCodename(team: Team, codename: string): string | undefined {
+	for (const member of Object.values(team.members)) {
+		if (member.codename === codename) return member.name;
+	}
+	return undefined;
+}
+
+/** 批量解雇；任何一个名字不存在就整批不执行（避免「开除一半」的半成品状态）。 */
+export function fireMembers(team: Team, paths: StewardPaths, names: string[]): Member[] {
+	for (const name of names) {
+		assertSafeName(name, "member name");
+		if (!team.members[name]) throw new TeamError(`unknown member: ${name}`, paths.team);
+	}
+	return names.map((name) => fireMember(team, paths, name));
+}
+
 /** 写成员状态文件。 */
 export function setStatus(paths: StewardPaths, status: MemberStatus): void {
 	assertSafeName(status.name, "member name");
@@ -165,6 +204,74 @@ export function listStatus(paths: StewardPaths): MemberStatus[] {
 	return Object.keys(team.members)
 		.map((name) => getStatus(paths, name))
 		.filter((s): s is MemberStatus => s !== undefined);
+}
+
+/** 岗位词：这些是职位的名字，不是人的名字。 */
+const POSITION_WORDS = new Set([
+	"worker",
+	"workers",
+	"manager",
+	"reviewer",
+	"planner",
+	"boss",
+	"agent",
+	"assistant",
+	"helper",
+	"dev",
+	"devs",
+	"developer",
+	"docs",
+	"doc",
+	"fixer",
+	"coder",
+	"engineer",
+	"tester",
+	"qa",
+	"writer",
+	"reader",
+	"member",
+	"角色",
+	"成员",
+	"工人",
+	"主管",
+	"审查",
+	"规划",
+	"开发",
+	"测试",
+	"文档",
+]);
+
+/** codename 不合法时抛出（与 TeamError 分开：这是入参错误，不是文件损坏）。 */
+export class CodenameError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "CodenameError";
+	}
+}
+
+/**
+ * 校验 codename：它得是个「人的名字」。
+ *
+ * 只拦两类硬错：岗位名（docs / worker / fixer…）和空串/换行。至于「阿岩」够不够拟人，
+ * 交给 boss 自己想——提示词里已经要求了，代码不必装成裁判。
+ */
+export function assertCodename(value: string | undefined, fallback: string): string {
+	const raw = (value ?? "").trim();
+	if (!raw) return fallback;
+	if (/[\r\n\t]/.test(raw)) throw new CodenameError(`codename 不能包含换行或制表符: ${JSON.stringify(raw)}`);
+	const flat = raw.replace(/\s+/g, "");
+	if (flat.length > 24) throw new CodenameError(`codename 太长（≤24 字符）: ${raw}`);
+	// 去掉尾随数字与常见后缀再比一次：worker1 / docs-bot / fixer_x 同样是岗位名。
+	const stripped = flat
+		.toLowerCase()
+		.replace(/[-_ .]?(bot|ai|\d+)$/g, "")
+		.replace(/[-_ .]/g, "");
+	if (POSITION_WORDS.has(flat.toLowerCase()) || POSITION_WORDS.has(stripped)) {
+		throw new CodenameError(
+			`codename 不能是岗位名（${raw}）：给它起个像人的名字，比如「阿岩」「小满」「老陈」，岗位写在 role/department 里。`,
+		);
+	}
+	return raw;
 }
 
 /** 由 root 直接加载（便利函数）。 */

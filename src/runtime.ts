@@ -3,12 +3,19 @@ import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "./paths.js";
 import { loadConfig } from "./config.js";
-import { ensureDirs, loadTeam, saveTeam, hireMember, fireMember } from "./team.js";
+import { ensureDirs, loadTeam, saveTeam, hireMembers, fireMembers, assertCodename } from "./team.js";
 import { RackPool } from "./host.js";
 import { StatusTracker } from "./status.js";
 import { requestHireApproval, type ApprovalRecord } from "./hire.js";
-import { WORKER_TOOLS } from "./rack-protocol.js";
-import type { Role, StewardConfig, Team, MemberStatus } from "./types.js";
+import type { Member, Role, StewardConfig, Team, MemberStatus } from "./types.js";
+
+/** 一次 hire 请求里的一个人。 */
+export interface HireInput {
+	name: string;
+	codename?: string;
+	role?: Role;
+	department?: string;
+}
 
 export interface TalkResult {
 	taskId: string;
@@ -105,56 +112,79 @@ export class StewardRuntime {
 		return this.tracker.all().some((status) => status.state === "running" || status.state === "waiting");
 	}
 
-	/** 雇佣。超过阈值走审批，超时降级，超硬上限直接拒。 */
-	async hire(input: { name: string; role?: Role; department?: string }): Promise<{ ok: boolean; message: string }> {
-		const name = assertSafeName(input.name, "member name");
+	/**
+	 * 批量雇佣。整批过一次审批（阈值按批次总量算），任何一条不合法就整批不动。
+	 */
+	async hire(inputs: HireInput[]): Promise<{ ok: boolean; message: string; members: Member[] }> {
 		this.reload();
-		if (this.team.members[name]) return { ok: false, message: `member "${name}" already exists` };
+		if (inputs.length === 0) return { ok: false, message: "hire 需要至少一个人", members: [] };
+
+		// 先做本地校验（名字/代号/重名），再问审批——不该为一个注定失败的批次弹框。
+		const seen = new Set<string>();
+		const pending: Array<{ name: string; codename?: string; role: Role; department: string }> = [];
+		for (const input of inputs) {
+			const name = assertSafeName(input.name, "member name");
+			if (this.team.members[name]) return { ok: false, message: `member "${name}" already exists`, members: [] };
+			if (seen.has(name)) return { ok: false, message: `duplicate name in batch: ${name}`, members: [] };
+			seen.add(name);
+			try {
+				assertCodename(input.codename, name);
+			} catch (error) {
+				return { ok: false, message: (error as Error).message, members: [] };
+			}
+			pending.push({ ...input, name, role: input.role ?? "worker", department: input.department ?? "general" });
+		}
 
 		const { verdict, record } = await requestHireApproval(
 			this.team,
 			this.config,
-			name,
+			pending.map((p) => ({ name: p.name, codename: p.codename })),
 			this.options.confirm,
 		);
 		this.lastApproval = record;
 		if (!verdict.allowed) {
-			return { ok: false, message: `hire ${name} refused: ${verdict.reason}` };
+			return { ok: false, message: `hire refused: ${verdict.reason}`, members: [] };
 		}
 
-		const department = input.department ?? "general";
-		const member = hireMember(this.team, this.paths, {
-			name,
-			role: input.role ?? "worker",
-			department,
-			manager: this.team.departments.find((d) => d.name === department)?.manager ?? name,
-		});
+		let hired: Member[];
+		try {
+			hired = hireMembers(this.team, this.paths, pending);
+		} catch (error) {
+			return { ok: false, message: (error as Error).message, members: [] };
+		}
 		this.save();
-		this.pool.bindSession(name, member.sessionFile);
-		this.tracker.markAlive(name);
+		for (const member of hired) {
+			this.pool.bindSession(member.name, member.sessionFile);
+			this.tracker.markAlive(member.name);
+		}
 		this.options.onChange?.();
 
-		const note = record.outcome === "approved" ? " (approved)" : record.outcome === "refused-by-cap" ? " (at cap)" : "";
+		const note = record.outcome === "approved" ? " (approved)" : "";
+		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
 		return {
 			ok: true,
-			message: `hired ${name} into ${department} (${record.outcome}${note}); tools: ${WORKER_TOOLS.join(", ")}`,
+			message: `hired ${hired.length}: ${who} → ${pending[0]?.department ?? "general"} (${record.outcome}${note})`,
+			members: hired,
 		};
 	}
 
-	/** 解雇：进程侧 dispose，花名册里删除，session 文件保留。 */
-	async fire(name: string): Promise<{ ok: boolean; message: string }> {
+	/** 批量解雇：进程侧先 abort，再整批从花名册删除，session 文件保留。 */
+	async fire(names: string[]): Promise<{ ok: boolean; message: string }> {
 		this.reload();
-		assertSafeName(name, "member name");
-		if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
-		const kept = this.team.members[name]?.sessionFile ?? sessionFile(this.paths, name);
-
-		await this.pool.abort(name).catch(() => {});
-		fireMember(this.team, this.paths, name);
+		if (names.length === 0) return { ok: false, message: "fire 需要至少一个名字" };
+		for (const name of names) {
+			assertSafeName(name, "member name");
+			if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}`, };
+		}
+		for (const name of names) await this.pool.abort(name).catch(() => {});
+		const fired = fireMembers(this.team, this.paths, names);
 		this.save();
-		this.pool.forget(name);
-		this.tracker.drop(name);
+		for (const member of fired) {
+			this.pool.forget(member.name);
+			this.tracker.drop(member.name);
+		}
 		this.options.onChange?.();
-		return { ok: true, message: `fired ${name}; session file kept at ${kept}` };
+		return { ok: true, message: `fired ${fired.map((m) => `${m.codename}(${m.name})`).join("、")}` };
 	}
 
 	/**

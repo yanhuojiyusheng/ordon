@@ -7,6 +7,31 @@ import { StewardUI } from "./ui.js";
 
 const VERSION = "0.2.0";
 
+/** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
+function parseRole(value: string | undefined): "boss" | "manager" | "worker" | "reviewer" | "planner" {
+	if (value === "manager" || value === "reviewer" || value === "planner" || value === "worker" || value === "boss") {
+		return value;
+	}
+	return "worker";
+}
+
+/** `/steward hire w1:阿岩 w2:小满 --部门 docs` → 两个人。 */
+function parseHireArgs(args: string[]): Array<{ name: string; codename?: string; department?: string }> {
+	const out: Array<{ name: string; codename?: string; department?: string }> = [];
+	let department = "general";
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i] ?? "";
+		if (arg === "--部门" || arg === "--dept") {
+			department = args[++i] ?? department;
+			continue;
+		}
+		const [name, codename] = arg.split(":");
+		if (!name) continue;
+		out.push({ name, codename: codename || undefined });
+	}
+	return out.map((entry) => ({ ...entry, department }));
+}
+
 /** 默认的 boss 人设；`/steward init` 写到 `.steward/agents/boss.md` 后可以随便改。 */
 const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss。
 
@@ -148,19 +173,19 @@ export default function (pi: ExtensionAPI) {
 				}
 				case "hire": {
 					if (!rest[0]) {
-						ctx.ui.notify("用法：/steward hire <name> [部门]", "warning");
+						ctx.ui.notify("用法：/steward hire <name>[:codename] ... [--部门 d]", "warning");
 						return;
 					}
-					const result = await runtime.hire({ name: rest[0], department: rest[1] });
+					const result = await runtime.hire(parseHireArgs(rest));
 					ctx.ui.notify(result.message, result.ok ? "info" : "error");
 					return;
 				}
 				case "fire": {
 					if (!rest[0]) {
-						ctx.ui.notify("用法：/steward fire <name>", "warning");
+						ctx.ui.notify("用法：/steward fire <name> [name ...]", "warning");
 						return;
 					}
-					const result = await runtime.fire(rest[0]);
+					const result = await runtime.fire(rest.filter((r) => !r.startsWith("--")));
 					ctx.ui.notify(result.message, result.ok ? "info" : "error");
 					return;
 				}
@@ -175,15 +200,27 @@ export default function (pi: ExtensionAPI) {
 		label: "Hire",
 		description: "招一名团队成员。超过团队增长阈值会请求用户审批；到硬上限会被拒绝。",
 		parameters: Type.Object({
-			name: Type.String({ description: "成员名，字母数字与 ._-" }),
-			role: Type.Optional(Type.String({ description: "boss / manager / worker，默认 worker" })),
-			department: Type.Optional(Type.String({ description: "部门名，默认 general" })),
+			members: Type.Array(
+				Type.Object({
+					name: Type.String({ description: "稳定 id（字母数字与 ._-），用作目录与会话文件名" }),
+					codename: Type.Optional(Type.String({ description: "叫得出口的人名，如 阿岩/小满/老陈；不能是岗位名" })),
+					role: Type.Optional(Type.String({ description: "manager / worker / reviewer / planner，默认 worker" })),
+					department: Type.Optional(Type.String({ description: "部门名，默认 general；同一部门只能有一个 manager" })),
+				}),
+				{ description: "本批要招的人；整批只弹一次审批" },
+			),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
-			const role = params.role === "boss" || params.role === "manager" ? params.role : "worker";
-			const result = await runtime.hire({ name: params.name, role, department: params.department });
+			const result = await runtime.hire(
+				params.members.map((m) => ({
+					name: m.name,
+					codename: m.codename,
+					role: parseRole(m.role),
+					department: m.department,
+				})),
+			);
 			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
 		},
 	});
@@ -191,12 +228,14 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "fire",
 		label: "Fire",
-		description: "开除一名成员。会话文件保留，同名再招可以续上。",
-		parameters: Type.Object({ name: Type.String({ description: "成员名" }) }),
+		description: "开除一名或多名成员（一次传给 names）。会话文件保留，同名再招可以续上。",
+		parameters: Type.Object({
+			names: Type.Array(Type.String(), { description: "要开除的成员名；整批一次生效" }),
+		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
-			const result = await runtime.fire(params.name);
+			const result = await runtime.fire(params.names);
 			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
 		},
 	});
