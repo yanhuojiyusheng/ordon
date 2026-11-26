@@ -168,6 +168,47 @@ check("M14：README 的审批说明与 hire.ts 的实际行为一致", () => {
 	assert(types.includes("absoluteApprovalThreshold: 8"), "默认总数阈值应为 8");
 });
 
+// 结案表本身也要被验证，否则它就是一篇没人对得上的作文。
+// 1) 21 项一个都不能少；2) 表里点名的每条断言必须真的存在于脚本里。
+check("结案表：21 项齐全，且点名的断言都真实存在", () => {
+	const table = read("docs/REVIEW-RESOLUTION.md");
+	const ids = [
+		...["H1", "H2", "H3", "H4", "H5"],
+		...Array.from({ length: 14 }, (_, i) => `M${i + 1}`),
+		"L1",
+		"L2",
+	];
+	for (const id of ids) {
+		assert(new RegExp(`^\\| ${id} \\|`, "m").test(table), `结案表缺少 ${id} 这一行`);
+	}
+	const scripts = ["scripts/unit.mjs", "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
+		.map((f) => {
+			try {
+				return read(f);
+			} catch {
+				return "";
+			}
+		})
+		.join("\n");
+	// 只挑「像断言名」的：含全角冒号、且不是命令 / 文件路径 / 源码符号。
+	// 注意不要用 `/`（断言名里本来就有 `/steward` 这种写法）。
+	const quoted = [...table.matchAll(/`([^`]+)`/g)]
+		.map((m) => m[1])
+		.filter((t) => t.includes("：") && !t.startsWith("pnpm ") && !/^[\w./-]+\.(ts|mjs|py|json|md)$/.test(t));
+	assert(quoted.length >= 30, `结案表里点名的断言太少（${quoted.length}），说明表格没真正对上脚本`);
+	for (const name of new Set(quoted)) {
+		// 表里为了让表格紧凑，长断言名会截断成「…」；截断过的只校验前缀。
+		const probe = name.replace(/….*$/, "");
+		assert(scripts.includes(probe), `结案表点名的断言不存在：${name}`);
+	}
+});
+
+// 结案表要被 README 指到，否则没人知道它在。
+check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
+	assert(readme.includes("docs/REVIEW-RESOLUTION.md"), "README 要链接结案表");
+	assert(readme.includes("pnpm check:docs"), "要说明这张表由 check:docs 校验");
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${failed} 项失败`);

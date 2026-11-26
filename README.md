@@ -212,6 +212,8 @@ fire({ names: ["w1", "w2"] })
 
 一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。
 
+审查报告逐项怎么结案的，见 [`docs/REVIEW-RESOLUTION.md`](docs/REVIEW-RESOLUTION.md)：21 行，每行一个编号、结论、点名的可复跑断言；`pnpm check:docs` 会校验这张表不缺点、也不点不存在的断言。
+
 ## Develop
 
 ```bash
