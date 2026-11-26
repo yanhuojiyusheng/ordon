@@ -42,6 +42,16 @@ export interface FreshBlock {
 	 * 所以这种提醒不能靠改文本，只能重锚一次。
 	 */
 	reanchor?: boolean;
+	/**
+	 * 把块放到**最前面**（紧跟在系统提示之后），而不是尾部。
+	 *
+	 * 尾部块的问题是：每个请求都让「上一次的块」落在对话中段，用户翻 transcript
+	 * 会看到一墙重复的 `[STEWARD ACTIVE …]`。放到最前面之后块的内容仍然每个 run 重放，
+	 * 但整个对话里始终只有「一条」位置固定的系统级状态，历史阅读体验与 goal 一致。
+	 * 代价：块每轮变化时前面的消息全部重算 —— 所以所有会变的东西都靠 scope 判重，
+	 * 一个 run 内绝不改文本。
+	 */
+	pinned?: boolean;
 }
 
 interface Retained {
@@ -158,9 +168,12 @@ function makeLiveMessage(content: string): LiveMessage {
  */
 export class LiveContext {
 	private readonly sessions = new Map<string, SessionRetention>();
+	/** 本次 apply 传进来的 fresh（pinned 时决定插在头部还是尾部）。 */
+	private pinned = false;
 
 	/** 重放（或首次锚定）注入块，返回要交给模型的消息数组。 */
 	apply<T>(sessionKey: string, base: readonly T[], fresh: FreshBlock | null): Array<T | LiveMessage> {
+		this.pinned = fresh?.pinned === true;
 		if (fresh === null) {
 			this.sessions.delete(sessionKey);
 			return [...base];
@@ -182,7 +195,8 @@ export class LiveContext {
 		// 换了任务 / 换了成败状态：旧块里的说法可能与新块冲突，直接作废。
 		if (session.retained !== undefined && session.retained.scope !== fresh.scope) reset();
 		// 历史为空时锚定的块会在真实历史到来后卡在最前面，先重置一次让它落到尾部。
-		if (session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
+		// 钉在头部的块本来就在 0，不适用。
+		if (!this.pinned && session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
 
 		// 任何比锚点更早的改写（压缩、中间消息被编辑、过滤变化）都会破坏前缀。
 		if (session.baseSnapshots.length > base.length) reset();
@@ -202,15 +216,16 @@ export class LiveContext {
 		if (retained !== undefined) {
 			if (retained.anchorIndex > base.length) reset();
 			else if (retained.anchorIndex > 0 && !unchanged(retained.anchorSnapshot, base[retained.anchorIndex - 1])) reset();
-			else if (splitsToolBatch(base[retained.anchorIndex])) reset();
+			// 插在 0 位置前面没有调用可拆，只有中间插入才可能拆散。
+			else if (retained.anchorIndex > 0 && splitsToolBatch(base[retained.anchorIndex])) reset();
 		}
 		// 一次性提醒必须让模型「这一轮」看到，冻结的块做不到，只好重锚。
 		if (fresh.reanchor === true) reset();
 
 		if (session.retained === undefined) {
 			session.retained = {
-				anchorIndex: base.length,
-				anchorSnapshot: snapshots.at(-1) ?? null,
+				anchorIndex: this.pinned ? 0 : base.length,
+				anchorSnapshot: this.pinned ? null : (snapshots.at(-1) ?? null),
 				state: fresh.state,
 				scope: fresh.scope,
 			};

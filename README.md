@@ -23,6 +23,10 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward cost                   # 每成员累计 token 与费用
 /steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
 /steward clear                  # 清空本目录的全部 steward 状态（团队/会话/报告/笔记/黑板/计划），需确认
+/steward switch 小满             # 换成直接跟某个成员说话（UI 变绿、标题跟着换）
+/steward switch boss            # 切回老板
+/steward delivery steer|queue   # 成员回执是插进当前回合（默认）还是等这一轮结束
+/steward clear                  # 清空本目录全部 steward 状态（团队/会话/报告/笔记/黑板/计划）
 /steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```
 
@@ -51,6 +55,16 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 - **硬拦而不是软提示**：草案期里 `hire` / `talk` 直接返回「先调 propose_plan」，模型没法先斩后奏。
 - **Esc = 继续聊**（不是取消）：草案留在 `.pi/steward/plan.md` 之外的会话 entry 里，改完再交一次即可。
 - 草案同时写进会话的 `custom` entry（`customType: "steward-plan"`），压缩或切树之后还能恢复。
+
+## 直接跟成员说话
+
+`/steward switch <name>` 之后，输入框里的每一句都直接派给那个人（`talk` 的同一套链路：taskId、报告、回执都不变），boss 不再经手。边框由 accent 变绿、上沿标题变成 `steward › 阿岩(w1)`，一眼能看出这句话给谁。
+
+成员之间**只能靠 talk 互通**：worker 没有 talk 工具，只能 `report` 给上级；manager 才有 `talk` 派活给本部门。想绕开层级就直接 switch 过去说。
+
+## 状态块只留一份
+
+`[STEWARD ACTIVE …]` 钉在对话最前面（系统提示之后），一个 run 内冻结、下个 run 重放新状态——不会每个请求都在历史中段多出一份。成员吐字时面板虚影随之刷新（16ms 节流）。
 - 步骤可以指给 `boss` 自己（验收、核对 diff、收尾），不要求每一步都落到成员身上。
 
 ## 回执怎么回来

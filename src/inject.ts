@@ -53,6 +53,13 @@ export interface StewardState {
 	state: string;
 	scope: string;
 	reanchor?: boolean;
+	/**
+	 * 钉在对话最前面（系统提示之后），而不是每次追到尾部。
+	 *
+	 * 追尾的后果就是用户抱怨的「请求里还有大量 [STEWARD ACTIVE …]」：每个请求都在
+	 * 历史中段多出一份块。钉到头部后整个对话只有一条状态，run 内重放同一份文本。
+	 */
+	pinned?: boolean;
 }
 
 /** 一段 XML 包裹的载荷，防止用户内容把标签提前闭合。 */
@@ -118,6 +125,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		return {
 			state: `[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。`,
 			scope: "finished",
+			pinned: true,
 		};
 	}
 
@@ -177,7 +185,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		plan.length,
 	].join("|");
 
-	return { state: lines.join("\n"), scope };
+	return { state: lines.join("\n"), scope, pinned: true };
 }
 
 /** 兼容旧调用点：只要块文本。 */

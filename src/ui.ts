@@ -10,6 +10,14 @@ type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsMana
 /** 底部至少留一行的状态行；更多成员时按需增长，最多这么多行。 */
 const PANEL_KEY = "steward-panel";
 const MAX_PANEL_ROWS = 12;
+
+/**
+ * 两次手动重绘的最小间隔（毫秒）。
+ *
+ * 成员吐字会一路刷面板（虚影），但一次重绘要重排整个聊天区；16ms ≈ 60fps，
+ * 再快没有意义，再慢虚影就开始一顿一顿。
+ */
+const RENDER_MIN_GAP_MS = 16;
 /** 右侧「虚影」占的宽度比例：再宽就把成员信息挤没了。 */
 const GHOST_RATIO = 0.6;
 
@@ -47,6 +55,12 @@ export class StewardUI {
 	private warningTimer: ReturnType<typeof setTimeout> | undefined;
 	/** 整屏外壳（上沿 + 两侧竖线）。 */
 	private frame: StewardFrame | undefined;
+	/** 当前编辑器（切换焦点时要改边框色）。 */
+	private editor: StewardEditor | undefined;
+	/** 上次手动重绘的时刻（节流用）。 */
+	private lastRenderAt = 0;
+	/** 已排队的重绘（同一时刻只排一个）。 */
+	private renderTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(
 		private readonly pi: ExtensionAPI,
@@ -116,8 +130,40 @@ export class StewardUI {
 		if (!ctx) return;
 		const rows = this.runtime.lines();
 		const running = rows.filter((row) => row.state === "running").length;
-		const head = `steward · ${rows.length} 成员 · ${running} 运行中`;
+		const focus = this.runtime.focus;
+		const who = focus ? (rows.find((r) => r.name === focus)?.codename ?? focus) : "boss";
+		const head = `steward · ${rows.length} 成员 · ${running} 运行中 · 对话对象 ${who}`;
 		ctx.ui.setStatus("steward", this.warning ? `${head} · ${this.warning}` : head);
+		// 边框与外壳标题一起换色/换字：焦点变化必须一眼可见，否则用户会在错的人身上打字。
+		this.editor?.setFocusTint(focus ? "success" : "accent");
+		this.renderPanel();
+	}
+
+	/**
+	 * 让面板重画（虚影靠它）。
+	 *
+	 * `setStatus` 只在文字变了才 requestRender；成员只是在吐字时状态行一个字都不变，
+	 * 于是面板永远停在上一帧——用户看到的「虚影压根没有」就是这么来的。
+	 * 这里自己 requestRender，但按 `RENDER_MIN_GAP_MS` 节流：成员每来一个 token 都重绘
+	 * 会把整个 TUI 拖慢（一次重绘要重排整个聊天区）。
+	 */
+	private renderPanel(): void {
+		const tui = this.tui;
+		if (!tui) return;
+		const now = Date.now();
+		const wait = RENDER_MIN_GAP_MS - (now - this.lastRenderAt);
+		if (wait <= 0) {
+			this.lastRenderAt = now;
+			tui.requestRender();
+			return;
+		}
+		// 已排了一次就等它，不要每个 token 都排一个定时器。
+		if (this.renderTimer) return;
+		this.renderTimer = setTimeout(() => {
+			this.renderTimer = undefined;
+			this.lastRenderAt = Date.now();
+			this.tui?.requestRender();
+		}, wait);
 	}
 
 	private apply(): void {
@@ -139,7 +185,17 @@ export class StewardUI {
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			this.tui = tui;
 			this.frame?.mount(tui);
-			return new StewardEditor(tui, theme, keybindings, { escape, themeOf });
+			this.editor = new StewardEditor(tui, theme, keybindings, {
+				escape,
+				themeOf,
+				prompt: () => {
+					const focus = this.runtime.focus;
+					if (!focus) return undefined;
+					const row = this.runtime.lines().find((r) => r.name === focus);
+					return `▸ 正在和 ${row ? `${row.codename}(${row.name})` : focus} 说话 · /steward switch boss 回到 boss`;
+				},
+			});
+			return this.editor;
 		});
 
 		// 外壳：上沿 + 左右两条竖线，铺满整个可视区（google-chat 那种整屏框）。
@@ -153,6 +209,11 @@ export class StewardUI {
 		};
 		this.frame = new StewardFrame({
 			left: () => {
+				const focus = this.runtime.focus;
+				if (focus) {
+					const row = this.runtime.lines().find((r) => r.name === focus);
+					return ` steward › ${row ? `${row.codename}(${row.name})` : focus} `;
+				}
 				const title = planTitle(this.runtime.currentDraft, this.runtime.currentTask);
 				return title ? ` steward · ${title} ` : " steward · boss ";
 			},
@@ -186,11 +247,13 @@ export class StewardEditor extends CustomEditor {
 	private readonly escape: () => boolean;
 	private readonly themeStyle: EditorTheme;
 
+	private readonly tuiTheme?: () => Theme | undefined;
+
 	constructor(
 		tui: TUI,
 		theme: EditorTheme,
 		keybindings: KeybindingsManager,
-		options: { escape: () => boolean; themeOf: () => Theme },
+		options: { escape: () => boolean; themeOf: () => Theme; prompt?: () => string | undefined },
 	) {
 		// paddingX: 1 —— 左右各让出一列给外壳的竖线。
 		// 原来用 0，编辑器第一格正好在 col 0，被竖线 overlay 盖住，
@@ -198,10 +261,12 @@ export class StewardEditor extends CustomEditor {
 		super(tui, theme, keybindings, { paddingX: 1 });
 		this.themeStyle = theme;
 		this.escape = options.escape;
+		this.prompt = options.prompt;
+		this.tuiTheme = options.themeOf;
 		// 边框换成主题 accent 色，一眼能看出还在 steward 模式里。
 		this.borderColor = (text: string) => {
 			try {
-				return options.themeOf().fg("accent", text);
+				return options.themeOf().fg(this.focusColor ?? "accent", text);
 			} catch {
 				return this.themeStyle.borderColor(text);
 			}
@@ -221,6 +286,16 @@ export class StewardEditor extends CustomEditor {
 		super.setPaddingX(Math.max(1, padding));
 	}
 
+	/** 焦点提示：`▸ 小满：` 这种，让用户一眼知道这句话会给谁。 */
+	private readonly prompt?: () => string | undefined;
+
+	/** 边框颜色跟着焦点走：boss = accent，成员 = success，一眼分得清。 */
+	setFocusTint(color: "accent" | "success"): void {
+		this.focusColor = color;
+	}
+
+	private focusColor: "accent" | "success" | undefined;
+
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape")) {
 			// 无论有没有人在跑，esc 都只退出 steward 模式（不落到 CustomEditor，
@@ -231,10 +306,24 @@ export class StewardEditor extends CustomEditor {
 		super.handleInput(data);
 	}
 
-	render(width: number): string[] {
-		// 只保留编辑器自己的边框（accent 色）。壳的上下沿由 header/footer 画，
-		// 这里不再叠加第二层框，否则会出现「双框」。
-		return super.render(width);
+	/**
+	 * 焦点提示画在编辑器里（输入框自带的那一行），而不是另加一行：
+	 * 另加会把面板顶下去，用户改焦点时整屏会抖一下。
+	 */
+	override render(width: number): string[] {
+		const lines = super.render(width);
+		const hint = this.prompt?.();
+		if (!hint) return lines;
+		// 空输入时把焦点写在边框上方（pi 的编辑器没有 placeholder 概念），
+		// 有字时也留着——用户在打字时更需要知道这句话给谁。
+		// 用主题色给提示上色（拿不到就退化成纯文本，绝不因为配色失败就少画一行）。
+		try {
+			const theme = this.tuiTheme?.();
+			if (theme) return [theme.fg("dim", ` ${hint}`), ...lines];
+		} catch {
+			// 落到下面的纯文本分支。
+		}
+		return [` ${hint}`, ...lines];
 	}
 }
 

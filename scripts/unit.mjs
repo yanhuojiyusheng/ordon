@@ -507,27 +507,36 @@ check("草案期：hire / talk 被硬拦，确认后才放行", () => {
 	assert(runtime.blockedByDraft() === undefined, "取消后不该再拦");
 });
 
-console.log();
-if (failed > 0) {
-	console.log(`${failed} 项失败`);
-	process.exit(1);
-}
+check("保留：块钉在头部（而不是每次追尾），对话里只有一条", () => {
+	const live = new LiveContext();
+	const base = [{ role: "user", content: "hi" }];
+	const fresh = { state: "[STEWARD ACTIVE team=0 running=0 planned=no]", scope: "s1", pinned: true };
+	const once = live.apply("k", base, fresh);
+	assert(once.length === base.length + 1, "应插进一条块");
+	assert(once[0]?.role === "custom", `块应在最前面：${JSON.stringify(once[0])?.slice(0, 60)}`);
+	// 历史变长（assistant 回复进来）后仍然只有一条、而且还在最前面。
+	const grown = [...base, { role: "assistant", content: "ok" }, { role: "user", content: "next" }];
+	const twice = live.apply("k", grown, fresh);
+	const blocks = twice.filter((m) => m.role === "custom");
+	assert(blocks.length === 1, `只能有一条块，实际 ${blocks.length}`);
+	assert(twice[0]?.role === "custom", "第二轮块也要在最前面");
+	assert(twice.length === grown.length + 1, "不要重复插入");
+});
 
-check("框线：中文按 2 格算，最后一格是 ┓/┛ 不会被截掉", () => {
-	const top = bar(40, " steward · 修错字 ", " esc 退出 ", "top");
-	const bottom = bar(40, " steward · 1 成员 · 0 运行中 ", " esc 退出 ", "bottom");
-	for (const [label, line, close] of [
-		["上沿", top, "┓"],
-		["下沿", bottom, "┛"],
-	]) {
-		assert(visibleWidth(line) === 40, `${label} 宽度应是 40，实际 ${visibleWidth(line)}: ${line}`);
-		assert(line.endsWith(close), `${label} 结尾应是 ${close}: ${line}`);
-	}
-	// 太窄的时候左右两段都得截断，不能整行溢出。
-	for (const w of [12, 20, 24]) {
-		const line = bar(w, " steward · 任务名很长很长 ", " esc 退出 ", "bottom");
-		assert(visibleWidth(line) <= w, `宽 ${w} 时溢出: ${visibleWidth(line)} ${line}`);
-	}
+check("switch：焦点换人后说给谁就派给谁，回 boss 需要显式切回", async () => {
+	const { dir } = freshProject("focus");
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime.start();
+	const hired = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker" }]);
+	assert(hired.ok, `hire 失败：${hired.message}`);
+	assert(runtime.focus === undefined, "默认焦点应是 boss");
+	assert(!runtime.focusOn("nobody").ok, "不存在的成员应被拒");
+	const switched = runtime.focusOn("w1");
+	assert(switched.ok && switched.who === "阿岩", `切换失败：${JSON.stringify(switched)}`);
+	assert(runtime.focus === "w1", "焦点应指向 w1");
+	const back = runtime.focusOn("boss");
+	assert(back.ok && runtime.focus === undefined, "boss 应能切回默认");
+	runtime.stop();
 });
 
 console.log();

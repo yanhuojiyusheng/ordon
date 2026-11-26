@@ -94,6 +94,13 @@ export class StewardRuntime {
 	private planned = false;
 	private selfEdit: { tool: string; path?: string; at: number } | undefined;
 	private selfEditCount = 0;
+	/**
+	 * 当前对话对象：undefined = boss（默认），成员 name = 直接跟这个人说。
+	 *
+	 * `/steward switch <name>` 只换「输入给谁」，不改团队与任务；boss 仍然在后台
+	 * 收报告。这样用户可以跳过 boss 直接指挥某个人（调试、追问细节）。
+	 */
+	private target: string | undefined;
 	/** 草案阶段：idle（还没接活）/ drafting（等用户确认）/ confirmed。 */
 	private phase: DraftPhase = "idle";
 	/** 当前草案（drafting 与 confirmed 期间都在）。 */
@@ -564,6 +571,43 @@ export class StewardRuntime {
 		this.options.onChange?.();
 	}
 
+	/**
+	 * 把用户输入交给当前对话对象。
+	 *
+	 * 焦点是 boss 时交给 `deliverToBoss`（前台自己处理，不应该走到这里）；
+	 * 焦点是成员时按 talk 的同一套投递链路派活——头像、taskId、报告、回执都不变，
+	 * 只是「谁在下命令」从 boss 换成了用户。
+	 */
+	async sayFocused(text: string): Promise<TalkResult> {
+		const target = this.target;
+		if (!target) throw new Error("focus 是 boss，不该走 sayFocused");
+		return this.talk(target, text);
+	}
+
+	/** 当前对话对象（undefined = boss）。 */
+	get focus(): string | undefined {
+		return this.target;
+	}
+
+	/** 切换对话对象；传成员名，或 undefined / "boss" 回到 boss。 */
+	focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string } {
+		const want = name?.trim();
+		if (!want || want === "boss") {
+			this.target = undefined;
+			this.options.onChange?.();
+			return { ok: true, who: "boss" };
+		}
+		this.reload();
+		const member = this.team.members[want];
+		if (!member) {
+			const known = this.members().join(", ") || "(none)";
+			return { ok: false, message: `没有这个成员：${want}（现有：${known}）` };
+		}
+		this.target = member.name;
+		this.options.onChange?.();
+		return { ok: true, who: member.codename };
+	}
+
 	/** 草案阶段。 */
 	get draftPhase(): DraftPhase {
 		return this.phase;
@@ -774,6 +818,17 @@ export function rolePrompt(team: Team, member: Member): string {
 	if (member.role === "worker") {
 		lines.push("你负责动手实现：改文件、跑命令、验证结果，做完用 report 交结论（改了什么、怎么验证的）。");
 	}
+	lines.push(
+		"",
+		"## 说话方式（硬要求）",
+		"",
+		"你说的话会被写进报告、面板和上级的上下文，**每个字都是成本**。所以：",
+		"- 不复述任务、不寒暄、不写「我将要…」「希望这对你有帮助」「如果需要我还可以…」。",
+		"- 不要解释你在想什么；直接说做了什么、结论是什么、证据在哪（文件:行号、命令与输出要点）。",
+		"- 交活就一句话+条目：改了哪几个文件、跑过什么验证、还剩什么问题。",
+		"- 拿不准就问一句具体的问题（缺哪个信息、卡在哪个选择），不要写一大段猜测。",
+		"- report 的 text 是给上级读的结论，不是聊天：不要「你好」「收到」「明白了」。",
+	);
 	return lines.join("\n");
 }
 

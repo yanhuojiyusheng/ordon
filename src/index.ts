@@ -25,6 +25,7 @@ const SUBCOMMANDS = new Set([
 	"wipe",
 	"reset",
 	"delivery",
+	"switch",
 ]);
 
 /** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
@@ -273,12 +274,15 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`, "info");
 						return;
 					}
-					// 整串当任务：进入模式并把这句话交给 boss。
+					// 整串当任务：进入模式并把这句话交给 boss（焦点先回到 boss，
+					// 否则任务会被送进上次 switch 的那个成员）。
+					runtime.focusOn(undefined);
 					runtime.setTask(raw);
 					ui.enter(raw);
 					return;
 				}
 				case "start": {
+					runtime.focusOn(undefined);
 					runtime.setTask(restText || undefined);
 					ui.enter(restText || undefined);
 					return;
@@ -375,6 +379,30 @@ export default function (pi: ExtensionAPI) {
 					writePlanEntry(pi, { draft: undefined, phase: "idle" });
 					const { removed } = wipeStewardState(ctx.cwd);
 					ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
+					return;
+				}
+				case "switch": {
+					// 不带参数：列出可切换的对象，并把当前焦点标出来。
+					const want = restText.trim();
+					if (!want) {
+						const rows = runtime.lines();
+						const current = runtime.focus;
+						const body = rows.map((r) => `${r.name === current ? "▸" : " "} ${r.codename}(${r.name}) · ${r.role}/${r.department} · ${r.state}`);
+						ctx.ui.notify(`对话对象：${current ? (rows.find((r) => r.name === current)?.codename ?? current) : "boss"}\n${body.join("\n")}\n用法：/steward switch <name>（或 boss 回到老板）`, "info");
+						return;
+					}
+					const result = runtime.focusOn(want);
+					if (!result.ok) {
+						ctx.ui.notify(result.message, "error");
+						return;
+					}
+					ui.refresh();
+					ctx.ui.notify(
+						result.who === "boss"
+							? "回到 boss：之后输入直接给老板"
+							: `现在直接和 ${result.who} 说话；boss 仍在后台收报告。/steward switch boss 回到老板`,
+						"info",
+					);
 					return;
 				}
 				case "cost": {
@@ -703,6 +731,26 @@ export default function (pi: ExtensionAPI) {
 		const key = sessionKey(ctx);
 		if (fresh && (dirty || live.stateOf(key) === undefined)) live.clear();
 		return { messages: live.apply(key, event.messages, fresh) };
+	});
+
+	/**
+	 * 焦点是成员时，用户的话直接投给那个人，不进 boss 会话。
+	 *
+	 * `{ action: "handled" }` 会把这条输入从 pi 的默认流程里摘掉——不摘的话它同时
+	 * 触发 boss 一轮，用户会看到「同一句话被两个人回答」。
+	 */
+	pi.on("input", (event, ctx) => {
+		const focus = runtime?.focus;
+		if (!focus || !ui?.inMode) return;
+		void (async () => {
+			try {
+				const result = await runtime!.sayFocused(event.text);
+				ctx.ui.notify(`已派给 ${runtime!.codenameOf(focus)}（taskId=${result.taskId}），完工后报告会回来`, "info");
+			} catch (error) {
+				ctx.ui.notify(`派给 ${focus} 失败：${(error as Error).message}`, "error");
+			}
+		})();
+		return { action: "handled" as const };
 	});
 
 	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
