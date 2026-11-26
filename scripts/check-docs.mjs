@@ -140,6 +140,17 @@ check("M12：README 写清 attach、delivery、switch 的行为", () => {
 	assert(index.includes("const want = restText.trim();"), "delivery 必须用解析后的 restText，而不是原串某个字符");
 });
 
+// M14：测试基建的口径也要写进文档，否则下次有人再「加用例忘了 await」没人知道。
+check("M14：README 写清 unit 的异步/对账口径", () => {
+	for (const word of ["异步失败照样计入失败", "源码注册了几条 vs 实际跑了几条", "PI_UNIT_SELF_FAIL=1", "构建目录按运行隔离"]) {
+		assert(readme.includes(word), `README 要提到「${word}」`);
+	}
+	const unit = read("scripts/unit.mjs");
+	assert(unit.includes("await fn();"), "check 必须 await 用例");
+	assert(unit.includes("const registered ="), "必须有条数对账");
+	assert(!/join\(tmpdir\(\), "steward-unit"\)\s*;/.test(unit), "构建目录不能再按固定名写死");
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${failed} 项失败`);

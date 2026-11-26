@@ -16,10 +16,13 @@ import { pathToFileURL } from "node:url";
 
 const root = new URL("..", import.meta.url).pathname;
 const skipBuild = process.argv.includes("--skip-build");
-const buildDir = join(tmpdir(), "steward-unit");
+// 报告 M14：构建目录要按运行隔离。以前固定 /tmp/steward-unit，
+// 两个人（或 CI 上两个 job）同时跑就会互相删对方的产物，报出莫名其妙的
+// "Cannot find module"，看起来像代码坏了。
+// --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
+const buildDir = process.env.STEWARD_UNIT_BUILD ?? (skipBuild ? join(tmpdir(), "steward-unit") : mkdtempSync(join(tmpdir(), "steward-unit-")));
 
 if (!skipBuild) {
-	rmSync(buildDir, { recursive: true, force: true });
 	execFileSync(
 		join(root, "node_modules/.bin/tsc"),
 		["--noEmit", "false", "--outDir", buildDir, "--declaration", "false", "--sourceMap", "false"],
@@ -1554,7 +1557,29 @@ await check("M12：/steward switch 认代号；代号重名时报错而不是猜
 	rmSync(dir, { recursive: true, force: true });
 });
 
+// M14 自我验证：故意塞一个会抛错的异步用例，证明它会被计入 failed。
+// 默认不跑（否则每次都红），显式开启才注册：PI_UNIT_SELF_FAIL=1 pnpm unit
+// （用 checkSelfFail 这个名字注册，这样静态计数只数真实用例，不会被这条干扰。）
+const checkSelfFail = check;
+if (process.env.PI_UNIT_SELF_FAIL === "1") {
+	await checkSelfFail("自我验证：异步用例抛错必须计入失败（M14）", async () => {
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		throw new Error("这条是故意失败的自我验证（PI_UNIT_SELF_FAIL=1）");
+	});
+}
+
+// M14：条数必须和实际执行数一致。
+// 静态数自己源码里注册了几条，跟「跑了几条」对账 —— 少一条就说明有人忘了 await
+// （那样失败的用例会被当成 PASS 静默吞掉，正是报告里的毛病）。
+const source = readFileSync(new URL(import.meta.url), "utf8");
+const registered = (source.match(/^\s*await check\(/gm) ?? []).length;
+const executed = passed + failed;
+const selfFail = process.env.PI_UNIT_SELF_FAIL === "1" ? 1 : 0;
 console.log();
+if (executed !== registered + selfFail) {
+	console.log(`FAIL  条数对不上：源码注册 ${registered} 条，实际跑了 ${executed} 条（差 ${executed - registered - selfFail}）`);
+	process.exit(1);
+}
 if (failed > 0) {
 	console.log(`${passed} 项通过，${failed} 项失败`);
 	process.exit(1);

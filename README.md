@@ -218,6 +218,10 @@ fire({ names: ["w1", "w2"] })
 pnpm install
 pnpm typecheck      # tsc --noEmit
 pnpm unit           # 纯逻辑自检（codename 校验、批量增删、批次审批、黑板、注入块、角色工具集）
+                    # 每条用例都被 await，异步失败照样计入失败；跑完还会对账
+                    # 「源码注册了几条 vs 实际跑了几条」，差一条就红。
+                    # 构建目录按运行隔离（并发跑互不干扰）；PI_UNIT_SELF_FAIL=1 可看
+                    # 那条故意失败的自我验证用例。
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
 pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
