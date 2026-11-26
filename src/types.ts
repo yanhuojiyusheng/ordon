@@ -64,6 +64,8 @@ export interface MemberStatus {
 	currentTool?: string;
 	/** Last assistant text, truncated. */
 	lastText?: string;
+	/** Epoch ms of the last `text_delta` (面板据此判断虚影是否过期). */
+	lastTextAt?: number;
 	taskId?: string;
 	/** Set when state is `stuck` or `dead`. */
 	note?: string;

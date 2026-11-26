@@ -59,6 +59,8 @@ const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss，一个由用户�
 - manager（部长）：额外有 hire/fire/talk/note/report，能带一个部门，只能派活给本部门的人。
 
 每个成员有 name（稳定 id，做目录与文件名）和 codename（真正叫出口的人名，比如「阿岩」「小满」）。
+role 是职责（worker / reviewer / planner / manager），department 是这批活的分组名——按任务内容起
+（如 docs / review / core / ui），别全塞进 general：面板上要能一眼看出谁在哪个口子上干活。
 codename 不能是岗位名（docs / worker / fixer 这类会被打回，用户要的是人味）。
 reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，不用经过部长。
 
@@ -276,7 +278,12 @@ export default function (pi: ExtensionAPI) {
 					name: Type.String({ description: "稳定 id（字母数字与 ._-），用作目录与会话文件名" }),
 					codename: Type.Optional(Type.String({ description: "叫得出口的人名，如 阿岩/小满/老陈；不能是岗位名" })),
 					role: Type.Optional(Type.String({ description: "manager / worker / reviewer / planner，默认 worker" })),
-					department: Type.Optional(Type.String({ description: "部门名，默认 general；同一部门只能有一个 manager" })),
+					department: Type.Optional(
+						Type.String({
+							description:
+								"部门名（按任务内容起，如 docs / review / core），默认 general。general 是兜底名，别当默认值用；同一部门只能有一个 manager",
+						}),
+					),
 				}),
 				{ description: "本批要招的人；整批只弹一次审批" },
 			),
@@ -433,6 +440,10 @@ export default function (pi: ExtensionAPI) {
 	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
 	pi.on("tool_execution_end", () => ui?.refresh());
 	pi.on("agent_settled", () => ui?.refresh());
+	// 成员吐字时面板右边的「虚影」要动，所以流式文本也得触发重绘。
+	pi.on("message_update", (event) => {
+		if (event.message.role === "assistant") ui?.refresh();
+	});
 
 	void VERSION;
 }

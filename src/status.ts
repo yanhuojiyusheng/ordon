@@ -96,6 +96,8 @@ export class StatusTracker {
 				const running = (this.activeTools.get(name) ?? 0) + 1;
 				this.activeTools.set(name, running);
 				status.currentTool = String(event.tool ?? "?");
+				// 新工具开始说明上一段话已经被采纳，虚影让位给工具名。
+				status.lastText = undefined;
 				status.lastEventAt = now;
 				// 工具一动，之前的静默就作废了。
 				if (status.state === "stuck") status.state = "running";
@@ -113,6 +115,8 @@ export class StatusTracker {
 				status.lastEventAt = now;
 				const text = String(event.text ?? "");
 				status.lastText = `${status.lastText ?? ""}${text}`.slice(-2000);
+				// 记下最后一句吐字的时间：面板据此把「很久没说话」的虚影淡掉。
+				status.lastTextAt = now;
 				if (status.state === "stuck") status.state = "running";
 				this.stuckWarned.delete(name);
 				break;

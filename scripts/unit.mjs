@@ -37,6 +37,7 @@ const { DEFAULT_CONFIG } = await load("types.js");
 const { withBoard, StewardRuntime } = await load("runtime.js");
 const { buildStewardContext, escapePromptPayload } = await load("inject.js");
 const { bar } = await load("frame.js");
+const { cleanGhost, panelRow } = await load("ui.js");
 const { visibleWidth } = await import("@earendil-works/pi-tui");
 
 let failed = 0;
@@ -305,3 +306,30 @@ if (failed > 0) {
 	process.exit(1);
 }
 console.log("全部通过");
+
+check("虚影：模型输出压成一行、去掉 markdown 标记", () => {
+	assert(cleanGhost("## 标题\n\n**加粗** 和 `code`") === "标题 加粗 和 code", "markdown 标记没清干净");
+	assert(cleanGhost("  \n\n  ") === "", "空白应压成空串");
+	// 面板行宽不能超过终端宽度：右侧虚影只能用剩下的地方。
+	const row = panelRow({
+		codename: "阿岩",
+		name: "yan",
+		role: "worker",
+		department: "core",
+		state: "running",
+		currentTool: "bash",
+		lastText: "正在跑 pnpm test，等一下",
+	}, 90);
+	assert(visibleWidth(row) <= 90, `面板行溢出：${visibleWidth(row)} > 90`);
+	assert(row.includes("worker/core"), `角色/部门没显示：${row}`);
+	assert(row.includes("正在跑"), `虚影没显示：${row}`);
+});
+
+check("虚影：过期后不再显示", () => {
+	const base = { codename: "阿岩", name: "yan", role: "worker", department: "core", state: "idle", lastText: "旧结论" };
+	const fresh = panelRow({ ...base, ghostFresh: true }, 90);
+	const stale = panelRow({ ...base, ghostFresh: false }, 90);
+	assert(fresh.includes("旧结论"), "新鲜的虚影应显示");
+	assert(!stale.includes("旧结论"), "过期的虚影应消失");
+	assert(visibleWidth(stale) <= 90, `过期行溢出：${visibleWidth(stale)} > 90`);
+});

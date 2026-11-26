@@ -555,6 +555,8 @@ export class StewardRuntime {
 		state: string;
 		currentTool?: string;
 		lastText?: string;
+		/** 虚影是否还新鲜（模型刚说完 / 正在说）。 */
+		ghostFresh?: boolean;
 	}> {
 		this.reload();
 		return Object.values(this.team.members).map((member) => {
@@ -567,6 +569,7 @@ export class StewardRuntime {
 				state: status?.state ?? "idle",
 				...(status?.currentTool ? { currentTool: status.currentTool } : {}),
 				...(status?.lastText ? { lastText: status.lastText.split("\n").pop() } : {}),
+				ghostFresh: Boolean(status?.lastText) && Date.now() - (status?.lastTextAt ?? 0) < GHOST_TTL_MS,
 			};
 		});
 	}
@@ -621,6 +624,15 @@ function makeTaskId(): string {
  * 黑板是**全队可见**的一段文字，不是聊天记录：每次派活现读现拼，所以 boss 改完
  * 立刻就对下一个开工的人生效；不用等成员重启会话。
  */
+/** 虚影存活时间：模型沉默超过这么久就把右侧那句话淡掉，免得旧结论被当成新进度。 */
+const GHOST_TTL_MS = 60_000;
+
+/**
+ * 把成员面板压成「左信息 + 右虚影」两段。
+ *
+ * 单独抽出来是为了单测能直接断言宽度与内容——面板是纯函数，测试不该起 TUI。
+ */
+
 export function withBoard(board: string, task: string): string {
 	const trimmed = board.trim();
 	if (!trimmed) return task;
