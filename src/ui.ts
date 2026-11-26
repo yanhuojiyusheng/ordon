@@ -30,6 +30,9 @@ function stateStyle(state: string): { icon: string; color: string } {
 			return { icon: "◐", color: "muted" };
 		case "stuck":
 			return { icon: "!", color: "warning" };
+		case "interrupted":
+			// 上一轮被中断（进程重启、无法对账）：既不是干活也不是卡死，用中性符。
+			return { icon: "◌", color: "muted" };
 		case "dead":
 			return { icon: "×", color: "error" };
 		case "idle":

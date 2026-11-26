@@ -16,9 +16,11 @@ export type Role = "boss" | "manager" | "worker" | "reviewer" | "planner";
  * - `running` — active run, tokens or tool output flowing
  * - `waiting` — active run, blocked on a human approval
  * - `stuck`   — active run, silent past the stall threshold
+ * - `interrupted` — a previous process died with the run unfinished; nothing is
+ *                   running now, so it must not be reported as stuck (report M3)
  * - `dead`    — process/session gone without a clean finish
  */
-export type MemberState = "idle" | "running" | "waiting" | "stuck" | "dead";
+export type MemberState = "idle" | "running" | "waiting" | "stuck" | "interrupted" | "dead";
 
 export interface Member {
 	/** Stable ASCII id; also the on-disk file stem. Never changes once hired. */

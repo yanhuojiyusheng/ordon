@@ -35,6 +35,9 @@ const { evaluateHire } = await load("hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
 const statusModule = await load("status.js");
+const hostModule = await load("host.js");
+const teamModule = await load("team.js");
+const { getStatus, setStatus } = teamModule;
 const focusLogModule = await load("focus-log.js");
 const runtimeModule = await load("runtime.js");
 const { withBoard, StewardRuntime } = runtimeModule;
@@ -374,14 +377,15 @@ await check("插入模式：成员忙时新活插进当前回合，而不是排�
 		deliverToBoss: () => {},
 	});
 	// 只替换 pool，验的是「有没有走 followUp、有没有真的等 settled」。
+	// 现在走 runTask（报告 H4 的三态结局），所以替换的是它。
 	const calls = [];
-	runtime.pool.insertAndWait = async (name, text) => {
+	runtime.pool.runTask = async (name, text) => {
 		calls.push({ name, text });
-		return "done";
+		return { status: "done", text: "done" };
 	};
 	runtime.start();
 	await runtime.executeTask("t-test-1", "w1", "读一下 package.json", join(paths2.reports, "t-test-1.md"));
-	assert(calls.length === 1, `executeTask 应调用 insertAndWait 一次，实际 ${calls.length}`);
+	assert(calls.length === 1, `executeTask 应调用 runTask 一次，实际 ${calls.length}`);
 	assert(calls[0].name === "w1", `派活对象错了：${calls[0].name}`);
 	assert(calls[0].text.includes("读一下 package.json"), "派活文本没带上原文");
 	runtime.stop();
@@ -855,6 +859,126 @@ await check("M8：先招工人再招主管，上报目标指向主管而不是�
 	applyHire(team, paths, [{ name: "m1", codename: "主管乙", role: "manager", department: "docs" }], hireMembers);
 	assert(team.departments[0].manager === "m1", `主管应换成 m1，实际 ${team.departments[0].manager}`);
 	assert(upOfLike(team, team.members["w1"]) === "m1", "w1 的上报目标应指向 m1");
+});
+
+// ---- H4 / M2 / M3：终态与生命周期 ----
+await check("H4：报告三态 —— failed 有 error、unknown 不写 done、done 才算完成", async () => {
+	const { renderReport } = runtimeModule;
+	assert(typeof renderReport === "function", "runtime 应导出 renderReport");
+	const base = {
+		taskId: "t1",
+		member: "w1",
+		task: "做点事",
+		startedAt: 1_000,
+		finishedAt: 2_000,
+		sessionFile: "/tmp/x.jsonl",
+		selfEdits: 0,
+	};
+	const failed = renderReport({ ...base, reply: "", error: "boom", outcome: { status: "failed", text: "", error: "boom" } });
+	assert(/- status: failed/.test(failed), "失败必须写 status: failed");
+	assert(/error: boom/.test(failed), "失败要带 error 文本");
+	assert(!/- status: done/.test(failed), "失败不能写成 done");
+	assert(!/\(no text returned\)/.test(failed), "失败不能落成「没返回文本=成功」的旧兜底");
+
+	const unknown = renderReport({ ...base, reply: "", outcome: { status: "unknown", text: "" } });
+	assert(/- status: unknown/.test(unknown), "跑完但没正文应记 unknown");
+	assert(!/- status: done/.test(unknown), "unknown 不能写成 done");
+
+	const done = renderReport({ ...base, reply: "好了", outcome: { status: "done", text: "好了" } });
+	assert(/- status: done/.test(done), "有正文才算 done");
+	assert(/好了/.test(done), "done 要带上正文");
+});
+
+await check("H4：宿主把「超时 / 报错 / 没正文」翻成三种结局（不折叠成 done）", async () => {
+	const { RackPool: Pool } = hostModule;
+	assert(typeof Pool === "function", "host 应导出 RackPool");
+	// 不真起进程：直接验 runTask 的判定逻辑（把 ensureMember 与 prompt 换掉）。
+	const pool = Object.create(Pool.prototype);
+	pool.ensureMember = async () => ({ name: "rack-1", send: async () => ({}) });
+	pool.nextPromptId = () => "p1";
+	pool.waiterRack = new Map();
+	pool.promptWaiters = new Map();
+	// ① 超时
+	pool.waitPrompt = async () => ({ timedOut: true });
+	let out = await pool.runTask("w1", "x");
+	assert(out.status === "failed", `超时应判 failed，实际 ${out.status}`);
+	assert(/no settle/.test(out.error ?? ""), "超时要说明原因");
+	// ② rack 报错
+	pool.waitPrompt = async () => ({ error: "model exploded" });
+	out = await pool.runTask("w1", "x");
+	assert(out.status === "failed" && out.error === "model exploded", "rack 报错要原样带出来");
+	// ③ 跑完但没正文
+	pool.waitPrompt = async () => ({ text: "   " });
+	out = await pool.runTask("w1", "x");
+	assert(out.status === "unknown", `没正文应判 unknown，实际 ${out.status}`);
+	assert(out.text === "", "unknown 不带正文");
+	// ④ 真有正文
+	pool.waitPrompt = async () => ({ text: "做好了" });
+	out = await pool.runTask("w1", "x");
+	assert(out.status === "done" && out.text === "做好了", "有正文才算 done");
+});
+
+await check("M3：重启后遗留的 running 标成 interrupted，不再被判 stuck", async () => {
+	const { StatusTracker } = statusModule;
+	const { paths } = freshProject("interrupt");
+	const team0 = loadTeam(paths);
+	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
+	saveTeam(paths, team0); // hireMembers 只改内存，落盘是调用方的事
+	// 伪造「上一代进程留下的 running」。
+	setStatus(paths, { name: "w1", state: "running", lastEventAt: Date.now() - 600_000, runStartedAt: Date.now() - 600_000, currentTool: "bash" });
+	const tracker = new StatusTracker(
+		paths,
+		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, approvalTimeoutMs: 1000, stallTimeoutMs: 60_000, bossDelivery: "steer" },
+		() => {},
+		() => {},
+	);
+	tracker.hydrate();
+	const state = tracker.all().find((s) => s.name === "w1");
+	assert(state?.state === "interrupted", `遗留 running 应变 interrupted，实际 ${state?.state}`);
+	assert((getStatus(paths, "w1")?.state ?? "") === "interrupted", "修正后的状态要写回磁盘");
+	// 再跑一次 tick：interrupted 不该被判 stuck（M3 的验收点）。
+	const stuck = tracker.tick(Date.now() + 10_000_000);
+	assert(stuck.length === 0, `interrupted 不该被报 stuck，实际 ${stuck.map((s) => s.name).join(",")}`);
+});
+
+await check("M2：clear 之前先关闸 + 等在途收尾，删目录后不会再写回报告", async () => {
+	const { StewardRuntime: Runtime } = runtimeModule;
+	const { paths, dir } = freshProject("drain");
+	const team0 = loadTeam(paths);
+	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
+	saveTeam(paths, team0);
+	const runtime = new Runtime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	// 让这一轮卡住不回，模拟「clear 时还在跑」。
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	runtime.pool.runTask = async () => {
+		await gate;
+		return { status: "done", text: "迟到的答复" };
+	};
+	const reportPath = join(paths.reports, "t-drain.md");
+	const task = runtime.executeTask("t-drain", "w1", "慢活", reportPath);
+	// 这一条是「真的在跑」：executeTask 建在途登记后才会进 pool.runTask，
+	// 所以先让出一轮事件循环再 drain，否则 pending 里还没有它（竞态）。
+	await new Promise((resolve) => setImmediate(resolve));
+	// 关闸：新派活直接拒绝。
+	const drained = runtime.drain(50);
+	let refused = false;
+	try {
+		await runtime.talk("w1", "关闸后不许再派");
+	} catch (error) {
+		refused = /正在清理/.test(error.message);
+	}
+	assert(refused, "关闸后 talk() 应被拒绝");
+	const result = await drained;
+	assert(result.abandoned.includes("t-drain"), `在途任务应被标为 abandoned，实际 ${JSON.stringify(result)}`);
+	// 现在才放行：它跑去写报告，但 closing 已经置位 → 不许写盘（M2 的核心）。
+	release();
+	await task.catch(() => {});
+	assert(!existsSync(reportPath), "删目录（closing）之后不该再写回报告");
+	assert(!runtime.isClosing === false, "drain 之后应处于 closing");
+	runtime.stop();
 });
 
 console.log();

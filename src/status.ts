@@ -112,14 +112,34 @@ export class StatusTracker {
 	}
 
 	/** 从花名册里补齐还没有内存状态的成员（进程刚起时用）。 */
+	/**
+	 * 启动时接续磁盘上的状态。
+	 *
+	 * 报告 M3：上一轮进程被杀时 `status/<name>.json` 里可能还写着 `running`，
+	 * 而这一轮根本没有任何活在对账，于是双时钟会把它判成 `stuck` 并在 boss 侧
+	 * 告警——一个早就没了的人在「卡死」。
+	 *
+	 * 现在凡是「重启后无法对账」的 `running` / `stuck` / `waiting` 一律标成
+	 * `interrupted` 并写清原因：它没在跑，也没卡死，只是上一轮被中断了。
+	 */
 	hydrate(): void {
 		for (const name of Object.keys(loadTeam(this.paths).members)) {
 			if (this.states.has(name)) continue;
 			const existing = getStatus(this.paths, name);
-			this.states.set(
-				name,
-				existing ?? { name, state: "idle", lastEventAt: Date.now() },
-			);
+			if (!existing) {
+				this.states.set(name, { name, state: "idle", lastEventAt: Date.now() });
+				continue;
+			}
+			// 重启后没有活可对账：这些状态都不是「现在正在发生的事」。
+			if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting") {
+				existing.state = "interrupted";
+				existing.note = "上一轮中断（进程重启，无法对账）";
+				existing.lastEventAt = Date.now();
+				delete existing.runStartedAt;
+				delete existing.currentTool;
+				setStatus(this.paths, existing);
+			}
+			this.states.set(name, existing);
 		}
 	}
 

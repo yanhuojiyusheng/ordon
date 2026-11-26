@@ -373,7 +373,12 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify("已取消，什么都没删", "info");
 						return;
 					}
-					// 顺序要紧：先停子进程（否则 rack 边删边写），再还原界面，最后删目录。
+					// 顺序要紧：① 关闸并等在途任务收尾（否则它收尾时会把报告写回刚删的目录，
+					// 报告 M2）② 停子进程 ③ 还原界面 ④ 删目录。
+					const drained = await runtime.drain();
+					if (drained.abandoned.length > 0) {
+						ctx.ui.notify(`${drained.abandoned.length} 个任务等不到收尾，已放弃：${drained.abandoned.join(", ")}`, "warning");
+					}
 					resetAll();
 					// 会话里的草案 entry 也得盖墓碑，否则下次 session_start 会把删掉的计划恢复回来。
 					writePlanEntry(pi, { draft: undefined, phase: "idle" });

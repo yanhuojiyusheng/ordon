@@ -253,11 +253,9 @@ function drainAnswers(entry: SessionEntry): Array<[string, string]> {
 		out.push([id, collected.join("\n").trim()]);
 		cursor = end;
 	}
-	// 一条都没切到时退回到「最后一段正文」，至少不让报告空着。
-	if (out.every(([, text]) => text.length === 0)) {
-		const last = entry.session.getLastAssistantText() ?? "";
-		return out.map(([id]) => [id, last]);
-	}
+	// 不兜底（报告 H4）：切不到就是「这一轮没说话」，如实回空串。
+	// 以前在这里退回 `getLastAssistantText()`，那条多半是**上一轮**的旧话，
+	// 报告于是把「这活没干成」写成「干成了」。
 	return out;
 }
 
@@ -340,6 +338,9 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 			return;
 		}
 	}
+	// 调试钩子：`PI_STEWARD_DEBUG_BROKEN=1` 时让这一轮的 prompt 立刻抛错，
+	// 用来验证「失败 → 报告 failed」这条路径（scripts/terminal-probe.mjs 用）。
+	const broken = process.env.PI_STEWARD_DEBUG_BROKEN === "1";
 
 	// 复用已存在的 session 文件（角色连续性），否则新建。
 	// 路径由前台指定：直接用 `SessionManager.open` 打开，文件不存在时它会把
@@ -374,6 +375,15 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		tools,
 		customTools,
 	});
+	if (broken) {
+		// 只改 prompt：别的命令（status / say / abort / dispose）照常工作。
+		// eslint-disable-next-line @typescript-eslint/unbound-method
+		const realPrompt = session.prompt.bind(session);
+		void realPrompt;
+		session.prompt = (async () => {
+			throw new Error("PI_STEWARD_DEBUG_BROKEN=1：这一轮被故意打断（探针用）");
+		}) as typeof session.prompt;
+	}
 
 	session.subscribe((event) => {
 		// 事件带代次：前台据此把旧会话的尾部事件挡在新成员之外（报告 H3）。
@@ -422,8 +432,14 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						reply(id, true, { disposition: result, text: entry.session.getLastAssistantText() });
 					} catch (error) {
 						// 跟踪式派活已经回过 ack 了，这里只能把失败通知出去。
-						if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId } });
-						else reply(id, false, undefined, (error as Error).message);
+						// 必须带 error：不带就等于「跑完了但没说话」，前台会记成 unknown/成功（H4）。
+						if (promptId) {
+							send({
+								type: "event",
+								name: entry.name,
+								event: { kind: "settled", id: promptId, error: (error as Error).message },
+							});
+						} else reply(id, false, undefined, (error as Error).message);
 					}
 				})();
 				return;

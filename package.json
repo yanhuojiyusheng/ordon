@@ -27,7 +27,8 @@
 		"probe:roles": "node scripts/role-probe.mjs",
 		"probe:insert": "node scripts/insert-probe.mjs",
 		"probe:generation": "node scripts/generation-probe.mjs",
-		"check:docs": "node scripts/check-docs.mjs"
+		"check:docs": "node scripts/check-docs.mjs",
+		"probe:terminal": "node scripts/terminal-probe.mjs"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",

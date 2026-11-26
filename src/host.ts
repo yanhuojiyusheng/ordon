@@ -12,6 +12,8 @@ export interface Host {
 	insert(name: string, text: string): Promise<string>;
 	/** 插入并等这一轮结束，返回这一轮的正文（先挂等待，再插，避免抢跑丢事件）。 */
 	insertAndWait(name: string, text: string, timeoutMs?: number): Promise<string>;
+	/** 同上，但把「成功 / 失败 / 没正文」区分开（报告 H4）。 */
+	runTask(name: string, text: string, timeoutMs?: number): Promise<TaskOutcome>;
 	/** 等成员这一轮结束，返回它这一轮的正文。 */
 	settled(name: string, timeoutMs?: number): Promise<string>;
 	/** 中断成员当前这一轮。 */
@@ -22,6 +24,19 @@ export interface Host {
 	killRack(name: string): void;
 	/** 关掉全部 rack 进程；扩展卸载时调用。 */
 	shutdown(): void;
+}
+
+/**
+ * 一条活的真实结局（报告 H4）。
+ *
+ * 以前 `insertAndWait` 只返回一个 string，于是「rack 报失败」「超时」「模型没说话」
+ * 全都被折叠成空串，报告里一律写 `status: done`。现在把三种情况分开。
+ */
+export interface TaskOutcome {
+	/** done：拿到真实正文；unknown：跑完了但没有正文；failed：rack 报错或等待超时。 */
+	status: "done" | "unknown" | "failed";
+	text: string;
+	error?: string;
 }
 
 export interface HostOptions {
@@ -394,7 +409,10 @@ export class RackPool implements Host {
 	 * 而那一轮结束时也会发一次 settled。只等一次的话前台会在上一轮结束时就去读答复，
 	 * 拿到的还是上一轮的文本（实测 insert-probe 里两条活都回了同一段话）。
 	 */
-	private promptWaiters = new Map<string, (text?: string) => void>();
+	private promptWaiters = new Map<string, (settled: { text?: string; error?: string; timedOut?: boolean }) => void>();
+
+	/** 等待中的活 → 它投在哪个 rack（进程没了只结束那一个 rack 的活）。 */
+	private waiterRack = new Map<string, string>();
 
 	/** 发一条 prompt 的协程 id（跨进程唯一即可）。 */
 	private promptSeq = 0;
@@ -404,27 +422,45 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 等某条 prompt 真正跑完。超时也放行，但会把 id 从表里摘掉，避免泄漏。
+	 * 等某条 prompt 真正跑完。
+	 *
+	 * 超时不再「放行返回 undefined」，而是带 `timedOut` 结束 —— 以前放行让报告写成
+	 * done（报告 H4）。`rackName` 记下来是为了「这个 rack 崩了」时只结束它自己的活。
 	 */
-	private waitPrompt(id: string, timeoutMs: number): Promise<string | undefined> {
-		return new Promise<string | undefined>((resolve) => {
+	private waitPrompt(id: string, timeoutMs: number, rackName: string): Promise<{ text?: string; error?: string; timedOut?: boolean }> {
+		return new Promise<{ text?: string; error?: string; timedOut?: boolean }>((resolve) => {
 			let done = false;
-			const finish = (text?: string) => {
+			const finish = (settled: { text?: string; error?: string; timedOut?: boolean }) => {
 				if (done) return;
 				done = true;
 				clearTimeout(timer);
 				this.promptWaiters.delete(id);
-				resolve(text);
+				this.waiterRack.delete(id);
+				resolve(settled);
 			};
-			const timer = setTimeout(() => finish(undefined), timeoutMs);
-			this.promptWaiters.set(id, (text) => finish(text));
+			const timer = setTimeout(() => finish({ timedOut: true }), timeoutMs);
+			this.promptWaiters.set(id, finish);
+			this.waiterRack.set(id, rackName);
 		});
 	}
 
-	/** rack 报「某条 prompt 跑完了」，带上它自己那段答复。 */
-	private releasePrompt(id: unknown, text: unknown): void {
+	/** 某个 rack 进程没了：只把它自己的活按失败结束（H4），别的 rack 不受影响。 */
+	private failWaiters(reason: string, rackName: string): void {
+		for (const [id, finish] of [...this.promptWaiters]) {
+			if (this.waiterRack.get(id) !== rackName) continue;
+			finish({ error: reason });
+		}
+	}
+
+	/**
+	 * rack 报「某条 prompt 跑完了」。
+	 *
+	 * 带 `error` 的终态帧表示这一轮失败了（模型报错、会话崩了）——不能当成
+	 * 「跑完了但没说话」，否则报告里是新成功（报告 H4）。
+	 */
+	private releasePrompt(id: unknown, text: unknown, error?: unknown): void {
 		if (typeof id !== "string") return;
-		this.promptWaiters.get(id)?.(typeof text === "string" ? text : undefined);
+		this.promptWaiters.get(id)?.({ text: typeof text === "string" ? text : undefined, ...(typeof error === "string" ? { error } : {}) });
 	}
 
 	/** 订阅成员事件（text_delta / tool_start / …），用于刷状态与面板。 */
@@ -465,10 +501,15 @@ export class RackPool implements Host {
 		const rack = new RackProcess(name, this.options.cwd);
 		rack.onEvent((session, event) => {
 			const kind = (event as { kind?: string }).kind;
-			if (kind === "settled") this.releasePrompt((event as { id?: unknown }).id, (event as { text?: unknown }).text);
+			if (kind === "settled") {
+				const settled = event as { id?: unknown; text?: unknown; error?: unknown };
+				this.releasePrompt(settled.id, settled.text, settled.error);
+			}
 			for (const handler of this.eventHandlers) handler(session, event as { kind: string; [k: string]: unknown });
 		});
 		rack.onCrash((reason, members) => {
+			// 本进程上的活先按失败结束，不要等到超时（H4）；别的 rack 不受影响。
+			this.failWaiters(reason, name);
 			for (const handler of this.crashHandlers) handler(members, reason);
 		});
 		rack.onRecover((member) => {
@@ -559,16 +600,41 @@ export class RackPool implements Host {
 	 * 小任务会在 `settled()` 挂上之前就结束，前台只能干等到 15 分钟超时。
 	 */
 	async insertAndWait(name: string, text: string, timeoutMs = 15 * 60_000): Promise<string> {
+		const outcome = await this.runTask(name, text, timeoutMs);
+		// 保留旧签名给不关心结局的调用方（内容探针、insert-probe）：失败时抛出，
+		// 别再像以前那样把失败折叠成空串让报告写成 done（报告 H4）。
+		if (outcome.status === "failed") throw new Error(outcome.error ?? "failed");
+		return outcome.text;
+	}
+
+	/**
+	 * 派一条活并等它的真实结局（报告 H4）。
+	 *
+	 * 三种结局分开，不再统一折叠成 string：
+	 * - `done`：拿到非空正文；
+	 * - `unknown`：这一轮跑完了（settled）但一句话都没说 —— 以前会去捞「会话最后一条
+	 *   助手消息」兜底，那条往往是上一轮的旧话，报告里就变成了别人的成功；
+	 * - `failed`：rack 报错、进程没了、或等到超时。
+	 */
+	async runTask(name: string, text: string, timeoutMs = 15 * 60_000): Promise<TaskOutcome> {
 		const rack = await this.ensureMember(name);
 		const promptId = this.nextPromptId();
 		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
-		const wait = this.waitPrompt(promptId, timeoutMs);
-		await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId });
-		const answer = await wait;
+		const wait = this.waitPrompt(promptId, timeoutMs, rack.name);
+		try {
+			await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId });
+		} catch (error) {
+			// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
+			this.releasePrompt(promptId, undefined, (error as Error).message);
+		}
+		const settled = await wait;
+		if (settled.timedOut) return { status: "failed", text: "", error: `no settle within ${Math.round(timeoutMs / 1000)}s` };
+		if (settled.error) return { status: "failed", text: "", error: settled.error };
 		// 答复由 rack 按「这条活投递之后」的消息区间切出来，不共用 getLastAssistantText()。
-		if (typeof answer === "string" && answer.length > 0) return answer;
-		const data = await rack.send({ type: "status", name }, 30_000);
-		return String(data.text ?? "");
+		const answer = typeof settled.text === "string" ? settled.text : "";
+		if (answer.trim().length > 0) return { status: "done", text: answer };
+		// 成功但没正文：如实记 unknown，不去捞会话末条消息当成功（H4）。
+		return { status: "unknown", text: "" };
 	}
 
 	/**
@@ -581,9 +647,10 @@ export class RackPool implements Host {
 		const rack = await this.ensureMember(name);
 		// 不投递任何东西，只登记一个 id；如果此刻正忙，等这一轮跑完。
 		const promptId = this.nextPromptId();
-		const wait = this.waitPrompt(promptId, timeoutMs);
+		const wait = this.waitPrompt(promptId, timeoutMs, rack.name);
 		await rack.send({ type: "wait-settled", name, promptId });
-		await wait;
+		const outcome = await wait;
+		if (outcome.timedOut || outcome.error) return "";
 		const data = await rack.send({ type: "status", name }, 30_000);
 		return String(data.text ?? "");
 	}

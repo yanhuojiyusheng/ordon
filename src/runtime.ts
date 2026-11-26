@@ -13,7 +13,7 @@ import {
 	readBoard,
 	writeBoard,
 } from "./team.js";
-import { RackPool } from "./host.js";
+import { RackPool, type TaskOutcome } from "./host.js";
 import { applyHire, authorize, hireDepartment, locate } from "./authz.js";
 import { type StewardState, buildStewardState } from "./inject.js";
 import { planContext } from "./plan.js";
@@ -89,6 +89,10 @@ export class StewardRuntime {
 	/** 最近一次审批记录，面板和日志用。 */
 	lastApproval: ApprovalRecord | undefined;
 	private pending = new Map<string, { target: string; text: string }>();
+	/** 在途任务的 promise（报告 M2：停机屏障要等它们收尾）。 */
+	private draining = new Set<Promise<void>>();
+	/** 已关闸：clear 点了确认之后不再接新派活（M2）。 */
+	private closing = false;
 	/** 每成员一条串行队列：busy 的 session 不能并发 prompt。 */
 	/** 当前任务、是否已出编制计划、boss 亲自动手的计数。 */
 	private task: string | undefined;
@@ -184,6 +188,45 @@ export class StewardRuntime {
 	stop(): void {
 		this.tracker.stop();
 		this.pool.shutdown();
+	}
+
+	/**
+	 * 停机屏障（报告 M2）：`/steward clear` 之前必须先关闸、等在途任务收尾。
+	 *
+	 * 以前 clear 直接 `resetAll()`（停 pool + 删目录），而在途任务还在跑：
+	 * 它收尾时会 `writeFileSync(reportPath, …)`，于是刚删掉的目录又被写回来，
+	 * 留下一份「孤儿报告」和一条指向不存在团队的 pending。
+	 *
+	 * 顺序：① 关闸（新派活直接拒绝）② 等在途的都落地 ③ 再交给调用方删目录。
+	 * 超时也放行，但把等不到的任务标出来 —— 删目录之后它们是 fail-fast 的，不会再写盘。
+	 */
+	async drain(timeoutMs = 30_000): Promise<{ drained: number; abandoned: string[] }> {
+		this.closing = true;
+		const inFlight = this.pending.size;
+		const ended = await this.settlePending(timeoutMs);
+		// 等不到的也要清理：它们收尾时看见 closing 就不写盘了（见 executeTask）。
+		for (const taskId of ended.abandoned) this.pending.delete(taskId);
+		return { drained: inFlight - ended.abandoned.length, abandoned: ended.abandoned };
+	}
+
+	/** 是否已经进入停机流程（clear 已经点了确认）。 */
+	get isClosing(): boolean {
+		return this.closing;
+	}
+
+	/**
+	 * 等当前所有在途任务收尾（不含「关闸」语义，`drain()` 才关闸）。
+	 *
+	 * 抽出来是为了可测：`/steward clear` 的门槛是「在途任务不会在删目录之后
+	 * 又把报告写回来」（报告 M2），这是可以单测证明的。
+	 */
+	async settlePending(timeoutMs = 30_000): Promise<{ settled: number; abandoned: string[] }> {
+		const total = this.pending.size;
+		if (this.draining.size > 0) {
+			const timer = new Promise<void>((resolve) => setTimeout(resolve, timeoutMs));
+			await Promise.race([Promise.allSettled([...this.draining]), timer]);
+		}
+		return { settled: total - this.pending.size, abandoned: [...this.pending.keys()] };
 	}
 
 	/**
@@ -310,6 +353,7 @@ export class StewardRuntime {
 			throw new Error(`unknown member "${target}"; team: ${known}`);
 		}
 
+		this.assertOpen();
 		const taskId = makeTaskId();
 		const reportPath = reportFile(this.paths, taskId);
 		// 派过活就算计划落地了：注入块不再催「先出编制计划」。
@@ -321,7 +365,7 @@ export class StewardRuntime {
 		// 不 await：调用方（boss）不该被一次派活卡住。
 		// 走的是「插入」而不是「排队等」：成员正在跑上一轮时，这条插进它当前回合的
 		// followUp 队列，而不是干等到前一条任务整个跑完。
-		void this.executeTask(taskId, target, text, reportPath);
+		void this.executeTask(taskId, target, text, reportPath).catch(() => {});
 
 		return {
 			taskId,
@@ -365,6 +409,7 @@ export class StewardRuntime {
 			const known = this.members().join(", ") || "(none)";
 			throw new Error(`unknown member "${target}"; team: ${known}`);
 		}
+		this.assertOpen();
 		const taskId = opts.taskId ?? makeTaskId();
 		const reportPath = reportFile(this.paths, taskId);
 		this.planned = true;
@@ -372,7 +417,7 @@ export class StewardRuntime {
 		this.tracker.begin(target, taskId);
 		this.options.onChange?.();
 		// 与 talk() 是同一套投递路径；保留这个入口是为了让调用方明确表达「插入」语义。
-		void this.executeTask(taskId, target, text, reportPath);
+		void this.executeTask(taskId, target, text, reportPath).catch(() => {});
 		return { taskId, target, reply: "", reportPath };
 	}
 
@@ -382,27 +427,40 @@ export class StewardRuntime {
 	 * 公开出来的唯一原因是可测：`talk()` 是 fire-and-forget，单测没法等它。
 	 */
 	async executeTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
+		// 直接调用（单测、探针）也要能被 drain() 看见，否则 clear 会与它并发。
+		// 在途登记要在第一个 await 之前完成：否则 drain() 有可能抢在它之前跑，
+		// 看到「没有在途任务」就把目录删了（报告 M2 的竞态）。
+		const tracked = this.executeTaskBody(taskId, target, text, reportPath).finally(() => this.draining.delete(tracked));
+		this.draining.add(tracked);
+		this.pending.set(taskId, { target, text });
+		await tracked;
+	}
+
+	private async executeTaskBody(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
 		const startedAt = Date.now();
 		let reply = "";
 		let error: string | undefined;
 		// 把共享黑板拼在派活文本前面：boss 写目标/约束/进度，成员只读。
 		// 黑板空的时候不拼，避免每份 prompt 都背一顶空标题。
 		const prompt = withBoard(readBoard(this.paths), text);
+		// 结局三态（报告 H4）：超时 / rack 报错 / 没正文 都不能写成 done。
+		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		try {
 			// 插入而不是「等它空下来」：成员正在跑上一轮时，这条会插进当前回合的
 			// followUp 队列，而不是在这儿干等到整条队列清空。
-			reply = await this.pool.insertAndWait(target, prompt);
+			outcome = await this.pool.runTask(target, prompt);
 		} catch (cause) {
-			error = (cause as Error).message;
+			const failure = (cause as Error).message;
 			// 先让面板看到 dead（进程可能刚被杀），重试会自动重拉并接回 session。
-			this.tracker.markDead(target, error);
+			this.tracker.markDead(target, failure);
 			try {
-				reply = await this.pool.insertAndWait(target, prompt);
-				error = undefined;
+				outcome = await this.pool.runTask(target, prompt);
 			} catch (retry) {
-				error = (retry as Error).message;
+				outcome = { status: "failed", text: "", error: (retry as Error).message };
 			}
 		}
+		reply = outcome.text;
+		error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
 
 		this.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
 		if (error) this.tracker.markDead(target, error);
@@ -418,9 +476,12 @@ export class StewardRuntime {
 			finishedAt: Date.now(),
 			sessionFile: this.pool.sessionOf(target) ?? sessionFile(this.paths, target),
 			selfEdits: this.selfEditCount,
+			outcome,
 		});
-		mkdirSync(this.paths.reports, { recursive: true });
-		writeFileSync(reportPath, body, "utf8");
+		if (!this.closing) {
+			mkdirSync(this.paths.reports, { recursive: true });
+			writeFileSync(reportPath, body, "utf8");
+		}
 		this.options.onChange?.();
 
 		const summary = error ? `[task ${taskId} failed] ${error}` : reply.trim();
@@ -429,6 +490,11 @@ export class StewardRuntime {
 			`[reply from ${this.codenameOf(target)}] (task ${taskId}, report ${basename(reportPath)})\n${summary}`,
 			this.config.bossDelivery,
 		);
+	}
+
+	/** 关闸后拒绝新派活（报告 M2）。 */
+	private assertOpen(): void {
+		if (this.closing) throw new Error("steward 正在清理（/steward clear 进行中），不再接新任务");
 	}
 
 	/** 成员的对外称呼：codename 优先，缺了才退回 name。 */
@@ -906,7 +972,10 @@ export function withBoard(board: string, task: string): string {
 	return `<steward-board>\n${trimmed}\n</steward-board>\n\n${task}`;
 }
 
-function renderReport(input: {
+/**
+ * 任务报告的 Markdown。导出是为了可测（报告 H4：三态必须在文件里体现）。
+ */
+export function renderReport(input: {
 	taskId: string;
 	member: string;
 	task: string;
@@ -917,6 +986,8 @@ function renderReport(input: {
 	sessionFile: string;
 	/** boss 自己动手的次数（报告里记一笔）。 */
 	selfEdits: number;
+	/** 三态结局（报告 H4）：done 有正文 / unknown 跑完没说话 / failed 报错或超时。 */
+	outcome: TaskOutcome;
 }): string {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
 	return [
@@ -926,7 +997,7 @@ function renderReport(input: {
 		`- started: ${new Date(input.startedAt).toISOString()}`,
 		`- finished: ${new Date(input.finishedAt).toISOString()} (${seconds}s)`,
 		`- session: ${input.sessionFile}`,
-		`- status: ${input.error ? "FAILED" : "done"}`,
+		`- status: ${input.outcome.status}`,
 		`- boss 亲自动手: ${input.selfEdits} 次`,
 		"",
 		"## Task",
@@ -935,7 +1006,9 @@ function renderReport(input: {
 		"",
 		"## Result",
 		"",
-		input.error ? `error: ${input.error}` : input.reply.trim() || "(no text returned)",
+		input.outcome.status === "failed"
+			? `error: ${input.outcome.error ?? input.error ?? "unknown failure"}`
+			: input.reply.trim() || "(这一轮没有任何正文输出：status=unknown)",
 		"",
 	].join("\n");
 }
