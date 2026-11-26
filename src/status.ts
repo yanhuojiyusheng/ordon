@@ -17,6 +17,54 @@ export const GHOST_TEXT_MAX = 200;
 /** 滚动缓冲最多留几条（切到某个成员时显示这几条）。 */
 export const GHOST_LOG_MAX = 6;
 
+/**
+ * 把工具调用压成一行人话：`edit README.md` / `bash git status --short`。
+ *
+ * 面板只显示工具名的话，用户切过去看到 `running · bash` 等于没信息——
+ * 真正想知道的是它到底在跑什么。
+ */
+export function describeTool(tool: string, args: unknown): string {
+	const a = (args ?? {}) as Record<string, unknown>;
+	const pick = (...keys: string[]): string | undefined => {
+		for (const key of keys) {
+			const value = a[key];
+			if (typeof value === "string" && value.trim()) return value.trim();
+		}
+		return undefined;
+	};
+	let detail: string | undefined;
+	switch (tool) {
+		case "bash":
+			detail = pick("command", "cmd");
+			break;
+		case "read":
+		case "write":
+		case "edit":
+			detail = pick("path", "file_path", "filePath");
+			break;
+		case "grep":
+			detail = pick("pattern", "query");
+			break;
+		case "find":
+			detail = pick("pattern", "glob", "path");
+			break;
+		case "ls":
+			detail = pick("path");
+			break;
+		default:
+			detail = pick("task", "text", "name", "prompt");
+	}
+	if (!detail) return tool;
+	return `${tool} ${collapseWhitespace(detail).slice(0, TOOL_DETAIL_MAX)}`;
+}
+
+/** 工具详情最多多少个字（面板一行放不下太多）。 */
+const TOOL_DETAIL_MAX = 60;
+
+function collapseWhitespace(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
 export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
 	private activeTools = new Map<string, number>();
@@ -117,7 +165,7 @@ export class StatusTracker {
 					if (recent.at(-1) !== done) status.recent = [...recent, done].slice(-GHOST_LOG_MAX);
 				}
 				status.streaming = false;
-				status.currentTool = String(event.tool ?? "?");
+				status.currentTool = describeTool(String(event.tool ?? "?"), event.args);
 				// 工具开始后**不清空**虚影：清空会让整段时间面板一片空白，用户以为没在干活。
 				// 也不刷新 lastTextAt——话是刚才说的，超过 GHOST_TTL_MS 自然淡掉。
 				status.lastEventAt = now;

@@ -187,11 +187,28 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
                 capture(screen)
                 snapshots["switch"] = open(screen, encoding="utf-8").read()
                 snapshots["switch_who"] = f"{member.get('codename')}({name})"
+                # 聚焦后那一格是「他的实时窗口」：头部行 + 至多 6 行 `┃ ▸ `。
+                # 抓得到头部就说明真的换了视图，而不是还停在成员一览。
+                snapshots["switch_head"] = f"{member.get('codename')}({name}) · "
                 # 说一句，确认它进的是那个成员而不是 boss。
                 tm("send-keys", "-t", TMUX_SESSION, "报一下你刚才做了什么", "C-m")
-                time.sleep(6)
-                capture(screen)
-                snapshots["switch_said"] = open(screen, encoding="utf-8").read()
+                # 成员回话时，面板那格要能看到「正在写的这一句」：先高频抓，抓到 ▸ 就存。
+                # 抓不到也继续等，最后用最终快照断言。
+                got_live = ""
+                deadline = time.time() + 40
+                while time.time() < deadline:
+                    capture(screen)
+                    text = open(screen, encoding="utf-8").read()
+                    if "┃ ▸ " in text and "（还没说话）" not in text:
+                        got_live = text
+                        break
+                    time.sleep(0.4)
+                if not got_live:
+                    time.sleep(6)
+                    capture(screen)
+                    got_live = open(screen, encoding="utf-8").read()
+                snapshots["switch_live"] = got_live
+                snapshots["switch_said"] = got_live
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
     return snapshots
@@ -391,6 +408,22 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         "switch 后的话真的派给了那个成员",
         routed,
         "看到 `已派给 …` 或成员回执" if routed else "没看到派活回执",
+    )
+
+    # 聚焦视图：头部换成这个成员 + 下面是他的输出窗口（`┃ ▸ `）。
+    head = snapshots.get("switch_head", "")
+    live = snapshots.get("switch_live", "")
+    head_hit = bool(head) and head in live
+    add(
+        "switch 后面板展开该成员的实时窗口",
+        head_hit and "┃ ▸ " in live,
+        f"头部 `{head}` + ▸ 输出行" if head_hit and "┃ ▸ " in live else f"缺头部或 ▸ 行（head={bool(head_hit)}）",
+    )
+    ghost_line = next((l.strip() for l in live.splitlines() if "┃ ▸ " in l and "（还没说话）" not in l), "")
+    add(
+        "窗口里能看到成员正在写的那一句",
+        bool(ghost_line),
+        ghost_line[:70] if ghost_line else "窗口一直是「（还没说话）」",
     )
 
     readme = open(os.path.join(cwd, "README.md"), encoding="utf-8").read()

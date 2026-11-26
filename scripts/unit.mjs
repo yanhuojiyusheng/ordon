@@ -654,6 +654,16 @@ check("虚影：工具开始后不清空（否则干活那几分钟面板一片�
 	assert(tracker.get("w1")?.currentTool === "bash", "工具名仍要显示");
 });
 
+check("工具详情：压成一行人话（否则面板只有 `bash` 两个字）", () => {
+	const { describeTool } = statusModule;
+	assert(describeTool("bash", { command: "git status --short" }) === "bash git status --short", describeTool("bash", { command: "git status --short" }));
+	assert(describeTool("edit", { path: "README.md" }) === "edit README.md", describeTool("edit", { path: "README.md" }));
+	assert(describeTool("bash", {}) === "bash", "没有参数就只显示工具名");
+	const long = describeTool("bash", { command: "x".repeat(200) });
+	assert(long.length <= 66, `详情要截断，实际 ${long.length} 字`);
+	assert(!long.includes("\n"), "换行要压成空格");
+});
+
 check("聚焦：面板展开该成员最近几句，而不是只留一行", () => {
 	const row = {
 		codename: "小林",
