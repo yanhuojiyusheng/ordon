@@ -779,7 +779,7 @@ export class StewardRuntime {
 				state: status?.state ?? "idle",
 				...(status?.currentTool ? { currentTool: status.currentTool } : {}),
 				...(status?.lastText && lastNonEmptyLine(status.lastText) ? { lastText: lastNonEmptyLine(status.lastText) } : {}),
-				...(status?.recent && status.recent.length > 0 ? { recent: status.recent.slice(-GHOST_LOG_MAX) } : {}),
+				...(status?.recent && status.recent.length > 0 ? { recent: status.recent.slice(-FOCUS_LOG_MAX) } : {}),
 				ghostFresh: Boolean(status?.lastText) && Date.now() - (status?.lastTextAt ?? 0) < GHOST_TTL_MS,
 			};
 		});
@@ -863,8 +863,8 @@ export function lastNonEmptyLine(text: string): string | undefined {
 
 /** 虚影存活时间：模型沉默超过这么久就把右侧那句话淡掉，免得旧结论被当成新进度。 */
 const GHOST_TTL_MS = 60_000;
-/** 成员滚动缓冲最多几条（与 StatusTracker 的 GHOST_LOG_MAX 对齐）。 */
-const GHOST_LOG_MAX = 6;
+/** 成员滚动缓冲最多几条（与 StatusTracker 的 FOCUS_LOG_MAX 对齐）。 */
+const FOCUS_LOG_MAX = 400;
 
 /**
  * 把成员面板压成「左信息 + 右虚影」两段。

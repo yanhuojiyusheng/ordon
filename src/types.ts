@@ -70,7 +70,7 @@ export interface MemberStatus {
 	 * 最近几条输出（含正在写的这一句），新的在后面。
 	 *
 	 * 虚影只够看一句话；切到某个成员时要看「他刚才说了什么、现在在说什么」，
-	 * 所以另存一小段滚动缓冲。上限 `GHOST_LOG_MAX` 条 / 每条 `GHOST_TEXT_MAX` 字。
+	 * 所以另存一小段滚动缓冲。上限 `FOCUS_LOG_MAX` 条 / 每条 `GHOST_TEXT_MAX` 字。
 	 */
 	recent?: string[];
 	/** 正在写（true）还是上一句已经写完（false）。写完的句子只显示、不再往上拼。 */

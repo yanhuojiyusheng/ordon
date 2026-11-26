@@ -35,6 +35,7 @@ const { evaluateHire } = await load("hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
 const statusModule = await load("status.js");
+const focusLogModule = await load("focus-log.js");
 const runtimeModule = await load("runtime.js");
 const { withBoard, StewardRuntime } = runtimeModule;
 const { lastNonEmptyLine } = runtimeModule;
@@ -652,6 +653,29 @@ check("虚影：工具开始后不清空（否则干活那几分钟面板一片�
 	tracker.observe("w1", { kind: "tool_start", tool: "bash" });
 	assert(tracker.get("w1")?.lastText?.includes("核对"), "工具开始后虚影不该被清空");
 	assert(tracker.get("w1")?.currentTool === "bash", "工具名仍要显示");
+});
+
+check("滚动窗口：行数恒定（多一行都不给，否则 alt-screen 会整屏重排=闪）", () => {
+	const { focusWindow, FOCUS_WINDOW_ROWS } = focusLogModule;
+	const short = focusWindow(["说了一句"], "正在说", FOCUS_WINDOW_ROWS, 40);
+	assert(short.lines.length === FOCUS_WINDOW_ROWS, `短内容也要补满 ${FOCUS_WINDOW_ROWS} 行，实际 ${short.lines.length}`);
+	assert(short.hidden === 0, "没超出就不该报卷走");
+	const long = focusWindow(Array.from({ length: 30 }, (_, i) => `第 ${i} 句`), undefined, FOCUS_WINDOW_ROWS, 40);
+	assert(long.lines.length === FOCUS_WINDOW_ROWS, `超长也要正好 ${FOCUS_WINDOW_ROWS} 行，实际 ${long.lines.length}`);
+	assert(long.hidden === 22, `卷走行数应等于总行数减窗口高度，实际 ${long.hidden}`);
+	assert(long.lines.at(-1) === "第 29 句", `最后一行应是最新一句，实际「${long.lines.at(-1)}」`);
+});
+
+check("滚动窗口：按显示宽度折行（中文 2 格，不能按字符数切）", () => {
+	const { wrapDisplay, charWidth, focusWindow } = focusLogModule;
+	assert(charWidth("a") === 1 && charWidth("汉") === 2 && charWidth("，") === 2, "宽字符判定");
+	const lines = wrapDisplay("一二三四五六七八九十", 6);
+	assert(lines.every((line) => [...line].reduce((n, ch) => n + charWidth(ch), 0) <= 6), `每行不超过 6 格：${JSON.stringify(lines)}`);
+	assert(lines.join("") === "一二三四五六七八九十", "折行不能丢字");
+	// 正在写的那一句永远在最后一行，且 live=true。
+	const win = focusWindow(["上一句"], "这一句还在写", 4, 30);
+	assert(win.live === true, "最后一行是正在写的");
+	assert(win.lines.at(-1) === "这一句还在写", `实际「${win.lines.at(-1)}」`);
 });
 
 check("工具详情：压成一行人话（否则面板只有 `bash` 两个字）", () => {

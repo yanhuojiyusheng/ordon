@@ -16,6 +16,13 @@ import type { MemberState, MemberStatus, StewardConfig } from "./types.js";
 export const GHOST_TEXT_MAX = 200;
 /** 滚动缓冲最多留几条（切到某个成员时显示这几条）。 */
 export const GHOST_LOG_MAX = 6;
+/**
+ * 聚焦窗口的日志上限。
+ *
+ * 和面板虚影的 `GHOST_LOG_MAX`（6 条）分开：虚影只有一行，6 条足够；
+ * 聚焦窗口要往上滚，留太少滚两下就到底了。400 条足够回看一次任务的全程。
+ */
+export const FOCUS_LOG_MAX = 400;
 
 /**
  * 把工具调用压成一行人话：`edit README.md` / `bash git status --short`。
@@ -162,7 +169,7 @@ export class StatusTracker {
 				if (status.streaming && status.lastText?.trim()) {
 					const done = status.lastText.trim();
 					const recent = status.recent ?? [];
-					if (recent.at(-1) !== done) status.recent = [...recent, done].slice(-GHOST_LOG_MAX);
+					if (recent.at(-1) !== done) status.recent = [...recent, done].slice(-FOCUS_LOG_MAX);
 				}
 				status.streaming = false;
 				status.currentTool = describeTool(String(event.tool ?? "?"), event.args);
@@ -194,7 +201,7 @@ export class StatusTracker {
 					if (ch === "\n" || ch === "。" || ch === "！" || ch === "？" || ch === "." || ch === "!" || ch === "?") {
 						// 一句说完了：把这句话留在滚动缓冲里，虚影从头开始下一句。
 						if (tail.trim()) {
-							status.recent = [...(status.recent ?? []), tail.trim()].slice(-GHOST_LOG_MAX);
+							status.recent = [...(status.recent ?? []), tail.trim()].slice(-FOCUS_LOG_MAX);
 						}
 						tail = "";
 					} else {
@@ -226,7 +233,9 @@ export class StatusTracker {
 		}
 
 		this.states.set(name, status);
-		setStatus(this.paths, status);
+		// 吐字时**不落盘**：一个 token 一次 writeFileSync 会卡住整个前台。
+		// 句子说完或工具起落时才写；内存里那份始终是最新的（面板读内存）。
+		if (event.kind !== "text_delta") setStatus(this.paths, status);
 		this.onChange();
 	}
 
