@@ -21,6 +21,8 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
 /steward fire w1                # 开除；会话文件保留，同名再招能续上
 /steward cost                   # 每成员累计 token 与费用
+/steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
+/steward clear                  # 清空本目录的全部 steward 状态（团队/会话/报告/笔记/黑板/计划），需确认
 /steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```
 
@@ -49,14 +51,25 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 - **硬拦而不是软提示**：草案期里 `hire` / `talk` 直接返回「先调 propose_plan」，模型没法先斩后奏。
 - **Esc = 继续聊**（不是取消）：草案留在 `.pi/steward/plan.md` 之外的会话 entry 里，改完再交一次即可。
 - 草案同时写进会话的 `custom` entry（`customType: "steward-plan"`），压缩或切树之后还能恢复。
+- 步骤可以指给 `boss` 自己（验收、核对 diff、收尾），不要求每一步都落到成员身上。
+
+## 回执怎么回来
+
+成员干完活会以 `[reply from 小满] (task …, report …)` 回到 boss 会话。默认 `steer`：**立刻插进当前回合**，
+boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提示。想让它更安静就切 `queue`：
+
+```bash
+/steward delivery queue   # 等 boss 这一轮结束再给（写进 .pi/steward/config.json，重启仍生效）
+/steward delivery         # 不带参数：只打印当前值
+```
 
 ## 界面
 
 ```
 ┏ steward · 修复 README 里的错字 ━━━━━━━━━━━━━━━━━━━━━━━━━━━ esc 退出 ┓
    … 原生聊天区（表格、代码块、工具调用都还是 pi 原生渲染）…
-  ● 阿岩(w1)  [docs]      running · edit README.md
-  ○ 小满(w2)  [docs]      idle
+  ● 阿岩(w1)         worker/docs         running · edit README.md     正在核对第二段…
+  ○ 小满(w2)         reviewer/docs       idle
 ┗ steward · 2 成员 · 1 运行中 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ esc 退出 ┛
 ```
 
