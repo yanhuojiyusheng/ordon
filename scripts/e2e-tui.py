@@ -80,9 +80,21 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         # 关键：不带 start。首词不是子命令就当任务。
         tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}", "C-m")
 
+        # 草案必须先于任何招人出现：模型自己把编制计划交上来，用户点头才继续。
+        # 选择器默认停在「确认开工」，Enter 即确认。
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            time.sleep(1)
+            capture(screen)
+            text = open(screen, encoding="utf-8").read()
+            if "编制计划" in text and "确认开工" in text:
+                snapshots["plan"] = text
+                tm("send-keys", "-t", TMUX_SESSION, "C-m")
+                break
+
         # 初始团队组建必须弹框让用户点头（不是模型自己说了算）。
         # 选择器默认停在 Yes，Enter 即同意。
-        deadline = time.time() + 60
+        deadline = time.time() + 90
         while time.time() < deadline:
             time.sleep(1)
             capture(screen)
@@ -174,6 +186,7 @@ def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
     if not files:
         return None, "会话目录是空的"
     first_hire = None
+    first_plan = None
     plan_text = None
     for line in open(os.path.join(folder, files[0]), encoding="utf-8"):
         try:
@@ -186,6 +199,9 @@ def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
         for block in message.get("content") or []:
             if not isinstance(block, dict):
                 continue
+            if block.get("type") == "toolCall" and block.get("name") == "propose_plan" and first_plan is None:
+                first_plan = True
+                continue
             if block.get("type") == "toolCall" and block.get("name") == "hire" and first_hire is None:
                 first_hire = True
                 continue
@@ -195,11 +211,13 @@ def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
             text = block.get("text") if block.get("type") == "text" else ""
             if text and text.strip() and first_hire is None and plan_text is None:
                 plan_text = text.strip().splitlines()[0][:60]
+    if first_plan is None:
+        return False, "整轮都没有调 propose_plan"
     if first_hire is None:
-        return None, "这一轮根本没招人"
+        return None, "这一轮根本没招人（有计划、没人）"
     if plan_text is None:
         return False, "第一次 hire 之前没有任何计划文本"
-    return True, f"先讲计划：{plan_text}"
+    return True, f"先交计划（propose_plan）再招人：{plan_text}"
 
 
 def session_block_count(cwd: str) -> int:
@@ -221,6 +239,13 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
 
     def add(name: str, ok: bool, detail: str) -> None:
         results.append((name, ok, detail))
+
+    plan = snapshots.get("plan", "")
+    add(
+        "先交编制计划等确认",
+        "编制计划" in plan and "确认开工" in plan,
+        "抓到计划确认框" if plan else "没弹计划框，boss 直接开干了",
+    )
 
     approval = snapshots.get("approval", "")
     asked = "组建团队" in approval or bool(re.search(r"招 \d+ 人？", approval))

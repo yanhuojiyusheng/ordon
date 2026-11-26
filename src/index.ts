@@ -2,6 +2,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { agentFile, stewardPaths } from "./paths.js";
+import { proposePlanDialog } from "./dialog.js";
+import { renderPlanConfirmation } from "./plan.js";
 import { StewardRuntime } from "./runtime.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "./ui.js";
@@ -67,15 +69,19 @@ reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，�
 
 ## 接到任务后的固定顺序
 
-1. **先出编制计划**（写进回复里，让用户能看见）：这个任务要几个人、分别什么角色和代号、各自干什么、怎么验收。
-   这一轮**不要碰任何文件**。
-2. 用 hire 工具（members 数组） 一次招齐。整批只弹一次审批框，
-   每招一个人还会有一个 hire 调用——不要一个人一个人地招。
-3. 用 talk 工具（target + text） 派活。派活必须写清：改哪些文件/目录、验收标准、不准碰什么。
+1. **先出编制计划**：这个任务要几个人、分别什么角色和代号、各自负责哪一块、分几步做、怎么验收。
+   计划是**给你自己看的作战图**，成员只会收到你 talk 时派给它的那段话——所以计划可以写得细。
+   这一轮**不要碰任何文件，也不要招人**（草案期 hire / talk 都会被硬拦）。
+2. 调 **propose_plan** 把计划交上去：members（要谁）+ steps（分几步、谁做、怎么算完成）+ acceptance。
+   会弹一个确认框（确认开工 / 继续聊 / 取消）。用户选「继续聊」就把草案改一改再交；
+   选「取消」就停下等新指令。**只有用户点了「确认开工」你才能招人派活。**
+3. 用 hire 工具（members 数组） 一次招齐。整批只弹一次审批框，
+   不要一个人一个人地招。
+4. 用 talk 工具（target + text） 派活。派活必须写清：改哪些文件/目录、验收标准、不准碰什么。
    talk 立刻返回 taskId，不要空等；多条活并行派给不同的人。
-4. 需要审的时候把活派给 reviewer，让它先跑测试再回话。
-5. 成员的结论会以「[reply from <codename>] (task …)」的形式回到这里。读它：合格就收尾，不合格就 talk 让它返工。
-6. 收尾：用 note 给每人写「干了什么 / 现在什么状态 / 下一步 / 坑」，然后**调 finish 工具**，
+5. 需要审的时候把活派给 reviewer，让它先跑测试再回话。
+6. 成员的结论会以「[reply from <codename>] (task …)」的形式回到这里。读它：合格就收尾，不合格就 talk 让它返工。
+7. 收尾：用 note 给每人写「干了什么 / 现在什么状态 / 下一步 / 坑」，然后**调 finish 工具**，
    再把结论回给用户。调了 finish 之后提示里不会再催你派活。
 
 ## 共享黑板
@@ -91,6 +97,47 @@ reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，�
 - 不要绕过审批阈值；超硬上限（默认 30 人）会被整批拒绝，先裁人。
 
 你现在收到的那条 [STEWARD ACTIVE …] 状态块里带着团队实况与黑板，每轮都会刷新。`;
+
+/** 草案在 session 里的 customType。 */
+const PLAN_ENTRY = "steward-plan";
+
+/** 一份可恢复的草案状态。 */
+interface PlanEntry {
+	draft: import("./plan.js").PlanDraft | undefined;
+	phase: import("./plan.js").DraftPhase;
+}
+
+/**
+ * 把草案写进会话（`custom` entry）。
+ *
+ * 为什么不用 plan.md：plan.md 只有确认后的存档价值，草案还得能被压缩/切树后恢复；
+ * `custom` entry 跟着分支走，回滚分支时草案也一起回滚，语义正好。
+ */
+function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
+	try {
+		pi.appendEntry(PLAN_ENTRY, { version: 1, ...entry });
+	} catch {
+		// 没有会话（-p / rpc 的一次性会话）时不需要恢复，写不进去就算了。
+	}
+}
+
+/** 从当前分支倒着找最后一条草案 entry；被墓碑（phase: idle）盖掉就当没有。 */
+function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
+	try {
+		const branch = ctx.sessionManager.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
+			if (entry.type !== "custom" || entry.customType !== PLAN_ENTRY) continue;
+			const data = entry.data as { version?: number; draft?: PlanEntry["draft"]; phase?: PlanEntry["phase"] };
+			if (data?.version !== 1) return undefined;
+			if (data.phase === "idle" || !data.draft) return undefined;
+			return { draft: data.draft, phase: data.phase ?? "drafting" };
+		}
+	} catch {
+		// 老会话 / 非交互宿主没有 sessionManager 的完整 API：当成没有草案。
+	}
+	return undefined;
+}
 
 export default function (pi: ExtensionAPI) {
 	let runtime: StewardRuntime | undefined;
@@ -142,6 +189,12 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		lastCtx = ctx;
+		// 草案 / 已确认计划跨压缩、跨切树都要活下来：先读 durable entry，再退回 plan.md。
+		const restored = readPlanEntry(ctx);
+		if (restored) {
+			const runtime = ensureRuntime(ctx);
+			if (restored.draft) runtime.restoreDraft(restored.draft, restored.phase);
+		}
 	});
 
 	// boss 有全部的权限（用户才是唯一权威），但「亲自动手」必须可见：
@@ -293,6 +346,9 @@ export default function (pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
+			// 草案期硬拦：先交编制计划、拿到用户确认，才能招人（仿 /goal 拦 create_goal）。
+			const blocked = runtime.blockedByDraft();
+			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
 			const result = await runtime.hire(
 				params.members.map((m) => ({
 					name: m.name,
@@ -367,6 +423,92 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	/**
+	 * 交编制计划：草案期里唯一能「往前推」的动作。
+	 *
+	 * 仿 pi-goal-x 的 propose_goal_draft：工具一被调用就弹确认框，
+	 * confirm 才落盘 plan.md 并解锁 hire/talk；refine/cancel 都停在草案期。
+	 */
+	pi.registerTool({
+		name: "propose_plan",
+		label: "Propose Plan",
+		description:
+			"交编制计划（成员 + 分步计划 + 验收），弹框让用户确认。确认后才能 hire / talk。草案期里这是唯一能推进的动作。",
+		parameters: Type.Object({
+			task: Type.Optional(Type.String({ description: "用户原话；不传则用 /steward 时的任务" })),
+			approach: Type.Optional(Type.String({ description: "一段话说明怎么拆这个任务" })),
+			// 这批活需要的人；一个都不需要就留空数组。
+			members: Type.Optional(
+				Type.Array(
+					Type.Object({
+						name: Type.String({ description: "稳定 id（字母数字 . _ -）" }),
+						codename: Type.String({ description: "叫出口的人名，别用岗位名" }),
+						role: Type.Optional(Type.String({ description: "worker / reviewer / planner / manager，默认 worker" })),
+						department: Type.Optional(Type.String({ description: "分组名，按任务内容起" })),
+						responsibility: Type.String({ description: "这个人负责什么（写边界，别写「协助」）" }),
+					}),
+				),
+			),
+			// 分步计划；只有 boss 自己看，成员不会收到。
+			steps: Type.Optional(
+				Type.Array(
+					Type.Object({
+						title: Type.String({ description: "这一步做什么" }),
+						owner: Type.Optional(Type.String({ description: "归谁做（成员 name）" })),
+						done: Type.Optional(Type.String({ description: "怎么算这步做完了" })),
+					}),
+				),
+			),
+			acceptance: Type.Optional(Type.String({ description: "整体验收标准" })),
+			boundaries: Type.Optional(Type.String({ description: "边界：不准碰什么" })),
+			blocked: Type.Optional(Type.String({ description: "卡住怎么办，默认停下问用户" })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			lastCtx ??= ctx;
+			const runtime = ensureRuntime(ctx);
+			const draft = runtime.stageDraft(params);
+			if (draft.members.length === 0 && draft.steps.length === 0) {
+				const message = "草案太空了：至少要写 steps（要做什么）或 members（需要谁）。";
+				return { content: [{ type: "text", text: message }], details: { ok: false } };
+			}
+			writePlanEntry(pi, { draft, phase: "drafting" });
+			const decision = await proposePlanDialog(ctx, "编制计划 · 待确认", renderPlanConfirmation(draft));
+			if (decision === "confirm") {
+				const applied = runtime.confirmDraft();
+				if (!applied.ok) {
+					return { content: [{ type: "text", text: `确认失败：${applied.message}` }], details: { ok: false }, isError: true };
+				}
+				writePlanEntry(pi, { draft, phase: "confirmed" });
+				return {
+					content: [
+						{
+							type: "text",
+							text: `计划已确认并写入 ${applied.path}。现在可以 hire 和 talk 了。\n\n${renderPlanConfirmation(draft).join("\n")}`,
+						},
+					],
+					details: { ok: true, decision, path: applied.path, draft },
+				};
+			}
+			if (decision === "cancel") {
+				runtime.cancelDraft();
+				writePlanEntry(pi, { draft: undefined, phase: "idle" });
+				return {
+					content: [{ type: "text", text: "用户取消了这次任务，草案已丢弃。不要继续动手，等用户的新指令。" }],
+					details: { ok: false, decision },
+				};
+			}
+			return {
+				content: [
+					{
+						type: "text",
+						text: "用户选择「继续聊」：草案已暂存但没有落地，hire / talk 仍然不可用。问清他想改哪里，改完再调 propose_plan。",
+					},
+				],
+				details: { ok: false, decision, draft },
+			};
+		},
+	});
+
 	pi.registerTool({
 		name: "talk",
 		label: "Talk",
@@ -380,6 +522,8 @@ export default function (pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
+			const blocked = runtime.blockedByDraft();
+			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
 			try {
 				const result = await runtime.talk(params.target, params.text, params.needReply ?? false);
 				return {

@@ -3,6 +3,7 @@ import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-wor
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { StewardRuntime } from "./runtime.js";
 import { bar, StewardFrame } from "./frame.js";
+import { planTitle } from "./plan.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
@@ -151,7 +152,10 @@ export class StewardUI {
 			}
 		};
 		this.frame = new StewardFrame({
-			left: () => (this.runtime.currentTask ? ` steward · ${this.runtime.currentTask} ` : " steward · boss "),
+			left: () => {
+				const title = planTitle(this.runtime.currentDraft, this.runtime.currentTask);
+				return title ? ` steward · ${title} ` : " steward · boss ";
+			},
 			right: () => " esc 退出 ",
 			paint,
 		});

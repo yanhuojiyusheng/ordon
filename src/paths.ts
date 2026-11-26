@@ -33,7 +33,7 @@ export interface StewardPaths {
 	sessions: string;
 	/** 可选的配置覆盖 */
 	config: string;
-	/** 部门内部分工的计划文件 */
+	/** 确认后的编制计划（人读的 markdown） */
 	plan: string;
 	/** 共享黑板：boss 写目标/约束/进度，成员只读 */
 	board: string;
@@ -62,7 +62,7 @@ export function stewardPaths(root: string): StewardPaths {
 		notes: join(base, "notes"),
 		sessions: join(base, "sessions"),
 		config: join(base, "config.json"),
-		plan: join(base, "plan.json"),
+		plan: join(base, "plan.md"),
 		board: join(base, "board.md"),
 	};
 }

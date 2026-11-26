@@ -35,6 +35,13 @@ export interface InjectInput {
 	selfEdit?: { tool: string; path?: string };
 	/** 是否已经出过编制计划（首轮为 false）。 */
 	planned?: boolean;
+	/**
+	 * 已确认的计划片段（只有 boss 看得到）。
+	 *
+	 * 计划是「谁干什么、按什么步骤」的内部账本：成员按 talk 派给它的那段话干活，
+	 * 不该被 boss 的全局计划绑死，所以这一段只进 boss 的注入块。
+	 */
+	plan?: string;
 	/** 是否已经收尾（boss 调了 finish）。 */
 	finished?: boolean;
 	/** 卡死告警（来自 StatusTracker）。 */
@@ -117,9 +124,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const next: string[] = [];
 	if (!input.planned) {
 		next.push(
-			members.length === 0
-				? "第一轮先出编制计划：这个任务要招几个人、分别干什么、怎么验收，然后 hire({members:[…]}) 一次招齐。"
-				: "你还没把编制计划说出来：先写清楚谁负责什么、怎么验收，再 talk 派活。",
+			"草案期：hire / talk 都被拦着。先出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan 交上去等用户确认。",
 		);
 	}
 	if (members.length === 0) {
@@ -147,6 +152,9 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		lines.push(`[TEAM]\n${rows.join("\n")}`);
 	}
 
+	const plan = (input.plan ?? "").trim();
+	if (plan) lines.push(plan);
+
 	const board = (input.board ?? "").trim();
 	if (board) {
 		// 黑板是用户手写的自由文本，可能很长：截断并把「完整版在哪个文件」写清楚，
@@ -166,6 +174,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		members.map((m) => `${m.name}:${m.role}`).join(","),
 		statuses.map((s) => `${s.name}:${s.state}:${s.currentTool ?? ""}:${s.taskId ?? ""}`).join(","),
 		board.length,
+		plan.length,
 	].join("|");
 
 	return { state: lines.join("\n"), scope };

@@ -15,6 +15,14 @@ import {
 } from "./team.js";
 import { RackPool } from "./host.js";
 import { type StewardState, buildStewardState } from "./inject.js";
+import { planContext } from "./plan.js";
+import {
+	type DraftPhase,
+	type PlanDraft,
+	normalizeDraft,
+	renderPlanMarkdown,
+	validateDraft,
+} from "./plan.js";
 import { StatusTracker } from "./status.js";
 import { requestHireApproval, type ApprovalRecord } from "./hire.js";
 import {
@@ -83,6 +91,12 @@ export class StewardRuntime {
 	private planned = false;
 	private selfEdit: { tool: string; path?: string; at: number } | undefined;
 	private selfEditCount = 0;
+	/** 草案阶段：idle（还没接活）/ drafting（等用户确认）/ confirmed。 */
+	private phase: DraftPhase = "idle";
+	/** 当前草案（drafting 与 confirmed 期间都在）。 */
+	private draft: PlanDraft | undefined;
+	/** 确认时间（plan.md 头用）。 */
+	private confirmedAt: string | undefined;
 	/** 卡死告警缓冲：注入块消费一次就清空，不重复念叨。 */
 	private stallNotes: string[] = [];
 	/** 收尾标记：调过 finish 后块只留「已收尾」。 */
@@ -535,7 +549,97 @@ export class StewardRuntime {
 	/** 当前任务（`/steward <任务>` 的那句话）。 */
 	setTask(task: string | undefined): void {
 		this.task = task;
+		// 接了新任务就重开草案期：上一个任务确认过的计划不该继续套在新任务上。
+		if (task) {
+			this.phase = "drafting";
+			this.draft = undefined;
+			this.confirmedAt = undefined;
+			this.finished = false;
+		}
 		this.options.onChange?.();
+	}
+
+	/** 草案阶段。 */
+	get draftPhase(): DraftPhase {
+		return this.phase;
+	}
+
+	/** 当前草案（没有则 undefined）。 */
+	get currentDraft(): PlanDraft | undefined {
+		return this.draft;
+	}
+
+	/**
+	 * 草案期里 hire / talk 一律不可用。
+	 *
+	 * 返回拦截原因（给工具回话用）；允许则返回 undefined。
+	 * 硬拦而不是软提示：软提示下模型会「先说计划再立刻招人」，等于没确认。
+	 */
+	blockedByDraft(): string | undefined {
+		if (this.phase !== "drafting") return undefined;
+		return "现在是草案期：还没拿到用户的确认。先调 propose_plan 交编制计划（成员 + 分步计划 + 验收），用户点「确认开工」之后才能 hire / talk。";
+	}
+
+	/** 暂存草案（还没确认）。 */
+	stageDraft(raw: unknown): PlanDraft {
+		const draft = normalizeDraft(raw, this.task ?? "");
+		this.draft = draft;
+		this.phase = "drafting";
+		this.options.onChange?.();
+		return draft;
+	}
+
+	/** 用户确认：落盘 plan.md + 写入运行时状态。 */
+	confirmDraft(): { ok: true; path: string } | { ok: false; message: string } {
+		const draft = this.draft;
+		if (!draft) return { ok: false, message: "没有可确认的草案" };
+		const verdict = validateDraft(draft);
+		if (!verdict.ok) return { ok: false, message: verdict.message };
+		this.confirmedAt = new Date().toISOString();
+		const markdown = renderPlanMarkdown(draft, this.confirmedAt);
+		try {
+			mkdirSync(this.paths.root, { recursive: true });
+			writeFileSync(this.paths.plan, markdown, "utf8");
+		} catch (error) {
+			return { ok: false, message: `写 ${this.paths.plan} 失败：${(error as Error).message}` };
+		}
+		this.phase = "confirmed";
+		this.planned = true;
+		this.options.onChange?.();
+		return { ok: true, path: this.paths.plan };
+	}
+
+	/** 用户取消：丢掉草案，回到 idle（任务保留，方便重新来一遍）。 */
+	cancelDraft(): void {
+		this.draft = undefined;
+		this.confirmedAt = undefined;
+		this.phase = "idle";
+		this.options.onChange?.();
+	}
+
+	/** 从会话 entry 恢复草案 / 已确认状态（压缩、切树、重启之后）。 */
+	restoreDraft(draft: PlanDraft, phase: DraftPhase): void {
+		this.draft = draft;
+		this.phase = phase;
+		if (phase === "confirmed") this.planned = true;
+		if (draft.task && !this.task) this.task = draft.task;
+		this.options.onChange?.();
+	}
+
+	/** 从 plan.md 恢复已确认的计划（重启 / 切会话后）。 */
+	hydratePlan(): void {
+		if (!existsSync(this.paths.plan)) return;
+		try {
+			const text = readFileSync(this.paths.plan, "utf8");
+			// plan.md 是人读格式：只恢复「确认过」这个事实，草案结构从标题里反推不值得。
+			if (!text.trim()) return;
+			this.phase = "confirmed";
+			this.planned = true;
+			const match = /^- 任务：(.*)$/m.exec(text);
+			if (match?.[1] && !this.task) this.task = match[1].trim();
+		} catch {
+			// 计划文件坏了就当没有：不该拦住整个扩展的启动。
+		}
 	}
 
 	get currentTask(): string | undefined {
@@ -555,6 +659,7 @@ export class StewardRuntime {
 			statuses: this.tracker.all(),
 			board: this.readBoard(),
 			planned: this.planned,
+			plan: planContext(this.draft),
 			selfEdit: this.recentSelfEdit(),
 			finished: this.finished,
 			stalls: this.stallNotes,
