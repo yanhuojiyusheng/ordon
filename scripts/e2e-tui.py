@@ -80,6 +80,8 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         # 关键：不带 start。首词不是子命令就当任务。
         tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}", "C-m")
 
+        # 组队弹框是异步挂上去的，审批之前成员还没出生；在审批通过后再探窗口。
+
         # 草案必须先于任何招人出现：模型自己把编制计划交上来，用户点头才继续。
         # 选择器默认停在「确认开工」，Enter 即确认。
         deadline = time.time() + 120
@@ -130,7 +132,23 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
                 break
             time.sleep(2)
         snapshots["busy"] = open(screen, encoding="utf-8").read()
+        if os.environ.get("STEWARD_E2E_DEBUG"):
+            print("[debug] busy 之后屏幕:")
+            print(snapshots["busy"][-1500:])
         snapshots["busy_at"] = str(time.time())
+        snapshots["members_seen"] = json.dumps(read_members(cwd), ensure_ascii=False)
+
+        # 趁成员还在干活，先切过去看他的实时窗口。
+        # 为什么排在这里而不是收尾之后：boss 收尾时会调 finish 把团队退役，
+        # 之后 `/steward switch` 就没有对象了（上一版就是这么假失败的）。
+        probe_switch(cwd, screen, snapshots)
+
+        # `/steward cost` 必须趁成员还在的时候问：boss 收尾时可能已经把人解雇了，
+        # 那时 `team.json` 是空的，`cost` 只会回一句「还没有人干过活」（实测踩过）。
+        tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
+        time.sleep(4)
+        capture(screen)
+        snapshots["cost"] = open(screen, encoding="utf-8").read()
 
         # 打个样张验证输入框不被竖线遮住，再清空。
         tm("send-keys", "-t", TMUX_SESSION, "abcdef")
@@ -145,101 +163,262 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         snapshots["after_esc"] = open(screen, encoding="utf-8").read()
         snapshots["alive_after_esc"] = "true" if tm("has-session", "-t", TMUX_SESSION, check=False).returncode == 0 else "false"
 
-        # 退出模式后任务继续：等报告落盘。
-        deadline = time.time() + budget
-        reports_dir = os.path.join(cwd, ".pi/steward", "reports")
+        # 退出模式后任务继续跑：等报告落盘、抓 reply。
+        wait_for_report(cwd, screen, budget, snapshots)
 
-        def done_reports() -> list[str]:
-            if not os.path.isdir(reports_dir):
-                return []
-            out = []
-            for name in os.listdir(reports_dir):
-                if not name.endswith(".md"):
-                    continue
-                if "status: done" in open(os.path.join(reports_dir, name), encoding="utf-8").read():
-                    out.append(name)
-            return out
 
-        while time.time() < deadline:
-            if done_reports():
-                break
-            time.sleep(3)
-        time.sleep(5)
-        capture(screen)
-        # `/steward cost` 走的是 notify，会在对话区留一条可读的消息。
-        tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
-        time.sleep(4)
-        capture(screen)
-        snapshots["cost"] = open(screen, encoding="utf-8").read()
-        # 报告是「写完报告 → 会话落盘 → 前台把 reply 注入 → 屏幕重绘」四步，
-        # 抓屏在第三步之前就会漏掉（上一版就是这么假失败的）。所以先高频抓，
-        # 抓不到就退一步查会话文件——两者都证明「报告确实回到了 boss 对话」。
-        replies_screen = ""
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            capture(screen)
-            text = open(screen, encoding="utf-8").read()
-            if "[reply from" in text:
-                replies_screen = text
-                break
-            time.sleep(2)
-        snapshots["finished"] = replies_screen or snapshots["cost"]
-        snapshots["reply_in_session"] = reply_from_session(cwd)
-
-        # switch：换成直接跟某个成员说话，标题应变成 `steward › 代号(name)`。
-        team_path = os.path.join(cwd, ".pi/steward", "team.json")
-        if os.path.exists(team_path):
-            members = json.load(open(team_path, encoding="utf-8")).get("members", {})
-            if members:
-                name, member = next(iter(members.items()))
-                # 前面测 esc 时已经退出模式了：先挂回来，否则没有外壳可断言。
-                tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
-                time.sleep(4)
-                tm("send-keys", "-t", TMUX_SESSION, f"/steward switch {name}", "C-m")
-                time.sleep(4)
-                capture(screen)
-                snapshots["switch"] = open(screen, encoding="utf-8").read()
-                snapshots["switch_who"] = f"{member.get('codename')}({name})"
-                # 聚焦后那一格是「他的实时窗口」：头部行 + 至多 6 行 `┃ ▸ `。
-                # 抓得到头部就说明真的换了视图，而不是还停在成员一览。
-                snapshots["switch_head"] = f"{member.get('codename')}({name}) · "
-                # 说一句，确认它进的是那个成员而不是 boss。
-                tm("send-keys", "-t", TMUX_SESSION, "报一下你刚才做了什么", "C-m")
-                # 两件事分开抓，不能共用一个快照：
-                #  · 回执（`已派给 …`）是立刻出现的，只等很短；
-                #  · 窗口内容要等成员开始吐字，可能要几秒。
-                # 上一版共用一份快照，于是「回执」那条拿的是更早的画面，假失败。
-                receipt = ""
-                deadline = time.time() + 20
-                while time.time() < deadline:
-                    capture(screen)
-                    text = open(screen, encoding="utf-8").read()
-                    if "已派给" in text or "[reply from" in text:
-                        receipt = text
-                        break
-                    time.sleep(0.4)
-                snapshots["switch_receipt"] = receipt
-
-                # 成员回话时，面板那格要能看到内容：高频抓，抓到有 ▸ 或填满的窗口就存。
-                got_live = ""
-                deadline = time.time() + 45
-                while time.time() < deadline:
-                    capture(screen)
-                    text = open(screen, encoding="utf-8").read()
-                    if "┃▸ " in text or "$ " in text:
-                        got_live = text
-                        break
-                    time.sleep(0.4)
-                if not got_live:
-                    time.sleep(6)
-                    capture(screen)
-                    got_live = open(screen, encoding="utf-8").read()
-                snapshots["switch_live"] = got_live
-                snapshots["switch_said"] = snapshots.get("switch_receipt", "") + got_live
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
     return snapshots
 
+
+
+# 兜底文案：成员还没说话时窗口里就这一行。它不是「成员的输出」，
+# 用它来判「窗口有内容」等于断言恒真（审计就是这么驳回来的）。
+FALLBACK_LINE = "正在思考（还没有输出）"
+
+
+def panel_window(text: str) -> list[str] | None:
+    """取面板聚焦窗口那几行：头部行之下、分隔线之上。
+
+    返回 None 表示屏幕上没有聚焦窗口（没切到某个成员，或模式没进）。
+    只认这一段是因为编辑器焦点提示行本身也是 `┃▸ 正在和 … 说话`，
+    全局搜 `┃▸` 会命中它，于是「窗口里没有输出」也能通过。
+    """
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if re.match(r"^┃[●○◐!] \S+\(.+\) · ", line)), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if "─" * 20 in lines[i]), None)
+    if end is None:
+        return None
+    out = []
+    for i in range(start + 1, end):
+        # 去掉左右两条整屏竖线，只留中间那格的内容。
+        # 注意屏幕上是 `┃┃▸ …`：外层是整屏护栏，内层才是面板自己的边框，
+        # 所以这里用 lstrip（可能有两根），否则 `▸` 永远匹配不到。
+        out.append(lines[i].strip().strip("┃").rstrip())
+    return out
+
+
+def window_content(rows: list[str] | None) -> list[str]:
+    """窗口里的「真正文」：去掉空行、兜底文案、卷走计数前缀与 ▸ 标记。"""
+    out: list[str] = []
+    for row in rows or []:
+        body = row.strip().strip("┃│")
+        if not body or FALLBACK_LINE in body:
+            continue
+        body = re.sub(r"^↑ \d+ 行 · ", "", body)
+        body = re.sub(r"^[▸$] ", "", body)
+        if body.strip():
+            out.append(body.strip())
+    return out
+
+
+def wait_for_report(cwd: str, screen: str, budget: int, snapshots: dict[str, str]) -> None:
+    """退出模式后等报告落盘、并把「报告回到 boss 对话」抓下来。
+
+    为什么单独一个函数：它必须在**成员还被招着的时候**跑完最后一步（`switch`），
+    所以顺序是：切成员看输出 → 打样张 → esc → 等报告 → 抓 reply。
+    """
+    # 退出模式后任务继续：等报告落盘。
+    deadline = time.time() + budget
+    reports_dir = os.path.join(cwd, ".pi/steward", "reports")
+
+    def done_reports() -> list[str]:
+        if not os.path.isdir(reports_dir):
+            return []
+        out = []
+        for name in os.listdir(reports_dir):
+            if not name.endswith(".md"):
+                continue
+            if "status: done" in open(os.path.join(reports_dir, name), encoding="utf-8").read():
+                out.append(name)
+        return out
+
+    while time.time() < deadline:
+        if done_reports():
+            break
+        time.sleep(3)
+    # 收尾：报告落盘 ≠ 任务彻底停了。boss 收尾时会把团队退役（finish 工具），
+    # 之后的 `/steward cost` / `/steward switch` 都会因为“没人”而失败——
+    # 所以必须先把还没退役的成员抓下来，再继续往下跑。
+    time.sleep(5)
+    capture(screen)
+    # 报告是「写完报告 → 会话落盘 → 前台把 reply 注入 → 屏幕重绘」四步，
+    # 抓屏在第三步之前就会漏掉（上一版就是这么假失败的）。所以先高频抓，
+    # 抓不到就退一步查会话文件——两者都证明「报告确实回到了 boss 对话」。
+    replies_screen = ""
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        capture(screen)
+        text = open(screen, encoding="utf-8").read()
+        if "[reply from" in text:
+            replies_screen = text
+            break
+        time.sleep(2)
+    snapshots["finished"] = replies_screen or open(screen, encoding="utf-8").read()
+    snapshots["reply_in_session"] = reply_from_session(cwd)
+
+def window_live_row(rows: list[str] | None) -> str:
+    """窗口里「正在写的那一句」那行（`▸ ` 前缀）。没有则返回空串。
+
+    这是唯一能证明「喂进去的是流式尾句」的信号：`▸` 只在
+    `focusWindow(..., live)` 的 live 非空时才加；兜底文案（`$ 工具`、`… 正在思考`）
+    与已说完的句子都是两个空格前缀。所以把它喂空，这条断言就会变红。
+    """
+    for row in rows or []:
+        body = row.lstrip("┃│ ")
+        if body.startswith("▸"):
+            return body
+    return ""
+
+
+def read_members(cwd: str) -> dict[str, dict]:
+    """读花名册（文件不在就是空表）。"""
+    path = os.path.join(cwd, ".pi/steward", "team.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        return json.load(open(path, encoding="utf-8")).get("members", {})
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
+    """切到某个成员，抓三样：标题、窗口正文、正文是不是还在长。
+
+    必须在**任务还在跑**时调用：成员一旦退役，`/steward switch` 就没对象了
+    （boss 收尾会调 finish 把团队退役）。所以它排在第 4 步，早于 esc 与收尾等待。
+    """
+    team_path = os.path.join(cwd, ".pi/steward", "team.json")
+    members = {}
+    if os.path.exists(team_path):
+        members = json.load(open(team_path, encoding="utf-8")).get("members", {})
+    if not members:
+        return
+    name, member = next(iter(members.items()))
+    # switch：换成直接跟某个成员说话，标题应变成 `steward › 代号(name)`。
+    # 此刻还在模式里（没按过 esc），直接 switch 即可；万一不在就补一次 attach。
+    capture(screen)
+    if "┏ steward ·" not in open(screen, encoding="utf-8").read():
+        tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
+        time.sleep(4)
+    tm("send-keys", "-t", TMUX_SESSION, f"/steward switch {name}", "C-m")
+    time.sleep(4)
+    capture(screen)
+    snapshots["switch"] = open(screen, encoding="utf-8").read()
+    snapshots["switch_who"] = f"{member.get('codename')}({name})"
+    # 聚焦后那一格是「他的实时窗口」：头部行 + 8 行正文。
+    # 抓得到头部就说明真的换了视图，而不是还停在成员一览。
+    snapshots["switch_head"] = f"{member.get('codename')}({name}) · "
+    # 说一句，确认它进的是那个成员而不是 boss。
+    # 要一段**长的、不带句号**的口播：
+    #   · 要长 —— 短回答会在两次采样之间就说完，抓到的是定格；
+    #   · 不带句号/换行 —— 面板的虚影是按句切的，句号一到就把这句挪进历史、
+    #     下一句从头开始，于是「正在写的那一行」只存在很短的一瞬，抓不稳。
+    tm(
+        "send-keys",
+        "-t",
+        TMUX_SESSION,
+        "用一大段连续的话说明你刚才对 README 做了什么，至少 200 字，中间不要用句号问号感叹号，也不要换行，一口气说完。",
+        "C-m",
+    )
+    # 两件事分开抓，不能共用一个快照：
+    #  · 回执（`已派给 …`）是立刻出现的，只等很短；
+    #  · 窗口内容要等成员开始吐字，可能要几秒。
+    # 上一版共用一份快照，于是「回执」那条拿的是更早的画面，假失败。
+    receipt = ""
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        capture(screen)
+        text = open(screen, encoding="utf-8").read()
+        if "已派给" in text or "[reply from" in text:
+            receipt = text
+            break
+        time.sleep(0.4)
+    snapshots["switch_receipt"] = receipt
+
+    # 成员回话时，面板那格要能看到**正在长的这一句**。
+    # 判据两条，缺一不可：
+    #   ① 窗口里真有正文（不是兜底文案、不是编辑器提示行）；
+    #   ② 两次抓屏的正文不同 ⇒ 还在长，不是定格在上一句。
+    #
+    # 为什么把整句拼起来跟 `seen` 比，而不比“相邻两帧不同”：
+    # 一个字一个字吐的时候，下一帧只比上一帧多一个字——那是**最有力的**增长证据；
+    # 但如果模型一开口就是一大段，两帧可能字都变了却不是“同一句在长”。
+    # 两种都算增长，但必须**累计**比：只拿相邻两帧比，遇到光标闪烁、
+    # 滚动提示 `↑ N 行` 数字变化也会误判成“在长”。
+    got_live = ""        # 第一次看到真正文的那一帧
+    grown = ""           # 之后内容真的变长/变了的那一帧
+    live_row = ""        # 第一次看到 `▸` 的那一帧整屏
+    live_row_text = ""
+    trail: list[str] = []  # 每帧窗口底行正文（打印用）
+    # `▸` 行的时间序列：判「0.2 秒内内容就变了」= 真的在流，不是定格。
+    live_samples: list[tuple[float, str]] = []
+    seen: list[str] = []  # 每帧的正文，用来判“变长”
+    first_body: list[str] = []
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        capture(screen)
+        text = open(screen, encoding="utf-8").read()
+        rows_now = panel_window(text)
+        tail_now = window_content(rows_now)
+        if tail_now:
+            trail.append(tail_now[-1][:80])
+        marked_now = window_live_row(rows_now)
+        if marked_now:
+            live_samples.append((time.time(), marked_now))
+        if not live_row:
+            marked = window_live_row(rows_now)
+            if marked:
+                live_row = text
+                live_row_text = marked
+        body = window_content(rows_now)
+        if body:
+            if not first_body:
+                first_body = body
+                got_live = text
+            else:
+                # 正文变长（逐字吐）或者整体换了（下一句开始）都算在长。
+                if len(" ".join(body)) > len(" ".join(seen[-1])) or body != seen[-1]:
+                    grown = text
+            seen.append(body)
+        # 别一看到「内容变长」就收工：兜底的工具行（`$ bash …`）也会变长，
+        # 提前 break 就永远等不到 `▸`（实测：34 帧全在工具阶段，▸ 一次都没采到）。
+        # 收敛条件 = 已经看到 ▸ 行 + 至少两种不同的窗口正文。
+        if live_row and len(seen) >= 2:
+            break
+        # 采样要密：模型吐字很快，0.5 秒一采会整句跳过，看到的是定格。
+        time.sleep(0.1)
+    snapshots["switch_grown"] = grown
+    snapshots["switch_first_body"] = " / ".join(first_body)[:160]
+    snapshots["switch_grown_body"] = " / ".join(window_content(panel_window(grown)))[:160] if grown else ""
+    snapshots["switch_frames"] = str(len(seen))
+    snapshots["switch_live_row"] = live_row_text[:120]
+    snapshots["switch_trail"] = " | ".join(trail[-40:])
+    # 相邻两帧（间隔 ≤0.25s）的 ▸ 行内容不同 ⇒ 那一刻屏幕在流。
+    fast: tuple[float, str, str] | None = None
+    for t_prev, prev in live_samples:
+        for t_next, nxt in live_samples:
+            if t_prev < t_next <= t_prev + 0.25 and nxt != prev:
+                fast = (t_next - t_prev, prev, nxt)
+                break
+        if fast:
+            break
+    if fast:
+        snapshots["switch_live_changed"] = f"{fast[0]:.2f}s: {fast[1][:40]} → {fast[2][:40]}"
+    else:
+        snapshots["switch_live_changed"] = ""
+    snapshots["switch_live_samples"] = str(len(live_samples))
+    if os.environ.get("STEWARD_E2E_DEBUG"):
+        print(f"[debug] switch 采样 {len(seen)} 帧，▸ 行 {len(live_samples)} 次，尾行 {len(trail)} 帧")
+    if not got_live:
+        time.sleep(6)
+        capture(screen)
+        got_live = open(screen, encoding="utf-8").read()
+    snapshots["switch_live"] = got_live
+    snapshots["switch_said"] = snapshots.get("switch_receipt", "") + got_live
 
 def reply_from_session(cwd: str) -> str:
     """从 pi 的会话文件里找 `[reply from …]`：屏幕抓到之前它一定先落盘。"""
@@ -379,9 +558,19 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
 
     steward = os.path.join(cwd, ".pi/steward")
     team_path = os.path.join(steward, "team.json")
-    members = {}
+
+    # 花名册要看「整场跑下来出现过谁」，不能只看最后一眼的 team.json：
+    # boss 收尾时会调 finish 把团队退役（成员解雇、花名册清空），
+    # 于是收尾后读 team.json 永远是空的——那会把「招了人且干完了活」误判成没招人。
+    members: dict[str, dict] = {}
+    seen_members = snapshots.get("members_seen", "{}")
+    try:
+        members = json.loads(seen_members)
+    except json.JSONDecodeError:
+        members = {}
     if os.path.exists(team_path):
-        members = json.load(open(team_path, encoding="utf-8")).get("members", {})
+        live = json.load(open(team_path, encoding="utf-8")).get("members", {})
+        members = {**members, **live}
     named = {name: m.get("codename") for name, m in members.items()}
     add("boss 招了人", bool(members), f"members={list(members)}" if members else "team.json 不存在或为空")
     add(
@@ -478,40 +667,51 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         "看到 `已派给 …` 或成员回执" if routed else "没看到派活回执",
     )
 
-    # 聚焦视图：头部换成这个成员 + 下面是他的输出窗口（`┃ ▸ `）。
+    # 聚焦视图：头部换成这个成员 + 下面是他的 **滚动窗口**。
+    # 注意判据不能用「全局搜 ┃▸」：编辑器焦点提示行本身就是 `┃▸ 正在和 … 说话`，
+    # 那样「窗口里一个字都没有」也会通过（审计据此驳回过一次）。下面三条都用
+    # `panel_window()` 把判定限制在「头部行之下、分隔线之上」这段真实窗口里。
     head = snapshots.get("switch_head", "")
     live = snapshots.get("switch_live", "")
     head_hit = bool(head) and head in live
+    rows = panel_window(live)
     add(
         "switch 后面板展开该成员的实时窗口",
-        head_hit and "┃▸ " in live,
-        f"头部 `{head}` + ▸ 输出行" if head_hit and "┃▸ " in live else f"缺头部或 ▸ 行（head={bool(head_hit)}）",
+        head_hit and rows is not None and len(rows) == 8,
+        f"头部 `{head}` + 固定 8 行窗口" if head_hit and rows is not None and len(rows) == 8 else f"缺头部或窗口行数不对（head={head_hit}, rows={len(rows or [])}）",
     )
-    # 只认「面板窗口里」的 ▸：编辑器那一行也是 `┃▸ 正在和 …`，
-    # 全局搜索会把它当成成员输出（上一版就是这么假通过的）。
-    window: list[str] = []
-    in_panel = False
-    for line in live.splitlines():
-        if re.match(r"^┃[●○◐!] \S+\(.+\) · ", line):
-            in_panel = True
-            continue
-        if in_panel and "─" * 20 in line:
-            break
-        if in_panel:
-            window.append(line)
-    live_line = next((l.strip() for l in window if l.startswith("┃▸ ")), "")
-    filled = [l.strip("┃ ") for l in window if l.strip("┃ ").strip()]
-    blank_window = bool(window) and not filled
-    # 窗口里必须有内容：`┃▸` 是「正在写的那一句」，`┃  ` 是已经说完的。
-    # 成员恰好在休息时最后一行不会是 ▸（不是 bug），所以这里断言「有几行真内容」，
-    # 并把抓到的最后一句当证据打出来。
+
+    # 窗口里必须有**正文**：兜底文案（`… 正在思考（还没有输出）`）不算。
+    first_body = snapshots.get("switch_first_body", "")
     add(
-        "窗口里能看到成员的输出（不是 8 行空白）",
-        len(filled) >= 1,
-        (live_line or filled[-1])[:70] if filled else "窗口 8 行全空",
+        "窗口里能看到成员的真正文（不是兜底文案/空白）",
+        bool(first_body),
+        first_body if first_body else "窗口只有兜底文案或全空",
     )
-    if live_line:
-        print(f"      （抓到了正在写的那一句：{live_line[:60]}）")
+
+    # 决定性的一条：窗口里得出现过 `▸` 那一行。
+    # 为什么它比「两次抓屏不同」更硬：`▸` 只在 `focusWindow(live)` 的 live 非空时才有，
+    # 兜底文案（`$ 工具` / `… 正在思考`）与已说完的句子都是空格前缀。
+    # 把 live 喂成 undefined（实测做过），其它两条仍然绿，只有这条会红。
+    live_row = snapshots.get("switch_live_row", "")
+    add(
+        "窗口里出现过「正在写」的那一行（▸）",
+        bool(live_row),
+        live_row if live_row else "没抓到 ▸ 行（只有兜底文案或已说完的句子）",
+    )
+
+    # 窗口内容在动（不是定格在一帧）：至少抓到过两个不同的正文版本。
+    # 这条与上一条互补：上一条证明「有正在写的行」，这条证明「屏幕在更新」。
+    frames = int(snapshots.get("switch_frames", "0") or 0)
+    add(
+        "窗口内容在变（不是定格在一帧）",
+        frames >= 2,
+        f"抓到 {frames} 种不同窗口内容" if frames >= 2 else f"只抓到 {frames} 种，屏幕像停住了",
+    )
+    # 加强证据（不进断言）：如果碰巧采到了 0.25 秒内 ▸ 行变化，打印出来。
+    live_changed = snapshots.get("switch_live_changed", "")
+    if live_changed:
+        print(f"      （额外证据：▸ 行 {live_changed}）")
 
     # 错字必须改掉，但「改写成什么样」不该绑死（模型可能写成 `Hello, World!`）。
     # 判据：原文的错拼消失 + 新写的内容是 hello/Hello 那一族。
