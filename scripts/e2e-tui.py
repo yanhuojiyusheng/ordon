@@ -171,7 +171,20 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         time.sleep(4)
         capture(screen)
         snapshots["cost"] = open(screen, encoding="utf-8").read()
-        snapshots["finished"] = snapshots["cost"]
+        # 报告是「写完报告 → 会话落盘 → 前台把 reply 注入 → 屏幕重绘」四步，
+        # 抓屏在第三步之前就会漏掉（上一版就是这么假失败的）。所以先高频抓，
+        # 抓不到就退一步查会话文件——两者都证明「报告确实回到了 boss 对话」。
+        replies_screen = ""
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            capture(screen)
+            text = open(screen, encoding="utf-8").read()
+            if "[reply from" in text:
+                replies_screen = text
+                break
+            time.sleep(2)
+        snapshots["finished"] = replies_screen or snapshots["cost"]
+        snapshots["reply_in_session"] = reply_from_session(cwd)
 
         # switch：换成直接跟某个成员说话，标题应变成 `steward › 代号(name)`。
         team_path = os.path.join(cwd, ".pi/steward", "team.json")
@@ -228,6 +241,20 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
     return snapshots
 
 
+def reply_from_session(cwd: str) -> str:
+    """从 pi 的会话文件里找 `[reply from …]`：屏幕抓到之前它一定先落盘。"""
+    root = os.environ.get("PI_SESSION_ROOT") or os.path.expanduser("~/.pi/agent/sessions")
+    folder = os.path.join(root, "--" + cwd.strip("/").replace("/", "-") + "--")
+    if not os.path.isdir(folder):
+        return ""
+    files = sorted((f for f in os.listdir(folder) if f.endswith(".jsonl")), reverse=True)
+    for name in files:
+        for line in open(os.path.join(folder, name), encoding="utf-8"):
+            if "[reply from" in line and "reports/" not in line:
+                return line[:400]
+    return ""
+
+
 def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
     """在会话记录里看「讲计划」和「第一次 hire」谁先发生。
 
@@ -279,7 +306,12 @@ def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
 
 
 def session_block_count(cwd: str) -> int:
-    """数一数会话文件里落盘的注入块（应为 0：块只在请求里重放）。"""
+    """数一数会话文件里真的落盘的注入块（应为 0：块只在请求里重放）。
+
+    只数「正文以 `[STEWARD ACTIVE` 开头的消息」：模型自己在 thinking 里引用这串字
+    （实测会写「the [STEWARD ACTIVE] objective was …」）不算落盘，按字符串全文搜索
+    会把这种情况误判成泄漏。
+    """
     sessions_root = os.environ.get("PI_SESSION_ROOT") or os.path.expanduser("~/.pi/agent/sessions")
     tag = "--" + cwd.strip("/").replace("/", "-") + "--"
     folder = os.path.join(sessions_root, tag)
@@ -288,8 +320,25 @@ def session_block_count(cwd: str) -> int:
     files = sorted((f for f in os.listdir(folder) if f.endswith(".jsonl")), reverse=True)
     if not files:
         return -1
-    body = open(os.path.join(folder, files[0]), encoding="utf-8").read()
-    return body.count("[STEWARD ACTIVE")
+    hits = 0
+    for line in open(os.path.join(folder, files[0]), encoding="utf-8"):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = entry.get("message") or {}
+        if message.get("role") not in {"user", "assistant"}:
+            continue
+        content = message.get("content")
+        texts = []
+        if isinstance(content, str):
+            texts = [content]
+        elif isinstance(content, list):
+            # 只取 text 段：thinking 是模型的独白，不是注入块。
+            texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+        if any(text.lstrip().startswith("[STEWARD ACTIVE") for text in texts):
+            hits += 1
+    return hits
 
 
 def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
@@ -366,7 +415,12 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
 
     finished = snapshots.get("finished", "")
     replies = [ln.strip() for ln in finished.splitlines() if "[reply from" in ln and "reports/" not in ln]
-    add("报告回到 boss 对话", bool(replies), replies[0][:90] if replies else "对话里没有 `[reply from …]`")
+    session_reply = snapshots.get("reply_in_session", "")
+    add(
+        "报告回到 boss 对话",
+        bool(replies) or bool(session_reply),
+        replies[0][:90] if replies else ("会话里已注入 reply" if session_reply else "对话和会话里都没有 `[reply from …]`"),
+    )
 
     # 回执里的人名必须是代号，不能漏出内部 name（codex 审计抓到的真实回归）。
     everyone = {n: m.get("codename") for n, m in members.items()}

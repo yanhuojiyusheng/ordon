@@ -36,6 +36,16 @@ def screen() -> str:
     return tm("capture-pane", "-p", "-t", SESSION).stdout
 
 
+def window_of(text: str) -> list[str]:
+    """只取面板聚焦窗口那几行（头部之下、分隔线之上），别把聊天区算进来。"""
+    lines = text.splitlines()
+    start = next((i for i, l in enumerate(lines) if re.match(r"^┃[●○◐!] \S+\(.+\) · ", l)), None)
+    if start is None:
+        return []
+    end = next((i for i in range(start + 1, len(lines)) if "─" * 20 in lines[i]), None)
+    return [lines[i].strip("┃ ").rstrip() for i in range(start + 1, end if end else len(lines))]
+
+
 def wait_for(pred, budget: float, interval: float = 1.0) -> tuple[bool, str]:
     deadline = time.time() + budget
     text = ""
@@ -83,10 +93,15 @@ def main() -> int:
         ok, text = wait_for(lambda t: "running" in t or re.search(r"· [1-9]\d* 运行中", t) is not None, 120, 1.5)
         print(f"有人开工：{'OK' if ok else 'MISS'}")
 
-        # 从面板里取成员 name（`代号(name)` 括号里那串）。
-        names = re.findall(r"[●○◐!]\s+\S+?\(([a-z0-9][a-z0-9-]*)\)", text)
+        # 从花名册取成员 name：抓屏匹配图标容易扑空（面板可能正处聚焦视图）。
+        team_path = os.path.join(cwd, ".pi/steward", "team.json")
+        names = []
+        if os.path.exists(team_path):
+            names = list(json.load(open(team_path, encoding="utf-8")).get("members", {}).keys())
+        if not names:
+            names = re.findall(r"[●○◐!]\s+\S+?\(([a-z0-9][a-z0-9-]*)\)", text)
         out["members"] = names
-        print(f"面板上的成员：{names}")
+        print(f"成员：{names}")
         if not names:
             print("拿不到成员名，探针中止")
             return 2
@@ -97,36 +112,59 @@ def main() -> int:
         after_switch = screen()
         out["after_switch"] = after_switch
 
-        # 切过去后立刻高频抓屏，等 `┃ ▸ ` 出现。
-        seen: list[str] = []
+        # 等它空下来再发话：忙着的时候发过去只会排队，我们能干等到超时。
+        ok, _ = wait_for(
+            lambda t: not re.search(r"[●◐] \S+\([a-z0-9-]+\) · .* · running", t) or "○ " in t,
+            240,
+            1.5,
+        )
+        print(f"成员空下来：{'OK' if ok else 'MISS（等不到 idle，仍继续）'}")
+
+        # 让它开口。
+        tm("send-keys", "-t", SESSION, "用三句话说清楚你刚才做了什么，慢慢说。", "C-m")
+
+        # 高频抓屏，只认**窗口里**的 `▸`（编辑器那行也是 `┃▸`，不能全局搜）。
+        frames: list[list[str]] = []
         deadline = time.time() + 150
-        first = None
+        hit = None
         while time.time() < deadline:
             text = screen()
-            if "┃▸ " in text:
-                first = text
-                seen.append(text)
+            rows = [r for r in window_of(text) if r]
+            if rows and rows != (frames[-1] if frames else None):
+                frames.append(rows)
+            if any(r.startswith("▸ ") for r in rows):
+                hit = text
                 break
             time.sleep(0.3)
-        print(f"抓到 ▸ 输出行：{'OK' if first else 'MISS（面板窗口 150 秒内没出现输出）'}")
-        if first:
-            out["first_ghost"] = first
-            time.sleep(2.5)
-            second = screen()
-            out["second_ghost"] = second
-            a = [l for l in first.splitlines() if l.startswith(("┃▸", "┃  "))]
-            b = [l for l in second.splitlines() if l.startswith(("┃▸", "┃  "))]
-            print("第一次 ▸ 行：", a)
-            print("2.5 秒后 ▸ 行：", b)
-            out["ghost_changed"] = a != b
+        print(f"抓到窗口里的 ▸ 行：{'OK' if hit else 'MISS（150 秒内窗口没有流式输出）'}")
+        out["frames"] = frames[-6:]
+        if hit:
+            out["first_ghost"] = hit
+            # 再抓几秒，证明这一句还在长（不是定格）。
+            a = [r for r in window_of(hit) if r]
+            grown = False
+            for _ in range(15):
+                time.sleep(0.4)
+                b = [r for r in window_of(screen()) if r]
+                if b != a:
+                    grown = True
+                    out["second_ghost"] = screen()
+                    out["after_rows"] = b
+                    break
+            out["ghost_changed"] = grown
+        print("窗口变化次数：", len(frames))
+        for rows in frames[-4:]:
+            print("   帧：", rows)
+        if out.get("ghost_changed"):
+            print("2.5 秒后窗口：", out.get("after_rows"))
 
         with open(os.path.join(cwd, "probe-switch.json"), "w", encoding="utf-8") as fh:
             json.dump(out, fh, ensure_ascii=False, indent=2)
         print("\n===== 切过去之后的整屏 =====")
         print(after_switch)
-        if first:
-            print("\n===== 第一次看到 ▸ 的整屏 =====")
-            print(first)
+        if hit:
+            print("\n===== 第一次看到窗口有 ▸ 的整屏 =====")
+            print(hit)
         return 0
     finally:
         tm("kill-session", "-t", SESSION, check=False)
