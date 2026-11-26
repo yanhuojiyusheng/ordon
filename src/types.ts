@@ -60,6 +60,20 @@ export interface Team {
 	root: string;
 	departments: Department[];
 	members: Record<string, Member>;
+	/**
+	 * 写盘版本号：每次 save 成功 +1（报告 M6）。
+	 *
+	 * 前台与 rack 两侧都会改花名册（boss 写 usage/cost，manager 走派活链路），
+	 * 没有版本号时「后写覆盖先写」会把对方的改动整片抹掉（用量/成员都可能丢）。
+	 */
+	revision?: number;
+	/**
+	 * 墓碑：被解雇的名字 → 解雇时间（报告 M6/M7）。
+	 *
+	 * 合并花名册时「并集」会把磁盘上的旧成员捞回来（那正是 M6 想要的：
+	 * 别人刚招的人不能丢），所以解雇必须显式留一个墓碑，否则刚开掉的人会复活。
+	 */
+	tombstones?: Record<string, number>;
 	/** 已被解雇的名字 → 用过几次（重招时据此算新代次，见 team.ts fireMember）。 */
 	retired?: Record<string, number>;
 }

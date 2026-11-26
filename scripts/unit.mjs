@@ -1109,6 +1109,139 @@ await check("M11：笔记真的随下一次任务带进去（不是只落盘）"
 	assert(withNotes("   ", "把错字修掉") === "把错字修掉", "空白笔记也不该加标签");
 });
 
+// ---------------------------------------------------------------- M1：并发招聘不越限
+await check("M1：两批并发招聘不会一起越过硬上限", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-m1-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	// 硬上限 2：两批各 2 人，任何一批单独看都「刚好等于上限」，
+	// 但两批一起提交就会到 4 —— 必须有一批被拒。
+	saveTeam(paths, team);
+	writeFileSync(
+		join(dir, ".pi/steward/config.json"),
+		JSON.stringify({ maxTeamSize: 2, absoluteApprovalThreshold: 2, growthApprovalThreshold: 1 }),
+	);
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: () => {},
+		onChange: () => {},
+	});
+	const batch = (tag) => [
+		{ name: `${tag}1`, codename: `${tag}一`, role: "worker", department: "docs" },
+		{ name: `${tag}2`, codename: `${tag}二`, role: "worker", department: "docs" },
+	];
+	// 关键：两批**同时**发起（不 await 第一批），中间不给人任何复核机会。
+	const [a, b] = await Promise.all([runtime.hire(batch("a")), runtime.hire(batch("b"))]);
+	const saved = loadTeam(paths);
+	const total = Object.keys(saved.members).length;
+	assert(total <= 2, `硬上限 2，实际落了 ${total} 人：${Object.keys(saved.members).join("、")}`);
+	assert(a.ok !== b.ok, `应当一成一败，实际 a=${a.ok} b=${b.ok}`);
+	const refused = a.ok ? b : a;
+	assert(/refused/.test(refused.message), `被拒那批要说清原因：${refused.message}`);
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("M1：审批之后队伍被改过，提交前会复核（额度/重名）", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-m1b-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "x1", codename: "阿叉", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	writeFileSync(
+		join(dir, ".pi/steward/config.json"),
+		JSON.stringify({ maxTeamSize: 2, absoluteApprovalThreshold: 1, growthApprovalThreshold: 1 }),
+	);
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => {
+			// 审批期间，另一边把额度用完了（模拟并发提交/人手改文件）。
+			const now = loadTeam(paths);
+			hireMembers(now, paths, [{ name: "y1", codename: "阿歪", role: "worker", department: "docs" }]);
+			saveTeam(paths, now);
+			return true;
+		},
+		deliverToBoss: () => {},
+		onChange: () => {},
+	});
+	const result = await runtime.hire([{ name: "z1", codename: "阿贼", role: "worker", department: "docs" }]);
+	assert(result.ok === false, `超出复核后的容量，应当拒绝，实际：${result.message}`);
+	assert(/recheck/.test(result.message), `拒绝原因要写明是提交前复核：${result.message}`);
+	assert(!loadTeam(paths).members["z1"], "被拒的人不该出现在花名册里");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- M6：用量写入不覆盖成员
+await check("M6：旧花名册覆盖写入时，成员不会丢（合并 + revision）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-m6-"));
+	const paths = stewardPaths(dir);
+	const mine = loadTeam(paths);
+	hireMembers(mine, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	saveTeam(paths, mine);
+	// 另一侧（rack/另一个前台）此时也改了花名册：多了一个成员 + 写了用量。
+	const other = loadTeam(paths);
+	hireMembers(other, paths, [{ name: "w2", codename: "阿二", role: "worker", department: "docs" }]);
+	other.members["w1"].usage = { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, total: 120 };
+	other.members["w1"].cost = 0.5;
+	saveTeam(paths, other);
+	const diskRevision = loadTeam(paths).revision;
+	// 现在内存里那份（缺 w2 与用量）再写一次：不能把它们抹掉。
+	// 注意：mem 里成员表是「我读到的旧快照」，所以这里用 other（同进程里的另一份）
+	// 原样写出磁盘内容后再覆盖 —— 模拟「前台拿着旧队写盘」。
+	const stale = JSON.parse(JSON.stringify(loadTeam(paths)));
+	delete stale.members["w2"]; // 旧快照：还没有 w2
+	stale.members["w1"].usage = undefined; // 旧快照：用量还是空的
+	delete stale.members["w1"].usage;
+	saveTeam(paths, stale);
+	const merged = loadTeam(paths);
+	assert(merged.members["w2"] !== undefined, "磁盘上刚招的人被旧花名册覆盖掉了（M6）");
+	assert(merged.members["w1"].usage?.total === 120, `用量被覆盖：${JSON.stringify(merged.members["w1"].usage)}`);
+	assert(merged.members["w1"] !== undefined, "w1 应当还在");
+	assert((merged.revision ?? 0) > (diskRevision ?? 0), `revision 应当递增：${diskRevision} → ${merged.revision}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- M7：批量解雇零副作用
+await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 报错）", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-m7-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const aborted = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: () => {},
+		onChange: () => {},
+	});
+	runtime.pool.abort = async (name) => {
+		aborted.push(name);
+	};
+	const dup = await runtime.fire(["w1", "w1"]);
+	assert(dup.ok === true, `重复目标应当去重后成功，实际：${dup.message}`);
+	assert(aborted.length === 1, `应当只 abort 一次，实际 ${aborted.length} 次`);
+	assert(!loadTeam(paths).members["w1"], "w1 应当被删掉");
+	assert(/fired/.test(dup.message), dup.message);
+	// 含未知名字时：整批不动，连 abort 都不发生。
+	hireMembers(loadTeam(paths), paths, []); // 空批只是为了让文件存在
+	const team2 = loadTeam(paths);
+	hireMembers(team2, paths, [{ name: "w2", codename: "阿二", role: "worker", department: "docs" }]);
+	saveTeam(paths, team2);
+	aborted.length = 0;
+	const bad = await runtime.fire(["w2", "nobody"]);
+	assert(bad.ok === false, "含未知名字应当整批失败");
+	assert(aborted.length === 0, `预检失败时不该 abort 任何人，实际 abort 了 ${aborted.length} 个`);
+	assert(loadTeam(paths).members["w2"] !== undefined, "预检失败时 w2 必须还在");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${passed} 项通过，${failed} 项失败`);

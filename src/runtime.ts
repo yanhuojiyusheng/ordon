@@ -25,7 +25,7 @@ import {
 	validateDraft,
 } from "./plan.js";
 import { StatusTracker } from "./status.js";
-import { requestHireApproval, type ApprovalRecord } from "./hire.js";
+import { evaluateHire, requestHireApproval, type ApprovalRecord } from "./hire.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
@@ -279,6 +279,19 @@ export class StewardRuntime {
 	 * 批量雇佣。整批过一次审批（阈值按批次总量算），任何一条不合法就整批不动。
 	 */
 	async hire(inputs: HireInput[]): Promise<{ ok: boolean; message: string; members: Member[] }> {
+		// 入职是「读花名册 → 算阈值 → 落盘」的事务，必须串行（报告 M1）：
+		// 两批并发时，以前两批都拿着同一份旧队算阈值、都以为自己没超，然后一起写盘。
+		const run = this.hireQueue.then(() => this.hireOnce(inputs));
+		this.hireQueue = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	private hireQueue: Promise<void> = Promise.resolve();
+
+	private async hireOnce(inputs: HireInput[]): Promise<{ ok: boolean; message: string; members: Member[] }> {
 		this.reload();
 		if (inputs.length === 0) return { ok: false, message: "hire 需要至少一个人", members: [] };
 
@@ -309,6 +322,31 @@ export class StewardRuntime {
 			return { ok: false, message: `hire refused: ${verdict.reason}`, members: [] };
 		}
 
+		// 报告 M1：审批（可能让人等了几十秒）之后、真正落盘之前，再看一眼花名册。
+		// 这中间别人可能已经招了人：阈值/容量/重名都得按**现在**的队重新算。
+		this.reload();
+		const recheck = evaluateHire(this.team, this.config, pending.length);
+		if (!recheck.allowed) {
+			return { ok: false, message: `hire refused on recheck: ${recheck.reason}`, members: [] };
+		}
+		const clashes = pending.filter((p) => this.team.members[p.name]);
+		if (clashes.length > 0) {
+			return { ok: false, message: `hire refused on recheck: 名字已被占用 ${clashes.map((c) => c.name).join("、")}`, members: [] };
+		}
+		if (recheck.needsApproval && !verdict.needsApproval) {
+			// 决策时不需要审批，现在需要了（队被缩小/别人招走了额度）：按新账再问一次。
+			const again = await requestHireApproval(
+				this.team,
+				this.config,
+				pending.map((p) => ({ name: p.name, codename: p.codename })),
+				this.options.confirm,
+			);
+			this.lastApproval = again.record;
+			if (!again.verdict.allowed) {
+				return { ok: false, message: `hire refused on recheck: ${again.verdict.reason}`, members: [] };
+			}
+		}
+
 		let hired: Member[];
 		try {
 			// applyHire = hireMembers + 部门主管重算（M8），单测调同一个函数。
@@ -335,12 +373,17 @@ export class StewardRuntime {
 	async fire(names: string[]): Promise<{ ok: boolean; message: string }> {
 		this.reload();
 		if (names.length === 0) return { ok: false, message: "fire 需要至少一个名字" };
-		for (const name of names) {
+		// 报告 M7：先统一去重再整体预检。以前重复目标（fire([a, a])）会：
+		// 预检两次都过 → abort 两次 → 第二次 fireMember 抛「unknown member: a」
+		// → 结果第一个人被删了、队列也被 abort 了，调用方却收到「失败」。
+		const unique = [...new Set(names)];
+		for (const name of unique) {
 			assertSafeName(name, "member name");
-			if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}`, };
+			if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
 		}
-		for (const name of names) await this.pool.abort(name).catch(() => {});
-		const fired = fireMembers(this.team, this.paths, names);
+		// 预检全过才动进程：任何一个名字不合法时，连 abort 都不该发生（零副作用）。
+		for (const name of unique) await this.pool.abort(name).catch(() => {});
+		const fired = fireMembers(this.team, this.paths, unique);
 		this.save();
 		for (const member of fired) {
 			this.pool.forget(member.name);

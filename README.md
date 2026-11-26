@@ -186,7 +186,7 @@ fire({ names: ["w1", "w2"] })
 .pi/steward/
   agents/boss.md        # boss 人设（可改）
   board.md              # 共享黑板：boss 写，成员只读（每次派活自动带上）
-  team.json             # departments + members 双表（含 usage/cost 累计）
+  team.json             # departments + members 双表（含 usage/cost 累计；revision 防覆盖、tombstones 记解雇）
   status/<name>.json    # 每成员状态
   reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
   notes/<name>.md       # 交接笔记

@@ -36,7 +36,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function emptyTeam(root: string): Team {
-	return { version: 1, createdAt: new Date().toISOString(), root, departments: [], members: {}, retired: {} };
+	return {
+		version: 1,
+		createdAt: new Date().toISOString(),
+		root,
+		departments: [],
+		members: {},
+		retired: {},
+		tombstones: {},
+		revision: 0,
+	};
 }
 
 function parseTeam(raw: unknown, path: string): Team {
@@ -64,9 +73,60 @@ export function loadTeam(paths: StewardPaths): Team {
 	return parseTeam(parsed, paths.team);
 }
 
-/** 写花名册。 */
+/**
+ * 写花名册（报告 M6：带版本号，且**合并磁盘上更新的那份**）。
+ *
+ * 以前是「内存里的整份 team 直接覆盖磁盘」：前台刚把自己那份（缺 rack 侧改动）
+ * 写下去，另一边刚写进去的用量/成员就没了。
+ * 现在 saveTeam 做三件事：
+ *   1) 落盘前重读磁盘（它可能比内存新）；
+ *   2) 成员的并集：只在磁盘上有的（别人刚招的）保留，只在内存里有的（我刚招的）也保留；
+ *      两边都有的，以**磁盘**为准——对方最后写的那份才是用户的真实状态；
+ *   3) revision 取两边最大值 +1，并写回 `team`，方便调用方判断有没有人抢写。
+ */
 export function saveTeam(paths: StewardPaths, team: Team): void {
-	writeJsonAtomic(paths.team, team);
+	let disk: Team | undefined;
+	try {
+		disk = loadTeam(paths);
+	} catch {
+		// 磁盘坏了/不存在：就以内存为准（别让一次坏的写盘把内存也带崩）。
+		disk = undefined;
+	}
+	const next = mergeTeam(team, disk);
+	writeJsonAtomic(paths.team, next);
+	team.members = next.members;
+	team.departments = next.departments;
+	team.retired = next.retired;
+	team.revision = next.revision;
+}
+
+/** 合并两份花名册：成员并集，磁盘优先；revision 递增（报告 M6）。 */
+export function mergeTeam(memory: Team, disk: Team | undefined): Team {
+	const revision = Math.max(memory.revision ?? 0, disk?.revision ?? 0) + 1;
+	if (!disk) return { ...memory, revision };
+	// 成员并集：
+	// - 只在磁盘上 → 别人刚招的，保留；
+	// - 只在内存里 → 我刚招的 / 磁盘上刚被删掉的（fire），保留内存里的决定；
+	// - 两边都有 → 以磁盘为准再叠上内存的字段（用量是对方最后写的，不能丢）。
+	// 注意不能反过来「内存优先」：那样一次旧写入就会把别人刚招的人抹掉（M6）。
+	const members: Team["members"] = {};
+	for (const [name, member] of Object.entries(memory.members)) members[name] = member;
+	for (const [name, member] of Object.entries(disk.members)) {
+		const mine = members[name];
+		members[name] = mine ? { ...mine, ...member } : member;
+	}
+	// 解雇是显式的：只有墓碑能让人消失，否则「内存里没有」可能只是拿着旧快照（M6）。
+	const tombstones = { ...(disk.tombstones ?? {}), ...(memory.tombstones ?? {}) };
+	for (const name of Object.keys(tombstones)) delete members[name];
+	const departments = disk.departments.length >= memory.departments.length ? disk.departments : memory.departments;
+	return {
+		...disk,
+		members,
+		departments,
+		tombstones,
+		retired: { ...(memory.retired ?? {}), ...(disk.retired ?? {}) },
+		revision,
+	};
 }
 
 /** 找成员，找不到返回 undefined。 */
@@ -99,6 +159,7 @@ export function hireMember(
 		sessionFile: sessionFile(paths, name, (team.retired?.[name] ?? 0) + 1),
 	};
 	team.members[name] = member;
+	if (team.tombstones) delete team.tombstones[name];
 
 	let dept = team.departments.find((d) => d.name === input.department);
 	if (!dept) {
@@ -132,6 +193,8 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 	delete team.members[name];
 	// 名字留在 retired 里：重招时据此知道要换新建会话，而不是接旧账。
 	team.retired = { ...(team.retired ?? {}), [name]: (team.retired?.[name] ?? 0) + 1 };
+	// 墓碑：合并花名册时据此把「磁盘上还留着的人」判死（不然刚开掉的人会复活）。
+	team.tombstones = { ...(team.tombstones ?? {}), [name]: Date.now() };
 
 	for (const dept of team.departments) {
 		dept.members = dept.members.filter((m) => m !== name);

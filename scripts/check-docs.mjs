@@ -100,6 +100,17 @@ check("H1：文档里的 reviewer/manager 工具表与 ROLE_TOOLS 一致（都�
 	}
 });
 
+// M6/M7：花名册的并发语义要在文档里说明，否则「为什么还留着 revision/tombstones」没人知道。
+check("M6/M7：README 说明花名册并发语义（revision / tombstones）", () => {
+	for (const word of ["revision", "tombstones"]) {
+		assert(readme.includes(word), `README 的 .pi/steward 布局里要提到 ${word}`);
+	}
+	const team = read("src/team.ts");
+	assert(team.includes("export function mergeTeam"), "team.ts 应当有 mergeTeam（M6 的合并入口）");
+	const runtime = read("src/runtime.ts");
+	assert(runtime.includes("[...new Set(names)]"), "runtime.ts 的 fire 应当先对目标去重（M7）");
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${failed} 项失败`);
