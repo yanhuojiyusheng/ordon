@@ -9,7 +9,7 @@ import { StewardRuntime } from "./runtime.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "./ui.js";
 
-const VERSION = "0.3.0";
+const VERSION = "0.5.0";
 
 /** `/steward` 的子命令白名单：首词命中才当子命令，否则整串当任务。 */
 const SUBCOMMANDS = new Set([

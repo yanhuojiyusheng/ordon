@@ -1,4 +1,4 @@
-# pi-steward 设计定稿（v0.3）
+# pi-steward 设计定稿（v0.5）
 
 本文件是这一轮讨论的结论汇总，按它实现。改动一律 commit 到本地，**不 push**。
 
@@ -17,6 +17,7 @@
 | planner | read/grep/find/ls + report | 只读出计划；**可越级上报**给 boss（绕过 manager） |
 
 规则：
+- **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，而 `bash` 能改文件，所以工具表只表达「按职责不该改」，不构成强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
 - reviewer / planner 可以越级上报（`report({ to: "boss", text })`），不经 manager。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。
 

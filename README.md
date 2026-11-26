@@ -2,7 +2,7 @@
 
 给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
 
-Status: **v0.4.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费，以及 **编制计划门控**：先 `propose_plan` 交计划并由用户确认，才允许招人派活。状态目录在 `.pi/steward/`。
+Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费，以及 **编制计划门控**：先 `propose_plan` 交计划并由用户确认，才允许招人派活。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -19,7 +19,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward                        # 等同 attach：挂上面板，不动当前任务
 /steward status                 # 一行一个成员（代号 · 角色/部门 · 状态 · 当前工具）
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
-/steward fire w1                # 开除；会话文件保留，同名再招能续上
+/steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
 /steward cost                   # 每成员累计 token 与费用
 /steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
 /steward clear                  # 清空本目录的全部 steward 状态（团队/会话/报告/笔记/黑板/计划），需确认
@@ -102,6 +102,17 @@ boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提
 | planner | read/grep/find/ls/report | 只读出计划 |
 
 - manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker。
+
+### 只读是约定，不是沙箱（已接受的风险）
+
+`reviewer` 与 `manager` 的工具白名单里**有 `bash`**，而 `bash` 能跑 `printf >> file`、`git checkout`、`rm`——所以「只读」只是**角色约定**（工具表 + prompt），**不是文件系统层面的强制**。任何能让它们跑起命令的提示词注入，都可能让它们改到文件。
+
+我们**故意**保留 `bash`：审查需要跑测试、看 git 历史、读构建产物，去掉它审查就只剩看代码。接受这个风险的后果与建议：
+
+- 后果一：守规矩的 reviewer 不会改文件；不守规矩的（被注入、被自己的好胜心驱使）能改。
+- 后果二：多个成员同时跑在**同一个工作目录**里，误改会直接影响别人和你的仓库。
+- 建议：跑不可信的活（外部仓库、陌生 prompt）时放进容器/一次性 clone；重要分支先提交再派活，出事能用 `git diff` 看清并回滚。
+- 想收紧时改 `src/rack-protocol.ts` 的 `ROLE_TOOLS`（reviewer/manager 去掉 `bash`）——代价是审查只能读、不能跑测试。
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
 - 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
@@ -135,7 +146,7 @@ fire({ names: ["w1", "w2"] })
 | 工具 | 作用 |
 | --- | --- |
 | `hire({ members: [...] })` | 批量招人；整批只弹一次审批 |
-| `fire({ names: [...] })` | 批量开除；会话文件保留，同名再招能续上 |
+| `fire({ names: [...] })` | 批量开除；会话文件**保留作审计**，同名再招是**新人**（代次 +1、新会话文件），不会继承旧上下文 |
 | `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到对话 |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
@@ -179,7 +190,7 @@ fire({ names: ["w1", "w2"] })
   status/<name>.json    # 每成员状态
   reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
   notes/<name>.md       # 交接笔记
-  sessions/<name>.jsonl # 会话 transcript（不入 git）
+  sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl
   config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时
 ```
 
@@ -196,7 +207,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 16 项：**初始团队组建弹框等用户同意**、不带 `start` 也能进模式、上框带任务名、**整屏框（聊天区左右都有竖线）**、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
+`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 25 项：**初始团队组建弹框等用户同意**、不带 `start` 也能进模式、上框带任务名、**整屏框（聊天区左右都有竖线）**、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
 
 ## Roadmap
 
