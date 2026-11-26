@@ -192,14 +192,28 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
                 snapshots["switch_head"] = f"{member.get('codename')}({name}) · "
                 # 说一句，确认它进的是那个成员而不是 boss。
                 tm("send-keys", "-t", TMUX_SESSION, "报一下你刚才做了什么", "C-m")
-                # 成员回话时，面板那格要能看到「正在写的这一句」：先高频抓，抓到 ▸ 就存。
-                # 抓不到也继续等，最后用最终快照断言。
-                got_live = ""
-                deadline = time.time() + 40
+                # 两件事分开抓，不能共用一个快照：
+                #  · 回执（`已派给 …`）是立刻出现的，只等很短；
+                #  · 窗口内容要等成员开始吐字，可能要几秒。
+                # 上一版共用一份快照，于是「回执」那条拿的是更早的画面，假失败。
+                receipt = ""
+                deadline = time.time() + 20
                 while time.time() < deadline:
                     capture(screen)
                     text = open(screen, encoding="utf-8").read()
-                    if "┃ ▸ " in text and "（还没说话）" not in text:
+                    if "已派给" in text or "[reply from" in text:
+                        receipt = text
+                        break
+                    time.sleep(0.4)
+                snapshots["switch_receipt"] = receipt
+
+                # 成员回话时，面板那格要能看到内容：高频抓，抓到有 ▸ 或填满的窗口就存。
+                got_live = ""
+                deadline = time.time() + 45
+                while time.time() < deadline:
+                    capture(screen)
+                    text = open(screen, encoding="utf-8").read()
+                    if "┃▸ " in text or "$ " in text:
                         got_live = text
                         break
                     time.sleep(0.4)
@@ -208,7 +222,7 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
                     capture(screen)
                     got_live = open(screen, encoding="utf-8").read()
                 snapshots["switch_live"] = got_live
-                snapshots["switch_said"] = got_live
+                snapshots["switch_said"] = snapshots.get("switch_receipt", "") + got_live
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
     return snapshots
@@ -416,18 +430,41 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     head_hit = bool(head) and head in live
     add(
         "switch 后面板展开该成员的实时窗口",
-        head_hit and "┃ ▸ " in live,
-        f"头部 `{head}` + ▸ 输出行" if head_hit and "┃ ▸ " in live else f"缺头部或 ▸ 行（head={bool(head_hit)}）",
+        head_hit and "┃▸ " in live,
+        f"头部 `{head}` + ▸ 输出行" if head_hit and "┃▸ " in live else f"缺头部或 ▸ 行（head={bool(head_hit)}）",
     )
-    ghost_line = next((l.strip() for l in live.splitlines() if "┃ ▸ " in l and "（还没说话）" not in l), "")
+    # 只认「面板窗口里」的 ▸：编辑器那一行也是 `┃▸ 正在和 …`，
+    # 全局搜索会把它当成成员输出（上一版就是这么假通过的）。
+    window: list[str] = []
+    in_panel = False
+    for line in live.splitlines():
+        if re.match(r"^┃[●○◐!] \S+\(.+\) · ", line):
+            in_panel = True
+            continue
+        if in_panel and "─" * 20 in line:
+            break
+        if in_panel:
+            window.append(line)
+    live_line = next((l.strip() for l in window if l.startswith("┃▸ ")), "")
+    filled = [l.strip("┃ ") for l in window if l.strip("┃ ").strip()]
+    blank_window = bool(window) and not filled
+    # 窗口里必须有内容：`┃▸` 是「正在写的那一句」，`┃  ` 是已经说完的。
+    # 成员恰好在休息时最后一行不会是 ▸（不是 bug），所以这里断言「有几行真内容」，
+    # 并把抓到的最后一句当证据打出来。
     add(
-        "窗口里能看到成员正在写的那一句",
-        bool(ghost_line),
-        ghost_line[:70] if ghost_line else "窗口一直是「（还没说话）」",
+        "窗口里能看到成员的输出（不是 8 行空白）",
+        len(filled) >= 1,
+        (live_line or filled[-1])[:70] if filled else "窗口 8 行全空",
     )
+    if live_line:
+        print(f"      （抓到了正在写的那一句：{live_line[:60]}）")
 
+    # 错字必须改掉，但「改写成什么样」不该绑死（模型可能写成 `Hello, World!`）。
+    # 判据：原文的错拼消失 + 新写的内容是 hello/Hello 那一族。
     readme = open(os.path.join(cwd, "README.md"), encoding="utf-8").read()
-    add("README 错字已修", "hello world" in readme, readme.strip().replace("\n", " ⏎ "))
+    low = readme.lower()
+    fixed = ("recieve" not in low and "helo" not in low) and "hello" in low
+    add("README 错字已修", fixed, readme.strip().replace("\n", " ⏎ "))
 
     return results
 

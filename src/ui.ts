@@ -377,18 +377,29 @@ export class StewardPanel implements Component {
 					),
 				),
 			);
-			const prefix = paint("dim", "┃ ");
-			const room = Math.max(16, width - visibleWidth(prefix) - 1);
-			const win = focusWindow(focused.recent ?? [], focused.lastText, FOCUS_WINDOW_ROWS, room);
+			// 正文固定 `FOCUS_WINDOW_ROWS` 行：行数一变 alt-screen 就要整屏重排，屏幕会闪。
+			// 标记放第 2 列（`┃▸ ` = 正在写的这一句，`┃  ` = 已经说完的），两种前缀等宽，
+			// 所以新内容从底部顶上来时，上面的行只是往上挪，不是重排。
+			const room = Math.max(16, width - 4);
+			const win = focusWindow(
+				focused.recent ?? [],
+				focused.lastText,
+				FOCUS_WINDOW_ROWS,
+				room,
+				focused.currentTool
+					? `$ ${focused.currentTool}`
+					: focused.state === "running"
+						? "… 正在思考（还没有输出）"
+						: undefined,
+			);
 			win.lines.forEach((line, index) => {
-				// 第一行兼作「卷走了多少」的提示；正在写的最后一行不用 dim，一眼能看出还在动。
+				// 第一行兼作「卷走了多少」的提示；正在写的最后一行用正常亮度，一眼看出还在动。
 				const isLive = win.live && index === win.lines.length - 1;
 				let text = line;
-				if (index === 0 && win.hidden > 0) {
-					text = line ? `↑ ${win.hidden} 行 · ${line}` : `↑ ${win.hidden} 行`;
-				}
+				if (index === 0 && win.hidden > 0) text = line ? `↑ ${win.hidden} 行 · ${line}` : `↑ ${win.hidden} 行`;
+				const prefix = isLive && text ? "┃▸ " : "┃  ";
 				const body = isLive ? text : paint("dim", text);
-				out.push(prefix + truncateToWidth(body, room, "…"));
+				out.push(paint("dim", prefix) + truncateToWidth(body, room, "…"));
 			});
 			out.push(paint("dim", truncateToWidth(`┃ ${"─".repeat(Math.max(0, width - 3))}`, width, "")));
 			const others = rows.filter((row) => row.name !== focus);

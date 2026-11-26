@@ -103,7 +103,7 @@ def main() -> int:
         first = None
         while time.time() < deadline:
             text = screen()
-            if "┃ ▸ " in text and "（还没说话）" not in text:
+            if "┃▸ " in text:
                 first = text
                 seen.append(text)
                 break
@@ -114,8 +114,8 @@ def main() -> int:
             time.sleep(2.5)
             second = screen()
             out["second_ghost"] = second
-            a = [l for l in first.splitlines() if "┃ ▸ " in l]
-            b = [l for l in second.splitlines() if "┃ ▸ " in l]
+            a = [l for l in first.splitlines() if l.startswith(("┃▸", "┃  "))]
+            b = [l for l in second.splitlines() if l.startswith(("┃▸", "┃  "))]
             print("第一次 ▸ 行：", a)
             print("2.5 秒后 ▸ 行：", b)
             out["ghost_changed"] = a != b

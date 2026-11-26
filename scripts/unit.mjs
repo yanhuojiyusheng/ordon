@@ -678,6 +678,15 @@ check("滚动窗口：按显示宽度折行（中文 2 格，不能按字符数�
 	assert(win.lines.at(-1) === "这一句还在写", `实际「${win.lines.at(-1)}」`);
 });
 
+check("滚动窗口：一句没说但工具在跑时，窗口显示当前动作（不能全空）", () => {
+	const { focusWindow } = focusLogModule;
+	const win = focusWindow([], undefined, 8, 60, "$ bash git status --short");
+	assert(win.lines.length === 8, "行数仍恒定");
+	assert(win.lines.at(-1) === "$ bash git status --short", `最后一行应是当前动作，实际「${win.lines.at(-1)}」`);
+	const idle = focusWindow([], undefined, 8, 60, undefined);
+	assert(idle.lines.every((l) => l === ""), "完全没事的时候允许空窗口");
+});
+
 check("工具详情：压成一行人话（否则面板只有 `bash` 两个字）", () => {
 	const { describeTool } = statusModule;
 	assert(describeTool("bash", { command: "git status --short" }) === "bash git status --short", describeTool("bash", { command: "git status --short" }));

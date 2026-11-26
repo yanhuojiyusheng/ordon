@@ -66,16 +66,28 @@ export interface FocusWindow {
  *
  * @param log  已经说完的句子（新的在后面），每句会被折成多行
  * @param live 正在写的那一句（可能为空），永远落在最后一行
+ * @param activity 兜底：一句都没说、正在跑工具时显示它（`$ bash git status`）。
+ *                 没有兜底的话，成员闷头跑工具的那几分钟窗口全空，看着像坏了。
  * @param rows 窗口高度（固定）
  * @param width 正文可用宽度
  */
-export function focusWindow(log: readonly string[], live: string | undefined, rows: number, width: number): FocusWindow {
+export function focusWindow(
+	log: readonly string[],
+	live: string | undefined,
+	rows: number,
+	width: number,
+	activity?: string,
+): FocusWindow {
 	const body: string[] = [];
 	for (const entry of log) {
 		for (const line of wrapDisplay(entry, width)) body.push(line);
 	}
 	const tail = (live ?? "").trim();
 	if (tail) for (const line of wrapDisplay(tail, width)) body.push(line);
+	// 一个字都没说（只有工具在跑）：把当前动作铺进来，否则窗口全空。
+	if (body.length === 0 && activity?.trim()) {
+		for (const line of wrapDisplay(activity.trim(), width)) body.push(line);
+	}
 	const height = Math.max(1, rows);
 	const hidden = Math.max(0, body.length - height);
 	const visible = body.slice(-height);
