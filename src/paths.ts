@@ -100,8 +100,14 @@ export function statusFile(paths: StewardPaths, name: string): string {
 }
 
 /** 成员会话文件路径。 */
-export function sessionFile(paths: StewardPaths, name: string): string {
-	return join(paths.sessions, `${name}.jsonl`);
+/**
+ * 成员的 session 文件路径。
+ *
+ * 带代次（报告 H3）：名字可以被重招，会话不能被继承。第 1 代保持旧路径
+ * `sessions/<name>.jsonl`（不破坏已有团队），第 2 代起写 `sessions/<name>.2.jsonl`。
+ */
+export function sessionFile(paths: StewardPaths, name: string, generation = 1): string {
+	return generation > 1 ? join(paths.sessions, `${name}.${generation}.jsonl`) : join(paths.sessions, `${name}.jsonl`);
 }
 
 /** 任务报告路径。 */

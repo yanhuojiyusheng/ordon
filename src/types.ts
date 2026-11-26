@@ -30,6 +30,13 @@ export interface Member {
 	hiredAt: string;
 	/** Session file that carries this member's transcript across runs. */
 	sessionFile: string;
+	/**
+	 * 这个「名字」第几次被招进来（报告 H3）。
+	 *
+	 * 名字是 id，可以被重招；会话不能被继承。代次用来把旧会话的事件挡在新成员之外：
+	 * 前台按 (name, generation) 分区，rack 的 spawn 命令也带上它。
+	 */
+	generation: number;
 	/** Rack process currently hosting this member, if any. */
 	rack?: string;
 	/** 累计用量与费用（rack 每轮结束上报，落盘到 team.json）。 */
@@ -51,6 +58,8 @@ export interface Team {
 	root: string;
 	departments: Department[];
 	members: Record<string, Member>;
+	/** 已被解雇的名字 → 用过几次（重招时据此算新代次，见 team.ts fireMember）。 */
+	retired?: Record<string, number>;
 }
 
 export interface MemberStatus {

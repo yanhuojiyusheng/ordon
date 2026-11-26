@@ -25,7 +25,8 @@
 		"dev": "pi -e .",
 		"unit": "node scripts/unit.mjs",
 		"probe:roles": "node scripts/role-probe.mjs",
-		"probe:insert": "node scripts/insert-probe.mjs"
+		"probe:insert": "node scripts/insert-probe.mjs",
+		"probe:generation": "node scripts/generation-probe.mjs"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",

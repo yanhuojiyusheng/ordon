@@ -52,6 +52,8 @@ class RackProcess {
 	/** 成员 → 代号 / 直属上级（report 的落款与默认收件人）。 */
 	private codenames = new Map<string, string>();
 	private ups = new Map<string, string>();
+	/** 成员 → 代次（报告 H3）：同名重招是新的人，rack 侧据此丢弃旧会话。 */
+	private generations = new Map<string, number>();
 	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
 	private spawned = new Set<string>();
 	/** 正在 spawn 的成员，避免并发重复 spawn。 */
@@ -182,6 +184,7 @@ class RackProcess {
 			...(systemPrompt ? { systemPrompt } : {}),
 			codename: this.codenames.get(name) ?? name,
 			up: this.ups.get(name) ?? "boss",
+			generation: this.generations.get(name) ?? 1,
 		})
 			.then(() => {
 				this.spawned.add(name);
@@ -193,6 +196,24 @@ class RackProcess {
 			});
 		this.spawning.set(name, task);
 		return task;
+	}
+
+	/**
+	 * 让 rack 丢弃某个成员的会话（同名重招时用，报告 H3）。
+	 *
+	 * 只发 dispose，不发 shutdown：同一个 rack 里别的成员还在跑。
+	 * 本进程的 spawn/会话记录也一起清掉，下次 ensureMember 按新 session 文件重放。
+	 */
+	async dropSession(name: string): Promise<void> {
+		if (!this.isUp) return;
+		try {
+			await this.send({ type: "dispose", name }, 10_000);
+		} catch {
+			// 丢弃失败不阻塞：spawn 时 rack 侧还会按代次再拦一次。
+		} finally {
+			this.spawned.delete(name);
+			this.sessions.delete(name);
+		}
 	}
 
 	/** 重拉之后把已知会话重新 spawn 回来（否则进程是空的，成员没法接活）。 */
@@ -359,6 +380,8 @@ export class RackPool implements Host {
 	private memberRack = new Map<string, string>();
 	private memberSession = new Map<string, string>();
 	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string }>();
+	/** 成员 → 代次（H3）。换代次时先让 rack dispose 旧会话，避免新人继承旧账。 */
+	private generations = new Map<string, number>();
 	private eventHandlers: Array<(member: string, event: { kind: string; [k: string]: unknown }) => void> = [];
 	private seq = 0;
 
@@ -484,6 +507,23 @@ export class RackPool implements Host {
 		this.place(member);
 	}
 
+	/**
+	 * 记下成员的代次（报告 H3）。
+	 *
+	 * 代次换了就意味着「同名的新人」：必须让 rack 先把旧会话 dispose 掉，
+	 * 否则 `spawnSession` 看到 sessions 里已有同名条目会直接 `resumed: true`，
+	 * 新人继承了旧人的上下文与权限。
+	 */
+	bindGeneration(member: string, generation: number): void {
+		const known = this.generations.get(member);
+		if (known !== undefined && known !== generation) {
+			const rackName = this.memberRack.get(member);
+			const rack = rackName ? this.racks.get(rackName) : undefined;
+			void rack?.dropSession(member);
+		}
+		this.generations.set(member, generation);
+	}
+
 	sessionOf(member: string): string | undefined {
 		return this.memberSession.get(member);
 	}
@@ -607,5 +647,6 @@ export class RackPool implements Host {
 		this.memberRack.clear();
 		this.memberSession.clear();
 		this.memberRole.clear();
+		this.generations.clear();
 	}
 }

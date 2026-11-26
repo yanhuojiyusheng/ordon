@@ -200,6 +200,8 @@ interface SessionEntry {
 	 * 都结束时 `getLastAssistantText()` 只剩最后一条，前一条会拿到别人的答复。
 	 */
 	inflight: Map<string, { text: string; from: number }>;
+	/** 代次（报告 H3）：同名重招时 spawn 命令带新代次，旧会话必须先丢弃。 */
+	generation: number;
 }
 
 
@@ -260,22 +262,24 @@ function drainAnswers(entry: SessionEntry): Array<[string, string]> {
 }
 
 /** 把 pi 的 session 事件裁成前台需要的最小集合，避免事件洪泛。 */
-function forwardEvent(name: string, event: unknown): void {
+function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const record = event as Record<string, unknown>;
 	const kind = record.type;
+	// 每条事件都带代次，前台才能判断它属于「现在这个名字」还是上一代（H3）。
+	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
 	if (kind === "message_update") {
 		const delta = record.assistantMessageEvent as Record<string, unknown> | undefined;
 		// 只转正文会把「正在思考」的成员显示成一片空白（实测：boss 往往在工具之间
 		// 说一大段话，而成员先吐 thinking）。thinking 与正文一起当虚影，用户至少能看到动静。
 		if (delta?.type !== "text_delta" && delta?.type !== "thinking_delta") return;
-		send({ type: "event", name, event: { kind: "text_delta", text: String(delta.delta ?? "") } });
+		send({ type: "event", name, event: stamp({ kind: "text_delta", text: String(delta.delta ?? "") }) });
 		return;
 	}
 	if (kind === "tool_execution_start") {
 		send({
 			type: "event",
 			name,
-			event: { kind: "tool_start", tool: String(record.toolName ?? "?"), args: record.args },
+			event: stamp({ kind: "tool_start", tool: String(record.toolName ?? "?"), args: record.args }),
 		});
 		return;
 	}
@@ -283,7 +287,7 @@ function forwardEvent(name: string, event: unknown): void {
 		send({
 			type: "event",
 			name,
-			event: { kind: "tool_end", tool: String(record.toolName ?? "?"), isError: Boolean(record.isError) },
+			event: stamp({ kind: "tool_end", tool: String(record.toolName ?? "?"), isError: Boolean(record.isError) }),
 		});
 		return;
 	}
@@ -294,18 +298,18 @@ function forwardEvent(name: string, event: unknown): void {
 			// 只在 settled 时才认账：agent_end 可能只是「这一轮结束」，followUp 队列里还有活。
 			if (kind === "agent_settled") {
 				for (const [id, answer] of drainAnswers(entry)) {
-					send({ type: "event", name, event: { kind: "settled", id, text: answer } });
+					send({ type: "event", name, event: stamp({ kind: "settled", id, text: answer }) });
 				}
 			}
 			// 每轮结束把累计用量报上去：前台据此算 /steward cost。
 			try {
 				const stats = entry.session.getSessionStats();
-				send({ type: "event", name, event: { kind: "usage", usage: stats.tokens, cost: stats.cost } });
+				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
 			} catch {
 				// 拿不到统计不影响主流程。
 			}
 		}
-		send({ type: "event", name, event: { kind: kind === "agent_end" ? "agent_end" : "settled" } });
+		send({ type: "event", name, event: stamp({ kind: kind === "agent_end" ? "agent_end" : "settled" }) });
 		return;
 	}
 }
@@ -318,11 +322,23 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const tools = toolsForRole(role, cmd.tools);
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
 	const up = typeof cmd.up === "string" ? cmd.up : "boss";
+	const generation = typeof cmd.generation === "number" ? cmd.generation : 1;
 
 	if (sessions.has(name)) {
 		const existing = sessions.get(name)!;
-		reply(String(cmd.id), true, { name, resumed: true, sessionFile: existing.session.sessionFile });
-		return;
+		// 同代次：正常复用（进程重拉后的重放）。代次变了 = 同名的新人：
+		// 先把旧会话扔掉，否则新人会继承旧人的上下文与权限（报告 H3）。
+		if (existing.generation !== generation) {
+			try {
+				existing.session.dispose();
+			} catch {
+				// dispose 失败也要往前走：宁可新开一份会话。
+			}
+			sessions.delete(name);
+		} else {
+			reply(String(cmd.id), true, { name, resumed: true, sessionFile: existing.session.sessionFile });
+			return;
+		}
 	}
 
 	// 复用已存在的 session 文件（角色连续性），否则新建。
@@ -359,8 +375,11 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		customTools,
 	});
 
-	session.subscribe((event) => forwardEvent(name, event));
-	sessions.set(name, { name, session, busy: false, inflight: new Map() });
+	session.subscribe((event) => {
+		// 事件带代次：前台据此把旧会话的尾部事件挡在新成员之外（报告 H3）。
+		forwardEvent(name, event, generation);
+	});
+	sessions.set(name, { name, session, busy: false, inflight: new Map(), generation });
 
 	reply(String(cmd.id), true, { name, sessionFile: sessionFile ?? session.sessionFile });
 }

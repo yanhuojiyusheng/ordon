@@ -14,6 +14,7 @@ import {
 	writeBoard,
 } from "./team.js";
 import { RackPool } from "./host.js";
+import { applyHire, authorize, hireDepartment, locate } from "./authz.js";
 import { type StewardState, buildStewardState } from "./inject.js";
 import { planContext } from "./plan.js";
 import {
@@ -138,6 +139,10 @@ export class StewardRuntime {
 		this.tracker.hydrate();
 		this.tracker.start();
 		this.pool.onMemberEvent((member, event) => {
+			// 代次过滤（报告 H3）：成员被解雇后同名重招，旧会话尾部的流式事件还会到，
+			// 不挡的话新人面板上会冒出旧人的话。事件带 generation，对不上就丢。
+			const generation = (event as { generation?: unknown }).generation;
+			if (typeof generation === "number" && generation !== this.team.members[member]?.generation) return;
 			if (event.kind === "report") {
 				// report 是成员与上级之间的一条消息，不改变运行状态，只决定投递给谁。
 				this.deliverReport(event as unknown as ReportEvent);
@@ -150,6 +155,12 @@ export class StewardRuntime {
 			}
 			if (event.kind === "note") {
 				const note = event as unknown as NoteEvent;
+				// 写笔记会进对方的上下文，所以同样要过授权（H2：以前只检查目标存在与否）。
+				const verdict = authorize(this.team, { from: note.from, action: "note", target: note.target });
+				if (!verdict.ok) {
+					void this.replyToManager(note.from, verdict.reason ?? "note refused").catch(() => {});
+					return;
+				}
 				if (this.team.members[note.target]) {
 					this.writeNotes(note.target, `${note.text}\n\n—— ${note.from}\n`);
 				}
@@ -183,6 +194,8 @@ export class StewardRuntime {
 	 */
 	private wire(member: Member): void {
 		this.pool.bindSession(member.name, member.sessionFile);
+		// 代次在 session 之前绑定：换了代次要先让 rack 丢掉旧会话（H3）。
+		this.pool.bindGeneration(member.name, member.generation);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member), {
 			codename: member.codename,
 			up: upOf(this.team, member),
@@ -244,7 +257,8 @@ export class StewardRuntime {
 
 		let hired: Member[];
 		try {
-			hired = hireMembers(this.team, this.paths, pending);
+			// applyHire = hireMembers + 部门主管重算（M8），单测调同一个函数。
+			hired = applyHire(this.team, this.paths, pending, hireMembers);
 		} catch (error) {
 			return { ok: false, message: (error as Error).message, members: [] };
 		}
@@ -459,40 +473,54 @@ export class StewardRuntime {
 	/**
 	 * 处理 manager 的派活请求。
 	 *
-	 * 只放行本部门成员（层级规则），越界就回一条失败提示到主管会话；
-	 * hire/fire 请求同样走这里，这样主管真能组队但落盘仍由前台单点完成。
+	 * 所有管理动作**先过 `authorize()`**（报告 H2：以前 hire/fire/note/talk 各写一套
+	 * 校验，于是能给别的部门招人、能解雇别的部门的人）。授权在落盘与派活之前，
+	 * 所以越权请求不产生任何副作用。
 	 */
 	private async handleDelegate(event: DelegateEvent): Promise<void> {
 		if (event.hire?.length) {
+			// 招人一律进发起者的部门，不信模型自己写的 department。
+			const department = hireDepartment(this.team, event.from, this.team.members[event.from]?.department);
+			const verdict = authorize(this.team, { from: event.from, action: "hire", department });
+			if (!verdict.ok) {
+				await this.replyToManager(event.from, verdict.reason ?? "hire refused");
+				return;
+			}
 			const result = await this.hire(
 				event.hire.map((m) => ({
 					name: m.name,
 					codename: m.codename,
 					role: (m.role as Role) ?? "worker",
-					department: this.team.members[event.from]?.department ?? "general",
+					department,
 				})),
 			);
 			await this.replyToManager(event.from, result.message);
 			return;
 		}
 		if (event.fire?.length) {
+			// 批量解雇：逐个校验，任一越权就整批拒绝（不给「删了三个、第四个被拒」的半成品）。
+			for (const name of event.fire) {
+				const verdict = authorize(this.team, { from: event.from, action: "fire", target: name });
+				if (!verdict.ok) {
+					await this.replyToManager(event.from, verdict.reason ?? "fire refused");
+					return;
+				}
+			}
 			const result = await this.fire(event.fire);
 			await this.replyToManager(event.from, result.message);
 			return;
 		}
 
-		const manager = Object.values(this.team.members).find((m) => m.codename === event.from || m.name === event.from);
-		const target = this.team.members[event.target];
+		const manager = locate(this.team, event.from);
 		if (!manager) return;
+		const target = this.team.members[event.target];
 		if (!target) {
 			await this.replyToManager(event.from, `派活失败：没有成员 "${event.target}"`);
 			return;
 		}
-		if (target.department !== manager.department) {
-			await this.replyToManager(
-				event.from,
-				`派活失败：${target.codename} 属于部门 ${target.department}，你只能派给本部门（${manager.department}）`,
-			);
+		const verdict = authorize(this.team, { from: event.from, action: "talk", target: target.name });
+		if (!verdict.ok) {
+			await this.replyToManager(event.from, verdict.reason ?? "talk refused");
 			return;
 		}
 		const result = await this.talk(target.name, event.task);

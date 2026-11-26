@@ -36,7 +36,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function emptyTeam(root: string): Team {
-	return { version: 1, createdAt: new Date().toISOString(), root, departments: [], members: {} };
+	return { version: 1, createdAt: new Date().toISOString(), root, departments: [], members: {}, retired: {} };
 }
 
 function parseTeam(raw: unknown, path: string): Team {
@@ -94,7 +94,9 @@ export function hireMember(
 		role: input.role,
 		department: input.department,
 		hiredAt: new Date().toISOString(),
-		sessionFile: sessionFile(paths, name),
+		// 代次：同一个名字第几次被用（报告 H3）。新人拿新代次 → 新 session 文件。
+		generation: (team.retired?.[name] ?? 0) + 1,
+		sessionFile: sessionFile(paths, name, (team.retired?.[name] ?? 0) + 1),
 	};
 	team.members[name] = member;
 
@@ -116,13 +118,20 @@ export function hireMember(
 
 /**
  * 解雇一名成员：从 members 表与所属部门移除，但**保留 session 文件**。
- * 保留是为了让他日同名重招时还能接上旧上下文。
+ * 保留是为了 audit：历史记录还在磁盘上，同一个名字再招一次是**新的人**。
+ *
+ * 为什么这里要把代次 +1（报告 H3）：成员的名字既是 id 也是会话文件名，
+ * 解雇后同名重招会拿到同一份 session，于是新人继承了旧人的上下文/权限，
+ * rack 里那条旧 session 也还在（`spawnSession` 看见同名就直接 `resumed: true`）。
+ * 代次是「这个名字现在第几次被用」，前台/rack/session 全部按它分区。
  */
 export function fireMember(team: Team, paths: StewardPaths, name: string): Member {
 	assertSafeName(name, "member name");
 	const member = team.members[name];
 	if (!member) throw new TeamError(`unknown member: ${name}`, paths.team);
 	delete team.members[name];
+	// 名字留在 retired 里：重招时据此知道要换新建会话，而不是接旧账。
+	team.retired = { ...(team.retired ?? {}), [name]: (team.retired?.[name] ?? 0) + 1 };
 
 	for (const dept of team.departments) {
 		dept.members = dept.members.filter((m) => m !== name);
