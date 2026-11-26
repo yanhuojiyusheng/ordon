@@ -2,6 +2,7 @@ import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Keybinding
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { StewardRuntime } from "./runtime.js";
+import { bar, StewardFrame } from "./frame.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
@@ -54,6 +55,8 @@ export class StewardUI {
 	/** boss 亲自动手的临时警示（15 秒后消失）。 */
 	private warning: string | undefined;
 	private warningTimer: ReturnType<typeof setTimeout> | undefined;
+	/** 整屏外壳（上沿 + 两侧竖线）。 */
+	private frame: StewardFrame | undefined;
 
 	constructor(
 		private readonly pi: ExtensionAPI,
@@ -75,10 +78,11 @@ export class StewardUI {
 		if (task) this.pi.sendUserMessage(task);
 	}
 
-	/** 退出模式：还原编辑器与面板；boss 会话保持在线。 */
+	/** 退出模式：还原编辑器与面板、拆掉外壳；boss 会话保持在线。 */
 	exit(): void {
 		if (!this.active) return;
 		this.active = false;
+		this.frame?.clear();
 		const ctx = this.getCtx();
 		if (!ctx) return;
 		ctx.ui.setWidget(PANEL_KEY, undefined);
@@ -140,25 +144,30 @@ export class StewardUI {
 		const themeOf = () => ctx.ui.theme;
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			this.tui = tui;
+			this.frame?.mount(tui);
 			return new StewardEditor(tui, theme, keybindings, { escape, themeOf });
 		});
 
-		// 上边框：贴在编辑器正上方（`aboveEditor`）。
-		// 不能用 setHeader：它替换的是会话开头的横幅，一旦聊天内容把它顶出可视区
-		// 就再也画不出来了（实测 `┏` 一次都没出现）。widget 在 live region 里，随时可重绘。
-		ctx.ui.setWidget(
-			HEADER_KEY,
-			(tui, theme) => {
-				this.tui = tui;
-				return new StewardHeader(this.runtime, theme);
-			},
-			{ placement: "aboveEditor" },
-		);
+		// 外壳：上沿 + 左右两条竖线，铺满整个可视区（google-chat 那种整屏框）。
+		// 竖线只能用 overlay 画——widget 只能贴在编辑器上下，header 滚出可视区就没了。
+		const paint = (text: string) => {
+			try {
+				return ctx.ui.theme.fg("accent", text);
+			} catch {
+				return text;
+			}
+		};
+		this.frame = new StewardFrame({
+			left: () => (this.runtime.currentTask ? ` steward · ${this.runtime.currentTask} ` : " steward · boss "),
+			right: () => " esc 退出 ",
+			paint,
+		});
 
-		// 下边框 + 成员面板：自带底部一行 ┗━ … ┛，上面的成员行由面板画。
+		// 下沿 + 成员行：footer 永远在屏幕最底，正好收口。
 		ctx.ui.setFooter((tui, theme) => {
 			this.tui = tui;
-			return new StewardFooter(this.runtime, theme);
+			this.frame?.sync(tui);
+			return new StewardFooter(this.runtime, theme, () => this.frame?.sync(this.tui as TUI));
 		});
 	}
 }
@@ -236,9 +245,12 @@ export class StewardFooter implements Component {
 	constructor(
 		private readonly runtime: StewardRuntime,
 		private readonly theme: Theme,
+		/** 每帧调一次：窗口尺寸变了就把竖线重挂成新高度。 */
+		private readonly keepFrame?: () => void,
 	) {}
 
 	render(width: number): string[] {
+		this.keepFrame?.();
 		const paint = (color: string, text: string) => {
 			try {
 				return this.theme.fg(color as never, text);
@@ -257,16 +269,19 @@ export class StewardFooter implements Component {
 			const who = `${row.codename}(${row.name})`.padEnd(16);
 			const dept = `[${row.department}]`.padEnd(12);
 			const tool = row.currentTool ? ` · ${row.currentTool}` : "";
-			out.push(paint(color, ` ${icon} ${who}${dept}${row.state.padEnd(8)}${tool}`));
+			out.push(paint(color, truncateToWidth(`┃${icon} ${who}${dept}${row.state.padEnd(8)}${tool}`, width, "")));
 		}
-		if (rows.length > visible.length) out.push(paint("dim", ` … 另有 ${rows.length - visible.length} 名成员`));
-		if (rows.length === 0) out.push(paint("muted", " 还没有成员 · 让 boss 先出编制计划再招人"));
+		if (rows.length > visible.length) {
+			out.push(paint("dim", truncateToWidth(`┃… 另有 ${rows.length - visible.length} 名成员`, width, "")));
+		}
+		if (rows.length === 0) {
+			out.push(paint("muted", truncateToWidth("┃ 还没有成员 · 让 boss 先出编制计划再招人", width, "")));
+		}
 
 		// 底部边框一行：任务进度摘要 + esc 提示。
 		const left = ` steward · ${rows.length} 成员 · ${running} 运行中 `;
 		const right = " esc 退出 ";
-		const inner = width - 2;
-		if (inner > 0) out.push(paint("accent", `┗${fitLine(left, right, inner, "━")}┛`));
+		if (width > 2) out.push(paint("accent", bar(width, left, right, "bottom")));
 		return out;
 	}
 

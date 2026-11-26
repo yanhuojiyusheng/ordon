@@ -154,10 +154,12 @@ check("批次审批：3→6 只算一次 +100%", () => {
 	assert(/batch 3/.test(verdict.reason) || /\+100%/.test(verdict.reason), `理由应体现批次量: ${verdict.reason}`);
 });
 
-check("批次审批：空团队招 3 人算开张", () => {
+check("批次审批：空团队招 3 人也必须审批（初始团队要用户点头）", () => {
 	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 	const verdict = evaluateHire(team, DEFAULT_CONFIG, 3);
-	assert(verdict.allowed && !verdict.needsApproval, `空团队首批应免审: ${verdict.reason}`);
+	assert(verdict.allowed, `空团队首批应允许（只是要审批）: ${verdict.reason}`);
+	assert(verdict.needsApproval, `初始团队必须弹框让用户同意: ${verdict.reason}`);
+	assert(!verdict.smallQuota, "初始团队不属于小额度，超时不能自批");
 });
 
 check("批次审批：整批超硬上限就整批拒", () => {

@@ -79,6 +79,18 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         time.sleep(9)  # 等 pi 起来并完成首屏渲染
         # 关键：不带 start。首词不是子命令就当任务。
         tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}", "C-m")
+
+        # 初始团队组建必须弹框让用户点头（不是模型自己说了算）。
+        # 选择器默认停在 Yes，Enter 即同意。
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            time.sleep(1)
+            capture(screen)
+            text = open(screen, encoding="utf-8").read()
+            if "组建团队" in text or "招 " in text and "人？" in text:
+                snapshots["approval"] = text
+                tm("send-keys", "-t", TMUX_SESSION, "C-m")
+                break
         deadline = time.time() + 90
         while time.time() < deadline:
             time.sleep(2)
@@ -109,7 +121,7 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
 
         # 退出模式后任务继续：等报告落盘。
         deadline = time.time() + budget
-        reports_dir = os.path.join(cwd, ".steward", "reports")
+        reports_dir = os.path.join(cwd, ".pi/steward", "reports")
 
         def done_reports() -> list[str]:
             if not os.path.isdir(reports_dir):
@@ -186,6 +198,10 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     def add(name: str, ok: bool, detail: str) -> None:
         results.append((name, ok, detail))
 
+    approval = snapshots.get("approval", "")
+    asked = "组建团队" in approval or bool(re.search(r"招 \d+ 人？", approval))
+    add("初始团队组建弹框等用户同意", asked, "抓到审批框" if asked else "没弹框就自己招人了")
+
     entered = snapshots.get("entered", "")
     header = next((ln.strip() for ln in entered.splitlines() if "┏ steward ·" in ln), "")
     add("不带 start 也能进模式", bool(header), header[:100] or "没找到 `┏ steward · …` 上边框")
@@ -194,10 +210,18 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         TASK in header,
         header[:100] if TASK in header else f"边框里没有任务名：{header[:100]}",
     )
+    # 整屏框：聊天区左右两侧也必须有竖线（v0.4 修的是「框只围住编辑器」）。
+    body = [ln for ln in entered.splitlines() if ln.strip()]
+    railed = [ln for ln in body if ln.lstrip().startswith("┃")]
+    add(
+        "整屏框：聊天区左右都有竖线",
+        len(railed) >= 3,
+        f"{len(railed)} 行带左侧竖线" if railed else "没有看到 `┃`，框没包住聊天区",
+    )
     footer = next((ln.strip() for ln in entered.splitlines() if "┗ steward ·" in ln), "")
     add("底框 `┗ steward · … ┛` 出现", bool(footer), footer[:100] or "没找到下边框")
 
-    steward = os.path.join(cwd, ".steward")
+    steward = os.path.join(cwd, ".pi/steward")
     team_path = os.path.join(steward, "team.json")
     members = {}
     if os.path.exists(team_path):

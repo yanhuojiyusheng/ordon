@@ -63,7 +63,7 @@ interface ReportTargets {
  * manager 的派活工具。
  *
  * 只做「把活转给前台」：真正的派发、串行队列、报告落盘都在前台（src/runtime.ts）。
- * rack 侧不碰花名册文件，避免两个进程同时写 `.steward/team.json`。
+ * rack 侧不碰花名册文件，避免两个进程同时写 `.pi/steward/team.json`。
  */
 function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 	const talk = {

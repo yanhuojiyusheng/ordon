@@ -36,7 +36,7 @@ function parseHireArgs(args: string[]): Array<{ name: string; codename?: string;
 }
 
 /**
- * 默认的 boss 人设；`/steward init` 写到 `.steward/agents/boss.md` 后可以随便改。
+ * 默认的 boss 人设；`/steward init` 写到 `.pi/steward/agents/boss.md` 后可以随便改。
  *
  * 与 v0.2 的区别：v0.2 的 prompt 允许「人少、活小就自己干」，实测模型会跳过组队
  * 直接改文件。v0.3 改成「先出编制计划再动手」，并把权力边界说清楚：你有全部权限，
@@ -76,7 +76,7 @@ reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，�
 
 ## 共享黑板
 
-.steward/board.md 是全队可见的黑板：目标、约束、当前进度。用 board 工具（传 content）更新它，
+.pi/steward/board.md 是全队可见的黑板：目标、约束、当前进度。用 board 工具（传 content）更新它，
 成员每次被派活时都会看到黑板内容（只读）。任务边界一变就更新，别让它过期。
 
 ## 别做的事
@@ -314,7 +314,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "note",
 		label: "Note",
-		description: "写成员的交接笔记到 .steward/notes/<name>.md。建议格式：干了什么 / 当前状态 / 下一步 / 坑。",
+		description: "写成员的交接笔记到 .pi/steward/notes/<name>.md。建议格式：干了什么 / 当前状态 / 下一步 / 坑。",
 		parameters: Type.Object({
 			name: Type.String({ description: "成员名" }),
 			content: Type.String({ description: "笔记正文（markdown）" }),
@@ -339,7 +339,7 @@ export default function (pi: ExtensionAPI) {
 		name: "board",
 		label: "Board",
 		description:
-			"共享黑板 .steward/board.md：写目标、约束、当前进度。成员在每次派活时会看到它（只读）。传 content 就写，不传就读。",
+			"共享黑板 .pi/steward/board.md：写目标、约束、当前进度。成员在每次派活时会看到它（只读）。传 content 就写，不传就读。",
 		parameters: Type.Object({
 			content: Type.Optional(Type.String({ description: "要写入的 markdown；不传则返回当前黑板" })),
 		}),
@@ -362,7 +362,7 @@ export default function (pi: ExtensionAPI) {
 		name: "talk",
 		label: "Talk",
 		description:
-			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .steward/reports/<taskId>.md 并以 [reply from <codename>] 回到对话里。",
+			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .pi/steward/reports/<taskId>.md 并以 [reply from <codename>] 回到对话里。",
 		parameters: Type.Object({
 			target: Type.String({ description: "成员名" }),
 			text: Type.String({ description: "要对方做的事" }),

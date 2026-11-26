@@ -4,7 +4,7 @@
 
 ## 一句话定位
 
-前台 pi 会话就是用户的"中间人"：用户只跟 boss 说话，boss 管一个层级化的团队（部门 + 主管 + 成员），成员跑在子进程里，产物落 `.steward/`。
+前台 pi 会话就是用户的"中间人"：用户只跟 boss 说话，boss 管一个层级化的团队（部门 + 主管 + 成员），成员跑在子进程里，产物落 `.pi/steward/`。
 
 ## 角色（按工具集区分，不靠 prompt 自律）
 
@@ -60,16 +60,24 @@
 - `hire({ members: [{name, codename, role?, department?}, …] })`
 - `fire({ names: [...] })`
 - 审批：**按批次总量算一次阈值**（如 3→6，+100%），弹一个框列出整批人，一次决定。
+- **初始团队（空团队第一批）一定弹框**：团队组建是用户拍板的事。早期版本把空团队当"开张免审"，
+  结果模型一个框都没弹就上线三个成员（用户实测反馈）。判定见 `src/hire.ts` 的 `current === 0` 分支。
 - 硬上限仍然按人算，超了整批拒绝并说明。
 
 ## 界面
 
-上下边框壳，聊天区保持原生：
+**整屏幕框**：上沿一行、左右两条竖线、下沿一行，把聊天区、编辑器、成员面板全包进去。
 
-- **顶部**：`setWidget(KEY, …, {placement:"aboveEditor"})` 画 `┏━ steward · <任务> ━━━ esc 退出 ┓`。
-  注意：**不能用 `setHeader`** —— header 是会话开头的横幅，聊天内容一滚就出可视区（实测裸 pty 里 `┏` 出现 0 次）。
+- **上沿**：`TUI.showOverlay` 画 `┏ steward · <任务> ━━━ esc 退出 ┓`（`width:"100%"`, `row:0`, `maxHeight:1`）。
+  注意：**不能用 `setHeader`** —— header 是会话开头的横幅，聊天内容一滚就出可视区（实测裸 pty 里 `┏` 出现 0 次）；
+  **也不能用 `setWidget`** —— widget 只能贴在编辑器上下，包不住聊天区。
+- **两侧竖线**：两条 `width:1` 的 overlay（`col:0` / `col:"100%"`，`row:1` 起，高度 `rows-2`，`nonCapturing`）。
+  为什么必须拆成三条窄 overlay：overlay 只覆盖它自己那几行，**压不住编辑器**——整块全屏 overlay 放到最上层，
+  编辑器那几行仍然漏出来（实测）。窄条只盖 1 列，不挡输入也不抢焦点。
+  实现：`src/frame.ts` 的 `StewardFrame`（`mount/sync/clear`，按 `columns x rows` 签名重挂，窗口变化自动跟上）。
 - **底部**：`setFooter` 常驻 `┗━ steward · N 成员 · M 运行中 ━━━ esc 退出 ┛` + 成员面板（codename / 部门 / 状态 / 当前工具）。
-- **编辑器**：accent 粗边框（注意 `setCustomEditorComponent` 会覆盖 `borderColor`，需在 factory 里重设）。
+- **编辑器**：accent 边框（注意 `setCustomEditorComponent` 会覆盖 `borderColor`，需在 factory 里重设）。
+- 退出模式时 `frame.clear()` 拆掉三条 overlay；`setFooter(undefined)` 还原底部。
 - `esc` **无条件退出模式**，后台任务继续跑完，报告照旧写。
 
 ## 命令
@@ -83,7 +91,7 @@
 
 ## 共享黑板
 
-`.steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；每次派活自动把当前黑板带上。
+`.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；每次派活自动把当前黑板带上。
 
 ## boss 权力边界
 
@@ -95,4 +103,4 @@ boss 可以做任何事（不拦工具），但"亲自动手"必须可见：
 
 ## 不在本轮范围
 
-真·整屏 overlay（API 不支持包裹 chatContainer，逐条消息加竖线会破坏 markdown）、`/steward log`、`/steward pause`、`/steward tell`、reviewer 自动必审。
+给每条聊天消息加左右竖线（会破坏 markdown，且 chatContainer 是私有字段）、`/steward log`、`/steward pause`、`/steward tell`、reviewer 自动必审。

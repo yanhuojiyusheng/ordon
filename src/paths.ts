@@ -1,15 +1,23 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-/** 项目内所有 steward 状态的根目录名。 */
-export const STEWARD_DIR = ".steward";
+/**
+ * steward 状态的根目录。
+ *
+ * 放在 `.pi/steward` 而不是仓库根下的 `.steward`：pi 自己的项目级数据都在 `.pi/` 里
+ * （goal、subagent artifacts…），steward 属于同一类东西，混进仓库根目录只是噪音。
+ */
+export const STEWARD_DIR = ".pi/steward";
+/** 兼容旧位置：老项目里已经有 `.steward/`，读的时候先看新位置、再看老位置。 */
+export const LEGACY_STEWARD_DIR = ".steward";
 
 /**
- * `.steward/` 内的目录布局。
+ * 状态目录内的布局。
  *
  * 全部路径都从 root 派生，避免散落的字符串拼接。
  */
 export interface StewardPaths {
-	/** `.steward/` 根 */
+	/** 状态目录根 */
 	root: string;
 	/** 角色 prompt，人可改 */
 	agents: string;
@@ -31,9 +39,20 @@ export interface StewardPaths {
 	board: string;
 }
 
-/** 由项目根目录推导出 `.steward/` 的完整布局。 */
+/**
+ * 选状态目录：老项目里已经有 `.steward/` 就继续用它，否则用 `.pi/steward`。
+ *
+ * 只在「新的不存在、旧的确实存在」时回退，避免把空目录误判成老项目。
+ */
+export function stewardRoot(root: string): string {
+	const next = join(root, STEWARD_DIR);
+	const legacy = join(root, LEGACY_STEWARD_DIR);
+	return !existsSync(next) && existsSync(legacy) ? legacy : next;
+}
+
+/** 由项目根目录推导出状态目录的完整布局。 */
 export function stewardPaths(root: string): StewardPaths {
-	const base = join(root, STEWARD_DIR);
+	const base = stewardRoot(root);
 	return {
 		root: base,
 		agents: join(base, "agents"),

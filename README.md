@@ -2,7 +2,7 @@
 
 给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
 
-Status: **v0.3** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、上下边框壳界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费。
+Status: **v0.3.1** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除（初始团队必须用户点头）、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -15,7 +15,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```bash
 /steward 修复 README 里的错字   # 说完就干：首词不是子命令，整串当任务
 /steward start                  # 只进模式，不给任务
-/steward init                   # 生成 .steward/agents/boss.md（可改）
+/steward init                   # 生成 .pi/steward/agents/boss.md（可改）
 /steward                        # 等同 attach：挂上面板，不动当前任务
 /steward status                 # 一行一个成员（代号 · 角色/部门 · 状态 · 当前工具）
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招
@@ -52,7 +52,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 - manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker。
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
-- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.steward/sessions/<name>.jsonl`）。
+- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
 - 扁平和层级并存：部门只是标签，不招 manager 时成员直接对 boss。
 
@@ -85,9 +85,9 @@ fire({ names: ["w1", "w2"] })
 | --- | --- |
 | `hire({ members: [...] })` | 批量招人；整批只弹一次审批 |
 | `fire({ names: [...] })` | 批量开除；会话文件保留，同名再招能续上 |
-| `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到对话 |
-| `note({ name, content })` | 写交接笔记到 `.steward/notes/<name>.md` |
-| `board({ content? })` | 读写共享黑板 `.steward/board.md`（不传就读） |
+| `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到对话 |
+| `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
+| `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
 
 成员侧另有 `report({ text, to? })`：默认交给直属上级，`to: "boss"` 越级。
 
@@ -120,7 +120,7 @@ fire({ names: ["w1", "w2"] })
 ## 布局
 
 ```
-.steward/
+.pi/steward/
   agents/boss.md        # boss 人设（可改）
   board.md              # 共享黑板：boss 写，成员只读（每次派活自动带上）
   team.json             # departments + members 双表（含 usage/cost 累计）
@@ -131,7 +131,7 @@ fire({ names: ["w1", "w2"] })
   config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时
 ```
 
-一个项目目录一套 `.steward/`；两个 boss 之间不共享状态。
+一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。
 
 ## Develop
 
@@ -144,7 +144,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 12 项：不带 `start` 也能进模式、上框带任务名、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from …]` 回到对话、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
+`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 16 项：**初始团队组建弹框等用户同意**、不带 `start` 也能进模式、上框带任务名、**整屏框（聊天区左右都有竖线）**、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
 
 ## Roadmap
 

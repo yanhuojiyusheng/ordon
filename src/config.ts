@@ -45,7 +45,7 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 	};
 }
 
-/** 读取 `.steward/config.json`；文件不存在时返回默认配置。 */
+/** 读取状态目录下的 `config.json`；文件不存在时返回默认配置。 */
 export function loadConfig(paths: StewardPaths): StewardConfig {
 	let text: string;
 	try {

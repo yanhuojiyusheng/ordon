@@ -1,7 +1,7 @@
 /**
  * boss 侧的状态注入（仿 pi-goal-x 的 `context_with_system` 做法）。
  *
- * 为什么不让 boss 自己去读 `.steward/team.json`：
+ * 为什么不让 boss 自己去读 `.pi/steward/team.json`：
  * 读文件会消耗上下文、也容易被它忘掉；而「现在有几个人、谁在跑、下一步该做什么」
  * 是每一轮都该知道的。这里在每次请求尾部插一条 `display:false` 的 custom 消息，
  * 不落盘、不在界面上刷屏，模型却每次都能看到。

@@ -17,7 +17,8 @@ const pct = (n: number) => `${Math.round(n * 100)}%`;
 /**
  * 判断一次招人：是否需要审批、能否硬拒、超时能不能自批。
  *
- * - 增幅 = 1 / 当前人数（一次只招一个）；空团队招第一个人视为 0（开张，不审批）。
+ * - 增幅 = 批次人数 / 当前人数。**空团队的第一批也一定审批**：团队组建是用户拍板的事，
+ *   不是模型自己说了算（开张免审曾导致「一个框都没弹就直接上线三个成员」）。
  * - 小额度 = 增幅 ≤ growthApprovalThreshold **且** 招完总数 ≤ absoluteApprovalThreshold。
  * - 命中阈值（增幅超限 **或** 总数超限）→ 需要人工审批。
  * - 总数超过 maxTeamSize → 硬拒，审批也不放行。
@@ -25,8 +26,9 @@ const pct = (n: number) => `${Math.round(n * 100)}%`;
 export function evaluateHire(team: Team, config: StewardConfig, batch = 1): HireVerdict {
 	const current = Object.keys(team.members).length;
 	const next = current + batch;
-	// 空团队的第一批算「开张」，没有相对增幅可言；否则 +∞% 会让新项目永远招不到人。
-	const growth = current === 0 ? 0 : batch / current;
+	// 空团队的第一批：没有相对增幅可言，但这是最需要用户点头的一次（见上）。
+	// 空团队没有相对增幅可言，但「从 0 到 N」是最该让人点头的一次，所以按 +∞ 处理。
+	const growth = current === 0 ? Number.POSITIVE_INFINITY : batch / current;
 
 	if (next > config.maxTeamSize) {
 		return {
@@ -37,7 +39,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		};
 	}
 
-	const overGrowth = growth > config.growthApprovalThreshold;
+	const overGrowth = current === 0 || growth > config.growthApprovalThreshold;
 	const overTotal = next > config.absoluteApprovalThreshold;
 	const smallQuota = !overGrowth && !overTotal;
 
@@ -51,7 +53,11 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 	}
 
 	const why = [
-		overGrowth ? `growth +${pct(growth)} > ${pct(config.growthApprovalThreshold)}` : "",
+		current === 0
+			? "first hire: team is empty"
+			: overGrowth
+				? `growth +${pct(growth)} > ${pct(config.growthApprovalThreshold)}`
+				: "",
 		overTotal ? `total ${next} > ${config.absoluteApprovalThreshold}` : "",
 	]
 		.filter(Boolean)
@@ -99,10 +105,17 @@ export async function requestHireApproval(
 	}
 
 	const seconds = Math.round(config.approvalTimeoutMs / 1000);
-	const title = names.length === 1 ? `Hire ${labeled[0]}?` : `Hire ${names.length} members?`;
+	const current = Object.keys(team.members).length;
+	const title =
+		current === 0
+			? `组建团队：招 ${names.length} 人？`
+			: names.length === 1
+				? `招 ${labeled[0]}？`
+				: `招 ${names.length} 人？`;
+	const reason = current === 0 ? "初始团队需要你点头" : verdict.reason;
 	const ok = await confirm(
 		title,
-		`${labeled.join("、")}\nTeam growth needs approval: ${verdict.reason}. Auto-deny in ${seconds}s.`,
+		`${labeled.join("、")}\n${reason}（队伍 ${current} → ${current + names.length} 人）。${seconds} 秒不选则拒绝。`,
 		config.approvalTimeoutMs,
 	);
 
