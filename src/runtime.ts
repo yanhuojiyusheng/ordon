@@ -558,6 +558,7 @@ export class StewardRuntime {
 			selfEdit: this.recentSelfEdit(),
 			finished: this.finished,
 			stalls: this.stallNotes,
+			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
 		});
 		if (state) {
 			// 提醒只给一次：真的被注入出去了才清空。

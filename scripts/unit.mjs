@@ -199,7 +199,8 @@ check("注入：空团队时催先出编制计划，而不是自己动手", () =
 	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false });
 	assert(built, "空团队 + 有任务时必须注入");
 	const block = built.state;
-	assert(block.startsWith("[STEWARD ACTIVE task=修 README team=0 running=0 planned=no]"), block.slice(0, 80));
+	assert(block.startsWith("[STEWARD ACTIVE team=0 running=0 planned=no]"), block.slice(0, 80));
+	assert(!block.includes("task=修 README"), "头行不该再抄一遍任务（下面 <objective> 已经有了）");
 	assert(block.includes("<objective>"), "应有 objective 段");
 	assert(block.includes("先出编制计划"), "空团队应催编制计划");
 	assert(block.includes("不要自己动手改文件"), "应明确禁止自己动手");
@@ -229,8 +230,9 @@ check("注入：有人有任务时列出成员与运行数", () => {
 			w1: { name: "w1", codename: "阿岩", role: "worker", department: "docs", hiredAt: "", sessionFile: "" },
 		},
 	};
-	const statuses = [{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "edit README.md" }];
-	const built = buildStewardState({ task: "修错字", team, statuses, board: "# 目标\n别碰代码", planned: true });
+	const statuses = [{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "edit README.md", taskId: "t-1" }];
+	const tasks = new Map([["t-1", "把 README 里的错字改掉"]]);
+	const built = buildStewardState({ task: "修错字", team, statuses, board: "# 目标\n别碰代码", planned: true, tasks });
 	const block = built.state;
 	assert(block.includes("team=1"), "team=1");
 	assert(block.includes("running=1"), "running=1");
@@ -238,6 +240,7 @@ check("注入：有人有任务时列出成员与运行数", () => {
 	assert(block.includes("正在 edit README.md"), "带当前工具");
 	assert(block.includes("<board>"), "带黑板");
 	assert(block.includes("[TEAM]") && block.includes("[BOARD]"), "分段标记");
+	assert(block.includes("t-1(把 README 里的错字改掉)"), `TEAM 行应标出手上的活: ${block}`);
 });
 
 check("注入：boss 亲自动手会被点名", () => {
@@ -248,7 +251,17 @@ check("注入：boss 亲自动手会被点名", () => {
 		planned: true,
 		selfEdit: { tool: "edit", path: "README.md" },
 	});
-	assert(built && built.state.includes("亲自动手用了 edit (README.md)"), String(built && built.state));
+	// 亲自动手只进报告和面板，不进注入块：重复念叨会被模型学会忽略。
+	assert(built === undefined || !built.state.includes("亲自动手"), String(built && built.state));
+});
+
+check("注入：黑板超长时截断并指路 board.md", () => {
+	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+	const long = "约束".repeat(1000);
+	const built = buildStewardState({ task: "审查", team, statuses: [], board: long, planned: true });
+	assert(built.state.includes("已截断"), "应提示已截断");
+	assert(built.state.includes(".pi/steward/board.md"), "应指出完整内容在哪");
+	assert(built.state.length < 1400, `块不该被黑板撑爆: ${built.state.length}`);
 });
 
 check("注入：载荷转义防提前闭合标签", () => {

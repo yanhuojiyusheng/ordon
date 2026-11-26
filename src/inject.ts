@@ -21,10 +21,17 @@ import type { Member, MemberStatus, Team } from "./types.js";
 /** 块里显示的团队快照。 */
 export interface InjectInput {
 	task?: string;
+	/** 在飞的活：taskId → 派给它的原文，用来在 TEAM 行里标「手上是哪条活」。 */
+	tasks?: Map<string, string>;
 	team: Team;
 	statuses: MemberStatus[];
 	board?: string;
-	/** boss 上一轮是否亲自动手改过文件。 */
+	/**
+	 * boss 上一轮是否亲自动手改过文件。
+	 *
+	 * 只用于报告计数，**不进注入块**：这类提醒挂一次就永远在，模型很快就会学会忽略它，
+	 * 反而白占 NOW 段。
+	 */
 	selfEdit?: { tool: string; path?: string };
 	/** 是否已经出过编制计划（首轮为 false）。 */
 	planned?: boolean;
@@ -46,13 +53,31 @@ export function escapePromptPayload(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-/** 成员一行：谁、干什么、现在什么状态。 */
-function memberLine(status: MemberStatus, member: Member | undefined): string {
+/** 黑板注入上限：超出就截断并让 boss 自己去读文件。 */
+export const BOARD_MAX_CHARS = 800;
+/** 每条活在 TEAM 行里只留一句话，够 boss 对上号就行。 */
+const TASK_LINE_MAX = 48;
+
+/** 一行文本压成一行并限长。 */
+function oneLine(text: string, limit = TASK_LINE_MAX): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+}
+
+/**
+ * 成员一行：谁、干什么、现在什么状态、手上是哪条活。
+ *
+ * 带上 taskId 是为了让 boss 把 `[reply from 阿岩] (task …)` 对上「这是哪条活的答复」，
+ * 不用回翻对话或翻报告文件。
+ */
+function memberLine(status: MemberStatus, member: Member | undefined, tasks: Map<string, string>): string {
 	const who = member ? `${member.codename}(${member.name})` : status.name;
 	const where = member ? `${member.role}/${member.department}` : "?";
 	const doing = status.currentTool ? ` · 正在 ${status.currentTool}` : "";
 	const note = status.note ? ` · ${status.note}` : "";
-	return `- ${who} · ${where} · ${status.state}${doing}${note}`;
+	const text = status.taskId ? tasks.get(status.taskId) : undefined;
+	const job = status.taskId ? ` · ${status.taskId}${text ? `(${oneLine(text)})` : ""}` : "";
+	return `- ${who} · ${where} · ${status.state}${doing}${job}${note}`;
 }
 
 /** 有活的成员（running 或 stuck）优先排前面，其余按名字。 */
@@ -66,10 +91,10 @@ function orderStatuses(statuses: MemberStatus[]): MemberStatus[] {
  *
  * 形状：
  * ```
- * [STEWARD ACTIVE task=… team=N running=M planned=yes/no]
+ * [STEWARD ACTIVE team=N running=M planned=yes/no]
  * <objective>…</objective>
  * [TEAM]
- * - 阿岩(yan) · reviewer/docs · running · 正在 bash
+ * - 阿岩(yan) · reviewer/docs · running · 正在 bash · t-2026…(核对 README 的错字)
  * [BOARD]
  * <board>…</board>
  * [NOW]
@@ -104,17 +129,13 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		next.push("现在没有人干活：要么 talk 派活，要么收尾并调 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
-	if (input.selfEdit) {
-		const where = input.selfEdit.path ? ` (${input.selfEdit.path})` : "";
-		next.push(`你刚刚亲自动手用了 ${input.selfEdit.tool}${where}：这类活应该派给成员，报告里会记一笔。`);
-	}
-
 	// 没有任何要说的事：不注入，省下这一份的体积与缓存破坏。
 	if (next.length === 0 && members.length === 0 && !input.task) return undefined;
 
 	const lines: string[] = [];
+	// 任务只写在 <objective> 里：头行再抄一遍纯属重复（长任务名还会把头行撑爆）。
 	const flags = [`team=${members.length}`, `running=${running}`, `planned=${input.planned ? "yes" : "no"}`];
-	lines.push(`[STEWARD ACTIVE${input.task ? ` task=${escapePromptPayload(input.task)}` : ""} ${flags.join(" ")}]`);
+	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
 
 	if (input.task) lines.push(`<objective>\n${escapePromptPayload(input.task)}\n</objective>`);
 
@@ -122,22 +143,28 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		const byStatus = new Map(statuses.map((s) => [s.name, s]));
 		const rows = orderStatuses(
 			members.map((m) => byStatus.get(m.name) ?? ({ name: m.name, state: "idle", lastEventAt: 0 } satisfies MemberStatus)),
-		).map((s) => memberLine(s, team.members[s.name]));
+		).map((s) => memberLine(s, team.members[s.name], input.tasks ?? new Map()));
 		lines.push(`[TEAM]\n${rows.join("\n")}`);
 	}
 
 	const board = (input.board ?? "").trim();
-	if (board) lines.push(`[BOARD]\n<board>\n${escapePromptPayload(board)}\n</board>`);
+	if (board) {
+		// 黑板是用户手写的自由文本，可能很长：截断并把「完整版在哪个文件」写清楚，
+		// boss 需要细节时自己 read，而不是每次重锚都带一份全文。
+		const cut = board.length > BOARD_MAX_CHARS;
+		const shown = cut ? `${board.slice(0, BOARD_MAX_CHARS)}…` : board;
+		const hint = cut ? `\n（已截断，完整内容在 .pi/steward/board.md）` : "";
+		lines.push(`[BOARD]\n<board>\n${escapePromptPayload(shown)}${hint}\n</board>`);
+	}
 
 	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
 
 	// scope 里带上「会影响块内容的每一个因素」：变了就重锚。
 	const scope = [
 		input.planned ? "plan" : "noplan",
-		input.selfEdit ? `self:${input.selfEdit.tool}` : "",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		members.map((m) => `${m.name}:${m.role}`).join(","),
-		statuses.map((s) => `${s.name}:${s.state}:${s.currentTool ?? ""}`).join(","),
+		statuses.map((s) => `${s.name}:${s.state}:${s.currentTool ?? ""}:${s.taskId ?? ""}`).join(","),
 		board.length,
 	].join("|");
 
