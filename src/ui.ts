@@ -5,6 +5,7 @@ import type { StewardRuntime } from "./runtime.js";
 import { bar, StewardFrame } from "./frame.js";
 import { planTitle } from "./plan.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
+import { clipDisplay, displayWidth } from "./status.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
@@ -323,7 +324,9 @@ export class StewardEditor extends CustomEditor {
 		// 用主题色给提示上色（拿不到就退化成纯文本，绝不因为配色失败就少画一行）。
 		try {
 			const theme = this.tuiTheme?.();
-			if (theme) return [theme.fg("dim", ` ${hint}`), ...lines];
+			// M9：提示行也要按显示宽度裁（窄终端下这句话比屏幕宽好几倍）。
+			const clipped = clipDisplay(` ${hint}`, width);
+			if (theme) return [theme.fg("dim", clipped), ...lines];
 		} catch {
 			// 落到下面的纯文本分支。
 		}
@@ -370,20 +373,14 @@ export class StewardPanel implements Component {
 		if (focused) {
 			const { icon, color } = stateStyle(focused.state);
 			const tool = focused.currentTool ? ` · ${focused.currentTool}` : "";
-			out.push(
-				paint(
-					color,
-					truncateToWidth(
-						`┃${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department} · ${focused.state}${tool}`,
-						width,
-						"",
-					),
-				),
-			);
+			// M9：宽度一律按显示宽度算（中文两列），并且裁掉就真的裁掉 —— 超宽的
+			// 行在窄终端上会被终端自己折行，面板高度就跟着变，整屏开始闪。
+			out.push(paint(color, clipDisplay(`┃${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department} · ${focused.state}${tool}`, width)));
 			// 正文固定 `FOCUS_WINDOW_ROWS` 行：行数一变 alt-screen 就要整屏重排，屏幕会闪。
 			// 标记放第 2 列（`┃▸ ` = 正在写的这一句，`┃  ` = 已经说完的），两种前缀等宽，
 			// 所以新内容从底部顶上来时，上面的行只是往上挪，不是重排。
-			const room = Math.max(16, width - 4);
+			// 正文可用的显示宽度：整行宽度 - `┃▸ ` 前缀（3 列）。
+			const room = Math.max(8, width - 3);
 			const win = focusWindow(
 				focused.recent ?? [],
 				focused.lastText,
@@ -402,13 +399,13 @@ export class StewardPanel implements Component {
 				if (index === 0 && win.hidden > 0) text = line ? `↑ ${win.hidden} 行 · ${line}` : `↑ ${win.hidden} 行`;
 				const prefix = isLive && text ? "┃▸ " : "┃  ";
 				const body = isLive ? text : paint("dim", text);
-				out.push(paint("dim", prefix) + truncateToWidth(body, room, "…"));
+				out.push(paint("dim", prefix) + clipDisplay(body, room));
 			});
-			out.push(paint("dim", truncateToWidth(`┃ ${"─".repeat(Math.max(0, width - 3))}`, width, "")));
+			out.push(paint("dim", clipDisplay(`┃ ${"─".repeat(Math.max(0, width - 3))}`, width)));
 			const others = rows.filter((row) => row.name !== focus);
 			if (others.length > 0) {
 				const brief = others.map((row) => `${stateStyle(row.state).icon} ${row.codename}(${row.name}) ${row.state}`).join("   ");
-				out.push(paint("muted", truncateToWidth(`┃ ${brief}`, width, "")));
+				out.push(paint("muted", clipDisplay(`┃ ${brief}`, width)));
 			}
 			return out;
 		}
@@ -418,17 +415,23 @@ export class StewardPanel implements Component {
 		const visible = rows.slice(0, MAX_PANEL_ROWS);
 		for (const row of visible) {
 			const { icon, color } = stateStyle(row.state);
-			const head = `┃${icon} ${headOf(row, icon)}`;
+			const raw = `┃${icon} ${headOf(row, icon)}`;
+			// 窄终端（单测按 40 列）时，左边的信息本身就可能超宽：先裁它，
+			// 剩下的才给右边虚影。以前只有虚影被裁，行总宽会超出去（M9）。
+			const head = clipDisplay(raw, Math.max(1, width - 1));
+			const ghostRoomLeft = Math.max(0, width - 1 - displayWidth(head));
 			const ghost =
-				row.lastText && row.ghostFresh !== false ? truncateToWidth(cleanGhost(row.lastText), ghostRoom(row, width, head), "…") : "";
-			const used = visibleWidth(head) + visibleWidth(ghost);
-			out.push(paint(color, head + " ".repeat(Math.max(1, width - 1 - used))) + paint("dim", ghost));
+				row.lastText && row.ghostFresh !== false
+					? clipDisplay(cleanGhost(row.lastText), Math.min(ghostRoomLeft, ghostRoom(row, width, head)))
+					: "";
+			const used = displayWidth(head) + displayWidth(ghost);
+			out.push(paint(color, head + " ".repeat(Math.max(0, width - 1 - used))) + paint("dim", ghost));
 		}
 		if (rows.length > visible.length) {
-			out.push(paint("dim", truncateToWidth(`┃… 另有 ${rows.length - visible.length} 名成员`, width, "")));
+			out.push(paint("dim", clipDisplay(`┃… 另有 ${rows.length - visible.length} 名成员`, width)));
 		}
 		if (rows.length === 0) {
-			out.push(paint("muted", truncateToWidth("┃ 还没有成员 · 让 boss 先出编制计划再招人", width, "")));
+			out.push(paint("muted", clipDisplay("┃ 还没有成员 · 让 boss 先出编制计划再招人", width)));
 		}
 		return out;
 	}

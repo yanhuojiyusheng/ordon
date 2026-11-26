@@ -85,8 +85,15 @@ export interface MemberStatus {
 	lastEventAt: number;
 	/** Epoch ms when the current run started. */
 	runStartedAt?: number;
-	/** Human-readable current activity, e.g. `bash: pnpm test`. */
+	/**
+	 * 内存里的「人话」当前动作，例如 `bash pnpm test`（**不落盘、不进注入块**）。
+	 *
+	 * 报告 M13：工具参数里可能有密钥（`export TOKEN=…`），写进 status json
+	 * 或塞进给模型的注入块都是泄漏面，所以持久化只留 `currentToolName`。
+	 */
 	currentTool?: string;
+	/** 落盘/注入用的工具名（`bash`、`edit` …），不含参数。 */
+	currentToolName?: string;
 	/** 正在输出的这一句（面板右侧虚影），只留尾部一句。 */
 	lastText?: string;
 	/** Epoch ms of the last `text_delta` (面板据此判断虚影是否过期). */

@@ -66,10 +66,85 @@ export function describeTool(tool: string, args: unknown): string {
 }
 
 /** 工具详情最多多少个字（面板一行放不下太多）。 */
-const TOOL_DETAIL_MAX = 60;
+export const TOOL_DETAIL_MAX = 60;
+
+/**
+ * 落盘/注入用的工具名（报告 M13）。
+ *
+ * 为什么要把「显示用的人话」和「落盘的字段」分开：
+ * 报告里点出 `bash` 的参数会原样写进 `.pi/steward/status/*.json`，
+ * 也会被注入块带给模型 —— 一条 `bash: export TOKEN=...` 就顺手把密钥
+ * 写进了明文文件，还多进了一次模型上下文。所以：
+ *   - 落盘/注入：只留工具名（`bash`、`edit` …）；
+ *   - 内存显示：`describeTool()` 压过的短串（≤ TOOL_DETAIL_MAX），进程退出即消失。
+ */
+export function toolNameOnly(tool: string | undefined): string | undefined {
+	return tool ? tool.replace(/[^A-Za-z0-9_.-].*$/s, "").slice(0, 32) || undefined : undefined;
+}
 
 function collapseWhitespace(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
+}
+
+/** 渲染时裁到可见宽度（M9 共用这一条：面板/编辑器提示行都走它）。 */
+export function clipDisplay(text: string, width: number): string {
+	const limit = Math.max(1, Math.floor(width));
+	if (displayWidth(text) <= limit) return text;
+	let out = "";
+	let used = 0;
+	for (const ch of text) {
+		const w = charDisplayWidth(ch);
+		if (used + w > limit - 1) break;
+		out += ch;
+		used += w;
+	}
+	return `${out}…`;
+}
+
+/** 单个字符的显示宽度（中文/emoji 占 2 列）。 */
+export function charDisplayWidth(ch: string): number {
+	const code = ch.codePointAt(0) ?? 0;
+	if (code === 0x200b || (code >= 0x0300 && code <= 0x036f)) return 0;
+	if (
+		(code >= 0x1100 && code <= 0x115f) ||
+		(code >= 0x2e80 && code <= 0xa4cf) ||
+		(code >= 0xac00 && code <= 0xd7a3) ||
+		(code >= 0xf900 && code <= 0xfaff) ||
+		(code >= 0xfe10 && code <= 0xfe19) ||
+		(code >= 0xfe30 && code <= 0xfe6f) ||
+		(code >= 0xff00 && code <= 0xff60) ||
+		(code >= 0xffe0 && code <= 0xffe6) ||
+		(code >= 0x1f300 && code <= 0x1f64f) ||
+		(code >= 0x1f900 && code <= 0x1f9ff)
+	) {
+		return 2;
+	}
+	return 1;
+}
+
+/** 一段文本的显示宽度（不算换行）。 */
+export function displayWidth(text: string): number {
+	let total = 0;
+	for (const ch of text) total += charDisplayWidth(ch);
+	return total;
+}
+
+/**
+ * 落盘前的脱敏（报告 M13）。
+ *
+ * 留在磁盘上的只有「谁、什么状态、跑的是哪个工具、taskId、时间」：
+ *   - `currentTool`（含参数的完整命令）→ 只留 `currentToolName`；
+ *   - `lastText` / `recent`（模型原文）→ 全部丢掉。
+ *
+ * 为什么这不是「少存一点」而是必须：status json 是明文，`bash: export TOKEN=…`
+ * 会把密钥写进文件；模型原文也可能带用户内容。内存里那份不动，面板照样看得到。
+ */
+export function redactStatus(status: MemberStatus): MemberStatus {
+	const { currentTool: _tool, lastText: _text, recent: _recent, ...rest } = status;
+	return {
+		...rest,
+		...(status.currentToolName ? { currentToolName: status.currentToolName } : {}),
+	};
 }
 
 export class StatusTracker {
@@ -137,7 +212,7 @@ export class StatusTracker {
 				existing.lastEventAt = Date.now();
 				delete existing.runStartedAt;
 				delete existing.currentTool;
-				setStatus(this.paths, existing);
+				setStatus(this.paths, redactStatus(existing));
 			}
 			this.states.set(name, existing);
 		}
@@ -145,7 +220,7 @@ export class StatusTracker {
 
 	private flush(status: MemberStatus, persist = true): void {
 		this.states.set(status.name, status);
-		if (persist) setStatus(this.paths, status);
+		if (persist) setStatus(this.paths, redactStatus(status));
 		this.revision += 1;
 		this.onChange();
 	}
@@ -192,7 +267,11 @@ export class StatusTracker {
 					if (recent.at(-1) !== done) status.recent = [...recent, done].slice(-FOCUS_LOG_MAX);
 				}
 				status.streaming = false;
-				status.currentTool = describeTool(String(event.tool ?? "?"), event.args);
+				// 内存里存人话（面板/聚焦窗口要看「在跑什么」）；
+				// 落盘与注入只留工具名（见 toolNameOnly 的注释：参数可能是密钥）。
+				const tool = String(event.tool ?? "?");
+				status.currentTool = describeTool(tool, event.args);
+				status.currentToolName = toolNameOnly(tool);
 				// 工具开始后**不清空**虚影：清空会让整段时间面板一片空白，用户以为没在干活。
 				// 也不刷新 lastTextAt——话是刚才说的，超过 GHOST_TTL_MS 自然淡掉。
 				status.lastEventAt = now;
@@ -204,7 +283,10 @@ export class StatusTracker {
 			case "tool_end": {
 				const running = Math.max(0, (this.activeTools.get(name) ?? 1) - 1);
 				this.activeTools.set(name, running);
-				if (running === 0) delete status.currentTool;
+				if (running === 0) {
+					delete status.currentTool;
+					delete status.currentToolName;
+				}
 				status.lastEventAt = now;
 				// 一次工具结束就是一次真实的状态变化：注入块该重锚，好让 boss 立刻看到结果。
 				this.revision += 1;
@@ -244,6 +326,7 @@ export class StatusTracker {
 					status.lastEventAt = now;
 					delete status.runStartedAt;
 					delete status.currentTool;
+					delete status.currentToolName;
 					this.activeTools.set(name, 0);
 				}
 				break;
@@ -255,7 +338,8 @@ export class StatusTracker {
 		this.states.set(name, status);
 		// 吐字时**不落盘**：一个 token 一次 writeFileSync 会卡住整个前台。
 		// 句子说完或工具起落时才写；内存里那份始终是最新的（面板读内存）。
-		if (event.kind !== "text_delta") setStatus(this.paths, status);
+		// 落盘走 redactStatus：只留工具名、去掉模型原文（报告 M13）。
+		if (event.kind !== "text_delta") setStatus(this.paths, redactStatus(status));
 		this.onChange();
 	}
 
@@ -267,6 +351,7 @@ export class StatusTracker {
 		status.lastEventAt = Date.now();
 		delete status.runStartedAt;
 		delete status.currentTool;
+		delete status.currentToolName;
 		if (note) status.note = note;
 		this.activeTools.set(name, 0);
 		this.flush(status);
@@ -308,7 +393,7 @@ export class StatusTracker {
 			status.state = "stuck";
 			status.note = `no tokens or tools for ${silentSeconds}s`;
 			this.stuckWarned.add(status.name);
-			setStatus(this.paths, status);
+			setStatus(this.paths, redactStatus(status));
 			this.states.set(status.name, status);
 			this.revision += 1;
 			freshlyStuck.push(status);

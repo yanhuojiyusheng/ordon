@@ -121,6 +121,16 @@ boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
 - 扁平和层级并存：部门只是标签，不招 manager 时成员直接对 boss。
 
+## 落盘脱敏：status 里只有工具名（M13）
+
+`.pi/steward/status/<name>.json` 是明文文件，所以落盘前会剥掉两类东西：
+
+- `currentTool`（人话版，含参数，例如 `bash export TOKEN=… && curl …`）→ 只留 `currentToolName`（`bash`）；
+- `lastText` / `recent`（模型原文）→ 全部丢掉。
+
+内存里那份不剥，面板与 `/steward` 状态里照样看得到人话；只有**磁盘**和**每轮注入块**里没有参数。
+理由：`bash export TOKEN=…` 等于把密钥写进仓库；注入块每轮都进模型上下文，参数里的用户内容会一路跟着走。
+
 ## 命名
 
 每个成员两个名字：

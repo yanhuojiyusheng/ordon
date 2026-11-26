@@ -118,6 +118,28 @@ check("M4/M10：README 写明「取消是终态」与「/steward plan 看全文�
 	assert(readme.includes("plan.draft.md"), "README 要提到未确认草案落盘位置");
 });
 
+// M13/M9：脱敏与窄终端这两条语义也要在文档里落地。
+check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
+	for (const word of ["currentToolName", "落盘脱敏", "status/<name>.json"]) {
+		assert(readme.includes(word), `README 要提到 ${word}`);
+	}
+	assert(readme.includes("密钥"), "要写明为什么（密钥/用户内容会进明文文件）");
+	const status = read("src/status.ts");
+	assert(status.includes("export function redactStatus"), "status.ts 应当有 redactStatus");
+	assert(status.includes("export function clipDisplay"), "status.ts 应当有 clipDisplay（M9 与面板共用）");
+});
+
+// M13/M9：脱敏与窄终端这两条语义也要在文档里落地。
+check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
+	for (const word of ["currentToolName", "落盘脱敏", "status/<name>.json"]) {
+		assert(readme.includes(word), `README 要提到 ${word}`);
+	}
+	assert(readme.includes("密钥"), "要写明为什么（密钥/用户内容会进明文文件）");
+	const status = read("src/status.ts");
+	assert(status.includes("export function redactStatus") || status.includes("function redactStatus"), "status.ts 应当有 redactStatus");
+	assert(status.includes("export function clipDisplay") || status.includes("function clipDisplay"), "status.ts 应当有 clipDisplay（M9 与面板共用）");
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${failed} 项失败`);

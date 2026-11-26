@@ -87,7 +87,8 @@ function oneLine(text: string, limit = TASK_LINE_MAX): string {
 function memberLine(status: MemberStatus, member: Member | undefined, tasks: Map<string, string>): string {
 	const who = member ? `${member.codename}(${member.name})` : status.name;
 	const where = member ? `${member.role}/${member.department}` : "?";
-	const doing = status.currentTool ? ` · 正在 ${status.currentTool}` : "";
+	// 注入块里只给工具名（报告 M13）：参数可能是密钥/用户内容，而这段每轮都进模型。
+	const doing = status.currentToolName ? ` · 正在 ${status.currentToolName}` : "";
 	const note = status.note ? ` · ${status.note}` : "";
 	const text = status.taskId ? tasks.get(status.taskId) : undefined;
 	const job = status.taskId ? ` · ${status.taskId}${text ? `(${oneLine(text)})` : ""}` : "";
@@ -180,7 +181,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		input.planned ? "plan" : "noplan",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		members.map((m) => `${m.name}:${m.role}`).join(","),
-		statuses.map((s) => `${s.name}:${s.state}:${s.currentTool ?? ""}:${s.taskId ?? ""}`).join(","),
+		statuses.map((s) => `${s.name}:${s.state}:${s.currentToolName ?? ""}:${s.taskId ?? ""}`).join(","),
 		board.length,
 		plan.length,
 	].join("|");

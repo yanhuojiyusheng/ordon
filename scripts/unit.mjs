@@ -42,12 +42,14 @@ const focusLogModule = await load("focus-log.js");
 const runtimeModule = await load("runtime.js");
 const { withBoard, StewardRuntime } = runtimeModule;
 const { lastNonEmptyLine } = runtimeModule;
-const { buildStewardState, escapePromptPayload } = await load("inject.js");
+const injectModule = await load("inject.js");
+const { buildStewardState, escapePromptPayload } = injectModule;
 const { LiveContext } = await load("retention.js");
 const { bar } = await load("frame.js");
 const planModule = await load("plan.js");
 const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = planModule;
-const { cleanGhost, panelRow } = await load("ui.ts".replace("ts", "js"));
+const uiModule = await load("ui.js");
+const { cleanGhost, panelRow, StewardPanel } = uiModule;
 const { visibleWidth } = await import("@earendil-works/pi-tui");
 const { authorize, hireDepartment, locate, applyHire } = await load("authz.js");
 const { upOf: upOfLike } = runtimeModule;
@@ -249,14 +251,18 @@ await check("注入：有人有任务时列出成员与运行数", () => {
 			w1: { name: "w1", codename: "阿岩", role: "worker", department: "docs", hiredAt: "", sessionFile: "" },
 		},
 	};
-	const statuses = [{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "edit README.md", taskId: "t-1" }];
+	// M13：注入块只认 currentToolName（工具名），参数不进模型上下文。
+	const statuses = [
+		{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "edit README.md", currentToolName: "edit", taskId: "t-1" },
+	];
 	const tasks = new Map([["t-1", "把 README 里的错字改掉"]]);
 	const built = buildStewardState({ task: "修错字", team, statuses, board: "# 目标\n别碰代码", planned: true, tasks });
 	const block = built.state;
 	assert(block.includes("team=1"), "team=1");
 	assert(block.includes("running=1"), "running=1");
 	assert(block.includes("阿岩(w1)"), "用代号+名字显示");
-	assert(block.includes("正在 edit README.md"), "带当前工具");
+	assert(block.includes("正在 edit"), "带当前工具（只带工具名）");
+	assert(!block.includes("README.md"), "工具参数不该进注入块（M13）");
 	assert(block.includes("<board>"), "带黑板");
 	assert(block.includes("[TEAM]") && block.includes("[BOARD]"), "分段标记");
 	assert(block.includes("t-1(把 README 里的错字改掉)"), `TEAM 行应标出手上的活: ${block}`);
@@ -1198,6 +1204,101 @@ await check("M11：笔记真的随下一次任务带进去（不是只落盘）"
 	assert(withNote.includes("别动前两行") && withNote.endsWith("把错字修掉"), `笔记与任务拼错了：${withNote}`);
 	assert(withNotes(undefined, "把错字修掉") === "把错字修掉", "没有笔记时不该加空标签");
 	assert(withNotes("   ", "把错字修掉") === "把错字修掉", "空白笔记也不该加标签");
+});
+
+// ---------------------------------------------------------------- M13：参数不落盘 / 不进注入块
+await check("M13：status json 里不留命令原文，只留工具名", () => {
+	const { StatusTracker } = statusModule;
+	const { paths } = freshProject("m13");
+	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.observe("w1", {
+		kind: "tool_start",
+		tool: "bash",
+		args: { command: "export API_TOKEN=sk-secret-123 && curl -H 'x: y' https://example.com" },
+	});
+	const stored = JSON.parse(readFileSync(join(paths.status, "w1.json"), "utf8"));
+	const text = JSON.stringify(stored);
+	assert(!text.includes("sk-secret-123"), `落盘的 status 里不该出现密钥明文：${text}`);
+	assert(!text.includes("curl"), `落盘的 status 里不该出现命令原文：${text}`);
+	assert(stored.currentToolName === "bash", `应当只留工具名，实际 ${stored.currentToolName}`);
+	assert(stored.currentTool === undefined, "内存态才有的 currentTool 不该被写盘");
+	// 内存里仍然是人话（面板要显示），只是不落盘。
+	assert((tracker.get("w1")?.currentTool ?? "").includes("curl"), "内存里应当保留可读命令（面板显示用）");
+});
+
+await check("M13：注入块里只有工具名，没有参数", () => {
+	const { buildStewardState } = injectModule;
+	const team = fixtureTeam();
+	// fixtureTeam 里没有 w1，先补一个，否则这一行根本不会被渲染（断言就成了空转）。
+	team.members["w1"] = {
+		name: "w1",
+		codename: "阿岩",
+		role: "worker",
+		department: "docs",
+		hiredAt: "",
+		sessionFile: "",
+		generation: 1,
+	};
+	const built = buildStewardState({
+		task: "修 README",
+		team,
+		statuses: [
+			{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "bash: export TOKEN=sk-secret-123", currentToolName: "bash" },
+		],
+		planned: true,
+	});
+	assert(!built.state.includes("sk-secret-123"), `注入块泄漏了命令参数：${built.state}`);
+	assert(!built.state.includes("export TOKEN"), "注入块不该带命令原文");
+	assert(built.state.includes("bash"), "工具名本身要留着（否则看不出谁在干什么）");
+});
+
+// ---------------------------------------------------------------- M9：窄终端不超宽
+await check("M9：40 列下面板每一行都不超宽", () => {
+	const { StewardPanel } = uiModule;
+	const { displayWidth } = statusModule;
+	const rows = [
+		{
+			codename: "阿岩",
+			name: "project-survey-with-a-very-long-name",
+			role: "worker",
+			department: "一个很长很长的部门名字用来把行撑爆",
+			state: "running",
+			currentTool: "bash: pnpm test --filter=something --reporter=verbose",
+			lastText: "我正在把 README 里那段关于安装步骤的描述彻底重写一遍，顺便核对所有命令行示例",
+			ghostFresh: true,
+		},
+		{ codename: "小满", name: "man", role: "worker", department: "docs", state: "idle" },
+	];
+	const theme = { fg: (_c, t) => t };
+	// 两条渲染路径都要测：聚焦某人（实时窗口）和没聚焦（成员行 + 右侧虚影）。
+	for (const focus of ["project-survey-with-a-very-long-name", undefined]) {
+		const runtime = { lines: () => rows, focus };
+		const panel = new StewardPanel(runtime, theme);
+		for (const width of [40, 60, 120]) {
+			for (const line of panel.render(width)) {
+				assert(displayWidth(line) <= width, `${width} 列（focus=${focus ?? "无"}）下超宽（${displayWidth(line)}）：${line}`);
+			}
+		}
+	}
+});
+
+await check("M9：编辑器提示行也按宽度裁（窄终端下不再撑出屏幕）", () => {
+	const { displayWidth, clipDisplay } = statusModule;
+	const hint = " ▸ 正在和 阿岩(project-survey-with-a-very-long-name) 说话 · /steward switch boss 回到 boss";
+	for (const width of [40, 60]) {
+		const clipped = clipDisplay(hint, width);
+		assert(displayWidth(clipped) <= width, `${width} 列下提示行超宽：${displayWidth(clipped)}`);
+		assert(clipped.endsWith("…"), "裁了就要有省略号，别让人以为话说完了");
+	}
+	// 中文也是两列：20 个汉字在 40 列里正好放满，21 个就得裁。
+	const cn = "字".repeat(21);
+	assert(displayWidth(clipDisplay(cn, 40)) <= 40, "中文按两列算");
+	// 光有工具函数不算修好：要断言生产代码真的走了它（编辑器那行渲染要构造
+	// 整个 TUI 上下文才能跑，这里按本仓库既有做法断言源码调用点）。
+	const source = readFileSync(join(root, "src/ui.ts"), "utf8");
+	assert(source.includes("const clipped = clipDisplay(` ${hint}`, width);"), "编辑器提示行没有走 clipDisplay");
+	assert(source.includes("const head = clipDisplay(raw, Math.max(1, width - 1));"), "成员行的左半边没有按显示宽度裁");
+	assert(!/truncateToWidth\(body, room/.test(source), "窗口正文仍在用 truncateToWidth（不走显示宽度算法）");
 });
 
 // ---------------------------------------------------------------- M1：并发招聘不越限
