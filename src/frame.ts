@@ -11,6 +11,7 @@
  * 分工：上沿 + 两侧竖线在这里；下沿 `┗━ … ┛` 和成员行在 footer 里（footer 永远在屏幕最底）。
  * 竖线只画 rows-2 行（从第 2 行起），避免盖住 footer 的下沿。
  */
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 
 /** 一条竖线：渲染成 N 行同样的字符。 */
@@ -27,15 +28,33 @@ function rail(rows: number, line: string): Component {
 export function bar(width: number, left: string, right: string, corner: "top" | "bottom"): string {
 	const inner = width - 2;
 	if (inner <= 0) return "";
-	const l = left.length;
-	const r = right.length;
-	if (l + r + 2 > inner) {
-		const cut = Math.max(0, inner - r - 1);
-		const body = `${left.slice(0, cut)}${"━".repeat(Math.max(0, inner - cut - r))}${right}`;
-		return `${corner === "top" ? "┏" : "┗"}${body}${corner === "top" ? "┓" : "┛"}`;
-	}
-	const gap = inner - l - r;
-	return `${corner === "top" ? "┏" : "┗"}${left}${"━".repeat(gap)}${right}${corner === "top" ? "┓" : "┛"}`;
+	const [l, r] = fitEnds(left, right, inner);
+	const fill = Math.max(0, inner - widthOf(l) - widthOf(r));
+	return `${corner === "top" ? "┏" : "┗"}${l}${"━".repeat(fill)}${r}${corner === "top" ? "┓" : "┛"}`;
+}
+
+/**
+ * 让左右两段在 `inner` 个格子里都放得下：先各留一半，剩下的给本来就短的那边。
+ *
+ * 汉字按 2 格算——`" esc 退出 "` 是 8 个字符但 10 格宽，按 `length` 算会把右边挤出屏幕
+ * （实测底框最后一个 `┛` 被截掉，只显示到 `esc`）。
+ */
+function fitEnds(left: string, right: string, inner: number): [string, string] {
+	if (widthOf(left) + widthOf(right) <= inner) return [left, right];
+	const half = Math.floor((inner - 2) / 2);
+	const l = clip(left, Math.max(0, inner - Math.min(widthOf(right), half) - 2));
+	const r = clip(right, Math.max(0, inner - widthOf(l) - 2));
+	return [l, r];
+}
+
+/** 按显示宽度截断（复用 tui 的宽度计算，不切半个宽字符）。 */
+function clip(text: string, limit: number): string {
+	return truncateToWidth(text, Math.max(0, limit), "…");
+}
+
+/** 显示宽度：CJK / 全角按 2 格。 */
+function widthOf(text: string): number {
+	return visibleWidth(text);
 }
 
 /** 上沿/竖线的绘制参数。 */

@@ -36,6 +36,8 @@ const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
 const { withBoard, StewardRuntime } = await load("runtime.js");
 const { buildStewardContext, escapePromptPayload } = await load("inject.js");
+const { bar } = await load("frame.js");
+const { visibleWidth } = await import("@earendil-works/pi-tui");
 
 let failed = 0;
 const check = (name, fn) => {
@@ -272,6 +274,29 @@ check("黑板：ensureDirs 建出空的 board.md，写入可读回", () => {
 	assert(readBoard(paths) === "", "初始应为空");
 	writeBoard(paths, "# 目标\n- 修 README\n");
 	assert(readBoard(paths).includes("修 README"), "写回失败");
+});
+
+console.log();
+if (failed > 0) {
+	console.log(`${failed} 项失败`);
+	process.exit(1);
+}
+
+check("框线：中文按 2 格算，最后一格是 ┓/┛ 不会被截掉", () => {
+	const top = bar(40, " steward · 修错字 ", " esc 退出 ", "top");
+	const bottom = bar(40, " steward · 1 成员 · 0 运行中 ", " esc 退出 ", "bottom");
+	for (const [label, line, close] of [
+		["上沿", top, "┓"],
+		["下沿", bottom, "┛"],
+	]) {
+		assert(visibleWidth(line) === 40, `${label} 宽度应是 40，实际 ${visibleWidth(line)}: ${line}`);
+		assert(line.endsWith(close), `${label} 结尾应是 ${close}: ${line}`);
+	}
+	// 太窄的时候左右两段都得截断，不能整行溢出。
+	for (const w of [12, 20, 24]) {
+		const line = bar(w, " steward · 任务名很长很长 ", " esc 退出 ", "bottom");
+		assert(visibleWidth(line) <= w, `宽 ${w} 时溢出: ${visibleWidth(line)} ${line}`);
+	}
 });
 
 console.log();

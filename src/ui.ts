@@ -1,13 +1,11 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import type { StewardRuntime } from "./runtime.js";
 import { bar, StewardFrame } from "./frame.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
-const PANEL_KEY = "steward-panel";
-const HEADER_KEY = "steward-header";
 /** 底部至少留一行的状态行；更多成员时按需增长，最多这么多行。 */
 const MAX_PANEL_ROWS = 12;
 
@@ -28,25 +26,13 @@ function stateStyle(state: string): { icon: string; color: string } {
 	}
 }
 
-/** 把左右两段文字塞进一条带填充字符的横线。 */
-function fitLine(left: string, right: string, width: number, fill = "─"): string {
-	if (width <= 0) return "";
-	const leftWidth = visibleWidth(left);
-	const rightWidth = visibleWidth(right);
-	if (leftWidth + rightWidth + 2 > width) {
-		return truncateToWidth(left, width, "");
-	}
-	const gap = width - leftWidth - rightWidth - 2;
-	return `${left}${fill.repeat(gap)}${right}`;
-}
-
 /**
  * steward 模式的界面层。
  *
  * 前台会话本身就是 boss，因此「进入模式」只改外观与提示注入：
- * 顶部换成一整行 `┏━ steward · <任务> ━ esc 退出 ┓`，底部 footer 变成
- * `成员行…` + `┗━ N 成员 · M 运行中 ━ esc 退出 ┛`，编辑器边框染成 accent 色。
- * chat 区保持 pi 原生渲染。退出时三处一起还原。
+ * 上沿 `┏ steward · <任务> ━ esc 退出 ┓` 与两侧竖线由 `StewardFrame`（overlay）铺满，
+ * 底部 footer 变成 `成员行…` + `┗ N 成员 · M 运行中 ━ esc 退出 ┛`，编辑器边框染成 accent 色。
+ * chat 区内容本身不动（不逐条加竖线）。退出时三处一起还原。
  */
 export class StewardUI {
 	private active = false;
@@ -85,8 +71,6 @@ export class StewardUI {
 		this.frame?.clear();
 		const ctx = this.getCtx();
 		if (!ctx) return;
-		ctx.ui.setWidget(PANEL_KEY, undefined);
-		ctx.ui.setWidget(HEADER_KEY, undefined);
 		ctx.ui.setFooter(undefined);
 		ctx.ui.setEditorComponent(this.previousEditor);
 		this.previousEditor = undefined;
@@ -213,33 +197,6 @@ export class StewardEditor extends CustomEditor {
 	}
 }
 
-/** 上边框：`┏━ steward · <任务> ━━━ esc 退出 ┓`。 */
-export class StewardHeader implements Component {
-	constructor(
-		private readonly runtime: StewardRuntime,
-		private readonly theme: Theme,
-	) {}
-
-	render(width: number): string[] {
-		const paint = (color: string, text: string) => {
-			try {
-				return this.theme.fg(color as never, text);
-			} catch {
-				return text;
-			}
-		};
-		const task = this.runtime.currentTask;
-		const left = task ? ` steward · ${task} ` : " steward · boss ";
-		const right = " esc 退出 ";
-		const inner = width - 2;
-		if (inner <= 0) return [];
-		const body = fitLine(left, right, inner, "━");
-		return [paint("accent", `┏${body}┓`)];
-	}
-
-	invalidate(): void {}
-}
-
 /** 下边框 + 成员面板：成员行在上，最后一行是 `┗━ … ┛`。 */
 export class StewardFooter implements Component {
 	constructor(
@@ -282,39 +239,6 @@ export class StewardFooter implements Component {
 		const left = ` steward · ${rows.length} 成员 · ${running} 运行中 `;
 		const right = " esc 退出 ";
 		if (width > 2) out.push(paint("accent", bar(width, left, right, "bottom")));
-		return out;
-	}
-
-	invalidate(): void {}
-}
-
-/** 兼容旧名字：成员面板现在由 footer 承担。 */
-export class StewardPanel implements Component {
-	constructor(
-		private readonly runtime: StewardRuntime,
-		private readonly theme: Theme,
-	) {}
-
-	render(width: number): string[] {
-		const rows = this.runtime.lines();
-		const paint = (color: string, text: string) => this.theme.fg(color as never, text);
-
-		if (rows.length === 0) {
-			return [truncateToWidth(paint("muted", " 暂无成员 · 让 boss 调用 hire 招人"), width, "")];
-		}
-
-		const visible = rows.slice(0, MAX_PANEL_ROWS);
-		const out = visible.map((row) => {
-			const { icon, color } = stateStyle(row.state);
-			const tool = row.currentTool ? ` · ${row.currentTool}` : "";
-			const name = row.name.padEnd(12);
-			const dept = row.department.padEnd(10);
-			const state = row.state.padEnd(8);
-			return truncateToWidth(paint(color, ` ${icon} ${name}${dept}${state}${tool}`), width, "");
-		});
-		if (rows.length > visible.length) {
-			out.push(truncateToWidth(paint("dim", ` … 另有 ${rows.length - visible.length} 名成员`), width, ""));
-		}
 		return out;
 	}
 
