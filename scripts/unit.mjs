@@ -981,6 +981,134 @@ await check("M2：clear 之前先关闸 + 等在途收尾，删目录后不会�
 	runtime.stop();
 });
 
+/** 去掉注释后再断言：注释里会出现「sendUserMessage」「已派给」这类字样，不该算进实现。 */
+function stripComments(source) {
+	return source
+		.replace(/\/\*[\s\S]*?\*\//g, "")
+		.split("\n")
+		.filter((line) => !line.trim().startsWith("//"))
+		.join("\n");
+}
+
+// ---------------------------------------------------------------- H5：回执不是用户输入
+await check("H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入", async () => {
+	const indexSource = readFileSync(join(root, "src/index.ts"), "utf8");
+	// 断言的是「按来源放行」这一行本身：删掉它，回执就会重新走进 sayFocused。
+	assert(
+		/pi\.on\("input"[\s\S]{0,900}?event\.source !== "interactive"/.test(stripComments(indexSource)),
+		"src/index.ts 的 input 钩子没有按 event.source 过滤（H5 会复发）",
+	);
+	// 而且必须在「看焦点」之前就放行，否则聚焦成员时回执照样被派活。
+	const filterAt = indexSource.indexOf('event.source !== "interactive"');
+	const focusAt = indexSource.indexOf("const focus = runtime?.focus");
+	assert(filterAt > 0 && focusAt > filterAt, "来源过滤要写在读取焦点之前");
+});
+
+await check("H5：没有可接活的成员时，用户的话退回 boss（不扔进死口袋）", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-h5-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const delivered = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: (text) => delivered.push(text),
+		onChange: () => {},
+	});
+	// 没聚焦任何人：用户这句话要转给 boss，而不是静默排队。
+	assert(runtime.canTakeUserInput() === false, "没有聚焦对象时不该接活");
+	await runtime.forwardToBoss("帮我看一下 README");
+	assert(delivered.includes("帮我看一下 README"), `boss 没收到这条：${JSON.stringify(delivered)}`);
+	// 聚焦一个活着的成员之后才允许接活。
+	runtime.focusOn("w1");
+	assert(runtime.canTakeUserInput() === true, "聚焦活成员后应当可以接活");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- M5：回执不触发新一轮
+await check("M5：回执走追加（不触发模型）；答复切片只认 user 轮", async () => {
+	const rackSource = stripComments(readFileSync(join(root, "src/rack.ts"), "utf8"));
+	const sayCase = rackSource.slice(rackSource.indexOf('case "say":'), rackSource.indexOf('case "wait-settled":'));
+	assert(sayCase.length > 0, "找不到 say 命令的实现");
+	assert(!sayCase.includes("sendUserMessage"), "say 还在用 sendUserMessage（会启动新一轮，M5 复发）");
+	assert(sayCase.includes("appendCustomMessageEntry"), "say 应当用 appendCustomMessageEntry 只追加不进循环");
+	// 答复切片必须只认真正的用户消息。
+	assert(
+		/isUserTurn|role === "user"/.test(rackSource),
+		"drainAnswers 没有按 user 轮切片",
+	);
+	assert(
+		!rackSource.includes("source: \"extension\""),
+		"不该靠 source 字段猜（rack 里没有这个概念）",
+	);
+	const { withNotes } = runtimeModule;
+	assert(typeof withNotes === "function", "缺少 withNotes（M11：笔记要随活带上）");
+});
+
+// ---------------------------------------------------------------- M11：结论可回收 + 笔记随活
+await check("M11：被拒的派活只回「已提交」，结论按 requestId 取回且不含「已派给」", async () => {
+	const rackSource = stripComments(readFileSync(join(root, "src/rack.ts"), "utf8"));
+	// 初始回执只确认提交。
+	const talkBlock = rackSource.slice(rackSource.indexOf("const talk = {"), rackSource.indexOf("const hire = {"));
+	assert(talkBlock.includes("已提交给前台"), "talk 的初始回执要写「已提交」而不是「已派给」");
+	assert(!talkBlock.includes("已派给"), "talk 初始回执不能再说「已派给」（M11）");
+	// 每个管理工具都要带 requestId。
+	for (const name of ["talk", "hire", "fire", "note"]) {
+		const at = rackSource.indexOf(`requestId = nextRequestId("${name}")`);
+		assert(at > 0, `${name} 没有生成 requestId`);
+	}
+	// 结论缓存 + take 事件：被拒的请求不许出现「已派给」。
+	const runtimeSource = stripComments(readFileSync(join(root, "src/runtime.ts"), "utf8"));
+	assert(runtimeSource.includes("private requestResults = new Map"), "缺少结论缓存");
+	assert(runtimeSource.includes('kind === "take"'), "缺少 take 事件处理");
+	assert(runtimeSource.includes("withNotes(this.readNotes(target), text)"), "笔记没带进任务（M11）");
+});
+
+await check("M11：被拒的派活结论里不出现「已派给」", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-m11-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+	]);
+	saveTeam(paths, team);
+	const toManager = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: () => {},
+		onChange: () => {},
+	});
+	// 主管想派给它管不到的部门成员（越权）→ 结论必须是拒绝，不能是「已派给」。
+	runtime.pool.say = async (name, text) => {
+		toManager.push({ name, text });
+	};
+	const status = runtime["requestResults"];
+	await runtime.handleDelegate({ kind: "delegate", requestId: "talk-42", from: "阿管", target: "w1", task: "改 README" });
+	const reply = toManager.map((r) => r.text).join("\n");
+	assert(!reply.includes("已派给"), `被拒的派活回了「已派给」：${reply}`);
+	assert(reply.includes("拒绝"), `结论里应当说清拒绝理由：${reply}`);
+	assert(status.get("talk-42") === reply.trim(), "被拒的结论要按 requestId 存下来供 take 取");
+	assert(toManager.every((r) => r.name === "m1"), "结论要回到发起人的会话");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("M11：笔记真的随下一次任务带进去（不是只落盘）", async () => {
+	const { withNotes } = runtimeModule;
+	const withNote = withNotes("这块地之前踩过：改 README 别动前两行", "把错字修掉");
+	assert(withNote.startsWith("<steward-notes>"), "笔记要包成标签段");
+	assert(withNote.includes("别动前两行") && withNote.endsWith("把错字修掉"), `笔记与任务拼错了：${withNote}`);
+	assert(withNotes(undefined, "把错字修掉") === "把错字修掉", "没有笔记时不该加空标签");
+	assert(withNotes("   ", "把错字修掉") === "把错字修掉", "空白笔记也不该加标签");
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${passed} 项通过，${failed} 项失败`);

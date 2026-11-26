@@ -26,6 +26,8 @@ export type RackCommand =
 			up?: string;
 	  }
 	| { id: string; type: "prompt"; name: string; text: string; streaming?: "steer" | "followUp" }
+	/** 追加一条通知（报告 M5）：只写会话历史，不触发模型调用。 */
+	| { id: string; type: "say"; name: string; text: string }
 	| { id: string; type: "abort"; name: string }
 	| { id: string; type: "status"; name: string }
 	| { id: string; type: "dispose"; name: string }
@@ -53,6 +55,8 @@ export type RackEvent =
 	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
 	| {
 			kind: "delegate";
+			/** 前台按它把结论回给发起人（报告 M5/M11：一次请求一个 id）。 */
+			requestId: string;
 			from: string;
 			target: string;
 			task: string;
@@ -60,7 +64,9 @@ export type RackEvent =
 			fire?: string[];
 	  }
 	/** manager 给成员留的交接笔记。 */
-	| { kind: "note"; from: string; target: string; text: string };
+	| { kind: "note"; requestId: string; from: string; target: string; text: string }
+	/** manager 索取某个请求的结论（M11：结论不能靠猜）。 */
+	| { kind: "take"; requestId: string; from: string };
 
 /** rack 推送的帧。 */
 export type RackFrame =

@@ -43,6 +43,7 @@ import type { RackEvent } from "./rack-protocol.js";
 type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
+type TakeEvent = Extract<RackEvent, { kind: "take" }>;
 type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 
 /** 一次 hire 请求里的一个人。 */
@@ -152,6 +153,12 @@ export class StewardRuntime {
 				this.deliverReport(event as unknown as ReportEvent);
 				return;
 			}
+			if (event.kind === "take") {
+				const ask = event as unknown as TakeEvent;
+				const text = this.requestResults.get(ask.requestId);
+				void this.replyToManager(ask.from, text ?? `${ask.requestId} 还没有结论（或者已经过期）。`).catch(() => {});
+				return;
+			}
 			if (event.kind === "delegate") {
 				// manager 派活：前台执行，出队、串行、落报告都复用 boss 那条路。
 				void this.handleDelegate(event as unknown as DelegateEvent);
@@ -165,9 +172,13 @@ export class StewardRuntime {
 					void this.replyToManager(note.from, verdict.reason ?? "note refused").catch(() => {});
 					return;
 				}
-				if (this.team.members[note.target]) {
-					this.writeNotes(note.target, `${note.text}\n\n—— ${note.from}\n`);
+				if (!this.team.members[note.target]) {
+					void this.replyToManager(note.from, `没有成员 "${note.target}"，笔记没记下`).catch(() => {});
+					return;
 				}
+				// 笔记落盘后会随下一次给这个成员的活一起带上（见 executeTaskBody 的 withNotes）。
+				this.writeNotes(note.target, `${note.text}\n\n—— ${note.from}\n`);
+				void this.replyToManager(note.from, `笔记已记下，会随下一次给 ${note.target} 的活带过去。`).catch(() => {});
 				return;
 			}
 			this.tracker.observe(member, event);
@@ -345,6 +356,27 @@ export class StewardRuntime {
 	 * `needReply=false`：后台跑，立刻返回，完成后仍会写报告并通知 boss。
 	 * `needReply=true`：同样不阻塞调用方；回复稍后以 `[reply from <codename>]` 用户消息回到 boss。
 	 */
+	/**
+	 * 现在还能不能把「用户这句话」派给聚焦成员（报告 M11 的延伸）。
+	 *
+	 * 收尾中、或者聚焦的那个成员已经不是可派活的对象时返回 false：
+	 * 让调用方退回 boss，而不是把任务扔进一个没人收的口袋。
+	 */
+	canTakeUserInput(): boolean {
+		if (this.closing) return false;
+		const target = this.target;
+		if (!target) return false;
+		const member = this.team.members[target];
+		if (!member) return false;
+		return this.tracker.get(target)?.state !== "dead";
+	}
+
+	/** 用户的话退回到 boss（聚焦对象没了的时候）。 */
+	async forwardToBoss(text: string): Promise<void> {
+		this.focusOn(undefined);
+		this.options.deliverToBoss(text, this.config.bossDelivery);
+	}
+
 	async talk(target: string, text: string, needReply = false): Promise<TalkResult> {
 		this.reload();
 		assertSafeName(target, "member name");
@@ -442,7 +474,9 @@ export class StewardRuntime {
 		let error: string | undefined;
 		// 把共享黑板拼在派活文本前面：boss 写目标/约束/进度，成员只读。
 		// 黑板空的时候不拼，避免每份 prompt 都背一顶空标题。
-		const prompt = withBoard(readBoard(this.paths), text);
+		// 报告 M11：交接笔记以前只落盘、从不进任务（工具说明写着「下次派活前它会看到」，
+		// 实际只有黑板被拼进去）。现在笔记跟黑板一起带进这一轮的 prompt。
+		const prompt = withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text));
 		// 结局三态（报告 H4）：超时 / rack 报错 / 没正文 都不能写成 done。
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		try {
@@ -544,12 +578,41 @@ export class StewardRuntime {
 	 * 所以越权请求不产生任何副作用。
 	 */
 	private async handleDelegate(event: DelegateEvent): Promise<void> {
+		const requestId = event.requestId ?? "(no-id)";
+		try {
+			await this.runDelegate(event);
+		} finally {
+			this.forgetRequest(requestId);
+		}
+	}
+
+	/**
+	 * 一次派活的结论：既投递给发起人，也按 requestId 记着。
+	 *
+	 * 报告 M11：结论要能按请求 id 取回来（rack 侧的 `take` 工具），
+	 * 而不是让主管对着「已提交」自己猜结果。
+	 */
+	private async conclude(event: DelegateEvent, text: string): Promise<void> {
+		const requestId = event.requestId;
+		if (requestId) this.requestResults.set(requestId, text);
+		await this.replyToManager(event.from, text);
+	}
+
+	/** 请求结论的缓存上限：防止长期运行把内存吃满。 */
+	private requestResults = new Map<string, string>();
+	private forgetRequest(requestId: string): void {
+		if (this.requestResults.size <= 64) return;
+		const oldest = this.requestResults.keys().next();
+		if (!oldest.done) this.requestResults.delete(oldest.value);
+	}
+
+	private async runDelegate(event: DelegateEvent): Promise<void> {
 		if (event.hire?.length) {
 			// 招人一律进发起者的部门，不信模型自己写的 department。
 			const department = hireDepartment(this.team, event.from, this.team.members[event.from]?.department);
 			const verdict = authorize(this.team, { from: event.from, action: "hire", department });
 			if (!verdict.ok) {
-				await this.replyToManager(event.from, verdict.reason ?? "hire refused");
+				await this.conclude(event, verdict.reason ?? "hire refused");
 				return;
 			}
 			const result = await this.hire(
@@ -560,7 +623,7 @@ export class StewardRuntime {
 					department,
 				})),
 			);
-			await this.replyToManager(event.from, result.message);
+			await this.conclude(event, result.message);
 			return;
 		}
 		if (event.fire?.length) {
@@ -568,12 +631,12 @@ export class StewardRuntime {
 			for (const name of event.fire) {
 				const verdict = authorize(this.team, { from: event.from, action: "fire", target: name });
 				if (!verdict.ok) {
-					await this.replyToManager(event.from, verdict.reason ?? "fire refused");
+					await this.conclude(event, verdict.reason ?? "fire refused");
 					return;
 				}
 			}
 			const result = await this.fire(event.fire);
-			await this.replyToManager(event.from, result.message);
+			await this.conclude(event, result.message);
 			return;
 		}
 
@@ -581,16 +644,16 @@ export class StewardRuntime {
 		if (!manager) return;
 		const target = this.team.members[event.target];
 		if (!target) {
-			await this.replyToManager(event.from, `派活失败：没有成员 "${event.target}"`);
+			await this.conclude(event, `派活失败：没有成员 "${event.target}"`);
 			return;
 		}
 		const verdict = authorize(this.team, { from: event.from, action: "talk", target: target.name });
 		if (!verdict.ok) {
-			await this.replyToManager(event.from, verdict.reason ?? "talk refused");
+			await this.conclude(event, verdict.reason ?? "talk refused");
 			return;
 		}
 		const result = await this.talk(target.name, event.task);
-		await this.replyToManager(event.from, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
+		await this.conclude(event, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
 	}
 
 	/** 给 manager 的会话塞一条系统口吻的回执（不触发新一轮）。 */
@@ -965,6 +1028,18 @@ const FOCUS_LOG_MAX = 400;
  *
  * 单独抽出来是为了单测能直接断言宽度与内容——面板是纯函数，测试不该起 TUI。
  */
+
+/**
+ * 把交接笔记拼在任务前面（报告 M11）。
+ *
+ * 笔记是主管写给这个成员的「这块地之前踩过什么坑」，比黑板更持久；
+ * 以前只落盘，成员永远看不到，等于白记。
+ */
+export function withNotes(notes: string | undefined, task: string): string {
+	const trimmed = notes?.trim();
+	if (!trimmed) return task;
+	return `<steward-notes>\n${trimmed}\n</steward-notes>\n\n${task}`;
+}
 
 export function withBoard(board: string, task: string): string {
 	const trimmed = board.trim();

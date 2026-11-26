@@ -75,14 +75,15 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 			task: Type.String({ description: "要它做什么，写清楚交付物与验收方式" }),
 		}),
 		async execute(_id: string, params: { target: string; task: string }) {
-			send({
-				type: "event",
-				name: targets.self,
-				event: { kind: "delegate", from: targets.codename, target: params.target, task: params.task },
-			});
+			const requestId = nextRequestId("talk");
+			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, from: targets.codename, target: params.target, task: params.task } })) {
+				return { ...refused("前台没接住这条派活（连接已断），等它回来再试。"), details: { ok: false } };
+			}
 			return {
-				content: [{ type: "text" as const, text: `已派给 ${params.target}；它的报告会回到你的会话。` }],
-				details: { target: params.target },
+				// 报告 M11：这里是「已提交」而不是「已派给」——前台还要查授权、查目标、
+				// 排进队列，结果由 take 工具按 requestId 回。说「已派给」等于替前台打包票。
+				content: [{ type: "text" as const, text: `已提交给前台（请求 ${requestId}）：派给 ${params.target}。结论请用 take({requestId:"${requestId}"}) 取。` }],
+				details: { requestId, target: params.target },
 			};
 		},
 	};
@@ -101,16 +102,15 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 			),
 		}),
 		async execute(_id: string, params: { members: Array<{ name: string; codename?: string; role?: string }> }) {
-			send({
-				type: "event",
-				name: targets.self,
-				event: { kind: "delegate", from: targets.codename, target: "", task: "", hire: params.members },
-			});
+			const requestId = nextRequestId("hire");
+			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, from: targets.codename, target: "", task: "", hire: params.members } })) {
+				return { ...refused("前台没接住这条招聘请求（连接已断），等它回来再试。"), details: { ok: false } };
+			}
 			return {
 				content: [
-					{ type: "text" as const, text: `招聘请求已上交给前台（${params.members.length} 人）；审批与落盘由前台完成。` },
+					{ type: "text" as const, text: `招聘请求已上交给前台（${params.members.length} 人，请求 ${requestId}）；审批与落盘由前台完成，结论用 take({requestId:"${requestId}"}) 取。` },
 				],
-				details: { count: params.members.length },
+				details: { requestId, count: params.members.length },
 			};
 		},
 	};
@@ -123,14 +123,13 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 			names: Type.Array(Type.String(), { description: "要开除的成员名" }),
 		}),
 		async execute(_id: string, params: { names: string[] }) {
-			send({
-				type: "event",
-				name: targets.self,
-				event: { kind: "delegate", from: targets.codename, target: "", task: "", fire: params.names },
-			});
+			const requestId = nextRequestId("fire");
+			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, from: targets.codename, target: "", task: "", fire: params.names } })) {
+				return { ...refused("前台没接住这条开除请求（连接已断），等它回来再试。"), details: { ok: false } };
+			}
 			return {
-				content: [{ type: "text" as const, text: `开除请求已上交给前台：${params.names.join("、")}` }],
-				details: { names: params.names },
+				content: [{ type: "text" as const, text: `开除请求已上交给前台：${params.names.join("、")}（请求 ${requestId}，结论用 take 取）` }],
+				details: { requestId, names: params.names },
 			};
 		},
 	};
@@ -144,16 +143,58 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 			text: Type.String({ description: "笔记内容" }),
 		}),
 		async execute(_id: string, params: { target: string; text: string }) {
-			send({
-				type: "event",
-				name: targets.self,
-				event: { kind: "note", from: targets.codename, target: params.target, text: params.text },
-			});
-			return { content: [{ type: "text" as const, text: `已记下给 ${params.target} 的笔记` }], details: { target: params.target } };
+			const requestId = nextRequestId("note");
+			if (!send({ type: "event", name: targets.self, event: { kind: "note", requestId, from: targets.codename, target: params.target, text: params.text } })) {
+				return { ...refused("前台没接住这条笔记（连接已断），等它回来再试。"), details: { ok: false } };
+			}
+			return {
+				content: [{ type: "text" as const, text: `笔记已提交（请求 ${requestId}），会随下一次给 ${params.target} 的活一起带上。结论用 take 取。` }],
+				details: { requestId, target: params.target },
+			};
 		},
 	};
 
-	return [talk, hire, fire, note];
+	// M11 的另一半：前台可能拒绝派活（目标不存在、越权、审批被拒），
+	// 所以结论必须能按请求 id 取回来，而不是靠主管自己猜。
+	const take = {
+		name: "take",
+		label: "Take",
+		description: "取某个已提交请求的结论（requestId 由 hire/fire/note/talk 的返回给出）。",
+		parameters: Type.Object({
+			requestId: Type.String({ description: "请求 id，例如 talk-7" }),
+		}),
+		async execute(_id: string, params: { requestId: string }) {
+			send({
+				type: "event",
+				name: targets.self,
+				event: { kind: "take", requestId: params.requestId, from: targets.codename },
+			});
+			// 结论经 say 回流时也会进你的会话；这里只确认请求已发出。
+			return {
+				content: [
+					{ type: "text" as const, text: `已向前台索取 ${params.requestId} 的结论；如果已经出结果，它会立刻回流到你的会话。` },
+				],
+				details: { requestId: params.requestId },
+			};
+		},
+	};
+
+	return [talk, hire, fire, note, take];
+}
+
+/** 请求 id：把「这条工具调用」和「前台的结论」绑在一起（报告 M5/M11）。 */
+let requestSeq = 0;
+function nextRequestId(kind: string): string {
+	requestSeq += 1;
+	return `${kind}-${requestSeq}`;
+}
+
+/** 统一形状：被拒时的工具返回值。 */
+function refused(message: string) {
+	return {
+		content: [{ type: "text" as const, text: message }],
+		isError: true,
+	};
 }
 
 const reportParams = () =>
@@ -207,8 +248,19 @@ interface SessionEntry {
 
 const sessions = new Map<string, SessionEntry>();
 
-function send(message: unknown): void {
-	process.stdout.write(`${JSON.stringify(message)}\n`);
+/**
+ * 往 stdout 写一帧。
+ *
+ * 返回 false 表示没写出去（连接已断）：管理工具据此返回 isError，
+ * 而不是对着一根断掉的管子说「已提交」（报告 M11 的一半就是这种假成功）。
+ */
+function send(message: unknown): boolean {
+	try {
+		process.stdout.write(`${JSON.stringify(message)}\n`);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function reply(id: string | undefined, ok: boolean, data?: unknown, error?: string): void {
@@ -238,10 +290,14 @@ function drainAnswers(entry: SessionEntry): Array<[string, string]> {
 	const out: Array<[string, string]> = [];
 	for (const [id] of jobs) {
 		// 找到这条活对应的那条用户消息。
-		while (cursor < messages.length && messages[cursor]!.role !== "user") cursor += 1;
+		//
+		// 只认真正的用户输入：回执现在是 role:"custom" 的追加条目（报告 M5），
+		// 以前它是 role:"user"，会在这里被当成「下一条活的起点」，
+		// 于是答复被切到回执名下 --- 张冠李戴的根因。
+		while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
 		const start = cursor + 1;
 		let end = start;
-		while (end < messages.length && messages[end]!.role !== "user") end += 1;
+		while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
 		const collected: string[] = [];
 		for (let index = start; index < end; index += 1) {
 			const message = messages[index]!;
@@ -257,6 +313,16 @@ function drainAnswers(entry: SessionEntry): Array<[string, string]> {
 	// 以前在这里退回 `getLastAssistantText()`，那条多半是**上一轮**的旧话，
 	// 报告于是把「这活没干成」写成「干成了」。
 	return out;
+}
+
+/**
+ * 这条消息算不算「一次活的起点」。
+ *
+ * 只认 role:"user"：扩展投递的回执是 role:"custom"（`steward-receipt`），
+ * 它留在历史里给模型看，但绝不能把一条活切成两段（报告 M5 的错配就是这么来的）。
+ */
+function isUserTurn(message: Record<string, unknown>): boolean {
+	return message.role === "user";
 }
 
 /** 把 pi 的 session 事件裁成前台需要的最小集合，避免事件洪泛。 */
@@ -452,10 +518,22 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			}
 			case "say": {
-				// 把一条「用户消息」塞进成员会话且不触发新一轮（needReply 的回复走这里）。
+				// 追加一条通知（报告 M5）。
+				//
+				// 以前用 `session.sendUserMessage()`：它是「用户输入」，会进 agent 循环，
+				// 于是主管收到一条回执就等于多跑一轮模型（花钱、还可能顺手再派活），
+				// 而且回执混进用户消息区间，按区间切答复时会和张冠李戴。
+				// 现在只落一条 custom message：留在会话历史里（下一轮模型看得到），
+				// 但绝不触发新一轮，也不占用「用户消息区间」。
 				const entry = requireSession(String(cmd.name));
-				await entry.session.sendUserMessage(String(cmd.text ?? ""), { deliverAs: "followUp" });
-				reply(id, true, { messages: entry.session.messages.length });
+				const text = String(cmd.text ?? "");
+				entry.session.sessionManager.appendCustomMessageEntry(
+					"steward-receipt",
+					[{ type: "text", text }],
+					true,
+					{ from: "steward" },
+				);
+				reply(id, true, { messages: entry.session.messages.length, appended: true });
 				return;
 			}
 			case "wait-settled": {

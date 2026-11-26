@@ -745,7 +745,28 @@ export default function (pi: ExtensionAPI) {
 	 * 触发 boss 一轮，用户会看到「同一句话被两个人回答」。
 	 */
 	pi.on("input", (event, ctx) => {
+		// 报告 H5：只接**人**说的话。
+		//
+		// 扩展自己投递的消息（`deliverToBoss` 的回执、报告）会以 source:"extension"
+		// 走一遍输入钩子；以前这里只看焦点，于是「某某回来了」会被当成用户的下一句话
+		// 派给正被聚焦的成员 —— 任务会自己长出新任务，还花钱。
+		// 现在按来源放行：只有交互输入才算用户说话。
+		if (event.source !== "interactive") return;
 		const focus = runtime?.focus;
+		// 光有焦点还不够：成员跑这一轮的过程中，模型可能已经用 talk 把焦点换掉或调了
+		// finish（收尾）。这时再往成员身上说话就是往没人管的队列里扔任务 —— 报告
+		// M5/M11 的那类「说完没人管」的现象。此时退回 boss，让人至少被听见。
+		if (runtime && !runtime.canTakeUserInput()) {
+			void (async () => {
+				try {
+					await runtime.forwardToBoss(event.text);
+					ctx.ui.notify("当前没有可接活的成员（在收尾或没在跑），这条已转给 boss", "warning");
+				} catch (error) {
+					ctx.ui.notify(`转给 boss 失败：${(error as Error).message}`, "error");
+				}
+			})();
+			return { action: "handled" as const };
+		}
 		if (!focus || !ui?.inMode) return;
 		void (async () => {
 			try {
