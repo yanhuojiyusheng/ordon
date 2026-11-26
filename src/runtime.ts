@@ -279,19 +279,10 @@ export class StewardRuntime {
 	 * 批量雇佣。整批过一次审批（阈值按批次总量算），任何一条不合法就整批不动。
 	 */
 	async hire(inputs: HireInput[]): Promise<{ ok: boolean; message: string; members: Member[] }> {
-		// 入职是「读花名册 → 算阈值 → 落盘」的事务，必须串行（报告 M1）：
 		// 两批并发时，以前两批都拿着同一份旧队算阈值、都以为自己没超，然后一起写盘。
-		const run = this.hireQueue.then(() => this.hireOnce(inputs));
-		this.hireQueue = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		return run;
-	}
-
-	private hireQueue: Promise<void> = Promise.resolve();
-
-	private async hireOnce(inputs: HireInput[]): Promise<{ ok: boolean; message: string; members: Member[] }> {
+		// 修法是「提交前按磁盘重算」（见下面 recheck）+ saveTeam 的合并写（M6），
+		// 而不是串行化调用方：实测串行化对最终结果没有可观察差异（有 recheck 就够），
+		// 所以不留一个测不出来的机制。
 		this.reload();
 		if (inputs.length === 0) return { ok: false, message: "hire 需要至少一个人", members: [] };
 

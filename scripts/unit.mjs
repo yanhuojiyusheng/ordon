@@ -1124,7 +1124,12 @@ await check("M1：两批并发招聘不会一起越过硬上限", async () => {
 	);
 	const runtime = new StewardRuntime({
 		cwd: dir,
-		confirm: async () => true,
+		// 审批故意慢 20ms：让两批真的重叠起来。以前两批都在这 20ms 里
+		// 拿着同一份旧队算阈值，然后一起写盘 → 一起越过上限。
+		confirm: async () => {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			return true;
+		},
 		deliverToBoss: () => {},
 		onChange: () => {},
 	});
