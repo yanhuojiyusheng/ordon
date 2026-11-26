@@ -34,7 +34,9 @@ const { stewardPaths, wipeStewardState } = await load("paths.js");
 const { evaluateHire } = await load("hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
-const { withBoard, StewardRuntime } = await load("runtime.js");
+const runtimeModule = await load("runtime.js");
+const { withBoard, StewardRuntime } = runtimeModule;
+const { lastNonEmptyLine } = runtimeModule;
 const { buildStewardState, escapePromptPayload } = await load("inject.js");
 const { LiveContext } = await load("retention.js");
 const { bar } = await load("frame.js");
@@ -537,6 +539,13 @@ check("switch：焦点换人后说给谁就派给谁，回 boss 需要显式切�
 	const back = runtime.focusOn("boss");
 	assert(back.ok && runtime.focus === undefined, "boss 应能切回默认");
 	runtime.stop();
+});
+
+check("虚影：流式文本以换行结尾时仍取到最后一句（不是空串）", () => {
+	const { lastNonEmptyLine } = runtimeModule;
+	assert(lastNonEmptyLine("正在核对 README\n") === "正在核对 README", "换行结尾应回退到上一行");
+	assert(lastNonEmptyLine("a\n\n b \n\n") === "b", "应跳过空行");
+	assert(lastNonEmptyLine("") === undefined, "空文本应返回 undefined");
 });
 
 console.log();

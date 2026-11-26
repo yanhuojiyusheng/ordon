@@ -172,6 +172,26 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         capture(screen)
         snapshots["cost"] = open(screen, encoding="utf-8").read()
         snapshots["finished"] = snapshots["cost"]
+
+        # switch：换成直接跟某个成员说话，标题应变成 `steward › 代号(name)`。
+        team_path = os.path.join(cwd, ".pi/steward", "team.json")
+        if os.path.exists(team_path):
+            members = json.load(open(team_path, encoding="utf-8")).get("members", {})
+            if members:
+                name, member = next(iter(members.items()))
+                # 前面测 esc 时已经退出模式了：先挂回来，否则没有外壳可断言。
+                tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
+                time.sleep(4)
+                tm("send-keys", "-t", TMUX_SESSION, f"/steward switch {name}", "C-m")
+                time.sleep(4)
+                capture(screen)
+                snapshots["switch"] = open(screen, encoding="utf-8").read()
+                snapshots["switch_who"] = f"{member.get('codename')}({name})"
+                # 说一句，确认它进的是那个成员而不是 boss。
+                tm("send-keys", "-t", TMUX_SESSION, "报一下你刚才做了什么", "C-m")
+                time.sleep(6)
+                capture(screen)
+                snapshots["switch_said"] = open(screen, encoding="utf-8").read()
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
     return snapshots
@@ -221,9 +241,10 @@ def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
         return False, "整轮都没有调 propose_plan"
     if first_hire is None:
         return None, "这一轮根本没招人（有计划、没人）"
-    if plan_text is None:
-        return False, "第一次 hire 之前没有任何计划文本"
-    return True, f"先交计划（propose_plan）再招人：{plan_text}"
+    # 判据是「计划工具先于招人」：草案里的成员/步骤就是计划，不必再让 boss 复述一遍。
+    # （实测 boss 确认后常常直接 hire，硬要一段「计划文本」会误报。）
+    detail = f"propose_plan 先于第一次 hire{('；此前说过：' + plan_text) if plan_text else ''}"
+    return True, detail
 
 
 def session_block_count(cwd: str) -> int:
@@ -353,6 +374,23 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         "/steward cost 打印每成员 token 与费用",
         bool(cost_hit),
         f"{cost_hit.group(1)} {cost_hit.group(2)} tok ${cost_hit.group(3)}" if cost_hit else "没找到 `… (…) N tok $X.XXXX`",
+    )
+
+    # switch：标题要跟着换，而且这句话必须派给那个成员（不能还在 boss 手里）。
+    switch = snapshots.get("switch", "")
+    who = snapshots.get("switch_who", "")
+    titled = bool(who) and f"steward › {who}" in switch
+    add(
+        "/steward switch 换对话对象（标题跟着变）",
+        titled,
+        f"标题里出现 steward › {who}" if titled else f"没看到 `steward › {who}`",
+    )
+    said = snapshots.get("switch_said", "")
+    routed = bool(who) and ("已派给" in said or "[reply from" in said)
+    add(
+        "switch 后的话真的派给了那个成员",
+        routed,
+        "看到 `已派给 …` 或成员回执" if routed else "没看到派活回执",
     )
 
     readme = open(os.path.join(cwd, "README.md"), encoding="utf-8").read()

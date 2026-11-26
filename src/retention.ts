@@ -156,6 +156,18 @@ function splitsToolBatch(next: unknown): boolean {
 	return false;
 }
 
+/**
+ * 系统消息必须留在 index 0。
+ *
+ * 宿主的校验是「handler 不能删掉开头的 system message」，把块插到 0 会被判成
+ * `Handler removed the leading system message`（e2e 里实测炸过一次）。
+ * 所以钉在头部的块要落在 system 之后那一格。
+ */
+function pinnedSlot(base: readonly unknown[]): number {
+	const first = base[0] as { role?: unknown } | undefined;
+	return first?.role === "system" ? 1 : 0;
+}
+
 function makeLiveMessage(content: string): LiveMessage {
 	return { role: "custom", customType: STEWARD_CONTEXT_TYPE, content, display: false, timestamp: 0 };
 }
@@ -195,8 +207,10 @@ export class LiveContext {
 		// 换了任务 / 换了成败状态：旧块里的说法可能与新块冲突，直接作废。
 		if (session.retained !== undefined && session.retained.scope !== fresh.scope) reset();
 		// 历史为空时锚定的块会在真实历史到来后卡在最前面，先重置一次让它落到尾部。
-		// 钉在头部的块本来就在 0，不适用。
+		// 钉在头部的块本来就在最前面，不适用。
 		if (!this.pinned && session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
+		// 系统消息出现/消失会让「头部之后那一格」变位置：重新算格子，不一致就重锚。
+		if (this.pinned && session.retained !== undefined && session.retained.anchorIndex !== pinnedSlot(base)) reset();
 
 		// 任何比锚点更早的改写（压缩、中间消息被编辑、过滤变化）都会破坏前缀。
 		if (session.baseSnapshots.length > base.length) reset();
@@ -223,9 +237,10 @@ export class LiveContext {
 		if (fresh.reanchor === true) reset();
 
 		if (session.retained === undefined) {
+			const slot = this.pinned ? pinnedSlot(base) : base.length;
 			session.retained = {
-				anchorIndex: this.pinned ? 0 : base.length,
-				anchorSnapshot: this.pinned ? null : (snapshots.at(-1) ?? null),
+				anchorIndex: slot,
+				anchorSnapshot: slot === 0 ? null : (snapshots[slot - 1] ?? null),
 				state: fresh.state,
 				scope: fresh.scope,
 			};

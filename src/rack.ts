@@ -265,7 +265,9 @@ function forwardEvent(name: string, event: unknown): void {
 	const kind = record.type;
 	if (kind === "message_update") {
 		const delta = record.assistantMessageEvent as Record<string, unknown> | undefined;
-		if (delta?.type !== "text_delta") return;
+		// 只转正文会把「正在思考」的成员显示成一片空白（实测：boss 往往在工具之间
+		// 说一大段话，而成员先吐 thinking）。thinking 与正文一起当虚影，用户至少能看到动静。
+		if (delta?.type !== "text_delta" && delta?.type !== "thinking_delta") return;
 		send({ type: "event", name, event: { kind: "text_delta", text: String(delta.delta ?? "") } });
 		return;
 	}

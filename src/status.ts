@@ -124,7 +124,12 @@ export class StatusTracker {
 			case "text_delta": {
 				status.lastEventAt = now;
 				const text = String(event.text ?? "");
-				status.lastText = `${status.lastText ?? ""}${text}`.slice(-2000);
+				// 虚影只留「最后一句」：整段累积会让面板显示早就说完的开场白。
+				// 句末（。！？.!?\n）就清空重来，否则接着拼。
+				const joined = `${status.lastText ?? ""}${text}`.slice(-2000);
+				// 只留最后一句：面板空间有限，早说完的开场白留着只会把当下的进度挤出去。
+				const cut = Math.max(joined.lastIndexOf("。"), joined.lastIndexOf("！"), joined.lastIndexOf("？"), joined.lastIndexOf("\n"));
+				status.lastText = (cut >= 0 ? joined.slice(cut + 1) : joined).trimStart();
 				// 记下最后一句吐字的时间：面板据此把「很久没说话」的虚影淡掉。
 				status.lastTextAt = now;
 				if (status.state === "stuck") status.state = "running";

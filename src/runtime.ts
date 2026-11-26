@@ -776,7 +776,7 @@ export class StewardRuntime {
 				department: member.department,
 				state: status?.state ?? "idle",
 				...(status?.currentTool ? { currentTool: status.currentTool } : {}),
-				...(status?.lastText ? { lastText: status.lastText.split("\n").pop() } : {}),
+				...(status?.lastText && lastNonEmptyLine(status.lastText) ? { lastText: lastNonEmptyLine(status.lastText) } : {}),
 				ghostFresh: Boolean(status?.lastText) && Date.now() - (status?.lastTextAt ?? 0) < GHOST_TTL_MS,
 			};
 		});
@@ -843,6 +843,21 @@ function makeTaskId(): string {
  * 黑板是**全队可见**的一段文字，不是聊天记录：每次派活现读现拼，所以 boss 改完
  * 立刻就对下一个开工的人生效；不用等成员重启会话。
  */
+/**
+ * 取最后一行非空文本。
+ *
+ * `split("\n").pop()` 在流式文本以换行结尾时返回空串——面板于是一句话都不显示，
+ * 这就是「虚影压根没有」的另一个来源。
+ */
+export function lastNonEmptyLine(text: string): string | undefined {
+	const lines = text.split("\n");
+	for (let i = lines.length - 1; i >= 0; i -= 1) {
+		const line = lines[i]?.trim();
+		if (line) return line;
+	}
+	return undefined;
+}
+
 /** 虚影存活时间：模型沉默超过这么久就把右侧那句话淡掉，免得旧结论被当成新进度。 */
 const GHOST_TTL_MS = 60_000;
 
