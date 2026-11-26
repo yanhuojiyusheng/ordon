@@ -188,10 +188,12 @@ def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
             if block.get("type") == "toolCall" and block.get("name") == "hire" and first_hire is None:
                 first_hire = True
                 continue
+            # 判据是「招人之前先说过话」，不是「必须出现某个词」：
+            # 实测 boss 的措辞每次都不一样（「招 1 位文档成员…我会核对差异」），
+            # 靠关键词匹配会误报成「没有计划文本」。
             text = block.get("text") if block.get("type") == "text" else ""
-            if text and first_hire is None and plan_text is None:
-                if any(word in text for word in ("编制", "计划", "负责", "验收")):
-                    plan_text = text.strip().splitlines()[0][:60]
+            if text and text.strip() and first_hire is None and plan_text is None:
+                plan_text = text.strip().splitlines()[0][:60]
     if first_hire is None:
         return None, "这一轮根本没招人"
     if plan_text is None:

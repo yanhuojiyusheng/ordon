@@ -256,6 +256,42 @@ check("回执用 codename 而不是内部 name", async () => {
 	runtime.stop();
 });
 
+// ---- 插入模式：不排队 ----
+check("插入模式：成员忙时新活插进当前回合，而不是排队等", async () => {
+	const { dir, paths } = freshProject("insert");
+	const { saveTeam } = await import(pathToFileURL(join(buildDir, "team.js")).href);
+	const { stewardPaths } = await import(pathToFileURL(join(buildDir, "paths.js")).href);
+	// 直接铺一份已经有成员的 team.json，绕开 hire。
+	const paths2 = stewardPaths(dir);
+	ensureDirs(paths2);
+	saveTeam(paths2, {
+		root: dir,
+		departments: [{ name: "docs" }],
+		members: {
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "docs" },
+		},
+	});
+
+	const sent = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: () => {},
+	});
+	// 只替换 pool，验的是「有没有走 followUp、有没有真的等 settled」。
+	const calls = [];
+	runtime.pool.insertAndWait = async (name, text) => {
+		calls.push({ name, text });
+		return "done";
+	};
+	runtime.start();
+	await runtime.executeTask("t-test-1", "w1", "读一下 package.json", join(paths2.reports, "t-test-1.md"));
+	assert(calls.length === 1, `executeTask 应调用 insertAndWait 一次，实际 ${calls.length}`);
+	assert(calls[0].name === "w1", `派活对象错了：${calls[0].name}`);
+	assert(calls[0].text.includes("读一下 package.json"), "派活文本没带上原文");
+	runtime.stop();
+});
+
 // ---- 角色工具集 ----
 check("角色工具集：reviewer 没有写权限，planner 纯只读", () => {
 	assert(!toolsForRole("reviewer").includes("write"), "reviewer 不该有 write");

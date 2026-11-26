@@ -8,6 +8,12 @@ export interface Host {
 	prompt(name: string, text: string): Promise<string>;
 	/** 往成员会话追加一条用户消息，不触发新一轮。 */
 	say(name: string, text: string): Promise<void>;
+	/** 插入一条消息：空闲时立刻开跑，正在跑时插进当前回合队列（不排队等）。 */
+	insert(name: string, text: string): Promise<string>;
+	/** 插入并等这一轮结束，返回这一轮的正文（先挂等待，再插，避免抢跑丢事件）。 */
+	insertAndWait(name: string, text: string, timeoutMs?: number): Promise<string>;
+	/** 等成员这一轮结束，返回它这一轮的正文。 */
+	settled(name: string, timeoutMs?: number): Promise<string>;
 	/** 中断成员当前这一轮。 */
 	abort(name: string): Promise<void>;
 	/** 成员当前是否还活着（session 还在 rack 里）。 */
@@ -358,6 +364,46 @@ export class RackPool implements Host {
 
 	constructor(private readonly options: HostOptions) {}
 
+	/**
+	 * 派活 id → 等它 settled 的回调。
+	 *
+	 * 按 id 而不是按「下一次 settled」等：成员正在跑上一轮时，插入的活要等那一轮跑完才轮到它，
+	 * 而那一轮结束时也会发一次 settled。只等一次的话前台会在上一轮结束时就去读答复，
+	 * 拿到的还是上一轮的文本（实测 insert-probe 里两条活都回了同一段话）。
+	 */
+	private promptWaiters = new Map<string, (text?: string) => void>();
+
+	/** 发一条 prompt 的协程 id（跨进程唯一即可）。 */
+	private promptSeq = 0;
+
+	private nextPromptId(): string {
+		return `p${++this.promptSeq}`;
+	}
+
+	/**
+	 * 等某条 prompt 真正跑完。超时也放行，但会把 id 从表里摘掉，避免泄漏。
+	 */
+	private waitPrompt(id: string, timeoutMs: number): Promise<string | undefined> {
+		return new Promise<string | undefined>((resolve) => {
+			let done = false;
+			const finish = (text?: string) => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				this.promptWaiters.delete(id);
+				resolve(text);
+			};
+			const timer = setTimeout(() => finish(undefined), timeoutMs);
+			this.promptWaiters.set(id, (text) => finish(text));
+		});
+	}
+
+	/** rack 报「某条 prompt 跑完了」，带上它自己那段答复。 */
+	private releasePrompt(id: unknown, text: unknown): void {
+		if (typeof id !== "string") return;
+		this.promptWaiters.get(id)?.(typeof text === "string" ? text : undefined);
+	}
+
 	/** 订阅成员事件（text_delta / tool_start / …），用于刷状态与面板。 */
 	onMemberEvent(handler: (member: string, event: { kind: string; [k: string]: unknown }) => void): void {
 		this.eventHandlers.push(handler);
@@ -395,6 +441,8 @@ export class RackPool implements Host {
 		const name = `rack-${++this.seq}`;
 		const rack = new RackProcess(name, this.options.cwd);
 		rack.onEvent((session, event) => {
+			const kind = (event as { kind?: string }).kind;
+			if (kind === "settled") this.releasePrompt((event as { id?: unknown }).id, (event as { text?: unknown }).text);
 			for (const handler of this.eventHandlers) handler(session, event as { kind: string; [k: string]: unknown });
 		});
 		rack.onCrash((reason, members) => {
@@ -449,6 +497,54 @@ export class RackPool implements Host {
 	async prompt(name: string, text: string): Promise<string> {
 		const rack = await this.ensureMember(name);
 		const data = await rack.send({ type: "prompt", name, text });
+		return String(data.text ?? "");
+	}
+
+	/**
+	 * 插入一条消息：空闲时立刻开跑，正在跑时插进当前回合的 followUp 队列。
+	 *
+	 * 与 `prompt()` 的差别只有 `streaming:"followUp"`：不带这个参数时，
+	 * 会话在流式期间会直接抛 `Agent is already processing…`。
+	 */
+	async insert(name: string, text: string): Promise<string> {
+		const rack = await this.ensureMember(name);
+		const data = await rack.send({ type: "prompt", name, text, streaming: "followUp" });
+		return String(data.text ?? "");
+	}
+
+	/**
+	 * 插入消息并等它所在的那一轮结束。
+	 *
+	 * 顺序很关键：**先把 settled 的等待挂上，再发 prompt**。反过来的话，很快就能答完的
+	 * 小任务会在 `settled()` 挂上之前就结束，前台只能干等到 15 分钟超时。
+	 */
+	async insertAndWait(name: string, text: string, timeoutMs = 15 * 60_000): Promise<string> {
+		const rack = await this.ensureMember(name);
+		const promptId = this.nextPromptId();
+		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
+		const wait = this.waitPrompt(promptId, timeoutMs);
+		await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId });
+		const answer = await wait;
+		// 答复由 rack 按「这条活投递之后」的消息区间切出来，不共用 getLastAssistantText()。
+		if (typeof answer === "string" && answer.length > 0) return answer;
+		const data = await rack.send({ type: "status", name }, 30_000);
+		return String(data.text ?? "");
+	}
+
+	/**
+	 * 等某个成员这一轮真正结束（`agent_settled`）。
+	 *
+	 * `insert()` 只是把消息插进队列就返回，报告要写「这条活的答复」，
+	 * 所以必须等 settled 之后再去读 `session.getLastAssistantText()`。
+	 */
+	async settled(name: string, timeoutMs = 15 * 60_000): Promise<string> {
+		const rack = await this.ensureMember(name);
+		// 不投递任何东西，只登记一个 id；如果此刻正忙，等这一轮跑完。
+		const promptId = this.nextPromptId();
+		const wait = this.waitPrompt(promptId, timeoutMs);
+		await rack.send({ type: "wait-settled", name, promptId });
+		await wait;
+		const data = await rack.send({ type: "status", name }, 30_000);
 		return String(data.text ?? "");
 	}
 

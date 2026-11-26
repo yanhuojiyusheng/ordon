@@ -24,7 +24,8 @@
 		"e2e": "python3 scripts/e2e-tui.py",
 		"dev": "pi -e .",
 		"unit": "node scripts/unit.mjs",
-		"probe:roles": "node scripts/role-probe.mjs"
+		"probe:roles": "node scripts/role-probe.mjs",
+		"probe:insert": "node scripts/insert-probe.mjs"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",

@@ -193,6 +193,13 @@ interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	busy: boolean;
+	/**
+	 * 还没回执的派活：promptId → 它的原文与投递时的消息下标。
+	 *
+	 * 留着原文与下标是为了**按活取答复**：同一轮里可能插了好几条，
+	 * 都结束时 `getLastAssistantText()` 只剩最后一条，前一条会拿到别人的答复。
+	 */
+	inflight: Map<string, { text: string; from: number }>;
 }
 
 
@@ -210,6 +217,46 @@ function requireSession(name: string): SessionEntry {
 	const entry = sessions.get(name);
 	if (!entry) throw new Error(`unknown session: ${name}`);
 	return entry;
+}
+
+/**
+ * 一次 settled 里把所有在飞派活的答复切出来。
+ *
+ * 为什么不能各取各的：同一轮里可能插了好几条活，它们一起 settled，
+ * 每条活的「用户消息」在 session 里按投递顺序排列，答复紧跟在各自那条之后。
+ * 所以按顺序找「第 k 条活的用户消息」，答案就是它到下一条用户消息之间的正文。
+ * 直接用 `getLastAssistantText()` 的话，几条活会拿到同一段（最后那条）文本 —— insert-probe 就是这么抓到的。
+ */
+function drainAnswers(entry: SessionEntry): Array<[string, string]> {
+	const messages = entry.session.messages as Array<Record<string, unknown>>;
+	const jobs = [...entry.inflight.entries()];
+	entry.inflight.clear();
+	if (jobs.length === 0) return [];
+	let cursor = Math.max(0, jobs[0]![1].from);
+	const out: Array<[string, string]> = [];
+	for (const [id] of jobs) {
+		// 找到这条活对应的那条用户消息。
+		while (cursor < messages.length && messages[cursor]!.role !== "user") cursor += 1;
+		const start = cursor + 1;
+		let end = start;
+		while (end < messages.length && messages[end]!.role !== "user") end += 1;
+		const collected: string[] = [];
+		for (let index = start; index < end; index += 1) {
+			const message = messages[index]!;
+			if (message.role !== "assistant") continue;
+			for (const block of (message.content as Array<Record<string, unknown>>) ?? []) {
+				if (block.type === "text" && typeof block.text === "string") collected.push(block.text);
+			}
+		}
+		out.push([id, collected.join("\n").trim()]);
+		cursor = end;
+	}
+	// 一条都没切到时退回到「最后一段正文」，至少不让报告空着。
+	if (out.every(([, text]) => text.length === 0)) {
+		const last = entry.session.getLastAssistantText() ?? "";
+		return out.map(([id]) => [id, last]);
+	}
+	return out;
 }
 
 /** 把 pi 的 session 事件裁成前台需要的最小集合，避免事件洪泛。 */
@@ -242,6 +289,12 @@ function forwardEvent(name: string, event: unknown): void {
 		const entry = sessions.get(name);
 		if (entry) {
 			entry.busy = false;
+			// 只在 settled 时才认账：agent_end 可能只是「这一轮结束」，followUp 队列里还有活。
+			if (kind === "agent_settled") {
+				for (const [id, answer] of drainAnswers(entry)) {
+					send({ type: "event", name, event: { kind: "settled", id, text: answer } });
+				}
+			}
 			// 每轮结束把累计用量报上去：前台据此算 /steward cost。
 			try {
 				const stats = entry.session.getSessionStats();
@@ -251,6 +304,7 @@ function forwardEvent(name: string, event: unknown): void {
 			}
 		}
 		send({ type: "event", name, event: { kind: kind === "agent_end" ? "agent_end" : "settled" } });
+		return;
 	}
 }
 
@@ -304,7 +358,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 
 	session.subscribe((event) => forwardEvent(name, event));
-	sessions.set(name, { name, session, busy: false });
+	sessions.set(name, { name, session, busy: false, inflight: new Map() });
 
 	reply(String(cmd.id), true, { name, sessionFile: sessionFile ?? session.sessionFile });
 }
@@ -322,15 +376,33 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			case "prompt": {
 				const entry = requireSession(String(cmd.name));
+				const wasBusy = entry.busy;
 				entry.busy = true;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
+				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
+				// 这条 prompt 什么时候算「跑完」：settled 时统一通知，并带上它自己那段答复。
+				// 不能只按「下一次 settled」等 —— 上一轮结束时也会 settled，
+				// 前台会提前醒来读到上一轮的文本（insert-probe 就是这么暴露出来的）。
+				if (promptId) {
+					entry.inflight.set(promptId, {
+						text: String(cmd.text ?? ""),
+						from: entry.session.messages.length,
+					});
+					// 立刻回执：跟踪式派活由 settled 收口，不能等 prompt() 返回再回。
+					reply(id, true, { queued: true, busy: wasBusy });
+				}
 				// 不 await：提示词可能在跑很久，前台不阻塞在一条命令上。
 				void (async () => {
 					try {
 						const result = await entry.session.prompt(String(cmd.text ?? ""), streaming ? { streamingBehavior: streaming } : undefined);
+						// 跟踪式派活（带 promptId）与 followUp 的完成回执走 settled，
+						// 这里再回一次会让同一个 id 有两条 reply。
+						if (streaming === "followUp" || promptId) return;
 						reply(id, true, { disposition: result, text: entry.session.getLastAssistantText() });
 					} catch (error) {
-						reply(id, false, undefined, (error as Error).message);
+						// 跟踪式派活已经回过 ack 了，这里只能把失败通知出去。
+						if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId } });
+						else reply(id, false, undefined, (error as Error).message);
 					}
 				})();
 				return;
@@ -349,6 +421,22 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true, { messages: entry.session.messages.length });
 				return;
 			}
+			case "wait-settled": {
+				// 只登记，不投递：前台用它等「当前这一轮跑完」。
+				const entry = requireSession(String(cmd.name));
+				const promptId = String(cmd.promptId ?? "");
+				if (!entry.busy) {
+					// 已经空了：立刻认账。
+					if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId } });
+					reply(id, true, { settled: true });
+					return;
+				}
+				if (promptId) {
+					entry.inflight.set(promptId, { text: "", from: entry.session.messages.length });
+				}
+				reply(id, true, { settled: false });
+				return;
+			}
 			case "status": {
 				const entry = requireSession(String(cmd.name));
 				const stats = entry.session.getSessionStats();
@@ -360,6 +448,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					tools: entry.session.getActiveToolNames(),
 					usage: stats.tokens,
 					cost: stats.cost,
+					// 插入模式下前台靠它拿「这一轮说完的话」。
+					text: entry.session.getLastAssistantText(),
 				});
 				return;
 			}

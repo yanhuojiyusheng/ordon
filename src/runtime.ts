@@ -78,7 +78,6 @@ export class StewardRuntime {
 	lastApproval: ApprovalRecord | undefined;
 	private pending = new Map<string, { target: string; text: string }>();
 	/** 每成员一条串行队列：busy 的 session 不能并发 prompt。 */
-	private queues = new Map<string, Promise<void>>();
 	/** 当前任务、是否已出编制计划、boss 亲自动手的计数。 */
 	private task: string | undefined;
 	private planned = false;
@@ -272,9 +271,9 @@ export class StewardRuntime {
 		this.options.onChange?.();
 
 		// 不 await：调用方（boss）不该被一次派活卡住。
-		// 同一个人身上已有的活会串行排队（busy 的 session 不能并发 prompt），
-		// 所以 boss 连派两条也不会撞 "Agent is already processing"。
-		void this.runTask(taskId, target, text, reportPath);
+		// 走的是「插入」而不是「排队等」：成员正在跑上一轮时，这条插进它当前回合的
+		// followUp 队列，而不是干等到前一条任务整个跑完。
+		void this.executeTask(taskId, target, text, reportPath);
 
 		return {
 			taskId,
@@ -300,26 +299,41 @@ export class StewardRuntime {
 		this.options.onChange?.();
 	}
 
-	private async runTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
-		await this.enqueue(target, async () => this.executeTask(taskId, target, text, reportPath));
+	/**
+	 * 插入一条消息（不是排队等上一轮跑完）。
+	 *
+	 * 区别就是「等」vs「插」：
+	 * - `say()` → 只写进会话，不触发新一轮：成员完全空闲时它会**永远不醒**，
+	 *   所以只能用于「等人下次醒来再看」的旁注。
+	 * - 这里用 `prompt(..., {streamingBehavior:"followUp"})`：空闲时立刻开跑；
+	 *   正在跑时插进当前回合的队列，当前回合一结束就接着处理，不再排在
+	 *   `queues` 里等前一条任务整个跑完。
+	 *   （`"steer"` 会在**当前**回合中途插话，适合「改方向」，不适合「再加一件活」。）
+	 */
+	async insert(target: string, text: string, opts: { taskId?: string } = {}): Promise<TalkResult> {
+		this.reload();
+		assertSafeName(target, "member name");
+		if (!this.team.members[target]) {
+			const known = this.members().join(", ") || "(none)";
+			throw new Error(`unknown member "${target}"; team: ${known}`);
+		}
+		const taskId = opts.taskId ?? makeTaskId();
+		const reportPath = reportFile(this.paths, taskId);
+		this.planned = true;
+		this.pending.set(taskId, { target, text });
+		this.tracker.begin(target, taskId);
+		this.options.onChange?.();
+		// 与 talk() 是同一套投递路径；保留这个入口是为了让调用方明确表达「插入」语义。
+		void this.executeTask(taskId, target, text, reportPath);
+		return { taskId, target, reply: "", reportPath };
 	}
 
-	/** 同一成员的任务串行执行；前一条没跑完时后一条等它。 */
-	private async enqueue(member: string, job: () => Promise<void>): Promise<void> {
-		const previous = this.queues.get(member) ?? Promise.resolve();
-		const next = previous.then(job, job);
-		// 队列本身不该让异常冒出来（job 内部已经兜住），这里只保序。
-		this.queues.set(
-			member,
-			next.then(
-				() => undefined,
-				() => undefined,
-			),
-		);
-		await next;
-	}
-
-	private async executeTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
+	/**
+	 * 一条活的完整生命周期：插入 → 等 settled → 读答复 → 写报告 → 回执。
+	 *
+	 * 公开出来的唯一原因是可测：`talk()` 是 fire-and-forget，单测没法等它。
+	 */
+	async executeTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
 		const startedAt = Date.now();
 		let reply = "";
 		let error: string | undefined;
@@ -327,13 +341,15 @@ export class StewardRuntime {
 		// 黑板空的时候不拼，避免每份 prompt 都背一顶空标题。
 		const prompt = withBoard(readBoard(this.paths), text);
 		try {
-			reply = await this.pool.prompt(target, prompt);
+			// 插入而不是「等它空下来」：成员正在跑上一轮时，这条会插进当前回合的
+			// followUp 队列，而不是在这儿干等到整条队列清空。
+			reply = await this.pool.insertAndWait(target, prompt);
 		} catch (cause) {
 			error = (cause as Error).message;
 			// 先让面板看到 dead（进程可能刚被杀），重试会自动重拉并接回 session。
 			this.tracker.markDead(target, error);
 			try {
-				reply = await this.pool.prompt(target, prompt);
+				reply = await this.pool.insertAndWait(target, prompt);
 				error = undefined;
 			} catch (retry) {
 				error = (retry as Error).message;
