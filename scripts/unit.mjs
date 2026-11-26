@@ -1568,6 +1568,90 @@ if (process.env.PI_UNIT_SELF_FAIL === "1") {
 	});
 }
 
+// ───────────────────── 文档口径：审批阈值必须和实现同源 ─────────────────────
+// README 里那句「超时只在 ≤30% 且总数 ≤8 的小额度时自批」以前既不是精确阈值、
+// 也没人校验。这里把几种组合跑一遍：判定的三要素（allowed/needsApproval/smallQuota）
+// 必须与 README 描述一致，且「小额度」与「需要审批」不能同时为真。
+await check("文档口径：审批阈值的三要素与 README 描述一致", async () => {
+	const { DEFAULT_CONFIG: config } = await load("types.js");
+	const mk = (n) => {
+		const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+		for (let i = 0; i < n; i++) {
+			team.members[`m${i}`] = { name: `m${i}`, codename: `m${i}`, role: "worker", department: "d", hiredAt: "", sessionFile: "" };
+		}
+		return team;
+	};
+	const rows = [
+		[0, 1],
+		[0, 3],
+		[3, 1],
+		[3, 2],
+		[3, 3],
+		[7, 1],
+		[8, 1],
+		[config.maxTeamSize - 1, 5],
+	];
+	for (const [current, batch] of rows) {
+		const v = evaluateHire(mk(current), config, batch);
+		if (current + batch > config.maxTeamSize) {
+			assert(!v.allowed, `${current}+${batch} 超硬上限应当硬拒`);
+			continue;
+		}
+		const overGrowth = current === 0 || batch / current > config.growthApprovalThreshold;
+		const overTotal = current + batch > config.absoluteApprovalThreshold;
+		const expectApproval = overGrowth || overTotal;
+		assert(v.allowed, `${current}+${batch} 应当允许（只是可能要审批）: ${v.reason}`);
+		assert(
+			v.needsApproval === expectApproval,
+			`${current}+${batch} 的 needsApproval 应符合 README 口径（增幅>${config.growthApprovalThreshold} 或总数>${config.absoluteApprovalThreshold}），实际 ${v.needsApproval} / ${v.reason}`,
+		);
+		assert(!(v.smallQuota && v.needsApproval), `${current}+${batch}：小额度与需要审批不能同时为真（超时自批只对小额度）`);
+	}
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	assert(/超时只在[^\n]*小额度[^\n]*自批/.test(readme), "README 要写明超时只在小额度时自批");
+	assert(/denied-by-timeout/.test(readFileSync(join(root, "src/hire.ts"), "utf8")), "hire.ts 应当有 denied-by-timeout 这个终态");
+});
+
+// README 说「超时只在「≤30% 且总数 ≤8」的小额度时自批」——这是行为，不是文案，
+// 所以直接拿 requestHireApproval 的超时路径跑：额度内必须自批、额度外必须拒绝。
+await check("文档口径：审批超时只在小额度内自批（其余一律拒绝）", async () => {
+	const { DEFAULT_CONFIG: config } = await load("types.js");
+	const { requestHireApproval } = await load("hire.js");
+	const mk = (n) => {
+		const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+		for (let i = 0; i < n; i++) {
+			team.members[`m${i}`] = { name: `m${i}`, codename: `m${i}`, role: "worker", department: "d", hiredAt: "", sessionFile: "" };
+		}
+		return team;
+	};
+	const timeout = async () => undefined;
+	// 先说清一个容易误读的点：命中阈值（增幅>30% 或总数>8）时 smallQuota 恒为 false，
+	// 所以「超时自批」在默认阈值下走不到；能走到的是「小额度本该免审」的那一侧。
+	// 于是两个方向都要断言：
+	//   ① 需要审批 → 超时必须拒绝（denied-by-timeout）
+	//   ② 免审的小额度 → 不弹框、直接 auto-approved
+	const big = mk(7);
+	const bigOut = await requestHireApproval(big, config, [{ name: "n1" }, { name: "n2" }], timeout);
+	assert(bigOut.verdict.allowed === false, "7+2 超时应当拒绝（超出小额度）");
+	assert(bigOut.record.outcome === "denied-by-timeout", `7+2 超时的终态应是 denied-by-timeout，实际 ${bigOut.record.outcome}`);
+
+	let asked = 0;
+	const counting = async () => {
+		asked++;
+		return undefined;
+	};
+	const small = mk(7);
+	const smallOut = await requestHireApproval(small, config, [{ name: "n1" }], counting);
+	assert(smallOut.verdict.allowed === true, `7+1 应当放行，实际 ${smallOut.verdict.reason}`);
+	assert(asked === 0, `7+1 属于小额度，不该弹框（实际问了 ${asked} 次）`);
+	assert(smallOut.record.outcome === "auto-approved", `7+1 应当 auto-approved，实际 ${smallOut.record.outcome}`);
+
+	// 用户明确拒绝：一律拒，与额度无关。
+	const no = async () => false;
+	const midNo = await requestHireApproval(mk(7), config, [{ name: "n1" }, { name: "n2" }], no);
+	assert(midNo.verdict.allowed === false && midNo.record.outcome === "denied-by-user", `用户拒绝应当直接拦，实际 ${midNo.record.outcome}`);
+});
+
 // M14：条数必须和实际执行数一致。
 // 静态数自己源码里注册了几条，跟「跑了几条」对账 —— 少一条就说明有人忘了 await
 // （那样失败的用例会被当成 PASS 静默吞掉，正是报告里的毛病）。

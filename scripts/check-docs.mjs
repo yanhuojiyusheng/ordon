@@ -151,6 +151,23 @@ check("M14：README 写清 unit 的异步/对账口径", () => {
 	assert(!/join\(tmpdir\(\), "steward-unit"\)\s*;/.test(unit), "构建目录不能再按固定名写死");
 });
 
+// M14：审批的「小额度 / 超时 / 硬上限」在文档里必须写全，且与代码同源。
+check("M14：README 的审批说明与 hire.ts 的实际行为一致", () => {
+	const hire = read("src/hire.ts");
+	const types = read("src/types.ts");
+	for (const word of ["超时只在", "小额度", "自批", "denied-by-timeout", "组建团队"]) {
+		if (!["denied-by-timeout"].includes(word)) assert(readme.includes(word), `README 要提到「${word}」`);
+	}
+	assert(readme.includes("超时只在「≤30% 且总数 ≤8」的小额度时自批"), "README 要写明超时的降级条件");
+	// 终态要真的被写过（return 里出现），只出现在类型联合里等于没人会写它。
+	assert(/outcome: "denied-by-timeout"/.test(hire), "hire.ts 应有超时拒绝的终态（return 里要写出这个 outcome）");
+	assert(hire.includes("if (!verdict.needsApproval)"), "hire.ts 应对小额度免审");
+	assert(hire.includes("if (verdict.smallQuota)"), "hire.ts 应在超时时按小额度降级");
+	// 阈值必须与 types.ts 的默认值一致（文档里的 30% / 8 不是拍脑袋的数字）
+	assert(types.includes("growthApprovalThreshold: 0.3"), "默认增幅阈值应为 0.3");
+	assert(types.includes("absoluteApprovalThreshold: 8"), "默认总数阈值应为 8");
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${failed} 项失败`);
