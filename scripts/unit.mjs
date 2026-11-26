@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -30,7 +30,7 @@ if (!skipBuild) {
 const load = (file) => import(pathToFileURL(join(buildDir, file)).href);
 const { hireMembers, fireMembers, loadTeam, saveTeam, ensureDirs, assertCodename, findCodename, writeBoard, readBoard } =
 	await load("team.js");
-const { stewardPaths } = await load("paths.js");
+const { stewardPaths, wipeStewardState } = await load("paths.js");
 const { evaluateHire } = await load("hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
@@ -394,6 +394,23 @@ check("黑板：ensureDirs 建出空的 board.md，写入可读回", () => {
 	assert(readBoard(paths).includes("修 README"), "写回失败");
 });
 
+// ---- 清除全部设定 ----
+check("clear：新旧目录都删掉，别留下老 .steward/ 被回退逻辑读回来", () => {
+	const { dir, paths } = freshProject("wipe");
+	// 造点内容，确认不是只删空目录。
+	writeFileSync(join(paths.root, "team.json"), JSON.stringify({ members: { w1: {} } }));
+	mkdirSync(join(dir, ".steward"), { recursive: true });
+	writeFileSync(join(dir, ".steward", "team.json"), "{}");
+	const { removed } = wipeStewardState(dir);
+	assert(removed.length === 2, `应删两个位置，实际 ${removed.join(",")}`);
+	assert(!existsSync(paths.root), ".pi/steward 还在");
+	assert(!existsSync(join(dir, ".steward")), ".steward 还在");
+	// 幂等：再删一次不报错、返回空。
+	assert(wipeStewardState(dir).removed.length === 0, "第二次应该没东西可删");
+	// 不许伤到代码/别的插件状态。
+	assert(existsSync(join(dir, ".pi")), ".pi 目录被误删");
+});
+
 // ---- 编制草案（plan gate） ----
 check("草案：缺字段补默认值，不让一次小失误整单失败", () => {
 	const draft = normalizeDraft(
@@ -417,6 +434,12 @@ check("草案：校验卡住空计划、重名、坏 name、没写职责、指�
 		"t",
 	);
 	assert(validateDraft(ok).ok, "最小合法计划应通过");
+	// 步骤指派给 boss 自己是常态（验收、核对 diff），不能当「外人」拒掉。
+	const withBoss = normalizeDraft(
+		{ task: "t", members: [{ name: "w1", responsibility: "干活" }], steps: [{ title: "改", owner: "w1" }, { title: "核对 diff", owner: "boss" }] },
+		"t",
+	);
+	assert(validateDraft(withBoss).ok, `owner=boss 应放行：${JSON.stringify(validateDraft(withBoss))}`);
 	for (const [label, draft] of [
 		["重名", normalizeDraft({ task: "t", members: [{ name: "w1", responsibility: "a" }, { name: "w1", responsibility: "b" }] }, "t")],
 		["坏 name", normalizeDraft({ task: "t", members: [{ name: "阿 岩", responsibility: "a" }] }, "t")],
@@ -530,6 +553,26 @@ check("虚影：模型输出压成一行、去掉 markdown 标记", () => {
 	assert(visibleWidth(row) <= 90, `面板行溢出：${visibleWidth(row)} > 90`);
 	assert(row.includes("worker/core"), `角色/部门没显示：${row}`);
 	assert(row.includes("正在跑"), `虚影没显示：${row}`);
+});
+
+check("面板列间距：名字列 20 格 + 列间空格，不粘成一串", () => {
+	const row = panelRow(
+		{
+			codename: "小满",
+			name: "project-survey",
+			role: "worker",
+			department: "survey",
+			state: "running",
+			currentTool: "read",
+		},
+		120,
+	);
+	assert(row.includes("worker/survey"), `角色/部门粘连：${row}`);
+	// 名字列宽 20 之后，`小满(project-survey)` 正好 19 格宽，不该再被截断。
+	assert(!row.includes("project-su…"), `名字仍被截断：${row}`);
+	// 名字块与角色块之间至少要有一个空格分隔。
+	assert(!/project-survey\)worker/.test(row), `名字与角色粘在一起：${row}`);
+	assert(visibleWidth(row) <= 120, `面板行溢出：${visibleWidth(row)}`);
 });
 
 check("面板列宽：长部门名不能吃掉状态列", () => {

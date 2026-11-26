@@ -87,9 +87,15 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
             time.sleep(1)
             capture(screen)
             text = open(screen, encoding="utf-8").read()
-            if "编制计划" in text and "确认开工" in text:
+            # 必须看到弹框本身的两个记号：标题行 `┏ 编制计划 · 待确认` 与底部 `↑↓ 选择`。
+            # 只匹配「确认开工」会被 boss 自己写的正文命中（「确认开工后，我会…」），
+            # 于是 Enter 打在对话框还没出现的时候，等于什么都没选。
+            if "编制计划 · 待确认" in text and "选择 · Enter" in text:
                 snapshots["plan"] = text
-                tm("send-keys", "-t", TMUX_SESSION, "C-m")
+                # 弹框是异步挂上去的：抓屏那一瞬可能只渲染了一半，
+                # 直接发 Enter 会被编辑器吃掉（实测 e2e 就这样选了「继续聊」）。
+                time.sleep(1.5)
+                tm("send-keys", "-t", TMUX_SESSION, "Enter")
                 break
 
         # 初始团队组建必须弹框让用户点头（不是模型自己说了算）。

@@ -105,7 +105,18 @@ export interface StewardConfig {
 	approvalTimeoutMs: number;
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;
+	/**
+	 * 成员回执回到 boss 会话的方式。
+	 *
+	 * - `steer`（默认）—— 立即插进当前回合：boss 正在干活时也能当场看到「某某回来了」，
+	 *   不必等这一轮跑完。代价是可能打断 boss 正在写的长回复。
+	 * - `queue` —— 等这一轮结束再给 boss（pi 的 followUp 语义），回复完整但反馈慢。
+	 */
+	bossDelivery: BossDelivery;
 }
+
+/** 回执投递方式。 */
+export type BossDelivery = "steer" | "queue";
 
 export const DEFAULT_CONFIG: StewardConfig = {
 	rackSize: 6,
@@ -114,4 +125,5 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	absoluteApprovalThreshold: 8,
 	approvalTimeoutMs: 300_000,
 	stallTimeoutMs: 120_000,
+	bossDelivery: "steer",
 };

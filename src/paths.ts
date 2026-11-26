@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -65,6 +65,23 @@ export function stewardPaths(root: string): StewardPaths {
 		plan: join(base, "plan.md"),
 		board: join(base, "board.md"),
 	};
+}
+
+/**
+ * 清空一个项目的全部 steward 痕迹。
+ *
+ * 新旧两个位置都删：只删新的会留下老的 `.steward/` 让下次开机又读回来
+ * （`stewardRoot` 的回退逻辑会把它当老项目继续用）。
+ * 只动 steward 自己的目录，不碰 `.pi/` 下别的插件的文件。
+ */
+export function wipeStewardState(root: string): { removed: string[] } {
+	const removed: string[] = [];
+	for (const dir of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+		if (!existsSync(dir)) continue;
+		rmSync(dir, { recursive: true, force: true });
+		removed.push(dir);
+	}
+	return { removed };
 }
 
 /** 共享黑板路径（与 `StewardPaths.board` 同一个值，方便单独引入）。 */

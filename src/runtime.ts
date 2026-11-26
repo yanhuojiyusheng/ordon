@@ -28,6 +28,7 @@ import { requestHireApproval, type ApprovalRecord } from "./hire.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
+	type BossDelivery,
 	type Member,
 	type MemberCost,
 	type MemberStatus,
@@ -63,8 +64,8 @@ export interface StewardRuntimeOptions {
 	cwd: string;
 	/** 审批对话框；返回 undefined 表示超时或没有 UI。 */
 	confirm: (title: string, message: string, timeoutMs: number) => Promise<boolean | undefined>;
-	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）。 */
-	deliverToBoss: (text: string) => void;
+	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。 */
+	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
 	/** 状态或团队发生变化时的钩子，用于刷面板。 */
 	onChange?: () => void;
 	/** 卡死告警。 */
@@ -78,6 +79,8 @@ export interface StewardRuntimeOptions {
  */
 export class StewardRuntime {
 	readonly paths: StewardPaths;
+	/** 这个运行时绑定的项目根：换目录要重建，否则会写进上一个项目的团队。 */
+	readonly cwd: string;
 	readonly config: StewardConfig;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
@@ -105,6 +108,7 @@ export class StewardRuntime {
 	private consumedRevision = -1;
 
 	constructor(private readonly options: StewardRuntimeOptions) {
+		this.cwd = options.cwd;
 		this.paths = stewardPaths(options.cwd);
 		this.config = loadConfig(this.paths);
 		ensureDirs(this.paths);
@@ -402,6 +406,7 @@ export class StewardRuntime {
 		// 对话里一律用代号称呼人；name 是文件系统用的 id，不该露给用户看。
 		this.options.deliverToBoss(
 			`[reply from ${this.codenameOf(target)}] (task ${taskId}, report ${basename(reportPath)})\n${summary}`,
+			this.config.bossDelivery,
 		);
 	}
 
@@ -436,7 +441,7 @@ export class StewardRuntime {
 			? `[reply from ${event.from}] (越级上报）`
 			: `[reply from ${event.from}] (上报给 ${this.codenameOf(event.to)}）`;
 		if (event.to === "boss") {
-			this.options.deliverToBoss(`${header}\n${event.text}`);
+			this.options.deliverToBoss(`${header}\n${event.text}`, this.config.bossDelivery);
 			return;
 		}
 		// 收件人不在就算了：主管被开除后旧成员的报告无处可去。

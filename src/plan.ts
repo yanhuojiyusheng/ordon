@@ -62,6 +62,14 @@ export interface StoredPlan {
 
 const ROLE_SET = new Set<Role>(["boss", "manager", "worker", "reviewer", "planner"]);
 
+/**
+ * 步骤可以指派给 boss 自己。
+ *
+ * boss 的活（验收、核对 diff、收尾）本来就不该招人来做，草案里写 `owner: "boss"` 是常态；
+ * 以前把它当「外人」直接拒单，实测 boss 交一次计划就被打回，只能改口成「继续聊」。
+ */
+const SELF_OWNERS = new Set(["boss", "me", "self", "我"]);
+
 /** 把模型给的东西收成合法草案：缺字段补默认值，别让一次小失误整单失败。 */
 export function normalizeDraft(raw: unknown, task: string): PlanDraft {
 	const input = (raw ?? {}) as Partial<PlanDraft>;
@@ -113,7 +121,7 @@ export function validateDraft(draft: PlanDraft): { ok: true } | { ok: false; mes
 		}
 	}
 	for (const step of draft.steps) {
-		if (step.owner && !names.has(step.owner)) {
+		if (step.owner && !SELF_OWNERS.has(step.owner.toLowerCase()) && !names.has(step.owner)) {
 			return { ok: false, message: `步骤「${step.title}」指派给了不在草案成员里的人：${step.owner}` };
 		}
 	}

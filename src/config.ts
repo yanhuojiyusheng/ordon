@@ -27,7 +27,11 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 	if (raw === undefined) return { ...DEFAULT_CONFIG };
 	if (!isRecord(raw)) throw new ConfigError("config must be a JSON object", path);
 
-	const pickNumber = (key: keyof StewardConfig, min: number, int = false): number => {
+	type NumberKey = {
+		[K in keyof StewardConfig]: StewardConfig[K] extends number ? K : never;
+	}[keyof StewardConfig];
+
+	const pickNumber = (key: NumberKey, min: number, int = false): number => {
 		const value = raw[key];
 		const fallback = DEFAULT_CONFIG[key];
 		if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
@@ -42,6 +46,7 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
 		approvalTimeoutMs: pickNumber("approvalTimeoutMs", 1, true),
 		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
+		bossDelivery: raw.bossDelivery === "queue" ? "queue" : "steer",
 	};
 }
 

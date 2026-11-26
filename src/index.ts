@@ -1,9 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { agentFile, stewardPaths } from "./paths.js";
+import { agentFile, stewardPaths, wipeStewardState } from "./paths.js";
+import type { BossDelivery } from "./types.js";
 import { proposePlanDialog } from "./dialog.js";
-import { renderPlanConfirmation } from "./plan.js";
+import { renderPlanConfirmation, validateDraft } from "./plan.js";
 import { StewardRuntime } from "./runtime.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "./ui.js";
@@ -11,7 +12,20 @@ import { StewardUI } from "./ui.js";
 const VERSION = "0.3.0";
 
 /** `/steward` 的子命令白名单：首词命中才当子命令，否则整串当任务。 */
-const SUBCOMMANDS = new Set(["start", "init", "attach", "exit", "status", "hire", "fire", "cost"]);
+const SUBCOMMANDS = new Set([
+	"start",
+	"init",
+	"attach",
+	"exit",
+	"status",
+	"hire",
+	"fire",
+	"cost",
+	"clear",
+	"wipe",
+	"reset",
+	"delivery",
+]);
 
 /** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
 function parseRole(value: string | undefined): "boss" | "manager" | "worker" | "reviewer" | "planner" {
@@ -73,6 +87,7 @@ reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，�
    计划是**给你自己看的作战图**，成员只会收到你 talk 时派给它的那段话——所以计划可以写得细。
    这一轮**不要碰任何文件，也不要招人**（草案期 hire / talk 都会被硬拦）。
 2. 调 **propose_plan** 把计划交上去：members（要谁）+ steps（分几步、谁做、怎么算完成）+ acceptance。
+   steps 的 owner 可以写成员 name，也可以写 **boss**（你自己验收、核对 diff、收尾）。
    会弹一个确认框（确认开工 / 继续聊 / 取消）。用户选「继续聊」就把草案改一改再交；
    选「取消」就停下等新指令。**只有用户点了「确认开工」你才能招人派活。**
 3. 用 hire 工具（members 数组） 一次招齐。整批只弹一次审批框，
@@ -144,6 +159,14 @@ export default function (pi: ExtensionAPI) {
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
 
+	/** 停掉子进程、还原界面、丢掉内存里的运行时；下次 `/steward` 会从磁盘重新开张。 */
+	const resetAll = (): void => {
+		ui?.exit();
+		runtime?.stop();
+		runtime = undefined;
+		ui = undefined;
+	};
+
 	const ensureRuntime = (ctx: ExtensionContext): StewardRuntime => {
 		if (!runtime) {
 			runtime = new StewardRuntime({
@@ -160,11 +183,13 @@ export default function (pi: ExtensionAPI) {
 						if (timer) clearTimeout(timer);
 					}
 				},
-				deliverToBoss: (text) => {
+				deliverToBoss: (text, delivery: BossDelivery = "steer") => {
 					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
 					// sendUserMessage 是同步投递；会话已换掉时它自己会抛，这里兜住异常即可。
 					try {
-						pi.sendUserMessage(text, { deliverAs: "followUp" });
+						// steer = 立即插进当前回合（默认）；queue = 等 boss 这一轮跑完再给。
+						// 用户希望「某某回来了」能当场看到，而不是变成一行 Follow-up: 排队提示。
+						pi.sendUserMessage(text, { deliverAs: delivery === "queue" ? "followUp" : "steer" });
 					} catch {
 						// 没有收件人（会话已关闭/切换）：丢掉这条回复，别让后台任务崩掉进程。
 					}
@@ -188,6 +213,8 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		// 换工作目录后旧运行时指向的是上一个项目的 .pi/steward，立刻丢掉。
+		if (runtime && runtime.cwd !== ctx.cwd) resetAll();
 		lastCtx = ctx;
 		// 草案 / 已确认计划跨压缩、跨切树都要活下来：先读 durable entry，再退回 plan.md。
 		const restored = readPlanEntry(ctx);
@@ -225,7 +252,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|cost；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|cost|delivery|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);
@@ -296,6 +323,58 @@ export default function (pi: ExtensionAPI) {
 					}
 					const result = await runtime.hire(parseHireArgs(rest));
 					ctx.ui.notify(result.message, result.ok ? "info" : "error");
+					return;
+				}
+				case "delivery": {
+					// 让用户能当场切换「回执是插进当前回合还是排队」。写进 config.json，重启也有效。
+					const want = (args[1] ?? "").trim();
+					const runtimeNow = ensureRuntime(ctx);
+					if (want !== "steer" && want !== "queue") {
+						ctx.ui.notify(`当前回执方式：${runtimeNow.config.bossDelivery}（用法：/steward delivery steer|queue）`, "info");
+						return;
+					}
+					const path = runtimeNow.paths.config;
+					let raw: Record<string, unknown> = {};
+					try {
+						raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+					} catch {
+						// 没有配置文件 / 坏掉：从空对象重写，后面就是一份合法的新配置。
+					}
+					raw.bossDelivery = want;
+					writeFileSync(path, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+					// 运行时是一次性读配置的：直接改字段，避免为一次切换重建整个池。
+					(runtimeNow.config as { bossDelivery: string }).bossDelivery = want;
+					ctx.ui.notify(
+						want === "steer"
+							? "回执改成 steer：boss 干活时也会立刻插入（当场看到）"
+							: "回执改成 queue：等 boss 这一轮结束再给（不再是 Follow-up 提示）",
+						"info",
+					);
+					return;
+				}
+				case "clear":
+				case "wipe":
+				case "reset": {
+					// 先停掉子进程再删目录：反过来的话 rack 正在写的会话文件会在删除中途复活。
+					const root = stewardPaths(ctx.cwd).root;
+					if (!existsSync(root)) {
+						ctx.ui.notify(`没有可清的状态（${root} 不存在）`, "info");
+						return;
+					}
+					const ok = await ctx.ui.confirm(
+						"清除全部 steward 设定？",
+						`将删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。\n代码与 git 历史不受影响，清完等于重新开张。`,
+					);
+					if (!ok) {
+						ctx.ui.notify("已取消，什么都没删", "info");
+						return;
+					}
+					// 顺序要紧：先停子进程（否则 rack 边删边写），再还原界面，最后删目录。
+					resetAll();
+					// 会话里的草案 entry 也得盖墓碑，否则下次 session_start 会把删掉的计划恢复回来。
+					writePlanEntry(pi, { draft: undefined, phase: "idle" });
+					const { removed } = wipeStewardState(ctx.cwd);
+					ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
 					return;
 				}
 				case "cost": {
@@ -454,7 +533,7 @@ export default function (pi: ExtensionAPI) {
 				Type.Array(
 					Type.Object({
 						title: Type.String({ description: "这一步做什么" }),
-						owner: Type.Optional(Type.String({ description: "归谁做（成员 name）" })),
+						owner: Type.Optional(Type.String({ description: "归谁做：成员 name，或 boss（你自己验收/核对）" })),
 						done: Type.Optional(Type.String({ description: "怎么算这步做完了" })),
 					}),
 				),
@@ -470,6 +549,12 @@ export default function (pi: ExtensionAPI) {
 			if (draft.members.length === 0 && draft.steps.length === 0) {
 				const message = "草案太空了：至少要写 steps（要做什么）或 members（需要谁）。";
 				return { content: [{ type: "text", text: message }], details: { ok: false } };
+			}
+			// 先自检再弹框：结构性错误（step 指派给不在名单里的人、没写 responsibility）
+			// 弹了框也只是白让用户点一次「确认」，然后回一句「确认失败」。
+			const preflight = validateDraft(draft);
+			if (!preflight.ok) {
+				return { content: [{ type: "text", text: `草案还没成型：${preflight.message}` }], details: { ok: false } };
 			}
 			writePlanEntry(pi, { draft, phase: "drafting" });
 			const decision = await proposePlanDialog(ctx, "编制计划 · 待确认", renderPlanConfirmation(draft));

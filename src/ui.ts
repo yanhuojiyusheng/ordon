@@ -339,14 +339,24 @@ function col(text: string, width: number): string {
 }
 
 /**
- * 面板左半边（不含 `┃● `）：`阿岩(yan)         worker/core          running · bash`。
+ * 面板左半边（不含 `┃● `）：`阿岩(yan)            worker/core        running · bash`。
  *
- * 每一列都定宽截断：以前直接 `padEnd`，部门名一长（`reviewer/workspace-inspection`）
- * 就吃掉后面的状态列，实测渲染成 `reviewer/workspace-inspectionrunning`。
+ * 每一列都定宽截断，列与列之间留 `COL_GAP` 个空格：以前直接贴着排，
+ * 名字一长就渲染成 `小满(project-su…worker/survey`，看着像一整串。
+ *
+ * 名字列给到 20 格：`小满(project-survey)` 这类「代号 + 长 name」是最常见的样式，
+ * 16 格会把 name 截成 `project-su…`（实测截图就是这样）。
  */
+export const NAME_COL = 20;
+export const ROLE_COL = 20;
+export const STATE_COL = 9;
+/** 列间距：两格，够把 `)` 和 `/` 分开，又不至于挤掉右边的虚影。 */
+export const COL_GAP = 2;
+
 export function headOf(row: PanelRow, _icon?: string): string {
 	const tool = row.currentTool ? ` · ${row.currentTool}` : "";
-	return `${col(`${row.codename}(${row.name})`, 16)}${col(`${row.role}/${row.department}`, 20)}${col(row.state, 9)}${tool}`;
+	const gap = " ".repeat(COL_GAP);
+	return `${col(`${row.codename}(${row.name})`, NAME_COL)}${gap}${col(`${row.role}/${row.department}`, ROLE_COL)}${gap}${col(row.state, STATE_COL)}${tool}`;
 }
 
 /** 一个成员行右侧虚影能用的宽度：先保证左侧信息，再按比例给虚影。 */
