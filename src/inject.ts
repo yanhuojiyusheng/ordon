@@ -1,109 +1,152 @@
 /**
- * boss 侧的状态注入（仿 pi-goal-x 的 `context_with_system` 做法）。
+ * boss 侧的状态块（仿 pi-goal-x 的 `context_with_system` + `LiveTailRetention`）。
  *
- * 为什么不让 boss 自己去读 `.pi/steward/team.json`：
- * 读文件会消耗上下文、也容易被它忘掉；而「现在有几个人、谁在跑、下一步该做什么」
- * 是每一轮都该知道的。这里在每次请求尾部插一条 `display:false` 的 custom 消息，
- * 不落盘、不在界面上刷屏，模型却每次都能看到。
+ * 三个原则，都是为了「不要每个请求都塞一份新的」：
  *
- * 这是纯函数模块：输入团队与任务，输出那段文本，方便单测。
+ * 1. **一块、一个位置、一个 run 内冻结**（见 `retention.ts`）。
+ *    run 开始时按当时的状态算出块，之后每个请求都在同一位置重放同一份文本——
+ *    这样每个请求都是上一个请求的**字面前缀延展**，隐式 prompt cache 能一路命中。
+ * 2. **状态真变了才重锚**：成员开始/结束干活、工具跑完、boss 亲自动手、卡死告警。
+ *    同一轮工具调用里 boss 连读 20 个文件，块一个字都不变。
+ * 3. **没事就不注入**：不在模式里、任务已收尾、没有成员也没有可提醒的事 → 完全不注入。
+ *
+ * 内容形状参考 pi-goal-x 的 `[PI GOAL …]`：头部写「这是什么」，正文按
+ * `[RULES]` / `[TEAM]` / `[BOARD]` / `[NOW]` 分段，用户内容一律 XML 包裹并转义。
+ *
+ * 这是纯函数模块：输入状态，输出文本，方便单测。
  */
 
 import type { Member, MemberStatus, Team } from "./types.js";
 
-/** 注入块里显示的团队快照。 */
+/** 块里显示的团队快照。 */
 export interface InjectInput {
-	/** 当前任务（进入模式时由 `/steward <任务>` 给出）。 */
 	task?: string;
 	team: Team;
-	/** 各成员当前状态（来自 StatusTracker）。 */
 	statuses: MemberStatus[];
-	/** 共享黑板文本（可能为空）。 */
 	board?: string;
 	/** boss 上一轮是否亲自动手改过文件。 */
 	selfEdit?: { tool: string; path?: string };
 	/** 是否已经出过编制计划（首轮为 false）。 */
 	planned?: boolean;
+	/** 是否已经收尾（boss 调了 finish）。 */
+	finished?: boolean;
+	/** 卡死告警（来自 StatusTracker）。 */
+	stalls?: string[];
 }
 
-/** 状态块里一行的成员摘要。 */
-function memberLine(status: MemberStatus, member: Member | undefined): string {
-	const who = member ? `${member.codename}(${member.name})` : status.name;
-	const where = member ? `${member.role}/${member.department}` : "?";
-	const doing = status.currentTool ? ` 正在 ${status.currentTool}` : "";
-	const note = status.note ? ` 备注：${status.note}` : "";
-	return `- ${who} · ${where} · ${status.state}${doing}${note}`;
+/** 块 + 它属于哪个 scope（scope 变就重锚）。 */
+export interface StewardState {
+	state: string;
+	scope: string;
+	reanchor?: boolean;
 }
 
-/**
- * 一段 XML 包裹的载荷，防止用户内容把标签提前闭合。
- *
- * 与 pi-goal-x 的 `escapePromptPayload` 同理：`& < >` 三个字符转义后，
- * 内容里再出现 `</objective>` 也只会是纯文本。
- */
+/** 一段 XML 包裹的载荷，防止用户内容把标签提前闭合。 */
 export function escapePromptPayload(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** 成员一行：谁、干什么、现在什么状态。 */
+function memberLine(status: MemberStatus, member: Member | undefined): string {
+	const who = member ? `${member.codename}(${member.name})` : status.name;
+	const where = member ? `${member.role}/${member.department}` : "?";
+	const doing = status.currentTool ? ` · 正在 ${status.currentTool}` : "";
+	const note = status.note ? ` · ${status.note}` : "";
+	return `- ${who} · ${where} · ${status.state}${doing}${note}`;
+}
+
+/** 有活的成员（running 或 stuck）优先排前面，其余按名字。 */
+function orderStatuses(statuses: MemberStatus[]): MemberStatus[] {
+	const weight = (s: MemberStatus): number => (s.state === "running" ? 0 : s.state === "stuck" ? 1 : s.state === "dead" ? 2 : 3);
+	return [...statuses].sort((a, b) => weight(a) - weight(b) || a.name.localeCompare(b.name));
+}
+
 /**
- * 拼出这一轮的状态块。
+ * 拼出这一轮的状态块；返回 undefined 表示「这一轮没什么好说的，别注入」。
  *
- * 形状与 DESIGN.md 一致：
+ * 形状：
  * ```
- * [STEWARD ACTIVE task=… team=N]
+ * [STEWARD ACTIVE task=… team=N running=M planned=yes/no]
  * <objective>…</objective>
- * <team>…</team>
+ * [TEAM]
+ * - 阿岩(yan) · reviewer/docs · running · 正在 bash
+ * [BOARD]
  * <board>…</board>
- * <next>…</next>
+ * [NOW]
+ * 现在没有人干活：要么 talk 派活，要么收尾。
  * ```
- * 团队为空、或还没出编制计划时，`<next>` 会明确要求先出编制计划——这是 v0.3
- * 最想纠正的旧毛病（boss 绕过组队自己动手）。
  */
-export function buildStewardContext(input: InjectInput): string {
-	const { task, team, statuses } = input;
+export function buildStewardState(input: InjectInput): StewardState | undefined {
+	const { team, statuses } = input;
 	const members = Object.values(team.members);
 	const running = statuses.filter((s) => s.state === "running").length;
-	const lines: string[] = [];
-
-	lines.push(`[STEWARD ACTIVE task=${task ? escapePromptPayload(task) : "(none)"} team=${members.length}]`);
-	if (task) lines.push(`<objective>\n${escapePromptPayload(task)}\n</objective>`);
-
-	if (members.length === 0) {
-		lines.push("<team>\n(空：还没有招人)\n</team>");
-	} else {
-		const byStatus = new Map(statuses.map((s) => [s.name, s]));
-		const rows = members.map((m) => {
-			const status =
-				byStatus.get(m.name) ?? ({ name: m.name, state: "idle", lastEventAt: 0 } satisfies MemberStatus);
-			return memberLine(status, m);
-		});
-		lines.push(`<team members=${members.length} running=${running}>\n${rows.join("\n")}\n</team>`);
+	const stalled = (input.stalls ?? []).filter(Boolean);
+	// 收尾之后只剩「确认收尾」这一句，不再催活。
+	if (input.finished) {
+		return {
+			state: `[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。`,
+			scope: "finished",
+		};
 	}
-
-	const board = (input.board ?? "").trim();
-	if (board) lines.push(`<board>\n${escapePromptPayload(board)}\n</board>`);
 
 	const next: string[] = [];
 	if (!input.planned) {
 		next.push(
 			members.length === 0
-				? "第一轮先出编制计划：这个任务要招几个人、分别干什么、怎么验收。用 hire({ members: [...] }) 一次招齐（整批只弹一次审批），然后 talk 派活。"
+				? "第一轮先出编制计划：这个任务要招几个人、分别干什么、怎么验收，然后 hire({members:[…]}) 一次招齐。"
 				: "你还没把编制计划说出来：先写清楚谁负责什么、怎么验收，再 talk 派活。",
 		);
 	}
 	if (members.length === 0) {
-		next.push("团队现在是空的：不要自己动手改文件，先招人。");
+		// 只有真接了活才催招人；连任务都没有时这句只是噪音。
+		if (input.task) next.push("团队是空的：不要自己动手改文件，先招人。");
 	} else if (running === 0) {
-		next.push("现在没有人干活：要么 talk 派活，要么收尾并写 note。");
+		next.push("现在没有人干活：要么 talk 派活，要么收尾并调 finish。");
 	}
+	for (const stall of stalled) next.push(stall);
 	if (input.selfEdit) {
 		const where = input.selfEdit.path ? ` (${input.selfEdit.path})` : "";
 		next.push(`你刚刚亲自动手用了 ${input.selfEdit.tool}${where}：这类活应该派给成员，报告里会记一笔。`);
 	}
-	if (next.length === 0) next.push("按计划推进：派活、验收、写 note 收尾。");
-	lines.push(`<next>\n${next.join("\n")}\n</next>`);
 
-	return lines.join("\n");
+	// 没有任何要说的事：不注入，省下这一份的体积与缓存破坏。
+	if (next.length === 0 && members.length === 0 && !input.task) return undefined;
+
+	const lines: string[] = [];
+	const flags = [`team=${members.length}`, `running=${running}`, `planned=${input.planned ? "yes" : "no"}`];
+	lines.push(`[STEWARD ACTIVE${input.task ? ` task=${escapePromptPayload(input.task)}` : ""} ${flags.join(" ")}]`);
+
+	if (input.task) lines.push(`<objective>\n${escapePromptPayload(input.task)}\n</objective>`);
+
+	if (members.length > 0) {
+		const byStatus = new Map(statuses.map((s) => [s.name, s]));
+		const rows = orderStatuses(
+			members.map((m) => byStatus.get(m.name) ?? ({ name: m.name, state: "idle", lastEventAt: 0 } satisfies MemberStatus)),
+		).map((s) => memberLine(s, team.members[s.name]));
+		lines.push(`[TEAM]\n${rows.join("\n")}`);
+	}
+
+	const board = (input.board ?? "").trim();
+	if (board) lines.push(`[BOARD]\n<board>\n${escapePromptPayload(board)}\n</board>`);
+
+	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
+
+	// scope 里带上「会影响块内容的每一个因素」：变了就重锚。
+	const scope = [
+		input.planned ? "plan" : "noplan",
+		input.selfEdit ? `self:${input.selfEdit.tool}` : "",
+		stalled.length > 0 ? `stall:${stalled.length}` : "",
+		members.map((m) => `${m.name}:${m.role}`).join(","),
+		statuses.map((s) => `${s.name}:${s.state}:${s.currentTool ?? ""}`).join(","),
+		board.length,
+	].join("|");
+
+	return { state: lines.join("\n"), scope };
+}
+
+/** 兼容旧调用点：只要块文本。 */
+export function buildStewardContext(input: InjectInput): string {
+	return buildStewardState(input)?.state ?? "";
 }
 
 /** 只有 boss 才需要看到状态块（成员有自己的角色 prompt）。 */

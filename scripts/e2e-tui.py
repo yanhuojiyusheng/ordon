@@ -99,6 +99,7 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
             if "┏ steward ·" in snapshots["entered"]:
                 break
 
+        snapshots["early"] = snapshots["entered"]
         # 等有人真的开始干活，再按 esc。
         # 注意：面板每 15 秒才重绘一次，而「状态行」(setStatus) 是每次事件都刷的，
         # 所以这里两条线索都认：状态行的 `N 运行中` 或面板里的 running。
@@ -201,6 +202,20 @@ def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
     return True, f"先讲计划：{plan_text}"
 
 
+def session_block_count(cwd: str) -> int:
+    """数一数会话文件里落盘的注入块（应为 0：块只在请求里重放）。"""
+    sessions_root = os.environ.get("PI_SESSION_ROOT") or os.path.expanduser("~/.pi/agent/sessions")
+    tag = "--" + cwd.strip("/").replace("/", "-") + "--"
+    folder = os.path.join(sessions_root, tag)
+    if not os.path.isdir(folder):
+        return -1
+    files = sorted((f for f in os.listdir(folder) if f.endswith(".jsonl")), reverse=True)
+    if not files:
+        return -1
+    body = open(os.path.join(folder, files[0]), encoding="utf-8").read()
+    return body.count("[STEWARD ACTIVE")
+
+
 def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
     results: list[tuple[str, bool, str]] = []
 
@@ -277,6 +292,15 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         "回执用代号而不是内部 name",
         not bad,
         f"漏出了内部 name：{bad}" if bad else f"对话里只用代号：{list(everyone.values())}",
+    )
+
+    # 注入块是「请求级」的：每个请求在固定位置重放一份，绝不落盘。
+    # 落盘 = 每次请求都往历史里加一条，会话文件会随轮次线性膨胀（这正是要修的问题）。
+    persisted = session_block_count(cwd)
+    add(
+        "注入块不落盘（只重放，不进历史）",
+        persisted == 0,
+        f"会话文件里 `[STEWARD ACTIVE` 出现 {persisted} 次（应为 0）",
     )
 
     # 编制计划必须先于第一次 hire 出现。

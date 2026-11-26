@@ -14,7 +14,7 @@ import {
 	writeBoard,
 } from "./team.js";
 import { RackPool } from "./host.js";
-import { buildStewardContext } from "./inject.js";
+import { type StewardState, buildStewardState } from "./inject.js";
 import { StatusTracker } from "./status.js";
 import { requestHireApproval, type ApprovalRecord } from "./hire.js";
 import {
@@ -83,6 +83,12 @@ export class StewardRuntime {
 	private planned = false;
 	private selfEdit: { tool: string; path?: string; at: number } | undefined;
 	private selfEditCount = 0;
+	/** 卡死告警缓冲：注入块消费一次就清空，不重复念叨。 */
+	private stallNotes: string[] = [];
+	/** 收尾标记：调过 finish 后块只留「已收尾」。 */
+	private finished = false;
+	/** 上次被注入块消费时的任务状态版本号，用于判断「状态真变了」。 */
+	private consumedRevision = -1;
 
 	constructor(private readonly options: StewardRuntimeOptions) {
 		this.paths = stewardPaths(options.cwd);
@@ -94,7 +100,10 @@ export class StewardRuntime {
 			this.paths,
 			this.config,
 			() => this.options.onChange?.(),
-			(status) => this.options.onStuck?.(status),
+			(status) => {
+				this.stallNotes.push(`${status.name} 已经 ${status.note ?? "好久"}没动静了：问一下或者换人。`);
+				this.options.onStuck?.(status);
+			},
 		);
 	}
 
@@ -533,21 +542,49 @@ export class StewardRuntime {
 		return this.task;
 	}
 
-	/** 本轮的 boss 状态块（注入用）。 */
-	promptContext(): string {
-		return buildStewardContext({
+	/**
+	 * 本轮的 boss 状态块（注入用）。
+	 *
+	 * 返回 undefined = 这一轮不用注入。调用方把 undefined 交给 `LiveContext.apply`，
+	 * 它会顺手清掉上一轮保留的副本。
+	 */
+	stewardState(): StewardState | undefined {
+		const state = buildStewardState({
 			task: this.task,
 			team: this.team,
 			statuses: this.tracker.all(),
 			board: this.readBoard(),
 			planned: this.planned,
 			selfEdit: this.recentSelfEdit(),
+			finished: this.finished,
+			stalls: this.stallNotes,
 		});
+		if (state) {
+			// 提醒只给一次：真的被注入出去了才清空。
+			this.stallNotes = [];
+			this.consumedRevision = this.tracker.revisionCount;
+		}
+		return state;
+	}
+
+	/** 状态是否变过（没被注入块消费过的事件）。 */
+	get stateDirty(): boolean {
+		return this.tracker.revisionCount !== this.consumedRevision;
 	}
 
 	/** boss 已经出过编制计划（团队非空 + 至少派过一次活）。 */
 	markPlanned(): void {
 		this.planned = true;
+	}
+
+	/** 收尾：不再催活。 */
+	finish(): void {
+		this.finished = true;
+		this.options.onChange?.();
+	}
+
+	get isFinished(): boolean {
+		return this.finished;
 	}
 
 	/** 读共享黑板（全队可见）。 */

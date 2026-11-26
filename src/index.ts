@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { agentFile, stewardPaths } from "./paths.js";
 import { StewardRuntime } from "./runtime.js";
+import { LiveContext } from "./retention.js";
 import { StewardUI } from "./ui.js";
 
 const VERSION = "0.3.0";
@@ -74,7 +75,8 @@ reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，�
    talk 立刻返回 taskId，不要空等；多条活并行派给不同的人。
 4. 需要审的时候把活派给 reviewer，让它先跑测试再回话。
 5. 成员的结论会以「[reply from <codename>] (task …)」的形式回到这里。读它：合格就收尾，不合格就 talk 让它返工。
-6. 收尾：用 note 给每人写「干了什么 / 现在什么状态 / 下一步 / 坑」，并把结论回给用户。
+6. 收尾：用 note 给每人写「干了什么 / 现在什么状态 / 下一步 / 坑」，然后**调 finish 工具**，
+   再把结论回给用户。调了 finish 之后提示里不会再催你派活。
 
 ## 共享黑板
 
@@ -399,6 +401,36 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	/**
+	 * 宣告收尾：之后注入块只留「已收尾」一句，不再催派活。
+	 *
+	 * 为什么要这个工具：注入块是「停下来才更新」的，模型如果没法明确说「这件事完了」，
+	 * 提示只能一直催它派活 —— 它会去干没必要的活。
+	 */
+	pi.registerTool({
+		name: "finish",
+		label: "Finish",
+		description: "收尾：这件事做完了就调它。之后不再催你派活，也不再往上下文里注入团队状态（只留一句「已收尾」）。",
+		parameters: Type.Object({
+			summary: Type.Optional(Type.String({ description: "一句话说明最终结果（可选，会显示给你看）" })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			lastCtx ??= ctx;
+			const runtime = ensureRuntime(ctx);
+			runtime.finish();
+			const summary = params.summary?.trim();
+			return {
+				content: [
+					{
+						type: "text",
+						text: summary ? `已收尾：${summary}` : "已收尾。",
+					},
+				],
+				details: { ok: true, summary },
+			};
+		},
+	});
+
 	// 进入 steward 模式后，把 boss 人设追加到系统提示里；退出即消失（每次 run 重新拼）。
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!ui?.inMode) return;
@@ -415,31 +447,45 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	/**
-	 * 每轮请求前插一条隐藏的状态块（仿 pi-goal-x）。
+	 * 隐藏状态块（仿 pi-goal-x 的 one block / one position）。
 	 *
-	 * 用 custom 消息而不是改 system prompt：`display:false` 不会刷屏，也不落盘，
-	 * 每轮重新生成，所以面板上看到的团队状态与模型看到的一致。
+	 * 块在一个 run 内冻结、在固定位置重放，只有两种时候重新锚定：
+	 *   - `agent_settled`：模型停下来了，下一个请求按最新状态重算；
+	 *   - 状态真变了（成员开始/结束干活、工具跑完、boss 亲自动手、卡死）。
+	 * 这样同一轮里的几十次工具调用不会把块重复几十遍，prompt 前缀也能整段命中缓存。
 	 */
-	pi.on("context_with_system", (event) => {
-		if (!ui?.inMode || !runtime) return;
-		const block = runtime.promptContext();
-		return {
-			messages: [
-				...event.messages,
-				{
-					role: "custom" as const,
-					customType: "steward-context",
-					content: block,
-					display: false,
-					timestamp: 0,
-				},
-			],
-		};
+	const live = new LiveContext();
+	const sessionKey = (ctx: { sessionManager?: { getSessionId?: () => string } }): string => {
+		// 没有 session id 时退化成单键：块照样正确，只是重锚更频繁。
+		try {
+			return ctx.sessionManager?.getSessionId?.() ?? "unidentified";
+		} catch {
+			return "unidentified";
+		}
+	};
+	pi.on("context_with_system", (event, ctx) => {
+		if (!ui?.inMode || !runtime) {
+			live.clear();
+			return;
+		}
+		// 状态变了就重锚；同一轮里没人动过就继续重放同一份（保住缓存前缀）。
+		const dirty = runtime.stateDirty;
+		const fresh = runtime.stewardState() ?? null;
+		const key = sessionKey(ctx);
+		if (fresh && (dirty || live.stateOf(key) === undefined)) live.clear();
+		return { messages: live.apply(key, event.messages, fresh) };
 	});
 
 	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
 	pi.on("tool_execution_end", () => ui?.refresh());
-	pi.on("agent_settled", () => ui?.refresh());
+	pi.on("agent_settled", () => {
+		ui?.refresh();
+		// 一个 run 结束：下一个请求按最新状态重新锚定。
+		live.clear();
+	});
+	// 历史被改写（压缩 / 切换会话树）后旧锚点失效，直接丢掉。
+	pi.on("session_compact", () => live.clear());
+	pi.on("session_tree", () => live.clear());
 	// 成员吐字时面板右边的「虚影」要动，所以流式文本也得触发重绘。
 	pi.on("message_update", (event) => {
 		if (event.message.role === "assistant") ui?.refresh();

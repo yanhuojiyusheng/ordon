@@ -17,6 +17,8 @@ export class StatusTracker {
 	private activeTools = new Map<string, number>();
 	private stuckWarned = new Set<string>();
 	private timer: NodeJS.Timeout | undefined;
+	/** 自上次被注入块消费以来发生过的事件数（注入层据此判断要不要重锚）。 */
+	private revision = 0;
 
 	constructor(
 		private readonly paths: StewardPaths,
@@ -34,6 +36,11 @@ export class StatusTracker {
 	stop(): void {
 		if (this.timer) clearInterval(this.timer);
 		this.timer = undefined;
+	}
+
+	/** 状态版本号：每发生一次事件就 +1。 */
+	get revisionCount(): number {
+		return this.revision;
 	}
 
 	get(name: string): MemberStatus | undefined {
@@ -59,6 +66,7 @@ export class StatusTracker {
 	private flush(status: MemberStatus, persist = true): void {
 		this.states.set(status.name, status);
 		if (persist) setStatus(this.paths, status);
+		this.revision += 1;
 		this.onChange();
 	}
 
@@ -109,6 +117,8 @@ export class StatusTracker {
 				this.activeTools.set(name, running);
 				if (running === 0) delete status.currentTool;
 				status.lastEventAt = now;
+				// 一次工具结束就是一次真实的状态变化：注入块该重锚，好让 boss 立刻看到结果。
+				this.revision += 1;
 				break;
 			}
 			case "text_delta": {
@@ -124,6 +134,7 @@ export class StatusTracker {
 			case "agent_end":
 			case "settled": {
 				if (event.kind === "settled") {
+					this.revision += 1;
 					status.state = "idle";
 					status.lastEventAt = now;
 					delete status.runStartedAt;
@@ -192,6 +203,7 @@ export class StatusTracker {
 			this.stuckWarned.add(status.name);
 			setStatus(this.paths, status);
 			this.states.set(status.name, status);
+			this.revision += 1;
 			freshlyStuck.push(status);
 			this.onStuck(status);
 		}
