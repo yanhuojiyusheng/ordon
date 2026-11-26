@@ -7,7 +7,7 @@
 | --- | --- | --- | --- |
 | H1 | 已接受风险（用户裁定）：只读是角色约定，不是文件系统强制 | `scripts/check-docs.mjs` → `H1：README 写明「只读是约定，不是沙箱」并列出后果`、`H1：docs/DESIGN.md 同样写明只读是约定`、`H1：文档里的 reviewer/manager 工具表与 ROLE_TOOLS 一致（都含 bash、都不含 write/edit）` | 删风险段 → 红 |
 | H2 | 已修：前台统一授权（`src/authz.ts:authorize`），越权一律拒 | `pnpm unit` → `H2：主管不能解雇别的部门的人`、`H2：主管不能给越权部门的人写交接笔记`、`H2：主管往别的部门招人被拒，往自己部门招人放行`、`H2：worker 没有管理权限…`、`H2：主管不能开除自己或别的主管` | `authorize` 直接放行 → 5 条全红 |
-| H3 | 已修：解雇即代次+1，同名重招是新会话（`generation` / `retired`） | `pnpm unit` → `H3：解雇后同名重招是新人——代次+1、换新建 session 文件`、`H3：旧代次的事件不会进入新成员的面板状态`；`pnpm probe:generation`（真起 rack，4/4） | 代次固定 1 / 不 dispose → 红（探针报「新人知道旧人的暗号」） |
+| H3 | 已修：解雇即代次+1，同名重招是新会话（`generation` / `retired`）；旧代次事件在 `onMemberEvent` 里丢弃 | `pnpm unit` → `H3：解雇后同名重招是新人——代次+1、换新建 session 文件`、`H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）`（投真事件给 `runtime.pool.eventHandlers`，不再在测试里重写判据）；`pnpm probe:generation`（真起 rack，4/4） | 代次固定 1 → 红；删掉 `src/runtime.ts` 的代次过滤 → 红（「第 1 代的事件串到了第 2 代面板上」）；判据改成 `>=` → 红；连无代次帧也丢 → 红（协议兼容） |
 | H4 | 已修：终态三态 done/unknown/failed，失败带 error，不再折叠成 done | `pnpm unit` → `H4：报告三态…`、`H4：宿主把「超时 / 报错 / 没正文」翻成三种结局`；`pnpm probe:terminal`（真起 rack，8/8） | 超时判 unknown → 红 |
 | H5 | 已修：`pi.on("input")` 只认 `source === "interactive"` | `pnpm unit` → `H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入`、`H5：没有可接活的成员时，用户的话退回 boss` | 删来源判断 → 红 |
 | M1 | 已修：审批后落盘前重读花名册复核（额度/重名/申请方） | `pnpm unit` → `M1：两批并发招聘不会一起越过硬上限`、`M1：审批之后队伍被改过，提交前会复核` | 跳过复核 → 红 |
@@ -33,7 +33,7 @@
 | --- | --- |
 | `pnpm typecheck` | exit 0 |
 | `pnpm unit` | 83 项全部通过（0 FAIL） |
-| `pnpm check:docs` | 12 项全部通过 |
+| `pnpm check:docs` | 15 项全部通过 |
 | `pnpm e2e --budget 340` | 25 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 PASS |
 | `pnpm probe:insert` | 4 PASS |

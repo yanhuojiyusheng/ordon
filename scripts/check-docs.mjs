@@ -209,6 +209,21 @@ check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 	assert(readme.includes("pnpm check:docs"), "要说明这张表由 check:docs 校验");
 });
 
+// 收尾门禁表里的数字必须是真的（上一版写着 12 项，实际 14 项 —— 陈旧记录被审计抓到）。
+check("结案表：门禁表里的统计数字与实测一致", () => {
+	const table = read("docs/REVIEW-RESOLUTION.md");
+	const unitCount = (read("scripts/unit.mjs").match(/^\s*await check\(/gm) ?? []).length;
+	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
+	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
+	assert(table.includes(`| \`pnpm unit\` | ${unitCount} 项全部通过`), `门禁表写的 unit 条数与脚本不一致（应为 ${unitCount}）`);
+	assert(table.includes(`| \`pnpm check:docs\` | ${docsCount} 项全部通过`), `门禁表写的 check:docs 条数与脚本不一致（应为 ${docsCount}）`);
+	assert(table.includes(`${e2eCount} PASS`), `门禁表写的 e2e 条数与脚本不一致（应为 ${e2eCount}）`);
+	// 「14」这类裸数字容易被顺手改错：至少要求这三行都在。
+	for (const key of ["`pnpm unit`", "`pnpm check:docs`", "`pnpm e2e --budget 340`"]) {
+		assert(table.includes(key), `门禁表缺少 ${key} 这一行`);
+	}
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${failed} 项失败`);

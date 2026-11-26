@@ -397,7 +397,13 @@ export class RackPool implements Host {
 	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string }>();
 	/** 成员 → 代次（H3）。换代次时先让 rack dispose 旧会话，避免新人继承旧账。 */
 	private generations = new Map<string, number>();
-	private eventHandlers: Array<(member: string, event: { kind: string; [k: string]: unknown }) => void> = [];
+	/**
+	 * 成员事件订阅者（runtime 在 start() 里注册的那批）。
+	 *
+	 * 特意不是 private：单测要能「真的投一条事件进去」，而不是在测试里重写一遍判据。
+	 * 报告 H3 上一版的断言就是这样自证自话、删掉生产代码也不红（审计驳回）。
+	 */
+	readonly eventHandlers: Array<(member: string, event: { kind: string; [k: string]: unknown }) => void> = [];
 	private seq = 0;
 
 	constructor(private readonly options: HostOptions) {}

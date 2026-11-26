@@ -936,16 +936,41 @@ await check("H3：解雇后同名重招是新人——代次+1、换新建 sessi
 	assert(second.sessionFile.endsWith("lin.2.jsonl"), `第 2 代 session 应为 lin.2.jsonl，实际 ${second.sessionFile}`);
 });
 
-await check("H3：旧代次的事件不会进入新成员的面板状态", () => {
-	// 前台在 onMemberEvent 里按 event.generation 与花名册代次比对；
-	// 这里断言那条判据的语义（对不上就丢、对得上才收）。
-	const member = { name: "lin", generation: 2 };
-	const stale = { kind: "text_delta", text: "旧人的话", generation: 1 };
-	const fresh = { kind: "text_delta", text: "新人的话", generation: 2 };
-	const accept = (event) =>
-		typeof event.generation === "number" ? event.generation === member.generation : true;
-	assert(!accept(stale), "旧代次事件被收进去了（会串到新人面板上）");
-	assert(accept(fresh), "同代次事件被误丢");
+await check("H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）", async () => {
+	// 这条必须把事件喂给 runtime.start() 注册的那个 handler 才叫测了过滤；
+	// 以前在测试里自己写一遍判据（accept = generation === member.generation），
+	// 把生产代码删掉也不会红 —— 同义反复，审计驳回过一次。
+	const dir = mkdtempSync(join(tmpdir(), "steward-gen2-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker", department: "docs" }]);
+	fireMembers(team, paths, ["lin"]);
+	const second = hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker", department: "docs" }])[0];
+	saveTeam(paths, team);
+	assert(second.generation === 2, `前置：重招应是第 2 代，实际 ${second.generation}`);
+
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.start();
+	// 生产里的事件都从 RackPool.onMemberEvent 的注册表进来；这里直接投给同一批 handler，
+	// 走的是 src/runtime.ts 里那段代次过滤（不是测试里重写的判据）。
+	const deliver = (member, event) => {
+		for (const handler of runtime.pool.eventHandlers) handler(member, event);
+	};
+	deliver("lin", { kind: "text_delta", text: "旧人的话", generation: 1 });
+	const afterStale = runtime.tracker.get("lin");
+	assert(
+		!(afterStale?.lastText ?? "").includes("旧人的话"),
+		`第 1 代的事件串到了第 2 代面板上：${afterStale?.lastText ?? "(空)"}`,
+	);
+	deliver("lin", { kind: "text_delta", text: "新人的话", generation: 2 });
+	const afterFresh = runtime.tracker.get("lin");
+	assert((afterFresh?.lastText ?? "").includes("新人的话"), `同代次的事件被误丢了：${afterFresh?.lastText ?? "(空)"}`);
+	// 不带代次的旧协议帧仍然放行（兼容），不能被新判据顺手拦掉。
+	deliver("lin", { kind: "text_delta", text: "无代次的帧" });
+	assert((runtime.tracker.get("lin")?.lastText ?? "").includes("无代次的帧"), "没有 generation 字段的事件应当照收（协议兼容）");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await check("M8：先招工人再招主管，上报目标指向主管而不是首名成员", () => {
