@@ -62,10 +62,19 @@ export interface MemberStatus {
 	runStartedAt?: number;
 	/** Human-readable current activity, e.g. `bash: pnpm test`. */
 	currentTool?: string;
-	/** Last assistant text, truncated. */
+	/** 正在输出的这一句（面板右侧虚影），只留尾部一句。 */
 	lastText?: string;
 	/** Epoch ms of the last `text_delta` (面板据此判断虚影是否过期). */
 	lastTextAt?: number;
+	/**
+	 * 最近几条输出（含正在写的这一句），新的在后面。
+	 *
+	 * 虚影只够看一句话；切到某个成员时要看「他刚才说了什么、现在在说什么」，
+	 * 所以另存一小段滚动缓冲。上限 `GHOST_LOG_MAX` 条 / 每条 `GHOST_TEXT_MAX` 字。
+	 */
+	recent?: string[];
+	/** 正在写（true）还是上一句已经写完（false）。写完的句子只显示、不再往上拼。 */
+	streaming?: boolean;
 	taskId?: string;
 	/** Set when state is `stuck` or `dead`. */
 	note?: string;

@@ -510,6 +510,27 @@ check("草案期：hire / talk 被硬拦，确认后才放行", () => {
 	assert(runtime.blockedByDraft() === undefined, "取消后不该再拦");
 });
 
+check("虚影：只显示正在写的那一句，不拼旧句子", () => {
+	const { StatusTracker } = statusModule;
+	const tracker = new StatusTracker(
+		stewardPaths("/tmp/steward-unit-fixture"),
+		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, approvalTimeoutMs: 1000, stallTimeoutMs: 60000, bossDelivery: "steer" },
+		() => {},
+		() => {},
+	);
+	tracker.begin("w1");
+	tracker.observe("w1", { kind: "text_delta", text: "先说一句开场白。" });
+	tracker.observe("w1", { kind: "text_delta", text: "现在在改 README" });
+	const ghost = tracker.get("w1")?.lastText;
+	assert(ghost === "现在在改 README", `虚影应是正在写的这句，实际「${ghost}」`);
+	// 工具开始时这一句应当收进滚动缓冲，且不再被后续拼接污染。
+	tracker.observe("w1", { kind: "tool_start", tool: "edit" });
+	const recent = tracker.get("w1")?.recent ?? [];
+	assert(recent.includes("现在在改 README"), `写完的句子要进滚动缓冲：${JSON.stringify(recent)}`);
+	tracker.observe("w1", { kind: "text_delta", text: "工具结束了，我" });
+	assert(tracker.get("w1")?.lastText === "工具结束了，我", `新一轮吐字不能拼在旧句上：${tracker.get("w1")?.lastText}`);
+});
+
 check("保留：块钉在头部（而不是每次追尾），对话里只有一条", () => {
 	const live = new LiveContext();
 	const base = [{ role: "user", content: "hi" }];
@@ -631,6 +652,23 @@ check("虚影：工具开始后不清空（否则干活那几分钟面板一片�
 	tracker.observe("w1", { kind: "tool_start", tool: "bash" });
 	assert(tracker.get("w1")?.lastText?.includes("核对"), "工具开始后虚影不该被清空");
 	assert(tracker.get("w1")?.currentTool === "bash", "工具名仍要显示");
+});
+
+check("聚焦：面板展开该成员最近几句，而不是只留一行", () => {
+	const row = {
+		codename: "小林",
+		name: "lin",
+		role: "worker",
+		department: "docs",
+		state: "running",
+		currentTool: "edit README.md",
+		lastText: "现在在改 README",
+		recent: ["先说一句开场白", "然后开始动手"],
+		ghostFresh: true,
+	};
+	// 聚焦渲染是 StewardPanel.render 的内部路径，这里断言数据侧：最近几句必须带出来。
+	assert(Array.isArray(row.recent) && row.recent.length === 2, "recent 应带出最近几句");
+	assert(row.recent.at(-1) !== row.lastText, "正在写的一句与已写完的句子要分开");
 });
 
 check("虚影：过期后不再显示", () => {

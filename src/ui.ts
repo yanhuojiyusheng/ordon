@@ -357,6 +357,38 @@ export class StewardPanel implements Component {
 		const rows = this.runtime.lines();
 		const out: string[] = [];
 
+		// 聚焦某个成员时，面板先铺他的实时窗口：最近几句输出 + 当前工具，
+		// 下面再用一行列出其他人。聊天区是 pi 的、不归扩展管，所以「看这个人现在在干什么」
+		// 这件事只能发生在这里。
+		const focus = this.runtime.focus;
+		const focused = focus ? rows.find((row) => row.name === focus) : undefined;
+		if (focused) {
+			const { icon, color } = stateStyle(focused.state);
+			const tool = focused.currentTool ? ` · ${focused.currentTool}` : "";
+			out.push(
+				paint(color, truncateToWidth(`┃${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department} · ${focused.state}${tool}`, width, "")),
+			);
+			// 最近几句：dim 色、行首 `▸`，正在写的这一句用正常亮度以示「还在动」。
+			const log = [...(focused.recent ?? []), ...(focused.lastText ? [focused.lastText] : [])].slice(-FOCUS_LOG_ROWS);
+			for (const line of log) {
+				const isLive = line === focused.lastText;
+				const body = isLive ? line : paint("dim", line);
+				const prefix = paint("dim", "┃ ▸ ");
+				const room = Math.max(8, width - visibleWidth(prefix) - 1);
+				out.push(prefix + truncateToWidth(cleanGhost(body), room, "…"));
+			}
+			if (log.length === 0) out.push(paint("muted", truncateToWidth("┃ ▸ （还没说话）", width, "")));
+			out.push(paint("dim", truncateToWidth(`┃ ${"─".repeat(Math.max(0, width - 3))}`, width, "")));
+			const others = rows.filter((row) => row.name !== focus);
+			if (others.length > 0) {
+				const brief = others
+					.map((row) => `${stateStyle(row.state).icon} ${row.codename}(${row.name}) ${row.state}`)
+					.join("   ");
+				out.push(paint("muted", truncateToWidth(`┃ ${brief}`, width, "")));
+			}
+			return out;
+		}
+
 		// 成员行：代号（名字）· 角色/部门 · 状态 · 工具 | 右边 dim 色显示最新一句输出。
 		// 样式（颜色）在这里加，宽度分配交给 panelRow，保证与单测断言的是同一份算法。
 		const visible = rows.slice(0, MAX_PANEL_ROWS);
@@ -417,6 +449,8 @@ export interface PanelRow {
 	state: string;
 	currentTool?: string;
 	lastText?: string;
+	/** 最近几句输出（新的在后面），只在聚焦某成员时展开显示。 */
+	recent?: string[];
 	/** 虚影是否还新鲜（超过 GHOST_TTL_MS 就淡掉）。 */
 	ghostFresh?: boolean;
 }
@@ -436,6 +470,9 @@ function col(text: string, width: number): string {
  * 名字列给到 20 格：`小满(project-survey)` 这类「代号 + 长 name」是最常见的样式，
  * 16 格会把 name 截成 `project-su…`（实测截图就是这样）。
  */
+/** 聚焦某成员时展开几行输出。 */
+const FOCUS_LOG_ROWS = 6;
+
 export const NAME_COL = 20;
 export const ROLE_COL = 20;
 export const STATE_COL = 9;

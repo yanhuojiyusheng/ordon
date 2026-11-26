@@ -12,6 +12,11 @@ import type { MemberState, MemberStatus, StewardConfig } from "./types.js";
  * 只有「工具时钟为 0」且「token 时钟超时」才算卡死。工具在跑的时候再久也不算——
  * 那可能只是一条很慢的 `pnpm test`。这一条就是整个判定的核心，别把两个时钟合并。
  */
+/** 虚影最多留多少个字符（一句话的长度，够看出在干什么就行）。 */
+export const GHOST_TEXT_MAX = 200;
+/** 滚动缓冲最多留几条（切到某个成员时显示这几条）。 */
+export const GHOST_LOG_MAX = 6;
+
 export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
 	private activeTools = new Map<string, number>();
@@ -103,6 +108,15 @@ export class StatusTracker {
 			case "tool_start": {
 				const running = (this.activeTools.get(name) ?? 0) + 1;
 				this.activeTools.set(name, running);
+				// 上一条话到这里就算说完了：进滚动缓冲。lastText 留着（面板右侧仍显示
+				// 最后一句，用户知道它刚才在做什么），但 streaming 置 false，下一句话
+				// 不会拼在它后面。
+				if (status.streaming && status.lastText?.trim()) {
+					const done = status.lastText.trim();
+					const recent = status.recent ?? [];
+					if (recent.at(-1) !== done) status.recent = [...recent, done].slice(-GHOST_LOG_MAX);
+				}
+				status.streaming = false;
 				status.currentTool = String(event.tool ?? "?");
 				// 工具开始后**不清空**虚影：清空会让整段时间面板一片空白，用户以为没在干活。
 				// 也不刷新 lastTextAt——话是刚才说的，超过 GHOST_TTL_MS 自然淡掉。
@@ -123,13 +137,24 @@ export class StatusTracker {
 			}
 			case "text_delta": {
 				status.lastEventAt = now;
-				const text = String(event.text ?? "");
-				// 虚影只留「最后一句」：整段累积会让面板显示早就说完的开场白。
-				// 句末（。！？.!?\n）就清空重来，否则接着拼。
-				const joined = `${status.lastText ?? ""}${text}`.slice(-2000);
-				// 只留最后一句：面板空间有限，早说完的开场白留着只会把当下的进度挤出去。
-				const cut = Math.max(joined.lastIndexOf("。"), joined.lastIndexOf("！"), joined.lastIndexOf("？"), joined.lastIndexOf("\n"));
-				status.lastText = (cut >= 0 ? joined.slice(cut + 1) : joined).trimStart();
+				const delta = String(event.text ?? "");
+				// 虚影只显示**正在写的那一句**：遇到句末标点或换行就把前面丢掉。
+				// 以前存整段累积再取末行，面板显示的其实是几百字之前的开场白。
+				// 上一句已经写完（或刚换了阶段）：从空串重新开始，绝不拼在旧句子后面。
+				let tail = status.streaming ? (status.lastText ?? "") : "";
+				for (const ch of delta) {
+					if (ch === "\n" || ch === "。" || ch === "！" || ch === "？" || ch === "." || ch === "!" || ch === "?") {
+						// 一句说完了：把这句话留在滚动缓冲里，虚影从头开始下一句。
+						if (tail.trim()) {
+							status.recent = [...(status.recent ?? []), tail.trim()].slice(-GHOST_LOG_MAX);
+						}
+						tail = "";
+					} else {
+						tail = (tail + ch).slice(-GHOST_TEXT_MAX);
+					}
+				}
+				status.streaming = tail.trim().length > 0;
+				status.lastText = tail.trimStart();
 				// 记下最后一句吐字的时间：面板据此把「很久没说话」的虚影淡掉。
 				status.lastTextAt = now;
 				if (status.state === "stuck") status.state = "running";
