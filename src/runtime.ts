@@ -790,7 +790,17 @@ export class StewardRuntime {
 			return { ok: true, who: "boss" };
 		}
 		this.reload();
-		const member = this.team.members[want];
+		// 报告 M12：switch 既要认内部 name（w1/docs），也要认代号（阿岩，模型和用户都爱这么叫）。
+		// 代号不是唯一键：重名时报错并要求用 name，而不是挑第一个（猜错人比报错更糟）。
+		let member = this.team.members[want];
+		if (!member) {
+			const byCodename = Object.values(this.team.members).filter((m) => m.codename === want);
+			if (byCodename.length > 1) {
+				const names = byCodename.map((m) => m.name).join("、");
+				return { ok: false, message: `代号「${want}」有 ${byCodename.length} 个人在用（${names}）：请用内部 name，例如 /steward switch ${byCodename[0]?.name}` };
+			}
+			member = byCodename[0];
+		}
 		if (!member) {
 			const known = this.members().join(", ") || "(none)";
 			return { ok: false, message: `没有这个成员：${want}（现有：${known}）` };

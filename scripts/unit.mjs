@@ -52,6 +52,8 @@ const uiModule = await load("ui.js");
 const { cleanGhost, panelRow, StewardPanel } = uiModule;
 const { visibleWidth } = await import("@earendil-works/pi-tui");
 const { authorize, hireDepartment, locate, applyHire } = await load("authz.js");
+// M12：子命令解析直接测生产入口（runStewardCommand 就是 registerCommand 里调的那个）
+const { runStewardCommand } = await load("index.js");
 const { upOf: upOfLike } = runtimeModule;
 
 let failed = 0;
@@ -1435,6 +1437,119 @@ await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 
 	assert(bad.ok === false, "含未知名字应当整批失败");
 	assert(aborted.length === 0, `预检失败时不该 abort 任何人，实际 abort 了 ${aborted.length} 个`);
 	assert(loadTeam(paths).members["w2"] !== undefined, "预检失败时 w2 必须还在");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+// ───────────────────────── M12：/steward 的子命令参数 ─────────────────────────
+// 三条都是「解析 / 参数取错」的毛病，所以直接调 runStewardCommand（生产走同一份代码）。
+const makeCmdDeps = (dir) => {
+	const calls = { notify: [], title: [], attached: 0, hired: 0 };
+	const deps = {
+		runtime: {
+			_members: ["w1"],
+			members() {
+				return this._members;
+			},
+			lines: () => [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", state: "idle" }],
+			costReport: () => [],
+			focus: undefined,
+			focusOn(name) {
+				deps.focusSet = name;
+				if (name === "重名") return { ok: false, message: "代号「重名」有 2 个人在用（w1、w2）：请用内部 name，例如 /steward switch w1" };
+				return { ok: true, who: name ?? "boss" };
+			},
+			_focusSet: undefined,
+			config: { bossDelivery: "steer" },
+			paths: stewardPaths(dir),
+			blockedByDraft: () => undefined,
+			draftPhase: "idle",
+			currentDraft: undefined,
+			setTask(task) {
+				calls.title.push(task);
+			},
+			async hire() {
+				calls.hired++;
+				return { ok: true, message: "hired" };
+			},
+			async fire() {
+				return { ok: true, message: "fired" };
+			},
+		},
+		ui: {
+			enter: () => {},
+			attach() {
+				calls.attached++;
+			},
+			exit: () => {},
+			refresh: () => {},
+		},
+		ctx: {
+			cwd: dir,
+			ui: {
+				notify(text) {
+					calls.notify.push(text);
+				},
+				confirm: async () => true,
+			},
+		},
+		resetAll: () => {},
+	};
+	return { deps, calls };
+};
+
+await check("M12：/steward attach 不动任务标题（也不再顺手清任务）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
+	const { deps, calls } = makeCmdDeps(dir);
+	await runStewardCommand("attach", deps);
+	assert(calls.attached === 1, `attach 应当挂上面板一次，实际 ${calls.attached}`);
+	assert(calls.title.length === 0, `attach 不该改标题，实际写了 ${JSON.stringify(calls.title)}`);
+	// 空的 /steward 仍然保留「清标题 + 挂面板」的老语义，这条不该被一起改掉。
+	await runStewardCommand("", deps);
+	assert(calls.title.length === 1 && calls.title[0] === undefined, `空的 /steward 应当清掉标题，实际 ${JSON.stringify(calls.title)}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("M12：/steward delivery 用解析后的模式（不是原串第 2 个字符）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
+	const { deps, calls } = makeCmdDeps(dir);
+	await runStewardCommand("delivery queue", deps);
+	assert(deps.runtime.config.bossDelivery === "queue", `应当切成 queue，实际 ${deps.runtime.config.bossDelivery}`);
+	const saved = JSON.parse(readFileSync(deps.runtime.paths.config, "utf8"));
+	assert(saved.bossDelivery === "queue", `配置也该落盘成 queue，实际 ${JSON.stringify(saved)}`);
+	// 非法参数：不写盘、只提示用法。
+	await runStewardCommand("delivery 瞎写", deps);
+	assert(deps.runtime.config.bossDelivery === "queue", `非法参数不该改配置，实际 ${deps.runtime.config.bossDelivery}`);
+	assert(JSON.parse(readFileSync(deps.runtime.paths.config, "utf8")).bossDelivery === "queue", "非法参数也不该写盘");
+	assert(calls.notify.some((t) => t.includes("不是合法模式") && t.includes("steer|queue")), `应当提示用法，实际：${calls.notify.join(" | ")}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("M12：/steward switch 认代号；代号重名时报错而不是猜人", async () => {
+	// 这条必须用真 runtime：代号解析发生在 runtime.focusOn 里，
+	// 用假 runtime 只能测到「参数有没有传下去」，测不到「有没有认出来/猜错人」。
+	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	// 正常招聘会拦代号重复（这才是对的），所以这里直接写花名册，
+	// 模拟「历史遗留 / 手工编辑」造成的重名 —— 命令层仍然不能猜人。
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	const twin = { name: "w2", codename: "重名", role: "worker", department: "docs", hiredAt: "", sessionFile: "" };
+	team.members["w2"] = twin;
+	team.members["w3"] = { ...twin, name: "w3" };
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const { deps, calls } = makeCmdDeps(dir);
+	deps.runtime = runtime;
+	await runStewardCommand("switch 阿岩", deps);
+	assert(runtime.focus === "w1", `代号「阿岩」应当切到 w1，实际 ${runtime.focus}`);
+	assert(calls.notify.some((t) => t.includes("阿岩")), `应当提示切到了阿岩，实际：${calls.notify.join(" | ")}`);
+	await runStewardCommand("switch 重名", deps);
+	assert(runtime.focus === "w1", `重名时不该换人（更不该猜），实际 ${runtime.focus}`);
+	assert(calls.notify.some((t) => t.includes("有 2 个人在用") && t.includes("switch w2")), `重名应当报错并指路，实际：${calls.notify.join(" | ")}`);
+	// 内部 name 仍然可用。
+	await runStewardCommand("switch w3", deps);
+	assert(runtime.focus === "w3", `内部 name 应当仍可用，实际 ${runtime.focus}`);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

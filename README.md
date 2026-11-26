@@ -17,13 +17,16 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward start                  # 只进模式，不给任务
 /steward init                   # 生成 .pi/steward/agents/boss.md（可改）
 /steward                        # 等同 attach：挂上面板，不动当前任务
+                                 # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
 /steward status                 # 一行一个成员（代号 · 角色/部门 · 状态 · 当前工具）
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
 /steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
 /steward cost                   # 每成员累计 token 与费用
 /steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
+                                 # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear                  # 清空本目录的全部 steward 状态（团队/会话/报告/笔记/黑板/计划），需确认
-/steward switch 小满             # 换成直接跟某个成员说话（UI 变绿、标题跟着换）
+/steward switch 小满(name)       # 换成直接跟某个成员说话（UI 变绿、标题跟着换）；认代号，也认内部 name
+                                 # 代号重名时报错并让你改用 name（不会替你挑人）
 /steward switch boss            # 切回老板
 /steward plan                   # 看当前草案 / 已确认计划的完整正文（计划太长时看这个）
 /steward exit                   # 退出模式（esc 也行，随时按随时退）

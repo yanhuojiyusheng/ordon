@@ -125,19 +125,19 @@ check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
 	}
 	assert(readme.includes("密钥"), "要写明为什么（密钥/用户内容会进明文文件）");
 	const status = read("src/status.ts");
-	assert(status.includes("export function redactStatus"), "status.ts 应当有 redactStatus");
-	assert(status.includes("export function clipDisplay"), "status.ts 应当有 clipDisplay（M9 与面板共用）");
-});
-
-// M13/M9：脱敏与窄终端这两条语义也要在文档里落地。
-check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
-	for (const word of ["currentToolName", "落盘脱敏", "status/<name>.json"]) {
-		assert(readme.includes(word), `README 要提到 ${word}`);
-	}
-	assert(readme.includes("密钥"), "要写明为什么（密钥/用户内容会进明文文件）");
-	const status = read("src/status.ts");
 	assert(status.includes("export function redactStatus") || status.includes("function redactStatus"), "status.ts 应当有 redactStatus");
 	assert(status.includes("export function clipDisplay") || status.includes("function clipDisplay"), "status.ts 应当有 clipDisplay（M9 与面板共用）");
+});
+
+// M12：子命令的三条语义（attach 不改标题 / delivery 用解析后的模式 / switch 认代号）
+check("M12：README 写清 attach、delivery、switch 的行为", () => {
+	for (const word of ["不会再清掉上沿的任务标题", "不会把半截词写进配置", "认代号", "代号重名时报错"]) {
+		assert(readme.includes(word), `README 要提到「${word}」`);
+	}
+	const index = read("src/index.ts");
+	assert(index.includes("export function parseStewardCommand"), "index.ts 应当有 parseStewardCommand（子命令解析单独可测）");
+	assert(index.includes("export async function runStewardCommand"), "index.ts 应当有 runStewardCommand（生产与单测共用）");
+	assert(index.includes("const want = restText.trim();"), "delivery 必须用解析后的 restText，而不是原串某个字符");
 });
 
 console.log();
