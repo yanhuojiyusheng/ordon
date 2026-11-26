@@ -45,7 +45,8 @@ const { lastNonEmptyLine } = runtimeModule;
 const { buildStewardState, escapePromptPayload } = await load("inject.js");
 const { LiveContext } = await load("retention.js");
 const { bar } = await load("frame.js");
-const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = await load("plan.js");
+const planModule = await load("plan.js");
+const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = planModule;
 const { cleanGhost, panelRow } = await load("ui.ts".replace("ts", "js"));
 const { visibleWidth } = await import("@earendil-works/pi-tui");
 const { authorize, hireDepartment, locate, applyHire } = await load("authz.js");
@@ -517,12 +518,102 @@ await check("草案期：hire / talk 被硬拦，确认后才放行", () => {
 	assert(runtime.blockedByDraft() === undefined, "确认后应放行");
 	const md = readFileSync(join(dir, ".pi/steward/plan.md"), "utf8");
 	assert(md.includes("修 README 的错字"), "plan.md 没写任务");
-	// 取消：草案丢弃、回到 idle，任务名保留。
+	// 取消：报告 M4 —— 取消是终态，不是「回到 idle 解禁」。
 	runtime.setTask("再来一次");
 	runtime.stageDraft({ steps: [{ title: "重新想" }] });
 	runtime.cancelDraft();
-	assert(runtime.draftPhase === "idle" && runtime.currentDraft === undefined, "取消后应清空草案");
-	assert(runtime.blockedByDraft() === undefined, "取消后不该再拦");
+	assert(runtime.draftPhase === "cancelled", `取消后阶段应是 cancelled，实际 ${runtime.draftPhase}`);
+	assert(runtime.currentDraft !== undefined, "取消后草案正文要留着（用户可能说「刚才那版改成 X」）");
+	assert(/取消/.test(runtime.blockedByDraft() ?? ""), "取消后 hire/talk 仍应被拦");
+	// 交新草案 = 重新开工：取消标记被清掉。
+	const again = runtime.stageDraft({ steps: [{ title: "新计划" }] });
+	assert(again.ok, "新草案应当可以暂存");
+	assert(runtime.draftPhase === "drafting", "交新草案后回到 drafting");
+});
+
+// ---------------------------------------------------------------- M4：坏草案不污染状态
+await check("M4：先校验再暂存 —— 坏草案不会把 phase 卡在 drafting", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-m4-"));
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime.setTask("修 README");
+	assert(runtime.draftPhase === "drafting", "接活后进草案期（这是被拦的正常状态）");
+	// 坏草案：步骤指派给了不在名单里的人。
+	const bad = runtime.stageDraft({
+		members: [{ name: "w1", codename: "阿岩", responsibility: "改 README" }],
+		steps: [{ title: "改文件", owner: "nobody" }],
+	});
+	assert(bad.ok === false, "结构不合法的草案应当被拒");
+	assert(/不在草案成员里/.test(bad.message), `拒绝原因要具体：${bad.message}`);
+	assert(runtime.currentDraft === undefined, "坏草案不该进运行时（否则 phase 被卡死）");
+	assert(!existsSync(join(dir, ".pi/steward/plan.draft.md")), "坏草案也不该落盘");
+	// 好草案照常：校验通过后暂存 + 落盘。
+	const good = runtime.stageDraft({
+		members: [{ name: "w1", codename: "阿岩", responsibility: "改 README" }],
+		steps: [{ title: "改文件", owner: "w1" }],
+	});
+	assert(good.ok, `好草案应当通过：${good.ok ? "" : good.message}`);
+	assert(runtime.currentDraft !== undefined, "好草案进运行时");
+	const stashed = readFileSync(join(dir, ".pi/steward/plan.draft.md"), "utf8");
+	assert(stashed.includes("改 README"), "草案正文要落到 plan.draft.md（M10 的看全文入口靠它）");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- M4：取消 / 恢复
+await check("M4：取消后再 hire 被拒，切树恢复 cancelled 仍然被拦", async () => {
+	const { StewardRuntime, assertOpen } = runtimeModule;
+	void assertOpen;
+	const dir = mkdtempSync(join(tmpdir(), "steward-m4b-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime.setTask("修 README");
+	runtime.stageDraft({ members: [{ name: "w2", codename: "小满", responsibility: "写测试" }], steps: [{ title: "写", owner: "w2" }] });
+	runtime.cancelDraft();
+	assert(runtime.draftPhase === "cancelled", runtime.draftPhase);
+	assert(/取消/.test(runtime.blockedByDraft() ?? ""), "取消后 talking/hire 的门控要还在");
+	// 模拟「切树回来」：新运行时按 cancelled 恢复。
+	const again = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	again.restoreDraft(runtime.currentDraft, "cancelled");
+	assert(again.draftPhase === "cancelled", `恢复后的阶段应是 cancelled，实际 ${again.draftPhase}`);
+	assert(/取消/.test(again.blockedByDraft() ?? ""), "切树恢复 cancelled 之后仍然要拦 hire/talk");
+	runtime.stop();
+	again.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- M10：长计划能看全
+await check("M10：超长计划能被完整读出（审批框装不下时有 /steward plan 入口）", async () => {
+	const plan = planModule;
+	const steps = Array.from({ length: 30 }, (_, i) => ({
+		title: `第 ${i + 1} 步：把第 ${i + 1} 节的细节补完（这一段故意写长一点，逼出换行）`,
+		owner: "w1",
+		done: `第 ${i + 1} 节的验收命令跑通`,
+	}));
+	const draft = plan.normalizeDraft(
+		{ members: [{ name: "w1", codename: "阿岩", responsibility: "全都归我" }], steps, acceptance: "全部跑通" },
+		"超长计划",
+	);
+	const body = plan.renderPlanConfirmation(draft);
+	assert(plan.planRowCount(body) > plan.PLAN_OVERFLOW_ROWS, `这份应当被判超长：${plan.planRowCount(body)} 行`);
+	// 关键：完整正文不会因为「框装不下」而被截断（以前只会看到框里的前 N 行）。
+	const full = plan.renderPlanMarkdown(draft, "2026-01-01T00:00:00.000Z");
+	assert(full.includes("第 30 步"), "渲染出的完整计划必须包含最后一步");
+	assert(full.includes("第 1 步"), "也要包含第一步");
+	// 入口：/steward plan 读的是 plan.draft.md，所以暂存内容必须与完整计划一致。
+	const stashed = plan.stashDraftMarkdown(draft, "2026-01-01T00:00:00.000Z");
+	assert(stashed.includes("第 30 步"), "暂存的草案正文必须完整（/steward plan 靠它看全文）");
+	assert(stashed.includes(plan.LONG_PLAN_HINT) === false, "提示语放在审批框里，不该污染正文");
+	const src = readFileSync(join(root, "src/index.ts"), "utf8");
+	assert(src.includes('case "plan"'), "/steward plan 子命令必须存在（M10 的看全文入口）");
+	// 提示必须真的在「判超长」的分支里被 push 进框体（只声明常量不算）。
+	assert(
+		/if \(tooLong\) body\.push\("", LONG_PLAN_HINT\);/.test(src),
+		"审批框里要在超长时给出看全文的提示（if (tooLong) body.push(\"\", LONG_PLAN_HINT);）",
+	);
 });
 
 await check("虚影：只显示正在写的那一句，不拼旧句子", () => {

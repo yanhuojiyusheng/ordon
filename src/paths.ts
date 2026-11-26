@@ -35,6 +35,8 @@ export interface StewardPaths {
 	config: string;
 	/** 确认后的编制计划（人读的 markdown） */
 	plan: string;
+	/** 未确认的草案正文（`/steward plan` 与审批框的「看全文」都读它）。 */
+	planDraft: string;
 	/** 共享黑板：boss 写目标/约束/进度，成员只读 */
 	board: string;
 }
@@ -63,6 +65,7 @@ export function stewardPaths(root: string): StewardPaths {
 		sessions: join(base, "sessions"),
 		config: join(base, "config.json"),
 		plan: join(base, "plan.md"),
+		planDraft: join(base, "plan.draft.md"),
 		board: join(base, "board.md"),
 	};
 }

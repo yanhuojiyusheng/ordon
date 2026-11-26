@@ -25,8 +25,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward clear                  # 清空本目录的全部 steward 状态（团队/会话/报告/笔记/黑板/计划），需确认
 /steward switch 小满             # 换成直接跟某个成员说话（UI 变绿、标题跟着换）
 /steward switch boss            # 切回老板
-/steward delivery steer|queue   # 成员回执是插进当前回合（默认）还是等这一轮结束
-/steward clear                  # 清空本目录全部 steward 状态（团队/会话/报告/笔记/黑板/计划）
+/steward plan                   # 看当前草案 / 已确认计划的完整正文（计划太长时看这个）
 /steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```
 
@@ -53,7 +52,11 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 
 - **计划只给 boss 看**：`planContext()` 进的是 boss 每轮的注入块；成员收到的仍然只是 `talk` 派给它的那段话。
 - **硬拦而不是软提示**：草案期里 `hire` / `talk` 直接返回「先调 propose_plan」，模型没法先斩后奏。
-- **Esc = 继续聊**（不是取消）：草案留在 `.pi/steward/plan.md` 之外的会话 entry 里，改完再交一次即可。
+- **Esc = 继续聊**（不是取消）：草案留在会话 entry 与 `.pi/steward/plan.draft.md` 里，改完再交一次即可。
+- **取消是终态**：点「取消」后 hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
+  要重新开工得再交一份新草案；草案正文留在 `plan.draft.md` 里，方便说「刚才那版改成 X」。
+- **计划太长看不全**：审批框装不下时会多一行提示；`/steward plan` 打印完整草案与已确认计划
+  （走 notify，可滚动，不受终端高度截断）。
 - 草案同时写进会话的 `custom` entry（`customType: "steward-plan"`），压缩或切树之后还能恢复。
 
 ## 直接跟成员说话

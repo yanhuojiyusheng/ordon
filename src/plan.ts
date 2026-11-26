@@ -49,8 +49,17 @@ export interface PlanDraft {
 	blocked?: string;
 }
 
-/** 草案当前处于什么阶段。 */
-export type DraftPhase = "idle" | "drafting" | "confirmed";
+/**
+ * 草案当前处于什么阶段。
+ *
+ * - `idle`     还没接活
+ * - `drafting` 草案已交，等用户确认（hire/talk 被硬拦）
+ * - `confirmed` 用户确认，计划已落盘
+ * - `cancelled` 用户明确取消（报告 M4）：**不再是 drafting**，但也不是 confirmed ——
+ *   以前取消直接回到 `idle`，而 `idle` 也能 hire/talk，等于「取消 = 解禁」。
+ *   取消是终态：要重新开工得先交一份新草案。
+ */
+export type DraftPhase = "idle" | "drafting" | "confirmed" | "cancelled";
 
 /** 计划文件的落盘形状（`.pi/steward/plan.md` 是人读的，这份是机读的）。 */
 export interface StoredPlan {
@@ -104,6 +113,38 @@ export function normalizeDraft(raw: unknown, task: string): PlanDraft {
 }
 
 /** 草案能不能提交：至少要有目标和一条计划，或者一位成员。空草案不算。 */
+/**
+ * 超长计划的兜底入口（报告 M10）。
+ *
+ * 审批框是 overlay，终端矮的时候只能看到一部分：以前框里只给「确认 / 继续聊 / 取消」，
+ * 用户想看完再决定就只能盲点。现在框里会多一行指向 `plan.md` 与 `/steward plan`，
+ * 而 `/steward plan` 走 notify（一个能滚动的面板），完整正文读得到。
+ * 这条常量被单测与 check-docs 一起钉住，防止文案又退回「只能看一部分」。
+ */
+export const LONG_PLAN_HINT = "计划看不下时：/steward plan 看全文（也会暂存到 .pi/steward/plan.draft.md）";
+
+/**
+ * 计划是否「长到审批框装不下」：宽约 60 列的框里，超过 18 行就基本看不全
+ * （标题 4 行 + 三个按钮 3 行 + 上下边距）。
+ */
+export const PLAN_OVERFLOW_ROWS = 18;
+
+/** 草案正文行数（不含弹框按钮）。 */
+export function planRowCount(lines: readonly string[]): number {
+	return lines.length;
+}
+
+/**
+ * 把草案暂存到磁盘（`plan.draft.md`）。
+ *
+ * 为什么要落盘而不是只在内存：审批框里看不全时，用户要用 `/steward plan`
+ * 去别处看；其它前台（另一个终端）也要能看见同一份草案。
+ */
+export function stashDraftMarkdown(draft: PlanDraft, at = new Date().toISOString()): string {
+	const lines = [`# 编制草案（未确认）`, "", `- 暂存时间：${at}`, ...renderPlanMarkdown(draft, at).split("\n").slice(2)];
+	return lines.join("\n");
+}
+
 export function validateDraft(draft: PlanDraft): { ok: true } | { ok: false; message: string } {
 	if (!draft.task.trim()) return { ok: false, message: "草案缺少任务（task）。" };
 	if (draft.steps.length === 0 && draft.members.length === 0) {
@@ -126,6 +167,20 @@ export function validateDraft(draft: PlanDraft): { ok: true } | { ok: false; mes
 		}
 	}
 	return { ok: true };
+}
+
+/**
+ * 先校验、再暂存（报告 M4 的前半句）。
+ *
+ * 以前是「先存进 runtime.draft、再校验」：一次结构不合法（步骤指派给不在名单里的人）
+ * 的草案会留在内存里，用户在弹框里点「确认」时才被打回，此时 phase 还停在 drafting。
+ * 现在返回 `{ ok: false }` 时调用方**不要**把草案交给运行时，草案不会污染后续状态。
+ */
+export function checkDraft(raw: unknown, task: string): { ok: true; draft: PlanDraft } | { ok: false; message: string; draft: PlanDraft } {
+	const draft = normalizeDraft(raw, task);
+	const verdict = validateDraft(draft);
+	if (!verdict.ok) return { ok: false, message: verdict.message, draft };
+	return { ok: true, draft };
 }
 
 /** 计划文件里的人读版（`.pi/steward/plan.md`）。 */

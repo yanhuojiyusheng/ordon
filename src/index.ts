@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { agentFile, stewardPaths, wipeStewardState } from "./paths.js";
 import type { BossDelivery } from "./types.js";
 import { proposePlanDialog } from "./dialog.js";
-import { renderPlanConfirmation, validateDraft } from "./plan.js";
+import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "./plan.js";
 import { StewardRuntime } from "./runtime.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "./ui.js";
@@ -26,6 +26,7 @@ const SUBCOMMANDS = new Set([
 	"reset",
 	"delivery",
 	"switch",
+	"plan",
 ]);
 
 /** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
@@ -146,7 +147,8 @@ function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 			if (entry.type !== "custom" || entry.customType !== PLAN_ENTRY) continue;
 			const data = entry.data as { version?: number; draft?: PlanEntry["draft"]; phase?: PlanEntry["phase"] };
 			if (data?.version !== 1) return undefined;
-			if (data.phase === "idle" || !data.draft) return undefined;
+			// cancelled 也要恢复（报告 M4）：否则切树/重启后 phase 回到 idle，hire/talk 又被解禁。
+			if (data.phase === "idle" || (!data.draft && data.phase !== "cancelled")) return undefined;
 			return { draft: data.draft, phase: data.phase ?? "drafting" };
 		}
 	} catch {
@@ -386,6 +388,21 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
 					return;
 				}
+				case "plan": {
+					// 报告 M10：审批框装不下时，这就是「真能看正文的入口」。
+					// 输出到 notify（可滚动），不截断；草案还在的话顺手把当前版也打印出来。
+					const draft = runtime.currentDraft;
+					const phase = runtime.draftPhase;
+					const parts: string[] = [`草案阶段：${phase}`];
+					if (draft) parts.push("", renderPlanConfirmation(draft).join("\n"));
+					else if (existsSync(runtime.paths.planDraft)) parts.push("", readFileSync(runtime.paths.planDraft, "utf8"));
+					else parts.push("", "还没有草案。");
+					if (existsSync(runtime.paths.plan)) {
+						parts.push("", `— 已确认的计划（${runtime.paths.plan}）—`, readFileSync(runtime.paths.plan, "utf8"));
+					}
+					ctx.ui.notify(parts.join("\n"), phase === "confirmed" ? "info" : "warning");
+					return;
+				}
 				case "switch": {
 					// 不带参数：列出可切换的对象，并把当前焦点标出来。
 					const want = restText.trim();
@@ -578,19 +595,21 @@ export default function (pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
-			const draft = runtime.stageDraft(params);
-			if (draft.members.length === 0 && draft.steps.length === 0) {
-				const message = "草案太空了：至少要写 steps（要做什么）或 members（需要谁）。";
-				return { content: [{ type: "text", text: message }], details: { ok: false } };
+			// 先校验再暂存（报告 M4）：一份坏草案不该把 phase 卡在 drafting。
+			const staged = runtime.stageDraft(params);
+			if (!staged.ok) {
+				return {
+					content: [{ type: "text", text: `草案还没成型：${staged.message}（这份没有暂存，改完再调一次）` }],
+					details: { ok: false },
+				};
 			}
-			// 先自检再弹框：结构性错误（step 指派给不在名单里的人、没写 responsibility）
-			// 弹了框也只是白让用户点一次「确认」，然后回一句「确认失败」。
-			const preflight = validateDraft(draft);
-			if (!preflight.ok) {
-				return { content: [{ type: "text", text: `草案还没成型：${preflight.message}` }], details: { ok: false } };
-			}
+			const draft = staged.draft;
 			writePlanEntry(pi, { draft, phase: "drafting" });
-			const decision = await proposePlanDialog(ctx, "编制计划 · 待确认", renderPlanConfirmation(draft));
+			// 报告 M10：计划长到审批框装不下时，框里多一行告诉用户去哪看全文。
+			const body = renderPlanConfirmation(draft);
+			const tooLong = planRowCount(body) > PLAN_OVERFLOW_ROWS;
+			if (tooLong) body.push("", LONG_PLAN_HINT);
+			const decision = await proposePlanDialog(ctx, "编制计划 · 待确认", body);
 			if (decision === "confirm") {
 				const applied = runtime.confirmDraft();
 				if (!applied.ok) {
@@ -608,10 +627,16 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 			if (decision === "cancel") {
+				// 报告 M4：取消是终态（cancelled），不是「回到 idle 解禁」。
 				runtime.cancelDraft();
-				writePlanEntry(pi, { draft: undefined, phase: "idle" });
+				writePlanEntry(pi, { draft, phase: "cancelled" });
 				return {
-					content: [{ type: "text", text: "用户取消了这次任务，草案已丢弃。不要继续动手，等用户的新指令。" }],
+					content: [
+						{
+							type: "text",
+							text: "用户取消了这次任务，草案留在 .pi/steward/plan.draft.md。hire / talk 现在仍然不可用：要重新开工得先交一份新草案（propose_plan）。",
+						},
+					],
 					details: { ok: false, decision },
 				};
 			}

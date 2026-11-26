@@ -16,11 +16,10 @@ import {
 import { RackPool, type TaskOutcome } from "./host.js";
 import { applyHire, authorize, hireDepartment, locate } from "./authz.js";
 import { type StewardState, buildStewardState } from "./inject.js";
-import { planContext } from "./plan.js";
+import { checkDraft, planContext, stashDraftMarkdown } from "./plan.js";
 import {
 	type DraftPhase,
 	type PlanDraft,
-	normalizeDraft,
 	renderPlanMarkdown,
 	validateDraft,
 } from "./plan.js";
@@ -111,6 +110,8 @@ export class StewardRuntime {
 	private phase: DraftPhase = "idle";
 	/** 当前草案（drafting 与 confirmed 期间都在）。 */
 	private draft: PlanDraft | undefined;
+	/** 取消时间（cancelled 终态的标记，报告 M4）。 */
+	private cancelledAt: string | undefined;
 	/** 确认时间（plan.md 头用）。 */
 	private confirmedAt: string | undefined;
 	/** 卡死告警缓冲：注入块消费一次就清空，不重复念叨。 */
@@ -816,17 +817,43 @@ export class StewardRuntime {
 	 * 硬拦而不是软提示：软提示下模型会「先说计划再立刻招人」，等于没确认。
 	 */
 	blockedByDraft(): string | undefined {
-		if (this.phase !== "drafting") return undefined;
-		return "现在是草案期：还没拿到用户的确认。先调 propose_plan 交编制计划（成员 + 分步计划 + 验收），用户点「确认开工」之后才能 hire / talk。";
+		if (this.phase === "drafting") {
+			return "现在是草案期：还没拿到用户的确认。先调 propose_plan 交编制计划（成员 + 分步计划 + 验收），用户点「确认开工」之后才能 hire / talk。";
+		}
+		// 报告 M4：取消是终态，不是「解禁」。以前取消回到 idle，而 idle 也能 hire/talk，
+		// 于是「用户点了取消」反而让 boss 拿到了比草案期更大的自由（实测就是这个观感）。
+		if (this.phase === "cancelled") {
+			return "用户取消了这个任务的计划：现在不能 hire / talk。要重新开工，先交一份新草案（propose_plan），等用户确认。";
+		}
+		return undefined;
 	}
 
-	/** 暂存草案（还没确认）。 */
-	stageDraft(raw: unknown): PlanDraft {
-		const draft = normalizeDraft(raw, this.task ?? "");
-		this.draft = draft;
+	/**
+	 * 暂存草案（还没确认）。**先校验、再暂存**（报告 M4）。
+	 *
+	 * 校验不过就完全不改运行时状态（不设 draft、不动 phase），
+	 * 否则一份坏草案会把 phase 卡在 drafting，后续 hire/talk 全被拦死。
+	 */
+	stageDraft(raw: unknown): { ok: true; draft: PlanDraft } | { ok: false; message: string } {
+		const checked = checkDraft(raw, this.task ?? "");
+		if (!checked.ok) return { ok: false, message: checked.message };
+		this.draft = checked.draft;
+		// 取消之后重新交草案 = 重新开工：把取消标记清掉。
+		this.cancelledAt = undefined;
 		this.phase = "drafting";
+		this.stashDraft(checked.draft);
 		this.options.onChange?.();
-		return draft;
+		return { ok: true, draft: checked.draft };
+	}
+
+	/** 把草案正文写到 plan.draft.md：审批框装不下时，用户/别的终端都能读全文（M10）。 */
+	private stashDraft(draft: PlanDraft): void {
+		try {
+			mkdirSync(this.paths.root, { recursive: true });
+			writeFileSync(this.paths.planDraft, stashDraftMarkdown(draft), "utf8");
+		} catch {
+			// 落不了盘也不该拦住草案本身：内存里那份仍然可用。
+		}
 	}
 
 	/** 用户确认：落盘 plan.md + 写入运行时状态。 */
@@ -849,12 +876,23 @@ export class StewardRuntime {
 		return { ok: true, path: this.paths.plan };
 	}
 
-	/** 用户取消：丢掉草案，回到 idle（任务保留，方便重新来一遍）。 */
+	/**
+	 * 用户取消：明确记成 cancelled（报告 M4）。
+	 *
+	 * 取消不是「回到什么都不记得的 idle」：那是终态，hire/talk 继续被拦，
+	 * 直到用户或 boss 交一份新草案。草案正文留在内存与 plan.draft.md 里，
+	 * 方便用户说「刚才那版我想改成 X」。
+	 */
 	cancelDraft(): void {
-		this.draft = undefined;
 		this.confirmedAt = undefined;
-		this.phase = "idle";
+		this.cancelledAt = new Date().toISOString();
+		this.phase = "cancelled";
 		this.options.onChange?.();
+	}
+
+	/** 取消时间（面板/日志用）。 */
+	get cancelledAtText(): string | undefined {
+		return this.cancelledAt;
 	}
 
 	/** 从会话 entry 恢复草案 / 已确认状态（压缩、切树、重启之后）。 */
@@ -862,6 +900,9 @@ export class StewardRuntime {
 		this.draft = draft;
 		this.phase = phase;
 		if (phase === "confirmed") this.planned = true;
+		// 取消也会被恢复：切树回到「取消那一刻」的分支时，门控必须跟着回去（M4）。
+		if (phase === "cancelled") this.cancelledAt = new Date().toISOString();
+		if (phase === "drafting") this.stashDraft(draft);
 		if (draft.task && !this.task) this.task = draft.task;
 		this.options.onChange?.();
 	}

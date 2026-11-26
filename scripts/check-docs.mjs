@@ -111,6 +111,13 @@ check("M6/M7：README 说明花名册并发语义（revision / tombstones）", (
 	assert(runtime.includes("[...new Set(names)]"), "runtime.ts 的 fire 应当先对目标去重（M7）");
 });
 
+// M4/M10：计划门控的两个坑（取消=解禁、长计划看不清）必须在文档里讲明白。
+check("M4/M10：README 写明「取消是终态」与「/steward plan 看全文」", () => {
+	assert(readme.includes("取消是终态"), "README 要写明取消是终态（否则用户以为取消=解禁）");
+	assert(readme.includes("/steward plan"), "README 要给出看完整计划的入口");
+	assert(readme.includes("plan.draft.md"), "README 要提到未确认草案落盘位置");
+});
+
 console.log();
 if (failed > 0) {
 	console.log(`${failed} 项失败`);
