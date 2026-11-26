@@ -113,6 +113,13 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         snapshots["busy"] = open(screen, encoding="utf-8").read()
         snapshots["busy_at"] = str(time.time())
 
+        # 打个样张验证输入框不被竖线遮住，再清空。
+        tm("send-keys", "-t", TMUX_SESSION, "abcdef")
+        time.sleep(1.5)
+        capture(screen)
+        snapshots["typed"] = open(screen, encoding="utf-8").read()
+        tm("send-keys", "-t", TMUX_SESSION, "C-u")
+
         tm("send-keys", "-t", TMUX_SESSION, "Escape")
         time.sleep(3)
         capture(screen)
@@ -273,6 +280,15 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     # 编制计划必须先于第一次 hire 出现。
     planned_ok, planned_detail = planned_before_hire(cwd)
     add("boss 先出编制计划再招人", planned_ok is True, planned_detail)
+
+    # 输入的第一个字符不能被左侧竖线盖住（v0.4 的真 bug：输入 abcdef 只显示 bcdef）。
+    typed = snapshots.get("typed", "")
+    typed_ok = "abcdef" in typed
+    add(
+        "输入的第一个字符可见",
+        typed_ok,
+        "输入 abcdef 完整显示" if typed_ok else "输入 abcdef 时首字符被盖住",
+    )
 
     cost = snapshots.get("cost", "")
     cost_hit = re.search(r"(\S+\(\S+\))\s+(\d+) tok\s+\$([0-9.]+)", cost)

@@ -37,7 +37,7 @@ const { DEFAULT_CONFIG } = await load("types.js");
 const { withBoard, StewardRuntime } = await load("runtime.js");
 const { buildStewardContext, escapePromptPayload } = await load("inject.js");
 const { bar } = await load("frame.js");
-const { cleanGhost, panelRow } = await load("ui.js");
+const { cleanGhost, panelRow } = await load("ui.ts".replace("ts", "js"));
 const { visibleWidth } = await import("@earendil-works/pi-tui");
 
 let failed = 0;
@@ -323,6 +323,34 @@ check("虚影：模型输出压成一行、去掉 markdown 标记", () => {
 	assert(visibleWidth(row) <= 90, `面板行溢出：${visibleWidth(row)} > 90`);
 	assert(row.includes("worker/core"), `角色/部门没显示：${row}`);
 	assert(row.includes("正在跑"), `虚影没显示：${row}`);
+});
+
+check("面板列宽：长部门名不能吃掉状态列", () => {
+	const row = panelRow(
+		{
+			codename: "小满",
+			name: "xiaoman",
+			role: "reviewer",
+			department: "workspace-inspection",
+			state: "running",
+			currentTool: "read",
+			lastText: "检查中",
+		},
+		120,
+	);
+	assert(row.includes("reviewer/"), `角色列没显示：${row}`);
+	assert(row.includes("…"), `长部门名应被截断：${row}`);
+	// 状态列必须完整出现，不能被部门名挤掉。
+	assert(row.includes("running"), `状态列被挤掉了：${row}`);
+	assert(visibleWidth(row) <= 120, `面板行溢出：${visibleWidth(row)}`);
+});
+
+check("编辑器：paddingX 至少 1，避免第一个字符被左侧竖线盖住", () => {
+	// 只验约定：工厂里传的是 paddingX:1，且 setPaddingX 不会把 1 降回去。
+	// 真起 CustomEditor 需要完整 TUI 环境，这一条留给 e2e 的真屏断言。
+	const source = readFileSync(join(root, "src/ui.ts"), "utf8");
+	assert(source.includes("{ paddingX: 1 }"), "工厂没有用 paddingX: 1");
+	assert(source.includes("super.setPaddingX(Math.max(1, padding))"), "setPaddingX 没有把 0 抬到 1");
 });
 
 check("虚影：过期后不再显示", () => {

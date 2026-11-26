@@ -188,7 +188,10 @@ export class StewardEditor extends CustomEditor {
 		keybindings: KeybindingsManager,
 		options: { escape: () => boolean; themeOf: () => Theme },
 	) {
-		super(tui, theme, keybindings, { paddingX: 0 });
+		// paddingX: 1 —— 左右各让出一列给外壳的竖线。
+		// 原来用 0，编辑器第一格正好在 col 0，被竖线 overlay 盖住，
+		// 表现就是「输入的第一个字符看不见」（实测输入 abcdef 只显示 bcdef）。
+		super(tui, theme, keybindings, { paddingX: 1 });
 		this.themeStyle = theme;
 		this.escape = options.escape;
 		// 边框换成主题 accent 色，一眼能看出还在 steward 模式里。
@@ -199,6 +202,19 @@ export class StewardEditor extends CustomEditor {
 				return this.themeStyle.borderColor(text);
 			}
 		};
+	}
+
+	/**
+	 * 强制左右各留一列。
+	 *
+	 * pi 挂上自定义编辑器后会把 setting 里的 `editorPaddingX`（默认 0）拷过来
+	 * （`packages/coding-agent/src/modes/interactive/interactive-mode.ts:3102-3104`），
+	 * 而 `Editor.render()` 是 `${leftPadding}${displayText}…`，paddingX=0 时正文从第 0 列开始，
+	 * 正好被外壳的左侧竖线盖住——现象就是「输入的第一个字符看不见」（实测输入 abcdef 只显示 bcdef）。
+	 * 这里把 0 抬到 1，用户再改 settings 也不会破掉外壳。
+	 */
+	override setPaddingX(padding: number): void {
+		super.setPaddingX(Math.max(1, padding));
 	}
 
 	handleInput(data: string): void {
@@ -249,15 +265,15 @@ export class StewardPanel implements Component {
 		const out: string[] = [];
 
 		// 成员行：代号（名字）· 角色/部门 · 状态 · 工具 | 右边 dim 色显示最新一句输出。
-		const ghostWidth = Math.max(0, Math.floor(width * GHOST_RATIO));
-		const headWidth = Math.max(0, width - 1 - ghostWidth);
+		// 样式（颜色）在这里加，宽度分配交给 panelRow，保证与单测断言的是同一份算法。
 		const visible = rows.slice(0, MAX_PANEL_ROWS);
 		for (const row of visible) {
 			const { icon, color } = stateStyle(row.state);
-			const head = truncateToWidth(`┃${icon} ${headOf(row, icon)}`, headWidth, "");
-			const pad = " ".repeat(Math.max(1, headWidth - visibleWidth(head)));
-			const ghost = row.lastText && row.ghostFresh !== false ? truncateToWidth(cleanGhost(row.lastText), ghostWidth, "…") : "";
-			out.push(paint(color, head + pad) + paint("dim", ghost));
+			const head = `┃${icon} ${headOf(row, icon)}`;
+			const ghost =
+				row.lastText && row.ghostFresh !== false ? truncateToWidth(cleanGhost(row.lastText), ghostRoom(row, width, head), "…") : "";
+			const used = visibleWidth(head) + visibleWidth(ghost);
+			out.push(paint(color, head + " ".repeat(Math.max(1, width - 1 - used))) + paint("dim", ghost));
 		}
 		if (rows.length > visible.length) {
 			out.push(paint("dim", truncateToWidth(`┃… 另有 ${rows.length - visible.length} 名成员`, width, "")));
@@ -312,22 +328,43 @@ export interface PanelRow {
 	ghostFresh?: boolean;
 }
 
-/** 面板左半边（不含 `┃● `）：`阿岩(yan)       worker/core       running · bash`。 */
-export function headOf(row: PanelRow, icon: string): string {
-	const who = `${row.codename}(${row.name})`.padEnd(16);
-	const role = `${row.role}/${row.department}`.padEnd(18);
-	const tool = row.currentTool ? ` · ${row.currentTool}` : "";
-	return `${who}${role}${row.state}${tool}`;
+/** 定宽列：超了截断并补省略号，不够补空格。 */
+function col(text: string, width: number): string {
+	const cut = truncateToWidth(text, width, "…");
+	return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
 }
 
-/** 一整行面板（左信息 + 右虚影），单测按它断言宽度。 */
+/**
+ * 面板左半边（不含 `┃● `）：`阿岩(yan)         worker/core          running · bash`。
+ *
+ * 每一列都定宽截断：以前直接 `padEnd`，部门名一长（`reviewer/workspace-inspection`）
+ * 就吃掉后面的状态列，实测渲染成 `reviewer/workspace-inspectionrunning`。
+ */
+export function headOf(row: PanelRow, _icon?: string): string {
+	const tool = row.currentTool ? ` · ${row.currentTool}` : "";
+	return `${col(`${row.codename}(${row.name})`, 16)}${col(`${row.role}/${row.department}`, 20)}${col(row.state, 9)}${tool}`;
+}
+
+/** 一个成员行右侧虚影能用的宽度：先保证左侧信息，再按比例给虚影。 */
+export function ghostRoom(row: PanelRow, width: number, head = `┃● ${headOf(row, "●")}`): number {
+	const headWidth = Math.min(visibleWidth(head), Math.max(0, width - 1));
+	return Math.min(Math.max(0, width - 1 - headWidth), Math.floor(width * GHOST_RATIO));
+}
+
+/**
+ * 一整行面板（左信息 + 右虚影），单测按它断言宽度。
+ *
+ * 宽度分配：先保证左侧信息（代号/角色/状态/工具）完整，剩下的才给虚影；
+ * 窄屏上虚影最多占 `GHOST_RATIO`，宽屏上也不超过信息之后剩下的空间。
+ */
 export function panelRow(row: PanelRow, width: number, icon = "●"): string {
-	const ghostWidth = Math.max(0, Math.floor(width * GHOST_RATIO));
-	const headWidth = Math.max(0, width - 1 - ghostWidth);
-	const head = truncateToWidth(`┃${icon} ${headOf(row, icon)}`, headWidth, "");
-	const pad = " ".repeat(Math.max(1, headWidth - visibleWidth(head)));
-	const ghost = row.lastText && row.ghostFresh !== false ? truncateToWidth(cleanGhost(row.lastText), ghostWidth, "…") : "";
-	return head + pad + ghost;
+	const head = `┃${icon} ${headOf(row, icon)}`;
+	const headWidth = Math.min(visibleWidth(head), Math.max(0, width - 1));
+	const ghostWidth = ghostRoom(row, width, head);
+	const pad = " ".repeat(Math.max(1, width - 1 - headWidth - ghostWidth));
+	const ghost =
+		row.lastText && row.ghostFresh !== false ? truncateToWidth(cleanGhost(row.lastText), ghostWidth, "…") : "";
+	return truncateToWidth(head, headWidth, "") + pad + ghost;
 }
 
 /** 把一段模型输出压成一行，去掉 markdown 标记与多余空白。 */
