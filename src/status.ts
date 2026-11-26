@@ -104,8 +104,8 @@ export class StatusTracker {
 				const running = (this.activeTools.get(name) ?? 0) + 1;
 				this.activeTools.set(name, running);
 				status.currentTool = String(event.tool ?? "?");
-				// 新工具开始说明上一段话已经被采纳，虚影让位给工具名。
-				status.lastText = undefined;
+				// 工具开始后**不清空**虚影：清空会让整段时间面板一片空白，用户以为没在干活。
+				// 也不刷新 lastTextAt——话是刚才说的，超过 GHOST_TTL_MS 自然淡掉。
 				status.lastEventAt = now;
 				// 工具一动，之前的静默就作废了。
 				if (status.state === "stuck") status.state = "running";

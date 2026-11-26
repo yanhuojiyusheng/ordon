@@ -34,6 +34,7 @@ const { stewardPaths, wipeStewardState } = await load("paths.js");
 const { evaluateHire } = await load("hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("types.js");
+const statusModule = await load("status.js");
 const runtimeModule = await load("runtime.js");
 const { withBoard, StewardRuntime } = runtimeModule;
 const { lastNonEmptyLine } = runtimeModule;
@@ -619,6 +620,17 @@ check("编辑器：paddingX 至少 1，避免第一个字符被左侧竖线盖�
 	const source = readFileSync(join(root, "src/ui.ts"), "utf8");
 	assert(source.includes("{ paddingX: 1 }"), "工厂没有用 paddingX: 1");
 	assert(source.includes("super.setPaddingX(Math.max(1, padding))"), "setPaddingX 没有把 0 抬到 1");
+});
+
+check("虚影：工具开始后不清空（否则干活那几分钟面板一片空白）", () => {
+	const { StatusTracker } = statusModule;
+	const dir = freshProject("ghosttool").dir;
+	const tracker = new StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
+	tracker.observe("w1", { kind: "text_delta", text: "先核对 README 的原文" });
+	assert(tracker.get("w1")?.lastText?.includes("核对"), "吐字应留下虚影");
+	tracker.observe("w1", { kind: "tool_start", tool: "bash" });
+	assert(tracker.get("w1")?.lastText?.includes("核对"), "工具开始后虚影不该被清空");
+	assert(tracker.get("w1")?.currentTool === "bash", "工具名仍要显示");
 });
 
 check("虚影：过期后不再显示", () => {
