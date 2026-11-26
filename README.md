@@ -2,7 +2,7 @@
 
 给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
 
-Status: **v0.3.1** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除（初始团队必须用户点头）、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费。状态目录在 `.pi/steward/`。
+Status: **v0.4.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费，以及 **编制计划门控**：先 `propose_plan` 交计划并由用户确认，才允许招人派活。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -18,13 +18,37 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward init                   # 生成 .pi/steward/agents/boss.md（可改）
 /steward                        # 等同 attach：挂上面板，不动当前任务
 /steward status                 # 一行一个成员（代号 · 角色/部门 · 状态 · 当前工具）
-/steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招
+/steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
 /steward fire w1                # 开除；会话文件保留，同名再招能续上
 /steward cost                   # 每成员累计 token 与费用
 /steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```
 
 进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
+
+## 先出计划，再动手
+
+接到任务后 boss 走的是 `/goal` 那条路，而不是直接招人：
+
+```
+/steward 修复 README 里的错字
+  ↓ 草案期：hire / talk 被硬拦，boss 只能想
+propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"}],
+               steps:[{title:"改错字",owner:"w1",done:"recieve → receive"}],
+               acceptance:"diff 只有一行" })
+  ↓ 弹框
+┏ 编制计划 · 待确认 ━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ 成员（1）：阿岩(w1) · worker/general       ┃
+┃ 计划（1 步）：1. 改错字  @w1               ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+  ❯ 确认开工   继续聊（Esc）   取消
+  ↓ 确认后写 .pi/steward/plan.md，解锁 hire / talk
+```
+
+- **计划只给 boss 看**：`planContext()` 进的是 boss 每轮的注入块；成员收到的仍然只是 `talk` 派给它的那段话。
+- **硬拦而不是软提示**：草案期里 `hire` / `talk` 直接返回「先调 propose_plan」，模型没法先斩后奏。
+- **Esc = 继续聊**（不是取消）：草案留在 `.pi/steward/plan.md` 之外的会话 entry 里，改完再交一次即可。
+- 草案同时写进会话的 `custom` entry（`customType: "steward-plan"`），压缩或切树之后还能恢复。
 
 ## 界面
 
