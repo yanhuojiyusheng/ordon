@@ -1,17 +1,21 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey } from "@earendil-works/pi-tui";
 import type { StewardRuntime } from "../workflow/runtime.js";
-import { bar, StewardFrame } from "./frame.js";
-import { planTitle } from "../workflow/plan.js";
+import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
-import { clipDisplay, displayWidth } from "../workflow/status.js";
+import { clipDisplay } from "../workflow/status.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
-/** 底部至少留一行的状态行；更多成员时按需增长，最多这么多行。 */
 const PANEL_KEY = "steward-panel";
-const MAX_PANEL_ROWS = 12;
+/**
+ * boss 视图最多两行运行成员：一行状态条，一行运行中的人 + 当前动作。
+ * 完整名单走 `/steward status`——面板不是名单，它的作用是「一眼看出现在谁在动」。
+ */
+const MAX_RUNNING_ROWS = 2;
+/** 窄窗口：只剩「对话对象 + 状态」一行，其余全让给聊天区。 */
+const NARROW_COLUMNS = 60;
 
 /**
  * 两次手动重绘的最小间隔（毫秒）。
@@ -20,8 +24,6 @@ const MAX_PANEL_ROWS = 12;
  * 再快没有意义，再慢虚影就开始一顿一顿。
  */
 const RENDER_MIN_GAP_MS = 16;
-/** 右侧「虚影」占的宽度比例：再宽就把成员信息挤没了。 */
-const GHOST_RATIO = 0.6;
 
 function stateStyle(state: string): { icon: string; color: string } {
 	switch (state) {
@@ -47,9 +49,12 @@ function stateStyle(state: string): { icon: string; color: string } {
  * steward 模式的界面层。
  *
  * 前台会话本身就是 boss，因此「进入模式」只改外观与提示注入：
- * 上沿 `┏ steward · <任务> ━ esc 退出 ┓` 与两侧竖线由 `StewardFrame`（overlay）铺满，
- * 底部 footer 变成 `成员行…` + `┗ N 成员 · M 运行中 ━ esc 退出 ┛`，编辑器边框染成 accent 色。
- * chat 区内容本身不动（不逐条加竖线）。退出时三处一起还原。
+ * 编辑器上方一条状态行（`─ steward · 对话对象 boss · N 人 · M 运行 ─────`），
+ * boss 视图最多再加两行运行成员，成员视图加几行实时日志；编辑器边框染成 accent 色。
+ *
+ * **不画整屏粗框、也不接管 footer**：pi 自己的页脚（路径/分支/token/上下文/模型）必须
+ * 始终可见。早先那一版用整屏 overlay + `setFooter` 把屏幕包成粗框，页脚就被盖掉了。
+ * 退出时把状态行与编辑器一起还原。
  */
 export class StewardUI {
 	private active = false;
@@ -58,8 +63,6 @@ export class StewardUI {
 	/** boss 亲自动手的临时警示（15 秒后消失）。 */
 	private warning: string | undefined;
 	private warningTimer: ReturnType<typeof setTimeout> | undefined;
-	/** 整屏外壳（上沿 + 两侧竖线）。 */
-	private frame: StewardFrame | undefined;
 	/** 当前编辑器（切换焦点时要改边框色）。 */
 	private editor: StewardEditor | undefined;
 	/** 上次手动重绘的时刻（节流用）。 */
@@ -87,15 +90,13 @@ export class StewardUI {
 		if (task) this.pi.sendUserMessage(task);
 	}
 
-	/** 退出模式：还原编辑器与面板、拆掉外壳；boss 会话保持在线。 */
+	/** 退出模式：还原编辑器与状态行；boss 会话保持在线。 */
 	exit(): void {
 		if (!this.active) return;
 		this.active = false;
-		this.frame?.clear();
 		const ctx = this.getCtx();
 		if (!ctx) return;
 		ctx.ui.setWidget(PANEL_KEY, undefined);
-		ctx.ui.setFooter(undefined);
 		ctx.ui.setEditorComponent(this.previousEditor);
 		this.previousEditor = undefined;
 		ctx.ui.setStatus("steward", undefined);
@@ -137,9 +138,12 @@ export class StewardUI {
 		const running = rows.filter((row) => row.state === "running").length;
 		const focus = this.runtime.focus;
 		const who = focus ? (rows.find((r) => r.name === focus)?.codename ?? focus) : "boss";
-		const head = `steward · ${rows.length} 成员 · ${running} 运行中 · 对话对象 ${who}`;
+		// 状态行带任务名：面板第一行只留「对话对象/人数/运行数」（挤不下任务名），
+		// 而「这轮在干什么」是用户最常确认的一件事，所以放到 setStatus 那一行。
+		const task = this.runtime.currentTask;
+		const head = `steward · ${rows.length} 成员 · ${running} 运行中 · 对话对象 ${who}${task ? ` · ${task}` : ""}`;
 		ctx.ui.setStatus("steward", this.warning ? `${head} · ${this.warning}` : head);
-		// 边框与外壳标题一起换色/换字：焦点变化必须一眼可见，否则用户会在错的人身上打字。
+		// 边框跟着焦点换色：焦点变化必须一眼可见，否则用户会在错的人身上打字。
 		this.editor?.setFocusTint(focus ? "success" : "accent");
 		this.renderPanel();
 	}
@@ -189,7 +193,6 @@ export class StewardUI {
 		const themeOf = () => ctx.ui.theme;
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			this.tui = tui;
-			this.frame?.mount(tui);
 			this.editor = new StewardEditor(tui, theme, keybindings, {
 				escape,
 				themeOf,
@@ -203,47 +206,17 @@ export class StewardUI {
 			return this.editor;
 		});
 
-		// 外壳：上沿 + 左右两条竖线，铺满整个可视区（google-chat 那种整屏框）。
-		// 竖线只能用 overlay 画——widget 只能贴在编辑器上下，header 滚出可视区就没了。
-		const paint = (text: string) => {
-			try {
-				return ctx.ui.theme.fg("accent", text);
-			} catch {
-				return text;
-			}
-		};
-		this.frame = new StewardFrame({
-			left: () => {
-				const focus = this.runtime.focus;
-				if (focus) {
-					const row = this.runtime.lines().find((r) => r.name === focus);
-					return ` steward › ${row ? `${row.codename}(${row.name})` : focus} `;
-				}
-				const title = planTitle(this.runtime.currentDraft, this.runtime.currentTask);
-				return title ? ` steward · ${title} ` : " steward · boss ";
-			},
-			right: () => " esc 退出 ",
-			paint,
-		});
-
-		// 成员面板贴编辑器上方：右下角那块被 pi 自己的 hint 占着（「激活 Windows」那种），
-		// 放 footer 里会和它抢位置，所以面板走 widget，footer 只留一行底框收口。
+		// 状态条贴编辑器上方（widget）：带任务/对话对象/人数/运行数，外加最多两行运行成员。
+		// 不画整屏框 —— 那样会盖住 pi 自己的页脚，而页脚（路径/分支/token/上下文/模型）
+		// 才是用户真正需要一直看见的东西。右下角被 pi 自己的 hint 占着，所以走 widget 而不是 footer。
 		ctx.ui.setWidget(
 			PANEL_KEY,
 			(tui, theme) => {
 				this.tui = tui;
-				this.frame?.sync(tui);
-				return new StewardPanel(this.runtime, theme, () => this.frame?.sync(this.tui as TUI));
+				return new StewardPanel(this.runtime, theme);
 			},
 			{ placement: "aboveEditor" },
 		);
-
-		// 下沿：footer 永远在屏幕最底，正好收口。
-		ctx.ui.setFooter((tui, theme) => {
-			this.tui = tui;
-			this.frame?.sync(tui);
-			return new StewardFooter(this.runtime, theme, () => this.frame?.sync(this.tui as TUI));
-		});
 	}
 }
 
@@ -335,25 +308,25 @@ export class StewardEditor extends CustomEditor {
 }
 
 /**
- * 成员面板（贴在编辑器上方）：每行一个成员，右边用 dim 色显示它的最新输出。
+ * 状态条（贴在编辑器上方）。
  *
- * 为什么占着右边一大片：用户想知道「这家伙现在到底在干什么」，光看 running/tool 不够；
- * 但**不能占满整行**——模型输出是一整段话，铺满会把面板撑成一堵墙。
- * 所以裁到 60% 宽度、单行、去换行，超长用 `…` 截断，颜色用 dim（比成员名更淡，像"虚影"）。
+ * 三条产品约束决定了它的形状：
+ *  1. **对话对象、团队人数、运行数必须在**：这三样回答「我在跟谁说话、家里几个人在动」，
+ *     缺了任何一样用户就得敲 `/steward status` 才知道。
+ *  2. **boss 视图最多两行运行成员**：一行状态条 + 一行「在跑的人 + 当前动作」。完整名单走
+ *     `/steward status`；面板一旦变成名单就会把聊天区挤掉。
+ *  3. **成员视图突出当前对象 + 几行实时日志**：切到某个成员时用户看的是它的输出，
+ *     别人只留一句概览。
  *
- * 为什么不做成动画/打字机：面板每 15 秒才重绘一次（见 setInterval），做成逐字浮现也看不出来；
- * 真要流畅就得每来一个 token 就 requestRender，那会把整个 TUI 拖慢。
+ * 窄窗口（< `NARROW_COLUMNS`）只留一行「对象 + 人数 + 运行数」：先留住最要紧的。
  */
 export class StewardPanel implements Component {
 	constructor(
 		private readonly runtime: StewardRuntime,
 		private readonly theme: Theme,
-		/** 每帧调一次：窗口尺寸变了就把框线重挂成新高度。 */
-		private readonly keepFrame?: () => void,
 	) {}
 
 	render(width: number): string[] {
-		this.keepFrame?.();
 		const paint = (color: string, text: string) => {
 			try {
 				return this.theme.fg(color as never, text);
@@ -361,107 +334,70 @@ export class StewardPanel implements Component {
 				return text;
 			}
 		};
+		if (width <= 2) return [];
 		const rows = this.runtime.lines();
-		const out: string[] = [];
-
-		// 聚焦某个成员时，面板先铺他的实时窗口：固定高度、内容往上滚。
-		//
-		// 为什么固定高度：面板矮一行，pi 的 alt-screen 就要整屏重算布局，
-		// 屏幕上表现为「闪一下」。高度恒定 ⇒ 每次重绘只有文字在变，看着才是滚动。
 		const focus = this.runtime.focus;
 		const focused = focus ? rows.find((row) => row.name === focus) : undefined;
+		const running = rows.filter((row) => row.state === "running");
+		const out: string[] = [];
+
+		// 第一行：对话对象 + 团队人数 + 运行数。窄窗口只剩这一行。
+		const who = focused ? `${focused.codename}(${focused.name})` : "boss";
+		const head = ` steward · 对话对象 ${who} · ${rows.length} 人 · ${running.length} 运行`;
+		out.push(paint("accent", rule(width, ` ${head} `, " esc 退出 ")));
+		if (width < NARROW_COLUMNS) return out;
+
+		// 成员视图：突出当前对象 + 几行实时日志（固定行数，否则 alt-screen 每帧重排会闪）。
 		if (focused) {
 			const { icon, color } = stateStyle(focused.state);
 			const tool = focused.currentTool ? ` · ${focused.currentTool}` : "";
-			// M9：宽度一律按显示宽度算（中文两列），并且裁掉就真的裁掉 —— 超宽的
-			// 行在窄终端上会被终端自己折行，面板高度就跟着变，整屏开始闪。
-			out.push(paint(color, clipDisplay(`┃${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}${tool}`, width)));
-			// 正文固定 `FOCUS_WINDOW_ROWS` 行：行数一变 alt-screen 就要整屏重排，屏幕会闪。
-			// 标记放第 2 列（`┃▸ ` = 正在写的这一句，`┃  ` = 已经说完的），两种前缀等宽，
-			// 所以新内容从底部顶上来时，上面的行只是往上挪，不是重排。
-			// 正文可用的显示宽度：整行宽度 - `┃▸ ` 前缀（3 列）。
-			const room = Math.max(8, width - 3);
+			out.push(
+				paint(
+					color,
+					clipDisplay(`${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}${tool}`, width),
+				),
+			);
+			const prefix = "  ";
+			const room = Math.max(8, width - prefix.length - 2);
 			const win = focusWindow(
 				focused.recent ?? [],
 				focused.lastText,
 				FOCUS_WINDOW_ROWS,
 				room,
-				focused.currentTool
-					? `$ ${focused.currentTool}`
-					: focused.state === "running"
-						? "… 正在思考（还没有输出）"
-						: undefined,
+				focused.currentTool ? `$ ${focused.currentTool}` : focused.state === "running" ? "… 正在思考（还没有输出）" : undefined,
 			);
 			win.lines.forEach((line, index) => {
-				// 第一行兼作「卷走了多少」的提示；正在写的最后一行用正常亮度，一眼看出还在动。
 				const isLive = win.live && index === win.lines.length - 1;
 				let text = line;
 				if (index === 0 && win.hidden > 0) text = line ? `↑ ${win.hidden} 行 · ${line}` : `↑ ${win.hidden} 行`;
-				const prefix = isLive && text ? "┃▸ " : "┃  ";
 				const body = isLive ? text : paint("dim", text);
-				out.push(paint("dim", prefix) + clipDisplay(body, room));
+				out.push(paint("dim", isLive ? "▸ " : prefix) + clipDisplay(body, Math.max(8, width - 2)));
 			});
-			out.push(paint("dim", clipDisplay(`┃ ${"─".repeat(Math.max(0, width - 3))}`, width)));
+			// 分隔线：把「这个人的日志」和「其他人概览」分开（e2e 也按它找窗口的下沿）。
+			out.push(paint("dim", clipDisplay(` ${"─".repeat(Math.max(0, width - 2))}`, width)));
 			const others = rows.filter((row) => row.name !== focus);
 			if (others.length > 0) {
-				const brief = others.map((row) => `${stateStyle(row.state).icon} ${row.codename}(${row.name}) ${row.state}`).join("   ");
-				out.push(paint("muted", clipDisplay(`┃ ${brief}`, width)));
+				const brief = others.map((row) => `${stateStyle(row.state).icon} ${row.codename} ${row.state}`).join("  ");
+				out.push(paint("muted", clipDisplay(`  ${brief}`, width)));
 			}
 			return out;
 		}
 
-		// 成员行：代号（名字）· 角色/部门 · 状态 · 工具 | 右边 dim 色显示最新一句输出。
-		// 样式（颜色）在这里加，宽度分配交给 panelRow，保证与单测断言的是同一份算法。
-		const visible = rows.slice(0, MAX_PANEL_ROWS);
-		for (const row of visible) {
+		// boss 视图：最多 `MAX_RUNNING_ROWS - 1` 行运行成员（第一行已经是状态条）。
+		if (running.length === 0) {
+			out.push(paint("muted", clipDisplay(rows.length === 0 ? " 还没有成员 · 让 boss 先出编制计划再招人" : " 现在没人干活", width)));
+			return out;
+		}
+		const shown = running.slice(0, MAX_RUNNING_ROWS - 1);
+		for (const row of shown) {
 			const { icon, color } = stateStyle(row.state);
-			const raw = `┃${icon} ${headOf(row, icon)}`;
-			// 窄终端（单测按 40 列）时，左边的信息本身就可能超宽：先裁它，
-			// 剩下的才给右边虚影。以前只有虚影被裁，行总宽会超出去（M9）。
-			const head = clipDisplay(raw, Math.max(1, width - 1));
-			const ghostRoomLeft = Math.max(0, width - 1 - displayWidth(head));
-			const ghost =
-				row.lastText && row.ghostFresh !== false
-					? clipDisplay(cleanGhost(row.lastText), Math.min(ghostRoomLeft, ghostRoom(row, width, head)))
-					: "";
-			const used = displayWidth(head) + displayWidth(ghost);
-			out.push(paint(color, head + " ".repeat(Math.max(0, width - 1 - used))) + paint("dim", ghost));
+			const tool = row.currentTool ? ` · ${row.currentTool}` : "";
+			const rest = row.lastText && row.ghostFresh !== false ? ` · ${cleanGhost(row.lastText)}` : "";
+			out.push(paint(color, clipDisplay(` ${icon} ${row.codename}(${row.name})${tool}${rest}`, width)));
 		}
-		if (rows.length > visible.length) {
-			out.push(paint("dim", clipDisplay(`┃… 另有 ${rows.length - visible.length} 名成员`, width)));
-		}
-		if (rows.length === 0) {
-			out.push(paint("muted", clipDisplay("┃ 还没有成员 · 让 boss 先出编制计划再招人", width)));
-		}
+		const hidden = running.length - shown.length;
+		if (hidden > 0) out.push(paint("dim", clipDisplay(` … 另有 ${hidden} 人在跑（/steward status 看全部）`, width)));
 		return out;
-	}
-
-	invalidate(): void {}
-}
-
-/** 底框一行：`┗ steward · N 成员 · M 运行中 ━ esc 退出 ┛`。 */
-export class StewardFooter implements Component {
-	constructor(
-		private readonly runtime: StewardRuntime,
-		private readonly theme: Theme,
-		/** 每帧调一次：窗口尺寸变了就把竖线重挂成新高度。 */
-		private readonly keepFrame?: () => void,
-	) {}
-
-	render(width: number): string[] {
-		this.keepFrame?.();
-		const paint = (color: string, text: string) => {
-			try {
-				return this.theme.fg(color as never, text);
-			} catch {
-				return text;
-			}
-		};
-		const rows = this.runtime.lines();
-		const running = rows.filter((row) => row.state === "running").length;
-		const left = ` steward · ${rows.length} 成员 · ${running} 运行中 `;
-		const right = " esc 退出 ";
-		return width > 2 ? [paint("accent", bar(width, left, right, "bottom"))] : [];
 	}
 
 	invalidate(): void {}
@@ -480,57 +416,6 @@ export interface PanelRow {
 	recent?: string[];
 	/** 虚影是否还新鲜（超过 GHOST_TTL_MS 就淡掉）。 */
 	ghostFresh?: boolean;
-}
-
-/** 定宽列：超了截断并补省略号，不够补空格。 */
-function col(text: string, width: number): string {
-	const cut = truncateToWidth(text, width, "…");
-	return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
-}
-
-/**
- * 面板左半边（不含 `┃● `）：`阿岩(yan)            worker/core        running · bash`。
- *
- * 每一列都定宽截断，列与列之间留 `COL_GAP` 个空格：以前直接贴着排，
- * 名字一长就渲染成 `小满(project-su…worker/survey`，看着像一整串。
- *
- * 名字列给到 20 格：`小满(project-survey)` 这类「代号 + 长 name」是最常见的样式，
- * 16 格会把 name 截成 `project-su…`（实测截图就是这样）。
- */
-
-
-export const NAME_COL = 20;
-export const ROLE_COL = 20;
-export const STATE_COL = 9;
-/** 列间距：两格，够把 `)` 和 `/` 分开，又不至于挤掉右边的虚影。 */
-export const COL_GAP = 2;
-
-export function headOf(row: PanelRow, _icon?: string): string {
-	const tool = row.currentTool ? ` · ${row.currentTool}` : "";
-	const gap = " ".repeat(COL_GAP);
-	return `${col(`${row.codename}(${row.name})`, NAME_COL)}${gap}${col(`${row.role}/${row.department || "boss 直属"}`, ROLE_COL)}${gap}${col(row.state, STATE_COL)}${tool}`;
-}
-
-/** 一个成员行右侧虚影能用的宽度：先保证左侧信息，再按比例给虚影。 */
-export function ghostRoom(row: PanelRow, width: number, head = `┃● ${headOf(row, "●")}`): number {
-	const headWidth = Math.min(visibleWidth(head), Math.max(0, width - 1));
-	return Math.min(Math.max(0, width - 1 - headWidth), Math.floor(width * GHOST_RATIO));
-}
-
-/**
- * 一整行面板（左信息 + 右虚影），单测按它断言宽度。
- *
- * 宽度分配：先保证左侧信息（代号/角色/状态/工具）完整，剩下的才给虚影；
- * 窄屏上虚影最多占 `GHOST_RATIO`，宽屏上也不超过信息之后剩下的空间。
- */
-export function panelRow(row: PanelRow, width: number, icon = "●"): string {
-	const head = `┃${icon} ${headOf(row, icon)}`;
-	const headWidth = Math.min(visibleWidth(head), Math.max(0, width - 1));
-	const ghostWidth = ghostRoom(row, width, head);
-	const pad = " ".repeat(Math.max(1, width - 1 - headWidth - ghostWidth));
-	const ghost =
-		row.lastText && row.ghostFresh !== false ? truncateToWidth(cleanGhost(row.lastText), ghostWidth, "…") : "";
-	return truncateToWidth(head, headWidth, "") + pad + ghost;
 }
 
 /** 把一段模型输出压成一行，去掉 markdown 标记与多余空白。 */

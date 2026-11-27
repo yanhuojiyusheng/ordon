@@ -51,11 +51,13 @@ const { lastNonEmptyLine } = runtimeModule;
 const injectModule = await load("workflow/inject.js");
 const { buildStewardState, escapePromptPayload } = injectModule;
 const { LiveContext } = await load("extension/retention.js");
-const { bar } = await load("tui/frame.js");
+const { rule } = await load("tui/frame.js");
+const { FOCUS_WINDOW_ROWS } = focusLogModule;
+const { displayWidth } = statusModule;
 const planModule = await load("workflow/plan.js");
 const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = planModule;
 const uiModule = await load("tui/ui.js");
-const { cleanGhost, panelRow, StewardPanel } = uiModule;
+const { cleanGhost } = uiModule;
 const { visibleWidth } = await import("@earendil-works/pi-tui");
 const { authorize, hireDepartment, locate, applyHire } = await load("team/authz.js");
 const {
@@ -1101,59 +1103,88 @@ await check("虚影：流式文本以换行结尾时仍取到最后一句（不�
 await check("虚影：模型输出压成一行、去掉 markdown 标记", () => {
 	assert(cleanGhost("## 标题\n\n**加粗** 和 `code`") === "标题 加粗 和 code", "markdown 标记没清干净");
 	assert(cleanGhost("  \n\n  ") === "", "空白应压成空串");
-	// 面板行宽不能超过终端宽度：右侧虚影只能用剩下的地方。
-	const row = panelRow({
-		codename: "阿岩",
-		name: "yan",
-		role: "worker",
-		department: "core",
-		state: "running",
-		currentTool: "bash",
-		lastText: "正在跑 pnpm test，等一下",
-	}, 90);
-	assert(visibleWidth(row) <= 90, `面板行溢出：${visibleWidth(row)} > 90`);
-	assert(row.includes("worker/core"), `角色/部门没显示：${row}`);
-	assert(row.includes("正在跑"), `虚影没显示：${row}`);
 });
 
-await check("面板列间距：名字列 20 格 + 列间空格，不粘成一串", () => {
-	const row = panelRow(
-		{
-			codename: "小满",
-			name: "project-survey",
-			role: "worker",
-			department: "survey",
-			state: "running",
-			currentTool: "read",
-		},
-		120,
-	);
-	assert(row.includes("worker/survey"), `角色/部门粘连：${row}`);
-	// 名字列宽 20 之后，`小满(project-survey)` 正好 19 格宽，不该再被截断。
-	assert(!row.includes("project-su…"), `名字仍被截断：${row}`);
-	// 名字块与角色块之间至少要有一个空格分隔。
-	assert(!/project-survey\)worker/.test(row), `名字与角色粘在一起：${row}`);
-	assert(visibleWidth(row) <= 120, `面板行溢出：${visibleWidth(row)}`);
+const { StewardPanel: PanelForTest } = uiModule;
+const themeOfTest = { fg: (_c, t) => t };
+const panelOf = (rows, focus) => new PanelForTest({ lines: () => rows, focus }, themeOfTest);
+const runRow = (name, codename, extra = {}) => ({
+	codename,
+	name,
+	role: "worker",
+	department: "core",
+	state: "running",
+	...extra,
 });
 
-await check("面板列宽：长部门名不能吃掉状态列", () => {
-	const row = panelRow(
-		{
-			codename: "小满",
-			name: "xiaoman",
-			role: "reviewer",
-			department: "workspace-inspection",
-			state: "running",
-			currentTool: "read",
-			lastText: "检查中",
-		},
-		120,
-	);
-	assert(row.includes("reviewer/"), `角色列没显示：${row}`);
-	assert(row.includes("…"), `长部门名应被截断：${row}`);
-	// 状态列必须完整出现，不能被部门名挤掉。
-	assert(row.includes("running"), `状态列被挤掉了：${row}`);
-	assert(visibleWidth(row) <= 120, `面板行溢出：${visibleWidth(row)}`);
+await check("状态条：对话对象、团队人数、运行数都在第一行", () => {
+	const rows = [
+		runRow("w1", "阿岩", { currentTool: "bash", lastText: "正在跑 pnpm test" }),
+		runRow("w2", "小满", { state: "idle" }),
+	];
+	const boss = panelOf(rows, undefined).render(100);
+	assert(boss.length >= 1, "boss 视图至少要有状态条");
+	const head = boss[0];
+	assert(head.includes("对话对象 boss"), `状态条没写对话对象：${head}`);
+	assert(head.includes("2 人"), `状态条没写团队人数：${head}`);
+	assert(head.includes("1 运行"), `状态条没写运行数：${head}`);
+	// 成员视图下对话对象要换成那个成员。
+	const member = panelOf(rows, "w1").render(100);
+	assert(member[0].includes("阿岩(w1)"), `成员视图没突出当前对象：${member[0]}`);
+});
+
+await check("状态条：boss 视图最多两行运行成员，其余让人去 /steward status", () => {
+	const rows = [
+		runRow("w1", "阿岩", { currentTool: "bash" }),
+		runRow("w2", "小满", { currentTool: "read" }),
+		runRow("w3", "阿岩三", { currentTool: "grep" }),
+	];
+	const lines = panelOf(rows, undefined).render(100);
+	// 状态条 + 一行运行成员 + 一行「另有 N 人」；不能再多。
+	assert(lines.length === 3, `boss 视图最多三行（状态条 + 运行成员 + 另有 N 人），实际 ${lines.length}：${lines.join(" | ")}`);
+	assert(lines[0].includes("3 运行"), `状态条要给出运行数：${lines[0]}`);
+	assert(lines[1].includes("阿岩(w1)") && lines[1].includes("bash"), `第二行应是运行成员与当前动作：${lines[1]}`);
+	assert(/另有 2 人在跑/.test(lines[2]), `第三行应提示还有几个人在跑：${lines[2]}`);
+	// 只有一个人跑时不该出现「另有 N 人」。
+	const one = panelOf([runRow("w1", "阿岩", { currentTool: "bash" }), runRow("w2", "小满", { state: "idle" })], undefined).render(100);
+	assert(!one.join(" ").includes("另有"), `一个人跑不该有「另有」：${one.join(" | ")}`);
+});
+
+await check("状态条：成员视图给几行实时日志，别人只留概览", () => {
+	const rows = [
+		runRow("w1", "阿岩", {
+			currentTool: "bash",
+			lastText: "正在跑 pnpm test",
+			recent: ["先看一眼 README", "再跑测试"],
+			ghostFresh: true,
+		}),
+		runRow("w2", "小满", { state: "idle" }),
+	];
+	const lines = panelOf(rows, "w1").render(100);
+	// 状态条 + 成员行 + FOCUS_WINDOW_ROWS 行日志 + 其他人概览
+	assert(lines.length >= 3 + FOCUS_WINDOW_ROWS, `成员视图要给够实时日志，实际只有 ${lines.length} 行`);
+	assert(lines.join("\n").includes("正在跑 pnpm test"), "实时日志里没有最新一句");
+	assert(lines.at(-1).includes("小满"), `末尾应给其他人一句概览：${lines.at(-1)}`);
+});
+
+await check("状态条：窄窗口只留对象与状态，不再撑出屏幕", () => {
+	const rows = [
+		runRow("w1", "阿岩", {
+			currentTool: "bash",
+			lastText: "我正在把 README 里那段关于安装步骤的描述彻底重写一遍，顺便核对所有命令行示例",
+			recent: ["第一句", "第二句"],
+			ghostFresh: true,
+		}),
+		runRow("w2", "小满", { state: "idle" }),
+	];
+	for (const width of [40, 59]) {
+		for (const focus of ["w1", undefined]) {
+			const lines = panelOf(rows, focus).render(width);
+			assert(lines.length === 1, `${width} 列下应只剩一行状态条，实际 ${lines.length} 行`);
+			assert(lines[0].includes("对话对象"), `${width} 列下状态条要留住对话对象：${lines[0]}`);
+			assert(displayWidth(lines[0]) <= width, `${width} 列下状态条超宽（${displayWidth(lines[0])}）：${lines[0]}`);
+		}
+	}
 });
 
 await check("编辑器：paddingX 至少 1，避免第一个字符被左侧竖线盖住", () => {
@@ -1176,7 +1207,7 @@ await check("虚影：工具开始后不清空（否则干活那几分钟面板�
 });
 
 await check("滚动窗口：行数恒定（多一行都不给，否则 alt-screen 会整屏重排=闪）", () => {
-	const { focusWindow, FOCUS_WINDOW_ROWS } = focusLogModule;
+	const { focusWindow } = focusLogModule;
 	const short = focusWindow(["说了一句"], "正在说", FOCUS_WINDOW_ROWS, 40);
 	assert(short.lines.length === FOCUS_WINDOW_ROWS, `短内容也要补满 ${FOCUS_WINDOW_ROWS} 行，实际 ${short.lines.length}`);
 	assert(short.hidden === 0, "没超出就不该报卷走");
@@ -1232,15 +1263,6 @@ await check("聚焦：面板展开该成员最近几句，而不是只留一行"
 	// 聚焦渲染是 StewardPanel.render 的内部路径，这里断言数据侧：最近几句必须带出来。
 	assert(Array.isArray(row.recent) && row.recent.length === 2, "recent 应带出最近几句");
 	assert(row.recent.at(-1) !== row.lastText, "正在写的一句与已写完的句子要分开");
-});
-
-await check("虚影：过期后不再显示", () => {
-	const base = { codename: "阿岩", name: "yan", role: "worker", department: "core", state: "idle", lastText: "旧结论" };
-	const fresh = panelRow({ ...base, ghostFresh: true }, 90);
-	const stale = panelRow({ ...base, ghostFresh: false }, 90);
-	assert(fresh.includes("旧结论"), "新鲜的虚影应显示");
-	assert(!stale.includes("旧结论"), "过期的虚影应消失");
-	assert(visibleWidth(stale) <= 90, `过期行溢出：${visibleWidth(stale)} > 90`);
 });
 
 await check("M14：异步用例里的断言失败会被计入失败，而不是被吞掉", async () => {
@@ -2624,7 +2646,7 @@ await check("M9：编辑器提示行也按宽度裁（窄终端下不再撑出�
 	// 整个 TUI 上下文才能跑，这里按本仓库既有做法断言源码调用点）。
 	const source = readFileSync(join(root, "src/tui/ui.ts"), "utf8");
 	assert(source.includes("const clipped = clipDisplay(` ${hint}`, width);"), "编辑器提示行没有走 clipDisplay");
-	assert(source.includes("const head = clipDisplay(raw, Math.max(1, width - 1));"), "成员行的左半边没有按显示宽度裁");
+	assert(source.includes("out.push(paint(color, clipDisplay(` ${icon}"), "运行成员行没有按显示宽度裁");
 	assert(!/truncateToWidth\(body, room/.test(source), "窗口正文仍在用 truncateToWidth（不走显示宽度算法）");
 });
 

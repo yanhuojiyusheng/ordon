@@ -11,8 +11,8 @@
   整个屏幕的当前快照，能真正断言「esc 之后壳没了」。
 
 检查项（任一不满足则退出码非 0）：
-  1. 不带 start 也能进模式：出现 `┏ steward · <任务>` 上边框
-  2. 底框 `┗ steward · … ┛` 出现
+  1. 不带 start 也能进模式：编辑器上方出现 `steward · 对话对象 …` 状态条
+  2. Pi 原生页脚（路径 + token/上下文/模型）始终可见
   3. boss 招了人（.steward/team.json 有 members，且都有 codename）
   4. 成员真的跑过工具（面板出现过 `running`）
   5. 有成员在跑时按 esc：模式立刻退出（壳消失）且进程不退出
@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TASK = "修复 README 里的错字"
@@ -146,10 +147,22 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
             time.sleep(2)
             capture(screen)
             snapshots["entered"] = open(screen, encoding="utf-8").read()
-            if "┏ steward ·" in snapshots["entered"]:
+            if "对话对象" in snapshots["entered"]:
                 break
 
         snapshots["early"] = snapshots["entered"]
+        # Pi 原生页脚那一帧：状态条出现时同时抓一次，后面断言它没被盖住。
+        snapshots["footer"] = snapshots["entered"]
+        # 窄窗口：把 tmux 窗格缩到 60 列再抓一帧。tmux 会跟着发 SIGWINCH，
+        # pi 和我们的状态条都会按新宽度重排 —— 这正是 task5 要求「窄窗口优先保住
+        # 对话对象与状态」的地方，不真改尺寸就只是嘴上说说。
+        tm("resize-window", "-t", TMUX_SESSION, "-x", "56", "-y", "40")
+        time.sleep(3)
+        capture(screen)
+        snapshots["narrow"] = open(screen, encoding="utf-8").read()
+        tm("resize-window", "-t", TMUX_SESSION, "-x", "120", "-y", "45")
+        time.sleep(2)
+        capture(screen)
         # 等有人真的开始干活，再按 esc。
         # 注意：面板每 15 秒才重绘一次，而「状态行」(setStatus) 是每次事件都刷的，
         # 所以这里两条线索都认：状态行的 `N 运行中` 或面板里的 running。
@@ -208,6 +221,15 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
 FALLBACK_LINE = "正在思考（还没有输出）"
 
 
+def display_width(text: str) -> int:
+    """显示宽度：CJK / 全角按 2 列（与 tui 的 `displayWidth` 同一口径）。
+
+    用 `unicodedata.east_asian_width` 判宽字符，不去引第三方库：
+    这个脚本要能在裸机上跑，测试辅助不该带依赖。
+    """
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
 def panel_window(text: str) -> list[str] | None:
     """取面板聚焦窗口那几行：头部行之下、分隔线之上。
 
@@ -216,7 +238,7 @@ def panel_window(text: str) -> list[str] | None:
     全局搜 `┃▸` 会命中它，于是「窗口里没有输出」也能通过。
     """
     lines = text.splitlines()
-    start = next((i for i, line in enumerate(lines) if re.match(r"^┃[●○◐!] \S+\(.+\) · ", line)), None)
+    start = next((i for i, line in enumerate(lines) if re.match(r"^[●○◐!×] \S+\(.+\) · ", line)), None)
     if start is None:
         return None
     end = next((i for i in range(start + 1, len(lines)) if "─" * 20 in lines[i]), None)
@@ -224,9 +246,7 @@ def panel_window(text: str) -> list[str] | None:
         return None
     out = []
     for i in range(start + 1, end):
-        # 去掉左右两条整屏竖线，只留中间那格的内容。
-        # 注意屏幕上是 `┃┃▸ …`：外层是整屏护栏，内层才是面板自己的边框，
-        # 所以这里用 lstrip（可能有两根），否则 `▸` 永远匹配不到。
+        # 面板自己不再带竖线（整屏粗框已移除），行首可能是 `▸ ` 或两个空格的缩进。
         out.append(lines[i].strip().strip("┃").rstrip())
     return out
 
@@ -328,10 +348,10 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     if not members:
         return
     name, member = next(iter(members.items()))
-    # switch：换成直接跟某个成员说话，标题应变成 `steward › 代号(name)`。
+    # switch：换成直接跟某个成员说话，状态条的「对话对象」应变成该成员。
     # 此刻还在模式里（没按过 esc），直接 switch 即可；万一不在就补一次 attach。
     capture(screen)
-    if "┏ steward ·" not in open(screen, encoding="utf-8").read():
+    if "对话对象" not in open(screen, encoding="utf-8").read():
         tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
         time.sleep(4)
     tm("send-keys", "-t", TMUX_SESSION, f"/steward switch {name}", "C-m")
@@ -574,23 +594,52 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     )
 
     entered = snapshots.get("entered", "")
-    header = next((ln.strip() for ln in entered.splitlines() if "┏ steward ·" in ln), "")
-    add("不带 start 也能进模式", bool(header), header[:100] or "没找到 `┏ steward · …` 上边框")
+    head = next((ln.strip() for ln in entered.splitlines() if "对话对象" in ln), "")
+    early = snapshots.get("early", "")
+    add("不带 start 也能进模式（状态条出现）", bool(head), head[:100] or "没找到 `steward · 对话对象 …` 状态条")
+    # task5 要求面板第一行只放「对话对象 / 人数 / 运行数」——任务名会把它挤掉，
+    # 所以任务名改由 `setStatus` 那一行（`steward · N 成员 · … · 任务名`）承载。
+    # 这里断言「屏幕上能找到任务名」，不再要求它挤进状态条那一行。
+    titled = TASK in entered or TASK in early or TASK in snapshots.get("plan", "")
     add(
-        "上边框带任务名",
-        TASK in header,
-        header[:100] if TASK in header else f"边框里没有任务名：{header[:100]}",
+        "任务名仍然可见（状态行/计划框）",
+        titled,
+        "屏幕上能找到任务名" if titled else f"屏幕上没有任务名：{head[:100]}",
     )
-    # 整屏框：聊天区左右两侧也必须有竖线（v0.4 修的是「框只围住编辑器」）。
-    body = [ln for ln in entered.splitlines() if ln.strip()]
-    railed = [ln for ln in body if ln.lstrip().startswith("┃")]
+    # 状态条一旦出现就把这一帧存成基准（"entered" 供下面所有断言复用）。
     add(
-        "整屏框：聊天区左右都有竖线",
-        len(railed) >= 3,
-        f"{len(railed)} 行带左侧竖线" if railed else "没有看到 `┃`，框没包住聊天区",
+        "状态条写清对话对象/人数/运行数",
+        "对话对象" in head and re.search(r"\d+ 人", head) is not None and re.search(r"\d+ 运行", head) is not None,
+        head[:120] or "状态条没写全",
     )
-    footer = next((ln.strip() for ln in entered.splitlines() if "┗ steward ·" in ln), "")
-    add("底框 `┗ steward · … ┛` 出现", bool(footer), footer[:100] or "没找到下边框")
+    # 整屏粗框必须消失：它不仅没信息，还盖住了 pi 自己的页脚。
+    railed = [ln for ln in entered.splitlines() if ln.strip().startswith("┃")]
+    add("不再画整屏粗框", not railed, "没有护栏" if not railed else f"{len(railed)} 行还带着护栏 `┃`")
+    # Pi 原生页脚：路径一行 + token/上下文/模型一行，必须始终可见。
+    # 窄窗口（56 列）：状态条只剩一行，但「对话对象 / 人数 / 运行数」必须还在，
+    # 而且不能宽过屏幕（宽过去就会被终端自己折行，状态条变两行、屏幕开始闪）。
+    narrow = snapshots.get("narrow", "")
+    narrow_head = next((ln for ln in narrow.splitlines() if "对话对象" in ln), "")
+    narrow_ok = (
+        bool(narrow_head)
+        and "对话对象" in narrow_head
+        and re.search(r"\d+ 人", narrow_head) is not None
+        and re.search(r"\d+ 运行", narrow_head) is not None
+        and display_width(narrow_head) <= 56
+    )
+    add(
+        "窄窗口（56 列）状态条仍在且不超宽",
+        narrow_ok,
+        f"宽 {display_width(narrow_head)} 列：{narrow_head.strip()[:90]}" if narrow_head else "窄窗口里看不到状态条",
+    )
+    foot = snapshots.get("footer", "")
+    # 内置页脚的第二行是 `↑输入 ↓输出 … 上下文%/窗口 模型`；steward 的边框再也不能盖住它。
+    native = bool(re.search(r"↑\S+.*↓\S+", foot)) and ("%/" in foot or "no-model" in foot)
+    add(
+        "Pi 原生页脚可见",
+        native,
+        (next((ln.strip() for ln in foot.splitlines() if "↑" in ln), ""))[:100] or "页脚不见了",
+    )
 
     steward = os.path.join(cwd, ".pi/steward")
     team_path = os.path.join(steward, "team.json")
@@ -621,8 +670,8 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     add("出现 running（成员在干活）", seen_running, detail)
 
     after_esc = snapshots.get("after_esc", "")
-    shell_gone = "┏ steward ·" not in after_esc and "┗ steward ·" not in after_esc
-    add("esc 立刻退出模式", shell_gone, "按 esc 后壳消失" if shell_gone else "按 esc 后边框还在")
+    state_gone = "对话对象" not in after_esc
+    add("esc 立刻退出模式", state_gone, "按 esc 后状态条消失" if state_gone else "按 esc 后状态条还在")
     add(
         "esc 没有杀掉 pi（后台继续）",
         snapshots.get("alive_after_esc") == "true",
@@ -689,11 +738,11 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     # switch：标题要跟着换，而且这句话必须派给那个成员（不能还在 boss 手里）。
     switch = snapshots.get("switch", "")
     who = snapshots.get("switch_who", "")
-    titled = bool(who) and f"steward › {who}" in switch
+    titled = bool(who) and f"对话对象 {who}" in switch
     add(
-        "/steward switch 换对话对象（标题跟着变）",
+        "/steward switch 换对话对象（状态条跟着变）",
         titled,
-        f"标题里出现 steward › {who}" if titled else f"没看到 `steward › {who}`",
+        f"状态条里出现 对话对象 {who}" if titled else f"没看到 `对话对象 {who}`",
     )
     said = snapshots.get("switch_said", "")
     routed = bool(who) and ("已派给" in said or "[reply from" in said)
