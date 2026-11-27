@@ -57,6 +57,8 @@ interface ReportTargets {
 	self: string;
 	codename: string;
 	up: string;
+	/** 能否越级直达 boss（只有 reviewer / planner 可以）。 */
+	canEscalate: boolean;
 }
 
 /**
@@ -216,7 +218,11 @@ function createReportTool(targets: ReportTargets): ToolDefinition<ReturnType<typ
 			if (!text) {
 				return { content: [{ type: "text", text: "report 的 text 不能为空" }], details: { ok: false }, isError: true };
 			}
-			const escalate = params.to === "boss";
+			// 越级通道只给审查/规划角色：他们的活本来就是挑毛病与给方案，
+			// 被中间层截断等于白审。其他人（worker / manager）即使填 to:"boss"
+			// 也按逐级走——谁派的活回执先回给谁，不许越过主管直报。
+			const wantsBoss = params.to === "boss";
+			const escalate = wantsBoss && targets.canEscalate;
 			const to = escalate ? "boss" : targets.up;
 			send({
 				type: "event",
@@ -431,9 +437,14 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 
 	// 角色能用的工具里那些「由 rack 自己提供」的：report 必定有，
 	// manager 另外还有派活三件套（它们需要知道团队与上级，只能在这里造）。
-	const managerTools = tools.includes("talk") ? createManagerTools({ self: name, codename, up }) : [];
+	const managerTools = tools.includes("talk")
+		? createManagerTools({ self: name, codename, up, canEscalate: false })
+		: [];
 	const customTools = [...managerTools];
-	if (tools.includes("report")) customTools.push(createReportTool({ self: name, codename, up }));
+	// 越级上报的通道只开给审查/规划角色（逐级权责的例外）。
+	if (tools.includes("report")) {
+		customTools.push(createReportTool({ self: name, codename, up, canEscalate: role === "reviewer" || role === "planner" }));
+	}
 
 	const { session } = await createAgentSession({
 		cwd,
