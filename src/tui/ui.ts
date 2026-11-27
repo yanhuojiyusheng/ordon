@@ -10,9 +10,10 @@ type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsMana
 
 const PANEL_KEY = "steward-panel";
 /**
- * boss 视图最多两行运行成员：一行状态条，一行运行中的人 + 当前动作。
+ * boss 视图在状态条之外最多再加两行运行成员：行/人 + 当前动作，完整名单走 `/steward status`。
  * 完整名单走 `/steward status`——面板不是名单，它的作用是「一眼看出现在谁在动」。
  */
+/** boss 视图最多显示几个「正在跑」的人（一行一个，`… 另有 N 人` 不算在内）。 */
 const MAX_RUNNING_ROWS = 2;
 /** 窄窗口：只剩「对话对象 + 状态」一行，其余全让给聊天区。 */
 const NARROW_COLUMNS = 60;
@@ -206,7 +207,7 @@ export class StewardUI {
 			return this.editor;
 		});
 
-		// 状态条贴编辑器上方（widget）：带任务/对话对象/人数/运行数，外加最多两行运行成员。
+		// 状态条贴编辑器上方（widget）：带任务/对话对象/人数/运行数，之外最多再加两行运行成员。
 		// 不画整屏框 —— 那样会盖住 pi 自己的页脚，而页脚（路径/分支/token/上下文/模型）
 		// 才是用户真正需要一直看见的东西。右下角被 pi 自己的 hint 占着，所以走 widget 而不是 footer。
 		ctx.ui.setWidget(
@@ -313,7 +314,7 @@ export class StewardEditor extends CustomEditor {
  * 三条产品约束决定了它的形状：
  *  1. **对话对象、团队人数、运行数必须在**：这三样回答「我在跟谁说话、家里几个人在动」，
  *     缺了任何一样用户就得敲 `/steward status` 才知道。
- *  2. **boss 视图最多两行运行成员**：一行状态条 + 一行「在跑的人 + 当前动作」。完整名单走
+ *  2. **boss 视图最多加两行运行成员**：状态条之下每行一个「在跑的人 + 当前动作」。完整名单走
  *     `/steward status`；面板一旦变成名单就会把聊天区挤掉。
  *  3. **成员视图突出当前对象 + 几行实时日志**：切到某个成员时用户看的是它的输出，
  *     别人只留一句概览。
@@ -383,12 +384,12 @@ export class StewardPanel implements Component {
 			return out;
 		}
 
-		// boss 视图：最多 `MAX_RUNNING_ROWS - 1` 行运行成员（第一行已经是状态条）。
+		// boss 视图：状态条之下最多 `MAX_RUNNING_ROWS` 行运行成员，再多只留一行「另有 N 人」。
 		if (running.length === 0) {
 			out.push(paint("muted", clipDisplay(rows.length === 0 ? " 还没有成员 · 让 boss 先出编制计划再招人" : " 现在没人干活", width)));
 			return out;
 		}
-		const shown = running.slice(0, MAX_RUNNING_ROWS - 1);
+		const shown = running.slice(0, MAX_RUNNING_ROWS);
 		for (const row of shown) {
 			const { icon, color } = stateStyle(row.state);
 			const tool = row.currentTool ? ` · ${row.currentTool}` : "";

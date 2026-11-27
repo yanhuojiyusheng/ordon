@@ -1133,18 +1133,19 @@ await check("状态条：对话对象、团队人数、运行数都在第一行"
 	assert(member[0].includes("阿岩(w1)"), `成员视图没突出当前对象：${member[0]}`);
 });
 
-await check("状态条：boss 视图最多两行运行成员，其余让人去 /steward status", () => {
+await check("状态条：boss 视图最多再加两行运行成员，其余让人去 /steward status", () => {
 	const rows = [
 		runRow("w1", "阿岩", { currentTool: "bash" }),
 		runRow("w2", "小满", { currentTool: "read" }),
 		runRow("w3", "阿岩三", { currentTool: "grep" }),
 	];
 	const lines = panelOf(rows, undefined).render(100);
-	// 状态条 + 一行运行成员 + 一行「另有 N 人」；不能再多。
-	assert(lines.length === 3, `boss 视图最多三行（状态条 + 运行成员 + 另有 N 人），实际 ${lines.length}：${lines.join(" | ")}`);
+	// 状态条 + 两行运行成员 + 一行「另有 N 人」；不能再多。
+	assert(lines.length === 4, `boss 视图最多四行（状态条 + 两行运行成员 + 另有 N 人），实际 ${lines.length}：${lines.join(" | ")}`);
 	assert(lines[0].includes("3 运行"), `状态条要给出运行数：${lines[0]}`);
 	assert(lines[1].includes("阿岩(w1)") && lines[1].includes("bash"), `第二行应是运行成员与当前动作：${lines[1]}`);
-	assert(/另有 2 人在跑/.test(lines[2]), `第三行应提示还有几个人在跑：${lines[2]}`);
+	assert(lines[2].includes("小满(w2)") && lines[2].includes("read"), `第三行应是第二个运行成员：${lines[2]}`);
+	assert(/另有 1 人在跑/.test(lines[3]), `第四行应提示还有几个人在跑：${lines[3]}`);
 	// 只有一个人跑时不该出现「另有 N 人」。
 	const one = panelOf([runRow("w1", "阿岩", { currentTool: "bash" }), runRow("w2", "小满", { state: "idle" })], undefined).render(100);
 	assert(!one.join(" ").includes("另有"), `一个人跑不该有「另有」：${one.join(" | ")}`);
