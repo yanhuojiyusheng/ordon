@@ -29,6 +29,7 @@ const SUBCOMMANDS = new Set([
 	"delivery",
 	"switch",
 	"plan",
+	"worktree",
 ]);
 
 /** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
@@ -187,6 +188,11 @@ export interface StewardCommandDeps {
 		hire(inputs: Array<{ name: string; codename?: string; role: ReturnType<typeof parseRole>; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
 		drain?(): Promise<{ drained: number; abandoned: string[] }>;
+		// 并行写任务的隔离 checkout（list / show / merge / drop）。
+		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
+		inspectWorktree(taskId: string): { ok: boolean; message: string };
+		mergeWorktree(taskId: string): { ok: boolean; message: string };
+		discardWorktree(taskId: string): { ok: boolean; message: string };
 	};
 	ui: { enter(task?: string): void; attach(): void; exit(): void; refresh(): void };
 	ctx: { cwd: string; ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> } };
@@ -345,6 +351,43 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
 					const { removed } = wipeStewardState(ctx.cwd);
 					ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
+					return;
+				}
+				case "worktree": {
+					// 并行写任务的隔离 checkout：list / show / merge / drop。
+					// 合并与丢弃都是不可逆的仓库动作，一律显式给 taskId，不做批量猜测。
+					const [action, taskId] = rest;
+					if (!action || action === "list") {
+						const records = runtime.worktreeList();
+						ctx.ui.notify(
+							records.length === 0
+								? "没有隔离中的任务：并行写才会建临时 worktree，串行/非 git 仓库一直在主目录跑"
+								: records.map((r) => `${r.taskId}  ${r.branch}  基线 ${r.base}  ${r.path}`).join("\n"),
+							"info",
+						);
+						return;
+					}
+					if (!taskId) {
+						ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId>", "warning");
+						return;
+					}
+					if (action === "show") {
+						const result = runtime.inspectWorktree(taskId);
+						ctx.ui.notify(result.message, result.ok ? "info" : "error");
+						return;
+					}
+					if (action === "merge" || action === "drop") {
+						const verb = action === "merge" ? "合并回当前分支" : "丢弃（改动不要了）";
+						const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
+						if (!ok) {
+							ctx.ui.notify("已取消", "info");
+							return;
+						}
+						const result = action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId);
+						ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+						return;
+					}
+					ctx.ui.notify(`不认识的子命令：worktree ${action}`, "warning");
 					return;
 				}
 				case "plan": {
@@ -529,7 +572,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|cost|delivery|switch|plan|clear；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			const runtime = ensureRuntime(ctx);
 			ui ??= new StewardUI(pi, runtime, () => lastCtx);
@@ -653,13 +696,13 @@ export default function (pi: ExtensionAPI) {
 	 * 交编制计划：草案期里唯一能「往前推」的动作。
 	 *
 	 * 仿 pi-goal-x 的 propose_goal_draft：工具一被调用就弹确认框，
-	 * confirm 才落盘 plan.md 并解锁 hire/talk；refine/cancel 都停在草案期。
+	 * confirm 才落盘 plan.md 并解锁改文件 / hire / talk；refine/cancel 都停在草案期。
 	 */
 	pi.registerTool({
 		name: "propose_plan",
 		label: "Propose Plan",
 		description:
-			"交编制计划（成员 + 分步计划 + 验收），弹框让用户确认。确认后才能 hire / talk。草案期里这是唯一能推进的动作。",
+			"交编制计划（成员 + 分步计划 + 验收），弹框让用户确认。确认后才能改文件 / hire / talk。草案期里这是唯一能推进的动作；不需要人就交空 members（计划允许 boss 自己干）。",
 		parameters: Type.Object({
 			task: Type.Optional(Type.String({ description: "用户原话；不传则用 /steward 时的任务" })),
 			approach: Type.Optional(Type.String({ description: "一段话说明怎么拆这个任务" })),
