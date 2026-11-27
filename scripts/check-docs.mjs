@@ -339,6 +339,25 @@ check("界面：不画整屏框、不接管页脚，状态条写清对话对象/
 	assert(e2e.includes("不再画整屏粗框") && e2e.includes("窄窗口"), "e2e 要实测「没有粗框」与窄窗口");
 });
 
+// 暂离 / 召回：这套机制的坑都在「合并写会把删掉的东西带回来」，文档必须写清反向记号。
+check("暂离召回：归档内容、30 分钟窗口与合并写反向记号都写清了", () => {
+	const suspend = read("src/workflow/suspend.ts");
+	for (const sym of ["archiveFile", "departmentArchiveFile", "renderArchive", "writeArchive", "writeDepartmentArchive", "readReportDigest"]) {
+		assert(new RegExp(`export function ${sym}\\(`).test(suspend), `suspend.ts 要导出 ${sym}()`);
+	}
+	const team = read("src/team/team.ts");
+	for (const sym of ["addRecall", "recallsOf", "restoreMember", "expireRecalls", "dissolveDepartment", "reviveDepartment"]) {
+		assert(new RegExp(`export function ${sym}\\(`).test(team), `team.ts 要导出 ${sym}()`);
+	}
+	assert(/RECALL_WINDOW_MS/.test(team), "召回窗口常量要在");
+	const design = read("docs/DESIGN.md");
+	assert(design.includes("暂离、解散与召回"), "DESIGN 要有暂离召回一节");
+	assert(design.includes("revived") && design.includes("dissolvedDep"), "DESIGN 要写清合并写的反向记号");
+	assert(readme.includes("/steward recall"), "README 要写召回命令");
+	assert(readme.includes("30 分钟"), "README 要写 30 分钟窗口");
+	assert(readme.includes("archive/"), "README 要写归档目录");
+});
+
 // 结案表要被 README 指到，否则没人知道它在。
 check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 	assert(readme.includes("docs/REVIEW-RESOLUTION.md"), "README 要链接结案表");
