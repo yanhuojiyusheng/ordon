@@ -52,7 +52,7 @@ interface Pending {
 	timer: NodeJS.Timeout;
 }
 
-class RackProcess {
+export class RackProcess {
 	readonly name: string;
 	private child: ChildProcess | undefined;
 	private buffer = "";
@@ -69,12 +69,50 @@ class RackProcess {
 	private ups = new Map<string, string>();
 	/** 成员 → 代次（报告 H3）：同名重招是新的人，rack 侧据此丢弃旧会话。 */
 	private generations = new Map<string, number>();
+	/** 成员 → 工作目录（缺省是池的 cwd）。并行写任务时指到临时 worktree。 */
+	private dirs = new Map<string, string>();
 	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
 	private spawned = new Set<string>();
 	/** 正在 spawn 的成员，避免并发重复 spawn。 */
 	private spawning = new Map<string, Promise<void>>();
 	/** 已分配给本进程的成员（含尚未 spawn 的），用于容量规划。 */
 	private assigned = new Set<string>();
+
+	/**
+	 * 把成员的工作目录指到别处（并行写任务的临时 worktree）；`undefined` 恢复成池的 cwd。
+	 *
+	 * **不能只改 Map**：SDK 的会话在创建时就把 cwd 定死了，而 `spawnMember()` 对已 spawn 的
+	 * 成员是幂等短路（`spawned.has(name)` 直接返回），所以以前「下一次 spawn 会带上新目录」
+	 * 这个注释是错的 —— 成员始终在旧目录里写文件（审计抓到：隔离目录从没真正用上）。
+	 *
+	 * 现在改成发 `cwd` 帧让 rack 重建会话（同一 session 文件、同一身份，只是换了 cwd）。
+	 * 返回的 promise 由调用方决定要不要等；失败只影响隔离，不影响派活。
+	 */
+	setDir(member: string, dir: string | undefined): Promise<void> {
+		const want = dir ?? this.cwd;
+		if (dir) this.dirs.set(member, dir);
+		else this.dirs.delete(member);
+		// spawn 还在路上时先等它：否则 `cwd` 帧会赶在会话创建之前，被 rack 当成「没会话」再 spawn 一遍。
+		const inflight = this.spawning.get(member);
+		if (inflight) return inflight.then(() => this.setDir(member, dir));
+		if (!this.spawned.has(member)) return Promise.resolve();
+		const sessionFile = this.sessions.get(member);
+		const role = this.roles.get(member) ?? "worker";
+		const systemPrompt = this.prompts.get(member);
+		return this.send({
+			type: "cwd",
+			name: member,
+			cwd: want,
+			sessionFile,
+			role,
+			...(systemPrompt ? { systemPrompt } : {}),
+			codename: this.codenames.get(member) ?? member,
+			up: this.ups.get(member) ?? "boss",
+			generation: this.generations.get(member) ?? 1,
+		})
+			.then(() => undefined)
+			.catch(() => undefined);
+	}
 	private listeners: Array<(session: string, event: unknown) => void> = [];
 	private crashListeners: Array<(reason: string, members: string[]) => void> = [];
 	private recoverListeners: Array<(member: string) => void> = [];
@@ -182,6 +220,11 @@ class RackProcess {
 		});
 	}
 
+	/** 这个成员在本进程里被 spawn 时用的目录（没 spawn 过就是池的 cwd）。 */
+	dirOf(member: string): string {
+		return this.dirs.get(member) ?? this.cwd;
+	}
+
 	/** 在本进程里 spawn 一个成员（幂等：并发调用共享同一个 promise）。 */
 	spawnMember(name: string): Promise<void> {
 		const inflight = this.spawning.get(name);
@@ -193,7 +236,7 @@ class RackProcess {
 		const task = this.send({
 			type: "spawn",
 			name,
-			cwd: this.cwd,
+			cwd: this.dirs.get(name) ?? this.cwd,
 			sessionFile,
 			role,
 			...(systemPrompt ? { systemPrompt } : {}),
@@ -397,6 +440,8 @@ export class RackPool implements Host {
 	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string }>();
 	/** 成员 → 代次（H3）。换代次时先让 rack dispose 旧会话，避免新人继承旧账。 */
 	private generations = new Map<string, number>();
+	/** 成员 → 任务级工作目录（并行写任务的 worktree）。 */
+	private memberDirs = new Map<string, string>();
 	/**
 	 * 成员事件订阅者（runtime 在 start() 里注册的那批）。
 	 *
@@ -534,8 +579,36 @@ export class RackPool implements Host {
 		if (sessionFile) rack.rememberSession(member, sessionFile);
 		const role = this.memberRole.get(member);
 		if (role) rack.rememberRole(member, role.role, role.systemPrompt, { codename: role.codename, up: role.up });
+		// 先 spawn（或复用）再对齐目录：spawn 只在没会话时发，目录变化另有 `cwd` 帧。
 		await rack.spawnMember(member);
+		const want = this.memberDirs.get(member);
+		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, want);
 		return rack;
+	}
+
+	/**
+	 * 把成员放到另一个目录（`undefined` 恢复成项目主目录）；只影响这个成员。
+	 *
+	 * 返回的 promise 在 rack 真正换完 cwd 后 resolve —— 并行写任务必须等它，
+	 * 否则成员可能在旧目录里跑完这条活（审计抓到的那处洞穿）。
+	 */
+	setMemberDir(member: string, dir: string | undefined): Promise<void> {
+		if (dir) this.memberDirs.set(member, dir);
+		else this.memberDirs.delete(member);
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		if (!rack) return Promise.resolve();
+		return rack.setDir(member, dir).catch(() => undefined);
+	}
+
+	/** 这个成员当前被指到哪个工作目录（缺省是池的 cwd）。 */
+	memberDirOf(member: string): string {
+		return this.memberDirs.get(member) ?? this.options.cwd;
+	}
+
+	/** 成员当前被指到哪个工作目录（缺省就是项目主目录）。 */
+	memberDir(member: string): string | undefined {
+		return this.memberDirs.get(member);
 	}
 
 	/** 成员的角色、专属 prompt、代号与上级随会话一起记住，进程重拉后照原样重建。 */
@@ -709,8 +782,10 @@ export class RackPool implements Host {
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
+		rack?.setDir(member, undefined);
 		this.memberSession.delete(member);
 		this.memberRole.delete(member);
+		this.memberDirs.delete(member);
 		this.memberRack.delete(member);
 	}
 
@@ -720,6 +795,7 @@ export class RackPool implements Host {
 		this.memberRack.clear();
 		this.memberSession.clear();
 		this.memberRole.clear();
+		this.memberDirs.clear();
 		this.generations.clear();
 	}
 }

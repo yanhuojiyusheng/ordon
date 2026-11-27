@@ -25,6 +25,14 @@ export type RackCommand =
 			/** 直属上级：report 默认投给谁。 */
 			up?: string;
 	  }
+	/**
+	 * 换掉某个成员会话的工作目录（并行写任务的临时 worktree）。
+	 *
+	 * 不能靠再发一次 `spawn`：`spawn` 对已 spawn 的成员是幂等的（`spawned` 集合短路），
+	 * 所以以前把成员指到 worktree 的调用其实从没生效过 —— 会话仍在主目录里写文件。
+	 * rack 收到这条就重建会话（同一 session 文件、同一角色，只是 cwd 换了）。
+	 */
+	| { id: string; type: "cwd"; name: string; cwd: string; sessionFile?: string; role?: Role; systemPrompt?: string; codename?: string; up?: string; generation?: number }
 	| { id: string; type: "prompt"; name: string; text: string; streaming?: "steer" | "followUp" }
 	/** 追加一条通知（报告 M5）：只写会话历史，不触发模型调用。 */
 	| { id: string; type: "say"; name: string; text: string }
