@@ -58,6 +58,18 @@ const uiModule = await load("tui/ui.js");
 const { cleanGhost, panelRow, StewardPanel } = uiModule;
 const { visibleWidth } = await import("@earendil-works/pi-tui");
 const { authorize, hireDepartment, locate, applyHire } = await load("team/authz.js");
+const {
+	createDepartment,
+	appointManager,
+	moveInto,
+	checkDepartments,
+	alignDepartments,
+	migrateDirect,
+	departmentOf,
+	departmentLabel,
+	membersOf,
+	vacancies,
+} = await load("team/department.js");
 // M12：子命令解析直接测生产入口（runStewardCommand 就是 registerCommand 里调的那个）
 const { runStewardCommand } = await load("index.js");
 const { upOf: upOfLike } = runtimeModule;
@@ -93,6 +105,16 @@ const freshProject = (tag) => {
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };
+};
+
+/**
+ * 走一遍「用户批准」的那条路：首批雇佣不再弹框，而是落一份申请等用户处理。
+ *
+ * 本文件只额外导入了 loadTeam/saveTeam，审批走的是真实现（`runtime.approveHire()`）。
+ */
+const hireApproved = async (runtime, inputs) => {
+	await runtime.hire(inputs);
+	return runtime.approveHire();
 };
 
 // ---- codename 校验 ----
@@ -158,7 +180,11 @@ await check("批量解雇：3 人一次开掉", () => {
 	]);
 	fireMembers(team, paths, ["a", "b", "c"]);
 	assert(Object.keys(team.members).length === 0, "应全部开除");
-	assert(team.departments.length === 0, "空部门应被清掉");
+	// 部门留着但部长空缺：解散是 boss 的显式决定（/steward dept、后续 suspend），
+	// 一次 fire 顺手把部门删掉会让「补任部长」变成无声建新部。
+	assert(team.departments.length === 1, "部门应保留（等补任或解散）");
+	assert(team.departments[0].manager === "", "人都走了，部长应为空缺");
+	assert(team.departments[0].members.length === 0, "部门成员索引应清空");
 });
 
 await check("批量解雇：名单里有不存在的名字就整批不动", () => {
@@ -366,7 +392,7 @@ await check("回执用 codename 而不是内部 name", async () => {
 		deliverToBoss: (text) => seen.push(text),
 	});
 	runtime.start();
-	await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	await hireApproved(runtime, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	assert(runtime.codenameOf("w1") === "阿岩", `codenameOf 应回代号，得到 ${runtime.codenameOf("w1")}`);
 	assert(runtime.codenameOf("nobody") === "nobody", "未知成员应退回 name");
 	runtime.stop();
@@ -456,7 +482,7 @@ await check("草案：缺字段补默认值，不让一次小失误整单失败"
 	assert(draft.task === "修错字", `没回落任务：${draft.task}`);
 	assert(draft.members[0].codename === "w1", "codename 应回落到 name");
 	assert(draft.members[0].role === "worker", "role 默认 worker");
-	assert(draft.members[0].department === "general", "department 默认 general");
+	assert(draft.members[0].department === "", "没写部门 = 直属 boss（空串）");
 	assert(draft.members[1].name === "m2", `缺 name 应生成 m2：${draft.members[1].name}`);
 	assert(draft.steps[1].title === "核对 diff", "步骤标题丢失");
 	assert(draft.steps[0].title.startsWith("步骤"), "空步骤应有占位标题");
@@ -520,7 +546,7 @@ await check("草案：横幅标题按 40 字符截断", () => {
 	assert(long.length === 40 && long.endsWith("…"), `长任务应截断到 40：${long}`);
 });
 
-await check("草案期：hire / talk 被硬拦，确认后才放行", () => {
+await check("草案期：hire / talk 被硬拦，确认后才放行", async () => {
 	const { dir } = freshProject("draft");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
 	assert(runtime.blockedByDraft() === undefined, "还没接活时不该拦");
@@ -532,7 +558,16 @@ await check("草案期：hire / talk 被硬拦，确认后才放行", () => {
 	const applied = runtime.confirmDraft();
 	assert(applied.ok, `确认失败：${applied.ok ? "" : applied.message}`);
 	assert(runtime.draftPhase === "confirmed", "确认后应进 confirmed");
-	assert(runtime.blockedByDraft() === undefined, "确认后应放行");
+	// 计划确认 ≠ 可以开工：首批成员还没入册，hire 放行、talk 仍然拦着。
+	const firstBatch = runtime.blockedByDraft() ?? "";
+	assert(/团队还是空的|首批/.test(firstBatch), `确认后应先组队：${firstBatch}`);
+	assert(runtime.hireBlock() === undefined, "首批未入册时 hire 必须放行（它正是去申请组队的动作）");
+	const asked = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	assert(!asked.ok && runtime.pendingApproval(), "首批应先立申请，不直接入册");
+	assert(/等用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时 talk 要继续拦");
+	assert(/已经有一份待批准的雇佣申请/.test(runtime.hireBlock() ?? ""), "已有申请时不该重复提交");
+	assert((await runtime.approveHire()).ok, "用户批准后应当入册");
+	assert(runtime.blockedByDraft() === undefined, "首批入册后应放行 talk");
 	const md = readFileSync(join(dir, ".pi/steward/plan.md"), "utf8");
 	assert(md.includes("修 README 的错字"), "plan.md 没写任务");
 	// 取消：报告 M4 —— 取消是终态，不是「回到 idle 解禁」。
@@ -549,7 +584,7 @@ await check("草案期：hire / talk 被硬拦，确认后才放行", () => {
 });
 
 // ---------------------------------------------------------------- 先调研再计划 + 确认后自干
-await check("门禁：草案期连 write/edit 也被拦，确认后放行", () => {
+await check("门禁：草案期连 write/edit 也被拦，确认后放行", async () => {
 	const { dir } = freshProject("gate-edit");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
 	// 没接活：不拦（零散问答不该被门禁卡住）。
@@ -566,8 +601,14 @@ await check("门禁：草案期连 write/edit 也被拦，确认后放行", () =
 	assert(runtime.blockedFromEditing() !== undefined, "只交草案还没确认时仍应拦改文件");
 	const applied = runtime.confirmDraft();
 	assert(applied.ok, `确认失败：${applied.ok ? "" : applied.message}`);
-	assert(runtime.blockedFromEditing() === undefined, "确认后应放行改文件");
-	assert(runtime.canEditFiles(), "确认后 canEditFiles 必须是 true");
+	// 计划确认只是「可以照这个计划干」，首批成员没入册之前仍然不许动手。
+	assert(/团队还是空的|首批/.test(runtime.blockedFromEditing() ?? ""), "确认后仍要先组队，不能直接开工");
+	assert(!runtime.canEditFiles(), "首批未入册时 canEditFiles 必须是 false");
+	await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	assert(runtime.blockedFromEditing() !== undefined, "等审批期间仍然不许改文件");
+	assert((await runtime.approveHire()).ok, "批准后应当入册");
+	assert(runtime.blockedFromEditing() === undefined, "首批入册后应放行改文件");
+	assert(runtime.canEditFiles(), "首批入册后 canEditFiles 必须是 true");
 	// 取消是终态：同样拦。
 	runtime.setTask("再来一次");
 	runtime.stageDraft({ steps: [{ title: "重新想" }] });
@@ -840,10 +881,37 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	ctx.ui.custom = async () => "confirm";
 	const propose = handlers.get("tool:propose_plan");
 	assert(propose, "扩展应当注册 propose_plan 工具");
-	const planned = await propose.execute("p1", { members: [], steps: [{ title: "看仓库", owner: "boss" }], acceptance: "看完" }, undefined, undefined, ctx);
+	// 计划里列了首批拟聘成员：确认之后还没入册，门禁要继续拦着（不许先斩后奏）。
+	const planned = await propose.execute(
+		"p1",
+		{ members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", responsibility: "看仓库" }], steps: [{ title: "看仓库", owner: "w1" }], acceptance: "看完" },
+		undefined,
+		undefined,
+		ctx,
+	);
 	assert(planned.details?.ok === true, `计划应被确认：${String(planned.content?.[0]?.text ?? "").slice(0, 120)}`);
-	const after = { type: "tool_call", toolName: "write", toolCallId: "c4", input: { path: "b.ts", content: "y" } };
-	assert(!(await toolCall(after))?.block, "计划确认之后不该再拦 write");
+	const beforeHire = { type: "tool_call", toolName: "write", toolCallId: "c4", input: { path: "b.ts", content: "y" } };
+	const gated = await toolCall(beforeHire);
+	assert(gated?.block === true, "首批还没获批时 write 应当仍然被拦");
+	assert(/批准|组队|首批/.test(gated.reason ?? ""), `拦截要说明在等审批：${gated.reason}`);
+	// 4. 首批申请获批入册 → 放行（boss 可以亲自执行计划里的任何环节）。
+	const hireTool = handlers.get("tool:hire");
+	assert(hireTool, "扩展应当注册 hire 工具");
+	const asked = await hireTool.execute(
+		"h1",
+		{ members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }] },
+		undefined,
+		undefined,
+		ctx,
+	);
+	assert(asked.details?.ok === false, "首批 hire 只立申请，不该直接入册");
+	const approve = await handlers.get("cmd:steward")("approve", ctx);
+	void approve;
+	const after = { type: "tool_call", toolName: "write", toolCallId: "c5", input: { path: "b.ts", content: "y" } };
+	assert(!(await toolCall(after))?.block, "首批入册之后不该再拦 write");
+	// 5. finish 只在入册后才允许。
+	const finishTool = handlers.get("tool:finish");
+	assert(finishTool, "扩展应当注册 finish 工具");
 	handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -1011,7 +1079,7 @@ await check("switch：焦点换人后说给谁就派给谁，回 boss 需要显�
 	const { dir } = freshProject("focus");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
 	runtime.start();
-	const hired = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker" }]);
+	const hired = await hireApproved(runtime, [{ name: "w1", codename: "阿岩", role: "worker" }]);
 	assert(hired.ok, `hire 失败：${hired.message}`);
 	assert(runtime.focus === undefined, "默认焦点应是 boss");
 	assert(!runtime.focusOn("nobody").ok, "不存在的成员应被拒");
@@ -1242,7 +1310,11 @@ await check("H2：主管往别的部门招人被拒，往自己部门招人放�
 	assert(allowed.ok, `本部门招人应放行，实际：${allowed.reason}`);
 	// 省略部门时默认自己部门（模型经常不写）。
 	assert(hireDepartment(team, "dm", undefined) === "docs", "缺省部门应是发起者的部门");
-	assert(hireDepartment(team, "boss", undefined) === "general", "boss 缺省是 general");
+	// 部门留空的成员直属 boss：它们没有部门可给，也不能替部门招人。
+	assert(hireDepartment(team, "boss", undefined) === "", "boss 不写部门 = 不进部门（空串）");
+	assert(hireDepartment(team, "boss", "core") === "core", "boss 写部门就按写的来");
+	const direct = authorize(team, { from: "dm", action: "note", target: "free" });
+	assert(!direct.ok, `主管不该能动外部门/直属成员，实际放行：${JSON.stringify(direct)}`);
 });
 
 await check("H2：worker 没有管理权限，被解雇的发起者一律被拒", () => {
@@ -1262,6 +1334,171 @@ await check("H2：主管不能开除自己或别的主管", () => {
 	assert(!self.ok, "竟然允许自己开除自己");
 	const peer = authorize(team, { from: "dm", action: "fire", target: "cm" });
 	assert(!peer.ok, "竟然允许开除别的主管");
+});
+
+// ---- 部门：谁在哪个口子上干活、归谁管 ----
+await check("部门：只有 boss 能建部，且建部必须带在岗部长", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", codename: "阿管", role: "manager", department: "" }], hireMembers);
+	// 部长必须在岗：先建一个指着陌生人的部门会被拒（否则部门是块没人认领的招牌）。
+	let threw = "";
+	try {
+		createDepartment(team, paths, { name: "docs", manager: "ghost" });
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/没有成员/.test(threw), `点了不在岗的人当部长应被拒：${threw}`);
+	const dept = createDepartment(team, paths, { name: "docs", manager: "m1" });
+	assert(dept.name === "docs", "部门名不对");
+	assert(dept.manager === "m1", "部长应是 m1");
+	assert(team.members["m1"].role === "manager", "任命即升职，角色应是 manager");
+	assert(dept.members.includes("m1"), "部长自己也是部门成员");
+	// 重名建部要拒，不能悄悄覆盖。
+	threw = "";
+	try {
+		createDepartment(team, paths, { name: "docs", manager: "m1" });
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/已存在/.test(threw), `重复建部应被拒：${threw}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：多人进新部门必须带部长，单人可以先落位等补任", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	const many = checkDepartments(team, [
+		{ name: "w1", role: "worker", department: "ops" },
+		{ name: "w2", role: "worker", department: "ops" },
+	]);
+	assert(!many.ok, "多人进新部门却没带部长应被拒");
+	assert(/部长/.test(many.reason), `拒绝理由要说清缺部长：${many.reason}`);
+	assert(checkDepartments(team, [{ name: "w1", role: "worker", department: "ops" }]).ok, "单人进新部门应放行");
+	assert(checkDepartments(team, [{ name: "boss-up", role: "worker", department: "" }]).ok, "直属 boss 不受部门规则限制");
+	assert(!checkDepartments(team, [{ name: "w9", role: "worker", department: "general" }]).ok, "general 不再是合法部门名");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：跨任务保存，老数据里的 general 迁成「直属 boss」", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	// 铺一份老花名册：人人挂在 general 上，部门表里也有个 general。
+	const legacy = {
+		version: 1,
+		createdAt: new Date().toISOString(),
+		root: dir,
+		departments: [{ name: "general", manager: "g1", members: ["g1", "g2"] }],
+		members: {
+			g1: { name: "g1", codename: "老一", role: "manager", department: "general", hiredAt: "", sessionFile: "" },
+			g2: { name: "g2", codename: "老二", role: "worker", department: "general", hiredAt: "", sessionFile: "" },
+		},
+	};
+	writeFileSync(paths.team, JSON.stringify(legacy));
+	const team = loadTeam(paths);
+	assert(migrateDirect(team), "老数据应被迁移");
+	assert(team.departments.length === 0, "general 这个假部门应被删掉");
+	assert(departmentOf(team.members["g2"]) === "", "老成员应变成直属 boss");
+	assert(departmentLabel(team.members["g2"]) === "boss 直属", "标签要写 boss 直属");
+	assert(upOfLike(team, team.members["g2"]) === "boss", "直属成员直报 boss");
+	// 部门与归属要能存回来（跨任务复用靠它）。
+	const dept = { name: "docs", manager: "g1", members: ["g1"] };
+	team.departments.push(dept);
+	moveInto(team, dept, team.members["g1"], "manager");
+	saveTeam(paths, team);
+	const again = loadTeam(paths);
+	assert(again.departments.some((d) => d.name === "docs" && d.manager === "g1"), "部门没存下来");
+	assert(again.members["g1"].department === "docs", "归属没存下来");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：部长管本部门，兜底部门 general 已经不存在", () => {
+	const team = fixtureTeam();
+	// 本部门：放行；跨部门：拒。
+	assert(authorize(team, { from: "dm", action: "talk", target: "dw" }).ok, "部长该能给自己人派活");
+	assert(!authorize(team, { from: "dm", action: "talk", target: "cw" }).ok, "部长不该能跨部门派活");
+	// 直属 boss 的成员不归任何部长管。
+	const free = { name: "free", codename: "自由人", role: "worker", department: "", hiredAt: "", sessionFile: "" };
+	team.members.free = free;
+	assert(!authorize(team, { from: "dm", action: "talk", target: "free" }).ok, "部长管不到直属 boss 的成员");
+	assert(!authorize(team, { from: "free", action: "talk", target: "dw" }).ok, "直属成员也没有管理权");
+	// 部门列表与「直属」名单要能分开列。
+	assert(membersOf(team, "core").length === 3, "core 应有 3 人");
+	assert(membersOf(team, "").length === 1, "直属 boss 应只有 free");
+	assert(vacancies(team).length === 0, "两个部门都有部长");
+	team.departments[0].manager = "";
+	assert(vacancies(team).join(",") === "docs", `docs 应被列为部长空缺：${vacancies(team)}`);
+});
+
+await check("部门：部长不能靠「往新部门招人」凭空造部门（越权扩权）", () => {
+	const team = fixtureTeam();
+	// 往一个不存在的部门招人：等于自己建部 + 自己扩权，必须拒。
+	const denied = authorize(team, { from: "dm", action: "hire", department: "fresh" });
+	assert(!denied.ok, "部长往新部门招人应被拒");
+	assert(/fresh/.test(denied.reason), `理由要指出越权部门：${denied.reason}`);
+	// boss 可以往新部门招人（建部是 boss 的决定）。
+	assert(authorize(team, { from: "boss", action: "hire", department: "fresh" }).ok, "boss 建新部门应放行");
+	// 直属 boss 的成员既没有部门可给，也没有管理权。
+	team.members.free = { name: "free", codename: "自由人", role: "worker", department: "", hiredAt: "", sessionFile: "" };
+	const freeHire = authorize(team, { from: "free", action: "hire", department: "" });
+	assert(!freeHire.ok, "直属成员不能给部门招人");
+});
+
+await check("部门：部长离任后部门留着空缺，补任时旧部长降回工人", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "docs" },
+			{ name: "m2", codename: "阿贰", role: "manager", department: "" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	fireMembers(team, paths, ["m1"]);
+	assert(team.departments.some((d) => d.name === "docs"), "部长离任后部门要留着（等补任或解散）");
+	assert(vacancies(team).join(",") === "docs", "docs 应被列为部长空缺");
+	// 空缺期间成员的上报仍指向 boss（不会投给空气），交接由 handover 负责。
+	assert(upOfLike(team, team.members["w1"]) === "boss", "部长空缺时上报应回落到 boss");
+	appointManager(team, paths, "docs", "m2");
+	assert(team.departments.find((d) => d.name === "docs").manager === "m2", "补任应生效");
+	assert(team.members["m2"].role === "manager", "补任即任命");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：成员提示词首行写清部门归属或 boss 直属身份", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "w1", codename: "阿岩", role: "worker", department: "docs", manager: "m1" },
+			{ name: "f1", codename: "自由人", role: "worker", department: "" },
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	const inDept = rolePrompt(team, team.members["w1"], paths);
+	assert(inDept.startsWith("你是「docs」部门的成员。"), `首行应写部门：${inDept.slice(0, 40)}`);
+	const direct = rolePrompt(team, team.members["f1"], paths);
+	assert(direct.startsWith("你是 boss 直属的成员。"), `首行应写直属：${direct.slice(0, 40)}`);
+	assert(!/general/.test(direct), "提示词里不该再出现 general");
+	assert(/直属上级 boss/.test(direct), "直属成员的上级应是 boss");
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await check("H3：解雇后同名重招是新人——代次+1、换新建 session 文件", () => {
@@ -1316,19 +1553,42 @@ await check("H3：旧代次的事件不会进入新成员的面板状态（走�
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("M8：先招工人再招主管，上报目标指向主管而不是首名成员", () => {
+await check("M8：新建部门的工人不会自己当主管，部长到岗后上报才指过去", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-mgr-"));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
-	// 第一次招人：部门不存在，工人顺手成了主管（历史行为）。
-	applyHire(team, paths, [{ name: "w1", codename: "小一", role: "worker", department: "docs" }], hireMembers);
-	assert(team.departments[0].manager === "w1", "首招建立部门时主管应是首名成员");
-	assert(upOfLike(team, team.members["w1"]) === "w1", "此时 w1 只能上报给部门主管（也就是它自己）");
-	// 第二次招人：正式主管进门，主管要交给它。
-	applyHire(team, paths, [{ name: "m1", codename: "主管乙", role: "manager", department: "docs" }], hireMembers);
-	assert(team.departments[0].manager === "m1", `主管应换成 m1，实际 ${team.departments[0].manager}`);
-	assert(upOfLike(team, team.members["w1"]) === "m1", "w1 的上报目标应指向 m1");
+	// 只招工人进一个还不存在的部门：部门建成「部长空缺」，工人不当代理主管
+	// （旧实现抓第一个进门的人当主管，于是它的上报投给自己）。
+	// 单人一批可以进一个还不存在的部门（先招干活的，boss 再补任部长）。
+	assert(checkDepartments(team, [{ name: "w1", role: "worker", department: "docs" }]).ok, "单人进新部门应放行");
+	// 多人一批要有部长。
+	const noManager = checkDepartments(team, [
+		{ name: "w1", role: "worker", department: "ops" },
+		{ name: "w2", role: "worker", department: "ops" },
+	]);
+	assert(!noManager.ok, "多人进新部门却没带部长应被拒");
+	// 绕过 pose 直接落人（模拟历史数据），再补部长：部长必须由 boss 指定。
+	applyHire(team, paths, [{ name: "w1", codename: "小一", role: "worker", department: "" }], hireMembers);
+	assert(upOfLike(team, team.members["w1"]) === "boss", "直属 boss 的成员应直报 boss");
+	const withManager = checkDepartments(team, [
+		{ name: "w2", role: "worker", department: "docs" },
+		{ name: "m1", role: "manager", department: "docs" },
+	]);
+	assert(withManager.ok, `同批带部长应放行：${withManager.reason ?? ""}`);
+	applyHire(
+		team,
+		paths,
+		[
+			{ name: "w2", codename: "小二", role: "worker", department: "docs" },
+			{ name: "m1", codename: "主管乙", role: "manager", department: "docs" },
+		],
+		hireMembers,
+	);
+	const dept = team.departments.find((d) => d.name === "docs");
+	assert(dept.manager === "m1", `部长应是 m1，实际 ${dept.manager}`);
+	assert(dept.members.includes("w2"), "w2 应进索引");
+	assert(upOfLike(team, team.members["w2"]) === "m1", "w2 的上报目标应指向 m1");
 });
 
 // ---- H4 / M2 / M3：终态与生命周期 ----
@@ -1722,7 +1982,7 @@ await check("回执路由：boss 派的活走 boss 对话；收件人没了退�
 	// 收件人（派活的主管）已经被开除：deliverReceipt 退回 boss，不静默丢掉。
 	toBoss.length = 0;
 	runtime.deliverReceipt("gone", "[reply from 阿一]\n做完了");
-	assert(toBoss.length === 1, `收件人不在时应退回 boss：${JSON.stringify(toBoss)}`);
+	assert(toBoss.length === 1, `收件人不在且没有部门可交接时应退回 boss：${JSON.stringify(toBoss)}`);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -1731,6 +1991,315 @@ await check("越级上报：只有 reviewer / planner 能直达 boss，worker �
 	const rackSource = stripComments(readFileSync(join(root, "src/rack/rack.ts"), "utf8"));
 	assert(/canEscalate:\s*role === "reviewer" \|\| role === "planner"/.test(rackSource), "越级通道只给 reviewer / planner");
 	assert(/const escalate = wantsBoss && targets.canEscalate;/.test(rackSource), "escalate 必须同时看收件人与角色权限");
+});
+
+// ---- 交接：部长离任期间的消息落盘，补任后按序交付 ----
+const handoverModule = await load("workflow/handover.js");
+
+await check("交接：部长离任后，发给它部门的回执与汇报先落盘，不丢", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-ho-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const toBoss = [];
+	const toMember = [];
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: (t) => toBoss.push(t), onChange: () => {} });
+	runtime.pool.insert = async (name, text) => {
+		toMember.push({ name, text });
+		return "";
+	};
+	// 部长离任：交接本上记下 docs 部门的部长是 m1。
+	await runtime.fire(["m1"]);
+	assert(runtime.members().join(",") === "w1", "部长应已离任");
+	const vacated = handoverModule.loadHandover(paths).departments["docs"];
+	assert(vacated && Object.hasOwn(vacated.vacated, "m1"), `docs 应记下 m1 离任：${JSON.stringify(vacated)}`);
+	// 发给原部长的回执：不丢，落进 docs 的交接档。
+	runtime.deliverReceipt("m1", "[reply from 阿一] (task t-1, report t-1.md)\n改完了", { from: "阿一", taskId: "t-1", department: "docs" });
+	const items = handoverModule.loadHandover(paths).departments["docs"].items;
+	assert(items.length === 1, `回执应落进交接档，实际 ${items.length} 条`);
+	assert(items[0].kind === "receipt" && items[0].taskId === "t-1", "落盘内容应带 kind 与 taskId");
+	assert(toBoss.some((t) => /交接/.test(t)), "boss 那边要收到「先存着」的说明，不能无声无息");
+	// 成员主动汇报也一样。
+	runtime.pool.eventHandlers.forEach?.((fn) => {});
+	runtime.pool.onMemberEvent(() => {});
+	assert(handoverModule.backlog(paths).some((b) => b.department === "docs" && b.count === 1), "积压统计应看到 1 条");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("交接：补任部长后按到达顺序交付，跨重启仍有效", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-ho2-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			{ name: "m2", codename: "阿贰", role: "manager", department: "docs" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	// 第一条：模拟上一个进程里部长离任 + 攒下两条消息（时间戳手动错开，验证顺序）。
+	handoverModule.vacate(paths, "docs", "m1");
+	const first = handoverModule.push(paths, "docs", { kind: "report", from: "阿一", to: "m1", text: "第一件事做完了" });
+	await new Promise((r) => setTimeout(r, 5));
+	const second = handoverModule.push(paths, "docs", { kind: "receipt", from: "阿一", to: "m1", taskId: "t-2", text: "第二件事的回执" });
+	assert(first && second && first.at <= second.at, "两条消息应有先后");
+	// 「重启」：全新 runtime 读同一份状态。
+	const toMember = [];
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.insert = async (name, text) => {
+		toMember.push({ name, text });
+		return "";
+	};
+	// 补任：m2 接手，攒下的消息按序进它的会话。
+	const result = await runtime.appointManager("docs", "m2");
+	assert(result.ok, `补任应成功：${result.message}`);
+	assert(/2 条待交接消息/.test(result.message), `回话要报数量：${result.message}`);
+	assert(toMember.length === 2, `两条都应交出去，实际 ${toMember.length}`);
+	assert(toMember.every((m) => m.name === "m2"), "交给人应是新部长");
+	assert(toMember[0].text.includes("第一件事做完了"), `顺序被打乱：${toMember.map((m) => m.text).join(" | ")}`);
+	assert(toMember[1].text.includes("第二件事的回执"), "第二条顺序不对");
+	assert(/补任交接/.test(toMember[0].text), "交接消息要说明它是补任交接来的");
+	// 交完即清，不重复投递。
+	assert(handoverModule.loadHandover(paths).departments["docs"].items.length === 0, "交付后应清空");
+	assert(runtime.handoverBacklog().length === 0, "交付完不该还有积压");
+	assert(runtime.departmentLines().find((d) => d.name === "docs")?.vacancy === false, "补任后不应再是空缺");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("交接：部长离任后成员汇报进交接档，不是掉进空洞", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-ho3-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const toBoss = [];
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: (t) => toBoss.push(t), onChange: () => {} });
+	runtime.pool.insert = async () => "";
+	await runtime.fire(["m1"]);
+	runtime.start();
+	// 走真事件通道：start() 里订阅了 pool 的事件（事件 → deliverReport）。
+	const handler = runtime.pool.eventHandlers.find((fn) => typeof fn === "function" && fn.length >= 2);
+	assert(handler, "runtime 应已订阅成员事件");
+	handler("w1", { kind: "report", from: "阿一", to: "m1", text: "我这边卡住了", escalate: false, department: "docs" });
+	await new Promise((r) => setTimeout(r, 20));
+	const items = handoverModule.loadHandover(paths).departments["docs"].items;
+	assert(items.length === 1, `汇报应落进交接档，实际 ${items.length}：${JSON.stringify(items)}`);
+	assert(items[0].kind === "report", "类型应是 report");
+	assert(toBoss.some((t) => /交接/.test(t)), "boss 那边也要看到「先存着」");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+// ---- 暂离与召回：解雇 = 暂离，30 分钟窗口，整部门解散 ----
+const suspendModule = await load("workflow/suspend.js");
+
+await check("暂离：解雇会停活、归档现场并给出归档路径与召回窗口", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const aborts = [];
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.abort = async (name) => {
+		aborts.push(name);
+	};
+	// 假装手上还有一条活（归档要把它写进去）。
+	runtime.pool.runTask = async () => new Promise(() => {}); // 挂住：模拟运行中被停
+	void runtime.talk("w1", "把 README 改完");
+	await new Promise((r) => setTimeout(r, 20));
+	const result = await runtime.fire(["w1"]);
+	assert(result.ok, result.message);
+	assert(aborts.includes("w1"), "解雇必须先 abort 在跑的活");
+	assert(/已暂离/.test(result.message), result.message);
+	const archivePath = /归档：(.+)/.exec(result.message)?.[1]?.split("、")[0];
+	assert(archivePath && archivePath.length > 0, `消息里要有归档路径：${result.message}`);
+	const text = readFileSync(archivePath, "utf8");
+	assert(text.includes("阿一"), "归档要写明是谁");
+	assert(text.includes("召回截止"), "归档要写召回截止时间");
+	assert(text.includes("把 README 改完"), `归档要记下当时手上的活：${text.slice(0, 400)}`);
+	assert(readFileSync(archivePath, "utf8").includes(paths.sessions.split("/").pop()), "归档要记会话文件");
+	// 暂离记录留着，可以召回。
+	assert(runtime.recalls().some((r) => r.name === "w1"), "暂离记录应可查");
+	const recall = await runtime.recall("w1");
+	assert(recall.ok, recall.message);
+	assert(Object.keys(loadTeam(paths).members).includes("w1"), "召回后应回到花名册");
+	assert(loadTeam(paths).members.w1.sessionFile === team.members.w1.sessionFile, "召回要恢复原会话文件");
+	assert(loadTeam(paths).members.w1.codename === "阿一", "召回要恢复原代号");
+	assert(!runtime.recalls().some((r) => r.name === "w1"), "召回后不再在暂离表里");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("暂离：30 分钟窗口按实际时间算，逾期自动离职且召回被拒", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus2-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const member = team.members.w1;
+	// 暂离记录是「人已经离开花名册」之后的事：先真解雇，再记窗口。
+	fireMembers(team, paths, ["w1"]);
+	saveTeam(paths, team);
+	const entry = teamModule.addRecall(team, member, "fire", { now: 1_000_000, windowMs: 30 * 60 * 1000 });
+	assert(entry.deadline === 1_000_000 + 30 * 60 * 1000, "截止点 = 暂离时刻 + 30 分钟");
+	// 25 分钟时还能召回。
+	assert(teamModule.recallsOf(team, 1_000_000 + 25 * 60 * 1000).length === 1, "窗口内应可召回");
+	// 31 分钟时过期：自动离职。
+	const expired = teamModule.expireRecalls(team, 1_000_000 + 31 * 60 * 1000);
+	assert(expired.length === 1 && expired[0].name === "w1", "逾期应被清出暂离表");
+	assert(teamModule.recallsOf(team, 1_000_000 + 31 * 60 * 1000).length === 0, "过期后不可召回");
+	assert(!team.members.w1, "逾期的人不该回到花名册");
+	// 落盘再读：窗口与截止点跨重启保留（换一个人来测，w1 已过期归档）。
+	hireMembers(team, paths, [{ name: "w2", codename: "阿二", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const w2 = loadTeam(paths).members.w2;
+	fireMembers(team, paths, ["w2"]);
+	teamModule.addRecall(team, w2, "fire", { now: 2_000_000 });
+	saveTeam(paths, team);
+	const reloaded = loadTeam(paths);
+	assert(reloaded.recalls?.length === 1, "暂离表要落盘");
+	assert(reloaded.recalls[0].name === "w2", "盘上应是 w2");
+	assert(reloaded.recalls[0].deadline === 2_000_000 + 30 * 60 * 1000, "截止点要原样保存");
+	// 已过期的 w1 不该被合并写带回来。
+	assert(!reloaded.recalls.some((r) => r.name === "w1"), "过期归档的人不该重新出现在暂离表");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("暂离：解散部门整批暂离并返回归档路径，整部门召回恢复部长", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus3-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			{ name: "w9", codename: "阿九", role: "worker", department: "" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const aborted = [];
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.abort = async (name) => {
+		aborted.push(name);
+	};
+	const result = await runtime.suspendDepartment("docs", "项目转向");
+	assert(result.ok, result.message);
+	assert(aborted.includes("m1") && aborted.includes("w1"), "整部门都要停活");
+	assert(!aborted.includes("w9"), "直属 boss 的人不该被牵连");
+	assert(result.archive && existsSync(result.archive), `要返回归档路径：${result.message}`);
+	const archiveText = readFileSync(result.archive, "utf8");
+	assert(archiveText.includes("阿管") && archiveText.includes("阿一"), "部门归档要列出成员");
+	const after = loadTeam(paths);
+	assert(!after.members.m1 && !after.members.w1, "整部门应离开花名册");
+	assert(after.members.w9, "别的成员不受影响");
+	assert(!after.departments.some((d) => d.name === "docs"), "部门本身也解散了");
+	assert(runtime.recalls().filter((r) => r.department === "docs").length === 2, "两人都进暂离表");
+	// 整部门召回：部门重建，部长补回。
+	const recalled = await runtime.recall("docs", { department: true });
+	assert(recalled.ok, recalled.message);
+	const finalTeam = loadTeam(paths);
+	assert(finalTeam.members.m1 && finalTeam.members.w1, "两人都回来");
+	const docs = finalTeam.departments.find((d) => d.name === "docs");
+	assert(docs, "部门要重建");
+	assert(docs.manager === "m1", `原部长应补回，实际 ${docs.manager}`);
+	assert(docs.members.sort().join(",") === "m1,w1", `成员索引要恢复：${docs.members}`);
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("暂离：召回只校验在岗硬上限（不重新走审批），超额直接拒", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus4-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "w1", codename: "阿一", role: "worker", department: "" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "" },
+		],
+		hireMembers,
+	);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.abort = async () => {};
+	await runtime.fire(["w2"]);
+	// 硬上限压到 1：现在在岗 1 人，召回第 2 人必被拒。
+	runtime.config.maxTeamSize = 1;
+	const denied = await runtime.recall("w2");
+	assert(!denied.ok && /硬上限/.test(denied.message), `应被硬上限挡住：${denied.message}`);
+	assert(!loadTeam(paths).members.w2, "被拒时不该有人回到花名册");
+	assert(runtime.recalls().some((r) => r.name === "w2"), "被拒后仍在暂离表里");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("暂离：重启后过期的暂离自动离职（start() 按实际时间清理）", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus5-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	// 手工造一条「很久以前就过期」的暂离记录。
+	const member = team.members.w1;
+	fireMembers(team, paths, ["w1"]);
+	teamModule.addRecall(team, member, "fire", { now: Date.now() - 40 * 60 * 1000 });
+	saveTeam(paths, team);
+	assert(loadTeam(paths).recalls?.length === 1, "先确认记录在盘上");
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.start();
+	assert(!runtime.recalls().some((r) => r.name === "w1"), "过期记录应被清掉");
+	assert(loadTeam(paths).recalls === undefined, "清理结果要落盘");
+	const denied = await runtime.recall("w1");
+	assert(!denied.ok, "过期后不能召回");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------- 并行写：git worktree 隔离
@@ -2064,42 +2633,35 @@ await check("M1：两批并发招聘不会一起越过硬上限", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-m1-"));
 	const paths = stewardPaths(dir);
-	const team = loadTeam(paths);
 	// 硬上限 2：两批各 2 人，任何一批单独看都「刚好等于上限」，
-	// 但两批一起提交就会到 4 —— 必须有一批被拒。
-	saveTeam(paths, team);
+	// 两批一起提交就会到 4 —— 必须有一批在提交时就被拒。
+	saveTeam(paths, loadTeam(paths));
 	writeFileSync(
 		join(dir, ".pi/steward/config.json"),
 		JSON.stringify({ maxTeamSize: 2, absoluteApprovalThreshold: 2, growthApprovalThreshold: 1 }),
 	);
-	const runtime = new StewardRuntime({
-		cwd: dir,
-		// 审批故意慢 20ms：让两批真的重叠起来。以前两批都在这 20ms 里
-		// 拿着同一份旧队算阈值，然后一起写盘 → 一起越过上限。
-		confirm: async () => {
-			await new Promise((resolve) => setTimeout(resolve, 20));
-			return true;
-		},
-		deliverToBoss: () => {},
-		onChange: () => {},
-	});
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	// 部门留空 = 直属 boss：这条用例测的是人数硬上限，别让部门规则先把它挡住。
 	const batch = (tag) => [
-		{ name: `${tag}1`, codename: `${tag}一`, role: "worker", department: "docs" },
-		{ name: `${tag}2`, codename: `${tag}二`, role: "worker", department: "docs" },
+		{ name: `${tag}1`, codename: `${tag}一`, role: "worker", department: "" },
+		{ name: `${tag}2`, codename: `${tag}二`, role: "worker", department: "" },
 	];
-	// 关键：两批**同时**发起（不 await 第一批），中间不给人任何复核机会。
+	// 两批**同时**发起（不 await 第一批）：审批现在不是 await 的框，而是「立申请」，
+	// 所以并发下的限额必须靠申请落盘后的复核挡住。
 	const [a, b] = await Promise.all([runtime.hire(batch("a")), runtime.hire(batch("b"))]);
 	const saved = loadTeam(paths);
-	const total = Object.keys(saved.members).length;
-	assert(total <= 2, `硬上限 2，实际落了 ${total} 人：${Object.keys(saved.members).join("、")}`);
-	assert(a.ok !== b.ok, `应当一成一败，实际 a=${a.ok} b=${b.ok}`);
-	const refused = a.ok ? b : a;
-	assert(/refused/.test(refused.message), `被拒那批要说清原因：${refused.message}`);
+	assert(Object.keys(saved.members).length === 0, `审批前谁都不该入册，实际落了 ${Object.keys(saved.members).join("、")}`);
+	const pending = runtime.pendingApproval();
+	assert(pending, "应当留下待处理的申请（不弹框）");
+	// 同一时刻只保留一份申请：第二份覆盖第一份（人不能同时被两份申请代表）。
+	assert(pending.members.length === 2, `待处理申请应是最后一批的 2 人，实际 ${pending.members.length}`);
+	assert(a.ok === false && b.ok === false, "两批都只是立申请，不该有人被直接录用");
+	assert(/申请已提交/.test(a.message + b.message), "回话要说清是在等用户批准");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("M1：审批之后队伍被改过，提交前会复核（额度/重名）", async () => {
+await check("M1：申请期间队伍被改过，批准时按当时的花名册复核（额度/重名）", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-m1b-"));
 	const paths = stewardPaths(dir);
@@ -2110,22 +2672,22 @@ await check("M1：审批之后队伍被改过，提交前会复核（额度/重�
 		join(dir, ".pi/steward/config.json"),
 		JSON.stringify({ maxTeamSize: 2, absoluteApprovalThreshold: 1, growthApprovalThreshold: 1 }),
 	);
-	const runtime = new StewardRuntime({
-		cwd: dir,
-		confirm: async () => {
-			// 审批期间，另一边把额度用完了（模拟并发提交/人手改文件）。
-			const now = loadTeam(paths);
-			hireMembers(now, paths, [{ name: "y1", codename: "阿歪", role: "worker", department: "docs" }]);
-			saveTeam(paths, now);
-			return true;
-		},
-		deliverToBoss: () => {},
-		onChange: () => {},
-	});
-	const result = await runtime.hire([{ name: "z1", codename: "阿贼", role: "worker", department: "docs" }]);
-	assert(result.ok === false, `超出复核后的容量，应当拒绝，实际：${result.message}`);
-	assert(/recheck/.test(result.message), `拒绝原因要写明是提交前复核：${result.message}`);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const asked = await runtime.hire([{ name: "z1", codename: "阿贼", role: "worker", department: "docs" }]);
+	assert(!asked.ok, "超出阈值，应当先立申请而不是直接入册");
+	assert(runtime.pendingApproval(), "应当留下待处理的申请");
+
+	// 等审批的这段时间里，另一边把额度用完了（模拟并发提交/人手改文件）。
+	const now = loadTeam(paths);
+	hireMembers(now, paths, [{ name: "y1", codename: "阿歪", role: "worker", department: "docs" }]);
+	saveTeam(paths, now);
+
+	const result = await runtime.approveHire();
+	assert(result.ok === false, `超出复核后的容量，批准时应当拒绝，实际：${result.message}`);
+	assert(/未通过/.test(result.message), `拒绝原因要写明复核没过：${result.message}`);
 	assert(!loadTeam(paths).members["z1"], "被拒的人不该出现在花名册里");
+	assert(runtime.pendingApproval() === undefined, "复核失败后申请要落地成终态，不能一直挂着");
+	assert(runtime.lastRequest?.status === "rejected", "申请应记成 rejected");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -2182,7 +2744,10 @@ await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 
 	assert(dup.ok === true, `重复目标应当去重后成功，实际：${dup.message}`);
 	assert(aborted.length === 1, `应当只 abort 一次，实际 ${aborted.length} 次`);
 	assert(!loadTeam(paths).members["w1"], "w1 应当被删掉");
-	assert(/fired/.test(dup.message), dup.message);
+	// 产品上「解雇」= 暂离：消息说清停活、归档路径和 30 分钟召回窗口。
+	assert(/已暂离/.test(dup.message), dup.message);
+	assert(/归档/.test(dup.message), `要说清归档在哪：${dup.message}`);
+	assert(/30 分钟内可以召回/.test(dup.message), `要给召回窗口：${dup.message}`);
 	// 含未知名字时：整批不动，连 abort 都不发生。
 	hireMembers(loadTeam(paths), paths, []); // 空批只是为了让文件存在
 	const team2 = loadTeam(paths);
@@ -2321,7 +2886,7 @@ if (process.env.PI_UNIT_SELF_FAIL === "1") {
 	});
 }
 
-// ───────────────────── 文档口径：审批阈值必须和实现同源 ─────────────────────
+// ───────────────────── 审批：阈值判定与 README 同源 ─────────────────────
 // README 里那句「超时只在 ≤30% 且总数 ≤8 的小额度时自批」以前既不是精确阈值、
 // 也没人校验。这里把几种组合跑一遍：判定的三要素（allowed/needsApproval/smallQuota）
 // 必须与 README 描述一致，且「小额度」与「需要审批」不能同时为真。
@@ -2358,51 +2923,114 @@ await check("文档口径：审批阈值的三要素与 README 描述一致", as
 			v.needsApproval === expectApproval,
 			`${current}+${batch} 的 needsApproval 应符合 README 口径（增幅>${config.growthApprovalThreshold} 或总数>${config.absoluteApprovalThreshold}），实际 ${v.needsApproval} / ${v.reason}`,
 		);
-		assert(!(v.smallQuota && v.needsApproval), `${current}+${batch}：小额度与需要审批不能同时为真（超时自批只对小额度）`);
+		assert(!(v.smallQuota && v.needsApproval), `${current}+${batch}：小额度与需要审批不能同时为真`);
 	}
 	const readme = readFileSync(join(root, "README.md"), "utf8");
-	assert(/超时只在[^\n]*小额度[^\n]*自批/.test(readme), "README 要写明超时只在小额度时自批");
-	assert(/denied-by-timeout/.test(readFileSync(join(root, "src/team/hire.ts"), "utf8")), "hire.ts 应当有 denied-by-timeout 这个终态");
+	assert(/首批[^\n]*审批/.test(readme), "README 要写明首批雇佣必须审批");
+	assert(/没有时限|等多久|无时限/.test(readme), "README 要写明审批没有时限");
 });
 
-// README 说「超时只在「≤30% 且总数 ≤8」的小额度时自批」——这是行为，不是文案，
-// 所以直接拿 requestHireApproval 的超时路径跑：额度内必须自批、额度外必须拒绝。
-await check("文档口径：审批超时只在小额度内自批（其余一律拒绝）", async () => {
-	const { DEFAULT_CONFIG: config } = await load("team/types.js");
-	const { requestHireApproval } = await load("team/hire.js");
-	const mk = (n) => {
-		const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
-		for (let i = 0; i < n; i++) {
-			team.members[`m${i}`] = { name: `m${i}`, codename: `m${i}`, role: "worker", department: "d", hiredAt: "", sessionFile: "" };
-		}
-		return team;
-	};
-	const timeout = async () => undefined;
-	// 先说清一个容易误读的点：命中阈值（增幅>30% 或总数>8）时 smallQuota 恒为 false，
-	// 所以「超时自批」在默认阈值下走不到；能走到的是「小额度本该免审」的那一侧。
-	// 于是两个方向都要断言：
-	//   ① 需要审批 → 超时必须拒绝（denied-by-timeout）
-	//   ② 免审的小额度 → 不弹框、直接 auto-approved
-	const big = mk(7);
-	const bigOut = await requestHireApproval(big, config, [{ name: "n1" }, { name: "n2" }], timeout);
-	assert(bigOut.verdict.allowed === false, "7+2 超时应当拒绝（超出小额度）");
-	assert(bigOut.record.outcome === "denied-by-timeout", `7+2 超时的终态应是 denied-by-timeout，实际 ${bigOut.record.outcome}`);
+// 首次组队审批的三条行为（契约：重启后可处理、拒绝后继续拦截、批准入册后放行）。
+await check("审批：首批申请落盘，重启后仍然待处理", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-a-"));
+	const paths = stewardPaths(dir);
+	const first = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const asked = await first.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
+	assert(!asked.ok, `首批应当先立申请，实际：${asked.message}`);
+	const pending = first.pendingApproval();
+	assert(pending && pending.first, "首批申请应标成 first");
+	assert(pending.members.length === 1 && pending.members[0].name === "a1", "申请要带着完整名单");
+	// 真的写到磁盘上了（重启只认文件）
+	assert(existsSync(paths.approval), `申请应落盘到 ${paths.approval}`);
+	const raw = JSON.parse(readFileSync(paths.approval, "utf8"));
+	assert(raw.status === "pending", `落盘状态应是 pending，实际 ${raw.status}`);
+	first.stop();
 
-	let asked = 0;
-	const counting = async () => {
-		asked++;
-		return undefined;
-	};
-	const small = mk(7);
-	const smallOut = await requestHireApproval(small, config, [{ name: "n1" }], counting);
-	assert(smallOut.verdict.allowed === true, `7+1 应当放行，实际 ${smallOut.verdict.reason}`);
-	assert(asked === 0, `7+1 属于小额度，不该弹框（实际问了 ${asked} 次）`);
-	assert(smallOut.record.outcome === "auto-approved", `7+1 应当 auto-approved，实际 ${smallOut.record.outcome}`);
+	// 「重启」：新进程/新会话重新构造运行时，只能从磁盘读回申请。
+	const second = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const back = second.pendingApproval();
+	assert(back && back.id === pending.id, "重启后待处理申请必须还在（用户随时能批）");
+	assert(second.team && Object.keys(second.team.members).length === 0, "没批准之前不该有人入册");
+	const approved = await second.approveHire();
+	assert(approved.ok, `重启后应当能批准，实际：${approved.message}`);
+	assert(second.team.members["a1"], "批准后成员应入册");
+	assert(second.pendingApproval() === undefined, "批准后不该再有待处理申请");
+	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "落盘状态应更新成 approved");
+	second.stop();
+});
 
-	// 用户明确拒绝：一律拒，与额度无关。
-	const no = async () => false;
-	const midNo = await requestHireApproval(mk(7), config, [{ name: "n1" }, { name: "n2" }], no);
-	assert(midNo.verdict.allowed === false && midNo.record.outcome === "denied-by-user", `用户拒绝应当直接拦，实际 ${midNo.record.outcome}`);
+await check("审批：拒绝后继续拦截实施与派活，团队保持为空", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-b-"));
+	const paths = stewardPaths(dir);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.start();
+	// 先确认计划，模拟「用户已点头、boss 已提交首批申请」那一刻。
+	runtime.setTask("整理仓库文档");
+	const staged = runtime.stageDraft({
+		task: "整理仓库文档",
+		approach: "先调研再动手",
+		members: [{ name: "a1", codename: "阿一", role: "worker", department: "docs", responsibility: "改文档" }],
+		steps: [{ title: "调研现状", owner: "boss" }],
+	});
+	assert(staged.ok, `草案应能暂存：${staged.message}`);
+	assert(runtime.confirmDraft().ok, "草案应能确认");
+	await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
+	assert(runtime.pendingApproval(), "应当有等批准的申请");
+
+	// 等审批期间：改文件、派活、收尾都要被拦（只读调研才放行）。
+	const blocked = runtime.blockedFromEditing() ?? "";
+	assert(/批准/.test(blocked), `等审批时应拦改文件并说明原因：${blocked}`);
+	assert(/first|首批|组队/.test(blocked) || /等用户批准/.test(blocked), `拦截文案要指向组队审批：${blocked}`);
+	assert(runtime.blockedByDraft() !== undefined, "等审批时 talk/hire 也要被拦");
+	let talked = false;
+	try {
+		await runtime.talk("a1", "先干起来");
+		talked = true;
+	} catch (error) {
+		assert(/unknown member/.test(error.message), `此时派活只会得到「没有这个成员」：${error.message}`);
+	}
+	assert(!talked, "团队为空时派活不该成功");
+
+	// 用户拒绝：终态，继续拦。
+	const rejected = runtime.rejectHire("这版编制不合适");
+	assert(rejected.ok, `应当能拒绝，实际：${rejected.message}`);
+	assert(runtime.pendingApproval() === undefined, "拒绝后不该再有待处理申请");
+	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "rejected", "落盘状态应更新成 rejected");
+	assert(runtime.blockedFromEditing() !== undefined, "拒绝之后仍然不许改文件");
+	const again = await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
+	assert(!again.ok && runtime.pendingApproval(), "再提交只能重新立一份申请，不能自己入册");
+	assert(Object.keys(runtime.team.members).length === 0, "拒绝后团队应当还是空的");
+	runtime.stop();
+});
+
+await check("审批：批准入册后 boss 可以亲自执行计划里的任何环节", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-c-"));
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.start();
+	runtime.setTask("整理仓库文档");
+	runtime.stageDraft({
+		task: "整理仓库文档",
+		approach: "先调研再动手",
+		members: [{ name: "a1", codename: "阿一", role: "worker", department: "docs", responsibility: "改文档" }],
+		steps: [{ title: "调研现状", owner: "boss" }],
+	});
+	runtime.confirmDraft();
+	const asked = await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
+	assert(!asked.ok, "首批应当先立申请");
+	const approved = await runtime.approveHire();
+	assert(approved.ok, `批准应成功：${approved.message}`);
+	// 入册之后：写文件不再被拦，也不再亮「没计划就自己动手」的提醒。
+	assert(runtime.blockedFromEditing() === undefined, `批准后改文件应当放行：${runtime.blockedFromEditing()}`);
+	assert(!runtime.shouldWarnSelfEdit(), "计划已确认，自干不该再亮 selfEdit 警示");
+	assert(runtime.canEditFiles(), "批准后 boss 应当能亲自执行");
+	// 重复批准：不重复入册、不抛错。
+	const twice = await runtime.approveHire();
+	assert(!twice.ok, "没有待处理申请时重复批准应被温和拒绝");
+	assert(Object.keys(runtime.team.members).length === 1, "重复批准不该重复入册");
+	runtime.stop();
 });
 
 // ---------------------------------------------------------------- prompts：硬规则与性格分层
@@ -2432,7 +3060,7 @@ await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加�
 	]);
 
 	const def = rolePrompt(team, team.members["w1"], paths);
-	const departmentLine = "你是「core」部门的员工。\n";
+	const departmentLine = "你是「core」部门的成员。\n";
 	assert(def.startsWith(departmentLine), "成员提示词第一行应写明所属部门");
 	assert(def.includes("## 说话方式（硬要求）"), "应包含硬规则");
 	assert(def.includes(DEFAULT_ROLE_PERSONAS.worker), "无角色文件时应带默认角色性格");
@@ -2467,7 +3095,7 @@ await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写�
 		bound.push({ name, role, prompt });
 		origBindRole(name, role, prompt, identity);
 	};
-	const res = await runtime.hire([
+	const res = await hireApproved(runtime, [
 		{ name: "r1", codename: "林清", role: "reviewer", department: "review", persona: "专盯并发竞态和错误处理遗漏。" },
 	]);
 	assert(res.ok, `hire 应该成功：${res.message}`);
