@@ -19,7 +19,9 @@
 每个成员有 name（稳定 id，做目录与文件名）和 codename（真正叫出口的人名，比如「阿岩」「小满」）。
 role 是职责（worker / reviewer / planner / manager），department 是这批活的分组名——按任务内容起
 （如 docs / review / core / ui），别全塞进同一个部门；留空 = 直属 boss。建部必须指定在岗部长
-（`/steward dept new <部门> <部长>`），部长离任后部门进入「部长空缺」，用 `/steward dept lead` 补任或解散。
+（`/steward dept new <部门> <部长>`），部长离任后部门进入「部长空缺」，用 `/steward dept lead` 补任，或 `/steward dept suspend <部门>` 整部门暂离。
+开除是**暂离**不是销毁：人立刻停手、任务停、现场写进 `.pi/steward/archive/`，30 分钟内可以 `/steward recall` 回来
+（恢复原代号、原角色、原部门、原会话记忆）。逾期才真离职。所以开除前先想清楚要不要留这个窗口。
 面板上要能一眼看出谁在哪个口子上干活。
 codename 不能是岗位名（docs / worker / fixer 这类会被打回，用户要的是人味）。
 reviewer 与 planner 可以用 report 工具（to 填 "boss"）越级上报，不用经过部长。
