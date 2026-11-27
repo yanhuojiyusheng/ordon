@@ -2430,6 +2430,8 @@ await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加�
 	]);
 
 	const def = rolePrompt(team, team.members["w1"], paths);
+	const departmentLine = "你是「core」部门的员工。\n";
+	assert(def.startsWith(departmentLine), "成员提示词第一行应写明所属部门");
 	assert(def.includes("## 说话方式（硬要求）"), "应包含硬规则");
 	assert(def.includes(DEFAULT_ROLE_PERSONAS.worker), "无角色文件时应带默认角色性格");
 
@@ -2438,6 +2440,7 @@ await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加�
 	writeFileSync(join(paths.agents, "w1.md"), "擅长排查 TypeScript 类型与构建问题。", "utf8");
 
 	const layered = rolePrompt(team, team.members["w1"], paths);
+	assert(layered.startsWith(departmentLine), "自定义人设应排在部门身份之后");
 	assert(layered.includes("偏爱小步提交和先写断言。"), "应加载角色覆盖文件 worker.md");
 	assert(layered.includes("擅长排查 TypeScript 类型与构建问题。"), "应叠加成员专属文件 w1.md");
 	assert(!layered.includes(DEFAULT_ROLE_PERSONAS.worker), "worker.md 应替换默认 worker 性格");
