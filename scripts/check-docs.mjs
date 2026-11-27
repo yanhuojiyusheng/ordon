@@ -370,6 +370,28 @@ check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	assert(read("docs/DESIGN.md").includes("直属 boss"), "DESIGN 要写这条规则");
 });
 
+// 「部门是常驻编制」这条定义散落在 README / tui AGENTS / boss 提示词 / hire 参数说明里，
+// 任何一处退回旧口径（「部门只是分组标签」「整屏幕框」）都会把 boss 教回错的做法。
+check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词与工具描述里一致", () => {
+	assert(!/整屏幕框/.test(readme), "README 不该再自称整屏幕框界面");
+	assert(readme.includes("单行状态条"), "README 的状态行要说清单行状态条");
+	assert(readme.includes("部门是**常驻编制**") || readme.includes("部门是常驻编制"), "README 要写部门是常驻编制");
+	assert(!/部门只是标签/.test(readme), "README 不该再写「部门只是标签」");
+	const tuiAgents = read("src/tui/AGENTS.md");
+	const runtimeUi = read("src/tui/ui.ts");
+	const rows = /MAX_RUNNING_ROWS = (\d+)/.exec(runtimeUi)?.[1];
+	assert(rows, "ui.ts 要有 MAX_RUNNING_ROWS");
+	const cn = { 1: "一", 2: "两", 3: "三" }[rows] ?? rows;
+	assert(tuiAgents.includes(`最多再加${cn}行运行成员`), `src/tui/AGENTS.md 的运行行数要与 MAX_RUNNING_ROWS=${rows} 一致`);
+	assert(/最多再加两行运行成员/.test(readme), "README 的运行行数要与 MAX_RUNNING_ROWS 一致");
+	const bossRules = read("src/prompts/rules/boss.md");
+	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
+	assert(bossRules.includes("常驻部门"), "boss 提示词要写部门是常驻部门");
+	const steward = read("src/extension/steward.ts");
+	assert(!/分组名，按任务内容起/.test(steward), "hire 工具描述不该再把部门说成分组名");
+	assert(/常驻部门名/.test(steward), "hire 的 department 描述要写常驻部门");
+});
+
 // 结案表要被 README 指到，否则没人知道它在。
 check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 	assert(readme.includes("docs/REVIEW-RESOLUTION.md"), "README 要链接结案表");

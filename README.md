@@ -2,7 +2,7 @@
 
 给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
 
-Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **编制计划门控**：先 `propose_plan` 交计划并由用户确认，才允许招人派活。状态目录在 `.pi/steward/`。
+Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **编制计划门控**：先 `propose_plan` 交计划并由用户确认，才允许招人派活。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -166,7 +166,7 @@ worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
 - 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
-- 扁平和层级并存：部门只是标签，不招 manager 时成员直接对 boss。
+- 部门是**常驻编制**，不是一次任务的分组：成员归属跨任务保留，部门成员由部长管理，部长空缺时部门进入「待补任」状态（离任期间的回执与汇报按部门落盘，补任或召回后按序交接）。
 
 ## 落盘脱敏：status 里只有工具名（M13）
 

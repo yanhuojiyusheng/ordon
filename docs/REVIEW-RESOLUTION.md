@@ -46,7 +46,7 @@
 | --- | --- |
 | `pnpm typecheck` | exit 0 |
 | `pnpm unit` | 132 项全部通过（0 FAIL） |
-| `pnpm check:docs` | 22 项全部通过 |
+| `pnpm check:docs` | 23 项全部通过 |
 | `pnpm e2e --budget 340` | 28 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 PASS |
 | `pnpm probe:insert` | 4 PASS |

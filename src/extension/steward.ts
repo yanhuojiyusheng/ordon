@@ -745,7 +745,7 @@ export default function (pi: ExtensionAPI) {
 					department: Type.Optional(
 						Type.String({
 							description:
-								"部门名（按任务内容起，如 docs / review / core）。留空 = 直属 boss。进一个新部门时这一批里必须带 role: \"manager\" 的部长，否则整批被拒",
+								"常驻部门名（跨任务保留，如 docs / core）。部门成员由部长管理，部长只能派活给本部门；留空 = 直属 boss。进一个新部门时这一批里必须带 role: \"manager\" 的部长，否则整批被拒",
 						}),
 					),
 					persona: Type.Optional(
@@ -860,7 +860,7 @@ export default function (pi: ExtensionAPI) {
 						name: Type.String({ description: "稳定 id（字母数字 . _ -）" }),
 						codename: Type.String({ description: "叫出口的人名，别用岗位名" }),
 						role: Type.Optional(Type.String({ description: "worker / reviewer / planner / manager，默认 worker" })),
-						department: Type.Optional(Type.String({ description: "分组名，按任务内容起" })),
+						department: Type.Optional(Type.String({ description: "常驻部门名（跨任务保留，部长管理本部门）；留空 = 直属 boss" })),
 						responsibility: Type.String({ description: "这个人负责什么（写边界，别写「协助」）" }),
 					}),
 				),
