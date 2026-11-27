@@ -1,9 +1,11 @@
 # src/prompts
 
-负责集中管理 boss 和各角色的系统提示词与性格人设。提示词采用硬规则与人设分层叠加：流程门禁、工具权限和汇报格式始终由代码拼接，性格与专长支持在用户项目的 `.pi/steward/agents/` 下按角色和按成员覆盖。
+集中存放 boss 与成员的 Markdown 提示词模板，以及加载、填充变量和拼装各层提示词的代码。
 
 ## 文件与约定
 
-- [boss.ts](boss.ts) 定义 `BOSS_RULES`、`DEFAULT_BOSS_PERSONA` 和 `buildBossPrompt()`，将硬规则与 `.pi/steward/agents/boss.md` 人设叠加。
-- [roles.ts](roles.ts) 定义 `upOf()`、`DEFAULT_ROLE_PERSONAS`、`rolePrompt()` 和 `writeMemberPersona()`，按「硬规则 → 角色人设（`<role>.md`）→ 成员人设（`<name>.md`）」分层拼装。
-- 修改人设加载时注意去重：当成员 `name` 与 `role` 同名时，不重复追加同一份文件。
+- [rules/](rules/) 存放包内硬规则，包括 boss 流程、成员共用规则和各角色职责。
+- [personas/](personas/) 存放各角色的默认性格与风格。
+- [boss.ts](boss.ts) 的 `buildBossPrompt()` 拼装 boss 规则与人设，优先使用用户项目的 `.pi/steward/agents/boss.md`。
+- [roles.ts](roles.ts) 的 `rolePrompt()` 填充身份、部门和上级，依次拼装硬规则、角色人设和成员人设。用户项目的 `agents/<role>.md` 可覆盖默认角色人设，`agents/<name>.md` 叠加个人人设。同名时只加载一次。
+- [template.ts](template.ts) 按模块位置读取 UTF-8 模板。使用 `tsc --outDir` 时，将 `rules/` 和 `personas/` 复制到产物的 `prompts/` 下。

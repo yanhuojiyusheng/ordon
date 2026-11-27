@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,6 +28,9 @@ if (!skipBuild) {
 		["--noEmit", "false", "--outDir", buildDir, "--declaration", "false", "--sourceMap", "false"],
 		{ cwd: root, stdio: "inherit" },
 	);
+	for (const dir of ["rules", "personas"]) {
+		cpSync(join(root, "src/prompts", dir), join(buildDir, "prompts", dir), { recursive: true });
+	}
 }
 
 const load = (file) => import(pathToFileURL(join(buildDir, file)).href);
