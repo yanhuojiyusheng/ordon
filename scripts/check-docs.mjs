@@ -111,6 +111,66 @@ check("M6/M7：README 说明花名册并发语义（revision / tombstones）", (
 	assert(runtime.includes("[...new Set(names)]"), "runtime.ts 的 fire 应当先对目标去重（M7）");
 });
 
+// 三项核心产品规则（计划门控+自干、逐级回执、并行隔离）的文档必须与实现同步：
+// 这三条的「为什么」写在设计文档里最容易掉队的，掉队了下次改代码就会按错的规则改。
+check("产品规则：README 与 DESIGN 写清先调研再计划、逐级回执、并行 worktree 隔离", () => {
+	for (const word of ["先调研、再计划、确认后动手", "允许纯自干", "shouldWarnSelfEdit", "并行写：每个任务一份 checkout", "/steward worktree", "冲突保留现场"]) {
+		assert(readme.includes(word), `README 要提到「${word}」`);
+	}
+	for (const word of ["replyRoute", "canEscalate", "createWorktree", "needsIsolation", "removeWorktree"]) {
+		assert(readme.includes(word) || read("docs/DESIGN.md").includes(word), `README 或 DESIGN 要提到「${word}」`);
+	}
+	const worktree = read("src/workflow/worktree.ts");
+	assert(worktree.includes("export function createWorktree"), "worktree.ts 应当有 createWorktree");
+	assert(worktree.includes("export function mergeWorktree"), "worktree.ts 应当有 mergeWorktree");
+	assert(worktree.includes('"merge", "--no-ff"'), "合并应当是一次真提交（--no-ff）");
+	assert(read("src/workflow/runtime.ts").includes("export function replyRoute"), "runtime.ts 应当有 replyRoute");
+	// 草案期「只读命令放行」是文档与代码最容易再次打架的一条（审计就抓过这里）：
+	// 文档写了放行，代码就必须真的有个判定，而且钩子必须真的用它。
+	const readonly = read("src/workflow/readonly.ts");
+	assert(readonly.includes("export function isReadOnlyCommand"), "readonly.ts 应当有 isReadOnlyCommand");
+	const steward = read("src/extension/steward.ts");
+	const runtimeSrc = read("src/workflow/runtime.ts");
+	// 钩子的判定抽到 `draftToolGate()`（导出给单测）：必须走 shellGate，且不许出现「白名单直跑」的旁路。
+	assert(/export function draftToolGate/.test(steward), "tool_call 的判定要抽成 draftToolGate() 才测得到");
+	assert(/draftToolGate\(record, \{[\s\S]{0,300}shellGate: \(command\) => runtime\?\.shellGate\(command,/.test(steward), "钩子必须把 shell 交给 shellGate（沙箱）判");
+	// 审计抓到过：读的是 `args`，pi 1.6 的事件字段是 `input` → 草案期所有 bash 都被拦。
+	assert(/export function toolCallArgs\(record: ToolCallRecord\)/.test(steward), "事件参数要经 toolCallArgs() 读（input 优先，args 兜底）");
+	assert(/const record: ToolCallRecord = event;/.test(steward), "钩子里不许用 `as` 硬转事件（字段名改了要编译不过）");
+	assert(/shellGate\(command: string \| undefined, sandbox = sandboxAvailable\(this\.cwd\)\)/.test(runtimeSrc), "shellGate 签名要对得上");
+	assert(!/if \(isReadOnlyCommand\(command\)\) return \{ allow: true \};\n\t\tif \(!sandbox\)/.test(runtimeSrc), "shellGate 不能把白名单当快速通道（白名单只在无沙箱时降级）");
+	// 注入块示例：README 与 DESIGN 都不能再写成 <team>/<next> 的旧形状。
+	for (const file of ["README.md", "docs/DESIGN.md"]) {
+		const text = read(file);
+		assert(!/<team>/i.test(text) && !/<next>/i.test(text), `${file} 的注入块示例不能还用 <team>/<next>（代码输出的是 [TEAM]/[BOARD]/[NOW]）`);
+		assert(/\[NOW\]/.test(text) && /\[TEAM\]/.test(text), `${file} 的注入块示例要写成代码真正的分段`);
+	}
+	for (const word of ["只读命令", "isReadOnlyCommand", "shellGate", "bwrap"]) {
+		assert(readme.includes(word) || read("docs/DESIGN.md").includes(word), `文档要写清草案期 bash 怎么放行（${word}）`);
+	}
+	// 沙箱是这一条的产品语义：文档必须写明「沙箱装不上就退回严格白名单」，否则降级不被知道。
+	assert(/退回严格白名单|只放行第 1 档/.test(readme), "README 要写清沙箱不可用时的降级");
+	assert(/退回严格白名单|只放行第 1 档/.test(read("docs/DESIGN.md")), "DESIGN 要写清沙箱不可用时的降级");
+	const design = read("docs/DESIGN.md");
+	assert(!/草案确认之前，`write`\/`edit`\/`bash`\/`powershell` 一律被拦/.test(design), "DESIGN 不能再说 bash 一律被拦");
+	// 白名单里有能写文件/执行命令的东西就等于没门（审计打穿过 sed/awk/git config）。
+	assert(!/["']sed["']\.?\s*,?\s*["']awk["']/.test(readonly), "readonly.ts 不能把 sed / awk 当只读命令");
+	// 沙箱与回执通道这两条语义（审计两次抓到的文档漂移）。
+	assert(!/manager 派的回到该主管会话（`pool\.say`/.test(design), "DESIGN 不能再说主管回执走 pool.say（它不触发新一轮）");
+	assert(design.includes("pool.insert"), "DESIGN 要写清主管回执走 pool.insert（followUp 唤醒）");
+	// 注入块示例必须跟代码同形（`[TEAM]`/`[BOARD]`/`[NOW]`），且不能留着「先 hire 再 talk」的旧口径。
+	assert(!/<team>\(空\)<\/team>/.test(design), "DESIGN 的注入块示例不能还是 <team>（空）</team> 的旧形状");
+	assert(!/如果任务需要改文件，必须先 hire 组建团队再 talk 派活/.test(design), "DESIGN 示例不能还在催「先 hire 再 talk」");
+	assert(design.includes("[NOW]") && design.includes("[TEAM]"), "DESIGN 的注入块示例要写成代码真正的分段");
+	// 并行写：隔离目录必须真的换到成员会话上（审计抓到过只改宿主 Map）。
+	const hostSrc = read("src/rack/host.ts");
+	assert(/type: "cwd"/.test(hostSrc), "host 要用 cwd 帧换目录（重复 spawn 会被幂等短路）");
+	assert(/setMemberDir\(member: string, dir: string \| undefined\): Promise<void>/.test(hostSrc), "setMemberDir 要返回 promise，调用方才能等它换完");
+	assert(/await this\.pool\.setMemberDir\(target, record\.path\)/.test(runtimeSrc), "隔离派活前要等目录换完");
+	const workflowAgents = read("src/workflow/AGENTS.md");
+	assert(workflowAgents.includes("allowDirty"), "workflow/AGENTS.md 要写清并行派活会 allowDirty（否则与 createWorktree 行为不符）");
+});
+
 // M4/M10：计划门控的两个坑（取消=解禁、长计划看不清）必须在文档里讲明白。
 check("M4/M10：README 写明「取消是终态」与「/steward plan 看全文」", () => {
 	assert(readme.includes("取消是终态"), "README 要写明取消是终态（否则用户以为取消=解禁）");
