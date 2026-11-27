@@ -26,6 +26,15 @@ import {
 } from "./plan.js";
 import { StatusTracker } from "./status.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
+import {
+	createWorktree,
+	mergeStat,
+	mergeWorktree,
+	needsIsolation,
+	removeWorktree,
+	shouldIsolateTask,
+	type WorktreeRecord,
+} from "./worktree.js";
 import { evaluateHire, requestHireApproval, type ApprovalRecord } from "../team/hire.js";
 import {
 	ZERO_COST,
@@ -64,6 +73,33 @@ export interface TalkResult {
 	reportPath: string;
 }
 
+/** 一条在途的活：谁交给谁、正文是什么。 */
+export interface PendingTask {
+	target: string;
+	text: string;
+	/**
+	 * 这条活是谁派的（成员 name；缺省 = boss 在前台派的）。
+	 *
+	 * 逐级回执的依据：谁派的活，回执先回给谁。
+	 */
+	assigner?: string;
+}
+
+/**
+ * 这条活的回执该给谁（逐级权责的第一步）。
+ *
+ * - boss 派的（或没记派活人）→ `"boss"`：以 `[reply from X]` 回到老板对话；
+ * - manager 派的 → 该 manager 的 name：回执回到主管会话，由它汇总后再上报。
+ * - 派活人已经不在花名册里（被开除）→ 退回 boss：不留无处可去的回执。
+ */
+export function replyRoute(pending: PendingTask | undefined, team: Team): "boss" | string {
+	const assigner = pending?.assigner;
+	if (!assigner || assigner === "boss") return "boss";
+	const member = team.members[assigner];
+	if (!member || member.role === "boss") return "boss";
+	return assigner;
+}
+
 export interface StewardRuntimeOptions {
 	cwd: string;
 	/** 审批对话框；返回 undefined 表示超时或没有 UI。 */
@@ -91,7 +127,17 @@ export class StewardRuntime {
 	team: Team;
 	/** 最近一次审批记录，面板和日志用。 */
 	lastApproval: ApprovalRecord | undefined;
-	private pending = new Map<string, { target: string; text: string }>();
+	private pending = new Map<string, PendingTask>();
+	/** 写任务 → 它的隔离 checkout（并行写才建；用完在验收时删）。 */
+	private worktrees = new Map<string, WorktreeRecord>();
+	/** 在途的写任务（并行写判定用：已有写任务在跑 → 再来的写任务要隔离）。
+	 *
+	 * 特意不是 private：单测要能真的造出「两个写任务在途」的局面，
+	 * 而不是在测试里再实现一遍判定（报告 H3 的教训：自证自话的断言删掉生产代码也不红）。
+	 */
+	readonly writers = new Map<string, string>();
+	/** 成员 cwd 已经指到某任务的隔离目录（成员在跑隔离时就不要再抢主目录）。 */
+	private isolatedWriters = new Map<string, string>();
 	/** 在途任务的 promise（报告 M2：停机屏障要等它们收尾）。 */
 	private draining = new Set<Promise<void>>();
 	/** 已关闸：clear 点了确认之后不再接新派活（M2）。 */
@@ -418,7 +464,7 @@ export class StewardRuntime {
 		this.options.deliverToBoss(text, this.config.bossDelivery);
 	}
 
-	async talk(target: string, text: string, needReply = false): Promise<TalkResult> {
+	async talk(target: string, text: string, needReply = false, assigner?: string): Promise<TalkResult> {
 		this.reload();
 		assertSafeName(target, "member name");
 		if (!this.team.members[target]) {
@@ -431,14 +477,14 @@ export class StewardRuntime {
 		const reportPath = reportFile(this.paths, taskId);
 		// 派过活就算计划落地了：注入块不再催「先出编制计划」。
 		this.planned = true;
-		this.pending.set(taskId, { target, text });
+		this.pending.set(taskId, { target, text, ...(assigner ? { assigner } : {}) });
 		this.tracker.begin(target, taskId);
 		this.options.onChange?.();
 
 		// 不 await：调用方（boss）不该被一次派活卡住。
 		// 走的是「插入」而不是「排队等」：成员正在跑上一轮时，这条插进它当前回合的
 		// followUp 队列，而不是干等到前一条任务整个跑完。
-		void this.executeTask(taskId, target, text, reportPath).catch(() => {});
+		void this.executeTask(taskId, target, text, reportPath, assigner).catch(() => {});
 
 		return {
 			taskId,
@@ -475,7 +521,7 @@ export class StewardRuntime {
 	 *   `queues` 里等前一条任务整个跑完。
 	 *   （`"steer"` 会在**当前**回合中途插话，适合「改方向」，不适合「再加一件活」。）
 	 */
-	async insert(target: string, text: string, opts: { taskId?: string } = {}): Promise<TalkResult> {
+	async insert(target: string, text: string, opts: { taskId?: string; assigner?: string } = {}): Promise<TalkResult> {
 		this.reload();
 		assertSafeName(target, "member name");
 		if (!this.team.members[target]) {
@@ -486,11 +532,11 @@ export class StewardRuntime {
 		const taskId = opts.taskId ?? makeTaskId();
 		const reportPath = reportFile(this.paths, taskId);
 		this.planned = true;
-		this.pending.set(taskId, { target, text });
+		this.pending.set(taskId, { target, text, ...(opts.assigner ? { assigner: opts.assigner } : {}) });
 		this.tracker.begin(target, taskId);
 		this.options.onChange?.();
 		// 与 talk() 是同一套投递路径；保留这个入口是为了让调用方明确表达「插入」语义。
-		void this.executeTask(taskId, target, text, reportPath).catch(() => {});
+		void this.executeTask(taskId, target, text, reportPath, opts.assigner).catch(() => {});
 		return { taskId, target, reply: "", reportPath };
 	}
 
@@ -499,18 +545,122 @@ export class StewardRuntime {
 	 *
 	 * 公开出来的唯一原因是可测：`talk()` 是 fire-and-forget，单测没法等它。
 	 */
-	async executeTask(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
+	async executeTask(taskId: string, target: string, text: string, reportPath: string, assigner?: string): Promise<void> {
+		// 写任务登记（并行写判定的依据）：必须在第一个 await 之前完成，
+		// 否则两条同时派出的写任务会互相看不见对方，都不开隔离。
+		if (this.isWriteTask(target)) this.writers.set(taskId, target);
 		// 直接调用（单测、探针）也要能被 drain() 看见，否则 clear 会与它并发。
 		// 在途登记要在第一个 await 之前完成：否则 drain() 有可能抢在它之前跑，
 		// 看到「没有在途任务」就把目录删了（报告 M2 的竞态）。
-		const tracked = this.executeTaskBody(taskId, target, text, reportPath).finally(() => this.draining.delete(tracked));
+		const tracked = this.executeTaskBody(taskId, target, text, reportPath, assigner).finally(() => this.draining.delete(tracked));
 		this.draining.add(tracked);
-		this.pending.set(taskId, { target, text });
+		// 已经登记过的（talk/insert 先写了一份带 assigner 的）别被这份覆盖掉：
+		// 派活人来路是回执路由的唯一依据，丢了它就只能退化成直报 boss。
+		const known = this.pending.get(taskId);
+		this.pending.set(taskId, known ?? { target, text, ...(assigner ? { assigner } : {}) });
 		await tracked;
 	}
 
-	private async executeTaskBody(taskId: string, target: string, text: string, reportPath: string): Promise<void> {
+	/**
+	 * 这条活要不要在自己的临时 checkout 里跑。
+	 *
+	 * 为什么不是「写任务就隔离」：隔离有代价（多一份 checkout、成员看不到主目录的新提交）。
+	 * 只有**并行**写才有踩踏风险，所以：非 git 仓库 / detached HEAD / 当前只这一个写任务
+	 * 都不开 —— 单人/自干一律回退主目录。
+	 */
+	private isolateFor(taskId: string, target: string): { isolation: boolean; record?: WorktreeRecord; reason: string } {
+		const verdict = needsIsolation({ root: this.cwd, hasWriter: this.writers.size > 0 });
+		const isolate = verdict.isolation && shouldIsolateTask({
+			role: this.team.members[target]?.role,
+			// 只有 worker 手里的写任务才开：reviewer 只读、manager 没有 write/edit。
+			onlyWriteTask: true,
+			hasWriter: this.writers.size > 0,
+		});
+		if (!isolate) return { isolation: false, reason: verdict.reason };
+		try {
+			// `allowDirty`：并行派的第二个写者开始时，第一个写者可能已经把主目录改脏了。
+			// 拒绝建 checkout 等于把它也塞回主目录抢同一批文件——恰恰是隔离要避免的事
+			// （审计指出）。worktree 从 HEAD 切出，主目录里未提交的改动仍在主目录，
+			// 不会被碰、也不会被带上；合并时由 git 自己判冲突并留现场。
+			const record = createWorktree({ root: this.cwd, taskId, allowDirty: true });
+			this.worktrees.set(taskId, record);
+			return { isolation: true, record, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
+		} catch (error) {
+			// 建不出来（detached HEAD、worktree 被占）就不隔离开跑：宁可同目录，也不要静默失败。
+			return { isolation: false, reason: `隔离没建成，回退主目录：${(error as Error).message}` };
+		}
+	}
+
+	/** 这条活是不是写任务（按角色判：只有 worker 的活会改文件）。 */
+	private isWriteTask(target: string): boolean {
+		return this.team.members[target]?.role === "worker";
+	}
+
+	/** 当前还活着的隔离 checkout（验收、`/steward worktrees` 用）。 */
+	worktreeList(): WorktreeRecord[] {
+		return [...this.worktrees.values()];
+	}
+
+	/** 某个任务的隔离 checkout（没有则 undefined）。 */
+	worktreeOf(taskId: string): WorktreeRecord | undefined {
+		return this.worktrees.get(taskId);
+	}
+
+	/**
+	 * boss 验收一条隔离任务：先看它到底改了什么，再由 boss 决定合不合。
+	 *
+	 * 返回的 `diff` 是「相对基线分支」的缩略文本，进回执给 boss 看；
+	 * 不自动合并——合并是 `mergeWorktree()` 的事，得有人（boss）明确要求。
+	 */
+	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {
+		const record = this.worktrees.get(taskId);
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
+		const stat = mergeStat(record.path, record.base);
+		return { ok: true, message: `worktree: ${record.path}\n分支: ${record.branch}（基线 ${record.base}）\n${stat.summary}`, diff: stat.diff };
+	}
+
+	/**
+	 * 合并一条隔离任务回基线分支，成功后清理现场。
+	 *
+	 * 失败（冲突）时**不删现场**：worktree 与分支都留着，`message` 里写明到哪里看。
+	 */
+	mergeWorktree(taskId: string): { ok: boolean; message: string } {
+		const record = this.worktrees.get(taskId);
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
+		const merged = mergeWorktree(record);
+		if (!merged.ok) {
+			const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
+			return {
+				ok: false,
+				message: `合并失败，现场保留在 ${record.root}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
+			};
+		}
+		const cleaned = removeWorktree(record);
+		this.worktrees.delete(taskId);
+		return {
+			ok: true,
+			message: cleaned.ok
+				? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
+				: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
+		};
+	}
+
+	/** 丢掉一条隔离任务（不合并）：成员跑完了但 boss 不要这份改动。 */
+	discardWorktree(taskId: string): { ok: boolean; message: string } {
+		const record = this.worktrees.get(taskId);
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		const cleaned = removeWorktree(record);
+		this.worktrees.delete(taskId);
+		return cleaned.ok
+			? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch}）` }
+			: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
+	}
+
+	private async executeTaskBody(taskId: string, target: string, text: string, reportPath: string, assigner?: string): Promise<void> {
 		const startedAt = Date.now();
+		// 回执路由在开跑时就定下来（那时派活人一定还在）：跑完才查，会被中途解雇搅乱。
+		// 逐级权责：manager 派的活回执先回 manager，boss 派的 / 派活人没了才回 boss。
+		const route = replyRoute(this.pending.get(taskId) ?? { target, text, ...(assigner ? { assigner } : {}) }, this.team);
 		let reply = "";
 		let error: string | undefined;
 		// 把共享黑板拼在派活文本前面：boss 写目标/约束/进度，成员只读。
@@ -518,6 +668,27 @@ export class StewardRuntime {
 		// 报告 M11：交接笔记以前只落盘、从不进任务（工具说明写着「下次派活前它会看到」，
 		// 实际只有黑板被拼进去）。现在笔记跟黑板一起带进这一轮的 prompt。
 		const prompt = withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text));
+		// 并行写任务：先决定要不要隔离，再把这个成员指到临时 checkout。
+		// 「并行」有三种情况，都得隔离：
+		// 1. 另有写任务在途（别的任务，不管谁在跑）；
+		// 2. 这个成员自己手上还有另一单在跑（同一人被派了两件；按人算，不然两条活会
+		//    抢同一个 cwd → 后一条的 finally 会把前一条的目录清掉）；
+		// 3. 另一个成员此刻正待在自己的 checkout 里（他在改，主目录不安全）。
+		// 不看自己这一单（刚登记的那个），否则串行派活时会误判成并行。
+		const othersWriting = [...this.writers.keys()].some((otherId) => otherId !== taskId);
+		const sameMemberBusy = [...this.writers].some(([otherId, who]) => otherId !== taskId && who === target);
+		const anotherIsolated = [...this.isolatedWriters.keys()].some((otherId) => otherId !== taskId);
+		const parallelWrite =
+			(othersWriting || sameMemberBusy || anotherIsolated) &&
+			shouldIsolateTask({ role: this.team.members[target]?.role, onlyWriteTask: true, hasWriter: true });
+		const isolation = parallelWrite ? this.isolateFor(taskId, target) : { isolation: false, reason: "" };
+		const record = isolation.record;
+		if (record) {
+			this.isolatedWriters.set(taskId, target);
+			// 必须等它真的换完目录再派活：会话的 cwd 在创建时就定死了，
+			// 只改宿主侧的 Map 会让成员继续在主目录里写（隔离形同虚设）。
+			await this.pool.setMemberDir(target, record.path);
+		}
 		// 结局三态（报告 H4）：超时 / rack 报错 / 没正文 都不能写成 done。
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		try {
@@ -534,6 +705,17 @@ export class StewardRuntime {
 			} catch (retry) {
 				outcome = { status: "failed", text: "", error: (retry as Error).message };
 			}
+		} finally {
+			// 这条活跑完就把成员放回主目录（worktree 交给验收决定死活），
+			// 否则下一条不相干的活会在一个可能已被删掉的目录里跑。
+			this.isolatedWriters.delete(taskId);
+			if (record && !this.isolatedWriters.has(taskId)) {
+				// 同一人还有别的隔离活在跑时不要把 cwd 收回来：那条会自己收（它是最后一条）。
+				const sameMemberBusy = [...this.isolatedWriters.values()].includes(target);
+				// 复位要在删目录之前：worktree 一旦被移除，会话的 cwd 还指着它就会立刻写失败。
+				if (!sameMemberBusy) await this.pool.setMemberDir(target, undefined);
+			}
+			this.writers.delete(taskId);
 		}
 		reply = outcome.text;
 		error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
@@ -567,10 +749,35 @@ export class StewardRuntime {
 
 		const summary = error ? `[task ${taskId} failed] ${error}` : reply.trim();
 		// 对话里一律用代号称呼人；name 是文件系统用的 id，不该露给用户看。
-		this.options.deliverToBoss(
-			`[reply from ${this.codenameOf(target)}] (task ${taskId}, report ${basename(reportPath)})\n${summary}`,
-			this.config.bossDelivery,
-		);
+		const who = this.codenameOf(target);
+		const header =
+			route === "boss"
+				? `[reply from ${who}] (task ${taskId}, report ${basename(reportPath)})`
+				: `[reply from ${who}] (task ${taskId}, 回执给你 ${this.codenameOf(route)}：汇总后上报 boss)`;
+		// 隔离的任务：告诉收件人改动在哪里、还等着验收（不自动合并 —— 合并是 boss 的决定）。
+		const isolationNote = record
+			? `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，基线 ${record.base}），等 boss 验收后合并：/steward worktree merge ${taskId}`
+			: isolation.reason
+				? `\n\n[worktree] ${isolation.reason}`
+				: "";
+		this.deliverReceipt(route, `${header}\n${summary}${isolationNote}`);
+	}
+
+	/**
+	 * 回执的唯一出口（逐级路由）。
+	 *
+	 * - `boss`：走 `deliverToBoss`，照旧变成 boss 对话里的一条 `[reply from X]`；
+	 * - 成员（派活的主管）：以 `pool.insert` 推进它的会话（followUp），空闲时会**立刻醒来**
+	 *   把回执读进去、汇总后再 report 上来 —— 这就是「谁派的活回执先回给谁」。
+	 *   用 `say` 只写不醒，空闲主管会一直不汇总，回执就掉在半路（审计指出）。
+	 * - 收件人中途被开除：退回 boss，别让回执掉进空洞。
+	 */
+	deliverReceipt(route: "boss" | string, text: string): void {
+		if (route === "boss" || !this.team.members[route]) {
+			this.options.deliverToBoss(text, this.config.bossDelivery);
+			return;
+		}
+		void this.pool.insert(route, text).catch(() => {});
 	}
 
 	/** 关闸后拒绝新派活（报告 M2）。 */
@@ -602,7 +809,7 @@ export class StewardRuntime {
 	 * 投递一条 report。
 	 *
 	 * 投给 boss 时走 `deliverToBoss`（和任务报告同一条通道：以 `[reply from X]` 落进 boss 对话）；
-	 * 投给 manager 时以 followUp 塞进主管会话（不触发新一轮，等它下次醒来就能看到）。
+	 * 投给 manager 时以 followUp 塞进主管会话并让它醒来汇总（`pool.insert`），不再只写不醒。
 	 */
 	private deliverReport(event: ReportEvent): void {
 		const header = event.escalate
@@ -614,7 +821,7 @@ export class StewardRuntime {
 		}
 		// 收件人不在就算了：主管被开除后旧成员的报告无处可去。
 		if (!this.team.members[event.to]) return;
-		void this.pool.say(event.to, `${header}\n${event.text}`).catch(() => {});
+		void this.pool.insert(event.to, `${header}\n${event.text}`).catch(() => {});
 	}
 
 	/**
@@ -700,15 +907,17 @@ export class StewardRuntime {
 			await this.conclude(event, verdict.reason ?? "talk refused");
 			return;
 		}
-		const result = await this.talk(target.name, event.task);
+		// 派活人记成 manager 的 name（不是代号）：回执路由按花名册查人。
+		// 这样这条活完工时回执先回到主管会话，由它汇总后再 report 给 boss（逐级）。
+		const result = await this.talk(target.name, event.task, false, manager.name);
 		await this.conclude(event, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
 	}
 
-	/** 给 manager 的会话塞一条系统口吻的回执（不触发新一轮）。 */
+	/** 给 manager 的会话塞一条系统口吻的结论（followUp：空闲时当场醒来，别只写不醒）。 */
 	private async replyToManager(codename: string, text: string): Promise<void> {
 		const member = Object.values(this.team.members).find((m) => m.codename === codename || m.name === codename);
 		if (!member) return;
-		await this.pool.say(member.name, text).catch(() => {});
+		await this.pool.insert(member.name, text).catch(() => {});
 	}
 
 	/** 累计成员用量：rack 每轮结束报一次会话总量，这里写入花名册并落盘。 */
