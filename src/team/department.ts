@@ -129,7 +129,7 @@ export function appointManager(
 	paths: StewardPaths,
 	department: string,
 	manager: string,
-): Department {
+): { dept: Department; previous?: string } {
 	const dept = departmentBy(team, department);
 	if (!dept) throw new TeamError(`没有部门「${department || "(空)"}」`, paths.team);
 	const member = locateMember(team, manager);
@@ -138,7 +138,9 @@ export function appointManager(
 	if (previous && previous.name !== member.name && previous.role === "manager") previous.role = "worker";
 	moveInto(team, dept, member, "manager");
 	dept.manager = member.name;
-	return dept;
+	// 把被降回 worker 的旧部长也报上去：调用方要重绑它的会话身份，
+	// 否则它还挂着 manager 的工具集与旧的上报线（审计实测过这个洞）。
+	return { dept, ...(previous && previous.name !== member.name ? { previous: previous.name } : {}) };
 }
 
 /**
@@ -196,6 +198,15 @@ export function alignDepartments(team: Team): void {
 			.map((m) => m.name)
 			.sort();
 		if (dept.manager && !dept.members.includes(dept.manager)) dept.manager = "";
+		// 部长索引也从成员表推：部门里恰好有一个 manager 就是部长。
+		// 否则「同批带着 role: manager 进新部门」只靠调用方（`applyHire()`、`createDepartment()`）
+		// 记得写 dept.manager —— 直接走 `hireMembers()` 的路径就会留下「有部长、索引却空」的部门，
+		// 于是 `upOf()` 把工人的回执弹给 boss，而 `vacancies()` 又说部长不缺。
+		if (!dept.manager) {
+			const leads = dept.members.map((n) => team.members[n]).filter((m) => m?.role === "manager");
+			const lead = leads.length === 1 ? leads[0] : undefined;
+			if (lead) dept.manager = lead.name;
+		}
 	}
 }
 

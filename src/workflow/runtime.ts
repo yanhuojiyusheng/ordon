@@ -426,12 +426,13 @@ export class StewardRuntime {
 	async appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }> {
 		this.reload();
 		try {
-			const dept = appointManager(this.team, this.paths, department, manager);
+			const { dept, previous } = appointManager(this.team, this.paths, department, manager);
 			this.save();
 			// 补任同样要重绑：新部长拿到 manager 的工具集与首行归属；
 			// 被降回 worker 的旧部长也要重绑，否则它还留着派活权限。
+			// 注意这里传的是**成员名**：`rebind()` 只认花名册上的人，传部门名会静默什么都不做。
 			this.rebind(dept.manager);
-			this.rebind(department);
+			if (previous) this.rebind(previous);
 			this.options.onChange?.();
 			// 交接：把部长空缺期间攒下的汇报与回执按到达顺序交给新部长。
 			const items = drainHandover(this.paths, dept.name);
@@ -875,12 +876,25 @@ export class StewardRuntime {
 			return { ok: false, message: `召回会超过在岗硬上限 ${this.config.maxTeamSize}（现在 ${active}，要召回 ${wanted.length}）` };
 		}
 		const restored: Member[] = [];
-		for (const entry of wanted) {
+		// 整部门召回：先把部门壳子立起来，再按「部长先、工人后」放人。
+		// 为什么不能靠逐个 `restoreMember()` 现建：只有 manager 才会重建部门，
+		// 于是工人先恢复时他的部门「还不存在」→ 被改成直属 boss，结果取决于名字排序。
+		// 审计正是用 worker `a1` + manager `z1` 复现了这个「看运气」的归属。
+		if (options.department) {
+			const names = [...new Set(wanted.map((entry) => entry.member.department ?? "").filter(Boolean))];
+			for (const name of names) {
+				reviveDepartment(this.team, name);
+				if (!this.team.departments.some((dept) => dept.name === name)) {
+					// 空部长的部门是显式状态（`vacancies()` 会列出来，召回消息里提示补任）。
+					this.team.departments.push({ name, manager: "", members: [] });
+				}
+			}
+		}
+		const ordered = [...wanted].sort((a, b) => Number(b.member.role === "manager") - Number(a.member.role === "manager"));
+		for (const entry of ordered) {
 			try {
-				// 只有「整部门召回」才把部门一起恢复：那时部长大概率也在，部门有主。
 				// 单独召回一个人时**不**复活原部门 —— 原部门已解散就让他直属 boss，
 				// 否则会出现「一个没有部长的空部门 + 一个对着它汇报的人」。
-				if (options.department && entry.member.department) reviveDepartment(this.team, entry.member.department);
 				restored.push(restoreMember(this.team, entry));
 			} catch (error) {
 				return { ok: false, message: (error as Error).message };
@@ -907,6 +921,18 @@ export class StewardRuntime {
 			direct.length > 0
 				? `已召回 ${who}（原代号、原会话；原部门未恢复，现在直属 boss）`
 				: `已召回 ${who}（恢复原部门、原代号、原会话）`;
+		// 复任：部长的会话是「因为离任而被塞进暂离表」的，回来就是原岗位。
+		// 只恢复身份不交付积压，等于「人回来了、活没交」，而交接本只有在补任时才被取走。
+		for (const member of restored) {
+			if (member.role !== "manager" || !member.department) continue;
+			const dept = this.team.departments.find((d) => d.name === member.department);
+			if (!dept || dept.manager !== member.name) continue;
+			const items = drainHandover(this.paths, dept.name);
+			for (const item of items) {
+				void this.pool.insert(member.name, renderHandover(item, member.name)).catch(() => {});
+			}
+			if (items.length > 0) hints.push(`已把空缺期间的 ${describeHandover(items)} 交给 ${member.codename}。`);
+		}
 		return { ok: true, message: [head, ...hints].join("\n") };
 	}
 

@@ -75,6 +75,7 @@ const {
 // M12：子命令解析直接测生产入口（runStewardCommand 就是 registerCommand 里调的那个）
 const { runStewardCommand } = await load("index.js");
 const { upOf: upOfLike } = runtimeModule;
+const { departmentBy: departmentByLike } = await load("team/department.js");
 const { buildBossPrompt, BOSS_RULES, DEFAULT_BOSS_PERSONA } = await load("prompts/boss.js");
 const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.js");
 
@@ -1397,7 +1398,10 @@ await check("部门：建部/补任经 runtime 落盘后角色不丢，身份也
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	// w1 先以 worker 身份入册：实测这一步是「旧 role 把新 role 覆盖回去」的触发条件。
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }], hireMembers);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿岩", role: "worker", department: "" },
+		{ name: "w2", codename: "阿副", role: "worker", department: "" },
+	], hireMembers);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
 	const rebound = [];
@@ -1414,10 +1418,35 @@ await check("部门：建部/补任经 runtime 落盘后角色不丢，身份也
 	assert(rebound.includes("w1"), `建部要重绑会话身份（否则部长没有派活工具）：${rebound}`);
 	// 上级要指向部长本人派出去的人，而不是「部长的上级是自己」。
 	assert(upOfLike(afterCreate, afterCreate.members.w1) === "boss", "部长自己是直属 boss");
-	const promoted = await runtime.appointManager("docs", "w1");
-	assert(promoted.ok, promoted.message);
-	assert(loadTeam(paths).members.w1.role === "manager", "补任后仍应是 manager");
+	// 补任换人：旧部长必须降回 worker 并同样重绑，否则它还抬着 manager 的工具集。
+	rebound.length = 0;
+	const swapped = await runtime.appointManager("docs", "w2");
+	assert(swapped.ok, swapped.message);
+	const afterSwap = loadTeam(paths);
+	assert(afterSwap.departments.find((d) => d.name === "docs").manager === "w2", "新部长应是 w2");
+	assert(afterSwap.members.w1.role === "worker", `旧部长应降回 worker，实际 ${afterSwap.members.w1.role}`);
+	assert(afterSwap.members.w2.role === "manager", `新部长应是 manager，实际 ${afterSwap.members.w2.role}`);
+	assert(rebound.includes("w1") && rebound.includes("w2"), `新旧部长都要重绑：${rebound}`);
 	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：部长索引从成员表推回来（同批带 manager 进门也不会漏）", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-deptalign-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	// 走纯 `hireMembers()`（不经过 applyHire）：以前只有调用方记得写 dept.manager，
+	// 这条路会留下「部门里有 manager、索引却空」的部门 → 回执被弹给 boss。
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+	], hireMembers);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const saved = loadTeam(paths);
+	assert(departmentByLike(saved, "docs")?.manager === "m1", `部长索引应补上，实际「${departmentByLike(saved, "docs")?.manager}」`);
+	assert(upOfLike(saved, saved.members.w1) === "m1", "工人的上报对象应是部长");
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -2337,6 +2366,45 @@ await check("暂离：部门解散后单独召回普通成员，成员直属 bos
 	// 结论要经得起重启：合并写不能把解散的部门或旧归属带回来。
 	const again = loadTeam(paths);
 	assert(again.members.w1.department === "" && !again.departments.some((d) => d.name === "docs"), "重启后仍是直属 boss");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("暂离：部长召回后自动收下空缺期间的交接，不用再点补任", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus3c-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.abort = async () => {};
+	const inserted = [];
+	runtime.pool.insert = async (name, text) => {
+		inserted.push({ name, text });
+		return "";
+	};
+	// 部长离任 → 工人发出的回执落进交接本（以前掉了就永久丢了）。
+	await runtime.fire(["m1"]);
+	runtime.deliverReceipt("m1", "[reply from 阿一] 改完了");
+	const handoverFile = join(paths.root, "handover.json");
+	assert(readFileSync(handoverFile, "utf8").includes("改完了"), "暂离期间回执应进交接本");
+	// 召回原部长：恢复岗位，同时把积压交给他 —— 不必再等 boss 补任一次。
+	const recalled = await runtime.recall("m1");
+	assert(recalled.ok, recalled.message);
+	assert(/待交接消息|已把空缺期间/.test(recalled.message), `消息里要说已交接：${recalled.message}`);
+	assert(inserted.some((m) => m.name === "m1" && /改完了/.test(m.text)), `交接要投给部长：${JSON.stringify(inserted)}`);
+	assert(!readFileSync(handoverFile, "utf8").includes("改完了"), "交完即清，不能重复投递");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
