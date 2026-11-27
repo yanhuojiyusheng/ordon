@@ -372,6 +372,9 @@ check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	const design = read("docs/DESIGN.md");
 	assert(design.includes("部长先") || design.includes("部长先、"), "DESIGN 要写整部门召回按部长优先恢复");
 	assert(design.includes("召回即复任"), "DESIGN 要写召回部长时当场交接积压");
+	// AGENTS.md 的条目也要跟上：交接不只在补任时取走，召回原部长同样算「到任」。
+	assert(/补任或\*\*召回原部长\*\*/.test(read("src/workflow/AGENTS.md")), "workflow AGENTS.md 要写召回部长也会交接");
+	assert(/dept\.manager/.test(read("src/team/AGENTS.md")), "team AGENTS.md 要写部长索引从成员表推回来");
 	assert(!/drainHandover\(\)/.test(runtime) ? /drainHandover\(this\.paths/.test(runtime) : false, "交接本要在召回路径上被取走");
 });
 
