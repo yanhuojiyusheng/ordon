@@ -29,18 +29,19 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
                                  # 代号重名时报错并让你改用 name（不会替你挑人）
 /steward switch boss            # 切回老板
 /steward plan                   # 看当前草案 / 已确认计划的完整正文（计划太长时看这个）
+/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId>
 /steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```
 
 进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
 
-## 先出计划，再动手
+## 先调研、再计划、确认后动手
 
-接到任务后 boss 走的是 `/goal` 那条路，而不是直接招人：
+接到任务后 boss 走的是 `/goal` 那条路，而不是直接开工：
 
 ```
 /steward 修复 README 里的错字
-  ↓ 草案期：hire / talk 被硬拦，boss 只能想
+  ↓ 草案期：write / edit、hire / talk 被硬拦；bash 一律套只读沙箱跑（能调研、写不动文件）（先调研）
 propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"}],
                steps:[{title:"改错字",owner:"w1",done:"recieve → receive"}],
                acceptance:"diff 只有一行" })
@@ -50,13 +51,21 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 ┃ 计划（1 步）：1. 改错字  @w1               ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
   ❯ 确认开工   继续聊（Esc）   取消
-  ↓ 确认后写 .pi/steward/plan.md，解锁 hire / talk
+  ↓ 确认后写 .pi/steward/plan.md，解锁改文件 / hire / talk
 ```
 
 - **计划只给 boss 看**：`planContext()` 进的是 boss 每轮的注入块；成员收到的仍然只是 `talk` 派给它的那段话。
-- **硬拦而不是软提示**：草案期里 `hire` / `talk` 直接返回「先调 propose_plan」，模型没法先斩后奏。
+- **硬拦而不是软提示**：草案期里 `hire` / `talk` 直接返回「先调 propose_plan」，`write` / `edit` 以及**会写文件的** `bash` / `powershell` 命令被 `tool_call` 钩子 `block`（`runtime.blockedFromEditing()`）——
+  只拦招人和派活是漏的：只想清楚了要做什么的 boss 会顺手改文件。
+- **bash 交给内核，不靠字符串黑名单**：调研全靠 `bash`（`git log`、`git diff`、`rg`、`ls`、`pnpm typecheck`），一刀切会把调研也堵死。`runtime.shellGate()` 只有一种判法：
+  沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换 tmpfs，命令照常出结果但写不动任何东西。
+  白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
+  沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只放行明显只读命令（`isReadOnlyCommand()`），其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
+- **允许纯自干**：计划可以 `members: []`，步骤 `owner: "boss"`。低风险、易验证的小任务不必硬凑一个团队。
+- **确认后不再亮红灯**：计划确认之后 boss 自己动手是计划内的干法，面板不亮 `! boss 亲自动手`、报告不计数（`runtime.shouldWarnSelfEdit()`）。
+  无计划约束的零散动作仍然会亮。
 - **Esc = 继续聊**（不是取消）：草案留在会话 entry 与 `.pi/steward/plan.draft.md` 里，改完再交一次即可。
-- **取消是终态**：点「取消」后 hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
+- **取消是终态**：点「取消」后改文件 / hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
   要重新开工得再交一份新草案；草案正文留在 `plan.draft.md` 里，方便说「刚才那版改成 X」。
 - **计划太长看不全**：审批框装不下时会多一行提示；`/steward plan` 打印完整草案与已确认计划
   （走 notify，可滚动，不受终端高度截断）。
@@ -75,13 +84,40 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 
 ## 回执怎么回来
 
-成员干完活会以 `[reply from 小满] (task …, report …)` 回到 boss 会话。默认 `steer`：**立刻插进当前回合**，
+成员干完活会以 `[reply from 小满] (task …, report …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
+manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 只留给
+`reviewer` / `planner`（`report({ to: "boss" })`）；派活人中途被开除时回执退回 boss，不悬空。默认 `steer`：**立刻插进当前回合**，
 boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提示。想让它更安静就切 `queue`：
 
 ```bash
 /steward delivery queue   # 等 boss 这一轮结束再给（写进 .pi/steward/config.json，重启仍生效）
 /steward delivery         # 不带参数：只打印当前值
 ```
+
+## 并行写：每个任务一份 checkout
+
+两个写任务同时跑在同一个目录里，会互相踩对方的半成品 diff。所以**并行**写任务会各占一份临时 git worktree：
+
+```
+/steward 把 README 和 docs 一起改   →  boss 派出两个 worker（A 先到，B 后来）
+  ↓ B 出发时 A 还在写 → B 自动进隔离目录（A 已经开工，仍留在主目录）
+worker A：主目录
+worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支切出）
+  ↓ B 完工，回执里带一行 [worktree] 改动在 xxx，等 boss 验收
+/steward worktree show <taskId>     # 验收：看相对基线的 diff 摘要
+/steward worktree merge <taskId>    # 合回当前分支，成功后删 worktree 与临时分支
+/steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
+```
+
+- **先到的那单留在主目录**：隔离是「后来者让路」——第二个写任务出发时才建 checkout，
+  已经在跑的那个不会因为「有人后来」被搬走（搬走会让它正在改的文件凭空消失）。
+
+- **只在并行时才隔离**：只有一个写任务、或者非 git 仓库 / detached HEAD，一律在主目录跑 ——
+  多一份 checkout 会让成员看不见 boss 刚提交的东西，没必要。
+- **不静默覆盖**：手工建 worktree 时主目录有未提交改动就直接拒绝（不会替你 stash 或覆盖）；并行派活时允许主目录已有改动（第一个写者改的），worktree 从 HEAD 切出，那些改动不会被带走。
+- **冲突保留现场**：`merge` 冲突时不 abort，worktree、临时分支与主目录里的冲突标记都留着，
+  `merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。
+- **审查不隔离**：reviewer 只读、manager 没有 `write/edit`，给它们开 checkout 只是多一堆要清的目录。
 
 ## 界面
 
@@ -163,28 +199,29 @@ fire({ names: ["w1", "w2"] })
 | --- | --- |
 | `hire({ members: [...] })` | 批量招人；整批只弹一次审批 |
 | `fire({ names: [...] })` | 批量开除；会话文件**保留作审计**，同名再招是**新人**（代次 +1、新会话文件），不会继承旧上下文 |
-| `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到对话 |
+| `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
 
-成员侧另有 `report({ text, to? })`：默认交给直属上级，`to: "boss"` 越级。
+成员侧另有 `report({ text, to? })`：默认交给直属上级；`to: "boss"` 只有 `reviewer` / `planner` 能真越级，其他角色照样逐级走。
 
 ## 状态注入（仿 pi-goal-x）
 
 每轮请求前，`context_with_system` 往对话尾部插一条 `display:false` 的 custom 消息，模型每次都能看到、界面上不刷屏、也不落盘：
 
 ```
-[STEWARD ACTIVE task=修复 README 里的错字 team=2]
+[STEWARD ACTIVE task=修复 README 里的错字 team=2 running=1 planned=yes]
 <objective>修复 README 里的错字</objective>
-<team members=2 running=1>
-- 阿岩(w1) · worker/docs · running 正在 edit README.md
+[TEAM]
+- 阿岩(w1) · worker/docs · running · 正在 edit · t-2026…(改 README 的错字)
 - 小满(w2) · reviewer/docs · idle
-</team>
+[BOARD]
 <board># 目标 …</board>
-<next>按计划推进：派活、验收、写 note 收尾。</next>
+[NOW]
+按计划推进：派活、验收、写 note 收尾。
 ```
 
-团队为空或还没派过活时，`<next>` 会明确要求「先出编制计划再招人，不要自己动手改文件」——这是 v0.3 针对「boss 绕过组队直接改文件」的修法。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。
+团队为空或还没派过活时，`[NOW]` 会要求「先按草案期流程交计划」，**不再催招人**——计划可以就是 boss 自己干（低风险小任务）；只有计划里写了人，轮到招人的那一步才提。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。
 
 ## 架构
 
@@ -234,7 +271,6 @@ pnpm dev            # pi -e .
 
 ## Roadmap
 
-- [ ] worktree 隔离（并行改同一仓库）
 - [ ] `/steward log` / `pause` / `tell`
 - [ ] reviewer 必审模式（现在是选审）
 - [ ] 跨部门路由（现在越界派活会报错）
