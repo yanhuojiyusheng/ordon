@@ -1,0 +1,9 @@
+# src/extension
+
+负责将 Steward 接入 Pi。这里放用户命令、boss 工具、Pi 会话钩子、计划确认门禁，以及向 boss 会话提供任务上下文的代码；boss 提示词与人设拼装由 `src/prompts/` 提供。
+
+## 文件与约定
+
+- [steward.ts](steward.ts) 注册 `/steward`、boss 工具和 Pi 会话钩子，将操作交给 `StewardRuntime`。
+- [retention.ts](retention.ts) 管理 boss 会话中动态上下文的保留和去重。会话压缩或切换分支时清空跟踪状态。
+- 修改入口时核对两条调用路径。boss 工具 `hire`、`talk` 检查计划阶段，用户命令可直接操作。雇佣额度审批由运行时处理。
