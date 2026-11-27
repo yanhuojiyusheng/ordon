@@ -26,7 +26,22 @@
 
 ## 层级
 
-三层：`boss → manager → worker/reviewer/planner`。扁平模式保留（部门只是标签，不招 manager 时成员直接对 boss）。manager 能派活但只能派给本部门成员；越界派活报错并在面板提示。
+三层：`boss → 部长 → worker/reviewer/planner`。**部门必须有部长**，部长由 boss 建部时指定（`/steward dept new <部门> <部长>`），
+只能管本部门成员；越界派活报错并在面板提示。部门及成员归属跨任务保存（`team.json` 的 `departments`），
+**不在任何部门 = 直属 boss**（`department: ""`）：它们直报 boss，也没有管理权。
+
+- **只有 boss 能建部、换部长**：部长凭空造部门就是扩权。建部必须带一名**已在岗**的成员当部长
+  （`createDepartment()` 会拒「没有成员」）。
+- **部长离任**：部门留着但进入「部长空缺」（`vacancies()` / `/steward dept` 会标出来），
+  boss 用 `/steward dept lead <部门> <成员>` 补任，或后续 `suspend` 解散。空缺期间成员的上报回落到 boss，
+  面向该部门的汇报与回执先按部门落盘，补任后按序交接（见 `src/workflow/handover.ts`）。
+- **交接为什么落盘而不是退回 boss**：一份「改完了，diff 在这儿」的回执退给 boss 也算不丢，但新部长上任时
+  手上什么都没有，只能重问一遍。`fire()` 在删人之前先记下「这个部门的部长离任了」（判据是成员自己的
+  `department` + 该部门 `manager` 是否等于他，只看后者会被合并写后的空索引骗过），之后 `deliverReceipt()` /
+  `deliverReport()` 找不到收件人就 `push()` 进 `handover.json`；`appointManager()` 补任时 `drain()` 按
+  `at` 顺序取走、逐条 `pool.insert` 交给新部长，交完即清（重启后照样有效）。
+- **老数据迁移**：`general` 曾是兜底部门，既表示「默认分组」又表示「没有部门」。加载时
+  `migrateDirect()` 把它迁成直属 boss，之后层级不再含糊。
 
 ## 并行写与隔离
 
@@ -88,11 +103,21 @@
 
 ## 批量招人/开除
 
-- `hire({ members: [{name, codename, role?, department?}, …] })`
+- `hire({ members: [{name, codename, role?, department?}, …] })` —— `department` 留空 = 直属 boss；
+  进一个还不存在的部门时要么只招一个人（先落位，部长等补任），要么同批带 `role: "manager"` 的部长
+  （`checkDepartments()` 把关）
 - `fire({ names: [...] })`
-- 审批：**按批次总量算一次阈值**（如 3→6，+100%），弹一个框列出整批人，一次决定。
-- **初始团队（空团队第一批）一定弹框**：团队组建是用户拍板的事。早期版本把空团队当"开张免审"，
+- `/steward dept`、`/steward dept new <部门> <部长>`、`/steward dept lead <部门> <成员>`
+- 审批：**按批次总量算一次阈值**（如 3→6，+100%），整批人一起批，一次决定。
+- **初始团队（空团队第一批）一定审批**：团队组建是用户拍板的事。早期版本把空团队当"开张免审"，
   结果模型一个框都没弹就上线三个成员（用户实测反馈）。判定见 `src/team/hire.ts` 的 `current === 0` 分支。
+- **审批是落盘的申请，不是弹框**：需要审批时 `hire()` 把申请写到 `.pi/steward/approval.json`
+  （`src/team/approval.ts` 的 `HireRequest`：`pending` / `approved` / `rejected`）并立刻返回，
+  用户用 `/steward approve` / `/steward reject` 处理。为什么不用 `ctx.ui.confirm`：那个框有 300s
+  超时（人不在电脑前就变成默认拒绝）、只活在当前进程（Pi 一重启申请就没了）、也表达不了整批名单。
+  现在**等多久都行**，切会话/重启都还在；只有 `approveHire()` 落地时才按当时的花名册复核额度与重名。
+- 首批未入册时门禁分两半：`hireBlock()` 放行 `hire`（它正是"去申请组队"的动作），
+  `blockedByDraft()` / `blockedFromEditing()` 继续拦 `talk`、写文件、`finish`。
 - 硬上限仍然按人算，超了整批拒绝并说明。
 
 ## 界面

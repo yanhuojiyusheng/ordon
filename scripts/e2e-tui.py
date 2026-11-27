@@ -51,11 +51,33 @@ def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["tmux", *args], check=check, capture_output=True, text=True)
 
 
-def capture(screen: str) -> None:
-    """把当前屏幕整屏快照写进 screen（不追加，覆盖式取最后一次）。"""
-    out = tm("capture-pane", "-p", "-t", TMUX_SESSION)
+def capture(screen: str, check: bool = True) -> None:
+    """把当前屏幕整屏快照写进 screen（不追加，覆盖式取最后一次）。
+
+    `check=False` 给「等成员吐字」这种长采样用：pi 可能已经自己退出
+    （进程崩溃或会话结束），那一刻 capture-pane 会返回非 0，
+    以前这会把整个 e2e 抛成 Traceback，真正该报的 FAIL 反而看不到。
+    """
+    out = tm("capture-pane", "-p", "-t", TMUX_SESSION, check=check)
+    if out.returncode != 0:
+        return
     with open(screen, "w", encoding="utf-8") as fh:
         fh.write(out.stdout)
+
+
+def wait_for_approval_file(cwd: str, budget: float = 20.0) -> bool:
+    """等 `.pi/steward/approval.json` 落盘（hire 写盘后才回话，先批就批了个空）。"""
+    path = os.path.join(cwd, ".pi/steward/approval.json")
+    deadline = time.time() + budget
+    while time.time() < deadline:
+        if os.path.exists(path):
+            try:
+                if json.load(open(path, encoding="utf-8")).get("status") == "pending":
+                    return True
+            except (json.JSONDecodeError, OSError):
+                pass
+        time.sleep(0.5)
+    return False
 
 
 def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
@@ -73,7 +95,9 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         "45",
         "-c",
         cwd,
-        f"pi -ne -e {REPO}",
+        # 把 pi 的 stderr 留档：pi 若在切换视图时崩掉，tmux 会话会直接消失，
+        # 那时唯一的证据就是这里（不落档的话只剩一句 capture-pane 失败）。
+        f"pi -ne -e {REPO} 2>{os.path.join(cwd, 'pi.stderr.log')}",
     )
     try:
         time.sleep(9)  # 等 pi 起来并完成首屏渲染
@@ -100,16 +124,22 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
                 tm("send-keys", "-t", TMUX_SESSION, "Enter")
                 break
 
-        # 初始团队组建必须弹框让用户点头（不是模型自己说了算）。
-        # 选择器默认停在 Yes，Enter 即同意。
-        deadline = time.time() + 90
+        # 首批组队必须等用户点头（不是模型自己说了算）。
+        # v0.5.5 起审批不是弹框而是落盘的申请：boss 调 hire 之后会提示
+        # 「等用户批准」，用户用 `/steward approve` 处理（没有时限，重启也在）。
+        deadline = time.time() + 120
         while time.time() < deadline:
             time.sleep(1)
             capture(screen)
             text = open(screen, encoding="utf-8").read()
-            if "组建团队" in text or "招 " in text and "人？" in text:
+            if "/steward approve" in text or "雇佣申请" in text:
                 snapshots["approval"] = text
-                tm("send-keys", "-t", TMUX_SESSION, "C-m")
+                # 等申请书真的落盘再批（hire 会先写 approval.json 再回话）。
+                wait_for_approval_file(cwd)
+                tm("send-keys", "-t", TMUX_SESSION, "/steward approve", "C-m")
+                time.sleep(2)
+                capture(screen)
+                snapshots["approved"] = open(screen, encoding="utf-8").read()
                 break
         deadline = time.time() + 90
         while time.time() < deadline:
@@ -534,8 +564,14 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     )
 
     approval = snapshots.get("approval", "")
-    asked = "组建团队" in approval or bool(re.search(r"招 \d+ 人？", approval))
-    add("初始团队组建弹框等用户同意", asked, "抓到审批框" if asked else "没弹框就自己招人了")
+    asked = "/steward approve" in approval or "雇佣申请" in approval
+    add("首批组队等用户批准（申请落盘，不是自己招人）", asked, "抓到待批准申请" if asked else "没等审批就自己招人了")
+    approved = snapshots.get("approved", "")
+    add(
+        "`/steward approve` 能把成员入册",
+        "hired" in approved or "批准" in approved or "入册" in approved,
+        approved.strip().splitlines()[-1][:100] if approved.strip() else "批准之后没有回话",
+    )
 
     entered = snapshots.get("entered", "")
     header = next((ln.strip() for ln in entered.splitlines() if "┏ steward ·" in ln), "")

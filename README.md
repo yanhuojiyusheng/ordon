@@ -47,13 +47,14 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
                acceptance:"diff 只有一行" })
   ↓ 弹框
 ┏ 编制计划 · 待确认 ━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ 成员（1）：阿岩(w1) · worker/general       ┃
+┃ 成员（1）：阿岩(w1) · worker/boss 直属     ┃
 ┃ 计划（1 步）：1. 改错字  @w1               ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
   ❯ 确认开工   继续聊（Esc）   取消
   ↓ 确认后写 .pi/steward/plan.md
-  ↓ hire 提交首批成员，用户另行审批
-  ↓ 成员入册后按计划执行
+  ↓ hire 提交首批雇佣申请（落盘 approval.json，无时限）
+  ↓ 用户 /steward approve 批准 → 成员入册
+  ↓ 入册后按计划执行（boss 也可以亲自干）
 ```
 
 - **计划只给 boss 看**：`planContext()` 进的是 boss 每轮的注入块；成员收到的仍然只是 `talk` 派给它的那段话。
@@ -63,7 +64,7 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
   沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换 tmpfs，命令照常出结果但写不动任何东西。
   白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
   沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只放行明显只读命令（`isReadOnlyCommand()`），其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
-- **必须组建团队**。花名册为空时，计划列出首批拟聘成员和分工。计划确认后用 `hire` 申请首次雇佣，成员入册后再实施。已有团队跨任务复用，新增成员按阈值审批。
+- **必须组建团队**。花名册为空时，计划列出首批拟聘成员和分工。计划确认后用 `hire` 申请首次雇佣，成员入册后再实施；**审批没有时限**，切会话、重启 Pi 都不影响，用户回来批了才算数。已有团队跨任务复用，新增成员按阈值审批。
 - **boss 可以亲自执行**。计划步骤可指定 `owner: "boss"`，boss 可以亲自调研、修改、审查和验证。已有团队且本次任务由 boss 负责时，计划可以填写 `members: []`。确认后执行计划内步骤不会触发 `runtime.shouldWarnSelfEdit()` 对应的提示和计数。
 - **Esc = 继续聊**（不是取消）：草案留在会话 entry 与 `.pi/steward/plan.draft.md` 里，改完再交一次即可。
 - **取消是终态**：点「取消」后改文件 / hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
@@ -189,15 +190,34 @@ hire({ members: [
 fire({ names: ["w1", "w2"] })
 ```
 
-- 审批按**批次总量**算一次：3→6 人只弹 1 个框，框里列出整批人，一次决定。
-- `hire` 整批落在同一个部门（`department` 取第一条；不同部门就分两次 `hire`）。
+- 审批按**批次总量**算一次：3→6 人只批 1 次，申请里列出整批人，一次决定。
+- `department` **留空 = 直属 boss**（不进任何部门）。进一个还不存在的部门时，这一批里要么
+  只有一个人（它先落位，部长等 boss 补任），要么带一名 `role: "manager"` 的部长。
 - 任何一个名字重复、代号是岗位名、或超硬上限（默认 30）都会**整批拒绝**，不做半批。
+
+### 部门
+
+部门跨任务常驻，只有 boss 能建，且**建部必须带部长**（部长必须是已在岗的成员）：
+
+```
+/steward dept                          # 列部门 + 直属 boss 的成员
+/steward dept new docs 阿管             # 建部「docs」，阿管任部长（同时升为 manager）
+/steward dept lead docs 阿贰            # 部长离任后补任
+```
+
+- 部门的成员由部长管理（派活、开除、写笔记都限本部门）；**不在任何部门 = 直属 boss**，
+  部长管不到它们，它们也没有管理权。
+- 部长离任后部门留着但「部长空缺」（`/steward dept` 会标出来）：空缺期间发给他的主动汇报和
+  他派出去的活的回执都按部门存进 `.pi/steward/handover.json`（回执上会写「存到哪个部门、哪条 id」），
+  补任后按到达顺序交给新部长；重启后照样有效，交完即清。
+- 员工提示词首行写明归属（`你是「docs」部门的成员。` / `你是 boss 直属的成员。`）。
+- 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
 ## boss 用的工具
 
 | 工具 | 作用 |
 | --- | --- |
-| `hire({ members: [...] })` | 批量招人；整批只弹一次审批 |
+| `hire({ members: [...] })` | 批量招人；整批只审批一次。需要审批时先落一份待处理申请（`/steward approve` / `reject`），入册后才放行实施 |
 | `fire({ names: [...] })` | 批量开除；会话文件**保留作审计**，同名再招是**新人**（代次 +1、新会话文件），不会继承旧上下文 |
 | `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
@@ -225,16 +245,16 @@ fire({ names: ["w1", "w2"] })
 按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。
 ```
 
-有任务且花名册为空时，`[NOW]` 会提示 boss 在编制计划中列出首批拟聘成员。计划确认后仍为空时，会提示按计划申请首次雇佣。已有团队时，boss 按已确认的计划亲自执行或派活。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。
+有任务且花名册为空时，`[NOW]` 会提示 boss 在编制计划中列出首批拟聘成员。计划确认后仍为空时，会提示按计划申请首次雇佣；申请提交后提示「正在等用户批准，现在只做调研」。已有团队时，boss 按已确认的计划亲自执行或派活。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。
 
 ## 架构
 
 - **前台即 boss**：不为 boss 另开 session。`before_agent_start` 在模式内把 `agents/boss.md` 追加进系统提示，退出即恢复。
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
 - **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
-- **招人审批**：增幅 >30% 或总数 >8 弹 `ctx.ui.confirm`（300s 超时）；超时只在「≤30% 且总数 ≤8」的小额度时自批。
+- **招人审批**：增幅 >30% 或总数 >8 需要用户批准。需要审批时 `hire` 不弹框，而是把申请写到 `.pi/steward/approval.json` 并立刻返回；用户 `/steward approve` 通过、`/steward reject` 拒绝。**没有超时**——人不在电脑前、切了会话、重启了 Pi，申请都还在，回来批了才算数。「≤30% 且总数 ≤8」的小额度仍直接入册（没有任何要人等的东西）。
 - **插入而不是排队**：派活走 `streamingBehavior:"followUp"`。成员正在跑上一轮时，新活插进它当前回合的队列，当前回合一结束就接着做，不会干等到前一条任务整条跑完；成员空闲时立刻开跑。每条活的答复按「它投递之后那段消息」切出来（`scripts/insert-probe.mjs` 实测：连发两条，各拿各的答复，不会共用最后一段文本）。
-- **初始团队必须审批**：空团队的第一批招人同样弹框（`组建团队：招 N 人？`），不算小额度、超时不自批 —— 队伍从 0 到 N 是最该让人点头的一次。
+- **初始团队必须审批**：队伍从 0 到 N 是最该让人点头的一次，不算小额度、不会自动通过。等审批期间只剩三件事可做：只读调研（命令进只读沙箱）、修订并重交编制计划、处理审批；实施、派活、`finish` 都被拦着。批准入册后，boss 可以亲自执行计划里的任何环节。
 - **双时钟卡死判定**：有工具在跑就以工具为准；无工具时 token 静默 >120s 判 `stuck`，面板显示并在 boss 侧告警一次，不自动杀。
 - **状态语义**：`dead`（×）只表示「这个人的进程/会话现在真没了」（rack 崩溃的一瞬、投递就抛的那一次），重连成功即回 `idle`；**一轮任务失败（超时/报错/无正文）只等于这一轮失败**，成员回 `idle`，原因写在 note 里——他不会因为一次超时就变成「死人」，也不会因此拒绝接活。重启后磁盘上的 `running`/`stuck`/`waiting`/`dead` 一律归 `interrupted`（没有活可对账），不会跨重启挂着红 ×。
 
@@ -248,6 +268,7 @@ fire({ names: ["w1", "w2"] })
   status/<name>.json    # 每成员状态
   reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
   notes/<name>.md       # 交接笔记
+  handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
   sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl
   config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时
 ```
@@ -271,7 +292,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 25 项：**初始团队组建弹框等用户同意**、不带 `start` 也能进模式、上框带任务名、**整屏框（聊天区左右都有竖线）**、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
+`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 26 项：**首批组队等用户批准**（`/steward approve`）、不带 `start` 也能进模式、上框带任务名、**整屏框（聊天区左右都有竖线）**、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
 
 ## Roadmap
 

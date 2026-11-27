@@ -209,18 +209,28 @@ check("M14：README 写清 unit 的异步/对账口径", () => {
 	assert(!/join\(tmpdir\(\), "steward-unit"\)\s*;/.test(unit), "构建目录不能再按固定名写死");
 });
 
-// M14：审批的「小额度 / 超时 / 硬上限」在文档里必须写全，且与代码同源。
-check("M14：README 的审批说明与 hire.ts 的实际行为一致", () => {
+// M14：审批的「小额度 / 无时限 / 硬上限」在文档里必须写全，且与代码同源。
+// 首批审批曾经是一个 300s 的弹框（人不在就默认拒绝、重启就没了），现在改成落盘的
+// 待处理申请，所以这条检查也跟着换口径：不能再要求文档写「超时自批」。
+check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一致", () => {
 	const hire = read("src/team/hire.ts");
+	const approval = read("src/team/approval.ts");
 	const types = read("src/team/types.ts");
-	for (const word of ["超时只在", "小额度", "自批", "denied-by-timeout", "组建团队"]) {
-		if (!["denied-by-timeout"].includes(word)) assert(readme.includes(word), `README 要提到「${word}」`);
+	const runtime = read("src/workflow/runtime.ts");
+	for (const word of ["小额度", "组建团队", "没有时限", "/steward approve"]) {
+		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
-	assert(readme.includes("超时只在「≤30% 且总数 ≤8」的小额度时自批"), "README 要写明超时的降级条件");
-	// 终态要真的被写过（return 里出现），只出现在类型联合里等于没人会写它。
-	assert(/outcome: "denied-by-timeout"/.test(hire), "hire.ts 应有超时拒绝的终态（return 里要写出这个 outcome）");
-	assert(hire.includes("if (!verdict.needsApproval)"), "hire.ts 应对小额度免审");
-	assert(hire.includes("if (verdict.smallQuota)"), "hire.ts 应在超时时按小额度降级");
+	assert(/首批[^\n]*审批/.test(readme), "README 要写明首批雇佣必须审批");
+	assert(!readme.includes("超时只在"), "审批已无时限，README 不该再写「超时只在…自批」");
+	// 申请要真的落盘（写函数存在且被 runtime 调用），否则「重启后仍可批准」无从谈起。
+	assert(approval.includes("export function saveApproval"), "approval.ts 应把申请写到磁盘");
+	assert(approval.includes('"pending" | "approved" | "rejected"'), "申请要区分待处理与两个终态");
+	assert(runtime.includes("saveApproval(this.paths, request)"), "hire 立申请时必须落盘");
+	assert(/loadApproval\(this\.paths\)/.test(runtime), "构造运行时要读回待处理申请（跨重启）");
+	assert(hire.includes("allowed: false"), "hire.ts 要能做硬拒（超硬上限）");
+	assert(runtime.includes("if (!verdict.allowed)"), "runtime 要在立申请前先做硬拒检查");
+	assert(runtime.includes("if (!verdict.needsApproval)"), "runtime 应对小额度免审（直接入册，不立申请）");
+	assert(!/requestHireApproval/.test(hire), "弹框式审批应已移除（有超时、撑不过重启）");
 	// 阈值必须与 types.ts 的默认值一致（文档里的 30% / 8 不是拍脑袋的数字）
 	assert(types.includes("growthApprovalThreshold: 0.3"), "默认增幅阈值应为 0.3");
 	assert(types.includes("absoluteApprovalThreshold: 8"), "默认总数阈值应为 8");
@@ -259,6 +269,58 @@ check("结案表：21 项齐全，且点名的断言都真实存在", () => {
 		const probe = name.replace(/….*$/, "");
 		assert(scripts.includes(probe), `结案表点名的断言不存在：${name}`);
 	}
+});
+
+// 部门：只有 boss 能建部、建部必须带部长、成员归属跨任务保存、直属 boss 这个概念要在文档里成立。
+check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss」", () => {
+	const readme = read("README.md");
+	const design = read("docs/DESIGN.md");
+	const boss = read("src/prompts/rules/boss.md");
+	for (const [label, text] of [["README", readme], ["DESIGN", design]]) {
+		assert(text.includes("/steward dept"), `${label} 要写 /steward dept 的用法`);
+		assert(text.includes("直属 boss") || text.includes("boss 直属"), `${label} 要写「直属 boss」这个归属`);
+	}
+	assert(/建部必须带部长|建部要有部长/.test(`${readme}${design}`), "要说明建部必须带部长");
+	assert(boss.includes("/steward dept new"), "boss 硬规则要告诉它怎么建部");
+	// general 不再是兜底部门：只有当作文档说明「已迁移」时才能出现。
+	const generalUses = [...(`${readme}${design}`).matchAll(/general/g)].length;
+	assert(generalUses > 0, "要说明老数据里的 general 已迁移（否则用户会以为还在用）");
+	assert(/迁移|迁成|不再/.test(`${readme}${design}`), "general 要出现在「已迁移」的语境里");
+});
+
+// 部门模块的符号必须真实存在（防止有人把实现删了、文档还写着）。
+check("部门：department.ts 的入口函数都在", () => {
+	const src = read("src/team/department.ts");
+	for (const symbol of [
+		"export function createDepartment",
+		"export function appointManager",
+		"export function checkDepartments",
+		"export function alignDepartments",
+		"export function migrateDirect",
+		"export function departmentLabel",
+		"export const DIRECT",
+	]) {
+		assert(src.includes(symbol), `department.ts 缺 ${symbol}`);
+	}
+	assert(!/\|\| "general"/.test(read("src/team/authz.ts")), "authz 里不该再有 general 兜底");
+	assert(!/\|\| "general"/.test(read("src/workflow/plan.ts")), "plan 里不该再有 general 兜底");
+});
+
+// 交接：部长空缺期间的消息必须有落处（文档 + 实现都要在场）。
+check("交接：文档写清部长空缺期间的消息落盘与补任交付", () => {
+	assert(readme.includes("handover.json"), "README 要写交接文件");
+	assert(/补任后按到达顺序交给新部长/.test(readme), "README 要写补任后按序交付");
+	const design = read("docs/DESIGN.md");
+	assert(/handover\.ts/.test(design), "DESIGN 要指到 handover.ts");
+	assert(/交完即清/.test(design), "DESIGN 要写「交完即清」");
+	const handover = read("src/workflow/handover.ts");
+	for (const symbol of ["export function loadHandover", "export function vacate", "export function push", "export function drain", "export function backlog", "export function renderHandover"]) {
+		assert(handover.includes(symbol), `handover.ts 缺 ${symbol}`);
+	}
+	const runtime = read("src/workflow/runtime.ts");
+	assert(/pushHandover\(/.test(runtime), "deliverReceipt/deliverReport 必须在收件人离任时落交接档");
+	assert(/drainHandover\(/.test(runtime), "补任时必须 drain 交接档");
+	assert(/departmentOfVacated\(/.test(runtime), "要能按离任部长反查部门");
 });
 
 // 结案表要被 README 指到，否则没人知道它在。
