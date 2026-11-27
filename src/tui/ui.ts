@@ -375,7 +375,7 @@ export class StewardPanel implements Component {
 			const tool = focused.currentTool ? ` · ${focused.currentTool}` : "";
 			// M9：宽度一律按显示宽度算（中文两列），并且裁掉就真的裁掉 —— 超宽的
 			// 行在窄终端上会被终端自己折行，面板高度就跟着变，整屏开始闪。
-			out.push(paint(color, clipDisplay(`┃${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department} · ${focused.state}${tool}`, width)));
+			out.push(paint(color, clipDisplay(`┃${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}${tool}`, width)));
 			// 正文固定 `FOCUS_WINDOW_ROWS` 行：行数一变 alt-screen 就要整屏重排，屏幕会闪。
 			// 标记放第 2 列（`┃▸ ` = 正在写的这一句，`┃  ` = 已经说完的），两种前缀等宽，
 			// 所以新内容从底部顶上来时，上面的行只是往上挪，不是重排。
@@ -508,7 +508,7 @@ export const COL_GAP = 2;
 export function headOf(row: PanelRow, _icon?: string): string {
 	const tool = row.currentTool ? ` · ${row.currentTool}` : "";
 	const gap = " ".repeat(COL_GAP);
-	return `${col(`${row.codename}(${row.name})`, NAME_COL)}${gap}${col(`${row.role}/${row.department}`, ROLE_COL)}${gap}${col(row.state, STATE_COL)}${tool}`;
+	return `${col(`${row.codename}(${row.name})`, NAME_COL)}${gap}${col(`${row.role}/${row.department || "boss 直属"}`, ROLE_COL)}${gap}${col(row.state, STATE_COL)}${tool}`;
 }
 
 /** 一个成员行右侧虚影能用的宽度：先保证左侧信息，再按比例给虚影。 */

@@ -9,12 +9,29 @@ import {
 	saveTeam,
 	hireMembers,
 	fireMembers,
+	addRecall,
+	dissolveDepartment,
+	reviveDepartment,
+	expireRecalls,
+	RECALL_WINDOW_MS,
+	recallsOf,
+	restoreMember,
 	assertCodename,
 	readBoard,
 	writeBoard,
 } from "../team/team.js";
 import { RackPool, type TaskOutcome } from "../rack/host.js";
 import { applyHire, authorize, hireDepartment, locate } from "../team/authz.js";
+import {
+	alignDepartments,
+	appointManager,
+	checkDepartments,
+	createDepartment as createDepartmentEntry,
+	departmentLabel,
+	membersOf,
+	migrateDirect,
+	vacancies,
+} from "../team/department.js";
 import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
 import { type StewardState, buildStewardState } from "./inject.js";
 import { checkDraft, planContext, stashDraftMarkdown } from "./plan.js";
@@ -25,6 +42,23 @@ import {
 	validateDraft,
 } from "./plan.js";
 import { StatusTracker } from "./status.js";
+import {
+	type ArchiveFile,
+	type ArchiveTask,
+	readReportDigest,
+	writeArchive,
+	writeDepartmentArchive,
+} from "./suspend.js";
+import {
+	backlog as handoverBacklog,
+	drain as drainHandover,
+	loadHandover,
+	push as pushHandover,
+	renderHandover,
+	describe as describeHandover,
+	vacate as vacateDepartment,
+	departmentOfVacated,
+} from "./handover.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import {
 	createWorktree,
@@ -35,7 +69,15 @@ import {
 	shouldIsolateTask,
 	type WorktreeRecord,
 } from "./worktree.js";
-import { evaluateHire, requestHireApproval, type ApprovalRecord } from "../team/hire.js";
+import { evaluateHire, type ApprovalRecord } from "../team/hire.js";
+import {
+	firstBatchNotice,
+	isEmptyTeam,
+	loadApproval,
+	saveApproval,
+	type HireRequest,
+	type HireRequestMember,
+} from "../team/approval.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
@@ -102,7 +144,12 @@ export function replyRoute(pending: PendingTask | undefined, team: Team): "boss"
 
 export interface StewardRuntimeOptions {
 	cwd: string;
-	/** 审批对话框；返回 undefined 表示超时或没有 UI。 */
+	/**
+	 * 通用确认对话框。
+	 *
+	 * **雇佣审批不再走它**：首次组队改成落盘的待处理申请（`approval.json` + `/steward approve`），
+	 * 因为它不能有超时、而且要跨重启。这个口子留给别的「当场问一句」的场景。
+	 */
 	confirm: (title: string, message: string, timeoutMs: number) => Promise<boolean | undefined>;
 	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。 */
 	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
@@ -127,6 +174,8 @@ export class StewardRuntime {
 	team: Team;
 	/** 最近一次审批记录，面板和日志用。 */
 	lastApproval: ApprovalRecord | undefined;
+	/** 待用户处理的雇佣申请（重启/切会话后从 `approval.json` 读回）。 */
+	approval: HireRequest | undefined;
 	private pending = new Map<string, PendingTask>();
 	/** 写任务 → 它的隔离 checkout（并行写才建；用完在验收时删）。 */
 	private worktrees = new Map<string, WorktreeRecord>();
@@ -176,6 +225,8 @@ export class StewardRuntime {
 		this.config = loadConfig(this.paths);
 		ensureDirs(this.paths);
 		this.team = loadTeam(this.paths);
+		// 重启/切会话：把没处理完的雇佣申请读回来（审批无时限，用户回来照样能批）。
+		this.approval = loadApproval(this.paths);
 		this.pool = new RackPool({ cwd: options.cwd, rackSize: this.config.rackSize, sessionsDir: this.paths.sessions });
 		this.tracker = new StatusTracker(
 			this.paths,
@@ -190,6 +241,13 @@ export class StewardRuntime {
 
 	/** 启动：给已有成员绑 session 文件、恢复状态、开始双时钟。 */
 	start(): void {
+		// 召回窗口按**实际时间**算：重启/隔天打开项目时，过期的暂离必须当场离职，
+		// 否则用户会看到「明明说过期了，还能召回」。
+		const expired = expireRecalls(this.team);
+		if (expired.length > 0) {
+			this.save();
+			this.options.onChange?.();
+		}
 		for (const member of Object.values(this.team.members)) this.wire(member);
 		this.tracker.hydrate();
 		this.tracker.start();
@@ -303,17 +361,93 @@ export class StewardRuntime {
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
 			up: upOf(this.team, member),
+			department: member.department ?? "",
 		});
 	}
 
 	/** 重新读花名册（面板刷新前调用，文件可能被 boss 或人手改过）。 */
 	reload(): Team {
 		this.team = loadTeam(this.paths);
+		// 老数据里人人都挂在一个叫 general 的兜底部门上：那时它既表示「默认分组」又
+		// 表示「没有部门」。现在空串才是「直属 boss」，迁移一次，之后层级就不含糊。
+		if (migrateDirect(this.team)) alignDepartments(this.team);
 		return this.team;
 	}
 
 	private save(): void {
+		// 每次落盘前对齐索引：成员表是唯一真相，部门的 members 只是索引，
+		// 散落在招人/解雇/召回/调岗四处的改动忘同步也不会把索引写脏。
+		alignDepartments(this.team);
 		saveTeam(this.paths, this.team);
+	}
+
+	/**
+	 * 建部：boss 指定部门名和部长（唯 boss 才能做，manager 无权凭空造部门扩权）。
+	 *
+	 * 部长必须是已在岗的成员：建部就要有人负责，否则部门是块没人认领的招牌。
+	 */
+	async createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string; department?: string }> {
+		this.reload();
+		try {
+			const dept = createDepartmentEntry(this.team, this.paths, { name, manager });
+			this.save();
+			this.options.onChange?.();
+			return { ok: true, message: `已建部门「${dept.name}」，部长 ${this.codenameOf(dept.manager)}(${dept.manager})。`, department: dept.name };
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+	}
+
+	/** 补任部长（原部长离任后由 boss 指定）。 */
+	async appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }> {
+		this.reload();
+		try {
+			const dept = appointManager(this.team, this.paths, department, manager);
+			this.save();
+			this.options.onChange?.();
+			// 交接：把部长空缺期间攒下的汇报与回执按到达顺序交给新部长。
+			const items = drainHandover(this.paths, dept.name);
+			for (const item of items) {
+				void this.pool.insert(dept.manager, renderHandover(item, dept.manager)).catch(() => {});
+			}
+			const summary = items.length > 0 ? `已交接 ${describeHandover(items)}。` : "没有积压的消息。";
+			return { ok: true, message: `「${dept.name}」的部长已换成 ${this.codenameOf(dept.manager)}(${dept.manager})；${summary}` };
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+	}
+
+	/** 交接本（部长离任期间攒下的汇报与回执）。 */
+	private handovers(): ReturnType<typeof loadHandover> {
+		return loadHandover(this.paths);
+	}
+
+	/** 部门里还压着多少条待交接（面板与注入块用）。 */
+	handoverBacklog(): Array<{ department: string; count: number; vacated: string[] }> {
+		return handoverBacklog(this.paths);
+	}
+
+	/** 部门一行的摘要（面板与 `/steward status` 用）。 */
+	departmentLines(): Array<{ name: string; manager: string; members: string[]; vacancy: boolean }> {
+		this.reload();
+		return this.team.departments.map((dept) => ({
+			name: dept.name,
+			manager: dept.manager ? this.codenameOf(dept.manager) : "",
+			members: membersOf(this.team, dept.name).map((m) => `${m.codename}(${m.name})`),
+			vacancy: !dept.manager || !this.team.members[dept.manager],
+		}));
+	}
+
+	/** 直属 boss 的成员（不在任何部门里）。 */
+	directMembers(): string[] {
+		this.reload();
+		return membersOf(this.team, "").map((m) => m.name);
+	}
+
+	/** 部长空缺的部门名（补任提示用）。 */
+	vacancies(): string[] {
+		this.reload();
+		return vacancies(this.team);
 	}
 
 	members(): string[] {
@@ -327,6 +461,10 @@ export class StewardRuntime {
 
 	/**
 	 * 批量雇佣。整批过一次审批（阈值按批次总量算），任何一条不合法就整批不动。
+	 *
+	 * 审批不再弹框：需要审批时写一份申请到 `.pi/steward/approval.json` 并**立刻返回**，
+	 * 用户用 `/steward approve` / `/steward reject` 处理（也可以 `/steward hire` 同意后重试）。
+	 * 这样等多久都不算超时，Pi 重启、切会话之后申请还在，用户回来照样能批。
 	 */
 	async hire(inputs: HireInput[]): Promise<{ ok: boolean; message: string; members: Member[] }> {
 		// 两批并发时，以前两批都拿着同一份旧队算阈值、都以为自己没超，然后一起写盘。
@@ -336,9 +474,9 @@ export class StewardRuntime {
 		this.reload();
 		if (inputs.length === 0) return { ok: false, message: "hire 需要至少一个人", members: [] };
 
-		// 先做本地校验（名字/代号/重名），再问审批——不该为一个注定失败的批次弹框。
+		// 先做本地校验（名字/代号/重名），再谈审批——不该为一批注定失败的名单立申请。
 		const seen = new Set<string>();
-		const pending: Array<{ name: string; codename?: string; role: Role; department: string; persona?: string }> = [];
+		const pending: HireRequestMember[] = [];
 		for (const input of inputs) {
 			const name = assertSafeName(input.name, "member name");
 			if (this.team.members[name]) return { ok: false, message: `member "${name}" already exists`, members: [] };
@@ -349,48 +487,116 @@ export class StewardRuntime {
 			} catch (error) {
 				return { ok: false, message: (error as Error).message, members: [] };
 			}
-			pending.push({ ...input, name, role: input.role ?? "worker", department: input.department ?? "general" });
+			pending.push({
+				...input,
+				name,
+				role: input.role ?? "worker",
+				// 空部门 = 直属 boss（不再有虚构的兜底部门）。
+				department: (input.department ?? "").trim(),
+			});
 		}
 
-		const { verdict, record } = await requestHireApproval(
-			this.team,
-			this.config,
-			pending.map((p) => ({ name: p.name, codename: p.codename })),
-			this.options.confirm,
-		);
-		this.lastApproval = record;
-		if (!verdict.allowed) {
-			return { ok: false, message: `hire refused: ${verdict.reason}`, members: [] };
+		// 部门规则先查：新建部门必须同批带部长，且不许再用 general 这类兜底名。
+		// 放在审批之前 —— 不该为一批注定落不了盘的名单去打扰用户。
+		const guard = checkDepartments(this.team, pending);
+		if (!guard.ok) return { ok: false, message: guard.reason, members: [] };
+
+		const verdict = evaluateHire(this.team, this.config, pending.length);
+		if (!verdict.allowed) return { ok: false, message: `hire refused: ${verdict.reason}`, members: [] };
+
+		// 免审的小额度：直接入册（没有任何要人等的东西）。
+		if (!verdict.needsApproval) {
+			this.lastApproval = { kind: "hire", member: pending.map((p) => p.name).join(", "), batch: pending.map((p) => p.name), requestedAt: Date.now(), outcome: "auto-approved", detail: verdict.reason };
+			return this.admit(pending, verdict.reason);
 		}
 
-		// 报告 M1：审批（可能让人等了几十秒）之后、真正落盘之前，再看一眼花名册。
-		// 这中间别人可能已经招了人：阈值/容量/重名都得按**现在**的队重新算。
+		// 需要审批：立申请、等用户；**不弹框、不计时**。
+		this.raiseRequest(pending, verdict.reason);
+		const who = pending.map((p) => (p.codename ? `${p.name}（${p.codename}）` : p.name)).join("、");
+		return {
+			ok: false,
+			message: `${this.team.members && Object.keys(this.team.members).length === 0 ? "首批雇佣" : "雇佣"}申请已提交，等用户批准：${who}。用户在终端用 /steward approve 通过、/steward reject 拒绝。批准之前不要实施计划、不要派活。申请写在 ${this.paths.approval}，重启后仍然有效。`,
+			members: [],
+		};
+	}
+
+	/** 写一份待批准的雇佣申请（同一份申请覆盖整批，重复调用会覆盖旧的待处理申请）。 */
+	private raiseRequest(members: HireRequestMember[], reason: string): HireRequest {
+		const request: HireRequest = {
+			id: `hire-${Date.now().toString(36)}`,
+			kind: "hire",
+			status: "pending",
+			requestedAt: Date.now(),
+			reason,
+			first: isEmptyTeam(Object.keys(this.team.members).length),
+			members,
+		};
+		saveApproval(this.paths, request);
+		// 内存里也记一份：同一个运行时里紧接着的 /steward approve 不必再读盘。
+		this.approval = request;
+		this.options.onChange?.();
+		return request;
+	}
+
+	/** 待用户处理的雇佣申请（没有则 undefined）。跨重启从磁盘读。 */
+	pendingApproval(): HireRequest | undefined {
+		return this.approval?.status === "pending" ? this.approval : undefined;
+	}
+
+	/** 最近一份申请（含已完成/已拒绝的，面板与日志用）。 */
+	get lastRequest(): HireRequest | undefined {
+		return this.approval;
+	}
+
+	/**
+	 * 用户批准待处理申请：入册。
+	 *
+	 * 落地前照旧复核（额度、重名、容量）：申请是几分钟前立的，花名册可能已经变了。
+	 * 复核不过就把申请标成 rejected（等用户重新发起），并把原因说清楚。
+	 */
+	async approveHire(): Promise<{ ok: boolean; message: string; members: Member[] }> {
 		this.reload();
-		const recheck = evaluateHire(this.team, this.config, pending.length);
-		if (!recheck.allowed) {
-			return { ok: false, message: `hire refused on recheck: ${recheck.reason}`, members: [] };
-		}
-		const clashes = pending.filter((p) => this.team.members[p.name]);
+		const request = this.pendingApproval();
+		if (!request) return { ok: false, message: "没有待批准的雇佣申请（用 /steward hire 发起）", members: [] };
+
+		const recheck = evaluateHire(this.team, this.config, request.members.length);
+		if (!recheck.allowed) return this.settleRequest(request, "rejected", recheck.reason);
+		const clashes = request.members.filter((m) => this.team.members[m.name]);
 		if (clashes.length > 0) {
-			return { ok: false, message: `hire refused on recheck: 名字已被占用 ${clashes.map((c) => c.name).join("、")}`, members: [] };
-		}
-		if (recheck.needsApproval && !verdict.needsApproval) {
-			// 决策时不需要审批，现在需要了（队被缩小/别人招走了额度）：按新账再问一次。
-			const again = await requestHireApproval(
-				this.team,
-				this.config,
-				pending.map((p) => ({ name: p.name, codename: p.codename })),
-				this.options.confirm,
-			);
-			this.lastApproval = again.record;
-			if (!again.verdict.allowed) {
-				return { ok: false, message: `hire refused on recheck: ${again.verdict.reason}`, members: [] };
-			}
+			return this.settleRequest(request, "rejected", `名字已被占用：${clashes.map((c) => c.name).join("、")}`);
 		}
 
+		this.lastApproval = { kind: "hire", member: request.members.map((m) => m.name).join(", "), batch: request.members.map((m) => m.name), requestedAt: request.requestedAt, outcome: "approved", detail: recheck.reason };
+		this.approval = { ...request, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
+		const result = this.admit(request.members, recheck.reason);
+		if (result.ok) saveApproval(this.paths, this.approval);
+		return result;
+	}
+
+	/** 用户拒绝待处理申请：标记终态，团队不动。 */
+	rejectHire(note = "用户拒绝"): { ok: boolean; message: string } {
+		const request = this.pendingApproval();
+		if (!request) return { ok: false, message: "没有待批准的雇佣申请" };
+		this.settleRequest(request, "rejected", note);
+		return { ok: true, message: `已拒绝 ${request.id}：${note}。团队保持为空，可以重新提交编制计划。` };
+	}
+
+	private settleRequest(
+		request: HireRequest,
+		status: "approved" | "rejected",
+		note: string,
+	): { ok: boolean; message: string; members: Member[] } {
+		this.approval = { ...request, status, decidedAt: Date.now(), ...(status === "rejected" ? { decidedBy: "recheck" as const } : {}), note };
+		saveApproval(this.paths, this.approval);
+		this.options.onChange?.();
+		return { ok: false, message: `申请 ${request.id} 未通过：${note}`, members: [] };
+	}
+
+	/** 真正入册（免审与批准共用一条路）。 */
+	private admit(pending: HireRequestMember[], detail: string): { ok: boolean; message: string; members: Member[] } {
 		let hired: Member[];
 		try {
-			// applyHire = hireMembers + 部门主管重算（M8），单测调同一个函数。
+			// applyHire = hireMembers + 部门成员索引对齐，单测调同一个函数。
 			hired = applyHire(this.team, this.paths, pending, hireMembers);
 		} catch (error) {
 			return { ok: false, message: (error as Error).message, members: [] };
@@ -408,12 +614,87 @@ export class StewardRuntime {
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
 		return {
 			ok: true,
-			message: `hired ${hired.length}: ${who} → ${pending[0]?.department ?? "general"} (${record.outcome})`,
+			message: `hired ${hired.length}: ${who} → ${departmentLabel({ department: pending[0]?.department ?? "" })} (${detail})`,
 			members: hired,
 		};
 	}
 
-	/** 批量解雇：进程侧先 abort，再整批从花名册删除，session 文件保留。 */
+
+	/**
+	 * 暂离一个成员要交接的东西：手上在跑的活、排队没开的活、已出的报告。
+	 *
+	 * 「在跑」从 `pending` + tracker 里取，「排队」取已派但还没开跑的那批 ——
+	 * 都是停下来那一刻的真实现场，不是事后补写的总结。
+	 */
+	private collectArchive(member: Member, reason: "fire" | "suspend", firedAt: number, deadline: number): { file: ArchiveFile; path: string } {
+		const tasks: ArchiveTask[] = [];
+		const reports: string[] = [];
+		const status = this.tracker.get(member.name);
+		for (const [taskId, pending] of this.pending) {
+			if (pending.target !== member.name) continue;
+			const reportPath = reportFile(this.paths, taskId);
+			const digest = existsSync(reportPath) ? readReportDigest(reportPath) : {};
+			const running = status?.taskId === taskId && (status.state === "running" || status.state === "stuck");
+			tasks.push({
+				taskId,
+				target: pending.target,
+				text: pending.text,
+				status: running ? "running" : digest.status === "done" ? "done" : digest.status === "failed" ? "failed" : "queued",
+				...(existsSync(reportPath) ? { report: `reports/${basename(reportPath)}` } : {}),
+				...(digest.result ? { note: digest.result.slice(0, 300) } : {}),
+			});
+			if (existsSync(reportPath)) reports.push(basename(reportPath));
+		}
+		const file: ArchiveFile = {
+			version: 1,
+			name: member.name,
+			codename: member.codename,
+			role: member.role,
+			department: member.department ?? "",
+			reason,
+			firedAt,
+			deadline,
+			sessionFile: member.sessionFile,
+			tasks,
+			reports,
+			summary:
+				reason === "suspend"
+					? `部门解散，${member.codename} 随部门一起暂离。`
+					: `${member.codename} 被解雇（暂离），${Math.round((deadline - firedAt) / 60000)} 分钟内可召回。`,
+		};
+		return { file, path: writeArchive(this.paths, file) };
+	}
+
+	/**
+	 * 停下某个成员手上的活：在跑的 abort，排队等的不再投递。
+	 *
+	 * 只 abort 进程不做这一步，队列里的那几条还会在 runTask 返回后继续投出去 ——
+	 * 「人已经停了、活还在派」正是产品规则要挡的。
+	 */
+	private async stopMemberWork(names: string[]): Promise<{ stopped: string[]; queued: number }> {
+		const stopped: string[] = [];
+		let queued = 0;
+		for (const name of names) {
+			await this.pool.abort(name).catch(() => {});
+			stopped.push(name);
+			// 清掉这个人的在途登记，让「还在排队」的活不再被当成在跑（也会让 worktree 判定回退）。
+			for (const [taskId, pending] of [...this.pending]) {
+				if (pending.target !== name) continue;
+				queued += 1;
+				this.pending.delete(taskId);
+				this.writers.delete(taskId);
+			}
+		}
+		return { stopped, queued };
+	}
+
+	/**
+	 * 解雇 = 暂离：人从花名册下来、活停下、现场归档，30 分钟内可召回。
+	 *
+	 * 为什么不是真删：事业部里「今天先让他停手」和「让他离职」是两件事。
+	 * 召回要恢复同一个人的身份和会话（`RecallEntry.member` 是整份快照），
+	 * 只留名字等于召回时重新招一个新人 —— 他接不到自己的会话，也就不是同一个人了。
+	 */
 	async fire(names: string[]): Promise<{ ok: boolean; message: string }> {
 		this.reload();
 		if (names.length === 0) return { ok: false, message: "fire 需要至少一个名字" };
@@ -425,16 +706,170 @@ export class StewardRuntime {
 			assertSafeName(name, "member name");
 			if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
 		}
+		const firedAt = Date.now();
+		const deadline = firedAt + RECALL_WINDOW_MS;
+		// 现场先归档（读的是「还没停」的那一刻），再停活、再改花名册。
+		const archives = unique.map((name) => {
+			const member = this.team.members[name];
+			if (!member) throw new Error(`unknown member: ${name}`);
+			return this.collectArchive(member, "fire", firedAt, deadline);
+		});
 		// 预检全过才动进程：任何一个名字不合法时，连 abort 都不该发生（零副作用）。
-		for (const name of unique) await this.pool.abort(name).catch(() => {});
+		const stopped = await this.stopMemberWork(unique);
+		// 部长离任：先记下他管的部门，之后发给他（以及他派出去的活）的消息按部门落盘，
+		// 补任后按序交接 —— 否则回执在 deliverReceipt() 里找不到人就被扔掉。
+		const vacated: Array<{ department: string; manager: string }> = [];
+		for (const name of unique) {
+			const member = this.team.members[name];
+			if (!member?.department) continue;
+			// 判据是「他本人挂在哪个部门 + 那个部门的部长是不是他」。
+			// 只看 `dept.manager === name` 不够：部门索引在重启/合并写之后可能已经空了，
+			// 于是部长走了却没人发现，之后发给他部门的回执就真的丢了。
+			const dept = this.team.departments.find((d) => d.name === member.department);
+			const leads = dept?.manager === name;
+			if (leads || member.role === "manager") vacated.push({ department: member.department, manager: name });
+		}
 		const fired = fireMembers(this.team, this.paths, unique);
+		// 暂离登记：整份成员快照进召回表（花名册上已经没有它了）。
+		for (const member of fired) addRecall(this.team, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
 		this.save();
+		for (const entry of vacated) vacateDepartment(this.paths, entry.department, entry.manager);
 		for (const member of fired) {
 			this.pool.forget(member.name);
 			this.tracker.drop(member.name);
 		}
 		this.options.onChange?.();
-		return { ok: true, message: `fired ${fired.map((m) => `${m.codename}(${m.name})`).join("、")}` };
+		const list = fired.map((m) => `${m.codename}(${m.name})`).join("、");
+		const lines = [`已暂离 ${list}（停掉在跑的活${stopped.queued ? `，取消 ${stopped.queued} 条排队任务` : ""}）`];
+		lines.push(`归档：${archives.map((a) => a.path).join("、")}`);
+		lines.push(
+			`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可以召回：${fired.map((m) => `/steward recall ${m.name}`).join("、")}；逾期自动离职。`,
+		);
+		return { ok: true, message: lines.join("\n") };
+	}
+
+	/** 暂离窗口内的名单（面板与状态命令用）。 */
+	recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }> {
+		this.reload();
+		return recallsOf(this.team).map((entry) => ({
+			name: entry.name,
+			codename: entry.member.codename,
+			department: entry.member.department ?? "",
+			deadline: entry.deadline,
+			reason: entry.reason,
+		}));
+	}
+
+	/**
+	 * 解散部门：整部门成员一起暂离，停掉运行中与排队中的任务，返回归档路径。
+	 *
+	 * 「整部门」是按**部门成员**算的，部长也在内：部门不存在了，部长自然也没了辖。
+	 */
+	async suspendDepartment(department: string, note = ""): Promise<{ ok: boolean; message: string; archive?: string }> {
+		this.reload();
+		const dept = this.team.departments.find((d) => d.name === department);
+		if (!dept) return { ok: false, message: `没有部门「${department}」` };
+		const names = dept.members.filter((name) => this.team.members[name]);
+		if (names.length === 0) {
+			// 空部门也要能解散：没人可暂离，直接把部门摘掉。
+			dissolveDepartment(this.team, department);
+			this.save();
+			this.options.onChange?.();
+			return { ok: true, message: `已解散空部门「${department}」` };
+		}
+		const firedAt = Date.now();
+		const deadline = firedAt + RECALL_WINDOW_MS;
+		const archives = names.map((name) => {
+			const member = this.team.members[name];
+			if (!member) throw new Error(`unknown member: ${name}`);
+			return this.collectArchive(member, "suspend", firedAt, deadline);
+		});
+		const stopped = await this.stopMemberWork(names);
+		const vacated = dept.manager ? [{ department, manager: dept.manager }] : [];
+		const fired = fireMembers(this.team, this.paths, names);
+		for (const member of fired) addRecall(this.team, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
+		// 部门本身也摘掉：召回时按归档里的部门名重建（`restoreMember()` 会重建）。
+		// 摘除必须留显式记号（`dissolvedDep`），否则合并写会把磁盘上那份部门并回来。
+		dissolveDepartment(this.team, department);
+		this.save();
+		for (const entry of vacated) vacateDepartment(this.paths, entry.department, entry.manager);
+		for (const member of fired) {
+			this.pool.forget(member.name);
+			this.tracker.drop(member.name);
+		}
+		const path =
+			names.length > 0
+				? writeDepartmentArchive(
+						this.paths,
+						department,
+						archives,
+						note || "部门解散，成员整批暂离",
+					)
+				: "";
+		this.options.onChange?.();
+		const list = fired.map((m) => `${m.codename}(${m.name})`).join("、");
+		return {
+			ok: true,
+			message: [
+				`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.queued ? `，取消 ${stopped.queued} 条排队任务` : ""}）`,
+				`归档：${path}`,
+				`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
+			].join("\n"),
+			...(path ? { archive: path } : {}),
+		};
+	}
+
+	/**
+	 * 召回：窗口内可以按个人或整部门把人请回来。
+	 *
+	 * 只校验**在岗人数硬上限**（`maxTeamSize`），不再走雇佣审批 —— 召回是「把原来的人
+	 * 放回去」，不是扩编；为它再弹一次审批等于把 30 分钟的窗口耗在等人点确认上。
+	 */
+	async recall(target: string, options: { department?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
+		this.reload();
+		// 先按实际时间清一遍：过期的当场离职，免得「召回成功」但记录已死。
+		const expired = expireRecalls(this.team);
+		if (expired.length > 0) this.save();
+		const wanted = options.department
+			? recallsOf(this.team).filter((entry) => (entry.member.department ?? "") === target)
+			: recallsOf(this.team).filter((entry) => entry.name === target || entry.member.codename === target);
+		if (wanted.length === 0) {
+			const why = expired.length > 0 ? `（${expired.map((e) => e.name).join("、")} 的 ${Math.round(RECALL_WINDOW_MS / 60000)} 分钟窗口已过，已自动离职）` : "";
+			return { ok: false, message: `没有可召回的成员「${target}」${why}` };
+		}
+		const active = Object.keys(this.team.members).length;
+		if (active + wanted.length > this.config.maxTeamSize) {
+			return { ok: false, message: `召回会超过在岗硬上限 ${this.config.maxTeamSize}（现在 ${active}，要召回 ${wanted.length}）` };
+		}
+		const restored: Member[] = [];
+		for (const entry of wanted) {
+			try {
+				// 召回进一个被解散过的部门：先撤掉解散记号，否则合并写会把它再抹掉。
+				if (entry.member.department) reviveDepartment(this.team, entry.member.department);
+				restored.push(restoreMember(this.team, entry));
+			} catch (error) {
+				return { ok: false, message: (error as Error).message };
+			}
+		}
+		this.save();
+		for (const member of restored) {
+			this.wire(member);
+			this.tracker.markAlive(member.name);
+		}
+		this.options.onChange?.();
+		const who = restored.map((m) => `${m.codename}(${m.name})`).join("、");
+		// 整部门召回时，若原部长也在其中，`restoreMember()` 会把它补回部门部长；
+		// 只有部长缺（他没被召回）时才提示 boss 补任。
+		const depts = [...new Set(restored.map((m) => m.department).filter(Boolean))] as string[];
+		const hints: string[] = [];
+		for (const name of depts) {
+			const dept = this.team.departments.find((d) => d.name === name);
+			if (dept && !dept.manager) hints.push(`「${name}」还没有部长：/steward dept lead ${name} <成员>`);
+		}
+		return {
+			ok: true,
+			message: [`已召回 ${who}（恢复原部门、原代号、原会话）`, ...hints].join("\n"),
+		};
 	}
 
 	/**
@@ -461,6 +896,18 @@ export class StewardRuntime {
 	/** 用户的话退回到 boss（聚焦对象没了的时候）。 */
 	async forwardToBoss(text: string): Promise<void> {
 		this.focusOn(undefined);
+		this.options.deliverToBoss(text, this.config.bossDelivery);
+	}
+
+	/**
+	 * 把一条**系统消息**塞进 boss 会话，让它醒过来接着干。
+	 *
+	 * 为什么必须有这个：`/steward approve` 是用户敲的命令，它只改花名册，
+	 * 不会触发 boss 的任何一轮。实测 e2e —— 批准之后 boss 就此坐住，
+	 * 没人告诉它「批下来了，去派活」，于是第一个任务从未派出去（两条断言红）。
+	 * 同理，拒绝之后也要叫醒它去改计划，而不是干等着。
+	 */
+	announceToBoss(text: string): void {
 		this.options.deliverToBoss(text, this.config.bossDelivery);
 	}
 
@@ -760,7 +1207,11 @@ export class StewardRuntime {
 			: isolation.reason
 				? `\n\n[worktree] ${isolation.reason}`
 				: "";
-		this.deliverReceipt(route, `${header}\n${summary}${isolationNote}`);
+		this.deliverReceipt(route, `${header}\n${summary}${isolationNote}`, {
+			from: this.codenameOf(target),
+			taskId,
+			department: this.team.members[target]?.department ?? "",
+		});
 	}
 
 	/**
@@ -772,12 +1223,34 @@ export class StewardRuntime {
 	 *   用 `say` 只写不醒，空闲主管会一直不汇总，回执就掉在半路（审计指出）。
 	 * - 收件人中途被开除：退回 boss，别让回执掉进空洞。
 	 */
-	deliverReceipt(route: string, text: string): void {
-		if (route === "boss" || !this.team.members[route]) {
+	deliverReceipt(route: string, text: string, meta: { from?: string; taskId?: string; department?: string } = {}): void {
+		if (route === "boss") {
 			this.options.deliverToBoss(text, this.config.bossDelivery);
 			return;
 		}
-		void this.pool.insert(route, text).catch(() => {});
+		if (this.team.members[route]) {
+			void this.pool.insert(route, text).catch(() => {});
+			return;
+		}
+		// 收件人（部长）已经离任：**别丢**。按部门落盘，等 boss 补任后按序交接。
+		// 为什么不是直接退回 boss：一份「改完了，diff 在这儿」的回执退给 boss 也算不丢，
+		// 但那样新部长上任时手上什么都没有，只能重问一遍；部门本来就该自己接住自己的历史。
+		const department = meta.department ?? departmentOfVacated(this.handovers(), route);
+		const item = department
+			? pushHandover(this.paths, department, {
+					kind: "receipt",
+					from: meta.from ?? "?",
+					to: route,
+					...(meta.taskId ? { taskId: meta.taskId } : {}),
+					text,
+				})
+			: undefined;
+		this.options.deliverToBoss(
+			item
+				? `${text}\n\n[交接] ${this.codenameOf(route)} 已离任，这条回执先存在「${department}」部门（${item.id}），部长补任后按序交付。`
+				: `${text}\n\n[交接] ${this.codenameOf(route)} 已离任且没有部门可交接，这条回执只能交给你。`,
+			this.config.bossDelivery,
+		);
 	}
 
 	/** 关闸后拒绝新派活（报告 M2）。 */
@@ -819,9 +1292,26 @@ export class StewardRuntime {
 			this.options.deliverToBoss(`${header}\n${event.text}`, this.config.bossDelivery);
 			return;
 		}
-		// 收件人不在就算了：主管被开除后旧成员的报告无处可去。
-		if (!this.team.members[event.to]) return;
-		void this.pool.insert(event.to, `${header}\n${event.text}`).catch(() => {});
+		if (this.team.members[event.to]) {
+			void this.pool.insert(event.to, `${header}\n${event.text}`).catch(() => {});
+			return;
+		}
+		// 部长离任后主动汇报也要有落处：按部门存起来，补任后交给新部长。
+		const department = event.department ?? departmentOfVacated(this.handovers(), event.to);
+		const item = department
+			? pushHandover(this.paths, department, {
+					kind: "report",
+					from: event.from,
+					to: event.to,
+					text: `${header}\n${event.text}`,
+				})
+			: undefined;
+		this.options.deliverToBoss(
+			item
+				? `${header}\n${event.text}\n\n[交接] ${this.codenameOf(event.to)} 已离任，这条汇报先存在「${department}」部门（${item.id}），部长补任后按序交付。`
+				: `${header}\n${event.text}\n\n[交接] ${this.codenameOf(event.to)} 已离任且没有部门可交接，这条汇报只能交给你。`,
+			this.config.bossDelivery,
+		);
 	}
 
 	/**
@@ -954,22 +1444,6 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 当前不允许 boss 直接改文件的原因（草案门禁）；允许则 undefined。
-	 *
-	 * 为什么拦文件而不只是拦 hire/talk：草案期只冻住「招人和派活」是漏的 ——
-	 * 只想清楚了要做什么的 boss 会顺手用 write/edit 自己把活干了，用户看到的
-	 * 就是「计划还在等确认，文件已经改了」。门禁必须覆盖「会改变仓库的动作」。
-	 *
-	 * 只拦写类工具（write/edit/bash/powershell）：读文件、grep、跑只读命令是
-	 * 调研本身，草案期恰恰要允许（先调研、再计划）。
-	 */
-	blockedFromEditing(): string | undefined {
-		const blocked = this.blockedByDraft();
-		if (!blocked) return undefined;
-		return `${blocked}\n\n这一轮也**不要改文件**：草案确认之前动手，用户就没机会先看计划。${READ_ONLY_HINT}`;
-	}
-
-	/**
 	 * 草案期这条 bash/powershell 命令能不能放行（只读命令放行，写命令拦）。
 	 *
 	 * 调研几乎全走 bash（`git log`、`rg`、`pnpm typecheck`），整条拦掉会把调研的路堵死，
@@ -1005,6 +1479,7 @@ export class StewardRuntime {
 			if (argv) return { allow: true, argv };
 		}
 		// 沙箱不可用 → 退回严格白名单（只有这条命令名字和参数都像只读才放行，否则拦）。
+		// 首批审批期间同样用这条闸：只读调研照常，写命令要等成员入册（那时沙箱通常已可用）。
 		if (isReadOnlyCommand(command)) return { allow: true };
 		return { allow: false };
 	}
@@ -1130,6 +1605,11 @@ export class StewardRuntime {
 	 * 硬拦而不是软提示：软提示下模型会「先说计划再立刻招人」，等于没确认。
 	 */
 	blockedByDraft(): string | undefined {
+		return this.phaseBlock() ?? this.firstBatchBlock();
+	}
+
+	/** 只看计划阶段的拦截（草案期 / 已取消）。hire 要单独用这一半，见 `hireBlock()`。 */
+	private phaseBlock(): string | undefined {
 		if (this.phase === "drafting") {
 			return "现在是草案期：还没拿到用户的确认。先调 propose_plan 交编制计划（成员 + 分步计划 + 验收），用户点「确认开工」之后才能 hire / talk。";
 		}
@@ -1139,6 +1619,54 @@ export class StewardRuntime {
 			return "用户取消了这个任务的计划：现在不能 hire / talk。要重新开工，先交一份新草案（propose_plan），等用户确认。";
 		}
 		return undefined;
+	}
+
+	/**
+	 * `hire` 工具的专用门禁。
+	 *
+	 * 与 `blockedByDraft()` 的区别只在最后一段：首批还没入册时**必须**放行 hire，
+	 * 否则就自相矛盾了——「去申请组队」这件事本身被「还没组队」拦住。
+	 * 但已经有一份待批准的申请时不必再立一份（覆盖旧申请等于悄悄改名单）。
+	 */
+	hireBlock(): string | undefined {
+		const phase = this.phaseBlock();
+		if (phase) return phase;
+		const pending = this.pendingApproval();
+		if (pending) {
+			const who = pending.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、");
+			return `已经有一份待批准的雇佣申请（${pending.id}：${who}），正在等用户处理。不要重复提交：等用户 /steward approve 或 /steward reject。`;
+		}
+		return undefined;
+	}
+
+	/**
+	 * 首批还没获批时的拦截原因；团队非空或申请已处理则为 undefined。
+	 *
+	 * 覆盖的是「计划确认了，但首批成员还在等用户点头」这段时间：
+	 * 这时候派活只会得到「没有这个成员」，而 boss 真正的错误是先动手再等审批。
+	 */
+	firstBatchBlock(): string | undefined {
+		if (Object.keys(this.team.members).length > 0) return undefined;
+		const request = this.pendingApproval();
+		if (request) return firstBatchNotice();
+		// 没有申请、团队又空着：计划确认了就必须先发起组队（不许绕过审批自己开工）。
+		if (this.phase === "confirmed") {
+			return "计划已确认，但团队还是空的：按计划调 hire 提交首批雇佣申请，等用户批准入册后再实施。";
+		}
+		return undefined;
+	}
+
+	/**
+	 * 会改变仓库的动作在「没有已确认计划」或「首批未入册」时都拦下；允许则 undefined。
+	 *
+	 * 两个理由合在一个门里：前者是「计划没过目就动手」，后者是「组队没获批就开工」。
+	 * 两者都只拦写与派活，只读调研照常放行（调研是出计划的前提）。
+	 */
+	blockedFromEditing(): string | undefined {
+		const draft = this.blockedByDraft();
+		const reason = draft ?? this.firstBatchBlock();
+		if (!reason) return undefined;
+		return `${reason}\n\n这一轮也**不要改文件**。${READ_ONLY_HINT}`;
 	}
 
 	/**
@@ -1258,6 +1786,18 @@ export class StewardRuntime {
 			finished: this.finished,
 			stalls: this.stallNotes,
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
+			...(() => {
+				const request = this.lastRequest;
+				if (!request || Object.keys(this.team.members).length > 0) return {};
+				if (request.status === "pending") {
+					return {
+						approval: "pending" as const,
+						approvalWho: request.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、"),
+					};
+				}
+				if (request.status === "rejected") return { approval: "rejected" as const };
+				return {};
+			})(),
 		});
 		if (state) {
 			// 提醒只给一次：真的被注入出去了才清空。

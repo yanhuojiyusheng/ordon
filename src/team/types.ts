@@ -76,6 +76,57 @@ export interface Team {
 	tombstones?: Record<string, number>;
 	/** 已被解雇的名字 → 用过几次（重招时据此算新代次，见 team.ts fireMember）。 */
 	retired?: Record<string, number>;
+	/** 暂离（解雇）留的召回窗口：整份成员快照 + 截止点，30 分钟内可以召回。 */
+	recalls?: RecallEntry[];
+	/**
+	 * 被召回过的名字 → 召回时间。
+	 *
+	 * 存在的唯一理由：墓碑（`tombstones`）是「这个人被开除过」的永久痕迹，而合并写会
+	 * 对**磁盘上所有墓碑**执行删除。召回若只是从内存里删掉墓碑，下一次落盘时磁盘那份
+	 * 又会把人删掉（单测实测：召回成功、刷新后不见）。所以召回记一笔「他回来过」，
+	 * 合并时以它为准把墓碑让位。
+	 */
+	revived?: Record<string, number>;
+	/**
+	 * 已经正式离职（召回窗口过了）的名字 → 时间。
+	 *
+	 * 暂离表也走合并写，只从内存里删一条会在这轮落盘时被磁盘那份并回来
+	 * （「过期已清」却仍可召回）。所以过期要显式记一笔，合并时据此过滤。
+	 */
+	archived?: Record<string, number>;
+	/**
+	 * 已解散的部门名 → 时间。
+	 *
+	 * 部门表同样是并集合并：解散只从内存删，落盘时磁盘上那份会回来，
+	 * 于是「已解散」的部门里又出现了成员。显式记一笔，合并时据它过滤。
+	 */
+	dissolvedDep?: Record<string, number>;
+}
+
+/**
+ * 暂离记录。
+ *
+ * 「解雇」在产品上等于**暂离**：人从花名册上下来、活停了，但身份和会话还留着，
+ * 30 分钟内 boss 可以召回（还回原部门、原代号、原会话）；逾期就真的离职，
+ * 只剩历史报告与交接文件可查。
+ *
+ * 为什么把整份 `Member` 快照存下来而不是只存名字：召回要恢复的是同一个人的
+ * 身份（codename / role / department / generation / sessionFile），只留名字的话
+ * 召回等于重新招一个人，他会继承不到自己的会话，也就等于换了个人。
+ */
+export interface RecallEntry {
+	/** 暂离的成员名（也是解雇时的名字）。 */
+	name: string;
+	/** 完整的成员快照：召回时原样放回花名册。 */
+	member: Member;
+	/** 解雇（暂离）时间。 */
+	firedAt: number;
+	/** 召回截止点（毫秒），默认 firedAt + 30 分钟；过期即自动离职。 */
+	deadline: number;
+	/** 为什么走：个人解雇 / 部门解散。 */
+	reason: "fire" | "suspend";
+	/** 部门解散时记下原部门，整部门召回要用它。 */
+	department?: string;
 }
 
 export interface MemberStatus {

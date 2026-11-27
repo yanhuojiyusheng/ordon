@@ -5,5 +5,6 @@
 ## 文件与约定
 
 - [team.ts](team.ts) 管理花名册、批量增删和共享黑板。花名册写入走 `saveTeam`，保留原子写入、版本号和删除标记合并语义。
-- [hire.ts](hire.ts) 计算雇佣额度与审批结果。[authz.ts](authz.ts) 判断操作权限和部门归属。
+- [hire.ts](hire.ts) 计算雇佣额度与审批结果（`evaluateHire()` 的三要素：`allowed` / `needsApproval` / `smallQuota`）。[approval.ts](approval.ts) 管首次组队的待处理申请：`HireRequest` 落盘到 `.pi/steward/approval.json`，状态 `pending` / `approved` / `rejected`，等多久都有效（旧实现用 300s 弹框，重启即丢）。[authz.ts](authz.ts) 判断操作权限和部门归属。
+- [department.ts](department.ts) 管部门：`createDepartment()`（建部必须带在岗部长）、`appointManager()`（补任）、`checkDepartments()`（建部规则）、`alignDepartments()`（成员表为唯一真相，重算部门的成员索引）、`migrateDirect()`（把老的兜底部门 `general` 迁成直属 boss）。**空字符串 = 直属 boss**，不存在兜底部门。
 - [types.ts](types.ts) 定义角色、花名册和成员状态等共享类型，以及默认配置。

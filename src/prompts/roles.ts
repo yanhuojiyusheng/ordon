@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import type { Member, Role, Team } from "../team/types.js";
+import { departmentBy, departmentOf } from "../team/department.js";
 import { readPromptTemplate } from "./template.js";
 
 const MEMBER_RULES = readPromptTemplate("./rules/member.md");
@@ -21,11 +22,16 @@ export const DEFAULT_ROLE_PERSONAS: Record<Exclude<Role, "boss">, string> = {
 	manager: readPromptTemplate("./personas/manager.md"),
 };
 
-/** 成员的默认直属上级：部门有主管则报给主管，否则直报 boss。 */
+/**
+ * 成员的默认直属上级：部门有主管则报给主管，否则直报 boss。
+ *
+ * 部长空缺（原部长已离任、还没补任）时也返回 "boss" —— 报告不会掉进空洞：
+ * `deliverReport()` 会把面向该部门的汇报落盘，补任后按序交接（`src/workflow/handover.ts`）。
+ */
 export function upOf(team: Team, member: Member): string {
 	if (member.role === "manager" || member.role === "boss") return "boss";
-	const manager = team.departments.find((d) => d.name === (member.department || "general"))?.manager;
-	return manager || "boss";
+	const dept = departmentBy(team, departmentOf(member));
+	return dept?.manager || "boss";
 }
 
 /** 读取 `.pi/steward/agents/<name>.md`；文件不存在或仅空白时返回 undefined。 */
@@ -52,21 +58,28 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
  * 3. 成员人设层：若 `.pi/steward/agents/<name>.md` 存在且与角色文件不同，继续叠加。
  */
 export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): string {
-	const dept = member.department || "general";
+	const dept = departmentOf(member);
+	// 首行必须说清身份：在哪个部门，或者直属 boss（任务 2 的验收点）。
+	// 整句由代码拼，模板里只留占位：中文的「部门」「直属」前后空格很难统一，
+	// 让每个分支自己带空格就会拼出「你是boss 直属的成员。」这种句子。
+	const where = dept ? `「${dept}」部门` : "boss 直属";
+	const identity = dept ? `你是「${dept}」部门的成员。` : "你是 boss 直属的成员。";
 	const up = upOf(team, member);
 	const roleRules = member.role !== "boss" && Object.hasOwn(ROLE_RULES, member.role)
-		? `${ROLE_RULES[member.role].replaceAll("{{department}}", () => dept)}\n`
+		? `${ROLE_RULES[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
 		: "";
 	const values = {
 		name: member.name,
 		codename: member.codename,
 		role: member.role,
-		department: dept,
+		department: dept || "无",
+		where,
+		identity,
 		up,
 		roleRules,
 	};
 	const rules = MEMBER_RULES.replace(
-		/\{\{(name|codename|role|department|up|roleRules)\}\}/g,
+		/\{\{(name|codename|role|department|where|identity|up|roleRules)\}\}/g,
 		(_match, key: keyof typeof values) => values[key],
 	);
 	const lines = [rules];

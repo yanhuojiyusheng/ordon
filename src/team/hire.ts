@@ -65,78 +65,15 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 	return { allowed: true, needsApproval: true, smallQuota, reason: `batch ${batch}: ${why}` };
 }
 
-/** 审批结果记录，用于落盘/面板/日志。 */
+/** 审批结果记录，用于面板/日志。用户拒绝与否不在这里——那是 `HireRequest.status`。 */
 export interface ApprovalRecord {
 	kind: "hire";
 	/** 本批次的成员名。 */
 	member: string;
-	/** 本批次全员（含 codename），面板上列给人看。 */
+	/** 本批次全员，面板上列给人看。 */
 	batch: string[];
 	requestedAt: number;
-	outcome: "auto-approved" | "approved" | "denied-by-user" | "denied-by-timeout" | "refused-by-cap";
+	/** `auto-approved` = 小额度免审；`approved` = 用户批准了持久化申请。 */
+	outcome: "auto-approved" | "approved";
 	detail: string;
-}
-
-/**
- * 招人前的最后一道闸（支持批次）。
- *
- * 一次调用只最多弹**一个**框，文案里列清本批全员：阈值按「批次总量」算，
- * 所以招 3 个人也只问一次。
- *
- * `confirm` 返回 `true`/`false` 表示用户的选择，返回 `undefined` 表示超时或没有 UI。
- * 超时按「只在小额度内自批」处理——默认阈值下，命中阈值的请求就意味着超出小额度，因此超时即拒绝。
- */
-export async function requestHireApproval(
-	team: Team,
-	config: StewardConfig,
-	members: Array<{ name: string; codename?: string }>,
-	confirm: (title: string, message: string, timeoutMs: number) => Promise<boolean | undefined>,
-): Promise<{ verdict: HireVerdict; record: ApprovalRecord }> {
-	const names = members.map((m) => m.name);
-	const labeled = members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name));
-	const verdict = evaluateHire(team, config, names.length);
-	const base = { kind: "hire" as const, member: names.join(", "), batch: names, requestedAt: Date.now() };
-
-	if (!verdict.allowed) {
-		return { verdict, record: { ...base, outcome: "refused-by-cap", detail: verdict.reason } };
-	}
-	if (!verdict.needsApproval) {
-		return { verdict, record: { ...base, outcome: "auto-approved", detail: verdict.reason } };
-	}
-
-	const seconds = Math.round(config.approvalTimeoutMs / 1000);
-	const current = Object.keys(team.members).length;
-	const title =
-		current === 0
-			? `组建团队：招 ${names.length} 人？`
-			: names.length === 1
-				? `招 ${labeled[0]}？`
-				: `招 ${names.length} 人？`;
-	const reason = current === 0 ? "初始团队需要你点头" : verdict.reason;
-	const ok = await confirm(
-		title,
-		`${labeled.join("、")}\n${reason}（队伍 ${current} → ${current + names.length} 人）。${seconds} 秒不选则拒绝。`,
-		config.approvalTimeoutMs,
-	);
-
-	if (ok === true) {
-		return { verdict, record: { ...base, outcome: "approved", detail: verdict.reason } };
-	}
-	if (ok === false) {
-		return {
-			verdict: { ...verdict, allowed: false, reason: "rejected by user" },
-			record: { ...base, outcome: "denied-by-user", detail: verdict.reason },
-		};
-	}
-	// 超时 / 无 UI：降级——只在小额度内能自批。
-	if (verdict.smallQuota) {
-		return {
-			verdict,
-			record: { ...base, outcome: "auto-approved", detail: `${verdict.reason} (approved after ${seconds}s timeout, small quota)` },
-		};
-	}
-	return {
-		verdict: { ...verdict, allowed: false, reason: `approval timed out after ${seconds}s and request exceeds small quota` },
-		record: { ...base, outcome: "denied-by-timeout", detail: `${verdict.reason} (timeout, beyond small quota)` },
-	};
 }

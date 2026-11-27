@@ -28,6 +28,10 @@ const SUBCOMMANDS = new Set([
 	"reset",
 	"delivery",
 	"switch",
+	"approve",
+	"reject",
+	"dept",
+	"recall",
 	"plan",
 	"worktree",
 ]);
@@ -108,7 +112,8 @@ export function toolCallArgs(record: ToolCallRecord): Record<string, unknown> | 
 
 function parseHireArgs(args: string[]): Array<{ name: string; codename?: string; role: "boss" | "manager" | "worker" | "reviewer" | "planner"; department?: string }> {
 	const out: Array<{ name: string; codename?: string; role: "boss" | "manager" | "worker" | "reviewer" | "planner"; department?: string }> = [];
-	let department = "general";
+	// 默认直属 boss（空部门）；要进部门就显式写 --dept（那个部门得先由 boss 建起来）。
+	let department = "";
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i] ?? "";
 		if (arg === "--部门" || arg === "--dept") {
@@ -179,14 +184,39 @@ export interface StewardCommandDeps {
 		costReport(): Array<{ who: string; tokens: number; cost: number }>;
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
+		/**
+		 * 把「用户本人说的话」原样送到 boss 那边。
+		 *
+		 * 焦点切到成员、又还不能派活（收尾中、成员没入册）时用它兜底。
+		 * 不能拿 `bypass:` 冒充用户：对话框会显示成「用户说」，模型也会把它当成用户的
+		 * 正式指令——e2e 里 switch 之后那声招呼就这么被当成任务派了出去，
+		 * 真正的「改 README」从没发生（两条红）。
+		 */
+		/** 把系统消息塞进 boss 会话并叫醒它（批准/拒绝雇佣之后必须用）。 */
+		announceToBoss(text: string): void;
 		config: { bossDelivery: string };
 		paths: { config: string; plan: string; planDraft: string; root: string };
 		blockedByDraft(): string | undefined;
+		hireBlock(): string | undefined;
 		draftPhase: string;
 		currentDraft: import("../workflow/plan.js").PlanDraft | undefined;
 		setTask(task: string | undefined): void;
 		hire(inputs: Array<{ name: string; codename?: string; role: ReturnType<typeof parseRole>; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
+		// 首批组队审批：待处理申请 + 用户明确的批准/拒绝（持久化，重启后仍可处理）。
+		pendingApproval(): { id: string; first: boolean; requestedAt: number; reason: string; members: Array<{ name: string; codename?: string }> } | undefined;
+		// 部门：只有 boss 能建部、换部长（部长必须已在岗）。
+		createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string }>;
+		appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }>;
+		departmentLines(): Array<{ name: string; manager: string; members: string[]; vacancy: boolean }>;
+		// 暂离与召回：解散部门返回归档路径，召回只校验在岗硬上限。
+		suspendDepartment(department: string, note?: string): Promise<{ ok: boolean; message: string; archive?: string }>;
+		recall(target: string, options?: { department?: boolean }): Promise<{ ok: boolean; message: string }>;
+		recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }>;
+		directMembers(): string[];
+		codenameOf(name: string): string;
+		approveHire(): Promise<{ ok: boolean; message: string }>;
+		rejectHire(note?: string): { ok: boolean; message: string };
 		drain?(): Promise<{ drained: number; abandoned: string[] }>;
 		// 并行写任务的隔离 checkout（list / show / merge / drop）。
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
@@ -265,6 +295,15 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				}
 				case "status": {
 					const rows = runtime.lines();
+					const pending = runtime.pendingApproval();
+					if (pending) {
+						const who = pending.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、");
+						ctx.ui.notify(
+							`待处理：${pending.first ? "首批" : ""}雇佣申请 ${pending.id}（${new Date(pending.requestedAt).toLocaleString()}）\n${who}\n${pending.reason}\n用 /steward approve 通过，/steward reject 拒绝。`,
+							"warning",
+						);
+						if (rows.length === 0) return;
+					}
 					if (rows.length === 0) {
 						ctx.ui.notify("团队为空", "info");
 						return;
@@ -273,11 +312,97 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						rows
 							.map(
 								(r) =>
-									`${r.codename}(${r.name}) · ${r.role}/${r.department} · ${r.state}${r.currentTool ? ` · ${r.currentTool}` : ""}`,
+									`${r.codename}(${r.name}) · ${r.role}/${r.department || "boss 直属"} · ${r.state}${r.currentTool ? ` · ${r.currentTool}` : ""}`,
 							)
 							.join("\n"),
 						"info",
 					);
+					return;
+				}
+				case "dept": {
+					// /steward dept                     → 列部门
+					// /steward dept new <名> <部长>     → 建部（唯 boss 能做）
+					// /steward dept lead <名> <部长>    → 部长离任后补任
+					const action = rest[0] ?? "";
+					if (!action) {
+						const depts = runtime.departmentLines();
+						const direct = runtime.directMembers();
+						const lines = depts.map(
+							(d) =>
+								`「${d.name}」· ${d.vacancy ? "（部长空缺，用 /steward dept lead " + d.name + " <成员> 补任）" : `部长 ${d.manager}`} · ${d.members.join("、") || "（无成员）"}`,
+						);
+						lines.push(`boss 直属 · ${direct.length ? direct.map((n) => runtime.codenameOf(n) + `(${n})`).join("、") : "（无）"}`);
+						ctx.ui.notify(lines.join("\n"), "info");
+						return;
+					}
+					if (action === "suspend" || action === "dissolve") {
+						const [, name, ...note] = rest;
+						if (!name) {
+							ctx.ui.notify("用法：/steward dept suspend <部门名> [说明]", "warning");
+							return;
+						}
+						const ok = await ctx.ui.confirm(
+							`解散「${name}」`,
+							"整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。继续？",
+						);
+						if (!ok) {
+							ctx.ui.notify("已取消", "info");
+							return;
+						}
+						const result = await runtime.suspendDepartment(name, note.join(" ").trim());
+						ctx.ui.notify(result.message, result.ok ? "info" : "error");
+						return;
+					}
+					if (action === "new" || action === "lead") {
+						const [, name, who] = rest;
+						if (!name || !who) {
+							ctx.ui.notify(`用法：/steward dept ${action} <部门名> <成员名>`, "warning");
+							return;
+						}
+						const result = action === "new" ? await runtime.createDepartment(name, who) : await runtime.appointManager(name, who);
+						ctx.ui.notify(result.message, result.ok ? "info" : "error");
+						return;
+					}
+					ctx.ui.notify(`不认识的子命令：dept ${action}（用 new / lead，或不带参数看列表）`, "warning");
+					return;
+				}
+				case "recall": {
+					// /steward recall <name|codename>      → 召回一个人
+					// /steward recall --dept <部门>        → 整部门召回
+					// /steward recall                      → 列出还能召回的人与剩余时间
+					const deptIndex = rest.findIndex((arg) => arg === "--dept" || arg === "--部门");
+					if (deptIndex >= 0) {
+						const name = rest[deptIndex + 1];
+						if (!name) {
+							ctx.ui.notify("用法：/steward recall --dept <部门名>", "warning");
+							return;
+						}
+						const result = await runtime.recall(name, { department: true });
+						ctx.ui.notify(result.message, result.ok ? "info" : "error");
+						return;
+					}
+					const target = rest.find((arg) => !arg.startsWith("--"));
+					if (!target) {
+						const list = runtime.recalls();
+						if (list.length === 0) {
+							ctx.ui.notify("没有待召回的成员（暂离窗口 30 分钟，过期的已自动离职）", "info");
+							return;
+						}
+						const now = Date.now();
+						ctx.ui.notify(
+							list
+								.map((entry) => {
+									const left = Math.max(0, Math.round((entry.deadline - now) / 60000));
+									const where = entry.department || "boss 直属";
+									return `${entry.codename}(${entry.name}) · ${where} · ${entry.reason === "suspend" ? "部门解散" : "个人解雇"} · 还剩 ${left} 分钟`;
+								})
+								.join("\n"),
+							"info",
+						);
+						return;
+					}
+					const result = await runtime.recall(target);
+					ctx.ui.notify(result.message, result.ok ? "info" : "error");
 					return;
 				}
 				case "hire": {
@@ -287,6 +412,28 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					}
 					const result = await runtime.hire(parseHireArgs(rest));
 					ctx.ui.notify(result.message, result.ok ? "info" : "error");
+					return;
+				}
+				case "approve": {
+					const result = await runtime.approveHire();
+					ctx.ui.notify(result.message, result.ok ? "info" : "error");
+					// 叫醒 boss：批准只改花名册，不会自己触发它的一轮。
+					// 不叫醒的话它会一直等着（e2e 实测：批准后 boss 坐住，任务从未派出）。
+					if (result.ok) {
+						runtime.announceToBoss(
+							`[审批通过] 首批雇佣申请已获用户批准，成员现在在岗。按已确认的计划开始派活（talk），不要再调 hire，也不要问用户要批准。`,
+						);
+					}
+					return;
+				}
+				case "reject": {
+					const result = runtime.rejectHire(restText.trim() || "用户拒绝");
+					ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+					if (result.ok) {
+						runtime.announceToBoss(
+							`[审批被拒] 用户拒绝了首批雇佣申请${restText.trim() ? `（理由：${restText.trim()}）` : ""}。不要绕过审批开工：把计划改成用户能接受的样子，重新 propose_plan 请用户确认。`,
+						);
+					}
 					return;
 				}
 				case "delivery": {
@@ -598,7 +745,7 @@ export default function (pi: ExtensionAPI) {
 					department: Type.Optional(
 						Type.String({
 							description:
-								"部门名（按任务内容起，如 docs / review / core），默认 general。general 是兜底名，别当默认值用；同一部门只能有一个 manager",
+								"部门名（按任务内容起，如 docs / review / core）。留空 = 直属 boss。进一个新部门时这一批里必须带 role: \"manager\" 的部长，否则整批被拒",
 						}),
 					),
 					persona: Type.Optional(
@@ -614,7 +761,8 @@ export default function (pi: ExtensionAPI) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
 			// 草案期硬拦：先交编制计划、拿到用户确认，才能招人（仿 /goal 拦 create_goal）。
-			const blocked = runtime.blockedByDraft();
+			// 首批未入册时 hire 必须放行 —— 它正是「去申请组队」的那个动作。
+			const blocked = runtime.hireBlock();
 			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
 			const result = await runtime.hire(
 				params.members.map((m) => ({
@@ -843,6 +991,9 @@ export default function (pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
+			// 首批没入册时不许收尾：审批还在等用户，这时「收尾」等于把申请留在磁盘上没人管。
+			const blocked = runtime.firstBatchBlock();
+			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
 			runtime.finish();
 			const summary = params.summary?.trim();
 			return {

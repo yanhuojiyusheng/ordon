@@ -80,6 +80,12 @@ const ROLE_SET = new Set<Role>(["boss", "manager", "worker", "reviewer", "planne
 const SELF_OWNERS = new Set(["boss", "me", "self", "我"]);
 
 /** 把模型给的东西收成合法草案：缺字段补默认值，别让一次小失误整单失败。 */
+/** 草案里的部门名：空格/兜底名都归成「直属 boss」（空串）。 */
+function normDept(raw: unknown): string {
+	const text = String(raw ?? "").trim();
+	return text === "general" || text === "全局" || text === "默认" ? "" : text;
+}
+
 export function normalizeDraft(raw: unknown, task: string): PlanDraft {
 	const input = (raw ?? {}) as Partial<PlanDraft>;
 	const members = Array.isArray(input.members) ? input.members : [];
@@ -94,7 +100,8 @@ export function normalizeDraft(raw: unknown, task: string): PlanDraft {
 				name,
 				codename: String(member.codename ?? name).trim() || name,
 				role: ROLE_SET.has(member.role as Role) ? (member.role as Role) : "worker",
-				department: String(member.department ?? "general").trim() || "general",
+				// 空部门 = 直属 boss（旧数据里的 "general" 也归到这里）。
+				department: normDept(member.department),
 				responsibility: String(member.responsibility ?? "").trim(),
 			};
 		}),
@@ -203,7 +210,7 @@ export function renderPlanMarkdown(draft: PlanDraft, confirmedAt: string): strin
 		lines.push("- （这份计划不含新增成员）");
 	} else {
 		for (const m of draft.members) {
-			lines.push(`- **${m.codename}**（\`${m.name}\`）· ${m.role}/${m.department}`);
+			lines.push(`- **${m.codename}**（\`${m.name}\`）· ${m.role}/${m.department || "boss 直属"}`);
 			lines.push(`  - 负责：${m.responsibility}`);
 		}
 	}
@@ -247,7 +254,7 @@ export function renderPlanConfirmation(draft: PlanDraft): string[] {
 	lines.push("", `成员（${draft.members.length}）：`);
 	if (draft.members.length === 0) lines.push("  · 无（沿用现有团队）");
 	for (const m of draft.members) {
-		lines.push(`  · ${m.codename}(${m.name}) · ${m.role}/${m.department}`);
+		lines.push(`  · ${m.codename}(${m.name}) · ${m.role}/${m.department || "boss 直属"}`);
 		if (m.responsibility) lines.push(`    负责：${m.responsibility}`);
 	}
 	lines.push("", `计划（${draft.steps.length} 步）：`);

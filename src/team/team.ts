@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
-import type { Department, Member, MemberStatus, Role, Team } from "./types.js";
+import type { Department, Member, MemberStatus, RecallEntry, Role, Team } from "./types.js";
 
 /** team.json 结构不合法时抛出。 */
 export class TeamError extends Error {
@@ -16,7 +16,7 @@ export class TeamError extends Error {
 
 /** 建目录，幂等。 */
 export function ensureDirs(paths: StewardPaths): void {
-	for (const dir of [paths.root, paths.agents, paths.status, paths.reports, paths.notes, paths.sessions]) {
+	for (const dir of [paths.root, paths.agents, paths.status, paths.reports, paths.notes, paths.sessions, paths.archive]) {
 		mkdirSync(dir, { recursive: true });
 	}
 	// 共享黑板：空文件即可，boss 第一次写时再填内容。
@@ -94,6 +94,7 @@ export function saveTeam(paths: StewardPaths, team: Team): void {
 	}
 	const next = mergeTeam(team, disk);
 	writeJsonAtomic(paths.team, next);
+	team.recalls = next.recalls;
 	team.members = next.members;
 	team.departments = next.departments;
 	team.retired = next.retired;
@@ -113,20 +114,85 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	for (const [name, member] of Object.entries(memory.members)) members[name] = member;
 	for (const [name, member] of Object.entries(disk.members)) {
 		const mine = members[name];
-		members[name] = mine ? { ...mine, ...member } : member;
+		if (!mine) {
+			members[name] = member;
+			continue;
+		}
+		// 两边都有：磁盘那份更可能是另一个进程刚写的（M6 要保留它），
+		// 但**部门归属只在同一侧整份数据里自洽**：如果我刚把这个人调了部门，
+		// 磁盘上的旧 "general"/旧部门会把调动抹掉，而成员表与部门索引就对不上了。
+		// 所以：归属取内存里的那份（调动是本进程刚发生的事实），其余字段磁盘优先。
+		members[name] = { ...mine, ...member, department: mine.department };
 	}
 	// 解雇是显式的：只有墓碑能让人消失，否则「内存里没有」可能只是拿着旧快照（M6）。
 	const tombstones = { ...(disk.tombstones ?? {}), ...(memory.tombstones ?? {}) };
+	// 召回过的名字不再算墓碑：磁盘上那条旧墓碑必须让位于「有人把他请回来了」这个更新的事实。
+	// 同理要从 `retired` 里退代次吗？不用 —— 代次只增不减，召回用的是原 session 文件，
+	// 不依赖 retired 的数值。
+	const revived = { ...(disk.revived ?? {}), ...(memory.revived ?? {}) };
+	for (const name of Object.keys(revived)) {
+		delete tombstones[name];
+		delete members[name];
+	}
 	for (const name of Object.keys(tombstones)) delete members[name];
-	const departments = disk.departments.length >= memory.departments.length ? disk.departments : memory.departments;
+	for (const name of Object.keys(revived)) {
+		const back = memory.members[name] ?? disk.members[name];
+		if (back) members[name] = back;
+	}
+	// 部门也取并集：以前按「谁多取谁」，于是内存里刚 `createDepartment()` 的那个部门
+	// 会被磁盘上更长的旧数组整片覆盖 —— 建部成功了，落盘却少了它，重启后部门消失。
+	const dissolvedDep = { ...(disk.dissolvedDep ?? {}), ...(memory.dissolvedDep ?? {}) };
+	const departments = disk.departments.filter((d) => !Object.hasOwn(dissolvedDep, d.name));
+	for (const dept of memory.departments) {
+		const seen = departments.find((d) => d.name === dept.name);
+		if (!seen) {
+			departments.push(dept);
+			continue;
+		}
+		// 同名：成员以内存那份为准（它刚做过调岗），部长按「非空优先」——
+		// 补任是内存里发生的新事实，而磁盘上的空值只能是更旧的、或另一侧的离任。
+		seen.members = Array.from(new Set([...(seen.members ?? []), ...(dept.members ?? [])]));
+		seen.manager = dept.manager || seen.manager;
+	}
 	return {
 		...disk,
 		members,
 		departments,
 		tombstones,
 		retired: { ...(memory.retired ?? {}), ...(disk.retired ?? {}) },
+		// 暂离表同样取并集：召回窗口按实际时间算，丢了就等于把人提前开除；
+		// 同一个名字两边都有时取**更晚的截止点**（宽限更长，不给用户制造意外离职）。
+		recalls: mergeRecalls(
+			memory.recalls,
+			disk.recalls,
+			{ ...(disk.archived ?? {}), ...(memory.archived ?? {}) },
+			{ ...(disk.revived ?? {}), ...(memory.revived ?? {}) },
+		),
+		revived,
+		// 归档与解散同样是「显式消失」：取并集，让磁盘上的旧记录让位。
+		archived: { ...(disk.archived ?? {}), ...(memory.archived ?? {}) },
+		dissolvedDep,
 		revision,
 	};
+}
+
+/** 暂离记录并集：同名取更晚的截止点，已正式归档的名字过滤掉。 */
+function mergeRecalls(
+	mine: RecallEntry[] | undefined,
+	theirs: RecallEntry[] | undefined,
+	archived: Record<string, number> | undefined,
+	revived: Record<string, number> | undefined,
+): RecallEntry[] | undefined {
+	const byName = new Map<string, RecallEntry>();
+	for (const entry of [...(theirs ?? []), ...(mine ?? [])]) {
+		if (archived && Object.hasOwn(archived, entry.name)) continue;
+		// 已召回的也别再并回来：他已经在花名册上了。
+		if (revived && Object.hasOwn(revived, entry.name) && (mine ?? []).every((item) => item.name !== entry.name)) continue;
+		const seen = byName.get(entry.name);
+		if (!seen || entry.deadline > seen.deadline) byName.set(entry.name, entry);
+	}
+	const list = [...byName.values()];
+	return list.length > 0 ? list : undefined;
 }
 
 /** 找成员，找不到返回 undefined。 */
@@ -137,8 +203,16 @@ export function findMember(team: Team, name: string): Member | undefined {
 /**
  * 雇佣一名成员。
  *
- * 同时做三件事：往 members 表登记、把它加进部门（部门不存在就建一个以 manager
- * 命名的部门）、为它预留一个 session 路径。session 文件此时不创建，首次派活时才出现。
+ * 同时做三件事：往 members 表登记、按 `department` 把它放进部门、为它预留一个
+ * session 路径。session 文件此时不创建，首次派活时才出现。
+ *
+ * `department` 留空 = 直属 boss，不进任何部门（旧版本这里默认 "general"，
+ * 于是「谁都不属于」和「属于 general」分不清）。
+ *
+ * 进一个**不存在**的部门时，部门会建成「部长空缺」状态，而不是抓第一个进门的
+ * 人当部长：先招工人再招主管这种顺序很常见，让工人暂代主管会让它的上报
+ * 投给自己（旧实现就有这个毛病）。真正建部由 boss 走 `createDepartment()`，
+ * 或在同一批里带上 manager（`checkDepartments()` 把关）。
  */
 export function hireMember(
 	team: Team,
@@ -152,7 +226,7 @@ export function hireMember(
 		name,
 		codename: assertCodename(input.codename, name),
 		role: input.role,
-		department: input.department,
+		department: (input.department ?? "").trim(),
 		hiredAt: new Date().toISOString(),
 		// 代次：同一个名字第几次被用（报告 H3）。新人拿新代次 → 新 session 文件。
 		generation: (team.retired?.[name] ?? 0) + 1,
@@ -160,19 +234,19 @@ export function hireMember(
 	};
 	team.members[name] = member;
 	if (team.tombstones) delete team.tombstones[name];
+	// 同名重招是新人：把「已正式离职」的记号摘掉，否则他下次被解雇时召回窗口会被过滤掉。
+	if (team.archived) delete team.archived[name];
 
-	let dept = team.departments.find((d) => d.name === input.department);
-	if (!dept) {
-		dept = {
-			name: input.department,
-			manager: input.manager ?? name,
-			members: [name],
-		} satisfies Department;
-		team.departments.push(dept);
-	} else if (!dept.members.includes(name)) {
-		dept.members.push(name);
+	if (member.department) {
+		let dept = team.departments.find((d) => d.name === member.department);
+		if (!dept) {
+			// 新部门：部长留空（等 boss 补任），除非这一批里明确带了 manager。
+			dept = { name: member.department, manager: input.manager ?? "", members: [] } satisfies Department;
+			team.departments.push(dept);
+		}
+		if (!dept.members.includes(name)) dept.members.push(name);
+		if (input.manager) dept.manager = input.manager;
 	}
-	if (input.manager) dept.manager = input.manager;
 
 	return member;
 }
@@ -198,10 +272,9 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 
 	for (const dept of team.departments) {
 		dept.members = dept.members.filter((m) => m !== name);
-		// 主管被解雇时，部门暂时无主管，由 boss 之后补任。
+		// 部长离任：部门留着但暂时空缺，等 boss 补任或解散（任务 3 的交接靠它认路）。
 		if (dept.manager === name) dept.manager = "";
 	}
-	team.departments = team.departments.filter((d) => d.members.length > 0 || d.manager !== "");
 
 	// 状态文件是运行痕迹，跟着花名册一起清；session 文件保留。
 	const status = statusFile(paths, name);
@@ -252,6 +325,111 @@ export function fireMembers(team: Team, paths: StewardPaths, names: string[]): M
 		if (!team.members[name]) throw new TeamError(`unknown member: ${name}`, paths.team);
 	}
 	return names.map((name) => fireMember(team, paths, name));
+}
+
+/** 召回窗口：30 分钟（产品规则，按实际时间算，随项目保存）。 */
+export const RECALL_WINDOW_MS = 30 * 60 * 1000;
+
+function pruneRecalls(team: Team, now: number): Team["recalls"] {
+	const list = (team.recalls ?? []).filter((entry) => entry.deadline > now);
+	return list.length > 0 ? list : undefined;
+}
+
+/** 记一条暂离（解雇入口调用）。同一个名字重复暂离时保留最新那份。 */
+export function addRecall(
+	team: Team,
+	member: Member,
+	reason: "fire" | "suspend",
+	options: { windowMs?: number; now?: number } = {},
+): RecallEntry {
+	const now = options.now ?? Date.now();
+	const deadline = now + (options.windowMs ?? RECALL_WINDOW_MS);
+	const entry: RecallEntry = {
+		name: member.name,
+		member,
+		firedAt: now,
+		deadline,
+		reason,
+		...(member.department ? { department: member.department } : {}),
+	};
+	const rest = (team.recalls ?? []).filter((item) => item.name !== member.name && item.deadline > now);
+	team.recalls = [...rest, entry];
+	return entry;
+}
+
+/** 当前仍在窗口内的暂离记录（顺带清掉过期的）。 */
+export function recallsOf(team: Team, now = Date.now()): RecallEntry[] {
+	const list = pruneRecalls(team, now);
+	team.recalls = list;
+	return list ?? [];
+}
+
+/** 一个成员能不能召回（在窗口内、且花名册上还没有同名的人）。 */
+export function recallable(team: Team, name: string, now = Date.now()): RecallEntry | undefined {
+	return recallsOf(team, now).find((entry) => entry.name === name);
+}
+
+/** 召回：把成员快照放回花名册并补回部门，然后把它从暂离表摘掉。 */
+export function restoreMember(team: Team, entry: RecallEntry): Member {
+	// 不传路径：这只是「名字已经在花名册上」的语义冲突，TeamError 的第二参可为空。
+	if (team.members[entry.name]) throw new TeamError(`member already active: ${entry.name}`, "");
+	const member: Member = { ...entry.member };
+	team.members[member.name] = member;
+	// 墓碑必须显式拔掉：`mergeTeam()` 会对**磁盘上所有墓碑**执行删除，
+	// 只从内存里 delete 的话，下一次落盘时磁盘那份墓碑会把人再删一次 ——
+	// 于是「召回成功」但重启/刷新后他又不见了（单测正是这么失败的）。
+	if (team.tombstones) delete team.tombstones[member.name];
+	team.revived = { ...(team.revived ?? {}), [member.name]: Date.now() };
+	if (member.department) {
+		let dept = team.departments.find((d) => d.name === member.department);
+		if (!dept) {
+			dept = { name: member.department, manager: "", members: [] } satisfies Department;
+			team.departments.push(dept);
+		}
+		if (!dept.members.includes(member.name)) dept.members.push(member.name);
+		if (member.role === "manager" && !dept.manager) dept.manager = member.name;
+	}
+	// 从暂离表摘掉必须显式留痕（`revived`）：合并写会把磁盘上那条暂离记录并回来，
+	// 于是「已召回」的人又出现在可召回名单里（还能被召回第二次）。
+	team.revived = { ...(team.revived ?? {}), [member.name]: Date.now() };
+	team.recalls = (team.recalls ?? []).filter((item) => item.name !== entry.name);
+	if (team.recalls.length === 0) team.recalls = undefined;
+	return member;
+}
+
+/**
+ * 逾期清理：超过召回截止点的暂离记录正式离职（只留历史）。
+ *
+ * 调用点：启动时 + 每次 /steward status / 召回前。返回被正式归档的名字，
+ * 让上层能把「谁已经真的走了」写进回执与面板。
+ */
+export function expireRecalls(team: Team, now = Date.now()): RecallEntry[] {
+	const alive: RecallEntry[] = [];
+	const expired: RecallEntry[] = [];
+	for (const entry of team.recalls ?? []) {
+		if (entry.deadline > now) alive.push(entry);
+		else expired.push(entry);
+	}
+	team.recalls = alive.length > 0 ? alive : undefined;
+	if (expired.length > 0) {
+		const archived = { ...(team.archived ?? {}) };
+		for (const entry of expired) archived[entry.name] = now;
+		team.archived = archived;
+	}
+	return expired;
+}
+
+/** 解散部门（显式记号：合并写时据它把磁盘上的旧部门过滤掉）。 */
+export function dissolveDepartment(team: Team, name: string, now = Date.now()): void {
+	team.departments = team.departments.filter((dept) => dept.name !== name);
+	team.dissolvedDep = { ...(team.dissolvedDep ?? {}), [name]: now };
+}
+
+/** 建部/召回重建部门时先撤掉解散记号。 */
+export function reviveDepartment(team: Team, name: string): void {
+	if (!team.dissolvedDep) return;
+	delete team.dissolvedDep[name];
+	if (Object.keys(team.dissolvedDep).length === 0) team.dissolvedDep = undefined;
 }
 
 /** 写成员状态文件。 */

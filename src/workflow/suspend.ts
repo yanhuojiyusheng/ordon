@@ -1,0 +1,154 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { assertSafeName, type StewardPaths } from "../project/paths.js";
+import type { Member } from "../team/types.js";
+
+/**
+ * 暂离（解雇 / 部门解散）的归档。
+ *
+ * 产品规则：解雇不是「抹掉」，而是**暂离**。人从花名册上下来、手上的活停下来，
+ * 但 30 分钟内 boss 可以把它召回（原部门、原代号、原会话）；逾期才真的离职。
+ * 既然是「暂时」，走的时候就有东西要交接：手上在跑的活干到哪、还有哪些排队没开、
+ * 已经出了哪些报告。这些按「成员＋消息」写进一个文件，**解散操作把路径返回给 boss**，
+ * 召回的人接手时先读它。
+ *
+ * 为什么一个成员一个文件、而不是一个部门一个大文件：召回是逐个/逐个部门进行的，
+ * 一个成员一个文件才能在「只召回其中三个人」时精确地只交那三份；也方便 boss 直接
+ * `read` 某一个人的现场，而不用在几百行里翻。
+ */
+
+/** 归档文件里单条记录的形态（按任务写入，读起来是一条一条的）。 */
+export interface ArchiveTask {
+	taskId?: string;
+	target?: string;
+	text: string;
+	status: "running" | "queued" | "done" | "failed";
+	report?: string;
+	note?: string;
+}
+
+export interface ArchiveFile {
+	version: 1;
+	/** 成员名（文件名同名，已做安全校验）。 */
+	name: string;
+	codename: string;
+	role: string;
+	department: string;
+	/** 为什么离场：个人解雇 / 部门解散。 */
+	reason: "fire" | "suspend";
+	/** 暂离时间与召回截止点（毫秒）。 */
+	firedAt: number;
+	deadline: number;
+	/** 会话文件（召回要恢复的是同一个人，不是同名新人）。 */
+	sessionFile: string;
+	/** 手上正在跑 / 排队中的任务（已停）。 */
+	tasks: ArchiveTask[];
+	/** 已出的报告文件名（只留文件名，内容本来就在 reports/ 里）。 */
+	reports: string[];
+	/** 交接给下一位的说明（boss 或新部长读它）。 */
+	summary: string;
+}
+
+/** 归档文件名：`<name>-<时间戳>.md`（md 方便直接 read，机器读也够）。 */
+export function archiveFile(paths: StewardPaths, name: string, firedAt: number): string {
+	const safe = assertSafeName(name, "member name");
+	return join(paths.archive, `${safe}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
+}
+
+/** 部门解散的归档（整部门一个文件，路径要返回给 boss）。 */
+export function departmentArchiveFile(paths: StewardPaths, department: string, firedAt: number): string {
+	const safe = assertSafeName(department.replace(/[^\w.-]/g, "_"), "department");
+	return join(paths.archive, `dept-${safe}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
+}
+
+/**
+ * 从已有的报告文件里摘出一条交接用的痕迹（暂离的人手上那条活干到哪了）。
+ *
+ * 只读前几行：报告是给人看的，摘取 summary 用不着整份正文，也避免把一大堆
+ * 输出灌进归档（存档是要给人读的）。
+ */
+export function readReportDigest(path: string): { status?: string; result?: string } {
+	try {
+		const text = readFileSync(path, "utf8");
+		const status = /^- status: (.+)$/m.exec(text)?.[1]?.trim();
+		const result = /## Result\n([\s\S]{0,400})/.exec(text)?.[1]?.trim();
+		return { ...(status ? { status } : {}), ...(result ? { result } : {}) };
+	} catch {
+		return {};
+	}
+}
+
+/** 一条消息渲染成 markdown 小节。 */
+function renderTask(task: ArchiveTask, index: number): string {
+	const head = `### ${index + 1}. ${task.status === "running" ? "【跑着的时候被停下】" : task.status === "queued" ? "【排队中，没开始】" : task.status === "failed" ? "【已失败】" : "【已完成】"}${task.taskId ? ` \`${task.taskId}\`` : ""}`;
+	const lines = [head, ""];
+	lines.push(`- 任务：${task.text.replace(/\n/g, " ").slice(0, 400)}`);
+	if (task.report) lines.push(`- 报告：${task.report}`);
+	if (task.note) lines.push(`- 备注：${task.note}`);
+	return lines.join("\n");
+}
+
+/** 把一份归档渲染成 markdown。 */
+export function renderArchive(file: ArchiveFile): string {
+	const lines: string[] = [];
+	lines.push(`# 暂离归档：${file.codename}（${file.name}）`);
+	lines.push("");
+	lines.push(
+		`- 角色：${file.role}｜部门：${file.department || "boss 直属"}`,
+		`- 原因：${file.reason === "suspend" ? "部门解散" : "个人解雇（暂离）"}`,
+		`- 暂离时间：${new Date(file.firedAt).toLocaleString()}`,
+		`- 召回截止：${new Date(file.deadline).toLocaleString()}（${Math.round((file.deadline - file.firedAt) / 60000)} 分钟内可召回，逾期自动离职）`,
+		`- 会话文件：${file.sessionFile}（召回后接着用）`,
+	);
+	if (file.summary) {
+		lines.push("", "## 交接说明", "", file.summary);
+	}
+	if (file.tasks.length > 0) {
+		lines.push("", "## 停下时手上的活", "");
+		file.tasks.forEach((task, index) => lines.push(renderTask(task, index), ""));
+	}
+	if (file.reports.length > 0) {
+		lines.push("## 已出的报告", "");
+		for (const report of file.reports) lines.push(`- ${report}`);
+	}
+	lines.push("");
+	lines.push("> 召回：`/steward recall " + file.name + "`（或整部门 `/steward recall --dept " + (file.department || "…") + "`）。");
+	return lines.join("\n");
+}
+
+/** 写一份归档，返回路径（boss 要能拿到路径）。 */
+export function writeArchive(paths: StewardPaths, file: ArchiveFile): string {
+	mkdirSync(paths.archive, { recursive: true });
+	const path = archiveFile(paths, file.name, file.firedAt);
+	writeFileSync(path, `${renderArchive(file)}\n`, "utf8");
+	return path;
+}
+
+/** 部门解散：整部门一个归档，把所有人的现场合在一份里。 */
+export function writeDepartmentArchive(
+	paths: StewardPaths,
+	department: string,
+	entries: Array<{ file: ArchiveFile; path: string }>,
+	reason: string,
+): string {
+	mkdirSync(paths.archive, { recursive: true });
+	const now = entries[0]?.file.firedAt ?? Date.now();
+	const path = departmentArchiveFile(paths, department, now);
+	const lines: string[] = [`# 部门解散归档：「${department}」`, ""];
+	lines.push(`- 时间：${new Date(now).toLocaleString()}`);
+	lines.push(`- 人数：${entries.length}`);
+	if (reason) lines.push(`- 说明：${reason}`);
+	lines.push("", "## 成员归档", "");
+	for (const entry of entries) {
+		lines.push(`- ${entry.file.codename}（${entry.file.name}）→ ${entry.path}`);
+	}
+	lines.push("");
+	lines.push(`> 整部门召回：\`/steward recall --dept ${department}\``);
+	writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
+	return path;
+}
+
+/** 成员是否还能被召回到某个部门（部门还在就必须是成员；部门解散了则回原部门）。 */
+export function recallTargetOf(member: Member): string {
+	return member.department ?? "";
+}

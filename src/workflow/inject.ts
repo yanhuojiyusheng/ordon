@@ -46,6 +46,15 @@ export interface InjectInput {
 	finished?: boolean;
 	/** 卡死告警（来自 StatusTracker）。 */
 	stalls?: string[];
+	/**
+	 * 首批雇佣申请的状态。
+	 *
+	 * `pending` = 已提交、等用户批准：这时只许调研与修订计划，不许实施；
+	 * `rejected` = 用户拒了：连申请都没有，得先改计划再重交。
+	 */
+	approval?: "pending" | "rejected";
+	/** 待批准申请的名单（一句话，已按代号渲染）。 */
+	approvalWho?: string;
 }
 
 /** 块 + 它属于哪个 scope（scope 变就重锚）。 */
@@ -86,7 +95,7 @@ function oneLine(text: string, limit = TASK_LINE_MAX): string {
  */
 function memberLine(status: MemberStatus, member: Member | undefined, tasks: Map<string, string>): string {
 	const who = member ? `${member.codename}(${member.name})` : status.name;
-	const where = member ? `${member.role}/${member.department}` : "?";
+	const where = member ? `${member.role}/${member.department || "boss 直属"}` : "?";
 	// 注入块里只给工具名（报告 M13）：参数可能是密钥/用户内容，而这段每轮都进模型。
 	const doing = status.currentToolName ? ` · 正在 ${status.currentToolName}` : "";
 	const note = status.note ? ` · ${status.note}` : "";
@@ -137,7 +146,15 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		);
 	}
 	if (members.length === 0) {
-		if (input.planned && input.task) {
+		if (input.approval === "pending") {
+			next.push(
+				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准之前：只做只读调研，可以修订并重交计划；不要实施计划、不要派活、不要调 finish。用户批准（/steward approve）入册后，你就可以亲自执行计划里的任何环节。`,
+			);
+		} else if (input.approval === "rejected") {
+			next.push(
+				"首批雇佣申请被用户拒了，团队仍为空。问清用户不满意的地方，改编制计划后重新 propose_plan 并 hire 提交新申请——不要绕过审批自己开工。",
+			);
+		} else if (input.planned && input.task) {
 			next.push("计划已确认，团队仍为空。若计划缺少拟聘成员，先补全编制并重新提交确认。按已确认的计划调用 hire 走首次雇佣审批，成员入册后再实施。");
 		} else if (!input.planned && input.task) {
 			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
@@ -187,6 +204,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		statuses.map((s) => `${s.name}:${s.state}:${s.currentToolName ?? ""}:${s.taskId ?? ""}`).join(","),
 		board.length,
 		plan.length,
+		input.approval ?? "-",
 	].join("|");
 
 	return { state: lines.join("\n"), scope, pinned: true };
