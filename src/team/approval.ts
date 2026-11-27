@@ -58,7 +58,9 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 		name,
 		...(typeof raw.codename === "string" && raw.codename ? { codename: raw.codename } : {}),
 		role,
-		department: typeof raw.department === "string" && raw.department ? raw.department : "general",
+		// 缺部门 = 直属 boss（空串）。这里不能填 "general"：那个兜底部门已经退役，
+		// 填它会让批准时被 `assertDepartmentName()` 当非法部门名整批拒掉。
+		department: typeof raw.department === "string" ? raw.department.trim() : "",
 		...(typeof raw.persona === "string" && raw.persona ? { persona: raw.persona } : {}),
 	};
 }

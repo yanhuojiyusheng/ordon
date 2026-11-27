@@ -991,8 +991,9 @@ export default function (pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
-			// 首批没入册时不许收尾：审批还在等用户，这时「收尾」等于把申请留在磁盘上没人管。
-			const blocked = runtime.firstBatchBlock();
+			// 首批没入册（或连计划都还没交）时不许收尾：审批还在等用户，
+			// 这时「收尾」等于把申请留在磁盘上没人管、或把没做过的活记成完成。
+			const blocked = runtime.finishBlock();
 			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
 			runtime.finish();
 			const summary = params.summary?.trim();

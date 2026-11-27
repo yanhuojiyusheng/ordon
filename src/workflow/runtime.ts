@@ -368,6 +368,9 @@ export class StewardRuntime {
 	/** 重新读花名册（面板刷新前调用，文件可能被 boss 或人手改过）。 */
 	reload(): Team {
 		this.team = loadTeam(this.paths);
+		// 审批申请也要跟着重读：可能被别的实例/上一轮进程写过（用户也可能手工批准），
+		// 只缓存构造时那一份会让本实例一直卡在「等批准」上。
+		this.approval = loadApproval(this.paths);
 		// 老数据里人人都挂在一个叫 general 的兜底部门上：那时它既表示「默认分组」又
 		// 表示「没有部门」。现在空串才是「直属 boss」，迁移一次，之后层级就不含糊。
 		if (migrateDirect(this.team)) alignDepartments(this.team);
@@ -540,6 +543,10 @@ export class StewardRuntime {
 
 	/** 待用户处理的雇佣申请（没有则 undefined）。跨重启从磁盘读。 */
 	pendingApproval(): HireRequest | undefined {
+		// 磁盘是唯一真相：申请可能被别的实例/上一轮进程写过（用户也可能手工批准）。
+		// 只在构造时读一次会让本实例一直停在「等批准」，而文件早已 approved/rejected。
+		const disk = loadApproval(this.paths);
+		if (disk) this.approval = disk;
 		return this.approval?.status === "pending" ? this.approval : undefined;
 	}
 
@@ -1658,6 +1665,21 @@ export class StewardRuntime {
 		// 没有申请、团队又空着：计划确认了就必须先发起组队（不许绕过审批自己开工）。
 		if (this.phase === "confirmed") {
 			return "计划已确认，但团队还是空的：按计划调 hire 提交首批雇佣申请，等用户批准入册后再实施。";
+		}
+		return undefined;
+	}
+
+	/**
+	 * `finish` 的门禁：收尾比改文件更容易把「什么都没做」记成完成。
+	 *
+	 * 除了既有的草案/首批两道闸，空团队 + `idle`（连计划都还没交）也要拦：
+	 * 那时收尾等于把一张空花名册、没做过的活写成交付。
+	 */
+	finishBlock(): string | undefined {
+		const why = this.blockedByDraft();
+		if (why) return why;
+		if (this.phase === "idle" && Object.keys(this.team.members).length === 0) {
+			return "还没有已确认的计划，团队也空着：先用 propose_plan 交编制计划、等用户确认，再按计划组队并实施，最后才收尾。";
 		}
 		return undefined;
 	}

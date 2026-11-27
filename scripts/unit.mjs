@@ -2992,6 +2992,27 @@ await check("文档口径：审批阈值的三要素与 README 描述一致", as
 });
 
 // 首次组队审批的三条行为（契约：重启后可处理、拒绝后继续拦截、批准入册后放行）。
+await check("门禁：没有计划、团队也空着时，finish 不该把没做过的活记成完成", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-fin-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	// 刚进模式：phase=idle、花名册空 —— 这时收尾等于「什么都没做也算完成」。
+	const why = runtime.finishBlock();
+	assert(why, "空团队 + 没有计划时 finish 应被拦");
+	assert(/propose_plan|编制计划/.test(why), `拦下时要指向下一步：${why}`);
+	// 有成员之后放行（老团队跨任务复用，不该被这条拦住）。
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const runtime2 = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	assert(runtime2.finishBlock() === undefined, `有成员时不该拦：${runtime2.finishBlock()}`);
+	runtime.stop();
+	runtime2.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
 await check("审批：首批申请落盘，重启后仍然待处理", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-a-"));
@@ -3019,6 +3040,37 @@ await check("审批：首批申请落盘，重启后仍然待处理", async () =
 	assert(second.pendingApproval() === undefined, "批准后不该再有待处理申请");
 	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "落盘状态应更新成 approved");
 	second.stop();
+});
+
+await check("审批：别的实例改过审批文件，本实例读盘就能看到；缺部门的申请按直属 boss 批准", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-appr2-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const a = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const asked = await a.hire([{ name: "w1", codename: "阿岩", role: "worker" }]);
+	assert(asked.ok === false, "首批应落申请而不是直接入册");
+	// 手工把审批文件改成 approved（模拟另一个实例/用户自己批准）：旧实现只看内存缓存会一直卡住。
+	const file = JSON.parse(readFileSync(paths.approval, "utf8"));
+	file.status = "approved";
+	file.decidedAt = Date.now();
+	writeFileSync(paths.approval, JSON.stringify(file, null, 2));
+	const b = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	assert(b.pendingApproval() === undefined, "磁盘已批准，本实例不该还认为有待处理申请");
+	assert(b.firstBatchBlock() === undefined, "批准后不该再拦实施");
+	// 落盘的申请里没有 department 时，批准走的是「直属 boss」，不能被 general 整批拒掉。
+	const bare = JSON.parse(readFileSync(paths.approval, "utf8"));
+	for (const member of bare.members) delete member.department;
+	bare.status = "pending";
+	writeFileSync(paths.approval, JSON.stringify(bare, null, 2));
+	const c = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const approved = await c.approveHire();
+	assert(approved.ok, `缺部门的申请应能批准：${approved.message}`);
+	assert(loadTeam(paths).members.w1.department === "", "缺部门 = 直属 boss");
+	a.stop();
+	b.stop();
+	c.stop();
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await check("审批：拒绝后继续拦截实施与派活，团队保持为空", async () => {
