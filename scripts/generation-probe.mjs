@@ -65,6 +65,19 @@ try {
 	const firstPath = join(paths.sessions, "lin.jsonl");
 	const secondPath = join(paths.sessions, "lin.2.jsonl");
 	check("两代会话各写各的文件", firstPath !== secondPath && readFileSync(secondPath, "utf8").length > 0);
+
+	// 扩展必须被 bind：不然 `session_start` 永不触发，挂在它上面的扩展
+	// （Loom 把 provider 指到自己的代理就是这一类）对成员完全失效 ——
+	// 成员的请求会直连上游，外部观测里一条记录都没有。
+	const info = readFileSync(secondPath, "utf8")
+		.split("\n")
+		.filter((line) => line.includes("session_info"))
+		.at(-1);
+	check(
+		"成员会话的 session_info 带上代号与代次（外部观测据此认人）",
+		Boolean(info && info.includes("lin#2")),
+		(info ?? "(没有 session_info)").slice(0, 120),
+	);
 } catch (error) {
 	check("代次探针跑完", false, error.message);
 } finally {

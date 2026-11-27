@@ -24,6 +24,8 @@ export type RackCommand =
 			codename?: string;
 			/** 直属上级：report 默认投给谁。 */
 			up?: string;
+			/** 所属部门（空串 = 直属 boss）：report 带上它，部长离任后前台按它落交接档。 */
+			department?: string;
 	  }
 	/**
 	 * 换掉某个成员会话的工作目录（并行写任务的临时 worktree）。
@@ -32,7 +34,7 @@ export type RackCommand =
 	 * 所以以前把成员指到 worktree 的调用其实从没生效过 —— 会话仍在主目录里写文件。
 	 * rack 收到这条就重建会话（同一 session 文件、同一角色，只是 cwd 换了）。
 	 */
-	| { id: string; type: "cwd"; name: string; cwd: string; sessionFile?: string; role?: Role; systemPrompt?: string; codename?: string; up?: string; generation?: number }
+	| { id: string; type: "cwd"; name: string; cwd: string; sessionFile?: string; role?: Role; systemPrompt?: string; codename?: string; up?: string; department?: string; generation?: number }
 	| { id: string; type: "prompt"; name: string; text: string; streaming?: "steer" | "followUp" }
 	/** 追加一条通知（报告 M5）：只写会话历史，不触发模型调用。 */
 	| { id: string; type: "say"; name: string; text: string }
@@ -59,7 +61,8 @@ export type RackEvent =
 	| { kind: "settled" }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
 	/** 员工调 report 工具：上报一段文字（escalate 表示越级直达 boss）。 */
-	| { kind: "report"; from: string; to: string; text: string; escalate: boolean }
+	/** `department` 是发件人所属部门：部长离任后前台按它把汇报落进该部门的交接档，不丢。 */
+	| { kind: "report"; from: string; to: string; text: string; escalate: boolean; department?: string }
 	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
 	| {
 			kind: "delegate";

@@ -67,6 +67,8 @@ export class RackProcess {
 	/** 成员 → 代号 / 直属上级（report 的落款与默认收件人）。 */
 	private codenames = new Map<string, string>();
 	private ups = new Map<string, string>();
+	/** 成员 → 所属部门（空串 = 直属 boss）；report 帧带出去，供交接落盘。 */
+	private departments = new Map<string, string>();
 	/** 成员 → 代次（报告 H3）：同名重招是新的人，rack 侧据此丢弃旧会话。 */
 	private generations = new Map<string, number>();
 	/** 成员 → 工作目录（缺省是池的 cwd）。并行写任务时指到临时 worktree。 */
@@ -77,6 +79,8 @@ export class RackProcess {
 	private spawning = new Map<string, Promise<void>>();
 	/** 已分配给本进程的成员（含尚未 spawn 的），用于容量规划。 */
 	private assigned = new Set<string>();
+	/** 成员 → 正在被丢弃的旧会话（`spawnMember()` 先等它）。 */
+	private dropping = new Map<string, Promise<void>>();
 
 	/**
 	 * 把成员的工作目录指到别处（并行写任务的临时 worktree）；`undefined` 恢复成池的 cwd。
@@ -108,6 +112,7 @@ export class RackProcess {
 			...(systemPrompt ? { systemPrompt } : {}),
 			codename: this.codenames.get(member) ?? member,
 			up: this.ups.get(member) ?? "boss",
+			department: this.departments.get(member) ?? "",
 			generation: this.generations.get(member) ?? 1,
 		})
 			.then(() => undefined)
@@ -225,10 +230,51 @@ export class RackProcess {
 		return this.dirs.get(member) ?? this.cwd;
 	}
 
+	/**
+	 * 登记「这个成员的旧会话正在被丢弃」。
+	 *
+	 * `spawnMember()` 会先等它：dispose 与 spawn 争同一个名字时，新会话会拿不到自己的
+	 * session 文件，或者旧会话的名字被写进新文件（探针实测）。
+	 */
+	waitDropping(name: string, pending: Promise<void>): void {
+		this.dropping.set(name, pending);
+	}
+
+	/**
+	 * 记下这一代是第几代（spawn 与 cwd 帧都带上它）。
+	 *
+	 * 池里那份 `generations` 只是池自己的账；rack 侧要发帧就得有自己的一份，
+	 * 以前这份从来没被写过，于是**每一代都自称第 1 代**：`session_info` 永远写
+	 * `<代号>#1`，同名重招的两代在外部观测里混成一个人。
+	 */
+	rememberGeneration(name: string, generation: number): void {
+		this.generations.set(name, generation);
+	}
+
 	/** 在本进程里 spawn 一个成员（幂等：并发调用共享同一个 promise）。 */
 	spawnMember(name: string): Promise<void> {
 		const inflight = this.spawning.get(name);
 		if (inflight) return inflight;
+		// 旧会话的 dispose 还没落地时先等它：否则 spawn 与 dispose 抢同一个名字，
+		// 会出现「新会话没有 session 文件」或「旧名字写进新文件」。
+		const dropping = this.dropping.get(name);
+		if (dropping) {
+			// 先删登记再递归：递归里会重新查 `spawning`，留着会让两条 promise 互相等待。
+			this.dropping.delete(name);
+			const next = dropping.catch(() => undefined).then(() => {
+				// 递归调用前把自己从 `spawning` 里摘掉，否则它拿到的是正在等的这条 promise。
+				this.spawning.delete(name);
+				return this.#spawnNow(name);
+			});
+			this.spawning.set(name, next);
+			void next.finally(() => this.spawning.delete(name));
+			return next;
+		}
+		return this.#spawnNow(name);
+	}
+
+	/** 真正发 spawn 帧的那一半（与「等旧会话丢弃」解耦，避免 promise 自环）。 */
+	#spawnNow(name: string): Promise<void> {
 		if (this.spawned.has(name)) return Promise.resolve();
 		const sessionFile = this.sessions.get(name);
 		const role = this.roles.get(name) ?? "worker";
@@ -242,6 +288,7 @@ export class RackProcess {
 			...(systemPrompt ? { systemPrompt } : {}),
 			codename: this.codenames.get(name) ?? name,
 			up: this.ups.get(name) ?? "boss",
+			department: this.departments.get(name) ?? "",
 			generation: this.generations.get(name) ?? 1,
 		})
 			.then(() => {
@@ -264,13 +311,17 @@ export class RackProcess {
 	 */
 	async dropSession(name: string): Promise<void> {
 		if (!this.isUp) return;
+		// 记住「丢弃时这一代挂的是哪个 session 文件」：dispose 是异步的，期间池可能已经
+		// 给同名的人绑好下一代（`bindSession()`），无脑 delete 会把**新**登记一起抹掉，
+		// 下一代于是拿不到 session 文件、写进内存（探针实测：lin.2.jsonl 根本没生成）。
+		const dropped = this.sessions.get(name);
 		try {
 			await this.send({ type: "dispose", name }, 10_000);
 		} catch {
 			// 丢弃失败不阻塞：spawn 时 rack 侧还会按代次再拦一次。
 		} finally {
 			this.spawned.delete(name);
-			this.sessions.delete(name);
+			if (this.sessions.get(name) === dropped) this.sessions.delete(name);
 		}
 	}
 
@@ -375,13 +426,14 @@ export class RackProcess {
 		name: string,
 		role: string,
 		systemPrompt?: string,
-		identity?: { codename?: string; up?: string },
+		identity?: { codename?: string; up?: string; department?: string },
 	): void {
 		this.roles.set(name, role);
 		if (systemPrompt) this.prompts.set(name, systemPrompt);
 		else this.prompts.delete(name);
 		if (identity?.codename) this.codenames.set(name, identity.codename);
 		if (identity?.up) this.ups.set(name, identity.up);
+		if (identity?.department !== undefined) this.departments.set(name, identity.department);
 	}
 
 	/** 进程重拉前，把它承载的 session 全部忘掉，好让 spawn 重新走一遍。 */
@@ -437,9 +489,10 @@ export class RackPool implements Host {
 	private racks = new Map<string, RackProcess>();
 	private memberRack = new Map<string, string>();
 	private memberSession = new Map<string, string>();
-	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string }>();
+	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string }>();
 	/** 成员 → 代次（H3）。换代次时先让 rack dispose 旧会话，避免新人继承旧账。 */
 	private generations = new Map<string, number>();
+
 	/** 成员 → 任务级工作目录（并行写任务的 worktree）。 */
 	private memberDirs = new Map<string, string>();
 	/**
@@ -575,10 +628,13 @@ export class RackPool implements Host {
 	/** 确保成员已在某个 rack 里 spawn 过；进程刚被重拉时会重放 spawn。 */
 	async ensureMember(member: string): Promise<RackProcess> {
 		const rack = this.rackFor(member);
+		// 每次 ensure 都把「最新的」登记重放一遍：`forget()`/`unassign()` 会把 rack 侧
+		// 的旧登记清掉，而池里才是真相（重招后 session 文件与代次都换了）。
 		const sessionFile = this.memberSession.get(member);
 		if (sessionFile) rack.rememberSession(member, sessionFile);
 		const role = this.memberRole.get(member);
-		if (role) rack.rememberRole(member, role.role, role.systemPrompt, { codename: role.codename, up: role.up });
+		if (role) rack.rememberRole(member, role.role, role.systemPrompt, { codename: role.codename, up: role.up, department: role.department ?? "" });
+		rack.rememberGeneration(member, this.generations.get(member) ?? 1);
 		// 先 spawn（或复用）再对齐目录：spawn 只在没会话时发，目录变化另有 `cwd` 帧。
 		await rack.spawnMember(member);
 		const want = this.memberDirs.get(member);
@@ -612,12 +668,14 @@ export class RackPool implements Host {
 	}
 
 	/** 成员的角色、专属 prompt、代号与上级随会话一起记住，进程重拉后照原样重建。 */
-	bindRole(member: string, role: string, systemPrompt?: string, identity?: { codename?: string; up?: string }): void {
+	bindRole(member: string, role: string, systemPrompt?: string, identity?: { codename?: string; up?: string; department?: string }): void {
 		this.memberRole.set(member, {
 			role,
 			...(systemPrompt ? { systemPrompt } : {}),
 			...(identity?.codename ? { codename: identity.codename } : {}),
 			...(identity?.up ? { up: identity.up } : {}),
+			// 部门也随身份走：report 帧带上它，部长离任后前台才能把汇报落到该部门的交接档。
+			...(identity?.department !== undefined ? { department: identity.department } : {}),
 		});
 	}
 
@@ -636,12 +694,16 @@ export class RackPool implements Host {
 	 */
 	bindGeneration(member: string, generation: number): void {
 		const known = this.generations.get(member);
+		this.generations.set(member, generation);
 		if (known !== undefined && known !== generation) {
 			const rackName = this.memberRack.get(member);
 			const rack = rackName ? this.racks.get(rackName) : undefined;
-			void rack?.dropSession(member);
+			rack?.rememberGeneration(member, generation);
+			if (rack) {
+				// 让 rack 侧 spawn 先等 dispose 落地（同名字的 spawn 在 rack 里发生）。
+				rack.waitDropping(member, rack.dropSession(member));
+			}
 		}
-		this.generations.set(member, generation);
 	}
 
 	sessionOf(member: string): string | undefined {
@@ -782,11 +844,16 @@ export class RackPool implements Host {
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
-		rack?.setDir(member, undefined);
+		void rack?.setDir(member, undefined);
 		this.memberSession.delete(member);
 		this.memberRole.delete(member);
 		this.memberDirs.delete(member);
 		this.memberRack.delete(member);
+		// **代次不能在这里删**：`bindGeneration()` 判「代次变了」时才会给 rack 发
+		// `dropSession`（真正 dispose 旧会话）。删掉之后池里认为「从来没这个人」，
+		// 于是不发 dispose，rack 侧 `spawnSession` 看到同名旧会话仍然在跑、代次又对不上，
+		// 就…… 继续复用旧会话 —— 新人不认识暗号却继承了旧人的记忆（探针实测）。
+		// 只清「这个人相关的登记」，代次留给 `bindGeneration()` 去比。
 	}
 
 	shutdown(): void {

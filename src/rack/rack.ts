@@ -57,6 +57,8 @@ interface ReportTargets {
 	self: string;
 	codename: string;
 	up: string;
+	/** 发件人所属部门（空串 = 直属 boss）：部长离任后前台按它落交接档。 */
+	department: string;
 	/** 能否越级直达 boss（只有 reviewer / planner 可以）。 */
 	canEscalate: boolean;
 }
@@ -227,7 +229,7 @@ function createReportTool(targets: ReportTargets): ToolDefinition<ReturnType<typ
 			send({
 				type: "event",
 				name: targets.self,
-				event: { kind: "report", from: targets.codename, to, text, escalate },
+				event: { kind: "report", from: targets.codename, to, text, escalate, department: targets.department },
 			});
 			return {
 				content: [{ type: "text", text: `已上报给 ${to}${escalate ? "（越级）" : ""}` }],
@@ -438,15 +440,16 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 	await loader.reload();
 
+	const department = String(cmd.department ?? "");
 	// 角色能用的工具里那些「由 rack 自己提供」的：report 必定有，
 	// manager 另外还有派活三件套（它们需要知道团队与上级，只能在这里造）。
 	const managerTools = tools.includes("talk")
-		? createManagerTools({ self: name, codename, up, canEscalate: false })
+		? createManagerTools({ self: name, codename, up, department, canEscalate: false })
 		: [];
 	const customTools = [...managerTools];
 	// 越级上报的通道只开给审查/规划角色（逐级权责的例外）。
 	if (tools.includes("report")) {
-		customTools.push(createReportTool({ self: name, codename, up, canEscalate: role === "reviewer" || role === "planner" }));
+		customTools.push(createReportTool({ self: name, codename, up, department, canEscalate: role === "reviewer" || role === "planner" }));
 	}
 
 	const { session } = await createAgentSession({
@@ -456,6 +459,23 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		tools,
 		customTools,
 	});
+	// 扩展必须先 bind 才会触发 `session_start`。
+	//
+	// `createAgentSession()` 只把扩展加载进来，不 bind 的话宿主那套生命周期事件一个都不发：
+	// 于是任何挂在 `session_start` 上的扩展（比如 Loom 把 provider 指到它的代理）
+	// **对成员从来不生效** —— 成员的请求直连上游，Loom 一个字节都看不到（实测：成员会话
+	// 在 Loom 里 records=0，boss 的 TUI 会话却有几十上百条）。
+	// `mode: "print"` 是因为成员没有 UI；`onError` 把扩展异常转成事件，别让一个扩展报错
+	// 就让成员静默死掉。
+	await session.bindExtensions({
+		mode: "print",
+		onError: (error) => {
+			send({ type: "event", name, event: { kind: "log", text: `扩展出错（${error.event}）：${error.error}` } });
+		},
+	});
+	// 名字进 session_info：宿主与外部观测（Loom 取它当标题）靠它认人；
+	// 同名成员靠代次区分，所以这里带上 `#代次`。
+	session.setSessionName(`${codename}#${generation}`);
 	if (broken) {
 		// 只改 prompt：别的命令（status / say / abort / dispose）照常工作。
 		// eslint-disable-next-line @typescript-eslint/unbound-method
