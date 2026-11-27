@@ -20,7 +20,7 @@ execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDi
 	stdio: "inherit",
 });
 
-const { RackPool } = await import(pathToFileURL(join(buildDir, "host.js")).href);
+const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
 
 const workdir = mkdtempSync(join(tmpdir(), "steward-insert-probe-"));
 let failed = 0;

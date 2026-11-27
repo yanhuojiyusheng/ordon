@@ -12,7 +12,7 @@
  * 所以 plan.md 只注入给 boss，不进成员的 prompt。
  */
 
-import type { Role } from "./types.js";
+import type { Role } from "../team/types.js";
 
 /** 草案里的一位成员。 */
 export interface DraftMember {

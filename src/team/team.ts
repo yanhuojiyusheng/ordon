@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "./paths.js";
+import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import type { Department, Member, MemberStatus, Role, Team } from "./types.js";
 
 /** team.json 结构不合法时抛出。 */

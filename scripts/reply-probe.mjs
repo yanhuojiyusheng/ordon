@@ -22,8 +22,8 @@ execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDi
 	stdio: "inherit",
 });
 
-const { RackPool } = await import(pathToFileURL(join(buildDir, "host.js")).href);
-const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "paths.js")).href);
+const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
+const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
 
 const workdir = mkdtempSync(join(tmpdir(), "steward-reply-probe-"));
 const paths = stewardPaths(workdir);

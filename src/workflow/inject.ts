@@ -16,7 +16,7 @@
  * 这是纯函数模块：输入状态，输出文本，方便单测。
  */
 
-import type { Member, MemberStatus, Team } from "./types.js";
+import type { Member, MemberStatus, Team } from "../team/types.js";
 
 /** 块里显示的团队快照。 */
 export interface InjectInput {

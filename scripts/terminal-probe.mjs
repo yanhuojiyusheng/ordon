@@ -22,9 +22,9 @@ execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDi
 	stdio: "inherit",
 });
 
-const { RackPool } = await import(pathToFileURL(join(buildDir, "host.js")).href);
-const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "paths.js")).href);
-const { StewardRuntime } = await import(pathToFileURL(join(buildDir, "runtime.js")).href);
+const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
+const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+const { StewardRuntime } = await import(pathToFileURL(join(buildDir, "workflow/runtime.js")).href);
 
 const workdir = mkdtempSync(join(tmpdir(), "steward-terminal-probe-"));
 const paths = stewardPaths(workdir);
@@ -68,7 +68,7 @@ try {
 	delete process.env.PI_STEWARD_DEBUG_BROKEN;
 
 	// ③ 报告层面：failed / unknown 都不能写成 done。
-	const { renderReport } = await import(pathToFileURL(join(buildDir, "runtime.js")).href);
+	const { renderReport } = await import(pathToFileURL(join(buildDir, "workflow/runtime.js")).href);
 	const md = renderReport({
 		taskId: "t-probe-failed",
 		member: "w1",

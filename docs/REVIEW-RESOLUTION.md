@@ -6,8 +6,8 @@
 | 编号 | 结论 | 证据位置（脚本 + 断言名） | 红过 |
 | --- | --- | --- | --- |
 | H1 | 已接受风险（用户裁定）：只读是角色约定，不是文件系统强制 | `scripts/check-docs.mjs` → `H1：README 写明「只读是约定，不是沙箱」并列出后果`、`H1：docs/DESIGN.md 同样写明只读是约定`、`H1：文档里的 reviewer/manager 工具表与 ROLE_TOOLS 一致（都含 bash、都不含 write/edit）` | 删风险段 → 红 |
-| H2 | 已修：前台统一授权（`src/authz.ts:authorize`），越权一律拒 | `pnpm unit` → `H2：主管不能解雇别的部门的人`、`H2：主管不能给越权部门的人写交接笔记`、`H2：主管往别的部门招人被拒，往自己部门招人放行`、`H2：worker 没有管理权限…`、`H2：主管不能开除自己或别的主管` | `authorize` 直接放行 → 5 条全红 |
-| H3 | 已修：解雇即代次+1，同名重招是新会话（`generation` / `retired`）；旧代次事件在 `onMemberEvent` 里丢弃 | `pnpm unit` → `H3：解雇后同名重招是新人——代次+1、换新建 session 文件`、`H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）`（投真事件给 `runtime.pool.eventHandlers`，不再在测试里重写判据）；`pnpm probe:generation`（真起 rack，4/4） | 代次固定 1 → 红；删掉 `src/runtime.ts` 的代次过滤 → 红（「第 1 代的事件串到了第 2 代面板上」）；判据改成 `>=` → 红；连无代次帧也丢 → 红（协议兼容） |
+| H2 | 已修：前台统一授权（`src/team/authz.ts:authorize`），越权一律拒 | `pnpm unit` → `H2：主管不能解雇别的部门的人`、`H2：主管不能给越权部门的人写交接笔记`、`H2：主管往别的部门招人被拒，往自己部门招人放行`、`H2：worker 没有管理权限…`、`H2：主管不能开除自己或别的主管` | `authorize` 直接放行 → 5 条全红 |
+| H3 | 已修：解雇即代次+1，同名重招是新会话（`generation` / `retired`）；旧代次事件在 `onMemberEvent` 里丢弃 | `pnpm unit` → `H3：解雇后同名重招是新人——代次+1、换新建 session 文件`、`H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）`（投真事件给 `runtime.pool.eventHandlers`，不再在测试里重写判据）；`pnpm probe:generation`（真起 rack，4/4） | 代次固定 1 → 红；删掉 `src/workflow/runtime.ts` 的代次过滤 → 红（「第 1 代的事件串到了第 2 代面板上」）；判据改成 `>=` → 红；连无代次帧也丢 → 红（协议兼容） |
 | H4 | 已修：终态三态 done/unknown/failed，失败带 error，不再折叠成 done | `pnpm unit` → `H4：报告三态…`、`H4：宿主把「超时 / 报错 / 没正文」翻成三种结局`；`pnpm probe:terminal`（真起 rack，8/8） | 超时判 unknown → 红 |
 | H5 | 已修：`pi.on("input")` 只认 `source === "interactive"` | `pnpm unit` → `H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入`、`H5：没有可接活的成员时，用户的话退回 boss` | 删来源判断 → 红 |
 | M1 | 已修：审批后落盘前重读花名册复核（额度/重名/申请方） | `pnpm unit` → `M1：两批并发招聘不会一起越过硬上限`、`M1：审批之后队伍被改过，提交前会复核` | 跳过复核 → 红 |
@@ -24,7 +24,7 @@
 | M12 | 已修：attach 不改标题；delivery 用解析后的模式；switch 认代号、重名报错 | `pnpm unit` → `M12：/steward attach 不动任务标题`、`M12：/steward delivery 用解析后的模式`、`M12：/steward switch 认代号；代号重名时报错而不是猜人`；`scripts/check-docs.mjs` → `M12：README 写清 attach、delivery、switch 的行为` | 四种退化各红一次 |
 | M13 | 已修：落盘与注入只留工具名（`currentToolName`），参数仅内存 | `pnpm unit` → `M13：status json 里不留命令原文，只留工具名`、`M13：注入块里只有工具名，没有参数`；`scripts/check-docs.mjs` → `M13：README 说明落盘脱敏` | 不剥 `currentTool` / 注入回退 → 红 |
 | M14 | 已修：`check` 真正 await；构建目录按运行隔离；跑完对账注册数 vs 执行数 | `pnpm unit` → `M14：异步用例里的断言失败会被计入失败`、`文档口径：审批阈值的三要素与 README 描述一致`、`文档口径：审批超时只在小额度内自批`；`scripts/check-docs.mjs` → `M14：README 写清 unit 的异步/对账口径`、`M14：README 的审批说明与 hire.ts 的实际行为一致` | 去掉 await → 故意抛错用例变 PASS；条数差 1 → 红 |
-| L1 | 已修：README / package.json / `VERSION` 三处一致；e2e 条数与脚本对账 | `scripts/check-docs.mjs` → `L1：README 版本号与 package.json / src/index.ts 一致`、`L1：README 写的 e2e 条数与脚本一致` | 写 v0.4.0 / 写 16 项 → 红 |
+| L1 | 已修：README / package.json / `VERSION` 三处一致；e2e 条数与脚本对账 | `scripts/check-docs.mjs` → `L1：README 版本号与 package.json / src/extension/steward.ts 一致`、`L1：README 写的 e2e 条数与脚本一致` | 写 v0.4.0 / 写 16 项 → 红 |
 | L2 | 已修：`engines.node >= 22.19.0` | `scripts/check-docs.mjs` → `L2：engines.node 不低于 22.19.0` | 改回 `>=22` → 红 |
 
 ## 收尾门禁（2026-11-27 实测）

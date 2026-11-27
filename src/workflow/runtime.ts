@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
-import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "./paths.js";
-import { loadConfig } from "./config.js";
+import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "../project/paths.js";
+import { loadConfig } from "../project/config.js";
 import {
 	ensureDirs,
 	loadTeam,
@@ -12,9 +12,9 @@ import {
 	assertCodename,
 	readBoard,
 	writeBoard,
-} from "./team.js";
-import { RackPool, type TaskOutcome } from "./host.js";
-import { applyHire, authorize, hireDepartment, locate } from "./authz.js";
+} from "../team/team.js";
+import { RackPool, type TaskOutcome } from "../rack/host.js";
+import { applyHire, authorize, hireDepartment, locate } from "../team/authz.js";
 import { type StewardState, buildStewardState } from "./inject.js";
 import { checkDraft, planContext, stashDraftMarkdown } from "./plan.js";
 import {
@@ -24,7 +24,7 @@ import {
 	validateDraft,
 } from "./plan.js";
 import { StatusTracker } from "./status.js";
-import { evaluateHire, requestHireApproval, type ApprovalRecord } from "./hire.js";
+import { evaluateHire, requestHireApproval, type ApprovalRecord } from "../team/hire.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
@@ -36,8 +36,8 @@ import {
 	type Role,
 	type StewardConfig,
 	type Team,
-} from "./types.js";
-import type { RackEvent } from "./rack-protocol.js";
+} from "../team/types.js";
+import type { RackEvent } from "../rack/rack-protocol.js";
 
 type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 type UsageEvent = Extract<RackEvent, { kind: "usage" }>;

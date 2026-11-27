@@ -118,7 +118,7 @@ boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提
 - 后果一：守规矩的 reviewer 不会改文件；不守规矩的（被注入、被自己的好胜心驱使）能改。
 - 后果二：多个成员同时跑在**同一个工作目录**里，误改会直接影响别人和你的仓库。
 - 建议：跑不可信的活（外部仓库、陌生 prompt）时放进容器/一次性 clone；重要分支先提交再派活，出事能用 `git diff` 看清并回滚。
-- 想收紧时改 `src/rack-protocol.ts` 的 `ROLE_TOOLS`（reviewer/manager 去掉 `bash`）——代价是审查只能读、不能跑测试。
+- 想收紧时改 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS`（reviewer/manager 去掉 `bash`）——代价是审查只能读、不能跑测试。
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
 - 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。

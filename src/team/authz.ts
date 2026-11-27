@@ -14,7 +14,7 @@
  */
 
 import type { Member, Role, Team } from "./types.js";
-import type { StewardPaths } from "./paths.js";
+import type { StewardPaths } from "../project/paths.js";
 
 /** 管理动作的种类。`note` 与 `talk` 都要过，因为它们都能影响别人的上下文。 */
 export type Action = "hire" | "fire" | "note" | "talk";

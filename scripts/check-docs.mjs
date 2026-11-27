@@ -34,7 +34,7 @@ const assert = (cond, message) => {
 const readme = read("README.md");
 const design = read("docs/DESIGN.md");
 const pkg = JSON.parse(read("package.json"));
-const index = read("src/index.ts");
+const index = read("src/extension/steward.ts");
 
 // H1 / L1：只读是约定不是沙箱，必须写清楚，并列出后果与建议。
 check("H1：README 写明「只读是约定，不是沙箱」并列出后果", () => {
@@ -58,11 +58,11 @@ check("H1：docs/DESIGN.md 同样写明只读是约定", () => {
 	assert(design.includes("bash"), "DESIGN.md 的说明里要点出 bash 这个口子");
 });
 
-// L1：README 版本号跟 package.json、src/index.ts 三处一致。
-check("L1：README 版本号与 package.json / src/index.ts 一致", () => {
+// L1：README 版本号跟 package.json、src/extension/steward.ts 三处一致。
+check("L1：README 版本号与 package.json / src/extension/steward.ts 一致", () => {
 	const fromPkg = pkg.version;
 	const fromIndex = (index.match(/const VERSION = "([^"]+)"/) ?? [])[1];
-	assert(fromIndex === fromPkg, `src/index.ts 的 VERSION=${fromIndex}，package.json 是 ${fromPkg}`);
+	assert(fromIndex === fromPkg, `src/extension/steward.ts 的 VERSION=${fromIndex}，package.json 是 ${fromPkg}`);
 	const fromReadme = (readme.match(/Status: \*\*v([0-9.]+)\*\*/) ?? [])[1];
 	assert(fromReadme === fromPkg, `README 写 v${fromReadme}，package.json 是 ${fromPkg}`);
 });
@@ -92,7 +92,7 @@ check("L2：engines.node 不低于 22.19.0", () => {
 
 // H1 的对应面：文档承诺要与代码里的工具表对上，否则读者会被骗。
 check("H1：文档里的 reviewer/manager 工具表与 ROLE_TOOLS 一致（都含 bash、都不含 write/edit）", () => {
-	const protocol = read("src/rack-protocol.ts");
+	const protocol = read("src/rack/rack-protocol.ts");
 	for (const role of ["manager", "reviewer"]) {
 		const line = protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
 		assert(line.includes('"bash"'), `ROLE_TOOLS.${role} 里没有 bash（文档说保留 bash 跑测试）`);
@@ -105,9 +105,9 @@ check("M6/M7：README 说明花名册并发语义（revision / tombstones）", (
 	for (const word of ["revision", "tombstones"]) {
 		assert(readme.includes(word), `README 的 .pi/steward 布局里要提到 ${word}`);
 	}
-	const team = read("src/team.ts");
+	const team = read("src/team/team.ts");
 	assert(team.includes("export function mergeTeam"), "team.ts 应当有 mergeTeam（M6 的合并入口）");
-	const runtime = read("src/runtime.ts");
+	const runtime = read("src/workflow/runtime.ts");
 	assert(runtime.includes("[...new Set(names)]"), "runtime.ts 的 fire 应当先对目标去重（M7）");
 });
 
@@ -124,7 +124,7 @@ check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
 		assert(readme.includes(word), `README 要提到 ${word}`);
 	}
 	assert(readme.includes("密钥"), "要写明为什么（密钥/用户内容会进明文文件）");
-	const status = read("src/status.ts");
+	const status = read("src/workflow/status.ts");
 	assert(status.includes("export function redactStatus") || status.includes("function redactStatus"), "status.ts 应当有 redactStatus");
 	assert(status.includes("export function clipDisplay") || status.includes("function clipDisplay"), "status.ts 应当有 clipDisplay（M9 与面板共用）");
 });
@@ -134,9 +134,9 @@ check("M12：README 写清 attach、delivery、switch 的行为", () => {
 	for (const word of ["不会再清掉上沿的任务标题", "不会把半截词写进配置", "认代号", "代号重名时报错"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
-	const index = read("src/index.ts");
-	assert(index.includes("export function parseStewardCommand"), "index.ts 应当有 parseStewardCommand（子命令解析单独可测）");
-	assert(index.includes("export async function runStewardCommand"), "index.ts 应当有 runStewardCommand（生产与单测共用）");
+	const index = read("src/extension/steward.ts");
+	assert(index.includes("export function parseStewardCommand"), "steward.ts 应当有 parseStewardCommand（子命令解析单独可测）");
+	assert(index.includes("export async function runStewardCommand"), "steward.ts 应当有 runStewardCommand（生产与单测共用）");
 	assert(index.includes("const want = restText.trim();"), "delivery 必须用解析后的 restText，而不是原串某个字符");
 });
 
@@ -153,8 +153,8 @@ check("M14：README 写清 unit 的异步/对账口径", () => {
 
 // M14：审批的「小额度 / 超时 / 硬上限」在文档里必须写全，且与代码同源。
 check("M14：README 的审批说明与 hire.ts 的实际行为一致", () => {
-	const hire = read("src/hire.ts");
-	const types = read("src/types.ts");
+	const hire = read("src/team/hire.ts");
+	const types = read("src/team/types.ts");
 	for (const word of ["超时只在", "小额度", "自批", "denied-by-timeout", "组建团队"]) {
 		if (!["denied-by-timeout"].includes(word)) assert(readme.includes(word), `README 要提到「${word}」`);
 	}

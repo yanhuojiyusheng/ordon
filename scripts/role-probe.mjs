@@ -2,7 +2,7 @@
  * 真子进程验证角色工具集：spawn 一个 reviewer，看它到底被声明了哪些工具。
  *
  * 单测只能验证「表里没有 write」，这里验证「SDK 层真的没给 write」——
- * 跑的是 src/rack.ts 本体，和 pi 里用的是同一份代码。
+ * 跑的是 src/rack/rack.ts 本体，和 pi 里用的是同一份代码。
  *
  *   node scripts/role-probe.mjs
  */
@@ -16,7 +16,7 @@ const root = new URL("..", import.meta.url).pathname;
 const workdir = mkdtempSync(join(tmpdir(), "steward-role-"));
 const rack = spawn(
 	process.execPath,
-	["--experimental-strip-types", "--no-warnings", join(root, "src/rack.ts")],
+	["--experimental-strip-types", "--no-warnings", join(root, "src/rack/rack.ts")],
 	{ cwd: workdir, stdio: ["pipe", "pipe", "inherit"] },
 );
 

@@ -32,29 +32,29 @@ if (!skipBuild) {
 
 const load = (file) => import(pathToFileURL(join(buildDir, file)).href);
 const { hireMembers, fireMembers, loadTeam, saveTeam, ensureDirs, assertCodename, findCodename, writeBoard, readBoard } =
-	await load("team.js");
-const { stewardPaths, wipeStewardState } = await load("paths.js");
-const { evaluateHire } = await load("hire.js");
-const { toolsForRole, ROLE_TOOLS } = await load("rack-protocol.js");
-const { DEFAULT_CONFIG } = await load("types.js");
-const statusModule = await load("status.js");
-const hostModule = await load("host.js");
-const teamModule = await load("team.js");
+	await load("team/team.js");
+const { stewardPaths, wipeStewardState } = await load("project/paths.js");
+const { evaluateHire } = await load("team/hire.js");
+const { toolsForRole, ROLE_TOOLS } = await load("rack/rack-protocol.js");
+const { DEFAULT_CONFIG } = await load("team/types.js");
+const statusModule = await load("workflow/status.js");
+const hostModule = await load("rack/host.js");
+const teamModule = await load("team/team.js");
 const { getStatus, setStatus } = teamModule;
-const focusLogModule = await load("focus-log.js");
-const runtimeModule = await load("runtime.js");
+const focusLogModule = await load("tui/focus-log.js");
+const runtimeModule = await load("workflow/runtime.js");
 const { withBoard, StewardRuntime } = runtimeModule;
 const { lastNonEmptyLine } = runtimeModule;
-const injectModule = await load("inject.js");
+const injectModule = await load("workflow/inject.js");
 const { buildStewardState, escapePromptPayload } = injectModule;
-const { LiveContext } = await load("retention.js");
-const { bar } = await load("frame.js");
-const planModule = await load("plan.js");
+const { LiveContext } = await load("extension/retention.js");
+const { bar } = await load("tui/frame.js");
+const planModule = await load("workflow/plan.js");
 const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = planModule;
-const uiModule = await load("ui.js");
+const uiModule = await load("tui/ui.js");
 const { cleanGhost, panelRow, StewardPanel } = uiModule;
 const { visibleWidth } = await import("@earendil-works/pi-tui");
-const { authorize, hireDepartment, locate, applyHire } = await load("authz.js");
+const { authorize, hireDepartment, locate, applyHire } = await load("team/authz.js");
 // M12：子命令解析直接测生产入口（runStewardCommand 就是 registerCommand 里调的那个）
 const { runStewardCommand } = await load("index.js");
 const { upOf: upOfLike } = runtimeModule;
@@ -213,7 +213,7 @@ await check("黑板：内容非空时包在 <steward-board> 里拼到任务前�
 
 // ---- 用量与费用 ----
 await check("用量：cost 是数字（对齐 pi 的 getSessionStats().cost）", async () => {
-	const { ZERO_COST, ZERO_USAGE } = await load("types.js");
+	const { ZERO_COST, ZERO_USAGE } = await load("team/types.js");
 	assert(ZERO_COST === 0, "ZERO_COST 应该是 0");
 	assert(ZERO_USAGE.total === 0, "ZERO_USAGE.total 应该是 0");
 	assert(typeof ZERO_USAGE.input === "number", "usage 分项仍是数字");
@@ -369,8 +369,8 @@ await check("回执用 codename 而不是内部 name", async () => {
 // ---- 插入模式：不排队 ----
 await check("插入模式：成员忙时新活插进当前回合，而不是排队等", async () => {
 	const { dir, paths } = freshProject("insert");
-	const { saveTeam } = await import(pathToFileURL(join(buildDir, "team.js")).href);
-	const { stewardPaths } = await import(pathToFileURL(join(buildDir, "paths.js")).href);
+	const { saveTeam } = await import(pathToFileURL(join(buildDir, "team/team.js")).href);
+	const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
 	// 直接铺一份已经有成员的 team.json，绕开 hire。
 	const paths2 = stewardPaths(dir);
 	ensureDirs(paths2);
@@ -618,7 +618,7 @@ await check("M10：超长计划能被完整读出（审批框装不下时有 /st
 	const stashed = plan.stashDraftMarkdown(draft, "2026-01-01T00:00:00.000Z");
 	assert(stashed.includes("第 30 步"), "暂存的草案正文必须完整（/steward plan 靠它看全文）");
 	assert(stashed.includes(plan.LONG_PLAN_HINT) === false, "提示语放在审批框里，不该污染正文");
-	const src = readFileSync(join(root, "src/index.ts"), "utf8");
+	const src = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
 	assert(src.includes('case "plan"'), "/steward plan 子命令必须存在（M10 的看全文入口）");
 	// 提示必须真的在「判超长」的分支里被 push 进框体（只声明常量不算）。
 	assert(
@@ -748,7 +748,7 @@ await check("面板列宽：长部门名不能吃掉状态列", () => {
 await check("编辑器：paddingX 至少 1，避免第一个字符被左侧竖线盖住", () => {
 	// 只验约定：工厂里传的是 paddingX:1，且 setPaddingX 不会把 1 降回去。
 	// 真起 CustomEditor 需要完整 TUI 环境，这一条留给 e2e 的真屏断言。
-	const source = readFileSync(join(root, "src/ui.ts"), "utf8");
+	const source = readFileSync(join(root, "src/tui/ui.ts"), "utf8");
 	assert(source.includes("{ paddingX: 1 }"), "工厂没有用 paddingX: 1");
 	assert(source.includes("super.setPaddingX(Math.max(1, padding))"), "setPaddingX 没有把 0 抬到 1");
 });
@@ -953,7 +953,7 @@ await check("H3：旧代次的事件不会进入新成员的面板状态（走�
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.start();
 	// 生产里的事件都从 RackPool.onMemberEvent 的注册表进来；这里直接投给同一批 handler，
-	// 走的是 src/runtime.ts 里那段代次过滤（不是测试里重写的判据）。
+	// 走的是 src/workflow/runtime.ts 里那段代次过滤（不是测试里重写的判据）。
 	const deliver = (member, event) => {
 		for (const handler of runtime.pool.eventHandlers) handler(member, event);
 	};
@@ -1167,11 +1167,11 @@ function stripComments(source) {
 
 // ---------------------------------------------------------------- H5：回执不是用户输入
 await check("H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入", async () => {
-	const indexSource = readFileSync(join(root, "src/index.ts"), "utf8");
+	const indexSource = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
 	// 断言的是「按来源放行」这一行本身：删掉它，回执就会重新走进 sayFocused。
 	assert(
 		/pi\.on\("input"[\s\S]{0,900}?event\.source !== "interactive"/.test(stripComments(indexSource)),
-		"src/index.ts 的 input 钩子没有按 event.source 过滤（H5 会复发）",
+		"src/extension/steward.ts 的 input 钩子没有按 event.source 过滤（H5 会复发）",
 	);
 	// 而且必须在「看焦点」之前就放行，否则聚焦成员时回执照样被派活。
 	const filterAt = indexSource.indexOf('event.source !== "interactive"');
@@ -1206,7 +1206,7 @@ await check("H5：没有可接活的成员时，用户的话退回 boss（不扔
 
 // ---------------------------------------------------------------- M5：回执不触发新一轮
 await check("M5：回执走追加（不触发模型）；答复切片只认 user 轮", async () => {
-	const rackSource = stripComments(readFileSync(join(root, "src/rack.ts"), "utf8"));
+	const rackSource = stripComments(readFileSync(join(root, "src/rack/rack.ts"), "utf8"));
 	const sayCase = rackSource.slice(rackSource.indexOf('case "say":'), rackSource.indexOf('case "wait-settled":'));
 	assert(sayCase.length > 0, "找不到 say 命令的实现");
 	assert(!sayCase.includes("sendUserMessage"), "say 还在用 sendUserMessage（会启动新一轮，M5 复发）");
@@ -1226,7 +1226,7 @@ await check("M5：回执走追加（不触发模型）；答复切片只认 user
 
 // ---------------------------------------------------------------- M11：结论可回收 + 笔记随活
 await check("M11：被拒的派活只回「已提交」，结论按 requestId 取回且不含「已派给」", async () => {
-	const rackSource = stripComments(readFileSync(join(root, "src/rack.ts"), "utf8"));
+	const rackSource = stripComments(readFileSync(join(root, "src/rack/rack.ts"), "utf8"));
 	// 初始回执只确认提交。
 	const talkBlock = rackSource.slice(rackSource.indexOf("const talk = {"), rackSource.indexOf("const hire = {"));
 	assert(talkBlock.includes("已提交给前台"), "talk 的初始回执要写「已提交」而不是「已派给」");
@@ -1237,7 +1237,7 @@ await check("M11：被拒的派活只回「已提交」，结论按 requestId �
 		assert(at > 0, `${name} 没有生成 requestId`);
 	}
 	// 结论缓存 + take 事件：被拒的请求不许出现「已派给」。
-	const runtimeSource = stripComments(readFileSync(join(root, "src/runtime.ts"), "utf8"));
+	const runtimeSource = stripComments(readFileSync(join(root, "src/workflow/runtime.ts"), "utf8"));
 	assert(runtimeSource.includes("private requestResults = new Map"), "缺少结论缓存");
 	assert(runtimeSource.includes('kind === "take"'), "缺少 take 事件处理");
 	assert(runtimeSource.includes("withNotes(this.readNotes(target), text)"), "笔记没带进任务（M11）");
@@ -1373,7 +1373,7 @@ await check("M9：编辑器提示行也按宽度裁（窄终端下不再撑出�
 	assert(displayWidth(clipDisplay(cn, 40)) <= 40, "中文按两列算");
 	// 光有工具函数不算修好：要断言生产代码真的走了它（编辑器那行渲染要构造
 	// 整个 TUI 上下文才能跑，这里按本仓库既有做法断言源码调用点）。
-	const source = readFileSync(join(root, "src/ui.ts"), "utf8");
+	const source = readFileSync(join(root, "src/tui/ui.ts"), "utf8");
 	assert(source.includes("const clipped = clipDisplay(` ${hint}`, width);"), "编辑器提示行没有走 clipDisplay");
 	assert(source.includes("const head = clipDisplay(raw, Math.max(1, width - 1));"), "成员行的左半边没有按显示宽度裁");
 	assert(!/truncateToWidth\(body, room/.test(source), "窗口正文仍在用 truncateToWidth（不走显示宽度算法）");
@@ -1646,7 +1646,7 @@ if (process.env.PI_UNIT_SELF_FAIL === "1") {
 // 也没人校验。这里把几种组合跑一遍：判定的三要素（allowed/needsApproval/smallQuota）
 // 必须与 README 描述一致，且「小额度」与「需要审批」不能同时为真。
 await check("文档口径：审批阈值的三要素与 README 描述一致", async () => {
-	const { DEFAULT_CONFIG: config } = await load("types.js");
+	const { DEFAULT_CONFIG: config } = await load("team/types.js");
 	const mk = (n) => {
 		const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 		for (let i = 0; i < n; i++) {
@@ -1682,14 +1682,14 @@ await check("文档口径：审批阈值的三要素与 README 描述一致", as
 	}
 	const readme = readFileSync(join(root, "README.md"), "utf8");
 	assert(/超时只在[^\n]*小额度[^\n]*自批/.test(readme), "README 要写明超时只在小额度时自批");
-	assert(/denied-by-timeout/.test(readFileSync(join(root, "src/hire.ts"), "utf8")), "hire.ts 应当有 denied-by-timeout 这个终态");
+	assert(/denied-by-timeout/.test(readFileSync(join(root, "src/team/hire.ts"), "utf8")), "hire.ts 应当有 denied-by-timeout 这个终态");
 });
 
 // README 说「超时只在「≤30% 且总数 ≤8」的小额度时自批」——这是行为，不是文案，
 // 所以直接拿 requestHireApproval 的超时路径跑：额度内必须自批、额度外必须拒绝。
 await check("文档口径：审批超时只在小额度内自批（其余一律拒绝）", async () => {
-	const { DEFAULT_CONFIG: config } = await load("types.js");
-	const { requestHireApproval } = await load("hire.js");
+	const { DEFAULT_CONFIG: config } = await load("team/types.js");
+	const { requestHireApproval } = await load("team/hire.js");
 	const mk = (n) => {
 		const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 		for (let i = 0; i < n; i++) {

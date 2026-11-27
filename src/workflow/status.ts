@@ -1,6 +1,6 @@
-import { getStatus, setStatus, loadTeam } from "./team.js";
-import type { StewardPaths } from "./paths.js";
-import type { MemberState, MemberStatus, StewardConfig } from "./types.js";
+import { getStatus, setStatus, loadTeam } from "../team/team.js";
+import type { StewardPaths } from "../project/paths.js";
+import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
 /**
  * 双时钟状态跟踪。

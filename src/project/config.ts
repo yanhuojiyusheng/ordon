@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { DEFAULT_CONFIG, type StewardConfig } from "./types.js";
+import { DEFAULT_CONFIG, type StewardConfig } from "../team/types.js";
 import type { StewardPaths } from "./paths.js";
 
 /** 配置读取失败时抛出，消息里带上出问题的路径，方便定位。 */

@@ -1,11 +1,11 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { StewardRuntime } from "./runtime.js";
+import type { StewardRuntime } from "../workflow/runtime.js";
 import { bar, StewardFrame } from "./frame.js";
-import { planTitle } from "./plan.js";
+import { planTitle } from "../workflow/plan.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
-import { clipDisplay, displayWidth } from "./status.js";
+import { clipDisplay, displayWidth } from "../workflow/status.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 

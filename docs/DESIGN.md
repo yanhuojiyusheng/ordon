@@ -39,7 +39,7 @@
 首轮要求 boss 先出编制计划（招谁、干什么、怎么验收）再动手。boss 亲自动手时（`write`/`edit`/`bash`/`powershell`）：
 底框状态行亮 `! boss 亲自动手：edit README.md`（15 秒后消失），报告里记 `- boss 亲自动手: N 次`，下一轮注入的 `<next>` 点名。**不拦工具**。
 
-实现见 `src/inject.ts` 的 `buildStewardContext()` / `escapePromptPayload()`，注入点在 `src/index.ts` 的 `context_with_system` 处理器。
+实现见 `src/workflow/inject.ts` 的 `buildStewardContext()` / `escapePromptPayload()`，注入点在 `src/extension/steward.ts` 的 `context_with_system` 处理器。
 状态块形状：
 
 ```
@@ -62,7 +62,7 @@
 - `fire({ names: [...] })`
 - 审批：**按批次总量算一次阈值**（如 3→6，+100%），弹一个框列出整批人，一次决定。
 - **初始团队（空团队第一批）一定弹框**：团队组建是用户拍板的事。早期版本把空团队当"开张免审"，
-  结果模型一个框都没弹就上线三个成员（用户实测反馈）。判定见 `src/hire.ts` 的 `current === 0` 分支。
+  结果模型一个框都没弹就上线三个成员（用户实测反馈）。判定见 `src/team/hire.ts` 的 `current === 0` 分支。
 - 硬上限仍然按人算，超了整批拒绝并说明。
 
 ## 界面
@@ -75,7 +75,7 @@
 - **两侧竖线**：两条 `width:1` 的 overlay（`col:0` / `col:"100%"`，`row:1` 起，高度 `rows-2`，`nonCapturing`）。
   为什么必须拆成三条窄 overlay：overlay 只覆盖它自己那几行，**压不住编辑器**——整块全屏 overlay 放到最上层，
   编辑器那几行仍然漏出来（实测）。窄条只盖 1 列，不挡输入也不抢焦点。
-  实现：`src/frame.ts` 的 `StewardFrame`（`mount/sync/clear`，按 `columns x rows` 签名重挂，窗口变化自动跟上）。
+  实现：`src/tui/frame.ts` 的 `StewardFrame`（`mount/sync/clear`，按 `columns x rows` 签名重挂，窗口变化自动跟上）。
 - **底部**：`setFooter` 常驻 `┗━ steward · N 成员 · M 运行中 ━━━ esc 退出 ┛` + 成员面板（codename / 部门 / 状态 / 当前工具）。
 - **编辑器**：accent 边框（注意 `setCustomEditorComponent` 会覆盖 `borderColor`，需在 factory 里重设）。
 - 退出模式时 `frame.clear()` 拆掉三条 overlay；`setFooter(undefined)` 还原底部。
@@ -88,7 +88,7 @@
 - `/steward cost`：每个成员累计 token / 费用（usage 从 rack 的 `getSessionStats()` 透传上来；
   注意 pi 的 `cost` 是**一个美元数**，不是分项对象——早期实现按对象写入，导致 team.json 里全是 0）。
 
-命令路由实现：`src/index.ts` 的 `SUBCOMMANDS` 白名单，首词命中才当子命令。
+命令路由实现：`src/extension/steward.ts` 的 `SUBCOMMANDS` 白名单，首词命中才当子命令。
 
 ## 共享黑板
 

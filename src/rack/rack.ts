@@ -28,7 +28,7 @@ import { mkdirSync } from "node:fs";
 /**
  * 角色 → 工具集。
  *
- * 与 `src/rack-protocol.ts` 里的 ROLE_TOOLS 是同一张表，故意抄两份：这个文件
+ * 与 `src/rack/rack-protocol.ts` 里的 ROLE_TOOLS 是同一张表，故意抄两份：这个文件
  * 会被 node 直接执行，不能 import 本地模块（见文件头注释）。改的时候两边一起改。
  */
 const ROLE_TOOLS = {
@@ -62,7 +62,7 @@ interface ReportTargets {
 /**
  * manager 的派活工具。
  *
- * 只做「把活转给前台」：真正的派发、串行队列、报告落盘都在前台（src/runtime.ts）。
+ * 只做「把活转给前台」：真正的派发、串行队列、报告落盘都在前台（src/workflow/runtime.ts）。
  * rack 侧不碰花名册文件，避免两个进程同时写 `.pi/steward/team.json`。
  */
 function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
