@@ -519,8 +519,9 @@ export class StewardRuntime {
 			// followUp 队列，而不是在这儿干等到整条队列清空。
 			outcome = await this.pool.runTask(target, prompt);
 		} catch (cause) {
+			// 投递就抛，通常意味着 rack 刚死。这里是**真的**「人暂时不在了」：
+			// 标死是如实反映，重试会自动重拉并接回 session（成功即 markAlive 回 idle）。
 			const failure = (cause as Error).message;
-			// 先让面板看到 dead（进程可能刚被杀），重试会自动重拉并接回 session。
 			this.tracker.markDead(target, failure);
 			try {
 				outcome = await this.pool.runTask(target, prompt);
@@ -531,8 +532,13 @@ export class StewardRuntime {
 		reply = outcome.text;
 		error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
 
+		// 失败只影响「这一轮」，不影响「这个人」：面板回 idle，失败原因写进 note。
+		//
+		// 以前这里在 finish() 之后又 markDead()：于是超时/报错的成员在面板上显示成
+		// × （红色 error），看着像进程没了；而且 canTakeUserInput() 会因为 dead 拒绝
+		// 把用户的话派给他，hydrate() 也不会把它改回来 —— 一个 × 会跨重启一直挂着。
+		// 报告 H4 管的是**报告**的三态（failed 不能写成 done），不是把成员标死。
 		this.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
-		if (error) this.tracker.markDead(target, error);
 		this.pending.delete(taskId);
 
 		const body = renderReport({

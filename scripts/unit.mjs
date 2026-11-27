@@ -1108,6 +1108,54 @@ await check("M2：clear 之前先关闸 + 等在途收尾，删目录后不会�
 	runtime.stop();
 });
 
+/**
+ * 状态语义：失败是「这一轮的事」，死是「这个人现在没了」。
+ *
+ * 这两条守的是同一个用户可见现象：报告编辑连续超时后，面板上挂着红色 ×，
+ * 既不能派活（canTakeUserInput 见 dead 就拒），重启也擦不掉（hydrate 只改
+ * running/stuck/waiting）。
+ */
+await check("状态：一轮失败之后成员回 idle（不是 dead），失败原因留在 note 里", async () => {
+	const { StewardRuntime: Runtime } = runtimeModule;
+	const { paths, dir } = freshProject("fail-idle");
+	const team0 = loadTeam(paths);
+	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
+	saveTeam(paths, team0);
+	const runtime = new Runtime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	// 超时 / rack 报错都走这条：runTask 返回 failed，而不是抛。
+	runtime.pool.runTask = async () => ({ status: "failed", text: "", error: "no settle within 900s" });
+	// 生产路径上 begin() 由 talk()/insert() 打；这里直接调 executeTask，得自己先开这一轮。
+	runtime.tracker.begin("w1", "t-fail");
+	await runtime.executeTask("t-fail", "w1", "慢活", join(paths.reports, "t-fail.md"));
+	const state = runtime.tracker.get("w1");
+	assert(state?.state === "idle", `失败后应回 idle，实际 ${state?.state}`);
+	assert(/last task failed: no settle within 900s/.test(state?.note ?? ""), `失败原因应进 note，实际 ${state?.note}`);
+	// 失败过的成员还能继续接活（以前 dead 会把用户的话退回 boss）。
+	runtime.focusOn("w1");
+	assert(runtime.canTakeUserInput(), "失败过的成员应能继续接活（dead 才该拒）");
+	runtime.stop();
+});
+
+await check("状态：重启后遗留的 dead 归成 interrupted，不会一直挂着 ×", async () => {
+	const { StatusTracker } = statusModule;
+	const { paths } = freshProject("dead-hydrate");
+	const team0 = loadTeam(paths);
+	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
+	saveTeam(paths, team0);
+	// 伪造「上一代进程死时留下的 ×」。
+	setStatus(paths, { name: "w1", state: "dead", lastEventAt: Date.now() - 600_000, note: "rack rack-1 exited (code=null, signal=SIGKILL)" });
+	const tracker = new StatusTracker(
+		paths,
+		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, approvalTimeoutMs: 1000, stallTimeoutMs: 60_000, bossDelivery: "steer" },
+		() => {},
+		() => {},
+	);
+	tracker.hydrate();
+	const state = tracker.all().find((s) => s.name === "w1");
+	assert(state?.state === "interrupted", `遗留 dead 应变 interrupted，实际 ${state?.state}`);
+	assert((getStatus(paths, "w1")?.state ?? "") === "interrupted", "修正后的状态要写回磁盘");
+});
+
 /** 去掉注释后再断言：注释里会出现「sendUserMessage」「已派给」这类字样，不该算进实现。 */
 function stripComments(source) {
 	return source

@@ -206,7 +206,9 @@ export class StatusTracker {
 				continue;
 			}
 			// 重启后没有活可对账：这些状态都不是「现在正在发生的事」。
-			if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting") {
+			// dead 也算：上一代进程死时留下的 × 没有可重连的对象，重启后不该继续挂着
+			// （否则 canTakeUserInput 会一直拒绝派活，面板也一直红着）。
+			if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting" || existing.state === "dead") {
 				existing.state = "interrupted";
 				existing.note = "上一轮中断（进程重启，无法对账）";
 				existing.lastEventAt = Date.now();
