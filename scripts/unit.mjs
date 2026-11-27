@@ -545,7 +545,114 @@ await check("草案期：hire / talk 被硬拦，确认后才放行", () => {
 });
 
 // ---------------------------------------------------------------- 先调研再计划 + 确认后自干
+await check("门禁：草案期连 write/edit 也被拦，确认后放行", () => {
+	const { dir } = freshProject("gate-edit");
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	// 没接活：不拦（零散问答不该被门禁卡住）。
+	assert(runtime.blockedFromEditing() === undefined, "还没接活时不该拦改文件");
+	assert(runtime.canEditFiles(), "还没接活时可以直接改文件");
+	runtime.setTask("修 README 的错字");
+	assert(runtime.draftPhase === "drafting", "接活后应进草案期");
+	const blocked = runtime.blockedFromEditing() ?? "";
+	assert(/草案期/.test(blocked), `草案期应拦改文件：${blocked}`);
+	assert(/write \/ edit/.test(blocked) || /只读命令/.test(blocked), "拦截文案要点名怎么调研（否则 boss 只会重试 bash）");
+	assert(!runtime.canEditFiles(), "草案期 canEditFiles 必须是 false");
+	// 交草案但还没确认：仍然拦（确认前不让动手）。
+	runtime.stageDraft({ members: [{ name: "w1", codename: "阿岩", responsibility: "改 README" }], steps: [{ title: "改", owner: "w1" }] });
+	assert(runtime.blockedFromEditing() !== undefined, "只交草案还没确认时仍应拦改文件");
+	const applied = runtime.confirmDraft();
+	assert(applied.ok, `确认失败：${applied.ok ? "" : applied.message}`);
+	assert(runtime.blockedFromEditing() === undefined, "确认后应放行改文件");
+	assert(runtime.canEditFiles(), "确认后 canEditFiles 必须是 true");
+	// 取消是终态：同样拦。
+	runtime.setTask("再来一次");
+	runtime.stageDraft({ steps: [{ title: "重新想" }] });
+	runtime.cancelDraft();
+	assert(/取消/.test(runtime.blockedFromEditing() ?? ""), "取消后仍应拦改文件");
+});
 
+await check("门禁：草案期只读命令放行、写命令照拦", async () => {
+	const { isReadOnlyCommand } = await load("workflow/readonly.js");
+	const allowed = [
+		"git log --oneline -10",
+		"git status --short",
+		"git diff HEAD~1",
+		"git worktree list",
+		"git branch",
+		"git branch -a",
+		"git branch --show-current",
+		"git tag -l",
+		"git remote -v",
+		"git config --get user.name",
+		"rg -n 'propose_plan' src",
+		"ls -la",
+		"cat README.md",
+		"pnpm typecheck",
+		"tsc --noEmit",
+		"fd -e ts src",
+		"tree -L 2",
+		"file README.md",
+		"sort README.md",
+		"pnpm run check:docs",
+		"npm test",
+		"git log --oneline | head -5",
+	];
+	for (const command of allowed) assert(isReadOnlyCommand(command), `该放行：${command}`);
+	const blocked = [
+		"rm -rf src",
+		"git commit -am wip",
+		"git checkout -b x",
+		"git worktree add /tmp/x main",
+		"pnpm install",
+		"npm i left-pad",
+		"echo hi > src/a.ts",
+		"cat README.md >> notes.md",
+		"git log && rm -rf src",
+		"sed -i 's/a/b/' README.md",
+		"find . -name '*.ts' -delete",
+		"node -e \"require('fs').writeFileSync('a','b')\"",
+		// 审计拿这几条打穿过白名单：sed/awk 能写文件与执行命令，git 的 config/remote/branch/tag 能改仓库。
+		"awk 'BEGIN{system(\"touch /tmp/pwned\")}'",
+		"sed -n 'w /tmp/out.txt' README.md",
+		"sed '1e touch /tmp/pwned2' README.md",
+		"git config user.name hacked",
+		"git remote add evil /tmp/x",
+		"git branch newbranch",
+		"git tag v9",
+		"env rm -rf src",
+		"find . -exec rm {} ;",
+		"find . -fprint /tmp/out",
+		"sort -o README.md README.md",
+		"yq -i '.a=1' config.yaml",
+		"git log --output=/tmp/x",
+		"tsc",
+		"npx tsc --noEmit",
+		"sort --output=README.md README.md",
+		// 第三轮审计的打穿点：查询工具的「执行 / 写出」开关（粘连写法也要拦）。
+		"fd . -x rm -rf",
+		"fd --exec rm",
+		"fd . -X rm",
+		"rg --pre 'cat /etc/passwd' foo",
+		"rg --pre-glob '*.md' foo",
+		"find . -fls out",
+		"find . -fprintf out '%p'",
+		"sort -oREADME.md f",
+		"sort -o/tmp/x f",
+		"tree -o out .",
+		"file -C -m magic",
+	];
+	for (const command of blocked) assert(!isReadOnlyCommand(command), `该拦：${command}`);
+	// runtime 上的门（tool_call 钩子用它）：草案期只读放行、写命令仍拦。
+	const dir = mkdtempSync(join(tmpdir(), "steward-ro-"));
+	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.setTask("看看仓库");
+	runtime.stageDraft({ steps: [{ title: "看", owner: "boss" }] });
+	assert(runtime.blockedFromEditing() !== undefined, "草案期应拦改文件");
+	assert(runtime.allowsReadOnlyCommand("git log --oneline"), "草案期 git log 应放行");
+	assert(!runtime.allowsReadOnlyCommand("rm -rf src"), "草案期 rm 不该放行");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
 
 /** 建一个一次性 git 仓库（沙箱用例要真仓库，又不能依赖后面才定义的 freshRepo）。 */
 function makeRepo(tag) {
@@ -560,10 +667,218 @@ function makeRepo(tag) {
 	return dir;
 }
 
+await check("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入，调研照常能跑", async () => {
+	const { sandboxAvailable, sandboxCommand, isReadOnlyCommand } = await load("workflow/readonly.js");
+	const probe = mkdtempSync(join(tmpdir(), "steward-sandbox-probe-"));
+	if (!sandboxAvailable(probe)) {
+		// 没沙箱（非 Linux / 没 bwrap / 容器禁 userns）就该退回严格白名单，这条用例跳过。
+		console.log("  · 跳过：本机没有可用的只读沙箱（bwrap）");
+		return;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "steward-sandbox-"));
+	writeFileSync(join(dir, "a.txt"), "hi\n");
+	const run = (command) => {
+		const argv = sandboxCommand(command, dir);
+		assert(argv, `沙箱命令应当能拼出来：${command}`);
+		try {
+			const stdout = execFileSync(argv[0], argv.slice(1), { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+			return { ok: true, out: stdout };
+		} catch (error) {
+			return { ok: false, out: `${error.stdout ?? ""}${error.stderr ?? ""}` };
+		}
+	};
+	// 1. 白名单漏掉的写命令：进沙箱就写不动（这正是审计反复打穿的那批）。
+	// 只用「本机真的有」的命令：fd/tree 不一定装，缺了就测不出沙箱（会报 not found 而不是只读）。
+	for (const command of ["sort -oout.txt a.txt", "find . -fls found.txt", "echo hi > a.txt", "printf x > b.txt"]) {
+		const result = run(command);
+		assert(!result.ok, `沙箱里应当写不动：${command}`);
+		assert(/Read-only file system|read-only/i.test(result.out), `应当是只读文件系统的错：${command} → ${result.out}`);
+	}
+	assert(!existsSync(join(dir, "pwned.txt")), "沙箱里的写入不能落到真实目录");
+	assert(!existsSync(join(dir, "out.txt")), "sort -o 不能真的写出文件");
+	assert(!existsSync(join(dir, "found.txt")), "find -fls 不能真的写出文件");
+	assert(readFileSync(join(dir, "a.txt"), "utf8") === "hi\n", "沙箱里不能改到已有文件");
+	// 2. 调研要用的命令在沙箱里照常工作（否则「先调研」就成了空话）。
+	for (const command of ["cat a.txt", "ls", "rg --files .", "find . -name a.txt"]) {
+		const result = run(command);
+		assert(result.ok, `沙箱里应当能跑：${command} → ${result.out}`);
+	}
+	assert(run("cat a.txt").out.trim() === "hi", "沙箱里读文件应当拿到真实内容");
+	// 真仓库里的只读 git 也要在沙箱里跑得动（调研第一条就是 git log）。
+	const repo = makeRepo("sandbox-git");
+	const gitProbe = sandboxCommand("git log --oneline -1", repo);
+	assert(gitProbe, "沙箱命令应当能拼出来");
+	assert(execFileSync(gitProbe[0], gitProbe.slice(1), { cwd: repo, encoding: "utf8" }).length > 0, "沙箱里应当能读到 git log");
+	assert((() => {
+		try {
+			execFileSync("git", ["commit", "--allow-empty", "-m", "nope"], { cwd: repo, stdio: "ignore" });
+			return true;
+		} catch {
+			return false;
+		}
+	})(), "测试前提：仓库本身可写（沙箱外）");
+	const blockedCommit = sandboxCommand("git commit --allow-empty -m nope", repo);
+	try {
+		execFileSync(blockedCommit[0], blockedCommit.slice(1), { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
+		assert(false, "沙箱里不该能提交");
+	} catch (error) {
+		assert(/Read-only|read-only/i.test(`${error.stderr ?? ""}`), "沙箱里 git commit 应当因只读失败");
+	}
+	// 3. 闸门语义：沙箱可用时，**每一条** shell 命令都套 argv（白名单不设快速通道）。
+	const { dir: projectDir } = freshProject("gate-sandbox");
+	const runtime = new StewardRuntime({ cwd: projectDir, confirm: async () => true, deliverToBoss: () => {} });
+	const plain = runtime.shellGate("git status");
+	assert(plain?.allow && plain.argv, "`git status` 也要进沙箱（白名单不是旁路）");
+	// 审计第 5 轮的打穿点：`git grep -O'cmd'` 藏在参数里，白名单判不出来 → 必须进沙箱。
+	const grepO = runtime.shellGate("git grep -O'touch PWNED_draft' hi");
+	assert(grepO.allow && grepO.argv, "`git grep -O` 必须被沙箱化");
+	const gated = runtime.shellGate("find . -fls out.txt");
+	assert(gated.allow && gated.argv, "判不准的命令应当改走沙箱");
+	const noSandbox = runtime.shellGate("find . -fls out.txt", false);
+	assert(!noSandbox.allow, "没有沙箱时必须退回严格白名单（判不准就拦）");
+	assert(runtime.shellGate("git status", false)?.allow, "没有沙箱时白名单命令仍可原样跑");
+	assert(isReadOnlyCommand("git status"), "白名单判定本身不该被沙箱改动");
+	// 白名单档也要挡 `git grep -O` / `less -o`（降级时不能留洞）。
+	assert(!isReadOnlyCommand("git grep -O'touch x' hi"), "`git grep -O` 是执行命令，白名单也不该放行");
+	assert(!isReadOnlyCommand("less -o out.txt README.md"), "`less -o` 会写文件，白名单不该放行");
+	assert(!isReadOnlyCommand("rg --log-file=out.txt foo"), "`--log-file` 会写文件，白名单不该放行");
+	rmSync(dir, { recursive: true, force: true });
+});
 
+await check("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦、shell 走沙箱、确认后放行", async () => {
+	const mod = await load("extension/steward.js");
+	const { draftToolGate } = mod;
+	assert(typeof draftToolGate === "function", "draftToolGate 应当导出给单测");
+	const blocked = "草案还没确认：先调研、先交计划。";
+	// 1. write / edit：草案期一律拦，原因原样回给模型。
+	for (const name of ["write", "edit"]) {
+		const gate = draftToolGate({ toolName: name, input: { path: "a.ts", content: "x" } }, { blocked });
+		assert(gate?.block === true, `${name} 应当被拦`);
+		assert(gate.reason === blocked, "拦的原因要原样告诉模型");
+	}
+	// 2. bash：沙箱可用 → 改写 args.command 成沙箱命令并放行（模型写的那句命令不丢）。
+	const record = { toolName: "bash", input: { command: "git grep -O'touch PWNED' hi" } };
+	const gate = draftToolGate(record, {
+		blocked,
+		shellGate: () => ({ allow: true, argv: ["bwrap", "--ro-bind", "/", "/", "--", "sh", "-c", "git grep -O'touch PWNED' hi"] }),
+	});
+	assert(!gate, "沙箱放行时不该拦");
+	assert(typeof record.input.command === "string" && record.input.command.startsWith("bwrap "), `命令应被改写成沙箱版本：${record.input.command}`);
+	assert(record.input.command.includes("git grep -O"), "原始命令要留在沙箱参数里");
+	// 3. 沙箱不可用 → shell 命令被拦（降级也不能敞开门）。
+	const denied = draftToolGate({ toolName: "bash", input: { command: "rm -rf src" } }, { blocked, shellGate: () => ({ allow: false }) });
+	assert(denied?.block === true, "沙箱不可用时写命令应当被拦");
+	// 4. 计划确认后（blocked 为空）不拦、也不改写。
+	const free = { toolName: "write", input: { path: "a.ts", content: "x" } };
+	assert(!draftToolGate(free, { blocked: undefined }), "计划确认后不该拦写文件");
+	// 5. 跟改文件无关的工具，草案期也不拦（read / grep / ls 是调研本身）。
+	assert(!draftToolGate({ toolName: "read", input: { path: "a.ts" } }, { blocked }), "读文件不该被拦");
+	// 老形状 `args` 只作兜底（别把测试桩的口味当协议）。
+	const legacy = { toolName: "bash", args: { command: "git log" } };
+	assert(!draftToolGate(legacy, { blocked, shellGate: () => ({ allow: true, argv: ["bwrap", "--", "sh", "-c", "git log"] }) }), "args 兜底也要能放行");
+	assert(String(legacy.args.command).startsWith("bwrap "), "args 兜底时也要改写");
+});
 
+await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令、write 被拦", async () => {
+	// 审计抓到过：单测喂的是手搓 `{ args }`，而 pi 1.6 的 event 字段是 `input`，
+	// 于是钩子永远拿不到命令（草案期所有 bash 都被拦）。这条用例用 pi 的真事件形状
+	// 驱动真扩展里的真钩子（不经手搓对象），字段名再错就会红。
+	const { default: install } = await load("extension/steward.js");
+	const handlers = new Map();
+	const fakePi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+		appendEntry: () => {},
+		sendMessage: () => {},
+		sendUserMessage: () => {},
+	};
+	install(fakePi);
+	const toolCall = handlers.get("tool_call");
+	assert(typeof toolCall === "function", "扩展应当注册 tool_call 钩子");
+	const dir = mkdtempSync(join(tmpdir(), "steward-hook-e2e-"));
+	writeFileSync(join(dir, "hi.txt"), "x\n");
+	execFileSync("git", ["init", "-q", "-b", "main", dir]);
+	execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"]);
+	execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+	const ctx = {
+		cwd: dir,
+		hasUI: false,
+		ui: {
+			confirm: async () => true,
+			notify: () => {},
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+			input: async () => undefined,
+		},
+		sessionManager: { getEntries: () => [], appendCustomMessageEntry: () => {} },
+	};
+	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+	// 进入 steward 模式、接了任务但还没交计划 → 草案期。
+	await handlers.get("cmd:steward")("start 看看仓库", ctx);
+	// 1. bash：pi 的真形状是 `input` → 放行 + 改写成沙箱命令。
+	const bash = { type: "tool_call", toolName: "bash", toolCallId: "c1", input: { command: "git log --oneline -1" } };
+	const bashResult = await toolCall(bash);
+	assert(!bashResult?.block, `草案期只读 git log 不该被拦：${JSON.stringify(bashResult)}`);
+	assert(typeof bash.input.command === "string" && /bwrap .*-- sh -c/.test(bash.input.command), `命令应被改写成沙箱版本：${bash.input.command}`);
+	assert(bash.input.command.includes("git log --oneline -1"), "原命令必须完整留在沙箱参数里");
+	// 2. 写命令也放行（沙箱里写不动），但 `write` 工具本身被拦。
+	const write = { type: "tool_call", toolName: "write", toolCallId: "c2", input: { path: "a.ts", content: "x" } };
+	assert((await toolCall(write))?.block === true, "草案期 write 应当被拦");
+	const edit = { type: "tool_call", toolName: "edit", toolCallId: "c3", input: { file_path: "a.ts", oldText: "x", newText: "y" } };
+	assert((await toolCall(edit))?.block === true, "草案期 edit 应当被拦（file_path 也要认得）");
+	// 3. propose_plan 确认之后：write 不再被拦（自干是计划内的干法）。
+	ctx.hasUI = true;
+	// 只替身「用户点了确认」这一步；草案校验与落盘都走真代码。
+	ctx.ui.custom = async () => "confirm";
+	const propose = handlers.get("tool:propose_plan");
+	assert(propose, "扩展应当注册 propose_plan 工具");
+	const planned = await propose.execute("p1", { members: [], steps: [{ title: "看仓库", owner: "boss" }], acceptance: "看完" }, undefined, undefined, ctx);
+	assert(planned.details?.ok === true, `计划应被确认：${String(planned.content?.[0]?.text ?? "").slice(0, 120)}`);
+	const after = { type: "tool_call", toolName: "write", toolCallId: "c4", input: { path: "b.ts", content: "y" } };
+	assert(!(await toolCall(after))?.block, "计划确认之后不该再拦 write");
+	handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+	rmSync(dir, { recursive: true, force: true });
+});
 
+await check("门禁：纯 boss 自干计划合法（members 为空 + owner 写 boss）", () => {
+	const { dir } = freshProject("gate-solo");
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime.setTask("把 README 的错字改了");
+	const staged = runtime.stageDraft({
+		members: [],
+		steps: [{ title: "改 README", owner: "boss" }, { title: "跑 typecheck", owner: "我" }],
+		acceptance: "typo 修完，typecheck 过",
+	});
+	assert(staged.ok, `纯自干计划应能暂存：${staged.ok ? "" : staged.message}`);
+	const applied = runtime.confirmDraft();
+	assert(applied.ok, `纯自干计划应能确认：${applied.ok ? "" : applied.message}`);
+	assert(runtime.currentDraft?.members.length === 0, "自干计划不该被补上成员");
+	assert(runtime.planIsSoloOnly(), "确认后的计划应被认成「只要 boss 自己干」");
+	// 注入块：计划确认 + 没人 + 有任务 → 指导自干收尾，不再催招人。
+	const state = runtime.stewardState()?.state ?? "";
+	assert(!state.includes("先招人"), `计划确认后不该再催招人：${state}`);
+	assert(/自己做完|由你自己/.test(state), `应明确告诉 boss 可以自己干：${state}`);
+});
 
+await check("警示：计划确认后自干不再触发 selfEdit 红灯", () => {
+	const { dir } = freshProject("gate-selfedit");
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	assert(runtime.shouldWarnSelfEdit(), "没接活时改文件仍应可见（零散动作不该静默）");
+	runtime.setTask("修 README 的错字");
+	runtime.stageDraft({ steps: [{ title: "改 README", owner: "boss" }] });
+	runtime.confirmDraft();
+	assert(!runtime.shouldWarnSelfEdit(), "计划确认后自干不该再亮 selfEdit 警示");
+	// 收尾之后仍然不亮（计划已确认过，自干是计划内的干法）。
+	runtime.finish();
+	assert(!runtime.shouldWarnSelfEdit(), "计划确认后（含收尾）都不该再亮 selfEdit 警示");
+	// 新任务重新进草案期 → 又该被拦（不是靠警示，而是靠门禁）。
+	runtime.setTask("再改一处");
+	assert(runtime.blockedFromEditing() !== undefined, "新任务重新进草案期应拦改文件");
+});
 
 // ---------------------------------------------------------------- M4：坏草案不污染状态
 await check("M4：先校验再暂存 —— 坏草案不会把 phase 卡在 drafting", async () => {
@@ -1309,9 +1624,109 @@ await check("M11：笔记真的随下一次任务带进去（不是只落盘）"
 });
 
 // ---------------------------------------------------------------- 逐级回执：谁派的活先回给谁
+await check("回执路由：manager 派的回 manager，boss 派的回 boss，派活人没了退回 boss", () => {
+	const { replyRoute } = runtimeModule;
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "docs", manager: "m1" }],
+		members: {
+			m1: { name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			w1: { name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		},
+	};
+	// boss 直接派的：没记派活人 / 明确记 boss。
+	assert(replyRoute({ target: "w1", text: "a" }, team) === "boss", "没记派活人时应回 boss");
+	assert(replyRoute({ target: "w1", text: "a", assigner: "boss" }, team) === "boss", "boss 派的应回 boss");
+	// manager 派的：回 manager（name，不是代号）。
+	assert(replyRoute({ target: "w1", text: "a", assigner: "m1" }, team) === "m1", "manager 派的应回给该 manager");
+	// 派活人中途被开除：不留悬空回执。
+	assert(replyRoute({ target: "w1", text: "a", assigner: "gone" }, team) === "boss", "派活人不在花名册时应退回 boss");
+});
 
+await check("回执路由：manager 派出的活完工后回执进主管会话，不进 boss 对话", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-route-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+		{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+	]);
+	saveTeam(paths, team);
+	const toBoss = [];
+	const toMember = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: (text) => toBoss.push(text),
+		onChange: () => {},
+	});
+	runtime.pool.runTask = async () => ({ status: "done", text: "改完了，diff 一行" });
+	// 回执走 insert（followUp，会让空闲主管醒来汇总），不是只写不醒的 say。
+	runtime.pool.insert = async (name, text) => {
+		toMember.push({ name, text });
+		return "";
+	};
+	// manager 派活（handleDelegate 会给 talk 带上派活人）。
+	const sent = [];
+	const originalTalk = runtime.talk.bind(runtime);
+	runtime.talk = async (target, text, needReply, assigner) => {
+		sent.push({ target, assigner });
+		return originalTalk(target, text, needReply, assigner);
+	};
+	await runtime.handleDelegate({ kind: "delegate", requestId: "talk-7", from: "阿管", target: "w1", task: "改 README" });
+	assert(sent.length === 1 && sent[0].assigner === "m1", `manager 派活应带上派活人 m1：${JSON.stringify(sent)}`);
 
+	// 等回执落完（talk 是 fire-and-forget，这里给 executeTask 一个机会）。
+	for (let i = 0; i < 50 && toBoss.length === 0 && toMember.length === 0; i += 1) {
+		await new Promise((r) => setTimeout(r, 10));
+	}
+	assert(toBoss.length === 0, `manager 派的活不该直报 boss：${JSON.stringify(toBoss)}`);
+	assert(toMember.some((r) => r.name === "m1" && /reply from 阿一/.test(r.text)), `回执应进主管会话：${JSON.stringify(toMember)}`);
+	assert(/汇总后上报 boss/.test(toMember.find((r) => r.name === "m1")?.text ?? ""), "回执头行要提醒主管汇总上报；不越过它");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
 
+await check("回执路由：boss 派的活走 boss 对话；收件人没了退回 boss", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-route2-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const toBoss = [];
+	const toMember = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: (text) => toBoss.push(text),
+		onChange: () => {},
+	});
+	runtime.pool.runTask = async () => ({ status: "done", text: "做完了" });
+	// 回执走 insert（followUp，会让空闲主管醒来汇总），不是只写不醒的 say。
+	runtime.pool.insert = async (name, text) => {
+		toMember.push({ name, text });
+		return "";
+	};
+	await runtime.executeTask("t-boss-1", "w1", "查一下 README", join(paths.reports, "t-boss-1.md"));
+	assert(toBoss.some((t) => /^\[reply from 阿一\] \(task t-boss-1, report /.test(t)), `boss 派的活应落在 boss 对话：${JSON.stringify(toBoss)}`);
+	assert(toMember.length === 0, "boss 派的活不该往成员会话里塞回执");
+	// 收件人（派活的主管）已经被开除：deliverReceipt 退回 boss，不静默丢掉。
+	toBoss.length = 0;
+	runtime.deliverReceipt("gone", "[reply from 阿一]\n做完了");
+	assert(toBoss.length === 1, `收件人不在时应退回 boss：${JSON.stringify(toBoss)}`);
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"boss\" 也照逐级走", () => {
+	const rackSource = stripComments(readFileSync(join(root, "src/rack/rack.ts"), "utf8"));
+	assert(/canEscalate:\s*role === "reviewer" \|\| role === "planner"/.test(rackSource), "越级通道只给 reviewer / planner");
+	assert(/const escalate = wantsBoss && targets.canEscalate;/.test(rackSource), "escalate 必须同时看收件人与角色权限");
+});
 
 // ---------------------------------------------------------------- 并行写：git worktree 隔离
 const wt = await load("workflow/worktree.js");
