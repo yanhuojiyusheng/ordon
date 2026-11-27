@@ -368,6 +368,11 @@ check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	assert(/原部门未恢复，现在直属 boss/.test(runtime), "召回结论要说清直属 boss");
 	assert(readme.includes("原部门已解散的话，人回「直属 boss」"), "README 要写这条规则");
 	assert(read("docs/DESIGN.md").includes("直属 boss"), "DESIGN 要写这条规则");
+	// 整部门召回的恢复顺序与「召回即复任」的交接，都是审计踩出来过的坑，机制必须写在 DESIGN 里。
+	const design = read("docs/DESIGN.md");
+	assert(design.includes("部长先") || design.includes("部长先、"), "DESIGN 要写整部门召回按部长优先恢复");
+	assert(design.includes("召回即复任"), "DESIGN 要写召回部长时当场交接积压");
+	assert(!/drainHandover\(\)/.test(runtime) ? /drainHandover\(this\.paths/.test(runtime) : false, "交接本要在召回路径上被取走");
 });
 
 // 「部门是常驻编制」这条定义散落在 README / tui AGENTS / boss 提示词 / hire 参数说明里，
