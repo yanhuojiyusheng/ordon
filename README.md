@@ -123,16 +123,23 @@ worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支
 ## 界面
 
 ```
-┏ steward · 修复 README 里的错字 ━━━━━━━━━━━━━━━━━━━━━━━━━━━ esc 退出 ┓
+─ steward · 对话对象 boss · 2 人 · 1 运行 ────────────────── esc 退出 ─
+  ● 阿岩(w1) · edit README.md · 正在核对第二段…
    … 原生聊天区（表格、代码块、工具调用都还是 pi 原生渲染）…
-  ● 阿岩(w1)         worker/docs         running · edit README.md     正在核对第二段…
-  ○ 小满(w2)         reviewer/docs       idle
-┗ steward · 2 成员 · 1 运行中 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ esc 退出 ┛
+   ↑15k ↓1.6k R21k CH45.0% $0.048 1.9%/500k (auto)            (magpie)
 ```
 
-- 上框是 `setWidget(…, {placement:"aboveEditor"})`，下框是 `setFooter`；聊天区一行不改（逐条消息加竖线会破坏 markdown）。
-- 编辑器换成主题 accent 色粗边框。`esc` **无条件**退出模式，正在跑的活不受影响。
-- boss 在没有已确认计划的情况下进行零散修改时，底框会显示 `! boss 亲自动手：edit README.md`，15 秒后消失。
+- **不画整屏框、也不接管 footer**：status 行贴在编辑器上方（`setWidget(…, {placement:"aboveEditor"})`），
+  pi 自己的页脚（路径/分支/token/上下文/模型）始终露着 —— 早先那一版用整屏 overlay + `setFooter`
+  把屏幕包成粗框，页脚就看不见了。聊天区一行不改（逐条消息加竖线会破坏 markdown）。
+- 第一行固定是「对话对象 · 团队人数 · 运行数」。任务名在 `setStatus` 那一行（`steward · N 成员 · … · <任务>`）。
+- boss 视图最多再加两行运行成员（成员 + 当前工具 + 最新一句），更多就写 `… 另有 N 人在跑`，
+  完整名单用 `/steward status`。
+- 切到某个成员（`/steward switch <name>`）时状态条跟着变，下面铺他的实时日志：固定 8 行、内容往上滚，
+  正在写的那一行用 `▸` 标出来。
+- 窄窗口（< 60 列）只留状态条那一行：先保住「在跟谁说话、几个人在动」。编辑器换成 accent 边框。
+- `esc` **无条件**退出模式，正在跑的活不受影响。
+- boss 在没有已确认计划的情况下进行零散修改时，状态行会显示 `! boss 亲自动手：edit README.md`，15 秒后消失。
 
 ## 角色（工具集是硬限制，不靠 prompt 自律）
 
@@ -292,7 +299,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 26 项：**首批组队等用户批准**（`/steward approve`）、不带 `start` 也能进模式、上框带任务名、**整屏框（聊天区左右都有竖线）**、下框出现、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、README 真的改对了。任一不满足退出码为 1。
+`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 28 项：**首批组队等用户批准**（`/steward approve`）、不带 `start` 也能进模式、**状态条写清对话对象/人数/运行数**、**不再画整屏粗框**、**Pi 原生页脚可见**、**窄窗口（56 列）状态条仍在且不超宽**、任务名仍可见、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、switch 后状态条与实时窗口跟着变、README 真的改对了。任一不满足退出码为 1。
 
 ## Roadmap
 

@@ -323,6 +323,22 @@ check("交接：文档写清部长空缺期间的消息落盘与补任交付", (
 	assert(/departmentOfVacated\(/.test(runtime), "要能按离任部长反查部门");
 });
 
+// 界面：整屏粗框与 setFooter 都被撤过（它们盖住了 pi 原生页脚），别改回去。
+check("界面：不画整屏框、不接管页脚，状态条写清对话对象/人数/运行数", () => {
+	const tui = read("src/tui/ui.ts");
+	const frame = read("src/tui/frame.ts");
+	assert(!/class StewardFooter/.test(tui), "StewardFooter 已移除：接管 footer 会盖住 pi 原生页脚");
+	assert(!/ui\.setFooter\(/.test(tui), "不能再调 ctx.ui.setFooter()");
+	assert(!/tui\.showOverlay\(/.test(frame), "整屏 overlay 已移除（上沿/两侧竖线）");
+	assert(/export function rule\(/.test(frame), "状态条要靠 frame.ts 的 rule() 画");
+	assert(/NARROW_COLUMNS/.test(tui) && /MAX_RUNNING_ROWS/.test(tui), "窄窗口与「最多两行运行成员」的常量要在");
+	assert(/对话对象/.test(tui) && /运行/.test(tui), "状态条要写清对话对象与运行数");
+	assert(readme.includes("Pi 原生页脚") || readme.includes("pi 自己的页脚"), "README 要说明页脚必须可见");
+	assert(read("docs/DESIGN.md").includes("不接管页脚"), "DESIGN 要说明为什么不接管页脚");
+	const e2e = read("scripts/e2e-tui.py");
+	assert(e2e.includes("不再画整屏粗框") && e2e.includes("窄窗口"), "e2e 要实测「没有粗框」与窄窗口");
+});
+
 // 结案表要被 README 指到，否则没人知道它在。
 check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 	assert(readme.includes("docs/REVIEW-RESOLUTION.md"), "README 要链接结案表");

@@ -32,12 +32,12 @@
 | 命令 | 结果 |
 | --- | --- |
 | `pnpm typecheck` | exit 0 |
-| `pnpm unit` | 125 项全部通过（0 FAIL） |
-| `pnpm check:docs` | 19 项全部通过 |
-| `pnpm e2e --budget 340` | 26 PASS / 0 FAIL |
+| `pnpm unit` | 126 项全部通过（0 FAIL） |
+| `pnpm check:docs` | 20 项全部通过 |
+| `pnpm e2e --budget 340` | 28 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 PASS |
 | `pnpm probe:insert` | 4 PASS |
-| `pnpm probe:generation` | 4 PASS |
+| `pnpm probe:generation` | 5 PASS |
 | `pnpm probe:terminal` | 8 PASS |
 | `pnpm probe:reply` | 7 PASS |
 | `python3 scripts/probe-flicker.py` | 40 帧面板行数恒为 9 → 不闪 PASS |

@@ -122,18 +122,23 @@
 
 ## 界面
 
-**整屏幕框**：上沿一行、左右两条竖线、下沿一行，把聊天区、编辑器、成员面板全包进去。
+**没有整屏框，也不接管页脚**。用户是借着 pi 的原生页脚确认「我在哪个模式、花了多少 token、上下文还剩多少」的；
+早先那一版用三条 overlay（上沿 + 左右竖线）加 `ctx.ui.setFooter()` 把屏幕包成粗框，页脚就被盖掉了 ——
+边框本身不携带任何信息，代价却是丢掉全局状态，所以整块拆掉。
 
-- **上沿**：`TUI.showOverlay` 画 `┏ steward · <任务> ━━━ esc 退出 ┓`（`width:"100%"`, `row:0`, `maxHeight:1`）。
-  注意：**不能用 `setHeader`** —— header 是会话开头的横幅，聊天内容一滚就出可视区（实测裸 pty 里 `┏` 出现 0 次）；
-  **也不能用 `setWidget`** —— widget 只能贴在编辑器上下，包不住聊天区。
-- **两侧竖线**：两条 `width:1` 的 overlay（`col:0` / `col:"100%"`，`row:1` 起，高度 `rows-2`，`nonCapturing`）。
-  为什么必须拆成三条窄 overlay：overlay 只覆盖它自己那几行，**压不住编辑器**——整块全屏 overlay 放到最上层，
-  编辑器那几行仍然漏出来（实测）。窄条只盖 1 列，不挡输入也不抢焦点。
-  实现：`src/tui/frame.ts` 的 `StewardFrame`（`mount/sync/clear`，按 `columns x rows` 签名重挂，窗口变化自动跟上）。
-- **底部**：`setFooter` 常驻 `┗━ steward · N 成员 · M 运行中 ━━━ esc 退出 ┛` + 成员面板（codename / 部门 / 状态 / 当前工具）。
-- **编辑器**：accent 边框（注意 `setCustomEditorComponent` 会覆盖 `borderColor`，需在 factory 里重设）。
-- 退出模式时 `frame.clear()` 拆掉三条 overlay；`setFooter(undefined)` 还原底部。
+- **状态条**：`ctx.ui.setWidget("steward-panel", …, { placement: "aboveEditor" })`，第一行恒为
+  `─ steward · 对话对象 <boss|代号(名)> · N 人 · M 运行 ───── esc 退出 ─`（`src/tui/frame.ts` 的 `rule()`；
+  中文按 2 列算宽度，超宽先各留一半再裁）。
+- **任务名**走 `ctx.ui.setStatus("steward", …)` 那一行（`steward · N 成员 · M 运行中 · 对话对象 X · <任务>`）：
+  面板第一行塞不下它，而「这轮在干什么」是用户最常确认的东西。
+- **boss 视图**：状态条之下最多 `MAX_RUNNING_ROWS - 1 = 1` 行运行成员（代号 + 当前工具 + 最新一句），
+  多出来的写 `… 另有 N 人在跑（/steward status 看全部）`。面板一旦变成名单就会把聊天区挤掉。
+- **成员视图**（`/steward switch <name>`）：头部 `● 代号(名) · role/部门 · 状态 · 工具`，接着
+  `FOCUS_WINDOW_ROWS = 8` 行实时日志（`focusWindow()` 往上滚，正在写的那行用 `▸ ` 标，首行带 `↑ N 行`），
+  再一条分隔线与「其他人一行概览」。**固定行数**：行数一变 alt-screen 就要整屏重排，屏幕会闪。
+- **窄窗口**（`< NARROW_COLUMNS = 60`）：只留状态条那一行 —— 先保住「在跟谁说话、几个人在动」。
+- **编辑器**：accent 边框（`setEditorComponent`；注意自定义 editor 会覆盖 `borderColor`，要在 factory 里重设）。
+- 退出模式：`setWidget(undefined)` + `setStatus(undefined)` + 还原原编辑器；不碰 footer（本来就没改过它）。
 - `esc` **无条件退出模式**，后台任务继续跑完，报告照旧写。
 
 ## 命令
