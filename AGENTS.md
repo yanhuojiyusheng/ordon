@@ -13,18 +13,7 @@ pi-steward 是一个面向 AI 团队协作的 pi 扩展。用户日常与前台�
 
 ## 仓库结构
 
-`src/index.ts` 是 pi 加载入口。
-
-| 目录 | 职责 |
-| --- | --- |
-| `src/extension/` | 注册 `/steward`、boss 工具和会话钩子，管理 boss 会话上下文。 |
-| `src/prompts/` | 集中管理 boss 与各角色的系统硬规则、默认性格和人设文件拼装。 |
-| `src/workflow/` | 编排计划、派活、回执和运行状态，入口为 `runtime.ts`。 |
-| `src/team/` | 花名册、雇佣审批、部门权限和团队数据类型。 |
-| `src/rack/` | 管理 rack 子进程、成员会话和通信协议。 |
-| `src/tui/` | 终端输入、面板、确认对话框和成员日志。 |
-| `src/project/` | 用户项目的状态路径和配置。 |
-
+- [src/](src/AGENTS.md) 存放扩展源码，`src/index.ts` 是 pi 加载入口。
 - `scripts/` 存放单测、文档校验、子进程探针和终端端到端测试，命令见 `package.json`。
 - `README.md` 说明安装和使用，`docs/` 保存设计和评审记录。
 - 插件在用户项目的 `.pi/steward/` 保存角色提示词、团队状态、报告和会话，兼容旧目录 `.steward/`。

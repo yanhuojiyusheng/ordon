@@ -1,0 +1,13 @@
+# src
+
+[index.ts](index.ts) 是 pi 加载入口，扩展注册位于 [extension/steward.ts](extension/steward.ts)。
+
+| 目录 | 职责 |
+| --- | --- |
+| [extension/](extension/AGENTS.md) | 接入 pi，注册 `/steward`、boss 工具和会话钩子。 |
+| [prompts/](prompts/AGENTS.md) | 存放 boss 与成员的规则和默认人设，拼装运行时提示词。 |
+| [workflow/](workflow/AGENTS.md) | 编排计划确认、雇佣、派活、回执、运行状态和任务 worktree。 |
+| [team/](team/AGENTS.md) | 管理成员名册、角色与部门数据、雇佣审批及操作权限。 |
+| [rack/](rack/AGENTS.md) | 管理执行成员会话的子进程，以及与前台的通信协议。 |
+| [tui/](tui/AGENTS.md) | 处理终端输入、确认对话框、任务面板和成员日志。 |
+| [project/](project/AGENTS.md) | 定义用户项目的状态文件布局与配置。 |
