@@ -1,0 +1,256 @@
+import { accessSync, constants } from "node:fs";
+import { execFileSync } from "node:child_process";
+
+/**
+ * 草案期（计划还没确认）要不要放行一条 bash 命令。
+ *
+ * 规则：**只读命令放行，写入命令拦。**
+ *
+ * 为什么要区分：boss 接到活的第一件事是调研（`git log`、`rg`、`pnpm typecheck`、
+ * 看测试挂了没），这些全走 bash。整条 bash 一刀切拦掉，等于把调研的路也堵了，
+ * 而提示词又写着「先调研」——文案和代码互相打脸。
+ *
+ * 判定故意保守：宁可误拦（让 model 换只读的方式），也不放行任何会改仓库的命令。
+ * 具体做法：
+ * - 先按 `&&`、`||`、`;`、`|`、换行 切成子命令，**每一段**都得是只读的；
+ * - 命令段里出现重定向（`>` `>>`）、反引号、`$(...)` 一律不放行（会写文件或执行未知东西）；
+ * - `git` 只放行只读子命令，`git commit/push/checkout/add/...` 全拦；
+ * - `pnpm`/`npm`/`yarn` 只放行 `test`/`unit`/`typecheck`/`lint`/`check` 之类与
+ *   `scripts/` 里的只读校验，`install`/`add`/`publish` 拦；
+ * - 其余命令按 `READ_ONLY_COMMANDS` 白名单，黑名单（`WRITE_COMMANDS`）优先。
+ */
+const READ_ONLY_COMMANDS = new Set([
+	"cat", "head", "tail", "less", "more", "wc", "sort", "uniq", "cut", "tr", "diff", "comm",
+	"ls", "pwd", "tree", "file", "stat", "du", "df", "realpath", "basename", "dirname",
+	"grep", "rg", "ag", "fd", "find", "which", "whereis", "type", "man",
+	"git",
+	"echo", "printf", "date", "whoami", "uname", "printenv",
+	"pnpm", "npm", "yarn", "tsc", "jq", "yq",
+]);
+
+/** 出现即拦（写文件、改仓库、跑网络安装）。 */
+const WRITE_COMMANDS = new Set([
+	"rm", "rmdir", "mv", "cp", "dd", "mkdir", "touch", "chmod", "chown", "ln", "tee",
+	"truncate", "shred", "install", "patch", "perl", "python", "python3",
+	"sh", "bash", "zsh", "fish", "source", "eval", "exec",
+	"curl", "wget", "ssh", "scp", "rsync", "docker", "kubectl",
+]);
+
+/** `git` 的只读子命令；表外一律拦（`commit`/`push`/`checkout`/`add`/`reset`/`stash`…）。 */
+const GIT_READ_ONLY = new Set([
+	"log", "status", "diff", "show", "rev-parse", "rev-list", "ls-files", "ls-tree",
+	"blame", "describe", "shortlog", "cat-file", "name-rev", "for-each-ref",
+	"count-objects", "grep", "worktree", "remote", "config", "tag", "branch",
+]);
+
+/** `git tag` / `git branch` / `git remote` 里只读的形态（后面的参数决定命运）。 */
+const GIT_TAG_READ_ONLY = /^(--list|-l|-n\d*|--contains|--no-contains|--points-at|--sort|--format|--merged|--no-merged|=)/;
+const GIT_BRANCH_READ_ONLY = /^(--list|-l|-a|-r|-v|-vv|--contains|--merged|--no-merged|--show-current|--format|--sort|=)/;
+
+/** `git` 里只读的二级动作（`git worktree list` 只读，`git worktree add` 不是）。 */
+const GIT_READ_ONLY_SUBCOMMANDS = new Set([
+	"list", "show", "log", "status", "diff", "get", "describe", "ls", "cat-file", "rev-parse",
+]);
+
+/** `pnpm`/`npm`/`yarn` 里只读的脚本与子命令。 */
+const PACKAGE_READ_ONLY = new Set([
+	"test", "unit", "typecheck", "lint", "check", "check:docs", "probe", "e2e", "list", "ls",
+	"outdated", "why", "view", "info", "run", "--version",
+]);
+
+/** 会被当作「只读」的包管理脚本前缀（`pnpm run check:docs` 之类）。 */
+const PACKAGE_SCRIPT_PREFIX = /^(check|test|unit|lint|typecheck|probe|e2e)([:.].*)?$/;
+
+/** 把一个命令串切成子命令（按 shell 的连接符）。 */
+function splitCommands(command: string): string[] {
+	return command
+		.split(/\|\||&&|;|\||\n/)
+		.map((part) => part.trim())
+		.filter(Boolean);
+}
+
+function firstWord(segment: string): string {
+	const match = /^([A-Za-z0-9_.:+-]+)/.exec(segment.trim());
+	return match ? match[1]!.toLowerCase() : "";
+}
+
+/** 单个子命令是否只读。 */
+function isReadOnlySegment(segment: string): boolean {
+	const text = segment.trim();
+	if (!text) return true;
+	// 重定向、命令替换、反引号：会写文件或跑我们看不见的东西。
+	if (/[>`]/.test(text)) return false;
+	if (/\$\(/.test(text)) return false;
+	const words = text.split(/\s+/).filter(Boolean);
+	// 支持 `sudo`/`nohup` 之类的前缀？不支持：带着前缀的命令都不放行。
+	const cmd = firstWord(text);
+	if (!cmd) return false;
+	if (WRITE_COMMANDS.has(cmd)) return false;
+	// `sed` / `awk` 一放行就等于放行任意文件写入与命令执行（`sed w out`、`sed 1e cmd`、
+	// `awk system()`）：审计拿这三条打穿过这个门，所以整个类别一律不放行。
+	if (cmd === "sed" || cmd === "awk") return false;
+	// 这些「查询工具」都有能执行命令或写文件的开关，逐个点名封掉（审计三轮都从这类口子打进来）：
+	// - `find`：`-delete` / `-exec*` / `-ok*` / `-fprint*` / `-fls` / `-fprintf`（后三个是「把结果写进文件」）
+	// - `fd`：`-x` / `-X` / `--exec` / `--exec-batch`
+	// - `rg`：`--pre` / `--pre-glob` / `--hostname-bin`（`--pre` 会执行外部命令）
+	// - `sort`：`-o` / `-oFILE` / `--output=…`（注意 `-oREADME.md` 这种粘连写法）
+	// - `tree`：`-o FILE` / `-R`（`-R` 只写日志，不动仓库，放行）
+	// - `file`：`-C` / `--compile`（写 magic 文件）
+	if (cmd === "find" && words.some((w) => /^-(delete|exec|execdir|execbatch|ok|okdir|fprint|fprintf|fls)/.test(w))) return false;
+	if (cmd === "fd" && words.some((w) => /^-(x|X)$/.test(w) || w.startsWith("--exec"))) return false;
+	if (cmd === "rg" && words.some((w) => w === "--pre" || w.startsWith("--pre=") || w === "--pre-glob" || w === "--hostname-bin")) return false;
+	if (cmd === "sort" && words.some((w) => /^-o/.test(w) || w.startsWith("--output"))) return false;
+	if (cmd === "tree" && words.some((w) => w === "-o" || w.startsWith("-o") || w.startsWith("--output"))) return false;
+	if (cmd === "file" && words.some((w) => w === "-C" || w === "--compile")) return false;
+	// 通用「把输出写进文件」开关：`--output`、`--out`、`--prefix` 之类跨工具都危险。
+	if (words.some((w) => /^--(output|out)$/.test(w) || /^--(output|out)=/.test(w))) return false;
+	if (cmd === "yq" && words.some((w) => w === "-i" || w === "--inplace" || w === "--in-place")) return false;
+	if (words.some((w) => w === "-i" || w === "--in-place" || w === "--inplace")) return false;
+	if (cmd === "git" && words.some((w) => w.startsWith("--output"))) return false;
+	// `tsc` 只有 --noEmit 才是纯检查；直接 `tsc` 可能按 tsconfig 的 outDir 写文件。
+	if (cmd === "tsc" && !words.includes("--noEmit")) return false;
+	// 藏在参数里的「执行外部命令 / 写文件」开关，白名单档也一并挡掉（沙箱档本来就不用管）：
+	// `git grep -O<cmd>` / `git grep --open-files-in-pager`、`less -o` / `--log-file`。
+	if (words.some((w) => /^-O/.test(w) || w.startsWith("--open-files-in-pager") || w.startsWith("--log-file") || w === "--LOG-FILE")) return false;
+	if (cmd === "less" && words.some((w) => /^-[a-zA-Z]*o/.test(w))) return false;
+	if (cmd === "more" && words.some((w) => /^-[a-zA-Z]*o/.test(w))) return false;
+	if (cmd === "git") {
+		const sub = (words[1] ?? "").toLowerCase();
+		if (!GIT_READ_ONLY.has(sub)) return false;
+		// `git worktree add|remove|prune` 会动目录：只放行 list/show/…
+		if (sub === "worktree") {
+			const sub2 = (words[2] ?? "list").toLowerCase();
+			return GIT_READ_ONLY_SUBCOMMANDS.has(sub2);
+		}
+		// `git branch` / `git tag` / `git remote` / `git config` 既能查也能改：
+		// 逐个参数看，只有「纯查询」形态才放行（审计指出 `git branch newbranch`、
+		// `git tag v9`、`git remote add`、`git config user.name x` 都能改仓库）。
+		if (sub === "branch") {
+			// `git branch` / `git branch -a` / `git branch --show-current` 只读；
+			// 带任何非选项参数（`git branch newbranch`）就是建分支 → 拦。
+			const rest = words.slice(2);
+			if (rest.some((w) => !w.startsWith("-"))) return false;
+			return rest.every((w) => GIT_BRANCH_READ_ONLY.test(w));
+		}
+		if (sub === "tag") {
+			const rest = words.slice(2);
+			if (rest.some((w) => !w.startsWith("-"))) return false; // 带名字就是要打标签
+			return rest.every((w) => GIT_TAG_READ_ONLY.test(w));
+		}
+		if (sub === "remote") {
+			const rest = words.slice(2);
+			// 只放行 `git remote -v` / `git remote show` / `git remote get-url` / `git remote`。
+			if (rest.length === 0) return true;
+			const first = rest[0] ?? "";
+			return ["-v", "--verbose", "show", "get-url"].includes(first) || first.startsWith("--");
+		}
+		if (sub === "config") {
+			const rest = words.slice(2);
+			// 只放行显式的读：`--get` / `--get-all` / `--list` / `-l`；其余（含 `key value` 写）拦。
+			return rest.some((w) => ["--get", "--get-all", "--get-regexp", "--list", "-l"].includes(w));
+		}
+		return true;
+	}
+	if (cmd === "pnpm" || cmd === "npm" || cmd === "yarn") {
+		const script = (words[1] ?? "").toLowerCase();
+		if (script === "run") {
+			const target = (words[2] ?? "").toLowerCase();
+			return PACKAGE_READ_ONLY.has(target) || PACKAGE_SCRIPT_PREFIX.test(target);
+		}
+		return PACKAGE_READ_ONLY.has(script) || PACKAGE_SCRIPT_PREFIX.test(script);
+	}
+	// `node` / `npx` / `env` 都能执行任意东西：不在这张白名单里，一律不放行。
+	if (["node", "npx", "env", "sudo", "xargs", "watch"].includes(cmd)) return false;
+	if (!READ_ONLY_COMMANDS.has(cmd)) return false;
+	return true;
+}
+
+/**
+ * 草案期要不要放行这条 bash/powershell 命令。
+ *
+ * 返回 `true` 表示「这条是调研用的只读命令，让它跑」。
+ */
+export function isReadOnlyCommand(command: string): boolean {
+	if (!command.trim()) return false;
+	const segments = splitCommands(command);
+	if (segments.length === 0) return false;
+	return segments.every((segment) => isReadOnlySegment(segment));
+}
+
+/**
+ * 草案期拦截时给 model 看的原因：告诉它「只读的可以，写不行」，否则它只会一遍遍重试。
+ */
+export const READ_ONLY_HINT = "调研用的只读命令（git log / git diff / rg / ls / pnpm typecheck …）照常放行；改文件的命令留到计划确认之后。";
+
+/**
+ * 在只读沙箱里跑一条命令（Linux + bubblewrap）。
+ *
+ * 为什么不能只靠 `isReadOnlyCommand()`：那是**字符串白名单**，而 `find`/`fd`/`rg`/`sort`/
+ * `tree`/`file` 这类「查询工具」每个都带着能写文件或执行命令的开关，审计四轮从不同口子
+ * 打进来（`fd -x`、`rg --pre`、`find -fls`、`sort -oFILE`…）。黑名单永远补不完，
+ * 而且每补一次都要改文案、补测试。
+ *
+ * 干脆让内核替我们兜底：`bwrap --ro-bind / /` 把整个文件系统挂成只读，命令跑在里面
+ * 写不动任何东西；`/tmp` 换成 tmpfs，免得 `sort -o /tmp/x` 打穿。调研要用的
+ * `git log` / `rg` / `ls` / `pnpm typecheck` 在只读挂载下照常工作（实测 3.6s 跑完 typecheck）。
+ *
+ * 沙箱不可用（非 Linux、没装 bwrap、容器里不许建 user namespace）时返回 `undefined`，
+ * 调用方回退到字符串白名单——降级要说出来，不能假装还安全。
+ */
+export function sandboxCommand(command: string, cwd?: string): string[] | undefined {
+	if (process.platform !== "linux") return undefined;
+	const bwrap = findOnPath("bwrap");
+	if (!bwrap) return undefined;
+	const target = cwd ?? process.cwd();
+	return [
+		bwrap,
+		"--ro-bind", "/", "/",
+		"--dev", "/dev",
+		"--proc", "/proc",
+		// 显式 --chdir：不写的话 bwrap 会把 cwd 落在奇怪的地方（实测落到 $HOME），
+		// 而「在项目目录里跑命令」是调研的前提。
+		// `/tmp` 单独给一份可写 tmpfs：有些只读命令也要临时文件（`sort` 大输入、`git diff` 的
+		// 临时对象），但写进 tmpfs 不落盘、也不碰仓库。工作目录本身在 /tmp 下面时不能盖掉它
+		// （`--tmpfs /tmp` 会把 cwd 一起遮住，bwrap 直接失败），那种情况就不挂 tmpfs。
+		...(target.startsWith("/tmp/") ? [] : ["--tmpfs", "/tmp"]),
+		"--chdir", target,
+		"--die-with-parent",
+		"--",
+		"sh", "-c", command,
+	];
+}
+
+/** 在 PATH 里找一个可执行文件（不引依赖，`which` 也要起进程，没必要）。 */
+function findOnPath(binary: string): string | undefined {
+	const raw = process.env.PATH ?? "";
+	for (const dir of raw.split(":")) {
+		if (!dir) continue;
+		const candidate = `${dir}/${binary}`;
+		try {
+			accessSync(candidate, constants.X_OK);
+			return candidate;
+		} catch {
+			// 这个目录没有，继续找。
+		}
+	}
+	return undefined;
+}
+
+/** 沙箱能不能用（探测一次就够，`bwrap` 装没装、容器里许不许建 user namespace 都不变）。 */
+let sandboxOk: boolean | undefined;
+
+export function sandboxAvailable(cwd?: string): boolean {
+	if (sandboxOk !== undefined) return sandboxOk;
+	const argv = sandboxCommand("true", cwd);
+	if (!argv) {
+		sandboxOk = false;
+		return sandboxOk;
+	}
+	try {
+		execFileSync(argv[0]!, argv.slice(1), { stdio: "ignore", timeout: 10_000 });
+		sandboxOk = true;
+	} catch {
+		sandboxOk = false;
+	}
+	return sandboxOk;
+}
