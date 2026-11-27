@@ -2,7 +2,7 @@
 
 给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
 
-Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 直接派活、`/steward cost` 看花费，以及 **编制计划门控**：先 `propose_plan` 交计划并由用户确认，才允许招人派活。状态目录在 `.pi/steward/`。
+Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**整屏幕框**界面、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **编制计划门控**：先 `propose_plan` 交计划并由用户确认，才允许招人派活。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -13,7 +13,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 ## 用法
 
 ```bash
-/steward 修复 README 里的错字   # 说完就干：首词不是子命令，整串当任务
+/steward 修复 README 里的错字   # 首词未命中子命令时，整串作为新任务
 /steward start                  # 只进模式，不给任务
 /steward init                   # 生成 .pi/steward/agents/boss.md（可改）
 /steward                        # 等同 attach：挂上面板，不动当前任务
@@ -37,7 +37,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 ## 先调研、再计划、确认后动手
 
-接到任务后 boss 走的是 `/goal` 那条路，而不是直接开工：
+boss 接到任务后先调研并提交编制计划。空团队的首次任务按下面的顺序开始。
 
 ```
 /steward 修复 README 里的错字
@@ -51,7 +51,9 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 ┃ 计划（1 步）：1. 改错字  @w1               ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
   ❯ 确认开工   继续聊（Esc）   取消
-  ↓ 确认后写 .pi/steward/plan.md，解锁改文件 / hire / talk
+  ↓ 确认后写 .pi/steward/plan.md
+  ↓ hire 提交首批成员，用户另行审批
+  ↓ 成员入册后按计划执行
 ```
 
 - **计划只给 boss 看**：`planContext()` 进的是 boss 每轮的注入块；成员收到的仍然只是 `talk` 派给它的那段话。
@@ -61,9 +63,8 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
   沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换 tmpfs，命令照常出结果但写不动任何东西。
   白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
   沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只放行明显只读命令（`isReadOnlyCommand()`），其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
-- **允许纯自干**：计划可以 `members: []`，步骤 `owner: "boss"`。低风险、易验证的小任务不必硬凑一个团队。
-- **确认后不再亮红灯**：计划确认之后 boss 自己动手是计划内的干法，面板不亮 `! boss 亲自动手`、报告不计数（`runtime.shouldWarnSelfEdit()`）。
-  无计划约束的零散动作仍然会亮。
+- **必须组建团队**。花名册为空时，计划列出首批拟聘成员和分工。计划确认后用 `hire` 申请首次雇佣，成员入册后再实施。已有团队跨任务复用，新增成员按阈值审批。
+- **boss 可以亲自执行**。计划步骤可指定 `owner: "boss"`，boss 可以亲自调研、修改、审查和验证。已有团队且本次任务由 boss 负责时，计划可以填写 `members: []`。确认后执行计划内步骤不会触发 `runtime.shouldWarnSelfEdit()` 对应的提示和计数。
 - **Esc = 继续聊**（不是取消）：草案留在会话 entry 与 `.pi/steward/plan.draft.md` 里，改完再交一次即可。
 - **取消是终态**：点「取消」后改文件 / hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
   要重新开工得再交一份新草案；草案正文留在 `plan.draft.md` 里，方便说「刚才那版改成 X」。
@@ -80,7 +81,6 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 ## 状态块只留一份
 
 `[STEWARD ACTIVE …]` 钉在对话最前面（系统提示之后），一个 run 内冻结、下个 run 重放新状态——不会每个请求都在历史中段多出一份。成员吐字时面板虚影随之刷新（16ms 节流）。
-- 步骤可以指给 `boss` 自己（验收、核对 diff、收尾），不要求每一步都落到成员身上。
 
 ## 回执怎么回来
 
@@ -131,13 +131,13 @@ worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支
 
 - 上框是 `setWidget(…, {placement:"aboveEditor"})`，下框是 `setFooter`；聊天区一行不改（逐条消息加竖线会破坏 markdown）。
 - 编辑器换成主题 accent 色粗边框。`esc` **无条件**退出模式，正在跑的活不受影响。
-- boss 亲自动手时，底框亮一行 `! boss 亲自动手：edit README.md`（15 秒后消失）。
+- boss 在没有已确认计划的情况下进行零散修改时，底框会显示 `! boss 亲自动手：edit README.md`，15 秒后消失。
 
 ## 角色（工具集是硬限制，不靠 prompt 自律）
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具 | 评估难度、出编制计划、组建团队、派活、验收 |
+| boss | 前台会话，全套工具 | 调研、出编制计划、组建团队、亲自执行或派活、验收交付 |
 | manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report（**没有 write/edit**） | 带一个部门；只能派活给本部门成员；向上汇报 |
 | worker | read/write/edit/grep/find/bash/ls/report | 干活 |
 | reviewer | read/grep/find/ls/bash/report | 只读 + 跑测试，**没有写权限** |
@@ -207,21 +207,25 @@ fire({ names: ["w1", "w2"] })
 
 ## 状态注入（仿 pi-goal-x）
 
-每轮请求前，`context_with_system` 往对话尾部插一条 `display:false` 的 custom 消息，模型每次都能看到、界面上不刷屏、也不落盘：
+`context_with_system` 将 `display:false` 的状态消息放在对话开头，供 boss 读取。状态消息不落盘。
 
 ```
-[STEWARD ACTIVE task=修复 README 里的错字 team=2 running=1 planned=yes]
-<objective>修复 README 里的错字</objective>
+[STEWARD ACTIVE team=2 running=0 planned=yes]
+<objective>
+修复 README 里的错字
+</objective>
 [TEAM]
-- 阿岩(w1) · worker/docs · running · 正在 edit · t-2026…(改 README 的错字)
+- 阿岩(w1) · worker/docs · idle
 - 小满(w2) · reviewer/docs · idle
 [BOARD]
-<board># 目标 …</board>
+<board>
+# 目标 …
+</board>
 [NOW]
-按计划推进：派活、验收、写 note 收尾。
+按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。
 ```
 
-团队为空或还没派过活时，`[NOW]` 会要求「先按草案期流程交计划」，**不再催招人**——计划可以就是 boss 自己干（低风险小任务）；只有计划里写了人，轮到招人的那一步才提。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。
+有任务且花名册为空时，`[NOW]` 会提示 boss 在编制计划中列出首批拟聘成员。计划确认后仍为空时，会提示按计划申请首次雇佣。已有团队时，boss 按已确认的计划亲自执行或派活。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。
 
 ## 架构
 

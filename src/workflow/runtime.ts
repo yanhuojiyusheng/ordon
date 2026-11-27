@@ -1024,34 +1024,17 @@ export class StewardRuntime {
 		return this.canEditFiles();
 	}
 
-	/**
-	 * 计划是否允许「boss 自己干，不招人」。
-	 *
-	 * 规则本身没变（validateDraft 允许 members 为空、steps 的 owner 可以写 boss），
-	 * 这里把它写成可测的判定，免得有人某天加了「至少要一个成员」。
-	 */
+	/** 计划是否未列出成员。团队是否已组建由花名册判断。 */
 	planIsSoloOnly(): boolean {
 		return (this.draft?.members.length ?? 1) === 0;
 	}
 
-	/**
-	 * 亲自动手要不要「亮红灯」。
-	 *
-	 * 计划确认之后就不亮了：自干是计划里允许的一种干法（低风险小任务尤其如此），
-	 * 确认完再拿警示去打 boss 的手，只会让它绕开计划。只在「连计划都没有」的
-	 * 无主状态下才亮。计数仍然记（报告里的「boss 亲自动手」是事实，不是警示）。
-	 */
+	/** 仅在没有已确认计划且允许编辑文件时提醒 boss 的修改操作。 */
 	shouldWarnSelfEdit(): boolean {
 		return this.blockedFromEditing() === undefined && this.phase !== "confirmed";
 	}
 
-	/**
-	 * 记一次 boss 亲自动手（面板亮警示，下一次注入也带这一行）。
-	 *
-	 * 只在草案门禁之外记（注记由调用方判定）：计划确认之后 boss 自己动手是
-	 * 允许的（低风险小任务自干），不该继续亮红灯、也不该进报告计数。
-	 * 调用点先用 `shouldWarnSelfEdit()` 判一次。
-	 */
+	/** 记录无计划约束的修改，调用方先用 `shouldWarnSelfEdit()` 判定。 */
 	noteSelfEdit(tool: string, path?: string): void {
 		this.selfEdit = { tool, path, at: Date.now() };
 		this.selfEditCount += 1;

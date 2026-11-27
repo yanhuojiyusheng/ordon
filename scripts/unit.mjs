@@ -225,7 +225,7 @@ await check("用量：cost 是数字（对齐 pi 的 getSessionStats().cost）",
 });
 
 // ---- 状态注入 ----
-await check("注入：空团队时催先出编制计划，而不是自己动手", () => {
+await check("注入：空团队先出包含组队人选的编制计划", () => {
 	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false });
 	assert(built, "空团队 + 有任务时必须注入");
@@ -234,6 +234,7 @@ await check("注入：空团队时催先出编制计划，而不是自己动手"
 	assert(!block.includes("task=修 README"), "头行不该再抄一遍任务（下面 <objective> 已经有了）");
 	assert(block.includes("<objective>"), "应有 objective 段");
 	assert(block.includes("先出编制计划") || block.includes("编制计划"), "空团队应催编制计划");
+	assert(block.includes("拟聘成员"), "空团队的计划应写清拟聘成员");
 	assert(block.includes("propose_plan"), "应指向 propose_plan 工具");
 	assert(block.includes("[NOW]"), "应有 NOW 段");
 });
@@ -847,33 +848,34 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("门禁：纯 boss 自干计划合法（members 为空 + owner 写 boss）", () => {
-	const { dir } = freshProject("gate-solo");
+await check("注入：已有确认计划的空团队仍需组队", () => {
+	const { dir } = freshProject("plan-empty-team");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
-	runtime.setTask("把 README 的错字改了");
-	const staged = runtime.stageDraft({
+	runtime.restoreDraft({
+		task: "把 README 的错字改了",
 		members: [],
-		steps: [{ title: "改 README", owner: "boss" }, { title: "跑 typecheck", owner: "我" }],
-		acceptance: "typo 修完，typecheck 过",
-	});
-	assert(staged.ok, `纯自干计划应能暂存：${staged.ok ? "" : staged.message}`);
-	const applied = runtime.confirmDraft();
-	assert(applied.ok, `纯自干计划应能确认：${applied.ok ? "" : applied.message}`);
-	assert(runtime.currentDraft?.members.length === 0, "自干计划不该被补上成员");
-	assert(runtime.planIsSoloOnly(), "确认后的计划应被认成「只要 boss 自己干」");
-	// 注入块：计划确认 + 没人 + 有任务 → 指导自干收尾，不再催招人。
+		steps: [{ title: "改 README", owner: "boss" }],
+	}, "confirmed");
 	const state = runtime.stewardState()?.state ?? "";
-	assert(!state.includes("先招人"), `计划确认后不该再催招人：${state}`);
-	assert(/自己做完|由你自己/.test(state), `应明确告诉 boss 可以自己干：${state}`);
+	assert(state.includes("hire") && state.includes("首次雇佣审批"), `空团队应先组队：${state}`);
+	assert(state.includes("补全编制并重新提交确认"), `旧计划缺少拟聘成员时应提示修订：${state}`);
+	assert(!state.includes("finish"), `空团队不应被提示直接收尾：${state}`);
 });
 
-await check("警示：计划确认后自干不再触发 selfEdit 红灯", () => {
-	const { dir } = freshProject("gate-selfedit");
+await check("已有团队：boss 可亲自执行确认过的计划，无需重复雇佣", () => {
+	const { dir, paths, team } = freshProject("gate-selfedit");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
 	assert(runtime.shouldWarnSelfEdit(), "没接活时改文件仍应可见（零散动作不该静默）");
 	runtime.setTask("修 README 的错字");
-	runtime.stageDraft({ steps: [{ title: "改 README", owner: "boss" }] });
-	runtime.confirmDraft();
+	const staged = runtime.stageDraft({ members: [], steps: [{ title: "改 README", owner: "boss" }] });
+	assert(staged.ok, "已有团队时允许只给 boss 安排步骤");
+	assert(runtime.confirmDraft().ok, "已有团队时允许确认 boss 执行的计划");
+	assert(runtime.planIsSoloOnly(), "本次计划未安排成员，但团队仍然存在");
+	const state = runtime.stewardState()?.state ?? "";
+	assert(state.includes("team=1") && state.includes("亲自执行"), `已组队时应提示按计划执行：${state}`);
+	assert(!state.includes("首次雇佣审批"), `已有团队无需重复雇佣：${state}`);
 	assert(!runtime.shouldWarnSelfEdit(), "计划确认后自干不该再亮 selfEdit 警示");
 	// 收尾之后仍然不亮（计划已确认过，自干是计划内的干法）。
 	runtime.finish();

@@ -111,10 +111,9 @@ check("M6/M7：README 说明花名册并发语义（revision / tombstones）", (
 	assert(runtime.includes("[...new Set(names)]"), "runtime.ts 的 fire 应当先对目标去重（M7）");
 });
 
-// 三项核心产品规则（计划门控+自干、逐级回执、并行隔离）的文档必须与实现同步：
-// 这三条的「为什么」写在设计文档里最容易掉队的，掉队了下次改代码就会按错的规则改。
-check("产品规则：README 与 DESIGN 写清先调研再计划、逐级回执、并行 worktree 隔离", () => {
-	for (const word of ["先调研、再计划、确认后动手", "允许纯自干", "shouldWarnSelfEdit", "并行写：每个任务一份 checkout", "/steward worktree", "冲突保留现场"]) {
+// 团队编制、计划确认、逐级回执和并行隔离的说明要与实现同步。
+check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回执和并行隔离", () => {
+	for (const word of ["先调研、再计划、确认后动手", "shouldWarnSelfEdit", "并行写：每个任务一份 checkout", "/steward worktree", "冲突保留现场"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
 	for (const word of ["replyRoute", "canEscalate", "createWorktree", "needsIsolation", "removeWorktree"]) {
@@ -142,6 +141,9 @@ check("产品规则：README 与 DESIGN 写清先调研再计划、逐级回执�
 	// 注入块示例：README 与 DESIGN 都不能再写成 <team>/<next> 的旧形状。
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		const text = read(file);
+		for (const rule of ["必须组建团队", "boss 可以亲自执行"]) {
+			assert(text.includes(rule), `${file} 要写清「${rule}」`);
+		}
 		assert(!/<team>/i.test(text) && !/<next>/i.test(text), `${file} 的注入块示例不能还用 <team>/<next>（代码输出的是 [TEAM]/[BOARD]/[NOW]）`);
 		assert(/\[NOW\]/.test(text) && /\[TEAM\]/.test(text), `${file} 的注入块示例要写成代码真正的分段`);
 	}
@@ -158,10 +160,6 @@ check("产品规则：README 与 DESIGN 写清先调研再计划、逐级回执�
 	// 沙箱与回执通道这两条语义（审计两次抓到的文档漂移）。
 	assert(!/manager 派的回到该主管会话（`pool\.say`/.test(design), "DESIGN 不能再说主管回执走 pool.say（它不触发新一轮）");
 	assert(design.includes("pool.insert"), "DESIGN 要写清主管回执走 pool.insert（followUp 唤醒）");
-	// 注入块示例必须跟代码同形（`[TEAM]`/`[BOARD]`/`[NOW]`），且不能留着「先 hire 再 talk」的旧口径。
-	assert(!/<team>\(空\)<\/team>/.test(design), "DESIGN 的注入块示例不能还是 <team>（空）</team> 的旧形状");
-	assert(!/如果任务需要改文件，必须先 hire 组建团队再 talk 派活/.test(design), "DESIGN 示例不能还在催「先 hire 再 talk」");
-	assert(design.includes("[NOW]") && design.includes("[TEAM]"), "DESIGN 的注入块示例要写成代码真正的分段");
 	// 并行写：隔离目录必须真的换到成员会话上（审计抓到过只改宿主 Map）。
 	const hostSrc = read("src/rack/host.ts");
 	assert(/type: "cwd"/.test(hostSrc), "host 要用 cwd 帧换目录（重复 spawn 会被幂等短路）");

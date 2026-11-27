@@ -4,13 +4,13 @@
 
 ## 一句话定位
 
-前台 pi 会话就是用户的"中间人"：用户只跟 boss 说话，boss 管一个层级化的团队（部门 + 主管 + 成员），成员跑在子进程里，产物落 `.pi/steward/`。
+前台 pi 会话就是 boss。boss 必须组建并管理团队，也可以亲自承担各环节的工作。用户通常与 boss 交流，也可以直接与成员交流。成员会话在子进程里运行，团队状态和报告存放在 `.pi/steward/`。
 
 ## 角色（按工具集区分，不靠 prompt 自律）
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具 | 评估难度、组建团队、拆活、派活、验收；**不强制拦截**，但"亲自动手"必须可见 |
+| boss | 前台会话，全套工具 | 调研、组建团队、亲自执行或分工派活，验收并交付 |
 | manager（部长） | read/grep/find/ls/bash + talk/hire/fire/note/report（**无 write/edit**） | 部门负责人：收 boss 的活、拆给本部门成员、向上汇报 |
 | worker | read/write/edit/grep/find/bash/ls + report | 干活 |
 | reviewer | read/grep/find/ls/bash + report | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由 |
@@ -44,36 +44,41 @@
 
 ## 团队初始化（仿 /goal）
 
-进入 steward 模式时，通过 `context_with_system` 在请求尾部注入一段状态块（`role:"custom"`、`display:false`，每次请求重放、不持久化）：
+进入 steward 模式后，`context_with_system` 将状态块放在对话开头。状态块是 `display:false` 的 `custom` 消息，随请求重放。
 
 ```
-[STEWARD ACTIVE task=… team=0 running=0 planned=no]
-<objective>…</objective>
-[TEAM]
-（还没有成员）
+[STEWARD ACTIVE team=0 running=0 planned=no]
+<objective>
+…
+</objective>
 [NOW]
 草案期：hire / talk 被拦着，write / edit 也被拦。bash 还能用：命令一律套进只读沙箱跑…
-先把情况和资料摸清（先调研），然后出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan。
+团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。
 ```
 
-首轮要求 boss 先调研再出编制计划（招谁、干什么、怎么验收）再动手。**草案确认之前，`write`/`edit` 一律被拦**（`runtime.blockedFromEditing()`，`tool_call` 钩子经 `draftToolGate()` 返回 `block`）；`bash` 走 `runtime.shellGate()`：沙箱可用时**每一条**命令都换成**只读沙箱**跑（`bwrap --ro-bind / /`，整个文件系统只读、`/tmp` 换 tmpfs），调研照常出结果但写不动文件。为什么不再靠黑名单：`find`/`fd`/`rg`/`sort`/`less`/`git grep` 每个都带能写文件或执行命令的开关（`fd -x`、`rg --pre`、`find -fls`、`sort -oFILE`、`less -o`、`git grep -O`），而且审计已实测打穿 —— 沙箱不可用时**退回严格白名单**（`isReadOnlyCommand()`，只放行明显只读命令，其余一律拦）。`powershell` 在 Windows 上没有 bwrap，只走白名单那一档。计划确认之后，boss 可以自己干低风险小任务（草案里 `members` 为空 + 步骤 `owner: boss`），这时自干不再亮红灯、不进报告计数；确认过计划后仍保留计数的是「计划外的零散动作」。
+首轮要求 boss 先调研再出编制计划（招谁、干什么、怎么验收）再动手。**草案确认之前，`write`/`edit` 一律被拦**（`runtime.blockedFromEditing()`，`tool_call` 钩子经 `draftToolGate()` 返回 `block`）；`bash` 走 `runtime.shellGate()`：沙箱可用时**每一条**命令都换成**只读沙箱**跑（`bwrap --ro-bind / /`，整个文件系统只读、`/tmp` 换 tmpfs），调研照常出结果但写不动文件。为什么不再靠黑名单：`find`/`fd`/`rg`/`sort`/`less`/`git grep` 每个都带能写文件或执行命令的开关（`fd -x`、`rg --pre`、`find -fls`、`sort -oFILE`、`less -o`、`git grep -O`），而且审计已实测打穿 —— 沙箱不可用时**退回严格白名单**（`isReadOnlyCommand()`，只放行明显只读命令，其余一律拦）。`powershell` 在 Windows 上没有 bwrap，只走白名单那一档。
+
+**必须组建团队**。花名册为空时，计划列出首批拟聘成员。计划确认后，首次雇佣另行审批，成员入册后再实施。已有团队跨任务复用，扩编按阈值审批。**boss 可以亲自执行**任何环节的工作，也可以在确认范围内自行处理发现的问题。已有团队且本次步骤都由 boss 承担时，计划可以写 `members: []`，负责人仍写 `boss`。
 
 实现见 `src/workflow/inject.ts` 的 `buildStewardContext()` / `escapePromptPayload()`，注入点在 `src/extension/steward.ts` 的 `context_with_system` 处理器。
 状态块形状：
 
 ```
-[STEWARD ACTIVE task=… team=N running=M planned=yes]
-<objective>…</objective>
+[STEWARD ACTIVE team=1 running=0 planned=yes]
+<objective>
+…
+</objective>
 [TEAM]
-- 阿岩(w1) · worker/docs · running · 正在 edit · t-2026…(改 README 的错字)
+- 阿岩(w1) · worker/docs · idle
 [BOARD]
-<board>…</board>
+<board>
+…
+</board>
 [NOW]
-现在没有人干活：要么 talk 派活，要么收尾并调 finish。
+按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。
 ```
 
-计划允许 `members` 为空：`[TEAM]` 段只写「（还没有成员）」，`[NOW]` 直接说「这一单由你自己做完」——
-不再催招人（`planIsSoloOnly()` 管这条判断）。
+`[NOW]` 根据花名册和计划确认状态给出下一步。已确认计划而花名册为空时，提示先完成首次雇佣。
 
 ## 命名
 
@@ -108,7 +113,7 @@
 
 ## 命令
 
-- `/steward <任意文字>`：首词不是子命令就当任务，进入模式并派活。
+- `/steward <任意文字>` 在首词未命中子命令时进入模式并发起新任务。
 - 子命令：`start` / `init` / `attach` / `exit` / `status` / `hire` / `fire` / `cost`。
 - `/steward cost`：每个成员累计 token / 费用（usage 从 rack 的 `getSessionStats()` 透传上来；
   注意 pi 的 `cost` 是**一个美元数**，不是分项对象——早期实现按对象写入，导致 team.json 里全是 0）。
@@ -124,7 +129,7 @@
 boss 的权力边界分两层：
 
 - **计划前**：草案期 / 取消后拦 `write` / `edit`（`runtime.blockedFromEditing()`），`hire` / `talk` 同样被拦；`bash` 走 `shellGate()`——沙箱可用时全部套只读沙箱（`bwrap`）跑，沙箱不可用则只放行白名单（降级）。
-- **计划后**：低风险小任务由 boss 自干（草案 `members: []`），不亮警示、不计数；无计划约束的零散动作仍然在面板亮一行 `! boss 亲自动手：edit README.md` 并进报告计数。
+- **计划后**。boss 可以亲自执行计划内的步骤。`shouldWarnSelfEdit()` 只在允许修改且没有已确认计划时触发面板提示和报告计数。
 - 报告里带计数；提示词写明：用户是唯一权威，任何自认为不可逆的动作先问用户。
 
 ## 不在本轮范围

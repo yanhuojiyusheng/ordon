@@ -526,7 +526,7 @@ export default function (pi: ExtensionAPI) {
 	// boss 有全部的权限（用户才是唯一权威），但「亲自动手」必须分两种情况：
 	// - 草案期（还没拿到用户确认）→ **硬拦写文件**：计划都没点头就改仓库，等于跳过了「先调研再计划」；
 	//   但调研本身走 bash（git log / rg / pnpm typecheck），那些只读命令要放行；
-	// - 计划已确认 → 允许自干（低风险小任务本来就可以不招人），不再亮警示、不进报告计数。
+	// - 计划已确认 → boss 可以亲自执行步骤，属于正常分工。
 	// 没人有权限的第三种：cancelled（用户取消了）同样拦写。
 	pi.on("tool_call", async (event) => {
 		if (!ui?.inMode) return;
@@ -554,8 +554,7 @@ export default function (pi: ExtensionAPI) {
 			if (gate) return gate;
 			return undefined;
 		}
-		// 无计划约束的零散动作（没接过任务就自己改文件）仍然要可见。
-		// 计划确认后是「计划内自干」，只计数不亮红灯。
+		// 只提醒并记录没有已确认计划时发生的零散修改。
 		if (runtime?.shouldWarnSelfEdit()) {
 			runtime.noteSelfEdit(name, path);
 			ui?.flashSelfEdit(name, path);
@@ -589,7 +588,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "hire",
 		label: "Hire",
-		description: "招一名团队成员。超过团队增长阈值会请求用户审批；到硬上限会被拒绝。",
+		description: "批量招募团队成员。首次组队或超过团队增长阈值时请求用户审批；超过硬上限会被拒绝。",
 		parameters: Type.Object({
 			members: Type.Array(
 				Type.Object({
@@ -702,11 +701,11 @@ export default function (pi: ExtensionAPI) {
 		name: "propose_plan",
 		label: "Propose Plan",
 		description:
-			"交编制计划（成员 + 分步计划 + 验收），弹框让用户确认。确认后才能改文件 / hire / talk。草案期里这是唯一能推进的动作；不需要人就交空 members（计划允许 boss 自己干）。",
+			"交编制计划（成员、分步计划和验收）供用户确认。确认后才可改文件、hire 或 talk。花名册为空时，列出首批拟聘成员，确认后先走 hire 审批组队。已有团队可以复用，步骤可由 boss 亲自执行。",
 		parameters: Type.Object({
 			task: Type.Optional(Type.String({ description: "用户原话；不传则用 /steward 时的任务" })),
 			approach: Type.Optional(Type.String({ description: "一段话说明怎么拆这个任务" })),
-			// 这批活需要的人；一个都不需要就留空数组。
+			// 参与本次任务的现有成员和拟聘成员。
 			members: Type.Optional(
 				Type.Array(
 					Type.Object({
@@ -723,7 +722,7 @@ export default function (pi: ExtensionAPI) {
 				Type.Array(
 					Type.Object({
 						title: Type.String({ description: "这一步做什么" }),
-						owner: Type.Optional(Type.String({ description: "归谁做：成员 name，或 boss（你自己验收/核对）" })),
+						owner: Type.Optional(Type.String({ description: "负责人为计划中的成员 name 或亲自执行该步骤的 boss" })),
 						done: Type.Optional(Type.String({ description: "怎么算这步做完了" })),
 					}),
 				),
@@ -760,7 +759,7 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: `计划已确认并写入 ${applied.path}。现在可以 hire 和 talk 了。\n\n${renderPlanConfirmation(draft).join("\n")}`,
+							text: `计划已确认并写入 ${applied.path}。按计划推进，花名册为空时先调用 hire 组队。\n\n${renderPlanConfirmation(draft).join("\n")}`,
 						},
 					],
 					details: { ok: true, decision, path: applied.path, draft },

@@ -113,7 +113,7 @@ function orderStatuses(statuses: MemberStatus[]): MemberStatus[] {
  * [BOARD]
  * <board>…</board>
  * [NOW]
- * 现在没有人干活：要么 talk 派活，要么收尾。
+ * 按已确认的计划执行，完成并验收后调用 finish。
  * ```
  */
 export function buildStewardState(input: InjectInput): StewardState | undefined {
@@ -138,14 +138,12 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	}
 	if (members.length === 0) {
 		if (input.planned && input.task) {
-			// 计划允许「不招人，boss 自己干」：这是正常干法，不能再催招人。
-			next.push("计划已确认且不需要成员：这一单由你自己做完（改文件、跑命令），做完调 finish 收尾。");
+			next.push("计划已确认，团队仍为空。若计划缺少拟聘成员，先补全编制并重新提交确认。按已确认的计划调用 hire 走首次雇佣审批，成员入册后再实施。");
 		} else if (!input.planned && input.task) {
-			// 还没交计划、也没人：只提醒先出计划。不能在这里催招人——任务可能就该自己干。
-			next.push("团队是空的：先按上面的草案期流程交计划；需要人就在计划里写下要招谁。");
+			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
 		}
-	} else if (running === 0) {
-		next.push("现在没有人干活：要么 talk 派活，要么收尾并调 finish。");
+	} else if (input.planned && running === 0) {
+		next.push("按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
 	// 没有任何要说的事：不注入，省下这一份的体积与缓存破坏。
