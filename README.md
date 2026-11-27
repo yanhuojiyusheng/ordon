@@ -220,12 +220,32 @@ fire({ names: ["w1", "w2"] })
 - 员工提示词首行写明归属（`你是「docs」部门的成员。` / `你是 boss 直属的成员。`）。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
+### 暂离、解散与召回
+
+`fire` **不是销毁**，是暂离：人停手、任务停、现场写进归档，30 分钟内可以召回。
+
+```
+/steward fire 阿岩              # 暂离一个人；返回归档文件路径
+/steward dept suspend docs      # 整个部门暂离；返回 dept-docs-<时间>.md
+/steward recall                 # 看还有谁在召回窗口里（剩几分钟）
+/steward recall 阿岩            # 召回一个人（恢复原 role/部门/代号/会话文件）
+/steward recall --dept docs     # 整个部门召回
+```
+
+- 归档写在 `.pi/steward/archive/`：每个成员一份，列出**停下时手上的活**（running / 排队 / 已出报告 + 报告摘要）、
+  会话文件与召回截止时间。解散部门时多一份整部门清单。
+- 运行中与排队中的任务在暂离那一刻就停（`stopMemberWork()`），不再有新回执。
+- **30 分钟按实际时间算**，截止点随项目保存（`team.json` 的 `recalls`）；逾期自动离职，归档与历史报告仍可查。
+- 召回**只校验在岗人数硬上限**（默认 30），不再走审批；恢复的是同一个人：原代号、原角色、原部门、
+  同一份会话文件（接着上次的记忆）。单独召回时原部门已解散的话，人回「直属 boss」。
+- 整部门召回时部长一并回来；部长在那 30 分钟里已被彻底注销的，`/steward dept lead <部门> <成员>` 补任。
+
 ## boss 用的工具
 
 | 工具 | 作用 |
 | --- | --- |
 | `hire({ members: [...] })` | 批量招人；整批只审批一次。需要审批时先落一份待处理申请（`/steward approve` / `reject`），入册后才放行实施 |
-| `fire({ names: [...] })` | 批量开除；会话文件**保留作审计**，同名再招是**新人**（代次 +1、新会话文件），不会继承旧上下文 |
+| `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
 | `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
