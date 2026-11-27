@@ -250,6 +250,8 @@ interface SessionEntry {
 	inflight: Map<string, { text: string; from: number }>;
 	/** 代次（报告 H3）：同名重招时 spawn 命令带新代次，旧会话必须先丢弃。 */
 	generation: number;
+	/** 会话当前所在的工作目录（并行写任务的 worktree 会换它）。 */
+	cwd: string;
 }
 
 
@@ -397,9 +399,10 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 
 	if (sessions.has(name)) {
 		const existing = sessions.get(name)!;
-		// 同代次：正常复用（进程重拉后的重放）。代次变了 = 同名的新人：
-		// 先把旧会话扔掉，否则新人会继承旧人的上下文与权限（报告 H3）。
-		if (existing.generation !== generation) {
+		// 同代次且同一个工作目录：正常复用（进程重拉后的重放）。代次变了 = 同名的新人，
+		// 目录变了 = 这条活要落在另一个 checkout 里（并行写任务的 worktree），
+		// 两者都必须换一份新会话，否则成员会在旧目录里改文件。
+		if (existing.generation !== generation || existing.cwd !== cwd) {
 			try {
 				existing.session.dispose();
 			} catch {
@@ -467,7 +470,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		// 事件带代次：前台据此把旧会话的尾部事件挡在新成员之外（报告 H3）。
 		forwardEvent(name, event, generation);
 	});
-	sessions.set(name, { name, session, busy: false, inflight: new Map(), generation });
+	sessions.set(name, { name, session, busy: false, inflight: new Map(), generation, cwd });
 
 	reply(String(cmd.id), true, { name, sessionFile: sessionFile ?? session.sessionFile });
 }
@@ -483,6 +486,29 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			case "spawn":
 				await spawnSession(cmd);
 				return;
+			case "cwd": {
+				// 换目录 = 换一份会话：SDK 的会话在创建时就把 cwd 定死了（工具都在那个目录里跑），
+				// 所以这里只能 dispose 旧的再按同样的身份重建一份。没 spawn 过就直接 spawn。
+				const name = String(cmd.name ?? "");
+				const cwd = String(cmd.cwd ?? process.cwd());
+				const existing = sessions.get(name);
+				if (!existing) {
+					await spawnSession(cmd);
+					return;
+				}
+				if (existing.cwd === cwd) {
+					reply(id, true, { name, cwd, resumed: true });
+					return;
+				}
+				try {
+					existing.session.dispose();
+				} catch {
+					// dispose 失败也要往前走：宁可新开一份会话。
+				}
+				sessions.delete(name);
+				await spawnSession({ ...cmd, type: "spawn" });
+				return;
+			}
 			case "prompt": {
 				const entry = requireSession(String(cmd.name));
 				const wasBusy = entry.busy;
