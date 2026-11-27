@@ -679,6 +679,21 @@ export class RackPool implements Host {
 		});
 	}
 
+	/**
+	 * 角色变了（建部/补任/降职）：丢会话、按新身份重建。
+	 *
+	 * 光改池里的 `memberRole` 不算数 —— 已经跑起来的 `AgentSession` 自带旧的系统提示
+	 * 与工具 allowlist，只有 dispose 后重 spawn 才会用新角色。会话文件不变：
+	 * 升职不该让人忘记自己做过什么。
+	 */
+	async rebindRole(member: string): Promise<void> {
+		const rack = await this.ensureMember(member);
+		rack.rememberGeneration(member, this.generations.get(member) ?? 1);
+		// dropSession 的 finally 会把本侧 spawn 登记清掉 → 下一次 spawnMember 真正发帧。
+		await rack.dropSession(member);
+		await rack.spawnMember(member);
+	}
+
 	/** 绑定成员的 session 文件（成员被 hire 时就知道自己的文件路径）。 */
 	bindSession(member: string, sessionFile: string): void {
 		this.memberSession.set(member, sessionFile);

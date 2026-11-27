@@ -365,6 +365,23 @@ export class StewardRuntime {
 		});
 	}
 
+	/**
+	 * 重新把某人的身份接到会话上（角色 / 上级 / 部门 / 首行归属）。
+	 *
+	 * 什么时候需要显式调：`wire()` 只在启动、入册、召回时跑；建部、补任这类
+	 * 「人还在，但角色和归属变了」的动作不改会话就等于只改了一张纸。
+	 */
+	private rebind(name: string): void {
+		const member = this.team.members[name];
+		if (!member) return;
+		this.wire(member);
+		// 已经起过会话的人，光改池里的映射不会换掉它的系统提示与工具 allowlist：
+		// 必须让 rack dispose 后用新角色重 spawn（会话文件不变，记忆还在）。
+		void this.pool.rebindRole(member.name).catch(() => {
+			// 重绑失败不该让建部/补任整个失败：下一次 prompt 会按新映射重建。
+		});
+	}
+
 	/** 重新读花名册（面板刷新前调用，文件可能被 boss 或人手改过）。 */
 	reload(): Team {
 		this.team = loadTeam(this.paths);
@@ -394,6 +411,10 @@ export class StewardRuntime {
 		try {
 			const dept = createDepartmentEntry(this.team, this.paths, { name, manager });
 			this.save();
+			// 建部就是任命：这个人现在必须按 manager 的身份干活 —— 重绑一次会话身份
+			// （角色决定工具集、上级决定 report 往哪投、首行写部门归属）。
+			// 只改 team.json 不改会话，用户会得到一个「叫部长、却没有派活权限」的人。
+			this.rebind(dept.manager);
 			this.options.onChange?.();
 			return { ok: true, message: `已建部门「${dept.name}」，部长 ${this.codenameOf(dept.manager)}(${dept.manager})。`, department: dept.name };
 		} catch (error) {
@@ -407,6 +428,10 @@ export class StewardRuntime {
 		try {
 			const dept = appointManager(this.team, this.paths, department, manager);
 			this.save();
+			// 补任同样要重绑：新部长拿到 manager 的工具集与首行归属；
+			// 被降回 worker 的旧部长也要重绑，否则它还留着派活权限。
+			this.rebind(dept.manager);
+			this.rebind(department);
 			this.options.onChange?.();
 			// 交接：把部长空缺期间攒下的汇报与回执按到达顺序交给新部长。
 			const items = drainHandover(this.paths, dept.name);

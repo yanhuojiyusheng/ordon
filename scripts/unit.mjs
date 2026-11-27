@@ -1390,6 +1390,37 @@ await check("部门：只有 boss 能建部，且建部必须带在岗部长", (
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("部门：建部/补任经 runtime 落盘后角色不丢，身份也重绑到会话", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-deptrt-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	// w1 先以 worker 身份入册：实测这一步是「旧 role 把新 role 覆盖回去」的触发条件。
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }], hireMembers);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const rebound = [];
+	runtime.pool.rebindRole = async (name) => {
+		rebound.push(name);
+	};
+	const created = await runtime.createDepartment("docs", "w1");
+	assert(created.ok, created.message);
+	// 合并写会把磁盘上的旧 role 叠回来 —— 建完部必须真的是部长。
+	const afterCreate = loadTeam(paths);
+	assert(afterCreate.members.w1.role === "manager", `建部后角色应是 manager，实际 ${afterCreate.members.w1.role}`);
+	assert(afterCreate.members.w1.department === "docs", `建部后应进 docs，实际 ${afterCreate.members.w1.department}`);
+	assert(afterCreate.departments.find((d) => d.name === "docs").manager === "w1", "部门部长应是 w1");
+	assert(rebound.includes("w1"), `建部要重绑会话身份（否则部长没有派活工具）：${rebound}`);
+	// 上级要指向部长本人派出去的人，而不是「部长的上级是自己」。
+	assert(upOfLike(afterCreate, afterCreate.members.w1) === "boss", "部长自己是直属 boss");
+	const promoted = await runtime.appointManager("docs", "w1");
+	assert(promoted.ok, promoted.message);
+	assert(loadTeam(paths).members.w1.role === "manager", "补任后仍应是 manager");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
 await check("部门：多人进新部门必须带部长，单人可以先落位等补任", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
 	const paths = stewardPaths(dir);

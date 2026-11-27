@@ -119,10 +119,12 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 			continue;
 		}
 		// 两边都有：磁盘那份更可能是另一个进程刚写的（M6 要保留它），
-		// 但**部门归属只在同一侧整份数据里自洽**：如果我刚把这个人调了部门，
-		// 磁盘上的旧 "general"/旧部门会把调动抹掉，而成员表与部门索引就对不上了。
-		// 所以：归属取内存里的那份（调动是本进程刚发生的事实），其余字段磁盘优先。
-		members[name] = { ...mine, ...member, department: mine.department };
+		// 但**「这个人是哪个部门、什么角色」只在同一侧整份数据里自洽**：
+		// 如果本进程刚把人调进部门 / 升成部长（`moveInto()` 同时写 department 与 role），
+		// 磁盘上的旧值与新归属对不上 —— 保留旧 role 会让「部长」其实还是 worker
+		// （没有 talk/hire/fire，且 `upOf()` 指回自己）。所以 department 与 role 取内存那份，
+		// 其余字段（用量、会话、代次）磁盘优先。
+		members[name] = { ...mine, ...member, department: mine.department, role: mine.role };
 	}
 	// 解雇是显式的：只有墓碑能让人消失，否则「内存里没有」可能只是拿着旧快照（M6）。
 	const tombstones = { ...(disk.tombstones ?? {}), ...(memory.tombstones ?? {}) };
