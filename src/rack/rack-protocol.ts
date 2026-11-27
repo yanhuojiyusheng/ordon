@@ -60,7 +60,7 @@ export type RackEvent =
 			from: string;
 			target: string;
 			task: string;
-			hire?: Array<{ name: string; codename?: string; role?: string }>;
+			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string }>;
 			fire?: string[];
 	  }
 	/** manager 给成员留的交接笔记。 */

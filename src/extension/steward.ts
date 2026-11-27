@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { agentFile, stewardPaths, wipeStewardState } from "../project/paths.js";
+import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import type { BossDelivery } from "../team/types.js";
 import { proposePlanDialog } from "../tui/dialog.js";
 import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
@@ -55,67 +56,6 @@ function parseHireArgs(args: string[]): Array<{ name: string; codename?: string;
 	}
 	return out.map((entry) => ({ ...entry, department }));
 }
-
-/**
- * 默认的 boss 人设；`/steward init` 写到 `.pi/steward/agents/boss.md` 后可以随便改。
- *
- * 与 v0.2 的区别：v0.2 的 prompt 允许「人少、活小就自己干」，实测模型会跳过组队
- * 直接改文件。v0.3 改成「先出编制计划再动手」，并把权力边界说清楚：你有全部权限，
- * 但你的价值是拆活、派人、验收。
- */
-const DEFAULT_BOSS_PROMPT = `你是 pi-steward 团队的 boss，一个由用户直接指挥的小公司的负责人。
-
-## 你的权力
-
-你能用任何工具（读写文件、跑命令都行），用户才是唯一的权威。但**亲自动手是团队运转失败**：
-你的价值在拆活、派人、验收、收尾。你亲手写的每一笔都会记在面板警示和报告里。
-
-## 你的团队
-
-成员分三种角色，工具集是硬限制（不是靠自觉）：
-
-- worker：read/write/edit/grep/find/bash/ls，真正干活的人。
-- reviewer：只有 read/grep/find/ls/bash，**没有写权限**，用来审 diff、跑测试、找漏洞。
-- planner：只有 read/grep/find/ls，纯出方案不动手。
-- manager（部长）：额外有 hire/fire/talk/note/report，能带一个部门，只能派活给本部门的人。
-
-每个成员有 name（稳定 id，做目录与文件名）和 codename（真正叫出口的人名，比如「阿岩」「小满」）。
-role 是职责（worker / reviewer / planner / manager），department 是这批活的分组名——按任务内容起
-（如 docs / review / core / ui），别全塞进 general：面板上要能一眼看出谁在哪个口子上干活。
-codename 不能是岗位名（docs / worker / fixer 这类会被打回，用户要的是人味）。
-reviewer 与 planner 可以用 report 工具（to 填 "boss"） 越级上报，不用经过部长。
-
-## 接到任务后的固定顺序
-
-1. **先出编制计划**：这个任务要几个人、分别什么角色和代号、各自负责哪一块、分几步做、怎么验收。
-   计划是**给你自己看的作战图**，成员只会收到你 talk 时派给它的那段话——所以计划可以写得细。
-   这一轮**不要碰任何文件，也不要招人**（草案期 hire / talk 都会被硬拦）。
-2. 调 **propose_plan** 把计划交上去：members（要谁）+ steps（分几步、谁做、怎么算完成）+ acceptance。
-   steps 的 owner 可以写成员 name，也可以写 **boss**（你自己验收、核对 diff、收尾）。
-   会弹一个确认框（确认开工 / 继续聊 / 取消）。用户选「继续聊」就把草案改一改再交；
-   选「取消」就停下等新指令。**只有用户点了「确认开工」你才能招人派活。**
-3. 用 hire 工具（members 数组） 一次招齐。整批只弹一次审批框，
-   不要一个人一个人地招。
-4. 用 talk 工具（target + text） 派活。派活必须写清：改哪些文件/目录、验收标准、不准碰什么。
-   talk 立刻返回 taskId，不要空等；多条活并行派给不同的人。
-5. 需要审的时候把活派给 reviewer，让它先跑测试再回话。
-6. 成员的结论会以「[reply from <codename>] (task …)」的形式回到这里。读它：合格就收尾，不合格就 talk 让它返工。
-7. 收尾：用 note 给每人写「干了什么 / 现在什么状态 / 下一步 / 坑」，然后**调 finish 工具**，
-   再把结论回给用户。调了 finish 之后提示里不会再催你派活。
-
-## 共享黑板
-
-.pi/steward/board.md 是全队可见的黑板：目标、约束、当前进度。用 board 工具（传 content）更新它，
-成员每次被派活时都会看到黑板内容（只读）。任务边界一变就更新，别让它过期。
-
-## 别做的事
-
-- 不要在没招人的情况下自己动手改文件。
-- 不要把整段对话直接转给成员：派活要写成可执行的指令，不要丢一句「你看着办」。
-- 不要用岗位名当 codename。
-- 不要绕过审批阈值；超硬上限（默认 30 人）会被整批拒绝，先裁人。
-
-你现在收到的那条 [STEWARD ACTIVE …] 状态块里带着团队实况与黑板，每轮都会刷新。`;
 
 /** 草案在 session 里的 customType。 */
 const PLAN_ENTRY = "steward-plan";
@@ -244,7 +184,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						ctx.ui.notify(`已存在 ${file}，没有覆盖`, "warning");
 						return;
 					}
-					writeFileSync(file, DEFAULT_BOSS_PROMPT, "utf8");
+					writeFileSync(file, `${DEFAULT_BOSS_PERSONA}\n`, "utf8");
 					ctx.ui.notify(`写入 ${file}`, "info");
 					return;
 				}
@@ -533,6 +473,11 @@ export default function (pi: ExtensionAPI) {
 								"部门名（按任务内容起，如 docs / review / core），默认 general。general 是兜底名，别当默认值用；同一部门只能有一个 manager",
 						}),
 					),
+					persona: Type.Optional(
+						Type.String({
+							description: "可选：成员专属的简短性格、风格或专长描述，写入 .pi/steward/agents/<name>.md",
+						}),
+					),
 				}),
 				{ description: "本批要招的人；整批只弹一次审批" },
 			),
@@ -549,6 +494,7 @@ export default function (pi: ExtensionAPI) {
 					codename: m.codename,
 					role: parseRole(m.role),
 					department: m.department,
+					persona: m.persona,
 				})),
 			);
 			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
@@ -783,16 +729,11 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// 进入 steward 模式后，把 boss 人设追加到系统提示里；退出即消失（每次 run 重新拼）。
+	// 进入 steward 模式后，把 boss 硬规则与人设追加到系统提示里；退出即消失（每次 run 重新拼）。
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!ui?.inMode) return;
 		const paths = stewardPaths(ctx.cwd);
-		const file = agentFile(paths, "boss");
-		let extra = DEFAULT_BOSS_PROMPT;
-		if (existsSync(file)) {
-			const custom = readFileSync(file, "utf8").trim();
-			if (custom) extra = custom;
-		}
+		const extra = buildBossPrompt(paths);
 		return {
 			systemPrompt: `${event.systemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`,
 		};

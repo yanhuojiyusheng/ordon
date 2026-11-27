@@ -58,6 +58,8 @@ const { authorize, hireDepartment, locate, applyHire } = await load("team/authz.
 // M12：子命令解析直接测生产入口（runStewardCommand 就是 registerCommand 里调的那个）
 const { runStewardCommand } = await load("index.js");
 const { upOf: upOfLike } = runtimeModule;
+const { buildBossPrompt, BOSS_RULES, DEFAULT_BOSS_PERSONA } = await load("prompts/boss.js");
+const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.js");
 
 let failed = 0;
 let passed = 0;
@@ -1723,6 +1725,78 @@ await check("文档口径：审批超时只在小额度内自批（其余一律�
 	const no = async () => false;
 	const midNo = await requestHireApproval(mk(7), config, [{ name: "n1" }, { name: "n2" }], no);
 	assert(midNo.verdict.allowed === false && midNo.record.outcome === "denied-by-user", `用户拒绝应当直接拦，实际 ${midNo.record.outcome}`);
+});
+
+// ---------------------------------------------------------------- prompts：硬规则与性格分层
+await check("prompts：boss 硬规则与自定义 boss.md 人设分层叠加", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-boss-"));
+	const paths = stewardPaths(dir);
+	const baseline = buildBossPrompt(paths);
+	assert(baseline.includes("propose_plan"), "默认 boss 提示应包含硬规则");
+	assert(baseline.includes(DEFAULT_BOSS_PERSONA), "无 boss.md 时应使用默认 boss 性格");
+
+	mkdirSync(paths.agents, { recursive: true });
+	writeFileSync(join(paths.agents, "boss.md"), "说话像老船长，简短果断。", "utf8");
+	const custom = buildBossPrompt(paths);
+	assert(custom.startsWith(BOSS_RULES), "自定义 boss.md 不能覆盖掉硬规则");
+	assert(custom.includes("说话像老船长，简短果断。"), "自定义 boss.md 应生效");
+	assert(!custom.includes(DEFAULT_BOSS_PERSONA), "自定义 boss.md 应替换默认性格层");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加且不重复", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-role-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+		{ name: "worker", codename: "阿铁", role: "worker", department: "core" },
+	]);
+
+	const def = rolePrompt(team, team.members["w1"], paths);
+	assert(def.includes("## 说话方式（硬要求）"), "应包含硬规则");
+	assert(def.includes(DEFAULT_ROLE_PERSONAS.worker), "无角色文件时应带默认角色性格");
+
+	mkdirSync(paths.agents, { recursive: true });
+	writeFileSync(join(paths.agents, "worker.md"), "偏爱小步提交和先写断言。", "utf8");
+	writeFileSync(join(paths.agents, "w1.md"), "擅长排查 TypeScript 类型与构建问题。", "utf8");
+
+	const layered = rolePrompt(team, team.members["w1"], paths);
+	assert(layered.includes("偏爱小步提交和先写断言。"), "应加载角色覆盖文件 worker.md");
+	assert(layered.includes("擅长排查 TypeScript 类型与构建问题。"), "应叠加成员专属文件 w1.md");
+	assert(!layered.includes(DEFAULT_ROLE_PERSONAS.worker), "worker.md 应替换默认 worker 性格");
+
+	const sameName = rolePrompt(team, team.members["worker"], paths);
+	const matches = sameName.match(/偏爱小步提交和先写断言。/g) ?? [];
+	assert(matches.length === 1, `成员名与角色同名时不应重复拼同一文件，实际 ${matches.length} 次`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-hire-"));
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: () => {},
+		onChange: () => {},
+	});
+	const bound = [];
+	const origBindRole = runtime.pool.bindRole.bind(runtime.pool);
+	runtime.pool.bindRole = (name, role, prompt, identity) => {
+		bound.push({ name, role, prompt });
+		origBindRole(name, role, prompt, identity);
+	};
+	const res = await runtime.hire([
+		{ name: "r1", codename: "林清", role: "reviewer", department: "review", persona: "专盯并发竞态和错误处理遗漏。" },
+	]);
+	assert(res.ok, `hire 应该成功：${res.message}`);
+	const file = join(runtime.paths.agents, "r1.md");
+	assert(existsSync(file), "persona 应落盘到 .pi/steward/agents/r1.md");
+	assert(readFileSync(file, "utf8").trim() === "专盯并发竞态和错误处理遗漏。", "落盘内容应与传入 persona 一致");
+	const entry = bound.find((b) => b.name === "r1");
+	assert(entry && entry.prompt.includes("专盯并发竞态和错误处理遗漏。"), "bindRole 传入的 prompt 应带上成员人设");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
 });
 
 // M14：条数必须和实际执行数一致。

@@ -15,6 +15,7 @@ import {
 } from "../team/team.js";
 import { RackPool, type TaskOutcome } from "../rack/host.js";
 import { applyHire, authorize, hireDepartment, locate } from "../team/authz.js";
+import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
 import { type StewardState, buildStewardState } from "./inject.js";
 import { checkDraft, planContext, stashDraftMarkdown } from "./plan.js";
 import {
@@ -51,6 +52,7 @@ export interface HireInput {
 	codename?: string;
 	role?: Role;
 	department?: string;
+	persona?: string;
 }
 
 export interface TalkResult {
@@ -251,7 +253,7 @@ export class StewardRuntime {
 		this.pool.bindSession(member.name, member.sessionFile);
 		// 代次在 session 之前绑定：换了代次要先让 rack 丢掉旧会话（H3）。
 		this.pool.bindGeneration(member.name, member.generation);
-		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member), {
+		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
 			up: upOf(this.team, member),
 		});
@@ -289,7 +291,7 @@ export class StewardRuntime {
 
 		// 先做本地校验（名字/代号/重名），再问审批——不该为一个注定失败的批次弹框。
 		const seen = new Set<string>();
-		const pending: Array<{ name: string; codename?: string; role: Role; department: string }> = [];
+		const pending: Array<{ name: string; codename?: string; role: Role; department: string; persona?: string }> = [];
 		for (const input of inputs) {
 			const name = assertSafeName(input.name, "member name");
 			if (this.team.members[name]) return { ok: false, message: `member "${name}" already exists`, members: [] };
@@ -347,7 +349,10 @@ export class StewardRuntime {
 			return { ok: false, message: (error as Error).message, members: [] };
 		}
 		this.save();
+		const personas = new Map(pending.map((p) => [p.name, p.persona?.trim()]));
 		for (const member of hired) {
+			const persona = personas.get(member.name);
+			if (persona) writeMemberPersona(this.paths, member.name, persona);
 			this.wire(member);
 			this.tracker.markAlive(member.name);
 		}
@@ -662,6 +667,7 @@ export class StewardRuntime {
 					codename: m.codename,
 					role: (m.role as Role) ?? "worker",
 					department,
+					persona: m.persona,
 				})),
 			);
 			await this.conclude(event, result.message);
@@ -1034,54 +1040,7 @@ export class StewardRuntime {
 	}
 }
 
-/**
- * 角色的规矩：追加到宿主 system prompt 后面，不覆盖。
- *
- * 这里只写「你是谁、向谁汇报、不能干什么」，具体活由 boss 派的 prompt 决定。
- */
-export function upOf(team: Team, member: Member): string {
-	if (member.role === "manager" || member.role === "boss") return "boss";
-	const manager = team.departments.find((d) => d.name === (member.department || "general"))?.manager;
-	return manager || "boss";
-}
-
-export function rolePrompt(team: Team, member: Member): string {
-	const dept = member.department || "general";
-	const up = upOf(team, member);
-	const lines = [
-		`你是 pi-steward 团队里的成员：名字「${member.name}」，代号「${member.codename}」，角色 ${member.role}，部门 ${dept}。`,
-		`向 ${up} 汇报：用 report({ text, to })，默认 to 就是「${up}」。`,
-	];
-	if (member.role === "manager") {
-		lines.push(
-			`你是部门 ${dept} 的主管：只派活给本部门成员，用 talk({ target, task })；本部门没人就先 hire，招进来的人部门写 ${dept}。`,
-			"你自己不动手改文件（工具集里没有 write/edit），把活拆给成员，收齐结果后向上汇报。",
-		);
-	}
-	if (member.role === "reviewer") {
-		lines.push("你是审查者：只读、跑测试、给结论，不能写文件。发现问题时点明位置与理由，不要自己动手修。");
-		lines.push("重大风险可以直接 report({ text, to: \"boss\" }) 越级上报。");
-	}
-	if (member.role === "planner") {
-		lines.push("你是规划者：只读代码与文档，产出可执行的计划（步骤、验收、风险），不要动手改。");
-		lines.push("计划涉及跨部门或阻塞时可以 report({ text, to: \"boss\" }) 越级上报。");
-	}
-	if (member.role === "worker") {
-		lines.push("你负责动手实现：改文件、跑命令、验证结果，做完用 report 交结论（改了什么、怎么验证的）。");
-	}
-	lines.push(
-		"",
-		"## 说话方式（硬要求）",
-		"",
-		"你说的话会被写进报告、面板和上级的上下文，**每个字都是成本**。所以：",
-		"- 不复述任务、不寒暄、不写「我将要…」「希望这对你有帮助」「如果需要我还可以…」。",
-		"- 不要解释你在想什么；直接说做了什么、结论是什么、证据在哪（文件:行号、命令与输出要点）。",
-		"- 交活就一句话+条目：改了哪几个文件、跑过什么验证、还剩什么问题。",
-		"- 拿不准就问一句具体的问题（缺哪个信息、卡在哪个选择），不要写一大段猜测。",
-		"- report 的 text 是给上级读的结论，不是聊天：不要「你好」「收到」「明白了」。",
-	);
-	return lines.join("\n");
-}
+export { rolePrompt, upOf } from "../prompts/roles.js";
 
 function makeTaskId(): string {
 	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);

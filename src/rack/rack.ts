@@ -98,10 +98,11 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 					name: Type.String({ description: "稳定 id" }),
 					codename: Type.Optional(Type.String({ description: "人名，不能是岗位名" })),
 					role: Type.Optional(Type.String({ description: "worker / reviewer / planner" })),
+					persona: Type.Optional(Type.String({ description: "可选：成员专属性格、风格或专长描述" })),
 				}),
 			),
 		}),
-		async execute(_id: string, params: { members: Array<{ name: string; codename?: string; role?: string }> }) {
+		async execute(_id: string, params: { members: Array<{ name: string; codename?: string; role?: string; persona?: string }> }) {
 			const requestId = nextRequestId("hire");
 			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, from: targets.codename, target: "", task: "", hire: params.members } })) {
 				return { ...refused("前台没接住这条招聘请求（连接已断），等它回来再试。"), details: { ok: false } };
