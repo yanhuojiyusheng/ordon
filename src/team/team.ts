@@ -380,14 +380,22 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	// 于是「召回成功」但重启/刷新后他又不见了（单测正是这么失败的）。
 	if (team.tombstones) delete team.tombstones[member.name];
 	team.revived = { ...(team.revived ?? {}), [member.name]: Date.now() };
+	// 归属只认「部门现在还活着」这一条。原部门已被解散时不重建它：
+	//   · 召回部长 → 空部门 + 一个部长，那正是「恢复」的原意；
+	//   · 召回普通成员 → 部门已经是别人的历史，把他挂回一个没部长的空壳里，
+	//     等于让一个人对着不存在的部门汇报（产品规则是「原部门未恢复就直属 boss」）。
 	if (member.department) {
-		let dept = team.departments.find((d) => d.name === member.department);
-		if (!dept) {
-			dept = { name: member.department, manager: "", members: [] } satisfies Department;
-			team.departments.push(dept);
+		const dept = team.departments.find((d) => d.name === member.department);
+		if (dept) {
+			if (!dept.members.includes(member.name)) dept.members.push(member.name);
+			if (member.role === "manager" && !dept.manager) dept.manager = member.name;
+		} else if (member.role === "manager") {
+			const fresh = { name: member.department, manager: member.name, members: [member.name] } satisfies Department;
+			team.departments.push(fresh);
+		} else {
+			// 直属 boss：清掉部门名，别让他挂在不存在/无部长的部门上。
+			member.department = "";
 		}
-		if (!dept.members.includes(member.name)) dept.members.push(member.name);
-		if (member.role === "manager" && !dept.manager) dept.manager = member.name;
 	}
 	// 从暂离表摘掉必须显式留痕（`revived`）：合并写会把磁盘上那条暂离记录并回来，
 	// 于是「已召回」的人又出现在可召回名单里（还能被召回第二次）。

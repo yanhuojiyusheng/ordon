@@ -2272,6 +2272,44 @@ await check("暂离：解散部门整批暂离并返回归档路径，整部门�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("暂离：部门解散后单独召回普通成员，成员直属 boss，不重建空部门", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus3b-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.abort = async () => {};
+	const dissolved = await runtime.suspendDepartment("docs", "项目转向");
+	assert(dissolved.ok, dissolved.message);
+	assert(!loadTeam(paths).departments.some((d) => d.name === "docs"), "解散后部门不该还在");
+	// 只召回工人：原部门已解散，他应回「直属 boss」，而不是挂进一个没有部长的空部门。
+	const recalled = await runtime.recall("w1");
+	assert(recalled.ok, recalled.message);
+	assert(/直属 boss/.test(recalled.message), `要说明他失业归 boss 直属：${recalled.message}`);
+	const after = loadTeam(paths);
+	assert(after.members.w1, "人被召回");
+	assert(after.members.w1.department === "", `原部门已解散时应直属 boss，实际「${after.members.w1.department}」`);
+	assert(!after.departments.some((d) => d.name === "docs"), "不该为一个普通成员重建空部门");
+	assert(upOfLike(after, after.members.w1) === "boss", "汇报对象应是 boss");
+	// 结论要经得起重启：合并写不能把解散的部门或旧归属带回来。
+	const again = loadTeam(paths);
+	assert(again.members.w1.department === "" && !again.departments.some((d) => d.name === "docs"), "重启后仍是直属 boss");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
 await check("暂离：召回只校验在岗硬上限（不重新走审批），超额直接拒", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-sus4-"));

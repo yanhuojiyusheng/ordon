@@ -788,7 +788,8 @@ export class StewardRuntime {
 		const vacated = dept.manager ? [{ department, manager: dept.manager }] : [];
 		const fired = fireMembers(this.team, this.paths, names);
 		for (const member of fired) addRecall(this.team, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
-		// 部门本身也摘掉：召回时按归档里的部门名重建（`restoreMember()` 会重建）。
+		// 部门本身也摘掉。整部门召回时 `recall(.., {department:true})` 会先 `reviveDepartment()` 再重建；
+		// 单独召回普通成员则让他直属 boss（见 `restoreMember()` 的归属规则）。
 		// 摘除必须留显式记号（`dissolvedDep`），否则合并写会把磁盘上那份部门并回来。
 		dissolveDepartment(this.team, department);
 		this.save();
@@ -844,8 +845,10 @@ export class StewardRuntime {
 		const restored: Member[] = [];
 		for (const entry of wanted) {
 			try {
-				// 召回进一个被解散过的部门：先撤掉解散记号，否则合并写会把它再抹掉。
-				if (entry.member.department) reviveDepartment(this.team, entry.member.department);
+				// 只有「整部门召回」才把部门一起恢复：那时部长大概率也在，部门有主。
+				// 单独召回一个人时**不**复活原部门 —— 原部门已解散就让他直属 boss，
+				// 否则会出现「一个没有部长的空部门 + 一个对着它汇报的人」。
+				if (options.department && entry.member.department) reviveDepartment(this.team, entry.member.department);
 				restored.push(restoreMember(this.team, entry));
 			} catch (error) {
 				return { ok: false, message: (error as Error).message };
@@ -858,6 +861,8 @@ export class StewardRuntime {
 		}
 		this.options.onChange?.();
 		const who = restored.map((m) => `${m.codename}(${m.name})`).join("、");
+		// 单独召回时部门没跟着回来的人，直属 boss：消息里要说明白，别让人以为「部门还在」。
+		const direct = restored.filter((m) => !m.department).map((m) => m.codename);
 		// 整部门召回时，若原部长也在其中，`restoreMember()` 会把它补回部门部长；
 		// 只有部长缺（他没被召回）时才提示 boss 补任。
 		const depts = [...new Set(restored.map((m) => m.department).filter(Boolean))] as string[];
@@ -866,10 +871,11 @@ export class StewardRuntime {
 			const dept = this.team.departments.find((d) => d.name === name);
 			if (dept && !dept.manager) hints.push(`「${name}」还没有部长：/steward dept lead ${name} <成员>`);
 		}
-		return {
-			ok: true,
-			message: [`已召回 ${who}（恢复原部门、原代号、原会话）`, ...hints].join("\n"),
-		};
+		const head =
+			direct.length > 0
+				? `已召回 ${who}（原代号、原会话；原部门未恢复，现在直属 boss）`
+				: `已召回 ${who}（恢复原部门、原代号、原会话）`;
+		return { ok: true, message: [head, ...hints].join("\n") };
 	}
 
 	/**
