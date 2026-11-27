@@ -754,13 +754,7 @@ export class StewardRuntime {
 			route === "boss"
 				? `[reply from ${who}] (task ${taskId}, report ${basename(reportPath)})`
 				: `[reply from ${who}] (task ${taskId}, 回执给你 ${this.codenameOf(route)}：汇总后上报 boss)`;
-		// 隔离的任务：告诉收件人改动在哪里、还等着验收（不自动合并 —— 合并是 boss 的决定）。
-		const isolationNote = record
-			? `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，基线 ${record.base}），等 boss 验收后合并：/steward worktree merge ${taskId}`
-			: isolation.reason
-				? `\n\n[worktree] ${isolation.reason}`
-				: "";
-		this.deliverReceipt(route, `${header}\n${summary}${isolationNote}`);
+		this.deliverReceipt(route, `${header}\n${summary}`);
 	}
 
 	/**
