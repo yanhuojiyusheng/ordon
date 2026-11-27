@@ -133,12 +133,17 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const next: string[] = [];
 	if (!input.planned) {
 		next.push(
-			"草案期：hire / talk 都被拦着。先出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan 交上去等用户确认。",
+			"草案期：hire / talk 被拦着，write / edit 也被拦。bash 还能用：命令一律套进只读沙箱跑（git log / rg / ls / pnpm typecheck 照常出结果，但写不动文件）。先把情况和资料摸清（先调研），然后出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan 交上去等用户确认。",
 		);
 	}
 	if (members.length === 0) {
-		// 只有真接了活才催招人；连任务都没有时这句只是噪音。
-		if (input.task) next.push("团队是空的：不要自己动手改文件，先招人。");
+		if (input.planned && input.task) {
+			// 计划允许「不招人，boss 自己干」：这是正常干法，不能再催招人。
+			next.push("计划已确认且不需要成员：这一单由你自己做完（改文件、跑命令），做完调 finish 收尾。");
+		} else if (!input.planned && input.task) {
+			// 还没交计划、也没人：只提醒先出计划。不能在这里催招人——任务可能就该自己干。
+			next.push("团队是空的：先按上面的草案期流程交计划；需要人就在计划里写下要招谁。");
+		}
 	} else if (running === 0) {
 		next.push("现在没有人干活：要么 talk 派活，要么收尾并调 finish。");
 	}

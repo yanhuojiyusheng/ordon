@@ -25,6 +25,7 @@ import {
 	validateDraft,
 } from "./plan.js";
 import { StatusTracker } from "./status.js";
+import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { evaluateHire, requestHireApproval, type ApprovalRecord } from "../team/hire.js";
 import {
 	ZERO_COST,
@@ -743,7 +744,105 @@ export class StewardRuntime {
 		};
 	}
 
-	/** 记一次 boss 亲自动手（面板亮警示，下一次注入也带这一行）。 */
+	/**
+	 * 当前不允许 boss 直接改文件的原因（草案门禁）；允许则 undefined。
+	 *
+	 * 为什么拦文件而不只是拦 hire/talk：草案期只冻住「招人和派活」是漏的 ——
+	 * 只想清楚了要做什么的 boss 会顺手用 write/edit 自己把活干了，用户看到的
+	 * 就是「计划还在等确认，文件已经改了」。门禁必须覆盖「会改变仓库的动作」。
+	 *
+	 * 只拦写类工具（write/edit/bash/powershell）：读文件、grep、跑只读命令是
+	 * 调研本身，草案期恰恰要允许（先调研、再计划）。
+	 */
+	blockedFromEditing(): string | undefined {
+		const blocked = this.blockedByDraft();
+		if (!blocked) return undefined;
+		return `${blocked}\n\n这一轮也**不要改文件**：草案确认之前动手，用户就没机会先看计划。${READ_ONLY_HINT}`;
+	}
+
+	/**
+	 * 草案期这条 bash/powershell 命令能不能放行（只读命令放行，写命令拦）。
+	 *
+	 * 调研几乎全走 bash（`git log`、`rg`、`pnpm typecheck`），整条拦掉会把调研的路堵死，
+	 * 而提示词正是要求它「先调研」。具体判定在 `readonly.ts`（保守：拿不准就当写）。
+	 */
+	allowsReadOnlyCommand(command: string): boolean {
+		return isReadOnlyCommand(command);
+	}
+
+	/**
+	 * 草案期这条 bash/powershell 命令能不能跑。
+	 *
+	 * **沙箱优先**：沙箱可用时，草案期的每一条 shell 命令都进 `bwrap --ro-bind / / …` 跑，
+	 * 由内核保证写不动文件（`git log` / `rg` / `pnpm typecheck` 照常出结果）。
+	 * 白名单**不是**快速通道：它只能判命令名与常见参数，判不出 `git grep -O'cmd'`、
+	 * `less -o FILE`、`rg --pre`、`fd -x` 这一类隐藏在参数里的写/执行能力
+	 * （审计就是拿这些打穿的）。为毫秒级开销留一条旁路不值得。
+	 *
+	 * 沙箱不可用（非 Linux / 没 bwrap / 容器禁 user namespace）→ 退回「严格白名单」：
+	 * 只有 `isReadOnlyCommand()` 放行，其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
+	 *
+	 * @returns `{ allow: true, argv }` 进沙箱跑；`{ allow: true }` 原样跑（仅无沙箱档）；
+	 *          `{ allow: false }` 拦。
+	 */
+	shellGate(command: string | undefined, sandbox = sandboxAvailable(this.cwd)): { allow: boolean; argv?: string[] } {
+		if (!command?.trim()) return { allow: false };
+		// 沙箱可用 → **所有** shell 命令都进沙箱。白名单不做快速通道：它只能保证「这条命令
+		// 名字听起来只读」，保证不了参数（审计用 `git grep -O'touch x'` 打穿过白名单档，
+		// `less -o`、`rg --pre`、`fd -x` 都是同一类）。bwrap 的开销是毫秒级，没必要为它
+		// 留一个「便宜但可能写文件」的旁路。
+		if (sandbox) {
+			const argv = sandboxCommand(command, this.cwd);
+			if (argv) return { allow: true, argv };
+		}
+		// 沙箱不可用 → 退回严格白名单（只有这条命令名字和参数都像只读才放行，否则拦）。
+		if (isReadOnlyCommand(command)) return { allow: true };
+		return { allow: false };
+	}
+
+	/** 沙箱能不能用（面板/提示词要用这个数字说真话）。 */
+	get sandboxed(): boolean {
+		return sandboxAvailable(this.cwd);
+	}
+
+	/** boss 现在能不能自己动手改文件（草案期 / 取消后 / 收尾中都不行）。 */
+	canEditFiles(): boolean {
+		return this.blockedFromEditing() === undefined;
+	}
+
+	/** 草案门禁强不强（面板与单测共用的读数）。 */
+	get editable(): boolean {
+		return this.canEditFiles();
+	}
+
+	/**
+	 * 计划是否允许「boss 自己干，不招人」。
+	 *
+	 * 规则本身没变（validateDraft 允许 members 为空、steps 的 owner 可以写 boss），
+	 * 这里把它写成可测的判定，免得有人某天加了「至少要一个成员」。
+	 */
+	planIsSoloOnly(): boolean {
+		return (this.draft?.members.length ?? 1) === 0;
+	}
+
+	/**
+	 * 亲自动手要不要「亮红灯」。
+	 *
+	 * 计划确认之后就不亮了：自干是计划里允许的一种干法（低风险小任务尤其如此），
+	 * 确认完再拿警示去打 boss 的手，只会让它绕开计划。只在「连计划都没有」的
+	 * 无主状态下才亮。计数仍然记（报告里的「boss 亲自动手」是事实，不是警示）。
+	 */
+	shouldWarnSelfEdit(): boolean {
+		return this.blockedFromEditing() === undefined && this.phase !== "confirmed";
+	}
+
+	/**
+	 * 记一次 boss 亲自动手（面板亮警示，下一次注入也带这一行）。
+	 *
+	 * 只在草案门禁之外记（注记由调用方判定）：计划确认之后 boss 自己动手是
+	 * 允许的（低风险小任务自干），不该继续亮红灯、也不该进报告计数。
+	 * 调用点先用 `shouldWarnSelfEdit()` 判一次。
+	 */
 	noteSelfEdit(tool: string, path?: string): void {
 		this.selfEdit = { tool, path, at: Date.now() };
 		this.selfEditCount += 1;

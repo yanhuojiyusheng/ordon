@@ -40,6 +40,71 @@ function parseRole(value: string | undefined): "boss" | "manager" | "worker" | "
 }
 
 /** `/steward hire w1:阿岩 w2:小满 --部门 docs` → 两个人。 */
+/**
+ * 把 argv 拼回一条单行命令（每段单引号转义）。
+ *
+ * 只读沙箱要把 `bash -c "<原命令>"` 换成 `bwrap … -- sh -c "<原命令>"`，
+ * argv 已经分好词了，拼回去必须逐段转义，否则原命令里的引号会被外层 shell 再解释。
+ */
+function shellJoin(argv: string[]): string {
+	return argv.map((part) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(part) ? part : `'${part.replace(/'/g, `'\\''`)}'`)).join(" ");
+}
+
+/** 草案期会改仓库的三类工具（shell 另走沙箱判定）。 */
+const SHELL_TOOLS = new Set(["bash", "powershell"]);
+const SELF_EDIT_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
+
+/** `tool_call` 事件里我们用到的最小形状（pi 的输入是 mutable 的，钩子会就地改写命令）。 */
+export interface ToolCallRecord {
+	toolName?: string;
+	/** pi 的 `ToolCallEvent.input`：**可变**，就地改就能改掉这次调用的参数。 */
+	input?: Record<string, unknown>;
+	/** 老版本/测试桩用的别名，只在 `input` 缺失时兜底。 */
+	args?: Record<string, unknown>;
+}
+
+/** 草案期门禁的判定输入；抽成参数是为了让单测能打到真钩子的同一段逻辑。 */
+export interface DraftGateDeps {
+	/** 非空 = 现在处在草案期/取消后，要拦改文件。 */
+	blocked?: string;
+	/** 这条 shell 命令能不能跑（`runtime.shellGate()`）；undefined 表示没接运行时。 */
+	shellGate?: (command: string | undefined) => { allow: boolean; argv?: string[] };
+}
+
+/**
+ * 草案期的 `tool_call` 门禁：返回 `{ block: true, reason }` 就拦，返回 `undefined` 就放行。
+ *
+ * 三种结局：
+ * - `write` / `edit` → 拦（返回 block，模型看得到原因，会改走 `propose_plan`）；
+ * - `bash` / `powershell` → 交给 `shellGate()`：沙箱可用时把命令改写成沙箱版本（就地改
+ *   `record.args.command`）再放行；沙箱不可用时只有白名单命令放行；
+ * - 计划已确认 → 不拦（自干是计划内的干法，警示由调用方按 `shouldWarnSelfEdit()` 判）。
+ */
+export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { block: true; reason: string } | undefined {
+	const name = record.toolName ?? "";
+	if (!SELF_EDIT_TOOLS.has(name)) return undefined;
+	if (!deps.blocked) return undefined;
+	const args = toolCallArgs(record);
+	if (SHELL_TOOLS.has(name)) {
+		const command = typeof args?.command === "string" ? args.command : undefined;
+		const gate = deps.shellGate?.(command) ?? { allow: false };
+		if (gate.allow) {
+			if (gate.argv && args) {
+				// 改写参数：模型写的命令不变，只是套进沙箱里跑（每个 argv 都单独转义，
+				// 否则命令里的引号/空格会被外层 shell 再解释一遍）。
+				args.command = shellJoin(gate.argv);
+			}
+			return undefined;
+		}
+	}
+	return { block: true, reason: deps.blocked };
+}
+
+/** `tool_call` 事件里那个可变的参数对象：pi 1.6 起叫 `input`，老桩子可能是 `args`。 */
+export function toolCallArgs(record: ToolCallRecord): Record<string, unknown> | undefined {
+	return record.input ?? record.args;
+}
+
 function parseHireArgs(args: string[]): Array<{ name: string; codename?: string; role: "boss" | "manager" | "worker" | "reviewer" | "planner"; department?: string }> {
 	const out: Array<{ name: string; codename?: string; role: "boss" | "manager" | "worker" | "reviewer" | "planner"; department?: string }> = [];
 	let department = "general";
@@ -415,22 +480,43 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// boss 有全部的权限（用户才是唯一权威），但「亲自动手」必须可见：
-	// 面板亮一行警示，报告里记一笔，下一轮的注入块也会点它一句。不拦工具。
-	const SELF_EDIT_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
+	// boss 有全部的权限（用户才是唯一权威），但「亲自动手」必须分两种情况：
+	// - 草案期（还没拿到用户确认）→ **硬拦写文件**：计划都没点头就改仓库，等于跳过了「先调研再计划」；
+	//   但调研本身走 bash（git log / rg / pnpm typecheck），那些只读命令要放行；
+	// - 计划已确认 → 允许自干（低风险小任务本来就可以不招人），不再亮警示、不进报告计数。
+	// 没人有权限的第三种：cancelled（用户取消了）同样拦写。
 	pi.on("tool_call", async (event) => {
 		if (!ui?.inMode) return;
-		const record = event as { toolName?: string; args?: Record<string, unknown> };
+		// 不给 `as` 留口子：pi 哪天把 `input` 改名，这里直接编译不过（审计抓到过一次）。
+		const record: ToolCallRecord = event;
 		const name = record.toolName ?? "";
 		if (!SELF_EDIT_TOOLS.has(name)) return;
+		const fileArgs = toolCallArgs(record);
 		const path =
-			typeof record.args?.path === "string"
-				? record.args.path
-				: typeof record.args?.file_path === "string"
-					? record.args.file_path
+			typeof fileArgs?.path === "string"
+				? fileArgs.path
+				: typeof fileArgs?.file_path === "string"
+					? fileArgs.file_path
 					: undefined;
-		runtime?.noteSelfEdit(name, path);
-		ui?.flashSelfEdit(name, path);
+		// 草案期/取消后：拦。返回 block 让模型看到原因并改走 propose_plan。
+		// 判定逻辑在 `draftToolGate()`（导出给单测，免得钩子本身没人测）。
+		const blocked = runtime?.blockedFromEditing();
+		if (blocked) {
+			// 沙箱只对 bash 有意义（`bwrap … -- sh -c`）：powershell 在 Windows 上，
+			// 那边既没 bwrap 也不能套 posix shell，所以只走白名单那一档。
+			const gate = draftToolGate(record, {
+				blocked,
+				shellGate: (command) => runtime?.shellGate(command, name === "bash" && runtime.sandboxed) ?? { allow: false },
+			});
+			if (gate) return gate;
+			return undefined;
+		}
+		// 无计划约束的零散动作（没接过任务就自己改文件）仍然要可见。
+		// 计划确认后是「计划内自干」，只计数不亮红灯。
+		if (runtime?.shouldWarnSelfEdit()) {
+			runtime.noteSelfEdit(name, path);
+			ui?.flashSelfEdit(name, path);
+		}
 		return undefined;
 	});
 
