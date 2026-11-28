@@ -1,4 +1,5 @@
 import { accessSync, constants } from "node:fs";
+import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 
 /**
@@ -214,12 +215,19 @@ export function sandboxCommand(command: string, cwd?: string): string[] | undefi
 		// `/tmp` 单独给一份可写 tmpfs：有些只读命令也要临时文件（`sort` 大输入、`git diff` 的
 		// 临时对象），但写进 tmpfs 不落盘、也不碰仓库。工作目录本身在 /tmp 下面时不能盖掉它
 		// （`--tmpfs /tmp` 会把 cwd 一起遮住，bwrap 直接失败），那种情况就不挂 tmpfs。
-		...(target.startsWith("/tmp/") ? [] : ["--tmpfs", "/tmp"]),
+		// 判断要覆盖 `/tmp` 本身和 `TMPDIR` 指到的真实目录（macOS 下是 /var/folders/...），
+		// 不能只匹配 `/tmp/` 前缀：cwd 正好是 `/tmp` 时那样会把它自己盖住。
+		...covered(target) ? [] : ["--tmpfs", "/tmp"],
 		"--chdir", target,
 		"--die-with-parent",
 		"--",
 		"sh", "-c", command,
 	];
+}
+
+/** cwd 是否落在会被 `--tmpfs /tmp` 遮住的目录里（含目录本身）。 */
+function covered(target: string): boolean {
+	return ["/tmp", tmpdir()].some((dir) => target === dir || target.startsWith(`${dir.replace(/\/+$/, "")}/`));
 }
 
 /** 在 PATH 里找一个可执行文件（不引依赖，`which` 也要起进程，没必要）。 */

@@ -778,6 +778,14 @@ await check("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入�
 		assert(!result.ok, `沙箱里应当写不动：${command}`);
 		assert(/Read-only file system|read-only/i.test(result.out), `应当是只读文件系统的错：${command} → ${result.out}`);
 	}
+	// cwd 正好是 /tmp 或 TMPDIR 本身时不能挂 --tmpfs /tmp（会把它自己遮住）。
+	const atRoot = sandboxCommand("ls", "/tmp");
+	assert(atRoot && !atRoot.includes("--tmpfs"), `/tmp 本身不该被 tmpfs 盖住：${atRoot?.join(" ")}`);
+	const nested = sandboxCommand("ls", join(tmpdir(), "steward-nested"));
+	assert(nested && !nested.includes("--tmpfs"), "/tmp 下面的 cwd 也不能被盖住");
+	// 只拼参数、不执行：确认「不在临时目录下」的 cwd 仍会挂 tmpfs。
+	const outside = sandboxCommand("ls", "/srv/example-project");
+	assert(outside && outside.slice(0, -4).includes("--tmpfs"), `临时目录以外的 cwd 仍要挂 tmpfs：${outside?.join(" ")}`);
 	assert(!existsSync(join(dir, "pwned.txt")), "沙箱里的写入不能落到真实目录");
 	assert(!existsSync(join(dir, "out.txt")), "sort -o 不能真的写出文件");
 	assert(!existsSync(join(dir, "found.txt")), "find -fls 不能真的写出文件");
