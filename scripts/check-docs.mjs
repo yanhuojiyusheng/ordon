@@ -416,9 +416,9 @@ check("结案表：门禁表里的统计数字与实测一致", () => {
 	const unitCount = (read("scripts/unit.mjs").match(/^await check\(/gm) ?? []).length;
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
-	assert(table.includes(`${unitCount} 项单测`), `门禁表写的 unit 条数与脚本不一致（应为 ${unitCount}）`);
+	assert(table.includes(`| \`pnpm unit\` | ${unitCount} 项全部通过`), `门禁表写的 unit 条数与脚本不一致（应为 ${unitCount}）`);
 	assert(table.includes(`| \`pnpm check:docs\` | ${docsCount} 项全部通过`), `门禁表写的 check:docs 条数与脚本不一致（应为 ${docsCount}）`);
-	assert(table.includes(`${e2eCount} 项终端验收`), `门禁表写的 e2e 条数与脚本不一致（应为 ${e2eCount}）`);
+	assert(table.includes(`${e2eCount} PASS`), `门禁表写的 e2e 条数与脚本不一致（应为 ${e2eCount}）`);
 	// 「14」这类裸数字容易被顺手改错：至少要求这三行都在。
 	for (const key of ["`pnpm unit`", "`pnpm check:docs`", "`pnpm e2e --budget 340`"]) {
 		assert(table.includes(key), `门禁表缺少 ${key} 这一行`);
