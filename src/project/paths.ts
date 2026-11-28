@@ -19,6 +19,8 @@ export const LEGACY_STEWARD_DIR = ".steward";
 export interface StewardPaths {
 	/** 状态目录根 */
 	root: string;
+	/** 跨进程锁文件，清除状态时保留。 */
+	locks: string;
 	/** 角色 prompt，人可改 */
 	agents: string;
 	/** 花名册：departments + members 双表 */
@@ -61,6 +63,7 @@ export function stewardPaths(root: string): StewardPaths {
 	const base = stewardRoot(root);
 	return {
 		root: base,
+		locks: join(root, ".pi", "steward-locks"),
 		agents: join(base, "agents"),
 		team: join(base, "team.json"),
 		status: join(base, "status"),

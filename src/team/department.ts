@@ -1,4 +1,4 @@
-import { TeamError } from "./team.js";
+import { reviveDepartment, TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { Department, Member, Role, Team } from "./types.js";
 
@@ -112,9 +112,10 @@ export function createDepartment(
 	if (!member) {
 		throw new TeamError(`没有成员「${input.manager}」：建部要先招募一名部长，部长必须是已在岗的成员`, paths.team);
 	}
-	const dept: Department = { name, manager: member.name, members: [member.name] };
+	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss 不能担任部门部长", paths.team);
+	const dept: Department = { name, manager: member.name, members: [] };
+	reviveDepartment(team, name);
 	moveInto(team, dept, member, "manager");
-	team.departments.push(dept);
 	return dept;
 }
 
@@ -134,7 +135,9 @@ export function appointManager(
 	if (!dept) throw new TeamError(`没有部门「${department || "(空)"}」`, paths.team);
 	const member = locateMember(team, manager);
 	if (!member) throw new TeamError(`没有成员「${manager}」`, paths.team);
-	const previous = dept.manager ? team.members[dept.manager] : undefined;
+	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss 不能担任部门部长", paths.team);
+	const incumbent = team.members[dept.manager];
+	const previous = incumbent && departmentOf(incumbent) === dept.name ? incumbent : undefined;
 	if (previous && previous.name !== member.name && previous.role === "manager") previous.role = "worker";
 	moveInto(team, dept, member, "manager");
 	dept.manager = member.name;
@@ -192,21 +195,24 @@ export function checkDepartments(
  * 主管被解雇/调走 → `manager` 置空，部门留着等 boss 补任或解散（任务 3 的交接靠它认路）。
  */
 export function alignDepartments(team: Team): void {
+	const distinct = new Map<string, Department>();
 	for (const dept of team.departments) {
-		dept.members = Object.values(team.members)
-			.filter((m) => departmentOf(m) === dept.name)
-			.map((m) => m.name)
-			.sort();
-		if (dept.manager && !dept.members.includes(dept.manager)) dept.manager = "";
-		// 部长索引也从成员表推：部门里恰好有一个 manager 就是部长。
-		// 否则「同批带着 role: manager 进新部门」只靠调用方（`applyHire()`、`createDepartment()`）
-		// 记得写 dept.manager —— 直接走 `hireMembers()` 的路径就会留下「有部长、索引却空」的部门，
-		// 于是 `upOf()` 把工人的回执弹给 boss，而 `vacancies()` 又说部长不缺。
-		if (!dept.manager) {
-			const leads = dept.members.map((n) => team.members[n]).filter((m) => m?.role === "manager");
-			const lead = leads.length === 1 ? leads[0] : undefined;
-			if (lead) dept.manager = lead.name;
+		const lead = team.members[dept.manager];
+		const manager = lead?.role === "manager" && lead.name !== "boss" && departmentOf(lead) === dept.name ? lead.name : "";
+		const previous = distinct.get(dept.name);
+		if (previous) previous.manager ||= manager;
+		else {
+			dept.manager = manager;
+			distinct.set(dept.name, dept);
 		}
+	}
+	team.departments = [...distinct.values()];
+	for (const dept of team.departments) {
+		const members = membersOf(team, dept.name);
+		dept.members = members.map((member) => member.name);
+		if (dept.manager) continue;
+		const leads = members.filter((member) => member.role === "manager" && member.name !== "boss");
+		if (leads.length === 1) dept.manager = leads[0]!.name;
 	}
 }
 

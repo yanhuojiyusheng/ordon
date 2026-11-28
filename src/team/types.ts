@@ -9,6 +9,11 @@
  */
 export type Role = "boss" | "manager" | "worker" | "reviewer" | "planner";
 
+/** 主管可以为本部门招募的岗位。 */
+export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "manager"> {
+	return role === "worker" || role === "reviewer" || role === "planner";
+}
+
 /**
  * Lifecycle state of a member.
  *
@@ -78,21 +83,9 @@ export interface Team {
 	retired?: Record<string, number>;
 	/** 暂离（解雇）留的召回窗口：整份成员快照 + 截止点，30 分钟内可以召回。 */
 	recalls?: RecallEntry[];
-	/**
-	 * 被召回过的名字 → 召回时间。
-	 *
-	 * 存在的唯一理由：墓碑（`tombstones`）是「这个人被开除过」的永久痕迹，而合并写会
-	 * 对**磁盘上所有墓碑**执行删除。召回若只是从内存里删掉墓碑，下一次落盘时磁盘那份
-	 * 又会把人删掉（单测实测：召回成功、刷新后不见）。所以召回记一笔「他回来过」，
-	 * 合并时以它为准把墓碑让位。
-	 */
+	/** 最近一次召回的时间，再次暂离或新一代入职时撤销。 */
 	revived?: Record<string, number>;
-	/**
-	 * 已经正式离职（召回窗口过了）的名字 → 时间。
-	 *
-	 * 暂离表也走合并写，只从内存里删一条会在这轮落盘时被磁盘那份并回来
-	 * （「过期已清」却仍可召回）。所以过期要显式记一笔，合并时据此过滤。
-	 */
+	/** 召回窗口届满后正式离职的时间。 */
 	archived?: Record<string, number>;
 	/**
 	 * 已解散的部门名 → 时间。

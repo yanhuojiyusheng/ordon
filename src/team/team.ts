@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
-import type { Department, Member, MemberStatus, RecallEntry, Role, Team } from "./types.js";
+import { withStateLock } from "../project/lock.js";
+import { alignDepartments } from "./department.js";
+import { isStaffRole, type Department, type Member, type MemberStatus, type RecallEntry, type Role, type Team } from "./types.js";
 
 /** team.json 结构不合法时抛出。 */
 export class TeamError extends Error {
@@ -70,131 +72,53 @@ export function loadTeam(paths: StewardPaths): Team {
 	} catch (error) {
 		throw new TeamError(`invalid JSON in team.json: ${(error as Error).message}`, paths.team);
 	}
-	return parseTeam(parsed, paths.team);
+	const team = parseTeam(parsed, paths.team);
+	alignDepartments(team);
+	return team;
 }
 
-/**
- * 写花名册（报告 M6：带版本号，且**合并磁盘上更新的那份**）。
- *
- * 以前是「内存里的整份 team 直接覆盖磁盘」：前台刚把自己那份（缺 rack 侧改动）
- * 写下去，另一边刚写进去的用量/成员就没了。
- * 现在 saveTeam 做三件事：
- *   1) 落盘前重读磁盘（它可能比内存新）；
- *   2) 成员的并集：只在磁盘上有的（别人刚招的）保留，只在内存里有的（我刚招的）也保留；
- *      两边都有的，以**磁盘**为准——对方最后写的那份才是用户的真实状态；
- *   3) revision 取两边最大值 +1，并写回 `team`，方便调用方判断有没有人抢写。
- */
-export function saveTeam(paths: StewardPaths, team: Team): void {
-	let disk: Team | undefined;
-	try {
-		disk = loadTeam(paths);
-	} catch {
-		// 磁盘坏了/不存在：就以内存为准（别让一次坏的写盘把内存也带崩）。
-		disk = undefined;
-	}
-	const next = mergeTeam(team, disk);
-	writeJsonAtomic(paths.team, next);
-	team.recalls = next.recalls;
-	team.members = next.members;
-	team.departments = next.departments;
-	team.retired = next.retired;
-	team.revision = next.revision;
+/** 原子写入合并后的花名册。整批雇佣可以要求提交基于当前版本。 */
+export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurrent?: boolean } = {}): void {
+	withStateLock(paths, () => {
+		const disk = loadTeam(paths);
+		if (options.requireCurrent && (disk.revision ?? 0) !== (team.revision ?? 0)) {
+			throw new TeamError("花名册刚刚更新，请重试", paths.team);
+		}
+		const next = mergeTeam(team, disk);
+		writeJsonAtomic(paths.team, next);
+		Object.assign(team, next);
+	});
 }
 
-/** 合并两份花名册：成员并集，磁盘优先；revision 递增（报告 M6）。 */
+/** 已知身份的角色和在岗状态由最新版本决定，旧快照可以补充独立新增的成员。 */
 export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	const revision = Math.max(memory.revision ?? 0, disk?.revision ?? 0) + 1;
-	if (!disk) return { ...memory, revision };
-	// 成员并集：
-	// - 只在磁盘上 → 别人刚招的，保留；
-	// - 只在内存里 → 我刚招的 / 磁盘上刚被删掉的（fire），保留内存里的决定；
-	// - 两边都有 → 以磁盘为准再叠上内存的字段（用量是对方最后写的，不能丢）。
-	// 注意不能反过来「内存优先」：那样一次旧写入就会把别人刚招的人抹掉（M6）。
-	const members: Team["members"] = {};
-	for (const [name, member] of Object.entries(memory.members)) members[name] = member;
-	for (const [name, member] of Object.entries(disk.members)) {
-		const mine = members[name];
-		if (!mine) {
-			members[name] = member;
+	const stale = disk !== undefined && (memory.revision ?? 0) < (disk.revision ?? 0);
+	const current = stale ? disk : memory;
+	const older = stale ? memory : disk;
+	const members = { ...current.members };
+	for (const name of Object.keys(current.tombstones ?? {})) delete members[name];
+	for (const [name, previous] of Object.entries(older?.members ?? {})) {
+		const member = members[name];
+		if (member) {
+			if (!stale && member.generation === previous.generation) members[name] = { ...previous, ...member };
 			continue;
 		}
-		// 两边都有：磁盘那份更可能是另一个进程刚写的（M6 要保留它），
-		// 但**「这个人是哪个部门、什么角色」只在同一侧整份数据里自洽**：
-		// 如果本进程刚把人调进部门 / 升成部长（`moveInto()` 同时写 department 与 role），
-		// 磁盘上的旧值与新归属对不上 —— 保留旧 role 会让「部长」其实还是 worker
-		// （没有 talk/hire/fire，且 `upOf()` 指回自己）。所以 department 与 role 取内存那份，
-		// 其余字段（用量、会话、代次）磁盘优先。
-		members[name] = { ...mine, ...member, department: mine.department, role: mine.role };
+		if (current.tombstones?.[name] || current.retired?.[name] || current.recalls?.some((entry) => entry.name === name)) continue;
+		members[name] = previous;
 	}
-	// 解雇是显式的：只有墓碑能让人消失，否则「内存里没有」可能只是拿着旧快照（M6）。
-	const tombstones = { ...(disk.tombstones ?? {}), ...(memory.tombstones ?? {}) };
-	// 召回过的名字不再算墓碑：磁盘上那条旧墓碑必须让位于「有人把他请回来了」这个更新的事实。
-	// 同理要从 `retired` 里退代次吗？不用 —— 代次只增不减，召回用的是原 session 文件，
-	// 不依赖 retired 的数值。
-	const revived = { ...(disk.revived ?? {}), ...(memory.revived ?? {}) };
-	for (const name of Object.keys(revived)) {
-		delete tombstones[name];
-		delete members[name];
+	const retired = { ...current.retired };
+	for (const [name, count] of Object.entries(older?.retired ?? {})) {
+		retired[name] = Math.max(retired[name] ?? 0, count);
 	}
-	for (const name of Object.keys(tombstones)) delete members[name];
-	for (const name of Object.keys(revived)) {
-		const back = memory.members[name] ?? disk.members[name];
-		if (back) members[name] = back;
+	const recalls = current.recalls?.filter((entry) => !members[entry.name] && !current.archived?.[entry.name]);
+	const departments = current.departments.map((dept) => ({ ...dept }));
+	for (const dept of stale ? memory.departments : []) {
+		if (!current.dissolvedDep?.[dept.name] && !departments.some((item) => item.name === dept.name)) departments.push({ ...dept });
 	}
-	// 部门也取并集：以前按「谁多取谁」，于是内存里刚 `createDepartment()` 的那个部门
-	// 会被磁盘上更长的旧数组整片覆盖 —— 建部成功了，落盘却少了它，重启后部门消失。
-	const dissolvedDep = { ...(disk.dissolvedDep ?? {}), ...(memory.dissolvedDep ?? {}) };
-	const departments = disk.departments.filter((d) => !Object.hasOwn(dissolvedDep, d.name));
-	for (const dept of memory.departments) {
-		const seen = departments.find((d) => d.name === dept.name);
-		if (!seen) {
-			departments.push(dept);
-			continue;
-		}
-		// 同名：成员以内存那份为准（它刚做过调岗），部长按「非空优先」——
-		// 补任是内存里发生的新事实，而磁盘上的空值只能是更旧的、或另一侧的离任。
-		seen.members = Array.from(new Set([...(seen.members ?? []), ...(dept.members ?? [])]));
-		seen.manager = dept.manager || seen.manager;
-	}
-	return {
-		...disk,
-		members,
-		departments,
-		tombstones,
-		retired: { ...(memory.retired ?? {}), ...(disk.retired ?? {}) },
-		// 暂离表同样取并集：召回窗口按实际时间算，丢了就等于把人提前开除；
-		// 同一个名字两边都有时取**更晚的截止点**（宽限更长，不给用户制造意外离职）。
-		recalls: mergeRecalls(
-			memory.recalls,
-			disk.recalls,
-			{ ...(disk.archived ?? {}), ...(memory.archived ?? {}) },
-			{ ...(disk.revived ?? {}), ...(memory.revived ?? {}) },
-		),
-		revived,
-		// 归档与解散同样是「显式消失」：取并集，让磁盘上的旧记录让位。
-		archived: { ...(disk.archived ?? {}), ...(memory.archived ?? {}) },
-		dissolvedDep,
-		revision,
-	};
-}
-
-/** 暂离记录并集：同名取更晚的截止点，已正式归档的名字过滤掉。 */
-function mergeRecalls(
-	mine: RecallEntry[] | undefined,
-	theirs: RecallEntry[] | undefined,
-	archived: Record<string, number> | undefined,
-	revived: Record<string, number> | undefined,
-): RecallEntry[] | undefined {
-	const byName = new Map<string, RecallEntry>();
-	for (const entry of [...(theirs ?? []), ...(mine ?? [])]) {
-		if (archived && Object.hasOwn(archived, entry.name)) continue;
-		// 已召回的也别再并回来：他已经在花名册上了。
-		if (revived && Object.hasOwn(revived, entry.name) && (mine ?? []).every((item) => item.name !== entry.name)) continue;
-		const seen = byName.get(entry.name);
-		if (!seen || entry.deadline > seen.deadline) byName.set(entry.name, entry);
-	}
-	const list = [...byName.values()];
-	return list.length > 0 ? list : undefined;
+	const next: Team = { ...current, revision, members, retired, departments, recalls: recalls?.length ? recalls : undefined };
+	alignDepartments(next);
+	return next;
 }
 
 /** 找成员，找不到返回 undefined。 */
@@ -223,7 +147,7 @@ export function hireMember(
 ): Member {
 	const name = assertSafeName(input.name, "member name");
 	if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
-
+	const generation = (team.retired?.[name] ?? 0) + 1;
 	const member: Member = {
 		name,
 		codename: assertCodename(input.codename, name),
@@ -231,19 +155,21 @@ export function hireMember(
 		department: (input.department ?? "").trim(),
 		hiredAt: new Date().toISOString(),
 		// 代次：同一个名字第几次被用（报告 H3）。新人拿新代次 → 新 session 文件。
-		generation: (team.retired?.[name] ?? 0) + 1,
-		sessionFile: sessionFile(paths, name, (team.retired?.[name] ?? 0) + 1),
+		generation,
+		sessionFile: sessionFile(paths, name, generation),
 	};
 	team.members[name] = member;
 	if (team.tombstones) delete team.tombstones[name];
-	// 同名重招是新人：把「已正式离职」的记号摘掉，否则他下次被解雇时召回窗口会被过滤掉。
 	if (team.archived) delete team.archived[name];
+	if (team.revived) delete team.revived[name];
+	team.recalls = team.recalls?.filter((entry) => entry.name !== name);
 
 	if (member.department) {
 		let dept = team.departments.find((d) => d.name === member.department);
 		if (!dept) {
 			// 新部门：部长留空（等 boss 补任），除非这一批里明确带了 manager。
 			dept = { name: member.department, manager: input.manager ?? "", members: [] } satisfies Department;
+			reviveDepartment(team, member.department);
 			team.departments.push(dept);
 		}
 		if (!dept.members.includes(name)) dept.members.push(name);
@@ -268,9 +194,10 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 	if (!member) throw new TeamError(`unknown member: ${name}`, paths.team);
 	delete team.members[name];
 	// 名字留在 retired 里：重招时据此知道要换新建会话，而不是接旧账。
-	team.retired = { ...(team.retired ?? {}), [name]: (team.retired?.[name] ?? 0) + 1 };
-	// 墓碑：合并花名册时据此把「磁盘上还留着的人」判死（不然刚开掉的人会复活）。
-	team.tombstones = { ...(team.tombstones ?? {}), [name]: Date.now() };
+	team.retired = { ...team.retired, [name]: Math.max((team.retired?.[name] ?? 0) + 1, member.generation ?? 1) };
+	team.tombstones = { ...team.tombstones, [name]: Date.now() };
+	if (team.revived) delete team.revived[name];
+	if (team.archived) delete team.archived[name];
 
 	for (const dept of team.departments) {
 		dept.members = dept.members.filter((m) => m !== name);
@@ -294,21 +221,35 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
  * 批量雇佣。先把整批跑完校验（重名/代码码冲突），任何一条不合法就整批不落盘——
  * 半批人上了花名册比整批失败更难收拾。
  */
+export function validateHireMembers(
+	team: Team,
+	paths: StewardPaths,
+	inputs: ReadonlyArray<{ name: string; codename?: string; role?: string }>,
+): void {
+	const names = new Set<string>();
+	const codes = new Map<string, string>();
+	for (const input of inputs) {
+		const name = assertSafeName(input.name, "member name");
+		if (name === "boss") throw new TeamError("boss 是前台会话的保留名称", paths.team);
+		if (input.role !== undefined && input.role !== "manager" && !isStaffRole(input.role)) {
+			throw new TeamError(`不能雇佣角色 ${input.role}`, paths.team);
+		}
+		if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
+		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
+		const code = assertCodename(input.codename, name);
+		const clash = findCodename(team, code) ?? codes.get(code);
+		if (clash) throw new TeamError(`codename 「${code}」已被 ${clash} 占用，换一个`, paths.team);
+		names.add(name);
+		codes.set(code, name);
+	}
+}
+
 export function hireMembers(
 	team: Team,
 	paths: StewardPaths,
 	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string }>,
 ): Member[] {
-	const planned = new Map<string, string>();
-	for (const input of inputs) {
-		const name = assertSafeName(input.name, "member name");
-		if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
-		if (planned.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
-		const code = assertCodename(input.codename, name);
-		const clash = findCodename(team, code) ?? [...planned.entries()].find(([, c]) => c === code)?.[0];
-		if (clash) throw new TeamError(`codename 「${code}」已被 ${clash} 占用，换一个`, paths.team);
-		planned.set(name, code);
-	}
+	validateHireMembers(team, paths, inputs);
 	return inputs.map((input) => hireMember(team, paths, input));
 }
 
@@ -377,31 +318,22 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	if (team.members[entry.name]) throw new TeamError(`member already active: ${entry.name}`, "");
 	const member: Member = { ...entry.member };
 	team.members[member.name] = member;
-	// 墓碑必须显式拔掉：`mergeTeam()` 会对**磁盘上所有墓碑**执行删除，
-	// 只从内存里 delete 的话，下一次落盘时磁盘那份墓碑会把人再删一次 ——
-	// 于是「召回成功」但重启/刷新后他又不见了（单测正是这么失败的）。
 	if (team.tombstones) delete team.tombstones[member.name];
-	team.revived = { ...(team.revived ?? {}), [member.name]: Date.now() };
-	// 归属只认「部门现在还活着」这一条。原部门已被解散时不重建它：
-	//   · 召回部长 → 空部门 + 一个部长，那正是「恢复」的原意；
-	//   · 召回普通成员 → 部门已经是别人的历史，把他挂回一个没部长的空壳里，
-	//     等于让一个人对着不存在的部门汇报（产品规则是「原部门未恢复就直属 boss」）。
+	if (team.archived) delete team.archived[member.name];
+	team.revived = { ...team.revived, [member.name]: Date.now() };
 	if (member.department) {
 		const dept = team.departments.find((d) => d.name === member.department);
 		if (dept) {
 			if (!dept.members.includes(member.name)) dept.members.push(member.name);
-			if (member.role === "manager" && !dept.manager) dept.manager = member.name;
-		} else if (member.role === "manager") {
-			const fresh = { name: member.department, manager: member.name, members: [member.name] } satisfies Department;
-			team.departments.push(fresh);
+			if (member.role === "manager") {
+				if (dept.manager && dept.manager !== member.name) member.role = "worker";
+				else dept.manager = member.name;
+			}
 		} else {
-			// 直属 boss：清掉部门名，别让他挂在不存在/无部长的部门上。
 			member.department = "";
+			if (member.role === "manager") member.role = "worker";
 		}
 	}
-	// 从暂离表摘掉必须显式留痕（`revived`）：合并写会把磁盘上那条暂离记录并回来，
-	// 于是「已召回」的人又出现在可召回名单里（还能被召回第二次）。
-	team.revived = { ...(team.revived ?? {}), [member.name]: Date.now() };
 	team.recalls = (team.recalls ?? []).filter((item) => item.name !== entry.name);
 	if (team.recalls.length === 0) team.recalls = undefined;
 	return member;

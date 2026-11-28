@@ -395,10 +395,7 @@ export class StewardRuntime {
 	}
 
 	private save(): void {
-		// 每次落盘前对齐索引：成员表是唯一真相，部门的 members 只是索引，
-		// 散落在招人/解雇/召回/调岗四处的改动忘同步也不会把索引写脏。
-		alignDepartments(this.team);
-		saveTeam(this.paths, this.team);
+		saveTeam(this.paths, this.team, { requireCurrent: true });
 	}
 
 	/**
@@ -1475,12 +1472,16 @@ export class StewardRuntime {
 	}
 
 	/** 累计成员用量：rack 每轮结束报一次会话总量，这里写入花名册并落盘。 */
-	private absorbUsage(member: string, event: UsageEvent): void {
-		const entry = this.team.members[member];
-		if (!entry) return;
-		entry.usage = { ...ZERO_USAGE, ...event.usage };
+	private absorbUsage(member: string, event: UsageEvent, generation?: number): void {
+		const team = loadTeam(this.paths);
+		const entry = team.members[member];
+		if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return;
+		const usage = { ...ZERO_USAGE, ...event.usage };
+		if (usage.total < (entry.usage?.total ?? 0)) return;
+		entry.usage = usage;
 		entry.cost = event.cost ?? 0;
-		saveTeam(this.paths, this.team);
+		saveTeam(this.paths, team, { requireCurrent: true });
+		this.team = team;
 	}
 
 	/** `/steward cost` 的行：每成员累计 token 与费用。 */

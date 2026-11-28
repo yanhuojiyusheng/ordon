@@ -1406,6 +1406,7 @@ await check("部门：只有 boss 能建部，且建部必须带在岗部长", (
 	assert(dept.manager === "m1", "部长应是 m1");
 	assert(team.members["m1"].role === "manager", "任命即升职，角色应是 manager");
 	assert(dept.members.includes("m1"), "部长自己也是部门成员");
+	assert(team.departments.filter((item) => item.name === "docs").length === 1, "建部只应写一条索引");
 	// 重名建部要拒，不能悄悄覆盖。
 	threw = "";
 	try {
@@ -1623,6 +1624,32 @@ await check("H3：解雇后同名重招是新人——代次+1、换新建 sessi
 	assert(second.generation === 2, `重招代次应为 2，实际 ${second.generation}`);
 	assert(second.sessionFile !== firstSession, "重招不能复用旧 session 文件（否则新人继承旧上下文）");
 	assert(second.sessionFile.endsWith("lin.2.jsonl"), `第 2 代 session 应为 lin.2.jsonl，实际 ${second.sessionFile}`);
+});
+
+await check("花名册：同名重聘与重复暂离保存后只有一个有效身份", async () => {
+	const { dir, paths, team } = freshProject("roster-transitions");
+	hireMembers(team, paths, [{ name: "lin", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		assert((await runtime.fire(["lin"])).ok, "先暂离原成员");
+		const rehire = await hireApproved(runtime, [{ name: "lin" }]);
+		let disk = loadTeam(paths);
+		assert(rehire.ok && disk.members.lin?.generation === 2, "重聘的第二代必须实际入册");
+		assert(!disk.recalls?.some((entry) => entry.name === "lin"), "重聘终止旧身份的召回记录");
+		const session = disk.members.lin.sessionFile;
+		assert((await runtime.fire(["lin"])).ok && (await runtime.recall("lin")).ok, "新人可暂离并召回");
+		const stale = loadTeam(paths);
+		assert(stale.members.lin?.sessionFile === session, "召回应保留第二代会话");
+		assert((await runtime.fire(["lin"])).ok, "同一个人可以再次暂离");
+		saveTeam(paths, stale);
+		disk = loadTeam(paths);
+		assert(!disk.members.lin && disk.recalls?.length === 1, "旧快照写入不能复活再次暂离的人");
+		assert(disk.recalls[0].member.generation === 2 && disk.retired.lin >= 2, "保持召回代次与单调的重聘计数");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 await check("H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）", async () => {
@@ -2905,6 +2932,26 @@ await check("M6：旧花名册覆盖写入时，成员不会丢（合并 + revis
 	assert(merged.members["w1"] !== undefined, "w1 应当还在");
 	assert((merged.revision ?? 0) > (diskRevision ?? 0), `revision 应当递增：${diskRevision} → ${merged.revision}`);
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("花名册：用量事件更新实际落盘的同代成员", () => {
+	const { dir, paths, team } = freshProject("roster-usage");
+	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
+	team.members.w1.usage = { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, total: 30 };
+	saveTeam(paths, team);
+	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		runtime.start();
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("w1", { kind: "usage", generation: 1, usage: { input: 20, output: 40, total: 60 }, cost: 0.2 });
+			handler("w1", { kind: "usage", generation: 1, usage: { input: 10, output: 20, total: 30 }, cost: 0.1 });
+		}
+		const member = loadTeam(paths).members.w1;
+		assert(member.usage?.total === 60 && member.cost === 0.2, "用量与费用应按最新事件落盘");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 // ---------------------------------------------------------------- M7：批量解雇零副作用
