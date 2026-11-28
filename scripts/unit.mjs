@@ -684,6 +684,7 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 		"find . -fls out",
 		"find . -fprintf out '%p'",
 		"sort -oREADME.md f",
+		"uniq input.txt output.txt",
 		"sort -o/tmp/x f",
 		"tree -o out .",
 		"file -C -m magic",

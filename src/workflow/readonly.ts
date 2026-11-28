@@ -20,7 +20,8 @@ import { execFileSync } from "node:child_process";
  * - 其余命令按 `READ_ONLY_COMMANDS` 白名单，黑名单（`WRITE_COMMANDS`）优先。
  */
 const READ_ONLY_COMMANDS = new Set([
-	"cat", "head", "tail", "less", "more", "wc", "sort", "uniq", "cut", "tr", "diff", "comm",
+	// uniq [INPUT [OUTPUT]] 可写入第二个位置参数，降级白名单不放行。
+	"cat", "head", "tail", "less", "more", "wc", "sort", "cut", "tr", "diff", "comm",
 	"ls", "pwd", "tree", "file", "stat", "du", "df", "realpath", "basename", "dirname",
 	"grep", "rg", "ag", "fd", "find", "which", "whereis", "type", "man",
 	"git",
