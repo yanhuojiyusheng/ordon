@@ -351,6 +351,7 @@ export class StatusTracker {
 				const tool = String(event.tool ?? "?");
 				status.currentTool = describeTool(tool, event.args);
 				status.currentToolName = toolNameOnly(tool);
+				appendFocusText(status, `$ ${status.currentTool}\n`);
 				// 工具执行时保留预览，下一段输出与上一段留一个空格。
 				if (status.preview) appendPreview(status, " ");
 				this.recordActivity(status, now);

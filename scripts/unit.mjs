@@ -1199,7 +1199,8 @@ await check("状态条：空闲与运行成员都有绿色人名、状态和淡�
 	const lines = panel.render(100, 80);
 	assert(lines.length === 8, "三个分组标题和四位成员各占一行");
 	assert(lines[0].includes("2 运行"), "状态条应给出运行数");
-	assert(lines[1].includes("core") && lines[2].includes("worker · running · bash") && lines[3].includes("reviewer"), "同部门成员相邻，每人显示职位和状态");
+	assert(lines[1].includes("core") && lines[2].includes("worker · running") && lines[3].includes("reviewer"), "同部门成员相邻，每人显示职位和状态");
+	assert(!lines.some((line) => /\b(?:bash|read)\b/.test(line)), "工具详情不在名单或文字预览中闪现");
 	assert(lines[4].includes("体验") && lines[5].includes("manager · idle"), "另一部门有自己的名单");
 	assert(lines[6].includes("boss 直属") && lines[7].includes("planner"), "直属成员单独列出");
 	assert([2, 3, 5, 7].every((line, i) => lines[line].includes(`${i + 1}. `)), "面板编号按分组后的显示顺序连续递增");
@@ -1317,13 +1318,18 @@ await check("虚影：工具开始后不清空（否则干活那几分钟面板�
 	const tracker = new StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
 	tracker.observe("w1", { kind: "text_delta", text: "先核对 README 的原文" });
 	assert(tracker.get("w1")?.preview?.text.includes("核对"), "吐字应留下虚影");
-	tracker.observe("w1", { kind: "tool_start", tool: "bash" });
+	tracker.observe("w1", { kind: "tool_start", tool: "bash", args: { command: "git status --short" } });
 	assert(tracker.get("w1")?.preview?.text.includes("核对"), "工具开始后虚影不该被清空");
-	assert(tracker.get("w1")?.currentTool === "bash", "工具名仍要显示");
+	assert(tracker.get("w1")?.currentTool === "bash git status --short", "工具执行期间仍记录当前动作");
+	tracker.observe("w1", { kind: "tool_end" });
 	tracker.observe("w1", { kind: "text_delta", text: "确认。再核对！" });
 	tracker.finish("w1");
-	assert(tracker.get("w1").preview.text === "先核对 README 的原文 确认。再核对！", "预览跨工具与句末标点延续");
-	assert(getStatus(stewardPaths(dir), "w1").preview === undefined, "连续输出原文不能落盘");
+	const status = tracker.get("w1");
+	assert(status.preview.text === "先核对 README 的原文 确认。再核对！", "预览跨工具与句末标点延续");
+	const lines = panelOf([runRow("w1", "阿岩", status)], "w1").render(100);
+	assert(lines.includes("  $ bash git status --short"), "工具结束后仍可在聚焦日志回看详情");
+	const stored = getStatus(stewardPaths(dir), "w1");
+	assert(stored.preview === undefined && stored.recent === undefined, "预览和工具日志不能落盘");
 });
 
 await check("滚动窗口：行数恒定（多一行都不给，否则 alt-screen 会整屏重排=闪）", () => {

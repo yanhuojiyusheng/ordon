@@ -1,6 +1,6 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { matchesKey, replaceControlCharacters, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { departmentLabel, departmentOf, numberedRoster } from "../team/department.js";
 import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
 import { rule } from "./frame.js";
@@ -294,11 +294,10 @@ export class StewardPanel implements Component {
 		if (focused) {
 			if (width < NARROW_COLUMNS) return out;
 			const { icon, color } = stateStyle(focused.state);
-			const tool = focused.currentTool ? ` · ${focused.currentTool}` : "";
 			out.push(
 				paint(
 					color,
-					clipDisplay(`${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}${tool}`, width),
+					clipDisplay(`${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}`, width),
 				),
 			);
 			const prefix = "  ";
@@ -308,7 +307,7 @@ export class StewardPanel implements Component {
 				focused.lastText,
 				FOCUS_WINDOW_ROWS,
 				room,
-				focused.currentTool ? `$ ${focused.currentTool}` : focused.state === "running" ? "… 正在思考（还没有输出）" : undefined,
+				focused.state === "running" ? "… 正在思考（还没有输出）" : undefined,
 			);
 			win.lines.forEach((line, index) => {
 				const isLive = win.live && index === win.lines.length - 1;
@@ -350,11 +349,7 @@ export class StewardPanel implements Component {
 			const role = memberWidth >= 25 ? ` · ${row.role}` : "";
 			const status = truncateToWidth(`${role} · ${row.state}`, Math.max(1, memberWidth - 1));
 			const name = truncateToWidth(` ${number}. ${icon} ${row.codename}(${row.name})`, Math.max(1, memberWidth - visibleWidth(status)));
-			const toolRoom = memberWidth - visibleWidth(name) - visibleWidth(status);
-			const tool = row.currentTool && toolRoom >= 8
-				? truncateToWidth(` · ${replaceControlCharacters(stripTerminalSequences(row.currentTool))}`, toolRoom)
-				: "";
-			const prefix = paint("success", name) + paint(color, status + tool);
+			const prefix = paint("success", name) + paint(color, status);
 			if (!row.preview) this.previews.delete(row.name);
 			if (!row.preview || !previewWidth) {
 				out.push(prefix);
