@@ -217,7 +217,7 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	const approval = read("src/team/approval.ts");
 	const types = read("src/team/types.ts");
 	const runtime = read("src/workflow/runtime.ts");
-	for (const word of ["小额度", "组建团队", "没有时限", "同意雇佣", "拒绝雇佣", "Esc 暂缓"]) {
+	for (const word of ["少于 10 人", "组建团队", "没有时限", "同意雇佣", "拒绝雇佣", "Esc 暂缓"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
 	assert(/首批[^\n]*审批/.test(readme), "README 要写明首批雇佣必须审批");
@@ -235,9 +235,9 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	assert(dialog.includes("ctx.ui.select(title, [approve, refuse], { signal })"), "雇佣弹窗应明确区分同意、拒绝与暂缓，且无时限");
 	const steward = read("src/extension/steward.ts");
 	assert(!/case "(?:approve|reject)":/.test(steward), "批准与拒绝应由雇佣弹窗收集");
-	// 阈值必须与 types.ts 的默认值一致（文档里的 30% / 8 不是拍脑袋的数字）
+	assert(hire.includes("HIRE_APPROVAL_MIN_SIZE = 10"), "已有团队招完少于 10 人应直接入册");
 	assert(types.includes("growthApprovalThreshold: 0.3"), "默认增幅阈值应为 0.3");
-	assert(types.includes("absoluteApprovalThreshold: 8"), "默认总数阈值应为 8");
+	assert(types.includes("absoluteApprovalThreshold: 9"), "默认总数阈值应为 9");
 });
 
 // 结案表本身也要被验证，否则它就是一篇没人对得上的作文。

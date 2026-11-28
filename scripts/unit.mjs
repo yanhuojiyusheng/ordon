@@ -207,15 +207,14 @@ await check("批量解雇：名单里有不存在的名字就整批不动", () =
 });
 
 // ---- 批次阈值 ----
-await check("批次审批：3→6 只算一次 +100%", () => {
+await check("批次审批：已有团队招完少于 10 人，首批以外直接入册", () => {
 	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 	for (const name of ["a", "b", "c"]) {
 		team.members[name] = { name, codename: name, role: "worker", department: "d", hiredAt: "", sessionFile: "" };
 	}
-	const verdict = evaluateHire(team, DEFAULT_CONFIG, 3);
-	assert(verdict.allowed, "不该硬拒");
-	assert(verdict.needsApproval, "3→6 应需审批");
-	assert(/batch 3/.test(verdict.reason) || /\+100%/.test(verdict.reason), `理由应体现批次量: ${verdict.reason}`);
+	const strict = { ...DEFAULT_CONFIG, growthApprovalThreshold: 0, absoluteApprovalThreshold: 1 };
+	assert(evaluateHire(team, strict, 6).smallQuota, "一次从 3 人招到 9 人也应免审批");
+	assert(evaluateHire(team, DEFAULT_CONFIG, 7).needsApproval, "达到 10 人时按扩编阈值审批");
 });
 
 await check("批次审批：空团队招 3 人也必须审批（初始团队要用户点头）", () => {
@@ -949,7 +948,10 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 		return choices[1];
 	};
 	await handlers.get("cmd:steward")("hire w2:小满 --部门 docs", ctx);
-	assert(opened === 2 && !loadTeam(paths).members.w2, "超过阈值的手动扩编应弹窗且允许拒绝");
+	assert(opened === 1 && loadTeam(paths).members.w2, "已有团队扩至 2 人应直接入册，不再弹窗");
+	const largerBatch = Array.from({ length: 8 }, (_, i) => `w${i + 3}`).join(" ");
+	await handlers.get("cmd:steward")(`hire ${largerBatch} --部门 docs`, ctx);
+	assert(opened === 2 && !loadTeam(paths).members.w3, "扩至 10 人的手动申请应弹窗且允许拒绝");
 	const rejected = JSON.parse(readFileSync(paths.approval, "utf8"));
 	assert(rejected.status === "rejected" && rejected.decidedBy === "user", "明确拒绝应保存用户决定");
 	// 5. finish 只在入册后才允许。
@@ -1452,9 +1454,9 @@ await check("授权：只接受现任主管的普通成员招聘，批准前复�
 	hireMembers(team, paths, [
 		{ name: "m1", codename: "阿满", role: "manager", department: "docs" },
 		{ name: "m2", codename: "小汪", role: "worker", department: "docs" },
+		...Array.from({ length: 7 }, (_, i) => ({ name: `staff-${i}`, role: "worker", department: "" })),
 	]);
 	saveTeam(paths, team);
-	writeFileSync(join(paths.root, "config.json"), JSON.stringify({ growthApprovalThreshold: 0.1 }));
 	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		runtime.pool.insert = async () => "";
@@ -3205,20 +3207,17 @@ await check("M1：申请期间队伍被改过，批准时按当时的花名册�
 	const dir = mkdtempSync(join(tmpdir(), "steward-m1b-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "x1", codename: "阿叉", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, Array.from({ length: 9 }, (_, i) => ({ name: `x${i + 1}`, role: "worker", department: "" })));
 	saveTeam(paths, team);
-	writeFileSync(
-		join(dir, ".pi/steward/config.json"),
-		JSON.stringify({ maxTeamSize: 2, absoluteApprovalThreshold: 1, growthApprovalThreshold: 1 }),
-	);
+	writeFileSync(paths.config, JSON.stringify({ maxTeamSize: 10 }));
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
-	const asked = await runtime.hire([{ name: "z1", codename: "阿贼", role: "worker", department: "docs" }]);
+	const asked = await runtime.hire([{ name: "z1", codename: "阿贼", role: "worker", department: "" }]);
 	assert(!asked.ok, "超出阈值，应当先立申请而不是直接入册");
 	assert(runtime.pendingApproval(), "应当留下待处理的申请");
 
 	// 等审批的这段时间里，另一边把额度用完了（模拟并发提交/人手改文件）。
 	const now = loadTeam(paths);
-	hireMembers(now, paths, [{ name: "y1", codename: "阿歪", role: "worker", department: "docs" }]);
+	hireMembers(now, paths, [{ name: "y1", codename: "阿歪", role: "worker", department: "" }]);
 	saveTeam(paths, now);
 
 	const result = await runtime.approveHire();
@@ -3456,10 +3455,7 @@ if (process.env.PI_UNIT_SELF_FAIL === "1") {
 	});
 }
 
-// ───────────────────── 审批：阈值判定与 README 同源 ─────────────────────
-// README 里那句「超时只在 ≤30% 且总数 ≤8 的小额度时自批」以前既不是精确阈值、
-// 也没人校验。这里把几种组合跑一遍：判定的三要素（allowed/needsApproval/smallQuota）
-// 必须与 README 描述一致，且「小额度」与「需要审批」不能同时为真。
+// ───────────────────── 审批：首批、扩编与硬上限 ─────────────────────
 await check("文档口径：审批阈值的三要素与 README 描述一致", async () => {
 	const { DEFAULT_CONFIG: config } = await load("team/types.js");
 	const mk = (n) => {
@@ -3470,29 +3466,23 @@ await check("文档口径：审批阈值的三要素与 README 描述一致", as
 		return team;
 	};
 	const rows = [
-		[0, 1],
-		[0, 3],
-		[3, 1],
-		[3, 2],
-		[3, 3],
-		[7, 1],
-		[8, 1],
-		[config.maxTeamSize - 1, 5],
+		[0, 1, true],
+		[0, 3, true],
+		[3, 1, false],
+		[3, 6, false],
+		[8, 1, false],
+		[9, 1, true],
+		[7, 4, true],
+		[config.maxTeamSize - 1, 5, false],
 	];
-	for (const [current, batch] of rows) {
+	for (const [current, batch, expectApproval] of rows) {
 		const v = evaluateHire(mk(current), config, batch);
 		if (current + batch > config.maxTeamSize) {
 			assert(!v.allowed, `${current}+${batch} 超硬上限应当硬拒`);
 			continue;
 		}
-		const overGrowth = current === 0 || batch / current > config.growthApprovalThreshold;
-		const overTotal = current + batch > config.absoluteApprovalThreshold;
-		const expectApproval = overGrowth || overTotal;
 		assert(v.allowed, `${current}+${batch} 应当允许（只是可能要审批）: ${v.reason}`);
-		assert(
-			v.needsApproval === expectApproval,
-			`${current}+${batch} 的 needsApproval 应符合 README 口径（增幅>${config.growthApprovalThreshold} 或总数>${config.absoluteApprovalThreshold}），实际 ${v.needsApproval} / ${v.reason}`,
-		);
+		assert(v.needsApproval === expectApproval, `${current}+${batch} 应符合 README 的审批口径，实际 ${v.reason}`);
 		assert(!(v.smallQuota && v.needsApproval), `${current}+${batch}：小额度与需要审批不能同时为真`);
 	}
 	const readme = readFileSync(join(root, "README.md"), "utf8");

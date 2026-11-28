@@ -184,9 +184,9 @@ export interface StewardConfig {
 	rackSize: number;
 	/** Hard cap on total team size. */
 	maxTeamSize: number;
-	/** Fractional growth that always needs approval, e.g. 0.3 for +30%. */
+	/** Fractional growth requiring approval when the resulting team has at least 10 members. */
 	growthApprovalThreshold: number;
-	/** Absolute size above which hiring needs approval. */
+	/** Size threshold for expansion to 10 or more members. */
 	absoluteApprovalThreshold: number;
 	/** 兼容旧配置。雇佣审批没有时限。 */
 	approvalTimeoutMs: number;
@@ -209,7 +209,7 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	rackSize: 6,
 	maxTeamSize: 30,
 	growthApprovalThreshold: 0.3,
-	absoluteApprovalThreshold: 8,
+	absoluteApprovalThreshold: 9,
 	approvalTimeoutMs: 300_000,
 	stallTimeoutMs: 120_000,
 	bossDelivery: "steer",

@@ -12,24 +12,19 @@ export interface HireVerdict {
 	reason: string;
 }
 
+const HIRE_APPROVAL_MIN_SIZE = 10;
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
 /**
  * 按人数硬上限和增长额度判断是否能招、是否需要用户审批。
  *
- * - 增幅 = 批次人数 / 当前人数。**空团队的第一批也一定审批**：团队组建是用户拍板的事，
- *   不是模型自己说了算（开张免审曾导致「一个框都没弹就直接上线三个成员」）。
- * - 小额度 = 增幅 ≤ growthApprovalThreshold **且** 招完总数 ≤ absoluteApprovalThreshold。
- * - 命中阈值（增幅超限 **或** 总数超限）→ 需要人工审批。
+ * - 空团队的第一批一定审批。
+ * - 已有团队招完仍少于 10 人时免审批。招完达到 10 人后，按增幅与总数阈值判断。
  * - 总数超过 maxTeamSize → 硬拒，审批也不放行。
  */
 export function evaluateHire(team: Team, config: StewardConfig, batch = 1): HireVerdict {
 	const current = Object.keys(team.members).length;
 	const next = current + batch;
-	// 空团队的第一批：没有相对增幅可言，但这是最需要用户点头的一次（见上）。
-	// 空团队没有相对增幅可言，但「从 0 到 N」是最该让人点头的一次，所以按 +∞ 处理。
-	const growth = current === 0 ? Number.POSITIVE_INFINITY : batch / current;
-
 	if (next > config.maxTeamSize) {
 		return {
 			allowed: false,
@@ -39,6 +34,11 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		};
 	}
 
+	if (current > 0 && next < HIRE_APPROVAL_MIN_SIZE) {
+		return { allowed: true, needsApproval: false, smallQuota: true, reason: `small team: ${current}→${next} (< ${HIRE_APPROVAL_MIN_SIZE})` };
+	}
+
+	const growth = current === 0 ? Number.POSITIVE_INFINITY : batch / current;
 	const overGrowth = current === 0 || growth > config.growthApprovalThreshold;
 	const overTotal = next > config.absoluteApprovalThreshold;
 	const smallQuota = !overGrowth && !overTotal;

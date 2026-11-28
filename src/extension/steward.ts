@@ -710,7 +710,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "hire",
 		label: "Hire",
-		description: "批量招募团队成员。首次组队或超过团队增长阈值时请求用户审批；超过硬上限会被拒绝。",
+		description: "批量招募团队成员。首批必须审批，已有团队扩至少于 10 人时直接入册，达到 10 人后按阈值审批；超过硬上限会被拒绝。",
 		parameters: Type.Object({
 			members: Type.Array(
 				Type.Object({

@@ -70,7 +70,7 @@
 
 首轮要求 boss 先调研再出编制计划（招谁、干什么、怎么验收）再动手。**草案确认之前，`write`/`edit` 一律被拦**（`runtime.blockedFromEditing()`，`tool_call` 钩子经 `draftToolGate()` 返回 `block`）；`bash` 走 `runtime.shellGate()`：沙箱可用时**每一条**命令都换成**只读沙箱**跑（`bwrap --ro-bind / /`，整个文件系统只读、`/tmp` 换 tmpfs），调研照常出结果但写不动文件。为什么不再靠黑名单：`find`/`fd`/`rg`/`sort`/`less`/`git grep` 每个都带能写文件或执行命令的开关（`fd -x`、`rg --pre`、`find -fls`、`sort -oFILE`、`less -o`、`git grep -O`），而且审计已实测打穿 —— 沙箱不可用时**退回严格白名单**（`isReadOnlyCommand()`，只放行明显只读命令，其余一律拦）。`powershell` 在 Windows 上没有 bwrap，只走白名单那一档。
 
-**必须组建团队**。花名册为空时，计划列出首批拟聘成员。计划确认后，首次雇佣另行审批，成员入册后再实施。已有团队跨任务复用，扩编按阈值审批。**boss 可以亲自执行**任何环节的工作，也可以在确认范围内自行处理发现的问题。已有团队且本次步骤都由 boss 承担时，计划可以写 `members: []`，负责人仍写 `boss`。
+**必须组建团队**。花名册为空时，计划列出首批拟聘成员。计划确认后，首次雇佣另行审批，成员入册后再实施。已有团队跨任务复用，招完少于 10 人直接入册。**boss 可以亲自执行**任何环节的工作，也可以在确认范围内自行处理发现的问题。已有团队且本次步骤都由 boss 承担时，计划可以写 `members: []`，负责人仍写 `boss`。
 
 实现见 `src/workflow/inject.ts` 的 `buildStewardContext()` / `escapePromptPayload()`，注入点在 `src/extension/steward.ts` 的 `context_with_system` 处理器。
 状态块形状：
@@ -105,7 +105,7 @@
   （`checkDepartments()` 把关）
 - `fire({ names: [...] })`
 - `/steward dept`、`/steward dept new <部门> <部长>`、`/steward dept lead <部门> <成员>`
-- 审批：**按批次总量算一次阈值**（如 3→6，+100%），整批人一起批，一次决定。
+- 审批按本批结束后的总人数判断。已有团队扩至少于 10 人时整批免审批，达到 10 人后按配置的增幅和总量阈值判断。
 - **初始团队（空团队第一批）一定审批**：团队组建是用户拍板的事。早期版本把空团队当"开张免审"，
   结果模型一个框都没弹就上线三个成员（用户实测反馈）。判定见 `src/team/hire.ts` 的 `current === 0` 分支。
 - **审批先落盘再弹窗**：`hire()` 把申请写到 `.pi/steward/approval.json` 后打开审批框。
