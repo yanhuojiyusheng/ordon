@@ -839,8 +839,9 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
 		appendEntry: () => {},
 		sendMessage: () => {},
-		sendUserMessage: () => {},
+		sendUserMessage: (text) => messages.push(text),
 	};
+	const messages = [];
 	let branch = [];
 	fakePi.appendEntry = (customType, data) => branch.push({ type: "custom", customType, data });
 	install(fakePi);
@@ -868,6 +869,12 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	};
 	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
 	await handlers.get("cmd:steward")("start 看看仓库", ctx);
+	assert(messages.at(-1) === "[from user]\n看看仓库", "首条任务需要标注来自用户");
+	const input = { source: "interactive", text: "补充一个约束" };
+	const transformed = await handlers.get("input")(input, ctx);
+	assert(transformed?.action === "transform" && transformed.text === "[from user]\n补充一个约束", "给 boss 的交互输入需要标注用户身份");
+	assert(await handlers.get("input")({ ...input, source: "extension" }, ctx) === undefined, "内部回执应保留原有发送者");
+	assert(await handlers.get("input")({ ...input, text: "/skill:pony" }, ctx) === undefined, "Pi 仍应展开原生技能命令");
 	assert(branch.at(-1)?.data.phase === "drafting", "接到新任务后就应保存草案阶段");
 	const beforePlanBranch = [...branch];
 	// 1. bash：pi 的真形状是 `input` → 放行 + 改写成沙箱命令。
@@ -2039,10 +2046,21 @@ await check("H5：没有可接活的成员时，用户的话退回 boss（不扔
 	// 没聚焦任何人：用户这句话要转给 boss，而不是静默排队。
 	assert(runtime.canTakeUserInput() === false, "没有聚焦对象时不该接活");
 	await runtime.forwardToBoss("帮我看一下 README");
-	assert(delivered.includes("帮我看一下 README"), `boss 没收到这条：${JSON.stringify(delivered)}`);
+	assert(delivered.includes("[from user]\n帮我看一下 README"), `boss 没收到带来源的这条消息：${JSON.stringify(delivered)}`);
 	// 聚焦一个活着的成员之后才允许接活。
 	runtime.focusOn("w1");
 	assert(runtime.canTakeUserInput() === true, "聚焦活成员后应当可以接活");
+	const prompts = [];
+	runtime.pool.runTask = async (_name, text) => {
+		prompts.push(text);
+		return { status: "done", text: "已完成" };
+	};
+	runtime.writeNotes("w1", "保留现有标题");
+	await runtime.sayFocused("帮我看一下 README");
+	await runtime.talk("w1", "核对文档链接");
+	await runtime.settlePending();
+	assert(prompts[0]?.startsWith("[from user]\n<steward-notes>"), "直聊的首行写用户，交接笔记仍随任务发送");
+	assert(prompts[1]?.startsWith("[from boss]\n<steward-notes>"), "boss 派活的首行写 boss");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -2113,7 +2131,7 @@ await check("M11：被拒的派活结论里不出现「已派给」", async () =
 	const reply = toManager.map((r) => r.text).join("\n");
 	assert(!reply.includes("已派给"), `被拒的派活回了「已派给」：${reply}`);
 	assert(reply.includes("拒绝"), `结论里应当说清拒绝理由：${reply}`);
-	assert([...status.values()].includes(reply.trim()), "被拒的结论要保存供 take 取");
+	assert([...status.values()].some((text) => reply === `[from steward]\n${text}`), "被拒的结论要保存供 take 取");
 	assert(toManager.every((r) => r.name === "m1"), "结论要回到发起人的会话");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
@@ -2170,8 +2188,8 @@ await check("回执路由：manager 派出的活完工后回执进主管会话�
 	});
 	const underway = Promise.withResolvers();
 	const completion = Promise.withResolvers();
-	runtime.pool.runTask = async () => {
-		underway.resolve();
+	runtime.pool.runTask = async (_name, text) => {
+		underway.resolve(text);
 		return completion.promise;
 	};
 	// 回执走 insert（followUp，会让空闲主管醒来汇总），不是只写不醒的 say。
@@ -2189,10 +2207,11 @@ await check("回执路由：manager 派出的活完工后回执进主管会话�
 	await runtime.handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "talk-7", target: "w1", task: "改 README" });
 	assert(sent.length === 1 && sent[0].assigner === "m1", `manager 派活应带上派活人 m1：${JSON.stringify(sent)}`);
 
-	await underway.promise;
+	const prompt = await underway.promise;
 	const { lastEventAt, taskId } = runtime.tracker.get("w1");
 	const checkAt = lastEventAt + runtime.config.stallTimeoutMs + 1;
 	try {
+		assert(prompt.startsWith("[from 阿管]\n改 README"), "主管派活用主管的代号作消息前缀");
 		runtime.tracker.tick(checkAt);
 		runtime.tracker.tick(checkAt + 5_000);
 		const alerts = toMember.filter((r) => r.name === "m1" && r.text.includes("可能卡住") && r.text.includes(taskId));
@@ -3830,8 +3849,8 @@ await check("请求归属：同请求号的不同发起人只能取到各自结�
 		handler("m1", { kind: "take", requestId: "same-id", generation: 1 });
 		handler("m2", { kind: "take", requestId: "same-id", generation: 1 });
 		await new Promise((resolve) => setImmediate(resolve));
-		assert(replies[0]?.name === "m1" && replies[0]?.text === "第一份结论", "m1 必须取到自己的结论");
-		assert(replies[1]?.name === "m2" && replies[1]?.text === "第二份结论", "m2 必须取到自己的结论");
+		assert(replies[0]?.name === "m1" && replies[0]?.text === "[from steward]\n第一份结论", "m1 必须取到自己的结论");
+		assert(replies[1]?.name === "m2" && replies[1]?.text === "[from steward]\n第二份结论", "m2 必须取到自己的结论");
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });

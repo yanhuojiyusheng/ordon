@@ -76,7 +76,7 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 
 `/steward switch <name>` 之后，输入框里的每一句都直接派给那个人（`talk` 的同一套链路：taskId、报告、回执都不变），boss 不再经手。边框由 accent 变绿、上沿标题变成 `steward › 阿岩(w1)`，一眼能看出这句话给谁。
 
-成员之间**只能靠 talk 互通**：worker 没有 talk 工具，只能 `report` 给上级；manager 才有 `talk` 派活给本部门。想绕开层级就直接 switch 过去说。
+`talk` 为派活和直聊加上发送者前缀。boss 派活用 `[from boss]`，主管用自己的代号，例如 `[from 阿管]`，用户的指令用 `[from user]`。成员用 `report` 向上汇报，主管可以用 `talk` 向本部门派活。
 
 ## 状态块只留一份
 

@@ -10,7 +10,7 @@ import { departmentLabel, groupByDepartment } from "../team/department.js";
 import type { BossDelivery } from "../team/types.js";
 import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
 import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
-import { StewardRuntime } from "../workflow/runtime.js";
+import { messageFrom, StewardRuntime } from "../workflow/runtime.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 
@@ -622,7 +622,7 @@ export default function (pi: ExtensionAPI) {
 		if (!result) return;
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		if (activeRuntime === runtime && ui?.inMode && activeRuntime.draftPhase === "confirmed") {
-			activeRuntime.announceToBoss(`[雇佣审批] ${result.message}`);
+			activeRuntime.announceToBoss(messageFrom("steward", `[雇佣审批] ${result.message}`));
 		}
 	};
 
@@ -1037,11 +1037,14 @@ export default function (pi: ExtensionAPI) {
 		// 走一遍输入钩子；以前这里只看焦点，于是「某某回来了」会被当成用户的下一句话
 		// 派给正被聚焦的成员 —— 任务会自己长出新任务，还花钱。
 		// 现在按来源放行：只有交互输入才算用户说话。
-		if (event.source !== "interactive") return;
+		if (event.source !== "interactive" || !ui?.inMode) return;
 		const focus = runtime?.focus;
-		// 光有焦点还不够：成员跑这一轮的过程中，模型可能已经用 talk 把焦点换掉或调了
-		// finish（收尾）。这时再往成员身上说话就是往没人管的队列里扔任务 —— 报告
-		// M5/M11 的那类「说完没人管」的现象。此时退回 boss，让人至少被听见。
+		if (!focus) {
+			// Pi 在输入钩子之后按首字符 / 展开技能和提示词模板。
+			if (event.text.startsWith("/")) return;
+			return { action: "transform", text: messageFrom("user", event.text) };
+		}
+		// 聚焦成员已不可用时，让这句话回到 boss。
 		if (runtime && !runtime.canTakeUserInput()) {
 			void (async () => {
 				try {
@@ -1053,7 +1056,6 @@ export default function (pi: ExtensionAPI) {
 			})();
 			return { action: "handled" as const };
 		}
-		if (!focus || !ui?.inMode) return;
 		void (async () => {
 			try {
 				const result = await runtime!.sayFocused(event.text);

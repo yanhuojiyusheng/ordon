@@ -136,7 +136,11 @@ export interface PendingTask {
 	assignerDepartment?: string;
 }
 
-type QueuedTask = PendingTask & { generation: number; cancellation: AbortController };
+type QueuedTask = PendingTask & { sender: string; generation: number; cancellation: AbortController };
+
+export function messageFrom(sender: string, text: string): string {
+	return `[from ${sender}]\n${text}`;
+}
 
 /**
  * 这条活的回执该给谁（逐级权责的第一步）。
@@ -1031,12 +1035,6 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 派活 / 传话。
-	 *
-	 * `needReply=false`：后台跑，立刻返回，完成后仍会写报告并通知 boss。
-	 * `needReply=true`：同样不阻塞调用方；回复稍后以 `[reply from <codename>]` 用户消息回到 boss。
-	 */
-	/**
 	 * 现在还能不能把「用户这句话」派给聚焦成员（报告 M11 的延伸）。
 	 *
 	 * 收尾中、或者聚焦的那个成员已经不是可派活的对象时返回 false：
@@ -1054,16 +1052,18 @@ export class StewardRuntime {
 	/** 用户的话退回到 boss（聚焦对象没了的时候）。 */
 	async forwardToBoss(text: string): Promise<void> {
 		this.focusOn(undefined);
-		this.options.deliverToBoss(text, this.config.bossDelivery);
+		this.announceToBoss(messageFrom("user", text));
 	}
 
-	/** 恢复审批后，把用户的决定送回正在处理计划的 boss 会话。 */
+	/** 把消息送进 boss 会话。 */
 	announceToBoss(text: string): void {
 		this.options.deliverToBoss(text, this.config.bossDelivery);
 	}
 
-	async talk(target: string, text: string, _needReply = false, assigner?: string): Promise<TalkResult> {
-		return this.insert(target, text, { assigner });
+	/** 派活时记录实际说话人。回执仍按派活来源路由。 */
+	async talk(target: string, text: string, _needReply = false, assigner?: string, source?: "user"): Promise<TalkResult> {
+		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
+		return this.insert(target, text, { assigner, sender });
 	}
 
 	/**
@@ -1083,7 +1083,7 @@ export class StewardRuntime {
 	}
 
 	/** 接收任务并立即返回编号，同一成员按顺序执行和复位目录。 */
-	async insert(target: string, text: string, opts: { taskId?: string; assigner?: string } = {}): Promise<TalkResult> {
+	async insert(target: string, text: string, opts: { taskId?: string; assigner?: string; sender?: string } = {}): Promise<TalkResult> {
 		this.reload();
 		assertSafeName(target, "member name");
 		if (!this.team.members[target]) {
@@ -1097,14 +1097,15 @@ export class StewardRuntime {
 			throw new Error(`任务 ${taskId} 已存在`);
 		}
 		this.planned = true;
-		void this.executeTask(taskId, target, text, reportPath, opts.assigner).catch(() => {});
+		void this.executeTask(taskId, target, text, reportPath, opts.assigner, opts.sender).catch(() => {});
 		return { taskId, target, reply: "", reportPath };
 	}
 
-	private newPendingTask(target: string, text: string, assigner?: string): QueuedTask {
+	private newPendingTask(target: string, text: string, assigner?: string, sender?: string): QueuedTask {
 		const member = assigner ? this.team.members[assigner] : undefined;
 		return {
 			target, text, assigner, assignerGeneration: member?.generation, assignerDepartment: member?.department,
+			sender: sender ?? (member?.codename || assigner || "boss"),
 			generation: this.team.members[target]?.generation ?? 1,
 			cancellation: new AbortController(),
 		};
@@ -1115,10 +1116,10 @@ export class StewardRuntime {
 	 *
 	 * 公开出来的唯一原因是可测：`talk()` 是 fire-and-forget，单测没法等它。
 	 */
-	async executeTask(taskId: string, target: string, text: string, reportPath: string, assigner?: string): Promise<void> {
+	async executeTask(taskId: string, target: string, text: string, reportPath: string, assigner?: string, sender?: string): Promise<void> {
 		this.assertOpen(target);
 		if (this.pending.has(taskId)) throw new Error(`任务 ${taskId} 已存在`);
-		const pending = this.newPendingTask(target, text, assigner);
+		const pending = this.newPendingTask(target, text, assigner, sender);
 		this.pending.set(taskId, pending);
 		const previous = this.taskQueues.get(target);
 		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
@@ -1279,7 +1280,7 @@ export class StewardRuntime {
 		// 黑板空的时候不拼，避免每份 prompt 都背一顶空标题。
 		// 报告 M11：交接笔记以前只落盘、从不进任务（工具说明写着「下次派活前它会看到」，
 		// 实际只有黑板被拼进去）。现在笔记跟黑板一起带进这一轮的 prompt。
-		const prompt = withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text));
+		const prompt = messageFrom(pending.sender, withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text)));
 		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		try {
@@ -1374,7 +1375,7 @@ export class StewardRuntime {
 		const taskLabel = status.taskId ? `（任务 ${status.taskId}）` : "";
 		const text = `成员 ${member.codename} 可能卡住了${taskLabel}：${status.note ?? "长时间没有进展"}。请检查任务是否仍在执行。`;
 		if (route === "boss") this.stallNotes.push(text);
-		this.deliverReceipt(route, `[from steward] ${text}`, {
+		this.deliverReceipt(route, messageFrom("steward", text), {
 			from: "steward",
 			taskId: status.taskId,
 			department: task?.assignerDepartment,
@@ -1559,7 +1560,7 @@ export class StewardRuntime {
 	private async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
 		const member = this.reload().members[actor.name];
 		if (!member || this.stopped || this.departing.has(actor.name) || member.generation !== actor.generation) return;
-		await this.pool.insert(member.name, text).catch(() => {});
+		await this.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
 	}
 
 	/** 累计成员用量：rack 每轮结束报一次会话总量，这里写入花名册并落盘。 */
@@ -1699,7 +1700,7 @@ export class StewardRuntime {
 	async sayFocused(text: string): Promise<TalkResult> {
 		const target = this.target;
 		if (!target) throw new Error("focus 是 boss，不该走 sayFocused");
-		return this.talk(target, text);
+		return this.talk(target, text, false, undefined, "user");
 	}
 
 	/** 当前对话对象（undefined = boss）。 */

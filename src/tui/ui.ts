@@ -2,7 +2,7 @@ import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Keybinding
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { matchesKey, replaceControlCharacters, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { departmentLabel, departmentOf, groupByDepartment } from "../team/department.js";
-import type { StewardRuntime } from "../workflow/runtime.js";
+import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
 import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
 import { clipDisplay } from "../workflow/status.js";
@@ -80,7 +80,7 @@ export class StewardUI {
 			this.apply();
 		}
 		this.refresh();
-		if (task) this.pi.sendUserMessage(task);
+		if (task) this.pi.sendUserMessage(messageFrom("user", task));
 	}
 
 	/** 退出模式，移除面板并还原编辑器。 */
