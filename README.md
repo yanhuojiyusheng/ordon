@@ -24,7 +24,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward cost                   # 每成员累计 token 与费用
 /steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
-/steward clear                  # 清空本目录的全部 steward 状态（团队/会话/报告/笔记/黑板/计划），需确认
+/steward clear                  # 确认后立即取消成员任务，等 rack 退出再清空团队、会话、报告等状态
 /steward switch 1               # 按名单上的编号切换，也认代号或内部 name
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板

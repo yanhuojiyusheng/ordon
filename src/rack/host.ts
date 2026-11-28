@@ -140,7 +140,7 @@ export class RackProcess {
 	}
 
 	get isUp(): boolean {
-		return this.child !== undefined && this.child.exitCode === null;
+		return !this.disposed && this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null;
 	}
 
 	/** 进程在线且会话已接回（可以立刻干活）。 */
@@ -171,6 +171,7 @@ export class RackProcess {
 	}
 
 	private ensure(): void {
+		if (this.disposed) throw new Error(`rack ${this.name} is closed`);
 		if (this.isUp) return;
 		// 源码运行时是 rack.ts；被 tsc 编过（单测/手工验证）时是 rack.js。
 		const dir = import.meta.dirname;
@@ -183,6 +184,9 @@ export class RackProcess {
 		this.dead = false;
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => this.ingest(chunk));
+		child.stdin?.on("error", (error) => {
+			if (this.child === child) this.failAll(`rack ${this.name}: ${error.message}`);
+		});
 		child.on("exit", (code, signal) => {
 			// 只有「当前这个」进程退出才清理；否则会误伤刚重拉起来的新进程。
 			if (this.child !== child) return;
@@ -459,11 +463,27 @@ export class RackProcess {
 		return this.child !== undefined;
 	}
 
-	shutdown(): void {
-		if (!this.child) return;
-		void this.send({ type: "shutdown" }, 2000)
-			.catch(() => {})
-			.finally(() => this.kill());
+	async shutdown(): Promise<void> {
+		this.disposed = true;
+		this.failAll(`rack ${this.name} is closed`);
+		const child = this.child;
+		if (child?.pid && child.exitCode === null && child.signalCode === null) {
+			await new Promise<void>((resolve, reject) => {
+				const onExit = () => {
+					clearTimeout(force);
+					clearTimeout(deadline);
+					resolve();
+				};
+				const force = setTimeout(() => child.kill("SIGKILL"), 2_000);
+				const deadline = setTimeout(() => {
+					child.off("exit", onExit);
+					reject(new Error(`rack ${this.name} 未确认退出`));
+				}, 4_000);
+				child.once("exit", onExit);
+				if (child.stdin && !child.stdin.writableEnded) child.stdin.end('{"type":"shutdown"}\n');
+			});
+		}
+		this.child = undefined;
 	}
 }
 
@@ -486,6 +506,7 @@ export class RackPool implements Host {
 	private bindingChanges = new Map<string, Promise<unknown>>();
 	private rolesToRefresh = new Set<string>();
 	private closed = false;
+	private shutdownPromise: Promise<void> | undefined;
 	/**
 	 * 成员事件订阅者（runtime 在 start() 里注册的那批）。
 	 *
@@ -704,6 +725,7 @@ export class RackPool implements Host {
 
 	/** 绑定成员的 session 文件（成员被 hire 时就知道自己的文件路径）。 */
 	bindSession(member: string, sessionFile: string): void {
+		if (this.closed) return;
 		this.memberSession.set(member, sessionFile);
 		this.rackFor(member);
 	}
@@ -883,14 +905,28 @@ export class RackPool implements Host {
 	}
 
 	shutdown(): void {
+		void this.shutdownAndWait().catch(() => {});
+	}
+
+	/** 先关闭新投递，等待当前子进程实际退出。失败时保留进程记录以便重试。 */
+	shutdownAndWait(): Promise<void> {
+		if (this.shutdownPromise) return this.shutdownPromise;
 		this.closed = true;
-		for (const rack of this.racks.values()) rack.shutdown();
-		this.racks.clear();
-		this.memberRack.clear();
-		this.memberSession.clear();
-		this.memberRole.clear();
-		this.memberDirs.clear();
-		this.rolesToRefresh.clear();
-		this.generations.clear();
+		for (const rack of this.racks.values()) this.failWaiters("rack pool is closed", rack.name);
+		this.shutdownPromise = Promise.allSettled([...this.racks.values()].map((rack) => rack.shutdown()))
+			.then((results) => {
+				for (const result of results) {
+					if (result.status === "rejected") throw result.reason;
+				}
+				this.racks.clear();
+				this.memberRack.clear();
+				this.memberSession.clear();
+				this.memberRole.clear();
+				this.memberDirs.clear();
+				this.rolesToRefresh.clear();
+				this.generations.clear();
+			})
+			.finally(() => { this.shutdownPromise = undefined; });
+		return this.shutdownPromise;
 	}
 }

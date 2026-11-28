@@ -2,7 +2,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { withStateLock } from "../project/lock.js";
 import { agentFile, stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
@@ -204,8 +203,7 @@ export interface StewardCommandDeps {
 		recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }>;
 		directMembers(): string[];
 		codenameOf(name: string): string;
-		drain?(): Promise<{ drained: number; abandoned: string[] }>;
-		cancelDrain?(): void;
+		stopAndWait(): Promise<void>;
 		// 并行写任务的隔离 checkout（list / show / merge / drop）。
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
 		inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
@@ -456,37 +454,21 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					if (retainWorktrees()) return;
 					const ok = await ctx.ui.confirm(
 						"清除全部 steward 设定？",
-						`将删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。\n代码与 git 历史不受影响，清完等于重新开张。`,
+						`将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`,
 					);
 					if (!ok) {
 						ctx.ui.notify("已取消，什么都没删", "info");
 						return;
 					}
-					// 顺序要紧：① 关闸并等在途任务收尾（否则它收尾时会把报告写回刚删的目录，
-					// 报告 M2）② 停子进程 ③ 还原界面 ④ 删目录。
 					if (retainWorktrees()) return;
-					const drained = await deps.runtime.drain?.();
-					if (retainWorktrees()) {
-						runtime.cancelDrain?.();
-						return;
-					}
-					if (drained && drained.abandoned.length > 0) {
-						ctx.ui.notify(`${drained.abandoned.length} 个任务等不到收尾，已放弃：${drained.abandoned.join(", ")}`, "warning");
-					}
 					try {
-						withStateLock(stewardPaths(ctx.cwd), () => {
-							if (retainWorktrees()) {
-								runtime.cancelDrain?.();
-								return;
-							}
-							deps.resetAll();
-							const { removed } = wipeStewardState(ctx.cwd);
-							deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
-							ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
-						});
+						await runtime.stopAndWait();
+						deps.resetAll();
+						const { removed } = wipeStewardState(ctx.cwd);
+						deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
+						ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
 					} catch (error) {
-						runtime.cancelDrain?.();
-						throw error;
+						ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
 					}
 					return;
 				}

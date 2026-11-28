@@ -13,7 +13,7 @@
 | H4 | 已修：终态三态 done/unknown/failed，失败带 error，不再折叠成 done | `pnpm unit` → `H4：报告三态…`、`H4：宿主把「超时 / 报错 / 没正文」翻成三种结局`；`pnpm probe:terminal`（真起 rack，8/8） | 超时判 unknown → 红 |
 | H5 | 已修：`pi.on("input")` 只认 `source === "interactive"` | `pnpm unit` → `H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入`、`H5：没有可接活的成员时，用户的话退回 boss` | 删来源判断 → 红 |
 | M1 | 已修：审批后落盘前重读花名册复核（额度/重名/申请方） | `pnpm unit` → `M1：两批并发招聘不会一起越过硬上限`、`M1：申请期间队伍被改过，批准时按当时的花名册复核` | 跳过复核 → 红 |
-| M2 | 已修：clear 先关闸 → 等在途收尾 → 再删目录 | `pnpm unit` → `M2：clear 之前先关闸 + 等在途收尾，删目录后不会再写回报告` | 去掉 closing 判断 → 红 |
+| M2 | 已修：clear 取消运行中和排队的任务，等 rack 退出后清理 | `pnpm unit` → `M2：clear 取消在跑和排队的任务，等 rack 退出再清理` | 等任务自然完成或提前删目录 → 红 |
 | M3 | 已修：重启后无法对账的 running 标 `interrupted` | `pnpm unit` → `M3：重启后遗留的 running 标成 interrupted，不再被判 stuck` | hydrate 改回 idle → 红 |
 | M4 | 已修：草案先校验后暂存；取消是终态且仍拦 hire/talk | `pnpm unit` → `M4：先校验再暂存`、`M4：取消后再 hire 被拒，切树恢复 cancelled 仍然被拦` | 取消回 idle / 先存再校验 → 红 |
 | M5 | 已修：回执改追加 `custom_message`，不触发模型；答复只按 user 轮切片 | `pnpm unit` → `M5：回执走追加（不触发模型）；答复切片只认 user 轮`；`pnpm probe:reply`（真起 rack，7/7：3 秒内 assistant 消息数不变） | say 改回 sendUserMessage → 探针红（1→2） |

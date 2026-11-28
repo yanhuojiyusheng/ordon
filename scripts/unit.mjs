@@ -1933,44 +1933,69 @@ await check("M3：重启后遗留的 running 标成 interrupted，不再被判 s
 	assert(stuck.length === 0, `interrupted 不该被报 stuck，实际 ${stuck.map((s) => s.name).join(",")}`);
 });
 
-await check("M2：clear 之前先关闸 + 等在途收尾，删目录后不会再写回报告", async () => {
-	const { StewardRuntime: Runtime } = runtimeModule;
-	const { paths, dir } = freshProject("drain");
-	const team0 = loadTeam(paths);
-	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
-	saveTeam(paths, team0);
-	const runtime = new Runtime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
-	// 让这一轮卡住不回，模拟「clear 时还在跑」。
-	let release;
-	const gate = new Promise((resolve) => {
-		release = resolve;
-	});
-	runtime.pool.runTask = async () => {
-		await gate;
+await check("M2：clear 取消在跑和排队的任务，等 rack 退出再清理", async () => {
+	const { paths, dir } = freshProject("clear-running");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker" }]);
+	saveTeam(paths, team);
+	const receipts = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
+	const lateReply = Promise.withResolvers();
+	const allowExit = Promise.withResolvers();
+	const launch = Promise.withResolvers();
+	const tasks = [];
+	let clear;
+	let launches = 0;
+	let stopping = false;
+	const closeRacks = runtime.pool.shutdownAndWait?.bind(runtime.pool);
+	runtime.pool.shutdownAndWait = async () => {
+		stopping = true;
+		await allowExit.promise;
+		await closeRacks?.();
+	};
+	runtime.pool.runTask = async (_name, _text, _timeout, signal) => {
+		launches += 1;
+		launch.resolve(signal);
+		await lateReply.promise;
 		return { status: "done", text: "迟到的答复" };
 	};
-	const reportPath = join(paths.reports, "t-drain.md");
-	const task = runtime.executeTask("t-drain", "w1", "慢活", reportPath);
-	// 这一条是「真的在跑」：executeTask 建在途登记后才会进 pool.runTask，
-	// 所以先让出一轮事件循环再 drain，否则 pending 里还没有它（竞态）。
-	await new Promise((resolve) => setImmediate(resolve));
-	// 关闸：新派活直接拒绝。
-	const drained = runtime.drain(50);
-	let refused = false;
 	try {
-		await runtime.talk("w1", "关闸后不许再派");
-	} catch (error) {
-		refused = /正在清理/.test(error.message);
+		runtime.start();
+		const rack = await runtime.pool.ensureMember("w1");
+		const { pid } = await rack.send({ type: "hello" });
+		tasks.push(runtime.executeTask("t-running", "w1", "慢活", join(paths.reports, "t-running.md")));
+		const signal = await launch.promise;
+		tasks.push(runtime.executeTask("t-queued", "w1", "排队的活", join(paths.reports, "t-queued.md")));
+		clear = runStewardCommand("clear", {
+			runtime,
+			ctx: { cwd: dir, ui: { notify() {}, confirm: async () => true } },
+			resetAll() {},
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(stopping && signal.aborted && runtime.isClosing, "clear 应立即取消任务并开始停 rack");
+		assert(existsSync(paths.root), "rack 尚未退出时必须保留状态目录");
+		let refused = false;
+		try {
+			await runtime.talk("w1", "关闸后不许再派");
+		} catch (error) {
+			refused = /正在清理/.test(error.message);
+		}
+		assert(refused, "清理期间不再接活");
+		allowExit.resolve();
+		await clear;
+		assert(!existsSync(paths.root), "rack 退出后应清除状态");
+		let exited = false;
+		try { process.kill(pid, 0); } catch (error) { exited = error.code === "ESRCH"; }
+		assert(exited, "clear 返回时真实 rack 必须已经退出");
+		lateReply.resolve();
+		await Promise.all(tasks);
+		assert(launches === 1 && receipts.length === 0 && !existsSync(paths.root), "排队任务和迟到的答复都不能重建目录或投递回执");
+	} finally {
+		allowExit.resolve();
+		lateReply.resolve();
+		await Promise.allSettled([...tasks, clear]);
+		runtime.stop();
 	}
-	assert(refused, "关闸后 talk() 应被拒绝");
-	const result = await drained;
-	assert(result.abandoned.includes("t-drain"), `在途任务应被标为 abandoned，实际 ${JSON.stringify(result)}`);
-	// 现在才放行：它跑去写报告，但 closing 已经置位 → 不许写盘（M2 的核心）。
-	release();
-	await task.catch(() => {});
-	assert(!existsSync(reportPath), "删目录（closing）之后不该再写回报告");
-	assert(!runtime.isClosing === false, "drain 之后应处于 closing");
-	runtime.stop();
 });
 
 /**

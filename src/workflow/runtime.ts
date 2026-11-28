@@ -302,40 +302,41 @@ export class StewardRuntime {
 		}
 	}
 
-	stop(): void {
+	private cancelTasks(targets?: ReadonlySet<string>): number {
+		let cancelled = 0;
+		for (const [taskId, task] of this.pending) {
+			if (targets && !targets.has(task.target)) continue;
+			this.pending.delete(taskId);
+			task.cancellation.abort();
+			cancelled += 1;
+		}
+		return cancelled;
+	}
+
+	private stopScheduling(): void {
 		this.stopped = true;
-		for (const task of this.pending.values()) task.cancellation.abort();
+		this.cancelTasks();
 		this.approvalDialog?.abort();
 		this.tracker.stop();
-		this.pool.shutdown();
+	}
+
+	private releaseCheckoutLocks(): void {
 		for (const release of this.boundWorktrees.values()) release();
 		this.boundWorktrees.clear();
 	}
 
-	/**
-	 * 停机屏障（报告 M2）：`/steward clear` 之前必须先关闸、等在途任务收尾。
-	 *
-	 * 以前 clear 直接 `resetAll()`（停 pool + 删目录），而在途任务还在跑：
-	 * 它收尾时会 `writeFileSync(reportPath, …)`，于是刚删掉的目录又被写回来，
-	 * 留下一份「孤儿报告」和一条指向不存在团队的 pending。
-	 *
-	 * 顺序：① 关闸（新派活直接拒绝）② 等在途的都落地 ③ 再交给调用方删目录。
-	 * 超时也放行，但把等不到的任务标出来 —— 删目录之后它们是 fail-fast 的，不会再写盘。
-	 */
-	async drain(timeoutMs = 30_000): Promise<{ drained: number; abandoned: string[] }> {
-		this.closing = true;
-		const inFlight = this.pending.size;
-		const ended = await this.settlePending(timeoutMs);
-		for (const taskId of ended.abandoned) {
-			this.pending.get(taskId)?.cancellation.abort();
-			this.pending.delete(taskId);
-		}
-		return { drained: inFlight - ended.abandoned.length, abandoned: ended.abandoned };
+	stop(): void {
+		this.stopScheduling();
+		this.pool.shutdown();
+		this.releaseCheckoutLocks();
 	}
 
-	/** 清理因待验收的 worktree 中止时恢复接活。 */
-	cancelDrain(): void {
-		this.closing = false;
+	/** clear 立即取消旧任务，并等 rack 退出后才允许删除它们写入的文件。 */
+	async stopAndWait(): Promise<void> {
+		this.closing = true;
+		this.stopScheduling();
+		await this.pool.shutdownAndWait();
+		this.releaseCheckoutLocks();
 	}
 
 	/** 是否已经进入停机流程（clear 已经点了确认）。 */
@@ -343,12 +344,7 @@ export class StewardRuntime {
 		return this.closing;
 	}
 
-	/**
-	 * 等当前所有在途任务收尾（不含「关闸」语义，`drain()` 才关闸）。
-	 *
-	 * 抽出来是为了可测：`/steward clear` 的门槛是「在途任务不会在删目录之后
-	 * 又把报告写回来」（报告 M2），这是可以单测证明的。
-	 */
+	/** 等当前在途任务收尾，供运行时探针和测试使用。 */
 	async settlePending(timeoutMs = 30_000): Promise<{ settled: number; abandoned: string[] }> {
 		const total = this.pending.size;
 		if (this.draining.size > 0) {
@@ -552,6 +548,7 @@ export class StewardRuntime {
 	}
 
 	private stageHire(inputs: HireInput[], applicant?: HireApplicant): HireResult | HireRequest {
+		if (this.stopped) return { ok: false, message: "steward 已关闭", members: [] };
 		this.reload();
 		if (inputs.length === 0) return { ok: false, message: "hire 需要至少一个人", members: [] };
 		const existing = this.pendingHireBlock();
@@ -815,18 +812,13 @@ export class StewardRuntime {
 			return member;
 		});
 		for (const name of names) this.departing.add(name);
-		let cancelled = 0;
 		try {
-			for (const [taskId, pending] of this.pending) {
-				if (!targets.has(pending.target)) continue;
-				pending.cancellation.abort();
-				this.pending.delete(taskId);
-				cancelled += 1;
-			}
+			const cancelled = this.cancelTasks(targets);
 			await Promise.all(names.map(async (name) => {
 				await this.pool.abort(name);
-				await this.releaseWorktree(name);
+				if (!this.stopped) await this.releaseWorktree(name);
 			}));
+			if (this.stopped) throw new Error("steward 已关闭");
 			const team = this.reload();
 			for (const snapshot of snapshots) {
 				const member = team.members[snapshot.name];
