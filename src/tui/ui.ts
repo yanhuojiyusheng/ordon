@@ -1,7 +1,7 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { matchesKey, sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { departmentLabel, departmentOf, numberedRoster } from "../team/department.js";
+import { departmentLabel, numberedRoster } from "../team/department.js";
 import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
 import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
@@ -328,41 +328,47 @@ export class StewardPanel implements Component {
 		}
 
 		const groups = numberedRoster(rows);
-		const shown = [...groups.values()].flat().slice(0, MAX_PANEL_ROWS);
-		const visibleNames = new Set(shown.map(({ member }) => member.name));
-		for (const name of this.previews.keys()) {
-			if (!visibleNames.has(name)) this.previews.delete(name);
-		}
-		if (!shown.length) out.push(paint("muted", clipDisplay(" 还没有成员 · 让 boss 先出编制计划再招人", width)));
+		const grouped = groups.size > 1;
+		const headingRows = grouped ? groups.size : 0;
+		const overflow = rows.length + headingRows > MAX_PANEL_ROWS;
+		let slots = MAX_PANEL_ROWS - Number(overflow);
+		const visibleNames = new Set<string>();
+		if (!rows.length) out.push(paint("muted", clipDisplay(" 还没有成员 · 让 boss 先出编制计划再招人", width)));
 
 		const previewWidth = Math.max(0, Math.min(Math.floor(width * 0.55), width - 38));
 		const memberWidth = previewWidth ? width - previewWidth - 2 : width;
 		let animating = false;
-		let department: string | undefined;
-		for (const { member: row, number } of shown) {
-			const group = departmentOf(row);
-			if (groups.size > 1 && group !== department) {
-				out.push(paint("muted", clipDisplay(` ${departmentLabel(row)}`, width)));
-				department = group;
+		for (const group of groups.values()) {
+			if (slots <= Number(grouped)) break;
+			if (grouped) {
+				out.push(paint("muted", clipDisplay(` ${departmentLabel(group[0]!.member)}`, width)));
+				slots--;
 			}
-			const { icon, color } = stateStyle(row.state);
-			const role = memberWidth >= 25 ? ` · ${row.role}` : "";
-			const status = truncateToWidth(`${role} · ${row.state}`, Math.max(1, memberWidth - 1));
-			const name = truncateToWidth(` ${number}. ${icon} ${row.codename}(${row.name})`, Math.max(1, memberWidth - visibleWidth(status)));
-			const prefix = paint("success", name) + paint(color, status);
-			if (!row.preview) this.previews.delete(row.name);
-			if (!row.preview || !previewWidth) {
-				out.push(prefix);
-				continue;
+			for (const { member: row, number } of group.slice(0, slots)) {
+				slots--;
+				visibleNames.add(row.name);
+				const { icon, color } = stateStyle(row.state);
+				const role = memberWidth >= 25 ? ` · ${row.role}` : "";
+				const status = truncateToWidth(`${role} · ${row.state}`, Math.max(1, memberWidth - 1));
+				const name = truncateToWidth(` ${number}. ${icon} ${row.codename}(${row.name})`, Math.max(1, memberWidth - visibleWidth(status)));
+				const prefix = paint("success", name) + paint(color, status);
+				if (!row.preview) this.previews.delete(row.name);
+				if (!row.preview || !previewWidth) {
+					out.push(prefix);
+					continue;
+				}
+				const { text: tail, pending } = this.advancePreview(row.name, row.preview, previewWidth, now);
+				animating ||= pending;
+				const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
+				const padding = " ".repeat(previewWidth - visibleWidth(tail));
+				out.push(prefix + " ".repeat(space) + paint("dim", padding + tail));
 			}
-			const { text: tail, pending } = this.advancePreview(row.name, row.preview, previewWidth, now);
-			animating ||= pending;
-			const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
-			const padding = " ".repeat(previewWidth - visibleWidth(tail));
-			out.push(prefix + " ".repeat(space) + paint("dim", padding + tail));
+		}
+		for (const name of this.previews.keys()) {
+			if (!visibleNames.has(name)) this.previews.delete(name);
 		}
 		if (animating) this.requestFrame?.();
-		const hidden = rows.length - shown.length;
+		const hidden = rows.length - visibleNames.size;
 		if (hidden > 0) out.push(paint("dim", clipDisplay(` … 另有 ${hidden} 位成员（/steward status 看全部）`, width)));
 		return out;
 	}
