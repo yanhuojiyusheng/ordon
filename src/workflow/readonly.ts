@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
  *
  * 判定故意保守：宁可误拦（让 model 换只读的方式），也不放行任何会改仓库的命令。
  * 具体做法：
- * - 先按 `&&`、`||`、`;`、`|`、换行 切成子命令，**每一段**都得是只读的；
+ * - 先按 `&&`、`||`、`&`、`;`、`|`、换行 切成子命令，**每一段**都得是只读的；
  * - 命令段里出现重定向（`>` `>>`）、反引号、`$(...)` 一律不放行（会写文件或执行未知东西）；
  * - `git` 只放行只读子命令，`git commit/push/checkout/add/...` 全拦；
  * - `pnpm`/`npm`/`yarn` 只放行 `test`/`unit`/`typecheck`/`lint`/`check` 之类与
@@ -64,7 +64,7 @@ const PACKAGE_SCRIPT_PREFIX = /^(check|test|unit|lint|typecheck|probe|e2e)([:.].
 /** 把一个命令串切成子命令（按 shell 的连接符）。 */
 function splitCommands(command: string): string[] {
 	return command
-		.split(/\|\||&&|;|\||\n/)
+		.split(/\|\||&&|[;&|\n]/)
 		.map((part) => part.trim())
 		.filter(Boolean);
 }

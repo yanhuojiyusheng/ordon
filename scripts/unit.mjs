@@ -641,6 +641,7 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 		"pnpm run check:docs",
 		"npm test",
 		"git log --oneline | head -5",
+		"git status --short && git log -1",
 	];
 	for (const command of allowed) assert(isReadOnlyCommand(command), `该放行：${command}`);
 	const blocked = [
@@ -653,6 +654,7 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 		"echo hi > src/a.ts",
 		"cat README.md >> notes.md",
 		"git log && rm -rf src",
+		"git status & true",
 		"sed -i 's/a/b/' README.md",
 		"find . -name '*.ts' -delete",
 		"node -e \"require('fs').writeFileSync('a','b')\"",
