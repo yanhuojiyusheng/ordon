@@ -1,4 +1,4 @@
-import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
@@ -82,47 +82,22 @@ function collapseWhitespace(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-/** 渲染时裁到可见宽度（M9 共用这一条：面板/编辑器提示行都走它）。 */
+/**
+ * 渲染时裁到可见宽度（M9 共用这一条：面板/编辑器提示行都走它）。
+ *
+ * 宽度按 pi-tui 的字符宽度表算（emoji、组合符、东亚宽字符都跟终端一致），
+ * 不再自己维护一张猜出来的表——猜错的直接后果就是中文行多占两列、
+ * 把右侧预览挤出屏幕。
+ */
 export function clipDisplay(text: string, width: number): string {
 	const limit = Math.max(1, Math.floor(width));
 	if (displayWidth(text) <= limit) return text;
-	let out = "";
-	let used = 0;
-	for (const ch of text) {
-		const w = charDisplayWidth(ch);
-		if (used + w > limit - 1) break;
-		out += ch;
-		used += w;
-	}
-	return `${out}…`;
-}
-
-/** 单个字符的显示宽度（中文/emoji 占 2 列）。 */
-export function charDisplayWidth(ch: string): number {
-	const code = ch.codePointAt(0) ?? 0;
-	if (code === 0x200b || (code >= 0x0300 && code <= 0x036f)) return 0;
-	if (
-		(code >= 0x1100 && code <= 0x115f) ||
-		(code >= 0x2e80 && code <= 0xa4cf) ||
-		(code >= 0xac00 && code <= 0xd7a3) ||
-		(code >= 0xf900 && code <= 0xfaff) ||
-		(code >= 0xfe10 && code <= 0xfe19) ||
-		(code >= 0xfe30 && code <= 0xfe6f) ||
-		(code >= 0xff00 && code <= 0xff60) ||
-		(code >= 0xffe0 && code <= 0xffe6) ||
-		(code >= 0x1f300 && code <= 0x1f64f) ||
-		(code >= 0x1f900 && code <= 0x1f9ff)
-	) {
-		return 2;
-	}
-	return 1;
+	return `${sliceByColumn(text, 0, Math.max(1, limit - 1), true)}…`;
 }
 
 /** 一段文本的显示宽度（不算换行）。 */
 export function displayWidth(text: string): number {
-	let total = 0;
-	for (const ch of text) total += charDisplayWidth(ch);
-	return total;
+	return visibleWidth(text);
 }
 
 /** 状态摘要只接受本地生成的短消息。 */

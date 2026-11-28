@@ -4267,6 +4267,14 @@ await check("停止：按成员或全员取消在跑和排队的任务，保留�
 // M14：条数必须和实际执行数一致。
 // 静态数自己源码里注册了几条，跟「跑了几条」对账 —— 少一条就说明有人忘了 await
 // （那样失败的用例会被当成 PASS 静默吞掉，正是报告里的毛病）。
+await check("L3：显示宽度与 pi-tui 一致（emoji、变体选择符和 ANSI 不各算一套）", async () => {
+	const { displayWidth, clipDisplay } = statusModule;
+	for (const text of ["中", "🎉", "👨‍👩‍👧", "1️⃣", "\x1b[31m红\x1b[0m", "e\u0301"]) {
+		assert(displayWidth(text) === visibleWidth(text), `宽度要和终端一致：${JSON.stringify(text)}`);
+	}
+	assert(clipDisplay("中文字很长的预览", 5).length === 3 && displayWidth(clipDisplay("中文字很长的预览", 5)) === 5, "裁切后总宽不超过限额");
+});
+
 const source = readFileSync(new URL(import.meta.url), "utf8");
 const registered = (source.match(/^\s*await check\(/gm) ?? []).length;
 const executed = passed + failed;
