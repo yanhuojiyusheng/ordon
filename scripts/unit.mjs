@@ -3116,6 +3116,8 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 	const wt = join(dir, "wt-e2e-one");
 	execFileSync("git", ["worktree", "add", "-q", "-b", "steward/e2e", wt, "main"], { cwd: dir });
 	const rack = new RackProcess("rack-e2e", dir);
+	const events = [];
+	rack.onEvent((_name, event) => events.push(event.kind));
 	try {
 		await rack.setDir("w1", wt);
 		await rack.spawnMember("w1");
@@ -3124,6 +3126,12 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 			`用 bash 跑一句：node -e "require('fs').writeFileSync('who.txt','${cmp}')"，然后回复一句话。`;
 		// 1. 在隔离目录里跑一轮：文件必须落在 worktree，而不是主目录。
 		await rack.send({ type: "prompt", name: "w1", text: writeFrame("wt") }, 120_000);
+		const firstRequest = events.indexOf("request_start");
+		const firstTool = events.indexOf("tool_start");
+		const firstDelta = events.indexOf("text_delta");
+		assert(firstRequest >= 0 && firstRequest < firstTool && (firstDelta < 0 || firstRequest < firstDelta),
+			"rack 必须在模型输出和工具调用之前发 request_start");
+		assert(events.indexOf("request_end") > firstRequest && events.indexOf("request_end") < firstTool, "助手消息结束后先关闭模型请求，再执行工具");
 		assert(existsSync(join(wt, "who.txt")), "成员应当落在 worktree 里");
 		assert(!existsSync(join(dir, "who.txt")), "不该写进主目录");
 		// 2. 复位：同一成员换回主目录，会话被重建（不是继续用旧目录）。
