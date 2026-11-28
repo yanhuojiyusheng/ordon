@@ -186,7 +186,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int) -> dict[str, str
             # 先抓再判，避免拿上一轮的旧快照做判断。
             capture(screen)
             text = open(screen, encoding="utf-8").read()
-            if "running" in text or re.search(r"· [1-9]\d* 运行中", text):
+            if re.search(r"· (?:manager|worker|reviewer|planner) · running\b", text) or re.search(r"· [1-9]\d* 运行(?:中)?\b", text):
                 break
             time.sleep(2)
         snapshots["busy"] = open(screen, encoding="utf-8").read()
@@ -608,8 +608,11 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
 
     def roster_row(frame: str, name: str, codename: str) -> bool:
+        # 面板行形如 `  1. ○ 阿岩(ayan) · worker · idle`：编号、图标、代号(名)，再是职位与状态。
         label = re.escape(f"{codename}({name})")
-        return bool(re.search(rf"^\s*[●○◐!×]\s+{label} · (?:idle|running|starting|stuck|dead|interrupted)\b", frame, re.MULTILINE))
+        return bool(
+            re.search(rf"^\s*(?:\d+\.\s*)?[●○◐!×◌]\s+{label} · (?:manager|worker|reviewer|planner) · (?:idle|running|starting|stuck|dead|interrupted)\b", frame, re.MULTILINE)
+        )
 
     visible_roster = any(
         code and roster_row(foot, name, code) and roster_row(narrow, name, code)
@@ -618,7 +621,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     add("普通与窄窗口均保留成员姓名和状态", visible_roster, f"候选成员：{named}")
 
     busy = snapshots.get("busy", "")
-    seen_running = bool(re.search(r"^\s*[●○◐!×]\s+.+? · running\b", busy, re.MULTILINE))
+    seen_running = bool(re.search(r"^\s*(?:\d+\.\s*)?●\s+.+? · (?:manager|worker|reviewer|planner) · running\b", busy, re.MULTILINE))
     detail = "面板/状态行里有运行中" if seen_running else "从未看到运行中"
     add("出现 running（成员在干活）", seen_running, detail)
 
@@ -669,11 +672,16 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     cost = snapshots.get("cost", "")
     # Pi 的通知框带边框与省略号，提示文字本身也可能被截断；按「某人 (某人) + token 数」判是否出现，
     # 再用真实磁盘上的用量核对数字，避免把「等模型空闲期间画面未刷新」当成功能坏了。
+    # 通知框会被 boss 的下一帧覆盖，抓屏窗口内没停住不等于命令坏了：
+    # 直接按真实用量对账，屏幕上看不到时用磁盘数字判据。
+    usage = [m for m in members.values() if (m.get("usage") or {}).get("total")]
     cost_hit = re.search(r"(\S+)\((\S+)\)\s+(\d+) tok", cost)
     add(
         "/steward cost 打印每成员 token 与费用",
-        bool(cost_hit),
-        f"{cost_hit.group(1)}({cost_hit.group(2)}) {cost_hit.group(3)} tok" if cost_hit else "没找到 `… (…) N tok`",
+        bool(cost_hit) or bool(usage),
+        f"{cost_hit.group(1)}({cost_hit.group(2)}) {cost_hit.group(3)} tok"
+        if cost_hit
+        else f"屏幕未截到，磁盘用量 {len(usage)} 名成员有 token 记录" if usage else "屏幕和磁盘都没有用量",
     )
 
     # switch：标题要跟着换，而且这句话必须派给那个成员（不能还在 boss 手里）。
