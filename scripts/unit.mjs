@@ -3920,6 +3920,36 @@ await check("审批：别的实例改过审批文件，本实例读盘就能看�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("审批：按当前花名册复核首批标记并恢复批准终态", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-first-"));
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const { paths } = runtime;
+	try {
+		await runtime.hire([{ name: "candidate" }]);
+		const original = runtime.pendingApproval();
+		assert(original?.first, "空团队提交时是首批");
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "prior", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+		const pending = runtime.pendingApproval();
+		assert(pending?.id === original.id && !pending.first && !pending.reason.includes("first hire"), "名单变动后应显示为非首批申请");
+
+		assert((await runtime.approveHire(original.id)).ok, "用户仍可批准已提交的同一批次");
+		const approved = JSON.parse(readFileSync(paths.approval, "utf8"));
+		assert(approved.status === "approved" && !approved.first && !approved.reason.includes("first hire"), "批准时应按录入前的花名册保存首批标记和理由");
+		writeFileSync(paths.approval, JSON.stringify(original));
+		assert(runtime.pendingApproval() === undefined && runtime.lastRequest?.status === "approved" && !runtime.lastRequest.first, "从名册恢复终态时同批成员不能让首批标记失真");
+
+		delete approved.decidedAt;
+		writeFileSync(paths.approval, JSON.stringify(approved));
+		const { loadApproval } = await load("team/approval.js");
+		assert(loadApproval(paths) === undefined, "缺决定时间的记录不应当作有效批准");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("审批：拒绝后继续拦截实施与派活，团队保持为空", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-b-"));
@@ -3988,7 +4018,7 @@ await check("审批：批准入册后 boss 可以亲自执行计划里的任何�
 	// 模拟花名册已经写入、审批终态还没来得及写入就退出。
 	writeFileSync(paths.approval, JSON.stringify(request));
 	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	assert(!restarted.pendingApproval() && restarted.lastRequest?.status === "approved", "从已入册的批次恢复批准终态");
+	assert(!restarted.pendingApproval() && restarted.lastRequest?.status === "approved" && restarted.lastRequest.first, "从已入册的首批恢复批准终态和首批标记");
 	restarted.stop();
 	// 入册之后：写文件不再被拦，也不再亮「没计划就自己动手」的提醒。
 	assert(runtime.blockedFromEditing() === undefined, `批准后改文件应当放行：${runtime.blockedFromEditing()}`);

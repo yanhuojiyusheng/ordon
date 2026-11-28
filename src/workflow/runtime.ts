@@ -664,7 +664,7 @@ export class StewardRuntime {
 				if (permission) return this.rejectRequest(request, permission);
 				const recheck = evaluateHire(this.team, this.config, request.members.length);
 				if (!recheck.allowed) return this.rejectRequest(request, recheck.reason);
-				return this.admit(request.members, recheck.reason, request);
+				return this.admit(request.members, recheck.reason, { ...request, reason: recheck.reason });
 			});
 		} catch (error) {
 			return { ok: false, message: (error as Error).message, members: [] };

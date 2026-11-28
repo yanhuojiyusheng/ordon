@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
+import { loadConfig } from "../project/config.js";
 import type { StewardPaths } from "../project/paths.js";
+import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
 import type { Role } from "./types.js";
@@ -72,6 +74,8 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 	if (typeof raw.kind !== "string" || !APPROVAL_KINDS.has(raw.kind)) return undefined;
 	const status = raw.status;
 	if (status !== "pending" && status !== "approved" && status !== "rejected") return undefined;
+	const decidedAt = typeof raw.decidedAt === "number" && Number.isFinite(raw.decidedAt) ? raw.decidedAt : undefined;
+	if (status === "approved" && decidedAt === undefined) return undefined;
 	if (!Array.isArray(raw.members)) return undefined;
 	const members = raw.members.map(parseMember).filter((m): m is HireRequestMember => Boolean(m));
 	if (members.length === 0) return undefined;
@@ -89,7 +93,7 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 		first: raw.first === true,
 		members,
 		...(applicant ? { applicant: applicant as unknown as HireApplicant } : {}),
-		...(typeof raw.decidedAt === "number" ? { decidedAt: raw.decidedAt } : {}),
+		...(decidedAt !== undefined ? { decidedAt } : {}),
 		...(raw.decidedBy === "user" || raw.decidedBy === "recheck" ? { decidedBy: raw.decidedBy } : {}),
 		...(typeof raw.note === "string" && raw.note ? { note: raw.note } : {}),
 	};
@@ -119,9 +123,9 @@ export function reconcileApproval(paths: StewardPaths): HireRequest | undefined 
 		return withStateLock(paths, () => {
 			const request = loadApproval(paths);
 			if (request?.status !== "pending") return request;
-			const { members } = loadTeam(paths);
+			const team = loadTeam(paths);
 			const admitted = request.members.every((entry) => {
-				const member = members[entry.name];
+				const member = team.members[entry.name];
 				if (!member) return false;
 				if (request.version === 1) return member.hireRequestId === request.id;
 				// 旧版本用原名单与该批入职时间对账。
@@ -129,8 +133,16 @@ export function reconcileApproval(paths: StewardPaths): HireRequest | undefined 
 					&& member.role === entry.role && member.department === entry.department
 					&& Date.parse(member.hiredAt) >= request.requestedAt;
 			});
-			if (!admitted) return request;
-			const approved: HireRequest = { ...request, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
+			if (admitted) {
+				// 恢复批准时按这批入册前的名单复核，排除本批成员。
+				for (const entry of request.members) delete team.members[entry.name];
+			}
+			const first = isEmptyTeam(Object.keys(team.members).length);
+			const refreshed = first === request.first ? request : {
+				...request, first, reason: evaluateHire(team, loadConfig(paths), request.members.length).reason,
+			};
+			if (!admitted) return refreshed;
+			const approved: HireRequest = { ...refreshed, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
 			saveApproval(paths, approved);
 			return approved;
 		});
