@@ -2990,6 +2990,48 @@ await check("worktree：并行写时成员真的被放进隔离目录，跑完�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("worktree：同一轮的写任务各自隔离，后来者等待已开始的主目录写者", async () => {
+	const dir = freshRepo("wt-dispatch-batch");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, ["w1", "w2"].map((name) => ({ name, role: "worker" })));
+	saveTeam(paths, team);
+	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const seen = new Map();
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	try {
+		runtime.pool.runTask = async (name, text) => {
+			seen.set(text, runtime.pool.memberDir(name));
+			if (text.endsWith("\nsolo")) {
+				entered.resolve();
+				await release.promise;
+			}
+			return { status: "done", text: "done" };
+		};
+		const first = await runtime.talk("w1", "first");
+		const second = await runtime.talk("w2", "second");
+		await runtime.settlePending(3000);
+		const a = runtime.worktreeOf(first.taskId)?.path;
+		const b = runtime.worktreeOf(second.taskId)?.path;
+		assert(a && b && a !== b && seen.get("[from boss]\nfirst") === a && seen.get("[from boss]\nsecond") === b, "一轮内派给两个写者时，第一单也必须从自己的 checkout 开始");
+		await runtime.talk("w1", "solo");
+		await entered.promise;
+		assert(seen.get("[from boss]\nsolo") === undefined, "没有并行写者时仍在主目录开工");
+		const later = await runtime.talk("w2", "later");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(!seen.has("[from boss]\nlater"), "主目录已有写者时，后来者应等待到它收工");
+		release.resolve();
+		await runtime.settlePending(3000);
+		assert(seen.has("[from boss]\nlater") && existsSync(later.reportPath), "主目录腾出后才开始并交付第二单");
+	} finally {
+		release.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：同成员连续接活串行换目录，运行中不能合并或丢弃", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = freshRepo("wt-queue");

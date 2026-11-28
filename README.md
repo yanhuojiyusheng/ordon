@@ -101,22 +101,20 @@ boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提
 两个写任务同时跑在同一个目录里，会互相踩对方的半成品 diff。所以**并行**写任务会各占一份临时 git worktree：
 
 ```
-/steward 把 README 和 docs 一起改   →  boss 派出两个 worker（A 先到，B 后来）
-  ↓ B 出发时 A 还在写 → B 自动进隔离目录（A 已经开工，仍留在主目录）
-worker A：主目录
-worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支切出）
-  ↓ B 完工，回执里带一行 [worktree] 改动在 xxx，等 boss 验收
+/steward 把 README 和 docs 一起改   →  boss 同一轮派出两个 worker
+worker A：.pi/steward/worktrees/<任务 A>/（从当前分支切出）
+worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
+  ↓ 两人各自完成后，回执带 [worktree] 路径，等 boss 验收
 /steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
 /steward worktree merge <taskId>    # 合回登记的基线分支，成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 ```
 
-- **先到的那单留在主目录**：隔离是「后来者让路」——第二个写任务出发时才建 checkout，
-  已经在跑的那个不会因为「有人后来」被搬走（搬走会让它正在改的文件凭空消失）。
+- **主目录已有写任务时排队**。单个写任务已经在主目录开工，后来派出的写任务等它收工，再按当时的并行情况选择工作目录。
 
 - **只在并行时才隔离**：只有一个写任务、或者非 git 仓库 / detached HEAD，一律在主目录跑 ——
   多一份 checkout 会让成员看不见 boss 刚提交的东西，没必要。
-- **不静默覆盖**：手工建 worktree 时主目录有未提交改动就直接拒绝（不会替你 stash 或覆盖）；并行派活时允许主目录已有改动（第一个写者改的），worktree 从 HEAD 切出，那些改动不会被带走。
+- **不静默覆盖**：手工建 worktree 时主目录有未提交改动就直接拒绝（不会替你 stash 或覆盖）；并行派活时允许主目录已有改动，每个 worktree 从 HEAD 切出，那些改动不会被带走。
 - **跨进程一致**：花名册、审批和交接的读写包在 `.pi/steward-locks/` 的状态锁里（`node:sqlite` 文件锁，进程退出由系统释放）。两个前台同时运行也不会互相覆盖审批终态或漏掉名字。清除状态时锁文件保留。
 - 同一成员的任务按顺序执行。等成员退出隔离目录后才能验收合并或丢弃。任务编号和基线随项目保存，重启后仍可查看。
 - checkout 目录另有一把锁：前台派活时持共享锁，rack 拿到目录后自己再持一份，验收或丢弃要独占。前台被杀但 rack 还在跑时，另一个前台清不掉这个目录。

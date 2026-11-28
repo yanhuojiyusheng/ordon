@@ -42,8 +42,8 @@
 
 同一目录里的多个写任务会互相踩对方的半成品 diff，所以**并行**写任务各占一份临时 git worktree（`src/workflow/worktree.ts`）：
 
-- 判定（`needsIsolation()`）：非 git 仓库或 detached HEAD → 不隔离；只有一个写任务 → 不隔离；两者都不满足才建。
-- 建（`createWorktree()`）：从当前分支切出 `steward/<taskId>` 到 `.pi/steward/worktrees/<taskId>`。手工调用（`/steward worktree`）时主目录有已跟踪文件的未提交改动就直接拒绝（不 stash、不覆盖）；并行派活时带 `allowDirty`，因为第一个写者可能已经把主目录改脏了——那时拒绝只会把后来者也塞回主目录抢同一批文件。worktree 从 HEAD 切出，主目录里未提交的改动不会被带走，合并冲突交给 git 判并留现场。
+- 判定（`needsIsolation()`）：同一事件循环内的派活先排队，再按不同的写者决定目录。Git 主目录已有写者开工时，后续写任务等待它结束。单个写者、非 Git 仓库和 detached HEAD 使用主目录。
+- 建（`createWorktree()`）：从当前分支切出 `steward/<taskId>` 到 `.pi/steward/worktrees/<taskId>`。直接建树时主目录有已跟踪文件的未提交改动就拒绝。并行派活使用 `allowDirty`，每份 checkout 从同一个已提交的 HEAD 建立，主目录已有改动留在原处。
 - 同一成员的任务串行执行。`RackProcess.setDir()` 等 rack 确认切换目录，重建时沿用成员会话。等待任务结算且成员离开隔离目录后，才能合并或丢弃。
 - `show` 预览已提交、暂存、未暂存和未跟踪改动，截断时提示查看原工作树。`mergeWorktree()` 要求主目录当前分支等于登记的基线，然后提交工作树改动并执行 `git merge --no-ff`。合并成功后由 `removeWorktree()` 清理。
 - 任务编号、路径、基线分支及提交保存在 `worktree-index/`，启动后按 Git 工作树恢复。旧记录缺少可信基线时仍可查看。`clear` 会保留尚待验收的工作树。

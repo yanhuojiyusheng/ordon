@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { loadConfig } from "../project/config.js";
 import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
@@ -189,12 +190,11 @@ export class StewardRuntime {
 	private stoppingMembers = new Set<string>();
 	private sendingHandovers = new Map<string, Promise<number>>();
 	private stopped = false;
-	/** 在途的写任务（并行写判定用：已有写任务在跑 → 再来的写任务要隔离）。
-	 *
-	 * 特意不是 private：单测要能真的造出「两个写任务在途」的局面，
-	 * 而不是在测试里再实现一遍判定（报告 H3 的教训：自证自话的断言删掉生产代码也不红）。
-	 */
+	/** 已经开工的写任务。排队的写任务从 pending 查。 */
 	readonly writers = new Map<string, string>();
+	private dispatchBatch: Promise<void> | undefined;
+	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
+	private mainWriter: Promise<void> | undefined;
 	/** 成员切入隔离目录前加锁，收到复位确认后才释放。 */
 	private boundWorktrees = new Map<string, () => void>();
 	/** 包含排队及正在收尾的任务，用于等待清理。 */
@@ -1133,7 +1133,6 @@ export class StewardRuntime {
 			.finally(() => {
 				if (this.pending.get(taskId) === pending) this.pending.delete(taskId);
 				if (this.taskQueues.get(target) === tracked) this.taskQueues.delete(target);
-				this.writers.delete(taskId);
 				this.draining.delete(tracked);
 			});
 		this.draining.add(tracked);
@@ -1148,21 +1147,21 @@ export class StewardRuntime {
 	 * 只有**并行**写才有踩踏风险，所以：非 git 仓库 / detached HEAD / 当前只这一个写任务
 	 * 都不开 —— 单人/自干一律回退主目录。
 	 */
-	private isolateFor(taskId: string, target: string):
+	private isolationVerdict(target: string): ReturnType<typeof needsIsolation> {
+		const hasWriter = [...this.writers.values()].some((name) => name !== target) ||
+			[...this.pending.values()].some((task) => task.target !== target && this.isWriteTask(task.target));
+		return needsIsolation({ root: this.cwd, hasWriter });
+	}
+
+	private isolateFor(taskId: string, target: string, verdict = this.isolationVerdict(target)):
 		| { isolation: false; reason: string }
 		| { isolation: true; record: WorktreeRecord; lockFile: string; reason: string } {
-		const verdict = needsIsolation({ root: this.cwd, hasWriter: this.writers.size > 0 });
-		const isolate = verdict.isolation && shouldIsolateTask({
-			role: this.team.members[target]?.role,
-			// 只有 worker 手里的写任务才开：reviewer 只读、manager 没有 write/edit。
-			onlyWriteTask: true,
-			hasWriter: this.writers.size > 0,
-		});
+		const isolate = shouldIsolateTask({ role: this.team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
 		if (!isolate || !verdict.repo) return { isolation: false, reason: verdict.reason };
 		const lockFile = worktreeLockFile(verdict.repo, taskId);
 		const release = acquireProjectLock(lockFile, "shared");
 		try {
-			// 主目录可能已经被另一个写者改动，隔离从已提交的 HEAD 建立。
+			// 主目录可能有未提交的改动，隔离从已提交的 HEAD 建立。
 			const record = createWorktree({ root: verdict.repo, taskId, allowDirty: true });
 			this.boundWorktrees.set(target, release);
 			return { isolation: true, record, lockFile, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
@@ -1273,30 +1272,44 @@ export class StewardRuntime {
 		const { target, text, assigner, cancellation } = pending;
 		const active = () => !this.stopped && !cancellation.signal.aborted && this.pending.get(taskId) === pending;
 		if (!active() || this.closing) return;
-		const member = this.reload().members[target];
-		if (!member || (member.generation ?? 1) !== pending.generation) return;
-		const startedAt = Date.now();
+		this.reload();
+		if (this.isWriteTask(target)) {
+			// 同一轮派出的写任务先进入队列，再一起决定工作目录。
+			await (this.dispatchBatch ??= nextTurn().then(() => { this.dispatchBatch = undefined; }));
+		}
+		let startedAt = Date.now();
 		const route = assigner ?? "boss";
-		const writing = this.isWriteTask(target);
-		const parallel = writing && this.writers.size > 0;
-		if (writing) this.writers.set(taskId, target);
-		this.tracker.begin(target, taskId);
-		this.options.onChange?.();
-		// 把共享黑板拼在派活文本前面：boss 写目标/约束/进度，成员只读。
-		// 黑板空的时候不拼，避免每份 prompt 都背一顶空标题。
-		// 报告 M11：交接笔记以前只落盘、从不进任务（工具说明写着「下次派活前它会看到」，
-		// 实际只有黑板被拼进去）。现在笔记跟黑板一起带进这一轮的 prompt。
-		const prompt = messageFrom(pending.sender, withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text)));
+		let releaseMainWriter: (() => void) | undefined;
 		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		try {
-			// 新会话可能在 `changeSession()` 排队等前一个成员让出执行权，已放弃的任务不该再
-		// 把目录切回主目录：rack 还没拿到这个 checkout 的锁，无主认领会删掉待验收现场。
-		if (!this.stopped && !cancellation.signal.aborted && this.pending.get(taskId) === pending) {
+			if (!active() || this.closing) return;
 			if (this.boundWorktrees.has(target)) await this.releaseWorktree(target);
-		} else return;
-			if (!active()) return;
-			if (parallel) isolation = this.isolateFor(taskId, target);
+			this.reload();
+			while (active() && this.isWriteTask(target) && this.mainWriter) {
+				await this.mainWriter;
+				this.reload();
+			}
+			const member = this.team.members[target];
+			if (!active() || this.closing || !member || (member.generation ?? 1) !== pending.generation) return;
+			startedAt = Date.now();
+			this.tracker.begin(target, taskId);
+			this.options.onChange?.();
+			if (this.isWriteTask(target)) {
+				const verdict = this.isolationVerdict(target);
+				this.writers.set(taskId, target);
+				if (verdict.isolation) {
+					isolation = this.isolateFor(taskId, target, verdict);
+				} else if (verdict.branch) {
+					this.mainWriter = new Promise<void>((resolve) => {
+						releaseMainWriter = () => {
+							this.mainWriter = undefined;
+							resolve();
+						};
+					});
+				}
+			}
+			const prompt = messageFrom(pending.sender, withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text)));
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			if (!active()) return;
 			try {
@@ -1316,6 +1329,8 @@ export class StewardRuntime {
 					outcome = { status: "failed", text: outcome.text, error: `成员目录未能复位：${(error as Error).message}` };
 				}
 			}
+			this.writers.delete(taskId);
+			releaseMainWriter?.();
 		}
 		if (!active()) return;
 		const record = isolation.isolation ? isolation.record : undefined;

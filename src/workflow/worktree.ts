@@ -14,8 +14,8 @@ import { writeJsonAtomic } from "../team/team.js";
  *
  * 三条硬约束（验收标准的一部分）：
  * 1. **不静默覆盖**：主目录有未提交改动时不动它，也不自动 stash —— 手工建（`allowDirty` 缺省）
- *    直接拒绝并说清原因；并行派活那条路径传 `allowDirty: true`（前一个写者可能已把主目录改脏，
- *    拒绝就等于把它塞回主目录抢同一批文件），worktree 从 HEAD 切出，脏改动既不带走也不碰；
+ *    直接拒绝并说清原因；并行派活传 `allowDirty: true`，每份 worktree 从 HEAD 切出，
+ *    主目录的未提交改动留在原处；
  * 2. **冲突保留现场**：合并失败不 abort，worktree 和小分支都留着，等 boss 处理；
  * 3. **单一写者**：非 git 仓库、或只有一个人干活时不做隔离，照旧用主目录（隔离本身有代价：
  *    多一份 checkout、成员看不到主目录的新提交，别为省事就全开）。
@@ -106,7 +106,7 @@ export const MAIN_DIR = "";
  */
 export function needsIsolation(input: {
 	root: string;
-	/** 是否已经有一个在途的写任务。 */
+	/** 是否有另一个成员的写任务待开工或正在执行。 */
 	hasWriter?: boolean;
 }): { isolation: boolean; reason: string; repo?: string; branch?: string } {
 	const repo = repoRoot(input.root);
@@ -183,7 +183,7 @@ export function loadWorktrees(dir: string): WorktreeRecord[] {
 export function createWorktree(input: {
 	root: string;
 	taskId: string;
-	/** 并行派活时放行「主目录已有改动」：第一个写者改脏了主目录，后来者仍然需要自己的 checkout。 */
+	/** 并行派活时允许主目录保留已有改动，隔离 checkout 从 HEAD 建立。 */
 	allowDirty?: boolean;
 }): WorktreeRecord {
 	const repo = repoRoot(input.root) ?? input.root;
