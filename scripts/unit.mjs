@@ -4283,6 +4283,15 @@ await check("L3：显示宽度与 pi-tui 一致（emoji、变体选择符和 ANS
 	assert(clipDisplay("中文字很长的预览", 5).length === 3 && displayWidth(clipDisplay("中文字很长的预览", 5)) === 5, "裁切后总宽不超过限额");
 });
 
+await check("L1：每个子命令都在 README 的用法表里，wipe/reset 写明是 clear 的兼容名", async () => {
+	const source = readFileSync(new URL("../src/extension/steward.ts", import.meta.url), "utf8");
+	const block = /const SUBCOMMANDS = new Set\(\[([\s\S]*?)\]\);/.exec(source)?.[1] ?? "";
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	const missing = [...block.matchAll(/"([a-z]+)"/g)].map((match) => match[1]).filter((sub) => !readme.includes(`/steward ${sub}`));
+	assert(!missing.length, `README 缺这些子命令：${missing.join(", ")}`);
+	assert(readme.includes("/steward wipe") && readme.includes("旧名字"), "wipe/reset 要标成 clear 的兼容名");
+});
+
 await check("L4：状态锁的回调必须是同步的（async 一 await 就提前解锁）", async () => {
 	const source = readFileSync(new URL("../src/project/lock.ts", import.meta.url), "utf8");
 	assert(source.includes("run: () => T & NotPromise<T>"), "签名应当用 NotPromise 挡住 async 回调");

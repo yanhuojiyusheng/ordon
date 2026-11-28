@@ -16,9 +16,11 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward 修复 README 里的错字   # 首词未命中子命令时，整串作为新任务
 /steward start                  # 只进模式，不给任务
 /steward init                   # 生成 .pi/steward/agents/boss.md（可改）
-/steward                        # 等同 attach：挂上面板，不动当前任务
+/steward attach                 # 挂上面板，不动当前任务（空的 /steward 也是这个）
                                  # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
+/steward dept                   # 列部门；dept new <部门> <部长> 建部，dept lead <部门> <部长> 补任
+/steward recall                 # 列可暂离的成员；recall <成员> 或 recall --dept <部门> 召回
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
 /steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
 /steward stop w1                # 按成员名或代号停止在跑和排队的任务
@@ -27,6 +29,8 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear                  # 确认后立即取消成员任务，等 rack 退出再清空团队、会话、报告等状态
+/steward wipe                   # 同 clear（旧名字，保留兼容）
+/steward reset                  # 同 clear（旧名字，保留兼容）
 /steward switch 1               # 按名单上的编号切换，也认代号或内部 name
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
