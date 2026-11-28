@@ -1909,10 +1909,7 @@ export class StewardRuntime {
 	 * 方便用户说「刚才那版我想改成 X」。
 	 */
 	cancelDraft(): void {
-		this.confirmedAt = undefined;
-		this.cancelledAt = new Date().toISOString();
-		this.phase = "cancelled";
-		this.options.onChange?.();
+		this.restoreDraft(this.draft, "cancelled", this.task);
 	}
 
 	/** 取消时间（面板/日志用）。 */
@@ -1966,7 +1963,8 @@ export class StewardRuntime {
 			statuses: this.tracker.all(),
 			board: this.readBoard(),
 			planned: this.planned,
-			plan: planContext(this.draft),
+			cancelled: this.phase === "cancelled",
+			plan: this.phase === "cancelled" ? undefined : planContext(this.draft),
 			selfEdit: this.recentSelfEdit(),
 			finished: this.finished,
 			stalls: this.stallNotes,

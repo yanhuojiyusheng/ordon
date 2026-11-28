@@ -36,6 +36,8 @@ export interface InjectInput {
 	selfEdit?: { tool: string; path?: string };
 	/** 是否已经出过编制计划（首轮为 false）。 */
 	planned?: boolean;
+	/** 用户取消了当前任务的编制。 */
+	cancelled?: boolean;
 	/**
 	 * 已确认的计划片段（只有 boss 看得到）。
 	 *
@@ -142,12 +144,14 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	}
 
 	const next: string[] = [];
-	if (!input.planned) {
+	if (input.cancelled) {
+		next.push("当前计划已取消。继续保持只读；要重启任务，先用 propose_plan 交新草案并等用户确认。");
+	} else if (!input.planned) {
 		next.push(
 			"草案期：hire / talk 被拦着，write / edit 也被拦。bash 还能用：命令一律套进只读沙箱跑（git log / rg / ls / pnpm typecheck 照常出结果，但写不动文件）。先把情况和资料摸清（先调研），然后出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan 交上去等用户确认。",
 		);
 	}
-	if (members.length === 0) {
+	if (!input.cancelled && members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
 				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准之前：只做只读调研，可以修订并重交计划；不要实施计划、不要派活、不要调 finish。用户在审批框同意、成员入册后，你就可以亲自执行计划里的任何环节。`,
@@ -161,7 +165,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		} else if (!input.planned && input.task) {
 			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
 		}
-	} else if (input.planned && running === 0) {
+	} else if (!input.cancelled && input.planned && running === 0) {
 		next.push("按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
@@ -200,7 +204,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	// scope 里带上「会影响块内容的每一个因素」：变了就重锚。
 	const scope = [
-		input.planned ? "plan" : "noplan",
+		input.cancelled ? "cancelled" : input.planned ? "plan" : "noplan",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		members.map((m) => `${m.name}:${m.role}`).join(","),
 		statuses.map((s) => `${s.name}:${s.state}:${s.currentToolName ?? ""}:${s.taskId ?? ""}`).join(","),

@@ -570,7 +570,12 @@ await check("草案期：hire / talk 被硬拦，确认后才放行", async () =
 	assert(runtime.blockedByDraft() === undefined, "首批入册后应放行 talk");
 	const md = readFileSync(join(dir, ".pi/steward/plan.md"), "utf8");
 	assert(md.includes("修 README 的错字"), "plan.md 没写任务");
-	// 取消：报告 M4 —— 取消是终态，不是「回到 idle 解禁」。
+	// 即使已有批准记录，取消后的运行状态也不能再指示开工。
+	runtime.cancelDraft();
+	const cancelled = runtime.stewardState()?.state ?? "";
+	assert(cancelled.includes("planned=no") && cancelled.includes("已取消"), "已确认计划取消后应显示取消状态");
+	assert(!cancelled.includes("按已确认的计划亲自执行"), "取消的计划不能继续指导执行");
+	// 新一轮取消仍保留草案，方便用户参考。
 	runtime.setTask("再来一次");
 	runtime.stageDraft({ steps: [{ title: "重新想" }] });
 	runtime.cancelDraft();
