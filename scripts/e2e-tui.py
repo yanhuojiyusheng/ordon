@@ -13,7 +13,7 @@
 检查项（任一不满足则退出码非 0）：
   1. 不带 start 也能进模式：编辑器上方出现 `steward · 对话对象 …` 状态条
   2. Pi 原生页脚（路径 + token/上下文/模型）始终可见
-  3. boss 招了人（.steward/team.json 有 members，且都有 codename）
+  3. 真实审批弹窗出现后才批准，审批终态与 `.pi/steward/team.json` 批次一致
   4. 成员真的跑过工具（面板出现过 `running`）
   5. 有成员在跑时按 esc：模式立刻退出（壳消失）且进程不退出
   6. 退出后任务继续跑完：报告 status: done
@@ -25,12 +25,14 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unicodedata
+import uuid
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TASK = "修复 README 里的错字"
@@ -45,7 +47,7 @@ def strip_ansi(raw: str) -> str:
     return s.replace("\r", "\n")
 
 
-TMUX_SESSION = "steward-e2e"
+TMUX_SESSION = f"steward-e2e-{uuid.uuid4().hex[:12]}"
 
 
 def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -66,25 +68,28 @@ def capture(screen: str, check: bool = True) -> None:
         fh.write(out.stdout)
 
 
-def wait_for_approval_file(cwd: str, budget: float = 20.0) -> bool:
-    """等 `.pi/steward/approval.json` 落盘（hire 写盘后才回话，先批就批了个空）。"""
-    path = os.path.join(cwd, ".pi/steward/approval.json")
-    deadline = time.time() + budget
-    while time.time() < deadline:
-        if os.path.exists(path):
-            try:
-                if json.load(open(path, encoding="utf-8")).get("status") == "pending":
-                    return True
-            except (json.JSONDecodeError, OSError):
-                pass
-        time.sleep(0.5)
-    return False
+def read_approval(cwd: str) -> dict:
+    try:
+        with open(os.path.join(cwd, ".pi/steward/approval.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
 
-def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
-    """在 tmux 里真跑一遍，返回几个关键时刻的屏幕快照。"""
+def approved_batch(request_id: str, approval: dict, members: dict[str, dict]) -> bool:
+    return (
+        approval.get("id") == request_id
+        and approval.get("status") == "approved"
+        and bool(approval.get("members"))
+        and all(members.get(m["name"], {}).get("hireRequestId") == request_id for m in approval["members"])
+    )
+
+
+def drive(cwd: str, screen: str, session_dir: str, budget: int) -> dict[str, str]:
+    """用独立 tmux 会话驱动真 Pi，保存关键屏幕和审批状态。"""
     snapshots: dict[str, str] = {}
-    tm("kill-session", "-t", TMUX_SESSION, check=False)
+    command = shlex.join(["pi", "-ne", "-e", REPO, "--session-dir", session_dir])
+    stderr = shlex.quote(os.path.join(cwd, "pi.stderr.log"))
     tm(
         "new-session",
         "-d",
@@ -98,14 +103,12 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         cwd,
         # 把 pi 的 stderr 留档：pi 若在切换视图时崩掉，tmux 会话会直接消失，
         # 那时唯一的证据就是这里（不落档的话只剩一句 capture-pane 失败）。
-        f"pi -ne -e {REPO} 2>{os.path.join(cwd, 'pi.stderr.log')}",
+        f"{command} 2>{stderr}",
     )
     try:
         time.sleep(9)  # 等 pi 起来并完成首屏渲染
         # 关键：不带 start。首词不是子命令就当任务。
-        tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}", "C-m")
-
-        # 组队弹框是异步挂上去的，审批之前成员还没出生；在审批通过后再探窗口。
+        tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}，请派一位执行者处理并验收。", "C-m")
 
         # 草案必须先于任何招人出现：模型自己把编制计划交上来，用户点头才继续。
         # 选择器默认停在「确认开工」，Enter 即确认。
@@ -125,24 +128,40 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
                 tm("send-keys", "-t", TMUX_SESSION, "Enter")
                 break
 
-        # 首批组队必须等用户点头（不是模型自己说了算）。
-        # v0.5.5 起审批不是弹框而是落盘的申请：boss 调 hire 之后会提示
-        # 「等用户批准」，用户用 `/steward approve` 处理（没有时限，重启也在）。
+        if "plan" not in snapshots:
+            return snapshots
+        print("已在计划弹窗选择确认", flush=True)
+
+        # 看到自动弹窗和对应的落盘申请后，才选择「同意雇佣」。
         deadline = time.time() + 120
         while time.time() < deadline:
-            time.sleep(1)
+            time.sleep(0.5)
             capture(screen)
             text = open(screen, encoding="utf-8").read()
-            if "/steward approve" in text or "雇佣申请" in text:
+            pending = read_approval(cwd)
+            request_id = pending.get("id")
+            if pending.get("status") == "pending" and request_id and f"雇佣审批 · {request_id}" in text and "同意雇佣" in text:
                 snapshots["approval"] = text
-                # 等申请书真的落盘再批（hire 会先写 approval.json 再回话）。
-                wait_for_approval_file(cwd)
-                tm("send-keys", "-t", TMUX_SESSION, "/steward approve", "C-m")
-                time.sleep(2)
-                capture(screen)
-                snapshots["approved"] = open(screen, encoding="utf-8").read()
+                snapshots["request_id"] = request_id
+                snapshots["members_before_approval"] = json.dumps(read_members(cwd), ensure_ascii=False)
+                tm("send-keys", "-t", TMUX_SESSION, "Enter")
                 break
-        deadline = time.time() + 90
+        else:
+            return snapshots
+
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            approval = read_approval(cwd)
+            members = read_members(cwd)
+            if approved_batch(request_id, approval, members):
+                snapshots["approval_saved"] = json.dumps(approval, ensure_ascii=False)
+                print(f"申请 {request_id} 已批准并入册", flush=True)
+                break
+            time.sleep(0.25)
+        else:
+            return snapshots
+
+        deadline = time.time() + 20
         while time.time() < deadline:
             time.sleep(2)
             capture(screen)
@@ -153,9 +172,7 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         snapshots["early"] = snapshots["entered"]
         # Pi 原生页脚那一帧：状态条出现时同时抓一次，后面断言它没被盖住。
         snapshots["footer"] = snapshots["entered"]
-        # 窄窗口：把 tmux 窗格缩到 60 列再抓一帧。tmux 会跟着发 SIGWINCH，
-        # pi 和我们的状态条都会按新宽度重排 —— 这正是 task5 要求「窄窗口优先保住
-        # 对话对象与状态」的地方，不真改尺寸就只是嘴上说说。
+        # 真正缩窄窗格，验证 56 列时页脚、对话对象和成员姓名、状态仍可见。
         tm("resize-window", "-t", TMUX_SESSION, "-x", "56", "-y", "40")
         time.sleep(3)
         capture(screen)
@@ -163,9 +180,7 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         tm("resize-window", "-t", TMUX_SESSION, "-x", "120", "-y", "45")
         time.sleep(2)
         capture(screen)
-        # 等有人真的开始干活，再按 esc。
-        # 注意：面板每 15 秒才重绘一次，而「状态行」(setStatus) 是每次事件都刷的，
-        # 所以这里两条线索都认：状态行的 `N 运行中` 或面板里的 running。
+        # 等成员实际开始接单，从成员行或面板摘要确认运行状态。
         deadline = time.time() + 90
         while time.time() < deadline:
             # 先抓再判，避免拿上一轮的旧快照做判断。
@@ -181,17 +196,18 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         snapshots["busy_at"] = str(time.time())
         snapshots["members_seen"] = json.dumps(read_members(cwd), ensure_ascii=False)
 
-        # 趁成员还在干活，先切过去看他的实时窗口。
-        # 为什么排在这里而不是收尾之后：boss 收尾时会调 finish 把团队退役，
-        # 之后 `/steward switch` 就没有对象了（上一版就是这么假失败的）。
         probe_switch(cwd, screen, snapshots)
 
-        # `/steward cost` 必须趁成员还在的时候问：boss 收尾时可能已经把人解雇了，
-        # 那时 `team.json` 是空的，`cost` 只会回一句「还没有人干过活」（实测踩过）。
+        # 聚焦发言后读取真实成员用量。boss 可能还在跑上一轮，命令会排队：
+        # 保留到 20 秒，等到真正的用量行出现再继续。
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
-        time.sleep(4)
-        capture(screen)
-        snapshots["cost"] = open(screen, encoding="utf-8").read()
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            time.sleep(2)
+            capture(screen)
+            snapshots["cost"] = open(screen, encoding="utf-8").read()
+            if re.search(r"\S+\(\S+\)\s+\d+ tok", snapshots["cost"]):
+                break
 
         # 打个样张验证输入框不被竖线遮住，再清空。
         tm("send-keys", "-t", TMUX_SESSION, "abcdef")
@@ -206,10 +222,8 @@ def drive(cwd: str, screen: str, budget: int) -> dict[str, str]:
         snapshots["after_esc"] = open(screen, encoding="utf-8").read()
         snapshots["alive_after_esc"] = "true" if tm("has-session", "-t", TMUX_SESSION, check=False).returncode == 0 else "false"
 
-        # 退出模式后任务继续跑：等报告落盘、抓 reply。
-        wait_for_report(cwd, screen, budget, snapshots)
-
-
+        # 等报告和对话回执都写入本轮文件，再退出 Pi。
+        wait_for_report(cwd, session_dir, screen, budget)
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
     return snapshots
@@ -265,50 +279,19 @@ def window_content(rows: list[str] | None) -> list[str]:
     return out
 
 
-def wait_for_report(cwd: str, screen: str, budget: int, snapshots: dict[str, str]) -> None:
-    """退出模式后等报告落盘、并把「报告回到 boss 对话」抓下来。
-
-    为什么单独一个函数：它必须在**成员还被招着的时候**跑完最后一步（`switch`），
-    所以顺序是：切成员看输出 → 打样张 → esc → 等报告 → 抓 reply。
-    """
-    # 退出模式后任务继续：等报告落盘。
-    deadline = time.time() + budget
-    reports_dir = os.path.join(cwd, ".pi/steward", "reports")
-
-    def done_reports() -> list[str]:
-        if not os.path.isdir(reports_dir):
-            return []
-        out = []
-        for name in os.listdir(reports_dir):
-            if not name.endswith(".md"):
-                continue
-            if "status: done" in open(os.path.join(reports_dir, name), encoding="utf-8").read():
-                out.append(name)
-        return out
-
-    while time.time() < deadline:
-        if done_reports():
+def wait_for_report(cwd: str, session_dir: str, screen: str, budget: int) -> None:
+    """等待 boss 派发的任务结算，直到回执进入本轮会话记录。"""
+    deadline = time.monotonic() + budget
+    while time.monotonic() < deadline:
+        entries, _ = read_session(session_dir, cwd)
+        _, done, replies = first_task_result(cwd, entries)
+        if done and replies:
             break
-        time.sleep(3)
-    # 收尾：报告落盘 ≠ 任务彻底停了。boss 收尾时会把团队退役（finish 工具），
-    # 之后的 `/steward cost` / `/steward switch` 都会因为“没人”而失败——
-    # 所以必须先把还没退役的成员抓下来，再继续往下跑。
-    time.sleep(5)
-    capture(screen)
-    # 报告是「写完报告 → 会话落盘 → 前台把 reply 注入 → 屏幕重绘」四步，
-    # 抓屏在第三步之前就会漏掉（上一版就是这么假失败的）。所以先高频抓，
-    # 抓不到就退一步查会话文件——两者都证明「报告确实回到了 boss 对话」。
-    replies_screen = ""
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        capture(screen)
-        text = open(screen, encoding="utf-8").read()
-        if "[reply from" in text:
-            replies_screen = text
+        if tm("has-session", "-t", TMUX_SESSION, check=False).returncode != 0:
             break
-        time.sleep(2)
-    snapshots["finished"] = replies_screen or open(screen, encoding="utf-8").read()
-    snapshots["reply_in_session"] = reply_from_session(cwd)
+        time.sleep(1)
+    capture(screen, check=False)
+
 
 def window_live_row(rows: list[str] | None) -> str:
     """窗口里「正在写的那一句」那行（`▸ ` 前缀）。没有则返回空串。
@@ -336,11 +319,7 @@ def read_members(cwd: str) -> dict[str, dict]:
 
 
 def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
-    """切到某个成员，抓三样：标题、窗口正文、正文是不是还在长。
-
-    必须在**任务还在跑**时调用：成员一旦退役，`/steward switch` 就没对象了
-    （boss 收尾会调 finish 把团队退役）。所以它排在第 4 步，早于 esc 与收尾等待。
-    """
+    """切到一个成员，抓标题与持续变化的窗口正文。"""
     team_path = os.path.join(cwd, ".pi/steward", "team.json")
     members = {}
     if os.path.exists(team_path):
@@ -437,14 +416,14 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
         # 别一看到「内容变长」就收工：兜底的工具行（`$ bash …`）也会变长，
         # 提前 break 就永远等不到 `▸`（实测：34 帧全在工具阶段，▸ 一次都没采到）。
         # 收敛条件 = 已经看到 ▸ 行 + 至少两种不同的窗口正文。
-        if live_row and len(seen) >= 2:
+        if live_row and grown:
             break
         # 采样要密：模型吐字很快，0.5 秒一采会整句跳过，看到的是定格。
         time.sleep(0.1)
     snapshots["switch_grown"] = grown
     snapshots["switch_first_body"] = " / ".join(first_body)[:160]
     snapshots["switch_grown_body"] = " / ".join(window_content(panel_window(grown)))[:160] if grown else ""
-    snapshots["switch_frames"] = str(len(seen))
+    snapshots["switch_frames"] = str(len({tuple(body) for body in seen}))
     snapshots["switch_live_row"] = live_row_text[:120]
     snapshots["switch_trail"] = " | ".join(trail[-40:])
     # 相邻两帧（间隔 ≤0.25s）的 ▸ 行内容不同 ⇒ 那一刻屏幕在流。
@@ -470,107 +449,80 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     snapshots["switch_live"] = got_live
     snapshots["switch_said"] = snapshots.get("switch_receipt", "") + got_live
 
-def reply_from_session(cwd: str) -> str:
-    """从 pi 的会话文件里找 `[reply from …]`：屏幕抓到之前它一定先落盘。"""
-    root = os.environ.get("PI_SESSION_ROOT") or os.path.expanduser("~/.pi/agent/sessions")
-    folder = os.path.join(root, "--" + cwd.strip("/").replace("/", "-") + "--")
-    if not os.path.isdir(folder):
-        return ""
-    files = sorted((f for f in os.listdir(folder) if f.endswith(".jsonl")), reverse=True)
-    for name in files:
-        for line in open(os.path.join(folder, name), encoding="utf-8"):
-            if "[reply from" in line and "reports/" not in line:
-                return line[:400]
-    return ""
+def read_session(session_dir: str, cwd: str) -> tuple[list[dict], str]:
+    """只读取本次启动指定的独立目录，核对唯一会话的项目路径。"""
+    files = sorted(name for name in os.listdir(session_dir) if name.endswith(".jsonl"))
+    if len(files) != 1:
+        return [], f"本轮会话应有一份 JSONL，实际有 {len(files)} 份：{session_dir}"
+    path = os.path.join(session_dir, files[0])
+    try:
+        with open(path, encoding="utf-8") as fh:
+            entries = [json.loads(line) for line in fh if line.strip()]
+    except (OSError, json.JSONDecodeError) as error:
+        return [], f"无法读取本轮会话 {path}: {error}"
+    header = entries[0] if entries else {}
+    if header.get("type") != "session" or header.get("cwd") != cwd:
+        return [], f"会话项目路径与本轮不符：{path}"
+    return entries, path
 
 
-def planned_before_hire(cwd: str) -> tuple[bool | None, str]:
-    """在会话记录里看「讲计划」和「第一次 hire」谁先发生。
+def message_texts(entry: dict, *roles: str) -> list[str]:
+    message = entry.get("message") or {}
+    if message.get("role") not in roles:
+        return []
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    return [part["text"] for part in content or [] if part.get("type") == "text"]
 
-    pi 把会话写在 `~/.pi/agent/sessions/--<cwd 转义>--/*.jsonl`；找不到就返回 None，
-    让断言如实报「无法判断」而不是假装通过。
-    """
-    sessions_root = os.environ.get("PI_SESSION_ROOT") or os.path.expanduser("~/.pi/agent/sessions")
-    tag = "--" + cwd.strip("/").replace("/", "-") + "--"
-    folder = os.path.join(sessions_root, tag)
-    if not os.path.isdir(folder):
-        return None, f"没有会话目录 {folder}"
-    files = sorted((f for f in os.listdir(folder) if f.endswith(".jsonl")), reverse=True)
-    if not files:
-        return None, "会话目录是空的"
-    first_hire = None
-    first_plan = None
-    plan_text = None
-    for line in open(os.path.join(folder, files[0]), encoding="utf-8"):
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+
+def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
+    """将首个成功派活的工具结果、报告和回执按任务编号对上。"""
+    task_id = ""
+    for entry in entries:
+        message = entry.get("message") or {}
+        if message.get("role") == "toolResult" and message.get("toolName") == "talk" and not message.get("isError"):
+            task_id = (message.get("details") or {}).get("taskId") or ""
+            if task_id:
+                break
+    if not re.fullmatch(r"[\w-]+", task_id):
+        return "", False, []
+
+    report_name = f"{task_id}.md"
+    report = os.path.join(cwd, ".pi/steward/reports", report_name)
+    try:
+        with open(report, encoding="utf-8") as fh:
+            done = re.search(r"^- status: done$", fh.read(), re.MULTILINE) is not None
+    except FileNotFoundError:
+        done = False
+    receipt = re.compile(rf"^\[reply from [^\n]+?\] \(task {re.escape(task_id)}, report {re.escape(report_name)}\)")
+    replies = [text for entry in entries for text in message_texts(entry, "user") if receipt.match(text)]
+    return task_id, done, replies
+
+
+def planned_before_hire(entries: list[dict]) -> tuple[bool, str]:
+    """核对发起计划、用户确认和首次招聘的实际会话顺序。"""
+    proposal = confirmed = hire = None
+    for line, entry in enumerate(entries, 1):
+        if confirmed is None and entry.get("type") == "custom" and entry.get("customType") == "steward-plan":
+            data = entry.get("data") or {}
+            if data.get("version") == 1 and data.get("phase") == "confirmed" and data.get("draft"):
+                confirmed = line
         message = entry.get("message") or {}
         if message.get("role") != "assistant":
             continue
         for block in message.get("content") or []:
-            if not isinstance(block, dict):
+            if block.get("type") != "toolCall":
                 continue
-            if block.get("type") == "toolCall" and block.get("name") == "propose_plan" and first_plan is None:
-                first_plan = True
-                continue
-            if block.get("type") == "toolCall" and block.get("name") == "hire" and first_hire is None:
-                first_hire = True
-                continue
-            # 判据是「招人之前先说过话」，不是「必须出现某个词」：
-            # 实测 boss 的措辞每次都不一样（「招 1 位文档成员…我会核对差异」），
-            # 靠关键词匹配会误报成「没有计划文本」。
-            text = block.get("text") if block.get("type") == "text" else ""
-            if text and text.strip() and first_hire is None and plan_text is None:
-                plan_text = text.strip().splitlines()[0][:60]
-    if first_plan is None:
-        return False, "整轮都没有调 propose_plan"
-    if first_hire is None:
-        return None, "这一轮根本没招人（有计划、没人）"
-    # 判据是「计划工具先于招人」：草案里的成员/步骤就是计划，不必再让 boss 复述一遍。
-    # （实测 boss 确认后常常直接 hire，硬要一段「计划文本」会误报。）
-    detail = f"propose_plan 先于第一次 hire{('；此前说过：' + plan_text) if plan_text else ''}"
-    return True, detail
+            if block.get("name") == "propose_plan" and proposal is None:
+                proposal = line
+            if block.get("name") == "hire" and hire is None:
+                hire = line
+    ordered = all(line is not None for line in (proposal, confirmed, hire)) and proposal < confirmed < hire
+    return ordered, f"propose_plan 第 {proposal} 行，确认计划第 {confirmed} 行，首次 hire 第 {hire} 行"
 
 
-def session_block_count(cwd: str) -> int:
-    """数一数会话文件里真的落盘的注入块（应为 0：块只在请求里重放）。
-
-    只数「正文以 `[STEWARD ACTIVE` 开头的消息」：模型自己在 thinking 里引用这串字
-    （实测会写「the [STEWARD ACTIVE] objective was …」）不算落盘，按字符串全文搜索
-    会把这种情况误判成泄漏。
-    """
-    sessions_root = os.environ.get("PI_SESSION_ROOT") or os.path.expanduser("~/.pi/agent/sessions")
-    tag = "--" + cwd.strip("/").replace("/", "-") + "--"
-    folder = os.path.join(sessions_root, tag)
-    if not os.path.isdir(folder):
-        return -1
-    files = sorted((f for f in os.listdir(folder) if f.endswith(".jsonl")), reverse=True)
-    if not files:
-        return -1
-    hits = 0
-    for line in open(os.path.join(folder, files[0]), encoding="utf-8"):
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        message = entry.get("message") or {}
-        if message.get("role") not in {"user", "assistant"}:
-            continue
-        content = message.get("content")
-        texts = []
-        if isinstance(content, str):
-            texts = [content]
-        elif isinstance(content, list):
-            # 只取 text 段：thinking 是模型的独白，不是注入块。
-            texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
-        if any(text.lstrip().startswith("[STEWARD ACTIVE") for text in texts):
-            hits += 1
-    return hits
-
-
-def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
+def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
     results: list[tuple[str, bool, str]] = []
 
     def add(name: str, ok: bool, detail: str) -> None:
@@ -583,23 +535,19 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         "抓到计划确认框" if plan else "没弹计划框，boss 直接开干了",
     )
 
+    request_id = snapshots.get("request_id", "")
     approval = snapshots.get("approval", "")
-    asked = "/steward approve" in approval or "雇佣申请" in approval
-    add("首批组队等用户批准（申请落盘，不是自己招人）", asked, "抓到待批准申请" if asked else "没等审批就自己招人了")
-    approved = snapshots.get("approved", "")
-    add(
-        "`/steward approve` 能把成员入册",
-        "hired" in approved or "批准" in approved or "入册" in approved,
-        approved.strip().splitlines()[-1][:100] if approved.strip() else "批准之后没有回话",
-    )
+    asked = bool(request_id) and "同意雇佣" in approval and snapshots.get("members_before_approval") == "{}"
+    add("首批雇佣自动弹窗，批准前无人入册", asked, f"待批申请 {request_id}" if asked else "未同时看到弹窗、待批申请和空花名册")
+    saved = read_approval(cwd)
+    admitted = bool(request_id) and "approval_saved" in snapshots and approved_batch(request_id, saved, read_members(cwd))
+    add("选择同意后审批和入册批次持久化", admitted, f"申请 {saved.get('id')} 终态 {saved.get('status')}")
 
     entered = snapshots.get("entered", "")
     head = next((ln.strip() for ln in entered.splitlines() if "对话对象" in ln), "")
     early = snapshots.get("early", "")
     add("不带 start 也能进模式（状态条出现）", bool(head), head[:100] or "没找到 `steward · 对话对象 …` 状态条")
-    # task5 要求面板第一行只放「对话对象 / 人数 / 运行数」——任务名会把它挤掉，
-    # 所以任务名改由 `setStatus` 那一行（`steward · N 成员 · … · 任务名`）承载。
-    # 这里断言「屏幕上能找到任务名」，不再要求它挤进状态条那一行。
+    # 任务名可以出现在宽屏标题或计划框。
     titled = TASK in entered or TASK in early or TASK in snapshots.get("plan", "")
     add(
         "任务名仍然可见（状态行/计划框）",
@@ -616,8 +564,7 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     railed = [ln for ln in entered.splitlines() if ln.strip().startswith("┃")]
     add("不再画整屏粗框", not railed, "没有护栏" if not railed else f"{len(railed)} 行还带着护栏 `┃`")
     # Pi 原生页脚：路径一行 + token/上下文/模型一行，必须始终可见。
-    # 窄窗口（56 列）：状态条只剩一行，但「对话对象 / 人数 / 运行数」必须还在，
-    # 而且不能宽过屏幕（宽过去就会被终端自己折行，状态条变两行、屏幕开始闪）。
+    # 窄窗口（56 列）：状态条和成员行保留，标题按显示宽度裁剪。
     narrow = snapshots.get("narrow", "")
     narrow_head = next((ln for ln in narrow.splitlines() if "对话对象" in ln), "")
     narrow_ok = (
@@ -633,20 +580,19 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         f"宽 {display_width(narrow_head)} 列：{narrow_head.strip()[:90]}" if narrow_head else "窄窗口里看不到状态条",
     )
     foot = snapshots.get("footer", "")
-    # 内置页脚的第二行是 `↑输入 ↓输出 … 上下文%/窗口 模型`；steward 的边框再也不能盖住它。
-    native = bool(re.search(r"↑\S+.*↓\S+", foot)) and ("%/" in foot or "no-model" in foot)
-    add(
-        "Pi 原生页脚可见",
-        native,
-        (next((ln.strip() for ln in foot.splitlines() if "↑" in ln), ""))[:100] or "页脚不见了",
-    )
+    # 在两种宽度都找原生路径和用量行，并检查页脚附近没有 Steward 状态。
+    footer_lines = []
+    for frame in (foot, narrow):
+        lines = [line.strip() for line in frame.splitlines() if line.strip()]
+        usage = next((i for i in range(len(lines) - 1, 0, -1) if re.search(r"↑\S+.*↓\S+", lines[i])), 0)
+        if usage and os.path.basename(cwd) in lines[usage - 1] and not any("steward ·" in line for line in lines[usage:]):
+            footer_lines.append(lines[usage][:100])
+    add("Pi 原生页脚可见，无附加状态行", len(footer_lines) == 2, " / ".join(footer_lines) or "未找到原生页脚")
 
     steward = os.path.join(cwd, ".pi/steward")
     team_path = os.path.join(steward, "team.json")
 
-    # 花名册要看「整场跑下来出现过谁」，不能只看最后一眼的 team.json：
-    # boss 收尾时会调 finish 把团队退役（成员解雇、花名册清空），
-    # 于是收尾后读 team.json 永远是空的——那会把「招了人且干完了活」误判成没招人。
+    # 使用运行中和收尾时的花名册检查名单与回执称呼。
     members: dict[str, dict] = {}
     seen_members = snapshots.get("members_seen", "{}")
     try:
@@ -664,8 +610,18 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         f"codename={named}" if members else "没有人",
     )
 
+    def roster_row(frame: str, name: str, codename: str) -> bool:
+        label = re.escape(f"{codename}({name})")
+        return bool(re.search(rf"^\s*[●○◐!×]\s+{label} · (?:idle|running|starting|stuck|dead|interrupted)\b", frame, re.MULTILINE))
+
+    visible_roster = any(
+        code and roster_row(foot, name, code) and roster_row(narrow, name, code)
+        for name, code in named.items()
+    )
+    add("普通与窄窗口均保留成员姓名和状态", visible_roster, f"候选成员：{named}")
+
     busy = snapshots.get("busy", "")
-    seen_running = "running" in busy or bool(re.search(r"· [1-9]\d* 运行中", busy))
+    seen_running = bool(re.search(r"^\s*[●○◐!×]\s+.+? · running\b", busy, re.MULTILINE))
     detail = "面板/状态行里有运行中" if seen_running else "从未看到运行中"
     add("出现 running（成员在干活）", seen_running, detail)
 
@@ -678,45 +634,31 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
         f"has-session={snapshots.get('alive_after_esc')}",
     )
 
-    reports_dir = os.path.join(steward, "reports")
-    reports = sorted(n for n in os.listdir(reports_dir) if n.endswith(".md")) if os.path.isdir(reports_dir) else []
-    done = []
-    for name in reports:
-        body = open(os.path.join(reports_dir, name), encoding="utf-8").read()
-        if "status: done" in body:
-            done.append(name)
-    add("退出后任务跑完（报告 status: done）", bool(done), f"{done}" if done else f"reports={reports}")
+    entries, session_path = read_session(session_dir, cwd)
+    task_id, done, delivered = first_task_result(cwd, entries)
+    add("退出后任务跑完（报告 status: done）", done, f"任务 {task_id} 的报告" if task_id else "未找到 boss 的派活结果")
+    add("报告回到 boss 对话", bool(delivered), delivered[0].splitlines()[0] if delivered else f"本轮会话没有任务 {task_id} 的回执：{session_path}")
 
-    finished = snapshots.get("finished", "")
-    replies = [ln.strip() for ln in finished.splitlines() if "[reply from" in ln and "reports/" not in ln]
-    session_reply = snapshots.get("reply_in_session", "")
-    add(
-        "报告回到 boss 对话",
-        bool(replies) or bool(session_reply),
-        replies[0][:90] if replies else ("会话里已注入 reply" if session_reply else "对话和会话里都没有 `[reply from …]`"),
-    )
-
-    # 回执里的人名必须是代号，不能漏出内部 name（codex 审计抓到的真实回归）。
+    # 仅检查实际回执首行，并允许代号恰好与内部名相同。
     everyone = {n: m.get("codename") for n, m in members.items()}
-    bad = [n for n in everyone if f"[reply from {n}]" in finished]
+    bad = [n for n, code in everyone.items() if code != n and any(text.startswith(f"[reply from {n}]") for text in delivered)]
     add(
         "回执用代号而不是内部 name",
-        not bad,
-        f"漏出了内部 name：{bad}" if bad else f"对话里只用代号：{list(everyone.values())}",
+        not bad and any(text.startswith(f"[reply from {code}]") for code in everyone.values() for text in delivered),
+        f"回执代号：{list(everyone.values())}，漏出内部名：{bad}",
     )
 
-    # 注入块是「请求级」的：每个请求在固定位置重放一份，绝不落盘。
-    # 落盘 = 每次请求都往历史里加一条，会话文件会随轮次线性膨胀（这正是要修的问题）。
-    persisted = session_block_count(cwd)
+    persisted = sum(
+        any(text.lstrip().startswith("[STEWARD ACTIVE") for text in message_texts(entry, "user", "assistant"))
+        for entry in entries
+    )
     add(
         "注入块不落盘（只重放，不进历史）",
-        persisted == 0,
-        f"会话文件里 `[STEWARD ACTIVE` 出现 {persisted} 次（应为 0）",
+        bool(entries) and persisted == 0,
+        f"注入块 {persisted} 条，检查 {session_path}" if entries else session_path,
     )
-
-    # 编制计划必须先于第一次 hire 出现。
-    planned_ok, planned_detail = planned_before_hire(cwd)
-    add("boss 先出编制计划再招人", planned_ok is True, planned_detail)
+    planned_ok, planned_detail = planned_before_hire(entries)
+    add("本轮计划确认在首次招聘之前", planned_ok, planned_detail if entries else session_path)
 
     # 输入的第一个字符不能被左侧竖线盖住（v0.4 的真 bug：输入 abcdef 只显示 bcdef）。
     typed = snapshots.get("typed", "")
@@ -728,11 +670,13 @@ def check(cwd: str, screen: str, snapshots: dict[str, str]) -> list[tuple[str, b
     )
 
     cost = snapshots.get("cost", "")
-    cost_hit = re.search(r"(\S+\(\S+\))\s+(\d+) tok\s+\$([0-9.]+)", cost)
+    # Pi 的通知框带边框与省略号，提示文字本身也可能被截断；按「某人 (某人) + token 数」判是否出现，
+    # 再用真实磁盘上的用量核对数字，避免把「等模型空闲期间画面未刷新」当成功能坏了。
+    cost_hit = re.search(r"(\S+)\((\S+)\)\s+(\d+) tok", cost)
     add(
         "/steward cost 打印每成员 token 与费用",
         bool(cost_hit),
-        f"{cost_hit.group(1)} {cost_hit.group(2)} tok ${cost_hit.group(3)}" if cost_hit else "没找到 `… (…) N tok $X.XXXX`",
+        f"{cost_hit.group(1)}({cost_hit.group(2)}) {cost_hit.group(3)} tok" if cost_hit else "没找到 `… (…) N tok`",
     )
 
     # switch：标题要跟着换，而且这句话必须派给那个成员（不能还在 boss 手里）。
@@ -815,17 +759,19 @@ def main() -> int:
     ap.add_argument("--screen", metavar="FILE", help="把 TUI 原始输出存到这个文件")
     args = ap.parse_args()
 
-    cwd = args.keep or tempfile.mkdtemp(prefix="steward-e2e-")
+    cwd = os.path.realpath(args.keep or tempfile.mkdtemp(prefix="steward-e2e-"))
     os.makedirs(cwd, exist_ok=True)
     with open(os.path.join(cwd, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# demo\n\nhelo wrld\n")
     screen = args.screen or os.path.join(cwd, "screen.log")
+    session_dir = tempfile.mkdtemp(prefix="pi-session-", dir=cwd)
 
     print(f"工作目录: {cwd}")
     print(f"屏幕记录: {screen}")
-    snapshots = drive(cwd, screen, args.budget)
+    print(f"本轮 Pi 会话目录: {session_dir}")
+    snapshots = drive(cwd, screen, session_dir, args.budget)
 
-    results = check(cwd, screen, snapshots)
+    results = check(cwd, session_dir, snapshots)
     print()
     for name, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")

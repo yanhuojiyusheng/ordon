@@ -148,7 +148,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	if (members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
-				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准之前：只做只读调研，可以修订并重交计划；不要实施计划、不要派活、不要调 finish。用户批准（/steward approve）入册后，你就可以亲自执行计划里的任何环节。`,
+				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准之前：只做只读调研，可以修订并重交计划；不要实施计划、不要派活、不要调 finish。用户在审批框同意、成员入册后，你就可以亲自执行计划里的任何环节。`,
 			);
 		} else if (input.approval === "rejected") {
 			next.push(

@@ -44,6 +44,8 @@ export interface Member {
 	 * 前台按 (name, generation) 分区，rack 的 spawn 命令也带上它。
 	 */
 	generation: number;
+	/** 已批准的雇佣批次，用来对账花名册和审批文件。 */
+	hireRequestId?: string;
 	/** Rack process currently hosting this member, if any. */
 	rack?: string;
 	/** 累计用量与费用（rack 每轮结束上报，落盘到 team.json）。 */
@@ -186,7 +188,7 @@ export interface StewardConfig {
 	growthApprovalThreshold: number;
 	/** Absolute size above which hiring needs approval. */
 	absoluteApprovalThreshold: number;
-	/** Approval prompt timeout in ms; on expiry the boss may self-approve small growth. */
+	/** 兼容旧配置。雇佣审批没有时限。 */
 	approvalTimeoutMs: number;
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;

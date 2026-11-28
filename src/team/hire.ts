@@ -6,7 +6,7 @@ export interface HireVerdict {
 	allowed: boolean;
 	/** 是否需要人工审批。 */
 	needsApproval: boolean;
-	/** 是否属于「小额度」——审批超时后唯一能自批的情形。 */
+	/** 是否属于可直接入册的「小额度」。 */
 	smallQuota: boolean;
 	/** 给人和日志看的解释。 */
 	reason: string;
@@ -15,7 +15,7 @@ export interface HireVerdict {
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
 /**
- * 判断一次招人：是否需要审批、能否硬拒、超时能不能自批。
+ * 按人数硬上限和增长额度判断是否能招、是否需要用户审批。
  *
  * - 增幅 = 批次人数 / 当前人数。**空团队的第一批也一定审批**：团队组建是用户拍板的事，
  *   不是模型自己说了算（开张免审曾导致「一个框都没弹就直接上线三个成员」）。

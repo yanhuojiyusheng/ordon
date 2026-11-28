@@ -53,7 +53,7 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
   ❯ 确认开工   继续聊（Esc）   取消
   ↓ 确认后写 .pi/steward/plan.md
   ↓ hire 提交首批雇佣申请（落盘 approval.json，无时限）
-  ↓ 用户 /steward approve 批准 → 成员入册
+  ↓ 自动弹出雇佣审批 → 用户同意 → 成员入册
   ↓ 入册后按计划执行（boss 也可以亲自干）
 ```
 
@@ -69,9 +69,8 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 - **Esc = 继续聊**（不是取消）：草案留在会话 entry 与 `.pi/steward/plan.draft.md` 里，改完再交一次即可。
 - **取消是终态**：点「取消」后改文件 / hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
   要重新开工得再交一份新草案；草案正文留在 `plan.draft.md` 里，方便说「刚才那版改成 X」。
-- **计划太长看不全**：审批框装不下时会多一行提示；`/steward plan` 打印完整草案与已确认计划
-  （走 notify，可滚动，不受终端高度截断）。
-- 草案同时写进会话的 `custom` entry（`customType: "steward-plan"`），压缩或切树之后还能恢复。
+- 计划在短终端显示不全时，审批框会保留一行提示。选「继续聊」后，用 `/steward plan` 查看当前会话分支的完整计划。
+- 新任务及计划状态随 `steward-plan` 会话记录保存。重启或切换对话树时，从当前分支恢复。
 
 ## 直接跟成员说话
 
@@ -244,7 +243,7 @@ fire({ names: ["w1", "w2"] })
 
 | 工具 | 作用 |
 | --- | --- |
-| `hire({ members: [...] })` | 批量招人；整批只审批一次。需要审批时先落一份待处理申请（`/steward approve` / `reject`），入册后才放行实施 |
+| `hire({ members: [...] })` | 批量招人；整批只审批一次。需要审批时先持久化申请，再自动弹窗。首批入册后才放行实施 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
 | `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
@@ -279,7 +278,7 @@ fire({ names: ["w1", "w2"] })
 - **前台即 boss**：不为 boss 另开 session。`before_agent_start` 在模式内把 `agents/boss.md` 追加进系统提示，退出即恢复。
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
 - **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
-- **招人审批**：增幅 >30% 或总数 >8 需要用户批准。需要审批时 `hire` 不弹框，而是把申请写到 `.pi/steward/approval.json` 并立刻返回；用户 `/steward approve` 通过、`/steward reject` 拒绝。**没有超时**——人不在电脑前、切了会话、重启了 Pi，申请都还在，回来批了才算数。「≤30% 且总数 ≤8」的小额度仍直接入册（没有任何要人等的东西）。
+- **招人审批**：首批组队、增幅 >30% 或总数 >8 时，先保存申请到 `.pi/steward/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。已有团队「≤30% 且总数 ≤8」的小额度直接入册。
 - **插入而不是排队**：派活走 `streamingBehavior:"followUp"`。成员正在跑上一轮时，新活插进它当前回合的队列，当前回合一结束就接着做，不会干等到前一条任务整条跑完；成员空闲时立刻开跑。每条活的答复按「它投递之后那段消息」切出来（`scripts/insert-probe.mjs` 实测：连发两条，各拿各的答复，不会共用最后一段文本）。
 - **初始团队必须审批**：队伍从 0 到 N 是最该让人点头的一次，不算小额度、不会自动通过。等审批期间只剩三件事可做：只读调研（命令进只读沙箱）、修订并重交编制计划、处理审批；实施、派活、`finish` 都被拦着。批准入册后，boss 可以亲自执行计划里的任何环节。
 - **双时钟卡死判定**：有工具在跑就以工具为准；无工具时 token 静默 >120s 判 `stuck`，面板显示并在 boss 侧告警一次，不自动杀。
@@ -319,7 +318,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-`pnpm e2e` 在临时目录写一个带错字的 README，用 tmux 起真 TUI，然后断言 28 项：**首批组队等用户批准**（`/steward approve`）、不带 `start` 也能进模式、**状态条写清对话对象/人数/运行数**、**不再画整屏粗框**、**Pi 原生页脚可见**、**窄窗口（56 列）状态条仍在且不超宽**、任务名仍可见、招了人且都有代号、出现 running、esc 立刻退出模式但没杀掉 pi、退出后任务跑完（报告 `status: done`）、`[reply from <代号>]` 回到对话且不漏内部 name、先出编制计划再招人、`/steward cost` 打印 token 与费用、switch 后状态条与实时窗口跟着变、README 真的改对了。任一不满足退出码为 1。
+`pnpm e2e` 在临时项目里用 tmux 启动真实 Pi，然后断言 29 项。其中会在雇佣弹窗中选择同意，核对审批终态和入册批次，在普通及 56 列终端检查页脚和成员行，再确认成员完成任务并改正 README 错字。测试只读本次运行的会话文件，核对计划确认早于首次招聘，以及回执与实际派活编号相符。任一断言失败时退出码为 1。
 
 ## Roadmap
 

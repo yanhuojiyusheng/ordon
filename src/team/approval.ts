@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { StewardPaths } from "../project/paths.js";
-import { writeJsonAtomic } from "./team.js";
+import { ProjectBusyError, withStateLock } from "../project/lock.js";
+import { loadTeam, writeJsonAtomic } from "./team.js";
 import type { Role } from "./types.js";
 
 /** 审批申请的状态。`pending` 可以一直挂着（无时限），另两个是终态。 */
@@ -15,18 +16,16 @@ export interface HireRequestMember {
 	persona?: string;
 }
 
-/**
- * 一份待批准的首次组队申请。
- *
- * 为什么落盘而不是弹框：首次组队是「用户拍板」的事，而弹框有三个毛病——
- * ① 有超时（默认 300s），人不在电脑前就变成默认拒绝；
- * ② 只活在当前进程，Pi 一重启就没了，用户回来时无从批准；
- * ③ 同一个框只能表达「是/否」，看不到申请理由与名单全貌。
- *
- * 现在申请写到 `.pi/steward/approval.json`：等多久都行，切会话/重启都还在，
- * `/steward approve` 才入册。
- */
+export interface HireApplicant {
+	name: string;
+	generation: number;
+	department: string;
+}
+
+/** 首批组队或扩编的审批申请。先落盘，用户可以当场决定或暂缓。 */
 export interface HireRequest {
+	/** 新申请入册时记录批次 ID。旧申请用名单和入职时间对账。 */
+	version?: 1;
 	id: string;
 	kind: "hire";
 	status: ApprovalStatus;
@@ -36,6 +35,8 @@ export interface HireRequest {
 	/** 是否首批（团队为空）。首批一律要审批，且没有超时。 */
 	first: boolean;
 	members: HireRequestMember[];
+	/** 主管发起的申请在批准时需复核身份与任职。 */
+	applicant?: HireApplicant;
 	decidedAt?: number;
 	/** 谁处理的：用户明确批准 / 用户拒绝 / 落地时复核失败（容量、重名）。 */
 	decidedBy?: "user" | "recheck";
@@ -74,8 +75,12 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 	if (!Array.isArray(raw.members)) return undefined;
 	const members = raw.members.map(parseMember).filter((m): m is HireRequestMember => Boolean(m));
 	if (members.length === 0) return undefined;
+	const applicant = raw.applicant;
+	if (applicant !== undefined && (!isRecord(applicant) || typeof applicant.name !== "string"
+		|| typeof applicant.generation !== "number" || typeof applicant.department !== "string")) return undefined;
 	const id = typeof raw.id === "string" && raw.id ? raw.id : `hire-${raw.requestedAt ?? Date.now()}`;
 	return {
+		...(raw.version === 1 ? { version: 1 as const } : {}),
 		id,
 		kind: "hire",
 		status,
@@ -83,6 +88,7 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 		reason: typeof raw.reason === "string" ? raw.reason : "",
 		first: raw.first === true,
 		members,
+		...(applicant ? { applicant: applicant as unknown as HireApplicant } : {}),
 		...(typeof raw.decidedAt === "number" ? { decidedAt: raw.decidedAt } : {}),
 		...(raw.decidedBy === "user" || raw.decidedBy === "recheck" ? { decidedBy: raw.decidedBy } : {}),
 		...(typeof raw.note === "string" && raw.note ? { note: raw.note } : {}),
@@ -105,6 +111,35 @@ export function saveApproval(paths: StewardPaths, request: HireRequest): string 
 	return paths.approval;
 }
 
+/** 修复花名册已提交、审批仍待处理的状态。 */
+export function reconcileApproval(paths: StewardPaths): HireRequest | undefined {
+	const current = loadApproval(paths);
+	if (current?.status !== "pending") return current;
+	try {
+		return withStateLock(paths, () => {
+			const request = loadApproval(paths);
+			if (request?.status !== "pending") return request;
+			const { members } = loadTeam(paths);
+			const admitted = request.members.every((entry) => {
+				const member = members[entry.name];
+				if (!member) return false;
+				if (request.version === 1) return member.hireRequestId === request.id;
+				// 旧版本用原名单与该批入职时间对账。
+				return member.codename === (entry.codename?.trim() || entry.name)
+					&& member.role === entry.role && member.department === entry.department
+					&& Date.parse(member.hiredAt) >= request.requestedAt;
+			});
+			if (!admitted) return request;
+			const approved: HireRequest = { ...request, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
+			saveApproval(paths, approved);
+			return approved;
+		});
+	} catch (error) {
+		if (error instanceof ProjectBusyError) return loadApproval(paths);
+		throw error;
+	}
+}
+
 /** 团队是否还一个人都没有（= 首批）。 */
 export function isEmptyTeam(memberCount: number): boolean {
 	return memberCount === 0;
@@ -118,7 +153,7 @@ export function isEmptyTeam(memberCount: number): boolean {
  */
 export function firstBatchNotice(): string {
 	return [
-		"团队还没组建：首批成员的雇佣申请在等用户批准（`/steward approve` 通过，`/steward reject` 拒绝）。",
+		"团队还没组建：首批成员需要用户批准。待批申请会自动打开审批框，可用 /steward status 再打开。",
 		"现在可以做的：只读调研、修订并重交编制计划（propose_plan）、等用户处理审批；不要实施计划、不要派活、不要调 finish。",
 	].join("\n");
 }

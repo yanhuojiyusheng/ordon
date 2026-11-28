@@ -12,6 +12,29 @@
 import { SelectList, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, SelectItem, SelectListTheme, TUI } from "@earendil-works/pi-tui";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { HireRequest } from "../team/approval.js";
+import { departmentLabel } from "../team/department.js";
+
+/** Esc 只暂缓。待批申请由运行时保存，以便用户稍后继续。 */
+export async function hireApprovalDialog(
+	ctx: ExtensionContext,
+	request: HireRequest,
+	signal: AbortSignal,
+): Promise<boolean | undefined> {
+	if (!ctx.hasUI || signal.aborted) return undefined;
+	const title = [
+		`雇佣审批 · ${request.id}`,
+		request.reason,
+		...request.members.map((member) => `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${departmentLabel(member)}`),
+		"Esc 暂缓 · /steward status 可重新打开",
+	].join("\n");
+	const approve = "同意雇佣";
+	const refuse = "拒绝雇佣";
+	const decision = await ctx.ui.select(title, [approve, refuse], { signal });
+	if (decision === approve) return true;
+	if (decision === refuse) return false;
+	return undefined;
+}
 
 /** 用户对提案的决定。 */
 export type PlanDecision = "confirm" | "refine" | "cancel";
@@ -82,9 +105,9 @@ export async function proposePlanDialog(
 				list.onCancel = () => finish("refine");
 				// 草案正文按终端高度截断：编辑器槽位放不下无限长，撑爆会擦掉滚动缓冲。
 				const rows = (tui as unknown as TUI).terminal?.rows || 24;
-				const budget = Math.max(4, Math.min(body.length, rows - items.length - 8));
-				const shown = body.slice(0, budget);
-				if (budget < body.length) shown.push(themeLike.fg("dim", `… 还有 ${body.length - budget} 行（取消后可 /steward status 查看）`));
+				const budget = Math.max(1, rows - items.length - 8);
+				const shown = body.slice(0, body.length > budget ? budget - 1 : budget);
+				if (shown.length < body.length) shown.push(themeLike.fg("dim", "… 选「继续聊」后用 /steward plan 查看全文"));
 				lines = [
 					...boxed(shown, width, themeLike, title),
 					...list.render(width),

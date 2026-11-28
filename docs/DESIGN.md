@@ -111,11 +111,10 @@
 - 审批：**按批次总量算一次阈值**（如 3→6，+100%），整批人一起批，一次决定。
 - **初始团队（空团队第一批）一定审批**：团队组建是用户拍板的事。早期版本把空团队当"开张免审"，
   结果模型一个框都没弹就上线三个成员（用户实测反馈）。判定见 `src/team/hire.ts` 的 `current === 0` 分支。
-- **审批是落盘的申请，不是弹框**：需要审批时 `hire()` 把申请写到 `.pi/steward/approval.json`
-  （`src/team/approval.ts` 的 `HireRequest`：`pending` / `approved` / `rejected`）并立刻返回，
-  用户用 `/steward approve` / `/steward reject` 处理。为什么不用 `ctx.ui.confirm`：那个框有 300s
-  超时（人不在电脑前就变成默认拒绝）、只活在当前进程（Pi 一重启申请就没了）、也表达不了整批名单。
-  现在**等多久都行**，切会话/重启都还在；只有 `approveHire()` 落地时才按当时的花名册复核额度与重名。
+- **审批先落盘再弹窗**：`hire()` 把申请写到 `.pi/steward/approval.json` 后打开审批框。
+  `ctx.ui.select` 区分同意、明确拒绝和 Esc 暂缓。待批没有时限，重开会话自动恢复，`/steward status` 也可重开。
+  待批时保留原申请。用户同意后复核花名册、批次和申请人，确定性复核失败保存拒绝原因。批准时先保存带批次标记的花名册，再持久化 `approved`，最后刷新界面。
+  两次写入之间中断时，重启可用批次标记恢复审批终态。
 - 首批未入册时门禁分两半：`hireBlock()` 放行 `hire`（它正是"去申请组队"的动作），
   `blockedByDraft()` / `blockedFromEditing()` 继续拦 `talk`、写文件、`finish`。
 - 硬上限仍然按人算，超了整批拒绝并说明。

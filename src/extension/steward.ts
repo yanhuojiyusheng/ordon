@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { agentFile, stewardPaths, wipeStewardState } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
+import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import type { BossDelivery } from "../team/types.js";
-import { proposePlanDialog } from "../tui/dialog.js";
+import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
 import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
 import { StewardRuntime } from "../workflow/runtime.js";
 import { LiveContext } from "./retention.js";
@@ -28,8 +29,6 @@ const SUBCOMMANDS = new Set([
 	"reset",
 	"delivery",
 	"switch",
-	"approve",
-	"reject",
 	"dept",
 	"recall",
 	"plan",
@@ -135,6 +134,7 @@ const PLAN_ENTRY = "steward-plan";
 interface PlanEntry {
 	draft: import("../workflow/plan.js").PlanDraft | undefined;
 	phase: import("../workflow/plan.js").DraftPhase;
+	task?: string;
 }
 
 /**
@@ -151,18 +151,16 @@ function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 	}
 }
 
-/** 从当前分支倒着找最后一条草案 entry；被墓碑（phase: idle）盖掉就当没有。 */
+/** 从当前分支倒着找最后一条计划状态，包括尚未交草案的新任务。 */
 function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 	try {
 		const branch = ctx.sessionManager.getBranch();
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
 			if (entry.type !== "custom" || entry.customType !== PLAN_ENTRY) continue;
-			const data = entry.data as { version?: number; draft?: PlanEntry["draft"]; phase?: PlanEntry["phase"] };
+			const data = entry.data as (Partial<PlanEntry> & { version?: number }) | undefined;
 			if (data?.version !== 1) return undefined;
-			// cancelled 也要恢复（报告 M4）：否则切树/重启后 phase 回到 idle，hire/talk 又被解禁。
-			if (data.phase === "idle" || (!data.draft && data.phase !== "cancelled")) return undefined;
-			return { draft: data.draft, phase: data.phase ?? "drafting" };
+			return { draft: data.draft, phase: data.phase ?? "drafting", task: data.task ?? data.draft?.task };
 		}
 	} catch {
 		// 老会话 / 非交互宿主没有 sessionManager 的完整 API：当成没有草案。
@@ -184,16 +182,6 @@ export interface StewardCommandDeps {
 		costReport(): Array<{ who: string; tokens: number; cost: number }>;
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
-		/**
-		 * 把「用户本人说的话」原样送到 boss 那边。
-		 *
-		 * 焦点切到成员、又还不能派活（收尾中、成员没入册）时用它兜底。
-		 * 不能拿 `bypass:` 冒充用户：对话框会显示成「用户说」，模型也会把它当成用户的
-		 * 正式指令——e2e 里 switch 之后那声招呼就这么被当成任务派了出去，
-		 * 真正的「改 README」从没发生（两条红）。
-		 */
-		/** 把系统消息塞进 boss 会话并叫醒它（批准/拒绝雇佣之后必须用）。 */
-		announceToBoss(text: string): void;
 		config: { bossDelivery: string };
 		paths: { config: string; plan: string; planDraft: string; root: string };
 		blockedByDraft(): string | undefined;
@@ -203,8 +191,7 @@ export interface StewardCommandDeps {
 		setTask(task: string | undefined): void;
 		hire(inputs: Array<{ name: string; codename?: string; role: ReturnType<typeof parseRole>; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
-		// 首批组队审批：待处理申请 + 用户明确的批准/拒绝（持久化，重启后仍可处理）。
-		pendingApproval(): { id: string; first: boolean; requestedAt: number; reason: string; members: Array<{ name: string; codename?: string }> } | undefined;
+		pendingApproval(): HireRequest | undefined;
 		// 部门：只有 boss 能建部、换部长（部长必须已在岗）。
 		createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string }>;
 		appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }>;
@@ -215,8 +202,6 @@ export interface StewardCommandDeps {
 		recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }>;
 		directMembers(): string[];
 		codenameOf(name: string): string;
-		approveHire(): Promise<{ ok: boolean; message: string }>;
-		rejectHire(note?: string): { ok: boolean; message: string };
 		drain?(): Promise<{ drained: number; abandoned: string[] }>;
 		// 并行写任务的隔离 checkout（list / show / merge / drop）。
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
@@ -227,8 +212,9 @@ export interface StewardCommandDeps {
 	ui: { enter(task?: string): void; attach(): void; exit(): void; refresh(): void };
 	ctx: { cwd: string; ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> } };
 	resetAll(): void;
-	/** 写草案 entry（clear 时要盖墓碑）；没会话时可以不实现。 */
-	writePlanEntry?(entry: { draft: undefined; phase: "idle" }): void;
+	reviewPendingHire(): Promise<void>;
+	/** 把计划状态记录到当前会话分支。 */
+	writePlanEntry?(entry: PlanEntry): void;
 }
 
 /**
@@ -258,8 +244,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				}
 				case "": {
 					if (!task.trim()) {
-						// 光秃秃的 /steward：挂上面板，不动当前任务。
+						// 不带任务的 /steward 清空当前任务，attach 则保留。
 						runtime.setTask(undefined);
+						deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
 						ui.attach();
 						ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`, "info");
 						return;
@@ -268,13 +255,16 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					// 否则任务会被送进上次 switch 的那个成员）。
 					runtime.focusOn(undefined);
 					runtime.setTask(task);
+					deps.writePlanEntry?.({ draft: undefined, phase: "drafting", task });
 					ui.enter(task);
 					return;
 				}
 				case "start": {
 					runtime.focusOn(undefined);
-					runtime.setTask(restText || undefined);
-					ui.enter(restText || undefined);
+					const task = restText || undefined;
+					runtime.setTask(task);
+					deps.writePlanEntry?.({ draft: undefined, phase: task ? "drafting" : "idle", task });
+					ui.enter(task);
 					return;
 				}
 				case "init": {
@@ -294,18 +284,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					return;
 				}
 				case "status": {
-					const rows = runtime.lines();
+					await deps.reviewPendingHire();
 					const pending = runtime.pendingApproval();
-					if (pending) {
-						const who = pending.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、");
-						ctx.ui.notify(
-							`待处理：${pending.first ? "首批" : ""}雇佣申请 ${pending.id}（${new Date(pending.requestedAt).toLocaleString()}）\n${who}\n${pending.reason}\n用 /steward approve 通过，/steward reject 拒绝。`,
-							"warning",
-						);
-						if (rows.length === 0) return;
-					}
+					if (pending) ctx.ui.notify(`待审批：${describeRequest(pending)}`, "warning");
+					const rows = runtime.lines();
 					if (rows.length === 0) {
-						ctx.ui.notify("团队为空", "info");
+						if (!pending) ctx.ui.notify("团队为空", "info");
 						return;
 					}
 					ctx.ui.notify(
@@ -412,28 +396,6 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					}
 					const result = await runtime.hire(parseHireArgs(rest));
 					ctx.ui.notify(result.message, result.ok ? "info" : "error");
-					return;
-				}
-				case "approve": {
-					const result = await runtime.approveHire();
-					ctx.ui.notify(result.message, result.ok ? "info" : "error");
-					// 叫醒 boss：批准只改花名册，不会自己触发它的一轮。
-					// 不叫醒的话它会一直等着（e2e 实测：批准后 boss 坐住，任务从未派出）。
-					if (result.ok) {
-						runtime.announceToBoss(
-							`[审批通过] 首批雇佣申请已获用户批准，成员现在在岗。按已确认的计划开始派活（talk），不要再调 hire，也不要问用户要批准。`,
-						);
-					}
-					return;
-				}
-				case "reject": {
-					const result = runtime.rejectHire(restText.trim() || "用户拒绝");
-					ctx.ui.notify(result.message, result.ok ? "info" : "warning");
-					if (result.ok) {
-						runtime.announceToBoss(
-							`[审批被拒] 用户拒绝了首批雇佣申请${restText.trim() ? `（理由：${restText.trim()}）` : ""}。不要绕过审批开工：把计划改成用户能接受的样子，重新 propose_plan 请用户确认。`,
-						);
-					}
 					return;
 				}
 				case "delivery": {
@@ -544,11 +506,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					const phase = runtime.draftPhase;
 					const parts: string[] = [`草案阶段：${phase}`];
 					if (draft) parts.push("", renderPlanConfirmation(draft).join("\n"));
-					else if (existsSync(runtime.paths.planDraft)) parts.push("", readFileSync(runtime.paths.planDraft, "utf8"));
-					else parts.push("", "还没有草案。");
-					if (existsSync(runtime.paths.plan)) {
-						parts.push("", `— 已确认的计划（${runtime.paths.plan}）—`, readFileSync(runtime.paths.plan, "utf8"));
-					}
+					else parts.push("", "当前会话分支还没有草案。");
 					ctx.ui.notify(parts.join("\n"), phase === "confirmed" ? "info" : "warning");
 					return;
 				}
@@ -617,18 +575,7 @@ export default function (pi: ExtensionAPI) {
 		if (!runtime) {
 			runtime = new StewardRuntime({
 				cwd: ctx.cwd,
-				confirm: async (title, message, timeoutMs) => {
-					// confirm 超时返回 false，和用户点 No 无法区分；这里用 race 把超时判成 undefined（降级路径）。
-					let timer: ReturnType<typeof setTimeout> | undefined;
-					const timeout = new Promise<undefined>((resolve) => {
-						timer = setTimeout(() => resolve(undefined), timeoutMs);
-					});
-					try {
-						return await Promise.race([ctx.ui.confirm(title, message, { timeout: timeoutMs }), timeout]);
-					} finally {
-						if (timer) clearTimeout(timer);
-					}
-				},
+				requestHireApproval: (request, signal) => hireApprovalDialog(lastCtx ?? ctx, request, signal),
 				deliverToBoss: (text, delivery: BossDelivery = "steer") => {
 					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
 					// sendUserMessage 是同步投递；会话已换掉时它自己会抛，这里兜住异常即可。
@@ -658,15 +605,32 @@ export default function (pi: ExtensionAPI) {
 		return runtime;
 	};
 
+	const reviewPendingHire = async (activeRuntime: StewardRuntime, ctx: ExtensionContext): Promise<void> => {
+		const result = await activeRuntime.reviewHireApproval();
+		if (!result) return;
+		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+		if (activeRuntime === runtime && ui?.inMode && activeRuntime.draftPhase === "confirmed") {
+			activeRuntime.announceToBoss(`[雇佣审批] ${result.message}`);
+		}
+	};
+
+	const restoreSessionPlan = (ctx: ExtensionContext): void => {
+		const restored = readPlanEntry(ctx);
+		if (restored || runtime) {
+			const phase = restored?.phase ?? (ui?.inMode ? "drafting" : "idle");
+			ensureRuntime(ctx).restoreDraft(restored?.draft, phase, restored?.task);
+		}
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		// 换工作目录后旧运行时指向的是上一个项目的 .pi/steward，立刻丢掉。
 		if (runtime && runtime.cwd !== ctx.cwd) resetAll();
 		lastCtx = ctx;
-		// 草案 / 已确认计划跨压缩、跨切树都要活下来：先读 durable entry，再退回 plan.md。
-		const restored = readPlanEntry(ctx);
-		if (restored) {
-			const runtime = ensureRuntime(ctx);
-			if (restored.draft) runtime.restoreDraft(restored.draft, restored.phase);
+		restoreSessionPlan(ctx);
+		if (ctx.hasUI && loadApproval(stewardPaths(ctx.cwd))?.status === "pending") {
+			void reviewPendingHire(ensureRuntime(ctx), ctx).catch((error) => {
+				ctx.ui.notify(`打开雇佣审批失败：${(error as Error).message}`, "error");
+			});
 		}
 	});
 
@@ -717,6 +681,7 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
+			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);
 			ui ??= new StewardUI(pi, runtime, () => lastCtx);
 			await runStewardCommand(args, {
@@ -724,6 +689,7 @@ export default function (pi: ExtensionAPI) {
 				ui,
 				ctx,
 				resetAll,
+				reviewPendingHire: () => reviewPendingHire(runtime, ctx),
 				writePlanEntry: (entry) => writePlanEntry(pi, entry),
 			});
 		},
@@ -1096,7 +1062,11 @@ export default function (pi: ExtensionAPI) {
 	});
 	// 历史被改写（压缩 / 切换会话树）后旧锚点失效，直接丢掉。
 	pi.on("session_compact", () => live.clear());
-	pi.on("session_tree", () => live.clear());
+	pi.on("session_tree", (_event, ctx) => {
+		live.clear();
+		lastCtx = ctx;
+		restoreSessionPlan(ctx);
+	});
 	// 成员吐字时面板右边的「虚影」要动，所以流式文本也得触发重绘。
 	pi.on("message_update", (event) => {
 		if (event.message.role === "assistant") ui?.refresh();

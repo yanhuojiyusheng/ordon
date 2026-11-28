@@ -8,7 +8,7 @@
  *   node scripts/unit.mjs --skip-build
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -567,7 +567,7 @@ await check("草案期：hire / talk 被硬拦，确认后才放行", async () =
 	assert(runtime.hireBlock() === undefined, "首批未入册时 hire 必须放行（它正是去申请组队的动作）");
 	const asked = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	assert(!asked.ok && runtime.pendingApproval(), "首批应先立申请，不直接入册");
-	assert(/等用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时 talk 要继续拦");
+	assert(/用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时 talk 要继续拦");
 	assert(/已经有一份待批准的雇佣申请/.test(runtime.hireBlock() ?? ""), "已有申请时不该重复提交");
 	assert((await runtime.approveHire()).ok, "用户批准后应当入册");
 	assert(runtime.blockedByDraft() === undefined, "首批入册后应放行 talk");
@@ -841,6 +841,8 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 		sendMessage: () => {},
 		sendUserMessage: () => {},
 	};
+	let branch = [];
+	fakePi.appendEntry = (customType, data) => branch.push({ type: "custom", customType, data });
 	install(fakePi);
 	const toolCall = handlers.get("tool_call");
 	assert(typeof toolCall === "function", "扩展应当注册 tool_call 钩子");
@@ -862,11 +864,12 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 			theme: { fg: (_c, t) => t, bold: (t) => t },
 			input: async () => undefined,
 		},
-		sessionManager: { getEntries: () => [], appendCustomMessageEntry: () => {} },
+		sessionManager: { getBranch: () => branch },
 	};
 	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
-	// 进入 steward 模式、接了任务但还没交计划 → 草案期。
 	await handlers.get("cmd:steward")("start 看看仓库", ctx);
+	assert(branch.at(-1)?.data.phase === "drafting", "接到新任务后就应保存草案阶段");
+	const beforePlanBranch = [...branch];
 	// 1. bash：pi 的真形状是 `input` → 放行 + 改写成沙箱命令。
 	const bash = { type: "tool_call", toolName: "bash", toolCallId: "c1", input: { command: "git log --oneline -1" } };
 	const bashResult = await toolCall(bash);
@@ -900,18 +903,48 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	// 4. 首批申请获批入册 → 放行（boss 可以亲自执行计划里的任何环节）。
 	const hireTool = handlers.get("tool:hire");
 	assert(hireTool, "扩展应当注册 hire 工具");
-	const asked = await hireTool.execute(
+	const paths = stewardPaths(dir);
+	let opened = 0;
+	ctx.ui.select = async (title, choices, options) => {
+		opened++;
+		assert(title.includes("阿岩") && title.includes("雇佣审批"), `弹窗应显示待批成员：${title}`);
+		assert(options?.timeout === undefined, "雇佣审批不设超时");
+		assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "pending", "先保存申请再弹窗");
+		assert(!loadTeam(paths).members.w1, "用户决定前不能入册");
+		return choices[0];
+	};
+	const hired = await hireTool.execute(
 		"h1",
 		{ members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }] },
 		undefined,
 		undefined,
 		ctx,
 	);
-	assert(asked.details?.ok === false, "首批 hire 只立申请，不该直接入册");
-	const approve = await handlers.get("cmd:steward")("approve", ctx);
-	void approve;
+	assert(opened === 1 && hired.details?.ok === true, "hire 应自动弹窗并返回用户通过后的结果");
+	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "批准与入册一起对外可见");
+	const confirmedBranch = [...branch];
 	const after = { type: "tool_call", toolName: "write", toolCallId: "c5", input: { path: "b.ts", content: "y" } };
 	assert(!(await toolCall(after))?.block, "首批入册之后不该再拦 write");
+	branch = beforePlanBranch;
+	await handlers.get("session_tree")({ type: "session_tree" }, ctx);
+	assert((await toolCall(after))?.block, "切到没确认计划的分支后必须重新启用写门禁");
+	branch = confirmedBranch;
+	await handlers.get("session_tree")({ type: "session_tree" }, ctx);
+	assert(!(await toolCall(after))?.block, "切回已确认的分支后允许执行");
+	await handlers.get("cmd:steward")("start 下一项任务", ctx);
+	assert(branch.at(-1).data.task === "下一项任务", "新任务应记录自己的标题");
+	await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+	await handlers.get("cmd:steward")("attach", ctx);
+	assert((await toolCall(after))?.block, "重启后尚未交草案的新任务不能借用上个任务的批准");
+	ctx.ui.select = async (_title, choices) => {
+		opened++;
+		return choices[1];
+	};
+	await handlers.get("cmd:steward")("hire w2:小满 --部门 docs", ctx);
+	assert(opened === 2 && !loadTeam(paths).members.w2, "超过阈值的手动扩编应弹窗且允许拒绝");
+	const rejected = JSON.parse(readFileSync(paths.approval, "utf8"));
+	assert(rejected.status === "rejected" && rejected.decidedBy === "user", "明确拒绝应保存用户决定");
 	// 5. finish 只在入册后才允许。
 	const finishTool = handlers.get("tool:finish");
 	assert(finishTool, "扩展应当注册 finish 工具");
@@ -1028,17 +1061,26 @@ await check("M10：超长计划能被完整读出（审批框装不下时有 /st
 	const full = plan.renderPlanMarkdown(draft, "2026-01-01T00:00:00.000Z");
 	assert(full.includes("第 30 步"), "渲染出的完整计划必须包含最后一步");
 	assert(full.includes("第 1 步"), "也要包含第一步");
-	// 入口：/steward plan 读的是 plan.draft.md，所以暂存内容必须与完整计划一致。
-	const stashed = plan.stashDraftMarkdown(draft, "2026-01-01T00:00:00.000Z");
-	assert(stashed.includes("第 30 步"), "暂存的草案正文必须完整（/steward plan 靠它看全文）");
-	assert(stashed.includes(plan.LONG_PLAN_HINT) === false, "提示语放在审批框里，不该污染正文");
-	const src = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
-	assert(src.includes('case "plan"'), "/steward plan 子命令必须存在（M10 的看全文入口）");
-	// 提示必须真的在「判超长」的分支里被 push 进框体（只声明常量不算）。
-	assert(
-		/if \(tooLong\) body\.push\("", LONG_PLAN_HINT\);/.test(src),
-		"审批框里要在超长时给出看全文的提示（if (tooLong) body.push(\"\", LONG_PLAN_HINT);）",
-	);
+	const { proposePlanDialog } = await load("tui/dialog.js");
+	const decision = await proposePlanDialog({
+		hasUI: true,
+		ui: {
+			custom: (factory) => new Promise((resolve) => {
+				const panel = factory({ terminal: { rows: 14 } }, { fg: (_color, text) => text }, undefined, resolve);
+				const rendered = panel.render(72).join("\n");
+				assert(rendered.includes("继续聊」后用 /steward plan 查看全文"), `短终端应保留看全文提示：${rendered}`);
+				assert(!rendered.includes("第 30 步"), "正文应按可用高度截断");
+				panel.handleInput("\x1b");
+			}),
+		},
+	}, "编制计划", body);
+	assert(decision === "refine", "Esc 应选择继续聊");
+	let shown;
+	await runStewardCommand("plan", {
+		runtime: { currentDraft: draft, draftPhase: "drafting" },
+		ctx: { ui: { notify: (text) => { shown = text; } } },
+	});
+	assert(shown.includes("第 1 步") && shown.includes("第 30 步"), "/steward plan 应显示当前分支的完整草案");
 });
 
 await check("虚影：只显示正在写的那一句，不拼旧句子", () => {
@@ -2858,17 +2900,12 @@ await check("M1：两批并发招聘不会一起越过硬上限", async () => {
 		{ name: `${tag}1`, codename: `${tag}一`, role: "worker", department: "" },
 		{ name: `${tag}2`, codename: `${tag}二`, role: "worker", department: "" },
 	];
-	// 两批**同时**发起（不 await 第一批）：审批现在不是 await 的框，而是「立申请」，
-	// 所以并发下的限额必须靠申请落盘后的复核挡住。
 	const [a, b] = await Promise.all([runtime.hire(batch("a")), runtime.hire(batch("b"))]);
-	const saved = loadTeam(paths);
-	assert(Object.keys(saved.members).length === 0, `审批前谁都不该入册，实际落了 ${Object.keys(saved.members).join("、")}`);
+	assert(Object.keys(loadTeam(paths).members).length === 0, "审批前不能入册");
 	const pending = runtime.pendingApproval();
-	assert(pending, "应当留下待处理的申请（不弹框）");
-	// 同一时刻只保留一份申请：第二份覆盖第一份（人不能同时被两份申请代表）。
-	assert(pending.members.length === 2, `待处理申请应是最后一批的 2 人，实际 ${pending.members.length}`);
-	assert(a.ok === false && b.ok === false, "两批都只是立申请，不该有人被直接录用");
-	assert(/申请已提交/.test(a.message + b.message), "回话要说清是在等用户批准");
+	assert(pending?.members.map((m) => m.name).join(",") === "a1,a2", "待批申请仍然是第一批");
+	assert(!a.ok && /申请已提交/.test(a.message), "首批已提交并等待用户决定");
+	assert(!b.ok && b.message.includes(pending.id), "第二批应指出已有申请");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -2902,6 +2939,17 @@ await check("M1：申请期间队伍被改过，批准时按当时的花名册�
 	assert(runtime.lastRequest?.status === "rejected", "申请应记成 rejected");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
+
+	const again = freshProject("approval-codename-recheck");
+	const approvalRuntime = new StewardRuntime({ cwd: again.dir, deliverToBoss: () => {} });
+	await approvalRuntime.hire([{ name: "a", codename: "小满" }]);
+	hireMembers(again.team, again.paths, [{ name: "b", codename: "小满", role: "worker", department: "" }]);
+	saveTeam(again.paths, again.team);
+	const clash = await approvalRuntime.approveHire();
+	assert(!clash.ok && clash.message.includes("小满") && !loadTeam(again.paths).members.a, "代号被占用时整批不能入册");
+	assert(approvalRuntime.lastRequest?.decidedBy === "recheck" && !approvalRuntime.pendingApproval(), "代号冲突也应记录复核终态");
+	approvalRuntime.stop();
+	rmSync(again.dir, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------- M6：用量写入不覆盖成员
@@ -3188,11 +3236,19 @@ await check("审批：首批申请落盘，重启后仍然待处理", async () =
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-a-"));
 	const paths = stewardPaths(dir);
-	const first = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	let shownId;
+	const first = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => {},
+		requestHireApproval: async (request) => {
+			shownId = request.id;
+			return undefined;
+		},
+	});
 	const asked = await first.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
 	assert(!asked.ok, `首批应当先立申请，实际：${asked.message}`);
 	const pending = first.pendingApproval();
-	assert(pending && pending.first, "首批申请应标成 first");
+	assert(pending && pending.first && pending.id === shownId, "Esc 应保留已打开的首批申请");
 	assert(pending.members.length === 1 && pending.members[0].name === "a1", "申请要带着完整名单");
 	// 真的写到磁盘上了（重启只认文件）
 	assert(existsSync(paths.approval), `申请应落盘到 ${paths.approval}`);
@@ -3200,17 +3256,112 @@ await check("审批：首批申请落盘，重启后仍然待处理", async () =
 	assert(raw.status === "pending", `落盘状态应是 pending，实际 ${raw.status}`);
 	first.stop();
 
-	// 「重启」：新进程/新会话重新构造运行时，只能从磁盘读回申请。
-	const second = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
-	const back = second.pendingApproval();
-	assert(back && back.id === pending.id, "重启后待处理申请必须还在（用户随时能批）");
-	assert(second.team && Object.keys(second.team.members).length === 0, "没批准之前不该有人入册");
-	const approved = await second.approveHire();
-	assert(approved.ok, `重启后应当能批准，实际：${approved.message}`);
-	assert(second.team.members["a1"], "批准后成员应入册");
-	assert(second.pendingApproval() === undefined, "批准后不该再有待处理申请");
+	const { default: install } = await load("extension/steward.js");
+	const handlers = new Map();
+	install({ on: (name, fn) => handlers.set(name, fn), registerCommand() {}, registerTool() {} });
+	const restored = [];
+	const ctx = {
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			select: async (title, choices) => {
+				restored.push(title);
+				return choices[0];
+			},
+			notify() {},
+		},
+		sessionManager: { getBranch: () => [] },
+	};
+	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert(restored.length === 1 && restored[0].includes(pending.id), "重启后应自动打开同一份申请");
+	assert(loadTeam(paths).members.a1, "批准后成员应入册");
 	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "落盘状态应更新成 approved");
-	second.stop();
+	await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+async function waitForChildFile(path, child) {
+	const deadline = Date.now() + 12_000;
+	while (!existsSync(path)) {
+		if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
+			throw new Error(`子进程未写出 ${path}（${child.exitCode ?? child.signalCode ?? "超时"}）`);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return readFileSync(path, "utf8");
+}
+
+await check("审批：跨进程提交和决定在同一批次上串行", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-process-"));
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const { paths } = runtime;
+	async function compete(action, contender) {
+		const ready = join(paths.root, `${action}-ready`);
+		const release = join(paths.root, `${action}-release`);
+		const child = spawn(process.execPath, ["--input-type=module", "-e", `
+			import fs from "node:fs";
+			import { basename } from "node:path";
+			import { syncBuiltinESMExports } from "node:module";
+			const [module, cwd, ready, release, action] = process.argv.slice(1);
+			const rename = fs.renameSync;
+			fs.renameSync = (source, target) => {
+				if (basename(target) === "approval.json" && !fs.existsSync(ready)) {
+					fs.writeFileSync(ready, "ready");
+					const deadline = Date.now() + 10_000;
+					const pause = new Int32Array(new SharedArrayBuffer(4));
+					while (!fs.existsSync(release) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 10);
+					if (!fs.existsSync(release)) throw new Error("wait for approval race timed out");
+				}
+				rename(source, target);
+			};
+			syncBuiltinESMExports();
+			const { StewardRuntime } = await import(module);
+			const owner = new StewardRuntime({ cwd, deliverToBoss: () => {} });
+			try {
+				if (action === "submit") await owner.hire([{ name: "first", role: "worker" }]);
+				else if (action === "reject") {
+					if (!owner.rejectHire().ok) throw new Error("rejection was not saved");
+				} else if (!(await owner.approveHire()).ok) throw new Error("approval was not saved");
+			} finally {
+				owner.stop();
+			}
+		`, pathToFileURL(join(buildDir, "workflow/runtime.js")).href, dir, ready, release, action], { stdio: ["ignore", "ignore", "inherit"] });
+		const exited = new Promise((resolve) => child.once("exit", resolve));
+		try {
+			await waitForChildFile(ready, child);
+			await contender();
+		} finally {
+			writeFileSync(release, "release");
+			assert(await exited === 0, `子进程没有成功保存 ${action}`);
+		}
+	}
+	try {
+		await compete("submit", async () => {
+			await runtime.hire([{ name: "second", role: "worker" }]);
+			assert(!existsSync(paths.approval), "第一批写盘期间，另一进程不可新增申请");
+		});
+		const request = runtime.pendingApproval();
+		assert(request?.members[0].name === "first", "第一批申请保存成功，成员名单保持原样");
+		await compete("reject", async () => {
+			assert(!(await runtime.approveHire(request.id)).ok, "拒绝写盘期间，另一进程不可批准同一批次");
+		});
+		const rejected = JSON.parse(readFileSync(paths.approval, "utf8"));
+		assert(rejected.id === request.id && rejected.status === "rejected" && Object.keys(loadTeam(paths).members).length === 0, "终态必须与花名册一致");
+		await runtime.hire([{ name: "later", role: "worker" }]);
+		const next = runtime.pendingApproval();
+		assert(next && next.id !== request.id, "应生成新一批申请");
+		assert(!runtime.rejectHire("过期弹窗", request.id).ok && !(await runtime.approveHire(request.id)).ok, "过期的同意和拒绝都不能处理新申请");
+		assert(runtime.pendingApproval()?.id === next.id, "过期决定不影响新申请");
+		await compete("approve", () => {
+			assert(loadTeam(paths).members.later?.hireRequestId === next.id, "批准终态落盘之前，名册已提交批准的批次");
+			assert(!runtime.rejectHire("并发拒绝", next.id).ok, "名册已提交时，另一进程不可覆盖该批次终态");
+		});
+		assert(runtime.pendingApproval() === undefined && runtime.lastRequest?.status === "approved" && runtime.lastRequest.id === next.id, "批准终态与入册批次一致");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 await check("审批：别的实例改过审批文件，本实例读盘就能看到；缺部门的申请按直属 boss 批准", async () => {
@@ -3292,7 +3443,8 @@ await check("审批：拒绝后继续拦截实施与派活，团队保持为空"
 await check("审批：批准入册后 boss 可以亲自执行计划里的任何环节", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-c-"));
-	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const paths = stewardPaths(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => runtime.lines() });
 	runtime.start();
 	runtime.setTask("整理仓库文档");
 	runtime.stageDraft({
@@ -3304,8 +3456,15 @@ await check("审批：批准入册后 boss 可以亲自执行计划里的任何�
 	runtime.confirmDraft();
 	const asked = await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
 	assert(!asked.ok, "首批应当先立申请");
+	const request = runtime.pendingApproval();
 	const approved = await runtime.approveHire();
 	assert(approved.ok, `批准应成功：${approved.message}`);
+	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "界面刷新不能覆盖本次批准终态");
+	// 模拟花名册已经写入、审批终态还没来得及写入就退出。
+	writeFileSync(paths.approval, JSON.stringify(request));
+	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	assert(!restarted.pendingApproval() && restarted.lastRequest?.status === "approved", "从已入册的批次恢复批准终态");
+	restarted.stop();
 	// 入册之后：写文件不再被拦，也不再亮「没计划就自己动手」的提醒。
 	assert(runtime.blockedFromEditing() === undefined, `批准后改文件应当放行：${runtime.blockedFromEditing()}`);
 	assert(!runtime.shouldWarnSelfEdit(), "计划已确认，自干不该再亮 selfEdit 警示");

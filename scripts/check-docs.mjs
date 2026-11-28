@@ -217,7 +217,7 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	const approval = read("src/team/approval.ts");
 	const types = read("src/team/types.ts");
 	const runtime = read("src/workflow/runtime.ts");
-	for (const word of ["小额度", "组建团队", "没有时限", "/steward approve"]) {
+	for (const word of ["小额度", "组建团队", "没有时限", "同意雇佣", "拒绝雇佣", "Esc 暂缓"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
 	assert(/首批[^\n]*审批/.test(readme), "README 要写明首批雇佣必须审批");
@@ -226,11 +226,15 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	assert(approval.includes("export function saveApproval"), "approval.ts 应把申请写到磁盘");
 	assert(approval.includes('"pending" | "approved" | "rejected"'), "申请要区分待处理与两个终态");
 	assert(runtime.includes("saveApproval(this.paths, request)"), "hire 立申请时必须落盘");
-	assert(/loadApproval\(this\.paths\)/.test(runtime), "构造运行时要读回待处理申请（跨重启）");
+	assert(runtime.includes("reconcileApproval(this.paths)"), "构造运行时要恢复待批申请并与名册对账");
+	assert(runtime.includes("withStateLock(this.paths, () => this.stageHire"), "立申请、复核、入册和终态要在同一把状态锁下完成");
 	assert(hire.includes("allowed: false"), "hire.ts 要能做硬拒（超硬上限）");
 	assert(runtime.includes("if (!verdict.allowed)"), "runtime 要在立申请前先做硬拒检查");
 	assert(runtime.includes("if (!verdict.needsApproval)"), "runtime 应对小额度免审（直接入册，不立申请）");
-	assert(!/requestHireApproval/.test(hire), "弹框式审批应已移除（有超时、撑不过重启）");
+	const dialog = read("src/tui/dialog.ts");
+	assert(dialog.includes("ctx.ui.select(title, [approve, refuse], { signal })"), "雇佣弹窗应明确区分同意、拒绝与暂缓，且无时限");
+	const steward = read("src/extension/steward.ts");
+	assert(!/case "(?:approve|reject)":/.test(steward), "批准与拒绝应由雇佣弹窗收集");
 	// 阈值必须与 types.ts 的默认值一致（文档里的 30% / 8 不是拍脑袋的数字）
 	assert(types.includes("growthApprovalThreshold: 0.3"), "默认增幅阈值应为 0.3");
 	assert(types.includes("absoluteApprovalThreshold: 8"), "默认总数阈值应为 8");

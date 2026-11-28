@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { loadConfig } from "../project/config.js";
+import { withStateLock } from "../project/lock.js";
 import {
 	ensureDirs,
 	loadTeam,
@@ -16,7 +17,7 @@ import {
 	RECALL_WINDOW_MS,
 	recallsOf,
 	restoreMember,
-	assertCodename,
+	validateHireMembers,
 	readBoard,
 	writeBoard,
 } from "../team/team.js";
@@ -73,14 +74,16 @@ import { evaluateHire, type ApprovalRecord } from "../team/hire.js";
 import {
 	firstBatchNotice,
 	isEmptyTeam,
-	loadApproval,
+	reconcileApproval,
 	saveApproval,
+	type HireApplicant,
 	type HireRequest,
 	type HireRequestMember,
 } from "../team/approval.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
+	isStaffRole,
 	type BossDelivery,
 	type Member,
 	type MemberCost,
@@ -144,13 +147,8 @@ export function replyRoute(pending: PendingTask | undefined, team: Team): "boss"
 
 export interface StewardRuntimeOptions {
 	cwd: string;
-	/**
-	 * 通用确认对话框。
-	 *
-	 * **雇佣审批不再走它**：首次组队改成落盘的待处理申请（`approval.json` + `/steward approve`），
-	 * 因为它不能有超时、而且要跨重启。这个口子留给别的「当场问一句」的场景。
-	 */
-	confirm: (title: string, message: string, timeoutMs: number) => Promise<boolean | undefined>;
+	/** 审批申请写盘后调用。undefined 表示暂不处理。 */
+	requestHireApproval?: (request: HireRequest, signal: AbortSignal) => Promise<boolean | undefined>;
 	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。 */
 	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
 	/** 状态或团队发生变化时的钩子，用于刷面板。 */
@@ -176,6 +174,8 @@ export class StewardRuntime {
 	lastApproval: ApprovalRecord | undefined;
 	/** 待用户处理的雇佣申请（重启/切会话后从 `approval.json` 读回）。 */
 	approval: HireRequest | undefined;
+	private approvalDialog: AbortController | undefined;
+	private stopped = false;
 	private pending = new Map<string, PendingTask>();
 	/** 写任务 → 它的隔离 checkout（并行写才建；用完在验收时删）。 */
 	private worktrees = new Map<string, WorktreeRecord>();
@@ -225,8 +225,7 @@ export class StewardRuntime {
 		this.config = loadConfig(this.paths);
 		ensureDirs(this.paths);
 		this.team = loadTeam(this.paths);
-		// 重启/切会话：把没处理完的雇佣申请读回来（审批无时限，用户回来照样能批）。
-		this.approval = loadApproval(this.paths);
+		this.approval = reconcileApproval(this.paths);
 		this.pool = new RackPool({ cwd: options.cwd, rackSize: this.config.rackSize, sessionsDir: this.paths.sessions });
 		this.tracker = new StatusTracker(
 			this.paths,
@@ -305,6 +304,8 @@ export class StewardRuntime {
 	}
 
 	stop(): void {
+		this.stopped = true;
+		this.approvalDialog?.abort();
 		this.tracker.stop();
 		this.pool.shutdown();
 	}
@@ -387,7 +388,7 @@ export class StewardRuntime {
 		this.team = loadTeam(this.paths);
 		// 审批申请也要跟着重读：可能被别的实例/上一轮进程写过（用户也可能手工批准），
 		// 只缓存构造时那一份会让本实例一直卡在「等批准」上。
-		this.approval = loadApproval(this.paths);
+		this.approval = reconcileApproval(this.paths);
 		// 老数据里人人都挂在一个叫 general 的兜底部门上：那时它既表示「默认分组」又
 		// 表示「没有部门」。现在空串才是「直属 boss」，迁移一次，之后层级就不含糊。
 		if (migrateDirect(this.team)) alignDepartments(this.team);
@@ -488,39 +489,43 @@ export class StewardRuntime {
 	/**
 	 * 批量雇佣。整批过一次审批（阈值按批次总量算），任何一条不合法就整批不动。
 	 *
-	 * 审批不再弹框：需要审批时写一份申请到 `.pi/steward/approval.json` 并**立刻返回**，
-	 * 用户用 `/steward approve` / `/steward reject` 处理（也可以 `/steward hire` 同意后重试）。
-	 * 这样等多久都不算超时，Pi 重启、切会话之后申请还在，用户回来照样能批。
+	 * 需要审批时先写入 `.pi/steward/approval.json`，再打开审批框。暂不处理时保留申请。
 	 */
-	async hire(inputs: HireInput[]): Promise<{ ok: boolean; message: string; members: Member[] }> {
-		// 两批并发时，以前两批都拿着同一份旧队算阈值、都以为自己没超，然后一起写盘。
-		// 修法是「提交前按磁盘重算」（见下面 recheck）+ saveTeam 的合并写（M6），
-		// 而不是串行化调用方：实测串行化对最终结果没有可观察差异（有 recheck 就够），
-		// 所以不留一个测不出来的机制。
+	async hire(inputs: HireInput[], applicant?: HireApplicant): Promise<HireResult> {
+		let staged: HireResult | HireRequest;
+		try {
+			staged = withStateLock(this.paths, () => this.stageHire(inputs, applicant));
+		} catch (error) {
+			return { ok: false, message: (error as Error).message, members: [] };
+		}
+		if ("ok" in staged) return this.publishHireResult(staged);
+		this.options.onChange?.();
+		return (await this.reviewHireApproval(staged.id)) ?? {
+			ok: false,
+			message: `雇佣申请已提交，等用户批准。申请保存在 ${this.paths.approval}，可用 /steward status 重新打开审批框。`,
+			members: [],
+		};
+	}
+
+	private stageHire(inputs: HireInput[], applicant?: HireApplicant): HireResult | HireRequest {
 		this.reload();
 		if (inputs.length === 0) return { ok: false, message: "hire 需要至少一个人", members: [] };
+		const existing = this.pendingHireBlock();
+		if (existing) return { ok: false, message: existing, members: [] };
 
-		// 先做本地校验（名字/代号/重名），再谈审批——不该为一批注定失败的名单立申请。
-		const seen = new Set<string>();
-		const pending: HireRequestMember[] = [];
-		for (const input of inputs) {
-			const name = assertSafeName(input.name, "member name");
-			if (this.team.members[name]) return { ok: false, message: `member "${name}" already exists`, members: [] };
-			if (seen.has(name)) return { ok: false, message: `duplicate name in batch: ${name}`, members: [] };
-			seen.add(name);
-			try {
-				assertCodename(input.codename, name);
-			} catch (error) {
-				return { ok: false, message: (error as Error).message, members: [] };
-			}
-			pending.push({
-				...input,
-				name,
-				role: input.role ?? "worker",
-				// 空部门 = 直属 boss（不再有虚构的兜底部门）。
-				department: (input.department ?? "").trim(),
-			});
+		const pending = inputs.map((input) => ({
+			...input,
+			role: input.role ?? ("worker" as const),
+			department: (input.department ?? "").trim(),
+		}));
+		try {
+			validateHireMembers(this.team, this.paths, pending);
+		} catch (error) {
+			return { ok: false, message: (error as Error).message, members: [] };
 		}
+
+		const permission = applicant && this.managedHireBlock(applicant, pending);
+		if (permission) return { ok: false, message: permission, members: [] };
 
 		// 部门规则先查：新建部门必须同批带部长，且不许再用 general 这类兜底名。
 		// 放在审批之前 —— 不该为一批注定落不了盘的名单去打扰用户。
@@ -536,31 +541,54 @@ export class StewardRuntime {
 			return this.admit(pending, verdict.reason);
 		}
 
-		// 需要审批：立申请、等用户；**不弹框、不计时**。
-		this.raiseRequest(pending, verdict.reason);
-		const who = pending.map((p) => (p.codename ? `${p.name}（${p.codename}）` : p.name)).join("、");
-		return {
-			ok: false,
-			message: `${this.team.members && Object.keys(this.team.members).length === 0 ? "首批雇佣" : "雇佣"}申请已提交，等用户批准：${who}。用户在终端用 /steward approve 通过、/steward reject 拒绝。批准之前不要实施计划、不要派活。申请写在 ${this.paths.approval}，重启后仍然有效。`,
-			members: [],
-		};
+		return this.raiseRequest(pending, verdict.reason, applicant);
 	}
 
-	/** 写一份待批准的雇佣申请（同一份申请覆盖整批，重复调用会覆盖旧的待处理申请）。 */
-	private raiseRequest(members: HireRequestMember[], reason: string): HireRequest {
+	/** 打开已落盘的审批申请。Esc 或关闭会话时保留待审批状态。 */
+	async reviewHireApproval(requestId?: string): Promise<HireResult | undefined> {
+		const request = this.pendingApproval();
+		const prompt = this.options.requestHireApproval;
+		if (!request || (requestId && request.id !== requestId) || !prompt || this.approvalDialog || this.closing || this.stopped) return undefined;
+		const dialog = new AbortController();
+		this.approvalDialog = dialog;
+		try {
+			const decision = await prompt(request, dialog.signal);
+			if (decision === undefined || dialog.signal.aborted || this.closing) return undefined;
+			if (decision) return await this.approveHire(request.id);
+			return { ...this.rejectHire("用户拒绝", request.id), ok: false, members: [] };
+		} finally {
+			this.approvalDialog = undefined;
+		}
+	}
+
+	private managedHireBlock(applicant: HireApplicant, members: HireRequestMember[]): string | undefined {
+		const member = this.team.members[applicant.name];
+		if (!member || member.name === "boss" || (member.generation ?? 1) !== applicant.generation) {
+			return "拒绝：原申请人已离岗或身份已变";
+		}
+		const verdict = authorize(this.team, { from: member.name, action: "hire", department: applicant.department });
+		if (!verdict.ok) return verdict.reason ?? "拒绝：原申请人无招聘权限";
+		if (members.some((entry) => !isStaffRole(entry.role) || entry.department !== applicant.department)) {
+			return "拒绝：现任主管只能为本部门招聘 worker、reviewer 或 planner";
+		}
+		return undefined;
+	}
+
+	/** 写一份待批准的雇佣申请。 */
+	private raiseRequest(members: HireRequestMember[], reason: string, applicant?: HireApplicant): HireRequest {
 		const request: HireRequest = {
-			id: `hire-${Date.now().toString(36)}`,
+			version: 1,
+			id: `hire-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`,
 			kind: "hire",
 			status: "pending",
 			requestedAt: Date.now(),
 			reason,
 			first: isEmptyTeam(Object.keys(this.team.members).length),
 			members,
+			...(applicant ? { applicant } : {}),
 		};
 		saveApproval(this.paths, request);
-		// 内存里也记一份：同一个运行时里紧接着的 /steward approve 不必再读盘。
 		this.approval = request;
-		this.options.onChange?.();
 		return request;
 	}
 
@@ -568,8 +596,7 @@ export class StewardRuntime {
 	pendingApproval(): HireRequest | undefined {
 		// 磁盘是唯一真相：申请可能被别的实例/上一轮进程写过（用户也可能手工批准）。
 		// 只在构造时读一次会让本实例一直停在「等批准」，而文件早已 approved/rejected。
-		const disk = loadApproval(this.paths);
-		if (disk) this.approval = disk;
+		this.approval = reconcileApproval(this.paths);
 		return this.approval?.status === "pending" ? this.approval : undefined;
 	}
 
@@ -584,69 +611,103 @@ export class StewardRuntime {
 	 * 落地前照旧复核（额度、重名、容量）：申请是几分钟前立的，花名册可能已经变了。
 	 * 复核不过就把申请标成 rejected（等用户重新发起），并把原因说清楚。
 	 */
-	async approveHire(): Promise<{ ok: boolean; message: string; members: Member[] }> {
-		this.reload();
-		const request = this.pendingApproval();
-		if (!request) return { ok: false, message: "没有待批准的雇佣申请（用 /steward hire 发起）", members: [] };
-
-		const recheck = evaluateHire(this.team, this.config, request.members.length);
-		if (!recheck.allowed) return this.settleRequest(request, "rejected", recheck.reason);
-		const clashes = request.members.filter((m) => this.team.members[m.name]);
-		if (clashes.length > 0) {
-			return this.settleRequest(request, "rejected", `名字已被占用：${clashes.map((c) => c.name).join("、")}`);
+	async approveHire(requestId?: string): Promise<HireResult> {
+		let result: HireResult;
+		try {
+			result = withStateLock(this.paths, () => {
+				this.reload();
+				const request = this.pendingApproval();
+				if (!request || (requestId && request.id !== requestId)) {
+					return { ok: false, message: "这份雇佣申请已不再待批，请用 /steward status 查看最新状态。", members: [] };
+				}
+				const permission = request.applicant && this.managedHireBlock(request.applicant, request.members);
+				if (permission) return this.rejectRequest(request, permission);
+				const recheck = evaluateHire(this.team, this.config, request.members.length);
+				if (!recheck.allowed) return this.rejectRequest(request, recheck.reason);
+				return this.admit(request.members, recheck.reason, request);
+			});
+		} catch (error) {
+			return { ok: false, message: (error as Error).message, members: [] };
 		}
-
-		this.lastApproval = { kind: "hire", member: request.members.map((m) => m.name).join(", "), batch: request.members.map((m) => m.name), requestedAt: request.requestedAt, outcome: "approved", detail: recheck.reason };
-		this.approval = { ...request, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
-		const result = this.admit(request.members, recheck.reason);
-		if (result.ok) saveApproval(this.paths, this.approval);
-		return result;
+		return this.publishHireResult(result);
 	}
 
 	/** 用户拒绝待处理申请：标记终态，团队不动。 */
-	rejectHire(note = "用户拒绝"): { ok: boolean; message: string } {
-		const request = this.pendingApproval();
-		if (!request) return { ok: false, message: "没有待批准的雇佣申请" };
-		this.settleRequest(request, "rejected", note);
-		return { ok: true, message: `已拒绝 ${request.id}：${note}。团队保持为空，可以重新提交编制计划。` };
+	rejectHire(note = "用户拒绝", requestId?: string): { ok: boolean; message: string } {
+		let result: { ok: boolean; message: string };
+		try {
+			result = withStateLock(this.paths, () => {
+				const request = this.pendingApproval();
+				if (!request || (requestId && request.id !== requestId)) {
+					return { ok: false, message: "这份雇佣申请已不再待批，请用 /steward status 查看最新状态。" };
+				}
+				this.rejectRequest(request, note, "user");
+				return { ok: true, message: `已拒绝 ${request.id}：${note}。本批成员未入册。` };
+			});
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+		this.options.onChange?.();
+		return result;
 	}
 
-	private settleRequest(
+	private rejectRequest(
 		request: HireRequest,
-		status: "approved" | "rejected",
 		note: string,
-	): { ok: boolean; message: string; members: Member[] } {
-		this.approval = { ...request, status, decidedAt: Date.now(), ...(status === "rejected" ? { decidedBy: "recheck" as const } : {}), note };
-		saveApproval(this.paths, this.approval);
-		this.options.onChange?.();
+		decidedBy: "user" | "recheck" = "recheck",
+	): { ok: false; message: string; members: Member[] } {
+		const rejected: HireRequest = { ...request, status: "rejected", decidedAt: Date.now(), decidedBy, note };
+		saveApproval(this.paths, rejected);
+		this.approval = rejected;
 		return { ok: false, message: `申请 ${request.id} 未通过：${note}`, members: [] };
 	}
 
 	/** 真正入册（免审与批准共用一条路）。 */
-	private admit(pending: HireRequestMember[], detail: string): { ok: boolean; message: string; members: Member[] } {
-		let hired: Member[];
+	private admit(pending: HireRequestMember[], detail: string, request?: HireRequest): HireResult {
+		const team = structuredClone(this.team);
+		let added: Member[];
 		try {
-			// applyHire = hireMembers + 部门成员索引对齐，单测调同一个函数。
-			hired = applyHire(this.team, this.paths, pending, hireMembers);
+			added = applyHire(team, this.paths, pending, hireMembers);
+		} catch (error) {
+			const reason = (error as Error).message;
+			return request ? this.rejectRequest(request, reason) : { ok: false, message: reason, members: [] };
+		}
+		if (request) for (const member of added) member.hireRequestId = request.id;
+		try {
+			saveTeam(this.paths, team, { requireCurrent: true });
 		} catch (error) {
 			return { ok: false, message: (error as Error).message, members: [] };
 		}
-		this.save();
+		this.team = team;
+		const hired = added.map(({ name }) => team.members[name]!);
+		if (request) {
+			// 花名册和审批都落盘后才触发界面重读。中断时按花名册中的批次 ID 对账。
+			const approved: HireRequest = { ...request, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
+			saveApproval(this.paths, approved);
+			this.approval = approved;
+			const batch = hired.map((member) => member.name);
+			this.lastApproval = { kind: "hire", member: batch.join(", "), batch, requestedAt: request.requestedAt, outcome: "approved", detail };
+		}
 		const personas = new Map(pending.map((p) => [p.name, p.persona?.trim()]));
 		for (const member of hired) {
 			const persona = personas.get(member.name);
 			if (persona) writeMemberPersona(this.paths, member.name, persona);
-			this.wire(member);
-			this.tracker.markAlive(member.name);
 		}
-		this.options.onChange?.();
-
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
 		return {
 			ok: true,
 			message: `hired ${hired.length}: ${who} → ${departmentLabel({ department: pending[0]?.department ?? "" })} (${detail})`,
 			members: hired,
 		};
+	}
+
+	private publishHireResult(result: HireResult): HireResult {
+		for (const member of result.members) {
+			this.wire(member);
+			this.tracker.markAlive(member.name);
+		}
+		this.options.onChange?.();
+		return result;
 	}
 
 
@@ -960,14 +1021,7 @@ export class StewardRuntime {
 		this.options.deliverToBoss(text, this.config.bossDelivery);
 	}
 
-	/**
-	 * 把一条**系统消息**塞进 boss 会话，让它醒过来接着干。
-	 *
-	 * 为什么必须有这个：`/steward approve` 是用户敲的命令，它只改花名册，
-	 * 不会触发 boss 的任何一轮。实测 e2e —— 批准之后 boss 就此坐住，
-	 * 没人告诉它「批下来了，去派活」，于是第一个任务从未派出去（两条断言红）。
-	 * 同理，拒绝之后也要叫醒它去改计划，而不是干等着。
-	 */
+	/** 恢复审批后，把用户的决定送回正在处理计划的 boss 会话。 */
 	announceToBoss(text: string): void {
 		this.options.deliverToBoss(text, this.config.bossDelivery);
 	}
@@ -1595,15 +1649,7 @@ export class StewardRuntime {
 
 	/** 当前任务（`/steward <任务>` 的那句话）。 */
 	setTask(task: string | undefined): void {
-		this.task = task;
-		// 接了新任务就重开草案期：上一个任务确认过的计划不该继续套在新任务上。
-		if (task) {
-			this.phase = "drafting";
-			this.draft = undefined;
-			this.confirmedAt = undefined;
-			this.finished = false;
-		}
-		this.options.onChange?.();
+		this.restoreDraft(undefined, task ? "drafting" : "idle", task);
 	}
 
 	/**
@@ -1694,12 +1740,14 @@ export class StewardRuntime {
 	 * 但已经有一份待批准的申请时不必再立一份（覆盖旧申请等于悄悄改名单）。
 	 */
 	hireBlock(): string | undefined {
-		const phase = this.phaseBlock();
-		if (phase) return phase;
+		return this.phaseBlock() ?? this.pendingHireBlock();
+	}
+
+	private pendingHireBlock(): string | undefined {
 		const pending = this.pendingApproval();
 		if (pending) {
 			const who = pending.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、");
-			return `已经有一份待批准的雇佣申请（${pending.id}：${who}），正在等用户处理。不要重复提交：等用户 /steward approve 或 /steward reject。`;
+			return `已经有一份待批准的雇佣申请（${pending.id}：${who}），正在等用户在审批框处理，暂勿重复提交。`;
 		}
 		return undefined;
 	}
@@ -1758,12 +1806,7 @@ export class StewardRuntime {
 	stageDraft(raw: unknown): { ok: true; draft: PlanDraft } | { ok: false; message: string } {
 		const checked = checkDraft(raw, this.task ?? "");
 		if (!checked.ok) return { ok: false, message: checked.message };
-		this.draft = checked.draft;
-		// 取消之后重新交草案 = 重新开工：把取消标记清掉。
-		this.cancelledAt = undefined;
-		this.phase = "drafting";
-		this.stashDraft(checked.draft);
-		this.options.onChange?.();
+		this.restoreDraft(checked.draft, "drafting");
 		return { ok: true, draft: checked.draft };
 	}
 
@@ -1817,14 +1860,15 @@ export class StewardRuntime {
 	}
 
 	/** 从会话 entry 恢复草案 / 已确认状态（压缩、切树、重启之后）。 */
-	restoreDraft(draft: PlanDraft, phase: DraftPhase): void {
+	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task): void {
 		this.draft = draft;
 		this.phase = phase;
-		if (phase === "confirmed") this.planned = true;
-		// 取消也会被恢复：切树回到「取消那一刻」的分支时，门控必须跟着回去（M4）。
-		if (phase === "cancelled") this.cancelledAt = new Date().toISOString();
-		if (phase === "drafting") this.stashDraft(draft);
-		if (draft.task && !this.task) this.task = draft.task;
+		this.task = task;
+		this.planned = phase === "confirmed";
+		this.finished = false;
+		this.confirmedAt = undefined;
+		this.cancelledAt = phase === "cancelled" ? new Date().toISOString() : undefined;
+		if (draft && phase === "drafting") this.stashDraft(draft);
 		this.options.onChange?.();
 	}
 
@@ -1951,6 +1995,8 @@ export class StewardRuntime {
 }
 
 export { rolePrompt, upOf } from "../prompts/roles.js";
+
+type HireResult = { ok: boolean; message: string; members: Member[] };
 
 function makeTaskId(): string {
 	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
