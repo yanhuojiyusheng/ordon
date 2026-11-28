@@ -17,6 +17,7 @@
  */
 
 import type { Member, MemberStatus, Team } from "../team/types.js";
+import { safeStatusNote } from "./status.js";
 
 /** 块里显示的团队快照。 */
 export interface InjectInput {
@@ -98,7 +99,8 @@ function memberLine(status: MemberStatus, member: Member | undefined, tasks: Map
 	const where = member ? `${member.role}/${member.department || "boss 直属"}` : "?";
 	// 注入块里只给工具名（报告 M13）：参数可能是密钥/用户内容，而这段每轮都进模型。
 	const doing = status.currentToolName ? ` · 正在 ${status.currentToolName}` : "";
-	const note = status.note ? ` · ${status.note}` : "";
+	const summary = safeStatusNote(status.note);
+	const note = summary ? ` · ${summary}` : "";
 	const text = status.taskId ? tasks.get(status.taskId) : undefined;
 	const job = status.taskId ? ` · ${status.taskId}${text ? `(${oneLine(text)})` : ""}` : "";
 	return `- ${who} · ${where} · ${status.state}${doing}${job}${note}`;

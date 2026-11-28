@@ -1083,7 +1083,7 @@ export class StewardRuntime {
 		for (const member of members) {
 			if (!this.team.members[member]) continue;
 			// 受影响成员（进程里已经开过会话的那批）先标 dead，等重放 spawn 成功后恢复 idle。
-			this.tracker.markDead(member, reason);
+			this.tracker.markDead(member);
 		}
 		this.options.onChange?.();
 	}
@@ -1314,9 +1314,9 @@ export class StewardRuntime {
 			if (!active()) return;
 			try {
 				outcome = await this.pool.runTask(target, prompt, undefined, cancellation.signal);
-			} catch (cause) {
+			} catch {
 				if (!active()) return;
-				this.tracker.markDead(target, (cause as Error).message);
+				this.tracker.markDead(target);
 				outcome = await this.pool.runTask(target, prompt, undefined, cancellation.signal);
 			}
 		} catch (error) {
@@ -1337,7 +1337,7 @@ export class StewardRuntime {
 		const reply = outcome.text;
 		const error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
 
-		// 失败只影响「这一轮」，不影响「这个人」：面板回 idle，失败原因写进 note。
+		// 任务失败后回到 idle；状态只保留短摘要，报告保留详细错误。
 		//
 		// 以前这里在 finish() 之后又 markDead()：于是超时/报错的成员在面板上显示成
 		// × （红色 error），看着像进程没了；而且 canTakeUserInput() 会因为 dead 拒绝

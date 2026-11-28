@@ -125,6 +125,13 @@ export function displayWidth(text: string): number {
 	return total;
 }
 
+/** 状态摘要只接受本地生成的短消息。 */
+export function safeStatusNote(note?: string): string | undefined {
+	if (typeof note !== "string") return undefined;
+	if (["已停止", "上一轮中断（进程重启，无法对账）", "成员进程已中断", "last task failed"].includes(note)) return note;
+	return /^(?:last task failed: no settle within |no tokens or tools for )[0-9]+s$/.test(note) ? note : undefined;
+}
+
 /**
  * 落盘前的脱敏（报告 M13）。
  *
@@ -136,11 +143,9 @@ export function displayWidth(text: string): number {
  * 会把密钥写进文件；模型原文也可能带用户内容。内存里那份不动，面板照样看得到。
  */
 export function redactStatus(status: MemberStatus): MemberStatus {
-	const { currentTool: _tool, lastText: _text, recent: _recent, preview: _preview, ...rest } = status;
-	return {
-		...rest,
-		...(status.currentToolName ? { currentToolName: status.currentToolName } : {}),
-	};
+	const { currentTool: _tool, lastText: _text, recent: _recent, preview: _preview, note, ...rest } = status;
+	const safe = safeStatusNote(note);
+	return { ...rest, ...(safe ? { note: safe } : {}) };
 }
 
 /** 预览只保留单行文本。每段边界的空白在追加时合并。 */
@@ -217,7 +222,10 @@ export class StatusTracker {
 	}
 
 	get(name: string): MemberStatus | undefined {
-		return this.states.get(name) ?? getStatus(this.paths, name);
+		const current = this.states.get(name);
+		if (current) return current;
+		const saved = getStatus(this.paths, name);
+		return saved && redactStatus(saved);
 	}
 
 	all(): MemberStatus[] {
@@ -254,7 +262,9 @@ export class StatusTracker {
 				delete existing.currentTool;
 				setStatus(this.paths, redactStatus(existing));
 			}
-			this.states.set(name, existing);
+			const safe = redactStatus(existing);
+			if (safe.note !== existing.note) setStatus(this.paths, safe);
+			this.states.set(name, safe);
 		}
 	}
 
@@ -402,7 +412,7 @@ export class StatusTracker {
 		const status = this.states.get(name);
 		if (!status) return;
 		delete status.taskId;
-		if (note) status.note = note;
+		if (note) status.note = safeStatusNote(note) ?? "last task failed";
 		if (sessionStopped || !this.activeSessions.has(name)) {
 			finishFocusLine(status);
 			status.state = "idle";
@@ -418,11 +428,11 @@ export class StatusTracker {
 	}
 
 	/** 标记死亡（rack 崩了、进程没了）。 */
-	markDead(name: string, note: string): void {
+	markDead(name: string): void {
 		const status = this.states.get(name) ?? { name, state: "dead" as MemberState, lastEventAt: Date.now() };
 		finishFocusLine(status);
 		status.state = "dead";
-		status.note = note;
+		status.note = "成员进程已中断";
 		status.lastEventAt = Date.now();
 		this.activeTools.set(name, 0);
 		this.activeSessions.delete(name);

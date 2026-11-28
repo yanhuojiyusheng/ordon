@@ -2084,6 +2084,15 @@ await check("状态：一轮失败之后成员回 idle（不是 dead），失败
 	// 失败过的成员还能继续接活（以前 dead 会把用户的话退回 boss）。
 	runtime.focusOn("w1");
 	assert(runtime.canTakeUserInput(), "失败过的成员应能继续接活（dead 才该拒）");
+
+	const diagnostic = "raw diagnostic from the rack";
+	runtime.pool.runTask = async () => ({ status: "failed", text: "", error: diagnostic });
+	await runtime.executeTask("t-other-fail", "w1", "另一单", join(paths.reports, "t-other-fail.md"));
+	assert(!getStatus(paths, "w1")?.note?.includes(diagnostic), "原始错误正文不能写进状态文件");
+	assert(!runtime.tracker.get("w1")?.note?.includes(diagnostic), "面板状态只能保留安全的失败摘要");
+	assert(readFileSync(join(paths.reports, "t-other-fail.md"), "utf8").includes(diagnostic), "报告仍保留诊断细节");
+	const legacyStatus = { ...runtime.tracker.get("w1"), note: diagnostic };
+	assert(!buildStewardState({ team: team0, statuses: [legacyStatus] })?.state.includes(diagnostic), "旧状态的原文也不能进入 boss 状态块");
 	runtime.stop();
 });
 
