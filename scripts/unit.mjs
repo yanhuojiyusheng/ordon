@@ -40,6 +40,7 @@ const { stewardPaths, wipeStewardState } = await load("project/paths.js");
 const { evaluateHire } = await load("team/hire.js");
 const { toolsForRole, ROLE_TOOLS } = await load("rack/rack-protocol.js");
 const { DEFAULT_CONFIG } = await load("team/types.js");
+const { loadConfig } = await load("project/config.js");
 const statusModule = await load("workflow/status.js");
 const hostModule = await load("rack/host.js");
 const teamModule = await load("team/team.js");
@@ -1128,6 +1129,13 @@ await check("M10：超长计划能被完整读出（审批框装不下时有 /st
 	assert(shown.includes("第 1 步") && shown.includes("第 30 步"), "/steward plan 应显示当前分支的完整草案");
 });
 
+await check("L2：旧配置里的 approvalTimeoutMs 仍能读，且不再出现在当前配置结构里", async () => {
+	const { dir, paths } = freshProject("config-legacy");
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(paths.config, JSON.stringify({ approvalTimeoutMs: 1000, rackSize: 2 }), "utf8");
+	assert(loadConfig(paths).rackSize === 2, "旧配置里的有效字段仍要读出来");
+	assert(!("approvalTimeoutMs" in DEFAULT_CONFIG), "审批没有时限，配置结构里不该再留这个字段");
+});
 await check("M9：当前分支没草案时，/steward plan 只读展示已确认计划，不复活也不会授权", async () => {
 	const { dir, paths } = freshProject("plan-persisted");
 	mkdirSync(paths.root, { recursive: true });
@@ -2007,7 +2015,7 @@ await check("M3：重启后遗留的 running 标成 interrupted，不再被判 s
 	setStatus(paths, { name: "w1", state: "running", lastEventAt: Date.now() - 600_000, runStartedAt: Date.now() - 600_000, currentTool: "bash" });
 	const tracker = new StatusTracker(
 		paths,
-		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, approvalTimeoutMs: 1000, stallTimeoutMs: 60_000, bossDelivery: "steer" },
+		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, stallTimeoutMs: 60_000, bossDelivery: "steer" },
 		() => {},
 		() => {},
 	);
@@ -2171,7 +2179,7 @@ await check("状态：重启后遗留的 dead 归成 interrupted，不会一直�
 	setStatus(paths, { name: "w1", state: "dead", lastEventAt: Date.now() - 600_000, note: "rack rack-1 exited (code=null, signal=SIGKILL)" });
 	const tracker = new StatusTracker(
 		paths,
-		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, approvalTimeoutMs: 1000, stallTimeoutMs: 60_000, bossDelivery: "steer" },
+		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, stallTimeoutMs: 60_000, bossDelivery: "steer" },
 		() => {},
 		() => {},
 	);

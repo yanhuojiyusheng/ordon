@@ -44,7 +44,6 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 		maxTeamSize: pickNumber("maxTeamSize", 1, true),
 		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
-		approvalTimeoutMs: pickNumber("approvalTimeoutMs", 1, true),
 		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
 		bossDelivery: raw.bossDelivery === "queue" ? "queue" : "steer",
 	};

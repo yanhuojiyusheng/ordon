@@ -181,8 +181,6 @@ export interface StewardConfig {
 	growthApprovalThreshold: number;
 	/** Size threshold for expansion to 10 or more members. */
 	absoluteApprovalThreshold: number;
-	/** 兼容旧配置。雇佣审批没有时限。 */
-	approvalTimeoutMs: number;
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;
 	/**
@@ -203,7 +201,6 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	maxTeamSize: 30,
 	growthApprovalThreshold: 0.3,
 	absoluteApprovalThreshold: 9,
-	approvalTimeoutMs: 300_000,
 	stallTimeoutMs: 120_000,
 	bossDelivery: "steer",
 };
