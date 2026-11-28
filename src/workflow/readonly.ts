@@ -107,7 +107,8 @@ function isReadOnlySegment(segment: string): boolean {
 	if (words.some((w) => /^--(output|out)$/.test(w) || /^--(output|out)=/.test(w))) return false;
 	if (cmd === "yq" && words.some((w) => w === "-i" || w === "--inplace" || w === "--in-place")) return false;
 	if (words.some((w) => w === "-i" || w === "--in-place" || w === "--inplace")) return false;
-	if (cmd === "git" && words.some((w) => w.startsWith("--output"))) return false;
+	// 降级模式也要拦显式启用外部 diff / textconv 的 Git 命令。
+	if (cmd === "git" && words.some((w) => /^--(?:output|ext-diff|textconv)/.test(w.replace(/['"\\]/g, "")))) return false;
 	// `tsc` 只有 --noEmit 才是纯检查；直接 `tsc` 可能按 tsconfig 的 outDir 写文件。
 	if (cmd === "tsc" && !words.includes("--noEmit")) return false;
 	// 藏在参数里的「执行外部命令 / 写文件」开关，白名单档也一并挡掉（沙箱档本来就不用管）：
