@@ -1049,7 +1049,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.source !== "interactive" || !ui?.inMode) return;
 		const focus = runtime?.focus;
 		if (!focus) {
-			// Pi 在输入钩子之后按首字符 / 展开技能和提示词模板。
+			// Pi 先执行扩展命令，剩下的 / 输入在此钩子之后展开技能和提示词模板。
 			if (event.text.startsWith("/")) return;
 			return { action: "transform", text: messageFrom("user", event.text) };
 		}
