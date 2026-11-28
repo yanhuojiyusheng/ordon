@@ -328,10 +328,10 @@ check("界面：不画整屏框、不接管页脚，状态条写清对话对象/
 	const tui = read("src/tui/ui.ts");
 	const frame = read("src/tui/frame.ts");
 	assert(!/class StewardFooter/.test(tui), "StewardFooter 已移除：接管 footer 会盖住 pi 原生页脚");
-	assert(!/ui\.setFooter\(/.test(tui), "不能再调 ctx.ui.setFooter()");
+	assert(!/ui\.setFooter\(/.test(tui) && !/ui\.setStatus\(/.test(tui), "Steward 面板只放在编辑器上方");
 	assert(!/tui\.showOverlay\(/.test(frame), "整屏 overlay 已移除（上沿/两侧竖线）");
 	assert(/export function rule\(/.test(frame), "状态条要靠 frame.ts 的 rule() 画");
-	assert(/NARROW_COLUMNS/.test(tui) && /MAX_RUNNING_ROWS/.test(tui), "窄窗口与「最多两行运行成员」的常量要在");
+	assert(/NARROW_COLUMNS/.test(tui) && /MAX_PANEL_ROWS/.test(tui), "窄终端宽度与成员行数上限要有定义");
 	assert(/对话对象/.test(tui) && /运行/.test(tui), "状态条要写清对话对象与运行数");
 	assert(readme.includes("Pi 原生页脚") || readme.includes("pi 自己的页脚"), "README 要说明页脚必须可见");
 	assert(read("docs/DESIGN.md").includes("不接管页脚"), "DESIGN 要说明为什么不接管页脚");
@@ -387,11 +387,12 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	assert(!/部门只是标签/.test(readme), "README 不该再写「部门只是标签」");
 	const tuiAgents = read("src/tui/AGENTS.md");
 	const runtimeUi = read("src/tui/ui.ts");
-	const rows = /MAX_RUNNING_ROWS = (\d+)/.exec(runtimeUi)?.[1];
-	assert(rows, "ui.ts 要有 MAX_RUNNING_ROWS");
-	const cn = { 1: "一", 2: "两", 3: "三" }[rows] ?? rows;
-	assert(tuiAgents.includes(`最多再加${cn}行运行成员`), `src/tui/AGENTS.md 的运行行数要与 MAX_RUNNING_ROWS=${rows} 一致`);
-	assert(/最多再加两行运行成员/.test(readme), "README 的运行行数要与 MAX_RUNNING_ROWS 一致");
+	const rows = /MAX_PANEL_ROWS = (\d+)/.exec(runtimeUi)?.[1];
+	assert(rows, "ui.ts 要有 MAX_PANEL_ROWS");
+	for (const [label, text] of [["src/tui/AGENTS.md", tuiAgents], ["README", readme]]) {
+		assert(text.includes(`最多 ${rows} 行`), `${label} 的成员行数要与 MAX_PANEL_ROWS 一致`);
+		assert(text.includes("淡色预览"), `${label} 要说明成员输出预览`);
+	}
 	const bossRules = read("src/prompts/rules/boss.md");
 	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(bossRules.includes("常驻部门"), "boss 提示词要写部门是常驻部门");
@@ -412,9 +413,9 @@ check("结案表：门禁表里的统计数字与实测一致", () => {
 	const unitCount = (read("scripts/unit.mjs").match(/^\s*await check\(/gm) ?? []).length;
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
-	assert(table.includes(`| \`pnpm unit\` | ${unitCount} 项全部通过`), `门禁表写的 unit 条数与脚本不一致（应为 ${unitCount}）`);
+	assert(table.includes(`${unitCount} 项单测`), `门禁表写的 unit 条数与脚本不一致（应为 ${unitCount}）`);
 	assert(table.includes(`| \`pnpm check:docs\` | ${docsCount} 项全部通过`), `门禁表写的 check:docs 条数与脚本不一致（应为 ${docsCount}）`);
-	assert(table.includes(`${e2eCount} PASS`), `门禁表写的 e2e 条数与脚本不一致（应为 ${e2eCount}）`);
+	assert(table.includes(`${e2eCount} 项终端验收`), `门禁表写的 e2e 条数与脚本不一致（应为 ${e2eCount}）`);
 	// 「14」这类裸数字容易被顺手改错：至少要求这三行都在。
 	for (const key of ["`pnpm unit`", "`pnpm check:docs`", "`pnpm e2e --budget 340`"]) {
 		assert(table.includes(key), `门禁表缺少 ${key} 这一行`);

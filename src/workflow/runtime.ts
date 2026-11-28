@@ -1929,8 +1929,7 @@ export class StewardRuntime {
 		lastText?: string;
 		/** 最近几句输出（新的在后面），切到某人时显示。 */
 		recent?: string[];
-		/** 虚影是否还新鲜（模型刚说完 / 正在说）。 */
-		ghostFresh?: boolean;
+		preview?: MemberStatus["preview"];
 	}> {
 		this.reload();
 		return Object.values(this.team.members).map((member) => {
@@ -1944,7 +1943,7 @@ export class StewardRuntime {
 				...(status?.currentTool ? { currentTool: status.currentTool } : {}),
 				...(status?.lastText && lastNonEmptyLine(status.lastText) ? { lastText: lastNonEmptyLine(status.lastText) } : {}),
 				...(status?.recent && status.recent.length > 0 ? { recent: status.recent.slice(-FOCUS_LOG_MAX) } : {}),
-				ghostFresh: Boolean(status?.lastText) && Date.now() - (status?.lastTextAt ?? 0) < GHOST_TTL_MS,
+				...(status?.preview ? { preview: status.preview } : {}),
 			};
 		});
 	}
@@ -1979,7 +1978,6 @@ export function lastNonEmptyLine(text: string): string | undefined {
 }
 
 /** 虚影存活时间：模型沉默超过这么久就把右侧那句话淡掉，免得旧结论被当成新进度。 */
-const GHOST_TTL_MS = 60_000;
 /** 成员滚动缓冲最多几条（与 StatusTracker 的 FOCUS_LOG_MAX 对齐）。 */
 const FOCUS_LOG_MAX = 400;
 

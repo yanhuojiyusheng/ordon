@@ -58,7 +58,7 @@ const planModule = await load("workflow/plan.js");
 const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = planModule;
 const uiModule = await load("tui/ui.js");
 const { cleanGhost } = uiModule;
-const { visibleWidth } = await import("@earendil-works/pi-tui");
+const { visibleWidth, sliceByColumn } = await import("@earendil-works/pi-tui");
 const { authorize, hireDepartment, locate, applyHire } = await load("team/authz.js");
 const {
 	createDepartment,
@@ -1134,22 +1134,43 @@ await check("状态条：对话对象、团队人数、运行数都在第一行"
 	assert(member[0].includes("阿岩(w1)"), `成员视图没突出当前对象：${member[0]}`);
 });
 
-await check("状态条：boss 视图最多再加两行运行成员，其余让人去 /steward status", () => {
+await check("状态条：空闲与运行成员都有绿色人名、状态和淡色输出", () => {
 	const rows = [
-		runRow("w1", "阿岩", { currentTool: "bash" }),
-		runRow("w2", "小满", { currentTool: "read" }),
-		runRow("w3", "阿岩三", { currentTool: "grep" }),
+		runRow("w1", "阿岩", { currentTool: "bash", preview: { text: "检查中", start: 0 } }),
+		runRow("w2", "小满", { state: "idle" }),
+		runRow("w3", "老周", { currentTool: "read" }),
 	];
-	const lines = panelOf(rows, undefined).render(100);
-	// 状态条 + 两行运行成员 + 一行「另有 N 人」；不能再多。
-	assert(lines.length === 4, `boss 视图最多四行（状态条 + 两行运行成员 + 另有 N 人），实际 ${lines.length}：${lines.join(" | ")}`);
-	assert(lines[0].includes("3 运行"), `状态条要给出运行数：${lines[0]}`);
-	assert(lines[1].includes("阿岩(w1)") && lines[1].includes("bash"), `第二行应是运行成员与当前动作：${lines[1]}`);
-	assert(lines[2].includes("小满(w2)") && lines[2].includes("read"), `第三行应是第二个运行成员：${lines[2]}`);
-	assert(/另有 1 人在跑/.test(lines[3]), `第四行应提示还有几个人在跑：${lines[3]}`);
-	// 只有一个人跑时不该出现「另有 N 人」。
-	const one = panelOf([runRow("w1", "阿岩", { currentTool: "bash" }), runRow("w2", "小满", { state: "idle" })], undefined).render(100);
-	assert(!one.join(" ").includes("另有"), `一个人跑不该有「另有」：${one.join(" | ")}`);
+	const colors = [];
+	const panel = new PanelForTest({ lines: () => rows }, { fg(color, text) { colors.push([color, text]); return text; } });
+	const lines = panel.render(100);
+	assert(lines.length === 4, "三个人都应显示，各占一行");
+	assert(lines[0].includes("2 运行"), "状态条应给出运行数");
+	assert(lines[1].includes("running · bash") && lines[2].includes("idle"), "左侧有状态和当前工具");
+	assert(rows.every((row) => colors.some(([color, name]) => color === "success" && name.includes(row.codename))), "每个人名都走绿色主题色");
+	assert(colors.some(([color, text]) => color === "dim" && text.endsWith("检查中")), "右侧预览应使用淡色");
+	assert(!lines.join(" ").includes("现在没人干活"), "空闲成员也有自己的行");
+});
+
+await check("虚影：固定区域从右补字、从左退出，并保留最后一帧", () => {
+	const text = "abcdefghijklmnopqrstuvw xyz ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+	const row = runRow("w1", "阿岩", { preview: { text, start: 0 } });
+	let frames = 0;
+	const panel = new PanelForTest({ lines: () => [row] }, themeOfTest, () => frames++);
+	let before;
+	for (let frame = 0; frame < 24; frame++) before = panel.render(60, frame * 40)[1];
+	const extra = " 确认👩‍💻通过。最后一句";
+	row.preview = { text: text + extra, start: 0 };
+	const first = panel.render(60, 960)[1];
+	const finished = panel.render(60, 1_000)[1];
+	assert(first !== before && first !== finished, "一块输出分几帧移入");
+	assert(first.endsWith("确认") && !first.endsWith(extra), "第一帧从右边补首段");
+	assert(sliceByColumn(first, 0, 30) === sliceByColumn(before, 0, 30), "输出不能推动姓名和状态");
+	let last;
+	for (let frame = 26; frame < 44; frame++) last = panel.render(60, frame * 40)[1];
+	assert(last.endsWith(extra) && !last.includes("abcdefghijklmnop"), "新字到右边，早先的字离开左边");
+	assert(visibleWidth(last) === 60, "中文和 emoji 也要占固定列宽");
+	const count = frames;
+	assert(panel.render(60, 60_000)[1] === last && frames === count, "输出停下后原位保留，不再排帧");
 });
 
 await check("状态条：成员视图给几行实时日志，别人只留概览", () => {
@@ -1169,7 +1190,7 @@ await check("状态条：成员视图给几行实时日志，别人只留概览"
 	assert(lines.at(-1).includes("小满"), `末尾应给其他人一句概览：${lines.at(-1)}`);
 });
 
-await check("状态条：窄窗口只留对象与状态，不再撑出屏幕", () => {
+await check("状态条：窄窗口保留名字与状态，不撑出屏幕", () => {
 	const rows = [
 		runRow("w1", "阿岩", {
 			currentTool: "bash",
@@ -1182,9 +1203,10 @@ await check("状态条：窄窗口只留对象与状态，不再撑出屏幕", (
 	for (const width of [40, 59]) {
 		for (const focus of ["w1", undefined]) {
 			const lines = panelOf(rows, focus).render(width);
-			assert(lines.length === 1, `${width} 列下应只剩一行状态条，实际 ${lines.length} 行`);
-			assert(lines[0].includes("对话对象"), `${width} 列下状态条要留住对话对象：${lines[0]}`);
-			assert(displayWidth(lines[0]) <= width, `${width} 列下状态条超宽（${displayWidth(lines[0])}）：${lines[0]}`);
+			assert(lines.length === (focus ? 1 : 3), `${width} 列下：聚焦折叠日志，boss 保留两行成员`);
+			assert(lines[0].includes("对话对象"), `${width} 列下要保留对话对象`);
+			assert(lines.every((line) => visibleWidth(line) <= width), `${width} 列下成员面板超宽`);
+			if (!focus) assert(lines[1].includes("阿岩") && lines[1].includes("running") && lines[2].includes("小满") && lines[2].includes("idle"), "窄窗优先留人名及状态");
 		}
 	}
 });
@@ -1206,6 +1228,10 @@ await check("虚影：工具开始后不清空（否则干活那几分钟面板�
 	tracker.observe("w1", { kind: "tool_start", tool: "bash" });
 	assert(tracker.get("w1")?.lastText?.includes("核对"), "工具开始后虚影不该被清空");
 	assert(tracker.get("w1")?.currentTool === "bash", "工具名仍要显示");
+	tracker.observe("w1", { kind: "text_delta", text: "确认。再核对！" });
+	tracker.finish("w1");
+	assert(tracker.get("w1").preview.text === "先核对 README 的原文 确认。再核对！", "预览跨工具与句末标点延续");
+	assert(getStatus(stewardPaths(dir), "w1").preview === undefined, "连续输出原文不能落盘");
 });
 
 await check("滚动窗口：行数恒定（多一行都不给，否则 alt-screen 会整屏重排=闪）", () => {
@@ -2784,7 +2810,6 @@ await check("M9：编辑器提示行也按宽度裁（窄终端下不再撑出�
 	// 整个 TUI 上下文才能跑，这里按本仓库既有做法断言源码调用点）。
 	const source = readFileSync(join(root, "src/tui/ui.ts"), "utf8");
 	assert(source.includes("const clipped = clipDisplay(` ${hint}`, width);"), "编辑器提示行没有走 clipDisplay");
-	assert(source.includes("out.push(paint(color, clipDisplay(` ${icon}"), "运行成员行没有按显示宽度裁");
 	assert(!/truncateToWidth\(body, room/.test(source), "窗口正文仍在用 truncateToWidth（不走显示宽度算法）");
 });
 

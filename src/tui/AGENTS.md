@@ -4,7 +4,7 @@
 
 ## 文件与约定
 
-- [ui.ts](ui.ts) 管理输入与编辑器上方的状态面板：第一行固定「对话对象 · 人数 · 运行数」，boss 视图最多再加两行运行成员（`MAX_RUNNING_ROWS = 2`），切到成员时铺固定 8 行实时日志。**不画整屏框、不接管页脚** —— pi 原生页脚必须始终可见。
+- [ui.ts](ui.ts) 管理编辑器和上方面板。概览下最多 12 行成员，绿色名字后显示状态，右侧淡色预览按显示列向左滚动。窄屏优先留姓名和状态。聚焦时显示固定 8 行实时日志。Pi 原生页脚独立保留。
 - [frame.ts](frame.ts) 只留 `rule(width, left, right)`：画那一条 `─ label ─── right ─`。
 - [focus-log.ts](focus-log.ts) 处理成员日志的换行和滚动（`FOCUS_WINDOW_ROWS` 固定行数，否则 alt-screen 每帧重排会闪）。
 - [dialog.ts](dialog.ts) 收集计划确认、修改或取消的选择。无交互界面时返回 `refine`。

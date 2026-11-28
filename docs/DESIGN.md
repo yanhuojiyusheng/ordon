@@ -153,17 +153,15 @@
 - **状态条**：`ctx.ui.setWidget("steward-panel", …, { placement: "aboveEditor" })`，第一行恒为
   `─ steward · 对话对象 <boss|代号(名)> · N 人 · M 运行 ───── esc 退出 ─`（`src/tui/frame.ts` 的 `rule()`；
   中文按 2 列算宽度，超宽先各留一半再裁）。
-- **任务名**走 `ctx.ui.setStatus("steward", …)` 那一行（`steward · N 成员 · M 运行中 · 对话对象 X · <任务>`）：
-  面板第一行塞不下它，而「这轮在干什么」是用户最常确认的东西。
-- **boss 视图**：状态条之下最多 `MAX_RUNNING_ROWS = 2` 行运行成员（每行一个：代号 + 当前工具 + 最新一句），
-  多出来的写 `… 另有 N 人在跑（/steward status 看全部）`。面板一旦变成名单就会把聊天区挤掉。
+- **任务名**在概览行有空间时一同显示。
+- **boss 视图**：最多 12 行成员，空闲与运行成员均有一行。左侧显示绿色人名、状态与当前工具。
+  右侧固定列宽绘制淡色预览，按显示列向左滚动，输出结束后停在最后一段。预览原文只保留在内存。
+  完整名单可用 `/steward status` 查看。
 - **成员视图**（`/steward switch <name>`）：头部 `● 代号(名) · role/部门 · 状态 · 工具`，接着
   `FOCUS_WINDOW_ROWS = 8` 行实时日志（`focusWindow()` 往上滚，正在写的那行用 `▸ ` 标，首行带 `↑ N 行`），
   再一条分隔线与「其他人一行概览」。**固定行数**：行数一变 alt-screen 就要整屏重排，屏幕会闪。
-- **窄窗口**（`< NARROW_COLUMNS = 60`）：只留状态条那一行 —— 先保住「在跟谁说话、几个人在动」。
-- **编辑器**：accent 边框（`setEditorComponent`；注意自定义 editor 会覆盖 `borderColor`，要在 factory 里重设）。
-- 退出模式：`setWidget(undefined)` + `setStatus(undefined)` + 还原原编辑器；不碰 footer（本来就没改过它）。
-- `esc` **无条件退出模式**，后台任务继续跑完，报告照旧写。
+- **窄窗口**优先保留姓名及状态，聚焦日志在 60 列以下折叠。
+- **编辑器**：用主题边框色区分 boss 和成员，输入时按 `Esc` 卸载面板并还原编辑器。后台任务继续运行。
 
 ## 命令
 
@@ -183,7 +181,7 @@
 boss 的权力边界分两层：
 
 - **计划前**：草案期 / 取消后拦 `write` / `edit`（`runtime.blockedFromEditing()`），`hire` / `talk` 同样被拦；`bash` 走 `shellGate()`——沙箱可用时全部套只读沙箱（`bwrap`）跑，沙箱不可用则只放行白名单（降级）。
-- **计划后**。boss 可以亲自执行计划内的步骤。`shouldWarnSelfEdit()` 只在允许修改且没有已确认计划时触发面板提示和报告计数。
+- 计划确认后，boss 可以亲自执行计划内的步骤。`shouldWarnSelfEdit()` 只在允许修改且没有已确认计划时累加报告计数。
 - 报告里带计数；提示词写明：用户是唯一权威，任何自认为不可逆的动作先问用户。
 
 ## 不在本轮范围

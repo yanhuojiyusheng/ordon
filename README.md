@@ -65,7 +65,7 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
   白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
   沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只放行明显只读命令（`isReadOnlyCommand()`），其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
 - **必须组建团队**。花名册为空时，计划列出首批拟聘成员和分工。计划确认后用 `hire` 申请首次雇佣，成员入册后再实施；**审批没有时限**，切会话、重启 Pi 都不影响，用户回来批了才算数。已有团队跨任务复用，新增成员按阈值审批。
-- **boss 可以亲自执行**。计划步骤可指定 `owner: "boss"`，boss 可以亲自调研、修改、审查和验证。已有团队且本次任务由 boss 负责时，计划可以填写 `members: []`。确认后执行计划内步骤不会触发 `runtime.shouldWarnSelfEdit()` 对应的提示和计数。
+- **boss 可以亲自执行**。计划步骤可指定 `owner: "boss"`，boss 可以亲自调研、修改、审查和验证。已有团队且本次任务由 boss 负责时，计划可以填写 `members: []`。确认后执行计划内步骤不会计入 `runtime.shouldWarnSelfEdit()` 对应的报告统计。
 - **Esc = 继续聊**（不是取消）：草案留在会话 entry 与 `.pi/steward/plan.draft.md` 里，改完再交一次即可。
 - **取消是终态**：点「取消」后改文件 / hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
   要重新开工得再交一份新草案；草案正文留在 `plan.draft.md` 里，方便说「刚才那版改成 X」。
@@ -124,7 +124,8 @@ worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支
 
 ```
 ─ steward · 对话对象 boss · 2 人 · 1 运行 ────────────────── esc 退出 ─
-  ● 阿岩(w1) · edit README.md · 正在核对第二段…
+  ● 阿岩(w1) · running · edit README.md                      正在核对第二段
+  ○ 小满(w2) · idle
    … 原生聊天区（表格、代码块、工具调用都还是 pi 原生渲染）…
    ↑15k ↓1.6k R21k CH45.0% $0.048 1.9%/500k (auto)            (magpie)
 ```
@@ -132,14 +133,13 @@ worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支
 - **不画整屏框、也不接管 footer**：status 行贴在编辑器上方（`setWidget(…, {placement:"aboveEditor"})`），
   pi 自己的页脚（路径/分支/token/上下文/模型）始终露着 —— 早先那一版用整屏 overlay + `setFooter`
   把屏幕包成粗框，页脚就看不见了。聊天区一行不改（逐条消息加竖线会破坏 markdown）。
-- 第一行固定是「对话对象 · 团队人数 · 运行数」。任务名在 `setStatus` 那一行（`steward · N 成员 · … · <任务>`）。
-- boss 视图在状态条之外最多再加两行运行成员（每行一个：成员 + 当前工具 + 最新一句），
-  更多就写 `… 另有 N 人在跑`，完整名单用 `/steward status`。
+- 概览行显示对话对象、团队人数和运行数，宽度充足时也显示任务名。
+- boss 视图显示空闲和运行成员，最多 12 行。左侧是绿色人名、状态、当前工具，右侧淡色预览固定宽度，
+  新字从右端进入，旧字从左端退出。输出停下后保留最后一段。完整名单用 `/steward status`。
 - 切到某个成员（`/steward switch <name>`）时状态条跟着变，下面铺他的实时日志：固定 8 行、内容往上滚，
   正在写的那一行用 `▸` 标出来。
-- 窄窗口（< 60 列）只留状态条那一行：先保住「在跟谁说话、几个人在动」。编辑器换成 accent 边框。
-- `esc` **无条件**退出模式，正在跑的活不受影响。
-- boss 在没有已确认计划的情况下进行零散修改时，状态行会显示 `! boss 亲自动手：edit README.md`，15 秒后消失。
+- 窄窗口优先保留人名和状态，按显示列裁切工具和预览。聚焦日志在 60 列以下折叠。
+- 在输入框按 `Esc` 退出模式，后台任务继续运行。
 
 ## 角色（工具集是硬限制，不靠 prompt 自律）
 
@@ -173,7 +173,7 @@ worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支
 `.pi/steward/status/<name>.json` 是明文文件，所以落盘前会剥掉两类东西：
 
 - `currentTool`（人话版，含参数，例如 `bash export TOKEN=… && curl …`）→ 只留 `currentToolName`（`bash`）；
-- `lastText` / `recent`（模型原文）→ 全部丢掉。
+- `lastText` / `recent` / `preview`（模型原文）→ 全部丢掉。
 
 内存里那份不剥，面板与 `/steward` 状态里照样看得到人话；只有**磁盘**和**每轮注入块**里没有参数。
 理由：`bash export TOKEN=…` 等于把密钥写进仓库；注入块每轮都进模型上下文，参数里的用户内容会一路跟着走。

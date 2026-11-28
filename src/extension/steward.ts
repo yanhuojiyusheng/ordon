@@ -701,11 +701,8 @@ export default function (pi: ExtensionAPI) {
 			if (gate) return gate;
 			return undefined;
 		}
-		// 只提醒并记录没有已确认计划时发生的零散修改。
-		if (runtime?.shouldWarnSelfEdit()) {
-			runtime.noteSelfEdit(name, path);
-			ui?.flashSelfEdit(name, path);
-		}
+		// 记录没有已确认计划时发生的零散修改，供 boss 的运行状态使用。
+		if (runtime?.shouldWarnSelfEdit()) runtime.noteSelfEdit(name, path);
 		return undefined;
 	});
 

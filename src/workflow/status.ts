@@ -12,7 +12,7 @@ import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js"
  * 只有「工具时钟为 0」且「token 时钟超时」才算卡死。工具在跑的时候再久也不算——
  * 那可能只是一条很慢的 `pnpm test`。这一条就是整个判定的核心，别把两个时钟合并。
  */
-/** 虚影最多留多少个字符（一句话的长度，够看出在干什么就行）。 */
+/** 连续预览及每句聚焦日志最多保留的 UTF-16 单元数。 */
 export const GHOST_TEXT_MAX = 200;
 /** 滚动缓冲最多留几条（切到某个成员时显示这几条）。 */
 export const GHOST_LOG_MAX = 6;
@@ -134,17 +134,23 @@ export function displayWidth(text: string): number {
  *
  * 留在磁盘上的只有「谁、什么状态、跑的是哪个工具、taskId、时间」：
  *   - `currentTool`（含参数的完整命令）→ 只留 `currentToolName`；
- *   - `lastText` / `recent`（模型原文）→ 全部丢掉。
+ *   - `lastText` / `recent` / `preview`（模型原文）→ 全部丢掉。
  *
  * 为什么这不是「少存一点」而是必须：status json 是明文，`bash: export TOKEN=…`
  * 会把密钥写进文件；模型原文也可能带用户内容。内存里那份不动，面板照样看得到。
  */
 export function redactStatus(status: MemberStatus): MemberStatus {
-	const { currentTool: _tool, lastText: _text, recent: _recent, ...rest } = status;
+	const { currentTool: _tool, lastText: _text, recent: _recent, preview: _preview, ...rest } = status;
 	return {
 		...rest,
 		...(status.currentToolName ? { currentToolName: status.currentToolName } : {}),
 	};
+}
+
+function appendPreview(status: MemberStatus, delta: string): void {
+	const combined = (status.preview?.text ?? "") + delta;
+	const text = combined.slice(-GHOST_TEXT_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+	status.preview = { text, start: (status.preview?.start ?? 0) + combined.length - text.length };
 }
 
 export class StatusTracker {
@@ -237,6 +243,8 @@ export class StatusTracker {
 			runStartedAt: now,
 			...(taskId ? { taskId } : {}),
 		};
+		const preview = this.states.get(name)?.preview;
+		if (preview) status.preview = preview;
 		this.activeTools.set(name, 0);
 		this.stuckWarned.delete(name);
 		this.flush(status);
@@ -274,8 +282,8 @@ export class StatusTracker {
 				const tool = String(event.tool ?? "?");
 				status.currentTool = describeTool(tool, event.args);
 				status.currentToolName = toolNameOnly(tool);
-				// 工具开始后**不清空**虚影：清空会让整段时间面板一片空白，用户以为没在干活。
-				// 也不刷新 lastTextAt——话是刚才说的，超过 GHOST_TTL_MS 自然淡掉。
+				// 工具执行时保留预览，下一段输出与上一段留一个空格。
+				if (status.preview) appendPreview(status, " ");
 				status.lastEventAt = now;
 				// 工具一动，之前的静默就作废了。
 				if (status.state === "stuck") status.state = "running";
@@ -297,9 +305,8 @@ export class StatusTracker {
 			case "text_delta": {
 				status.lastEventAt = now;
 				const delta = String(event.text ?? "");
-				// 虚影只显示**正在写的那一句**：遇到句末标点或换行就把前面丢掉。
-				// 以前存整段累积再取末行，面板显示的其实是几百字之前的开场白。
-				// 上一句已经写完（或刚换了阶段）：从空串重新开始，绝不拼在旧句子后面。
+				if (delta) appendPreview(status, delta);
+				// 聚焦日志按句分行。右侧预览单独保存连续输出，跨句也能滚动。
 				let tail = status.streaming ? (status.lastText ?? "") : "";
 				for (const ch of delta) {
 					if (ch === "\n" || ch === "。" || ch === "！" || ch === "？" || ch === "." || ch === "!" || ch === "?") {
@@ -314,8 +321,6 @@ export class StatusTracker {
 				}
 				status.streaming = tail.trim().length > 0;
 				status.lastText = tail.trimStart();
-				// 记下最后一句吐字的时间：面板据此把「很久没说话」的虚影淡掉。
-				status.lastTextAt = now;
 				if (status.state === "stuck") status.state = "running";
 				this.stuckWarned.delete(name);
 				break;

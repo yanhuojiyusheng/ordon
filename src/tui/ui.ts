@@ -1,6 +1,6 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { matchesKey } from "@earendil-works/pi-tui";
+import { matchesKey, replaceControlCharacters, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
@@ -9,14 +9,11 @@ import { clipDisplay } from "../workflow/status.js";
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
 const PANEL_KEY = "steward-panel";
-/**
- * boss 视图在状态条之外最多再加两行运行成员：行/人 + 当前动作，完整名单走 `/steward status`。
- * 完整名单走 `/steward status`——面板不是名单，它的作用是「一眼看出现在谁在动」。
- */
-/** boss 视图最多显示几个「正在跑」的人（一行一个，`… 另有 N 人` 不算在内）。 */
-const MAX_RUNNING_ROWS = 2;
-/** 窄窗口：只剩「对话对象 + 状态」一行，其余全让给聊天区。 */
+const MAX_PANEL_ROWS = 12;
+/** 聚焦日志在窄窗口折叠，名单仍显示姓名和状态。 */
 const NARROW_COLUMNS = 60;
+const PREVIEW_FRAME_MS = 40;
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
  * 两次手动重绘的最小间隔（毫秒）。
@@ -51,19 +48,13 @@ function stateStyle(state: string): { icon: string; color: string } {
  *
  * 前台会话本身就是 boss，因此「进入模式」只改外观与提示注入：
  * 编辑器上方一条状态行（`─ steward · 对话对象 boss · N 人 · M 运行 ─────`），
- * boss 视图最多再加两行运行成员，成员视图加几行实时日志；编辑器边框染成 accent 色。
- *
- * **不画整屏粗框、也不接管 footer**：pi 自己的页脚（路径/分支/token/上下文/模型）必须
- * 始终可见。早先那一版用整屏 overlay + `setFooter` 把屏幕包成粗框，页脚就被盖掉了。
- * 退出时把状态行与编辑器一起还原。
+ * boss 视图显示成员名单及滚动预览，成员视图显示实时日志。
+ * Pi 自己的页脚始终保留，退出时移除面板并还原编辑器。
  */
 export class StewardUI {
 	private active = false;
 	private tui: TUI | undefined;
 	private previousEditor: EditorFactory | undefined;
-	/** boss 亲自动手的临时警示（15 秒后消失）。 */
-	private warning: string | undefined;
-	private warningTimer: ReturnType<typeof setTimeout> | undefined;
 	/** 当前编辑器（切换焦点时要改边框色）。 */
 	private editor: StewardEditor | undefined;
 	/** 上次手动重绘的时刻（节流用）。 */
@@ -91,17 +82,19 @@ export class StewardUI {
 		if (task) this.pi.sendUserMessage(task);
 	}
 
-	/** 退出模式：还原编辑器与状态行；boss 会话保持在线。 */
+	/** 退出模式，移除面板并还原编辑器。 */
 	exit(): void {
 		if (!this.active) return;
 		this.active = false;
+		if (this.renderTimer) clearTimeout(this.renderTimer);
+		this.renderTimer = undefined;
 		const ctx = this.getCtx();
-		if (!ctx) return;
-		ctx.ui.setWidget(PANEL_KEY, undefined);
-		ctx.ui.setEditorComponent(this.previousEditor);
+		ctx?.ui.setWidget(PANEL_KEY, undefined);
+		ctx?.ui.setEditorComponent(this.previousEditor);
 		this.previousEditor = undefined;
-		ctx.ui.setStatus("steward", undefined);
+		this.editor = undefined;
 		this.tui?.requestRender();
+		this.tui = undefined;
 	}
 
 	/** 重新挂上面板（退出后 `/steward attach`，或 `--set-mode`）。 */
@@ -113,62 +106,23 @@ export class StewardUI {
 		this.refresh();
 	}
 
-	/** boss 亲自动手：底部状态行亮一行警示，十几秒后自己消失。 */
-	flashSelfEdit(tool: string, path?: string): void {
-		this.warning = `! boss 亲自动手：${tool}${path ? ` ${path}` : ""}`;
-		if (this.warningTimer) clearTimeout(this.warningTimer);
-		this.warningTimer = setTimeout(() => {
-			this.warning = undefined;
-			this.refresh();
-		}, 15_000);
-		this.refresh();
-	}
-
-	/**
-	 * 状态变化后重绘。
-	 *
-	 * 只调 `setStatus`（它内部已经 `ui.requestRender()`，见
-	 * `packages/coding-agent/src/modes/interactive/interactive-mode.ts:2530-2533`），
-	 * 不再自己 `requestRender()`：成员流式输出时每来一个 token 就重绘会把 TUI 拖慢。
-	 */
 	refresh(): void {
 		if (!this.active) return;
-		const ctx = this.getCtx();
-		if (!ctx) return;
-		const rows = this.runtime.lines();
-		const running = rows.filter((row) => row.state === "running").length;
-		const focus = this.runtime.focus;
-		const who = focus ? (rows.find((r) => r.name === focus)?.codename ?? focus) : "boss";
-		// 状态行带任务名：面板第一行只留「对话对象/人数/运行数」（挤不下任务名），
-		// 而「这轮在干什么」是用户最常确认的一件事，所以放到 setStatus 那一行。
-		const task = this.runtime.currentTask;
-		const head = `steward · ${rows.length} 成员 · ${running} 运行中 · 对话对象 ${who}${task ? ` · ${task}` : ""}`;
-		ctx.ui.setStatus("steward", this.warning ? `${head} · ${this.warning}` : head);
-		// 边框跟着焦点换色：焦点变化必须一眼可见，否则用户会在错的人身上打字。
-		this.editor?.setFocusTint(focus ? "success" : "accent");
+		this.editor?.setFocusTint(this.runtime.focus ? "success" : "accent");
 		this.renderPanel();
 	}
 
-	/**
-	 * 让面板重画（虚影靠它）。
-	 *
-	 * `setStatus` 只在文字变了才 requestRender；成员只是在吐字时状态行一个字都不变，
-	 * 于是面板永远停在上一帧——用户看到的「虚影压根没有」就是这么来的。
-	 * 这里自己 requestRender，但按 `RENDER_MIN_GAP_MS` 节流：成员每来一个 token 都重绘
-	 * 会把整个 TUI 拖慢（一次重绘要重排整个聊天区）。
-	 */
-	private renderPanel(): void {
+	/** 合并流式更新与动画帧，避免每个 token 重排一次终端。 */
+	private renderPanel(delay = 0): void {
 		const tui = this.tui;
-		if (!tui) return;
+		if (!this.active || !tui || this.renderTimer) return;
 		const now = Date.now();
-		const wait = RENDER_MIN_GAP_MS - (now - this.lastRenderAt);
+		const wait = Math.max(delay, RENDER_MIN_GAP_MS - (now - this.lastRenderAt));
 		if (wait <= 0) {
 			this.lastRenderAt = now;
 			tui.requestRender();
 			return;
 		}
-		// 已排了一次就等它，不要每个 token 都排一个定时器。
-		if (this.renderTimer) return;
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
 			this.lastRenderAt = Date.now();
@@ -207,14 +161,12 @@ export class StewardUI {
 			return this.editor;
 		});
 
-		// 状态条贴编辑器上方（widget）：带任务/对话对象/人数/运行数，之外最多再加两行运行成员。
-		// 不画整屏框 —— 那样会盖住 pi 自己的页脚，而页脚（路径/分支/token/上下文/模型）
-		// 才是用户真正需要一直看见的东西。右下角被 pi 自己的 hint 占着，所以走 widget 而不是 footer。
+		// 成员名单和状态都画在输入框上方。
 		ctx.ui.setWidget(
 			PANEL_KEY,
 			(tui, theme) => {
 				this.tui = tui;
-				return new StewardPanel(this.runtime, theme);
+				return new StewardPanel(this.runtime, theme, () => this.renderPanel(PREVIEW_FRAME_MS));
 			},
 			{ placement: "aboveEditor" },
 		);
@@ -308,26 +260,17 @@ export class StewardEditor extends CustomEditor {
 	}
 }
 
-/**
- * 状态条（贴在编辑器上方）。
- *
- * 三条产品约束决定了它的形状：
- *  1. **对话对象、团队人数、运行数必须在**：这三样回答「我在跟谁说话、家里几个人在动」，
- *     缺了任何一样用户就得敲 `/steward status` 才知道。
- *  2. **boss 视图最多加两行运行成员**：状态条之下每行一个「在跑的人 + 当前动作」。完整名单走
- *     `/steward status`；面板一旦变成名单就会把聊天区挤掉。
- *  3. **成员视图突出当前对象 + 几行实时日志**：切到某个成员时用户看的是它的输出，
- *     别人只留一句概览。
- *
- * 窄窗口（< `NARROW_COLUMNS`）只留一行「对象 + 人数 + 运行数」：先留住最要紧的。
- */
+/** 输入框上方的团队概览、成员预览和聚焦日志。 */
 export class StewardPanel implements Component {
+	private previews = new Map<string, { end: number; nextFrameAt: number }>();
+
 	constructor(
 		private readonly runtime: StewardRuntime,
 		private readonly theme: Theme,
+		private readonly requestFrame?: () => void,
 	) {}
 
-	render(width: number): string[] {
+	render(width: number, now = Date.now()): string[] {
 		const paint = (color: string, text: string) => {
 			try {
 				return this.theme.fg(color as never, text);
@@ -342,14 +285,13 @@ export class StewardPanel implements Component {
 		const running = rows.filter((row) => row.state === "running");
 		const out: string[] = [];
 
-		// 第一行：对话对象 + 团队人数 + 运行数。窄窗口只剩这一行。
 		const who = focused ? `${focused.codename}(${focused.name})` : "boss";
-		const head = ` steward · 对话对象 ${who} · ${rows.length} 人 · ${running.length} 运行`;
+		const task = width >= NARROW_COLUMNS ? this.runtime.currentTask : undefined;
+		const head = ` steward · 对话对象 ${who} · ${rows.length} 人 · ${running.length} 运行${task ? ` · ${task}` : ""}`;
 		out.push(paint("accent", rule(width, ` ${head} `, " esc 退出 ")));
-		if (width < NARROW_COLUMNS) return out;
 
-		// 成员视图：突出当前对象 + 几行实时日志（固定行数，否则 alt-screen 每帧重排会闪）。
 		if (focused) {
+			if (width < NARROW_COLUMNS) return out;
 			const { icon, color } = stateStyle(focused.state);
 			const tool = focused.currentTool ? ` · ${focused.currentTool}` : "";
 			out.push(
@@ -384,21 +326,58 @@ export class StewardPanel implements Component {
 			return out;
 		}
 
-		// boss 视图：状态条之下最多 `MAX_RUNNING_ROWS` 行运行成员，再多只留一行「另有 N 人」。
-		if (running.length === 0) {
-			out.push(paint("muted", clipDisplay(rows.length === 0 ? " 还没有成员 · 让 boss 先出编制计划再招人" : " 现在没人干活", width)));
-			return out;
+		const shown = rows.slice(0, MAX_PANEL_ROWS);
+		const visibleNames = new Set(shown.map((row) => row.name));
+		for (const name of this.previews.keys()) {
+			if (!visibleNames.has(name)) this.previews.delete(name);
 		}
-		const shown = running.slice(0, MAX_RUNNING_ROWS);
+		if (!shown.length) out.push(paint("muted", clipDisplay(" 还没有成员 · 让 boss 先出编制计划再招人", width)));
+
+		const previewWidth = Math.max(0, Math.min(Math.floor(width * 0.55), width - 30));
+		const memberWidth = previewWidth ? width - previewWidth - 2 : width;
+		let animating = false;
 		for (const row of shown) {
 			const { icon, color } = stateStyle(row.state);
-			const tool = row.currentTool ? ` · ${row.currentTool}` : "";
-			const rest = row.lastText && row.ghostFresh !== false ? ` · ${cleanGhost(row.lastText)}` : "";
-			out.push(paint(color, clipDisplay(` ${icon} ${row.codename}(${row.name})${tool}${rest}`, width)));
+			const status = truncateToWidth(` · ${row.state}`, Math.max(1, memberWidth - 1));
+			const name = truncateToWidth(` ${icon} ${row.codename}(${row.name})`, Math.max(1, memberWidth - visibleWidth(status)));
+			const toolRoom = memberWidth - visibleWidth(name) - visibleWidth(status);
+			const tool = row.currentTool && toolRoom >= 8
+				? truncateToWidth(` · ${replaceControlCharacters(stripTerminalSequences(row.currentTool))}`, toolRoom)
+				: "";
+			const prefix = paint("success", name) + paint(color, status + tool);
+			const preview = row.preview && previewWidth ? this.advancePreview(row.name, row.preview, now) : undefined;
+			if (!preview) {
+				out.push(prefix);
+				continue;
+			}
+			animating ||= preview.pending;
+			const tail = sliceByColumn(preview.text, Math.max(0, visibleWidth(preview.text) - previewWidth), previewWidth, true);
+			const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
+			const padding = " ".repeat(previewWidth - visibleWidth(tail));
+			out.push(prefix + " ".repeat(space) + paint("dim", padding + tail));
 		}
-		const hidden = running.length - shown.length;
-		if (hidden > 0) out.push(paint("dim", clipDisplay(` … 另有 ${hidden} 人在跑（/steward status 看全部）`, width)));
+		if (animating) this.requestFrame?.();
+		const hidden = rows.length - shown.length;
+		if (hidden > 0) out.push(paint("dim", clipDisplay(` … 另有 ${hidden} 位成员（/steward status 看全部）`, width)));
 		return out;
+	}
+
+	private advancePreview(name: string, { text, start }: NonNullable<PanelRow["preview"]>, now: number): { text: string; pending: boolean } {
+		const state = this.previews.get(name) ?? { end: start, nextFrameAt: 0 };
+		let end = Math.max(0, Math.min(text.length, state.end - start));
+		if (end < text.length && now >= state.nextFrameAt) {
+			const segments = graphemes.segment(text);
+			// 大块输出分帧移入，同时让落后的预览尽快追上最新一句。
+			const count = Math.max(3, Math.ceil((text.length - end) / 12));
+			for (let i = 0; i < count && end < text.length; i++) {
+				const next = segments.containing(end);
+				end = next ? next.index + next.segment.length : text.length;
+			}
+			state.nextFrameAt = now + PREVIEW_FRAME_MS;
+		}
+		state.end = start + end;
+		this.previews.set(name, state);
+		return { text: cleanGhost(text.slice(0, end)), pending: end < text.length };
 	}
 
 	invalidate(): void {}
@@ -415,13 +394,12 @@ export interface PanelRow {
 	lastText?: string;
 	/** 最近几句输出（新的在后面），只在聚焦某成员时展开显示。 */
 	recent?: string[];
-	/** 虚影是否还新鲜（超过 GHOST_TTL_MS 就淡掉）。 */
-	ghostFresh?: boolean;
+	preview?: { text: string; start: number };
 }
 
 /** 把一段模型输出压成一行，去掉 markdown 标记与多余空白。 */
 export function cleanGhost(text: string): string {
-	return text
+	return replaceControlCharacters(stripTerminalSequences(text))
 		.replace(/[`*_#>|]/g, "")
 		.replace(/\s+/g, " ")
 		.trim();

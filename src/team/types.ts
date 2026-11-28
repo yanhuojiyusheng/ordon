@@ -145,10 +145,10 @@ export interface MemberStatus {
 	currentTool?: string;
 	/** 落盘/注入用的工具名（`bash`、`edit` …），不含参数。 */
 	currentToolName?: string;
-	/** 正在输出的这一句（面板右侧虚影），只留尾部一句。 */
+	/** 聚焦日志正在输出的这一句。 */
 	lastText?: string;
-	/** Epoch ms of the last `text_delta` (面板据此判断虚影是否过期). */
-	lastTextAt?: number;
+	/** 面板预览的连续文本。start 是裁剪前的 UTF-16 偏移，原文只留内存。 */
+	preview?: { text: string; start: number };
 	/**
 	 * 最近几条输出（含正在写的这一句），新的在后面。
 	 *
