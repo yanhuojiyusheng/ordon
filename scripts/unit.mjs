@@ -4275,6 +4275,18 @@ await check("L3：显示宽度与 pi-tui 一致（emoji、变体选择符和 ANS
 	assert(clipDisplay("中文字很长的预览", 5).length === 3 && displayWidth(clipDisplay("中文字很长的预览", 5)) === 5, "裁切后总宽不超过限额");
 });
 
+await check("L4：状态锁的回调必须是同步的（async 一 await 就提前解锁）", async () => {
+	const source = readFileSync(new URL("../src/project/lock.ts", import.meta.url), "utf8");
+	assert(source.includes("run: () => T & NotPromise<T>"), "签名应当用 NotPromise 挡住 async 回调");
+	assert(source.includes("type NotPromise<T>"), "要有拒绝 thenable 的类型工具");
+	for (const file of ["team/team.ts", "team/approval.ts", "workflow/runtime.ts", "workflow/handover.ts", "workflow/worktree.ts", "project/paths.ts"]) {
+		const text = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+		for (const match of text.matchAll(/withStateLock\([^,]+,\s*(async\s*)?\(\)\s*=>/g)) {
+			assert(!match[1], `${file} 里不能给 withStateLock 传 async 回调`);
+		}
+	}
+});
+
 const source = readFileSync(new URL(import.meta.url), "utf8");
 const registered = (source.match(/^\s*await check\(/gm) ?? []).length;
 const executed = passed + failed;

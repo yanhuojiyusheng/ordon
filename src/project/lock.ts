@@ -27,8 +27,17 @@ export function acquireProjectLock(path: string, mode: "shared" | "exclusive"): 
 
 const heldStateLocks = new Set<string>();
 
-/** 只覆盖同步读、复核和写盘，外层可以在同一次提交中调用花名册写入。 */
-export function withStateLock<T>(paths: Pick<StewardPaths, "locks">, run: () => T): T {
+/** 拒绝 thenable：async 回调在这里应当是编译错误，而不是运行期提前解锁。 */
+type NotPromise<T> = "then" extends keyof T ? never : unknown;
+
+/**
+ * 只覆盖同步读、复核和写盘，外层可以在同一次提交中调用花名册写入。
+ *
+ * 回调必须是同步的：`finally` 在第一个 `await` 处就会解锁，
+ * 异步回调会让「先读后写」在解完锁之后才继续，事务等于没了。
+ * 签名里的 `NotPromise` 让这类写法过不了 `pnpm typecheck`。
+ */
+export function withStateLock<T>(paths: Pick<StewardPaths, "locks">, run: () => T & NotPromise<T>): T {
 	const path = join(paths.locks, "state.sqlite");
 	if (heldStateLocks.has(path)) return run();
 	const release = acquireProjectLock(path, "exclusive");
