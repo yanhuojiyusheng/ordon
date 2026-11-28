@@ -1194,7 +1194,9 @@ await check("状态条：空闲与运行成员都有绿色人名、状态和淡�
 	];
 	const colors = [];
 	const panel = new PanelForTest({ lines: () => rows }, { fg(color, text) { colors.push([color, text]); return text; } });
-	const lines = panel.render(100);
+	panel.render(100, 0);
+	panel.render(100, 40);
+	const lines = panel.render(100, 80);
 	assert(lines.length === 8, "三个分组标题和四位成员各占一行");
 	assert(lines[0].includes("2 运行"), "状态条应给出运行数");
 	assert(lines[1].includes("core") && lines[2].includes("worker · running · bash") && lines[3].includes("reviewer"), "同部门成员相邻，每人显示职位和状态");
@@ -1221,16 +1223,16 @@ await check("虚影：固定区域从右补字、从左退出，并保留最后�
 	let frames = 0;
 	const panel = new PanelForTest({ lines: () => [row] }, themeOfTest, () => frames++);
 	let before;
-	for (let frame = 0; frame < 24; frame++) before = panel.render(60, frame * 40)[1];
+	for (let frame = 0; frame < 60; frame++) before = panel.render(60, frame * 40)[1];
 	const extra = " 确认👩‍💻通过。最后一句";
 	row.preview = { text: text + extra, start: 0 };
-	const first = panel.render(60, 960)[1];
-	const finished = panel.render(60, 1_000)[1];
-	assert(first !== before && first !== finished, "一块输出分几帧移入");
-	assert(first.endsWith("确认") && !first.endsWith(extra), "第一帧从右边补首段");
+	const first = panel.render(60, 2_400)[1];
+	const next = panel.render(60, 2_440)[1];
+	assert(first.endsWith("YZ ") && next.endsWith("YZ 确"), "每帧只从右边补一个完整字形");
+	assert(panel.render(60, 2_445)[1] === next, "密集重绘不应加快滚动");
 	assert(sliceByColumn(first, 0, 30) === sliceByColumn(before, 0, 30), "输出不能推动姓名和状态");
 	let last;
-	for (let frame = 26; frame < 44; frame++) last = panel.render(60, frame * 40)[1];
+	for (let frame = 62; frame < 80; frame++) last = panel.render(60, frame * 40)[1];
 	assert(last.endsWith(extra) && !last.includes("abcdefghijklmnop"), "新字到右边，早先的字离开左边");
 	assert(visibleWidth(last) === 60, "中文和 emoji 也要占固定列宽");
 	const count = frames;
@@ -1251,7 +1253,16 @@ await check("虚影：固定区域从右补字、从左退出，并保留最后�
 	update("\r\n\t> ".repeat(100));
 	assert(streamingPanel.render(60, 500)[1] === stable && frames === stableFrames, "成块换行、空白和标记不应挤出旧字或触发空动画");
 	update("\r\n\t**新行**");
-	assert(streamingPanel.render(60, 600)[1].endsWith("确认👩‍💻通过 新行"), "跨批次的换行只产生一个分隔空格");
+	streamingPanel.render(60, 600);
+	streamingPanel.render(60, 640);
+	const previous = streamingPanel.render(60, 680)[1];
+	assert(previous.endsWith("确认👩‍💻通过 新行"), "跨批次的换行只产生一个分隔空格");
+	update("B".repeat(250) + "最后一段");
+	assert(streamingPanel.render(60, 690)[1] === previous, "原始缓冲即使换过一轮，当前帧也要留住");
+	assert(streamingPanel.render(60, 720)[1].endsWith("通过 新行B"), "缓冲截断后旧字也应逐步从左退出");
+	let final;
+	for (let frame = 19; frame < 230; frame++) final = streamingPanel.render(60, frame * 40)[1];
+	assert(final.endsWith("最后一段"), "大量输出结束后保留最新一段");
 });
 
 await check("状态条：成员视图给几行实时日志，别人只留概览", () => {

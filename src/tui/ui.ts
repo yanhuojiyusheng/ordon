@@ -263,7 +263,7 @@ export class StewardEditor extends CustomEditor {
 
 /** 输入框上方的团队概览、成员预览和聚焦日志。 */
 export class StewardPanel implements Component {
-	private previews = new Map<string, { end: number; nextFrameAt: number }>();
+	private previews = new Map<string, { end: number; nextFrameAt: number; text: string }>();
 
 	constructor(
 		private readonly runtime: StewardRuntime,
@@ -355,13 +355,13 @@ export class StewardPanel implements Component {
 				? truncateToWidth(` · ${replaceControlCharacters(stripTerminalSequences(row.currentTool))}`, toolRoom)
 				: "";
 			const prefix = paint("success", name) + paint(color, status + tool);
-			const preview = row.preview && previewWidth ? this.advancePreview(row.name, row.preview, now) : undefined;
-			if (!preview) {
+			if (!row.preview) this.previews.delete(row.name);
+			if (!row.preview || !previewWidth) {
 				out.push(prefix);
 				continue;
 			}
-			animating ||= preview.pending;
-			const tail = sliceByColumn(preview.text, Math.max(0, visibleWidth(preview.text) - previewWidth), previewWidth, true);
+			const { text: tail, pending } = this.advancePreview(row.name, row.preview, previewWidth, now);
+			animating ||= pending;
 			const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
 			const padding = " ".repeat(previewWidth - visibleWidth(tail));
 			out.push(prefix + " ".repeat(space) + paint("dim", padding + tail));
@@ -372,24 +372,28 @@ export class StewardPanel implements Component {
 		return out;
 	}
 
-	private advancePreview(name: string, preview: NonNullable<PanelRow["preview"]>, now: number): { text: string; pending: boolean } {
+	private advancePreview(name: string, preview: NonNullable<PanelRow["preview"]>, width: number, now: number): { text: string; pending: boolean } {
 		const { start } = preview;
 		const text = preview.text.trimEnd();
-		const state = this.previews.get(name) ?? { end: start, nextFrameAt: 0 };
-		let end = Math.max(0, Math.min(text.length, state.end - start));
-		if (end < text.length && now >= state.nextFrameAt) {
-			const segments = graphemes.segment(text);
-			// 大块输出分帧移入，同时让落后的预览尽快追上最新一句。
-			const count = Math.max(3, Math.ceil((text.length - end) / 12));
-			for (let i = 0; i < count && end < text.length; i++) {
-				const next = segments.containing(end);
-				end = next ? next.index + next.segment.length : text.length;
+		let state = this.previews.get(name);
+		if (!state || state.end > start + preview.text.length) {
+			state = { end: start, nextFrameAt: 0, text: "" };
+			this.previews.set(name, state);
+		}
+		const offset = Math.max(0, state.end - start);
+		if (offset < text.length && now >= state.nextFrameAt) {
+			const next = graphemes.segment(text).containing(offset);
+			if (next) {
+				// 流式输出可能补全上帧的字形。源缓冲裁掉的内容则留在显示缓冲里逐步移出。
+				const overlap = offset - next.index;
+				if (overlap > 0) state.text = state.text.slice(0, -overlap);
+				state.text += next.segment;
+				state.end = start + next.index + next.segment.length;
 			}
 			state.nextFrameAt = now + PREVIEW_FRAME_MS;
 		}
-		state.end = start + end;
-		this.previews.set(name, state);
-		return { text: text.slice(0, end).trimEnd(), pending: end < text.length };
+		state.text = sliceByColumn(state.text, Math.max(0, visibleWidth(state.text) - width), width, true);
+		return { text: state.text, pending: state.end < start + text.length };
 	}
 
 	invalidate(): void {}
