@@ -244,6 +244,22 @@ function renderRoster(rows: ReturnType<StewardRuntime["lines"]>, focus?: string)
 	]);
 }
 
+/**
+ * 当前分支没有草案时的只读兜底：把落盘的已确认计划打印出来。
+ *
+ * 只读，不恢复 draft/phase——打印一份历史计划不能等于用户重新确认，
+ * 也不能把取消掉的草案拽回已确认。
+ */
+function persistedPlan(paths: { plan: string }): string {
+	try {
+		const text = readFileSync(paths.plan, "utf8").trimEnd();
+		if (text) return `当前分支还没有草案。已确认的 plan.md（${paths.plan}）：\n\n${text}`;
+	} catch {
+		// 没有计划文件就走下面的默认提示。
+	}
+	return "当前会话分支还没有草案。";
+}
+
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
 	const { sub, rest, restText, task } = parseStewardCommand(args);
@@ -518,7 +534,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					const phase = runtime.draftPhase;
 					const parts: string[] = [`草案阶段：${phase}`];
 					if (draft) parts.push("", renderPlanConfirmation(draft).join("\n"));
-					else parts.push("", "当前会话分支还没有草案。");
+					else parts.push("", persistedPlan(runtime.paths));
 					ctx.ui.notify(parts.join("\n"), phase === "confirmed" ? "info" : "warning");
 					return;
 				}

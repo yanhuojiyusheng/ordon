@@ -71,7 +71,7 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 - **Esc = 继续聊**（不是取消）：草案留在会话 entry 与 `.pi/steward/plan.draft.md` 里，改完再交一次即可。
 - **取消是终态**：点「取消」后改文件 / hire / talk **仍然被拦**（不是回到「什么都没发生」的 idle）。
   要重新开工得再交一份新草案；草案正文留在 `plan.draft.md` 里，方便说「刚才那版改成 X」。
-- 计划在短终端显示不全时，审批框会保留一行提示。选「继续聊」后，用 `/steward plan` 查看当前会话分支的完整计划。
+- 计划在短终端显示不全时，审批框会保留一行提示。选「继续聊」后，用 `/steward plan` 查看当前会话分支的完整计划；当前分支没有草案时只读打印 `.pi/steward/plan.md`，不会把历史计划当成重新确认。
 - 新任务及计划状态随 `steward-plan` 会话记录保存。重启或切换对话树时，从当前分支恢复。
 
 ## 直接跟成员说话

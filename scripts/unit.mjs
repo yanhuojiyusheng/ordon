@@ -1128,6 +1128,26 @@ await check("M10：超长计划能被完整读出（审批框装不下时有 /st
 	assert(shown.includes("第 1 步") && shown.includes("第 30 步"), "/steward plan 应显示当前分支的完整草案");
 });
 
+await check("M9：当前分支没草案时，/steward plan 只读展示已确认计划，不复活也不会授权", async () => {
+	const { dir, paths } = freshProject("plan-persisted");
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(paths.plan, "# 已确认的计划\n\n- 任务：把 README 的安装段补上\n- 确认时间（ISO）：2026-01-01T00:00:00.000Z\n", "utf8");
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss() {} });
+	runtime.start();
+	assert(runtime.draftPhase === "idle" && runtime.currentDraft === undefined, "启动时不该凭空恢复草案");
+	let shown = "";
+	await runStewardCommand("plan", { runtime, ctx: { ui: { notify: (text) => { shown = text; } } } });
+	assert(shown.includes("把 README 的安装段补上"), `应打印落盘的已确认计划：${shown}`);
+	assert(runtime.draftPhase === "idle" && runtime.currentDraft === undefined, "只读展示不能把阶段改成 confirmed");
+	let blocked = "";
+	await runStewardCommand("hire", {
+		runtime,
+		ctx: { ui: { notify: (text) => { blocked = text; } } },
+	}, "w1 --role worker");
+	assert(runtime.draftPhase === "idle", "看历史计划不等于重新确认计划");
+	runtime.stop();
+});
+
 await check("聚焦：流式输出只在原始换行处分行，工具开始时收起实时标记", () => {
 	const { paths } = freshProject("focus-stream");
 	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
