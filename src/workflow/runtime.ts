@@ -2009,7 +2009,7 @@ export class StewardRuntime {
 		state: string;
 		currentTool?: string;
 		lastText?: string;
-		/** 最近几句输出（新的在后面），切到某人时显示。 */
+		/** 已完成的原始输出行，切到某人时显示。 */
 		recent?: string[];
 		preview?: MemberStatus["preview"];
 	}> {
@@ -2023,8 +2023,8 @@ export class StewardRuntime {
 				department: member.department,
 				state: status?.state ?? "idle",
 				...(status?.currentTool ? { currentTool: status.currentTool } : {}),
-				...(status?.lastText && lastNonEmptyLine(status.lastText) ? { lastText: lastNonEmptyLine(status.lastText) } : {}),
-				...(status?.recent && status.recent.length > 0 ? { recent: status.recent.slice(-FOCUS_LOG_MAX) } : {}),
+				...(status?.lastText ? { lastText: status.lastText } : {}),
+				...(status?.recent ? { recent: status.recent } : {}),
 				...(status?.preview ? { preview: status.preview } : {}),
 			};
 		});
@@ -2041,37 +2041,6 @@ function makeTaskId(): string {
 }
 
 /**
- * 把共享黑板拼到任务前面。
- *
- * 黑板是**全队可见**的一段文字，不是聊天记录：每次派活现读现拼，所以 boss 改完
- * 立刻就对下一个开工的人生效；不用等成员重启会话。
- */
-/**
- * 取最后一行非空文本。
- *
- * `split("\n").pop()` 在流式文本以换行结尾时返回空串——面板于是一句话都不显示，
- * 这就是「虚影压根没有」的另一个来源。
- */
-export function lastNonEmptyLine(text: string): string | undefined {
-	const lines = text.split("\n");
-	for (let i = lines.length - 1; i >= 0; i -= 1) {
-		const line = lines[i]?.trim();
-		if (line) return line;
-	}
-	return undefined;
-}
-
-/** 虚影存活时间：模型沉默超过这么久就把右侧那句话淡掉，免得旧结论被当成新进度。 */
-/** 成员滚动缓冲最多几条（与 StatusTracker 的 FOCUS_LOG_MAX 对齐）。 */
-const FOCUS_LOG_MAX = 400;
-
-/**
- * 把成员面板压成「左信息 + 右虚影」两段。
- *
- * 单独抽出来是为了单测能直接断言宽度与内容——面板是纯函数，测试不该起 TUI。
- */
-
-/**
  * 把交接笔记拼在任务前面（报告 M11）。
  *
  * 笔记是主管写给这个成员的「这块地之前踩过什么坑」，比黑板更持久；
@@ -2083,6 +2052,7 @@ export function withNotes(notes: string | undefined, task: string): string {
 	return `<steward-notes>\n${trimmed}\n</steward-notes>\n\n${task}`;
 }
 
+/** 黑板全队可见，每次派活时读取最新内容。 */
 export function withBoard(board: string, task: string): string {
 	const trimmed = board.trim();
 	if (!trimmed) return task;

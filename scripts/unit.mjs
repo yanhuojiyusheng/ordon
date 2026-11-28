@@ -47,7 +47,6 @@ const { getStatus, setStatus } = teamModule;
 const focusLogModule = await load("tui/focus-log.js");
 const runtimeModule = await load("workflow/runtime.js");
 const { withBoard, StewardRuntime } = runtimeModule;
-const { lastNonEmptyLine } = runtimeModule;
 const injectModule = await load("workflow/inject.js");
 const { buildStewardState, escapePromptPayload } = injectModule;
 const { LiveContext } = await load("extension/retention.js");
@@ -1092,25 +1091,19 @@ await check("M10：超长计划能被完整读出（审批框装不下时有 /st
 	assert(shown.includes("第 1 步") && shown.includes("第 30 步"), "/steward plan 应显示当前分支的完整草案");
 });
 
-await check("虚影：只显示正在写的那一句，不拼旧句子", () => {
-	const { StatusTracker } = statusModule;
-	const tracker = new StatusTracker(
-		stewardPaths("/tmp/steward-unit-fixture"),
-		{ rackSize: 1, maxTeamSize: 30, growthApprovalThreshold: 0.3, absoluteApprovalThreshold: 8, approvalTimeoutMs: 1000, stallTimeoutMs: 60000, bossDelivery: "steer" },
-		() => {},
-		() => {},
-	);
+await check("聚焦：流式输出只在原始换行处分行，工具开始时收起实时标记", () => {
+	const { paths } = freshProject("focus-stream");
+	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	tracker.begin("w1");
-	tracker.observe("w1", { kind: "text_delta", text: "先说一句开场白。" });
-	tracker.observe("w1", { kind: "text_delta", text: "现在在改 README" });
-	const ghost = tracker.get("w1")?.lastText;
-	assert(ghost === "现在在改 README", `虚影应是正在写的这句，实际「${ghost}」`);
-	// 工具开始时这一句应当收进滚动缓冲，且不再被后续拼接污染。
+	tracker.observe("w1", { kind: "text_delta", text: "核对 README.md。\r" });
+	tracker.observe("w1", { kind: "text_delta", text: "\n\n  - 第一项！" });
+	assert(JSON.stringify(tracker.get("w1").recent) === JSON.stringify(["核对 README.md。", ""]), "标点和跨批次 CRLF 必须保留原来的排版");
+	assert(tracker.get("w1").lastText === "  - 第一项！", "正写的行保留缩进和标点");
 	tracker.observe("w1", { kind: "tool_start", tool: "edit" });
-	const recent = tracker.get("w1")?.recent ?? [];
-	assert(recent.includes("现在在改 README"), `写完的句子要进滚动缓冲：${JSON.stringify(recent)}`);
-	tracker.observe("w1", { kind: "text_delta", text: "工具结束了，我" });
-	assert(tracker.get("w1")?.lastText === "工具结束了，我", `新一轮吐字不能拼在旧句上：${tracker.get("w1")?.lastText}`);
+	assert(tracker.get("w1").recent.at(-1) === "  - 第一项！" && !tracker.get("w1").lastText, "旧行只收进历史一次");
+	tracker.observe("w1", { kind: "text_delta", text: "  - 第二项。" });
+	tracker.finish("w1");
+	assert(tracker.get("w1").recent.at(-1) === "  - 第二项。" && !tracker.get("w1").lastText, "结束后只显示已完成的行");
 });
 
 await check("保留：块钉在头部（而不是每次追尾），对话里只有一条", () => {
@@ -1145,11 +1138,13 @@ await check("switch：焦点换人后说给谁就派给谁，回 boss 需要显�
 	runtime.stop();
 });
 
-await check("虚影：流式文本以换行结尾时仍取到最后一句（不是空串）", () => {
-	const { lastNonEmptyLine } = runtimeModule;
-	assert(lastNonEmptyLine("正在核对 README\n") === "正在核对 README", "换行结尾应回退到上一行");
-	assert(lastNonEmptyLine("a\n\n b \n\n") === "b", "应跳过空行");
-	assert(lastNonEmptyLine("") === undefined, "空文本应返回 undefined");
+await check("虚影：流式文本以换行结尾时仍保留预览", () => {
+	const { paths } = freshProject("preview-newline");
+	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.observe("w1", { kind: "text_delta", text: "正在核对 README\n" });
+	const status = tracker.get("w1");
+	assert(status.preview.text.trimEnd() === "正在核对 README", "换行结尾不能清空右侧预览");
+	assert(status.recent.at(-1) === "正在核对 README" && !status.lastText, "聚焦日志已完成这一行");
 });
 
 await check("虚影：模型输出压成一行、去掉 markdown 标记", () => {
@@ -1304,9 +1299,9 @@ await check("虚影：工具开始后不清空（否则干活那几分钟面板�
 	const dir = freshProject("ghosttool").dir;
 	const tracker = new StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
 	tracker.observe("w1", { kind: "text_delta", text: "先核对 README 的原文" });
-	assert(tracker.get("w1")?.lastText?.includes("核对"), "吐字应留下虚影");
+	assert(tracker.get("w1")?.preview?.text.includes("核对"), "吐字应留下虚影");
 	tracker.observe("w1", { kind: "tool_start", tool: "bash" });
-	assert(tracker.get("w1")?.lastText?.includes("核对"), "工具开始后虚影不该被清空");
+	assert(tracker.get("w1")?.preview?.text.includes("核对"), "工具开始后虚影不该被清空");
 	assert(tracker.get("w1")?.currentTool === "bash", "工具名仍要显示");
 	tracker.observe("w1", { kind: "text_delta", text: "确认。再核对！" });
 	tracker.finish("w1");
@@ -1326,15 +1321,14 @@ await check("滚动窗口：行数恒定（多一行都不给，否则 alt-scree
 });
 
 await check("滚动窗口：按显示宽度折行（中文 2 格，不能按字符数切）", () => {
-	const { wrapDisplay, charWidth, focusWindow } = focusLogModule;
-	assert(charWidth("a") === 1 && charWidth("汉") === 2 && charWidth("，") === 2, "宽字符判定");
-	const lines = wrapDisplay("一二三四五六七八九十", 6);
-	assert(lines.every((line) => [...line].reduce((n, ch) => n + charWidth(ch), 0) <= 6), `每行不超过 6 格：${JSON.stringify(lines)}`);
-	assert(lines.join("") === "一二三四五六七八九十", "折行不能丢字");
-	// 正在写的那一句永远在最后一行，且 live=true。
-	const win = focusWindow(["上一句"], "这一句还在写", 4, 30);
+	const { wrapDisplay, focusWindow } = focusLogModule;
+	const text = "一二👩‍💻e\u0301三四五六七八九十";
+	const lines = wrapDisplay(text, 6);
+	assert(lines.every((line) => visibleWidth(line) <= 6), `每行不超过 6 格：${JSON.stringify(lines)}`);
+	assert(lines[0] === "一二👩‍💻" && lines[1].startsWith("e\u0301") && lines.join("") === text, "折行不能拆开 emoji 和带重音的字");
+	const win = focusWindow(["带标点。", ""], "\t  这一行还在写！", 4, 30);
 	assert(win.live === true, "最后一行是正在写的");
-	assert(win.lines.at(-1) === "这一句还在写", `实际「${win.lines.at(-1)}」`);
+	assert(win.lines.at(-2) === "" && win.lines.at(-1) === "      这一行还在写！", `空行和缩进应保留：${JSON.stringify(win.lines)}`);
 });
 
 await check("滚动窗口：一句没说但工具在跑时，窗口显示当前动作（不能全空）", () => {
@@ -1356,21 +1350,22 @@ await check("工具详情：压成一行人话（否则面板只有 `bash` 两�
 	assert(!long.includes("\n"), "换行要压成空格");
 });
 
-await check("聚焦：面板展开该成员最近几句，而不是只留一行", () => {
-	const row = {
-		codename: "小林",
-		name: "lin",
-		role: "worker",
-		department: "docs",
-		state: "running",
-		currentTool: "edit README.md",
-		lastText: "现在在改 README",
-		recent: ["先说一句开场白", "然后开始动手"],
-		ghostFresh: true,
-	};
-	// 聚焦渲染是 StewardPanel.render 的内部路径，这里断言数据侧：最近几句必须带出来。
-	assert(Array.isArray(row.recent) && row.recent.length === 2, "recent 应带出最近几句");
-	assert(row.recent.at(-1) !== row.lastText, "正在写的一句与已写完的句子要分开");
+await check("聚焦：switch 后保留段落和代码缩进，工具开始后不重复输出", async () => {
+	const { dir, paths } = freshProject("focus-panel");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss() {} });
+	const panel = new PanelForTest(runtime, themeOfTest);
+	await runStewardCommand("switch lin", { runtime, ui: { attach() {}, refresh() {} }, ctx: { ui: { notify() {} } } });
+	runtime.tracker.begin("lin");
+	runtime.tracker.observe("lin", { kind: "text_delta", text: "先看 README.md。\n\n```ts\n  run();" });
+	let lines = panel.render(80);
+	assert(lines.slice(6, 10).join("\n") === "  先看 README.md。\n  \n  ```ts\n▸   run();", `切换后应保留输出格式：${JSON.stringify(lines)}`);
+	runtime.tracker.observe("lin", { kind: "tool_start", tool: "edit" });
+	lines = panel.render(80);
+	assert(lines[9] === "    run();" && lines.filter((line) => line.includes("run();")).length === 1, "工具开始后上一行只显示一次，实时标记消失");
+	runtime.stop();
 });
 
 await check("M14：异步用例里的断言失败会被计入失败，而不是被吞掉", async () => {

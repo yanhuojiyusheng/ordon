@@ -13,18 +13,12 @@ import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js"
  * 只有「工具时钟为 0」且「token 时钟超时」才算卡死。工具在跑的时候再久也不算——
  * 那可能只是一条很慢的 `pnpm test`。这一条就是整个判定的核心，别把两个时钟合并。
  */
-/** 连续预览及每句聚焦日志最多保留的 UTF-16 单元数。 */
+/** 连续预览最多保留的 UTF-16 单元数。 */
 export const GHOST_TEXT_MAX = 200;
 const previewGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-/** 滚动缓冲最多留几条（切到某个成员时显示这几条）。 */
-export const GHOST_LOG_MAX = 6;
-/**
- * 聚焦窗口的日志上限。
- *
- * 和面板虚影的 `GHOST_LOG_MAX`（6 条）分开：虚影只有一行，6 条足够；
- * 聚焦窗口要往上滚，留太少滚两下就到底了。400 条足够回看一次任务的全程。
- */
-export const FOCUS_LOG_MAX = 400;
+/** 聚焦日志按原始行保留，超长行也有内存上限。 */
+const FOCUS_LOG_MAX = 400;
+const FOCUS_LINE_MAX = 2_000;
 
 /**
  * 把工具调用压成一行人话：`edit README.md` / `bash git status --short`。
@@ -172,6 +166,22 @@ function appendPreview(status: MemberStatus, delta: string): void {
 	status.preview = { text: combined.slice(first), start: (status.preview?.start ?? 0) + first };
 }
 
+function appendFocusText(status: MemberStatus, delta: string): void {
+	const lines = ((status.lastText ?? "") + delta).split(/\r?\n/);
+	const tail = lines.pop();
+	const boundLine = (line: string) => line.slice(-FOCUS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+	if (tail) status.lastText = boundLine(tail);
+	else delete status.lastText;
+	if (lines.length) {
+		const complete = lines.slice(-FOCUS_LOG_MAX).map(boundLine);
+		status.recent = [...(status.recent ?? []), ...complete].slice(-FOCUS_LOG_MAX);
+	}
+}
+
+function finishFocusLine(status: MemberStatus): void {
+	if (status.lastText) appendFocusText(status, "\n");
+}
+
 export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
 	private activeTools = new Map<string, number>();
@@ -287,15 +297,7 @@ export class StatusTracker {
 			case "tool_start": {
 				const running = (this.activeTools.get(name) ?? 0) + 1;
 				this.activeTools.set(name, running);
-				// 上一条话到这里就算说完了：进滚动缓冲。lastText 留着（面板右侧仍显示
-				// 最后一句，用户知道它刚才在做什么），但 streaming 置 false，下一句话
-				// 不会拼在它后面。
-				if (status.streaming && status.lastText?.trim()) {
-					const done = status.lastText.trim();
-					const recent = status.recent ?? [];
-					if (recent.at(-1) !== done) status.recent = [...recent, done].slice(-FOCUS_LOG_MAX);
-				}
-				status.streaming = false;
+				finishFocusLine(status);
 				// 内存里存人话（面板/聚焦窗口要看「在跑什么」）；
 				// 落盘与注入只留工具名（见 toolNameOnly 的注释：参数可能是密钥）。
 				const tool = String(event.tool ?? "?");
@@ -324,28 +326,17 @@ export class StatusTracker {
 			case "text_delta": {
 				status.lastEventAt = now;
 				const delta = String(event.text ?? "");
-				if (delta) appendPreview(status, delta);
-				// 聚焦日志按句分行。右侧预览单独保存连续输出，跨句也能滚动。
-				let tail = status.streaming ? (status.lastText ?? "") : "";
-				for (const ch of delta) {
-					if (ch === "\n" || ch === "。" || ch === "！" || ch === "？" || ch === "." || ch === "!" || ch === "?") {
-						// 一句说完了：把这句话留在滚动缓冲里，虚影从头开始下一句。
-						if (tail.trim()) {
-							status.recent = [...(status.recent ?? []), tail.trim()].slice(-FOCUS_LOG_MAX);
-						}
-						tail = "";
-					} else {
-						tail = (tail + ch).slice(-GHOST_TEXT_MAX);
-					}
+				if (delta) {
+					appendPreview(status, delta);
+					appendFocusText(status, delta);
 				}
-				status.streaming = tail.trim().length > 0;
-				status.lastText = tail.trimStart();
 				if (status.state === "stuck") status.state = "running";
 				this.stuckWarned.delete(name);
 				break;
 			}
 			case "agent_end":
 			case "settled": {
+				finishFocusLine(status);
 				if (event.kind === "settled") {
 					this.revision += 1;
 					status.state = "idle";
@@ -363,7 +354,7 @@ export class StatusTracker {
 
 		this.states.set(name, status);
 		// 吐字时**不落盘**：一个 token 一次 writeFileSync 会卡住整个前台。
-		// 句子说完或工具起落时才写；内存里那份始终是最新的（面板读内存）。
+		// 工具起落等状态事件才写，面板读内存里的最新内容。
 		// 落盘走 redactStatus：只留工具名、去掉模型原文（报告 M13）。
 		if (event.kind !== "text_delta") setStatus(this.paths, redactStatus(status));
 		this.onChange();
@@ -373,6 +364,7 @@ export class StatusTracker {
 	finish(name: string, note?: string): void {
 		const status = this.states.get(name);
 		if (!status) return;
+		finishFocusLine(status);
 		status.state = "idle";
 		status.lastEventAt = Date.now();
 		delete status.runStartedAt;
@@ -386,6 +378,7 @@ export class StatusTracker {
 	/** 标记死亡（rack 崩了、进程没了）。 */
 	markDead(name: string, note: string): void {
 		const status = this.states.get(name) ?? { name, state: "dead" as MemberState, lastEventAt: Date.now() };
+		finishFocusLine(status);
 		status.state = "dead";
 		status.note = note;
 		status.lastEventAt = Date.now();

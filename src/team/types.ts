@@ -140,19 +140,12 @@ export interface MemberStatus {
 	currentTool?: string;
 	/** 落盘/注入用的工具名（`bash`、`edit` …），不含参数。 */
 	currentToolName?: string;
-	/** 聚焦日志正在输出的这一句。 */
+	/** 聚焦日志中尚未换行的原文，只留内存。 */
 	lastText?: string;
 	/** 面板预览的连续文本。start 是裁剪前的 UTF-16 偏移，原文只留内存。 */
 	preview?: { text: string; start: number };
-	/**
-	 * 最近几条输出（含正在写的这一句），新的在后面。
-	 *
-	 * 虚影只够看一句话；切到某个成员时要看「他刚才说了什么、现在在说什么」，
-	 * 所以另存一小段滚动缓冲。上限 `FOCUS_LOG_MAX` 条 / 每条 `GHOST_TEXT_MAX` 字。
-	 */
+	/** 聚焦日志中已经完成的原文行，含空行，新的在后面，只留内存。 */
 	recent?: string[];
-	/** 正在写（true）还是上一句已经写完（false）。写完的句子只显示、不再往上拼。 */
-	streaming?: boolean;
 	taskId?: string;
 	/** Set when state is `stuck` or `dead`. */
 	note?: string;

@@ -302,7 +302,7 @@ export class StewardPanel implements Component {
 				),
 			);
 			const prefix = "  ";
-			const room = Math.max(8, width - prefix.length - 2);
+			const room = width - prefix.length;
 			const win = focusWindow(
 				focused.recent ?? [],
 				focused.lastText,
@@ -314,8 +314,9 @@ export class StewardPanel implements Component {
 				const isLive = win.live && index === win.lines.length - 1;
 				let text = line;
 				if (index === 0 && win.hidden > 0) text = line ? `↑ ${win.hidden} 行 · ${line}` : `↑ ${win.hidden} 行`;
-				const body = isLive ? text : paint("dim", text);
-				out.push(paint("dim", isLive ? "▸ " : prefix) + clipDisplay(body, Math.max(8, width - 2)));
+				const clipped = truncateToWidth(text, room);
+				const body = isLive ? clipped : paint("dim", clipped);
+				out.push(paint("dim", isLive ? "▸ " : prefix) + body);
 			});
 			// 分隔线：把「这个人的日志」和「其他人概览」分开（e2e 也按它找窗口的下沿）。
 			out.push(paint("dim", clipDisplay(` ${"─".repeat(Math.max(0, width - 2))}`, width)));
@@ -403,7 +404,7 @@ export interface PanelRow {
 	state: string;
 	currentTool?: string;
 	lastText?: string;
-	/** 最近几句输出（新的在后面），只在聚焦某成员时展开显示。 */
+	/** 已完成的原始输出行，只在聚焦成员时展开显示。 */
 	recent?: string[];
 	preview?: { text: string; start: number };
 }
