@@ -104,8 +104,8 @@ boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提
 worker A：主目录
 worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支切出）
   ↓ B 完工，回执里带一行 [worktree] 改动在 xxx，等 boss 验收
-/steward worktree show <taskId>     # 验收：看相对基线的 diff 摘要
-/steward worktree merge <taskId>    # 合回当前分支，成功后删 worktree 与临时分支
+/steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
+/steward worktree merge <taskId>    # 合回登记的基线分支，成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 ```
 

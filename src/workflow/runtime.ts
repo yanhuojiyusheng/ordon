@@ -63,6 +63,7 @@ import {
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import {
 	createWorktree,
+	loadWorktrees,
 	mergeStat,
 	mergeWorktree,
 	needsIsolation,
@@ -327,6 +328,11 @@ export class StewardRuntime {
 		// 等不到的也要清理：它们收尾时看见 closing 就不写盘了（见 executeTask）。
 		for (const taskId of ended.abandoned) this.pending.delete(taskId);
 		return { drained: inFlight - ended.abandoned.length, abandoned: ended.abandoned };
+	}
+
+	/** 清理因待验收的 worktree 中止时恢复接活。 */
+	cancelDrain(): void {
+		this.closing = false;
 	}
 
 	/** 是否已经进入停机流程（clear 已经点了确认）。 */
@@ -1160,12 +1166,12 @@ export class StewardRuntime {
 
 	/** 当前还活着的隔离 checkout（验收、`/steward worktrees` 用）。 */
 	worktreeList(): WorktreeRecord[] {
-		return [...this.worktrees.values()];
+		return loadWorktrees(this.cwd);
 	}
 
 	/** 某个任务的隔离 checkout（没有则 undefined）。 */
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
-		return this.worktrees.get(taskId);
+		return this.worktreeList().find((record) => record.taskId === taskId);
 	}
 
 	/**
@@ -1175,9 +1181,9 @@ export class StewardRuntime {
 	 * 不自动合并——合并是 `mergeWorktree()` 的事，得有人（boss）明确要求。
 	 */
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {
-		const record = this.worktrees.get(taskId);
+		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
-		const stat = mergeStat(record.path, record.base);
+		const stat = mergeStat(record.path, record.baseCommit);
 		return { ok: true, message: `worktree: ${record.path}\n分支: ${record.branch}（基线 ${record.base}）\n${stat.summary}`, diff: stat.diff };
 	}
 
@@ -1187,7 +1193,7 @@ export class StewardRuntime {
 	 * 失败（冲突）时**不删现场**：worktree 与分支都留着，`message` 里写明到哪里看。
 	 */
 	mergeWorktree(taskId: string): { ok: boolean; message: string } {
-		const record = this.worktrees.get(taskId);
+		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
 		const merged = mergeWorktree(record);
 		if (!merged.ok) {
@@ -1209,7 +1215,7 @@ export class StewardRuntime {
 
 	/** 丢掉一条隔离任务（不合并）：成员跑完了但 boss 不要这份改动。 */
 	discardWorktree(taskId: string): { ok: boolean; message: string } {
-		const record = this.worktrees.get(taskId);
+		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
 		const cleaned = removeWorktree(record);
 		this.worktrees.delete(taskId);

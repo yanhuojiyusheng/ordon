@@ -2,7 +2,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { agentFile, stewardPaths, wipeStewardState } from "../project/paths.js";
+import { withStateLock } from "../project/lock.js";
+import { agentFile, stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import type { BossDelivery } from "../team/types.js";
@@ -203,9 +204,10 @@ export interface StewardCommandDeps {
 		directMembers(): string[];
 		codenameOf(name: string): string;
 		drain?(): Promise<{ drained: number; abandoned: string[] }>;
+		cancelDrain?(): void;
 		// 并行写任务的隔离 checkout（list / show / merge / drop）。
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
-		inspectWorktree(taskId: string): { ok: boolean; message: string };
+		inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
 		mergeWorktree(taskId: string): { ok: boolean; message: string };
 		discardWorktree(taskId: string): { ok: boolean; message: string };
 	};
@@ -441,6 +443,13 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						ctx.ui.notify(`没有可清的状态（${root} 不存在）`, "info");
 						return;
 					}
+					const retainWorktrees = () => {
+						const artifacts = worktreeArtifacts(ctx.cwd);
+						if (!artifacts.length) return false;
+						ctx.ui.notify(`有待验收的隔离目录，请先用 /steward worktree list 查看并处理：\n${artifacts.join("\n")}`, "warning");
+						return true;
+					};
+					if (retainWorktrees()) return;
 					const ok = await ctx.ui.confirm(
 						"清除全部 steward 设定？",
 						`将删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。\n代码与 git 历史不受影响，清完等于重新开张。`,
@@ -451,15 +460,30 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					}
 					// 顺序要紧：① 关闸并等在途任务收尾（否则它收尾时会把报告写回刚删的目录，
 					// 报告 M2）② 停子进程 ③ 还原界面 ④ 删目录。
+					if (retainWorktrees()) return;
 					const drained = await deps.runtime.drain?.();
+					if (retainWorktrees()) {
+						runtime.cancelDrain?.();
+						return;
+					}
 					if (drained && drained.abandoned.length > 0) {
 						ctx.ui.notify(`${drained.abandoned.length} 个任务等不到收尾，已放弃：${drained.abandoned.join(", ")}`, "warning");
 					}
-					deps.resetAll();
-					// 会话里的草案 entry 也得盖墓碑，否则下次 session_start 会把删掉的计划恢复回来。
-					deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
-					const { removed } = wipeStewardState(ctx.cwd);
-					ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
+					try {
+						withStateLock(stewardPaths(ctx.cwd), () => {
+							if (retainWorktrees()) {
+								runtime.cancelDrain?.();
+								return;
+							}
+							deps.resetAll();
+							const { removed } = wipeStewardState(ctx.cwd);
+							deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
+							ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
+						});
+					} catch (error) {
+						runtime.cancelDrain?.();
+						throw error;
+					}
 					return;
 				}
 				case "worktree": {
@@ -471,7 +495,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						ctx.ui.notify(
 							records.length === 0
 								? "没有隔离中的任务：并行写才会建临时 worktree，串行/非 git 仓库一直在主目录跑"
-								: records.map((r) => `${r.taskId}  ${r.branch}  基线 ${r.base}  ${r.path}`).join("\n"),
+								: records.map((r) => `${r.taskId}  ${r.branch}  基线 ${r.base || "未知"}  ${r.path}`).join("\n"),
 							"info",
 						);
 						return;
@@ -482,11 +506,11 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					}
 					if (action === "show") {
 						const result = runtime.inspectWorktree(taskId);
-						ctx.ui.notify(result.message, result.ok ? "info" : "error");
+						ctx.ui.notify(result.diff ? `${result.message}\n\n${result.diff}` : result.message, result.ok ? "info" : "error");
 						return;
 					}
 					if (action === "merge" || action === "drop") {
-						const verb = action === "merge" ? "合并回当前分支" : "丢弃（改动不要了）";
+						const verb = action === "merge" ? "合并回登记的基线分支" : "丢弃（改动不要了）";
 						const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
 						if (!ok) {
 							ctx.ui.notify("已取消", "info");

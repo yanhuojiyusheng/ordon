@@ -1,6 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { LEGACY_STEWARD_DIR, STEWARD_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
+import { withStateLock } from "../project/lock.js";
+import { writeJsonAtomic } from "../team/team.js";
 
 /**
  * 并行写任务的 git worktree 隔离。
@@ -33,8 +36,10 @@ export interface WorktreeRecord {
 	path: string;
 	/** 隔离期间的临时分支名。 */
 	branch: string;
-	/** 从哪个分支切出去的；合并时也回到它。 */
+	/** 创建时的主分支；旧 checkout 没有记录时为空。 */
 	base: string;
+	/** 创建时的提交，预览不受主分支后续提交影响。 */
+	baseCommit?: string;
 	createdAt: number;
 }
 
@@ -70,9 +75,8 @@ export function repoRoot(dir: string): string | undefined {
 
 /** 当前分支名；detached HEAD 或缺仓库时 undefined（没有基线就没法合并回来）。 */
 export function currentBranch(dir: string): string | undefined {
-	const result = git(dir, ["symbolic-ref", "--short", "HEAD"]);
-	if (!result.ok || !result.stdout) return undefined;
-	return result.stdout.split("\n")[0]?.trim() || undefined;
+	const result = git(dir, ["symbolic-ref", "HEAD"]);
+	return result.ok && result.stdout.startsWith("refs/heads/") ? result.stdout.slice("refs/heads/".length) : undefined;
 }
 
 /**
@@ -121,9 +125,9 @@ function slug(taskId: string): string {
 	return cleaned.replace(/^[-.]+/, "").slice(0, 64) || "task";
 }
 
-/** 任务 worktree 的存放位置：状态目录旁边，天然被 `.gitignore` 之外的路径排除在仓库外。 */
+/** 任务 worktree 放在项目当前使用的 Steward 状态目录。 */
 export function worktreePath(root: string, taskId: string): string {
-	return join(root, ".pi", "steward", "worktrees", slug(taskId));
+	return join(stewardRoot(root), "worktrees", slug(taskId));
 }
 
 /** 隔离期的临时分支名。 */
@@ -131,12 +135,51 @@ export function worktreeBranch(taskId: string): string {
 	return `steward/${slug(taskId)}`;
 }
 
-/**
- * 建一份隔离 checkout。
- *
- * 失败时把半成品收干净再抛：否则下次同名任务会撞上「分支已存在」，
- * 而 `git worktree add` 又只会在 worktree 目录里留一堆解释不清的文件。
- */
+/** 两种状态目录共用同一把锁，且清理 checkout 时保留该文件。 */
+export function worktreeLockFile(root: string, taskId: string): string {
+	return join(stewardPaths(root).locks, `worktree-${slug(taskId)}.sqlite`);
+}
+
+function recordFile(path: string): string {
+	return join(dirname(dirname(path)), "worktree-index", `${basename(path)}.json`);
+}
+
+/** 从落盘索引恢复验收入口，兼容没有基线记录的旧 Git worktree。 */
+export function loadWorktrees(dir: string): WorktreeRecord[] {
+	const root = repoRoot(dir);
+	if (!root) return [];
+	const records = new Map<string, WorktreeRecord>();
+	const states = [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)];
+	for (const state of states) {
+		const index = join(state, "worktree-index");
+		if (!existsSync(index)) continue;
+		for (const file of readdirSync(index)) {
+			try {
+				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
+				const { taskId, base, baseCommit, createdAt } = stored;
+				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
+					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
+				const path = join(state, "worktrees", slug(taskId));
+				records.set(path, { taskId, root, path, branch: worktreeBranch(taskId), base, baseCommit, createdAt });
+			} catch {
+				// 旧 checkout 或索引损坏时仍可用 Git 的路径与分支找回现场，不猜合并目标。
+			}
+		}
+	}
+	const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
+	for (const entry of listed.stdout.split("\0\0")) {
+		const [location, , ref] = entry.split("\0");
+		if (!location?.startsWith("worktree ")) continue;
+		const path = location.slice("worktree ".length);
+		if (records.has(path) || !states.some((state) => dirname(path) === join(state, "worktrees"))) continue;
+		const taskId = basename(path);
+		const branch = worktreeBranch(taskId);
+		if (ref === `branch refs/heads/${branch}`) records.set(path, { taskId, root, path, branch, base: "", createdAt: 0 });
+	}
+	return [...records.values()];
+}
+
+/** 建一份隔离 checkout，记录实际起点。失败时保留已有目录或分支。 */
 export function createWorktree(input: {
 	root: string;
 	taskId: string;
@@ -144,35 +187,32 @@ export function createWorktree(input: {
 	allowDirty?: boolean;
 }): WorktreeRecord {
 	const repo = repoRoot(input.root) ?? input.root;
-	const base = currentBranch(repo);
-	if (!base) throw new Error("detached HEAD：没有分支可作基线，无法隔离");
-	if (!input.allowDirty && isDirty(repo)) {
-		throw new Error("主目录有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）");
-	}
-	const path = worktreePath(repo, input.taskId);
-	const branch = worktreeBranch(input.taskId);
-	mkdirSync(join(repo, ".pi", "steward", "worktrees"), { recursive: true });
-	const added = git(repo, ["worktree", "add", "-b", branch, path, base]);
-	if (!added.ok) {
-		// 先删掉可能已经建出来的目录/分支登记，免得下次卡在「已存在」。
-		git(repo, ["worktree", "remove", "--force", path]);
-		git(repo, ["branch", "-D", branch]);
-		rmSync(path, { recursive: true, force: true });
-		throw new Error(`建 worktree 失败：${added.stderr || added.stdout || "git worktree add 失败"}`);
-	}
-	return { taskId: input.taskId, root: repo, path, branch, base, createdAt: Date.now() };
+	return withStateLock(stewardPaths(repo), () => {
+		const base = currentBranch(repo);
+		if (!base) throw new Error("detached HEAD：没有分支可作基线，无法隔离");
+		if (!input.allowDirty && isDirty(repo)) {
+			throw new Error("主目录有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）");
+		}
+		const path = worktreePath(repo, input.taskId);
+		const branch = worktreeBranch(input.taskId);
+		if (existsSync(path) || existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
+		const start = git(repo, ["rev-parse", "--verify", "HEAD"], false).stdout;
+		mkdirSync(dirname(path), { recursive: true });
+		const added = git(repo, ["worktree", "add", "-b", branch, path, start]);
+		if (!added.ok) throw new Error(`建 worktree 失败：${added.stderr || added.stdout || path}`);
+		const record = { taskId: input.taskId, root: repo, path, branch, base, baseCommit: start, createdAt: Date.now() };
+		writeJsonAtomic(recordFile(path), record);
+		return record;
+	});
 }
 
-/**
- * 隔离 checkout 里有没有真改动（成员只是读了一圈就不该留分支）。
- *
- * 只看 `status --porcelain`：它已经把「相对 HEAD 的改动 + 未跟踪文件」都算进去了。
- * （早先还额外比一次 `rev-list base..HEAD`：基线有新提交、成员却什么都没干时，
- * 那会把「别人提交的东西」当成自己的改动，于是凭空多出一个空合并。）
- */
+/** 隔离 checkout 是否有提交或工作区改动。 */
 export function hasChanges(record: WorktreeRecord): boolean {
 	const status = git(record.path, ["status", "--porcelain"]);
-	return status.ok && status.stdout.trim().length > 0;
+	if (!status.ok) return false;
+	if (status.stdout) return true;
+	const head = git(record.path, ["rev-parse", "--verify", "HEAD"]);
+	return Boolean(record.baseCommit && head.ok && head.stdout !== record.baseCommit);
 }
 
 /**
@@ -198,7 +238,15 @@ export function shouldIsolateTask(input: {
  * 由 boss 决定怎么解。静默 abort 会让「报告说做完了、分支里却有东西」变成常态。
  */
 export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: string; reason?: string; conflicting?: string[] } {
+	if (!record.base) return { ok: false, reason: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。" };
+	const active = currentBranch(record.root);
+	if (active !== record.base) {
+		return { ok: false, reason: `基线是 ${record.base}，主目录当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。` };
+	}
 	if (!existsSync(record.path)) return { ok: false, reason: `worktree 不见了：${record.path}` };
+	if (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch) {
+		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
+	}
 	const status = git(record.path, ["status", "--porcelain"]);
 	if (!status.ok) return { ok: false, reason: status.stderr || "读不到 worktree 状态" };
 	if (status.stdout.trim()) {
@@ -207,9 +255,8 @@ export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: s
 		const committed = git(record.path, ["commit", "-m", `steward: ${record.taskId}`]);
 		if (!committed.ok) return { ok: false, reason: `提交失败：${committed.stderr || committed.stdout}` };
 	}
-	const head = git(record.root, ["rev-parse", record.base]);
-	if (!head.ok) return { ok: false, reason: `基线分支 ${record.base} 不见了` };
-	const merged = git(record.root, ["merge", "--no-ff", "-m", `steward: merge ${record.taskId}`, record.branch]);
+	if (currentBranch(record.root) !== record.base) return { ok: false, reason: `主目录已切换分支，请回到 ${record.base} 再合并。` };
+	const merged = git(record.root, ["merge", "--no-ff", "-m", `steward: merge ${record.taskId}`, `refs/heads/${record.branch}`]);
 	if (merged.ok) {
 		const sha = git(record.root, ["rev-parse", "--short", "HEAD"]);
 		return { ok: true, commit: sha.stdout || undefined };
@@ -223,24 +270,23 @@ export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: s
 	};
 }
 
-/**
- * 拆掉一个 worktree（合并成功后调用）。
- *
- * `--force` 是因为成员可能在隔离目录里留了未跟踪文件（构建产物、日志）：
- * 它们属于这次的临时 checkout，不该挡着清理。
- */
+/** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
 export function removeWorktree(record: WorktreeRecord): { ok: boolean; reason?: string } {
-	const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
-	if (!removed.ok && existsSync(record.path)) {
-		// worktree 已被手工删掉之类：清登记，别让 `git worktree list` 一直挂着一个幽灵。
-		git(record.root, ["worktree", "prune"]);
-		if (existsSync(record.path)) return { ok: false, reason: removed.stderr || "worktree remove 失败" };
+	if (existsSync(record.path) && (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch)) {
+		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
 	}
-	// 分支只在合并成功后才删除：冲突时它还是现场的一部分。
-	const deleted = git(record.root, ["branch", "-D", record.branch]);
-	if (!deleted.ok) return { ok: false, reason: deleted.stderr || "分支删除失败" };
-	rmSync(record.path, { recursive: true, force: true });
-	return { ok: true };
+	const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
+	if (!removed.ok && existsSync(record.path)) return { ok: false, reason: removed.stderr || "worktree remove 失败" };
+	if (git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
+		const deleted = git(record.root, ["branch", "-D", record.branch]);
+		if (!deleted.ok) return { ok: false, reason: deleted.stderr || "分支删除失败" };
+	}
+	try {
+		rmSync(recordFile(record.path), { force: true });
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, reason: (error as Error).message };
+	}
 }
 
 /** 便利函数：任务名 → worktree 目录（单测与 `/steward worktrees` 都用）。 */
@@ -248,17 +294,41 @@ export function worktreeName(path: string): string {
 	return basename(path);
 }
 
-/**
- * 「这条任务改动了什么」：给 boss 验收看的缩略 diff。
- *
- * 用 `git diff <base>...HEAD` 加上工作区的未提交改动：成员可能没提交就结束了，
- * 验收时也应该能看到那部分（合并时会自动落成一次提交）。
- */
-export function mergeStat(dir: string, base: string): { summary: string; diff: string } {
-	const committed = git(dir, ["diff", "--stat", `${base}...HEAD`]);
-	const working = git(dir, ["diff", "--stat"]);
-	const lines = [committed.stdout, working.stdout].filter(Boolean).join("\n").trim();
-	const stat = lines || "(没有改动)";
-	const patch = git(dir, ["diff", `${base}...HEAD`]);
-	return { summary: `改动：\n${stat}`, diff: patch.ok ? patch.stdout.slice(0, 4000) : "" };
+const PREVIEW_LIMIT = 4000;
+
+function clipPreview(value: string): string {
+	return value.length <= PREVIEW_LIMIT ? value : `${value.slice(0, PREVIEW_LIMIT)}\n… 预览已截断，完整改动见 worktree。`;
+}
+
+/** 分别预览已提交、已暂存、未暂存与未跟踪的内容。 */
+export function mergeStat(dir: string, base?: string): { summary: string; diff: string } {
+	const summaries: string[] = [];
+	const patches: string[] = [];
+	const compare = (title: string, args: string[]) => {
+		const stat = git(dir, ["diff", "--no-ext-diff", "--stat", ...args, "--"]);
+		if (!stat.ok) summaries.push(`${title}：无法读取（${stat.stderr}）`);
+		if (stat.stdout) summaries.push(`${title}：\n${stat.stdout}`);
+		const patch = git(dir, ["diff", "--no-ext-diff", ...args, "--"]);
+		if (patch.stdout) patches.push(`${title}：\n${clipPreview(patch.stdout)}`);
+	};
+	if (base) compare("已提交", [base, "HEAD"]);
+	else summaries.push("已提交：缺少创建基线，无法计算。");
+	compare("已暂存", ["--cached"]);
+	compare("未暂存", []);
+	const status = git(dir, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"]);
+	const untracked = status.stdout.split("\0").filter((item) => item.startsWith("?? ")).map((item) => item.slice(3));
+	if (!status.ok) summaries.push(`未跟踪：无法读取（${status.stderr}）`);
+	if (untracked.length) {
+		summaries.push(`未跟踪：\n${untracked.join("\n")}`);
+		patches.push("未跟踪：");
+		let remaining = PREVIEW_LIMIT;
+		for (const name of untracked) {
+			const patch = git(dir, ["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", name]);
+			const text = patch.stdout || `${name}（没有可显示的文本补丁）`;
+			patches.push(clipPreview(text));
+			remaining -= text.length;
+			if (remaining <= 0) break;
+		}
+	}
+	return { summary: `改动：\n${clipPreview(summaries.join("\n") || "(没有改动)")}`, diff: clipPreview(patches.join("\n")) };
 }

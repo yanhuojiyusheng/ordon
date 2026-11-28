@@ -2647,6 +2647,60 @@ await check("worktree：冲突时保留现场并上报，不静默丢弃", () =>
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("worktree：拒绝错分支合并，建树重试保留原 checkout", () => {
+	const dir = freshRepo("wt-wrong-branch");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-branch" });
+		writeFileSync(join(record.path, "README.md"), "留在隔离目录\n");
+		wt.git(dir, ["switch", "-c", "other"], false);
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok && merged.reason.includes("main"), "必须先回到登记的基线分支");
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "其它分支的 HEAD 应保持原样");
+		assert(wt.isDirty(record.path), "拒绝时也不能在任务目录自动提交");
+		let refused = false;
+		try { wt.createWorktree({ root: dir, taskId: "t-branch" }); } catch { refused = true; }
+		assert(refused && readFileSync(join(record.path, "README.md"), "utf8") === "留在隔离目录\n", "重试不能删除同名 checkout");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：预览所有改动，重启恢复索引并保护清理现场", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { runStewardCommand } = await load("extension/steward.js");
+	const dir = freshRepo("wt-restart");
+	let runtime;
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-preview" });
+		writeFileSync(join(record.path, "first.txt"), "committed marker\n");
+		wt.git(record.path, ["add", "first.txt"], false);
+		wt.git(record.path, ["commit", "-m", "member commit"], false);
+		writeFileSync(join(record.path, "second.txt"), "staged marker\n");
+		wt.git(record.path, ["add", "second.txt"], false);
+		writeFileSync(join(record.path, "README.md"), "working marker\n");
+		writeFileSync(join(record.path, "fourth.txt"), `untracked marker\n${"long".repeat(6000)}\n`);
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		assert(runtime.worktreeOf("t-preview")?.base === "main", "重启后应按任务编号找到原基线");
+		const preview = runtime.inspectWorktree("t-preview");
+		for (const content of ["committed marker", "staged marker", "working marker", "untracked marker", "截断"]) {
+			assert(preview.diff?.includes(content), `预览应显示 ${content}`);
+		}
+		let reset = false;
+		await runStewardCommand("clear", {
+			runtime,
+			ctx: { cwd: dir, ui: { notify: () => {}, confirm: async () => true } },
+			resetAll() { reset = true; },
+		});
+		assert(!reset && !runtime.isClosing && existsSync(join(record.path, "fourth.txt")), "清理应拒绝删除待验收 checkout");
+		assert(runtime.mergeWorktree("t-preview").ok, "恢复的 worktree 应能在原基线验收");
+		assert(existsSync(join(dir, "fourth.txt")) && !runtime.worktreeOf("t-preview"), "合并应收录未跟踪文件并清理索引");
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回退主目录", () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = freshRepo("wt-runtime");
@@ -2665,7 +2719,7 @@ await check("worktree：runtime 只在并行写时建隔离，串行与非 git �
 	const isolated = runtime.isolateFor("t-par", "w1");
 	assert(isolated.isolation && isolated.record, `并行写应建隔离：${JSON.stringify(isolated.reason)}`);
 	assert(isolated.record.taskId === "t-par", "隔离记录应挂到任务上");
-	assert(runtime.worktreeOf("t-par") === isolated.record, "worktreeOf 应能查到");
+	assert(runtime.worktreeOf("t-par")?.path === isolated.record.path, "worktreeOf 应能查到");
 	assert(/改动/.test(runtime.inspectWorktree("t-par").message), "验收应能给出改动摘要");
 	const dropped = runtime.discardWorktree("t-par");
 	assert(dropped.ok && runtime.worktreeList().length === 0, `丢弃后应清理干净：${dropped.message}`);

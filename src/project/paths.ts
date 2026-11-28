@@ -1,5 +1,6 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { withStateLock } from "./lock.js";
 
 /**
  * steward 状态的根目录。
@@ -79,6 +80,21 @@ export function stewardPaths(root: string): StewardPaths {
 	};
 }
 
+/** 清除状态前检查两个布局，保留待验收 checkout 和重试清理所需的索引。 */
+export function worktreeArtifacts(root: string): string[] {
+	const artifacts: string[] = [];
+	for (const state of [STEWARD_DIR, LEGACY_STEWARD_DIR]) {
+		for (const folder of ["worktrees", "worktree-index"]) {
+			const path = join(root, state, folder);
+			const stat = lstatSync(path, { throwIfNoEntry: false });
+			if (!stat) continue;
+			if (!stat.isDirectory()) artifacts.push(path);
+			else artifacts.push(...readdirSync(path).map((entry) => join(path, entry)));
+		}
+	}
+	return artifacts;
+}
+
 /**
  * 清空一个项目的全部 steward 痕迹。
  *
@@ -87,13 +103,17 @@ export function stewardPaths(root: string): StewardPaths {
  * 只动 steward 自己的目录，不碰 `.pi/` 下别的插件的文件。
  */
 export function wipeStewardState(root: string): { removed: string[] } {
-	const removed: string[] = [];
-	for (const dir of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
-		if (!existsSync(dir)) continue;
-		rmSync(dir, { recursive: true, force: true });
-		removed.push(dir);
-	}
-	return { removed };
+	return withStateLock(stewardPaths(root), () => {
+		const worktrees = worktreeArtifacts(root);
+		if (worktrees.length) throw new Error(`存在待处理的 worktree，请先验收或丢弃：\n${worktrees.join("\n")}`);
+		const removed: string[] = [];
+		for (const dir of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+			if (!existsSync(dir)) continue;
+			rmSync(dir, { recursive: true, force: true });
+			removed.push(dir);
+		}
+		return { removed };
+	});
 }
 
 /** 共享黑板路径（与 `StewardPaths.board` 同一个值，方便单独引入）。 */
