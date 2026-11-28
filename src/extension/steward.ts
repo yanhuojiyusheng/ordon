@@ -611,17 +611,6 @@ export default function (pi: ExtensionAPI) {
 					}
 				},
 				onChange: () => ui?.refresh(),
-				onStuck: (status) => {
-					ui?.refresh();
-					pi.sendMessage(
-						{
-							customType: "steward-stuck",
-							content: `[steward] 成员 ${status.name} 可能卡住了：${status.note ?? "长时间没有进展"}。要停就 talk 一句，要换人就 fire 再 hire。`,
-							display: true,
-						},
-						{ deliverAs: "followUp" },
-					);
-				},
 			});
 			runtime.start();
 		}

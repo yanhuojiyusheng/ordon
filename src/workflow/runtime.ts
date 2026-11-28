@@ -161,8 +161,6 @@ export interface StewardRuntimeOptions {
 	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
 	/** 状态或团队发生变化时的钩子，用于刷面板。 */
 	onChange?: () => void;
-	/** 卡死告警。 */
-	onStuck?: (status: MemberStatus) => void;
 }
 
 /**
@@ -239,10 +237,7 @@ export class StewardRuntime {
 			this.paths,
 			this.config,
 			() => this.options.onChange?.(),
-			(status) => {
-				this.stallNotes.push(`${status.name} 已经 ${status.note ?? "好久"}没动静了：问一下或者换人。`);
-				this.options.onStuck?.(status);
-			},
+			(status) => this.notifyStuck(status),
 		);
 	}
 
@@ -1370,8 +1365,25 @@ export class StewardRuntime {
 		}
 	}
 
+	private notifyStuck(status: MemberStatus): void {
+		if (this.closing || this.stopped || this.departing.has(status.name)) return;
+		const member = this.reload().members[status.name];
+		if (!member) return;
+		const task = status.taskId ? this.pending.get(status.taskId) : undefined;
+		const route = task ? (task.assigner ?? "boss") : upOf(this.team, member);
+		const taskLabel = status.taskId ? `（任务 ${status.taskId}）` : "";
+		const text = `成员 ${member.codename} 可能卡住了${taskLabel}：${status.note ?? "长时间没有进展"}。请检查任务是否仍在执行。`;
+		if (route === "boss") this.stallNotes.push(text);
+		this.deliverReceipt(route, `[from steward] ${text}`, {
+			from: "steward",
+			taskId: status.taskId,
+			department: task?.assignerDepartment,
+			generation: task?.assignerGeneration,
+		});
+	}
+
 	/**
-	 * 回执的唯一出口（逐级路由）。
+	 * 回执和任务告警的逐级投递。
 	 *
 	 * - `boss`：走 `deliverToBoss`，照旧变成 boss 对话里的一条 `[reply from X]`；
 	 * - 成员（派活的主管）：以 `pool.insert` 推进它的会话（followUp），空闲时会**立刻醒来**

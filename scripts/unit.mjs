@@ -2168,7 +2168,12 @@ await check("回执路由：manager 派出的活完工后回执进主管会话�
 		deliverToBoss: (text) => toBoss.push(text),
 		onChange: () => {},
 	});
-	runtime.pool.runTask = async () => ({ status: "done", text: "改完了，diff 一行" });
+	const underway = Promise.withResolvers();
+	const completion = Promise.withResolvers();
+	runtime.pool.runTask = async () => {
+		underway.resolve();
+		return completion.promise;
+	};
 	// 回执走 insert（followUp，会让空闲主管醒来汇总），不是只写不醒的 say。
 	runtime.pool.insert = async (name, text) => {
 		toMember.push({ name, text });
@@ -2184,13 +2189,22 @@ await check("回执路由：manager 派出的活完工后回执进主管会话�
 	await runtime.handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "talk-7", target: "w1", task: "改 README" });
 	assert(sent.length === 1 && sent[0].assigner === "m1", `manager 派活应带上派活人 m1：${JSON.stringify(sent)}`);
 
-	// 等回执落完（talk 是 fire-and-forget，这里给 executeTask 一个机会）。
-	for (let i = 0; i < 50 && toBoss.length === 0 && toMember.length === 0; i += 1) {
-		await new Promise((r) => setTimeout(r, 10));
+	await underway.promise;
+	const { lastEventAt, taskId } = runtime.tracker.get("w1");
+	const checkAt = lastEventAt + runtime.config.stallTimeoutMs + 1;
+	try {
+		runtime.tracker.tick(checkAt);
+		runtime.tracker.tick(checkAt + 5_000);
+		const alerts = toMember.filter((r) => r.name === "m1" && r.text.includes("可能卡住") && r.text.includes(taskId));
+		assert(alerts.length === 1, "卡住时应只发一条能唤醒派活主管的消息");
+	} finally {
+		completion.resolve({ status: "done", text: "改完了，diff 一行" });
+		await runtime.settlePending();
 	}
 	assert(toBoss.length === 0, `manager 派的活不该直报 boss：${JSON.stringify(toBoss)}`);
-	assert(toMember.some((r) => r.name === "m1" && /reply from 阿一/.test(r.text)), `回执应进主管会话：${JSON.stringify(toMember)}`);
-	assert(/汇总后上报 boss/.test(toMember.find((r) => r.name === "m1")?.text ?? ""), "回执头行要提醒主管汇总上报；不越过它");
+	const receipt = toMember.find((r) => r.name === "m1" && r.text.startsWith("[reply from 阿一]"));
+	assert(receipt, `回执应进主管会话：${JSON.stringify(toMember)}`);
+	assert(/汇总后上报 boss/.test(receipt.text), "回执头行要提醒主管汇总上报；不越过它");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -2219,6 +2233,10 @@ await check("回执路由：boss 派的活走 boss 对话；收件人没了退�
 	await runtime.executeTask("t-boss-1", "w1", "查一下 README", join(paths.reports, "t-boss-1.md"));
 	assert(toBoss.some((t) => /^\[reply from 阿一\] \(task t-boss-1, report /.test(t)), `boss 派的活应落在 boss 对话：${JSON.stringify(toBoss)}`);
 	assert(toMember.length === 0, "boss 派的活不该往成员会话里塞回执");
+	toBoss.length = 0;
+	const { lastEventAt } = runtime.tracker.begin("w1", "t-stuck-boss");
+	runtime.tracker.tick(lastEventAt + runtime.config.stallTimeoutMs + 1);
+	assert(toBoss.length === 1 && toBoss[0].includes("阿一") && toBoss[0].includes("t-stuck-boss"), "告警应作为消息推到 boss 对话");
 	// 收件人（派活的主管）已经被开除：deliverReceipt 退回 boss，不静默丢掉。
 	toBoss.length = 0;
 	runtime.deliverReceipt("gone", "[reply from 阿一]\n做完了");
