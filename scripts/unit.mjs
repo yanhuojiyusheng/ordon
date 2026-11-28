@@ -303,6 +303,12 @@ await check("注入：有人有任务时列出成员与运行数", () => {
 	assert(block.includes("<board>"), "带黑板");
 	assert(block.includes("[TEAM]") && block.includes("[BOARD]"), "分段标记");
 	assert(block.includes("t-1(把 README 里的错字改掉)"), `TEAM 行应标出手上的活: ${block}`);
+	const withNote = (note) => buildStewardState({
+		task: "修错字", team, statuses: [{ ...statuses[0], note }], board: "# 目标\n别碰代码", planned: true, tasks,
+	});
+	const failed = withNote("last task failed: no settle within 900s");
+	assert(failed.scope !== built.scope && failed.state.includes("900s"), "可显示的状态备注变化时应重锚");
+	assert(withNote("raw diagnostic").scope === built.scope, "丢弃的备注不应触发重锚");
 });
 
 await check("注入：boss 亲自动手会被点名", () => {

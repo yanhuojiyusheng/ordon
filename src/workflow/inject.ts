@@ -207,7 +207,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		input.cancelled ? "cancelled" : input.planned ? "plan" : "noplan",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		members.map((m) => `${m.name}:${m.role}`).join(","),
-		statuses.map((s) => `${s.name}:${s.state}:${s.currentToolName ?? ""}:${s.taskId ?? ""}`).join(","),
+		statuses.map((s) => `${s.name}:${s.state}:${s.currentToolName ?? ""}:${s.taskId ?? ""}:${safeStatusNote(s.note) ?? ""}`).join(","),
 		board.length,
 		plan.length,
 		input.approval ?? "-",
