@@ -1961,6 +1961,22 @@ await check("卡死：慢网络下请求仍开着不算卡死，请求结束后�
 	assert(tracker.get("w1").state === "stuck", "判卡死后状态应为 stuck");
 });
 
+await check("tracker：后台会话结算前一直显示在工作", () => {
+	const { paths } = freshProject("background-running");
+	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.begin("w1", "t-previous");
+	tracker.finish("w1");
+	tracker.observe("w1", { kind: "agent_start" });
+	assert(tracker.get("w1").state === "running", "无任务编号的后台会话启动时也要显示运行");
+	tracker.observe("w1", { kind: "text_delta", text: "收到回执" });
+	tracker.observe("w1", { kind: "agent_end" });
+	tracker.observe("w1", { kind: "settled", id: "earlier-prompt" });
+	tracker.finish("w1");
+	assert(tracker.get("w1").state === "running", "单条任务结束不该覆盖仍在运行的会话");
+	tracker.observe("w1", { kind: "settled" });
+	assert(tracker.get("w1").state === "idle", "整个会话结算后才显示空闲");
+});
+
 await check("M2：clear 取消在跑和排队的任务，等 rack 退出再清理", async () => {
 	const { paths, dir } = freshProject("clear-running");
 	const team = loadTeam(paths);
@@ -3117,7 +3133,17 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 	execFileSync("git", ["worktree", "add", "-q", "-b", "steward/e2e", wt, "main"], { cwd: dir });
 	const rack = new RackProcess("rack-e2e", dir);
 	const events = [];
-	rack.onEvent((_name, event) => events.push(event.kind));
+	const tracker = new statusModule.StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
+	const homeSettled = Promise.withResolvers();
+	let home = false;
+	const homeStates = [];
+	rack.onEvent((name, event) => {
+		events.push(event.kind);
+		tracker.observe(name, event);
+		if (!home) return;
+		homeStates.push([event.kind, tracker.get(name)?.state]);
+		if (event.kind === "settled" && !event.id) homeSettled.resolve();
+	});
 	try {
 		await rack.setDir("w1", wt);
 		await rack.spawnMember("w1");
@@ -3136,7 +3162,16 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 		assert(!existsSync(join(dir, "who.txt")), "不该写进主目录");
 		// 2. 复位：同一成员换回主目录，会话被重建（不是继续用旧目录）。
 		await rack.setDir("w1", undefined);
-		await rack.send({ type: "prompt", name: "w1", text: writeFrame("main") }, 120_000);
+		home = true;
+		await rack.send({ type: "prompt", name: "w1", text: writeFrame("main"), streaming: "followUp" }, 120_000);
+		const deadline = setTimeout(() => homeSettled.reject(new Error("后台会话超时")), 120_000);
+		try {
+			await homeSettled.promise;
+		} finally {
+			clearTimeout(deadline);
+		}
+		assert(homeStates.some(([kind, state]) => kind === "agent_start" && state === "running"), "后台 followUp 应在首包前显示工作");
+		assert(homeStates.some(([kind, state]) => kind === "tool_start" && state === "running") && tracker.get("w1")?.state === "idle", "跟随实际工具和会话结算显示运行或空闲");
 		// rack 侧真的把会话挪了目录（不只是宿主记了个 Map）。
 		const status = await rack.send({ type: "status", name: "w1" }, 30_000);
 		assert(status?.busy === false, "换目录后会话应当还活着、并且空闲");

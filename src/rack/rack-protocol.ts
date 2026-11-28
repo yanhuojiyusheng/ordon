@@ -54,6 +54,7 @@ export type RackEvent =
 	| { kind: "request_end" }
 	| { kind: "tool_start"; tool: string; args?: unknown }
 	| { kind: "tool_end"; tool: string; isError: boolean }
+	| { kind: "agent_start" }
 	| { kind: "agent_end" }
 	| { kind: "settled" }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }

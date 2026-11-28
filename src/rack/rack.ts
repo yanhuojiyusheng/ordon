@@ -340,6 +340,10 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const kind = record.type;
 	// 每条事件都带代次，前台才能判断它属于「现在这个名字」还是上一代（H3）。
 	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
+	if (kind === "agent_start") {
+		send({ type: "event", name, event: stamp({ kind: "agent_start" }) });
+		return;
+	}
 	if (kind === "turn_start" || kind === "auto_retry_start") {
 		// turn_start 早于供应商首包，自动重试等待也属于请求期。
 		send({ type: "event", name, event: stamp({ kind: "request_start" }) });

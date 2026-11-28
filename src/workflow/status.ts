@@ -185,6 +185,7 @@ function finishFocusLine(status: MemberStatus): void {
 export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
 	private activeTools = new Map<string, number>();
+	private activeSessions = new Set<string>();
 	private stuckWarned = new Set<string>();
 	/** 正在流式联网的成员：以 SDK 的流生命周期为准，不按静默秒数判卡死。 */
 	private streaming = new Set<string>();
@@ -266,6 +267,12 @@ export class StatusTracker {
 
 	/** 一轮开始。 */
 	begin(name: string, taskId?: string): MemberStatus {
+		const current = this.states.get(name);
+		if (current && this.activeSessions.has(name)) {
+			current.taskId = taskId;
+			this.flush(current);
+			return current;
+		}
 		const now = Date.now();
 		const status: MemberStatus = {
 			name,
@@ -287,35 +294,51 @@ export class StatusTracker {
 	drop(name: string): void {
 		this.states.delete(name);
 		this.activeTools.delete(name);
+		this.activeSessions.delete(name);
 		this.streaming.delete(name);
 		this.stuckWarned.delete(name);
 		this.onChange();
 	}
 
+	private recordActivity(status: MemberStatus, now: number): void {
+		if (status.state !== "running") {
+			status.state = "running";
+			delete status.note;
+			this.revision += 1;
+		}
+		status.runStartedAt ??= now;
+		status.lastEventAt = now;
+		this.stuckWarned.delete(status.name);
+	}
+
 	/** 消费一条 rack 事件。 */
 	observe(name: string, event: { kind: string; [k: string]: unknown }): void {
+		// 带 id 的结算只回应一条 prompt。会话可能还在处理其它任务或后台回执。
+		if (event.kind === "settled" && typeof event.id === "string") return;
 		const now = Date.now();
-		const status = this.states.get(name) ?? { name, state: "running" as MemberState, lastEventAt: now };
+		const status = this.states.get(name) ?? { name, state: "idle" as MemberState, lastEventAt: now };
 
 		switch (event.kind) {
+			case "agent_start":
+				this.activeSessions.add(name);
+				this.recordActivity(status, now);
+				break;
 			case "text_delta": {
-				status.lastEventAt = now;
+				this.recordActivity(status, now);
 				const delta = String(event.text ?? "");
 				if (delta) {
 					appendPreview(status, delta);
 					appendFocusText(status, delta);
 				}
-				if (status.state === "stuck") status.state = "running";
-				this.stuckWarned.delete(name);
 				break;
 			}
 			case "request_start":
+				this.streaming.add(name);
+				this.recordActivity(status, now);
+				break;
 			case "request_end": {
-				if (event.kind === "request_start") this.streaming.add(name);
-				else this.streaming.delete(name);
+				this.streaming.delete(name);
 				status.lastEventAt = now;
-				if (status.state === "stuck") status.state = "running";
-				this.stuckWarned.delete(name);
 				this.revision += 1;
 				break;
 			}
@@ -330,10 +353,7 @@ export class StatusTracker {
 				status.currentToolName = toolNameOnly(tool);
 				// 工具执行时保留预览，下一段输出与上一段留一个空格。
 				if (status.preview) appendPreview(status, " ");
-				status.lastEventAt = now;
-				// 工具一动，之前的静默就作废了。
-				if (status.state === "stuck") status.state = "running";
-				this.stuckWarned.delete(name);
+				this.recordActivity(status, now);
 				break;
 			}
 			case "tool_end": {
@@ -359,6 +379,7 @@ export class StatusTracker {
 					delete status.currentTool;
 					delete status.currentToolName;
 					this.activeTools.set(name, 0);
+					this.activeSessions.delete(name);
 					this.streaming.delete(name);
 				}
 				break;
@@ -375,19 +396,23 @@ export class StatusTracker {
 		this.onChange();
 	}
 
-	/** 一轮结束：clean 收工 / error 或 abort 也按 idle 处理，卡死由 tick 判。 */
-	finish(name: string, note?: string): void {
+	/** 一条任务完成。后台回执仍在运行时，保留会话的活动状态。 */
+	finish(name: string, note?: string, sessionStopped = false): void {
 		const status = this.states.get(name);
 		if (!status) return;
-		finishFocusLine(status);
-		status.state = "idle";
-		status.lastEventAt = Date.now();
-		delete status.runStartedAt;
-		delete status.currentTool;
-		delete status.currentToolName;
+		delete status.taskId;
 		if (note) status.note = note;
-		this.activeTools.set(name, 0);
-		this.streaming.delete(name);
+		if (sessionStopped || !this.activeSessions.has(name)) {
+			finishFocusLine(status);
+			status.state = "idle";
+			status.lastEventAt = Date.now();
+			delete status.runStartedAt;
+			delete status.currentTool;
+			delete status.currentToolName;
+			this.activeTools.set(name, 0);
+			this.activeSessions.delete(name);
+			this.streaming.delete(name);
+		}
 		this.flush(status);
 	}
 
@@ -399,6 +424,7 @@ export class StatusTracker {
 		status.note = note;
 		status.lastEventAt = Date.now();
 		this.activeTools.set(name, 0);
+		this.activeSessions.delete(name);
 		this.streaming.delete(name);
 		this.flush(status);
 	}
