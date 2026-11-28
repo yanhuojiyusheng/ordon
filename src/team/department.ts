@@ -38,7 +38,7 @@ export function departmentLabel(member: Pick<Member, "department">): string {
 }
 
 /** 按名单的既有顺序分组，部门内保留成员顺序。 */
-export function groupByDepartment<T extends Pick<Member, "department">>(rows: readonly T[]): Map<string, T[]> {
+function groupByDepartment<T extends Pick<Member, "department">>(rows: readonly T[]): Map<string, T[]> {
 	const groups = new Map<string, T[]>();
 	for (const row of rows) {
 		const key = departmentOf(row);
@@ -47,6 +47,15 @@ export function groupByDepartment<T extends Pick<Member, "department">>(rows: re
 		else groups.set(key, [row]);
 	}
 	return groups;
+}
+
+/** 名单展示与数字切换使用相同的分组和顺序。 */
+export function numberedRoster<T extends Pick<Member, "department">>(rows: readonly T[]): Map<string, Array<{ member: T; number: number }>> {
+	let number = 0;
+	return new Map([...groupByDepartment(rows)].map(([department, group]) => [
+		department,
+		group.map((member) => ({ member, number: ++number })),
+	]));
 }
 
 /** 找部门。 */

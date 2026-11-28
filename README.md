@@ -18,15 +18,15 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward init                   # 生成 .pi/steward/agents/boss.md（可改）
 /steward                        # 等同 attach：挂上面板，不动当前任务
                                  # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
-/steward status                 # 一行一个成员（代号 · 角色/部门 · 状态 · 当前工具）
+/steward status                 # 按部门列出编号、代号、职位、状态和当前工具
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
 /steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
 /steward cost                   # 每成员累计 token 与费用
 /steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear                  # 清空本目录的全部 steward 状态（团队/会话/报告/笔记/黑板/计划），需确认
-/steward switch 小满(name)       # 换成直接跟某个成员说话（UI 变绿、标题跟着换）；认代号，也认内部 name
-                                 # 代号重名时报错并让你改用 name（不会替你挑人）
+/steward switch 1               # 按名单上的编号切换，也认代号或内部 name
+/steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
 /steward plan                   # 看当前草案 / 已确认计划的完整正文（计划太长时看这个）
 /steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId>
@@ -74,7 +74,7 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 
 ## 直接跟成员说话
 
-`/steward switch <name>` 之后，输入框里的每一句都直接派给那个人（`talk` 的同一套链路：taskId、报告、回执都不变），boss 不再经手。边框由 accent 变绿、上沿标题变成 `steward › 阿岩(w1)`，一眼能看出这句话给谁。
+用 `/steward switch <编号|代号|name>` 选中成员后，输入框里的每一句都直接派给那个人（`talk` 的同一套链路：taskId、报告、回执都不变），boss 不再经手。边框由 accent 变绿、上沿标题变成 `steward › 阿岩(w1)`，一眼能看出这句话给谁。编号按当前分组名单排列，人员或部门调整后以最新名单为准。代号重名时报错，请用内部 `name`。纯数字名字用 `/steward switch name:1` 这样的写法。
 
 `talk` 为派活和直聊加上发送者前缀。boss 派活用 `[from boss]`，主管用自己的代号，例如 `[from 阿管]`，用户的指令用 `[from user]`。成员用 `report` 向上汇报，主管可以用 `talk` 向本部门派活。
 

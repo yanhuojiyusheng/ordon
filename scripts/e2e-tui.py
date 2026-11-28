@@ -333,7 +333,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     if "对话对象" not in open(screen, encoding="utf-8").read():
         tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
         time.sleep(4)
-    tm("send-keys", "-t", TMUX_SESSION, f"/steward switch {name}", "C-m")
+    tm("send-keys", "-t", TMUX_SESSION, "/steward switch 1", "C-m")
     time.sleep(4)
     capture(screen)
     snapshots["switch"] = open(screen, encoding="utf-8").read()
@@ -342,10 +342,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     # 抓得到头部就说明真的换了视图，而不是还停在成员一览。
     snapshots["switch_head"] = f"{member.get('codename')}({name}) · "
     # 说一句，确认它进的是那个成员而不是 boss。
-    # 要一段**长的、不带句号**的口播：
-    #   · 要长 —— 短回答会在两次采样之间就说完，抓到的是定格；
-    #   · 不带句号/换行 —— 面板的虚影是按句切的，句号一到就把这句挪进历史、
-    #     下一句从头开始，于是「正在写的那一行」只存在很短的一瞬，抓不稳。
+    # 用一段长回复观察实时窗口在多个采样之间持续更新。
     tm(
         "send-keys",
         "-t",

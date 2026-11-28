@@ -1,7 +1,7 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { matchesKey, replaceControlCharacters, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { departmentLabel, departmentOf, groupByDepartment } from "../team/department.js";
+import { departmentLabel, departmentOf, numberedRoster } from "../team/department.js";
 import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
 import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
@@ -328,9 +328,9 @@ export class StewardPanel implements Component {
 			return out;
 		}
 
-		const groups = groupByDepartment(rows);
+		const groups = numberedRoster(rows);
 		const shown = [...groups.values()].flat().slice(0, MAX_PANEL_ROWS);
-		const visibleNames = new Set(shown.map((row) => row.name));
+		const visibleNames = new Set(shown.map(({ member }) => member.name));
 		for (const name of this.previews.keys()) {
 			if (!visibleNames.has(name)) this.previews.delete(name);
 		}
@@ -340,7 +340,7 @@ export class StewardPanel implements Component {
 		const memberWidth = previewWidth ? width - previewWidth - 2 : width;
 		let animating = false;
 		let department: string | undefined;
-		for (const row of shown) {
+		for (const { member: row, number } of shown) {
 			const group = departmentOf(row);
 			if (groups.size > 1 && group !== department) {
 				out.push(paint("muted", clipDisplay(` ${departmentLabel(row)}`, width)));
@@ -349,7 +349,7 @@ export class StewardPanel implements Component {
 			const { icon, color } = stateStyle(row.state);
 			const role = memberWidth >= 25 ? ` · ${row.role}` : "";
 			const status = truncateToWidth(`${role} · ${row.state}`, Math.max(1, memberWidth - 1));
-			const name = truncateToWidth(` ${icon} ${row.codename}(${row.name})`, Math.max(1, memberWidth - visibleWidth(status)));
+			const name = truncateToWidth(` ${number}. ${icon} ${row.codename}(${row.name})`, Math.max(1, memberWidth - visibleWidth(status)));
 			const toolRoom = memberWidth - visibleWidth(name) - visibleWidth(status);
 			const tool = row.currentTool && toolRoom >= 8
 				? truncateToWidth(` · ${replaceControlCharacters(stripTerminalSequences(row.currentTool))}`, toolRoom)

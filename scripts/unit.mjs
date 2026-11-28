@@ -1195,6 +1195,7 @@ await check("状态条：空闲与运行成员都有绿色人名、状态和淡�
 	assert(lines[1].includes("core") && lines[2].includes("worker · running · bash") && lines[3].includes("reviewer"), "同部门成员相邻，每人显示职位和状态");
 	assert(lines[4].includes("体验") && lines[5].includes("manager · idle"), "另一部门有自己的名单");
 	assert(lines[6].includes("boss 直属") && lines[7].includes("planner"), "直属成员单独列出");
+	assert([2, 3, 5, 7].every((line, i) => lines[line].includes(`${i + 1}. `)), "面板编号按分组后的显示顺序连续递增");
 	const narrow = panel.render(40);
 	assert(narrow.every((line) => visibleWidth(line) <= 40) && narrow[5].includes("manager · idle"), "窄窗也应给职位和状态留空间");
 	assert(rows.every((row) => colors.some(([color, name]) => color === "success" && name.includes(row.codename))), "每个人名都走绿色主题色");
@@ -1206,7 +1207,7 @@ await check("状态条：空闲与运行成员都有绿色人名、状态和淡�
 		ctx: { ui: { notify: (text) => notifications.push(text) } },
 		reviewPendingHire: async () => {},
 	});
-	assert(/core[^\n]*\n[^\n]*阿岩[^\n]*worker[^\n]*\n[^\n]*老周[^\n]*reviewer/.test(notifications[0]), "完整名单也要按部门连续列出各人的职位");
+	assert(/core[^\n]*\n[^\n]*1\. 阿岩[^\n]*worker[^\n]*\n[^\n]*2\. 老周[^\n]*reviewer/.test(notifications[0]), "完整名单复用面板的编号与分组顺序");
 });
 
 await check("虚影：固定区域从右补字、从左退出，并保留最后一帧", () => {
@@ -3437,7 +3438,7 @@ await check("M12：/steward switch 认代号；代号重名时报错而不是猜
 	// 模拟「历史遗留 / 手工编辑」造成的重名 —— 命令层仍然不能猜人。
 	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	const twin = { name: "w2", codename: "重名", role: "worker", department: "docs", hiredAt: "", sessionFile: "" };
-	team.members["w2"] = twin;
+	team.members["w2"] = { ...twin, department: "" };
 	team.members["w3"] = { ...twin, name: "w3" };
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
@@ -3452,6 +3453,18 @@ await check("M12：/steward switch 认代号；代号重名时报错而不是猜
 	// 内部 name 仍然可用。
 	await runStewardCommand("switch w3", deps);
 	assert(runtime.focus === "w3", `内部 name 应当仍可用，实际 ${runtime.focus}`);
+	await runStewardCommand("switch", deps);
+	assert(calls.notify.at(-1).includes("▸ 2. 重名(w3)"), "可切换列表按部门排列并高亮当前编号");
+	await runStewardCommand("switch 3", deps);
+	assert(runtime.focus === "w2", "编号 3 应指向分组后的第三位成员");
+	await runStewardCommand("switch 1", deps);
+	assert(runtime.focus === "w1", "纯数字参数按编号切换");
+	team.members["1"] = { ...twin, name: "1", codename: "数字名字", department: "" };
+	saveTeam(paths, team);
+	await runStewardCommand("switch name:1", deps);
+	assert(runtime.focus === "1", "旧名册的纯数字名字仍可显式切换");
+	await runStewardCommand("switch 99", deps);
+	assert(runtime.focus === "1" && calls.notify.at(-1).includes("没有编号 99"), "无效编号不应改动焦点");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

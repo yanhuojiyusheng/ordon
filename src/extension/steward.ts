@@ -6,7 +6,7 @@ import { withStateLock } from "../project/lock.js";
 import { agentFile, stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
-import { departmentLabel, groupByDepartment } from "../team/department.js";
+import { departmentLabel, numberedRoster } from "../team/department.js";
 import type { BossDelivery } from "../team/types.js";
 import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
 import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
@@ -233,6 +233,17 @@ export function parseStewardCommand(raw: string): { sub: string; rest: string[];
 	return { sub, rest, restText: rest.join(" ").trim(), task: text };
 }
 
+function renderRoster(rows: ReturnType<StewardRuntime["lines"]>, focus?: string): string[] {
+	return [...numberedRoster(rows)].flatMap(([department, group]) => [
+		departmentLabel({ department }),
+		...group.map(({ member, number }) => {
+			const marker = member.name === focus ? "▸ " : "  ";
+			const tool = member.currentTool ? ` · ${member.currentTool}` : "";
+			return `${marker}${number}. ${member.codename}(${member.name}) · ${member.role} · ${member.state}${tool}`;
+		}),
+	]);
+}
+
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
 	const { sub, rest, restText, task } = parseStewardCommand(args);
@@ -295,13 +306,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						if (!pending) ctx.ui.notify("团队为空", "info");
 						return;
 					}
-					const lines = [...groupByDepartment(rows)].flatMap(([department, group]) => [
-						departmentLabel({ department }),
-						...group.map((row) =>
-							`  ${row.codename}(${row.name}) · ${row.role} · ${row.state}${row.currentTool ? ` · ${row.currentTool}` : ""}`,
-						),
-					]);
-					ctx.ui.notify(lines.join("\n"), "info");
+					ctx.ui.notify(renderRoster(rows).join("\n"), "info");
 					return;
 				}
 				case "dept": {
@@ -534,16 +539,27 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					return;
 				}
 				case "switch": {
-					// 不带参数：列出可切换的对象，并把当前焦点标出来。
 					const want = restText.trim();
+					let target = want;
 					if (!want) {
 						const rows = runtime.lines();
 						const current = runtime.focus;
-						const body = rows.map((r) => `${r.name === current ? "▸" : " "} ${r.codename}(${r.name}) · ${r.role}/${r.department} · ${r.state}`);
-						ctx.ui.notify(`对话对象：${current ? (rows.find((r) => r.name === current)?.codename ?? current) : "boss"}\n${body.join("\n")}\n用法：/steward switch <name>（或 boss 回到老板）`, "info");
+						const who = rows.find((row) => row.name === current)?.codename ?? current ?? "boss";
+						const body = renderRoster(rows, current);
+						ctx.ui.notify([`对话对象：${who}`, ...body, "用法：/steward switch <编号|代号|name|boss>"].join("\n"), "info");
 						return;
 					}
-					const result = runtime.focusOn(want);
+					if (/^\d+$/.test(want) || want.startsWith("name:")) {
+						const roster = [...numberedRoster(runtime.lines()).values()].flat();
+						const exact = want.startsWith("name:");
+						const selected = exact ? roster.find(({ member }) => member.name === want.slice(5)) : roster[Number(want) - 1];
+						if (!selected) {
+							ctx.ui.notify(exact ? `没有这个成员：${want.slice(5)}` : `没有编号 ${want} 的成员，用 /steward status 查看当前编号。`, "error");
+							return;
+						}
+						target = selected.member.name;
+					}
+					const result = runtime.focusOn(target);
 					if (!result.ok) {
 						ctx.ui.notify(result.message, "error");
 						return;

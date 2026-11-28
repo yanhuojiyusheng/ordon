@@ -189,7 +189,7 @@ check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
 
 // M12：子命令的三条语义（attach 不改标题 / delivery 用解析后的模式 / switch 认代号）
 check("M12：README 写清 attach、delivery、switch 的行为", () => {
-	for (const word of ["不会再清掉上沿的任务标题", "不会把半截词写进配置", "认代号", "代号重名时报错"]) {
+	for (const word of ["不会再清掉上沿的任务标题", "不会把半截词写进配置", "/steward switch 1", "认代号", "代号重名时报错"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
 	const index = read("src/extension/steward.ts");
