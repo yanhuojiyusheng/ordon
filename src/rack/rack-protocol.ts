@@ -49,6 +49,9 @@ export interface RackReply {
 /** rack 主动推的事件，已裁成前台需要的形状。 */
 export type RackEvent =
 	| { kind: "text_delta"; text: string }
+	/** 模型请求的起止：请求开着时，静默是等网络/等首包，不判卡死。 */
+	| { kind: "request_start" }
+	| { kind: "request_end" }
 	| { kind: "tool_start"; tool: string; args?: unknown }
 	| { kind: "tool_end"; tool: string; isError: boolean }
 	| { kind: "agent_end" }

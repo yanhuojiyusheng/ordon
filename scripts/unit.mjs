@@ -1932,6 +1932,29 @@ await check("M3：重启后遗留的 running 标成 interrupted，不再被判 s
 	assert(stuck.length === 0, `interrupted 不该被报 stuck，实际 ${stuck.map((s) => s.name).join(",")}`);
 });
 
+await check("卡死：慢网络下请求仍开着不算卡死，请求结束后的静默才判", () => {
+	const { paths } = freshProject("stall-stream");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
+	saveTeam(paths, team);
+	const warnings = [];
+	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, (status) => warnings.push(status));
+	tracker.begin("w1", "t-slow");
+	tracker.observe("w1", { kind: "request_start" });
+	const start = tracker.get("w1").lastEventAt;
+	// 模型请求还开着（刚发请求、首包还没到）：超过静默阈值也不算卡死。
+	let stuck = tracker.tick(start + DEFAULT_CONFIG.stallTimeoutMs + 1);
+	assert(stuck.length === 0 && warnings.length === 0, "请求还在开时不能报卡死");
+	assert(tracker.get("w1").state === "running", "请求开着仍应显示运行中");
+	tracker.observe("w1", { kind: "text_delta", text: "先想一想。" });
+	// 请求结束后的真静默才交给静默时钟。
+	tracker.observe("w1", { kind: "request_end" });
+	const done = tracker.get("w1").lastEventAt;
+	stuck = tracker.tick(done + DEFAULT_CONFIG.stallTimeoutMs + 1);
+	assert(stuck.length === 1 && warnings.length === 1, "请求结束后的静默应判卡死并告警");
+	assert(tracker.get("w1").state === "stuck", "判卡死后状态应为 stuck");
+});
+
 await check("M2：clear 取消在跑和排队的任务，等 rack 退出再清理", async () => {
 	const { paths, dir } = freshProject("clear-running");
 	const team = loadTeam(paths);

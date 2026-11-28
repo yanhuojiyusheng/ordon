@@ -365,6 +365,8 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "agent_end" || kind === "agent_settled") {
+		// 异常/中断收场时可能没有 turn_end，不能把成员永远标成“正在联网”。
+		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);
 		if (entry) {
 			if (kind === "agent_settled") entry.busy = false;

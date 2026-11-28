@@ -186,6 +186,8 @@ export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
 	private activeTools = new Map<string, number>();
 	private stuckWarned = new Set<string>();
+	/** 正在流式联网的成员：以 SDK 的流生命周期为准，不按静默秒数判卡死。 */
+	private streaming = new Set<string>();
 	private timer: NodeJS.Timeout | undefined;
 	/** 自上次被注入块消费以来发生过的事件数（注入层据此判断要不要重锚）。 */
 	private revision = 0;
@@ -275,6 +277,7 @@ export class StatusTracker {
 		const preview = this.states.get(name)?.preview;
 		if (preview) status.preview = preview;
 		this.activeTools.set(name, 0);
+		this.streaming.delete(name);
 		this.stuckWarned.delete(name);
 		this.flush(status);
 		return status;
@@ -284,6 +287,7 @@ export class StatusTracker {
 	drop(name: string): void {
 		this.states.delete(name);
 		this.activeTools.delete(name);
+		this.streaming.delete(name);
 		this.stuckWarned.delete(name);
 		this.onChange();
 	}
@@ -294,6 +298,27 @@ export class StatusTracker {
 		const status = this.states.get(name) ?? { name, state: "running" as MemberState, lastEventAt: now };
 
 		switch (event.kind) {
+			case "text_delta": {
+				status.lastEventAt = now;
+				const delta = String(event.text ?? "");
+				if (delta) {
+					appendPreview(status, delta);
+					appendFocusText(status, delta);
+				}
+				if (status.state === "stuck") status.state = "running";
+				this.stuckWarned.delete(name);
+				break;
+			}
+			case "request_start":
+			case "request_end": {
+				if (event.kind === "request_start") this.streaming.add(name);
+				else this.streaming.delete(name);
+				status.lastEventAt = now;
+				if (status.state === "stuck") status.state = "running";
+				this.stuckWarned.delete(name);
+				this.revision += 1;
+				break;
+			}
 			case "tool_start": {
 				const running = (this.activeTools.get(name) ?? 0) + 1;
 				this.activeTools.set(name, running);
@@ -323,17 +348,6 @@ export class StatusTracker {
 				this.revision += 1;
 				break;
 			}
-			case "text_delta": {
-				status.lastEventAt = now;
-				const delta = String(event.text ?? "");
-				if (delta) {
-					appendPreview(status, delta);
-					appendFocusText(status, delta);
-				}
-				if (status.state === "stuck") status.state = "running";
-				this.stuckWarned.delete(name);
-				break;
-			}
 			case "agent_end":
 			case "settled": {
 				finishFocusLine(status);
@@ -345,6 +359,7 @@ export class StatusTracker {
 					delete status.currentTool;
 					delete status.currentToolName;
 					this.activeTools.set(name, 0);
+					this.streaming.delete(name);
 				}
 				break;
 			}
@@ -372,6 +387,7 @@ export class StatusTracker {
 		delete status.currentToolName;
 		if (note) status.note = note;
 		this.activeTools.set(name, 0);
+		this.streaming.delete(name);
 		this.flush(status);
 	}
 
@@ -383,6 +399,7 @@ export class StatusTracker {
 		status.note = note;
 		status.lastEventAt = Date.now();
 		this.activeTools.set(name, 0);
+		this.streaming.delete(name);
 		this.flush(status);
 	}
 
@@ -405,6 +422,7 @@ export class StatusTracker {
 		for (const status of this.states.values()) {
 			if (status.state !== "running") continue;
 			if ((this.activeTools.get(status.name) ?? 0) > 0) continue; // 工具在跑，不判
+			if (this.streaming.has(status.name)) continue; // 模型请求还开着：慢流不是卡死
 			if (now - status.lastEventAt <= this.config.stallTimeoutMs) continue;
 			if (this.stuckWarned.has(status.name)) continue;
 
