@@ -5,7 +5,7 @@ import { departmentLabel, departmentOf, groupByDepartment } from "../team/depart
 import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
 import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
-import { clipDisplay } from "../workflow/status.js";
+import { clipDisplay, flattenPreview } from "../workflow/status.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
@@ -371,7 +371,9 @@ export class StewardPanel implements Component {
 		return out;
 	}
 
-	private advancePreview(name: string, { text, start }: NonNullable<PanelRow["preview"]>, now: number): { text: string; pending: boolean } {
+	private advancePreview(name: string, preview: NonNullable<PanelRow["preview"]>, now: number): { text: string; pending: boolean } {
+		const { start } = preview;
+		const text = preview.text.trimEnd();
 		const state = this.previews.get(name) ?? { end: start, nextFrameAt: 0 };
 		let end = Math.max(0, Math.min(text.length, state.end - start));
 		if (end < text.length && now >= state.nextFrameAt) {
@@ -386,7 +388,7 @@ export class StewardPanel implements Component {
 		}
 		state.end = start + end;
 		this.previews.set(name, state);
-		return { text: cleanGhost(text.slice(0, end)), pending: end < text.length };
+		return { text: text.slice(0, end).trimEnd(), pending: end < text.length };
 	}
 
 	invalidate(): void {}
@@ -408,9 +410,6 @@ export interface PanelRow {
 
 /** 把一段模型输出压成一行，去掉 markdown 标记与多余空白。 */
 export function cleanGhost(text: string): string {
-	return replaceControlCharacters(stripTerminalSequences(text))
-		.replace(/[`*_#>|]/g, "")
-		.replace(/\s+/g, " ")
-		.trim();
+	return flattenPreview(text).trim();
 }
 

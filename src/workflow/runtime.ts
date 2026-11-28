@@ -285,8 +285,7 @@ export class StewardRuntime {
 			if (!active || (generation !== undefined && generation !== (active.generation ?? 1))) return;
 			if (event.kind === "usage") this.absorbUsage(member, event as unknown as UsageEvent, generation);
 			this.tracker.observe(member, event);
-			this.tracker.markAlive(member);
-			this.options.onChange?.();
+			if (event.kind !== "text_delta") this.tracker.markAlive(member);
 		});
 		// rack 崩了：先报死，再把没跑完的活重派（重派会唤醒已重拉的进程）。
 		this.pool.onRackCrash((members, reason) => this.handleRackCrash(members, reason));

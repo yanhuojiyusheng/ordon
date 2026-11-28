@@ -1,3 +1,4 @@
+import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
@@ -14,6 +15,7 @@ import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js"
  */
 /** 连续预览及每句聚焦日志最多保留的 UTF-16 单元数。 */
 export const GHOST_TEXT_MAX = 200;
+const previewGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 /** 滚动缓冲最多留几条（切到某个成员时显示这几条）。 */
 export const GHOST_LOG_MAX = 6;
 /**
@@ -147,10 +149,27 @@ export function redactStatus(status: MemberStatus): MemberStatus {
 	};
 }
 
+/** 预览只保留单行文本。每段边界的空白在追加时合并。 */
+export function flattenPreview(text: string): string {
+	return replaceControlCharacters(stripTerminalSequences(text))
+		.replace(/[`*_#>|]/g, "")
+		.replace(/\s+/g, " ");
+}
+
 function appendPreview(status: MemberStatus, delta: string): void {
-	const combined = (status.preview?.text ?? "") + delta;
-	const text = combined.slice(-GHOST_TEXT_MAX).replace(/^[\uDC00-\uDFFF]/, "");
-	status.preview = { text, start: (status.preview?.start ?? 0) + combined.length - text.length };
+	const previous = status.preview?.text ?? "";
+	const part = flattenPreview(delta);
+	const next = !previous || previous.endsWith(" ") ? part.trimStart() : part;
+	if (!next) return;
+	const combined = previous + next;
+	// 尾部空格等后续文字到达才显示，也不占用已有内容的缓冲额度。
+	const keep = GHOST_TEXT_MAX + (combined.endsWith(" ") ? 1 : 0);
+	let first = Math.max(0, combined.length - keep);
+	if (first > 0) {
+		const segment = previewGraphemes.segment(combined).containing(first - 1);
+		if (segment) first = segment.index + segment.segment.length;
+	}
+	status.preview = { text: combined.slice(first), start: (status.preview?.start ?? 0) + first };
 }
 
 export class StatusTracker {

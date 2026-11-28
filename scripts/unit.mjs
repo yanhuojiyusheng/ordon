@@ -1234,6 +1234,23 @@ await check("虚影：固定区域从右补字、从左退出，并保留最后�
 	assert(visibleWidth(last) === 60, "中文和 emoji 也要占固定列宽");
 	const count = frames;
 	assert(panel.render(60, 60_000)[1] === last && frames === count, "输出停下后原位保留，不再排帧");
+
+	const { paths } = freshProject("preview-whitespace");
+	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	const update = (delta) => {
+		tracker.observe("w1", { kind: "text_delta", text: delta });
+		row.preview = tracker.get("w1").preview;
+	};
+	tracker.begin("w1");
+	const streamingPanel = new PanelForTest({ lines: () => [row] }, themeOfTest, () => frames++);
+	update("确认👩‍💻通过");
+	let stable;
+	for (let frame = 0; frame < 10; frame++) stable = streamingPanel.render(60, frame * 40)[1];
+	const stableFrames = frames;
+	update("\r\n\t> ".repeat(100));
+	assert(streamingPanel.render(60, 500)[1] === stable && frames === stableFrames, "成块换行、空白和标记不应挤出旧字或触发空动画");
+	update("\r\n\t**新行**");
+	assert(streamingPanel.render(60, 600)[1].endsWith("确认👩‍💻通过 新行"), "跨批次的换行只产生一个分隔空格");
 });
 
 await check("状态条：成员视图给几行实时日志，别人只留概览", () => {
