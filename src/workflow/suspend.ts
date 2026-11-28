@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertSafeName, type StewardPaths } from "../project/paths.js";
@@ -57,8 +58,9 @@ export function archiveFile(paths: StewardPaths, name: string, firedAt: number):
 
 /** 部门解散的归档（整部门一个文件，路径要返回给 boss）。 */
 export function departmentArchiveFile(paths: StewardPaths, department: string, firedAt: number): string {
-	const safe = assertSafeName(department.replace(/[^\w.-]/g, "_"), "department");
-	return join(paths.archive, `dept-${safe}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
+	const label = department.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+	const key = createHash("sha256").update(department).digest("hex").slice(0, 16);
+	return join(paths.archive, `dept-${label ? `${label}-` : ""}${key}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
 }
 
 /**

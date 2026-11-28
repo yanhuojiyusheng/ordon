@@ -2561,7 +2561,7 @@ await check("暂离：30 分钟窗口按实际时间算，逾期自动离职且�
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("暂离：解散部门整批暂离并返回归档路径，整部门召回恢复部长", async () => {
+await check("暂离：解散中文部门整批暂离并返回归档路径，整部门召回恢复部长", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-sus3-"));
 	const paths = stewardPaths(dir);
@@ -2571,8 +2571,8 @@ await check("暂离：解散部门整批暂离并返回归档路径，整部门�
 		team,
 		paths,
 		[
-			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			{ name: "m1", codename: "阿管", role: "manager", department: "研发" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "研发" },
 			{ name: "w9", codename: "阿九", role: "worker", department: "" },
 		],
 		hireMembers,
@@ -2584,7 +2584,7 @@ await check("暂离：解散部门整批暂离并返回归档路径，整部门�
 	runtime.pool.abort = async (name) => {
 		aborted.push(name);
 	};
-	const result = await runtime.suspendDepartment("docs", "项目转向");
+	const result = await runtime.suspendDepartment("研发", "项目转向");
 	assert(result.ok, result.message);
 	assert(aborted.includes("m1") && aborted.includes("w1"), "整部门都要停活");
 	assert(!aborted.includes("w9"), "直属 boss 的人不该被牵连");
@@ -2594,17 +2594,19 @@ await check("暂离：解散部门整批暂离并返回归档路径，整部门�
 	const after = loadTeam(paths);
 	assert(!after.members.m1 && !after.members.w1, "整部门应离开花名册");
 	assert(after.members.w9, "别的成员不受影响");
-	assert(!after.departments.some((d) => d.name === "docs"), "部门本身也解散了");
-	assert(runtime.recalls().filter((r) => r.department === "docs").length === 2, "两人都进暂离表");
+	assert(!after.departments.some((d) => d.name === "研发"), "部门本身也解散了");
+	assert(runtime.recalls().filter((r) => r.department === "研发").length === 2, "两人都进暂离表");
+	const { departmentArchiveFile } = await load("workflow/suspend.js");
+	assert(departmentArchiveFile(paths, "研发", 0) !== departmentArchiveFile(paths, "测试", 0), "不同中文部门不能归档到同一文件");
 	// 整部门召回：部门重建，部长补回。
-	const recalled = await runtime.recall("docs", { department: true });
+	const recalled = await runtime.recall("研发", { department: true });
 	assert(recalled.ok, recalled.message);
 	const finalTeam = loadTeam(paths);
 	assert(finalTeam.members.m1 && finalTeam.members.w1, "两人都回来");
-	const docs = finalTeam.departments.find((d) => d.name === "docs");
-	assert(docs, "部门要重建");
-	assert(docs.manager === "m1", `原部长应补回，实际 ${docs.manager}`);
-	assert(docs.members.sort().join(",") === "m1,w1", `成员索引要恢复：${docs.members}`);
+	const restored = finalTeam.departments.find((d) => d.name === "研发");
+	assert(restored, "部门要重建");
+	assert(restored.manager === "m1", `原部长应补回，实际 ${restored.manager}`);
+	assert(restored.members.sort().join(",") === "m1,w1", `成员索引要恢复：${restored.members}`);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
