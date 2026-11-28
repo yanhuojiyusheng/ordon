@@ -462,6 +462,27 @@ await check("黑板：ensureDirs 建出空的 board.md，写入可读回", () =>
 	assert(readBoard(paths).includes("修 README"), "写回失败");
 });
 
+// ---- 状态目录兼容 ----
+await check("路径：新目录空壳不遮住旧花名册，已有新花名册优先", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-legacy-roster-"));
+	try {
+		const legacy = join(dir, ".steward");
+		mkdirSync(legacy);
+		const oldPaths = stewardPaths(dir);
+		const oldTeam = loadTeam(oldPaths);
+		hireMembers(oldTeam, oldPaths, [{ name: "w1", role: "worker" }]);
+		saveTeam(oldPaths, oldTeam);
+		const preferred = join(dir, ".pi/steward");
+		mkdirSync(preferred, { recursive: true });
+		const resumed = stewardPaths(dir);
+		assert(resumed.root === legacy && loadTeam(resumed).members.w1, "只有空壳时仍应读到旧花名册");
+		writeFileSync(join(preferred, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
+		assert(stewardPaths(dir).root === preferred, "已有新花名册时使用新位置，即使团队为空");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---- 清除全部设定 ----
 await check("clear：新旧目录都删掉，别留下老 .steward/ 被回退逻辑读回来", () => {
 	const { dir, paths } = freshProject("wipe");

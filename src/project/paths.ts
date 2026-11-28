@@ -49,14 +49,13 @@ export interface StewardPaths {
 }
 
 /**
- * 选状态目录：老项目里已经有 `.steward/` 就继续用它，否则用 `.pi/steward`。
- *
- * 只在「新的不存在、旧的确实存在」时回退，避免把空目录误判成老项目。
+ * 新位置优先。新目录只有初始化骨架时，继续读取已有花名册的旧目录。
  */
 export function stewardRoot(root: string): string {
 	const next = join(root, STEWARD_DIR);
 	const legacy = join(root, LEGACY_STEWARD_DIR);
-	return !existsSync(next) && existsSync(legacy) ? legacy : next;
+	if (!existsSync(next)) return existsSync(legacy) ? legacy : next;
+	return !existsSync(join(next, "team.json")) && existsSync(join(legacy, "team.json")) ? legacy : next;
 }
 
 /** 由项目根目录推导出状态目录的完整布局。 */
