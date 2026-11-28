@@ -1102,7 +1102,6 @@ export class StewardRuntime {
 		if (this.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.worktreeOf(taskId))) {
 			throw new Error(`任务 ${taskId} 已存在`);
 		}
-		this.planned = true;
 		void this.executeTask(taskId, target, text, reportPath, opts.assigner, opts.sender).catch(() => {});
 		return { taskId, target, reply: "", reportPath };
 	}
@@ -1993,11 +1992,6 @@ export class StewardRuntime {
 	/** 状态是否变过（没被注入块消费过的事件）。 */
 	get stateDirty(): boolean {
 		return this.tracker.revisionCount !== this.consumedRevision;
-	}
-
-	/** boss 已经出过编制计划（团队非空 + 至少派过一次活）。 */
-	markPlanned(): void {
-		this.planned = true;
 	}
 
 	/** 收尾：不再催活。 */

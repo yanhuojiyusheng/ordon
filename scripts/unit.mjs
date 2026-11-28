@@ -2174,6 +2174,7 @@ await check("H5：没有可接活的成员时，用户的话退回 boss（不扔
 	await runtime.sayFocused("帮我看一下 README");
 	await runtime.talk("w1", "核对文档链接");
 	await runtime.settlePending();
+	assert(runtime.stewardState()?.state.includes("planned=no"), "直聊和派活都不能把计划标成已确认");
 	assert(prompts[0]?.startsWith("[from user]\n<steward-notes>"), "直聊的首行写用户，交接笔记仍随任务发送");
 	assert(prompts[1]?.startsWith("[from boss]\n<steward-notes>"), "boss 派活的首行写 boss");
 	runtime.stop();
