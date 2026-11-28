@@ -14,28 +14,22 @@ export type RackCommand =
 	| { id: string; type: "hello" }
 	| {
 			id: string;
-			type: "spawn";
+			type: "spawn" | "cwd" | "rebind";
 			name: string;
 			cwd: string;
+			worktreeLock?: string;
 			sessionFile?: string;
 			role?: Role;
 			tools?: string[];
 			systemPrompt?: string;
 			codename?: string;
-			/** 直属上级：report 默认投给谁。 */
 			up?: string;
-			/** 所属部门（空串 = 直属 boss）：report 带上它，部长离任后前台按它落交接档。 */
 			department?: string;
+			generation?: number;
 	  }
-	/**
-	 * 换掉某个成员会话的工作目录（并行写任务的临时 worktree）。
-	 *
-	 * 不能靠再发一次 `spawn`：`spawn` 对已 spawn 的成员是幂等的（`spawned` 集合短路），
-	 * 所以以前把成员指到 worktree 的调用其实从没生效过 —— 会话仍在主目录里写文件。
-	 * rack 收到这条就重建会话（同一 session 文件、同一角色，只是 cwd 换了）。
-	 */
-	| { id: string; type: "cwd"; name: string; cwd: string; sessionFile?: string; role?: Role; systemPrompt?: string; codename?: string; up?: string; department?: string; generation?: number }
-	| { id: string; type: "prompt"; name: string; text: string; streaming?: "steer" | "followUp" }
+	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
+	/** 交接消息写入成员会话后才回复。 */
+	| { id: string; type: "handover"; name: string; text: string; deliveryId: string }
 	/** 追加一条通知（报告 M5）：只写会话历史，不触发模型调用。 */
 	| { id: string; type: "say"; name: string; text: string }
 	| { id: string; type: "abort"; name: string }
@@ -60,24 +54,23 @@ export type RackEvent =
 	| { kind: "agent_end" }
 	| { kind: "settled" }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
-	/** 员工调 report 工具：上报一段文字（escalate 表示越级直达 boss）。 */
-	/** `department` 是发件人所属部门：部长离任后前台按它把汇报落进该部门的交接档，不丢。 */
-	| { kind: "report"; from: string; to: string; text: string; escalate: boolean; department?: string }
+	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
+	| { kind: "report"; generation: number; text: string; escalate: boolean }
 	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
 	| {
 			kind: "delegate";
 			/** 前台按它把结论回给发起人（报告 M5/M11：一次请求一个 id）。 */
 			requestId: string;
-			from: string;
+			generation: number;
 			target: string;
 			task: string;
 			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string }>;
 			fire?: string[];
 	  }
 	/** manager 给成员留的交接笔记。 */
-	| { kind: "note"; requestId: string; from: string; target: string; text: string }
-	/** manager 索取某个请求的结论（M11：结论不能靠猜）。 */
-	| { kind: "take"; requestId: string; from: string };
+	| { kind: "note"; requestId: string; generation: number; target: string; text: string }
+	/** manager 索取自己发起的请求的结论。 */
+	| { kind: "take"; requestId: string; generation: number };
 
 /** rack 推送的帧。 */
 export type RackFrame =

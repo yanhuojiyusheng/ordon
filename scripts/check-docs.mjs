@@ -162,11 +162,11 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(design.includes("pool.insert"), "DESIGN 要写清主管回执走 pool.insert（followUp 唤醒）");
 	// 并行写：隔离目录必须真的换到成员会话上（审计抓到过只改宿主 Map）。
 	const hostSrc = read("src/rack/host.ts");
-	assert(/type: "cwd"/.test(hostSrc), "host 要用 cwd 帧换目录（重复 spawn 会被幂等短路）");
-	assert(/setMemberDir\(member: string, dir: string \| undefined\): Promise<void>/.test(hostSrc), "setMemberDir 要返回 promise，调用方才能等它换完");
-	assert(/await this\.pool\.setMemberDir\(target, record\.path\)/.test(runtimeSrc), "隔离派活前要等目录换完");
-	const workflowAgents = read("src/workflow/AGENTS.md");
-	assert(workflowAgents.includes("allowDirty"), "workflow/AGENTS.md 要写清并行派活会 allowDirty（否则与 createWorktree 行为不符）");
+	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\)\)/.test(hostSrc), "host 要等 rack 确认 cwd 帧");
+	assert(/setMemberDir\(member: string, dir: string \| undefined, worktreeLock\?: string\): Promise<void>/.test(hostSrc), "setMemberDir 要返回 promise，并把 checkout 锁一并交给 rack");
+	assert(runtimeSrc.includes("await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile)"), "隔离派活前要等目录换完并带上 checkout 锁");
+	assert(hostSrc.includes("worktreeLock") && read("src/rack/rack.ts").includes("cmd.worktreeLock"), "rack 要自己持着 checkout 锁，前台退出也不放开");
+	assert(design.includes("allowDirty"), "DESIGN 要说明并行派活会允许主目录已有改动");
 });
 
 // M4/M10：计划门控的两个坑（取消=解禁、长计划看不清）必须在文档里讲明白。
@@ -316,14 +316,14 @@ check("交接：文档写清部长空缺期间的消息落盘与补任交付", (
 	assert(/补任后按到达顺序交给新部长/.test(readme), "README 要写补任后按序交付");
 	const design = read("docs/DESIGN.md");
 	assert(/handover\.ts/.test(design), "DESIGN 要指到 handover.ts");
-	assert(/交完即清/.test(design), "DESIGN 要写「交完即清」");
+	assert(design.includes("acknowledgeHandover()") && design.includes("投递失败可重试"), "DESIGN 要写清交接确认与重试");
 	const handover = read("src/workflow/handover.ts");
-	for (const symbol of ["export function loadHandover", "export function vacate", "export function push", "export function drain", "export function backlog", "export function renderHandover"]) {
-		assert(handover.includes(symbol), `handover.ts 缺 ${symbol}`);
+	for (const symbol of ["loadHandover", "vacate", "push", "readHandover", "acknowledgeHandover", "backlog", "renderHandover"]) {
+		assert(handover.includes(`export function ${symbol}(`), `handover.ts 缺 ${symbol}`);
 	}
 	const runtime = read("src/workflow/runtime.ts");
 	assert(/pushHandover\(/.test(runtime), "deliverReceipt/deliverReport 必须在收件人离任时落交接档");
-	assert(/drainHandover\(/.test(runtime), "补任时必须 drain 交接档");
+	assert(/await this\.pool\.insert\(manager\.name,[\s\S]{0,500}acknowledgeHandover\(/.test(runtime), "必须先确认成员收到，再清除该条交接");
 	assert(/departmentOfVacated\(/.test(runtime), "要能按离任部长反查部门");
 });
 
@@ -376,10 +376,9 @@ check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	const design = read("docs/DESIGN.md");
 	assert(design.includes("部长先") || design.includes("部长先、"), "DESIGN 要写整部门召回按部长优先恢复");
 	assert(design.includes("召回即复任"), "DESIGN 要写召回部长时当场交接积压");
-	// AGENTS.md 的条目也要跟上：交接不只在补任时取走，召回原部长同样算「到任」。
-	assert(/补任或\*\*召回原部长\*\*/.test(read("src/workflow/AGENTS.md")), "workflow AGENTS.md 要写召回部长也会交接");
+	assert(/补任、召回/.test(read("src/workflow/AGENTS.md")), "workflow AGENTS.md 要写召回部长也会交接");
 	assert(/dept\.manager/.test(read("src/team/AGENTS.md")), "team AGENTS.md 要写部长索引从成员表推回来");
-	assert(!/drainHandover\(\)/.test(runtime) ? /drainHandover\(this\.paths/.test(runtime) : false, "交接本要在召回路径上被取走");
+	assert(runtime.includes("const delivered = await this.deliverHandover(dept.name)"), "召回复任时要重试交接");
 });
 
 // 「部门是常驻编制」这条定义散落在 README / tui AGENTS / boss 提示词 / hire 参数说明里，
@@ -414,7 +413,7 @@ check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 // 收尾门禁表里的数字必须是真的（上一版写着 12 项，实际 14 项 —— 陈旧记录被审计抓到）。
 check("结案表：门禁表里的统计数字与实测一致", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
-	const unitCount = (read("scripts/unit.mjs").match(/^\s*await check\(/gm) ?? []).length;
+	const unitCount = (read("scripts/unit.mjs").match(/^await check\(/gm) ?? []).length;
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
 	assert(table.includes(`${unitCount} 项单测`), `门禁表写的 unit 条数与脚本不一致（应为 ${unitCount}）`);

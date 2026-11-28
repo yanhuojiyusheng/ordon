@@ -16,7 +16,7 @@
 import type { Member, Role, Team } from "./types.js";
 import { TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
-import { alignDepartments, checkDepartments, departmentOf, locateMember } from "./department.js";
+import { alignDepartments, checkDepartments, departmentBy, departmentOf, locateMember } from "./department.js";
 
 /** 管理动作的种类。`note` 与 `talk` 都要过，因为它们都能影响别人的上下文。 */
 export type Action = "hire" | "fire" | "note" | "talk";
@@ -49,28 +49,17 @@ export function locate(team: Team, who: string): Member | undefined {
  */
 export function authorize(team: Team, request: Request): Verdict {
 	const from = request.from;
-	// 前台/boss 就是用户本人，不做限制。
-	if (from === "boss" || from === "") return { ok: true };
+	if (from === "boss") return { ok: true };
 
-	const caller = locate(team, from);
-	if (!caller) return { ok: false, reason: `拒绝：找不到发起者 "${from}"（可能已被解雇）` };
-
-	const privileged = caller.role === "boss" || caller.role === "manager";
-	if (!privileged) {
-		return { ok: false, reason: `拒绝：${caller.codename} 是 ${caller.role}，没有管理权限` };
-	}
-	// boss 角色（模型层面的裁决者）本身全权；前台 boss 已在上面放行。
-	if (caller.role === "boss") return { ok: true };
-
+	const caller = team.members[from];
+	if (!caller || caller.name !== from) return { ok: false, reason: `拒绝：找不到发起者 "${from}"（可能已被解雇）` };
 	const dept = departmentOf(caller);
+	if (caller.role !== "manager" || departmentBy(team, dept)?.manager !== caller.name) {
+		return { ok: false, reason: `拒绝：${caller.codename} 不是现任部门主管，没有管理权限` };
+	}
 
 	if (request.action === "hire") {
-		// 招人：只能往自己部门招。没写部门就默认自己部门（模型常省略）。
 		const wanted = (request.department ?? dept).trim();
-		// 直属 boss 的成员没有部门，也就没有可给部门招人的权力（否则自建一个部门就扩权了）。
-		if (!dept) {
-			return { ok: false, reason: `拒绝：${caller.codename} 不在任何部门里（直属 boss），不能给部门招人；需要人手请 report 给 boss` };
-		}
 		if (wanted !== dept) {
 			return { ok: false, reason: `拒绝：你只管「${dept}」，不能往「${wanted}」部门招人` };
 		}
@@ -80,11 +69,6 @@ export function authorize(team: Team, request: Request): Verdict {
 	if (!request.target) return { ok: false, reason: "拒绝：没指明对象" };
 	const target = locate(team, request.target);
 	if (!target) return { ok: false, reason: `拒绝：没有成员 "${request.target}"` };
-
-	// 直属 boss 的成员不归任何主管管：跨过部门去使唤它们等于绕过 boss。
-	if (!dept) {
-		return { ok: false, reason: `拒绝：${caller.codename} 不在任何部门里（直属 boss），不能对 ${target.codename} 行使管理动作` };
-	}
 
 	if (request.action === "fire") {
 		if (target.name === caller.name) {
@@ -113,10 +97,7 @@ export function authorize(team: Team, request: Request): Verdict {
 
 /** 把一个 hire 请求的部门定下来（缺省 = 发起者的部门）。 */
 export function hireDepartment(team: Team, from: string, requested: string | undefined): string {
-	if (from === "boss" || from === "") return (requested ?? "").trim();
-	const caller = locate(team, from);
-	// 直属 boss 的成员不能替部门招人（`authorize()` 会拒），这里只回它自己的（空）部门。
-	return (requested ?? departmentOf(caller ?? { department: "" })).trim();
+	return (requested ?? team.members[from]?.department ?? "").trim();
 }
 
 /**

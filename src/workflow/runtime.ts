@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { loadConfig } from "../project/config.js";
-import { withStateLock } from "../project/lock.js";
+import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
 import {
 	ensureDirs,
 	loadTeam,
@@ -22,7 +22,7 @@ import {
 	writeBoard,
 } from "../team/team.js";
 import { RackPool, type TaskOutcome } from "../rack/host.js";
-import { applyHire, authorize, hireDepartment, locate } from "../team/authz.js";
+import { applyHire, authorize, locate } from "../team/authz.js";
 import {
 	alignDepartments,
 	appointManager,
@@ -51,14 +51,15 @@ import {
 	writeDepartmentArchive,
 } from "./suspend.js";
 import {
+	acknowledgeHandover,
 	backlog as handoverBacklog,
-	drain as drainHandover,
+	departmentOfVacated,
 	loadHandover,
 	push as pushHandover,
+	readHandover,
 	renderHandover,
-	describe as describeHandover,
 	vacate as vacateDepartment,
-	departmentOfVacated,
+	type HandoverItem,
 } from "./handover.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import {
@@ -69,6 +70,7 @@ import {
 	needsIsolation,
 	removeWorktree,
 	shouldIsolateTask,
+	worktreeLockFile,
 	type WorktreeRecord,
 } from "./worktree.js";
 import { evaluateHire, type ApprovalRecord } from "../team/hire.js";
@@ -101,6 +103,7 @@ type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 type TakeEvent = Extract<RackEvent, { kind: "take" }>;
 type NoteEvent = Extract<RackEvent, { kind: "note" }>;
+type MemberIdentity = Pick<Member, "name" | "generation">;
 
 /** 一次 hire 请求里的一个人。 */
 export interface HireInput {
@@ -129,7 +132,11 @@ export interface PendingTask {
 	 * 逐级回执的依据：谁派的活，回执先回给谁。
 	 */
 	assigner?: string;
+	assignerGeneration?: number;
+	assignerDepartment?: string;
 }
+
+type QueuedTask = PendingTask & { generation: number; cancellation: AbortController };
 
 /**
  * 这条活的回执该给谁（逐级权责的第一步）。
@@ -176,23 +183,23 @@ export class StewardRuntime {
 	/** 待用户处理的雇佣申请（重启/切会话后从 `approval.json` 读回）。 */
 	approval: HireRequest | undefined;
 	private approvalDialog: AbortController | undefined;
+	private pending = new Map<string, QueuedTask>();
+	private departing = new Set<string>();
+	private sendingHandovers = new Map<string, Promise<number>>();
 	private stopped = false;
-	private pending = new Map<string, PendingTask>();
-	/** 写任务 → 它的隔离 checkout（并行写才建；用完在验收时删）。 */
-	private worktrees = new Map<string, WorktreeRecord>();
 	/** 在途的写任务（并行写判定用：已有写任务在跑 → 再来的写任务要隔离）。
 	 *
 	 * 特意不是 private：单测要能真的造出「两个写任务在途」的局面，
 	 * 而不是在测试里再实现一遍判定（报告 H3 的教训：自证自话的断言删掉生产代码也不红）。
 	 */
 	readonly writers = new Map<string, string>();
-	/** 成员 cwd 已经指到某任务的隔离目录（成员在跑隔离时就不要再抢主目录）。 */
-	private isolatedWriters = new Map<string, string>();
-	/** 在途任务的 promise（报告 M2：停机屏障要等它们收尾）。 */
+	/** 成员切入隔离目录前加锁，收到复位确认后才释放。 */
+	private boundWorktrees = new Map<string, () => void>();
+	/** 包含排队及正在收尾的任务，用于等待清理。 */
 	private draining = new Set<Promise<void>>();
+	private taskQueues = new Map<string, Promise<void>>();
 	/** 已关闸：clear 点了确认之后不再接新派活（M2）。 */
 	private closing = false;
-	/** 每成员一条串行队列：busy 的 session 不能并发 prompt。 */
 	/** 当前任务、是否已出编制计划、boss 亲自动手的计数。 */
 	private task: string | undefined;
 	private planned = false;
@@ -252,46 +259,34 @@ export class StewardRuntime {
 		this.tracker.hydrate();
 		this.tracker.start();
 		this.pool.onMemberEvent((member, event) => {
-			// 代次过滤（报告 H3）：成员被解雇后同名重招，旧会话尾部的流式事件还会到，
-			// 不挡的话新人面板上会冒出旧人的话。事件带 generation，对不上就丢。
-			const generation = (event as { generation?: unknown }).generation;
-			if (typeof generation === "number" && generation !== this.team.members[member]?.generation) return;
-			if (event.kind === "report") {
-				// report 是成员与上级之间的一条消息，不改变运行状态，只决定投递给谁。
-				this.deliverReport(event as unknown as ReportEvent);
-				return;
-			}
-			if (event.kind === "take") {
-				const ask = event as unknown as TakeEvent;
-				const text = this.requestResults.get(ask.requestId);
-				void this.replyToManager(ask.from, text ?? `${ask.requestId} 还没有结论（或者已经过期）。`).catch(() => {});
-				return;
-			}
-			if (event.kind === "delegate") {
-				// manager 派活：前台执行，出队、串行、落报告都复用 boss 那条路。
-				void this.handleDelegate(event as unknown as DelegateEvent);
-				return;
-			}
-			if (event.kind === "note") {
-				const note = event as unknown as NoteEvent;
-				// 写笔记会进对方的上下文，所以同样要过授权（H2：以前只检查目标存在与否）。
-				const verdict = authorize(this.team, { from: note.from, action: "note", target: note.target });
-				if (!verdict.ok) {
-					void this.replyToManager(note.from, verdict.reason ?? "note refused").catch(() => {});
-					return;
+			const generation = typeof event.generation === "number" ? event.generation : undefined;
+			if (this.stopped || this.departing.has(member)) return;
+			if (event.kind === "delegate" || event.kind === "note" || event.kind === "take" || event.kind === "report") {
+				const sender = this.reload().members[member];
+				if (!sender || sender.name === "boss" || generation !== (sender.generation ?? 1)) return;
+				const actor = { name: sender.name, generation };
+				if (event.kind === "report") {
+					this.deliverReport(sender, event as unknown as ReportEvent);
+				} else if (event.kind === "delegate") {
+					void this.handleDelegate(actor, event as unknown as DelegateEvent);
+				} else if (event.kind === "take") {
+					const { requestId } = event as unknown as TakeEvent;
+					const text = this.requestResults.get(this.requestKey(actor, requestId));
+					void this.replyToManager(actor, text ?? `${requestId} 还没有结论（或者已经过期）。`);
+				} else {
+					const note = event as unknown as NoteEvent;
+					const verdict = authorize(this.team, { from: actor.name, action: "note", target: note.target });
+					const target = verdict.ok ? locate(this.team, note.target) : undefined;
+					if (target) this.writeNotes(target.name, `${note.text}\n\n—— ${sender.codename}\n`);
+					void this.conclude(actor, note, target ? `笔记已记下，会随下一次给 ${target.name} 的活带过去。` : verdict.reason ?? "note refused");
 				}
-				if (!this.team.members[note.target]) {
-					void this.replyToManager(note.from, `没有成员 "${note.target}"，笔记没记下`).catch(() => {});
-					return;
-				}
-				// 笔记落盘后会随下一次给这个成员的活一起带上（见 executeTaskBody 的 withNotes）。
-				this.writeNotes(note.target, `${note.text}\n\n—— ${note.from}\n`);
-				void this.replyToManager(note.from, `笔记已记下，会随下一次给 ${note.target} 的活带过去。`).catch(() => {});
 				return;
 			}
+			const active = this.team.members[member];
+			if (!active || (generation !== undefined && generation !== (active.generation ?? 1))) return;
+			if (event.kind === "usage") this.absorbUsage(member, event as unknown as UsageEvent, generation);
 			this.tracker.observe(member, event);
 			this.tracker.markAlive(member);
-			if (event.kind === "usage") this.absorbUsage(member, event as unknown as UsageEvent);
 			this.options.onChange?.();
 		});
 		// rack 崩了：先报死，再把没跑完的活重派（重派会唤醒已重拉的进程）。
@@ -300,15 +295,23 @@ export class StewardRuntime {
 		// 成员被重拉回来：dead → idle，面板上看得到「先死再活」。
 		this.pool.onMemberRecovered((member) => {
 			this.tracker.markAlive(member);
+			const department = this.team.members[member]?.department;
+			if (department) void this.deliverHandover(department);
 			this.options.onChange?.();
 		});
+		for (const { department, count } of this.handoverBacklog()) {
+			if (count > 0) void this.deliverHandover(department);
+		}
 	}
 
 	stop(): void {
 		this.stopped = true;
+		for (const task of this.pending.values()) task.cancellation.abort();
 		this.approvalDialog?.abort();
 		this.tracker.stop();
 		this.pool.shutdown();
+		for (const release of this.boundWorktrees.values()) release();
+		this.boundWorktrees.clear();
 	}
 
 	/**
@@ -325,8 +328,10 @@ export class StewardRuntime {
 		this.closing = true;
 		const inFlight = this.pending.size;
 		const ended = await this.settlePending(timeoutMs);
-		// 等不到的也要清理：它们收尾时看见 closing 就不写盘了（见 executeTask）。
-		for (const taskId of ended.abandoned) this.pending.delete(taskId);
+		for (const taskId of ended.abandoned) {
+			this.pending.get(taskId)?.cancellation.abort();
+			this.pending.delete(taskId);
+		}
 		return { drained: inFlight - ended.abandoned.length, abandoned: ended.abandoned };
 	}
 
@@ -349,8 +354,13 @@ export class StewardRuntime {
 	async settlePending(timeoutMs = 30_000): Promise<{ settled: number; abandoned: string[] }> {
 		const total = this.pending.size;
 		if (this.draining.size > 0) {
-			const timer = new Promise<void>((resolve) => setTimeout(resolve, timeoutMs));
-			await Promise.race([Promise.allSettled([...this.draining]), timer]);
+			let timeout: ReturnType<typeof setTimeout> | undefined;
+			const timer = new Promise<void>((resolve) => { timeout = setTimeout(resolve, timeoutMs); });
+			try {
+				await Promise.race([Promise.allSettled([...this.draining]), timer]);
+			} finally {
+				clearTimeout(timeout);
+			}
 		}
 		return { settled: total - this.pending.size, abandoned: [...this.pending.keys()] };
 	}
@@ -362,9 +372,8 @@ export class StewardRuntime {
 	 * 两者都随会话记住，进程被重拉后照原样重建。
 	 */
 	private wire(member: Member): void {
-		this.pool.bindSession(member.name, member.sessionFile);
-		// 代次在 session 之前绑定：换了代次要先让 rack 丢掉旧会话（H3）。
 		this.pool.bindGeneration(member.name, member.generation);
+		this.pool.bindSession(member.name, member.sessionFile);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
 			up: upOf(this.team, member),
@@ -378,15 +387,16 @@ export class StewardRuntime {
 	 * 什么时候需要显式调：`wire()` 只在启动、入册、召回时跑；建部、补任这类
 	 * 「人还在，但角色和归属变了」的动作不改会话就等于只改了一张纸。
 	 */
-	private rebind(name: string): void {
+	private async rebind(name: string): Promise<string> {
 		const member = this.team.members[name];
-		if (!member) return;
+		if (!member) return "";
 		this.wire(member);
-		// 已经起过会话的人，光改池里的映射不会换掉它的系统提示与工具 allowlist：
-		// 必须让 rack dispose 后用新角色重 spawn（会话文件不变，记忆还在）。
-		void this.pool.rebindRole(member.name).catch(() => {
-			// 重绑失败不该让建部/补任整个失败：下一次 prompt 会按新映射重建。
-		});
+		try {
+			await this.pool.rebindRole(name);
+			return "";
+		} catch (error) {
+			return `${member.codename} 的会话将于下次连接时重绑（${(error as Error).message}）。`;
+		}
 	}
 
 	/** 重新读花名册（面板刷新前调用，文件可能被 boss 或人手改过）。 */
@@ -418,9 +428,9 @@ export class StewardRuntime {
 			// 建部就是任命：这个人现在必须按 manager 的身份干活 —— 重绑一次会话身份
 			// （角色决定工具集、上级决定 report 往哪投、首行写部门归属）。
 			// 只改 team.json 不改会话，用户会得到一个「叫部长、却没有派活权限」的人。
-			this.rebind(dept.manager);
+			const warning = await this.rebind(dept.manager);
 			this.options.onChange?.();
-			return { ok: true, message: `已建部门「${dept.name}」，部长 ${this.codenameOf(dept.manager)}(${dept.manager})。`, department: dept.name };
+			return { ok: true, message: `已建部门「${dept.name}」，部长 ${this.codenameOf(dept.manager)}(${dept.manager})。${warning}`, department: dept.name };
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
 		}
@@ -432,32 +442,62 @@ export class StewardRuntime {
 		try {
 			const { dept, previous } = appointManager(this.team, this.paths, department, manager);
 			this.save();
-			// 补任同样要重绑：新部长拿到 manager 的工具集与首行归属；
-			// 被降回 worker 的旧部长也要重绑，否则它还留着派活权限。
-			// 注意这里传的是**成员名**：`rebind()` 只认花名册上的人，传部门名会静默什么都不做。
-			this.rebind(dept.manager);
-			if (previous) this.rebind(previous);
+			const warnings = await Promise.all([dept.manager, previous].filter((name): name is string => Boolean(name)).map((name) => this.rebind(name)));
+			const delivered = warnings[0] ? 0 : await this.deliverHandover(dept.name);
+			const summary = this.handoverSummary(dept.name, delivered);
 			this.options.onChange?.();
-			// 交接：把部长空缺期间攒下的汇报与回执按到达顺序交给新部长。
-			const items = drainHandover(this.paths, dept.name);
-			for (const item of items) {
-				void this.pool.insert(dept.manager, renderHandover(item, dept.manager)).catch(() => {});
-			}
-			const summary = items.length > 0 ? `已交接 ${describeHandover(items)}。` : "没有积压的消息。";
-			return { ok: true, message: `「${dept.name}」的部长已换成 ${this.codenameOf(dept.manager)}(${dept.manager})；${summary}` };
+			return { ok: true, message: `「${dept.name}」的部长已换成 ${this.codenameOf(dept.manager)}(${dept.manager})。${warnings.join("")}${summary}` };
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
 		}
 	}
 
-	/** 交接本（部长离任期间攒下的汇报与回执）。 */
-	private handovers(): ReturnType<typeof loadHandover> {
-		return loadHandover(this.paths);
+	private handoverSummary(department: string, delivered: number): string {
+		const remaining = readHandover(this.paths, department).length;
+		return `${delivered ? `已交接 ${delivered} 条。` : ""}${remaining ? `仍有 ${remaining} 条待交接。` : ""}`;
+	}
+
+	private handoverManager(department: string): Member | undefined {
+		const team = this.reload();
+		const name = team.departments.find((dept) => dept.name === department)?.manager;
+		return name && !this.departing.has(name) ? team.members[name] : undefined;
+	}
+
+	private deliverHandover(department: string): Promise<number> {
+		const current = this.sendingHandovers.get(department);
+		if (current) return current;
+		const deliver = async () => {
+			let delivered = 0;
+			while (!this.stopped && !this.closing) {
+				const [item] = readHandover(this.paths, department);
+				if (!item) break;
+				const manager = this.handoverManager(department);
+				if (!manager) break;
+				try {
+					await this.pool.insert(manager.name, renderHandover(item), `${department}:${item.id}`);
+					const stillCurrent = this.handoverManager(department);
+					if (this.stopped || this.closing) break;
+					if (stillCurrent?.name !== manager.name || stillCurrent.generation !== manager.generation) continue;
+					// 锁被别的实例占着时消息还在盘上，不能先把它当成投递完成。
+					if (!acknowledgeHandover(this.paths, department, item.id)) break;
+					delivered += 1;
+				} catch {
+					break;
+				}
+			}
+			if (delivered) this.options.onChange?.();
+			return delivered;
+		};
+		const running = Promise.resolve().then(deliver).finally(() => this.sendingHandovers.delete(department));
+		this.sendingHandovers.set(department, running);
+		return running;
 	}
 
 	/** 部门里还压着多少条待交接（面板与注入块用）。 */
 	handoverBacklog(): Array<{ department: string; count: number; vacated: string[] }> {
-		return handoverBacklog(this.paths);
+		return handoverBacklog(this.paths).filter((entry) =>
+			entry.count > 0 || this.team.departments.some((dept) => dept.name === entry.department && !dept.manager),
+		);
 	}
 
 	/** 部门一行的摘要（面板与 `/steward status` 用）。 */
@@ -768,21 +808,38 @@ export class StewardRuntime {
 	 * 只 abort 进程不做这一步，队列里的那几条还会在 runTask 返回后继续投出去 ——
 	 * 「人已经停了、活还在派」正是产品规则要挡的。
 	 */
-	private async stopMemberWork(names: string[]): Promise<{ stopped: string[]; queued: number }> {
-		const stopped: string[] = [];
-		let queued = 0;
-		for (const name of names) {
-			await this.pool.abort(name).catch(() => {});
-			stopped.push(name);
-			// 清掉这个人的在途登记，让「还在排队」的活不再被当成在跑（也会让 worktree 判定回退）。
-			for (const [taskId, pending] of [...this.pending]) {
-				if (pending.target !== name) continue;
-				queued += 1;
+	private async stopMemberWork<T>(names: string[], finish: (cancelled: number) => T): Promise<T> {
+		const targets = new Set(names);
+		const snapshots = names.map((name) => {
+			if (this.departing.has(name)) throw new Error(`${name} 正在暂离`);
+			const member = this.team.members[name];
+			if (!member) throw new Error(`unknown member: ${name}`);
+			return member;
+		});
+		for (const name of names) this.departing.add(name);
+		let cancelled = 0;
+		try {
+			for (const [taskId, pending] of this.pending) {
+				if (!targets.has(pending.target)) continue;
+				pending.cancellation.abort();
 				this.pending.delete(taskId);
-				this.writers.delete(taskId);
+				cancelled += 1;
 			}
+			await Promise.all(names.map(async (name) => {
+				await this.pool.abort(name);
+				await this.releaseWorktree(name);
+			}));
+			const team = this.reload();
+			for (const snapshot of snapshots) {
+				const member = team.members[snapshot.name];
+				if (!member || member.generation !== snapshot.generation || member.department !== snapshot.department || member.role !== snapshot.role) {
+					throw new Error(`${snapshot.name} 的花名册已变化，请重新确认暂离名单`);
+				}
+			}
+			return finish(cancelled);
+		} finally {
+			for (const name of names) this.departing.delete(name);
 		}
-		return { stopped, queued };
 	}
 
 	/**
@@ -811,38 +868,24 @@ export class StewardRuntime {
 			if (!member) throw new Error(`unknown member: ${name}`);
 			return this.collectArchive(member, "fire", firedAt, deadline);
 		});
-		// 预检全过才动进程：任何一个名字不合法时，连 abort 都不该发生（零副作用）。
-		const stopped = await this.stopMemberWork(unique);
-		// 部长离任：先记下他管的部门，之后发给他（以及他派出去的活）的消息按部门落盘，
-		// 补任后按序交接 —— 否则回执在 deliverReceipt() 里找不到人就被扔掉。
-		const vacated: Array<{ department: string; manager: string }> = [];
-		for (const name of unique) {
-			const member = this.team.members[name];
-			if (!member?.department) continue;
-			// 判据是「他本人挂在哪个部门 + 那个部门的部长是不是他」。
-			// 只看 `dept.manager === name` 不够：部门索引在重启/合并写之后可能已经空了，
-			// 于是部长走了却没人发现，之后发给他部门的回执就真的丢了。
-			const dept = this.team.departments.find((d) => d.name === member.department);
-			const leads = dept?.manager === name;
-			if (leads || member.role === "manager") vacated.push({ department: member.department, manager: name });
-		}
-		const fired = fireMembers(this.team, this.paths, unique);
-		// 暂离登记：整份成员快照进召回表（花名册上已经没有它了）。
-		for (const member of fired) addRecall(this.team, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
-		this.save();
-		for (const entry of vacated) vacateDepartment(this.paths, entry.department, entry.manager);
-		for (const member of fired) {
-			this.pool.forget(member.name);
-			this.tracker.drop(member.name);
-		}
-		this.options.onChange?.();
-		const list = fired.map((m) => `${m.codename}(${m.name})`).join("、");
-		const lines = [`已暂离 ${list}（停掉在跑的活${stopped.queued ? `，取消 ${stopped.queued} 条排队任务` : ""}）`];
-		lines.push(`归档：${archives.map((a) => a.path).join("、")}`);
-		lines.push(
-			`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可以召回：${fired.map((m) => `/steward recall ${m.name}`).join("、")}；逾期自动离职。`,
-		);
-		return { ok: true, message: lines.join("\n") };
+		return this.stopMemberWork(unique, (cancelled) => {
+			const vacated = this.team.departments.filter((dept) => unique.includes(dept.manager)).map(({ name, manager }) => ({ name, manager }));
+			const fired = fireMembers(this.team, this.paths, unique);
+			for (const member of fired) addRecall(this.team, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
+			this.save();
+			for (const dept of vacated) vacateDepartment(this.paths, dept.name, dept.manager);
+			for (const member of fired) {
+				this.pool.forget(member.name);
+				this.tracker.drop(member.name);
+			}
+			this.options.onChange?.();
+			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
+			return { ok: true, message: [
+				`已暂离 ${list}（停掉在跑的活${cancelled ? `，取消 ${cancelled} 条任务` : ""}）`,
+				`归档：${archives.map((entry) => entry.path).join("、")}`,
+				`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可以召回：${fired.map((member) => `/steward recall ${member.name}`).join("、")}；逾期自动离职。`,
+			].join("\n") };
+		}).catch((error: Error) => ({ ok: false, message: error.message }));
 	}
 
 	/** 暂离窗口内的名单（面板与状态命令用）。 */
@@ -866,7 +909,7 @@ export class StewardRuntime {
 		this.reload();
 		const dept = this.team.departments.find((d) => d.name === department);
 		if (!dept) return { ok: false, message: `没有部门「${department}」` };
-		const names = dept.members.filter((name) => this.team.members[name]);
+		const names = membersOf(this.team, department).map((member) => member.name);
 		if (names.length === 0) {
 			// 空部门也要能解散：没人可暂离，直接把部门摘掉。
 			dissolveDepartment(this.team, department);
@@ -881,40 +924,34 @@ export class StewardRuntime {
 			if (!member) throw new Error(`unknown member: ${name}`);
 			return this.collectArchive(member, "suspend", firedAt, deadline);
 		});
-		const stopped = await this.stopMemberWork(names);
-		const vacated = dept.manager ? [{ department, manager: dept.manager }] : [];
-		const fired = fireMembers(this.team, this.paths, names);
-		for (const member of fired) addRecall(this.team, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
-		// 部门本身也摘掉。整部门召回时 `recall(.., {department:true})` 会先 `reviveDepartment()` 再重建；
-		// 单独召回普通成员则让他直属 boss（见 `restoreMember()` 的归属规则）。
-		// 摘除必须留显式记号（`dissolvedDep`），否则合并写会把磁盘上那份部门并回来。
-		dissolveDepartment(this.team, department);
-		this.save();
-		for (const entry of vacated) vacateDepartment(this.paths, entry.department, entry.manager);
-		for (const member of fired) {
-			this.pool.forget(member.name);
-			this.tracker.drop(member.name);
-		}
-		const path =
-			names.length > 0
-				? writeDepartmentArchive(
-						this.paths,
-						department,
-						archives,
-						note || "部门解散，成员整批暂离",
-					)
-				: "";
-		this.options.onChange?.();
-		const list = fired.map((m) => `${m.codename}(${m.name})`).join("、");
-		return {
-			ok: true,
-			message: [
-				`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.queued ? `，取消 ${stopped.queued} 条排队任务` : ""}）`,
-				`归档：${path}`,
-				`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
-			].join("\n"),
-			...(path ? { archive: path } : {}),
-		};
+		return this.stopMemberWork(names, (cancelled) => {
+			const current = membersOf(this.team, department);
+			if (current.length !== names.length || current.some((member) => !names.includes(member.name))) {
+				throw new Error(`「${department}」的花名册已变化，请重新确认解散名单`);
+			}
+			const manager = this.team.departments.find((entry) => entry.name === department)?.manager;
+			const archive = writeDepartmentArchive(this.paths, department, archives, note || "部门解散，成员整批暂离");
+			const fired = fireMembers(this.team, this.paths, names);
+			for (const member of fired) addRecall(this.team, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
+			dissolveDepartment(this.team, department);
+			this.save();
+			if (manager) vacateDepartment(this.paths, department, manager);
+			for (const member of fired) {
+				this.pool.forget(member.name);
+				this.tracker.drop(member.name);
+			}
+			this.options.onChange?.();
+			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
+			return {
+				ok: true,
+				message: [
+					`已解散「${department}」，${list} 一起暂离（停掉在跑的活${cancelled ? `，取消 ${cancelled} 条任务` : ""}）`,
+					`归档：${archive}`,
+					`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
+				].join("\n"),
+				archive,
+			};
+		}).catch((error: Error) => ({ ok: false, message: error.message }));
 	}
 
 	/**
@@ -991,11 +1028,9 @@ export class StewardRuntime {
 			if (member.role !== "manager" || !member.department) continue;
 			const dept = this.team.departments.find((d) => d.name === member.department);
 			if (!dept || dept.manager !== member.name) continue;
-			const items = drainHandover(this.paths, dept.name);
-			for (const item of items) {
-				void this.pool.insert(member.name, renderHandover(item, member.name)).catch(() => {});
-			}
-			if (items.length > 0) hints.push(`已把空缺期间的 ${describeHandover(items)} 交给 ${member.codename}。`);
+			const delivered = await this.deliverHandover(dept.name);
+			const summary = this.handoverSummary(dept.name, delivered);
+			if (summary) hints.push(`「${dept.name}」${summary}`);
 		}
 		return { ok: true, message: [head, ...hints].join("\n") };
 	}
@@ -1015,7 +1050,7 @@ export class StewardRuntime {
 	canTakeUserInput(): boolean {
 		if (this.closing) return false;
 		const target = this.target;
-		if (!target) return false;
+		if (!target || this.departing.has(target)) return false;
 		const member = this.team.members[target];
 		if (!member) return false;
 		return this.tracker.get(target)?.state !== "dead";
@@ -1032,34 +1067,8 @@ export class StewardRuntime {
 		this.options.deliverToBoss(text, this.config.bossDelivery);
 	}
 
-	async talk(target: string, text: string, needReply = false, assigner?: string): Promise<TalkResult> {
-		this.reload();
-		assertSafeName(target, "member name");
-		if (!this.team.members[target]) {
-			const known = this.members().join(", ") || "(none)";
-			throw new Error(`unknown member "${target}"; team: ${known}`);
-		}
-
-		this.assertOpen();
-		const taskId = makeTaskId();
-		const reportPath = reportFile(this.paths, taskId);
-		// 派过活就算计划落地了：注入块不再催「先出编制计划」。
-		this.planned = true;
-		this.pending.set(taskId, { target, text, ...(assigner ? { assigner } : {}) });
-		this.tracker.begin(target, taskId);
-		this.options.onChange?.();
-
-		// 不 await：调用方（boss）不该被一次派活卡住。
-		// 走的是「插入」而不是「排队等」：成员正在跑上一轮时，这条插进它当前回合的
-		// followUp 队列，而不是干等到前一条任务整个跑完。
-		void this.executeTask(taskId, target, text, reportPath, assigner).catch(() => {});
-
-		return {
-			taskId,
-			target,
-			reply: "",
-			reportPath,
-		};
+	async talk(target: string, text: string, _needReply = false, assigner?: string): Promise<TalkResult> {
+		return this.insert(target, text, { assigner });
 	}
 
 	/**
@@ -1078,17 +1087,7 @@ export class StewardRuntime {
 		this.options.onChange?.();
 	}
 
-	/**
-	 * 插入一条消息（不是排队等上一轮跑完）。
-	 *
-	 * 区别就是「等」vs「插」：
-	 * - `say()` → 只写进会话，不触发新一轮：成员完全空闲时它会**永远不醒**，
-	 *   所以只能用于「等人下次醒来再看」的旁注。
-	 * - 这里用 `prompt(..., {streamingBehavior:"followUp"})`：空闲时立刻开跑；
-	 *   正在跑时插进当前回合的队列，当前回合一结束就接着处理，不再排在
-	 *   `queues` 里等前一条任务整个跑完。
-	 *   （`"steer"` 会在**当前**回合中途插话，适合「改方向」，不适合「再加一件活」。）
-	 */
+	/** 接收任务并立即返回编号，同一成员按顺序执行和复位目录。 */
 	async insert(target: string, text: string, opts: { taskId?: string; assigner?: string } = {}): Promise<TalkResult> {
 		this.reload();
 		assertSafeName(target, "member name");
@@ -1096,16 +1095,24 @@ export class StewardRuntime {
 			const known = this.members().join(", ") || "(none)";
 			throw new Error(`unknown member "${target}"; team: ${known}`);
 		}
-		this.assertOpen();
-		const taskId = opts.taskId ?? makeTaskId();
+		this.assertOpen(target);
+		const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 		const reportPath = reportFile(this.paths, taskId);
+		if (this.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.worktreeOf(taskId))) {
+			throw new Error(`任务 ${taskId} 已存在`);
+		}
 		this.planned = true;
-		this.pending.set(taskId, { target, text, ...(opts.assigner ? { assigner: opts.assigner } : {}) });
-		this.tracker.begin(target, taskId);
-		this.options.onChange?.();
-		// 与 talk() 是同一套投递路径；保留这个入口是为了让调用方明确表达「插入」语义。
 		void this.executeTask(taskId, target, text, reportPath, opts.assigner).catch(() => {});
 		return { taskId, target, reply: "", reportPath };
+	}
+
+	private newPendingTask(target: string, text: string, assigner?: string): QueuedTask {
+		const member = assigner ? this.team.members[assigner] : undefined;
+		return {
+			target, text, assigner, assignerGeneration: member?.generation, assignerDepartment: member?.department,
+			generation: this.team.members[target]?.generation ?? 1,
+			cancellation: new AbortController(),
+		};
 	}
 
 	/**
@@ -1114,18 +1121,21 @@ export class StewardRuntime {
 	 * 公开出来的唯一原因是可测：`talk()` 是 fire-and-forget，单测没法等它。
 	 */
 	async executeTask(taskId: string, target: string, text: string, reportPath: string, assigner?: string): Promise<void> {
-		// 写任务登记（并行写判定的依据）：必须在第一个 await 之前完成，
-		// 否则两条同时派出的写任务会互相看不见对方，都不开隔离。
-		if (this.isWriteTask(target)) this.writers.set(taskId, target);
-		// 直接调用（单测、探针）也要能被 drain() 看见，否则 clear 会与它并发。
-		// 在途登记要在第一个 await 之前完成：否则 drain() 有可能抢在它之前跑，
-		// 看到「没有在途任务」就把目录删了（报告 M2 的竞态）。
-		const tracked = this.executeTaskBody(taskId, target, text, reportPath, assigner).finally(() => this.draining.delete(tracked));
+		this.assertOpen(target);
+		if (this.pending.has(taskId)) throw new Error(`任务 ${taskId} 已存在`);
+		const pending = this.newPendingTask(target, text, assigner);
+		this.pending.set(taskId, pending);
+		const previous = this.taskQueues.get(target);
+		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
+			.then(() => this.executeTaskBody(taskId, pending, reportPath))
+			.finally(() => {
+				if (this.pending.get(taskId) === pending) this.pending.delete(taskId);
+				if (this.taskQueues.get(target) === tracked) this.taskQueues.delete(target);
+				this.writers.delete(taskId);
+				this.draining.delete(tracked);
+			});
 		this.draining.add(tracked);
-		// 已经登记过的（talk/insert 先写了一份带 assigner 的）别被这份覆盖掉：
-		// 派活人来路是回执路由的唯一依据，丢了它就只能退化成直报 boss。
-		const known = this.pending.get(taskId);
-		this.pending.set(taskId, known ?? { target, text, ...(assigner ? { assigner } : {}) });
+		this.taskQueues.set(target, tracked);
 		await tracked;
 	}
 
@@ -1136,7 +1146,9 @@ export class StewardRuntime {
 	 * 只有**并行**写才有踩踏风险，所以：非 git 仓库 / detached HEAD / 当前只这一个写任务
 	 * 都不开 —— 单人/自干一律回退主目录。
 	 */
-	private isolateFor(taskId: string, target: string): { isolation: boolean; record?: WorktreeRecord; reason: string } {
+	private isolateFor(taskId: string, target: string):
+		| { isolation: false; reason: string }
+		| { isolation: true; record: WorktreeRecord; lockFile: string; reason: string } {
 		const verdict = needsIsolation({ root: this.cwd, hasWriter: this.writers.size > 0 });
 		const isolate = verdict.isolation && shouldIsolateTask({
 			role: this.team.members[target]?.role,
@@ -1144,18 +1156,17 @@ export class StewardRuntime {
 			onlyWriteTask: true,
 			hasWriter: this.writers.size > 0,
 		});
-		if (!isolate) return { isolation: false, reason: verdict.reason };
+		if (!isolate || !verdict.repo) return { isolation: false, reason: verdict.reason };
+		const lockFile = worktreeLockFile(verdict.repo, taskId);
+		const release = acquireProjectLock(lockFile, "shared");
 		try {
-			// `allowDirty`：并行派的第二个写者开始时，第一个写者可能已经把主目录改脏了。
-			// 拒绝建 checkout 等于把它也塞回主目录抢同一批文件——恰恰是隔离要避免的事
-			// （审计指出）。worktree 从 HEAD 切出，主目录里未提交的改动仍在主目录，
-			// 不会被碰、也不会被带上；合并时由 git 自己判冲突并留现场。
-			const record = createWorktree({ root: this.cwd, taskId, allowDirty: true });
-			this.worktrees.set(taskId, record);
-			return { isolation: true, record, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
+			// 主目录可能已经被另一个写者改动，隔离从已提交的 HEAD 建立。
+			const record = createWorktree({ root: verdict.repo, taskId, allowDirty: true });
+			this.boundWorktrees.set(target, release);
+			return { isolation: true, record, lockFile, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
 		} catch (error) {
-			// 建不出来（detached HEAD、worktree 被占）就不隔离开跑：宁可同目录，也不要静默失败。
-			return { isolation: false, reason: `隔离没建成，回退主目录：${(error as Error).message}` };
+			release();
+			throw error;
 		}
 	}
 
@@ -1174,6 +1185,15 @@ export class StewardRuntime {
 		return this.worktreeList().find((record) => record.taskId === taskId);
 	}
 
+	private async releaseWorktree(member: string): Promise<void> {
+		const current = this.boundWorktrees.get(member);
+		if (!current) return;
+		await this.pool.setMemberDir(member, undefined);
+		if (this.boundWorktrees.get(member) !== current) return;
+		this.boundWorktrees.delete(member);
+		current();
+	}
+
 	/**
 	 * boss 验收一条隔离任务：先看它到底改了什么，再由 boss 决定合不合。
 	 *
@@ -1183,8 +1203,9 @@ export class StewardRuntime {
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
+		if (!existsSync(record.path)) return { ok: false, message: `checkout 已不在 ${record.path}，剩余分支 ${record.branch} 可以单独检查或丢弃。` };
 		const stat = mergeStat(record.path, record.baseCommit);
-		return { ok: true, message: `worktree: ${record.path}\n分支: ${record.branch}（基线 ${record.base}）\n${stat.summary}`, diff: stat.diff };
+		return { ok: true, message: `worktree: ${record.path}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
 	}
 
 	/**
@@ -1193,100 +1214,111 @@ export class StewardRuntime {
 	 * 失败（冲突）时**不删现场**：worktree 与分支都留着，`message` 里写明到哪里看。
 	 */
 	mergeWorktree(taskId: string): { ok: boolean; message: string } {
-		const record = this.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
-		const merged = mergeWorktree(record);
-		if (!merged.ok) {
-			const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
+		return this.reviewWorktree(taskId, (record) => {
+			const merged = mergeWorktree(record);
+			if (!merged.ok) {
+				const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
+				return {
+					ok: false,
+					message: `合并失败，现场保留在 ${record.root}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
+				};
+			}
+			const cleaned = removeWorktree(record);
 			return {
-				ok: false,
-				message: `合并失败，现场保留在 ${record.root}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
+				ok: cleaned.ok,
+				message: cleaned.ok
+					? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
+					: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
 			};
-		}
-		const cleaned = removeWorktree(record);
-		this.worktrees.delete(taskId);
-		return {
-			ok: true,
-			message: cleaned.ok
-				? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
-				: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
-		};
+		});
 	}
 
 	/** 丢掉一条隔离任务（不合并）：成员跑完了但 boss 不要这份改动。 */
 	discardWorktree(taskId: string): { ok: boolean; message: string } {
-		const record = this.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
-		const cleaned = removeWorktree(record);
-		this.worktrees.delete(taskId);
-		return cleaned.ok
-			? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch}）` }
-			: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
+		return this.reviewWorktree(taskId, (record) => {
+			const cleaned = removeWorktree(record);
+			return cleaned.ok
+				? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch}）` }
+				: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
+		});
 	}
 
-	private async executeTaskBody(taskId: string, target: string, text: string, reportPath: string, assigner?: string): Promise<void> {
+	private reviewWorktree(
+		taskId: string,
+		review: (record: WorktreeRecord) => { ok: boolean; message: string },
+	): { ok: boolean; message: string } {
+		const record = this.worktreeOf(taskId);
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		let release: (() => void) | undefined;
+		try {
+			release = acquireProjectLock(worktreeLockFile(record.root, taskId), "exclusive");
+			const current = this.worktreeOf(taskId);
+			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
+				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
+			}
+			return review(current);
+		} catch (error) {
+			const message = error instanceof ProjectBusyError
+				? `任务 ${taskId} 的隔离目录正在使用或验收，稍后再试。`
+				: (error as Error).message;
+			return { ok: false, message };
+		} finally {
+			release?.();
+		}
+	}
+
+	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
+		const { target, text, assigner, cancellation } = pending;
+		const active = () => !this.stopped && !cancellation.signal.aborted && this.pending.get(taskId) === pending;
+		if (!active() || this.closing) return;
+		const member = this.reload().members[target];
+		if (!member || (member.generation ?? 1) !== pending.generation) return;
 		const startedAt = Date.now();
-		// 回执路由在开跑时就定下来（那时派活人一定还在）：跑完才查，会被中途解雇搅乱。
-		// 逐级权责：manager 派的活回执先回 manager，boss 派的 / 派活人没了才回 boss。
-		const route = replyRoute(this.pending.get(taskId) ?? { target, text, ...(assigner ? { assigner } : {}) }, this.team);
-		let reply = "";
-		let error: string | undefined;
+		const route = assigner ?? "boss";
+		const writing = this.isWriteTask(target);
+		const parallel = writing && this.writers.size > 0;
+		if (writing) this.writers.set(taskId, target);
+		this.tracker.begin(target, taskId);
+		this.options.onChange?.();
 		// 把共享黑板拼在派活文本前面：boss 写目标/约束/进度，成员只读。
 		// 黑板空的时候不拼，避免每份 prompt 都背一顶空标题。
 		// 报告 M11：交接笔记以前只落盘、从不进任务（工具说明写着「下次派活前它会看到」，
 		// 实际只有黑板被拼进去）。现在笔记跟黑板一起带进这一轮的 prompt。
 		const prompt = withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text));
-		// 并行写任务：先决定要不要隔离，再把这个成员指到临时 checkout。
-		// 「并行」有三种情况，都得隔离：
-		// 1. 另有写任务在途（别的任务，不管谁在跑）；
-		// 2. 这个成员自己手上还有另一单在跑（同一人被派了两件；按人算，不然两条活会
-		//    抢同一个 cwd → 后一条的 finally 会把前一条的目录清掉）；
-		// 3. 另一个成员此刻正待在自己的 checkout 里（他在改，主目录不安全）。
-		// 不看自己这一单（刚登记的那个），否则串行派活时会误判成并行。
-		const othersWriting = [...this.writers.keys()].some((otherId) => otherId !== taskId);
-		const sameMemberBusy = [...this.writers].some(([otherId, who]) => otherId !== taskId && who === target);
-		const anotherIsolated = [...this.isolatedWriters.keys()].some((otherId) => otherId !== taskId);
-		const parallelWrite =
-			(othersWriting || sameMemberBusy || anotherIsolated) &&
-			shouldIsolateTask({ role: this.team.members[target]?.role, onlyWriteTask: true, hasWriter: true });
-		const isolation = parallelWrite ? this.isolateFor(taskId, target) : { isolation: false, reason: "" };
-		const record = isolation.record;
-		if (record) {
-			this.isolatedWriters.set(taskId, target);
-			// 必须等它真的换完目录再派活：会话的 cwd 在创建时就定死了，
-			// 只改宿主侧的 Map 会让成员继续在主目录里写（隔离形同虚设）。
-			await this.pool.setMemberDir(target, record.path);
-		}
-		// 结局三态（报告 H4）：超时 / rack 报错 / 没正文 都不能写成 done。
+		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		try {
-			// 插入而不是「等它空下来」：成员正在跑上一轮时，这条会插进当前回合的
-			// followUp 队列，而不是在这儿干等到整条队列清空。
-			outcome = await this.pool.runTask(target, prompt);
-		} catch (cause) {
-			// 投递就抛，通常意味着 rack 刚死。这里是**真的**「人暂时不在了」：
-			// 标死是如实反映，重试会自动重拉并接回 session（成功即 markAlive 回 idle）。
-			const failure = (cause as Error).message;
-			this.tracker.markDead(target, failure);
+			// 新会话可能在 `changeSession()` 排队等前一个成员让出执行权，已放弃的任务不该再
+		// 把目录切回主目录：rack 还没拿到这个 checkout 的锁，无主认领会删掉待验收现场。
+		if (!this.stopped && !cancellation.signal.aborted && this.pending.get(taskId) === pending) {
+			if (this.boundWorktrees.has(target)) await this.releaseWorktree(target);
+		} else return;
+			if (!active()) return;
+			if (parallel) isolation = this.isolateFor(taskId, target);
+			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
+			if (!active()) return;
 			try {
-				outcome = await this.pool.runTask(target, prompt);
-			} catch (retry) {
-				outcome = { status: "failed", text: "", error: (retry as Error).message };
+				outcome = await this.pool.runTask(target, prompt, undefined, cancellation.signal);
+			} catch (cause) {
+				if (!active()) return;
+				this.tracker.markDead(target, (cause as Error).message);
+				outcome = await this.pool.runTask(target, prompt, undefined, cancellation.signal);
 			}
+		} catch (error) {
+			outcome = { status: "failed", text: "", error: (error as Error).message };
 		} finally {
-			// 这条活跑完就把成员放回主目录（worktree 交给验收决定死活），
-			// 否则下一条不相干的活会在一个可能已被删掉的目录里跑。
-			this.isolatedWriters.delete(taskId);
-			if (record && !this.isolatedWriters.has(taskId)) {
-				// 同一人还有别的隔离活在跑时不要把 cwd 收回来：那条会自己收（它是最后一条）。
-				const sameMemberBusy = [...this.isolatedWriters.values()].includes(target);
-				// 复位要在删目录之前：worktree 一旦被移除，会话的 cwd 还指着它就会立刻写失败。
-				if (!sameMemberBusy) await this.pool.setMemberDir(target, undefined);
+			if (isolation.isolation && !this.stopped) {
+				try {
+					await this.releaseWorktree(target);
+				} catch (error) {
+					outcome = { status: "failed", text: outcome.text, error: `成员目录未能复位：${(error as Error).message}` };
+				}
 			}
-			this.writers.delete(taskId);
 		}
-		reply = outcome.text;
-		error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
+		if (!active()) return;
+		const record = isolation.isolation ? isolation.record : undefined;
+		const reply = outcome.text;
+		const error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
 
 		// 失败只影响「这一轮」，不影响「这个人」：面板回 idle，失败原因写进 note。
 		//
@@ -1328,11 +1360,14 @@ export class StewardRuntime {
 			: isolation.reason
 				? `\n\n[worktree] ${isolation.reason}`
 				: "";
-		this.deliverReceipt(route, `${header}\n${summary}${isolationNote}`, {
-			from: this.codenameOf(target),
-			taskId,
-			department: this.team.members[target]?.department ?? "",
-		});
+		if (!this.closing) {
+			this.deliverReceipt(route, `${header}\n${summary}${isolationNote}`, {
+				from: this.codenameOf(target),
+				taskId,
+				department: pending.assignerDepartment,
+				generation: pending.assignerGeneration,
+			});
+		}
 	}
 
 	/**
@@ -1344,39 +1379,42 @@ export class StewardRuntime {
 	 *   用 `say` 只写不醒，空闲主管会一直不汇总，回执就掉在半路（审计指出）。
 	 * - 收件人中途被开除：退回 boss，别让回执掉进空洞。
 	 */
-	deliverReceipt(route: string, text: string, meta: { from?: string; taskId?: string; department?: string } = {}): void {
+	deliverReceipt(route: string, text: string, meta: { from?: string; taskId?: string; department?: string; generation?: number } = {}): void {
 		if (route === "boss") {
-			this.options.deliverToBoss(text, this.config.bossDelivery);
+			this.announceToBoss(text);
 			return;
 		}
-		if (this.team.members[route]) {
-			void this.pool.insert(route, text).catch(() => {});
+		const recipient = this.reload().members[route];
+		const department = meta.department ?? departmentOfVacated(loadHandover(this.paths), route);
+		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: route, taskId: meta.taskId, text };
+		if (recipient && !this.departing.has(route) && (meta.generation === undefined || recipient.generation === meta.generation)) {
+			void this.pool.insert(route, text).catch(() => this.queueHandover(department, item));
 			return;
 		}
-		// 收件人（部长）已经离任：**别丢**。按部门落盘，等 boss 补任后按序交接。
-		// 为什么不是直接退回 boss：一份「改完了，diff 在这儿」的回执退给 boss 也算不丢，
-		// 但那样新部长上任时手上什么都没有，只能重问一遍；部门本来就该自己接住自己的历史。
-		const department = meta.department ?? departmentOfVacated(this.handovers(), route);
-		const item = department
-			? pushHandover(this.paths, department, {
-					kind: "receipt",
-					from: meta.from ?? "?",
-					to: route,
-					...(meta.taskId ? { taskId: meta.taskId } : {}),
-					text,
-				})
-			: undefined;
-		this.options.deliverToBoss(
-			item
-				? `${text}\n\n[交接] ${this.codenameOf(route)} 已离任，这条回执先存在「${department}」部门（${item.id}），部长补任后按序交付。`
-				: `${text}\n\n[交接] ${this.codenameOf(route)} 已离任且没有部门可交接，这条回执只能交给你。`,
-			this.config.bossDelivery,
-		);
+		this.queueHandover(department, item);
 	}
 
-	/** 关闸后拒绝新派活（报告 M2）。 */
-	private assertOpen(): void {
+	private queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">): void {
+		if (this.closing || this.stopped) return;
+		let saved: ReturnType<typeof pushHandover>;
+		try {
+			saved = department ? pushHandover(this.paths, department, item) : undefined;
+		} catch (error) {
+			// 锁定被另一个实例短暂占用时不能把汇报丢了：原文直接交给 boss。
+			this.announceToBoss(`${item.text}\n\n[交接] 「${department}」的交接框暂时打不开（${(error as Error).message}），这条消息先交给你处理。`);
+			return;
+		}
+		this.announceToBoss(saved
+			? `${item.text}\n\n[交接] 消息已保存到「${department}」（${saved.id}），将交给现任部长。`
+			: `${item.text}\n\n[交接] 收件人当前不可用，这条消息交给你处理。`);
+		if (department && saved) void this.deliverHandover(department);
+	}
+
+	/** 清理中和暂离中的成员不再接活。 */
+	private assertOpen(target: string): void {
 		if (this.closing) throw new Error("steward 正在清理（/steward clear 进行中），不再接新任务");
+		if (this.stopped) throw new Error("steward 已关闭，不再接新任务");
+		if (this.departing.has(target)) throw new Error(`${target} 正在暂离，不再接新任务`);
 	}
 
 	/** 成员的对外称呼：codename 优先，缺了才退回 name。 */
@@ -1405,34 +1443,27 @@ export class StewardRuntime {
 	 * 投给 boss 时走 `deliverToBoss`（和任务报告同一条通道：以 `[reply from X]` 落进 boss 对话）；
 	 * 投给 manager 时以 followUp 塞进主管会话并让它醒来汇总（`pool.insert`），不再只写不醒。
 	 */
-	private deliverReport(event: ReportEvent): void {
-		const header = event.escalate
-			? `[reply from ${event.from}] (越级上报）`
-			: `[reply from ${event.from}] (上报给 ${this.codenameOf(event.to)}）`;
-		if (event.to === "boss") {
-			this.options.deliverToBoss(`${header}\n${event.text}`, this.config.bossDelivery);
+	private deliverReport(sender: Member, event: ReportEvent): void {
+		const escalate = event.escalate && (sender.role === "reviewer" || sender.role === "planner");
+		const from = sender.codename;
+		if (escalate || !sender.department || sender.role === "manager") {
+			this.announceToBoss(`[reply from ${from}] (${escalate ? "越级上报" : "上报给 boss"})\n${event.text}`);
 			return;
 		}
-		if (this.team.members[event.to]) {
-			void this.pool.insert(event.to, `${header}\n${event.text}`).catch(() => {});
+		const department = sender.department;
+		const to = upOf(this.team, sender);
+		const recipient = to === "boss" || this.departing.has(to) ? undefined : this.team.members[to];
+		const item = {
+			kind: "report" as const,
+			from,
+			to: recipient?.name ?? to,
+			text: `[reply from ${from}] (上报给 ${recipient?.codename ?? `「${department}」部长`})\n${event.text}`,
+		};
+		if (recipient) {
+			void this.pool.insert(recipient.name, item.text).catch(() => this.queueHandover(department, item));
 			return;
 		}
-		// 部长离任后主动汇报也要有落处：按部门存起来，补任后交给新部长。
-		const department = event.department ?? departmentOfVacated(this.handovers(), event.to);
-		const item = department
-			? pushHandover(this.paths, department, {
-					kind: "report",
-					from: event.from,
-					to: event.to,
-					text: `${header}\n${event.text}`,
-				})
-			: undefined;
-		this.options.deliverToBoss(
-			item
-				? `${header}\n${event.text}\n\n[交接] ${this.codenameOf(event.to)} 已离任，这条汇报先存在「${department}」部门（${item.id}），部长补任后按序交付。`
-				: `${header}\n${event.text}\n\n[交接] ${this.codenameOf(event.to)} 已离任且没有部门可交接，这条汇报只能交给你。`,
-			this.config.bossDelivery,
-		);
+		this.queueHandover(department, item);
 	}
 
 	/**
@@ -1442,12 +1473,11 @@ export class StewardRuntime {
 	 * 校验，于是能给别的部门招人、能解雇别的部门的人）。授权在落盘与派活之前，
 	 * 所以越权请求不产生任何副作用。
 	 */
-	private async handleDelegate(event: DelegateEvent): Promise<void> {
-		const requestId = event.requestId ?? "(no-id)";
+	private async handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
 		try {
-			await this.runDelegate(event);
-		} finally {
-			this.forgetRequest(requestId);
+			await this.runDelegate(actor, event);
+		} catch (error) {
+			await this.conclude(actor, event, `请求未完成：${(error as Error).message}`);
 		}
 	}
 
@@ -1457,77 +1487,66 @@ export class StewardRuntime {
 	 * 报告 M11：结论要能按请求 id 取回来（rack 侧的 `take` 工具），
 	 * 而不是让主管对着「已提交」自己猜结果。
 	 */
-	private async conclude(event: DelegateEvent, text: string): Promise<void> {
-		const requestId = event.requestId;
-		if (requestId) this.requestResults.set(requestId, text);
-		await this.replyToManager(event.from, text);
+	private async conclude(actor: MemberIdentity, event: { requestId: string }, text: string): Promise<void> {
+		if (event.requestId) {
+			this.requestResults.set(this.requestKey(actor, event.requestId), text);
+			this.forgetRequest();
+		}
+		await this.replyToManager(actor, text);
 	}
 
-	/** 请求结论的缓存上限：防止长期运行把内存吃满。 */
+	private requestKey(actor: MemberIdentity, requestId: string): string {
+		return `${actor.name}:${actor.generation}:${requestId}`;
+	}
+
+	/** 请求结论的缓存上限。 */
 	private requestResults = new Map<string, string>();
-	private forgetRequest(requestId: string): void {
+	private forgetRequest(): void {
 		if (this.requestResults.size <= 64) return;
 		const oldest = this.requestResults.keys().next();
 		if (!oldest.done) this.requestResults.delete(oldest.value);
 	}
 
-	private async runDelegate(event: DelegateEvent): Promise<void> {
+	private async runDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
+		const manager = this.team.members[actor.name];
+		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) return;
 		if (event.hire?.length) {
-			// 招人一律进发起者的部门，不信模型自己写的 department。
-			const department = hireDepartment(this.team, event.from, this.team.members[event.from]?.department);
-			const verdict = authorize(this.team, { from: event.from, action: "hire", department });
-			if (!verdict.ok) {
-				await this.conclude(event, verdict.reason ?? "hire refused");
-				return;
-			}
+			const department = manager.department;
 			const result = await this.hire(
-				event.hire.map((m) => ({
-					name: m.name,
-					codename: m.codename,
-					role: (m.role as Role) ?? "worker",
-					department,
-					persona: m.persona,
-				})),
+				event.hire.map((member) => ({ ...member, role: (member.role as Role | undefined) ?? "worker", department })),
+				{ ...actor, department },
 			);
-			await this.conclude(event, result.message);
+			await this.conclude(actor, event, result.message);
 			return;
 		}
 		if (event.fire?.length) {
-			// 批量解雇：逐个校验，任一越权就整批拒绝（不给「删了三个、第四个被拒」的半成品）。
+			const targets = event.fire.map((name) => locate(this.team, name));
 			for (const name of event.fire) {
-				const verdict = authorize(this.team, { from: event.from, action: "fire", target: name });
+				const verdict = authorize(this.team, { from: actor.name, action: "fire", target: name });
 				if (!verdict.ok) {
-					await this.conclude(event, verdict.reason ?? "fire refused");
+					await this.conclude(actor, event, verdict.reason ?? "fire refused");
 					return;
 				}
 			}
-			const result = await this.fire(event.fire);
-			await this.conclude(event, result.message);
+			const result = await this.fire(targets.map((target) => target!.name));
+			await this.conclude(actor, event, result.message);
 			return;
 		}
 
-		const manager = locate(this.team, event.from);
-		if (!manager) return;
-		const target = this.team.members[event.target];
+		const verdict = authorize(this.team, { from: actor.name, action: "talk", target: event.target });
+		const target = verdict.ok ? locate(this.team, event.target) : undefined;
 		if (!target) {
-			await this.conclude(event, `派活失败：没有成员 "${event.target}"`);
+			await this.conclude(actor, event, verdict.reason ?? "talk refused");
 			return;
 		}
-		const verdict = authorize(this.team, { from: event.from, action: "talk", target: target.name });
-		if (!verdict.ok) {
-			await this.conclude(event, verdict.reason ?? "talk refused");
-			return;
-		}
-		// 派活人记成 manager 的 name（不是代号）：回执路由按花名册查人。
-		// 这样这条活完工时回执先回到主管会话，由它汇总后再 report 给 boss（逐级）。
 		const result = await this.talk(target.name, event.task, false, manager.name);
-		await this.conclude(event, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
+		await this.conclude(actor, event, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
 	}
 
-	/** 给 manager 的会话塞一条系统口吻的结论（followUp：空闲时当场醒来，别只写不醒）。 */
-	private async replyToManager(codename: string, text: string): Promise<void> {
-		const member = Object.values(this.team.members).find((m) => m.codename === codename || m.name === codename);
-		if (!member) return;
+	/** 给发起请求的那个成员会话投递结果。 */
+	private async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
+		const member = this.reload().members[actor.name];
+		if (!member || this.stopped || this.departing.has(actor.name) || member.generation !== actor.generation) return;
 		await this.pool.insert(member.name, text).catch(() => {});
 	}
 
@@ -2006,7 +2025,7 @@ type HireResult = { ok: boolean; message: string; members: Member[] };
 
 function makeTaskId(): string {
 	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
-	return `t-${stamp}-${randomBytes(2).toString("hex")}`;
+	return `t-${stamp}-${randomBytes(6).toString("hex")}`;
 }
 
 /**

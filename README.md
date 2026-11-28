@@ -115,6 +115,9 @@ worker B：.pi/steward/worktrees/t-…/（分支 steward/t-…，从当前分支
 - **只在并行时才隔离**：只有一个写任务、或者非 git 仓库 / detached HEAD，一律在主目录跑 ——
   多一份 checkout 会让成员看不见 boss 刚提交的东西，没必要。
 - **不静默覆盖**：手工建 worktree 时主目录有未提交改动就直接拒绝（不会替你 stash 或覆盖）；并行派活时允许主目录已有改动（第一个写者改的），worktree 从 HEAD 切出，那些改动不会被带走。
+- **跨进程一致**：花名册、审批和交接的读写包在 `.pi/steward-locks/` 的状态锁里（`node:sqlite` 文件锁，进程退出由系统释放）。两个前台同时运行也不会互相覆盖审批终态或漏掉名字。清除状态时锁文件保留。
+- 同一成员的任务按顺序执行。等成员退出隔离目录后才能验收合并或丢弃。任务编号和基线随项目保存，重启后仍可查看。
+- checkout 目录另有一把锁：前台派活时持共享锁，rack 拿到目录后自己再持一份，验收或丢弃要独占。前台被杀但 rack 还在跑时，另一个前台清不掉这个目录。
 - **冲突保留现场**：`merge` 冲突时不 abort，worktree、临时分支与主目录里的冲突标记都留着，
   `merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。
 - **审查不隔离**：reviewer 只读、manager 没有 `write/edit`，给它们开 checkout 只是多一堆要清的目录。
@@ -212,10 +215,9 @@ fire({ names: ["w1", "w2"] })
 ```
 
 - 部门的成员由部长管理（派活、开除、写笔记都限本部门）；**不在任何部门 = 直属 boss**，
-  部长管不到它们，它们也没有管理权。
-- 部长离任后部门留着但「部长空缺」（`/steward dept` 会标出来）：空缺期间发给他的主动汇报和
-  他派出去的活的回执都按部门存进 `.pi/steward/handover.json`（回执上会写「存到哪个部门、哪条 id」），
-  补任后按到达顺序交给新部长；重启后照样有效，交完即清。
+  部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和规划者。
+- 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/handover.json`，
+  补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
 - 员工提示词首行写明归属（`你是「docs」部门的成员。` / `你是 boss 直属的成员。`）。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
@@ -279,7 +281,7 @@ fire({ names: ["w1", "w2"] })
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
 - **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
 - **招人审批**：首批组队、增幅 >30% 或总数 >8 时，先保存申请到 `.pi/steward/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。已有团队「≤30% 且总数 ≤8」的小额度直接入册。
-- **插入而不是排队**：派活走 `streamingBehavior:"followUp"`。成员正在跑上一轮时，新活插进它当前回合的队列，当前回合一结束就接着做，不会干等到前一条任务整条跑完；成员空闲时立刻开跑。每条活的答复按「它投递之后那段消息」切出来（`scripts/insert-probe.mjs` 实测：连发两条，各拿各的答复，不会共用最后一段文本）。
+- **成员任务串行**。同一成员上一个任务结算、退出隔离目录后，才开始下一单。各任务单独保存报告。回执和主管汇总仍可通过 `followUp` 送入成员会话。
 - **初始团队必须审批**：队伍从 0 到 N 是最该让人点头的一次，不算小额度、不会自动通过。等审批期间只剩三件事可做：只读调研（命令进只读沙箱）、修订并重交编制计划、处理审批；实施、派活、`finish` 都被拦着。批准入册后，boss 可以亲自执行计划里的任何环节。
 - **双时钟卡死判定**：有工具在跑就以工具为准；无工具时 token 静默 >120s 判 `stuck`，面板显示并在 boss 侧告警一次，不自动杀。
 - **状态语义**：`dead`（×）只表示「这个人的进程/会话现在真没了」（rack 崩溃的一瞬、投递就抛的那一次），重连成功即回 `idle`；**一轮任务失败（超时/报错/无正文）只等于这一轮失败**，成员回 `idle`，原因写在 note 里——他不会因为一次超时就变成「死人」，也不会因此拒绝接活。重启后磁盘上的 `running`/`stuck`/`waiting`/`dead` 一律归 `interrupted`（没有活可对账），不会跨重启挂着红 ×。
@@ -290,18 +292,22 @@ fire({ names: ["w1", "w2"] })
 .pi/steward/
   agents/boss.md        # boss 人设（可改）
   board.md              # 共享黑板：boss 写，成员只读（每次派活自动带上）
-  team.json             # departments + members 双表（含 usage/cost 累计；revision 防覆盖、tombstones 记解雇）
+  team.json             # 花名册、部门索引和累计用量，revision 与 tombstones 记录状态转换
+  approval.json        # 待批申请及其终态
+  worktree-index/      # 待验收工作树的任务编号、基线分支和提交
   status/<name>.json    # 每成员状态
   reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
   notes/<name>.md       # 交接笔记
   handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
   sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl
   config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时
+
+.pi/steward-locks/      # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```
 
 一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。
 
-审查报告逐项怎么结案的，见 [`docs/REVIEW-RESOLUTION.md`](docs/REVIEW-RESOLUTION.md)：21 行，每行一个编号、结论、点名的可复跑断言；`pnpm check:docs` 会校验这张表不缺点、也不点不存在的断言。
+两轮审查的处理结果及对应验证见 [结案表](docs/REVIEW-RESOLUTION.md)。`pnpm check:docs` 校验编号和断言引用。
 
 ## Develop
 

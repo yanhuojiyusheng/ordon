@@ -9,7 +9,7 @@ export interface Host {
 	/** 往成员会话追加一条用户消息，不触发新一轮。 */
 	say(name: string, text: string): Promise<void>;
 	/** 插入一条消息：空闲时立刻开跑，正在跑时插进当前回合队列（不排队等）。 */
-	insert(name: string, text: string): Promise<string>;
+	insert(name: string, text: string, deliveryId?: string): Promise<string>;
 	/** 插入并等这一轮结束，返回这一轮的正文（先挂等待，再插，避免抢跑丢事件）。 */
 	insertAndWait(name: string, text: string, timeoutMs?: number): Promise<string>;
 	/** 同上，但把「成功 / 失败 / 没正文」区分开（报告 H4）。 */
@@ -52,6 +52,11 @@ interface Pending {
 	timer: NodeJS.Timeout;
 }
 
+interface MemberDirectory {
+	cwd: string;
+	worktreeLock?: string;
+}
+
 export class RackProcess {
 	readonly name: string;
 	private child: ChildProcess | undefined;
@@ -72,7 +77,7 @@ export class RackProcess {
 	/** 成员 → 代次（报告 H3）：同名重招是新的人，rack 侧据此丢弃旧会话。 */
 	private generations = new Map<string, number>();
 	/** 成员 → 工作目录（缺省是池的 cwd）。并行写任务时指到临时 worktree。 */
-	private dirs = new Map<string, string>();
+	private dirs = new Map<string, MemberDirectory>();
 	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
 	private spawned = new Set<string>();
 	/** 正在 spawn 的成员，避免并发重复 spawn。 */
@@ -82,41 +87,22 @@ export class RackProcess {
 	/** 成员 → 正在被丢弃的旧会话（`spawnMember()` 先等它）。 */
 	private dropping = new Map<string, Promise<void>>();
 
-	/**
-	 * 把成员的工作目录指到别处（并行写任务的临时 worktree）；`undefined` 恢复成池的 cwd。
-	 *
-	 * **不能只改 Map**：SDK 的会话在创建时就把 cwd 定死了，而 `spawnMember()` 对已 spawn 的
-	 * 成员是幂等短路（`spawned.has(name)` 直接返回），所以以前「下一次 spawn 会带上新目录」
-	 * 这个注释是错的 —— 成员始终在旧目录里写文件（审计抓到：隔离目录从没真正用上）。
-	 *
-	 * 现在改成发 `cwd` 帧让 rack 重建会话（同一 session 文件、同一身份，只是换了 cwd）。
-	 * 返回的 promise 由调用方决定要不要等；失败只影响隔离，不影响派活。
-	 */
-	setDir(member: string, dir: string | undefined): Promise<void> {
-		const want = dir ?? this.cwd;
-		if (dir) this.dirs.set(member, dir);
+	/** 已启动的会话需要确认重建成功，后续重拉才沿用新目录。 */
+	async setDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
+		const spawning = this.spawning.get(member);
+		if (spawning) await spawning;
+		const want = { cwd: dir ?? this.cwd, worktreeLock };
+		if (this.spawned.has(member)) {
+			await this.send(this.spawnFrame(member, "cwd", want));
+		}
+		if (dir) this.dirs.set(member, want);
 		else this.dirs.delete(member);
-		// spawn 还在路上时先等它：否则 `cwd` 帧会赶在会话创建之前，被 rack 当成「没会话」再 spawn 一遍。
-		const inflight = this.spawning.get(member);
-		if (inflight) return inflight.then(() => this.setDir(member, dir));
-		if (!this.spawned.has(member)) return Promise.resolve();
-		const sessionFile = this.sessions.get(member);
-		const role = this.roles.get(member) ?? "worker";
-		const systemPrompt = this.prompts.get(member);
-		return this.send({
-			type: "cwd",
-			name: member,
-			cwd: want,
-			sessionFile,
-			role,
-			...(systemPrompt ? { systemPrompt } : {}),
-			codename: this.codenames.get(member) ?? member,
-			up: this.ups.get(member) ?? "boss",
-			department: this.departments.get(member) ?? "",
-			generation: this.generations.get(member) ?? 1,
-		})
-			.then(() => undefined)
-			.catch(() => undefined);
+	}
+
+	async updateBinding(member: string): Promise<void> {
+		const spawning = this.spawning.get(member);
+		if (spawning) await spawning;
+		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"));
 	}
 	private listeners: Array<(session: string, event: unknown) => void> = [];
 	private crashListeners: Array<(reason: string, members: string[]) => void> = [];
@@ -227,7 +213,7 @@ export class RackProcess {
 
 	/** 这个成员在本进程里被 spawn 时用的目录（没 spawn 过就是池的 cwd）。 */
 	dirOf(member: string): string {
-		return this.dirs.get(member) ?? this.cwd;
+		return this.dirs.get(member)?.cwd ?? this.cwd;
 	}
 
 	/**
@@ -273,24 +259,26 @@ export class RackProcess {
 		return this.#spawnNow(name);
 	}
 
-	/** 真正发 spawn 帧的那一半（与「等旧会话丢弃」解耦，避免 promise 自环）。 */
-	#spawnNow(name: string): Promise<void> {
-		if (this.spawned.has(name)) return Promise.resolve();
-		const sessionFile = this.sessions.get(name);
-		const role = this.roles.get(name) ?? "worker";
-		const systemPrompt = this.prompts.get(name);
-		const task = this.send({
-			type: "spawn",
+	private spawnFrame(name: string, type: "spawn" | "cwd" | "rebind", dir = this.dirs.get(name)): Record<string, unknown> {
+		return {
+			type,
 			name,
-			cwd: this.dirs.get(name) ?? this.cwd,
-			sessionFile,
-			role,
-			...(systemPrompt ? { systemPrompt } : {}),
+			cwd: dir?.cwd ?? this.cwd,
+			worktreeLock: dir?.worktreeLock,
+			sessionFile: this.sessions.get(name),
+			role: this.roles.get(name) ?? "worker",
+			systemPrompt: this.prompts.get(name),
 			codename: this.codenames.get(name) ?? name,
 			up: this.ups.get(name) ?? "boss",
 			department: this.departments.get(name) ?? "",
 			generation: this.generations.get(name) ?? 1,
-		})
+		};
+	}
+
+	/** 真正发 spawn 帧的那一半（与「等旧会话丢弃」解耦，避免 promise 自环）。 */
+	#spawnNow(name: string): Promise<void> {
+		if (this.spawned.has(name)) return Promise.resolve();
+		const task = this.send(this.spawnFrame(name, "spawn"))
 			.then(() => {
 				this.spawned.add(name);
 				if (!this.pendingRecover.delete(name)) return;
@@ -494,7 +482,10 @@ export class RackPool implements Host {
 	private generations = new Map<string, number>();
 
 	/** 成员 → 任务级工作目录（并行写任务的 worktree）。 */
-	private memberDirs = new Map<string, string>();
+	private memberDirs = new Map<string, MemberDirectory>();
+	private bindingChanges = new Map<string, Promise<unknown>>();
+	private rolesToRefresh = new Set<string>();
+	private closed = false;
 	/**
 	 * 成员事件订阅者（runtime 在 start() 里注册的那批）。
 	 *
@@ -625,8 +616,29 @@ export class RackPool implements Host {
 		return rack;
 	}
 
+	private async changeBinding<T>(member: string, change: () => Promise<T>): Promise<T> {
+		const previous = this.bindingChanges.get(member);
+		const running = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => {
+			if (this.closed) throw new Error("rack pool is closed");
+			return change();
+		});
+		this.bindingChanges.set(member, running);
+		try {
+			return await running;
+		} finally {
+			if (this.bindingChanges.get(member) === running) this.bindingChanges.delete(member);
+		}
+	}
+
 	/** 确保成员已在某个 rack 里 spawn 过；进程刚被重拉时会重放 spawn。 */
-	async ensureMember(member: string): Promise<RackProcess> {
+	ensureMember(member: string, signal?: AbortSignal): Promise<RackProcess> {
+		return this.changeBinding(member, () => {
+			signal?.throwIfAborted();
+			return this.ensureBoundMember(member);
+		});
+	}
+
+	private async ensureBoundMember(member: string): Promise<RackProcess> {
 		const rack = this.rackFor(member);
 		// 每次 ensure 都把「最新的」登记重放一遍：`forget()`/`unassign()` 会把 rack 侧
 		// 的旧登记清掉，而池里才是真相（重招后 session 文件与代次都换了）。
@@ -635,10 +647,13 @@ export class RackPool implements Host {
 		const role = this.memberRole.get(member);
 		if (role) rack.rememberRole(member, role.role, role.systemPrompt, { codename: role.codename, up: role.up, department: role.department ?? "" });
 		rack.rememberGeneration(member, this.generations.get(member) ?? 1);
-		// 先 spawn（或复用）再对齐目录：spawn 只在没会话时发，目录变化另有 `cwd` 帧。
+		if (this.rolesToRefresh.has(member)) {
+			await rack.updateBinding(member);
+			this.rolesToRefresh.delete(member);
+		}
+		const dir = this.memberDirs.get(member);
+		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, dir?.cwd, dir?.worktreeLock);
 		await rack.spawnMember(member);
-		const want = this.memberDirs.get(member);
-		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, want);
 		return rack;
 	}
 
@@ -648,23 +663,23 @@ export class RackPool implements Host {
 	 * 返回的 promise 在 rack 真正换完 cwd 后 resolve —— 并行写任务必须等它，
 	 * 否则成员可能在旧目录里跑完这条活（审计抓到的那处洞穿）。
 	 */
-	setMemberDir(member: string, dir: string | undefined): Promise<void> {
-		if (dir) this.memberDirs.set(member, dir);
-		else this.memberDirs.delete(member);
-		const rackName = this.memberRack.get(member);
-		const rack = rackName ? this.racks.get(rackName) : undefined;
-		if (!rack) return Promise.resolve();
-		return rack.setDir(member, dir).catch(() => undefined);
+	setMemberDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
+		return this.changeBinding(member, async () => {
+			const rack = this.racks.get(this.memberRack.get(member) ?? "");
+			if (rack) await rack.setDir(member, dir, worktreeLock);
+			if (dir) this.memberDirs.set(member, { cwd: dir, worktreeLock });
+			else this.memberDirs.delete(member);
+		});
 	}
 
 	/** 这个成员当前被指到哪个工作目录（缺省是池的 cwd）。 */
 	memberDirOf(member: string): string {
-		return this.memberDirs.get(member) ?? this.options.cwd;
+		return this.memberDir(member) ?? this.options.cwd;
 	}
 
 	/** 成员当前被指到哪个工作目录（缺省就是项目主目录）。 */
 	memberDir(member: string): string | undefined {
-		return this.memberDirs.get(member);
+		return this.memberDirs.get(member)?.cwd;
 	}
 
 	/** 成员的角色、专属 prompt、代号与上级随会话一起记住，进程重拉后照原样重建。 */
@@ -679,25 +694,18 @@ export class RackPool implements Host {
 		});
 	}
 
-	/**
-	 * 角色变了（建部/补任/降职）：丢会话、按新身份重建。
-	 *
-	 * 光改池里的 `memberRole` 不算数 —— 已经跑起来的 `AgentSession` 自带旧的系统提示
-	 * 与工具 allowlist，只有 dispose 后重 spawn 才会用新角色。会话文件不变：
-	 * 升职不该让人忘记自己做过什么。
-	 */
+	/** 角色变更后按原会话文件重绑，失败时下次连接继续尝试。 */
 	async rebindRole(member: string): Promise<void> {
-		const rack = await this.ensureMember(member);
-		rack.rememberGeneration(member, this.generations.get(member) ?? 1);
-		// dropSession 的 finally 会把本侧 spawn 登记清掉 → 下一次 spawnMember 真正发帧。
-		await rack.dropSession(member);
-		await rack.spawnMember(member);
+		await this.changeBinding(member, async () => {
+			this.rolesToRefresh.add(member);
+			await this.ensureBoundMember(member);
+		});
 	}
 
 	/** 绑定成员的 session 文件（成员被 hire 时就知道自己的文件路径）。 */
 	bindSession(member: string, sessionFile: string): void {
 		this.memberSession.set(member, sessionFile);
-		this.place(member);
+		this.rackFor(member);
 	}
 
 	/**
@@ -743,9 +751,11 @@ export class RackPool implements Host {
 	 * 与 `prompt()` 的差别只有 `streaming:"followUp"`：不带这个参数时，
 	 * 会话在流式期间会直接抛 `Agent is already processing…`。
 	 */
-	async insert(name: string, text: string): Promise<string> {
+	async insert(name: string, text: string, deliveryId?: string): Promise<string> {
 		const rack = await this.ensureMember(name);
-		const data = await rack.send({ type: "prompt", name, text, streaming: "followUp" });
+		const data = await rack.send(deliveryId
+			? { type: "handover", name, text, deliveryId }
+			: { type: "prompt", name, text, streaming: "followUp" });
 		return String(data.text ?? "");
 	}
 
@@ -772,8 +782,9 @@ export class RackPool implements Host {
 	 *   助手消息」兜底，那条往往是上一轮的旧话，报告里就变成了别人的成功；
 	 * - `failed`：rack 报错、进程没了、或等到超时。
 	 */
-	async runTask(name: string, text: string, timeoutMs = 15 * 60_000): Promise<TaskOutcome> {
-		const rack = await this.ensureMember(name);
+	async runTask(name: string, text: string, timeoutMs = 15 * 60_000, signal?: AbortSignal): Promise<TaskOutcome> {
+		const rack = await this.ensureMember(name, signal);
+		signal?.throwIfAborted();
 		const promptId = this.nextPromptId();
 		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
 		const wait = this.waitPrompt(promptId, timeoutMs, rack.name);
@@ -814,7 +825,7 @@ export class RackPool implements Host {
 	async abort(name: string): Promise<void> {
 		const rack = this.racks.get(this.memberRack.get(name) ?? "");
 		if (!rack) return;
-		await rack.send({ type: "abort", name }).catch(() => {});
+		await rack.sendIfUp({ type: "abort", name }).catch(() => {});
 	}
 
 	async alive(name: string): Promise<boolean> {
@@ -859,7 +870,7 @@ export class RackPool implements Host {
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
-		void rack?.setDir(member, undefined);
+		this.rolesToRefresh.delete(member);
 		this.memberSession.delete(member);
 		this.memberRole.delete(member);
 		this.memberDirs.delete(member);
@@ -872,12 +883,14 @@ export class RackPool implements Host {
 	}
 
 	shutdown(): void {
+		this.closed = true;
 		for (const rack of this.racks.values()) rack.shutdown();
 		this.racks.clear();
 		this.memberRack.clear();
 		this.memberSession.clear();
 		this.memberRole.clear();
 		this.memberDirs.clear();
+		this.rolesToRefresh.clear();
 		this.generations.clear();
 	}
 }

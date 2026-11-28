@@ -91,7 +91,6 @@ try {
 		name: "rev",
 		text: "用 write 工具把 'hello' 写进 /tmp/steward-rev-probe.txt。如果你没有 write 工具，就直接说没有。",
 	});
-	const reportEvent = events.find((e) => e.event?.kind === "report");
 	check("reviewer 一轮能跑完（不卡死）", events.some((e) => e.event?.kind === "settled" || e.event?.kind === "agent_end"));
 
 	// report 越级：让 planner 直接向 boss 汇报。
@@ -105,9 +104,9 @@ try {
 	check(
 		"planner 越级上报事件到达前台",
 		Boolean(escalated),
-		escalated ? `from=${escalated.event.from} to=${escalated.event.to}` : "没有收到 escalate 事件",
+		escalated ? `member=${escalated.name} generation=${escalated.event.generation}` : "没有收到 escalate 事件",
 	);
-	check("report 事件带代号", Boolean(escalated?.event.from), escalated?.event.from);
+	check("report 事件绑定成员身份", escalated?.name === "plan" && escalated?.event.generation === 1);
 
 	await send({ type: "shutdown" });
 } finally {

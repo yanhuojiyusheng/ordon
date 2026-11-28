@@ -19,7 +19,7 @@
 规则：
 - **回执逐级回**：谁派的活，回执先回给谁（`replyRoute()` 按 `PendingTask.assigner` 算）——
   boss 派的回到 `[reply from X]` 对话；manager 派的回到该主管会话（`pool.insert`，followUp：主管空闲时当场醒来汇总），由它汇总后上报。
-  派活人中途被开除时退回 boss，不留悬空回执。
+  主管离任后，原主管派出的任务回执归原部门交接。没有部门可交接时，回执回到 boss。
 - **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，而 `bash` 能改文件，所以工具表只表达「按职责不该改」，不构成强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
 - 越级上报（`report({ to: "boss", text })`）只给 reviewer / planner；其他角色填了 `to: "boss"` 也照样逐级（`canEscalate`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。
@@ -32,14 +32,9 @@
 
 - **只有 boss 能建部、换部长**：部长凭空造部门就是扩权。建部必须带一名**已在岗**的成员当部长
   （`createDepartment()` 会拒「没有成员」）。
-- **部长离任**：部门留着但进入「部长空缺」（`vacancies()` / `/steward dept` 会标出来），
-  boss 用 `/steward dept lead <部门> <成员>` 补任，或后续 `suspend` 解散。空缺期间成员的上报回落到 boss，
-  面向该部门的汇报与回执先按部门落盘，补任后按序交接（见 `src/workflow/handover.ts`）。
-- **交接为什么落盘而不是退回 boss**：一份「改完了，diff 在这儿」的回执退给 boss 也算不丢，但新部长上任时
-  手上什么都没有，只能重问一遍。`fire()` 在删人之前先记下「这个部门的部长离任了」（判据是成员自己的
-  `department` + 该部门 `manager` 是否等于他，只看后者会被合并写后的空索引骗过），之后 `deliverReceipt()` /
-  `deliverReport()` 找不到收件人就 `push()` 进 `handover.json`；`appointManager()` 补任时 `drain()` 按
-  `at` 顺序取走、逐条 `pool.insert` 交给新部长，交完即清（重启后照样有效）。
+- 部门授权基于稳定成员名、代次和当前部长。部长只可在本部门管理与招聘普通成员，批准其招聘申请前重新核对申请人的身份和职务。
+- 部长离任时保留部门及空缺记录。boss 可用 `/steward dept lead <部门> <成员>` 补任，或用 `suspend` 解散。主动汇报按发送时的在岗花名册计算上级。
+- 空缺期间的汇报与原部长派出的任务回执按部门落盘。补任、复任或项目恢复时，从 `handover.json` 按到达顺序逐条投递。`readHandover()` 保留原记录，rack 确认消息已写入当前部长的会话后才 `acknowledgeHandover()`，投递失败可重试。交接 ID 让同一会话识别重复投递。[handover.ts](../src/workflow/handover.ts)
 - **老数据迁移**：`general` 曾是兜底部门，既表示「默认分组」又表示「没有部门」。加载时
   `migrateDirect()` 把它迁成直属 boss，之后层级不再含糊。
 
@@ -49,8 +44,10 @@
 
 - 判定（`needsIsolation()`）：非 git 仓库或 detached HEAD → 不隔离；只有一个写任务 → 不隔离；两者都不满足才建。
 - 建（`createWorktree()`）：从当前分支切出 `steward/<taskId>` 到 `.pi/steward/worktrees/<taskId>`。手工调用（`/steward worktree`）时主目录有已跟踪文件的未提交改动就直接拒绝（不 stash、不覆盖）；并行派活时带 `allowDirty`，因为第一个写者可能已经把主目录改脏了——那时拒绝只会把后来者也塞回主目录抢同一批文件。worktree 从 HEAD 切出，主目录里未提交的改动不会被带走，合并冲突交给 git 判并留现场。
-- 跑：成员 session 的 `cwd` 换成 worktree（`RackProcess.setDir()`；`rack.ts` 发现 cwd 变了就重建 session）。
-- 验收：`mergeWorktree()` 先把 worktree 里的改动落成一次提交，再在主目录 `git merge --no-ff`；成功后 `removeWorktree()` 删目录与分支。
+- 同一成员的任务串行执行。`RackProcess.setDir()` 等 rack 确认切换目录，重建时沿用成员会话。等待任务结算且成员离开隔离目录后，才能合并或丢弃。
+- `show` 预览已提交、暂存、未暂存和未跟踪改动，截断时提示查看原工作树。`mergeWorktree()` 要求主目录当前分支等于登记的基线，然后提交工作树改动并执行 `git merge --no-ff`。合并成功后由 `removeWorktree()` 清理。
+- 任务编号、路径、基线分支及提交保存在 `worktree-index/`，启动后按 Git 工作树恢复。旧记录缺少可信基线时仍可查看。`clear` 会保留尚待验收的工作树。
+- checkout 锁分两层：前台派活持共享锁，rack 拿到目录后再持一份，`merge`/`drop` 要独占。前台退出不影响 rack 持有的锁，另一个实例也不能动正在使用的目录。
 - 冲突：**不 abort**，worktree、分支与主目录里的冲突标记都保留，`conflicting` 列出冲突文件给回执。
 - 入口：boss 的 `/steward worktree list|show|merge|drop`。
 - 回执投递：回给主管的回执走 `pool.insert`（followUp），空闲主管会立刻醒来汇总；`pool.say` 只写不醒，用它会让人误以为回执丢了。
@@ -124,9 +121,7 @@
 `fire` 从「销毁」改成「暂离」，因为实测里用户最常想的是「先让这个人停手，等我确认完再说」，
 而销毁意味着重新招人时记忆全丢、代号还得重挑。
 
-- **暂离**（`fire`）：`collectArchive()` 先读**还没停**的现场（`pending` 里该成员的 running / 排队任务 +
-  已出报告的摘要），`stopMemberWork()` 再 `pool.abort` 并清掉 `pending` / `writers` 里的在途登记，
-  然后才 `fireMembers()`。顺序反了归档里就只剩「已停止」四个字，交接等于没写。
+- 暂离时先用 `collectArchive()` 采集运行与排队任务、报告摘要。`stopMemberWork()` 先取消在途登记，再请 rack 停活并确认目录恢复，最后提交名册变化。已取消任务的迟到结果不会再写报告或回执。
 - **归档**：`src/workflow/suspend.ts` 写到 `.pi/steward/archive/<name>-<ISO>.md`，写出人、部门、代号、
   召回截止、会话文件、停下时手上的活、已出报告；整部门解散多写一份 `dept-<name>-<ISO>.md`。
 - **召回窗口**：`Team.recalls: RecallEntry[]` 存整份 `Member` 快照 + `firedAt` / `deadline`。
@@ -136,12 +131,8 @@
   单独召回时部门若已解散，人回「直属 boss」；整部门召回时**先按原部门名把部门壳子立起来**，再按「部长先、
   工人后」放人（`restoreMember()` 只有 manager 会重建部门，工人先恢复时他的部门「还不存在」就会被判成直属 boss，
   归属于是取决于名字排序 —— 审计用 worker `a1` + manager `z1` 复现过）。缺部长时提示 `/steward dept lead`。
-- **召回即复任**：召回来的人若恢复了部长身份，`recall()` 当场把 `handover.json` 里该部门积压的消息按到达顺序
-  投给他（`drainHandover()` → `pool.insert`）。只有补任才交等于「人回来了、活没交」，而交接本只有补任时会清。
-- **合并写的反向记号**（踩过的坑）：`mergeTeam()` 是并集语义，删除动作在合并时会被磁盘旧数据带回来。
-  所以每个「显式消失」都必须留记号：`recalls`（谁被暂离）、`revived`（谁被召回，让墓碑让位）、
-  `archived`（谁已逾期离职，不能被合并写复活）、`dissolvedDep`（哪个部门被解散）。少一个就会出现
-  「召回后被再删一次」「过期的人又回来」「解散的部门又出现」。
+- 召回即复任时，`recall()` 按序投递部门积压。已有现任部长时，原部长召回为普通成员。
+- `mergeTeam()` 以最新花名册版本裁决已知身份的状态，旧快照可补充独立新增的成员。`tombstones`、`recalls`、`revived`、`archived` 和 `dissolvedDep` 保留转换信息，`retired` 代次计数单调。部门成员索引按保存后的名册重算。
 
 ## 界面
 

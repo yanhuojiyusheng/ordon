@@ -1428,6 +1428,51 @@ await check("H2：主管不能开除自己或别的主管", () => {
 	assert(!peer.ok, "竟然允许开除别的主管");
 });
 
+await check("授权：只接受现任主管的普通成员招聘，批准前复核申请人", async () => {
+	const { dir, paths, team } = freshProject("managed-hire");
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "阿满", role: "manager", department: "docs" },
+		{ name: "m2", codename: "小汪", role: "worker", department: "docs" },
+	]);
+	saveTeam(paths, team);
+	writeFileSync(join(paths.root, "config.json"), JSON.stringify({ growthApprovalThreshold: 0.1 }));
+	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		runtime.pool.insert = async () => "";
+		runtime.start();
+		const request = async (sender, role, name, generation = 1) => {
+			for (const handler of runtime.pool.eventHandlers) {
+				handler(sender, { kind: "delegate", generation, requestId: `hire-${name}`, from: "阿满", target: "", task: "", hire: [{ name, role }] });
+			}
+			await new Promise((resolve) => setImmediate(resolve));
+		};
+		await request("m2", "worker", "fake");
+		assert(!runtime.pendingApproval(), "显示代号不能把普通成员当成主管");
+		await request("m1", "boss", "bad");
+		await request("m1", "manager", "bad2");
+		assert(!runtime.pendingApproval(), "主管不能招聘 boss 或另一名主管");
+		await request("m1", "worker", "valid");
+		assert(runtime.pendingApproval()?.members[0]?.name === "valid", "现任主管可以申请本部门普通成员");
+		assert((await runtime.fire(["m1"])).ok, "申请期间原主管暂离");
+		runtime.stop();
+		const reopened = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		try {
+			assert((await reopened.appointManager("docs", "m2")).ok, "换任主管");
+			assert((await reopened.recall("m1")).ok, "原主管可召回");
+			const disk = loadTeam(paths);
+			assert(disk.members.m1.role === "worker" && disk.departments[0].manager === "m2", "召回保留身份和会话，管理权限由现任主管持有");
+			const result = await reopened.approveHire();
+			assert(!result.ok && !loadTeam(paths).members.valid, "重启后批准也必须复核原申请人是否仍在任");
+			assert(reopened.lastRequest?.decidedBy === "recheck", "权限复核失败应落盘终态");
+		} finally {
+			reopened.stop();
+		}
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---- 部门：谁在哪个口子上干活、归谁管 ----
 await check("部门：只有 boss 能建部，且建部必须带在岗部长", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
@@ -1496,6 +1541,11 @@ await check("部门：建部/补任经 runtime 落盘后角色不丢，身份也
 	assert(afterSwap.members.w1.role === "worker", `旧部长应降回 worker，实际 ${afterSwap.members.w1.role}`);
 	assert(afterSwap.members.w2.role === "manager", `新部长应是 manager，实际 ${afterSwap.members.w2.role}`);
 	assert(rebound.includes("w1") && rebound.includes("w2"), `新旧部长都要重绑：${rebound}`);
+	assert((await runtime.createDepartment("core", "w2")).ok, "部长可由 boss 跨部门调任");
+	const oldDept = loadTeam(paths).departments.find((d) => d.name === "docs");
+	assert(!oldDept.manager && oldDept.members.join() === "w1", "旧部门不能继续索引已调走的部长");
+	assert((await runtime.suspendDepartment("docs")).ok, "旧部门可解散");
+	assert(loadTeam(paths).members.w2?.department === "core", "不能停掉已调到另一部门的成员");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -1998,7 +2048,7 @@ await check("M5：回执走追加（不触发模型）；答复切片只认 user
 		"drainAnswers 没有按 user 轮切片",
 	);
 	assert(
-		!rackSource.includes("source: \"extension\""),
+		!sayCase.includes("source: \"extension\""),
 		"不该靠 source 字段猜（rack 里没有这个概念）",
 	);
 	const { withNotes } = runtimeModule;
@@ -2047,11 +2097,11 @@ await check("M11：被拒的派活结论里不出现「已派给」", async () =
 		return "";
 	};
 	const status = runtime["requestResults"];
-	await runtime.handleDelegate({ kind: "delegate", requestId: "talk-42", from: "阿管", target: "w1", task: "改 README" });
+	await runtime.handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "talk-42", target: "w1", task: "改 README" });
 	const reply = toManager.map((r) => r.text).join("\n");
 	assert(!reply.includes("已派给"), `被拒的派活回了「已派给」：${reply}`);
 	assert(reply.includes("拒绝"), `结论里应当说清拒绝理由：${reply}`);
-	assert(status.get("talk-42") === reply.trim(), "被拒的结论要按 requestId 存下来供 take 取");
+	assert([...status.values()].includes(reply.trim()), "被拒的结论要保存供 take 取");
 	assert(toManager.every((r) => r.name === "m1"), "结论要回到发起人的会话");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
@@ -2119,7 +2169,7 @@ await check("回执路由：manager 派出的活完工后回执进主管会话�
 		sent.push({ target, assigner });
 		return originalTalk(target, text, needReply, assigner);
 	};
-	await runtime.handleDelegate({ kind: "delegate", requestId: "talk-7", from: "阿管", target: "w1", task: "改 README" });
+	await runtime.handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "talk-7", target: "w1", task: "改 README" });
 	assert(sent.length === 1 && sent[0].assigner === "m1", `manager 派活应带上派活人 m1：${JSON.stringify(sent)}`);
 
 	// 等回执落完（talk 是 fire-and-forget，这里给 executeTask 一个机会）。
@@ -2249,9 +2299,16 @@ await check("交接：补任部长后按到达顺序交付，跨重启仍有效"
 		return "";
 	};
 	// 补任：m2 接手，攒下的消息按序进它的会话。
+	runtime.pool.rebindRole = async () => {};
+	const deliver = runtime.pool.insert;
+	runtime.pool.insert = async () => { throw new Error("rack 暂不可用"); };
+	const firstAttempt = await runtime.appointManager("docs", "m2");
+	assert(firstAttempt.ok && /待交接/.test(firstAttempt.message), `应保留补任并报告仍待交接：${firstAttempt.message}`);
+	assert(runtime.handoverBacklog()[0]?.count === 2, "失败的投递必须留在交接簿");
+	runtime.pool.insert = deliver;
 	const result = await runtime.appointManager("docs", "m2");
 	assert(result.ok, `补任应成功：${result.message}`);
-	assert(/2 条待交接消息/.test(result.message), `回话要报数量：${result.message}`);
+	assert(/已交接 2 条/.test(result.message), `回话要报数量：${result.message}`);
 	assert(toMember.length === 2, `两条都应交出去，实际 ${toMember.length}`);
 	assert(toMember.every((m) => m.name === "m2"), "交给人应是新部长");
 	assert(toMember[0].text.includes("第一件事做完了"), `顺序被打乱：${toMember.map((m) => m.text).join(" | ")}`);
@@ -2290,12 +2347,20 @@ await check("交接：部长离任后成员汇报进交接档，不是掉进空�
 	// 走真事件通道：start() 里订阅了 pool 的事件（事件 → deliverReport）。
 	const handler = runtime.pool.eventHandlers.find((fn) => typeof fn === "function" && fn.length >= 2);
 	assert(handler, "runtime 应已订阅成员事件");
-	handler("w1", { kind: "report", from: "阿一", to: "m1", text: "我这边卡住了", escalate: false, department: "docs" });
+	handler("w1", { kind: "report", generation: 1, from: "阿一", to: "m1", text: "我这边卡住了", escalate: false, department: "docs" });
 	await new Promise((r) => setTimeout(r, 20));
 	const items = handoverModule.loadHandover(paths).departments["docs"].items;
 	assert(items.length === 1, `汇报应落进交接档，实际 ${items.length}：${JSON.stringify(items)}`);
 	assert(items[0].kind === "report", "类型应是 report");
 	assert(toBoss.some((t) => /交接/.test(t)), "boss 那边也要看到「先存着」");
+	const recipients = [];
+	runtime.pool.rebindRole = async () => {};
+	runtime.pool.insert = async (name, text) => { recipients.push({ name, text }); return ""; };
+	assert((await runtime.appointManager("docs", "w1")).ok, "补任应成功");
+	assert((await hireApproved(runtime, [{ name: "w2", role: "worker", department: "docs" }])).ok, "应招入新成员");
+	handler("w2", { kind: "report", generation: 1, from: "旧代号", to: "m1", text: "新的汇报", escalate: false });
+	await new Promise((r) => setImmediate(r));
+	assert(recipients.some(({ name, text }) => name === "w1" && text.includes("新的汇报")), "汇报去向应随现任部长变化");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -2497,7 +2562,7 @@ await check("暂离：部长召回后自动收下空缺期间的交接，不用�
 	// 召回原部长：恢复岗位，同时把积压交给他 —— 不必再等 boss 补任一次。
 	const recalled = await runtime.recall("m1");
 	assert(recalled.ok, recalled.message);
-	assert(/待交接消息|已把空缺期间/.test(recalled.message), `消息里要说已交接：${recalled.message}`);
+	assert(recalled.message.includes("已交接 1 条"), `消息里要说已交接：${recalled.message}`);
 	assert(inserted.some((m) => m.name === "m1" && /改完了/.test(m.text)), `交接要投给部长：${JSON.stringify(inserted)}`);
 	assert(!readFileSync(handoverFile, "utf8").includes("改完了"), "交完即清，不能重复投递");
 	runtime.stop();
@@ -2701,7 +2766,7 @@ await check("worktree：预览所有改动，重启恢复索引并保护清理�
 	}
 });
 
-await check("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回退主目录", () => {
+await check("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回退主目录", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = freshRepo("wt-runtime");
 	const paths = stewardPaths(dir);
@@ -2721,6 +2786,7 @@ await check("worktree：runtime 只在并行写时建隔离，串行与非 git �
 	assert(isolated.record.taskId === "t-par", "隔离记录应挂到任务上");
 	assert(runtime.worktreeOf("t-par")?.path === isolated.record.path, "worktreeOf 应能查到");
 	assert(/改动/.test(runtime.inspectWorktree("t-par").message), "验收应能给出改动摘要");
+	await runtime.releaseWorktree("w1");
 	const dropped = runtime.discardWorktree("t-par");
 	assert(dropped.ok && runtime.worktreeList().length === 0, `丢弃后应清理干净：${dropped.message}`);
 	// 非 git 仓库：回退主目录，不报错。
@@ -2770,6 +2836,128 @@ await check("worktree：并行写时成员真的被放进隔离目录，跑完�
 	assert(runtime.worktreeList().length === 0, "合并后不该留下挂在内存里的隔离记录");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：同成员连续接活串行换目录，运行中不能合并或丢弃", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = freshRepo("wt-queue");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const observed = [];
+	try {
+		runtime.writers.set("t-other", "w2");
+		runtime.pool.runTask = async (name, text) => {
+			observed.push({ text, dir: runtime.pool.memberDir(name) });
+			if (text === "first") {
+				entered.resolve();
+				await release.promise;
+			}
+			return { status: "done", text: `done ${text}` };
+		};
+		const one = await runtime.talk("w1", "first");
+		await entered.promise;
+		const two = await runtime.talk("w1", "second");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(observed.length === 1 && !runtime.worktreeOf(two.taskId), "第二单不能抢第一单的 cwd");
+		assert(!runtime.mergeWorktree(one.taskId).ok && !runtime.discardWorktree(one.taskId).ok, "运行中要保护隔离目录");
+		assert(runtime.tracker.get("w1")?.taskId === one.taskId, "排队任务不能替换当前任务状态");
+		release.resolve();
+		await runtime.settlePending(3000);
+		assert(observed.length === 2 && observed[0].dir !== observed[1].dir, "两单应分别在自己的隔离目录完成");
+		assert([one, two].every((task) => existsSync(task.reportPath)), "两条回执均需落盘");
+		assert(runtime.pool.memberDir("w1") === undefined && runtime.discardWorktree(one.taskId).ok, "复位后才可以丢弃");
+	} finally {
+		release.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+async function waitForChildFile(path, child) {
+	const deadline = Date.now() + 12_000;
+	while (!existsSync(path)) {
+		if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
+			throw new Error(`子进程未写出 ${path}（${child.exitCode ?? child.signalCode ?? "超时"}）`);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return readFileSync(path, "utf8");
+}
+
+await check("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录", async () => {
+	const dir = freshRepo("wt-process");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const ready = join(paths.root, "worktree-owner-ready");
+	const rackReady = join(paths.root, "worktree-rack-ready");
+	const startRack = join(paths.root, "worktree-start-rack");
+	const child = spawn(process.execPath, ["--input-type=module", "-e", `
+		import { existsSync, renameSync, writeFileSync } from "node:fs";
+		const [module, cwd, ready, rackReady, startRack] = process.argv.slice(1);
+		function publish(path, text) {
+			writeFileSync(path + ".tmp", text);
+			renameSync(path + ".tmp", path);
+		}
+		const { StewardRuntime } = await import(module);
+		const runtime = new StewardRuntime({ cwd, deliverToBoss: () => {} });
+		runtime.writers.set("other-task", "w2");
+		runtime.pool.runTask = async (name) => {
+			const [record] = runtime.worktreeList();
+			publish(ready, JSON.stringify({ taskId: record.taskId, path: record.path }));
+			const deadline = Date.now() + 10_000;
+			while (!existsSync(startRack) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+			if (!existsSync(startRack)) throw new Error("timed out waiting to start rack");
+			const rack = await runtime.pool.ensureMember(name);
+			const hello = await rack.send({ type: "hello" });
+			publish(rackReady, String(hello.pid));
+			return new Promise(() => {});
+		};
+		await runtime.talk("w1", "hold checkout");
+	`, pathToFileURL(join(buildDir, "workflow/runtime.js")).href, dir, ready, rackReady, startRack], { stdio: ["ignore", "ignore", "inherit"] });
+	const exited = new Promise((resolve) => child.once("exit", resolve));
+	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	let frozenRack;
+	try {
+		const { taskId, path } = JSON.parse(await waitForChildFile(ready, child));
+		assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "目录交给 rack 之前，另一个前台也不可验收或丢弃");
+		writeFileSync(startRack, "start");
+		const rackPid = Number(await waitForChildFile(rackReady, child));
+		if (process.platform !== "win32") {
+			process.kill(rackPid, "SIGSTOP");
+			frozenRack = rackPid;
+			child.kill("SIGKILL");
+			await exited;
+			assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "前台退出后，尚未退出的 rack 仍使用 checkout");
+			process.kill(rackPid, "SIGCONT");
+			frozenRack = undefined;
+		} else {
+			child.kill();
+			await exited;
+		}
+		const deadline = Date.now() + 5000;
+		let discarded = reviewer.discardWorktree(taskId);
+		while (!discarded.ok && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			discarded = reviewer.discardWorktree(taskId);
+		}
+		assert(discarded.ok && !existsSync(path) && !reviewer.worktreeOf(taskId), `rack 离开后可验收或丢弃：${discarded.message}`);
+	} finally {
+		if (child.exitCode === null && child.signalCode === null) child.kill();
+		await exited;
+		if (frozenRack) {
+			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack 已退出 */ }
+		}
+		reviewer.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 await check("worktree：换目录走 cwd 帧（不靠重复 spawn），会话真的被重建", async () => {
@@ -3335,17 +3523,6 @@ await check("审批：首批申请落盘，重启后仍然待处理", async () =
 	rmSync(dir, { recursive: true, force: true });
 });
 
-async function waitForChildFile(path, child) {
-	const deadline = Date.now() + 12_000;
-	while (!existsSync(path)) {
-		if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
-			throw new Error(`子进程未写出 ${path}（${child.exitCode ?? child.signalCode ?? "超时"}）`);
-		}
-		await new Promise((resolve) => setTimeout(resolve, 20));
-	}
-	return readFileSync(path, "utf8");
-}
-
 await check("审批：跨进程提交和决定在同一批次上串行", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-process-"));
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
@@ -3603,6 +3780,57 @@ await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写�
 	assert(entry && entry.prompt.includes("专盯并发竞态和错误处理遗漏。"), "bindRole 传入的 prompt 应带上成员人设");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("请求归属：同请求号的不同发起人只能取到各自结论", async () => {
+	const { dir, paths, team } = freshProject("request-owner");
+	hireMembers(team, paths, [
+		{ name: "m1", role: "manager", department: "one" },
+		{ name: "m2", role: "manager", department: "two" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const replies = [];
+	runtime.pool.insert = async (name, text) => { replies.push({ name, text }); return ""; };
+	try {
+		runtime.start();
+		await runtime.conclude({ name: "m1", generation: 1 }, { requestId: "same-id" }, "第一份结论");
+		await runtime.conclude({ name: "m2", generation: 1 }, { requestId: "same-id" }, "第二份结论");
+		replies.length = 0;
+		const handler = runtime.pool.eventHandlers[0];
+		handler("m1", { kind: "take", requestId: "same-id", generation: 1 });
+		handler("m2", { kind: "take", requestId: "same-id", generation: 1 });
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(replies[0]?.name === "m1" && replies[0]?.text === "第一份结论", "m1 必须取到自己的结论");
+		assert(replies[1]?.name === "m2" && replies[1]?.text === "第二份结论", "m2 必须取到自己的结论");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("暂离：晚到的任务结算不写报告也不回执", async () => {
+	const { dir, paths, team } = freshProject("late-receipt");
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const receipts = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
+	const running = Promise.withResolvers();
+	const settled = Promise.withResolvers();
+	runtime.pool.runTask = async () => { running.resolve(); return settled.promise; };
+	runtime.pool.abort = async () => {
+		settled.resolve({ status: "done", text: "旧结果" });
+		await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		const task = await runtime.talk("w1", "一单任务");
+		await running.promise;
+		assert((await runtime.fire(["w1"])).ok, "暂离应完成");
+		assert(!existsSync(task.reportPath) && receipts.length === 0, "叫停后晚到的答复不应落盘或投递");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 // M14：条数必须和实际执行数一致。

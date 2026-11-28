@@ -1,7 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import { assertSafeName } from "../project/paths.js";
+import { withStateLock } from "../project/lock.js";
+import { writeJsonAtomic } from "../team/team.js";
 
 /**
  * 交接：部长离任后，还在路上的汇报与回执要有个落处。
@@ -12,10 +15,7 @@ import { assertSafeName } from "../project/paths.js";
  * 改动是否已完成，只能重做或漏掉。
  *
  * 所以部长离任时记一条「哪个部门空缺、谁是原部长」，之后发给这个人的消息按**部门**落盘；
- * boss 补任新部长时按顺序交付（`drain()` 一次取走，落盘即清），重启后仍然有效。
- *
- * 为什么单独一个文件而不是塞进 team.json：team.json 走「磁盘优先 + 内存补」的合并写，
- * 为了一个纯追加的收件箱去改动那套合并语义，风险远大于收益（部门的成员索引当初就是这么错的）。
+ * boss 补任新部长时按顺序交付，确认消息写入成员会话后逐条清除；重启可继续未完成的交接。
  */
 
 export interface HandoverItem {
@@ -36,7 +36,7 @@ export interface HandoverItem {
 }
 
 interface DepartmentInbox {
-	/** 原部长 → 离任时间。补任后整条清掉。 */
+	/** 原部长 → 离任时间。用来接住沿旧路由返回的回执。 */
 	vacated: Record<string, number>;
 	items: HandoverItem[];
 }
@@ -80,7 +80,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function save(paths: StewardPaths, book: HandoverBook): void {
 	mkdirSync(paths.root, { recursive: true });
-	writeFileSync(handoverFile(paths), `${JSON.stringify(book, null, "\t")}\n`, "utf8");
+	writeJsonAtomic(handoverFile(paths), book);
 }
 
 function inbox(book: HandoverBook, department: string): DepartmentInbox {
@@ -102,10 +102,11 @@ export function departmentOfVacated(book: HandoverBook, name: string): string | 
 /** 记下「这个部门的部长离任了」。补任前它一直是消息的落处。 */
 export function vacate(paths: StewardPaths, department: string, manager: string): void {
 	if (!department) return;
-	const book = loadHandover(paths);
-	const box = inbox(book, department);
-	box.vacated[manager] = Date.now();
-	save(paths, book);
+	withStateLock(paths, () => {
+		const book = loadHandover(paths);
+		inbox(book, department).vacated[manager] = Date.now();
+		save(paths, book);
+	});
 }
 
 /**
@@ -120,16 +121,17 @@ export function push(
 	item: Omit<HandoverItem, "id" | "at">,
 ): HandoverItem | undefined {
 	if (!department) return undefined;
-	const book = loadHandover(paths);
-	const box = inbox(book, department);
 	const entry: HandoverItem = {
 		...item,
-		id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+		id: randomUUID(),
 		at: Date.now(),
 	};
-	box.items.push(entry);
-	save(paths, book);
-	return entry;
+	return withStateLock(paths, () => {
+		const book = loadHandover(paths);
+		inbox(book, department).items.push(entry);
+		save(paths, book);
+		return entry;
+	});
 }
 
 /** 部门里还压着多少条（面板与注入块用）。 */
@@ -144,36 +146,24 @@ export function backlog(paths: StewardPaths): Array<{ department: string; count:
 		}));
 }
 
-/**
- * 部长到任：把攒下的消息**按到达顺序**取走（并清空）。
- *
- * 返回而不是直接投递，是为了让调用方（runtime）用同一条 `pool.insert` 通道送进去，
- * 也让单测能在不起 rack 的情况下验证「顺序」和「跨重启仍在」。
- */
-export function drain(paths: StewardPaths, department: string): HandoverItem[] {
-	const book = loadHandover(paths);
-	const box = book.departments[department];
-	if (!box) return [];
-	const items = [...box.items].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
-	box.items = [];
-	box.vacated = {};
-	save(paths, book);
-	return items;
+/** 按落盘顺序读取，只有收到会话确认才移除该条消息。 */
+export function readHandover(paths: StewardPaths, department: string): HandoverItem[] {
+	return loadHandover(paths).departments[department]?.items ?? [];
 }
 
-/** 交接摘要（补任时给新部长一句开场白）。 */
-export function describe(items: HandoverItem[]): string {
-	if (items.length === 0) return "";
-	const counts = { receipt: 0, report: 0 };
-	for (const item of items) counts[item.kind] += 1;
-	const parts: string[] = [];
-	if (counts.receipt) parts.push(`${counts.receipt} 条任务回执`);
-	if (counts.report) parts.push(`${counts.report} 条汇报`);
-	return `${items.length} 条待交接消息（${parts.join("、")}）`;
+export function acknowledgeHandover(paths: StewardPaths, department: string, id: string): boolean {
+	return withStateLock(paths, () => {
+		const book = loadHandover(paths);
+		const box = book.departments[department];
+		if (!box?.items.some((item) => item.id === id)) return false;
+		box.items = box.items.filter((item) => item.id !== id);
+		save(paths, book);
+		return true;
+	});
 }
 
 /** 把一条消息渲染成投给新部长的文本（头行说明它从哪来、为什么晚了）。 */
-export function renderHandover(item: HandoverItem, manager: string): string {
+export function renderHandover(item: HandoverItem): string {
 	const tag = item.kind === "receipt" ? "回执" : "汇报";
 	const task = item.taskId ? ` task ${item.taskId}` : "";
 	const when = new Date(item.at).toLocaleString();

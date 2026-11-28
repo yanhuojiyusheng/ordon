@@ -22,8 +22,10 @@
 import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { dirname } from "node:path";
-import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 
 /**
  * 角色 → 工具集。
@@ -50,16 +52,11 @@ function toolsForRole(role: string | undefined, explicit: unknown): string[] {
 /**
  * 员工侧的 report 工具。
  *
- * 它在 rack 里造而不是 import `agent-tools.ts`，同样是为了让本文件零本地依赖；
- * 两份实现的行为约定：`to === "boss"` 算越级，其余投给直属上级。
+ * rack 只标记发件人和越级意图，驻前台的花名册决定实际收件人。
  */
 interface ReportTargets {
 	self: string;
-	codename: string;
-	up: string;
-	/** 发件人所属部门（空串 = 直属 boss）：部长离任后前台按它落交接档。 */
-	department: string;
-	/** 能否越级直达 boss（只有 reviewer / planner 可以）。 */
+	generation: number;
 	canEscalate: boolean;
 }
 
@@ -80,7 +77,7 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 		}),
 		async execute(_id: string, params: { target: string; task: string }) {
 			const requestId = nextRequestId("talk");
-			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, from: targets.codename, target: params.target, task: params.task } })) {
+			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, generation: targets.generation, target: params.target, task: params.task } })) {
 				return { ...refused("前台没接住这条派活（连接已断），等它回来再试。"), details: { ok: false } };
 			}
 			return {
@@ -108,7 +105,7 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 		}),
 		async execute(_id: string, params: { members: Array<{ name: string; codename?: string; role?: string; persona?: string }> }) {
 			const requestId = nextRequestId("hire");
-			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, from: targets.codename, target: "", task: "", hire: params.members } })) {
+			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, generation: targets.generation, target: "", task: "", hire: params.members } })) {
 				return { ...refused("前台没接住这条招聘请求（连接已断），等它回来再试。"), details: { ok: false } };
 			}
 			return {
@@ -129,7 +126,7 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 		}),
 		async execute(_id: string, params: { names: string[] }) {
 			const requestId = nextRequestId("fire");
-			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, from: targets.codename, target: "", task: "", fire: params.names } })) {
+			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, generation: targets.generation, target: "", task: "", fire: params.names } })) {
 				return { ...refused("前台没接住这条开除请求（连接已断），等它回来再试。"), details: { ok: false } };
 			}
 			return {
@@ -149,7 +146,7 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 		}),
 		async execute(_id: string, params: { target: string; text: string }) {
 			const requestId = nextRequestId("note");
-			if (!send({ type: "event", name: targets.self, event: { kind: "note", requestId, from: targets.codename, target: params.target, text: params.text } })) {
+			if (!send({ type: "event", name: targets.self, event: { kind: "note", requestId, generation: targets.generation, target: params.target, text: params.text } })) {
 				return { ...refused("前台没接住这条笔记（连接已断），等它回来再试。"), details: { ok: false } };
 			}
 			return {
@@ -172,7 +169,7 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 			send({
 				type: "event",
 				name: targets.self,
-				event: { kind: "take", requestId: params.requestId, from: targets.codename },
+				event: { kind: "take", requestId: params.requestId, generation: targets.generation },
 			});
 			// 结论经 say 回流时也会进你的会话；这里只确认请求已发出。
 			return {
@@ -188,10 +185,8 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 }
 
 /** 请求 id：把「这条工具调用」和「前台的结论」绑在一起（报告 M5/M11）。 */
-let requestSeq = 0;
 function nextRequestId(kind: string): string {
-	requestSeq += 1;
-	return `${kind}-${requestSeq}`;
+	return `${kind}-${randomUUID()}`;
 }
 
 /** 统一形状：被拒时的工具返回值。 */
@@ -225,15 +220,14 @@ function createReportTool(targets: ReportTargets): ToolDefinition<ReturnType<typ
 			// 也按逐级走——谁派的活回执先回给谁，不许越过主管直报。
 			const wantsBoss = params.to === "boss";
 			const escalate = wantsBoss && targets.canEscalate;
-			const to = escalate ? "boss" : targets.up;
 			send({
 				type: "event",
 				name: targets.self,
-				event: { kind: "report", from: targets.codename, to, text, escalate, department: targets.department },
+				event: { kind: "report", generation: targets.generation, text, escalate },
 			});
 			return {
-				content: [{ type: "text", text: `已上报给 ${to}${escalate ? "（越级）" : ""}` }],
-				details: { to, escalate },
+				content: [{ type: "text", text: escalate ? "已提交越级上报。" : "已提交给直属上级。" }],
+				details: { escalate },
 			};
 		},
 	};
@@ -254,6 +248,7 @@ interface SessionEntry {
 	generation: number;
 	/** 会话当前所在的工作目录（并行写任务的 worktree 会换它）。 */
 	cwd: string;
+	checkout?: { lockFile: string; db: DatabaseSync };
 }
 
 
@@ -369,7 +364,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	if (kind === "agent_end" || kind === "agent_settled") {
 		const entry = sessions.get(name);
 		if (entry) {
-			entry.busy = false;
+			if (kind === "agent_settled") entry.busy = false;
 			// 只在 settled 时才认账：agent_end 可能只是「这一轮结束」，followUp 队列里还有活。
 			if (kind === "agent_settled") {
 				for (const [id, answer] of drainAnswers(entry)) {
@@ -392,30 +387,46 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const name = String(cmd.name ?? "");
 	const cwd = String(cmd.cwd ?? process.cwd());
+	const generation = typeof cmd.generation === "number" ? cmd.generation : 1;
+	const lockFile = typeof cmd.worktreeLock === "string" ? cmd.worktreeLock : undefined;
+	const existing = sessions.get(name);
+	if (existing) {
+		if (existing.generation === generation && existing.cwd === cwd && existing.checkout?.lockFile === lockFile && cmd.type !== "rebind") {
+			reply(String(cmd.id), true, { name, resumed: true, sessionFile: existing.session.sessionFile });
+			return;
+		}
+		await existing.session.waitForIdle();
+		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
+	}
+	// rack 独立持锁，前台退出后也不会让其他进程清除尚在使用的目录。
+	const checkout = lockFile ? { lockFile, db: new DatabaseSync(lockFile, { timeout: 0 }) } : undefined;
+	let session: SessionEntry["session"] | undefined;
+	try {
+		if (checkout) {
+			checkout.db.exec("BEGIN; SELECT name FROM sqlite_master LIMIT 1");
+			if (!existsSync(join(cwd, ".git"))) throw new Error(`worktree 不见了：${cwd}`);
+		}
+		const previousSession = existing?.generation === generation ? existing.session : undefined;
+		session = await openMemberSession(cmd, name, cwd, generation, previousSession);
+		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
+		existing?.session.dispose();
+		existing?.checkout?.db.close();
+		sessions.set(name, { name, session, busy: false, inflight: new Map(), generation, cwd, checkout });
+	} catch (error) {
+		session?.dispose();
+		checkout?.db.close();
+		throw error;
+	}
+	reply(String(cmd.id), true, { name, sessionFile: session.sessionFile });
+}
+
+async function openMemberSession(
+	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
+): Promise<SessionEntry["session"]> {
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
 	const role = typeof cmd.role === "string" ? cmd.role : "worker";
 	const tools = toolsForRole(role, cmd.tools);
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
-	const up = typeof cmd.up === "string" ? cmd.up : "boss";
-	const generation = typeof cmd.generation === "number" ? cmd.generation : 1;
-
-	if (sessions.has(name)) {
-		const existing = sessions.get(name)!;
-		// 同代次且同一个工作目录：正常复用（进程重拉后的重放）。代次变了 = 同名的新人，
-		// 目录变了 = 这条活要落在另一个 checkout 里（并行写任务的 worktree），
-		// 两者都必须换一份新会话，否则成员会在旧目录里改文件。
-		if (existing.generation !== generation || existing.cwd !== cwd) {
-			try {
-				existing.session.dispose();
-			} catch {
-				// dispose 失败也要往前走：宁可新开一份会话。
-			}
-			sessions.delete(name);
-		} else {
-			reply(String(cmd.id), true, { name, resumed: true, sessionFile: existing.session.sessionFile });
-			return;
-		}
-	}
 	// 调试钩子：`PI_STEWARD_DEBUG_BROKEN=1` 时让这一轮的 prompt 立刻抛错，
 	// 用来验证「失败 → 报告 failed」这条路径（scripts/terminal-probe.mjs 用）。
 	const broken = process.env.PI_STEWARD_DEBUG_BROKEN === "1";
@@ -425,9 +436,9 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	// 首次写入落到同一路径，这样成员与 session 文件是一对一绑死的。
 	const sessionDir = sessionFile ? dirname(sessionFile) : undefined;
 	if (sessionDir) mkdirSync(sessionDir, { recursive: true });
-	const manager = sessionFile
-		? SessionManager.open(sessionFile, sessionDir, cwd)
-		: SessionManager.inMemory(cwd);
+	const manager = previousSession && previousSession.sessionFile === sessionFile
+		? previousSession.sessionManager
+		: sessionFile ? SessionManager.open(sessionFile, sessionDir, cwd) : SessionManager.inMemory(cwd);
 
 	const loader = new DefaultResourceLoader({
 		cwd,
@@ -440,16 +451,13 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 	await loader.reload();
 
-	const department = String(cmd.department ?? "");
-	// 角色能用的工具里那些「由 rack 自己提供」的：report 必定有，
-	// manager 另外还有派活三件套（它们需要知道团队与上级，只能在这里造）。
 	const managerTools = tools.includes("talk")
-		? createManagerTools({ self: name, codename, up, department, canEscalate: false })
+		? createManagerTools({ self: name, generation, canEscalate: false })
 		: [];
 	const customTools = [...managerTools];
 	// 越级上报的通道只开给审查/规划角色（逐级权责的例外）。
 	if (tools.includes("report")) {
-		customTools.push(createReportTool({ self: name, codename, up, department, canEscalate: role === "reviewer" || role === "planner" }));
+		customTools.push(createReportTool({ self: name, generation, canEscalate: role === "reviewer" || role === "planner" }));
 	}
 
 	const { session } = await createAgentSession({
@@ -467,15 +475,19 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	// 在 Loom 里 records=0，boss 的 TUI 会话却有几十上百条）。
 	// `mode: "print"` 是因为成员没有 UI；`onError` 把扩展异常转成事件，别让一个扩展报错
 	// 就让成员静默死掉。
-	await session.bindExtensions({
-		mode: "print",
-		onError: (error) => {
-			send({ type: "event", name, event: { kind: "log", text: `扩展出错（${error.event}）：${error.error}` } });
-		},
-	});
-	// 名字进 session_info：宿主与外部观测（Loom 取它当标题）靠它认人；
-	// 同名成员靠代次区分，所以这里带上 `#代次`。
-	session.setSessionName(`${codename}#${generation}`);
+	try {
+		await session.bindExtensions({
+			mode: "print",
+			onError: (error) => {
+				send({ type: "event", name, event: { kind: "log", text: `扩展出错（${error.event}）：${error.error}` } });
+			},
+		});
+		// 名字进 session_info，供外部观测区分同名成员的代次。
+		session.setSessionName(`${codename}#${generation}`);
+	} catch (error) {
+		session.dispose();
+		throw error;
+	}
 	if (broken) {
 		// 只改 prompt：别的命令（status / say / abort / dispose）照常工作。
 		// eslint-disable-next-line @typescript-eslint/unbound-method
@@ -490,9 +502,55 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		// 事件带代次：前台据此把旧会话的尾部事件挡在新成员之外（报告 H3）。
 		forwardEvent(name, event, generation);
 	});
-	sessions.set(name, { name, session, busy: false, inflight: new Map(), generation, cwd });
+	return session;
+}
 
-	reply(String(cmd.id), true, { name, sessionFile: sessionFile ?? session.sessionFile });
+const sessionChanges = new Map<string, Promise<void>>();
+
+/** 同一会话的重建与交接必须依次完成。 */
+async function changeSession(name: string, change: () => Promise<void>): Promise<void> {
+	const previous = sessionChanges.get(name);
+	const running = (previous?.catch(() => {}) ?? Promise.resolve()).then(change);
+	sessionChanges.set(name, running);
+	try {
+		await running;
+	} finally {
+		if (sessionChanges.get(name) === running) sessionChanges.delete(name);
+	}
+}
+
+/** 交接以已写进会话文件的消息为凭证。重试时复用该凭证。 */
+async function receiveHandover(entry: SessionEntry, deliveryId: string, text: string): Promise<void> {
+	const { session, name } = entry;
+	const file = session.sessionFile;
+	if (!file) throw new Error("交接需要可持久化的成员会话");
+	const marker = `[steward-handover ${deliveryId}]\n`;
+	const received = () => existsSync(file) && session.sessionManager.getEntries().some((item) => {
+		if (item.type !== "message" || item.message.role !== "user") return false;
+		const { content } = item.message;
+		return typeof content === "string" ? content.startsWith(marker)
+			: content.some((part) => part.type === "text" && part.text.startsWith(marker));
+	});
+	await session.waitForIdle();
+	if (sessions.get(name) !== entry) throw new Error(`session changed: ${name}`);
+	if (received()) return;
+	let unsubscribe: (() => void) | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			unsubscribe = session.subscribe((event) => {
+				if (event.type === "message_end" && event.message.role === "user") {
+					// Pi 先发事件，在同一调用栈内追加 JSONL，再核对凭证。
+					queueMicrotask(() => { if (received()) resolve(); });
+				}
+			});
+			void session.prompt(marker + text, { source: "extension", expandPromptTemplates: false }).then(
+				() => received() ? resolve() : reject(new Error("交接消息未写入成员会话")),
+				(error: unknown) => received() ? resolve() : reject(error),
+			);
+		});
+	} finally {
+		unsubscribe?.();
+	}
 }
 
 async function handle(cmd: Record<string, unknown>): Promise<void> {
@@ -504,33 +562,22 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true, { pid: process.pid, sessions: [...sessions.keys()] });
 				return;
 			case "spawn":
-				await spawnSession(cmd);
+			case "cwd":
+			case "rebind":
+				await changeSession(String(cmd.name), () => spawnSession(cmd));
 				return;
-			case "cwd": {
-				// 换目录 = 换一份会话：SDK 的会话在创建时就把 cwd 定死了（工具都在那个目录里跑），
-				// 所以这里只能 dispose 旧的再按同样的身份重建一份。没 spawn 过就直接 spawn。
-				const name = String(cmd.name ?? "");
-				const cwd = String(cmd.cwd ?? process.cwd());
-				const existing = sessions.get(name);
-				if (!existing) {
-					await spawnSession(cmd);
-					return;
-				}
-				if (existing.cwd === cwd) {
-					reply(id, true, { name, cwd, resumed: true });
-					return;
-				}
-				try {
-					existing.session.dispose();
-				} catch {
-					// dispose 失败也要往前走：宁可新开一份会话。
-				}
-				sessions.delete(name);
-				await spawnSession({ ...cmd, type: "spawn" });
+			case "handover": {
+				const name = String(cmd.name);
+				const deliveryId = String(cmd.deliveryId ?? "");
+				if (!deliveryId) throw new Error("missing handover id");
+				await changeSession(name, () => receiveHandover(requireSession(name), deliveryId, String(cmd.text ?? "")));
+				reply(id, true);
 				return;
 			}
 			case "prompt": {
-				const entry = requireSession(String(cmd.name));
+				const name = String(cmd.name);
+				await sessionChanges.get(name);
+				const entry = requireSession(name);
 				const wasBusy = entry.busy;
 				entry.busy = true;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
@@ -548,22 +595,33 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				}
 				// 不 await：提示词可能在跑很久，前台不阻塞在一条命令上。
 				void (async () => {
+					let accepted = false;
 					try {
-						const result = await entry.session.prompt(String(cmd.text ?? ""), streaming ? { streamingBehavior: streaming } : undefined);
-						// 跟踪式派活（带 promptId）与 followUp 的完成回执走 settled，
-						// 这里再回一次会让同一个 id 有两条 reply。
-						if (streaming === "followUp" || promptId) return;
-						reply(id, true, { disposition: result, text: entry.session.getLastAssistantText() });
+						let handled = false;
+						await entry.session.prompt(String(cmd.text ?? ""), {
+							streamingBehavior: streaming,
+							preflightResult: (disposition) => {
+								handled = disposition === "handled";
+								if (streaming !== "followUp" || promptId || handled) return;
+								accepted = true;
+								reply(id, true, { disposition });
+							},
+						});
+						if (handled && (promptId || streaming === "followUp")) throw new Error("prompt was handled without delivery");
+						if (!promptId && !accepted) reply(id, true, { text: entry.session.getLastAssistantText() });
 					} catch (error) {
 						// 跟踪式派活已经回过 ack 了，这里只能把失败通知出去。
 						// 必须带 error：不带就等于「跑完了但没说话」，前台会记成 unknown/成功（H4）。
 						if (promptId) {
+							entry.inflight.delete(promptId);
 							send({
 								type: "event",
 								name: entry.name,
-								event: { kind: "settled", id: promptId, error: (error as Error).message },
+								event: { kind: "settled", generation: entry.generation, id: promptId, error: (error as Error).message },
 							});
-						} else reply(id, false, undefined, (error as Error).message);
+						} else if (!accepted) reply(id, false, undefined, (error as Error).message);
+					} finally {
+						if (entry.session.isIdle) entry.busy = false;
 					}
 				})();
 				return;
@@ -627,11 +685,15 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			}
 			case "dispose": {
-				const entry = sessions.get(String(cmd.name));
-				if (entry) {
+				const name = String(cmd.name);
+				await changeSession(name, async () => {
+					const entry = sessions.get(name);
+					if (!entry) return;
+					await entry.session.abort();
 					entry.session.dispose();
-					sessions.delete(entry.name);
-				}
+					entry.checkout?.db.close();
+					sessions.delete(name);
+				});
 				reply(id, true);
 				return;
 			}
