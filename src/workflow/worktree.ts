@@ -1,9 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { LEGACY_STEWARD_DIR, STEWARD_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
+import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
+
+const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
+const PROJECT_PATHS = [".", ...STATE_PATHS.map((path) => `:(top,exclude,literal)${path}`)];
 
 /**
  * 并行写任务的 git worktree 隔离。
@@ -247,12 +250,16 @@ export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: s
 	if (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch) {
 		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
 	}
-	const status = git(record.path, ["status", "--porcelain"]);
+	// --no-ff 会带入分支的历史，即使状态文件后来被删掉。
+	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHS]);
+	if (!history.ok) return { ok: false, reason: history.stderr || "读不到 worktree 提交历史" };
+	if (history.stdout) return { ok: false, reason: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。" };
+	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	if (!status.ok) return { ok: false, reason: status.stderr || "读不到 worktree 状态" };
-	if (status.stdout.trim()) {
-		const added = git(record.path, ["add", "-A"]);
+	if (status.stdout) {
+		const added = git(record.path, ["add", "-A", "--", ...PROJECT_PATHS]);
 		if (!added.ok) return { ok: false, reason: `git add 失败：${added.stderr}` };
-		const committed = git(record.path, ["commit", "-m", `steward: ${record.taskId}`]);
+		const committed = git(record.path, ["commit", "--only", "-m", `steward: ${record.taskId}`, "--", ...PROJECT_PATHS]);
 		if (!committed.ok) return { ok: false, reason: `提交失败：${committed.stderr || committed.stdout}` };
 	}
 	if (currentBranch(record.root) !== record.base) return { ok: false, reason: `主目录已切换分支，请回到 ${record.base} 再合并。` };
@@ -305,17 +312,17 @@ export function mergeStat(dir: string, base?: string): { summary: string; diff: 
 	const summaries: string[] = [];
 	const patches: string[] = [];
 	const compare = (title: string, args: string[]) => {
-		const stat = git(dir, ["diff", "--no-ext-diff", "--stat", ...args, "--"]);
+		const stat = git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--stat", ...args, "--", ...PROJECT_PATHS]);
 		if (!stat.ok) summaries.push(`${title}：无法读取（${stat.stderr}）`);
 		if (stat.stdout) summaries.push(`${title}：\n${stat.stdout}`);
-		const patch = git(dir, ["diff", "--no-ext-diff", ...args, "--"]);
+		const patch = git(dir, ["diff", "--no-ext-diff", "--no-textconv", ...args, "--", ...PROJECT_PATHS]);
 		if (patch.stdout) patches.push(`${title}：\n${clipPreview(patch.stdout)}`);
 	};
 	if (base) compare("已提交", [base, "HEAD"]);
 	else summaries.push("已提交：缺少创建基线，无法计算。");
 	compare("已暂存", ["--cached"]);
 	compare("未暂存", []);
-	const status = git(dir, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"]);
+	const status = git(dir, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...PROJECT_PATHS]);
 	const untracked = status.stdout.split("\0").filter((item) => item.startsWith("?? ")).map((item) => item.slice(3));
 	if (!status.ok) summaries.push(`未跟踪：无法读取（${status.stderr}）`);
 	if (untracked.length) {

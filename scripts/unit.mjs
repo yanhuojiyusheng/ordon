@@ -2875,17 +2875,49 @@ await check("worktree：并行写建独立 checkout，合并回分支后清理�
 	assert(wt.hasChanges(record), "应看到隔离里的改动");
 	// 主目录还看不到它（这就是并行不踩踏的证据）。
 	assert(readFileSync(join(dir, "README.md"), "utf8") === "hello\n", "合并前主目录不该变");
+	const localFiles = [".pi/steward/approval.json", ".pi/steward-locks/task.sqlite", ".steward/board.md"];
+	for (const file of localFiles) {
+		mkdirSync(join(record.path, file, ".."), { recursive: true });
+		writeFileSync(join(record.path, file), "local state fixture\n");
+	}
+	wt.git(record.path, ["add", "--", localFiles[0]], false);
+	writeFileSync(join(record.path, ".pi/project-rules.md"), "project configuration\n");
 	const inspected = wt.mergeStat(record.path, record.base);
 	assert(/README.md/.test(inspected.summary) || /README/.test(inspected.diff), "验收应能看到改了什么");
+	assert(!`${inspected.summary}\n${inspected.diff}`.includes("local state fixture") && localFiles.every((file) => !inspected.summary.includes(file)), "预览应排除已暂存和未跟踪的 Steward 状态");
 	const merged = wt.mergeWorktree(record);
 	assert(merged.ok, `合并应成功：${JSON.stringify(merged)}`);
 	assert(readFileSync(join(dir, "README.md"), "utf8") === "隔离里改完\n", "合并后主目录应有成员的改动");
+	assert(existsSync(join(dir, ".pi/project-rules.md")), "其它项目 .pi 文件仍应合并");
+	const tracked = wt.git(dir, ["ls-files"]).stdout;
+	assert(localFiles.every((file) => !tracked.includes(file)), "本地 Steward 状态不能进入主分支");
 	const cleaned = wt.removeWorktree(record);
 	assert(cleaned.ok, `清理应成功：${JSON.stringify(cleaned)}`);
 	assert(!existsSync(record.path), "worktree 目录应删除");
 	assert(!wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "临时分支应删除");
 	assert(wt.git(dir, ["worktree", "list"]).stdout.split("\n").length === 1, "git worktree list 不该留幽灵");
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：分支已有 Steward 状态的历史时拒绝自动合并", () => {
+	const dir = freshRepo("wt-state-history");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-state-history" });
+		const file = ".pi/steward/approval.json";
+		mkdirSync(join(record.path, file, ".."), { recursive: true });
+		writeFileSync(join(record.path, file), "committed local state fixture\n");
+		wt.git(record.path, ["add", "--", file], false);
+		wt.git(record.path, ["commit", "-m", "local state fixture"], false);
+		wt.git(record.path, ["rm", "--", file], false);
+		wt.git(record.path, ["commit", "-m", "remove local state fixture"], false);
+		writeFileSync(join(record.path, "README.md"), "keep for review\n");
+		const result = wt.mergeWorktree(record);
+		assert(!result.ok && result.reason.includes("Steward 状态"), "即使后来删除状态文件，合并也不能带入含状态的提交历史");
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === record.baseCommit, "拒绝后主分支保持原样");
+		assert(readFileSync(join(record.path, "README.md"), "utf8") === "keep for review\n", "保留工作树供处理");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 await check("worktree：冲突时保留现场并上报，不静默丢弃", () => {

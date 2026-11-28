@@ -11,6 +11,7 @@ import { withStateLock } from "./lock.js";
 export const STEWARD_DIR = ".pi/steward";
 /** 兼容旧位置：老项目里已经有 `.steward/`，读的时候先看新位置、再看老位置。 */
 export const LEGACY_STEWARD_DIR = ".steward";
+export const STEWARD_LOCK_DIR = ".pi/steward-locks";
 
 /**
  * 状态目录内的布局。
@@ -63,7 +64,7 @@ export function stewardPaths(root: string): StewardPaths {
 	const base = stewardRoot(root);
 	return {
 		root: base,
-		locks: join(root, ".pi", "steward-locks"),
+		locks: join(root, STEWARD_LOCK_DIR),
 		agents: join(base, "agents"),
 		team: join(base, "team.json"),
 		status: join(base, "status"),
