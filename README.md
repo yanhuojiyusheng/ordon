@@ -21,6 +21,8 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
 /steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
+/steward stop w1                # 按成员名或代号停止在跑和排队的任务
+/steward stop all               # 停止所有成员的任务，保留成员与会话
 /steward cost                   # 每成员累计 token 与费用
 /steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置

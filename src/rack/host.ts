@@ -504,6 +504,7 @@ export class RackPool implements Host {
 	/** 成员 → 任务级工作目录（并行写任务的 worktree）。 */
 	private memberDirs = new Map<string, MemberDirectory>();
 	private bindingChanges = new Map<string, Promise<unknown>>();
+	private promptPermits = new Map<string, AbortController>();
 	private rolesToRefresh = new Set<string>();
 	private closed = false;
 	private shutdownPromise: Promise<void> | undefined;
@@ -761,10 +762,22 @@ export class RackPool implements Host {
 		await rack.send({ type: "say", name, text }, 30_000);
 	}
 
-	async prompt(name: string, text: string): Promise<string> {
-		const rack = await this.ensureMember(name);
-		const data = await rack.send({ type: "prompt", name, text });
+	private async sendPrompt(name: string, text: string, streaming?: "followUp", deliveryId?: string): Promise<string> {
+		let permit = this.promptPermits.get(name);
+		if (!permit) {
+			permit = new AbortController();
+			this.promptPermits.set(name, permit);
+		}
+		const rack = await this.ensureMember(name, permit.signal);
+		permit.signal.throwIfAborted();
+		const data = await rack.send(deliveryId
+			? { type: "handover", name, text, deliveryId }
+			: { type: "prompt", name, text, streaming });
 		return String(data.text ?? "");
+	}
+
+	prompt(name: string, text: string): Promise<string> {
+		return this.sendPrompt(name, text);
 	}
 
 	/**
@@ -773,12 +786,8 @@ export class RackPool implements Host {
 	 * 与 `prompt()` 的差别只有 `streaming:"followUp"`：不带这个参数时，
 	 * 会话在流式期间会直接抛 `Agent is already processing…`。
 	 */
-	async insert(name: string, text: string, deliveryId?: string): Promise<string> {
-		const rack = await this.ensureMember(name);
-		const data = await rack.send(deliveryId
-			? { type: "handover", name, text, deliveryId }
-			: { type: "prompt", name, text, streaming: "followUp" });
-		return String(data.text ?? "");
+	insert(name: string, text: string, deliveryId?: string): Promise<string> {
+		return this.sendPrompt(name, text, "followUp", deliveryId);
 	}
 
 	/**
@@ -845,9 +854,16 @@ export class RackPool implements Host {
 	}
 
 	async abort(name: string): Promise<void> {
+		// 也撤销尚在等待会话建立的通知和交接，避免停活后立即开新回合。
+		this.promptPermits.get(name)?.abort(new Error(`${name} 的任务已停止`));
+		this.promptPermits.delete(name);
 		const rack = this.racks.get(this.memberRack.get(name) ?? "");
-		if (!rack) return;
-		await rack.sendIfUp({ type: "abort", name }).catch(() => {});
+		if (!rack?.isUp) return;
+		try {
+			await rack.sendIfUp({ type: "abort", name });
+		} catch (error) {
+			if (rack.isUp) throw error;
+		}
 	}
 
 	async alive(name: string): Promise<boolean> {
@@ -893,6 +909,7 @@ export class RackPool implements Host {
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
 		this.rolesToRefresh.delete(member);
+		this.promptPermits.delete(member);
 		this.memberSession.delete(member);
 		this.memberRole.delete(member);
 		this.memberDirs.delete(member);
@@ -912,6 +929,8 @@ export class RackPool implements Host {
 	shutdownAndWait(): Promise<void> {
 		if (this.shutdownPromise) return this.shutdownPromise;
 		this.closed = true;
+		for (const permit of this.promptPermits.values()) permit.abort(new Error("rack pool is closed"));
+		this.promptPermits.clear();
 		for (const rack of this.racks.values()) this.failWaiters("rack pool is closed", rack.name);
 		this.shutdownPromise = Promise.allSettled([...this.racks.values()].map((rack) => rack.shutdown()))
 			.then((results) => {

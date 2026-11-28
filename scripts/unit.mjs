@@ -110,13 +110,12 @@ const freshProject = (tag) => {
 };
 
 /**
- * 走一遍「用户批准」的那条路：首批雇佣不再弹框，而是落一份申请等用户处理。
- *
- * 本文件只额外导入了 loadTeam/saveTeam，审批走的是真实现（`runtime.approveHire()`）。
+ * 无终端的测试直接批准实际生成的申请，小团队免审时使用入册结果。
  */
 const hireApproved = async (runtime, inputs) => {
-	await runtime.hire(inputs);
-	return runtime.approveHire();
+	const result = await runtime.hire(inputs);
+	const request = result.ok ? undefined : runtime.pendingApproval();
+	return request ? runtime.approveHire(request.id) : result;
 };
 
 // ---- codename 校验 ----
@@ -2942,7 +2941,7 @@ await check("worktree：同成员连续接活串行换目录，运行中不能�
 		runtime.writers.set("t-other", "w2");
 		runtime.pool.runTask = async (name, text) => {
 			observed.push({ text, dir: runtime.pool.memberDir(name) });
-			if (text === "first") {
+			if (text === "[from boss]\nfirst") {
 				entered.resolve();
 				await release.promise;
 			}
@@ -3915,6 +3914,72 @@ await check("暂离：晚到的任务结算不写报告也不回执", async () =
 		await running.promise;
 		assert((await runtime.fire(["w1"])).ok, "暂离应完成");
 		assert(!existsSync(task.reportPath) && receipts.length === 0, "叫停后晚到的答复不应落盘或投递");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("停止：按成员或全员取消在跑和排队的任务，保留会话", async () => {
+	const { dir, paths, team } = freshProject("stop-members");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩" }, { name: "w2", codename: "小满" }]);
+	saveTeam(paths, team);
+	const roster = JSON.stringify(loadTeam(paths));
+	const receipts = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
+	const aborts = [];
+	const running = new Map();
+	const notices = [];
+	let newTask = false;
+	runtime.pool.abort = async (name) => { aborts.push(name); };
+	runtime.pool.runTask = async (name, _text, _timeout, signal) => {
+		if (newTask) return { status: "done", text: "重新接活成功" };
+		running.set(name, signal);
+		return new Promise((resolve) => {
+			signal.addEventListener("abort", () => resolve({ status: "done", text: "迟到的答复" }), { once: true });
+		});
+	};
+	const command = (args) => runStewardCommand(args, {
+		runtime, ui: { enter() {}, refresh() {} },
+		ctx: { cwd: dir, ui: { notify: (text, level) => notices.push({ text, level }) } },
+	});
+	try {
+		runtime.start();
+		runtime.focusOn("w1");
+		const session = runtime.pool.sessionOf("w1");
+		const stopped = await runtime.talk("w1", "在跑的活");
+		const queued = await runtime.talk("w1", "排队的活");
+		const other = await runtime.talk("w2", "另外一人正在跑");
+		await new Promise((resolve) => setImmediate(resolve));
+		await command("stop 阿岩");
+		assert(aborts.join(",") === "w1" && running.get("w1")?.aborted, "按代号应只停止对应成员");
+		assert(!running.get("w2")?.aborted && runtime.focus === "w1", "其他成员和当前焦点保持原样");
+		assert(runtime.tracker.get("w1")?.state === "idle", "停止后应回到 idle");
+		await command("stop all");
+		assert(running.get("w2")?.aborted && runtime.tracker.get("w2")?.state === "idle", "stop all 应停止剩余任务");
+		assert((await runtime.settlePending(1000)).abandoned.length === 0, "排队的任务应取消");
+		assert([stopped, queued, other].every((task) => !existsSync(task.reportPath)) && receipts.length === 0, "取消的任务不能发迟到回执");
+		assert(notices.every(({ level }) => level === "info"), "成功停止应给出确认");
+		assert(JSON.stringify(loadTeam(paths)) === roster && runtime.pool.sessionOf("w1") === session, "花名册和会话必须保留");
+		newTask = true;
+		const next = await runtime.talk("w1", "再接一单");
+		await runtime.settlePending(1000);
+		assert(readFileSync(next.reportPath, "utf8").includes("重新接活成功"), "停止的成员应能再次接活");
+
+		const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1 });
+		const connecting = Promise.withResolvers();
+		let sent = false;
+		pool.ensureMember = async () => {
+			await connecting.promise;
+			return { send: async () => { sent = true; return {}; } };
+		};
+		const followUp = pool.insert("w1", "等待连接的通知").catch((error) => error);
+		await pool.abort("w1");
+		connecting.resolve();
+		assert((await followUp) instanceof Error && !sent, "停止应取消等待连接后才发出的通知");
+		await pool.insert("w1", "停活之后收到的新通知");
+		assert(sent, "新通知应能正常发出");
+		await pool.shutdownAndWait();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });

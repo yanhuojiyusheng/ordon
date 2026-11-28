@@ -24,6 +24,7 @@ const SUBCOMMANDS = new Set([
 	"status",
 	"hire",
 	"fire",
+	"stop",
 	"cost",
 	"clear",
 	"wipe",
@@ -192,6 +193,7 @@ export interface StewardCommandDeps {
 		setTask(task: string | undefined): void;
 		hire(inputs: Array<{ name: string; codename?: string; role: ReturnType<typeof parseRole>; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
+		stopWork(target: string): Promise<{ ok: boolean; message: string }>;
 		pendingApproval(): HireRequest | undefined;
 		// 部门：只有 boss 能建部、换部长（部长必须已在岗）。
 		createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string }>;
@@ -565,6 +567,15 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						rows.map((row) => `${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}`).join("\n"),
 						"info",
 					);
+					return;
+				}
+				case "stop": {
+					if (!restText) {
+						ctx.ui.notify("用法：/steward stop <成员名|代号|all>", "warning");
+						return;
+					}
+					const result = await runtime.stopWork(restText);
+					ctx.ui.notify(result.message, result.ok ? "info" : "error");
 					return;
 				}
 				case "fire": {

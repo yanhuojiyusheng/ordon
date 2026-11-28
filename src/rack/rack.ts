@@ -237,6 +237,9 @@ interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	busy: boolean;
+	stopping?: boolean;
+	stopVersion?: number;
+	preflights: Set<Promise<void>>;
 	/**
 	 * 还没回执的派活：promptId → 它的原文与投递时的消息下标。
 	 *
@@ -411,7 +414,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
 		existing?.session.dispose();
 		existing?.checkout?.db.close();
-		sessions.set(name, { name, session, busy: false, inflight: new Map(), generation, cwd, checkout });
+		sessions.set(name, { name, session, busy: false, preflights: new Set(), inflight: new Map(), generation, cwd, checkout });
 	} catch (error) {
 		session?.dispose();
 		checkout?.db.close();
@@ -519,8 +522,56 @@ async function changeSession(name: string, change: () => Promise<void>): Promise
 	}
 }
 
+/** 停活时还要等待 Pi 正在准备的输入，避免它在取消后才进入会话。 */
+function submitPrompt(entry: SessionEntry, text: string, options: NonNullable<Parameters<SessionEntry["session"]["prompt"]>[1]>): Promise<void> {
+	if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+	let signalReady!: () => void;
+	const ready = new Promise<void>((resolve) => { signalReady = resolve; });
+	const endPreflight = () => {
+		entry.preflights.delete(ready);
+		signalReady();
+	};
+	entry.preflights.add(ready);
+	return entry.session.prompt(text, {
+		...options,
+		preflightResult: (disposition) => {
+			endPreflight();
+			options.preflightResult?.(disposition);
+		},
+	}).finally(endPreflight);
+}
+
+async function abortMember(entry: SessionEntry): Promise<void> {
+	if (entry.stopping) throw new Error(`${entry.name} 正在停活`);
+	entry.stopping = true;
+	entry.stopVersion = (entry.stopVersion ?? 0) + 1;
+	const cancelledIds = [...entry.inflight.keys()];
+	entry.inflight.clear();
+	const { session } = entry;
+	try {
+		session.clearQueue();
+		const aborting = session.abort();
+		if (entry.preflights.size === 0) {
+			await aborting;
+		} else {
+			// Pi 的输入钩子和鉴权可能仍在异步准备这条消息。准备结束后再取消一次。
+			const abortPreflights = Promise.all([...entry.preflights]).then(async () => {
+				session.clearQueue();
+				await session.abort();
+			});
+			await Promise.all([aborting, abortPreflights]);
+		}
+		entry.busy = false;
+	} finally {
+		entry.stopping = false;
+		for (const id of cancelledIds) {
+			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation, id, error: "任务已停止" } });
+		}
+	}
+}
+
 /** 交接以已写进会话文件的消息为凭证。重试时复用该凭证。 */
-async function receiveHandover(entry: SessionEntry, deliveryId: string, text: string): Promise<void> {
+async function receiveHandover(entry: SessionEntry, stopVersion: number | undefined, deliveryId: string, text: string): Promise<void> {
 	const { session, name } = entry;
 	const file = session.sessionFile;
 	if (!file) throw new Error("交接需要可持久化的成员会话");
@@ -533,6 +584,7 @@ async function receiveHandover(entry: SessionEntry, deliveryId: string, text: st
 	});
 	await session.waitForIdle();
 	if (sessions.get(name) !== entry) throw new Error(`session changed: ${name}`);
+	if (entry.stopVersion !== stopVersion || entry.stopping) throw new Error(`${name} 的任务已停止`);
 	if (received()) return;
 	let unsubscribe: (() => void) | undefined;
 	try {
@@ -543,7 +595,7 @@ async function receiveHandover(entry: SessionEntry, deliveryId: string, text: st
 					queueMicrotask(() => { if (received()) resolve(); });
 				}
 			});
-			void session.prompt(marker + text, { source: "extension", expandPromptTemplates: false }).then(
+			void submitPrompt(entry, marker + text, { source: "extension", expandPromptTemplates: false }).then(
 				() => received() ? resolve() : reject(new Error("交接消息未写入成员会话")),
 				(error: unknown) => received() ? resolve() : reject(error),
 			);
@@ -570,14 +622,26 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const name = String(cmd.name);
 				const deliveryId = String(cmd.deliveryId ?? "");
 				if (!deliveryId) throw new Error("missing handover id");
-				await changeSession(name, () => receiveHandover(requireSession(name), deliveryId, String(cmd.text ?? "")));
+				const previous = sessions.get(name);
+				const stopVersion = previous?.stopVersion;
+				if (previous?.stopping) throw new Error(`${name} 正在停活`);
+				await changeSession(name, () => {
+					if (previous?.stopVersion !== stopVersion) throw new Error(`${name} 的任务已停止`);
+					const entry = requireSession(name);
+					return receiveHandover(entry, entry.stopVersion, deliveryId, String(cmd.text ?? ""));
+				});
 				reply(id, true);
 				return;
 			}
 			case "prompt": {
 				const name = String(cmd.name);
+				const previous = sessions.get(name);
+				const stopVersion = previous?.stopVersion;
+				if (previous?.stopping) throw new Error(`${name} 正在停活`);
 				await sessionChanges.get(name);
+				if (previous?.stopVersion !== stopVersion) throw new Error(`${name} 的任务已停止`);
 				const entry = requireSession(name);
+				if (entry.stopping) throw new Error(`${name} 正在停活`);
 				const wasBusy = entry.busy;
 				entry.busy = true;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
@@ -598,7 +662,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					let accepted = false;
 					try {
 						let handled = false;
-						await entry.session.prompt(String(cmd.text ?? ""), {
+						await submitPrompt(entry, String(cmd.text ?? ""), {
 							streamingBehavior: streaming,
 							preflightResult: (disposition) => {
 								handled = disposition === "handled";
@@ -613,7 +677,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						// 跟踪式派活已经回过 ack 了，这里只能把失败通知出去。
 						// 必须带 error：不带就等于「跑完了但没说话」，前台会记成 unknown/成功（H4）。
 						if (promptId) {
-							entry.inflight.delete(promptId);
+							if (!entry.inflight.delete(promptId)) return;
 							send({
 								type: "event",
 								name: entry.name,
@@ -627,9 +691,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			}
 			case "abort": {
-				const entry = requireSession(String(cmd.name));
-				await entry.session.abort();
-				entry.busy = false;
+				const entry = sessions.get(String(cmd.name));
+				if (entry) await abortMember(entry);
 				reply(id, true);
 				return;
 			}

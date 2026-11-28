@@ -186,7 +186,7 @@ export class StewardRuntime {
 	approval: HireRequest | undefined;
 	private approvalDialog: AbortController | undefined;
 	private pending = new Map<string, QueuedTask>();
-	private departing = new Set<string>();
+	private stoppingMembers = new Set<string>();
 	private sendingHandovers = new Map<string, Promise<number>>();
 	private stopped = false;
 	/** 在途的写任务（并行写判定用：已有写任务在跑 → 再来的写任务要隔离）。
@@ -259,7 +259,7 @@ export class StewardRuntime {
 		this.tracker.start();
 		this.pool.onMemberEvent((member, event) => {
 			const generation = typeof event.generation === "number" ? event.generation : undefined;
-			if (this.stopped || this.departing.has(member)) return;
+			if (this.stopped || this.stoppingMembers.has(member)) return;
 			if (event.kind === "delegate" || event.kind === "note" || event.kind === "take" || event.kind === "report") {
 				const sender = this.reload().members[member];
 				if (!sender || sender.name === "boss" || generation !== (sender.generation ?? 1)) return;
@@ -454,7 +454,7 @@ export class StewardRuntime {
 	private handoverManager(department: string): Member | undefined {
 		const team = this.reload();
 		const name = team.departments.find((dept) => dept.name === department)?.manager;
-		return name && !this.departing.has(name) ? team.members[name] : undefined;
+		return name && !this.stoppingMembers.has(name) ? team.members[name] : undefined;
 	}
 
 	private deliverHandover(department: string): Promise<number> {
@@ -798,38 +798,54 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 停下某个成员手上的活：在跑的 abort，排队等的不再投递。
-	 *
-	 * 只 abort 进程不做这一步，队列里的那几条还会在 runTask 返回后继续投出去 ——
-	 * 「人已经停了、活还在派」正是产品规则要挡的。
+	 * 停下成员手上的活，先撤销运行中和排队的任务，再请求 rack 停止会话。
+	 * 停活尚未确认时阻止新任务进入。
 	 */
 	private async stopMemberWork<T>(names: string[], finish: (cancelled: number) => T): Promise<T> {
-		const targets = new Set(names);
 		const snapshots = names.map((name) => {
-			if (this.departing.has(name)) throw new Error(`${name} 正在暂离`);
+			this.assertOpen(name);
 			const member = this.team.members[name];
 			if (!member) throw new Error(`unknown member: ${name}`);
 			return member;
 		});
-		for (const name of names) this.departing.add(name);
+		for (const name of names) this.stoppingMembers.add(name);
 		try {
-			const cancelled = this.cancelTasks(targets);
-			await Promise.all(names.map(async (name) => {
+			const cancelled = this.cancelTasks(new Set(names));
+			const results = await Promise.allSettled(names.map(async (name) => {
 				await this.pool.abort(name);
-				if (!this.stopped) await this.releaseWorktree(name);
+				if (this.stopped) return;
+				await this.releaseWorktree(name);
+				const state = this.tracker.get(name)?.state;
+				if (state === "running" || state === "stuck" || state === "waiting") this.tracker.finish(name, "已停止");
 			}));
 			if (this.stopped) throw new Error("steward 已关闭");
+			const failures = results.flatMap((result, index) => result.status === "rejected"
+				? [`${names[index]}：${(result.reason as Error).message}`] : []);
+			if (failures.length) throw new Error(`未能确认停活：${failures.join("、")}`);
 			const team = this.reload();
 			for (const snapshot of snapshots) {
 				const member = team.members[snapshot.name];
 				if (!member || member.generation !== snapshot.generation || member.department !== snapshot.department || member.role !== snapshot.role) {
-					throw new Error(`${snapshot.name} 的花名册已变化，请重新确认暂离名单`);
+					throw new Error(`${snapshot.name} 的花名册已变化，请重新确认成员名单`);
 				}
 			}
 			return finish(cancelled);
 		} finally {
-			for (const name of names) this.departing.delete(name);
+			for (const name of names) this.stoppingMembers.delete(name);
 		}
+	}
+
+	/** 取消当前任务，成员和会话仍可继续接活。 */
+	async stopWork(target: string): Promise<{ ok: boolean; message: string }> {
+		this.reload();
+		const all = target === "all";
+		const selected = all ? undefined : this.memberTarget(target, "stop");
+		if (selected && "message" in selected) return { ok: false, message: selected.message };
+		const names = selected ? [selected.member.name] : Object.keys(this.team.members).filter((name) => name !== "boss");
+		if (!names.length) return { ok: true, message: "没有成员任务可停止" };
+		const who = selected ? selected.member.codename : "全体成员";
+		return this.stopMemberWork(names, (cancelled) => ({ ok: true, message: `已停止${who}的工作（取消 ${cancelled} 条任务）` }))
+			.catch((error: Error) => ({ ok: false, message: error.message }));
 	}
 
 	/**
@@ -1034,7 +1050,7 @@ export class StewardRuntime {
 	canTakeUserInput(): boolean {
 		if (this.closing) return false;
 		const target = this.target;
-		if (!target || this.departing.has(target)) return false;
+		if (!target || this.stoppingMembers.has(target)) return false;
 		const member = this.team.members[target];
 		if (!member) return false;
 		return this.tracker.get(target)?.state !== "dead";
@@ -1358,7 +1374,7 @@ export class StewardRuntime {
 	}
 
 	private notifyStuck(status: MemberStatus): void {
-		if (this.closing || this.stopped || this.departing.has(status.name)) return;
+		if (this.closing || this.stopped || this.stoppingMembers.has(status.name)) return;
 		const member = this.reload().members[status.name];
 		if (!member) return;
 		const task = status.taskId ? this.pending.get(status.taskId) : undefined;
@@ -1391,7 +1407,7 @@ export class StewardRuntime {
 		const recipient = this.reload().members[route];
 		const department = meta.department ?? departmentOfVacated(loadHandover(this.paths), route);
 		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: route, taskId: meta.taskId, text };
-		if (recipient && !this.departing.has(route) && (meta.generation === undefined || recipient.generation === meta.generation)) {
+		if (recipient && !this.stoppingMembers.has(route) && (meta.generation === undefined || recipient.generation === meta.generation)) {
 			void this.pool.insert(route, text).catch(() => this.queueHandover(department, item));
 			return;
 		}
@@ -1414,11 +1430,11 @@ export class StewardRuntime {
 		if (department && saved) void this.deliverHandover(department);
 	}
 
-	/** 清理中和暂离中的成员不再接活。 */
+	/** 清理中和停活中的成员不再接活。 */
 	private assertOpen(target: string): void {
 		if (this.closing) throw new Error("steward 正在清理（/steward clear 进行中），不再接新任务");
 		if (this.stopped) throw new Error("steward 已关闭，不再接新任务");
-		if (this.departing.has(target)) throw new Error(`${target} 正在暂离，不再接新任务`);
+		if (this.stoppingMembers.has(target)) throw new Error(`${target} 正在停活，不再接新任务`);
 	}
 
 	/** 成员的对外称呼：codename 优先，缺了才退回 name。 */
@@ -1456,7 +1472,7 @@ export class StewardRuntime {
 		}
 		const department = sender.department;
 		const to = upOf(this.team, sender);
-		const recipient = to === "boss" || this.departing.has(to) ? undefined : this.team.members[to];
+		const recipient = to === "boss" || this.stoppingMembers.has(to) ? undefined : this.team.members[to];
 		const item = {
 			kind: "report" as const,
 			from,
@@ -1550,7 +1566,7 @@ export class StewardRuntime {
 	/** 给发起请求的那个成员会话投递结果。 */
 	private async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
 		const member = this.reload().members[actor.name];
-		if (!member || this.stopped || this.departing.has(actor.name) || member.generation !== actor.generation) return;
+		if (!member || this.stopped || this.stoppingMembers.has(actor.name) || member.generation !== actor.generation) return;
 		await this.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
 	}
 
@@ -1708,24 +1724,26 @@ export class StewardRuntime {
 			return { ok: true, who: "boss" };
 		}
 		this.reload();
-		// 报告 M12：switch 既要认内部 name（w1/docs），也要认代号（阿岩，模型和用户都爱这么叫）。
-		// 代号不是唯一键：重名时报错并要求用 name，而不是挑第一个（猜错人比报错更糟）。
-		let member = this.team.members[want];
-		if (!member) {
-			const byCodename = Object.values(this.team.members).filter((m) => m.codename === want);
-			if (byCodename.length > 1) {
-				const names = byCodename.map((m) => m.name).join("、");
-				return { ok: false, message: `代号「${want}」有 ${byCodename.length} 个人在用（${names}）：请用内部 name，例如 /steward switch ${byCodename[0]?.name}` };
-			}
-			member = byCodename[0];
-		}
-		if (!member) {
-			const known = this.members().join(", ") || "(none)";
-			return { ok: false, message: `没有这个成员：${want}（现有：${known}）` };
-		}
-		this.target = member.name;
+		const result = this.memberTarget(want, "switch");
+		if ("message" in result) return { ok: false, message: result.message };
+		this.target = result.member.name;
 		this.options.onChange?.();
-		return { ok: true, who: member.codename };
+		return { ok: true, who: result.member.codename };
+	}
+
+	/** 内部名优先，代号重名时要求用户明确选择。 */
+	private memberTarget(want: string, command: "switch" | "stop"): { member: Member } | { message: string } {
+		const byName = this.team.members[want];
+		if (byName) return { member: byName };
+		const byCodename = Object.values(this.team.members).filter((member) => member.codename === want);
+		if (byCodename.length > 1) {
+			const names = byCodename.map((member) => member.name).join("、");
+			return { message: `代号「${want}」有 ${byCodename.length} 个人在用（${names}）：请用内部 name，例如 /steward ${command} ${byCodename[0]?.name}` };
+		}
+		const [member] = byCodename;
+		if (member) return { member };
+		const known = Object.keys(this.team.members).join(", ") || "(none)";
+		return { message: `没有这个成员：${want}（现有：${known}）` };
 	}
 
 	/** 草案阶段。 */
