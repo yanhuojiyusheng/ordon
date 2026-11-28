@@ -6,6 +6,7 @@ import { withStateLock } from "../project/lock.js";
 import { agentFile, stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
+import { departmentLabel, groupByDepartment } from "../team/department.js";
 import type { BossDelivery } from "../team/types.js";
 import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
 import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
@@ -294,15 +295,13 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						if (!pending) ctx.ui.notify("团队为空", "info");
 						return;
 					}
-					ctx.ui.notify(
-						rows
-							.map(
-								(r) =>
-									`${r.codename}(${r.name}) · ${r.role}/${r.department || "boss 直属"} · ${r.state}${r.currentTool ? ` · ${r.currentTool}` : ""}`,
-							)
-							.join("\n"),
-						"info",
-					);
+					const lines = [...groupByDepartment(rows)].flatMap(([department, group]) => [
+						departmentLabel({ department }),
+						...group.map((row) =>
+							`  ${row.codename}(${row.name}) · ${row.role} · ${row.state}${row.currentTool ? ` · ${row.currentTool}` : ""}`,
+						),
+					]);
+					ctx.ui.notify(lines.join("\n"), "info");
 					return;
 				}
 				case "dept": {

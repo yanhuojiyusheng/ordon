@@ -37,6 +37,18 @@ export function departmentLabel(member: Pick<Member, "department">): string {
 	return dept ? `「${dept}」部门` : "boss 直属";
 }
 
+/** 按名单的既有顺序分组，部门内保留成员顺序。 */
+export function groupByDepartment<T extends Pick<Member, "department">>(rows: readonly T[]): Map<string, T[]> {
+	const groups = new Map<string, T[]>();
+	for (const row of rows) {
+		const key = departmentOf(row);
+		const group = groups.get(key);
+		if (group) group.push(row);
+		else groups.set(key, [row]);
+	}
+	return groups;
+}
+
 /** 找部门。 */
 export function departmentBy(team: Team, name: string): Department | undefined {
 	if (!name) return undefined;

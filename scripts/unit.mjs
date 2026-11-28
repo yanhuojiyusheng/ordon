@@ -1176,21 +1176,33 @@ await check("状态条：对话对象、团队人数、运行数都在第一行"
 	assert(member[0].includes("阿岩(w1)"), `成员视图没突出当前对象：${member[0]}`);
 });
 
-await check("状态条：空闲与运行成员都有绿色人名、状态和淡色输出", () => {
+await check("状态条：空闲与运行成员都有绿色人名、状态和淡色输出", async () => {
 	const rows = [
 		runRow("w1", "阿岩", { currentTool: "bash", preview: { text: "检查中", start: 0 } }),
-		runRow("w2", "小满", { state: "idle" }),
-		runRow("w3", "老周", { currentTool: "read" }),
+		runRow("w2", "小满", { department: "体验", role: "manager", state: "idle" }),
+		runRow("w3", "老周", { currentTool: "read", role: "reviewer" }),
+		runRow("w4", "小雨", { department: "", role: "planner", state: "idle" }),
 	];
 	const colors = [];
 	const panel = new PanelForTest({ lines: () => rows }, { fg(color, text) { colors.push([color, text]); return text; } });
 	const lines = panel.render(100);
-	assert(lines.length === 4, "三个人都应显示，各占一行");
+	assert(lines.length === 8, "三个分组标题和四位成员各占一行");
 	assert(lines[0].includes("2 运行"), "状态条应给出运行数");
-	assert(lines[1].includes("running · bash") && lines[2].includes("idle"), "左侧有状态和当前工具");
+	assert(lines[1].includes("core") && lines[2].includes("worker · running · bash") && lines[3].includes("reviewer"), "同部门成员相邻，每人显示职位和状态");
+	assert(lines[4].includes("体验") && lines[5].includes("manager · idle"), "另一部门有自己的名单");
+	assert(lines[6].includes("boss 直属") && lines[7].includes("planner"), "直属成员单独列出");
+	const narrow = panel.render(40);
+	assert(narrow.every((line) => visibleWidth(line) <= 40) && narrow[5].includes("manager · idle"), "窄窗也应给职位和状态留空间");
 	assert(rows.every((row) => colors.some(([color, name]) => color === "success" && name.includes(row.codename))), "每个人名都走绿色主题色");
 	assert(colors.some(([color, text]) => color === "dim" && text.endsWith("检查中")), "右侧预览应使用淡色");
 	assert(!lines.join(" ").includes("现在没人干活"), "空闲成员也有自己的行");
+	const notifications = [];
+	await runStewardCommand("status", {
+		runtime: { lines: () => rows, pendingApproval: () => undefined },
+		ctx: { ui: { notify: (text) => notifications.push(text) } },
+		reviewPendingHire: async () => {},
+	});
+	assert(/core[^\n]*\n[^\n]*阿岩[^\n]*worker[^\n]*\n[^\n]*老周[^\n]*reviewer/.test(notifications[0]), "完整名单也要按部门连续列出各人的职位");
 });
 
 await check("虚影：固定区域从右补字、从左退出，并保留最后一帧", () => {
@@ -3079,7 +3091,6 @@ await check("M13：注入块里只有工具名，没有参数", () => {
 // ---------------------------------------------------------------- M9：窄终端不超宽
 await check("M9：40 列下面板每一行都不超宽", () => {
 	const { StewardPanel } = uiModule;
-	const { displayWidth } = statusModule;
 	const rows = [
 		{
 			codename: "阿岩",
@@ -3100,7 +3111,7 @@ await check("M9：40 列下面板每一行都不超宽", () => {
 		const panel = new StewardPanel(runtime, theme);
 		for (const width of [40, 60, 120]) {
 			for (const line of panel.render(width)) {
-				assert(displayWidth(line) <= width, `${width} 列（focus=${focus ?? "无"}）下超宽（${displayWidth(line)}）：${line}`);
+				assert(visibleWidth(line) <= width, `${width} 列（focus=${focus ?? "无"}）下超宽（${visibleWidth(line)}）：${line}`);
 			}
 		}
 	}
