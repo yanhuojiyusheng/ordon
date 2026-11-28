@@ -1137,7 +1137,9 @@ await check("聚焦：流式输出只在原始换行处分行，工具开始时�
 	assert(JSON.stringify(tracker.get("w1").recent) === JSON.stringify(["核对 README.md。", ""]), "标点和跨批次 CRLF 必须保留原来的排版");
 	assert(tracker.get("w1").lastText === "  - 第一项！", "正写的行保留缩进和标点");
 	tracker.observe("w1", { kind: "tool_start", tool: "edit" });
-	assert(tracker.get("w1").recent.at(-1) === "  - 第一项！" && !tracker.get("w1").lastText, "旧行只收进历史一次");
+	const afterTool = tracker.get("w1");
+	assert(afterTool.recent.filter((line) => line === "  - 第一项！").length === 1, "旧行只收进历史一次");
+	assert(afterTool.recent.at(-1) === "$ edit" && !afterTool.lastText, "工具详情接在已完成的输出之后");
 	tracker.observe("w1", { kind: "text_delta", text: "  - 第二项。" });
 	tracker.finish("w1");
 	assert(tracker.get("w1").recent.at(-1) === "  - 第二项。" && !tracker.get("w1").lastText, "结束后只显示已完成的行");
@@ -1248,6 +1250,16 @@ await check("状态条：空闲与运行成员都有绿色人名、状态和淡�
 		reviewPendingHire: async () => {},
 	});
 	assert(/core[^\n]*\n[^\n]*1\. 阿岩[^\n]*worker[^\n]*\n[^\n]*2\. 老周[^\n]*reviewer/.test(notifications[0]), "完整名单复用面板的编号与分组顺序");
+});
+
+await check("状态条：部门标题、成员和省略提示共用名单行数上限", () => {
+	const rows = Array.from({ length: 12 }, (_, i) => runRow(`w${i}`, `成员${i}`, { department: `部门${i}` }));
+	const partial = panelOf(rows, undefined).render(56);
+	assert(partial.length <= 13, "概览下面的名单最多 12 行，包含部门标题和省略提示");
+	assert(partial[1].includes("部门0") && partial[2].includes("1. "), "每个显示的部门标题都要有对应成员");
+	assert(partial.at(-2).includes("5. ") && partial.at(-1).includes("另有 7 位成员"), "裁切时保持原编号并标明隐藏人数");
+	const full = panelOf(rows.slice(0, 6), undefined).render(56);
+	assert(full.length === 13 && full.at(-1).includes("6. "), "刚好放下时不需要预留省略行");
 });
 
 await check("虚影：固定区域从右补字、从左退出，并保留最后一帧", () => {
@@ -1419,7 +1431,8 @@ await check("聚焦：switch 后保留段落和代码缩进，工具开始后不
 	assert(lines.slice(6, 10).join("\n") === "  先看 README.md。\n  \n  ```ts\n▸   run();", `切换后应保留输出格式：${JSON.stringify(lines)}`);
 	runtime.tracker.observe("lin", { kind: "tool_start", tool: "edit" });
 	lines = panel.render(80);
-	assert(lines[9] === "    run();" && lines.filter((line) => line.includes("run();")).length === 1, "工具开始后上一行只显示一次，实时标记消失");
+	const fence = lines.indexOf("  ```ts");
+	assert(fence >= 0 && lines[fence + 1] === "    run();" && lines[fence + 2] === "  $ edit", `工具详情追加在上一行之后，实时标记消失：${JSON.stringify(lines)}`);
 	runtime.stop();
 });
 
