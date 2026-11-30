@@ -1084,9 +1084,12 @@ export class StewardRuntime {
 		this.announceToBoss(messageFrom("user", text));
 	}
 
-	/** 把消息送进 boss 会话。 */
-	announceToBoss(text: string): void {
-		this.options.deliverToBoss(text, this.config.bossDelivery);
+	/** 把消息送进 boss 会话；`auto` 模式下仅紧急消息（失败/阻塞/卡死）立刻插入，常规完工排队交付。 */
+	announceToBoss(text: string, urgent = false): void {
+		const mode: BossDelivery = this.config.bossDelivery === "auto"
+			? (urgent ? "steer" : "queue")
+			: this.config.bossDelivery;
+		this.options.deliverToBoss(text, mode);
 	}
 
 	/** 派活时记录实际说话人，并按需拼装结构化派活契约与目标符号轮廓。回执仍按派活来源路由。 */
@@ -1438,6 +1441,7 @@ export class StewardRuntime {
 				taskId,
 				department: pending.assignerDepartment,
 				generation: pending.assignerGeneration,
+				urgent: Boolean(error || cleanupWarning),
 			});
 		}
 	}
@@ -1456,16 +1460,26 @@ export class StewardRuntime {
 			taskId: status.taskId,
 			department: task?.assignerDepartment,
 			generation: task?.assignerGeneration,
+			urgent: true,
 		});
 	}
 
+	/**
+	 * 回执和任务告警的逐级投递。
+	 *
+	 * - `boss`：走 `deliverToBoss`，照旧变成 boss 对话里的一条 `[reply from X]`；
+	 * - 成员（派活的主管）：以 `pool.insert` 推进它的会话（followUp），空闲时会**立刻醒来**
+	 *   把回执读进去、汇总后再 report 上来 —— 这就是「谁派的活回执先回给谁」。
+	 *   用 `say` 只写不醒，空闲主管会一直不汇总，回执就掉在半路（审计指出）。
+	 * - 收件人中途被开除：退回 boss，别让回执掉进空洞。
+	 */
 	deliverReceipt(
 		route: string,
 		text: string,
-		meta: { from?: string; taskId?: string; department?: string; generation?: number } = {},
+		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
 	): void {
 		if (route === "boss") {
-			this.announceToBoss(text);
+			this.announceToBoss(text, meta.urgent === true);
 			return;
 		}
 		const recipient = this.reload().members[route];
@@ -1531,7 +1545,7 @@ export class StewardRuntime {
 		const escalate = event.escalate && (sender.role === "reviewer" || sender.role === "planner");
 		const from = sender.codename;
 		if (escalate || !sender.department || sender.role === "manager") {
-			this.announceToBoss(`[reply from ${from}] (${escalate ? "越级上报" : "上报给 boss"})\n${event.text}`);
+			this.announceToBoss(`[reply from ${from}] (${escalate ? "越级上报" : "上报给 boss"})\n${event.text}`, true);
 			return;
 		}
 		const department = sender.department;

@@ -352,13 +352,12 @@ export default function (pi: ExtensionAPI) {
 				cwd: ctx.cwd,
 				sessionId: runtimeSessionId,
 				requestHireApproval: (request, signal) => hireApprovalDialog(lastCtx ?? ctx, request, signal),
-				deliverToBoss: (text, delivery: BossDelivery = "steer") => {
+				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
 					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
 					// sendUserMessage 是同步投递；会话已换掉时它自己会抛，这里兜住异常即可。
 					try {
-						// steer = 立即插进当前回合（默认）；queue = 等 boss 这一轮跑完再给。
-						// 用户希望「某某回来了」能当场看到，而不是变成一行 Follow-up: 排队提示。
-						pi.sendUserMessage(text, { deliverAs: delivery === "queue" ? "followUp" : "steer" });
+						// steer = 立即插进当前回合；queue/auto 默认等本轮结束再给（紧急情况由运行时切 steer）。
+						pi.sendUserMessage(text, { deliverAs: delivery === "steer" ? "steer" : "followUp" });
 					} catch {
 						// 没有收件人（会话已关闭/切换）：丢掉这条回复，别让后台任务崩掉进程。
 					}

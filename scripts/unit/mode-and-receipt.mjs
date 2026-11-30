@@ -1,7 +1,9 @@
 import {
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	tmpdir,
@@ -21,6 +23,8 @@ import {
 	stewardPaths,
 	stripComments,
 } from "./lib/context.mjs";
+
+const { StewardRuntime } = runtimeModule;
 
 // ---------------------------------------------------------------- M5：回执不触发新一轮
 await check("M5：回执走追加（不触发模型）；答复切片只认 user 轮", async () => {
@@ -115,4 +119,146 @@ await check("M11：笔记真的随下一次任务带进去（不是只落盘）"
 	assert(withNote.includes("别动前两行") && withNote.endsWith("把错字修掉"), `笔记与任务拼错了：${withNote}`);
 	assert(withNotes(undefined, "把错字修掉") === "把错字修掉", "没有笔记时不该加空标签");
 	assert(withNotes("   ", "把错字修掉") === "把错字修掉", "空白笔记也不该加标签");
+});
+
+await check("代码地图：buildRepoSkeleton 与 extractFileOutlines 提取符号并拦截越界路径", async () => {
+	const { buildRepoSkeleton, extractFileOutlines, writeRepoSkeleton } = await load("workflow/repo-map.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-map-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		mkdirSync(join(dir, ".git"), { recursive: true });
+		mkdirSync(join(dir, "node_modules/pkg"), { recursive: true });
+		writeFileSync(join(dir, "src/auth.ts"), "export interface Token {\n  id: string;\n}\nexport function verifyToken(t: string) {\n  return Boolean(t);\n}\n", "utf8");
+		writeFileSync(join(dir, ".git/HEAD"), "ref: refs/heads/main\n", "utf8");
+		writeFileSync(join(dir, "node_modules/pkg/index.js"), "export function ignored() {}\n", "utf8");
+
+		const skeleton = buildRepoSkeleton(dir);
+		assert(skeleton.includes("src/: auth.ts (Token, verifyToken)"), `骨架应提取导出符号：${skeleton}`);
+		assert(!skeleton.includes(".git") && !skeleton.includes("node_modules"), "骨架应忽略 .git 与 node_modules");
+
+		const outlines = extractFileOutlines(dir, ["src/auth.ts", "../etc/passwd"]);
+		assert(outlines.includes("src/auth.ts (6 行): L1 export interface Token | L4 export function verifyToken"), `局部轮廓应含行号：${outlines}`);
+		assert(!outlines.includes("passwd"), "不得提取仓库外路径");
+
+		const mapFile = writeRepoSkeleton(stewardPaths(dir));
+		assert(mapFile && readFileSync(mapFile, "utf8").includes("verifyToken"), "writeRepoSkeleton 应写出 .pi/steward/map.md");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager 透传结构化字段", async () => {
+	const { formatTaskBrief } = await load("workflow/brief.js");
+	const { createMemberTools } = await load("tools/member/index.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-brief-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src/api.ts"), "export function fetchUser() {}\n", "utf8");
+
+		assert(formatTaskBrief("只改错字", undefined, dir) === "只改错字", "无契约时保持原文");
+		const briefText = formatTaskBrief("补上校验", {
+			files: ["src/api.ts"],
+			context: "已核实入口在 fetchUser",
+			boundaries: "只改 src/api.ts，不要动测试",
+			verify: "pnpm typecheck",
+		}, dir);
+		assert(briefText.includes("[派活契约]"), "应包含派活契约段");
+		assert(briefText.includes("入口路径：src/api.ts") && briefText.includes("已知结论：已核实入口在 fetchUser"), "应拼装契约字段");
+		assert(briefText.includes("操作边界：只改 src/api.ts") && briefText.includes("验收方式：pnpm typecheck"), "应拼装边界与验收");
+		assert(briefText.includes("<steward-map>") && briefText.includes("L1 export function fetchUser"), `应附带目标符号轮廓：${briefText}`);
+
+		const events = [];
+		const [talkTool] = createMemberTools(["talk"], 2, "manager", (event) => { events.push(event); return true; }, () => {});
+		await talkTool.execute("c1", {
+			target: "w1",
+			task: "修接口",
+			files: ["src/api.ts"],
+			context: "已查明入参为 string",
+			boundaries: "勿改返回值",
+			verify: "pnpm unit",
+		});
+		assert(events[0]?.files?.[0] === "src/api.ts" && events[0]?.verify === "pnpm unit", "manager talk 应透传结构化字段");
+
+		const team = loadTeam(stewardPaths(dir));
+		hireMembers(team, stewardPaths(dir), [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		saveTeam(stewardPaths(dir), team);
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const sent = [];
+		runtime.pool.runTask = async (_name, text) => { sent.push(text); return { status: "done", text: "ok" }; };
+		runtime.pool.insert = async () => "";
+		await runtime.handleDelegate({ name: "m1", generation: 1 }, events[0]);
+		await runtime.settlePending(1000);
+		assert(sent[0]?.includes("[派活契约]") && sent[0]?.includes("L1 export function fetchUser"), `manager 派活应把契约与轮廓送达 worker：${sent[0]}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("回执摘要：长答复抽取结构化要点并指路报告，短答复原样保留", async () => {
+	const { summarizeReceipt } = await load("workflow/report.js");
+	assert(summarizeReceipt("改完了，diff 一行", undefined, "t-1", "t-1.md") === "改完了，diff 一行", "短答复应原样保留");
+	assert(summarizeReceipt("", "timeout", "t-1", "t-1.md").includes("[task t-1 failed] timeout"), "失败应带 taskId 与错误");
+	const longReply = [
+		"结论：已修复并发锁问题",
+		"改动文件：src/workflow/runtime.ts",
+		"验证：pnpm typecheck 通过",
+		...Array.from({ length: 40 }, (_, i) => `细节日志第 ${i + 1} 行：${"x".repeat(20)}`),
+	].join("\n");
+	const summary = summarizeReceipt(longReply, undefined, "t-2", "t-2.md", 200);
+	assert(summary.includes("结论：已修复并发锁问题") && summary.includes("t-2.md"), `长答复应抽取要点并指向报告：${summary}`);
+	assert(summary.length < 300, `回执摘要不应过长：${summary.length}`);
+});
+
+await check("分级投递：auto 模式正常完工走 queue，失败与主动 report 走 steer", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { loadConfig } = await load("project/config.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-auto-delivery-"));
+	try {
+		const paths = stewardPaths(dir);
+		assert(loadConfig(paths).bossDelivery === "auto", "默认回执方式应为 auto");
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		saveTeam(paths, team);
+
+		const delivered = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, delivery) => delivered.push({ text, delivery }),
+		});
+		let nextOutcome = { status: "done", text: "正常完工" };
+		runtime.pool.runTask = async () => nextOutcome;
+
+		await runtime.executeTask("t-ok", "w1", "做任务", join(paths.reports, "t-ok.md"));
+		assert(delivered.at(-1)?.delivery === "queue", `正常完工应走 queue：${JSON.stringify(delivered.at(-1))}`);
+
+		nextOutcome = { status: "failed", text: "", error: "boom" };
+		await runtime.executeTask("t-err", "w1", "做任务", join(paths.reports, "t-err.md"));
+		assert(delivered.at(-1)?.delivery === "steer", `失败回执应走 steer：${JSON.stringify(delivered.at(-1))}`);
+
+		runtime.start();
+		const handler = runtime.pool.eventHandlers[0];
+		handler("w1", { kind: "report", generation: 1, text: "缺少 API 密钥无法继续", escalate: false });
+		assert(delivered.at(-1)?.delivery === "steer", `阻塞 report 应走 steer：${JSON.stringify(delivered.at(-1))}`);
+
+		const { runStewardCommand } = await load("extension/steward.js");
+		const notices = [];
+		const cmdDeps = {
+			runtime,
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: dir, ui: { notify: (text) => notices.push(text), confirm: async () => true } },
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		};
+		await runStewardCommand("delivery queue", cmdDeps);
+		assert(runtime.config.bossDelivery === "queue", "delivery queue 应生效");
+		await runStewardCommand("delivery auto", cmdDeps);
+		assert(runtime.config.bossDelivery === "auto" && notices.at(-1)?.includes("auto"), "delivery auto 应生效");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

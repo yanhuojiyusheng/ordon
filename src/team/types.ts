@@ -195,15 +195,16 @@ export interface StewardConfig {
 	/**
 	 * 成员回执回到 boss 会话的方式。
 	 *
-	 * - `steer`（默认）—— 立即插进当前回合：boss 正在干活时也能当场看到「某某回来了」，
-	 *   不必等这一轮跑完。代价是可能打断 boss 正在写的长回复。
-	 * - `queue` —— 等这一轮结束再给 boss（pi 的 followUp 语义），回复完整但反馈慢。
+	 * - `auto`（默认）—— 分级投递：正常完工走 `queue`（等这一轮结束再给，不打断思考），
+	 *   任务失败、卡死告警与硬阻塞 `report` 走 `steer`（立即插进当前回合）。
+	 * - `steer` —— 全部立即插进当前回合。
+	 * - `queue` —— 全部等这一轮结束再给 boss（pi 的 followUp 语义）。
 	 */
 	bossDelivery: BossDelivery;
 }
 
 /** 回执投递方式。 */
-export type BossDelivery = "steer" | "queue";
+export type BossDelivery = "auto" | "steer" | "queue";
 
 export const DEFAULT_CONFIG: StewardConfig = {
 	rackSize: 6,
@@ -212,5 +213,5 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	absoluteApprovalThreshold: 9,
 	stallTimeoutMs: 120_000,
 	taskTimeoutMs: 15 * 60_000,
-	bossDelivery: "steer",
+	bossDelivery: "auto",
 };

@@ -120,9 +120,9 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 
 export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): void {
 	const { runtime, ctx } = deps;
-	if (want !== "steer" && want !== "queue") {
+	if (want !== "auto" && want !== "steer" && want !== "queue") {
 		const bad = want ? `「${want}」不是合法模式；` : "";
-		ctx.ui.notify(`${bad}当前回执方式：${runtime.config.bossDelivery}（用法：/steward delivery steer|queue）`, "info");
+		ctx.ui.notify(`${bad}当前回执方式：${runtime.config.bossDelivery}（用法：/steward delivery auto|steer|queue）`, "info");
 		return;
 	}
 	const path = runtime.paths.config;
@@ -145,9 +145,11 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 	}
 	(runtime.config as { bossDelivery: string }).bossDelivery = want;
 	ctx.ui.notify(
-		want === "steer"
-			? "回执改成 steer：boss 干活时也会立刻插入（当场看到）"
-			: "回执改成 queue：等 boss 这一轮结束再给（不再是 Follow-up 提示）",
+		want === "auto"
+			? "回执改成 auto：正常完工排队汇总，失败与阻塞告警立刻插入"
+			: want === "steer"
+				? "回执改成 steer：boss 干活时也会立刻插入（当场看到）"
+				: "回执改成 queue：等 boss 这一轮结束再给（不再是 Follow-up 提示）",
 		"info",
 	);
 }

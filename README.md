@@ -26,7 +26,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward stop w1                # 按成员名或代号停止在跑和排队的任务
 /steward stop all               # 停止所有成员的任务，保留成员与会话
 /steward cost                   # 每成员累计 token 与费用
-/steward delivery steer|queue   # 成员回执怎么回到 boss：立即插进当前回合 / 等这轮跑完（默认 steer）
+/steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear                  # 确认后立即取消成员任务，等 rack 退出再清空团队、会话、报告等状态
 /steward wipe                   # 同 clear（旧名字，保留兼容）
@@ -98,11 +98,11 @@ boss 和所有成员可以单独调用 `wait({ seconds: 120 })`，让当前模�
 
 成员干完活会以 `[reply from 小满] (task …, report …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
 manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 只留给
-`reviewer` / `planner`（`report({ to: "boss" })`）；派活人中途被开除时回执退回 boss，不悬空。默认 `steer`：**立刻插进当前回合**，
-boss 干活时也能当场看到，不会变成一行 `Follow-up: …` 排队提示。想让它更安静就切 `queue`：
+`reviewer` / `planner`（`report({ to: "boss" })`）；派活人中途被开除时回执退回 boss，不悬空。默认 `auto`：**正常完工走 `queue`（本轮结束再交付），失败、卡死告警与阻塞 `report` 走 `steer`（立刻插进当前回合）**。长回复会自动压缩成紧凑摘要并附 `reports/<taskId>.md` 路径。想强制全部立即插入或全部排队时可切换：
 
 ```bash
-/steward delivery queue   # 等 boss 这一轮结束再给（写进 .pi/steward/config.json，重启仍生效）
+/steward delivery steer   # 全部立即插进当前回合
+/steward delivery queue   # 全部等 boss 这一轮结束再给
 /steward delivery         # 不带参数：只打印当前值
 ```
 
