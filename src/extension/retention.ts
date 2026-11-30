@@ -180,12 +180,10 @@ function makeLiveMessage(content: string): LiveMessage {
  */
 export class LiveContext {
 	private readonly sessions = new Map<string, SessionRetention>();
-	/** 本次 apply 传进来的 fresh（pinned 时决定插在头部还是尾部）。 */
-	private pinned = false;
 
 	/** 重放（或首次锚定）注入块，返回要交给模型的消息数组。 */
 	apply<T>(sessionKey: string, base: readonly T[], fresh: FreshBlock | null): Array<T | LiveMessage> {
-		this.pinned = fresh?.pinned === true;
+		const pinned = fresh?.pinned === true;
 		if (fresh === null) {
 			this.sessions.delete(sessionKey);
 			return [...base];
@@ -208,9 +206,9 @@ export class LiveContext {
 		if (session.retained !== undefined && session.retained.scope !== fresh.scope) reset();
 		// 历史为空时锚定的块会在真实历史到来后卡在最前面，先重置一次让它落到尾部。
 		// 钉在头部的块本来就在最前面，不适用。
-		if (!this.pinned && session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
+		if (!pinned && session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
 		// 系统消息出现/消失会让「头部之后那一格」变位置：重新算格子，不一致就重锚。
-		if (this.pinned && session.retained !== undefined && session.retained.anchorIndex !== pinnedSlot(base)) reset();
+		if (pinned && session.retained !== undefined && session.retained.anchorIndex !== pinnedSlot(base)) reset();
 
 		// 任何比锚点更早的改写（压缩、中间消息被编辑、过滤变化）都会破坏前缀。
 		if (session.baseSnapshots.length > base.length) reset();
@@ -237,7 +235,7 @@ export class LiveContext {
 		if (fresh.reanchor === true) reset();
 
 		if (session.retained === undefined) {
-			const slot = this.pinned ? pinnedSlot(base) : base.length;
+			const slot = pinned ? pinnedSlot(base) : base.length;
 			session.retained = {
 				anchorIndex: slot,
 				anchorSnapshot: slot === 0 ? null : (snapshots[slot - 1] ?? null),

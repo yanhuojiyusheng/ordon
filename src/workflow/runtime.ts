@@ -307,7 +307,7 @@ export class StewardRuntime {
 			this.tracker.observe(member, event);
 		});
 		// rack 崩了：先报死，再把没跑完的活重派（重派会唤醒已重拉的进程）。
-		this.pool.onRackCrash((members, reason) => this.handleRackCrash(members, reason));
+		this.pool.onRackCrash((members) => this.handleRackCrash(members));
 	
 		// 成员被重拉回来：dead → idle，面板上看得到「先死再活」。
 		this.pool.onMemberRecovered((member) => {
@@ -1128,7 +1128,7 @@ export class StewardRuntime {
 	 * runTask 的 catch 分支本来就是「标 dead + 自动重拉重试同一 taskId」，
 	 * 两边都做会跑两遍。
 	 */
-	private handleRackCrash(members: string[], reason: string): void {
+	private handleRackCrash(members: string[]): void {
 		for (const member of members) {
 			if (!this.team.members[member]) continue;
 			// 受影响成员（进程里已经开过会话的那批）先标 dead，等重放 spawn 成功后恢复 idle。
@@ -1801,11 +1801,6 @@ export class StewardRuntime {
 		return this.blockedFromEditing() === undefined;
 	}
 
-	/** 草案门禁强不强（面板与单测共用的读数）。 */
-	get editable(): boolean {
-		return this.canEditFiles();
-	}
-
 	/** 计划是否未列出成员。团队是否已组建由花名册判断。 */
 	planIsSoloOnly(): boolean {
 		return (this.draft?.members.length ?? 1) === 0;
@@ -2063,22 +2058,6 @@ export class StewardRuntime {
 		this.cancelledAt = phase === "cancelled" ? new Date().toISOString() : undefined;
 		if (draft && phase === "drafting") this.stashDraft(draft);
 		this.options.onChange?.();
-	}
-
-	/** 从 plan.md 恢复已确认的计划（重启 / 切会话后）。 */
-	hydratePlan(): void {
-		if (!existsSync(this.paths.plan)) return;
-		try {
-			const text = readFileSync(this.paths.plan, "utf8");
-			// plan.md 是人读格式：只恢复「确认过」这个事实，草案结构从标题里反推不值得。
-			if (!text.trim()) return;
-			this.phase = "confirmed";
-			this.planned = true;
-			const match = /^- 任务：(.*)$/m.exec(text);
-			if (match?.[1] && !this.task) this.task = match[1].trim();
-		} catch {
-			// 计划文件坏了就当没有：不该拦住整个扩展的启动。
-		}
 	}
 
 	get currentTask(): string | undefined {

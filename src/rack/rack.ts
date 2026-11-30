@@ -377,9 +377,6 @@ async function openMemberSession(
 	}
 	if (broken) {
 		// 只改 prompt：别的命令（status / say / abort / dispose）照常工作。
-		// eslint-disable-next-line @typescript-eslint/unbound-method
-		const realPrompt = session.prompt.bind(session);
-		void realPrompt;
 		session.prompt = (async () => {
 			throw new Error("PI_STEWARD_DEBUG_BROKEN=1：这一轮被故意打断（探针用）");
 		}) as typeof session.prompt;
