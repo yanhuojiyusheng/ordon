@@ -191,6 +191,8 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	if (plan) lines.push(plan);
 
 	const board = (input.board ?? "").trim();
+	// 任务文本原样取：它在 `<objective>` 里原样出现，换了任务块就该重锚。
+	const taskText = (input.task ?? "").trim();
 	if (board) {
 		// 黑板是用户手写的自由文本，可能很长：截断并把「完整版在哪个文件」写清楚，
 		// boss 需要细节时自己 read，而不是每次重锚都带一份全文。
@@ -203,17 +205,32 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
 
 	// scope 里带上「会影响块内容的每一个因素」：变了就重锚。
+	// `task` 必须在列表里：换任务后块里 `<objective>` 变了、其余字段一模一样时，
+	// 只比这些字段会让旧块原样重放，模型拿着上一轮的目标干活。
 	const scope = [
 		input.cancelled ? "cancelled" : input.planned ? "plan" : "noplan",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		members.map((m) => `${m.name}:${m.role}`).join(","),
 		statuses.map((s) => `${s.name}:${s.state}:${s.currentToolName ?? ""}:${s.taskId ?? ""}:${safeStatusNote(s.note) ?? ""}`).join(","),
-		board.length,
-		plan.length,
+		// 黑板按**内容**取指纹，不能只比长度：等长的编辑（改个名字、换个人派活）
+		// 长度不变，于是 boss 明明改了板、模型看到的还是旧板。
+		shortHash(board),
+		shortHash(taskText),
+		shortHash(plan),
 		input.approval ?? "-",
 	].join("|");
 
 	return { state: lines.join("\n"), scope, pinned: true };
+}
+
+/** 32 位 FNV-1a 指纹：只用来判「内容有没有变」，不需要抗碰撞，也不引入 node:crypto。 */
+function shortHash(text: string): string {
+	let hashText = 0x811c9dc5;
+	for (let i = 0; i < text.length; i += 1) {
+		hashText ^= text.charCodeAt(i);
+		hashText = Math.imul(hashText, 0x01000193);
+	}
+	return `${text.length}:${(hashText >>> 0).toString(16)}`;
 }
 
 /** 兼容旧调用点：只要块文本。 */
