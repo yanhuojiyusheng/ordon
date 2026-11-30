@@ -278,7 +278,17 @@ export class StewardRuntime {
 			}
 			const active = this.team.members[member];
 			if (!active || (generation !== undefined && generation !== (active.generation ?? 1))) return;
-			if (event.kind === "usage") this.absorbUsage(member, event as unknown as UsageEvent, generation);
+			if (event.kind === "usage") {
+				// 旁路统计：absorbUsage 落盘与 tracker 写 status 都在 stdout.data 同步链上，
+				// 任何一步抛出都是前台 uncaughtException。失败只丢这一条统计。
+				try {
+					this.absorbUsage(member, event as unknown as UsageEvent, generation);
+					this.tracker.observe(member, event);
+				} catch (error) {
+					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] usage 丢弃（${member}）:`, (error as Error)?.message);
+				}
+				return;
+			}
 			this.tracker.observe(member, event);
 		});
 		// rack 崩了：先报死，再把没跑完的活重派（重派会唤醒已重拉的进程）。
@@ -1694,7 +1704,7 @@ export class StewardRuntime {
 		await this.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
 	}
 
-	/** 累计成员用量：rack 每轮结束报一次会话总量，这里写入花名册并落盘。 */
+	/** 累计成员用量；事件入口负责隔离写盘失败。 */
 	private absorbUsage(member: string, event: UsageEvent, generation?: number): void {
 		const team = loadTeam(this.paths);
 		const entry = team.members[member];
