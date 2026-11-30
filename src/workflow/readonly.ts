@@ -1,4 +1,4 @@
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 
@@ -246,21 +246,55 @@ function findOnPath(binary: string): string | undefined {
 	return undefined;
 }
 
-/** 沙箱能不能用（探测一次就够，`bwrap` 装没装、容器里许不许建 user namespace 都不变）。 */
-let sandboxOk: boolean | undefined;
+/**
+ * 沙箱能不能用。
+ *
+ * 两种事实被塞进同一个缓存键就是 `e6c5bc2` 的病根，这里必须分开：
+ * - 「**这台机器**有没有沙箱」——`bwrap` 装没装、容器里许不许建 user namespace。
+ *   与 cwd 无关，可以缓存；键是 `bwrap` 的**绝对路径**（换 PATH / 换安装位置就重探）。
+ * - 「**这个目录**能不能起沙箱」——cwd 是**会变的**（目录刚建、刚删、worktree 被清理）。
+ *   这是「这一条跑不成」，不是「这台机器没沙箱」，**不写缓存**，每次只看 stat。
+ *
+ * 两个方向都曾经出事：坏目录先探（缓存 false）⇒ 整台机器永久降级到严格白名单；
+ * 好目录先探（缓存 true）⇒ 目录被删之后 `sandboxCommand()` 仍拼出带坏 `--chdir` 的 argv，
+ * 进沙箱才炸（`Command failed: /usr/bin/bwrap ... --chdir /tmp/...`）。
+ *
+ * 为什么不「只在 cwd 无关的失败上缓存 false」：`execFileSync` 失败时给不出原因，
+ * bwrap 把 `setting up uid map` 和 `Can't chdir` 塞进同一条 message，靠 message 猜
+ * 等于又造一个字符串判据。宁可固定用 `--chdir /` 探机器能力，让 cwd 走 stat。
+ */
+let sandboxVerdict: { bwrap: string; ok: boolean } | undefined;
 
 export function sandboxAvailable(cwd?: string): boolean {
-	if (sandboxOk !== undefined) return sandboxOk;
-	const argv = sandboxCommand("true", cwd);
-	if (!argv) {
-		sandboxOk = false;
-		return sandboxOk;
-	}
+	// cwd 这一层单独判、且不写缓存：目录可能刚删/还没建，那是「这一条跑不成」，
+	// 不是「这台机器没有沙箱」。只看 stat，不起进程。
+	const target = cwd ?? process.cwd();
 	try {
-		execFileSync(argv[0]!, argv.slice(1), { stdio: "ignore", timeout: 10_000 });
-		sandboxOk = true;
+		// `isDirectory()` 只说明「这路径确实是个目录」，不说明「能进去」。
+		// `chmod 000` 的目录照样 stat 得过（父目录可读就够了），但 bwrap 的
+		// `--chdir` 要的是能真的切进去 —— 实测 `bwrap: Can't chdir to …: Permission denied`。
+		// 放进来了就是把命令交给一个必然失败的沙箱：用户看到的是 bwrap 的报错，
+		// 而不是「这个目录进不去」。R_OK|X_OK 与 `--chdir` 的需求对齐，同进程、不起子进程。
+		if (!statSync(target).isDirectory()) return false;
+		accessSync(target, constants.R_OK | constants.X_OK);
 	} catch {
-		sandboxOk = false;
+		return false;
 	}
-	return sandboxOk;
+
+	const bwrap = findOnPath("bwrap");
+	if (!bwrap) return false;
+	if (sandboxVerdict?.bwrap === bwrap) return sandboxVerdict.ok;
+	// 探针固定 `--chdir /`：机器能力与调用方 cwd 无关，别把易变的 cwd 掺进缓存键。
+	const argv = sandboxCommand("true", "/");
+	let ok = false;
+	if (argv) {
+		try {
+			execFileSync(argv[0]!, argv.slice(1), { stdio: "ignore", timeout: 10_000 });
+			ok = true;
+		} catch {
+			ok = false;
+		}
+	}
+	sandboxVerdict = { bwrap, ok };
+	return ok;
 }
