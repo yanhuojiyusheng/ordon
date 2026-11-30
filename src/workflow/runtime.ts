@@ -1482,17 +1482,21 @@ export class StewardRuntime {
 			selfEdits: this.selfEditCount,
 			outcome,
 		});
+		let reportError: string | undefined;
 		if (!this.closing) {
-			mkdirSync(this.paths.reports, { recursive: true });
 			const tmp = `${reportPath}.${process.pid}.tmp`;
-			writeFileSync(tmp, body, "utf8");
-			renameSync(tmp, reportPath);
+			try {
+				mkdirSync(this.paths.reports, { recursive: true });
+				writeFileSync(tmp, body, "utf8");
+				renameSync(tmp, reportPath);
+			} catch (error) {
+				reportError = (error as Error).message;
+			}
 			if (this.options.sessionId) {
 				try {
-					// readTasks 已排除存在完整报告的任务，下次写盘也会清理已交付的记录。
-					updateTasks(this.paths, (tasks) => tasks);
+					updateTasks(this.paths, (tasks) => tasks.filter((task) => task.taskId !== taskId));
 				} catch {
-					// 报告已落盘，不能因清理任务记录失败而吞掉回执。
+					// 任务已结算，任务记录清理失败也继续投递回执。
 				}
 			}
 		}
@@ -1501,10 +1505,9 @@ export class StewardRuntime {
 		const summary = error ? `[task ${taskId} failed] ${error}` : reply.trim();
 		// 对话里一律用代号称呼人；name 是文件系统用的 id，不该露给用户看。
 		const who = this.codenameOf(target);
-		const header =
-			route === "boss"
-				? `[reply from ${who}] (task ${taskId}, report ${basename(reportPath)})`
-				: `[reply from ${who}] (task ${taskId}, 回执给你 ${this.codenameOf(route)}：汇总后上报 boss)`;
+		const reportNote = reportError ? `，报告未能落盘：${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";
+		const routeNote = route === "boss" ? "" : `, 回执给你 ${this.codenameOf(route)}：汇总后上报 boss`;
+		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote})`;
 		// 隔离的任务：告诉收件人改动在哪里、还等着验收（不自动合并 —— 合并是 boss 的决定）。
 		const isolationNote = record
 			? `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，基线 ${record.base}），等 boss 验收后合并：/steward worktree merge ${taskId}`
