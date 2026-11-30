@@ -24,8 +24,10 @@ export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "mana
  * - `interrupted` — a previous process died with the run unfinished; nothing is
  *                   running now, so it must not be reported as stuck (report M3)
  * - `dead`    — process/session gone without a clean finish
+ * - `stopped` — the user asked this member's session to stop (`/steward stop`);
+ *               the session is gone on purpose, so `/reload` must not rebuild it
  */
-export type MemberState = "idle" | "running" | "waiting" | "stuck" | "interrupted" | "dead";
+export type MemberState = "idle" | "running" | "waiting" | "stuck" | "interrupted" | "dead" | "stopped";
 
 export interface Member {
 	/** Stable ASCII id; also the on-disk file stem. Never changes once hired. */
@@ -184,6 +186,13 @@ export interface StewardConfig {
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;
 	/**
+	 * 一条活最多等多久结算。超时按失败处理，报告里写 `no settle within Ns`。
+	 *
+	 * 以前写死在 `RackPool.runTask` 的默认参数里（15 分钟），部长级任务要等下属
+	 * 回执，很容易整条撞上去；现在由配置决定，默认值保持不变。
+	 */
+	taskTimeoutMs: number;
+	/**
 	 * 成员回执回到 boss 会话的方式。
 	 *
 	 * - `steer`（默认）—— 立即插进当前回合：boss 正在干活时也能当场看到「某某回来了」，
@@ -202,5 +211,6 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	growthApprovalThreshold: 0.3,
 	absoluteApprovalThreshold: 9,
 	stallTimeoutMs: 120_000,
+	taskTimeoutMs: 15 * 60_000,
 	bossDelivery: "steer",
 };

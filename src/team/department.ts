@@ -90,7 +90,14 @@ export function assertDepartmentName(raw: string | undefined): string {
 
 /** 按名字或代号找人。 */
 export function locateMember(team: Team, who: string): Member | undefined {
-	return team.members[who] ?? Object.values(team.members).find((m) => m.codename === who);
+	// 必须先问 `Object.hasOwn`：`team.members` 是普通对象，`team.members["constructor"]`
+	// 拿到的是原型上的函数，`team.members["__proto__"]` 拿到的是原型对象 —— 当 Member 用
+	// 会把真部长降成 worker、把 lead 写成 `[object Object]`。只认自己表里的键。
+	if (Object.hasOwn(team.members, who)) {
+		const own = team.members[who];
+		if (own) return own;
+	}
+	return Object.values(team.members).find((m) => m.codename === who);
 }
 
 /**

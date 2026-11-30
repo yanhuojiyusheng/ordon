@@ -16,13 +16,43 @@ export class TeamError extends Error {
 	}
 }
 
-/** 建目录，幂等。 */
-export function ensureDirs(paths: StewardPaths): void {
-	for (const dir of [paths.root, paths.agents, paths.status, paths.reports, paths.notes, paths.sessions, paths.archive]) {
-		mkdirSync(dir, { recursive: true });
+/**
+ * 建目录，幂等。返回降级告警（空数组 = 全部正常）。
+ *
+ * 只有 `paths.root` 建不出来才抛：那是整个 steward 的状态无处落盘，起不来是对的。
+ * 其余目录（agents / status / reports / notes / sessions / archive）和共享黑板的初始化
+ * 失败**只降级**：以前七个目录一起裸 `mkdirSync`，`paths.status` 被占成普通文件就能让
+ * `StewardRuntime` 构造函数抛 EEXIST，整个 steward 起不来（B6）。现在这类单项故障
+ * 记一句人话返回，由调用方注入派活正文，让用户看见「哪块功能坏了」。
+ */
+export function ensureDirs(paths: StewardPaths): string[] {
+	const warnings: string[] = [];
+	// 状态目录致命：建不出来就直接抛。
+	mkdirSync(paths.root, { recursive: true });
+	const subdirs: Array<[string, string]> = [
+		[paths.agents, "角色提示词"],
+		[paths.status, "成员状态"],
+		[paths.reports, "任务报告"],
+		[paths.notes, "交接笔记"],
+		[paths.sessions, "成员会话"],
+		[paths.archive, "暂离归档"],
+	];
+	for (const [dir, what] of subdirs) {
+		try {
+			mkdirSync(dir, { recursive: true });
+		} catch (error) {
+			warnings.push(`${what}目录不可用：${dir}（受影响功能已降级：${(error as Error).message}）`);
+		}
 	}
 	// 共享黑板：空文件即可，boss 第一次写时再填内容。
-	if (!existsSync(boardFile(paths))) writeFileSync(boardFile(paths), "", "utf8");
+	if (!existsSync(boardFile(paths))) {
+		try {
+			writeFileSync(boardFile(paths), "", "utf8");
+		} catch (error) {
+			warnings.push(`共享黑板不可用：${boardFile(paths)}（受影响功能已降级：${(error as Error).message}）`);
+		}
+	}
+	return warnings;
 }
 
 /** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */
@@ -37,33 +67,191 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * 读盘来的「按名字查表的容器」一律 null 原型：`members["constructor"]` 拿到 `Object` 函数、
+ * `["__proto__"]` 拿到原型对象，只要有一处把返回值当 Member/boss 用就会静默放行
+ * （T-02z 的 `locateMember` 就是这么把真部长降成 worker 的）。
+ * 只换容器，不去逐个调用点补 `Object.hasOwn` —— 后者漏一处就漏一处。
+ */
+function bareRecord<T>(source: Record<string, T> | undefined): Record<string, T> {
+	return Object.assign(Object.create(null) as Record<string, T>, source ?? {});
+}
+
 function emptyTeam(root: string): Team {
 	return {
 		version: 1,
 		createdAt: new Date().toISOString(),
 		root,
 		departments: [],
-		members: {},
+		members: Object.create(null) as Record<string, Member>,
 		retired: {},
 		tombstones: {},
 		revision: 0,
 	};
 }
 
-function parseTeam(raw: unknown, path: string): Team {
+/**
+ * 已知岗位集合。`role` 是自由文本时，`toolsForRole()`（`src/rack/rack-protocol.ts`）会
+ * 静默降级成 worker —— 而 worker 有 write / edit。`role: "review"` 这种笔误于是**拿到写权限**，
+ * 同时 `rolePrompt()` 拼出来的角色规则段落是空的。这是安全向的洞，必须在读盘时就拦住。
+ */
+const KNOWN_ROLES: readonly string[] = ["boss", "manager", "worker", "reviewer", "planner"];
+
+/** 可选容器字段：给了就必须是「record 的数组」或「record」，坏条目逐条跳过。 */
+const RECORD_MAPS = ["retired", "tombstones", "revived", "archived", "dissolvedDep"] as const;
+
+/** 校验一条成员记录；通过返回它，不通过返回原因（人话，进告警）。 */
+function checkMember(
+	name: string,
+	value: unknown,
+): { ok: true; member: Member; warn?: string } | { ok: false; reason: string } {
+	if (!isRecord(value)) return { ok: false, reason: "不是对象" };
+	if (typeof value.name !== "string" || !value.name) return { ok: false, reason: "缺少 name" };
+	// name 是 id，也是磁盘文件名与 `team.members[...]` 的键。两者不一致，从键查人就查不到。
+	if (value.name !== name) return { ok: false, reason: `name 「${value.name}」与键名「${name}」不一致` };
+	try {
+		assertSafeName(value.name, "member name");
+	} catch (error) {
+		return { ok: false, reason: (error as Error).message };
+	}
+	// codename 是给人念的，中文/空格都合法，所以只要求非空字符串，不走 assertSafeName。
+	if (typeof value.codename !== "string" || !value.codename.trim()) return { ok: false, reason: "缺少 codename" };
+	if (value.role === undefined) {
+		// 老数据里可能整份没写 role（那时还靠 `toolsForRole()` 的默认值兜）。
+		// 按 worker 补上，但**不静默**：默认值正是「笔误也拿到写权限」的来源。
+		value.role = "worker";
+		return { ok: true, member: value as unknown as Member, warn: "缺少岗位 role，按 worker 处理（老数据）" };
+	}
+	if (typeof value.role !== "string" || !KNOWN_ROLES.includes(value.role)) {
+		return { ok: false, reason: `未知岗位 role=${JSON.stringify(value.role)}（只认 ${KNOWN_ROLES.join("/")}）` };
+	}
+	if (typeof value.department !== "string") return { ok: false, reason: "缺少 department" };
+	// 老花名册里没有 generation 是正常的（那时还没有代次概念），当第 1 代补上；
+	// 全仓到处都在用 `generation ?? 1`，这里补上才和读取端一致。
+	if (value.generation === undefined) value.generation = 1;
+	if (typeof value.generation !== "number" || !Number.isInteger(value.generation) || value.generation < 1) {
+		return { ok: false, reason: `generation 应是正整数，实际 ${JSON.stringify(value.generation)}` };
+	}
+	return { ok: true, member: value as unknown as Member };
+}
+
+/** 校验一条暂离记录（内部成员走同一套校验：同一条路进来的，不验就照样炸）。 */
+function checkRecall(value: unknown): value is RecallEntry {
+	if (!isRecord(value)) return false;
+	if (typeof value.name !== "string" || !value.name) return false;
+	if (!checkMember(value.name, value.member).ok) return false;
+	return typeof value.firedAt === "number" && typeof value.deadline === "number";
+}
+
+/**
+ * 解析花名册（T-02）。
+ *
+ * 旧实现只验外壳就 `raw as unknown as Team`，里面一个字段都没验：
+ * `members: {w1: null}` 会一路带到 `alignDepartments()` 的 `team.members[dept.manager]` 上炸成裸 TypeError；
+ * `departments: [null]` 同理；缺 name 的成员让 `membersOf()` 返回 `[null]`、`saveTeam` 照样写盘。
+ * 这些都不是 `TeamError`，调用方（`loadTeam` 的每个读者）没法当「数据坏了」处理。
+ *
+ * 处置分两段，不一刀切：
+ * - **整份不可解析**（外层不是对象、`members`/`departments` 形状不对）→ 抛 `TeamError`，现状不变；
+ * - **单条目坏、其余好** → 跳过该条、把原因 push 进 `warnings`，花名册照常可用。
+ *   一刀切抛会让一个手抖的条目把整个 steward 拦在门外（连 `/steward status` 都跑不了）。
+ */
+function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	if (!isRecord(raw)) throw new TeamError("team.json must be an object", path);
 	if (!Array.isArray(raw.departments)) throw new TeamError("team.json: departments must be an array", path);
 	if (!isRecord(raw.members)) throw new TeamError("team.json: members must be an object", path);
-	return raw as unknown as Team;
+
+	if (raw.revision !== undefined && (typeof raw.revision !== "number" || !Number.isFinite(raw.revision))) {
+		throw new TeamError(`team.json: revision must be a finite number, got ${JSON.stringify(raw.revision)}`, path);
+	}
+
+	const members: Record<string, Member> = Object.create(null) as Record<string, Member>;
+	for (const [name, value] of Object.entries(raw.members)) {
+		const checked = checkMember(name, value);
+		if (!checked.ok) {
+			warnings.push(`花名册里成员「${name}」不可用，已跳过：${checked.reason}`);
+			continue;
+		}
+		if (checked.warn) warnings.push(`花名册里成员「${name}」：${checked.warn}`);
+		members[name] = checked.member;
+	}
+
+	const departments: Department[] = [];
+	raw.departments.forEach((value, index) => {
+		if (!isRecord(value) || typeof value.name !== "string" || !value.name.trim()) {
+			warnings.push(`花名册里第 ${index + 1} 个部门不可用，已跳过：缺少 name`);
+			return;
+		}
+		// manager / members 由 alignDepartments() 按成员表重算，这里只保证形状对。
+		departments.push({
+			name: value.name,
+			manager: typeof value.manager === "string" ? value.manager : "",
+			members: Array.isArray(value.members) ? value.members.filter((item): item is string => typeof item === "string") : [],
+		});
+	});
+
+	const team = raw as unknown as Team;
+	team.members = members;
+	team.departments = departments;
+
+	if (Array.isArray(raw.recalls)) {
+		const recalls: RecallEntry[] = [];
+		raw.recalls.forEach((value, index) => {
+			if (checkRecall(value)) recalls.push(value);
+			else warnings.push(`花名册里第 ${index + 1} 条暂离记录不可用，已跳过`);
+		});
+		team.recalls = recalls.length ? recalls : undefined;
+	}
+
+	for (const field of RECORD_MAPS) {
+		const value = raw[field];
+		if (value === undefined) continue;
+		if (!isRecord(value)) {
+			warnings.push(`花名册里 ${field} 形状不对，已忽略`);
+			delete (team as unknown as Record<string, unknown>)[field];
+			continue;
+		}
+		const clean = bareRecord(value);
+		for (const [key, entry] of Object.entries(clean)) {
+			if (typeof entry !== "number" || !Number.isFinite(entry)) {
+				warnings.push(`花名册里 ${field}.${key} 不是数字，已跳过`);
+				delete clean[key];
+				continue;
+			}
+			// 键必须跟成员名同规则：这几张表都是「按成员名索引」的，键写歪一个字符
+			// 就等于那条记录不存在 —— 墓碑键写歪，被解雇的人在并集合并里会复活。
+			// `dissolvedDep` 例外：它的键是部门名，允许中文与空格。
+			if (field !== "dissolvedDep") {
+				try {
+					assertSafeName(key, "member name");
+				} catch (error) {
+					warnings.push(`花名册里 ${field}.${JSON.stringify(key)} 的名字不合法，已跳过：${(error as Error).message}`);
+					delete clean[key];
+				}
+			}
+		}
+		(team as unknown as Record<string, unknown>)[field] = clean;
+	}
+
+	return team;
 }
 
-/** 读取花名册；文件不存在时返回空团队。 */
-export function loadTeam(paths: StewardPaths): Team {
+/**
+ * 读取花名册；文件不存在时返回空团队。
+ *
+ * `team.root` 一律写项目根（B4）：以前用 `dirname(paths.root)`，而 `paths.root`
+ * 是状态目录（`<项目根>/.pi/steward` 或老的 `.steward`），退一级只能得到
+ * `<项目根>/.pi`。这里改从 `paths.projectRoot` 取，并**只写不校验**：老数据里
+ * 已经落盘的 `team.root = <项目根>/.pi` 照旧能加载（成员不丢），下次 `saveTeam`
+ * 时自动改成项目根。为什么要写回去而不是只改空团队：这个字段以前全仓没人读，
+ * 但它确实是「这份花名册属于哪个项目」，错的值留着只会让以后读它的人踩坑。
+ */
+export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	let text: string;
 	try {
 		text = readFileSync(paths.team, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyTeam(dirname(paths.root));
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyTeam(paths.projectRoot);
 		throw new TeamError(`cannot read team.json: ${(error as Error).message}`, paths.team);
 	}
 	let parsed: unknown;
@@ -72,7 +260,11 @@ export function loadTeam(paths: StewardPaths): Team {
 	} catch (error) {
 		throw new TeamError(`invalid JSON in team.json: ${(error as Error).message}`, paths.team);
 	}
-	const team = parseTeam(parsed, paths.team);
+	// 逐条跳过的原因回填给调用方（可选参数：不传就等于不关心，现有调用点零改动）。
+	const team = parseTeam(parsed, paths.team, warnings ?? []);
+	// 只写不校验：老数据里的 root 可能是 `<项目根>/.pi` / `<项目根>/.steward`，
+	// 规范化成项目根，但不因为它不对就拒绝加载。
+	team.root = paths.projectRoot;
 	alignDepartments(team);
 	return team;
 }
@@ -96,7 +288,9 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	const stale = disk !== undefined && (memory.revision ?? 0) < (disk.revision ?? 0);
 	const current = stale ? disk : memory;
 	const older = stale ? memory : disk;
-	const members = { ...current.members };
+	// 空原型：`{ ...obj }` 会把 null 原型拆回 `Object.prototype`，
+	// 于是 `members["constructor"]` 又拿到函数（T-02z 就是在这些直取点上出的问题）。
+	const members = bareRecord(current.members);
 	for (const name of Object.keys(current.tombstones ?? {})) delete members[name];
 	for (const [name, previous] of Object.entries(older?.members ?? {})) {
 		const member = members[name];
@@ -107,7 +301,7 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 		if (current.tombstones?.[name] || current.retired?.[name] || current.recalls?.some((entry) => entry.name === name)) continue;
 		members[name] = previous;
 	}
-	const retired = { ...current.retired };
+	const retired = bareRecord(current.retired);
 	for (const [name, count] of Object.entries(older?.retired ?? {})) {
 		retired[name] = Math.max(retired[name] ?? 0, count);
 	}

@@ -19,6 +19,8 @@ export const STEWARD_LOCK_DIR = ".pi/steward-locks";
  * 全部路径都从 root 派生，避免散落的字符串拼接。
  */
 export interface StewardPaths {
+	/** 项目目录，供花名册记录项目根。 */
+	projectRoot: string;
 	/** 状态目录根 */
 	root: string;
 	/** 跨进程锁文件，清除状态时保留。 */
@@ -65,6 +67,7 @@ export function stewardRoot(root: string): string {
 export function stewardPaths(root: string): StewardPaths {
 	const base = stewardRoot(root);
 	return {
+		projectRoot: root,
 		root: base,
 		locks: join(root, STEWARD_LOCK_DIR),
 		agents: join(base, "agents"),
