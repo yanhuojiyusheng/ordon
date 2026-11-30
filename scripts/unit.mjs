@@ -3946,6 +3946,10 @@ await check("M12：/steward delivery 用解析后的模式（不是原串第 2 �
 	assert(deps.runtime.config.bossDelivery === "queue", `非法参数不该改配置，实际 ${deps.runtime.config.bossDelivery}`);
 	assert(JSON.parse(readFileSync(deps.runtime.paths.config, "utf8")).bossDelivery === "queue", "非法参数也不该写盘");
 	assert(calls.notify.some((t) => t.includes("不是合法模式") && t.includes("steer|queue")), `应当提示用法，实际：${calls.notify.join(" | ")}`);
+	writeFileSync(deps.runtime.paths.config, "[]", "utf8");
+	await runStewardCommand("delivery steer", deps);
+	assert(readFileSync(deps.runtime.paths.config, "utf8") === "[]", "配置格式不合法时应保留原文件");
+	assert(deps.runtime.config.bossDelivery === "queue", "写盘失败时应保留原回执方式");
 	rmSync(dir, { recursive: true, force: true });
 });
 

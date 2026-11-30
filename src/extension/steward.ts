@@ -1,10 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 import { agentFile, stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
+import { writeJsonAtomic } from "../team/team.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import type { BossDelivery } from "../team/types.js";
 import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
@@ -435,16 +435,23 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						return;
 					}
 					const path = runtimeNow.paths.config;
-					// 目录可能还没建（第一次进模式之前就切 delivery）：写盘前自建。
-					mkdirSync(dirname(path), { recursive: true });
 					let raw: Record<string, unknown> = {};
 					try {
-						raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-					} catch {
-						// 没有配置文件 / 坏掉：从空对象重写，后面就是一份合法的新配置。
+						const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+						if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("配置必须是 JSON 对象");
+						raw = parsed as Record<string, unknown>;
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+							ctx.ui.notify(`无法读取 ${path}：${(error as Error).message}`, "error");
+							return;
+						}
 					}
-					raw.bossDelivery = want;
-					writeFileSync(path, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+					try {
+						writeJsonAtomic(path, { ...raw, bossDelivery: want });
+					} catch (error) {
+						ctx.ui.notify(`回执方式写入失败：${(error as Error).message}`, "error");
+						return;
+					}
 					// 运行时是一次性读配置的：直接改字段，避免为一次切换重建整个池。
 					(runtimeNow.config as { bossDelivery: string }).bossDelivery = want;
 					ctx.ui.notify(
