@@ -1,10 +1,100 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { TaskOutcome } from "../rack/host.js";
 
 /** 生成唯一的任务 ID。 */
 export function makeTaskId(): string {
 	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
 	return `t-${stamp}-${randomBytes(6).toString("hex")}`;
+}
+
+export const BOARD_UNCHANGED_MARKER = "（共享黑板无变更，沿用本会话前文）";
+export const NOTES_UNCHANGED_MARKER = "（交接笔记无变更，沿用本会话前文）";
+export const FACTS_UNCHANGED_MARKER = "（共享事实无变更，沿用本会话前文）";
+export const MAX_NOTES_CHARS = 8_000;
+
+/** 生成内容指纹，用于跨任务去重注入。 */
+export function contentFingerprint(text: string | undefined): string {
+	const trimmed = text?.trim() ?? "";
+	if (!trimmed) return "";
+	return createHash("sha256").update(trimmed).digest("hex").slice(0, 16);
+}
+
+/** 成员会话内已注入快照的指纹记录（按代次隔离）。 */
+export interface SnapshotMemory {
+	generation: number;
+	board?: string;
+	notes?: string;
+	facts?: string;
+}
+
+/**
+ * 按成员历史快照决定本次注入是给完整块还是紧凑无变更占位，避免复用会话越跑越肿。
+ * 返回拼装后的任务正文与最新指纹（调用方在任务真正投递完成后提交，避免失败丢上下文）。
+ */
+export function composeMemberContext(input: {
+	board: string;
+	notes: string | undefined;
+	facts: string;
+	task: string;
+	generation: number;
+	previous?: SnapshotMemory;
+}): { text: string; next: SnapshotMemory } {
+	const prev = input.previous?.generation === input.generation ? input.previous : undefined;
+	const boardFp = contentFingerprint(input.board);
+	const notesFp = contentFingerprint(input.notes);
+	const factsFp = contentFingerprint(input.facts);
+
+	const boardBody = !boardFp ? "" : prev?.board === boardFp ? BOARD_UNCHANGED_MARKER : input.board;
+	const notesBody = !notesFp ? undefined : prev?.notes === notesFp ? NOTES_UNCHANGED_MARKER : input.notes;
+	const factsBody = !factsFp ? "" : prev?.facts === factsFp ? FACTS_UNCHANGED_MARKER : input.facts;
+
+	const text = withBoard(boardBody, withNotes(notesBody, withFacts(factsBody, input.task)));
+	const next: SnapshotMemory = {
+		generation: input.generation,
+		...(boardFp ? { board: boardFp } : {}),
+		...(notesFp ? { notes: notesFp } : {}),
+		...(factsFp ? { facts: factsFp } : {}),
+	};
+	return { text, next };
+}
+
+/**
+ * 追加交接笔记并按总字符上限保留最新条目，防止长驻成员的 `notes/<name>.md` 无限膨胀。
+ */
+export function appendBoundedNote(filePath: string, entry: string, maxChars = MAX_NOTES_CHARS): void {
+	const sep = "\n\n---\n\n";
+	const notice = "（早期交接笔记已按上限裁剪）";
+	const existing = existsSync(filePath) ? readFileSync(filePath, "utf8").trim() : "";
+	const existingParts = existing
+		? existing.split(/\n\n---\n\n/).map((part) => part.trim()).filter((part) => part && part !== notice)
+		: [];
+	const parts = [...existingParts, entry.trim()].filter(Boolean);
+
+	const kept: string[] = [];
+	let total = 0;
+	let trimmed = false;
+	for (let i = parts.length - 1; i >= 0; i -= 1) {
+		const part = parts[i]!;
+		const cost = part.length + (kept.length > 0 ? sep.length : 0);
+		if (kept.length > 0 && total + cost + notice.length + sep.length + 1 > maxChars) {
+			trimmed = true;
+			break;
+		}
+		if (kept.length === 0 && part.length + 1 > maxChars) {
+			kept.unshift(part.slice(-(Math.max(1, maxChars - 1))));
+			trimmed = i > 0;
+			break;
+		}
+		kept.unshift(part);
+		total += cost;
+	}
+	const finalText = trimmed ? `${notice}${sep}${kept.join(sep)}\n` : `${kept.join(sep)}\n`;
+	mkdirSync(dirname(filePath), { recursive: true });
+	const tmp = `${filePath}.${process.pid}.tmp`;
+	writeFileSync(tmp, finalText, "utf8");
+	renameSync(tmp, filePath);
 }
 
 /**

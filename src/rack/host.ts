@@ -1020,6 +1020,19 @@ export class RackPool implements Host {
 		}
 	}
 
+	/** 压缩成员会话上下文，释放跨任务积累的过期历史。 */
+	async compact(name: string, instructions?: string): Promise<{ tokensBefore?: number; summary?: string }> {
+		const rack = await this.ensureMember(name);
+		const data = await rack.send(
+			{ type: "compact", name, ...(instructions ? { instructions } : {}) },
+			120_000,
+		);
+		return {
+			...(typeof data.tokensBefore === "number" ? { tokensBefore: data.tokensBefore } : {}),
+			...(typeof data.summary === "string" ? { summary: data.summary } : {}),
+		};
+	}
+
 	async alive(name: string): Promise<boolean> {
 		const rackName = this.memberRack.get(name);
 		const rack = rackName ? this.racks.get(rackName) : undefined;

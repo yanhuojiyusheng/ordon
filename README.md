@@ -25,6 +25,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
 /steward stop w1                # 按成员名或代号停止在跑和排队的任务
 /steward stop all               # 停止所有成员的任务，保留成员与会话
+/steward compact w1 [说明]      # 压缩单个空闲成员（或 all）会话上下文并重置共享快照去重缓存
 /steward cost                   # Boss 与每成员累计 token、费用、缓存命中率及任务统计（加 detail 看按角色汇总与任务明细）
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
@@ -121,7 +122,7 @@ worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff �
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 ```
 
-- **已完成事实自动共享**：同任务内任一成员完工后，系统自动将紧凑结论沉淀到 `.pi/steward/facts.json`，后续或并行派活自动通过 `<steward-facts>` 带给其他成员（含待合并 worktree 分支标记；合入后自动清除标注，新开任务自动清空）。
+- **已完成事实自动共享与去重注入**：同任务内任一成员完工后，系统自动将紧凑结论沉淀到 `.pi/steward/facts.json`，后续或并行派活自动通过 `<steward-facts>` 带给其他成员（含待合并 worktree 分支标记；合入后自动清除标注，新开任务自动清空）。长驻成员连续接活时，未变化的 `<steward-board>` / `<steward-notes>` / `<steward-facts>` 自动替换为一行轻量占位标记而非全文重复注入；`notes/<name>.md` 自动限制长度并裁切最早条目；跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
 
 - **主目录已有写任务时排队**。单个写任务已经在主目录开工，后来派出的写任务等它收工，再按当时的并行情况选择工作目录。
 

@@ -36,6 +36,7 @@ const SUBCOMMANDS = new Set([
 	"hire",
 	"fire",
 	"stop",
+	"compact",
 	"cost",
 	"clear",
 	"wipe",
@@ -138,6 +139,7 @@ export interface StewardCommandDeps {
 		hire(inputs: Array<{ name: string; codename?: string; role: Role; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
 		stopWork(target: string): Promise<{ ok: boolean; message: string }>;
+		compactWork?(target: string, instructions?: string): Promise<{ ok: boolean; message: string }>;
 		pendingApproval(): HireRequest | undefined;
 		// 部门：只有 boss 能建部、换部长（部长必须已在岗）。
 		createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string }>;
@@ -305,6 +307,21 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const result = await runtime.stopWork(restText);
+			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			return;
+		}
+		case "compact": {
+			const target = rest[0]?.trim();
+			if (!target) {
+				ctx.ui.notify("用法：/steward compact <成员名|代号|all> [压缩说明]", "warning");
+				return;
+			}
+			if (!runtime.compactWork) {
+				ctx.ui.notify("当前运行时不支持 compact", "error");
+				return;
+			}
+			const instructions = rest.slice(1).join(" ").trim() || undefined;
+			const result = await runtime.compactWork(target, instructions);
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
@@ -493,7 +510,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|stop|compact|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);

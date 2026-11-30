@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -43,7 +43,14 @@ import { appendTaskMetric, readTaskMetrics, usageDelta, type CostReportRow, type
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
 import { writeRepoSkeleton } from "./repo-map.js";
-import { makeTaskId, renderReport, summarizeReceipt, withBoard, withFacts, withNotes } from "./report.js";
+import {
+	appendBoundedNote,
+	composeMemberContext,
+	makeTaskId,
+	renderReport,
+	summarizeReceipt,
+	type SnapshotMemory,
+} from "./report.js";
 import { StatusTracker } from "./status.js";
 import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask } from "./task-journal.js";
 import {
@@ -193,6 +200,7 @@ export class StewardRuntime {
 	private readonly worktrees: WorktreeCoordinator;
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
+	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
@@ -282,8 +290,10 @@ export class StewardRuntime {
 					let result = verdict.reason ?? "note refused";
 					if (target) {
 						try {
-							mkdirSync(this.paths.notes, { recursive: true });
-							appendFileSync(notesFile(this.paths, target.name), `\n\n---\n\n${note.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}\n`, "utf8");
+							appendBoundedNote(
+								notesFile(this.paths, target.name),
+								`${note.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
+							);
 							result = `笔记已记下，会随下一次给 ${target.name} 的活带过去。`;
 						} catch (error) {
 							result = `笔记无法保存：${(error as Error).message}`;
@@ -928,6 +938,38 @@ export class StewardRuntime {
 			.catch((error: Error) => ({ ok: false, message: error.message }));
 	}
 
+	/** 压缩成员会话历史并重置该成员的快照去重指纹，方便跨任务轻量复用。 */
+	async compactWork(target: string, instructions?: string): Promise<{ ok: boolean; message: string }> {
+		this.reload();
+		const all = target === "all";
+		const selected = all ? undefined : this.memberTarget(target, "compact");
+		if (selected && "message" in selected) return { ok: false, message: selected.message };
+		const names = selected ? [selected.member.name] : Object.keys(this.team.members).filter((name) => name !== "boss");
+		if (!names.length) return { ok: true, message: "团队为空，没有可压缩的成员会话" };
+
+		const results: string[] = [];
+		let failures = 0;
+		for (const name of names) {
+			const who = `${this.codenameOf(name)}(${name})`;
+			const state = this.tracker.get(name)?.state;
+			if (state === "running" || state === "waiting" || state === "stuck") {
+				failures += 1;
+				results.push(`${who}：正在 ${state}，请等完工或先 /steward stop ${name}`);
+				continue;
+			}
+			try {
+				const out = await this.pool.compact(name, instructions);
+				this.memberSnapshots.delete(name);
+				const before = typeof out.tokensBefore === "number" ? `（压缩前 ${out.tokensBefore} tok）` : "";
+				results.push(`${who}：已压缩${before}`);
+			} catch (error) {
+				failures += 1;
+				results.push(`${who}：压缩失败（${(error as Error).message}）`);
+			}
+		}
+		return { ok: failures === 0, message: results.join("\n") };
+	}
+
 	/**
 	 * 解雇 = 暂离：人从花名册下来、活停下、现场归档，30 分钟内可召回。
 	 *
@@ -962,6 +1004,7 @@ export class StewardRuntime {
 			for (const dept of vacated) vacateDepartment(this.paths, dept.name, dept.manager);
 			for (const member of fired) {
 				this.handoverWaitBarrier(member.name, member.department);
+				this.memberSnapshots.delete(member.name);
 				this.pool.forget(member.name);
 				this.tracker.drop(member.name);
 			}
@@ -1025,6 +1068,7 @@ export class StewardRuntime {
 			if (manager) vacateDepartment(this.paths, department, manager);
 			for (const member of fired) {
 				this.handoverWaitBarrier(member.name, member.department);
+				this.memberSnapshots.delete(member.name);
 				this.pool.forget(member.name);
 				this.tracker.drop(member.name);
 			}
@@ -1504,10 +1548,15 @@ export class StewardRuntime {
 			}
 			const taskText = prior ? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${text}` : text;
 			const facts = formatFacts(readFacts(this.paths), taskId);
-			const prompt = messageFrom(
-				pending.sender,
-				withBoard(readBoard(this.paths), withNotes(this.readNotes(target), withFacts(facts, taskText))),
-			);
+			const composed = composeMemberContext({
+				board: readBoard(this.paths),
+				notes: this.readNotes(target),
+				facts,
+				task: taskText,
+				generation: member.generation ?? 1,
+				previous: this.memberSnapshots.get(target),
+			});
+			const prompt = messageFrom(pending.sender, composed.text);
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			if (!active()) return;
 			try {
@@ -1517,6 +1566,9 @@ export class StewardRuntime {
 				retries += 1;
 				this.tracker.markDead(target);
 				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
+			}
+			if (outcome.status !== "failed") {
+				this.memberSnapshots.set(target, composed.next);
 			}
 		} catch (error) {
 			outcome = { status: "failed", text: "", error: (error as Error).message };
@@ -2020,7 +2072,7 @@ export class StewardRuntime {
 	}
 
 	/** 内部名优先，代号重名时要求用户明确选择。 */
-	private memberTarget(want: string, command: "switch" | "stop"): { member: Member } | { message: string } {
+	private memberTarget(want: string, command: "switch" | "stop" | "compact"): { member: Member } | { message: string } {
 		const byName = this.team.members[want];
 		if (byName) return { member: byName };
 		const byCodename = Object.values(this.team.members).filter((member) => member.codename === want);

@@ -164,14 +164,16 @@
 ## 命令
 
 - `/steward <任意文字>` 在首词未命中子命令时进入模式并发起新任务。
-- 子命令：`start` / `init` / `attach` / `exit` / `status` / `hire` / `fire` / `cost`。
+- 子命令：`start` / `init` / `attach` / `exit` / `status` / `hire` / `fire` / `stop` / `compact` / `cost`。
+- `/steward compact <成员|all> [说明]`：通过 rack `compact` 命令调用成员 `AgentSession.compact()` 压缩空闲成员会话历史，并清空该成员的快照去重指纹（拒绝压缩仍在 `running`/`waiting`/`stuck` 的成员）。
 - `/steward cost`（及 `/steward cost detail`）：展示 boss 会话（从 `sessionManager.getEntries()` 聚合）与各成员累计 token、费用、缓存命中率（`cacheRead / (input + cacheRead + cacheWrite)`）及团队汇总；每条任务结算时向 `.pi/steward/metrics.jsonl` 追加耗时、用量增量、费用、worktree 与重试次数，`detail` 进一步按角色汇总并按活跃区间并集计算并行度（`usage` 从 rack 的 `getSessionStats()` 透传上来；注意 pi 的 `cost` 是**一个美元数**，不是分项对象——早期实现按对象写入，导致 team.json 里全是 0）。
 
 命令路由实现：`src/extension/steward.ts` 的 `SUBCOMMANDS` 白名单，首词命中才当子命令。
 
-## 共享黑板
+## 共享黑板与长驻成员上下文
 
-`.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；每次派活自动把当前黑板带上。
+- `.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；首次派活或内容变化时全文注入 `<steward-board>`，长驻成员连续接活且内容未变时由 `composeMemberContext()` 替换为单行去重占位（`<steward-notes>` 与 `<steward-facts>` 同理；任务失败不提交指纹，成员换代、暂离或 `/steward compact` 后清零重注）。
+- `.pi/steward/notes/<name>.md`：交接笔记通过 `appendBoundedNote()` 写入，超过字符上限（默认 8000 字）时保留最新条目并裁切最早历史，防止多轮积累撑爆成员上下文。
 
 ## boss 权力边界
 

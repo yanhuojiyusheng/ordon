@@ -514,3 +514,136 @@ await check("汇聚等待：manager 通过 wait_barrier 汇聚下属回执，暂
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("去重注入：成员连续接活对未变黑板/笔记/事实使用轻量占位，变更或失败/换代自动重注", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { BOARD_UNCHANGED_MARKER, NOTES_UNCHANGED_MARKER, FACTS_UNCHANGED_MARKER, composeMemberContext } = await load("workflow/report.js");
+	const { notesFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-dedup-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		saveTeam(paths, team);
+		mkdirSync(paths.notes, { recursive: true });
+		writeFileSync(paths.board, "黑板第一版：保持兼容", "utf8");
+		writeFileSync(notesFile(paths, "w1"), "笔记第一版：别动导出名", "utf8");
+
+		const sent = [];
+		let failNext = false;
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.pool.runTask = async (_member, prompt) => {
+			sent.push(prompt);
+			if (failNext) {
+				failNext = false;
+				return { status: "failed", text: "", error: "boom" };
+			}
+			return { status: "done", text: "结论：已完成一轮改动" };
+		};
+
+		// 第 1 次派活：首次注入全量 board 与 notes。
+		await runtime.executeTask("t-d1", "w1", "步骤 1", join(paths.reports, "t-d1.md"));
+		assert(sent[0].includes("黑板第一版：保持兼容") && sent[0].includes("笔记第一版：别动导出名"), `首次应注入完整黑板与笔记：${sent[0]}`);
+
+		// 第 2 次派活：board/notes 未变应去重占位；t-d1 写入的新 fact 首次出现应全文注入。
+		await runtime.executeTask("t-d2", "w1", "步骤 2", join(paths.reports, "t-d2.md"));
+		assert(sent[1].includes(BOARD_UNCHANGED_MARKER) && !sent[1].includes("黑板第一版：保持兼容"), `未变黑板应去重占位：${sent[1]}`);
+		assert(sent[1].includes(NOTES_UNCHANGED_MARKER) && !sent[1].includes("笔记第一版：别动导出名"), `未变笔记应去重占位：${sent[1]}`);
+		assert(sent[1].includes("<steward-facts>") && sent[1].includes("t-d1"), `新增事实应首次全文注入：${sent[1]}`);
+
+		// 第 3 次派活：board 改动 + 任务失败 —— 本轮看到新 board，但因失败不提交指纹。
+		writeFileSync(paths.board, "黑板第二版：新增限制", "utf8");
+		failNext = true;
+		await runtime.executeTask("t-d3", "w1", "步骤 3", join(paths.reports, "t-d3.md"));
+		assert(sent[2].includes("黑板第二版：新增限制"), `黑板变更后应重新全文注入：${sent[2]}`);
+
+		// 第 4 次派活：由于第 3 次失败未提交指纹，新黑板仍需全文注入。
+		await runtime.executeTask("t-d4", "w1", "步骤 4", join(paths.reports, "t-d4.md"));
+		assert(sent[3].includes("黑板第二版：新增限制"), `失败轮不应污染指纹，下次仍应全文注入新黑板：${sent[3]}`);
+
+		// 纯函数直测：facts 未变时输出 FACTS_UNCHANGED_MARKER，换代（generation 变化）时清空指纹重注全文。
+		const first = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 A", generation: 1 });
+		const second = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 B", generation: 1, previous: first.next });
+		assert(second.text.includes(FACTS_UNCHANGED_MARKER) && !second.text.includes("F1"), `未变事实应使用轻量占位：${second.text}`);
+		const nextGen = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 C", generation: 2, previous: second.next });
+		assert(nextGen.text.includes("B1") && nextGen.text.includes("N1") && nextGen.text.includes("F1"), `换代后应重新注入全部上下文：${nextGen.text}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("笔记限长：appendBoundedNote 超出字符上限时自动裁切最早条目并保留最新笔记", async () => {
+	const { appendBoundedNote } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-"));
+	try {
+		const file = join(dir, "w1.md");
+		for (let i = 1; i <= 10; i++) {
+			appendBoundedNote(file, `2026-11-30 #${i}\n这是第 ${i} 条笔记：${"A".repeat(40)}`, 220);
+		}
+		const content = readFileSync(file, "utf8");
+		assert(content.length <= 220, `笔记文件应控制在上限内，实际 ${content.length}`);
+		assert(content.includes("#10") && content.includes("第 10 条笔记"), `应保留最新条目：${content}`);
+		assert(!content.includes("#1\n") && !content.includes("第 1 条笔记"), `最早条目应被裁切：${content}`);
+		assert(content.includes("早期交接笔记已按上限裁剪"), `裁切后应保留省略提示头：${content}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("会话压缩：/steward compact 拒绝运行中成员，空闲成员压缩后重置去重快照", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { runStewardCommand } = await load("extension/steward.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-compact-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		saveTeam(paths, team);
+		writeFileSync(paths.board, "共享黑板内容", "utf8");
+
+		const compacted = [];
+		const sent = [];
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.pool.runTask = async (_member, prompt) => {
+			sent.push(prompt);
+			return { status: "done", text: "ok" };
+		};
+		runtime.pool.compact = async (name, instructions) => {
+			compacted.push({ name, instructions });
+			return { tokensBefore: 12345, summary: "compacted" };
+		};
+
+		// 先跑一轮写入指纹缓存。
+		await runtime.executeTask("t-c1", "w1", "首轮", join(paths.reports, "t-c1.md"));
+		assert(sent[0].includes("共享黑板内容"), "首轮应注入黑板");
+
+		// 运行中拒绝 compact。
+		runtime.tracker.begin("w1", "t-busy");
+		const busy = await runtime.compactWork("阿一", "保留接口变更");
+		assert(!busy.ok && busy.message.includes("running"), `运行中成员应拒绝 compact：${busy.message}`);
+		assert(compacted.length === 0, "拒绝时不应调用 pool.compact");
+
+		// 空闲后通过 /steward compact 触发压缩并清零快照缓存。
+		runtime.tracker.finish("w1", "done", false);
+		const notices = [];
+		await runStewardCommand("compact 阿一 仅保留未完成项", {
+			runtime,
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: dir, ui: { notify: (text, level) => notices.push({ text, level }), confirm: async () => true } },
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		});
+		assert(compacted.length === 1 && compacted[0].name === "w1" && compacted[0].instructions === "仅保留未完成项",
+			`应透传目标名与压缩说明：${JSON.stringify(compacted)}`);
+		assert(notices.at(-1)?.level === "info" && notices.at(-1)?.text.includes("12345"),
+			`命令应回报压缩结果：${JSON.stringify(notices)}`);
+
+		// 压缩后下一次派活必须重新注入完整黑板（而非占位）。
+		await runtime.executeTask("t-c2", "w1", "压缩后任务", join(paths.reports, "t-c2.md"));
+		assert(sent[1].includes("共享黑板内容"), `compact 后应重置去重缓存并重注完整黑板：${sent[1]}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

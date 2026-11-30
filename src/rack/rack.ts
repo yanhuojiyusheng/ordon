@@ -690,6 +690,14 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true);
 				return;
 			}
+			case "compact": {
+				const entry = requireSession(String(cmd.name));
+				await entry.session.waitForIdle();
+				const instructions = typeof cmd.instructions === "string" && cmd.instructions.trim() ? cmd.instructions.trim() : undefined;
+				const result = await entry.session.compact(instructions);
+				reply(id, true, { tokensBefore: result.tokensBefore, summary: result.summary });
+				return;
+			}
 			case "say": {
 				// 追加一条通知（报告 M5）。
 				//
