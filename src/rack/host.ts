@@ -937,7 +937,7 @@ export class RackPool implements Host {
 		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
 		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
 		try {
-			await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId });
+			await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId }, timeoutMs);
 		} catch (error) {
 			// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
 			this.releasePrompt(promptId, undefined, (error as Error).message);
@@ -964,7 +964,7 @@ export class RackPool implements Host {
 		const promptId = this.nextPromptId();
 		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
 		try {
-			await rack.send({ type: "wait-settled", name, promptId });
+			await rack.send({ type: "wait-settled", name, promptId }, timeoutMs);
 		} catch (error) {
 			this.releasePrompt(promptId, undefined, (error as Error).message);
 		}

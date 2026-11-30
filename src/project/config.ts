@@ -45,6 +45,7 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
 		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
+		taskTimeoutMs: Math.min(pickNumber("taskTimeoutMs", 1, true), 2_147_483_647),
 		bossDelivery: raw.bossDelivery === "queue" ? "queue" : "steer",
 	};
 }

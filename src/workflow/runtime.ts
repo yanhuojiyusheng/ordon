@@ -1437,11 +1437,11 @@ export class StewardRuntime {
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			if (!active()) return;
 			try {
-				outcome = await this.pool.runTask(target, prompt, undefined, cancellation.signal);
+				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
 			} catch {
 				if (!active()) return;
 				this.tracker.markDead(target);
-				outcome = await this.pool.runTask(target, prompt, undefined, cancellation.signal);
+				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
 			}
 		} catch (error) {
 			outcome = { status: "failed", text: "", error: (error as Error).message };
