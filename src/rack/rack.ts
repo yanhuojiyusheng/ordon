@@ -88,9 +88,8 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 				return { ...refused("前台没接住这条派活（连接已断），等它回来再试。"), details: { ok: false } };
 			}
 			return {
-				// 报告 M11：这里是「已提交」而不是「已派给」——前台还要查授权、查目标、
-				// 排进队列，结果由 take 工具按 requestId 回。说「已派给」等于替前台打包票。
-				content: [{ type: "text" as const, text: `已提交给前台（请求 ${requestId}）：派给 ${params.target}。结论请用 take({requestId:"${requestId}"}) 取。` }],
+				// 前台还要查授权、查目标和排队，处理后会把结论发回部长会话。
+				content: [{ type: "text" as const, text: `已提交给前台（请求 ${requestId}）：派给 ${params.target}。处理结果会发回你的会话。` }],
 				details: { requestId, target: params.target },
 			};
 		},
@@ -117,7 +116,7 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 			}
 			return {
 				content: [
-					{ type: "text" as const, text: `招聘请求已上交给前台（${params.members.length} 人，请求 ${requestId}）；审批与落盘由前台完成，结论用 take({requestId:"${requestId}"}) 取。` },
+					{ type: "text" as const, text: `招聘请求已上交给前台（${params.members.length} 人，请求 ${requestId}）；审批与落盘由前台完成，处理结果会发回你的会话。` },
 				],
 				details: { requestId, count: params.members.length },
 			};
@@ -137,7 +136,7 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 				return { ...refused("前台没接住这条开除请求（连接已断），等它回来再试。"), details: { ok: false } };
 			}
 			return {
-				content: [{ type: "text" as const, text: `开除请求已上交给前台：${params.names.join("、")}（请求 ${requestId}，结论用 take 取）` }],
+				content: [{ type: "text" as const, text: `开除请求已上交给前台：${params.names.join("、")}（请求 ${requestId}）。处理结果会发回你的会话。` }],
 				details: { requestId, names: params.names },
 			};
 		},
@@ -157,41 +156,16 @@ function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
 				return { ...refused("前台没接住这条笔记（连接已断），等它回来再试。"), details: { ok: false } };
 			}
 			return {
-				content: [{ type: "text" as const, text: `笔记已提交（请求 ${requestId}），会随下一次给 ${params.target} 的活一起带上。结论用 take 取。` }],
+				content: [{ type: "text" as const, text: `笔记请求已提交（请求 ${requestId}）。前台会把处理结果发回你的会话。` }],
 				details: { requestId, target: params.target },
 			};
 		},
 	};
 
-	// M11 的另一半：前台可能拒绝派活（目标不存在、越权、审批被拒），
-	// 所以结论必须能按请求 id 取回来，而不是靠主管自己猜。
-	const take = {
-		name: "take",
-		label: "Take",
-		description: "取某个已提交请求的结论（requestId 由 hire/fire/note/talk 的返回给出）。",
-		parameters: Type.Object({
-			requestId: Type.String({ description: "请求 id，例如 talk-7" }),
-		}),
-		async execute(_id: string, params: { requestId: string }) {
-			send({
-				type: "event",
-				name: targets.self,
-				event: { kind: "take", requestId: params.requestId, generation: targets.generation },
-			});
-			// 结论经 say 回流时也会进你的会话；这里只确认请求已发出。
-			return {
-				content: [
-					{ type: "text" as const, text: `已向前台索取 ${params.requestId} 的结论；如果已经出结果，它会立刻回流到你的会话。` },
-				],
-				details: { requestId: params.requestId },
-			};
-		},
-	};
-
-	return [talk, hire, fire, note, take];
+	return [talk, hire, fire, note];
 }
 
-/** 请求 id：把「这条工具调用」和「前台的结论」绑在一起（报告 M5/M11）。 */
+/** 每次管理请求的编号。 */
 function nextRequestId(kind: string): string {
 	return `${kind}-${randomUUID()}`;
 }

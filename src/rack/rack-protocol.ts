@@ -64,7 +64,7 @@ export type RackEvent =
 	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
 	| {
 			kind: "delegate";
-			/** 前台按它把结论回给发起人（报告 M5/M11：一次请求一个 id）。 */
+			/** 每次管理请求的编号。 */
 			requestId: string;
 			generation: number;
 			target: string;
@@ -73,9 +73,7 @@ export type RackEvent =
 			fire?: string[];
 	  }
 	/** manager 给成员留的交接笔记。 */
-	| { kind: "note"; requestId: string; generation: number; target: string; text: string }
-	/** manager 索取自己发起的请求的结论。 */
-	| { kind: "take"; requestId: string; generation: number };
+	| { kind: "note"; requestId: string; generation: number; target: string; text: string };
 
 /** rack 推送的帧。 */
 export type RackFrame =

@@ -103,7 +103,6 @@ import type { RackEvent } from "../rack/rack-protocol.js";
 type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
-type TakeEvent = Extract<RackEvent, { kind: "take" }>;
 type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 type MemberIdentity = Pick<Member, "name" | "generation">;
 
@@ -266,7 +265,7 @@ export class StewardRuntime {
 		this.pool.onMemberEvent((member, event) => {
 			const generation = typeof event.generation === "number" ? event.generation : undefined;
 			if (this.stopped || this.stoppingMembers.has(member)) return;
-			if (event.kind === "delegate" || event.kind === "note" || event.kind === "take" || event.kind === "report") {
+			if (event.kind === "delegate" || event.kind === "note" || event.kind === "report") {
 				const sender = this.reload().members[member];
 				if (!sender || sender.name === "boss" || generation !== (sender.generation ?? 1)) return;
 				const actor = { name: sender.name, generation };
@@ -274,10 +273,6 @@ export class StewardRuntime {
 					this.deliverReport(sender, event as unknown as ReportEvent);
 				} else if (event.kind === "delegate") {
 					void this.handleDelegate(actor, event as unknown as DelegateEvent);
-				} else if (event.kind === "take") {
-					const { requestId } = event as unknown as TakeEvent;
-					const text = this.requestResults.get(this.requestKey(actor, requestId));
-					void this.replyToManager(actor, text ?? `${requestId} 还没有结论（或者已经过期）。`);
 				} else {
 					const note = event as unknown as NoteEvent;
 					const verdict = authorize(this.team, { from: actor.name, action: "note", target: note.target });
@@ -292,7 +287,7 @@ export class StewardRuntime {
 							result = `笔记无法保存：${(error as Error).message}`;
 						}
 					}
-					void this.conclude(actor, note, result);
+					void this.replyToManager(actor, result);
 				}
 				return;
 			}
@@ -1666,34 +1661,8 @@ export class StewardRuntime {
 		try {
 			await this.runDelegate(actor, event);
 		} catch (error) {
-			await this.conclude(actor, event, `请求未完成：${(error as Error).message}`);
+			await this.replyToManager(actor, `请求未完成：${(error as Error).message}`);
 		}
-	}
-
-	/**
-	 * 一次派活的结论：既投递给发起人，也按 requestId 记着。
-	 *
-	 * 报告 M11：结论要能按请求 id 取回来（rack 侧的 `take` 工具），
-	 * 而不是让主管对着「已提交」自己猜结果。
-	 */
-	private async conclude(actor: MemberIdentity, event: { requestId: string }, text: string): Promise<void> {
-		if (event.requestId) {
-			this.requestResults.set(this.requestKey(actor, event.requestId), text);
-			this.forgetRequest();
-		}
-		await this.replyToManager(actor, text);
-	}
-
-	private requestKey(actor: MemberIdentity, requestId: string): string {
-		return `${actor.name}:${actor.generation}:${requestId}`;
-	}
-
-	/** 请求结论的缓存上限。 */
-	private requestResults = new Map<string, string>();
-	private forgetRequest(): void {
-		if (this.requestResults.size <= 64) return;
-		const oldest = this.requestResults.keys().next();
-		if (!oldest.done) this.requestResults.delete(oldest.value);
 	}
 
 	private async runDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
@@ -1705,7 +1674,7 @@ export class StewardRuntime {
 				event.hire.map((member) => ({ ...member, role: (member.role as Role | undefined) ?? "worker", department })),
 				{ ...actor, department },
 			);
-			await this.conclude(actor, event, result.message);
+			await this.replyToManager(actor, result.message);
 			return;
 		}
 		if (event.fire?.length) {
@@ -1713,23 +1682,23 @@ export class StewardRuntime {
 			for (const name of event.fire) {
 				const verdict = authorize(this.team, { from: actor.name, action: "fire", target: name });
 				if (!verdict.ok) {
-					await this.conclude(actor, event, verdict.reason ?? "fire refused");
+					await this.replyToManager(actor, verdict.reason ?? "fire refused");
 					return;
 				}
 			}
 			const result = await this.fire(targets.map((target) => target!.name));
-			await this.conclude(actor, event, result.message);
+			await this.replyToManager(actor, result.message);
 			return;
 		}
 
 		const verdict = authorize(this.team, { from: actor.name, action: "talk", target: event.target });
 		const target = verdict.ok ? locate(this.team, event.target) : undefined;
 		if (!target) {
-			await this.conclude(actor, event, verdict.reason ?? "talk refused");
+			await this.replyToManager(actor, verdict.reason ?? "talk refused");
 			return;
 		}
 		const result = await this.talk(target.name, event.task, false, manager.name);
-		await this.conclude(actor, event, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
+		await this.replyToManager(actor, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
 	}
 
 	/** 给发起请求的那个成员会话投递结果。 */

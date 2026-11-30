@@ -41,8 +41,8 @@ await check("M5：回执走追加（不触发模型）；答复切片只认 user
 	assert(typeof withNotes === "function", "缺少 withNotes（M11：笔记要随活带上）");
 });
 
-// ---------------------------------------------------------------- M11：结论可回收 + 笔记随活
-await check("M11：被拒的派活只回「已提交」，结论按 requestId 取回且不含「已派给」", async () => {
+// ---------------------------------------------------------------- M11：结果自动回推 + 笔记随活
+await check("M11：被拒的派活只回「已提交」，管理请求有编号", async () => {
 	const rackSource = stripComments(readFileSync(join(root, "src/rack/rack.ts"), "utf8"));
 	// 初始回执只确认提交。
 	const talkBlock = rackSource.slice(rackSource.indexOf("const talk = {"), rackSource.indexOf("const hire = {"));
@@ -53,10 +53,6 @@ await check("M11：被拒的派活只回「已提交」，结论按 requestId �
 		const at = rackSource.indexOf(`requestId = nextRequestId("${name}")`);
 		assert(at > 0, `${name} 没有生成 requestId`);
 	}
-	// 结论缓存 + take 事件：被拒的请求不许出现「已派给」。
-	const runtimeSource = stripComments(readFileSync(join(root, "src/workflow/runtime.ts"), "utf8"));
-	assert(runtimeSource.includes("private requestResults = new Map"), "缺少结论缓存");
-	assert(runtimeSource.includes('kind === "take"'), "缺少 take 事件处理");
 });
 
 await check("M11：被拒的派活结论里不出现「已派给」", async () => {
@@ -81,13 +77,11 @@ await check("M11：被拒的派活结论里不出现「已派给」", async () =
 		toManager.push({ name, text });
 		return "";
 	};
-	const status = runtime["requestResults"];
 	await runtime.handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "talk-42", target: "w1", task: "改 README" });
 	const reply = toManager.map((r) => r.text).join("\n");
 	assert(!reply.includes("已派给"), `被拒的派活回了「已派给」：${reply}`);
 	assert(reply.includes("拒绝"), `结论里应当说清拒绝理由：${reply}`);
-	assert([...status.values()].some((text) => reply === `[from steward]\n${text}`), "被拒的结论要保存供 take 取");
-	assert(toManager.every((r) => r.name === "m1"), "结论要回到发起人的会话");
+	assert(toManager.length === 1 && toManager[0].name === "m1", "应主动向发起人的会话投递一次结论");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

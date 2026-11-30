@@ -106,7 +106,7 @@ await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写�
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("请求归属：同请求号的不同发起人只能取到各自结论", async () => {
+await check("请求归属：同请求号的结论分别回到各自发起人", async () => {
 	const { dir, paths, team } = freshProject("request-owner");
 	hireMembers(team, paths, [
 		{ name: "m1", role: "manager", department: "one" },
@@ -116,17 +116,16 @@ await check("请求归属：同请求号的不同发起人只能取到各自结�
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const replies = [];
 	runtime.pool.insert = async (name, text) => { replies.push({ name, text }); return ""; };
+	runtime.talk = async (_target, _task, _needReply, assigner) => ({ ok: true, taskId: `${assigner}-task` });
 	try {
 		runtime.start();
-		await runtime.conclude({ name: "m1", generation: 1 }, { requestId: "same-id" }, "第一份结论");
-		await runtime.conclude({ name: "m2", generation: 1 }, { requestId: "same-id" }, "第二份结论");
-		replies.length = 0;
 		const handler = runtime.pool.eventHandlers[0];
-		handler("m1", { kind: "take", requestId: "same-id", generation: 1 });
-		handler("m2", { kind: "take", requestId: "same-id", generation: 1 });
+		handler("m1", { kind: "delegate", requestId: "same-id", target: "m2", task: "第一项", generation: 1 });
+		handler("m2", { kind: "delegate", requestId: "same-id", target: "m1", task: "第二项", generation: 1 });
 		await new Promise((resolve) => setImmediate(resolve));
-		assert(replies[0]?.name === "m1" && replies[0]?.text === "[from steward]\n第一份结论", "m1 必须取到自己的结论");
-		assert(replies[1]?.name === "m2" && replies[1]?.text === "[from steward]\n第二份结论", "m2 必须取到自己的结论");
+		assert(replies.length === 2, "每个请求应收到一次结论");
+		assert(replies.some(({ name, text }) => name === "m1" && text.includes("task m1-task")), "m1 应收到自己的结论");
+		assert(replies.some(({ name, text }) => name === "m2" && text.includes("task m2-task")), "m2 应收到自己的结论");
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
