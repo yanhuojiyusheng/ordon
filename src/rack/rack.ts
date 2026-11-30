@@ -40,13 +40,20 @@ const ROLE_TOOLS = {
 	planner: ["read", "grep", "find", "ls", "report", "wait"],
 };
 
-/** 角色只决定工具集，取不到就当 worker（显式给了 tools 就以它为准）。 */
-function toolsForRole(role: string | undefined, explicit: unknown): string[] {
+const BILI_TOOLS = [
+	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
+];
+
+/** 显式工具集优先；其余会话在加载 Bili 后才开放压缩工具。 */
+function toolsForRole(role: string | undefined, explicit: unknown, loader: DefaultResourceLoader): string[] {
 	if (Array.isArray(explicit)) return explicit.map(String);
-	if (role && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, role)) {
-		return [...ROLE_TOOLS[role as keyof typeof ROLE_TOOLS]];
-	}
-	return [...ROLE_TOOLS.worker];
+	const tools = role && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, role)
+		? ROLE_TOOLS[role as keyof typeof ROLE_TOOLS]
+		: ROLE_TOOLS.worker;
+	const hasBili = loader.getExtensions().extensions.some(({ resolvedPath }) =>
+		/(?:^|[\\/])billion-context(?:[\\/]|\.[cm]?[jt]s$|$)/i.test(resolvedPath),
+	);
+	return hasBili ? [...tools, ...BILI_TOOLS] : [...tools];
 }
 
 /**
@@ -500,7 +507,6 @@ async function openMemberSession(
 ): Promise<SessionEntry["session"]> {
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
 	const role = typeof cmd.role === "string" ? cmd.role : "worker";
-	const tools = toolsForRole(role, cmd.tools);
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
 	// 调试钩子：`PI_STEWARD_DEBUG_BROKEN=1` 时让这一轮的 prompt 立刻抛错，
 	// 用来验证「失败 → 报告 failed」这条路径（scripts/terminal-probe.mjs 用）。
@@ -525,6 +531,7 @@ async function openMemberSession(
 			: {}),
 	});
 	await loader.reload();
+	const tools = toolsForRole(role, cmd.tools, loader);
 
 	const managerTools = tools.includes("talk")
 		? createManagerTools({ self: name, generation, canEscalate: false })

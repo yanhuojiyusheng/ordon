@@ -20,6 +20,7 @@
 - **回执逐级回**：谁派的活，回执先回给谁（`replyRoute()` 按 `PendingTask.assigner` 算）——
   boss 派的回到 `[reply from X]` 对话；manager 派的回到该主管会话（`pool.insert`，followUp：主管空闲时当场醒来汇总），由它汇总后上报。
   主管离任后，原主管派出的任务回执归原部门交接。没有部门可交接时，回执回到 boss。
+- rack 根据 Pi 加载后的扩展清单识别 `billion-context`，在角色工具表上额外放行该扩展已注册的上下文工具。协议显式指定的工具清单优先。
 - **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，而 `bash` 能改文件，所以工具表只表达「按职责不该改」，不构成强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
 - 越级上报（`report({ to: "boss", text })`）只给 reviewer / planner；其他角色填了 `to: "boss"` 也照样逐级（`canEscalate`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。

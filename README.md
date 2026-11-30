@@ -168,6 +168,8 @@ worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
 
 ### 只读是约定，不是沙箱（已接受的风险）
 
+员工会话从 Pi 的扩展配置加载 Bili（`billion-context`）后，可使用 `compress`、`decompress`、`search_context` 等已注册的上下文工具。未加载 Bili 时沿用角色工具表。通过 rack 协议显式指定的工具清单优先。
+
 `reviewer` 与 `manager` 的工具白名单里**有 `bash`**，而 `bash` 能跑 `printf >> file`、`git checkout`、`rm`——所以「只读」只是**角色约定**（工具表 + prompt），**不是文件系统层面的强制**。任何能让它们跑起命令的提示词注入，都可能让它们改到文件。
 
 我们**故意**保留 `bash`：审查需要跑测试、看 git 历史、读构建产物，去掉它审查就只剩看代码。接受这个风险的后果与建议：
@@ -333,6 +335,7 @@ pnpm unit           # 纯逻辑自检（codename 校验、批量增删、批次�
                     # 构建目录按运行隔离（并发跑互不干扰）；PI_UNIT_SELF_FAIL=1 可看
                     # 那条故意失败的自我验证用例。
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
+pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
 pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```

@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const rackPath = fileURLToPath(new URL("../src/rack/rack.ts", import.meta.url));
+const root = mkdtempSync(join(tmpdir(), "steward-bili-"));
+const biliTools = ["compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule"];
+const fixture = `export default (pi) => {
+	for (const name of ${JSON.stringify([...biliTools, "unrelated_tool"])}) {
+		pi.registerTool({ name, label: name, description: name, parameters: { type: "object", properties: {} },
+			async execute() { return { content: [], details: {} }; } });
+	}
+};`;
+
+async function probe(label, extension, verify) {
+	const cwd = join(root, label);
+	const agentDir = join(cwd, "agent");
+	mkdirSync(join(agentDir, "extensions"), { recursive: true });
+	if (extension) writeFileSync(join(agentDir, "extensions", `${extension}.js`), fixture);
+	const rack = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", rackPath], {
+		cwd,
+		env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+		stdio: ["pipe", "pipe", "inherit"],
+	});
+	const closed = once(rack, "close");
+	const pending = new Map();
+	const lines = createInterface({ input: rack.stdout });
+	let next = 0;
+	lines.on("line", (line) => {
+		let frame;
+		try { frame = JSON.parse(line); } catch { return; }
+		if (frame.type === "reply") pending.get(frame.id)?.(frame);
+	});
+	async function send(command) {
+		const id = `probe-${++next}`;
+		const { promise, resolve, reject } = Promise.withResolvers();
+		const timer = setTimeout(() => reject(new Error(`rack 无响应：${command.type}`)), 10_000);
+		pending.set(id, resolve);
+		try {
+			rack.stdin.write(`${JSON.stringify({ ...command, id })}\n`);
+			const reply = await promise;
+			assert.equal(reply.ok, true, JSON.stringify(reply));
+			return reply.data;
+		} finally {
+			clearTimeout(timer);
+			pending.delete(id);
+		}
+	}
+	try {
+		await verify(async (role, tools) => {
+			const name = `member-${next}`;
+			await send({ type: "spawn", cwd, name, role, tools });
+			return (await send({ type: "status", name })).tools;
+		});
+		await send({ type: "shutdown" });
+		console.log(`PASS  ${label}`);
+	} finally {
+		rack.stdin.end();
+		const kill = setTimeout(() => rack.kill("SIGKILL"), 2_000);
+		try { await closed; } finally { clearTimeout(kill); lines.close(); }
+	}
+}
+
+try {
+	await probe("bili-loaded", "billion-context", async (listTools) => {
+		for (const role of ["worker", "reviewer", "manager", "planner"]) {
+			const tools = await listTools(role);
+			assert.deepEqual(biliTools.filter((name) => !tools.includes(name)), [], role);
+			assert(tools.includes("wait"), role);
+			assert(!tools.includes("unrelated_tool"), role);
+			if (role !== "manager") assert(!tools.includes("hire") && !tools.includes("talk"), role);
+			if (role === "reviewer" || role === "planner") assert(!tools.includes("write") && !tools.includes("edit"), role);
+		}
+		assert.deepEqual(await listTools("worker", ["read"]), ["read"]);
+	});
+	await probe("bili-absent", undefined, async (listTools) => {
+		assert(!(await listTools("worker")).some((name) => biliTools.includes(name)));
+	});
+	await probe("unrelated-extension", "other-extension", async (listTools) => {
+		assert(!(await listTools("worker")).some((name) => [...biliTools, "unrelated_tool"].includes(name)));
+	});
+} finally {
+	rmSync(root, { recursive: true, force: true });
+}
