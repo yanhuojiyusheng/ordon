@@ -40,7 +40,7 @@ import type { StewardState } from "./inject.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
 import { writeRepoSkeleton } from "./repo-map.js";
-import { makeTaskId, renderReport, withBoard, withNotes } from "./report.js";
+import { makeTaskId, renderReport, summarizeReceipt, withBoard, withNotes } from "./report.js";
 import { StatusTracker } from "./status.js";
 import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask } from "./task-journal.js";
 import {
@@ -1419,7 +1419,7 @@ export class StewardRuntime {
 		}
 		this.options.onChange?.();
 
-		const summary = error ? `[task ${taskId} failed] ${error}` : reply.trim();
+		const summary = summarizeReceipt(reply, error, taskId, basename(reportPath));
 		// 对话里一律用代号称呼人；name 是文件系统用的 id，不该露给用户看。
 		const who = this.codenameOf(target);
 		const reportNote = reportError ? `，报告未能落盘：${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";

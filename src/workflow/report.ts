@@ -68,3 +68,33 @@ export function renderReport(input: {
 		...(input.cleanupWarning ? ["## Warnings", "", input.cleanupWarning, ""] : []),
 	].join("\n");
 }
+
+const KEY_LINE_RE = /^(?:#{1,3}\s|[-*]\s*(?:结论|改动|修改|验证|结果|未决|假设|风险|阻塞)|(?:结论|改动文件|验证|未决假设|阻塞)[:：])/;
+
+/**
+ * 抽取紧凑的回执摘要：短答复或失败报错直接返回；长答复优先抽取结构化要点，
+ * 超出上限时截断并指向 `reports/<taskId>.md`，避免长输出撑爆上级上下文。
+ */
+export function summarizeReceipt(
+	reply: string,
+	error: string | undefined,
+	taskId: string,
+	reportFileName: string,
+	limit = 600,
+): string {
+	if (error) {
+		const raw = `[task ${taskId} failed] ${error.trim()}`;
+		return raw.length <= limit ? raw : `${raw.slice(0, limit - 1)}…（详见 ${reportFileName}）`;
+	}
+	const trimmed = reply.trim();
+	if (!trimmed) return `(无正文输出，详见 ${reportFileName})`;
+	if (trimmed.length <= limit) return trimmed;
+
+	const lines = trimmed.split(/\r?\n/);
+	const picked = lines.filter((line) => KEY_LINE_RE.test(line.trim()));
+	const source = picked.length >= 2 ? picked.join("\n") : trimmed;
+	if (source.length <= limit) {
+		return `${source}\n…（完整正文见 ${reportFileName}）`;
+	}
+	return `${source.slice(0, limit).trimEnd()}\n…（已摘要，完整正文见 ${reportFileName}）`;
+}
