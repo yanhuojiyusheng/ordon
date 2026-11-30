@@ -3297,6 +3297,48 @@ await check("继续：会话退出保留任务，原会话手动恢复编号、�
 	}
 });
 
+await check("reload：只恢复本轮中断的任务，沿用临时会话的编号与工作目录", async () => {
+	const dir = freshRepo("reload-worktree");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const open = () => new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const previous = open();
+	const entered = Promise.withResolvers();
+	const replacement = open();
+	try {
+		previous.writers.set("other-writer", "w2");
+		previous.pool.runTask = async (_name, _text, _timeout, signal) => {
+			entered.resolve();
+			await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+			return { status: "failed", text: "", error: "interrupted" };
+		};
+		const task = await previous.talk("w1", "核对现场");
+		await entered.promise;
+		const checkout = previous.worktreeOf(task.taskId)?.path;
+		assert(checkout, "任务应先进入隔离目录");
+		const interrupted = previous.snapshotReloadTasks();
+		await previous.stopAndWait();
+		assert(!existsSync(task.reportPath), "重载中断不能结算原任务");
+		const observed = [];
+		replacement.pool.runTask = async (name, text) => {
+			observed.push({ text, cwd: replacement.pool.memberDir(name) });
+			return { status: "done", text: "已继续核对" };
+		};
+		assert(replacement.resumeTasks() === 0, "临时会话没有跨进程恢复记录");
+		assert(replacement.resumeTasks(interrupted) === 1, "重载应接续内存中的原任务");
+		await replacement.settlePending();
+		assert(observed.length === 1 && observed[0].cwd === checkout, "应在原隔离目录续跑一次");
+		assert(observed[0].text.includes(`继续原任务 ${task.taskId}`), "应向成员下发带原编号的继续指令");
+		assert(existsSync(task.reportPath), "应沿用原报告路径");
+	} finally {
+		await previous.stopAndWait();
+		await replacement.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("继续：部长暂停时保留交接，手动恢复后送达", async () => {
 	const { dir, paths } = freshProject("resume-handover");
 	const team = loadTeam(paths);

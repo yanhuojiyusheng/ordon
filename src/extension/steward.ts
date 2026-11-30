@@ -9,7 +9,7 @@ import { departmentLabel, numberedRoster } from "../team/department.js";
 import type { BossDelivery } from "../team/types.js";
 import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
 import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
-import { messageFrom, StewardRuntime } from "../workflow/runtime.js";
+import { messageFrom, StewardRuntime, type ReloadTask } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
@@ -607,6 +607,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 	}
 }
 
+const reloadState = globalThis as typeof globalThis & {
+	__piStewardReload?: { cwd: string; sessionId: string; tasks: ReloadTask[]; inMode: boolean; focus?: string; plan: PlanEntry };
+};
+
 export default function (pi: ExtensionAPI) {
 	let runtime: StewardRuntime | undefined;
 	let runtimeSessionId: string | undefined;
@@ -677,14 +681,27 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		const sessionId = savedSessionId(ctx);
 		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
 			await detachRuntime()?.stopAndWait();
 		}
 		lastCtx = ctx;
-		restoreSessionPlan(ctx);
-		if (ctx.hasUI && sessionId && readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId)) {
+		const handoff = reloadState.__piStewardReload;
+		delete reloadState.__piStewardReload;
+		if (event?.reason === "reload" && handoff?.cwd === ctx.cwd && handoff.sessionId === ctx.sessionManager?.getSessionId?.()) {
+			const active = ensureRuntime(ctx);
+			active.restoreDraft(handoff.plan.draft, handoff.plan.phase, handoff.plan.task);
+			if (handoff.inMode) {
+				ui = new StewardUI(pi, active, () => lastCtx);
+				if (handoff.focus) active.focusOn(handoff.focus);
+				ui.attach();
+			}
+			active.resumeTasks(handoff.tasks);
+		} else {
+			restoreSessionPlan(ctx);
+		}
+		if (ctx.hasUI && sessionId && (runtime?.hasPausedTasks() ?? readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId))) {
 			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
 		}
 		if (ctx.hasUI && loadApproval(stewardPaths(ctx.cwd))?.status === "pending") {
@@ -730,10 +747,16 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event, ctx) => {
+		const sessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
+		const handoff = runtime && sessionId ? {
+			cwd: runtime.cwd, sessionId, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
+			focus: runtime.focus, plan: { draft: runtime.currentDraft, phase: runtime.draftPhase, task: runtime.currentTask },
+		} : undefined;
 		const previous = detachRuntime();
 		lastCtx = undefined;
 		await previous?.stopAndWait();
+		if (handoff) reloadState.__piStewardReload = handoff;
 	});
 
 	pi.registerCommand("steward", {

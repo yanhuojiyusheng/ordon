@@ -131,6 +131,8 @@ type QueuedTask = PendingTask & Pick<StoredTask, "sender" | "generation" | "acce
 	resuming?: boolean;
 };
 
+export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
+
 export function messageFrom(sender: string, text: string): string {
 	return `[from ${sender}]\n${text}`;
 }
@@ -1149,7 +1151,7 @@ export class StewardRuntime {
 		};
 	}
 
-	private isCurrentTask(task: StoredTask): boolean {
+	private isCurrentTask(task: Pick<StoredTask, "target" | "generation" | "acceptedAt">): boolean {
 		const member = this.team.members[task.target];
 		return Boolean(member && (member.generation ?? 1) === task.generation && (this.team.revived?.[task.target] ?? 0) <= task.acceptedAt);
 	}
@@ -1176,16 +1178,22 @@ export class StewardRuntime {
 		return Boolean(this.options.sessionId && readTasks(this.paths).some((task) => task.sessionId === this.options.sessionId && !this.pending.has(task.taskId)));
 	}
 
-	/** 仅由用户在原前台会话中明确恢复，保留派活编号和同成员的队列顺序。 */
-	resumeTasks(): number {
+	snapshotReloadTasks(): ReloadTask[] {
+		return Array.from(this.pending, ([taskId, { cancellation: _cancellation, ...task }]) => ({ taskId, ...task }));
+	}
+
+	/** 手动恢复原会话的暂停任务。扩展重载只恢复这次中断的任务。 */
+	resumeTasks(interrupted?: readonly ReloadTask[]): number {
 		const { sessionId } = this.options;
-		if (!sessionId || !this.hasPausedTasks()) return 0;
+		if (interrupted ? !interrupted.length : !sessionId || !this.hasPausedTasks()) return 0;
 		this.assertOpen("boss");
-		this.releaseTaskSession ??= lockTaskSession(this.paths, sessionId);
+		if (sessionId) this.releaseTaskSession ??= lockTaskSession(this.paths, sessionId);
 		this.reload();
-		const pending = readTasks(this.paths).filter((task) => task.sessionId === sessionId && !this.pending.has(task.taskId));
+		const ids = interrupted && new Set(interrupted.map(({ taskId }) => taskId));
+		const pending = (sessionId ? readTasks(this.paths).filter((task) => task.sessionId === sessionId) : interrupted ?? [])
+			.filter(({ taskId }) => !this.pending.has(taskId) && (!ids || ids.has(taskId)) && !existsSync(reportFile(this.paths, taskId)));
 		const invalid = new Set(pending.filter((task) => !this.isCurrentTask(task)).map((task) => task.taskId));
-		if (invalid.size) updateTasks(this.paths, (tasks) => tasks.filter(({ taskId }) => !invalid.has(taskId)));
+		if (sessionId && invalid.size) updateTasks(this.paths, (tasks) => tasks.filter(({ taskId }) => !invalid.has(taskId)));
 		for (const { taskId, ...task } of pending) {
 			if (invalid.has(taskId)) continue;
 			void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.paths, taskId)).catch(() => {});
@@ -1416,10 +1424,13 @@ export class StewardRuntime {
 					});
 				}
 			}
-			if (!prior && this.options.sessionId) {
+			if (!prior) {
 				const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
 				const started = { at: startedAt, worktree };
-				updateTasks(this.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
+				if (this.options.sessionId) {
+					updateTasks(this.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
+				}
+				pending.started = started;
 			}
 			const taskText = prior ? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${text}` : text;
 			const prompt = messageFrom(pending.sender, withBoard(readBoard(this.paths), withNotes(this.readNotes(target), taskText)));
