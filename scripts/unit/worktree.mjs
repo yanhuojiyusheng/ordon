@@ -310,10 +310,12 @@ await check("worktree：同一轮的写任务各自隔离，后来者等待已�
 	const seen = new Map();
 	const entered = Promise.withResolvers();
 	const release = Promise.withResolvers();
+	const taskName = (text) => text.split(/\r?\n/).at(-1) ?? text;
 	try {
 		runtime.pool.runTask = async (name, text) => {
-			seen.set(text, runtime.pool.memberDir(name));
-			if (text.endsWith("\nsolo")) {
+			const job = taskName(text);
+			seen.set(job, runtime.pool.memberDir(name));
+			if (job === "solo") {
 				entered.resolve();
 				await release.promise;
 			}
@@ -324,16 +326,16 @@ await check("worktree：同一轮的写任务各自隔离，后来者等待已�
 		await runtime.settlePending(3000);
 		const a = runtime.worktreeOf(first.taskId)?.path;
 		const b = runtime.worktreeOf(second.taskId)?.path;
-		assert(a && b && a !== b && seen.get("[from boss]\nfirst") === a && seen.get("[from boss]\nsecond") === b, "一轮内派给两个写者时，第一单也必须从自己的 checkout 开始");
+		assert(a && b && a !== b && seen.get("first") === a && seen.get("second") === b, "一轮内派给两个写者时，第一单也必须从自己的 checkout 开始");
 		await runtime.talk("w1", "solo");
 		await entered.promise;
-		assert(seen.get("[from boss]\nsolo") === undefined, "没有并行写者时仍在主目录开工");
+		assert(seen.has("solo") && seen.get("solo") === undefined, "没有并行写者时仍在主目录开工");
 		const later = await runtime.talk("w2", "later");
 		await new Promise((resolve) => setImmediate(resolve));
-		assert(!seen.has("[from boss]\nlater"), "主目录已有写者时，后来者应等待到它收工");
+		assert(!seen.has("later"), "主目录已有写者时，后来者应等待到它收工");
 		release.resolve();
 		await runtime.settlePending(3000);
-		assert(seen.has("[from boss]\nlater") && existsSync(later.reportPath), "主目录腾出后才开始并交付第二单");
+		assert(seen.has("later") && existsSync(later.reportPath), "主目录腾出后才开始并交付第二单");
 	} finally {
 		release.resolve();
 		await runtime.settlePending(3000);
@@ -771,4 +773,87 @@ await check("worktree：/steward worktree 子命令能被解析（list/show/merg
 	assert(parseStewardCommand("worktree merge t-1").rest.join(" ") === "merge t-1", "应把参数交给子命令");
 	// 整句不落在子命令里时仍然当任务。
 	assert(parseStewardCommand("修一下 worktree").sub === "", "首词不是子命令就当任务");
+});
+
+await check("worktree：boss worktree 工具支持 list/show/merge/drop 与草案门禁且同步事实状态", async () => {
+	const { createWorktreeTool } = await load("tools/boss/worktree.js");
+	const { recordFact, readFacts } = await load("workflow/facts.js");
+	const dir = freshRepo("wt-boss-tool");
+	const paths = stewardPaths(dir);
+	try {
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.setTask("验收工作树");
+
+		const recMerge = wt.createWorktree({ root: dir, taskId: "t-wt-merge", allowDirty: true });
+		const recDrop = wt.createWorktree({ root: dir, taskId: "t-wt-drop", allowDirty: true });
+		writeFileSync(join(recMerge.path, "feature.txt"), "ready to merge\n", "utf8");
+		writeFileSync(join(recDrop.path, "scratch.txt"), "discard me\n", "utf8");
+
+		recordFact(paths, {
+			taskId: "t-wt-merge",
+			member: "w1",
+			codename: "阿一",
+			goal: "实现特性",
+			summary: "新增 feature.txt",
+			report: "t-wt-merge.md",
+			worktreeBranch: recMerge.branch,
+			at: 1,
+		});
+		recordFact(paths, {
+			taskId: "t-wt-drop",
+			member: "w1",
+			codename: "阿一",
+			goal: "实验改动",
+			summary: "新增 scratch.txt",
+			report: "t-wt-drop.md",
+			worktreeBranch: recDrop.branch,
+			at: 2,
+		});
+
+		const tool = createWorktreeTool(() => runtime);
+		const ctx = { cwd: dir };
+
+		// 草案期 list / show 可只读查阅，merge / drop 被门禁拦截
+		const listDraft = await tool.execute("1", { action: "list" }, undefined, undefined, ctx);
+		assert(!listDraft.isError && listDraft.content[0].text.includes("t-wt-merge") && listDraft.content[0].text.includes("t-wt-drop"), "list 应列出待验收 worktree");
+		const showDraft = await tool.execute("2", { action: "show", taskId: "t-wt-merge" }, undefined, undefined, ctx);
+		assert(!showDraft.isError && showDraft.content[0].text.includes("feature.txt"), "show 应展示差异");
+		const blockedMerge = await tool.execute("3", { action: "merge", taskId: "t-wt-merge" }, undefined, undefined, ctx);
+		assert(blockedMerge.isError && blockedMerge.details?.blocked === true, "草案期应拦截 merge");
+		const blockedDrop = await tool.execute("4", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
+		assert(blockedDrop.isError && blockedDrop.details?.blocked === true, "草案期应拦截 drop");
+
+		// 确认计划后 boss 可直接验收 merge 与 drop
+		const staged = runtime.stageDraft({
+			members: [],
+			steps: [{ title: "验收合并", owner: "boss", done: "合入主分支" }],
+			acceptance: "feature.txt 落入主分支",
+		});
+		assert(staged.ok, "草案应校验通过");
+		assert(runtime.confirmDraft().ok, "确认计划应成功");
+
+		const merged = await tool.execute("5", { action: "merge", taskId: "t-wt-merge" }, undefined, undefined, ctx);
+		assert(!merged.isError && merged.details?.ok === true, `确认后 merge 应成功：${merged.content[0].text}`);
+		assert(readFileSync(join(dir, "feature.txt"), "utf8").trim() === "ready to merge", "merge 后改动应合入主目录基线");
+		assert(!existsSync(recMerge.path), "merge 后应清理隔离目录");
+
+		const dropped = await tool.execute("6", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
+		assert(!dropped.isError && dropped.details?.ok === true, `确认后 drop 应成功：${dropped.content[0].text}`);
+		assert(!existsSync(join(dir, "scratch.txt")) && !existsSync(recDrop.path), "drop 后改动与隔离目录均应清除");
+
+		const factsAfter = readFacts(paths);
+		const mergeFact = factsAfter.find((f) => f.taskId === "t-wt-merge");
+		assert(mergeFact && !mergeFact.worktreeBranch, `merge 后应移除该事实的待合并分支标注：${JSON.stringify(mergeFact)}`);
+		assert(!factsAfter.some((f) => f.taskId === "t-wt-drop"), "drop 后应移出废弃的共享事实");
+
+		const listAfter = await tool.execute("7", { action: "list" }, undefined, undefined, ctx);
+		assert(listAfter.content[0].text.includes("没有隔离中的 worktree"), "全部处理后 list 应为空");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

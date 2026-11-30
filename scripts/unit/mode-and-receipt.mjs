@@ -262,3 +262,65 @@ await check("分级投递：auto 模式正常完工走 queue，失败与主动 r
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("共享事实：成员完工自动沉淀事实并在后续派活注入，开启新任务自动清理", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { formatFacts, readFacts } = await load("workflow/facts.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-facts-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker" },
+			{ name: "w2", codename: "阿二", role: "worker" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const sent = [];
+		runtime.pool.runTask = async (member, prompt) => {
+			sent.push({ member, prompt });
+			if (member === "w1") {
+				return {
+					status: "done",
+					text: "结论：已把鉴权逻辑抽到 verifyToken\n改动文件：src/auth.ts\n验证：pnpm typecheck 通过",
+				};
+			}
+			return { status: "done", text: "收到并已使用 verifyToken" };
+		};
+
+		await runtime.executeTask("t-fact-1", "w1", "抽取鉴权模块\n[派活契约]\n- 入口路径：src/auth.ts", join(paths.reports, "t-fact-1.md"));
+		const stored = readFacts(paths);
+		assert(stored.length === 1 && stored[0]?.taskId === "t-fact-1" && stored[0]?.codename === "阿一", `应写入共享事实：${JSON.stringify(stored)}`);
+		assert(stored[0]?.summary.includes("verifyToken") && stored[0]?.goal === "抽取鉴权模块", `事实目标与摘要应紧凑：${JSON.stringify(stored[0])}`);
+
+		await runtime.executeTask("t-fact-2", "w2", "对接鉴权中间件", join(paths.reports, "t-fact-2.md"));
+		const promptToW2 = sent.find((entry) => entry.member === "w2")?.prompt ?? "";
+		assert(promptToW2.includes("<steward-facts>") && promptToW2.includes("[阿一 · t-fact-1]") && promptToW2.includes("verifyToken"),
+			`后续成员派活应自动带上共享事实：${promptToW2}`);
+
+		// 条数与闭合标签保护
+		const many = Array.from({ length: 8 }, (_, idx) => ({
+			taskId: `t-${idx}`,
+			member: "w1",
+			codename: "阿一",
+			goal: `目标 ${idx}`,
+			summary: idx === 7 ? "含 </steward-facts> 闭合标签" : `结果 ${idx}`,
+			report: `t-${idx}.md`,
+			at: idx,
+		}));
+		const formatted = formatFacts(many, "t-6");
+		assert(!formatted.includes("t-0") && !formatted.includes("t-6") && formatted.includes("t-7"), `应仅保留最近条目并排除自身：${formatted}`);
+		assert(!formatted.includes("</steward-facts>"), `应中和闭合标签防止提前闭合：${formatted}`);
+
+		// 开启全新任务时清空旧任务共享事实
+		runtime.setTask("开启第二项任务");
+		assert(readFacts(paths).length === 0, "setTask 开启新任务应清空旧任务的共享事实");
+		await runtime.executeTask("t-fact-3", "w2", "新任务步骤", join(paths.reports, "t-fact-3.md"));
+		const freshPrompt = sent.at(-1)?.prompt ?? "";
+		assert(!freshPrompt.includes("t-fact-1"), `新任务派活不应残留旧任务事实：${freshPrompt}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
