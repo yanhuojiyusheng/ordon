@@ -1372,7 +1372,7 @@ export class StewardRuntime {
 			const facts = formatFacts(readFacts(this.paths), taskId);
 			const prompt = messageFrom(
 				pending.sender,
-				withBoard(readBoard(this.paths), withFacts(facts, withNotes(this.readNotes(target), taskText))),
+				withBoard(readBoard(this.paths), withNotes(this.readNotes(target), withFacts(facts, taskText))),
 			);
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			if (!active()) return;
