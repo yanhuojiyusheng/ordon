@@ -24,6 +24,7 @@ import {
 	hireApproved,
 	hireMembers,
 	hostModule,
+	load,
 	loadTeam,
 	rolePrompt,
 	runStewardCommand,
@@ -77,6 +78,46 @@ await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加�
 	const matches = sameName.match(/偏爱小步提交和先写断言。/g) ?? [];
 	assert(matches.length === 1, `成员名与角色同名时不应重复拼同一文件，实际 ${matches.length} 次`);
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("prompts：全角色与 boss 模板无残留占位符，关键交付标题与回执摘要规则对齐", async () => {
+	const { summarizeReceipt } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-all-"));
+	try {
+		const paths = stewardPaths(dir);
+		const boss = buildBossPrompt(paths);
+		assert(!/\{\{[^}]+\}\}/.test(boss), "boss 提示词不应包含未展开占位符");
+		for (const keyword of ["propose_plan", "isolate: true", 'mode: "all"', "worktree", "常驻部门", "/steward dept new"]) {
+			assert(boss.includes(keyword), `boss 提示词应包含关键协作约定：${keyword}`);
+		}
+
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+			{ name: "r1", codename: "林清", role: "reviewer", department: "core" },
+			{ name: "p1", codename: "知微", role: "planner", department: "core" },
+		]);
+		for (const name of ["m1", "w1", "r1", "p1"]) {
+			const prompt = rolePrompt(team, team.members[name], paths);
+			assert(!/\{\{[^}]+\}\}/.test(prompt), `${name} 提示词不应包含未展开占位符`);
+			assert(prompt.includes("无变更，沿用本会话前文"), `${name} 提示词应说明去重占位语义`);
+			assert(prompt.includes("固定交付模板") || prompt.includes("固定向上汇总模板"), `${name} 提示词应给出明确交付模板`);
+			// 验证模板里声明的要点头能被 summarizeReceipt 精准抽取。
+			const headers = [...prompt.matchAll(/`(结论|改动|改动文件|验证|风险|阻塞|下一步|未决假设)：`/g)].map((m) => m[1]);
+			assert(headers.length >= 3, `${name} 模板应包含至少 3 个结构化要点头，实际：${headers.join("、")}`);
+			const sample = [
+				...headers.map((h) => `${h}：示例内容-${h}`),
+				...Array.from({ length: 30 }, (_, i) => `细节过程行 ${i}：${"a".repeat(25)}`),
+			].join("\n");
+			const summary = summarizeReceipt(sample, undefined, `t-${name}`, `t-${name}.md`, 300);
+			for (const h of headers.slice(0, 3)) {
+				assert(summary.includes(`示例内容-${h}`), `${name} 模板要点头「${h}：」应被 summarizeReceipt 精准抽取：${summary}`);
+			}
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt", async () => {
