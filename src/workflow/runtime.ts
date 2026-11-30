@@ -1401,6 +1401,7 @@ export class StewardRuntime {
 		let releaseMainWriter: (() => void) | undefined;
 		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
+		let cleanupWarning: string | undefined;
 		try {
 			this.reload();
 			if (this.isWriteTask(target)) {
@@ -1465,7 +1466,7 @@ export class StewardRuntime {
 				try {
 					await this.releaseWorktree(target);
 				} catch (error) {
-					outcome = { status: "failed", text: outcome.text, error: `成员目录未能复位：${(error as Error).message}` };
+					cleanupWarning = `成员目录未能复位：${(error as Error).message}。隔离目录仍受保护，待成员离开后再验收。`;
 				}
 			}
 			this.writers.delete(taskId);
@@ -1496,6 +1497,7 @@ export class StewardRuntime {
 			sessionFile: this.pool.sessionOf(target) ?? sessionFile(this.paths, target),
 			selfEdits: this.selfEditCount,
 			outcome,
+			cleanupWarning,
 		});
 		let reportError: string | undefined;
 		if (!this.closing) {
@@ -1530,7 +1532,8 @@ export class StewardRuntime {
 				? `\n\n[worktree] ${isolation.reason}`
 				: "";
 		if (!this.closing) {
-			this.deliverReceipt(route, `${header}\n${summary}${isolationNote}`, {
+			const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
+			this.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}`, {
 				from: this.codenameOf(target),
 				taskId,
 				department: pending.assignerDepartment,
@@ -2250,6 +2253,7 @@ export function renderReport(input: {
 	selfEdits: number;
 	/** 三态结局（报告 H4）：done 有正文 / unknown 跑完没说话 / failed 报错或超时。 */
 	outcome: TaskOutcome;
+	cleanupWarning?: string;
 }): string {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
 	return [
@@ -2272,5 +2276,6 @@ export function renderReport(input: {
 			? `error: ${input.outcome.error ?? input.error ?? "unknown failure"}`
 			: input.reply.trim() || "(这一轮没有任何正文输出：status=unknown)",
 		"",
+		...(input.cleanupWarning ? ["## Warnings", "", input.cleanupWarning, ""] : []),
 	].join("\n");
 }

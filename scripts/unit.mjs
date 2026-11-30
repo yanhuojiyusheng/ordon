@@ -3161,6 +3161,37 @@ await check("worktree：并行写时成员真的被放进隔离目录，跑完�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("worktree：成员目录复位失败仍保留任务结果和隔离锁", async () => {
+	const dir = freshRepo("wt-reset-failure");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const receipts = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
+	const setDir = runtime.pool.setMemberDir.bind(runtime.pool);
+	try {
+		runtime.writers.set("other-writer", "w2");
+		runtime.pool.setMemberDir = async (name, cwd, lock) => {
+			if (!cwd) throw new Error("reset failed");
+			return setDir(name, cwd, lock);
+		};
+		runtime.pool.runTask = async () => ({ status: "done", text: "已完成修改" });
+		const task = await runtime.talk("w1", "核对工作区");
+		await runtime.settlePending();
+		const report = readFileSync(task.reportPath, "utf8");
+		assert(report.includes("- status: done") && report.includes("已完成修改") && report.includes("reset failed"), "报告应保留原结果并记录复位失败");
+		assert(receipts.some((text) => text.includes("已完成修改") && text.includes("reset failed")), "原回执应附上复位警告");
+		assert(!runtime.discardWorktree(task.taskId).ok, "无法确认成员离开时不能清理隔离目录");
+		runtime.pool.setMemberDir = setDir;
+		await runtime.releaseWorktree("w1");
+		assert(runtime.discardWorktree(task.taskId).ok, "成员离开后可以清理");
+	} finally {
+		await runtime.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：同一轮的写任务各自隔离，后来者等待已开始的主目录写者", async () => {
 	const dir = freshRepo("wt-dispatch-batch");
 	const paths = stewardPaths(dir);
