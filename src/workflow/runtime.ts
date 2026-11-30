@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { loadConfig } from "../project/config.js";
-import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
+import { withStateLock } from "../project/lock.js";
 import {
 	ensureDirs,
 	loadTeam,
@@ -35,14 +35,10 @@ import {
 	vacancies,
 } from "../team/department.js";
 import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
-import { type StewardState, buildStewardState } from "./inject.js";
-import { checkDraft, planContext, stashDraftMarkdown } from "./plan.js";
-import {
-	type DraftPhase,
-	type PlanDraft,
-	renderPlanMarkdown,
-	validateDraft,
-} from "./plan.js";
+import type { StewardState } from "./inject.js";
+import type { DraftPhase, PlanDraft } from "./plan.js";
+import { PlanState } from "./plan-state.js";
+import { makeTaskId, renderReport, withBoard, withNotes } from "./report.js";
 import { StatusTracker } from "./status.js";
 import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask } from "./task-journal.js";
 import {
@@ -64,17 +60,8 @@ import {
 	type HandoverItem,
 } from "./handover.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
-import {
-	createWorktree,
-	loadWorktrees,
-	mergeStat,
-	mergeWorktree,
-	needsIsolation,
-	removeWorktree,
-	shouldIsolateTask,
-	worktreeLockFile,
-	type WorktreeRecord,
-} from "./worktree.js";
+import type { WorktreeRecord } from "./worktree.js";
+import { WorktreeCoordinator } from "./worktree-coordinator.js";
 import { evaluateHire, type ApprovalRecord } from "../team/hire.js";
 import {
 	firstBatchNotice,
@@ -189,23 +176,16 @@ export class StewardRuntime {
 	private stoppingMembers = new Set<string>();
 	private sendingHandovers = new Map<string, Promise<number>>();
 	private stopped = false;
-	/** 已经开工的写任务。排队的写任务从 pending 查。 */
-	readonly writers = new Map<string, string>();
+	private readonly worktrees: WorktreeCoordinator;
+	private readonly planState: PlanState;
 	private dispatchBatch: Promise<void> | undefined;
 	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
 	private mainWriter: Promise<void> | undefined;
-	/** 成员切入隔离目录前加锁，收到复位确认后才释放。 */
-	private boundWorktrees = new Map<string, () => void>();
 	/** 包含排队及正在收尾的任务，用于等待清理。 */
 	private draining = new Set<Promise<void>>();
 	private taskQueues = new Map<string, Promise<void>>();
 	/** 已关闸：clear 点了确认之后不再接新派活（M2）。 */
 	private closing = false;
-	/** 当前任务、是否已出编制计划、boss 亲自动手的计数。 */
-	private task: string | undefined;
-	private planned = false;
-	private selfEdit: { tool: string; path?: string; at: number } | undefined;
-	private selfEditCount = 0;
 	/**
 	 * 当前对话对象：undefined = boss（默认），成员 name = 直接跟这个人说。
 	 *
@@ -213,20 +193,6 @@ export class StewardRuntime {
 	 * 收报告。这样用户可以跳过 boss 直接指挥某个人（调试、追问细节）。
 	 */
 	private target: string | undefined;
-	/** 草案阶段：idle（还没接活）/ drafting（等用户确认）/ confirmed。 */
-	private phase: DraftPhase = "idle";
-	/** 当前草案（drafting 与 confirmed 期间都在）。 */
-	private draft: PlanDraft | undefined;
-	/** 取消时间（cancelled 终态的标记，报告 M4）。 */
-	private cancelledAt: string | undefined;
-	/** 确认时间（plan.md 头用）。 */
-	private confirmedAt: string | undefined;
-	/** 卡死告警缓冲：注入块消费一次就清空，不重复念叨。 */
-	private stallNotes: string[] = [];
-	/** 收尾标记：调过 finish 后块只留「已收尾」。 */
-	private finished = false;
-	/** 上次被注入块消费时的任务状态版本号，用于判断「状态真变了」。 */
-	private consumedRevision = -1;
 
 	constructor(private readonly options: StewardRuntimeOptions) {
 		this.cwd = options.cwd;
@@ -236,6 +202,8 @@ export class StewardRuntime {
 		this.team = loadTeam(this.paths);
 		this.approval = reconcileApproval(this.paths);
 		this.pool = new RackPool({ cwd: options.cwd, rackSize: this.config.rackSize, sessionsDir: this.paths.sessions });
+		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
+		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
 		this.tracker = new StatusTracker(
 			this.paths,
 			this.config,
@@ -248,6 +216,11 @@ export class StewardRuntime {
 				}
 			},
 		);
+	}
+
+	/** 已经开工的写任务。排队的写任务从 pending 查。 */
+	get writers(): Map<string, string> {
+		return this.worktrees.writers;
 	}
 
 	/** 启动：给已有成员绑 session 文件、恢复状态、开始双时钟。 */
@@ -338,8 +311,7 @@ export class StewardRuntime {
 	}
 
 	private releaseCheckoutLocks(): void {
-		for (const release of this.boundWorktrees.values()) release();
-		this.boundWorktrees.clear();
+		this.worktrees.releaseAllLocks();
 	}
 
 	stop(): void {
@@ -1259,37 +1231,12 @@ export class StewardRuntime {
 		return tracked;
 	}
 
-	/**
-	 * 这条活要不要在自己的临时 checkout 里跑。
-	 *
-	 * 为什么不是「写任务就隔离」：隔离有代价（多一份 checkout、成员看不到主目录的新提交）。
-	 * 只有**并行**写才有踩踏风险，所以：非 git 仓库 / detached HEAD / 当前只这一个写任务
-	 * 都不开 —— 单人/自干一律回退主目录。
-	 */
-	private isolationVerdict(target: string): ReturnType<typeof needsIsolation> {
-		const hasWriter = [...this.writers.values()].some((name) => name !== target) ||
-			[...this.pending.values()].some((task) => task.target !== target && this.isWriteTask(task.target));
-		return needsIsolation({ root: this.cwd, hasWriter });
+	private isolationVerdict(target: string) {
+		return this.worktrees.isolationVerdict(target, this.pending.values(), (name) => this.isWriteTask(name));
 	}
 
-	private isolateFor(taskId: string, target: string, verdict = this.isolationVerdict(target), existing?: WorktreeRecord):
-		| { isolation: false; reason: string }
-		| { isolation: true; record: WorktreeRecord; lockFile: string; reason: string } {
-		const isolate = shouldIsolateTask({ role: this.team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
-		const repo = existing?.root ?? verdict.repo;
-		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
-		const lockFile = worktreeLockFile(repo, taskId);
-		const release = acquireProjectLock(lockFile, "shared");
-		try {
-			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
-			// 主目录可能有未提交的改动，新隔离目录从已提交的 HEAD 建立。
-			const record = existing ?? createWorktree({ root: repo, taskId, allowDirty: true });
-			this.boundWorktrees.set(target, release);
-			return { isolation: true, record, lockFile, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
-		} catch (error) {
-			release();
-			throw error;
-		}
+	private isolateFor(taskId: string, target: string, verdict = this.isolationVerdict(target), existing?: WorktreeRecord) {
+		return this.worktrees.isolateFor(taskId, target, this.team, verdict, existing);
 	}
 
 	/** 这条活是不是写任务（按角色判：只有 worker 的活会改文件）。 */
@@ -1299,21 +1246,16 @@ export class StewardRuntime {
 
 	/** 当前还活着的隔离 checkout（验收、`/steward worktrees` 用）。 */
 	worktreeList(): WorktreeRecord[] {
-		return loadWorktrees(this.cwd);
+		return this.worktrees.worktreeList();
 	}
 
 	/** 某个任务的隔离 checkout（没有则 undefined）。 */
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
-		return this.worktreeList().find((record) => record.taskId === taskId);
+		return this.worktrees.worktreeOf(taskId);
 	}
 
 	private async releaseWorktree(member: string): Promise<void> {
-		const current = this.boundWorktrees.get(member);
-		if (!current) return;
-		await this.pool.setMemberDir(member, undefined);
-		if (this.boundWorktrees.get(member) !== current) return;
-		this.boundWorktrees.delete(member);
-		current();
+		await this.worktrees.releaseWorktree(member);
 	}
 
 	/**
@@ -1323,11 +1265,7 @@ export class StewardRuntime {
 	 * 不自动合并——合并是 `mergeWorktree()` 的事，得有人（boss）明确要求。
 	 */
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {
-		const record = this.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
-		if (!existsSync(record.path)) return { ok: false, message: `checkout 已不在 ${record.path}，剩余分支 ${record.branch} 可以单独检查或丢弃。` };
-		const stat = mergeStat(record.path, record.baseCommit);
-		return { ok: true, message: `worktree: ${record.path}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
+		return this.worktrees.inspectWorktree(taskId);
 	}
 
 	/**
@@ -1336,60 +1274,12 @@ export class StewardRuntime {
 	 * 失败（冲突）时**不删现场**：worktree 与分支都留着，`message` 里写明到哪里看。
 	 */
 	mergeWorktree(taskId: string): { ok: boolean; message: string } {
-		return this.reviewWorktree(taskId, (record) => {
-			const merged = mergeWorktree(record);
-			if (!merged.ok) {
-				const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
-				return {
-					ok: false,
-					message: `合并失败，现场保留在 ${record.root}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
-				};
-			}
-			const cleaned = removeWorktree(record);
-			return {
-				ok: cleaned.ok,
-				message: cleaned.ok
-					? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
-					: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
-			};
-		});
+		return this.worktrees.mergeWorktree(taskId);
 	}
 
 	/** 丢掉一条隔离任务（不合并）：成员跑完了但 boss 不要这份改动。 */
 	discardWorktree(taskId: string): { ok: boolean; message: string } {
-		return this.reviewWorktree(taskId, (record) => {
-			const cleaned = removeWorktree(record);
-			return cleaned.ok
-				? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch}）` }
-				: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
-		});
-	}
-
-	private reviewWorktree(
-		taskId: string,
-		review: (record: WorktreeRecord) => { ok: boolean; message: string },
-	): { ok: boolean; message: string } {
-		const record = this.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
-		let release: (() => void) | undefined;
-		try {
-			release = acquireProjectLock(worktreeLockFile(record.root, taskId), "exclusive");
-			const current = this.worktreeOf(taskId);
-			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
-				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
-			}
-			if (readTasks(this.paths).some((task) => task.taskId === taskId)) {
-				return { ok: false, message: `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。` };
-			}
-			return review(current);
-		} catch (error) {
-			const message = error instanceof ProjectBusyError
-				? `任务 ${taskId} 的隔离目录正在使用或验收，稍后再试。`
-				: (error as Error).message;
-			return { ok: false, message };
-		} finally {
-			release?.();
-		}
+		return this.worktrees.discardWorktree(taskId);
 	}
 
 	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
@@ -1409,7 +1299,7 @@ export class StewardRuntime {
 				await (this.dispatchBatch ??= nextTurn().then(() => { this.dispatchBatch = undefined; }));
 			}
 			if (!active() || this.closing) return;
-			if (this.boundWorktrees.has(target)) await this.releaseWorktree(target);
+			if (this.worktrees.isBound(target)) await this.releaseWorktree(target);
 			this.reload();
 			while (active() && this.isWriteTask(target) && this.mainWriter) {
 				await this.mainWriter;
@@ -1495,7 +1385,7 @@ export class StewardRuntime {
 			startedAt,
 			finishedAt: Date.now(),
 			sessionFile: this.pool.sessionOf(target) ?? sessionFile(this.paths, target),
-			selfEdits: this.selfEditCount,
+			selfEdits: this.planState.selfEditCount,
 			outcome,
 			cleanupWarning,
 		});
@@ -1550,7 +1440,7 @@ export class StewardRuntime {
 		const route = task ? (task.assigner ?? "boss") : upOf(this.team, member);
 		const taskLabel = status.taskId ? `（任务 ${status.taskId}）` : "";
 		const text = `成员 ${member.codename} 可能卡住了${taskLabel}：${status.note ?? "长时间没有进展"}。请检查任务是否仍在执行。`;
-		if (route === "boss") this.stallNotes.push(text);
+		if (route === "boss") this.planState.pushStall(text);
 		this.deliverReceipt(route, messageFrom("steward", text), {
 			from: "steward",
 			taskId: status.taskId,
@@ -1803,31 +1693,26 @@ export class StewardRuntime {
 
 	/** 计划是否未列出成员。团队是否已组建由花名册判断。 */
 	planIsSoloOnly(): boolean {
-		return (this.draft?.members.length ?? 1) === 0;
+		return this.planState.planIsSoloOnly();
 	}
 
 	/** 仅在没有已确认计划且允许编辑文件时提醒 boss 的修改操作。 */
 	shouldWarnSelfEdit(): boolean {
-		return this.blockedFromEditing() === undefined && this.phase !== "confirmed";
+		return this.blockedFromEditing() === undefined && this.planState.phase !== "confirmed";
 	}
 
 	/** 记录无计划约束的修改，调用方先用 `shouldWarnSelfEdit()` 判定。 */
 	noteSelfEdit(tool: string, path?: string): void {
-		this.selfEdit = { tool, path, at: Date.now() };
-		this.selfEditCount += 1;
-		this.options.onChange?.();
+		this.planState.noteSelfEdit(tool, path);
 	}
 
 	/** 最近一次 boss 亲自动手的痕迹（给注入用；太旧就不提了）。 */
 	recentSelfEdit(): { tool: string; path?: string } | undefined {
-		if (!this.selfEdit) return undefined;
-		// 只在最近一分钟内提示，避免一直唠叨。
-		if (Date.now() - this.selfEdit.at > 60_000) return undefined;
-		return { tool: this.selfEdit.tool, path: this.selfEdit.path };
+		return this.planState.recentSelfEdit();
 	}
 
 	get selfEdits(): number {
-		return this.selfEditCount;
+		return this.planState.selfEditCount;
 	}
 
 	/** 当前任务（`/steward <任务>` 的那句话）。 */
@@ -1892,12 +1777,12 @@ export class StewardRuntime {
 
 	/** 草案阶段。 */
 	get draftPhase(): DraftPhase {
-		return this.phase;
+		return this.planState.phase;
 	}
 
 	/** 当前草案（没有则 undefined）。 */
 	get currentDraft(): PlanDraft | undefined {
-		return this.draft;
+		return this.planState.draft;
 	}
 
 	/**
@@ -1907,20 +1792,7 @@ export class StewardRuntime {
 	 * 硬拦而不是软提示：软提示下模型会「先说计划再立刻招人」，等于没确认。
 	 */
 	blockedByDraft(): string | undefined {
-		return this.phaseBlock() ?? this.firstBatchBlock();
-	}
-
-	/** 只看计划阶段的拦截（草案期 / 已取消）。hire 要单独用这一半，见 `hireBlock()`。 */
-	private phaseBlock(): string | undefined {
-		if (this.phase === "drafting") {
-			return "现在是草案期：还没拿到用户的确认。先调 propose_plan 交编制计划（成员 + 分步计划 + 验收），用户点「确认开工」之后才能 hire / talk。";
-		}
-		// 报告 M4：取消是终态，不是「解禁」。以前取消回到 idle，而 idle 也能 hire/talk，
-		// 于是「用户点了取消」反而让 boss 拿到了比草案期更大的自由（实测就是这个观感）。
-		if (this.phase === "cancelled") {
-			return "用户取消了这个任务的计划：现在不能 hire / talk。要重新开工，先交一份新草案（propose_plan），等用户确认。";
-		}
-		return undefined;
+		return this.planState.phaseBlock() ?? this.firstBatchBlock();
 	}
 
 	/**
@@ -1931,7 +1803,7 @@ export class StewardRuntime {
 	 * 但已经有一份待批准的申请时不必再立一份（覆盖旧申请等于悄悄改名单）。
 	 */
 	hireBlock(): string | undefined {
-		return this.phaseBlock() ?? this.pendingHireBlock();
+		return this.planState.phaseBlock() ?? this.pendingHireBlock();
 	}
 
 	private pendingHireBlock(): string | undefined {
@@ -1954,7 +1826,7 @@ export class StewardRuntime {
 		const request = this.pendingApproval();
 		if (request) return firstBatchNotice();
 		// 没有申请、团队又空着：计划确认了就必须先发起组队（不许绕过审批自己开工）。
-		if (this.phase === "confirmed") {
+		if (this.planState.phase === "confirmed") {
 			return "计划已确认，但团队还是空的：按计划调 hire 提交首批雇佣申请，等用户批准入册后再实施。";
 		}
 		return undefined;
@@ -1969,7 +1841,7 @@ export class StewardRuntime {
 	finishBlock(): string | undefined {
 		const why = this.blockedByDraft();
 		if (why) return why;
-		if (this.phase === "idle" && Object.keys(this.team.members).length === 0) {
+		if (this.planState.phase === "idle" && Object.keys(this.team.members).length === 0) {
 			return "还没有已确认的计划，团队也空着：先用 propose_plan 交编制计划、等用户确认，再按计划组队并实施，最后才收尾。";
 		}
 		return undefined;
@@ -1995,40 +1867,12 @@ export class StewardRuntime {
 	 * 否则一份坏草案会把 phase 卡在 drafting，后续 hire/talk 全被拦死。
 	 */
 	stageDraft(raw: unknown): { ok: true; draft: PlanDraft } | { ok: false; message: string } {
-		const checked = checkDraft(raw, this.task ?? "");
-		if (!checked.ok) return { ok: false, message: checked.message };
-		this.restoreDraft(checked.draft, "drafting");
-		return { ok: true, draft: checked.draft };
-	}
-
-	/** 把草案正文写到 plan.draft.md：审批框装不下时，用户/别的终端都能读全文（M10）。 */
-	private stashDraft(draft: PlanDraft): void {
-		try {
-			mkdirSync(this.paths.root, { recursive: true });
-			writeFileSync(this.paths.planDraft, stashDraftMarkdown(draft), "utf8");
-		} catch {
-			// 落不了盘也不该拦住草案本身：内存里那份仍然可用。
-		}
+		return this.planState.stageDraft(raw);
 	}
 
 	/** 用户确认：落盘 plan.md + 写入运行时状态。 */
 	confirmDraft(): { ok: true; path: string } | { ok: false; message: string } {
-		const draft = this.draft;
-		if (!draft) return { ok: false, message: "没有可确认的草案" };
-		const verdict = validateDraft(draft);
-		if (!verdict.ok) return { ok: false, message: verdict.message };
-		this.confirmedAt = new Date().toISOString();
-		const markdown = renderPlanMarkdown(draft, this.confirmedAt);
-		try {
-			mkdirSync(this.paths.root, { recursive: true });
-			writeFileSync(this.paths.plan, markdown, "utf8");
-		} catch (error) {
-			return { ok: false, message: `写 ${this.paths.plan} 失败：${(error as Error).message}` };
-		}
-		this.phase = "confirmed";
-		this.planned = true;
-		this.options.onChange?.();
-		return { ok: true, path: this.paths.plan };
+		return this.planState.confirmDraft();
 	}
 
 	/**
@@ -2039,29 +1883,21 @@ export class StewardRuntime {
 	 * 方便用户说「刚才那版我想改成 X」。
 	 */
 	cancelDraft(): void {
-		this.restoreDraft(this.draft, "cancelled", this.task);
+		this.planState.cancelDraft();
 	}
 
 	/** 取消时间（面板/日志用）。 */
 	get cancelledAtText(): string | undefined {
-		return this.cancelledAt;
+		return this.planState.cancelledAt;
 	}
 
 	/** 从会话 entry 恢复草案 / 已确认状态（压缩、切树、重启之后）。 */
 	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task): void {
-		this.draft = draft;
-		this.phase = phase;
-		this.task = task;
-		this.planned = phase === "confirmed";
-		this.finished = false;
-		this.confirmedAt = undefined;
-		this.cancelledAt = phase === "cancelled" ? new Date().toISOString() : undefined;
-		if (draft && phase === "drafting") this.stashDraft(draft);
-		this.options.onChange?.();
+		this.planState.restoreDraft(draft, phase, task);
 	}
 
 	get currentTask(): string | undefined {
-		return this.task;
+		return this.planState.task;
 	}
 
 	/**
@@ -2071,52 +1907,28 @@ export class StewardRuntime {
 	 * 它会顺手清掉上一轮保留的副本。
 	 */
 	stewardState(): StewardState | undefined {
-		const state = buildStewardState({
-			task: this.task,
+		return this.planState.buildState({
 			team: this.team,
 			statuses: this.tracker.all(),
 			board: this.readBoard(),
-			planned: this.planned,
-			cancelled: this.phase === "cancelled",
-			plan: this.phase === "cancelled" ? undefined : planContext(this.draft),
-			selfEdit: this.recentSelfEdit(),
-			finished: this.finished,
-			stalls: this.stallNotes,
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
-			...(() => {
-				const request = this.lastRequest;
-				if (!request || Object.keys(this.team.members).length > 0) return {};
-				if (request.status === "pending") {
-					return {
-						approval: "pending" as const,
-						approvalWho: request.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、"),
-					};
-				}
-				if (request.status === "rejected") return { approval: "rejected" as const };
-				return {};
-			})(),
+			lastRequest: this.lastRequest,
+			revisionCount: this.tracker.revisionCount,
 		});
-		if (state) {
-			// 提醒只给一次：真的被注入出去了才清空。
-			this.stallNotes = [];
-			this.consumedRevision = this.tracker.revisionCount;
-		}
-		return state;
 	}
 
 	/** 状态是否变过（没被注入块消费过的事件）。 */
 	get stateDirty(): boolean {
-		return this.tracker.revisionCount !== this.consumedRevision;
+		return this.planState.isDirty(this.tracker.revisionCount);
 	}
 
 	/** 收尾：不再催活。 */
 	finish(): void {
-		this.finished = true;
-		this.options.onChange?.();
+		this.planState.finish();
 	}
 
 	get isFinished(): boolean {
-		return this.finished;
+		return this.planState.finished;
 	}
 
 	/** 读共享黑板（全队可见）。 */
@@ -2163,75 +1975,9 @@ export class StewardRuntime {
 }
 
 export { rolePrompt, upOf } from "../prompts/roles.js";
+export { renderReport, withBoard, withNotes } from "./report.js";
 
 type HireResult = { message: string; members: Member[]; requestId?: string } & (
 	| { ok: true; status: "admitted" }
 	| { ok: false; status: "pending" | "rejected" | "error" }
 );
-
-function makeTaskId(): string {
-	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
-	return `t-${stamp}-${randomBytes(6).toString("hex")}`;
-}
-
-/**
- * 把交接笔记拼在任务前面（报告 M11）。
- *
- * 笔记是主管写给这个成员的「这块地之前踩过什么坑」，比黑板更持久；
- * 以前只落盘，成员永远看不到，等于白记。
- */
-export function withNotes(notes: string | undefined, task: string): string {
-	const trimmed = notes?.trim();
-	if (!trimmed) return task;
-	return `<steward-notes>\n${trimmed}\n</steward-notes>\n\n${task}`;
-}
-
-/** 黑板全队可见，每次派活时读取最新内容。 */
-export function withBoard(board: string, task: string): string {
-	const trimmed = board.trim();
-	if (!trimmed) return task;
-	return `<steward-board>\n${trimmed}\n</steward-board>\n\n${task}`;
-}
-
-/**
- * 任务报告的 Markdown。导出是为了可测（报告 H4：三态必须在文件里体现）。
- */
-export function renderReport(input: {
-	taskId: string;
-	member: string;
-	task: string;
-	reply: string;
-	error?: string;
-	startedAt: number;
-	finishedAt: number;
-	sessionFile: string;
-	/** boss 自己动手的次数（报告里记一笔）。 */
-	selfEdits: number;
-	/** 三态结局（报告 H4）：done 有正文 / unknown 跑完没说话 / failed 报错或超时。 */
-	outcome: TaskOutcome;
-	cleanupWarning?: string;
-}): string {
-	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
-	return [
-		`# ${input.taskId}`,
-		"",
-		`- member: ${input.member}`,
-		`- started: ${new Date(input.startedAt).toISOString()}`,
-		`- finished: ${new Date(input.finishedAt).toISOString()} (${seconds}s)`,
-		`- session: ${input.sessionFile}`,
-		`- status: ${input.outcome.status}`,
-		`- boss 亲自动手: ${input.selfEdits} 次`,
-		"",
-		"## Task",
-		"",
-		input.task,
-		"",
-		"## Result",
-		"",
-		input.outcome.status === "failed"
-			? `error: ${input.outcome.error ?? input.error ?? "unknown failure"}`
-			: input.reply.trim() || "(这一轮没有任何正文输出：status=unknown)",
-		"",
-		...(input.cleanupWarning ? ["## Warnings", "", input.cleanupWarning, ""] : []),
-	].join("\n");
-}

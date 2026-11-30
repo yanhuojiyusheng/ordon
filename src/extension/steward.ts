@@ -1,16 +1,25 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { agentFile, stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/paths.js";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { agentFile, stewardPaths } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
-import { writeJsonAtomic } from "../team/team.js";
-import { departmentLabel, numberedRoster } from "../team/department.js";
 import type { BossDelivery, Role } from "../team/types.js";
 import { hireApprovalDialog } from "../tui/dialog.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
 import { messageFrom, StewardRuntime, type ReloadTask } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { registerBossTools } from "../tools/boss/index.js";
+import {
+	handleClearCommand,
+	handleDeliveryCommand,
+	handleDeptCommand,
+	handleRecallCommand,
+	handleSwitchCommand,
+	handleWorktreeCommand,
+	parseHireArgs,
+	renderRoster,
+} from "./commands.js";
+import { persistedPlan, readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 
@@ -103,65 +112,6 @@ export function toolCallArgs(record: ToolCallRecord): Record<string, unknown> | 
 	return record.input ?? record.args;
 }
 
-function parseHireArgs(args: string[]): Array<{ name: string; codename?: string; role: "boss" | "manager" | "worker" | "reviewer" | "planner"; department?: string }> {
-	const out: Array<{ name: string; codename?: string; role: "boss" | "manager" | "worker" | "reviewer" | "planner"; department?: string }> = [];
-	// 默认直属 boss（空部门）；要进部门就显式写 --dept（那个部门得先由 boss 建起来）。
-	let department = "";
-	for (let i = 0; i < args.length; i++) {
-		const arg = args[i] ?? "";
-		if (arg === "--部门" || arg === "--dept") {
-			department = args[++i] ?? department;
-			continue;
-		}
-		const [name, codename] = arg.split(":");
-		if (!name) continue;
-		// 命令行的 `/steward hire` 只招普通工人：角色要 manager/reviewer 请让 boss 用 hire 工具。
-		out.push({ name, codename: codename || undefined, role: "worker" });
-	}
-	return out.map((entry) => ({ ...entry, department }));
-}
-
-/** 草案在 session 里的 customType。 */
-const PLAN_ENTRY = "steward-plan";
-
-/** 一份可恢复的草案状态。 */
-interface PlanEntry {
-	draft: import("../workflow/plan.js").PlanDraft | undefined;
-	phase: import("../workflow/plan.js").DraftPhase;
-	task?: string;
-}
-
-/**
- * 把草案写进会话（`custom` entry）。
- *
- * 为什么不用 plan.md：plan.md 只有确认后的存档价值，草案还得能被压缩/切树后恢复；
- * `custom` entry 跟着分支走，回滚分支时草案也一起回滚，语义正好。
- */
-function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
-	try {
-		pi.appendEntry(PLAN_ENTRY, { version: 1, ...entry });
-	} catch {
-		// 没有会话（-p / rpc 的一次性会话）时不需要恢复，写不进去就算了。
-	}
-}
-
-/** 从当前分支倒着找最后一条计划状态，包括尚未交草案的新任务。 */
-function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
-	try {
-		const branch = ctx.sessionManager.getBranch();
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
-			if (entry.type !== "custom" || entry.customType !== PLAN_ENTRY) continue;
-			const data = entry.data as (Partial<PlanEntry> & { version?: number }) | undefined;
-			if (data?.version !== 1) return undefined;
-			return { draft: data.draft, phase: data.phase ?? "drafting", task: data.task ?? data.draft?.task };
-		}
-	} catch {
-		// 老会话 / 非交互宿主没有 sessionManager 的完整 API：当成没有草案。
-	}
-	return undefined;
-}
-
 /**
  * `/steward` 的全部子命令（报告 M12 之后抽出来，便于单测直接调）。
  *
@@ -223,33 +173,6 @@ export function parseStewardCommand(raw: string): { sub: string; rest: string[];
 	const [first = "", ...rest] = text.split(/\s+/);
 	const sub = SUBCOMMANDS.has(first) ? first : "";
 	return { sub, rest, restText: rest.join(" ").trim(), task: text };
-}
-
-function renderRoster(rows: ReturnType<StewardRuntime["lines"]>, focus?: string): string[] {
-	return [...numberedRoster(rows)].flatMap(([department, group]) => [
-		departmentLabel({ department }),
-		...group.map(({ member, number }) => {
-			const marker = member.name === focus ? "▸ " : "  ";
-			const tool = member.currentTool ? ` · ${member.currentTool}` : "";
-			return `${marker}${number}. ${member.codename}(${member.name}) · ${member.role} · ${member.state}${tool}`;
-		}),
-	]);
-}
-
-/**
- * 当前分支没有草案时的只读兜底：把落盘的已确认计划打印出来。
- *
- * 只读，不恢复 draft/phase——打印一份历史计划不能等于用户重新确认，
- * 也不能把取消掉的草案拽回已确认。
- */
-function persistedPlan(paths: { plan: string }): string {
-	try {
-		const text = readFileSync(paths.plan, "utf8").trimEnd();
-		if (text) return `当前分支还没有草案。已确认的 plan.md（${paths.plan}）：\n\n${text}`;
-	} catch {
-		// 没有计划文件就走下面的默认提示。
-	}
-	return "当前会话分支还没有草案。";
 }
 
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
@@ -316,92 +239,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			ctx.ui.notify(renderRoster(rows).join("\n"), "info");
 			return;
 		}
-		case "dept": {
-			// /steward dept                     → 列部门
-			// /steward dept new <名> <部长>     → 建部（唯 boss 能做）
-			// /steward dept lead <名> <部长>    → 部长离任后补任
-			const action = rest[0] ?? "";
-			if (!action) {
-				const depts = runtime.departmentLines();
-				const direct = runtime.directMembers();
-				const lines = depts.map(
-					(d) =>
-						`「${d.name}」· ${d.vacancy ? "（部长空缺，用 /steward dept lead " + d.name + " <成员> 补任）" : `部长 ${d.manager}`} · ${d.members.join("、") || "（无成员）"}`,
-				);
-				lines.push(`boss 直属 · ${direct.length ? direct.map((n) => runtime.codenameOf(n) + `(${n})`).join("、") : "（无）"}`);
-				ctx.ui.notify(lines.join("\n"), "info");
-				return;
-			}
-			if (action === "suspend" || action === "dissolve") {
-				const [, name, ...note] = rest;
-				if (!name) {
-					ctx.ui.notify("用法：/steward dept suspend <部门名> [说明]", "warning");
-					return;
-				}
-				const ok = await ctx.ui.confirm(
-					`解散「${name}」`,
-					"整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。继续？",
-				);
-				if (!ok) {
-					ctx.ui.notify("已取消", "info");
-					return;
-				}
-				const result = await runtime.suspendDepartment(name, note.join(" ").trim());
-				ctx.ui.notify(result.message, result.ok ? "info" : "error");
-				return;
-			}
-			if (action === "new" || action === "lead") {
-				const [, name, who] = rest;
-				if (!name || !who) {
-					ctx.ui.notify(`用法：/steward dept ${action} <部门名> <成员名>`, "warning");
-					return;
-				}
-				const result = action === "new" ? await runtime.createDepartment(name, who) : await runtime.appointManager(name, who);
-				ctx.ui.notify(result.message, result.ok ? "info" : "error");
-				return;
-			}
-			ctx.ui.notify(`不认识的子命令：dept ${action}（用 new / lead，或不带参数看列表）`, "warning");
+		case "dept":
+			await handleDeptCommand(rest, deps);
 			return;
-		}
-		case "recall": {
-			// /steward recall <name|codename>      → 召回一个人
-			// /steward recall --dept <部门>        → 整部门召回
-			// /steward recall                      → 列出还能召回的人与剩余时间
-			const deptIndex = rest.findIndex((arg) => arg === "--dept" || arg === "--部门");
-			if (deptIndex >= 0) {
-				const name = rest.slice(deptIndex + 1).join(" ");
-				if (!name) {
-					ctx.ui.notify("用法：/steward recall --dept <部门名>", "warning");
-					return;
-				}
-				const result = await runtime.recall(name, { department: true });
-				ctx.ui.notify(result.message, result.ok ? "info" : "error");
-				return;
-			}
-			const target = restText.trim();
-			if (!target) {
-				const list = runtime.recalls();
-				if (list.length === 0) {
-					ctx.ui.notify("没有待召回的成员（暂离窗口 30 分钟，过期的已自动离职）", "info");
-					return;
-				}
-				const now = Date.now();
-				ctx.ui.notify(
-					list
-						.map((entry) => {
-							const left = Math.max(0, Math.round((entry.deadline - now) / 60000));
-							const where = entry.department || "boss 直属";
-							return `${entry.codename}(${entry.name}) · ${where} · ${entry.reason === "suspend" ? "部门解散" : "个人解雇"} · 还剩 ${left} 分钟`;
-						})
-						.join("\n"),
-					"info",
-				);
-				return;
-			}
-			const result = await runtime.recall(target);
-			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+		case "recall":
+			await handleRecallCommand(rest, restText, deps);
 			return;
-		}
 		case "hire": {
 			if (!rest[0]) {
 				ctx.ui.notify("用法：/steward hire <name>[:codename] ... [--部门 d]", "warning");
@@ -413,121 +256,19 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "delivery": {
 			// 让用户能当场切换「回执是插进当前回合还是排队」。写进 config.json，重启也有效。
-			// 报告 M12：以前取的是原串第 2 个字符（打字机 bug），所以
-			// 「/steward delivery queue」永远判成非法并回到用法提示。
 			const want = restText.trim();
-			const runtimeNow = runtime;
-			if (want !== "steer" && want !== "queue") {
-				// 参数不认识：只报当前值与用法，不把半截词写进配置
-				// （报告 M12：以前会把原串第 2 个字符当模式写盘，配置直接坏掉）。
-				const bad = want ? `「${want}」不是合法模式；` : "";
-				ctx.ui.notify(`${bad}当前回执方式：${runtimeNow.config.bossDelivery}（用法：/steward delivery steer|queue）`, "info");
-				return;
-			}
-			const path = runtimeNow.paths.config;
-			let raw: Record<string, unknown> = {};
-			try {
-				const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("配置必须是 JSON 对象");
-				raw = parsed as Record<string, unknown>;
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-					ctx.ui.notify(`无法读取 ${path}：${(error as Error).message}`, "error");
-					return;
-				}
-			}
-			try {
-				writeJsonAtomic(path, { ...raw, bossDelivery: want });
-			} catch (error) {
-				ctx.ui.notify(`回执方式写入失败：${(error as Error).message}`, "error");
-				return;
-			}
-			// 运行时是一次性读配置的：直接改字段，避免为一次切换重建整个池。
-			(runtimeNow.config as { bossDelivery: string }).bossDelivery = want;
-			ctx.ui.notify(
-				want === "steer"
-					? "回执改成 steer：boss 干活时也会立刻插入（当场看到）"
-					: "回执改成 queue：等 boss 这一轮结束再给（不再是 Follow-up 提示）",
-				"info",
-			);
+			handleDeliveryCommand(want, deps);
 			return;
 		}
 		case "clear":
 		case "wipe":
-		case "reset": {
-			// 先停掉子进程再删目录：反过来的话 rack 正在写的会话文件会在删除中途复活。
-			const root = stewardPaths(ctx.cwd).root;
-			if (!existsSync(root)) {
-				ctx.ui.notify(`没有可清的状态（${root} 不存在）`, "info");
-				return;
-			}
-			const retainWorktrees = () => {
-				const artifacts = worktreeArtifacts(ctx.cwd);
-				if (!artifacts.length) return false;
-				ctx.ui.notify(`有待验收的隔离目录，请先用 /steward worktree list 查看并处理：\n${artifacts.join("\n")}`, "warning");
-				return true;
-			};
-			if (retainWorktrees()) return;
-			const ok = await ctx.ui.confirm(
-				"清除全部 steward 设定？",
-				`将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`,
-			);
-			if (!ok) {
-				ctx.ui.notify("已取消，什么都没删", "info");
-				return;
-			}
-			if (retainWorktrees()) return;
-			try {
-				await runtime.stopAndWait();
-				deps.resetAll();
-				const { removed } = wipeStewardState(ctx.cwd);
-				deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
-				ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
-			} catch (error) {
-				ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
-			}
+		case "reset":
+			await handleClearCommand(deps);
 			return;
-		}
-		case "worktree": {
-			// 并行写任务的隔离 checkout：list / show / merge / drop。
-			// 合并与丢弃都是不可逆的仓库动作，一律显式给 taskId，不做批量猜测。
-			const [action, taskId] = rest;
-			if (!action || action === "list") {
-				const records = runtime.worktreeList();
-				ctx.ui.notify(
-					records.length === 0
-						? "没有隔离中的任务：并行写才会建临时 worktree，串行/非 git 仓库一直在主目录跑"
-						: records.map((r) => `${r.taskId}  ${r.branch}  基线 ${r.base || "未知"}  ${r.path}`).join("\n"),
-					"info",
-				);
-				return;
-			}
-			if (!taskId) {
-				ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId>", "warning");
-				return;
-			}
-			if (action === "show") {
-				const result = runtime.inspectWorktree(taskId);
-				ctx.ui.notify(result.diff ? `${result.message}\n\n${result.diff}` : result.message, result.ok ? "info" : "error");
-				return;
-			}
-			if (action === "merge" || action === "drop") {
-				const verb = action === "merge" ? "合并回登记的基线分支" : "丢弃（改动不要了）";
-				const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
-				if (!ok) {
-					ctx.ui.notify("已取消", "info");
-					return;
-				}
-				const result = action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId);
-				ctx.ui.notify(result.message, result.ok ? "info" : "warning");
-				return;
-			}
-			ctx.ui.notify(`不认识的子命令：worktree ${action}`, "warning");
+		case "worktree":
+			await handleWorktreeCommand(rest, deps);
 			return;
-		}
 		case "plan": {
-			// 报告 M10：审批框装不下时，这就是「真能看正文的入口」。
-			// 输出到 notify（可滚动），不截断；草案还在的话顺手把当前版也打印出来。
 			const draft = runtime.currentDraft;
 			const phase = runtime.draftPhase;
 			const parts: string[] = [`草案阶段：${phase}`];
@@ -536,41 +277,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			ctx.ui.notify(parts.join("\n"), phase === "confirmed" ? "info" : "warning");
 			return;
 		}
-		case "switch": {
-			const want = restText.trim();
-			let target = want;
-			if (!want) {
-				const rows = runtime.lines();
-				const current = runtime.focus;
-				const who = rows.find((row) => row.name === current)?.codename ?? current ?? "boss";
-				const body = renderRoster(rows, current);
-				ctx.ui.notify([`对话对象：${who}`, ...body, "用法：/steward switch <编号|代号|name|boss>"].join("\n"), "info");
-				return;
-			}
-			if (/^\d+$/.test(want) || want.startsWith("name:")) {
-				const roster = [...numberedRoster(runtime.lines()).values()].flat();
-				const exact = want.startsWith("name:");
-				const selected = exact ? roster.find(({ member }) => member.name === want.slice(5)) : roster[Number(want) - 1];
-				if (!selected) {
-					ctx.ui.notify(exact ? `没有这个成员：${want.slice(5)}` : `没有编号 ${want} 的成员，用 /steward status 查看当前编号。`, "error");
-					return;
-				}
-				target = selected.member.name;
-			}
-			const result = runtime.focusOn(target);
-			if (!result.ok) {
-				ctx.ui.notify(result.message, "error");
-				return;
-			}
-			ui.refresh();
-			ctx.ui.notify(
-				result.who === "boss"
-					? "回到 boss：之后输入直接给老板"
-					: `现在直接和 ${result.who} 说话；boss 仍在后台收报告。/steward switch boss 回到老板`,
-				"info",
-			);
+		case "switch":
+			handleSwitchCommand(restText, deps);
 			return;
-		}
 		case "cost": {
 			const rows = runtime.costReport();
 			if (rows.length === 0) {
