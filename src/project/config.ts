@@ -123,7 +123,8 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
 		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
-		taskTimeoutMs: Math.min(pickNumber("taskTimeoutMs", 1, true), 2_147_483_647),
+		taskTimeoutMs: Math.min(pickNumber("taskTimeoutMs", 0, true), 2_147_483_647),
+		maxTaskDurationMs: Math.min(pickNumber("maxTaskDurationMs", 0, true), 2_147_483_647),
 		bossDelivery:
 			raw.bossDelivery === "queue" || raw.bossDelivery === "steer" || raw.bossDelivery === "auto"
 				? raw.bossDelivery

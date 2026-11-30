@@ -104,7 +104,9 @@ export function displayWidth(text: string): number {
 export function safeStatusNote(note?: string): string | undefined {
 	if (typeof note !== "string") return undefined;
 	if (["已停止", "上一轮中断（进程重启，无法对账）", "成员进程已中断", "last task failed"].includes(note)) return note;
-	return /^(?:last task failed: no settle within |no tokens or tools for )[0-9]+s$/.test(note) ? note : undefined;
+	return /^(?:last task failed: no settle (?:within [0-9]+s|\((?:idle|max duration) [0-9]+s\))|no tokens or tools for [0-9]+s)$/.test(note)
+		? note
+		: undefined;
 }
 
 /**

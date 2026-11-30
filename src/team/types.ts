@@ -197,12 +197,17 @@ export interface StewardConfig {
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;
 	/**
-	 * 一条活最多等多久结算。超时按失败处理，报告里写 `no settle within Ns`。
+	 * 无活动续期超时（毫秒，默认 15 分钟，`0` 表示关闭）。
 	 *
-	 * 以前写死在 `RackPool.runTask` 的默认参数里（15 分钟），部长级任务要等下属
-	 * 回执，很容易整条撞上去；现在由配置决定，默认值保持不变。
+	 * 只要成员持续产生事件（流式吐字、工具起止、模型请求），计时器会自动续期，
+	 * 避免正在工作的长任务被误杀；连续这么久没有任何新事件时触发超时并中止后台会话。
 	 */
 	taskTimeoutMs: number;
+	/**
+	 * 可选的单任务总活跃时长硬上限（毫秒，默认 `0` 表示不限制，`waiting` 期间暂停计时）。
+	 * 适合无人值守场景防止死循环无限消耗；触发时同样会中止后台会话。
+	 */
+	maxTaskDurationMs: number;
 	/**
 	 * 成员回执回到 boss 会话的方式。
 	 *
@@ -228,5 +233,6 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	absoluteApprovalThreshold: 9,
 	stallTimeoutMs: 120_000,
 	taskTimeoutMs: 15 * 60_000,
+	maxTaskDurationMs: 0,
 	bossDelivery: "auto",
 };

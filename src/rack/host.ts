@@ -612,7 +612,18 @@ export class RackProcess {
 	}
 }
 
-type PromptSettlement = { text?: string; error?: string; timedOut?: boolean };
+type PromptSettlement = { text?: string; error?: string; timedOut?: boolean; timeoutKind?: "idle" | "max" };
+
+/** 成员还在持续推进工作的事件：每次收到都会刷新无活动超时计时器。 */
+const ACTIVITY_EVENTS = new Set([
+	"agent_start",
+	"request_start",
+	"request_end",
+	"text_delta",
+	"tool_start",
+	"tool_end",
+	"agent_end",
+]);
 
 /**
  * rack 池：成员一律按名寻址，池负责决定它落在哪个进程、进程挂了怎么重拉。
@@ -658,6 +669,7 @@ export class RackPool implements Host {
 		member: string;
 		finish: (settled: PromptSettlement) => void;
 		pause: (paused: boolean) => void;
+		touch: () => void;
 	}>();
 
 	/** 发一条 prompt 的协程 id（跨进程唯一即可）。 */
@@ -670,30 +682,76 @@ export class RackPool implements Host {
 	/**
 	 * 等某条 prompt 真正跑完。
 	 *
-	 * 超时不再「放行返回 undefined」，而是带 `timedOut` 结束 —— 以前放行让报告写成
-	 * done（报告 H4）。`rackName` 记下来是为了「这个 rack 崩了」时只结束它自己的活。
+	 * - `idleTimeoutMs`（>0）采用**活跃续期**：只要成员还在吐字、跑工具或发起新回合，
+	 *   就自动刷新计时器，避免正常干活的长任务被误杀；`0` 表示关闭空闲超时。
+	 * - `maxDurationMs`（>0）为可选的总活跃时长硬上限（`waiting` 期间同样暂停），`0` 表示不限。
+	 * - 超时不再「放行返回 undefined」，而是带 `timedOut` 结束（报告 H4）。
 	 */
-	private waitPrompt(id: string, timeoutMs: number, rackName: string, member: string): Promise<PromptSettlement> {
+	private waitPrompt(
+		id: string,
+		idleTimeoutMs: number,
+		rackName: string,
+		member: string,
+		maxDurationMs = 0,
+	): Promise<PromptSettlement> {
 		return new Promise((resolve) => {
-			let remaining = timeoutMs;
-			let started = 0;
-			let timer: ReturnType<typeof setTimeout> | undefined;
+			const hasIdle = idleTimeoutMs > 0;
+			const hasMax = maxDurationMs > 0;
+			const touchThrottleMs = hasIdle ? Math.min(1_000, Math.max(0, Math.floor(idleTimeoutMs / 4))) : 0;
+			let paused = false;
+			let lastTouchAt = 0;
+			let idleTimer: ReturnType<typeof setTimeout> | undefined;
+			let remainingMax = maxDurationMs;
+			let maxStarted = 0;
+			let maxTimer: ReturnType<typeof setTimeout> | undefined;
 			const finish = (settled: PromptSettlement) => {
-				clearTimeout(timer);
+				clearTimeout(idleTimer);
+				clearTimeout(maxTimer);
+				idleTimer = undefined;
+				maxTimer = undefined;
 				this.promptWaiters.delete(id);
 				resolve(settled);
 			};
-			const pause = (paused: boolean) => {
-				if (paused && timer) {
-					remaining = Math.max(0, remaining - (performance.now() - started));
-					clearTimeout(timer);
-					timer = undefined;
-				} else if (!paused && !timer) {
-					started = performance.now();
-					timer = setTimeout(() => finish({ timedOut: true }), remaining);
+			const armIdle = (now: number) => {
+				if (!hasIdle) return;
+				clearTimeout(idleTimer);
+				lastTouchAt = now;
+				idleTimer = setTimeout(() => finish({ timedOut: true, timeoutKind: "idle" }), idleTimeoutMs);
+			};
+			const armMax = (now: number) => {
+				if (!hasMax || maxTimer) return;
+				maxStarted = now;
+				maxTimer = setTimeout(() => finish({ timedOut: true, timeoutKind: "max" }), remainingMax);
+			};
+			const pause = (wantPause: boolean) => {
+				const now = performance.now();
+				if (wantPause) {
+					if (paused) return;
+					paused = true;
+					clearTimeout(idleTimer);
+					idleTimer = undefined;
+					if (maxTimer) {
+						remainingMax = Math.max(0, remainingMax - (now - maxStarted));
+						clearTimeout(maxTimer);
+						maxTimer = undefined;
+					}
+					return;
+				}
+				paused = false;
+				armIdle(now);
+				armMax(now);
+			};
+			const touch = () => {
+				const now = performance.now();
+				if (paused) {
+					pause(false);
+					return;
+				}
+				if (hasIdle && now - lastTouchAt >= touchThrottleMs) {
+					armIdle(now);
 				}
 			};
-			this.promptWaiters.set(id, { rack: rackName, member, finish, pause });
+			this.promptWaiters.set(id, { rack: rackName, member, finish, pause, touch });
 			pause(false);
 		});
 	}
@@ -757,9 +815,13 @@ export class RackPool implements Host {
 			if (kind === "settled") {
 				const settled = event as { id?: unknown; text?: unknown; error?: unknown };
 				this.releasePrompt(settled.id, settled.text, settled.error);
-			} else if (kind === "waiting" || kind === "request_start") {
+			} else if (kind === "waiting") {
 				for (const waiter of this.promptWaiters.values()) {
-					if (waiter.rack === name && waiter.member === session) waiter.pause(kind === "waiting");
+					if (waiter.rack === name && waiter.member === session) waiter.pause(true);
+				}
+			} else if (kind && ACTIVITY_EVENTS.has(kind)) {
+				for (const waiter of this.promptWaiters.values()) {
+					if (waiter.rack === name && waiter.member === session) waiter.touch();
 				}
 			}
 			for (const handler of this.eventHandlers) handler(session, event as { kind: string; [k: string]: unknown });
@@ -977,20 +1039,38 @@ export class RackPool implements Host {
 	 *   助手消息」兜底，那条往往是上一轮的旧话，报告里就变成了别人的成功；
 	 * - `failed`：rack 报错、进程没了、或等到超时。
 	 */
-	async runTask(name: string, text: string, timeoutMs = 15 * 60_000, signal?: AbortSignal): Promise<TaskOutcome> {
+	async runTask(
+		name: string,
+		text: string,
+		timeoutMs = 15 * 60_000,
+		signal?: AbortSignal,
+		maxDurationMs = 0,
+	): Promise<TaskOutcome> {
 		const rack = await this.ensureMember(name, signal);
 		signal?.throwIfAborted();
 		const promptId = this.nextPromptId();
 		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
-		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
+		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name, maxDurationMs);
+		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
 		try {
-			await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId }, timeoutMs);
+			await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId }, ackTimeoutMs);
 		} catch (error) {
 			// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
 			this.releasePrompt(promptId, undefined, (error as Error).message);
 		}
 		const settled = await wait;
-		if (settled.timedOut) return { status: "failed", text: "", error: `no settle within ${Math.round(timeoutMs / 1000)}s` };
+		if (settled.timedOut) {
+			// 超时后主动中止后台会话，避免前台已判失败/释放 worktree 而后台仍在运行。
+			if (this.racks) {
+				await this.abort(name).catch(() => {});
+			}
+			const error = settled.timeoutKind === "max"
+				? `no settle (max duration ${Math.round(maxDurationMs / 1000)}s)`
+				: settled.timeoutKind === "idle"
+					? `no settle (idle ${Math.round(timeoutMs / 1000)}s)`
+					: `no settle within ${Math.round(timeoutMs / 1000)}s`;
+			return { status: "failed", text: "", error };
+		}
 		if (settled.error) return { status: "failed", text: "", error: settled.error };
 		// 答复由 rack 按「这条活投递之后」的消息区间切出来，不共用 getLastAssistantText()。
 		const answer = typeof settled.text === "string" ? settled.text : "";
@@ -1010,8 +1090,9 @@ export class RackPool implements Host {
 		// 不投递任何东西，只登记一个 id；如果此刻正忙，等这一轮跑完。
 		const promptId = this.nextPromptId();
 		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
+		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
 		try {
-			await rack.send({ type: "wait-settled", name, promptId }, timeoutMs);
+			await rack.send({ type: "wait-settled", name, promptId }, ackTimeoutMs);
 		} catch (error) {
 			this.releasePrompt(promptId, undefined, (error as Error).message);
 		}

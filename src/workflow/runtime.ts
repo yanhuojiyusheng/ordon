@@ -1614,12 +1614,24 @@ export class StewardRuntime {
 			else if (this.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.cwd);
 			if (!active()) return;
 			try {
-				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
+				outcome = await this.pool.runTask(
+					target,
+					prompt,
+					this.config.taskTimeoutMs,
+					cancellation.signal,
+					this.config.maxTaskDurationMs,
+				);
 			} catch {
 				if (!active()) return;
 				retries += 1;
 				this.tracker.markDead(target);
-				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
+				outcome = await this.pool.runTask(
+					target,
+					prompt,
+					this.config.taskTimeoutMs,
+					cancellation.signal,
+					this.config.maxTaskDurationMs,
+				);
 			}
 			if (outcome.status !== "failed") {
 				this.memberSnapshots.set(target, composed.next);

@@ -263,3 +263,93 @@ await check("状态：重启后遗留的 dead 归成 interrupted，不会一直�
 	assert(state?.state === "interrupted", `遗留 dead 应变 interrupted，实际 ${state?.state}`);
 	assert((getStatus(paths, "w1")?.state ?? "") === "interrupted", "修正后的状态要写回磁盘");
 });
+
+await check("超时续期：成员持续产生事件会刷新无活动计时，不因超过 taskTimeoutMs 被误杀", async () => {
+	const { RackPool } = hostModule;
+	const { dir } = freshProject("timeout-renew");
+	const pool = new RackPool({ cwd: dir, rackSize: 4 });
+	const rack = pool.rackFor("w1");
+	const emit = (event) => {
+		for (const listener of rack.listeners) listener("w1", event);
+	};
+	let lastPromptId = "";
+	pool.ensureMember = async () => rack;
+	rack.send = async (cmd) => {
+		if (cmd.type === "prompt") lastPromptId = String(cmd.promptId ?? "");
+		return { queued: true };
+	};
+	try {
+		const task = pool.runTask("w1", "长任务", 120);
+		for (const event of [
+			{ kind: "agent_start" },
+			{ kind: "text_delta", text: "思考中" },
+			{ kind: "tool_start", tool: "bash" },
+			{ kind: "tool_end", tool: "bash", isError: false },
+			{ kind: "text_delta", text: "收尾中" },
+		]) {
+			await new Promise((resolve) => setTimeout(resolve, 45));
+			emit(event);
+		}
+		// 累计已运行 ~225ms，明显超过 120ms 的单次空闲阈值，但因持续活动不应超时。
+		emit({ kind: "settled", id: lastPromptId, text: "长任务圆满完成" });
+		const outcome = await task;
+		assert(outcome.status === "done" && outcome.text === "长任务圆满完成", `持续活动时不应被误杀：${JSON.stringify(outcome)}`);
+	} finally {
+		pool.shutdown();
+	}
+});
+
+await check("超时兜底：无活动或超过 maxTaskDurationMs 时判失败并主动 abort 后台会话，taskTimeoutMs=0 可关闭空闲超时", async () => {
+	const { RackPool } = hostModule;
+	const { safeStatusNote } = statusModule;
+	const { load } = await import("./lib/context.mjs");
+	const { pickConfig } = await load("project/config.js");
+	const { dir } = freshProject("timeout-abort");
+	const pool = new RackPool({ cwd: dir, rackSize: 4 });
+	const rack = pool.rackFor("w1");
+	const emit = (event) => {
+		for (const listener of rack.listeners) listener("w1", event);
+	};
+	const aborted = [];
+	let lastPromptId = "";
+	pool.ensureMember = async () => rack;
+	pool.abort = async (name) => { aborted.push(name); };
+	rack.send = async (cmd) => {
+		if (cmd.type === "prompt") lastPromptId = String(cmd.promptId ?? "");
+		return { queued: true };
+	};
+	try {
+		// 1. 真正无活动超过空闲阈值 -> 判 idle 超时并主动 abort 后台会话。
+		const idleOut = await pool.runTask("w1", "卡死任务", 70);
+		assert(idleOut.status === "failed" && /no settle \(idle /.test(idleOut.error ?? ""), `应报 idle 超时：${JSON.stringify(idleOut)}`);
+		assert(aborted.length === 1 && aborted[0] === "w1", `超时必须主动 abort 后台会话：${JSON.stringify(aborted)}`);
+
+		// 2. 持续活动但超过 maxTaskDurationMs 硬上限 -> 判 max duration 超时并 abort。
+		const cappedTask = pool.runTask("w1", "无限循环任务", 120, undefined, 150);
+		const ticker = setInterval(() => emit({ kind: "text_delta", text: "loop" }), 35);
+		let cappedOut;
+		try {
+			cappedOut = await cappedTask;
+		} finally {
+			clearInterval(ticker);
+		}
+		assert(cappedOut.status === "failed" && /no settle \(max duration /.test(cappedOut.error ?? ""), `应触发总时长上限：${JSON.stringify(cappedOut)}`);
+		assert(aborted.length === 2, "超过总时长上限同样应 abort 后台会话");
+
+		// 3. taskTimeoutMs=0 关闭空闲超时，配置解析也支持 0 与 maxTaskDurationMs。
+		const cfg = pickConfig({ taskTimeoutMs: 0, maxTaskDurationMs: 3_600_000 }, "config.json");
+		assert(cfg.taskTimeoutMs === 0 && cfg.maxTaskDurationMs === 3_600_000, `配置应支持 0 与 maxTaskDurationMs：${JSON.stringify(cfg)}`);
+		const quietTask = pool.runTask("w1", "关闭空闲超时", 0);
+		await new Promise((resolve) => setTimeout(resolve, 90));
+		emit({ kind: "settled", id: lastPromptId, text: "慢但完成了" });
+		const quietOut = await quietTask;
+		assert(quietOut.status === "done" && quietOut.text === "慢但完成了", `taskTimeoutMs=0 不应触发空闲超时：${JSON.stringify(quietOut)}`);
+
+		// 4. safeStatusNote 放行新旧超时摘要。
+		assert(safeStatusNote("last task failed: no settle (idle 900s)") === "last task failed: no settle (idle 900s)", "应放行 idle 超时摘要");
+		assert(safeStatusNote("last task failed: no settle (max duration 3600s)") === "last task failed: no settle (max duration 3600s)", "应放行总时长上限摘要");
+		assert(safeStatusNote("last task failed: no settle within 900s") === "last task failed: no settle within 900s", "应兼容旧格式摘要");
+	} finally {
+		pool.shutdown();
+	}
+});
