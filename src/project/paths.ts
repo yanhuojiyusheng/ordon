@@ -47,6 +47,8 @@ export interface StewardPaths {
 	planDraft: string;
 	/** 共享黑板：boss 写目标/约束/进度，成员只读 */
 	board: string;
+	/** 已完成任务自动共享的紧凑事实（同任务内跨成员只读可见） */
+	facts: string;
 	/** 待用户处理的雇佣审批申请（首次组队用；跨会话、跨重启保存） */
 	approval: string;
 	/** 暂离（解雇/部门解散）的归档：待交接内容与召回截止点都在这里 */
@@ -81,6 +83,7 @@ export function stewardPaths(root: string): StewardPaths {
 		plan: join(base, "plan.md"),
 		planDraft: join(base, "plan.draft.md"),
 		board: join(base, "board.md"),
+		facts: join(base, "facts.json"),
 		approval: join(base, "approval.json"),
 		archive: join(base, "archive"),
 	};

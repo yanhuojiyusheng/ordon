@@ -26,6 +26,13 @@ export function withBoard(board: string, task: string): string {
 	return `<steward-board>\n${trimmed}\n</steward-board>\n\n${task}`;
 }
 
+/** 近期已完成任务的共享事实，派活时自动附带，减少重复发现与人工转述。 */
+export function withFacts(facts: string, task: string): string {
+	const trimmed = facts.trim();
+	if (!trimmed) return task;
+	return `<steward-facts>\n${trimmed}\n</steward-facts>\n\n${task}`;
+}
+
 /**
  * 任务报告的 Markdown。导出是为了可测（报告 H4：三态必须在文件里体现）。
  */

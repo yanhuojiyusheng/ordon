@@ -36,11 +36,12 @@ import {
 } from "../team/department.js";
 import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
 import { formatTaskBrief, type TaskBrief } from "./brief.js";
+import { buildSharedFact, clearFacts, formatFacts, markFactMerged, readFacts, recordFact, removeFact } from "./facts.js";
 import type { StewardState } from "./inject.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
 import { writeRepoSkeleton } from "./repo-map.js";
-import { makeTaskId, renderReport, summarizeReceipt, withBoard, withNotes } from "./report.js";
+import { makeTaskId, renderReport, summarizeReceipt, withBoard, withFacts, withNotes } from "./report.js";
 import { StatusTracker } from "./status.js";
 import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask } from "./task-journal.js";
 import {
@@ -1287,12 +1288,28 @@ export class StewardRuntime {
 	 * 失败（冲突）时**不删现场**：worktree 与分支都留着，`message` 里写明到哪里看。
 	 */
 	mergeWorktree(taskId: string): { ok: boolean; message: string } {
-		return this.worktrees.mergeWorktree(taskId);
+		const result = this.worktrees.mergeWorktree(taskId);
+		if (result.ok) {
+			try {
+				markFactMerged(this.paths, taskId);
+			} catch {
+				// 合并已完成，事实状态更新失败不影响结果。
+			}
+		}
+		return result;
 	}
 
 	/** 丢掉一条隔离任务（不合并）：成员跑完了但 boss 不要这份改动。 */
 	discardWorktree(taskId: string): { ok: boolean; message: string } {
-		return this.worktrees.discardWorktree(taskId);
+		const result = this.worktrees.discardWorktree(taskId);
+		if (result.ok) {
+			try {
+				removeFact(this.paths, taskId);
+			} catch {
+				// 清理已完成，事实状态更新失败不影响结果。
+			}
+		}
+		return result;
 	}
 
 	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
@@ -1352,7 +1369,11 @@ export class StewardRuntime {
 				pending.started = started;
 			}
 			const taskText = prior ? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${text}` : text;
-			const prompt = messageFrom(pending.sender, withBoard(readBoard(this.paths), withNotes(this.readNotes(target), taskText)));
+			const facts = formatFacts(readFacts(this.paths), taskId);
+			const prompt = messageFrom(
+				pending.sender,
+				withBoard(readBoard(this.paths), withFacts(facts, withNotes(this.readNotes(target), taskText))),
+			);
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			if (!active()) return;
 			try {
@@ -1425,6 +1446,24 @@ export class StewardRuntime {
 		const summary = summarizeReceipt(reply, error, taskId, basename(reportPath));
 		// 对话里一律用代号称呼人；name 是文件系统用的 id，不该露给用户看。
 		const who = this.codenameOf(target);
+		if (!this.closing && !error && reply.trim()) {
+			try {
+				recordFact(
+					this.paths,
+					buildSharedFact({
+						taskId,
+						member: target,
+						codename: who,
+						taskText: text,
+						reply,
+						reportFileName: basename(reportPath),
+						worktreeBranch: record?.branch,
+					}),
+				);
+			} catch {
+				// 共享事实写入失败不阻断回执投递。
+			}
+		}
 		const reportNote = reportError ? `，报告未能落盘：${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";
 		const routeNote = route === "boss" ? "" : `, 回执给你 ${this.codenameOf(route)}：汇总后上报 boss`;
 		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote})`;
@@ -1737,9 +1776,12 @@ export class StewardRuntime {
 		return this.planState.selfEditCount;
 	}
 
-	/** 当前任务（`/steward <任务>` 的那句话）。接新任务时刷新本地仓库骨架供 boss/planner 查阅。 */
+	/** 当前任务（`/steward <任务>` 的那句话）。接新任务时刷新本地仓库骨架并重置旧任务共享事实。 */
 	setTask(task: string | undefined): void {
-		if (task?.trim()) writeRepoSkeleton(this.paths);
+		if (task?.trim()) {
+			writeRepoSkeleton(this.paths);
+			clearFacts(this.paths);
+		}
 		this.restoreDraft(undefined, task ? "drafting" : "idle", task);
 	}
 
