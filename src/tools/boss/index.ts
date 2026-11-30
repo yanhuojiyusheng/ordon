@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DraftPhase, PlanDraft } from "../../workflow/plan.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
-import { createWaitTool } from "../wait.js";
+import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.js";
 import { createBoardTool } from "./board.js";
 import { createFinishTool } from "./finish.js";
 import { createFireTool } from "./fire.js";
@@ -15,7 +15,7 @@ export function registerBossTools(
 	pi: ExtensionAPI,
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
 	writePlanEntry: (entry: { draft: PlanDraft; phase: DraftPhase }) => void,
-	startWait: (seconds: number) => void,
+	startWait: (request: WaitRequest, ctx?: ExtensionContext) => WaitStartOutcome | undefined | void,
 ): void {
 	pi.registerTool(createWaitTool("boss", startWait));
 	pi.registerTool(createHireTool(getRuntime));

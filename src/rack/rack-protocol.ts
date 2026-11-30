@@ -52,6 +52,10 @@ export type RackEvent =
 	| { kind: "agent_start" }
 	| { kind: "agent_end" }
 	| { kind: "waiting" }
+	/** 成员（主管）开启 mode="all" 汇聚等待屏障，前台据此缓冲常规完工回执。 */
+	| { kind: "wait_barrier"; generation: number; mode: "all"; tasks?: string[] }
+	/** 汇聚等待到期，前台据此刷出已缓冲回执或唤醒成员。 */
+	| { kind: "wait_timeout"; generation: number }
 	| { kind: "settled" }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
 	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */

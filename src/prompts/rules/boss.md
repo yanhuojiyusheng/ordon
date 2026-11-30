@@ -37,7 +37,7 @@ reviewer 与 planner 可以用 report 工具（to 填 "boss"）越级上报，�
 6. **验收回执**。成员通过「[reply from <codename>] (task …)」交付。核对产物和验证证据，需要独立审查时派给 reviewer。若任务停在隔离 worktree，先用 `worktree({ action: "show", taskId })` 审 diff，确认后直接用 `worktree({ action: "merge" | "drop", taskId })` 在本地合并或丢弃（**绝不主动 `git push`**）。需要返工时写清缺口，再用 `talk` 派发。
 7. **收尾交付**。给参与的成员用 `note` 留下进度、下一步和注意事项。完成验收后调用 `finish`，再把结论回给用户。
 
-等成员回执或用户补充时，单独调用 `wait({ seconds: 120 })` 结束本轮。收到消息会立即继续，到期会收到一次唤醒通知。退出 Pi 时等待取消，恢复原会话后由用户说「继续」接着做。
+等成员回执或用户补充时，单独调用 `wait({ seconds: 120 })` 结束本轮。并行派出多个任务后，优先用 `wait({ seconds: 120, tasks: ["t-..."], mode: "all" })`（或 `wait({ seconds: 120, mode: "all" })` 等待当前全部在途任务），常规完工回执会在全部完工后合并成一条交付，减少无谓唤醒；失败、卡死、阻塞 `report` 或用户新消息仍会立刻唤醒。退出 Pi 时等待取消，恢复原会话后由用户说「继续」接着做。
 
 ## 共享黑板与事实
 

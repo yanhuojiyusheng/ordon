@@ -86,7 +86,7 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 
 ## 等待与恢复
 
-boss 和所有成员可以单独调用 `wait({ seconds: 120 })`，让当前模型轮结束。回执或用户消息到达时，原会话立即续跑。没有消息时，到期唤醒一次。成员等待期间保留原任务和工作目录。切到该成员后直接输入补充信息，会送进这条任务，实际交付后才写报告。
+boss 和所有成员可以单独调用 `wait({ seconds: 120 })`，让当前模型轮结束。回执或用户消息到达时，原会话立即续跑。没有消息时，到期唤醒一次。并行派出多条任务时，boss 和 manager 可调用 `wait({ seconds: 120, tasks: [...], mode: "all" })`（或仅传 `mode: "all"` 自动跟踪当前派出的全部在途任务）开启**汇聚等待屏障**：常规完工回执先在运行时缓冲，待目标任务全部完工或到期后合并成一条批量回执唤醒，减少重复唤醒开销；失败、卡死、阻塞 `report` 或用户输入仍会立刻打破屏障唤醒。成员等待期间保留原任务和工作目录。切到该成员后直接输入补充信息，会送进这条任务，实际交付后才写报告。
 
 退出 Pi 会暂停团队、取消所有等待。重新打开原 Pi 会话，对 boss 说「继续」，未完成的派活按原任务编号恢复，成员沿用原会话和工作目录。需要再等时，重新调用 `wait`。仅退出 Steward 面板时，团队继续运行。Pi 的无会话模式只保留本次运行的任务。
 
@@ -266,7 +266,7 @@ fire({ names: ["w1", "w2"] })
 | `talk({ target, text })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
-| `wait({ seconds })` | 结束本轮。收到消息立即继续，到期唤醒一次。所有成员也可调用 |
+| `wait({ seconds, tasks?, mode? })` | 结束本轮；支持 `mode: "all"` 汇聚多个并行任务常规回执后一次唤醒，失败/阻塞仍立刻唤醒。所有成员也可调用 |
 
 成员侧另有 `report({ text, to? })`：默认交给直属上级；`to: "boss"` 只有 `reviewer` / `planner` 能真越级，其他角色照样逐级走。
 

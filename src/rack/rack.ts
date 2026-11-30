@@ -45,7 +45,7 @@ interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	busy: boolean;
-	wait?: { deadline: number; timer?: ReturnType<typeof setTimeout> };
+	wait?: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
 	preflights: Set<Promise<void>>;
@@ -164,7 +164,14 @@ function armWait(entry: SessionEntry): void {
 		if (entry.wait !== wait || sessions.get(entry.name) !== entry || entry.stopping || closingSessions) return;
 		delete wait.timer;
 		if (!entry.session.isIdle) return;
+		const isBarrier = wait.barrier === true;
 		cancelWait(entry);
+		if (isBarrier) {
+			// 汇聚等待交由前台统一刷出缓冲回执或发送到期唤醒，避免拆成两条消息唤醒两次。
+			if (send({ type: "event", name: entry.name, event: { kind: "wait_timeout", generation: entry.generation } })) {
+				return;
+			}
+		}
 		void entry.session.sendCustomMessage(
 			{ customType: "steward-wait", content: "[steward] 等待到期，请检查当前进度并继续。", display: true },
 			{ triggerTurn: true, deliverAs: "followUp" },
@@ -339,11 +346,24 @@ async function openMemberSession(
 		generation,
 		role,
 		(event) => send({ type: "event", name, event }),
-		(seconds) => {
+		(request) => {
 			const entry = requireSession(name);
 			if (entry.stopping) throw new Error(`${name} 正在停活`);
 			cancelWait(entry);
-			entry.wait = { deadline: performance.now() + seconds * 1000 };
+			const barrier = request.mode === "all";
+			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(barrier ? { barrier: true } : {}) };
+			if (barrier) {
+				send({
+					type: "event",
+					name,
+					event: {
+						kind: "wait_barrier",
+						generation,
+						mode: "all",
+						...(request.tasks?.length ? { tasks: request.tasks } : {}),
+					},
+				});
+			}
 		},
 	);
 

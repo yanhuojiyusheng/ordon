@@ -63,6 +63,7 @@ import {
 	type HandoverItem,
 } from "./handover.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
+import { resolveWaitMode, WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 import { evaluateHire, type ApprovalRecord } from "../team/hire.js";
@@ -94,6 +95,7 @@ type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 type NoteEvent = Extract<RackEvent, { kind: "note" }>;
+type WaitBarrierEvent = Extract<RackEvent, { kind: "wait_barrier" }>;
 type MemberIdentity = Pick<Member, "name" | "generation">;
 
 /** 一次 hire 请求里的一个人。 */
@@ -181,6 +183,7 @@ export class StewardRuntime {
 	private stopped = false;
 	private readonly worktrees: WorktreeCoordinator;
 	private readonly planState: PlanState;
+	private readonly waitBarriers = new WaitBarrierManager();
 	private dispatchBatch: Promise<void> | undefined;
 	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
 	private mainWriter: Promise<void> | undefined;
@@ -241,12 +244,24 @@ export class StewardRuntime {
 		this.pool.onMemberEvent((member, event) => {
 			const generation = typeof event.generation === "number" ? event.generation : undefined;
 			if (this.stopped || this.stoppingMembers.has(member)) return;
-			if (event.kind === "delegate" || event.kind === "note" || event.kind === "report") {
+			if (event.kind === "delegate" || event.kind === "note" || event.kind === "report" || event.kind === "wait_barrier" || event.kind === "wait_timeout") {
 				const sender = this.reload().members[member];
 				if (!sender || sender.name === "boss" || generation !== (sender.generation ?? 1)) return;
 				const actor = { name: sender.name, generation };
 				if (event.kind === "report") {
 					this.deliverReport(sender, event as unknown as ReportEvent);
+				} else if (event.kind === "wait_barrier") {
+					const barrier = event as unknown as WaitBarrierEvent;
+					const armed = this.armWaitBarrier(sender.name, { tasks: barrier.tasks, mode: "all" });
+					if (armed.skipped) {
+						void this.replyToManager(actor, "等待的目标任务均已结束或当前无在途任务，请核对回执并继续。");
+					}
+				} else if (event.kind === "wait_timeout") {
+					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
+					if (!released.delivered) {
+						const suffix = released.remaining.length ? `（仍在途：${released.remaining.join("、")}）` : "";
+						void this.replyToManager(actor, `等待到期${suffix}，请检查当前进度并继续。`);
+					}
 				} else if (event.kind === "delegate") {
 					void this.handleDelegate(actor, event as unknown as DelegateEvent);
 				} else {
@@ -269,6 +284,9 @@ export class StewardRuntime {
 			}
 			const active = this.team.members[member];
 			if (!active || (generation !== undefined && generation !== (active.generation ?? 1))) return;
+			if (event.kind === "request_start" && this.waitBarriers.has(member)) {
+				this.releaseWaitBarrier(member, "interrupted", true);
+			}
 			if (event.kind === "usage") {
 				// 旁路统计：absorbUsage 落盘与 tracker 写 status 都在 stdout.data 同步链上，
 				// 任何一步抛出都是前台 uncaughtException。失败只丢这一条统计。
@@ -297,17 +315,30 @@ export class StewardRuntime {
 
 	private cancelTasks(targets?: ReadonlySet<string>): number {
 		let cancelled = 0;
+		const cancelledIds = new Set<string>();
 		for (const [taskId, task] of this.pending) {
 			if (targets && !targets.has(task.target)) continue;
 			this.pending.delete(taskId);
 			task.cancellation.abort();
+			cancelledIds.add(taskId);
 			cancelled += 1;
+		}
+		if (!this.stopped && !this.closing && cancelledIds.size > 0) {
+			for (const entry of this.waitBarriers.notifyCancelled(cancelledIds)) {
+				if (targets?.has(entry.owner)) continue;
+				if (entry.owner === "boss") {
+					this.deliverBossDirect(entry.text, false);
+				} else {
+					this.deliverMemberDirect(entry.owner, entry.text, { from: "steward" });
+				}
+			}
 		}
 		return cancelled;
 	}
 
 	private stopScheduling(): void {
 		this.stopped = true;
+		this.waitBarriers.clear();
 		this.cancelTasks();
 		this.approvalDialog?.abort();
 		this.tracker.stop();
@@ -904,6 +935,7 @@ export class StewardRuntime {
 			this.save();
 			for (const dept of vacated) vacateDepartment(this.paths, dept.name, dept.manager);
 			for (const member of fired) {
+				this.handoverWaitBarrier(member.name, member.department);
 				this.pool.forget(member.name);
 				this.tracker.drop(member.name);
 			}
@@ -966,6 +998,7 @@ export class StewardRuntime {
 			this.save();
 			if (manager) vacateDepartment(this.paths, department, manager);
 			for (const member of fired) {
+				this.handoverWaitBarrier(member.name, member.department);
 				this.pool.forget(member.name);
 				this.tracker.drop(member.name);
 			}
@@ -1085,12 +1118,78 @@ export class StewardRuntime {
 		this.announceToBoss(messageFrom("user", text));
 	}
 
-	/** 把消息送进 boss 会话；`auto` 模式下仅紧急消息（失败/阻塞/卡死）立刻插入，常规完工排队交付。 */
-	announceToBoss(text: string, urgent = false): void {
+	/** 直接投递消息到 boss 会话（不经过汇聚屏障拦截）。 */
+	private deliverBossDirect(text: string, urgent = false): void {
 		const mode: BossDelivery = this.config.bossDelivery === "auto"
 			? (urgent ? "steer" : "queue")
 			: this.config.bossDelivery;
 		this.options.deliverToBoss(text, mode);
+	}
+
+	/** 把消息送进 boss 会话；`auto` 模式下仅紧急消息（失败/阻塞/卡死）立刻插入，常规完工排队交付。 */
+	announceToBoss(text: string, urgent = false): void {
+		if (urgent && this.waitBarriers.has("boss")) {
+			const outcome = this.waitBarriers.intercept("boss", { from: "steward", text, urgent: true });
+			if (outcome.action === "flush") {
+				this.deliverBossDirect(outcome.text, true);
+				return;
+			}
+		}
+		this.deliverBossDirect(text, urgent);
+	}
+
+	/** 为 boss 或 manager 登记汇聚等待屏障（mode="all"）；目标任务均已结束时返回 skipped=true。 */
+	armWaitBarrier(
+		owner: string,
+		request: Pick<WaitRequest, "tasks" | "mode">,
+	): { armed: boolean; skipped?: boolean; tracking: string[] } {
+		if (resolveWaitMode(request) !== "all") return { armed: false, tracking: [] };
+		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
+		const activeTaskIds = requested?.length
+			? requested.filter((id) => this.pending.has(id))
+			: [...this.pending.entries()]
+				.filter(([, task]) => (owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner))
+				.map(([id]) => id);
+		if (activeTaskIds.length === 0) return { armed: false, skipped: true, tracking: [] };
+		const entry = this.waitBarriers.arm(owner, activeTaskIds);
+		return { armed: Boolean(entry), tracking: entry?.targets ?? [] };
+	}
+
+	/** 释放汇聚屏障并按需把已缓冲的回执投递给调用方（到期 / 提前打断用）。 */
+	releaseWaitBarrier(
+		owner: string,
+		reason: "timeout" | "interrupted" = "interrupted",
+		deliver = true,
+	): { hadBarrier: boolean; delivered: boolean; remaining: string[] } {
+		const released = this.waitBarriers.release(owner, reason);
+		if (!released) return { hadBarrier: false, delivered: false, remaining: [] };
+		if (deliver && released.text) {
+			if (owner === "boss") {
+				this.deliverBossDirect(released.text, false);
+			} else {
+				this.deliverMemberDirect(owner, released.text, {
+					from: "steward",
+					department: this.team.members[owner]?.department,
+				});
+			}
+			return { hadBarrier: true, delivered: true, remaining: released.remaining };
+		}
+		return { hadBarrier: true, delivered: false, remaining: released.remaining };
+	}
+
+	/** 成员暂离或部门解散时，把其屏障内尚未投递的回执转入部门交接簿，确保不丢回执。 */
+	private handoverWaitBarrier(owner: string, department: string | undefined): void {
+		const released = this.waitBarriers.release(owner, "interrupted");
+		if (!released?.collected.length) return;
+		for (const item of released.collected) {
+			this.queueHandover(item.department ?? department, {
+				kind: "receipt",
+				from: item.from ?? "?",
+				to: owner,
+				taskId: item.taskId,
+				text: item.text,
+			});
+		}
 	}
 
 	/** 派活时记录实际说话人，并按需拼装结构化派活契约与目标符号轮廓。回执仍按派活来源路由。 */
@@ -1517,10 +1616,29 @@ export class StewardRuntime {
 		text: string,
 		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
 	): void {
+		const urgent = meta.urgent === true;
+		const intercepted = this.waitBarriers.intercept(route, {
+			taskId: meta.taskId,
+			from: meta.from,
+			department: meta.department,
+			text,
+			urgent,
+		});
+		if (intercepted.action === "buffered") return;
+		const payload = intercepted.action === "flush" ? intercepted.text : text;
+		const isUrgent = intercepted.action === "flush" ? intercepted.urgent : urgent;
 		if (route === "boss") {
-			this.announceToBoss(text, meta.urgent === true);
+			this.deliverBossDirect(payload, isUrgent);
 			return;
 		}
+		this.deliverMemberDirect(route, payload, meta);
+	}
+
+	private deliverMemberDirect(
+		route: string,
+		text: string,
+		meta: { from?: string; taskId?: string; department?: string; generation?: number } = {},
+	): void {
 		const recipient = this.reload().members[route];
 		const department = meta.department ?? departmentOfVacated(loadHandover(this.paths), route);
 		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: route, taskId: meta.taskId, text };
@@ -1597,7 +1715,14 @@ export class StewardRuntime {
 			text: `[reply from ${from}] (上报给 ${recipient?.codename ?? `「${department}」部长`})\n${event.text}`,
 		};
 		if (recipient && !this.hasPausedTask(recipient.name)) {
-			void this.pool.insert(recipient.name, item.text).catch(() => this.queueHandover(department, item));
+			const intercepted = this.waitBarriers.intercept(recipient.name, {
+				from,
+				department,
+				text: item.text,
+				urgent: true,
+			});
+			const payload = intercepted.action === "flush" ? intercepted.text : item.text;
+			void this.pool.insert(recipient.name, payload).catch(() => this.queueHandover(department, { ...item, text: payload }));
 			return;
 		}
 		this.queueHandover(department, item);

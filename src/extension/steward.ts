@@ -322,7 +322,7 @@ export default function (pi: ExtensionAPI) {
 	let runtimeSessionId: string | undefined;
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
-	let bossWait: { deadline: number; timer?: ReturnType<typeof setTimeout> } | undefined;
+	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
 
 	const cancelBossWait = (): void => {
 		clearTimeout(bossWait?.timer);
@@ -489,9 +489,18 @@ export default function (pi: ExtensionAPI) {
 			return ensureRuntime(ctx);
 		},
 		(entry) => writePlanEntry(pi, entry),
-		(seconds) => {
+		(request, ctx) => {
 			cancelBossWait();
-			bossWait = { deadline: performance.now() + seconds * 1000 };
+			if (request.mode === "all") {
+				const active = ctx ? ensureRuntime(ctx) : runtime;
+				const outcome = active?.armWaitBarrier("boss", request);
+				if (outcome?.skipped) return { skipped: true };
+				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
+				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
+			}
+			runtime?.releaseWaitBarrier("boss", "interrupted", true);
+			bossWait = { deadline: performance.now() + request.seconds * 1000 };
+			return undefined;
 		},
 	);
 
@@ -597,20 +606,29 @@ export default function (pi: ExtensionAPI) {
 
 	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
 	pi.on("tool_execution_end", () => ui?.refresh());
-	pi.on("turn_start", cancelBossWait);
+	pi.on("turn_start", () => {
+		cancelBossWait();
+		runtime?.releaseWaitBarrier("boss", "interrupted", true);
+	});
 	pi.on("agent_settled", (event, ctx) => {
 		ui?.refresh();
 		// 一个 run 结束：下一个请求按最新状态重新锚定。
 		live.clear(sessionKey(ctx));
-		if (event.aborted || ctx.hasPendingMessages?.()) cancelBossWait();
+		if (event.aborted || ctx.hasPendingMessages?.()) {
+			cancelBossWait();
+			runtime?.releaseWaitBarrier("boss", "interrupted", true);
+		}
 		const wait = bossWait;
 		if (!wait || wait.timer) return;
 		wait.timer = setTimeout(() => {
 			if (bossWait !== wait) return;
 			cancelBossWait();
 			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+			const flushed = runtime?.releaseWaitBarrier("boss", "timeout", true);
+			if (flushed?.delivered) return;
+			const suffix = flushed?.remaining.length ? `（仍在途：${flushed.remaining.join("、")}）` : "";
 			pi.sendMessage(
-				{ customType: "steward-wait", content: "[steward] 等待到期，请检查当前进度并继续。", display: true },
+				{ customType: "steward-wait", content: `[steward] 等待到期${suffix}，请检查当前进度并继续。`, display: true },
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
 		}, Math.max(0, wait.deadline - performance.now()));

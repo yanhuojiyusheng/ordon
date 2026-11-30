@@ -1,4 +1,4 @@
-import { createWaitTool } from "../wait.ts";
+import { createWaitTool, type WaitRequest } from "../wait.ts";
 import { createFireTool } from "./fire.ts";
 import { createHireTool } from "./hire.ts";
 import { createNoteTool } from "./note.ts";
@@ -11,7 +11,7 @@ export function createMemberTools(
 	generation: number,
 	role: string | undefined,
 	emit: EmitMemberEvent,
-	startWait: (seconds: number) => void,
+	startWait: (request: WaitRequest) => void,
 ) {
 	const managerTools = tools.includes("talk")
 		? [

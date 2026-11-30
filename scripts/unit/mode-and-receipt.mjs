@@ -324,3 +324,193 @@ await check("共享事实：成员完工自动沉淀事实并在后续派活注�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("汇聚等待：boss mode=all 合并多个并行常规回执，全部完工时仅唤醒一次", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { createWaitTool } = await load("tools/wait.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-boss-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker" },
+			{ name: "w2", codename: "阿二", role: "worker" },
+		]);
+		saveTeam(paths, team);
+
+		const delivered = [];
+		const gates = new Map();
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, delivery) => delivered.push({ text, delivery }),
+		});
+		runtime.pool.runTask = async (member) => {
+			const gate = gates.get(member);
+			if (gate) await gate.promise;
+			return { status: "done", text: `${member} 完工` };
+		};
+
+		// 无在途任务时 mode=all 跳过休眠（不 terminate）。
+		const waitTool = createWaitTool("boss", (req) => {
+			const armed = runtime.armWaitBarrier("boss", req);
+			return armed.skipped ? { skipped: true } : armed.armed ? { tracking: armed.tracking } : undefined;
+		});
+		const skipped = await waitTool.execute("w0", { seconds: 60, mode: "all" });
+		assert(!skipped.terminate && skipped.details?.skipped === true, "无在途任务时应跳过等待而不结束本轮");
+
+		// 派出两个并行任务，然后开启 mode=all 汇聚屏障（不传 tasks 自动追踪全部 boss 在途任务）。
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w2", Promise.withResolvers());
+		const r1 = await runtime.talk("w1", "改文件 A");
+		const r2 = await runtime.talk("w2", "改文件 B");
+		const waitRes = await waitTool.execute("w1", { seconds: 60, mode: "all" });
+		assert(waitRes.terminate === true && waitRes.details?.tracking?.length === 2, `应追踪两条在途任务：${JSON.stringify(waitRes)}`);
+
+		// 第一个任务完工：被缓冲，不唤醒 boss。
+		gates.get("w1").resolve();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert(delivered.length === 0, `首个常规完工应被缓冲，实际投递：${JSON.stringify(delivered)}`);
+
+		// 第二个任务完工：合并成一条批量回执，唤醒一次。
+		gates.get("w2").resolve();
+		await runtime.settlePending(2000);
+		assert(delivered.length === 1, `全部完工应合并为 1 条投递，实际 ${delivered.length}`);
+		assert(delivered[0].delivery === "queue", "常规批量回执在 auto 模式下仍走 queue");
+		assert(
+			delivered[0].text.includes("批量回执") && delivered[0].text.includes(r1.taskId) && delivered[0].text.includes(r2.taskId),
+			`批量回执应包含两项任务内容：${delivered[0].text}`,
+		);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("汇聚等待：失败告警与到期立即刷出已缓冲回执，不丢消息", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-urgent-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker" },
+			{ name: "w2", codename: "阿二", role: "worker" },
+		]);
+		saveTeam(paths, team);
+
+		const delivered = [];
+		const gates = new Map();
+		let w2Outcome = { status: "failed", text: "", error: "test failed" };
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, delivery) => delivered.push({ text, delivery }),
+		});
+		runtime.pool.runTask = async (member) => {
+			await gates.get(member).promise;
+			return member === "w1" ? { status: "done", text: "w1 正常完成" } : w2Outcome;
+		};
+
+		// 场景 1：w1 先完工被缓冲，w2 失败立刻打破屏障并走 steer 合并交付。
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w2", Promise.withResolvers());
+		const t1 = await runtime.talk("w1", "步骤一");
+		const t2 = await runtime.talk("w2", "步骤二");
+		assert(runtime.armWaitBarrier("boss", { tasks: [t1.taskId, t2.taskId], mode: "all" }).armed, "应登记屏障");
+		gates.get("w1").resolve();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert(delivered.length === 0, "w1 完工后应先缓冲");
+		gates.get("w2").resolve();
+		await runtime.settlePending(2000);
+		assert(delivered.length === 1 && delivered[0].delivery === "steer", `失败应立即以 steer 打破屏障：${JSON.stringify(delivered)}`);
+		assert(delivered[0].text.includes("w1 正常完成") && delivered[0].text.includes("test failed"), `应一并带出已缓冲回执与失败详情：${delivered[0].text}`);
+
+		// 场景 2：超时释放刷出已收集回执并标注仍在途任务。
+		delivered.length = 0;
+		w2Outcome = { status: "done", text: "w2 晚到完工" };
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w2", Promise.withResolvers());
+		const t3 = await runtime.talk("w1", "步骤三");
+		const t4 = await runtime.talk("w2", "步骤四");
+		runtime.armWaitBarrier("boss", { tasks: [t3.taskId, t4.taskId], mode: "all" });
+		gates.get("w1").resolve();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert(delivered.length === 0, "到期前应缓冲");
+		const flushed = runtime.releaseWaitBarrier("boss", "timeout", true);
+		assert(flushed.delivered && flushed.remaining.includes(t4.taskId), `到期应刷出缓冲并列出在途任务：${JSON.stringify(flushed)}`);
+		assert(delivered.length === 1 && delivered[0].text.includes(t3.taskId) && delivered[0].text.includes(t4.taskId), `到期消息应包含已收与在途：${delivered[0].text}`);
+		gates.get("w2").resolve();
+		await runtime.settlePending(2000);
+		assert(delivered.length === 2 && delivered[1].text.includes("w2 晚到完工"), "屏障解除后晚到回执照常投递");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("汇聚等待：manager 通过 wait_barrier 汇聚下属回执，暂离时缓冲转入部门交接簿", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { readHandover } = await load("workflow/handover.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-mgr-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const toManager = [];
+		const gates = new Map();
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.pool.runTask = async (member) => {
+			await gates.get(member).promise;
+			return { status: "done", text: `${member} 提交` };
+		};
+		runtime.pool.insert = async (name, text) => {
+			toManager.push({ name, text });
+			return "";
+		};
+		runtime.pool.abort = async () => {};
+		runtime.start();
+
+		// 主管派两个活，随后通过 rack 事件 wait_barrier 开启 mode=all。
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w2", Promise.withResolvers());
+		const r1 = await runtime.talk("w1", "实现 A", false, "m1");
+		const r2 = await runtime.talk("w2", "实现 B", false, "m1");
+		const emit = runtime.pool.eventHandlers[0];
+		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all", tasks: [r1.taskId, r2.taskId] });
+
+		gates.get("w1").resolve();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert(toManager.length === 0, `主管屏障应缓冲首个下属回执：${JSON.stringify(toManager)}`);
+
+		gates.get("w2").resolve();
+		await runtime.settlePending(2000);
+		assert(toManager.length === 1 && toManager[0].name === "m1", `主管应只被合并唤醒一次：${JSON.stringify(toManager)}`);
+		assert(toManager[0].text.includes(r1.taskId) && toManager[0].text.includes(r2.taskId), `主管批量回执应含两项任务：${toManager[0].text}`);
+
+		// 场景 2：主管屏障内已缓冲一条回执时被暂离，缓冲回执转入部门交接簿不丢失。
+		toManager.length = 0;
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w2", Promise.withResolvers());
+		const r3 = await runtime.talk("w1", "实现 C", false, "m1");
+		const r4 = await runtime.talk("w2", "实现 D", false, "m1");
+		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all", tasks: [r3.taskId, r4.taskId] });
+		gates.get("w1").resolve();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert(toManager.length === 0, "暂离前 r3 在缓冲中");
+
+		const fired = await runtime.fire(["m1"]);
+		assert(fired.ok, `暂离主管失败：${fired.message}`);
+		const pendingHandover = readHandover(paths, "core");
+		assert(pendingHandover.some((item) => item.taskId === r3.taskId), `主管暂离时缓冲回执应落盘到交接簿：${JSON.stringify(pendingHandover)}`);
+		gates.get("w2").resolve();
+		await runtime.settlePending(2000);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
