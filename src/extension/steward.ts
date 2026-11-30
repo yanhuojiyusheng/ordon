@@ -379,7 +379,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					// /steward recall                      → 列出还能召回的人与剩余时间
 					const deptIndex = rest.findIndex((arg) => arg === "--dept" || arg === "--部门");
 					if (deptIndex >= 0) {
-						const name = rest[deptIndex + 1];
+						const name = rest.slice(deptIndex + 1).join(" ");
 						if (!name) {
 							ctx.ui.notify("用法：/steward recall --dept <部门名>", "warning");
 							return;
@@ -388,7 +388,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 						ctx.ui.notify(result.message, result.ok ? "info" : "error");
 						return;
 					}
-					const target = rest.find((arg) => !arg.startsWith("--"));
+					const target = restText.trim();
 					if (!target) {
 						const list = runtime.recalls();
 						if (list.length === 0) {
