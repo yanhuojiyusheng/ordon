@@ -145,6 +145,9 @@ export function messageFrom(sender: string, text: string): string {
 export function replyRoute(pending: PendingTask | undefined, team: Team): "boss" | string {
 	const assigner = pending?.assigner;
 	if (!assigner || assigner === "boss") return "boss";
+	// 只认花名册里自己的键：`team.members["constructor"]` 拿到的是原型函数，
+	// 当成「派活人还在岗」就会把回执路由到一个不存在的会话，用户那边什么都收不到。
+	if (!Object.hasOwn(team.members, assigner)) return "boss";
 	const member = team.members[assigner];
 	if (!member || member.role === "boss") return "boss";
 	return assigner;
