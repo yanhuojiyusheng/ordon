@@ -114,11 +114,14 @@ manager 派的就回到这个 manager 的会话（头行写「汇总后上报 bo
 /steward 把 README 和 docs 一起改   →  boss 同一轮派出两个 worker
 worker A：.pi/steward/worktrees/<任务 A>/（从当前分支切出）
 worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
-  ↓ 两人各自完成后，回执带 [worktree] 路径，等 boss 验收
+  ↓ 两人各自完成后，回执带 [worktree] 路径，boss 可直接调 worktree 工具或手动命令验收
+worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff 并本地合并或丢弃（不主动 push）
 /steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
 /steward worktree merge <taskId>    # 合回登记的基线分支，成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 ```
+
+- **已完成事实自动共享**：同任务内任一成员完工后，系统自动将紧凑结论沉淀到 `.pi/steward/facts.json`，后续或并行派活自动通过 `<steward-facts>` 带给其他成员（含待合并 worktree 分支标记；合入后自动清除标注，新开任务自动清空）。
 
 - **主目录已有写任务时排队**。单个写任务已经在主目录开工，后来派出的写任务等它收工，再按当时的并行情况选择工作目录。
 

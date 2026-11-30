@@ -9,7 +9,8 @@
 - [handover.ts](handover.ts) 管部长空缺期间的收件箱：`vacate()` 记下谁离任、`push()` 按部门落盘（`handover.json`）、`readHandover()` 按到达顺序读出待交接消息，`acknowledgeHandover()` 在 rack 确认消息已写入成员会话后逐条清除。补任、召回及项目恢复会尝试投递积压。
 - [suspend.ts](suspend.ts) 管暂离归档：`collectArchive()` 把「停下时手上的活」（running / 排队 / 已出报告 + 摘要）写成 `archive/<name>-<时间>.md`，解散部门时另写整部门清单；召回依据是同名快照 `team.recalls`（30 分钟按实际时间算，随项目保存，逾期 `expireRecalls()` 落进 `team.archived`）。
 - [plan.ts](plan.ts) 校验和渲染计划草案。[plan-state.ts](plan-state.ts) 维护草案阶段与状态注入。[inject.ts](inject.ts) 组装注入 boss 会话的运行状态。
-- [report.ts](report.ts) 生成任务编号、拼接交接与黑板上下文、抽取紧凑回执摘要，并渲染任务报告。
+- [report.ts](report.ts) 生成任务编号、拼接交接与黑板上下文（及 `<steward-facts>`）、抽取紧凑回执摘要，并渲染任务报告。
+- [facts.ts](facts.ts) 在任务结算时抽取并持久化已完成事实（`facts.json`），供同任务并行或后续派活自动共享，新任务启动或 worktree 丢弃/合并时同步维护。
 - [brief.ts](brief.ts) 组装 `talk` 的结构化派活契约与目标符号轮廓。[repo-map.ts](repo-map.ts) 生成本地免费仓库骨架（`map.md`）与目标文件符号轮廓。
 - [worktree-coordinator.ts](worktree-coordinator.ts) 协调并行写任务的隔离锁、目录切换与验收合并。
 - [task-journal.ts](task-journal.ts) 记录原前台会话的未完成任务、派活顺序和已分配目录。`runtime.ts` 在关闭 Pi 时暂停任务，用户说「继续」后在原会话恢复。
