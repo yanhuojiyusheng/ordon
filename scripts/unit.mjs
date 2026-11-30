@@ -13,9 +13,9 @@ import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, write
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const root = new URL("..", import.meta.url).pathname;
+const root = fileURLToPath(new URL("..", import.meta.url));
 const skipBuild = process.argv.includes("--skip-build");
 // 报告 M14：构建目录要按运行隔离。以前固定 /tmp/steward-unit，
 // 两个人（或 CI 上两个 job）同时跑就会互相删对方的产物，报出莫名其妙的
