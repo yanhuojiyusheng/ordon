@@ -9,6 +9,7 @@ import { createHireTool } from "./hire.js";
 import { createNoteTool } from "./note.js";
 import { createProposePlanTool } from "./propose-plan.js";
 import { createTalkTool } from "./talk.js";
+import { createWorktreeTool } from "./worktree.js";
 
 export function registerBossTools(
 	pi: ExtensionAPI,
@@ -23,5 +24,6 @@ export function registerBossTools(
 	pi.registerTool(createBoardTool(getRuntime));
 	pi.registerTool(createProposePlanTool(getRuntime, writePlanEntry));
 	pi.registerTool(createTalkTool(getRuntime));
+	pi.registerTool(createWorktreeTool(getRuntime));
 	pi.registerTool(createFinishTool(getRuntime));
 }
