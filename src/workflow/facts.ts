@@ -14,6 +14,8 @@ export interface SharedFact {
 	report: string;
 	/** 若在隔离 worktree 中完工，记录分支名，合并或丢弃后会更新。 */
 	worktreeBranch?: string;
+	/** 从 git 实测提取的实际改动文件列表（排除 Steward 状态目录）。 */
+	touchedFiles?: string[];
 	at: number;
 }
 
@@ -43,11 +45,13 @@ export function buildSharedFact(input: {
 	reply: string;
 	reportFileName: string;
 	worktreeBranch?: string;
+	touchedFiles?: readonly string[];
 	at?: number;
 }): SharedFact {
 	const compact = summarizeReceipt(input.reply, undefined, input.taskId, input.reportFileName, FACT_SUMMARY_MAX_CHARS)
 		.replace(/\s*\n+\s*/g, " | ")
 		.trim();
+	const touchedFiles = [...new Set((input.touchedFiles ?? []).map((f) => f.trim().replaceAll("\\", "/")).filter(Boolean))].slice(0, 12);
 	return {
 		taskId: input.taskId,
 		member: input.member,
@@ -56,6 +60,7 @@ export function buildSharedFact(input: {
 		summary: compact,
 		report: input.reportFileName,
 		...(input.worktreeBranch ? { worktreeBranch: input.worktreeBranch } : {}),
+		...(touchedFiles.length > 0 ? { touchedFiles } : {}),
 		at: input.at ?? Date.now(),
 	};
 }
@@ -126,8 +131,11 @@ export function formatFacts(facts: SharedFact[], excludeTaskId?: string): string
 	let totalChars = 0;
 	for (const fact of [...candidates].reverse()) {
 		const wt = fact.worktreeBranch ? ` · worktree:${fact.worktreeBranch}(待合并)` : "";
+		const filesLine = fact.touchedFiles?.length
+			? `\n  改动文件：${fact.touchedFiles.slice(0, 6).join("、")}${fact.touchedFiles.length > 6 ? ` 等 ${fact.touchedFiles.length} 个` : ""}`
+			: "";
 		const line = escapeFactsClosingTag(
-			`- [${fact.codename} · ${fact.taskId}${wt}] 目标：${fact.goal}\n  结果：${fact.summary}（详见 ${fact.report}）`,
+			`- [${fact.codename} · ${fact.taskId}${wt}] 目标：${fact.goal}${filesLine}\n  结果：${fact.summary}（详见 ${fact.report}）`,
 		);
 		const cost = line.length + (selected.length > 0 ? 1 : 0);
 		if (selected.length > 0 && totalChars + cost > FACTS_MAX_CHARS) break;

@@ -647,3 +647,145 @@ await check("会话压缩：/steward compact 拒绝运行中成员，空闲成�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防深层文档饿死，合入后刷新 map.md", async () => {
+	const { buildRepoSkeleton, extractFileOutlines, extractSymbols } = await load("workflow/repo-map.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-map-v2-"));
+	try {
+		// 1. 验证 TS 类方法、Python 类方法、Rust impl 方法提取（且过滤 if/for 控制语句）。
+		const tsSymbols = extractSymbols("src/svc.ts", [
+			"export class AuthService {",
+			"  constructor() {}",
+			"  async verifyToken(raw: string): Promise<boolean> {",
+			"    if (raw) { return true; }",
+			"    for (const c of raw) {}",
+			"    return false;",
+			"  }",
+			"  private revokeAll() {}",
+			"}",
+		].join("\n"));
+		const tsLabels = tsSymbols.map((s) => `${s.line}:${s.label}`);
+		assert(tsLabels.includes("1:export class AuthService"), `应提取类定义：${tsLabels}`);
+		assert(tsLabels.includes("3:AuthService.verifyToken") && tsLabels.includes("8:AuthService.revokeAll"), `应提取类方法：${tsLabels}`);
+		assert(!tsLabels.some((l) => l.includes(".if") || l.includes(".for") || l.includes(".constructor")), `不应误抓控制流或构造器：${tsLabels}`);
+
+		const pySymbols = extractSymbols("app.py", "class Worker:\n    def __init__(self):\n        pass\n    async def run_job(self):\n        return 1\n");
+		assert(pySymbols.some((s) => s.label === "def Worker.run_job"), `应提取 Python 类方法：${JSON.stringify(pySymbols)}`);
+
+		const rsSymbols = extractSymbols("lib.rs", "pub struct Pool;\nimpl Pool {\n    pub async fn spawn(&self) {}\n}\n");
+		assert(rsSymbols.some((s) => s.label === "fn Pool::spawn"), `应提取 Rust impl 方法：${JSON.stringify(rsSymbols)}`);
+
+		// 2. git 仓库里遵守 .gitignore 且按 BFS 浅层源码优先，深层大量文档不会饿死 src/。
+		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		writeFileSync(join(dir, ".gitignore"), "ignored_gen/\n", "utf8");
+		mkdirSync(join(dir, "ignored_gen"), { recursive: true });
+		writeFileSync(join(dir, "ignored_gen/dump.ts"), "export function shouldIgnore() {}\n", "utf8");
+		mkdirSync(join(dir, "docs/a/b/c"), { recursive: true });
+		for (let i = 0; i < 20; i++) {
+			writeFileSync(join(dir, `docs/a/b/c/note-${String(i).padStart(2, "0")}.md`), `# Note ${i}\n`, "utf8");
+		}
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src/core.ts"), "export function entryCore() {}\n", "utf8");
+		execFileSync("git", ["add", "-A"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+		const skeleton = buildRepoSkeleton(dir, { maxFiles: 5 });
+		assert(skeleton.includes("src/: core.ts (entryCore)"), `BFS 应优先收录浅层源码 src/core.ts：${skeleton}`);
+		assert(!skeleton.includes("shouldIgnore"), `应尊重 .gitignore 排除忽略目录：${skeleton}`);
+
+		const outline = extractFileOutlines(dir, ["src/core.ts"]);
+		assert(outline.includes("L1 export function entryCore"), `局部轮廓应正常提取：${outline}`);
+
+		// 3. mergeWorktree 成功后自动刷新 .pi/steward/map.md。
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		saveTeam(paths, team);
+		const wt = await load("workflow/worktree.js");
+		const record = wt.createWorktree({ root: dir, taskId: "t-map-refresh", allowDirty: true });
+		writeFileSync(join(record.path, "src/added.ts"), "export function newlyMerged() {}\n", "utf8");
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const merged = runtime.mergeWorktree("t-map-refresh");
+		assert(merged.ok, `合并应成功：${merged.message}`);
+		const mapContent = readFileSync(join(paths.root, "map.md"), "utf8");
+		assert(mapContent.includes("added.ts") && mapContent.includes("newlyMerged"), `合并后应刷新 map.md：${mapContent}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("共享事实：从 git 实测采集 worktree 与主目录真实改动文件并随 <steward-facts> 注入", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { readFacts } = await load("workflow/facts.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-facts-git-"));
+	try {
+		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		writeFileSync(join(dir, "README.md"), "hello\n", "utf8");
+		execFileSync("git", ["add", "-A"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker" },
+			{ name: "w2", codename: "阿二", role: "worker" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const sent = [];
+		runtime.pool.runTask = async (member, prompt) => {
+			sent.push({ member, prompt });
+			const cwd = runtime.pool.memberDir(member) ?? dir;
+			if (member === "w1") {
+				mkdirSync(join(cwd, "src"), { recursive: true });
+				writeFileSync(join(cwd, "src/feature.ts"), "export const x = 1;\n", "utf8");
+				return { status: "done", text: "完成了核心功能" };
+			}
+			return { status: "done", text: "收到" };
+		};
+
+		// 主目录单人写任务：自动采集到 git 实测改动文件 src/feature.ts。
+		await runtime.executeTask("t-git-main", "w1", "新增功能文件", join(paths.reports, "t-git-main.md"));
+		const mainFact = readFacts(paths).find((f) => f.taskId === "t-git-main");
+		assert(mainFact?.touchedFiles?.includes("src/feature.ts"), `主目录任务应记录真实改动文件：${JSON.stringify(mainFact)}`);
+
+		// 后续派活给 w2 时，<steward-facts> 应直接带出改动文件清单。
+		await runtime.executeTask("t-git-next", "w2", "写测试", join(paths.reports, "t-git-next.md"));
+		const w2Prompt = sent.find((entry) => entry.member === "w2")?.prompt ?? "";
+		assert(w2Prompt.includes("改动文件：src/feature.ts"), `共享事实应向后续成员注入改动文件清单：${w2Prompt}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("回执摘要：summarizeReceipt 兼容 Markdown 粗体与英文要点标题", async () => {
+	const { summarizeReceipt } = await load("workflow/report.js");
+	const boldZh = [
+		"- **结论**：已完成缓存重构",
+		"**改动文件**：src/workflow/retention.ts",
+		"**验证**：pnpm unit 通过",
+		...Array.from({ length: 30 }, (_, i) => `冗余调试输出 ${i}：${"y".repeat(25)}`),
+	].join("\n");
+	const zhSummary = summarizeReceipt(boldZh, undefined, "t-zh", "t-zh.md", 240);
+	assert(zhSummary.includes("已完成缓存重构") && zhSummary.includes("src/workflow/retention.ts") && zhSummary.includes("pnpm unit"),
+		`应抽取粗体中文要点行：${zhSummary}`);
+
+	const enReply = [
+		"**Summary**: Migrated session compaction to rack IPC",
+		"- **Changed files**: src/rack/rack.ts, src/rack/host.ts",
+		"Tests: 189 unit checks passed",
+		...Array.from({ length: 30 }, (_, i) => `verbose trace line ${i}: ${"z".repeat(25)}`),
+	].join("\n");
+	const enSummary = summarizeReceipt(enReply, undefined, "t-en", "t-en.md", 260);
+	assert(enSummary.includes("Migrated session compaction") && enSummary.includes("src/rack/rack.ts") && enSummary.includes("189 unit checks"),
+		`应抽取英文与粗体要点行：${enSummary}`);
+});

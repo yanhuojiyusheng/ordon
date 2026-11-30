@@ -166,10 +166,24 @@ export function renderReport(input: {
 	].join("\n");
 }
 
-const KEY_LINE_RE = /^(?:#{1,3}\s|[-*]\s*(?:结论|改动|修改|验证|结果|未决|假设|风险|阻塞)|(?:结论|改动文件|验证|未决假设|阻塞)[:：])/;
+const KEY_HEADING_RE = /^#{1,3}\s+\S/;
+const KEY_ZH_RE = /^(?:结论|总结|摘要|改动|改动文件|修改|变更|验证|测试|结果|未决|未决假设|假设|风险|阻塞|注意事项|下一步)\s*[:：]/;
+const KEY_EN_RE = /^(?:summary|conclusion|results?|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|blockers?|next\s+steps?)\s*:/i;
+
+function isKeySummaryLine(rawLine: string): boolean {
+	const trimmed = rawLine.trim();
+	if (!trimmed) return false;
+	if (KEY_HEADING_RE.test(trimmed)) return true;
+	// 剥离列表项前缀（- / * / 1.）与包裹标签的 Markdown 粗斜体（**结论**： / **Summary:**）。
+	const stripped = trimmed
+		.replace(/^(?:[-*+]\s+|\d+\.\s+)/, "")
+		.replace(/^(?:\*\*|__|[*_])([^*_]+?)(?:\*\*|__|[*_])/, "$1")
+		.trim();
+	return KEY_ZH_RE.test(stripped) || KEY_EN_RE.test(stripped);
+}
 
 /**
- * 抽取紧凑的回执摘要：短答复或失败报错直接返回；长答复优先抽取结构化要点，
+ * 抽取紧凑的回执摘要：短答复或失败报错直接返回；长答复优先抽取结构化要点（兼容中英文与 Markdown 粗体），
  * 超出上限时截断并指向 `reports/<taskId>.md`，避免长输出撑爆上级上下文。
  */
 export function summarizeReceipt(
@@ -188,7 +202,7 @@ export function summarizeReceipt(
 	if (trimmed.length <= limit) return trimmed;
 
 	const lines = trimmed.split(/\r?\n/);
-	const picked = lines.filter((line) => KEY_LINE_RE.test(line.trim()));
+	const picked = lines.filter((line) => isKeySummaryLine(line));
 	const source = picked.length >= 2 ? picked.join("\n") : trimmed;
 	if (source.length <= limit) {
 		return `${source}\n…（完整正文见 ${reportFileName}）`;

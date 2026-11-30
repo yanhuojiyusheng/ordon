@@ -73,7 +73,13 @@ import {
 } from "./handover.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { resolveWaitMode, WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
-import type { WorktreeRecord } from "./worktree.js";
+import {
+	diffWorkingTreeSnapshot,
+	listChangedFiles,
+	snapshotWorkingTree,
+	type WorkingTreeSnapshot,
+	type WorktreeRecord,
+} from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 import { evaluateHire, type ApprovalRecord } from "../team/hire.js";
 import {
@@ -1505,6 +1511,11 @@ export class StewardRuntime {
 			} catch {
 				// 合并已完成，事实状态更新失败不影响结果。
 			}
+			try {
+				writeRepoSkeleton(this.paths);
+			} catch {
+				// 合并已完成，刷新代码骨架失败不影响结果。
+			}
 		}
 		return result;
 	}
@@ -1537,6 +1548,7 @@ export class StewardRuntime {
 		let memberRole: Role = "worker";
 		let memberDepartment = "";
 		let memberModel: string | undefined;
+		let beforeMainTree: WorkingTreeSnapshot | undefined;
 		try {
 			this.reload();
 			if (this.isWriteTask(target)) {
@@ -1599,6 +1611,7 @@ export class StewardRuntime {
 			});
 			const prompt = messageFrom(pending.sender, composed.text);
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
+			else if (this.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.cwd);
 			if (!active()) return;
 			try {
 				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
@@ -1699,6 +1712,11 @@ export class StewardRuntime {
 		const who = this.codenameOf(target);
 		if (!this.closing && !error && reply.trim()) {
 			try {
+				const touchedFiles = record
+					? listChangedFiles(record.path, record.baseCommit)
+					: beforeMainTree
+						? diffWorkingTreeSnapshot(this.cwd, beforeMainTree)
+						: undefined;
 				recordFact(
 					this.paths,
 					buildSharedFact({
@@ -1709,6 +1727,7 @@ export class StewardRuntime {
 						reply,
 						reportFileName: basename(reportPath),
 						worktreeBranch: record?.branch,
+						touchedFiles,
 					}),
 				);
 			} catch {

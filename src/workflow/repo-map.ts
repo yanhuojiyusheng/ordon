@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
@@ -52,7 +53,31 @@ function readTextBounded(file: string): string | undefined {
 	}
 }
 
-/** 从源码中按语言提取轻量顶层符号与行号（不依赖外部解析器）。 */
+const JS_CONTROL_KEYWORDS = new Set([
+	"if",
+	"else",
+	"for",
+	"while",
+	"do",
+	"switch",
+	"catch",
+	"try",
+	"finally",
+	"return",
+	"throw",
+	"with",
+	"new",
+	"super",
+	"typeof",
+	"delete",
+	"void",
+	"await",
+	"function",
+	"class",
+	"constructor",
+]);
+
+/** 从源码中按语言提取轻量顶层符号与类/impl 方法行号（不依赖外部解析器）。 */
 export function extractSymbols(filePath: string, content: string, maxSymbols = 12): SymbolEntry[] {
 	const ext = extname(filePath).toLowerCase();
 	const lines = content.split(/\r?\n/);
@@ -72,9 +97,25 @@ export function extractSymbols(filePath: string, content: string, maxSymbols = 1
 	}
 
 	if (ext === ".py") {
+		let currentClass: string | undefined;
 		for (let i = 0; i < lines.length && out.length < maxSymbols; i++) {
-			const match = /^(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(lines[i] ?? "");
-			if (match) push(i + 1, match[0]);
+			const line = lines[i] ?? "";
+			const top = /^(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+			if (top) {
+				currentClass = top[1] === "class" ? top[2] : undefined;
+				push(i + 1, top[0]);
+				continue;
+			}
+			if (line.trim() && !/^\s/.test(line) && !line.startsWith("#")) {
+				currentClass = undefined;
+				continue;
+			}
+			if (currentClass) {
+				const method = /^[ \t]{1,4}(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+				if (method?.[1] && !method[1].startsWith("__")) {
+					push(i + 1, `def ${currentClass}.${method[1]}`);
+				}
+			}
 		}
 		return out;
 	}
@@ -88,59 +129,144 @@ export function extractSymbols(filePath: string, content: string, maxSymbols = 1
 	}
 
 	if (ext === ".rs") {
+		let currentImpl: string | undefined;
 		for (let i = 0; i < lines.length && out.length < maxSymbols; i++) {
-			const match = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl)\s+[A-Za-z_][A-Za-z0-9_:<>\s]*/.exec(lines[i] ?? "");
-			if (match) push(i + 1, match[0].replace(/\{.*$/, "").trim());
+			const line = lines[i] ?? "";
+			if (/^\}/.test(line)) {
+				currentImpl = undefined;
+				continue;
+			}
+			const implMatch = /^impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:<>]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+			if (implMatch) {
+				currentImpl = implMatch[1];
+				push(i + 1, line.replace(/\{.*$/, "").trim());
+				continue;
+			}
+			const top = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait)\s+[A-Za-z_][A-Za-z0-9_:<>\s]*/.exec(line);
+			if (top) {
+				push(i + 1, top[0].replace(/\{.*$/, "").trim());
+				continue;
+			}
+			if (currentImpl) {
+				const method = /^[ \t]{1,4}(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+				if (method?.[1]) push(i + 1, `fn ${currentImpl}::${method[1]}`);
+			}
 		}
 		return out;
 	}
 
-	// TS / JS / MJS / CJS
+	// TS / JS / MJS / CJS：提取顶层声明以及类体内方法。
+	let currentClass: string | undefined;
 	for (let i = 0; i < lines.length && out.length < maxSymbols; i++) {
 		const line = lines[i] ?? "";
-		const match = /^(export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const)|(?:async\s+)?function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(line);
+		if (/^\}/.test(line)) {
+			currentClass = undefined;
+			continue;
+		}
+		const match = /^(export\s+(?:default\s+)?(?:async\s+)?(?:abstract\s+)?(?:function|class|interface|type|enum|const)|(?:async\s+)?function|(?:abstract\s+)?class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(line);
 		if (match) {
 			const kind = match[1]?.replace(/\s+/g, " ").trim() ?? "";
 			const name = match[2] ?? "";
+			if (/\bclass$/.test(kind)) currentClass = name;
+			else if (!/^\s/.test(line)) currentClass = undefined;
 			push(i + 1, `${kind} ${name}`);
+			continue;
+		}
+		if (currentClass) {
+			const method = /^[ \t]{1,4}(?:(?:public|private|protected|static|readonly|override|abstract|async)\s+)*(?:get\s+|set\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}\n]*>)?\s*\([^)]*\)\s*(?::[^{=\n]+)?\{/.exec(line);
+			const name = method?.[1];
+			if (name && !JS_CONTROL_KEYWORDS.has(name)) {
+				push(i + 1, `${currentClass}.${name}`);
+			}
 		}
 	}
 	return out;
 }
 
+function isIgnoredRelPath(rel: string, maxDepth: number): boolean {
+	const parts = rel.split("/");
+	if (parts.length - 1 > maxDepth) return true;
+	for (let i = 0; i < parts.length - 1; i++) {
+		const seg = parts[i]!;
+		if (IGNORED_DIRS.has(seg) || seg.startsWith(".")) return true;
+	}
+	const file = parts.at(-1) ?? "";
+	if (!file || file.startsWith(".")) return true;
+	return !SOURCE_EXTS.has(extname(file).toLowerCase());
+}
+
+/** 广度优先排序：浅层优先、源码优先于文档、同层按路径字典序。 */
+function sortFilesBreadthFirst(files: string[]): string[] {
+	return [...files].sort((a, b) => {
+		const depthA = a.split("/").length;
+		const depthB = b.split("/").length;
+		if (depthA !== depthB) return depthA - depthB;
+		const mdA = extname(a).toLowerCase() === ".md" ? 1 : 0;
+		const mdB = extname(b).toLowerCase() === ".md" ? 1 : 0;
+		if (mdA !== mdB) return mdA - mdB;
+		return a.localeCompare(b);
+	});
+}
+
+function collectGitFiles(root: string, maxDepth: number, maxFiles: number): string[] | undefined {
+	try {
+		const stdout = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], {
+			cwd: root,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 2_000,
+		});
+		const filtered = stdout
+			.split(/\r?\n/)
+			.map((line) => line.trim().replaceAll("\\", "/"))
+			.filter((rel) => rel && !isIgnoredRelPath(rel, maxDepth));
+		return sortFilesBreadthFirst(filtered).slice(0, maxFiles);
+	} catch {
+		return undefined;
+	}
+}
+
 function collectFiles(
 	root: string,
-	dir: string,
-	depth: number,
+	startDir: string,
 	maxDepth: number,
 	maxFiles: number,
 	out: string[],
 ): void {
-	if (depth > maxDepth || out.length >= maxFiles) return;
-	let entries;
-	try {
-		entries = readdirSync(dir, { withFileTypes: true });
-	} catch {
-		return;
-	}
-	entries.sort((a, b) => a.name.localeCompare(b.name));
-	const dirs: string[] = [];
-	for (const entry of entries) {
-		if (out.length >= maxFiles) break;
-		if (entry.isSymbolicLink()) continue;
-		if (entry.isDirectory()) {
-			if (!IGNORED_DIRS.has(entry.name) && !entry.name.startsWith(".")) {
-				dirs.push(join(dir, entry.name));
-			}
+	// 非 git 目录回退到文件系统 BFS，避免单个深目录提前耗尽 maxFiles 配额。
+	const queue: Array<{ dir: string; depth: number }> = [{ dir: startDir, depth: 0 }];
+	while (queue.length > 0 && out.length < maxFiles) {
+		const current = queue.shift()!;
+		if (current.depth > maxDepth) continue;
+		let entries;
+		try {
+			entries = readdirSync(current.dir, { withFileTypes: true });
+		} catch {
 			continue;
 		}
-		if (entry.isFile() && SOURCE_EXTS.has(extname(entry.name).toLowerCase())) {
-			out.push(relative(root, join(dir, entry.name)).replaceAll("\\", "/"));
+		entries.sort((a, b) => a.name.localeCompare(b.name));
+		const codeFiles: string[] = [];
+		const docFiles: string[] = [];
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) continue;
+			if (entry.isDirectory()) {
+				if (current.depth < maxDepth && !IGNORED_DIRS.has(entry.name) && !entry.name.startsWith(".")) {
+					queue.push({ dir: join(current.dir, entry.name), depth: current.depth + 1 });
+				}
+				continue;
+			}
+			if (entry.isFile()) {
+				const ext = extname(entry.name).toLowerCase();
+				if (!SOURCE_EXTS.has(ext)) continue;
+				const rel = relative(root, join(current.dir, entry.name)).replaceAll("\\", "/");
+				if (ext === ".md") docFiles.push(rel);
+				else codeFiles.push(rel);
+			}
 		}
-	}
-	for (const sub of dirs) {
-		if (out.length >= maxFiles) break;
-		collectFiles(root, sub, depth + 1, maxDepth, maxFiles, out);
+		for (const rel of [...codeFiles, ...docFiles]) {
+			if (out.length >= maxFiles) break;
+			out.push(rel);
+		}
 	}
 }
 
@@ -154,8 +280,12 @@ export function buildRepoSkeleton(
 	const maxFiles = options.maxFiles ?? 200;
 	const maxDepth = options.maxDepth ?? 6;
 	const maxChars = options.maxChars ?? 3000;
-	const files: string[] = [];
-	collectFiles(root, root, 0, maxDepth, maxFiles, files);
+	const gitFiles = collectGitFiles(root, maxDepth, maxFiles);
+	const files = gitFiles ?? (() => {
+		const collected: string[] = [];
+		collectFiles(root, root, maxDepth, maxFiles, collected);
+		return collected;
+	})();
 	if (files.length === 0) return "";
 
 	const byDir = new Map<string, string[]>();
@@ -244,7 +374,7 @@ export function extractFileOutlines(
 				addRel(rel);
 			} else if (stat.isDirectory()) {
 				const nested: string[] = [];
-				collectFiles(root, abs, 0, 2, maxFiles - resolvedFiles.length, nested);
+				collectFiles(root, abs, 2, maxFiles - resolvedFiles.length, nested);
 				for (const item of nested) addRel(item);
 			}
 		} catch {

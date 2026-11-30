@@ -122,7 +122,7 @@ worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff �
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 ```
 
-- **已完成事实自动共享与去重注入**：同任务内任一成员完工后，系统自动将紧凑结论沉淀到 `.pi/steward/facts.json`，后续或并行派活自动通过 `<steward-facts>` 带给其他成员（含待合并 worktree 分支标记；合入后自动清除标注，新开任务自动清空）。长驻成员连续接活时，未变化的 `<steward-board>` / `<steward-notes>` / `<steward-facts>` 自动替换为一行轻量占位标记而非全文重复注入；`notes/<name>.md` 自动限制长度并裁切最早条目；跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
+- **已完成事实自动共享与去重注入**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/facts.json`，后续或并行派活自动通过 `<steward-facts>` 带给其他成员（含待合并 worktree 分支标记；合入后自动清除标注并刷新 `.pi/steward/map.md` 代码骨架，新开任务自动清空）。长驻成员连续接活时，未变化的 `<steward-board>` / `<steward-notes>` / `<steward-facts>` 自动替换为一行轻量占位标记而非全文重复注入；`notes/<name>.md` 自动限制长度并裁切最早条目；跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
 
 - **主目录已有写任务时排队，支持显式 `isolate: true` 并行**：单个写任务已经在主目录开工，后来未传 `isolate` 的写任务等它收工再按当时的并行情况选择工作目录；跨轮或跨部门交错派活时，可在 `talk` 中显式传 `isolate: true` 直接为该写任务分配独立 git worktree，无需等待主目录写者。派活传入 `files` 且与其他成员在途写任务存在文件或父子目录重叠时，系统会在 `talk` 返回中附带非阻断的边界重叠预警。
 - **惰性退出隔离会话**：隔离任务完成后，成员通过 `release-dir` 立即释放 worktree 会话与 checkout 锁（方便立刻验收/合并），不再在主目录急切重建空转会话；下次派活再按目标目录惰性启动，同 rack 内共享 `ModelRuntime` 减少冷启开销。

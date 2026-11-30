@@ -339,3 +339,55 @@ export function mergeStat(dir: string, base?: string): { summary: string; diff: 
 	}
 	return { summary: `改动：\n${clipPreview(summaries.join("\n") || "(没有改动)")}`, diff: clipPreview(patches.join("\n")) };
 }
+
+function splitLines(text: string): string[] {
+	return text
+		.split(/\r?\n/)
+		.map((line) => line.trim().replaceAll("\\", "/"))
+		.filter(Boolean);
+}
+
+/** 列出目录下相对 baseRef（默认 HEAD）的所有实际改动及未跟踪文件，自动排除 Steward 状态目录。 */
+export function listChangedFiles(dir: string, baseRef?: string): string[] {
+	const found = new Set<string>();
+	const diff = git(dir, ["diff", "--name-only", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
+	if (diff.ok && diff.stdout) {
+		for (const file of splitLines(diff.stdout)) found.add(file);
+	}
+	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "--", ...PROJECT_PATHS]);
+	if (untracked.ok && untracked.stdout) {
+		for (const file of splitLines(untracked.stdout)) found.add(file);
+	}
+	return [...found].sort((a, b) => a.localeCompare(b));
+}
+
+export interface WorkingTreeSnapshot {
+	head?: string;
+	files: Set<string>;
+}
+
+/** 在主目录写任务开始前拍一份轻量 git 快照，用于任务结束后计算本次新增改动文件。 */
+export function snapshotWorkingTree(dir: string): WorkingTreeSnapshot | undefined {
+	if (!repoRoot(dir)) return undefined;
+	const headRes = git(dir, ["rev-parse", "HEAD"]);
+	return {
+		head: headRes.ok && headRes.stdout ? headRes.stdout : undefined,
+		files: new Set(listChangedFiles(dir)),
+	};
+}
+
+/** 对比任务前后的主目录 git 快照，返回本轮新提交或新改动/新增的项目文件。 */
+export function diffWorkingTreeSnapshot(dir: string, before: WorkingTreeSnapshot): string[] {
+	const changed = new Set<string>();
+	const afterHead = git(dir, ["rev-parse", "HEAD"]);
+	if (before.head && afterHead.ok && afterHead.stdout && before.head !== afterHead.stdout) {
+		const committed = git(dir, ["diff", "--name-only", before.head, afterHead.stdout, "--", ...PROJECT_PATHS]);
+		if (committed.ok && committed.stdout) {
+			for (const file of splitLines(committed.stdout)) changed.add(file);
+		}
+	}
+	for (const file of listChangedFiles(dir)) {
+		if (!before.files.has(file)) changed.add(file);
+	}
+	return [...changed].sort((a, b) => a.localeCompare(b));
+}
