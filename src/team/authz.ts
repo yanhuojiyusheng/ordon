@@ -84,11 +84,9 @@ export function authorize(team: Team, request: Request): Verdict {
 		return { ok: true };
 	}
 
-	// note / talk：也限本部门。
-	// 为什么不像「跨部门喊话」那样放开：写笔记会直接进对方上下文，派活会让别的部门
-	// 的人替你干活——两者都能绕过层级（报告 H2 就是这么指出来的）。
-	// 真需要跨部门协作就 report 给 boss，让 boss 去派。
-	if (target.role === "boss") return { ok: false, reason: "拒绝：不能直接给 boss 派活或写笔记（用 report 上报）" };
+	// 部长可联系同级；其他成员仍按部门授权。与 boss 沟通走 report。
+	if (target.role === "boss") return { ok: false, reason: "拒绝：与 boss 沟通请用 report" };
+	if (target.role === "manager" && departmentBy(team, departmentOf(target))?.manager === target.name) return { ok: true };
 	if (departmentOf(target) !== dept) {
 		return { ok: false, reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，不是你管的「${dept}」` };
 	}

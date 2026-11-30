@@ -1804,7 +1804,12 @@ await check("部门：部长管本部门，兜底部门 general 已经不存在"
 	const team = fixtureTeam();
 	// 本部门：放行；跨部门：拒。
 	assert(authorize(team, { from: "dm", action: "talk", target: "dw" }).ok, "部长该能给自己人派活");
-	assert(!authorize(team, { from: "dm", action: "talk", target: "cw" }).ok, "部长不该能跨部门派活");
+	assert(!authorize(team, { from: "dm", action: "talk", target: "cw" }).ok, "部长不能给外部门普通成员派活");
+	for (const action of ["talk", "note"]) {
+		assert(authorize(team, { from: "dm", action, target: "cm" }).ok, `部长可用 ${action} 联系同级`);
+		assert(!authorize(team, { from: "dm", action, target: "cw" }).ok, `${action} 仍限本部门普通员工`);
+	}
+	assert(!authorize(team, { from: "dm", action: "fire", target: "cm" }).ok, "部长任免仍由 boss 负责");
 	// 直属 boss 的成员不归任何部长管。
 	const free = { name: "free", codename: "自由人", role: "worker", department: "", hiredAt: "", sessionFile: "" };
 	team.members.free = free;

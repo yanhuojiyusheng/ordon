@@ -14,11 +14,11 @@
 - worker：read/write/edit/grep/find/bash/ls，真正干活的人。
 - reviewer：只有 read/grep/find/ls/bash，**没有写权限**，用来审 diff、跑测试、找漏洞。
 - planner：只有 read/grep/find/ls，用于制定方案。
-- manager（部长）：额外有 hire/fire/talk/note/report，能带一个部门，只能派活给本部门的人。
+- manager（部长）：额外有 hire/fire/talk/note/report，能带一个部门，可联系其他部长。
 
 每个成员有 name（稳定 id，做目录与文件名）和 codename（真正叫出口的人名，比如「阿岩」「小满」）。
 role 是职责（worker / reviewer / planner / manager），department 是**常驻部门**：成员归属跨任务保留，
-部门及成员都由部长管理（部长只能派活给本部门的人）；留空 = 直属 boss。建部必须指定在岗部长
+部门及成员由本部门部长管理，跨部门协作由部长之间协调；留空 = 直属 boss。建部必须指定在岗部长
 （`/steward dept new <部门> <部长>`），部长离任后部门进入「部长空缺」，用 `/steward dept lead` 补任，或 `/steward dept suspend <部门>` 整部门暂离。
 离任期间发给他的回执与汇报按部门落盘，补任或召回原部长时按到达顺序交给他。
 开除是**暂离**不是销毁：人立刻停手、任务停、现场写进 `.pi/steward/archive/`，30 分钟内可以 `/steward recall` 回来

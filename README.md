@@ -159,7 +159,7 @@ worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
 | boss | 前台会话，全套工具 | 调研、出编制计划、组建团队、亲自执行或派活、验收交付 |
-| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report/wait（**没有 write/edit**） | 带一个部门；只能派活给本部门成员；向上汇报 |
+| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可联系其他部长；用 `report` 与 boss 沟通 |
 | worker | read/write/edit/grep/find/bash/ls/report/wait | 干活 |
 | reviewer | read/grep/find/ls/bash/report/wait | 只读 + 跑测试，**没有写权限** |
 | planner | read/grep/find/ls/report/wait | 只读出计划 |
@@ -343,4 +343,4 @@ pnpm dev            # pi -e .
 
 - [ ] `/steward log` / `pause` / `tell`
 - [ ] reviewer 必审模式（现在是选审）
-- [ ] 跨部门路由（现在越界派活会报错）
+- [ ] 跨部门任务编排（目前通过部长协调）

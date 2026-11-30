@@ -27,7 +27,7 @@
 ## 层级
 
 三层：`boss → 部长 → worker/reviewer/planner`。**部门必须有部长**，部长由 boss 建部时指定（`/steward dept new <部门> <部长>`），
-只能管本部门成员；越界派活报错并在面板提示。部门及成员归属跨任务保存（`team.json` 的 `departments`），
+可以用 `talk` 和 `note` 联系其他现任部长，用 `report` 与 boss 沟通；其他部门的普通成员由各自部长管理。部门及成员归属跨任务保存（`team.json` 的 `departments`），
 **不在任何部门 = 直属 boss**（`department: ""`）：它们直报 boss，也没有管理权。
 
 - **只有 boss 能建部、换部长**：部长凭空造部门就是扩权。建部必须带一名**已在岗**的成员当部长
