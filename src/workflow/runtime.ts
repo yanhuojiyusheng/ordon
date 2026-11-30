@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -52,7 +52,7 @@ import {
 	type SnapshotMemory,
 } from "./report.js";
 import { StatusTracker } from "./status.js";
-import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask } from "./task-journal.js";
+import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import {
 	type ArchiveFile,
 	type ArchiveTask,
@@ -148,6 +148,16 @@ export function messageFrom(sender: string, text: string): string {
 	return `[from ${sender}]\n${text}`;
 }
 
+/** 取文件的轻量元数据签名（inode + mtime + size）；writeJsonAtomic 每次换新 inode，跨进程即时感知变更。 */
+function fileStatKey(path: string): string {
+	try {
+		const stat = statSync(path);
+		return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+	} catch {
+		return "missing";
+	}
+}
+
 /**
  * 这条活的回执该给谁（逐级权责的第一步）。
  *
@@ -209,6 +219,8 @@ export class StewardRuntime {
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
 	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
+	private teamStatKey: string | undefined;
+	private approvalStatKey: string | undefined;
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
@@ -233,7 +245,10 @@ export class StewardRuntime {
 		this.defaultModel = options.defaultModel;
 		ensureDirs(this.paths);
 		this.team = loadTeam(this.paths);
+		if (migrateDirect(this.team)) alignDepartments(this.team);
+		this.teamStatKey = fileStatKey(this.paths.team);
 		this.approval = reconcileApproval(this.paths);
+		this.approvalStatKey = fileStatKey(this.paths.approval);
 		this.pool = new RackPool({ cwd: options.cwd, rackSize: this.config.rackSize, sessionsDir: this.paths.sessions });
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
@@ -460,20 +475,29 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 重新读花名册（面板刷新前调用，文件可能被 boss 或人手改过）。 */
-	reload(): Team {
-		this.team = loadTeam(this.paths);
-		// 审批申请也要跟着重读：可能被别的实例/上一轮进程写过（用户也可能手工批准），
-		// 只缓存构造时那一份会让本实例一直卡在「等批准」上。
-		this.approval = reconcileApproval(this.paths);
-		// 老数据里人人都挂在一个叫 general 的兜底部门上：那时它既表示「默认分组」又
-		// 表示「没有部门」。现在空串才是「直属 boss」，迁移一次，之后层级就不含糊。
-		if (migrateDirect(this.team)) alignDepartments(this.team);
+	/** 重新读花名册与审批状态；按文件 stat 签名缓存，未变化时跳过重复读盘与 JSON 解析。 */
+	reload(force = false): Team {
+		const teamKey = fileStatKey(this.paths.team);
+		const approvalKey = fileStatKey(this.paths.approval);
+		const teamChanged = force || teamKey !== this.teamStatKey;
+		const approvalChanged = force || teamChanged || approvalKey !== this.approvalStatKey;
+		if (teamChanged) {
+			this.team = loadTeam(this.paths);
+			// 老数据里人人都挂在一个叫 general 的兜底部门上：现在空串才是「直属 boss」，迁移一次。
+			if (migrateDirect(this.team)) alignDepartments(this.team);
+			this.teamStatKey = teamKey;
+		}
+		if (approvalChanged) {
+			// 审批申请可能被别的实例或上一轮进程写过，仅在任一状态文件变化时复核。
+			this.approval = reconcileApproval(this.paths);
+			this.approvalStatKey = fileStatKey(this.paths.approval);
+		}
 		return this.team;
 	}
 
 	private save(): void {
 		saveTeam(this.paths, this.team, { requireCurrent: true });
+		this.teamStatKey = fileStatKey(this.paths.team);
 	}
 
 	/**
@@ -1546,138 +1570,121 @@ export class StewardRuntime {
 		return result;
 	}
 
-	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
-		const { target, text, assigner, cancellation } = pending;
-		const active = () => !this.stopped && !cancellation.signal.aborted && this.pending.get(taskId) === pending;
-		if (!active() || this.closing) return;
-		let startedAt = Date.now();
-		const route = assigner ?? "boss";
-		let releaseMainWriter: (() => void) | undefined;
-		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
-		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
-		let cleanupWarning: string | undefined;
-		let retries = 0;
-		let beforeUsage = this.usageOf(target);
-		let memberRole: Role = "worker";
-		let memberDepartment = "";
-		let memberModel: string | undefined;
-		let beforeMainTree: WorkingTreeSnapshot | undefined;
-		try {
-			this.reload();
-			if (this.isWriteTask(target)) {
-				// 同一轮派出的写任务一起决定工作目录。
-				await (this.dispatchBatch ??= nextTurn().then(() => { this.dispatchBatch = undefined; }));
-			}
-			if (!active() || this.closing) return;
-			if (this.worktrees.isBound(target)) await this.releaseWorktree(target);
-			this.reload();
-			while (active() && this.isWriteTask(target) && !pending.isolate && this.mainWriter) {
-				await this.mainWriter;
-				this.reload();
-			}
-			const member = this.team.members[target];
-			if (!active() || this.closing || !member || (member.generation ?? 1) !== pending.generation) return;
-			memberRole = member.role;
-			memberDepartment = member.department;
-			memberModel = resolveMemberModelConfig(member, this.config, this.defaultModel).model;
-			beforeUsage = this.usageOf(target);
-			const prior = pending.started;
-			const savedCheckout = prior?.worktree;
-			const existing = pending.resuming && (!prior || savedCheckout) ? this.worktreeOf(taskId) : undefined;
-			if (savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
-				throw new Error(`无法恢复原任务的 worktree：${savedCheckout.path}`);
-			}
-			startedAt = prior?.at ?? Date.now();
-			this.tracker.begin(target, taskId);
-			this.options.onChange?.();
-			if (this.isWriteTask(target) || existing) {
-				const verdict = this.isolationVerdict(target, Boolean(pending.isolate));
-				this.writers.set(taskId, target);
-				if (existing || (!prior && verdict.isolation)) {
-					isolation = this.isolateFor(taskId, target, verdict, existing);
-				} else if (verdict.branch) {
-					this.mainWriter = new Promise<void>((resolve) => {
-						releaseMainWriter = () => {
-							this.mainWriter = undefined;
-							resolve();
-						};
-					});
-				}
-			}
-			if (!prior) {
-				const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
-				const started = { at: startedAt, worktree };
-				if (this.options.sessionId) {
-					updateTasks(this.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
-				}
-				pending.started = started;
-			}
-			const taskText = prior ? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${text}` : text;
-			let facts = "";
-			try {
-				facts = formatFacts(readFacts(this.paths), taskId);
-			} catch (error) {
-				this.options.onWarning?.(`共享事实无法读取，已跳过注入：${(error as Error).message}`);
-			}
-			const composed = composeMemberContext({
-				board: readBoard(this.paths),
-				notes: this.readNotes(target),
-				facts,
-				task: taskText,
-				generation: member.generation ?? 1,
-				previous: this.memberSnapshots.get(target),
-			});
-			const prompt = messageFrom(pending.sender, composed.text);
-			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
-			else if (this.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.cwd);
-			if (!active()) return;
-			try {
-				outcome = await this.pool.runTask(
-					target,
-					prompt,
-					this.config.taskTimeoutMs,
-					cancellation.signal,
-					this.config.maxTaskDurationMs,
-				);
-			} catch {
-				if (!active()) return;
-				retries += 1;
-				this.tracker.markDead(target);
-				outcome = await this.pool.runTask(
-					target,
-					prompt,
-					this.config.taskTimeoutMs,
-					cancellation.signal,
-					this.config.maxTaskDurationMs,
-				);
-			}
-			if (outcome.status !== "failed") {
-				this.memberSnapshots.set(target, composed.next);
-			}
-		} catch (error) {
-			outcome = { status: "failed", text: "", error: (error as Error).message };
-		} finally {
-			if (isolation.isolation && !this.stopped) {
-				try {
-					await this.releaseWorktree(target);
-				} catch (error) {
-					cleanupWarning = `成员目录未能复位：${(error as Error).message}。隔离目录仍受保护，待成员离开后再验收。`;
-				}
-			}
-			this.writers.delete(taskId);
-			releaseMainWriter?.();
+	/** 阶段 1：处理批派屏障、主目录写者互斥与 worktree 分配/恢复，返回执行上下文或 undefined（已取消）。 */
+	private async prepareTaskWorkspace(
+		taskId: string,
+		pending: QueuedTask,
+		active: () => boolean,
+	): Promise<{
+		member: Member;
+		startedAt: number;
+		prior: TaskStart | undefined;
+		isolation: ReturnType<StewardRuntime["isolateFor"]>;
+		releaseMainWriter: (() => void) | undefined;
+	} | undefined> {
+		const { target } = pending;
+		this.reload();
+		if (this.isWriteTask(target)) {
+			// 同一轮派出的写任务一起决定工作目录。
+			await (this.dispatchBatch ??= nextTurn().then(() => { this.dispatchBatch = undefined; }));
 		}
-		if (!active()) return;
+		if (!active() || this.closing) return undefined;
+		if (this.worktrees.isBound(target)) await this.releaseWorktree(target);
+		while (active() && this.isWriteTask(target) && !pending.isolate && this.mainWriter) {
+			await this.mainWriter;
+		}
+		this.reload();
+		const member = this.team.members[target];
+		if (!active() || this.closing || !member || (member.generation ?? 1) !== pending.generation) return undefined;
+
+		const prior = pending.started;
+		const savedCheckout = prior?.worktree;
+		const existing = pending.resuming && (!prior || savedCheckout) ? this.worktreeOf(taskId) : undefined;
+		if (savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
+			throw new Error(`无法恢复原任务的 worktree：${savedCheckout.path}`);
+		}
+		const startedAt = prior?.at ?? Date.now();
+		this.tracker.begin(target, taskId);
+		this.options.onChange?.();
+
+		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
+		let releaseMainWriter: (() => void) | undefined;
+		if (this.isWriteTask(target) || existing) {
+			const verdict = this.isolationVerdict(target, Boolean(pending.isolate));
+			this.writers.set(taskId, target);
+			if (existing || (!prior && verdict.isolation)) {
+				isolation = this.isolateFor(taskId, target, verdict, existing);
+			} else if (verdict.branch) {
+				this.mainWriter = new Promise<void>((resolve) => {
+					releaseMainWriter = () => {
+						this.mainWriter = undefined;
+						resolve();
+					};
+				});
+			}
+		}
+		if (!prior) {
+			const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
+			const started: TaskStart = { at: startedAt, worktree };
+			if (this.options.sessionId) {
+				updateTasks(this.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
+			}
+			pending.started = started;
+		}
+		return { member, startedAt, prior, isolation, releaseMainWriter };
+	}
+
+	/** 阶段 2：拼装发给成员的最终 prompt（黑板/交接笔记/共享事实按指纹去重注入）。 */
+	private composeTaskPrompt(
+		taskId: string,
+		pending: QueuedTask,
+		member: Member,
+		prior: TaskStart | undefined,
+	): { prompt: string; nextSnapshot: SnapshotMemory } {
+		const taskText = prior
+			? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${pending.text}`
+			: pending.text;
+		let facts = "";
+		try {
+			facts = formatFacts(readFacts(this.paths), taskId);
+		} catch (error) {
+			this.options.onWarning?.(`共享事实无法读取，已跳过注入：${(error as Error).message}`);
+		}
+		const composed = composeMemberContext({
+			board: readBoard(this.paths),
+			notes: this.readNotes(pending.target),
+			facts,
+			task: taskText,
+			generation: member.generation ?? 1,
+			previous: this.memberSnapshots.get(pending.target),
+		});
+		return { prompt: messageFrom(pending.sender, composed.text), nextSnapshot: composed.next };
+	}
+
+	/** 阶段 3：任务结算——写报告、清理任务账本、记指标、写共享事实并路由回执。 */
+	private settleTaskOutcome(input: {
+		taskId: string;
+		pending: QueuedTask;
+		reportPath: string;
+		startedAt: number;
+		memberRole: Role;
+		memberDepartment: string;
+		memberModel: string | undefined;
+		beforeUsage: { usage: MemberUsage; cost: MemberCost };
+		isolation: ReturnType<StewardRuntime["isolateFor"]>;
+		beforeMainTree: WorkingTreeSnapshot | undefined;
+		outcome: TaskOutcome;
+		cleanupWarning: string | undefined;
+		retries: number;
+	}): void {
+		const { taskId, pending, reportPath, startedAt, isolation, outcome, cleanupWarning } = input;
+		const { target, text, assigner } = pending;
+		const route = assigner ?? "boss";
 		const record = isolation.isolation ? isolation.record : undefined;
 		const reply = outcome.text;
 		const error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
 
-		// 任务失败后回到 idle；状态只保留短摘要，报告保留详细错误。
-		//
-		// 以前这里在 finish() 之后又 markDead()：于是超时/报错的成员在面板上显示成
-		// × （红色 error），看着像进程没了；而且 canTakeUserInput() 会因为 dead 拒绝
-		// 把用户的话派给他，hydrate() 也不会把它改回来 —— 一个 × 会跨重启一直挂着。
-		// 报告 H4 管的是**报告**的三态（failed 不能写成 done），不是把成员标死。
+		// 任务失败后回到 idle；状态只保留短摘要，报告保留详细错误（报告 H4）。
 		this.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
 		this.pending.delete(taskId);
 
@@ -1702,8 +1709,8 @@ export class StewardRuntime {
 				mkdirSync(this.paths.reports, { recursive: true });
 				writeFileSync(tmp, body, "utf8");
 				renameSync(tmp, reportPath);
-			} catch (error) {
-				reportError = (error as Error).message;
+			} catch (err) {
+				reportError = (err as Error).message;
 			}
 			if (this.options.sessionId) {
 				try {
@@ -1719,17 +1726,17 @@ export class StewardRuntime {
 					taskId,
 					member: target,
 					codename: this.codenameOf(target),
-					role: memberRole,
-					department: memberDepartment,
+					role: input.memberRole,
+					department: input.memberDepartment,
 					status: outcome.status,
 					startedAt,
 					finishedAt,
 					durationMs: Math.max(0, finishedAt - startedAt),
-					usage: usageDelta(beforeUsage.usage, afterUsage.usage),
-					cost: Math.max(0, afterUsage.cost - beforeUsage.cost),
+					usage: usageDelta(input.beforeUsage.usage, afterUsage.usage),
+					cost: Math.max(0, afterUsage.cost - input.beforeUsage.cost),
 					worktree: Boolean(record),
-					retries,
-					...(memberModel ? { model: memberModel } : {}),
+					retries: input.retries,
+					...(input.memberModel ? { model: input.memberModel } : {}),
 				});
 			} catch {
 				// 指标落盘失败不阻断回执投递。
@@ -1744,8 +1751,8 @@ export class StewardRuntime {
 			try {
 				const touchedFiles = record
 					? listChangedFiles(record.path, record.baseCommit)
-					: beforeMainTree
-						? diffWorkingTreeSnapshot(this.cwd, beforeMainTree)
+					: input.beforeMainTree
+						? diffWorkingTreeSnapshot(this.cwd, input.beforeMainTree)
 						: undefined;
 				recordFact(
 					this.paths,
@@ -1783,6 +1790,92 @@ export class StewardRuntime {
 				urgent: Boolean(error || cleanupWarning),
 			});
 		}
+	}
+
+	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
+		const { target, cancellation } = pending;
+		const active = () => !this.stopped && !cancellation.signal.aborted && this.pending.get(taskId) === pending;
+		if (!active() || this.closing) return;
+
+		let startedAt = Date.now();
+		let releaseMainWriter: (() => void) | undefined;
+		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
+		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
+		let cleanupWarning: string | undefined;
+		let retries = 0;
+		let beforeUsage = this.usageOf(target);
+		let memberRole: Role = "worker";
+		let memberDepartment = "";
+		let memberModel: string | undefined;
+		let beforeMainTree: WorkingTreeSnapshot | undefined;
+		try {
+			const prepared = await this.prepareTaskWorkspace(taskId, pending, active);
+			if (!prepared) return;
+			const { member, prior } = prepared;
+			startedAt = prepared.startedAt;
+			isolation = prepared.isolation;
+			releaseMainWriter = prepared.releaseMainWriter;
+			memberRole = member.role;
+			memberDepartment = member.department;
+			memberModel = resolveMemberModelConfig(member, this.config, this.defaultModel).model;
+			beforeUsage = this.usageOf(target);
+
+			const { prompt, nextSnapshot } = this.composeTaskPrompt(taskId, pending, member, prior);
+			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
+			else if (this.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.cwd);
+			if (!active()) return;
+			try {
+				outcome = await this.pool.runTask(
+					target,
+					prompt,
+					this.config.taskTimeoutMs,
+					cancellation.signal,
+					this.config.maxTaskDurationMs,
+				);
+			} catch {
+				if (!active()) return;
+				retries += 1;
+				this.tracker.markDead(target);
+				outcome = await this.pool.runTask(
+					target,
+					prompt,
+					this.config.taskTimeoutMs,
+					cancellation.signal,
+					this.config.maxTaskDurationMs,
+				);
+			}
+			if (outcome.status !== "failed") {
+				this.memberSnapshots.set(target, nextSnapshot);
+			}
+		} catch (error) {
+			outcome = { status: "failed", text: "", error: (error as Error).message };
+		} finally {
+			if (isolation.isolation && !this.stopped) {
+				try {
+					await this.releaseWorktree(target);
+				} catch (error) {
+					cleanupWarning = `成员目录未能复位：${(error as Error).message}。隔离目录仍受保护，待成员离开后再验收。`;
+				}
+			}
+			this.writers.delete(taskId);
+			releaseMainWriter?.();
+		}
+		if (!active()) return;
+		this.settleTaskOutcome({
+			taskId,
+			pending,
+			reportPath,
+			startedAt,
+			memberRole,
+			memberDepartment,
+			memberModel,
+			beforeUsage,
+			isolation,
+			beforeMainTree,
+			outcome,
+			cleanupWarning,
+			retries,
+		});
 	}
 
 	private notifyStuck(status: MemberStatus): void {
@@ -2015,6 +2108,7 @@ export class StewardRuntime {
 		entry.cost = event.cost ?? 0;
 		saveTeam(this.paths, team, { requireCurrent: true });
 		this.team = team;
+		this.teamStatKey = fileStatKey(this.paths.team);
 	}
 
 	/** `/steward cost` 的行：每成员累计 token、分项用量、费用与模型配置。 */
