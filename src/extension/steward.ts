@@ -872,6 +872,8 @@ export default function (pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			lastCtx ??= ctx;
 			const runtime = ensureRuntime(ctx);
+			const blocked = runtime.blockedFromEditing();
+			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
 			try {
 				const path = runtime.writeNotes(params.name, params.content);
 				return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
@@ -903,6 +905,8 @@ export default function (pi: ExtensionAPI) {
 					details: { length: text.length },
 				};
 			}
+			const blocked = runtime.blockedFromEditing();
+			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
 			const path = runtime.writeBoard(params.content);
 			return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
 		},
