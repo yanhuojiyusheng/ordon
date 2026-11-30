@@ -125,3 +125,68 @@ await check("批次审批：整批超硬上限就整批拒", () => {
 	const verdict = evaluateHire(team, DEFAULT_CONFIG, 5);
 	assert(!verdict.allowed, "超上限应硬拒");
 });
+
+await check("模型分层：config 解析 roleModels/roleThinking，resolveConfiguredModel 支持后缀、凭证检查与降级告警", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { pickConfig } = await load("project/config.js");
+	const { resolveConfiguredModel, resolveMemberModelConfig } = await load("rack/model-spec.js");
+
+	const cfg = pickConfig(
+		{
+			roleModels: { worker: "openai/gpt-5-mini:low", reviewer: "anthropic/claude-opus-4-5", boss: "ignored", planner: "   " },
+			roleThinking: { worker: "low", planner: "high", reviewer: "invalid-level" },
+		},
+		"config.json",
+	);
+	assert(cfg.roleModels?.worker === "openai/gpt-5-mini:low" && cfg.roleModels?.reviewer === "anthropic/claude-opus-4-5", `应保留有效 roleModels：${JSON.stringify(cfg.roleModels)}`);
+	assert(!cfg.roleModels?.planner && !("boss" in (cfg.roleModels ?? {})), "空白项和 boss 角色应被忽略");
+	assert(cfg.roleThinking?.worker === "low" && cfg.roleThinking?.planner === "high" && !cfg.roleThinking?.reviewer, `无效 thinkingLevel 应回退忽略：${JSON.stringify(cfg.roleThinking)}`);
+
+	const overridden = resolveMemberModelConfig({ role: "worker", model: "openai/gpt-5.4", thinkingLevel: "high" }, cfg);
+	assert(overridden.model === "openai/gpt-5.4" && overridden.thinkingLevel === "high", "单人配置应覆盖角色默认");
+	const inherited = resolveMemberModelConfig({ role: "worker" }, cfg);
+	assert(inherited.model === "openai/gpt-5-mini:low" && inherited.thinkingLevel === "low", "缺省时应继承角色默认");
+
+	const catalog = [
+		{ provider: "openai", id: "gpt-5-mini" },
+		{ provider: "openrouter", id: "qwen/qwen3-coder:exacto" },
+		{ provider: "anthropic", id: "claude-opus-4-5" },
+	];
+	const auth = (provider) => provider === "openai" || provider === "openrouter";
+
+	const withSuffix = resolveConfiguredModel("openai/gpt-5-mini:low", undefined, catalog, auth);
+	assert(withSuffix.model?.id === "gpt-5-mini" && withSuffix.thinkingLevel === "low" && !withSuffix.warning, `应拆分 :low 后缀：${JSON.stringify(withSuffix)}`);
+
+	const explicitWins = resolveConfiguredModel("openai/gpt-5-mini:low", "high", catalog, auth);
+	assert(explicitWins.thinkingLevel === "high", "显式 thinkingLevel 应覆盖字符串后缀");
+
+	const colonModel = resolveConfiguredModel("openrouter/qwen/qwen3-coder:exacto", undefined, catalog, auth);
+	assert(colonModel.model?.id === "qwen/qwen3-coder:exacto" && !colonModel.warning, "带冒号的模型 id 不应被误拆");
+
+	const noAuth = resolveConfiguredModel("anthropic/claude-opus-4-5", "high", catalog, auth);
+	assert(!noAuth.model && noAuth.thinkingLevel === "high" && /缺少 provider 凭证/.test(noAuth.warning ?? ""), `无凭证应回退默认并告警：${JSON.stringify(noAuth)}`);
+
+	const missing = resolveConfiguredModel("unknown/foo-bar:minimal", undefined, catalog, auth);
+	assert(!missing.model && missing.thinkingLevel === "minimal" && /未找到模型/.test(missing.warning ?? ""), `未命中应回退默认并告警：${JSON.stringify(missing)}`);
+});
+
+await check("模型分层：hire 支持单人 model/thinkingLevel 持久化并拒绝非法 thinkingLevel", () => {
+	const { paths, team } = freshProject("hire-model");
+	const hired = hireMembers(team, paths, [
+		{ name: "w1", codename: "阿岩", role: "worker", department: "core", model: "openai/gpt-5-mini", thinkingLevel: "low" },
+	]);
+	saveTeam(paths, team);
+	assert(hired[0]?.model === "openai/gpt-5-mini" && hired[0]?.thinkingLevel === "low", "入册成员应保存 model 与 thinkingLevel");
+	const reloaded = loadTeam(paths);
+	assert(reloaded.members.w1?.model === "openai/gpt-5-mini" && reloaded.members.w1?.thinkingLevel === "low", "落盘重读后应保留 model 与 thinkingLevel");
+
+	let threw = "";
+	try {
+		hireMembers(reloaded, paths, [
+			{ name: "w2", codename: "小满", role: "worker", department: "core", thinkingLevel: "turbo" },
+		]);
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/thinkingLevel/.test(threw), `非法 thinkingLevel 应整批拒绝：${threw}`);
+});

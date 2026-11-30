@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { alignDepartments } from "./department.js";
-import { isStaffRole, type Department, type Member, type MemberStatus, type RecallEntry, type Role, type Team } from "./types.js";
+import { isStaffRole, isThinkingLevel, THINKING_LEVELS, type Department, type Member, type MemberStatus, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
 /** team.json 结构不合法时抛出。 */
 export class TeamError extends Error {
@@ -131,6 +131,12 @@ function checkMember(
 	if (value.generation === undefined) value.generation = 1;
 	if (typeof value.generation !== "number" || !Number.isInteger(value.generation) || value.generation < 1) {
 		return { ok: false, reason: `generation 应是正整数，实际 ${JSON.stringify(value.generation)}` };
+	}
+	if (value.model !== undefined && (typeof value.model !== "string" || !value.model.trim())) {
+		delete value.model;
+	}
+	if (value.thinkingLevel !== undefined && !isThinkingLevel(value.thinkingLevel)) {
+		delete value.thinkingLevel;
 	}
 	return { ok: true, member: value as unknown as Member };
 }
@@ -337,11 +343,12 @@ export function findMember(team: Team, name: string): Member | undefined {
 export function hireMember(
 	team: Team,
 	paths: StewardPaths,
-	input: { name: string; codename?: string; role: Role; department: string; manager?: string },
+	input: { name: string; codename?: string; role: Role; department: string; manager?: string; model?: string; thinkingLevel?: ThinkingLevel },
 ): Member {
 	const name = assertSafeName(input.name, "member name");
 	if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
 	const generation = (team.retired?.[name] ?? 0) + 1;
+	const model = input.model?.trim();
 	const member: Member = {
 		name,
 		codename: assertCodename(input.codename, name),
@@ -351,6 +358,8 @@ export function hireMember(
 		// 代次：同一个名字第几次被用（报告 H3）。新人拿新代次 → 新 session 文件。
 		generation,
 		sessionFile: sessionFile(paths, name, generation),
+		...(model ? { model } : {}),
+		...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
 	};
 	team.members[name] = member;
 	if (team.tombstones) delete team.tombstones[name];
@@ -418,7 +427,7 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 export function validateHireMembers(
 	team: Team,
 	paths: StewardPaths,
-	inputs: ReadonlyArray<{ name: string; codename?: string; role?: string }>,
+	inputs: ReadonlyArray<{ name: string; codename?: string; role?: string; model?: string; thinkingLevel?: string }>,
 ): void {
 	const names = new Set<string>();
 	const codes = new Map<string, string>();
@@ -427,6 +436,9 @@ export function validateHireMembers(
 		if (name === "boss") throw new TeamError("boss 是前台会话的保留名称", paths.team);
 		if (input.role !== undefined && input.role !== "manager" && !isStaffRole(input.role)) {
 			throw new TeamError(`不能雇佣角色 ${input.role}`, paths.team);
+		}
+		if (input.thinkingLevel !== undefined && !isThinkingLevel(input.thinkingLevel)) {
+			throw new TeamError(`不支持的 thinkingLevel：${input.thinkingLevel}（可选：${THINKING_LEVELS.join("/")}）`, paths.team);
 		}
 		if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
 		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
@@ -441,7 +453,7 @@ export function validateHireMembers(
 export function hireMembers(
 	team: Team,
 	paths: StewardPaths,
-	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string }>,
+	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string; model?: string; thinkingLevel?: ThinkingLevel }>,
 ): Member[] {
 	validateHireMembers(team, paths, inputs);
 	return inputs.map((input) => hireMember(team, paths, input));

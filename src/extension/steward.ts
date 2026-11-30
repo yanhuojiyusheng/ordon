@@ -363,6 +363,9 @@ export default function (pi: ExtensionAPI) {
 					}
 				},
 				onChange: () => ui?.refresh(),
+				onWarning: (message) => {
+					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
+				},
 			});
 			runtime.start();
 		}

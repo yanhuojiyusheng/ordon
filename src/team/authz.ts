@@ -13,7 +13,7 @@
  *  - 找不到调用者（已被解雇）：一律拒绝，别让幽灵成员继续发号施令。
  */
 
-import type { Member, Role, Team } from "./types.js";
+import type { Member, Role, Team, ThinkingLevel } from "./types.js";
 import { TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import { alignDepartments, checkDepartments, departmentBy, departmentOf, locateMember } from "./department.js";
@@ -108,7 +108,7 @@ export function hireDepartment(team: Team, from: string, requested: string | und
 export function applyHire(
 	team: Team,
 	paths: StewardPaths,
-	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string }>,
+	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string; model?: string; thinkingLevel?: ThinkingLevel }>,
 	hired: (t: Team, p: StewardPaths, i: typeof inputs) => Member[],
 ): Member[] {
 	// 落人之前先确认这批不会造出没部长的部门（在这之后抛错会留下半批人）。

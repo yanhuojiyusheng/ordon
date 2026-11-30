@@ -23,6 +23,7 @@ import {
 	writeBoard,
 } from "../team/team.js";
 import { RackPool, type TaskOutcome } from "../rack/host.js";
+import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { applyHire, authorize, locate } from "../team/authz.js";
 import {
 	alignDepartments,
@@ -88,6 +89,7 @@ import {
 	type Role,
 	type StewardConfig,
 	type Team,
+	type ThinkingLevel,
 } from "../team/types.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
 
@@ -105,6 +107,8 @@ export interface HireInput {
 	role?: Role;
 	department?: string;
 	persona?: string;
+	model?: string;
+	thinkingLevel?: ThinkingLevel;
 }
 
 export interface TalkResult {
@@ -156,6 +160,8 @@ export interface StewardRuntimeOptions {
 	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
 	/** 状态或团队发生变化时的钩子，用于刷面板。 */
 	onChange?: () => void;
+	/** 非阻断运行时告警（例如成员模型配置回退到默认模型）。 */
+	onWarning?: (message: string) => void;
 }
 
 /**
@@ -287,6 +293,10 @@ export class StewardRuntime {
 			if (event.kind === "request_start" && this.waitBarriers.has(member)) {
 				this.releaseWaitBarrier(member, "interrupted", true);
 			}
+			if (event.kind === "log" && event.level === "warning" && typeof event.text === "string") {
+				this.options.onWarning?.(event.text);
+				return;
+			}
 			if (event.kind === "usage") {
 				// 旁路统计：absorbUsage 落盘与 tracker 写 status 都在 stdout.data 同步链上，
 				// 任何一步抛出都是前台 uncaughtException。失败只丢这一条统计。
@@ -389,12 +399,14 @@ export class StewardRuntime {
 	 * 两者都随会话记住，进程被重拉后照原样重建。
 	 */
 	private wire(member: Member): void {
+		const modelConfig = resolveMemberModelConfig(member, this.config);
 		this.pool.bindGeneration(member.name, member.generation);
 		this.pool.bindSession(member.name, member.sessionFile);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
 			up: upOf(this.team, member),
 			department: member.department ?? "",
+			...modelConfig,
 		});
 	}
 

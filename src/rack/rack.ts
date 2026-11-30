@@ -19,12 +19,13 @@
  *   { type: "fatal", error }
  */
 
-import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 import { createMemberTools } from "../tools/member/index.ts";
+import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { toolsForRole as defaultToolsForRole } from "./rack-protocol.ts";
 
 const BILI_TOOLS = [
@@ -60,6 +61,8 @@ interface SessionEntry {
 	generation: number;
 	/** 会话当前所在的工作目录（并行写任务的 worktree 会换它）。 */
 	cwd: string;
+	modelSpec?: string;
+	thinkingSpec?: string;
 	checkout?: { lockFile: string; db: DatabaseSync };
 }
 
@@ -267,10 +270,25 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const cwd = String(cmd.cwd ?? process.cwd());
 	const generation = typeof cmd.generation === "number" ? cmd.generation : 1;
 	const lockFile = typeof cmd.worktreeLock === "string" ? cmd.worktreeLock : undefined;
+	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
+	const thinkingSpec = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
 	const existing = sessions.get(name);
 	if (existing) {
-		if (existing.generation === generation && existing.cwd === cwd && existing.checkout?.lockFile === lockFile && cmd.type !== "rebind") {
-			reply(String(cmd.id), true, { name, resumed: true, sessionFile: existing.session.sessionFile });
+		if (
+			existing.generation === generation &&
+			existing.cwd === cwd &&
+			existing.checkout?.lockFile === lockFile &&
+			existing.modelSpec === modelSpec &&
+			existing.thinkingSpec === thinkingSpec &&
+			cmd.type !== "rebind"
+		) {
+			reply(String(cmd.id), true, {
+				name,
+				resumed: true,
+				sessionFile: existing.session.sessionFile,
+				...(existing.session.model ? { model: `${existing.session.model.provider}/${existing.session.model.id}` } : {}),
+				thinkingLevel: existing.session.thinkingLevel,
+			});
 			return;
 		}
 		await existing.session.waitForIdle();
@@ -295,7 +313,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		existing?.session.dispose();
 		existing?.checkout?.db.close();
 		const entry: SessionEntry = {
-			name, session, busy: false, preflights: new Set(), generation, cwd, checkout,
+			name, session, busy: false, preflights: new Set(), generation, cwd, modelSpec, thinkingSpec, checkout,
 			inflight: previousSession && existing ? existing.inflight : new Map(),
 			wait: previousSession ? existing?.wait : undefined,
 		};
@@ -307,7 +325,12 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		if (existing) armWait(existing);
 		throw error;
 	}
-	reply(String(cmd.id), true, { name, sessionFile: session.sessionFile });
+	reply(String(cmd.id), true, {
+		name,
+		sessionFile: session.sessionFile,
+		...(session.model ? { model: `${session.model.provider}/${session.model.id}` } : {}),
+		thinkingLevel: session.thinkingLevel,
+	});
 }
 
 async function openMemberSession(
@@ -329,9 +352,10 @@ async function openMemberSession(
 		? previousSession.sessionManager
 		: sessionFile ? SessionManager.open(sessionFile, sessionDir, cwd) : SessionManager.inMemory(cwd);
 
+	const agentDir = getAgentDir();
 	const loader = new DefaultResourceLoader({
 		cwd,
-		agentDir: getAgentDir(),
+		agentDir,
 		// 角色的规矩走 append system prompt（不是覆盖）：宿主那套工具说明书还留着，
 		// 我们的角色约束追加在后面。
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt
@@ -340,6 +364,33 @@ async function openMemberSession(
 	});
 	await loader.reload();
 	const tools = toolsForRole(role, cmd.tools, loader);
+
+	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
+	const explicitThinking = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
+	let modelRuntime: ModelRuntime | undefined;
+	let resolvedModel: ReturnType<ModelRuntime["getModels"]>[number] | undefined;
+	let resolvedThinking = explicitThinking;
+	if (modelSpec) {
+		modelRuntime = await ModelRuntime.create({
+			authPath: join(agentDir, "auth.json"),
+			modelsPath: join(agentDir, "models.json"),
+		});
+		const resolved = resolveConfiguredModel(
+			modelSpec,
+			explicitThinking,
+			modelRuntime.getModels(),
+			(provider) => modelRuntime!.hasConfiguredAuth(provider),
+		);
+		resolvedModel = resolved.model;
+		resolvedThinking = resolved.thinkingLevel;
+		if (resolved.warning) {
+			send({
+				type: "event",
+				name,
+				event: { kind: "log", generation, level: "warning", text: `${codename}(${name}) ${resolved.warning}` },
+			});
+		}
+	}
 
 	const customTools = createMemberTools(
 		tools,
@@ -369,8 +420,12 @@ async function openMemberSession(
 
 	const { session } = await createAgentSession({
 		cwd,
+		agentDir,
 		sessionManager: manager,
 		resourceLoader: loader,
+		...(modelRuntime ? { modelRuntime } : {}),
+		...(resolvedModel ? { model: resolvedModel } : {}),
+		...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
 		tools,
 		customTools,
 	});
@@ -681,6 +736,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					sessionFile: entry.session.sessionFile,
 					messages: entry.session.messages.length,
 					tools: entry.session.getActiveToolNames(),
+					...(entry.session.model ? { model: `${entry.session.model.provider}/${entry.session.model.id}` } : {}),
+					thinkingLevel: entry.session.thinkingLevel,
 					usage: stats.tokens,
 					cost: stats.cost,
 					// 插入模式下前台靠它拿「这一轮说完的话」。

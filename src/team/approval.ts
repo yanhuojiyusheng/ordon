@@ -4,7 +4,7 @@ import type { StewardPaths } from "../project/paths.js";
 import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
-import type { Role } from "./types.js";
+import { isThinkingLevel, type Role, type ThinkingLevel } from "./types.js";
 
 /** 审批申请的状态。`pending` 可以一直挂着（无时限），另两个是终态。 */
 export type ApprovalStatus = "pending" | "approved" | "rejected";
@@ -16,6 +16,8 @@ export interface HireRequestMember {
 	role: Role;
 	department: string;
 	persona?: string;
+	model?: string;
+	thinkingLevel?: ThinkingLevel;
 }
 
 export interface HireApplicant {
@@ -65,6 +67,8 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 		// 填它会让批准时被 `assertDepartmentName()` 当非法部门名整批拒掉。
 		department: typeof raw.department === "string" ? raw.department.trim() : "",
 		...(typeof raw.persona === "string" && raw.persona ? { persona: raw.persona } : {}),
+		...(typeof raw.model === "string" && raw.model.trim() ? { model: raw.model.trim() } : {}),
+		...(isThinkingLevel(raw.thinkingLevel) ? { thinkingLevel: raw.thinkingLevel } : {}),
 	};
 }
 

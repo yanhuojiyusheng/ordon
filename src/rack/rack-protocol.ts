@@ -2,7 +2,7 @@
  * 前台与 rack 共用的 JSONL 协议和角色工具列表。
  */
 
-import type { MemberCost, MemberUsage, Role } from "../team/types.js";
+import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 
 /** 前台发给 rack 的命令。 */
 export type RackCommand =
@@ -21,6 +21,8 @@ export type RackCommand =
 			up?: string;
 			department?: string;
 			generation?: number;
+			model?: string;
+			thinkingLevel?: ThinkingLevel;
 	  }
 	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
 	/** 交接消息写入成员会话后才回复。 */
@@ -58,6 +60,7 @@ export type RackEvent =
 	| { kind: "wait_timeout"; generation: number }
 	| { kind: "settled" }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
+	| { kind: "log"; text: string; generation?: number; level?: "warning" | "info" }
 	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
 	| { kind: "report"; generation: number; text: string; escalate: boolean }
 	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
@@ -72,7 +75,7 @@ export type RackEvent =
 			context?: string;
 			boundaries?: string;
 			verify?: string;
-			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string }>;
+			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string; model?: string; thinkingLevel?: ThinkingLevel }>;
 			fire?: string[];
 	  }
 	/** manager 给成员留的交接笔记。 */

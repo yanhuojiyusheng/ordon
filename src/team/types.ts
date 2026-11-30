@@ -1,3 +1,7 @@
+import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../rack/model-spec.js";
+
+export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel };
+
 /**
  * Role of a team member.
  *
@@ -8,6 +12,9 @@
  * - `planner`  — 只读出计划的人，可越级上报 boss
  */
 export type Role = "boss" | "manager" | "worker" | "reviewer" | "planner";
+
+/** 可在 rack 中运行的非 boss 角色。 */
+export type MemberRole = Exclude<Role, "boss">;
 
 /** 主管可以为本部门招募的岗位。 */
 export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "manager"> {
@@ -50,6 +57,10 @@ export interface Member {
 	hireRequestId?: string;
 	/** Rack process currently hosting this member, if any. */
 	rack?: string;
+	/** 可选：该成员专属模型（覆盖 config.roleModels 与 Pi 默认；支持 `provider/id` 或 `id:thinking`）。 */
+	model?: string;
+	/** 可选：该成员专属思考强度（覆盖 config.roleThinking 与 Pi 默认）。 */
+	thinkingLevel?: ThinkingLevel;
 	/** 累计用量与费用（rack 每轮结束上报，落盘到 team.json）。 */
 	usage?: MemberUsage;
 	cost?: MemberCost;
@@ -201,6 +212,10 @@ export interface StewardConfig {
 	 * - `queue` —— 全部等这一轮结束再给 boss（pi 的 followUp 语义）。
 	 */
 	bossDelivery: BossDelivery;
+	/** 按角色配置的默认模型（如 `{ worker: "openai/gpt-5-mini", reviewer: "anthropic/claude-opus-4-5" }`）。 */
+	roleModels?: Partial<Record<MemberRole, string>>;
+	/** 按角色配置的默认思考强度（如 `{ worker: "low", planner: "high" }`）。 */
+	roleThinking?: Partial<Record<MemberRole, ThinkingLevel>>;
 }
 
 /** 回执投递方式。 */

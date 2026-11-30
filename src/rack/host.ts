@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import type { ThinkingLevel } from "./model-spec.js";
 
 /** 前台与某一个成员的通信把手。 */
 export interface Host {
@@ -92,6 +93,9 @@ export class RackProcess {
 	private ups = new Map<string, string>();
 	/** 成员 → 所属部门（空串 = 直属 boss）；report 帧带出去，供交接落盘。 */
 	private departments = new Map<string, string>();
+	/** 成员 → 模型与思考强度配置（覆盖 Pi 默认）。 */
+	private models = new Map<string, string>();
+	private thinkingLevels = new Map<string, ThinkingLevel>();
 	/** 成员 → 代次（报告 H3）：同名重招是新的人，rack 侧据此丢弃旧会话。 */
 	private generations = new Map<string, number>();
 	/** 成员 → 工作目录（缺省是池的 cwd）。并行写任务时指到临时 worktree。 */
@@ -305,6 +309,8 @@ export class RackProcess {
 	}
 
 	private spawnFrame(name: string, type: "spawn" | "cwd" | "rebind", dir = this.dirs.get(name)): Record<string, unknown> {
+		const model = this.models.get(name);
+		const thinkingLevel = this.thinkingLevels.get(name);
 		return {
 			type,
 			name,
@@ -317,6 +323,8 @@ export class RackProcess {
 			up: this.ups.get(name) ?? "boss",
 			department: this.departments.get(name) ?? "",
 			generation: this.generations.get(name) ?? 1,
+			...(model ? { model } : {}),
+			...(thinkingLevel ? { thinkingLevel } : {}),
 		};
 	}
 
@@ -506,7 +514,7 @@ export class RackProcess {
 		name: string,
 		role: string,
 		systemPrompt?: string,
-		identity?: { codename?: string; up?: string; department?: string },
+		identity?: { codename?: string; up?: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel },
 	): void {
 		this.roles.set(name, role);
 		if (systemPrompt) this.prompts.set(name, systemPrompt);
@@ -514,6 +522,10 @@ export class RackProcess {
 		if (identity?.codename) this.codenames.set(name, identity.codename);
 		if (identity?.up) this.ups.set(name, identity.up);
 		if (identity?.department !== undefined) this.departments.set(name, identity.department);
+		if (identity?.model) this.models.set(name, identity.model);
+		else this.models.delete(name);
+		if (identity?.thinkingLevel) this.thinkingLevels.set(name, identity.thinkingLevel);
+		else this.thinkingLevels.delete(name);
 	}
 
 	/** 进程重拉前，把它承载的 session 全部忘掉，好让 spawn 重新走一遍。 */
@@ -601,7 +613,7 @@ export class RackPool implements Host {
 	private racks = new Map<string, RackProcess>();
 	private memberRack = new Map<string, string>();
 	private memberSession = new Map<string, string>();
-	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string }>();
+	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel }>();
 	/** 成员 → 代次（H3）。换代次时先让 rack dispose 旧会话，避免新人继承旧账。 */
 	private generations = new Map<string, number>();
 
@@ -784,7 +796,15 @@ export class RackPool implements Host {
 		const sessionFile = this.memberSession.get(member);
 		if (sessionFile) rack.rememberSession(member, sessionFile);
 		const role = this.memberRole.get(member);
-		if (role) rack.rememberRole(member, role.role, role.systemPrompt, { codename: role.codename, up: role.up, department: role.department ?? "" });
+		if (role) {
+			rack.rememberRole(member, role.role, role.systemPrompt, {
+				codename: role.codename,
+				up: role.up,
+				department: role.department ?? "",
+				model: role.model,
+				thinkingLevel: role.thinkingLevel,
+			});
+		}
 		rack.rememberGeneration(member, this.generations.get(member) ?? 1);
 		if (this.rolesToRefresh.has(member)) {
 			await rack.updateBinding(member);
@@ -821,8 +841,13 @@ export class RackPool implements Host {
 		return this.memberDirs.get(member)?.cwd;
 	}
 
-	/** 成员的角色、专属 prompt、代号与上级随会话一起记住，进程重拉后照原样重建。 */
-	bindRole(member: string, role: string, systemPrompt?: string, identity?: { codename?: string; up?: string; department?: string }): void {
+	/** 成员的角色、专属 prompt、代号、上级与模型配置随会话一起记住，进程重拉后照原样重建。 */
+	bindRole(
+		member: string,
+		role: string,
+		systemPrompt?: string,
+		identity?: { codename?: string; up?: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel },
+	): void {
 		this.memberRole.set(member, {
 			role,
 			...(systemPrompt ? { systemPrompt } : {}),
@@ -830,6 +855,8 @@ export class RackPool implements Host {
 			...(identity?.up ? { up: identity.up } : {}),
 			// 部门也随身份走：report 帧带上它，部长离任后前台才能把汇报落到该部门的交接档。
 			...(identity?.department !== undefined ? { department: identity.department } : {}),
+			...(identity?.model ? { model: identity.model } : {}),
+			...(identity?.thinkingLevel ? { thinkingLevel: identity.thinkingLevel } : {}),
 		});
 	}
 

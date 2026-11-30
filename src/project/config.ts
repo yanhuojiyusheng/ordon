@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
-import { DEFAULT_CONFIG, type StewardConfig } from "../team/types.js";
+import { DEFAULT_CONFIG, isThinkingLevel, type MemberRole, type StewardConfig, type ThinkingLevel } from "../team/types.js";
 import type { StewardPaths } from "./paths.js";
+
+const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
 
 /** 配置读取失败时抛出，消息里带上出问题的路径，方便定位。 */
 export class ConfigError extends Error {
@@ -28,7 +30,7 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 	if (!isRecord(raw)) throw new ConfigError("config must be a JSON object", path);
 
 	type NumberKey = {
-		[K in keyof StewardConfig]: StewardConfig[K] extends number ? K : never;
+		[K in keyof StewardConfig]-?: StewardConfig[K] extends number ? K : never;
 	}[keyof StewardConfig];
 
 	const pickNumber = (key: NumberKey, min: number, int = false): number => {
@@ -38,6 +40,29 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 		if (value < min) return fallback;
 		return int ? Math.floor(value) : value;
 	};
+
+	const pickRoleModels = (): Partial<Record<MemberRole, string>> | undefined => {
+		if (!isRecord(raw.roleModels)) return undefined;
+		const out: Partial<Record<MemberRole, string>> = {};
+		for (const role of MEMBER_ROLES) {
+			const value = raw.roleModels[role];
+			if (typeof value === "string" && value.trim()) out[role] = value.trim();
+		}
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
+	const pickRoleThinking = (): Partial<Record<MemberRole, ThinkingLevel>> | undefined => {
+		if (!isRecord(raw.roleThinking)) return undefined;
+		const out: Partial<Record<MemberRole, ThinkingLevel>> = {};
+		for (const role of MEMBER_ROLES) {
+			const value = raw.roleThinking[role];
+			if (isThinkingLevel(value)) out[role] = value;
+		}
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
+	const roleModels = pickRoleModels();
+	const roleThinking = pickRoleThinking();
 
 	return {
 		rackSize: pickNumber("rackSize", 1, true),
@@ -50,6 +75,8 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 			raw.bossDelivery === "queue" || raw.bossDelivery === "steer" || raw.bossDelivery === "auto"
 				? raw.bossDelivery
 				: DEFAULT_CONFIG.bossDelivery,
+		...(roleModels ? { roleModels } : {}),
+		...(roleThinking ? { roleThinking } : {}),
 	};
 }
 

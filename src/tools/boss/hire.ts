@@ -1,6 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { THINKING_LEVELS } from "../../team/types.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
@@ -18,6 +19,16 @@ const parameters = Type.Object({
 			persona: Type.Optional(
 				Type.String({
 					description: "可选：成员专属的简短性格、风格或专长描述，写入 .pi/steward/agents/<name>.md",
+				}),
+			),
+			model: Type.Optional(
+				Type.String({
+					description: "可选：该成员专属模型（如 openai/gpt-5-mini 或 id:low），覆盖 config.json 的 roleModels 与 Pi 默认",
+				}),
+			),
+			thinkingLevel: Type.Optional(
+				Type.Enum([...THINKING_LEVELS], {
+					description: "可选：该成员专属思考强度（off/minimal/low/medium/high/xhigh/max），覆盖 config.json 的 roleThinking",
 				}),
 			),
 		}),
@@ -58,6 +69,8 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					role: m.role ?? "worker",
 					department: m.department,
 					persona: m.persona,
+					model: m.model,
+					thinkingLevel: m.thinkingLevel,
 				})),
 			);
 			return {

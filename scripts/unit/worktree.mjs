@@ -857,3 +857,84 @@ await check("worktree：boss worktree 工具支持 list/show/merge/drop 与草�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("模型分层：真 rack 按角色和单人覆盖命中不同模型与思考强度，缺失模型回退默认并告警", async () => {
+	const { dir, paths } = freshProject("rack-model-tier");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const seenModels = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		seenModels.push(body.model);
+		const frame = (data, finish) =>
+			`data: ${JSON.stringify({ id: "tier-probe", object: "chat.completion.chunk", model: body.model, choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", content: `from:${body.model}` }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const warnings = [];
+	let runtime;
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [
+						{ id: "default-model", reasoning: true },
+						{ id: "fast-worker", reasoning: true },
+						{ id: "deep-reviewer", reasoning: true },
+					],
+				},
+			},
+		}));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "default-model" }));
+		writeFileSync(paths.config, JSON.stringify({
+			roleModels: { worker: "stub/fast-worker", reviewer: "stub/deep-reviewer" },
+			roleThinking: { worker: "low", reviewer: "high" },
+		}));
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿快", role: "worker", department: "" },
+			{ name: "r1", codename: "阿审", role: "reviewer", department: "" },
+			{ name: "w2", codename: "阿回", role: "worker", department: "", model: "stub/nonexistent-model" },
+		]);
+		saveTeam(paths, team);
+
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => {},
+			onWarning: (msg) => warnings.push(msg),
+		});
+		runtime.start();
+
+		const rackW1 = await runtime.pool.ensureMember("w1");
+		const statusW1 = await rackW1.send({ type: "status", name: "w1" }, 10_000);
+		assert(statusW1.model === "stub/fast-worker" && statusW1.thinkingLevel === "low", `worker 应命中角色模型与 low 思考：${JSON.stringify(statusW1)}`);
+
+		const rackR1 = await runtime.pool.ensureMember("r1");
+		const statusR1 = await rackR1.send({ type: "status", name: "r1" }, 10_000);
+		assert(statusR1.model === "stub/deep-reviewer" && statusR1.thinkingLevel === "high", `reviewer 应命中角色模型与 high 思考：${JSON.stringify(statusR1)}`);
+
+		const rackW2 = await runtime.pool.ensureMember("w2");
+		const statusW2 = await rackW2.send({ type: "status", name: "w2" }, 10_000);
+		assert(statusW2.model === "stub/default-model", `不存在的模型应回退到 Pi 默认模型：${JSON.stringify(statusW2)}`);
+		assert(warnings.some((w) => w.includes("nonexistent-model") && w.includes("回退")), `回退时应发 warning：${JSON.stringify(warnings)}`);
+
+		const out1 = await runtime.pool.runTask("w1", "ping", 15_000);
+		const out2 = await runtime.pool.runTask("r1", "ping", 15_000);
+		assert(out1.text.includes("from:fast-worker") && out2.text.includes("from:deep-reviewer"), `真实请求应命中各自模型：${JSON.stringify({ out1, out2, seenModels })}`);
+	} finally {
+		await runtime?.stopAndWait();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -1,5 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { THINKING_LEVELS } from "../../rack/model-spec.ts";
 import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
@@ -9,6 +10,8 @@ const parameters = Type.Object({
 			codename: Type.Optional(Type.String({ description: "人名，不能是岗位名" })),
 			role: Type.Optional(Type.Enum(["worker", "reviewer", "planner"], { description: "默认 worker" })),
 			persona: Type.Optional(Type.String({ description: "可选：成员专属性格、风格或专长描述" })),
+			model: Type.Optional(Type.String({ description: "可选：该成员专属模型（如 provider/modelId），覆盖角色默认" })),
+			thinkingLevel: Type.Optional(Type.Enum([...THINKING_LEVELS], { description: "可选：该成员专属思考强度" })),
 		}),
 	),
 });

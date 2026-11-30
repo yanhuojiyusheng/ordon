@@ -296,6 +296,7 @@ fire({ names: ["w1", "w2"] })
 
 - **前台即 boss**：不为 boss 另开 session。`before_agent_start` 在模式内把 `agents/boss.md` 追加进系统提示，退出即恢复。
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
+- **模型与思考强度分层**：`.pi/steward/config.json` 支持按角色配置 `roleModels`（如 `{ "worker": "openai/gpt-5-mini:low", "reviewer": "anthropic/claude-opus-4-5" }`）和 `roleThinking`（`off/minimal/low/medium/high/xhigh/max`），`hire` 也可传 `model` / `thinkingLevel` 覆盖单人配置（单人覆盖 > 角色配置 > Pi 默认）。模型名无法解析或缺少 provider 凭证时自动回退 Pi 默认模型并弹出 warning，不阻塞派活。
 - **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
 - **招人审批**：首批组队必须审批。已有团队招完少于 10 人时免审批，达到 10 人后按增幅（默认 >30%）或总数（默认 >9）判断。需审批的申请先保存到 `.pi/steward/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。
 - **成员任务串行**。同一成员上一个任务结算、退出隔离目录后，才开始下一单。各任务单独保存报告。回执和主管汇总仍可通过 `followUp` 送入成员会话。
@@ -318,7 +319,7 @@ fire({ names: ["w1", "w2"] })
   notes/<name>.md       # 交接笔记
   handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
   sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl
-  config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时
+  config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时/roleModels/roleThinking
 
 .pi/steward-locks/      # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```
