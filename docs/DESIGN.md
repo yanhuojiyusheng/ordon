@@ -165,8 +165,7 @@
 
 - `/steward <任意文字>` 在首词未命中子命令时进入模式并发起新任务。
 - 子命令：`start` / `init` / `attach` / `exit` / `status` / `hire` / `fire` / `cost`。
-- `/steward cost`：每个成员累计 token / 费用（usage 从 rack 的 `getSessionStats()` 透传上来；
-  注意 pi 的 `cost` 是**一个美元数**，不是分项对象——早期实现按对象写入，导致 team.json 里全是 0）。
+- `/steward cost`（及 `/steward cost detail`）：展示 boss 会话（从 `sessionManager.getEntries()` 聚合）与各成员累计 token、费用、缓存命中率（`cacheRead / (input + cacheRead + cacheWrite)`）及团队汇总；每条任务结算时向 `.pi/steward/metrics.jsonl` 追加耗时、用量增量、费用、worktree 与重试次数，`detail` 进一步按角色汇总并按活跃区间并集计算并行度（`usage` 从 rack 的 `getSessionStats()` 透传上来；注意 pi 的 `cost` 是**一个美元数**，不是分项对象——早期实现按对象写入，导致 team.json 里全是 0）。
 
 命令路由实现：`src/extension/steward.ts` 的 `SUBCOMMANDS` 白名单，首词命中才当子命令。
 

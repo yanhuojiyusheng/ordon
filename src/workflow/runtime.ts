@@ -39,6 +39,7 @@ import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
 import { formatTaskBrief, type TaskBrief } from "./brief.js";
 import { buildSharedFact, clearFacts, formatFacts, markFactMerged, readFacts, recordFact, removeFact } from "./facts.js";
 import type { StewardState } from "./inject.js";
+import { appendTaskMetric, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
 import { writeRepoSkeleton } from "./repo-map.js";
@@ -1433,6 +1434,11 @@ export class StewardRuntime {
 		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		let cleanupWarning: string | undefined;
+		let retries = 0;
+		let beforeUsage = this.usageOf(target);
+		let memberRole: Role = "worker";
+		let memberDepartment = "";
+		let memberModel: string | undefined;
 		try {
 			this.reload();
 			if (this.isWriteTask(target)) {
@@ -1448,6 +1454,10 @@ export class StewardRuntime {
 			}
 			const member = this.team.members[target];
 			if (!active() || this.closing || !member || (member.generation ?? 1) !== pending.generation) return;
+			memberRole = member.role;
+			memberDepartment = member.department;
+			memberModel = resolveMemberModelConfig(member, this.config).model;
+			beforeUsage = this.usageOf(target);
 			const prior = pending.started;
 			const savedCheckout = prior?.worktree;
 			const existing = pending.resuming && (!prior || savedCheckout) ? this.worktreeOf(taskId) : undefined;
@@ -1491,6 +1501,7 @@ export class StewardRuntime {
 				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
 			} catch {
 				if (!active()) return;
+				retries += 1;
 				this.tracker.markDead(target);
 				outcome = await this.pool.runTask(target, prompt, this.config.taskTimeoutMs, cancellation.signal);
 			}
@@ -1521,6 +1532,7 @@ export class StewardRuntime {
 		this.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
 		this.pending.delete(taskId);
 
+		const finishedAt = Date.now();
 		const body = renderReport({
 			taskId,
 			member: target,
@@ -1528,7 +1540,7 @@ export class StewardRuntime {
 			reply,
 			error,
 			startedAt,
-			finishedAt: Date.now(),
+			finishedAt,
 			sessionFile: this.pool.sessionOf(target) ?? sessionFile(this.paths, target),
 			selfEdits: this.planState.selfEditCount,
 			outcome,
@@ -1550,6 +1562,28 @@ export class StewardRuntime {
 				} catch {
 					// 任务已结算，任务记录清理失败也继续投递回执。
 				}
+			}
+			try {
+				const afterUsage = this.usageOf(target);
+				appendTaskMetric(this.paths, {
+					version: 1,
+					taskId,
+					member: target,
+					codename: this.codenameOf(target),
+					role: memberRole,
+					department: memberDepartment,
+					status: outcome.status,
+					startedAt,
+					finishedAt,
+					durationMs: Math.max(0, finishedAt - startedAt),
+					usage: usageDelta(beforeUsage.usage, afterUsage.usage),
+					cost: Math.max(0, afterUsage.cost - beforeUsage.cost),
+					worktree: Boolean(record),
+					retries,
+					...(memberModel ? { model: memberModel } : {}),
+				});
+			} catch {
+				// 指标落盘失败不阻断回执投递。
 			}
 		}
 		this.options.onChange?.();
@@ -1814,19 +1848,29 @@ export class StewardRuntime {
 		this.team = team;
 	}
 
-	/** `/steward cost` 的行：每成员累计 token 与费用。 */
-	costReport(): Array<{ who: string; tokens: number; cost: number }> {
+	/** `/steward cost` 的行：每成员累计 token、分项用量、费用与模型配置。 */
+	costReport(): CostReportRow[] {
 		this.reload();
 		return Object.values(this.team.members)
 			.map((member) => {
 				const { usage, cost } = this.usageOf(member.name);
+				const model = resolveMemberModelConfig(member, this.config).model;
 				return {
 					who: `${member.codename}(${member.name})`,
+					name: member.name,
+					role: member.role,
 					tokens: usage.total,
 					cost,
+					usage,
+					...(model ? { model } : {}),
 				};
 			})
 			.sort((a, b) => b.cost - a.cost);
+	}
+
+	/** 读取 `.pi/steward/metrics.jsonl` 中持久化的任务级指标。 */
+	taskMetrics(): TaskMetricRecord[] {
+		return readTaskMetrics(this.paths);
 	}
 
 	/** 每成员累计用量（面板 / `/steward cost` 用）。 */

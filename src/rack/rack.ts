@@ -239,6 +239,13 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);
 		if (entry) {
+			// 先上报累计用量，再发 settled 终态：确保前台计算本次任务增量时已吸收本轮用量。
+			try {
+				const stats = entry.session.getSessionStats();
+				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
+			} catch {
+				// 拿不到统计不影响主流程。
+			}
 			// agent_end 可能还有排队消息；只有最终 settled 才决定挂起还是交付。
 			if (kind === "agent_settled") {
 				entry.busy = false;
@@ -249,13 +256,6 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 				} else {
 					settleTasks(entry);
 				}
-			}
-			// 每轮结束把累计用量报上去：前台据此算 /steward cost。
-			try {
-				const stats = entry.session.getSessionStats();
-				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
-			} catch {
-				// 拿不到统计不影响主流程。
 			}
 		}
 		if (!(kind === "agent_settled" && entry?.wait)) {

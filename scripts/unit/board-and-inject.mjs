@@ -234,3 +234,124 @@ await check("缓存：StatusTracker 瞬态 request_end / tool_end 不递增 revi
 	tracker.observe("w1", { kind: "waiting" });
 	assert(tracker.revisionCount > afterBegin, "进入 waiting 等粗粒度状态变化应递增 revision");
 });
+
+await check("指标：metrics.jsonl 持久化任务增量、重试与并行活跃区间，准确计算并行度与角色统计", async () => {
+	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = await import("./lib/context.mjs");
+	const {
+		appendTaskMetric,
+		cacheHitRate,
+		mergedActiveWallClockMs,
+		readTaskMetrics,
+		summarizeTaskMetrics,
+	} = await load("workflow/metrics.js");
+	const { dir, paths } = freshProject("metrics-jsonl");
+
+	// 1. 活跃墙钟区间合并：两批各 2 个并行 10s 任务（中间相隔 1 小时），活跃并行度应仍为 2.0x。
+	const records = [
+		{ version: 1, taskId: "t1", member: "w1", codename: "阿一", role: "worker", department: "core", status: "done", startedAt: 1000, finishedAt: 11_000, durationMs: 10_000, usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 }, cost: 0.01, worktree: true, retries: 0 },
+		{ version: 1, taskId: "t2", member: "w2", codename: "阿二", role: "worker", department: "core", status: "done", startedAt: 1000, finishedAt: 11_000, durationMs: 10_000, usage: { input: 300, output: 100, cacheRead: 700, cacheWrite: 0, total: 1100 }, cost: 0.01, worktree: true, retries: 1 },
+		{ version: 1, taskId: "t3", member: "r1", codename: "阿审", role: "reviewer", department: "core", status: "failed", startedAt: 3_600_000, finishedAt: 3_610_000, durationMs: 10_000, usage: { input: 500, output: 200, cacheRead: 500, cacheWrite: 0, total: 1200 }, cost: 0.02, worktree: false, retries: 0 },
+		{ version: 1, taskId: "t4", member: "w1", codename: "阿一", role: "worker", department: "core", status: "done", startedAt: 3_600_000, finishedAt: 3_610_000, durationMs: 10_000, usage: { input: 100, output: 50, cacheRead: 900, cacheWrite: 0, total: 1050 }, cost: 0.005, worktree: false, retries: 0 },
+	];
+	for (const rec of records) appendTaskMetric(paths, rec);
+	const loaded = readTaskMetrics(paths);
+	assert(loaded.length === 4, `应读回 4 条指标，实际 ${loaded.length}`);
+	assert(mergedActiveWallClockMs(loaded) === 20_000, `合并活跃墙钟应为 20000ms，实际 ${mergedActiveWallClockMs(loaded)}`);
+	const summary = summarizeTaskMetrics(loaded);
+	assert(summary.parallelism === 2, `并行度应为 2.0x，实际 ${summary.parallelism}`);
+	assert(summary.doneTasks === 3 && summary.failedTasks === 1 && summary.totalRetries === 1, `任务计数不对：${JSON.stringify(summary)}`);
+	assert(Math.abs((cacheHitRate(records[0].usage) ?? 0) - 0.8) < 1e-6, "缓存命中率公式应为 cacheRead / (input + cacheRead + cacheWrite)");
+	assert(summary.byRole.length === 2, "应按 worker/reviewer 分角色汇总");
+
+	// 2. 真 StewardRuntime 执行任务自动追加 metrics.jsonl，并准确记录重试与用量增量。
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w3", codename: "阿三", role: "worker", department: "core" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.start();
+	let attempts = 0;
+	runtime.pool.runTask = async () => {
+		attempts += 1;
+		if (attempts === 1) throw new Error("rack crashed");
+		runtime.pool.eventHandlers[0]("w3", {
+			kind: "usage",
+			generation: 1,
+			usage: { input: 400, output: 150, cacheRead: 1600, cacheWrite: 0, total: 2150 },
+			cost: 0.012,
+		});
+		return { status: "done", text: "重试后完工" };
+	};
+	await runtime.executeTask("t-live-metric", "w3", "测指标", `${paths.reports}/t-live-metric.md`);
+	const allMetrics = runtime.taskMetrics();
+	const liveRec = allMetrics.find((m) => m.taskId === "t-live-metric");
+	assert(liveRec && liveRec.status === "done" && liveRec.retries === 1, `应记录状态与重试次数：${JSON.stringify(liveRec)}`);
+	assert(liveRec.usage.total === 2150 && liveRec.usage.cacheRead === 1600 && Math.abs(liveRec.cost - 0.012) < 1e-6, `应记录本次任务用量与费用增量：${JSON.stringify(liveRec)}`);
+	runtime.stop();
+});
+
+await check("指标：/steward cost 默认展示 boss 与成员缓存命中率并兼容 E2E 正则，cost detail 展示角色与任务明细", async () => {
+	const { StewardRuntime, freshProject, hireMembers, loadTeam, runStewardCommand, saveTeam } = await import("./lib/context.mjs");
+	const { appendTaskMetric, extractSessionUsage } = await load("workflow/metrics.js");
+	const { dir, paths } = freshProject("cost-cmd");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", model: "stub/fast-worker" }]);
+	team.members.w1.usage = { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 };
+	team.members.w1.cost = 0.015;
+	saveTeam(paths, team);
+
+	appendTaskMetric(paths, {
+		version: 1,
+		taskId: "t-cost-1",
+		member: "w1",
+		codename: "阿岩",
+		role: "worker",
+		department: "docs",
+		status: "done",
+		startedAt: 1000,
+		finishedAt: 3500,
+		durationMs: 2500,
+		usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 },
+		cost: 0.015,
+		worktree: true,
+		retries: 0,
+		model: "stub/fast-worker",
+	});
+
+	const bossEntries = [
+		{
+			type: "message",
+			message: {
+				role: "assistant",
+				usage: { input: 500, output: 200, cacheRead: 1500, cacheWrite: 0, totalTokens: 2200, cost: { total: 0.03 } },
+			},
+		},
+	];
+	const bossUsage = extractSessionUsage(bossEntries);
+	assert(bossUsage && bossUsage.usage.total === 2200 && bossUsage.usage.cacheRead === 1500 && bossUsage.cost === 0.03, `boss 会话用量提取异常：${JSON.stringify(bossUsage)}`);
+
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const notices = [];
+	const deps = {
+		runtime,
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: {
+			cwd: dir,
+			ui: { notify: (text) => notices.push(text), confirm: async () => true },
+			sessionManager: { getEntries: () => bossEntries },
+		},
+		resetAll() {},
+		reviewPendingHire: async () => {},
+	};
+
+	await runStewardCommand("cost", deps);
+	const baseOut = notices.at(-1) ?? "";
+	// 保持对 e2e-tui.py 正则 `(\S+)\((\S+)\)\s+(\d+) tok` 的兼容。
+	assert(/阿岩\(w1\)\s+1100 tok/.test(baseOut), `cost 输出必须兼容 E2E 正则：${baseOut}`);
+	assert(baseOut.includes("boss(前台)") && baseOut.includes("cache 75%"), `应展示 boss 用量与缓存命中率：${baseOut}`);
+	assert(baseOut.includes("cache 80%") && baseOut.includes("合计") && baseOut.includes("任务统计"), `应展示成员缓存命中率、合计与任务统计：${baseOut}`);
+
+	await runStewardCommand("cost detail", deps);
+	const detailOut = notices.at(-1) ?? "";
+	assert(detailOut.includes("按角色汇总") && detailOut.includes("最近任务") && detailOut.includes("t-cost-1") && detailOut.includes("worktree"), `cost detail 应展示角色与任务明细：${detailOut}`);
+	runtime.stop();
+});

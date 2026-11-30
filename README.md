@@ -25,7 +25,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
 /steward stop w1                # 按成员名或代号停止在跑和排队的任务
 /steward stop all               # 停止所有成员的任务，保留成员与会话
-/steward cost                   # 每成员累计 token 与费用
+/steward cost                   # Boss 与每成员累计 token、费用、缓存命中率及任务统计（加 detail 看按角色汇总与任务明细）
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear                  # 确认后立即取消成员任务，等 rack 退出再清空团队、会话、报告等状态
@@ -316,6 +316,7 @@ fire({ names: ["w1", "w2"] })
   tasks.json           # 未完成的派活、原 Pi 会话和工作目录
   status/<name>.json    # 每成员状态
   reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
+  metrics.jsonl         # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
   notes/<name>.md       # 交接笔记
   handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
   sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl

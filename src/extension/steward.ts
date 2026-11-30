@@ -5,6 +5,7 @@ import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import type { BossDelivery, Role } from "../team/types.js";
 import { hireApprovalDialog } from "../tui/dialog.js";
+import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
 import { messageFrom, StewardRuntime, type ReloadTask } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
@@ -123,7 +124,8 @@ export interface StewardCommandDeps {
 	runtime: {
 		members(): string[];
 		lines(): Array<{ name: string; codename: string; role: string; department: string; state: string; currentTool?: string }>;
-		costReport(): Array<{ who: string; tokens: number; cost: number }>;
+		costReport(): CostReportRow[];
+		taskMetrics?(): TaskMetricRecord[];
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
 		config: { bossDelivery: string };
@@ -155,7 +157,11 @@ export interface StewardCommandDeps {
 		discardWorktree(taskId: string): { ok: boolean; message: string };
 	};
 	ui: { enter(task?: string): void; attach(): void; exit(): void; refresh(): void };
-	ctx: { cwd: string; ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> } };
+	ctx: {
+		cwd: string;
+		ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> };
+		sessionManager?: { getEntries?: () => readonly unknown[] };
+	};
 	resetAll(): void;
 	reviewPendingHire(): Promise<void>;
 	/** 把计划状态记录到当前会话分支。 */
@@ -281,15 +287,16 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			handleSwitchCommand(restText, deps);
 			return;
 		case "cost": {
+			const detail = restText === "detail" || restText === "--detail" || restText === "-d";
 			const rows = runtime.costReport();
-			if (rows.length === 0) {
+			const boss = extractSessionUsage(ctx.sessionManager?.getEntries?.());
+			const metrics = runtime.taskMetrics?.() ?? [];
+			const lines = renderCostReport({ boss, members: rows, metrics, detail });
+			if (lines.length === 0) {
 				ctx.ui.notify("还没有人干过活：团队为空或成员没有跑过任务", "info");
 				return;
 			}
-			ctx.ui.notify(
-				rows.map((row) => `${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}`).join("\n"),
-				"info",
-			);
+			ctx.ui.notify(lines.join("\n"), "info");
 			return;
 		}
 		case "stop": {
