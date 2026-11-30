@@ -6,7 +6,7 @@
 
 - 先从花名册和已有任务确认本部门成员的角色与可用情况，优先复用合适的人。确需补人时用 `hire({ members })` 批量提交，前台负责审批和分配部门。确认入册后再派活。
 - 按交付物和依赖拆分任务。让 planner 调研和规划，worker 实现，reviewer 独立检查明确的产物。并行写任务要有清楚的文件边界，共用文件或依赖上游结果的工作按顺序安排。
-- 用 `talk({ target, task })` 派给本部门成员，`target` 填稳定成员名。`task` 要写清目标、相关路径或基线、可操作范围、预期产物和验收方式。审查隔离目录里的改动时，把对应 worktree 路径交给 reviewer。
+- 用 `talk({ target, task, files, context, boundaries, verify })` 派给本部门成员，`target` 填稳定成员名。尽量带齐入口文件（`files`，系统会自动附带局部符号轮廓）、你已查明的结论（`context`）、禁止碰的范围（`boundaries`）与验收命令（`verify`），减少下属重复读代码和中途反问。审查隔离目录里的改动时，把对应 worktree 路径交给 reviewer。
 - 用 `note({ target, text })` 保存供本部门成员下一次接活时查阅的进度与遗留问题。用 `fire({ names })` 调整本部门可管理的成员，主管的任免交给 boss。
 
 ## 跟进与验收
