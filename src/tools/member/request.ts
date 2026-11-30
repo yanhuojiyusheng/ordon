@@ -8,10 +8,15 @@ export function nextRequestId(kind: string): string {
 	return `${kind}-${randomUUID()}`;
 }
 
-/** 统一形状：被拒时的工具返回值。 */
+export type MemberRequestDetails =
+	| ({ status: "submitted"; requestId: string } & ({ target: string } | { count: number } | { names: string[] }))
+	| { status: "error"; ok: false };
+
+/** 统一形状：请求未能送达前台。 */
 export function refused(message: string) {
 	return {
 		content: [{ type: "text" as const, text: message }],
+		details: { status: "error" as const, ok: false as const },
 		isError: true,
 	};
 }

@@ -32,7 +32,14 @@ const parameters = Type.Object({
 	),
 });
 
-export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
+type HireDetails = {
+	ok: boolean;
+	status: Awaited<ReturnType<StewardRuntime["hire"]>>["status"] | "blocked";
+	requestId?: string;
+	members: Array<{ name: string; codename: string }>;
+};
+
+export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters, HireDetails> {
 	return {
 		name: "hire",
 		label: "Hire",
@@ -43,7 +50,9 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			// 草案期硬拦：先交编制计划、拿到用户确认，才能招人（仿 /goal 拦 create_goal）。
 			// 首批未入册时 hire 必须放行 —— 它正是「去申请组队」的那个动作。
 			const blocked = runtime.hireBlock();
-			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
+			if (blocked) {
+				return { content: [{ type: "text", text: blocked }], details: { ok: false, status: "blocked", members: [] }, isError: true };
+			}
 			const result = await runtime.hire(
 				params.members.map((m) => ({
 					name: m.name,
@@ -53,7 +62,16 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					persona: m.persona,
 				})),
 			);
-			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
+			return {
+				content: [{ type: "text", text: result.message }],
+				details: {
+					ok: result.ok,
+					status: result.status,
+					requestId: result.requestId,
+					members: result.members.map(({ name, codename }) => ({ name, codename })),
+				},
+				isError: result.status === "error",
+			};
 		},
 	};
 }

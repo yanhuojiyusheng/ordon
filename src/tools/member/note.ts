@@ -1,14 +1,14 @@
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent } from "./request.ts";
+import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	target: Type.String({ description: "成员名" }),
 	text: Type.String({ description: "笔记内容" }),
 });
 
-export function createNoteTool(generation: number, emit: EmitMemberEvent): ToolDefinition<typeof parameters> {
-	return {
+export function createNoteTool(generation: number, emit: EmitMemberEvent) {
+	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "note",
 		label: "Note",
 		description: "写一条交接笔记给某个成员（下次派活前它会看到）。",
@@ -16,12 +16,12 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent): ToolD
 		async execute(_id, params) {
 			const requestId = nextRequestId("note");
 			if (!emit({ kind: "note", requestId, generation, target: params.target, text: params.text })) {
-				return { ...refused("前台没接住这条笔记（连接已断），等它回来再试。"), details: { ok: false } };
+				return refused("前台没接住这条笔记（连接已断），等它回来再试。");
 			}
 			return {
 				content: [{ type: "text" as const, text: `笔记请求已提交（请求 ${requestId}）。前台会把处理结果发回你的会话。` }],
-				details: { requestId, target: params.target },
+				details: { status: "submitted", requestId, target: params.target },
 			};
 		},
-	};
+	});
 }

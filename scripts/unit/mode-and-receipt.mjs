@@ -61,12 +61,15 @@ await check("M11：被拒的派活只回「已提交」，管理请求有编号"
 		const result = await tool.execute("call", inputs[tool.name]);
 		const event = requests.at(-1);
 		assert(event?.generation === 3 && event.requestId?.startsWith(`${tool.name}-`), `${tool.name} 应提交请求编号和成员代次`);
-		assert(result.details.requestId === event.requestId, `${tool.name} 的提交回执应返回同一请求编号`);
+		assert(result.details.status === "submitted" && result.details.requestId === event.requestId, `${tool.name} 应返回提交状态和同一请求编号`);
 		if (tool.name === "talk") {
 			const { text } = result.content[0];
 			assert(text.includes("已提交给前台") && !text.includes("已派给"), "talk 只能确认请求已提交");
 		}
 	}
+	const { createReportTool } = await load("tools/member/report.js");
+	const report = await createReportTool(3, "reviewer", () => false).execute("call", { text: "发现问题", to: "boss" });
+	assert(report.isError && report.details.status === "error", "连接断开时 report 应返回失败");
 });
 
 await check("M11：被拒的派活结论里不出现「已派给」", async () => {

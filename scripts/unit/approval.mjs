@@ -68,7 +68,7 @@ await check("审批：首批申请落盘，重启后仍然待处理", async () =
 		},
 	});
 	const asked = await first.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
-	assert(!asked.ok, `首批应当先立申请，实际：${asked.message}`);
+	assert(!asked.ok && asked.status === "pending" && asked.requestId === shownId, `首批应返回待审批状态和编号：${asked.message}`);
 	const pending = first.pendingApproval();
 	assert(pending && pending.first && pending.id === shownId, "Esc 应保留已打开的首批申请");
 	assert(pending.members.length === 1 && pending.members[0].name === "a1", "申请要带着完整名单");

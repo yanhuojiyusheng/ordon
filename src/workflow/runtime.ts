@@ -560,23 +560,25 @@ export class StewardRuntime {
 		try {
 			staged = withStateLock(this.paths, () => this.stageHire(inputs, applicant));
 		} catch (error) {
-			return { ok: false, message: (error as Error).message, members: [] };
+			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
 		if ("ok" in staged) return this.publishHireResult(staged);
 		this.options.onChange?.();
 		return (await this.reviewHireApproval(staged.id)) ?? {
 			ok: false,
+			status: "pending",
+			requestId: staged.id,
 			message: `雇佣申请已提交，等用户批准。申请保存在 ${this.paths.approval}，可用 /steward status 重新打开审批框。`,
 			members: [],
 		};
 	}
 
 	private stageHire(inputs: HireInput[], applicant?: HireApplicant): HireResult | HireRequest {
-		if (this.stopped) return { ok: false, message: "steward 已关闭", members: [] };
+		if (this.stopped) return { ok: false, status: "error", message: "steward 已关闭", members: [] };
 		this.reload();
-		if (inputs.length === 0) return { ok: false, message: "hire 需要至少一个人", members: [] };
+		if (inputs.length === 0) return { ok: false, status: "error", message: "hire 需要至少一个人", members: [] };
 		const existing = this.pendingHireBlock();
-		if (existing) return { ok: false, message: existing, members: [] };
+		if (existing) return { ok: false, status: "error", message: existing, members: [] };
 
 		const pending = inputs.map((input) => ({
 			...input,
@@ -586,19 +588,19 @@ export class StewardRuntime {
 		try {
 			validateHireMembers(this.team, this.paths, pending);
 		} catch (error) {
-			return { ok: false, message: (error as Error).message, members: [] };
+			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
 
 		const permission = applicant && this.managedHireBlock(applicant, pending);
-		if (permission) return { ok: false, message: permission, members: [] };
+		if (permission) return { ok: false, status: "error", message: permission, members: [] };
 
 		// 部门规则先查：新建部门必须同批带部长，且不许再用 general 这类兜底名。
 		// 放在审批之前 —— 不该为一批注定落不了盘的名单去打扰用户。
 		const guard = checkDepartments(this.team, pending);
-		if (!guard.ok) return { ok: false, message: guard.reason, members: [] };
+		if (!guard.ok) return { ok: false, status: "error", message: guard.reason, members: [] };
 
 		const verdict = evaluateHire(this.team, this.config, pending.length);
-		if (!verdict.allowed) return { ok: false, message: `hire refused: ${verdict.reason}`, members: [] };
+		if (!verdict.allowed) return { ok: false, status: "error", message: `hire refused: ${verdict.reason}`, members: [] };
 
 		// 免审的小额度：直接入册（没有任何要人等的东西）。
 		if (!verdict.needsApproval) {
@@ -620,7 +622,8 @@ export class StewardRuntime {
 			const decision = await prompt(request, dialog.signal);
 			if (decision === undefined || dialog.signal.aborted || this.closing) return undefined;
 			if (decision) return await this.approveHire(request.id);
-			return { ...this.rejectHire("用户拒绝", request.id), ok: false, members: [] };
+			const rejected = this.rejectHire("用户拒绝", request.id);
+			return { ...rejected, ok: false, status: rejected.ok ? "rejected" : "error", requestId: request.id, members: [] };
 		} finally {
 			this.approvalDialog = undefined;
 		}
@@ -683,7 +686,7 @@ export class StewardRuntime {
 				this.reload();
 				const request = this.pendingApproval();
 				if (!request || (requestId && request.id !== requestId)) {
-					return { ok: false, message: "这份雇佣申请已不再待批，请用 /steward status 查看最新状态。", members: [] };
+					return { ok: false, status: "error", message: "这份雇佣申请已不再待批，请用 /steward status 查看最新状态。", members: [] };
 				}
 				const permission = request.applicant && this.managedHireBlock(request.applicant, request.members);
 				if (permission) return this.rejectRequest(request, permission);
@@ -692,7 +695,7 @@ export class StewardRuntime {
 				return this.admit(request.members, recheck.reason, { ...request, reason: recheck.reason });
 			});
 		} catch (error) {
-			return { ok: false, message: (error as Error).message, members: [] };
+			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
 		return this.publishHireResult(result);
 	}
@@ -720,11 +723,11 @@ export class StewardRuntime {
 		request: HireRequest,
 		note: string,
 		decidedBy: "user" | "recheck" = "recheck",
-	): { ok: false; message: string; members: Member[] } {
+	): HireResult {
 		const rejected: HireRequest = { ...request, status: "rejected", decidedAt: Date.now(), decidedBy, note };
 		saveApproval(this.paths, rejected);
 		this.approval = rejected;
-		return { ok: false, message: `申请 ${request.id} 未通过：${note}`, members: [] };
+		return { ok: false, status: "rejected", requestId: request.id, message: `申请 ${request.id} 未通过：${note}`, members: [] };
 	}
 
 	/** 真正入册（免审与批准共用一条路）。 */
@@ -735,13 +738,13 @@ export class StewardRuntime {
 			added = applyHire(team, this.paths, pending, hireMembers);
 		} catch (error) {
 			const reason = (error as Error).message;
-			return request ? this.rejectRequest(request, reason) : { ok: false, message: reason, members: [] };
+			return request ? this.rejectRequest(request, reason) : { ok: false, status: "error", message: reason, members: [] };
 		}
 		if (request) for (const member of added) member.hireRequestId = request.id;
 		try {
 			saveTeam(this.paths, team, { requireCurrent: true });
 		} catch (error) {
-			return { ok: false, message: (error as Error).message, members: [] };
+			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
 		this.team = team;
 		const hired = added.map(({ name }) => team.members[name]!);
@@ -761,6 +764,8 @@ export class StewardRuntime {
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
 		return {
 			ok: true,
+			status: "admitted",
+			requestId: request?.id,
 			message: `hired ${hired.length}: ${who} → ${departmentLabel({ department: pending[0]?.department ?? "" })} (${detail})`,
 			members: hired,
 		};
@@ -2180,7 +2185,10 @@ export class StewardRuntime {
 
 export { rolePrompt, upOf } from "../prompts/roles.js";
 
-type HireResult = { ok: boolean; message: string; members: Member[] };
+type HireResult = { message: string; members: Member[]; requestId?: string } & (
+	| { ok: true; status: "admitted" }
+	| { ok: false; status: "pending" | "rejected" | "error" }
+);
 
 function makeTaskId(): string {
 	const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
