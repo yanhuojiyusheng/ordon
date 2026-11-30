@@ -44,7 +44,8 @@ export function createProposePlanTool(
 		description:
 			"交编制计划（成员、分步计划和验收）供用户确认。确认后才可改文件、hire 或 talk。花名册为空时，列出首批拟聘成员，确认后先走 hire 审批组队。已有团队可以复用，步骤可由 boss 亲自执行。",
 		parameters,
-		async execute(_id, params, _signal, _onUpdate, ctx) {
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			signal?.throwIfAborted();
 			const runtime = getRuntime(ctx);
 			// 先校验再暂存（报告 M4）：一份坏草案不该把 phase 卡在 drafting。
 			const staged = runtime.stageDraft(params);
@@ -60,7 +61,13 @@ export function createProposePlanTool(
 			const body = renderPlanConfirmation(draft);
 			const tooLong = planRowCount(body) > PLAN_OVERFLOW_ROWS;
 			if (tooLong) body.push("", LONG_PLAN_HINT);
-			const decision = await proposePlanDialog(ctx, "编制计划 · 待确认", body);
+			const decision = await proposePlanDialog(ctx, "编制计划 · 待确认", body, signal);
+			if (decision === "aborted" || signal?.aborted) {
+				return {
+					content: [{ type: "text", text: "计划确认已中止，草案已保留。仍需用户确认后才能执行。" }],
+					details: { ok: false, decision: "aborted", draft },
+				};
+			}
 			if (decision === "confirm") {
 				const applied = runtime.confirmDraft();
 				if (!applied.ok) {

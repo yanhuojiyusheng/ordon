@@ -1,4 +1,5 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 
@@ -43,6 +44,14 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					isError: true,
 				};
 			}
+		},
+		renderResult(result, { expanded }, theme, { outputPad }) {
+			const { details } = result;
+			if (!expanded && details?.status === "accepted") {
+				return new Text(`${theme.fg("success", "已派活")} · ${details.codename} · ${details.taskId}`, outputPad, 0);
+			}
+			const text = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
+			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
 		},
 	};
 }

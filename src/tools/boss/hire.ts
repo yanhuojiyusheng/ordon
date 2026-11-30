@@ -1,4 +1,5 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
@@ -30,6 +31,11 @@ type HireDetails = {
 	requestId?: string;
 	members: Array<{ name: string; codename: string }>;
 };
+
+const APPROVAL_SUMMARIES = {
+	pending: "待审批",
+	rejected: "未获批准",
+} as const;
 
 export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters, HireDetails> {
 	return {
@@ -64,6 +70,19 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				},
 				isError: result.status === "error",
 			};
+		},
+		renderResult(result, { expanded }, theme, { outputPad }) {
+			const { details } = result;
+			if (!expanded && details?.status === "admitted") {
+				const names = details.members.map(({ name, codename }) => codename || name).join("、");
+				return new Text(`${theme.fg("success", "已入册")} · ${names}`, outputPad, 0);
+			}
+			if (!expanded && (details?.status === "pending" || details?.status === "rejected")) {
+				const label = theme.fg("warning", APPROVAL_SUMMARIES[details.status]);
+				return new Text(details.requestId ? `${label} · ${details.requestId}` : label, outputPad, 0);
+			}
+			const text = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
+			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
 		},
 	};
 }

@@ -388,18 +388,33 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	assert((await toolCall(edit))?.block === true, "草案期 edit 应当被拦（file_path 也要认得）");
 	// 3. propose_plan 确认之后：write 不再被拦（自干是计划内的干法）。
 	ctx.hasUI = true;
-	// 只替身「用户点了确认」这一步；草案校验与落盘都走真代码。
-	ctx.ui.custom = async () => "confirm";
 	const propose = handlers.get("tool:propose_plan");
 	assert(propose, "扩展应当注册 propose_plan 工具");
+	const params = { members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", responsibility: "看仓库" }], steps: [{ title: "看仓库", owner: "w1" }], acceptance: "看完" };
+	const paths = stewardPaths(dir);
+	const abort = new AbortController();
+	ctx.ui.custom = (factory) => new Promise((resolve) => {
+		factory({}, {}, {}, resolve);
+		queueMicrotask(() => abort.abort());
+	});
+	let deadline;
+	const aborted = await Promise.race([
+		propose.execute("p-abort", params, abort.signal, undefined, ctx),
+		new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error("中止应关闭计划弹窗")), 500); }),
+	]).finally(() => clearTimeout(deadline));
+	assert(aborted.details.decision === "aborted", "应区分中止与用户选择继续聊");
+	assert(branch.at(-1)?.data.phase === "drafting" && existsSync(paths.planDraft) && !existsSync(paths.plan), "中止应保留草案，不能确认计划");
+	const lateAbort = new AbortController();
+	ctx.ui.custom = async () => {
+		lateAbort.abort();
+		return "confirm";
+	};
+	const late = await propose.execute("p-late", params, lateAbort.signal, undefined, ctx);
+	assert(late.details.decision === "aborted" && !existsSync(paths.plan), "中止以后抵达的确认不能落地");
+	// 只替身「用户点了确认」这一步；草案校验与落盘都走真代码。
+	ctx.ui.custom = async () => "confirm";
 	// 计划里列了首批拟聘成员：确认之后还没入册，门禁要继续拦着（不许先斩后奏）。
-	const planned = await propose.execute(
-		"p1",
-		{ members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", responsibility: "看仓库" }], steps: [{ title: "看仓库", owner: "w1" }], acceptance: "看完" },
-		undefined,
-		undefined,
-		ctx,
-	);
+	const planned = await propose.execute("p1", params, undefined, undefined, ctx);
 	assert(planned.details?.ok === true, `计划应被确认：${String(planned.content?.[0]?.text ?? "").slice(0, 120)}`);
 	const beforeHire = { type: "tool_call", toolName: "write", toolCallId: "c4", input: { path: "b.ts", content: "y" } };
 	const gated = await toolCall(beforeHire);
@@ -408,7 +423,6 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	// 4. 首批申请获批入册 → 放行（boss 可以亲自执行计划里的任何环节）。
 	const hireTool = handlers.get("tool:hire");
 	assert(hireTool, "扩展应当注册 hire 工具");
-	const paths = stewardPaths(dir);
 	let opened = 0;
 	ctx.ui.select = async (title, choices, options) => {
 		opened++;
@@ -425,7 +439,22 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 		undefined,
 		ctx,
 	);
-	assert(opened === 1 && hired.details?.ok === true, "hire 应自动弹窗并返回用户通过后的结果");
+	assert(opened === 1 && hired.details?.status === "admitted", "hire 应自动弹窗并返回用户通过后的结果");
+	const theme = { fg: (_color, text) => text };
+	const renderContext = { outputPad: 0 };
+	const summary = hireTool.renderResult(hired, { expanded: false }, theme, renderContext).render(80).join("\n");
+	assert(summary.includes("已入册") && summary.includes("阿岩"), `雇佣摘要应显示结果和成员：${summary}`);
+	const { createTalkTool } = await load("tools/boss/talk.js");
+	const talk = createTalkTool(() => ({
+		blockedByDraft: () => undefined,
+		codenameOf: () => "阿岩",
+		talk: async () => ({ taskId: "task-preview", target: "w1", reportPath: "reports/task-preview.md", reply: "" }),
+	}));
+	const dispatched = await talk.execute("t1", { target: "w1", text: "看仓库" });
+	const collapsed = talk.renderResult(dispatched, { expanded: false }, theme, renderContext).render(80).join("\n");
+	const expanded = talk.renderResult(dispatched, { expanded: true }, theme, renderContext).render(80).join("\n");
+	assert(collapsed.includes("阿岩 · task-preview") && !collapsed.includes("reports/"), "派活摘要应保留员工和任务编号");
+	assert(expanded.includes("reports/task-preview.md"), "展开派活结果后应显示报告路径");
 	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "批准与入册一起对外可见");
 	const confirmedBranch = [...branch];
 	const after = { type: "tool_call", toolName: "write", toolCallId: "c5", input: { path: "b.ts", content: "y" } };

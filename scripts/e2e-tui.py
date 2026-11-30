@@ -33,9 +33,11 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from pathlib import Path
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TASK = "修复 README 里的错字"
+SWITCH_TASK = "用一大段连续的话说明你刚才对 README 做了什么，至少 200 字，中间不要用句号问号感叹号，也不要换行，一口气说完。"
 
 
 def strip_ansi(raw: str) -> str:
@@ -347,19 +349,19 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
         "send-keys",
         "-t",
         TMUX_SESSION,
-        "用一大段连续的话说明你刚才对 README 做了什么，至少 200 字，中间不要用句号问号感叹号，也不要换行，一口气说完。",
+        SWITCH_TASK,
         "C-m",
     )
-    # 两件事分开抓，不能共用一个快照：
-    #  · 回执（`已派给 …`）是立刻出现的，只等很短；
-    #  · 窗口内容要等成员开始吐字，可能要几秒。
-    # 上一版共用一份快照，于是「回执」那条拿的是更早的画面，假失败。
+    # 聚焦后的输入由通知确认；之前 boss 的派活结果不能当作这条输入的回执。
+    notice = f"已送给 {member.get('codename')}（taskId="
+    snapshots["switch_notice"] = notice
+    snapshots["switch_member"] = name
     receipt = ""
-    deadline = time.time() + 20
+    deadline = time.time() + 4
     while time.time() < deadline:
         capture(screen)
         text = open(screen, encoding="utf-8").read()
-        if "已派给" in text or "[reply from" in text:
+        if notice in text:
             receipt = text
             break
         time.sleep(0.4)
@@ -694,11 +696,20 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         f"状态条里出现 对话对象 {who}" if titled else f"没看到 `对话对象 {who}`",
     )
     said = snapshots.get("switch_said", "")
-    routed = bool(who) and ("已派给" in said or "[reply from" in said)
+    notice = snapshots.get("switch_notice", "")
+    member = snapshots.get("switch_member", "")
+    routed = bool(notice and notice in said)
+    if not routed and member:
+        # 通知可能在两次抓屏之间消失，按派活原文和报告所属成员对账。
+        for report in (Path(cwd) / ".pi/steward/reports").glob("*.md"):
+            body, _, _ = report.read_text(encoding="utf-8").partition("\n## Result\n")
+            if f"\n- member: {member}\n" in body and f"\n## Task\n\n{SWITCH_TASK}\n" in body:
+                routed = True
+                break
     add(
         "switch 后的话真的派给了那个成员",
         routed,
-        "看到 `已派给 …` 或成员回执" if routed else "没看到派活回执",
+        "匹配到该成员的派活通知或对应报告" if routed else "未找到对应的派活通知和报告",
     )
 
     # 聚焦视图：头部换成这个成员 + 下面是他的 **滚动窗口**。

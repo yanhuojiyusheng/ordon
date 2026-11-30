@@ -38,6 +38,7 @@ export async function hireApprovalDialog(
 
 /** 用户对提案的决定。 */
 export type PlanDecision = "confirm" | "refine" | "cancel";
+type PlanDialogResult = PlanDecision | "aborted";
 
 interface ThemeLike {
 	fg(color: string, text: string): string;
@@ -84,14 +85,20 @@ export async function proposePlanDialog(
 	ctx: ExtensionContext,
 	title: string,
 	body: string[],
-): Promise<PlanDecision> {
+	signal?: AbortSignal,
+): Promise<PlanDialogResult> {
+	if (signal?.aborted) return "aborted";
 	if (typeof ctx.ui.custom !== "function" || !ctx.hasUI) return "refine";
 
 	const items: SelectItem[] = CHOICES.map((c) => ({ value: c.value, label: c.label, description: c.description }));
-	const result = await ctx.ui.custom<PlanDecision>((tui, theme, _kb, done) => {
+	let onAbort: (() => void) | undefined;
+	const result = await ctx.ui.custom<PlanDialogResult>((tui, theme, _kb, done) => {
 		let list: SelectList | undefined;
 		let lines: string[] = [];
-		const finish = (decision: PlanDecision) => done(decision);
+		const finish = (decision: PlanDecision) => done(signal?.aborted ? "aborted" : decision);
+		onAbort = () => done("aborted");
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
 
 		const panel: Component & { handleInput?: (data: string) => void } = {
 			invalidate() {
@@ -125,8 +132,10 @@ export async function proposePlanDialog(
 			},
 		};
 		return panel;
+	}).finally(() => {
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
 	});
 
 	// 宿主没实现（或 rpc 里 custom 返回 undefined）：退化成「继续聊」，让人在对话里说。
-	return result ?? "refine";
+	return signal?.aborted ? "aborted" : (result ?? "refine");
 }
