@@ -10,13 +10,14 @@
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具 | 调研、组建团队、亲自执行或分工派活，验收并交付 |
-| manager（部长） | read/grep/find/ls/bash + talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收 boss 的活、拆给本部门成员、向上汇报 |
-| worker | read/write/edit/grep/find/bash/ls + report/wait | 干活 |
-| reviewer | read/grep/find/ls/bash + report/wait | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由 |
-| planner | read/grep/find/ls + report/wait | 只读出计划；**可越级上报**给 boss（绕过 manager） |
+| boss | 前台会话，全套工具（含 `codemode`） | 调研、组建团队、亲自执行或分工派活，验收并交付 |
+| manager（部长） | read/grep/find/ls/bash/codemode + talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收 boss 的活、拆给本部门成员、向上汇报 |
+| worker | read/write/edit/grep/find/bash/ls/codemode + report/wait | 干活 |
+| reviewer | read/grep/find/ls/bash/codemode + report/wait | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由 |
+| planner | read/grep/find/ls/codemode + report/wait | 只读出计划；**可越级上报**给 boss（绕过 manager） |
 
 规则：
+- **全员 `codemode`**：默认通过 `config.codemode = true` 为前台 boss（模式内自动激活、退出恢复）及 rack 内全部员工会话注册 `createCodemodeExtension({ models: false })` 并开放 `codemode` 工具，让调研、多文件读取与批量派活可在单轮 QuickJS 沙箱脚本内完成而不把中间大输出塞进模型历史；控制流/弹窗工具（`wait`、`propose_plan`、`hire`、`finish`）标为 `exposure: "model-only"` 避免脚本嵌套破坏回合语义。可在全局或项目 `config.json` 设 `"codemode": false` 关闭。
 - **回执逐级回**：谁派的活，回执先回给谁（`replyRoute()` 按 `PendingTask.assigner` 算）——
   boss 派的回到 `[reply from X]` 对话；manager 派的回到该主管会话（`pool.insert`，followUp：主管空闲时当场醒来汇总），由它汇总后上报。
   主管离任后，原主管派出的任务回执归原部门交接。没有部门可交接时，回执回到 boss。

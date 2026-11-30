@@ -163,12 +163,13 @@ worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff �
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具 | 调研、出编制计划、组建团队、亲自执行或派活、验收交付 |
-| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可联系其他部长；用 `report` 与 boss 沟通 |
-| worker | read/write/edit/grep/find/bash/ls/report/wait | 干活 |
-| reviewer | read/grep/find/ls/bash/report/wait | 只读 + 跑测试，**没有写权限** |
-| planner | read/grep/find/ls/report/wait | 只读出计划 |
+| boss | 前台会话，全套工具（含 `codemode`） | 调研、出编制计划、组建团队、亲自执行或派活、验收交付 |
+| manager（部长） | read/grep/find/ls/bash/codemode + hire/fire/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可联系其他部长；用 `report` 与 boss 沟通 |
+| worker | read/write/edit/grep/find/bash/ls/codemode/report/wait | 干活 |
+| reviewer | read/grep/find/ls/bash/codemode/report/wait | 只读 + 跑测试，**没有写权限** |
+| planner | read/grep/find/ls/codemode/report/wait | 只读出计划 |
 
+- **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `propose_plan` / `hire` / `finish` 标为 `model-only` 禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
 - manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker。
 
 ### 只读是约定，不是沙箱（已接受的风险）

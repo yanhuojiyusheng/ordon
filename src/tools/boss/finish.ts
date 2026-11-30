@@ -10,6 +10,7 @@ export function createFinishTool(getRuntime: (ctx: ExtensionContext) => StewardR
 	return {
 		name: "finish",
 		label: "Finish",
+		exposure: "model-only",
 		description: "收尾：这件事做完了就调它。之后不再催你派活，也不再往上下文里注入团队状态（只留一句「已收尾」）。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {

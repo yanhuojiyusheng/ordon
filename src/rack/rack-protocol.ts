@@ -23,6 +23,7 @@ export type RackCommand =
 			generation?: number;
 			model?: string;
 			thinkingLevel?: ThinkingLevel;
+			codemode?: boolean;
 	  }
 	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
 	/** 交接消息写入成员会话后才回复。 */
@@ -127,10 +128,10 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "report", "wait"],
-	planner: ["read", "grep", "find", "ls", "report", "wait"],
+	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "talk", "note", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "report", "wait"],
+	planner: ["read", "grep", "find", "ls", "codemode", "report", "wait"],
 };
 
 /** 兼容旧名字：worker 的工具集就是默认工具集。 */

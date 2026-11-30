@@ -19,7 +19,14 @@
  *   { type: "fatal", error }
  */
 
-import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+	createAgentSession,
+	createCodemodeExtension,
+	DefaultResourceLoader,
+	getAgentDir,
+	ModelRuntime,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -32,10 +39,16 @@ const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
 ];
 
-/** 显式工具集优先；其余会话在加载 Bili 后才开放压缩工具。 */
-function toolsForRole(role: string | undefined, explicit: unknown, loader: DefaultResourceLoader): string[] {
+/** 显式工具集优先；其余会话按 codemode 开关与 Bili 扩展放行工具。 */
+function toolsForRole(
+	role: string | undefined,
+	explicit: unknown,
+	loader: DefaultResourceLoader,
+	enableCodemode: boolean,
+): string[] {
 	if (Array.isArray(explicit)) return explicit.map(String);
-	const tools = defaultToolsForRole(role);
+	const base = defaultToolsForRole(role);
+	const tools = enableCodemode ? base : base.filter((tool) => tool !== "codemode");
 	const hasBili = loader.getExtensions().extensions.some(({ resolvedPath }) =>
 		/(?:^|[\\/])billion-context(?:[\\/]|\.[cm]?[jt]s$|$)/i.test(resolvedPath),
 	);
@@ -377,10 +390,13 @@ async function openMemberSession(
 		? previousSession.sessionManager
 		: sessionFile ? SessionManager.open(sessionFile, sessionDir, cwd) : SessionManager.inMemory(cwd);
 
+	const enableCodemode = cmd.codemode !== false;
 	const agentDir = getAgentDir();
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
+		// 员工侧开启 codemode 时关闭 models API（防止绕过角色模型分层并节省工具描述 token）。
+		...(enableCodemode ? { extensionFactories: [createCodemodeExtension({ models: false })] } : {}),
 		// 角色的规矩走 append system prompt（不是覆盖）：宿主那套工具说明书还留着，
 		// 我们的角色约束追加在后面。
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt
@@ -388,7 +404,7 @@ async function openMemberSession(
 			: {}),
 	});
 	await loader.reload();
-	const tools = toolsForRole(role, cmd.tools, loader);
+	const tools = toolsForRole(role, cmd.tools, loader, enableCodemode);
 
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const explicitThinking = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;

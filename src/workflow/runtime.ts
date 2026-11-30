@@ -247,7 +247,12 @@ export class StewardRuntime {
 		this.teamStatKey = fileStatKey(this.paths.team);
 		this.approval = reconcileApproval(this.paths);
 		this.approvalStatKey = fileStatKey(this.paths.approval);
-		this.pool = new RackPool({ cwd: options.cwd, rackSize: this.config.rackSize, sessionsDir: this.paths.sessions });
+		this.pool = new RackPool({
+			cwd: options.cwd,
+			rackSize: this.config.rackSize,
+			sessionsDir: this.paths.sessions,
+			codemode: this.config.codemode,
+		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
 		this.tracker = new StatusTracker(

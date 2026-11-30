@@ -98,6 +98,28 @@ await check("角色工具集：reviewer 没有写权限，planner 纯只读", ()
 	assert(toolsForRole("unknown-role").join() === ROLE_TOOLS.worker.join(), "未知角色按 worker");
 });
 
+await check("codemode：全角色含 codemode、控制流工具标 model-only、配置支持开关且面板能摘要代码首行", async () => {
+	const { load, statusModule } = await import("./lib/context.mjs");
+	const { pickConfig } = await load("project/config.js");
+	const { createWaitTool } = await load("tools/wait.js");
+	const { createProposePlanTool } = await load("tools/boss/propose-plan.js");
+	const { createHireTool } = await load("tools/boss/hire.js");
+	const { createFinishTool } = await load("tools/boss/finish.js");
+	for (const role of ["manager", "worker", "reviewer", "planner"]) {
+		assert(toolsForRole(role).includes("codemode"), `${role} 默认工具表应包含 codemode`);
+	}
+	assert(createWaitTool("boss", () => {}).exposure === "model-only", "wait 应标为 model-only");
+	assert(createProposePlanTool(() => {}, () => {}).exposure === "model-only", "propose_plan 应标为 model-only");
+	assert(createHireTool(() => {}).exposure === "model-only", "hire 应标为 model-only");
+	assert(createFinishTool(() => {}).exposure === "model-only", "finish 应标为 model-only");
+	assert(pickConfig({}, "config.json").codemode === true, "默认应启用 codemode");
+	assert(pickConfig({ codemode: false }, "config.json").codemode === false, "config 应支持关闭 codemode");
+	const preview = statusModule.describeTool("codemode", {
+		code: "// @options: {\"timeout_ms\": 5000}\n\nconst out = await tools.ls({});\nreturn out;",
+	});
+	assert(preview === "codemode const out = await tools.ls({});", `面板应提取首行有效 JS：${preview}`);
+});
+
 // ---- 黑板 ----
 await check("黑板：ensureDirs 建出空的 board.md，写入可读回", () => {
 	const { paths } = freshProject("board");

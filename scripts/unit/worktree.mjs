@@ -1163,3 +1163,89 @@ await check("派活预警：并行写任务声明重叠文件或父子目录时�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("codemode：真 rack 默认全角色激活 codemode 且可运行脚本并守住只读边界，codemode=false 可关闭", async () => {
+	const { dir } = freshProject("rack-codemode");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	writeFileSync(join(dir, "hello.txt"), "hi\n", "utf8");
+	const toolResults = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		const last = body.messages.at(-1);
+		const text = typeof last?.content === "string"
+			? last.content
+			: (last?.content ?? []).map((part) => part.text ?? "").join("\n");
+		let delta;
+		let finishReason = "stop";
+		if (last?.role === "user" && text.includes("run-codemode")) {
+			delta = {
+				tool_calls: [{
+					index: 0,
+					id: "cm-1",
+					type: "function",
+					function: {
+						name: "codemode",
+						arguments: JSON.stringify({
+							code: 'const files = await tools.ls({}); return JSON.stringify({ hasHello: files.includes("hello.txt"), hasWrite: "write" in tools, hasWait: "wait" in tools });',
+						}),
+					},
+				}],
+			};
+			finishReason = "tool_calls";
+		} else {
+			toolResults.push(text);
+			delta = { content: `DONE:${text}` };
+		}
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "cm-probe", object: "chat.completion.chunk", model: "cm-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, finishReason) + "data: [DONE]\n\n");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const poolOn = new hostModule.RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "s-on"), codemode: true });
+	const poolOff = new hostModule.RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "s-off"), codemode: false });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [{ id: "cm-probe" }],
+				},
+			},
+		}));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "cm-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+
+		// 1. 默认开启：planner 拿到 codemode，脚本可调用 tools.ls，但拿不到 write 也拿不到 model-only 的 wait。
+		poolOn.bindRole("p1", "planner");
+		const rackOn = await poolOn.ensureMember("p1");
+		const statusOn = await rackOn.send({ type: "status", name: "p1" }, 15_000);
+		assert(statusOn.tools?.includes("codemode"), `planner 应激活 codemode：${JSON.stringify(statusOn.tools)}`);
+		assert(!statusOn.tools?.includes("write") && !statusOn.tools?.includes("bash"), `planner 仍保持纯只读：${JSON.stringify(statusOn.tools)}`);
+		const outcome = await poolOn.runTask("p1", "run-codemode", 30_000);
+		assert(outcome.status === "done", `codemode 脚本任务应完成：${JSON.stringify(outcome)}`);
+		const joined = toolResults.join("\n");
+		assert(joined.includes('"hasHello":true'), `脚本应通过 tools.ls 看到 hello.txt：${joined}`);
+		assert(joined.includes('"hasWrite":false'), `planner 的 codemode 不得暴露 write：${joined}`);
+		assert(joined.includes('"hasWait":false'), `model-only 的 wait 不得暴露给 codemode 脚本：${joined}`);
+
+		// 2. codemode: false 关闭：worker 不注册也不激活 codemode。
+		poolOff.bindRole("w1", "worker");
+		const rackOff = await poolOff.ensureMember("w1");
+		const statusOff = await rackOff.send({ type: "status", name: "w1" }, 15_000);
+		assert(!statusOff.tools?.includes("codemode"), `codemode=false 时不应激活 codemode：${JSON.stringify(statusOff.tools)}`);
+	} finally {
+		await poolOn.shutdownAndWait();
+		await poolOff.shutdownAndWait();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

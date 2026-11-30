@@ -52,6 +52,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 	return {
 		name: "hire",
 		label: "Hire",
+		exposure: "model-only",
 		description: "批量招募团队成员。首批必须审批，已有团队扩至少于 10 人时直接入册，达到 10 人后按阈值审批；超过硬上限会被拒绝。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {

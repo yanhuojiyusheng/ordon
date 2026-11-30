@@ -66,10 +66,10 @@ try {
 	await send({ type: "hello" });
 
 	for (const [role, expected, forbidden] of [
-		["reviewer", ["read", "grep", "find", "ls", "bash", "report", "wait"], ["write", "edit", "hire", "fire", "talk"]],
-		["planner", ["read", "grep", "find", "ls", "report", "wait"], ["write", "edit", "bash", "hire", "talk"]],
-		["manager", ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report", "wait"], ["write", "edit"]],
-		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "report", "wait"], ["hire", "fire", "talk"]],
+		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "report", "wait"], ["write", "edit", "hire", "fire", "talk"]],
+		["planner", ["read", "grep", "find", "ls", "codemode", "report", "wait"], ["write", "edit", "bash", "hire", "talk"]],
+		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "talk", "note", "report", "wait"], ["write", "edit"]],
+		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "report", "wait"], ["hire", "fire", "talk"]],
 	]) {
 		const name = `probe-${role}`;
 		await send({ type: "spawn", name, cwd: workdir, role, codename: "探针", up: "boss" });

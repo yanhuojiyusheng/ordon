@@ -221,6 +221,8 @@ export interface StewardConfig {
 	roleModels?: Partial<Record<MemberRole, string>>;
 	/** 按角色配置的默认思考强度（如 `{ worker: "low", planner: "high" }`）。 */
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel>>;
+	/** 是否为 boss 与全体成员启用 Pi 的 codemode 批量脚本工具（默认 true，设为 false 可关闭）。 */
+	codemode: boolean;
 }
 
 /** 回执投递方式。 */
@@ -235,4 +237,5 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	taskTimeoutMs: 15 * 60_000,
 	maxTaskDurationMs: 0,
 	bossDelivery: "auto",
+	codemode: true,
 };

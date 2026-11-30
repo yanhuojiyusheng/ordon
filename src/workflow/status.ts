@@ -55,6 +55,17 @@ export function describeTool(tool: string, args: unknown): string {
 		case "ls":
 			detail = pick("path");
 			break;
+		case "codemode": {
+			const code = pick("code");
+			if (code) {
+				const firstLine = code
+					.split(/\r?\n/)
+					.map((line) => line.trim())
+					.find((line) => line && !line.startsWith("// @options:"));
+				detail = firstLine ?? code;
+			}
+			break;
+		}
 		default:
 			detail = pick("task", "text", "name", "prompt");
 	}

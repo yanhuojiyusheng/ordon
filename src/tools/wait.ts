@@ -33,6 +33,7 @@ export function createWaitTool(
 	return {
 		name: "wait",
 		label: "Wait",
+		exposure: "model-only",
 		description: role === "boss"
 			? "单独调用。立即结束本轮，收到新消息或到达等待时限时继续。并行派出多条任务时建议传 mode=\"all\"（可附 tasks），等全部完工后合并回执唤醒，失败或阻塞仍会立刻唤醒。退出 Pi 会取消等待。"
 			: "单独调用。结束本轮并保留当前任务，收到新消息或到期时继续。主管并行派活后可传 mode=\"all\"（可附 tasks）汇聚常规回执，失败或阻塞仍立刻唤醒。退出 Pi 会取消等待。",

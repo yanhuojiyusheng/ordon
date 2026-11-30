@@ -129,6 +129,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 			raw.bossDelivery === "queue" || raw.bossDelivery === "steer" || raw.bossDelivery === "auto"
 				? raw.bossDelivery
 				: base.bossDelivery,
+		codemode: typeof raw.codemode === "boolean" ? raw.codemode : base.codemode,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 	};

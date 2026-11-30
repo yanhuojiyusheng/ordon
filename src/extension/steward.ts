@@ -347,15 +347,40 @@ export default function (pi: ExtensionAPI) {
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
 	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
+	let activatedBossCodemode = false;
 
 	const cancelBossWait = (): void => {
 		clearTimeout(bossWait?.timer);
 		bossWait = undefined;
 	};
 
+	/** 进入 steward 模式且配置允许时为前台 boss 激活 codemode；退出或关闭时恢复原激活集合。 */
+	const syncBossCodemode = (wantActive: boolean): void => {
+		try {
+			const active = pi.getActiveTools?.();
+			if (!Array.isArray(active)) return;
+			if (wantActive) {
+				const all = pi.getAllTools?.();
+				const registered = Array.isArray(all) && all.some((tool) => tool.name === "codemode");
+				if (registered && !active.includes("codemode")) {
+					pi.setActiveTools?.([...active, "codemode"]);
+					activatedBossCodemode = true;
+				}
+			} else if (activatedBossCodemode) {
+				activatedBossCodemode = false;
+				if (active.includes("codemode")) {
+					pi.setActiveTools?.(active.filter((name) => name !== "codemode"));
+				}
+			}
+		} catch {
+			// 测试桩可能未完整实现 getAllTools/setActiveTools。
+		}
+	};
+
 	/** 停掉当前会话的等待并恢复界面。rack 退出由调用方收尾。 */
 	const detachRuntime = (): StewardRuntime | undefined => {
 		cancelBossWait();
+		syncBossCodemode(false);
 		const previous = runtime;
 		ui?.exit();
 		runtime = undefined;
@@ -551,7 +576,9 @@ export default function (pi: ExtensionAPI) {
 	// 进入 steward 模式后，把 boss 硬规则与人设追加到系统提示里；退出即消失（每次 run 重新拼）。
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
-		if (!ui?.inMode) return;
+		const activeInMode = Boolean(ui?.inMode);
+		syncBossCodemode(activeInMode && runtime?.config.codemode !== false);
+		if (!activeInMode) return;
 		const paths = stewardPaths(ctx.cwd);
 		const extra = buildBossPrompt(paths);
 		return {

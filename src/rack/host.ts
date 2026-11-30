@@ -46,6 +46,8 @@ export interface HostOptions {
 	/** 每个 rack 进程托管多少个成员。 */
 	rackSize: number;
 	sessionsDir: string;
+	/** 是否为成员会话注册并激活 codemode 工具（默认 true）。 */
+	codemode?: boolean;
 }
 
 interface Pending {
@@ -165,6 +167,7 @@ export class RackProcess {
 	constructor(
 		name: string,
 		private readonly cwd: string,
+		private readonly codemode = true,
 	) {
 		this.name = name;
 	}
@@ -335,6 +338,7 @@ export class RackProcess {
 			up: this.ups.get(name) ?? "boss",
 			department: this.departments.get(name) ?? "",
 			generation: this.generations.get(name) ?? 1,
+			codemode: this.codemode,
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 		};
@@ -811,7 +815,7 @@ export class RackPool implements Host {
 			}
 		}
 		const name = `rack-${++this.seq}`;
-		const rack = new RackProcess(name, this.options.cwd);
+		const rack = new RackProcess(name, this.options.cwd, this.options.codemode ?? true);
 		rack.onEvent((session, event) => {
 			if (event.kind === "settled") {
 				this.releasePrompt(event.id, event.text, event.error);
