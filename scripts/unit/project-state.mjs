@@ -51,7 +51,7 @@ await check("回执用 codename 而不是内部 name", async () => {
 
 // ---- 插入模式：不排队 ----
 await check("插入模式：成员忙时新活插进当前回合，而不是排队等", async () => {
-	const { dir, paths } = freshProject("insert");
+	const { dir } = freshProject("insert");
 	const { saveTeam } = await import(pathToFileURL(join(buildDir, "team/team.js")).href);
 	const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
 	// 直接铺一份已经有成员的 team.json，绕开 hire。
@@ -65,7 +65,6 @@ await check("插入模式：成员忙时新活插进当前回合，而不是排�
 		},
 	});
 
-	const sent = [];
 	const runtime = new StewardRuntime({
 		cwd: dir,
 		confirm: async () => true,

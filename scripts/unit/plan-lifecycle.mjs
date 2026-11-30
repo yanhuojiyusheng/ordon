@@ -124,7 +124,7 @@ await check("M10：超长计划能被完整读出（审批框装不下时有 /st
 });
 
 await check("L2：旧配置里的 approvalTimeoutMs 仍能读，且不再出现在当前配置结构里", async () => {
-	const { dir, paths } = freshProject("config-legacy");
+	const { paths } = freshProject("config-legacy");
 	mkdirSync(paths.root, { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({ approvalTimeoutMs: 1000, rackSize: 2 }), "utf8");
 	assert(loadConfig(paths).rackSize === 2, "旧配置里的有效字段仍要读出来");
@@ -141,11 +141,10 @@ await check("M9：当前分支没草案时，/steward plan 只读展示已确认
 	await runStewardCommand("plan", { runtime, ctx: { ui: { notify: (text) => { shown = text; } } } });
 	assert(shown.includes("把 README 的安装段补上"), `应打印落盘的已确认计划：${shown}`);
 	assert(runtime.draftPhase === "idle" && runtime.currentDraft === undefined, "只读展示不能把阶段改成 confirmed");
-	let blocked = "";
 	await runStewardCommand("hire", {
 		runtime,
-		ctx: { ui: { notify: (text) => { blocked = text; } } },
-	}, "w1 --role worker");
+		ctx: { ui: { notify: () => {} } },
+	});
 	assert(runtime.draftPhase === "idle", "看历史计划不等于重新确认计划");
 	runtime.stop();
 });

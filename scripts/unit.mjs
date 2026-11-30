@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,7 +20,13 @@ const skipBuild = process.argv.includes("--skip-build");
 // 两个人（或 CI 上两个 job）同时跑就会互相删对方的产物，报出莫名其妙的
 // "Cannot find module"，看起来像代码坏了。
 // --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
+const ownBuildDir = !process.env.STEWARD_UNIT_BUILD && !skipBuild;
 const buildDir = process.env.STEWARD_UNIT_BUILD ?? (skipBuild ? join(tmpdir(), "steward-unit") : mkdtempSync(join(tmpdir(), "steward-unit-")));
+if (ownBuildDir) {
+	process.once("exit", () => {
+		rmSync(buildDir, { recursive: true, force: true });
+	});
+}
 
 if (!skipBuild) {
 	execFileSync(

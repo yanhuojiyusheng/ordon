@@ -5,13 +5,20 @@
 			"preset": "none",
 			"correctness": {
 				"noConstAssign": "error",
-				"noUnreachable": "error"
+				"noUnreachable": "error",
+				"noUnusedImports": "error",
+				"noUnusedVariables": "error",
+				"noUnusedFunctionParameters": "error"
+			},
+			"style": {
+				"useConst": "error"
 			},
 			"suspicious": {
 				"noDebugger": "error",
 				"noDuplicateCase": "error",
 				"noDuplicateObjectKeys": "error",
-				"noDuplicateParameters": "error"
+				"noDuplicateParameters": "error",
+				"noExplicitAny": "error"
 			}
 		}
 	}

@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,7 +27,6 @@ for (const dir of ["rules", "personas"]) {
 
 const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
 const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-const { StewardRuntime } = await import(pathToFileURL(join(buildDir, "workflow/runtime.js")).href);
 
 const workdir = mkdtempSync(join(tmpdir(), "steward-terminal-probe-"));
 const paths = stewardPaths(workdir);

@@ -192,7 +192,6 @@ await check("交接：部长离任后，发给它部门的回执与汇报先落�
 	assert(items[0].kind === "receipt" && items[0].taskId === "t-1", "落盘内容应带 kind 与 taskId");
 	assert(toBoss.some((t) => /交接/.test(t)), "boss 那边要收到「先存着」的说明，不能无声无息");
 	// 成员主动汇报也一样。
-	runtime.pool.eventHandlers.forEach?.((fn) => {});
 	runtime.pool.onMemberEvent(() => {});
 	assert(handoverModule.backlog(paths).some((b) => b.department === "docs" && b.count === 1), "积压统计应看到 1 条");
 	runtime.stop();
@@ -298,4 +297,3 @@ await check("交接：部长离任后成员汇报进交接档，不是掉进空�
 });
 
 // ---- 暂离与召回：解雇 = 暂离，30 分钟窗口，整部门解散 ----
-const suspendModule = await load("workflow/suspend.js");
