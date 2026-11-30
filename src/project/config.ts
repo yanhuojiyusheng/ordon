@@ -69,6 +69,12 @@ export function mergeRawConfigs(
 		}
 		merged[key] = combined;
 	}
+	if (isRecord(globalRaw.view) || isRecord(projectRaw.view)) {
+		merged.view = {
+			...(isRecord(globalRaw.view) ? globalRaw.view : {}),
+			...(isRecord(projectRaw.view) ? projectRaw.view : {}),
+		};
+	}
 	return merged;
 }
 
@@ -114,8 +120,18 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		return Object.keys(out).length > 0 ? out : undefined;
 	};
 
+	const pickView = (): StewardConfig["view"] => {
+		const rawView = isRecord(raw.view) ? raw.view : undefined;
+		if (!rawView) return base.view ? { ...base.view } : undefined;
+		const out: NonNullable<StewardConfig["view"]> = { ...(base.view ?? {}) };
+		if (rawView.motion === "on" || rawView.motion === "off") out.motion = rawView.motion;
+		if (typeof rawView.ascii === "boolean") out.ascii = rawView.ascii;
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
 	const roleModels = pickRoleModels();
 	const roleThinking = pickRoleThinking();
+	const view = pickView();
 
 	return {
 		rackSize: pickNumber("rackSize", 1, true),
@@ -132,6 +148,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		codemode: typeof raw.codemode === "boolean" ? raw.codemode : base.codemode,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
+		...(view ? { view } : {}),
 	};
 }
 

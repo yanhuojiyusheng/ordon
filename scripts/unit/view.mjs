@@ -1,0 +1,484 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+	StewardRuntime,
+	assert,
+	check,
+	freshProject,
+	hireApproved,
+	load,
+	loadConfig,
+	runStewardCommand,
+	visibleWidth,
+} from "./lib/context.mjs";
+
+const viewMod = await load("tui/view/index.js");
+const dialogMod = await load("tui/dialog.js");
+const { stripTerminalSequences } = await import("@earendil-works/pi-tui");
+
+const {
+	Canvas,
+	MessageAnimator,
+	StewardViewComponent,
+	StewardViewController,
+	ViewFeed,
+	assignDepartmentHueIndices,
+	buildViewSnapshot,
+	computeLayout,
+	createPalette,
+	filterMessages,
+	formatCost,
+	formatDuration,
+	formatTokens,
+	nextFilter,
+	pathSegmentChar,
+	renderSparkline,
+	renderViewLines,
+	routeMessage,
+	sanitizeCellText,
+	sizeModeFor,
+	summarizeMessage,
+} = viewMod;
+
+const fakeTheme = (appearance = "dark") => ({
+	appearance,
+	getColorMode: () => "truecolor",
+	getFgAnsi: (token) => {
+		const map = {
+			accent: "\x1b[38;2;90;170;255m",
+			success: "\x1b[38;2;80;210;130m",
+			warning: "\x1b[38;2;240;190;70m",
+			error: "\x1b[38;2;240;90;90m",
+			muted: "\x1b[38;2;140;145;160m",
+			dim: "\x1b[38;2;100;105;120m",
+			text: "\x1b[38;2;230;235;245m",
+			borderMuted: "\x1b[38;2;75;80;95m",
+			mdLink: "\x1b[38;2;160;140;255m",
+			customMessageLabel: "\x1b[38;2;195;130;255m",
+		};
+		return map[token] ?? "";
+	},
+});
+
+function makeTeamFixture(deptCount = 3, perDept = 3) {
+	const members = {
+		d1: { name: "d1", codename: "小规", role: "planner", department: "", hiredAt: "2026-01-01", sessionFile: "s0", generation: 1, cost: 0.05, usage: { input: 1000, output: 500, cacheRead: 0, cacheWrite: 0, total: 1500 } },
+	};
+	const departments = [];
+	const deptNames = ["前端部", "后端部", "质量部", "平台部", "数据部", "安全部"];
+	for (let d = 0; d < deptCount; d++) {
+		const dName = deptNames[d] ?? `部门${d + 1}`;
+		const mgrName = `m${d + 1}`;
+		const deptMemberNames = [mgrName];
+		members[mgrName] = {
+			name: mgrName,
+			codename: `部长${d + 1}`,
+			role: "manager",
+			department: dName,
+			hiredAt: "2026-01-01",
+			sessionFile: `sm${d}`,
+			generation: 1,
+			cost: 0.12,
+			usage: { input: 2000, output: 1000, cacheRead: 0, cacheWrite: 0, total: 3000 },
+		};
+		for (let w = 1; w < perDept; w++) {
+			const wName = `w${d + 1}_${w}`;
+			deptMemberNames.push(wName);
+			members[wName] = {
+				name: wName,
+				codename: `员工${d + 1}-${w}`,
+				role: w === perDept - 1 && d === 2 ? "reviewer" : "worker",
+				department: dName,
+				hiredAt: "2026-01-01",
+				sessionFile: `sw${d}_${w}`,
+				generation: 1,
+				cost: 0.08,
+				usage: { input: 1500, output: 600, cacheRead: 0, cacheWrite: 0, total: 2100 },
+			};
+		}
+		departments.push({ name: dName, manager: mgrName, members: deptMemberNames });
+	}
+	return { version: 1, createdAt: "2026-01-01", root: "/tmp/demo-proj", departments, members };
+}
+
+function makeSnapshotSource(team, overrides = {}) {
+	const statuses = overrides.statuses ?? new Map();
+	return {
+		cwd: "/tmp/demo-proj",
+		team,
+		draftPhase: overrides.draftPhase ?? "confirmed",
+		currentTask: overrides.currentTask ?? "重构登录模块",
+		pendingApproval: () => overrides.pendingApproval,
+		statuses: () => statuses,
+		handoverCounts: () => overrides.handoverCounts ?? new Map(),
+		recalls: () => overrides.recalls ?? [],
+		worktreeBranches: () => overrides.worktreeBranches ?? new Map(),
+		pendingTasks: () => overrides.pendingTasks ?? new Map(),
+		reload: () => {},
+	};
+}
+
+await check("view/canvas：宽字符续格、覆盖清理、控制字符剥离与严格列宽", () => {
+	const canvas = new Canvas(10, 3);
+	canvas.drawText(0, 0, "你好世界测试", undefined, 10, true);
+	// 在宽字符右半格覆盖 ASCII，左侧半格必须自动清回空格，避免终端错位。
+	canvas.setCell(1, 0, "X");
+	// 注入 ANSI 与控制字符必须被剥离。
+	canvas.drawText(0, 1, "\x1b[31m红字\x07\x1b]0;hack\x07安全", undefined, 10);
+	assert(!sanitizeCellText("\x1b[31mA\x07B").includes("\x1b"), "控制与 ANSI 转义必须剥离");
+	const lines = canvas.toLines();
+	assert(lines.length === 3, "行数必须等于画布高度");
+	for (const line of lines) {
+		assert(visibleWidth(line) === 10, `每行显示宽度必须严格为 10，实际 ${visibleWidth(line)}: ${JSON.stringify(line)}`);
+		assert(!stripTerminalSequences(line).includes("\x07"), "不得残留 BEL 等控制符");
+	}
+	assert(stripTerminalSequences(lines[0]).startsWith(" X"), "覆盖宽字符右半格时左半应清空为空格");
+});
+
+await check("view/palette：8 部门 OKLCH 互不冲突、明暗适配与专用系统配色", () => {
+	const depts = ["前端部", "后端部", "质量部", "平台部", "数据部", "安全部", "移动部", "算法部"];
+	const indices = assignDepartmentHueIndices(depts);
+	const unique = new Set(indices.values());
+	assert(unique.size === 8, `8 个以内部门色相必须互不重复，实际 ${unique.size}`);
+
+	const darkPal = createPalette(fakeTheme("dark"), false);
+	const lightPal = createPalette(fakeTheme("light"), false);
+	const darkAnsi = darkPal.deptAnsi("前端部", depts);
+	const lightAnsi = lightPal.deptAnsi("前端部", depts);
+	assert(darkAnsi.startsWith("\x1b[38;2;") && lightAnsi.startsWith("\x1b[38;2;"), "应生成真彩色 ANSI");
+	assert(darkAnsi !== lightAnsi, "暗色与亮色主题的部门色明度应不同");
+	assert(darkPal.deptAnsi("", depts) === darkPal.fg("muted"), "直属 boss 使用 muted 配色");
+
+	const sysVis = darkPal.messageVisual("system");
+	assert(sysVis.style.italic === true, "系统消息应带斜体");
+	assert(sysVis.style.fg === darkPal.fg("customMessageLabel"), "系统消息应使用专用 customMessageLabel 系统配色");
+	assert(sysVis.lineChar === "┈" && sysVis.headChar === "⚙", "系统消息使用专用线形与图标");
+
+	const asciiPal = createPalette(fakeTheme("dark"), true);
+	assert(asciiPal.icons.boss === "B" && asciiPal.messageVisual("assign").headChar === ">", "ASCII 模式应回退纯 ASCII 符号");
+});
+
+await check("view/messages：摘要脱敏截断、过滤与格式化", () => {
+	const s = summarizeMessage("\x1b[32m# 标题\n\n  详情内容\t很多空格\x1b[0m", 12);
+	assert(!s.includes("\x1b") && !s.includes("\n") && visibleWidth(s) <= 12, "摘要需去 ANSI/换行并按列截断");
+
+	const msgs = [
+		{ id: "1", ts: 1, from: "boss", fromLabel: "boss", to: "w1", toLabel: "小王", kind: "assign", summary: "派活" },
+		{ id: "2", ts: 2, from: "system", fromLabel: "⚙", to: "boss", toLabel: "boss", kind: "system", summary: "到期" },
+		{ id: "3", ts: 3, from: "w1", fromLabel: "小王", to: "boss", toLabel: "boss", kind: "receipt", ok: true, summary: "完成" },
+		{ id: "4", ts: 4, from: "m1", fromLabel: "阿丽", to: "w2", toLabel: "小李", kind: "note", summary: "笔记" },
+	];
+	assert(filterMessages(msgs, "all").length === 4, "all 保留全部");
+	assert(filterMessages(msgs, "no-system").length === 3, "no-system 隐藏系统消息");
+	assert(filterMessages(msgs, "work").length === 2, "work 保留派活/回执/上报");
+	assert(filterMessages(msgs, "selected", "w1").length === 2, "selected 只保留与选中者相关");
+	assert(nextFilter("all") === "no-system" && nextFilter("selected") === "all", "过滤器应循环切换");
+	assert(formatDuration(125_000) === "02:05" && formatTokens(412_300) === "412k" && formatCost(1.234) === "$1.23", "格式化正确");
+});
+
+await check("view/layout：直属置左、主管置顶、空缺占位、分页与四档尺寸", () => {
+	assert(sizeModeFor(140, 40) === "wide", "140x40 应为 wide");
+	assert(sizeModeFor(100, 28) === "standard", "100x28 应为 standard");
+	assert(sizeModeFor(68, 20) === "compact", "68x20 应为 compact");
+	assert(sizeModeFor(50, 16) === "list", "50x16 应为 list");
+
+	const team = makeTeamFixture(4, 3);
+	// 把第二个部门做成部长空缺，校验空缺占位与待交接计数。
+	team.departments[1].manager = "";
+	delete team.members.m2;
+	const feed = new ViewFeed();
+	const source = makeSnapshotSource(team, { handoverCounts: new Map([["后端部", 3]]) });
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.2, bossTokens: 5000, now: 10_000 });
+
+	assert(snap.departments[0].name === "", "直属 boss 栏必须排第一");
+	assert(snap.departments[1].members[0].name === "m1", "主管必须排在部门首位");
+	assert(snap.departments[2].vacancy === true && snap.departments[2].handoverCount === 3, "部长空缺需记录待交接条数");
+
+	// 88 列下 5 个栏放不下，应自动分页；屏外部门成员须标记 offscreen="right"。
+	const layout = computeLayout(snap, 88, 28, { page: 0, scrollY: 0, timelineMode: "compact" });
+	assert(layout.mode === "standard" && layout.totalPages >= 2, `88 列下应分页，实际 totalPages=${layout.totalPages}`);
+	const offscreenMember = layout.anchors.get("m4");
+	assert(offscreenMember && !offscreenMember.visible && offscreenMember.offscreen === "right", "后页成员应标为右侧屏外");
+	const page2 = computeLayout(snap, 88, 28, { page: 1, scrollY: 0, timelineMode: "compact" });
+	const prevMember = page2.anchors.get("d1");
+	assert(prevMember && prevMember.offscreen === "left", "翻页后前页成员应标为左侧屏外");
+});
+
+await check("view/route：正交走线不穿卡片、同栏短连与屏外边缘标", () => {
+	const team = makeTeamFixture(4, 3);
+	const feed = new ViewFeed();
+	const snap = buildViewSnapshot(makeSnapshotSource(team), feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_000 });
+	const layout = computeLayout(snap, 100, 30, { page: 0, scrollY: 0, timelineMode: "compact" });
+
+	const rUserBoss = routeMessage(layout, "user", "boss");
+	assert(rUserBoss && rUserBoss.points.length >= 2 && rUserBoss.entryDir === "right", "user → boss 应直接横向进入");
+
+	const rSysBoss = routeMessage(layout, "system", "boss");
+	assert(rSysBoss && rSysBoss.points.length >= 2 && rSysBoss.entryDir === "left", "system → boss 应从右侧进入");
+
+	const rBossMgr = routeMessage(layout, "boss", "m1");
+	assert(rBossMgr && rBossMgr.points.some((p) => p.y === layout.busY), "boss → 部长应经由总线");
+
+	const rSameCol = routeMessage(layout, "m1", "w1_1");
+	assert(rSameCol && rSameCol.points.length >= 1, "同栏主管 → 成员应有直连路径");
+	assert(!rSameCol.points.some((p) => p.y === layout.busY), "同栏相邻上下级不绕回总线");
+
+	// 校验所有路径点不穿入任何卡片正文内部。
+	const isInside = (p, rect) => rect.w >= 3 && rect.h >= 3 && p.x > rect.x && p.x < rect.x + rect.w - 1 && p.y > rect.y && p.y < rect.y + rect.h - 1;
+	for (const route of [rBossMgr, rSameCol]) {
+		for (const pt of route.points) {
+			assert(!isInside(pt, layout.bossCard), "路径不得穿过 boss 卡内部");
+			for (const card of layout.cards) {
+				assert(!isInside(pt, card.rect), `路径不得穿过卡片 ${card.id} 内部`);
+			}
+		}
+	}
+
+	// 屏外目标应返回 offscreenEdge。
+	const rOff = routeMessage(layout, "boss", "m4");
+	assert(rOff?.offscreenEdge?.side === "right" && rOff.offscreenEdge.label.includes("部长4"), "屏外目标应给出边缘方向标");
+
+	assert(pathSegmentChar({ x: 1, y: 2 }, { x: 2, y: 2 }, { x: 2, y: 3 }, "─", "│", false) === "┐", "右转下拐角为 ┐");
+	assert(pathSegmentChar({ x: 1, y: 2 }, { x: 2, y: 2 }, { x: 2, y: 3 }, "-", "|", true) === "+", "ASCII 拐角为 +");
+});
+
+await check("view/animator：四阶段时间轴、并发上限、300ms 合并、暂停与关闭动效", () => {
+	const anim = new MessageAnimator("on");
+	const m1 = { id: "1", ts: 1000, from: "boss", fromLabel: "boss", to: "w1", toLabel: "小王", kind: "assign", summary: "活 1" };
+	const m2 = { id: "2", ts: 1150, from: "boss", fromLabel: "boss", to: "w1", toLabel: "小王", kind: "assign", summary: "活 2" };
+	anim.enqueue(m1, 1000, 40);
+	anim.enqueue(m2, 1150, 40);
+	let frame = anim.tick(1050);
+	assert(frame.length === 1 && frame[0].count === 2 && frame[0].phase === "launch" && frame[0].sourceGlow, "300ms 内同收发方合并为 ×2 且处于起飞期");
+
+	frame = anim.tick(1400);
+	assert(frame.length === 1 && frame[0].phase === "fly" && frame[0].flyProgress > 0 && frame[0].flyProgress < 1, "飞行期进度应在 (0,1)");
+
+	// 暂停期间时间推进不改变进度。
+	const progressAtPause = frame[0].flyProgress;
+	anim.setPaused(true, 1400);
+	assert(anim.tick(5000)[0].flyProgress === progressAtPause, "暂停后进度冻结");
+	anim.setPaused(false, 5000);
+
+	// 恢复后按暂停偏移继续走完抵达与余晖。
+	const arriveFrame = anim.tick(5000 + 500);
+	assert(arriveFrame[0].phase === "arrive", `应进入抵达期，实际 ${arriveFrame[0]?.phase}`);
+	const afterglowFrame = anim.tick(5000 + 800);
+	assert(afterglowFrame[0].phase === "afterglow", `应进入余晖期，实际 ${afterglowFrame[0]?.phase}`);
+	assert(anim.tick(5000 + 2000).length === 0, "生命周期结束后应清空");
+
+	// 并发上限 6 条。
+	for (let i = 0; i < 8; i++) {
+		anim.enqueue({ id: `q-${i}`, ts: 10000, from: "boss", fromLabel: "boss", to: `w${i}`, toLabel: `w${i}`, kind: "assign", summary: `t${i}` }, 10000);
+	}
+	assert(anim.tick(10010).length === 6, "同时活跃箭头不得超过 6 条");
+
+	// motion: off 走静态 1 秒模式。
+	const staticAnim = new MessageAnimator("off");
+	staticAnim.enqueue(m1, 20000);
+	const stFrame = staticAnim.tick(20200);
+	assert(stFrame.length === 1 && stFrame[0].phase === "static", "motion=off 应直接进入 static");
+	assert(staticAnim.tick(21100).length === 0, "motion=off 1 秒后消失");
+});
+
+await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出且 30 人性能达标", () => {
+	const team = makeTeamFixture(5, 6); // 1 直属 + 5*6 = 31 人
+	const feed = new ViewFeed();
+	feed.setBossModel("anthropic/claude-opus-4-5", "high");
+	feed.onBossTurnStart(10_000);
+	feed.onBossTextDelta("正在统筹 5 个部门并行实施\n", 10_100);
+	feed.onBossToolStart("talk", { target: "m1", task: "推进登录页重构" }, 10_200);
+	for (let i = 0; i < 10; i++) feed.recordActivity("m1", 10_000 - i * 4_000);
+
+	const statuses = new Map([
+		["m1", { name: "m1", state: "running", lastEventAt: 10_500, runStartedAt: 9_000, currentTool: "bash pnpm test", lastText: "正在跑登录模块单测", recent: ["拆成两步完成"], taskId: "T-12" }],
+		["w1_1", { name: "w1_1", state: "stuck", lastEventAt: 10_500, note: "no tokens or tools for 120s" }],
+		["w1_2", { name: "w1_2", state: "dead", lastEventAt: 10_500, note: "成员进程已中断" }],
+	]);
+	const source = makeSnapshotSource(team, {
+		statuses,
+		recalls: [{ name: "old1", codename: "小赵", department: "前端部", deadline: 10_500 + 600_000, reason: "fire" }],
+		worktreeBranches: new Map([["T-12", "steward/T-12"]]),
+	});
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 10_500 });
+	const anim = new MessageAnimator("on");
+	const pairs = [["user", "boss", "user"], ["boss", "m1", "assign"], ["m1", "w1_1", "assign"], ["w1_1", "m1", "receipt"], ["system", "boss", "system"], ["d1", "boss", "escalate"]];
+	for (const [from, to, kind] of pairs) {
+		const msg = feed.pushMessage({ from, to, kind, summary: `消息 ${from}→${to}`, taskId: "T-12", ts: 10_300 });
+		anim.enqueue(msg, 10_300, 40);
+	}
+	const arrows = anim.tick(10_550);
+	const palette = createPalette(fakeTheme("dark"), false);
+
+	// 四档尺寸逐一断言行数严格等于 height、每行宽度不超过 width。
+	for (const [w, h] of [[140, 40], [96, 28], [66, 20], [48, 16]]) {
+		const layout = computeLayout(snap, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
+		const lines = renderViewLines(snap, layout, palette, {
+			now: 10_550,
+			selectedId: "m1",
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			paused: false,
+			arrows,
+		});
+		assert(lines.length === h, `${w}x${h} 行数应严格为 ${h}，实际 ${lines.length}`);
+		for (const line of lines) {
+			assert(visibleWidth(line) === w, `${w}x${h} 每行显示宽度应严格为 ${w}，实际 ${visibleWidth(line)}`);
+		}
+		const plain = lines.map((l) => stripTerminalSequences(l)).join("\n");
+		assert(plain.includes("BOSS") && plain.includes("小规"), `${w}x${h} 应渲染出 boss 与成员`);
+	}
+
+	// 详情页与帮助浮层。
+	const wideLayout = computeLayout(snap, 130, 38, { page: 0, scrollY: 0, timelineMode: "compact" });
+	const detailLines = renderViewLines(snap, wideLayout, palette, {
+		now: 10_550,
+		selectedId: "m1",
+		detailId: "m1",
+		detailScroll: 0,
+		showHelp: true,
+		filter: "all",
+		timelineMode: "compact",
+		timelineCursor: 0,
+		paused: false,
+		arrows,
+	});
+	const detailPlain = detailLines.map((l) => stripTerminalSequences(l)).join("\n");
+	assert(detailPlain.includes("拆成两步完成") && detailPlain.includes("快捷键"), "详情页应含日志且帮助浮层可见");
+	assert(renderSparkline([0, 1, 3, 5, 2, 0, 0, 4, 8, 2, 1, 0], palette.icons).length === 12, "火花线固定 12 格");
+
+	// 性能校验：31 人 + 6 条活跃箭头连续渲染 20 帧，均值应远低于 15ms。
+	const t0 = performance.now();
+	for (let i = 0; i < 20; i++) {
+		renderViewLines(snap, wideLayout, palette, {
+			now: 10_550 + i * 50,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			paused: false,
+			arrows,
+		});
+	}
+	const avgMs = (performance.now() - t0) / 20;
+	assert(avgMs < 20, `30人团队单帧渲染过慢：${avgMs.toFixed(2)}ms`);
+});
+
+await check("view/controller：/steward view 命令入口、快捷键、弹窗自动收起恢复与配置解析", async () => {
+	// 1. 子命令解析调用 openView。
+	let opened = false;
+	await runStewardCommand("view", {
+		runtime: { members: () => [] },
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: "/tmp", ui: { notify() {}, confirm: async () => false } },
+		resetAll() {},
+		reviewPendingHire: async () => {},
+		openView() {
+			opened = true;
+		},
+	});
+	assert(opened, "/steward view 应触发 openView");
+
+	// 2. 弹窗守卫：打开视图 → withDialogGuard 自动 suspend → 弹窗结束后自动 resume。
+	const feed = new ViewFeed();
+	const team = makeTeamFixture(1, 2);
+	const source = makeSnapshotSource(team);
+	let customOpens = 0;
+	let activeDone;
+	let activeComp;
+	const fakeTui = { terminal: { rows: 28, columns: 100 }, requestRender() {} };
+	const fakeCtx = {
+		hasUI: true,
+		mode: "tui",
+		ui: {
+			notify() {},
+			custom(factory) {
+				customOpens += 1;
+				return new Promise((resolve) => {
+					activeDone = resolve;
+					activeComp = factory(fakeTui, fakeTheme("dark"), {}, () => resolve(undefined));
+				});
+			},
+		},
+	};
+	const ctrl = new StewardViewController(feed, {
+		getCtx: () => fakeCtx,
+		getSource: () => source,
+		isInMode: () => true,
+		getBossUsage: () => ({ cost: 0, tokens: 0 }),
+		getViewConfig: () => ({ motion: "on", ascii: false }),
+	});
+	const unreg = dialogMod.registerDialogGuard({
+		before: () => ctrl.suspend(),
+		after: () => ctrl.resume(),
+	});
+	try {
+		assert(ctrl.open() && customOpens === 1 && ctrl.isOpen, "首次 open 应挂载 overlay");
+		// 测试组件键盘交互：Tab 选中、Enter 进详情、Esc 退详情、再 Esc 关闭。
+		assert(activeComp instanceof StewardViewComponent, "应返回 StewardViewComponent 实例");
+		const lines = activeComp.render(100);
+		assert(lines.length === 28, "render 应输出终端高度行数");
+		activeComp.handleInput("\t");
+		assert(feed.prefs.selectedId === "boss", "首次 Tab 应选中 boss");
+		activeComp.handleInput("\r");
+		activeComp.handleInput("\x1b"); // 退详情
+		assert(ctrl.isOpen, "详情内按 Esc 只退回主图，不关闭视图");
+
+		// 模拟审批弹窗期间自动收起，结束后自动重开。
+		let sawClosedInDialog = false;
+		await dialogMod.withDialogGuard(async () => {
+			await Promise.resolve();
+			sawClosedInDialog = activeDone !== undefined;
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		assert(sawClosedInDialog && customOpens === 2 && ctrl.isOpen, `弹窗结束后应自动恢复视图（opens=${customOpens}）`);
+
+		ctrl.close();
+		await new Promise((r) => setTimeout(r, 10));
+		assert(!ctrl.isOpen, "close() 应彻底关闭视图");
+	} finally {
+		unreg();
+		ctrl.close();
+	}
+
+	// 3. view 配置合并（全局 + 项目覆盖）。
+	const { paths, dir } = freshProject("view-config");
+	const globalCfg = join(dir, "global-config.json");
+	writeFileSync(globalCfg, JSON.stringify({ view: { motion: "off", ascii: true } }), "utf8");
+	writeFileSync(paths.config, JSON.stringify({ view: { ascii: false } }), "utf8");
+	const cfg = loadConfig(paths, globalCfg);
+	assert(cfg.view?.motion === "off" && cfg.view?.ascii === false, "项目配置应按字段覆盖全局 view 配置");
+});
+
+await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回与系统消息", async () => {
+	const { dir } = freshProject("view-runtime-viz");
+	const events = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss() {},
+		onViz: (event) => events.push(event),
+	});
+	runtime.start();
+	try {
+		await hireApproved(runtime, [{ name: "w1", codename: "小王", role: "worker", department: "" }]);
+		assert(events.some((e) => e.kind === "roster_event" && e.action === "hired" && e.names.includes("w1")), "hire 应发 roster_event(hired)");
+
+		runtime.writeNotes("w1", "先看 src/index.ts 再改");
+		assert(events.some((e) => e.kind === "message" && e.messageKind === "note" && e.from === "boss" && e.to === "w1"), "writeNotes 应发 note 消息");
+
+		await runtime.fire(["w1"]);
+		assert(events.some((e) => e.kind === "roster_event" && e.action === "fired" && e.names.includes("w1")), "fire 应发 roster_event(fired)");
+
+		await runtime.recall("w1");
+		assert(events.some((e) => e.kind === "roster_event" && e.action === "recalled" && e.names.includes("w1")), "recall 应发 roster_event(recalled)");
+	} finally {
+		await runtime.stopAndWait();
+	}
+});

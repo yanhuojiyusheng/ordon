@@ -223,6 +223,13 @@ export interface StewardConfig {
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel>>;
 	/** 是否为 boss 与全体成员启用 Pi 的 codemode 批量脚本工具（默认 true，设为 false 可关闭）。 */
 	codemode: boolean;
+	/** 可视化视图 `/steward view` 的可选配置。 */
+	view?: {
+		/** 动效开关：`off` 时箭头不飞行，直接整条出现 1 秒后消失。 */
+		motion?: "on" | "off";
+		/** 强制纯 ASCII 符号，兼容字体不全的终端。 */
+		ascii?: boolean;
+	};
 }
 
 /** 回执投递方式。 */

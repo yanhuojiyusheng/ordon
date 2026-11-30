@@ -1,0 +1,17 @@
+# src/tui/view
+
+负责 `/steward view` 的终端内全屏可视化指挥室（只读）：boss 置顶实时输出、部门分栏与独立配色、成员状态与实时吐字、消息正交箭头飞信动画、时间线与成员详情页。
+
+## 文件与约定
+
+- [types.ts](types.ts) 定义视图配置、消息与快照类型，以及 runtime 侧可选回调的 `VizEvent`。
+- [canvas.ts](canvas.ts) 实现定宽二维字符画布，处理中文/emoji 宽字符续格、控制字符剥离和 ANSI 样式合并。
+- [palette.ts](palette.ts) 按主题明暗在 OKLCH 色环为各部门分配互不冲突的颜色，并提供状态图标、消息样式与专用系统配色。
+- [messages.ts](messages.ts) 负责消息摘要、过滤和时长/费用格式化。
+- [feed.ts](feed.ts) 的 `ViewFeed` 在视图关闭期间也持续收集 boss 流式输出、500 条消息环形缓冲、抵达气泡与 60 秒活跃度。
+- [snapshot.ts](snapshot.ts) 把运行时数据与 `ViewFeed` 组装为不可变视图快照。
+- [layout.ts](layout.ts) 按四档终端尺寸计算 boss 卡、部门分页、成员网格、走廊坐标与节点锚点。
+- [route.ts](route.ts) 计算不穿卡片的正交走线与屏外方向标。
+- [animator.ts](animator.ts) 的 `MessageAnimator` 负责并发上限、300ms 合并与四阶段飞行时间轴（纯时钟可单测）。
+- [render.ts](render.ts) 将快照、布局和活跃箭头绘制到 `Canvas`，含详情页、帮助浮层和紧凑/列表降级。
+- [view.ts](view.ts) 的 `StewardViewController` 挂载 `ctx.ui.custom` 全屏 overlay，并在弹窗期间自动 `suspend()` / `resume()`。

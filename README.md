@@ -19,6 +19,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward attach                 # 挂上面板，不动当前任务（空的 /steward 也是这个）
                                  # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
+/steward view                   # 打开终端全屏团队可视化（boss 置顶、部门分栏、实时状态与消息箭头动画，Esc/q 退出）
 /steward dept                   # 列部门；dept new <部门> <部长> 建部，dept lead <部门> <部长> 补任
 /steward recall                 # 列可暂离的成员；recall <成员> 或 recall --dept <部门> 召回
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）

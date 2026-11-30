@@ -4,7 +4,8 @@ import { agentFile, stewardPaths } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
-import { hireApprovalDialog } from "../tui/dialog.js";
+import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
+import { StewardViewController, ViewFeed, type SnapshotSource } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
 import { messageFrom, StewardRuntime, type ReloadTask } from "../workflow/runtime.js";
@@ -47,6 +48,7 @@ const SUBCOMMANDS = new Set([
 	"recall",
 	"plan",
 	"worktree",
+	"view",
 ]);
 
 /**
@@ -166,6 +168,8 @@ export interface StewardCommandDeps {
 	};
 	resetAll(): void;
 	reviewPendingHire(): Promise<void>;
+	/** 打开终端全屏团队可视化视图。 */
+	openView?(): void;
 	/** 把计划状态记录到当前会话分支。 */
 	writePlanEntry?(entry: PlanEntry): void;
 }
@@ -334,11 +338,27 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
+		case "view": {
+			if (!deps.openView) {
+				ctx.ui.notify("当前环境不支持可视化视图", "warning");
+				return;
+			}
+			deps.openView();
+			return;
+		}
 	}
 }
 
 const reloadState = globalThis as typeof globalThis & {
-	__piStewardReload?: { cwd: string; sessionId: string; tasks: ReloadTask[]; inMode: boolean; focus?: string; plan: PlanEntry };
+	__piStewardReload?: {
+		cwd: string;
+		sessionId: string;
+		tasks: ReloadTask[];
+		inMode: boolean;
+		focus?: string;
+		plan: PlanEntry;
+		viewOpen?: boolean;
+	};
 };
 
 export default function (pi: ExtensionAPI) {
@@ -348,10 +368,55 @@ export default function (pi: ExtensionAPI) {
 	let lastCtx: ExtensionContext | undefined;
 	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
 	let activatedBossCodemode = false;
+	const viewFeed = new ViewFeed();
+	let viewController: StewardViewController | undefined;
+	let unregisterDialogGuard: (() => void) | undefined;
 
 	const cancelBossWait = (): void => {
 		clearTimeout(bossWait?.timer);
 		bossWait = undefined;
+	};
+
+	const snapshotSourceOf = (rt: StewardRuntime): SnapshotSource => ({
+		cwd: rt.cwd,
+		get team() {
+			return rt.team;
+		},
+		get draftPhase() {
+			return rt.draftPhase;
+		},
+		get currentTask() {
+			return rt.currentTask;
+		},
+		pendingApproval: () => rt.pendingApproval(),
+		statuses: () => new Map(rt.tracker.all().map((st) => [st.name, st])),
+		handoverCounts: () => new Map(rt.handoverBacklog().map((entry) => [entry.department, entry.count])),
+		recalls: () => rt.recalls(),
+		worktreeBranches: () => new Map(rt.worktreeList().map((rec) => [rec.taskId, rec.branch])),
+		pendingTasks: () => rt.pendingTaskSummaries(),
+		reload: () => {
+			rt.reload();
+		},
+	});
+
+	const ensureView = (): StewardViewController => {
+		if (!viewController) {
+			viewController = new StewardViewController(viewFeed, {
+				getCtx: () => lastCtx,
+				getSource: () => (runtime ? snapshotSourceOf(runtime) : undefined),
+				isInMode: () => Boolean(ui?.inMode),
+				getBossUsage: () => {
+					const usage = extractSessionUsage(lastCtx?.sessionManager?.getEntries?.());
+					return { cost: usage?.cost ?? 0, tokens: usage?.usage.total ?? 0 };
+				},
+				getViewConfig: () => runtime?.config.view,
+			});
+			unregisterDialogGuard = registerDialogGuard({
+				before: () => viewController?.suspend(),
+				after: () => viewController?.resume(),
+			});
+		}
+		return viewController;
 	};
 
 	/** 进入 steward 模式且配置允许时为前台 boss 激活 codemode；退出或关闭时恢复原激活集合。 */
@@ -381,6 +446,10 @@ export default function (pi: ExtensionAPI) {
 	const detachRuntime = (): StewardRuntime | undefined => {
 		cancelBossWait();
 		syncBossCodemode(false);
+		viewController?.close();
+		unregisterDialogGuard?.();
+		unregisterDialogGuard = undefined;
+		viewController = undefined;
 		const previous = runtime;
 		ui?.exit();
 		runtime = undefined;
@@ -427,7 +496,13 @@ export default function (pi: ExtensionAPI) {
 						// 没有收件人（会话已关闭/切换）：丢掉这条回复，别让后台任务崩掉进程。
 					}
 				},
-				onChange: () => ui?.refresh(),
+				onChange: () => {
+					ui?.refresh();
+					viewFeed.poke();
+				},
+				onViz: (event) => {
+					viewFeed.ingestVizEvent(event, (id) => runtime?.codenameOf(id) ?? id);
+				},
 				onWarning: (message) => {
 					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
 				},
@@ -471,10 +546,15 @@ export default function (pi: ExtensionAPI) {
 				ui.attach();
 			}
 			active.resumeTasks(handoff.tasks);
+			if (handoff.viewOpen && ctx.hasUI) {
+				ensureView().open(ctx);
+			}
 		} else {
 			restoreSessionPlan(ctx);
 		}
-		runtime?.setDefaultModel(bossModelOf(ctx));
+		const bossModel = bossModelOf(ctx);
+		runtime?.setDefaultModel(bossModel);
+		viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
 		if (ctx.hasUI && sessionId && (runtime?.hasPausedTasks() ?? readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId))) {
 			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
 		}
@@ -526,6 +606,7 @@ export default function (pi: ExtensionAPI) {
 		const handoff = runtime && sessionId ? {
 			cwd: runtime.cwd, sessionId, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
 			focus: runtime.focus, plan: { draft: runtime.currentDraft, phase: runtime.draftPhase, task: runtime.currentTask },
+			viewOpen: Boolean(viewController?.isOpen),
 		} : undefined;
 		const previous = detachRuntime();
 		lastCtx = undefined;
@@ -535,7 +616,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|hire|fire|stop|compact|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|hire|fire|stop|compact|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);
@@ -546,6 +627,11 @@ export default function (pi: ExtensionAPI) {
 				ctx,
 				resetAll,
 				reviewPendingHire: () => reviewPendingHire(runtime, ctx),
+				openView: () => {
+					const bossModel = bossModelOf(ctx);
+					viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
+					ensureView().open(ctx);
+				},
 				writePlanEntry: (entry) => writePlanEntry(pi, entry),
 			});
 		},
@@ -565,10 +651,12 @@ export default function (pi: ExtensionAPI) {
 				const outcome = active?.armWaitBarrier("boss", request);
 				if (outcome?.skipped) return { skipped: true };
 				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
+				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			bossWait = { deadline: performance.now() + request.seconds * 1000 };
+			viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 			return undefined;
 		},
 	);
@@ -650,6 +738,14 @@ export default function (pi: ExtensionAPI) {
 		if (!focus) {
 			// Pi 先执行扩展命令，剩下的 / 输入在此钩子之后展开技能和提示词模板。
 			if (event.text.startsWith("/")) return;
+			viewFeed.pushMessage({
+				from: "user",
+				fromLabel: "你",
+				to: "boss",
+				toLabel: "boss",
+				kind: "user",
+				summary: event.text,
+			});
 			return { action: "transform", text: messageFrom("user", event.text) };
 		}
 		// 聚焦成员已不可用时，让这句话回到 boss。
@@ -676,13 +772,21 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
-	pi.on("tool_execution_end", () => ui?.refresh());
+	pi.on("tool_execution_start", (event) => {
+		viewFeed.onBossToolStart(event.toolName, event.args);
+	});
+	pi.on("tool_execution_end", () => {
+		viewFeed.onBossToolEnd();
+		ui?.refresh();
+	});
 	pi.on("turn_start", () => {
 		cancelBossWait();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
+		viewFeed.onBossTurnStart();
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		ui?.refresh();
+		viewFeed.onBossSettled();
 		// 一个 run 结束：下一个请求按最新状态重新锚定。
 		live.clear(sessionKey(ctx));
 		if (event.aborted || ctx.hasPendingMessages?.()) {
@@ -698,8 +802,15 @@ export default function (pi: ExtensionAPI) {
 			const flushed = runtime?.releaseWaitBarrier("boss", "timeout", true);
 			if (flushed?.delivered) return;
 			const suffix = flushed?.remaining.length ? `（仍在途：${flushed.remaining.join("、")}）` : "";
+			const wakeMsg = `[steward] 等待到期${suffix}，请检查当前进度并继续。`;
+			viewFeed.pushMessage({
+				from: "system",
+				to: "boss",
+				kind: "system",
+				summary: `等待到期${suffix}`,
+			});
 			pi.sendMessage(
-				{ customType: "steward-wait", content: `[steward] 等待到期${suffix}，请检查当前进度并继续。`, display: true },
+				{ customType: "steward-wait", content: wakeMsg, display: true },
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
 		}, Math.max(0, wait.deadline - performance.now()));
@@ -713,23 +824,28 @@ export default function (pi: ExtensionAPI) {
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);
 	});
-	// 成员吐字时面板右边的「虚影」要动，所以流式文本也得触发重绘。
+	// 成员吐字时面板右边的「虚影」要动，同时把 boss 实时流喂给可视化视图。
 	pi.on("message_update", (event) => {
-		if (event.message.role === "assistant") ui?.refresh();
+		if (event.message.role === "assistant") {
+			ui?.refresh();
+			const delta = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
+			if ((delta?.type === "text_delta" || delta?.type === "thinking_delta") && typeof delta.delta === "string") {
+				viewFeed.onBossTextDelta(delta.delta);
+			}
+		}
 	});
 	// boss 切换模型或思考强度时同步给运行时，未单独配置模型的成员自动跟随。
 	pi.on("model_select", (event, ctx) => {
 		lastCtx = ctx;
-		runtime?.setDefaultModel({
-			model: `${event.model.provider}/${event.model.id}`,
-			thinkingLevel: bossModelOf(ctx).thinkingLevel,
-		});
+		const model = `${event.model.provider}/${event.model.id}`;
+		const thinkingLevel = bossModelOf(ctx).thinkingLevel;
+		runtime?.setDefaultModel({ model, thinkingLevel });
+		viewFeed.setBossModel(model, thinkingLevel);
 	});
 	pi.on("thinking_level_select", (event, ctx) => {
 		lastCtx = ctx;
-		runtime?.setDefaultModel({
-			model: bossModelOf(ctx).model,
-			thinkingLevel: event.level,
-		});
+		const model = bossModelOf(ctx).model;
+		runtime?.setDefaultModel({ model, thinkingLevel: event.level });
+		viewFeed.setBossModel(model, event.level);
 	});
 }

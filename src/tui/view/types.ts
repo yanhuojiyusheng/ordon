@@ -1,0 +1,167 @@
+import type { MemberState, MemberUsage, Role } from "../../team/types.js";
+
+/** 可视化视图配置（位于 config.json 的 `view` 字段）。 */
+export interface ViewConfig {
+	/** 动效开关：off 时箭头不飞行，直接整条出现 1 秒后消失。 */
+	motion?: "on" | "off";
+	/** 强制使用纯 ASCII 符号，兼容字体不全的终端。 */
+	ascii?: boolean;
+}
+
+export type ViewMessageKind =
+	| "user"
+	| "assign"
+	| "receipt"
+	| "report"
+	| "escalate"
+	| "note"
+	| "handover"
+	| "system";
+
+export interface ViewMessage {
+	id: string;
+	ts: number;
+	/** 发送方标识：`"user" | "boss" | "system" | member.name | "dept:<name>"`。 */
+	from: string;
+	fromLabel: string;
+	/** 接收方标识：`"boss" | "system" | member.name`。 */
+	to: string;
+	toLabel: string;
+	kind: ViewMessageKind;
+	/** 回执成败标记；非回执省略。 */
+	ok?: boolean;
+	taskId?: string;
+	/** 已脱敏与裁切的单行摘要。 */
+	summary: string;
+	department?: string;
+}
+
+/** 运行时向可视化层发出的事件（runtime 不依赖 UI，仅通过可选回调推送）。 */
+export type VizEvent =
+	| {
+			kind: "message";
+			from: string;
+			fromLabel?: string;
+			to: string;
+			toLabel?: string;
+			messageKind: ViewMessageKind;
+			ok?: boolean;
+			taskId?: string;
+			summary: string;
+			department?: string;
+			ts?: number;
+	  }
+	| {
+			kind: "member_activity";
+			name: string;
+			ts?: number;
+	  }
+	| {
+			kind: "roster_event";
+			action: "hired" | "fired" | "recalled";
+			names: string[];
+			ts?: number;
+	  };
+
+export type ViewFilter = "all" | "no-system" | "work" | "selected";
+export type TimelineMode = "compact" | "expanded" | "hidden";
+export type SizeMode = "wide" | "standard" | "compact" | "list";
+
+export interface BossView {
+	state: "idle" | "running" | "waiting";
+	inMode: boolean;
+	model?: string;
+	thinkingLevel?: string;
+	runStartedAt?: number;
+	lastEventAt: number;
+	currentTool?: string;
+	/** 已完成的近期输出行。 */
+	recent: string[];
+	/** 尚未换行的流式尾部文本。 */
+	liveTail?: string;
+	/** 待批提示（计划确认 / 雇佣审批）。 */
+	pendingHint?: string;
+	/** boss wait 到期时间（epoch ms）。 */
+	waitUntil?: number;
+	cost: number;
+	tokens: number;
+}
+
+export interface MemberView {
+	name: string;
+	codename: string;
+	role: Role | string;
+	department: string;
+	state: MemberState | string;
+	currentTool?: string;
+	lastText?: string;
+	recent?: string[];
+	preview?: string;
+	taskId?: string;
+	taskText?: string;
+	assigner?: string;
+	pendingReplies?: string[];
+	note?: string;
+	runStartedAt?: number;
+	lastEventAt: number;
+	model?: string;
+	thinkingLevel?: string;
+	usage?: MemberUsage;
+	cost: number;
+	worktreeBranch?: string;
+	/** 最近 60 秒按 5 秒分桶的活动计数（固定 12 格）。 */
+	activity: number[];
+}
+
+export interface DepartmentView {
+	/** 空字符串表示直属 boss。 */
+	name: string;
+	label: string;
+	manager?: string;
+	vacancy: boolean;
+	handoverCount: number;
+	members: MemberView[];
+	runningCount: number;
+	alertCount: number;
+}
+
+export interface RecallView {
+	name: string;
+	codename: string;
+	department: string;
+	deadline: number;
+	reason: "fire" | "suspend";
+}
+
+export interface CardBubble {
+	msg: ViewMessage;
+	expiresAt: number;
+}
+
+export interface CardTransition {
+	kind: "enter" | "exit" | "dead";
+	startedAt: number;
+}
+
+export interface ViewSnapshot {
+	project: string;
+	taskTitle?: string;
+	draftPhase: string;
+	totalCost: number;
+	totalTokens: number;
+	alertCount: number;
+	boss: BossView;
+	departments: DepartmentView[];
+	recalls: RecallView[];
+	messages: ViewMessage[];
+	bubbles: Record<string, CardBubble>;
+	transitions: Record<string, CardTransition>;
+	unreadWhileClosed: number;
+}
+
+export interface Rect {
+	x: number;
+	y: number;
+	w: number;
+	h: number;
+}

@@ -15,6 +15,43 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { HireRequest } from "../team/approval.js";
 import { departmentLabel } from "../team/department.js";
 
+/** 弹窗打开前后的外部界面钩子（例如全屏视图在弹窗期间自动收起，关闭后恢复）。 */
+export interface DialogGuard {
+	before(): void;
+	after(): void;
+}
+
+const dialogGuards = new Set<DialogGuard>();
+
+/** 注册弹窗守卫，返回注销函数。 */
+export function registerDialogGuard(guard: DialogGuard): () => void {
+	dialogGuards.add(guard);
+	return () => dialogGuards.delete(guard);
+}
+
+/** 用已注册守卫包裹交互弹窗。 */
+export async function withDialogGuard<T>(run: () => Promise<T>): Promise<T> {
+	const active = [...dialogGuards];
+	for (const guard of active) {
+		try {
+			guard.before();
+		} catch {
+			// 守卫异常不得阻断审批弹窗。
+		}
+	}
+	try {
+		return await run();
+	} finally {
+		for (const guard of active.reverse()) {
+			try {
+				guard.after();
+			} catch {
+				// 同上。
+			}
+		}
+	}
+}
+
 /** Esc 只暂缓。待批申请由运行时保存，以便用户稍后继续。 */
 export async function hireApprovalDialog(
 	ctx: ExtensionContext,
@@ -30,7 +67,7 @@ export async function hireApprovalDialog(
 	].join("\n");
 	const approve = "同意雇佣";
 	const refuse = "拒绝雇佣";
-	const decision = await ctx.ui.select(title, [approve, refuse], { signal });
+	const decision = await withDialogGuard(() => ctx.ui.select(title, [approve, refuse], { signal }));
 	if (decision === approve) return true;
 	if (decision === refuse) return false;
 	return undefined;
@@ -92,47 +129,49 @@ export async function proposePlanDialog(
 
 	const items: SelectItem[] = CHOICES.map((c) => ({ value: c.value, label: c.label, description: c.description }));
 	let onAbort: (() => void) | undefined;
-	const result = await ctx.ui.custom<PlanDialogResult>((tui, theme, _kb, done) => {
-		let list: SelectList | undefined;
-		let lines: string[] = [];
-		const finish = (decision: PlanDecision) => done(signal?.aborted ? "aborted" : decision);
-		onAbort = () => done("aborted");
-		signal?.addEventListener("abort", onAbort, { once: true });
-		if (signal?.aborted) onAbort();
+	const result = await withDialogGuard(() =>
+		ctx.ui.custom<PlanDialogResult>((tui, theme, _kb, done) => {
+			let list: SelectList | undefined;
+			let lines: string[] = [];
+			const finish = (decision: PlanDecision) => done(signal?.aborted ? "aborted" : decision);
+			onAbort = () => done("aborted");
+			signal?.addEventListener("abort", onAbort, { once: true });
+			if (signal?.aborted) onAbort();
 
-		const panel: Component & { handleInput?: (data: string) => void } = {
-			invalidate() {
-				lines = [];
-			},
-			render(width: number): string[] {
-				const themeLike = theme as unknown as ThemeLike;
-				list ??= new SelectList(items, items.length, selectTheme(themeLike));
-				list.onSelect = (item) => finish(item.value as PlanDecision);
-				// Esc = 继续聊（不是取消）：草案还在，用户想说话而已。
-				list.onCancel = () => finish("refine");
-				// 草案正文按终端高度截断：编辑器槽位放不下无限长，撑爆会擦掉滚动缓冲。
-				const rows = (tui as unknown as TUI).terminal?.rows || 24;
-				const budget = Math.max(1, rows - items.length - 8);
-				const shown = body.slice(0, body.length > budget ? budget - 1 : budget);
-				if (shown.length < body.length) shown.push(themeLike.fg("dim", "… 选「继续聊」后用 /steward plan 查看全文"));
-				lines = [
-					...boxed(shown, width, themeLike, title),
-					...list.render(width),
-					themeLike.fg("muted", "↑↓ 选择 · Enter 确认 · Esc 继续聊"),
-				];
-				return lines.map((line) => truncateToWidth(line, width, ""));
-			},
-			handleInput(data: string): void {
-				// 这里没有输入框，只有列表：Esc 直接当「继续聊」，不要落到父组件。
-				if (matchesKey(data, "escape")) {
-					finish("refine");
-					return;
-				}
-				list?.handleInput(data);
-			},
-		};
-		return panel;
-	}).finally(() => {
+			const panel: Component & { handleInput?: (data: string) => void } = {
+				invalidate() {
+					lines = [];
+				},
+				render(width: number): string[] {
+					const themeLike = theme as unknown as ThemeLike;
+					list ??= new SelectList(items, items.length, selectTheme(themeLike));
+					list.onSelect = (item) => finish(item.value as PlanDecision);
+					// Esc = 继续聊（不是取消）：草案还在，用户想说话而已。
+					list.onCancel = () => finish("refine");
+					// 草案正文按终端高度截断：编辑器槽位放不下无限长，撑爆会擦掉滚动缓冲。
+					const rows = (tui as unknown as TUI).terminal?.rows || 24;
+					const budget = Math.max(1, rows - items.length - 8);
+					const shown = body.slice(0, body.length > budget ? budget - 1 : budget);
+					if (shown.length < body.length) shown.push(themeLike.fg("dim", "… 选「继续聊」后用 /steward plan 查看全文"));
+					lines = [
+						...boxed(shown, width, themeLike, title),
+						...list.render(width),
+						themeLike.fg("muted", "↑↓ 选择 · Enter 确认 · Esc 继续聊"),
+					];
+					return lines.map((line) => truncateToWidth(line, width, ""));
+				},
+				handleInput(data: string): void {
+					// 这里没有输入框，只有列表：Esc 直接当「继续聊」，不要落到父组件。
+					if (matchesKey(data, "escape")) {
+						finish("refine");
+						return;
+					}
+					list?.handleInput(data);
+				},
+			};
+			return panel;
+		}),
+	).finally(() => {
 		if (onAbort) signal?.removeEventListener("abort", onAbort);
 	});
 

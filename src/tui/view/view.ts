@@ -1,0 +1,510 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	type Component,
+	matchesKey,
+	type OverlayHandle,
+	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import { MessageAnimator } from "./animator.js";
+import type { ViewFeed } from "./feed.js";
+import { computeLayout, type ViewLayout } from "./layout.js";
+import { filterMessages, nextFilter } from "./messages.js";
+import { createPalette, type ViewThemeLike } from "./palette.js";
+import { renderViewLines } from "./render.js";
+import { routeMessage } from "./route.js";
+import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
+import type { TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
+
+const ANIM_FRAME_MS = 50; // ~20fps（有动画或流式输出时）
+const IDLE_THROTTLE_MS = 100; // ~10fps（静止时事件触发刷新上限）
+
+export interface ViewHostBridge {
+	getCtx(): ExtensionContext | undefined;
+	getSource(): SnapshotSource | undefined;
+	isInMode(): boolean;
+	getBossUsage(): { cost: number; tokens: number };
+	getViewConfig(): ViewConfig | undefined;
+}
+
+/**
+ * 全屏团队可视化控制器。
+ *
+ * 职责：
+ * - 用 `ctx.ui.custom(..., { overlay: true, overlayOptions })` 挂载占满终端的只读全屏层；
+ * - 管理弹窗期间的 `suspend()` / `resume()`（弹窗打开前自动收起，结束后恢复）；
+ * - 在关闭/重载时干净停表，不留挂起定时器。
+ */
+export class StewardViewController {
+	private openPromise: Promise<void> | undefined;
+	private closeActive: (() => void) | undefined;
+	private overlayHandle: OverlayHandle | undefined;
+	private active = false;
+	private suspendDepth = 0;
+	private reopenAfterSuspend = false;
+
+	constructor(
+		readonly feed: ViewFeed,
+		private readonly bridge: ViewHostBridge,
+	) {}
+
+	/** 视图是否处于打开（或因弹窗临时挂起）状态。 */
+	get isOpen(): boolean {
+		return this.active || this.reopenAfterSuspend;
+	}
+
+	/** 打开全屏视图（已打开时直接复用）。 */
+	open(ctxOverride?: ExtensionContext): boolean {
+		const ctx = ctxOverride ?? this.bridge.getCtx();
+		if (!ctx || !ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
+			ctx?.ui.notify("可视化视图需要交互终端（去掉 -p）", "warning");
+			return false;
+		}
+		if (this.active) {
+			this.overlayHandle?.focus();
+			return true;
+		}
+		if (this.suspendDepth > 0) {
+			this.reopenAfterSuspend = true;
+			return true;
+		}
+		this.launchOverlay(ctx);
+		return true;
+	}
+
+	/** 立即关闭视图（并清除挂起恢复标记）。 */
+	close(): void {
+		this.reopenAfterSuspend = false;
+		this.closeActive?.();
+	}
+
+	/**
+	 * 弹窗前自动收起视图：支持嵌套计数，最外层 `resume()` 时若原本开着则自动重开。
+	 */
+	suspend(): void {
+		this.suspendDepth += 1;
+		if (this.suspendDepth === 1 && this.active) {
+			this.reopenAfterSuspend = true;
+			this.closeActive?.();
+		}
+	}
+
+	resume(): void {
+		if (this.suspendDepth <= 0) return;
+		this.suspendDepth -= 1;
+		if (this.suspendDepth === 0 && this.reopenAfterSuspend) {
+			this.reopenAfterSuspend = false;
+			const ctx = this.bridge.getCtx();
+			if (ctx && ctx.hasUI && ctx.mode === "tui") {
+				this.launchOverlay(ctx);
+			}
+		}
+	}
+
+	private launchOverlay(ctx: ExtensionContext): void {
+		this.active = true;
+		const replayMsgs = this.feed.markOpened();
+
+		const donePromise = ctx.ui
+			.custom<void>(
+				(tui, theme, _kb, done) => {
+					const component = new StewardViewComponent(
+						tui,
+						theme as unknown as ViewThemeLike,
+						this.feed,
+						this.bridge,
+						replayMsgs,
+						() => {
+							component.dispose();
+							done();
+						},
+					);
+					this.closeActive = () => {
+						component.dispose();
+						done();
+					};
+					return component;
+				},
+				{
+					overlay: true,
+					overlayOptions: () => ({
+						width: "100%",
+						maxHeight: "100%",
+						row: 0,
+						col: 0,
+						margin: 0,
+					}),
+					onHandle: (handle) => {
+						this.overlayHandle = handle;
+					},
+				},
+			)
+			.catch(() => {})
+			.finally(() => {
+				this.active = false;
+				this.closeActive = undefined;
+				this.overlayHandle = undefined;
+				this.feed.markClosed();
+			});
+		this.openPromise = donePromise;
+		void this.openPromise;
+	}
+}
+
+/** 全屏可视化 TUI 组件（单 overlay，行数固定等于终端高度，防闪烁）。 */
+export class StewardViewComponent implements Component {
+	capturesViewportInput = true;
+	private readonly animator: MessageAnimator;
+	private readonly unsubUpdate: () => void;
+	private readonly unsubMsg: () => void;
+	private timer: ReturnType<typeof setTimeout> | undefined;
+	private disposed = false;
+	private lastRenderAt = 0;
+
+	private detailId: string | undefined;
+	private detailScroll = 0;
+	private showHelp = false;
+	private lastLayout: ViewLayout | undefined;
+	private lastSnapshot: ViewSnapshot | undefined;
+
+	constructor(
+		private readonly tui: TUI,
+		private readonly theme: ViewThemeLike,
+		private readonly feed: ViewFeed,
+		private readonly bridge: ViewHostBridge,
+		replayMessages: readonly ViewMessage[],
+		private readonly onClose: () => void,
+	) {
+		const cfg = bridge.getViewConfig();
+		this.animator = new MessageAnimator(cfg?.motion === "off" ? "off" : "on");
+		this.animator.setPaused(feed.prefs.paused);
+
+		const now = Date.now();
+		for (const msg of replayMessages) {
+			this.animator.enqueue(msg, now);
+		}
+
+		this.unsubMsg = feed.onMessage((msg) => {
+			if (this.disposed) return;
+			const pathLen = this.lastLayout ? (routeMessage(this.lastLayout, msg.from, msg.to)?.points.length ?? 40) : 40;
+			this.animator.enqueue(msg, Date.now(), pathLen);
+			this.scheduleRender(true);
+		});
+
+		this.unsubUpdate = feed.onUpdate(() => {
+			if (this.disposed) return;
+			this.scheduleRender(false);
+		});
+
+		if (replayMessages.length > 0) this.scheduleRender(true);
+	}
+
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = undefined;
+		this.unsubMsg();
+		this.unsubUpdate();
+	}
+
+	invalidate(): void {}
+
+	private scheduleRender(urgent: boolean): void {
+		if (this.disposed || this.timer) return;
+		const now = Date.now();
+		const minGap = urgent ? ANIM_FRAME_MS : IDLE_THROTTLE_MS;
+		const wait = Math.max(0, minGap - (now - this.lastRenderAt));
+		this.timer = setTimeout(() => {
+			this.timer = undefined;
+			if (this.disposed) return;
+			this.tui.requestRender();
+		}, wait);
+		this.timer.unref?.();
+	}
+
+	render(width: number): string[] {
+		const now = Date.now();
+		this.lastRenderAt = now;
+		const height = Math.max(10, this.tui.terminal?.rows || 24);
+		const cfg = this.bridge.getViewConfig();
+		const ascii = Boolean(cfg?.ascii);
+		this.animator.setMotion(cfg?.motion === "off" ? "off" : "on");
+
+		const source = this.bridge.getSource();
+		if (!source) {
+			return emptyScreen(width, height, "steward 运行时尚未初始化 · 按 Esc 关闭");
+		}
+
+		const bossUsage = this.bridge.getBossUsage();
+		const snapshot = buildViewSnapshot(source, this.feed, {
+			inMode: this.bridge.isInMode(),
+			bossCost: bossUsage.cost,
+			bossTokens: bossUsage.tokens,
+			now,
+		});
+		const layout = computeLayout(snapshot, width, height, {
+			page: this.feed.prefs.page,
+			scrollY: this.feed.prefs.scrollY,
+			timelineMode: this.feed.prefs.timelineMode,
+		});
+		// 回写被边界钳制过的页码与滚动位置。
+		this.feed.prefs.page = layout.page;
+		this.feed.prefs.scrollY = layout.scrollY;
+		this.lastLayout = layout;
+		this.lastSnapshot = snapshot;
+
+		const arrows = this.animator.tick(now);
+		const palette = createPalette(this.theme, ascii);
+		const lines = renderViewLines(snapshot, layout, palette, {
+			now,
+			selectedId: this.feed.prefs.selectedId,
+			detailId: this.detailId,
+			detailScroll: this.detailScroll,
+			showHelp: this.showHelp,
+			filter: this.feed.prefs.filter,
+			timelineMode: this.feed.prefs.timelineMode,
+			timelineCursor: this.feed.prefs.timelineCursor,
+			paused: this.feed.prefs.paused,
+			arrows,
+		});
+
+		// 有活跃动画、运行中成员或闪烁告警时维持 20fps 驱动；静止时不挂定时器。
+		const hasRunningMember = snapshot.departments.some((d) => d.runningCount > 0 || d.alertCount > 0);
+		const needsLoop =
+			(!this.feed.prefs.paused && (this.animator.hasActive || arrows.length > 0)) ||
+			this.feed.hasActiveEffects(now) ||
+			hasRunningMember ||
+			snapshot.boss.state === "waiting" ||
+			snapshot.recalls.length > 0;
+		if (needsLoop && !this.disposed && !this.timer) {
+			const delay = this.animator.hasActive || arrows.length > 0 || snapshot.boss.state === "running" ? ANIM_FRAME_MS : 250;
+			this.timer = setTimeout(() => {
+				this.timer = undefined;
+				if (!this.disposed) this.tui.requestRender();
+			}, delay);
+			this.timer.unref?.();
+		}
+
+		return lines;
+	}
+
+	handleInput(data: string): void {
+		if (this.disposed) return;
+
+		if (this.showHelp) {
+			this.showHelp = false;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "?" || data === "？") {
+			this.showHelp = true;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (matchesKey(data, "escape") || data === "q" || data === "Q") {
+			if (this.detailId) {
+				this.detailId = undefined;
+				this.detailScroll = 0;
+				this.tui.requestRender();
+				return;
+			}
+			this.onClose();
+			return;
+		}
+
+		if (this.detailId) {
+			this.handleDetailInput(data);
+			return;
+		}
+
+		const prefs = this.feed.prefs;
+
+		if (matchesKey(data, "left")) {
+			if (this.lastLayout && this.lastLayout.totalPages > 1) {
+				prefs.page = Math.max(0, prefs.page - 1);
+				prefs.scrollY = 0;
+				this.tui.requestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "right")) {
+			if (this.lastLayout && this.lastLayout.totalPages > 1) {
+				prefs.page = Math.min(this.lastLayout.totalPages - 1, prefs.page + 1);
+				prefs.scrollY = 0;
+				this.tui.requestRender();
+			}
+			return;
+		}
+
+		if (matchesKey(data, "up")) {
+			if (prefs.timelineMode === "expanded") {
+				prefs.timelineCursor = Math.max(0, prefs.timelineCursor - 1);
+			} else {
+				prefs.scrollY = Math.max(0, prefs.scrollY - 1);
+			}
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "down")) {
+			if (prefs.timelineMode === "expanded") {
+				const maxIdx = Math.max(0, this.filteredMessages().length - 1);
+				prefs.timelineCursor = Math.min(maxIdx, prefs.timelineCursor + 1);
+			} else if (this.lastLayout) {
+				prefs.scrollY = Math.min(this.lastLayout.maxScrollY, prefs.scrollY + 1);
+			}
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "pageUp")) {
+			const step = Math.max(3, Math.floor((this.lastLayout?.deptArea.h ?? 10) / 2));
+			prefs.scrollY = Math.max(0, prefs.scrollY - step);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "pageDown")) {
+			const step = Math.max(3, Math.floor((this.lastLayout?.deptArea.h ?? 10) / 2));
+			prefs.scrollY = Math.min(this.lastLayout?.maxScrollY ?? 0, prefs.scrollY + step);
+			this.tui.requestRender();
+			return;
+		}
+
+		if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
+			const order = this.lastLayout?.focusOrder ?? ["boss"];
+			if (order.length > 0) {
+				const reverse = matchesKey(data, "shift+tab");
+				const idx = prefs.selectedId ? order.indexOf(prefs.selectedId) : -1;
+				if (idx === -1) {
+					prefs.selectedId = reverse ? order[order.length - 1] : order[0];
+				} else {
+					const nextIdx = reverse ? idx - 1 : idx + 1;
+					// 转完一整圈回到「无选中」，方便解除高亮。
+					prefs.selectedId = nextIdx < 0 || nextIdx >= order.length ? undefined : order[nextIdx];
+				}
+				this.tui.requestRender();
+			}
+			return;
+		}
+
+		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+			this.detailId = prefs.selectedId ?? "boss";
+			this.detailScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "t" || data === "T") {
+			prefs.timelineMode = nextTimelineMode(prefs.timelineMode);
+			prefs.timelineCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "f" || data === "F") {
+			prefs.filter = nextFilter(prefs.filter);
+			prefs.timelineCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "r" || data === "R") {
+			const list = this.filteredMessages().slice().reverse();
+			const target = prefs.timelineMode === "expanded" ? list[prefs.timelineCursor] : list[0];
+			if (target) {
+				const pathLen = this.lastLayout ? (routeMessage(this.lastLayout, target.from, target.to)?.points.length ?? 40) : 40;
+				this.animator.replay(target, Date.now(), pathLen);
+				this.tui.requestRender();
+			}
+			return;
+		}
+
+		if (matchesKey(data, "space") || data === " ") {
+			prefs.paused = !prefs.paused;
+			this.animator.setPaused(prefs.paused, Date.now());
+			this.tui.requestRender();
+			return;
+		}
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.disposed || !this.lastLayout) return undefined;
+		if (event.type === "wheel") {
+			const delta = event.wheelDelta ?? 0;
+			if (delta !== 0) {
+				if (this.detailId) {
+					this.detailScroll = Math.max(0, this.detailScroll - delta);
+				} else {
+					this.feed.prefs.scrollY = Math.max(0, Math.min(this.lastLayout.maxScrollY, this.feed.prefs.scrollY + delta));
+				}
+				this.tui.requestRender();
+				return { handled: true };
+			}
+		}
+		if (event.type === "click" && event.button === "left") {
+			if (this.showHelp) {
+				this.showHelp = false;
+				this.tui.requestRender();
+				return { handled: true };
+			}
+			const hit = hitTestCard(this.lastLayout, event.x, event.y);
+			if (hit) {
+				this.feed.prefs.selectedId = hit;
+				if ((event.clickCount ?? 1) >= 2) {
+					this.detailId = hit;
+					this.detailScroll = 0;
+				}
+				this.tui.requestRender();
+				return { handled: true };
+			}
+		}
+		return undefined;
+	}
+
+	private handleDetailInput(data: string): void {
+		if (matchesKey(data, "up")) {
+			this.detailScroll += 1;
+			this.tui.requestRender();
+		} else if (matchesKey(data, "down")) {
+			this.detailScroll = Math.max(0, this.detailScroll - 1);
+			this.tui.requestRender();
+		} else if (matchesKey(data, "pageUp")) {
+			this.detailScroll += 8;
+			this.tui.requestRender();
+		} else if (matchesKey(data, "pageDown")) {
+			this.detailScroll = Math.max(0, this.detailScroll - 8);
+			this.tui.requestRender();
+		}
+	}
+
+	private filteredMessages(): ViewMessage[] {
+		const all = this.lastSnapshot?.messages ?? this.feed.allMessages();
+		return filterMessages(all, this.feed.prefs.filter, this.feed.prefs.selectedId);
+	}
+}
+
+function nextTimelineMode(mode: TimelineMode): TimelineMode {
+	if (mode === "compact") return "expanded";
+	if (mode === "expanded") return "hidden";
+	return "compact";
+}
+
+function hitTestCard(layout: ViewLayout, col: number, row: number): string | undefined {
+	const inRect = (r: { x: number; y: number; w: number; h: number }) =>
+		col >= r.x && col < r.x + r.w && row >= r.y && row < r.y + r.h;
+	if (inRect(layout.bossCard)) return "boss";
+	for (const card of layout.cards) {
+		if (!card.isVacancy && inRect(card.rect)) return card.id;
+	}
+	return undefined;
+}
+
+function emptyScreen(width: number, height: number, message: string): string[] {
+	const out = new Array<string>(height).fill(" ".repeat(Math.max(1, width)));
+	const mid = Math.floor(height / 2);
+	const pad = Math.max(0, Math.floor((width - message.length) / 2));
+	out[mid] = " ".repeat(pad) + message;
+	return out;
+}

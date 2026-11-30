@@ -42,6 +42,7 @@ import type { StewardState } from "./inject.js";
 import { appendTaskMetric, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
+import type { VizEvent } from "../tui/view/types.js";
 import { writeRepoSkeleton } from "./repo-map.js";
 import {
 	appendBoundedNote,
@@ -184,6 +185,8 @@ export interface StewardRuntimeOptions {
 	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
 	/** 状态或团队发生变化时的钩子，用于刷面板。 */
 	onChange?: () => void;
+	/** 可选：可视化事件回调（消息路由、成员活跃度与入职/暂离动画），runtime 不碰 UI。 */
+	onViz?: (event: VizEvent) => void;
 	/** 非阻断运行时告警（例如成员模型配置回退到默认模型）。 */
 	onWarning?: (message: string) => void;
 	/** 前台 boss 当前使用的模型与思考强度：未单独配置模型/思考的成员默认跟随此值。 */
@@ -304,7 +307,16 @@ export class StewardRuntime {
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
 					if (!released.delivered) {
 						const suffix = released.remaining.length ? `（仍在途：${released.remaining.join("、")}）` : "";
-						void this.replyToManager(actor, `等待到期${suffix}，请检查当前进度并继续。`);
+						const wakeText = `等待到期${suffix}，请检查当前进度并继续。`;
+						this.emitViz({
+							kind: "message",
+							from: "system",
+							to: sender.name,
+							toLabel: sender.codename,
+							messageKind: "system",
+							summary: wakeText,
+						});
+						void this.replyToManager(actor, wakeText);
 					}
 				} else if (event.kind === "delegate") {
 					void this.handleDelegate(actor, event);
@@ -318,6 +330,15 @@ export class StewardRuntime {
 								notesFile(this.paths, target.name),
 								`${event.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
 							);
+							this.emitViz({
+								kind: "message",
+								from: sender.name,
+								fromLabel: sender.codename,
+								to: target.name,
+								toLabel: target.codename,
+								messageKind: "note",
+								summary: event.text,
+							});
 							result = `笔记已记下，会随下一次给 ${target.name} 的活带过去。`;
 						} catch (error) {
 							result = `笔记无法保存：${(error as Error).message}`;
@@ -333,6 +354,14 @@ export class StewardRuntime {
 				this.releaseWaitBarrier(member, "interrupted", true);
 			}
 			if (event.kind === "log" && event.level === "warning" && typeof event.text === "string") {
+				this.emitViz({
+					kind: "message",
+					from: "system",
+					to: member,
+					toLabel: active.codename,
+					messageKind: "system",
+					summary: event.text,
+				});
 				this.options.onWarning?.(event.text);
 				return;
 			}
@@ -346,6 +375,9 @@ export class StewardRuntime {
 					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] usage 丢弃（${member}）:`, (error as Error)?.message);
 				}
 				return;
+			}
+			if (event.kind === "text_delta" || event.kind === "tool_start" || event.kind === "tool_end") {
+				this.emitViz({ kind: "member_activity", name: member });
 			}
 			this.tracker.observe(member, event);
 		});
@@ -586,6 +618,17 @@ export class StewardRuntime {
 					if (stillCurrent?.name !== manager.name || stillCurrent.generation !== manager.generation) continue;
 					// 锁被别的实例占着时消息还在盘上，不能先把它当成投递完成。
 					if (!acknowledgeHandover(this.paths, department, item.id)) break;
+					this.emitViz({
+						kind: "message",
+						from: `dept:${department}`,
+						fromLabel: `${department}收件箱`,
+						to: manager.name,
+						toLabel: manager.codename,
+						messageKind: "handover",
+						taskId: item.taskId,
+						department,
+						summary: item.text,
+					});
 					delivered += 1;
 				} catch {
 					break;
@@ -864,6 +907,9 @@ export class StewardRuntime {
 			this.wire(member);
 			this.tracker.markAlive(member.name);
 		}
+		if (result.members.length > 0) {
+			this.emitViz({ kind: "roster_event", action: "hired", names: result.members.map((m) => m.name) });
+		}
 		this.options.onChange?.();
 		return result;
 	}
@@ -1054,6 +1100,7 @@ export class StewardRuntime {
 				this.pool.forget(member.name);
 				this.tracker.drop(member.name);
 			}
+			this.emitViz({ kind: "roster_event", action: "fired", names: fired.map((m) => m.name) });
 			this.options.onChange?.();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			return { ok: true, message: [
@@ -1118,6 +1165,7 @@ export class StewardRuntime {
 				this.pool.forget(member.name);
 				this.tracker.drop(member.name);
 			}
+			this.emitViz({ kind: "roster_event", action: "fired", names: fired.map((m) => m.name) });
 			this.options.onChange?.();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			return {
@@ -1183,6 +1231,9 @@ export class StewardRuntime {
 		for (const member of restored) {
 			this.wire(member);
 			this.tracker.markAlive(member.name);
+		}
+		if (restored.length > 0) {
+			this.emitViz({ kind: "roster_event", action: "recalled", names: restored.map((m) => m.name) });
 		}
 		this.options.onChange?.();
 		const who = restored.map((m) => `${m.codename}(${m.name})`).join("、");
@@ -1335,10 +1386,21 @@ export class StewardRuntime {
 	 * 两边都做会跑两遍。
 	 */
 	private handleRackCrash(members: string[]): void {
+		const affected: string[] = [];
 		for (const member of members) {
 			if (!this.team.members[member]) continue;
 			// 受影响成员（进程里已经开过会话的那批）先标 dead，等重放 spawn 成功后恢复 idle。
 			this.tracker.markDead(member);
+			affected.push(this.codenameOf(member));
+		}
+		if (affected.length > 0) {
+			this.emitViz({
+				kind: "message",
+				from: "system",
+				to: "boss",
+				messageKind: "system",
+				summary: `成员进程中断并重拉：${affected.join("、")}`,
+			});
 		}
 		this.options.onChange?.();
 	}
@@ -1362,6 +1424,19 @@ export class StewardRuntime {
 			throw new Error(`任务 ${taskId} 已存在`);
 		}
 		const warnings = this.collectFileOverlapWarnings(target, opts.files);
+		const isUserDirect = opts.sender === "user" && !opts.assigner;
+		const fromId = isUserDirect ? "user" : (opts.assigner ?? "boss");
+		const fromLabel = isUserDirect ? "你" : fromId === "boss" ? "boss" : this.codenameOf(fromId);
+		this.emitViz({
+			kind: "message",
+			from: fromId,
+			fromLabel,
+			to: target,
+			toLabel: this.codenameOf(target),
+			messageKind: isUserDirect ? "user" : "assign",
+			taskId,
+			summary: text,
+		});
 		void this.acceptTask(
 			taskId,
 			this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files),
@@ -1783,6 +1858,17 @@ export class StewardRuntime {
 				: "";
 		if (!this.closing) {
 			const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
+			this.emitViz({
+				kind: "message",
+				from: target,
+				fromLabel: this.codenameOf(target),
+				to: route,
+				toLabel: route === "boss" ? "boss" : this.codenameOf(route),
+				messageKind: "receipt",
+				ok: !error,
+				taskId,
+				summary: error ? `失败：${error}` : summary,
+			});
 			this.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}`, {
 				from: this.codenameOf(target),
 				taskId,
@@ -1888,6 +1974,15 @@ export class StewardRuntime {
 		const taskLabel = status.taskId ? `（任务 ${status.taskId}）` : "";
 		const text = `成员 ${member.codename} 可能卡住了${taskLabel}：${status.note ?? "长时间没有进展"}。请检查任务是否仍在执行。`;
 		if (route === "boss") this.planState.pushStall(text);
+		this.emitViz({
+			kind: "message",
+			from: "system",
+			to: route,
+			toLabel: route === "boss" ? "boss" : this.codenameOf(route),
+			messageKind: "system",
+			taskId: status.taskId,
+			summary: text,
+		});
 		this.deliverReceipt(route, messageFrom("steward", text), {
 			from: "steward",
 			taskId: status.taskId,
@@ -1961,6 +2056,16 @@ export class StewardRuntime {
 			this.announceToBoss(`${item.text}\n\n[交接] 「${department}」的交接框暂时打不开（${(error as Error).message}），这条消息先交给你处理。`);
 			return;
 		}
+		this.emitViz({
+			kind: "message",
+			from: "system",
+			to: "boss",
+			messageKind: "system",
+			department,
+			summary: saved
+				? `交接入库「${department}」(${saved.id})：${item.from}`
+				: `收件人不可用，交接兜底转给 boss：${item.from}`,
+		});
 		this.announceToBoss(saved
 			? `${item.text}\n\n[交接] 消息已保存到「${department}」（${saved.id}），将交给现任部长。`
 			: `${item.text}\n\n[交接] 收件人当前不可用，这条消息交给你处理。`);
@@ -1986,6 +2091,15 @@ export class StewardRuntime {
 		const path = notesFile(this.paths, name);
 		mkdirSync(this.paths.notes, { recursive: true });
 		writeFileSync(path, content, "utf8");
+		this.emitViz({
+			kind: "message",
+			from: "boss",
+			fromLabel: "boss",
+			to: name,
+			toLabel: this.codenameOf(name),
+			messageKind: "note",
+			summary: content,
+		});
 		return path;
 	}
 
@@ -2004,12 +2118,32 @@ export class StewardRuntime {
 		const escalate = event.escalate && (sender.role === "reviewer" || sender.role === "planner");
 		const from = sender.codename;
 		if (escalate || !sender.department || sender.role === "manager") {
+			this.emitViz({
+				kind: "message",
+				from: sender.name,
+				fromLabel: from,
+				to: "boss",
+				toLabel: "boss",
+				messageKind: escalate ? "escalate" : "report",
+				department: sender.department || undefined,
+				summary: event.text,
+			});
 			this.announceToBoss(`[reply from ${from}] (${escalate ? "越级上报" : "上报给 boss"})\n${event.text}`, true);
 			return;
 		}
 		const department = sender.department;
 		const to = upOf(this.team, sender);
 		const recipient = to === "boss" || this.stoppingMembers.has(to) ? undefined : this.team.members[to];
+		this.emitViz({
+			kind: "message",
+			from: sender.name,
+			fromLabel: from,
+			to: recipient?.name ?? `dept:${department}`,
+			toLabel: recipient?.codename ?? `${department}收件箱`,
+			messageKind: "report",
+			department,
+			summary: event.text,
+		});
 		const item = {
 			kind: "report" as const,
 			from,
@@ -2243,6 +2377,16 @@ export class StewardRuntime {
 		const taskId = status?.taskId;
 		if (status?.state === "waiting" && taskId && this.pending.get(taskId)?.target === target) {
 			this.assertOpen(target);
+			this.emitViz({
+				kind: "message",
+				from: "user",
+				fromLabel: "你",
+				to: target,
+				toLabel: this.codenameOf(target),
+				messageKind: "user",
+				taskId,
+				summary: text,
+			});
 			await this.pool.insert(target, messageFrom("user", text));
 			return { taskId, target, reply: "", reportPath: reportFile(this.paths, taskId) };
 		}
@@ -2451,6 +2595,27 @@ export class StewardRuntime {
 		const path = writeBoard(this.paths, content);
 		this.options.onChange?.();
 		return path;
+	}
+
+	/** 供可视化快照读取当前在途任务的只读摘要。 */
+	pendingTaskSummaries(): Map<string, { target: string; text: string; assigner?: string }> {
+		const out = new Map<string, { target: string; text: string; assigner?: string }>();
+		for (const [taskId, job] of this.pending) {
+			out.set(taskId, {
+				target: job.target,
+				text: job.text,
+				...(job.assigner ? { assigner: job.assigner } : {}),
+			});
+		}
+		return out;
+	}
+
+	private emitViz(event: VizEvent): void {
+		try {
+			this.options.onViz?.(event);
+		} catch {
+			// 可视化回调异常不得干扰主任务流程。
+		}
 	}
 
 	/** 面板数据：一行一个成员。 */

@@ -3,6 +3,7 @@ import { stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/pa
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { Role } from "../team/types.js";
+import { withDialogGuard } from "../tui/dialog.js";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import type { StewardCommandDeps } from "./steward.js";
 
@@ -168,9 +169,11 @@ export async function handleClearCommand(deps: StewardCommandDeps): Promise<void
 		return true;
 	};
 	if (retainWorktrees()) return;
-	const ok = await ctx.ui.confirm(
-		"清除全部 steward 设定？",
-		`将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`,
+	const ok = await withDialogGuard(() =>
+		ctx.ui.confirm(
+			"清除全部 steward 设定？",
+			`将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`,
+		),
 	);
 	if (!ok) {
 		ctx.ui.notify("已取消，什么都没删", "info");

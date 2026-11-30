@@ -1,0 +1,982 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { roleLabel } from "../../rack/rack-protocol.js";
+import type { ActiveArrowState } from "./animator.js";
+import { type BorderStyle, Canvas, type CellStyle } from "./canvas.js";
+import type { CardPlacement, ViewLayout } from "./layout.js";
+import {
+	filterLabel,
+	filterMessages,
+	formatClock,
+	formatCost,
+	formatDuration,
+	formatShortDuration,
+	formatTokens,
+	isMessageRelated,
+	messageKindLabel,
+} from "./messages.js";
+import { renderSparkline, type ViewPalette } from "./palette.js";
+import { pathSegmentChar, routeMessage } from "./route.js";
+import type {
+	MemberView,
+	Rect,
+	TimelineMode,
+	ViewFilter,
+	ViewMessage,
+	ViewSnapshot,
+} from "./types.js";
+
+export interface RenderState {
+	now: number;
+	selectedId: string | undefined;
+	detailId: string | undefined;
+	detailScroll: number;
+	showHelp: boolean;
+	filter: ViewFilter;
+	timelineMode: TimelineMode;
+	timelineCursor: number;
+	paused: boolean;
+	arrows: readonly ActiveArrowState[];
+}
+
+/** 把视图快照、布局与活跃箭头渲染到二维字符画布，返回固定行数 ANSI 文本。 */
+export function renderViewToCanvas(
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+): Canvas {
+	const canvas = new Canvas(layout.width, layout.height);
+	const allDeptNames = snapshot.departments.map((d) => d.name).filter(Boolean);
+
+	// 收集起飞高亮与抵达闪烁的目标集合。
+	const glowingIds = new Set<string>();
+	const flashingIds = new Set<string>();
+	for (const arrow of state.arrows) {
+		if (!passesFilter(arrow.msg, state.filter, state.selectedId)) continue;
+		if (arrow.sourceGlow) glowingIds.add(arrow.msg.from);
+		if (arrow.targetFlash) flashingIds.add(arrow.msg.to);
+	}
+
+	drawTopBar(canvas, snapshot, layout, palette, state);
+	drawTopNodes(canvas, snapshot, layout, palette, state, glowingIds, flashingIds);
+	drawBusLine(canvas, layout, palette);
+
+	if (state.detailId) {
+		drawDetailPane(canvas, snapshot, layout, palette, state, allDeptNames);
+	} else if (layout.mode === "list") {
+		drawListMode(canvas, snapshot, layout, palette, state, allDeptNames);
+	} else {
+		drawDepartments(canvas, snapshot, layout, palette, state, allDeptNames, glowingIds, flashingIds);
+		drawArrows(canvas, layout, palette, state);
+	}
+
+	if (layout.recallBar) drawRecallBar(canvas, snapshot, layout.recallBar, palette, state.now);
+	if (layout.timelineRect) drawTimeline(canvas, snapshot, layout.timelineRect, palette, state);
+	drawBottomBar(canvas, layout, palette, state);
+
+	if (state.showHelp) drawHelpOverlay(canvas, layout, palette);
+
+	return canvas;
+}
+
+export function renderViewLines(
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+): string[] {
+	return renderViewToCanvas(snapshot, layout, palette, state).toLines();
+}
+
+function passesFilter(msg: ViewMessage, filter: ViewFilter, selectedId: string | undefined): boolean {
+	if (filter === "no-system") return msg.kind !== "system";
+	if (filter === "work") return msg.kind === "assign" || msg.kind === "receipt" || msg.kind === "report" || msg.kind === "escalate";
+	if (filter === "selected" && selectedId) return isMessageRelated(msg, selectedId);
+	return true;
+}
+
+function phaseLabel(phase: string): string {
+	switch (phase) {
+		case "drafting":
+			return "草案中";
+		case "confirmed":
+			return "已确认";
+		case "cancelled":
+			return "已取消";
+		default:
+			return "空闲";
+	}
+}
+
+function drawTopBar(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+): void {
+	const { w } = layout.topBar;
+	const borderStyle = palette.style("borderMuted");
+	const hChar = palette.ascii ? "-" : "─";
+	canvas.setCell(0, 0, palette.ascii ? "+" : "╭", borderStyle);
+	canvas.drawHLine(1, 0, Math.max(0, w - 2), hChar, borderStyle);
+	canvas.setCell(w - 1, 0, palette.ascii ? "+" : "╮", borderStyle);
+
+	const rightText = ` ${formatCost(snapshot.totalCost)} · ${formatTokens(snapshot.totalTokens)} ${hChar} ${formatClock(state.now)} `;
+	const rightW = Math.min(visibleWidth(rightText), Math.floor(w / 2));
+	const rightX = Math.max(2, w - 1 - rightW);
+	canvas.drawText(rightX, 0, rightText, palette.style("muted"), rightW, false, palette.ascii);
+
+	let x = 2;
+	const maxLeftX = Math.max(x, rightX - 1);
+	x += canvas.drawText(x, 0, ` pi-steward · ${snapshot.project} `, palette.style("accent", { bold: true }), maxLeftX - x, true, palette.ascii);
+
+	if (snapshot.taskTitle && x + 6 < maxLeftX) {
+		const taskStr = `${hChar} ${snapshot.taskTitle} (${phaseLabel(snapshot.draftPhase)}) `;
+		x += canvas.drawText(x, 0, taskStr, palette.style("text"), maxLeftX - x, true, palette.ascii);
+	}
+
+	if (snapshot.alertCount > 0 && x + 5 < maxLeftX) {
+		const blink = Math.floor(state.now / 500) % 2 === 0;
+		const alertIcon = palette.ascii ? "!" : "⚠";
+		const alertStyle = palette.style("warning", { bold: true, inverse: blink });
+		x += canvas.drawText(x, 0, ` ${alertIcon}${snapshot.alertCount} `, alertStyle, maxLeftX - x, false, palette.ascii);
+	}
+
+	if (state.paused && x + 6 < maxLeftX) {
+		canvas.drawText(x, 0, " [暂停] ", palette.style("warning"), maxLeftX - x, false, palette.ascii);
+	}
+}
+
+function drawTopNodes(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+	glowingIds: ReadonlySet<string>,
+	flashingIds: ReadonlySet<string>,
+): void {
+	const { userNode, bossCard, systemNode, mode } = layout;
+
+	// 左上「(你)」节点。
+	if (mode !== "list" && userNode.w >= 4) {
+		const userGlow = glowingIds.has("user");
+		const style = userGlow ? palette.style("text", { bold: true, inverse: true }) : palette.style("text", { bold: true });
+		canvas.drawText(userNode.x, userNode.y, "(你)", style, userNode.w, false, palette.ascii);
+	}
+
+	// 右上「⚙ steward」系统节点（专用系统配色）。
+	if (mode !== "list" && systemNode.w >= 4) {
+		const sysActive = glowingIds.has("system") || flashingIds.has("system");
+		const style = palette.systemStyle({ bold: true, inverse: sysActive });
+		const label = systemNode.w >= 10 ? `${palette.icons.system} steward` : `${palette.icons.system} sys`;
+		canvas.drawText(systemNode.x, systemNode.y, label, style, systemNode.w, true, palette.ascii);
+	}
+
+	// 居中 BOSS 卡。
+	const boss = snapshot.boss;
+	const selected = state.selectedId === "boss";
+	const glow = glowingIds.has("boss");
+	const flash = flashingIds.has("boss");
+	const borderStyle: CellStyle = flash
+		? palette.style("warning", { bold: true, inverse: true })
+		: glow || selected
+			? palette.style("warning", { bold: true })
+			: palette.style("warning");
+	const borderKind: BorderStyle = selected ? "heavy" : "rounded";
+
+	let stateText: string;
+	let stateStyle: CellStyle;
+	if (!boss.inMode) {
+		stateText = "未在 steward 模式";
+		stateStyle = palette.style("muted");
+	} else if (boss.state === "running") {
+		const spinIdx = Math.floor(state.now / 100) % palette.icons.spinner.length;
+		const dur = boss.runStartedAt ? ` ${formatDuration(state.now - boss.runStartedAt)}` : "";
+		stateText = `${palette.icons.spinner[spinIdx]!} 思考中${dur}`;
+		stateStyle = palette.style("success", { bold: true });
+	} else if (boss.state === "waiting") {
+		const remain = boss.waitUntil ? Math.max(0, boss.waitUntil - state.now) : 0;
+		const waitIcon = palette.ascii ? "~" : "◌";
+		stateText = remain > 0 ? `${waitIcon} 等待 ${formatDuration(remain)}` : `${waitIcon} 等待回执`;
+		stateStyle = palette.style("accent");
+	} else {
+		const idleIcon = palette.ascii ? "o" : "○";
+		const idleMs = Math.max(0, state.now - boss.lastEventAt);
+		stateText = `${idleIcon} 空闲 ${formatShortDuration(idleMs)}`;
+		stateStyle = palette.style("dim");
+	}
+
+	const shortModel = boss.model ? boss.model.split("/").pop() : undefined;
+	const titleParts = [`${palette.icons.boss} BOSS`];
+	if (shortModel) titleParts.push(shortModel);
+	const rightTitle = boss.pendingHint ? `${palette.icons.pending} ${boss.pendingHint}` : stateText;
+	const rightStyle = boss.pendingHint ? palette.style("warning", { bold: true }) : stateStyle;
+
+	canvas.drawBox(bossCard.x, bossCard.y, bossCard.w, bossCard.h, borderStyle, {
+		kind: borderKind,
+		title: ` ${titleParts.join(" · ")} `,
+		titleStyle: palette.style("warning", { bold: true }),
+		rightTitle: ` ${rightTitle} `,
+		rightTitleStyle: rightStyle,
+		fill: true,
+		ascii: palette.ascii,
+	});
+
+	const innerX = bossCard.x + 2;
+	const innerW = Math.max(1, bossCard.w - 4);
+	const bodyRows = Math.max(0, bossCard.h - 2);
+	if (bodyRows === 0) return;
+
+	// 当有 pendingHint 占了右上角时，把状态放进第一行；或有工具调用时显示工具行。
+	let rowOffset = 0;
+	if ((boss.currentTool || boss.pendingHint) && bodyRows >= 2) {
+		const parts: string[] = [];
+		if (boss.pendingHint) parts.push(stateText);
+		if (boss.currentTool) parts.push(`${palette.icons.tool} ${boss.currentTool}`);
+		const line = parts.join("  ");
+		canvas.drawText(
+			innerX,
+			bossCard.y + 1,
+			line,
+			boss.currentTool ? palette.style("accent") : stateStyle,
+			innerW,
+			true,
+			palette.ascii,
+		);
+		rowOffset = 1;
+	}
+
+	const outputRows = bodyRows - rowOffset;
+	const bubble = snapshot.bubbles.boss;
+	const lines: string[] = [];
+	for (const line of boss.recent) lines.push(line);
+	if (boss.liveTail) {
+		const cursor = boss.state === "running" && Math.floor(state.now / 400) % 2 === 0 ? (palette.ascii ? "_" : "▍") : "";
+		lines.push(boss.liveTail + cursor);
+	}
+	const tailLines = lines.slice(-outputRows);
+
+	for (let i = 0; i < outputRows; i++) {
+		const y = bossCard.y + 1 + rowOffset + i;
+		if (i === outputRows - 1 && bubble && bubble.expiresAt > state.now) {
+			const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
+			const text = `${msgVis.headChar} ${bubble.msg.fromLabel}: ${bubble.msg.summary}`;
+			canvas.drawText(innerX, y, text, msgVis.style, innerW, true, palette.ascii);
+			continue;
+		}
+		const text = tailLines[i];
+		if (!text) {
+			if (i === 0 && tailLines.length === 0) {
+				const hint = boss.state === "running" ? "正在思考…" : "等待指令…";
+				canvas.drawText(innerX, y, hint, palette.style("dim"), innerW, true, palette.ascii);
+			}
+			continue;
+		}
+		const isTool = text.startsWith("▸ ");
+		const isLast = i === tailLines.length - 1;
+		const st = isTool ? palette.style("accent") : isLast ? palette.style("text") : palette.style("dim");
+		canvas.drawText(innerX, y, text, st, innerW, true, palette.ascii);
+	}
+}
+
+function drawBusLine(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
+	if (layout.busY === undefined) return;
+	const y = layout.busY;
+	const busChar = palette.ascii ? "=" : "═";
+	const busStyle = palette.style("borderMuted", { dim: true });
+	canvas.drawHLine(1, y, Math.max(0, layout.width - 2), busChar, busStyle);
+	const label = " 消息总线 ";
+	if (layout.width >= 30) {
+		const lx = Math.max(2, layout.width - visibleWidth(label) - 4);
+		canvas.drawText(lx, y, label, palette.style("dim"), visibleWidth(label), false, palette.ascii);
+	}
+}
+
+function drawDepartments(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+	allDeptNames: readonly string[],
+	glowingIds: ReadonlySet<string>,
+	flashingIds: ReadonlySet<string>,
+): void {
+	if (snapshot.departments.length === 0) {
+		const msg = "还没有成员 · 对 boss 下达任务并确认编制计划后即可组建团队";
+		const cx = Math.max(2, Math.floor((layout.width - visibleWidth(msg)) / 2));
+		const cy = layout.deptArea.y + Math.floor(layout.deptArea.h / 2);
+		canvas.drawText(cx, cy, msg, palette.style("muted"), layout.deptArea.w, true, palette.ascii);
+		return;
+	}
+
+	const hDash = palette.ascii ? "-" : "┄";
+	for (const col of layout.columns) {
+		const deptStyle = palette.deptStyle(col.dept.name, allDeptNames, { bold: true });
+		const parts = [`${col.dept.label} ${col.dept.members.length}人`];
+		if (col.dept.runningCount > 0) parts.push(`${palette.ascii ? "*" : "●"}${col.dept.runningCount}`);
+		if (col.dept.alertCount > 0) parts.push(`${palette.ascii ? "!" : "⚠"}${col.dept.alertCount}`);
+		const header = ` ${parts.join(" ")} `;
+		canvas.drawHLine(col.x, col.headerY, col.w, hDash, palette.deptStyle(col.dept.name, allDeptNames, { dim: true }));
+		canvas.drawText(col.x + 1, col.headerY, header, deptStyle, Math.max(1, col.w - 2), true, palette.ascii);
+	}
+
+	// 部门分页角标（右上角）。
+	if (layout.totalPages > 1) {
+		const pageLabel = palette.ascii
+			? ` < ${layout.page + 1}/${layout.totalPages} > `
+			: ` ‹ ${layout.page + 1}/${layout.totalPages} › `;
+		const pw = visibleWidth(pageLabel);
+		canvas.drawText(
+			Math.max(1, layout.width - pw - 1),
+			layout.deptArea.y,
+			pageLabel,
+			palette.style("accent", { bold: true }),
+			pw,
+			false,
+			palette.ascii,
+		);
+	}
+
+	// 纵向滚动提示。
+	if (layout.maxScrollY > 0) {
+		const scrollTag = ` ${layout.scrollY > 0 ? "↑" : ""}${layout.scrollY < layout.maxScrollY ? "↓" : ""} `;
+		const sw = visibleWidth(scrollTag);
+		canvas.drawText(
+			Math.max(1, layout.width - sw - 1),
+			layout.deptArea.y + layout.deptArea.h - 1,
+			scrollTag,
+			palette.style("dim"),
+			sw,
+			false,
+			palette.ascii,
+		);
+	}
+
+	for (const card of layout.cards) {
+		if (card.isVacancy) {
+			drawVacancyCard(canvas, card, palette, allDeptNames);
+		} else if (card.member) {
+			drawMemberCard(
+				canvas,
+				card,
+				card.member,
+				snapshot,
+				layout,
+				palette,
+				state,
+				allDeptNames,
+				glowingIds,
+				flashingIds,
+			);
+		}
+	}
+}
+
+function drawVacancyCard(
+	canvas: Canvas,
+	card: CardPlacement,
+	palette: ViewPalette,
+	allDeptNames: readonly string[],
+): void {
+	const style = palette.deptStyle(card.deptName, allDeptNames, { dim: true });
+	const { x, y, w, h } = card.rect;
+	canvas.drawBox(x, y, w, h, style, { kind: "dashed", fill: true, ascii: palette.ascii });
+	const count = card.handoverCount ?? 0;
+	const text = count > 0 ? `部长空缺 · ${count} 条待交接` : "部长空缺";
+	const row = y + Math.floor(h / 2);
+	canvas.drawText(x + 2, row, text, palette.style("warning", { dim: count === 0 }), Math.max(1, w - 4), true, palette.ascii);
+}
+
+function drawMemberCard(
+	canvas: Canvas,
+	card: CardPlacement,
+	member: MemberView,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+	allDeptNames: readonly string[],
+	glowingIds: ReadonlySet<string>,
+	flashingIds: ReadonlySet<string>,
+): void {
+	const tr = snapshot.transitions[member.name];
+	let { x, y, w, h } = card.rect;
+
+	// 失联抖动一次（左右偏移 1 列，前 240ms 内每 60ms 切一次）。
+	if (tr?.kind === "dead") {
+		const elapsed = state.now - tr.startedAt;
+		if (elapsed < 240) {
+			const phase = Math.floor(elapsed / 60);
+			const dx = phase % 2 === 0 ? 1 : -1;
+			x = Math.max(0, Math.min(layout.width - w, x + dx));
+		}
+	}
+	// 入职展开动画：前 240ms 逐行露出。
+	if (tr?.kind === "enter") {
+		const progress = Math.min(1, (state.now - tr.startedAt) / 240);
+		h = Math.max(2, Math.ceil(h * progress));
+	}
+
+	const stVis = palette.stateVisual(member.state);
+	const selected = state.selectedId === member.name;
+	const glow = glowingIds.has(member.name);
+	const flash = flashingIds.has(member.name);
+	const deptBorder = palette.deptStyle(member.department, allDeptNames);
+
+	// 紧凑模式：2 行卡片。
+	if (layout.mode === "compact") {
+		const barStyle = stVis.borderOverride ?? (selected ? palette.style("accent", { bold: true }) : deptBorder);
+		const bar = palette.ascii ? "|" : "▌";
+		canvas.setCell(x, y, bar, barStyle);
+		canvas.setCell(x, y + 1, bar, barStyle);
+
+		const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
+		const mgrTag = card.isManager ? `${palette.icons.manager} ` : "";
+		const toolStr = member.currentTool ? ` ${palette.icons.tool}${member.currentTool}` : "";
+		const head = `${icon} ${mgrTag}${member.codename}·${roleLabel(member.role)}${toolStr}`;
+		const headStyle: CellStyle = flash
+			? { ...deptBorder, bold: true, inverse: true }
+			: selected
+				? { ...deptBorder, bold: true }
+				: stVis.style;
+		canvas.drawText(x + 2, y, head, headStyle, Math.max(1, w - 2), true, palette.ascii);
+
+		const bubble = snapshot.bubbles[member.name];
+		if (bubble && bubble.expiresAt > state.now) {
+			const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
+			canvas.drawText(x + 2, y + 1, `${msgVis.headChar} ${bubble.msg.fromLabel}: ${bubble.msg.summary}`, msgVis.style, Math.max(1, w - 2), true, palette.ascii);
+		} else {
+			const line = latestMemberLine(member);
+			canvas.drawText(x + 2, y + 1, line || stVis.label, palette.style("dim"), Math.max(1, w - 2), true, palette.ascii);
+		}
+		return;
+	}
+
+	// 标准 / 宽屏模式：带边框卡片。
+	let borderStyle: CellStyle = deptBorder;
+	let borderKind: BorderStyle = "single";
+
+	if (member.state === "stuck") {
+		const blink = Math.floor(state.now / 500) % 2 === 0;
+		borderStyle = palette.style("warning", { bold: true, dim: !blink });
+	} else if (stVis.borderOverride) {
+		borderStyle = stVis.borderOverride;
+		if (stVis.dashed) borderKind = "dashed";
+	} else if (member.state === "idle") {
+		borderStyle = palette.deptStyle(member.department, allDeptNames, { dim: true });
+	}
+
+	if (selected) {
+		borderKind = "heavy";
+		borderStyle = { ...borderStyle, bold: true, dim: false };
+	}
+	if (glow) {
+		borderStyle = { ...borderStyle, bold: true, dim: false };
+	}
+	if (flash) {
+		borderStyle = { ...borderStyle, bold: true, inverse: true, dim: false };
+	}
+
+	const mgrPrefix = card.isManager ? `${palette.icons.manager} ` : "";
+	const namePart = w >= 28 && member.codename !== member.name ? `${member.codename} ${member.name}` : member.codename;
+	const title = ` ${mgrPrefix}${namePart} · ${roleLabel(member.role)} `;
+
+	canvas.drawBox(x, y, w, h, borderStyle, {
+		kind: borderKind,
+		title,
+		titleStyle: selected ? { ...deptBorder, bold: true } : palette.roleStyle(member.role),
+		fill: true,
+		ascii: palette.ascii,
+	});
+
+	const innerX = x + 2;
+	const innerW = Math.max(1, w - 4);
+	if (h < 3) return;
+
+	// 行 1：状态 + 时长 + 当前工具。
+	const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
+	const durStr = memberDuration(member, state.now);
+	let statusLine = `${icon} ${stVis.label}`;
+	if (durStr) statusLine += ` ${durStr}`;
+	if (member.state === "waiting" && member.pendingReplies?.length) {
+		statusLine += ` 等${member.pendingReplies.length}回执`;
+	} else if (member.currentTool) {
+		statusLine += ` ${palette.icons.tool} ${member.currentTool}`;
+	} else if (member.note && (member.state === "stuck" || member.state === "dead" || member.state === "interrupted")) {
+		statusLine += ` ${member.note}`;
+	}
+	canvas.drawText(innerX, y + 1, statusLine, stVis.style, innerW, true, palette.ascii);
+
+	if (h < 4) return;
+
+	// 中间输出行（标准 1 行，宽屏 3 行）与 3 秒抵达气泡。
+	const hasFooter = h >= 5;
+	const outputRows = Math.max(1, h - 2 - 1 - (hasFooter ? 1 : 0));
+	const bubble = snapshot.bubbles[member.name];
+	const outputLines = recentMemberLines(member, outputRows);
+
+	for (let i = 0; i < outputRows; i++) {
+		const ry = y + 2 + i;
+		if (i === outputRows - 1 && bubble && bubble.expiresAt > state.now) {
+			const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
+			const text = `${msgVis.headChar} ${bubble.msg.fromLabel}: ${bubble.msg.summary}`;
+			canvas.drawText(innerX, ry, text, msgVis.style, innerW, true, palette.ascii);
+			continue;
+		}
+		const line = outputLines[i];
+		if (!line) continue;
+		const isLast = i === outputLines.length - 1 && member.state === "running";
+		canvas.drawText(innerX, ry, line, isLast ? palette.style("text") : palette.style("dim"), innerW, true, palette.ascii);
+	}
+
+	// 底栏：worktree / taskId / 费用 / 火花线（宽屏）。
+	if (hasFooter) {
+		const footerY = y + h - 2;
+		const leftParts: string[] = [];
+		if (member.worktreeBranch) leftParts.push(`${palette.icons.worktree} ${member.worktreeBranch}`);
+		if (member.taskId) leftParts.push(member.taskId);
+		if (member.cost > 0) leftParts.push(formatCost(member.cost));
+		const leftText = leftParts.join(" · ");
+
+		const showSpark = layout.mode === "wide" && innerW >= 24;
+		if (showSpark) {
+			const spark = renderSparkline(member.activity, palette.icons);
+			const sparkW = visibleWidth(spark);
+			const leftAvail = Math.max(0, innerW - sparkW - 2);
+			if (leftAvail > 0 && leftText) {
+				canvas.drawText(innerX, footerY, leftText, palette.style("dim"), leftAvail, true, palette.ascii);
+			}
+			canvas.drawText(innerX + innerW - sparkW, footerY, spark, deptBorder, sparkW, false, palette.ascii);
+		} else if (leftText) {
+			canvas.drawText(innerX, footerY, leftText, palette.style("dim"), innerW, true, palette.ascii);
+		}
+	}
+}
+
+function drawListMode(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+	allDeptNames: readonly string[],
+): void {
+	if (layout.cards.length === 0) {
+		canvas.drawText(layout.deptArea.x, layout.deptArea.y, "暂无成员", palette.style("muted"), layout.deptArea.w, true, palette.ascii);
+		return;
+	}
+	for (const card of layout.cards) {
+		const member = card.member;
+		if (!member) continue;
+		const { x, y, w } = card.rect;
+		const stVis = palette.stateVisual(member.state);
+		const selected = state.selectedId === member.name;
+		const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
+		const deptTag = member.department ? `[${member.department}]` : "[直属]";
+		const bubble = snapshot.bubbles[member.name];
+
+		let rightStr = "";
+		let rightStyle = palette.style("dim");
+		if (bubble && bubble.expiresAt > state.now) {
+			const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
+			rightStr = ` ${palette.icons.arrow.left} 来自 ${bubble.msg.fromLabel}`;
+			rightStyle = msgVis.style;
+		}
+		const rightW = rightStr ? Math.min(visibleWidth(rightStr), Math.floor(w / 2)) : 0;
+		const leftW = Math.max(1, w - rightW);
+
+		const prefix = `${selected ? ">" : " "}${icon} ${member.codename}·${roleLabel(member.role)} ${deptTag} ${member.currentTool ?? latestMemberLine(member) ?? stVis.label}`;
+		const leftStyle = selected
+			? palette.deptStyle(member.department, allDeptNames, { bold: true, inverse: true })
+			: stVis.style;
+		canvas.drawText(x, y, prefix, leftStyle, leftW, true, palette.ascii);
+		if (rightW > 0) {
+			canvas.drawText(x + w - rightW, y, rightStr, rightStyle, rightW, true, palette.ascii);
+		}
+	}
+}
+
+function drawArrows(
+	canvas: Canvas,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+): void {
+	if (state.arrows.length === 0 || layout.mode === "list") return;
+
+	// 记录哪些格子属于可见卡片内部（不覆盖卡片正文），以及已画箭头的水平/垂直方向以生成十字交叉 `┼`。
+	const arrowOrient = new Map<number, "h" | "v" | "both">();
+	const isInsideAnyCard = (x: number, y: number): boolean => {
+		if (isInsideInterior(x, y, layout.bossCard)) return true;
+		for (const card of layout.cards) {
+			if (isInsideInterior(x, y, card.rect)) return true;
+		}
+		return false;
+	};
+
+	const setLineCell = (x: number, y: number, ch: string, style: CellStyle, orient: "h" | "v" | "corner"): void => {
+		if (!canvas.inBounds(x, y) || isInsideAnyCard(x, y)) return;
+		const key = y * layout.width + x;
+		const prev = arrowOrient.get(key);
+		if (prev && orient !== "corner" && prev !== orient) {
+			arrowOrient.set(key, "both");
+			canvas.setCell(x, y, palette.ascii ? "+" : "┼", style);
+			return;
+		}
+		if (orient !== "corner") arrowOrient.set(key, orient);
+		canvas.setCell(x, y, ch, style);
+	};
+
+	for (const arrow of state.arrows) {
+		if (!passesFilter(arrow.msg, state.filter, state.selectedId)) continue;
+		const route = routeMessage(layout, arrow.msg.from, arrow.msg.to);
+		if (!route || route.points.length === 0) continue;
+
+		const msgVis = palette.messageVisual(arrow.msg.kind, arrow.msg.ok);
+		const related = isMessageRelated(arrow.msg, state.selectedId);
+		const brightStyle = related ? msgVis.style : msgVis.dimStyle;
+		const trailDimStyle = msgVis.dimStyle;
+
+		const pts = route.points;
+		const headIdx =
+			arrow.phase === "launch"
+				? 0
+				: arrow.phase === "fly"
+					? Math.min(pts.length - 1, Math.floor(arrow.flyProgress * (pts.length - 1)))
+					: pts.length - 1;
+
+		const maxDrawIdx = arrow.phase === "fly" ? headIdx : pts.length - 1;
+		for (let i = 0; i <= maxDrawIdx; i++) {
+			const pt = pts[i]!;
+			const prev = pts[i - 1];
+			const next = i < maxDrawIdx ? pts[i + 1] : pts[i + 1];
+			const ch = pathSegmentChar(prev, pt, next, msgVis.lineChar, msgVis.vertChar, palette.ascii);
+			const orient: "h" | "v" | "corner" =
+				ch === msgVis.lineChar ? "h" : ch === msgVis.vertChar ? "v" : "corner";
+
+			let st = trailDimStyle;
+			if (arrow.phase === "fly") {
+				if (i >= headIdx - arrow.tailCells) st = brightStyle;
+			} else if (arrow.phase === "arrive" || arrow.phase === "static") {
+				st = brightStyle;
+			} else if (arrow.phase === "afterglow") {
+				st = trailDimStyle;
+			}
+			setLineCell(pt.x, pt.y, ch, st, orient);
+		}
+
+		// 绘制飞信头或抵达入口箭头。
+		const tip = pts[headIdx]!;
+		if (arrow.phase === "fly") {
+			if (!isInsideAnyCard(tip.x, tip.y)) {
+				canvas.setCell(tip.x, tip.y, msgVis.headChar, brightStyle);
+			}
+			if (arrow.count > 1) {
+				const badge = `×${arrow.count}`;
+				const bx = tip.x + 2 < layout.width ? tip.x + 2 : Math.max(0, tip.x - badge.length);
+				if (!isInsideAnyCard(bx, tip.y)) {
+					canvas.drawText(bx, tip.y, badge, brightStyle, badge.length, false, palette.ascii);
+				}
+			}
+		} else if (arrow.phase === "arrive" || arrow.phase === "static" || arrow.phase === "afterglow") {
+			const endPt = pts[pts.length - 1]!;
+			const arrowCh = palette.icons.arrow[route.entryDir];
+			const tipStyle = arrow.phase === "afterglow" ? trailDimStyle : brightStyle;
+			if (!isInsideAnyCard(endPt.x, endPt.y)) {
+				canvas.setCell(endPt.x, endPt.y, arrowCh, tipStyle);
+			}
+			if (arrow.count > 1 && arrow.phase !== "afterglow") {
+				const badge = `×${arrow.count}`;
+				const bx = endPt.x + 1 + badge.length < layout.width ? endPt.x + 1 : Math.max(0, endPt.x - badge.length);
+				if (!isInsideAnyCard(bx, endPt.y)) {
+					canvas.drawText(bx, endPt.y, badge, brightStyle, badge.length, false, palette.ascii);
+				}
+			}
+		}
+
+		// 屏外目标方向标。
+		if (route.offscreenEdge) {
+			const edge = route.offscreenEdge;
+			const tag =
+				edge.side === "left"
+					? `${palette.icons.arrow.left} ${edge.label}`
+					: edge.side === "right"
+						? `${edge.label} ${palette.icons.arrow.right}`
+						: edge.side === "up"
+							? `${palette.icons.arrow.up} ${edge.label}`
+							: `${palette.icons.arrow.down} ${edge.label}`;
+			const tagW = Math.min(visibleWidth(tag), 18);
+			const tx = edge.side === "right" ? Math.max(1, layout.width - tagW - 1) : edge.side === "left" ? 1 : Math.max(1, Math.min(layout.width - tagW - 1, edge.x - Math.floor(tagW / 2)));
+			canvas.drawText(tx, edge.y, tag, brightStyle, tagW, true, palette.ascii);
+		}
+	}
+}
+
+function isInsideInterior(x: number, y: number, rect: Rect): boolean {
+	if (rect.w < 3 || rect.h < 3) return false;
+	return x > rect.x && x < rect.x + rect.w - 1 && y > rect.y && y < rect.y + rect.h - 1;
+}
+
+function drawRecallBar(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	rect: Rect,
+	palette: ViewPalette,
+	now: number,
+): void {
+	const dash = palette.ascii ? "-" : "┄";
+	const items = snapshot.recalls.map((r) => {
+		const remain = Math.max(0, r.deadline - now);
+		return `${r.codename}(剩 ${formatDuration(remain)})`;
+	});
+	const line = ` ${dash} 暂离 ${dash} ${items.join(" · ")}`;
+	canvas.drawText(rect.x, rect.y, line, palette.style("muted", { dim: true }), rect.w, true, palette.ascii);
+}
+
+function drawTimeline(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	rect: Rect,
+	palette: ViewPalette,
+	state: RenderState,
+): void {
+	const hChar = palette.ascii ? "-" : "─";
+	const borderStyle = palette.style("borderMuted");
+	canvas.setCell(0, rect.y, palette.ascii ? "+" : "├", borderStyle);
+	canvas.drawHLine(1, rect.y, Math.max(0, rect.w - 2), hChar, borderStyle);
+	canvas.setCell(rect.w - 1, rect.y, palette.ascii ? "+" : "┤", borderStyle);
+
+	const unreadPart = snapshot.unreadWhileClosed > 0 ? ` · 关闭期间 ${snapshot.unreadWhileClosed} 条` : "";
+	const header = ` 时间线 [${filterLabel(state.filter)}]${unreadPart} `;
+	canvas.drawText(2, rect.y, header, palette.style("muted", { bold: true }), Math.max(1, rect.w - 4), true, palette.ascii);
+
+	const filtered = filterMessages(snapshot.messages, state.filter, state.selectedId);
+	const rows = Math.max(0, rect.h - 1);
+	if (rows === 0) return;
+
+	if (filtered.length === 0) {
+		canvas.drawText(2, rect.y + 1, "暂无消息", palette.style("dim"), Math.max(1, rect.w - 4), true, palette.ascii);
+		return;
+	}
+
+	// 最新消息排在最前。
+	const reversed = filtered.slice().reverse();
+	const cursor = Math.max(0, Math.min(state.timelineCursor, reversed.length - 1));
+	const startIdx = state.timelineMode === "expanded" ? Math.max(0, cursor - Math.floor(rows / 2)) : 0;
+
+	for (let i = 0; i < rows; i++) {
+		const idx = startIdx + i;
+		const msg = reversed[idx];
+		if (!msg) break;
+		const y = rect.y + 1 + i;
+		const isCursor = state.timelineMode === "expanded" && idx === cursor;
+		const vis = palette.messageVisual(msg.kind, msg.ok);
+
+		let x = 1;
+		const maxX = rect.w - 1;
+		const prefix = isCursor ? (palette.ascii ? ">" : "▸") : " ";
+		x += canvas.drawText(x, y, `${prefix}${formatClock(msg.ts, true)} `, isCursor ? palette.style("accent", { bold: true }) : palette.style("dim"), maxX - x, false, palette.ascii);
+
+		const arrowStr = palette.ascii ? "->" : "→";
+		const routeStr = `${msg.fromLabel} ${arrowStr} ${msg.toLabel} `;
+		x += canvas.drawText(x, y, routeStr, isCursor ? palette.style("text", { bold: true }) : palette.style("text"), Math.min(24, maxX - x), true, palette.ascii);
+
+		const tag = `[${messageKindLabel(msg.kind, msg.ok)}] `;
+		x += canvas.drawText(x, y, tag, vis.style, maxX - x, false, palette.ascii);
+
+		const body = `${msg.taskId ? `${msg.taskId} ` : ""}${msg.summary}`;
+		const bodyStyle: CellStyle = msg.kind === "system" ? palette.systemStyle() : isCursor ? palette.style("text", { bold: true }) : palette.style("muted");
+		canvas.drawText(x, y, body, bodyStyle, maxX - x, true, palette.ascii);
+	}
+}
+
+function drawDetailPane(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+	allDeptNames: readonly string[],
+): void {
+	const area = layout.deptArea;
+	if (area.h < 3 || area.w < 10) return;
+
+	const isBoss = state.detailId === "boss";
+	const member = isBoss
+		? undefined
+		: snapshot.departments.flatMap((d) => d.members).find((m) => m.name === state.detailId);
+
+	const title = isBoss
+		? ` ${palette.icons.boss} BOSS 详情 `
+		: member
+			? ` ${member.codename} (${member.name}) · ${roleLabel(member.role)} · ${member.department || "直属 boss"} `
+			: ` 详情：${state.detailId} `;
+	const borderStyle = isBoss
+		? palette.style("warning", { bold: true })
+		: palette.deptStyle(member?.department ?? "", allDeptNames, { bold: true });
+
+	canvas.drawBox(area.x, area.y, area.w, area.h, borderStyle, {
+		kind: "rounded",
+		title,
+		rightTitle: " Esc 返回 ",
+		rightTitleStyle: palette.style("muted"),
+		fill: true,
+		ascii: palette.ascii,
+	});
+
+	const innerX = area.x + 2;
+	const innerW = Math.max(1, area.w - 4);
+	let curY = area.y + 1;
+	const maxY = area.y + area.h - 2;
+
+	const metaLines: string[] = [];
+	if (isBoss) {
+		const b = snapshot.boss;
+		metaLines.push(`状态：${b.state} · 模式：${b.inMode ? "steward" : "普通"} · 模型：${b.model ?? "默认"}${b.thinkingLevel ? ` (${b.thinkingLevel})` : ""}`);
+		metaLines.push(`用量：${formatTokens(b.tokens)} tok · ${formatCost(b.cost)}${b.currentTool ? ` · 工具：${b.currentTool}` : ""}`);
+	} else if (member) {
+		const stVis = palette.stateVisual(member.state);
+		metaLines.push(`状态：${stVis.icon} ${stVis.label} ${memberDuration(member, state.now)} · 模型：${member.model ?? "跟随 boss"}${member.thinkingLevel ? ` (${member.thinkingLevel})` : ""}`);
+		const tokStr = member.usage ? `${formatTokens(member.usage.total)} tok (in ${formatTokens(member.usage.input)} / out ${formatTokens(member.usage.output)})` : "0 tok";
+		metaLines.push(`用量：${tokStr} · ${formatCost(member.cost)}${member.worktreeBranch ? ` · 隔离：${member.worktreeBranch}` : ""}`);
+		if (member.taskId || member.assigner) {
+			metaLines.push(`当前任务：${member.taskId ?? "-"} · 派活人：${member.assigner ?? "boss"}${member.pendingReplies?.length ? ` · 等回执：${member.pendingReplies.join(", ")}` : ""}`);
+		}
+		if (member.taskText) {
+			metaLines.push(`任务内容：${member.taskText.replace(/\s+/g, " ")}`);
+		}
+		if (member.currentTool) {
+			metaLines.push(`当前工具：${member.currentTool}`);
+		}
+	} else {
+		metaLines.push("该成员已不在当前花名册中。");
+	}
+
+	for (const line of metaLines) {
+		if (curY > maxY) break;
+		canvas.drawText(innerX, curY++, line, palette.style("muted"), innerW, true, palette.ascii);
+	}
+	if (curY <= maxY) {
+		canvas.drawHLine(innerX, curY++, innerW, palette.ascii ? "-" : "─", palette.style("borderMuted"));
+	}
+
+	const rawLogs = isBoss
+		? [...snapshot.boss.recent, ...(snapshot.boss.liveTail ? [snapshot.boss.liveTail] : [])]
+		: [...(member?.recent ?? []), ...(member?.lastText ? [member.lastText] : [])];
+
+	const logRows = Math.max(0, maxY - curY + 1);
+	if (logRows <= 0) return;
+	if (rawLogs.length === 0) {
+		canvas.drawText(innerX, curY, "（暂无近期输出）", palette.style("dim"), innerW, true, palette.ascii);
+		return;
+	}
+
+	const maxOffset = Math.max(0, rawLogs.length - logRows);
+	const clampedScroll = Math.max(0, Math.min(state.detailScroll, maxOffset));
+	const start = Math.max(0, rawLogs.length - logRows - clampedScroll);
+	const slice = rawLogs.slice(start, start + logRows);
+	for (let i = 0; i < slice.length; i++) {
+		const isLatest = clampedScroll === 0 && i === slice.length - 1;
+		canvas.drawText(
+			innerX,
+			curY + i,
+			slice[i]!,
+			isLatest ? palette.style("text") : palette.style("dim"),
+			innerW,
+			true,
+			palette.ascii,
+		);
+	}
+}
+
+function drawBottomBar(
+	canvas: Canvas,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+): void {
+	const { y, w } = layout.bottomBar;
+	const borderStyle = palette.style("borderMuted");
+	const hChar = palette.ascii ? "-" : "─";
+	canvas.setCell(0, y, palette.ascii ? "+" : "╰", borderStyle);
+	canvas.drawHLine(1, y, Math.max(0, w - 2), hChar, borderStyle);
+	canvas.setCell(w - 1, y, palette.ascii ? "+" : "╯", borderStyle);
+
+	let hint: string;
+	if (state.detailId) {
+		hint = " Esc 返回 · ↑↓/PgUp/PgDn 滚动日志 · q 关闭 ";
+	} else if (w < 54) {
+		hint = " Esc 关闭 · ? 帮助 ";
+	} else {
+		hint = " Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · t 时间线 · f 过滤 · r 重放 · 空格 暂停 · ? 帮助 ";
+	}
+	canvas.drawText(2, y, hint, palette.style("muted"), Math.max(1, w - 4), true, palette.ascii);
+}
+
+function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
+	const lines = [
+		"Esc / q        关闭视图（详情/帮助中返回上一层）",
+		"← / →          部门翻页",
+		"↑ / ↓ / PgUpDn 纵向滚动（展开时间线时移动选中条）",
+		"Tab / ShiftTab 在 boss 与各成员间切换选中（关联箭头高亮）",
+		"Enter          打开选中者的详情页与完整近期日志",
+		"t              时间线档位：2 行 → 半屏 → 隐藏",
+		"f              过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中",
+		"r              重放最新或所选消息的箭头动画",
+		"空格           暂停 / 继续箭头动画（数据照常刷新）",
+		"?              打开 / 关闭本帮助",
+	];
+	const boxW = Math.min(layout.width - 4, 66);
+	const boxH = Math.min(layout.height - 4, lines.length + 4);
+	if (boxW < 24 || boxH < 6) return;
+	const x = Math.floor((layout.width - boxW) / 2);
+	const y = Math.floor((layout.height - boxH) / 2);
+
+	canvas.drawBox(x, y, boxW, boxH, palette.style("accent", { bold: true }), {
+		kind: "rounded",
+		title: " /steward view 快捷键 ",
+		rightTitle: " 任意键关闭 ",
+		rightTitleStyle: palette.style("muted"),
+		fill: true,
+		ascii: palette.ascii,
+	});
+	const innerW = boxW - 4;
+	const maxRows = boxH - 3;
+	for (let i = 0; i < Math.min(lines.length, maxRows); i++) {
+		canvas.drawText(x + 2, y + 2 + i, lines[i]!, palette.style("text"), innerW, true, palette.ascii);
+	}
+}
+
+function pickStateIcon(state: string, icon: string, altIcon: string | undefined, now: number): string {
+	if (state === "running" && altIcon) {
+		return Math.floor(now / 500) % 2 === 0 ? icon : altIcon;
+	}
+	return icon;
+}
+
+function memberDuration(member: MemberView, now: number): string {
+	if (member.state === "running" || member.state === "waiting" || member.state === "stuck") {
+		const start = member.runStartedAt ?? member.lastEventAt;
+		return formatDuration(now - start);
+	}
+	if (member.state === "idle") {
+		return formatShortDuration(now - member.lastEventAt);
+	}
+	return "";
+}
+
+function recentMemberLines(member: MemberView, count: number): string[] {
+	const out: string[] = [];
+	if (member.recent?.length) out.push(...member.recent);
+	if (member.lastText) out.push(member.lastText);
+	if (out.length === 0 && member.preview) out.push(member.preview);
+	return out.slice(-count);
+}
+
+function latestMemberLine(member: MemberView): string {
+	const lines = recentMemberLines(member, 1);
+	return lines[0] ?? "";
+}
