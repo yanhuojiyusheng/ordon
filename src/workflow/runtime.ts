@@ -241,7 +241,13 @@ export class StewardRuntime {
 			this.paths,
 			this.config,
 			() => this.options.onChange?.(),
-			(status) => this.notifyStuck(status),
+			(status) => {
+				try {
+					this.notifyStuck(status);
+				} catch (error) {
+					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] 卡死提醒投递失败（${status.name}）:`, (error as Error).message);
+				}
+			},
 		);
 	}
 
