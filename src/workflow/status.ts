@@ -219,6 +219,7 @@ export class StatusTracker {
 	 * `interrupted` 并写清原因：它没在跑，也没卡死，只是上一轮被中断了。
 	 */
 	hydrate(): void {
+
 		for (const name of Object.keys(loadTeam(this.paths).members)) {
 			if (this.states.has(name)) continue;
 			const existing = getStatus(this.paths, name);
@@ -235,19 +236,39 @@ export class StatusTracker {
 				existing.lastEventAt = Date.now();
 				delete existing.runStartedAt;
 				delete existing.currentTool;
-				setStatus(this.paths, redactStatus(existing));
+				this.persist(redactStatus(existing));
 			}
 			const safe = redactStatus(existing);
-			if (safe.note !== existing.note) setStatus(this.paths, safe);
+			if (safe.note !== existing.note) this.persist(safe);
 			this.states.set(name, safe);
 		}
 	}
 
 	private flush(status: MemberStatus, persist = true): void {
 		this.states.set(status.name, status);
-		if (persist) setStatus(this.paths, redactStatus(status));
+		if (persist) this.persist(redactStatus(status));
 		this.revision += 1;
 		this.onChange();
+	}
+
+	/**
+	 * 状态落盘是旁路：面板和内存里的状态已经更新完，写不进去只丢这一次。
+	 *
+	 * 调用链在 rack 的 `stdout.on("data")` 同步段里（`src/rack/host.ts:186` → `:369`
+	 * 循环调 listener，没有 Promise 边界），也可能在 `setInterval` 的 tick 里
+	 * （`StatusTracker.start()`，每 5 秒；`paths.status` 变成普通文件或权限不足时
+	 * `writeJsonAtomic` 的 `mkdirSync` 会抛，抛出去就是前台 uncaughtException）。
+	 * 只包住 IO 这一步，事件解析与状态机的错误照旧暴露。
+	 *
+	 * 传进来的必须是已经 `redactStatus` 过的对象：这里不再转手一次，免得多层调用
+	 * 对同一份状态重复脱敏。
+	 */
+	private persist(status: MemberStatus): void {
+		try {
+			setStatus(this.paths, status);
+		} catch (error) {
+			if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] 状态落盘失败（${status.name}）:`, (error as Error)?.message);
+		}
 	}
 
 	/** 一轮开始。 */
@@ -255,6 +276,11 @@ export class StatusTracker {
 		const current = this.states.get(name);
 		if (current && this.activeSessions.has(name)) {
 			current.taskId = taskId;
+			// 上一轮的失败备注属于上一轮：会话说还活着、新一轮已开工，
+			// 面板却会在同一行写出「running · last task failed: …」，
+			// 用户看到的是「一边在跑一边挂了」。新一轮开始就清掉它。
+			delete current.note;
+			current.runStartedAt = Date.now();
 			this.flush(current);
 			return current;
 		}
@@ -388,7 +414,7 @@ export class StatusTracker {
 		// 吐字时**不落盘**：一个 token 一次 writeFileSync 会卡住整个前台。
 		// 工具起落等状态事件才写，面板读内存里的最新内容。
 		// 落盘走 redactStatus：只留工具名、去掉模型原文（报告 M13）。
-		if (event.kind !== "text_delta") setStatus(this.paths, redactStatus(status));
+		if (event.kind !== "text_delta") this.persist(redactStatus(status));
 		this.onChange();
 	}
 
@@ -425,6 +451,25 @@ export class StatusTracker {
 		this.flush(status);
 	}
 
+	/**
+	 * 确保这个人有条目，没有就补一条 `idle`；已经有就原样返回，一个字段都不改。
+	 *
+	 * 为什么需要它：`fire()` 走 `drop()` 把条目删干净，而 `loadExisting()` 只在
+	 * `start()` 跑。于是「开除再招回来」的人、以及
+	 * `recall()` 召回的人，`markAlive()` 里 `if (!status) return;` 会静默空转，
+	 * 面板上永远没有他（`lines()` 又用 `status?.state ?? "idle"` 兜底，看着像没事）。
+	 *
+	 * 不能用 `begin()` 代替：它硬编码 `state: "running"` + `runStartedAt`，刚入册的人会
+	 * 显示成「正在干活」，120s 后还被 `tick()` 判成卡死、重启后变 interrupted。
+	 */
+	ensureIdle(name: string): MemberStatus {
+		const current = this.states.get(name);
+		if (current) return current;
+		const status: MemberStatus = { name, state: "idle", lastEventAt: Date.now() };
+		this.flush(status);
+		return status;
+	}
+
 	/** 恢复（重拉成功）。 */
 	markAlive(name: string): void {
 		const status = this.states.get(name);
@@ -452,7 +497,8 @@ export class StatusTracker {
 			status.state = "stuck";
 			status.note = `no tokens or tools for ${silentSeconds}s`;
 			this.stuckWarned.add(status.name);
-			setStatus(this.paths, redactStatus(status));
+			// 这一步在 5 秒定时器里跑：写不进去只能丢，抛出就是无人接的未知异常。
+			this.persist(redactStatus(status));
 			this.states.set(status.name, status);
 			this.revision += 1;
 			freshlyStuck.push(status);
