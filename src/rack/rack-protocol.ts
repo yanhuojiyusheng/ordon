@@ -47,21 +47,21 @@ export interface RackReply {
 
 /** rack 主动推的事件，已裁成前台需要的形状。 */
 export type RackEvent =
-	| { kind: "text_delta"; text: string }
+	| { kind: "text_delta"; text: string; generation?: number }
 	/** 模型请求的起止：请求开着时，静默是等网络/等首包，不判卡死。 */
-	| { kind: "request_start" }
-	| { kind: "request_end" }
-	| { kind: "tool_start"; tool: string; args?: unknown }
-	| { kind: "tool_end"; tool: string; isError: boolean }
-	| { kind: "agent_start" }
-	| { kind: "agent_end" }
-	| { kind: "waiting" }
+	| { kind: "request_start"; generation?: number }
+	| { kind: "request_end"; generation?: number }
+	| { kind: "tool_start"; tool: string; args?: unknown; generation?: number }
+	| { kind: "tool_end"; tool: string; isError: boolean; generation?: number }
+	| { kind: "agent_start"; generation?: number }
+	| { kind: "agent_end"; generation?: number }
+	| { kind: "waiting"; generation?: number }
 	/** 成员（主管）开启 mode="all" 汇聚等待屏障，前台据此缓冲常规完工回执。 */
 	| { kind: "wait_barrier"; generation: number; mode: "all"; tasks?: string[] }
 	/** 汇聚等待到期，前台据此刷出已缓冲回执或唤醒成员。 */
 	| { kind: "wait_timeout"; generation: number }
-	| { kind: "settled" }
-	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
+	| { kind: "settled"; id?: string; text?: string; error?: string; generation?: number }
+	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
 	| { kind: "log"; text: string; generation?: number; level?: "warning" | "info" }
 	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
 	| { kind: "report"; generation: number; text: string; escalate: boolean }
@@ -83,6 +83,32 @@ export type RackEvent =
 	  }
 	/** manager 给成员留的交接笔记。 */
 	| { kind: "note"; requestId: string; generation: number; target: string; text: string };
+
+const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
+	"text_delta",
+	"request_start",
+	"request_end",
+	"tool_start",
+	"tool_end",
+	"agent_start",
+	"agent_end",
+	"waiting",
+	"wait_barrier",
+	"wait_timeout",
+	"settled",
+	"usage",
+	"log",
+	"report",
+	"delegate",
+	"note",
+]);
+
+/** 在 IPC 边界校验入站 JSON 对象是否为已知的 RackEvent。 */
+export function isRackEvent(value: unknown): value is RackEvent {
+	if (typeof value !== "object" || value === null) return false;
+	const kind = (value as { kind?: unknown }).kind;
+	return typeof kind === "string" && RACK_EVENT_KINDS.has(kind);
+}
 
 /** rack 推送的帧。 */
 export type RackFrame =

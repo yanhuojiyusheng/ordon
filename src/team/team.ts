@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { alignDepartments } from "./department.js";
-import { isStaffRole, isThinkingLevel, THINKING_LEVELS, type Department, type Member, type MemberStatus, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
+import { isStaffRole, isThinkingLevel, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
 /** team.json 结构不合法时抛出。 */
 export class TeamError extends Error {
@@ -95,7 +95,23 @@ function emptyTeam(root: string): Team {
  * 静默降级成 worker —— 而 worker 有 write / edit。`role: "review"` 这种笔误于是**拿到写权限**，
  * 同时 `rolePrompt()` 拼出来的角色规则段落是空的。这是安全向的洞，必须在读盘时就拦住。
  */
-const KNOWN_ROLES: readonly string[] = ["boss", "manager", "worker", "reviewer", "planner"];
+const KNOWN_ROLES: readonly Role[] = ["boss", "manager", "worker", "reviewer", "planner"];
+
+function isRole(value: unknown): value is Role {
+	return typeof value === "string" && (KNOWN_ROLES as readonly string[]).includes(value);
+}
+
+function parseUsage(value: unknown): MemberUsage | undefined {
+	if (!isRecord(value)) return undefined;
+	const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+	return {
+		input: num(value.input),
+		output: num(value.output),
+		cacheRead: num(value.cacheRead),
+		cacheWrite: num(value.cacheWrite),
+		total: num(value.total),
+	};
+}
 
 /** 可选容器字段：给了就必须是「record 的数组」或「record」，坏条目逐条跳过。 */
 const RECORD_MAPS = ["retired", "tombstones", "revived", "archived", "dissolvedDep"] as const;
@@ -116,37 +132,62 @@ function checkMember(
 	}
 	// codename 是给人念的，中文/空格都合法，所以只要求非空字符串，不走 assertSafeName。
 	if (typeof value.codename !== "string" || !value.codename.trim()) return { ok: false, reason: "缺少 codename" };
+	let role: Role;
+	let warn: string | undefined;
 	if (value.role === undefined) {
 		// 老数据里可能整份没写 role（那时还靠 `toolsForRole()` 的默认值兜）。
 		// 按 worker 补上，但**不静默**：默认值正是「笔误也拿到写权限」的来源。
-		value.role = "worker";
-		return { ok: true, member: value as unknown as Member, warn: "缺少岗位 role，按 worker 处理（老数据）" };
-	}
-	if (typeof value.role !== "string" || !KNOWN_ROLES.includes(value.role)) {
+		role = "worker";
+		warn = "缺少岗位 role，按 worker 处理（老数据）";
+	} else if (isRole(value.role)) {
+		role = value.role;
+	} else {
 		return { ok: false, reason: `未知岗位 role=${JSON.stringify(value.role)}（只认 ${KNOWN_ROLES.join("/")}）` };
 	}
-	if (typeof value.department !== "string") return { ok: false, reason: "缺少 department" };
+	const department = typeof value.department === "string" ? value.department : warn ? "" : undefined;
+	if (department === undefined) return { ok: false, reason: "缺少 department" };
 	// 老花名册里没有 generation 是正常的（那时还没有代次概念），当第 1 代补上；
 	// 全仓到处都在用 `generation ?? 1`，这里补上才和读取端一致。
-	if (value.generation === undefined) value.generation = 1;
-	if (typeof value.generation !== "number" || !Number.isInteger(value.generation) || value.generation < 1) {
-		return { ok: false, reason: `generation 应是正整数，实际 ${JSON.stringify(value.generation)}` };
+	const generation = value.generation === undefined ? 1 : value.generation;
+	if (typeof generation !== "number" || !Number.isInteger(generation) || generation < 1) {
+		return { ok: false, reason: `generation 应是正整数，实际 ${JSON.stringify(generation)}` };
 	}
-	if (value.model !== undefined && (typeof value.model !== "string" || !value.model.trim())) {
-		delete value.model;
-	}
-	if (value.thinkingLevel !== undefined && !isThinkingLevel(value.thinkingLevel)) {
-		delete value.thinkingLevel;
-	}
-	return { ok: true, member: value as unknown as Member };
+	const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : undefined;
+	const thinkingLevel = isThinkingLevel(value.thinkingLevel) ? value.thinkingLevel : undefined;
+	const usage = parseUsage(value.usage);
+	const member: Member = {
+		name: value.name,
+		codename: value.codename,
+		role,
+		department,
+		hiredAt: typeof value.hiredAt === "string" ? value.hiredAt : "",
+		sessionFile: typeof value.sessionFile === "string" ? value.sessionFile : "",
+		generation,
+		...(typeof value.hireRequestId === "string" ? { hireRequestId: value.hireRequestId } : {}),
+		...(typeof value.rack === "string" ? { rack: value.rack } : {}),
+		...(model ? { model } : {}),
+		...(thinkingLevel ? { thinkingLevel } : {}),
+		...(usage ? { usage } : {}),
+		...(typeof value.cost === "number" && Number.isFinite(value.cost) ? { cost: value.cost } : {}),
+	};
+	return warn ? { ok: true, member, warn } : { ok: true, member };
 }
 
 /** 校验一条暂离记录（内部成员走同一套校验：同一条路进来的，不验就照样炸）。 */
-function checkRecall(value: unknown): value is RecallEntry {
-	if (!isRecord(value)) return false;
-	if (typeof value.name !== "string" || !value.name) return false;
-	if (!checkMember(value.name, value.member).ok) return false;
-	return typeof value.firedAt === "number" && typeof value.deadline === "number";
+function checkRecall(value: unknown): RecallEntry | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.name !== "string" || !value.name) return undefined;
+	const checked = checkMember(value.name, value.member);
+	if (!checked.ok) return undefined;
+	if (typeof value.firedAt !== "number" || typeof value.deadline !== "number") return undefined;
+	const reason = value.reason === "suspend" ? "suspend" : "fire";
+	return {
+		name: value.name,
+		member: checked.member,
+		firedAt: value.firedAt,
+		deadline: value.deadline,
+		reason,
+	};
 }
 
 /**
@@ -196,17 +237,23 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		});
 	});
 
-	const team = raw as unknown as Team;
-	team.members = members;
-	team.departments = departments;
+	const team: Team = {
+		version: 1,
+		createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
+		root: typeof raw.root === "string" ? raw.root : "",
+		departments,
+		members,
+		...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+	};
 
 	if (Array.isArray(raw.recalls)) {
 		const recalls: RecallEntry[] = [];
 		raw.recalls.forEach((value, index) => {
-			if (checkRecall(value)) recalls.push(value);
+			const parsed = checkRecall(value);
+			if (parsed) recalls.push(parsed);
 			else warnings.push(`花名册里第 ${index + 1} 条暂离记录不可用，已跳过`);
 		});
-		team.recalls = recalls.length ? recalls : undefined;
+		if (recalls.length) team.recalls = recalls;
 	}
 
 	for (const field of RECORD_MAPS) {
@@ -214,14 +261,12 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		if (value === undefined) continue;
 		if (!isRecord(value)) {
 			warnings.push(`花名册里 ${field} 形状不对，已忽略`);
-			delete (team as unknown as Record<string, unknown>)[field];
 			continue;
 		}
-		const clean = bareRecord(value);
-		for (const [key, entry] of Object.entries(clean)) {
+		const clean = bareRecord<number>(undefined);
+		for (const [key, entry] of Object.entries(value)) {
 			if (typeof entry !== "number" || !Number.isFinite(entry)) {
 				warnings.push(`花名册里 ${field}.${key} 不是数字，已跳过`);
-				delete clean[key];
 				continue;
 			}
 			// 键必须跟成员名同规则：这几张表都是「按成员名索引」的，键写歪一个字符
@@ -232,11 +277,12 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 					assertSafeName(key, "member name");
 				} catch (error) {
 					warnings.push(`花名册里 ${field}.${JSON.stringify(key)} 的名字不合法，已跳过：${(error as Error).message}`);
-					delete clean[key];
+					continue;
 				}
 			}
+			clean[key] = entry;
 		}
-		(team as unknown as Record<string, unknown>)[field] = clean;
+		team[field] = clean;
 	}
 
 	return team;

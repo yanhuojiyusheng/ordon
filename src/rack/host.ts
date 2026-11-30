@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ThinkingLevel } from "./model-spec.js";
+import { isRackEvent, type RackEvent } from "./rack-protocol.js";
 
 /** 前台与某一个成员的通信把手。 */
 export interface Host {
@@ -137,7 +138,7 @@ export class RackProcess {
 		if (spawning) await spawning;
 		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"));
 	}
-	private listeners: Array<(session: string, event: unknown) => void> = [];
+	private listeners: Array<(session: string, event: RackEvent) => void> = [];
 	private crashListeners: Array<(reason: string, members: string[]) => void> = [];
 	private recoverListeners: Array<(member: string) => void> = [];
 	/** 主动关闭（shutdown）时置位：此时退出不算崩溃，不重拉。 */
@@ -168,7 +169,7 @@ export class RackProcess {
 		this.name = name;
 	}
 
-		onEvent(listener: (session: string, event: unknown) => void): void {
+	onEvent(listener: (session: string, event: RackEvent) => void): void {
 		this.listeners.push(listener);
 	}
 
@@ -470,6 +471,7 @@ export class RackProcess {
 		}
 		if (frame.type === "event") {
 			const session = String(frame.name ?? "");
+			if (!isRackEvent(frame.event)) return;
 			for (const listener of this.listeners) listener(session, frame.event);
 			return;
 		}
@@ -652,7 +654,7 @@ export class RackPool implements Host {
 	 * 特意不是 private：单测要能「真的投一条事件进去」，而不是在测试里重写一遍判据。
 	 * 报告 H3 上一版的断言就是这样自证自话、删掉生产代码也不红（审计驳回）。
 	 */
-	readonly eventHandlers: Array<(member: string, event: { kind: string; [k: string]: unknown }) => void> = [];
+	readonly eventHandlers: Array<(member: string, event: RackEvent) => void> = [];
 	private seq = 0;
 
 	constructor(private readonly options: HostOptions) {}
@@ -775,7 +777,7 @@ export class RackPool implements Host {
 	}
 
 	/** 订阅成员事件（text_delta / tool_start / …），用于刷状态与面板。 */
-	onMemberEvent(handler: (member: string, event: { kind: string; [k: string]: unknown }) => void): void {
+	onMemberEvent(handler: (member: string, event: RackEvent) => void): void {
 		this.eventHandlers.push(handler);
 	}
 
@@ -811,20 +813,18 @@ export class RackPool implements Host {
 		const name = `rack-${++this.seq}`;
 		const rack = new RackProcess(name, this.options.cwd);
 		rack.onEvent((session, event) => {
-			const kind = (event as { kind?: string }).kind;
-			if (kind === "settled") {
-				const settled = event as { id?: unknown; text?: unknown; error?: unknown };
-				this.releasePrompt(settled.id, settled.text, settled.error);
-			} else if (kind === "waiting") {
+			if (event.kind === "settled") {
+				this.releasePrompt(event.id, event.text, event.error);
+			} else if (event.kind === "waiting") {
 				for (const waiter of this.promptWaiters.values()) {
 					if (waiter.rack === name && waiter.member === session) waiter.pause(true);
 				}
-			} else if (kind && ACTIVITY_EVENTS.has(kind)) {
+			} else if (ACTIVITY_EVENTS.has(event.kind)) {
 				for (const waiter of this.promptWaiters.values()) {
 					if (waiter.rack === name && waiter.member === session) waiter.touch();
 				}
 			}
-			for (const handler of this.eventHandlers) handler(session, event as { kind: string; [k: string]: unknown });
+			for (const handler of this.eventHandlers) handler(session, event);
 		});
 		rack.onCrash((reason, members) => {
 			// 本进程上的活先按失败结束，不要等到超时（H4）；别的 rack 不受影响。

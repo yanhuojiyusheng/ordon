@@ -110,8 +110,6 @@ import type { RackEvent } from "../rack/rack-protocol.js";
 type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
-type NoteEvent = Extract<RackEvent, { kind: "note" }>;
-type WaitBarrierEvent = Extract<RackEvent, { kind: "wait_barrier" }>;
 type MemberIdentity = Pick<Member, "name" | "generation">;
 
 /** 一次 hire 请求里的一个人。 */
@@ -291,10 +289,9 @@ export class StewardRuntime {
 				if (!sender || sender.name === "boss" || generation !== (sender.generation ?? 1)) return;
 				const actor = { name: sender.name, generation };
 				if (event.kind === "report") {
-					this.deliverReport(sender, event as unknown as ReportEvent);
+					this.deliverReport(sender, event);
 				} else if (event.kind === "wait_barrier") {
-					const barrier = event as unknown as WaitBarrierEvent;
-					const armed = this.armWaitBarrier(sender.name, { tasks: barrier.tasks, mode: "all" });
+					const armed = this.armWaitBarrier(sender.name, { tasks: event.tasks, mode: "all" });
 					if (armed.skipped) {
 						void this.replyToManager(actor, "等待的目标任务均已结束或当前无在途任务，请核对回执并继续。");
 					}
@@ -305,17 +302,16 @@ export class StewardRuntime {
 						void this.replyToManager(actor, `等待到期${suffix}，请检查当前进度并继续。`);
 					}
 				} else if (event.kind === "delegate") {
-					void this.handleDelegate(actor, event as unknown as DelegateEvent);
+					void this.handleDelegate(actor, event);
 				} else {
-					const note = event as unknown as NoteEvent;
-					const verdict = authorize(this.team, { from: actor.name, action: "note", target: note.target });
-					const target = verdict.ok ? locate(this.team, note.target) : undefined;
+					const verdict = authorize(this.team, { from: actor.name, action: "note", target: event.target });
+					const target = verdict.ok ? locate(this.team, event.target) : undefined;
 					let result = verdict.reason ?? "note refused";
 					if (target) {
 						try {
 							appendBoundedNote(
 								notesFile(this.paths, target.name),
-								`${note.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
+								`${event.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
 							);
 							result = `笔记已记下，会随下一次给 ${target.name} 的活带过去。`;
 						} catch (error) {
@@ -339,7 +335,7 @@ export class StewardRuntime {
 				// 旁路统计：absorbUsage 落盘与 tracker 写 status 都在 stdout.data 同步链上，
 				// 任何一步抛出都是前台 uncaughtException。失败只丢这一条统计。
 				try {
-					this.absorbUsage(member, event as unknown as UsageEvent, generation);
+					this.absorbUsage(member, event, generation);
 					this.tracker.observe(member, event);
 				} catch (error) {
 					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] usage 丢弃（${member}）:`, (error as Error)?.message);

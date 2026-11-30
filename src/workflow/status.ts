@@ -1,5 +1,6 @@
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
+import type { RackEvent } from "../rack/rack-protocol.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
@@ -325,7 +326,7 @@ export class StatusTracker {
 	}
 
 	/** 消费一条 rack 事件。 */
-	observe(name: string, event: { kind: string; [k: string]: unknown }): void {
+	observe(name: string, event: RackEvent): void {
 		// 带 id 的结算只回应一条 prompt。会话可能还在处理其它任务或后台回执。
 		if (event.kind === "settled" && typeof event.id === "string") return;
 		const now = Date.now();
