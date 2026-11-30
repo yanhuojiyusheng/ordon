@@ -1,0 +1,169 @@
+// 共享断言、被测模块和跨域测试夹具。
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
+import {
+	tmpdir,
+} from "node:os";
+import {
+	join,
+} from "node:path";
+import {
+	pathToFileURL,
+} from "node:url";
+import { fileURLToPath } from "node:url";
+
+export const root = fileURLToPath(new URL("../../..", import.meta.url));
+export const buildDir = process.env.STEWARD_UNIT_BUILD;
+
+export const load = (file) => import(pathToFileURL(join(buildDir, file)).href);
+export const { hireMembers, fireMembers, loadTeam, saveTeam, ensureDirs, assertCodename, findCodename, writeBoard, readBoard } =
+	await load("team/team.js");
+export const { stewardPaths, wipeStewardState } = await load("project/paths.js");
+export const { evaluateHire } = await load("team/hire.js");
+export const { toolsForRole, ROLE_TOOLS } = await load("rack/rack-protocol.js");
+export const { DEFAULT_CONFIG } = await load("team/types.js");
+export const { loadConfig } = await load("project/config.js");
+export const statusModule = await load("workflow/status.js");
+export const hostModule = await load("rack/host.js");
+export const teamModule = await load("team/team.js");
+export const { getStatus, setStatus } = teamModule;
+export const focusLogModule = await load("tui/focus-log.js");
+export const runtimeModule = await load("workflow/runtime.js");
+export const { withBoard, StewardRuntime } = runtimeModule;
+export const injectModule = await load("workflow/inject.js");
+export const { buildStewardState, escapePromptPayload } = injectModule;
+export const { LiveContext } = await load("extension/retention.js");
+export const { rule } = await load("tui/frame.js");
+export const { FOCUS_WINDOW_ROWS } = focusLogModule;
+export const { displayWidth } = statusModule;
+export const planModule = await load("workflow/plan.js");
+export const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = planModule;
+export const uiModule = await load("tui/ui.js");
+export const { cleanGhost } = uiModule;
+export const { visibleWidth, sliceByColumn } = await import("@earendil-works/pi-tui");
+export const { authorize, hireDepartment, locate, applyHire } = await load("team/authz.js");
+export const {
+	createDepartment,
+	appointManager,
+	moveInto,
+	checkDepartments,
+	alignDepartments,
+	migrateDirect,
+	departmentOf,
+	departmentLabel,
+	membersOf,
+	vacancies,
+} = await load("team/department.js");
+// M12：子命令解析直接测生产入口（runStewardCommand 就是 registerCommand 里调的那个）
+export const { runStewardCommand } = await load("index.js");
+export const { upOf: upOfLike } = runtimeModule;
+export const { departmentBy: departmentByLike } = await load("team/department.js");
+export const { buildBossPrompt, BOSS_RULES, DEFAULT_BOSS_PERSONA } = await load("prompts/boss.js");
+export const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.js");
+
+export const state = { failed: 0, passed: 0 };
+/**
+ * 注册一条用例。
+ *
+ * `fn` 可以是 async（报告 M14：以前不 await，异步用例里的断言抛错会被吞掉，
+ * 于是它们永远 PASS）。异步用例的失败也要计入 failed，所以这里 await 它。
+ */
+export const check = async (name, fn) => {
+	try {
+		await fn();
+		state.passed++;
+		console.log(`PASS  ${name}`);
+	} catch (error) {
+		state.failed++;
+		console.log(`FAIL  ${name}: ${error.message}`);
+	}
+};
+
+export const assert = (cond, message) => {
+	if (!cond) throw new Error(message);
+};
+
+/** 每次拿一个干净的项目目录。 */
+export const freshProject = (tag) => {
+	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	return { dir, paths, team: loadTeam(paths) };
+};
+
+/**
+ * 无终端的测试直接批准实际生成的申请，小团队免审时使用入册结果。
+ */
+export const hireApproved = async (runtime, inputs) => {
+	const result = await runtime.hire(inputs);
+	const request = result.ok ? undefined : runtime.pendingApproval();
+	return request ? runtime.approveHire(request.id) : result;
+};
+
+/**
+ * 造一份最小花名册：两个部门各一个主管 + 一个工人 + 一个审查。
+ * 授权是纯函数，直接喂数据就行，不需要起 rack。
+ */
+export function fixtureTeam() {
+	return {
+		version: 1,
+		createdAt: new Date().toISOString(),
+		root: "/tmp/fixture",
+		departments: [
+			{ name: "docs", manager: "dm", members: ["dm", "dw"] },
+			{ name: "core", manager: "cm", members: ["cm", "cw", "cr"] },
+		],
+		members: {
+			dm: { name: "dm", codename: "达摩", role: "manager", department: "docs", hiredAt: "", sessionFile: "" },
+			dw: { name: "dw", codename: "小武", role: "worker", department: "docs", hiredAt: "", sessionFile: "" },
+			cm: { name: "cm", codename: "查米", role: "manager", department: "core", hiredAt: "", sessionFile: "" },
+			cw: { name: "cw", codename: "小查", role: "worker", department: "core", hiredAt: "", sessionFile: "" },
+			cr: { name: "cr", codename: "审阅", role: "reviewer", department: "core", hiredAt: "", sessionFile: "" },
+		},
+	};
+}
+
+/** 去掉注释后再断言：注释里会出现「sendUserMessage」「已派给」这类字样，不该算进实现。 */
+export function stripComments(source) {
+	return source
+		.replace(/\/\*[\s\S]*?\*\//g, "")
+		.split("\n")
+		.filter((line) => !line.trim().startsWith("//"))
+		.join("\n");
+}
+
+// ---- 交接：部长离任期间的消息落盘，补任后按序交付 ----
+export const handoverModule = await load("workflow/handover.js");
+
+// ---------------------------------------------------------------- 并行写：git worktree 隔离
+export const wt = await load("workflow/worktree.js");
+
+/** 建一个一次性 git 仓库（带一次提交与一个分支）；不是 git 仓库时只建目录。 */
+export function freshRepo(tag, withGit = true) {
+	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	writeFileSync(join(dir, "README.md"), "hello\n");
+	if (withGit) {
+		wt.git(dir, ["init", "-q", "-b", "main"]);
+		wt.git(dir, ["config", "user.email", "t@example.com"]);
+		wt.git(dir, ["config", "user.name", "t"]);
+		wt.git(dir, ["config", "commit.gpgsign", "false"]);
+		wt.git(dir, ["add", "-A"]);
+		wt.git(dir, ["commit", "-q", "-m", "init"]);
+	}
+	return dir;
+}
+
+export async function waitForChildFile(path, child) {
+	const deadline = Date.now() + 12_000;
+	while (!existsSync(path)) {
+		if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
+			throw new Error(`子进程未写出 ${path}（${child.exitCode ?? child.signalCode ?? "超时"}）`);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return readFileSync(path, "utf8");
+}

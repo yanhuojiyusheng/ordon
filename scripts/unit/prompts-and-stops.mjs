@@ -1,0 +1,224 @@
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import {
+	tmpdir,
+} from "node:os";
+import {
+	join,
+} from "node:path";
+import {
+	BOSS_RULES,
+	DEFAULT_BOSS_PERSONA,
+	DEFAULT_ROLE_PERSONAS,
+	StewardRuntime,
+	assert,
+	buildBossPrompt,
+	check,
+	freshProject,
+	hireApproved,
+	hireMembers,
+	hostModule,
+	loadTeam,
+	rolePrompt,
+	runStewardCommand,
+	saveTeam,
+	stewardPaths,
+} from "./lib/context.mjs";
+
+// ---------------------------------------------------------------- prompts：硬规则与性格分层
+await check("prompts：boss 硬规则与自定义 boss.md 人设分层叠加", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-boss-"));
+	const paths = stewardPaths(dir);
+	const baseline = buildBossPrompt(paths);
+	assert(baseline.includes("propose_plan"), "默认 boss 提示应包含硬规则");
+	assert(baseline.includes(DEFAULT_BOSS_PERSONA), "无 boss.md 时应使用默认 boss 性格");
+
+	mkdirSync(paths.agents, { recursive: true });
+	writeFileSync(join(paths.agents, "boss.md"), "说话像老船长，简短果断。", "utf8");
+	const custom = buildBossPrompt(paths);
+	assert(custom.startsWith(BOSS_RULES), "自定义 boss.md 不能覆盖掉硬规则");
+	assert(custom.includes("说话像老船长，简短果断。"), "自定义 boss.md 应生效");
+	assert(!custom.includes(DEFAULT_BOSS_PERSONA), "自定义 boss.md 应替换默认性格层");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加且不重复", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-role-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+		{ name: "worker", codename: "阿铁", role: "worker", department: "core" },
+	]);
+
+	const def = rolePrompt(team, team.members["w1"], paths);
+	const departmentLine = "你是「core」部门的成员。\n";
+	assert(def.startsWith(departmentLine), "成员提示词第一行应写明所属部门");
+	assert(def.includes("## 说话方式（硬要求）"), "应包含硬规则");
+	assert(def.includes(DEFAULT_ROLE_PERSONAS.worker), "无角色文件时应带默认角色性格");
+
+	mkdirSync(paths.agents, { recursive: true });
+	writeFileSync(join(paths.agents, "worker.md"), "偏爱小步提交和先写断言。", "utf8");
+	writeFileSync(join(paths.agents, "w1.md"), "擅长排查 TypeScript 类型与构建问题。", "utf8");
+
+	const layered = rolePrompt(team, team.members["w1"], paths);
+	assert(layered.startsWith(departmentLine), "自定义人设应排在部门身份之后");
+	assert(layered.includes("偏爱小步提交和先写断言。"), "应加载角色覆盖文件 worker.md");
+	assert(layered.includes("擅长排查 TypeScript 类型与构建问题。"), "应叠加成员专属文件 w1.md");
+	assert(!layered.includes(DEFAULT_ROLE_PERSONAS.worker), "worker.md 应替换默认 worker 性格");
+
+	const sameName = rolePrompt(team, team.members["worker"], paths);
+	const matches = sameName.match(/偏爱小步提交和先写断言。/g) ?? [];
+	assert(matches.length === 1, `成员名与角色同名时不应重复拼同一文件，实际 ${matches.length} 次`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-hire-"));
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		confirm: async () => true,
+		deliverToBoss: () => {},
+		onChange: () => {},
+	});
+	const bound = [];
+	const origBindRole = runtime.pool.bindRole.bind(runtime.pool);
+	runtime.pool.bindRole = (name, role, prompt, identity) => {
+		bound.push({ name, role, prompt });
+		origBindRole(name, role, prompt, identity);
+	};
+	const res = await hireApproved(runtime, [
+		{ name: "r1", codename: "林清", role: "reviewer", department: "review", persona: "专盯并发竞态和错误处理遗漏。" },
+	]);
+	assert(res.ok, `hire 应该成功：${res.message}`);
+	const file = join(runtime.paths.agents, "r1.md");
+	assert(existsSync(file), "persona 应落盘到 .pi/steward/agents/r1.md");
+	assert(readFileSync(file, "utf8").trim() === "专盯并发竞态和错误处理遗漏。", "落盘内容应与传入 persona 一致");
+	const entry = bound.find((b) => b.name === "r1");
+	assert(entry && entry.prompt.includes("专盯并发竞态和错误处理遗漏。"), "bindRole 传入的 prompt 应带上成员人设");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("请求归属：同请求号的不同发起人只能取到各自结论", async () => {
+	const { dir, paths, team } = freshProject("request-owner");
+	hireMembers(team, paths, [
+		{ name: "m1", role: "manager", department: "one" },
+		{ name: "m2", role: "manager", department: "two" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const replies = [];
+	runtime.pool.insert = async (name, text) => { replies.push({ name, text }); return ""; };
+	try {
+		runtime.start();
+		await runtime.conclude({ name: "m1", generation: 1 }, { requestId: "same-id" }, "第一份结论");
+		await runtime.conclude({ name: "m2", generation: 1 }, { requestId: "same-id" }, "第二份结论");
+		replies.length = 0;
+		const handler = runtime.pool.eventHandlers[0];
+		handler("m1", { kind: "take", requestId: "same-id", generation: 1 });
+		handler("m2", { kind: "take", requestId: "same-id", generation: 1 });
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(replies[0]?.name === "m1" && replies[0]?.text === "[from steward]\n第一份结论", "m1 必须取到自己的结论");
+		assert(replies[1]?.name === "m2" && replies[1]?.text === "[from steward]\n第二份结论", "m2 必须取到自己的结论");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("暂离：晚到的任务结算不写报告也不回执", async () => {
+	const { dir, paths, team } = freshProject("late-receipt");
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const receipts = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
+	const running = Promise.withResolvers();
+	const settled = Promise.withResolvers();
+	runtime.pool.runTask = async () => { running.resolve(); return settled.promise; };
+	runtime.pool.abort = async () => {
+		settled.resolve({ status: "done", text: "旧结果" });
+		await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		const task = await runtime.talk("w1", "一单任务");
+		await running.promise;
+		assert((await runtime.fire(["w1"])).ok, "暂离应完成");
+		assert(!existsSync(task.reportPath) && receipts.length === 0, "叫停后晚到的答复不应落盘或投递");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("停止：按成员或全员取消在跑和排队的任务，保留会话", async () => {
+	const { dir, paths, team } = freshProject("stop-members");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩" }, { name: "w2", codename: "小满" }]);
+	saveTeam(paths, team);
+	const roster = JSON.stringify(loadTeam(paths));
+	const receipts = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
+	const aborts = [];
+	const running = new Map();
+	const notices = [];
+	let newTask = false;
+	runtime.pool.abort = async (name) => { aborts.push(name); };
+	runtime.pool.runTask = async (name, _text, _timeout, signal) => {
+		if (newTask) return { status: "done", text: "重新接活成功" };
+		running.set(name, signal);
+		return new Promise((resolve) => {
+			signal.addEventListener("abort", () => resolve({ status: "done", text: "迟到的答复" }), { once: true });
+		});
+	};
+	const command = (args) => runStewardCommand(args, {
+		runtime, ui: { enter() {}, refresh() {} },
+		ctx: { cwd: dir, ui: { notify: (text, level) => notices.push({ text, level }) } },
+	});
+	try {
+		runtime.start();
+		runtime.focusOn("w1");
+		const session = runtime.pool.sessionOf("w1");
+		const stopped = await runtime.talk("w1", "在跑的活");
+		const queued = await runtime.talk("w1", "排队的活");
+		const other = await runtime.talk("w2", "另外一人正在跑");
+		await new Promise((resolve) => setImmediate(resolve));
+		await command("stop 阿岩");
+		assert(aborts.join(",") === "w1" && running.get("w1")?.aborted, "按代号应只停止对应成员");
+		assert(!running.get("w2")?.aborted && runtime.focus === "w1", "其他成员和当前焦点保持原样");
+		assert(runtime.tracker.get("w1")?.state === "idle", "停止后应回到 idle");
+		await command("stop all");
+		assert(running.get("w2")?.aborted && runtime.tracker.get("w2")?.state === "idle", "stop all 应停止剩余任务");
+		assert((await runtime.settlePending(1000)).abandoned.length === 0, "排队的任务应取消");
+		assert([stopped, queued, other].every((task) => !existsSync(task.reportPath)) && receipts.length === 0, "取消的任务不能发迟到回执");
+		assert(notices.every(({ level }) => level === "info"), "成功停止应给出确认");
+		assert(JSON.stringify(loadTeam(paths)) === roster && runtime.pool.sessionOf("w1") === session, "花名册和会话必须保留");
+		newTask = true;
+		const next = await runtime.talk("w1", "再接一单");
+		await runtime.settlePending(1000);
+		assert(readFileSync(next.reportPath, "utf8").includes("重新接活成功"), "停止的成员应能再次接活");
+
+		const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1 });
+		const connecting = Promise.withResolvers();
+		let sent = false;
+		pool.ensureMember = async () => {
+			await connecting.promise;
+			return { send: async () => { sent = true; return {}; } };
+		};
+		const followUp = pool.insert("w1", "等待连接的通知").catch((error) => error);
+		await pool.abort("w1");
+		connecting.resolve();
+		assert((await followUp) instanceof Error && !sent, "停止应取消等待连接后才发出的通知");
+		await pool.insert("w1", "停活之后收到的新通知");
+		assert(sent, "新通知应能正常发出");
+		await pool.shutdownAndWait();
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -1,0 +1,392 @@
+import {
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import {
+	tmpdir,
+} from "node:os";
+import {
+	join,
+} from "node:path";
+import {
+	StewardRuntime,
+	alignDepartments,
+	applyHire,
+	appointManager,
+	assert,
+	authorize,
+	check,
+	checkDepartments,
+	createDepartment,
+	departmentByLike,
+	departmentLabel,
+	departmentOf,
+	ensureDirs,
+	fireMembers,
+	fixtureTeam,
+	freshProject,
+	hireApproved,
+	hireMembers,
+	loadTeam,
+	membersOf,
+	migrateDirect,
+	moveInto,
+	rolePrompt,
+	runtimeModule,
+	saveTeam,
+	stewardPaths,
+	upOfLike,
+	vacancies,
+} from "./lib/context.mjs";
+
+// ---- 部门：谁在哪个口子上干活、归谁管 ----
+await check("部门：只有 boss 能建部，且建部必须带在岗部长", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", codename: "阿管", role: "manager", department: "" }], hireMembers);
+	// 部长必须在岗：先建一个指着陌生人的部门会被拒（否则部门是块没人认领的招牌）。
+	let threw = "";
+	try {
+		createDepartment(team, paths, { name: "docs", manager: "ghost" });
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/没有成员/.test(threw), `点了不在岗的人当部长应被拒：${threw}`);
+	const dept = createDepartment(team, paths, { name: "docs", manager: "m1" });
+	assert(dept.name === "docs", "部门名不对");
+	assert(dept.manager === "m1", "部长应是 m1");
+	assert(team.members["m1"].role === "manager", "任命即升职，角色应是 manager");
+	assert(dept.members.includes("m1"), "部长自己也是部门成员");
+	assert(team.departments.filter((item) => item.name === "docs").length === 1, "建部只应写一条索引");
+	// 重名建部要拒，不能悄悄覆盖。
+	threw = "";
+	try {
+		createDepartment(team, paths, { name: "docs", manager: "m1" });
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/已存在/.test(threw), `重复建部应被拒：${threw}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：建部/补任经 runtime 落盘后角色不丢，身份也重绑到会话", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-deptrt-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	// w1 先以 worker 身份入册：实测这一步是「旧 role 把新 role 覆盖回去」的触发条件。
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿岩", role: "worker", department: "" },
+		{ name: "w2", codename: "阿副", role: "worker", department: "" },
+	], hireMembers);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const rebound = [];
+	runtime.pool.rebindRole = async (name) => {
+		rebound.push(name);
+	};
+	const created = await runtime.createDepartment("docs", "w1");
+	assert(created.ok, created.message);
+	// 合并写会把磁盘上的旧 role 叠回来 —— 建完部必须真的是部长。
+	const afterCreate = loadTeam(paths);
+	assert(afterCreate.members.w1.role === "manager", `建部后角色应是 manager，实际 ${afterCreate.members.w1.role}`);
+	assert(afterCreate.members.w1.department === "docs", `建部后应进 docs，实际 ${afterCreate.members.w1.department}`);
+	assert(afterCreate.departments.find((d) => d.name === "docs").manager === "w1", "部门部长应是 w1");
+	assert(rebound.includes("w1"), `建部要重绑会话身份（否则部长没有派活工具）：${rebound}`);
+	// 上级要指向部长本人派出去的人，而不是「部长的上级是自己」。
+	assert(upOfLike(afterCreate, afterCreate.members.w1) === "boss", "部长自己是直属 boss");
+	// 补任换人：旧部长必须降回 worker 并同样重绑，否则它还抬着 manager 的工具集。
+	rebound.length = 0;
+	const swapped = await runtime.appointManager("docs", "w2");
+	assert(swapped.ok, swapped.message);
+	const afterSwap = loadTeam(paths);
+	assert(afterSwap.departments.find((d) => d.name === "docs").manager === "w2", "新部长应是 w2");
+	assert(afterSwap.members.w1.role === "worker", `旧部长应降回 worker，实际 ${afterSwap.members.w1.role}`);
+	assert(afterSwap.members.w2.role === "manager", `新部长应是 manager，实际 ${afterSwap.members.w2.role}`);
+	assert(rebound.includes("w1") && rebound.includes("w2"), `新旧部长都要重绑：${rebound}`);
+	assert((await runtime.createDepartment("core", "w2")).ok, "部长可由 boss 跨部门调任");
+	const oldDept = loadTeam(paths).departments.find((d) => d.name === "docs");
+	assert(!oldDept.manager && oldDept.members.join() === "w1", "旧部门不能继续索引已调走的部长");
+	assert((await runtime.suspendDepartment("docs")).ok, "旧部门可解散");
+	assert(loadTeam(paths).members.w2?.department === "core", "不能停掉已调到另一部门的成员");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：部长索引从成员表推回来（同批带 manager 进门也不会漏）", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-deptalign-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	// 走纯 `hireMembers()`（不经过 applyHire）：以前只有调用方记得写 dept.manager，
+	// 这条路会留下「部门里有 manager、索引却空」的部门 → 回执被弹给 boss。
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+	], hireMembers);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const saved = loadTeam(paths);
+	assert(departmentByLike(saved, "docs")?.manager === "m1", `部长索引应补上，实际「${departmentByLike(saved, "docs")?.manager}」`);
+	assert(upOfLike(saved, saved.members.w1) === "m1", "工人的上报对象应是部长");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：多人进新部门必须带部长，单人可以先落位等补任", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	const many = checkDepartments(team, [
+		{ name: "w1", role: "worker", department: "ops" },
+		{ name: "w2", role: "worker", department: "ops" },
+	]);
+	assert(!many.ok, "多人进新部门却没带部长应被拒");
+	assert(/部长/.test(many.reason), `拒绝理由要说清缺部长：${many.reason}`);
+	assert(checkDepartments(team, [{ name: "w1", role: "worker", department: "ops" }]).ok, "单人进新部门应放行");
+	assert(checkDepartments(team, [{ name: "boss-up", role: "worker", department: "" }]).ok, "直属 boss 不受部门规则限制");
+	assert(!checkDepartments(team, [{ name: "w9", role: "worker", department: "general" }]).ok, "general 不再是合法部门名");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：跨任务保存，老数据里的 general 迁成「直属 boss」", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	// 铺一份老花名册：人人挂在 general 上，部门表里也有个 general。
+	const legacy = {
+		version: 1,
+		createdAt: new Date().toISOString(),
+		root: dir,
+		departments: [{ name: "general", manager: "g1", members: ["g1", "g2"] }],
+		members: {
+			g1: { name: "g1", codename: "老一", role: "manager", department: "general", hiredAt: "", sessionFile: "" },
+			g2: { name: "g2", codename: "老二", role: "worker", department: "general", hiredAt: "", sessionFile: "" },
+		},
+	};
+	writeFileSync(paths.team, JSON.stringify(legacy));
+	const team = loadTeam(paths);
+	assert(migrateDirect(team), "老数据应被迁移");
+	assert(team.departments.length === 0, "general 这个假部门应被删掉");
+	assert(departmentOf(team.members["g2"]) === "", "老成员应变成直属 boss");
+	assert(departmentLabel(team.members["g2"]) === "boss 直属", "标签要写 boss 直属");
+	assert(upOfLike(team, team.members["g2"]) === "boss", "直属成员直报 boss");
+	// 部门与归属要能存回来（跨任务复用靠它）。
+	const dept = { name: "docs", manager: "g1", members: ["g1"] };
+	team.departments.push(dept);
+	moveInto(team, dept, team.members["g1"], "manager");
+	saveTeam(paths, team);
+	const again = loadTeam(paths);
+	assert(again.departments.some((d) => d.name === "docs" && d.manager === "g1"), "部门没存下来");
+	assert(again.members["g1"].department === "docs", "归属没存下来");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：部长管本部门，兜底部门 general 已经不存在", () => {
+	const team = fixtureTeam();
+	// 本部门：放行；跨部门：拒。
+	assert(authorize(team, { from: "dm", action: "talk", target: "dw" }).ok, "部长该能给自己人派活");
+	assert(!authorize(team, { from: "dm", action: "talk", target: "cw" }).ok, "部长不能给外部门普通成员派活");
+	for (const action of ["talk", "note"]) {
+		assert(authorize(team, { from: "dm", action, target: "cm" }).ok, `部长可用 ${action} 联系同级`);
+		assert(!authorize(team, { from: "dm", action, target: "cw" }).ok, `${action} 仍限本部门普通员工`);
+	}
+	assert(!authorize(team, { from: "dm", action: "fire", target: "cm" }).ok, "部长任免仍由 boss 负责");
+	// 直属 boss 的成员不归任何部长管。
+	const free = { name: "free", codename: "自由人", role: "worker", department: "", hiredAt: "", sessionFile: "" };
+	team.members.free = free;
+	assert(!authorize(team, { from: "dm", action: "talk", target: "free" }).ok, "部长管不到直属 boss 的成员");
+	assert(!authorize(team, { from: "free", action: "talk", target: "dw" }).ok, "直属成员也没有管理权");
+	// 部门列表与「直属」名单要能分开列。
+	assert(membersOf(team, "core").length === 3, "core 应有 3 人");
+	assert(membersOf(team, "").length === 1, "直属 boss 应只有 free");
+	assert(vacancies(team).length === 0, "两个部门都有部长");
+	team.departments[0].manager = "";
+	assert(vacancies(team).join(",") === "docs", `docs 应被列为部长空缺：${vacancies(team)}`);
+});
+
+await check("部门：部长不能靠「往新部门招人」凭空造部门（越权扩权）", () => {
+	const team = fixtureTeam();
+	// 往一个不存在的部门招人：等于自己建部 + 自己扩权，必须拒。
+	const denied = authorize(team, { from: "dm", action: "hire", department: "fresh" });
+	assert(!denied.ok, "部长往新部门招人应被拒");
+	assert(/fresh/.test(denied.reason), `理由要指出越权部门：${denied.reason}`);
+	// boss 可以往新部门招人（建部是 boss 的决定）。
+	assert(authorize(team, { from: "boss", action: "hire", department: "fresh" }).ok, "boss 建新部门应放行");
+	// 直属 boss 的成员既没有部门可给，也没有管理权。
+	team.members.free = { name: "free", codename: "自由人", role: "worker", department: "", hiredAt: "", sessionFile: "" };
+	const freeHire = authorize(team, { from: "free", action: "hire", department: "" });
+	assert(!freeHire.ok, "直属成员不能给部门招人");
+});
+
+await check("部门：部长离任后部门留着空缺，补任时旧部长降回工人", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "docs" },
+			{ name: "m2", codename: "阿贰", role: "manager", department: "" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	fireMembers(team, paths, ["m1"]);
+	assert(team.departments.some((d) => d.name === "docs"), "部长离任后部门要留着（等补任或解散）");
+	assert(vacancies(team).join(",") === "docs", "docs 应被列为部长空缺");
+	// 空缺期间成员的上报仍指向 boss（不会投给空气），交接由 handover 负责。
+	assert(upOfLike(team, team.members["w1"]) === "boss", "部长空缺时上报应回落到 boss");
+	appointManager(team, paths, "docs", "m2");
+	assert(team.departments.find((d) => d.name === "docs").manager === "m2", "补任应生效");
+	assert(team.members["m2"].role === "manager", "补任即任命");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("部门：成员提示词首行写清部门归属或 boss 直属身份", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		[
+			{ name: "w1", codename: "阿岩", role: "worker", department: "docs", manager: "m1" },
+			{ name: "f1", codename: "自由人", role: "worker", department: "" },
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+		],
+		hireMembers,
+	);
+	alignDepartments(team);
+	const inDept = rolePrompt(team, team.members["w1"], paths);
+	assert(inDept.startsWith("你是「docs」部门的成员。"), `首行应写部门：${inDept.slice(0, 40)}`);
+	const direct = rolePrompt(team, team.members["f1"], paths);
+	assert(direct.startsWith("你是 boss 直属的成员。"), `首行应写直属：${direct.slice(0, 40)}`);
+	assert(!/general/.test(direct), "提示词里不该再出现 general");
+	assert(/直属上级 boss/.test(direct), "直属成员的上级应是 boss");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("H3：解雇后同名重招是新人——代次+1、换新建 session 文件", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-gen-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	const first = hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker", department: "docs" }])[0];
+	assert(first.generation === 1, `首招代次应为 1，实际 ${first.generation}`);
+	const firstSession = first.sessionFile;
+	fireMembers(team, paths, ["lin"]);
+	const second = hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker", department: "docs" }])[0];
+	assert(second.generation === 2, `重招代次应为 2，实际 ${second.generation}`);
+	assert(second.sessionFile !== firstSession, "重招不能复用旧 session 文件（否则新人继承旧上下文）");
+	assert(second.sessionFile.endsWith("lin.2.jsonl"), `第 2 代 session 应为 lin.2.jsonl，实际 ${second.sessionFile}`);
+});
+
+await check("花名册：同名重聘与重复暂离保存后只有一个有效身份", async () => {
+	const { dir, paths, team } = freshProject("roster-transitions");
+	hireMembers(team, paths, [{ name: "lin", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		assert((await runtime.fire(["lin"])).ok, "先暂离原成员");
+		const rehire = await hireApproved(runtime, [{ name: "lin" }]);
+		let disk = loadTeam(paths);
+		assert(rehire.ok && disk.members.lin?.generation === 2, "重聘的第二代必须实际入册");
+		assert(!disk.recalls?.some((entry) => entry.name === "lin"), "重聘终止旧身份的召回记录");
+		const session = disk.members.lin.sessionFile;
+		assert((await runtime.fire(["lin"])).ok && (await runtime.recall("lin")).ok, "新人可暂离并召回");
+		const stale = loadTeam(paths);
+		assert(stale.members.lin?.sessionFile === session, "召回应保留第二代会话");
+		assert((await runtime.fire(["lin"])).ok, "同一个人可以再次暂离");
+		saveTeam(paths, stale);
+		disk = loadTeam(paths);
+		assert(!disk.members.lin && disk.recalls?.length === 1, "旧快照写入不能复活再次暂离的人");
+		assert(disk.recalls[0].member.generation === 2 && disk.retired.lin >= 2, "保持召回代次与单调的重聘计数");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）", async () => {
+	// 这条必须把事件喂给 runtime.start() 注册的那个 handler 才叫测了过滤；
+	// 以前在测试里自己写一遍判据（accept = generation === member.generation），
+	// 把生产代码删掉也不会红 —— 同义反复，审计驳回过一次。
+	const dir = mkdtempSync(join(tmpdir(), "steward-gen2-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker", department: "docs" }]);
+	fireMembers(team, paths, ["lin"]);
+	const second = hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker", department: "docs" }])[0];
+	saveTeam(paths, team);
+	assert(second.generation === 2, `前置：重招应是第 2 代，实际 ${second.generation}`);
+
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.start();
+	// 生产里的事件都从 RackPool.onMemberEvent 的注册表进来；这里直接投给同一批 handler，
+	// 走的是 src/workflow/runtime.ts 里那段代次过滤（不是测试里重写的判据）。
+	const deliver = (member, event) => {
+		for (const handler of runtime.pool.eventHandlers) handler(member, event);
+	};
+	deliver("lin", { kind: "text_delta", text: "旧人的话", generation: 1 });
+	const afterStale = runtime.tracker.get("lin");
+	assert(
+		!(afterStale?.lastText ?? "").includes("旧人的话"),
+		`第 1 代的事件串到了第 2 代面板上：${afterStale?.lastText ?? "(空)"}`,
+	);
+	deliver("lin", { kind: "text_delta", text: "新人的话", generation: 2 });
+	const afterFresh = runtime.tracker.get("lin");
+	assert((afterFresh?.lastText ?? "").includes("新人的话"), `同代次的事件被误丢了：${afterFresh?.lastText ?? "(空)"}`);
+	// 不带代次的旧协议帧仍然放行（兼容），不能被新判据顺手拦掉。
+	deliver("lin", { kind: "text_delta", text: "无代次的帧" });
+	assert((runtime.tracker.get("lin")?.lastText ?? "").includes("无代次的帧"), "没有 generation 字段的事件应当照收（协议兼容）");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("M8：新建部门的工人不会自己当主管，部长到岗后上报才指过去", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-mgr-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	// 只招工人进一个还不存在的部门：部门建成「部长空缺」，工人不当代理主管
+	// （旧实现抓第一个进门的人当主管，于是它的上报投给自己）。
+	// 单人一批可以进一个还不存在的部门（先招干活的，boss 再补任部长）。
+	assert(checkDepartments(team, [{ name: "w1", role: "worker", department: "docs" }]).ok, "单人进新部门应放行");
+	// 多人一批要有部长。
+	const noManager = checkDepartments(team, [
+		{ name: "w1", role: "worker", department: "ops" },
+		{ name: "w2", role: "worker", department: "ops" },
+	]);
+	assert(!noManager.ok, "多人进新部门却没带部长应被拒");
+	// 绕过 pose 直接落人（模拟历史数据），再补部长：部长必须由 boss 指定。
+	applyHire(team, paths, [{ name: "w1", codename: "小一", role: "worker", department: "" }], hireMembers);
+	assert(upOfLike(team, team.members["w1"]) === "boss", "直属 boss 的成员应直报 boss");
+	const withManager = checkDepartments(team, [
+		{ name: "w2", role: "worker", department: "docs" },
+		{ name: "m1", role: "manager", department: "docs" },
+	]);
+	assert(withManager.ok, `同批带部长应放行：${withManager.reason ?? ""}`);
+	applyHire(
+		team,
+		paths,
+		[
+			{ name: "w2", codename: "小二", role: "worker", department: "docs" },
+			{ name: "m1", codename: "主管乙", role: "manager", department: "docs" },
+		],
+		hireMembers,
+	);
+	const dept = team.departments.find((d) => d.name === "docs");
+	assert(dept.manager === "m1", `部长应是 m1，实际 ${dept.manager}`);
+	assert(dept.members.includes("w2"), "w2 应进索引");
+	assert(upOfLike(team, team.members["w2"]) === "m1", "w2 的上报目标应指向 m1");
+});

@@ -1,0 +1,744 @@
+import {
+	execFileSync,
+	spawn,
+} from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import {
+	createServer,
+} from "node:http";
+import {
+	join,
+} from "node:path";
+import {
+	pathToFileURL,
+} from "node:url";
+import {
+	DEFAULT_CONFIG,
+	StewardRuntime,
+	assert,
+	buildDir,
+	check,
+	freshProject,
+	freshRepo,
+	handoverModule,
+	hireMembers,
+	hostModule,
+	load,
+	loadTeam,
+	runtimeModule,
+	saveTeam,
+	statusModule,
+	stewardPaths,
+	waitForChildFile,
+	wt,
+} from "./lib/context.mjs";
+
+await check("worktree：非 git 仓库 / 单人写都回退主目录，并行写才隔离", () => {
+	const plain = freshRepo("wt-plain", false);
+	assert(!wt.needsIsolation({ root: plain }).isolation, "非 git 仓库不该隔离");
+	assert(/不是 git 仓库/.test(wt.needsIsolation({ root: plain }).reason), "应说明为什么没隔离");
+	const dir = freshRepo("wt-solo");
+	assert(wt.needsIsolation({ root: dir }).repo === dir, "git 仓库应识别 toplevel");
+	assert(!wt.needsIsolation({ root: dir, hasWriter: false }).isolation, "只有一个写任务不隔离");
+	assert(wt.needsIsolation({ root: dir, hasWriter: true }).isolation, "并行写应隔离");
+	assert(!wt.shouldIsolateTask({ role: "reviewer", onlyWriteTask: true, hasWriter: true }), "reviewer 不建 worktree");
+	assert(!wt.shouldIsolateTask({ role: "worker", onlyWriteTask: true, hasWriter: false }), "单人写任务不建 worktree");
+	rmSync(plain, { recursive: true, force: true });
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：主目录有未提交改动时拒绝隔离，不 stash 不覆盖", () => {
+	const dir = freshRepo("wt-dirty");
+	writeFileSync(join(dir, "README.md"), "改了一半\n");
+	assert(wt.isDirty(dir), "应看到未提交改动");
+	let threw = "";
+	try {
+		wt.createWorktree({ root: dir, taskId: "t-dirty-1" });
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/未提交的改动/.test(threw), `应拒绝并说明原因：${threw}`);
+	// 现场没被动过：改动还在，没被 stash。
+	assert(readFileSync(join(dir, "README.md"), "utf8") === "改了一半\n", "不该动主目录的文件");
+	assert(!existsSync(wt.worktreePath(dir, "t-dirty-1")), "失败时不该留下半成品目录");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：并行写建独立 checkout，合并回分支后清理干净", () => {
+	const dir = freshRepo("wt-merge");
+	const record = wt.createWorktree({ root: dir, taskId: "t-par-1" });
+	assert(existsSync(record.path), "worktree 目录应存在");
+	assert(record.base === "main" && record.branch === "steward/t-par-1", `分支与基线：${JSON.stringify(record)}`);
+	// 成员在隔离目录里改文件（不提交，像真模型那样）。
+	writeFileSync(join(record.path, "README.md"), "隔离里改完\n");
+	assert(wt.hasChanges(record), "应看到隔离里的改动");
+	// 主目录还看不到它（这就是并行不踩踏的证据）。
+	assert(readFileSync(join(dir, "README.md"), "utf8") === "hello\n", "合并前主目录不该变");
+	const localFiles = [".pi/steward/approval.json", ".pi/steward-locks/task.sqlite", ".steward/board.md"];
+	for (const file of localFiles) {
+		mkdirSync(join(record.path, file, ".."), { recursive: true });
+		writeFileSync(join(record.path, file), "local state fixture\n");
+	}
+	wt.git(record.path, ["add", "--", localFiles[0]], false);
+	writeFileSync(join(record.path, ".pi/project-rules.md"), "project configuration\n");
+	const inspected = wt.mergeStat(record.path, record.base);
+	assert(/README.md/.test(inspected.summary) || /README/.test(inspected.diff), "验收应能看到改了什么");
+	assert(!`${inspected.summary}\n${inspected.diff}`.includes("local state fixture") && localFiles.every((file) => !inspected.summary.includes(file)), "预览应排除已暂存和未跟踪的 Steward 状态");
+	const merged = wt.mergeWorktree(record);
+	assert(merged.ok, `合并应成功：${JSON.stringify(merged)}`);
+	assert(readFileSync(join(dir, "README.md"), "utf8") === "隔离里改完\n", "合并后主目录应有成员的改动");
+	assert(existsSync(join(dir, ".pi/project-rules.md")), "其它项目 .pi 文件仍应合并");
+	const tracked = wt.git(dir, ["ls-files"]).stdout;
+	assert(localFiles.every((file) => !tracked.includes(file)), "本地 Steward 状态不能进入主分支");
+	const cleaned = wt.removeWorktree(record);
+	assert(cleaned.ok, `清理应成功：${JSON.stringify(cleaned)}`);
+	assert(!existsSync(record.path), "worktree 目录应删除");
+	assert(!wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "临时分支应删除");
+	assert(wt.git(dir, ["worktree", "list"]).stdout.split("\n").length === 1, "git worktree list 不该留幽灵");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：分支已有 Steward 状态的历史时拒绝自动合并", () => {
+	const dir = freshRepo("wt-state-history");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-state-history" });
+		const file = ".pi/steward/approval.json";
+		mkdirSync(join(record.path, file, ".."), { recursive: true });
+		writeFileSync(join(record.path, file), "committed local state fixture\n");
+		wt.git(record.path, ["add", "--", file], false);
+		wt.git(record.path, ["commit", "-m", "local state fixture"], false);
+		wt.git(record.path, ["rm", "--", file], false);
+		wt.git(record.path, ["commit", "-m", "remove local state fixture"], false);
+		writeFileSync(join(record.path, "README.md"), "keep for review\n");
+		const result = wt.mergeWorktree(record);
+		assert(!result.ok && result.reason.includes("Steward 状态"), "即使后来删除状态文件，合并也不能带入含状态的提交历史");
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === record.baseCommit, "拒绝后主分支保持原样");
+		assert(readFileSync(join(record.path, "README.md"), "utf8") === "keep for review\n", "保留工作树供处理");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：冲突时保留现场并上报，不静默丢弃", () => {
+	const dir = freshRepo("wt-conflict");
+	const record = wt.createWorktree({ root: dir, taskId: "t-par-2" });
+	writeFileSync(join(record.path, "README.md"), "隔离版本的改法\n");
+	// 主目录也改了同一行并提交：合并必然冲突。
+	writeFileSync(join(dir, "README.md"), "主目录版本的改法\n");
+	wt.git(dir, ["add", "-A"]);
+	wt.git(dir, ["commit", "-q", "-m", "boss 的改动"]);
+	const merged = wt.mergeWorktree(record);
+	assert(!merged.ok, "冲突时应报失败");
+	assert((merged.conflicting ?? []).some((f) => /README\.md/.test(f)), `应列出冲突文件：${JSON.stringify(merged)}`);
+	// 现场保留：worktree 目录与分支都还在，冲突标记留在主目录里。
+	assert(existsSync(record.path), "冲突后 worktree 不该被删");
+	assert(wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "冲突后临时分支不该被删");
+	assert(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "主目录应留着冲突现场");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：拒绝错分支合并，建树重试保留原 checkout", () => {
+	const dir = freshRepo("wt-wrong-branch");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-branch" });
+		writeFileSync(join(record.path, "README.md"), "留在隔离目录\n");
+		wt.git(dir, ["switch", "-c", "other"], false);
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok && merged.reason.includes("main"), "必须先回到登记的基线分支");
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "其它分支的 HEAD 应保持原样");
+		assert(wt.isDirty(record.path), "拒绝时也不能在任务目录自动提交");
+		let refused = false;
+		try { wt.createWorktree({ root: dir, taskId: "t-branch" }); } catch { refused = true; }
+		assert(refused && readFileSync(join(record.path, "README.md"), "utf8") === "留在隔离目录\n", "重试不能删除同名 checkout");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：预览所有改动，重启恢复索引并保护清理现场", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { runStewardCommand } = await load("extension/steward.js");
+	const dir = freshRepo("wt-restart");
+	let runtime;
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-preview" });
+		writeFileSync(join(record.path, "first.txt"), "committed marker\n");
+		wt.git(record.path, ["add", "first.txt"], false);
+		wt.git(record.path, ["commit", "-m", "member commit"], false);
+		writeFileSync(join(record.path, "second.txt"), "staged marker\n");
+		wt.git(record.path, ["add", "second.txt"], false);
+		writeFileSync(join(record.path, "README.md"), "working marker\n");
+		writeFileSync(join(record.path, "fourth.txt"), `untracked marker\n${"long".repeat(6000)}\n`);
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		assert(runtime.worktreeOf("t-preview")?.base === "main", "重启后应按任务编号找到原基线");
+		const preview = runtime.inspectWorktree("t-preview");
+		for (const content of ["committed marker", "staged marker", "working marker", "untracked marker", "截断"]) {
+			assert(preview.diff?.includes(content), `预览应显示 ${content}`);
+		}
+		let reset = false;
+		await runStewardCommand("clear", {
+			runtime,
+			ctx: { cwd: dir, ui: { notify: () => {}, confirm: async () => true } },
+			resetAll() { reset = true; },
+		});
+		assert(!reset && !runtime.isClosing && existsSync(join(record.path, "fourth.txt")), "清理应拒绝删除待验收 checkout");
+		assert(runtime.mergeWorktree("t-preview").ok, "恢复的 worktree 应能在原基线验收");
+		assert(existsSync(join(dir, "fourth.txt")) && !runtime.worktreeOf("t-preview"), "合并应收录未跟踪文件并清理索引");
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回退主目录", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = freshRepo("wt-runtime");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		{ name: "w2", codename: "阿二", role: "worker", department: "docs" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	// 第一个写任务：不隔离（此刻没有别的写任务）。
+	assert(!runtime.isolateFor("t-solo", "w1").isolation, "单人写不该隔离");
+	// 模拟另一个写任务在途：此刻再派就隔离。
+	runtime.writers.set("t-other", "w2");
+	const isolated = runtime.isolateFor("t-par", "w1");
+	assert(isolated.isolation && isolated.record, `并行写应建隔离：${JSON.stringify(isolated.reason)}`);
+	assert(isolated.record.taskId === "t-par", "隔离记录应挂到任务上");
+	assert(runtime.worktreeOf("t-par")?.path === isolated.record.path, "worktreeOf 应能查到");
+	assert(/改动/.test(runtime.inspectWorktree("t-par").message), "验收应能给出改动摘要");
+	await runtime.releaseWorktree("w1");
+	const dropped = runtime.discardWorktree("t-par");
+	assert(dropped.ok && runtime.worktreeList().length === 0, `丢弃后应清理干净：${dropped.message}`);
+	// 非 git 仓库：回退主目录，不报错。
+	const plain = freshRepo("wt-runtime-plain", false);
+	const plainRuntime = new StewardRuntime({ cwd: plain, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	plainRuntime.writers.set("t-other", "w1");
+	const fallback = plainRuntime.isolateFor("t-plain", "w1");
+	assert(!fallback.isolation && /不是 git 仓库/.test(fallback.reason), `非 git 仓库应回退：${fallback.reason}`);
+	runtime.stop();
+	plainRuntime.stop();
+	rmSync(dir, { recursive: true, force: true });
+	rmSync(plain, { recursive: true, force: true });
+});
+
+await check("worktree：并行写时成员真的被放进隔离目录，跑完放回主目录", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = freshRepo("wt-wire");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		{ name: "w2", codename: "阿二", role: "worker", department: "docs" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const seen = [];
+	runtime.pool.runTask = async (name) => {
+		seen.push({ name, dir: runtime.pool.memberDir(name) });
+		// 成员「在隔离目录里改文件」：只有这样合并才有东西可验。
+		const cwd = runtime.pool.memberDir(name);
+		if (cwd) writeFileSync(join(cwd, "README.md"), `改自 ${name}\n`);
+		return { status: "done", text: "ok" };
+	};
+	// 另一个人在途：这条写任务必须被隔离（判定按「另一个成员也在写」或「自己还有一单在跑」）。
+	runtime.writers.set("t-busy", "w2");
+	await runtime.executeTask("t-wire", "w1", "改 README", join(paths.reports, "t-wire.md"));
+	assert(seen.length === 1, "应只跑一轮");
+	assert(seen[0].dir && seen[0].dir !== dir && seen[0].dir.includes("t-wire"), `并行写应指到 t-wire 的 worktree：${JSON.stringify(seen)}`);
+	assert(runtime.pool.memberDir("w1") === undefined, "跑完应放回主目录");
+	assert(runtime.writers.size === 0 || !runtime.writers.has("t-wire"), "写任务登记应清掉");
+	const record = runtime.worktreeOf("t-wire");
+	assert(record, "隔离记录应还在等验收");
+	assert(readFileSync(join(dir, "README.md"), "utf8") === "hello\n", "验收前主目录不该变");
+	const merged = runtime.mergeWorktree("t-wire");
+	assert(merged.ok, `验收合并应成功：${merged.message}`);
+	assert(readFileSync(join(dir, "README.md"), "utf8") === "改自 w1\n", "合并后主目录应是成员的改动");
+	assert(runtime.worktreeList().length === 0, "合并后不该留下挂在内存里的隔离记录");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：成员目录复位失败仍保留任务结果和隔离锁", async () => {
+	const dir = freshRepo("wt-reset-failure");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const receipts = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
+	const setDir = runtime.pool.setMemberDir.bind(runtime.pool);
+	try {
+		runtime.writers.set("other-writer", "w2");
+		runtime.pool.setMemberDir = async (name, cwd, lock) => {
+			if (!cwd) throw new Error("reset failed");
+			return setDir(name, cwd, lock);
+		};
+		runtime.pool.runTask = async () => ({ status: "done", text: "已完成修改" });
+		const task = await runtime.talk("w1", "核对工作区");
+		await runtime.settlePending();
+		const report = readFileSync(task.reportPath, "utf8");
+		assert(report.includes("- status: done") && report.includes("已完成修改") && report.includes("reset failed"), "报告应保留原结果并记录复位失败");
+		assert(receipts.some((text) => text.includes("已完成修改") && text.includes("reset failed")), "原回执应附上复位警告");
+		assert(!runtime.discardWorktree(task.taskId).ok, "无法确认成员离开时不能清理隔离目录");
+		runtime.pool.setMemberDir = setDir;
+		await runtime.releaseWorktree("w1");
+		assert(runtime.discardWorktree(task.taskId).ok, "成员离开后可以清理");
+	} finally {
+		await runtime.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：同一轮的写任务各自隔离，后来者等待已开始的主目录写者", async () => {
+	const dir = freshRepo("wt-dispatch-batch");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, ["w1", "w2"].map((name) => ({ name, role: "worker" })));
+	saveTeam(paths, team);
+	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const seen = new Map();
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	try {
+		runtime.pool.runTask = async (name, text) => {
+			seen.set(text, runtime.pool.memberDir(name));
+			if (text.endsWith("\nsolo")) {
+				entered.resolve();
+				await release.promise;
+			}
+			return { status: "done", text: "done" };
+		};
+		const first = await runtime.talk("w1", "first");
+		const second = await runtime.talk("w2", "second");
+		await runtime.settlePending(3000);
+		const a = runtime.worktreeOf(first.taskId)?.path;
+		const b = runtime.worktreeOf(second.taskId)?.path;
+		assert(a && b && a !== b && seen.get("[from boss]\nfirst") === a && seen.get("[from boss]\nsecond") === b, "一轮内派给两个写者时，第一单也必须从自己的 checkout 开始");
+		await runtime.talk("w1", "solo");
+		await entered.promise;
+		assert(seen.get("[from boss]\nsolo") === undefined, "没有并行写者时仍在主目录开工");
+		const later = await runtime.talk("w2", "later");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(!seen.has("[from boss]\nlater"), "主目录已有写者时，后来者应等待到它收工");
+		release.resolve();
+		await runtime.settlePending(3000);
+		assert(seen.has("[from boss]\nlater") && existsSync(later.reportPath), "主目录腾出后才开始并交付第二单");
+	} finally {
+		release.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：同成员连续接活串行换目录，运行中不能合并或丢弃", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = freshRepo("wt-queue");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const observed = [];
+	try {
+		runtime.writers.set("t-other", "w2");
+		runtime.pool.runTask = async (name, text) => {
+			observed.push({ text, dir: runtime.pool.memberDir(name) });
+			if (text === "[from boss]\nfirst") {
+				entered.resolve();
+				await release.promise;
+			}
+			return { status: "done", text: `done ${text}` };
+		};
+		const one = await runtime.talk("w1", "first");
+		await entered.promise;
+		const two = await runtime.talk("w1", "second");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(observed.length === 1 && !runtime.worktreeOf(two.taskId), "第二单不能抢第一单的 cwd");
+		assert(!runtime.mergeWorktree(one.taskId).ok && !runtime.discardWorktree(one.taskId).ok, "运行中要保护隔离目录");
+		assert(runtime.tracker.get("w1")?.taskId === one.taskId, "排队任务不能替换当前任务状态");
+		release.resolve();
+		await runtime.settlePending(3000);
+		assert(observed.length === 2 && observed[0].dir !== observed[1].dir, "两单应分别在自己的隔离目录完成");
+		assert([one, two].every((task) => existsSync(task.reportPath)), "两条回执均需落盘");
+		assert(runtime.pool.memberDir("w1") === undefined && runtime.discardWorktree(one.taskId).ok, "复位后才可以丢弃");
+	} finally {
+		release.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("继续：会话退出保留任务，原会话手动恢复编号、顺序和 worktree", async () => {
+	const dir = freshRepo("resume-worktree");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const open = (sessionId) => new StewardRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} });
+	const first = open("original");
+	const entered = Promise.withResolvers();
+	const observed = [];
+	let restored;
+	let other;
+	try {
+		first.writers.set("other-writer", "w2");
+		first.writeNotes("w1", "保留验收产物");
+		first.pool.runTask = async (_name, _text, _timeout, signal) => {
+			entered.resolve();
+			await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+			return { status: "failed", text: "", error: "interrupted" };
+		};
+		const original = await first.talk("w1", "核对工作区");
+		await entered.promise;
+		const checkout = first.worktreeOf(original.taskId)?.path;
+		assert(checkout, "原任务应该有隔离目录");
+		const second = await first.talk("w1", "随后检查报告");
+		await first.stopAndWait();
+		await first.settlePending();
+		assert(!existsSync(original.reportPath) && !existsSync(second.reportPath), "关机会暂停，不能生成完成或失败回执");
+		other = open("other-session");
+		assert(other.resumeTasks() === 0, "另一前台会话不能恢复这些任务");
+		assert(!other.discardWorktree(original.taskId).ok, "暂停任务的隔离目录仍需保留");
+		restored = open("original");
+		restored.pool.runTask = async (name, text) => {
+			observed.push({ text, dir: restored.pool.memberDir(name) });
+			return { status: "done", text: "已检查" };
+		};
+		restored.start();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(observed.length === 0, "打开原会话也不能自动恢复");
+		assert(restored.resumeTasks() === 2 && restored.resumeTasks() === 0, "继续只恢复原队列一次");
+		await restored.settlePending();
+		assert(observed.length === 2 && observed[0].dir === checkout && observed[1].dir === undefined, "已开始的任务应先在原目录续跑，排队任务随后正常执行");
+		assert(observed[0].text.includes(original.taskId) && observed[0].text.includes("核对工作区"), "恢复指令须标明原任务并保留任务内容");
+		assert(observed[0].text.includes("保留验收产物"), "恢复原任务仍应带上交接笔记");
+		assert(existsSync(original.reportPath) && existsSync(second.reportPath), "沿用此前的编号交付报告");
+	} finally {
+		await first.stopAndWait();
+		await restored?.stopAndWait();
+		await other?.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("reload：只恢复本轮中断的任务，沿用临时会话的编号与工作目录", async () => {
+	const dir = freshRepo("reload-worktree");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const open = () => new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const previous = open();
+	const entered = Promise.withResolvers();
+	const replacement = open();
+	try {
+		previous.writers.set("other-writer", "w2");
+		previous.pool.runTask = async (_name, _text, _timeout, signal) => {
+			entered.resolve();
+			await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+			return { status: "failed", text: "", error: "interrupted" };
+		};
+		const task = await previous.talk("w1", "核对现场");
+		await entered.promise;
+		const checkout = previous.worktreeOf(task.taskId)?.path;
+		assert(checkout, "任务应先进入隔离目录");
+		const interrupted = previous.snapshotReloadTasks();
+		await previous.stopAndWait();
+		assert(!existsSync(task.reportPath), "重载中断不能结算原任务");
+		const observed = [];
+		replacement.pool.runTask = async (name, text) => {
+			observed.push({ text, cwd: replacement.pool.memberDir(name) });
+			return { status: "done", text: "已继续核对" };
+		};
+		assert(replacement.resumeTasks() === 0, "临时会话没有跨进程恢复记录");
+		assert(replacement.resumeTasks(interrupted) === 1, "重载应接续内存中的原任务");
+		await replacement.settlePending();
+		assert(observed.length === 1 && observed[0].cwd === checkout, "应在原隔离目录续跑一次");
+		assert(observed[0].text.includes(`继续原任务 ${task.taskId}`), "应向成员下发带原编号的继续指令");
+		assert(existsSync(task.reportPath), "应沿用原报告路径");
+	} finally {
+		await previous.stopAndWait();
+		await replacement.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("继续：部长暂停时保留交接，手动恢复后送达", async () => {
+	const { dir, paths } = freshProject("resume-handover");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", role: "manager", department: "docs" }]);
+	saveTeam(paths, team);
+	const { updateTasks } = await load("workflow/task-journal.js");
+	updateTasks(paths, () => [{
+		sessionId: "original", taskId: "wait-for-review", target: "m1", text: "汇总审查", sender: "boss",
+		generation: 1, acceptedAt: Date.now(),
+	}]);
+	handoverModule.push(paths, "docs", { kind: "receipt", from: "审查员", to: "m1", text: "审查已完成" });
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "original", deliverToBoss: () => {} });
+	const delivered = [];
+	runtime.pool.runTask = async () => ({ status: "done", text: "汇总完毕" });
+	runtime.pool.insert = async (name, text) => {
+		delivered.push({ name, text });
+		return "";
+	};
+	try {
+		runtime.start();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(delivered.length === 0 && runtime.handoverBacklog()[0]?.count === 1, "打开 Pi 时交接不能唤醒暂停的部长");
+		assert(runtime.resumeTasks() === 1, "应恢复部长原任务");
+		await runtime.settlePending();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(delivered.length === 1 && delivered[0].name === "m1" && delivered[0].text.includes("审查已完成"), "恢复后应把积压交接交给原部长");
+		assert(runtime.handoverBacklog().length === 0, "已送达的交接不再积压");
+	} finally {
+		await runtime.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("wait：真 rack 收到消息或到期才续跑，原派活只回一次", async () => {
+	const { dir } = freshProject("rack-wait");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const requests = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		const content = body.messages.at(-1)?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+		requests.push(text);
+		const seconds = { 等消息: 5, 等到期: 0.8, 等关闭: 5 }[text];
+		const delta = seconds ? {
+			tool_calls: [{ index: 0, id: `wait-${requests.length}`, type: "function", function: { name: "wait", arguments: JSON.stringify({ seconds }) } }],
+		} : { content: text.includes("等待到期") ? "到期后完成" : text.includes("补充条件") ? "收到后完成" : `意外投递：${text}` };
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "wait-probe", object: "chat.completion.chunk", model: "wait-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, seconds ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1 });
+	let waiting = Promise.withResolvers();
+	const settlements = [];
+	pool.onMemberEvent((_name, event) => {
+		if (event.kind === "waiting") waiting.resolve();
+		if (event.kind === "settled" && event.id) settlements.push(event.id);
+	});
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "wait-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "wait-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindRole("w1", "worker");
+		const park = async (text, timeout) => {
+			waiting = Promise.withResolvers();
+			const task = pool.runTask("w1", text, timeout);
+			await Promise.race([waiting.promise, task.then((result) => { throw new Error(`等待时提前结算：${JSON.stringify(result)}`); })]);
+			return { task };
+		};
+		const { task: messageTask } = await park("等消息", 2_000);
+		await new Promise((resolve) => setTimeout(resolve, 2_100));
+		assert(requests.length === 1 && settlements.length === 0, "等待应结束模型轮，暂停执行计时，并保留在途派活");
+		await pool.insert("w1", "补充条件");
+		const message = await messageTask;
+		assert(message.status === "done" && message.text === "收到后完成", `补充消息应唤醒且归入原回执：${JSON.stringify(message)}`);
+		const { task: timeoutTask } = await park("等到期", 2_000);
+		const timeout = await timeoutTask;
+		assert(timeout.status === "done" && timeout.text === "到期后完成", `到期应唤醒且归入原回执：${JSON.stringify(timeout)}`);
+		assert(requests.length === 4 && new Set(settlements).size === 2 && settlements.length === 2, "消息和到期各只运行一轮、结算一次");
+		const { task: closedTask } = await park("等关闭", 2_000);
+		await pool.shutdownAndWait();
+		assert((await closedTask).status === "failed" && requests.length === 5, "rack 退出应取消等待和所有唤醒");
+	} finally {
+		await pool.shutdownAndWait();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录", async () => {
+	const dir = freshRepo("wt-process");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const ready = join(paths.root, "worktree-owner-ready");
+	const rackReady = join(paths.root, "worktree-rack-ready");
+	const startRack = join(paths.root, "worktree-start-rack");
+	const child = spawn(process.execPath, ["--input-type=module", "-e", `
+		import { existsSync, renameSync, writeFileSync } from "node:fs";
+		const [module, cwd, ready, rackReady, startRack] = process.argv.slice(1);
+		function publish(path, text) {
+			writeFileSync(path + ".tmp", text);
+			renameSync(path + ".tmp", path);
+		}
+		const { StewardRuntime } = await import(module);
+		const runtime = new StewardRuntime({ cwd, deliverToBoss: () => {} });
+		runtime.writers.set("other-task", "w2");
+		runtime.pool.runTask = async (name) => {
+			const [record] = runtime.worktreeList();
+			publish(ready, JSON.stringify({ taskId: record.taskId, path: record.path }));
+			const deadline = Date.now() + 10_000;
+			while (!existsSync(startRack) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+			if (!existsSync(startRack)) throw new Error("timed out waiting to start rack");
+			const rack = await runtime.pool.ensureMember(name);
+			const hello = await rack.send({ type: "hello" });
+			publish(rackReady, String(hello.pid));
+			return new Promise(() => {});
+		};
+		await runtime.talk("w1", "hold checkout");
+	`, pathToFileURL(join(buildDir, "workflow/runtime.js")).href, dir, ready, rackReady, startRack], { stdio: ["ignore", "ignore", "inherit"] });
+	const exited = new Promise((resolve) => child.once("exit", resolve));
+	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	let frozenRack;
+	try {
+		const { taskId, path } = JSON.parse(await waitForChildFile(ready, child));
+		assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "目录交给 rack 之前，另一个前台也不可验收或丢弃");
+		writeFileSync(startRack, "start");
+		const rackPid = Number(await waitForChildFile(rackReady, child));
+		if (process.platform !== "win32") {
+			process.kill(rackPid, "SIGSTOP");
+			frozenRack = rackPid;
+			child.kill("SIGKILL");
+			await exited;
+			assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "前台退出后，尚未退出的 rack 仍使用 checkout");
+			process.kill(rackPid, "SIGCONT");
+			frozenRack = undefined;
+		} else {
+			child.kill();
+			await exited;
+		}
+		const deadline = Date.now() + 5000;
+		let discarded = reviewer.discardWorktree(taskId);
+		while (!discarded.ok && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			discarded = reviewer.discardWorktree(taskId);
+		}
+		assert(discarded.ok && !existsSync(path) && !reviewer.worktreeOf(taskId), `rack 离开后可验收或丢弃：${discarded.message}`);
+	} finally {
+		if (child.exitCode === null && child.signalCode === null) child.kill();
+		await exited;
+		if (frozenRack) {
+			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack 已退出 */ }
+		}
+		reviewer.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：换目录走 cwd 帧（不靠重复 spawn），会话真的被重建", async () => {
+	const { RackProcess } = hostModule;
+	const dir = freshRepo("wt-cwd");
+	const rack = new RackProcess("rack-test", dir);
+	// 不起子进程：把 send 换成记录器，只看它发什么帧。
+	const frames = [];
+	rack.send = (cmd) => {
+		frames.push(cmd);
+		return Promise.resolve({ ok: true });
+	};
+	// 还没 spawn 的成员：只记 Map，不发帧（等真正 spawn 时再带上目录）。
+	await rack.setDir("w1", join(dir, "wt-a"));
+	assert(frames.length === 0, `没 spawn 过就不该发 cwd 帧：${JSON.stringify(frames)}`);
+	// 端口：伪造「已 spawn」的内部状态（真实路径由下面的子进程用例覆盖）。
+	rack.spawned.add("w1");
+	rack.rememberSession("w1", join(dir, "s.json"));
+	rack.rememberRole("w1", "worker", "你是工人", { codename: "阿一", up: "阿管" });
+	await rack.setDir("w1", join(dir, "wt-b"));
+	assert(frames.length === 1, `已 spawn 的成员换目录必须发帧：${JSON.stringify(frames)}`);
+	const frame = frames[0];
+	assert(frame.type === "cwd", `应当是 cwd 帧（重复 spawn 会被幂等短路）：${frame.type}`);
+	assert(frame.cwd === join(dir, "wt-b") && frame.name === "w1", "帧里要带新目录与成员名");
+	assert(frame.sessionFile && frame.codename === "阿一" && frame.up === "阿管", "重建会话要带上身份，否则会丢上下文");
+	assert(rack.dirOf("w1") === join(dir, "wt-b"), "宿主侧也要记下新目录");
+	await rack.setDir("w1", undefined);
+	assert(frames[1]?.cwd === dir, "复位时应当发回主目录");
+	assert(rack.dirOf("w1") === dir, "复位后宿主侧应回到主目录");
+	rack.shutdown();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：真 rack 里换目录后，成员在隔离目录写、复位后回主目录（端到端）", async () => {
+	const { RackProcess } = hostModule;
+	const dir = freshRepo("wt-e2e");
+	const wt = join(dir, "wt-e2e-one");
+	execFileSync("git", ["worktree", "add", "-q", "-b", "steward/e2e", wt, "main"], { cwd: dir });
+	const rack = new RackProcess("rack-e2e", dir);
+	const events = [];
+	const tracker = new statusModule.StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
+	const homeSettled = Promise.withResolvers();
+	let home = false;
+	const homeStates = [];
+	rack.onEvent((name, event) => {
+		events.push(event.kind);
+		tracker.observe(name, event);
+		if (!home) return;
+		homeStates.push([event.kind, tracker.get(name)?.state]);
+		if (event.kind === "settled" && !event.id) homeSettled.resolve();
+	});
+	try {
+		await rack.setDir("w1", wt);
+		await rack.spawnMember("w1");
+		// 让成员自己跑一段 node：它只能在自己的 cwd 里写文件，写哪儿就是哪儿。
+		const writeFrame = (cmp) =>
+			`用 bash 跑一句：node -e "require('fs').writeFileSync('who.txt','${cmp}')"，然后回复一句话。`;
+		// 1. 在隔离目录里跑一轮：文件必须落在 worktree，而不是主目录。
+		await rack.send({ type: "prompt", name: "w1", text: writeFrame("wt") }, 120_000);
+		const firstRequest = events.indexOf("request_start");
+		const firstTool = events.indexOf("tool_start");
+		const firstDelta = events.indexOf("text_delta");
+		assert(firstRequest >= 0 && firstRequest < firstTool && (firstDelta < 0 || firstRequest < firstDelta),
+			"rack 必须在模型输出和工具调用之前发 request_start");
+		assert(events.indexOf("request_end") > firstRequest && events.indexOf("request_end") < firstTool, "助手消息结束后先关闭模型请求，再执行工具");
+		assert(existsSync(join(wt, "who.txt")), "成员应当落在 worktree 里");
+		assert(!existsSync(join(dir, "who.txt")), "不该写进主目录");
+		// 2. 复位：同一成员换回主目录，会话被重建（不是继续用旧目录）。
+		await rack.setDir("w1", undefined);
+		home = true;
+		await rack.send({ type: "prompt", name: "w1", text: writeFrame("main"), streaming: "followUp" }, 120_000);
+		const deadline = setTimeout(() => homeSettled.reject(new Error("后台会话超时")), 120_000);
+		try {
+			await homeSettled.promise;
+		} finally {
+			clearTimeout(deadline);
+		}
+		assert(homeStates.some(([kind, state]) => kind === "agent_start" && state === "running"), "后台 followUp 应在首包前显示工作");
+		assert(homeStates.some(([kind, state]) => kind === "tool_start" && state === "running") && tracker.get("w1")?.state === "idle", "跟随实际工具和会话结算显示运行或空闲");
+		// rack 侧真的把会话挪了目录（不只是宿主记了个 Map）。
+		const status = await rack.send({ type: "status", name: "w1" }, 30_000);
+		assert(status?.busy === false, "换目录后会话应当还活着、并且空闲");
+		assert(existsSync(join(dir, "who.txt")), "复位后应当写回主目录");
+		assert(readFileSync(join(wt, "who.txt"), "utf8").trim() === "wt", "worktree 里应当是隔离那一轮写的");
+		assert(readFileSync(join(dir, "who.txt"), "utf8").trim() === "main", "主目录里应当是复位那一轮写的");
+	} finally {
+		rack.shutdown();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：/steward worktree 子命令能被解析（list/show/merge/drop）", async () => {
+	const { parseStewardCommand } = await load("extension/steward.js");
+	assert(parseStewardCommand("worktree").sub === "worktree", "worktree 应识为子命令");
+	assert(parseStewardCommand("worktree merge t-1").rest.join(" ") === "merge t-1", "应把参数交给子命令");
+	// 整句不落在子命令里时仍然当任务。
+	assert(parseStewardCommand("修一下 worktree").sub === "", "首词不是子命令就当任务");
+});

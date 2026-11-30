@@ -10,13 +10,16 @@
  * 断言失败 = 文档与代码不一致，直接退出码 1（可接进 CI 或收尾门禁）。
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (file) => readFileSync(join(root, file), "utf8");
+const unitScripts = ["scripts/unit.mjs", ...readdirSync(join(root, "scripts/unit"), { withFileTypes: true })
+	.filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
+	.map((entry) => `scripts/unit/${entry.name}`)];
 
 let failed = 0;
 const check = (name, fn) => {
@@ -206,7 +209,7 @@ check("M14：README 写清 unit 的异步/对账口径", () => {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
 	const unit = read("scripts/unit.mjs");
-	assert(unit.includes("await fn();"), "check 必须 await 用例");
+	assert(read("scripts/unit/lib/context.mjs").includes("await fn();"), "check 必须 await 用例");
 	assert(unit.includes("const registered ="), "必须有条数对账");
 	assert(!/join\(tmpdir\(\), "steward-unit"\)\s*;/.test(unit), "构建目录不能再按固定名写死");
 });
@@ -255,7 +258,7 @@ check("结案表：21 项齐全，且点名的断言都真实存在", () => {
 	for (const id of ids) {
 		assert(new RegExp(`^\\| ${id} \\|`, "m").test(table), `结案表缺少 ${id} 这一行`);
 	}
-	const scripts = ["scripts/unit.mjs", "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
+	const scripts = [...unitScripts, "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
 		.map((f) => {
 			try {
 				return read(f);
@@ -415,7 +418,7 @@ check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 // 收尾门禁表里的数字必须是真的（上一版写着 12 项，实际 14 项 —— 陈旧记录被审计抓到）。
 check("结案表：门禁表里的统计数字与实测一致", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
-	const unitCount = (read("scripts/unit.mjs").match(/^await check\(/gm) ?? []).length;
+	const unitCount = unitScripts.flatMap((file) => read(file).match(/^await check\(/gm) ?? []).length;
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
 	assert(table.includes(`| \`pnpm unit\` | ${unitCount} 项全部通过`), `门禁表写的 unit 条数与脚本不一致（应为 ${unitCount}）`);
