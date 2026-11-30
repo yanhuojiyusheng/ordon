@@ -18,6 +18,9 @@ import { fileURLToPath } from "node:url";
 
 export const root = fileURLToPath(new URL("../../..", import.meta.url));
 export const buildDir = process.env.STEWARD_UNIT_BUILD;
+// 单测默认屏蔽宿主用户的 ~/.pi/steward/config.json，避免个人配置污染测试夹具；
+// 需要测试全局配置合并的用例显式传 globalPath 或覆写环境变量。
+process.env.PI_STEWARD_GLOBAL_CONFIG ??= "";
 
 export const load = (file) => import(pathToFileURL(join(buildDir, file)).href);
 export const { hireMembers, fireMembers, loadTeam, saveTeam, ensureDirs, assertCodename, findCodename, writeBoard, readBoard } =

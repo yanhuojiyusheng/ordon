@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { withStateLock } from "./lock.js";
 
@@ -12,6 +13,20 @@ export const STEWARD_DIR = ".pi/steward";
 /** 兼容旧位置：老项目里已经有 `.steward/`，读的时候先看新位置、再看老位置。 */
 export const LEGACY_STEWARD_DIR = ".steward";
 export const STEWARD_LOCK_DIR = ".pi/steward-locks";
+
+/**
+ * 用户级全局配置文件路径（默认 `~/.pi/steward/config.json`）。
+ * 支持用环境变量 `PI_STEWARD_GLOBAL_CONFIG` 指定路径，设为空串或 `"none"` 则禁用全局配置（单测隔离用）。
+ */
+export function globalConfigPath(): string | undefined {
+	const override = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	if (override !== undefined) {
+		const trimmed = override.trim();
+		if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
+		return trimmed;
+	}
+	return join(homedir(), STEWARD_DIR, "config.json");
+}
 
 /**
  * 状态目录内的布局。

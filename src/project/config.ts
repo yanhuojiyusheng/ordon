@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { DEFAULT_CONFIG, isThinkingLevel, type MemberRole, type StewardConfig, type ThinkingLevel } from "../team/types.js";
-import type { StewardPaths } from "./paths.js";
+import { globalConfigPath, type StewardPaths } from "./paths.js";
 
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
 
@@ -19,14 +20,66 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** 读取并解析单个 JSON 配置文件；文件不存在返回 undefined，JSON 损坏或非对象抛 ConfigError。 */
+function readRawConfigFile(path: string): Record<string, unknown> | undefined {
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw new ConfigError(`cannot read config: ${(error as Error).message}`, path);
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		throw new ConfigError(`invalid JSON in config: ${(error as Error).message}`, path);
+	}
+	if (!isRecord(parsed)) throw new ConfigError("config must be a JSON object", path);
+	return parsed;
+}
+
 /**
- * 从任意对象里挑出合法的配置字段，缺失或类型不符的一律回退到默认值。
+ * 合并用户级全局配置与项目级配置（项目覆盖全局）：
+ * - 标量字段按项目优先；
+ * - `roleModels` / `roleThinking` 按角色合并；项目侧显式传 `""` 或 `null` 可清除全局对应角色覆盖。
+ */
+export function mergeRawConfigs(
+	globalRaw: Record<string, unknown> | undefined,
+	projectRaw: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	if (!globalRaw) return projectRaw;
+	if (!projectRaw) return globalRaw;
+
+	const merged: Record<string, unknown> = { ...globalRaw, ...projectRaw };
+	for (const key of ["roleModels", "roleThinking"] as const) {
+		const baseMap = isRecord(globalRaw[key]) ? globalRaw[key] : undefined;
+		const overMap = isRecord(projectRaw[key]) ? projectRaw[key] : undefined;
+		if (!baseMap && !overMap) continue;
+		const combined: Record<string, unknown> = { ...(baseMap ?? {}) };
+		if (overMap) {
+			for (const [role, value] of Object.entries(overMap)) {
+				if (value === null || (typeof value === "string" && !value.trim())) {
+					delete combined[role];
+				} else {
+					combined[role] = value;
+				}
+			}
+		}
+		merged[key] = combined;
+	}
+	return merged;
+}
+
+/**
+ * 从任意对象里挑出合法的配置字段，缺失或类型不符的一律回退到基线（默认 DEFAULT_CONFIG）。
  *
  * 这里刻意不抛错：配置文件是人手写的，一个笔误不该让整个扩展起不来。
  * 只有 JSON 本身语法错误才抛 ConfigError。
  */
-export function pickConfig(raw: unknown, path: string): StewardConfig {
-	if (raw === undefined) return { ...DEFAULT_CONFIG };
+export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEFAULT_CONFIG): StewardConfig {
+	if (raw === undefined) return { ...base };
 	if (!isRecord(raw)) throw new ConfigError("config must be a JSON object", path);
 
 	type NumberKey = {
@@ -35,14 +88,14 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 
 	const pickNumber = (key: NumberKey, min: number, int = false): number => {
 		const value = raw[key];
-		const fallback = DEFAULT_CONFIG[key];
+		const fallback = base[key];
 		if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
 		if (value < min) return fallback;
 		return int ? Math.floor(value) : value;
 	};
 
 	const pickRoleModels = (): Partial<Record<MemberRole, string>> | undefined => {
-		if (!isRecord(raw.roleModels)) return undefined;
+		if (!isRecord(raw.roleModels)) return base.roleModels ? { ...base.roleModels } : undefined;
 		const out: Partial<Record<MemberRole, string>> = {};
 		for (const role of MEMBER_ROLES) {
 			const value = raw.roleModels[role];
@@ -52,7 +105,7 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 	};
 
 	const pickRoleThinking = (): Partial<Record<MemberRole, ThinkingLevel>> | undefined => {
-		if (!isRecord(raw.roleThinking)) return undefined;
+		if (!isRecord(raw.roleThinking)) return base.roleThinking ? { ...base.roleThinking } : undefined;
 		const out: Partial<Record<MemberRole, ThinkingLevel>> = {};
 		for (const role of MEMBER_ROLES) {
 			const value = raw.roleThinking[role];
@@ -74,27 +127,23 @@ export function pickConfig(raw: unknown, path: string): StewardConfig {
 		bossDelivery:
 			raw.bossDelivery === "queue" || raw.bossDelivery === "steer" || raw.bossDelivery === "auto"
 				? raw.bossDelivery
-				: DEFAULT_CONFIG.bossDelivery,
+				: base.bossDelivery,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 	};
 }
 
-/** 读取状态目录下的 `config.json`；文件不存在时返回默认配置。 */
-export function loadConfig(paths: StewardPaths): StewardConfig {
-	let text: string;
-	try {
-		text = readFileSync(paths.config, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ...DEFAULT_CONFIG };
-		throw new ConfigError(`cannot read config: ${(error as Error).message}`, paths.config);
-	}
-
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch (error) {
-		throw new ConfigError(`invalid JSON in config: ${(error as Error).message}`, paths.config);
-	}
-	return pickConfig(parsed, paths.config);
+/**
+ * 读取配置：先读用户级 `~/.pi/steward/config.json`，再与项目级 `.pi/steward/config.json` 合并（项目优先）。
+ * 均不存在时返回默认配置。
+ */
+export function loadConfig(paths: StewardPaths, globalPath: string | undefined = globalConfigPath()): StewardConfig {
+	const sameFile = globalPath !== undefined && resolve(globalPath) === resolve(paths.config);
+	const globalRaw = globalPath && !sameFile ? readRawConfigFile(globalPath) : undefined;
+	const projectRaw = readRawConfigFile(paths.config);
+	if (!globalRaw && !projectRaw) return { ...DEFAULT_CONFIG };
+	const base = globalRaw ? pickConfig(globalRaw, globalPath!, DEFAULT_CONFIG) : DEFAULT_CONFIG;
+	if (!projectRaw) return base;
+	const merged = mergeRawConfigs(globalRaw, projectRaw);
+	return pickConfig(merged, paths.config, base);
 }

@@ -848,7 +848,8 @@ export class RackPool implements Host {
 		systemPrompt?: string,
 		identity?: { codename?: string; up?: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel },
 	): void {
-		this.memberRole.set(member, {
+		const previous = this.memberRole.get(member);
+		const next = {
 			role,
 			...(systemPrompt ? { systemPrompt } : {}),
 			...(identity?.codename ? { codename: identity.codename } : {}),
@@ -857,7 +858,12 @@ export class RackPool implements Host {
 			...(identity?.department !== undefined ? { department: identity.department } : {}),
 			...(identity?.model ? { model: identity.model } : {}),
 			...(identity?.thinkingLevel ? { thinkingLevel: identity.thinkingLevel } : {}),
-		});
+		};
+		this.memberRole.set(member, next);
+		// 模型或思考强度变化时标记待重绑：下次派活前在空闲时平滑切换，不打断正在跑的活。
+		if (previous && (previous.model !== next.model || previous.thinkingLevel !== next.thinkingLevel)) {
+			this.rolesToRefresh.add(member);
+		}
 	}
 
 	/** 角色变更后按原会话文件重绑，失败时下次连接继续尝试。 */

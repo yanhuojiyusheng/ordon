@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { agentFile, stewardPaths } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
-import type { BossDelivery, Role } from "../team/types.js";
+import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog } from "../tui/dialog.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
@@ -352,12 +352,28 @@ export default function (pi: ExtensionAPI) {
 		return ctx.sessionManager?.getSessionFile?.() ? ctx.sessionManager.getSessionId() : undefined;
 	};
 
+	const bossModelOf = (ctx?: ExtensionContext): { model?: string; thinkingLevel?: ThinkingLevel } => {
+		const model = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+		let thinkingLevel: ThinkingLevel | undefined;
+		try {
+			const level = pi.getThinkingLevel?.();
+			if (isThinkingLevel(level)) thinkingLevel = level;
+		} catch {
+			// 测试桩可能未提供 getThinkingLevel。
+		}
+		return {
+			...(model ? { model } : {}),
+			...(thinkingLevel ? { thinkingLevel } : {}),
+		};
+	};
+
 	const ensureRuntime = (ctx: ExtensionContext): StewardRuntime => {
 		if (!runtime) {
 			runtimeSessionId = savedSessionId(ctx);
 			runtime = new StewardRuntime({
 				cwd: ctx.cwd,
 				sessionId: runtimeSessionId,
+				defaultModel: bossModelOf(ctx),
 				requestHireApproval: (request, signal) => hireApprovalDialog(lastCtx ?? ctx, request, signal),
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
 					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
@@ -416,6 +432,7 @@ export default function (pi: ExtensionAPI) {
 		} else {
 			restoreSessionPlan(ctx);
 		}
+		runtime?.setDefaultModel(bossModelOf(ctx));
 		if (ctx.hasUI && sessionId && (runtime?.hasPausedTasks() ?? readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId))) {
 			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
 		}
@@ -655,5 +672,20 @@ export default function (pi: ExtensionAPI) {
 	// 成员吐字时面板右边的「虚影」要动，所以流式文本也得触发重绘。
 	pi.on("message_update", (event) => {
 		if (event.message.role === "assistant") ui?.refresh();
+	});
+	// boss 切换模型或思考强度时同步给运行时，未单独配置模型的成员自动跟随。
+	pi.on("model_select", (event, ctx) => {
+		lastCtx = ctx;
+		runtime?.setDefaultModel({
+			model: `${event.model.provider}/${event.model.id}`,
+			thinkingLevel: bossModelOf(ctx).thinkingLevel,
+		});
+	});
+	pi.on("thinking_level_select", (event, ctx) => {
+		lastCtx = ctx;
+		runtime?.setDefaultModel({
+			model: bossModelOf(ctx).model,
+			thinkingLevel: event.level,
+		});
 	});
 }

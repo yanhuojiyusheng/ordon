@@ -190,3 +190,50 @@ await check("模型分层：hire 支持单人 model/thinkingLevel 持久化并�
 	}
 	assert(/thinkingLevel/.test(threw), `非法 thinkingLevel 应整批拒绝：${threw}`);
 });
+
+await check("配置合并：~/.pi/steward/config.json 与项目 config.json 按字段和角色合并，支持项目清除全局覆盖", async () => {
+	const { mkdirSync, writeFileSync } = await import("node:fs");
+	const { dirname, join } = await import("node:path");
+	const { load } = await import("./lib/context.mjs");
+	const { loadConfig } = await load("project/config.js");
+	const { resolveMemberModelConfig } = await load("rack/model-spec.js");
+	const { dir, paths } = freshProject("global-config-merge");
+
+	const globalFile = join(dir, "fake-home", ".pi", "steward", "config.json");
+	mkdirSync(dirname(globalFile), { recursive: true });
+	writeFileSync(globalFile, JSON.stringify({
+		rackSize: 8,
+		bossDelivery: "queue",
+		roleModels: { worker: "openai/gpt-5-mini", reviewer: "anthropic/claude-opus-4-5", planner: "openai/o3" },
+		roleThinking: { worker: "low", reviewer: "high" },
+	}));
+
+	// 1. 仅有全局配置时，全局配置生效。
+	const onlyGlobal = loadConfig(paths, globalFile);
+	assert(onlyGlobal.rackSize === 8 && onlyGlobal.bossDelivery === "queue", `应继承全局标量配置：${JSON.stringify(onlyGlobal)}`);
+	assert(onlyGlobal.roleModels?.worker === "openai/gpt-5-mini" && onlyGlobal.roleModels?.reviewer === "anthropic/claude-opus-4-5", "应继承全局 roleModels");
+
+	// 2. 项目配置覆盖同名标量与单个角色，保留未覆盖的全局角色，且 "" / null 可清除全局角色覆盖。
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(paths.config, JSON.stringify({
+		bossDelivery: "auto",
+		roleModels: { worker: "openai/gpt-5.4", planner: "" },
+		roleThinking: { reviewer: null, manager: "medium" },
+	}));
+	const merged = loadConfig(paths, globalFile);
+	assert(merged.rackSize === 8, "项目未写的标量应保留全局值");
+	assert(merged.bossDelivery === "auto", "项目标量应覆盖全局值");
+	assert(merged.roleModels?.worker === "openai/gpt-5.4", "项目角色模型应覆盖全局值");
+	assert(merged.roleModels?.reviewer === "anthropic/claude-opus-4-5", "项目未写的角色应保留全局值");
+	assert(!merged.roleModels?.planner, "项目写空串应清除全局对应角色覆盖");
+	assert(merged.roleThinking?.worker === "low" && merged.roleThinking?.manager === "medium" && !merged.roleThinking?.reviewer, `roleThinking 合并与 null 清除结果不对：${JSON.stringify(merged.roleThinking)}`);
+
+	// 3. 跟随 boss 默认模型优先级：单人 > 合并后角色配置 > boss 当前模型。
+	const bossDefault = { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high" };
+	const followBoss = resolveMemberModelConfig({ role: "planner" }, merged, bossDefault);
+	assert(followBoss.model === "anthropic/claude-sonnet-4-5" && followBoss.thinkingLevel === "high", `未配角色模型的成员应跟随 boss：${JSON.stringify(followBoss)}`);
+	const keepRole = resolveMemberModelConfig({ role: "worker" }, merged, bossDefault);
+	assert(keepRole.model === "openai/gpt-5.4" && keepRole.thinkingLevel === "low", `已配角色模型的成员不应被 boss 覆盖：${JSON.stringify(keepRole)}`);
+	const roleModelOnly = resolveMemberModelConfig({ role: "reviewer" }, merged, bossDefault);
+	assert(roleModelOnly.model === "anthropic/claude-opus-4-5" && roleModelOnly.thinkingLevel === undefined, `仅配角色模型时不强行套用 boss 思考强度：${JSON.stringify(roleModelOnly)}`);
+});

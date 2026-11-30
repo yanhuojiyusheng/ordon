@@ -163,6 +163,8 @@ export interface StewardRuntimeOptions {
 	onChange?: () => void;
 	/** 非阻断运行时告警（例如成员模型配置回退到默认模型）。 */
 	onWarning?: (message: string) => void;
+	/** 前台 boss 当前使用的模型与思考强度：未单独配置模型/思考的成员默认跟随此值。 */
+	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
 }
 
 /**
@@ -191,6 +193,7 @@ export class StewardRuntime {
 	private readonly worktrees: WorktreeCoordinator;
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
+	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
 	private mainWriter: Promise<void> | undefined;
@@ -211,6 +214,7 @@ export class StewardRuntime {
 		this.cwd = options.cwd;
 		this.paths = stewardPaths(options.cwd);
 		this.config = loadConfig(this.paths);
+		this.defaultModel = options.defaultModel;
 		ensureDirs(this.paths);
 		this.team = loadTeam(this.paths);
 		this.approval = reconcileApproval(this.paths);
@@ -399,8 +403,17 @@ export class StewardRuntime {
 	 * 角色决定工具集（SDK 层 allowlist），直属上级决定 report 默认投给谁；
 	 * 两者都随会话记住，进程被重拉后照原样重建。
 	 */
+	/** 更新前台 boss 当前模型与思考强度，未单独配置模型的成员下次派活前自动同步切换。 */
+	setDefaultModel(next: { model?: string; thinkingLevel?: ThinkingLevel } | undefined): void {
+		const model = next?.model?.trim() || undefined;
+		const thinkingLevel = next?.thinkingLevel;
+		if (this.defaultModel?.model === model && this.defaultModel?.thinkingLevel === thinkingLevel) return;
+		this.defaultModel = model || thinkingLevel ? { ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}) } : undefined;
+		for (const member of Object.values(this.team.members)) this.wire(member);
+	}
+
 	private wire(member: Member): void {
-		const modelConfig = resolveMemberModelConfig(member, this.config);
+		const modelConfig = resolveMemberModelConfig(member, this.config, this.defaultModel);
 		this.pool.bindGeneration(member.name, member.generation);
 		this.pool.bindSession(member.name, member.sessionFile);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
@@ -1456,7 +1469,7 @@ export class StewardRuntime {
 			if (!active() || this.closing || !member || (member.generation ?? 1) !== pending.generation) return;
 			memberRole = member.role;
 			memberDepartment = member.department;
-			memberModel = resolveMemberModelConfig(member, this.config).model;
+			memberModel = resolveMemberModelConfig(member, this.config, this.defaultModel).model;
 			beforeUsage = this.usageOf(target);
 			const prior = pending.started;
 			const savedCheckout = prior?.worktree;
@@ -1854,7 +1867,7 @@ export class StewardRuntime {
 		return Object.values(this.team.members)
 			.map((member) => {
 				const { usage, cost } = this.usageOf(member.name);
-				const model = resolveMemberModelConfig(member, this.config).model;
+				const model = resolveMemberModelConfig(member, this.config, this.defaultModel).model;
 				return {
 					who: `${member.codename}(${member.name})`,
 					name: member.name,

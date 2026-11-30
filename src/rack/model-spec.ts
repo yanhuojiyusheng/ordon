@@ -102,13 +102,22 @@ export function resolveConfiguredModel<T extends ModelLike>(
 	};
 }
 
-/** 按「成员单人覆盖 > 角色配置 > 未指定（继承 Pi 默认）」计算应传给 rack 的配置。 */
+/**
+ * 按「成员单人覆盖 > 角色配置（项目覆盖全局）> boss 当前模型 > Pi 默认」计算应传给 rack 的配置。
+ *
+ * 思考强度同样遵循单人 > 角色配置；仅当成员未单独指定模型（即跟随 boss 模型）时，
+ * 才在未配思考强度的情况下顺带继承 boss 当前思考强度，避免覆盖 `roleModels` 里的 `:thinking` 后缀。
+ */
 export function resolveMemberModelConfig(
 	member: { role: string; model?: string; thinkingLevel?: ThinkingLevel },
 	config: { roleModels?: Partial<Record<string, string>>; roleThinking?: Partial<Record<string, ThinkingLevel>> },
+	bossDefault?: { model?: string; thinkingLevel?: ThinkingLevel },
 ): { model?: string; thinkingLevel?: ThinkingLevel } {
-	const model = member.model?.trim() || config.roleModels?.[member.role]?.trim() || undefined;
-	const thinkingLevel = member.thinkingLevel ?? config.roleThinking?.[member.role] ?? undefined;
+	const configuredModel = member.model?.trim() || config.roleModels?.[member.role]?.trim() || undefined;
+	const bossModel = bossDefault?.model?.trim() || undefined;
+	const model = configuredModel ?? bossModel;
+	const configuredThinking = member.thinkingLevel ?? config.roleThinking?.[member.role];
+	const thinkingLevel = configuredThinking ?? (!configuredModel ? bossDefault?.thinkingLevel : undefined);
 	return {
 		...(model ? { model } : {}),
 		...(thinkingLevel ? { thinkingLevel } : {}),

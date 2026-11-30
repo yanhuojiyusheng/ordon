@@ -938,3 +938,78 @@ await check("模型分层：真 rack 按角色和单人覆盖命中不同模型�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("模型跟随：未配置模型的成员默认跟随 boss 当前模型并在 boss 切换模型后平滑同步", async () => {
+	const { dir, paths } = freshProject("rack-follow-boss");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const seenModels = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		seenModels.push(body.model);
+		const frame = (data, finish) =>
+			`data: ${JSON.stringify({ id: "follow-probe", object: "chat.completion.chunk", model: body.model, choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", content: `from:${body.model}` }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	let runtime;
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [
+						{ id: "settings-default", reasoning: true },
+						{ id: "boss-model-a", reasoning: true },
+						{ id: "boss-model-b", reasoning: true },
+						{ id: "pinned-reviewer", reasoning: true },
+					],
+				},
+			},
+		}));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "settings-default" }));
+		writeFileSync(paths.config, JSON.stringify({
+			roleModels: { reviewer: "stub/pinned-reviewer" },
+		}));
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿跟", role: "worker", department: "" },
+			{ name: "r1", codename: "阿定", role: "reviewer", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		runtime = new StewardRuntime({
+			cwd: dir,
+			defaultModel: { model: "stub/boss-model-a", thinkingLevel: "high" },
+			deliverToBoss: () => {},
+		});
+		runtime.start();
+
+		// 1. 未配模型的 worker 跟随 boss 当前模型（boss-model-a），而非 settings-default；有角色配置的 reviewer 保持 pinned-reviewer。
+		const out1 = await runtime.pool.runTask("w1", "first", 15_000);
+		const outR = await runtime.pool.runTask("r1", "review", 15_000);
+		assert(out1.text.includes("from:boss-model-a"), `未配模型的成员应跟随 boss 当前模型：${JSON.stringify(out1)}`);
+		assert(outR.text.includes("from:pinned-reviewer"), `已配角色模型的成员应保持自身配置：${JSON.stringify(outR)}`);
+
+		// 2. boss 切换模型到 boss-model-b / low，未配模型的 worker 下次派活自动同步重绑。
+		runtime.setDefaultModel({ model: "stub/boss-model-b", thinkingLevel: "low" });
+		const out2 = await runtime.pool.runTask("w1", "second", 15_000);
+		const rackW1 = await runtime.pool.ensureMember("w1");
+		const statusW1 = await rackW1.send({ type: "status", name: "w1" }, 10_000);
+		assert(out2.text.includes("from:boss-model-b") && statusW1.thinkingLevel === "low", `boss 切模型后成员应平滑同步：${JSON.stringify({ out2, statusW1, seenModels })}`);
+	} finally {
+		await runtime?.stopAndWait();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
