@@ -20,6 +20,8 @@ export function createReportTool(
 		label: "Report",
 		description:
 			"向上级汇报：结论、发现、风险、建议都走这里。to 默认是直属上级；reviewer/planner 可以直接 to=\"boss\" 越级上报。",
+		promptSnippet: "主动向上级汇报发现、风险或建议。",
+		promptGuidelines: ["需要主动汇报时调用 report。完成派活时仍需给出最终答复，系统会把答复送回派活人。"],
 		parameters,
 		async execute(_id, params) {
 			const text = String(params.text ?? "").trim();

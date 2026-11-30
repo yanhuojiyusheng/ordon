@@ -12,6 +12,8 @@ export function createTalkTool(generation: number, emit: EmitMemberEvent) {
 		name: "talk",
 		label: "Talk",
 		description: "派活给本部门成员，或与其他在岗部长协作。使用成员名。",
+		promptSnippet: "向本部门成员派活，或与其他在岗部长协作。",
+		promptGuidelines: ["说明交付物和验收方式。请求编号表示已提交，前台另行发回受理结果，完工后再发回任务回执。"],
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("talk");

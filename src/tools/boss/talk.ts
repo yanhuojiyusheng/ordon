@@ -15,6 +15,8 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Talk",
 		description:
 			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .pi/steward/reports/<taskId>.md 并以 [reply from <codename>] 回到对话里。",
+		promptSnippet: "向成员派活，异步接收结果。",
+		promptGuidelines: ["派活时写清目标、交付物和验收方式。拿到 taskId 后等实际回执再验收。"],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
