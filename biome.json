@@ -1,0 +1,18 @@
+{
+	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+	"linter": {
+		"rules": {
+			"preset": "none",
+			"correctness": {
+				"noConstAssign": "error",
+				"noUnreachable": "error"
+			},
+			"suspicious": {
+				"noDebugger": "error",
+				"noDuplicateCase": "error",
+				"noDuplicateObjectKeys": "error",
+				"noDuplicateParameters": "error"
+			}
+		}
+	}
+}

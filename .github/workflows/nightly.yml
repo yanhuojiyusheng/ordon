@@ -1,0 +1,42 @@
+name: Nightly TUI E2E
+
+on:
+  schedule:
+    - cron: '23 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tui:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.9
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: pnpm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: pnpm install --frozen-lockfile
+      - name: Run Pi in tmux
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-steward-agent
+          STEWARD_E2E_CLEANUP: '1'
+        run: |
+          if [[ -z "$OPENAI_API_KEY" ]]; then
+            echo '::notice::Set the OPENAI_API_KEY repository secret to enable the nightly TUI test.'
+            exit 0
+          fi
+          mkdir -p "$PI_CODING_AGENT_DIR"
+          printf '%s\n' '{"defaultProvider":"openai","defaultModel":"gpt-5.4"}' > "$PI_CODING_AGENT_DIR/settings.json"
+          pnpm e2e

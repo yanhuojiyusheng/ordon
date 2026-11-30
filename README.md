@@ -327,20 +327,21 @@ fire({ names: ["w1", "w2"] })
 ## Develop
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+pnpm check          # 类型检查、lint、单测、文档断言
 pnpm typecheck      # tsc --noEmit
-pnpm unit           # 纯逻辑自检（codename 校验、批量增删、批次审批、黑板、注入块、角色工具集）
-                    # 每条用例都被 await，异步失败照样计入失败；跑完还会对账
-                    # 「源码注册了几条 vs 实际跑了几条」，差一条就红。
-                    # 构建目录按运行隔离（并发跑互不干扰）；PI_UNIT_SELF_FAIL=1 可看
-                    # 那条故意失败的自我验证用例。
+pnpm lint           # Biome 检查 src/ 和 scripts/ 中的 TypeScript 和 JavaScript
+pnpm unit           # 单测与本地 rack 集成检查
+pnpm check:docs     # 文档断言
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
 pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
 pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-单测按功能域放在 [`scripts/unit/`](scripts/unit/)，由 `scripts/unit.mjs` 按清单执行。新增功能域时也要更新 runner 清单。
+单测按功能域放在 [`scripts/unit/`](scripts/unit/)，由 `scripts/unit.mjs` 按清单执行。新增功能域时也要更新 runner 清单。每条用例都被 `await`，异步失败照样计入失败。构建目录按运行隔离，runner 会核对「源码注册了几条 vs 实际跑了几条」。`PI_UNIT_SELF_FAIL=1 pnpm unit` 可验证失败能传递为非零退出码。需要模型响应的单测使用本地夹具。
+
+[CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
 
 `pnpm e2e` 在临时项目里用 tmux 启动真实 Pi，然后断言 29 项。其中会在雇佣弹窗中选择同意，核对审批终态和入册批次，在普通及 56 列终端检查页脚和成员行，再确认成员完成任务并改正 README 错字。测试只读本次运行的会话文件，核对计划确认早于首次招聘，以及回执与实际派活编号相符。任一断言失败时退出码为 1。
 

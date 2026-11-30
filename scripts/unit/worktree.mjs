@@ -683,6 +683,26 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 	const wt = join(dir, "wt-e2e-one");
 	execFileSync("git", ["worktree", "add", "-q", "-b", "steward/e2e", wt, "main"], { cwd: dir });
 	const rack = new RackProcess("rack-e2e", dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	// Drive the real rack and bash tool without credentials or a remote model.
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+		const content = messages.at(-1)?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+		const target = { "write in worktree": "wt", "write in main": "main" }[text];
+		const delta = target ? {
+			tool_calls: [{ index: 0, id: `cwd-${target}`, type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: `printf %s ${target} > who.txt` }),
+			} }],
+		} : { content: "写入完成" };
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "cwd-probe", object: "chat.completion.chunk", model: "cwd-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, target ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+	});
 	const events = [];
 	const tracker = new statusModule.StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
 	const homeSettled = Promise.withResolvers();
@@ -696,26 +716,29 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 		if (event.kind === "settled" && !event.id) homeSettled.resolve();
 	});
 	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "cwd-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "cwd-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
 		await rack.setDir("w1", wt);
 		await rack.spawnMember("w1");
-		// 让成员自己跑一段 node：它只能在自己的 cwd 里写文件，写哪儿就是哪儿。
-		const writeFrame = (cmp) =>
-			`用 bash 跑一句：node -e "require('fs').writeFileSync('who.txt','${cmp}')"，然后回复一句话。`;
-		// 1. 在隔离目录里跑一轮：文件必须落在 worktree，而不是主目录。
-		await rack.send({ type: "prompt", name: "w1", text: writeFrame("wt") }, 120_000);
+		// 先在隔离目录写入，文件不能落到主目录。
+		await rack.send({ type: "prompt", name: "w1", text: "write in worktree" }, 10_000);
 		const firstRequest = events.indexOf("request_start");
 		const firstTool = events.indexOf("tool_start");
 		const firstDelta = events.indexOf("text_delta");
 		assert(firstRequest >= 0 && firstRequest < firstTool && (firstDelta < 0 || firstRequest < firstDelta),
-			"rack 必须在模型输出和工具调用之前发 request_start");
+			`rack 必须在模型输出和工具调用之前发 request_start：${events.join(", ")}`);
 		assert(events.indexOf("request_end") > firstRequest && events.indexOf("request_end") < firstTool, "助手消息结束后先关闭模型请求，再执行工具");
 		assert(existsSync(join(wt, "who.txt")), "成员应当落在 worktree 里");
 		assert(!existsSync(join(dir, "who.txt")), "不该写进主目录");
 		// 2. 复位：同一成员换回主目录，会话被重建（不是继续用旧目录）。
 		await rack.setDir("w1", undefined);
 		home = true;
-		await rack.send({ type: "prompt", name: "w1", text: writeFrame("main"), streaming: "followUp" }, 120_000);
-		const deadline = setTimeout(() => homeSettled.reject(new Error("后台会话超时")), 120_000);
+		await rack.send({ type: "prompt", name: "w1", text: "write in main", streaming: "followUp" }, 10_000);
+		const deadline = setTimeout(() => homeSettled.reject(new Error("后台会话超时")), 10_000);
 		try {
 			await homeSettled.promise;
 		} finally {
@@ -730,8 +753,15 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 		assert(readFileSync(join(wt, "who.txt"), "utf8").trim() === "wt", "worktree 里应当是隔离那一轮写的");
 		assert(readFileSync(join(dir, "who.txt"), "utf8").trim() === "main", "主目录里应当是复位那一轮写的");
 	} finally {
-		rack.shutdown();
-		rmSync(dir, { recursive: true, force: true });
+		try {
+			await rack.shutdown();
+		} finally {
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+			server.closeAllConnections();
+			await new Promise((resolve) => server.close(resolve));
+			rmSync(dir, { recursive: true, force: true });
+		}
 	}
 });
 
