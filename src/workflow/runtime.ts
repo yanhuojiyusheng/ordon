@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -276,8 +276,17 @@ export class StewardRuntime {
 					const note = event as unknown as NoteEvent;
 					const verdict = authorize(this.team, { from: actor.name, action: "note", target: note.target });
 					const target = verdict.ok ? locate(this.team, note.target) : undefined;
-					if (target) this.writeNotes(target.name, `${note.text}\n\n—— ${sender.codename}\n`);
-					void this.conclude(actor, note, target ? `笔记已记下，会随下一次给 ${target.name} 的活带过去。` : verdict.reason ?? "note refused");
+					let result = verdict.reason ?? "note refused";
+					if (target) {
+						try {
+							mkdirSync(this.paths.notes, { recursive: true });
+							appendFileSync(notesFile(this.paths, target.name), `\n\n---\n\n${note.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}\n`, "utf8");
+							result = `笔记已记下，会随下一次给 ${target.name} 的活带过去。`;
+						} catch (error) {
+							result = `笔记无法保存：${(error as Error).message}`;
+						}
+					}
+					void this.conclude(actor, note, result);
 				}
 				return;
 			}
