@@ -525,7 +525,14 @@ export class StewardRuntime {
 	}
 
 	private replayHandovers(): void {
-		for (const { department, count } of this.handoverBacklog()) {
+		let entries: ReturnType<StewardRuntime["handoverBacklog"]>;
+		try {
+			entries = this.handoverBacklog();
+		} catch (error) {
+			this.options.onWarning?.(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
+			return;
+		}
+		for (const { department, count } of entries) {
 			if (count > 0) void this.deliverHandover(department);
 		}
 	}
@@ -536,7 +543,13 @@ export class StewardRuntime {
 		const deliver = async () => {
 			let delivered = 0;
 			while (!this.stopped && !this.closing) {
-				const [item] = readHandover(this.paths, department);
+				let item: HandoverItem | undefined;
+				try {
+					[item] = readHandover(this.paths, department);
+				} catch (error) {
+					this.options.onWarning?.(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
+					break;
+				}
 				if (!item) break;
 				const manager = this.handoverManager(department);
 				if (!manager) break;
@@ -1600,7 +1613,12 @@ export class StewardRuntime {
 				pending.started = started;
 			}
 			const taskText = prior ? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${text}` : text;
-			const facts = formatFacts(readFacts(this.paths), taskId);
+			let facts = "";
+			try {
+				facts = formatFacts(readFacts(this.paths), taskId);
+			} catch (error) {
+				this.options.onWarning?.(`共享事实无法读取，已跳过注入：${(error as Error).message}`);
+			}
 			const composed = composeMemberContext({
 				board: readBoard(this.paths),
 				notes: this.readNotes(target),
@@ -1823,7 +1841,14 @@ export class StewardRuntime {
 		meta: { from?: string; taskId?: string; department?: string; generation?: number } = {},
 	): void {
 		const recipient = this.reload().members[route];
-		const department = meta.department ?? departmentOfVacated(loadHandover(this.paths), route);
+		let department = meta.department;
+		if (!department) {
+			try {
+				department = departmentOfVacated(loadHandover(this.paths), route);
+			} catch (error) {
+				this.options.onWarning?.(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
+			}
+		}
 		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: route, taskId: meta.taskId, text };
 		if (recipient && !this.stoppingMembers.has(route) && !this.hasPausedTask(route) && (meta.generation === undefined || recipient.generation === meta.generation)) {
 			void this.pool.insert(route, text).catch(() => this.queueHandover(department, item));

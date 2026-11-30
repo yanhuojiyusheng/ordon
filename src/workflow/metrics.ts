@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
@@ -110,14 +110,14 @@ export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord):
 	appendFileSync(paths.metrics, `${JSON.stringify(record)}\n`, "utf8");
 }
 
-/** 读取已记录的任务指标；缺失或存在坏行时跳过坏行不抛错。 */
+/** 读取已记录的任务指标；文件不存在返回空，单行 JSON 损坏跳过，非 ENOENT 读错误抛出。 */
 export function readTaskMetrics(paths: StewardPaths): TaskMetricRecord[] {
-	if (!existsSync(paths.metrics)) return [];
 	let content: string;
 	try {
 		content = readFileSync(paths.metrics, "utf8");
-	} catch {
-		return [];
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
 	}
 	const out: TaskMetricRecord[] = [];
 	for (const line of content.split(/\r?\n/)) {

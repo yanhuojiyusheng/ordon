@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import { assertSafeName } from "../project/paths.js";
@@ -55,23 +55,34 @@ function emptyInbox(): DepartmentInbox {
 	return { vacated: {}, items: [] };
 }
 
-/** 读交接本；文件不存在或坏了都当成空的（不能因为收件箱读不出来就开不了工）。 */
+/** 读交接本；仅 ENOENT 返回空簿，损坏或读取失败抛出，防止后续写回把未交付回执静默抹空。 */
 export function loadHandover(paths: StewardPaths): HandoverBook {
 	const file = handoverFile(paths);
-	if (!existsSync(file)) return { version: 1, departments: {} };
+	let text: string;
 	try {
-		const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<HandoverBook>;
-		const departments: Record<string, DepartmentInbox> = {};
-		for (const [name, inbox] of Object.entries(parsed.departments ?? {})) {
-			departments[name] = {
-				vacated: isRecord(inbox?.vacated) ? (inbox.vacated as Record<string, number>) : {},
-				items: Array.isArray(inbox?.items) ? (inbox.items as HandoverItem[]) : [],
-			};
-		}
-		return { version: 1, departments };
-	} catch {
-		return { version: 1, departments: {} };
+		text = readFileSync(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, departments: {} };
+		throw error;
 	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		throw new Error(`无法解析交接簿 ${file}：${(error as Error).message}`);
+	}
+	if (!isRecord(parsed) || parsed.version !== 1 || (parsed.departments !== undefined && !isRecord(parsed.departments))) {
+		throw new Error(`交接簿格式无效：${file}`);
+	}
+	const departments: Record<string, DepartmentInbox> = {};
+	for (const [name, inbox] of Object.entries((parsed.departments as Record<string, unknown> | undefined) ?? {})) {
+		if (!isRecord(inbox)) continue;
+		departments[name] = {
+			vacated: isRecord(inbox.vacated) ? (inbox.vacated as Record<string, number>) : {},
+			items: Array.isArray(inbox.items) ? (inbox.items as HandoverItem[]) : [],
+		};
+	}
+	return { version: 1, departments };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

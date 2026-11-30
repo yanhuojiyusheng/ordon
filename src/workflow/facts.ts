@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
@@ -65,28 +65,54 @@ export function buildSharedFact(input: {
 	};
 }
 
-/** 读取已记录的共享事实列表；缺失或损坏时回退为空数组。 */
-export function readFacts(paths: StewardPaths): SharedFact[] {
-	try {
-		const raw = JSON.parse(readFileSync(paths.facts, "utf8")) as { version?: number; facts?: unknown };
-		if (raw?.version !== 1 || !Array.isArray(raw.facts)) return [];
-		return raw.facts.filter(
-			(item): item is SharedFact =>
-				Boolean(item) &&
-				typeof item === "object" &&
-				typeof (item as SharedFact).taskId === "string" &&
-				typeof (item as SharedFact).codename === "string" &&
-				typeof (item as SharedFact).summary === "string",
-		);
-	} catch {
-		return [];
+class CorruptFactsError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "CorruptFactsError";
 	}
 }
 
-/** 在状态锁内更新 facts.json。 */
+/** 读取已记录的共享事实列表；仅文件不存在（ENOENT）返回空，损坏或其他读错误抛出。 */
+export function readFacts(paths: StewardPaths): SharedFact[] {
+	let text: string;
+	try {
+		text = readFileSync(paths.facts, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	let raw: { version?: number; facts?: unknown };
+	try {
+		raw = JSON.parse(text) as { version?: number; facts?: unknown };
+	} catch (error) {
+		throw new CorruptFactsError(`无法解析共享事实 ${paths.facts}：${(error as Error).message}`);
+	}
+	if (raw?.version !== 1 || !Array.isArray(raw.facts)) {
+		throw new CorruptFactsError(`共享事实格式无效：${paths.facts}`);
+	}
+	return raw.facts.filter(
+		(item): item is SharedFact =>
+			Boolean(item) &&
+			typeof item === "object" &&
+			typeof (item as SharedFact).taskId === "string" &&
+			typeof (item as SharedFact).codename === "string" &&
+			typeof (item as SharedFact).summary === "string",
+	);
+}
+
+/** 在状态锁内更新 facts.json；若原文件损坏则先隔离备份为 `.corrupt-<ts>`，绝不静默覆盖历史。 */
 function mutateFacts(paths: StewardPaths, update: (facts: SharedFact[]) => SharedFact[]): void {
 	withStateLock(paths, () => {
-		const next = update(readFacts(paths)).slice(-MAX_STORED_FACTS);
+		let current: SharedFact[];
+		try {
+			current = readFacts(paths);
+		} catch (error) {
+			if (!(error instanceof CorruptFactsError)) throw error;
+			const backup = `${paths.facts}.corrupt-${Date.now()}`;
+			renameSync(paths.facts, backup);
+			current = [];
+		}
+		const next = update(current).slice(-MAX_STORED_FACTS);
 		writeJsonAtomic(paths.facts, { version: 1, facts: next });
 	});
 }

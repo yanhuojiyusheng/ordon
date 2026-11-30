@@ -789,3 +789,53 @@ await check("回执摘要：summarizeReceipt 兼容 Markdown 粗体与英文要�
 	assert(enSummary.includes("Migrated session compaction") && enSummary.includes("src/rack/rack.ts") && enSummary.includes("189 unit checks"),
 		`应抽取英文与粗体要点行：${enSummary}`);
 });
+
+await check("防静默丢历史：facts.json 损坏先备份再写，handover.json 损坏拒绝覆盖写，metrics.jsonl 非 ENOENT 抛出", async () => {
+	const { readdirSync } = await import("node:fs");
+	const { readFacts, recordFact } = await load("workflow/facts.js");
+	const { loadHandover, push: pushHandover, handoverFile } = await load("workflow/handover.js");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-corrupt-guard-"));
+	try {
+		const paths = stewardPaths(dir);
+		mkdirSync(paths.root, { recursive: true });
+
+		// 1. facts.json 损坏：readFacts 抛出；recordFact 隔离备份 .corrupt-* 后再写入，绝不静默销毁。
+		writeFileSync(paths.facts, "{broken json", "utf8");
+		let factsThrew = false;
+		try { readFacts(paths); } catch { factsThrew = true; }
+		assert(factsThrew, "损坏的 facts.json 调用 readFacts 应抛错");
+		recordFact(paths, {
+			taskId: "t-new",
+			member: "w1",
+			codename: "阿一",
+			goal: "新任务",
+			summary: "已完成",
+			report: "t-new.md",
+			at: Date.now(),
+		});
+		const backups = readdirSync(paths.root).filter((name) => name.startsWith("facts.json.corrupt-"));
+		assert(backups.length === 1, `应将损坏的 facts.json 隔离备份，实际目录：${readdirSync(paths.root).join(", ")}`);
+		assert(readFileSync(join(paths.root, backups[0]), "utf8") === "{broken json", "备份文件应保留原损坏内容");
+		assert(readFacts(paths).length === 1 && readFacts(paths)[0]?.taskId === "t-new", "备份后新事实应正常写入");
+
+		// 2. handover.json 损坏：loadHandover 与 push 均抛错，绝不拿空簿覆盖原文件。
+		const hFile = handoverFile(paths);
+		writeFileSync(hFile, "{corrupt handover", "utf8");
+		let handoverLoadThrew = false;
+		try { loadHandover(paths); } catch { handoverLoadThrew = true; }
+		assert(handoverLoadThrew, "损坏的 handover.json 调用 loadHandover 应抛错");
+		let handoverPushThrew = false;
+		try { pushHandover(paths, "docs", { kind: "report", from: "w1", to: "m1", text: "msg" }); } catch { handoverPushThrew = true; }
+		assert(handoverPushThrew, "损坏的 handover.json 调用 push 应抛错拒绝覆盖");
+		assert(readFileSync(hFile, "utf8") === "{corrupt handover", "handover.json 原文件不得被静默覆写");
+
+		// 3. metrics.jsonl 非 ENOENT 读错误（如路径被目录占用）应抛出而非静默返回空。
+		mkdirSync(paths.metrics, { recursive: true });
+		let metricsThrew = false;
+		try { readTaskMetrics(paths); } catch { metricsThrew = true; }
+		assert(metricsThrew, "metrics.jsonl 非 ENOENT 读错误应抛出");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
