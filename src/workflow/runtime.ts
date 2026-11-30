@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -44,6 +44,7 @@ import {
 	validateDraft,
 } from "./plan.js";
 import { StatusTracker } from "./status.js";
+import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask } from "./task-journal.js";
 import {
 	type ArchiveFile,
 	type ArchiveTask,
@@ -123,21 +124,12 @@ export interface TalkResult {
 	reportPath: string;
 }
 
-/** 一条在途的活：谁交给谁、正文是什么。 */
-export interface PendingTask {
-	target: string;
-	text: string;
-	/**
-	 * 这条活是谁派的（成员 name；缺省 = boss 在前台派的）。
-	 *
-	 * 逐级回执的依据：谁派的活，回执先回给谁。
-	 */
-	assigner?: string;
-	assignerGeneration?: number;
-	assignerDepartment?: string;
-}
+export type { PendingTask } from "./task-journal.js";
 
-type QueuedTask = PendingTask & { sender: string; generation: number; cancellation: AbortController };
+type QueuedTask = PendingTask & Pick<StoredTask, "sender" | "generation" | "acceptedAt" | "started"> & {
+	cancellation: AbortController;
+	resuming?: boolean;
+};
 
 export function messageFrom(sender: string, text: string): string {
 	return `[from ${sender}]\n${text}`;
@@ -160,6 +152,8 @@ export function replyRoute(pending: PendingTask | undefined, team: Team): "boss"
 
 export interface StewardRuntimeOptions {
 	cwd: string;
+	/** 持久化的前台 Pi 会话。一次性会话的任务只在进程内保留。 */
+	sessionId?: string;
 	/** 审批申请写盘后调用。undefined 表示暂不处理。 */
 	requestHireApproval?: (request: HireRequest, signal: AbortSignal) => Promise<boolean | undefined>;
 	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。 */
@@ -187,6 +181,7 @@ export class StewardRuntime {
 	approval: HireRequest | undefined;
 	private approvalDialog: AbortController | undefined;
 	private pending = new Map<string, QueuedTask>();
+	private releaseTaskSession: (() => void) | undefined;
 	private stoppingMembers = new Set<string>();
 	private sendingHandovers = new Map<string, Promise<number>>();
 	private stopped = false;
@@ -296,9 +291,7 @@ export class StewardRuntime {
 			if (department) void this.deliverHandover(department);
 			this.options.onChange?.();
 		});
-		for (const { department, count } of this.handoverBacklog()) {
-			if (count > 0) void this.deliverHandover(department);
-		}
+		this.replayHandovers();
 	}
 
 	private cancelTasks(targets?: ReadonlySet<string>): number {
@@ -325,17 +318,17 @@ export class StewardRuntime {
 	}
 
 	stop(): void {
-		this.stopScheduling();
-		this.pool.shutdown();
-		this.releaseCheckoutLocks();
+		void this.stopAndWait().catch(() => {});
 	}
 
-	/** clear 立即取消旧任务，并等 rack 退出后才允许删除它们写入的文件。 */
+	/** 退出时保留未完成任务；等 rack 退出后再释放工作目录与会话锁。 */
 	async stopAndWait(): Promise<void> {
 		this.closing = true;
 		this.stopScheduling();
 		await this.pool.shutdownAndWait();
 		this.releaseCheckoutLocks();
+		this.releaseTaskSession?.();
+		this.releaseTaskSession = undefined;
 	}
 
 	/** 是否已经进入停机流程（clear 已经点了确认）。 */
@@ -456,6 +449,12 @@ export class StewardRuntime {
 		return name && !this.stoppingMembers.has(name) ? team.members[name] : undefined;
 	}
 
+	private replayHandovers(): void {
+		for (const { department, count } of this.handoverBacklog()) {
+			if (count > 0) void this.deliverHandover(department);
+		}
+	}
+
 	private deliverHandover(department: string): Promise<number> {
 		const current = this.sendingHandovers.get(department);
 		if (current) return current;
@@ -467,6 +466,7 @@ export class StewardRuntime {
 				const manager = this.handoverManager(department);
 				if (!manager) break;
 				try {
+					if (this.hasPausedTask(manager.name)) break;
 					await this.pool.insert(manager.name, renderHandover(item), `${department}:${item.id}`);
 					const stillCurrent = this.handoverManager(department);
 					if (this.stopped || this.closing) break;
@@ -761,7 +761,12 @@ export class StewardRuntime {
 		const tasks: ArchiveTask[] = [];
 		const reports: string[] = [];
 		const status = this.tracker.get(member.name);
-		for (const [taskId, pending] of this.pending) {
+		const assigned = new Map<string, PendingTask>();
+		for (const task of readTasks(this.paths)) {
+			if (this.isCurrentTask(task)) assigned.set(task.taskId, task);
+		}
+		for (const [id, task] of this.pending) assigned.set(id, task);
+		for (const [taskId, pending] of assigned) {
 			if (pending.target !== member.name) continue;
 			const reportPath = reportFile(this.paths, taskId);
 			const digest = existsSync(reportPath) ? readReportDigest(reportPath) : {};
@@ -809,7 +814,21 @@ export class StewardRuntime {
 		});
 		for (const name of names) this.stoppingMembers.add(name);
 		try {
-			const cancelled = this.cancelTasks(new Set(names));
+			const targets = new Set(names);
+			const paused = readTasks(this.paths).filter((task) => targets.has(task.target) && !this.pending.has(task.taskId));
+			const release = this.lockPausedSessions(paused);
+			let cancelled: number;
+			try {
+				const stopped = new Set(paused.map(({ taskId }) => taskId));
+				for (const [id, task] of this.pending) if (targets.has(task.target)) stopped.add(id);
+				if (stopped.size && (this.options.sessionId || paused.length)) {
+					updateTasks(this.paths, (tasks) => tasks.filter(({ taskId }) => !stopped.has(taskId)));
+				}
+				this.cancelTasks(targets);
+				cancelled = stopped.size;
+			} finally {
+				release();
+			}
 			const results = await Promise.allSettled(names.map(async (name) => {
 				await this.pool.abort(name);
 				if (this.stopped) return;
@@ -1102,7 +1121,7 @@ export class StewardRuntime {
 		if (this.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.worktreeOf(taskId))) {
 			throw new Error(`任务 ${taskId} 已存在`);
 		}
-		void this.executeTask(taskId, target, text, reportPath, opts.assigner, opts.sender).catch(() => {});
+		void this.acceptTask(taskId, this.newPendingTask(target, text, opts.assigner, opts.sender), reportPath).catch(() => {});
 		return { taskId, target, reply: "", reportPath };
 	}
 
@@ -1112,19 +1131,84 @@ export class StewardRuntime {
 			target, text, assigner, assignerGeneration: member?.generation, assignerDepartment: member?.department,
 			sender: sender ?? (member?.codename || assigner || "boss"),
 			generation: this.team.members[target]?.generation ?? 1,
+			acceptedAt: Date.now(),
 			cancellation: new AbortController(),
 		};
 	}
 
-	/**
-	 * 一条活的完整生命周期：插入 → 等 settled → 读答复 → 写报告 → 回执。
-	 *
-	 * 公开出来的唯一原因是可测：`talk()` 是 fire-and-forget，单测没法等它。
-	 */
+	private isCurrentTask(task: StoredTask): boolean {
+		const member = this.team.members[task.target];
+		return Boolean(member && (member.generation ?? 1) === task.generation && (this.team.revived?.[task.target] ?? 0) <= task.acceptedAt);
+	}
+
+	private hasPausedTask(target: string, tasks = readTasks(this.paths)): boolean {
+		return tasks.some((task) => task.target === target && this.isCurrentTask(task) && !this.pending.has(task.taskId));
+	}
+
+	private lockPausedSessions(tasks: StoredTask[]): () => void {
+		const releases: Array<() => void> = [];
+		const release = () => releases.forEach((unlock) => unlock());
+		try {
+			for (const id of new Set(tasks.map((task) => task.sessionId))) {
+				if (id !== this.options.sessionId || !this.releaseTaskSession) releases.push(lockTaskSession(this.paths, id));
+			}
+			return release;
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
+	hasPausedTasks(): boolean {
+		return Boolean(this.options.sessionId && readTasks(this.paths).some((task) => task.sessionId === this.options.sessionId && !this.pending.has(task.taskId)));
+	}
+
+	/** 仅由用户在原前台会话中明确恢复，保留派活编号和同成员的队列顺序。 */
+	resumeTasks(): number {
+		const { sessionId } = this.options;
+		if (!sessionId || !this.hasPausedTasks()) return 0;
+		this.assertOpen("boss");
+		this.releaseTaskSession ??= lockTaskSession(this.paths, sessionId);
+		this.reload();
+		const pending = readTasks(this.paths).filter((task) => task.sessionId === sessionId && !this.pending.has(task.taskId));
+		const invalid = new Set(pending.filter((task) => !this.isCurrentTask(task)).map((task) => task.taskId));
+		if (invalid.size) updateTasks(this.paths, (tasks) => tasks.filter(({ taskId }) => !invalid.has(taskId)));
+		for (const { taskId, ...task } of pending) {
+			if (invalid.has(taskId)) continue;
+			void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.paths, taskId)).catch(() => {});
+		}
+		this.replayHandovers();
+		return pending.length - invalid.size;
+	}
+
+	private acceptTask(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
+		const { sessionId } = this.options;
+		const verify = (tasks: StoredTask[]) => {
+			if (tasks.some((task) => task.taskId === taskId)) throw new Error(`任务 ${taskId} 已存在`);
+			if (this.hasPausedTask(pending.target, tasks)) throw new Error(`${pending.target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
+		};
+		if (sessionId) {
+			this.releaseTaskSession ??= lockTaskSession(this.paths, sessionId);
+			const { cancellation: _cancellation, ...task } = pending;
+			updateTasks(this.paths, (tasks) => {
+				verify(tasks);
+				return [...tasks, { ...task, sessionId, taskId }];
+			});
+		} else {
+			verify(readTasks(this.paths));
+		}
+		return this.queueTask(taskId, pending, reportPath);
+	}
+
+	/** 和 talk 使用同一条执行链路，调用方可等待报告落盘。 */
 	async executeTask(taskId: string, target: string, text: string, reportPath: string, assigner?: string, sender?: string): Promise<void> {
 		this.assertOpen(target);
 		if (this.pending.has(taskId)) throw new Error(`任务 ${taskId} 已存在`);
-		const pending = this.newPendingTask(target, text, assigner, sender);
+		await this.acceptTask(taskId, this.newPendingTask(target, text, assigner, sender), reportPath);
+	}
+
+	private queueTask(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
+		const { target } = pending;
 		this.pending.set(taskId, pending);
 		const previous = this.taskQueues.get(target);
 		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
@@ -1136,7 +1220,7 @@ export class StewardRuntime {
 			});
 		this.draining.add(tracked);
 		this.taskQueues.set(target, tracked);
-		await tracked;
+		return tracked;
 	}
 
 	/**
@@ -1152,16 +1236,18 @@ export class StewardRuntime {
 		return needsIsolation({ root: this.cwd, hasWriter });
 	}
 
-	private isolateFor(taskId: string, target: string, verdict = this.isolationVerdict(target)):
+	private isolateFor(taskId: string, target: string, verdict = this.isolationVerdict(target), existing?: WorktreeRecord):
 		| { isolation: false; reason: string }
 		| { isolation: true; record: WorktreeRecord; lockFile: string; reason: string } {
 		const isolate = shouldIsolateTask({ role: this.team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
-		if (!isolate || !verdict.repo) return { isolation: false, reason: verdict.reason };
-		const lockFile = worktreeLockFile(verdict.repo, taskId);
+		const repo = existing?.root ?? verdict.repo;
+		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
+		const lockFile = worktreeLockFile(repo, taskId);
 		const release = acquireProjectLock(lockFile, "shared");
 		try {
-			// 主目录可能有未提交的改动，隔离从已提交的 HEAD 建立。
-			const record = createWorktree({ root: verdict.repo, taskId, allowDirty: true });
+			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
+			// 主目录可能有未提交的改动，新隔离目录从已提交的 HEAD 建立。
+			const record = existing ?? createWorktree({ root: repo, taskId, allowDirty: true });
 			this.boundWorktrees.set(target, release);
 			return { isolation: true, record, lockFile, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
 		} catch (error) {
@@ -1256,6 +1342,9 @@ export class StewardRuntime {
 			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
 				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
 			}
+			if (readTasks(this.paths).some((task) => task.taskId === taskId)) {
+				return { ok: false, message: `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。` };
+			}
 			return review(current);
 		} catch (error) {
 			const message = error instanceof ProjectBusyError
@@ -1291,14 +1380,20 @@ export class StewardRuntime {
 			}
 			const member = this.team.members[target];
 			if (!active() || this.closing || !member || (member.generation ?? 1) !== pending.generation) return;
-			startedAt = Date.now();
+			const prior = pending.started;
+			const savedCheckout = prior?.worktree;
+			const existing = pending.resuming && (!prior || savedCheckout) ? this.worktreeOf(taskId) : undefined;
+			if (savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
+				throw new Error(`无法恢复原任务的 worktree：${savedCheckout.path}`);
+			}
+			startedAt = prior?.at ?? Date.now();
 			this.tracker.begin(target, taskId);
 			this.options.onChange?.();
-			if (this.isWriteTask(target)) {
+			if (this.isWriteTask(target) || existing) {
 				const verdict = this.isolationVerdict(target);
 				this.writers.set(taskId, target);
-				if (verdict.isolation) {
-					isolation = this.isolateFor(taskId, target, verdict);
+				if (existing || (!prior && verdict.isolation)) {
+					isolation = this.isolateFor(taskId, target, verdict, existing);
 				} else if (verdict.branch) {
 					this.mainWriter = new Promise<void>((resolve) => {
 						releaseMainWriter = () => {
@@ -1308,7 +1403,13 @@ export class StewardRuntime {
 					});
 				}
 			}
-			const prompt = messageFrom(pending.sender, withBoard(readBoard(this.paths), withNotes(this.readNotes(target), text)));
+			if (!prior && this.options.sessionId) {
+				const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
+				const started = { at: startedAt, worktree };
+				updateTasks(this.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
+			}
+			const taskText = prior ? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${text}` : text;
+			const prompt = messageFrom(pending.sender, withBoard(readBoard(this.paths), withNotes(this.readNotes(target), taskText)));
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			if (!active()) return;
 			try {
@@ -1359,7 +1460,17 @@ export class StewardRuntime {
 		});
 		if (!this.closing) {
 			mkdirSync(this.paths.reports, { recursive: true });
-			writeFileSync(reportPath, body, "utf8");
+			const tmp = `${reportPath}.${process.pid}.tmp`;
+			writeFileSync(tmp, body, "utf8");
+			renameSync(tmp, reportPath);
+			if (this.options.sessionId) {
+				try {
+					// readTasks 已排除存在完整报告的任务，下次写盘也会清理已交付的记录。
+					updateTasks(this.paths, (tasks) => tasks);
+				} catch {
+					// 报告已落盘，不能因清理任务记录失败而吞掉回执。
+				}
+			}
 		}
 		this.options.onChange?.();
 
@@ -1420,7 +1531,7 @@ export class StewardRuntime {
 		const recipient = this.reload().members[route];
 		const department = meta.department ?? departmentOfVacated(loadHandover(this.paths), route);
 		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: route, taskId: meta.taskId, text };
-		if (recipient && !this.stoppingMembers.has(route) && (meta.generation === undefined || recipient.generation === meta.generation)) {
+		if (recipient && !this.stoppingMembers.has(route) && !this.hasPausedTask(route) && (meta.generation === undefined || recipient.generation === meta.generation)) {
 			void this.pool.insert(route, text).catch(() => this.queueHandover(department, item));
 			return;
 		}
@@ -1492,7 +1603,7 @@ export class StewardRuntime {
 			to: recipient?.name ?? to,
 			text: `[reply from ${from}] (上报给 ${recipient?.codename ?? `「${department}」部长`})\n${event.text}`,
 		};
-		if (recipient) {
+		if (recipient && !this.hasPausedTask(recipient.name)) {
 			void this.pool.insert(recipient.name, item.text).catch(() => this.queueHandover(department, item));
 			return;
 		}
@@ -1579,7 +1690,7 @@ export class StewardRuntime {
 	/** 给发起请求的那个成员会话投递结果。 */
 	private async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
 		const member = this.reload().members[actor.name];
-		if (!member || this.stopped || this.stoppingMembers.has(actor.name) || member.generation !== actor.generation) return;
+		if (!member || this.stopped || this.stoppingMembers.has(actor.name) || member.generation !== actor.generation || this.hasPausedTask(actor.name)) return;
 		await this.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
 	}
 

@@ -2337,7 +2337,6 @@ await check("M11：被拒的派活只回「已提交」，结论按 requestId �
 	const runtimeSource = stripComments(readFileSync(join(root, "src/workflow/runtime.ts"), "utf8"));
 	assert(runtimeSource.includes("private requestResults = new Map"), "缺少结论缓存");
 	assert(runtimeSource.includes('kind === "take"'), "缺少 take 事件处理");
-	assert(runtimeSource.includes("withNotes(this.readNotes(target), text)"), "笔记没带进任务（M11）");
 });
 
 await check("M11：被拒的派活结论里不出现「已派给」", async () => {
@@ -3236,6 +3235,92 @@ await check("worktree：同成员连续接活串行换目录，运行中不能�
 		release.resolve();
 		await runtime.settlePending(3000);
 		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("继续：会话退出保留任务，原会话手动恢复编号、顺序和 worktree", async () => {
+	const dir = freshRepo("resume-worktree");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const open = (sessionId) => new StewardRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} });
+	const first = open("original");
+	const entered = Promise.withResolvers();
+	const observed = [];
+	let restored;
+	let other;
+	try {
+		first.writers.set("other-writer", "w2");
+		first.writeNotes("w1", "保留验收产物");
+		first.pool.runTask = async (_name, _text, _timeout, signal) => {
+			entered.resolve();
+			await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+			return { status: "failed", text: "", error: "interrupted" };
+		};
+		const original = await first.talk("w1", "核对工作区");
+		await entered.promise;
+		const checkout = first.worktreeOf(original.taskId)?.path;
+		assert(checkout, "原任务应该有隔离目录");
+		const second = await first.talk("w1", "随后检查报告");
+		await first.stopAndWait();
+		await first.settlePending();
+		assert(!existsSync(original.reportPath) && !existsSync(second.reportPath), "关机会暂停，不能生成完成或失败回执");
+		other = open("other-session");
+		assert(other.resumeTasks() === 0, "另一前台会话不能恢复这些任务");
+		assert(!other.discardWorktree(original.taskId).ok, "暂停任务的隔离目录仍需保留");
+		restored = open("original");
+		restored.pool.runTask = async (name, text) => {
+			observed.push({ text, dir: restored.pool.memberDir(name) });
+			return { status: "done", text: "已检查" };
+		};
+		restored.start();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(observed.length === 0, "打开原会话也不能自动恢复");
+		assert(restored.resumeTasks() === 2 && restored.resumeTasks() === 0, "继续只恢复原队列一次");
+		await restored.settlePending();
+		assert(observed.length === 2 && observed[0].dir === checkout && observed[1].dir === undefined, "已开始的任务应先在原目录续跑，排队任务随后正常执行");
+		assert(observed[0].text.includes(original.taskId) && observed[0].text.includes("核对工作区"), "恢复指令须标明原任务并保留任务内容");
+		assert(observed[0].text.includes("保留验收产物"), "恢复原任务仍应带上交接笔记");
+		assert(existsSync(original.reportPath) && existsSync(second.reportPath), "沿用此前的编号交付报告");
+	} finally {
+		await first.stopAndWait();
+		await restored?.stopAndWait();
+		await other?.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("继续：部长暂停时保留交接，手动恢复后送达", async () => {
+	const { dir, paths } = freshProject("resume-handover");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", role: "manager", department: "docs" }]);
+	saveTeam(paths, team);
+	const { updateTasks } = await load("workflow/task-journal.js");
+	updateTasks(paths, () => [{
+		sessionId: "original", taskId: "wait-for-review", target: "m1", text: "汇总审查", sender: "boss",
+		generation: 1, acceptedAt: Date.now(),
+	}]);
+	handoverModule.push(paths, "docs", { kind: "receipt", from: "审查员", to: "m1", text: "审查已完成" });
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "original", deliverToBoss: () => {} });
+	const delivered = [];
+	runtime.pool.runTask = async () => ({ status: "done", text: "汇总完毕" });
+	runtime.pool.insert = async (name, text) => {
+		delivered.push({ name, text });
+		return "";
+	};
+	try {
+		runtime.start();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(delivered.length === 0 && runtime.handoverBacklog()[0]?.count === 1, "打开 Pi 时交接不能唤醒暂停的部长");
+		assert(runtime.resumeTasks() === 1, "应恢复部长原任务");
+		await runtime.settlePending();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(delivered.length === 1 && delivered[0].name === "m1" && delivered[0].text.includes("审查已完成"), "恢复后应把积压交接交给原部长");
+		assert(runtime.handoverBacklog().length === 0, "已送达的交接不再积压");
+	} finally {
+		await runtime.stopAndWait();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

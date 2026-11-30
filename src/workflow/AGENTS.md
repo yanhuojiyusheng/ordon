@@ -9,4 +9,5 @@
 - [handover.ts](handover.ts) 管部长空缺期间的收件箱：`vacate()` 记下谁离任、`push()` 按部门落盘（`handover.json`）、`readHandover()` 按到达顺序读出待交接消息，`acknowledgeHandover()` 在 rack 确认消息已写入成员会话后逐条清除。补任、召回及项目恢复会尝试投递积压。
 - [suspend.ts](suspend.ts) 管暂离归档：`collectArchive()` 把「停下时手上的活」（running / 排队 / 已出报告 + 摘要）写成 `archive/<name>-<时间>.md`，解散部门时另写整部门清单；召回依据是同名快照 `team.recalls`（30 分钟按实际时间算，随项目保存，逾期 `expireRecalls()` 落进 `team.archived`）。
 - [plan.ts](plan.ts) 校验和渲染计划草案。[inject.ts](inject.ts) 组装注入 boss 会话的运行状态。
+- [task-journal.ts](task-journal.ts) 记录原前台会话的未完成任务、派活顺序和已分配目录。`runtime.ts` 在关闭 Pi 时暂停任务，用户说「继续」后在原会话恢复。
 - [status.ts](status.ts) 处理 rack 事件和成员状态。实时文本和工具详情留在内存，状态落盘经 `redactStatus`。

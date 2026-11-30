@@ -31,6 +31,8 @@ export interface StewardPaths {
 	status: string;
 	/** 每个任务一份报告 */
 	reports: string;
+	/** 按前台会话保存的未完成任务。 */
+	tasks: string;
 	/** 每成员一份交接笔记（boss 写） */
 	notes: string;
 	/** 角色会话 transcript，不入 git */
@@ -69,6 +71,7 @@ export function stewardPaths(root: string): StewardPaths {
 		team: join(base, "team.json"),
 		status: join(base, "status"),
 		reports: join(base, "reports"),
+		tasks: join(base, "tasks.json"),
 		notes: join(base, "notes"),
 		sessions: join(base, "sessions"),
 		config: join(base, "config.json"),

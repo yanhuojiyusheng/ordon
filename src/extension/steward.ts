@@ -10,6 +10,7 @@ import type { BossDelivery } from "../team/types.js";
 import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
 import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
 import { messageFrom, StewardRuntime } from "../workflow/runtime.js";
+import { readTasks } from "../workflow/task-journal.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 
@@ -608,6 +609,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 
 export default function (pi: ExtensionAPI) {
 	let runtime: StewardRuntime | undefined;
+	let runtimeSessionId: string | undefined;
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
 	let bossWait: { deadline: number; timer?: ReturnType<typeof setTimeout> } | undefined;
@@ -623,15 +625,22 @@ export default function (pi: ExtensionAPI) {
 		const previous = runtime;
 		ui?.exit();
 		runtime = undefined;
+		runtimeSessionId = undefined;
 		ui = undefined;
 		return previous;
 	};
 	const resetAll = (): void => detachRuntime()?.stop();
 
+	const savedSessionId = (ctx: ExtensionContext): string | undefined => {
+		return ctx.sessionManager?.getSessionFile?.() ? ctx.sessionManager.getSessionId() : undefined;
+	};
+
 	const ensureRuntime = (ctx: ExtensionContext): StewardRuntime => {
 		if (!runtime) {
+			runtimeSessionId = savedSessionId(ctx);
 			runtime = new StewardRuntime({
 				cwd: ctx.cwd,
+				sessionId: runtimeSessionId,
 				requestHireApproval: (request, signal) => hireApprovalDialog(lastCtx ?? ctx, request, signal),
 				deliverToBoss: (text, delivery: BossDelivery = "steer") => {
 					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
@@ -669,10 +678,15 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
-		// 换工作目录后旧运行时指向的是上一个项目的 .pi/steward，立刻丢掉。
-		if (runtime && runtime.cwd !== ctx.cwd) resetAll();
+		const sessionId = savedSessionId(ctx);
+		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
+			await detachRuntime()?.stopAndWait();
+		}
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);
+		if (ctx.hasUI && sessionId && readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId)) {
+			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
+		}
 		if (ctx.hasUI && loadApproval(stewardPaths(ctx.cwd))?.status === "pending") {
 			void reviewPendingHire(ensureRuntime(ctx), ctx).catch((error) => {
 				ctx.ui.notify(`打开雇佣审批失败：${(error as Error).message}`, "error");
@@ -1082,12 +1096,31 @@ export default function (pi: ExtensionAPI) {
 	 * 触发 boss 一轮，用户会看到「同一句话被两个人回答」。
 	 */
 	pi.on("input", (event, ctx) => {
-		// 报告 H5：只接**人**说的话。
-		//
-		// 扩展自己投递的消息（`deliverToBoss` 的回执、报告）会以 source:"extension"
-		// 走一遍输入钩子；以前这里只看焦点，于是「某某回来了」会被当成用户的下一句话
-		// 派给正被聚焦的成员 —— 任务会自己长出新任务，还花钱。
-		// 现在按来源放行：只有交互输入才算用户说话。
+		// 回执和报告来自扩展，直接交给 boss，避免触发恢复或被转发给聚焦成员。
+		if (event.source !== "interactive" && event.source !== "rpc") return;
+		if (event.text.trim() === "继续") {
+			const sessionId = savedSessionId(ctx);
+			const plan = readPlanEntry(ctx);
+			const paused = runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId));
+			const bossHasPlan = plan?.phase === "drafting" || plan?.phase === "confirmed";
+			if (paused || (!ui?.inMode && bossHasPlan)) {
+				try {
+					lastCtx = ctx;
+					const active = ensureRuntime(ctx);
+					if (!ui?.inMode) restoreSessionPlan(ctx);
+					const resumed = active.resumeTasks();
+					ui ??= new StewardUI(pi, active, () => lastCtx);
+					ui.attach();
+					active.focusOn(undefined);
+					const note = resumed ? `\n\n[steward] 已恢复 ${resumed} 条未完成的成员任务。` : "";
+					return { action: "transform", text: `${messageFrom("user", event.text)}${note}` };
+				} catch (error) {
+					ctx.ui.notify(`恢复任务失败：${(error as Error).message}`, "error");
+					return { action: "handled" };
+				}
+			}
+		}
+		// 聚焦成员只重定向交互编辑器的输入。
 		if (event.source !== "interactive" || !ui?.inMode) return;
 		const focus = runtime?.focus;
 		if (!focus) {

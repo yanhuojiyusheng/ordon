@@ -6,5 +6,5 @@
 
 - [paths.ts](paths.ts) 的 `stewardPaths` 统一派生项目状态路径，锁放在状态目录之外的 `.pi/steward-locks/`，清除状态时保留。`.pi/steward/` 已有花名册时优先使用它。新目录尚无花名册而旧目录有时，继续使用 `.steward/`。清除状态前，`worktreeArtifacts()` 检查两个布局中的待验收工作树和索引。
 - 会话路径包含成员代次，首代沿用原文件名。拼接来自输入的成员名或任务 ID 前，用 `assertSafeName` 校验。
-- [lock.ts](lock.ts) 提供跨进程文件锁：`acquireProjectLock` 管 checkout 的共享/独占锁，`withStateLock` 把花名册、审批、交接的读改写串行化，并在同一调用栈里可重入。
+- [lock.ts](lock.ts) 提供跨进程文件锁：`acquireProjectLock` 管 checkout 的共享/独占锁，`withStateLock` 把花名册、审批、交接和未完成任务的读改写串行化，并在同一调用栈里可重入。
 - [config.ts](config.ts) 的 `loadConfig` 读取配置。缺失文件或不合法字段使用默认值，读取失败、JSON 解析失败或顶层类型错误会报告路径。
