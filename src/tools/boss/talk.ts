@@ -5,7 +5,6 @@ import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 const parameters = Type.Object({
 	target: Type.String({ description: "成员名" }),
 	text: Type.String({ description: "要对方做的事" }),
-	needReply: Type.Optional(Type.Boolean({ description: "是否需要对方回话（v0.2 一律异步回复）" })),
 });
 
 type TalkDetails = ({ status: "accepted"; codename: string } & TalkResult) | { status: "blocked" | "error"; ok: false };
@@ -24,7 +23,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				return { content: [{ type: "text", text: blocked }], details: { ok: false, status: "blocked" }, isError: true };
 			}
 			try {
-				const result = await runtime.talk(params.target, params.text, params.needReply ?? false);
+				const result = await runtime.talk(params.target, params.text);
 				const codename = runtime.codenameOf(result.target);
 				return {
 					content: [

@@ -7,7 +7,7 @@ const parameters = Type.Object({
 		Type.Object({
 			name: Type.String({ description: "稳定 id" }),
 			codename: Type.Optional(Type.String({ description: "人名，不能是岗位名" })),
-			role: Type.Optional(Type.String({ description: "worker / reviewer / planner" })),
+			role: Type.Optional(Type.Enum(["worker", "reviewer", "planner"], { description: "默认 worker" })),
 			persona: Type.Optional(Type.String({ description: "可选：成员专属性格、风格或专长描述" })),
 		}),
 	),

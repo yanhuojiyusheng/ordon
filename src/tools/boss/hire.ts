@@ -2,24 +2,16 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
-/** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
-function parseRole(value: string | undefined): "boss" | "manager" | "worker" | "reviewer" | "planner" {
-	if (value === "manager" || value === "reviewer" || value === "planner" || value === "worker" || value === "boss") {
-		return value;
-	}
-	return "worker";
-}
-
 const parameters = Type.Object({
 	members: Type.Array(
 		Type.Object({
 			name: Type.String({ description: "稳定 id（字母数字与 ._-），用作目录与会话文件名" }),
 			codename: Type.Optional(Type.String({ description: "叫得出口的人名，如 阿岩/小满/老陈；不能是岗位名" })),
-			role: Type.Optional(Type.String({ description: "manager / worker / reviewer / planner，默认 worker" })),
+			role: Type.Optional(Type.Enum(["manager", "worker", "reviewer", "planner"], { description: "默认 worker" })),
 			department: Type.Optional(
 				Type.String({
 					description:
-						"常驻部门名（跨任务保留，如 docs / core）。部门成员由部长管理，部长只能派活给本部门；留空 = 直属 boss。进一个新部门时这一批里必须带 role: \"manager\" 的部长，否则整批被拒",
+						"常驻部门名（跨任务保留，如 docs / core）。部门成员由部长管理，部长可派活给本部门成员或其他在岗部长；留空 = 直属 boss。进一个新部门时这一批里必须带 role: \"manager\" 的部长，否则整批被拒",
 				}),
 			),
 			persona: Type.Optional(
@@ -57,7 +49,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				params.members.map((m) => ({
 					name: m.name,
 					codename: m.codename,
-					role: parseRole(m.role),
+					role: m.role ?? "worker",
 					department: m.department,
 					persona: m.persona,
 				})),

@@ -11,7 +11,7 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "note",
 		label: "Note",
-		description: "写一条交接笔记给某个成员（下次派活前它会看到）。",
+		description: "追加交接笔记给本部门成员或其他在岗部长，对方下次接任务时会看到。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("note");

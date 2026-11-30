@@ -62,13 +62,18 @@ await check("M11：被拒的派活只回「已提交」，管理请求有编号"
 		const event = requests.at(-1);
 		assert(event?.generation === 3 && event.requestId?.startsWith(`${tool.name}-`), `${tool.name} 应提交请求编号和成员代次`);
 		assert(result.details.status === "submitted" && result.details.requestId === event.requestId, `${tool.name} 应返回提交状态和同一请求编号`);
+		if (tool.name === "hire") {
+			assert(tool.parameters.properties.members.items.properties.role.enum?.join() === "worker,reviewer,planner", "部长招聘只公开员工角色");
+		}
 		if (tool.name === "talk") {
 			const { text } = result.content[0];
 			assert(text.includes("已提交给前台") && !text.includes("已派给"), "talk 只能确认请求已提交");
 		}
 	}
 	const { createReportTool } = await load("tools/member/report.js");
-	const report = await createReportTool(3, "reviewer", () => false).execute("call", { text: "发现问题", to: "boss" });
+	const reportTool = createReportTool(3, "reviewer", () => false);
+	assert(reportTool.parameters.properties.to.enum?.join() === "up,boss", "汇报只公开直属上级和 boss 收件人");
+	const report = await reportTool.execute("call", { text: "发现问题", to: "boss" });
 	assert(report.isError && report.details.status === "error", "连接断开时 report 应返回失败");
 });
 

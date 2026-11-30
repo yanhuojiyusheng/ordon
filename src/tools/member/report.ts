@@ -6,7 +6,7 @@ type ReportDetails = { status: "submitted"; escalate: boolean } | { status: "err
 
 const parameters = Type.Object({
 	text: Type.String({ description: "要汇报的内容（markdown）" }),
-	to: Type.Optional(Type.String({ description: "收件人：'up'（默认，直属上级）或 'boss'（越级）" })),
+	to: Type.Optional(Type.Enum(["up", "boss"], { description: "默认 up（直属上级）；boss 用于审查/规划越级上报" })),
 });
 
 export function createReportTool(

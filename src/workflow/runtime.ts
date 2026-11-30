@@ -118,7 +118,7 @@ export interface HireInput {
 export interface TalkResult {
 	taskId: string;
 	target: string;
-	/** needReply=false 时这里为空，结果稍后以 `[reply from …]` 的形式回到 boss。 */
+	/** 保留旧调用兼容。结果稍后以 `[reply from …]` 的形式回给派活人。 */
 	reply: string;
 	reportPath: string;
 }

@@ -260,7 +260,7 @@ fire({ names: ["w1", "w2"] })
 | --- | --- |
 | `hire({ members: [...] })` | 批量招人；整批只审批一次。需要审批时先持久化申请，再自动弹窗。首批入册后才放行实施 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
-| `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
+| `talk({ target, text })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
 | `wait({ seconds })` | 结束本轮。收到消息立即继续，到期唤醒一次。所有成员也可调用 |

@@ -11,7 +11,7 @@ export function createTalkTool(generation: number, emit: EmitMemberEvent) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "talk",
 		label: "Talk",
-		description: "把一条任务派给本部门的某个成员（用成员的名字，不是代号）。",
+		description: "派活给本部门成员，或与其他在岗部长协作。使用成员名。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("talk");
