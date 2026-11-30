@@ -24,6 +24,55 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
  */
 const RENDER_MIN_GAP_MS = 16;
 
+/** 宿主上下文里跟「忙不忙」相关的那几个可选手探（不同 pi 版本提供的字段不一样）。 */
+export interface BossProbe {
+	signal?: AbortSignal;
+	isIdle?: () => boolean;
+	hasPendingMessages?: () => boolean;
+}
+
+/**
+ * 「现在到底忙不忙」这一个判断单独抽出来，方便单测（UI 本体依赖 TTY，不能真跑）。
+ *
+ * @param probe 宿主上下文（只用到几个可选手探）
+ * @param bossState 团队状态文件里 boss 的 state
+ */
+export function bossIsBusy(probe: BossProbe, bossState: string | undefined): boolean {
+	try {
+		// `signal` 必须放在 try 里：宿主这个 getter 会先 `runner.assertActive()`
+		//（`dist/core/extensions/runner.js`），`/reload` 或 `ctx.newSession()` 之后
+		// 旧 ctx 就是 stale 的，一读就抛。抛出点上面（`dist/tui/tui.js` 的
+		// `focusedComponent.handleInput`）没有 try/catch，会一路冒到 stdin。
+		// 旧版没有这个字段，`undefined` 就当没有，靠下面那几条。
+		if (probe.signal !== undefined) return true;
+		if (typeof probe.isIdle === "function" && probe.isIdle() === false) return true;
+		if (typeof probe.hasPendingMessages === "function" && probe.hasPendingMessages() === true) return true;
+	} catch {
+		// 探针抛错就当没忙：宁可退一步去清输入框（或退模式），也别把 esc 吞掉。
+	}
+	// 只有「正在跑一轮」才算忙。`interrupted` / `dead` / `idle` / `stopped` 都是
+	// 「已经停下」——把他们当忙会让 esc 永远退不出模式。
+	return bossState === "running" || bossState === "waiting" || bossState === "stuck";
+}
+
+/** esc 的处理结果。 */
+export type EscapeOutcome = "exit" | "cleared" | "let-host-handle";
+
+/**
+ * esc 该干什么（纯函数，可单测）。
+ *
+ * 判断顺序（越靠前越优先）：
+ * 1. **boss 正在工作**（发送中 / 接收中 / 有排队）→ 交给宿主去中断这一轮；
+ *    这时用户要的是「停下这个回答」，不是「把整个团队界面关掉」。
+ * 2. 输入框有字 → 清空，也不退模式（按 esc 时手还在键盘上，多半是想重打）。
+ * 3. 其余情况（真空闲、输入框空）→ 退出 steward 模式。
+ */
+export function decideEscape(input: { busy: boolean; text: string }): EscapeOutcome {
+	if (input.busy) return "let-host-handle";
+	if (input.text.length > 0) return "cleared";
+	return "exit";
+}
+
 function stateStyle(state: string): { icon: string; color: string } {
 	switch (state) {
 		case "running":
@@ -39,6 +88,10 @@ function stateStyle(state: string): { icon: string; color: string } {
 			return { icon: "×", color: "error" };
 		case "idle":
 			return { icon: "○", color: "success" };
+		case "stopped":
+			// 用户 `/steward stop` 主动停手（不是崩了、也不是卡住）。
+			// 没有这一条时会落到 default 显示成 `?`，看起来像成员坏了。
+			return { icon: "■", color: "muted" };
 		default:
 			return { icon: "?", color: "muted" };
 	}
@@ -81,6 +134,62 @@ export class StewardUI {
 		}
 		this.refresh();
 		if (task) this.pi.sendUserMessage(messageFrom("user", task));
+	}
+
+	/**
+	 * esc 被按下了。返回 `true` = 这一下已经处理完，不再往下传（不退出模式）。
+	 *
+	 * 判定规则在 `decideEscape()` / `bossIsBusy()` 里（纯函数，有单测）。
+	 */
+	private handleEscape(): boolean {
+		const ctx = this.getCtx();
+		if (!ctx) {
+			this.exit();
+			return true;
+		}
+		const editor = this.editor as
+			| (StewardEditor & { getText?: () => string; setText?: (text: string) => void })
+			| undefined;
+		// 只在能用的时候取：跨版本时 `getText` 可能不在（取不到就按空输入算，与旧行为一致）。
+		const text = typeof editor?.getText === "function" ? (editor.getText() ?? "") : "";
+		const outcome = decideEscape({ busy: this.safeBossBusy(ctx), text });
+		if (outcome === "let-host-handle") return false;
+		if (outcome === "cleared") {
+			try {
+				editor?.setText?.("");
+				this.tui?.requestRender();
+			} catch {
+				// 清不掉就退而求其次：当空闲处理（宁可退模式也不能把按键吞掉）。
+				this.exit();
+			}
+			return true;
+		}
+		this.exit();
+		return true;
+	}
+
+	/** boss 这一侧现在有没有在「干活」。规则见 `bossIsBusy()`。 */
+	private bossBusy(ctx: ExtensionContext): boolean {
+		const probe = ctx as unknown as BossProbe;
+		let state: string | undefined;
+		try {
+			state = this.runtime.tracker.get("boss")?.state;
+		} catch {
+			state = undefined;
+		}
+		return bossIsBusy(probe, state);
+	}
+
+	/**
+	 * 读宿主状态时不抛：stale ctx、TTY 已经拆掉、tracker 文件坏了都可能抛，
+	 * esc 是用户唯一能按的键，这条路上任何一个异常都不许冒到 stdin。
+	 */
+	private safeBossBusy(ctx: ExtensionContext): boolean {
+		try {
+			return this.bossBusy(ctx);
+		} catch {
+			return false;
+		}
 	}
 
 	/** 退出模式，移除面板并还原编辑器。 */
@@ -140,11 +249,7 @@ export class StewardUI {
 		}
 
 		this.previousEditor = ctx.ui.getEditorComponent();
-		// esc 无条件退出模式：后台任务继续跑完，报告照旧写。
-		const escape = () => {
-			this.exit();
-			return true;
-		};
+		const escape = () => this.handleEscape();
 
 		const themeOf = () => ctx.ui.theme;
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
@@ -167,7 +272,11 @@ export class StewardUI {
 			PANEL_KEY,
 			(tui, theme) => {
 				this.tui = tui;
-				return new StewardPanel(this.runtime, theme, () => this.renderPanel(PREVIEW_FRAME_MS));
+				return new StewardPanel(this.runtime, theme, () => this.renderPanel(PREVIEW_FRAME_MS), () => {
+					// 面板每帧都会调它：stale ctx 上抛出的异常会直接炸掉渲染。
+					const ctx = this.getCtx();
+					return ctx ? this.safeBossBusy(ctx) : false;
+				});
 			},
 			{ placement: "aboveEditor" },
 		);
@@ -178,6 +287,8 @@ export class StewardUI {
 export class StewardEditor extends CustomEditor {
 	private readonly escape: () => boolean;
 	private readonly themeStyle: EditorTheme;
+	/** 宿主给的键位绑定：esc 要按用户的 `app.interrupt` 配置走，不能硬编码。 */
+	private readonly keys: KeybindingsManager;
 
 	private readonly tuiTheme?: () => Theme | undefined;
 
@@ -191,6 +302,7 @@ export class StewardEditor extends CustomEditor {
 		// 原来用 0，编辑器第一格正好在 col 0，被竖线 overlay 盖住，
 		// 表现就是「输入的第一个字符看不见」（实测输入 abcdef 只显示 bcdef）。
 		super(tui, theme, keybindings, { paddingX: 1 });
+		this.keys = keybindings;
 		this.themeStyle = theme;
 		this.escape = options.escape;
 		this.prompt = options.prompt;
@@ -228,12 +340,45 @@ export class StewardEditor extends CustomEditor {
 
 	private focusColor: "accent" | "success" | undefined;
 
+	/**
+	 * 弹层开着时这一下按键怎么处置。
+	 *
+	 * 光看「宿主会不会认这个键」不够，得看「宿主下面那一层真不能让弹层关掉」：
+	 * - `tui.select.cancel`：`Editor` 真会拿它关弹层（`editor.js:600-610`）→ 原样交给宿主；
+	 * - 字面 escape 但不是 cancel（用户把 cancel 重绑走了）：父类不关、外壳也不能问，
+	 *   问了就会把用户正在补全的整段字清掉 → 吞掉这一下，输入与弹层都留着；
+	 * - 其余（`app.interrupt` 被重绑到别的键）：不拦，照常问外壳，中断还能用。
+	 */
+	private overlayAction(data: string): "host" | "drop" | "pass" {
+		if (this.keys.matches(data, "tui.select.cancel")) return "host";
+		if (matchesKey(data, "escape")) return "drop";
+		return "pass";
+	}
+
 	handleInput(data: string): void {
-		if (matchesKey(data, "escape")) {
-			// 无论有没有人在跑，esc 都只退出 steward 模式（不落到 CustomEditor，
-			// 否则会触发 pi 自己的退出流程）。后台任务不受影响。
-			this.escape();
-			return;
+		// 补全弹窗开着时 esc 是「关弹窗」，必须原样交给宿主：
+		// 宿主 `custom-editor.js:83-95` 只在 `!isShowingAutocomplete()` 时才走 onEscape，
+		// 抢在它前面问外壳会绕掉这条判据 —— 结果就是清掉用户正在补全的整段输入，
+		// 或者直接把 steward 模式退掉。
+		// 取舍（有意分叉，不是遗漏）：弹层开着时 esc 只关弹窗、不中断这一轮。
+		// `decideEscape()` 里 `busy → let-host-handle` 说的是「没有浮层可关时才去中断」，
+		// 浮层开着就先关浮层，第二下 esc 才是中断。
+		if (this.isShowingAutocomplete()) {
+			const action = this.overlayAction(data);
+			if (action === "host") {
+				super.handleInput(data);
+				return;
+			}
+			if (action === "drop") return;
+		}
+		// 用宿主的键位绑定判断，而不是硬编码 esc：用户重绑 `app.interrupt` 后
+		// 这里要跟着变，否则「按 esc 退模式」就和用户配置的键位对不上。
+		// `CustomEditor.keybindings` 是 private，所以构造函数里自己存一份。
+		if (matchesKey(data, "escape") || this.keys.matches(data, "app.interrupt")) {
+			// 先问外壳：boss 在忙就交给宿主中断（返回 false 继续往下传）；
+			// 空闲时清输入框或退出模式，都是外壳自己的事，不落到 CustomEditor
+			// （否则会触发 pi 自己的退出流程）。
+			if (this.escape()) return;
 		}
 		super.handleInput(data);
 	}
@@ -269,6 +414,8 @@ export class StewardPanel implements Component {
 		private readonly runtime: StewardRuntime,
 		private readonly theme: Theme,
 		private readonly requestFrame?: () => void,
+		/** boss 这一侧在不在干活：决定状态条右边写「esc 中断」还是「esc 退出」。 */
+		private readonly bossBusy: () => boolean = () => false,
 	) {}
 
 	render(width: number, now = Date.now()): string[] {
@@ -289,7 +436,10 @@ export class StewardPanel implements Component {
 		const who = focused ? `${focused.codename}(${focused.name})` : "boss";
 		const task = width >= NARROW_COLUMNS ? this.runtime.currentTask : undefined;
 		const head = ` steward · 对话对象 ${who} · ${rows.length} 人 · ${running.length} 运行${task ? ` · ${task}` : ""}`;
-		out.push(paint("accent", rule(width, ` ${head} `, " esc 退出 ")));
+		// 右边那句要跟着行为走：boss 在干活时 esc 是「中断这一轮」，不是「退出」。
+		// 以前永远写「esc 退出」，与新行为矛盾（用户会按下去发现没退）。
+		const escapeHint = this.bossBusy() ? "esc 中断" : "esc 退出";
+		out.push(paint("accent", rule(width, ` ${head} `, ` ${escapeHint} `)));
 
 		if (focused) {
 			if (width < NARROW_COLUMNS) return out;
