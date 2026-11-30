@@ -354,6 +354,16 @@ export class StatusTracker {
 				this.revision += 1;
 				break;
 			}
+			case "waiting":
+				finishFocusLine(status);
+				status.state = "waiting";
+				status.lastEventAt = now;
+				delete status.currentTool;
+				delete status.currentToolName;
+				this.activeTools.set(name, 0);
+				this.streaming.delete(name);
+				this.revision += 1;
+				break;
 			case "agent_end":
 			case "settled": {
 				finishFocusLine(status);

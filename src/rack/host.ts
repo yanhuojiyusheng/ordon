@@ -487,6 +487,8 @@ export class RackProcess {
 	}
 }
 
+type PromptSettlement = { text?: string; error?: string; timedOut?: boolean };
+
 /**
  * rack 池：成员一律按名寻址，池负责决定它落在哪个进程、进程挂了怎么重拉。
  *
@@ -526,10 +528,12 @@ export class RackPool implements Host {
 	 * 而那一轮结束时也会发一次 settled。只等一次的话前台会在上一轮结束时就去读答复，
 	 * 拿到的还是上一轮的文本（实测 insert-probe 里两条活都回了同一段话）。
 	 */
-	private promptWaiters = new Map<string, (settled: { text?: string; error?: string; timedOut?: boolean }) => void>();
-
-	/** 等待中的活 → 它投在哪个 rack（进程没了只结束那一个 rack 的活）。 */
-	private waiterRack = new Map<string, string>();
+	private promptWaiters = new Map<string, {
+		rack: string;
+		member: string;
+		finish: (settled: PromptSettlement) => void;
+		pause: (paused: boolean) => void;
+	}>();
 
 	/** 发一条 prompt 的协程 id（跨进程唯一即可）。 */
 	private promptSeq = 0;
@@ -544,28 +548,35 @@ export class RackPool implements Host {
 	 * 超时不再「放行返回 undefined」，而是带 `timedOut` 结束 —— 以前放行让报告写成
 	 * done（报告 H4）。`rackName` 记下来是为了「这个 rack 崩了」时只结束它自己的活。
 	 */
-	private waitPrompt(id: string, timeoutMs: number, rackName: string): Promise<{ text?: string; error?: string; timedOut?: boolean }> {
-		return new Promise<{ text?: string; error?: string; timedOut?: boolean }>((resolve) => {
-			let done = false;
-			const finish = (settled: { text?: string; error?: string; timedOut?: boolean }) => {
-				if (done) return;
-				done = true;
+	private waitPrompt(id: string, timeoutMs: number, rackName: string, member: string): Promise<PromptSettlement> {
+		return new Promise((resolve) => {
+			let remaining = timeoutMs;
+			let started = 0;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const finish = (settled: PromptSettlement) => {
 				clearTimeout(timer);
 				this.promptWaiters.delete(id);
-				this.waiterRack.delete(id);
 				resolve(settled);
 			};
-			const timer = setTimeout(() => finish({ timedOut: true }), timeoutMs);
-			this.promptWaiters.set(id, finish);
-			this.waiterRack.set(id, rackName);
+			const pause = (paused: boolean) => {
+				if (paused && timer) {
+					remaining = Math.max(0, remaining - (performance.now() - started));
+					clearTimeout(timer);
+					timer = undefined;
+				} else if (!paused && !timer) {
+					started = performance.now();
+					timer = setTimeout(() => finish({ timedOut: true }), remaining);
+				}
+			};
+			this.promptWaiters.set(id, { rack: rackName, member, finish, pause });
+			pause(false);
 		});
 	}
 
 	/** 某个 rack 进程没了：只把它自己的活按失败结束（H4），别的 rack 不受影响。 */
 	private failWaiters(reason: string, rackName: string): void {
-		for (const [id, finish] of [...this.promptWaiters]) {
-			if (this.waiterRack.get(id) !== rackName) continue;
-			finish({ error: reason });
+		for (const waiter of this.promptWaiters.values()) {
+			if (waiter.rack === rackName) waiter.finish({ error: reason });
 		}
 	}
 
@@ -577,7 +588,7 @@ export class RackPool implements Host {
 	 */
 	private releasePrompt(id: unknown, text: unknown, error?: unknown): void {
 		if (typeof id !== "string") return;
-		this.promptWaiters.get(id)?.({ text: typeof text === "string" ? text : undefined, ...(typeof error === "string" ? { error } : {}) });
+		this.promptWaiters.get(id)?.finish({ text: typeof text === "string" ? text : undefined, ...(typeof error === "string" ? { error } : {}) });
 	}
 
 	/** 订阅成员事件（text_delta / tool_start / …），用于刷状态与面板。 */
@@ -621,6 +632,10 @@ export class RackPool implements Host {
 			if (kind === "settled") {
 				const settled = event as { id?: unknown; text?: unknown; error?: unknown };
 				this.releasePrompt(settled.id, settled.text, settled.error);
+			} else if (kind === "waiting" || kind === "request_start") {
+				for (const waiter of this.promptWaiters.values()) {
+					if (waiter.rack === name && waiter.member === session) waiter.pause(kind === "waiting");
+				}
 			}
 			for (const handler of this.eventHandlers) handler(session, event as { kind: string; [k: string]: unknown });
 		});
@@ -818,7 +833,7 @@ export class RackPool implements Host {
 		signal?.throwIfAborted();
 		const promptId = this.nextPromptId();
 		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
-		const wait = this.waitPrompt(promptId, timeoutMs, rack.name);
+		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
 		try {
 			await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId });
 		} catch (error) {
@@ -845,8 +860,12 @@ export class RackPool implements Host {
 		const rack = await this.ensureMember(name);
 		// 不投递任何东西，只登记一个 id；如果此刻正忙，等这一轮跑完。
 		const promptId = this.nextPromptId();
-		const wait = this.waitPrompt(promptId, timeoutMs, rack.name);
-		await rack.send({ type: "wait-settled", name, promptId });
+		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
+		try {
+			await rack.send({ type: "wait-settled", name, promptId });
+		} catch (error) {
+			this.releasePrompt(promptId, undefined, (error as Error).message);
+		}
 		const outcome = await wait;
 		if (outcome.timedOut || outcome.error) return "";
 		const data = await rack.send({ type: "status", name }, 30_000);

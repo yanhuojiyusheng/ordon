@@ -84,6 +84,10 @@ propose_plan({ members:[{name:"w1",codename:"阿岩",responsibility:"改 README"
 
 `talk` 为派活和直聊加上发送者前缀。boss 派活用 `[from boss]`，主管用自己的代号，例如 `[from 阿管]`，用户的指令用 `[from user]`。成员用 `report` 向上汇报，主管可以用 `talk` 向本部门派活。
 
+## 等待
+
+boss 和所有成员可以单独调用 `wait({ seconds: 120 })`，让当前模型轮结束。回执或用户消息到达时，原会话立即续跑。没有消息时，到期唤醒一次。成员等待期间保留原任务和工作目录。切到该成员后直接输入补充信息，会送进这条任务，实际交付后才写报告。
+
 ## 状态块只留一份
 
 `[STEWARD ACTIVE …]` 钉在对话最前面（系统提示之后），一个 run 内冻结、下个 run 重放新状态——不会每个请求都在历史中段多出一份。成员吐字时面板虚影随之刷新（16ms 节流）。
@@ -153,10 +157,10 @@ worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
 | boss | 前台会话，全套工具 | 调研、出编制计划、组建团队、亲自执行或派活、验收交付 |
-| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report（**没有 write/edit**） | 带一个部门；只能派活给本部门成员；向上汇报 |
-| worker | read/write/edit/grep/find/bash/ls/report | 干活 |
-| reviewer | read/grep/find/ls/bash/report | 只读 + 跑测试，**没有写权限** |
-| planner | read/grep/find/ls/report | 只读出计划 |
+| manager（部长） | read/grep/find/ls/bash + hire/fire/talk/note/report/wait（**没有 write/edit**） | 带一个部门；只能派活给本部门成员；向上汇报 |
+| worker | read/write/edit/grep/find/bash/ls/report/wait | 干活 |
+| reviewer | read/grep/find/ls/bash/report/wait | 只读 + 跑测试，**没有写权限** |
+| planner | read/grep/find/ls/report/wait | 只读出计划 |
 
 - manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker。
 
@@ -255,6 +259,7 @@ fire({ names: ["w1", "w2"] })
 | `talk({ target, text, needReply? })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
+| `wait({ seconds })` | 结束本轮。收到消息立即继续，到期唤醒一次。所有成员也可调用 |
 
 成员侧另有 `report({ text, to? })`：默认交给直属上级；`to: "boss"` 只有 `reviewer` / `planner` 能真越级，其他角色照样逐级走。
 

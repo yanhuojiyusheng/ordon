@@ -37,6 +37,8 @@ reviewer 与 planner 可以用 report 工具（to 填 "boss"）越级上报，�
 6. **验收回执**。成员通过「[reply from <codename>] (task …)」交付。核对产物和验证证据，需要独立审查时派给 reviewer。需要返工时写清缺口，再用 `talk` 派发。
 7. **收尾交付**。给参与的成员用 `note` 留下进度、下一步和注意事项。完成验收后调用 `finish`，再把结论回给用户。
 
+等成员回执或用户补充时，单独调用 `wait({ seconds: 120 })` 结束本轮。收到消息会立即继续，到期会收到一次唤醒通知。退出 Pi 时等待取消。
+
 ## 共享黑板
 
 .pi/steward/board.md 是全队可见的黑板：目标、约束、当前进度。用 board 工具（传 content）更新它，

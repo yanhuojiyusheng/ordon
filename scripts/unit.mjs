@@ -10,6 +10,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -869,6 +870,49 @@ await check("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦�
 	const legacy = { toolName: "bash", args: { command: "git log" } };
 	assert(!draftToolGate(legacy, { blocked, shellGate: () => ({ allow: true, argv: ["bwrap", "--", "sh", "-c", "git log"] }) }), "args 兜底也要能放行");
 	assert(String(legacy.args.command).startsWith("bwrap "), "args 兜底时也要改写");
+});
+
+await check("wait：boss 结束当前轮，真实输入和退出取消定时唤醒", async () => {
+	const { dir } = freshProject("boss-wait");
+	const { default: install } = await load("extension/steward.js");
+	const handlers = new Map();
+	const messages = [];
+	const ctx = {
+		cwd: dir,
+		isIdle: () => true,
+		hasPendingMessages: () => false,
+		sessionManager: { getSessionId: () => "wait-boss", getBranch: () => [] },
+	};
+	install({
+		on: (name, handler) => handlers.set(name, handler),
+		registerCommand: () => {},
+		registerTool: (tool) => handlers.set(`tool:${tool.name}`, tool),
+		sendMessage: (message, options) => messages.push({ message, options }),
+	});
+	const wait = handlers.get("tool:wait");
+	assert(wait, "boss 应能调用 wait");
+	const start = async (seconds = 0.02) => {
+		const result = await wait.execute("test", { seconds }, undefined, undefined, ctx);
+		assert(result.terminate === true, "wait 必须立即结束当前模型运行");
+		assert(messages.length === 0, "工具调用时不应立即唤醒");
+		await handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+	};
+	try {
+		await start();
+		await handlers.get("turn_start")({ type: "turn_start" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 70));
+		assert(messages.length === 0, "新的一轮已开启，旧计时应取消");
+		await start();
+		await new Promise((resolve) => setTimeout(resolve, 70));
+		assert(messages.length === 1 && messages[0].message.customType === "steward-wait" && messages[0].options.triggerTurn, "到点只启动一轮，且能辨认唤醒原因");
+		messages.length = 0;
+		await start();
+		await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 70));
+		assert(messages.length === 0, "退出后不能再唤醒 boss");
+	} finally {
+		await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+	}
 });
 
 await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令、write 被拦", async () => {
@@ -3192,6 +3236,71 @@ await check("worktree：同成员连续接活串行换目录，运行中不能�
 		release.resolve();
 		await runtime.settlePending(3000);
 		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("wait：真 rack 收到消息或到期才续跑，原派活只回一次", async () => {
+	const { dir } = freshProject("rack-wait");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const requests = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		const content = body.messages.at(-1)?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+		requests.push(text);
+		const seconds = { 等消息: 5, 等到期: 0.8, 等关闭: 5 }[text];
+		const delta = seconds ? {
+			tool_calls: [{ index: 0, id: `wait-${requests.length}`, type: "function", function: { name: "wait", arguments: JSON.stringify({ seconds }) } }],
+		} : { content: text.includes("等待到期") ? "到期后完成" : text.includes("补充条件") ? "收到后完成" : `意外投递：${text}` };
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "wait-probe", object: "chat.completion.chunk", model: "wait-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, seconds ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1 });
+	let waiting = Promise.withResolvers();
+	const settlements = [];
+	pool.onMemberEvent((_name, event) => {
+		if (event.kind === "waiting") waiting.resolve();
+		if (event.kind === "settled" && event.id) settlements.push(event.id);
+	});
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "wait-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "wait-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindRole("w1", "worker");
+		const park = async (text, timeout) => {
+			waiting = Promise.withResolvers();
+			const task = pool.runTask("w1", text, timeout);
+			await Promise.race([waiting.promise, task.then((result) => { throw new Error(`等待时提前结算：${JSON.stringify(result)}`); })]);
+			return { task };
+		};
+		const { task: messageTask } = await park("等消息", 2_000);
+		await new Promise((resolve) => setTimeout(resolve, 2_100));
+		assert(requests.length === 1 && settlements.length === 0, "等待应结束模型轮，暂停执行计时，并保留在途派活");
+		await pool.insert("w1", "补充条件");
+		const message = await messageTask;
+		assert(message.status === "done" && message.text === "收到后完成", `补充消息应唤醒且归入原回执：${JSON.stringify(message)}`);
+		const { task: timeoutTask } = await park("等到期", 2_000);
+		const timeout = await timeoutTask;
+		assert(timeout.status === "done" && timeout.text === "到期后完成", `到期应唤醒且归入原回执：${JSON.stringify(timeout)}`);
+		assert(requests.length === 4 && new Set(settlements).size === 2 && settlements.length === 2, "消息和到期各只运行一轮、结算一次");
+		const { task: closedTask } = await park("等关闭", 2_000);
+		await pool.shutdownAndWait();
+		assert((await closedTask).status === "failed" && requests.length === 5, "rack 退出应取消等待和所有唤醒");
+	} finally {
+		await pool.shutdownAndWait();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

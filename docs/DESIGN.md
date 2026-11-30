@@ -11,10 +11,10 @@
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
 | boss | 前台会话，全套工具 | 调研、组建团队、亲自执行或分工派活，验收并交付 |
-| manager（部长） | read/grep/find/ls/bash + talk/hire/fire/note/report（**无 write/edit**） | 部门负责人：收 boss 的活、拆给本部门成员、向上汇报 |
-| worker | read/write/edit/grep/find/bash/ls + report | 干活 |
-| reviewer | read/grep/find/ls/bash + report | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由 |
-| planner | read/grep/find/ls + report | 只读出计划；**可越级上报**给 boss（绕过 manager） |
+| manager（部长） | read/grep/find/ls/bash + talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收 boss 的活、拆给本部门成员、向上汇报 |
+| worker | read/write/edit/grep/find/bash/ls + report/wait | 干活 |
+| reviewer | read/grep/find/ls/bash + report/wait | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由 |
+| planner | read/grep/find/ls + report/wait | 只读出计划；**可越级上报**给 boss（绕过 manager） |
 
 规则：
 - **回执逐级回**：谁派的活，回执先回给谁（`replyRoute()` 按 `PendingTask.assigner` 算）——
@@ -53,6 +53,11 @@
 - 回执投递：回给主管的回执走 `pool.insert`（followUp），空闲主管会立刻醒来汇总；`pool.say` 只写不醒，用它会让人误以为回执丢了。
 
 为什么不是「写任务就隔离」：多一份 checkout 有代价（成员看不到主目录的新提交、多一份要清理的目录），单人/串行时它只降低效率。
+
+## 会话等待
+
+- boss 和成员单独调用 `wait({ seconds })`，工具结果以 `terminate: true` 结束当前模型轮。已经排队的消息会先送达，空闲后才安排一次到期唤醒。
+- rack 将等待中的成员标为 `waiting`，保留派活编号和目录，暂停任务执行超时计时。回执、交接或用户追问进入原会话。只有任务真正结算后才生成报告。
 
 ## 团队初始化（仿 /goal）
 

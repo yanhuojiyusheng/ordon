@@ -56,6 +56,7 @@ export type RackEvent =
 	| { kind: "tool_end"; tool: string; isError: boolean }
 	| { kind: "agent_start" }
 	| { kind: "agent_end" }
+	| { kind: "waiting" }
 	| { kind: "settled" }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost }
 	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
@@ -93,10 +94,10 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "report"],
-	planner: ["read", "grep", "find", "ls", "report"],
+	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "report", "wait"],
+	planner: ["read", "grep", "find", "ls", "report", "wait"],
 };
 
 /** 兼容旧名字：worker 的工具集就是默认工具集。 */

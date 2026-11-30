@@ -765,7 +765,7 @@ export class StewardRuntime {
 			if (pending.target !== member.name) continue;
 			const reportPath = reportFile(this.paths, taskId);
 			const digest = existsSync(reportPath) ? readReportDigest(reportPath) : {};
-			const running = status?.taskId === taskId && (status.state === "running" || status.state === "stuck");
+			const running = status?.taskId === taskId && (status.state === "running" || status.state === "stuck" || status.state === "waiting");
 			tasks.push({
 				taskId,
 				target: pending.target,
@@ -1713,13 +1713,19 @@ export class StewardRuntime {
 	/**
 	 * 把用户输入交给当前对话对象。
 	 *
-	 * 焦点是 boss 时交给 `deliverToBoss`（前台自己处理，不应该走到这里）；
-	 * 焦点是成员时按 talk 的同一套投递链路派活——头像、taskId、报告、回执都不变，
-	 * 只是「谁在下命令」从 boss 换成了用户。
+	 * 焦点是成员时，等待中的任务直接接收用户消息，沿用已有的 taskId 和报告；
+	 * 其余输入按 talk 的同一套投递链路排队派活，实际说话人记为用户。
 	 */
 	async sayFocused(text: string): Promise<TalkResult> {
 		const target = this.target;
 		if (!target) throw new Error("focus 是 boss，不该走 sayFocused");
+		const status = this.tracker.get(target);
+		const taskId = status?.taskId;
+		if (status?.state === "waiting" && taskId && this.pending.get(taskId)?.target === target) {
+			this.assertOpen(target);
+			await this.pool.insert(target, messageFrom("user", text));
+			return { taskId, target, reply: "", reportPath: reportFile(this.paths, taskId) };
+		}
 		return this.talk(target, text, false, undefined, "user");
 	}
 

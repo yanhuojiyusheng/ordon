@@ -610,14 +610,23 @@ export default function (pi: ExtensionAPI) {
 	let runtime: StewardRuntime | undefined;
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
+	let bossWait: { deadline: number; timer?: ReturnType<typeof setTimeout> } | undefined;
 
-	/** 停掉子进程、还原界面、丢掉内存里的运行时；下次 `/steward` 会从磁盘重新开张。 */
-	const resetAll = (): void => {
+	const cancelBossWait = (): void => {
+		clearTimeout(bossWait?.timer);
+		bossWait = undefined;
+	};
+
+	/** 停掉当前会话的等待并恢复界面。rack 退出由调用方收尾。 */
+	const detachRuntime = (): StewardRuntime | undefined => {
+		cancelBossWait();
+		const previous = runtime;
 		ui?.exit();
-		runtime?.stop();
 		runtime = undefined;
 		ui = undefined;
+		return previous;
 	};
+	const resetAll = (): void => detachRuntime()?.stop();
 
 	const ensureRuntime = (ctx: ExtensionContext): StewardRuntime => {
 		if (!runtime) {
@@ -708,10 +717,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
-		runtime?.stop();
-		runtime = undefined;
-		ui = undefined;
+		const previous = detachRuntime();
 		lastCtx = undefined;
+		await previous?.stopAndWait();
 	});
 
 	pi.registerCommand("steward", {
@@ -729,6 +737,23 @@ export default function (pi: ExtensionAPI) {
 				reviewPendingHire: () => reviewPendingHire(runtime, ctx),
 				writePlanEntry: (entry) => writePlanEntry(pi, entry),
 			});
+		},
+	});
+
+	pi.registerTool({
+		name: "wait",
+		label: "Wait",
+		description: "单独调用。立即结束本轮，收到新消息或到达等待时限时继续。退出 Pi 会取消等待。",
+		parameters: Type.Object({ seconds: Type.Number({ exclusiveMinimum: 0, maximum: 2_147_483 }) }),
+		async execute(_id, { seconds }, signal) {
+			signal?.throwIfAborted();
+			cancelBossWait();
+			bossWait = { deadline: performance.now() + seconds * 1000 };
+			return {
+				content: [{ type: "text", text: `等待消息，最久 ${seconds} 秒。` }],
+				details: {},
+				terminate: true,
+			};
 		},
 	});
 
@@ -1011,6 +1036,7 @@ export default function (pi: ExtensionAPI) {
 
 	// 进入 steward 模式后，把 boss 硬规则与人设追加到系统提示里；退出即消失（每次 run 重新拼）。
 	pi.on("before_agent_start", async (event, ctx) => {
+		cancelBossWait();
 		if (!ui?.inMode) return;
 		const paths = stewardPaths(ctx.cwd);
 		const extra = buildBossPrompt(paths);
@@ -1084,7 +1110,7 @@ export default function (pi: ExtensionAPI) {
 		void (async () => {
 			try {
 				const result = await runtime!.sayFocused(event.text);
-				ctx.ui.notify(`已派给 ${runtime!.codenameOf(focus)}（taskId=${result.taskId}），完工后报告会回来`, "info");
+				ctx.ui.notify(`已送给 ${runtime!.codenameOf(focus)}（taskId=${result.taskId}），完工后报告会回来`, "info");
 			} catch (error) {
 				ctx.ui.notify(`派给 ${focus} 失败：${(error as Error).message}`, "error");
 			}
@@ -1094,14 +1120,29 @@ export default function (pi: ExtensionAPI) {
 
 	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
 	pi.on("tool_execution_end", () => ui?.refresh());
-	pi.on("agent_settled", () => {
+	pi.on("turn_start", cancelBossWait);
+	pi.on("agent_settled", (event, ctx) => {
 		ui?.refresh();
 		// 一个 run 结束：下一个请求按最新状态重新锚定。
 		live.clear();
+		if (event.aborted || ctx.hasPendingMessages?.()) cancelBossWait();
+		const wait = bossWait;
+		if (!wait || wait.timer) return;
+		wait.timer = setTimeout(() => {
+			if (bossWait !== wait) return;
+			cancelBossWait();
+			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+			pi.sendMessage(
+				{ customType: "steward-wait", content: "[steward] 等待到期，请检查当前进度并继续。", display: true },
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		}, Math.max(0, wait.deadline - performance.now()));
+		wait.timer.unref();
 	});
 	// 历史被改写（压缩 / 切换会话树）后旧锚点失效，直接丢掉。
 	pi.on("session_compact", () => live.clear());
 	pi.on("session_tree", (_event, ctx) => {
+		cancelBossWait();
 		live.clear();
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);

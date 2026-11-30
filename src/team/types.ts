@@ -19,7 +19,7 @@ export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "mana
  *
  * - `idle`    — hired, no active run
  * - `running` — active run, tokens or tool output flowing
- * - `waiting` — active run, blocked on a human approval
+ * - `waiting` — model idle until a message arrives or the wait expires
  * - `stuck`   — active run, silent past the stall threshold
  * - `interrupted` — a previous process died with the run unfinished; nothing is
  *                   running now, so it must not be reported as stuck (report M3)

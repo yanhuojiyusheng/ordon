@@ -34,10 +34,10 @@ import { DatabaseSync } from "node:sqlite";
  * 会被 node 直接执行，不能 import 本地模块（见文件头注释）。改的时候两边一起改。
  */
 const ROLE_TOOLS = {
-	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "report"],
-	planner: ["read", "grep", "find", "ls", "report"],
+	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "report", "wait"],
+	planner: ["read", "grep", "find", "ls", "report", "wait"],
 };
 
 /** 角色只决定工具集，取不到就当 worker（显式给了 tools 就以它为准）。 */
@@ -237,6 +237,7 @@ interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	busy: boolean;
+	wait?: { deadline: number; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
 	preflights: Set<Promise<void>>;
@@ -256,6 +257,8 @@ interface SessionEntry {
 
 
 const sessions = new Map<string, SessionEntry>();
+let closingSessions: Promise<void> | undefined;
+let inputClosed = false;
 
 /**
  * 往 stdout 写一帧。
@@ -264,6 +267,7 @@ const sessions = new Map<string, SessionEntry>();
  * 而不是对着一根断掉的管子说「已提交」（报告 M11 的一半就是这种假成功）。
  */
 function send(message: unknown): boolean {
+	if (inputClosed) return false;
 	try {
 		process.stdout.write(`${JSON.stringify(message)}\n`);
 		return true;
@@ -334,6 +338,36 @@ function isUserTurn(message: Record<string, unknown>): boolean {
 	return message.role === "user";
 }
 
+function cancelWait(entry: SessionEntry): void {
+	clearTimeout(entry.wait?.timer);
+	delete entry.wait;
+}
+
+function settleTasks(entry: SessionEntry, error?: string): void {
+	for (const [id, text] of drainAnswers(entry)) {
+		send({ type: "event", name: entry.name, event: { kind: "settled", id, text, error, generation: entry.generation } });
+	}
+}
+
+function armWait(entry: SessionEntry): void {
+	const wait = entry.wait;
+	if (!wait || wait.timer) return;
+	wait.timer = setTimeout(() => {
+		if (entry.wait !== wait || sessions.get(entry.name) !== entry || entry.stopping || closingSessions) return;
+		delete wait.timer;
+		if (!entry.session.isIdle) return;
+		cancelWait(entry);
+		void entry.session.sendCustomMessage(
+			{ customType: "steward-wait", content: "[steward] 等待到期，请检查当前进度并继续。", display: true },
+			{ triggerTurn: true, deliverAs: "followUp" },
+		).catch((error: Error) => {
+			settleTasks(entry, error.message);
+			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation } });
+		});
+	}, Math.max(0, wait.deadline - performance.now()));
+	wait.timer.unref();
+}
+
 /** 把 pi 的 session 事件裁成前台需要的最小集合，避免事件洪泛。 */
 function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const record = event as Record<string, unknown>;
@@ -341,10 +375,15 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	// 每条事件都带代次，前台才能判断它属于「现在这个名字」还是上一代（H3）。
 	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
 	if (kind === "agent_start") {
+		const entry = sessions.get(name);
+		if (entry) entry.busy = true;
 		send({ type: "event", name, event: stamp({ kind: "agent_start" }) });
 		return;
 	}
 	if (kind === "turn_start" || kind === "auto_retry_start") {
+		// 下一轮开始意味着真实消息已经唤醒，或模型把 wait 和其他工具一起调用了。
+		const entry = sessions.get(name);
+		if (entry) cancelWait(entry);
 		// turn_start 早于供应商首包，自动重试等待也属于请求期。
 		send({ type: "event", name, event: stamp({ kind: "request_start" }) });
 		return;
@@ -382,11 +421,15 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);
 		if (entry) {
-			if (kind === "agent_settled") entry.busy = false;
-			// 只在 settled 时才认账：agent_end 可能只是「这一轮结束」，followUp 队列里还有活。
+			// agent_end 可能还有排队消息；只有最终 settled 才决定挂起还是交付。
 			if (kind === "agent_settled") {
-				for (const [id, answer] of drainAnswers(entry)) {
-					send({ type: "event", name, event: stamp({ kind: "settled", id, text: answer }) });
+				entry.busy = false;
+				if (record.aborted) cancelWait(entry);
+				if (entry.wait) {
+					send({ type: "event", name, event: stamp({ kind: "waiting" }) });
+					armWait(entry);
+				} else {
+					settleTasks(entry);
 				}
 			}
 			// 每轮结束把累计用量报上去：前台据此算 /steward cost。
@@ -397,7 +440,9 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 				// 拿不到统计不影响主流程。
 			}
 		}
-		send({ type: "event", name, event: stamp({ kind: kind === "agent_end" ? "agent_end" : "settled" }) });
+		if (!(kind === "agent_settled" && entry?.wait)) {
+			send({ type: "event", name, event: stamp({ kind: kind === "agent_end" ? "agent_end" : "settled" }) });
+		}
 		return;
 	}
 }
@@ -419,6 +464,10 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	// rack 独立持锁，前台退出后也不会让其他进程清除尚在使用的目录。
 	const checkout = lockFile ? { lockFile, db: new DatabaseSync(lockFile, { timeout: 0 }) } : undefined;
 	let session: SessionEntry["session"] | undefined;
+	if (existing?.wait) {
+		clearTimeout(existing.wait.timer);
+		delete existing.wait.timer;
+	}
 	try {
 		if (checkout) {
 			checkout.db.exec("BEGIN; SELECT name FROM sqlite_master LIMIT 1");
@@ -426,13 +475,21 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		}
 		const previousSession = existing?.generation === generation ? existing.session : undefined;
 		session = await openMemberSession(cmd, name, cwd, generation, previousSession);
+		if (closingSessions) throw new Error("rack 正在退出");
 		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
 		existing?.session.dispose();
 		existing?.checkout?.db.close();
-		sessions.set(name, { name, session, busy: false, preflights: new Set(), inflight: new Map(), generation, cwd, checkout });
+		const entry: SessionEntry = {
+			name, session, busy: false, preflights: new Set(), generation, cwd, checkout,
+			inflight: previousSession && existing ? existing.inflight : new Map(),
+			wait: previousSession ? existing?.wait : undefined,
+		};
+		sessions.set(name, entry);
+		armWait(entry);
 	} catch (error) {
 		session?.dispose();
 		checkout?.db.close();
+		if (existing) armWait(existing);
 		throw error;
 	}
 	reply(String(cmd.id), true, { name, sessionFile: session.sessionFile });
@@ -473,6 +530,26 @@ async function openMemberSession(
 		? createManagerTools({ self: name, generation, canEscalate: false })
 		: [];
 	const customTools = [...managerTools];
+	if (tools.includes("wait")) {
+		customTools.push({
+			name: "wait",
+			label: "Wait",
+			description: "单独调用。结束本轮并保留当前任务，收到新消息或到期时继续。退出 Pi 会取消等待。",
+			parameters: Type.Object({ seconds: Type.Number({ exclusiveMinimum: 0, maximum: 2_147_483 }) }),
+			async execute(_id, { seconds }, signal) {
+				signal?.throwIfAborted();
+				const entry = requireSession(name);
+				if (entry.stopping) throw new Error(`${name} 正在停活`);
+				cancelWait(entry);
+				entry.wait = { deadline: performance.now() + seconds * 1000 };
+				return {
+					content: [{ type: "text", text: `等待消息，最久 ${seconds} 秒。` }],
+					details: {},
+					terminate: true,
+				};
+			},
+		});
+	}
 	// 越级上报的通道只开给审查/规划角色（逐级权责的例外）。
 	if (tools.includes("report")) {
 		customTools.push(createReportTool({ self: name, generation, canEscalate: role === "reviewer" || role === "planner" }));
@@ -528,7 +605,10 @@ const sessionChanges = new Map<string, Promise<void>>();
 /** 同一会话的重建与交接必须依次完成。 */
 async function changeSession(name: string, change: () => Promise<void>): Promise<void> {
 	const previous = sessionChanges.get(name);
-	const running = (previous?.catch(() => {}) ?? Promise.resolve()).then(change);
+	const running = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => {
+		if (closingSessions) throw new Error("rack 正在退出");
+		return change();
+	});
 	sessionChanges.set(name, running);
 	try {
 		await running;
@@ -539,6 +619,7 @@ async function changeSession(name: string, change: () => Promise<void>): Promise
 
 /** 停活时还要等待 Pi 正在准备的输入，避免它在取消后才进入会话。 */
 function submitPrompt(entry: SessionEntry, text: string, options: NonNullable<Parameters<SessionEntry["session"]["prompt"]>[1]>): Promise<void> {
+	if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
 	if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
 	let signalReady!: () => void;
 	const ready = new Promise<void>((resolve) => { signalReady = resolve; });
@@ -560,6 +641,8 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	if (entry.stopping) throw new Error(`${entry.name} 正在停活`);
 	entry.stopping = true;
 	entry.stopVersion = (entry.stopVersion ?? 0) + 1;
+	const wasWaiting = Boolean(entry.wait);
+	cancelWait(entry);
 	const cancelledIds = [...entry.inflight.keys()];
 	entry.inflight.clear();
 	const { session } = entry;
@@ -582,6 +665,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 		for (const id of cancelledIds) {
 			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation, id, error: "任务已停止" } });
 		}
+		if (wasWaiting) send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation } });
 	}
 }
 
@@ -592,12 +676,13 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 	if (!file) throw new Error("交接需要可持久化的成员会话");
 	const marker = `[steward-handover ${deliveryId}]\n`;
 	const received = () => existsSync(file) && session.sessionManager.getEntries().some((item) => {
-		if (item.type !== "message" || item.message.role !== "user") return false;
-		const { content } = item.message;
+		const content = item.type === "custom_message" && item.customType === "steward-handover" ? item.content
+			: item.type === "message" && item.message.role === "user" ? item.message.content : undefined;
 		return typeof content === "string" ? content.startsWith(marker)
-			: content.some((part) => part.type === "text" && part.text.startsWith(marker));
+			: content?.some((part) => part.type === "text" && part.text.startsWith(marker));
 	});
 	await session.waitForIdle();
+	if (closingSessions) throw new Error("rack 正在退出");
 	if (sessions.get(name) !== entry) throw new Error(`session changed: ${name}`);
 	if (entry.stopVersion !== stopVersion || entry.stopping) throw new Error(`${name} 的任务已停止`);
 	if (received()) return;
@@ -605,12 +690,16 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 	try {
 		await new Promise<void>((resolve, reject) => {
 			unsubscribe = session.subscribe((event) => {
-				if (event.type === "message_end" && event.message.role === "user") {
+				if (event.type === "message_end" && (event.message.role === "user" || event.message.role === "custom")) {
 					// Pi 先发事件，在同一调用栈内追加 JSONL，再核对凭证。
 					queueMicrotask(() => { if (received()) resolve(); });
 				}
 			});
-			void submitPrompt(entry, marker + text, { source: "extension", expandPromptTemplates: false }).then(
+			const content = marker + text;
+			const delivery = entry.inflight.size || entry.wait
+				? session.sendCustomMessage({ customType: "steward-handover", content, display: true }, { triggerTurn: true, deliverAs: "followUp" })
+				: submitPrompt(entry, content, { source: "extension", expandPromptTemplates: false });
+			void delivery.then(
 				() => received() ? resolve() : reject(new Error("交接消息未写入成员会话")),
 				(error: unknown) => received() ? resolve() : reject(error),
 			);
@@ -620,10 +709,24 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 	}
 }
 
+function closeSessions(): Promise<void> {
+	closingSessions ??= Promise.resolve().then(async () => {
+		await Promise.allSettled([...sessions.values()].map((entry) => entry.stopping ? entry.session.abort() : abortMember(entry)));
+		await Promise.allSettled(sessionChanges.values());
+		for (const entry of sessions.values()) {
+			entry.session.dispose();
+			entry.checkout?.db.close();
+		}
+		sessions.clear();
+	});
+	return closingSessions;
+}
+
 async function handle(cmd: Record<string, unknown>): Promise<void> {
 	const id = typeof cmd.id === "string" ? cmd.id : undefined;
 	const type = String(cmd.type ?? "");
 	try {
+		if (closingSessions && type !== "shutdown") throw new Error("rack 正在退出");
 		switch (type) {
 			case "hello":
 				reply(id, true, { pid: process.pid, sessions: [...sessions.keys()] });
@@ -654,6 +757,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const stopVersion = previous?.stopVersion;
 				if (previous?.stopping) throw new Error(`${name} 正在停活`);
 				await sessionChanges.get(name);
+				if (closingSessions) throw new Error("rack 正在退出");
 				if (previous?.stopVersion !== stopVersion) throw new Error(`${name} 的任务已停止`);
 				const entry = requireSession(name);
 				if (entry.stopping) throw new Error(`${name} 正在停活`);
@@ -661,6 +765,17 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				entry.busy = true;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
+				if (!promptId && (entry.wait || (streaming && entry.inflight.size))) {
+					// 回执和追问留在同一任务内，不占新的用户消息区间。
+					void entry.session.sendCustomMessage(
+						{ customType: "steward-receipt", content: String(cmd.text ?? ""), display: true },
+						{ triggerTurn: true, deliverAs: streaming ?? "followUp" },
+					).catch((error: Error) => {
+						send({ type: "event", name, event: { kind: "log", generation: entry.generation, text: error.message } });
+					});
+					reply(id, true, { disposition: wasBusy ? "queued" : "started" });
+					return;
+				}
 				// 这条 prompt 什么时候算「跑完」：settled 时统一通知，并带上它自己那段答复。
 				// 不能只按「下一次 settled」等 —— 上一轮结束时也会 settled，
 				// 前台会提前醒来读到上一轮的文本（insert-probe 就是这么暴露出来的）。
@@ -734,7 +849,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				// 只登记，不投递：前台用它等「当前这一轮跑完」。
 				const entry = requireSession(String(cmd.name));
 				const promptId = String(cmd.promptId ?? "");
-				if (!entry.busy) {
+				if (!entry.busy && !entry.wait) {
 					// 已经空了：立刻认账。
 					if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId } });
 					reply(id, true, { settled: true });
@@ -743,6 +858,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				if (promptId) {
 					entry.inflight.set(promptId, { text: "", from: entry.session.messages.length });
 				}
+				if (entry.wait) send({ type: "event", name: entry.name, event: { kind: "waiting", generation: entry.generation } });
 				reply(id, true, { settled: false });
 				return;
 			}
@@ -752,6 +868,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true, {
 					name: entry.name,
 					busy: entry.busy,
+					waiting: Boolean(entry.wait && !entry.busy),
 					sessionFile: entry.session.sessionFile,
 					messages: entry.session.messages.length,
 					tools: entry.session.getActiveToolNames(),
@@ -767,7 +884,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				await changeSession(name, async () => {
 					const entry = sessions.get(name);
 					if (!entry) return;
-					await entry.session.abort();
+					await abortMember(entry);
 					entry.session.dispose();
 					entry.checkout?.db.close();
 					sessions.delete(name);
@@ -776,8 +893,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			}
 			case "shutdown": {
-				for (const entry of sessions.values()) entry.session.dispose();
-				sessions.clear();
+				await closeSessions();
 				reply(id, true);
 				setTimeout(() => process.exit(0), 0);
 				return;
@@ -815,6 +931,6 @@ process.stdin.on("data", (chunk) => {
 });
 
 process.stdin.on("end", () => {
-	for (const entry of sessions.values()) entry.session.dispose();
-	process.exit(0);
+	inputClosed = true;
+	void closeSessions().then(() => process.exit(0), () => process.exit(1));
 });
