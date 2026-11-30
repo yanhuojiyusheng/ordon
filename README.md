@@ -92,7 +92,7 @@ boss 和所有成员可以单独调用 `wait({ seconds: 120 })`，让当前模�
 
 ## 状态块只留一份
 
-`[STEWARD ACTIVE …]` 钉在对话最前面（系统提示之后），一个 run 内冻结、下个 run 重放新状态——不会每个请求都在历史中段多出一份。成员吐字时面板虚影随之刷新（16ms 节流）。
+`[STEWARD ACTIVE …]` 采用**尾部锚定**（run 开始时锚在当前历史尾部、一个 run 内冻结重放、下个 run 再按最新状态锚定），既不会每个请求都在历史中段留下一墙重复块，也避免把可变状态钉在对话开头反复击穿历史前缀的 prompt cache。后台成员瞬态切换工具（`tool_end` / `request_end`）不触发 run 内重锚；成员吐字时面板虚影随之刷新（16ms 节流）。
 
 ## 回执怎么回来
 
@@ -272,7 +272,7 @@ fire({ names: ["w1", "w2"] })
 
 ## 状态注入（仿 pi-goal-x）
 
-`context_with_system` 将 `display:false` 的状态消息放在对话开头，供 boss 读取。状态消息不落盘。
+`context_with_system` 将 `display:false` 的状态消息按尾部锚定方式注入给 boss 读取，run 内冻结以保住历史对话的 prompt cache 前缀。状态消息不落盘。
 
 ```
 [STEWARD ACTIVE team=2 running=0 planned=yes]

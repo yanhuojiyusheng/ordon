@@ -350,7 +350,6 @@ export class StatusTracker {
 			case "request_end": {
 				this.streaming.delete(name);
 				status.lastEventAt = now;
-				this.revision += 1;
 				break;
 			}
 			case "tool_start": {
@@ -376,8 +375,7 @@ export class StatusTracker {
 					delete status.currentToolName;
 				}
 				status.lastEventAt = now;
-				// 一次工具结束就是一次真实的状态变化：注入块该重锚，好让 boss 立刻看到结果。
-				this.revision += 1;
+				// 瞬态工具结束只在面板和磁盘状态反映，不递增 revision，避免打断 boss 的 prompt cache。
 				break;
 			}
 			case "waiting":

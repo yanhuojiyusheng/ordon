@@ -139,7 +139,6 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		return {
 			state: `[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。`,
 			scope: "finished",
-			pinned: true,
 		};
 	}
 
@@ -204,14 +203,13 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
 
-	// scope 里带上「会影响块内容的每一个因素」：变了就重锚。
-	// `task` 必须在列表里：换任务后块里 `<objective>` 变了、其余字段一模一样时，
-	// 只比这些字段会让旧块原样重放，模型拿着上一轮的目标干活。
+	// scope 只包含会影响 boss 决策的粗粒度状态：瞬态 currentToolName 留给新 run 锚定时展示，
+	// 但不纳入 scope，避免后台成员每次切换工具都打断 boss 的 prompt cache 前缀。
 	const scope = [
 		input.cancelled ? "cancelled" : input.planned ? "plan" : "noplan",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		members.map((m) => `${m.name}:${m.role}`).join(","),
-		statuses.map((s) => `${s.name}:${s.state}:${s.currentToolName ?? ""}:${s.taskId ?? ""}:${safeStatusNote(s.note) ?? ""}`).join(","),
+		statuses.map((s) => `${s.name}:${s.state}:${s.taskId ?? ""}:${safeStatusNote(s.note) ?? ""}`).join(","),
 		// 黑板按**内容**取指纹，不能只比长度：等长的编辑（改个名字、换个人派活）
 		// 长度不变，于是 boss 明明改了板、模型看到的还是旧板。
 		shortHash(board),
@@ -220,7 +218,13 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		input.approval ?? "-",
 	].join("|");
 
-	return { state: lines.join("\n"), scope, pinned: true };
+	// 采用尾部锚定（非 pinned）：run 开始时锚在当前历史尾部并在 run 内冻结，
+	// 避免把可变状态塞在 index 1 导致整段对话历史的前缀缓存每次状态更新全量失效。
+	return {
+		state: lines.join("\n"),
+		scope,
+		...(stalled.length > 0 ? { reanchor: true } : {}),
+	};
 }
 
 /** 32 位 FNV-1a 指纹：只用来判「内容有没有变」，不需要抗碰撞，也不引入 node:crypto。 */

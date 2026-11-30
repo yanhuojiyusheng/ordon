@@ -63,7 +63,7 @@
 
 ## 团队初始化（仿 /goal）
 
-进入 steward 模式后，`context_with_system` 将状态块放在对话开头。状态块是 `display:false` 的 `custom` 消息，随请求重放。
+进入 steward 模式后，`context_with_system` 将状态块按尾部锚定方式注入（run 内冻结，瞬态工具名不触发重锚），避免改写对话开头击穿整段历史的 prompt cache。状态块是 `display:false` 的 `custom` 消息，随请求重放、不落盘。
 
 ```
 [STEWARD ACTIVE team=0 running=0 planned=no]

@@ -163,3 +163,74 @@ await check("保留：历史被改写（压缩）后重锚", () => {
 	const next = live.apply("k", rewritten, { state: "B2", scope: "s" });
 	assert(next.at(-1).content === "B2", "历史变了应重锚到尾部");
 });
+
+await check("缓存：状态块默认尾部锚定，瞬态工具名变化不破坏 scope 与 run 内缓存前缀", () => {
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "docs", manager: "m1", members: ["w1"] }],
+		members: {
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
+		},
+	};
+	const tasks = new Map([["t-1", "核对文档"]]);
+	const first = buildStewardState({
+		task: "修错字",
+		team,
+		statuses: [{ name: "w1", state: "running", lastEventAt: 1, currentToolName: "read", taskId: "t-1" }],
+		planned: true,
+		tasks,
+	});
+	const second = buildStewardState({
+		task: "修错字",
+		team,
+		statuses: [{ name: "w1", state: "running", lastEventAt: 2, currentToolName: "edit", taskId: "t-1" }],
+		planned: true,
+		tasks,
+	});
+	assert(first && second, "应生成状态块");
+	assert(first.pinned !== true, "默认应尾部锚定（非 pinned），避免改写头部破坏整段历史缓存");
+	assert(first.state.includes("正在 read") && second.state.includes("正在 edit"), "块正文仍保留当前工具名以兼容 M13");
+	assert(first.scope === second.scope, "瞬态工具名变化不应改变 scope");
+
+	const live = new LiveContext();
+	const history = [{ role: "system", content: "sys" }, msg(1), msg(2)];
+	const turn1 = live.apply("boss", history, first);
+	assert(turn1.at(-1)?.content === first.state, "首次应锚在尾部而非 index 1");
+	assert(turn1[1]?.id === 1, "历史对话首条消息位置不变");
+
+	// 同一个 run 内历史延展，且成员从 read 切换到 edit：块保持冻结在原锚点，不重锚也不改写前缀。
+	const turn2 = live.apply("boss", [...history, msg(3)], second);
+	assert(turn2[3]?.content === first.state, "瞬态工具切换时应继续重放原冻结块");
+	assert(turn2.at(-1)?.id === 3, "新消息跟在锚点之后");
+
+	// 发生卡死告警时，立即重锚到最新尾部。
+	const stalled = buildStewardState({
+		task: "修错字",
+		team,
+		statuses: [{ name: "w1", state: "stuck", lastEventAt: 3, taskId: "t-1", note: "no tokens or tools for 120s" }],
+		planned: true,
+		tasks,
+		stalls: ["成员 阿岩 可能卡住了"],
+	});
+	assert(stalled?.reanchor === true, "卡死告警应触发即时重锚");
+	const turn3 = live.apply("boss", [...history, msg(3), msg(4)], stalled);
+	assert(turn3.at(-1)?.content === stalled.state, "卡死告警应重锚到当前尾部");
+});
+
+await check("缓存：StatusTracker 瞬态 request_end / tool_end 不递增 revision，粗粒度生命周期变更才递增", async () => {
+	const { StatusTracker } = await load("workflow/status.js");
+	const { DEFAULT_CONFIG, freshProject } = await import("./lib/context.mjs");
+	const { paths } = freshProject("cache-rev");
+	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.begin("w1", "t-1");
+	const afterBegin = tracker.revisionCount;
+	tracker.observe("w1", { kind: "request_start" });
+	tracker.observe("w1", { kind: "tool_start", tool: "read", args: { path: "README.md" } });
+	tracker.observe("w1", { kind: "tool_end", tool: "read", isError: false });
+	tracker.observe("w1", { kind: "request_end" });
+	assert(tracker.revisionCount === afterBegin, `瞬态工具和请求结束不应递增 revision（${afterBegin} -> ${tracker.revisionCount}）`);
+	tracker.observe("w1", { kind: "waiting" });
+	assert(tracker.revisionCount > afterBegin, "进入 waiting 等粗粒度状态变化应递增 revision");
+});

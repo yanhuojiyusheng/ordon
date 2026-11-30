@@ -509,10 +509,10 @@ export default function (pi: ExtensionAPI) {
 	/**
 	 * 隐藏状态块（仿 pi-goal-x 的 one block / one position）。
 	 *
-	 * 块在一个 run 内冻结、在固定位置重放，只有两种时候重新锚定：
-	 *   - `agent_settled`：模型停下来了，下一个请求按最新状态重算；
-	 *   - 状态真变了（成员开始/结束干活、工具跑完、boss 亲自动手、卡死）。
-	 * 这样同一轮里的几十次工具调用不会把块重复几十遍，prompt 前缀也能整段命中缓存。
+	 * 块在 run 开始时锚定在当前历史尾部并在一个 run 内冻结重放，仅在以下时机重锚：
+	 *   - `agent_settled`：模型停下来了，下一个 run 按最新状态重新锚定到新尾部；
+	 *   - 粗粒度 scope 变化（任务/计划/成员/黑板/生命周期状态变化）或卡死告警（reanchor）。
+	 * 后台成员瞬态切换工具不再触发重锚，且非 pinned 尾部锚定保住整段历史对话的前缀缓存。
 	 */
 	const live = new LiveContext();
 	const sessionKey = (ctx: { sessionManager?: { getSessionId?: () => string } }): string => {
@@ -528,11 +528,8 @@ export default function (pi: ExtensionAPI) {
 			live.clear();
 			return;
 		}
-		// 状态变了就重锚；同一轮里没人动过就继续重放同一份（保住缓存前缀）。
-		const dirty = runtime.stateDirty;
 		const fresh = runtime.stewardState() ?? null;
 		const key = sessionKey(ctx);
-		if (fresh && (dirty || live.stateOf(key) === undefined)) live.clear(key);
 		return { messages: live.apply(key, event.messages, fresh) };
 	});
 
