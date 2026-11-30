@@ -57,6 +57,24 @@ interface MemberDirectory {
 	worktreeLock?: string;
 }
 
+/**
+ * 重拉的退避参数。
+ *
+ * 为什么是这几个数：
+ * - 首次退出**不延迟**（见 `respawn()`）：崩溃自愈是常态，成员第一次摔倒必须立刻拉起来，
+ *   否则 900s 的任务会因为这个退避慢上半拍。
+ * - 连续失败才等：200ms → 400ms → 800ms → 1.6s → 3.2s（封顶 5s）。5 次连续失败合计约 6 秒，
+ *   比原来的「3 秒 106 次」低两个数量级，足够让「入口坏了 / cwd 不可用」这种必然失败不再
+ *   打满 CPU，又不至于让偶发的两次连崩等到肉眼可见。
+ * - 上限 5 次：再多就是在对着一台必然起不来的环境刷日志；到顶后交给上层（`fireCrash`
+ *   把成员标 dead），下一次真实的 `prompt`/`ensureMember` 会重新开一轮。
+ */
+const RESPAWN_BASE_DELAY_MS = 200;
+const RESPAWN_MAX_DELAY_MS = 5_000;
+const RESPAWN_MAX_ATTEMPTS = 5;
+/** 活过这么久就当作「上一轮重拉成功了」，连续失败计数归零。 */
+const RESPAWN_HEALTHY_MS = 10_000;
+
 export class RackProcess {
 	readonly name: string;
 	private child: ChildProcess | undefined;
@@ -113,6 +131,20 @@ export class RackProcess {
 	private dead = false;
 	/** 崩溃前活着、需要在重拉后接回的成员；接回成功时通知上层「活过来了」。 */
 	private pendingRecover = new Set<string>();
+	/**
+	 * 已经代它报过崩溃的那一代 child（R-02）。
+	 *
+	 * 内部自杀（`reportCrashBeforeDeath`）在 SIGKILL 之前先报一次，等 node 派发 exit 时
+	 * 退出处理器不能再报一遍。报完即清，所以它只挡「同一代进程的同一次崩溃」，
+	 * 不会把后面真正的崩溃永久静音。
+	 */
+	private announced: ChildProcess | undefined;
+	/** 连续重拉失败次数（R-01）：0 表示上一代活得够久、或还没崩过。 */
+	private respawnFailures = 0;
+	/** 这一代是什么时候拉起来的，用来判断「上一次重拉到底活下来没有」。 */
+	private spawnedAt: number | undefined;
+	/** 排队中的重拉定时器；dispose/彻底放弃时必须清掉，否则关了还拉。 */
+	private respawnTimer: NodeJS.Timeout | undefined;
 
 	constructor(
 		name: string,
@@ -170,9 +202,19 @@ export class RackProcess {
 		this.spawned.delete(member);
 	}
 
+	/**
+	 * 拉起进程（惰性入口：`send()` 发现进程不在时走这里）。
+	 *
+	 * 调用方可能是前台的真实派活，也可能是重拉后的会话重放，两者都无法区分，
+	 * 所以**这里不动 `respawnFailures`**：连续失败的判据只看「上一代活了多少」
+	 * （`respawn()` 里按 `spawnedAt` 算），否则一次重拉就把计数清零，退避永远生效不了。
+	 * 「到上限后不再自动重试」也不会死锁：真实派活仍会走到这里立刻拉起一次。
+	 */
 	private ensure(): void {
 		if (this.disposed) throw new Error(`rack ${this.name} is closed`);
 		if (this.isUp) return;
+		// 真有一个进程要拉起来了：之前排队的退避重拉作废（否则起来后又多拉一个）。
+		this.clearRespawnTimer();
 		// 源码运行时是 rack.ts；被 tsc 编过（单测/手工验证）时是 rack.js。
 		const dir = import.meta.dirname;
 		const entry = existsSync(join(dir, "rack.ts")) ? join(dir, "rack.ts") : join(dir, "rack.js");
@@ -182,6 +224,7 @@ export class RackProcess {
 		});
 		this.child = child;
 		this.dead = false;
+		this.spawnedAt = Date.now();
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => this.ingest(chunk));
 		child.stdin?.on("error", (error) => {
@@ -201,13 +244,11 @@ export class RackProcess {
 			this.dead = true;
 			this.pendingRecover = new Set(wasSpawned);
 			// 先报死（上层标记 dead、重派未完成的活），再立刻重拉并把会话接回来。
-			this.fireCrash(reason, wasSpawned);
+			// 内部自杀（`reportCrashBeforeDeath`）已经代这一代报过一次，别重复报（R-02）。
+			const announced = this.announced === child;
+			this.announced = undefined;
+			if (!announced) this.fireCrash(reason, wasSpawned);
 			this.respawn();
-			for (const name of wasSpawned) {
-				void this.spawnMember(name).catch(() => {
-					// 重拉失败留给下一次 prompt 的 ensureMember 再补。
-				});
-			}
 		});
 		child.on("error", (error) => {
 			if (this.child !== child) return;
@@ -326,13 +367,57 @@ export class RackProcess {
 		}
 	}
 
-	/** 立刻重拉（不依赖下一次调用）。 */
+	/**
+	 * 崩溃后在后台把进程拉回来（R-01：带指数退避与次数上限）。
+	 *
+	 * 首次退出立刻重拉：成员单次摔倒、被 `killRack()` 模拟崩溃、宿主重启后重新拉起——
+	 * 这些都不能等，否则一次崩溃就把 10 分钟的任务干成「重拉慢半拍」。
+	 * 只有当「上一次重拉没活过 `RESPAWN_HEALTHY_MS` 就又退了」时才算连续失败，
+	 * 才按 200ms → 400ms → …封顶 5s 排队；超过 `RESPAWN_MAX_ATTEMPTS` 次不再无限制重拉，
+	 * 交给 `fireCrash()` 让上层把成员标 dead（下一次 `prompt`/`ensureMember` 会重新开一轮）。
+	 */
 	private respawn(): void {
+		this.clearRespawnTimer();
+		const lived = this.spawnedAt === undefined ? Number.POSITIVE_INFINITY : Date.now() - this.spawnedAt;
+		this.respawnFailures = lived >= RESPAWN_HEALTHY_MS ? 0 : this.respawnFailures + 1;
+		if (this.respawnFailures > RESPAWN_MAX_ATTEMPTS) {
+			this.fireCrash(`rack ${this.name}: 连续 ${RESPAWN_MAX_ATTEMPTS} 次重拉失败，不再自动重试`, [...this.assigned]);
+			return;
+		}
+		if (this.respawnFailures <= 1) {
+			this.spawnNow();
+			return;
+		}
+		const delay = Math.min(RESPAWN_BASE_DELAY_MS * 2 ** (this.respawnFailures - 2), RESPAWN_MAX_DELAY_MS);
+		this.respawnTimer = setTimeout(() => {
+			this.respawnTimer = undefined;
+			if (this.disposed) return;
+			this.spawnNow();
+		}, delay);
+	}
+
+	/** 真正拉起进程，并把崩溃前活着的会话重放回去（`ensure()` 失败只报崩溃，不让定时器抛出去）。 */
+	private spawnNow(): void {
 		try {
 			this.ensure();
 		} catch (error) {
 			this.fireCrash(`rack ${this.name}: respawn failed: ${(error as Error).message}`, [...this.assigned]);
+			return;
 		}
+		if (!this.isUp) return;
+		// 重放也得跟着退避走：以前放在 exit 处理器里直接调 `spawnMember()`，它会经 `send()`
+		// 落到 `ensure()` 立刻拉起进程，把退避整个绕过去。
+		for (const name of [...this.pendingRecover]) {
+			void this.spawnMember(name).catch(() => {
+				// 重拉失败留给下一次 prompt 的 ensureMember 再补。
+			});
+		}
+	}
+
+	private clearRespawnTimer(): void {
+		if (this.respawnTimer === undefined) return;
+		clearTimeout(this.respawnTimer);
+		this.respawnTimer = undefined;
 	}
 
 	private ingest(chunk: string): void {
@@ -388,6 +473,7 @@ export class RackProcess {
 		return this.dispatch(cmd, timeoutMs);
 	}
 
+	/** 会话管理和既有 RPC 调用沿用默认时限，跟踪式任务显式传入其时限。 */
 	send(cmd: Record<string, unknown>, timeoutMs = 900_000): Promise<Record<string, unknown>> {
 		this.ensure();
 		return this.dispatch(cmd, timeoutMs);
@@ -399,10 +485,12 @@ export class RackProcess {
 		if (!child || !stdin) return Promise.reject(new Error(`rack ${this.name} is not running`));
 		const id = `c${++this.seq}`;
 		const line = `${JSON.stringify({ id, ...cmd })}\n`;
+		const label = cmd.type === "prompt" && cmd.promptId ? "prompt delivery"
+			: cmd.type === "wait-settled" ? "wait-settled registration" : String(cmd.type);
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new Error(`rack ${this.name}: timeout on ${String(cmd.type)}`));
+				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s`));
 			}, timeoutMs);
 			this.pending.set(id, { resolve, reject, timer });
 			stdin.write(line);
@@ -438,6 +526,7 @@ export class RackProcess {
 	kill(): void {
 		const child = this.child;
 		this.disposed = true;
+		this.clearRespawnTimer();
 		this.child = undefined;
 		this.buffer = "";
 		this.failAll(`rack ${this.name} killed`);
@@ -452,9 +541,21 @@ export class RackProcess {
 	 */
 	reportCrashBeforeDeath(rackName: string): void {
 		const alive = this.spawnedNames;
+		// 进程已死但 node 还没派发 exit，这里主动补一次崩溃回调，并记下「这一代已经报过」。
+		//
+		// 以前这里写着「exit 处理器会用 pendingRecover 去重」—— 那句话从来没成立过：
+		// `pendingRecover` 只决定重拉后要不要发 recover 事件（`#spawnNow()` 里的
+		// `pendingRecover.delete` 命中 `recoverListeners`），跟崩溃回调无关。于是一次
+		// 外部 kill 会报两次（`killed externally` + `exited`），上层把同一批成员标两次 dead。
+		// 现在去重靠 `announced`：退出处理器认准这个 child 对象。
+		//
+		// 但「认准这一代」还不够：`killRack()` 是可以连着调两次的，第一次之后进程
+		// 还没退出（SIGKILL 到 exit 事件之间），第二次进来会把 `announced` 重新赋成
+		// 同一个 child、再报一次 —— 上层于是收到两条一模一样的崩溃通知（R-02x）。
+		// 同一代进程只认第一次：已经认过就直接返回，退出处理器照样靠它吞掉 `exited`。
+		if (this.announced === this.child && this.child !== undefined) return;
+		this.announced = this.child;
 		this.child?.kill("SIGKILL");
-		// 进程已死但 node 还没派发 exit，这里主动补一次崩溃回调；
-		// exit 处理器会用 pendingRecover 去重，不会把同一批成员报两次。
 		this.fireCrash(`rack ${rackName} killed externally`, alive);
 	}
 
@@ -465,6 +566,7 @@ export class RackProcess {
 
 	async shutdown(): Promise<void> {
 		this.disposed = true;
+		this.clearRespawnTimer();
 		this.failAll(`rack ${this.name} is closed`);
 		const child = this.child;
 		if (child?.pid && child.exitCode === null && child.signalCode === null) {
