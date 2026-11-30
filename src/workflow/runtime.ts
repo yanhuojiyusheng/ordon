@@ -1381,17 +1381,17 @@ export class StewardRuntime {
 		const { target, text, assigner, cancellation } = pending;
 		const active = () => !this.stopped && !cancellation.signal.aborted && this.pending.get(taskId) === pending;
 		if (!active() || this.closing) return;
-		this.reload();
-		if (this.isWriteTask(target)) {
-			// 同一轮派出的写任务先进入队列，再一起决定工作目录。
-			await (this.dispatchBatch ??= nextTurn().then(() => { this.dispatchBatch = undefined; }));
-		}
 		let startedAt = Date.now();
 		const route = assigner ?? "boss";
 		let releaseMainWriter: (() => void) | undefined;
 		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
 		let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 		try {
+			this.reload();
+			if (this.isWriteTask(target)) {
+				// 同一轮派出的写任务一起决定工作目录。
+				await (this.dispatchBatch ??= nextTurn().then(() => { this.dispatchBatch = undefined; }));
+			}
 			if (!active() || this.closing) return;
 			if (this.boundWorktrees.has(target)) await this.releaseWorktree(target);
 			this.reload();
