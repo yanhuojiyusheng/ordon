@@ -36,7 +36,7 @@ import {
 	vacancies,
 } from "../team/department.js";
 import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
-import { formatTaskBrief, type TaskBrief } from "./brief.js";
+import { findFileOverlaps, formatTaskBrief, type TaskBrief } from "./brief.js";
 import { buildSharedFact, clearFacts, formatFacts, markFactMerged, readFacts, recordFact, removeFact } from "./facts.js";
 import type { StewardState } from "./inject.js";
 import { appendTaskMetric, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
@@ -125,6 +125,8 @@ export interface TalkResult {
 	/** 保留旧调用兼容。结果稍后以 `[reply from …]` 的形式回给派活人。 */
 	reply: string;
 	reportPath: string;
+	/** 派活时检测到的非阻断提醒（例如文件边界与其它在途写任务重叠）。 */
+	warnings?: string[];
 }
 
 export type { PendingTask } from "./task-journal.js";
@@ -1273,7 +1275,12 @@ export class StewardRuntime {
 	): Promise<TalkResult> {
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(text, brief, this.cwd);
-		return this.insert(target, payload, { assigner, sender });
+		return this.insert(target, payload, {
+			assigner,
+			sender,
+			...(brief?.isolate ? { isolate: true } : {}),
+			...(brief?.files?.length ? { files: brief.files } : {}),
+		});
 	}
 
 	/**
@@ -1293,7 +1300,11 @@ export class StewardRuntime {
 	}
 
 	/** 接收任务并立即返回编号，同一成员按顺序执行和复位目录。 */
-	async insert(target: string, text: string, opts: { taskId?: string; assigner?: string; sender?: string } = {}): Promise<TalkResult> {
+	async insert(
+		target: string,
+		text: string,
+		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[] } = {},
+	): Promise<TalkResult> {
 		this.reload();
 		assertSafeName(target, "member name");
 		if (!this.team.members[target]) {
@@ -1306,14 +1317,44 @@ export class StewardRuntime {
 		if (this.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.worktreeOf(taskId))) {
 			throw new Error(`任务 ${taskId} 已存在`);
 		}
-		void this.acceptTask(taskId, this.newPendingTask(target, text, opts.assigner, opts.sender), reportPath).catch(() => {});
-		return { taskId, target, reply: "", reportPath };
+		const warnings = this.collectFileOverlapWarnings(target, opts.files);
+		void this.acceptTask(
+			taskId,
+			this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files),
+			reportPath,
+		).catch(() => {});
+		return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
 	}
 
-	private newPendingTask(target: string, text: string, assigner?: string, sender?: string): QueuedTask {
+	private collectFileOverlapWarnings(target: string, incomingFiles: readonly string[] | undefined): string[] {
+		if (!incomingFiles?.length || !this.isWriteTask(target)) return [];
+		const activeScopes = [...this.pending.entries()]
+			.filter(([, task]) => task.files?.length && this.isWriteTask(task.target))
+			.map(([taskId, task]) => ({
+				taskId,
+				target: task.target,
+				codename: this.codenameOf(task.target),
+				files: task.files!,
+			}));
+		return findFileOverlaps(incomingFiles, activeScopes, target).map(
+			(overlap) => `与 ${overlap.codename}(${overlap.target}) 的在途任务 ${overlap.taskId} 在路径「${overlap.paths.join("、")}」上存在重叠，并行修改可能引发合并冲突。`,
+		);
+	}
+
+	private newPendingTask(
+		target: string,
+		text: string,
+		assigner?: string,
+		sender?: string,
+		isolate?: boolean,
+		files?: string[],
+	): QueuedTask {
 		const member = assigner ? this.team.members[assigner] : undefined;
+		const cleanFiles = files?.map((f) => f.trim()).filter(Boolean);
 		return {
 			target, text, assigner, assignerGeneration: member?.generation, assignerDepartment: member?.department,
+			...(isolate ? { isolate: true } : {}),
+			...(cleanFiles?.length ? { files: cleanFiles } : {}),
 			sender: sender ?? (member?.codename || assigner || "boss"),
 			generation: this.team.members[target]?.generation ?? 1,
 			acceptedAt: Date.now(),
@@ -1414,8 +1455,8 @@ export class StewardRuntime {
 		return tracked;
 	}
 
-	private isolationVerdict(target: string) {
-		return this.worktrees.isolationVerdict(target, this.pending.values(), (name) => this.isWriteTask(name));
+	private isolationVerdict(target: string, forceIsolate = false) {
+		return this.worktrees.isolationVerdict(target, this.pending.values(), (name) => this.isWriteTask(name), forceIsolate);
 	}
 
 	private isolateFor(taskId: string, target: string, verdict = this.isolationVerdict(target), existing?: WorktreeRecord) {
@@ -1505,7 +1546,7 @@ export class StewardRuntime {
 			if (!active() || this.closing) return;
 			if (this.worktrees.isBound(target)) await this.releaseWorktree(target);
 			this.reload();
-			while (active() && this.isWriteTask(target) && this.mainWriter) {
+			while (active() && this.isWriteTask(target) && !pending.isolate && this.mainWriter) {
 				await this.mainWriter;
 				this.reload();
 			}
@@ -1525,7 +1566,7 @@ export class StewardRuntime {
 			this.tracker.begin(target, taskId);
 			this.options.onChange?.();
 			if (this.isWriteTask(target) || existing) {
-				const verdict = this.isolationVerdict(target);
+				const verdict = this.isolationVerdict(target, Boolean(pending.isolate));
 				this.writers.set(taskId, target);
 				if (existing || (!prior && verdict.isolation)) {
 					isolation = this.isolateFor(taskId, target, verdict, existing);
@@ -1886,11 +1927,18 @@ export class StewardRuntime {
 			await this.replyToManager(actor, verdict.reason ?? "talk refused");
 			return;
 		}
-		const brief = event.files || event.context || event.boundaries || event.verify
-			? { files: event.files, context: event.context, boundaries: event.boundaries, verify: event.verify }
+		const brief = event.files || event.context || event.boundaries || event.verify || event.isolate
+			? {
+				files: event.files,
+				context: event.context,
+				boundaries: event.boundaries,
+				verify: event.verify,
+				...(event.isolate ? { isolate: true } : {}),
+			}
 			: undefined;
 		const result = await this.talk(target.name, event.task, false, manager.name, undefined, brief);
-		await this.replyToManager(actor, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
+		const warn = result.warnings?.length ? `\n注意：${result.warnings.join("；")}` : "";
+		await this.replyToManager(actor, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。${warn}`);
 	}
 
 	/** 给发起请求的那个成员会话投递结果。 */

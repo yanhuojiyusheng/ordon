@@ -21,7 +21,7 @@
 
 import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 import { createMemberTools } from "../tools/member/index.ts";
@@ -70,6 +70,31 @@ interface SessionEntry {
 const sessions = new Map<string, SessionEntry>();
 let closingSessions: Promise<void> | undefined;
 let inputClosed = false;
+
+/** 按 agentDir 与配置文件时间戳复用 ModelRuntime，减少同 rack 内多次建会话的冷启动开销。 */
+let cachedModelRuntime: { key: string; promise: Promise<ModelRuntime> } | undefined;
+
+function fileStamp(path: string): string {
+	try {
+		const stat = statSync(path);
+		return `${stat.mtimeMs}:${stat.size}`;
+	} catch {
+		return "missing";
+	}
+}
+
+function getSharedModelRuntime(agentDir: string): Promise<ModelRuntime> {
+	const authPath = join(agentDir, "auth.json");
+	const modelsPath = join(agentDir, "models.json");
+	const key = `${agentDir}|${fileStamp(authPath)}|${fileStamp(modelsPath)}`;
+	if (cachedModelRuntime?.key === key) return cachedModelRuntime.promise;
+	const promise = ModelRuntime.create({ authPath, modelsPath }).catch((error) => {
+		if (cachedModelRuntime?.promise === promise) cachedModelRuntime = undefined;
+		throw error;
+	});
+	cachedModelRuntime = { key, promise };
+	return promise;
+}
 
 /**
  * 往 stdout 写一帧。
@@ -367,19 +392,15 @@ async function openMemberSession(
 
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const explicitThinking = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
-	let modelRuntime: ModelRuntime | undefined;
+	const modelRuntime = await getSharedModelRuntime(agentDir);
 	let resolvedModel: ReturnType<ModelRuntime["getModels"]>[number] | undefined;
 	let resolvedThinking = explicitThinking;
 	if (modelSpec) {
-		modelRuntime = await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
-		});
 		const resolved = resolveConfiguredModel(
 			modelSpec,
 			explicitThinking,
 			modelRuntime.getModels(),
-			(provider) => modelRuntime!.hasConfiguredAuth(provider),
+			(provider) => modelRuntime.hasConfiguredAuth(provider),
 		);
 		resolvedModel = resolved.model;
 		resolvedThinking = resolved.thinkingLevel;
@@ -688,6 +709,21 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const entry = sessions.get(String(cmd.name));
 				if (entry) await abortMember(entry);
 				reply(id, true);
+				return;
+			}
+			case "release-dir": {
+				const name = String(cmd.name);
+				await changeSession(name, async () => {
+					const entry = sessions.get(name);
+					if (!entry) return;
+					await entry.session.waitForIdle();
+					if (sessions.get(name) !== entry) return;
+					cancelWait(entry);
+					entry.session.dispose();
+					entry.checkout?.db.close();
+					sessions.delete(name);
+				});
+				reply(id, true, { detached: true });
 				return;
 			}
 			case "compact": {

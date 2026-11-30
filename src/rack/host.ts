@@ -121,6 +121,17 @@ export class RackProcess {
 		else this.dirs.delete(member);
 	}
 
+	/** 惰性退出隔离目录：只释放隔离会话与 checkout 锁，不在主目录急切冷启（下次派活再按目标目录创建）。 */
+	async releaseDir(member: string): Promise<void> {
+		const spawning = this.spawning.get(member);
+		if (spawning) await spawning;
+		if (this.spawned.has(member) && this.dirs.has(member)) {
+			await this.send({ type: "release-dir", name: member });
+			this.spawned.delete(member);
+		}
+		this.dirs.delete(member);
+	}
+
 	async updateBinding(member: string): Promise<void> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
@@ -825,7 +836,10 @@ export class RackPool implements Host {
 	setMemberDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
 		return this.changeBinding(member, async () => {
 			const rack = this.racks.get(this.memberRack.get(member) ?? "");
-			if (rack) await rack.setDir(member, dir, worktreeLock);
+			if (rack) {
+				if (dir) await rack.setDir(member, dir, worktreeLock);
+				else await rack.releaseDir(member);
+			}
 			if (dir) this.memberDirs.set(member, { cwd: dir, worktreeLock });
 			else this.memberDirs.delete(member);
 		});

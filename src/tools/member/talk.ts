@@ -9,6 +9,7 @@ const parameters = Type.Object({
 	context: Type.Optional(Type.String({ description: "已核实的背景、结论或接口约定，避免下属重复调研" })),
 	boundaries: Type.Optional(Type.String({ description: "操作边界与禁区（允许改哪里、禁止碰什么）" })),
 	verify: Type.Optional(Type.String({ description: "验收标准与验证命令" })),
+	isolate: Type.Optional(Type.Boolean({ description: "设为 true 时为写任务强制分配独立 git worktree（适用于交错派活，不必等主目录写者收工）" })),
 });
 
 export function createTalkTool(generation: number, emit: EmitMemberEvent) {
@@ -34,6 +35,7 @@ export function createTalkTool(generation: number, emit: EmitMemberEvent) {
 				...(params.context ? { context: params.context } : {}),
 				...(params.boundaries ? { boundaries: params.boundaries } : {}),
 				...(params.verify ? { verify: params.verify } : {}),
+				...(params.isolate ? { isolate: true } : {}),
 			})) {
 				return refused("前台没接住这条派活（连接已断），等它回来再试。");
 			}

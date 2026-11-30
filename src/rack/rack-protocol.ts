@@ -30,6 +30,7 @@ export type RackCommand =
 	/** 追加一条通知（报告 M5）：只写会话历史，不触发模型调用。 */
 	| { id: string; type: "say"; name: string; text: string }
 	| { id: string; type: "abort"; name: string }
+	| { id: string; type: "release-dir"; name: string }
 	| { id: string; type: "compact"; name: string; instructions?: string }
 	| { id: string; type: "status"; name: string }
 	| { id: string; type: "dispose"; name: string }
@@ -76,6 +77,7 @@ export type RackEvent =
 			context?: string;
 			boundaries?: string;
 			verify?: string;
+			isolate?: boolean;
 			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string; model?: string; thinkingLevel?: ThinkingLevel }>;
 			fire?: string[];
 	  }

@@ -45,12 +45,15 @@ export class WorktreeCoordinator {
 		target: string,
 		pendingTasks: Iterable<{ target: string }>,
 		isWriteTask: (name: string) => boolean,
+		forceIsolate = false,
 	): ReturnType<typeof needsIsolation> {
-		let hasWriter = false;
-		for (const name of this.writers.values()) {
-			if (name !== target) {
-				hasWriter = true;
-				break;
+		let hasWriter = forceIsolate;
+		if (!hasWriter) {
+			for (const name of this.writers.values()) {
+				if (name !== target) {
+					hasWriter = true;
+					break;
+				}
 			}
 		}
 		if (!hasWriter) {

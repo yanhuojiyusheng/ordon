@@ -1013,3 +1013,153 @@ await check("模型跟随：未配置模型的成员默认跟随 boss 当前模�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree：惰性退出隔离目录走 release-dir 帧释放会话与锁，不急切冷启主目录会话", async () => {
+	const { RackProcess, RackPool } = hostModule;
+	const dir = freshRepo("wt-lazy-release");
+	try {
+		const rack = new RackProcess("rack-lazy", dir);
+		const frames = [];
+		rack.send = (cmd) => {
+			frames.push(cmd);
+			return Promise.resolve({ ok: true });
+		};
+		// 已在隔离目录 spawn 过 → releaseDir 只发 release-dir，不发 cwd 重建主目录会话。
+		await rack.setDir("w1", join(dir, "wt-1"));
+		await rack.spawnMember("w1");
+		assert(frames.length === 1 && frames[0].type === "spawn", `首次应发 spawn：${JSON.stringify(frames)}`);
+		await rack.releaseDir("w1");
+		assert(frames.length === 2 && frames[1].type === "release-dir" && frames[1].name === "w1", `应发 release-dir 惰性释放：${JSON.stringify(frames)}`);
+		assert(rack.dirOf("w1") === dir && rack.spawnedNames.length === 0, "释放后应清掉目录与 spawned 标记，等待下次按目标目录惰性启动");
+		// 再次进入新隔离目录并 spawn，全程不需要主目录中转冷启。
+		await rack.setDir("w1", join(dir, "wt-2"));
+		assert(frames.length === 2, "未 spawn 时 setDir 仅记目录不发 cwd 帧");
+		await rack.spawnMember("w1");
+		assert(frames.length === 3 && frames[2].type === "spawn" && frames[2].cwd === join(dir, "wt-2"), `下次直接在新隔离目录 spawn：${JSON.stringify(frames)}`);
+		// 处于主目录时调用 releaseDir 为空操作，不误释放暖会话。
+		rack.dirs.delete("w1");
+		await rack.releaseDir("w1");
+		assert(frames.length === 3 && rack.spawnedNames.includes("w1"), "已在主目录时 releaseDir 不应释放暖会话");
+
+		// RackPool.setMemberDir(member, undefined) 委派到 rack.releaseDir。
+		const pool = new RackPool({ cwd: dir, rackSize: 4 });
+		const r = pool.rackFor("w1");
+		let released = 0;
+		r.releaseDir = async () => { released += 1; };
+		await pool.setMemberDir("w1", join(dir, "wt-3"));
+		await pool.setMemberDir("w1", undefined);
+		assert(released === 1 && pool.memberDir("w1") === undefined, "pool.setMemberDir(undefined) 应通过 releaseDir 惰性释放");
+		rack.shutdown();
+		pool.shutdown();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：talk 显式传 isolate=true 时跳过主目录写者排队并直接分配隔离 worktree", async () => {
+	const dir = freshRepo("wt-explicit-isolate");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker" },
+		{ name: "w2", codename: "阿二", role: "worker" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const soloEntered = Promise.withResolvers();
+	const releaseSolo = Promise.withResolvers();
+	const isolatedEntered = Promise.withResolvers();
+	const seen = new Map();
+	try {
+		runtime.pool.runTask = async (name, text) => {
+			seen.set(name, runtime.pool.memberDir(name));
+			if (name === "w1") {
+				soloEntered.resolve();
+				await releaseSolo.promise;
+			} else if (name === "w2") {
+				isolatedEntered.resolve();
+			}
+			return { status: "done", text: `done:${name}:${text.slice(-4)}` };
+		};
+		// 先单独派 w1 在主目录开工。
+		await runtime.talk("w1", "主目录单人任务");
+		await soloEntered.promise;
+		assert(seen.get("w1") === undefined, "首个单人写任务应在主目录执行");
+
+		// 随后跨轮交错派 w2，显式传 isolate: true —— 不必等 w1 收工，立刻在独立 worktree 启动并完成。
+		const isoTask = await runtime.talk("w2", "交错并行任务", false, undefined, undefined, { isolate: true });
+		await Promise.race([
+			isolatedEntered.promise,
+			new Promise((_, reject) => setTimeout(() => reject(new Error("isolate=true 不应被主目录写者阻塞")), 2000)),
+		]);
+		const wtPath = runtime.worktreeOf(isoTask.taskId)?.path;
+		assert(wtPath && seen.get("w2") === wtPath, `w2 应直接进入独立 worktree：${JSON.stringify({ wtPath, seen: seen.get("w2") })}`);
+
+		releaseSolo.resolve();
+		await runtime.settlePending(3000);
+		assert(existsSync(isoTask.reportPath), "交错隔离任务应正常交付报告");
+	} finally {
+		releaseSolo.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("派活预警：并行写任务声明重叠文件或父子目录时返回非阻断警告，同成员或只读成员不误报", async () => {
+	const { createTalkTool } = await load("tools/boss/talk.js");
+	const dir = freshRepo("wt-file-overlap");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker" },
+		{ name: "w2", codename: "阿二", role: "worker" },
+		{ name: "r1", codename: "阿审", role: "reviewer" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const hold = Promise.withResolvers();
+	try {
+		runtime.pool.runTask = async () => {
+			await hold.promise;
+			return { status: "done", text: "ok" };
+		};
+		// w1 正在改 src/workflow/runtime.ts。
+		const first = await runtime.talk("w1", "修改运行时", false, undefined, undefined, { files: ["./src/workflow/runtime.ts"] });
+		assert(!first.warnings?.length, "首个写任务不应有重叠警告");
+
+		// 同一成员 w1 再排一单同文件：串行执行，不应误报。
+		const sameMember = await runtime.talk("w1", "追加注释", false, undefined, undefined, { files: ["src/workflow/runtime.ts"] });
+		assert(!sameMember.warnings?.length, "同一成员串行任务不应误报重叠");
+
+		// 只读 reviewer 读同一文件：不改文件，不应误报。
+		const reader = await runtime.talk("r1", "审查运行时", false, undefined, undefined, { files: ["src/workflow/runtime.ts"] });
+		assert(!reader.warnings?.length, "只读成员不应触发写重叠预警");
+
+		// 另一写成员 w2 声明父目录 src/workflow/（与 src/workflow/runtime.ts 重叠）→ 返回非阻断预警。
+		const talkTool = createTalkTool(() => runtime);
+		const toolRes = await talkTool.execute("t-ov", {
+			target: "w2",
+			text: "重构工作流目录",
+			files: ["src/workflow/"],
+			isolate: true,
+		}, undefined, undefined, { cwd: dir });
+		assert(!toolRes.isError && toolRes.details?.status === "accepted", `重叠预警应为非阻断受理：${JSON.stringify(toolRes)}`);
+		assert(
+			toolRes.details?.warnings?.length === 2
+			&& toolRes.content[0].text.includes("文件边界重叠")
+			&& toolRes.content[0].text.includes("src/workflow")
+			&& toolRes.content[0].text.includes(first.taskId),
+			`工具返回应包含重叠路径与在途成员提示：${toolRes.content[0].text}`,
+		);
+
+		// 另一写成员声明无关目录 docs/README.md → 无警告。
+		const disjoint = await runtime.talk("w2", "更新文档", false, undefined, undefined, { files: ["docs/README.md"] });
+		assert(!disjoint.warnings?.length, `无关路径不应预警：${JSON.stringify(disjoint.warnings)}`);
+	} finally {
+		hold.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

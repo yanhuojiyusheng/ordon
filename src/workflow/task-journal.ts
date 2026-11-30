@@ -13,6 +13,8 @@ export interface PendingTask {
 	assigner?: string;
 	assignerGeneration?: number;
 	assignerDepartment?: string;
+	isolate?: boolean;
+	files?: string[];
 }
 
 export interface TaskStart {

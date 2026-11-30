@@ -10,6 +10,7 @@ const parameters = Type.Object({
 	context: Type.Optional(Type.String({ description: "已核实的调研结论、接口约定或踩坑背景，避免成员重复查" })),
 	boundaries: Type.Optional(Type.String({ description: "操作边界与禁区（允许改哪里、不准碰什么）" })),
 	verify: Type.Optional(Type.String({ description: "验收标准与验证命令" })),
+	isolate: Type.Optional(Type.Boolean({ description: "设为 true 时显式强制分配独立 git worktree（适用于跨轮/跨部门交错派活，不必等主目录写者收工）" })),
 });
 
 type TalkDetails = ({ status: "accepted"; codename: string } & TalkResult) | { status: "blocked" | "error"; ok: false };
@@ -38,13 +39,17 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					context: params.context,
 					boundaries: params.boundaries,
 					verify: params.verify,
+					isolate: params.isolate,
 				});
 				const codename = runtime.codenameOf(result.target);
+				const warnBlock = result.warnings?.length
+					? `\n[注意 · 文件边界重叠]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+					: "";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `已派给 ${codename}，taskId=${result.taskId}。完工后报告写到 ${result.reportPath}，结果会以 [reply from ${codename}] 回来。`,
+							text: `已派给 ${codename}，taskId=${result.taskId}。完工后报告写到 ${result.reportPath}，结果会以 [reply from ${codename}] 回来。${warnBlock}`,
 						},
 					],
 					details: { ...result, status: "accepted", codename },
