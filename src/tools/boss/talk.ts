@@ -5,7 +5,11 @@ import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	target: Type.String({ description: "成员名" }),
-	text: Type.String({ description: "要对方做的事" }),
+	text: Type.String({ description: "要对方做的事（目标与交付物）" }),
+	files: Type.Optional(Type.Array(Type.String(), { description: "相关入口文件或目录；系统会自动附带局部符号轮廓与行号" })),
+	context: Type.Optional(Type.String({ description: "已核实的调研结论、接口约定或踩坑背景，避免成员重复查" })),
+	boundaries: Type.Optional(Type.String({ description: "操作边界与禁区（允许改哪里、不准碰什么）" })),
+	verify: Type.Optional(Type.String({ description: "验收标准与验证命令" })),
 });
 
 type TalkDetails = ({ status: "accepted"; codename: string } & TalkResult) | { status: "blocked" | "error"; ok: false };
@@ -15,9 +19,12 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		name: "talk",
 		label: "Talk",
 		description:
-			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .pi/steward/reports/<taskId>.md 并以 [reply from <codename>] 回到对话里。",
-		promptSnippet: "向成员派活，异步接收结果。",
-		promptGuidelines: ["派活时写清目标、交付物和验收方式。拿到 taskId 后等实际回执再验收。"],
+			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .pi/steward/reports/<taskId>.md 并以 [reply from <codename>] 回到对话里。派活尽量带 files/context/boundaries/verify，避免成员重复读代码或中途反问。",
+		promptSnippet: "向成员派活，附带入口文件、已知结论、边界和验收，异步接收结果。",
+		promptGuidelines: [
+			"派活时优先填入 files（入口文件/目录）、context（你已查明的事实）、boundaries（禁止触碰范围）和 verify（验收命令），避免成员重复调研或频繁回问。",
+			"拿到 taskId 后等实际回执再验收。",
+		],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -26,7 +33,12 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				return { content: [{ type: "text", text: blocked }], details: { ok: false, status: "blocked" }, isError: true };
 			}
 			try {
-				const result = await runtime.talk(params.target, params.text);
+				const result = await runtime.talk(params.target, params.text, false, undefined, undefined, {
+					files: params.files,
+					context: params.context,
+					boundaries: params.boundaries,
+					verify: params.verify,
+				});
 				const codename = runtime.codenameOf(result.target);
 				return {
 					content: [

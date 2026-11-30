@@ -35,9 +35,11 @@ import {
 	vacancies,
 } from "../team/department.js";
 import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
+import { formatTaskBrief, type TaskBrief } from "./brief.js";
 import type { StewardState } from "./inject.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
+import { writeRepoSkeleton } from "./repo-map.js";
 import { makeTaskId, renderReport, withBoard, withNotes } from "./report.js";
 import { StatusTracker } from "./status.js";
 import { lockTaskSession, readTasks, updateTasks, type PendingTask, type StoredTask } from "./task-journal.js";
@@ -1087,10 +1089,18 @@ export class StewardRuntime {
 		this.options.deliverToBoss(text, this.config.bossDelivery);
 	}
 
-	/** 派活时记录实际说话人。回执仍按派活来源路由。 */
-	async talk(target: string, text: string, _needReply = false, assigner?: string, source?: "user"): Promise<TalkResult> {
+	/** 派活时记录实际说话人，并按需拼装结构化派活契约与目标符号轮廓。回执仍按派活来源路由。 */
+	async talk(
+		target: string,
+		text: string,
+		_needReply = false,
+		assigner?: string,
+		source?: "user",
+		brief?: TaskBrief,
+	): Promise<TalkResult> {
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
-		return this.insert(target, text, { assigner, sender });
+		const payload = formatTaskBrief(text, brief, this.cwd);
+		return this.insert(target, payload, { assigner, sender });
 	}
 
 	/**
@@ -1449,16 +1459,11 @@ export class StewardRuntime {
 		});
 	}
 
-	/**
-	 * 回执和任务告警的逐级投递。
-	 *
-	 * - `boss`：走 `deliverToBoss`，照旧变成 boss 对话里的一条 `[reply from X]`；
-	 * - 成员（派活的主管）：以 `pool.insert` 推进它的会话（followUp），空闲时会**立刻醒来**
-	 *   把回执读进去、汇总后再 report 上来 —— 这就是「谁派的活回执先回给谁」。
-	 *   用 `say` 只写不醒，空闲主管会一直不汇总，回执就掉在半路（审计指出）。
-	 * - 收件人中途被开除：退回 boss，别让回执掉进空洞。
-	 */
-	deliverReceipt(route: string, text: string, meta: { from?: string; taskId?: string; department?: string; generation?: number } = {}): void {
+	deliverReceipt(
+		route: string,
+		text: string,
+		meta: { from?: string; taskId?: string; department?: string; generation?: number } = {},
+	): void {
 		if (route === "boss") {
 			this.announceToBoss(text);
 			return;
@@ -1592,7 +1597,10 @@ export class StewardRuntime {
 			await this.replyToManager(actor, verdict.reason ?? "talk refused");
 			return;
 		}
-		const result = await this.talk(target.name, event.task, false, manager.name);
+		const brief = event.files || event.context || event.boundaries || event.verify
+			? { files: event.files, context: event.context, boundaries: event.boundaries, verify: event.verify }
+			: undefined;
+		const result = await this.talk(target.name, event.task, false, manager.name, undefined, brief);
 		await this.replyToManager(actor, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。`);
 	}
 
@@ -1715,8 +1723,9 @@ export class StewardRuntime {
 		return this.planState.selfEditCount;
 	}
 
-	/** 当前任务（`/steward <任务>` 的那句话）。 */
+	/** 当前任务（`/steward <任务>` 的那句话）。接新任务时刷新本地仓库骨架供 boss/planner 查阅。 */
 	setTask(task: string | undefined): void {
+		if (task?.trim()) writeRepoSkeleton(this.paths);
 		this.restoreDraft(undefined, task ? "drafting" : "idle", task);
 	}
 

@@ -64,6 +64,10 @@ export type RackEvent =
 			generation: number;
 			target: string;
 			task: string;
+			files?: string[];
+			context?: string;
+			boundaries?: string;
+			verify?: string;
 			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string }>;
 			fire?: string[];
 	  }

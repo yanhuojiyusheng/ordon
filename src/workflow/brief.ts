@@ -1,0 +1,39 @@
+import { extractFileOutlines } from "./repo-map.js";
+
+/** 派活时的结构化契约：减少成员重复扫仓与中途反问。 */
+export interface TaskBrief {
+	/** 相关入口文件或目录，系统会自动附带局部符号轮廓与行号。 */
+	files?: string[];
+	/** 上级已核实的背景、结论或接口约定。 */
+	context?: string;
+	/** 允许修改或禁止触碰的边界。 */
+	boundaries?: string;
+	/** 验收标准与验证命令。 */
+	verify?: string;
+}
+
+/**
+ * 将任务正文、结构化派活契约与目标文件符号轮廓拼装成给成员的任务文本。
+ * 无任何契约字段时原样返回 `text`，保持简洁与既有格式兼容。
+ */
+export function formatTaskBrief(text: string, brief: TaskBrief | undefined, root?: string): string {
+	if (!brief) return text;
+	const files = (brief.files ?? []).map((f) => f.trim()).filter(Boolean);
+	const context = brief.context?.trim();
+	const boundaries = brief.boundaries?.trim();
+	const verify = brief.verify?.trim();
+
+	const contract: string[] = [];
+	if (files.length > 0) contract.push(`- 入口路径：${files.join("、")}`);
+	if (context) contract.push(`- 已知结论：${context}`);
+	if (boundaries) contract.push(`- 操作边界：${boundaries}`);
+	if (verify) contract.push(`- 验收方式：${verify}`);
+
+	const outlines = root && files.length > 0 ? extractFileOutlines(root, files) : "";
+	if (contract.length === 0 && !outlines) return text;
+
+	const parts = [text.trimEnd()];
+	if (contract.length > 0) parts.push(`[派活契约]\n${contract.join("\n")}`);
+	if (outlines) parts.push(`<steward-map>\n${outlines}\n</steward-map>`);
+	return parts.join("\n\n");
+}
