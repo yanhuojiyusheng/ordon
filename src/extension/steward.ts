@@ -1,16 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { agentFile, stewardPaths, wipeStewardState, worktreeArtifacts } from "../project/paths.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
-import type { BossDelivery } from "../team/types.js";
-import { hireApprovalDialog, proposePlanDialog } from "../tui/dialog.js";
-import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../workflow/plan.js";
+import type { BossDelivery, Role } from "../team/types.js";
+import { hireApprovalDialog } from "../tui/dialog.js";
+import { renderPlanConfirmation } from "../workflow/plan.js";
 import { messageFrom, StewardRuntime, type ReloadTask } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
+import { registerBossTools } from "../tools/boss/index.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 
@@ -37,14 +37,6 @@ const SUBCOMMANDS = new Set([
 	"plan",
 	"worktree",
 ]);
-
-/** 角色字符串 → Role；认不出的当 worker（花名册是自由文本，不该因笔误拒绝开机）。 */
-function parseRole(value: string | undefined): "boss" | "manager" | "worker" | "reviewer" | "planner" {
-	if (value === "manager" || value === "reviewer" || value === "planner" || value === "worker" || value === "boss") {
-		return value;
-	}
-	return "worker";
-}
 
 /** `/steward hire w1:阿岩 w2:小满 --部门 docs` → 两个人。 */
 /**
@@ -192,7 +184,7 @@ export interface StewardCommandDeps {
 		draftPhase: string;
 		currentDraft: import("../workflow/plan.js").PlanDraft | undefined;
 		setTask(task: string | undefined): void;
-		hire(inputs: Array<{ name: string; codename?: string; role: ReturnType<typeof parseRole>; department?: string }>): Promise<{ ok: boolean; message: string }>;
+		hire(inputs: Array<{ name: string; codename?: string; role: Role; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
 		stopWork(target: string): Promise<{ ok: boolean; message: string }>;
 		pendingApproval(): HireRequest | undefined;
@@ -784,303 +776,18 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
-		name: "wait",
-		label: "Wait",
-		description: "单独调用。立即结束本轮，收到新消息或到达等待时限时继续。退出 Pi 会取消等待。",
-		parameters: Type.Object({ seconds: Type.Number({ exclusiveMinimum: 0, maximum: 2_147_483 }) }),
-		async execute(_id, { seconds }, signal) {
-			signal?.throwIfAborted();
+	registerBossTools(
+		pi,
+		(ctx) => {
+			lastCtx ??= ctx;
+			return ensureRuntime(ctx);
+		},
+		(entry) => writePlanEntry(pi, entry),
+		(seconds) => {
 			cancelBossWait();
 			bossWait = { deadline: performance.now() + seconds * 1000 };
-			return {
-				content: [{ type: "text", text: `等待消息，最久 ${seconds} 秒。` }],
-				details: {},
-				terminate: true,
-			};
 		},
-	});
-
-	pi.registerTool({
-		name: "hire",
-		label: "Hire",
-		description: "批量招募团队成员。首批必须审批，已有团队扩至少于 10 人时直接入册，达到 10 人后按阈值审批；超过硬上限会被拒绝。",
-		parameters: Type.Object({
-			members: Type.Array(
-				Type.Object({
-					name: Type.String({ description: "稳定 id（字母数字与 ._-），用作目录与会话文件名" }),
-					codename: Type.Optional(Type.String({ description: "叫得出口的人名，如 阿岩/小满/老陈；不能是岗位名" })),
-					role: Type.Optional(Type.String({ description: "manager / worker / reviewer / planner，默认 worker" })),
-					department: Type.Optional(
-						Type.String({
-							description:
-								"常驻部门名（跨任务保留，如 docs / core）。部门成员由部长管理，部长只能派活给本部门；留空 = 直属 boss。进一个新部门时这一批里必须带 role: \"manager\" 的部长，否则整批被拒",
-						}),
-					),
-					persona: Type.Optional(
-						Type.String({
-							description: "可选：成员专属的简短性格、风格或专长描述，写入 .pi/steward/agents/<name>.md",
-						}),
-					),
-				}),
-				{ description: "本批要招的人；整批只弹一次审批" },
-			),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			lastCtx ??= ctx;
-			const runtime = ensureRuntime(ctx);
-			// 草案期硬拦：先交编制计划、拿到用户确认，才能招人（仿 /goal 拦 create_goal）。
-			// 首批未入册时 hire 必须放行 —— 它正是「去申请组队」的那个动作。
-			const blocked = runtime.hireBlock();
-			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
-			const result = await runtime.hire(
-				params.members.map((m) => ({
-					name: m.name,
-					codename: m.codename,
-					role: parseRole(m.role),
-					department: m.department,
-					persona: m.persona,
-				})),
-			);
-			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
-		},
-	});
-
-	pi.registerTool({
-		name: "fire",
-		label: "Fire",
-		description: "开除一名或多名成员（一次传给 names）。会话文件保留，同名再招可以续上。",
-		parameters: Type.Object({
-			names: Type.Array(Type.String(), { description: "要开除的成员名；整批一次生效" }),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			lastCtx ??= ctx;
-			const runtime = ensureRuntime(ctx);
-			const result = await runtime.fire(params.names);
-			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
-		},
-	});
-
-	pi.registerTool({
-		name: "note",
-		label: "Note",
-		description: "写成员的交接笔记到 .pi/steward/notes/<name>.md。建议格式：干了什么 / 当前状态 / 下一步 / 坑。",
-		parameters: Type.Object({
-			name: Type.String({ description: "成员名" }),
-			content: Type.String({ description: "笔记正文（markdown）" }),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			lastCtx ??= ctx;
-			const runtime = ensureRuntime(ctx);
-			const blocked = runtime.blockedFromEditing();
-			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
-			try {
-				const path = runtime.writeNotes(params.name, params.content);
-				return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
-			} catch (error) {
-				return {
-					content: [{ type: "text", text: `note 失败：${(error as Error).message}` }],
-					details: { ok: false },
-					isError: true,
-				};
-			}
-		},
-	});
-
-	pi.registerTool({
-		name: "board",
-		label: "Board",
-		description:
-			"共享黑板 .pi/steward/board.md：写目标、约束、当前进度。成员在每次派活时会看到它（只读）。传 content 就写，不传就读。",
-		parameters: Type.Object({
-			content: Type.Optional(Type.String({ description: "要写入的 markdown；不传则返回当前黑板" })),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			lastCtx ??= ctx;
-			const runtime = ensureRuntime(ctx);
-			if (params.content === undefined) {
-				const text = runtime.readBoard();
-				return {
-					content: [{ type: "text", text: text.trim() ? text : "(黑板是空的)" }],
-					details: { length: text.length },
-				};
-			}
-			const blocked = runtime.blockedFromEditing();
-			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
-			const path = runtime.writeBoard(params.content);
-			return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
-		},
-	});
-
-	/**
-	 * 交编制计划：草案期里唯一能「往前推」的动作。
-	 *
-	 * 仿 pi-goal-x 的 propose_goal_draft：工具一被调用就弹确认框，
-	 * confirm 才落盘 plan.md 并解锁改文件 / hire / talk；refine/cancel 都停在草案期。
-	 */
-	pi.registerTool({
-		name: "propose_plan",
-		label: "Propose Plan",
-		description:
-			"交编制计划（成员、分步计划和验收）供用户确认。确认后才可改文件、hire 或 talk。花名册为空时，列出首批拟聘成员，确认后先走 hire 审批组队。已有团队可以复用，步骤可由 boss 亲自执行。",
-		parameters: Type.Object({
-			task: Type.Optional(Type.String({ description: "用户原话；不传则用 /steward 时的任务" })),
-			approach: Type.Optional(Type.String({ description: "一段话说明怎么拆这个任务" })),
-			// 参与本次任务的现有成员和拟聘成员。
-			members: Type.Optional(
-				Type.Array(
-					Type.Object({
-						name: Type.String({ description: "稳定 id（字母数字 . _ -）" }),
-						codename: Type.String({ description: "叫出口的人名，别用岗位名" }),
-						role: Type.Optional(Type.String({ description: "worker / reviewer / planner / manager，默认 worker" })),
-						department: Type.Optional(Type.String({ description: "常驻部门名（跨任务保留，部长管理本部门）；留空 = 直属 boss" })),
-						responsibility: Type.String({ description: "这个人负责什么（写边界，别写「协助」）" }),
-					}),
-				),
-			),
-			// 分步计划；只有 boss 自己看，成员不会收到。
-			steps: Type.Optional(
-				Type.Array(
-					Type.Object({
-						title: Type.String({ description: "这一步做什么" }),
-						owner: Type.Optional(Type.String({ description: "负责人为计划中的成员 name 或亲自执行该步骤的 boss" })),
-						done: Type.Optional(Type.String({ description: "怎么算这步做完了" })),
-					}),
-				),
-			),
-			acceptance: Type.Optional(Type.String({ description: "整体验收标准" })),
-			boundaries: Type.Optional(Type.String({ description: "边界：不准碰什么" })),
-			blocked: Type.Optional(Type.String({ description: "卡住怎么办，默认停下问用户" })),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			lastCtx ??= ctx;
-			const runtime = ensureRuntime(ctx);
-			// 先校验再暂存（报告 M4）：一份坏草案不该把 phase 卡在 drafting。
-			const staged = runtime.stageDraft(params);
-			if (!staged.ok) {
-				return {
-					content: [{ type: "text", text: `草案还没成型：${staged.message}（这份没有暂存，改完再调一次）` }],
-					details: { ok: false },
-				};
-			}
-			const draft = staged.draft;
-			writePlanEntry(pi, { draft, phase: "drafting" });
-			// 报告 M10：计划长到审批框装不下时，框里多一行告诉用户去哪看全文。
-			const body = renderPlanConfirmation(draft);
-			const tooLong = planRowCount(body) > PLAN_OVERFLOW_ROWS;
-			if (tooLong) body.push("", LONG_PLAN_HINT);
-			const decision = await proposePlanDialog(ctx, "编制计划 · 待确认", body);
-			if (decision === "confirm") {
-				const applied = runtime.confirmDraft();
-				if (!applied.ok) {
-					return { content: [{ type: "text", text: `确认失败：${applied.message}` }], details: { ok: false }, isError: true };
-				}
-				writePlanEntry(pi, { draft, phase: "confirmed" });
-				return {
-					content: [
-						{
-							type: "text",
-							text: `计划已确认并写入 ${applied.path}。按计划推进，花名册为空时先调用 hire 组队。\n\n${renderPlanConfirmation(draft).join("\n")}`,
-						},
-					],
-					details: { ok: true, decision, path: applied.path, draft },
-				};
-			}
-			if (decision === "cancel") {
-				// 报告 M4：取消是终态（cancelled），不是「回到 idle 解禁」。
-				runtime.cancelDraft();
-				writePlanEntry(pi, { draft, phase: "cancelled" });
-				return {
-					content: [
-						{
-							type: "text",
-							text: "用户取消了这次任务，草案留在 .pi/steward/plan.draft.md。hire / talk 现在仍然不可用：要重新开工得先交一份新草案（propose_plan）。",
-						},
-					],
-					details: { ok: false, decision },
-				};
-			}
-			return {
-				content: [
-					{
-						type: "text",
-						text: "用户选择「继续聊」：草案已暂存但没有落地，hire / talk 仍然不可用。问清他想改哪里，改完再调 propose_plan。",
-					},
-				],
-				details: { ok: false, decision, draft },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "talk",
-		label: "Talk",
-		description:
-			"给成员派活或传话。立刻返回 taskId，不阻塞；完工后会写 .pi/steward/reports/<taskId>.md 并以 [reply from <codename>] 回到对话里。",
-		parameters: Type.Object({
-			target: Type.String({ description: "成员名" }),
-			text: Type.String({ description: "要对方做的事" }),
-			needReply: Type.Optional(Type.Boolean({ description: "是否需要对方回话（v0.2 一律异步回复）" })),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			lastCtx ??= ctx;
-			const runtime = ensureRuntime(ctx);
-			const blocked = runtime.blockedByDraft();
-			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
-			try {
-				const result = await runtime.talk(params.target, params.text, params.needReply ?? false);
-				return {
-					content: [
-						{
-							type: "text",
-							text: `已派给 ${runtime.codenameOf(result.target)}，taskId=${result.taskId}。完工后报告写到 ${result.reportPath}，结果会以 [reply from ${runtime.codenameOf(result.target)}] 回来。`,
-						},
-					],
-					details: result,
-				};
-			} catch (error) {
-				return {
-					content: [{ type: "text", text: `talk 失败：${(error as Error).message}` }],
-					details: { ok: false },
-					isError: true,
-				};
-			}
-		},
-	});
-
-	/**
-	 * 宣告收尾：之后注入块只留「已收尾」一句，不再催派活。
-	 *
-	 * 为什么要这个工具：注入块是「停下来才更新」的，模型如果没法明确说「这件事完了」，
-	 * 提示只能一直催它派活 —— 它会去干没必要的活。
-	 */
-	pi.registerTool({
-		name: "finish",
-		label: "Finish",
-		description: "收尾：这件事做完了就调它。之后不再催你派活，也不再往上下文里注入团队状态（只留一句「已收尾」）。",
-		parameters: Type.Object({
-			summary: Type.Optional(Type.String({ description: "一句话说明最终结果（可选，会显示给你看）" })),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			lastCtx ??= ctx;
-			const runtime = ensureRuntime(ctx);
-			// 首批没入册（或连计划都还没交）时不许收尾：审批还在等用户，
-			// 这时「收尾」等于把申请留在磁盘上没人管、或把没做过的活记成完成。
-			const blocked = runtime.finishBlock();
-			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false, blocked: true } };
-			runtime.finish();
-			const summary = params.summary?.trim();
-			return {
-				content: [
-					{
-						type: "text",
-						text: summary ? `已收尾：${summary}` : "已收尾。",
-					},
-				],
-				details: { ok: true, summary },
-			};
-		},
-	});
+	);
 
 	// 进入 steward 模式后，把 boss 硬规则与人设追加到系统提示里；退出即消失（每次 run 重新拼）。
 	pi.on("before_agent_start", async (event, ctx) => {

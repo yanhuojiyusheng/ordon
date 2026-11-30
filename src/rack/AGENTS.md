@@ -7,6 +7,6 @@
 - [host.ts](host.ts) 的 `RackPool` 管理子进程、请求和成员会话归属。[rack.ts](rack.ts) 在子进程中运行成员 `AgentSession`，回传事件。
 - 会话重绑等成员空闲后复用原会话。交接带持久化消息 ID，rack 确认写入并对重试去重。停活撤销在跑、排队和正在准备的输入，保留成员会话。
 - `wait` 结束模型轮，保留待回执的派活。回执、交接及用户追问送入原任务会话，到期只唤醒一次。等待期间暂停派活的执行超时计时，rack 退出时取消等待。
-- [rack-protocol.ts](rack-protocol.ts) 定义 JSONL 协议。调整消息或角色工具集时，同步核对 `rack.ts` 的实现及两处 `ROLE_TOOLS`。
+- [rack-protocol.ts](rack-protocol.ts) 定义前台与 rack 共用的 JSONL 协议和 `ROLE_TOOLS`。员工工具由 [tools/member/](../tools/member/AGENTS.md) 提供。
 - 成员在隔离 checkout 里工作时，rack 持该目录的共享锁直到换出或退出，前台退出也不释放。
-- `host.ts` 按同目录查找 `rack.ts` 或 `rack.js`。源码可由 Node 直接执行，`rack.ts` 不引入仓库内模块。
+- `host.ts` 按同目录查找 `rack.ts` 或 `rack.js`。Node 直接执行源码时使用 `.ts` 相对导入，`tsc` 编译时将它们改写为 `.js`。

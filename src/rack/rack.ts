@@ -20,25 +20,12 @@
  */
 
 import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-/**
- * 角色 → 工具集。
- *
- * 与 `src/rack/rack-protocol.ts` 里的 ROLE_TOOLS 是同一张表，故意抄两份：这个文件
- * 会被 node 直接执行，不能 import 本地模块（见文件头注释）。改的时候两边一起改。
- */
-const ROLE_TOOLS = {
-	manager: ["read", "grep", "find", "ls", "bash", "hire", "fire", "talk", "note", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "report", "wait"],
-	planner: ["read", "grep", "find", "ls", "report", "wait"],
-};
+import { createMemberTools } from "../tools/member/index.ts";
+import { toolsForRole as defaultToolsForRole } from "./rack-protocol.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -47,171 +34,11 @@ const BILI_TOOLS = [
 /** 显式工具集优先；其余会话在加载 Bili 后才开放压缩工具。 */
 function toolsForRole(role: string | undefined, explicit: unknown, loader: DefaultResourceLoader): string[] {
 	if (Array.isArray(explicit)) return explicit.map(String);
-	const tools = role && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, role)
-		? ROLE_TOOLS[role as keyof typeof ROLE_TOOLS]
-		: ROLE_TOOLS.worker;
+	const tools = defaultToolsForRole(role);
 	const hasBili = loader.getExtensions().extensions.some(({ resolvedPath }) =>
 		/(?:^|[\\/])billion-context(?:[\\/]|\.[cm]?[jt]s$|$)/i.test(resolvedPath),
 	);
-	return hasBili ? [...tools, ...BILI_TOOLS] : [...tools];
-}
-
-/**
- * 员工侧的 report 工具。
- *
- * rack 只标记发件人和越级意图，驻前台的花名册决定实际收件人。
- */
-interface ReportTargets {
-	self: string;
-	generation: number;
-	canEscalate: boolean;
-}
-
-/**
- * manager 的派活工具。
- *
- * 只做「把活转给前台」：真正的派发、串行队列、报告落盘都在前台（src/workflow/runtime.ts）。
- * rack 侧不碰花名册文件，避免两个进程同时写 `.pi/steward/team.json`。
- */
-function createManagerTools(targets: ReportTargets): ToolDefinition<any>[] {
-	const talk = {
-		name: "talk",
-		label: "Talk",
-		description: "把一条任务派给本部门的某个成员（用成员的名字，不是代号）。",
-		parameters: Type.Object({
-			target: Type.String({ description: "成员名（name）" }),
-			task: Type.String({ description: "要它做什么，写清楚交付物与验收方式" }),
-		}),
-		async execute(_id: string, params: { target: string; task: string }) {
-			const requestId = nextRequestId("talk");
-			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, generation: targets.generation, target: params.target, task: params.task } })) {
-				return { ...refused("前台没接住这条派活（连接已断），等它回来再试。"), details: { ok: false } };
-			}
-			return {
-				// 前台还要查授权、查目标和排队，处理后会把结论发回部长会话。
-				content: [{ type: "text" as const, text: `已提交给前台（请求 ${requestId}）：派给 ${params.target}。处理结果会发回你的会话。` }],
-				details: { requestId, target: params.target },
-			};
-		},
-	};
-
-	const hire = {
-		name: "hire",
-		label: "Hire",
-		description: "给本部门招人（只能招进自己的部门）。批量：一次传 members。",
-		parameters: Type.Object({
-			members: Type.Array(
-				Type.Object({
-					name: Type.String({ description: "稳定 id" }),
-					codename: Type.Optional(Type.String({ description: "人名，不能是岗位名" })),
-					role: Type.Optional(Type.String({ description: "worker / reviewer / planner" })),
-					persona: Type.Optional(Type.String({ description: "可选：成员专属性格、风格或专长描述" })),
-				}),
-			),
-		}),
-		async execute(_id: string, params: { members: Array<{ name: string; codename?: string; role?: string; persona?: string }> }) {
-			const requestId = nextRequestId("hire");
-			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, generation: targets.generation, target: "", task: "", hire: params.members } })) {
-				return { ...refused("前台没接住这条招聘请求（连接已断），等它回来再试。"), details: { ok: false } };
-			}
-			return {
-				content: [
-					{ type: "text" as const, text: `招聘请求已上交给前台（${params.members.length} 人，请求 ${requestId}）；审批与落盘由前台完成，处理结果会发回你的会话。` },
-				],
-				details: { requestId, count: params.members.length },
-			};
-		},
-	};
-
-	const fire = {
-		name: "fire",
-		label: "Fire",
-		description: "开除本部门的成员（用成员名，可一次多个）。",
-		parameters: Type.Object({
-			names: Type.Array(Type.String(), { description: "要开除的成员名" }),
-		}),
-		async execute(_id: string, params: { names: string[] }) {
-			const requestId = nextRequestId("fire");
-			if (!send({ type: "event", name: targets.self, event: { kind: "delegate", requestId, generation: targets.generation, target: "", task: "", fire: params.names } })) {
-				return { ...refused("前台没接住这条开除请求（连接已断），等它回来再试。"), details: { ok: false } };
-			}
-			return {
-				content: [{ type: "text" as const, text: `开除请求已上交给前台：${params.names.join("、")}（请求 ${requestId}）。处理结果会发回你的会话。` }],
-				details: { requestId, names: params.names },
-			};
-		},
-	};
-
-	const note = {
-		name: "note",
-		label: "Note",
-		description: "写一条交接笔记给某个成员（下次派活前它会看到）。",
-		parameters: Type.Object({
-			target: Type.String({ description: "成员名" }),
-			text: Type.String({ description: "笔记内容" }),
-		}),
-		async execute(_id: string, params: { target: string; text: string }) {
-			const requestId = nextRequestId("note");
-			if (!send({ type: "event", name: targets.self, event: { kind: "note", requestId, generation: targets.generation, target: params.target, text: params.text } })) {
-				return { ...refused("前台没接住这条笔记（连接已断），等它回来再试。"), details: { ok: false } };
-			}
-			return {
-				content: [{ type: "text" as const, text: `笔记请求已提交（请求 ${requestId}）。前台会把处理结果发回你的会话。` }],
-				details: { requestId, target: params.target },
-			};
-		},
-	};
-
-	return [talk, hire, fire, note];
-}
-
-/** 每次管理请求的编号。 */
-function nextRequestId(kind: string): string {
-	return `${kind}-${randomUUID()}`;
-}
-
-/** 统一形状：被拒时的工具返回值。 */
-function refused(message: string) {
-	return {
-		content: [{ type: "text" as const, text: message }],
-		isError: true,
-	};
-}
-
-const reportParams = () =>
-	Type.Object({
-		text: Type.String({ description: "要汇报的内容（markdown）" }),
-		to: Type.Optional(Type.String({ description: "收件人：'up'（默认，直属上级）或 'boss'（越级）" })),
-	});
-
-function createReportTool(targets: ReportTargets): ToolDefinition<ReturnType<typeof reportParams>> {
-	return {
-		name: "report",
-		label: "Report",
-		description:
-			"向上级汇报：结论、发现、风险、建议都走这里。to 默认是直属上级；reviewer/planner 可以直接 to=\"boss\" 越级上报。",
-		parameters: reportParams(),
-		async execute(_id, params) {
-			const text = String(params.text ?? "").trim();
-			if (!text) {
-				return { content: [{ type: "text", text: "report 的 text 不能为空" }], details: { ok: false }, isError: true };
-			}
-			// 越级通道只给审查/规划角色：他们的活本来就是挑毛病与给方案，
-			// 被中间层截断等于白审。其他人（worker / manager）即使填 to:"boss"
-			// 也按逐级走——谁派的活回执先回给谁，不许越过主管直报。
-			const wantsBoss = params.to === "boss";
-			const escalate = wantsBoss && targets.canEscalate;
-			send({
-				type: "event",
-				name: targets.self,
-				event: { kind: "report", generation: targets.generation, text, escalate },
-			});
-			return {
-				content: [{ type: "text", text: escalate ? "已提交越级上报。" : "已提交给直属上级。" }],
-				details: { escalate },
-			};
-		},
-	};
+	return hasBili ? [...tools, ...BILI_TOOLS] : tools;
 }
 
 interface SessionEntry {
@@ -507,34 +334,18 @@ async function openMemberSession(
 	await loader.reload();
 	const tools = toolsForRole(role, cmd.tools, loader);
 
-	const managerTools = tools.includes("talk")
-		? createManagerTools({ self: name, generation, canEscalate: false })
-		: [];
-	const customTools = [...managerTools];
-	if (tools.includes("wait")) {
-		customTools.push({
-			name: "wait",
-			label: "Wait",
-			description: "单独调用。结束本轮并保留当前任务，收到新消息或到期时继续。退出 Pi 会取消等待。",
-			parameters: Type.Object({ seconds: Type.Number({ exclusiveMinimum: 0, maximum: 2_147_483 }) }),
-			async execute(_id, { seconds }, signal) {
-				signal?.throwIfAborted();
-				const entry = requireSession(name);
-				if (entry.stopping) throw new Error(`${name} 正在停活`);
-				cancelWait(entry);
-				entry.wait = { deadline: performance.now() + seconds * 1000 };
-				return {
-					content: [{ type: "text", text: `等待消息，最久 ${seconds} 秒。` }],
-					details: {},
-					terminate: true,
-				};
-			},
-		});
-	}
-	// 越级上报的通道只开给审查/规划角色（逐级权责的例外）。
-	if (tools.includes("report")) {
-		customTools.push(createReportTool({ self: name, generation, canEscalate: role === "reviewer" || role === "planner" }));
-	}
+	const customTools = createMemberTools(
+		tools,
+		generation,
+		role,
+		(event) => send({ type: "event", name, event }),
+		(seconds) => {
+			const entry = requireSession(name);
+			if (entry.stopping) throw new Error(`${name} 正在停活`);
+			cancelWait(entry);
+			entry.wait = { deadline: performance.now() + seconds * 1000 };
+		},
+	);
 
 	const { session } = await createAgentSession({
 		cwd,

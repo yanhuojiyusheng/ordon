@@ -404,9 +404,9 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const bossRules = read("src/prompts/rules/boss.md");
 	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(bossRules.includes("常驻部门"), "boss 提示词要写部门是常驻部门");
-	const steward = read("src/extension/steward.ts");
-	assert(!/分组名，按任务内容起/.test(steward), "hire 工具描述不该再把部门说成分组名");
-	assert(/常驻部门名/.test(steward), "hire 的 department 描述要写常驻部门");
+	const hireTool = read("src/tools/boss/hire.ts");
+	assert(!/分组名，按任务内容起/.test(hireTool), "hire 工具描述不该再把部门说成分组名");
+	assert(/常驻部门名/.test(hireTool), "hire 的 department 描述要写常驻部门");
 });
 
 // 结案表要被 README 指到，否则没人知道它在。

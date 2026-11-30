@@ -5,6 +5,7 @@
 | 目录 | 职责 |
 | --- | --- |
 | [extension/](extension/AGENTS.md) | 接入 pi，注册 `/steward`、boss 工具和会话钩子。 |
+| [tools/](tools/AGENTS.md) | 定义 boss 和员工的工具参数、描述与执行逻辑。 |
 | [prompts/](prompts/AGENTS.md) | 存放 boss 与成员的规则和默认人设，拼装运行时提示词。 |
 | [workflow/](workflow/AGENTS.md) | 编排计划确认、雇佣、派活、回执、运行状态和任务 worktree。 |
 | [team/](team/AGENTS.md) | 管理成员名册、角色与部门数据、雇佣审批及操作权限。 |

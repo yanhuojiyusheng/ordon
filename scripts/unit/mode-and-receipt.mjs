@@ -13,6 +13,7 @@ import {
 	assert,
 	check,
 	hireMembers,
+	load,
 	loadTeam,
 	root,
 	runtimeModule,
@@ -43,15 +44,28 @@ await check("M5：回执走追加（不触发模型）；答复切片只认 user
 
 // ---------------------------------------------------------------- M11：结果自动回推 + 笔记随活
 await check("M11：被拒的派活只回「已提交」，管理请求有编号", async () => {
-	const rackSource = stripComments(readFileSync(join(root, "src/rack/rack.ts"), "utf8"));
-	// 初始回执只确认提交。
-	const talkBlock = rackSource.slice(rackSource.indexOf("const talk = {"), rackSource.indexOf("const hire = {"));
-	assert(talkBlock.includes("已提交给前台"), "talk 的初始回执要写「已提交」而不是「已派给」");
-	assert(!talkBlock.includes("已派给"), "talk 初始回执不能再说「已派给」（M11）");
-	// 每个管理工具都要带 requestId。
-	for (const name of ["talk", "hire", "fire", "note"]) {
-		const at = rackSource.indexOf(`requestId = nextRequestId("${name}")`);
-		assert(at > 0, `${name} 没有生成 requestId`);
+	const { createMemberTools } = await load("tools/member/index.js");
+	const requests = [];
+	const inputs = {
+		talk: { target: "w1", task: "改文档" },
+		hire: { members: [{ name: "w2" }] },
+		fire: { names: ["w1"] },
+		note: { target: "w1", text: "补上链接" },
+	};
+	const tools = createMemberTools(Object.keys(inputs), 3, "manager", (event) => {
+		requests.push(event);
+		return true;
+	}, () => {});
+	assert(tools.length === 4, "管理工具应注册四项");
+	for (const tool of tools) {
+		const result = await tool.execute("call", inputs[tool.name]);
+		const event = requests.at(-1);
+		assert(event?.generation === 3 && event.requestId?.startsWith(`${tool.name}-`), `${tool.name} 应提交请求编号和成员代次`);
+		assert(result.details.requestId === event.requestId, `${tool.name} 的提交回执应返回同一请求编号`);
+		if (tool.name === "talk") {
+			const { text } = result.content[0];
+			assert(text.includes("已提交给前台") && !text.includes("已派给"), "talk 只能确认请求已提交");
+		}
 	}
 });
 

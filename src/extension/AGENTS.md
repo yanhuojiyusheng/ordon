@@ -1,6 +1,6 @@
 # src/extension
 
-负责将 Steward 接入 Pi。这里放用户命令、boss 工具、Pi 会话钩子、计划确认门禁，以及向 boss 会话提供任务上下文的代码；boss 提示词与人设拼装由 `src/prompts/` 提供。
+负责将 Steward 接入 Pi。这里放用户命令、Pi 会话钩子、计划确认门禁，以及向 boss 会话提供任务上下文的代码。Boss 工具定义位于 [tools/boss/](../tools/boss/AGENTS.md)，提示词与人设由 `src/prompts/` 拼装。
 
 ## 文件与约定
 

@@ -1,10 +1,5 @@
 /**
- * rack 的线路协议（前台侧）。
- *
- * 与 `src/rack/rack.ts` 中的实现一一对应。rack.ts 被 node 直接执行（不经过 tsc，
- * 也不做 `.js` → `.ts` 重写），所以它刻意不 import 任何本地模块，这里就是那份
- * 协议的唯一可读文档。角色的工具集刻意在两边各写一份：rack 侧不需要 import，
- * 前台侧只能从这里读——改的时候两边一起改。
+ * 前台与 rack 共用的 JSONL 协议和角色工具列表。
  */
 
 import type { MemberCost, MemberUsage, Role } from "../team/types.js";

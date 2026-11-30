@@ -1,0 +1,31 @@
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { StewardRuntime } from "../../workflow/runtime.js";
+
+const parameters = Type.Object({
+	content: Type.Optional(Type.String({ description: "要写入的 markdown；不传则返回当前黑板" })),
+});
+
+export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
+	return {
+		name: "board",
+		label: "Board",
+		description:
+			"共享黑板 .pi/steward/board.md：写目标、约束、当前进度。成员在每次派活时会看到它（只读）。传 content 就写，不传就读。",
+		parameters,
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const runtime = getRuntime(ctx);
+			if (params.content === undefined) {
+				const text = runtime.readBoard();
+				return {
+					content: [{ type: "text", text: text.trim() ? text : "(黑板是空的)" }],
+					details: { length: text.length },
+				};
+			}
+			const blocked = runtime.blockedFromEditing();
+			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
+			const path = runtime.writeBoard(params.content);
+			return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
+		},
+	};
+}

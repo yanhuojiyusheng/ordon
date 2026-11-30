@@ -1,6 +1,5 @@
 import {
 	mkdtempSync,
-	readFileSync,
 	rmSync,
 } from "node:fs";
 import {
@@ -19,11 +18,9 @@ import {
 	hireMembers,
 	load,
 	loadTeam,
-	root,
 	runtimeModule,
 	saveTeam,
 	stewardPaths,
-	stripComments,
 } from "./lib/context.mjs";
 
 // ---------------------------------------------------------------- 逐级回执：谁派的活先回给谁
@@ -144,10 +141,19 @@ await check("回执路由：boss 派的活走 boss 对话；收件人没了退�
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"boss\" 也照逐级走", () => {
-	const rackSource = stripComments(readFileSync(join(root, "src/rack/rack.ts"), "utf8"));
-	assert(/canEscalate:\s*role === "reviewer" \|\| role === "planner"/.test(rackSource), "越级通道只给 reviewer / planner");
-	assert(/const escalate = wantsBoss && targets.canEscalate;/.test(rackSource), "escalate 必须同时看收件人与角色权限");
+await check("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"boss\" 也照逐级走", async () => {
+	const { createReportTool } = await load("tools/member/report.js");
+	for (const role of ["manager", "worker", "reviewer", "planner"]) {
+		const events = [];
+		const report = createReportTool(1, role, (event) => {
+			events.push(event);
+			return true;
+		});
+		await report.execute("call", { text: "结果", to: "boss" });
+		await report.execute("call", { text: "结果" });
+		assert(events[0]?.escalate === (role === "reviewer" || role === "planner"), `${role} 越级权限不符`);
+		assert(events[1]?.escalate === false, `${role} 默认应逐级上报`);
+	}
 });
 
 await check("交接：部长离任后，发给它部门的回执与汇报先落盘，不丢", async () => {
