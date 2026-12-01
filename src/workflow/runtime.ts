@@ -225,6 +225,7 @@ export class StewardRuntime {
 
 			reload: () => rt.reload(),
 			save: () => rt.save(),
+			markRosterSaved: () => rt.markRosterSaved(),
 			wire: (member) => rt.wire(member),
 			rebind: (name) => rt.rebind(name),
 			assertOpen: (target) => rt.assertOpen(target),
@@ -516,12 +517,32 @@ export class StewardRuntime {
 		return this.team;
 	}
 
+	/**
+	 * 落盘花名册。
+	 *
+	 * 这是**通用**落盘点（部门变更、雇佣、召回、逾期归档）：改动在 `this.team` 上已经做完了，
+	 * 交给 `saveTeam()` 走「已知身份磁盘胜 + 旧快照补新增成员」的合并。这里**不能**传
+	 * `{ requireCurrent: true }`：revision 对不上只会抛「花名册刚刚更新」把整次改动静默丢掉。
+	 *
+	 * 需要「本次删除只按最新花名册执行一次」的入口（fire / 部门整批暂离）不走这里，走
+	 * `RosterController.commitRosterChange()`：锁内重读最新花名册再执行本次变更，不靠时间戳推断。
+	 */
 	save(): void {
 		try {
 			saveTeam(this.paths, this.team);
 		} catch (error) {
 			throw new Error(`无法保存花名册：${(error as Error).message}`);
 		}
+		this.teamStatKey = fileStatKey(this.paths.team);
+	}
+
+	/**
+	 * 花名册刚由别处（`saveTeamNow`）写定：刷新 stat 缓存，下一次 `reload()` 不重复解析。
+	 *
+	 * 只改缓存：调用方负责把最新的那份 `Object.assign` 回 `this.team`，否则缓存会对齐到
+	 * 一个内存里没读过的版本。
+	 */
+	markRosterSaved(): void {
 		this.teamStatKey = fileStatKey(this.paths.team);
 	}
 

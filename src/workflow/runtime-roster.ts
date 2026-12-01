@@ -29,12 +29,14 @@ import {
 	hireMembers,
 	RECALL_WINDOW_MS,
 	recallsOf,
+	loadTeam,
 	restoreMember,
 	reviveDepartment,
 	saveTeam,
+	saveTeamNow,
 	validateHireMembers,
 } from "../team/team.js";
-import { isStaffRole, type Member } from "../team/types.js";
+import { isStaffRole, type Member, type Team } from "../team/types.js";
 import {
 	acknowledgeHandover,
 	backlog as handoverBacklog,
@@ -465,6 +467,30 @@ export class RosterController {
 		return { file, path: writeArchive(this.host.paths, file) };
 	}
 
+	/**
+	 * 「按最新花名册执行本次变更」的唯一提交原语（fire / 部门整批暂离用）。
+	 *
+	 * 只在这里套**一层** `withStateLock`：锁内重读磁盘上最新的花名册、校验代次、在最新态上执行
+	 * 本次变更、用 `saveTeamNow()` 直接写盘。锁内不靠时间戳推断「哪个删除是本次的」，所以并发
+	 * 期间别人做的召回/重招不会被误重放；代次对不上就整次抛错、一个字都不落盘。
+	 *
+	 * 不依赖 `withStateLock` 的可重入（换成进程外锁就会静默失效），锁外落到内存与 stat 缓存。
+	 * `apply` 抛出的错误原样向上抛（`stopMemberWork(...).catch` 会把 message 交给用户）。
+	 */
+	private commitRosterChange(apply: (disk: Team) => void): void {
+		const paths = this.host.paths;
+		const next = withStateLock(paths, () => {
+			// 锁内必读盘，不用 stat 缓存：外面那一刻的 this.host.team 可能已经是旧快照。
+			const disk = loadTeam(paths);
+			apply(disk);
+			saveTeamNow(paths, disk);
+			return disk;
+		});
+		// 保持内存里的同一引用：全仓读者（会话提示词、rack、UI）都直接拿 this.host.team。
+		Object.assign(this.host.team, next);
+		this.host.markRosterSaved();
+	}
+
 	private async stopMemberWork<T>(names: string[], finish: (cancelled: number) => T): Promise<T> {
 		const snapshots = names.map((name) => {
 			this.host.assertOpen(name);
@@ -575,18 +601,30 @@ export class RosterController {
 		}
 		const firedAt = Date.now();
 		const deadline = firedAt + RECALL_WINDOW_MS;
+		// 停活是异步的（abort / 收工可能很久），期间花名册可能被人改。先记下这一刻的代次，
+		// 落盘时在锁内从最新花名册复核：代次变了就整次失败，绝不按旧内存态去删人。
+		const generations = unique.map((name) => ({ name, generation: this.host.team.members[name]?.generation ?? 1 }));
 		const archives = unique.map((name) => {
 			const member = this.host.team.members[name];
 			if (!member) throw new Error(`unknown member: ${name}`);
 			return this.collectArchive(member, "fire", firedAt, deadline);
 		});
 		return this.stopMemberWork(unique, (cancelled) => {
-			const vacated = this.host.team.departments
-				.filter((dept) => unique.includes(dept.manager))
-				.map(({ name, manager }) => ({ name, manager }));
-			const fired = fireMembers(this.host.team, this.host.paths, unique);
-			for (const member of fired) addRecall(this.host.team, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
-			this.host.save();
+			let fired: Member[] = [];
+			let vacated: Array<{ name: string; manager: string }> = [];
+			this.commitRosterChange((disk) => {
+				for (const target of generations) {
+					const live = disk.members[target.name];
+					if (!live || (live.generation ?? 1) !== target.generation) {
+						throw new Error(`花名册已变化：${target.name} 已是别的代次，本次暂离未执行`);
+					}
+				}
+				vacated = disk.departments
+					.filter((dept) => unique.includes(dept.manager))
+					.map(({ name, manager }) => ({ name, manager }));
+				fired = fireMembers(disk, this.host.paths, unique);
+				for (const member of fired) addRecall(disk, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
+			});
 			for (const dept of vacated) vacateDepartment(this.host.paths, dept.name, dept.manager);
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);
@@ -642,22 +680,33 @@ export class RosterController {
 		}
 		const firedAt = Date.now();
 		const deadline = firedAt + RECALL_WINDOW_MS;
+		// 同 fire：停活期间的并发改动一律靠「锁内重读 + 代次复核」拦住。
+		const generations = names.map((name) => ({ name, generation: this.host.team.members[name]?.generation ?? 1 }));
 		const archives = names.map((name) => {
 			const member = this.host.team.members[name];
 			if (!member) throw new Error(`unknown member: ${name}`);
 			return this.collectArchive(member, "suspend", firedAt, deadline);
 		});
 		return this.stopMemberWork(names, (cancelled) => {
-			const current = membersOf(this.host.team, department);
-			if (current.length !== names.length || current.some((member) => !names.includes(member.name))) {
-				throw new Error(`「${department}」的花名册已变化，请重新确认解散名单`);
-			}
-			const manager = this.host.team.departments.find((entry) => entry.name === department)?.manager;
+			let fired: Member[] = [];
+			let manager: string | undefined;
+			this.commitRosterChange((disk) => {
+				const current = membersOf(disk, department);
+				if (current.length !== names.length || current.some((member) => !names.includes(member.name))) {
+					throw new Error(`「${department}」的花名册已变化，请重新确认解散名单`);
+				}
+				for (const target of generations) {
+					const live = disk.members[target.name];
+					if (!live || (live.generation ?? 1) !== target.generation) {
+						throw new Error(`花名册已变化：${target.name} 已是别的代次，本次解散未执行`);
+					}
+				}
+				manager = disk.departments.find((entry) => entry.name === department)?.manager;
+				fired = fireMembers(disk, this.host.paths, names);
+				for (const member of fired) addRecall(disk, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
+				dissolveDepartment(disk, department);
+			});
 			const archive = writeDepartmentArchive(this.host.paths, department, archives, note || "部门解散，成员整批暂离");
-			const fired = fireMembers(this.host.team, this.host.paths, names);
-			for (const member of fired) addRecall(this.host.team, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
-			dissolveDepartment(this.host.team, department);
-			this.host.save();
 			if (manager) vacateDepartment(this.host.paths, department, manager);
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);

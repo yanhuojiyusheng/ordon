@@ -334,6 +334,19 @@ export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurr
 	});
 }
 
+/**
+ * 在**已经持锁**的提交里落盘花名册：不加锁、不重读，把调用方整理好的整份直接写下去。
+ *
+ * 只给「`withStateLock` 内重读最新花名册 → 校验 → 在最新态上执行本次变更」这种外层用：
+ * 调用方必须在 `withStateLock(paths, ...)` 里调它。**不要依赖 `heldStateLocks` 的可重入**
+ * （换成进程外锁就会静默失效）。revision 在这里 +1，别的进程/读者才看得出文件变了。
+ */
+export function saveTeamNow(paths: StewardPaths, team: Team): void {
+	team.revision = Math.max(team.revision ?? 0, 0) + 1;
+	alignDepartments(team);
+	writeJsonAtomic(paths.team, team);
+}
+
 /** 已知身份的角色和在岗状态由最新版本决定，旧快照可以补充独立新增的成员。 */
 export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	const revision = Math.max(memory.revision ?? 0, disk?.revision ?? 0) + 1;

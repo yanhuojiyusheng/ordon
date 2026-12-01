@@ -172,6 +172,8 @@ export interface RuntimeHost {
 
 	reload(): Team;
 	save(): void;
+	/** 花名册刚由 `saveTeamNow()` 写定：只刷新 stat 缓存，下一次 reload 不重复解析。 */
+	markRosterSaved(): void;
 	wire(member: Member): void;
 	rebind(name: string): Promise<string>;
 	assertOpen(target: string): void;
