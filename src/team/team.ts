@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { stewardPaths, sessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
+import { stewardPaths, memberSessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { alignDepartments } from "./department.js";
 import { isStaffRole, isThinkingLevel, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
@@ -318,7 +318,21 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	// 规范化成项目根，但不因为它不对就拒绝加载。
 	team.root = paths.projectRoot;
 	alignDepartments(team);
+	normalizeSessionFiles(team, paths);
 	return team;
+}
+
+/**
+ * 把花名册里记下的 session 路径收拾干净（读盘后调一次，`loadTeam` 已经调）。
+ *
+ * 历史数据里可能已经存着一条归属不明确的旧扁平路径（`a` 的第 2 代与成员 `a.2` 都写成了
+ * `sessions/a.2.jsonl`，工单 t-20261201120839-7f3c8c297501）：读盘之后按现在的花名册重算，
+ * 能证明归属就留旧路径，证不了就让位到分目录布局。旧文件原处保留，不搬不改不删。
+ */
+export function normalizeSessionFiles(team: Team, paths: StewardPaths): void {
+	for (const member of Object.values(team.members)) {
+		member.sessionFile = memberSessionFile(paths, team, member.name, member.generation ?? 1, member.sessionFile || undefined);
+	}
 }
 
 /** 原子写入合并后的花名册。整批雇佣可以要求提交基于当前版本。 */
@@ -416,7 +430,9 @@ export function hireMember(
 		hiredAt: new Date().toISOString(),
 		// 代次：同一个名字第几次被用（报告 H3）。新人拿新代次 → 新 session 文件。
 		generation,
-		sessionFile: sessionFile(paths, name, generation),
+		// 路径必须唯一：`a` 的第 2 代与成员 `a.2` 的第 1 代在旧扁平布局下是同一个文件名，
+		// 归属不明确时让位到分目录布局（`sessions/<name>/<generation>.jsonl`）。
+		sessionFile: memberSessionFile(paths, team, name, generation),
 		...(model ? { model } : {}),
 		...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
 	};

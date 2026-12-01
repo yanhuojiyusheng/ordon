@@ -47,6 +47,11 @@ export interface HostOptions {
 	/** 每个 rack 进程托管多少个成员。 */
 	rackSize: number;
 	sessionsDir: string;
+	/**
+	 * `.pi/steward` 的真实路径。下发到成员侧用于直接定位任务账本；
+	 * 不传时成员侧只能从 sessionFile 反推，分目录布局会反推错一层。
+	 */
+	stewardRoot?: string;
 	/** 是否为成员会话注册并激活 codemode 工具（默认 true）。 */
 	codemode?: boolean;
 }
@@ -171,11 +176,14 @@ export class RackProcess {
 
 	private readonly cwd: string;
 	private readonly codemode: boolean;
+	/** `.pi/steward` 的真实路径（由池下发，成员侧 get_task 据此读账本）。 */
+	private readonly stewardRoot: string | undefined;
 
-	constructor(name: string, cwd: string, codemode = true) {
+	constructor(name: string, cwd: string, codemode = true, stewardRoot?: string) {
 		this.name = name;
 		this.cwd = cwd;
 		this.codemode = codemode;
+		this.stewardRoot = stewardRoot;
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -398,6 +406,7 @@ export class RackProcess {
 			department: this.departments.get(name) ?? "",
 			generation: this.generations.get(name) ?? 1,
 			codemode: this.codemode,
+			...(this.stewardRoot ? { stewardRoot: this.stewardRoot } : {}),
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(this.contexts.has(name) ? { initialContext: this.contexts.get(name) ?? null } : {}),
@@ -891,7 +900,7 @@ export class RackPool implements Host {
 			}
 		}
 		const name = `rack-${++this.seq}`;
-		const rack = new RackProcess(name, this.options.cwd, this.options.codemode ?? true);
+		const rack = new RackProcess(name, this.options.cwd, this.options.codemode ?? true, this.options.stewardRoot);
 		rack.onEvent((session, event) => {
 			if (event.kind === "settled") {
 				this.releasePrompt(event.id, event.text, event.error);

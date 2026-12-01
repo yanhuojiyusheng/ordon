@@ -2,7 +2,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
-import { sessionFile, type StewardPaths } from "../project/paths.js";
+import { memberSessionFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
@@ -205,7 +205,8 @@ function readFileTailUtf8(path: string, maxBytes: number): string {
 }
 
 /**
- * 从成员的 `.pi/steward/sessions/<name>.jsonl` 尾部恢复最近输出行与单行预览（仅留内存展示）。
+ * 从成员的 session 文件（`.pi/steward/sessions/<name>.jsonl`，名字与代次同形时是
+ * `sessions/<name>/<代次>.jsonl`）尾部恢复最近输出行与单行预览（仅留内存展示）。
  *
  * 严格遵守 M13：不修改磁盘上的 `status/<name>.json`，工具调用仅还原工具名（`▸ <tool>`），不还原历史参数。
  */
@@ -373,7 +374,10 @@ export class StatusTracker {
 				status = safe;
 			}
 			// 仅在内存态补回该成员上一轮输出与单行预览（不回写 status/<name>.json，守住 M13）。
-			const recovered = hydrateMemberOutputFromSession(member.sessionFile || sessionFile(this.paths, name, member.generation));
+			// 成员记下的路径可能已经过归属判定让位（分目录布局），这里再按花名册复核一次。
+			const recovered = hydrateMemberOutputFromSession(
+				memberSessionFile(this.paths, team, member.name, member.generation, member.sessionFile || undefined),
+			);
 			if (recovered.recent) status.recent = recovered.recent;
 			if (recovered.preview) status.preview = recovered.preview;
 			this.states.set(name, status);
@@ -384,7 +388,9 @@ export class StatusTracker {
 	hydrateMember(member: { name: string; sessionFile?: string; generation?: number }): void {
 		const status = this.states.get(member.name);
 		if (!status || status.recent?.length || status.preview) return;
-		const recovered = hydrateMemberOutputFromSession(member.sessionFile || sessionFile(this.paths, member.name, member.generation));
+		const recovered = hydrateMemberOutputFromSession(
+			memberSessionFile(this.paths, loadTeam(this.paths), member.name, member.generation, member.sessionFile),
+		);
 		if (recovered.recent) status.recent = recovered.recent;
 		if (recovered.preview) status.preview = recovered.preview;
 	}

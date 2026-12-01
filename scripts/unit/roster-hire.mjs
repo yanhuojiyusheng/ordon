@@ -8,6 +8,8 @@ import {
 	fireMembers,
 	freshProject,
 	hireMembers,
+	hostModule,
+	load,
 	loadTeam,
 	saveTeam,
 } from "./lib/context.mjs";
@@ -246,4 +248,161 @@ await check("配置合并：~/.pi/steward/config.json 与项目 config.json 按�
 	assert(keepRole.model === "openai/gpt-5.4" && keepRole.thinkingLevel === "low", `已配角色模型的成员不应被 boss 覆盖：${JSON.stringify(keepRole)}`);
 	const roleModelOnly = resolveMemberModelConfig({ role: "reviewer" }, merged, bossDefault);
 	assert(roleModelOnly.model === "anthropic/claude-opus-4-5" && roleModelOnly.thinkingLevel === undefined, `仅配角色模型时不强行套用 boss 思考强度：${JSON.stringify(roleModelOnly)}`);
+});
+
+// ---- 会话文件名唯一性（工单 t-20261201120839-7f3c8c297501） ----
+// 旧扁平布局 `<name>.<代次>.jsonl` 与成员名共用命名空间：`a` 的第 2 代和成员 `a.2` 的第 1 代
+// 是同一个字符串。归属可证明才读旧文件，证不了就让位到 `sessions/<name>/<代次>.jsonl`；
+// 旧文件一律原处保留（不迁移、不改名、不删除）。
+await check("会话文件：存在成员 `a.2` 时，`a` 的第 2 代不得读共用的旧文件", async () => {
+	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { paths, team } = freshProject("session-ns");
+	const legacy = join(paths.sessions, "a.2.jsonl");
+	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
+	fireMembers(team, paths, ["a"]);
+	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
+	assert(second.generation === 2, `重招代次应为 2，实际 ${second.generation}`);
+	assert(second.sessionFile === legacy, `只有 a 且盘上无旧文件时第 2 代沿用旧扁平路径，实际 ${second.sessionFile}`);
+	// `a` 的第 2 代跑过之后，这条旧文件就是它的会话（花名册里也登记着这路径）。
+	writeFileSync(legacy, '{"type":"session","note":"a-gen2"}\n');
+	// 再写一个合法成员 `a.2`：它的自然第 1 代路径正好也是这一条。
+	const dotted = hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }])[0];
+	assert(dotted.sessionFile !== legacy, `a.2 不能占用 a 旧代的文件，实际 ${dotted.sessionFile}`);
+	saveTeam(paths, team);
+	const disk = loadTeam(paths);
+	assert(disk.members["a.2"].sessionFile !== legacy, `落盘后 a.2 也不能占用旧文件，实际 ${disk.members["a.2"].sessionFile}`);
+	assert(disk.members.a.sessionFile !== legacy, `存在同名成员 a.2 后 a 必须让位，实际 ${disk.members.a.sessionFile}`);
+	assert(disk.members.a.sessionFile !== disk.members["a.2"].sessionFile, "两个成员不能共用一个 session 文件");
+	assert(disk.members.a.sessionFile.endsWith(join("a", "2.jsonl")), `a 的第 2 代应进分目录布局，实际 ${disk.members.a.sessionFile}`);
+	assert(disk.members["a.2"].sessionFile.endsWith(join("a.2", "1.jsonl")), `a.2 应进分目录布局，实际 ${disk.members["a.2"].sessionFile}`);
+	assert(existsSync(legacy) && readFileSync(legacy, "utf8").includes("a-gen2"), "旧文件必须原处保留，不迁移不删除");
+});
+
+await check("会话文件：先招 `a.2`，`a` 重招到第 2 代也不抢它的文件", async () => {
+	const { existsSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { paths, team } = freshProject("session-ns2");
+	const dottedHired = hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }])[0];
+	assert(dottedHired.sessionFile === join(paths.sessions, "a.2.jsonl"), `只有 a.2 时第 1 代沿用旧扁平路径，实际 ${dottedHired.sessionFile}`);
+	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
+	fireMembers(team, paths, ["a"]);
+	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
+	assert(second.generation === 2, `重招代次应为 2，实际 ${second.generation}`);
+	assert(second.sessionFile !== dottedHired.sessionFile, `a 的第 2 代不能占 a.2 的文件，实际 ${second.sessionFile}`);
+	assert(second.sessionFile !== team.members["a.2"].sessionFile, "两个成员不能共用一个 session 文件");
+	assert(second.sessionFile.endsWith(join("a", "2.jsonl")), `a 的第 2 代应进分目录布局，实际 ${second.sessionFile}`);
+	assert(!existsSync(second.sessionFile), "新路径不该被误当成已存在的文件");
+});
+
+await check("会话文件：孤立旧文件（花名册里没人登记它）一律不回读", async () => {
+	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { memberSessionFile } = await load("project/paths.js");
+	const { paths, team } = freshProject("session-ns4");
+	// 盘上躺着一个旧扁平文件，但花名册里没有任何成员记录过它（比如手工拷进来的残留）。
+	const legacy = join(paths.sessions, "a.2.jsonl");
+	const sentinel = '{"type":"session","note":"orphan-disk-file"}\n';
+	writeFileSync(legacy, sentinel);
+	hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const dotted = loadTeam(paths).members["a.2"];
+	assert(dotted.sessionFile === join(paths.sessions, "a.2", "1.jsonl"), `孤立旧文件存在时 a.2 应进分目录布局，实际 ${dotted.sessionFile}`);
+	const fresh = memberSessionFile(paths, loadTeam(paths), "a.2", 1);
+	assert(fresh === dotted.sessionFile, `重算应与落盘一致，实际 ${fresh}`);
+	assert(fresh !== legacy, `孤立旧文件绝不能被认领，实际 ${fresh}`);
+	assert(!existsSync(fresh), `新路径此时还不该存在，实际 ${fresh}`);
+	assert(readFileSync(legacy, "utf8") === sentinel, "孤立旧文件必须原处保留、内容不被改写");
+});
+
+await check("会话文件：花名册自己登记过旧路径时仍沿用并续读（既有团队不丢历史）", async () => {
+	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { memberSessionFile } = await load("project/paths.js");
+	const { paths, team } = freshProject("session-ns5");
+	const legacy = join(paths.sessions, "a.2.jsonl");
+	// 只有 `a`，且它是自己重招到第 2 代时登记的这条旧路径（retired.a = 1）。
+	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
+	fireMembers(team, paths, ["a"]);
+	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
+	assert(second.generation === 2 && team.retired?.a === 1, `代次与 retired 应为 2/1，实际 ${second.generation}/${team.retired?.a}`);
+	writeFileSync(legacy, '{"type":"session","note":"a-gen2"}\n');
+	saveTeam(paths, team);
+	const disk = loadTeam(paths);
+	assert(disk.members.a.sessionFile === legacy, `已登记过旧路径就该沿用，实际 ${disk.members.a.sessionFile}`);
+	const reread = memberSessionFile(paths, disk, "a", 2, disk.members.a.sessionFile);
+	assert(reread === legacy, `花名册登记过的旧路径必须继续读，实际 ${reread}`);
+	assert(existsSync(legacy) && readFileSync(legacy, "utf8").includes("a-gen2"), "旧会话文件必须仍可读到");
+	assert(!existsSync(join(paths.sessions, "a", "2.jsonl")), "已绑定的旧路径不该再另建分目录文件");
+});
+
+await check("会话文件：只有 a 时第 2 代继续读旧扁平文件（既有团队不丢历史）", async () => {
+	const { existsSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { paths, team } = freshProject("session-ns3");
+	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
+	fireMembers(team, paths, ["a"]);
+	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
+	saveTeam(paths, team);
+	const disk = loadTeam(paths);
+	assert(disk.members.a.sessionFile === second.sessionFile, "落盘再读回路径不应漂移");
+	assert(disk.members.a.sessionFile === join(paths.sessions, "a.2.jsonl"), `应沿用旧扁平路径，实际 ${disk.members.a.sessionFile}`);
+	assert(!existsSync(join(paths.sessions, "a", "2.jsonl")), "归属可证明时不该另建分目录文件");
+});
+
+// ---- 分目录布局下的账本定位（工单 t-20261201141501-1fd853a31322） ----
+// 成员侧 `get_task` 靠 spawn 帧里的 `stewardRoot` 读 `.pi/steward/assigned-tasks.json`。
+// 前台必须显式下发；万一没下发，回退只能按 sessionFile 的布局形状推导（不读文件内容、不猜层级）：
+// 扁平 `sessions/<name>.jsonl` / `sessions/<name>.<代次>.jsonl` 上两层就是 `.pi/steward`，
+// 分目录 `sessions/<name>/<代次>.jsonl` 必须上三层，否则会错读成 `.pi/steward/sessions`。
+await check("会话文件：分目录布局下成员仍能定位到真实账本（stewardRoot 下发 + 回退按布局推导）", async () => {
+	const { existsSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { resolveStewardRoot } = await load("rack/rack-protocol.js");
+	const { RackPool } = hostModule;
+	const { dir, paths, team } = freshProject("session-ns6");
+	// 构造分目录布局：先有成员 `a.2`，`a` 重招到第 2 代就只能让位到 sessions/a/2.jsonl。
+	hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }]);
+	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
+	fireMembers(team, paths, ["a"]);
+	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
+	saveTeam(paths, team);
+	const memberFile = loadTeam(paths).members.a.sessionFile;
+	assert(second.generation === 2, `重招代次应为 2，实际 ${second.generation}`);
+	assert(memberFile.endsWith(join("a", "2.jsonl")), `a 的第 2 代应进分目录布局，实际 ${memberFile}`);
+	// 1) 前台不下发 stewardRoot 时，回退必须按布局形状推导到真实的 .pi/steward。
+	const derived = resolveStewardRoot({ sessionFile: memberFile, cwd: dir });
+	assert(derived === paths.root, `分目录布局回退推导应为 ${paths.root}，实际 ${derived}`);
+	assert(join(derived, "assigned-tasks.json") === paths.assignedTasks, `推导出的账本路径应指向真实账本，实际 ${join(derived, "assigned-tasks.json")}`);
+	// 2) 扁平布局（第 1 代 / 第 2 代沿用旧命名）仍推导到同一目录，不回归。
+	assert(resolveStewardRoot({ sessionFile: join(paths.sessions, "a.jsonl"), cwd: dir }) === paths.root, "扁平第 1 代回退推导错");
+	assert(resolveStewardRoot({ sessionFile: join(paths.sessions, "a.2.jsonl"), cwd: dir }) === paths.root, "扁平第 2 代回退推导错");
+	// 3) 显式下发的 stewardRoot 优先，且真的随 spawn 帧发给成员侧。
+	assert(resolveStewardRoot({ stewardRoot: paths.root, sessionFile: memberFile, cwd: dir }) === paths.root, "显式 stewardRoot 应优先");
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions, stewardRoot: paths.root });
+	try {
+		pool.bindRole("a", "worker", "你是工人", { codename: "甲", up: "boss", generation: 2 });
+		pool.bindSession("a", memberFile);
+		const rack = pool.rackFor("a");
+		const frames = [];
+		rack.send = (cmd) => {
+			frames.push(cmd);
+			return Promise.resolve({ ok: true });
+		};
+		// 伪造「已 spawn」以防真实拉起子进程，只为看帧内容。
+		rack.spawned.add("a");
+		rack.rememberSession("a", memberFile);
+		await rack.setDir("a", undefined);
+		const frame = frames.at(-1);
+		assert(frame?.type === "cwd" && frame.name === "a", `应发出成员 a 的帧：${JSON.stringify(frames)}`);
+		assert(frame.sessionFile === memberFile, `帧里要带分目录 sessionFile，实际 ${frame.sessionFile}`);
+		assert(frame.stewardRoot === paths.root, `帧里必须下发 stewardRoot=${paths.root}，实际 ${frame.stewardRoot}`);
+		assert(existsSync(paths.root), "账本目录应真实存在");
+	// 4) 真实账本就在推导出的目录里：写一条记录后，两条路径必须命中同一个文件。
+	writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [{ taskId: "t-probe", target: "a", state: "active", text: "分目录账本探针" }] })}\n`);
+	assert(existsSync(join(derived, "assigned-tasks.json")), `推导出的账本必须存在，实际 ${join(derived, "assigned-tasks.json")}`);
+	assert(join(derived, "assigned-tasks.json") === paths.assignedTasks, "推导出的账本路径必须与真实账本一致");
+	} finally {
+		pool.shutdown();
+	}
 });

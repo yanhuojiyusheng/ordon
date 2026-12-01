@@ -153,6 +153,7 @@ export class StewardRuntime {
 			cwd: options.cwd,
 			rackSize: this.config.rackSize,
 			sessionsDir: this.paths.sessions,
+			stewardRoot: this.paths.root,
 			codemode: this.config.codemode,
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);

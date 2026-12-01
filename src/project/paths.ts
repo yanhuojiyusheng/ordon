@@ -164,15 +164,134 @@ export function statusFile(paths: StewardPaths, name: string): string {
 	return join(paths.status, `${name}.json`);
 }
 
-/** 成员会话文件路径。 */
 /**
- * 成员的 session 文件路径。
+ * 旧扁平布局的文件名：第 1 代 `<name>.jsonl`，第 2 代起 `<name>.<generation>.jsonl`。
+ *
+ * 这个名字后缀与代次后缀同形（`<name>.<数字>.jsonl`），所以 `a` 的第 2 代与成员 `a.2`
+ * 的第 1 代落在同一个字符串上。用它之前必须过 [`memberSessionFile`] 的归属判定。
+ */
+export function legacySessionStem(name: string, generation = 1): string {
+	return generation > 1 ? `${name}.${generation}.jsonl` : `${name}.jsonl`;
+}
+
+/** 旧扁平布局的成员 session 文件路径（见 [`legacySessionStem`]）。 */
+export function legacySessionFile(paths: StewardPaths, name: string, generation = 1): string {
+	return join(paths.sessions, legacySessionStem(name, generation));
+}
+
+/**
+ * 分目录布局的成员 session 文件路径：`sessions/<name>/<generation>.jsonl`。
+ *
+ * 名字在目录层，扁平布局里任何 `<name>.<数字>.jsonl` 都撞不进来，从形状上消灭冲突。
+ */
+export function canonicalSessionFile(paths: StewardPaths, name: string, generation = 1): string {
+	return join(paths.sessions, name, `${generation}.jsonl`);
+}
+
+/**
+ * 成员的 session 文件路径（旧扁平形状）。
  *
  * 带代次（报告 H3）：名字可以被重招，会话不能被继承。第 1 代保持旧路径
- * `sessions/<name>.jsonl`（不破坏已有团队），第 2 代起写 `sessions/<name>.2.jsonl`。
+ * `sessions/<name>.jsonl`（不破坏已有团队），第 2 代起是 `sessions/<name>.2.jsonl`。
+ * 这里只算**形状**：能不能用这条旧路径，见 [`memberSessionFile`]。
  */
 export function sessionFile(paths: StewardPaths, name: string, generation = 1): string {
-	return generation > 1 ? join(paths.sessions, `${name}.${generation}.jsonl`) : join(paths.sessions, `${name}.jsonl`);
+	return legacySessionFile(paths, name, generation);
+}
+
+/** 判定旧路径归属需要的最小花名册视图（结构类型，免得 project ↔ team 循环依赖）。 */
+export interface SessionOwners {
+	members: Record<string, { name: string; generation?: number; sessionFile?: string }>;
+	retired?: Record<string, number>;
+	recalls?: ReadonlyArray<{ name: string; member: { name: string; generation?: number; sessionFile?: string } }>;
+}
+
+/**
+ * 是否存在同名身份 `<name>.<generation>`（在岗 / 退位记过代次 / 暂离记录）。
+ *
+ * 只在第 2 代起有意义：第 1 代的旧路径是 `<name>.jsonl`，成员名再多带一段后缀也落不到它上面。
+ */
+function shadowIdentity(owners: SessionOwners, name: string, generation: number): boolean {
+	if (generation <= 1) return false;
+	const shadow = `${name}.${generation}`;
+	if (owners.members[shadow]) return true;
+	if (owners.retired?.[shadow] !== undefined) return true;
+	return (owners.recalls ?? []).some((entry) => entry.name === shadow);
+}
+
+/**
+ * 扁平文件名 `stem` 是否可能属于**别的**身份：自然扁平路径撞上，或别人已经绑在这一条上。
+ *
+ * `strict` 时把退位记录里可能出现的下一代替次也算进去：新人入册时用严格口径
+ * （不确定就让位），已记下旧路径的老成员用宽松口径（无硬证不搬家，免得丢历史）。
+ */
+function stemTaken(owners: SessionOwners, ownName: string, stem: string, strict: boolean): boolean {
+	const others: Array<{ who: string; member: { generation?: number; sessionFile?: string } }> = [];
+	for (const [key, member] of Object.entries(owners.members)) {
+		if (key !== ownName) others.push({ who: key, member });
+	}
+	for (const entry of owners.recalls ?? []) {
+		if (entry.name !== ownName) others.push({ who: entry.name, member: entry.member });
+	}
+	for (const { who, member } of others) {
+		if (member.sessionFile?.endsWith(`/${stem}`)) return true;
+		if (legacySessionStem(who, member.generation ?? 1) === stem) return true;
+		// 在岗的别人还有下一代：它将来也要落在这个 namespace 里，现在占了就埋雷。
+		if (strict && legacySessionStem(who, (member.generation ?? 1) + 1) === stem) return true;
+	}
+	for (const [who, generation] of Object.entries(owners.retired ?? {})) {
+		if (who === ownName) continue;
+		if (legacySessionStem(who, generation) === stem) return true;
+		if (strict && legacySessionStem(who, generation + 1) === stem) return true;
+	}
+	return false;
+}
+
+/**
+ * 旧扁平路径的归属是否可证明：没有同名身份 `<name>.<generation>`，且别的身份也不会落在这一条上。
+ */
+export function legacySessionOwned(owners: SessionOwners, name: string, generation = 1, strict = false): boolean {
+	if (shadowIdentity(owners, name, generation)) return false;
+	return !stemTaken(owners, name, legacySessionStem(name, generation), strict);
+}
+
+/**
+ * 成员的会话文件路径（唯一性优先）：旧扁平路径要同时满足「名册归属可证明」与「盘上证据」才读它。
+ *
+ * 规则（审查工单 t-20261201120839-7f3c8c297501 的修正口径）：
+ * 1. 名册归属可证明 = 没有同名身份 `<name>.<generation>`（在岗/退位/暂离），且别的身份的自然扁平
+ *    路径或已绑路径也不落在这一条上；
+ * 2. 归属证不了 → 一律不读旧文件，改用 `sessions/<name>/<generation>.jsonl`；
+ * 3. 归属可证明后还要有**盘上证据**（二选一）才继续用旧扁平路径：
+ *    - 花名册里这个成员自己登记着这条路径（`recorded === legacy`，身份与代次是它自己记下来的），或
+ *    - 旧文件根本不存在（新建即可沿用旧形状，与既有文档/旧版本一致）；
+ * 4. 旧文件存在、但花名册里没有任何成员登记它（孤立旧文件）→ 走分目录布局，**不读它**：
+ *    我们不为磁盘上的一条文件猜测它属于谁。
+ * 5. 旧文件始终原处保留：不迁移、不改名、不删除。
+ *
+ * `recorded` 是花名册里已记下的路径：
+ * - 已进分目录布局 → 照用它，不再重算；
+ * - 仍为旧扁平路径 → 它自己登记过，按宽松口径复核冲突后照用（既有团队的会话历史不能丢）；
+ * - 未传（新人入册）→ 严格口径，宁可让位也不去认领盘上没有记录的旧文件。
+ */
+export function memberSessionFile(
+	paths: StewardPaths,
+	owners: SessionOwners,
+	name: string,
+	generation = 1,
+	recorded?: string,
+): string {
+	const legacy = legacySessionFile(paths, name, generation);
+	const canonical = canonicalSessionFile(paths, name, generation);
+	// 已经进了分目录布局：照用，不回滚。
+	if (recorded && recorded !== legacy) return recorded;
+	if (!legacySessionOwned(owners, name, generation, recorded === undefined)) return canonical;
+	// 盘上证据一：花名册里这个成员自己登记过这条旧路径。
+	if (recorded === legacy) return legacy;
+	// 盘上证据二：旧文件不存在，新建就走旧形状（保持既有团队的路径形状不变）。
+	if (!existsSync(legacy)) return legacy;
+	// 旧文件在、却没人登记它：孤立旧文件，不回读、不猜测归属。
+	return canonical;
 }
 
 /** 任务报告路径。 */

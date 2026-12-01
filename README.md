@@ -198,7 +198,7 @@ worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff �
 - 建议：跑不可信的活（外部仓库、陌生 prompt）时放进容器/一次性 clone；重要分支先提交再派活，出事能用 `git diff` 看清并回滚。
 - 想收紧时改 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS`（reviewer/manager 去掉 `bash`）——代价是审查只能读、不能跑测试。
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
-- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`）。
+- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`，重招的第 2 代起是 `sessions/<name>/<代次>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
 - 部门是**常驻编制**，不是一次任务的分组：成员归属跨任务保留，部门成员由部长管理，部长空缺时部门进入「待补任」状态（离任期间的回执与汇报按部门落盘，补任或召回后按序交接）。
 
@@ -335,7 +335,8 @@ fire({ names: ["w1", "w2"] })
   metrics.jsonl         # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
   notes/<name>.md       # 交接笔记
   handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
-  sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl
+  sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl，
+                        # 若名字本身与代次同形（如成员 a.2）会让位到 <name>/<代次>.jsonl
   config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时/roleModels/roleThinking
 
 .pi/steward-locks/      # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）

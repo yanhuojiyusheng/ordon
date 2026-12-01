@@ -2,7 +2,26 @@
  * 前台与 rack 共用的 JSONL 协议和角色工具列表。
  */
 
+import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
+
+/**
+ * 由 spawn 帧推导成员侧的 `.pi/steward` 路径（`get_task` 读账本的根）。
+ *
+ * 优先用前台显式下发的 `stewardRoot`；缺失时只按 `sessionFile` 的**布局形状**反推，
+ * 不去读文件内容、也不猜测其它层级：
+ * - `sessions/<name>.jsonl`、`sessions/<name>.<代次>.jsonl`（扁平布局）→ 上两层；
+ * - `sessions/<name>/<代次>.jsonl`（分目录布局）→ 上三层。
+ */
+export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?: unknown; cwd: string }): string {
+	if (typeof input.stewardRoot === "string" && input.stewardRoot.trim()) return input.stewardRoot.trim();
+	if (typeof input.sessionFile === "string" && input.sessionFile.trim()) {
+		const parent = dirname(input.sessionFile);
+		if (basename(parent) === "sessions") return dirname(parent);
+		return dirname(dirname(parent));
+	}
+	return join(input.cwd, ".pi", "steward");
+}
 
 /** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
 export interface MemberContextBlock {

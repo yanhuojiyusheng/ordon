@@ -36,7 +36,7 @@ import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
-import { toolsForRole as defaultToolsForRole, type MemberContextBlock } from "./rack-protocol.ts";
+import { toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -530,11 +530,7 @@ async function openMemberSession(
 	}
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";
-	const stewardRoot = typeof cmd.stewardRoot === "string" && cmd.stewardRoot.trim()
-		? cmd.stewardRoot.trim()
-		: sessionFile
-			? dirname(dirname(sessionFile))
-			: join(cwd, ".pi", "steward");
+	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
 	const customTools = createMemberTools(
 		tools,
 		generation,
