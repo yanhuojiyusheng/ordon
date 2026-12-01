@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { agentFile, stewardPaths } from "../project/paths.js";
+import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
@@ -49,6 +50,7 @@ const SUBCOMMANDS = new Set([
 	"plan",
 	"worktree",
 	"view",
+	"logs",
 ]);
 
 /**
@@ -303,6 +305,26 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			ctx.ui.notify(lines.join("\n"), "info");
+			return;
+		}
+		case "logs": {
+			if (rest[0] === "clear") {
+				const cleared = clearCrashLog();
+				ctx.ui.notify(cleared ? `已清空崩溃日志：${cleared}` : "当前没有崩溃日志可清空", "info");
+				return;
+			}
+			const parsedLines = rest[0] ? Number.parseInt(rest[0], 10) : 60;
+			const maxLines = Number.isFinite(parsedLines) && parsedLines > 0 ? Math.min(parsedLines, 500) : 60;
+			const tail = readCrashLogTail(maxLines);
+			if (!tail.path) {
+				ctx.ui.notify("全局崩溃日志已禁用（PI_STEWARD_CRASH_LOG=none）", "warning");
+				return;
+			}
+			if (!tail.text) {
+				ctx.ui.notify(`暂无崩溃日志（路径：${tail.path}）`, "info");
+				return;
+			}
+			ctx.ui.notify(`崩溃日志（${tail.path}，最近 ${maxLines} 行）：\n${tail.text}`, "info");
 			return;
 		}
 		case "stop": {

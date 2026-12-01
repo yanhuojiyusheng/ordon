@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "../project/paths.js";
+import { appendCrashLog } from "../project/crash-log.js";
 import { loadConfig } from "../project/config.js";
 import { withStateLock } from "../project/lock.js";
 import {
@@ -305,6 +306,13 @@ export class StewardRuntime {
 				try {
 					this.notifyStuck(status);
 				} catch (error) {
+					appendCrashLog({
+						source: "runtime-stuck-notify",
+						cwd: this.cwd,
+						members: [status.name],
+						summary: `卡死提醒投递失败（${status.name}）：${(error as Error).message}`,
+						error,
+					});
 					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] 卡死提醒投递失败（${status.name}）:`, (error as Error).message);
 				}
 			},
@@ -427,6 +435,13 @@ export class StewardRuntime {
 					this.absorbUsage(member, event, generation);
 					this.tracker.observe(member, event);
 				} catch (error) {
+					appendCrashLog({
+						source: "runtime-usage",
+						cwd: this.cwd,
+						members: [member],
+						summary: `usage 落盘失败（${member}）：${(error as Error)?.message ?? String(error)}`,
+						error,
+					});
 					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] usage 丢弃（${member}）:`, (error as Error)?.message);
 				}
 				return;

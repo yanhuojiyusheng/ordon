@@ -8,3 +8,4 @@
 - 会话路径包含成员代次，首代沿用原文件名。拼接来自输入的成员名或任务 ID 前，用 `assertSafeName` 校验。
 - [lock.ts](lock.ts) 提供跨进程文件锁：`acquireProjectLock` 管 checkout 的共享/独占锁，`withStateLock` 把花名册、审批、交接和未完成任务的读改写串行化，并在同一调用栈里可重入。
 - [config.ts](config.ts) 的 `loadConfig` 读取配置。缺失文件或不合法字段使用默认值，读取失败、JSON 解析失败或顶层类型错误会报告路径。
+- [crash-log.ts](crash-log.ts) 负责写入全局崩溃日志（默认 `~/.pi/steward/logs/crash.log`，2 MiB 自动轮转 `.1`，支持 `PI_STEWARD_CRASH_LOG` 覆盖/禁用）；仅依赖 `node:*` 内置模块，便于 `rack.ts` 在 `--experimental-strip-types` 下直跑加载。

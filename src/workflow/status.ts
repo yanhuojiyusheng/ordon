@@ -2,6 +2,7 @@ import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibl
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
 import type { StewardPaths } from "../project/paths.js";
+import { appendCrashLog } from "../project/crash-log.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
 /**
@@ -291,6 +292,13 @@ export class StatusTracker {
 		try {
 			setStatus(this.paths, status);
 		} catch (error) {
+			appendCrashLog({
+				source: "status-persist",
+				cwd: this.paths.projectRoot,
+				members: [status.name],
+				summary: `状态落盘失败（${status.name}）：${(error as Error)?.message ?? String(error)}`,
+				error,
+			});
 			if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] 状态落盘失败（${status.name}）:`, (error as Error)?.message);
 		}
 	}

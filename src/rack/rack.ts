@@ -33,6 +33,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
+import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { toolsForRole as defaultToolsForRole, type MemberContextBlock } from "./rack-protocol.ts";
@@ -908,6 +909,30 @@ process.stdin.on("data", (chunk) => {
 		}
 		index = buffer.indexOf("\n");
 	}
+});
+
+process.on("uncaughtException", (error) => {
+	appendCrashLog({
+		source: "rack-uncaught",
+		cwd: process.cwd(),
+		members: [...sessions.keys()],
+		summary: error?.message || String(error),
+		error,
+	});
+	process.stderr.write(`${error?.stack || String(error)}\n`);
+	process.exit(1);
+});
+
+process.on("unhandledRejection", (reason) => {
+	const summary = reason instanceof Error ? reason.message : String(reason);
+	appendCrashLog({
+		source: "rack-unhandled-rejection",
+		cwd: process.cwd(),
+		members: [...sessions.keys()],
+		summary,
+		error: reason,
+	});
+	process.stderr.write(`UnhandledPromiseRejection: ${reason instanceof Error ? (reason.stack || reason.message) : String(reason)}\n`);
 });
 
 process.stdin.on("end", () => {

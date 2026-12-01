@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import type { ThinkingLevel } from "./model-spec.js";
 import { isRackEvent, type MemberContextBlock, type RackEvent } from "./rack-protocol.js";
 
@@ -165,6 +166,8 @@ export class RackProcess {
 	private spawnedAt: number | undefined;
 	/** 排队中的重拉定时器；dispose/彻底放弃时必须清掉，否则关了还拉。 */
 	private respawnTimer: NodeJS.Timeout | undefined;
+	/** 最近一次子进程崩溃时捕获到的 stderr 尾部（用于重拉耗尽时附带根因）。 */
+	private lastStderr = "";
 
 	private readonly cwd: string;
 	private readonly codemode: boolean;
@@ -243,23 +246,58 @@ export class RackProcess {
 		const entry = existsSync(join(dir, "rack.ts")) ? join(dir, "rack.ts") : join(dir, "rack.js");
 		const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
 			cwd: this.cwd,
-			stdio: ["pipe", "pipe", "inherit"],
+			stdio: ["pipe", "pipe", "pipe"],
 		});
 		this.child = child;
 		this.dead = false;
 		this.spawnedAt = Date.now();
+		let stderrTail = "";
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => this.ingest(chunk));
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => {
+			if (process.env.PI_STEWARD_DEBUG) process.stderr.write(chunk);
+			stderrTail += chunk;
+			if (stderrTail.length > DEFAULT_MAX_DETAIL_CHARS) {
+				stderrTail = stderrTail.slice(stderrTail.length - DEFAULT_MAX_DETAIL_CHARS);
+			}
+		});
 		child.stdin?.on("error", (error) => {
-			if (this.child === child) this.failAll(`rack ${this.name}: ${error.message}`);
+			if (this.child === child) {
+				appendCrashLog({
+					source: "rack-stdin-error",
+					cwd: this.cwd,
+					rack: this.name,
+					members: [...this.assigned],
+					summary: `rack ${this.name} stdin error: ${error.message}`,
+					detail: stderrTail || undefined,
+					error,
+				});
+				this.failAll(`rack ${this.name}: ${error.message}`);
+			}
 		});
 		child.on("exit", (code, signal) => {
 			// 只有「当前这个」进程退出才清理；否则会误伤刚重拉起来的新进程。
 			if (this.child !== child) return;
 			if (this.disposed) return;
 			this.child = undefined;
-			const reason = `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+			this.lastStderr = stderrTail;
+			const baseReason = `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+			const headline = extractErrorHeadline(stderrTail);
 			const wasSpawned = [...this.spawned];
+			const affected = wasSpawned.length > 0 ? wasSpawned : [...this.assigned];
+			const summary = headline ? `${baseReason}: ${headline}` : baseReason;
+			const logFile = appendCrashLog({
+				source: "rack-exit",
+				cwd: this.cwd,
+				rack: this.name,
+				members: affected,
+				exitCode: code,
+				signal,
+				summary,
+				detail: stderrTail || undefined,
+			});
+			const reason = logFile ? `${summary}（崩溃日志：${logFile}）` : summary;
 			this.failAll(reason);
 			// 新进程对旧会话一无所知：作废本代 spawn 记录，稍后按 session 文件重放。
 			this.spawned.clear();
@@ -275,7 +313,17 @@ export class RackProcess {
 		});
 		child.on("error", (error) => {
 			if (this.child !== child) return;
-			this.failAll(`rack ${this.name}: ${error.message}`);
+			const logFile = appendCrashLog({
+				source: "rack-spawn-error",
+				cwd: this.cwd,
+				rack: this.name,
+				members: [...this.assigned],
+				summary: `rack ${this.name} spawn error: ${error.message}`,
+				detail: stderrTail || undefined,
+				error,
+			});
+			const suffix = logFile ? `（崩溃日志：${logFile}）` : "";
+			this.failAll(`rack ${this.name}: ${error.message}${suffix}`);
 		});
 	}
 
@@ -417,7 +465,17 @@ export class RackProcess {
 		const lived = this.spawnedAt === undefined ? Number.POSITIVE_INFINITY : Date.now() - this.spawnedAt;
 		this.respawnFailures = lived >= RESPAWN_HEALTHY_MS ? 0 : this.respawnFailures + 1;
 		if (this.respawnFailures > RESPAWN_MAX_ATTEMPTS) {
-			this.fireCrash(`rack ${this.name}: 连续 ${RESPAWN_MAX_ATTEMPTS} 次重拉失败，不再自动重试`, [...this.assigned]);
+			const headline = extractErrorHeadline(this.lastStderr);
+			const summary = `rack ${this.name}: 连续 ${RESPAWN_MAX_ATTEMPTS} 次重拉失败，不再自动重试${headline ? `（${headline}）` : ""}`;
+			const logFile = appendCrashLog({
+				source: "rack-respawn-exhausted",
+				cwd: this.cwd,
+				rack: this.name,
+				members: [...this.assigned],
+				summary,
+				detail: this.lastStderr || undefined,
+			});
+			this.fireCrash(logFile ? `${summary}（崩溃日志：${logFile}）` : summary, [...this.assigned]);
 			return;
 		}
 		if (this.respawnFailures <= 1) {

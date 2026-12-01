@@ -38,6 +38,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward switch boss            # 切回老板
 /steward plan                   # 看当前草案 / 已确认计划的完整正文（计划太长时看这个）
 /steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId>
+/steward logs [行数|clear]      # 查看（或清空）全局崩溃日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
 /steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```
 
