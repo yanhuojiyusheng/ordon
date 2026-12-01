@@ -199,6 +199,10 @@ export interface RuntimeHost {
 	sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult>;
 	finishTask(actor: string, taskId: string, options?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
 	cancelTasks(targets?: ReadonlySet<string>): number;
+	/** 只掐结果通道（abort 信号 + 取消通知），按 taskId 精确，不摘 pending。 */
+	quiesceTasks(taskIds: ReadonlySet<string>): number;
+	/** 复核失败后把同代任务恢复成可继续处理（按停活前的条目引用快照，新代不接管）。 */
+	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): number;
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,

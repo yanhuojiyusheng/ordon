@@ -46,8 +46,7 @@ import {
 	vacate as vacateDepartment,
 	type HandoverItem,
 } from "./handover.js";
-import type { HireInput, HireResult, RuntimeHost } from "./runtime-types.js";
-import {
+import type { HireInput, HireResult, QueuedTask, RuntimeHost } from "./runtime-types.js";import {
 	type ArchiveFile,
 	type ArchiveTask,
 	readReportDigest,
@@ -55,6 +54,20 @@ import {
 	writeDepartmentArchive,
 } from "./suspend.js";
 import { readTasks, updateTasks, type PendingTask } from "./task-journal.js";
+
+/**
+ * 停活前的「派活账本身份快照」。
+ *
+ * 旧账本里可能只有 assigned 记录、没有 journal（重启后还能结单的那批），`readTasks` 看不到它们，
+ * 所以停活前单独抓一份身份；删的时候逐字段比对，停活窗口里被改写过的记录一律不删。
+ */
+interface StoppedAssigned {
+	id: string;
+	target: string;
+	text: string;
+	createdAt: number;
+	assigner: string;
+}
 
 /**
  * 团队编制、审批、暂离/召回与部门交接控制器。
@@ -423,7 +436,11 @@ export class RosterController {
 		return result;
 	}
 
-	private collectArchive(member: Member, reason: "fire" | "suspend", firedAt: number, deadline: number): { file: ArchiveFile; path: string } {
+	/**
+	 * 只**算**归档内容，不落盘：写文件必须等花名册复核通过之后（见 `flushArchives`）。
+	 * 早写会在复核失败时留下一份谁都召不回来的孤儿归档。
+	 */
+	private collectArchive(member: Member, reason: "fire" | "suspend", firedAt: number, deadline: number): ArchiveFile {
 		const tasks: ArchiveTask[] = [];
 		const reports: string[] = [];
 		const status = this.host.tracker.get(member.name);
@@ -464,7 +481,12 @@ export class RosterController {
 					? `部门解散，${member.codename} 随部门一起暂离。`
 					: `${member.codename} 被解雇（暂离），${Math.round((deadline - firedAt) / 60000)} 分钟内可召回。`,
 		};
-		return { file, path: writeArchive(this.host.paths, file) };
+		return file;
+	}
+
+	/** 复核通过后真正落盘：返回带真实 path 的条目（fire 的回执要报路径）。 */
+	private flushArchives(files: ArchiveFile[]): Array<{ file: ArchiveFile; path: string }> {
+		return files.map((file) => ({ file, path: writeArchive(this.host.paths, file) }));
 	}
 
 	/**
@@ -477,21 +499,85 @@ export class RosterController {
 	 * 不依赖 `withStateLock` 的可重入（换成进程外锁就会静默失效），锁外落到内存与 stat 缓存。
 	 * `apply` 抛出的错误原样向上抛（`stopMemberWork(...).catch` 会把 message 交给用户）。
 	 */
-	private commitRosterChange(apply: (disk: Team) => void): void {
+	private commitRosterChange(apply: (disk: Team) => void, afterSave?: (disk: Team) => void): Error | undefined {
 		const paths = this.host.paths;
+		let cleanupError: Error | undefined;
 		const next = withStateLock(paths, () => {
 			// 锁内必读盘，不用 stat 缓存：外面那一刻的 this.host.team 可能已经是旧快照。
 			const disk = loadTeam(paths);
 			apply(disk);
 			saveTeamNow(paths, disk);
+			// 「花名册已成功提交」之后的动作（不可逆的账本清理）挂在这里：仍在这把锁内，
+			// 但一定晚于 `saveTeamNow`。放锁外就等于在校验与清理之间重新开了一个窗口。
+			//
+			// 清理失败**不能**从锁里抛出去：花名册已经落盘了，抛出去就会跳过下面的内存同步，
+			// 变成「盘上成员已暂离、内存里还在岗」的永久分叉（召回、归档、派活全按内存走）。
+			// 所以这里只记下错误，由调用方作为告警附在回执里，内存同步照旧执行。
+			try {
+				afterSave?.(disk);
+			} catch (error) {
+				cleanupError = error instanceof Error ? error : new Error(String(error));
+			}
 			return disk;
 		});
 		// 保持内存里的同一引用：全仓读者（会话提示词、rack、UI）都直接拿 this.host.team。
 		Object.assign(this.host.team, next);
 		this.host.markRosterSaved();
+		return cleanupError;
 	}
 
-	private async stopMemberWork<T>(names: string[], finish: (cancelled: number) => T): Promise<T> {
+	/**
+	 * 晚段（复核通过、锁内提交之后）摘掉这批任务的 pending 条目。
+	 *
+	 * 按 **taskId** 精确删，不用 `cancelTasks(targets)`：后者按 `task.target`（成员名）匹配
+	 * （`runtime-tasks.ts:153-166`），会把停活窗口里同名新代已经登记的 pending 一起摘掉。
+	 * 信号在早段已经 abort 过（`quiesceTasks`），这里只清理内存登记。
+	 */
+	private dropPendingStopped(stopped: ReadonlySet<string>): void {
+		for (const taskId of stopped) {
+			this.host.pending.delete(taskId);
+			this.host.concurrentTasks.delete(taskId);
+		}
+	}
+
+	/**
+	 * 账本三步：先掐内存 pending、再删 tasks.json、最后按 taskId 精确删派活账本。
+	 *
+	 * **只在 `commitRosterChange` 的锁内、`saveTeamNow` 成功之后调用**（`finish` 回调里）：这是唯一
+	 * 「花名册已定稿」的时刻，此前的任何读盘复核都拦不住两步之间的并发改写，而账本清理不可逆。
+	 *
+	 * 删除只按 `stopped` 精确匹配：它就是「停活前按代次过滤出来的 taskId 集合」（`readTasks` 的
+	 * `ownsTarget` + `pending` 的同一道代次闸），所以不按 target 名字删、也不看记录里的任何代次字段
+	 * （`AssignedTaskRecord` 没有 generation 写入端，写了也永远不生效）。
+	 */
+	private clearStoppedLedger(stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[]): void {
+		if (stopped.size === 0 && assigned.length === 0) return;
+		// 内存登记留到这一步才摘（早段只 abort 信号，任务身份要活到复核结果出来）；仍按 id 精确。
+		this.dropPendingStopped(stopped);
+		// 保留既有前置条件（`sessionId || 盘上有暂停任务`）：一次性会话 + 盘上一条暂停任务都没有时不写 tasks.json。
+		// 用同一份 `readTasks` 口径现算（此刻账本还没被本次清理动过）。
+		const pausedOnDisk = Array.from(stopped).some((id) => readTasks(this.host.paths).some((task) => task.taskId === id));
+		if (stopped.size > 0 && (this.host.options.sessionId || pausedOnDisk)) {
+			updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !stopped.has(taskId)));
+		}
+		this.host.mutateAssignedTasks((tasks, markDirty) => {
+			// 旧账本侧（只有 assigned 记录、没有 journal 的那批）按**完整身份**比对后再删：
+			// 停活窗口里被改写（换正文/目标/派活人/创建时间）的就不是我们抓到的那条，绝不误删。
+			for (const snap of assigned) {
+				const live = tasks.get(snap.id);
+				if (!live) continue;
+				if (live.target !== snap.target || live.text !== snap.text || live.createdAt !== snap.createdAt || live.assigner !== snap.assigner) continue;
+				tasks.delete(snap.id);
+				markDirty();
+			}
+			// journal / pending 侧的身份是 taskId 本身，精确删除。
+			for (const id of stopped) {
+				if (tasks.delete(id)) markDirty();
+			}
+		});
+	}
+
+	private async stopMemberWork<T>(names: string[], finish: (stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[]) => T): Promise<T> {
 		const snapshots = names.map((name) => {
 			this.host.assertOpen(name);
 			const member = this.host.team.members[name];
@@ -499,50 +585,89 @@ export class RosterController {
 			return member;
 		});
 		for (const name of names) this.host.stoppingMembers.add(name);
+		// 本次停活要处理的 taskId：早段（abort）与晚段（锁内删账本）共用，必须跨 await 存活。
+		const stopped = new Set<string>();
 		try {
 			const targets = new Set(names);
-			const paused = readTasks(this.host.paths).filter((task) => targets.has(task.target) && !this.host.pending.has(task.taskId));
+			const targetGeneration = new Map(snapshots.map((snapshot) => [snapshot.name, snapshot.generation]));
+			// 「本代次的任务」= 记账时代次与快照一致的活。同名成员被重招成新代后，新代的活
+			// 虽然在同一个 target 名下，但代次不同，绝不能算进本次停活要删的范围。
+			const ownsTarget = (task: { target: string; generation?: number }) => targets.has(task.target)
+				&& (task.generation === undefined || task.generation === (targetGeneration.get(task.target) ?? 1));
+			const paused = readTasks(this.host.paths).filter((task) => ownsTarget(task) && !this.host.pending.has(task.taskId));
+			// 旧账本里可能只有 assigned 记录、没有 journal（重启后还能结单的那批），`readTasks` 看不到它们，
+			// 这里按同一道代次闸单独抓一份身份快照（`AssignedTaskRecord` 没有 generation 字段，走「缺代次」口径）。
+			const assignedSnapshot: StoppedAssigned[] = [...this.host.assignedTasks]
+				.filter(([, rec]) => ownsTarget(rec) && (rec.state === "active" || rec.state === "queued"))
+				.map(([id, rec]) => ({ id, target: rec.target, text: rec.text, createdAt: rec.createdAt, assigner: rec.assigner }));
+			// 暂停会话锁覆盖「停活 → 复核 → 删账本 → 落花名册」整段，任何出口都必须释放（早放会漏锁）。
 			const release = this.host.lockPausedSessions(paused);
-			let cancelled: number;
+			// 本次停活要处理的 taskId 必须在停活之前拍快照：`pool.abort` 会让在跑任务的回合收尾，
+			// pending 随之清空，之后再数一遍就漏掉「正在跑的那几条」，/steward stop 就删不干净。
+			for (const { taskId } of paused) stopped.add(taskId);
+			for (const [id, task] of this.host.pending) if (ownsTarget(task)) stopped.add(id);
+			// 停活前把「这次要停的条目」的引用抓一份快照：abort 成功后回合收尾会把条目从 pending 摘掉
+			// （`queueTask` 的 finally），复核失败时必须靠这份快照把它们放回 map —— 只有 taskId 放不回去。
+			const quiesced = new Map<string, QueuedTask>();
+			for (const [id, task] of this.host.pending) if (stopped.has(id)) quiesced.set(id, task);
+			// `release()` 的 try/finally 罩住「停活 + 复核 + 锁内提交 + 账本清理」整段：abort 这一步也算停活，
+			// 早放锁会让这期间别人的暂离/召回漏锁。
 			try {
-				const stopped = new Set(paused.map(({ taskId }) => taskId));
-				for (const [id, task] of this.host.pending) if (targets.has(task.target)) stopped.add(id);
-				if (stopped.size && (this.host.options.sessionId || paused.length)) {
-					updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !stopped.has(taskId)));
-				}
-				this.host.cancelTasks(targets);
-				this.host.mutateAssignedTasks((tasks, markDirty) => {
-					for (const [id, rec] of tasks) {
-						if (stopped.has(id) || (targets.has(rec.target) && (rec.state === "active" || rec.state === "queued"))) {
-							tasks.delete(id);
-							markDirty();
-						}
+				// 早段（停活）：**只掐结果通道**（`cancellation.abort()` + 取消通知），按 taskId 精确，
+				// **不摘 pending** —— 任务身份要留到复核结论出来（复核失败时同代任务得能继续处理）。
+				// 它必须排在 `pool.abort` 之前：被叫停的回合在 `release()` 之后仍会交答复，
+				// 早段没掐掉信号，晚到答复就能结算（写报告 + 给 boss 发回执）。
+				// `executeTaskBody` 的 `active()`（`!stopped && !cancellation.signal.aborted &&
+				// pending.get(taskId) === pending`）随即变假，晚到结果只在 `if (!active()) return;` 处被丢掉。
+				// 账本（tasks.json / assigned）一个字节都不动 —— 那是晚段的事。
+				this.host.quiesceTasks(stopped);
+				const results = await Promise.allSettled(names.map(async (name) => {
+					await this.host.pool.abort(name);
+					if (this.host.stopped) return;
+					await this.host.releaseWorktree(name);
+					const state = this.host.tracker.get(name)?.state;
+					if (state === "running" || state === "stuck" || state === "waiting") this.host.tracker.finish(name, "已停止", true);
+					await this.host.syncMemberContext(name, true).catch(() => {});
+				}));
+				if (this.host.stopped) throw new Error("steward 已关闭");
+				const failures = results.flatMap((result, index) => result.status === "rejected"
+					? [`${names[index]}：${(result.reason as Error).message}`] : []);
+				if (failures.length) throw new Error(`未能确认停活：${failures.join("、")}`);
+				const team = this.host.reload();
+				for (const snapshot of snapshots) {
+					const member = team.members[snapshot.name];
+					if (!member || member.generation !== snapshot.generation || member.department !== snapshot.department || member.role !== snapshot.role) {
+						throw new Error(`${snapshot.name} 的花名册已变化，请重新确认成员名单`);
 					}
-				});
-				cancelled = stopped.size;
+				}
+				// 账本清理是**不可逆**的（tasks.json / assigned 账本删了就补不回来），所以它不能在这里做：
+				// 这里的复核只是一次读盘，花名册真正的最终校验在 finish 回调里 `commitRosterChange` 的锁内。
+				// 两步之间的窗口里别人一改花名册，账本就已经被删光了 —— 账本三步全部交给 finish 在锁内提交之后执行
+				// （`clearStoppedLedger`）。这里只把「停活前确属本代次的 taskId」交出去。
+				return finish(stopped, assignedSnapshot);
+			} catch (error) {
+				// 停活/复核失败：成员还在岗、盘上账本一个字没改，必须让同代任务在当前进程可继续，
+				// 新代一律不接管。代次**现读盘**：停活窗口里成员可能已被重招成新代 / 暂离 / 改部门，
+				// 按停活前的快照恢复等于复活别人已经作废的活。读盘失败就退回内存里的团队。
+				let latest: Team;
+				try {
+					latest = this.host.reload();
+				} catch {
+					latest = this.host.team;
+				}
+				const latestGeneration = new Map<string, number>();
+				for (const name of targets) {
+					const member = latest.members[name];
+					if (member) latestGeneration.set(name, member.generation ?? 1);
+				}
+				// `quiesced` 里可能有「不在快照代次、但等于最新代次」的活（停活窗口里被重招成新代后登记的那批），
+				// 代次断言只看最新花名册：这类新代的活不能留成 aborted（那会让它们永远结算不了）。
+				for (const [id, task] of this.host.pending) if (stopped.has(id)) quiesced.set(id, task);
+				this.host.recoverQuiesced(quiesced, latestGeneration);
+				throw error;
 			} finally {
 				release();
 			}
-			const results = await Promise.allSettled(names.map(async (name) => {
-				await this.host.pool.abort(name);
-				if (this.host.stopped) return;
-				await this.host.releaseWorktree(name);
-				const state = this.host.tracker.get(name)?.state;
-				if (state === "running" || state === "stuck" || state === "waiting") this.host.tracker.finish(name, "已停止", true);
-				await this.host.syncMemberContext(name, true).catch(() => {});
-			}));
-			if (this.host.stopped) throw new Error("steward 已关闭");
-			const failures = results.flatMap((result, index) => result.status === "rejected"
-				? [`${names[index]}：${(result.reason as Error).message}`] : []);
-			if (failures.length) throw new Error(`未能确认停活：${failures.join("、")}`);
-			const team = this.host.reload();
-			for (const snapshot of snapshots) {
-				const member = team.members[snapshot.name];
-				if (!member || member.generation !== snapshot.generation || member.department !== snapshot.department || member.role !== snapshot.role) {
-					throw new Error(`${snapshot.name} 的花名册已变化，请重新确认成员名单`);
-				}
-			}
-			return finish(cancelled);
 		} finally {
 			for (const name of names) this.host.stoppingMembers.delete(name);
 		}
@@ -556,7 +681,11 @@ export class RosterController {
 		const names = selected ? [selected.member.name] : Object.keys(this.host.team.members).filter((name) => name !== "boss");
 		if (!names.length) return { ok: true, message: "没有成员任务可停止" };
 		const who = selected ? selected.member.codename : "全体成员";
-		return this.stopMemberWork(names, (cancelled) => ({ ok: true, message: `已停止${who}的工作（取消 ${cancelled} 条任务）` }))
+		return this.stopMemberWork(names, (stopped, assigned) => {
+			// `/steward stop` 的既有语义：真停机，成员仍在册，所以删完账本后什么都不用再提交。
+			this.clearStoppedLedger(stopped, assigned);
+			return { ok: true, message: `已停止${who}的工作（取消 ${stopped.size} 条任务）` };
+		})
 			.catch((error: Error) => ({ ok: false, message: error.message }));
 	}
 
@@ -607,24 +736,30 @@ export class RosterController {
 		const archives = unique.map((name) => {
 			const member = this.host.team.members[name];
 			if (!member) throw new Error(`unknown member: ${name}`);
+			// 只算不写：落盘挪到 finish 回调里（那时花名册已复核通过）。
 			return this.collectArchive(member, "fire", firedAt, deadline);
 		});
-		return this.stopMemberWork(unique, (cancelled) => {
+		return this.stopMemberWork(unique, (stopped, assigned) => {
 			let fired: Member[] = [];
 			let vacated: Array<{ name: string; manager: string }> = [];
-			this.commitRosterChange((disk) => {
+			const cleanup = this.commitRosterChange((disk) => {
 				for (const target of generations) {
 					const live = disk.members[target.name];
 					if (!live || (live.generation ?? 1) !== target.generation) {
 						throw new Error(`花名册已变化：${target.name} 已是别的代次，本次暂离未执行`);
 					}
 				}
+				// 不可逆的账本清理不在这里：见下面的 afterSave（锁内、`saveTeamNow` 之后）。
 				vacated = disk.departments
 					.filter((dept) => unique.includes(dept.manager))
 					.map(({ name, manager }) => ({ name, manager }));
 				fired = fireMembers(disk, this.host.paths, unique);
 				for (const member of fired) addRecall(disk, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
+			}, () => {
+				// 锁内、`saveTeamNow` 之后：花名册已定稿才动账本。删账本不可逆，早一步都可能删掉别人的活。
+				this.clearStoppedLedger(stopped, assigned);
 			});
+			const archived = this.flushArchives(archives);
 			for (const dept of vacated) vacateDepartment(this.host.paths, dept.name, dept.manager);
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);
@@ -634,23 +769,19 @@ export class RosterController {
 			}
 			const firedNames = new Set(fired.map((m) => m.name));
 			this.host.emitViz({ kind: "roster_event", action: "fired", names: [...firedNames] });
-			this.host.mutateAssignedTasks((tasks, markDirty) => {
-				for (const [id, rec] of tasks) {
-					if (firedNames.has(rec.target)) {
-						tasks.delete(id);
-						markDirty();
-					}
-				}
-			});
+			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
+			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			return {
 				ok: true,
 				message: [
-					`已暂离 ${list}（停掉在跑的活${cancelled ? `，取消 ${cancelled} 条任务` : ""}）`,
-					`归档：${archives.map((entry) => entry.path).join("、")}`,
+					`已暂离 ${list}（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
+					`归档：${archived.map((entry) => entry.path).join("、")}`,
 					`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可以召回：${fired.map((member) => `/steward recall ${member.name}`).join("、")}；逾期自动离职。`,
+				// 花名册已落盘、账本清理失败：必须让 boss 看见「人已暂离但活没清干净」，不能静默。
+				...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
 				].join("\n"),
 			};
 		}).catch((error: Error) => ({ ok: false, message: error.message }));
@@ -685,12 +816,13 @@ export class RosterController {
 		const archives = names.map((name) => {
 			const member = this.host.team.members[name];
 			if (!member) throw new Error(`unknown member: ${name}`);
+			// 只算不写：同 fire，落盘在 finish 回调里。
 			return this.collectArchive(member, "suspend", firedAt, deadline);
 		});
-		return this.stopMemberWork(names, (cancelled) => {
+		return this.stopMemberWork(names, (stopped, assigned) => {
 			let fired: Member[] = [];
 			let manager: string | undefined;
-			this.commitRosterChange((disk) => {
+			const cleanup = this.commitRosterChange((disk) => {
 				const current = membersOf(disk, department);
 				if (current.length !== names.length || current.some((member) => !names.includes(member.name))) {
 					throw new Error(`「${department}」的花名册已变化，请重新确认解散名单`);
@@ -701,12 +833,20 @@ export class RosterController {
 						throw new Error(`花名册已变化：${target.name} 已是别的代次，本次解散未执行`);
 					}
 				}
+				// 同 fire：账本清理在 afterSave 里（锁内、`saveTeamNow` 之后）。
 				manager = disk.departments.find((entry) => entry.name === department)?.manager;
 				fired = fireMembers(disk, this.host.paths, names);
 				for (const member of fired) addRecall(disk, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
 				dissolveDepartment(disk, department);
+			}, () => {
+				this.clearStoppedLedger(stopped, assigned);
 			});
-			const archive = writeDepartmentArchive(this.host.paths, department, archives, note || "部门解散，成员整批暂离");
+			const archive = writeDepartmentArchive(
+				this.host.paths,
+				department,
+				this.flushArchives(archives),
+				note || "部门解散，成员整批暂离",
+			);
 			if (manager) vacateDepartment(this.host.paths, department, manager);
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);
@@ -716,23 +856,18 @@ export class RosterController {
 			}
 			const firedNames = new Set(fired.map((m) => m.name));
 			this.host.emitViz({ kind: "roster_event", action: "fired", names: [...firedNames] });
-			this.host.mutateAssignedTasks((tasks, markDirty) => {
-				for (const [id, rec] of tasks) {
-					if (firedNames.has(rec.target)) {
-						tasks.delete(id);
-						markDirty();
-					}
-				}
-			});
+			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
+			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			return {
 				ok: true,
 				message: [
-					`已解散「${department}」，${list} 一起暂离（停掉在跑的活${cancelled ? `，取消 ${cancelled} 条任务` : ""}）`,
+					`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
 					`归档：${archive}`,
 					`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
+					...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
 				].join("\n"),
 				archive,
 			};

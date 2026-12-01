@@ -251,6 +251,8 @@ export class StewardRuntime {
 			sendTalk: (from, targetRaw, text) => rt.sendTalk(from, targetRaw, text),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
+			quiesceTasks: (taskIds) => rt.tasks.quiesceTasks(taskIds),
+			recoverQuiesced: (taskIds, generations) => rt.tasks.recoverQuiesced(taskIds, generations),
 			reloadAssignedTasks: (force) => rt.tasks.reloadAssignedTasks(force),
 			mutateAssignedTasks: (mutate, opts) => rt.tasks.mutateAssignedTasks(mutate, opts),
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),

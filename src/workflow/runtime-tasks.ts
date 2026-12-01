@@ -174,6 +174,82 @@ export class TaskController {
 		return cancelled;
 	}
 
+	/**
+	 * 只掐「结果通道」：**摘掉 pending 身份 + abort 信号 + 取消通知**，账本一个字不动。
+	 *
+	 * 与 `cancelTasks` 的区别在匹配键：这里按 **taskId** 精确，而不是按 `task.target` 名字匹配 ——
+	 * 停活窗口里同名新代已经登记的 pending 绝不能被按名字波及。
+	 * 为什么要连同 `pending` 身份一起摘：`queueTask` 里 `pending.set(taskId, pending)` 与
+	 * `.then(() => this.executeTaskBody(taskId, pending, reportPath))` 捕获的是**同一个引用**，
+	 * 而 `executeTaskBody` 开头 `const { target, cancellation } = pending;` 是惰性解构 ——
+	 * 只 abort 信号、把旧对象留在 `pending` 里，复核失败后再在旧对象上换新 `AbortController`，
+	 * 尚未开跑的已排队回合会在恢复后读到新 controller、`active()` 变真，**旧回合复活**。
+	 * 所以这里就把旧身份摘干净（旧回合下次 checkpoint 必因 `pending.get(taskId) !== pending` 退出），
+	 * 复核失败时由 `recoverQuiesced` 用**新对象**重新排队。
+	 */
+	quiesceTasks(taskIds: ReadonlySet<string>): number {
+		let cancelled = 0;
+		const ids = new Set<string>();
+		for (const [taskId, task] of [...this.host.pending]) {
+			if (!taskIds.has(taskId)) continue;
+			this.host.pending.delete(taskId);
+			this.host.concurrentTasks.delete(taskId);
+			if (!task.cancellation.signal.aborted) {
+				task.cancellation.abort();
+				ids.add(taskId);
+				cancelled += 1;
+			}
+		}
+		if (!this.host.stopped && !this.host.closing && ids.size > 0) {
+			for (const entry of this.host.waitBarriers.notifyCancelled(ids)) {
+				if (entry.owner === "boss") this.host.deliverBossDirect(entry.text, false);
+				else this.host.deliverMemberDirect(entry.owner, entry.text, { from: "steward" });
+			}
+		}
+		return cancelled;
+	}
+
+	/**
+	 * 复核失败：把早段掐灭的**同代**任务恢复成可继续处理的样子（新代一律不接管）。
+	 *
+	 * 入参两个都是**最新**口径，不是停活前的快照：
+	 * - `quiesced` 是停活前抓的条目引用快照。abort 成功后回合收尾会把条目从 `pending` 摘掉
+	 *   （`queueTask` 的 finally），光有 taskId 放不回去，必须靠这份引用 `set` 回 map。
+	 * - `generations` 是**当前磁盘花名册**的代次（调用方 reload 后传入），不是停活前拍的：
+	 *   停活窗口里成员可能已被重招成新代、被暂离或改部门，按旧快照恢复等于复活别人已经作废的活。
+	 *   成员已不在最新花名册（`get` 拿不到）一律不恢复。
+	 * 信号复位与重新排队只发生在「同代」分支，且**必须走 `queueTask`**：
+	 * - 原地换 `cancellation`（`task.cancellation = new AbortController()`）是**假复活**——
+	 *   `executeTaskBody` 在入口就把 `const { cancellation } = pending` 解构走了，换控制器改不到它手里那份，
+	 *   旧回合下次 checkpoint 仍按「已 abort」退出；而 `pending` 里换成新信号的对象又没有任何 promise 驱动，
+	 *   账本永远是 `active`、进程里永远不跑，就是僵尸。
+	 * - 所以先把旧身份从 `pending`/`concurrentTasks` 摘掉（让仍在跑的旧回合立刻失去凭证、安静退出），
+	 *   再用**新任务身份**（新对象 + 新 `AbortController` + `resuming: true`）真调 `queueTask`，
+	 *   由它重新 `pending.set`、接在该成员既有队尾之后真的再跑一遍。
+	 *   `resuming: true` 让 `prepareTaskWorkspace` 走「恢复已有 worktree」那条路径，与 `resumeTasks` 同一形状。
+	 */
+	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): number {
+		let resumed = 0;
+		for (const [taskId, task] of quiesced) {
+			const current = this.host.pending.get(taskId);
+			// 已被别的对象顶替：不抢（那可能是停活窗口里的新代或别人重新排的队）。
+			if (current && current !== task) continue;
+			const generation = generations.get(task.target);
+			const sameGeneration = generation !== undefined && (task.generation === undefined || task.generation === generation);
+			const ours = current === task;
+			if (ours) {
+				// 旧身份一律摘掉：异代是不接管（这批活属于已被替换/暂离的那一代），
+				// 同代是为了让 `queueTask` 用新身份重新挂上，别留下「无 promise 驱动」的僵尸。
+				this.host.pending.delete(taskId);
+				this.host.concurrentTasks.delete(taskId);
+			}
+			if (!sameGeneration) continue;
+			void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId)).catch(() => {});
+			resumed += 1;
+		}
+		return resumed;
+	}
+
 	async sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult> {
 		this.host.reload();
 		const cleanText = text.trim();
