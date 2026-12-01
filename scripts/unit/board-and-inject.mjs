@@ -29,7 +29,7 @@ await check("用量：cost 是数字（对齐 pi 的 getSessionStats().cost）",
 // ---- 状态注入 ----
 await check("注入：空团队先出包含组队人选的编制计划", () => {
 	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
-	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false });
+	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false, phase: "drafting" });
 	assert(built, "空团队 + 有任务时必须注入");
 	const block = built.state;
 	assert(block.startsWith("[STEWARD ACTIVE team=0 running=0 planned=no]"), block.slice(0, 80));
@@ -40,6 +40,58 @@ await check("注入：空团队先出包含组队人选的编制计划", () => {
 	assert(block.includes("拟聘成员"), "空团队的计划应写清拟聘成员");
 	assert(block.includes("propose_plan"), "应指向 propose_plan 工具");
 	assert(block.includes("[NOW]"), "应有 NOW 段");
+});
+
+await check("注入：idle + 已有团队与在跑工单时不谎报「被拦」，草案期才说被拦", () => {
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "fix", manager: "m1", members: ["w1", "w2"] }],
+		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "fix", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "fix", hiredAt: "", sessionFile: "" },
+			w2: { name: "w2", codename: "阿青", role: "worker", department: "fix", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const tasks = new Map([
+		["t-1", "修 A"],
+		["t-2", "修 B"],
+		["t-3", "修 C"],
+	]);
+	const statuses = [
+		{ name: "w1", state: "running", lastEventAt: 1, taskId: "t-1" },
+		{ name: "w2", state: "running", lastEventAt: 1, taskId: "t-2" },
+		{ name: "m1", state: "running", lastEventAt: 1, taskId: "t-3" },
+	];
+
+	// idle 没有任何计划门禁（phaseBlock() 返回 undefined，create_task / hire / write 实际放行）。
+	const idle = buildStewardState({ task: "巡检", team, statuses, planned: false, phase: "idle", tasks });
+	const idleBlock = idle.state;
+	assert(!idleBlock.includes("草案期"), `idle 不该自称草案期：\n${idleBlock}`);
+	assert(!idleBlock.includes("被拦"), `idle 不该说被拦（实际放行）：\n${idleBlock}`);
+	assert(idleBlock.includes("没有在跑的计划"), `idle 应中性说明当前没有计划草案：\n${idleBlock}`);
+	assert(idleBlock.includes("已有工单继续处理") && idleBlock.includes("propose_plan"), `idle 应说明如何继续已有工单与启动新任务：\n${idleBlock}`);
+
+	// drafting 是真草案期，仍要明确说被拦。
+	const drafting = buildStewardState({ task: "巡检", team, statuses, planned: false, phase: "drafting", tasks });
+	const draftingBlock = drafting.state;
+	assert(draftingBlock.includes("草案期") && draftingBlock.includes("被拦"), `草案期应明说被拦：\n${draftingBlock}`);
+	assert(draftingBlock.includes("propose_plan"), `草案期应指向 propose_plan：\n${draftingBlock}`);
+
+	// cancelled 分支优先，仍维持只读口径。
+	const cancelled = buildStewardState({ task: "巡检", team, statuses, planned: true, cancelled: true, phase: "cancelled", tasks });
+	assert(cancelled.state.includes("已取消") && !cancelled.state.includes("草案期"), `取消后应走取消文案：\n${cancelled.state}`);
+});
+
+await check("注入：idle 且空团队仍要催组队与编制计划", () => {
+	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false, phase: "idle" });
+	assert(built, "空团队 + 有任务 + idle 仍要注入");
+	const block = built.state;
+	assert(!block.includes("被拦"), `idle 空团队也不该说被拦：\n${block}`);
+	assert(block.includes("编制计划") && block.includes("拟聘成员"), `空团队仍要催组队与拟聘成员：\n${block}`);
+	assert(block.includes("propose_plan"), `空团队应指向 propose_plan：\n${block}`);
 });
 
 await check("注入：没事可说时返回 undefined（不注入）", () => {

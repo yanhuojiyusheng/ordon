@@ -9,6 +9,7 @@
  */
 
 import type { Member, MemberStatus, Team } from "../team/types.js";
+import type { DraftPhase } from "./plan.js";
 import { safeStatusNote } from "./status.js";
 
 /** 块里显示的团队快照。 */
@@ -25,6 +26,14 @@ export interface InjectInput {
 	selfEdit?: { tool: string; path?: string };
 	/** 是否已经出过编制计划（首轮为 false）。 */
 	planned?: boolean;
+	/**
+	 * 真实的计划阶段（来自 PlanState.phase）。
+	 *
+	 * `planned` 只是个布尔，idle（无参 /steward 清空后的常态）与 drafting 都是 false，
+	 * 用它在 [NOW] 里推断「草案期」会把 idle 也说成「被拦」。所以提示要看阶段，不看布尔。
+	 * 缺省时沿用旧行为（兼容不走运行时的直接调用点）。
+	 */
+	phase?: DraftPhase;
 	/** 用户取消了当前任务的编制。 */
 	cancelled?: boolean;
 	/** 精简后的计划游标段（`planContext` 输出，纯 `[TASKS ...]`，只有 boss 看得到）。 */
@@ -231,11 +240,18 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	}
 
 	const next: string[] = [];
+	// 「草案期」的真值是阶段，不是 planned 布尔：idle 与 drafting 的 planned 都是 false。
+	const drafting = input.phase === undefined ? !input.planned : input.phase === "drafting";
 	if (input.cancelled) {
 		next.push("当前计划已取消。继续保持只读；要重启任务，先用 propose_plan 交新草案并等用户确认。");
-	} else if (!input.planned) {
+	} else if (drafting) {
 		next.push(
 			"草案期：hire / create_task 与 write / edit 被拦，bash 走只读沙箱。先调研摸清情况，再调 propose_plan 提交编制计划（要谁、各干什么、分几步、怎么验收）等用户确认。",
+		);
+	} else if (input.phase === "idle") {
+		// idle 没有任何计划门禁：如实说「没有在跑的计划」，别写成「被拦」。
+		next.push(
+			"当前没有在跑的计划草案。已有工单继续处理；新任务先调研，再调 propose_plan 提交编制计划，等用户确认。",
 		);
 	}
 	if (!input.cancelled && members.length === 0) {

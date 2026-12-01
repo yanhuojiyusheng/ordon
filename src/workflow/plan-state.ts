@@ -176,6 +176,7 @@ export class PlanState {
 			statuses: input.statuses,
 			board: input.board,
 			planned: this.planned,
+			phase: this.phase,
 			cancelled: this.phase === "cancelled",
 			plan: this.phase === "cancelled" ? undefined : planContext(this.draft, resolveOwner),
 			selfEdit: this.recentSelfEdit(),
