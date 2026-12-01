@@ -202,7 +202,11 @@ await check("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入�
 	assert(!existsSync(join(dir, "found.txt")), "find -fls 不能真的写出文件");
 	assert(readFileSync(join(dir, "a.txt"), "utf8") === "hi\n", "沙箱里不能改到已有文件");
 	// 2. 调研要用的命令在沙箱里照常工作（否则「先调研」就成了空话）。
-	for (const command of ["cat a.txt", "ls", "rg --files .", "find . -name a.txt"]) {
+	const readCommands = ["cat a.txt", "ls", "grep -R hi .", "find . -name a.txt"];
+	if (run("command -v rg").ok) {
+		readCommands.push("rg --files .");
+	}
+	for (const command of readCommands) {
 		const result = run(command);
 		assert(result.ok, `沙箱里应当能跑：${command} → ${result.out}`);
 	}
