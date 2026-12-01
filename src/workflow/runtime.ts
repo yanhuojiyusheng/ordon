@@ -330,7 +330,12 @@ export class StewardRuntime {
 					const verdict = authorize(this.team, { from: actor.name, action: "note", target: event.target });
 					const target = verdict.ok ? locate(this.team, event.target) : undefined;
 					let result = verdict.reason ?? "note refused";
-					if (target) {
+					if (target && typeof event.text !== "string") {
+					result = "笔记内容必须是字符串";
+				} else if (target && !event.text.trim()) {
+						// 纯空白笔记落盘后只会剩一行署名，等于白记一条却回执「已记下」；文案与 writeNotes() 一致。
+						result = "笔记内容不能为空";
+					} else if (target) {
 						try {
 							appendBoundedNote(
 								notesFile(this.paths, target.name),

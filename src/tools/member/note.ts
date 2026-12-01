@@ -4,7 +4,7 @@ import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails
 
 const parameters = Type.Object({
 	target: Type.String({ description: "成员名" }),
-	text: Type.String({ description: "笔记内容" }),
+	text: Type.String({ minLength: 1, description: "笔记内容" }),
 });
 
 export function createNoteTool(generation: number, emit: EmitMemberEvent) {

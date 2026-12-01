@@ -1,4 +1,5 @@
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -984,6 +985,94 @@ await check("防静默丢历史：facts.json 损坏先备份再写，handover.js
 		let metricsThrew = false;
 		try { readTaskMetrics(paths); } catch { metricsThrew = true; }
 		assert(metricsThrew, "metrics.jsonl 非 ENOENT 读错误应抛出");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("M11：主管写纯空白笔记不落盘、不产生 note 事件，合法笔记逐字节原样", async () => {
+	const { notesFile } = await load("project/paths.js");
+	const { createMemberTools } = await load("tools/member/index.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-note-blank-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "docs" },
+		]);
+		saveTeam(paths, team);
+
+		const viz = [];
+		const replies = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			confirm: async () => true,
+			deliverToBoss: () => {},
+			onChange: () => {},
+			onViz: (event) => viz.push(event),
+		});
+		runtime.pool.insert = async (name, text) => {
+			replies.push({ name, text });
+			return "";
+		};
+		runtime.start();
+		try {
+			// 生产里的事件都从 RackPool.onMemberEvent 的注册表进来（同 department.mjs 的 deliver）。
+			const note = async (text) => {
+				viz.length = 0;
+				replies.length = 0;
+				for (const handler of runtime.pool.eventHandlers) {
+					handler("m1", { kind: "note", requestId: "note-1", generation: 1, target: "w2", text });
+				}
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				return { viz: viz.filter((e) => e.kind === "message" && e.messageKind === "note"), reply: replies.map((r) => r.text).join("\n") };
+			};
+			const file = notesFile(paths, "w2");
+
+			// a) 纯空白：一条笔记都不许落盘，也不许产生 note 事件。
+			for (const blank of ["   ", "\n\t"]) {
+				const sent = await note(blank);
+				assert(!existsSync(file), `纯空白笔记不该创建 ${file}（内容 ${JSON.stringify(blank)}）`);
+				assert(runtime.readNotes("w2") === undefined, "纯空白笔记不该写进可读取的笔记内容");
+				assert(sent.viz.length === 0, `纯空白笔记不该产生 note 事件：${JSON.stringify(sent.viz)}`);
+				assert(sent.reply.includes("笔记内容不能为空"), `纯空白笔记的回执应说清不能为空，实际：${sent.reply}`);
+			}
+
+			for (const invalid of [undefined, null, 123, {}]) {
+				const sent = await note(invalid);
+				assert(!existsSync(file), "非字符串笔记不该落盘");
+				assert(sent.viz.length === 0, "非字符串笔记不该产生 note 事件");
+				assert(sent.reply.includes("笔记内容必须是字符串"), `实际回执：${sent.reply}`);
+			}
+
+			// schema 层也挡一层（与 boss create_task 的 minLength 口径一致）。
+			const [noteTool] = createMemberTools(["note"], 1, "manager", "docs", () => true, () => {});
+			assert(noteTool?.parameters.properties.text.minLength === 1, "成员 note 工具的 text 应带 minLength: 1");
+
+			// b) 合法内容（含内部空行与保留空格）＋署名行：逐字节原样，只多署名行与收尾换行。
+			const legal = "第一行：别动导出名\n\n  缩进行保留两个空格\n尾部保留空格  ";
+			const sentLegal = await note(legal);
+			assert(existsSync(file), "合法笔记应落盘");
+			const written = readFileSync(file, "utf8");
+			assert(written.startsWith(legal), `合法笔记的正文本应逐字节保留，实际：${JSON.stringify(written)}`);
+			const signature = written.slice(legal.length);
+			assert(
+				/^\n\n—— 阿管 · \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\n$/.test(signature),
+				`署名行格式应保持「—— <codename> · <ISO>」，实际：${JSON.stringify(signature)}`,
+			);
+			assert(sentLegal.viz.length === 1 && sentLegal.viz[0].to === "w2", "合法笔记应产生一条 note 事件");
+			assert(sentLegal.reply.includes("笔记已记下"), `合法笔记的回执应说清已记下，实际：${sentLegal.reply}`);
+
+			// c) 先合法再纯空白：不得追加任何署名行，内容一字不增。
+			const before = readFileSync(file, "utf8");
+			const sentBlank = await note("  \n ");
+			assert(readFileSync(file, "utf8") === before, `纯空白笔记不得改动已有文件，实际：${JSON.stringify(readFileSync(file, "utf8"))}`);
+			assert(sentBlank.viz.length === 0, `纯空白笔记不该产生 note 事件：${JSON.stringify(sentBlank.viz)}`);
+			assert(sentBlank.reply.includes("笔记内容不能为空"), `纯空白笔记的回执应说清不能为空，实际：${sentBlank.reply}`);
+		} finally {
+			runtime.stop();
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
