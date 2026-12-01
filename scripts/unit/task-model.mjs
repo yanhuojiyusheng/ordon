@@ -1868,6 +1868,50 @@ await check("task-model/empty-body：空/纯空白正文不得建单或写笔记
 		assert(task.taskId !== undefined && stored !== undefined, "非空正文应正常建单");
 		assert(stored.text === body, `落盘正文必须原样保留（不做 trim），实际 ${JSON.stringify(stored?.text)}`);
 		assert(diskTaskIds().includes(task.taskId), "非空正文应进任务账本");
+
+		// 5) 空白正文 + 派活契约：契约不能把空白正文「救活」成工单。`formatTaskBrief()` 只要
+		//    有一项契约字段就会拼出非空 payload，判空必须在拼接之前。boss 直派与成员委派两条
+		//    入口都要拒绝，账本与 tasks.json 零新增；合法正文的契约仍要完整拼装。
+		const beforeBrief = ledgerCount();
+		const idsBefore = diskTaskIds();
+		const blankBrief = {
+			files: ["src/index.ts"],
+			context: "已核实入口在 createTask",
+			boundaries: "只改 src/workflow/runtime.ts",
+			verify: "pnpm unit",
+		};
+		for (const blank of ["   ", "\t\n", " \n\t "]) {
+			let briefRejected = "";
+			try {
+				await rt.createTask("w1", blank, undefined, undefined, blankBrief);
+			} catch (error) {
+				briefRejected = error.message;
+			}
+			assert(briefRejected.includes("任务正文不能为空"), `空白正文带契约必须被拒，实际 ${JSON.stringify(briefRejected)}于 ${JSON.stringify(blank)}`);
+			assert(ledgerCount() === beforeBrief, `空白正文带契约不得进账本，实际 ${beforeBrief} -> ${ledgerCount()}`);
+			assert(JSON.stringify(diskTaskIds()) === JSON.stringify(idsBefore), `空白正文带契约不得落盘，实际 ${JSON.stringify(diskTaskIds())}`);
+		}
+
+		// 5b) 成员委派入口（manager 的 delegate 事件）同样拒绝，且不建单、不回落账本。
+		const delegateReplies = [];
+		rt.pool.insert = async (_name, message) => {
+			delegateReplies.push(String(message?.text ?? message ?? ""));
+			return "";
+		};
+		await rt.handleDelegate({ name: "m_fix", generation: 1 }, { task: "  ", target: "w1", ...blankBrief });
+		assert(ledgerCount() === beforeBrief, `委派空白正文不得进账本，实际 ${beforeBrief} -> ${ledgerCount()}`);
+		assert(JSON.stringify(diskTaskIds()) === JSON.stringify(idsBefore), `委派空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`);
+		assert(delegateReplies.some((text) => text.includes("任务正文不能为空")), `委派空白正文应回执可读错误，实际 ${JSON.stringify(delegateReplies)}`);
+
+		// 5c) 对照组：合法正文 + 契约，契约必须完整拼装、正文原样保留。
+		const briefTask = await rt.createTask("w1", "修 createTask 判空顺序", undefined, undefined, blankBrief);
+		const briefStored = rt.assignedTasksOf("w1").find((t) => t.taskId === briefTask.taskId);
+		assert(briefStored !== undefined, "合法正文带契约应正常建单");
+		assert(briefStored.text.startsWith("修 createTask 判空顺序"), `正文应保留在最前，实际 ${JSON.stringify(briefStored.text.slice(0, 40))}`);
+		assert(briefStored.text.includes("[派活契约]"), "应拼装派活契约段");
+		for (const line of ["入口路径：src/index.ts", "已知结论：已核实入口在 createTask", "操作边界：只改 src/workflow/runtime.ts", "验收方式：pnpm unit"]) {
+			assert(briefStored.text.includes(line), `契约缺少「${line}」：${briefStored.text}`);
+		}
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

@@ -695,6 +695,10 @@ export class StewardRuntime {
 		source?: "user",
 		brief?: TaskBrief,
 	): Promise<TalkResult> {
+		// 先按原正文判空，再拼契约：`formatTaskBrief()` 只要有一项契约字段就会产出非空文本，
+		// 空白正文若拖到 `insert()` 那里才被判空，等于被契约「救活」成工单。判空规则与
+		// `insert()` 的兜底保持同一套 `trim()` 口径。
+		if (!text.trim()) throw new Error("任务正文不能为空");
 		const resolved = locate(this.team, target)?.name ?? target;
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(text, brief, this.cwd);
