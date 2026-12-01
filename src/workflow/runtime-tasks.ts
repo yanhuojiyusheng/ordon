@@ -239,7 +239,9 @@ export class TaskController {
 					new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
 				]);
 			}
-		} else if (wasConcurrent && pendingJob) {
+		} else if (pendingJob) {
+			// 上级在原回合自然结束前已完成验收结单：摘出 pending 并打标，避免原回合收尾覆写已验收报告或补发重复回执。
+			pendingJob.settledByFinish = true;
 			this.host.pending.delete(cleanId);
 		}
 		if (this.host.options.sessionId && !this.host.pending.has(cleanId)) {
@@ -602,29 +604,38 @@ export class TaskController {
 
 		let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
 		let releaseMainWriter: (() => void) | undefined;
-		if (this.host.isWriteTask(target) || existing) {
-			const verdict = this.host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree));
-			this.host.worktrees.writers.set(taskId, target);
-			if (existing || (!prior && verdict.isolation)) {
-				isolation = this.host.isolateFor(taskId, target, verdict, existing);
-			} else if (verdict.branch) {
-				this.host.mainWriter = new Promise<void>((resolve) => {
-					releaseMainWriter = () => {
-						this.host.mainWriter = undefined;
-						resolve();
-					};
-				});
+		try {
+			if (this.host.isWriteTask(target) || existing) {
+				const verdict = this.host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree));
+				this.host.worktrees.writers.set(taskId, target);
+				if (existing || (!prior && verdict.isolation)) {
+					isolation = this.host.isolateFor(taskId, target, verdict, existing);
+				} else if (verdict.branch) {
+					this.host.mainWriter = new Promise<void>((resolve) => {
+						releaseMainWriter = () => {
+							this.host.mainWriter = undefined;
+							resolve();
+						};
+					});
+				}
 			}
-		}
-		if (!prior) {
-			const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
-			const started: TaskStart = { at: startedAt, worktree };
-			if (this.host.options.sessionId) {
-				updateTasks(this.host.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
+			if (!prior) {
+				const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
+				const started: TaskStart = { at: startedAt, worktree };
+				if (this.host.options.sessionId) {
+					updateTasks(this.host.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
+				}
+				pending.started = started;
 			}
-			pending.started = started;
+			return { member, startedAt, prior, isolation, releaseMainWriter };
+		} catch (error) {
+			if (isolation.isolation) {
+				await this.host.releaseWorktree(target).catch(() => {});
+			}
+			this.host.worktrees.writers.delete(taskId);
+			releaseMainWriter?.();
+			throw error;
 		}
-		return { member, startedAt, prior, isolation, releaseMainWriter };
 	}
 
 	private composeTaskPrompt(
@@ -674,9 +685,11 @@ export class TaskController {
 		this.host.pending.delete(taskId);
 		const assigned = this.host.assignedTasks.get(taskId);
 		const alreadyReportedDone = assigned?.reportedDone === true;
+		// 成员已用 report(done) 提交正式交付物时，原回合末尾的礼貌回复不得覆盖交付正文。
+		const effectiveReply = alreadyReportedDone && assigned?.lastReportText?.trim() ? assigned.lastReportText : reply;
 		if (assigned && !error) {
 			assigned.state = "pending_review";
-			if (reply.trim()) assigned.lastReportText = reply;
+			if (!alreadyReportedDone && reply.trim()) assigned.lastReportText = reply;
 			this.saveAssignedTasks();
 		} else if (assigned && error) {
 			assigned.lastReportText = `失败：${error}`;
@@ -689,13 +702,13 @@ export class TaskController {
 			taskId,
 			member: target,
 			task: text,
-			reply,
+			reply: effectiveReply,
 			error,
 			startedAt,
 			finishedAt,
 			sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
 			selfEdits: this.host.planState.selfEditCount,
-			outcome,
+			outcome: alreadyReportedDone && effectiveReply !== reply ? { ...outcome, text: effectiveReply } : outcome,
 			cleanupWarning,
 		});
 		let reportError: string | undefined;
@@ -875,26 +888,32 @@ export class TaskController {
 			}
 			this.host.worktrees.writers.delete(taskId);
 			releaseMainWriter?.();
-			if (cancellation.signal.aborted && !this.host.stopped && this.host.tracker.get(target)?.taskId === taskId) {
-				this.host.tracker.finish(target, "cancelled");
+			if (
+				(cancellation.signal.aborted || pending.settledByFinish) &&
+				!this.host.stopped &&
+				this.host.tracker.get(target)?.taskId === taskId
+			) {
+				this.host.tracker.finish(target, cancellation.signal.aborted ? "cancelled" : undefined);
 			}
 		}
-		if (!active()) return;
-		this.settleTaskOutcome({
-			taskId,
-			pending,
-			reportPath,
-			startedAt,
-			memberRole,
-			memberDepartment,
-			memberModel,
-			beforeUsage,
-			isolation,
-			beforeMainTree,
-			outcome,
-			cleanupWarning,
-			retries,
-		});
+		if (active() && !pending.settledByFinish) {
+			this.settleTaskOutcome({
+				taskId,
+				pending,
+				reportPath,
+				startedAt,
+				memberRole,
+				memberDepartment,
+				memberModel,
+				beforeUsage,
+				isolation,
+				beforeMainTree,
+				outcome,
+				cleanupWarning,
+				retries,
+			});
+		}
+		if (this.host.stopped || this.host.closing || cancellation.signal.aborted) return;
 		for (const otherId of [...this.host.concurrentTasks]) {
 			const otherPending = this.host.pending.get(otherId);
 			if (!otherPending || otherPending.target !== target) continue;

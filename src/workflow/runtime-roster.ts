@@ -483,6 +483,14 @@ export class RosterController {
 					updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !stopped.has(taskId)));
 				}
 				this.host.cancelTasks(targets);
+				let removedAssigned = false;
+				for (const [id, rec] of this.host.assignedTasks) {
+					if (stopped.has(id) || (targets.has(rec.target) && (rec.state === "active" || rec.state === "queued"))) {
+						this.host.assignedTasks.delete(id);
+						removedAssigned = true;
+					}
+				}
+				if (removedAssigned) this.host.saveAssignedTasks();
 				cancelled = stopped.size;
 			} finally {
 				release();
@@ -493,6 +501,7 @@ export class RosterController {
 				await this.host.releaseWorktree(name);
 				const state = this.host.tracker.get(name)?.state;
 				if (state === "running" || state === "stuck" || state === "waiting") this.host.tracker.finish(name, "已停止", true);
+				await this.host.syncMemberContext(name, true).catch(() => {});
 			}));
 			if (this.host.stopped) throw new Error("steward 已关闭");
 			const failures = results.flatMap((result, index) => result.status === "rejected"

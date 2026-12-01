@@ -647,3 +647,153 @@ await check("task-model/bug4-concurrent-reviewer：忙碌审查员的第二条�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/bug5-finish-before-turn-end：原回合结束前已验收结单时，事后普通回复不得覆写报告或补发重复回执", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-bug5-finish-"));
+	try {
+		buildSampleTeam(dir);
+		const bossMsgs = [];
+		const entered = Promise.withResolvers();
+		const holdTurn = Promise.withResolvers();
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-bug5", deliverToBoss: (text) => bossMsgs.push(text) });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			entered.resolve();
+			await holdTurn.promise;
+			return { status: "done", text: "好的，已提交完毕，请查收" };
+		};
+		rt.start();
+		const handler = rt.pool.eventHandlers[0];
+
+		const t1 = await rt.createTask("w1", "修复主题切换闪烁");
+		await entered.promise;
+
+		// 1) 成员在回合内通过 report(done) 提交正式交付正文。
+		handler("w1", {
+			kind: "report",
+			generation: 1,
+			taskId: t1.taskId,
+			reportKind: "done",
+			escalate: false,
+			text: "正式交付正文：已修复 palette 缓存失效问题并补齐单测",
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		const msgCountBeforeFinish = bossMsgs.length;
+
+		// 2) 上级在原回合尚未退出前就调用 finish_task(done) 验收结单。
+		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "验收通过，改动准确" });
+		assert(fin.ok, `提前结单应成功：${JSON.stringify(fin)}`);
+
+		// 3) 原回合随后自然结束，返回一句普通收尾语。
+		holdTurn.resolve();
+		await rt.settlePending(2000);
+
+		const reportBody = readFileSync(t1.reportPath, "utf8");
+		assert(
+			reportBody.includes("正式交付正文：已修复 palette 缓存失效问题") && reportBody.includes("验收通过，改动准确"),
+			`报告应保留正式交付正文与验收摘要：\n${reportBody}`,
+		);
+		assert(!reportBody.includes("好的，已提交完毕，请查收"), `原回合末尾普通回复不得覆写已验收报告：\n${reportBody}`);
+		assert(bossMsgs.length === msgCountBeforeFinish, `已验收任务不得在原回合结束时补发重复回执：${JSON.stringify(bossMsgs.slice(msgCountBeforeFinish))}`);
+		assert(rt.tracker.get("w1")?.state === "idle", `原回合结束后成员应回到 idle，实际 ${rt.tracker.get("w1")?.state}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/bug6-lock-conflict-mainwriter：prepareTaskWorkspace 账本更新抛错时自动回滚内存主目录写锁，不卡死后续写任务", async () => {
+	const dir = initGitRepo("steward-bug6-lock-");
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-bug6", deliverToBoss: () => {} });
+		const enteredW2 = Promise.withResolvers();
+		rt.pool.runTask = async (name) => {
+			if (name === "w2") enteredW2.resolve();
+			return { status: "done", text: `${name} done` };
+		};
+
+		// 派给 w1：acceptTask 刚写完 tasks.json 后，把 tasks.json 破坏成非法 JSON，
+		// 让 prepareTaskWorkspace 在拿到 mainWriter 锁后调 updateTasks 时抛错。
+		const t1 = await rt.createTask("w1", "首单主目录写任务");
+		writeFileSync(paths.tasks, "{corrupt-json", "utf8");
+		await rt.settlePending(2000);
+		assert(existsSync(t1.reportPath), "失败任务应正常收尾写报告");
+
+		// 恢复 tasks.json，立刻派给 w2：如果 mainWriter 未回滚，w2 会永久卡死。
+		writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks: [] }), "utf8");
+		await rt.createTask("w2", "第二单主目录写任务");
+		const w2Started = await Promise.race([
+			enteredW2.promise.then(() => true),
+			new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+		]);
+		assert(w2Started, "前单账本更新抛错后必须释放 mainWriter，后续主目录写任务不能卡死");
+		await rt.settlePending(2000);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/bug7-stop-clears-tasks：/steward stop 清除已取消的 active/queued 任务并重锚 [TASKS]，同时保留已交卷的 pending_review", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-bug7-stop-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-bug7", deliverToBoss: () => {} });
+		const pushed = [];
+		const origSetContext = rt.pool.setContext.bind(rt.pool);
+		rt.pool.setContext = async (name, ctx) => {
+			pushed.push({ name, state: ctx?.state ?? "" });
+			return origSetContext(name, ctx);
+		};
+		rt.pool.abort = async () => {};
+
+		let blockNext = false;
+		const entered = Promise.withResolvers();
+		rt.pool.runTask = async (name, _text, _timeout, signal) => {
+			if (!blockNext) return { status: "done", text: "已交卷待验收" };
+			entered.resolve(name);
+			await new Promise((resolve) => {
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", resolve, { once: true });
+			});
+			return { status: "failed", text: "", error: "cancelled" };
+		};
+
+		// 1) w1 先完成一条任务 t0（进入 pending_review）。
+		const t0 = await rt.createTask("w1", "已完工等待验收的任务");
+		await rt.settlePending(2000);
+		assert(rt.assignedTasksOf("w1")[0]?.state === "pending_review", "t0 应处于 pending_review");
+
+		// 2) 再给 w1 派两条（t1 active + t2 queued），给 w2 派两条（只有 active + queued）。
+		blockNext = true;
+		const t1 = await rt.createTask("w1", "正在跑的任务");
+		const t2 = await rt.createTask("w1", "排队中的任务");
+		const t3 = await rt.createTask("w2", "w2 正在跑");
+		const t4 = await rt.createTask("w2", "w2 排队中");
+		await entered.promise;
+
+		// 3) stop w1：应清除 t1/t2，保留 t0(pending_review)，并重锚 w1 的 [TASKS]。
+		const stopW1 = await rt.stopWork("w1");
+		assert(stopW1.ok, `stop w1 应成功：${stopW1.message}`);
+		const w1Tasks = rt.assignedTasksOf("w1");
+		assert(w1Tasks.length === 1 && w1Tasks[0].taskId === t0.taskId && w1Tasks[0].state === "pending_review",
+			`stop w1 应只保留 pending_review 的 t0，清除 t1/t2：${JSON.stringify(w1Tasks)}`);
+		const w1State = rt.memberContextOf("w1").state;
+		assert(!w1State.includes(t1.taskId) && !w1State.includes(t2.taskId) && w1State.includes(t0.taskId),
+			`w1 状态块 [TASKS] 不应残留已取消任务：\n${w1State}`);
+
+		// 4) stop w2：无 pending_review，重锚后应恢复「暂时无任务，可保持空闲（idle）。」。
+		const stopW2 = await rt.stopWork("w2");
+		assert(stopW2.ok, `stop w2 应成功：${stopW2.message}`);
+		assert(rt.assignedTasksOf("w2").length === 0, "w2 所有取消任务应清空");
+		const w2State = rt.memberContextOf("w2").state;
+		assert(!w2State.includes(t3.taskId) && !w2State.includes(t4.taskId) && w2State.includes("暂时无任务，可保持空闲（idle）。"),
+			`w2 停止后状态块应恢复空闲提示：\n${w2State}`);
+		assert(pushed.some((p) => p.name === "w2" && p.state.includes("暂时无任务，可保持空闲（idle）。")), "stop 应主动重锚并推送最新状态块给成员");
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
