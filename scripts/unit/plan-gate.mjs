@@ -444,15 +444,15 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	const renderContext = { outputPad: 0 };
 	const summary = hireTool.renderResult(hired, { expanded: false }, theme, renderContext).render(80).join("\n");
 	assert(summary.includes("已入册") && summary.includes("阿岩"), `雇佣摘要应显示结果和成员：${summary}`);
-	const { createTalkTool } = await load("tools/boss/talk.js");
-	const talk = createTalkTool(() => ({
+	const { createCreateTaskTool } = await load("tools/boss/create-task.js");
+	const createTask = createCreateTaskTool(() => ({
 		blockedByDraft: () => undefined,
 		codenameOf: () => "阿岩",
-		talk: async () => ({ taskId: "task-preview", target: "w1", reportPath: "reports/task-preview.md", reply: "" }),
+		createTask: async () => ({ taskId: "task-preview", target: "w1", reportPath: "reports/task-preview.md", reply: "" }),
 	}));
-	const dispatched = await talk.execute("t1", { target: "w1", text: "看仓库" });
-	const collapsed = talk.renderResult(dispatched, { expanded: false }, theme, renderContext).render(80).join("\n");
-	const expanded = talk.renderResult(dispatched, { expanded: true }, theme, renderContext).render(80).join("\n");
+	const dispatched = await createTask.execute("t1", { target: "w1", text: "看仓库" });
+	const collapsed = createTask.renderResult(dispatched, { expanded: false }, theme, renderContext).render(80).join("\n");
+	const expanded = createTask.renderResult(dispatched, { expanded: true }, theme, renderContext).render(80).join("\n");
 	assert(collapsed.includes("阿岩 · task-preview") && !collapsed.includes("reports/"), "派活摘要应保留员工和任务编号");
 	assert(expanded.includes("reports/task-preview.md"), "展开派活结果后应显示报告路径");
 	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "批准与入册一起对外可见");

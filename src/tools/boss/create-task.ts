@@ -52,7 +52,7 @@ export function createCreateTaskTool(
 					content: [
 						{
 							type: "text",
-							text: `已为 ${codename} 创建任务，taskId=${result.taskId}（已同步到其状态块 [TASKS]）。对方提交验收后请核对并调 finish_task 结单。${warnBlock}`,
+							text: `已为 ${codename} 创建任务，taskId=${result.taskId}（已同步到其状态块 [TASKS]，报告将落盘至 ${result.reportPath}）。对方提交验收后请核对并调 finish_task 结单。${warnBlock}`,
 						},
 					],
 					details: { ...result, status: "accepted", codename },

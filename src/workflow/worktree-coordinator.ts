@@ -25,11 +25,15 @@ export class WorktreeCoordinator {
 	/** 成员切入隔离目录前加锁，收到复位确认后才释放。 */
 	private readonly boundWorktrees = new Map<string, () => void>();
 
-	constructor(
-		private readonly cwd: string,
-		private readonly paths: StewardPaths,
-		private readonly pool: RackPool,
-	) {}
+	private readonly cwd: string;
+	private readonly paths: StewardPaths;
+	private readonly pool: RackPool;
+
+	constructor(cwd: string, paths: StewardPaths, pool: RackPool) {
+		this.cwd = cwd;
+		this.paths = paths;
+		this.pool = pool;
+	}
 
 	isBound(member: string): boolean {
 		return this.boundWorktrees.has(member);

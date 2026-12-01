@@ -187,12 +187,22 @@ export class StatusTracker {
 	/** 自上次被注入块消费以来发生过的事件数（注入层据此判断要不要重锚）。 */
 	private revision = 0;
 
+	private readonly paths: StewardPaths;
+	private readonly config: StewardConfig;
+	private readonly onChange: () => void;
+	private readonly onStuck: (status: MemberStatus) => void;
+
 	constructor(
-		private readonly paths: StewardPaths,
-		private readonly config: StewardConfig,
-		private readonly onChange: () => void,
-		private readonly onStuck: (status: MemberStatus) => void,
-	) {}
+		paths: StewardPaths,
+		config: StewardConfig,
+		onChange: () => void,
+		onStuck: (status: MemberStatus) => void,
+	) {
+		this.paths = paths;
+		this.config = config;
+		this.onChange = onChange;
+		this.onStuck = onStuck;
+	}
 
 	start(): void {
 		if (this.timer) return;

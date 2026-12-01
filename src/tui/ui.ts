@@ -116,11 +116,19 @@ export class StewardUI {
 	/** 已排队的重绘（同一时刻只排一个）。 */
 	private renderTimer: ReturnType<typeof setTimeout> | undefined;
 
+	private readonly pi: ExtensionAPI;
+	private readonly runtime: StewardRuntime;
+	private readonly getCtx: () => ExtensionContext | undefined;
+
 	constructor(
-		private readonly pi: ExtensionAPI,
-		private readonly runtime: StewardRuntime,
-		private readonly getCtx: () => ExtensionContext | undefined,
-	) {}
+		pi: ExtensionAPI,
+		runtime: StewardRuntime,
+		getCtx: () => ExtensionContext | undefined,
+	) {
+		this.pi = pi;
+		this.runtime = runtime;
+		this.getCtx = getCtx;
+	}
 
 	get inMode(): boolean {
 		return this.active;
@@ -410,13 +418,23 @@ export class StewardEditor extends CustomEditor {
 export class StewardPanel implements Component {
 	private previews = new Map<string, { end: number; nextFrameAt: number; text: string }>();
 
+	private readonly runtime: StewardRuntime;
+	private readonly theme: Theme;
+	private readonly requestFrame?: () => void;
+	/** boss 这一侧在不在干活：决定状态条右边写「esc 中断」还是「esc 退出」。 */
+	private readonly bossBusy: () => boolean;
+
 	constructor(
-		private readonly runtime: StewardRuntime,
-		private readonly theme: Theme,
-		private readonly requestFrame?: () => void,
-		/** boss 这一侧在不在干活：决定状态条右边写「esc 中断」还是「esc 退出」。 */
-		private readonly bossBusy: () => boolean = () => false,
-	) {}
+		runtime: StewardRuntime,
+		theme: Theme,
+		requestFrame?: () => void,
+		bossBusy: () => boolean = () => false,
+	) {
+		this.runtime = runtime;
+		this.theme = theme;
+		this.requestFrame = requestFrame;
+		this.bossBusy = bossBusy;
+	}
 
 	render(width: number, now = Date.now()): string[] {
 		const paint = (color: string, text: string) => {

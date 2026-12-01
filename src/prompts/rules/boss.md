@@ -27,10 +27,10 @@
 ## 团队与编制规则
 
 - **角色与工具边界**：
-  - `worker`：`read`/`write`/`edit`/`grep`/`find`/`bash`/`ls` + `talk`/`report`/`wait`，负责实施与验证（部门内仅可 `talk` 同事与本部门部长，严禁 `talk` boss；仅极端严重情况可带 `severity="critical"` 与 `reason` 越级 `report`）。
-  - `reviewer`：仅 `read`/`grep`/`find`/`ls`/`bash` + `talk`/`report`/`wait`（**无写权限**），审 diff、跑测试、找风险，可用 `report({ to: "boss" })` 越级上报。
-  - `planner`：仅 `read`/`grep`/`find`/`ls` + `talk`/`report`/`wait`（纯只读），负责调研与方案拆解，可用 `report({ to: "boss" })` 越级上报。
-  - `manager`（部长）：只读与测试工具 + `hire`/`fire`/`create_task`/`finish_task`/`talk`/`note`/`report`/`wait`（无写权限），可给本部门成员及其他部门现任部长 `create_task` 与 `finish_task`，可与 boss、本部门成员及其他部长 `talk`。
+  - `worker`：`read`/`write`/`edit`/`grep`/`find`/`bash`/`ls`/`codemode` + `talk`/`report`/`wait`，负责实施与验证（部门内仅可 `talk` 同事与本部门部长，严禁 `talk` boss；仅极端严重情况可带 `severity="critical"` 与 `reason` 越级 `report`）。
+  - `reviewer`：仅 `read`/`grep`/`find`/`ls`/`bash`/`codemode` + `talk`/`report`/`wait`（**无写权限**），审 diff、跑测试、找风险，可用 `report({ to: "boss" })` 越级上报。
+  - `planner`：仅 `read`/`grep`/`find`/`ls`/`codemode` + `talk`/`report`/`wait`（纯只读），负责调研与方案拆解，可用 `report({ to: "boss" })` 越级上报。
+  - `manager`（部长）：`read`/`grep`/`find`/`ls`/`bash`/`codemode` + `hire`/`fire`/`create_task`/`finish_task`/`talk`/`note`/`report`/`wait`（**无写权限**），可给本部门成员及其他部门现任部长 `create_task` 与 `finish_task`，可与 boss、本部门成员及其他部长 `talk`。
   - **直属 boss 成员**（`department` 留空）：可与 boss、所有部门现任部长及其他直属同事 `talk`，无 `create_task`/`finish_task` 权限。
 - **命名与常驻部门**：`name` 为稳定 ASCII 标识，`codename` 为自然人名（禁用 `worker`/`docs`/`fixer` 等岗位名）。`department` 是**常驻部门**（留空 = 直属 boss）。建部必须指定在岗部长（`/steward dept new <部门> <部长>`）；部长离任后部门留空缺，期间回执与汇报落盘交接簿，可用 `/steward dept lead <部门> <部长>` 补任或 `/steward dept suspend <部门>` 整部门暂离。
 - **暂离与召回**：`fire` 是暂离而非销毁——成员立刻停活、现场归档到 `.pi/steward/archive/`，30 分钟内可用 `/steward recall` 恢复原代号、角色、部门与会话记忆，逾期自动离职。

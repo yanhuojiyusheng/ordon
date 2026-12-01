@@ -275,7 +275,10 @@ export class StewardRuntime {
 	 */
 	private target: string | undefined;
 
-	constructor(private readonly options: StewardRuntimeOptions) {
+	private readonly options: StewardRuntimeOptions;
+
+	constructor(options: StewardRuntimeOptions) {
+		this.options = options;
 		this.cwd = options.cwd;
 		this.paths = stewardPaths(options.cwd);
 		this.config = loadConfig(this.paths);

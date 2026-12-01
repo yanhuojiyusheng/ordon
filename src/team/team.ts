@@ -7,12 +7,12 @@ import { isStaffRole, isThinkingLevel, THINKING_LEVELS, type Department, type Me
 
 /** team.json 结构不合法时抛出。 */
 export class TeamError extends Error {
-	constructor(
-		message: string,
-		readonly path: string,
-	) {
+	readonly path: string;
+
+	constructor(message: string, path: string) {
 		super(`${message} (${path})`);
 		this.name = "TeamError";
+		this.path = path;
 	}
 }
 

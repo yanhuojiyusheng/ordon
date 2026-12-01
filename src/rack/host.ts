@@ -166,12 +166,13 @@ export class RackProcess {
 	/** 排队中的重拉定时器；dispose/彻底放弃时必须清掉，否则关了还拉。 */
 	private respawnTimer: NodeJS.Timeout | undefined;
 
-	constructor(
-		name: string,
-		private readonly cwd: string,
-		private readonly codemode = true,
-	) {
+	private readonly cwd: string;
+	private readonly codemode: boolean;
+
+	constructor(name: string, cwd: string, codemode = true) {
 		this.name = name;
+		this.cwd = cwd;
+		this.codemode = codemode;
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -674,7 +675,11 @@ export class RackPool implements Host {
 	readonly eventHandlers: Array<(member: string, event: RackEvent) => void> = [];
 	private seq = 0;
 
-	constructor(private readonly options: HostOptions) {}
+	private readonly options: HostOptions;
+
+	constructor(options: HostOptions) {
+		this.options = options;
+	}
 
 	/**
 	 * 派活 id → 等它 settled 的回调。

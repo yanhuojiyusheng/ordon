@@ -76,10 +76,13 @@ const MAX_DEPTH = 64;
 export const MAX_TRACKED_SESSIONS = 8;
 
 class LongString {
-	constructor(
-		readonly length: number,
-		readonly hash: string,
-	) {}
+	readonly length: number;
+	readonly hash: string;
+
+	constructor(length: number, hash: string) {
+		this.length = length;
+		this.hash = hash;
+	}
 }
 
 type Snapshot = unknown;

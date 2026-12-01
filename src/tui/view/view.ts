@@ -44,10 +44,13 @@ export class StewardViewController {
 	private suspendDepth = 0;
 	private reopenAfterSuspend = false;
 
-	constructor(
-		readonly feed: ViewFeed,
-		private readonly bridge: ViewHostBridge,
-	) {}
+	readonly feed: ViewFeed;
+	private readonly bridge: ViewHostBridge;
+
+	constructor(feed: ViewFeed, bridge: ViewHostBridge) {
+		this.feed = feed;
+		this.bridge = bridge;
+	}
 
 	/** 视图是否处于打开（或因弹窗临时挂起）状态。 */
 	get isOpen(): boolean {
@@ -168,14 +171,25 @@ export class StewardViewComponent implements Component {
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
 
+	private readonly tui: TUI;
+	private readonly theme: ViewThemeLike;
+	private readonly feed: ViewFeed;
+	private readonly bridge: ViewHostBridge;
+	private readonly onClose: () => void;
+
 	constructor(
-		private readonly tui: TUI,
-		private readonly theme: ViewThemeLike,
-		private readonly feed: ViewFeed,
-		private readonly bridge: ViewHostBridge,
+		tui: TUI,
+		theme: ViewThemeLike,
+		feed: ViewFeed,
+		bridge: ViewHostBridge,
 		replayMessages: readonly ViewMessage[],
-		private readonly onClose: () => void,
+		onClose: () => void,
 	) {
+		this.tui = tui;
+		this.theme = theme;
+		this.feed = feed;
+		this.bridge = bridge;
+		this.onClose = onClose;
 		const cfg = bridge.getViewConfig();
 		this.animator = new MessageAnimator(cfg?.motion === "off" ? "off" : "on");
 		this.animator.setPaused(feed.prefs.paused);

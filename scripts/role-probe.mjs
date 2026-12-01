@@ -66,10 +66,10 @@ try {
 	await send({ type: "hello" });
 
 	for (const [role, expected, forbidden] of [
-		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "report", "wait"], ["write", "edit", "hire", "fire", "talk"]],
-		["planner", ["read", "grep", "find", "ls", "codemode", "report", "wait"], ["write", "edit", "bash", "hire", "talk"]],
-		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "talk", "note", "report", "wait"], ["write", "edit"]],
-		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "report", "wait"], ["hire", "fire", "talk"]],
+		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "talk", "report", "wait"], ["write", "edit", "hire", "fire", "create_task", "finish_task"]],
+		["planner", ["read", "grep", "find", "ls", "codemode", "talk", "report", "wait"], ["write", "edit", "bash", "hire", "fire", "create_task", "finish_task"]],
+		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "finish_task", "talk", "note", "report", "wait"], ["write", "edit"]],
+		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "talk", "report", "wait"], ["hire", "fire", "create_task", "finish_task"]],
 	]) {
 		const name = `probe-${role}`;
 		await send({ type: "spawn", name, cwd: workdir, role, codename: "探针", up: "boss" });

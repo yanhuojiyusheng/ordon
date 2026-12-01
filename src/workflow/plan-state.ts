@@ -29,10 +29,13 @@ export class PlanState {
 	private stallNotes: string[] = [];
 	private consumedRevision = -1;
 
-	constructor(
-		private readonly paths: StewardPaths,
-		private readonly onChange?: () => void,
-	) {}
+	private readonly paths: StewardPaths;
+	private readonly onChange?: () => void;
+
+	constructor(paths: StewardPaths, onChange?: () => void) {
+		this.paths = paths;
+		this.onChange = onChange;
+	}
 
 	/** 只看计划阶段的拦截（草案期 / 已取消）。 */
 	phaseBlock(): string | undefined {

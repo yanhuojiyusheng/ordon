@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import {
 	injectModule,
 	load,
 	loadTeam,
+	root,
 	saveTeam,
 	stewardPaths,
 	writeBoard,
@@ -400,5 +402,39 @@ await check("task-model/fallback：成员未调 report(done) 结束回合时自�
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/rack-strip-types：src/rack/rack.ts 在 Node --experimental-strip-types 模式下能直接启动并应答 hello", async () => {
+	const child = spawn(
+		process.execPath,
+		["--experimental-strip-types", "--no-warnings", join(root, "src/rack/rack.ts")],
+		{ cwd: root, stdio: ["pipe", "pipe", "pipe"] },
+	);
+	let stderr = "";
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk) => { stderr += chunk; });
+	try {
+		const reply = await new Promise((resolve, reject) => {
+			let buf = "";
+			const timer = setTimeout(() => reject(new Error(`rack hello timeout; stderr=${stderr}`)), 10_000);
+			child.stdout.setEncoding("utf8");
+			child.stdout.on("data", (chunk) => {
+				buf += chunk;
+				const idx = buf.indexOf("\n");
+				if (idx >= 0) {
+					clearTimeout(timer);
+					try { resolve(JSON.parse(buf.slice(0, idx))); } catch (err) { reject(err); }
+				}
+			});
+			child.once("exit", (code, signal) => {
+				clearTimeout(timer);
+				reject(new Error(`rack exited early (code=${code}, signal=${signal}); stderr=${stderr}`));
+			});
+			child.stdin.write(`${JSON.stringify({ id: "h1", type: "hello" })}\n`);
+		});
+		assert(reply.ok === true && typeof reply.data?.pid === "number", `rack hello 应返回有效 pid：${JSON.stringify(reply)}`);
+	} finally {
+		child.kill("SIGTERM");
 	}
 });
