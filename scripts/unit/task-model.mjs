@@ -89,16 +89,29 @@ await check("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离
 		assert(d1State.state.includes("老陈") && d1State.state.includes("老周") && d1State.state.includes("苏明"), "直属成员应看见各部长与直属同事");
 		assert(!d1State.state.includes("阿岩") && !d1State.state.includes("林清"), "直属成员不应看见部门内普通成员");
 
-		// 4) 超长任务正文落盘到 .pi/steward/tasks/<taskId>.md 并在 [TASKS] 截断指路
+		// 4) 超长任务正文落盘到 .pi/steward/tasks/<taskId>.md；active 时在 [TASKS] 截断指路，pending_review 后自动折叠为单行摘要
 		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		runtime.pool.runTask = async () => ({ status: "done", text: "ok" });
+		const hold = Promise.withResolvers();
+		const entered = Promise.withResolvers();
+		runtime.pool.runTask = async () => {
+			entered.resolve();
+			await hold.promise;
+			return { status: "done", text: "ok" };
+		};
 		const huge = "超长任务说明。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 7));
 		const res = await runtime.createTask("w1", huge);
-		await runtime.settlePending(2000);
+		await entered.promise;
 		const spilledPath = join(paths.root, "tasks", `${res.taskId}.md`);
 		assert(existsSync(spilledPath) && readFileSync(spilledPath, "utf8") === huge, "超长任务应完整落盘到 tasks/<taskId>.md");
-		const w1Ctx = runtime.memberContextOf("w1").state;
-		assert(w1Ctx.includes(`.pi/steward/tasks/${res.taskId}.md`), `状态块应给出超长任务全文路径：${w1Ctx}`);
+		const w1ActiveCtx = runtime.memberContextOf("w1").state;
+		assert(w1ActiveCtx.includes(`get_task({ taskId: "${res.taskId}" })`) && w1ActiveCtx.includes(`.pi/steward/tasks/${res.taskId}.md`),
+			`active 状态块应给出 get_task 与全文路径：${w1ActiveCtx}`);
+		hold.resolve();
+		await runtime.settlePending(2000);
+		const w1ReviewCtx = runtime.memberContextOf("w1").state;
+		const w1ReviewTasks = w1ReviewCtx.split("[TASKS")[1] ?? "";
+		assert(w1ReviewTasks.includes(`Pending review [pending_review]: ${res.taskId}`) && !w1ReviewTasks.includes("超长任务说明。"),
+			`pending_review 后 [TASKS] 应折叠为单行摘要不再重复灌正文：${w1ReviewCtx}`);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -169,9 +182,10 @@ await check("task-model/authz：create_task / finish_task / talk 完整权限矩
 	try {
 		const { team } = buildSampleTeam(dir);
 
-		// 角色工具集检查：全角色均有 talk，只有 manager 有 create_task / finish_task
+		// 角色工具集检查：全角色均有 talk 与 get_task，只有 manager 有 create_task / finish_task
 		for (const role of ["worker", "reviewer", "planner", "manager"]) {
 			assert(ROLE_TOOLS[role].includes("talk"), `${role} 应拥有 talk 工具`);
+			assert(ROLE_TOOLS[role].includes("get_task"), `${role} 应拥有 get_task 工具`);
 		}
 		assert(ROLE_TOOLS.manager.includes("create_task") && ROLE_TOOLS.manager.includes("finish_task"), "manager 应有 create_task 和 finish_task");
 		for (const role of ["worker", "reviewer", "planner"]) {
@@ -1116,5 +1130,299 @@ await check("task-model/p2-5-rework-recovery-restart-and-reload：隔离返工�
 		await rt4.stopAndWait();
 	} finally {
 		rmSync(dirReload, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态块、Current/Next 游标、finish_task 推进步骤与 get_task 拉全量", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-compact-state-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-compact", deliverToBoss: () => {} });
+		rt.pool.runTask = async () => ({ status: "done", text: "完工提交验收" });
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+
+		// 1) 提交 4 步计划并确认：状态块应为纯 [SECTION]，只展示 Current + Next + Boundaries，且 [TEAM] 只留姓名+完整角色名
+		rt.setTask("完成状态块精简与游标改造");
+		const staged = rt.stageDraft({
+			task: "完成状态块精简与游标改造",
+			approach: "这是一段很长的调研背景，不应重复塞进每轮状态块。".repeat(20),
+			members: [
+				{ name: "m_fix", codename: "老周", role: "manager", department: "修复部", responsibility: "负责修复" },
+				{ name: "m_rev", codename: "老陈", role: "manager", department: "审查部", responsibility: "负责审查" },
+			],
+			steps: [
+				{ title: "实现游标", owner: "m_fix", done: "planContext 只输出 Current 和 Next" },
+				{ title: "补齐 get_task", owner: "m_rev", done: "boss 和成员都可拉完整列表" },
+				{ title: "精简 TEAM", owner: "boss" },
+				{ title: "全量单测", owner: "boss" },
+			],
+			acceptance: "四门禁全绿",
+			boundaries: "永不 push；不碰 node_modules/",
+		});
+		assert(staged.ok, `stageDraft 应成功：${staged.ok ? "" : staged.message}`);
+		assert(rt.confirmDraft().ok, "confirmDraft 应成功");
+
+		const s1 = rt.stewardState();
+		assert(s1, "应生成 boss 状态块");
+		assert(!s1.state.includes("<objective>") && !s1.state.includes("</PLAN>") && !s1.state.includes("<board>"), `状态块不应含 XML 标签：\n${s1.state}`);
+		assert(s1.state.includes("[GOAL]\n完成状态块精简与游标改造"), "应有唯一 [GOAL]");
+		assert(s1.state.includes("[TASKS 0/4 done]"), `应统一使用 [TASKS] 游标：\n${s1.state}`);
+		assert(s1.state.includes("Current: step-1 · 实现游标 @老周"), `步骤负责人应解析为代号：\n${s1.state}`);
+		assert(s1.state.includes("Next: step-2 · 补齐 get_task @老陈"), `应展示 Next：\n${s1.state}`);
+		assert(!s1.state.includes("全量单测") && s1.state.includes("2 other tasks omitted"), `后续步骤应折叠：\n${s1.state}`);
+		assert(s1.state.includes("Boundaries: 永不 push；不碰 node_modules/"), "应保留压缩边界");
+		assert(s1.state.includes("老周(manager)") && !s1.state.includes("(m_fix)"), `TEAM 应只留姓名+完整角色名：\n${s1.state}`);
+
+		// 2) boss 调 finish_task({ taskId: "step-1" }) 推进计划游标
+		const finStep = await rt.finishTask("boss", "step-1", { outcome: "done", summary: "已完成" });
+		assert(finStep.ok && finStep.taskId === "step-1", `finish_task 应支持推进计划步骤：${JSON.stringify(finStep)}`);
+		const s2 = rt.stewardState();
+		assert(s2.state.includes("[TASKS 1/4 done]") && s2.state.includes("Current: step-2") && s2.state.includes("Next: step-3"),
+			`推进后游标应移到 step-2/step-3：\n${s2.state}`);
+		assert(s2.scope !== s1.scope, "推进步骤后 scope 应变化以触发重锚");
+
+		// 3) 派一条成员工单并完工进入 pending_review：boss 的 [TEAM] 应标出 review=1 与 pending_review
+		const t1 = await rt.createTask("阿岩", "检查边界条件");
+		await rt.settlePending(2000);
+		const s3 = rt.stewardState();
+		assert(s3.state.includes("review=1") && s3.state.includes(`pending_review: ${t1.taskId}`),
+			`boss 状态块应提示待验收工单：\n${s3.state}`);
+
+		// 4) get_task() 拉取完整计划 + 工单列表，及按 taskId 查单条详情
+		const fullAll = rt.getTaskText();
+		assert(fullAll.includes("[x] step-1") && fullAll.includes("[ ] step-4 · 全量单测") && fullAll.includes(t1.taskId),
+			`get_task() 应返回完整步骤与成员工单：\n${fullAll}`);
+		const step2Detail = rt.getTaskText({ taskId: "step-2" });
+		assert(step2Detail.includes("[TASK step-2]") && step2Detail.includes("boss 和成员都可拉完整列表"), `get_task(step-2) 应返回单步详情：\n${step2Detail}`);
+		const memberTaskDetail = rt.getTaskText({ taskId: t1.taskId });
+		assert(memberTaskDetail.includes(`[TASK ${t1.taskId}]`) && memberTaskDetail.includes("检查边界条件"), `get_task(t1) 应返回成员工单详情：\n${memberTaskDetail}`);
+
+		// 5) 姓名（codename）查找：writeNotes 与 fire 直接传中文姓名生效
+		const notePath = rt.writeNotes("阿岩", "交接笔记内容");
+		assert(notePath.endsWith("w1.md") && rt.readNotes("w1")?.includes("交接笔记内容"), `writeNotes 应支持传中文姓名：${notePath}`);
+		const fired = await rt.fire(["阿青"]);
+		assert(fired.ok && !rt.members().includes("w2"), `fire 应支持传中文姓名：${JSON.stringify(fired)}`);
+
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r2-1-cross-foreground-cancel：跨前台取消在跑工单应被拒；若被异端移除账本，原回合结算不得覆写报告或补发回执", async () => {
+	// A) 双持久化前台（不同 sessionId）：A 在跑，B 尝试取消必须拒绝而非假报成功
+	const dir1 = mkdtempSync(join(tmpdir(), "steward-r2-1a-"));
+	try {
+		buildSampleTeam(dir1);
+		const holdA = Promise.withResolvers();
+		const enteredA = Promise.withResolvers();
+		const rtA = new StewardRuntime({ cwd: dir1, sessionId: "sess-r2-a", deliverToBoss: () => {} });
+		const rtB = new StewardRuntime({ cwd: dir1, sessionId: "sess-r2-b", deliverToBoss: () => {} });
+		rtA.pool.runTask = async () => {
+			enteredA.resolve();
+			await holdA.promise;
+			return { status: "done", text: "A 正常完工" };
+		};
+		const t1 = await rtA.createTask("w1", "A 前台执行中的任务");
+		await enteredA.promise;
+
+		const cancelFromB = await rtB.finishTask("boss", t1.taskId, { outcome: "cancelled", summary: "B 尝试跨前台取消" });
+		assert(!cancelFromB.ok && cancelFromB.message.includes("另一个在线前台会话"), `在线跨前台取消应被拒绝：${JSON.stringify(cancelFromB)}`);
+		assert(rtA.assignedTasksOf("w1").some((r) => r.taskId === t1.taskId), "被拒后账本不应被破坏");
+
+		holdA.resolve();
+		await rtA.settlePending(2000);
+		await rtA.stopAndWait();
+		await rtB.stopAndWait();
+	} finally {
+		rmSync(dir1, { recursive: true, force: true });
+	}
+
+	// B) 一次性无 sessionId 双前台：B 已提前取消并写 failed 报告后，A 完工不得把报告覆写成 done 或补发回执
+	const dir2 = mkdtempSync(join(tmpdir(), "steward-r2-1b-"));
+	try {
+		buildSampleTeam(dir2);
+		const bossMsgsA = [];
+		const holdA = Promise.withResolvers();
+		const enteredA = Promise.withResolvers();
+		const rtA = new StewardRuntime({ cwd: dir2, deliverToBoss: (text) => bossMsgsA.push(text) });
+		const rtB = new StewardRuntime({ cwd: dir2, deliverToBoss: () => {} });
+		rtB.pool.say = async () => {};
+		rtB.pool.insert = async () => "";
+		rtA.pool.runTask = async () => {
+			enteredA.resolve();
+			await holdA.promise;
+			return { status: "done", text: "A 晚到的完工正文" };
+		};
+		const t2 = await rtA.createTask("w1", "一次性会话任务");
+		await enteredA.promise;
+
+		const cancelledByB = await rtB.finishTask("boss", t2.taskId, { outcome: "cancelled", summary: "B 已取消" });
+		assert(cancelledByB.ok, `B 取消应成功：${JSON.stringify(cancelledByB)}`);
+		const reportAfterCancel = readFileSync(t2.reportPath, "utf8");
+		assert(reportAfterCancel.includes("- status: failed") && reportAfterCancel.includes("error: cancelled"), `取消报告应为 failed：\n${reportAfterCancel}`);
+
+		// 放行 A 的原回合：不得把 failed 覆写成 done，也不得发回执给 boss。
+		holdA.resolve();
+		await rtA.settlePending(2000);
+		const reportAfterA = readFileSync(t2.reportPath, "utf8");
+		assert(reportAfterA.includes("- status: failed") && !reportAfterA.includes("A 晚到的完工正文"), `A 晚到结算不得覆写已取消报告：\n${reportAfterA}`);
+		assert(bossMsgsA.length === 0, `A 不得为已取消工单补发完工回执：${JSON.stringify(bossMsgsA)}`);
+		await rtA.stopAndWait();
+		await rtB.stopAndWait();
+	} finally {
+		rmSync(dir2, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r2-2-branch-switch-plan-immutability：完成 step-1 后切回完成前分支，step-1 必须保持 pending 且游标回到 step-1", async () => {
+	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+	const { writePlanEntry, readPlanEntry } = await load("extension/plan-entry.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-2-"));
+	try {
+		buildSampleTeam(dir);
+		const sm = SessionManager.inMemory(dir);
+		const fakePi = { appendEntry: (customType, data) => sm.appendCustomEntry(customType, data) };
+		const fakeCtx = { sessionManager: sm };
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.setTask("分支回滚不可变性验证");
+		assert(rt.stageDraft({
+			task: "分支回滚不可变性验证",
+			members: [],
+			steps: [
+				{ title: "步骤一", owner: "boss" },
+				{ title: "步骤二", owner: "boss" },
+			],
+		}).ok, "stageDraft 应成功");
+		assert(rt.confirmDraft().ok, "confirmDraft 应成功");
+		writePlanEntry(fakePi, { draft: rt.currentDraft, phase: rt.draftPhase });
+		const leafBeforeDone = sm.getLeafId();
+		assert(leafBeforeDone, "确认后应有会话叶子节点");
+
+		// 完成 step-1 并写入新分支记录
+		const fin = await rt.finishTask("boss", "step-1", { outcome: "done" });
+		assert(fin.ok, `finishTask(step-1) 应成功：${JSON.stringify(fin)}`);
+		writePlanEntry(fakePi, { draft: rt.currentDraft, phase: rt.draftPhase });
+		assert(rt.stewardState().state.includes("Current: step-2"), "完成后游标应指向 step-2");
+
+		// 切回完成前的旧分支并恢复
+		sm.branch(leafBeforeDone);
+		const restored = readPlanEntry(fakeCtx);
+		assert(restored?.draft, "切回旧分支应读回旧计划快照");
+		assert(restored.draft.steps[0].status === "pending", `旧分支快照的 step-1 绝不能被原地改成 done：${JSON.stringify(restored.draft.steps)}`);
+		rt.restoreDraft(restored.draft, restored.phase, restored.task);
+		const afterSwitch = rt.stewardState().state;
+		assert(afterSwitch.includes("[TASKS 0/2 done]") && afterSwitch.includes("Current: step-1"), `切回旧分支后游标应回到 step-1：\n${afterSwitch}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r2-3-finish-task-lock-conflict：项目锁冲突时结单必须报错，不写验收报告，重启后仍为 pending_review", async () => {
+	const { acquireProjectLock } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-3-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-r2-3", deliverToBoss: () => {} });
+		rt1.pool.runTask = async () => ({ status: "done", text: "首轮初稿" });
+		const t1 = await rt1.createTask("w1", "修复任务");
+		await rt1.settlePending(2000);
+		assert(rt1.assignedTasksOf("w1")[0]?.state === "pending_review", "t1 应进入 pending_review");
+
+		// 占住项目状态锁，模拟跨进程 SQLite 锁冲突
+		const releaseLock = acquireProjectLock(join(paths.locks, "state.sqlite"), "exclusive");
+		try {
+			const res = await rt1.finishTask("boss", t1.taskId, { outcome: "done", summary: "锁冲突时的验收结论" });
+			assert(!res.ok && res.message.includes("无法写入任务账本"), `锁冲突时结单必须返回失败：${JSON.stringify(res)}`);
+		} finally {
+			releaseLock();
+		}
+		assert(rt1.assignedTasksOf("w1").some((r) => r.taskId === t1.taskId && r.state === "pending_review"), "失败后内存账本不应提前删除工单");
+		assert(!readFileSync(t1.reportPath, "utf8").includes("锁冲突时的验收结论"), "锁冲突失败时不应把验收结论写入报告");
+		await rt1.stopAndWait();
+
+		// 锁释放后重启，仍可正常结单
+		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-r2-3", deliverToBoss: () => {} });
+		rt2.pool.say = async () => {};
+		rt2.pool.insert = async () => "";
+		const fin = await rt2.finishTask("boss", t1.taskId, { outcome: "done", summary: "锁释放后验收通过" });
+		assert(fin.ok, `锁释放后结单应成功：${JSON.stringify(fin)}`);
+		assert(rt2.assignedTasksOf("w1").length === 0, "成功结单后应移除工单");
+		await rt2.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r2-4-normal-rework-recovery：普通（非隔离）工单返工中断后，重启与 /reload 均能恢复并更新报告", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-4-"));
+	try {
+		buildSampleTeam(dir);
+		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-r2-4", deliverToBoss: () => {} });
+		const enteredRework = Promise.withResolvers();
+		let round = 0;
+		rt1.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			round += 1;
+			if (round === 1) return { status: "done", text: "普通任务初稿正文" };
+			enteredRework.resolve();
+			await new Promise((resolve) => {
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", resolve, { once: true });
+			});
+			return { status: "failed", text: "", error: "interrupted" };
+		};
+
+		const t1 = await rt1.createTask("w1", "普通非隔离任务");
+		await rt1.settlePending(2000);
+		assert(readFileSync(t1.reportPath, "utf8").includes("普通任务初稿正文"), "首轮应写出初稿报告");
+
+		const talked = await rt1.sendTalk("boss", "w1", "请把初稿改成终稿");
+		assert(talked.ok, `打回返工应成功：${talked.message}`);
+		await enteredRework.promise;
+		await rt1.stopAndWait();
+
+		// 重开同一会话：必须能恢复普通工单返工并覆写终稿报告
+		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-r2-4", deliverToBoss: () => {} });
+		const prompts = [];
+		rt2.pool.runTask = async (_name, prompt) => {
+			prompts.push(prompt);
+			return { status: "done", text: "普通任务返工终稿正文" };
+		};
+		assert(rt2.hasPausedTasks(), "重启后应检测到中断的普通工单返工");
+		const resumed = rt2.resumeTasks();
+		assert(resumed === 1, `重启应恢复 1 条普通返工任务，实际 ${resumed}`);
+		await rt2.settlePending(2000);
+
+		assert(prompts.length === 1 && prompts[0].includes("请把初稿改成终稿"), `恢复返工应携带原返工指令：${JSON.stringify(prompts)}`);
+		const reportFinal = readFileSync(t1.reportPath, "utf8");
+		assert(reportFinal.includes("普通任务返工终稿正文"), `返工完成后报告应更新为终稿：\n${reportFinal}`);
+		assert(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "恢复完成后应回到 pending_review");
+		await rt2.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r2-5-truncated-goal-get-task：草案生成前新任务目标超长被截断时，get_task() 应返回完整目标全文", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const tailMarker = "末尾关键要求：必须保留全部兼容接口并输出回滚脚本";
+		const longGoal = `${"前置背景描述与上下文细节。".repeat(30)}${tailMarker}`;
+		rt.setTask(longGoal);
+
+		const state = rt.stewardState()?.state ?? "";
+		assert(state.includes("完整目标：get_task()") && !state.includes(tailMarker), `超长目标应在 [GOAL] 截断并提示 get_task()：\n${state}`);
+		const full = rt.getTaskText();
+		assert(full.includes("[GOAL]") && full.includes(tailMarker), `草案尚未生成时 get_task() 必须返回完整目标：\n${full}`);
+		const byGoalId = rt.getTaskText({ taskId: "goal" });
+		assert(byGoalId.includes(tailMarker), `get_task({ taskId: "goal" }) 也应返回完整目标：\n${byGoalId}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

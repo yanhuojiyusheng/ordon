@@ -189,13 +189,17 @@ await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager �
 		saveTeam(stewardPaths(dir), team);
 		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const sent = [];
-		runtime.pool.runTask = async (_name, text) => { sent.push(text); return { status: "done", text: "ok" }; };
+		let activeW1State = "";
+		runtime.pool.runTask = async (name, text) => {
+			sent.push(text);
+			if (name === "w1") activeW1State = runtime.memberContextOf("w1").state;
+			return { status: "done", text: "ok" };
+		};
 		runtime.pool.insert = async () => "";
 		await runtime.handleDelegate({ name: "m1", generation: 1 }, events[0]);
 		await runtime.settlePending(1000);
-		const w1State = runtime.memberContextOf("w1").state;
 		assert(sent[0]?.includes("新增任务 "), `manager 派活应发精简触发消息：${sent[0]}`);
-		assert(w1State.includes("[派活契约]") && w1State.includes("L1 export function fetchUser"), `manager 派活应把契约与轮廓送达 worker 状态块：${w1State}`);
+		assert(activeW1State.includes("[派活契约]") && activeW1State.includes("L1 export function fetchUser"), `manager 派活应把契约与轮廓送达 worker 状态块：${activeW1State}`);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
