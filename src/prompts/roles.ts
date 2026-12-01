@@ -65,6 +65,11 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 	const where = dept ? `「${dept}」部门` : "boss 直属";
 	const identity = dept ? `你是「${dept}」部门的成员。` : "你是 boss 直属的成员。";
 	const up = upOf(team, member);
+	const talkScope = member.role === "manager"
+		? `你作为「${dept}」部长，可与 boss、本部门所有成员以及其他部门现任部长用 talk 交流（不建工单）；正式派活用 create_task，验收结单用 finish_task。`
+		: !dept
+			? "你是 boss 直属成员，可与 boss、各部门现任部长及其他直属同事用 talk 交流（不建工单）；你没有 create_task / finish_task 权限。"
+			: `你是「${dept}」部门成员，只能与本部门同事及本部门部长用 talk 交流，严禁直接 talk boss；向上级汇报或交卷请用 report。`;
 	const roleRules = member.role !== "boss" && Object.hasOwn(ROLE_RULES, member.role)
 		? `${ROLE_RULES[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
 		: "";
@@ -76,10 +81,11 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 		where,
 		identity,
 		up,
+		talkScope,
 		roleRules,
 	};
 	const rules = MEMBER_RULES.replace(
-		/\{\{(name|codename|role|department|where|identity|up|roleRules)\}\}/g,
+		/\{\{(name|codename|role|department|where|identity|up|talkScope|roleRules)\}\}/g,
 		(_match, key: keyof typeof values) => values[key],
 	);
 	const lines = [rules];
