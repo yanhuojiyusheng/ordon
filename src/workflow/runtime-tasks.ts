@@ -653,6 +653,7 @@ export class TaskController {
 		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[] } = {},
 	): Promise<TalkResult> {
 		this.host.reload();
+		if (!text.trim()) throw new Error("任务正文不能为空");
 		assertSafeName(target, "member name");
 		if (!this.host.team.members[target]) {
 			const known = Object.keys(this.host.team.members).join(", ") || "(none)";

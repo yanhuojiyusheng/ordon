@@ -1803,3 +1803,73 @@ await check("task-model/r2-5-truncated-goal-get-task：草案生成前新任务�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空正文原样落盘", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-empty-body-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.start();
+		const ledgerCount = () => rt.assignedTasksOf("w1").length;
+		const diskTaskIds = () => {
+			if (!existsSync(paths.assignedTasks)) return [];
+			return JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks.map((t) => t.taskId);
+		};
+
+		// 1) boss 直派纯空白正文：必须可读拒绝，账本与 tasks.json 零新增。
+		const before = ledgerCount();
+		let rejected = "";
+		try {
+			await rt.createTask("w1", "   ");
+		} catch (error) {
+			rejected = error.message;
+		}
+		assert(rejected.includes("任务正文不能为空"), `空白正文应被可读拒绝，实际 ${JSON.stringify(rejected)}`);
+		assert(ledgerCount() === before, `空白正文不得进账本，实际 ${before} -> ${ledgerCount()}`);
+		assert(diskTaskIds().length === 0, `空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`);
+
+		// 2) 聚焦成员的直聊入口走同一套校验。
+		rt.focusOn("w1");
+		let sayRejected = "";
+		try {
+			await rt.sayFocused("\t  \n");
+		} catch (error) {
+			sayRejected = error.message;
+		}
+		assert(sayRejected.includes("任务正文不能为空"), `sayFocused 空白正文应被拒，实际 ${JSON.stringify(sayRejected)}`);
+		assert(ledgerCount() === before, `sayFocused 空白正文不得进账本，实际 ${before} -> ${ledgerCount()}`);
+		assert(diskTaskIds().length === 0, `sayFocused 空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`);
+
+		// 3) 纯空白笔记不写盘、不覆盖已有内容、不产生空文件。
+		let noteRejected = "";
+		try {
+			rt.writeNotes("w1", "   ");
+		} catch (error) {
+			noteRejected = error.message;
+		}
+		assert(noteRejected.includes("笔记内容不能为空"), `空白笔记应被拒，实际 ${JSON.stringify(noteRejected)}`);
+		const notePath = join(paths.notes, "w1.md");
+		assert(!existsSync(notePath), `空白笔记不得产生文件：${notePath}`);
+		rt.writeNotes("w1", "交接笔记：先看 src/index.ts");
+		assert(readFileSync(notePath, "utf8") === "交接笔记：先看 src/index.ts", "正常笔记应原样落盘");
+		try {
+			rt.writeNotes("w1", "  \n \t ");
+		} catch {
+			// 已断言拒绝文案，这里只验证不覆盖。
+		}
+		assert(readFileSync(notePath, "utf8") === "交接笔记：先看 src/index.ts", `空白笔记不得覆盖已有内容，实际 ${JSON.stringify(readFileSync(notePath, "utf8"))}`);
+
+		// 4) 对照组：首尾有空白但内容非空，照旧受理且落盘正文逐字节等于传入值。
+		const body = "  改 A  边界测试  ";
+		const task = await rt.createTask("w1", body);
+		const stored = rt.assignedTasksOf("w1").find((t) => t.taskId === task.taskId);
+		assert(task.taskId !== undefined && stored !== undefined, "非空正文应正常建单");
+		assert(stored.text === body, `落盘正文必须原样保留（不做 trim），实际 ${JSON.stringify(stored?.text)}`);
+		assert(diskTaskIds().includes(task.taskId), "非空正文应进任务账本");
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

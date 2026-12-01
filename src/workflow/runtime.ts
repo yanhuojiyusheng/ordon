@@ -910,6 +910,7 @@ export class StewardRuntime {
 
 	writeNotes(name: string, content: string): string {
 		this.reload();
+		if (!content.trim()) throw new Error("笔记内容不能为空");
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
 		const path = notesFile(this.paths, resolved);
@@ -1034,6 +1035,7 @@ export class StewardRuntime {
 	async sayFocused(text: string): Promise<TalkResult> {
 		const target = this.target;
 		if (!target) throw new Error("focus 是 boss，不该走 sayFocused");
+		if (!text.trim()) throw new Error("任务正文不能为空");
 		const status = this.tracker.get(target);
 		const taskId = status?.taskId;
 		if (status?.state === "waiting" && taskId && this.pending.get(taskId)?.target === target) {

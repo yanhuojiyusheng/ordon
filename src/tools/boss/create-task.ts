@@ -5,7 +5,7 @@ import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	target: Type.String({ description: "目标成员名（name 或 codename）" }),
-	text: Type.String({ description: "要对方完成的具体任务目标与交付物（无需重复写 board 背景，系统会自动把最新 board 注入成员的状态块）" }),
+	text: Type.String({ minLength: 1, description: "要对方完成的具体任务目标与交付物（无需重复写 board 背景，系统会自动把最新 board 注入成员的状态块）" }),
 	files: Type.Optional(Type.Array(Type.String(), { description: "相关入口文件或目录；系统会自动附带局部符号轮廓与行号" })),
 	context: Type.Optional(Type.String({ description: "已核实的局部调研结论、接口约定或踩坑背景（共享大背景请写到 board 工具）" })),
 	boundaries: Type.Optional(Type.String({ description: "操作边界与禁区（允许改哪里、不准碰什么）" })),
