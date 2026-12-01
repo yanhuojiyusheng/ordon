@@ -6,7 +6,16 @@ import { withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
 
 const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
-const PROJECT_PATHS = [".", ...STATE_PATHS.map((path) => `:(top,exclude,literal)${path}`)];
+/**
+ * 状态目录的完整匹配规则：顶层保留 literal（语义与历史一致），另加一条**文件级** glob
+ * 覆盖任意深度的同名目录（子目录 cwd 下的 `pkg/.pi/steward/`、`pkg/a/.steward/` 等）。
+ *
+ * 匹配规则必须收成**文件级**（glob 末尾再跟一段 `**` 通配文件名）；只写到目录级的写法
+ * 挡不住已跟踪文件，`git status` 仍会漏出 `M pkg/a/.pi/steward/team.json`（实测）。
+ */
+// 正向匹配用："分支里是否含 Steward 状态提交" 的历史守卫也会查嵌套路径（mergeWorktree）。
+const STATE_PATHSPECS = [...STATE_PATHS.map((path) => `:(top,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,glob)**/${path}/**`)];
+const PROJECT_PATHS = [".", ...STATE_PATHS.map((path) => `:(top,exclude,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,exclude,glob)**/${path}/**`)];
 
 /**
  * 并行写任务的 git worktree 隔离。
@@ -251,7 +260,7 @@ export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: s
 		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
 	}
 	// --no-ff 会带入分支的历史，即使状态文件后来被删掉。
-	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHS]);
+	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
 	if (!history.ok) return { ok: false, reason: history.stderr || "读不到 worktree 提交历史" };
 	if (history.stdout) return { ok: false, reason: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。" };
 	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);

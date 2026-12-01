@@ -125,6 +125,78 @@ await check("worktree：分支已有 Steward 状态的历史时拒绝自动合�
 	}
 });
 
+await check("worktree：子目录 cwd 下的嵌套 Steward 状态不进入改动列表与合并提交", () => {
+	const dir = freshRepo("wt-nested-state");
+	// 基线里就已经被跟踪的嵌套状态文件：最容易漏出的一类（pathspec 只排除了仓库顶层）。
+	const trackedNested = ["pkg/a/.pi/steward/team.json", "pkg/a/.steward/board.md"];
+	for (const file of trackedNested) {
+		mkdirSync(join(dir, file, ".."), { recursive: true });
+		writeFileSync(join(dir, file), "baseline tracked state\n");
+	}
+	wt.git(dir, ["add", "--", ...trackedNested], false);
+	wt.git(dir, ["commit", "-q", "-m", "baseline nested state"], false);
+	let record;
+	const listedSorted = (files) => [...files].sort((a, b) => a.localeCompare(b)).join(",");
+	try {
+		record = wt.createWorktree({ root: dir, taskId: "t-nested-state" });
+		// 已跟踪的嵌套状态：在隔离目录里改内容。
+		for (const file of trackedNested) writeFileSync(join(record.path, file), "changed nested state\n");
+		// 未跟踪的嵌套状态：子目录 cwd 下新建。
+		const untrackedNested = ["pkg/.pi/steward/team.json", "pkg/a/.pi/steward/new.json", "pkg/.pi/steward-locks/task.sqlite"];
+		for (const file of untrackedNested) {
+			mkdirSync(join(record.path, file, ".."), { recursive: true });
+			writeFileSync(join(record.path, file), "local state fixture\n");
+		}
+		// 同一目录下用户的真实改动不能被误伤。
+		const userFiles = ["pkg/a/src/a.txt", "pkg/.pi/project-rules.md"];
+		for (const file of userFiles) {
+			mkdirSync(join(record.path, file, ".."), { recursive: true });
+			writeFileSync(join(record.path, file), "user change\n");
+		}
+		const nested = [...trackedNested, ...untrackedNested];
+		// (a)(b)(c)：三种状态（已跟踪改、未跟踪新增、用户真实改动）一次看全。
+		// 本次只排除 Steward 状态目录（.pi/steward、.pi/steward-locks、.steward），
+		// `.pi/` 下的其它文件仍算用户内容，必须照常列出。
+		const listed = wt.listChangedFiles(record.path);
+		assert(listedSorted(listed) === listedSorted(userFiles), `只应列出用户真实改动：${JSON.stringify(listed)}`);
+		assert(listed.includes("pkg/.pi/project-rules.md"), `\`.pi/\` 下非状态目录的文件属用户内容，应被列出：${JSON.stringify(listed)}`);
+		const inspected = wt.mergeStat(record.path, record.base);
+		const preview = `${inspected.summary}\n${inspected.diff}`;
+		assert(userFiles.every((file) => preview.includes(file)), `预览应保留用户真实改动：${preview}`);
+		assert(!nested.some((file) => preview.includes(file)), `预览不该出现嵌套 Steward 状态：${preview}`);
+		assert(!preview.includes("changed nested state") && !preview.includes("local state fixture"), "嵌套状态内容不该进预览");
+		const merged = wt.mergeWorktree(record);
+		assert(merged.ok, `合并应成功：${JSON.stringify(merged)}`);
+		const committed = wt.git(dir, ["diff", "--name-only", record.baseCommit, "HEAD"]).stdout.split("\n").filter(Boolean);
+		assert(userFiles.every((file) => committed.includes(file)), `合并提交应含用户改动：${JSON.stringify(committed)}`);
+		assert(!nested.some((file) => committed.includes(file)), `合并提交不该带嵌套 Steward 状态：${JSON.stringify(committed)}`);
+		// 已跟踪的嵌套状态在主目录回到基线内容：pathspec 只影响后续 add/commit，不重写已有历史。
+		for (const file of trackedNested) assert(readFileSync(join(dir, file), "utf8") === "baseline tracked state\n", `主目录 ${file} 应保留基线内容`);
+		assert(!wt.git(dir, ["status", "--porcelain", "--", ...nested]).stdout, "主目录不该因嵌套状态产生待提交改动");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：分支里含嵌套 Steward 状态提交时也拒绝自动合并", () => {
+	const dir = freshRepo("wt-nested-history");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-nested-history" });
+		const file = "pkg/a/.pi/steward/team.json";
+		mkdirSync(join(record.path, file, ".."), { recursive: true });
+		writeFileSync(join(record.path, file), "nested state fixture\n");
+		wt.git(record.path, ["add", "--", file], false);
+		wt.git(record.path, ["commit", "-m", "nested state fixture"], false);
+		writeFileSync(join(record.path, "README.md"), "keep for review\n");
+		const result = wt.mergeWorktree(record);
+		assert(!result.ok && result.reason.includes("Steward 状态"), `嵌套状态提交也应被历史守卫拦下：${JSON.stringify(result)}`);
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === record.baseCommit, "拒绝后主分支保持原样");
+		assert(existsSync(record.path), "保留工作树供处理");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：冲突时保留现场并上报，不静默丢弃", () => {
 	const dir = freshRepo("wt-conflict");
 	const record = wt.createWorktree({ root: dir, taskId: "t-par-2" });
