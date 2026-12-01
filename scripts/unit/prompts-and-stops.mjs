@@ -101,8 +101,9 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 		for (const name of ["m1", "w1", "r1", "p1"]) {
 			const prompt = rolePrompt(team, team.members[name], paths);
 			assert(!/\{\{[^}]+\}\}/.test(prompt), `${name} 提示词不应包含未展开占位符`);
-			assert(prompt.includes("无变更，沿用本会话前文"), `${name} 提示词应说明去重占位语义`);
+			assert(prompt.includes("[STEWARD ACTIVE]"), `${name} 提示词应说明动态状态块 [STEWARD ACTIVE] 语义`);
 			assert(prompt.includes('kind: "progress"'), `${name} 提示词应强调阶段性发现或进展主动上报`);
+			assert(prompt.includes('kind: "done"'), `${name} 提示词应说明交卷验收流程`);
 			assert(prompt.includes("固定交付模板") || prompt.includes("固定向上汇总模板"), `${name} 提示词应给出明确交付模板`);
 			// 验证模板里声明的要点头能被 summarizeReceipt 精准抽取。
 			const headers = [...prompt.matchAll(/`(结论|改动|改动文件|验证|风险|阻塞|下一步|未决假设)：`/g)].map((m) => m[1]);
@@ -158,7 +159,7 @@ await check("请求归属：同请求号的结论分别回到各自发起人", a
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const replies = [];
 	runtime.pool.insert = async (name, text) => { replies.push({ name, text }); return ""; };
-	runtime.talk = async (_target, _task, _needReply, assigner) => ({ ok: true, taskId: `${assigner}-task` });
+	runtime.createTask = async (_target, _task, assigner) => ({ ok: true, taskId: `${assigner}-task` });
 	try {
 		runtime.start();
 		const handler = runtime.pool.eventHandlers[0];

@@ -66,8 +66,11 @@ await check("H5：没有可接活的成员时，用户的话退回 boss（不扔
 	await runtime.talk("w1", "核对文档链接");
 	await runtime.settlePending();
 	assert(runtime.stewardState()?.state.includes("planned=no"), "直聊和派活都不能把计划标成已确认");
-	assert(prompts[0]?.startsWith("[from user]\n<steward-notes>"), "直聊的首行写用户，交接笔记仍随任务发送");
-	assert(prompts[1]?.startsWith("[from boss]\n<steward-notes>"), "boss 派活的首行写 boss");
+	assert(prompts[0]?.startsWith("[from user]\n新增任务 "), `直聊的首行写用户并指向状态块：${prompts[0]}`);
+	assert(prompts[1]?.startsWith("[from boss]\n新增任务 "), `boss 派活的首行写 boss：${prompts[1]}`);
+	const w1State = runtime.memberContextOf("w1").state;
+	assert(w1State.includes("[NOTES]") && w1State.includes("保留现有标题"), `交接笔记应写入成员状态块 [NOTES]：${w1State}`);
+	assert(w1State.includes("帮我看一下 README") && w1State.includes("核对文档链接"), `两条任务均应出现在成员状态块 [TASKS]：${w1State}`);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

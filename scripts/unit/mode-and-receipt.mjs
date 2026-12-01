@@ -51,16 +51,18 @@ await check("M11：被拒的派活只回「已提交」，管理请求有编号"
 	const { createMemberTools } = await load("tools/member/index.js");
 	const requests = [];
 	const inputs = {
-		talk: { target: "w1", task: "改文档" },
+		create_task: { target: "w1", task: "改文档" },
+		finish_task: { taskId: "t-1" },
+		talk: { target: "w1", text: "补一句说明" },
 		hire: { members: [{ name: "w2" }] },
 		fire: { names: ["w1"] },
 		note: { target: "w1", text: "补上链接" },
 	};
-	const tools = createMemberTools(Object.keys(inputs), 3, "manager", (event) => {
+	const tools = createMemberTools(Object.keys(inputs), 3, "manager", "docs", (event) => {
 		requests.push(event);
 		return true;
 	}, () => {});
-	assert(tools.length === 4, "管理工具应注册四项");
+	assert(tools.length === 6, "管理工具应注册六项");
 	for (const tool of tools) {
 		const result = await tool.execute("call", inputs[tool.name]);
 		const event = requests.at(-1);
@@ -69,13 +71,13 @@ await check("M11：被拒的派活只回「已提交」，管理请求有编号"
 		if (tool.name === "hire") {
 			assert(tool.parameters.properties.members.items.properties.role.enum?.join() === "worker,reviewer,planner", "部长招聘只公开员工角色");
 		}
-		if (tool.name === "talk") {
+		if (tool.name === "create_task") {
 			const { text } = result.content[0];
-			assert(text.includes("已提交给前台") && !text.includes("已派给"), "talk 只能确认请求已提交");
+			assert(text.includes("已提交给前台") && !text.includes("已派给"), "create_task 只能确认请求已提交");
 		}
 	}
 	const { createReportTool } = await load("tools/member/report.js");
-	const reportTool = createReportTool(3, "reviewer", () => false);
+	const reportTool = createReportTool(3, "reviewer", "docs", () => false);
 	assert(reportTool.parameters.properties.to.enum?.join() === "up,boss", "汇报只公开直属上级和 boss 收件人");
 	const report = await reportTool.execute("call", { text: "发现问题", to: "boss" });
 	assert(report.isError && report.details.status === "error", "连接断开时 report 应返回失败");
@@ -168,8 +170,8 @@ await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager �
 		assert(briefText.includes("<steward-map>") && briefText.includes("L1 export function fetchUser"), `应附带目标符号轮廓：${briefText}`);
 
 		const events = [];
-		const [talkTool] = createMemberTools(["talk"], 2, "manager", (event) => { events.push(event); return true; }, () => {});
-		await talkTool.execute("c1", {
+		const [createTaskTool] = createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {});
+		await createTaskTool.execute("c1", {
 			target: "w1",
 			task: "修接口",
 			files: ["src/api.ts"],
@@ -177,7 +179,7 @@ await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager �
 			boundaries: "勿改返回值",
 			verify: "pnpm unit",
 		});
-		assert(events[0]?.files?.[0] === "src/api.ts" && events[0]?.verify === "pnpm unit", "manager talk 应透传结构化字段");
+		assert(events[0]?.files?.[0] === "src/api.ts" && events[0]?.verify === "pnpm unit", "manager create_task 应透传结构化字段");
 
 		const team = loadTeam(stewardPaths(dir));
 		hireMembers(team, stewardPaths(dir), [
@@ -191,7 +193,9 @@ await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager �
 		runtime.pool.insert = async () => "";
 		await runtime.handleDelegate({ name: "m1", generation: 1 }, events[0]);
 		await runtime.settlePending(1000);
-		assert(sent[0]?.includes("[派活契约]") && sent[0]?.includes("L1 export function fetchUser"), `manager 派活应把契约与轮廓送达 worker：${sent[0]}`);
+		const w1State = runtime.memberContextOf("w1").state;
+		assert(sent[0]?.includes("新增任务 "), `manager 派活应发精简触发消息：${sent[0]}`);
+		assert(w1State.includes("[派活契约]") && w1State.includes("L1 export function fetchUser"), `manager 派活应把契约与轮廓送达 worker 状态块：${w1State}`);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -295,9 +299,9 @@ await check("共享事实：成员完工自动沉淀事实并在后续派活注�
 		assert(stored[0]?.summary.includes("verifyToken") && stored[0]?.goal === "抽取鉴权模块", `事实目标与摘要应紧凑：${JSON.stringify(stored[0])}`);
 
 		await runtime.executeTask("t-fact-2", "w2", "对接鉴权中间件", join(paths.reports, "t-fact-2.md"));
-		const promptToW2 = sent.find((entry) => entry.member === "w2")?.prompt ?? "";
-		assert(promptToW2.includes("<steward-facts>") && promptToW2.includes("[阿一 · t-fact-1]") && promptToW2.includes("verifyToken"),
-			`后续成员派活应自动带上共享事实：${promptToW2}`);
+		const w2State = runtime.memberContextOf("w2").state;
+		assert(w2State.includes("[FACTS]") && w2State.includes("[阿一 · t-fact-1]") && w2State.includes("verifyToken"),
+			`后续成员状态块应自动带上共享事实：${w2State}`);
 
 		// 条数与闭合标签保护
 		const many = Array.from({ length: 8 }, (_, idx) => ({
@@ -661,9 +665,15 @@ await check("去重注入：成员连续接活对未变黑板/笔记/事实使�
 		writeFileSync(paths.board, "黑板第一版：保持兼容", "utf8");
 		writeFileSync(notesFile(paths, "w1"), "笔记第一版：别动导出名", "utf8");
 
+		const pushedContexts = [];
 		const sent = [];
 		let failNext = false;
 		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const origSetContext = runtime.pool.setContext.bind(runtime.pool);
+		runtime.pool.setContext = async (member, ctx) => {
+			pushedContexts.push({ member, state: ctx.state, reanchor: ctx.reanchor });
+			return origSetContext(member, ctx);
+		};
 		runtime.pool.runTask = async (_member, prompt) => {
 			sent.push(prompt);
 			if (failNext) {
@@ -673,29 +683,31 @@ await check("去重注入：成员连续接活对未变黑板/笔记/事实使�
 			return { status: "done", text: "结论：已完成一轮改动" };
 		};
 
-		// 第 1 次派活：首次注入全量 board 与 notes。
+		// 第 1 次派活：触发消息精简，board/notes 由动态状态块 [STEWARD ACTIVE] 承载。
 		await runtime.executeTask("t-d1", "w1", "步骤 1", join(paths.reports, "t-d1.md"));
-		assert(sent[0].includes("黑板第一版：保持兼容") && sent[0].includes("笔记第一版：别动导出名"), `首次应注入完整黑板与笔记：${sent[0]}`);
+		assert(sent[0].includes("新增任务 t-d1") && !sent[0].includes("黑板第一版"), `派活触发消息应保持精简：${sent[0]}`);
+		const state1 = runtime.memberContextOf("w1").state;
+		assert(state1.includes("黑板第一版：保持兼容") && state1.includes("笔记第一版：别动导出名"), `状态块应注入完整黑板与笔记：${state1}`);
 
-		// 第 2 次派活：board/notes 未变应去重占位；t-d1 写入的新 fact 首次出现应全文注入。
+		// 第 2 次派活：t-d1 写入的新 fact 自动进入状态块 [FACTS]。
 		await runtime.executeTask("t-d2", "w1", "步骤 2", join(paths.reports, "t-d2.md"));
-		assert(sent[1].includes(BOARD_UNCHANGED_MARKER) && !sent[1].includes("黑板第一版：保持兼容"), `未变黑板应去重占位：${sent[1]}`);
-		assert(sent[1].includes(NOTES_UNCHANGED_MARKER) && !sent[1].includes("笔记第一版：别动导出名"), `未变笔记应去重占位：${sent[1]}`);
-		assert(sent[1].includes("<steward-facts>") && sent[1].includes("t-d1"), `新增事实应首次全文注入：${sent[1]}`);
+		const state2 = runtime.memberContextOf("w1").state;
+		assert(state2.includes("[FACTS]") && state2.includes("t-d1"), `新增事实应进入状态块 [FACTS]：${state2}`);
 
-		// 第 3 次派活：board 改动 + 任务失败 —— 本轮看到新 board，但因失败不提交指纹。
+		// 第 3 次派活：board 改动后动态状态块自动读取最新 board，无需在任务正文里重复夹带。
 		writeFileSync(paths.board, "黑板第二版：新增限制", "utf8");
 		failNext = true;
 		await runtime.executeTask("t-d3", "w1", "步骤 3", join(paths.reports, "t-d3.md"));
-		assert(sent[2].includes("黑板第二版：新增限制"), `黑板变更后应重新全文注入：${sent[2]}`);
+		assert(pushedContexts.some((c) => c.state.includes("黑板第二版：新增限制")), "黑板变更后状态块应同步最新黑板");
 
-		// 第 4 次派活：由于第 3 次失败未提交指纹，新黑板仍需全文注入。
+		// 第 4 次派活：依然保持最新黑板。
 		await runtime.executeTask("t-d4", "w1", "步骤 4", join(paths.reports, "t-d4.md"));
-		assert(sent[3].includes("黑板第二版：新增限制"), `失败轮不应污染指纹，下次仍应全文注入新黑板：${sent[3]}`);
+		assert(runtime.memberContextOf("w1").state.includes("黑板第二版：新增限制"), "后续状态块持续读取最新黑板");
 
-		// 纯函数直测：facts 未变时输出 FACTS_UNCHANGED_MARKER，换代（generation 变化）时清空指纹重注全文。
+		// 纯函数直测：composeMemberContext 的去重占位与换代重注逻辑仍可用。
 		const first = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 A", generation: 1 });
 		const second = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 B", generation: 1, previous: first.next });
+		assert(second.text.includes(BOARD_UNCHANGED_MARKER) && second.text.includes(NOTES_UNCHANGED_MARKER), `未变黑板/笔记应使用轻量占位：${second.text}`);
 		assert(second.text.includes(FACTS_UNCHANGED_MARKER) && !second.text.includes("F1"), `未变事实应使用轻量占位：${second.text}`);
 		const nextGen = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 C", generation: 2, previous: second.next });
 		assert(nextGen.text.includes("B1") && nextGen.text.includes("N1") && nextGen.text.includes("F1"), `换代后应重新注入全部上下文：${nextGen.text}`);
@@ -746,9 +758,9 @@ await check("会话压缩：/steward compact 拒绝运行中成员，空闲成�
 			return { tokensBefore: 12345, summary: "compacted" };
 		};
 
-		// 先跑一轮写入指纹缓存。
+		// 先跑一轮写入状态块。
 		await runtime.executeTask("t-c1", "w1", "首轮", join(paths.reports, "t-c1.md"));
-		assert(sent[0].includes("共享黑板内容"), "首轮应注入黑板");
+		assert(runtime.memberContextOf("w1").state.includes("共享黑板内容"), "首轮状态块应注入黑板");
 
 		// 运行中拒绝 compact。
 		runtime.tracker.begin("w1", "t-busy");
@@ -771,9 +783,10 @@ await check("会话压缩：/steward compact 拒绝运行中成员，空闲成�
 		assert(notices.at(-1)?.level === "info" && notices.at(-1)?.text.includes("12345"),
 			`命令应回报压缩结果：${JSON.stringify(notices)}`);
 
-		// 压缩后下一次派活必须重新注入完整黑板（而非占位）。
+		// 压缩后下一次派活状态块依然保持完整最新黑板。
 		await runtime.executeTask("t-c2", "w1", "压缩后任务", join(paths.reports, "t-c2.md"));
-		assert(sent[1].includes("共享黑板内容"), `compact 后应重置去重缓存并重注完整黑板：${sent[1]}`);
+		assert(sent[1].includes("新增任务 t-c2"), "压缩后派活应走精简触发消息");
+		assert(runtime.memberContextOf("w1").state.includes("共享黑板内容"), "compact 后状态块仍应包含完整黑板");
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -889,10 +902,10 @@ await check("共享事实：从 git 实测采集 worktree 与主目录真实改�
 		const mainFact = readFacts(paths).find((f) => f.taskId === "t-git-main");
 		assert(mainFact?.touchedFiles?.includes("src/feature.ts"), `主目录任务应记录真实改动文件：${JSON.stringify(mainFact)}`);
 
-		// 后续派活给 w2 时，<steward-facts> 应直接带出改动文件清单。
+		// 后续派活给 w2 时，成员动态状态块 [FACTS] 应直接带出改动文件清单。
 		await runtime.executeTask("t-git-next", "w2", "写测试", join(paths.reports, "t-git-next.md"));
-		const w2Prompt = sent.find((entry) => entry.member === "w2")?.prompt ?? "";
-		assert(w2Prompt.includes("改动文件：src/feature.ts"), `共享事实应向后续成员注入改动文件清单：${w2Prompt}`);
+		const w2State = runtime.memberContextOf("w2").state;
+		assert(w2State.includes("改动文件：src/feature.ts"), `共享事实应向后续成员状态块注入改动文件清单：${w2State}`);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

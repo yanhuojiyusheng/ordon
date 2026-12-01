@@ -310,7 +310,10 @@ await check("worktree：同一轮的写任务各自隔离，后来者等待已�
 	const seen = new Map();
 	const entered = Promise.withResolvers();
 	const release = Promise.withResolvers();
-	const taskName = (text) => text.split(/\r?\n/).at(-1) ?? text;
+	const taskName = (text) => {
+		const match = text.match(/新增任务 (\S+?)(?:（|$)/);
+		return match ? (runtime.assignedTasks.get(match[1])?.text ?? match[1]) : text;
+	};
 	try {
 		runtime.pool.runTask = async (name, text) => {
 			const job = taskName(text);
@@ -359,7 +362,7 @@ await check("worktree：同成员连续接活串行换目录，运行中不能�
 		runtime.writers.set("t-other", "w2");
 		runtime.pool.runTask = async (name, text) => {
 			observed.push({ text, dir: runtime.pool.memberDir(name) });
-			if (text === "[from boss]\nfirst") {
+			if (observed.length === 1) {
 				entered.resolve();
 				await release.promise;
 			}
@@ -427,8 +430,10 @@ await check("继续：会话退出保留任务，原会话手动恢复编号、�
 		assert(restored.resumeTasks() === 2 && restored.resumeTasks() === 0, "继续只恢复原队列一次");
 		await restored.settlePending();
 		assert(observed.length === 2 && observed[0].dir === checkout && observed[1].dir === undefined, "已开始的任务应先在原目录续跑，排队任务随后正常执行");
-		assert(observed[0].text.includes(original.taskId) && observed[0].text.includes("核对工作区"), "恢复指令须标明原任务并保留任务内容");
-		assert(observed[0].text.includes("保留验收产物"), "恢复原任务仍应带上交接笔记");
+		assert(observed[0].text.includes(original.taskId), "恢复指令须标明原任务编号");
+		const restoredState = restored.memberContextOf("w1").state;
+		assert(restoredState.includes("核对工作区"), `恢复原任务状态块须保留任务内容：${restoredState}`);
+		assert(restoredState.includes("保留验收产物"), `恢复原任务状态块应带上交接笔记：${restoredState}`);
 		assert(existsSync(original.reportPath) && existsSync(second.reportPath), "沿用此前的编号交付报告");
 	} finally {
 		await first.stopAndWait();
@@ -1107,7 +1112,7 @@ await check("worktree：talk 显式传 isolate=true 时跳过主目录写者排�
 });
 
 await check("派活预警：并行写任务声明重叠文件或父子目录时返回非阻断警告，同成员或只读成员不误报", async () => {
-	const { createTalkTool } = await load("tools/boss/talk.js");
+	const { createCreateTaskTool } = await load("tools/boss/create-task.js");
 	const dir = freshRepo("wt-file-overlap");
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
@@ -1125,20 +1130,20 @@ await check("派活预警：并行写任务声明重叠文件或父子目录时�
 			return { status: "done", text: "ok" };
 		};
 		// w1 正在改 src/workflow/runtime.ts。
-		const first = await runtime.talk("w1", "修改运行时", false, undefined, undefined, { files: ["./src/workflow/runtime.ts"] });
+		const first = await runtime.createTask("w1", "修改运行时", undefined, undefined, { files: ["./src/workflow/runtime.ts"] });
 		assert(!first.warnings?.length, "首个写任务不应有重叠警告");
 
 		// 同一成员 w1 再排一单同文件：串行执行，不应误报。
-		const sameMember = await runtime.talk("w1", "追加注释", false, undefined, undefined, { files: ["src/workflow/runtime.ts"] });
+		const sameMember = await runtime.createTask("w1", "追加注释", undefined, undefined, { files: ["src/workflow/runtime.ts"] });
 		assert(!sameMember.warnings?.length, "同一成员串行任务不应误报重叠");
 
 		// 只读 reviewer 读同一文件：不改文件，不应误报。
-		const reader = await runtime.talk("r1", "审查运行时", false, undefined, undefined, { files: ["src/workflow/runtime.ts"] });
+		const reader = await runtime.createTask("r1", "审查运行时", undefined, undefined, { files: ["src/workflow/runtime.ts"] });
 		assert(!reader.warnings?.length, "只读成员不应触发写重叠预警");
 
 		// 另一写成员 w2 声明父目录 src/workflow/（与 src/workflow/runtime.ts 重叠）→ 返回非阻断预警。
-		const talkTool = createTalkTool(() => runtime);
-		const toolRes = await talkTool.execute("t-ov", {
+		const createTaskTool = createCreateTaskTool(() => runtime);
+		const toolRes = await createTaskTool.execute("t-ov", {
 			target: "w2",
 			text: "重构工作流目录",
 			files: ["src/workflow/"],
@@ -1154,7 +1159,7 @@ await check("派活预警：并行写任务声明重叠文件或父子目录时�
 		);
 
 		// 另一写成员声明无关目录 docs/README.md → 无警告。
-		const disjoint = await runtime.talk("w2", "更新文档", false, undefined, undefined, { files: ["docs/README.md"] });
+		const disjoint = await runtime.createTask("w2", "更新文档", undefined, undefined, { files: ["docs/README.md"] });
 		assert(!disjoint.warnings?.length, `无关路径不应预警：${JSON.stringify(disjoint.warnings)}`);
 	} finally {
 		hold.resolve();

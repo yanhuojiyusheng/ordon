@@ -65,6 +65,7 @@ const suites = [
 	"subcommands.mjs",
 	"approval.mjs",
 	"prompts-and-stops.mjs",
+	"task-model.mjs",
 	"view.mjs",
 ];
 const domainFiles = readdirSync(new URL("./unit/", import.meta.url)).filter((name) => name.endsWith(".mjs"));

@@ -74,21 +74,22 @@ await check("回执路由：manager 派出的活完工后回执进主管会话�
 		toMember.push({ name, text });
 		return "";
 	};
-	// manager 派活（handleDelegate 会给 talk 带上派活人）。
+	// manager 派活（handleDelegate 会给 createTask 带上派活人）。
 	const sent = [];
-	const originalTalk = runtime.talk.bind(runtime);
-	runtime.talk = async (target, text, needReply, assigner) => {
+	const originalCreateTask = runtime.createTask.bind(runtime);
+	runtime.createTask = async (target, text, assigner, source, brief) => {
 		sent.push({ target, assigner });
-		return originalTalk(target, text, needReply, assigner);
+		return originalCreateTask(target, text, assigner, source, brief);
 	};
-	await runtime.handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "talk-7", target: "w1", task: "改 README" });
+	await runtime.handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "create_task-7", target: "w1", task: "改 README" });
 	assert(sent.length === 1 && sent[0].assigner === "m1", `manager 派活应带上派活人 m1：${JSON.stringify(sent)}`);
 
 	const prompt = await underway.promise;
 	const { lastEventAt, taskId } = runtime.tracker.get("w1");
 	const checkAt = lastEventAt + runtime.config.stallTimeoutMs + 1;
 	try {
-		assert(prompt.startsWith("[from 阿管]\n改 README"), "主管派活用主管的代号作消息前缀");
+		assert(prompt.startsWith(`[from 阿管]\n新增任务 ${taskId}`), `主管派活用主管的代号作消息前缀：${prompt}`);
+		assert(runtime.memberContextOf("w1").state.includes("改 README"), "成员状态块应带上主管派活原文");
 		runtime.tracker.tick(checkAt);
 		runtime.tracker.tick(checkAt + 5_000);
 		const alerts = toMember.filter((r) => r.name === "m1" && r.text.includes("可能卡住") && r.text.includes(taskId));
