@@ -1,19 +1,11 @@
 /**
- * boss 侧的状态块（仿 pi-goal-x 的 `context_with_system` + `LiveTailRetention`）。
+ * boss 与成员侧的动态 `[STEWARD ACTIVE]` 状态块（对标 pi-goal-x compact-v2）。
  *
- * 三个原则，都是为了「不要每个请求都塞一份新的」：
- *
- * 1. **一块、一个位置、一个 run 内冻结**（见 `retention.ts`）。
- *    run 开始时按当时的状态算出块，之后每个请求都在同一位置重放同一份文本——
- *    这样每个请求都是上一个请求的**字面前缀延展**，隐式 prompt cache 能一路命中。
- * 2. **状态真变了才重锚**：成员开始/结束干活、工具跑完、boss 亲自动手、卡死告警。
- *    同一轮工具调用里 boss 连读 20 个文件，块一个字都不变。
- * 3. **没事就不注入**：不在模式里、任务已收尾、没有成员也没有可提醒的事 → 完全不注入。
- *
- * 内容形状参考 pi-goal-x 的 `[PI GOAL …]`：头部写「这是什么」，正文按
- * `[RULES]` / `[TEAM]` / `[BOARD]` / `[NOW]` 分段，用户内容一律 XML 包裹并转义。
- *
- * 这是纯函数模块：输入状态，输出文本，方便单测。
+ * 设计原则：
+ * 1. **统一 `[SECTION]` 段落**：全程只用方括号头分段，不用 XML 双标签，省 token 且视觉一致。
+ * 2. **有界游标 + 按需拉取**：计划步骤与成员任务都只展开 Current + Next，其余折叠并提示 `get_task()` / `board()`。
+ * 3. **一块、一个位置、一个 run 内冻结**（见 `retention.ts`），粗粒度 scope 变化才重锚，保住 prompt cache。
+ * 4. **没事就不注入**：不在模式里、没有成员也没有可提醒的事 → 返回 undefined。
  */
 
 import type { Member, MemberStatus, Team } from "../team/types.js";
@@ -24,37 +16,24 @@ export interface InjectInput {
 	task?: string;
 	/** 在飞的活：taskId → 派给它的原文，用来在 TEAM 行里标「手上是哪条活」。 */
 	tasks?: Map<string, string>;
+	/** 每个成员名下已交卷待验收的任务编号（memberName -> taskIds）。 */
+	pendingReview?: ReadonlyMap<string, readonly string[]>;
 	team: Team;
 	statuses: MemberStatus[];
 	board?: string;
-	/**
-	 * boss 上一轮是否亲自动手改过文件。
-	 *
-	 * 只用于报告计数，**不进注入块**：这类提醒挂一次就永远在，模型很快就会学会忽略它，
-	 * 反而白占 NOW 段。
-	 */
+	/** boss 上一轮是否亲自动手改过文件（只用于报告计数，不进注入块）。 */
 	selfEdit?: { tool: string; path?: string };
 	/** 是否已经出过编制计划（首轮为 false）。 */
 	planned?: boolean;
 	/** 用户取消了当前任务的编制。 */
 	cancelled?: boolean;
-	/**
-	 * 已确认的计划片段（只有 boss 看得到）。
-	 *
-	 * 计划是「谁干什么、按什么步骤」的内部账本：成员按 talk 派给它的那段话干活，
-	 * 不该被 boss 的全局计划绑死，所以这一段只进 boss 的注入块。
-	 */
+	/** 精简后的计划游标段（`planContext` 输出，纯 `[TASKS ...]`，只有 boss 看得到）。 */
 	plan?: string;
 	/** 是否已经收尾（boss 调了 finish）。 */
 	finished?: boolean;
 	/** 卡死告警（来自 StatusTracker）。 */
 	stalls?: string[];
-	/**
-	 * 首批雇佣申请的状态。
-	 *
-	 * `pending` = 已提交、等用户批准：这时只许调研与修订计划，不许实施；
-	 * `rejected` = 用户拒了：连申请都没有，得先改计划再重交。
-	 */
+	/** 首批雇佣申请的状态。 */
 	approval?: "pending" | "rejected";
 	/** 待批准申请的名单（一句话，已按代号渲染）。 */
 	approvalWho?: string;
@@ -65,28 +44,38 @@ export interface StewardState {
 	state: string;
 	scope: string;
 	reanchor?: boolean;
-	/**
-	 * 钉在对话最前面（系统提示之后），而不是每次追到尾部。
-	 *
-	 * 追尾的后果就是用户抱怨的「请求里还有大量 [STEWARD ACTIVE …]」：每个请求都在
-	 * 历史中段多出一份块。钉到头部后整个对话只有一条状态，run 内重放同一份文本。
-	 */
 	pinned?: boolean;
 }
 
-/** 一段 XML 包裹的载荷，防止用户内容把标签提前闭合。 */
+/** 兼容旧调用点：XML 尖括号转义。 */
 export function escapePromptPayload(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-/** 黑板注入上限：超出就截断并让 boss 自己去读文件。 */
-export const BOARD_MAX_CHARS = 800;
-/** 成员状态块里单条任务正文上限：超长时落盘到 `.pi/steward/tasks/<taskId>.md` 并指路。 */
-export const MEMBER_TASK_MAX_CHARS = 2400;
+/**
+ * 纯 `[SECTION]` 载荷防逃逸：把行首以 `[` 开头或 XML 闭合标签行缩进，
+ * 防止自由文本伪造顶层 `[NOW]` / `[TASKS]` / `[TEAM]` 分段，同时保留代码里的 `<T>` / `a > b`。
+ */
+export function sanitizeSectionPayload(text: string): string {
+	return text
+		.replace(/\r\n/g, "\n")
+		.split("\n")
+		.map((line) => (/^\s*(?:\[|<\/[A-Za-z])/.test(line) ? `  ${line}` : line))
+		.join("\n");
+}
+
+/** 目标文本内联上限。 */
+export const GOAL_MAX_CHARS = 300;
+/** 黑板注入上限：超出按行边界截断并指路 `board()` / `read .pi/steward/board.md`。 */
+export const BOARD_MAX_CHARS = 600;
+/** 成员状态块里当前任务正文上限：超长时落盘到 `.pi/steward/tasks/<taskId>.md` 并指路 `get_task`。 */
+export const MEMBER_TASK_MAX_CHARS = 1200;
 /** 成员状态块里个人笔记上限。 */
-export const MEMBER_NOTES_MAX_CHARS = 1200;
+export const MEMBER_NOTES_MAX_CHARS = 800;
 /** 每条活在 TEAM 行里只留一句话，够 boss 对上号就行。 */
 const TASK_LINE_MAX = 48;
+/** Next 排队任务单行摘要上限。 */
+const NEXT_TASK_LINE_MAX = 120;
 
 export type TaskLifecycleState = "active" | "queued" | "pending_review";
 
@@ -116,57 +105,127 @@ export interface MemberInjectInput {
 /** 一行文本压成一行并限长。 */
 function oneLine(text: string, limit = TASK_LINE_MAX): string {
 	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+	return flat.length > limit ? `${flat.slice(0, Math.max(1, limit - 1))}…` : flat;
 }
 
-/**
- * 成员一行：谁、干什么、现在什么状态、手上是哪条活。
- *
- * 带上 taskId 是为了让 boss 把 `[reply from 阿岩] (task …)` 对上「这是哪条活的答复」，
- * 不用回翻对话或翻报告文件。
- */
-function memberLine(status: MemberStatus, member: Member | undefined, tasks: Map<string, string>): string {
-	const who = member ? `${member.codename}(${member.name})` : status.name;
-	const where = member ? `${member.role}/${member.department || "boss 直属"}` : "?";
-	// 注入块里只给工具名（报告 M13）：参数可能是密钥/用户内容，而这段每轮都进模型。
-	const doing = status.currentToolName ? ` · 正在 ${status.currentToolName}` : "";
+/** 按行边界截断多行文本（单行超长时才在行内截断），避免腰斩句子。 */
+function truncateLines(text: string, maxChars: number): { text: string; truncated: boolean; totalChars: number } {
+	const normalized = text.replace(/\r\n/g, "\n").trim();
+	const totalChars = normalized.length;
+	if (totalChars <= maxChars) return { text: normalized, truncated: false, totalChars };
+	const lines = normalized.split("\n");
+	const kept: string[] = [];
+	let used = 0;
+	for (const line of lines) {
+		const nextLen = used + (kept.length > 0 ? 1 : 0) + line.length;
+		if (nextLen <= maxChars) {
+			kept.push(line);
+			used = nextLen;
+			continue;
+		}
+		if (kept.length === 0) {
+			kept.push(`${line.slice(0, Math.max(1, maxChars - 1))}…`);
+		}
+		break;
+	}
+	return { text: kept.join("\n"), truncated: true, totalChars };
+}
+
+/** 找出同代号冲突集合：仅当多个成员同名时附加内部 name 消歧。 */
+function duplicateCodenames(members: readonly Member[]): Set<string> {
+	const seen = new Set<string>();
+	const dups = new Set<string>();
+	for (const m of members) {
+		const key = m.codename.trim() || m.name;
+		if (seen.has(key)) dups.add(key);
+		else seen.add(key);
+	}
+	return dups;
+}
+
+function memberLabel(member: Member | undefined, fallbackName: string, dups: ReadonlySet<string>, selfName?: string): string {
+	if (!member) return fallbackName;
+	const code = member.codename.trim() || member.name;
+	const parts: string[] = [];
+	if (dups.has(code)) parts.push(member.name);
+	parts.push(member.role);
+	if (selfName && member.name === selfName) parts.push("你");
+	return `${code}(${parts.join(",")})`;
+}
+
+/** 过滤空闲成员上无具体原因的陈旧 `last task failed` 残留，避免重启后满屏噪音。 */
+function visibleNote(status: MemberStatus): string | undefined {
 	const summary = safeStatusNote(status.note);
-	const note = summary ? ` · ${summary}` : "";
-	const text = status.taskId ? tasks.get(status.taskId) : undefined;
-	const job = status.taskId ? ` · ${status.taskId}${text ? `(${oneLine(text)})` : ""}` : "";
-	return `- ${who} · ${where} · ${status.state}${doing}${job}${note}`;
+	if (!summary) return undefined;
+	if (status.state === "idle" && summary === "last task failed") return undefined;
+	return summary;
 }
 
-/** 有活的成员（running 或 stuck）优先排前面，其余按名字。 */
+/** 有活或有异常的成员优先排前面，其余按名字。 */
 function orderStatuses(statuses: MemberStatus[]): MemberStatus[] {
-	const weight = (s: MemberStatus): number => (s.state === "running" ? 0 : s.state === "stuck" ? 1 : s.state === "dead" ? 2 : 3);
+	const weight = (s: MemberStatus): number => (s.state === "running" ? 0 : s.state === "waiting" ? 1 : s.state === "stuck" ? 2 : s.state === "dead" ? 3 : 4);
 	return [...statuses].sort((a, b) => weight(a) - weight(b) || a.name.localeCompare(b.name));
 }
 
+function formatBossTeam(
+	team: Team,
+	statuses: MemberStatus[],
+	tasks: Map<string, string>,
+	pendingReview: ReadonlyMap<string, readonly string[]> | undefined,
+): string {
+	const members = Object.values(team.members);
+	const dups = duplicateCodenames(members);
+	const byStatus = new Map(statuses.map((s) => [s.name, s]));
+	const ordered = orderStatuses(
+		members.map((m) => byStatus.get(m.name) ?? ({ name: m.name, state: "idle", lastEventAt: 0 } satisfies MemberStatus)),
+	);
+
+	const activeLines: string[] = [];
+	const idleByDept = new Map<string, string[]>();
+
+	for (const status of ordered) {
+		const member = team.members[status.name];
+		const dept = member?.department?.trim() || "直属";
+		const reviews = pendingReview?.get(status.name) ?? [];
+		const note = visibleNote(status);
+		const needsDetail = status.state !== "idle" || Boolean(status.taskId) || reviews.length > 0 || Boolean(note);
+		if (!needsDetail) {
+			const list = idleByDept.get(dept) ?? [];
+			list.push(memberLabel(member, status.name, dups));
+			idleByDept.set(dept, list);
+			continue;
+		}
+		const who = memberLabel(member, status.name, dups);
+		const doing = status.currentToolName ? ` · 正在 ${status.currentToolName}` : "";
+		const taskText = status.taskId ? tasks.get(status.taskId) : undefined;
+		const job = status.taskId ? ` · ${status.taskId}${taskText ? `(${oneLine(taskText)})` : ""}` : "";
+		const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
+		const notePart = note ? ` · ${note}` : "";
+		activeLines.push(`- ${who} · ${dept} · ${status.state}${doing}${job}${reviewPart}${notePart}`);
+	}
+
+	const idleLines: string[] = [];
+	for (const [dept, names] of idleByDept) {
+		idleLines.push(`${dept} idle: ${names.join(" ")}`);
+	}
+	return [...activeLines, ...idleLines].join("\n");
+}
+
 /**
- * 拼出这一轮的状态块；返回 undefined 表示「这一轮没什么好说的，别注入」。
- *
- * 形状：
- * ```
- * [STEWARD ACTIVE team=N running=M planned=yes/no]
- * <objective>…</objective>
- * [TEAM]
- * - 阿岩(yan) · reviewer/docs · running · 正在 bash · t-2026…(核对 README 的错字)
- * [BOARD]
- * <board>…</board>
- * [NOW]
- * 按已确认的计划执行，完成并验收后调用 finish。
- * ```
+ * 拼出这一轮的 boss 状态块；返回 undefined 表示「这一轮没什么好说的，别注入」。
  */
 export function buildStewardState(input: InjectInput): StewardState | undefined {
 	const { team, statuses } = input;
 	const members = Object.values(team.members);
 	const running = statuses.filter((s) => s.state === "running").length;
 	const stalled = (input.stalls ?? []).filter(Boolean);
-	// 收尾之后只剩「确认收尾」这一句，不再催活。
+	const reviewCount = input.pendingReview
+		? [...input.pendingReview.values()].reduce((sum, list) => sum + list.length, 0)
+		: 0;
+
 	if (input.finished) {
 		return {
-			state: `[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。`,
+			state: "[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。",
 			scope: "finished",
 		};
 	}
@@ -176,79 +235,77 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		next.push("当前计划已取消。继续保持只读；要重启任务，先用 propose_plan 交新草案并等用户确认。");
 	} else if (!input.planned) {
 		next.push(
-			"草案期：hire / create_task 被拦着，write / edit 也被拦。bash 还能用：命令一律套进只读沙箱跑（git log / rg / ls / pnpm typecheck 照常出结果，但写不动文件）。先把情况和资料摸清（先调研），然后出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan 交上去等用户确认。",
+			"草案期：hire / create_task 与 write / edit 被拦，bash 走只读沙箱。先调研摸清情况，再调 propose_plan 提交编制计划（要谁、各干什么、分几步、怎么验收）等用户确认。",
 		);
 	}
 	if (!input.cancelled && members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
-				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准之前：只做只读调研，可以修订并重交计划；不要实施计划、不要派活、不要调 finish。用户在审批框同意、成员入册后，你就可以亲自执行计划里的任何环节。`,
+				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准前仅做只读调研或修订计划，不要实施、派活或 finish。`,
 			);
 		} else if (input.approval === "rejected") {
-			next.push(
-				"首批雇佣申请被用户拒了，团队仍为空。问清用户不满意的地方，改编制计划后重新 propose_plan 并 hire 提交新申请——不要绕过审批自己开工。",
-			);
+			next.push("首批雇佣申请被用户拒了，团队仍为空。问清原因后改计划重交 propose_plan 并 hire，不要绕过审批开工。");
 		} else if (input.planned && input.task) {
-			next.push("计划已确认，团队仍为空。若计划缺少拟聘成员，先补全编制并重新提交确认。按已确认的计划调用 hire 走首次雇佣审批，成员入册后再实施。");
+			next.push("计划已确认，团队仍为空。若计划缺少拟聘成员，先补全编制并重新提交确认。按已确认计划调用 hire 走首次雇佣审批，成员入册后再实施。");
 		} else if (!input.planned && input.task) {
 			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
 		}
 	} else if (!input.cancelled && input.planned && running === 0) {
-		next.push("按已确认的计划亲自执行或用 create_task 派活，验收结单（finish_task）后调用 finish。");
+		next.push("按已确认计划亲自执行或用 create_task 派活；结单或推进步骤调 finish_task，全部结单后调 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
-	// 没有任何要说的事：不注入，省下这一份的体积与缓存破坏。
 	if (next.length === 0 && members.length === 0 && !input.task) return undefined;
 
 	const lines: string[] = [];
-	// 任务只写在 <objective> 里：头行再抄一遍纯属重复（长任务名还会把头行撑爆）。
-	const flags = [`team=${members.length}`, `running=${running}`, `planned=${input.planned ? "yes" : "no"}`];
+	const flags = [
+		`team=${members.length}`,
+		`running=${running}`,
+		...(reviewCount > 0 ? [`review=${reviewCount}`] : []),
+		`planned=${input.planned ? "yes" : "no"}`,
+	];
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
 
-	if (input.task) lines.push(`<objective>\n${escapePromptPayload(input.task)}\n</objective>`);
+	const taskText = (input.task ?? "").trim();
+	if (taskText) {
+		const goal = truncateLines(taskText, GOAL_MAX_CHARS);
+		const goalHint = goal.truncated ? "\n… [已截断；完整目标：get_task()]" : "";
+		lines.push(`[GOAL]\n${sanitizeSectionPayload(goal.text)}${goalHint}`);
+	}
 
 	if (members.length > 0) {
-		const byStatus = new Map(statuses.map((s) => [s.name, s]));
-		const rows = orderStatuses(
-			members.map((m) => byStatus.get(m.name) ?? ({ name: m.name, state: "idle", lastEventAt: 0 } satisfies MemberStatus)),
-		).map((s) => memberLine(s, team.members[s.name], input.tasks ?? new Map()));
-		lines.push(`[TEAM]\n${rows.join("\n")}`);
+		lines.push(`[TEAM]\n${formatBossTeam(team, statuses, input.tasks ?? new Map(), input.pendingReview)}`);
 	}
 
 	const plan = (input.plan ?? "").trim();
 	if (plan) lines.push(plan);
 
 	const board = (input.board ?? "").trim();
-	// 任务文本原样取：它在 `<objective>` 里原样出现，换了任务块就该重锚。
-	const taskText = (input.task ?? "").trim();
 	if (board) {
-		// 黑板是用户手写的自由文本，可能很长：截断并把「完整版在哪个文件」写清楚，
-		// boss 需要细节时自己 read，而不是每次重锚都带一份全文。
-		const cut = board.length > BOARD_MAX_CHARS;
-		const shown = cut ? `${board.slice(0, BOARD_MAX_CHARS)}…` : board;
-		const hint = cut ? `\n（已截断，完整内容在 .pi/steward/board.md）` : "";
-		lines.push(`[BOARD]\n<board>\n${escapePromptPayload(shown)}${hint}\n</board>`);
+		const cut = truncateLines(board, BOARD_MAX_CHARS);
+		const hint = cut.truncated ? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：board() 或 read .pi/steward/board.md]` : "";
+		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
 	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
 
-	// scope 只包含会影响 boss 决策的粗粒度状态：瞬态 currentToolName 留给新 run 锚定时展示，
-	// 但不纳入 scope，避免后台成员每次切换工具都打断 boss 的 prompt cache 前缀。
+	const reviewSig = input.pendingReview
+		? [...input.pendingReview.entries()]
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([name, ids]) => `${name}:${ids.join(",")}`)
+			.join(";")
+		: "";
 	const scope = [
 		input.cancelled ? "cancelled" : input.planned ? "plan" : "noplan",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		members.map((m) => `${m.name}:${m.role}`).join(","),
-		statuses.map((s) => `${s.name}:${s.state}:${s.taskId ?? ""}:${safeStatusNote(s.note) ?? ""}`).join(","),
-		// 黑板按**内容**取指纹，不能只比长度：等长的编辑（改个名字、换个人派活）
-		// 长度不变，于是 boss 明明改了板、模型看到的还是旧板。
+		statuses.map((s) => `${s.name}:${s.state}:${s.taskId ?? ""}:${visibleNote(s) ?? ""}`).join(","),
+		reviewSig,
 		shortHash(board),
 		shortHash(taskText),
 		shortHash(plan),
 		input.approval ?? "-",
 	].join("|");
 
-	// 采用尾部锚定（非 pinned）：run 开始时锚在当前历史尾部并在 run 内冻结，
-	// 避免把可变状态塞在 index 1 导致整段对话历史的前缀缓存每次状态更新全量失效。
 	return {
 		state: lines.join("\n"),
 		scope,
@@ -275,7 +332,6 @@ export function buildStewardContext(input: InjectInput): string {
  * - 部长（manager）：本部门全员 + 其他所有部门的现任部长；
  * - 部门内普通成员：仅本部门全员（含本部门部长）；
  * - 直属 boss 成员（department === ""）：其他直属 boss 成员 + 所有部门的现任部长。
- * （boss 本身始终单独列在 `[TEAM]` 首行。）
  */
 export function visibleTeamMembersFor(member: Member, team: Team): {
 	peers: Member[];
@@ -307,74 +363,118 @@ export function visibleTeamMembersFor(member: Member, team: Team): {
 	return { peers, otherManagers: [] };
 }
 
-function formatVisiblePeer(m: Member, selfName: string, byStatus: Map<string, MemberStatus>): string {
+function formatPeerInline(m: Member, selfName: string, dups: ReadonlySet<string>, byStatus: Map<string, MemberStatus>): string {
 	const st = byStatus.get(m.name);
 	const state = st?.state ?? "idle";
-	const selfTag = m.name === selfName ? " (你)" : "";
-	const deptTag = m.department ? `/${m.department}` : "/boss直属";
-	const job = st?.taskId ? ` · ${st.taskId}` : "";
-	return `- ${m.codename}(${m.name})${selfTag} · ${m.role}${deptTag} · ${state}${job}`;
+	const label = memberLabel(m, m.name, dups, selfName);
+	const job = st?.taskId ? `·${st.taskId}` : "";
+	return state === "idle" && !job ? label : `${label} ${state}${job}`;
+}
+
+function formatMemberTasks(tasks: readonly MemberTaskEntry[]): string {
+	if (tasks.length === 0) {
+		return "[TASKS]\n暂时无任务，可保持空闲（idle）。";
+	}
+	const active = tasks.filter((t) => t.state === "active");
+	const queued = tasks.filter((t) => t.state === "queued");
+	const review = tasks.filter((t) => t.state === "pending_review");
+
+	const headerFlags = [
+		`active=${active.length}`,
+		...(queued.length > 0 ? [`queued=${queued.length}`] : []),
+		...(review.length > 0 ? [`review=${review.length}`] : []),
+	];
+	const lines = [`[TASKS ${headerFlags.join(" ")}]`];
+
+	const actionable = [...active, ...queued];
+	const [current, next, ...restActionable] = actionable;
+
+	if (current) {
+		const wt = current.worktreeBranch ? ` worktree=${current.worktreeBranch}` : "";
+		lines.push(`Current: ${current.taskId} [${current.state}] from=${current.assignerLabel}${wt}`);
+		const body = truncateLines(current.text, MEMBER_TASK_MAX_CHARS);
+		const indented = sanitizeSectionPayload(body.text)
+			.split("\n")
+			.map((line) => `  ${line}`)
+			.join("\n");
+		lines.push(indented);
+		if (body.truncated) {
+			const fileHint = current.taskFile ? ` 或 read ${current.taskFile}` : "";
+			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
+		}
+	}
+
+	if (next) {
+		lines.push(`Next: ${next.taskId} [${next.state}] from=${next.assignerLabel} · ${oneLine(next.text, NEXT_TASK_LINE_MAX)}`);
+	}
+
+	if (review.length > 0) {
+		lines.push(`Pending review [pending_review]: ${review.map((t) => t.taskId).join(", ")} (awaiting finish_task)`);
+	}
+
+	if (restActionable.length > 0) {
+		lines.push(`${restActionable.length} other tasks omitted. Full list/details: get_task()`);
+	} else if (next || review.length > 0) {
+		lines.push("Full task list/details: get_task()");
+	}
+
+	return lines.join("\n");
 }
 
 /**
- * 拼出非 boss 成员的 `[STEWARD ACTIVE]` 动态状态块。
- *
- * 与 boss 共用 `LiveContext`：整个上下文里永远只留 1 份，新增/结单/改 board 时删老块并在最新位置重锚。
+ * 拼出非 boss 成员的 `[STEWARD ACTIVE]` 动态状态块（纯 `[SECTION]` + Current/Next 游标）。
  */
 export function buildMemberState(input: MemberInjectInput): StewardState {
 	const { member, team, statuses, tasks } = input;
 	const dept = (member.department ?? "").trim();
 	const byStatus = new Map(statuses.map((s) => [s.name, s]));
-	const activeCount = tasks.filter((t) => t.state === "active" || t.state === "pending_review").length;
+	const activeCount = tasks.filter((t) => t.state === "active").length;
+	const reviewCount = tasks.filter((t) => t.state === "pending_review").length;
 
-	const lines: string[] = [];
-	lines.push(`[STEWARD ACTIVE role=${member.role} dept=${dept || "boss直属"} tasks=${activeCount}]`);
-
-	const board = (input.board ?? "").trim();
-	if (board) {
-		const cut = board.length > BOARD_MAX_CHARS;
-		const shown = cut ? `${board.slice(0, BOARD_MAX_CHARS)}…` : board;
-		const hint = cut ? `\n（已截断，完整内容在 .pi/steward/board.md）` : "";
-		lines.push(`[BOARD]\n<board>\n${escapePromptPayload(shown)}${hint}\n</board>`);
-	}
+	const headerFlags = [
+		`role=${member.role}`,
+		`dept=${dept || "直属"}`,
+		`tasks=${activeCount}`,
+		...(reviewCount > 0 ? [`review=${reviewCount}`] : []),
+	];
+	const lines: string[] = [`[STEWARD ACTIVE ${headerFlags.join(" ")}]`];
 
 	const { peers, otherManagers } = visibleTeamMembersFor(member, team);
-	const teamLines: string[] = [`- boss · ${input.bossState ?? "idle"}`];
-	for (const p of peers) teamLines.push(formatVisiblePeer(p, member.name, byStatus));
+	const visibleAll = [...peers, ...otherManagers];
+	const dups = duplicateCodenames(visibleAll);
+	const teamLines: string[] = [`boss: ${input.bossState ?? "idle"}`];
+	if (peers.length > 0) {
+		const groupLabel = dept || "直属";
+		teamLines.push(`${groupLabel}: ${peers.map((p) => formatPeerInline(p, member.name, dups, byStatus)).join(" | ")}`);
+	}
 	if (otherManagers.length > 0) {
-		teamLines.push("其他部门部长：");
-		for (const mgr of otherManagers) teamLines.push(formatVisiblePeer(mgr, member.name, byStatus));
+		teamLines.push(
+			`其他部长: ${otherManagers.map((m) => `${formatPeerInline(m, member.name, dups, byStatus)}/${m.department}`).join(" | ")}`,
+		);
 	}
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
 
+	const board = (input.board ?? "").trim();
+	if (board) {
+		const cut = truncateLines(board, BOARD_MAX_CHARS);
+		const hint = cut.truncated ? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：read .pi/steward/board.md]` : "";
+		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
+	}
+
 	const notes = (input.notes ?? "").trim();
 	if (notes) {
-		const cut = notes.length > MEMBER_NOTES_MAX_CHARS;
-		const shown = cut ? `${notes.slice(0, MEMBER_NOTES_MAX_CHARS)}…` : notes;
-		const hint = cut ? `\n（已截断，完整笔记见 .pi/steward/notes/${member.name}.md）` : "";
-		lines.push(`[NOTES]\n<notes>\n${escapePromptPayload(shown)}${hint}\n</notes>`);
+		const cut = truncateLines(notes, MEMBER_NOTES_MAX_CHARS);
+		const hint = cut.truncated ? `\n… [已截断；完整笔记：read .pi/steward/notes/${member.name}.md]` : "";
+		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
 	const facts = (input.facts ?? "").trim();
 	if (facts) {
-		lines.push(`[FACTS]\n${facts}`);
+		lines.push(`[FACTS]\n${sanitizeSectionPayload(facts)}`);
 	}
 
-	if (tasks.length === 0) {
-		lines.push("[TASKS]\n暂时无任务，可保持空闲（idle）。");
-	} else {
-		const taskBlocks = tasks.map((task) => {
-			const body = task.text.trim();
-			const cut = body.length > MEMBER_TASK_MAX_CHARS;
-			const shown = cut ? `${body.slice(0, MEMBER_TASK_MAX_CHARS)}…` : body;
-			const hint = cut && task.taskFile ? `\n（已截断，完整任务见 ${task.taskFile}）` : "";
-			const wt = task.worktreeBranch ? ` · worktree=${task.worktreeBranch}` : "";
-			return `### ${task.taskId} [${task.state}] from=${task.assignerLabel}${wt}\n<task>\n${escapePromptPayload(shown)}${hint}\n</task>`;
-		});
-		lines.push(`[TASKS]\n${taskBlocks.join("\n\n")}`);
-	}
+	lines.push(formatMemberTasks(tasks));
 
-	const visibleAll = [...peers, ...otherManagers];
 	const scope = [
 		member.role,
 		dept,

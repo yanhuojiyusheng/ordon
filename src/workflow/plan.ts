@@ -26,12 +26,45 @@ export interface DraftMember {
 	responsibility: string;
 }
 
-/** 草案的一步计划。`owner` 用成员 name；a 步骤可以暂时不指派。 */
+export type PlanStepStatus = "pending" | "done" | "skipped";
+
+/** 草案的一步计划。`owner` 可用成员 name 或 codename；步骤可暂时不指派。 */
 export interface DraftStep {
+	/** 稳定步骤编号（默认 `step-1`, `step-2`, ...），供 `get_task` / `finish_task` 引用。 */
+	id?: string;
 	title: string;
 	owner?: string;
 	/** 验收标准：怎么算这步做完了。 */
 	done?: string;
+	/** 步骤进度状态（由 boss 调 `finish_task({ taskId: "step-N" })` 推进）。 */
+	status?: PlanStepStatus;
+}
+
+export function stepIdOf(step: DraftStep, index: number): string {
+	return step.id?.trim() || `step-${index + 1}`;
+}
+
+export function findPlanStep(
+	draft: PlanDraft | undefined,
+	rawId: string,
+): { step: DraftStep; index: number; id: string } | undefined {
+	if (!draft || draft.steps.length === 0) return undefined;
+	const clean = rawId.trim().toLowerCase();
+	if (!clean) return undefined;
+	for (let i = 0; i < draft.steps.length; i += 1) {
+		const step = draft.steps[i]!;
+		const id = stepIdOf(step, i);
+		if (id.toLowerCase() === clean) return { step, index: i, id };
+	}
+	const numMatch = /^(?:step[-_ ]?)?([1-9][0-9]*)$/.exec(clean);
+	if (numMatch) {
+		const idx = Number(numMatch[1]) - 1;
+		if (idx >= 0 && idx < draft.steps.length) {
+			const step = draft.steps[idx]!;
+			return { step, index: idx, id: stepIdOf(step, idx) };
+		}
+	}
+	return undefined;
 }
 
 export interface PlanDraft {
@@ -107,10 +140,13 @@ export function normalizeDraft(raw: unknown, task: string): PlanDraft {
 		}),
 		steps: steps.map((s, i) => {
 			const step = (s ?? {}) as Partial<DraftStep>;
+			const status: PlanStepStatus = step.status === "done" || step.status === "skipped" ? step.status : "pending";
 			return {
+				id: typeof step.id === "string" && step.id.trim() ? step.id.trim() : `step-${i + 1}`,
 				title: String(step.title ?? `步骤 ${i + 1}`).trim() || `步骤 ${i + 1}`,
 				owner: step.owner ? String(step.owner).trim() || undefined : undefined,
 				done: step.done ? String(step.done).trim() || undefined : undefined,
+				status,
 			};
 		}),
 		acceptance: typeof input.acceptance === "string" ? input.acceptance.trim() : undefined,
@@ -158,18 +194,20 @@ export function validateDraft(draft: PlanDraft): { ok: true } | { ok: false; mes
 		return { ok: false, message: "草案至少要写清要做什么（steps）或需要谁（members）。" };
 	}
 	const names = new Set<string>();
+	const codenames = new Set<string>();
 	for (const member of draft.members) {
 		if (!/^[A-Za-z0-9._-]+$/.test(member.name)) {
 			return { ok: false, message: `成员 name 只能用字母数字和 . _ -：${member.name}` };
 		}
 		if (names.has(member.name)) return { ok: false, message: `草案里有重名成员：${member.name}` };
 		names.add(member.name);
+		if (member.codename) codenames.add(member.codename);
 		if (!member.responsibility) {
 			return { ok: false, message: `成员 ${member.codename}(${member.name}) 没写负责什么（responsibility）。` };
 		}
 	}
 	for (const step of draft.steps) {
-		if (step.owner && !SELF_OWNERS.has(step.owner.toLowerCase()) && !names.has(step.owner)) {
+		if (step.owner && !SELF_OWNERS.has(step.owner.toLowerCase()) && !names.has(step.owner) && !codenames.has(step.owner)) {
 			return { ok: false, message: `步骤「${step.title}」指派给了不在草案成员里的人：${step.owner}` };
 		}
 	}
@@ -221,8 +259,10 @@ export function renderPlanMarkdown(draft: PlanDraft, confirmedAt: string): strin
 		lines.push("- （无分步计划）");
 	} else {
 		draft.steps.forEach((step, i) => {
+			const id = stepIdOf(step, i);
+			const mark = step.status === "done" ? "[x]" : step.status === "skipped" ? "[~]" : "[ ]";
 			const owner = step.owner ? ` — @${step.owner}` : "";
-			lines.push(`${i + 1}. ${step.title}${owner}`);
+			lines.push(`${i + 1}. ${mark} ${id} · ${step.title}${owner}`);
 			if (step.done) lines.push(`   - 验收：${step.done}`);
 		});
 	}
@@ -268,26 +308,130 @@ export function renderPlanConfirmation(draft: PlanDraft): string[] {
 	return lines;
 }
 
-/** 草案注入给 boss 的那一段（只有 boss 看得到）。 */
-export function planContext(draft: PlanDraft | undefined): string {
+function compactInline(text: string, limit: number): { text: string; truncated: boolean } {
+	const flat = text.replace(/\s+/g, " ").trim();
+	if (flat.length <= limit) return { text: flat, truncated: false };
+	return { text: `${flat.slice(0, Math.max(1, limit - 1))}…`, truncated: true };
+}
+
+/**
+ * 计划注入给 boss 的精简游标段（对标 pi-goal-x compact-v2）：
+ * - 统一使用纯 `[TASKS ...]` 段落，无 XML 标签；
+ * - 只展示 Current（带有限长 Done when）+ Next + 剩余计数 + 压缩 Boundaries；
+ * - 完整计划与步骤详情通过 `get_task()` 按需拉取，步骤进度通过 `finish_task({ taskId: "step-N" })` 推进。
+ */
+export function planContext(draft: PlanDraft | undefined, resolveOwner?: (owner: string) => string): string {
 	if (!draft) return "";
-	const lines = ["[PLAN]", `<task>${escapeXml(draft.task)}</task>`];
-	if (draft.approach) lines.push(`<approach>${escapeXml(draft.approach)}</approach>`);
-	if (draft.steps.length > 0) {
-		lines.push("<steps>");
-		draft.steps.forEach((step, i) => {
-			lines.push(`${i + 1}. ${escapeXml(step.title)}${step.owner ? ` @${step.owner}` : ""}${step.done ? ` · 验收：${escapeXml(step.done)}` : ""}`);
-		});
-		lines.push("</steps>");
+	const steps = draft.steps;
+	const boundaries = draft.boundaries?.trim() ?? "";
+	if (steps.length === 0 && !boundaries) return "";
+
+	const doneCount = steps.filter((s) => s.status === "done").length;
+	const skippedCount = steps.filter((s) => s.status === "skipped").length;
+	const pending = steps
+		.map((step, index) => ({ step, index, id: stepIdOf(step, index) }))
+		.filter(({ step }) => step.status !== "done" && step.status !== "skipped");
+
+	const headerParts = steps.length > 0
+		? [`${doneCount}/${steps.length} done`, ...(skippedCount > 0 ? [`${skippedCount} skipped`] : [])]
+		: [];
+	const lines = [headerParts.length > 0 ? `[TASKS ${headerParts.join(" · ")}]` : "[TASKS]"];
+
+	const formatOwner = (owner?: string): string => {
+		if (!owner) return "";
+		const clean = owner.trim();
+		if (!clean) return "";
+		if (SELF_OWNERS.has(clean.toLowerCase())) return " @boss";
+		const label = resolveOwner ? resolveOwner(clean) : clean;
+		return ` @${label}`;
+	};
+
+	const [current, next, ...rest] = pending;
+	if (current) {
+		const title = compactInline(current.step.title, 120);
+		lines.push(`Current: ${current.id} · ${title.text}${formatOwner(current.step.owner)}`);
+		if (current.step.done) {
+			const done = compactInline(current.step.done, 240);
+			const more = done.truncated ? ` [more: get_task({ taskId: "${current.id}" })]` : "";
+			lines.push(`  Done when: ${done.text}${more}`);
+		}
+	} else if (steps.length > 0) {
+		lines.push(`All ${steps.length} planned tasks finished.`);
 	}
-	if (draft.acceptance) lines.push(`<acceptance>${escapeXml(draft.acceptance)}</acceptance>`);
-	if (draft.boundaries) lines.push(`<boundaries>${escapeXml(draft.boundaries)}</boundaries>`);
-	lines.push("</PLAN>");
+	if (next) {
+		const title = compactInline(next.step.title, 120);
+		lines.push(`Next: ${next.id} · ${title.text}${formatOwner(next.step.owner)}`);
+	}
+	if (rest.length > 0) {
+		lines.push(`${rest.length} other tasks omitted. Full list: get_task()`);
+	} else if (steps.length > 0) {
+		lines.push("Full plan & tasks: get_task()");
+	}
+	if (boundaries) {
+		const bounded = compactInline(boundaries, 240);
+		const more = bounded.truncated ? " [more: get_task()]" : "";
+		lines.push(`Boundaries: ${bounded.text}${more}`);
+	}
 	return lines.join("\n");
 }
 
-function escapeXml(text: string): string {
-	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/** 供 `get_task()` 返回的完整计划正文（无截断）；尚未生成草案时仍返回完整的当前目标。 */
+export function renderFullPlanDetail(
+	draft: PlanDraft | undefined,
+	resolveOwner?: (owner: string) => string,
+	currentTask?: string,
+): string {
+	if (!draft) {
+		const goal = currentTask?.trim();
+		return goal ? `[GOAL]\n${goal}\n\n当前尚未生成或确认计划草案。` : "当前没有已确认的计划。";
+	}
+	const formatOwner = (owner?: string): string => {
+		if (!owner) return "";
+		const clean = owner.trim();
+		if (!clean) return "";
+		if (SELF_OWNERS.has(clean.toLowerCase())) return " @boss";
+		return ` @${resolveOwner ? resolveOwner(clean) : clean}`;
+	};
+	const lines: string[] = [`[GOAL]\n${draft.task || currentTask?.trim() || "(无目标)"}`];
+	if (draft.approach) lines.push(`[APPROACH]\n${draft.approach}`);
+	if (draft.steps.length > 0) {
+		const doneCount = draft.steps.filter((s) => s.status === "done").length;
+		const stepLines = [`[PLAN TASKS ${doneCount}/${draft.steps.length} done]`];
+		draft.steps.forEach((step, i) => {
+			const id = stepIdOf(step, i);
+			const mark = step.status === "done" ? "[x]" : step.status === "skipped" ? "[~]" : "[ ]";
+			stepLines.push(`${mark} ${id} · ${step.title}${formatOwner(step.owner)}`);
+			if (step.done) stepLines.push(`  验收：${step.done}`);
+		});
+		lines.push(stepLines.join("\n"));
+	}
+	if (draft.acceptance) lines.push(`[ACCEPTANCE]\n${draft.acceptance}`);
+	if (draft.boundaries) lines.push(`[BOUNDARIES]\n${draft.boundaries}`);
+	if (draft.blocked) lines.push(`[BLOCKED POLICY]\n${draft.blocked}`);
+	return lines.join("\n\n");
+}
+
+/** 供 `get_task({ taskId: "step-N" })` 返回的单条计划步骤完整详情。 */
+export function renderPlanStepDetail(
+	draft: PlanDraft | undefined,
+	rawId: string,
+	resolveOwner?: (owner: string) => string,
+): string | undefined {
+	const found = findPlanStep(draft, rawId);
+	if (!found) return undefined;
+	const { step, id } = found;
+	const owner = step.owner
+		? (SELF_OWNERS.has(step.owner.toLowerCase()) ? "boss" : (resolveOwner ? resolveOwner(step.owner) : step.owner))
+		: "未指派";
+	const lines = [
+		`[TASK ${id}]`,
+		`状态：${step.status ?? "pending"}`,
+		`负责人：${owner}`,
+		`标题：${step.title}`,
+	];
+	if (step.done) lines.push(`验收：${step.done}`);
+	if (draft?.boundaries) lines.push(`边界：${draft.boundaries}`);
+	return lines.join("\n");
 }
 
 /** 横幅上显示的任务名：太长就截断，别把上沿撑爆。 */

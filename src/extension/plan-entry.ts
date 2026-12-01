@@ -20,7 +20,11 @@ export interface PlanEntry {
  */
 export function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 	try {
-		pi.appendEntry(PLAN_ENTRY, { version: 1, ...entry });
+		pi.appendEntry(PLAN_ENTRY, {
+			version: 1,
+			...entry,
+			draft: entry.draft ? structuredClone(entry.draft) : undefined,
+		});
 	} catch {
 		// 没有会话（-p / rpc 的一次性会话）时不需要恢复，写不进去就算了。
 	}
@@ -35,7 +39,11 @@ export function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 			if (entry.type !== "custom" || entry.customType !== PLAN_ENTRY) continue;
 			const data = entry.data as (Partial<PlanEntry> & { version?: number }) | undefined;
 			if (data?.version !== 1) return undefined;
-			return { draft: data.draft, phase: data.phase ?? "drafting", task: data.task ?? data.draft?.task };
+			return {
+				draft: data.draft ? structuredClone(data.draft) : undefined,
+				phase: data.phase ?? "drafting",
+				task: data.task ?? data.draft?.task,
+			};
 		}
 	} catch {
 		// 老会话 / 非交互宿主没有 sessionManager 的完整 API：当成没有草案。

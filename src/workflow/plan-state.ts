@@ -5,12 +5,14 @@ import type { MemberStatus, Team } from "../team/types.js";
 import { buildStewardState, type StewardState } from "./inject.js";
 import {
 	checkDraft,
+	findPlanStep,
 	planContext,
 	renderPlanMarkdown,
 	stashDraftMarkdown,
 	validateDraft,
 	type DraftPhase,
 	type PlanDraft,
+	type PlanStepStatus,
 } from "./plan.js";
 
 /**
@@ -110,21 +112,46 @@ export class PlanState {
 		this.restoreDraft(this.draft, "cancelled", this.task);
 	}
 
-	/** 恢复草案 / 已确认状态。 */
+	/** 恢复草案 / 已确认状态（深拷贝草案，避免原地修改污染 SessionManager 旧分支快照）。 */
 	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task): void {
-		this.draft = draft;
+		this.draft = draft ? structuredClone(draft) : undefined;
 		this.phase = phase;
 		this.task = task;
 		this.planned = phase === "confirmed";
 		this.finished = false;
 		this.confirmedAt = undefined;
 		this.cancelledAt = phase === "cancelled" ? new Date().toISOString() : undefined;
-		if (draft && phase === "drafting") this.stashDraft(draft);
+		if (this.draft && phase === "drafting") this.stashDraft(this.draft);
 		this.onChange?.();
 	}
 
 	pushStall(text: string): void {
 		this.stallNotes.push(text);
+	}
+
+	/** 标记一条计划步骤为完成或跳过（不可变替换 draft，绝不原地修改旧分支快照）。 */
+	completeStep(
+		taskId: string,
+		outcome: "done" | "cancelled",
+	): { id: string; title: string; status: PlanStepStatus; remaining: number } | undefined {
+		if (!this.draft || this.phase === "cancelled") return undefined;
+		const found = findPlanStep(this.draft, taskId);
+		if (!found) return undefined;
+		const nextStatus: PlanStepStatus = outcome === "cancelled" ? "skipped" : "done";
+		const nextDraft = structuredClone(this.draft);
+		nextDraft.steps[found.index]!.status = nextStatus;
+		this.draft = nextDraft;
+		if (this.phase === "confirmed") {
+			try {
+				mkdirSync(this.paths.root, { recursive: true });
+				writeFileSync(this.paths.plan, renderPlanMarkdown(this.draft, this.confirmedAt ?? new Date().toISOString()), "utf8");
+			} catch {
+				// 落盘失败不阻断内存态推进。
+			}
+		}
+		const remaining = this.draft.steps.filter((s) => s.status !== "done" && s.status !== "skipped").length;
+		this.onChange?.();
+		return { id: found.id, title: found.step.title, status: nextStatus, remaining };
 	}
 
 	/** 拼装本轮的 boss 注入状态块，并在真正注入时消费一次卡死提醒。 */
@@ -133,9 +160,16 @@ export class PlanState {
 		statuses: MemberStatus[];
 		board: string;
 		tasks: Map<string, string>;
+		pendingReview?: ReadonlyMap<string, readonly string[]>;
 		lastRequest: HireRequest | undefined;
 		revisionCount: number;
 	}): StewardState | undefined {
+		const resolveOwner = (owner: string): string => {
+			const byName = input.team.members[owner];
+			if (byName?.codename) return byName.codename;
+			const draftMember = this.draft?.members.find((m) => m.name === owner);
+			return draftMember?.codename || owner;
+		};
 		const state = buildStewardState({
 			task: this.task,
 			team: input.team,
@@ -143,11 +177,12 @@ export class PlanState {
 			board: input.board,
 			planned: this.planned,
 			cancelled: this.phase === "cancelled",
-			plan: this.phase === "cancelled" ? undefined : planContext(this.draft),
+			plan: this.phase === "cancelled" ? undefined : planContext(this.draft, resolveOwner),
 			selfEdit: this.recentSelfEdit(),
 			finished: this.finished,
 			stalls: this.stallNotes,
 			tasks: input.tasks,
+			pendingReview: input.pendingReview,
 			...(() => {
 				const request = input.lastRequest;
 				if (!request || Object.keys(input.team.members).length > 0) return {};
