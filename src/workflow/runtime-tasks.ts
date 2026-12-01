@@ -287,20 +287,34 @@ export class TaskController {
 					this.enqueueTrackedRework(target.name, rec, fromLabel, talkMessage, undefined);
 				}
 			} else if (idleReactivated.length > 0) {
-				const rec = idleReactivated[0]!;
-				const reworkPending: QueuedTask = {
-					...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, false),
-					reworkPrompt: talkMessage,
-					priorReportKey: reportStatKey(rec.reportPath),
-				};
-				this.host.pending.set(rec.taskId, reworkPending);
+				// 非写成员忙碌时仍可搭载到当前回合。分两阶段：
+				// 阶段一（纯同步，无 await）把每张返工工单一次性写进 pending 与 tasks.json 快照，
+				// 阶段二只插入**一条** talk 触发；插入失败则全部改走串行队列。
+				// 这样「账本置 active」与「有 pending + 有触发」始终一一对应：await 期间即便
+				// `/reload`、取消或进程退出，也不会有工单只停在 active 而没进快照（不留 active 孤儿），
+				// 成员也不会因为一次打回收到 N 条一模一样的消息。
+				const reworks = new Map<string, { pending: QueuedTask; reportPath: string }>();
+				for (const rec of idleReactivated) {
+					const reworkPending: QueuedTask = {
+						...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, false),
+						reworkPrompt: talkMessage,
+						priorReportKey: reportStatKey(rec.reportPath),
+					};
+					reworks.set(rec.taskId, { pending: reworkPending, reportPath: rec.reportPath });
+					// state 已由 mutateAssignedTasks 置为 active，这里只补 pending。
+					this.host.pending.set(rec.taskId, reworkPending);
+				}
 				if (this.host.options.sessionId) {
 					this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
-					const { cancellation: _cancellation, ...stored } = reworkPending;
-					updateTasks(this.host.paths, (tasks) => [
-						...tasks.filter((t) => t.taskId !== rec.taskId),
-						{ ...stored, sessionId: this.host.options.sessionId!, taskId: rec.taskId },
-					]);
+					const sessionId = this.host.options.sessionId;
+					updateTasks(this.host.paths, (tasks) => {
+						const stored = tasks.filter((t) => !reworks.has(t.taskId));
+						for (const [taskId, { pending }] of reworks) {
+							const { cancellation: _cancellation, ...rest } = pending;
+							stored.push({ ...rest, sessionId, taskId });
+						}
+						return stored;
+					});
 				}
 				let inserted = false;
 				try {
@@ -309,11 +323,13 @@ export class TaskController {
 				} catch {
 					inserted = false;
 				}
-				if (this.host.pending.has(rec.taskId) && !reworkPending.cancellation.signal.aborted) {
+				for (const [taskId, { pending, reportPath }] of reworks) {
+					// 插入期间被取消/结单的工单不挂 concurrentTasks、不再调度。
+					if (!this.host.pending.has(taskId) || pending.cancellation.signal.aborted) continue;
 					if (inserted && this.host.taskQueues.has(target.name)) {
-						this.host.concurrentTasks.add(rec.taskId);
+						this.host.concurrentTasks.add(taskId);
 					} else {
-						void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+						void this.queueTask(taskId, pending, reportPath).catch(() => {});
 					}
 				}
 			} else {

@@ -1559,6 +1559,230 @@ await check("task-model/r2-4-normal-rework-recovery：普通（非隔离）工�
 	}
 });
 
+await check("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一次性打回多张待验收工单，全部重新入队、各自收到触发并回到 pending_review", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-multi-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r2-5-multi", deliverToBoss: () => {} });
+		const inserts = [];
+		let pendingAtInsert = null;
+		let storedAtInsert = null;
+		rt.pool.insert = async (_name, text) => {
+			inserts.push(text);
+			// 插入发生时（await 返回之前）就必须已经「每张返工工单都已进 pending 与快照」。
+			pendingAtInsert = rt.snapshotReloadTasks().map((item) => item.taskId);
+			storedAtInsert = readTasks(paths).map((item) => item.taskId);
+			return "";
+		};
+		rt.pool.say = async () => {};
+		rt.pool.abort = async () => {};
+		let round = 0;
+		const enteredRunning = Promise.withResolvers();
+		const holdRunning = Promise.withResolvers();
+		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			round += 1;
+			if (round <= 2) return { status: "done", text: `第 ${round} 条审查初稿` };
+			enteredRunning.resolve();
+			await holdRunning.promise;
+			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+			return { status: "done", text: "第三条审查完成" };
+		};
+
+		// r1 是 non-write（reviewer），先积两张 pending_review，再派第三条让成员保持忙碌。
+		const t1 = await rt.createTask("r1", "审查模块 A");
+		await rt.settlePending(3000);
+		const t2 = await rt.createTask("r1", "审查模块 B");
+		await rt.settlePending(3000);
+		const statesBefore = rt.assignedTasksOf("r1").map((r) => `${r.taskId}:${r.state}`).sort();
+		assert(t1.taskId !== t2.taskId, "两条任务应各有独立 taskId");
+		assert(statesBefore.every((s) => s.endsWith(":pending_review")), `开局两条均应为 pending_review：${statesBefore}`);
+
+		const t3 = await rt.createTask("r1", "审查模块 C");
+		await enteredRunning.promise;
+
+		// 不带 taskId 的一句 talk：两张 pending_review 一起打回。
+		const talked = await rt.sendTalk("boss", "r1", "两份初稿都请补充边界测试后重提");
+		assert(talked.ok, `打回返工应成功：${talked.message}`);
+
+		// 1) 每条被打回的工单都必须进入 pending、落盘 tasks.json，并各自收到一条触发消息。
+		const reactivatedIds = [t1.taskId, t2.taskId];
+		const inMemory = rt.snapshotReloadTasks().filter((item) => reactivatedIds.includes(item.taskId));
+		assert(inMemory.length === 2, `两条被打回工单应全部在内存 pending：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`);
+		for (const item of inMemory) {
+			assert(item.reworkPrompt?.includes("补充边界测试"), `任务 ${item.taskId} 的 pending 应携带 reworkPrompt`);
+			assert(Boolean(item.priorReportKey), `任务 ${item.taskId} 的 pending 应携带 priorReportKey 以覆写原报告`);
+		}
+		const storedAll = readTasks(paths).filter((item) => reactivatedIds.includes(item.taskId));
+		assert(storedAll.length === 2, `磁盘 tasks.json 应持久化两条返工任务：${JSON.stringify(readTasks(paths).map((i) => i.taskId))}`);
+		for (const item of storedAll) {
+			assert(item.reworkPrompt?.includes("补充边界测试") && Boolean(item.priorReportKey), `tasks.json 条目 ${item.taskId} 应带 reworkPrompt 与 priorReportKey`);
+		}
+		assert(inserts.length === 1, `同一条 talk 只能插入一次，实际 ${inserts.length} 条：${JSON.stringify(inserts)}`);
+		assert(inserts[0]?.includes("补充边界测试"), `插入的触发消息应含打回内容：${inserts[0]}`);
+		// 插入那一刻（早于任何异步唤醒完成）两条工单就必须已经持久化并可恢复。
+		assert(
+			pendingAtInsert !== null && reactivatedIds.every((id) => pendingAtInsert.includes(id)),
+			`插入发生时两条返工都必须已在内存 pending：${JSON.stringify(pendingAtInsert)}`,
+		);
+		assert(
+			storedAtInsert !== null && reactivatedIds.every((id) => storedAtInsert.includes(id)),
+			`插入发生时两条返工都必须已落盘 tasks.json：${JSON.stringify(storedAtInsert)}`,
+		);
+		assert(t3.taskId !== t1.taskId && t3.taskId !== t2.taskId, "忙碌中的第三条任务不应被误打回");
+
+		// 2) 忙碌回合结束后，两条返工都回到 pending_review，不留 active 孤儿。
+		holdRunning.resolve();
+		await rt.settlePending(3000);
+		const afterReview = rt.assignedTasksOf("r1");
+		for (const id of [t1.taskId, t2.taskId, t3.taskId]) {
+			const rec = afterReview.find((r) => r.taskId === id);
+			assert(rec?.state === "pending_review", `任务 ${id} 完成后应回到 pending_review：${JSON.stringify(afterReview.map((r) => `${r.taskId}:${r.state}`))}`);
+		}
+		const leftover = rt.snapshotReloadTasks().map((item) => item.taskId);
+		assert(!leftover.includes(t1.taskId) && !leftover.includes(t2.taskId), `返工完成后退回 pending 队列：${JSON.stringify(leftover)}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r2-5-multi-nonwrite-rework-insert-fails：忙碌非写成员一次打回多张时插入触发失败，两条返工改走串行队列并全部执行完回到 pending_review", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-insert-fail-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r2-5-insert-fail", deliverToBoss: () => {} });
+		const inserts = [];
+		let pendingAtInsert = null;
+		let storedAtInsert = null;
+		rt.pool.insert = async (_name, text) => {
+			inserts.push(text);
+			pendingAtInsert = rt.snapshotReloadTasks().map((item) => item.taskId);
+			storedAtInsert = readTasks(paths).map((item) => item.taskId);
+			throw new Error("插入失败：成员会话已关闭");
+		};
+		rt.pool.say = async () => {};
+		rt.pool.abort = async () => {};
+		const reworks = [];
+		let round = 0;
+		const enteredRunning = Promise.withResolvers();
+		const holdRunning = Promise.withResolvers();
+		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			round += 1;
+			if (round <= 2) return { status: "done", text: `第 ${round} 条审查初稿` };
+			if (round === 3) {
+				enteredRunning.resolve();
+				await holdRunning.promise;
+				if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+				return { status: "done", text: "第三条审查完成" };
+			}
+			reworks.push(`返工回合 ${round}`);
+			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+			return { status: "done", text: "已补齐边界测试" };
+		};
+
+		const t1 = await rt.createTask("r1", "审查模块 A");
+		await rt.settlePending(3000);
+		const t2 = await rt.createTask("r1", "审查模块 B");
+		await rt.settlePending(3000);
+		const t3 = await rt.createTask("r1", "审查模块 C");
+		await enteredRunning.promise;
+
+		const talked = await rt.sendTalk("boss", "r1", "两份初稿都请补充边界测试后重提");
+		assert(talked.ok, `触发插入失败不应让 talk 整体失败：${talked.message}`);
+		assert(inserts.length === 1, `同一条 talk 只插入一次，实际 ${inserts.length} 条`);
+		// 插入失败时，补位走的不是「跳过」：两条返工仍在 pending 与快照里，等串行队列执行。
+		assert(
+			pendingAtInsert !== null && [t1.taskId, t2.taskId].every((id) => pendingAtInsert.includes(id)),
+			`插入失败后两条返工都应仍在内存 pending：${JSON.stringify(pendingAtInsert)}`,
+		);
+		assert(
+			storedAtInsert !== null && [t1.taskId, t2.taskId].every((id) => storedAtInsert.includes(id)),
+			`插入失败后两条返工都应仍在 tasks.json：${JSON.stringify(storedAtInsert)}`,
+		);
+
+		holdRunning.resolve();
+		await rt.settlePending(3000);
+		assert(reworks.length === 2, `两条返工都应被串行队列执行，实际 ${reworks.length} 条：${JSON.stringify(reworks)}`);
+		const after = rt.assignedTasksOf("r1");
+		for (const id of [t1.taskId, t2.taskId, t3.taskId]) {
+			const rec = after.find((r) => r.taskId === id);
+			assert(rec?.state === "pending_review", `任务 ${id} 完成后应回到 pending_review：${JSON.stringify(after.map((r) => `${r.taskId}:${r.state}`))}`);
+		}
+		const leftover = rt.snapshotReloadTasks().map((item) => item.taskId);
+		assert(!leftover.includes(t1.taskId) && !leftover.includes(t2.taskId), `返工完成后退回 pending 队列：${JSON.stringify(leftover)}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r2-5-multi-nonwrite-rework-cancel-during-insert：插入触发期间被取消的那条返工不挂并行、不再执行，其余照常执行完回到 pending_review", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-cancel-insert-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r2-5-cancel-insert", deliverToBoss: () => {} });
+		const inserts = [];
+		let cancelledId = "";
+		rt.pool.insert = async (_name, text) => {
+			inserts.push(text);
+			// 模拟成员处理触发消息时上级取消掉其中一张返工。
+			await rt.finishTask("boss", cancelledId, { outcome: "cancelled", summary: "插入期间取消" });
+			return "";
+		};
+		rt.pool.say = async () => {};
+		rt.pool.abort = async () => {};
+		const reworks = [];
+		let round = 0;
+		const enteredRunning = Promise.withResolvers();
+		const holdRunning = Promise.withResolvers();
+		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			round += 1;
+			if (round <= 2) return { status: "done", text: `第 ${round} 条审查初稿` };
+			if (round === 3) {
+				enteredRunning.resolve();
+				await holdRunning.promise;
+				if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+				return { status: "done", text: "第三条审查完成" };
+			}
+			reworks.push(`返工回合 ${round}`);
+			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+			return { status: "done", text: "已补齐边界测试" };
+		};
+
+		const t1 = await rt.createTask("r1", "审查模块 A");
+		await rt.settlePending(3000);
+		const t2 = await rt.createTask("r1", "审查模块 B");
+		await rt.settlePending(3000);
+		const t3 = await rt.createTask("r1", "审查模块 C");
+		await enteredRunning.promise;
+
+		cancelledId = t1.taskId;
+		const talked = await rt.sendTalk("boss", "r1", "两份初稿都请补充边界测试后重提");
+		assert(talked.ok, `打回返工应成功：${talked.message}`);
+		// finish_task 取消时也会给成员插入一条通知，所以只教打回触发那一条。
+		assert(inserts.filter((text) => text.includes("补充边界测试")).length === 1, `同一条 talk 只应插入一次，实际 ${JSON.stringify(inserts)}`);
+		assert(!rt.snapshotReloadTasks().some((item) => item.taskId === cancelledId), `被取消的返工不应再留在 pending：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`);
+		assert(!readTasks(paths).some((item) => item.taskId === cancelledId), `被取消的返工不应再留在 tasks.json：${JSON.stringify(readTasks(paths).map((i) => i.taskId))}`);
+
+		holdRunning.resolve();
+		await rt.settlePending(3000);
+		// 未被取消的那条在插入成功后已挂进 concurrentTasks，随在跑的第 3 轮一起结算，不再单开回合。
+		assert(reworks.length === 0, `未被取消的返工应搭载当前回合而不是另起回合，实际 ${reworks.length} 条：${JSON.stringify(reworks)}`);
+		const after = rt.assignedTasksOf("r1");
+		assert(!after.some((r) => r.taskId === cancelledId), `被取消的返工不应留在账本：${JSON.stringify(after.map((r) => r.taskId))}`);
+		for (const id of [t2.taskId, t3.taskId]) {
+			const rec = after.find((r) => r.taskId === id);
+			assert(rec?.state === "pending_review", `任务 ${id} 完成后应回到 pending_review：${JSON.stringify(after.map((r) => `${r.taskId}:${r.state}`))}`);
+		}
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("task-model/r2-5-truncated-goal-get-task：草案生成前新任务目标超长被截断时，get_task() 应返回完整目标全文", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-"));
 	try {
