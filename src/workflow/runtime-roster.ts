@@ -804,8 +804,22 @@ export class RosterController {
 		if (!dept) return { ok: false, message: `没有部门「${department}」` };
 		const names = membersOf(this.host.team, department).map((member) => member.name);
 		if (names.length === 0) {
-			dissolveDepartment(this.host.team, department);
-			this.host.save();
+			// 外面这份「空着」的判断来自 `reload()` 那一刻的快照。并发窗口里别人可能刚把人塞进这个部门、
+			// 刚建/刚解散它 —— 直接 `save()` 会被 `mergeTeam` 判 stale 后拿盘上版本盖回（部门连同
+			// `dissolvedDep` 记号一起回来），回执照样报成功。所以锁内重读最新花名册再确认一次空着。
+			try {
+				this.commitRosterChange((disk) => {
+					if (!disk.departments.some((entry) => entry.name === department)) {
+						throw new Error(`没有部门「${department}」，花名册刚刚被并发改动，本次解散未执行`);
+					}
+					if (membersOf(disk, department).length !== 0) {
+						throw new Error(`「${department}」的花名册刚刚被并发改动（里面已经有成员），本次解散未执行，请重新确认名单`);
+					}
+					dissolveDepartment(disk, department);
+				});
+			} catch (error) {
+				return { ok: false, message: (error as Error).message };
+			}
 			this.host.onChange();
 			return { ok: true, message: `已解散空部门「${department}」` };
 		}

@@ -26,7 +26,31 @@ import {
 } from "./lib/context.mjs";
 
 // 真实链路里不会自己出现的一步（并发重招同名的新代次），只用来制造竞争。
-const { fireMembers, recallable } = await load("team/team.js");
+const { fireMembers, recallable, saveTeamNow } = await load("team/team.js");
+const { withStateLock } = await load("project/lock.js");
+
+// 并发方的写盘：锁内重读最新花名册、改完、`saveTeamNow` 落盘（与 `commitRosterChange` 同形）。
+// 它一定把 revision 推过被测入口手里那份快照，从而让 `saveTeam()` 判 stale。
+const concurrentWrite = (paths, mutate) =>
+	withStateLock(paths, () => {
+		const disk = loadTeam(paths);
+		mutate(disk);
+		saveTeamNow(paths, disk);
+	});
+
+// 注入点：`reload()` 返回之后（内存快照已就位）、被测入口真正写盘之前。
+const injectAfterReload = (runtime, inject) => {
+	const original = runtime.reload.bind(runtime);
+	let done = false;
+	runtime.reload = () => {
+		const team = original();
+		if (!done) {
+			done = true;
+			inject();
+		}
+		return team;
+	};
+};
 
 // ---------------------------------------------------------------- M1：并发招聘不越限
 await check("M1：两批并发招聘不会一起越过硬上限", async () => {
@@ -965,6 +989,59 @@ await check("停活：花名册落盘失败时账本零删除，成员在盘与�
 		assert(!(disk.recalls ?? []).some((entry) => entry.name === "k1"), "花名册没落盘，不许留下召回记录");
 	} finally {
 		rmSync(blockPath, { recursive: true, force: true });
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 空部门解散 / 召回：stale 写必须如实回执
+// 两处同根因（boss P1）：`this.host.reload()` 之后、写盘之前存在并发窗口。窗口里别人把 revision 推高，
+// 旧实现走 `saveTeam()` 的通用合并 → `mergeTeam()` 判 stale 后**用盘上花名册当权威**，本次要删的东西
+// 被盘上版本盖回：空部门还在（`dissolvedDep` 记号也没了）、刚召回的人被盖回（`recalls` 却已写入）。
+// 回执照样报成功 = 假成功。修法是把变更挪进 `commitRosterChange()`：锁内重读最新花名册、在上面执行。
+//
+// 注入点选 `reload()` 返回之后：这里是「内存快照已就位、还没写盘」的窗口本身，
+// 并发方用 `withStateLock` + `saveTeamNow`（与 `commitRosterChange` 同形）写盘，必然把 revision 推过去。
+
+// 收尾判定：无论回执成功与否，磁盘上部门必须真的没了且留下解散记号。
+const assertDeptDissolved = (paths, name) => {
+	const disk = loadTeam(paths);
+	const still = disk.departments.some((dept) => dept.name === name);
+	assert(!still, `盘上部门「${name}」必须真的被解散，实际还在：${disk.departments.map((d) => d.name).join(",")}`);
+	assert(disk.dissolvedDep?.[name] !== undefined, `解散记号 dissolvedDep「${name}」必须落盘，实际：${JSON.stringify(disk.dissolvedDep)}`);
+};
+
+await check("并发：解散空部门撞上 stale 写，回执不得假成功，盘上部门必须真被解散", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths, team } = freshProject("roster-empty-dept-stale");
+	hireMembers(team, paths, [{ name: "d1", codename: "阿丁", role: "manager", department: "空营" }]);
+	saveTeam(paths, team);
+	// 把部长解雇，部门留着但已经没人 —— 这就是「空部门」，旧实现走的是那条 `names.length === 0` 分支。
+	const emptied = loadTeam(paths);
+	fireMembers(emptied, paths, ["d1"]);
+	saveTeam(paths, emptied);
+	assert(loadTeam(paths).departments.some((dept) => dept.name === "空营"), "前置条件：空部门必须还在盘上");
+	const revisionBefore = loadTeam(paths).revision;
+	let revisionAfterInject = 0;
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	injectAfterReload(runtime, () => {
+		// 并发方：锁内重读、加一个人（直属 boss，不碰空营）、落盘 → revision 推高。
+		concurrentWrite(paths, (disk) => {
+			hireMembers(disk, paths, [{ name: "x9", codename: "阿叉", role: "worker", department: "" }]);
+		});
+		revisionAfterInject = loadTeam(paths).revision ?? 0;
+	});
+	try {
+		const out = await runtime.suspendDepartment("空营");
+		// 注入必须真的发生在被测入口的 reload 之后、写盘之前，并且确实把 revision 推过去了。
+		assert(revisionAfterInject > (revisionBefore ?? 0), `并发注入必须先把 revision 推高：${revisionBefore} → ${revisionAfterInject}`);
+		// 回执只能是「明确失败」或「确实成功」，不许出现「说成功、盘上还在」。
+		if (!out.ok) assert(/并发|重试/.test(out.message), `失败回执要写明并发/重试，实际：${out.message}`);
+		assertDeptDissolved(paths, "空营");
+		// 收尾后内存与磁盘必须一致（不许半写）。
+		assert(!runtime.team.departments.some((dept) => dept.name === "空营"), `内存里部门也必须没了：${runtime.team.departments.map((d) => d.name).join(",")}`);
+		assert(runtime.team.members.x9 !== undefined, "并发方加的人不许丢");
+	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
