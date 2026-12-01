@@ -150,9 +150,10 @@ await check("模型分层：config 解析 roleModels/roleThinking，resolveConfi
 	const catalog = [
 		{ provider: "openai", id: "gpt-5-mini" },
 		{ provider: "openrouter", id: "qwen/qwen3-coder:exacto" },
+		{ provider: "magpie", id: "group/general" },
 		{ provider: "anthropic", id: "claude-opus-4-5" },
 	];
-	const auth = (provider) => provider === "openai" || provider === "openrouter";
+	const auth = (provider) => provider === "openai" || provider === "openrouter" || provider === "magpie";
 
 	const withSuffix = resolveConfiguredModel("openai/gpt-5-mini:low", undefined, catalog, auth);
 	assert(withSuffix.model?.id === "gpt-5-mini" && withSuffix.thinkingLevel === "low" && !withSuffix.warning, `应拆分 :low 后缀：${JSON.stringify(withSuffix)}`);
@@ -162,6 +163,15 @@ await check("模型分层：config 解析 roleModels/roleThinking，resolveConfi
 
 	const colonModel = resolveConfiguredModel("openrouter/qwen/qwen3-coder:exacto", undefined, catalog, auth);
 	assert(colonModel.model?.id === "qwen/qwen3-coder:exacto" && !colonModel.warning, "带冒号的模型 id 不应被误拆");
+
+	const slashWithProvider = resolveConfiguredModel("magpie/group/general", undefined, catalog, auth);
+	assert(slashWithProvider.model?.provider === "magpie" && slashWithProvider.model?.id === "group/general" && !slashWithProvider.warning, "provider/斜杠模型 id 应精确命中");
+
+	const bareSlashModel = resolveConfiguredModel("group/general:high", undefined, catalog, auth);
+	assert(
+		bareSlashModel.model?.provider === "magpie" && bareSlashModel.model?.id === "group/general" && bareSlashModel.thinkingLevel === "high" && !bareSlashModel.warning,
+		`未写 provider 的斜杠模型 id 也应回退命中并保留后缀：${JSON.stringify(bareSlashModel)}`,
+	);
 
 	const noAuth = resolveConfiguredModel("anthropic/claude-opus-4-5", "high", catalog, auth);
 	assert(!noAuth.model && noAuth.thinkingLevel === "high" && /缺少 provider 凭证/.test(noAuth.warning ?? ""), `无凭证应回退默认并告警：${JSON.stringify(noAuth)}`);

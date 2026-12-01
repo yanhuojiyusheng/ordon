@@ -37,7 +37,9 @@ function findMatchingModel<T extends ModelLike>(
 		if (exact) return exact;
 		const pLower = provider.toLowerCase();
 		const iLower = id.toLowerCase();
-		return models.find((m) => m.provider.toLowerCase() === pLower && m.id.toLowerCase() === iLower);
+		const ci = models.find((m) => m.provider.toLowerCase() === pLower && m.id.toLowerCase() === iLower);
+		if (ci) return ci;
+		// 未按 provider/id 命中时继续回退到裸 modelId 匹配（支持本身带 `/` 的模型 id，如 `group/general`、`qwen/qwen3-coder`）。
 	}
 	const exactMatches = models.filter((m) => m.id === text);
 	if (exactMatches.length > 0) {
