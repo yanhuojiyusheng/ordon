@@ -93,7 +93,7 @@ export function createProposePlanTool(
 					content: [
 						{
 							type: "text",
-							text: "用户取消了这次任务，草案留在 .pi/steward/plan.draft.md。hire / talk 现在仍然不可用：要重新开工得先交一份新草案（propose_plan）。",
+							text: "用户取消了这次任务，草案留在 .pi/steward/plan.draft.md。hire / create_task 现在仍然不可用：要重新开工得先交一份新草案（propose_plan）。",
 						},
 					],
 					details: { ok: false, decision },
@@ -103,7 +103,7 @@ export function createProposePlanTool(
 				content: [
 					{
 						type: "text",
-						text: "用户选择「继续聊」：草案已暂存但没有落地，hire / talk 仍然不可用。问清他想改哪里，改完再调 propose_plan。",
+						text: "用户选择「继续聊」：草案已暂存但没有落地，hire / create_task 仍然不可用。问清他想改哪里，改完再调 propose_plan。",
 					},
 				],
 				details: { ok: false, decision, draft },

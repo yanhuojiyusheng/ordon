@@ -652,11 +652,13 @@ export default function (pi: ExtensionAPI) {
 				if (outcome?.skipped) return { skipped: true };
 				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
+				runtime?.setBossState("waiting");
 				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			bossWait = { deadline: performance.now() + request.seconds * 1000 };
 			viewFeed.onBossWait(Date.now() + request.seconds * 1000);
+			runtime?.setBossState("waiting");
 			return undefined;
 		},
 	);
@@ -782,11 +784,13 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_start", () => {
 		cancelBossWait();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
+		runtime?.setBossState("running");
 		viewFeed.onBossTurnStart();
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		ui?.refresh();
 		viewFeed.onBossSettled();
+		runtime?.setBossState(bossWait ? "waiting" : "idle");
 		// 一个 run 结束：下一个请求按最新状态重新锚定。
 		live.clear(sessionKey(ctx));
 		if (event.aborted || ctx.hasPendingMessages?.()) {

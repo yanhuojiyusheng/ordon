@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { stewardPaths, sessionFile, reportFile, notesFile, assertSafeName, type StewardPaths } from "../project/paths.js";
@@ -38,7 +38,13 @@ import {
 import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
 import { findFileOverlaps, formatTaskBrief, type TaskBrief } from "./brief.js";
 import { buildSharedFact, clearFacts, formatFacts, markFactMerged, readFacts, recordFact, removeFact } from "./facts.js";
-import type { StewardState } from "./inject.js";
+import {
+	buildMemberState,
+	MEMBER_TASK_MAX_CHARS,
+	type MemberTaskEntry,
+	type StewardState,
+	type TaskLifecycleState,
+} from "./inject.js";
 import { appendTaskMetric, formatDuration, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
@@ -46,7 +52,6 @@ import type { VizEvent } from "../tui/view/types.js";
 import { writeRepoSkeleton } from "./repo-map.js";
 import {
 	appendBoundedNote,
-	composeMemberContext,
 	makeTaskId,
 	renderReport,
 	summarizeReceipt,
@@ -106,12 +111,39 @@ import {
 	type Team,
 	type ThinkingLevel,
 } from "../team/types.js";
-import type { RackEvent } from "../rack/rack-protocol.js";
+import type { MemberContextBlock, RackEvent } from "../rack/rack-protocol.js";
 
 type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
+type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
+type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 type MemberIdentity = Pick<Member, "name" | "generation">;
+
+export interface AssignedTaskRecord {
+	taskId: string;
+	target: string;
+	assigner: string;
+	assignerLabel: string;
+	assignerDepartment?: string;
+	assignerGeneration?: number;
+	text: string;
+	taskFile?: string;
+	state: TaskLifecycleState;
+	worktreeBranch?: string;
+	reportPath: string;
+	lastReportText?: string;
+	reportedDone?: boolean;
+	createdAt: number;
+}
+
+export type FinishTaskResult =
+	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
+	| { ok: false; message: string };
+
+export type SendTalkResult =
+	| { ok: true; target: string; codename: string; message: string }
+	| { ok: false; message: string };
 
 /** 一次 hire 请求里的一个人。 */
 export interface HireInput {
@@ -212,6 +244,10 @@ export class StewardRuntime {
 	approval: HireRequest | undefined;
 	private approvalDialog: AbortController | undefined;
 	private pending = new Map<string, QueuedTask>();
+	/** 所有尚未被上级 `finish_task` 结单的任务账本（驱动成员 `[STEWARD ACTIVE]` 的 `[TASKS]` 块）。 */
+	private assignedTasks = new Map<string, AssignedTaskRecord>();
+	/** 前台 boss 当前状态（供成员 `[TEAM]` 首行展示）。 */
+	private bossLiveState = "idle";
 	private releaseTaskSession: (() => void) | undefined;
 	private stoppingMembers = new Set<string>();
 	private sendingHandovers = new Map<string, Promise<number>>();
@@ -287,17 +323,30 @@ export class StewardRuntime {
 			this.options.onChange?.();
 		}
 		for (const member of Object.values(this.team.members)) this.wire(member);
+		this.broadcastMemberContexts(false);
 		this.tracker.hydrate();
 		this.tracker.start();
 		this.pool.onMemberEvent((member, event) => {
 			const generation = typeof event.generation === "number" ? event.generation : undefined;
 			if (this.stopped || this.stoppingMembers.has(member)) return;
-			if (event.kind === "delegate" || event.kind === "note" || event.kind === "report" || event.kind === "wait_barrier" || event.kind === "wait_timeout") {
+			if (
+				event.kind === "delegate" ||
+				event.kind === "note" ||
+				event.kind === "report" ||
+				event.kind === "talk" ||
+				event.kind === "finish_task" ||
+				event.kind === "wait_barrier" ||
+				event.kind === "wait_timeout"
+			) {
 				const sender = this.reload().members[member];
 				if (!sender || sender.name === "boss" || generation !== (sender.generation ?? 1)) return;
 				const actor = { name: sender.name, generation };
 				if (event.kind === "report") {
 					this.deliverReport(sender, event);
+				} else if (event.kind === "talk") {
+					void this.handleMemberTalk(actor, event);
+				} else if (event.kind === "finish_task") {
+					void this.handleMemberFinishTask(actor, event);
 				} else if (event.kind === "wait_barrier") {
 					const armed = this.armWaitBarrier(sender.name, { tasks: event.tasks, mode: "all" });
 					if (armed.skipped) {
@@ -912,6 +961,7 @@ export class StewardRuntime {
 		}
 		if (result.members.length > 0) {
 			this.emitViz({ kind: "roster_event", action: "hired", names: result.members.map((m) => m.name) });
+			this.broadcastMemberContexts(false);
 		}
 		this.options.onChange?.();
 		return result;
@@ -1104,6 +1154,12 @@ export class StewardRuntime {
 				this.tracker.drop(member.name);
 			}
 			this.emitViz({ kind: "roster_event", action: "fired", names: fired.map((m) => m.name) });
+			for (const member of fired) {
+				for (const [id, rec] of this.assignedTasks) {
+					if (rec.target === member.name) this.assignedTasks.delete(id);
+				}
+			}
+			this.broadcastMemberContexts(false);
 			this.options.onChange?.();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			return { ok: true, message: [
@@ -1169,6 +1225,12 @@ export class StewardRuntime {
 				this.tracker.drop(member.name);
 			}
 			this.emitViz({ kind: "roster_event", action: "fired", names: fired.map((m) => m.name) });
+			for (const member of fired) {
+				for (const [id, rec] of this.assignedTasks) {
+					if (rec.target === member.name) this.assignedTasks.delete(id);
+				}
+			}
+			this.broadcastMemberContexts(false);
 			this.options.onChange?.();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			return {
@@ -1237,6 +1299,7 @@ export class StewardRuntime {
 		}
 		if (restored.length > 0) {
 			this.emitViz({ kind: "roster_event", action: "recalled", names: restored.map((m) => m.name) });
+			this.broadcastMemberContexts(false);
 		}
 		this.options.onChange?.();
 		const who = restored.map((m) => `${m.codename}(${m.name})`).join("、");
@@ -1383,7 +1446,26 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 派活时记录实际说话人，并按需拼装结构化派活契约与目标符号轮廓。回执仍按派活来源路由。 */
+	/** 正式创建并派发任务：写进目标 `[TASKS]` 状态块并推送极简触发消息唤醒。 */
+	async createTask(
+		target: string,
+		text: string,
+		assigner?: string,
+		source?: "user",
+		brief?: TaskBrief,
+	): Promise<TalkResult> {
+		const resolved = locate(this.team, target)?.name ?? target;
+		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
+		const payload = formatTaskBrief(text, brief, this.cwd);
+		return this.insert(resolved, payload, {
+			assigner,
+			sender,
+			...(brief?.isolate ? { isolate: true } : {}),
+			...(brief?.files?.length ? { files: brief.files } : {}),
+		});
+	}
+
+	/** 兼容旧调用点：等价于 `createTask`；纯对话请使用 `sendTalk`。 */
 	async talk(
 		target: string,
 		text: string,
@@ -1392,14 +1474,269 @@ export class StewardRuntime {
 		source?: "user",
 		brief?: TaskBrief,
 	): Promise<TalkResult> {
-		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
-		const payload = formatTaskBrief(text, brief, this.cwd);
-		return this.insert(target, payload, {
-			assigner,
-			sender,
-			...(brief?.isolate ? { isolate: true } : {}),
-			...(brief?.files?.length ? { files: brief.files } : {}),
+		return this.createTask(target, text, assigner, source, brief);
+	}
+
+	/**
+	 * 非阻塞纯对话：不创建任务、不占工单队列、不切 worktree，按角色权限直达并唤醒对方。
+	 */
+	async sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult> {
+		this.reload();
+		const cleanText = text.trim();
+		if (!cleanText) return { ok: false, message: "talk 内容不能为空" };
+		const verdict = authorize(this.team, { from, action: "talk", target: targetRaw });
+		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "talk refused" };
+
+		const fromLabel = from === "boss" ? "boss" : this.codenameOf(from);
+		if (targetRaw.trim() === "boss") {
+			this.emitViz({
+				kind: "message",
+				from,
+				fromLabel,
+				to: "boss",
+				toLabel: "boss",
+				messageKind: "talk",
+				summary: cleanText,
+			});
+			this.announceToBoss(`[talk from ${fromLabel}]\n${cleanText}`, false);
+			return { ok: true, target: "boss", codename: "boss", message: "已将对话发送给 boss。" };
+		}
+
+		const target = locate(this.team, targetRaw);
+		if (!target) return { ok: false, message: `找不到成员 "${targetRaw}"` };
+		this.assertOpen(target.name);
+
+		// 若上级对已提交验收的成员发起 talk（例如打回修改），把其派出的 pending_review 任务恢复为 active。
+		let reactivated = false;
+		for (const rec of this.assignedTasks.values()) {
+			if (rec.target === target.name && rec.assigner === from && rec.state === "pending_review") {
+				rec.state = "active";
+				rec.reportedDone = false;
+				reactivated = true;
+			}
+		}
+		await this.syncMemberContext(target.name, reactivated);
+
+		this.emitViz({
+			kind: "message",
+			from,
+			fromLabel,
+			to: target.name,
+			toLabel: target.codename,
+			messageKind: "talk",
+			summary: cleanText,
 		});
+		void this.pool.insert(target.name, `[talk from ${fromLabel}]\n${cleanText}`).catch(() => {});
+		this.options.onChange?.();
+		return {
+			ok: true,
+			target: target.name,
+			codename: target.codename,
+			message: `已发送对话给 ${target.codename}(${target.name})。`,
+		};
+	}
+
+	/**
+	 * 上级正式验收结单（单条与多条任务统一走它）：
+	 * - 校验权限（boss 可结任意单，部长只能结自己派出的单）；
+	 * - 从执行者 `[TASKS]` 删除该任务，写任务报告、沉淀共享事实；
+	 * - 向执行者重锚最新 `[STEWARD ACTIVE]` 状态块（清空后提示可保持空闲）。
+	 */
+	async finishTask(
+		actor: string,
+		taskId: string,
+		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+	): Promise<FinishTaskResult> {
+		this.reload();
+		const cleanId = taskId.trim();
+		const record = this.assignedTasks.get(cleanId);
+		const pendingJob = this.pending.get(cleanId);
+		if (!record && !pendingJob) {
+			return { ok: false, message: `找不到在途或待验收的任务 ${cleanId}（可能已结单或编号有误）` };
+		}
+		const target = record?.target ?? pendingJob!.target;
+		const assigner = record?.assigner ?? pendingJob?.assigner ?? "boss";
+		const verdict = authorize(this.team, { from: actor, action: "finish_task", assigner });
+		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
+
+		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
+		const codename = this.codenameOf(target);
+		const actorLabel = actor === "boss" ? "boss" : this.codenameOf(actor);
+		const reportPath = record?.reportPath ?? reportFile(this.paths, cleanId);
+
+		// 从活跃任务表移除。
+		this.assignedTasks.delete(cleanId);
+
+		// 若该任务仍在执行队列中且被取消，中止在途执行。
+		if (outcome === "cancelled" && pendingJob) {
+			pendingJob.cancellation.abort();
+			this.pending.delete(cleanId);
+		}
+		if (this.options.sessionId && !this.pending.has(cleanId)) {
+			try {
+				updateTasks(this.paths, (tasks) => tasks.filter((t) => t.taskId !== cleanId));
+			} catch {
+				// 账本清理失败不阻断结单。
+			}
+		}
+
+		// 写/更新报告文件（如果已有报告且本次无新 summary 则保留，否则落盘最终交付正文）。
+		const finalReply = [record?.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
+			.filter(Boolean)
+			.join("\n\n");
+		if (!this.closing && (finalReply || !existsSync(reportPath))) {
+			try {
+				mkdirSync(this.paths.reports, { recursive: true });
+				const body = renderReport({
+					taskId: cleanId,
+					member: target,
+					task: record?.text ?? pendingJob?.text ?? "",
+					reply: finalReply || (outcome === "cancelled" ? "任务已由上级取消。" : "任务已由上级验收结单。"),
+					error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
+					startedAt: record?.createdAt ?? pendingJob?.acceptedAt ?? Date.now(),
+					finishedAt: Date.now(),
+					sessionFile: this.pool.sessionOf(target) ?? sessionFile(this.paths, target),
+					selfEdits: this.planState.selfEditCount,
+					outcome: {
+						status: outcome === "cancelled" ? "failed" : "done",
+						text: finalReply,
+						...(outcome === "cancelled" ? { error: "cancelled" } : {}),
+					},
+				});
+				const tmp = `${reportPath}.${process.pid}.tmp`;
+				writeFileSync(tmp, body, "utf8");
+				renameSync(tmp, reportPath);
+			} catch {
+				// 报告落盘失败不阻断结单。
+			}
+		}
+
+		// 验收通过时沉淀共享事实，供同任务后续/并行派活共享。
+		if (!this.closing && outcome === "done" && finalReply.trim()) {
+			try {
+				recordFact(
+					this.paths,
+					buildSharedFact({
+						taskId: cleanId,
+						member: target,
+						codename,
+						taskText: record?.text ?? pendingJob?.text ?? "",
+						reply: finalReply,
+						reportFileName: basename(reportPath),
+						worktreeBranch: record?.worktreeBranch,
+					}),
+				);
+			} catch {
+				// 共享事实写入失败不阻断结单。
+			}
+		}
+
+		// 重锚执行者的状态块（删掉已结单任务；若无剩余任务，状态块写明「暂时无任务，可保持空闲」）。
+		const remainingForTarget = this.assignedTasksOf(target);
+		await this.syncMemberContext(target, true);
+		this.broadcastMemberContexts(false);
+
+		const summaryNote = options.summary ? `：${options.summary}` : "";
+		const actionLabel = outcome === "cancelled" ? "取消" : "验收结单";
+		this.emitViz({
+			kind: "message",
+			from: actor,
+			fromLabel: actorLabel,
+			to: target,
+			toLabel: codename,
+			messageKind: "finish",
+			ok: outcome === "done",
+			taskId: cleanId,
+			summary: `${actionLabel}${summaryNote}`,
+		});
+
+		// 通知执行者（已空闲且无剩余任务时仅静默追加历史，不无故唤醒烧 token）。
+		const memberStatus = this.tracker.get(target)?.state ?? "idle";
+		const notice = `[steward] 任务 ${cleanId} 已由 ${actorLabel} ${actionLabel}${summaryNote}。${remainingForTarget.length === 0 ? "当前已无剩余任务，可保持空闲。" : `当前仍有 ${remainingForTarget.length} 项在途任务（见最新状态块 [TASKS]）。`}`;
+		if (this.team.members[target] && !this.stoppingMembers.has(target)) {
+			if (memberStatus === "running" || (memberStatus === "waiting" && remainingForTarget.length > 0)) {
+				void this.pool.insert(target, notice).catch(() => {});
+			} else {
+				void this.pool.say(target, notice).catch(() => {});
+			}
+		}
+
+		this.options.onChange?.();
+		return {
+			ok: true,
+			taskId: cleanId,
+			target,
+			codename,
+			outcome,
+			reportPath,
+			message: `已${actionLabel} ${codename} 的任务 ${cleanId}（已从其 [TASKS] 状态块移除，报告：${reportPath}）。`,
+		};
+	}
+
+	/** 更新前台 boss 当前状态并同步给在线成员的 `[TEAM]` 状态块。 */
+	setBossState(state: string): void {
+		if (this.bossLiveState === state) return;
+		this.bossLiveState = state;
+		this.broadcastMemberContexts(false);
+	}
+
+	/** 读取某成员名下尚未 `finish_task` 结单的所有任务。 */
+	assignedTasksOf(name: string): AssignedTaskRecord[] {
+		const out: AssignedTaskRecord[] = [];
+		for (const rec of this.assignedTasks.values()) {
+			if (rec.target === name) out.push(rec);
+		}
+		return out;
+	}
+
+	/** 构造指定成员的 `[STEWARD ACTIVE]` 动态状态块（纯快照读取，便于单测）。 */
+	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
+		const member = this.team.members[name];
+		if (!member) return null;
+		let facts = "";
+		try {
+			facts = formatFacts(readFacts(this.paths));
+		} catch {
+			// 共享事实损坏时不阻断状态块生成。
+		}
+		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name).map((rec) => ({
+			taskId: rec.taskId,
+			assigner: rec.assigner,
+			assignerLabel: rec.assignerLabel,
+			state: rec.state,
+			text: rec.text,
+			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
+			...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
+		}));
+		const built = buildMemberState({
+			member,
+			team: this.team,
+			statuses: this.tracker.all(),
+			bossState: this.bossLiveState,
+			board: readBoard(this.paths),
+			notes: this.readNotes(name),
+			facts,
+			tasks,
+			reanchor,
+		});
+		return {
+			state: built.state,
+			scope: built.scope,
+			...(built.reanchor ? { reanchor: true } : {}),
+		};
+	}
+
+	/** 同步单个成员的最新 `[STEWARD ACTIVE]` 动态状态块到 rack。 */
+	async syncMemberContext(name: string, reanchor = false): Promise<void> {
+		const ctx = this.memberContextOf(name, reanchor);
+		await this.pool.setContext(name, ctx);
+	}
+
+	/** 同步全员最新 `[STEWARD ACTIVE]` 状态块（仅热推已上线会话，不冷启空闲成员）。 */
+	broadcastMemberContexts(reanchor = false): void {
+		for (const name of Object.keys(this.team.members)) {
+			void this.syncMemberContext(name, reanchor).catch(() => {});
+		}
 	}
 
 	/**
@@ -1451,6 +1788,38 @@ export class StewardRuntime {
 		const isUserDirect = opts.sender === "user" && !opts.assigner;
 		const fromId = isUserDirect ? "user" : (opts.assigner ?? "boss");
 		const fromLabel = isUserDirect ? "你" : fromId === "boss" ? "boss" : this.codenameOf(fromId);
+		const assignerMember = opts.assigner ? this.team.members[opts.assigner] : undefined;
+
+		// 超长任务正文落盘到 `.pi/steward/tasks/<taskId>.md`，供状态块截断时指路按需 read。
+		let taskFile: string | undefined;
+		if (text.length > MEMBER_TASK_MAX_CHARS) {
+			try {
+				const tasksDir = join(this.paths.root, "tasks");
+				mkdirSync(tasksDir, { recursive: true });
+				const fullTaskPath = join(tasksDir, `${taskId}.md`);
+				writeFileSync(fullTaskPath, text, "utf8");
+				taskFile = `.pi/steward/tasks/${taskId}.md`;
+			} catch {
+				// 落盘失败不阻断派活。
+			}
+		}
+
+		const concurrentNonWrite = !this.isWriteTask(target) && this.taskQueues.has(target);
+		const initialState: TaskLifecycleState = this.isWriteTask(target) && this.taskQueues.has(target) ? "queued" : "active";
+		this.assignedTasks.set(taskId, {
+			taskId,
+			target,
+			assigner: opts.assigner ?? "boss",
+			assignerLabel: fromLabel,
+			assignerDepartment: assignerMember?.department,
+			assignerGeneration: assignerMember?.generation,
+			text,
+			...(taskFile ? { taskFile } : {}),
+			state: initialState,
+			reportPath,
+			createdAt: Date.now(),
+		});
+
 		this.emitViz({
 			kind: "message",
 			from: fromId,
@@ -1461,11 +1830,23 @@ export class StewardRuntime {
 			taskId,
 			summary: text,
 		});
+
+		if (concurrentNonWrite) {
+			// 非写角色（部长 / 审查 / 规划）支持多任务并行激活：直接同步状态块并唤醒，不堵串行队列，彻底消除 AB-BA 死锁。
+			await this.syncMemberContext(target, true);
+			const triggerText = messageFrom(opts.sender ?? fromLabel, `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`);
+			void this.pool.insert(target, triggerText).catch(() => {});
+			this.options.onChange?.();
+			return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+		}
+
+		// 先同步登记到 pending（确保同 tick 并行派活能互相看见并触发 worktree 隔离），再后台推送状态块。
 		void this.acceptTask(
 			taskId,
 			this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files),
 			reportPath,
 		).catch(() => {});
+		void this.syncMemberContext(target, true).catch(() => {});
 		return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
 	}
 
@@ -1586,6 +1967,27 @@ export class StewardRuntime {
 		const { target } = pending;
 		this.pending.set(taskId, pending);
 		const previous = this.taskQueues.get(target);
+		if (!this.assignedTasks.has(taskId)) {
+			const assigner = pending.assigner ?? "boss";
+			const assignerMember = pending.assigner ? this.team.members[pending.assigner] : undefined;
+			const assignerLabel = pending.sender === "user" && !pending.assigner
+				? "你"
+				: assigner === "boss"
+					? "boss"
+					: this.codenameOf(assigner);
+			this.assignedTasks.set(taskId, {
+				taskId,
+				target,
+				assigner,
+				assignerLabel,
+				assignerDepartment: pending.assignerDepartment ?? assignerMember?.department,
+				assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
+				text: pending.text,
+				state: previous && this.isWriteTask(target) ? "queued" : "active",
+				reportPath,
+				createdAt: Date.now(),
+			});
+		}
 		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
 			.then(() => this.executeTaskBody(taskId, pending, reportPath))
 			.finally(() => {
@@ -1734,31 +2136,20 @@ export class StewardRuntime {
 		return { member, startedAt, prior, isolation, releaseMainWriter };
 	}
 
-	/** 阶段 2：拼装发给成员的最终 prompt（黑板/交接笔记/共享事实按指纹去重注入）。 */
+	/** 阶段 2：生成发给成员的极简触发消息（黑板、团队、笔记、共享事实与任务详情均由成员 `[STEWARD ACTIVE]` 动态块承载）。 */
 	private composeTaskPrompt(
 		taskId: string,
 		pending: QueuedTask,
 		member: Member,
 		prior: TaskStart | undefined,
 	): { prompt: string; nextSnapshot: SnapshotMemory } {
-		const taskText = prior
-			? `[steward] 继续原任务 ${taskId}。先核对中断前的操作结果，再继续未完成的步骤。\n\n${pending.text}`
-			: pending.text;
-		let facts = "";
-		try {
-			facts = formatFacts(readFacts(this.paths), taskId);
-		} catch (error) {
-			this.options.onWarning?.(`共享事实无法读取，已跳过注入：${(error as Error).message}`);
-		}
-		const composed = composeMemberContext({
-			board: readBoard(this.paths),
-			notes: this.readNotes(pending.target),
-			facts,
-			task: taskText,
-			generation: member.generation ?? 1,
-			previous: this.memberSnapshots.get(pending.target),
-		});
-		return { prompt: messageFrom(pending.sender, composed.text), nextSnapshot: composed.next };
+		const trigger = prior
+			? `继续原任务 ${taskId}（先核对中断前的操作结果，完整任务与背景见下方最新状态块 [TASKS]）`
+			: `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`;
+		return {
+			prompt: messageFrom(pending.sender, trigger),
+			nextSnapshot: { generation: member.generation ?? 1 },
+		};
 	}
 
 	/** 阶段 3：任务结算——写报告、清理任务账本、记指标、写共享事实并路由回执。 */
@@ -1787,6 +2178,16 @@ export class StewardRuntime {
 		// 任务失败后回到 idle；状态只保留短摘要，报告保留详细错误（报告 H4）。
 		this.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
 		this.pending.delete(taskId);
+		const assigned = this.assignedTasks.get(taskId);
+		const alreadyReportedDone = assigned?.reportedDone === true;
+		if (assigned && !error) {
+			assigned.state = "pending_review";
+			if (reply.trim()) assigned.lastReportText = reply;
+		} else if (assigned && error) {
+			// 执行异常失败：保留在任务表待上级处理或 cancel，记下错误。
+			assigned.lastReportText = `失败：${error}`;
+		}
+		void this.syncMemberContext(target, true).catch(() => {});
 
 		const finishedAt = Date.now();
 		const body = renderReport({
@@ -1867,6 +2268,7 @@ export class StewardRuntime {
 						touchedFiles,
 					}),
 				);
+				this.broadcastMemberContexts(false);
 			} catch {
 				// 共享事实写入失败不阻断回执投递。
 			}
@@ -1880,7 +2282,10 @@ export class StewardRuntime {
 			: isolation.reason
 				? `\n\n[worktree] ${isolation.reason}`
 				: "";
-		if (!this.closing) {
+		const finishReminder = !error && !alreadyReportedDone && assigned
+			? `\n\n[steward] 任务 ${taskId} 尚未结单，确认无误请调 finish_task({ taskId: "${taskId}" })，需修改请用 talk 打回。`
+			: "";
+		if (!this.closing && !alreadyReportedDone) {
 			const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
 			this.emitViz({
 				kind: "message",
@@ -1893,7 +2298,7 @@ export class StewardRuntime {
 				taskId,
 				summary: error ? `失败：${error}` : summary,
 			});
-			this.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}`, {
+			this.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${finishReminder}`, {
 				from: this.codenameOf(target),
 				taskId,
 				department: pending.assignerDepartment,
@@ -1932,6 +2337,12 @@ export class StewardRuntime {
 			beforeUsage = this.usageOf(target);
 
 			const { prompt, nextSnapshot } = this.composeTaskPrompt(taskId, pending, member, prior);
+			const assigned = this.assignedTasks.get(taskId);
+			if (assigned) {
+				assigned.state = "active";
+				if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
+			}
+			await this.syncMemberContext(target, true);
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			else if (this.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.cwd);
 			if (!active()) return;
@@ -2115,6 +2526,7 @@ export class StewardRuntime {
 		const path = notesFile(this.paths, name);
 		mkdirSync(this.paths.notes, { recursive: true });
 		writeFileSync(path, content, "utf8");
+		void this.syncMemberContext(name, true).catch(() => {});
 		this.emitViz({
 			kind: "message",
 			from: "boss",
@@ -2135,15 +2547,55 @@ export class StewardRuntime {
 	/**
 	 * 投递一条 report。
 	 *
-	 * 投给 boss 时走 `deliverToBoss`（和任务报告同一条通道：以 `[reply from X]` 落进 boss 对话）；
-	 * 投给 manager 时以 followUp 塞进主管会话并让它醒来汇总（`pool.insert`），不再只写不醒。
+	 * - 带 `taskId` 且任务属于该成员时：
+	 *   - `kind === "done"` 将任务置为 `pending_review` 并记录交付正文，唤醒派活人验收并调用 `finish_task`；
+	 *   - 除显式合法越级外，精准路由回该任务的派活人（如某部门部长或 boss）。
+	 * - 越级 `to: "boss"`：
+	 *   - `reviewer` / `planner` / `manager` / 直属 boss 随时可发给 boss；
+	 *   - 部门内普通 `worker` 仅当 `severity === "critical"` 且携带非空 `reason` 时放行，并抄送本部门在岗部长。
 	 */
 	private deliverReport(sender: Member, event: ReportEvent): void {
-		const escalate = event.escalate && (sender.role === "reviewer" || sender.role === "planner");
 		const isProgress = event.reportKind === "progress";
+		const isDone = event.reportKind === "done";
 		const urgent = !isProgress;
 		const from = sender.codename;
-		if (escalate || !sender.department || sender.role === "manager") {
+		const dept = sender.department;
+
+		const roleCanAlwaysEscalate = sender.role === "reviewer" || sender.role === "planner";
+		const workerCriticalEscalate =
+			event.escalate &&
+			sender.role === "worker" &&
+			event.severity === "critical" &&
+			Boolean(event.reason?.trim());
+		const escalate = event.escalate && (roleCanAlwaysEscalate || workerCriticalEscalate);
+
+		// 若关联了本人的任务，更新其待验收状态并按任务派活人路由。
+		const linkedTask = event.taskId ? this.assignedTasks.get(event.taskId) : undefined;
+		const taskMatchesSender = Boolean(linkedTask && linkedTask.target === sender.name);
+		if (taskMatchesSender && linkedTask && isDone) {
+			linkedTask.state = "pending_review";
+			linkedTask.lastReportText = event.text;
+			linkedTask.reportedDone = true;
+			void this.syncMemberContext(sender.name, true).catch(() => {});
+		}
+
+		// 计算目标收件人：合法越级 → boss；否则有绑定任务 → 任务派活人；否则直属上级。
+		// 注意：部门内普通成员（非 manager 且有 dept）无任务绑定时，即便部长已缺位（upOf 返回 "boss"），
+		// 也必须走部门交接档，不能绕过交接直发 boss。
+		const directToBoss = !dept || sender.role === "manager";
+		const shouldGoBoss = escalate || (taskMatchesSender && linkedTask?.assigner === "boss") || (!taskMatchesSender && directToBoss);
+		const routeTarget = shouldGoBoss
+			? "boss"
+			: taskMatchesSender && linkedTask
+				? linkedTask.assigner
+				: upOf(this.team, sender);
+
+		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
+		const doneHint = isDone && event.taskId
+			? `\n\n[steward] 对方已提交验收，确认无误请调 finish_task({ taskId: "${event.taskId}" }) 结单；如需修改请用 talk 打回。`
+			: "";
+
+		if (shouldGoBoss) {
 			this.emitViz({
 				kind: "message",
 				from: sender.name,
@@ -2151,54 +2603,96 @@ export class StewardRuntime {
 				to: "boss",
 				toLabel: "boss",
 				messageKind: escalate ? "escalate" : "report",
-				department: sender.department || undefined,
+				...(event.taskId ? { taskId: event.taskId } : {}),
+				department: dept || undefined,
 				summary: event.text,
 			});
-			const header = isProgress
-				? `[progress from ${from}] (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中)`
-				: `[reply from ${from}] (${escalate ? "越级上报" : "上报给 boss"})`;
-			this.announceToBoss(`${header}\n${event.text}`, urgent);
+			const criticalNote = workerCriticalEscalate ? ` · 紧急越级原因：${event.reason!.trim()}` : "";
+			const header = isDone
+				? `[report/done from ${from}]${taskTag} (提交验收给 boss${criticalNote})`
+				: isProgress
+					? `[progress from ${from}]${taskTag} (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中${criticalNote})`
+					: `[reply from ${from}]${taskTag} (${escalate ? "越级上报" : "上报给 boss"}${criticalNote})`;
+			this.announceToBoss(`${header}\n${event.text}${doneHint}`, urgent);
+
+			// 部门内普通 worker 紧急越级上报 boss 时，抄送一份给本部门在岗部长。
+			if (workerCriticalEscalate && dept) {
+				const mgrName = upOf(this.team, sender);
+				const mgr = mgrName !== "boss" && !this.stoppingMembers.has(mgrName) ? this.team.members[mgrName] : undefined;
+				if (mgr && !this.hasPausedTask(mgr.name)) {
+					const ccText = `[抄送 · 紧急越级上报 from ${from}] (已越级上报 boss · 原因：${event.reason!.trim()})\n${event.text}`;
+					void this.pool.insert(mgr.name, ccText).catch(() => {});
+				}
+			}
 			return;
 		}
-		const department = sender.department;
-		const to = upOf(this.team, sender);
-		const recipient = to === "boss" || this.stoppingMembers.has(to) ? undefined : this.team.members[to];
+
+		const recipient = routeTarget !== "boss" && !this.stoppingMembers.has(routeTarget)
+			? this.team.members[routeTarget]
+			: undefined;
+		const targetDept = recipient?.department || (taskMatchesSender ? linkedTask?.assignerDepartment : undefined) || dept;
 		this.emitViz({
 			kind: "message",
 			from: sender.name,
 			fromLabel: from,
-			to: recipient?.name ?? `dept:${department}`,
-			toLabel: recipient?.codename ?? `${department}收件箱`,
+			to: recipient?.name ?? (targetDept ? `dept:${targetDept}` : "boss"),
+			toLabel: recipient?.codename ?? (targetDept ? `${targetDept}收件箱` : "boss"),
 			messageKind: "report",
-			department,
+			...(event.taskId ? { taskId: event.taskId } : {}),
+			department: targetDept || undefined,
 			summary: event.text,
 		});
-		const header = isProgress
-			? `[progress from ${from}] (阶段进展给 ${recipient?.codename ?? `「${department}」部长`} · 仍在执行中)`
-			: `[reply from ${from}] (上报给 ${recipient?.codename ?? `「${department}」部长`})`;
+		const recipientLabel = recipient?.codename ?? (targetDept ? `「${targetDept}」部长` : "boss");
+		const header = isDone
+			? `[report/done from ${from}]${taskTag} (提交验收给 ${recipientLabel})`
+			: isProgress
+				? `[progress from ${from}]${taskTag} (阶段进展给 ${recipientLabel} · 仍在执行中)`
+				: `[reply from ${from}]${taskTag} (上报给 ${recipientLabel})`;
+		const fullText = `${header}\n${event.text}${doneHint}`;
 		const item = {
 			kind: "report" as const,
 			from,
-			to: recipient?.name ?? to,
-			text: `${header}\n${event.text}`,
+			to: recipient?.name ?? routeTarget,
+			...(event.taskId ? { taskId: event.taskId } : {}),
+			text: fullText,
 		};
 		if (recipient && !this.hasPausedTask(recipient.name)) {
-			// 阶段进展不打破汇聚屏障，也不被屏障吞掉：直接排队/空闲立即唤醒主管。
+			// 阶段进展不打破汇聚屏障，也不被屏障吞掉：直接排队/空闲立即唤醒上级。
 			const payload = urgent
 				? (() => {
 					const intercepted = this.waitBarriers.intercept(recipient.name, {
+						taskId: event.taskId,
 						from,
-						department,
-						text: item.text,
+						department: targetDept,
+						text: fullText,
 						urgent: true,
 					});
-					return intercepted.action === "flush" ? intercepted.text : item.text;
+					return intercepted.action === "flush" ? intercepted.text : fullText;
 				})()
-				: item.text;
-			void this.pool.insert(recipient.name, payload).catch(() => this.queueHandover(department, { ...item, text: payload }));
+				: fullText;
+			void this.pool.insert(recipient.name, payload).catch(() => this.queueHandover(targetDept, { ...item, text: payload }));
 			return;
 		}
-		this.queueHandover(department, item);
+		this.queueHandover(targetDept, item);
+	}
+
+	private async handleMemberTalk(actor: MemberIdentity, event: TalkEvent): Promise<void> {
+		const sender = this.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const result = await this.sendTalk(actor.name, event.target, event.text);
+		if (!result.ok) {
+			await this.replyToManager(actor, result.message);
+		}
+	}
+
+	private async handleMemberFinishTask(actor: MemberIdentity, event: FinishTaskEvent): Promise<void> {
+		const sender = this.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const result = await this.finishTask(actor.name, event.taskId, {
+			outcome: event.outcome,
+			summary: event.summary,
+		});
+		await this.replyToManager(actor, result.message);
 	}
 
 	/**
@@ -2242,10 +2736,10 @@ export class StewardRuntime {
 			return;
 		}
 
-		const verdict = authorize(this.team, { from: actor.name, action: "talk", target: event.target });
+		const verdict = authorize(this.team, { from: actor.name, action: "create_task", target: event.target });
 		const target = verdict.ok ? locate(this.team, event.target) : undefined;
 		if (!target) {
-			await this.replyToManager(actor, verdict.reason ?? "talk refused");
+			await this.replyToManager(actor, verdict.reason ?? "create_task refused");
 			return;
 		}
 		const brief = event.files || event.context || event.boundaries || event.verify || event.isolate
@@ -2257,9 +2751,13 @@ export class StewardRuntime {
 				...(event.isolate ? { isolate: true } : {}),
 			}
 			: undefined;
-		const result = await this.talk(target.name, event.task, false, manager.name, undefined, brief);
+		const result = await this.createTask(target.name, event.task, manager.name, undefined, brief);
 		const warn = result.warnings?.length ? `\n注意：${result.warnings.join("；")}` : "";
-		await this.replyToManager(actor, `已派给 ${target.codename}（task ${result.taskId}）；它的报告会回到你这里。${warn}`);
+		const reverseTask = this.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
+		const loopHint = reverseTask
+			? `\n提示：你名下正有 ${target.codename} 派出的任务 ${reverseTask.taskId}；若本次是为了向对方交卷，下次直接调 report({ taskId: "${reverseTask.taskId}", kind: "done", text }) 即可。`
+			: "";
+		await this.replyToManager(actor, `已为 ${target.codename} 创建任务（task ${result.taskId}）；对方提交验收后请调用 finish_task 结单。${warn}${loopHint}`);
 	}
 
 	/** 给发起请求的那个成员会话投递结果。 */
@@ -2627,17 +3125,26 @@ export class StewardRuntime {
 		return readBoard(this.paths);
 	}
 
-	/** 写共享黑板：目标 / 约束 / 进度，成员下次派活就会看到。 */
+	/** 写共享黑板：目标 / 约束 / 进度，立刻同步到全体成员最新的 `[STEWARD ACTIVE]` 状态块。 */
 	writeBoard(content: string): string {
 		const path = writeBoard(this.paths, content);
+		this.broadcastMemberContexts(true);
 		this.options.onChange?.();
 		return path;
 	}
 
-	/** 供可视化快照读取当前在途任务的只读摘要。 */
+	/** 供可视化快照读取当前在途与待验收任务的只读摘要。 */
 	pendingTaskSummaries(): Map<string, { target: string; text: string; assigner?: string }> {
 		const out = new Map<string, { target: string; text: string; assigner?: string }>();
+		for (const [taskId, rec] of this.assignedTasks) {
+			out.set(taskId, {
+				target: rec.target,
+				text: rec.text,
+				...(rec.assigner && rec.assigner !== "boss" ? { assigner: rec.assigner } : {}),
+			});
+		}
 		for (const [taskId, job] of this.pending) {
+			if (out.has(taskId)) continue;
 			out.set(taskId, {
 				target: job.target,
 				text: job.text,

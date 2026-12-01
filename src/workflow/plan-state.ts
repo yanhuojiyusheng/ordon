@@ -37,10 +37,10 @@ export class PlanState {
 	/** 只看计划阶段的拦截（草案期 / 已取消）。 */
 	phaseBlock(): string | undefined {
 		if (this.phase === "drafting") {
-			return "现在是草案期：还没拿到用户的确认。先调 propose_plan 交编制计划（成员 + 分步计划 + 验收），用户点「确认开工」之后才能 hire / talk。";
+			return "现在是草案期：还没拿到用户的确认。先调 propose_plan 交编制计划（成员 + 分步计划 + 验收），用户点「确认开工」之后才能 hire / create_task。";
 		}
 		if (this.phase === "cancelled") {
-			return "用户取消了这个任务的计划：现在不能 hire / talk。要重新开工，先交一份新草案（propose_plan），等用户确认。";
+			return "用户取消了这个任务的计划：现在不能 hire / create_task。要重新开工，先交一份新草案（propose_plan），等用户确认。";
 		}
 		return undefined;
 	}
