@@ -11,6 +11,7 @@ import {
 	hostModule,
 	load,
 	loadTeam,
+	runtimeModule,
 	saveTeam,
 } from "./lib/context.mjs";
 
@@ -404,5 +405,135 @@ await check("会话文件：分目录布局下成员仍能定位到真实账本�
 	assert(join(derived, "assigned-tasks.json") === paths.assignedTasks, "推导出的账本路径必须与真实账本一致");
 	} finally {
 		pool.shutdown();
+	}
+});
+
+// ---- 召回后的会话路径归属（工单 t-20261201173852-7db024992f94） ----
+// `restoreMember()` 原样继承召回条目里 fire 那一刻的 sessionFile（旧扁平布局），而重启走
+// `loadTeam()` → `normalizeSessionFiles()` 按现在的花名册重算归属。召回当轮必须先按同一判定
+// 重算一次，否则恢复当轮写的历史落在旧扁平文件、重启后却指向分目录（两轮读写断开）。
+// 这里只验证「当轮绑定 == 重启后绑定」，不搬旧文件、不按内容猜归属。
+const recallMember = (name, codename, generation, sessionFile, department = "") => ({
+	name,
+	codename,
+	role: "worker",
+	department,
+	persona: "",
+	createdAt: "2026-12-01T00:00:00.000Z",
+	generation,
+	sessionFile,
+});
+const seedRecallTeam = async (paths, dir, recalls, members = {}, departments = []) => {
+	const { writeFileSync } = await import("node:fs");
+	writeFileSync(paths.team, JSON.stringify({ version: 1, root: dir, revision: 1, members, departments, recalls }, null, 2));
+};
+
+await check("会话文件：旧扁平归属冲突时，召回当轮绑定与重启后一致且不落在冲突文件上", async () => {
+	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths } = freshProject("session-recall");
+	const clash = join(paths.sessions, "a.2.jsonl");
+	const sentinel = '{"type":"session","note":"ONLY-A-GEN2-HISTORY"}\n';
+	writeFileSync(clash, sentinel);
+	const now = Date.now();
+	// 历史数据：暂离记录里 a 的第 2 代登记着旧扁平 sessions/a.2.jsonl，同时花名册上已有成员
+	// a.2（它的自然第 1 代路径正是同一条）→ 归属已不可证明，召回当轮必须让位到分目录布局。
+	await seedRecallTeam(paths, dir, [
+		{ name: "a", member: recallMember("a", "甲", 2, clash), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "fire" },
+	], { "a.2": recallMember("a.2", "点甲", 1, clash) });
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		const recalled = await runtime.recall("a");
+		assert(recalled.ok, `召回应成功：${recalled.message}`);
+		const bind = runtime.pool.sessionOf("a");
+		const restart = loadTeam(paths).members.a?.sessionFile;
+		assert(bind === restart, `召回当轮绑定必须与重启后一致：${bind} vs ${restart}`);
+		assert(bind !== clash, `归属不可证明就不能绑到冲突文件，实际 ${bind}`);
+		assert(bind.endsWith(join("a", "2.jsonl")), `a 的第 2 代应进分目录布局，实际 ${bind}`);
+		assert(loadTeam(paths).members["a.2"].sessionFile === join(paths.sessions, "a.2", "1.jsonl"), `a.2 应独占分目录路径，实际 ${loadTeam(paths).members["a.2"].sessionFile}`);
+		assert(readFileSync(clash, "utf8") === sentinel, "召回不得改写旧扁平文件");
+		assert(existsSync(clash), "旧文件必须原处保留，不迁移不删除");
+	} finally {
+		runtime.stop();
+	}
+});
+
+await check("会话文件：无冲突时召回后仍用旧扁平路径，并读得到召回前写的历史", async () => {
+	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths } = freshProject("session-recall-keep");
+	const legacy = join(paths.sessions, "a.jsonl");
+	const sentinel = '{"type":"session","note":"BEFORE-FIRE"}\n';
+	writeFileSync(legacy, sentinel);
+	await seedRecallTeam(paths, dir, undefined, { a: recallMember("a", "甲", 1, legacy) });
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		runtime.start();
+		const fired = await runtime.fire(["a"]);
+		assert(fired.ok, `fire 应成功：${fired.message}`);
+		const recalled = await runtime.recall("a");
+		assert(recalled.ok, `召回应成功：${recalled.message}`);
+		const bind = runtime.pool.sessionOf("a");
+		assert(bind === legacy, `无冲突时召回后仍用旧扁平路径，实际 ${bind}`);
+		assert(bind === loadTeam(paths).members.a.sessionFile, `落盘路径应与绑定一致，实际 ${loadTeam(paths).members.a.sessionFile}`);
+		assert(readFileSync(legacy, "utf8") === sentinel, "旧会话文件必须逐字节原样保留");
+		assert(!existsSync(join(paths.sessions, "a", "1.jsonl")), "归属可证明时不该另建分目录文件");
+	} finally {
+		runtime.stop();
+	}
+});
+
+await check("会话文件：召回不搬迁、不按文件内容猜归属（冲突文件原处保留）", async () => {
+	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths } = freshProject("session-recall-nomove");
+	const clash = join(paths.sessions, "a.2.jsonl");
+	const sentinel = '{"type":"session","note":"A2-OWN-BYTES"}\n';
+	writeFileSync(clash, sentinel);
+	const now = Date.now();
+	await seedRecallTeam(paths, dir, [
+		{ name: "a", member: recallMember("a", "甲", 2, clash), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "fire" },
+	], { "a.2": recallMember("a.2", "点甲", 1, clash) });
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		const recalled = await runtime.recall("a");
+		assert(recalled.ok, `召回应成功：${recalled.message}`);
+		assert(existsSync(clash) && readFileSync(clash, "utf8") === sentinel, "旧扁平文件必须原处保留、内容不被改写");
+		const bind = runtime.pool.sessionOf("a");
+		assert(bind !== clash, `冲突文件不能被任一成员占用，实际 ${bind}`);
+		assert(!existsSync(bind) || readFileSync(bind, "utf8") === "", `新分目录文件不该带着别人的历史，实际 ${bind}`);
+	} finally {
+		runtime.stop();
+	}
+});
+
+await check("会话文件：部门召回整批恢复后每个成员的绑定与重启后一致", async () => {
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths } = freshProject("session-recall-dept");
+	const clash = join(paths.sessions, "b.2.jsonl");
+	writeFileSync(clash, '{"type":"session","note":"ONLY-B-GEN2-HISTORY"}\n');
+	const now = Date.now();
+	await seedRecallTeam(paths, dir, [
+		{ name: "b", member: recallMember("b", "乙", 2, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
+		{ name: "b.2", member: recallMember("b.2", "点乙", 1, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
+	], {}, [{ name: "ops", manager: "", members: [] }]);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		const recalled = await runtime.recall("ops", { department: true });
+		assert(recalled.ok, `部门召回应成功：${recalled.message}`);
+		const disk = loadTeam(paths);
+		for (const name of ["b", "b.2"]) {
+			const bind = runtime.pool.sessionOf(name);
+			assert(bind === disk.members[name].sessionFile, `${name} 的当轮绑定必须与重启后一致：${bind} vs ${disk.members[name].sessionFile}`);
+			assert(bind !== clash, `${name} 不能绑到冲突文件，实际 ${bind}`);
+		}
+		assert(runtime.pool.sessionOf("b") !== runtime.pool.sessionOf("b.2"), "同批两个成员不能共用一个 session 文件");
+	} finally {
+		runtime.stop();
 	}
 });

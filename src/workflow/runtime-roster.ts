@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { withStateLock } from "../project/lock.js";
-import { assertSafeName, reportFile } from "../project/paths.js";
+import { assertSafeName, memberSessionFile, reportFile } from "../project/paths.js";
 import { writeMemberPersona } from "../prompts/roles.js";
 import {
 	isEmptyTeam,
@@ -771,6 +771,13 @@ export class RosterController {
 			} catch (error) {
 				return { ok: false, message: (error as Error).message };
 			}
+		}
+		// 恢复当轮与重启后必须绑同一个会话文件：`restoreMember()` 原样继承召回条目里 fire 那一刻的
+		// sessionFile（旧扁平布局），而重启走 `loadTeam()` → `normalizeSessionFiles()` 按现在的花名册重算
+		// 归属。这里不先按同一判定重算一次，恢复当轮写的历史就落在旧扁平文件里，重启后却指向分目录。
+		// 只调既有判定（9155e4e 定死的口径），不搬旧文件、不猜归属。
+		for (const member of restored) {
+			member.sessionFile = memberSessionFile(this.host.paths, this.host.team, member.name, member.generation ?? 1, member.sessionFile || undefined);
 		}
 		this.host.save();
 		for (const member of restored) {
