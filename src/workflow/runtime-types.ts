@@ -1,0 +1,227 @@
+import type { StewardPaths } from "../project/paths.js";
+import type { RackPool } from "../rack/host.js";
+import type { MemberContextBlock, RackEvent } from "../rack/rack-protocol.js";
+import type { HireRequest } from "../team/approval.js";
+import type { ApprovalRecord } from "../team/hire.js";
+import type {
+	BossDelivery,
+	Member,
+	MemberUsage,
+	Role,
+	StewardConfig,
+	Team,
+	ThinkingLevel,
+} from "../team/types.js";
+import type { VizEvent } from "../tui/view/types.js";
+import type { TaskBrief } from "./brief.js";
+import type { HandoverItem } from "./handover.js";
+import type { TaskLifecycleState } from "./inject.js";
+import type { PlanState } from "./plan-state.js";
+import type { SnapshotMemory } from "./report.js";
+import type { StatusTracker } from "./status.js";
+import type { PendingTask, StoredTask } from "./task-journal.js";
+import type { WaitBarrierManager } from "./wait-barrier.js";
+import type { WorktreeRecord } from "./worktree.js";
+import type { WorktreeCoordinator } from "./worktree-coordinator.js";
+
+export type ReportEvent = Extract<RackEvent, { kind: "report" }>;
+export type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
+export type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
+export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
+export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
+export type MemberIdentity = Pick<Member, "name" | "generation">;
+
+export interface AssignedTaskRecord {
+	taskId: string;
+	target: string;
+	assigner: string;
+	assignerLabel: string;
+	assignerDepartment?: string;
+	assignerGeneration?: number;
+	text: string;
+	taskFile?: string;
+	state: TaskLifecycleState;
+	worktreeBranch?: string;
+	reportPath: string;
+	lastReportText?: string;
+	reportedDone?: boolean;
+	createdAt: number;
+}
+
+export type FinishTaskResult =
+	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
+	| { ok: false; message: string };
+
+export type SendTalkResult =
+	| { ok: true; target: string; codename: string; message: string }
+	| { ok: false; message: string };
+
+/** 一次 hire 请求里的一个人。 */
+export interface HireInput {
+	name: string;
+	codename?: string;
+	role?: Role;
+	department?: string;
+	persona?: string;
+	model?: string;
+	thinkingLevel?: ThinkingLevel;
+}
+
+export interface HireResult {
+	ok: boolean;
+	status: "admitted" | "pending" | "rejected" | "error";
+	message: string;
+	members: Member[];
+	requestId?: string;
+}
+
+export interface TalkResult {
+	taskId: string;
+	target: string;
+	/** 保留旧调用兼容。结果稍后以 `[reply from …]` 的形式回给派活人。 */
+	reply: string;
+	reportPath: string;
+	/** 派活时检测到的非阻断提醒（例如文件边界与其它在途写任务重叠）。 */
+	warnings?: string[];
+}
+
+export type QueuedTask = PendingTask & Pick<StoredTask, "sender" | "generation" | "acceptedAt" | "started"> & {
+	cancellation: AbortController;
+	resuming?: boolean;
+	/** 隔离任务返工时注入的对话正文（替代「新增任务」触发句）。 */
+	reworkPrompt?: string;
+	/** 隔离任务返工时复用的既有 worktree 记录。 */
+	reworkWorktree?: WorktreeRecord;
+};
+
+export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
+
+export interface StewardRuntimeOptions {
+	cwd: string;
+	/** 持久化的前台 Pi 会话。一次性会话的任务只在进程内保留。 */
+	sessionId?: string;
+	/** 审批申请写盘后调用。undefined 表示暂不处理。 */
+	requestHireApproval?: (request: HireRequest, signal: AbortSignal) => Promise<boolean | undefined>;
+	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。 */
+	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
+	/** 状态或团队发生变化时的钩子，用于刷面板。 */
+	onChange?: () => void;
+	/** 可选：可视化事件回调（消息路由、成员活跃度与入职/暂离动画），runtime 不碰 UI。 */
+	onViz?: (event: VizEvent) => void;
+	/** 非阻断运行时告警（例如成员模型配置回退到默认模型）。 */
+	onWarning?: (message: string) => void;
+	/** 前台 boss 当前使用的模型与思考强度：未单独配置模型/思考的成员默认跟随此值。 */
+	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
+}
+
+export function messageFrom(sender: string, text: string): string {
+	return `[from ${sender}]\n${text}`;
+}
+
+/**
+ * 这条活的回执该给谁（逐级权责的第一步）。
+ *
+ * - boss 派的（或没记派活人）→ `"boss"`：以 `[reply from X]` 回到老板对话；
+ * - manager 派的 → 该 manager 的 name：回执回到主管会话，由它汇总后再上报。
+ * - 派活人已经不在花名册里（被开除）→ 退回 boss：不留无处可去的回执。
+ */
+export function replyRoute(pending: PendingTask | undefined, team: Team): "boss" | string {
+	const assigner = pending?.assigner;
+	if (!assigner || assigner === "boss") return "boss";
+	if (!Object.hasOwn(team.members, assigner)) return "boss";
+	const member = team.members[assigner];
+	if (!member || member.role === "boss") return "boss";
+	return assigner;
+}
+
+/**
+ * 运行时子控制器（Roster / Delivery / Tasks）与 `StewardRuntime` 主壳共享的受控上下文。
+ *
+ * 保持单一真相：所有可变状态仍驻留在 `StewardRuntime` 实例上，通过强类型宿主接口读写。
+ */
+export interface RuntimeHost {
+	readonly cwd: string;
+	readonly paths: StewardPaths;
+	readonly config: StewardConfig;
+	readonly pool: RackPool;
+	readonly tracker: StatusTracker;
+	readonly worktrees: WorktreeCoordinator;
+	readonly planState: PlanState;
+	readonly waitBarriers: WaitBarrierManager;
+	readonly options: StewardRuntimeOptions;
+
+	readonly pending: Map<string, QueuedTask>;
+	readonly concurrentTasks: Set<string>;
+	readonly taskPromises: Map<string, Promise<void>>;
+	readonly assignedTasks: Map<string, AssignedTaskRecord>;
+	readonly stoppingMembers: Set<string>;
+	readonly sendingHandovers: Map<string, Promise<number>>;
+	readonly memberSnapshots: Map<string, SnapshotMemory>;
+	readonly draining: Set<Promise<void>>;
+	readonly taskQueues: Map<string, Promise<void>>;
+
+	team: Team;
+	approval: HireRequest | undefined;
+	lastApproval: ApprovalRecord | undefined;
+	approvalDialog: AbortController | undefined;
+	releaseTaskSession: (() => void) | undefined;
+	dispatchBatch: Promise<void> | undefined;
+	mainWriter: Promise<void> | undefined;
+	readonly defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
+	readonly stopped: boolean;
+	readonly closing: boolean;
+
+	reload(): Team;
+	save(): void;
+	wire(member: Member): void;
+	rebind(name: string): Promise<string>;
+	assertOpen(target: string): void;
+	codenameOf(name: string): string;
+	usageOf(name: string): { usage: MemberUsage; cost: number };
+	isWriteTask(target: string): boolean;
+	isCurrentTask(task: Pick<StoredTask, "target" | "generation">): boolean;
+	hasPausedTask(target: string, tasks?: readonly StoredTask[]): boolean;
+	lockPausedSessions(tasks: readonly StoredTask[]): () => void;
+	pendingHireBlock(): string | undefined;
+	memberTarget(input: string, command: string): { member: Member } | { message: string };
+	memberContextOf(name: string, reanchor?: boolean): MemberContextBlock | null;
+	syncMemberContext(name: string, reanchor?: boolean): Promise<void>;
+	broadcastMemberContexts(reanchor?: boolean): void;
+	emitViz(event: VizEvent): void;
+	onChange(): void;
+	onWarning(message: string): void;
+
+	// 跨子控制器协作入口（通过 runtime 转发，保持单测对 runtime 方法的 spy 依然生效）。
+	hire(inputs: HireInput[], applicant?: { name: string; generation: number; department: string }): Promise<HireResult>;
+	fire(names: string[]): Promise<{ ok: boolean; message: string }>;
+	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
+	sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult>;
+	finishTask(actor: string, taskId: string, options?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
+	cancelTasks(targets?: ReadonlySet<string>): number;
+	saveAssignedTasks(): void;
+	assignedTasksOf(name: string): AssignedTaskRecord[];
+	releaseWorktree(member: string): Promise<void>;
+	worktreeOf(taskId: string): WorktreeRecord | undefined;
+	isolationVerdict(target: string, forceIsolate?: boolean): ReturnType<WorktreeCoordinator["isolationVerdict"]>;
+	isolateFor(
+		taskId: string,
+		target: string,
+		verdict?: ReturnType<WorktreeCoordinator["isolationVerdict"]>,
+		existing?: WorktreeRecord,
+	): ReturnType<WorktreeCoordinator["isolateFor"]>;
+	deliverBossDirect(text: string, urgent: boolean): void;
+	announceToBoss(text: string, urgent?: boolean): void;
+	deliverReceipt(
+		route: string,
+		text: string,
+		meta?: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean },
+	): void;
+	deliverMemberDirect(
+		route: string,
+		text: string,
+		meta?: { from?: string; taskId?: string; department?: string; generation?: number },
+	): void;
+	handoverWaitBarrier(owner: string, department: string | undefined): void;
+	deliverHandover(department: string): Promise<number>;
+	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">): void;
+}

@@ -17,6 +17,13 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (file) => readFileSync(join(root, file), "utf8");
+const readRuntimeBundle = () => [
+	"src/workflow/runtime.ts",
+	"src/workflow/runtime-types.ts",
+	"src/workflow/runtime-roster.ts",
+	"src/workflow/runtime-delivery.ts",
+	"src/workflow/runtime-tasks.ts",
+].map(read).join("\n");
 const unitScripts = ["scripts/unit.mjs", ...readdirSync(join(root, "scripts/unit"), { withFileTypes: true })
 	.filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
 	.map((entry) => `scripts/unit/${entry.name}`)];
@@ -112,8 +119,8 @@ check("M6/M7：README 说明花名册并发语义（revision / tombstones）", (
 	}
 	const team = read("src/team/team.ts");
 	assert(team.includes("export function mergeTeam"), "team.ts 应当有 mergeTeam（M6 的合并入口）");
-	const runtime = read("src/workflow/runtime.ts");
-	assert(runtime.includes("[...new Set(names)]"), "runtime.ts 的 fire 应当先对目标去重（M7）");
+	const runtime = readRuntimeBundle();
+	assert(runtime.includes("[...new Set(names)]"), "runtime 的 fire 应当先对目标去重（M7）");
 });
 
 // 团队编制、计划确认、逐级回执和并行隔离的说明要与实现同步。
@@ -128,13 +135,13 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(worktree.includes("export function createWorktree"), "worktree.ts 应当有 createWorktree");
 	assert(worktree.includes("export function mergeWorktree"), "worktree.ts 应当有 mergeWorktree");
 	assert(worktree.includes('"merge", "--no-ff"'), "合并应当是一次真提交（--no-ff）");
-	assert(read("src/workflow/runtime.ts").includes("export function replyRoute"), "runtime.ts 应当有 replyRoute");
+	assert(readRuntimeBundle().includes("export function replyRoute"), "runtime 应当有 replyRoute");
 	// 草案期「只读命令放行」是文档与代码最容易再次打架的一条（审计就抓过这里）：
 	// 文档写了放行，代码就必须真的有个判定，而且钩子必须真的用它。
 	const readonly = read("src/workflow/readonly.ts");
 	assert(readonly.includes("export function isReadOnlyCommand"), "readonly.ts 应当有 isReadOnlyCommand");
 	const steward = read("src/extension/steward.ts");
-	const runtimeSrc = read("src/workflow/runtime.ts");
+	const runtimeSrc = readRuntimeBundle();
 	// 钩子的判定抽到 `draftToolGate()`（导出给单测）：必须走 shellGate，且不许出现「白名单直跑」的旁路。
 	assert(/export function draftToolGate/.test(steward), "tool_call 的判定要抽成 draftToolGate() 才测得到");
 	assert(/draftToolGate\(record, \{[\s\S]{0,300}shellGate: \(command\) => runtime\?\.shellGate\(command,/.test(steward), "钩子必须把 shell 交给 shellGate（沙箱）判");
@@ -169,7 +176,7 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	const hostSrc = read("src/rack/host.ts");
 	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\)\)/.test(hostSrc), "host 要等 rack 确认 cwd 帧");
 	assert(/setMemberDir\(member: string, dir: string \| undefined, worktreeLock\?: string\): Promise<void>/.test(hostSrc), "setMemberDir 要返回 promise，并把 checkout 锁一并交给 rack");
-	assert(runtimeSrc.includes("await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile)"), "隔离派活前要等目录换完并带上 checkout 锁");
+	assert(/await this\.(?:host\.)?pool\.setMemberDir\(target, isolation\.record\.path, isolation\.lockFile\)/.test(runtimeSrc), "隔离派活前要等目录换完并带上 checkout 锁");
 	assert(hostSrc.includes("worktreeLock") && read("src/rack/rack.ts").includes("cmd.worktreeLock"), "rack 要自己持着 checkout 锁，前台退出也不放开");
 	assert(design.includes("allowDirty"), "DESIGN 要说明并行派活会允许主目录已有改动");
 });
@@ -221,7 +228,7 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	const hire = read("src/team/hire.ts");
 	const approval = read("src/team/approval.ts");
 	const types = read("src/team/types.ts");
-	const runtime = read("src/workflow/runtime.ts");
+	const runtime = readRuntimeBundle();
 	for (const word of ["少于 10 人", "组建团队", "没有时限", "同意雇佣", "拒绝雇佣", "Esc 暂缓"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
@@ -230,9 +237,9 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	// 申请要真的落盘（写函数存在且被 runtime 调用），否则「重启后仍可批准」无从谈起。
 	assert(approval.includes("export function saveApproval"), "approval.ts 应把申请写到磁盘");
 	assert(approval.includes('"pending" | "approved" | "rejected"'), "申请要区分待处理与两个终态");
-	assert(runtime.includes("saveApproval(this.paths, request)"), "hire 立申请时必须落盘");
-	assert(runtime.includes("reconcileApproval(this.paths)"), "构造运行时要恢复待批申请并与名册对账");
-	assert(runtime.includes("withStateLock(this.paths, () => this.stageHire"), "立申请、复核、入册和终态要在同一把状态锁下完成");
+	assert(/saveApproval\(this\.(?:host\.)?paths, request\)/.test(runtime), "hire 立申请时必须落盘");
+	assert(/reconcileApproval\(this\.(?:host\.)?paths\)/.test(runtime), "构造运行时要恢复待批申请并与名册对账");
+	assert(/withStateLock\(this\.(?:host\.)?paths, \(\) => this\.stageHire/.test(runtime), "立申请、复核、入册和终态要在同一把状态锁下完成");
 	assert(hire.includes("allowed: false"), "hire.ts 要能做硬拒（超硬上限）");
 	assert(runtime.includes("if (!verdict.allowed)"), "runtime 要在立申请前先做硬拒检查");
 	assert(runtime.includes("if (!verdict.needsApproval)"), "runtime 应对小额度免审（直接入册，不立申请）");
@@ -326,9 +333,9 @@ check("交接：文档写清部长空缺期间的消息落盘与补任交付", (
 	for (const symbol of ["loadHandover", "vacate", "push", "readHandover", "acknowledgeHandover", "backlog", "renderHandover"]) {
 		assert(handover.includes(`export function ${symbol}(`), `handover.ts 缺 ${symbol}`);
 	}
-	const runtime = read("src/workflow/runtime.ts");
+	const runtime = readRuntimeBundle();
 	assert(/pushHandover\(/.test(runtime), "deliverReceipt/deliverReport 必须在收件人离任时落交接档");
-	assert(/await this\.pool\.insert\(manager\.name,[\s\S]{0,500}acknowledgeHandover\(/.test(runtime), "必须先确认成员收到，再清除该条交接");
+	assert(/await this\.(?:host\.)?pool\.insert\(manager\.name,[\s\S]{0,500}acknowledgeHandover\(/.test(runtime), "必须先确认成员收到，再清除该条交接");
 	assert(/departmentOfVacated\(/.test(runtime), "要能按离任部长反查部门");
 });
 
@@ -371,9 +378,9 @@ check("暂离召回：归档内容、30 分钟窗口与合并写反向记号都�
 check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	const team = read("src/team/team.ts");
 	assert(/直属 boss/.test(team) || /member\.department = ""/.test(team), "restoreMember 要能把归属清成直属 boss");
-	const runtime = read("src/workflow/runtime.ts");
-	assert(/if \(options\.department\) \{[\s\S]{0,400}?this\.team\.departments\.push\(/.test(runtime), "只有整部门召回才先把部门壳子立起来");
-	assert(/restoreMember\(this\.team, entry\)/.test(runtime), "人还是逐个 restoreMember 放回去");
+	const runtime = readRuntimeBundle();
+	assert(/if \(options\.department\) \{[\s\S]{0,400}?this\.(?:host\.)?team\.departments\.push\(/.test(runtime), "只有整部门召回才先把部门壳子立起来");
+	assert(/restoreMember\(this\.(?:host\.)?team, entry\)/.test(runtime), "人还是逐个 restoreMember 放回去");
 	assert(/原部门未恢复，现在直属 boss/.test(runtime), "召回结论要说清直属 boss");
 	assert(readme.includes("原部门已解散的话，人回「直属 boss」"), "README 要写这条规则");
 	assert(read("docs/DESIGN.md").includes("直属 boss"), "DESIGN 要写这条规则");

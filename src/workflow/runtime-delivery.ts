@@ -1,0 +1,401 @@
+import { upOf } from "../prompts/roles.js";
+import { authorize, locate } from "../team/authz.js";
+import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
+import { departmentOfVacated, loadHandover } from "./handover.js";
+import { formatDuration } from "./metrics.js";
+import {
+	messageFrom,
+	type DelegateEvent,
+	type FinishTaskEvent,
+	type MemberIdentity,
+	type ReportEvent,
+	type RuntimeHost,
+	type TalkEvent,
+} from "./runtime-types.js";
+import { updateTasks } from "./task-journal.js";
+import { resolveWaitMode, type WaitRequest } from "./wait-barrier.js";
+
+/**
+ * 协作通信、等待屏障、回执路由与成员事件处理控制器。
+ */
+export class DeliveryController {
+	private readonly host: RuntimeHost;
+
+	constructor(host: RuntimeHost) {
+		this.host = host;
+	}
+
+	deliverBossDirect(text: string, urgent: boolean): void {
+		const mode: BossDelivery = this.host.config.bossDelivery === "auto"
+			? (urgent ? "steer" : "queue")
+			: this.host.config.bossDelivery;
+		this.host.options.deliverToBoss(text, mode);
+	}
+
+	announceToBoss(text: string, urgent = false): void {
+		if (urgent && this.host.waitBarriers.has("boss")) {
+			const outcome = this.host.waitBarriers.intercept("boss", { from: "steward", text, urgent: true });
+			if (outcome.action === "flush") {
+				this.deliverBossDirect(outcome.text, true);
+				return;
+			}
+		}
+		this.deliverBossDirect(text, urgent);
+	}
+
+	armWaitBarrier(
+		owner: string,
+		request: Pick<WaitRequest, "tasks" | "mode">,
+	): { armed: boolean; skipped?: boolean; tracking: string[] } {
+		if (resolveWaitMode(request) !== "all") return { armed: false, tracking: [] };
+		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
+		const activeTaskIds = requested?.length
+			? requested.filter((id) => this.host.pending.has(id))
+			: [...this.host.pending.entries()]
+				.filter(([, task]) => (owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner))
+				.map(([id]) => id);
+		if (activeTaskIds.length === 0) return { armed: false, skipped: true, tracking: [] };
+		const entry = this.host.waitBarriers.arm(owner, activeTaskIds);
+		return { armed: Boolean(entry), tracking: entry?.targets ?? [] };
+	}
+
+	releaseWaitBarrier(
+		owner: string,
+		reason: "timeout" | "interrupted" = "interrupted",
+		deliver = true,
+	): { hadBarrier: boolean; delivered: boolean; remaining: string[] } {
+		const released = this.host.waitBarriers.release(owner, reason);
+		if (!released) return { hadBarrier: false, delivered: false, remaining: [] };
+		if (deliver && released.text) {
+			if (owner === "boss") {
+				this.deliverBossDirect(released.text, false);
+			} else {
+				this.deliverMemberDirect(owner, released.text, {
+					from: "steward",
+					department: this.host.team.members[owner]?.department,
+				});
+			}
+			return { hadBarrier: true, delivered: true, remaining: released.remaining };
+		}
+		return { hadBarrier: true, delivered: false, remaining: released.remaining };
+	}
+
+	formatActiveProgress(owner = "boss"): string {
+		const now = Date.now();
+		const lines: string[] = [];
+		for (const [taskId, task] of this.host.pending) {
+			const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
+			if (!belongs) continue;
+			const status = this.host.tracker.get(task.target);
+			const who = `${this.host.codenameOf(task.target)}(${task.target})`;
+			const state = status?.state ?? "queued";
+			const elapsed = formatDuration(Math.max(0, now - (task.started?.at ?? task.acceptedAt)));
+			const tool = status?.currentToolName ? ` · 工具 ${status.currentToolName}` : "";
+			const preview = (status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+			const tail = preview ? ` · 最近：${preview}` : "";
+			lines.push(`- ${who} · ${taskId} · ${state} · 已耗时 ${elapsed}${tool}${tail}`);
+		}
+		return lines.join("\n");
+	}
+
+	handoverWaitBarrier(owner: string, department: string | undefined): void {
+		const released = this.host.waitBarriers.release(owner, "interrupted");
+		if (!released?.collected.length) return;
+		for (const item of released.collected) {
+			this.host.queueHandover(item.department ?? department, {
+				kind: "receipt",
+				from: item.from ?? "?",
+				to: owner,
+				taskId: item.taskId,
+				text: item.text,
+			});
+		}
+	}
+
+	notifyStuck(status: MemberStatus): void {
+		if (this.host.closing || this.host.stopped || this.host.stoppingMembers.has(status.name)) return;
+		const member = this.host.reload().members[status.name];
+		if (!member) return;
+		const task = status.taskId ? this.host.pending.get(status.taskId) : undefined;
+		const route = task ? (task.assigner ?? "boss") : upOf(this.host.team, member);
+		const taskLabel = status.taskId ? `（任务 ${status.taskId}）` : "";
+		const text = `成员 ${member.codename} 可能卡住了${taskLabel}：${status.note ?? "长时间没有进展"}。请检查任务是否仍在执行。`;
+		if (route === "boss") this.host.planState.pushStall(text);
+		this.host.emitViz({
+			kind: "message",
+			from: "system",
+			to: route,
+			toLabel: route === "boss" ? "boss" : this.host.codenameOf(route),
+			messageKind: "system",
+			taskId: status.taskId,
+			summary: text,
+		});
+		this.deliverReceipt(route, messageFrom("steward", text), {
+			from: "steward",
+			taskId: status.taskId,
+			department: task?.assignerDepartment,
+			generation: task?.assignerGeneration,
+			urgent: true,
+		});
+	}
+
+	deliverReceipt(
+		route: string,
+		text: string,
+		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
+	): void {
+		const urgent = meta.urgent === true;
+		const intercepted = this.host.waitBarriers.intercept(route, {
+			taskId: meta.taskId,
+			from: meta.from,
+			department: meta.department,
+			text,
+			urgent,
+		});
+		if (intercepted.action === "buffered") return;
+		const payload = intercepted.action === "flush" ? intercepted.text : text;
+		const isUrgent = intercepted.action === "flush" ? intercepted.urgent : urgent;
+		if (route === "boss") {
+			this.deliverBossDirect(payload, isUrgent);
+			return;
+		}
+		this.deliverMemberDirect(route, payload, meta);
+	}
+
+	deliverMemberDirect(
+		route: string,
+		text: string,
+		meta: { from?: string; taskId?: string; department?: string; generation?: number } = {},
+	): void {
+		const recipient = this.host.reload().members[route];
+		let department = meta.department;
+		if (!department) {
+			try {
+				department = departmentOfVacated(loadHandover(this.host.paths), route);
+			} catch (error) {
+				this.host.onWarning(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
+			}
+		}
+		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: route, taskId: meta.taskId, text };
+		if (
+			recipient &&
+			!this.host.stoppingMembers.has(route) &&
+			!this.host.hasPausedTask(route) &&
+			(meta.generation === undefined || recipient.generation === meta.generation)
+		) {
+			void this.host.pool.insert(route, text).catch(() => this.host.queueHandover(department, item));
+			return;
+		}
+		this.host.queueHandover(department, item);
+	}
+
+	deliverReport(sender: Member, event: ReportEvent): void {
+		const isProgress = event.reportKind === "progress";
+		const isDone = event.reportKind === "done";
+		const urgent = !isProgress;
+		const from = sender.codename;
+		const dept = sender.department;
+
+		const roleCanAlwaysEscalate = sender.role === "reviewer" || sender.role === "planner";
+		const workerCriticalEscalate =
+			event.escalate &&
+			sender.role === "worker" &&
+			event.severity === "critical" &&
+			Boolean(event.reason?.trim());
+		const escalate = event.escalate && (roleCanAlwaysEscalate || workerCriticalEscalate);
+
+		const linkedTask = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
+		const taskMatchesSender = Boolean(linkedTask && linkedTask.target === sender.name);
+		if (taskMatchesSender && linkedTask && isDone) {
+			linkedTask.state = "pending_review";
+			linkedTask.lastReportText = event.text;
+			linkedTask.reportedDone = true;
+			this.host.saveAssignedTasks();
+			if (event.taskId && this.host.concurrentTasks.delete(event.taskId)) {
+				this.host.pending.delete(event.taskId);
+				if (this.host.options.sessionId) {
+					try {
+						updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== event.taskId));
+					} catch {
+						// 账本清理失败不阻断交卷投递。
+					}
+				}
+			}
+			void this.host.syncMemberContext(sender.name, true).catch(() => {});
+		}
+
+		const directToBoss = !dept || sender.role === "manager";
+		const shouldGoBoss = escalate || (taskMatchesSender && linkedTask?.assigner === "boss") || (!taskMatchesSender && directToBoss);
+		const routeTarget = shouldGoBoss
+			? "boss"
+			: taskMatchesSender && linkedTask
+				? linkedTask.assigner
+				: upOf(this.host.team, sender);
+
+		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
+		const doneHint = isDone && event.taskId
+			? `\n\n[steward] 对方已提交验收，确认无误请调 finish_task({ taskId: "${event.taskId}" }) 结单；如需修改请用 talk 打回。`
+			: "";
+
+		if (shouldGoBoss) {
+			this.host.emitViz({
+				kind: "message",
+				from: sender.name,
+				fromLabel: from,
+				to: "boss",
+				toLabel: "boss",
+				messageKind: escalate ? "escalate" : "report",
+				...(event.taskId ? { taskId: event.taskId } : {}),
+				department: dept || undefined,
+				summary: event.text,
+			});
+			const criticalNote = workerCriticalEscalate ? ` · 紧急越级原因：${event.reason!.trim()}` : "";
+			const header = isDone
+				? `[report/done from ${from}]${taskTag} (提交验收给 boss${criticalNote})`
+				: isProgress
+					? `[progress from ${from}]${taskTag} (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中${criticalNote})`
+					: `[reply from ${from}]${taskTag} (${escalate ? "越级上报" : "上报给 boss"}${criticalNote})`;
+			this.announceToBoss(`${header}\n${event.text}${doneHint}`, urgent);
+
+			if (workerCriticalEscalate && dept) {
+				const mgrName = upOf(this.host.team, sender);
+				const mgr = mgrName !== "boss" && !this.host.stoppingMembers.has(mgrName) ? this.host.team.members[mgrName] : undefined;
+				if (mgr && !this.host.hasPausedTask(mgr.name)) {
+					const ccText = `[抄送 · 紧急越级上报 from ${from}] (已越级上报 boss · 原因：${event.reason!.trim()})\n${event.text}`;
+					void this.host.pool.insert(mgr.name, ccText).catch(() => {});
+				}
+			}
+			return;
+		}
+
+		const recipient = routeTarget !== "boss" && !this.host.stoppingMembers.has(routeTarget)
+			? this.host.team.members[routeTarget]
+			: undefined;
+		const targetDept = recipient?.department || (taskMatchesSender ? linkedTask?.assignerDepartment : undefined) || dept;
+		this.host.emitViz({
+			kind: "message",
+			from: sender.name,
+			fromLabel: from,
+			to: recipient?.name ?? (targetDept ? `dept:${targetDept}` : "boss"),
+			toLabel: recipient?.codename ?? (targetDept ? `${targetDept}收件箱` : "boss"),
+			messageKind: "report",
+			...(event.taskId ? { taskId: event.taskId } : {}),
+			department: targetDept || undefined,
+			summary: event.text,
+		});
+		const recipientLabel = recipient?.codename ?? (targetDept ? `「${targetDept}」部长` : "boss");
+		const header = isDone
+			? `[report/done from ${from}]${taskTag} (提交验收给 ${recipientLabel})`
+			: isProgress
+				? `[progress from ${from}]${taskTag} (阶段进展给 ${recipientLabel} · 仍在执行中)`
+				: `[reply from ${from}]${taskTag} (上报给 ${recipientLabel})`;
+		const fullText = `${header}\n${event.text}${doneHint}`;
+		const item = {
+			kind: "report" as const,
+			from,
+			to: recipient?.name ?? routeTarget,
+			...(event.taskId ? { taskId: event.taskId } : {}),
+			text: fullText,
+		};
+		if (recipient && !this.host.hasPausedTask(recipient.name)) {
+			const payload = urgent
+				? (() => {
+					const intercepted = this.host.waitBarriers.intercept(recipient.name, {
+						taskId: event.taskId,
+						from,
+						department: targetDept,
+						text: fullText,
+						urgent: true,
+					});
+					return intercepted.action === "flush" ? intercepted.text : fullText;
+				})()
+				: fullText;
+			void this.host.pool.insert(recipient.name, payload).catch(() => this.host.queueHandover(targetDept, { ...item, text: payload }));
+			return;
+		}
+		this.host.queueHandover(targetDept, item);
+	}
+
+	async handleMemberTalk(actor: MemberIdentity, event: TalkEvent): Promise<void> {
+		const sender = this.host.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const result = await this.host.sendTalk(actor.name, event.target, event.text);
+		if (!result.ok) {
+			await this.replyToManager(actor, result.message);
+		}
+	}
+
+	async handleMemberFinishTask(actor: MemberIdentity, event: FinishTaskEvent): Promise<void> {
+		const sender = this.host.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const result = await this.host.finishTask(actor.name, event.taskId, {
+			outcome: event.outcome,
+			summary: event.summary,
+		});
+		await this.replyToManager(actor, result.message);
+	}
+
+	async handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
+		try {
+			await this.runDelegate(actor, event);
+		} catch (error) {
+			await this.replyToManager(actor, `请求未完成：${(error as Error).message}`);
+		}
+	}
+
+	private async runDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
+		const manager = this.host.team.members[actor.name];
+		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) return;
+		if (event.hire?.length) {
+			const department = manager.department;
+			const result = await this.host.hire(
+				event.hire.map((member) => ({ ...member, role: (member.role as Role | undefined) ?? "worker", department })),
+				{ ...actor, department },
+			);
+			await this.replyToManager(actor, result.message);
+			return;
+		}
+		if (event.fire?.length) {
+			const targets = event.fire.map((name) => locate(this.host.team, name));
+			for (const name of event.fire) {
+				const verdict = authorize(this.host.team, { from: actor.name, action: "fire", target: name });
+				if (!verdict.ok) {
+					await this.replyToManager(actor, verdict.reason ?? "fire refused");
+					return;
+				}
+			}
+			const result = await this.host.fire(targets.map((target) => target!.name));
+			await this.replyToManager(actor, result.message);
+			return;
+		}
+
+		const verdict = authorize(this.host.team, { from: actor.name, action: "create_task", target: event.target });
+		const target = verdict.ok ? locate(this.host.team, event.target) : undefined;
+		if (!target) {
+			await this.replyToManager(actor, verdict.reason ?? "create_task refused");
+			return;
+		}
+		const brief = event.files || event.context || event.boundaries || event.verify || event.isolate
+			? {
+				files: event.files,
+				context: event.context,
+				boundaries: event.boundaries,
+				verify: event.verify,
+				...(event.isolate ? { isolate: true } : {}),
+			}
+			: undefined;
+		const result = await this.host.createTask(target.name, event.task, manager.name, undefined, brief);
+		const warn = result.warnings?.length ? `\n注意：${result.warnings.join("；")}` : "";
+		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
+		const loopHint = reverseTask
+			? `\n提示：你名下正有 ${target.codename} 派出的任务 ${reverseTask.taskId}；若本次是为了向对方交卷，下次直接调 report({ taskId: "${reverseTask.taskId}", kind: "done", text }) 即可。`
+			: "";
+		await this.replyToManager(actor, `已为 ${target.codename} 创建任务（task ${result.taskId}）；对方提交验收后请调用 finish_task 结单。${warn}${loopHint}`);
+	}
+
+	async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
+		const member = this.host.reload().members[actor.name];
+		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation || this.host.hasPausedTask(actor.name)) return;
+		await this.host.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
+	}
+}
