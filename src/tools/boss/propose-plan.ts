@@ -1,7 +1,8 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { PlanEntry } from "../../extension/plan-entry.js";
 import { proposePlanDialog } from "../../tui/dialog.js";
-import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation, type DraftPhase, type PlanDraft } from "../../workflow/plan.js";
+import { LONG_PLAN_HINT, PLAN_OVERFLOW_ROWS, planRowCount, renderPlanConfirmation } from "../../workflow/plan.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
@@ -36,7 +37,7 @@ const parameters = Type.Object({
 
 export function createProposePlanTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
-	writePlanEntry: (entry: { draft: PlanDraft; phase: DraftPhase }) => void,
+	writePlanEntry: (entry: PlanEntry) => void,
 ): ToolDefinition<typeof parameters> {
 	return {
 		name: "propose_plan",
@@ -74,7 +75,7 @@ export function createProposePlanTool(
 				if (!applied.ok) {
 					return { content: [{ type: "text", text: `确认失败：${applied.message}` }], details: { ok: false }, isError: true };
 				}
-				writePlanEntry({ draft, phase: "confirmed" });
+				writePlanEntry({ draft, phase: "confirmed", ...(runtime.confirmedAt ? { confirmedAt: runtime.confirmedAt } : {}) });
 				return {
 					content: [
 						{
@@ -88,7 +89,8 @@ export function createProposePlanTool(
 			if (decision === "cancel") {
 				// 报告 M4：取消是终态（cancelled），不是「回到 idle 解禁」。
 				runtime.cancelDraft();
-				writePlanEntry({ draft, phase: "cancelled" });
+				// 取消相没有确认时间（restoreDraft 只在 confirmed 赋值），字段留空即「不写」。
+				writePlanEntry({ draft, phase: "cancelled", ...(runtime.confirmedAt ? { confirmedAt: runtime.confirmedAt } : {}) });
 				return {
 					content: [
 						{

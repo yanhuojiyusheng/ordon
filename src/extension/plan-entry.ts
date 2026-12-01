@@ -10,6 +10,8 @@ export interface PlanEntry {
 	draft: PlanDraft | undefined;
 	phase: DraftPhase;
 	task?: string;
+	/** 确认时间跟着会话快照走，恢复后不能改写成「现在」；旧条目没有这个字段。 */
+	confirmedAt?: string;
 }
 
 /**
@@ -39,10 +41,12 @@ export function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 			if (entry.type !== "custom" || entry.customType !== PLAN_ENTRY) continue;
 			const data = entry.data as (Partial<PlanEntry> & { version?: number }) | undefined;
 			if (data?.version !== 1) return undefined;
+			// version 仍是 1：新增的 confirmedAt 是可选字段，旧会话（无该字段）照旧能读回。
 			return {
 				draft: data.draft ? structuredClone(data.draft) : undefined,
 				phase: data.phase ?? "drafting",
 				task: data.task ?? data.draft?.task,
+				...(typeof data.confirmedAt === "string" ? { confirmedAt: data.confirmedAt } : {}),
 			};
 		}
 	} catch {

@@ -552,7 +552,7 @@ export default function (pi: ExtensionAPI) {
 		const restored = readPlanEntry(ctx);
 		if (restored || runtime) {
 			const phase = restored?.phase ?? (ui?.inMode ? "drafting" : "idle");
-			ensureRuntime(ctx).restoreDraft(restored?.draft, phase, restored?.task);
+			ensureRuntime(ctx).restoreDraft(restored?.draft, phase, restored?.task, restored?.confirmedAt);
 		}
 	};
 
@@ -566,7 +566,7 @@ export default function (pi: ExtensionAPI) {
 		delete reloadState.__piStewardReload;
 		if (event?.reason === "reload" && handoff?.cwd === ctx.cwd && handoff.sessionId === ctx.sessionManager?.getSessionId?.()) {
 			const active = ensureRuntime(ctx);
-			active.restoreDraft(handoff.plan.draft, handoff.plan.phase, handoff.plan.task);
+			active.restoreDraft(handoff.plan.draft, handoff.plan.phase, handoff.plan.task, handoff.plan.confirmedAt);
 			if (handoff.inMode) {
 				ui = new StewardUI(pi, active, () => lastCtx);
 				if (handoff.focus) active.focusOn(handoff.focus);
@@ -632,7 +632,13 @@ export default function (pi: ExtensionAPI) {
 		const sessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
 		const handoff = runtime && sessionId ? {
 			cwd: runtime.cwd, sessionId, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
-			focus: runtime.focus, plan: { draft: runtime.currentDraft, phase: runtime.draftPhase, task: runtime.currentTask },
+			focus: runtime.focus,
+			plan: {
+				draft: runtime.currentDraft,
+				phase: runtime.draftPhase,
+				task: runtime.currentTask,
+				...(runtime.confirmedAt ? { confirmedAt: runtime.confirmedAt } : {}),
+			},
 			viewOpen: Boolean(viewController?.isOpen),
 		} : undefined;
 		const previous = detachRuntime();

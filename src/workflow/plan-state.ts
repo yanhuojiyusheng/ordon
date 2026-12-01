@@ -15,6 +15,9 @@ import {
 	type PlanStepStatus,
 } from "./plan.js";
 
+/** 没有可信确认时间时写进 plan.md 的标记：明确「不知道」，绝不用当前时刻冒充用户确认。 */
+const UNKNOWN_CONFIRMED_AT = "未知（旧记录）";
+
 /**
  * 编制草案、计划阶段与 boss 状态注入块的状态机。
  */
@@ -113,13 +116,15 @@ export class PlanState {
 	}
 
 	/** 恢复草案 / 已确认状态（深拷贝草案，避免原地修改污染 SessionManager 旧分支快照）。 */
-	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task): void {
+	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task, confirmedAt?: string): void {
 		this.draft = draft ? structuredClone(draft) : undefined;
 		this.phase = phase;
 		this.task = task;
 		this.planned = phase === "confirmed";
 		this.finished = false;
-		this.confirmedAt = undefined;
+		// 只认会话 entry 带回来的确认时间：旧条目没有这个字段时就是 undefined（未知），
+		// 绝不从共享的 plan.md 猜——那是别人的时间。
+		this.confirmedAt = phase === "confirmed" && this.draft ? confirmedAt : undefined;
 		this.cancelledAt = phase === "cancelled" ? new Date().toISOString() : undefined;
 		if (this.draft && phase === "drafting") this.stashDraft(this.draft);
 		this.onChange?.();
@@ -144,7 +149,12 @@ export class PlanState {
 		if (this.phase === "confirmed") {
 			try {
 				mkdirSync(this.paths.root, { recursive: true });
-				writeFileSync(this.paths.plan, renderPlanMarkdown(this.draft, this.confirmedAt ?? new Date().toISOString()), "utf8");
+				// 唯一可信来源是会话 entry 带回的确认时间（用户当场确认的那一刻）。
+				// 旧条目没有这个字段时写明确的未知标记：plan.md 是共享单文件，同名/异名都无法证明归属，
+				// 任何从文件里取值的做法都等于借用别人的确认时间，也不许用当前时刻冒充。
+				const at = this.confirmedAt ?? UNKNOWN_CONFIRMED_AT;
+				this.confirmedAt = at;
+				writeFileSync(this.paths.plan, renderPlanMarkdown(this.draft, at), "utf8");
 			} catch {
 				// 落盘失败不阻断内存态推进。
 			}

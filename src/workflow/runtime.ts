@@ -1154,8 +1154,13 @@ export class StewardRuntime {
 		return this.planState.cancelledAt;
 	}
 
-	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task): void {
-		this.planState.restoreDraft(draft, phase, task);
+	/** 确认时间：随会话 entry 恢复，供 propose_plan / finish_task 写回 entry 时带上。 */
+	get confirmedAt(): string | undefined {
+		return this.planState.confirmedAt;
+	}
+
+	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task, confirmedAt?: string): void {
+		this.planState.restoreDraft(draft, phase, task, confirmedAt);
 	}
 
 	get currentTask(): string | undefined {

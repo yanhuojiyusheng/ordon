@@ -1,7 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { DraftPhase, PlanDraft } from "../../workflow/plan.js";
+import type { PlanEntry } from "../../extension/plan-entry.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
@@ -20,7 +20,7 @@ type FinishTaskDetails =
 
 export function createFinishTaskTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
-	writePlanEntry?: (entry: { draft: PlanDraft; phase: DraftPhase }) => void,
+	writePlanEntry?: (entry: PlanEntry) => void,
 ): ToolDefinition<typeof parameters, FinishTaskDetails> {
 	return {
 		name: "finish_task",
@@ -51,7 +51,11 @@ export function createFinishTaskTool(
 					};
 				}
 				if (result.target === "boss" && runtime.currentDraft) {
-					writePlanEntry?.({ draft: runtime.currentDraft, phase: runtime.draftPhase });
+					writePlanEntry?.({
+						draft: runtime.currentDraft,
+						phase: runtime.draftPhase,
+						...(runtime.confirmedAt ? { confirmedAt: runtime.confirmedAt } : {}),
+					});
 				}
 				return {
 					content: [{ type: "text", text: result.message }],
