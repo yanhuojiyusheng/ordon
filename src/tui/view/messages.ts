@@ -18,6 +18,10 @@ export function messageKindLabel(kind: ViewMessageKind, ok?: boolean): string {
 			return "用户";
 		case "assign":
 			return "派活";
+		case "talk":
+			return "对话";
+		case "finish":
+			return "结单";
 		case "receipt":
 			return ok === false ? "失败" : "回执";
 		case "report":
@@ -73,7 +77,15 @@ export function filterMessages(
 		case "no-system":
 			return messages.filter((msg) => msg.kind !== "system");
 		case "work":
-			return messages.filter((msg) => msg.kind === "assign" || msg.kind === "receipt" || msg.kind === "report" || msg.kind === "escalate");
+			return messages.filter(
+				(msg) =>
+					msg.kind === "assign" ||
+					msg.kind === "talk" ||
+					msg.kind === "finish" ||
+					msg.kind === "receipt" ||
+					msg.kind === "report" ||
+					msg.kind === "escalate",
+			);
 		case "selected":
 			if (!selectedId) return [...messages];
 			return messages.filter((msg) => msg.from === selectedId || msg.to === selectedId);

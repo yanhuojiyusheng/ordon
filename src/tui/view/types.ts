@@ -11,6 +11,8 @@ export interface ViewConfig {
 export type ViewMessageKind =
 	| "user"
 	| "assign"
+	| "talk"
+	| "finish"
 	| "receipt"
 	| "report"
 	| "escalate"

@@ -90,7 +90,16 @@ export function renderViewLines(
 
 function passesFilter(msg: ViewMessage, filter: ViewFilter, selectedId: string | undefined): boolean {
 	if (filter === "no-system") return msg.kind !== "system";
-	if (filter === "work") return msg.kind === "assign" || msg.kind === "receipt" || msg.kind === "report" || msg.kind === "escalate";
+	if (filter === "work") {
+		return (
+			msg.kind === "assign" ||
+			msg.kind === "talk" ||
+			msg.kind === "finish" ||
+			msg.kind === "receipt" ||
+			msg.kind === "report" ||
+			msg.kind === "escalate"
+		);
+	}
 	if (filter === "selected" && selectedId) return isMessageRelated(msg, selectedId);
 	return true;
 }

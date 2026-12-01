@@ -251,6 +251,22 @@ export function createPalette(theme: ViewThemeLike | undefined, ascii = false): 
 					vertChar: ascii ? "|" : "│",
 					headChar: ascii ? ">" : "▶",
 				};
+			case "talk":
+				return {
+					style: style("mdLink", { bold: true }),
+					dimStyle: style("mdLink", { dim: true }),
+					lineChar: ascii ? "-" : "─",
+					vertChar: ascii ? "|" : "│",
+					headChar: ascii ? "~" : "💬",
+				};
+			case "finish":
+				return {
+					style: style("success", { bold: true }),
+					dimStyle: style("success", { dim: true }),
+					lineChar: ascii ? "=" : "═",
+					vertChar: ascii ? "|" : "│",
+					headChar: ascii ? "v" : "✓",
+				};
 			case "receipt": {
 				const token = ok === false ? "error" : "success";
 				return {
