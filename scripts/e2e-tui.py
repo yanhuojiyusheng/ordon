@@ -17,7 +17,7 @@
   4. 成员真的跑过工具（面板出现过 `running`）
   5. 有成员在跑时按 esc：模式立刻退出（壳消失）且进程不退出
   6. 退出后任务继续跑完：报告 status: done
-  7. 报告以 `[reply from <codename>]` 回到 boss 对话（不是内部 name）
+  7. 报告以 `[report/done from <codename>]`（历史为 `[reply from …]`）回到 boss 对话（不是内部 name）
   8. README 里的错字被改掉
 """
 
@@ -475,28 +475,88 @@ def message_texts(entry: dict, *roles: str) -> list[str]:
     return [part["text"] for part in content or [] if part.get("type") == "text"]
 
 
-def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
-    """将首个成功派活的工具结果、报告和回执按任务编号对上。"""
-    task_id = ""
+# 派活工具白名单：现在走 `create_task`，历史路径是 talk（talk 只做对话/打回）。
+# 只按工具名筛，不按花名册筛目标 —— 首单收件人后来被解雇/换代，仍是首单。
+ASSIGN_TOOLS = {"talk", "create_task"}
+# 回执头 `from` 位置的代号：`[report/done from 小凛] …` / `[reply from 小凛] (task …)`。
+RECEIPT_LABEL = re.compile(r"^\[(?:report/done|reply) from ([^\n]+?)\]")
+
+
+def first_assignment(entries: list[dict]) -> dict | None:
+    """会话里第一条成功派活；不看报告是否存在、不按花名册过滤。"""
     for entry in entries:
         message = entry.get("message") or {}
-        if message.get("role") == "toolResult" and message.get("toolName") == "talk" and not message.get("isError"):
-            task_id = (message.get("details") or {}).get("taskId") or ""
-            if task_id:
-                break
-    if not re.fullmatch(r"[\w-]+", task_id):
-        return "", False, []
+        if message.get("role") != "toolResult" or message.get("isError"):
+            continue
+        if message.get("toolName") not in ASSIGN_TOOLS:
+            continue
+        details = message.get("details") or {}
+        task_id = details.get("taskId") or ""
+        if not re.fullmatch(r"[\w-]+", task_id):
+            continue
+        return {
+            "taskId": task_id,
+            "target": details.get("target") or "",
+            "codename": details.get("codename") or "",
+        }
+    return None
 
-    report_name = f"{task_id}.md"
-    report = os.path.join(cwd, ".pi/steward/reports", report_name)
+
+def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """(boss 回执, 历史回执)，都精确绑 taskId。
+
+    只有「提交验收给 boss」的头算 boss 回执；`(提交验收给 <某成员>)` 只证明交给了那个成员，
+    不能当 boss 回执。历史 `[reply from …] (task <id>, report <id>.md)` 的 report 文件名必须
+    正好是 `<id>.md`。
+    """
+    tid = re.escape(task_id)
+    boss = re.compile(rf"^\[report/done from [^\n]+?\] \(task {tid}\) \(提交验收给 boss\b[^\n)]*\)")
+    legacy = re.compile(rf"^\[reply from [^\n]+?\] \(task {tid}, report {tid}\.md\)")
+    return boss, legacy
+
+
+def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
+    """首单的报告状态、boss 回执、代号来源各自独立；`done` 只是前两者的合取。"""
+    assignment = first_assignment(entries)
+    if not assignment:
+        return "", False, []
+    task_id = assignment["taskId"]
+
+    status_done = False
+    report = os.path.join(cwd, ".pi/steward/reports", f"{task_id}.md")
     try:
         with open(report, encoding="utf-8") as fh:
-            done = re.search(r"^- status: done$", fh.read(), re.MULTILINE) is not None
+            status_done = re.search(r"^- status: done$", fh.read(), re.MULTILINE) is not None
     except FileNotFoundError:
-        done = False
-    receipt = re.compile(rf"^\[reply from [^\n]+?\] \(task {re.escape(task_id)}, report {re.escape(report_name)}\)")
-    replies = [text for entry in entries for text in message_texts(entry, "user") if receipt.match(text)]
-    return task_id, done, replies
+        pass
+    boss, legacy = receipt_patterns(task_id)
+    texts = [
+        text
+        for entry in entries
+        for text in message_texts(entry, "user")
+        if text.startswith(("[report/done from", "[reply from"))
+    ]
+    delivered = [text for text in texts if boss.match(text) or legacy.match(text)]
+    return task_id, status_done and bool(delivered), delivered
+
+
+def recipient_codename(members: dict[str, dict], assignment: dict) -> str:
+    """首单收件人的代号：`details.codename` 优先，其次按 name/代号反查花名册；查不到返回空。"""
+    recorded = assignment.get("codename") or ""
+    if recorded:
+        return recorded
+    target = assignment.get("target") or ""
+    if not target:
+        return ""
+    member = members.get(target)
+    if member and member.get("codename"):
+        return member["codename"]
+    for candidate in members.values():
+        if candidate.get("codename") == target:
+            return target
+    # 花名册里查不到这个人、工具结果也没记代号：没有证据就返回空，让断言判 FAIL，
+    # 不能拿收件人原文充当代号（那正好会把「回执漏出内部 name」放过）。
+    return ""
 
 
 def planned_before_hire(entries: list[dict]) -> tuple[bool, str]:
@@ -638,16 +698,35 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
 
     entries, session_path = read_session(session_dir, cwd)
     task_id, done, delivered = first_task_result(cwd, entries)
-    add("退出后任务跑完（报告 status: done）", done, f"任务 {task_id} 的报告" if task_id else "未找到 boss 的派活结果")
-    add("报告回到 boss 对话", bool(delivered), delivered[0].splitlines()[0] if delivered else f"本轮会话没有任务 {task_id} 的回执：{session_path}")
+    status_line = ""
+    try:
+        with open(os.path.join(cwd, ".pi/steward/reports", f"{task_id}.md"), encoding="utf-8") as fh:
+            status_line = next((line.strip() for line in fh if line.startswith("- status:")), "")
+    except (FileNotFoundError, OSError):
+        status_line = ""
+    add("退出后任务跑完（报告 status: done）", done, f"任务 {task_id}：{status_line or '报告不存在'} 且{'有' if delivered else '没有'} boss 回执" if task_id else "未找到 boss 的派活结果")
+    add("报告回到 boss 对话", bool(delivered), delivered[0].splitlines()[0] if delivered else f"本轮会话没有任务 {task_id} 的 boss 回执（给其他成员的头不算）：{session_path}")
 
     # 仅检查实际回执首行，并允许代号恰好与内部名相同。
     everyone = {n: m.get("codename") for n, m in members.items()}
-    bad = [n for n, code in everyone.items() if code != n and any(text.startswith(f"[reply from {n}]") for text in delivered)]
+    # 两个头前缀都要认（`create_task` 时代是 `[report/done …]`，历史 talk 时代是 `[reply from …]`），
+    # 但代号/内部名的判据不放宽：头部 `from` 位置只能是成员的代号。
+    prefixes = ("[report/done from", "[reply from")
+    bad = [
+        n
+        for n, code in everyone.items()
+        if code != n and any(text.startswith(f"{prefix} {n}]") for prefix in prefixes for text in delivered)
+    ]
+    # 收件人绑定：首单是派给谁的，回执的 `from` 就必须是**那个人**的代号，
+    # 不能拿花名册里随便哪个成员的代号算通过（成员被解雇/换代后尤其如此）。
+    assignment = first_assignment(entries)
+    wanted = recipient_codename(members, assignment) if assignment else ""
+    heads = {m.group(1) for text in delivered if (m := RECEIPT_LABEL.match(text))}
+    where = f"收件人 {assignment.get('target')}" if assignment else "没有首单"
     add(
         "回执用代号而不是内部 name",
-        not bad and any(text.startswith(f"[reply from {code}]") for code in everyone.values() for text in delivered),
-        f"回执代号：{list(everyone.values())}，漏出内部名：{bad}",
+        bool(wanted) and heads == {wanted} and not bad,
+        f"回执代号：{sorted(heads)}，期望代号：{wanted or '未知'}（{where}），漏出内部名：{bad}",
     )
 
     persisted = sum(
