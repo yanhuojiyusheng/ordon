@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,8 +39,47 @@ if (!skipBuild) {
 	}
 }
 
+// 复用一个既有 buildDir 时，node_modules 可能已经是链接、甚至是指向已删目标
+// 的悬挂链接。这里不能用 existsSync 判「有效」：它在目标不可访问（EACCES）
+// 时同样返回 false，于是「本来有效、只是目标暂时没权限」的链接会被误判成
+// 悬挂并 rmSync 掉 —— 等于删掉别人建好的依赖目录链接。所以统一用能拿到
+// 错误码的 lstat/stat 判定：
+//   missing  → 新建链接
+//   dangling → 目标确实不存在（ENOENT），链接可以安全删掉重建
+//   link     → 指向可访问的目录，原样复用
+//   path     → 实体目录，一个字都不动
+//   denied   → 目标不可访问（EACCES/EPERM）：绝不删除，报错让人去确认
+// 非目录也非链接的占位物（普通文件等）没法当依赖目录用，且沿用旧行为只会在
+// 后面爆一句莫名其妙的 "Cannot find module"，所以这里直接报错。
 const modulesLink = join(buildDir, "node_modules");
-if (!existsSync(modulesLink)) symlinkSync(join(root, "node_modules"), modulesLink, "dir");
+let modulesLinkState = "missing";
+try {
+	const stats = lstatSync(modulesLink);
+	if (stats.isSymbolicLink()) modulesLinkState = "link";
+	else if (stats.isDirectory()) modulesLinkState = "path";
+	else throw new Error(`${modulesLink} 已存在但不是目录也不指向目录，请先清理后再跑单测`);
+} catch (error) {
+	// 只有「路径本身不存在」才往下走，权限不足等其它错误照常抛。
+	if (error.code !== "ENOENT") throw error;
+}
+if (modulesLinkState === "link") {
+	let target;
+	try {
+		target = statSync(modulesLink);
+	} catch (error) {
+		if (error.code === "ENOENT") modulesLinkState = "dangling";
+		else if (error.code === "EACCES" || error.code === "EPERM")
+			// 目标还在，只是当前进程碰不到：删了这个链接就是丢东西。
+			throw new Error(`${modulesLink} 指向的目标暂时无法访问（${error.code}），很可能只是权限问题（目标暂无访问权限，不删除已有链接）。请确认目标目录可读，或先手动处理这个链接再跑单测`);
+		else throw error;
+	}
+	if (target && !target.isDirectory())
+		throw new Error(`${modulesLink} 指向的不是目录，请先清理后再跑单测`);
+}
+if (modulesLinkState === "dangling") rmSync(modulesLink, { force: true });
+if (modulesLinkState === "missing" || modulesLinkState === "dangling") {
+	symlinkSync(join(root, "node_modules"), modulesLink, "dir");
+}
 process.env.STEWARD_UNIT_BUILD = buildDir;
 
 // 按原有顺序运行各功能域。
