@@ -19,6 +19,95 @@ export class HireArgsError extends Error {
 	}
 }
 
+/** 部门命令的参数语法错误（引号没闭合、引号里只有空白、引号后面还有游离词）。
+ * 与 `HireArgsError` 分开：hire 的文案带完整用法说明，部门命令的用法文案各自在 handler 里。 */
+export class DeptArgsError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "DeptArgsError";
+	}
+}
+
+/**
+ * 从 `args[start]` 读一个可能带空格的部门名（只读、不写任何状态）。
+ *
+ * `parseStewardCommand()` 按空白切 token，**不替用户去引号**，所以 `"AI Infra"` 会作为
+ * `"AI` / `Infra"` 两个 token 出现。这里按引号把跨 token 的整段名字拼回来；裸写只取
+ * 这一个 token（部门命令里同段还有别的参数，不能贪吃）。
+ *
+ * 返回的 `next` 是本参数之后第一个**未消费** token 的下标，调用方据此取说明或成员名。
+ * 语法错误一律抛 `DeptArgsError`：这样的输入不该被当成部门名去查花名册，更不该发起写操作。
+ */
+export function readQuotedDeptName(
+	flag: string,
+	args: readonly string[],
+	start: number,
+): { value: string; next: number; quoted: boolean } {
+	const head = args[start] ?? "";
+	const quote = head[0] === '"' || head[0] === "'" ? head[0] : "";
+	const done = (value: string, next: number): { value: string; next: number; quoted: boolean } => {
+		const trimmed = value.trim();
+		if (!trimmed) throw new DeptArgsError(`${flag} 的引号里只有空白，部门名不能是空的`);
+		return { value: trimmed, next, quoted: true };
+	};
+	if (!quote) return { value: head.trim(), next: start + 1, quoted: false };
+	// 整段名字都在这一个 token 里（`"AI Infra"` 这种）。
+	const inline = head.slice(1);
+	if (inline.endsWith(quote)) return done(inline.slice(0, -1), start + 1);
+	const parts = [inline];
+	for (let j = start + 1; j < args.length; j++) {
+		const raw = args[j] ?? "";
+		if (raw.endsWith(quote)) return done([...parts, raw.slice(0, -1)].join(" "), j + 1);
+		parts.push(raw);
+	}
+	throw new DeptArgsError(`${flag} 的引号没有闭合`);
+}
+
+/** `--dept` / `--部门` 的两种写法：裸写一个 token，或 `--dept=…` 等号形式。 */
+const DEPT_FLAG = /^(?:--部门|--dept)$/;
+const DEPT_INLINE = /^(?:--部门|--dept)=([\s\S]*)$/;
+
+/**
+ * 解析 `recall --dept <部门名>` 的部门名（`rest` 已去掉子命令首词）。
+ *
+ * 三种写法：`--dept AI Infra`（历史可用：后续所有 token 都是部门名，按单空格拼回）、
+ * `--dept "AI Infra"` / `--dept='AI Infra'`（引号形式，跨 token 拼回、引号后不许再有游离词）、
+ * `--dept=AI Infra` / `--dept="AI Infra"`（等号形式，值部分与裸写同一套规则）。
+ * 返回 `undefined` 表示没写 `--dept`（不是整部门召回）。
+ */
+export function parseRecallDepartment(rest: readonly string[]): string | undefined {
+	let index = -1;
+	let inline: string | undefined;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i] ?? "";
+		if (DEPT_FLAG.test(arg)) {
+			index = i;
+			break;
+		}
+		const match = DEPT_INLINE.exec(arg);
+		if (match) {
+			index = i;
+			inline = match[1] ?? "";
+			break;
+		}
+	}
+	if (index < 0) return undefined;
+	const flag = "--dept";
+	// 等号形式把值当成第一个 token，跨 token 与引号的读法与裸写一致。
+	const tokens = inline === undefined ? rest.slice(index + 1) : [inline, ...rest.slice(index + 1)];
+	const head = tokens[0] ?? "";
+	if (head[0] === '"' || head[0] === "'") {
+		const read = readQuotedDeptName(flag, tokens, 0);
+		const tail = tokens.slice(read.next).filter(Boolean);
+		if (tail.length > 0) throw new DeptArgsError(`部门名「${read.value}」的引号后面还有「${tail.join(" ")}」，请去掉或把引号括到名字结尾`);
+		return read.value;
+	}
+	// 裸写/等号裸值：历史语义是后续所有 token 都算部门名（`--dept AI Infra`）。
+	const name = tokens.join(" ").trim();
+	if (!name) throw new DeptArgsError("recall --dept 后面要写部门名");
+	return name;
+}
+
 /**
  * 解析 `/steward hire w1:阿岩 w2:小满 --部门 docs`。
  *
@@ -162,9 +251,22 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		return;
 	}
 	if (action === "suspend" || action === "dissolve") {
-		const [, name, ...note] = rest;
+		const usage = `用法：/steward dept ${action} <部门名> [说明]（带空格的部门名请用引号：/steward dept ${action} "AI Infra" [说明]）`;
+		// 部门名带空格时必须用引号：裸写的第二个词是「说明」还是名字后半截分不出来，
+		// 旧实现只取首个 token，`dept suspend AI Infra` 会去找名为 `AI` 的部门、
+		// `dept suspend "AI Infra"` 会去找名为 `"AI` 的部门 —— 两种都只会得到「没有部门」。
+		let name: string;
+		let note: string;
+		try {
+			const read = readQuotedDeptName(action, rest, 1);
+			name = read.value;
+			note = rest.slice(read.next).join(" ").trim();
+		} catch (error) {
+			ctx.ui.notify(`${(error as Error).message}\n${usage}`, "warning");
+			return;
+		}
 		if (!name) {
-			ctx.ui.notify("用法：/steward dept suspend <部门名> [说明]", "warning");
+			ctx.ui.notify(usage, "warning");
 			return;
 		}
 		const ok = await ctx.ui.confirm(
@@ -175,14 +277,28 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			ctx.ui.notify("已取消", "info");
 			return;
 		}
-		const result = await runtime.suspendDepartment(name, note.join(" ").trim());
+		const result = await runtime.suspendDepartment(name, note);
 		ctx.ui.notify(result.message, result.ok ? "info" : "error");
 		return;
 	}
 	if (action === "new" || action === "lead") {
-		const [, name, who] = rest;
+		const usage = `用法：/steward dept ${action} <部门名> <成员名>（带空格的部门名请用引号：/steward dept ${action} "AI Infra" <成员名>）`;
+		let name: string;
+		let who: string | undefined;
+		try {
+			const read = readQuotedDeptName(action, rest, 1);
+			name = read.value;
+			const tail = rest.slice(read.next).filter((token) => token !== "");
+			// 成员名只认一个 token：多出来的词归属未知（可能是部门名后半截、也可能是笔误的第二个成员），
+			// 旧实现只取 `rest[2]`，`dept new AI Infra d2` 会拿 `Infra` 当部长去查花名册。
+			if (tail.length > 1) throw new DeptArgsError(`成员名只写一个：「${tail.join(" ")}」里多出来的词归属未知，带空格的部门名请用引号`);
+			who = tail[0];
+		} catch (error) {
+			ctx.ui.notify(`${(error as Error).message}\n${usage}`, "warning");
+			return;
+		}
 		if (!name || !who) {
-			ctx.ui.notify(`用法：/steward dept ${action} <部门名> <成员名>`, "warning");
+			ctx.ui.notify(usage, "warning");
 			return;
 		}
 		const result = action === "new" ? await runtime.createDepartment(name, who) : await runtime.appointManager(name, who);
@@ -194,11 +310,18 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 
 export async function handleRecallCommand(rest: string[], restText: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
-	const deptIndex = rest.findIndex((arg) => arg === "--dept" || arg === "--部门");
-	if (deptIndex >= 0) {
-		const name = rest.slice(deptIndex + 1).join(" ");
+	const deptUsage = "用法：/steward recall --dept <部门名>（带空格的部门名请用引号：/steward recall --dept \"AI Infra\"，也可写 --dept=\"AI Infra\"）";
+	let deptName: string | undefined;
+	try {
+		deptName = parseRecallDepartment(rest);
+	} catch (error) {
+		ctx.ui.notify(`${(error as Error).message}\n${deptUsage}`, "warning");
+		return;
+	}
+	if (deptName !== undefined) {
+		const name = deptName;
 		if (!name) {
-			ctx.ui.notify("用法：/steward recall --dept <部门名>", "warning");
+			ctx.ui.notify(deptUsage, "warning");
 			return;
 		}
 		const result = await runtime.recall(name, { department: true });

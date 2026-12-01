@@ -807,3 +807,205 @@ await check("已有团队：boss 可亲自执行确认过的计划，无需重�
 	runtime.setTask("再改一处");
 	assert(runtime.blockedFromEditing() !== undefined, "新任务重新进草案期应拦改文件");
 });
+
+/**
+ * 部门命令的夹具：真 `runStewardCommand` + 真 runtime + 真花名册。
+ *
+ * 与 `hireHarness` 的差别只有一个：「成员命令真的写盘」正是本组用例要断言的东西，
+ * 所以这里不打补丁、不假 runtime —— 只看花名册/召回池有没有如实变化。
+ */
+async function deptHarness(tag, seed = {}) {
+	const { runStewardCommand } = await load("extension/steward.js");
+	const { dir, paths } = freshProject(tag);
+	const base = loadTeam(paths);
+	const stamp = new Date().toISOString();
+	const mk = (name, codename, role, department) => ({ name, codename, role, department, persona: "", createdAt: stamp });
+	const department = seed.department ?? "";
+	const members = { w0: mk("w0", "沈括", "manager", department) };
+	const departments = [];
+	if (department) {
+		members.d1 = mk("d1", "丁一", "worker", department);
+		members.d2 = mk("d2", "丁二", "worker", department);
+		departments.push({ name: department, manager: "w0", members: ["w0", "d1", "d2"] });
+	}
+	saveTeam(paths, { ...base, members, departments });
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-dept", deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.runTask = async () => ({ status: "done", text: "ok" });
+	runtime.start();
+	const heard = [];
+	const ui = { attach() {}, enter() {}, exit() {}, refresh() {} };
+	const ctx = {
+		cwd: dir,
+		hasUI: false,
+		ui: { confirm: async () => true, notify: (text) => heard.push(text) },
+		sessionManager: { getBranch: () => [] },
+	};
+	const run = async (args) => {
+		heard.length = 0;
+		await runStewardCommand(args, { runtime, ui, ctx });
+		return heard.at(-1) ?? "";
+	};
+	/** 一次命令留下的现场：部门名、各部门成员、在岗成员、召回池（逐项拼成可比较的字符串）。 */
+	const snap = () => {
+		const team = loadTeam(paths);
+		const depts = (team.departments ?? []).map((d) => `${d.name}:${d.manager}:${(d.members ?? []).join("+")}`);
+		const recalls = (team.recalls ?? []).map((entry) => `${entry.name}@${entry.department ?? ""}`);
+		return `depts=[${depts.join("|")}] members=[${Object.keys(team.members).sort().join(",")}] recalls=[${recalls.join(",")}]`;
+	};
+	const resumeRecallable = () => (loadTeam(paths).recalls ?? []).length;
+	const cleanup = () => {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	};
+	return { runtime, paths, run, snap, resumeRecallable, cleanup, heard };
+}
+
+await check("dept 参数：引号形式的含空格部门名可以暂时解散/解散（真入口，盘上如实变化）", async () => {
+	// 每种写法各起一个项目：解散是不可逆的一步（再跑一次只会报「没有部门」）。
+	for (const [label, args, tag] of [
+		["双引号 suspend", 'dept suspend "AI Infra"', "quote"],
+		["单引号 dissolve", "dept dissolve 'AI Infra'", "single"],
+		["双引号 dissolve", 'dept dissolve "AI Infra"', "double"],
+	]) {
+		const h = await deptHarness(`dept-quote-${tag}`, { department: "AI Infra" });
+		const before = h.snap();
+		const msg = await h.run(args);
+		assert(before !== h.snap(), `${label} 应当真的改变花名册：${args} -> ${msg}`);
+		assert(/已解散「AI Infra」/.test(msg), `${label} 应当明确解散的是 AI Infra：${msg}`);
+		assert(h.snap().includes("depts=[]"), `${label} 解散后不该再有部门：${h.snap()}`);
+		assert(h.resumeRecallable() === 3, `${label} 三名成员都应进召回池：${h.snap()}`);
+		h.cleanup();
+	}
+	const h = await deptHarness("dept-bare-suspend", { department: "AI Infra" });
+	// 无引号：部门命令这一路第二词起是「说明」，所以它去找名为 AI 的部门（不存在）——
+	// 关键是**不发起写操作**，不能把正牌部门拆开来。
+	const before = h.snap();
+	const bare = await h.run("dept suspend AI Infra");
+	assert(before === h.snap(), `无引号写法不得改动任何人：${bare} / ${h.snap()}`);
+	h.cleanup();
+});
+
+await check("dept 参数：`dept new/lead` 的引号部门名真生效，裸写多词报错且零写入", async () => {
+	const created = await deptHarness("dept-new-quote");
+	const msg = await created.run('dept new "AI Infra" w0');
+	assert(/已建部门「AI Infra」/.test(msg), `引号形式应当建部成功：${msg}`);
+	assert(loadTeam(created.paths).departments[0]?.name === "AI Infra", `部门名必须逐字节是 AI Infra：${JSON.stringify(loadTeam(created.paths).departments)}`);
+	created.cleanup();
+	const listed = await deptHarness("dept-lead-quote", { department: "AI Infra" });
+	const lead = await listed.run('dept lead "AI Infra" d2');
+	assert(/部长已换成 丁二\(d2\)/.test(lead), `引号形式应当换部长成功：${lead}`);
+	assert(loadTeam(listed.paths).departments[0]?.manager === "d2", `盘上部长应变成 d2：${JSON.stringify(loadTeam(listed.paths).departments)}`);
+	listed.cleanup();
+	// 裸写多词对 new/lead 是歧义（`Infra` 归属未知），必须报错并给引号写法，且零写入。
+	for (const [label, args] of [
+		["new 裸写多词", "dept new AI Infra w0"],
+		["lead 裸写多词", "dept lead AI Infra d2"],
+	]) {
+		const h = await deptHarness(`dept-bare-${label}`, { department: "AI Infra" });
+		const before = h.snap();
+		const msg = await h.run(args);
+		assert(before === h.snap(), `${label} 不得改动花名册：${msg} / ${h.snap()}`);
+		assert(msg.includes("引号"), `${label} 要说明带空格的部门名需用引号：${msg}`);
+		assert(msg.includes("用法：/steward dept"), `${label} 要给出用法：${msg}`);
+		h.cleanup();
+	}
+});
+
+await check("dept 参数：recall --dept 六种写法（分隔/等号 × 单双引号 × 中英别名）都能召回", async () => {
+	const variants = [
+		["分隔·裸写", "recall --dept AI Infra"],
+		["分隔·双引号", 'recall --dept "AI Infra"'],
+		["分隔·单引号", "recall --dept 'AI Infra'"],
+		["分隔·中文别名", "recall --部门 AI Infra"],
+		["等号·裸写", "recall --dept=AI Infra"],
+		["等号·双引号", 'recall --dept="AI Infra"'],
+		["等号·中文别名+引号", 'recall --部门="AI Infra"'],
+	];
+	for (const [label, args] of variants) {
+		const h = await deptHarness(`dept-recall-${label}`, { department: "AI Infra" });
+		await h.runtime.suspendDepartment("AI Infra");
+		const before = h.snap();
+		const msg = await h.run(args);
+		assert(before !== h.snap(), `${label} 应当真的召回：${args} -> ${msg}`);
+		assert(/已召回/.test(msg), `${label} 回执应当说已召回：${msg}`);
+		assert(h.snap().includes("members=[d1,d2,w0]"), `${label} 三名成员都应回到在岗：${h.snap()}`);
+		h.cleanup();
+	}
+	// 连续多空格：`parseStewardCommand` 已按空白折叠，落盘为 `AI␠␠Infra` 的部门名**无法**用任何裸写寻址。
+	// 这是既有分层（先折叠再解析）留下的限制，如实记录：可召回的是落盘单空格的那种。
+	const spaced = await deptHarness("dept-recall-dblspace", { department: "AI  Infra" });
+	await spaced.runtime.suspendDepartment("AI  Infra");
+	const miss = await spaced.run('recall --dept="AI  Infra"');
+	assert(/没有可召回/.test(miss), `引号里的连续空格同样被折叠，只能如实报找不到：${miss}`);
+	assert(spaced.snap().includes("recalls=") && spaced.resumeRecallable() === 3, `找不到不得动召回池：${spaced.snap()}`);
+	spaced.cleanup();
+});
+
+await check("dept 参数：原有可用写法不回归（裸多词成员召回、单词部门名、suspend 多词说明）", async () => {
+	// ① 裸多词成员召回：整段 restText 仍是 target（历史语义）。
+	const member = await deptHarness("dept-recall-bare", { department: "AI Infra" });
+	await member.runtime.suspendDepartment("AI Infra");
+	const beforeMember = member.snap();
+	const recall = await member.run("recall 丁一");
+	assert(beforeMember !== member.snap(), `裸写成员召回应当成功：${recall}`);
+	assert(recall.includes("丁一"), `回执要点名召回的成员：${recall}`);
+	assert(member.snap().includes("members=[d1]"), `丁一应单独回到在岗：${member.snap()}`);
+	assert(member.resumeRecallable() === 2, `其余两人仍在召回池：${member.snap()}`);
+	member.cleanup();
+	// ② 单词部门名：裸写与引号都照旧可用（各起一个项目，解散不可逆）。
+	for (const [label, args, tag] of [
+		["裸写", "dept suspend docs", "bare"],
+		["引号", 'dept suspend "docs"', "quoted"],
+	]) {
+		const h = await deptHarness(`dept-single-${tag}`, { department: "docs" });
+		const before = h.snap();
+		const msg = await h.run(args);
+		assert(before !== h.snap(), `单词部门${label}仍应可用：${args} -> ${msg}`);
+		assert(/已解散「docs」/.test(msg), `单词部门${label}回执应点名 docs：${msg}`);
+		h.cleanup();
+	}
+	// ③ suspend 的说明：引号部门名后面剩余的词整段当说明。
+	const noteH = await deptHarness("dept-suspend-note", { department: "AI Infra" });
+	const noteBefore = noteH.snap();
+	const noteMsg = await noteH.run('dept suspend "AI Infra" 交接给二组 明天继续');
+	assert(/已解散「AI Infra」/.test(noteMsg), `带说明也要能解散：${noteMsg}`);
+	assert(noteBefore !== noteH.snap(), `带说明的解散应当真的落盘：${noteMsg}`);
+	const archive = (loadTeam(noteH.paths).recalls ?? []).length;
+	assert(archive === 3, `带说明同样进召回池：${noteH.snap()}`);
+	noteH.cleanup();
+});
+
+await check("dept 参数：引号没闭合/空引号/缺值一律报错且零写入，不发起任何写操作", async () => {
+	const cases = [
+		['suspend 未闭合', 'dept suspend "AI Infra', "引号没有闭合"],
+		['suspend 空引号', 'dept suspend ""', "只有空白"],
+		['suspend 全空白引号', "dept suspend '   '", "只有空白"],
+		["lead 未闭合", 'dept lead "AI Infra', "引号没有闭合"],
+		["new 空引号", 'dept new "" d2', "只有空白"],
+		["recall 未闭合", 'recall --dept "', "引号没有闭合"],
+		["recall 空引号", 'recall --dept=""', "只有空白"],
+		["recall 缺值", "recall --dept", "要写部门名"],
+		["recall 等号缺值", "recall --dept=", "要写部门名"],
+	];
+	for (const [label, args, expect] of cases) {
+		const h = await deptHarness(`dept-bad-${label}`, { department: "AI Infra" });
+		await h.runtime.suspendDepartment("AI Infra");
+		const before = h.snap();
+		const msg = await h.run(args);
+		assert(before === h.snap(), `${label} 不得改动花名册/召回池：${msg} / ${h.snap()}`);
+		assert(msg.includes(expect), `${label} 的报错要含「${expect}」：${msg}`);
+		assert(msg.includes("用法：/steward"), `${label} 要给出合法用法：${msg}`);
+		// 未闭合的引号绝不能把后半截名字当部门名去查，更不能带着引号发起写操作。
+		assert(!msg.includes("已解散") && !msg.includes("已召回"), `${label} 不得报成功：${msg}`);
+		h.cleanup();
+	}
+	// 引号后面还有游离词：对 suspend 是说明（合法），对 recall 是歧义（报错）。
+	const trail = await deptHarness("dept-recall-trail", { department: "AI Infra" });
+	await trail.runtime.suspendDepartment("AI Infra");
+	const trailBefore = trail.snap();
+	const trailMsg = await trail.run('recall --dept "AI Infra" extra');
+	assert(trailBefore === trail.snap(), `引号后游离词不得触发召回：${trailMsg}`);
+	assert(trailMsg.includes("引号后面还有"), `引号后游离词要明确报出来：${trailMsg}`);
+	trail.cleanup();
+});
