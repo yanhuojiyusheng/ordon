@@ -65,7 +65,7 @@ export type RackEvent =
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
 	| { kind: "log"; text: string; generation?: number; level?: "warning" | "info" }
 	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
-	| { kind: "report"; generation: number; text: string; escalate: boolean }
+	| { kind: "report"; generation: number; text: string; escalate: boolean; reportKind?: "progress" | "blocker" }
 	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
 	| {
 			kind: "delegate";

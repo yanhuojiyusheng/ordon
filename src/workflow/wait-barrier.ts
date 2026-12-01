@@ -36,10 +36,9 @@ export type BarrierOutcome =
 	| { action: "buffered"; remaining: number }
 	| { action: "flush"; text: string; urgent: boolean; collected: BufferedReceipt[] };
 
-/** 根据参数推导生效的等待模式：显式传了 tasks 但未传 mode 时默认 "all"，否则默认 "any"。 */
+/** 根据参数推导生效的等待模式：仅显式传 mode="all" 时开启汇聚屏障，默认一律 "any"（谁先完工/报进展立刻唤醒）。 */
 export function resolveWaitMode(request: Pick<WaitRequest, "tasks" | "mode">): WaitMode {
-	if (request.mode === "all" || request.mode === "any") return request.mode;
-	return request.tasks && request.tasks.length > 0 ? "all" : "any";
+	return request.mode === "all" ? "all" : "any";
 }
 
 /** 将多条缓冲回执合并成一条紧凑消息。 */

@@ -39,7 +39,7 @@ import { rolePrompt, upOf, writeMemberPersona } from "../prompts/roles.js";
 import { findFileOverlaps, formatTaskBrief, type TaskBrief } from "./brief.js";
 import { buildSharedFact, clearFacts, formatFacts, markFactMerged, readFacts, recordFact, removeFact } from "./facts.js";
 import type { StewardState } from "./inject.js";
-import { appendTaskMetric, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
+import { appendTaskMetric, formatDuration, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
 import type { VizEvent } from "../tui/view/types.js";
@@ -307,14 +307,17 @@ export class StewardRuntime {
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
 					if (!released.delivered) {
 						const suffix = released.remaining.length ? `（仍在途：${released.remaining.join("、")}）` : "";
-						const wakeText = `等待到期${suffix}，请检查当前进度并继续。`;
+						const progress = this.formatActiveProgress(sender.name);
+						const wakeText = progress
+							? `等待到期${suffix}，当前在途进度：\n${progress}\n请按需跟进或继续。`
+							: `等待到期${suffix}，请检查当前进度并继续。`;
 						this.emitViz({
 							kind: "message",
 							from: "system",
 							to: sender.name,
 							toLabel: sender.codename,
 							messageKind: "system",
-							summary: wakeText,
+							summary: `等待到期${suffix}`,
 						});
 						void this.replyToManager(actor, wakeText);
 					}
@@ -1344,6 +1347,27 @@ export class StewardRuntime {
 		return { hadBarrier: true, delivered: false, remaining: released.remaining };
 	}
 
+	/**
+	 * 渲染某位派活人名下所有仍在途任务的实时进度摘要（用于 wait 到期巡检，避免空唤醒）。
+	 */
+	formatActiveProgress(owner = "boss"): string {
+		const now = Date.now();
+		const lines: string[] = [];
+		for (const [taskId, task] of this.pending) {
+			const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
+			if (!belongs) continue;
+			const status = this.tracker.get(task.target);
+			const who = `${this.codenameOf(task.target)}(${task.target})`;
+			const state = status?.state ?? "queued";
+			const elapsed = formatDuration(Math.max(0, now - (task.started?.at ?? task.acceptedAt)));
+			const tool = status?.currentToolName ? ` · 工具 ${status.currentToolName}` : "";
+			const preview = (status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+			const tail = preview ? ` · 最近：${preview}` : "";
+			lines.push(`- ${who} · ${taskId} · ${state} · 已耗时 ${elapsed}${tool}${tail}`);
+		}
+		return lines.join("\n");
+	}
+
 	/** 成员暂离或部门解散时，把其屏障内尚未投递的回执转入部门交接簿，确保不丢回执。 */
 	private handoverWaitBarrier(owner: string, department: string | undefined): void {
 		const released = this.waitBarriers.release(owner, "interrupted");
@@ -2116,6 +2140,8 @@ export class StewardRuntime {
 	 */
 	private deliverReport(sender: Member, event: ReportEvent): void {
 		const escalate = event.escalate && (sender.role === "reviewer" || sender.role === "planner");
+		const isProgress = event.reportKind === "progress";
+		const urgent = !isProgress;
 		const from = sender.codename;
 		if (escalate || !sender.department || sender.role === "manager") {
 			this.emitViz({
@@ -2128,7 +2154,10 @@ export class StewardRuntime {
 				department: sender.department || undefined,
 				summary: event.text,
 			});
-			this.announceToBoss(`[reply from ${from}] (${escalate ? "越级上报" : "上报给 boss"})\n${event.text}`, true);
+			const header = isProgress
+				? `[progress from ${from}] (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中)`
+				: `[reply from ${from}] (${escalate ? "越级上报" : "上报给 boss"})`;
+			this.announceToBoss(`${header}\n${event.text}`, urgent);
 			return;
 		}
 		const department = sender.department;
@@ -2144,20 +2173,28 @@ export class StewardRuntime {
 			department,
 			summary: event.text,
 		});
+		const header = isProgress
+			? `[progress from ${from}] (阶段进展给 ${recipient?.codename ?? `「${department}」部长`} · 仍在执行中)`
+			: `[reply from ${from}] (上报给 ${recipient?.codename ?? `「${department}」部长`})`;
 		const item = {
 			kind: "report" as const,
 			from,
 			to: recipient?.name ?? to,
-			text: `[reply from ${from}] (上报给 ${recipient?.codename ?? `「${department}」部长`})\n${event.text}`,
+			text: `${header}\n${event.text}`,
 		};
 		if (recipient && !this.hasPausedTask(recipient.name)) {
-			const intercepted = this.waitBarriers.intercept(recipient.name, {
-				from,
-				department,
-				text: item.text,
-				urgent: true,
-			});
-			const payload = intercepted.action === "flush" ? intercepted.text : item.text;
+			// 阶段进展不打破汇聚屏障，也不被屏障吞掉：直接排队/空闲立即唤醒主管。
+			const payload = urgent
+				? (() => {
+					const intercepted = this.waitBarriers.intercept(recipient.name, {
+						from,
+						department,
+						text: item.text,
+						urgent: true,
+					});
+					return intercepted.action === "flush" ? intercepted.text : item.text;
+				})()
+				: item.text;
 			void this.pool.insert(recipient.name, payload).catch(() => this.queueHandover(department, { ...item, text: payload }));
 			return;
 		}

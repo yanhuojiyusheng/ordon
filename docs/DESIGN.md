@@ -24,7 +24,7 @@
 - rack 根据 Pi 加载后的扩展清单识别 `billion-context`，在角色工具表上额外放行该扩展已注册的上下文工具。协议显式指定的工具清单优先。
 - **角色与成员级模型/思考强度分层**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 合并（项目优先，`roleModels` / `roleThinking` 按角色合并并支持 `""` / `null` 清除全局覆盖），`hire` 与 `team.json` 支持单人 `model` / `thinkingLevel` 覆盖（支持 `provider/id`、裸 `id` 与尾部 `:thinking` 后缀）。未单独配置模型的成员默认跟随前台 boss 当前模型与思考强度，并在 `model_select` / `thinking_level_select` 切换后于下次派活前平滑重绑；rack 经 `ModelRuntime` 校验模型与凭证，未命中或无凭证时回退 Pi 默认模型并发出 warning 日志事件，不阻断任务执行。
 - **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，而 `bash` 能改文件，所以工具表只表达「按职责不该改」，不构成强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
-- 越级上报（`report({ to: "boss", text })`）只给 reviewer / planner；其他角色填了 `to: "boss"` 也照样逐级（`canEscalate`）。
+- 越级上报（`report({ to: "boss", text, kind? })`）只给 reviewer / planner；其他角色填了 `to: "boss"` 也照样逐级（`canEscalate`）。`kind: "progress"` 以 `[progress from <codename>] (… · 仍在执行中)` 非打断投递（上级空闲/等待时立即唤醒，不打断正在进行的回合），默认 `kind: "blocker"` 走高优打断。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。
 
 ## 层级
@@ -59,7 +59,7 @@
 
 ## 会话等待与退出
 
-- boss 和成员单独调用 `wait({ seconds, tasks?, mode? })`，工具结果以 `terminate: true` 结束当前模型轮。默认 `mode: "any"`（任意消息立刻唤醒）；boss 与 manager 传入 `mode: "all"`（或显式 `tasks`）时在前台 `WaitBarrierManager` 登记汇聚屏障，缓冲常规完工回执直到全部目标完工或到期后合并投递，紧急失败/卡死/阻塞 `report` 与用户介入仍立刻打破屏障并合并刷出，成员暂离时未投递缓冲转入部门交接簿。已经排队的消息会先送达，空闲后才安排一次到期唤醒。
+- boss 和成员单独调用 `wait({ seconds, tasks?, mode? })`，工具结果以 `terminate: true` 结束当前模型轮。默认一律 `mode: "any"`（即使传了 `tasks` 也不隐式切汇聚；任一完工回执、阶段进展 `report(kind: "progress")` 或用户消息立刻唤醒，到期唤醒自动附带 `formatActiveProgress` 在途实时进度快照）；仅 boss 与 manager 显式传入 `mode: "all"` 时在前台 `WaitBarrierManager` 登记汇聚屏障，缓冲常规完工回执直到全部目标完工或到期后合并投递，紧急失败/卡死/阻塞 `report` 与用户介入仍立刻打破屏障并合并刷出，成员暂离时未投递缓冲转入部门交接簿。已经排队的消息会先送达，空闲后才安排一次到期唤醒。
 - rack 将等待中的成员标为 `waiting`，保留派活编号和目录，暂停任务执行计时。非 `waiting` 期间，`taskTimeoutMs`（默认 15 分钟，`0` 为关闭）按**无活动续期**工作：收到 `text_delta`/`tool_start`/`tool_end`/`request_start`/`request_end`/`agent_start` 等事件自动刷新计时，避免正常干活的长任务被 900s 误杀；另支持可选的 `maxTaskDurationMs`（默认 `0` 不限）限制单任务总活跃时长。真正超时时 `RackPool.runTask()` 先主动 `abort` 后台成员会话再返回 `failed`，防止前后台状态撕裂。回执、交接或用户追问进入原会话。只有任务真正结算后才生成报告。
 - 已接受的派活按队列顺序写入 `tasks.json`，关联发起它的 Pi 会话。Pi 退出时关闭 rack，未完成记录和目录保留，等待计时取消。原会话收到用户的「继续」后，按原任务编号、成员会话和目录恢复。挂起的工作树仍受验收保护，可在明确停活后处理。
 

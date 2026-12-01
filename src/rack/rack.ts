@@ -59,7 +59,7 @@ interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	busy: boolean;
-	wait?: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> };
+	wait?: { deadline: number; notifyHost?: boolean; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
 	preflights: Set<Promise<void>>;
@@ -205,10 +205,10 @@ function armWait(entry: SessionEntry): void {
 		if (entry.wait !== wait || sessions.get(entry.name) !== entry || entry.stopping || closingSessions) return;
 		delete wait.timer;
 		if (!entry.session.isIdle) return;
-		const isBarrier = wait.barrier === true;
+		const notifyHost = wait.notifyHost === true;
 		cancelWait(entry);
-		if (isBarrier) {
-			// 汇聚等待交由前台统一刷出缓冲回执或发送到期唤醒，避免拆成两条消息唤醒两次。
+		if (notifyHost) {
+			// 汇聚等待或主管等待到期交由前台统一刷出缓冲回执或附带在途进度快照唤醒。
 			if (send({ type: "event", name: entry.name, event: { kind: "wait_timeout", generation: entry.generation } })) {
 				return;
 			}
@@ -439,7 +439,8 @@ async function openMemberSession(
 			if (entry.stopping) throw new Error(`${name} 正在停活`);
 			cancelWait(entry);
 			const barrier = request.mode === "all";
-			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(barrier ? { barrier: true } : {}) };
+			const notifyHost = barrier || role === "manager";
+			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(notifyHost ? { notifyHost: true } : {}) };
 			if (barrier) {
 				send({
 					type: "event",

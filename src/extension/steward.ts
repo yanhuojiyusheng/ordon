@@ -802,7 +802,10 @@ export default function (pi: ExtensionAPI) {
 			const flushed = runtime?.releaseWaitBarrier("boss", "timeout", true);
 			if (flushed?.delivered) return;
 			const suffix = flushed?.remaining.length ? `（仍在途：${flushed.remaining.join("、")}）` : "";
-			const wakeMsg = `[steward] 等待到期${suffix}，请检查当前进度并继续。`;
+			const progress = runtime?.formatActiveProgress("boss") ?? "";
+			const wakeMsg = progress
+				? `[steward] 等待到期${suffix}，当前在途进度：\n${progress}\n请按需向用户同步进度、调整分工或继续等待。`
+				: `[steward] 等待到期${suffix}，请检查当前进度并继续。`;
 			viewFeed.pushMessage({
 				from: "system",
 				to: "boss",

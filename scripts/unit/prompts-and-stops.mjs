@@ -87,7 +87,7 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 		const paths = stewardPaths(dir);
 		const boss = buildBossPrompt(paths);
 		assert(!/\{\{[^}]+\}\}/.test(boss), "boss 提示词不应包含未展开占位符");
-		for (const keyword of ["propose_plan", "isolate: true", 'mode: "all"', "worktree", "常驻部门", "/steward dept new"]) {
+		for (const keyword of ["propose_plan", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "常驻部门", "/steward dept new"]) {
 			assert(boss.includes(keyword), `boss 提示词应包含关键协作约定：${keyword}`);
 		}
 
@@ -102,6 +102,7 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 			const prompt = rolePrompt(team, team.members[name], paths);
 			assert(!/\{\{[^}]+\}\}/.test(prompt), `${name} 提示词不应包含未展开占位符`);
 			assert(prompt.includes("无变更，沿用本会话前文"), `${name} 提示词应说明去重占位语义`);
+			assert(prompt.includes('kind: "progress"'), `${name} 提示词应强调阶段性发现或进展主动上报`);
 			assert(prompt.includes("固定交付模板") || prompt.includes("固定向上汇总模板"), `${name} 提示词应给出明确交付模板`);
 			// 验证模板里声明的要点头能被 summarizeReceipt 精准抽取。
 			const headers = [...prompt.matchAll(/`(结论|改动|改动文件|验证|风险|阻塞|下一步|未决假设)：`/g)].map((m) => m[1]);

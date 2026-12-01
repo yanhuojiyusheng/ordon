@@ -515,6 +515,138 @@ await check("汇聚等待：manager 通过 wait_barrier 汇聚下属回执，暂
 	}
 });
 
+await check("流水线等待与阶段进展：wait 默认 mode=any 不隐式汇聚，report(kind=progress) 走非打断通道", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { resolveWaitMode } = await load("workflow/wait-barrier.js");
+	const { createReportTool } = await load("tools/member/report.js");
+	assert(resolveWaitMode({ tasks: ["t-1", "t-2"] }) === "any", "仅传 tasks 未传 mode 时应保持默认 any");
+	assert(resolveWaitMode({ tasks: ["t-1"], mode: "all" }) === "all", "显式传 mode=all 才启用汇聚");
+
+	const emitted = [];
+	const reportTool = createReportTool(1, "worker", (event) => {
+		emitted.push(event);
+		return true;
+	});
+	const pRes = await reportTool.execute("r1", { text: "已定位根因，进入修改", kind: "progress" });
+	assert(pRes.details?.reportKind === "progress" && emitted[0]?.reportKind === "progress", "progress 应透传 reportKind=progress");
+	const bRes = await reportTool.execute("r2", { text: "缺少凭证阻塞" });
+	assert(bRes.details?.reportKind === "blocker" && emitted[1]?.reportKind === "blocker", "未传 kind 时默认为 blocker");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-progress-report-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker" },
+		]);
+		saveTeam(paths, team);
+
+		const toBoss = [];
+		const toManager = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, delivery) => toBoss.push({ text, delivery }),
+		});
+		runtime.pool.insert = async (name, text) => {
+			toManager.push({ name, text });
+			return "";
+		};
+		runtime.start();
+
+		const emit = runtime.pool.eventHandlers[0];
+		// 直属 boss 的成员发 progress -> queue（非打断，空闲即唤醒）；发 blocker -> steer。
+		emit("w2", { kind: "report", generation: 1, text: "已改完核心逻辑，开始跑单测", escalate: false, reportKind: "progress" });
+		emit("w2", { kind: "report", generation: 1, text: "需要确认接口兼容策略", escalate: false, reportKind: "blocker" });
+		assert(toBoss.length === 2, `应投递两条给 boss，实际 ${toBoss.length}`);
+		assert(
+			toBoss[0].delivery === "queue" && toBoss[0].text.includes("[progress from 阿二]") && toBoss[0].text.includes("仍在执行中"),
+			`阶段进展应走 queue 并带 progress 头：${JSON.stringify(toBoss[0])}`,
+		);
+		assert(
+			toBoss[1].delivery === "steer" && toBoss[1].text.includes("[reply from 阿二]"),
+			`阻塞汇报应走 steer：${JSON.stringify(toBoss[1])}`,
+		);
+
+		// 部门成员发 progress -> 直接送给主管，且不打破主管已开启的汇聚屏障。
+		emit("w1", { kind: "report", generation: 1, text: "调研完成，准备改 auth.ts", escalate: false, reportKind: "progress" });
+		assert(
+			toManager.length === 1 && toManager[0].name === "m1" && toManager[0].text.includes("[progress from 阿一]") && toManager[0].text.includes("仍在执行中"),
+			`部门成员阶段进展应送达主管：${JSON.stringify(toManager)}`,
+		);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("等待到期快照：formatActiveProgress 与主管 wait_timeout 附带在途任务实时进度", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-wait-progress-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker" },
+		]);
+		saveTeam(paths, team);
+
+		const toManager = [];
+		const gates = new Map();
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.pool.runTask = async (member) => {
+			await gates.get(member).promise;
+			return { status: "done", text: `${member} 完工` };
+		};
+		runtime.pool.insert = async (name, text) => {
+			toManager.push({ name, text });
+			return "";
+		};
+		runtime.start();
+
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w2", Promise.withResolvers());
+		const r1 = await runtime.talk("w1", "修 core 模块", false, "m1");
+		const r2 = await runtime.talk("w2", "修 cli 入口");
+
+		// 模拟 rack 上报成员当前工具与预览。
+		const emit = runtime.pool.eventHandlers[0];
+		emit("w1", { kind: "tool_start", tool: "edit", generation: 1 });
+		emit("w1", { kind: "text_delta", text: "正在更新 runtime.ts 并准备跑单测", generation: 1 });
+		emit("w2", { kind: "tool_start", tool: "bash", generation: 1 });
+
+		const bossSnapshot = runtime.formatActiveProgress("boss");
+		assert(
+			bossSnapshot.includes(r2.taskId) && bossSnapshot.includes("阿二(w2)") && bossSnapshot.includes("工具 bash") && !bossSnapshot.includes(r1.taskId),
+			`boss 快照应只列直属在途任务与工具：${bossSnapshot}`,
+		);
+
+		// 主管普通 wait（无 mode=all 屏障）到期时，也应收到下属的实时进度快照。
+		emit("m1", { kind: "wait_timeout", generation: 1 });
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert(toManager.length === 1 && toManager[0].name === "m1", `主管到期应收到唤醒：${JSON.stringify(toManager)}`);
+		assert(
+			toManager[0].text.includes("当前在途进度")
+				&& toManager[0].text.includes(r1.taskId)
+				&& toManager[0].text.includes("阿一(w1)")
+				&& toManager[0].text.includes("工具 edit")
+				&& toManager[0].text.includes("正在更新 runtime.ts")
+				&& !toManager[0].text.includes(r2.taskId),
+			`主管到期唤醒应附带本部门在途任务进度且不混入其他任务：${toManager[0].text}`,
+		);
+
+		gates.get("w1").resolve();
+		gates.get("w2").resolve();
+		await runtime.settlePending(2000);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("去重注入：成员连续接活对未变黑板/笔记/事实使用轻量占位，变更或失败/换代自动重注", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { BOARD_UNCHANGED_MARKER, NOTES_UNCHANGED_MARKER, FACTS_UNCHANGED_MARKER, composeMemberContext } = await load("workflow/report.js");
