@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -36,6 +36,18 @@ function buildSampleTeam(dir) {
 	]);
 	saveTeam(paths, team);
 	return { paths, team };
+}
+
+/** 断言某次调用必须抛错，且报错文案命中给定正则（拒绝必须传到调用方，不能被 fire-and-forget 吞掉）。 */
+async function assertRejects(fn, pattern, message) {
+	let error;
+	try {
+		await fn();
+	} catch (caught) {
+		error = caught;
+	}
+	assert(error !== undefined, message ?? `应抛出 ${pattern.toString()}，实际没有抛错（拒绝被吞掉了）`);
+	assert(pattern.test(error.message), `报错文案不符，期望 ${pattern.toString()}，实际 ${JSON.stringify(error.message)}`);
 }
 
 await check("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离，空任务显式提示 idle，超长任务落盘", async () => {
@@ -1914,6 +1926,950 @@ await check("task-model/empty-body：空/纯空白正文不得建单或写笔记
 		}
 		rt.stop();
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 insert 必须把异常抛给调用方，且账本/正文/事件零新增", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const { makeTaskId } = await load("workflow/report.js");
+	const { reportFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-async-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const ledger = () => (existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []) : []);
+		const worktrees = () => readdirSync(join(paths.root, "worktrees"));
+		const writeJournal = (tasks) => writeFileSync(paths.tasks, `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`, "utf8");
+
+		const viz = [];
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-async", deliverToBoss: () => {}, onViz: (event) => viz.push(event) });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => ({ status: "done", text: "完成" });
+		rt.start();
+
+		// 先建出 worktrees/ 目录，后面「未新建 worktree」的断言才有意义。
+		mkdirSync(join(paths.root, "worktrees"), { recursive: true });
+		mkdtempSync(join(paths.root, "worktrees", "probe-"));
+		const wtBefore = worktrees();
+
+		// 前置：盘上留一条「暂停的当前任务」（不在本运行时 pending 里、代次与成员一致）。
+		writeJournal([{ taskId: makeTaskId(), target: "w1", text: "改 A", generation: 1, sessionId: "sess-r1-ghost-async-old", createdAt: Date.now() }]);
+
+		// 注入：第 1 次 hasPausedTask（insert 的预检）放行，第 2 次（registerTask 的校验）拒绝，
+		// 复现「预检之后、写 tasks.json 之前被别的会话抢跑」。只换这一处实现，不改生产代码。
+		const realHasPausedTask = rt.hasPausedTask.bind(rt);
+		let asked = 0;
+		rt.hasPausedTask = (target, tasks) => {
+			asked += 1;
+			return asked === 1 ? false : realHasPausedTask(target, tasks);
+		};
+
+		const ghostId = makeTaskId();
+		const before = ledger().map((task) => task.taskId);
+		const vizBefore = viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length;
+		// 硬断言：第二轮校验拒绝必须 reject 到调用方，绝不 return 成功形状。
+		await assertRejects(() => rt.insert("w1", "改 B", { taskId: ghostId }), /还有暂停的任务/);
+		assert(asked === 2, `注入应恰好被调用两次（预检 + 校验）：${asked}`);
+
+		// (a) 账本零新增
+		const after = ledger().map((task) => task.taskId);
+		assert(after.length === before.length, `账本条数应不变：${before.length} -> ${after.length}`);
+		assert(!after.includes(ghostId), `第二轮校验拒绝后账本必须零新增：${JSON.stringify(after)}`);
+		// (b) 无 pending、无 tasks.json 快照
+		assert(!rt.pending.has(ghostId), "被拒工单不得留在 pending 里");
+		assert(!readTasks(paths).some((task) => task.taskId === ghostId), "被拒工单不得留在 tasks.json 里");
+		// (c) 未新建 worktree
+		assert(worktrees().length === wtBefore.length, `不得为被拒的工单新建 worktree：${JSON.stringify(wtBefore)} -> ${JSON.stringify(worktrees())}`);
+		// (d) 超长正文文件不存在（被拒的正文不落盘）
+		const longBody = `改 B 超长正文 ${"x".repeat(2000)}`;
+		await assertRejects(() => rt.insert("w1", longBody, { taskId: ghostId }), /还有暂停的任务/);
+		assert(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), `被拒派活不得留下正文文件：tasks/${ghostId}.md`);
+		// (e) 没有 assign 型 viz 事件
+		assert(
+			viz.filter((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === ghostId).length === 0,
+			`被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.taskId === ghostId))}`,
+		);
+		assert(viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length === vizBefore, "被拒派活不得新增任何 assign 事件");
+
+		// (f) 清掉暂停任务后正常派活仍然成功（不是永久拒绝）
+		writeJournal([]);
+		rt.reload();
+		const ok = await rt.insert("w1", "改 F", { taskId: makeTaskId() });
+		await rt.settlePending(3000);
+		assert(ledger().some((task) => task.taskId === ok.taskId), `恢复后正常派活必须入账：${ok.taskId}`);
+
+		// (g) 保留语义：taskId 已在 tasks.json + 账本里（真在跑），再派 → 拒绝，但账本那条不能被删。
+		const dup = makeTaskId();
+		const dupCreatedAt = Date.now();
+		writeJournal([{ taskId: dup, target: "w2", text: "改 D", generation: 1, sessionId: "sess-r1-ghost-async", createdAt: dupCreatedAt }]);
+		writeFileSync(
+			paths.assignedTasks,
+			`${JSON.stringify({
+				version: 1,
+				tasks: [
+					...ledger(),
+					{
+						taskId: dup,
+						target: "w2",
+						assigner: "boss",
+						assignerLabel: "boss",
+						text: "改 D",
+						state: "active",
+						reportPath: reportFile(paths, dup),
+						createdAt: dupCreatedAt,
+					},
+				],
+			}, null, 2)}\n`,
+			"utf8",
+		);
+		rt.reload();
+		await assertRejects(() => rt.insert("w1", "改 D", { taskId: dup }), new RegExp(`任务 ${dup} 已存在`));
+		assert(ledger().filter((task) => task.taskId === dup).length === 1, `已进 tasks.json 的工单必须保留且不重复：${dup}`);
+		assert(ledger().some((task) => task.taskId === ok.taskId), "回滚不得误删别的在跑工单");
+
+		await rt.settlePending(3000);
+		await rt.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-insert-async：成功派活必须异步立刻返回（insert 已 resolve 而任务仍在跑）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-async-ok-"));
+	// 挂起回合的放行开关放到 try 外，finally 里才够得着（断言失败也必须放行，否则收尾 settlePending 会卡死）。
+	const hold = Promise.withResolvers();
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-async-ok", deliverToBoss: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		// 显式进入信号：`Promise.withResolvers()` 没有 `settled` 字段，只能靠 entered 自报开工。
+		const entered = Promise.withResolvers();
+		rt.pool.runTask = async () => {
+			entered.resolve();
+			await hold.promise;
+			return { status: "done", text: "跑完了" };
+		};
+
+		const task = await rt.insert("w1", "改 G", { taskId: "t-20261201000000-asyncok" });
+		assert(rt.pending.has(task.taskId), `insert 已返回但任务应仍在跑：pending=${JSON.stringify([...rt.pending.keys()])}`);
+		const startedInTime = await Promise.race([
+			entered.promise.then(() => true),
+			new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+		]);
+		assert(startedInTime, "任务应真正开始执行（insert 不得 await 整张工单）");
+		// 断言通过后再放行挂起回合，否则 settlePending 会等到超时（finally 里还会再放一次，幂等）。
+		hold.resolve();
+		if (startedInTime) await rt.settlePending(3000);
+		assert(rt.assignedTasksOf("w1").some((task) => task.state === "pending_review"), "跑完后应进入 pending_review");
+		await rt.stopAndWait();
+	} finally {
+		// 任何断言失败都要先把 runTask 的挂起回合放行，否则收尾的 settlePending 会被卡死。
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-queue-order：排回合前账本写抛错时，登记必须撤回且不得动到该成员既有的队尾", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-qorder-"));
+	const hold = Promise.withResolvers();
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const ledgerIds = () =>
+			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-qorder", deliverToBoss: () => {}, onViz: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const entered = [];
+		rt.pool.runTask = async (target) => {
+			entered.push(target);
+			await hold.promise;
+			return { status: "done", text: "完成" };
+		};
+		rt.start();
+
+		// 先挂一条真任务在跑：这样 `taskQueues` 里已经有该成员的链，能验证回滚不会把既有队尾一起摘掉。
+		const keepId = "t-20261201000000-qorder-keep";
+		const keep = await rt.insert("w1", "先跑着的任务", { taskId: keepId });
+		await Promise.race([new Promise((resolve) => setTimeout(resolve, 800)), Promise.resolve()]);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert(rt.taskQueues.has("w1"), "先跑的任务应已排进 taskQueues（否则后面对照没有意义）");
+		const chainBefore = rt.taskQueues.get("w1");
+		assert(rt.pending.has(keep.taskId), "先跑的任务应在 pending 里");
+
+		// 第 1 次账本写入之后，注入失败只作用在下面那次幽灵派活上。
+		const realMutate = rt.tasks.mutateAssignedTasks.bind(rt.tasks);
+		let failNext = false;
+		rt.tasks.mutateAssignedTasks = (mutate, options) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error("注入：账本写盘失败");
+			}
+			return realMutate(mutate, options);
+		};
+		const ghostId = "t-20261201000000-qorder";
+		const ghostText = "幽灵任务。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 5));
+		assert(ghostText.length > MEMBER_TASK_MAX_CHARS, "幽灵正文必须超过落盘阈值，才能验证正文文件也被清掉");
+		const before = ledgerIds();
+		failNext = true;
+		await assertRejects(() => rt.insert("w1", ghostText, { taskId: ghostId }), /注入：账本写盘失败/, "账本写失败必须 reject 到调用方");
+
+		// (a) 本次派活零残留：账本、pending、tasks.json 快照、超长正文
+		assert(!ledgerIds().includes(ghostId), `账本不得留下这条：${JSON.stringify(ledgerIds())}`);
+		assert(ledgerIds().length === before.length, `账本条数应回到原样：${before.length} -> ${ledgerIds().length}`);
+		assert(!rt.pending.has(ghostId), "失败后不得留下已登记的 pending（幽灵）");
+		assert(!rt.taskPromises.has(ghostId), "失败后不得留下回合 promise");
+		assert(!readTasks(paths).some((task) => task.taskId === ghostId), "失败后不得留在 tasks.json");
+		assert(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), "失败后不得留下超长正文文件");
+
+		// (b) 任务未启动：pool.runTask 只跑过既有那条
+		assert(entered.length === 1 && entered[0] === "w1", `幽灵任务绝不能进入执行：${JSON.stringify(entered)}`);
+
+		// (c) 既有队尾不被误伤：队列链还是原来那条，既有任务仍在 pending 里
+		assert(rt.taskQueues.get("w1") === chainBefore, "回滚不得摘掉该成员既有的队尾");
+		assert(rt.pending.has(keep.taskId), "既有任务不得被回滚带走");
+
+		// 修好注入后正常派活仍要成功（且不阻塞：insert 立即返回、pending 已登记）。
+		rt.tasks.mutateAssignedTasks = realMutate;
+		hold.resolve();
+		await rt.settlePending(3000);
+		const next = await rt.insert("w1", "改 N", { taskId: "t-20261201000000-qorder-ok" });
+		assert(rt.pending.has(next.taskId), "恢复后派活必须真的登记上");
+		await rt.settlePending(3000);
+		await rt.stopAndWait();
+	} finally {
+		// 任何断言失败都要放行挂起回合，否则收尾会卡死。
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-assign-ledger-fail：账本首次写入失败时 insert 必须 reject，且不动既有队尾、不启动任务", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-assignfail-"));
+	const hold = Promise.withResolvers();
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-assignfail", deliverToBoss: () => {}, onViz: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const entered = [];
+		rt.pool.runTask = async (target) => {
+			entered.push(target);
+			await hold.promise;
+			return { status: "done", text: "完成" };
+		};
+		rt.start();
+
+		// 先挂一条真任务，让 taskQueues 里已存在该成员的链（用于验证「不误伤既有队尾」）。
+		const keepId = "t-20261201000000-assignfail-keep";
+		const keep = await rt.insert("w1", "先跑着的任务", { taskId: keepId });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert(rt.taskQueues.has("w1"), "先跑的任务应已排进 taskQueues");
+		const chainBefore = rt.taskQueues.get("w1");
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert(rt.pending.has(keep.taskId), "先跑的任务应在 pending 里");
+
+		// 账本写入：①insert 自己那次（注入失败）②catch 里的撤回（放行）。
+		const real = rt.tasks.mutateAssignedTasks.bind(rt.tasks);
+		let calls = 0;
+		rt.tasks.mutateAssignedTasks = (mutate, options) => {
+			calls += 1;
+			if (calls === 1) throw new Error("账本写失败（注入）");
+			return real(mutate, options);
+		};
+		const ghostId = "t-20261201000000-assignfail";
+		// 用超长正文触发 `tasks/<id>.md` 落盘，验证回滚把正文也清掉。
+		const ghostText = "幽灵任务。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 5));
+		assert(ghostText.length > MEMBER_TASK_MAX_CHARS, "幽灵正文必须超过落盘阈值");
+		const enteredBefore = entered.length;
+		const ledgerCountBefore = readTasks(paths).length;
+
+		await assertRejects(() => rt.insert("w1", ghostText, { taskId: ghostId }), /账本写失败（注入）/);
+
+		assert(readTasks(paths).length === ledgerCountBefore, `账本条数应不变：${ledgerCountBefore} -> ${readTasks(paths).length}`);
+
+		assert(!rt.pending.has(ghostId), "失败后不得留下已登记的 pending（幽灵）");
+		assert(!readTasks(paths).some((task) => task.taskId === ghostId), "失败后不得留在 tasks.json");
+		assert(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), `失败后不得留下超长正文文件：tasks/${ghostId}.md`);
+		assert(!rt.taskPromises.has(ghostId), "失败后不得留下回合 promise");
+		assert(!rt.assignedTasks.has(ghostId), "内存账本也不许留下这条");
+		// 任务未启动：pool.runTask 只在既有那条上跑过
+		assert(entered.length === enteredBefore, `幽灵任务绝不能进入执行：${JSON.stringify(entered)}`);
+		// 不误伤既有队尾
+		assert(rt.taskQueues.get("w1") === chainBefore, "回滚不得摘掉该成员既有的队尾");
+		assert(rt.pending.has(keep.taskId), "既有任务不得被回滚带走");
+
+		// 修好注入后正常派活仍成功。
+		rt.tasks.mutateAssignedTasks = real;
+		hold.resolve();
+		await rt.settlePending(3000);
+		const next = await rt.insert("w1", "改 N", { taskId: "t-20261201000000-assignfail-ok" });
+		assert(rt.pending.has(next.taskId), "恢复后派活必须真的登记上");
+		await rt.settlePending(3000);
+		await rt.stopAndWait();
+	} finally {
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-queue-sync-throw：排回合同步抛错时 insert 必须 reject 原错，账本/正文/事件零残留且既有队尾完好", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const { makeTaskId } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-qsync-"));
+	const hold = Promise.withResolvers();
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const ledgerIds = () =>
+			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+		const viz = [];
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-qsync", deliverToBoss: () => {}, onViz: (event) => viz.push(event) });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const entered = [];
+		rt.pool.runTask = async (target) => {
+			entered.push(target);
+			await hold.promise;
+			return { status: "done", text: "完成" };
+		};
+		rt.start();
+
+		// 先挂一条真任务在跑：让该成员的 taskQueues 里已有链，才能验证回滚不会摘掉既有队尾。
+		const keepId = "t-20261201000000-qsync-keep";
+		const keep = await rt.insert("w1", "先跑着的任务", { taskId: keepId });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert(rt.taskQueues.has("w1"), "先跑的任务应已排进 taskQueues（否则后面对照没有意义）");
+		const chainBefore = rt.taskQueues.get("w1");
+		assert(rt.pending.has(keep.taskId), "先跑的任务应在 pending 里");
+		const vizBefore = viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length;
+
+		// 边界：排回合这一步同步抛错（`queueTask` 是 insert 的 try 里最后一个副作用）。
+		// 只让下一次调用抛，之后换回真实实现 —— 这样「之后可以派活」的断言才有意义。
+		const realQueueTask = rt.tasks.queueTask.bind(rt.tasks);
+		let failNext = false;
+		rt.tasks.queueTask = (taskId, pending, reportPath) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error("注入：排回合同步失败");
+			}
+			return realQueueTask(taskId, pending, reportPath);
+		};
+		const ghostId = makeTaskId();
+		const ghostText = "幽灵任务。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 5));
+		assert(ghostText.length > MEMBER_TASK_MAX_CHARS, "幽灵正文必须超过落盘阈值，才能验证正文文件也被清掉");
+		const before = ledgerIds();
+		const enteredBefore = entered.length;
+		failNext = true;
+		await assertRejects(
+			() => rt.createTask("w1", ghostText, undefined, undefined, undefined),
+			/注入：排回合同步失败/,
+			"排回合同步失败时 insert 必须把原始错误抛给调用方（不能被回滚吞掉）",
+		);
+		// 注入点必须真的被执行到（否则这条断言没有意义）：失败标志被消费掉了。
+		assert(failNext === false, "注入点必须真的被执行到");
+
+		// (a) 账本零新增：本次派活那一行必须撤回，条数回到原样
+		assert(!ledgerIds().includes(ghostId), `账本那一行必须被撤回：${JSON.stringify(ledgerIds())}`);
+		assert(ledgerIds().length === before.length, `账本条数应回到原样：${before.length} -> ${ledgerIds().length}`);
+		assert(!rt.assignedTasks.has(ghostId), "内存账本也不许留下这条");
+		// (b) 登记与队列不留半条单
+		assert(!rt.pending.has(ghostId), "被回滚的工单不得留在 pending");
+		assert(!rt.taskPromises.has(ghostId), "被回滚的工单不得留下回合 promise");
+		assert(!readTasks(paths).some((task) => task.taskId === ghostId), "被回滚的工单不得留在 tasks.json");
+		assert(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), `被回滚的派活不得留下正文文件：tasks/${ghostId}.md`);
+		// (c) 事件必须一个都没发（发布已挪到 try 之外，这里根本走不到）
+		assert(viz.filter((event) => event.taskId === ghostId).length === 0, `被回滚的派活不得留下该 taskId 的界面事件：${JSON.stringify(viz.filter((e) => e.taskId === ghostId))}`);
+		assert(
+			viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length === vizBefore,
+			"被回滚的派活不得新增任何 assign 事件",
+		);
+		// (d) 既有队尾不被误伤，幽灵任务绝不进入执行
+		assert(rt.taskQueues.get("w1") === chainBefore, "回滚不得摘掉该成员既有的队尾");
+		assert(entered.length === enteredBefore, `幽灵任务绝不能进入执行：${JSON.stringify(entered)}`);
+		// (e) 之后的真实派活仍成功，且成功路径确实会发 assign 事件（事件没被挪丢）
+		rt.tasks.queueTask = realQueueTask;
+		hold.resolve();
+		await rt.settlePending(3000);
+		const next = await rt.createTask("w1", "改 N", undefined, undefined, undefined);
+		assert(rt.pending.has(next.taskId), "恢复后派活必须真的登记上");
+		assert(
+			viz.some((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === next.taskId),
+			`成功派活必须发出 assign 事件：${JSON.stringify(viz.filter((e) => e.taskId === next.taskId))}`,
+		);
+		await rt.settlePending(3000);
+		await rt.stopAndWait();
+	} finally {
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-viz-throw-after-queue：排回合成功后才发事件，界面观察者抛错不得回滚已入账已排队的工单", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-vizq-"));
+	const hold = Promise.withResolvers();
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-r1-ghost-vizq",
+			deliverToBoss: () => {},
+			// 真实隔离边界的观察者异常：emitViz 内部有 try/catch，界面异常绝不能污染主流程。
+			onViz: () => {
+				throw new Error("注入：真实界面观察者异常");
+			},
+		});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const entered = [];
+		rt.pool.runTask = async (target) => {
+			entered.push(target);
+			hold.resolve();
+			await hold.promise;
+			return { status: "done", text: "完成" };
+		};
+		rt.start();
+
+		const phantomId = "t-20261201000000-vizq";
+		// 观察者抛错不影响派活：调用方拿到成功回执，账本入账，回合已排上。
+		const task = await rt.createTask("w1", "改 Q", undefined, undefined, undefined);
+		assert(rt.assignedTasks.has(task.taskId), `界面观察者抛错不得让派活失败（应为成功回执）：${JSON.stringify({ task, ledger: [...rt.assignedTasks.keys()] })}`);
+		assert(rt.pending.has(task.taskId), "界面观察者抛错后工单必须仍在 pending 里跑");
+		assert(rt.taskQueues.has("w1"), `回合必须真的排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`);
+		assert(!readTasks(paths).some((t) => t.taskId === phantomId), "不得混入幽灵任务");
+		hold.resolve();
+		await rt.settlePending(3000);
+		assert(entered.length === 1 && entered[0] === "w1", `工单必须真的进入执行：${JSON.stringify(entered)}`);
+		assert(rt.assignedTasksOf("w1").some((rec) => rec.taskId === task.taskId && rec.state === "pending_review"), "跑完后应进入 pending_review");
+		await rt.stopAndWait();
+	} finally {
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-rollback-throw：连回滚写盘都失败时，原始错误必须冒到调用方且内存不留半条单", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-rbt-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-rbt", deliverToBoss: () => {}, onViz: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const entered = [];
+		rt.pool.runTask = async (target) => {
+			entered.push(target);
+			return { status: "done", text: "完成" };
+		};
+		rt.start();
+		// 触发点换成真实边界：排回合这一步同步抛错（事件发布已经挪到 try 之外，不再能触发回滚）。
+		// 只让下一次调用抛，之后恢复真实实现 —— 这样「之后该成员还能正常派活」的断言才有意义。
+		const realQueueTask = rt.tasks.queueTask.bind(rt.tasks);
+		let failNext = false;
+		rt.tasks.queueTask = (taskId, pending, reportPath) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error("注入：派活排回合失败");
+			}
+			return realQueueTask(taskId, pending, reportPath);
+		};
+		// 第 1 次（insert 自己那次账本写入）放行，第 2 次（catch 里的撤回）失败 → 走非严格兜底分支。
+		const realMutate = rt.tasks.mutateAssignedTasks.bind(rt.tasks);
+		let mutateCalls = 0;
+		rt.tasks.mutateAssignedTasks = (mutate, options) => {
+			mutateCalls += 1;
+			if (mutateCalls === 2) throw new Error("注入：账本回滚写盘失败");
+			return realMutate(mutate, options);
+		};
+		const ghostId = "t-20261201000000-rbthrow";
+		failNext = true;
+		// 原始错误必须是「派活排回合失败」，不能被回滚时抛出的「账本回滚写盘失败」盖住。
+		await assertRejects(
+			() => rt.insert("w1", "改 L", { taskId: ghostId }),
+			/注入：派活排回合失败/,
+			"连回滚都失败时，调用方必须看到原始错误",
+		);
+		// 三次：①insert 自己那次（成功）②catch 里的 strict 撤回（被注入打断）③strict 失败后的非严格兜底（成功）。
+		assert(mutateCalls === 3, `应为「写账本 → strict 撤回 → 非严格兜底」三次：mutateCalls=${mutateCalls}`);
+		// 非严格兜底至少把本进程内存态对齐
+		assert(!rt.assignedTasks.has(ghostId), "回滚写盘失败后内存账本也不许留下这条");
+		assert(!rt.pending.has(ghostId), "回滚写盘失败后不得留在 pending");
+		assert(!rt.taskPromises.has(ghostId), "回滚写盘失败后不得留下回合 promise");
+		assert(entered.length === 0, `回滚写盘失败后绝不能进入执行：${JSON.stringify(entered)}`);
+		assert(!readTasks(paths).some((task) => task.taskId === ghostId), "回滚写盘失败后不得留在 tasks.json");
+		assert(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), "回滚写盘失败后不得留下正文文件");
+		// 之后该成员还能正常派活：回滚没有把成员或队列搞坏。
+		rt.tasks.queueTask = realQueueTask;
+		const after = await rt.insert("w1", "改 M", { taskId: "t-20261201000000-rbthrow-ok" });
+		assert(rt.pending.has(after.taskId), "回滚失败后该成员必须仍能正常接活");
+		await rt.settlePending(3000);
+		await rt.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-twofront-race：两个前台同时给同一成员派活，不得在账本里留下没有 tasks.json 的幽灵", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-twofront-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const ledgerTexts = () =>
+			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.text) : [];
+		const journalTexts = () =>
+			existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.text) : [];
+		// 12 轮：两个会话在同一 tick 向同一成员派活，第二个必然撞上「登记时发现另一会话已写了同一条记录」
+		// 或「成员还有暂停任务」的拒绝。旧实现里这条拒绝被 fire-and-forget 吞掉，账本里留下幽灵。
+		let ghostRounds = 0;
+		for (let round = 0; round < 12; round += 1) {
+			const make = (sessionId) => {
+				const rt = new StewardRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} });
+				rt.pool.insert = async () => "";
+				rt.pool.say = async () => {};
+				rt.pool.runTask = async () => {
+					await new Promise((resolve) => setTimeout(resolve, 2000));
+					return { status: "done", text: sessionId };
+				};
+				rt.start();
+				return rt;
+			};
+			const rtA = make(`sess-twofront-a-${round}`);
+			const rtB = make(`sess-twofront-b-${round}`);
+			await Promise.allSettled([
+				rtA.createTask("w1", `前台 A 的工单 ${round}`),
+				rtB.createTask("w1", `前台 B 的工单 ${round}`),
+			]);
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			const ledger = ledgerTexts();
+			const journal = journalTexts();
+			if (ledger.some((text) => !journal.includes(text))) ghostRounds += 1;
+			rtA.stop();
+			rtB.stop();
+		}
+		assert(ghostRounds === 0, `两个前台并发派活不得留下账本幽灵：${ghostRounds}/12 轮出现 ghost`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-zero-side-effects：被拒派活不得在磁盘上新增任何文件、也不得发 assign 事件", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const { makeTaskId } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-diskdiff-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const { readdirSync: readDir, statSync } = await import("node:fs");
+		const tree = (rootDir) => {
+			const out = {};
+			const walk = (current) => {
+				for (const entry of readDir(current, { withFileTypes: true })) {
+					const full = join(current, entry.name);
+					if (entry.isDirectory()) walk(full);
+					else {
+						const body = readFileSync(full, "utf8").replace(/\d{13}/g, "<ts>");
+						out[full.slice(rootDir.length)] = `${statSync(full).size}:${body.length}`;
+					}
+				}
+			};
+			walk(rootDir);
+			return out;
+		};
+
+		const viz = [];
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskdiff", deliverToBoss: () => {}, onViz: (event) => viz.push(event) });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 4000));
+			return { status: "done", text: "x" };
+		};
+		rt.start();
+		// 先跑一条长任务，让 w1 进入「有在途工单」的状态，再制造暂停任务。
+		await rt.insert("w1", "A 的长跑");
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		rt.stop();
+		writeFileSync(
+			paths.tasks,
+			`${JSON.stringify({ version: 1, tasks: [{ taskId: makeTaskId(), target: "w1", text: "改 A", generation: 1, sessionId: "sess-r1-ghost-diskdiff-old", createdAt: Date.now() }] }, null, 2)}\n`,
+			"utf8",
+		);
+
+		const rtB = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskdiff-b", deliverToBoss: () => {}, onViz: (event) => viz.push(event) });
+		rtB.pool.insert = async () => "";
+		rtB.pool.say = async () => {};
+		rtB.pool.runTask = async () => ({ status: "done", text: "ok" });
+		rtB.start();
+		// 起点快照放在新会话完全起来之后，只比较「被拒派活这一次」造成的磁盘差异。
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		const before = tree(paths.root);
+		const longBody = `被拒派活（长正文）${"z".repeat(9000)}`;
+		const refusedId = "t-20261201000000-diskdiff";
+		await assertRejects(() => rtB.insert("w1", longBody, { taskId: refusedId }), /还有暂停的任务/);
+		await new Promise((resolve) => setTimeout(resolve, 800));
+
+		const after = tree(paths.root);
+		const added = Object.keys(after).filter((key) => !(key in before));
+		const removed = Object.keys(before).filter((key) => !(key in after));
+		const changed = Object.keys(after).filter((key) => key in before && before[key] !== after[key]);
+		assert(added.length === 0, `被拒派活不得在 steward 目录下新增任何文件：${JSON.stringify(added)}`);
+		assert(removed.length === 0, `被拒派活不得删掉既有文件：${JSON.stringify(removed)}`);
+		assert(changed.length === 0, `被拒派活不得改动既有文件：${JSON.stringify(changed)}`);
+		assert(!existsSync(join(paths.root, "tasks", `${refusedId}.md`)), `被拒派活不得留下正文文件：tasks/${refusedId}.md`);
+		assert(!rtB.pending.has(refusedId), "被拒派活不得留在 pending");
+		assert(!readTasks(paths).some((task) => task.taskId === refusedId), "被拒派活不得留在 tasks.json");
+		assert(
+			viz.filter((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === refusedId).length === 0,
+			`被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.taskId === refusedId))}`,
+		);
+		await rtB.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（rename 失败）时 insert 必须 reject，不许返回成功形状", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-diskfail-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskfail", deliverToBoss: () => {}, onViz: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const entered = [];
+		rt.pool.runTask = async (target) => {
+			entered.push(target);
+			return { status: "done", text: "完成" };
+		};
+		rt.start();
+		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY），
+		// 而 mutateAssignedTasks 默认会吞掉这种异常并保留内存态 —— 必须靠 strict 才能 reject 到调用方。
+		const ledgerBackup = existsSync(paths.assignedTasks) ? readFileSync(paths.assignedTasks, "utf8") : undefined;
+		rmSync(paths.assignedTasks, { force: true });
+		mkdirSync(paths.assignedTasks, { recursive: true });
+		const before = ledgerBackup === undefined ? [] : (JSON.parse(ledgerBackup).tasks ?? []).map((task) => task.taskId);
+		const blockedId = "t-20261201000000-ledgerdisk";
+		let outcome = "RESOLVED";
+		try {
+			await rt.insert("w1", "改 J", { taskId: blockedId });
+		} catch {
+			outcome = "REJECTED";
+		}
+		assert(outcome === "REJECTED", `账本写不进盘时 insert 必须 reject，实际 ${outcome}`);
+		// 回滚后绝不能有「内存有、盘上无」的半条单，也绝不能真的跑起来。
+		assert(!rt.pending.has(blockedId), "账本写失败后不得留在 pending");
+		assert(!rt.taskPromises.has(blockedId), "账本写失败后不得留下回合 promise");
+		assert(!rt.taskQueues.has("w1"), `账本写失败后不得把回合排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`);
+		assert(entered.length === 0, `账本写失败后绝不能进入执行：${JSON.stringify(entered)}`);
+		assert(!existsSync(join(paths.root, "tasks", `${blockedId}.md`)), `账本写失败后不得留下正文文件：tasks/${blockedId}.md`);
+		assert(!readTasks(paths).some((task) => task.taskId === blockedId), "账本写失败后不得留在 tasks.json");
+		assert(
+			(ledgerBackup === undefined ? [] : (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId)).length === before.length,
+			"账本条数应回到原样",
+		);
+		await rt.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-busy-context-reject：忙碌非写成员的上下文推送失败时，派活必须 reject 且账本/快照/正文/assign 零残留、既有队尾不变", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-ctxreject-"));
+	const hold = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const ledgerRows = () =>
+			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []) : [];
+		const ids = (rows) => rows.map((row) => row.taskId).sort();
+		const tasksDirOf = () => (existsSync(join(paths.root, "tasks")) ? readdirSync(join(paths.root, "tasks")) : []);
+		const viz = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-r1-ghost-ctxreject",
+			deliverToBoss: () => {},
+			onViz: (event) => viz.push(event),
+		});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			entered.resolve();
+			await hold.promise;
+			return { status: "done", text: "第一条审查结论" };
+		};
+		rt.start();
+
+		// 前置：r1 是 reviewer（非写任务），先让它挂一条正在跑的工单 —— 再派活就走「忙碌非写成员」分支。
+		const first = await rt.createTask("r1", "审查任务一");
+		await entered.promise;
+		assert(rt.taskQueues.has("r1"), `第一条应已排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`);
+		const chainBefore = rt.taskQueues.get("r1");
+		const ledgerBefore = ids(ledgerRows());
+		const journalBefore = ids(readTasks(paths));
+		const tasksDirBefore = tasksDirOf();
+		const pendingBefore = new Set(rt.pending.keys());
+		const promisesBefore = new Set(rt.taskPromises.keys());
+
+		// 注入：向忙碌的 r1 推送上下文时同步抛出（等价于真实 pool.setContext 被拒）。
+		const realSetContext = rt.pool.setContext.bind(rt.pool);
+		let rejectCtx = true;
+		rt.pool.setContext = async (name, ctx) => {
+			if (rejectCtx && name === "r1") throw new Error("注入：上下文推送失败");
+			return realSetContext(name, ctx);
+		};
+
+		const ghostText = `审查任务二（上下文推送必失败）${"y".repeat(MEMBER_TASK_MAX_CHARS)}`;
+		assert(ghostText.length > MEMBER_TASK_MAX_CHARS, "正文必须超过落盘阈值，才能验证正文文件也被清掉");
+		// 真实入口：rt.createTask 走到忙碌非写分支并 await 上下文推送。
+		await assertRejects(
+			() => rt.createTask("r1", ghostText),
+			/注入：上下文推送失败/,
+			"忙碌成员上下文推送失败必须 reject 到调用方，不能被吞成成功回执",
+		);
+		rejectCtx = false;
+
+		// (a) 本次派活零残留：账本、pending、tasks.json 快照、超长正文
+		assert(JSON.stringify(ids(ledgerRows())) === JSON.stringify(ledgerBefore), `账本不得留下这条：${JSON.stringify(ids(ledgerRows()))}`);
+		assert(ledgerRows().length === ledgerBefore.length, `账本条数应回到原样：${ledgerBefore.length} -> ${ledgerRows().length}`);
+		const journalAfter = ids(readTasks(paths));
+		assert(
+			journalAfter.every((id) => journalBefore.includes(id)),
+			`tasks.json 不得新增任何登记：${JSON.stringify(journalAfter)} 不在 ${JSON.stringify(journalBefore)}`,
+		);
+		const extraPending = [...rt.pending.keys()].filter((id) => !pendingBefore.has(id));
+		assert(extraPending.length === 0, `pending 不得留下本次登记：${JSON.stringify(extraPending)}`);
+		const extraPromises = [...rt.taskPromises.keys()].filter((id) => !promisesBefore.has(id));
+		assert(extraPromises.length === 0, `不得留下本次回合 promise：${JSON.stringify(extraPromises)}`);
+		const extraFiles = tasksDirOf().filter((file) => !tasksDirBefore.includes(file));
+		assert(extraFiles.length === 0, `被拒派活不得留下正文文件：${JSON.stringify(extraFiles)}`);
+
+		// (b) 拒绝路径一条 assign 都不许发（事件必须等真实交付/排队成功之后）
+		assert(
+			!viz.some((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId !== first.taskId),
+			`被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.taskId !== first.taskId))}`,
+		);
+		assert(
+			viz.filter((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === first.taskId).length === 1,
+			"成功派活仍应发出自己的 assign 事件",
+		);
+
+		// (c) 既有队尾不被误伤：链还是原来那条，第一条仍在 pending 里并能正常结算
+		assert(rt.taskQueues.get("r1") === chainBefore, "回滚不得摘掉该成员既有的队尾");
+		assert(rt.pending.has(first.taskId), "既有任务不得被回滚带走");
+		hold.resolve();
+		await rt.settlePending(3000);
+		assert(rt.assignedTasksOf("r1").some((rec) => rec.taskId === first.taskId && rec.state === "pending_review"), "第一条应正常结算为待验收");
+		await rt.stopAndWait();
+	} finally {
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-busy-queue-throw：忙碌非写分支上下文推送期间队尾已结束时，回退排队同步抛错必须 reject 原错且零残留", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-busythrow-"));
+	const hold = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const ledgerRows = () =>
+			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).slice() : [];
+		const ids = (rows) => rows.map((row) => row.taskId).sort();
+		const tasksDirOf = () => (existsSync(join(paths.root, "tasks")) ? readdirSync(join(paths.root, "tasks")) : []);
+		const viz = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-r1-ghost-busythrow",
+			deliverToBoss: () => {},
+			onViz: (event) => viz.push(event),
+		});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			entered.resolve();
+			await hold.promise;
+			return { status: "done", text: "第一条审查结论" };
+		};
+		rt.start();
+
+		const first = await rt.createTask("r1", "审查任务一");
+		await entered.promise;
+		assert(rt.taskQueues.has("r1"), `第一条应已排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`);
+		const ledgerBefore = ids(ledgerRows());
+		const journalBefore = ids(readTasks(paths));
+		const tasksDirBefore = tasksDirOf();
+		const pendingBefore = new Set(rt.pending.keys());
+		const promisesBefore = new Set(rt.taskPromises.keys());
+
+		// 注入：上下文推送期间第一条正好结束（队尾链被自己摘掉），推送返回后必然走「回退独立排队」分支。
+		const realSetContext = rt.pool.setContext.bind(rt.pool);
+		let endFirstDuringCtx = true;
+		rt.pool.setContext = async (name, ctx) => {
+			if (endFirstDuringCtx && name === "r1" && rt.pending.size > 1) {
+				endFirstDuringCtx = false;
+				hold.resolve();
+				await new Promise((resolve) => setTimeout(resolve, 120));
+			}
+			return realSetContext(name, ctx);
+		};
+		// 注入：回退排队同步抛出（真实场景是 queueTask 里的账本写/入队准备失败）。
+		const realQueueTask = rt.tasks.queueTask.bind(rt.tasks);
+		let throwQueue = true;
+		rt.tasks.queueTask = (...args) => {
+			if (throwQueue) {
+				hold.resolve();
+				throw new Error("注入：回退排队失败");
+			}
+			return realQueueTask(...args);
+		};
+
+		await assertRejects(
+			() => rt.createTask("r1", "审查任务二"),
+			/注入：回退排队失败/,
+			"回退排队同步抛错必须 reject 原错到调用方",
+		);
+		throwQueue = false;
+
+		// (a) 本次派活零残留：账本、pending、tasks.json 快照
+		assert(JSON.stringify(ids(ledgerRows())) === JSON.stringify(ledgerBefore), `账本不得留下这条：${JSON.stringify(ids(ledgerRows()))}`);
+		const journalAfter = ids(readTasks(paths));
+		assert(
+			journalAfter.every((id) => journalBefore.includes(id)),
+			`tasks.json 不得新增任何登记：${JSON.stringify(journalAfter)} 不在 ${JSON.stringify(journalBefore)}`,
+		);
+		const extraPending = [...rt.pending.keys()].filter((id) => !pendingBefore.has(id));
+		assert(extraPending.length === 0, `失败后不得留在 pending：${JSON.stringify(extraPending)}`);
+		const extraPromises = [...rt.taskPromises.keys()].filter((id) => !promisesBefore.has(id));
+		assert(extraPromises.length === 0, `失败后不得留下回合 promise：${JSON.stringify(extraPromises)}`);
+		const extraFiles = tasksDirOf().filter((file) => !tasksDirBefore.includes(file));
+		assert(extraFiles.length === 0, `失败后不得留下正文文件：${JSON.stringify(extraFiles)}`);
+
+		// (b) 拒绝路径不许发 assign
+		assert(
+			!viz.some((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId !== first.taskId),
+			`被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.taskId !== first.taskId))}`,
+		);
+
+		// (c) 既有任务不被回滚带走：第一条已正常结算为待验收、报告真的写出来了
+		await rt.settlePending(3000);
+		assert(rt.assignedTasksOf("r1").some((rec) => rec.taskId === first.taskId && rec.state === "pending_review"), "既有任务应正常结算为待验收");
+		assert(existsSync(rt.assignedTasksOf("r1").find((rec) => rec.taskId === first.taskId).reportPath), "既有任务的报告必须真的写出");
+
+		// 回滚后该成员仍能正常接活（回滚没有把队列/成员搞坏）
+		rt.tasks.queueTask = realQueueTask;
+		rt.pool.runTask = async () => ({ status: "done", text: "第三条审查结论" });
+		const after = await rt.createTask("r1", "审查任务三");
+		assert(rt.pending.has(after.taskId), "回滚失败后该成员必须仍能正常接活");
+		await rt.settlePending(3000);
+		await rt.stopAndWait();
+	} finally {
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-busy-success-assign：忙碌非写分支真实交付成功后工单入账、加入并发集合并发出 assign 事件", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-busyok-"));
+	const hold = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	try {
+		buildSampleTeam(dir);
+		const viz = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-r1-ghost-busyok",
+			deliverToBoss: () => {},
+			onViz: (event) => viz.push(event),
+		});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			entered.resolve();
+			await hold.promise;
+			return { status: "done", text: "第一条审查结论" };
+		};
+		rt.start();
+
+		const first = await rt.createTask("r1", "审查任务一");
+		await entered.promise;
+		const second = await rt.createTask("r1", "审查任务二");
+		const rec = rt.assignedTasksOf("r1").find((row) => row.taskId === second.taskId);
+		assert(rec?.state === "active", `真实交付成功后应入账为 active：${JSON.stringify(rec)}`);
+		assert(rt.concurrentTasks.has(second.taskId), "真实交付成功后应加入 concurrentTasks");
+		assert(
+			viz.some((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === second.taskId),
+			`成功交付必须发出 assign 事件：${JSON.stringify(viz.filter((event) => event.taskId === second.taskId))}`,
+		);
+		assert(rt.pending.has(first.taskId), "第一条不受影响");
+		hold.resolve();
+		rt.stop();
+	} finally {
+		hold.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不得抹掉别处已合法结算的记录", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-keepsettled-"));
+	const hold = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-keepsettled", deliverToBoss: () => {}, onViz: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			entered.resolve();
+			await hold.promise;
+			return { status: "done", text: "第一条审查结论" };
+		};
+		rt.start();
+
+		const first = await rt.createTask("r1", "审查任务一");
+		await entered.promise;
+		assert(rt.taskQueues.has("r1"), `第一条应已排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`);
+
+		// 注入：派活推上下文期间，别处把这条记录结算成 pending_review（等价于成员已合法交卷），
+		// 随后上下文推送才失败 —— 回滚必须保留这条已被别人处理过的记录。
+		const realSetContext = rt.pool.setContext.bind(rt.pool);
+		let settledId = "";
+		rt.pool.setContext = async (name, ctx) => {
+			if (!settledId && name === "r1") {
+				rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+					for (const rec of tasks.values()) {
+						if (rec.target === "r1" && rec.state === "active" && rec.taskId !== first.taskId) {
+							rec.state = "pending_review";
+							rec.reportedDone = true;
+							settledId = rec.taskId;
+							markDirty();
+						}
+					}
+				});
+				throw new Error("注入：上下文推送失败");
+			}
+			return realSetContext(name, ctx);
+		};
+		await assertRejects(() => rt.createTask("r1", "审查任务二"), /注入：上下文推送失败/, "上下文推送失败必须 reject");
+
+		// 已被别处结算的记录必须原样留在账本里，不能被这次失败回滚抹掉。
+		const kept = rt.assignedTasksOf("r1").find((rec) => rec.taskId === settledId);
+		assert(kept !== undefined, `已结算记录不得被回滚删除：${JSON.stringify(rt.assignedTasksOf("r1"))}`);
+		assert(kept.state === "pending_review" && kept.reportedDone === true, `已结算状态必须保留：${JSON.stringify(kept)}`);
+		const onDisk = JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? [];
+		assert(onDisk.some((rec) => rec.taskId === settledId && rec.state === "pending_review"), `盘上账本也要保留该记录：${JSON.stringify(onDisk)}`);
+		// 但本次派活的登记与回合必须撤干净。
+		const extraPending = [...rt.pending.keys()].filter((id) => id !== first.taskId);
+		assert(extraPending.length === 0, `本次登记仍须撤掉：${JSON.stringify(extraPending)}`);
+
+		hold.resolve();
+		await rt.settlePending(3000);
+		assert(rt.assignedTasksOf("r1").some((rec) => rec.taskId === first.taskId && rec.state === "pending_review"), "既有任务应正常结算");
+		await rt.stopAndWait();
+	} finally {
+		hold.resolve();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
