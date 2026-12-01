@@ -3,6 +3,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -1072,6 +1073,148 @@ await check("M11：主管写纯空白笔记不落盘、不产生 note 事件，�
 			assert(sentBlank.reply.includes("笔记内容不能为空"), `纯空白笔记的回执应说清不能为空，实际：${sentBlank.reply}`);
 		} finally {
 			runtime.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽时原样落盘", async () => {
+	const { notesFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-invisible-body-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "docs" },
+		]);
+		saveTeam(paths, team);
+
+		const viz = [];
+		const replies = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			confirm: async () => true,
+			deliverToBoss: () => {},
+			onChange: () => {},
+			onViz: (event) => viz.push(event),
+		});
+		rt.pool.insert = async (name, text) => {
+			replies.push({ name, text });
+			return "";
+		};
+		rt.start();
+		const ledgerCount = () => rt.assignedTasksOf("w1").length;
+		const diskTaskIds = () => {
+			if (!existsSync(paths.assignedTasks)) return [];
+			return JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks.map((t) => t.taskId);
+		};
+		const taskFiles = () => {
+			const tasksDir = join(paths.root, "tasks");
+			if (!existsSync(tasksDir)) return [];
+			return readdirSync(tasksDir).filter((name) => name.endsWith(".md"));
+		};
+		const notePath = notesFile(paths, "w2");
+		// 生产里的事件都从 RackPool.onMemberEvent 的注册表进来（同 M11 的 deliver）。
+		const note = async (text) => {
+			viz.length = 0;
+			replies.length = 0;
+			for (const handler of rt.pool.eventHandlers) {
+				handler("m1", { kind: "note", requestId: "note-z", generation: 1, target: "w2", text });
+			}
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			return { viz: viz.filter((e) => e.kind === "message" && e.messageKind === "note"), reply: replies.map((r) => r.text).join("\n") };
+		};
+		const brief = {
+			files: ["src/index.ts"],
+			context: "已核实入口在 createTask",
+			boundaries: "只改 src/workflow/runtime.ts",
+			verify: "pnpm unit",
+		};
+		try {
+			// a) 三种「视觉全空」的正文 + 完整契约：契约不许把它们救活成工单，账本零变动、无正文文件。
+			const before = ledgerCount();
+			assert(diskTaskIds().length === 0, "前置条件：账本应为空");
+			for (const invisible of ["\u200b", "\u200d\u200c", " \u200b "]) {
+				let rejected = "";
+				try {
+					await rt.createTask("w1", invisible, undefined, undefined, brief);
+				} catch (error) {
+					rejected = error.message;
+				}
+				assert(rejected.includes("任务正文不能为空"), `零宽正文应被可读拒绝（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(rejected)}`);
+				assert(ledgerCount() === before, `零宽正文不得进账本（内容 ${JSON.stringify(invisible)}），实际 ${before} -> ${ledgerCount()}`);
+				assert(diskTaskIds().length === 0, `零宽正文不得落盘（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(diskTaskIds())}`);
+				assert(taskFiles().length === 0, `零宽正文不得产生 tasks/<id>.md，实际 ${JSON.stringify(taskFiles())}`);
+				assert(!existsSync(paths.tasks), `零宽正文不得产生 tasks.json，实际存在 ${paths.tasks}`);
+			}
+
+			// b) 笔记侧：`writeNotes()` 同一判据，零宽不落盘、也不覆盖已有合法笔记。
+			for (const invisible of ["\u200b", "\u2060", " \u200b\u200c "]) {
+				let rejected = "";
+				try {
+					rt.writeNotes("w1", invisible);
+				} catch (error) {
+					rejected = error.message;
+				}
+				assert(rejected.includes("笔记内容不能为空"), `零宽笔记应被拒（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(rejected)}`);
+			}
+			assert(!existsSync(join(paths.notes, "w1.md")), "零宽笔记不得产生文件");
+			const legalNote = "交接笔记：先看 src/index.ts";
+			rt.writeNotes("w1", legalNote);
+			assert(readFileSync(join(paths.notes, "w1.md"), "utf8") === legalNote, "合法笔记应原样落盘");
+			try {
+				rt.writeNotes("w1", "\u200b");
+			} catch {
+				// 只验证不覆盖
+			}
+			assert(readFileSync(join(paths.notes, "w1.md"), "utf8") === legalNote, `零宽笔记不得覆盖已有内容，实际 ${JSON.stringify(readFileSync(join(paths.notes, "w1.md"), "utf8"))}`);
+
+			// c) delegate 笔记路径（成员走 note 事件）：同判据同文案，且不落盘。
+			for (const invisible of ["\u200b", " \u200b "]) {
+				const sent = await note(invisible);
+				assert(!existsSync(notePath), `零宽笔记不该创建 ${notePath}（内容 ${JSON.stringify(invisible)}）`);
+				assert(sent.viz.length === 0, `零宽笔记不该产生 note 事件：${JSON.stringify(sent.viz)}`);
+				assert(sent.reply.includes("笔记内容不能为空"), `零宽笔记的回执应说清不能为空，实际：${sent.reply}`);
+			}
+
+			// d) 纯空白沿用原文案（不回归）。
+			for (const blank of ["   ", "\t\n"]) {
+				let rejected = "";
+				try {
+					await rt.createTask("w1", blank, undefined, undefined, brief);
+				} catch (error) {
+					rejected = error.message;
+				}
+				assert(rejected.includes("任务正文不能为空"), `纯空白正文仍应被拒（内容 ${JSON.stringify(blank)}），实际 ${JSON.stringify(rejected)}`);
+				let noteRejected = "";
+				try {
+					rt.writeNotes("w1", blank);
+				} catch (error) {
+					noteRejected = error.message;
+				}
+				assert(noteRejected.includes("笔记内容不能为空"), `纯空白笔记仍应被拒（内容 ${JSON.stringify(blank)}），实际 ${JSON.stringify(noteRejected)}`);
+			}
+			assert(ledgerCount() === before && diskTaskIds().length === 0, "纯空白对照组也不得动账本");
+
+			// e) 反向保护：零宽只是夹杂、确有可见字符时照常受理，且落盘正文逐字节保留零宽（不做清洗）。
+			const mixedBody = "补上\u200b校验逻辑";
+			const task = await rt.createTask("w1", mixedBody);
+			const stored = rt.assignedTasksOf("w1").find((t) => t.taskId === task.taskId);
+			assert(task.taskId !== undefined && stored !== undefined, "夹杂零宽的正文应正常建单");
+			assert(stored.text === mixedBody, `落盘正文必须逐字节保留零宽字符，实际 ${JSON.stringify(stored?.text)}`);
+			assert(diskTaskIds().includes(task.taskId), "夹杂零宽的正文应进任务账本");
+
+			const mixedNote = "先看\u200bsrc/index.ts";
+			rt.writeNotes("w1", mixedNote);
+			assert(readFileSync(join(paths.notes, "w1.md"), "utf8") === mixedNote, `夹杂零宽的笔记必须逐字节原样落盘，实际 ${JSON.stringify(readFileSync(join(paths.notes, "w1.md"), "utf8"))}`);
+			const sentMixed = await note(mixedNote);
+			assert(sentMixed.viz.length === 1 && sentMixed.viz[0].to === "w2", "夹杂零宽的笔记应产生一条 note 事件");
+			assert(readFileSync(notePath, "utf8").startsWith(mixedNote), `delegate 笔记的正文也必须逐字节保留零宽，实际 ${JSON.stringify(readFileSync(notePath, "utf8"))}`);
+		} finally {
+			rt.stop();
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

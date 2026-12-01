@@ -71,6 +71,21 @@ export type {
 export type { PendingTask } from "./task-journal.js";
 export { messageFrom, replyRoute };
 
+/** 零宽集合：U+200B 零宽空格、U+200C 零宽非连接符、U+200D 零宽连接符、U+2060 词连接符（BOM 已被 trim 剥掉）。 */
+const INVISIBLE = /[\u200b\u200c\u200d\u2060]/gu;
+
+/**
+ * 正文里有没有可见字符。
+ *
+ * `String.prototype.trim()` 只剥 Unicode 空白（空格、制表、换行…），零宽字符不在它的集合里：
+ * `"\u200b".trim()` 仍是 `"\u200b"`。于是「视觉上全空」的正文能骗过 trim 判空，建出正文看不见的
+ * 工单、落出只含零宽的笔记，回执照样说成功。这里先剥零宽再 trim，**只用来判空**，不改正文本身
+ * （正文里只是夹杂零宽时照常建单/记笔记，落盘必须逐字节保留原字符）。
+ */
+function hasVisibleText(text: string): boolean {
+	return text.replace(INVISIBLE, "").trim().length > 0;
+}
+
 /** 取文件的轻量元数据签名（inode + mtime + size）；writeJsonAtomic 每次换新 inode，跨进程即时感知变更。 */
 function fileStatKey(path: string): string {
 	try {
@@ -333,9 +348,10 @@ export class StewardRuntime {
 					const target = verdict.ok ? locate(this.team, event.target) : undefined;
 					let result = verdict.reason ?? "note refused";
 					if (target && typeof event.text !== "string") {
-					result = "笔记内容必须是字符串";
-				} else if (target && !event.text.trim()) {
-						// 纯空白笔记落盘后只会剩一行署名，等于白记一条却回执「已记下」；文案与 writeNotes() 一致。
+						result = "笔记内容必须是字符串";
+					} else if (target && !hasVisibleText(event.text)) {
+						// 纯空白或只剩零宽字符的笔记落盘后只会剩一行署名，等于白记一条却回执「已记下」；
+						// 判据与文案同 writeNotes()。
 						result = "笔记内容不能为空";
 					} else if (target) {
 						try {
@@ -698,9 +714,10 @@ export class StewardRuntime {
 		brief?: TaskBrief,
 	): Promise<TalkResult> {
 		// 先按原正文判空，再拼契约：`formatTaskBrief()` 只要有一项契约字段就会产出非空文本，
-		// 空白正文若拖到 `insert()` 那里才被判空，等于被契约「救活」成工单。判空规则与
-		// `insert()` 的兜底保持同一套 `trim()` 口径。
-		if (!text.trim()) throw new Error("任务正文不能为空");
+		// 空白正文若拖到 `insert()` 那里才被判空，等于被契约「救活」成工单。判空按**可见字符**：
+		// 零宽字符不在 `trim()` 的空白集合里，只 trim 会漏过「视觉全空」的正文。
+		// （`insert()` 的兜底仍是 `trim()`，只用来挡住拼完契约后仍为空的内部调用，不外露给用户。）
+		if (!hasVisibleText(text)) throw new Error("任务正文不能为空");
 		const resolved = locate(this.team, target)?.name ?? target;
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(text, brief, this.cwd);
@@ -943,7 +960,7 @@ export class StewardRuntime {
 
 	writeNotes(name: string, content: string): string {
 		this.reload();
-		if (!content.trim()) throw new Error("笔记内容不能为空");
+		if (!hasVisibleText(content)) throw new Error("笔记内容不能为空");
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
 		const path = notesFile(this.paths, resolved);
