@@ -968,11 +968,36 @@ export class TaskController {
 			.filter((task) => !this.host.pending.has(task.taskId) && (!ids || ids.has(task.taskId)) && !isTaskReportSettled(this.host.paths, task));
 		const invalid = new Set(pending.filter((task) => !this.host.isCurrentTask(task)).map((task) => task.taskId));
 		if (sessionId && invalid.size) updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !invalid.has(taskId)));
+		let resumed = 0;
 		for (const { taskId, ...task } of pending) {
 			if (invalid.has(taskId)) continue;
-			void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId)).catch(() => {});
+			const resumingPending: QueuedTask = { ...task, cancellation: new AbortController(), resuming: true };
+			// 先同步登记再排回合：登记失败（账本 / tasks.json 写不进盘）只会少恢复这一条，
+			// 快照与 pending 都不会留下已 abort 的僵尸，下一次 `resumeTasks` 能再拾起它。
+			// 写盘故障在这里不能虚报成功，也不能把 n 条的错误混成一个计数。
+			resumed += this.resumeOne(taskId, resumingPending, reportFile(this.host.paths, taskId));
 		}
-		return pending.length - invalid.size;
+		return resumed;
+	}
+
+	/** 恢复一条中断的工单：返回是否真的排上了回合（写盘失败/已撤回一律计为未恢复）。 */
+	private resumeOne(taskId: string, pending: QueuedTask, reportPath: string): number {
+		try {
+			// 快照已经在盘上（就是它把我们叫起来的），这里只重新校验 + 占位。
+			this.registerTask(taskId, pending, { resume: true });
+		} catch (error) {
+			this.host.onWarning(`恢复任务 ${taskId} 失败，已保留任务快照供重试：${(error as Error).message}`);
+			return 0;
+		}
+		try {
+			void this.queueTask(taskId, pending, reportPath).catch(() => {});
+		} catch (error) {
+			// 账本没写成就没开工：撤掉本次登记的内存占位，快照原样留给下次恢复。
+			this.releaseQueueSlot(taskId, pending);
+			this.host.onWarning(`恢复任务 ${taskId} 失败，已保留任务快照供重试：${(error as Error).message}`);
+			return 0;
+		}
+		return 1;
 	}
 
 	/**
@@ -980,22 +1005,32 @@ export class TaskController {
 	 *
 	 * **同步**是硬要求：校验拒绝时异常必须原地抛给调用方。写成 async 只会把 throw 变成
 	 * rejection，一旦调用方 fire-and-forget 就永远没人看见 —— 那正是「假成功」的来源。
+	 * `resume: true` 用于恢复路线：那条工单的 `tasks.json` 快照早就落盘了（就是它把我们叫醒
+	 * 的），所以不再重写快照、也不把它自己当成「已存在」或「还有暂停的任务」拦下来 —— 调用方
+	 * 已在上游过滤过重复与会话归属。重新登记只做占位，失败了照常抛给恢复路线逐条计数。
 	 */
-	private registerTask(taskId: string, pending: QueuedTask): void {
+	private registerTask(
+		taskId: string,
+		pending: QueuedTask,
+		options?: { resume?: boolean },
+	): void {
 		const { sessionId } = this.host.options;
-		const verify = (tasks: readonly StoredTask[]) => {
-			if (tasks.some((task) => task.taskId === taskId)) throw new Error(`任务 ${taskId} 已存在`);
-			if (this.host.hasPausedTask(pending.target, tasks)) throw new Error(`${pending.target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
-		};
-		if (sessionId) {
-			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
-			const { cancellation: _cancellation, ...task } = pending;
-			updateTasks(this.host.paths, (tasks) => {
-				verify(tasks);
-				return [...tasks, { ...task, sessionId, taskId }];
-			});
-		} else {
-			verify(readTasks(this.host.paths));
+		// 恢复路线（`resume`）跳过重写与校验：快照已在盘上，重复/暂停拦的是本单自己。
+		if (!options?.resume) {
+			const verify = (tasks: readonly StoredTask[]) => {
+				if (tasks.some((task) => task.taskId === taskId)) throw new Error(`任务 ${taskId} 已存在`);
+				if (this.host.hasPausedTask(pending.target, tasks)) throw new Error(`${pending.target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
+			};
+			if (sessionId) {
+				this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
+				const { cancellation: _cancellation, ...task } = pending;
+				updateTasks(this.host.paths, (tasks) => {
+					verify(tasks);
+					return [...tasks, { ...task, sessionId, taskId }];
+				});
+			} else {
+				verify(readTasks(this.host.paths));
+			}
 		}
 		this.host.pending.set(taskId, pending);
 	}
@@ -1010,10 +1045,9 @@ export class TaskController {
 	 * assigned 账本同理**不在这里**删：本函数只由 `insert` 的 catch 调一次，账本回滚放在调用处
 	 * 单独一句，避免将来别的路径复用本函数时误删并发方刚插入的同 id。
 	 */
-	private rollbackRegistration(taskId: string, pending: QueuedTask, taskFilePath: string | undefined): void {
-		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
-		pending.cancellation.abort();
-		if (this.host.options.sessionId) {
+	private rollbackRegistration(taskId: string, pending: QueuedTask, taskFilePath: string | undefined, options?: { resume?: boolean }): void {
+		this.releaseQueueSlot(taskId, pending);
+		if (this.host.options.sessionId && !options?.resume) {
 			try {
 				updateTasks(this.host.paths, (tasks) => tasks.filter((task) => task.taskId !== taskId));
 			} catch {
@@ -1027,6 +1061,13 @@ export class TaskController {
 				// 同上：正文清理失败不盖住原始错误。
 			}
 		}
+	}
+
+	/** 撤掉本条的内存占位（pending / concurrentTasks），只撤自己那一份，不碰成员队列。 */
+	private releaseQueueSlot(taskId: string, pending: QueuedTask): void {
+		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
+		this.host.concurrentTasks.delete(taskId);
+		pending.cancellation.abort();
 	}
 
 	/**
@@ -1063,7 +1104,20 @@ export class TaskController {
 
 	acceptTask(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
 		this.registerTask(taskId, pending);
-		return this.queueTask(taskId, pending, reportPath);
+		try {
+			return this.queueTask(taskId, pending, reportPath);
+		} catch (error) {
+			// `queueTask` 同步抛出只可能是账本真写不进盘：这条登记从没开工，整条撤回再抛。
+			// 撤的是**本次**登记（tasks.json 快照 + pending + 正文），所以同一个 taskId
+			// 之后重试时不会撞「任务已存在」；`assigned-tasks.json` 里本来就没写成过。
+			try {
+				this.rollbackRegistration(taskId, pending, undefined);
+			} catch {
+				// 回滚自身（通常是同一故障让 tasks.json 也写不进）失败不盖住原始错误，
+				// 调用方仍能拿到「账本写失败」这条真因。
+			}
+			throw error;
+		}
 	}
 
 	async executeTask(taskId: string, target: string, text: string, reportPath: string, assigner?: string, sender?: string): Promise<void> {
@@ -1085,27 +1139,40 @@ export class TaskController {
 				: assigner === "boss"
 					? "boss"
 					: this.host.codenameOf(assigner);
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				if (tasks.has(taskId)) return;
-				tasks.set(taskId, {
-					taskId,
-					target,
-					assigner,
-					assignerLabel,
-					assignerDepartment: pending.assignerDepartment ?? assignerMember?.department,
-					assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
-					text: pending.text,
-					state: previous && this.host.isWriteTask(target) ? "queued" : "active",
-					reportPath,
-					createdAt: Date.now(),
-				});
-				markDirty();
-			});
+			// strict：这一行是「已开工」的唯一盘上凭据，必须真写进 `assigned-tasks.json`。
+			// 之前走默认非 strict，真 EISDIR 时异常被吞、账本里没有这条，回合照跑，之后
+			// `settleTaskOutcome` 会把「账本上不存在」的工单当成已结单：删掉 `tasks.json` 快照、
+			// 不写报告 —— 恢复路线因此虚报成功、`executeTask`/`acceptTask` 假成功。
+			// 抛出后由调用方决定如何收尾（恢复路线保留快照与可重试，派活路线整条回滚）。
+			try {
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					if (tasks.has(taskId)) return;
+					tasks.set(taskId, {
+						taskId,
+						target,
+						assigner,
+						assignerLabel,
+						assignerDepartment: pending.assignerDepartment ?? assignerMember?.department,
+						assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
+						text: pending.text,
+						state: previous && this.host.isWriteTask(target) ? "queued" : "active",
+						reportPath,
+						createdAt: Date.now(),
+					});
+					markDirty();
+				}, { strict: true });
+			} catch (error) {
+				// 账本没写成就没有「已开工」，本条的内存占位必须撤掉，否则它会变成一个
+				// 已 abort、无人驱动、也挡着同一 taskId 重试的僵尸。`tasks.json` 快照**不动**：
+				// 那是这条工单唯一的记录，恢复路线正是靠它重拾。
+				this.releaseQueueSlot(taskId, pending);
+				throw error;
+			}
 		}
 		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
 			.then(() => this.executeTaskBody(taskId, pending, reportPath))
 			.finally(() => {
-				if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
+				this.releaseQueueSlot(taskId, pending);
 				if (this.host.taskPromises.get(taskId) === tracked) this.host.taskPromises.delete(taskId);
 				if (this.host.taskQueues.get(target) === tracked) this.host.taskQueues.delete(target);
 				this.host.draining.delete(tracked);
@@ -1244,7 +1311,10 @@ export class TaskController {
 		const error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
 
 		this.host.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
-		this.host.pending.delete(taskId);
+		// 只摘**自己这次登记**的那一条：`queueTask` 的 finally 也是这个判据。登记失败、或同 id 被
+		// 重新登记过后，这里若无条件 delete，就会把别人的 / 快照里正在等恢复的那条摘掉 ——
+		// 那正是「任务恢复快照丢失」的另一半。
+		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 		const { assigned, alreadyReportedDone, effectiveReply } = this.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(taskId);
 			const reported = rec?.reportedDone === true;

@@ -2873,3 +2873,322 @@ await check("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+/**
+ * 把 `assigned-tasks.json` 的原子写临时文件做成目录，让 `writeFileSync` 报真 `EISDIR`。
+ * （别用 chmod：`writeFileSync` + `renameSync` 会绕过权限位。）
+ */
+function injectLedgerWriteFailure(paths) {
+	const tmp = `${paths.assignedTasks}.${process.pid}.tmp`;
+	mkdirSync(tmp, { recursive: true });
+	return () => rmSync(tmp, { recursive: true, force: true });
+}
+
+await check(
+	"task-model/resume-ledger-fails：真 EISDIR 时恢复不得执行、不得删快照、计数如实为 0；修好故障后重试成功且每条只跑一次",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-resume-ledger-"));
+		const hold = Promise.withResolvers();
+		try {
+			const { paths } = buildSampleTeam(dir);
+			const diskTasks = () => (existsSync(paths.tasks) ? JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [] : []);
+			const diskIds = () => diskTasks().map((task) => task.taskId);
+			const ledgerIds = () =>
+				existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+			const reports = () => (existsSync(paths.reports) ? readdirSync(paths.reports) : []);
+
+			let runs = 0;
+			const first = new StewardRuntime({ cwd: dir, sessionId: "sess-resume-ledger", deliverToBoss: () => {} });
+			first.pool.insert = async () => "";
+			first.pool.say = async () => {};
+			first.pool.runTask = async () => {
+				runs += 1;
+				await hold.promise;
+				return { status: "done", text: "跑完" };
+			};
+			first.start();
+			const idA = "t-20261201000000-resume-a";
+			const idB = "t-20261201000000-resume-b";
+			await first.insert("w1", "改 A", { taskId: idA });
+			await first.insert("w1", "改 B", { taskId: idB });
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			assert(diskIds().join(",") === [idA, idB].join(","), `前置：两条工单快照应已落盘，实际 ${JSON.stringify(diskIds())}`);
+			const journalBefore = readFileSync(paths.tasks, "utf8");
+			first.stop();
+			hold.resolve();
+			await new Promise((resolve) => setTimeout(resolve, 200));
+
+			// 模拟崩溃前的账本丢失：恢复路线正是要在这种「快照有、账本无」的现场把行重新写回去。
+			writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [] }, null, 2)}\n`, "utf8");
+			runs = 0;
+
+			const warnings = [];
+			const receipts = [];
+			const second = new StewardRuntime({
+				cwd: dir,
+				sessionId: "sess-resume-ledger",
+				deliverToBoss: (text) => receipts.push(text),
+				onWarning: (message) => warnings.push(message),
+			});
+			second.pool.insert = async () => "";
+			second.pool.say = async () => {};
+			second.pool.runTask = async () => {
+				runs += 1;
+				return { status: "done", text: "恢复后跑完" };
+			};
+			second.start();
+
+			const restoreFault = injectLedgerWriteFailure(paths);
+			let resumed;
+			try {
+				resumed = second.resumeTasks();
+			} finally {
+				restoreFault();
+			}
+			await new Promise((resolve) => setTimeout(resolve, 800));
+
+			// 契约 5：写盘失败不许计入成功。
+			assert(resumed === 0, `账本写不进盘时恢复计数必须为 0，实际 ${resumed}（${JSON.stringify(warnings)}）`);
+			assert(warnings.length === 2, `两条失败都应各报一次，实际 ${JSON.stringify(warnings)}`);
+			assert(warnings.every((text) => text.includes("已保留任务快照供重试")), `告警文案要点明可重试：${JSON.stringify(warnings)}`);
+			// 契约 1：一条都不许真的跑起来。
+			assert(runs === 0, `账本写不进盘时不得执行任何一条，实际 runTask ${runs} 次`);
+			// 契约 2：无回执、无报告。
+			assert(receipts.length === 0, `失败恢复不得发回执，实际 ${receipts.length} 条`);
+			assert(reports().length === 0, `失败恢复不得写报告，实际 ${JSON.stringify(reports())}`);
+			// 契约 3：快照原样留着（逐字节，含 sessionId 等字段）。
+			assert(readFileSync(paths.tasks, "utf8") === journalBefore, `失败恢复不得改动 tasks.json 快照：${readFileSync(paths.tasks, "utf8")}`);
+			assert(diskIds().join(",") === [idA, idB].join(","), `快照两条都必须留着：${JSON.stringify(diskIds())}`);
+			// 契约 4：不留已 abort、无人驱动的僵尸。
+			assert(!second.pending.has(idA) && !second.pending.has(idB), `失败后不得留下僵尸 pending：${JSON.stringify([...second.pending.keys()])}`);
+			assert(ledgerIds().length === 0, `账本本就没写成，不该凭空多出记录：${JSON.stringify(ledgerIds())}`);
+
+			// 契约 6：移除故障后同会话重试成功，且每条只跑一次。
+			const retried = second.resumeTasks();
+			assert(retried === 2, `修好故障后应恢复 2 条，实际 ${retried}`);
+			await second.settlePending(5000);
+			assert(runs === 2, `重试后每条只跑一次，实际 runTask ${runs} 次`);
+			assert(second.assignedTasksOf("w1").length === 2, `重试后两条都应进账本：${JSON.stringify(second.assignedTasksOf("w1"))}`);
+			assert(
+				second.assignedTasksOf("w1").every((rec) => rec.state === "pending_review"),
+				`重试后应全部回到 pending_review：${JSON.stringify(second.assignedTasksOf("w1").map((rec) => [rec.taskId, rec.state]))}`,
+			);
+			assert(reports().length === 2, `重试后应写出两份报告：${JSON.stringify(reports())}`);
+			assert(ledgerIds().join(",") === [idA, idB].join(","), `重试后账本应如实记两条：${JSON.stringify(ledgerIds())}`);
+			assert(second.resumeTasks() === 0, "已经恢复完的任务不得被重复拾起");
+			await second.stopAndWait();
+		} finally {
+			hold.resolve();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+await check(
+	"task-model/resume-partial-ledger-fails：部分工单写盘失败时计数与告警按条如实，失败那条仍可重试",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-resume-partial-"));
+		const hold = Promise.withResolvers();
+		try {
+			const { paths } = buildSampleTeam(dir);
+			const diskIds = () =>
+				existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+
+			const first = new StewardRuntime({ cwd: dir, sessionId: "sess-resume-partial", deliverToBoss: () => {} });
+			first.pool.insert = async () => "";
+			first.pool.say = async () => {};
+			first.pool.runTask = async () => {
+				await hold.promise;
+				return { status: "done", text: "跑完" };
+			};
+			first.start();
+			const idA = "t-20261201000000-partial-a";
+			const idB = "t-20261201000000-partial-b";
+			await first.insert("w1", "改 A", { taskId: idA });
+			await first.insert("w1", "改 B", { taskId: idB });
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			first.stop();
+			hold.resolve();
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [] }, null, 2)}\n`, "utf8");
+
+			const warnings = [];
+			const ran = [];
+			const second = new StewardRuntime({
+				cwd: dir,
+				sessionId: "sess-resume-partial",
+				deliverToBoss: () => {},
+				onWarning: (message) => warnings.push(message),
+			});
+			second.pool.insert = async () => "";
+			second.pool.say = async () => {};
+			second.pool.runTask = async (_name, prompt) => {
+				ran.push(String(prompt ?? ""));
+				return { status: "done", text: "恢复后跑完" };
+			};
+			second.start();
+
+			// 只让第二次账本写入失败：A 成功、B 失败。
+			const realMutate = second.tasks.mutateAssignedTasks.bind(second.tasks);
+			let calls = 0;
+			second.tasks.mutateAssignedTasks = (mutate, options) => {
+				calls += 1;
+				if (calls === 2) throw new Error("注入：第 2 条账本写盘失败");
+				return realMutate(mutate, options);
+			};
+			let resumed;
+			try {
+				resumed = second.resumeTasks();
+			} finally {
+				second.tasks.mutateAssignedTasks = realMutate;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 800));
+
+			assert(resumed === 1, `A 成功 B 失败时应计 1 条，实际 ${resumed}（${JSON.stringify(warnings)}）`);
+			assert(
+				warnings.length === 1 && warnings[0].includes(idB),
+				`错误信息必须指到失败的那条 B：${JSON.stringify(warnings)}`,
+			);
+			assert(!ran.some((prompt) => prompt.includes("改 B")), `B 没开工，不能有它的回合：${JSON.stringify(ran)}`);
+			// A 已正常跑完并结算，它自己的快照按既有语义删除；这里只校验失败那条 B 的快照仍在。
+			assert(diskIds().join(",") === idB, `B 未开工，其快照必须原样留着：${JSON.stringify(diskIds())}`);
+
+			// 移除故障后只补恢复 B 一条。
+			const retried = second.resumeTasks();
+			assert(retried === 1, `修好故障后只需恢复 B 一条，实际 ${retried}`);
+			await second.settlePending(5000);
+			assert(
+				second.assignedTasksOf("w1").filter((rec) => rec.state === "pending_review").length === 2,
+				`两条最终都应 pending_review：${JSON.stringify(second.assignedTasksOf("w1").map((rec) => [rec.taskId, rec.state]))}`,
+			);
+			await second.stopAndWait();
+		} finally {
+			hold.resolve();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+await check(
+	"task-model/execute-task-ledger-fails：executeTask 账本写失败必须如实 reject 且零残留，移除故障后同一 taskId 可重试",
+	async () => {
+		const { reportFile } = await load("project/paths.js");
+		const dir = mkdtempSync(join(tmpdir(), "steward-execute-ledger-"));
+		try {
+			const { paths } = buildSampleTeam(dir);
+			const ledgerIds = () =>
+				existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+			const diskIds = () =>
+				existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+			const reports = () => (existsSync(paths.reports) ? readdirSync(paths.reports) : []);
+
+			const ran = [];
+			const receipts = [];
+			const rt = new StewardRuntime({
+				cwd: dir,
+				sessionId: "sess-execute-ledger",
+				deliverToBoss: (text) => receipts.push(text),
+			});
+			rt.pool.insert = async () => "";
+			rt.pool.say = async () => {};
+			rt.pool.runTask = async (_name, prompt) => {
+				ran.push(String(prompt ?? ""));
+				return { status: "done", text: "跑完" };
+			};
+			rt.start();
+			const taskId = "t-20261201000000-execute-ledger";
+
+			const restoreFault = injectLedgerWriteFailure(paths);
+			try {
+				await assertRejects(
+					() => rt.executeTask(taskId, "w1", "改 E", reportFile(paths, taskId)),
+					/EISDIR/,
+					"账本写不进盘时 executeTask 必须 reject 真因",
+				);
+			} finally {
+				restoreFault();
+			}
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			// 契约 7：一处都不许留。
+			assert(!rt.pending.has(taskId), `失败后不得留下 pending：${JSON.stringify([...rt.pending.keys()])}`);
+			assert(!rt.taskPromises.has(taskId) && !rt.taskQueues.has("w1"), "失败后不得留下回合或队列");
+			assert(diskIds().join(",") === "", `失败后 tasks.json 不得留下该条：${JSON.stringify(diskIds())}`);
+			assert(ledgerIds().join(",") === "", `失败后账本不得留下该条：${JSON.stringify(ledgerIds())}`);
+			assert(reports().length === 0, `失败后不得写报告：${JSON.stringify(reports())}`);
+			assert(ran.length === 0, `失败后不得执行：${JSON.stringify(ran)}`);
+			assert(receipts.length === 0, `失败后不得发回执：${JSON.stringify(receipts)}`);
+			// 撤回得干净，同一个 taskId 不能撞「任务已存在」。
+			await rt.executeTask(taskId, "w1", "改 E", reportFile(paths, taskId));
+			await rt.settlePending(5000);
+			assert(ran.length === 1, `重试后应恰好执行一次：${JSON.stringify(ran)}`);
+			assert(ledgerIds().join(",") === taskId, `重试后账本应如实记一条：${JSON.stringify(ledgerIds())}`);
+			assert(reports().includes(`${taskId}.md`), `重试后应写出报告：${JSON.stringify(reports())}`);
+			assert(
+				rt.assignedTasksOf("w1").some((rec) => rec.taskId === taskId && rec.state === "pending_review"),
+				`重试后应回到 pending_review：${JSON.stringify(rt.assignedTasksOf("w1").map((rec) => [rec.taskId, rec.state]))}`,
+			);
+			await rt.stopAndWait();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+await check(
+	"task-model/settle-keeps-foreign-pending：结算只摘自己那次登记，别把正在等恢复的同 id 快照摘掉",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-settle-foreign-"));
+		try {
+			const { paths } = buildSampleTeam(dir);
+			const { ZERO_USAGE } = await load("team/types.js");
+			const { reportFile } = await load("project/paths.js");
+			const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-settle-foreign", deliverToBoss: () => {} });
+			rt.pool.insert = async () => "";
+			rt.pool.say = async () => {};
+			rt.start();
+			const taskId = "t-20261201000000-settle-foreign";
+			const member = rt.team.members.w1;
+			// 结算入口真正的 pending：这条工单的登记没能落账本，任务快照还在盘上（等恢复）。
+			const settled = rt.tasks.newPendingTask("w1", "改 F", undefined, undefined);
+			// 内存里同 id 的这一份是另一路径（例如恢复路线）重新登记的，结算不许动它。
+			const ownerless = { ...rt.tasks.newPendingTask("w1", "改 F", undefined, undefined) };
+			rt.pending.set(taskId, ownerless);
+			rt.tasks.settleTaskOutcome({
+				taskId,
+				pending: settled,
+				reportPath: reportFile(paths, taskId),
+				startedAt: Date.now() - 1000,
+				memberRole: member.role,
+				memberDepartment: member.department,
+				memberModel: undefined,
+				beforeUsage: { usage: ZERO_USAGE, cost: 0 },
+				isolation: { isolation: false, reason: "" },
+				beforeMainTree: undefined,
+				outcome: { status: "failed", text: "", error: "账本没写成" },
+				cleanupWarning: undefined,
+				retries: 0,
+			});
+			assert(rt.pending.get(taskId) === ownerless, "结算把别人登记的那条 pending 摘掉了（恢复快照因此丢失）");
+			// 反向：结算自己的那条必须真的被摘掉，否则同一 id 之后重试会撞「任务已存在」。
+			rt.pending.set(taskId, settled);
+			rt.tasks.settleTaskOutcome({
+				taskId,
+				pending: settled,
+				reportPath: reportFile(paths, taskId),
+				startedAt: Date.now() - 1000,
+				memberRole: member.role,
+				memberDepartment: member.department,
+				memberModel: undefined,
+				beforeUsage: { usage: ZERO_USAGE, cost: 0 },
+				isolation: { isolation: false, reason: "" },
+				beforeMainTree: undefined,
+				outcome: { status: "failed", text: "", error: "账本没写成" },
+				cleanupWarning: undefined,
+				retries: 0,
+			});
+			assert(!rt.pending.has(taskId), "结算没摘掉自己那次登记，同一 id 重试会撞「任务已存在」");
+			await rt.stopAndWait();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
