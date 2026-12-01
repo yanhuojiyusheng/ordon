@@ -16,6 +16,10 @@ const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
 // 正向匹配用："分支里是否含 Steward 状态提交" 的历史守卫也会查嵌套路径（mergeWorktree）。
 const STATE_PATHSPECS = [...STATE_PATHS.map((path) => `:(top,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,glob)**/${path}/**`)];
 const PROJECT_PATHS = [".", ...STATE_PATHS.map((path) => `:(top,exclude,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,exclude,glob)**/${path}/**`)];
+/** 依赖目录里的东西每条 worktree 都有，列进回执只会把真正的交付物淹掉。 */
+const DEPENDENCY_PATHSPECS = [":(top,exclude,literal)node_modules", ":(top,exclude,glob)**/node_modules/**"];
+/** 回执里最多点名几个被忽略的交付物，其余只报条数。 */
+const IGNORED_DELIVERY_LIMIT = 10;
 
 /**
  * 并行写任务的 git worktree 隔离。
@@ -249,7 +253,51 @@ export function shouldIsolateTask(input: {
  * 冲突时**不 abort**：`git merge` 停下、冲突留在主目录，调用方把现场路径写进回执，
  * 由 boss 决定怎么解。静默 abort 会让「报告说做完了、分支里却有东西」变成常态。
  */
-export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: string; reason?: string; conflicting?: string[] } {
+/**
+ * 列出被 `.gitignore` 挡住、因而进不了本次合并提交的交付物。
+ *
+ * 它们是缺陷的另一半：`git add -A -- PROJECT_PATHS` 与 `commit --only` 天然看不见
+ * ignored 文件，`status` 也是空的，于是合并成功、worktree 一删，报告/日志/dist 全没了。
+ *
+ * **只做回执信息，不做合并阻断**：本仓每个 worktree 都挂着 node_modules 这类被忽略
+ * 路径，拿 `--ignored` 当守卫会让所有隔离任务卡在验收后清不掉（`removeWorktree` 保持原样）。
+ * 只列 `PROJECT_PATHS` 范围内、路径里不含 node_modules、工作区里确实存在的文件。
+ *
+ * `ok` 必须如实上报：`ls-files` 跑不通时把失败静默成「没有交付物」，就等于替用户
+ * 决定「可以放心清理」，这正是要补的缺口。
+ */
+export function ignoredArtifacts(dir: string): { ok: boolean; files: string[]; more: number } {
+	const listed = git(dir, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...PROJECT_PATHS, ...DEPENDENCY_PATHSPECS]);
+	if (!listed.ok) return { ok: false, files: [], more: 0 };
+	const all = listed.stdout
+		.split("\0")
+		.map((path) => path.replace(/\/+$/, ""))
+		.filter((path) => Boolean(path) && !path.split("/").includes("node_modules") && existsSync(join(dir, path)))
+		.sort();
+	return { ok: true, files: all.slice(0, IGNORED_DELIVERY_LIMIT), more: Math.max(0, all.length - IGNORED_DELIVERY_LIMIT) };
+}
+
+/**
+ * 有交付物、或压根检测不出交付物时，清理动作必须先停手。
+ *
+ * 反过来（`ok && files.length === 0`）才是原来那条「合并成功即清理」的路。
+ */
+export function shouldKeepWorktree(ignored: { ok: boolean; files: readonly string[] }): boolean {
+	return !ignored.ok || ignored.files.length > 0;
+}
+
+export function mergeWorktree(record: WorktreeRecord): {
+	ok: boolean;
+	commit?: string;
+	reason?: string;
+	conflicting?: string[];
+	/** 被 `.gitignore` 挡住、没进入合并提交的交付物（不阻断合并，只决定是否保留现场）。 */
+	ignored?: string[];
+	/** `ignored` 超出台账上限时剩余条数。 */
+	ignoredMore?: number;
+	/** 交付物检测本身是否成功；false 表示「不知道有没有交付物」，不能当成「没有」。 */
+	ignoredOk?: boolean;
+} {
 	if (!record.base) return { ok: false, reason: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。" };
 	const active = currentBranch(record.root);
 	if (active !== record.base) {
@@ -263,6 +311,8 @@ export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: s
 	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
 	if (!history.ok) return { ok: false, reason: history.stderr || "读不到 worktree 提交历史" };
 	if (history.stdout) return { ok: false, reason: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。" };
+	// 先记下 ignored 交付物：add/commit 看不见它们，合并完 worktree 一删就永久消失。
+	const ignored = ignoredArtifacts(record.path);
 	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	if (!status.ok) return { ok: false, reason: status.stderr || "读不到 worktree 状态" };
 	if (status.stdout) {
@@ -275,7 +325,7 @@ export function mergeWorktree(record: WorktreeRecord): { ok: boolean; commit?: s
 	const merged = git(record.root, ["merge", "--no-ff", "-m", `steward: merge ${record.taskId}`, `refs/heads/${record.branch}`]);
 	if (merged.ok) {
 		const sha = git(record.root, ["rev-parse", "--short", "HEAD"]);
-		return { ok: true, commit: sha.stdout || undefined };
+		return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
 	}
 	// 冲突：留下现场，把冲突文件列出来给人看。
 	const conflicts = git(record.root, ["diff", "--name-only", "--diff-filter=U"]);

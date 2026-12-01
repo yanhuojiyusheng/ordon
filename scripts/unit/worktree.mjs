@@ -1326,3 +1326,123 @@ await check("codemode：真 rack 默认全角色激活 codemode 且可运行脚�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree：识别到被忽略的交付物时保留隔离目录与分支，回执点名可取回路径", async () => {
+	const dir = freshRepo("wt-keep-ignored");
+	let runtime;
+	try {
+		writeFileSync(join(dir, ".gitignore"), "dist/\n*.log\nnode_modules/\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-m", "ignore rules"], false);
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const record = wt.createWorktree({ root: dir, taskId: "t-keep" });
+		// tracked 改动照旧合并；被忽略的交付物进不了提交，必须留着现场。
+		writeFileSync(join(record.path, "README.md"), "隔离里改完\n");
+		mkdirSync(join(record.path, "dist"), { recursive: true });
+		writeFileSync(join(record.path, "dist/report.txt"), "交付报告\n");
+		mkdirSync(join(record.path, "node_modules/pkg"), { recursive: true });
+		writeFileSync(join(record.path, "node_modules/pkg/index.js"), "依赖\n");
+		const visible = wt.git(record.path, ["status", "--porcelain"]).stdout.trim();
+		assert(visible === "M README.md", `测试前提：ignored 文件不进 status：${JSON.stringify(visible)}`);
+
+		const receipt = runtime.mergeWorktree("t-keep");
+		assert(receipt.ok, `合并本身应成功：${receipt.message}`);
+		assert(
+			!receipt.message.includes("worktree 与分支已清理"),
+			`有交付物时不能先清理再提示（boss 驳回点）：${receipt.message}`,
+		);
+		assert(existsSync(record.path), `隔离目录必须保留，返回时还能操作：${receipt.message}`);
+		assert(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`);
+		assert(receipt.message.includes("dist/report.txt"), `回执要点名交付物：${receipt.message}`);
+		assert(!receipt.message.includes("node_modules"), `依赖目录不该淹没回执：${receipt.message}`);
+		// 交接的那一刻文件真的还在（不是「说过之后才被删」）。
+		assert(existsSync(join(record.path, "dist/report.txt")), `合并返回时交付物必须仍可读取：${record.path}`);
+		assert(readFileSync(join(record.path, "dist/report.txt"), "utf8") === "交付报告\n", "交付物内容应完好");
+		assert(readFileSync(join(dir, "README.md"), "utf8") === "隔离里改完\n", "tracked 改动仍应合并回主目录");
+		assert(!existsSync(join(dir, "dist")) && !existsSync(join(dir, "run.log")), "主目录不该凭空出现被忽略文件");
+
+		// 取走之后由用户显式 drop，语义与原来一致。
+		const dropped = runtime.discardWorktree("t-keep");
+		assert(dropped.ok, `显式丢弃应成功：${dropped.message}`);
+		assert(!existsSync(record.path), "丢弃后目录应消失");
+		assert(!wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "丢弃后分支应删除");
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：只有被忽略的交付物、没有 tracked 改动时同样保留现场并点名两份文件", async () => {
+	const dir = freshRepo("wt-keep-ignored-only");
+	let runtime;
+	try {
+		writeFileSync(join(dir, ".gitignore"), "dist/\n*.log\nnode_modules/\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-m", "ignore rules"], false);
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const record = wt.createWorktree({ root: dir, taskId: "t-keep-only" });
+		mkdirSync(join(record.path, "dist"), { recursive: true });
+		writeFileSync(join(record.path, "dist/report.txt"), "只交报告\n");
+		writeFileSync(join(record.path, "run.log"), "只有日志\n");
+		assert(wt.git(record.path, ["status", "--porcelain"]).stdout.trim() === "", "测试前提：没有 tracked 改动时 status 为空");
+
+		const receipt = runtime.mergeWorktree("t-keep-only");
+		assert(receipt.ok, `合并应成功：${receipt.message}`);
+		assert(existsSync(record.path), `没有任何 tracked 改动也必须保留交付物现场：${receipt.message}`);
+		assert(receipt.message.includes("dist/report.txt") && receipt.message.includes("run.log"), `回执要点名两份交付物：${receipt.message}`);
+		assert(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`);
+		assert(!receipt.message.includes("worktree 与分支已清理"), `此时不能清理：${receipt.message}`);
+		assert(readFileSync(join(record.path, "dist/report.txt"), "utf8") === "只交报告\n", "交付物必须仍可读取");
+		assert(!existsSync(join(dir, "dist/report.txt")) && !existsSync(join(dir, "run.log")), "被忽略文件不该出现在主目录");
+
+		const dropped = runtime.discardWorktree("t-keep-only");
+		assert(dropped.ok && !existsSync(record.path), `显式丢弃应成功：${dropped.message}`);
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：交付物检测失败不得当成「没有交付物」，也不静默清理", () => {
+	// 纯判据：检测失败一律按「可能还有交付物」处理，只有 检测成功且真没有文件 才允许清理。
+	assert(wt.shouldKeepWorktree({ ok: false, files: [] }), "检测失败必须保留现场");
+	assert(wt.shouldKeepWorktree({ ok: false, files: ["dist/report.txt"] }), "检测失败且有候选也必须保留");
+	assert(wt.shouldKeepWorktree({ ok: true, files: ["dist/report.txt"] }), "有交付物必须保留");
+	assert(!wt.shouldKeepWorktree({ ok: true, files: [] }), "检测成功且确无交付物才清理");
+
+	const dir = freshRepo("wt-detect-fail");
+	let runtime;
+	const exclude = join(dir, ".git/info/exclude");
+	let saved = "";
+	try {
+		writeFileSync(join(dir, ".gitignore"), "dist/\nnode_modules/\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-m", "ignore rules"], false);
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const record = wt.createWorktree({ root: dir, taskId: "t-detect-fail" });
+		writeFileSync(join(record.path, "README.md"), "改完\n");
+		mkdirSync(join(record.path, "dist"), { recursive: true });
+		writeFileSync(join(record.path, "dist/report.txt"), "别删我\n");
+
+		// 制造真实的检测失败：把 exclude 文件换成目录，`git ls-files --ignored` 直接 fatal。
+		saved = readFileSync(exclude, "utf8");
+		rmSync(exclude, { force: true });
+		mkdirSync(exclude);
+		const artifacts = wt.ignoredArtifacts(record.path);
+		assert(artifacts.ok === false, `检测失败必须如实上报 ok:false，实际 ${JSON.stringify(artifacts)}`);
+		assert(artifacts.files.length === 0 && artifacts.more === 0, `失败时不该伪造清单：${JSON.stringify(artifacts)}`);
+		assert(wt.shouldKeepWorktree(artifacts), "检测失败的结论必须是「保留」");
+
+		// 真跑一次合并：检测/状态读不出来时既不能报成功，也不能把现场清掉。
+		const receipt = runtime.mergeWorktree("t-detect-fail");
+		assert(!receipt.ok, `检测失败时不能报合并成功：${receipt.message}`);
+		assert(existsSync(record.path) && existsSync(join(record.path, "dist/report.txt")), `现场必须保留：${receipt.message}`);
+	} finally {
+		runtime?.stop();
+		if (saved) {
+			rmSync(exclude, { recursive: true, force: true });
+			writeFileSync(exclude, saved);
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -12,6 +12,7 @@ import {
 	needsIsolation,
 	removeWorktree,
 	shouldIsolateTask,
+	shouldKeepWorktree,
 	worktreeLockFile,
 	type WorktreeRecord,
 } from "./worktree.js";
@@ -128,6 +129,17 @@ export class WorktreeCoordinator {
 				return {
 					ok: false,
 					message: `合并失败，现场保留在 ${record.root}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
+				};
+			}
+			// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
+			if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
+				const detected = merged.ignoredOk === false
+					? "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。"
+					: `以下文件在被忽略的路径下，没有进入合并提交（共 ${merged.ignored?.length ?? 0} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
+				const listed = (merged.ignored ?? []).map((file) => `- ${file}`).join("\n");
+				return {
+					ok: true,
+					message: `已合并回 ${record.base}（${merged.commit ?? "?"}）。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
 				};
 			}
 			const cleaned = removeWorktree(record);
