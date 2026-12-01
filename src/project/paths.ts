@@ -50,6 +50,8 @@ export interface StewardPaths {
 	reports: string;
 	/** 按前台会话保存的未完成任务。 */
 	tasks: string;
+	/** 所有未结单任务账本（含 pending_review，跨重启保留至 finish_task 结单） */
+	assignedTasks: string;
 	/** 每成员一份交接笔记（boss 写） */
 	notes: string;
 	/** 角色会话 transcript，不入 git */
@@ -96,6 +98,7 @@ export function stewardPaths(root: string): StewardPaths {
 		status: join(base, "status"),
 		reports: join(base, "reports"),
 		tasks: join(base, "tasks.json"),
+		assignedTasks: join(base, "assigned-tasks.json"),
 		notes: join(base, "notes"),
 		sessions: join(base, "sessions"),
 		config: join(base, "config.json"),

@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +10,7 @@ import {
 	authorize,
 	check,
 	hireMembers,
+	hostModule,
 	injectModule,
 	load,
 	loadTeam,
@@ -436,5 +437,213 @@ await check("task-model/rack-strip-types：src/rack/rack.ts 在 Node --experimen
 		assert(reply.ok === true && typeof reply.data?.pid === "number", `rack hello 应返回有效 pid：${JSON.stringify(reply)}`);
 	} finally {
 		child.kill("SIGTERM");
+	}
+});
+
+function initGitRepo(prefix) {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+	writeFileSync(join(dir, "README.md"), "init\n", "utf8");
+	execFileSync("git", ["add", "-A"], { cwd: dir });
+	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+	return dir;
+}
+
+await check("task-model/bug1-cancel-abort：finish_task(cancelled) 立即中止后台回合、触发 Rack abort 并释放主目录写锁", async () => {
+	// 1) 直测 RackPool.runTask：在 wait 期间 signal.abort() 必须立刻解开等待并调用 abort(name)。
+	const dirPool = mkdtempSync(join(tmpdir(), "steward-bug1-pool-"));
+	const pool = new hostModule.RackPool({ cwd: dirPool, rackSize: 2, sessionsDir: join(dirPool, "sessions") });
+	try {
+		const abortedMembers = [];
+		pool.ensureMember = async () => ({ name: "rack-1", send: async () => ({}) });
+		pool.abort = async (name) => { abortedMembers.push(name); };
+		const ctrl = new AbortController();
+		const running = pool.runTask("w1", "长时间任务", 60_000, ctrl.signal);
+		await new Promise((resolve) => setTimeout(resolve, 15));
+		ctrl.abort();
+		const outcome = await running;
+		assert(outcome.status === "failed" && outcome.error === "cancelled", `AbortSignal 应立刻以 cancelled 结束 runTask：${JSON.stringify(outcome)}`);
+		assert(abortedMembers.includes("w1"), `runTask 中止时必须调用 pool.abort(w1)：${JSON.stringify(abortedMembers)}`);
+	} finally {
+		pool.shutdown();
+		rmSync(dirPool, { recursive: true, force: true });
+	}
+
+	// 2) 端到端 runtime：取消主目录写任务后，成员回合立即结束，后续写者不再被主目录写锁卡住。
+	const dir = initGitRepo("steward-bug1-rt-");
+	try {
+		buildSampleTeam(dir);
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const enteredW1 = Promise.withResolvers();
+		const enteredW2 = Promise.withResolvers();
+		const abortCalls = [];
+		runtime.pool.abort = async (name) => { abortCalls.push(name); };
+		runtime.pool.insert = async () => "";
+		runtime.pool.say = async () => {};
+		runtime.pool.runTask = async (name, _text, _timeout, signal) => {
+			if (name === "w1") {
+				enteredW1.resolve();
+				await new Promise((resolve) => {
+					if (signal?.aborted) resolve();
+					else signal?.addEventListener("abort", resolve, { once: true });
+				});
+				return { status: "failed", text: "", error: "cancelled" };
+			}
+			enteredW2.resolve();
+			return { status: "done", text: "w2 已完成" };
+		};
+
+		const t1 = await runtime.createTask("w1", "主目录长写任务");
+		await enteredW1.promise;
+		assert(runtime.tracker.get("w1")?.state === "running", "w1 应正在主目录运行");
+
+		const cancelled = await runtime.finishTask("boss", t1.taskId, { outcome: "cancelled", summary: "取消不再需要" });
+		assert(cancelled.ok, `finishTask(cancelled) 应成功：${JSON.stringify(cancelled)}`);
+		assert(abortCalls.includes("w1"), "取消在跑任务必须显式调用 pool.abort(w1)");
+		assert(runtime.tracker.get("w1")?.state === "idle", `取消返回时 w1 应已退出 running，实际 ${runtime.tracker.get("w1")?.state}`);
+
+		// 主目录写锁已释放：此时给 w2 派主目录写任务必须立刻启动，不能卡死。
+		await runtime.createTask("w2", "接棒写主目录");
+		const w2Started = await Promise.race([
+			enteredW2.promise.then(() => true),
+			new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+		]);
+		assert(w2Started, "取消 w1 后主目录写锁必须释放，w2 应立即开工");
+		await runtime.settlePending(2000);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/bug2-worktree-rework：隔离任务被 talk 打回返工时重新切回原 worktree，绝不写进主目录", async () => {
+	const dir = initGitRepo("steward-bug2-wt-");
+	try {
+		buildSampleTeam(dir);
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const observedDirs = [];
+		const reworkDone = Promise.withResolvers();
+		let round = 0;
+		runtime.pool.runTask = async (name, prompt) => {
+			round += 1;
+			const memberDir = runtime.pool.memberDir(name);
+			observedDirs.push({ round, memberDir, prompt });
+			const targetDir = memberDir ?? dir;
+			if (round === 1) {
+				writeFileSync(join(targetDir, "round1.txt"), "v1\n", "utf8");
+				return { status: "done", text: "首轮完成" };
+			}
+			writeFileSync(join(targetDir, "round2.txt"), "v2\n", "utf8");
+			reworkDone.resolve();
+			return { status: "done", text: "返工完成" };
+		};
+
+		// 首轮隔离执行
+		const t1 = await runtime.createTask("w1", "隔离修改功能", undefined, undefined, { isolate: true });
+		await runtime.settlePending(3000);
+		const wt = runtime.worktreeOf(t1.taskId);
+		assert(wt && observedDirs[0]?.memberDir === wt.path, `首轮应在 worktree 执行：${JSON.stringify(observedDirs)}`);
+		assert(runtime.pool.memberDir("w1") === undefined, "首轮结束后应复位主目录以便 boss 检查");
+		assert(existsSync(join(wt.path, "round1.txt")) && !existsSync(join(dir, "round1.txt")), "首轮改动只在 worktree");
+
+		// 上级通过 talk 打回修改
+		const talked = await runtime.sendTalk("boss", "w1", "请补写 round2.txt");
+		assert(talked.ok, `talk 打回应成功：${talked.message}`);
+		await reworkDone.promise;
+		await runtime.settlePending(3000);
+
+		assert(observedDirs.length === 2 && observedDirs[1]?.memberDir === wt.path, `返工必须切回原 worktree 执行，实际：${JSON.stringify(observedDirs)}`);
+		assert(existsSync(join(wt.path, "round2.txt")), "返工改动必须落在原 worktree 内");
+		assert(!existsSync(join(dir, "round2.txt")), "返工改动绝不能写进主目录");
+		assert(runtime.pool.memberDir("w1") === undefined, "返工结束后应再次释放 worktree 锁以便合并");
+
+		const merged = runtime.mergeWorktree(t1.taskId);
+		assert(merged.ok, `返工完成后应可正常合并 worktree：${merged.message}`);
+		assert(existsSync(join(dir, "round1.txt")) && existsSync(join(dir, "round2.txt")), "合并后主目录应包含首轮与返工全部改动");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/bug3-restart-pending-review：待验收任务持久落盘，重开同一会话后仍可 finish_task 结单", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-bug3-restart-"));
+	try {
+		buildSampleTeam(dir);
+		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} });
+		rt1.pool.runTask = async () => ({ status: "done", text: "结论：已修完等待验收" });
+		const t1 = await rt1.createTask("w1", "修复接口边界");
+		await rt1.settlePending(2000);
+		assert(existsSync(t1.reportPath), "首轮完成应写出报告文件");
+		assert(rt1.assignedTasksOf("w1")[0]?.state === "pending_review", "首轮完成应进入 pending_review");
+		await rt1.stopAndWait();
+
+		// 模拟重启同一会话：全新 StewardRuntime 实例。
+		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} });
+		rt2.pool.say = async () => {};
+		rt2.pool.insert = async () => "";
+		const restored = rt2.assignedTasksOf("w1");
+		assert(restored.length === 1 && restored[0].taskId === t1.taskId && restored[0].state === "pending_review",
+			`重启后应恢复 pending_review 任务：${JSON.stringify(restored)}`);
+		assert(rt2.memberContextOf("w1").state.includes(t1.taskId), "重启后成员状态块仍应展示待验收任务");
+
+		const fin = await rt2.finishTask("boss", t1.taskId, { outcome: "done", summary: "重启后验收通过" });
+		assert(fin.ok, `重启后应可正常 finish_task 结单：${JSON.stringify(fin)}`);
+		assert(rt2.assignedTasksOf("w1").length === 0, "结单后内存账本应清除该任务");
+		await rt2.stopAndWait();
+
+		// 再次重启：已结单任务不能复活。
+		const rt3 = new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} });
+		assert(rt3.assignedTasksOf("w1").length === 0, "结单后再次重启不应复活已结单任务");
+		rt3.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/bug4-concurrent-reviewer：忙碌审查员的第二条并行任务纳入 pending/wait/重载与兜底回执", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-bug4-conc-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const bossMsgs = [];
+		const holdR1 = Promise.withResolvers();
+		const enteredR1 = Promise.withResolvers();
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-bug4", deliverToBoss: (text) => bossMsgs.push(text) });
+		rt.pool.insert = async () => "";
+		rt.pool.runTask = async () => {
+			enteredR1.resolve();
+			await holdR1.promise;
+			return { status: "done", text: "结论：两条审查均已核对完毕" };
+		};
+
+		const t1 = await rt.createTask("r1", "审查模块 A");
+		await enteredR1.promise;
+		// r1 正忙时再派第二条任务 t2（走 concurrentNonWrite 分支）。
+		const t2 = await rt.createTask("r1", "审查模块 B");
+
+		// 1) wait(mode="all") 必须同时跟踪 t1 与 t2，不跳过第二条。
+		const barrier = rt.armWaitBarrier("boss", { mode: "all", tasks: [t1.taskId, t2.taskId] });
+		assert(barrier.armed && barrier.tracking.includes(t1.taskId) && barrier.tracking.includes(t2.taskId),
+			`wait 屏障必须包含两条并行任务：${JSON.stringify(barrier)}`);
+
+		// 2) reload 快照与磁盘 tasks.json 必须包含 t2。
+		const reloadIds = rt.snapshotReloadTasks().map((item) => item.taskId);
+		assert(reloadIds.includes(t1.taskId) && reloadIds.includes(t2.taskId), `reload 快照应包含两条任务：${JSON.stringify(reloadIds)}`);
+		const storedIds = readTasks(paths).map((item) => item.taskId);
+		assert(storedIds.includes(t1.taskId) && storedIds.includes(t2.taskId), `tasks.json 应持久化第二条并行任务：${JSON.stringify(storedIds)}`);
+
+		// 3) 审查员未调 report(done) 自然结束回合时，t2 也必须自动生成报告、进入 pending_review 并触发兜底回执。
+		holdR1.resolve();
+		await rt.settlePending(3000);
+		assert(existsSync(t1.reportPath) && existsSync(t2.reportPath), "两条任务均应生成报告文件");
+		assert(rt.assignedTasksOf("r1").every((item) => item.state === "pending_review"), `两条任务均应进入 pending_review：${JSON.stringify(rt.assignedTasksOf("r1"))}`);
+		const allBossText = bossMsgs.join("\n");
+		assert(allBossText.includes(t1.taskId) && allBossText.includes(t2.taskId), `boss 应收到包含两条任务的汇聚兜底回执：${allBossText}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

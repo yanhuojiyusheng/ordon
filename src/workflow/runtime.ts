@@ -22,6 +22,7 @@ import {
 	validateHireMembers,
 	readBoard,
 	writeBoard,
+	writeJsonAtomic,
 } from "../team/team.js";
 import { RackPool, type TaskOutcome } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
@@ -172,6 +173,10 @@ export type { PendingTask } from "./task-journal.js";
 type QueuedTask = PendingTask & Pick<StoredTask, "sender" | "generation" | "acceptedAt" | "started"> & {
 	cancellation: AbortController;
 	resuming?: boolean;
+	/** 隔离任务返工时注入的对话正文（替代「新增任务」触发句）。 */
+	reworkPrompt?: string;
+	/** 隔离任务返工时复用的既有 worktree 记录。 */
+	reworkWorktree?: WorktreeRecord;
 };
 
 export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
@@ -245,6 +250,10 @@ export class StewardRuntime {
 	approval: HireRequest | undefined;
 	private approvalDialog: AbortController | undefined;
 	private pending = new Map<string, QueuedTask>();
+	/** 非写角色在已有活跃回合上并行激活的任务集合（随当前回合或 report(done) 一起结算）。 */
+	private concurrentTasks = new Set<string>();
+	/** 每个已排入执行队列的任务对应的收尾 Promise（供 cancel 等待释放写锁与 worktree）。 */
+	private taskPromises = new Map<string, Promise<void>>();
 	/** 所有尚未被上级 `finish_task` 结单的任务账本（驱动成员 `[STEWARD ACTIVE]` 的 `[TASKS]` 块）。 */
 	private assignedTasks = new Map<string, AssignedTaskRecord>();
 	/** 前台 boss 当前状态（供成员 `[TEAM]` 首行展示）。 */
@@ -290,6 +299,7 @@ export class StewardRuntime {
 		this.teamStatKey = fileStatKey(this.paths.team);
 		this.approval = reconcileApproval(this.paths);
 		this.approvalStatKey = fileStatKey(this.paths.approval);
+		this.loadAssignedTasks();
 		this.pool = new RackPool({
 			cwd: options.cwd,
 			rackSize: this.config.rackSize,
@@ -470,6 +480,7 @@ export class StewardRuntime {
 		for (const [taskId, task] of this.pending) {
 			if (targets && !targets.has(task.target)) continue;
 			this.pending.delete(taskId);
+			this.concurrentTasks.delete(taskId);
 			task.cancellation.abort();
 			cancelledIds.add(taskId);
 			cancelled += 1;
@@ -1177,6 +1188,7 @@ export class StewardRuntime {
 					if (rec.target === member.name) this.assignedTasks.delete(id);
 				}
 			}
+			this.saveAssignedTasks();
 			this.broadcastMemberContexts(false);
 			this.options.onChange?.();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
@@ -1248,6 +1260,7 @@ export class StewardRuntime {
 					if (rec.target === member.name) this.assignedTasks.delete(id);
 				}
 			}
+			this.saveAssignedTasks();
 			this.broadcastMemberContexts(false);
 			this.options.onChange?.();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
@@ -1526,14 +1539,16 @@ export class StewardRuntime {
 		this.assertOpen(target.name);
 
 		// 若上级对已提交验收的成员发起 talk（例如打回修改），把其派出的 pending_review 任务恢复为 active。
-		let reactivated = false;
+		const reactivatedRecords: AssignedTaskRecord[] = [];
 		for (const rec of this.assignedTasks.values()) {
 			if (rec.target === target.name && rec.assigner === from && rec.state === "pending_review") {
 				rec.state = "active";
 				rec.reportedDone = false;
-				reactivated = true;
+				reactivatedRecords.push(rec);
 			}
 		}
+		const reactivated = reactivatedRecords.length > 0;
+		if (reactivated) this.saveAssignedTasks();
 		await this.syncMemberContext(target.name, reactivated);
 
 		this.emitViz({
@@ -1545,7 +1560,28 @@ export class StewardRuntime {
 			messageKind: "talk",
 			summary: cleanText,
 		});
-		void this.pool.insert(target.name, `[talk from ${fromLabel}]\n${cleanText}`).catch(() => {});
+
+		// 隔离任务的返工必须重新切回原 worktree 执行，绝不能在主目录里改文件。
+		const worktreeCandidate = (
+			reactivatedRecords.length > 0
+				? reactivatedRecords
+				: this.assignedTasksOf(target.name).filter((rec) => rec.assigner === from && rec.state === "active")
+		)
+			.map((rec) => ({ rec, wt: this.worktreeOf(rec.taskId) }))
+			.find((item): item is { rec: AssignedTaskRecord; wt: WorktreeRecord } => Boolean(item.wt && existsSync(item.wt.path)));
+
+		const talkMessage = `[talk from ${fromLabel}]\n${cleanText}`;
+		if (worktreeCandidate && this.pool.memberDir(target.name) !== worktreeCandidate.wt.path) {
+			const { rec, wt } = worktreeCandidate;
+			const reworkPending: QueuedTask = {
+				...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, true),
+				reworkPrompt: talkMessage,
+				reworkWorktree: wt,
+			};
+			void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+		} else {
+			void this.pool.insert(target.name, talkMessage).catch(() => {});
+		}
 		this.options.onChange?.();
 		return {
 			ok: true,
@@ -1583,12 +1619,38 @@ export class StewardRuntime {
 		const actorLabel = actor === "boss" ? "boss" : this.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.paths, cleanId);
 
-		// 从活跃任务表移除。
+		// 从活跃任务表移除并持久化。
 		this.assignedTasks.delete(cleanId);
+		this.saveAssignedTasks();
 
-		// 若该任务仍在执行队列中且被取消，中止在途执行。
+		// 若该任务仍在执行队列中且被取消，立刻中止后台执行并等待释放写锁与 worktree。
+		const wasConcurrent = this.concurrentTasks.delete(cleanId);
 		if (outcome === "cancelled" && pendingJob) {
+			const runningThisTask =
+				!wasConcurrent &&
+				(this.tracker.get(target)?.taskId === cleanId || this.writers.get(cleanId) === target);
+			const taskPromise = this.taskPromises.get(cleanId);
 			pendingJob.cancellation.abort();
+			this.pending.delete(cleanId);
+			if (!this.stopped && !this.closing) {
+				for (const entry of this.waitBarriers.notifyCancelled(new Set([cleanId]))) {
+					if (entry.owner === "boss") {
+						this.deliverBossDirect(entry.text, false);
+					} else {
+						this.deliverMemberDirect(entry.owner, entry.text, { from: "steward" });
+					}
+				}
+			}
+			if (runningThisTask) {
+				await this.pool.abort(target).catch(() => {});
+			}
+			if (taskPromise) {
+				await Promise.race([
+					taskPromise.catch(() => {}),
+					new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+				]);
+			}
+		} else if (wasConcurrent && pendingJob) {
 			this.pending.delete(cleanId);
 		}
 		if (this.options.sessionId && !this.pending.has(cleanId)) {
@@ -1697,6 +1759,41 @@ export class StewardRuntime {
 		if (this.bossLiveState === state) return;
 		this.bossLiveState = state;
 		this.broadcastMemberContexts(false);
+	}
+
+	/** 启动时从 `.pi/steward/assigned-tasks.json` 恢复尚未结单（含 pending_review）的任务账本。 */
+	private loadAssignedTasks(): void {
+		try {
+			if (!existsSync(this.paths.assignedTasks)) return;
+			const raw = JSON.parse(readFileSync(this.paths.assignedTasks, "utf8")) as {
+				version?: number;
+				tasks?: AssignedTaskRecord[];
+			};
+			if (raw?.version !== 1 || !Array.isArray(raw.tasks)) return;
+			for (const entry of raw.tasks) {
+				if (!entry || typeof entry.taskId !== "string" || typeof entry.target !== "string") continue;
+				if (!this.assignedTasks.has(entry.taskId)) {
+					this.assignedTasks.set(entry.taskId, entry);
+				}
+			}
+		} catch {
+			// 账本损坏不阻塞启动。
+		}
+	}
+
+	/** 持久化所有未结单任务账本（跨重启保留 pending_review 与 active 状态，直至 finish_task 结单）。 */
+	private saveAssignedTasks(): void {
+		if (this.closing) return;
+		try {
+			withStateLock(this.paths, () => {
+				writeJsonAtomic(this.paths.assignedTasks, {
+					version: 1,
+					tasks: [...this.assignedTasks.values()],
+				});
+			});
+		} catch {
+			// 旁路持久化失败不阻断当前流程。
+		}
 	}
 
 	/** 读取某成员名下尚未 `finish_task` 结单的所有任务。 */
@@ -1838,6 +1935,7 @@ export class StewardRuntime {
 			reportPath,
 			createdAt: Date.now(),
 		});
+		this.saveAssignedTasks();
 
 		this.emitViz({
 			kind: "message",
@@ -1851,10 +1949,32 @@ export class StewardRuntime {
 		});
 
 		if (concurrentNonWrite) {
-			// 非写角色（部长 / 审查 / 规划）支持多任务并行激活：直接同步状态块并唤醒，不堵串行队列，彻底消除 AB-BA 死锁。
+			// 非写角色（部长 / 审查 / 规划）支持多任务并行激活：
+			// 同步登记到 pending 与 tasks.json（保证 wait / 兜底回执 / 重载均能感知），同时不堵串行队列消除 AB-BA 死锁。
+			const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files);
+			this.pending.set(taskId, pendingTask);
+			this.concurrentTasks.add(taskId);
+			if (this.options.sessionId) {
+				this.releaseTaskSession ??= lockTaskSession(this.paths, this.options.sessionId);
+				const { cancellation: _cancellation, ...stored } = pendingTask;
+				updateTasks(this.paths, (tasks) => (
+					tasks.some((t) => t.taskId === taskId)
+						? tasks
+						: [...tasks, { ...stored, sessionId: this.options.sessionId!, taskId }]
+				));
+			}
 			await this.syncMemberContext(target, true);
-			const triggerText = messageFrom(opts.sender ?? fromLabel, `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`);
-			void this.pool.insert(target, triggerText).catch(() => {});
+			if (!this.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {
+				return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+			}
+			if (!this.taskQueues.has(target)) {
+				// 同步状态块期间前序回合恰好已结束：无缝退回常规队列执行，避免任务悬空。
+				this.concurrentTasks.delete(taskId);
+				void this.queueTask(taskId, pendingTask, reportPath).catch(() => {});
+			} else {
+				const triggerText = messageFrom(opts.sender ?? fromLabel, `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`);
+				void this.pool.insert(target, triggerText).catch(() => {});
+			}
 			this.options.onChange?.();
 			return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
 		}
@@ -2006,15 +2126,18 @@ export class StewardRuntime {
 				reportPath,
 				createdAt: Date.now(),
 			});
+			this.saveAssignedTasks();
 		}
 		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
 			.then(() => this.executeTaskBody(taskId, pending, reportPath))
 			.finally(() => {
 				if (this.pending.get(taskId) === pending) this.pending.delete(taskId);
+				if (this.taskPromises.get(taskId) === tracked) this.taskPromises.delete(taskId);
 				if (this.taskQueues.get(target) === tracked) this.taskQueues.delete(target);
 				this.draining.delete(tracked);
 			});
 		this.draining.add(tracked);
+		this.taskPromises.set(taskId, tracked);
 		this.taskQueues.set(target, tracked);
 		return tracked;
 	}
@@ -2111,7 +2234,7 @@ export class StewardRuntime {
 		}
 		if (!active() || this.closing) return undefined;
 		if (this.worktrees.isBound(target)) await this.releaseWorktree(target);
-		while (active() && this.isWriteTask(target) && !pending.isolate && this.mainWriter) {
+		while (active() && this.isWriteTask(target) && !pending.isolate && !pending.reworkWorktree && this.mainWriter) {
 			await this.mainWriter;
 		}
 		this.reload();
@@ -2120,8 +2243,8 @@ export class StewardRuntime {
 
 		const prior = pending.started;
 		const savedCheckout = prior?.worktree;
-		const existing = pending.resuming && (!prior || savedCheckout) ? this.worktreeOf(taskId) : undefined;
-		if (savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
+		const existing = pending.reworkWorktree ?? (pending.resuming && (!prior || savedCheckout) ? this.worktreeOf(taskId) : undefined);
+		if (!pending.reworkWorktree && savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
 			throw new Error(`无法恢复原任务的 worktree：${savedCheckout.path}`);
 		}
 		const startedAt = prior?.at ?? Date.now();
@@ -2131,7 +2254,7 @@ export class StewardRuntime {
 		let isolation: ReturnType<StewardRuntime["isolateFor"]> = { isolation: false, reason: "" };
 		let releaseMainWriter: (() => void) | undefined;
 		if (this.isWriteTask(target) || existing) {
-			const verdict = this.isolationVerdict(target, Boolean(pending.isolate));
+			const verdict = this.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree));
 			this.writers.set(taskId, target);
 			if (existing || (!prior && verdict.isolation)) {
 				isolation = this.isolateFor(taskId, target, verdict, existing);
@@ -2162,6 +2285,12 @@ export class StewardRuntime {
 		member: Member,
 		prior: TaskStart | undefined,
 	): { prompt: string; nextSnapshot: SnapshotMemory } {
+		if (pending.reworkPrompt) {
+			return {
+				prompt: pending.reworkPrompt,
+				nextSnapshot: { generation: member.generation ?? 1 },
+			};
+		}
 		const trigger = prior
 			? `继续原任务 ${taskId}（先核对中断前的操作结果，完整任务与背景见下方最新状态块 [TASKS]）`
 			: `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`;
@@ -2202,9 +2331,11 @@ export class StewardRuntime {
 		if (assigned && !error) {
 			assigned.state = "pending_review";
 			if (reply.trim()) assigned.lastReportText = reply;
+			this.saveAssignedTasks();
 		} else if (assigned && error) {
 			// 执行异常失败：保留在任务表待上级处理或 cancel，记下错误。
 			assigned.lastReportText = `失败：${error}`;
+			this.saveAssignedTasks();
 		}
 		void this.syncMemberContext(target, true).catch(() => {});
 
@@ -2360,6 +2491,7 @@ export class StewardRuntime {
 			if (assigned) {
 				assigned.state = "active";
 				if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
+				this.saveAssignedTasks();
 			}
 			await this.syncMemberContext(target, true);
 			if (isolation.isolation) await this.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
@@ -2400,6 +2532,9 @@ export class StewardRuntime {
 			}
 			this.writers.delete(taskId);
 			releaseMainWriter?.();
+			if (cancellation.signal.aborted && !this.stopped && this.tracker.get(target)?.taskId === taskId) {
+				this.tracker.finish(target, "cancelled");
+			}
 		}
 		if (!active()) return;
 		this.settleTaskOutcome({
@@ -2417,6 +2552,31 @@ export class StewardRuntime {
 			cleanupWarning,
 			retries,
 		});
+		// 结算搭车在本次非写回合上的其他并行任务（未自行 report(done) 时生成兜底报告与回执）。
+		for (const otherId of [...this.concurrentTasks]) {
+			const otherPending = this.pending.get(otherId);
+			if (!otherPending || otherPending.target !== target) continue;
+			this.concurrentTasks.delete(otherId);
+			this.pending.delete(otherId);
+			if (otherPending.cancellation.signal.aborted || this.closing || this.stopped) continue;
+			const otherAssigned = this.assignedTasks.get(otherId);
+			const otherReportPath = otherAssigned?.reportPath ?? reportFile(this.paths, otherId);
+			this.settleTaskOutcome({
+				taskId: otherId,
+				pending: otherPending,
+				reportPath: otherReportPath,
+				startedAt: otherAssigned?.createdAt ?? otherPending.acceptedAt,
+				memberRole,
+				memberDepartment,
+				memberModel,
+				beforeUsage: this.usageOf(target),
+				isolation: { isolation: false, reason: "" },
+				beforeMainTree: undefined,
+				outcome,
+				cleanupWarning: undefined,
+				retries: 0,
+			});
+		}
 	}
 
 	private notifyStuck(status: MemberStatus): void {
@@ -2595,6 +2755,17 @@ export class StewardRuntime {
 			linkedTask.state = "pending_review";
 			linkedTask.lastReportText = event.text;
 			linkedTask.reportedDone = true;
+			this.saveAssignedTasks();
+			if (event.taskId && this.concurrentTasks.delete(event.taskId)) {
+				this.pending.delete(event.taskId);
+				if (this.options.sessionId) {
+					try {
+						updateTasks(this.paths, (tasks) => tasks.filter((t) => t.taskId !== event.taskId));
+					} catch {
+						// 账本清理失败不阻断交卷投递。
+					}
+				}
+			}
 			void this.syncMemberContext(sender.name, true).catch(() => {});
 		}
 

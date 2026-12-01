@@ -1151,14 +1151,40 @@ export class RackPool implements Host {
 		const promptId = this.nextPromptId();
 		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
 		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name, maxDurationMs);
-		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
-		try {
-			await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId }, ackTimeoutMs);
-		} catch (error) {
-			// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
-			this.releasePrompt(promptId, undefined, (error as Error).message);
+		let aborted = false;
+		const onAbort = () => {
+			aborted = true;
+			this.releasePrompt(promptId, undefined, "cancelled");
+			void this.abort(name).catch(() => {});
+		};
+		if (signal) {
+			if (signal.aborted) {
+				onAbort();
+			} else {
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
 		}
-		const settled = await wait;
+		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
+		if (!aborted) {
+			try {
+				await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId }, ackTimeoutMs);
+			} catch (error) {
+				// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
+				this.releasePrompt(promptId, undefined, (error as Error).message);
+			}
+		}
+		let settled: PromptSettlement;
+		try {
+			settled = await wait;
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
+		if (aborted) {
+			if (this.racks) {
+				await this.abort(name).catch(() => {});
+			}
+			return { status: "failed", text: "", error: "cancelled" };
+		}
 		if (settled.timedOut) {
 			// 超时后主动中止后台会话，避免前台已判失败/释放 worktree 而后台仍在运行。
 			if (this.racks) {
