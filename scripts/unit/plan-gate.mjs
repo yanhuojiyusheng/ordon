@@ -493,6 +493,249 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * 起一个装着真扩展的假 pi，只为了用 `cmd:steward` 驱动 hire 子命令（跟随 plan-gate 既有驱动方式）。
+ */
+async function hireHarness(tag) {
+	const { default: install } = await load("extension/steward.js");
+	const handlers = new Map();
+	const heard = [];
+	const fakePi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+		appendEntry: () => {},
+		sendMessage: () => {},
+		sendUserMessage: () => {},
+	};
+	install(fakePi);
+	const { dir, paths } = freshProject(tag);
+	// 预置一个直属部长：团队非空时「招完仍小于 10 人」免审批（第一批空团队必审批，会把用例卡在弹窗上）。
+	const baseTeam = loadTeam(paths);
+	const w0 = { name: "w0", codename: "沈括", role: "manager", department: "", persona: "", createdAt: new Date().toISOString() };
+	saveTeam(paths, { ...baseTeam, members: { ...baseTeam.members, w0 } });
+	const ctx = {
+		cwd: dir,
+		hasUI: false,
+		ui: {
+			confirm: async () => true,
+			notify: (text) => heard.push(text),
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+			input: async () => undefined,
+			select: async (_title, choices) => choices[0],
+		},
+		sessionManager: { getBranch: () => [] },
+	};
+	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+	// 真 runtime 的招人调用必须能被观测：参数层应当拦住，绝不能让 runtime.hire 落地（它会写花名册/建部门）。
+	// 直接打补丁到原型上，install(fakePi) 内部 new 出来的 runtime 与本文件是同一个类对象。
+	const hires = [];
+	const originalHire = StewardRuntime.prototype.hire;
+	// 必须原样转发全部实参：`hire(inputs, applicant)` 的第二参丢了会绕开主管授权校验。
+	StewardRuntime.prototype.hire = function (...args) {
+		const inputs = args[0] ?? [];
+		hires.push(inputs.map((i) => `${i.name}@${i.department ?? ""}`).join(","));
+		return originalHire.apply(this, args);
+	};
+	const counts = () => {
+		const team = loadTeam(paths);
+		const members = Object.keys(team.members).sort();
+		const departments = [...new Set(Object.values(team.members).map((m) => m.department))].sort();
+		return { members, departments };
+	};
+	const baseline = counts();
+	/** 一次被拒的 hire：`runtime.hire` 零调用 + 花名册成员与部门集合零变化（不只看 parse 抛没抛）。 */
+	const assertNoWrite = (where, before = baseline) => {
+		assert(hires.length === 0, `${where}：参数层被拒时不得调用 runtime.hire（实际 ${hires.length} 次：${hires.join(" | ")}）`);
+		const now = counts();
+		assert(now.members.join(",") === before.members.join(","), `${where}：team.json 成员不得新增/改名（${before.members.join(",")} -> ${now.members.join(",")}）`);
+		assert(now.departments.join(",") === before.departments.join(","), `${where}：team.json 部门不得新增（${before.departments.join(",")} -> ${now.departments.join(",")}）`);
+	};
+	const hire = (args) => {
+		hires.length = 0;
+		return handlers.get("cmd:steward")(`hire ${args}`, ctx);
+	};
+	const members = () => Object.keys(loadTeam(paths).members);
+	const cleanup = () => {
+		StewardRuntime.prototype.hire = originalHire;
+		rmSync(dir, { recursive: true, force: true });
+	};
+	return { hire, members, heard, paths, counts, baseline, hires, assertNoWrite, cleanup };
+}
+
+await check("hire 参数：`--部门 AI Infra` 不得把 `Infra` 静默招成幽灵成员（宋禾 P1）", async () => {
+	const h = await hireHarness("hire-dept-space");
+	await h.hire("w1:阿岩 --部门 AI Infra");
+	const last = h.heard.at(-1) ?? "";
+	assert(last.includes("空格"), `多词部门名要给出可操作的提示：${last}`);
+	assert(last.includes('--部门 "'), `提示要说明无歧义的写法（引号形式）：${last}`);
+	const after = h.members();
+	assert(!after.includes("Infra"), `花名册不得出现幽灵成员 Infra：${after.join(",") || "(空)"}`);
+	assert(!readFileSync(h.paths.team, "utf8").includes("Infra"), "team.json 里也不许有 Infra");
+	assert(after.length === 1 && after[0] === "w0", `被拒绝的参数不招任何人：${after.join(",") || "(空)"}`);
+	assert(readFileSync(h.paths.team, "utf8").includes("沈括"), "预置部长必须还在");
+	h.cleanup();
+});
+
+await check("hire 参数：`--dept docs extra` 不得把 `extra` 静默招成幽灵成员", async () => {
+	const h = await hireHarness("hire-dept-extra");
+	await h.hire("w2:小满 --dept docs extra");
+	const last = h.heard.at(-1) ?? "";
+	assert(last.includes("空格") && last.includes('--dept "'), `--dept 多词同样要报错并给出写法：${last}`);
+	const after = h.members();
+	assert(!after.includes("extra"), `花名册不得出现幽灵成员 extra：${after.join(",") || "(空)"}`);
+	assert(after.length === 1 && after[0] === "w0", `被拒绝的参数不招任何人：${after.join(",") || "(空)"}`);
+	h.cleanup();
+});
+
+await check("hire 参数：`--部门=docs` 与引号形式把整段名字解析成部门名", async () => {
+	const h = await hireHarness("hire-dept-inline");
+	await h.hire("w3:阿澈 --部门=docs");
+	assert(h.members().includes("w3"), `等号形式应当招成功：${h.heard.at(-1)}`);
+	const w3 = loadTeam(h.paths).members.w3;
+	assert(w3?.department === "docs", `等号形式应解析成 docs：${w3?.department}`);
+	assert(!h.members().includes("--部门=docs"), `不得出现 --部门=docs 这类怪名：${h.members().join(",")}`);
+	await h.hire('w4:阿黎 --部门 "AI Infra"');
+	const w4 = loadTeam(h.paths).members.w4;
+	assert(w4?.department === "AI Infra", `引号形式应把空格保留在部门名里：${w4?.department}`);
+	assert(!h.members().includes("Infra"), `引号形式同样不许拆出 Infra：${h.members().join(",")}`);
+	h.cleanup();
+});
+
+await check("hire 参数：`--部门 \"\"` 与 `--部门 \"   \"` 空引号必须报错且花名册零新增", async () => {
+	const h = await hireHarness("hire-dept-empty-quote");
+	await h.hire('w1:阿岩 --部门 ""');
+	const empty = h.heard.at(-1) ?? "";
+	assert(empty.includes("只有空白") && empty.includes("不能是空的"), `空引号要明确报「引号里只有空白」：${empty}`);
+	assert(h.members().length === 1 && h.members()[0] === "w0", `空引号不得招人：${h.members().join(",")}`);
+	await h.hire('w2:小满 --部门 "   "');
+	const blank = h.heard.at(-1) ?? "";
+	assert(blank.includes("只有空白"), `全空白引号同样要报空：${blank}`);
+	assert(h.members().length === 1, `全空白引号不得招人：${h.members().join(",")}`);
+	await h.hire("w3:阿澈 --dept=");
+	const eqEmpty = h.heard.at(-1) ?? "";
+	assert(eqEmpty.includes("等号后面要写部门名"), `等号后空值要报缺值：${eqEmpty}`);
+	assert(h.members().length === 1, `等号空值不得招人：${h.members().join(",")}`);
+	h.cleanup();
+});
+
+await check("hire 参数：三种重复指定（裸写 / 跨别名 / 等号+裸写）报错且 runtime.hire 零调用、team.json 零新增", async () => {
+	const h = await hireHarness("hire-dept-dup");
+	await h.hire("w1:阿岩 --部门 docs --部门 AI");
+	assert((h.heard.at(-1) ?? "").includes("只能指定一次"), `裸写重复要报错：${h.heard.at(-1)}`);
+	h.assertNoWrite("裸写重复");
+	await h.hire("w2:小满 --dept docs --部门 AI");
+	assert((h.heard.at(-1) ?? "").includes("只能指定一次"), `跨别名重复要报错：${h.heard.at(-1)}`);
+	h.assertNoWrite("跨别名重复");
+	await h.hire("w3:阿澈 --部门=docs --部门 AI");
+	assert((h.heard.at(-1) ?? "").includes("只能指定一次"), `等号+裸写重复要报错：${h.heard.at(-1)}`);
+	h.assertNoWrite("等号+裸写重复");
+	assert(h.members().length === 1, `重复指定不得招人：${h.members().join(",")}`);
+	// 空部门名不得被误判成「已设置过」：先 `--部门 ""` 报空，再单独指定一次应当正常招人。
+	await h.hire('w4:阿黎 --部门 "AI Infra"');
+	const w4 = loadTeam(h.paths).members.w4;
+	assert(w4?.department === "AI Infra", `只指定一次应招成功：${h.heard.at(-1)}`);
+	h.cleanup();
+});
+
+await check("hire 参数：七种非法写法（缺值/空引号/选项当值/重复）全部拒绝且 runtime.hire 零调用、team.json 零新增", async () => {
+	const h = await hireHarness("hire-dept-zero-write");
+	const cases = [
+		["--部门 缺值", "w1:阿岩 --部门", "后面要写部门名"],
+		["--部门= 空值", "w2:小满 --部门=", "等号后面要写部门名"],
+		['--部门 "" 空引号', 'w3:阿澈 --部门 ""', "只有空白"],
+		['--部门 "   " 全空白引号', 'w4:阿黎 --部门 "   "', "只有空白"],
+		['--部门 "AI Infra 未闭合引号', 'w5:阿澜 --部门 "AI Infra', "引号没有闭合"],
+		["--部门 --dept 选项当值", "w6:阿柏 --部门 --dept docs", "不是另一个选项"],
+		["--部门=--dept 选项当值", "w7:阿湛 --部门=--dept", "不是另一个选项"],
+	];
+	for (const [label, args, expectText] of cases) {
+		await h.hire(args);
+		const last = h.heard.at(-1) ?? "";
+		assert(last.includes(expectText), `${label} 的报错文案要含「${expectText}」：${last}`);
+		h.assertNoWrite(label);
+		assert(h.members().length === 1, `${label} 不得招人：${h.members().join(",")}`);
+	}
+	h.cleanup();
+});
+
+await check("hire 参数：等号形式（`--部门=docs w1:阿岩`）不得把后面的游离词当成员，裸写同样报歧义", async () => {
+	const h = await hireHarness("hire-dept-bounded");
+	// 合法：成员写在 --部门 之前（等号形式省掉一跳，但语义与裸写一致）。
+	await h.hire("w1:阿岩 --部门=docs");
+	assert(h.members().includes("w1"), `等号形式应当招成功：${h.heard.at(-1)}`);
+	assert(loadTeam(h.paths).members.w1?.department === "docs", `等号形式部门名应为 docs：${loadTeam(h.paths).members.w1?.department}`);
+	// 等号形式不是边界凭证：`--部门=docs w2:小满` 里 w2 归属未知，必须报错且零写入（P1 幽灵成员同类）。
+	const beforeInline = h.counts();
+	await h.hire("w2:小满 --部门=docs w3:阿黎");
+	const inlineTrail = h.heard.at(-1) ?? "";
+	assert(inlineTrail.includes("空格") && inlineTrail.includes("引号"), `等号形式后的游离词要报歧义并给写法：${inlineTrail}`);
+	h.assertNoWrite("等号形式后跟成员", beforeInline);
+	assert(!h.members().includes("w2") && !h.members().includes("w3"), `等号形式被拒不得招人：${h.members().join(",")}`);
+	// 裸写没有边界，同样报歧义并给写法（且账本零新增）。
+	const before = h.counts();
+	await h.hire("w4:阿澈 --部门 docs w5:阿黎");
+	const bare = h.heard.at(-1) ?? "";
+	assert(bare.includes("空格") && bare.includes('--部门 "'), `裸写多词要报歧义并给写法：${bare}`);
+	h.assertNoWrite("裸写多词", before);
+	assert(!h.members().includes("w4") && !h.members().includes("w5"), `裸写被拒不得招人：${h.members().join(",")}`);
+	// 引号形式仍是唯一能带空格的合法写法（成员在前）。
+	await h.hire('w6:阿澜 --部门="AI Infra"');
+	const w6 = loadTeam(h.paths).members.w6;
+	assert(w6?.department === "AI Infra", `等号+引号形式应把空格保留在部门名里：${w6?.department}`);
+	assert(!h.members().includes("Infra"), `等号+引号形式不许拆出 Infra：${h.members().join(",")}`);
+	// 别名、无部门两种合法写法不得被这次收窄误伤。
+	await h.hire("w7:阿漠 --dept=docs");
+	assert(loadTeam(h.paths).members.w7?.department === "docs", `--dept= 别名应当继续可用：${loadTeam(h.paths).members.w7?.department}`);
+	await h.hire("w8:阿洞");
+	assert(loadTeam(h.paths).members.w8?.department === "", `不写部门的成员应当继续可用：${JSON.stringify(loadTeam(h.paths).members.w8?.department)}`);
+	h.cleanup();
+});
+
+await check("hire 参数：等号形式的游离词（`--部门=AI Infra` / `--部门=docs extra`）不得招成幽灵成员（真扩展零写入）", async () => {
+	const h = await hireHarness("hire-dept-inline-trail");
+	// 宋禾 P1 原案：`--部门=AI Infra` 会把 `Infra` 招成成员并挂上部门 "AI"。
+	const beforeSpace = h.counts();
+	await h.hire("w1:阿岩 --部门=AI Infra");
+	const space = h.heard.at(-1) ?? "";
+	assert(space.includes("空格") && space.includes("引号"), `等号+空格部门名要报歧义并给引号写法：${space}`);
+	h.assertNoWrite("等号 + AI Infra", beforeSpace);
+	const afterSpace = h.members();
+	assert(!afterSpace.includes("Infra") && !afterSpace.includes("w1"), `不得招出幽灵成员：${afterSpace.join(",")}`);
+	assert(afterSpace.length === 1 && afterSpace[0] === "w0", `被拒的参数不招任何人：${afterSpace.join(",") || "(空)"}`);
+	// `--部门=docs extra` 同理：`extra` 归属未知。
+	const beforeExtra = h.counts();
+	await h.hire("w2:小满 --部门=docs extra");
+	const extra = h.heard.at(-1) ?? "";
+	assert(extra.includes("空格") && extra.includes("引号"), `等号 + 游离词要报歧义：${extra}`);
+	h.assertNoWrite("等号 + extra", beforeExtra);
+	assert(!h.members().includes("extra") && !h.members().includes("w2"), `不得招出 extra：${h.members().join(",")}`);
+	assert(!readFileSync(h.paths.team, "utf8").includes("extra"), "team.json 里也不许有 extra");
+	// 引号形式必须招成功，部门名逐字节正确。
+	await h.hire('w3:阿澈 --部门="AI Infra"');
+	const w3 = loadTeam(h.paths).members.w3;
+	assert(w3?.department === "AI Infra", `引号形式部门名必须逐字节是 AI Infra：${JSON.stringify(w3?.department)}`);
+	assert(h.members().includes("w3") && !h.members().includes("Infra"), `引号形式只招 w3：${h.members().join(",")}`);
+	h.cleanup();
+});
+
+await check("hire 参数：`--部门 --dept` / `--部门=--dept` 不得把另一个选项当部门名", async () => {
+	const h = await hireHarness("hire-dept-opt-as-name");
+	await h.hire("w1:阿岩 --部门 --dept docs");
+	assert((h.heard.at(-1) ?? "").includes("不是另一个选项"), `紧跟另一个选项要报错：${h.heard.at(-1)}`);
+	h.assertNoWrite("裸写后紧跟选项");
+	assert(h.members().length === 1, `不得把 --dept 当部门名招人：${h.members().join(",")}`);
+	await h.hire("w2:小满 --部门=--dept");
+	assert((h.heard.at(-1) ?? "").includes("不是另一个选项"), `等号形式紧跟选项同样报错：${h.heard.at(-1)}`);
+	h.assertNoWrite("等号后紧跟选项");
+	assert(h.members().length === 1, `等号形式不得招人：${h.members().join(",")}`);
+	h.cleanup();
+});
+
 await check("注入：已有确认计划的空团队仍需组队", () => {
 	const { dir } = freshProject("plan-empty-team");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });

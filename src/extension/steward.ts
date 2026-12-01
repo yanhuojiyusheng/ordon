@@ -19,6 +19,7 @@ import {
 	handleRecallCommand,
 	handleSwitchCommand,
 	handleWorktreeCommand,
+	HIRE_USAGE,
 	parseHireArgs,
 	renderRoster,
 } from "./commands.js";
@@ -261,10 +262,20 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		case "hire": {
 			if (!rest[0]) {
-				ctx.ui.notify("用法：/steward hire <name>[:codename] ... [--部门 d]", "warning");
+				ctx.ui.notify(HIRE_USAGE, "warning");
 				return;
 			}
-			const result = await runtime.hire(parseHireArgs(rest));
+			// 参数写错（例如部门名带空格被拆成别人的名字）要在招人之前就拦住：
+			// 抛给 runtime.hire 只会得到一句难读的 `invalid member name`，花名册已经脏了。
+			// usage 只有 commands.ts 里那一份常量，这里不重复写。
+			let inputs: ReturnType<typeof parseHireArgs>;
+			try {
+				inputs = parseHireArgs(rest);
+			} catch (error) {
+				ctx.ui.notify(`${(error as Error).message}\n${HIRE_USAGE}`, "warning");
+				return;
+			}
+			const result = await runtime.hire(inputs);
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}

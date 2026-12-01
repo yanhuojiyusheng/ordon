@@ -7,16 +7,122 @@ import { withDialogGuard } from "../tui/dialog.js";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import type { StewardCommandDeps } from "./steward.js";
 
-/** 解析 `/steward hire w1:阿岩 w2:小满 --部门 docs`。 */
+/** `/steward hire` 的参数用法：**唯一一份**，命令入口与参数报错共用（不要在 steward.ts 再写一遍）。 */
+export const HIRE_USAGE =
+	'用法：/steward hire <name>[:codename] ... [--部门 d | --部门 "带空格的名称"]（成员参数一律写在 --部门 之前：裸写与等号形式都不认后面的游离词；带空格的部门名请用引号）';
+
+/** 命令行参数写错时的可读错误：调用方包成 notify，而不是当成招人失败。 */
+export class HireArgsError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "HireArgsError";
+	}
+}
+
+/**
+ * 解析 `/steward hire w1:阿岩 w2:小满 --部门 docs`。
+ *
+ * 部门名允许空格（`assertDepartmentName()` 只拒空/换行/制表符/超 24 字），但
+ * `/steward` 这一路按空白切参数（`parseStewardCommand()` 用 `text.split(/\s+/)`），
+ * 所以 `--部门 AI Infra` 的 `Infra` 分不出是「名字后半截」还是「下一个成员」——
+ * 旧实现把它当成员招进了花名册（宋禾 P1 的幽灵成员 `Infra` / `extra`）。
+ *
+ * 选 B：裸写多个词直接报错、花名册零新增，只接受两种无歧义写法——
+ * ① 单个词的部门名，且**成员参数写在它前面**（`hire w1:阿岩 --部门 docs`）；
+ * ② 用引号把整段名字括起来（`--部门 "AI Infra"`，引号原样留在 token 里，按引号跨 token 拼回）。
+ * 等号形式（`--部门=docs`）同样只取一个 token 作部门名；它**不是**边界凭证——
+ * `--部门=AI Infra`、`--部门=docs w1:阿岩` 里后面的词同样归属未知，必须报错。
+ * 裸写与等号后面都不允许再跟游离词（同一个 `assertBareBoundary` 把关）：
+ * `Infra` 之类被静默当成员招进花名册是宋禾 P1 的幽灵成员。
+ * 不做 A 的「join 到下个 `-` 开头 token」：成员参数如果写在 `--部门 docs w1:阿岩`
+ * 后面没有 `-` 可停，会被整段吞进部门名，等于换一类静默错。
+ */
 export function parseHireArgs(
 	args: string[],
 ): Array<{ name: string; codename?: string; role: Role; department?: string }> {
+	const DASH = /^(?:--部门|--dept)$/;
+	const INLINE = /^(?:--部门|--dept)=(.*)$/;
 	const out: Array<{ name: string; codename?: string; role: Role; department?: string }> = [];
 	let department = "";
+	// 单独用布尔记「部门名是否已指定」：`department === ""` 是「还没写」还是「写了个空的」，
+	// 靠值判断会漏掉后者，重复指定就会静默覆盖前一个（`--部门 a --部门 b` 只认 b）。
+	let departmentSet = false;
+	const assertSingleDepartment = (flag: string): void => {
+		if (departmentSet) {
+			throw new HireArgsError(`部门名只能指定一次：已经写了「${department}」，不能再写 ${flag}（重复指定会静默丢掉前一个）`);
+		}
+	};
+	/**
+	 * 从 start 处读一个部门名。裸写与等号形式都只取这一个 token；引号形式按引号跨 token 拼回。
+	 * 返回 `quoted` 供调用方判断「边界是否已经明确」（引号自带边界，后面的词归属明确）。
+	 */
+	const readDepartment = (flag: string, start: number, head: string): { value: string; next: number; quoted: boolean } => {
+		// 后面直接跟另一个选项（`--部门 --dept` / `--部门=--dept`）时绝不能把选项当部门名。
+		if (head.startsWith("-") && !(head[0] === '"' || head[0] === "'")) {
+			throw new HireArgsError(`${flag} 后面要写部门名（不是另一个选项）`);
+		}
+		// 引号形式：parseStewardCommand 不替用户去引号，`"` 会原样留在 token 里，
+		// 这里按引号把跨 token 的整段名字拼回来——这是命令行里唯一能带空格的写法。
+		const quote = head[0] === '"' || head[0] === "'" ? head[0] : "";
+		if (quote) {
+			const quoted = (value: string, next: number): { value: string; next: number; quoted: boolean } => {
+				const trimmed = value.trim();
+				if (!trimmed) throw new HireArgsError(`${flag} 的引号里只有空白，部门名不能是空的`);
+				return { value: trimmed, next, quoted: true };
+			};
+			// 整段名字都在这一个 token 里（`--部门 "AI"` 这种）。
+			if (head.length > 1 && head.endsWith(quote)) return quoted(head.slice(1, -1), start + 1);
+			const parts = [head.slice(1)];
+			for (let j = start + 1; j < args.length; j++) {
+				const raw = args[j] ?? "";
+				if (raw.endsWith(quote)) return quoted([...parts, raw.slice(0, -1)].join(" "), j + 1);
+				parts.push(raw);
+			}
+			throw new HireArgsError(`${flag} 的引号没有闭合`);
+		}
+		return { value: head.trim(), next: start + 1, quoted: false };
+	};
+	/**
+	 * 裸写且没加引号＝边界不明：后面的词可能是名字后半截、也可能是下一个成员，
+	 * 再往下吃就会招进幽灵成员（宋禾 P1），所以一律报错并给出两种合法写法。
+	 */
+	const assertBareBoundary = (flag: string, read: { next: number; quoted: boolean }, head: string): void => {
+		if (read.quoted) return;
+		const extra = args[read.next];
+		if (extra !== undefined && !extra.startsWith("-")) {
+			throw new HireArgsError(
+				`部门名「${[head, extra].join(" ")}…」带空格，后面的词会被当成新成员。请把成员参数写在 ${flag} 之前，或把名字用引号括起来：${flag} "…"`,
+			);
+		}
+	};
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i] ?? "";
-		if (arg === "--部门" || arg === "--dept") {
-			department = args[++i] ?? department;
+		const inline = INLINE.exec(arg);
+		if (inline) {
+			// 等号形式只省掉「读下一个 token」这一跳，边界判定与裸写完全一致：
+			// 部门名到空白结束，但后面的游离词仍归属未知（`--部门=AI Infra` / `--部门=docs w1:阿岩`），必须报错。
+			const flag = arg.slice(0, arg.indexOf("="));
+			assertSingleDepartment(flag);
+			const head = inline[1] ?? "";
+			if (!head.trim()) throw new HireArgsError(`${flag} 等号后面要写部门名`);
+			const read = readDepartment(flag, i, head);
+			if (!read.value) throw new HireArgsError(`${flag} 后面的部门名不能是空的`);
+			assertBareBoundary(flag, read, head);
+			department = read.value;
+			departmentSet = true;
+			i = read.next - 1;
+			continue;
+		}
+		if (DASH.test(arg)) {
+			assertSingleDepartment(arg);
+			const head = args[i + 1];
+			if (head === undefined) throw new HireArgsError(`${arg} 后面要写部门名`);
+			const rid = readDepartment(arg, i + 1, head);
+			if (!rid.value) throw new HireArgsError(`${arg} 后面的部门名不能是空的`);
+			assertBareBoundary(arg, rid, head);
+			department = rid.value;
+			departmentSet = true;
+			i = rid.next - 1;
 			continue;
 		}
 		const [name, codename] = arg.split(":");
