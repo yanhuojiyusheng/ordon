@@ -81,8 +81,37 @@ export function escapePromptPayload(text: string): string {
 
 /** 黑板注入上限：超出就截断并让 boss 自己去读文件。 */
 export const BOARD_MAX_CHARS = 800;
+/** 成员状态块里单条任务正文上限：超长时落盘到 `.pi/steward/tasks/<taskId>.md` 并指路。 */
+export const MEMBER_TASK_MAX_CHARS = 2400;
+/** 成员状态块里个人笔记上限。 */
+export const MEMBER_NOTES_MAX_CHARS = 1200;
 /** 每条活在 TEAM 行里只留一句话，够 boss 对上号就行。 */
 const TASK_LINE_MAX = 48;
+
+export type TaskLifecycleState = "active" | "queued" | "pending_review";
+
+export interface MemberTaskEntry {
+	taskId: string;
+	assigner: string;
+	assignerLabel: string;
+	state: TaskLifecycleState;
+	text: string;
+	taskFile?: string;
+	worktreeBranch?: string;
+}
+
+export interface MemberInjectInput {
+	member: Member;
+	team: Team;
+	statuses: MemberStatus[];
+	bossState?: string;
+	board?: string;
+	notes?: string;
+	facts?: string;
+	tasks: readonly MemberTaskEntry[];
+	/** 强制删老块并在最新位置重锚（如刚收到新任务或刚结单）。 */
+	reanchor?: boolean;
+}
 
 /** 一行文本压成一行并限长。 */
 function oneLine(text: string, limit = TASK_LINE_MAX): string {
@@ -147,7 +176,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		next.push("当前计划已取消。继续保持只读；要重启任务，先用 propose_plan 交新草案并等用户确认。");
 	} else if (!input.planned) {
 		next.push(
-			"草案期：hire / talk 被拦着，write / edit 也被拦。bash 还能用：命令一律套进只读沙箱跑（git log / rg / ls / pnpm typecheck 照常出结果，但写不动文件）。先把情况和资料摸清（先调研），然后出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan 交上去等用户确认。",
+			"草案期：hire / create_task 被拦着，write / edit 也被拦。bash 还能用：命令一律套进只读沙箱跑（git log / rg / ls / pnpm typecheck 照常出结果，但写不动文件）。先把情况和资料摸清（先调研），然后出编制计划——要谁、各干什么、分几步、怎么验收——调 propose_plan 交上去等用户确认。",
 		);
 	}
 	if (!input.cancelled && members.length === 0) {
@@ -165,7 +194,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
 		}
 	} else if (!input.cancelled && input.planned && running === 0) {
-		next.push("按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。");
+		next.push("按已确认的计划亲自执行或用 create_task 派活，验收结单（finish_task）后调用 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
 	// 没有任何要说的事：不注入，省下这一份的体积与缓存破坏。
@@ -242,7 +271,132 @@ export function buildStewardContext(input: InjectInput): string {
 	return buildStewardState(input)?.state ?? "";
 }
 
-/** 只有 boss 才需要看到状态块（成员有自己的角色 prompt）。 */
+/** 按成员角色与直属身份裁剪 `[TEAM]` 可见范围：
+ * - 部长（manager）：本部门全员 + 其他所有部门的现任部长；
+ * - 部门内普通成员：仅本部门全员（含本部门部长）；
+ * - 直属 boss 成员（department === ""）：其他直属 boss 成员 + 所有部门的现任部长。
+ * （boss 本身始终单独列在 `[TEAM]` 首行。）
+ */
+export function visibleTeamMembersFor(member: Member, team: Team): {
+	peers: Member[];
+	otherManagers: Member[];
+} {
+	const dept = (member.department ?? "").trim();
+	const all = Object.values(team.members);
+	const currentManagers = new Set(
+		team.departments.map((d) => d.manager).filter((name): name is string => Boolean(name && team.members[name])),
+	);
+
+	if (member.role === "manager" && dept) {
+		const peers = all.filter((m) => (m.department ?? "").trim() === dept).sort((a, b) => a.name.localeCompare(b.name));
+		const otherManagers = all
+			.filter((m) => m.name !== member.name && currentManagers.has(m.name) && (m.department ?? "").trim() !== dept)
+			.sort((a, b) => a.name.localeCompare(b.name));
+		return { peers, otherManagers };
+	}
+
+	if (!dept) {
+		const peers = all.filter((m) => !(m.department ?? "").trim()).sort((a, b) => a.name.localeCompare(b.name));
+		const otherManagers = all
+			.filter((m) => m.name !== member.name && currentManagers.has(m.name))
+			.sort((a, b) => a.name.localeCompare(b.name));
+		return { peers, otherManagers };
+	}
+
+	const peers = all.filter((m) => (m.department ?? "").trim() === dept).sort((a, b) => a.name.localeCompare(b.name));
+	return { peers, otherManagers: [] };
+}
+
+function formatVisiblePeer(m: Member, selfName: string, byStatus: Map<string, MemberStatus>): string {
+	const st = byStatus.get(m.name);
+	const state = st?.state ?? "idle";
+	const selfTag = m.name === selfName ? " (你)" : "";
+	const deptTag = m.department ? `/${m.department}` : "/boss直属";
+	const job = st?.taskId ? ` · ${st.taskId}` : "";
+	return `- ${m.codename}(${m.name})${selfTag} · ${m.role}${deptTag} · ${state}${job}`;
+}
+
+/**
+ * 拼出非 boss 成员的 `[STEWARD ACTIVE]` 动态状态块。
+ *
+ * 与 boss 共用 `LiveContext`：整个上下文里永远只留 1 份，新增/结单/改 board 时删老块并在最新位置重锚。
+ */
+export function buildMemberState(input: MemberInjectInput): StewardState {
+	const { member, team, statuses, tasks } = input;
+	const dept = (member.department ?? "").trim();
+	const byStatus = new Map(statuses.map((s) => [s.name, s]));
+	const activeCount = tasks.filter((t) => t.state === "active" || t.state === "pending_review").length;
+
+	const lines: string[] = [];
+	lines.push(`[STEWARD ACTIVE role=${member.role} dept=${dept || "boss直属"} tasks=${activeCount}]`);
+
+	const board = (input.board ?? "").trim();
+	if (board) {
+		const cut = board.length > BOARD_MAX_CHARS;
+		const shown = cut ? `${board.slice(0, BOARD_MAX_CHARS)}…` : board;
+		const hint = cut ? `\n（已截断，完整内容在 .pi/steward/board.md）` : "";
+		lines.push(`[BOARD]\n<board>\n${escapePromptPayload(shown)}${hint}\n</board>`);
+	}
+
+	const { peers, otherManagers } = visibleTeamMembersFor(member, team);
+	const teamLines: string[] = [`- boss · ${input.bossState ?? "idle"}`];
+	for (const p of peers) teamLines.push(formatVisiblePeer(p, member.name, byStatus));
+	if (otherManagers.length > 0) {
+		teamLines.push("其他部门部长：");
+		for (const mgr of otherManagers) teamLines.push(formatVisiblePeer(mgr, member.name, byStatus));
+	}
+	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
+
+	const notes = (input.notes ?? "").trim();
+	if (notes) {
+		const cut = notes.length > MEMBER_NOTES_MAX_CHARS;
+		const shown = cut ? `${notes.slice(0, MEMBER_NOTES_MAX_CHARS)}…` : notes;
+		const hint = cut ? `\n（已截断，完整笔记见 .pi/steward/notes/${member.name}.md）` : "";
+		lines.push(`[NOTES]\n<notes>\n${escapePromptPayload(shown)}${hint}\n</notes>`);
+	}
+
+	const facts = (input.facts ?? "").trim();
+	if (facts) {
+		lines.push(`[FACTS]\n${facts}`);
+	}
+
+	if (tasks.length === 0) {
+		lines.push("[TASKS]\n暂时无任务，可保持空闲（idle）。");
+	} else {
+		const taskBlocks = tasks.map((task) => {
+			const body = task.text.trim();
+			const cut = body.length > MEMBER_TASK_MAX_CHARS;
+			const shown = cut ? `${body.slice(0, MEMBER_TASK_MAX_CHARS)}…` : body;
+			const hint = cut && task.taskFile ? `\n（已截断，完整任务见 ${task.taskFile}）` : "";
+			const wt = task.worktreeBranch ? ` · worktree=${task.worktreeBranch}` : "";
+			return `### ${task.taskId} [${task.state}] from=${task.assignerLabel}${wt}\n<task>\n${escapePromptPayload(shown)}${hint}\n</task>`;
+		});
+		lines.push(`[TASKS]\n${taskBlocks.join("\n\n")}`);
+	}
+
+	const visibleAll = [...peers, ...otherManagers];
+	const scope = [
+		member.role,
+		dept,
+		input.bossState ?? "idle",
+		visibleAll.map((m) => {
+			const s = byStatus.get(m.name);
+			return `${m.name}:${m.role}:${s?.state ?? "idle"}:${s?.taskId ?? ""}`;
+		}).join(","),
+		shortHash(board),
+		shortHash(notes),
+		shortHash(facts),
+		tasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
+	].join("|");
+
+	return {
+		state: lines.join("\n"),
+		scope,
+		...(input.reanchor ? { reanchor: true } : {}),
+	};
+}
+
+/** 只有 boss 才需要看到 boss 版状态块（成员在 rack 侧注入 `buildMemberState`）。 */
 export function shouldInject(inMode: boolean): boolean {
 	return inMode;
 }

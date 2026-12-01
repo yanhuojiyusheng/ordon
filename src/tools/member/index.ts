@@ -1,4 +1,6 @@
 import { createWaitTool, type WaitRequest } from "../wait.ts";
+import { createMemberCreateTaskTool } from "./create-task.ts";
+import { createMemberFinishTaskTool } from "./finish-task.ts";
 import { createFireTool } from "./fire.ts";
 import { createHireTool } from "./hire.ts";
 import { createNoteTool } from "./note.ts";
@@ -10,20 +12,18 @@ export function createMemberTools(
 	tools: string[],
 	generation: number,
 	role: string | undefined,
+	department: string | undefined,
 	emit: EmitMemberEvent,
 	startWait: (request: WaitRequest) => void,
 ) {
-	const managerTools = tools.includes("talk")
-		? [
-			createTalkTool(generation, emit),
-			createHireTool(generation, emit),
-			createFireTool(generation, emit),
-			createNoteTool(generation, emit),
-		]
-		: [];
 	return [
-		...managerTools,
+		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit)] : []),
+		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit)] : []),
+		...(tools.includes("hire") ? [createHireTool(generation, emit)] : []),
+		...(tools.includes("fire") ? [createFireTool(generation, emit)] : []),
+		...(tools.includes("note") ? [createNoteTool(generation, emit)] : []),
+		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
-		...(tools.includes("report") ? [createReportTool(generation, role, emit)] : []),
+		...(tools.includes("report") ? [createReportTool(generation, role, department, emit)] : []),
 	];
 }

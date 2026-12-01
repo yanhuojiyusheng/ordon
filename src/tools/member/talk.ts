@@ -3,46 +3,83 @@ import { Type } from "typebox";
 import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ description: "成员名（name）" }),
-	task: Type.String({ description: "要它做什么，写清楚交付物与目标" }),
-	files: Type.Optional(Type.Array(Type.String(), { description: "相关入口文件或目录；系统会自动附带局部符号轮廓与行号" })),
-	context: Type.Optional(Type.String({ description: "已核实的背景、结论或接口约定，避免下属重复调研" })),
-	boundaries: Type.Optional(Type.String({ description: "操作边界与禁区（允许改哪里、禁止碰什么）" })),
-	verify: Type.Optional(Type.String({ description: "验收标准与验证命令" })),
-	isolate: Type.Optional(Type.Boolean({ description: "设为 true 时为写任务强制分配独立 git worktree（适用于交错派活，不必等主目录写者收工）" })),
+	target: Type.String({ description: "对话对象名（name、codename，或在允许时填 \"boss\"）" }),
+	text: Type.String({ description: "要发送的对话内容（提醒、沟通细节、追问或打回修改意见）" }),
 });
 
-export function createTalkTool(generation: number, emit: EmitMemberEvent) {
+function talkDocsFor(role: string | undefined, department: string | undefined): {
+	description: string;
+	promptSnippet: string;
+	promptGuidelines: string[];
+} {
+	const dept = (department ?? "").trim();
+	if (role === "manager") {
+		return {
+			description:
+				"日常对话、协作交流、提醒或打回修改（不建新任务，不阻塞队列，立刻唤醒对方）。作为部长，你只能 talk 给：boss、本部门成员、以及其他部门的现任部长；禁止越权 talk 外部门普通成员。正式派活请用 create_task。",
+			promptSnippet: "向 boss、本部门成员或其他部门部长发送非阻塞对话（不建工单）。",
+			promptGuidelines: [
+				"talk 只用于日常沟通、提醒、协作确认或打回修改；需要追踪交付与验收的正式派活请用 create_task。",
+				"可 talk 范围：boss、本部门全员、其他部门现任部长。",
+			],
+		};
+	}
+	if (!dept) {
+		return {
+			description:
+				"日常对话、协作交流或提问（不建新任务，不阻塞队列，立刻唤醒对方）。你是 boss 直属成员，可以 talk 给：boss、所有部门的现任部长、以及其他直属 boss 的同事；禁止直接 talk 部门内的普通成员。",
+			promptSnippet: "向 boss、各部门部长或其他直属同事发送非阻塞对话。",
+			promptGuidelines: [
+				"你是 boss 直属成员：可 talk 给 boss、各部门现任部长和其他直属同事。",
+				"正式汇报阶段进展、问题或交卷请用 report。",
+			],
+		};
+	}
+	return {
+		description:
+			`日常对话、协作交流或同步细节（不建新任务，不阻塞队列，立刻唤醒对方）。你是「${dept}」部门成员，只能 talk 给本部门同事和本部门部长，严禁直接 talk boss（也不可 talk 外部门人员）。向上级汇报进展、问题或交卷请用 report。`,
+		promptSnippet: `向「${dept}」本部门同事或部长发送非阻塞对话（禁止 talk boss）。`,
+		promptGuidelines: [
+			`只允许 talk 给「${dept}」本部门成员和本部门部长；严禁直接 talk boss。`,
+			"向部长汇报进展、阻塞或提交验收请用 report。",
+		],
+	};
+}
+
+export function createTalkTool(
+	generation: number,
+	role: string | undefined,
+	departmentOrEmit: string | undefined | EmitMemberEvent,
+	maybeEmit?: EmitMemberEvent,
+) {
+	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
+	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : maybeEmit!;
+	const docs = talkDocsFor(role, department);
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "talk",
 		label: "Talk",
-		description: "派活给本部门成员，或与其他在岗部长协作。使用成员名，建议附带 files/context/boundaries/verify。",
-		promptSnippet: "向本部门成员派活（带入口、已知结论、边界和验收），或与其他在岗部长协作。",
-		promptGuidelines: [
-			"派活尽量填全 files、context、boundaries 和 verify，让成员直接切入工作且无需中途反问。",
-			"请求编号表示已提交，前台另行发回受理结果，完工后再发回任务回执。",
-		],
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		promptGuidelines: docs.promptGuidelines,
 		parameters,
 		async execute(_id, params) {
+			const target = String(params.target ?? "").trim();
+			const text = String(params.text ?? "").trim();
+			if (!target) return refused("talk 的 target 不能为空");
+			if (!text) return refused("talk 的 text 不能为空");
 			const requestId = nextRequestId("talk");
 			if (!emit({
-				kind: "delegate",
+				kind: "talk",
 				requestId,
 				generation,
-				target: params.target,
-				task: params.task,
-				...(params.files ? { files: params.files } : {}),
-				...(params.context ? { context: params.context } : {}),
-				...(params.boundaries ? { boundaries: params.boundaries } : {}),
-				...(params.verify ? { verify: params.verify } : {}),
-				...(params.isolate ? { isolate: true } : {}),
+				target,
+				text,
 			})) {
-				return refused("前台没接住这条派活（连接已断），等它回来再试。");
+				return refused("前台没接住这条 talk（连接已断），等它回来再试。");
 			}
 			return {
-				// 前台还要查授权、查目标和排队，处理后会把结论发回部长会话。
-				content: [{ type: "text" as const, text: `已提交给前台（请求 ${requestId}）：派给 ${params.target}。处理结果会发回你的会话。` }],
-				details: { status: "submitted", requestId, target: params.target },
+				content: [{ type: "text", text: `已提交对话给 ${target}（请求 ${requestId}）。` }],
+				details: { status: "submitted", requestId, target },
 			};
 		},
 	});

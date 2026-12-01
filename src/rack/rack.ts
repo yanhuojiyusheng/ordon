@@ -26,14 +26,16 @@ import {
 	getAgentDir,
 	ModelRuntime,
 	SessionManager,
+	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
+import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { createMemberTools } from "../tools/member/index.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
-import { toolsForRole as defaultToolsForRole } from "./rack-protocol.ts";
+import { toolsForRole as defaultToolsForRole, type MemberContextBlock } from "./rack-protocol.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -81,8 +83,40 @@ interface SessionEntry {
 
 
 const sessions = new Map<string, SessionEntry>();
+/** 成员最新动态 `[STEWARD ACTIVE]` 块（由前台推入，不落盘，同 run 内冻结）。 */
+const memberContexts = new Map<string, FreshBlock | null>();
+const memberLive = new LiveContext();
 let closingSessions: Promise<void> | undefined;
 let inputClosed = false;
+
+function normalizeContextBlock(raw: unknown): FreshBlock | null {
+	if (!raw || typeof raw !== "object") return null;
+	const rec = raw as Partial<MemberContextBlock>;
+	if (typeof rec.state !== "string" || typeof rec.scope !== "string") return null;
+	return {
+		state: rec.state,
+		scope: rec.scope,
+		...(rec.reanchor === true ? { reanchor: true } : {}),
+	};
+}
+
+/** 为成员会话挂上与 boss 同源的 `LiveContext`：删除旧块，在最新位置重锚新块，同 run 内冻结保缓存。 */
+function createMemberContextExtension(name: string) {
+	return (pi: ExtensionAPI): void => {
+		pi.on("context_with_system", (event) => {
+			const fresh = memberContexts.get(name) ?? null;
+			const messages = memberLive.apply(name, event.messages, fresh);
+			// reanchor 是一次性信号：首次消费后立刻复位，避免同一 run 内后续工具轮重复重锚破坏缓存。
+			if (fresh?.reanchor) {
+				memberContexts.set(name, { state: fresh.state, scope: fresh.scope });
+			}
+			return { messages };
+		});
+		pi.on("agent_settled", () => memberLive.clear(name));
+		pi.on("session_compact", () => memberLive.clear(name));
+		pi.on("session_tree", () => memberLive.clear(name));
+	};
+}
 
 /** 按 agentDir 与配置文件时间戳复用 ModelRuntime，减少同 rack 内多次建会话的冷启动开销。 */
 let cachedModelRuntime: { key: string; promise: Promise<ModelRuntime> } | undefined;
@@ -392,11 +426,18 @@ async function openMemberSession(
 
 	const enableCodemode = cmd.codemode !== false;
 	const agentDir = getAgentDir();
+	if ("initialContext" in cmd) {
+		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
+	}
+	const extensionFactories = [
+		createMemberContextExtension(name),
+		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
+	];
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
 		// 员工侧开启 codemode 时关闭 models API（防止绕过角色模型分层并节省工具描述 token）。
-		...(enableCodemode ? { extensionFactories: [createCodemodeExtension({ models: false })] } : {}),
+		extensionFactories,
 		// 角色的规矩走 append system prompt（不是覆盖）：宿主那套工具说明书还留着，
 		// 我们的角色约束追加在后面。
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt
@@ -429,10 +470,12 @@ async function openMemberSession(
 		}
 	}
 
+	const department = typeof cmd.department === "string" ? cmd.department : "";
 	const customTools = createMemberTools(
 		tools,
 		generation,
 		role,
+		department,
 		(event) => send({ type: "event", name, event }),
 		(request) => {
 			const entry = requireSession(name);
@@ -653,6 +696,12 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true);
 				return;
 			}
+			case "context": {
+				const name = String(cmd.name);
+				memberContexts.set(name, normalizeContextBlock(cmd.context));
+				reply(id, true);
+				return;
+			}
 			case "prompt": {
 				const name = String(cmd.name);
 				const previous = sessions.get(name);
@@ -739,6 +788,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					entry.session.dispose();
 					entry.checkout?.db.close();
 					sessions.delete(name);
+					memberContexts.delete(name);
+					memberLive.clear(name);
 				});
 				reply(id, true, { detached: true });
 				return;
@@ -815,6 +866,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					entry.session.dispose();
 					entry.checkout?.db.close();
 					sessions.delete(name);
+					memberContexts.delete(name);
+					memberLive.clear(name);
 				});
 				reply(id, true);
 				return;

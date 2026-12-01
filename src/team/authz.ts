@@ -18,17 +18,19 @@ import { TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import { alignDepartments, checkDepartments, departmentBy, departmentOf, locateMember } from "./department.js";
 
-/** 管理动作的种类。`note` 与 `talk` 都要过，因为它们都能影响别人的上下文。 */
-export type Action = "hire" | "fire" | "note" | "talk";
+/** 动作种类：管理类（hire/fire/note/create_task/finish_task）与对话类（talk）统一走授权。 */
+export type Action = "hire" | "fire" | "note" | "create_task" | "finish_task" | "talk";
 
 export interface Request {
 	/** 发起者的成员名（前台发起时用 `"boss"`）。 */
 	from: string;
 	action: Action;
-	/** 被作用的对象：hire 时是新成员要进的部门，其余是目标成员名。 */
+	/** 被作用的对象：hire 时是新成员要进的部门，其余是目标成员名或 `"boss"`。 */
 	target?: string;
 	/** hire 时新成员要进的部门（显式给出，便于在提交前就拒绝）。 */
 	department?: string;
+	/** finish_task 时该任务的原派活人（只有原派活人或 boss 可以结单）。 */
+	assigner?: string;
 }
 
 export interface Verdict {
@@ -42,10 +44,25 @@ export function locate(team: Team, who: string): Member | undefined {
 	return locateMember(team, who);
 }
 
+function isCurrentManager(team: Team, member: Member): boolean {
+	const dept = departmentOf(member);
+	return Boolean(dept && member.role === "manager" && departmentBy(team, dept)?.manager === member.name);
+}
+
 /**
- * 判断一次管理动作是否被允许。
+ * 判断一次管理或协作动作是否被允许。
  *
  * 纯函数：不读写文件、不改状态，所以单测里可以随便构造花名册。
+ *
+ * 规则：
+ * - `boss`：全权；
+ * - `talk`（纯对话，全员可用）：
+ *   - 现任部长 → `boss`、本部门全员、其他所有现任部长；
+ *   - 直属 boss 成员（无部门）→ `boss`、其他直属 boss 成员、所有现任部长；
+ *   - 部门内普通成员 → 本部门同事与本部门部长（严禁直接 `talk` boss）；
+ * - `create_task`（正式派活）：仅 `boss` 与现任部长；部长可派给本部门成员或其他现任部长；
+ * - `finish_task`（验收结单）：仅 `boss` 或该任务的原派活部长；
+ * - `hire` / `fire` / `note`：仅 `boss` 与现任部长（限定本部门，note 允许联系其他现任部长）。
  */
 export function authorize(team: Team, request: Request): Verdict {
 	const from = request.from;
@@ -54,7 +71,64 @@ export function authorize(team: Team, request: Request): Verdict {
 	const caller = team.members[from];
 	if (!caller || caller.name !== from) return { ok: false, reason: `拒绝：找不到发起者 "${from}"（可能已被解雇）` };
 	const dept = departmentOf(caller);
-	if (caller.role !== "manager" || departmentBy(team, dept)?.manager !== caller.name) {
+	const callerIsManager = isCurrentManager(team, caller);
+
+	if (request.action === "talk") {
+		const rawTarget = request.target?.trim();
+		if (!rawTarget) return { ok: false, reason: "拒绝：没指明对话对象" };
+		if (rawTarget === "boss") {
+			if (callerIsManager || !dept) return { ok: true };
+			return {
+				ok: false,
+				reason: `拒绝：部门成员禁止直接 talk boss；普通沟通找「${dept}」部长，重大或紧急情况请用 report`,
+			};
+		}
+		const target = locate(team, rawTarget);
+		if (!target) return { ok: false, reason: `拒绝：没有成员 "${rawTarget}"` };
+		if (target.name === caller.name) return { ok: false, reason: "拒绝：不能给自己发 talk" };
+		if (target.role === "boss") {
+			if (callerIsManager || !dept) return { ok: true };
+			return {
+				ok: false,
+				reason: `拒绝：部门成员禁止直接 talk boss；普通沟通找「${dept}」部长，重大或紧急情况请用 report`,
+			};
+		}
+		const targetDept = departmentOf(target);
+		const targetIsManager = isCurrentManager(team, target);
+		if (callerIsManager) {
+			if (targetDept === dept || targetIsManager) return { ok: true };
+			return {
+				ok: false,
+				reason: `拒绝：你作为「${dept}」部长只能 talk 给 boss、本部门成员或其他部门现任部长，不能直接联系 ${target.codename}`,
+			};
+		}
+		if (!dept) {
+			// 直属 boss 成员：可与 boss、所有现任部长、其他直属成员对话。
+			if (!targetDept || targetIsManager) return { ok: true };
+			return {
+				ok: false,
+				reason: `拒绝：你是 boss 直属成员，只能 talk 给 boss、各部门现任部长或其他直属同事，不能直接联系「${targetDept}」普通成员 ${target.codename}`,
+			};
+		}
+		// 部门内普通成员：仅限本部门同事和本部门部长。
+		if (targetDept === dept) return { ok: true };
+		return {
+			ok: false,
+			reason: `拒绝：你是「${dept}」成员，只能 talk 给本部门同事或部长，不能直接联系 ${target.codename}`,
+		};
+	}
+
+	if (request.action === "finish_task") {
+		if (!callerIsManager) {
+			return { ok: false, reason: `拒绝：${caller.codename} 不是现任部门主管，只有派活人或 boss 可以 finish_task 结单` };
+		}
+		if (request.assigner && request.assigner !== caller.name) {
+			return { ok: false, reason: `拒绝：该任务由 ${request.assigner} 派出，只有原派活人或 boss 可以 finish_task 结单` };
+		}
+		return { ok: true };
+	}
+
+	if (!callerIsManager) {
 		return { ok: false, reason: `拒绝：${caller.codename} 不是现任部门主管，没有管理权限` };
 	}
 
@@ -67,6 +141,9 @@ export function authorize(team: Team, request: Request): Verdict {
 	}
 
 	if (!request.target) return { ok: false, reason: "拒绝：没指明对象" };
+	if (request.target.trim() === "boss") {
+		return { ok: false, reason: "拒绝：不能对 boss 执行此操作，向上级汇报请用 report，日常沟通请用 talk" };
+	}
 	const target = locate(team, request.target);
 	if (!target) return { ok: false, reason: `拒绝：没有成员 "${request.target}"` };
 
@@ -84,9 +161,19 @@ export function authorize(team: Team, request: Request): Verdict {
 		return { ok: true };
 	}
 
-	// 部长可联系同级；其他成员仍按部门授权。与 boss 沟通走 report。
-	if (target.role === "boss") return { ok: false, reason: "拒绝：与 boss 沟通请用 report" };
-	if (target.role === "manager" && departmentBy(team, departmentOf(target))?.manager === target.name) return { ok: true };
+	if (request.action === "create_task") {
+		if (target.name === caller.name) return { ok: false, reason: "拒绝：不能给自己 create_task" };
+		if (target.role === "boss") return { ok: false, reason: "拒绝：不能给 boss 创建任务，向上级汇报请用 report" };
+		if (isCurrentManager(team, target) || departmentOf(target) === dept) return { ok: true };
+		return {
+			ok: false,
+			reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，部长只能给本部门成员或其他部门现任部长 create_task`,
+		};
+	}
+
+	// `note`：部长可给本部门成员或同级现任部长留笔记；与 boss 沟通走 talk/report。
+	if (target.role === "boss") return { ok: false, reason: "拒绝：与 boss 沟通请用 talk 或 report" };
+	if (isCurrentManager(team, target)) return { ok: true };
 	if (departmentOf(target) !== dept) {
 		return { ok: false, reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，不是你管的「${dept}」` };
 	}

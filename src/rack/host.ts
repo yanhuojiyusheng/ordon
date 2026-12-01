@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ThinkingLevel } from "./model-spec.js";
-import { isRackEvent, type RackEvent } from "./rack-protocol.js";
+import { isRackEvent, type MemberContextBlock, type RackEvent } from "./rack-protocol.js";
 
 /** 前台与某一个成员的通信把手。 */
 export interface Host {
@@ -103,6 +103,8 @@ export class RackProcess {
 	private generations = new Map<string, number>();
 	/** 成员 → 工作目录（缺省是池的 cwd）。并行写任务时指到临时 worktree。 */
 	private dirs = new Map<string, MemberDirectory>();
+	/** 成员 → 最新 `[STEWARD ACTIVE]` 动态状态块。 */
+	private contexts = new Map<string, MemberContextBlock | null>();
 	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
 	private spawned = new Set<string>();
 	/** 正在 spawn 的成员，避免并发重复 spawn。 */
@@ -219,6 +221,7 @@ export class RackProcess {
 		this.assigned.delete(member);
 		this.sessions.delete(member);
 		this.spawned.delete(member);
+		this.contexts.delete(member);
 	}
 
 	/**
@@ -301,6 +304,13 @@ export class RackProcess {
 		this.generations.set(name, generation);
 	}
 
+	/** 缓存成员最新动态状态块；若该成员已在本进程 spawn 且进程活着，立刻推送给 rack。 */
+	async pushContext(name: string, context: MemberContextBlock | null): Promise<void> {
+		this.contexts.set(name, context);
+		if (!this.isUp || !this.spawned.has(name)) return;
+		await this.send({ type: "context", name, context }, 15_000);
+	}
+
 	/** 在本进程里 spawn 一个成员（幂等：并发调用共享同一个 promise）。 */
 	spawnMember(name: string): Promise<void> {
 		const inflight = this.spawning.get(name);
@@ -341,6 +351,7 @@ export class RackProcess {
 			codemode: this.codemode,
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
+			...(this.contexts.has(name) ? { initialContext: this.contexts.get(name) ?? null } : {}),
 		};
 	}
 
@@ -647,6 +658,8 @@ export class RackPool implements Host {
 
 	/** 成员 → 任务级工作目录（并行写任务的 worktree）。 */
 	private memberDirs = new Map<string, MemberDirectory>();
+	/** 成员 → 最新 `[STEWARD ACTIVE]` 动态状态块（用于惰性 spawn 与热推送）。 */
+	private memberContexts = new Map<string, MemberContextBlock | null>();
 	private bindingChanges = new Map<string, Promise<unknown>>();
 	private promptPermits = new Map<string, AbortController>();
 	private rolesToRefresh = new Set<string>();
@@ -883,6 +896,9 @@ export class RackPool implements Host {
 			});
 		}
 		rack.rememberGeneration(member, this.generations.get(member) ?? 1);
+		if (this.memberContexts.has(member)) {
+			void rack.pushContext(member, this.memberContexts.get(member) ?? null).catch(() => {});
+		}
 		if (this.rolesToRefresh.has(member)) {
 			await rack.updateBinding(member);
 			this.rolesToRefresh.delete(member);
@@ -987,6 +1003,23 @@ export class RackPool implements Host {
 	}
 
 	/** 往成员会话里追加一条用户消息，不会触发新一轮。 */
+	/**
+	 * 更新成员的动态 `[STEWARD ACTIVE]` 状态块。
+	 *
+	 * 只记入池并在成员会话已上线时热推送，不为了刷状态而冷启动空闲子进程。
+	 */
+	async setContext(member: string, context: MemberContextBlock | null): Promise<void> {
+		this.memberContexts.set(member, context);
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		if (!rack) return;
+		try {
+			await rack.pushContext(member, context);
+		} catch {
+			// 子进程重拉或退出途中丢弃本次推送，下次 ensureMember/spawn 会带最新块。
+		}
+	}
+
 	async say(name: string, text: string): Promise<void> {
 		const rack = await this.ensureMember(name);
 		await rack.send({ type: "say", name, text }, 30_000);
@@ -1179,6 +1212,7 @@ export class RackPool implements Host {
 		this.memberSession.delete(member);
 		this.memberRole.delete(member);
 		this.memberDirs.delete(member);
+		this.memberContexts.delete(member);
 		this.memberRack.delete(member);
 		// **代次不能在这里删**：`bindGeneration()` 判「代次变了」时才会给 rack 发
 		// `dropSession`（真正 dispose 旧会话）。删掉之后池里认为「从来没这个人」，

@@ -4,6 +4,13 @@
 
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 
+/** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
+export interface MemberContextBlock {
+	state: string;
+	scope: string;
+	reanchor?: boolean;
+}
+
 /** 前台发给 rack 的命令。 */
 export type RackCommand =
 	| { id: string; type: "hello" }
@@ -24,7 +31,10 @@ export type RackCommand =
 			model?: string;
 			thinkingLevel?: ThinkingLevel;
 			codemode?: boolean;
+			initialContext?: MemberContextBlock | null;
 	  }
+	/** 更新成员的动态 `[STEWARD ACTIVE]` 状态块（不落盘，由 rack 侧 LiveContext 注入）。 */
+	| { id: string; type: "context"; name: string; context: MemberContextBlock | null }
 	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
 	/** 交接消息写入成员会话后才回复。 */
 	| { id: string; type: "handover"; name: string; text: string; deliveryId: string }
@@ -65,8 +75,21 @@ export type RackEvent =
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
 	| { kind: "log"; text: string; generation?: number; level?: "warning" | "info" }
 	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
-	| { kind: "report"; generation: number; text: string; escalate: boolean; reportKind?: "progress" | "blocker" }
-	/** manager 的派活：把一条任务转给前台执行（target 为空表示 hire/fire 请求）。 */
+	| {
+			kind: "report";
+			generation: number;
+			text: string;
+			escalate: boolean;
+			reportKind?: "progress" | "blocker" | "done";
+			taskId?: string;
+			severity?: "normal" | "critical";
+			reason?: string;
+	  }
+	/** 纯对话消息（不建工单、不进串行队列，全员按授权范围可用）。 */
+	| { kind: "talk"; requestId: string; generation: number; target: string; text: string }
+	/** 上级验收并结单（删除目标 `[TASKS]` 中的该任务并写报告）。 */
+	| { kind: "finish_task"; requestId: string; generation: number; taskId: string; outcome?: "done" | "cancelled"; summary?: string }
+	/** manager 的派活（create_task）或招裁请求（target 为空表示 hire/fire 请求）。 */
 	| {
 			kind: "delegate";
 			/** 每次管理请求的编号。 */
@@ -100,6 +123,8 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"usage",
 	"log",
 	"report",
+	"talk",
+	"finish_task",
 	"delegate",
 	"note",
 ]);
@@ -128,10 +153,10 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "talk", "note", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "report", "wait"],
-	planner: ["read", "grep", "find", "ls", "codemode", "report", "wait"],
+	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "finish_task", "talk", "note", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "talk", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "talk", "report", "wait"],
+	planner: ["read", "grep", "find", "ls", "codemode", "talk", "report", "wait"],
 };
 
 /** 兼容旧名字：worker 的工具集就是默认工具集。 */
