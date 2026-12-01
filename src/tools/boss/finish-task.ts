@@ -1,13 +1,14 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import type { DraftPhase, PlanDraft } from "../../workflow/plan.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	taskId: Type.String({ description: "要验收结单的任务编号（taskId）" }),
+	taskId: Type.String({ description: "要验收结单的任务编号（成员工单 t-xxx，或 boss 自己的计划步骤 step-1/step-2…）" }),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: "结单状态：done（默认，验收通过）或 cancelled（取消作废该任务）",
+			description: "结单状态：done（默认，验收通过/步骤完成）或 cancelled（取消作废该工单，或跳过该计划步骤）",
 		}),
 	),
 	summary: Type.Optional(Type.String({ description: "可选：验收结论或结单说明（写入报告并同步给成员）" })),
@@ -19,17 +20,19 @@ type FinishTaskDetails =
 
 export function createFinishTaskTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	writePlanEntry?: (entry: { draft: PlanDraft; phase: DraftPhase }) => void,
 ): ToolDefinition<typeof parameters, FinishTaskDetails> {
 	return {
 		name: "finish_task",
 		label: "Finish Task",
 		exposure: "model-only",
 		description:
-			"验收并正式结单一条任务（单条与多条任务统一走它）。结单后会写任务报告、从成员的 [TASKS] 状态块中删除该任务并重锚最新状态块（若无剩余任务，状态块提示可保持空闲）。boss 可结单任意在途任务。",
-		promptSnippet: "验收通过或作废某条 taskId，从成员状态块中删除该任务并落盘报告。",
+			"验收并正式结单一条任务：支持成员工单（t-xxx，写报告并从成员 [TASKS] 移除）以及 boss 自己的计划步骤（step-1/step-2…，勾选完成或跳过并推进 [TASKS] 游标）。",
+		promptSnippet: "验收结单成员工单（t-xxx）或推进 boss 计划步骤（step-N）。",
 		promptGuidelines: [
 			"成员通过 report(kind=\"done\") 提交验收且你确认没问题后，调用 finish_task({ taskId }) 正式结单。",
-			"如果验收不通过需要继续修改，不要调用 finish_task，直接用 talk 告诉成员修改点，让其在原任务下继续改。",
+			"完成当前计划步骤后，调用 finish_task({ taskId: \"step-N\" }) 推进 [TASKS] 游标到下一步。",
+			"如果成员验收不通过需要继续修改，不要调用 finish_task，直接用 talk 告诉成员修改点。",
 		],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -46,6 +49,9 @@ export function createFinishTaskTool(
 						details: { ok: false, status: "error" },
 						isError: true,
 					};
+				}
+				if (result.target === "boss" && runtime.currentDraft) {
+					writePlanEntry?.({ draft: runtime.currentDraft, phase: runtime.draftPhase });
 				}
 				return {
 					content: [{ type: "text", text: result.message }],

@@ -250,7 +250,7 @@ export class StewardRuntime {
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
 			reloadAssignedTasks: (force) => rt.tasks.reloadAssignedTasks(force),
-			mutateAssignedTasks: (mutate) => rt.tasks.mutateAssignedTasks(mutate),
+			mutateAssignedTasks: (mutate, opts) => rt.tasks.mutateAssignedTasks(mutate, opts),
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),
 			releaseWorktree: (member) => rt.releaseWorktree(member),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
@@ -725,6 +725,10 @@ export class StewardRuntime {
 		return this.tasks.assignedTasksOf(name);
 	}
 
+	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
+		return this.tasks.getTaskText(options);
+	}
+
 	// ---- 成员动态 `[STEWARD ACTIVE]` 状态块与 rack 生命周期 ----
 
 	setBossState(state: string): void {
@@ -905,17 +909,19 @@ export class StewardRuntime {
 	}
 
 	writeNotes(name: string, content: string): string {
-		assertSafeName(name, "member name");
-		const path = notesFile(this.paths, name);
+		this.reload();
+		const resolved = locate(this.team, name)?.name ?? name;
+		assertSafeName(resolved, "member name");
+		const path = notesFile(this.paths, resolved);
 		mkdirSync(this.paths.notes, { recursive: true });
 		writeFileSync(path, content, "utf8");
-		void this.syncMemberContext(name, true).catch(() => {});
+		void this.syncMemberContext(resolved, true).catch(() => {});
 		this.emitViz({
 			kind: "message",
 			from: "boss",
 			fromLabel: "boss",
-			to: name,
-			toLabel: this.codenameOf(name),
+			to: resolved,
+			toLabel: this.codenameOf(resolved),
 			messageKind: "note",
 			summary: content,
 		});
@@ -1157,11 +1163,20 @@ export class StewardRuntime {
 	}
 
 	stewardState(): StewardState | undefined {
+		this.tasks.reloadAssignedTasks();
+		const pendingReview = new Map<string, string[]>();
+		for (const rec of this.assignedTasks.values()) {
+			if (rec.state !== "pending_review") continue;
+			const list = pendingReview.get(rec.target) ?? [];
+			list.push(rec.taskId);
+			pendingReview.set(rec.target, list);
+		}
 		return this.planState.buildState({
 			team: this.team,
 			statuses: this.tracker.all(),
 			board: this.readBoard(),
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
+			pendingReview,
 			lastRequest: this.lastRequest,
 			revisionCount: this.tracker.revisionCount,
 		});

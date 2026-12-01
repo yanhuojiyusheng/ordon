@@ -7,6 +7,7 @@ import { createCreateTaskTool } from "./create-task.js";
 import { createFinishTaskTool } from "./finish-task.js";
 import { createFinishTool } from "./finish.js";
 import { createFireTool } from "./fire.js";
+import { createGetTaskTool } from "./get-task.js";
 import { createHireTool } from "./hire.js";
 import { createNoteTool } from "./note.js";
 import { createProposePlanTool } from "./propose-plan.js";
@@ -26,7 +27,8 @@ export function registerBossTools(
 	pi.registerTool(createBoardTool(getRuntime));
 	pi.registerTool(createProposePlanTool(getRuntime, writePlanEntry));
 	pi.registerTool(createCreateTaskTool(getRuntime));
-	pi.registerTool(createFinishTaskTool(getRuntime));
+	pi.registerTool(createGetTaskTool(getRuntime));
+	pi.registerTool(createFinishTaskTool(getRuntime, writePlanEntry));
 	pi.registerTool(createTalkTool(getRuntime));
 	pi.registerTool(createWorktreeTool(getRuntime));
 	pi.registerTool(createFinishTool(getRuntime));

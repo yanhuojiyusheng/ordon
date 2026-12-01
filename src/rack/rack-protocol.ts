@@ -19,6 +19,7 @@ export type RackCommand =
 			type: "spawn" | "cwd" | "rebind";
 			name: string;
 			cwd: string;
+			stewardRoot?: string;
 			worktreeLock?: string;
 			sessionFile?: string;
 			role?: Role;
@@ -153,10 +154,10 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "finish_task", "talk", "note", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "talk", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "talk", "report", "wait"],
-	planner: ["read", "grep", "find", "ls", "codemode", "talk", "report", "wait"],
+	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "get_task", "finish_task", "talk", "note", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "talk", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "talk", "report", "wait"],
+	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "talk", "report", "wait"],
 };
 
 /** 兼容旧名字：worker 的工具集就是默认工具集。 */

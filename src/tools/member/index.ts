@@ -2,6 +2,7 @@ import { createWaitTool, type WaitRequest } from "../wait.ts";
 import { createMemberCreateTaskTool } from "./create-task.ts";
 import { createMemberFinishTaskTool } from "./finish-task.ts";
 import { createFireTool } from "./fire.ts";
+import { createMemberGetTaskTool } from "./get-task.ts";
 import { createHireTool } from "./hire.ts";
 import { createNoteTool } from "./note.ts";
 import { createReportTool } from "./report.ts";
@@ -15,9 +16,11 @@ export function createMemberTools(
 	department: string | undefined,
 	emit: EmitMemberEvent,
 	startWait: (request: WaitRequest) => void,
+	readTasks: (taskId?: string) => string = () => "暂时无未结单任务。",
 ) {
 	return [
 		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit)] : []),
+		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit)] : []),
 		...(tools.includes("fire") ? [createFireTool(generation, emit)] : []),

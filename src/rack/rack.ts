@@ -29,7 +29,7 @@ import {
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
@@ -406,6 +406,64 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 }
 
+function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
+	const ledgerPath = join(stewardRoot, "assigned-tasks.json");
+	interface DiskTaskRecord {
+		taskId?: string;
+		target?: string;
+		assigner?: string;
+		assignerLabel?: string;
+		state?: string;
+		text?: string;
+		worktreeBranch?: string;
+		reportPath?: string;
+	}
+	let all: DiskTaskRecord[] = [];
+	try {
+		if (existsSync(ledgerPath)) {
+			const raw = JSON.parse(readFileSync(ledgerPath, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
+			if (raw?.version === 1 && Array.isArray(raw.tasks)) all = raw.tasks;
+		}
+	} catch {
+		return "暂时无法读取任务账本。";
+	}
+	const own = all.filter((r) => r.target === memberName);
+	const delegated = role === "manager" ? all.filter((r) => r.assigner === memberName && r.target !== memberName) : [];
+
+	if (taskId) {
+		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
+		if (!found) return `找不到你可以查看的未结单任务：${taskId}`;
+		const wt = found.worktreeBranch ? `\nworktree：${found.worktreeBranch}` : "";
+		const targetLine = found.target !== memberName ? `\n负责人：${found.target}` : "";
+		return `[TASK ${found.taskId}]\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${wt}\n\n${found.text ?? ""}`;
+	}
+
+	const sections: string[] = [];
+	if (own.length === 0) {
+		sections.push("[MY TASKS]\n暂时无未结单任务。");
+	} else {
+		const lines = [`[MY TASKS ${own.length}]`];
+		for (const r of own) {
+			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
+			const summary = String(r.text ?? "").replace(/\s+/g, " ").trim();
+			const short = summary.length > 160 ? `${summary.slice(0, 159)}…` : summary;
+			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${wt} · ${short}`);
+		}
+		sections.push(lines.join("\n"));
+	}
+	if (delegated.length > 0) {
+		const lines = [`[DELEGATED TASKS ${delegated.length}]`];
+		for (const r of delegated) {
+			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
+			const summary = String(r.text ?? "").replace(/\s+/g, " ").trim();
+			const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
+			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt} · ${short}`);
+		}
+		sections.push(lines.join("\n"));
+	}
+	return sections.join("\n\n");
+}
+
 async function openMemberSession(
 	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
 ): Promise<SessionEntry["session"]> {
@@ -472,6 +530,11 @@ async function openMemberSession(
 	}
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";
+	const stewardRoot = typeof cmd.stewardRoot === "string" && cmd.stewardRoot.trim()
+		? cmd.stewardRoot.trim()
+		: sessionFile
+			? dirname(dirname(sessionFile))
+			: join(cwd, ".pi", "steward");
 	const customTools = createMemberTools(
 		tools,
 		generation,
@@ -498,6 +561,7 @@ async function openMemberSession(
 				});
 			}
 		},
+		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
 	);
 
 	const { session } = await createAgentSession({

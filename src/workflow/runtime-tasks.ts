@@ -12,6 +12,7 @@ import { findFileOverlaps } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, usageDelta } from "./metrics.js";
+import { renderFullPlanDetail, renderPlanStepDetail } from "./plan.js";
 import { makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
 	messageFrom,
@@ -97,8 +98,11 @@ export class TaskController {
 		this.assignedTasksStatKey = nextKey;
 	}
 
-	/** 跨前台安全变更未结单任务账本：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。 */
-	mutateAssignedTasks<T>(mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T): T {
+	/** 跨前台安全变更未结单任务账本：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。`strict: true` 时写盘失败直接抛错。 */
+	mutateAssignedTasks<T>(
+		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
+		options?: { strict?: boolean },
+	): T {
 		if (this.host.closing) {
 			return mutate(this.host.assignedTasks, () => {});
 		}
@@ -126,7 +130,8 @@ export class TaskController {
 				this.assignedTasksStatKey = reportStatKey(this.host.paths.assignedTasks);
 			});
 			return result;
-		} catch {
+		} catch (error) {
+			if (options?.strict) throw error;
 			// 旁路持久化失败（如锁冲突）不阻断当前流程，至少保持本进程内存态一致。
 			if (!ran) {
 				return mutate(this.host.assignedTasks, () => {});
@@ -241,21 +246,22 @@ export class TaskController {
 			worktreeCandidate = scopeWts[0];
 		}
 
-		const reactivated = toReactivateIds.size > 0
+		const reactivatedRecords: AssignedTaskRecord[] = toReactivateIds.size > 0
 			? this.mutateAssignedTasks((tasks, markDirty) => {
-				let changed = false;
+				const matched: AssignedTaskRecord[] = [];
 				for (const id of toReactivateIds) {
 					const rec = tasks.get(id);
 					if (rec && rec.target === target.name && rec.assigner === from && rec.state === "pending_review") {
 						rec.state = "active";
 						rec.reportedDone = false;
 						markDirty();
-						changed = true;
+						matched.push({ ...rec });
 					}
 				}
-				return changed;
+				return matched;
 			})
-			: false;
+			: [];
+		const reactivated = reactivatedRecords.length > 0;
 		await this.host.syncMemberContext(target.name, reactivated);
 
 		this.host.emitViz({
@@ -269,26 +275,25 @@ export class TaskController {
 		});
 
 		const talkMessage = `[talk from ${fromLabel}]\n${cleanText}`;
-		// 隔离任务的返工必须重新切回对应任务的原 worktree 执行，绝不能在主目录或其它任务的 worktree 里改文件。
+		// 1) 隔离任务的返工必须重新切回对应任务的原 worktree 执行，绝不能在主目录或其它任务的 worktree 里改文件。
 		if (worktreeCandidate && this.host.pool.memberDir(target.name) !== worktreeCandidate.wt.path) {
-			const { rec, wt } = worktreeCandidate;
-			const existingPending = this.host.pending.get(rec.taskId);
-			if (existingPending && existingPending.reworkWorktree?.path === wt.path && !existingPending.started) {
-				existingPending.reworkPrompt = existingPending.reworkPrompt
-					? `${existingPending.reworkPrompt}\n\n${talkMessage}`
-					: talkMessage;
-				if (this.host.options.sessionId) {
-					updateTasks(this.host.paths, (tasks) =>
-						tasks.map((t) => (t.taskId === rec.taskId ? { ...t, reworkPrompt: existingPending.reworkPrompt } : t)),
-					);
+			this.enqueueTrackedRework(target.name, worktreeCandidate.rec, fromLabel, talkMessage, worktreeCandidate.wt);
+		} else if (reactivatedRecords.length > 0) {
+			// 2) 普通（非隔离）工单被打回返工：原回合已结束（不在 pending）时同样走可恢复返工入队路径，
+			// 落盘 tasks.json（带 priorReportKey）以便重启或 /reload 完整恢复并在完工时覆写报告。
+			const idleReactivated = reactivatedRecords.filter((rec) => !this.host.pending.has(rec.taskId));
+			if (idleReactivated.length > 0 && (!this.host.taskQueues.has(target.name) || this.host.isWriteTask(target.name))) {
+				for (const rec of idleReactivated) {
+					this.enqueueTrackedRework(target.name, rec, fromLabel, talkMessage, undefined);
 				}
-			} else {
+			} else if (idleReactivated.length > 0) {
+				const rec = idleReactivated[0]!;
 				const reworkPending: QueuedTask = {
-					...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, true),
+					...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, false),
 					reworkPrompt: talkMessage,
-					reworkWorktree: wt,
 					priorReportKey: reportStatKey(rec.reportPath),
 				};
+				this.host.pending.set(rec.taskId, reworkPending);
 				if (this.host.options.sessionId) {
 					this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
 					const { cancellation: _cancellation, ...stored } = reworkPending;
@@ -297,7 +302,22 @@ export class TaskController {
 						{ ...stored, sessionId: this.host.options.sessionId!, taskId: rec.taskId },
 					]);
 				}
-				void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+				let inserted = false;
+				try {
+					await this.host.pool.insert(target.name, talkMessage);
+					inserted = true;
+				} catch {
+					inserted = false;
+				}
+				if (this.host.pending.has(rec.taskId) && !reworkPending.cancellation.signal.aborted) {
+					if (inserted && this.host.taskQueues.has(target.name)) {
+						this.host.concurrentTasks.add(rec.taskId);
+					} else {
+						void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+					}
+				}
+			} else {
+				void this.host.pool.insert(target.name, talkMessage).catch(() => {});
 			}
 		} else {
 			void this.host.pool.insert(target.name, talkMessage).catch(() => {});
@@ -311,6 +331,99 @@ export class TaskController {
 		};
 	}
 
+	/** 统一入队可恢复的返工任务（隔离返工与普通主目录/只读返工共用），写入 tasks.json 并携带 priorReportKey。 */
+	private enqueueTrackedRework(
+		targetName: string,
+		rec: AssignedTaskRecord,
+		fromLabel: string,
+		talkMessage: string,
+		wt: WorktreeRecord | undefined,
+	): void {
+		const existingPending = this.host.pending.get(rec.taskId);
+		if (
+			existingPending &&
+			!existingPending.started &&
+			(wt ? existingPending.reworkWorktree?.path === wt.path : !existingPending.reworkWorktree)
+		) {
+			existingPending.reworkPrompt = existingPending.reworkPrompt
+				? `${existingPending.reworkPrompt}\n\n${talkMessage}`
+				: talkMessage;
+			if (this.host.options.sessionId) {
+				updateTasks(this.host.paths, (tasks) =>
+					tasks.map((t) => (t.taskId === rec.taskId ? { ...t, reworkPrompt: existingPending.reworkPrompt } : t)),
+				);
+			}
+			return;
+		}
+		const reworkPending: QueuedTask = {
+			...this.newPendingTask(targetName, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, Boolean(wt)),
+			reworkPrompt: talkMessage,
+			...(wt ? { reworkWorktree: wt } : {}),
+			priorReportKey: reportStatKey(rec.reportPath),
+		};
+		if (this.host.options.sessionId) {
+			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
+			const { cancellation: _cancellation, ...stored } = reworkPending;
+			updateTasks(this.host.paths, (tasks) => [
+				...tasks.filter((t) => t.taskId !== rec.taskId),
+				{ ...stored, sessionId: this.host.options.sessionId!, taskId: rec.taskId },
+			]);
+		}
+		void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+	}
+
+	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
+		this.host.reload();
+		const resolveOwner = (owner: string): string => {
+			const byName = this.host.team.members[owner];
+			if (byName?.codename) return byName.codename;
+			const draftMember = this.host.planState.draft?.members.find((m) => m.name === owner);
+			return draftMember?.codename || owner;
+		};
+		const cleanId = options.taskId?.trim();
+		if (cleanId) {
+			if (cleanId.toLowerCase() === "goal") {
+				const goal = this.host.planState.draft?.task ?? this.host.planState.task;
+				return goal?.trim() ? `[GOAL]\n${goal.trim()}` : "当前没有设定任务目标。";
+			}
+			const stepDetail = renderPlanStepDetail(this.host.planState.draft, cleanId, resolveOwner);
+			if (stepDetail) return stepDetail;
+			const rec = this.host.assignedTasks.get(cleanId);
+			if (rec) {
+				const wt = rec.worktreeBranch ? `\nworktree：${rec.worktreeBranch}` : "";
+				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
+				return `[TASK ${rec.taskId}]\n状态：${rec.state}\n负责人：${this.host.codenameOf(rec.target)}\n派活人：${rec.assignerLabel}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${last}`;
+			}
+			const pending = this.host.pending.get(cleanId);
+			if (pending) {
+				return `[TASK ${cleanId}]\n状态：active\n负责人：${this.host.codenameOf(pending.target)}\n派活人：${pending.sender}\n\n${pending.text}`;
+			}
+			return `找不到任务或计划步骤：${cleanId}`;
+		}
+
+		const section = options.section ?? "all";
+		const parts: string[] = [];
+		if (section === "all" || section === "plan") {
+			parts.push(renderFullPlanDetail(this.host.planState.draft, resolveOwner, this.host.planState.task));
+		}
+		if (section === "all" || section === "assigned") {
+			const assigned = [...this.host.assignedTasks.values()];
+			if (assigned.length === 0) {
+				parts.push("[ASSIGNED TASKS]\n当前没有未结单的成员工单。");
+			} else {
+				const lines = [`[ASSIGNED TASKS ${assigned.length}]`];
+				for (const rec of assigned) {
+					const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
+					const summary = rec.text.replace(/\s+/g, " ").trim();
+					const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
+					lines.push(`- ${rec.taskId} [${rec.state}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${wt} · ${short}`);
+				}
+				parts.push(lines.join("\n"));
+			}
+		}
+		return parts.join("\n\n");
+	}
+
 	async finishTask(
 		actor: string,
 		taskId: string,
@@ -321,6 +434,24 @@ export class TaskController {
 		const record = this.host.assignedTasks.get(cleanId);
 		const pendingJob = this.host.pending.get(cleanId);
 		if (!record && !pendingJob) {
+			if (actor === "boss") {
+				const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
+				const step = this.host.planState.completeStep(cleanId, outcome);
+				if (step) {
+					const actionLabel = step.status === "skipped" ? "跳过" : "完成";
+					const summaryNote = options.summary ? `（${options.summary}）` : "";
+					const tail = step.remaining === 0 ? "所有计划步骤已完成。" : `剩余 ${step.remaining} 步待完成。`;
+					this.host.onChange();
+					return {
+						ok: true,
+						taskId: step.id,
+						target: "boss",
+						codename: "boss",
+						outcome,
+						message: `已将计划步骤 ${step.id}（${step.title}）标记为${actionLabel}${summaryNote}。${tail}`,
+					};
+				}
+			}
 			return { ok: false, message: `找不到在途或待验收的任务 ${cleanId}（可能已结单或编号有误）` };
 		}
 		const target = record?.target ?? pendingJob!.target;
@@ -333,9 +464,44 @@ export class TaskController {
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
 
-		this.mutateAssignedTasks((tasks, markDirty) => {
-			if (tasks.delete(cleanId)) markDirty();
-		});
+		// 跨前台取消保护：若工单正在另一个仍在线的前台会话运行，当前前台无法发 abort 中止对方回合，直接拒绝而非假报取消成功。
+		let hadForeignStoredTask = false;
+		if (outcome === "cancelled" && !pendingJob) {
+			let foreignRunning = false;
+			try {
+				const stored = readTasks(this.host.paths).find((t) => t.taskId === cleanId);
+				if (stored) {
+					hadForeignStoredTask = true;
+					if (stored.sessionId !== this.host.options.sessionId) {
+						try {
+							const release = lockTaskSession(this.host.paths, stored.sessionId);
+							release();
+						} catch {
+							foreignRunning = true;
+						}
+					}
+				}
+			} catch {
+				// 读 tasks.json 失败时由下面的严格账本写锁兜底。
+			}
+			if (foreignRunning) {
+				return {
+					ok: false,
+					message: `无法取消任务 ${cleanId}：该任务正由另一个在线前台会话执行，当前前台无法跨进程中止；请回到原前台取消或使用 /steward stop。`,
+				};
+			}
+		}
+
+		try {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				if (tasks.delete(cleanId)) markDirty();
+			}, { strict: true });
+		} catch (error) {
+			return {
+				ok: false,
+				message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
+			};
+		}
 
 		const wasConcurrent = this.host.concurrentTasks.delete(cleanId);
 		if (outcome === "cancelled" && pendingJob) {
@@ -368,7 +534,7 @@ export class TaskController {
 			pendingJob.settledByFinish = true;
 			this.host.pending.delete(cleanId);
 		}
-		if (this.host.options.sessionId && !this.host.pending.has(cleanId)) {
+		if ((this.host.options.sessionId || hadForeignStoredTask) && !this.host.pending.has(cleanId)) {
 			try {
 				updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== cleanId));
 			} catch {
@@ -821,10 +987,11 @@ export class TaskController {
 		prior: TaskStart | undefined,
 	): { prompt: string; nextSnapshot: SnapshotMemory } {
 		if (pending.reworkPrompt) {
+			const resumeNote = pending.reworkWorktree
+				? `（注：上次返工因会话中断未完成，请先核对当前 worktree 已有改动再继续完成任务 ${taskId}。）`
+				: `（注：上次返工因会话中断未完成，请先核对已有改动再继续完成任务 ${taskId}。）`;
 			return {
-				prompt: prior
-					? `${pending.reworkPrompt}\n\n（注：上次返工因会话中断未完成，请先核对当前 worktree 已有改动再继续完成任务 ${taskId}。）`
-					: pending.reworkPrompt,
+				prompt: prior ? `${pending.reworkPrompt}\n\n${resumeNote}` : pending.reworkPrompt,
 				nextSnapshot: { generation: member.generation ?? 1 },
 			};
 		}
@@ -877,6 +1044,19 @@ export class TaskController {
 			return { assigned: rec, alreadyReportedDone: reported, effectiveReply: finalText };
 		});
 		void this.host.syncMemberContext(target, true).catch(() => {});
+		if (!assigned) {
+			// 工单已被本前台或另一前台提前 finish_task（结单/取消）或 stop/fire 移除：
+			// 不得把已结单/已取消的报告覆写成 done，也不得补发完工回执。
+			if (this.host.options.sessionId && !this.host.closing) {
+				try {
+					updateTasks(this.host.paths, (tasks) => tasks.filter((task) => task.taskId !== taskId));
+				} catch {
+					// ignore
+				}
+			}
+			this.host.onChange();
+			return;
+		}
 
 		const finishedAt = Date.now();
 		const body = renderReport({

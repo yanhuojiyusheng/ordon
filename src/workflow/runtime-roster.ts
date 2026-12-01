@@ -12,7 +12,7 @@ import {
 	type HireRequest,
 	type HireRequestMember,
 } from "../team/approval.js";
-import { applyHire, authorize } from "../team/authz.js";
+import { applyHire, authorize, locate } from "../team/authz.js";
 import {
 	appointManager,
 	checkDepartments,
@@ -67,7 +67,8 @@ export class RosterController {
 	async createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string; department?: string }> {
 		this.host.reload();
 		try {
-			const dept = createDepartmentEntry(this.host.team, this.host.paths, { name, manager });
+			const resolvedManager = locate(this.host.team, manager)?.name ?? manager;
+			const dept = createDepartmentEntry(this.host.team, this.host.paths, { name, manager: resolvedManager });
 			this.host.save();
 			const warning = await this.host.rebind(dept.manager);
 			this.host.onChange();
@@ -84,7 +85,8 @@ export class RosterController {
 	async appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }> {
 		this.host.reload();
 		try {
-			const { dept, previous } = appointManager(this.host.team, this.host.paths, department, manager);
+			const resolvedManager = locate(this.host.team, manager)?.name ?? manager;
+			const { dept, previous } = appointManager(this.host.team, this.host.paths, department, resolvedManager);
 			this.host.save();
 			const warnings = await Promise.all(
 				[dept.manager, previous].filter((name): name is string => Boolean(name)).map((name) => this.host.rebind(name)),
@@ -566,7 +568,7 @@ export class RosterController {
 	async fire(names: string[]): Promise<{ ok: boolean; message: string }> {
 		this.host.reload();
 		if (names.length === 0) return { ok: false, message: "fire 需要至少一个名字" };
-		const unique = [...new Set(names)];
+		const unique = [...new Set([...new Set(names)].map((raw) => locate(this.host.team, raw)?.name ?? raw))];
 		for (const name of unique) {
 			assertSafeName(name, "member name");
 			if (!this.host.team.members[name]) return { ok: false, message: `unknown member: ${name}` };

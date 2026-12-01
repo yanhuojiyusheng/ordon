@@ -198,7 +198,10 @@ export interface RuntimeHost {
 	finishTask(actor: string, taskId: string, options?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
 	cancelTasks(targets?: ReadonlySet<string>): number;
 	reloadAssignedTasks(force?: boolean): void;
-	mutateAssignedTasks<T>(mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T): T;
+	mutateAssignedTasks<T>(
+		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
+		options?: { strict?: boolean },
+	): T;
 	assignedTasksOf(name: string): AssignedTaskRecord[];
 	releaseWorktree(member: string): Promise<void>;
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
