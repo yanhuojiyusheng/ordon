@@ -54,7 +54,8 @@ export function parseHireArgs(
 	};
 	/**
 	 * 从 start 处读一个部门名。裸写与等号形式都只取这一个 token；引号形式按引号跨 token 拼回。
-	 * 返回 `quoted` 供调用方判断「边界是否已经明确」（引号自带边界，后面的词归属明确）。
+	 * 返回 `quoted` 只为选报错文案：引号只让部门名能带空格，**不是**边界凭证——
+	 * 闭合引号之后的裸词归属同样未知（`--部门 "AI" Infra`），一样要拦下来。
 	 */
 	const readDepartment = (flag: string, start: number, head: string): { value: string; next: number; quoted: boolean } => {
 		// 后面直接跟另一个选项（`--部门 --dept` / `--部门=--dept`）时绝不能把选项当部门名。
@@ -83,17 +84,20 @@ export function parseHireArgs(
 		return { value: head.trim(), next: start + 1, quoted: false };
 	};
 	/**
-	 * 裸写且没加引号＝边界不明：后面的词可能是名字后半截、也可能是下一个成员，
-	 * 再往下吃就会招进幽灵成员（宋禾 P1），所以一律报错并给出两种合法写法。
+	 * 边界不明：后面的词可能是名字后半截、也可能是下一个成员，再往下吃就会招进
+	 * 幽灵成员（宋禾 P1），所以裸写、等号、引号三种形式一律报错并给出合法写法。
 	 */
-	const assertBareBoundary = (flag: string, read: { next: number; quoted: boolean }, head: string): void => {
-		if (read.quoted) return;
+	const assertBareBoundary = (flag: string, read: { value: string; next: number; quoted: boolean }, head: string): void => {
 		const extra = args[read.next];
-		if (extra !== undefined && !extra.startsWith("-")) {
+		if (extra === undefined || extra.startsWith("-")) return;
+		if (read.quoted) {
 			throw new HireArgsError(
-				`部门名「${[head, extra].join(" ")}…」带空格，后面的词会被当成新成员。请把成员参数写在 ${flag} 之前，或把名字用引号括起来：${flag} "…"`,
+				`部门名「${read.value}」的引号后面还有「${extra}」，会被当成新成员。请把成员参数写在 ${flag} 之前：${flag} "${read.value}"`,
 			);
 		}
+		throw new HireArgsError(
+			`部门名「${[head, extra].join(" ")}…」带空格，后面的词会被当成新成员。请把成员参数写在 ${flag} 之前，或把名字用引号括起来：${flag} "…"`,
+		);
 	};
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i] ?? "";

@@ -736,6 +736,41 @@ await check("hire 参数：`--部门 --dept` / `--部门=--dept` 不得把另一
 	h.cleanup();
 });
 
+await check("hire 参数：引号闭合后的游离词不得招成幽灵成员（真扩展零写入）", async () => {
+	const h = await hireHarness("hire-dept-quote-trail");
+	try {
+		await h.hire("lead:阿宁 --部门 AI");
+		assert(loadTeam(h.paths).members.lead?.department === "AI", "复现误招前须先建好 AI 部门");
+		const before = h.counts();
+		const roster = readFileSync(h.paths.team, "utf8");
+		const cases = ['w1:阿岩 --部门 "AI" Infra', 'w1:阿岩 --部门="AI" Infra'];
+		for (const label of cases) {
+			await h.hire(label);
+			h.assertNoWrite(`引号后游离词（${label}）`, before);
+			assert(readFileSync(h.paths.team, "utf8") === roster, "被拒绝的命令不得改写花名册");
+			const last = h.heard.at(-1) ?? "";
+			assert(last.includes("引号后面还有"), `引号闭合后的游离词要报「引号后面还有」：${label} -> ${last}`);
+			assert(last.includes("成员参数写在 --部门 之前"), `提示要说明成员写前面：${last}`);
+		}
+	} finally {
+		h.cleanup();
+	}
+});
+
+await check("hire 参数：引号形式的完整部门名仍可用（等号与裸写两条都要真招成功）", async () => {
+	const h = await hireHarness("hire-dept-quote-ok");
+	await h.hire('w1:阿岩 --部门="AI Infra"');
+	const w1 = loadTeam(h.paths).members.w1;
+	assert(h.members().includes("w1"), `等号+引号形式应当招成功：${h.heard.at(-1)}`);
+	assert(w1?.department === "AI Infra", `等号+引号部门名必须逐字节是 AI Infra：${JSON.stringify(w1?.department)}`);
+	await h.hire('w2:小满 --部门 "AI Infra"');
+	const w2 = loadTeam(h.paths).members.w2;
+	assert(h.members().includes("w2"), `裸写+引号形式应当招成功：${h.heard.at(-1)}`);
+	assert(w2?.department === "AI Infra", `裸写+引号部门名必须逐字节是 AI Infra：${JSON.stringify(w2?.department)}`);
+	assert(!h.members().includes("Infra"), `引号形式不许拆出 Infra：${h.members().join(",")}`);
+	h.cleanup();
+});
+
 await check("注入：已有确认计划的空团队仍需组队", () => {
 	const { dir } = freshProject("plan-empty-team");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
