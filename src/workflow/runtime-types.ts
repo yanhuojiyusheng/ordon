@@ -85,15 +85,12 @@ export interface TalkResult {
 	warnings?: string[];
 }
 
-export type QueuedTask = PendingTask & Pick<StoredTask, "sender" | "generation" | "acceptedAt" | "started"> & {
+export type QueuedTask = PendingTask &
+	Pick<StoredTask, "sender" | "generation" | "acceptedAt" | "started" | "reworkPrompt" | "reworkWorktree" | "priorReportKey"> & {
 	cancellation: AbortController;
 	resuming?: boolean;
 	/** 上级已在原回合结束前调用 finish_task(done) 结单，收尾时不得覆写报告或补发回执。 */
 	settledByFinish?: boolean;
-	/** 隔离任务返工时注入的对话正文（替代「新增任务」触发句）。 */
-	reworkPrompt?: string;
-	/** 隔离任务返工时复用的既有 worktree 记录。 */
-	reworkWorktree?: WorktreeRecord;
 };
 
 export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
@@ -200,7 +197,8 @@ export interface RuntimeHost {
 	sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult>;
 	finishTask(actor: string, taskId: string, options?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
 	cancelTasks(targets?: ReadonlySet<string>): number;
-	saveAssignedTasks(): void;
+	reloadAssignedTasks(force?: boolean): void;
+	mutateAssignedTasks<T>(mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T): T;
 	assignedTasksOf(name: string): AssignedTaskRecord[];
 	releaseWorktree(member: string): Promise<void>;
 	worktreeOf(taskId: string): WorktreeRecord | undefined;

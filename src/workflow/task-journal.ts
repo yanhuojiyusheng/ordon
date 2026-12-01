@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, reportFile, type StewardPaths } from "../project/paths.js";
@@ -30,6 +30,35 @@ export interface StoredTask extends PendingTask {
 	generation: number;
 	acceptedAt: number;
 	started?: TaskStart;
+	/** 隔离任务返工时注入的对话正文（替代「新增任务」触发句）。 */
+	reworkPrompt?: string;
+	/** 隔离任务返工时复用的既有 worktree 记录。 */
+	reworkWorktree?: WorktreeRecord;
+	/** 返工开始前既有报告文件的 stat 签名，用于区分首轮报告与返工结算报告。 */
+	priorReportKey?: string;
+}
+
+/** 取报告文件的轻量 stat 签名（writeFile + renameSync 每次换新 inode）。 */
+export function reportStatKey(path: string): string {
+	try {
+		const stat = statSync(path);
+		return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+	} catch {
+		return "missing";
+	}
+}
+
+/** 判断某条在途任务是否已经写出本次结算报告。返工任务允许首轮报告已存在，直到报告文件变更才算本次已结算。 */
+export function isTaskReportSettled(
+	paths: StewardPaths,
+	task: Pick<StoredTask, "taskId" | "reworkPrompt" | "reworkWorktree" | "priorReportKey">,
+): boolean {
+	const file = reportFile(paths, assertSafeName(task.taskId, "task id"));
+	if (!existsSync(file)) return false;
+	if (task.reworkPrompt || task.reworkWorktree) {
+		return Boolean(task.priorReportKey && reportStatKey(file) !== task.priorReportKey);
+	}
+	return true;
 }
 
 export function readTasks(paths: StewardPaths): StoredTask[] {
@@ -41,7 +70,7 @@ export function readTasks(paths: StewardPaths): StoredTask[] {
 		throw error;
 	}
 	if (raw?.version !== 1 || !Array.isArray(raw.tasks)) throw new Error(`无法读取任务记录：${paths.tasks}`);
-	return raw.tasks.filter(({ taskId }) => !existsSync(reportFile(paths, assertSafeName(taskId, "task id"))));
+	return raw.tasks.filter((task) => !isTaskReportSettled(paths, task));
 }
 
 export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {

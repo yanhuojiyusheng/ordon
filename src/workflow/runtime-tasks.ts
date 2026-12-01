@@ -23,7 +23,15 @@ import {
 	type SendTalkResult,
 	type TalkResult,
 } from "./runtime-types.js";
-import { lockTaskSession, readTasks, updateTasks, type StoredTask, type TaskStart } from "./task-journal.js";
+import {
+	isTaskReportSettled,
+	lockTaskSession,
+	readTasks,
+	reportStatKey,
+	updateTasks,
+	type StoredTask,
+	type TaskStart,
+} from "./task-journal.js";
 import {
 	diffWorkingTreeSnapshot,
 	listChangedFiles,
@@ -32,53 +40,104 @@ import {
 	type WorktreeRecord,
 } from "./worktree.js";
 
+/** 检查正文中是否明确提到了某个编号/分支名（避免 t1 误命中 t10）。 */
+function mentionsIdentifier(text: string, id: string): boolean {
+	if (!id) return false;
+	const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(text);
+}
+
 /**
  * 任务生命周期与执行引擎控制器：
- * - 持久化未结单任务账本（`assigned-tasks.json`）
+ * - 持久化未结单任务账本（`assigned-tasks.json`，跨前台按锁读改写）
  * - 建单（含非写并行防死锁）、返工重绑 worktree、取消中止、结单
  * - 三阶段执行管道（工作区准备 → 触发拼装 → 结算落盘与兜底回执）
  */
 export class TaskController {
 	private readonly host: RuntimeHost;
+	private assignedTasksStatKey: string | undefined;
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
 	}
 
-	loadAssignedTasks(): void {
+	private readAssignedTasksDisk(): Map<string, AssignedTaskRecord> | undefined {
 		try {
-			if (!existsSync(this.host.paths.assignedTasks)) return;
 			const raw = JSON.parse(readFileSync(this.host.paths.assignedTasks, "utf8")) as {
 				version?: number;
 				tasks?: AssignedTaskRecord[];
 			};
-			if (raw?.version !== 1 || !Array.isArray(raw.tasks)) return;
+			if (raw?.version !== 1 || !Array.isArray(raw.tasks)) return undefined;
+			const map = new Map<string, AssignedTaskRecord>();
 			for (const entry of raw.tasks) {
 				if (!entry || typeof entry.taskId !== "string" || typeof entry.target !== "string") continue;
-				if (!this.host.assignedTasks.has(entry.taskId)) {
-					this.host.assignedTasks.set(entry.taskId, entry);
-				}
+				map.set(entry.taskId, entry);
 			}
-		} catch {
-			// 账本损坏不阻塞启动。
+			return map;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+			return undefined;
 		}
 	}
 
-	saveAssignedTasks(): void {
-		if (this.host.closing) return;
+	private syncAssignedTasksMap(next: Map<string, AssignedTaskRecord>): void {
+		this.host.assignedTasks.clear();
+		for (const [id, rec] of next) this.host.assignedTasks.set(id, rec);
+	}
+
+	loadAssignedTasks(): void {
+		this.reloadAssignedTasks(true);
+	}
+
+	reloadAssignedTasks(force = false): void {
+		const nextKey = reportStatKey(this.host.paths.assignedTasks);
+		if (!force && nextKey === this.assignedTasksStatKey) return;
+		const disk = this.readAssignedTasksDisk();
+		if (disk) this.syncAssignedTasksMap(disk);
+		this.assignedTasksStatKey = nextKey;
+	}
+
+	/** 跨前台安全变更未结单任务账本：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。 */
+	mutateAssignedTasks<T>(mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T): T {
+		if (this.host.closing) {
+			return mutate(this.host.assignedTasks, () => {});
+		}
+		let ran = false;
+		let result!: T;
+		let diskMap: Map<string, AssignedTaskRecord> | undefined;
 		try {
 			withStateLock(this.host.paths, () => {
-				writeJsonAtomic(this.host.paths.assignedTasks, {
-					version: 1,
-					tasks: [...this.host.assignedTasks.values()],
+				const loaded = this.readAssignedTasksDisk();
+				diskMap = loaded ?? new Map(
+					[...this.host.assignedTasks.entries()].map(([id, rec]) => [id, { ...rec }]),
+				);
+				let dirty = false;
+				result = mutate(diskMap, () => {
+					dirty = true;
 				});
+				ran = true;
+				if (dirty) {
+					writeJsonAtomic(this.host.paths.assignedTasks, {
+						version: 1,
+						tasks: [...diskMap.values()],
+					});
+				}
+				this.syncAssignedTasksMap(diskMap);
+				this.assignedTasksStatKey = reportStatKey(this.host.paths.assignedTasks);
 			});
+			return result;
 		} catch {
-			// 旁路持久化失败不阻断当前流程。
+			// 旁路持久化失败（如锁冲突）不阻断当前流程，至少保持本进程内存态一致。
+			if (!ran) {
+				return mutate(this.host.assignedTasks, () => {});
+			}
+			if (diskMap) this.syncAssignedTasksMap(diskMap);
+			return result;
 		}
 	}
 
 	assignedTasksOf(name: string): AssignedTaskRecord[] {
+		this.reloadAssignedTasks();
 		const out: AssignedTaskRecord[] = [];
 		for (const rec of this.host.assignedTasks.values()) {
 			if (rec.target === name) out.push(rec);
@@ -136,16 +195,67 @@ export class TaskController {
 		if (!target) return { ok: false, message: `找不到成员 "${targetRaw}"` };
 		this.host.assertOpen(target.name);
 
-		const reactivatedRecords: AssignedTaskRecord[] = [];
-		for (const rec of this.host.assignedTasks.values()) {
-			if (rec.target === target.name && rec.assigner === from && rec.state === "pending_review") {
-				rec.state = "active";
-				rec.reportedDone = false;
-				reactivatedRecords.push(rec);
+		const ownTasks = this.assignedTasksOf(target.name).filter(
+			(rec) => rec.assigner === from && (rec.state === "pending_review" || rec.state === "active"),
+		);
+		const liveWorktree = (rec: AssignedTaskRecord): { rec: AssignedTaskRecord; wt: WorktreeRecord } | undefined => {
+			const wt = this.host.worktreeOf(rec.taskId);
+			return wt && existsSync(wt.path) ? { rec, wt } : undefined;
+		};
+		const mentioned = ownTasks.filter(
+			(rec) =>
+				mentionsIdentifier(cleanText, rec.taskId) ||
+				(rec.worktreeBranch ? mentionsIdentifier(cleanText, rec.worktreeBranch) : false),
+		);
+
+		let toReactivateIds: Set<string>;
+		let worktreeCandidate: { rec: AssignedTaskRecord; wt: WorktreeRecord } | undefined;
+		if (mentioned.length > 0) {
+			const mentionedWts = mentioned
+				.map(liveWorktree)
+				.filter((item): item is { rec: AssignedTaskRecord; wt: WorktreeRecord } => Boolean(item));
+			if (mentionedWts.length > 1) {
+				const ids = mentionedWts.map((item) => item.rec.taskId).join("、");
+				return {
+					ok: false,
+					message: `一次 talk 不能同时返工多个隔离任务（${ids}），请分开发送并在每条消息中只写明一个 taskId。`,
+				};
 			}
+			toReactivateIds = new Set(mentioned.filter((rec) => rec.state === "pending_review").map((rec) => rec.taskId));
+			worktreeCandidate = mentionedWts[0];
+		} else {
+			const pendingReview = ownTasks.filter((rec) => rec.state === "pending_review");
+			const activeTasks = ownTasks.filter((rec) => rec.state === "active");
+			const scope = pendingReview.length > 0 ? pendingReview : activeTasks;
+			const scopeWts = scope
+				.map(liveWorktree)
+				.filter((item): item is { rec: AssignedTaskRecord; wt: WorktreeRecord } => Boolean(item));
+			if (scopeWts.length > 1 || (scopeWts.length === 1 && scope.length > 1)) {
+				const ids = scope.map((rec) => rec.taskId).join("、");
+				return {
+					ok: false,
+					message: `${target.codename}(${target.name}) 当前有多个待跟进任务（${ids}）且含隔离 worktree，请在 talk 正文中写明具体 taskId 再打回返工，避免写错 worktree。`,
+				};
+			}
+			toReactivateIds = new Set(pendingReview.map((rec) => rec.taskId));
+			worktreeCandidate = scopeWts[0];
 		}
-		const reactivated = reactivatedRecords.length > 0;
-		if (reactivated) this.saveAssignedTasks();
+
+		const reactivated = toReactivateIds.size > 0
+			? this.mutateAssignedTasks((tasks, markDirty) => {
+				let changed = false;
+				for (const id of toReactivateIds) {
+					const rec = tasks.get(id);
+					if (rec && rec.target === target.name && rec.assigner === from && rec.state === "pending_review") {
+						rec.state = "active";
+						rec.reportedDone = false;
+						markDirty();
+						changed = true;
+					}
+				}
+				return changed;
+			})
+			: false;
 		await this.host.syncMemberContext(target.name, reactivated);
 
 		this.host.emitViz({
@@ -158,24 +268,37 @@ export class TaskController {
 			summary: cleanText,
 		});
 
-		// 隔离任务的返工必须重新切回原 worktree 执行，绝不能在主目录里改文件。
-		const worktreeCandidate = (
-			reactivatedRecords.length > 0
-				? reactivatedRecords
-				: this.assignedTasksOf(target.name).filter((rec) => rec.assigner === from && rec.state === "active")
-		)
-			.map((rec) => ({ rec, wt: this.host.worktreeOf(rec.taskId) }))
-			.find((item): item is { rec: AssignedTaskRecord; wt: WorktreeRecord } => Boolean(item.wt && existsSync(item.wt.path)));
-
 		const talkMessage = `[talk from ${fromLabel}]\n${cleanText}`;
+		// 隔离任务的返工必须重新切回对应任务的原 worktree 执行，绝不能在主目录或其它任务的 worktree 里改文件。
 		if (worktreeCandidate && this.host.pool.memberDir(target.name) !== worktreeCandidate.wt.path) {
 			const { rec, wt } = worktreeCandidate;
-			const reworkPending: QueuedTask = {
-				...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, true),
-				reworkPrompt: talkMessage,
-				reworkWorktree: wt,
-			};
-			void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+			const existingPending = this.host.pending.get(rec.taskId);
+			if (existingPending && existingPending.reworkWorktree?.path === wt.path && !existingPending.started) {
+				existingPending.reworkPrompt = existingPending.reworkPrompt
+					? `${existingPending.reworkPrompt}\n\n${talkMessage}`
+					: talkMessage;
+				if (this.host.options.sessionId) {
+					updateTasks(this.host.paths, (tasks) =>
+						tasks.map((t) => (t.taskId === rec.taskId ? { ...t, reworkPrompt: existingPending.reworkPrompt } : t)),
+					);
+				}
+			} else {
+				const reworkPending: QueuedTask = {
+					...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, true),
+					reworkPrompt: talkMessage,
+					reworkWorktree: wt,
+					priorReportKey: reportStatKey(rec.reportPath),
+				};
+				if (this.host.options.sessionId) {
+					this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
+					const { cancellation: _cancellation, ...stored } = reworkPending;
+					updateTasks(this.host.paths, (tasks) => [
+						...tasks.filter((t) => t.taskId !== rec.taskId),
+						{ ...stored, sessionId: this.host.options.sessionId!, taskId: rec.taskId },
+					]);
+				}
+				void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+			}
 		} else {
 			void this.host.pool.insert(target.name, talkMessage).catch(() => {});
 		}
@@ -210,8 +333,9 @@ export class TaskController {
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
 
-		this.host.assignedTasks.delete(cleanId);
-		this.saveAssignedTasks();
+		this.mutateAssignedTasks((tasks, markDirty) => {
+			if (tasks.delete(cleanId)) markDirty();
+		});
 
 		const wasConcurrent = this.host.concurrentTasks.delete(cleanId);
 		if (outcome === "cancelled" && pendingJob) {
@@ -379,20 +503,22 @@ export class TaskController {
 
 		const concurrentNonWrite = !this.host.isWriteTask(target) && this.host.taskQueues.has(target);
 		const initialState: TaskLifecycleState = this.host.isWriteTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
-		this.host.assignedTasks.set(taskId, {
-			taskId,
-			target,
-			assigner: opts.assigner ?? "boss",
-			assignerLabel: fromLabel,
-			assignerDepartment: assignerMember?.department,
-			assignerGeneration: assignerMember?.generation,
-			text,
-			...(taskFile ? { taskFile } : {}),
-			state: initialState,
-			reportPath,
-			createdAt: Date.now(),
+		this.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set(taskId, {
+				taskId,
+				target,
+				assigner: opts.assigner ?? "boss",
+				assignerLabel: fromLabel,
+				assignerDepartment: assignerMember?.department,
+				assignerGeneration: assignerMember?.generation,
+				text,
+				...(taskFile ? { taskFile } : {}),
+				state: initialState,
+				reportPath,
+				createdAt: Date.now(),
+			});
+			markDirty();
 		});
-		this.saveAssignedTasks();
 
 		this.host.emitViz({
 			kind: "message",
@@ -408,7 +534,6 @@ export class TaskController {
 		if (concurrentNonWrite) {
 			const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files);
 			this.host.pending.set(taskId, pendingTask);
-			this.host.concurrentTasks.add(taskId);
 			if (this.host.options.sessionId) {
 				this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
 				const { cancellation: _cancellation, ...stored } = pendingTask;
@@ -418,16 +543,53 @@ export class TaskController {
 						: [...tasks, { ...stored, sessionId: this.host.options.sessionId!, taskId }]
 				));
 			}
+			// 尚未把触发消息送进成员当前回合前，绝不能加入 concurrentTasks，
+			// 避免前一条任务在 syncMemberContext 期间结束时误用前一条回复把本任务提前结算。
 			await this.host.syncMemberContext(target, true);
 			if (!this.host.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {
 				return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
 			}
+			if (this.host.assignedTasks.get(taskId)?.reportedDone) {
+				this.host.pending.delete(taskId);
+				if (this.host.options.sessionId) {
+					try {
+						updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
+					} catch {
+						// 账本清理失败不阻断返回。
+					}
+				}
+				return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+			}
 			if (!this.host.taskQueues.has(target)) {
-				this.host.concurrentTasks.delete(taskId);
 				void this.queueTask(taskId, pendingTask, reportPath).catch(() => {});
 			} else {
 				const triggerText = messageFrom(opts.sender ?? fromLabel, `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`);
-				void this.host.pool.insert(target, triggerText).catch(() => {});
+				let inserted = false;
+				try {
+					await this.host.pool.insert(target, triggerText);
+					inserted = true;
+				} catch {
+					inserted = false;
+				}
+				if (!this.host.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {
+					return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+				}
+				if (this.host.assignedTasks.get(taskId)?.reportedDone) {
+					this.host.pending.delete(taskId);
+					if (this.host.options.sessionId) {
+						try {
+							updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
+						} catch {
+							// 账本清理失败不阻断返回。
+						}
+					}
+					return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+				}
+				if (inserted && this.host.taskQueues.has(target)) {
+					this.host.concurrentTasks.add(taskId);
+				} else {
+					void this.queueTask(taskId, pendingTask, reportPath).catch(() => {});
+				}
 			}
 			this.host.onChange();
 			return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
@@ -492,7 +654,7 @@ export class TaskController {
 		this.host.reload();
 		const ids = interrupted && new Set(interrupted.map(({ taskId }) => taskId));
 		const pending = (sessionId ? readTasks(this.host.paths).filter((task) => task.sessionId === sessionId) : interrupted ?? [])
-			.filter(({ taskId }) => !this.host.pending.has(taskId) && (!ids || ids.has(taskId)) && !existsSync(reportFile(this.host.paths, taskId)));
+			.filter((task) => !this.host.pending.has(task.taskId) && (!ids || ids.has(task.taskId)) && !isTaskReportSettled(this.host.paths, task));
 		const invalid = new Set(pending.filter((task) => !this.host.isCurrentTask(task)).map((task) => task.taskId));
 		if (sessionId && invalid.size) updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !invalid.has(taskId)));
 		for (const { taskId, ...task } of pending) {
@@ -531,6 +693,7 @@ export class TaskController {
 		const { target } = pending;
 		this.host.pending.set(taskId, pending);
 		const previous = this.host.taskQueues.get(target);
+		this.reloadAssignedTasks();
 		if (!this.host.assignedTasks.has(taskId)) {
 			const assigner = pending.assigner ?? "boss";
 			const assignerMember = pending.assigner ? this.host.team.members[pending.assigner] : undefined;
@@ -539,19 +702,22 @@ export class TaskController {
 				: assigner === "boss"
 					? "boss"
 					: this.host.codenameOf(assigner);
-			this.host.assignedTasks.set(taskId, {
-				taskId,
-				target,
-				assigner,
-				assignerLabel,
-				assignerDepartment: pending.assignerDepartment ?? assignerMember?.department,
-				assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
-				text: pending.text,
-				state: previous && this.host.isWriteTask(target) ? "queued" : "active",
-				reportPath,
-				createdAt: Date.now(),
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				if (tasks.has(taskId)) return;
+				tasks.set(taskId, {
+					taskId,
+					target,
+					assigner,
+					assignerLabel,
+					assignerDepartment: pending.assignerDepartment ?? assignerMember?.department,
+					assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
+					text: pending.text,
+					state: previous && this.host.isWriteTask(target) ? "queued" : "active",
+					reportPath,
+					createdAt: Date.now(),
+				});
+				markDirty();
 			});
-			this.saveAssignedTasks();
 		}
 		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
 			.then(() => this.executeTaskBody(taskId, pending, reportPath))
@@ -594,7 +760,17 @@ export class TaskController {
 
 		const prior = pending.started;
 		const savedCheckout = prior?.worktree;
-		const existing = pending.reworkWorktree ?? (pending.resuming && (!prior || savedCheckout) ? this.host.worktreeOf(taskId) : undefined);
+		const liveReworkWorktree = pending.reworkWorktree ? this.host.worktreeOf(taskId) : undefined;
+		if (
+			pending.reworkWorktree &&
+			(!liveReworkWorktree ||
+				liveReworkWorktree.path !== pending.reworkWorktree.path ||
+				liveReworkWorktree.createdAt !== pending.reworkWorktree.createdAt ||
+				!existsSync(liveReworkWorktree.path))
+		) {
+			throw new Error(`无法恢复返工任务的 worktree：${pending.reworkWorktree.path}`);
+		}
+		const existing = liveReworkWorktree ?? (pending.resuming && (!prior || savedCheckout) ? this.host.worktreeOf(taskId) : undefined);
 		if (!pending.reworkWorktree && savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
 			throw new Error(`无法恢复原任务的 worktree：${savedCheckout.path}`);
 		}
@@ -646,7 +822,9 @@ export class TaskController {
 	): { prompt: string; nextSnapshot: SnapshotMemory } {
 		if (pending.reworkPrompt) {
 			return {
-				prompt: pending.reworkPrompt,
+				prompt: prior
+					? `${pending.reworkPrompt}\n\n（注：上次返工因会话中断未完成，请先核对当前 worktree 已有改动再继续完成任务 ${taskId}。）`
+					: pending.reworkPrompt,
 				nextSnapshot: { generation: member.generation ?? 1 },
 			};
 		}
@@ -683,18 +861,21 @@ export class TaskController {
 
 		this.host.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
 		this.host.pending.delete(taskId);
-		const assigned = this.host.assignedTasks.get(taskId);
-		const alreadyReportedDone = assigned?.reportedDone === true;
-		// 成员已用 report(done) 提交正式交付物时，原回合末尾的礼貌回复不得覆盖交付正文。
-		const effectiveReply = alreadyReportedDone && assigned?.lastReportText?.trim() ? assigned.lastReportText : reply;
-		if (assigned && !error) {
-			assigned.state = "pending_review";
-			if (!alreadyReportedDone && reply.trim()) assigned.lastReportText = reply;
-			this.saveAssignedTasks();
-		} else if (assigned && error) {
-			assigned.lastReportText = `失败：${error}`;
-			this.saveAssignedTasks();
-		}
+		const { assigned, alreadyReportedDone, effectiveReply } = this.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(taskId);
+			const reported = rec?.reportedDone === true;
+			// 成员已用 report(done) 提交正式交付物时，原回合末尾的礼貌回复不得覆盖交付正文。
+			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : reply;
+			if (rec && !error) {
+				rec.state = "pending_review";
+				if (!reported && reply.trim()) rec.lastReportText = reply;
+				markDirty();
+			} else if (rec && error) {
+				rec.lastReportText = `失败：${error}`;
+				markDirty();
+			}
+			return { assigned: rec, alreadyReportedDone: reported, effectiveReply: finalText };
+		});
 		void this.host.syncMemberContext(target, true).catch(() => {});
 
 		const finishedAt = Date.now();
@@ -814,10 +995,34 @@ export class TaskController {
 		}
 	}
 
+	/** 共享回合因主任务取消而中止时，把搭载在该回合上、未被取消的并发非写任务重新排入独立回合执行。 */
+	private requeueSurvivingConcurrentTasks(target: string): void {
+		if (this.host.stopped || this.host.closing || this.host.stoppingMembers.has(target)) return;
+		for (const otherId of [...this.host.concurrentTasks]) {
+			const otherPending = this.host.pending.get(otherId);
+			if (!otherPending || otherPending.target !== target) continue;
+			this.host.concurrentTasks.delete(otherId);
+			if (otherPending.cancellation.signal.aborted || otherPending.settledByFinish) {
+				if (this.host.pending.get(otherId) === otherPending) this.host.pending.delete(otherId);
+				continue;
+			}
+			const otherAssigned = this.host.assignedTasks.get(otherId);
+			if (otherAssigned?.reportedDone) {
+				if (this.host.pending.get(otherId) === otherPending) this.host.pending.delete(otherId);
+				continue;
+			}
+			const otherReportPath = otherAssigned?.reportPath ?? reportFile(this.host.paths, otherId);
+			void this.queueTask(otherId, otherPending, otherReportPath).catch(() => {});
+		}
+	}
+
 	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
 		const { target, cancellation } = pending;
 		const active = () => !this.host.stopped && !cancellation.signal.aborted && this.host.pending.get(taskId) === pending;
-		if (!active() || this.host.closing) return;
+		if (!active() || this.host.closing) {
+			if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
+			return;
+		}
 
 		let startedAt = Date.now();
 		let releaseMainWriter: (() => void) | undefined;
@@ -832,7 +1037,10 @@ export class TaskController {
 		let beforeMainTree: WorkingTreeSnapshot | undefined;
 		try {
 			const prepared = await this.prepareTaskWorkspace(taskId, pending, active);
-			if (!prepared) return;
+			if (!prepared) {
+				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
+				return;
+			}
 			const { member, prior } = prepared;
 			startedAt = prepared.startedAt;
 			isolation = prepared.isolation;
@@ -843,16 +1051,20 @@ export class TaskController {
 			beforeUsage = this.host.usageOf(target);
 
 			const { prompt, nextSnapshot } = this.composeTaskPrompt(taskId, pending, member, prior);
-			const assigned = this.host.assignedTasks.get(taskId);
-			if (assigned) {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				const assigned = tasks.get(taskId);
+				if (!assigned) return;
 				assigned.state = "active";
 				if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
-				this.saveAssignedTasks();
-			}
+				markDirty();
+			});
 			await this.host.syncMemberContext(target, true);
 			if (isolation.isolation) await this.host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			else if (this.host.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.host.cwd);
-			if (!active()) return;
+			if (!active()) {
+				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
+				return;
+			}
 			try {
 				outcome = await this.host.pool.runTask(
 					target,
@@ -862,7 +1074,10 @@ export class TaskController {
 					this.host.config.maxTaskDurationMs,
 				);
 			} catch {
-				if (!active()) return;
+				if (!active()) {
+					if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
+					return;
+				}
 				retries += 1;
 				this.host.tracker.markDead(target);
 				outcome = await this.host.pool.runTask(
@@ -913,7 +1128,11 @@ export class TaskController {
 				retries,
 			});
 		}
-		if (this.host.stopped || this.host.closing || cancellation.signal.aborted) return;
+		if (this.host.stopped || this.host.closing) return;
+		if (cancellation.signal.aborted) {
+			this.requeueSurvivingConcurrentTasks(target);
+			return;
+		}
 		for (const otherId of [...this.host.concurrentTasks]) {
 			const otherPending = this.host.pending.get(otherId);
 			if (!otherPending || otherPending.target !== target) continue;

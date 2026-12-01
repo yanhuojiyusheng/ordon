@@ -797,3 +797,324 @@ await check("task-model/bug7-stop-clears-tasks：/steward stop 清除已取消�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/p1-1-concurrent-sync-race：第一条审查在第二条推送上下文时结束，不得提前结算第二条或丢失触发", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-p1-1-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-p1-1", deliverToBoss: () => {} });
+		const holdT1 = Promise.withResolvers();
+		const enteredT1 = Promise.withResolvers();
+		const ctxEnteredT2 = Promise.withResolvers();
+		const releaseCtxT2 = Promise.withResolvers();
+		const t2RunStarted = Promise.withResolvers();
+		const runPrompts = [];
+		const insertPrompts = [];
+
+		const origSetContext = rt.pool.setContext.bind(rt.pool);
+		let blockNextR1Ctx = false;
+		rt.pool.setContext = async (name, ctx) => {
+			if (name === "r1" && blockNextR1Ctx) {
+				blockNextR1Ctx = false;
+				ctxEnteredT2.resolve();
+				await releaseCtxT2.promise;
+			}
+			return origSetContext(name, ctx);
+		};
+		rt.pool.insert = async (_name, text) => {
+			insertPrompts.push(text);
+			return "";
+		};
+		let runCount = 0;
+		rt.pool.runTask = async (_name, prompt) => {
+			runCount += 1;
+			runPrompts.push(prompt);
+			if (runCount === 1) {
+				enteredT1.resolve();
+				await holdT1.promise;
+				return { status: "done", text: "第一条审查结论" };
+			}
+			t2RunStarted.resolve();
+			return { status: "done", text: "第二条独立审查结论" };
+		};
+
+		const t1 = await rt.createTask("r1", "审查任务一");
+		await enteredT1.promise;
+
+		// 派第二条时卡在 syncMemberContext，并在此时让第一条结束。
+		blockNextR1Ctx = true;
+		const t2Promise = rt.createTask("r1", "审查任务二");
+		await ctxEnteredT2.promise;
+		holdT1.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		// 第一条已结束，但第二条尚未送达，绝不能被第一条误结算或写报告。
+		const t1Rec = rt.assignedTasksOf("r1").find((r) => r.taskId === t1.taskId);
+		const t2RecMid = rt.assignedTasksOf("r1").find((r) => r.taskId !== t1.taskId);
+		assert(t1Rec?.state === "pending_review", `第一条应已待验收：${JSON.stringify(t1Rec)}`);
+		assert(t2RecMid && t2RecMid.state === "active", `第二条尚未送达不应被标为待验收：${JSON.stringify(t2RecMid)}`);
+		assert(!existsSync(t2RecMid.reportPath), "第二条尚未送达不应写出报告文件");
+
+		// 放行上下文推送：第二条应自动走独立回合执行并写出自己的报告。
+		releaseCtxT2.resolve();
+		const t2 = await t2Promise;
+		await t2RunStarted.promise;
+		await rt.settlePending(2000);
+
+		assert(runCount === 2, `第二条应实际启动独立回合，runCount=${runCount}`);
+		assert(runPrompts[1]?.includes(t2.taskId), `第二条独立回合应带自身编号：${JSON.stringify(runPrompts)}`);
+		assert(insertPrompts.length === 0, `第一条已结束时不应再往旧回合 insert：${JSON.stringify(insertPrompts)}`);
+		const report2 = readFileSync(t2.reportPath, "utf8");
+		assert(report2.includes("第二条独立审查结论") && !report2.includes("第一条审查结论"), `第二条报告应只包含自身结论：\n${report2}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/p1-2-multi-foreground-ledger：两个前台并发派活不互相覆盖 assigned-tasks.json，重启后可正常结单", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-p1-2-"));
+	try {
+		buildSampleTeam(dir);
+		// 两个前台同时启动（启动时账本均为空）。
+		const rtA = new StewardRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} });
+		const rtB = new StewardRuntime({ cwd: dir, sessionId: "sess-fg-b", deliverToBoss: () => {} });
+		rtA.pool.runTask = async () => ({ status: "done", text: "前台 A 完工" });
+		rtB.pool.runTask = async () => ({ status: "done", text: "前台 B 完工" });
+
+		// 前台 A 给 w1 派活并进入 pending_review。
+		const tA = await rtA.createTask("w1", "前台 A 的任务");
+		await rtA.settlePending(2000);
+		assert(rtA.assignedTasksOf("w1").some((r) => r.taskId === tA.taskId && r.state === "pending_review"), "前台 A 的任务应待验收");
+
+		// 前台 B（内存里没有 tA）给 w2 派活并完工：不得覆盖前台 A 的记录。
+		const tB = await rtB.createTask("w2", "前台 B 的任务");
+		await rtB.settlePending(2000);
+
+		await rtA.stopAndWait();
+		// 重开前台 A：仍能看到 tA 且可 finish_task 结单，同时不破坏前台 B 的 tB。
+		const rtA2 = new StewardRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} });
+		rtA2.pool.say = async () => {};
+		rtA2.pool.insert = async () => "";
+		const restoredA = rtA2.assignedTasksOf("w1");
+		assert(restoredA.some((r) => r.taskId === tA.taskId && r.state === "pending_review"), `重开 A 后 tA 应仍在账本中：${JSON.stringify(restoredA)}`);
+		const finA = await rtA2.finishTask("boss", tA.taskId, { outcome: "done", summary: "A 验收通过" });
+		assert(finA.ok, `重开 A 后应可正常结单 tA：${JSON.stringify(finA)}`);
+
+		// 前台 B 的 tB 必须完好无损。
+		const remainB = rtB.assignedTasksOf("w2");
+		assert(remainB.length === 1 && remainB[0].taskId === tB.taskId && remainB[0].state === "pending_review",
+			`A 结单后不应覆盖 B 的待验收任务：${JSON.stringify(remainB)}`);
+		await rtA2.stopAndWait();
+		await rtB.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个隔离任务时，按 talk 中的 taskId 精准激活并切进对应 worktree", async () => {
+	const dir = initGitRepo("steward-p1-3-");
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-p1-3", deliverToBoss: () => {} });
+		const observed = [];
+		let round = 0;
+		rt.pool.runTask = async (name, prompt) => {
+			round += 1;
+			const memberDir = rt.pool.memberDir(name);
+			observed.push({ round, memberDir, prompt });
+			const targetDir = memberDir ?? dir;
+			writeFileSync(join(targetDir, `round${round}.txt`), `r${round}\n`, "utf8");
+			return { status: "done", text: `第 ${round} 轮完成` };
+		};
+
+		// 连续派两条隔离任务给同一个 w1，均进入 pending_review。
+		const t1 = await rt.createTask("w1", "隔离任务 1", undefined, undefined, { isolate: true });
+		await rt.settlePending(3000);
+		const t2 = await rt.createTask("w1", "隔离任务 2", undefined, undefined, { isolate: true });
+		await rt.settlePending(3000);
+		const wt1 = rt.worktreeOf(t1.taskId);
+		const wt2 = rt.worktreeOf(t2.taskId);
+		assert(wt1 && wt2 && wt1.path !== wt2.path, "两条任务应各自拥有独立 worktree");
+
+		// 1) 未写明 taskId 的模糊返工应被拒绝，避免写错 worktree。
+		const ambiguous = await rt.sendTalk("boss", "w1", "请补写边界测试");
+		assert(!ambiguous.ok && ambiguous.message.includes("taskId"), `多隔离任务未指定编号应拒绝返工：${JSON.stringify(ambiguous)}`);
+		assert(rt.assignedTasksOf("w1").every((r) => r.state === "pending_review"), "被拒后两条任务均应保持 pending_review");
+
+		// 2) 明确写明第二个任务编号：只重新激活 t2，并切进 wt2 执行。
+		const rework = await rt.sendTalk("boss", "w1", `请针对 ${t2.taskId} 补写 round3.txt`);
+		assert(rework.ok, `指定 t2 编号的返工应成功：${JSON.stringify(rework)}`);
+		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "t1 不应被误激活");
+		await rt.settlePending(3000);
+
+		assert(observed.length === 3 && observed[2].memberDir === wt2.path, `返工必须切入 wt2，实际：${JSON.stringify(observed)}`);
+		assert(existsSync(join(wt2.path, "round3.txt")), "返工改动必须落在 wt2");
+		assert(!existsSync(join(wt1.path, "round3.txt")), "返工改动绝不能写进 wt1");
+		assert(!existsSync(join(dir, "round3.txt")), "返工改动绝不能写进主目录");
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/p2-4-cancel-first-concurrent-reviewer：取消第一条并行审查后，第二条自动重排到独立回合执行完毕", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-p2-4-"));
+	try {
+		buildSampleTeam(dir);
+		const bossMsgs = [];
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-p2-4", deliverToBoss: (text) => bossMsgs.push(text) });
+		const enteredT1 = Promise.withResolvers();
+		const enteredT2 = Promise.withResolvers();
+		rt.pool.abort = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+
+		let runCount = 0;
+		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			runCount += 1;
+			if (runCount === 1) {
+				enteredT1.resolve();
+				await new Promise((resolve) => {
+					if (signal?.aborted) resolve();
+					else signal?.addEventListener("abort", resolve, { once: true });
+				});
+				return { status: "failed", text: "", error: "cancelled" };
+			}
+			enteredT2.resolve();
+			return { status: "done", text: "结论：第二条审查独立完成" };
+		};
+
+		const t1 = await rt.createTask("r1", "并行审查 1");
+		await enteredT1.promise;
+		const t2 = await rt.createTask("r1", "并行审查 2");
+
+		// 取消第一条：第二条不能滞留在 active 且无人执行。
+		const cancelled = await rt.finishTask("boss", t1.taskId, { outcome: "cancelled", summary: "取消第一条" });
+		assert(cancelled.ok, `取消第一条应成功：${JSON.stringify(cancelled)}`);
+
+		const t2Started = await Promise.race([
+			enteredT2.promise.then(() => true),
+			new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+		]);
+		assert(t2Started, "取消第一条后，第二条并行任务必须自动切入独立回合继续执行");
+		await rt.settlePending(2000);
+
+		const t2Rec = rt.assignedTasksOf("r1").find((r) => r.taskId === t2.taskId);
+		assert(t2Rec?.state === "pending_review", `第二条完成后应进入 pending_review：${JSON.stringify(t2Rec)}`);
+		assert(existsSync(t2.reportPath) && readFileSync(t2.reportPath, "utf8").includes("第二条审查独立完成"), "第二条应写出独立报告");
+		assert(bossMsgs.some((m) => m.includes(t2.taskId)), `boss 应收到第二条回执：${JSON.stringify(bossMsgs)}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/p2-5-rework-recovery-restart-and-reload：隔离返工中断后，重启与 /reload 均能恢复并继续在原 worktree 执行", async () => {
+	// A) 持久化会话重启恢复
+	const dirRestart = initGitRepo("steward-p2-5-restart-");
+	try {
+		buildSampleTeam(dirRestart);
+		const rt1 = new StewardRuntime({ cwd: dirRestart, sessionId: "sess-p2-5", deliverToBoss: () => {} });
+		const enteredRework = Promise.withResolvers();
+		let round = 0;
+		rt1.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			round += 1;
+			const targetDir = rt1.pool.memberDir(name) ?? dirRestart;
+			if (round === 1) {
+				writeFileSync(join(targetDir, "r1.txt"), "v1\n", "utf8");
+				return { status: "done", text: "首轮完成" };
+			}
+			enteredRework.resolve();
+			await new Promise((resolve) => {
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", resolve, { once: true });
+			});
+			return { status: "failed", text: "", error: "interrupted" };
+		};
+
+		const t1 = await rt1.createTask("w1", "隔离任务", undefined, undefined, { isolate: true });
+		await rt1.settlePending(3000);
+		const wt1 = rt1.worktreeOf(t1.taskId);
+		assert(wt1 && existsSync(t1.reportPath), "首轮应建出 worktree 并写出报告");
+
+		const talked = await rt1.sendTalk("boss", "w1", `请针对 ${t1.taskId} 补写 r2.txt`);
+		assert(talked.ok, `发起返工应成功：${talked.message}`);
+		await enteredRework.promise;
+		await rt1.stopAndWait();
+
+		// 重开同一会话：必须识别到未完成返工并恢复到原 worktree。
+		const rt2 = new StewardRuntime({ cwd: dirRestart, sessionId: "sess-p2-5", deliverToBoss: () => {} });
+		const resumedDirs = [];
+		rt2.pool.runTask = async (name, prompt) => {
+			const memberDir = rt2.pool.memberDir(name);
+			resumedDirs.push({ memberDir, prompt });
+			writeFileSync(join(memberDir ?? dirRestart, "r2.txt"), "v2\n", "utf8");
+			return { status: "done", text: "重启后返工完成" };
+		};
+		assert(rt2.hasPausedTasks(), "重启后 hasPausedTasks 应检测到中断的隔离返工");
+		const resumedCount = rt2.resumeTasks();
+		assert(resumedCount === 1, `重启后应恢复 1 条返工任务，实际 ${resumedCount}`);
+		await rt2.settlePending(3000);
+
+		assert(resumedDirs.length === 1 && resumedDirs[0].memberDir === wt1.path, `重启恢复的返工必须在原 worktree 执行：${JSON.stringify(resumedDirs)}`);
+		assert(existsSync(join(wt1.path, "r2.txt")) && !existsSync(join(dirRestart, "r2.txt")), "返工改动应只落在 wt1");
+		assert(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "恢复完成后应回到 pending_review");
+		assert(rt2.mergeWorktree(t1.taskId).ok, "恢复返工完成后应可正常合并 worktree");
+		assert(existsSync(join(dirRestart, "r1.txt")) && existsSync(join(dirRestart, "r2.txt")), "合并后主目录应含首轮与返工改动");
+		await rt2.stopAndWait();
+	} finally {
+		rmSync(dirRestart, { recursive: true, force: true });
+	}
+
+	// B) 一次性会话 /reload 快照恢复（无 sessionId）
+	const dirReload = initGitRepo("steward-p2-5-reload-");
+	try {
+		buildSampleTeam(dirReload);
+		const rt3 = new StewardRuntime({ cwd: dirReload, deliverToBoss: () => {} });
+		const enteredRework = Promise.withResolvers();
+		let round = 0;
+		rt3.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			round += 1;
+			const targetDir = rt3.pool.memberDir(name) ?? dirReload;
+			if (round === 1) {
+				writeFileSync(join(targetDir, "r1.txt"), "v1\n", "utf8");
+				return { status: "done", text: "首轮完成" };
+			}
+			enteredRework.resolve();
+			await new Promise((resolve) => {
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", resolve, { once: true });
+			});
+			return { status: "failed", text: "", error: "reloading" };
+		};
+
+		const t2 = await rt3.createTask("w1", "隔离任务 reload", undefined, undefined, { isolate: true });
+		await rt3.settlePending(3000);
+		const wt2 = rt3.worktreeOf(t2.taskId);
+		const talked = await rt3.sendTalk("boss", "w1", `请针对 ${t2.taskId} 补写 reload.txt`);
+		assert(talked.ok, `发起返工应成功：${talked.message}`);
+		await enteredRework.promise;
+		const snapshot = rt3.snapshotReloadTasks();
+		assert(snapshot.some((item) => item.taskId === t2.taskId), `reload 快照应包含返工任务：${JSON.stringify(snapshot)}`);
+		await rt3.stopAndWait();
+
+		const rt4 = new StewardRuntime({ cwd: dirReload, deliverToBoss: () => {} });
+		const reloadDirs = [];
+		rt4.pool.runTask = async (name) => {
+			const memberDir = rt4.pool.memberDir(name);
+			reloadDirs.push(memberDir);
+			writeFileSync(join(memberDir ?? dirReload, "reload.txt"), "ok\n", "utf8");
+			return { status: "done", text: "reload 后返工完成" };
+		};
+		const reloadedCount = rt4.resumeTasks(snapshot);
+		assert(reloadedCount === 1, `/reload 应恢复 1 条返工任务，实际 ${reloadedCount}`);
+		await rt4.settlePending(3000);
+
+		assert(reloadDirs.length === 1 && reloadDirs[0] === wt2.path, `/reload 恢复的返工必须在原 worktree 执行：${JSON.stringify(reloadDirs)}`);
+		assert(existsSync(join(wt2.path, "reload.txt")) && !existsSync(join(dirReload, "reload.txt")), "/reload 返工改动应只落在原 worktree");
+		await rt4.stopAndWait();
+	} finally {
+		rmSync(dirReload, { recursive: true, force: true });
+	}
+});

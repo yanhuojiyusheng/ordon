@@ -249,7 +249,8 @@ export class StewardRuntime {
 			sendTalk: (from, targetRaw, text) => rt.sendTalk(from, targetRaw, text),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
-			saveAssignedTasks: () => rt.tasks.saveAssignedTasks(),
+			reloadAssignedTasks: (force) => rt.tasks.reloadAssignedTasks(force),
+			mutateAssignedTasks: (mutate) => rt.tasks.mutateAssignedTasks(mutate),
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),
 			releaseWorktree: (member) => rt.releaseWorktree(member),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
@@ -511,6 +512,7 @@ export class StewardRuntime {
 			this.approval = reconcileApproval(this.paths);
 			this.approvalStatKey = nextApprovalKey;
 		}
+		this.tasks.reloadAssignedTasks();
 		return this.team;
 	}
 
@@ -1189,6 +1191,7 @@ export class StewardRuntime {
 	}
 
 	pendingTaskSummaries(): Map<string, { target: string; text: string; assigner?: string }> {
+		this.tasks.reloadAssignedTasks();
 		const out = new Map<string, { target: string; text: string; assigner?: string }>();
 		for (const [taskId, rec] of this.assignedTasks) {
 			out.set(taskId, {

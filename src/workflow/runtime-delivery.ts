@@ -204,18 +204,24 @@ export class DeliveryController {
 			Boolean(event.reason?.trim());
 		const escalate = event.escalate && (roleCanAlwaysEscalate || workerCriticalEscalate);
 
+		this.host.reloadAssignedTasks();
 		const linkedTask = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
 		const taskMatchesSender = Boolean(linkedTask && linkedTask.target === sender.name);
-		if (taskMatchesSender && linkedTask && isDone) {
-			linkedTask.state = "pending_review";
-			linkedTask.lastReportText = event.text;
-			linkedTask.reportedDone = true;
-			this.host.saveAssignedTasks();
-			if (event.taskId && this.host.concurrentTasks.delete(event.taskId)) {
-				this.host.pending.delete(event.taskId);
+		if (taskMatchesSender && linkedTask && isDone && event.taskId) {
+			const doneTaskId = event.taskId;
+			this.host.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(doneTaskId);
+				if (!rec || rec.target !== sender.name) return;
+				rec.state = "pending_review";
+				rec.lastReportText = event.text;
+				rec.reportedDone = true;
+				markDirty();
+			});
+			if (this.host.concurrentTasks.delete(doneTaskId)) {
+				this.host.pending.delete(doneTaskId);
 				if (this.host.options.sessionId) {
 					try {
-						updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== event.taskId));
+						updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== doneTaskId));
 					} catch {
 						// 账本清理失败不阻断交卷投递。
 					}

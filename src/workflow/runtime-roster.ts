@@ -483,14 +483,14 @@ export class RosterController {
 					updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !stopped.has(taskId)));
 				}
 				this.host.cancelTasks(targets);
-				let removedAssigned = false;
-				for (const [id, rec] of this.host.assignedTasks) {
-					if (stopped.has(id) || (targets.has(rec.target) && (rec.state === "active" || rec.state === "queued"))) {
-						this.host.assignedTasks.delete(id);
-						removedAssigned = true;
+				this.host.mutateAssignedTasks((tasks, markDirty) => {
+					for (const [id, rec] of tasks) {
+						if (stopped.has(id) || (targets.has(rec.target) && (rec.state === "active" || rec.state === "queued"))) {
+							tasks.delete(id);
+							markDirty();
+						}
 					}
-				}
-				if (removedAssigned) this.host.saveAssignedTasks();
+				});
 				cancelled = stopped.size;
 			} finally {
 				release();
@@ -592,13 +592,16 @@ export class RosterController {
 				this.host.pool.forget(member.name);
 				this.host.tracker.drop(member.name);
 			}
-			this.host.emitViz({ kind: "roster_event", action: "fired", names: fired.map((m) => m.name) });
-			for (const member of fired) {
-				for (const [id, rec] of this.host.assignedTasks) {
-					if (rec.target === member.name) this.host.assignedTasks.delete(id);
+			const firedNames = new Set(fired.map((m) => m.name));
+			this.host.emitViz({ kind: "roster_event", action: "fired", names: [...firedNames] });
+			this.host.mutateAssignedTasks((tasks, markDirty) => {
+				for (const [id, rec] of tasks) {
+					if (firedNames.has(rec.target)) {
+						tasks.delete(id);
+						markDirty();
+					}
 				}
-			}
-			this.host.saveAssignedTasks();
+			});
 			this.host.broadcastMemberContexts(false);
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
@@ -660,13 +663,16 @@ export class RosterController {
 				this.host.pool.forget(member.name);
 				this.host.tracker.drop(member.name);
 			}
-			this.host.emitViz({ kind: "roster_event", action: "fired", names: fired.map((m) => m.name) });
-			for (const member of fired) {
-				for (const [id, rec] of this.host.assignedTasks) {
-					if (rec.target === member.name) this.host.assignedTasks.delete(id);
+			const firedNames = new Set(fired.map((m) => m.name));
+			this.host.emitViz({ kind: "roster_event", action: "fired", names: [...firedNames] });
+			this.host.mutateAssignedTasks((tasks, markDirty) => {
+				for (const [id, rec] of tasks) {
+					if (firedNames.has(rec.target)) {
+						tasks.delete(id);
+						markDirty();
+					}
 				}
-			}
-			this.host.saveAssignedTasks();
+			});
 			this.host.broadcastMemberContexts(false);
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
