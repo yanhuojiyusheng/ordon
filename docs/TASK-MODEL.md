@@ -1,0 +1,28 @@
+# pi-steward 任务模型与动态状态块定稿
+
+本文记录任务生命周期与全员 `[STEWARD ACTIVE]` 动态状态块重构后的核心契约。
+
+## 1. 四个核心原语
+
+| 工具 | 定位 | 权限（代码层 `authorize()` 硬拦） | 行为 |
+| --- | --- | --- | --- |
+| `create_task` | 正式派活（建 `taskId`、落盘任务、挂进目标 `[TASKS]`、写任务可隔离 worktree） | **boss**：所有人；**部长（manager）**：本部门成员 + 其他现任部长；直属 boss 成员与普通成员无此工具 | 将任务写入目标活跃任务表（非写角色直接 `active` 不堵队列；worker 若有在跑写任务则标 `queued`），向目标会话发极简触发消息 `[from <发活人>] 新增任务 <taskId>`，删除旧状态块并在最新位置重锚新 `[STEWARD ACTIVE]` 块。 |
+| `talk` | 纯对话 / 协作交流 / 提醒 / 打回修改（**不建工单、不进队列、不占 worktree、零阻塞**） | **全员拥有**，按角色与直属身份硬鉴权：<br>• **boss** → 所有人<br>• **部长** → `boss` + 本部门所有成员 + 其他所有现任部长<br>• **部门内普通成员** → 本部门同事 + 本部门部长（**禁止 `talk` boss**）<br>• **直属 boss 成员** → `boss` + 其他直属成员 + 所有现任部长 | 以 `[talk from <代号>] <正文>` 直接注入目标会话并唤醒 `idle`/`wait`，不改 `[TASKS]`、不写任务报告。 |
+| `report` | 向上级汇报（阶段进展 / 发现问题 / 完成待验收） | 所有非 boss 成员：<br>• 带 `taskId` 时路由给该任务的**派活人**；不带 `taskId` 时报给直属上级（本部门部长，无部门则 `boss`）。<br>• 越级 `to: "boss"`：`reviewer`/`planner` 随时可越级；普通 `worker` 仅允许 `severity: "critical"` 且必填 `reason`，送达 boss 时醒目标注并抄送在岗部长。 | `kind: "progress"` 同步进展；`kind: "blocker"` 告警/打破 `wait(all)`；`kind: "done"`（带 `taskId`）将任务置为 `pending_review` 并唤醒派活人验收，**不自行删除任务**。 |
+| `finish_task` | 正式验收结单（**单条与多条任务统一走它**） | **派活人（上级）或 boss**（直属 boss 成员与普通成员无此工具） | 支持 `outcome: "done" \| "cancelled"`：写任务报告、沉淀共享事实、释放 worktree 绑定、从执行者 `[TASKS]` 删除该任务并重锚最新状态块；清空后 `[TASKS]` 写明「暂时无任务，可保持空闲（idle）」。 |
+
+### 兜底规则
+- 成员跑完一轮自然停下，若未调用 `wait` 且未对当前 `active` 任务调用 `report(kind="done")`，系统自动把其最后回复转给派活人并提示「任务尚未结单，确认无误请调 `finish_task` 或用 `talk` 打回」，避免静默丢消息。
+
+## 2. 全员 `[STEWARD ACTIVE]` 动态状态块
+
+boss 与所有成员共用 `LiveContext`（[retention.ts](../src/extension/retention.ts)）在 `context_with_system` 动态注入，**不落盘到 `.jsonl`，上下文里永远只保留 1 份**：
+
+- **boss**：包含 `[PLAN]`、`[TEAM]`（全员）、`[BOARD]`、`[NOW]`。
+- **非 boss 成员**：包含 `[BOARD]`、`[TEAM]`（按角色裁剪）、`[NOTES]`/`[FACTS]`（有则显示）、`[TASKS]`。
+  - `[TEAM]` 可见范围：
+    - **部长**：`boss` + 本部门全员 + 其他所有部门的部长；
+    - **部门内普通成员**：`boss` + 本部门全员；
+    - **直属 boss 成员**：`boss` + 其他直属成员 + 所有部门的部长。
+  - **重锚时机**：新增任务、任务状态变更或结单、`board.md` 变更、可见团队成员增删或粗粒度状态变更时，删除旧位置老块并在最新消息之后插入新块；同一 run 内的工具调用与瞬态工具名切换保持冻结以命中 Prompt Cache。
+  - 派活时不再向正文重复拼接 `board`、`notes` 或 `facts`，由状态块直接读取最新状态。

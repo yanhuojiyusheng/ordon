@@ -94,13 +94,24 @@ boss 和所有成员可以单独调用 `wait({ seconds: 120 })`（默认 `mode: 
 
 ## 状态块只留一份
 
-`[STEWARD ACTIVE …]` 采用**尾部锚定**（run 开始时锚在当前历史尾部、一个 run 内冻结重放、下个 run 再按最新状态锚定），既不会每个请求都在历史中段留下一墙重复块，也避免把可变状态钉在对话开头反复击穿历史前缀的 prompt cache。后台成员瞬态切换工具（`tool_end` / `request_end`）不触发 run 内重锚；成员吐字时面板虚影随之刷新（16ms 节流）。
+boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定**（run 开始或状态变更时删老块并在当前历史尾部锚定新块、一个 run 内冻结重放），既不会每个请求都在历史中段留下一墙重复块，也避免把可变状态钉在对话开头反复击穿历史前缀的 prompt cache。
 
-## 回执怎么回来
+- **boss**：持有 `[PLAN]`、`[TEAM]`、`[BOARD]`、`[NOW]`。
+- **成员**：持有 `[BOARD]`（自动读取最新 `.pi/steward/board.md`，派活无需重复传 board）、按角色裁剪的 `[TEAM]`（普通成员只见 boss 与本部门；部长见 boss、本部门与其他部门现任部长；直属 boss 成员见 boss、其他直属同事与所有部门现任部长）、`[NOTES]` / `[FACTS]` 及 `[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）。只有 boss 持有 `[PLAN]`。
+- 后台成员瞬态切换工具（`tool_end` / `request_end`）不触发 run 内重锚；成员吐字时面板虚影随之刷新（16ms 节流）。
 
-成员干完活会以 `[reply from 小满] (task …, report …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
-manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 只留给
-`reviewer` / `planner`（`report({ to: "boss" })`）；派活人中途被开除时回执退回 boss，不悬空。默认 `auto`：**正常完工走 `queue`（本轮结束再交付），失败、卡死告警与阻塞 `report` 走 `steer`（立刻插进当前回合）**。长回复会自动压缩成紧凑摘要并附 `reports/<taskId>.md` 路径。想强制全部立即插入或全部排队时可切换：
+## 协作四原语与回执怎么回来
+
+任务派发、结单、日常对话与向上汇报拆为四个正交工具（详见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)）：
+
+- **`create_task`（正式派活）**：boss 可派全员，部长可派本部门成员或其他部门现任部长（直属与普通成员无此工具）。新任务写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\n新增任务 <taskId>（详情见下方最新状态块 [TASKS]）`。非写角色（部长 / 审查 / 规划）支持多任务并行激活，消除跨部门 AB-BA 死锁。
+- **`finish_task`（验收结单）**：无论单条还是多条任务统一由派活上级或 boss 调用 `finish_task` 结单（`done` / `cancelled`），落盘报告、从成员 `[TASKS]` 删除该任务并重锚最新状态块。
+- **`talk`（非阻塞对话）**：全员可用，用于提醒、沟通细节或打回修改，不建任务且立刻唤醒对方。权限硬校验：boss 可 talk 全员；部长可 talk boss、本部门与其他部长；直属 boss 成员可 talk boss、所有部长与其他直属同事；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
+- **`report`（向上汇报与交卷）**：支持 `kind: "progress" | "blocker" | "done"`，带 `taskId` 时精准路由给派活人。成员做完任务调 `report({ taskId, kind: "done", text })` 提交验收，由派活人确认后调 `finish_task` 结单；未调 `report(done)` 直接结束回合时自动兜底转发并提醒上级结单。
+
+成员干完活会以 `[reply from 小满] (task …, report …)` 或 `[report/done from 小满] (task …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
+manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 留给
+`reviewer` / `planner`（`report({ to: "boss" })`），部门内普通 `worker` 仅在极端严重情况且同时提供 `severity: "critical"` 与 `reason` 时允许越级上报并抄送部长；派活人中途被开除时回执退回 boss，不悬空。默认 `auto`：**正常完工走 `queue`（本轮结束再交付），失败、卡死告警与阻塞 `report` 走 `steer`（立刻插进当前回合）**。长回复会自动压缩成紧凑摘要并附 `reports/<taskId>.md` 路径。想强制全部立即插入或全部排队时可切换：
 
 ```bash
 /steward delivery steer   # 全部立即插进当前回合
@@ -164,11 +175,11 @@ worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff �
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `codemode`） | 调研、出编制计划、组建团队、亲自执行或派活、验收交付 |
-| manager（部长） | read/grep/find/ls/bash/codemode + hire/fire/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可联系其他部长；用 `report` 与 boss 沟通 |
-| worker | read/write/edit/grep/find/bash/ls/codemode/report/wait | 干活 |
-| reviewer | read/grep/find/ls/bash/codemode/report/wait | 只读 + 跑测试，**没有写权限** |
-| planner | read/grep/find/ls/codemode/report/wait | 只读出计划 |
+| boss | 前台会话，全套工具（含 `create_task` / `finish_task` / `talk` / `codemode`） | 调研、出编制计划、组建团队、亲自执行或派活、验收结单并交付 |
+| manager（部长） | read/grep/find/ls/bash/codemode + hire/fire/create_task/finish_task/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可给本部门或其他部长 `create_task` / `finish_task`；可与 boss、本部门及其他部长 `talk` |
+| worker | read/write/edit/grep/find/bash/ls/codemode/talk/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `report` 交卷 |
+| reviewer | read/grep/find/ls/bash/codemode/talk/report/wait | 只读 + 跑测试，**没有写权限**；可随时 `report({ to: "boss" })` 越级 |
+| planner | read/grep/find/ls/codemode/talk/report/wait | 只读出计划；可随时 `report({ to: "boss" })` 越级 |
 
 - **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `propose_plan` / `hire` / `finish` 标为 `model-only` 禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
 - manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker。
