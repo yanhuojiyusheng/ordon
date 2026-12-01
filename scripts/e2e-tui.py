@@ -516,7 +516,7 @@ def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
 
 
 def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
-    """首单的报告状态、boss 回执、代号来源各自独立；`done` 只是前两者的合取。"""
+    """返回首单的 ID、报告完成状态及收到的 boss 回执。"""
     assignment = first_assignment(entries)
     if not assignment:
         return "", False, []
@@ -537,7 +537,7 @@ def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[st
         if text.startswith(("[report/done from", "[reply from"))
     ]
     delivered = [text for text in texts if boss.match(text) or legacy.match(text)]
-    return task_id, status_done and bool(delivered), delivered
+    return task_id, status_done, delivered
 
 
 def recipient_codename(members: dict[str, dict], assignment: dict) -> str:
@@ -704,7 +704,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
             status_line = next((line.strip() for line in fh if line.startswith("- status:")), "")
     except (FileNotFoundError, OSError):
         status_line = ""
-    add("退出后任务跑完（报告 status: done）", done, f"任务 {task_id}：{status_line or '报告不存在'} 且{'有' if delivered else '没有'} boss 回执" if task_id else "未找到 boss 的派活结果")
+    add("退出后任务跑完（报告 status: done）", done, f"任务 {task_id}：{status_line or '报告不存在'}" if task_id else "未找到 boss 的派活结果")
     add("报告回到 boss 对话", bool(delivered), delivered[0].splitlines()[0] if delivered else f"本轮会话没有任务 {task_id} 的 boss 回执（给其他成员的头不算）：{session_path}")
 
     # 仅检查实际回执首行，并允许代号恰好与内部名相同。
