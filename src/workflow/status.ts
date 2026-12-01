@@ -1,7 +1,8 @@
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
-import type { StewardPaths } from "../project/paths.js";
+import { sessionFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
@@ -173,6 +174,110 @@ function appendFocusText(status: MemberStatus, delta: string): void {
 	}
 }
 
+/** 重启时从成员 session JSONL 尾部最多读取的字节数（避免超大历史拖慢启动）。 */
+const SESSION_HYDRATE_MAX_BYTES = 128 * 1024;
+
+function readFileTailUtf8(path: string, maxBytes: number): string {
+	let fd: number | undefined;
+	try {
+		const size = statSync(path).size;
+		if (size <= 0) return "";
+		const start = Math.max(0, size - maxBytes);
+		const len = size - start;
+		const buf = Buffer.allocUnsafe(len);
+		fd = openSync(path, "r");
+		const bytesRead = readSync(fd, buf, 0, len, start);
+		const text = buf.subarray(0, bytesRead).toString("utf8");
+		if (start > 0) {
+			const nl = text.indexOf("\n");
+			return nl >= 0 ? text.slice(nl + 1) : "";
+		}
+		return text;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore
+			}
+		}
+	}
+}
+
+/**
+ * 从成员的 `.pi/steward/sessions/<name>.jsonl` 尾部恢复最近输出行与单行预览（仅留内存展示）。
+ *
+ * 严格遵守 M13：不修改磁盘上的 `status/<name>.json`，工具调用仅还原工具名（`▸ <tool>`），不还原历史参数。
+ */
+export function hydrateMemberOutputFromSession(sessionPath: string): {
+	recent?: string[];
+	preview?: { text: string; start: number };
+} {
+	if (!sessionPath || !existsSync(sessionPath)) return {};
+	let raw: string;
+	try {
+		raw = readFileTailUtf8(sessionPath, SESSION_HYDRATE_MAX_BYTES);
+	} catch {
+		return {};
+	}
+	if (!raw) return {};
+
+	const recent: string[] = [];
+	const boundLine = (line: string) => line.slice(-FOCUS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+	let lastTextBlock = "";
+
+	for (const line of raw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let entry: Record<string, unknown>;
+		try {
+			entry = JSON.parse(trimmed) as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+		const msg = entry.message as Record<string, unknown>;
+		if (msg.role !== "assistant") continue;
+		const content = msg.content;
+		if (typeof content === "string") {
+			if (content.trim()) {
+				lastTextBlock = content;
+				for (const textLine of content.split(/\r?\n/)) {
+					if (textLine.trim()) recent.push(boundLine(textLine));
+				}
+			}
+			continue;
+		}
+		if (!Array.isArray(content)) continue;
+		for (const part of content) {
+			if (!part || typeof part !== "object") continue;
+			const block = part as Record<string, unknown>;
+			if (block.type === "text" && typeof block.text === "string") {
+				if (block.text.trim()) {
+					lastTextBlock = block.text;
+					for (const textLine of block.text.split(/\r?\n/)) {
+						if (textLine.trim()) recent.push(boundLine(textLine));
+					}
+				}
+			} else if (block.type === "toolCall" && typeof block.name === "string" && block.name.trim()) {
+				recent.push(`▸ ${block.name.trim()}`);
+			}
+		}
+	}
+
+	const boundedRecent = recent.length > FOCUS_LOG_MAX ? recent.slice(-FOCUS_LOG_MAX) : recent;
+	let preview: { text: string; start: number } | undefined;
+	if (lastTextBlock) {
+		const scratch: MemberStatus = { name: "", state: "idle", lastEventAt: 0 };
+		appendPreview(scratch, lastTextBlock);
+		preview = scratch.preview;
+	}
+	return {
+		...(boundedRecent.length > 0 ? { recent: boundedRecent } : {}),
+		...(preview ? { preview } : {}),
+	};
+}
+
 function finishFocusLine(status: MemberStatus): void {
 	if (status.lastText) appendFocusText(status, "\n");
 }
@@ -244,29 +349,44 @@ export class StatusTracker {
 	 * `interrupted` 并写清原因：它没在跑，也没卡死，只是上一轮被中断了。
 	 */
 	hydrate(): void {
-
-		for (const name of Object.keys(loadTeam(this.paths).members)) {
+		const team = loadTeam(this.paths);
+		for (const [name, member] of Object.entries(team.members)) {
 			if (this.states.has(name)) continue;
 			const existing = getStatus(this.paths, name);
+			let status: MemberStatus;
 			if (!existing) {
-				this.states.set(name, { name, state: "idle", lastEventAt: Date.now() });
-				continue;
+				status = { name, state: "idle", lastEventAt: Date.now() };
+			} else {
+				// 重启后没有活可对账：这些状态都不是「现在正在发生的事」。
+				// dead 也算：上一代进程死时留下的 × 没有可重连的对象，重启后不该继续挂着
+				// （否则 canTakeUserInput 会一直拒绝派活，面板也一直红着）。
+				if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting" || existing.state === "dead") {
+					existing.state = "interrupted";
+					existing.note = "上一轮中断（进程重启，无法对账）";
+					existing.lastEventAt = Date.now();
+					delete existing.runStartedAt;
+					delete existing.currentTool;
+					this.persist(redactStatus(existing));
+				}
+				const safe = redactStatus(existing);
+				if (safe.note !== existing.note) this.persist(safe);
+				status = safe;
 			}
-			// 重启后没有活可对账：这些状态都不是「现在正在发生的事」。
-			// dead 也算：上一代进程死时留下的 × 没有可重连的对象，重启后不该继续挂着
-			// （否则 canTakeUserInput 会一直拒绝派活，面板也一直红着）。
-			if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting" || existing.state === "dead") {
-				existing.state = "interrupted";
-				existing.note = "上一轮中断（进程重启，无法对账）";
-				existing.lastEventAt = Date.now();
-				delete existing.runStartedAt;
-				delete existing.currentTool;
-				this.persist(redactStatus(existing));
-			}
-			const safe = redactStatus(existing);
-			if (safe.note !== existing.note) this.persist(safe);
-			this.states.set(name, safe);
+			// 仅在内存态补回该成员上一轮输出与单行预览（不回写 status/<name>.json，守住 M13）。
+			const recovered = hydrateMemberOutputFromSession(member.sessionFile || sessionFile(this.paths, name, member.generation));
+			if (recovered.recent) status.recent = recovered.recent;
+			if (recovered.preview) status.preview = recovered.preview;
+			this.states.set(name, status);
 		}
+	}
+
+	/** 召回或补载单个成员的历史输出到内存（仅在尚无 recent/preview 时填充，不回写 status json）。 */
+	hydrateMember(member: { name: string; sessionFile?: string; generation?: number }): void {
+		const status = this.states.get(member.name);
+		if (!status || status.recent?.length || status.preview) return;
+		const recovered = hydrateMemberOutputFromSession(member.sessionFile || sessionFile(this.paths, member.name, member.generation));
+		if (recovered.recent) status.recent = recovered.recent;
+		if (recovered.preview) status.preview = recovered.preview;
 	}
 
 	private flush(status: MemberStatus, persist = true): void {

@@ -1,14 +1,18 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	DEFAULT_CONFIG,
 	StewardRuntime,
 	assert,
 	check,
 	freshProject,
 	hireApproved,
+	hireMembers,
 	load,
 	loadConfig,
 	runStewardCommand,
+	saveTeam,
+	statusModule,
 	visibleWidth,
 } from "./lib/context.mjs";
 
@@ -481,4 +485,106 @@ await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回�
 	} finally {
 		await runtime.stopAndWait();
 	}
+});
+
+await check("view/persistence：流水线持久化到项目 timeline.jsonl，重启恢复历史且不产生假气泡/未读，支持 boss 历史输出恢复", () => {
+	const { paths } = freshProject("view-timeline-persist");
+	const feed1 = new ViewFeed();
+	feed1.attachTimeline(paths.timeline);
+	feed1.pushMessage({ from: "boss", to: "w1", toLabel: "阿岩", kind: "assign", taskId: "t-1", summary: "修复主题切换缓存", ts: 1000 });
+	feed1.pushMessage({ from: "w1", fromLabel: "阿岩", to: "boss", kind: "report", taskId: "t-1", summary: "已完成修复并通过单测", ts: 2000 });
+	feed1.pushMessage({ from: "boss", to: "w1", toLabel: "阿岩", kind: "finish", taskId: "t-1", summary: "验收结单", ts: 3000 });
+	assert(existsSync(paths.timeline), "pushMessage 应落盘到项目 timeline.jsonl");
+
+	// 模拟重启：新建 ViewFeed 挂载同一个 timeline.jsonl。
+	const feed2 = new ViewFeed();
+	feed2.attachTimeline(paths.timeline);
+	const restored = feed2.allMessages();
+	assert(restored.length === 3, `重启后应恢复全部 3 条流水线记录，实际 ${restored.length}`);
+	assert(restored[0].kind === "assign" && restored[1].kind === "report" && restored[2].kind === "finish", "消息类型与顺序应保持一致");
+	assert(feed2.unreadWhileClosed === 0 && Object.keys(feed2.activeBubbles(3500)).length === 0, "恢复的历史记录不应触发假未读角标或过期气泡");
+
+	// 重启后再追加新消息，ID 必须顺延不撞车且继续落盘。
+	const next = feed2.pushMessage({ from: "boss", to: "w1", toLabel: "阿岩", kind: "talk", summary: "干得漂亮", ts: 4000 });
+	assert(next.id === "m-4", `新消息 ID 应顺延，实际 ${next.id}`);
+	assert(readFileSync(paths.timeline, "utf8").trim().split(/\r?\n/).length === 4, "新消息应继续追加落盘");
+
+	// boss 历史输出从 session entries 恢复且不还原工具参数（M13）。
+	feed2.hydrateBossFromEntries([
+		{
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "text", text: "第一段调研结论\n准备拆活给阿岩" },
+					{ type: "toolCall", name: "bash", arguments: { command: "export SECRET=top-secret" } },
+				],
+			},
+		},
+	]);
+	const bossSnap = feed2.bossSnapshot({ inMode: true, cost: 0, tokens: 0 });
+	assert(bossSnap.recent.includes("第一段调研结论") && bossSnap.recent.includes("▸ bash"), `boss 历史输出应恢复文字与工具名：${JSON.stringify(bossSnap.recent)}`);
+	assert(!bossSnap.recent.join("\n").includes("top-secret"), "boss 历史工具参数不得被还原");
+
+	// clearHistory 应清空内存历史。
+	feed2.clearHistory();
+	assert(feed2.allMessages().length === 0 && feed2.bossSnapshot({ inMode: true, cost: 0, tokens: 0 }).recent.length === 0, "clearHistory 应清空流水线与 boss 日志");
+});
+
+await check("view/hydrate-member：重启从成员 session jsonl 恢复最近输出与预览，同时严守 status json 脱敏（M13）", () => {
+	const { paths, team } = freshProject("view-member-hydrate");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "core" }]);
+	saveTeam(paths, team);
+
+	// 写入一份真实格式的成员 session jsonl（含多行正文与带敏感参数的 toolCall）。
+	mkdirSync(paths.sessions, { recursive: true });
+	const sessPath = team.members.w1.sessionFile;
+	writeFileSync(
+		sessPath,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "s1", cwd: paths.projectRoot }),
+			JSON.stringify({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "text", text: "正在检查缓存逻辑" },
+						{ type: "toolCall", name: "bash", arguments: { command: "export TOKEN=sk-secret-999 && pnpm unit" } },
+					],
+				},
+			}),
+			JSON.stringify({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "结论：已修好 palette 缓存\n验证：216 条单测通过" }],
+				},
+			}),
+		].join("\n") + "\n",
+		"utf8",
+	);
+
+	// 模拟上一轮进程在 running 时退出后重启 hydrate。
+	const tracker1 = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker1.begin("w1", "t-prev");
+
+	const tracker2 = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker2.hydrate();
+	const restored = tracker2.get("w1");
+	assert(restored?.state === "interrupted", "重启后无法对账的 running 仍标成 interrupted（M3）");
+	assert(
+		restored?.recent?.includes("正在检查缓存逻辑")
+		&& restored.recent.includes("▸ bash")
+		&& restored.recent.includes("结论：已修好 palette 缓存"),
+		`重启后内存态应恢复成员历史输出与工具名：${JSON.stringify(restored?.recent)}`,
+	);
+	assert(!restored.recent.join("\n").includes("sk-secret-999"), "恢复的历史输出不得泄漏工具参数密钥（M13）");
+	assert(restored.preview?.text?.includes("已修好 palette 缓存"), `重启后应恢复单行预览供面板和卡片展示：${JSON.stringify(restored.preview)}`);
+
+	// 磁盘上的 status/w1.json 依然严格脱敏（不写 recent / preview / lastText / currentTool）。
+	const diskStatus = JSON.parse(readFileSync(join(paths.status, "w1.json"), "utf8"));
+	assert(
+		diskStatus.recent === undefined && diskStatus.preview === undefined && diskStatus.lastText === undefined && diskStatus.currentTool === undefined,
+		`status json 必须保持 M13 脱敏：${JSON.stringify(diskStatus)}`,
+	);
 });

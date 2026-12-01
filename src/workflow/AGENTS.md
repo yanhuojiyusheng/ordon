@@ -14,4 +14,4 @@
 - [brief.ts](brief.ts) 组装 `talk` 的结构化派活契约与目标符号轮廓。[repo-map.ts](repo-map.ts) 生成本地免费仓库骨架（`map.md`）与目标文件符号轮廓。
 - [worktree-coordinator.ts](worktree-coordinator.ts) 协调并行写任务的隔离锁、目录切换与验收合并。
 - [task-journal.ts](task-journal.ts) 记录原前台会话的未完成任务、派活顺序和已分配目录。`runtime.ts` 在关闭 Pi 时暂停任务，用户说「继续」后在原会话恢复。
-- [status.ts](status.ts) 处理 rack 事件和成员状态。实时文本和工具详情留在内存，状态落盘经 `redactStatus`。
+- [status.ts](status.ts) 处理 rack 事件和成员状态。实时文本和工具详情留在内存，状态落盘经 `redactStatus`；进程重启 `hydrate()` 时从各成员的 `sessions/<name>.jsonl` 尾部仅往内存恢复最近输出与单行预览（工具调用只还原工具名，不回写 `status/*.json`）。

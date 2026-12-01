@@ -1314,6 +1314,7 @@ export class StewardRuntime {
 		for (const member of restored) {
 			this.wire(member);
 			this.tracker.markAlive(member.name);
+			this.tracker.hydrateMember(member);
 		}
 		if (restored.length > 0) {
 			this.emitViz({ kind: "roster_event", action: "recalled", names: restored.map((m) => m.name) });

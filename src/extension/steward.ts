@@ -479,7 +479,10 @@ export default function (pi: ExtensionAPI) {
 		ui = undefined;
 		return previous;
 	};
-	const resetAll = (): void => detachRuntime()?.stop();
+	const resetAll = (): void => {
+		detachRuntime()?.stop();
+		viewFeed.clearHistory();
+	};
 
 	const savedSessionId = (ctx: ExtensionContext): string | undefined => {
 		return ctx.sessionManager?.getSessionFile?.() ? ctx.sessionManager.getSessionId() : undefined;
@@ -529,6 +532,8 @@ export default function (pi: ExtensionAPI) {
 					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
 				},
 			});
+			viewFeed.attachTimeline(runtime.paths.timeline);
+			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			runtime.start();
 		}
 		return runtime;

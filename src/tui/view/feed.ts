@@ -1,3 +1,5 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
 import type {
@@ -18,6 +20,18 @@ const BUBBLE_TTL_MS = 3_000;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
+
+const VALID_MESSAGE_KINDS = new Set<ViewMessageKind>([
+	"assign",
+	"talk",
+	"finish",
+	"receipt",
+	"report",
+	"escalate",
+	"note",
+	"user",
+	"system",
+]);
 
 interface ActivitySeries {
 	bucketId: number;
@@ -61,6 +75,8 @@ export class ViewFeed {
 	private isOpen = false;
 	private unreadCount = 0;
 	private unreadMessages: ViewMessage[] = [];
+	/** 持久化消息流水线文件路径（`.pi/steward/timeline.jsonl`）。 */
+	private timelineFile: string | undefined;
 
 	readonly prefs: ViewPreferences = {
 		page: 0,
@@ -116,6 +132,115 @@ export class ViewFeed {
 
 	clearUnreadBadge(): void {
 		this.unreadCount = 0;
+	}
+
+	/**
+	 * 绑定项目级流水线持久化文件（`.pi/steward/timeline.jsonl`），
+	 * 启动或切换项目时自动恢复历史消息，且不触发气泡与未读角标。
+	 */
+	attachTimeline(filePath: string): void {
+		if (this.timelineFile === filePath) return;
+		const switching = this.timelineFile !== undefined && this.timelineFile !== filePath;
+		this.timelineFile = filePath;
+		if (switching) {
+			this.messages = [];
+			this.bubbles.clear();
+			this.unreadCount = 0;
+			this.unreadMessages = [];
+			this.bossRecent = [];
+			this.bossLiveTail = "";
+			this.nextMsgId = 1;
+		}
+		if (!existsSync(filePath)) return;
+		try {
+			const raw = readFileSync(filePath, "utf8");
+			const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
+			const loaded: ViewMessage[] = [];
+			for (const line of lines) {
+				const parsed = parseTimelineMessage(line);
+				if (parsed) loaded.push(parsed);
+			}
+			const trimmed = loaded.length > MAX_MESSAGES ? loaded.slice(-MAX_MESSAGES) : loaded;
+			// 若磁盘累计超出上限，启动时顺手压回最近 MAX_MESSAGES 条，防止无限膨胀。
+			if (lines.length > MAX_MESSAGES) {
+				try {
+					const tmp = `${filePath}.tmp.${process.pid}`;
+					writeFileSync(tmp, `${trimmed.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
+					renameSync(tmp, filePath);
+				} catch {
+					// 压缩失败不影响本次恢复。
+				}
+			}
+			const existing = this.messages;
+			const seen = new Set(trimmed.map((m) => m.id));
+			const merged = [...trimmed, ...existing.filter((m) => !seen.has(m.id))].slice(-MAX_MESSAGES);
+			this.messages = merged;
+			let maxSeq = this.nextMsgId - 1;
+			for (const item of merged) {
+				const match = /^m-(\d+)$/.exec(item.id);
+				if (match) {
+					const seq = Number.parseInt(match[1]!, 10);
+					if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+				}
+			}
+			this.nextMsgId = maxSeq + 1;
+			this.notify();
+		} catch {
+			// 历史文件读取失败不阻塞启动。
+		}
+	}
+
+	/** 清空内存中的流水线与实时状态（用于 `/steward clear`）。 */
+	clearHistory(): void {
+		this.messages = [];
+		this.bubbles.clear();
+		this.activities.clear();
+		this.transitions.clear();
+		this.unreadCount = 0;
+		this.unreadMessages = [];
+		this.bossRecent = [];
+		this.bossLiveTail = "";
+		this.nextMsgId = 1;
+		this.timelineFile = undefined;
+		this.notify();
+	}
+
+	/** 从前台 Pi 会话历史恢复 boss 最近的文字输出与工具名（仅在内存尚空时执行，不含工具参数）。 */
+	hydrateBossFromEntries(entries: readonly unknown[] | undefined): void {
+		if (this.bossRecent.length > 0 || this.bossLiveTail || !Array.isArray(entries) || entries.length === 0) return;
+		const lines: string[] = [];
+		const bound = (line: string) => line.slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+		for (const raw of entries) {
+			if (!raw || typeof raw !== "object") continue;
+			const entry = raw as Record<string, unknown>;
+			if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+			const msg = entry.message as Record<string, unknown>;
+			if (msg.role !== "assistant") continue;
+			const content = msg.content;
+			if (typeof content === "string") {
+				for (const line of content.split(/\r?\n/)) {
+					if (line.trim()) lines.push(bound(line));
+				}
+				continue;
+			}
+			if (!Array.isArray(content)) continue;
+			for (const part of content) {
+				if (!part || typeof part !== "object") continue;
+				const block = part as Record<string, unknown>;
+				if (block.type === "text" && typeof block.text === "string") {
+					for (const line of block.text.split(/\r?\n/)) {
+						if (line.trim()) lines.push(bound(line));
+					}
+				} else if (block.type === "toolCall" && typeof block.name === "string" && block.name.trim()) {
+					// M13：只保留工具名，不还原可能含敏感信息的历史参数。
+					lines.push(`▸ ${block.name.trim()}`);
+				}
+			}
+		}
+		if (lines.length > 0) {
+			this.bossRecent = lines.slice(-BOSS_LOG_MAX);
+			this.notify();
+		}
 	}
 
 	// ---- boss 状态与实时输出 ----
@@ -247,6 +372,14 @@ export class ViewFeed {
 		if (this.messages.length > MAX_MESSAGES) {
 			this.messages.splice(0, this.messages.length - MAX_MESSAGES);
 		}
+		if (this.timelineFile) {
+			try {
+				mkdirSync(dirname(this.timelineFile), { recursive: true });
+				appendFileSync(this.timelineFile, `${JSON.stringify(msg)}\n`, "utf8");
+			} catch {
+				// 流水线落盘失败不影响主流程与内存展示。
+			}
+		}
 		this.bubbles.set(msg.to, { msg, expiresAt: ts + BUBBLE_TTL_MS });
 		if (!this.isOpen) {
 			this.unreadCount += 1;
@@ -358,6 +491,32 @@ function advanceSeries(series: ActivitySeries, targetBucket: number): void {
 		while (series.counts.length < ACTIVITY_BUCKETS) series.counts.push(0);
 	}
 	series.bucketId = targetBucket;
+}
+
+function parseTimelineMessage(line: string): ViewMessage | undefined {
+	try {
+		const raw = JSON.parse(line) as Record<string, unknown>;
+		if (!raw || typeof raw !== "object") return undefined;
+		if (typeof raw.id !== "string" || typeof raw.ts !== "number" || !Number.isFinite(raw.ts)) return undefined;
+		if (typeof raw.from !== "string" || typeof raw.to !== "string" || typeof raw.summary !== "string") return undefined;
+		const kind = raw.kind as ViewMessageKind;
+		if (!VALID_MESSAGE_KINDS.has(kind)) return undefined;
+		return {
+			id: raw.id,
+			ts: raw.ts,
+			from: raw.from,
+			fromLabel: typeof raw.fromLabel === "string" ? raw.fromLabel : defaultNodeLabel(raw.from),
+			to: raw.to,
+			toLabel: typeof raw.toLabel === "string" ? raw.toLabel : defaultNodeLabel(raw.to),
+			kind,
+			...(typeof raw.ok === "boolean" ? { ok: raw.ok } : {}),
+			...(typeof raw.taskId === "string" && raw.taskId ? { taskId: raw.taskId } : {}),
+			summary: summarizeMessage(raw.summary),
+			...(typeof raw.department === "string" && raw.department ? { department: raw.department } : {}),
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 export function defaultNodeLabel(id: string): string {
