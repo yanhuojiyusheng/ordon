@@ -10,7 +10,7 @@ import {
 import { MessageAnimator } from "./animator.js";
 import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
-import { filterMessages, nextFilter } from "./messages.js";
+import { filterMessages, nextFilter, nextLinkMode } from "./messages.js";
 import { createPalette, type ViewThemeLike } from "./palette.js";
 import { renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
@@ -192,7 +192,6 @@ export class StewardViewComponent implements Component {
 		this.onClose = onClose;
 		const cfg = bridge.getViewConfig();
 		this.animator = new MessageAnimator(cfg?.motion === "off" ? "off" : "on");
-		this.animator.setPaused(feed.prefs.paused);
 
 		const now = Date.now();
 		for (const msg of replayMessages) {
@@ -280,14 +279,15 @@ export class StewardViewComponent implements Component {
 			filter: this.feed.prefs.filter,
 			timelineMode: this.feed.prefs.timelineMode,
 			timelineCursor: this.feed.prefs.timelineCursor,
-			paused: this.feed.prefs.paused,
+			linkMode: this.feed.prefs.linkMode,
 			arrows,
 		});
 
 		// 有活跃动画、运行中成员或闪烁告警时维持 20fps 驱动；静止时不挂定时器。
 		const hasRunningMember = snapshot.departments.some((d) => d.runningCount > 0 || d.alertCount > 0);
 		const needsLoop =
-			(!this.feed.prefs.paused && (this.animator.hasActive || arrows.length > 0)) ||
+			this.animator.hasActive ||
+			arrows.length > 0 ||
 			this.feed.hasActiveEffects(now) ||
 			hasRunningMember ||
 			snapshot.boss.state === "waiting" ||
@@ -313,7 +313,7 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 
-		if (data === "?" || data === "？") {
+		if (data === "h" || data === "H") {
 			this.showHelp = true;
 			this.tui.requestRender();
 			return;
@@ -438,8 +438,7 @@ export class StewardViewComponent implements Component {
 		}
 
 		if (matchesKey(data, "space") || data === " ") {
-			prefs.paused = !prefs.paused;
-			this.animator.setPaused(prefs.paused, Date.now());
+			prefs.linkMode = nextLinkMode(prefs.linkMode);
 			this.tui.requestRender();
 			return;
 		}

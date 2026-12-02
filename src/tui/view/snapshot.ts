@@ -5,6 +5,7 @@ import type {
 	DepartmentView,
 	MemberView,
 	RecallView,
+	ViewLink,
 	ViewSnapshot,
 } from "./types.js";
 
@@ -20,6 +21,7 @@ export interface SnapshotSource {
 	recalls(): RecallView[];
 	worktreeBranches(): Map<string, string>;
 	pendingTasks(): Map<string, { target: string; text: string; assigner?: string }>;
+	waitingTargets?(): Map<string, string[]>;
 	reload(): void;
 }
 
@@ -44,16 +46,64 @@ export function buildViewSnapshot(
 	const worktrees = source.worktreeBranches();
 	const pendingTasks = source.pendingTasks();
 
-	// 反查每个成员在途任务的派活人与正文、以及每个主管正在等的下属回执。
+	// 反查每个成员在途任务的派活人与正文、每个主管正在等的下属回执，以及派活/等待连线。
 	const taskByTarget = new Map<string, { taskId: string; text: string; assigner?: string }>();
 	const waitingOn = new Map<string, string[]>();
+	const pendingTargetsByOwner = new Map<string, Set<string>>();
+	const assignLinks: ViewLink[] = [];
+	const seenAssign = new Set<string>();
 	for (const [taskId, job] of pendingTasks) {
 		taskByTarget.set(job.target, { taskId, text: job.text, assigner: job.assigner });
 		const owner = job.assigner || "boss";
 		const list = waitingOn.get(owner) ?? [];
 		list.push(`${taskId}:${team.members[job.target]?.codename ?? job.target}`);
 		waitingOn.set(owner, list);
+		const targetSet = pendingTargetsByOwner.get(owner) ?? new Set<string>();
+		targetSet.add(job.target);
+		pendingTargetsByOwner.set(owner, targetSet);
+
+		const pairKey = `${owner}->${job.target}`;
+		if (!seenAssign.has(pairKey) && team.members[job.target]) {
+			seenAssign.add(pairKey);
+			assignLinks.push({
+				from: owner,
+				to: job.target,
+				department: team.members[job.target]?.department || undefined,
+				taskId,
+			});
+		}
 	}
+
+	const rawWaitingMap = source.waitingTargets?.() ?? new Map<string, string[]>();
+	const waitingTargetsOf = (owner: string, isWaiting: boolean): string[] => {
+		const explicit = rawWaitingMap.get(owner);
+		if (explicit?.length) return explicit.filter((id) => Boolean(team.members[id]));
+		if (!isWaiting) return [];
+		const fallback = pendingTargetsByOwner.get(owner);
+		if (fallback?.size) return [...fallback].filter((id) => Boolean(team.members[id]));
+		if (owner === "boss") {
+			const active: string[] = [];
+			for (const [name, st] of statuses) {
+				if ((st.state === "running" || st.state === "waiting") && team.members[name]) active.push(name);
+			}
+			return active;
+		}
+		return [];
+	};
+	const waitingLinks: ViewLink[] = [];
+	const seenWait = new Set<string>();
+	const pushWaitLinks = (owner: string, targets: readonly string[]): void => {
+		for (const target of targets) {
+			const key = `${owner}->${target}`;
+			if (seenWait.has(key) || owner === target) continue;
+			seenWait.add(key);
+			waitingLinks.push({
+				from: owner,
+				to: target,
+				department: team.members[target]?.department || undefined,
+			});
+		}
+	};
 
 	const memberViewOf = (member: Member): MemberView => {
 		const st = statuses.get(member.name);
@@ -61,6 +111,12 @@ export function buildViewSnapshot(
 		const taskId = st?.taskId ?? activeTask?.taskId;
 		const wt = taskId ? worktrees.get(taskId) : undefined;
 		const replies = waitingOn.get(member.name);
+		const isWaiting = (st?.state ?? "idle") === "waiting";
+		const waitTargets = waitingTargetsOf(member.name, isWaiting);
+		if (isWaiting && waitTargets.length > 0) pushWaitLinks(member.name, waitTargets);
+		const waitLabels = isWaiting
+			? waitTargets.map((id) => team.members[id]?.codename || id)
+			: undefined;
 		return {
 			name: member.name,
 			codename: member.codename || member.name,
@@ -75,6 +131,7 @@ export function buildViewSnapshot(
 			...(activeTask?.text ? { taskText: activeTask.text } : {}),
 			...(activeTask?.assigner ? { assigner: activeTask.assigner } : {}),
 			...(replies?.length ? { pendingReplies: replies } : {}),
+			...(waitLabels?.length ? { waitingOn: waitLabels } : {}),
 			...(st?.note ? { note: st.note } : {}),
 			...(st?.runStartedAt !== undefined ? { runStartedAt: st.runStartedAt } : {}),
 			lastEventAt: st?.lastEventAt ?? now,
@@ -147,6 +204,19 @@ export function buildViewSnapshot(
 		pendingHint = "待确认计划";
 	}
 
+	const bossPreview = feed.bossSnapshot({
+		inMode: ctx.inMode,
+		pendingHint,
+		cost: ctx.bossCost,
+		tokens: ctx.bossTokens,
+	});
+	const bossIsWaiting = bossPreview.state === "waiting";
+	const bossWaitTargets = waitingTargetsOf("boss", bossIsWaiting);
+	if (bossIsWaiting && bossWaitTargets.length > 0) pushWaitLinks("boss", bossWaitTargets);
+	const bossWaitingOn = bossIsWaiting
+		? bossWaitTargets.map((id) => team.members[id]?.codename || id)
+		: undefined;
+
 	return {
 		project: basename(source.cwd) || source.cwd,
 		...(source.currentTask ? { taskTitle: source.currentTask } : {}),
@@ -154,17 +224,14 @@ export function buildViewSnapshot(
 		totalCost,
 		totalTokens,
 		alertCount,
-		boss: feed.bossSnapshot({
-			inMode: ctx.inMode,
-			pendingHint,
-			cost: ctx.bossCost,
-			tokens: ctx.bossTokens,
-		}),
+		boss: bossWaitingOn?.length ? { ...bossPreview, waitingOn: bossWaitingOn } : bossPreview,
 		departments,
 		recalls: source.recalls(),
 		messages: feed.allMessages(),
 		bubbles: feed.activeBubbles(now),
 		transitions: feed.activeTransitions(now),
+		waitingLinks,
+		assignLinks,
 		unreadWhileClosed: feed.unreadWhileClosed,
 	};
 }

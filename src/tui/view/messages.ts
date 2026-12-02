@@ -1,5 +1,5 @@
 import { clipDisplay, flattenPreview } from "../../workflow/status.js";
-import type { ViewFilter, ViewMessage, ViewMessageKind } from "./types.js";
+import type { LinkOverlayMode, ViewFilter, ViewMessage, ViewMessageKind } from "./types.js";
 
 /** 摘要最大显示列数。 */
 export const MESSAGE_SUMMARY_MAX_COLS = 60;
@@ -64,6 +64,30 @@ export function nextFilter(filter: ViewFilter): ViewFilter {
 			return "selected";
 		case "selected":
 			return "all";
+	}
+}
+
+/** 下一档连线叠加模式：空白 → 等待连线 → 任务下发连线 → 空白。 */
+export function nextLinkMode(mode: LinkOverlayMode): LinkOverlayMode {
+	switch (mode) {
+		case "none":
+			return "wait";
+		case "wait":
+			return "assign";
+		case "assign":
+			return "none";
+	}
+}
+
+/** 连线叠加模式的中文短标签。 */
+export function linkModeLabel(mode: LinkOverlayMode): string {
+	switch (mode) {
+		case "none":
+			return "空白";
+		case "wait":
+			return "等待";
+		case "assign":
+			return "派活";
 	}
 }
 

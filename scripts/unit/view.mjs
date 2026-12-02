@@ -327,7 +327,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 			filter: "all",
 			timelineMode: "compact",
 			timelineCursor: 0,
-			paused: false,
+			linkMode: "none",
 			arrows,
 		});
 		assert(lines.length === h, `${w}x${h} 行数应严格为 ${h}，实际 ${lines.length}`);
@@ -355,7 +355,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		filter: "all",
 		timelineMode: "compact",
 		timelineCursor: 0,
-		paused: false,
+		linkMode: "none",
 		arrows,
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	assert(
@@ -373,7 +373,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		filter: "all",
 		timelineMode: "compact",
 		timelineCursor: 0,
-		paused: false,
+		linkMode: "none",
 		arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	assert(!expiredBubbleLines.includes("来自 ") && expiredBubbleLines.includes("正在跑登录模块单测"), "3 秒过期后目标卡应恢复原输出内容");
@@ -387,12 +387,46 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		filter: "all",
 		timelineMode: "compact",
 		timelineCursor: 0,
-		paused: false,
+		linkMode: "none",
 		arrows,
 	});
 	const detailPlain = detailLines.map((l) => stripTerminalSequences(l)).join("\n");
 	assert(detailPlain.includes("拆成两步完成") && detailPlain.includes("快捷键"), "详情页应含日志且帮助浮层可见");
 	assert(renderSparkline([0, 1, 3, 5, 2, 0, 0, 4, 8, 2, 1, 0], palette.icons).length === 12, "火花线固定 12 格");
+
+	// 等待弱提示与空格三态连线渲染（none / wait / assign）均不溢出画布。
+	const linkFeed = new ViewFeed();
+	linkFeed.onBossWait(20_000, 10_000);
+	const linkStatuses = new Map([
+		["m1", { name: "m1", state: "waiting", lastEventAt: 10_000, runStartedAt: 9_000 }],
+		["w1_1", { name: "w1_1", state: "running", lastEventAt: 10_000, runStartedAt: 9_500, taskId: "T-1" }],
+	]);
+	const linkSource = makeSnapshotSource(team, {
+		statuses: linkStatuses,
+		pendingTasks: new Map([
+			["T-0", { target: "m1", text: "统筹前端重构" }],
+			["T-1", { target: "w1_1", text: "开发登录表单", assigner: "m1" }],
+		]),
+	});
+	const linkSnap = buildViewSnapshot(linkSource, linkFeed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_500 });
+	assert(linkSnap.waitingLinks.some((l) => l.from === "boss" && l.to === "m1"), "等待连线应包含 boss → m1");
+	assert(linkSnap.waitingLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "等待连线应包含 m1 → w1_1");
+	assert(linkSnap.assignLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "派活连线应包含 m1 → w1_1");
+	const linkLayout = computeLayout(linkSnap, 130, 38, { page: 0, scrollY: 0, timelineMode: "compact" });
+	const nonePlain = renderViewLines(linkSnap, linkLayout, palette, {
+		now: 10_500, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
+	}).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(nonePlain.includes("等 部长1") && nonePlain.includes("等 员工1-1"), "默认空白模式下等待节点应弱提示在等谁");
+	for (const [mode, badge] of [["wait", "等待连线"], ["assign", "任务连线"]]) {
+		const rendered = renderViewLines(linkSnap, linkLayout, palette, {
+			now: 10_500, selectedId: "m1", detailId: undefined, detailScroll: 0, showHelp: false,
+			filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: mode, arrows: [],
+		});
+		assert(rendered.length === 38, `${mode} 模式行数不变`);
+		for (const line of rendered) assert(visibleWidth(line) === 130, `${mode} 模式每行宽度严格 130`);
+		assert(rendered.map((l) => stripTerminalSequences(l)).join("\n").includes(badge), `${mode} 模式顶栏应显示 ${badge}`);
+	}
 
 	// 性能校验：31 人 + 6 条活跃箭头连续渲染 20 帧，均值应远低于 15ms。
 	const t0 = performance.now();
@@ -406,7 +440,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 			filter: "all",
 			timelineMode: "compact",
 			timelineCursor: 0,
-			paused: false,
+			linkMode: "none",
 			arrows,
 		});
 	}
@@ -470,6 +504,20 @@ await check("view/controller：/steward view 命令入口、快捷键、弹窗�
 		assert(lines.length === 28, "render 应输出终端高度行数");
 		activeComp.handleInput("\t");
 		assert(feed.prefs.selectedId === "boss", "首次 Tab 应选中 boss");
+		// Space 循环切换三态连线模式：none -> wait -> assign -> none。
+		assert(feed.prefs.linkMode === "none", "默认连线模式应为空白 none");
+		activeComp.handleInput(" ");
+		assert(feed.prefs.linkMode === "wait", "首次按空格应切换到等待连线 wait");
+		activeComp.handleInput(" ");
+		assert(feed.prefs.linkMode === "assign", "二次按空格应切换到任务下发连线 assign");
+		activeComp.handleInput(" ");
+		assert(feed.prefs.linkMode === "none", "三次按空格应回到默认空白 none");
+		// h 键打开帮助浮层（? 不再触发）。
+		activeComp.handleInput("?");
+		assert(!activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("/steward view 快捷键"), "? 不应再打开帮助");
+		activeComp.handleInput("h");
+		assert(activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("/steward view 快捷键"), "h 应打开帮助浮层");
+		activeComp.handleInput(" "); // 任意键关闭帮助
 		activeComp.handleInput("\r");
 		activeComp.handleInput("\x1b"); // 退详情
 		assert(ctrl.isOpen, "详情内按 Esc 只退回主图，不关闭视图");

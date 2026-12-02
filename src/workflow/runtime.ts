@@ -1537,6 +1537,46 @@ export class StewardRuntime {
 		return out;
 	}
 
+	/** 计算每个处于 waiting 状态的角色正在等待的目标成员名列表（供可视化视图弱提示与等待连线使用）。 */
+	waitingTargetsMap(): Map<string, string[]> {
+		const out = new Map<string, string[]>();
+		const collectFor = (owner: string): string[] => {
+			const targets = new Set<string>();
+			const barrier = this.waitBarriers.get(owner);
+			if (barrier && barrier.remaining.size > 0) {
+				for (const taskId of barrier.remaining) {
+					const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
+					if (target && this.team.members[target]) targets.add(target);
+				}
+			}
+			if (targets.size === 0) {
+				for (const [, job] of this.pending) {
+					const jobOwner = job.assigner || "boss";
+					if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
+				}
+			}
+			if (targets.size === 0 && owner === "boss") {
+				for (const st of this.tracker.all()) {
+					if ((st.state === "running" || st.state === "waiting") && this.team.members[st.name]) {
+						targets.add(st.name);
+					}
+				}
+			}
+			return [...targets];
+		};
+
+		if (this.bossLiveState === "waiting" || this.waitBarriers.has("boss")) {
+			const targets = collectFor("boss");
+			if (targets.length > 0) out.set("boss", targets);
+		}
+		for (const st of this.tracker.all()) {
+			if (st.state !== "waiting") continue;
+			const targets = collectFor(st.name);
+			if (targets.length > 0) out.set(st.name, targets);
+		}
+		return out;
+	}
+
 	private emitViz(event: VizEvent): void {
 		try {
 			this.options.onViz?.(event);

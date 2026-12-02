@@ -76,6 +76,15 @@ export type VizEvent =
 export type ViewFilter = "all" | "no-system" | "work" | "selected";
 export type TimelineMode = "compact" | "expanded" | "hidden";
 export type SizeMode = "wide" | "standard" | "compact" | "list";
+/** 空格切换的连线叠加层模式：空白（默认，等待节点弱提示）→ 等待对象连线 → 任务下发连线。 */
+export type LinkOverlayMode = "none" | "wait" | "assign";
+
+export interface ViewLink {
+	from: string;
+	to: string;
+	department?: string;
+	taskId?: string;
+}
 
 export interface BossView {
 	state: "idle" | "running" | "waiting";
@@ -93,6 +102,8 @@ export interface BossView {
 	pendingHint?: string;
 	/** boss wait 到期时间（epoch ms）。 */
 	waitUntil?: number;
+	/** 等待状态时正在等待的目标成员代号列表。 */
+	waitingOn?: string[];
 	cost: number;
 	tokens: number;
 }
@@ -111,6 +122,8 @@ export interface MemberView {
 	taskText?: string;
 	assigner?: string;
 	pendingReplies?: string[];
+	/** 等待状态时正在等待的目标成员代号列表。 */
+	waitingOn?: string[];
 	note?: string;
 	runStartedAt?: number;
 	lastEventAt: number;
@@ -168,6 +181,10 @@ export interface ViewSnapshot {
 	messages: ViewMessage[];
 	bubbles: Record<string, CardBubble>;
 	transitions: Record<string, CardTransition>;
+	/** 当前处于等待态的节点到被等待目标的依赖连线。 */
+	waitingLinks: ViewLink[];
+	/** 当前未结单任务的派发关系连线（派活人 → 执行人）。 */
+	assignLinks: ViewLink[];
 	unreadWhileClosed: number;
 }
 

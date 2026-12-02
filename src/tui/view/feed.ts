@@ -6,6 +6,7 @@ import type {
 	BossView,
 	CardBubble,
 	CardTransition,
+	LinkOverlayMode,
 	TimelineMode,
 	ViewFilter,
 	ViewMessage,
@@ -68,7 +69,7 @@ export interface ViewPreferences {
 	timelineMode: TimelineMode;
 	filter: ViewFilter;
 	selectedId: string | undefined;
-	paused: boolean;
+	linkMode: LinkOverlayMode;
 	timelineCursor: number;
 }
 
@@ -108,7 +109,7 @@ export class ViewFeed {
 		timelineMode: "compact",
 		filter: "all",
 		selectedId: undefined,
-		paused: false,
+		linkMode: "none",
 		timelineCursor: 0,
 	};
 
@@ -349,7 +350,7 @@ export class ViewFeed {
 		this.notify();
 	}
 
-	bossSnapshot(opts: { inMode: boolean; pendingHint?: string; cost: number; tokens: number }): BossView {
+	bossSnapshot(opts: { inMode: boolean; pendingHint?: string; waitingOn?: string[]; cost: number; tokens: number }): BossView {
 		return {
 			state: this.bossState,
 			inMode: opts.inMode,
@@ -362,6 +363,7 @@ export class ViewFeed {
 			...(this.bossLiveTail ? { liveTail: this.bossLiveTail } : {}),
 			...(opts.pendingHint ? { pendingHint: opts.pendingHint } : {}),
 			...(this.bossWaitUntil !== undefined ? { waitUntil: this.bossWaitUntil } : {}),
+			...(opts.waitingOn?.length ? { waitingOn: opts.waitingOn } : {}),
 			cost: opts.cost,
 			tokens: opts.tokens,
 		};

@@ -12,12 +12,14 @@ import {
 	formatShortDuration,
 	formatTokens,
 	isMessageRelated,
+	linkModeLabel,
 	messageKindLabel,
 } from "./messages.js";
 import { renderSparkline, type ViewPalette } from "./palette.js";
 import { pathSegmentChar, routeMessage } from "./route.js";
 import type {
 	CardBubble,
+	LinkOverlayMode,
 	MemberView,
 	Rect,
 	TimelineMode,
@@ -35,7 +37,7 @@ export interface RenderState {
 	filter: ViewFilter;
 	timelineMode: TimelineMode;
 	timelineCursor: number;
-	paused: boolean;
+	linkMode?: LinkOverlayMode;
 	arrows: readonly ActiveArrowState[];
 }
 
@@ -68,6 +70,7 @@ export function renderViewToCanvas(
 		drawListMode(canvas, snapshot, layout, palette, state, allDeptNames);
 	} else {
 		drawDepartments(canvas, snapshot, layout, palette, state, allDeptNames, glowingIds, flashingIds);
+		drawOverlayLinks(canvas, snapshot, layout, palette, state, allDeptNames);
 		drawArrows(canvas, layout, palette, state);
 	}
 
@@ -153,8 +156,15 @@ function drawTopBar(
 		x += canvas.drawText(x, 0, ` ${alertIcon}${snapshot.alertCount} `, alertStyle, maxLeftX - x, false, palette.ascii);
 	}
 
-	if (state.paused && x + 6 < maxLeftX) {
-		canvas.drawText(x, 0, " [暂停] ", palette.style("warning"), maxLeftX - x, false, palette.ascii);
+	const linkMode = state.linkMode ?? "none";
+	if (linkMode !== "none" && x + 8 < maxLeftX) {
+		const badge = linkMode === "wait"
+			? (palette.ascii ? " [wait] " : " ◇ 等待连线 ")
+			: (palette.ascii ? " [assign] " : " ◈ 任务连线 ");
+		const badgeStyle = linkMode === "wait"
+			? palette.style("mdLink", { bold: true })
+			: palette.style("accent", { bold: true });
+		canvas.drawText(x, 0, badge, badgeStyle, maxLeftX - x, false, palette.ascii);
 	}
 }
 
@@ -249,7 +259,7 @@ function drawTopNodes(
 		return;
 	}
 
-	// 当有 pendingHint 占了右上角时，把状态放进第一行；不在卡片顶部重复展示当前工具（正文区已展示）。
+	// 当有 pendingHint 占了右上角时把状态放进第一行；若 boss 处于 waiting，弱弱地提示正在等谁。
 	let rowOffset = 0;
 	if (boss.pendingHint && bodyRows >= 2) {
 		canvas.drawText(
@@ -261,6 +271,11 @@ function drawTopNodes(
 			true,
 			palette.ascii,
 		);
+		rowOffset = 1;
+	} else if (boss.state === "waiting" && boss.waitingOn?.length && bodyRows >= 2) {
+		const waitIcon = palette.ascii ? "~" : "◌";
+		const hint = `${waitIcon} 等 ${boss.waitingOn.join("、")}`;
+		canvas.drawText(innerX, bossCard.y + 1, hint, palette.style("dim"), innerW, true, palette.ascii);
 		rowOffset = 1;
 	}
 
@@ -584,17 +599,26 @@ function drawMemberCard(
 		return;
 	}
 
-	// 行 1：状态 + 时长（不再在顶部重复显示工具调用，正文区已有工具记录）。
+	// 行 1：状态 + 时长（waiting 时在右侧弱提示正在等待谁；不再重复显示工具调用）。
 	const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
 	const durStr = memberDuration(member, state.now);
 	let statusLine = `${icon} ${stVis.label}`;
 	if (durStr) statusLine += ` ${durStr}`;
-	if (member.state === "waiting" && member.pendingReplies?.length) {
-		statusLine += ` 等${member.pendingReplies.length}回执`;
-	} else if (member.note && (member.state === "stuck" || member.state === "dead" || member.state === "interrupted")) {
+	if (member.note && (member.state === "stuck" || member.state === "dead" || member.state === "interrupted")) {
 		statusLine += ` ${member.note}`;
 	}
-	canvas.drawText(innerX, y + 1, statusLine, stVis.style, innerW, true, palette.ascii);
+	const usedW = canvas.drawText(innerX, y + 1, statusLine, stVis.style, innerW, true, palette.ascii);
+	if (member.state === "waiting") {
+		const waitHint = member.waitingOn?.length
+			? ` 等 ${member.waitingOn.join("、")}`
+			: member.pendingReplies?.length
+				? ` 等${member.pendingReplies.length}回执`
+				: "";
+		const remW = innerW - usedW;
+		if (waitHint && remW >= 4) {
+			canvas.drawText(innerX + usedW, y + 1, waitHint, palette.style("dim"), remW, true, palette.ascii);
+		}
+	}
 
 	if (h < 4) return;
 
@@ -676,6 +700,109 @@ function drawListMode(
 		canvas.drawText(x, y, prefix, leftStyle, leftW, true, palette.ascii);
 		if (rightW > 0) {
 			canvas.drawText(x + w - rightW, y, rightStr, rightStyle, rightW, true, palette.ascii);
+		}
+	}
+}
+
+/** 按空格切换的连线叠加层：等待对象依赖连线（淡紫虚线）或任务下发连线（按部门配色实线）。 */
+function drawOverlayLinks(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+	allDeptNames: readonly string[],
+): void {
+	const mode = state.linkMode ?? "none";
+	if (mode === "none" || layout.mode === "list") return;
+
+	const links = mode === "wait" ? snapshot.waitingLinks : snapshot.assignLinks;
+	if (!links || links.length === 0) return;
+
+	const cellOrient = new Map<number, "h" | "v" | "both">();
+	const isInsideAnyCard = (x: number, y: number): boolean => {
+		if (isInsideInterior(x, y, layout.bossCard)) return true;
+		for (const card of layout.cards) {
+			if (isInsideInterior(x, y, card.rect)) return true;
+		}
+		return false;
+	};
+
+	const setLineCell = (x: number, y: number, ch: string, style: CellStyle, orient: "h" | "v" | "corner"): void => {
+		if (!canvas.inBounds(x, y) || isInsideAnyCard(x, y)) return;
+		const key = y * layout.width + x;
+		const prev = cellOrient.get(key);
+		if (prev && orient !== "corner" && prev !== orient) {
+			cellOrient.set(key, "both");
+			canvas.setCell(x, y, palette.ascii ? "+" : "┼", style);
+			return;
+		}
+		cellOrient.set(key, orient === "corner" ? "both" : orient);
+		canvas.setCell(x, y, ch, style);
+	};
+
+	const hChar = mode === "wait" ? (palette.ascii ? "." : "┄") : (palette.ascii ? "-" : "─");
+	const vChar = mode === "wait" ? (palette.ascii ? ":" : "┆") : (palette.ascii ? "|" : "│");
+
+	// 未与选中节点相关的连线先画，相关的后画以覆盖高亮。
+	const ordered = state.selectedId
+		? [...links].sort((a, b) => {
+			const ar = a.from === state.selectedId || a.to === state.selectedId ? 1 : 0;
+			const br = b.from === state.selectedId || b.to === state.selectedId ? 1 : 0;
+			return ar - br;
+		})
+		: links;
+
+	for (const link of ordered) {
+		const route = routeMessage(layout, link.from, link.to);
+		if (!route || route.points.length === 0) continue;
+
+		const related = !state.selectedId || link.from === state.selectedId || link.to === state.selectedId;
+		const lineStyle: CellStyle = mode === "wait"
+			? palette.style("mdLink", { bold: Boolean(state.selectedId && related), dim: !related })
+			: link.department
+				? palette.deptStyle(link.department, allDeptNames, { bold: Boolean(state.selectedId && related), dim: !related })
+				: palette.style("accent", { bold: Boolean(state.selectedId && related), dim: !related });
+		const tipStyle: CellStyle = { ...lineStyle, bold: related, dim: !related };
+
+		const pts = route.points;
+		for (let i = 0; i < pts.length; i++) {
+			const pt = pts[i]!;
+			const prev = pts[i - 1];
+			const next = pts[i + 1];
+			const ch = pathSegmentChar(prev, pt, next, hChar, vChar, palette.ascii);
+			const orient = ch === hChar ? "h" : ch === vChar ? "v" : "corner";
+			setLineCell(pt.x, pt.y, ch, lineStyle, orient);
+		}
+
+		// 起点与终点标记：等待连线用柔和圆点+方向箭头，派活连线用实心起点+清晰箭头。
+		const startPt = pts[0]!;
+		if (!isInsideAnyCard(startPt.x, startPt.y)) {
+			const originCh = mode === "wait" ? (palette.ascii ? "o" : "◌") : (palette.ascii ? "*" : "•");
+			canvas.setCell(startPt.x, startPt.y, originCh, tipStyle);
+		}
+		const endPt = pts[pts.length - 1]!;
+		if (!isInsideAnyCard(endPt.x, endPt.y)) {
+			canvas.setCell(endPt.x, endPt.y, palette.icons.arrow[route.entryDir], tipStyle);
+		}
+
+		if (route.offscreenEdge) {
+			const edge = route.offscreenEdge;
+			const tag =
+				edge.side === "left"
+					? `${palette.icons.arrow.left} ${edge.label}`
+					: edge.side === "right"
+						? `${edge.label} ${palette.icons.arrow.right}`
+						: edge.side === "up"
+							? `${palette.icons.arrow.up} ${edge.label}`
+							: `${palette.icons.arrow.down} ${edge.label}`;
+			const tagW = Math.min(visibleWidth(tag), 18);
+			const tx = edge.side === "right"
+				? Math.max(1, layout.width - tagW - 1)
+				: edge.side === "left"
+					? 1
+					: Math.max(1, Math.min(layout.width - tagW - 1, edge.x - Math.floor(tagW / 2)));
+			canvas.drawText(tx, edge.y, tag, tipStyle, tagW, true, palette.ascii);
 		}
 	}
 }
@@ -989,12 +1116,13 @@ function drawBottomBar(
 	canvas.setCell(w - 1, y, palette.ascii ? "+" : "╯", borderStyle);
 
 	let hint: string;
+	const modeLabel = linkModeLabel(state.linkMode ?? "none");
 	if (state.detailId) {
 		hint = " Esc 返回 · ↑↓/PgUp/PgDn 滚动日志 · q 关闭 ";
 	} else if (w < 54) {
-		hint = " Esc 关闭 · ? 帮助 ";
+		hint = ` Esc 关闭 · 空格 连线(${modeLabel}) · h 帮助 `;
 	} else {
-		hint = " Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · t 时间线 · f 过滤 · r 重放 · 空格 暂停 · ? 帮助 ";
+		hint = ` Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · t 时间线 · f 过滤 · r 重放 · 空格 连线(${modeLabel}) · h 帮助 `;
 	}
 	canvas.drawText(2, y, hint, palette.style("muted"), Math.max(1, w - 4), true, palette.ascii);
 }
@@ -1004,13 +1132,13 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		"Esc / q        关闭视图（详情/帮助中返回上一层）",
 		"← / →          部门翻页",
 		"↑ / ↓ / PgUpDn 纵向滚动（展开时间线时移动选中条）",
-		"Tab / ShiftTab 在 boss 与各成员间切换选中（关联箭头高亮）",
+		"Tab / ShiftTab 在 boss 与各成员间切换选中（关联连线/箭头高亮）",
 		"Enter          打开选中者的详情页与完整近期日志",
 		"t              时间线档位：2 行 → 半屏 → 隐藏",
 		"f              过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中",
 		"r              重放最新或所选消息的箭头动画",
-		"空格           暂停 / 继续箭头动画（数据照常刷新）",
-		"?              打开 / 关闭本帮助",
+		"空格           切换连线视图：空白（等待弱提示）→ 等待连线 → 任务下发连线",
+		"h              打开 / 关闭本帮助",
 	];
 	const boxW = Math.min(layout.width - 4, 66);
 	const boxH = Math.min(layout.height - 4, lines.length + 4);

@@ -19,9 +19,11 @@ export {
 	formatShortDuration,
 	formatTokens,
 	isMessageRelated,
+	linkModeLabel,
 	MESSAGE_SUMMARY_MAX_COLS,
 	messageKindLabel,
 	nextFilter,
+	nextLinkMode,
 	summarizeMessage,
 } from "./messages.js";
 export {
@@ -50,6 +52,7 @@ export type {
 	CardBubble,
 	CardTransition,
 	DepartmentView,
+	LinkOverlayMode,
 	MemberView,
 	RecallView,
 	Rect,
@@ -57,6 +60,7 @@ export type {
 	TimelineMode,
 	ViewConfig,
 	ViewFilter,
+	ViewLink,
 	ViewMessage,
 	ViewMessageKind,
 	ViewSnapshot,
