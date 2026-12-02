@@ -4,6 +4,7 @@ import {
 	DEFAULT_CONFIG,
 	StewardRuntime,
 	assert,
+	getStatus,
 	check,
 	freshProject,
 	hireApproved,
@@ -637,7 +638,7 @@ await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回�
 	}
 });
 
-await check("view/persistence：流水线持久化到项目 timeline.jsonl，重启恢复历史且不产生假气泡/未读，支持 boss 历史输出恢复", () => {
+await check("view/persistence：流水线持久化到项目 timeline.jsonl，重启恢复历史且不产生假气泡/未读，支持 boss 历史输出恢复", async () => {
 	const { paths } = freshProject("view-timeline-persist");
 	const feed1 = new ViewFeed();
 	feed1.attachTimeline(paths.timeline);
@@ -726,22 +727,88 @@ await check("view/persistence：流水线持久化到项目 timeline.jsonl，重
 	assert(bossSnap2.priorRunMs === 75_000 && bossSnap2.totalActiveMs === 75_000, "reload 后 boss 应保留续计 priorRunMs 与累计 totalActiveMs");
 
 	// 成员状态追踪器：运行 → 暂停/重启 → 恢复续计 + 累计活跃落盘。
-	const durProj = freshProject("view-duration-persist");
-	hireMembers(durProj.team, durProj.paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
-	saveTeam(durProj.paths, durProj.team);
-	const st1 = new statusModule.StatusTracker(durProj.paths, DEFAULT_CONFIG, () => {}, () => {});
-	const started = st1.begin("w1", "T-9");
-	started.runStartedAt = Date.now() - 90_000;
-	st1.flushActiveDurations(started.runStartedAt + 90_000);
-	const st2 = new statusModule.StatusTracker(durProj.paths, DEFAULT_CONFIG, () => {}, () => {});
-	st2.hydrate();
-	const hydrated = st2.get("w1");
-	assert((hydrated?.priorRunMs ?? 0) >= 89_000 && (hydrated?.totalActiveMs ?? 0) >= 89_000, `重启后应保留已跑 90s：${JSON.stringify(hydrated)}`);
-	const resumed = st2.begin("w1", "T-9", { resuming: true });
-	assert((resumed.priorRunMs ?? 0) >= 89_000 && (resumed.totalActiveMs ?? 0) >= 89_000, "续跑原任务时应接着已跑时长继续计时");
-	st2.finish("w1", undefined, true);
-	const finished = st2.get("w1");
-	assert(!finished?.priorRunMs && (finished?.totalActiveMs ?? 0) >= 89_000, "任务完工后清零 priorRunMs 但保留累计 totalActiveMs");
+	// 整段固定时钟，时长按精确值比对（不靠真实时钟抖动的下限兜底）。
+	const realNow = Date.now;
+	const NOW = 1_796_200_000_000;
+	// 固定时钟只设一次，推进时间靠改 `now`，不再重赋值 `Date.now`（避免污染其它 check）。
+	let now = NOW;
+	Date.now = () => now;
+	try {
+		const durProj = freshProject("view-duration-persist");
+		hireMembers(durProj.team, durProj.paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+		saveTeam(durProj.paths, durProj.team);
+		const st1 = new statusModule.StatusTracker(durProj.paths, DEFAULT_CONFIG, () => {}, () => {});
+		const started = st1.begin("w1", "T-9");
+		started.runStartedAt = NOW - 90_000;
+		st1.flushActiveDurations(NOW);
+		const st2 = new statusModule.StatusTracker(durProj.paths, DEFAULT_CONFIG, () => {}, () => {});
+		st2.hydrate();
+		const hydrated = st2.get("w1");
+		assert(hydrated?.priorRunMs === 90_000 && hydrated?.totalActiveMs === 90_000, `重启后应精确保留已跑 90s：${JSON.stringify(hydrated)}`);
+		const resumed = st2.begin("w1", "T-9", { resuming: true });
+		assert(resumed.priorRunMs === 90_000 && resumed.totalActiveMs === 90_000, "续跑原任务时应接着已跑时长继续计时");
+		st2.finish("w1", undefined, true);
+		const finished = st2.get("w1");
+		assert(!finished?.priorRunMs && finished?.totalActiveMs === 90_000, "任务完工后清零 priorRunMs 但保留累计 totalActiveMs");
+
+		// 关闸结算：一场景一独立项目 + 固定时钟，精确核对「关闸后」与「重启后」的值都等于这一段。
+		// 必须独立项目：`stop()` 不改 `state`（仍 running），同项目再 hydrate 会把上一轮的 90s 继承进来，让下限断言假绿。
+		const stopSegmentMs = 90_000;
+		for (const [label, close] of [
+			["stop", (rt) => Promise.resolve(rt.stop())],
+			["stopAndWait", (rt) => rt.stopAndWait()],
+		]) {
+			const proj = freshProject(`view-stop-flush-${label}`);
+			hireMembers(proj.team, proj.paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+			saveTeam(proj.paths, proj.team);
+			const rt = new StewardRuntime({ cwd: proj.dir, deliverToBoss() {} });
+			const segment = rt.tracker.begin("w1", `T-${label}`);
+			segment.runStartedAt = NOW - stopSegmentMs;
+			await close(rt);
+			const settled = getStatus(proj.paths, "w1");
+			assert(settled?.priorRunMs === stopSegmentMs, `${label}() 结算后 priorRunMs 应精确等于本段 ${stopSegmentMs}：${JSON.stringify(settled)}`);
+			assert(settled?.totalActiveMs === stopSegmentMs, `${label}() 结算后 totalActiveMs 应精确等于本段 ${stopSegmentMs}：${JSON.stringify(settled)}`);
+			assert(settled?.runStartedAt === undefined, `${label}() 结算后必须删掉 runStartedAt，实际 ${JSON.stringify(settled)}`);
+			assert(settled?.state === "running" && settled?.taskId === `T-${label}`, `${label}() 结算只动时长字段，不得改写成员的语义状态`);
+			// 重启空窗不计：结算后把时钟推 10 分钟再 hydrate，值仍必须等于结算值（不翻倍、不加空窗）。
+			now += 600_000;
+			const restarted = new statusModule.StatusTracker(proj.paths, DEFAULT_CONFIG, () => {}, () => {});
+			restarted.hydrate();
+			const after = restarted.get("w1");
+			assert(after?.totalActiveMs === stopSegmentMs, `${label}() 重启后 totalActiveMs 必须仍是结算值，实际 ${JSON.stringify(after)}`);
+			assert(after?.priorRunMs === stopSegmentMs, `${label}() 重启后 priorRunMs 必须仍是结算值，实际 ${JSON.stringify(after)}`);
+			assert(after?.state === "interrupted" && after?.note === "上一轮中断（进程重启，无法对账）", `${label}() 重启后 running 应折成 interrupted，实际 ${JSON.stringify(after)}`);
+			now -= 600_000;
+		}
+		// 直接 flush 对照：同一段时长，两条路径必须给出同一个精确值。
+		const flushProj = freshProject("view-stop-flush-direct");
+		hireMembers(flushProj.team, flushProj.paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+		saveTeam(flushProj.paths, flushProj.team);
+		const flushCtrl = new statusModule.StatusTracker(flushProj.paths, DEFAULT_CONFIG, () => {}, () => {});
+		const flushSegment = flushCtrl.begin("w1", "T-direct");
+		flushSegment.runStartedAt = NOW - stopSegmentMs;
+		flushCtrl.flushActiveDurations(NOW);
+		const flushDisk = getStatus(flushProj.paths, "w1");
+		assert(flushDisk?.priorRunMs === stopSegmentMs && flushDisk?.totalActiveMs === stopSegmentMs, `直接 flush 的对照值应精确等于本段：${JSON.stringify(flushDisk)}`);
+		// 已暂停对照：关闸只核原时长与语义状态不变，不核任何增量。
+		const pausedProj = freshProject("view-stop-flush-paused");
+		hireMembers(pausedProj.team, pausedProj.paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+		saveTeam(pausedProj.paths, pausedProj.team);
+		const pausedRt = new StewardRuntime({ cwd: pausedProj.dir, deliverToBoss() {} });
+		const pausedSegment = pausedRt.tracker.begin("w1", "T-paused");
+		pausedSegment.runStartedAt = NOW - 45_000;
+		pausedRt.tracker.markPaused("w1", "T-paused");
+		const pausedAtPause = getStatus(pausedProj.paths, "w1");
+		assert(pausedAtPause?.totalActiveMs === 45_000 && pausedAtPause?.priorRunMs === 45_000, `markPaused 应结算 45s 并保留 prior：${JSON.stringify(pausedAtPause)}`);
+		pausedRt.stop();
+		const pausedDisk = getStatus(pausedProj.paths, "w1");
+		assert(pausedDisk?.state === "interrupted", `interrupted 成员关闸后必须仍是 interrupted，实际 ${JSON.stringify(pausedDisk)}`);
+		assert(pausedDisk?.note === "已暂停（等待 resume 恢复）", `interrupted 成员的暂停备注必须原样保留，实际 ${JSON.stringify(pausedDisk)}`);
+		assert(pausedDisk?.taskId === "T-paused", `interrupted 成员的 taskId 必须原样保留，实际 ${JSON.stringify(pausedDisk)}`);
+		assert(pausedDisk?.totalActiveMs === 45_000 && pausedDisk?.priorRunMs === 45_000, `interrupted 成员关闸后时长必须原值不变（不得再结算）：${JSON.stringify(pausedDisk)}`);
+	} finally {
+		Date.now = realNow;
+	}
 });
 
 await check("view/hydrate-member：重启从成员 session jsonl 恢复最近输出与预览，同时严守 status json 脱敏（M13）", () => {

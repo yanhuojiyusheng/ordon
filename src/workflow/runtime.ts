@@ -453,7 +453,8 @@ export class StewardRuntime {
 		this.waitBarriers.clear();
 		this.followUpBatcher.clear();
 		this.cancelTasks();
-		if (!this.closing) this.tracker.flushActiveDurations();
+		// 关闭时结算在跑时长，保留成员的运行状态供重启恢复。
+		this.tracker.flushActiveDurations();
 		this.tracker.stop();
 	}
 
