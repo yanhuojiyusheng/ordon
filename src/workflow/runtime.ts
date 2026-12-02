@@ -270,6 +270,7 @@ export class StewardRuntime {
 			isWriteTask: (target) => rt.isWriteTask(target),
 			isCurrentTask: (task) => rt.isCurrentTask(task),
 			hasPausedTask: (target, tasks) => rt.hasPausedTask(target, tasks),
+			pausedTarget: (name) => rt.pausedTarget(name),
 			lockPausedSessions: (tasks) => rt.lockPausedSessions(tasks),
 			pendingHireBlock: () => rt.pendingHireBlock(),
 			memberTarget: (want, cmd) => rt.memberTarget(want, cmd as "switch" | "stop" | "compact"),
@@ -1514,6 +1515,29 @@ export class StewardRuntime {
 		// ④ 落盘兜底（跨进程/跨会话场景）：`tasks` 默认取全量 journal、不加 session 过滤；
 		//    他会话的暂停任务其 taskId 不在本进程 `pending` 里，自然会被保留保护。
 		return tasks.some(live);
+	}
+
+	/**
+	 * 该成员此刻是否「被本次暂停挂起来」（投递与交接回放的唯一判据，别处不许再写副本）。
+	 *
+	 * 两层并集，缺一不可：
+	 * - 第一层复用 `hasPausedTask`（journal / tasks.json 口径）：管「还有暂停中的任务」，他会话落盘的
+	 *   暂停任务也在这层被挡住；
+	 * - 第二层是成员级归属：状态仍是 `interrupted`，且本次暂停的三份来源里有一份**同代**命中。工单在
+	 *   暂停期被 `finish_task` 结单后第一层会松掉（报告已落盘即不再算「暂停中的任务」），但成员仍在等
+	 *    resume，这一层必须继续挡住投递。
+	 *
+	 * 只按 `interrupted` 判会把换代后的旧代残影（C10 / F1 的旧代账目）一起挡住，所以三源都要比对代次；
+	 * 成员已不在花名册时按「不挡」处理（`?.generation ?? 1` 会把人不在当成第 1 代，反而不安全）。
+	 */
+	pausedTarget(name: string): boolean {
+		if (this.hasPausedTask(name)) return true;
+		const member = this.team.members[name];
+		if (!member || this.tracker.get(name)?.state !== "interrupted") return false;
+		const generation = member.generation ?? 1;
+		if (this.pausedTalkMembers.includes(name)) return true;
+		if (this.retryMembers.get(name) === generation) return true;
+		return this.pausedTasks.some((task) => task.target === name && (task.generation ?? 1) === generation);
 	}
 
 	private lockPausedSessions(tasks: readonly StoredTask[]): () => void {

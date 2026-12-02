@@ -244,3 +244,255 @@ await check("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂�
 		dispose(f);
 	}
 });
+
+// ---------------------------------------------------------------- 暂停期结单：闸门必须按「当前暂停归属」收口
+await check("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 journal、不只看 interrupted）", async () => {
+	// ① 主缺陷：暂停期把唯一工单 finish_task(done) 结单 —— journal/账本口径立刻放开，成员却仍是 interrupted。
+	{
+		const f = makeRuntime("closed-done", [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		try {
+			const { runtime, paths, inserts } = f;
+			const task = await runtime.talk("w1", "改文件 A");
+			await runtime.pauseWork();
+			assert(runtime.tracker.get("w1")?.state === "interrupted", `暂停后 w1 应为 interrupted，实际 ${runtime.tracker.get("w1")?.state}`);
+
+			const finished = await runtime.finishTask("boss", task.taskId, { outcome: "done", summary: "暂停期间验收" });
+			assert(finished.ok === true, `暂停期结单应成功：${finished.message}`);
+			console.log(
+				`  结单后 hasPausedTask("w1")=${runtime.hasPausedTask("w1")}（journal ${readTasks(paths).length} 条，暂停快照 ${runtime.pausedTasks.length} 条，state=${runtime.tracker.get("w1")?.state}）`,
+			);
+			// 缺陷前提：journal/tasks.json 口径必然放开，不能拿它当投递闸门。
+			assert(runtime.hasPausedTask("w1") === false, "工单结单后 hasPausedTask 应转 false（这正是提前投递的入口）");
+			assert(runtime.tracker.get("w1")?.state === "interrupted", "成员此刻仍是 interrupted（文案还写着「已暂停（等待 resume 恢复）」）");
+
+			inserts.length = 0;
+			runtime.deliverReceipt("w1", "回执：暂停期结单后的进展", { from: "m1", department: "core" });
+			await tick(50);
+			const woke = inserts.filter((item) => item.name === "w1");
+			console.log(`  结单后投递 insert=${JSON.stringify(inserts.map((item) => item.name))}（唤醒 w1 ${woke.length} 次）`);
+			assert(woke.length === 0, `暂停中的成员不该被投递唤醒，实际 insert ${JSON.stringify(woke.map((item) => item.name))}`);
+			// 回执不能丢：转交部门交接簿后由部长收下。
+			assert(
+				inserts.some((item) => item.text.includes("结单后的进展")),
+				`回执必须转投部门部长而不是消失，实际 ${JSON.stringify(inserts.map((item) => `${item.name}:${item.text.slice(0, 14)}`))}，交接簿 ${readHandover(paths, "core").length} 条`,
+			);
+
+			// 恢复收尾（零任务续跑）后成员复位 idle，且不会再补投给已收下的那条回执。
+			const resumed = await runtime.resumeWork();
+			await tick(50);
+			assert(resumed.ok === true && resumed.resumedTasks === 0, `暂停期已结单，本轮不该续跑任务：${JSON.stringify(resumed)}`);
+			assert(runtime.tracker.get("w1")?.state === "idle", `已无在途工作的成员应复位 idle，实际 ${runtime.tracker.get("w1")?.state}`);
+			assert(
+				inserts.filter((item) => item.text.includes("结单后的进展")).length === 1,
+				`同一条回执不得重复投递，实际 ${inserts.filter((item) => item.text.includes("结单后的进展")).length} 次`,
+			);
+			assert(inserts.every((item) => item.name !== "w1"), `恢复后也不该因这条回执唤醒 w1，实际 ${JSON.stringify(inserts.map((item) => item.name))}`);
+		} finally {
+			dispose(f);
+		}
+	}
+
+	// ② 取消结单：工单没了，但成员仍在暂停快照里 ⇒ 仍挡（不得因为「已经取消」就放行）。
+	{
+		const f = makeRuntime("closed-cancel", [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		try {
+			const { runtime, paths, inserts } = f;
+			const task = await runtime.talk("w1", "改文件 B");
+			await runtime.pauseWork();
+			const finished = await runtime.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "暂停期取消" });
+			assert(finished.ok === true, `暂停期取消应成功：${finished.message}`);
+			inserts.length = 0;
+			runtime.deliverReceipt("w1", "回执：取消后的进展", { from: "m1", department: "core" });
+			await tick(50);
+			console.log(
+				`  取消结单后 hasPausedTask("w1")=${runtime.hasPausedTask("w1")}，insert=${JSON.stringify(inserts.map((item) => item.name))}`,
+			);
+			assert(
+				inserts.filter((item) => item.name === "w1").length === 0,
+				`暂停快照还在，成员不该被唤醒，实际 insert ${JSON.stringify(inserts.filter((item) => item.name === "w1").map((item) => item.name))}`,
+			);
+			assert(inserts.some((item) => item.text.includes("取消后的进展")), "回执必须转投部门部长而不是消失");
+			assert(readHandover(paths, "core").length === 0, `交给部长后交接簿应清空，实际 ${readHandover(paths, "core").length} 条`);
+		} finally {
+			dispose(f);
+		}
+	}
+
+	// ⑤ 部长侧（a 交接入簿不唤醒 / b 恢复只投一次）：暂停中的部长被结单后，交接回放不得把它叫醒。
+	{
+		const f = makeRuntime("mgr-settled", [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		try {
+			const { runtime, paths, inserts } = f;
+			const task = await runtime.talk("m1", "改文件 C");
+			await runtime.pauseWork();
+			const finished = await runtime.finishTask("boss", task.taskId, { outcome: "done", summary: "暂停期间验收" });
+			assert(finished.ok === true, `暂停期结单应成功：${finished.message}`);
+			assert(runtime.hasPausedTask("m1") === false, "结单后 journal 口径必然放开（缺陷前提）");
+			assert(runtime.tracker.get("m1")?.state === "interrupted", "部长此刻仍是 interrupted");
+
+			inserts.length = 0;
+			runtime.deliverReceipt("m1", "回执：部长侧结单后的进展", { from: "w1", department: "core" });
+			await tick(50);
+			const queued = readHandover(paths, "core");
+			console.log(`  部长结单后 insert=${JSON.stringify(inserts.map((item) => item.name))}，交接簿 ${queued.length} 条`);
+			assert(
+				inserts.filter((item) => item.name === "m1").length === 0,
+				`暂停中的部长不该被交接回放唤醒，实际 insert ${JSON.stringify(inserts.map((item) => item.name))}`,
+			);
+			assert(queued.length === 1, `回执必须留在交接簿等恢复，实际 ${queued.length} 条`);
+
+			const resumed = await runtime.resumeWork();
+			await tick(50);
+			const delivered = inserts.filter((item) => item.name === "m1");
+			console.log(
+				`  恢复后 resumedTasks=${resumed.resumedTasks}，insert m1 ${delivered.length} 次（${JSON.stringify(delivered.map((item) => item.text.slice(0, 16)))}），交接簿 ${readHandover(paths, "core").length} 条`,
+			);
+			assert(delivered.length === 1, `恢复后应补投恰好一次，实际 ${delivered.length} 次`);
+			assert(
+				delivered[0].text.includes("部长侧结单后的进展"),
+				`补投正文必须是原回执：${String(delivered[0].text).slice(0, 40)}`,
+			);
+			assert(readHandover(paths, "core").length === 0, `投出后交接簿应清空，实际 ${readHandover(paths, "core").length} 条`);
+			// 幂等：再恢复一次不得重复投递。
+			await runtime.resumeWork();
+			await tick(50);
+			assert(
+				inserts.filter((item) => item.name === "m1").length === 1,
+				`重复恢复不得重复投递，实际 ${inserts.filter((item) => item.name === "m1").length} 次`,
+			);
+		} finally {
+			dispose(f);
+		}
+	}
+
+	// ⑥ 正常路径不许被挡（c）：未暂停的成员照旧直投，不进交接簿。
+	{
+		const f = makeRuntime("live-direct", [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		try {
+			const { runtime, paths, inserts } = f;
+			inserts.length = 0;
+			runtime.deliverReceipt("w1", "回执：未暂停直投", { from: "m1", department: "core" });
+			await tick(50);
+			console.log(`  未暂停直投 insert=${JSON.stringify(inserts.map((item) => item.name))}，交接簿 ${readHandover(paths, "core").length} 条`);
+			assert(
+				inserts.some((item) => item.name === "w1" && item.text.includes("未暂停直投")),
+				`未暂停成员必须直投，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+			);
+			assert(readHandover(paths, "core").length === 0, `直投不该进交接簿，实际 ${readHandover(paths, "core").length} 条`);
+		} finally {
+			dispose(f);
+		}
+	}
+
+	// ⑦ 旧代记录不得挡新代（d）：retry 记录写下的是别的代次时，部长侧投递照常可达。
+	{
+		const f = makeRuntime("mgr-new-gen", [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		try {
+			const { runtime, team, paths, inserts } = f;
+			const generation = team.members.m1.generation ?? 1;
+			runtime.tracker.markPaused("m1");
+			// 同代记录：属于本次暂停 ⇒ 挡（回执转交接簿）。
+			runtime.retryMembers.set("m1", generation);
+			inserts.length = 0;
+			runtime.deliverReceipt("m1", "回执：同代先挡一次", { from: "w1", department: "core" });
+			await tick(50);
+			assert(
+				inserts.filter((item) => item.name === "m1").length === 0,
+				`同代记录必须挡住部长投递，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+			);
+			// 旧代记录（成员第 N 代、记录写下 N+1 代）：是残影 ⇒ 不挡。
+			runtime.retryMembers.set("m1", generation + 1);
+			inserts.length = 0;
+			runtime.deliverReceipt("m1", "回执：新代可回放", { from: "w1", department: "core" });
+			await tick(50);
+			console.log(
+				`  新代部长投递 insert=${JSON.stringify(inserts.map((item) => item.name))}（成员第 ${generation} 代，记录写下 ${generation + 1} 代），交接簿 ${readHandover(paths, "core").length} 条`,
+			);
+			assert(
+				inserts.some((item) => item.name === "m1" && item.text.includes("新代可回放")),
+				`旧代记录不该挡住新代部长的投递，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+			);
+		} finally {
+			dispose(f);
+		}
+	}
+
+	// ③ 无关的历史 interrupted：从没被本进程暂停过（C10 那一族），不在归属之内 ⇒ 不挡。
+	{
+		const f = makeRuntime("stale-state", [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		try {
+			const { runtime, inserts } = f;
+			runtime.tracker.markPaused("w1");
+			assert(
+				runtime.pausedTasks.length === 0 && runtime.pausedTalkMembers.length === 0 && runtime.retryMembers.size === 0,
+				"该成员不在任何暂停来源里",
+			);
+			inserts.length = 0;
+			runtime.deliverReceipt("w1", "回执：与本次暂停无关", { from: "m1", department: "core" });
+			await tick(50);
+			console.log(`  无关 interrupted insert=${JSON.stringify(inserts.map((item) => item.name))}`);
+			assert(
+				inserts.some((item) => item.name === "w1" && item.text.includes("与本次暂停无关")),
+				`只有 interrupted 状态、没有暂停归属的成员不该被挡，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+			);
+		} finally {
+			dispose(f);
+		}
+	}
+
+	// ④ 换代不误挡：旧代残留（retry 记录写的不是本代）不得挡住新代成员的投递。
+	{
+		const f = makeRuntime("stale-record", [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		try {
+			const { runtime, team, inserts } = f;
+			const generation = team.members.w1.generation ?? 1;
+			runtime.tracker.markPaused("w1");
+			// 同代记录：仍属于这次暂停 ⇒ 挡。
+			runtime.retryMembers.set("w1", generation);
+			inserts.length = 0;
+			runtime.deliverReceipt("w1", "回执：同代仍挡", { from: "m1", department: "core" });
+			await tick(50);
+			console.log(`  同代 retry 记录 insert=${JSON.stringify(inserts.map((item) => item.name))}`);
+			assert(
+				inserts.filter((item) => item.name === "w1").length === 0,
+				`同代暂停记录必须继续挡住投递，实际 insert ${JSON.stringify(inserts.filter((item) => item.name === "w1").map((item) => item.name))}`,
+			);
+
+			// 异代记录（成员第 N 代、记录写下 N+1 代）：是旧代残影 ⇒ 不挡。
+			runtime.retryMembers.set("w1", generation + 1);
+			inserts.length = 0;
+			runtime.deliverReceipt("w1", "回执：新代可达", { from: "m1", department: "core" });
+			await tick(50);
+			console.log(`  异代 retry 记录 insert=${JSON.stringify(inserts.map((item) => item.name))}（成员第 ${generation} 代，记录写下 ${generation + 1} 代）`);
+			assert(
+				inserts.some((item) => item.name === "w1" && item.text.includes("新代可达")),
+				`旧代记录不该挡住新代成员的投递，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+			);
+		} finally {
+			dispose(f);
+		}
+	}
+
+
+});

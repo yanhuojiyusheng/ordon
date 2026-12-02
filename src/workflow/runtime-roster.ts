@@ -221,7 +221,7 @@ export class RosterController {
 				const manager = this.handoverManager(department);
 				if (!manager) break;
 				try {
-					if (this.host.hasPausedTask(manager.name)) break;
+					if (this.host.pausedTarget(manager.name)) break;
 					await this.host.pool.insert(manager.name, renderHandover(item), `${department}:${item.id}`);
 					const stillCurrent = this.handoverManager(department);
 					if (this.host.stopped || this.host.closing) break;

@@ -71,6 +71,10 @@ export class DeliveryController {
 		if (this.host.options.deliverToBoss(payload, "queue") === false) this.requeueBossPayload(payload);
 	}
 
+
+	// 投递闸门统一调 host 上的单一暂停归属判据（实现在 `src/workflow/runtime.ts`）：
+	// 这份判据不许有第二份副本，部长侧交接回放用的是同一个方法。
+
 	deliverSuperiorFollowUp(owner: string, item: QueuedFollowUp): void {
 		if (owner === "boss") {
 			this.deliverBossDirect(item.text, false);
@@ -89,7 +93,7 @@ export class DeliveryController {
 				});
 			}
 		};
-		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.hasPausedTask(owner)) {
+		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
 			toHandover([item]);
 			return;
 		}
@@ -140,7 +144,7 @@ export class DeliveryController {
 				});
 			}
 		};
-		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.hasPausedTask(owner)) {
+		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
 			toHandover();
 			return false;
 		}
@@ -370,7 +374,7 @@ export class DeliveryController {
 		if (
 			recipient &&
 			!this.host.stoppingMembers.has(route) &&
-			!this.host.hasPausedTask(route) &&
+			!this.host.pausedTarget(route) &&
 			(meta.generation === undefined || recipient.generation === meta.generation)
 		) {
 			if (recipient.role === "manager") {
@@ -478,7 +482,7 @@ export class DeliveryController {
 			if (workerCriticalEscalate && dept) {
 				const mgrName = upOf(this.host.team, sender);
 				const mgr = mgrName !== "boss" && !this.host.stoppingMembers.has(mgrName) ? this.host.team.members[mgrName] : undefined;
-				if (mgr && !this.host.hasPausedTask(mgr.name)) {
+				if (mgr && !this.host.pausedTarget(mgr.name)) {
 					const ccText = `[抄送 · 紧急越级上报 from ${from}] (已越级上报 boss · 原因：${event.reason!.trim()})\n${event.text}`;
 					void this.host.pool.insert(mgr.name, ccText).catch(() => {});
 				}
@@ -515,7 +519,7 @@ export class DeliveryController {
 			...(event.taskId ? { taskId: event.taskId } : {}),
 			text: fullText,
 		};
-		if (recipient && !this.host.hasPausedTask(recipient.name)) {
+		if (recipient && !this.host.pausedTarget(recipient.name)) {
 			// 只有「非紧急且不结单」的常规进展才走部长的 follow-up 批量器（既有语义）。
 			// 完工回执（done）必须先进 intercept：屏障在场时缓冲/聚合，无屏障时拦截返回 pass，照原路直投。
 			const batchableFollowUp = !urgent && !isDone && recipient.role === "manager";
@@ -629,7 +633,7 @@ export class DeliveryController {
 
 	async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
 		const member = this.host.reload().members[actor.name];
-		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation || this.host.hasPausedTask(actor.name)) return;
+		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation || this.host.pausedTarget(actor.name)) return;
 		await this.host.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
 	}
 }

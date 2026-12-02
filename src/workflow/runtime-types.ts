@@ -163,6 +163,7 @@ export function hasVisibleText(text: string): boolean {
 	return text.replace(INVISIBLE, "").trim().length > 0;
 }
 
+
 /**
  * 运行时子控制器（Roster / Delivery / Tasks）与 `StewardRuntime` 主壳共享的受控上下文。
  *
@@ -215,6 +216,13 @@ export interface RuntimeHost {
 	isWriteTask(target: string): boolean;
 	isCurrentTask(task: Pick<StoredTask, "target" | "generation">): boolean;
 	hasPausedTask(target: string, tasks?: readonly StoredTask[]): boolean;
+/**
+ * 「本进程这一次暂停」的归属快照（投递闸门专用）。
+ *
+ * 与 `hasPausedTask` 是两件事：后者读 journal / tasks.json 判断任务是否还在暂停中，工单在暂停期被
+ * `finish_task` 结单后它立刻转 false；这里只回答「这个成员是不是被这次暂停挂起来的」。
+ */
+	pausedTarget(name: string): boolean;
 	lockPausedSessions(tasks: readonly StoredTask[]): () => void;
 	pendingHireBlock(): string | undefined;
 	memberTarget(input: string, command: string): { member: Member } | { message: string };
