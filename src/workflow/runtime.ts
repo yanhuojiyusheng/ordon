@@ -58,7 +58,7 @@ import {
 	type UsageEvent,
 } from "./runtime-types.js";
 import { StatusTracker } from "./status.js";
-import { lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
+import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -780,6 +780,7 @@ export class StewardRuntime {
 			this.tracker.finish(name, undefined, true);
 		}
 
+
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
 		const pendingRetry = [...this.retryMembers.keys()];
@@ -1301,8 +1302,25 @@ export class StewardRuntime {
 		return Boolean(member && (member.generation ?? 1) === task.generation);
 	}
 
+	/**
+	 * 该成员此刻是否处于「已证实被暂停」状态（投递闸门用：暂停中的目标不该被 `pool.insert` 唤醒）。
+	 *
+	 * 旧口径只看 `tasks.json`，于是三类暂停必然漏判：talk-only 成员根本没有工单、
+	 * 无 sessionId 的正式任务不落 journal、唤醒失败的 retry 记录只在内存里。
+	 * 必须逐 `target` 判定，不能退化成全局 `isPaused` 闸门（那会把没被暂停的成员也挡住）。
+	 */
 	private hasPausedTask(target: string, tasks: readonly StoredTask[] = readTasks(this.paths)): boolean {
-		return tasks.some((task) => task.target === target && !this.pending.has(task.taskId) && this.isCurrentTask(task));
+		// ① talk-only 暂停成员：没有工单，journal 里永远查不到，只能看内存名单。
+		if (this.pausedTalkMembers.includes(target)) return true;
+		// ② retry-only 成员：只有同代才算（换代后旧记录已作废，不该再挡新代）。
+		if (this.retryMembers.get(target) === (this.team.members[target]?.generation ?? 1)) return true;
+		// ③ 暂停快照里的正式任务：排除已在 pending 跑的（那是本进程在途，不挡投递），排除已结单/已交卷的。
+		const live = (task: { target: string; taskId: string; generation: number }) =>
+			task.target === target && !this.pending.has(task.taskId) && this.isCurrentTask(task);
+		if (this.pausedTasks.some((task) => live(task) && !isTaskReportSettled(this.paths, task))) return true;
+		// ④ 落盘兜底（跨进程/跨会话场景）：`tasks` 默认取全量 journal、不加 session 过滤；
+		//    他会话的暂停任务其 taskId 不在本进程 `pending` 里，自然会被保留保护。
+		return tasks.some(live);
 	}
 
 	private lockPausedSessions(tasks: readonly StoredTask[]): () => void {
