@@ -15,9 +15,57 @@ export interface HireVerdict {
 const HIRE_APPROVAL_MIN_SIZE = 10;
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
-/** 计算达到 10 人及以上时触发审批的单批最小人数（现有规模 × 增幅阈值，向上取整，至少 1 人）。 */
+/** `num/10^scale`：把配置里的十进制字面量还原成精确分数；非有限、非正或非法字面量返回 undefined。 */
+function decimalRatio(ratio: number): { num: bigint; scale: number } | undefined {
+	if (!Number.isFinite(ratio) || ratio <= 0) return undefined;
+	const match = /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(ratio));
+	if (!match) return undefined;
+	const [, intPart = "0", fracPart = "", exponentText] = match;
+	const exponent = exponentText === undefined ? 0 : Number(exponentText);
+	let digits = `${intPart}${fracPart}`;
+	let scale = fracPart.length - exponent;
+	if (scale < 0) {
+		digits += "0".repeat(-scale);
+		scale = 0;
+	}
+	return { num: BigInt(digits), scale };
+}
+
+/**
+ * 阈值的精确百分比文本（`0.3 → "30%"`、`0.301 → "30.1%"`、`0.3000000000001 → "30.00000000001%"`）。
+ *
+ * 不能复用 `pct()`：它是给「本次增幅」用的粗粒度展示（`Math.round`），
+ * 拿来印阈值会把 `0.301` 印成 `30%` —— 读者按 30% 一算 `ceil(10×30%)=3`，
+ * 却发现门槛是 4，看上去像实现算错。阈值必须按配置的字面量精确打印。
+ */
+function exactPercent(ratio: number): string {
+	const exact = decimalRatio(ratio);
+	if (!exact) return pct(ratio);
+	const scaled = (exact.num * BigInt(100)).toString();
+	if (exact.scale === 0) return `${scaled}%`;
+	const padded = scaled.padStart(exact.scale + 1, "0");
+	const integer = padded.slice(0, padded.length - exact.scale);
+	const fraction = padded.slice(padded.length - exact.scale).replace(/0+$/, "");
+	return `${integer}${fraction ? `.${fraction}` : ""}%`;
+}
+
+/**
+ * 阈值说明那一句。不写成等式：0 档的 `ceil(10×0%)` 算出来是 0，与门槛 1 不相等，印成等式读者只会以为算错。
+ */
+function thresholdPhrase(current: number, growth: number): string {
+	const exact = decimalRatio(growth);
+	if (!exact || exact.num === BigInt(0)) return "审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行）";
+	return `审批门槛 ${approvalBatchThreshold(current, growth)} 人（增幅 ${exactPercent(growth)}）`;
+}
+
+/** 达到 10 人后触发审批的单批最小人数：按配置里的十进制字面量精确向上取整（BigInt 整数算术，不下浮点噪声）。 */
 export function approvalBatchThreshold(current: number, growthApprovalThreshold: number): number {
-	return Math.max(1, Math.ceil(Number((current * growthApprovalThreshold).toPrecision(12))));
+	const size = Math.max(0, Math.trunc(Number.isFinite(current) ? current : 0));
+	const ratio = decimalRatio(growthApprovalThreshold);
+	if (!ratio || size === 0) return 1;
+	const unit = BigInt(10) ** BigInt(ratio.scale);
+	const batch = Number((BigInt(size) * ratio.num + unit - BigInt(1)) / unit);
+	return Math.max(1, batch);
 }
 
 /**
@@ -59,7 +107,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 			allowed: true,
 			needsApproval: false,
 			smallQuota: true,
-			reason: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}, +${pct(growth)} within ${pct(config.growthApprovalThreshold)})`,
+			reason: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}，${thresholdPhrase(current, config.growthApprovalThreshold)}，+${pct(growth)})`,
 		};
 	}
 
@@ -67,7 +115,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		allowed: true,
 		needsApproval: true,
 		smallQuota,
-		reason: `batch ${batch}: ≥ ${thresholdBatch} (ceil(${current}×${pct(config.growthApprovalThreshold)}), +${pct(growth)})`,
+		reason: `batch ${batch}: ${thresholdPhrase(current, config.growthApprovalThreshold)}, +${pct(growth)}`,
 	};
 }
 

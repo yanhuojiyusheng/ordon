@@ -102,7 +102,8 @@ await check("批量解雇：名单里有不存在的名字就整批不动", () =
 });
 
 // ---- 批次阈值 ----
-await check("批次审批：已有团队招完少于 10 人直接入册，满 10 人后按 30% 向上取整审批", () => {
+await check("批次审批：已有团队招完少于 10 人直接入册，满 10 人后按 30% 向上取整审批", async () => {
+	const { approvalBatchThreshold } = await load("team/hire.js");
 	const mk = (n) => {
 		const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 		for (let i = 0; i < n; i++) {
@@ -111,6 +112,8 @@ await check("批次审批：已有团队招完少于 10 人直接入册，满 10
 		}
 		return team;
 	};
+	// 阈值配置与硬上限一起给：c=25 时 7 人整批会到 32 人，必须把 maxTeamSize 放宽，否则先撞硬拒分支。
+	const cfg = (growthApprovalThreshold, maxTeamSize = DEFAULT_CONFIG.maxTeamSize) => ({ ...DEFAULT_CONFIG, growthApprovalThreshold, maxTeamSize });
 	const strict = { ...DEFAULT_CONFIG, growthApprovalThreshold: 0, absoluteApprovalThreshold: 1 };
 	assert(evaluateHire(mk(3), strict, 6).smallQuota, "一次从 3 人招到 9 人也应免审批");
 	assert(evaluateHire(mk(3), DEFAULT_CONFIG, 7).needsApproval, "3 人一次招 7 人（满 10 人且 ≥ ceil(3×30%)=1）应走审批");
@@ -118,6 +121,60 @@ await check("批次审批：已有团队招完少于 10 人直接入册，满 10
 	assert(evaluateHire(mk(10), DEFAULT_CONFIG, 3).needsApproval, "10 人时一次招 3 人（≥ ceil(10×30%)=3）应触发审批");
 	assert(evaluateHire(mk(11), DEFAULT_CONFIG, 3).smallQuota, "11 人时一次招 3 人（< ceil(11×30%)=4）应直接免审入册");
 	assert(evaluateHire(mk(11), DEFAULT_CONFIG, 4).needsApproval, "11 人时一次招 4 人（≥ ceil(11×30%)=4）应触发审批");
+
+	// ---- 阈值判定的十进制精确性 ----
+	// 旧实现 `toPrecision(12)` 把 3.000000000001 抹成 3，门槛少算 1 人。
+	const tiny = 0.3000000000001;
+	assert(approvalBatchThreshold(10, tiny) === 4, `10×0.3000000000001 应向上取整为 4，实际 ${approvalBatchThreshold(10, tiny)}`);
+	assert(evaluateHire(mk(10), cfg(tiny), 3).needsApproval === false, `3 人 < 4 人门槛应免审，实际：${evaluateHire(mk(10), cfg(tiny), 3).reason}`);
+	assert(evaluateHire(mk(10), cfg(tiny), 4).needsApproval === true, `4 人已达门槛应审批，实际：${evaluateHire(mk(10), cfg(tiny), 4).reason}`);
+	assert(evaluateHire(mk(10), cfg(tiny), 4).reason.includes("审批门槛 4 人"), `门槛文案应印 4：${evaluateHire(mk(10), cfg(tiny), 4).reason}`);
+
+	// `11×0.36363636363636365 = 4.00000000000000015…`：4/11 严格小于该阈值，门槛必须是 5 人。
+	// 用 double 除法（`batch/current >= g`）会因舍入把 4 判成达标 —— 这里钉死不许退回浮点比较。
+	const longRatio = 0.36363636363636365;
+	assert(approvalBatchThreshold(11, longRatio) === 5, `11×0.36363636363636365 应向上取整为 5，实际 ${approvalBatchThreshold(11, longRatio)}`);
+	assert(evaluateHire(mk(11), cfg(longRatio), 4).needsApproval === false, `4 人 < 5 人门槛应免审，实际：${evaluateHire(mk(11), cfg(longRatio), 4).reason}`);
+	assert(evaluateHire(mk(11), cfg(longRatio), 5).needsApproval === true, `5 人已达门槛应审批，实际：${evaluateHire(mk(11), cfg(longRatio), 5).reason}`);
+	assert(evaluateHire(mk(11), cfg(longRatio), 5).reason.includes("审批门槛 5 人"), `门槛文案应印 5：${evaluateHire(mk(11), cfg(longRatio), 5).reason}`);
+
+	// 反向对照：普通百分比不能被精确化改坏。
+	assert(approvalBatchThreshold(25, 0.28) === 7, `25×28% 应向上取整为 7，实际 ${approvalBatchThreshold(25, 0.28)}`);
+	assert(evaluateHire(mk(25), cfg(0.28, 40), 6).needsApproval === false, `25 人招 6 人应免审，实际：${evaluateHire(mk(25), cfg(0.28, 40), 6).reason}`);
+	assert(evaluateHire(mk(25), cfg(0.28, 40), 7).needsApproval === true, `25 人招 7 人应审批，实际：${evaluateHire(mk(25), cfg(0.28, 40), 7).reason}`);
+
+	// 朴素 ceil 回归防线：`100×0.07` 在 double 里是 `7.000000000000001`，不能被顶成 8。
+	assert(approvalBatchThreshold(100, 0.07) === 7, `100×7% 应向上取整为 7（朴素 ceil 会得 8），实际 ${approvalBatchThreshold(100, 0.07)}`);
+	assert(evaluateHire(mk(100), cfg(0.07, 200), 6).needsApproval === false, `100 人招 6 人应免审，实际：${evaluateHire(mk(100), cfg(0.07, 200), 6).reason}`);
+
+	// 0 档：门槛按最小批次 1 执行，但 `ceil(10×0%)=0 ≠ 1`，文案不能印那条例式。
+	assert(approvalBatchThreshold(10, 0) === 1, `增幅阈值 0 应回落最小批次 1，实际 ${approvalBatchThreshold(10, 0)}`);
+	const zeroVerdict = evaluateHire(mk(10), cfg(0), 1);
+	assert(zeroVerdict.needsApproval === true, `0 档 10 人招 1 人应审批，实际：${zeroVerdict.reason}`);
+	assert(zeroVerdict.reason.includes("审批门槛 1 人"), `0 档文案应说明按最小批次 1 执行：${zeroVerdict.reason}`);
+	assert(!zeroVerdict.reason.includes("ceil(10×0%)"), `0 档文案不该印不成立的算式 ceil(10×0%)：${zeroVerdict.reason}`);
+
+	// 文案精度：阈值百分比按配置十进制字面量精确打印，`Math.round` 那版会把 30.1% 印成 30%。
+	const p301 = evaluateHire(mk(10), cfg(0.301), 4);
+	assert(p301.reason.includes("30.1%"), `0.301 应印 30.1%：${p301.reason}`);
+	const pTiny = evaluateHire(mk(10), cfg(tiny), 4);
+	assert(pTiny.reason.includes("30.00000000001%"), `0.3000000000001 应精确印 30.00000000001%：${pTiny.reason}`);
+	const pPlain = evaluateHire(mk(10), cfg(0.3), 3);
+	assert(pPlain.reason.includes("30%") && !pPlain.reason.includes("30.0%"), `0.3 应印 30% 而不是 30.0%：${pPlain.reason}`);
+
+	// 交卷要求的 reason 原文：跑 `node scripts/unit.mjs` 时一并落进输出。
+	for (const [c, g, b, max] of [
+		[10, tiny, 3, 30],
+		[10, tiny, 4, 30],
+		[11, longRatio, 4, 30],
+		[11, longRatio, 5, 30],
+		[10, 0.301, 4, 30],
+		[10, 0, 1, 30],
+		[25, 0.28, 7, 40],
+		[100, 0.07, 7, 200],
+	]) {
+		console.log(`      阈值样例 c=${c} g=${g} b=${b} → thr=${approvalBatchThreshold(c, g)} · ${evaluateHire(mk(c), cfg(g, max), b).reason}`);
+	}
 });
 
 await check("批次审批：空团队招 3 人也必须审批（初始团队要用户点头）", () => {
