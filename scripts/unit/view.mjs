@@ -392,7 +392,34 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 	});
 	const detailPlain = detailLines.map((l) => stripTerminalSequences(l)).join("\n");
 	assert(detailPlain.includes("拆成两步完成") && detailPlain.includes("快捷键"), "详情页应含日志且帮助浮层可见");
+	assert(!detailPlain.includes("跟随 boss") && detailPlain.includes("思考强度："), "详情页应显示解析后的具体模型与思考强度");
 	assert(renderSparkline([0, 1, 3, 5, 2, 0, 0, 4, 8, 2, 1, 0], palette.icons).length === 12, "火花线固定 12 格");
+
+	// 解析后的角色分层模型、思考强度与详细缓存 token 应在详情页展示。
+	const modelSnap = buildViewSnapshot(
+		{
+			...source,
+			resolveMemberModel: (m) => (m.name === "m1" ? { model: "openai/gpt-5-pro", thinkingLevel: "xhigh" } : {}),
+		},
+		feed,
+		{
+			inMode: true,
+			bossCost: 0.4,
+			bossTokens: 20_000,
+			bossUsage: { input: 5000, output: 2000, cacheRead: 12000, cacheWrite: 1000, total: 20000 },
+			now: 10_550,
+		},
+	);
+	const m1Detail = renderViewLines(modelSnap, wideLayout, palette, {
+		now: 10_550, selectedId: "m1", detailId: "m1", detailScroll: 0, showHelp: false,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
+	}).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(m1Detail.includes("openai/gpt-5-pro") && m1Detail.includes("思考强度：xhigh"), `成员详情应显示配置模型与思考强度：${m1Detail}`);
+	const bossDetail = renderViewLines(modelSnap, wideLayout, palette, {
+		now: 10_550, selectedId: "boss", detailId: "boss", detailScroll: 0, showHelp: false,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
+	}).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(bossDetail.includes("cacheR 12k") && bossDetail.includes("cache 67%"), `boss 详情应显示完整 token 与缓存命中率：${bossDetail}`);
 
 	// 等待弱提示与空格三态连线渲染（none / wait / assign）均不溢出画布。
 	const linkFeed = new ViewFeed();
@@ -658,6 +685,31 @@ await check("view/persistence：流水线持久化到项目 timeline.jsonl，重
 	// clearHistory 应清空内存历史。
 	feed2.clearHistory();
 	assert(feed2.allMessages().length === 0 && feed2.bossSnapshot({ inMode: true, cost: 0, tokens: 0 }).recent.length === 0, "clearHistory 应清空流水线与 boss 日志");
+
+	// boss 与成员用量跨 reload / 新会话持续累计且不重复计数。
+	const usageProj = freshProject("view-usage-persist");
+	const rt1 = new StewardRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
+	const firstSync = rt1.syncBossUsage("sess-1", {
+		usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 0, total: 3500 },
+		cost: 0.05,
+	});
+	assert(firstSync?.usage.total === 3500 && firstSync.cost === 0.05, "首次同步应记录 boss 用量");
+	// 同会话 reload 后再次同步同样数据不重复累加。
+	const rt2 = new StewardRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
+	const reloadSync = rt2.syncBossUsage("sess-1", {
+		usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 0, total: 3500 },
+		cost: 0.05,
+	});
+	assert(reloadSync?.usage.total === 3500 && reloadSync.cost === 0.05, "同会话 reload 不得重复计数");
+	// 切到新会话后，在历史累计基础上继续累加。
+	const newSessSync = rt2.syncBossUsage("sess-2", {
+		usage: { input: 400, output: 100, cacheRead: 500, cacheWrite: 0, total: 1000 },
+		cost: 0.02,
+	});
+	assert(newSessSync?.usage.total === 4500 && Math.abs(newSessSync.cost - 0.07) < 1e-9, `新会话应接着累计：${JSON.stringify(newSessSync)}`);
+	// 空会话统计时仍保留已持久化累计。
+	const emptySync = rt2.syncBossUsage("sess-3", undefined);
+	assert(emptySync?.usage.total === 4500, "空会话时仍应保留已落盘累计用量");
 });
 
 await check("view/hydrate-member：重启从成员 session jsonl 恢复最近输出与预览，同时严守 status json 脱敏（M13）", () => {

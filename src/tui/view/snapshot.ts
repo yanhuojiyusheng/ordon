@@ -22,6 +22,7 @@ export interface SnapshotSource {
 	worktreeBranches(): Map<string, string>;
 	pendingTasks(): Map<string, { target: string; text: string; assigner?: string }>;
 	waitingTargets?(): Map<string, string[]>;
+	resolveMemberModel?(member: Member): { model?: string; thinkingLevel?: string };
 	reload(): void;
 }
 
@@ -29,6 +30,7 @@ export interface SnapshotContext {
 	inMode: boolean;
 	bossCost: number;
 	bossTokens: number;
+	bossUsage?: import("../../team/types.js").MemberUsage;
 	now?: number;
 }
 
@@ -117,6 +119,9 @@ export function buildViewSnapshot(
 		const waitLabels = isWaiting
 			? waitTargets.map((id) => team.members[id]?.codename || id)
 			: undefined;
+		const resolved = source.resolveMemberModel?.(member);
+		const effectiveModel = resolved?.model ?? member.model;
+		const effectiveThinking = resolved?.thinkingLevel ?? member.thinkingLevel;
 		return {
 			name: member.name,
 			codename: member.codename || member.name,
@@ -135,8 +140,8 @@ export function buildViewSnapshot(
 			...(st?.note ? { note: st.note } : {}),
 			...(st?.runStartedAt !== undefined ? { runStartedAt: st.runStartedAt } : {}),
 			lastEventAt: st?.lastEventAt ?? now,
-			...(member.model ? { model: member.model } : {}),
-			...(member.thinkingLevel ? { thinkingLevel: member.thinkingLevel } : {}),
+			...(effectiveModel ? { model: effectiveModel } : {}),
+			...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
 			...(member.usage ? { usage: member.usage } : {}),
 			cost: member.cost ?? 0,
 			...(wt ? { worktreeBranch: wt } : {}),
@@ -209,6 +214,7 @@ export function buildViewSnapshot(
 		pendingHint,
 		cost: ctx.bossCost,
 		tokens: ctx.bossTokens,
+		...(ctx.bossUsage ? { usage: ctx.bossUsage } : {}),
 	});
 	const bossIsWaiting = bossPreview.state === "waiting";
 	const bossWaitTargets = waitingTargetsOf("boss", bossIsWaiting);

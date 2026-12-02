@@ -287,6 +287,15 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	}
 	if (kind === "message_end" && (record.message as { role?: string } | undefined)?.role === "assistant") {
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
+		const entry = sessions.get(name);
+		if (entry) {
+			try {
+				const stats = entry.session.getSessionStats();
+				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
+			} catch {
+				// 拿不到统计不影响主流程。
+			}
+		}
 		return;
 	}
 	if (kind === "message_update") {

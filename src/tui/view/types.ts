@@ -104,6 +104,7 @@ export interface BossView {
 	waitUntil?: number;
 	/** 等待状态时正在等待的目标成员代号列表。 */
 	waitingOn?: string[];
+	usage?: MemberUsage;
 	cost: number;
 	tokens: number;
 }

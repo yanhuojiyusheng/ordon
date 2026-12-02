@@ -24,7 +24,7 @@ export interface ViewHostBridge {
 	getCtx(): ExtensionContext | undefined;
 	getSource(): SnapshotSource | undefined;
 	isInMode(): boolean;
-	getBossUsage(): { cost: number; tokens: number };
+	getBossUsage(): { cost: number; tokens: number; usage?: import("../../team/types.js").MemberUsage };
 	getViewConfig(): ViewConfig | undefined;
 }
 
@@ -255,6 +255,7 @@ export class StewardViewComponent implements Component {
 			inMode: this.bridge.isInMode(),
 			bossCost: bossUsage.cost,
 			bossTokens: bossUsage.tokens,
+			...(bossUsage.usage ? { bossUsage: bossUsage.usage } : {}),
 			now,
 		});
 		const layout = computeLayout(snapshot, width, height, {

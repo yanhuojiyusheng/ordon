@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { loadConfig } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
+import { withStateLock } from "../project/lock.js";
 import { assertSafeName, notesFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -10,7 +11,7 @@ import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireReque
 import { authorize, locate } from "../team/authz.js";
 import { alignDepartments, membersOf, migrateDirect, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
-import { ensureDirs, expireRecalls, loadTeam, readBoard, saveTeam, writeBoard } from "../team/team.js";
+import { ensureDirs, expireRecalls, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard } from "../team/team.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
@@ -27,7 +28,7 @@ import { formatTaskBrief, type TaskBrief } from "./brief.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
-import { readTaskMetrics, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
+import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
@@ -1232,17 +1233,122 @@ export class StewardRuntime {
 
 	// ---- 用量与指标 ----
 
+	/** 解析成员当前实际生效的模型与思考强度（成员专属 → 角色分层 → boss 当前默认）。 */
+	resolvedModelOf(member: Member): { model?: string; thinkingLevel?: ThinkingLevel } {
+		return resolveMemberModelConfig(member, this.config, this.defaultModel);
+	}
+
+	/** 累加两份 token 用量。 */
+	private static sumUsage(a: MemberUsage, b: MemberUsage): MemberUsage {
+		return {
+			input: a.input + b.input,
+			output: a.output + b.output,
+			cacheRead: a.cacheRead + b.cacheRead,
+			cacheWrite: a.cacheWrite + b.cacheWrite,
+			total: a.total + b.total,
+		};
+	}
+
 	private absorbUsage(member: string, event: UsageEvent, generation?: number): void {
-		const team = loadTeam(this.paths);
-		const entry = team.members[member];
-		if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return;
-		const usage = { ...ZERO_USAGE, ...event.usage };
-		if (usage.total < (entry.usage?.total ?? 0)) return;
-		entry.usage = usage;
-		entry.cost = event.cost ?? 0;
-		saveTeam(this.paths, team, { requireCurrent: true });
-		this.team = team;
-		this.teamStatKey = fileStatKey(this.paths.team);
+		const incoming = normalizeUsage(event.usage);
+		const incomingCost = typeof event.cost === "number" && Number.isFinite(event.cost) && event.cost >= 0 ? event.cost : 0;
+		if (incoming.total <= 0 && incomingCost <= 0) return;
+
+		let updated = false;
+		const next = withStateLock(this.paths, () => {
+			const team = loadTeam(this.paths);
+			const entry = team.members[member];
+			if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return undefined;
+
+			const prevTotal = normalizeUsage(entry.usage);
+			const prevCost = entry.cost ?? 0;
+			const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
+			// 同一成员会话文件是追加式 JSONL，getSessionStats() 单调递增；收到更小的乱序旧事件直接忽略。
+			if (incoming.total < watermark.usage.total) return undefined;
+			const delta = usageDelta(watermark.usage, incoming);
+			const costDelta = Math.max(0, incomingCost - watermark.cost);
+			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
+
+			entry.usage = StewardRuntime.sumUsage(prevTotal, delta);
+			entry.cost = prevCost + costDelta;
+			entry.usageWatermark = { usage: incoming, cost: incomingCost };
+			saveTeamNow(this.paths, team);
+			updated = true;
+			return team;
+		});
+
+		if (updated && next) {
+			Object.assign(this.team, next);
+			this.markRosterSaved();
+			this.options.onChange?.();
+		}
+	}
+
+	/**
+	 * 同步并持久化前台 boss 累计用量与费用（跨 reload / pause / 新会话持续累计，不重复计数）。
+	 * 无变化时直接返回内存快照，避免渲染循环触发多余磁盘写。
+	 */
+	syncBossUsage(
+		sessionId: string | undefined,
+		sessionStats: { usage: MemberUsage; cost: number } | undefined,
+	): { usage: MemberUsage; cost: number } | undefined {
+		this.reload();
+		const sessionKey = sessionId || "__default__";
+		if (!sessionStats || (sessionStats.usage.total <= 0 && sessionStats.cost <= 0)) {
+			const persisted = normalizeUsage(this.team.bossUsage);
+			const persistedCost = this.team.bossCost ?? 0;
+			return persisted.total > 0 || persistedCost > 0 ? { usage: persisted, cost: persistedCost } : undefined;
+		}
+
+		const incoming = normalizeUsage(sessionStats.usage);
+		const incomingCost = Number.isFinite(sessionStats.cost) && sessionStats.cost >= 0 ? sessionStats.cost : 0;
+		const existingSession = this.team.bossSession;
+		if (
+			existingSession &&
+			existingSession.id === sessionKey &&
+			existingSession.usage.total === incoming.total &&
+			existingSession.usage.input === incoming.input &&
+			existingSession.usage.output === incoming.output &&
+			existingSession.usage.cacheRead === incoming.cacheRead &&
+			existingSession.usage.cacheWrite === incoming.cacheWrite &&
+			existingSession.cost === incomingCost
+		) {
+			const persisted = normalizeUsage(this.team.bossUsage);
+			const persistedCost = this.team.bossCost ?? 0;
+			return persisted.total > 0 || persistedCost > 0 ? { usage: persisted, cost: persistedCost } : undefined;
+		}
+
+		const next = withStateLock(this.paths, () => {
+			const team = loadTeam(this.paths);
+			const prevTotal = normalizeUsage(team.bossUsage);
+			const prevCost = team.bossCost ?? 0;
+			const wm = team.bossSession;
+
+			let nextUsage: MemberUsage;
+			let nextCost: number;
+			if (wm && wm.id === sessionKey && incoming.total >= wm.usage.total) {
+				const delta = usageDelta(wm.usage, incoming);
+				const costDelta = Math.max(0, incomingCost - wm.cost);
+				nextUsage = StewardRuntime.sumUsage(prevTotal, delta);
+				nextCost = prevCost + costDelta;
+			} else {
+				nextUsage = StewardRuntime.sumUsage(prevTotal, incoming);
+				nextCost = prevCost + incomingCost;
+			}
+
+			team.bossUsage = nextUsage;
+			team.bossCost = nextCost;
+			team.bossSession = { id: sessionKey, usage: incoming, cost: incomingCost };
+			saveTeamNow(this.paths, team);
+			return team;
+		});
+
+		Object.assign(this.team, next);
+		this.markRosterSaved();
+		return {
+			usage: normalizeUsage(this.team.bossUsage),
+			cost: this.team.bossCost ?? 0,
+		};
 	}
 
 	costReport(): CostReportRow[] {

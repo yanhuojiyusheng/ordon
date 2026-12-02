@@ -1,5 +1,6 @@
 import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { roleLabel } from "../../rack/rack-protocol.js";
+import { formatCacheRate } from "../../workflow/metrics.js";
 import type { ActiveArrowState } from "./animator.js";
 import { type BorderStyle, Canvas, type CellStyle } from "./canvas.js";
 import type { CardPlacement, ViewLayout } from "./layout.js";
@@ -1040,16 +1041,29 @@ function drawDetailPane(
 	let curY = area.y + 1;
 	const maxY = area.y + area.h - 2;
 
+	const formatUsageDetail = (usage: import("../../team/types.js").MemberUsage | undefined, fallbackTotal = 0): string => {
+		const total = usage?.total ?? fallbackTotal;
+		if (!usage) return `${formatTokens(total)} tok`;
+		const parts = [`in ${formatTokens(usage.input)}`, `out ${formatTokens(usage.output)}`];
+		if (usage.cacheRead > 0 || usage.cacheWrite > 0) {
+			parts.push(`cacheR ${formatTokens(usage.cacheRead)}`, `cacheW ${formatTokens(usage.cacheWrite)}`);
+		}
+		const rate = formatCacheRate(usage);
+		const ratePart = rate !== "cache -" ? ` · ${rate}` : "";
+		return `${formatTokens(total)} tok (${parts.join(" / ")}${ratePart})`;
+	};
+
 	const metaLines: string[] = [];
 	if (isBoss) {
 		const b = snapshot.boss;
-		metaLines.push(`状态：${b.state} · 模式：${b.inMode ? "steward" : "普通"} · 模型：${b.model ?? "默认"}${b.thinkingLevel ? ` (${b.thinkingLevel})` : ""}`);
-		metaLines.push(`用量：${formatTokens(b.tokens)} tok · ${formatCost(b.cost)}${b.currentTool ? ` · 工具：${b.currentTool}` : ""}`);
+		metaLines.push(`状态：${b.state} · 模式：${b.inMode ? "steward" : "普通"} · 模型：${b.model ?? "默认"} · 思考强度：${b.thinkingLevel ?? "默认"}`);
+		metaLines.push(`用量：${formatUsageDetail(b.usage, b.tokens)} · ${formatCost(b.cost)}${b.currentTool ? ` · 工具：${b.currentTool}` : ""}`);
 	} else if (member) {
 		const stVis = palette.stateVisual(member.state);
-		metaLines.push(`状态：${stVis.icon} ${stVis.label} ${memberDuration(member, state.now)} · 模型：${member.model ?? "跟随 boss"}${member.thinkingLevel ? ` (${member.thinkingLevel})` : ""}`);
-		const tokStr = member.usage ? `${formatTokens(member.usage.total)} tok (in ${formatTokens(member.usage.input)} / out ${formatTokens(member.usage.output)})` : "0 tok";
-		metaLines.push(`用量：${tokStr} · ${formatCost(member.cost)}${member.worktreeBranch ? ` · 隔离：${member.worktreeBranch}` : ""}`);
+		const effModel = member.model ?? snapshot.boss.model ?? "默认";
+		const effThinking = member.thinkingLevel ?? snapshot.boss.thinkingLevel ?? "默认";
+		metaLines.push(`状态：${stVis.icon} ${stVis.label} ${memberDuration(member, state.now)} · 模型：${effModel} · 思考强度：${effThinking}`);
+		metaLines.push(`用量：${formatUsageDetail(member.usage)} · ${formatCost(member.cost)}${member.worktreeBranch ? ` · 隔离：${member.worktreeBranch}` : ""}`);
 		if (member.taskId || member.assigner) {
 			metaLines.push(`当前任务：${member.taskId ?? "-"} · 派活人：${member.assigner ?? "boss"}${member.pendingReplies?.length ? ` · 等回执：${member.pendingReplies.join(", ")}` : ""}`);
 		}

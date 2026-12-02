@@ -61,9 +61,11 @@ export interface Member {
 	model?: string;
 	/** 可选：该成员专属思考强度（覆盖 config.roleThinking 与 Pi 默认）。 */
 	thinkingLevel?: ThinkingLevel;
-	/** 累计用量与费用（rack 每轮结束上报，落盘到 team.json）。 */
+	/** 累计用量与费用（rack 每轮结束后实时上报，落盘到 team.json）。 */
 	usage?: MemberUsage;
 	cost?: MemberCost;
+	/** 当前成员会话已计入 `usage`/`cost` 的水位线，避免跨 reload 重复计数或会话重置丢计数。 */
+	usageWatermark?: { usage: MemberUsage; cost: MemberCost };
 }
 
 export interface Department {
@@ -109,6 +111,11 @@ export interface Team {
 	 * 于是「已解散」的部门里又出现了成员。显式记一笔，合并时据它过滤。
 	 */
 	dissolvedDep?: Record<string, number>;
+	/** 前台 boss 跨会话/跨 reload 累计用量与费用。 */
+	bossUsage?: MemberUsage;
+	bossCost?: MemberCost;
+	/** 前台 boss 当前会话已计入累计的水位线。 */
+	bossSession?: { id: string; usage: MemberUsage; cost: MemberCost };
 }
 
 /**

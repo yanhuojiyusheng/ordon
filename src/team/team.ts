@@ -155,6 +155,14 @@ function checkMember(
 	const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : undefined;
 	const thinkingLevel = isThinkingLevel(value.thinkingLevel) ? value.thinkingLevel : undefined;
 	const usage = parseUsage(value.usage);
+	let usageWatermark: Member["usageWatermark"];
+	if (isRecord(value.usageWatermark)) {
+		const wmUsage = parseUsage(value.usageWatermark.usage);
+		const wmCost = typeof value.usageWatermark.cost === "number" && Number.isFinite(value.usageWatermark.cost)
+			? value.usageWatermark.cost
+			: 0;
+		if (wmUsage) usageWatermark = { usage: wmUsage, cost: wmCost };
+	}
 	const member: Member = {
 		name: value.name,
 		codename: value.codename,
@@ -169,6 +177,7 @@ function checkMember(
 		...(thinkingLevel ? { thinkingLevel } : {}),
 		...(usage ? { usage } : {}),
 		...(typeof value.cost === "number" && Number.isFinite(value.cost) ? { cost: value.cost } : {}),
+		...(usageWatermark ? { usageWatermark } : {}),
 	};
 	return warn ? { ok: true, member, warn } : { ok: true, member };
 }
@@ -237,6 +246,17 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		});
 	});
 
+	const bossUsage = parseUsage(raw.bossUsage);
+	const bossCost = typeof raw.bossCost === "number" && Number.isFinite(raw.bossCost) ? raw.bossCost : undefined;
+	let bossSession: Team["bossSession"];
+	if (isRecord(raw.bossSession) && typeof raw.bossSession.id === "string" && raw.bossSession.id) {
+		const bsUsage = parseUsage(raw.bossSession.usage);
+		const bsCost = typeof raw.bossSession.cost === "number" && Number.isFinite(raw.bossSession.cost)
+			? raw.bossSession.cost
+			: 0;
+		if (bsUsage) bossSession = { id: raw.bossSession.id, usage: bsUsage, cost: bsCost };
+	}
+
 	const team: Team = {
 		version: 1,
 		createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
@@ -244,6 +264,9 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		departments,
 		members,
 		...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+		...(bossUsage ? { bossUsage } : {}),
+		...(bossCost !== undefined ? { bossCost } : {}),
+		...(bossSession ? { bossSession } : {}),
 	};
 
 	if (Array.isArray(raw.recalls)) {
@@ -374,7 +397,15 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	for (const [name, previous] of Object.entries(older?.members ?? {})) {
 		const member = members[name];
 		if (member) {
-			if (!stale && member.generation === previous.generation) members[name] = { ...previous, ...member };
+			if (member.generation === previous.generation) {
+				const merged = !stale ? { ...previous, ...member } : { ...member };
+				if ((previous.usage?.total ?? 0) > (merged.usage?.total ?? 0)) {
+					merged.usage = previous.usage;
+					merged.cost = Math.max(merged.cost ?? 0, previous.cost ?? 0);
+					if (previous.usageWatermark) merged.usageWatermark = previous.usageWatermark;
+				}
+				members[name] = merged;
+			}
 			continue;
 		}
 		if (current.tombstones?.[name] || current.retired?.[name] || current.recalls?.some((entry) => entry.name === name)) continue;
@@ -389,7 +420,22 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	for (const dept of stale ? memory.departments : []) {
 		if (!current.dissolvedDep?.[dept.name] && !departments.some((item) => item.name === dept.name)) departments.push({ ...dept });
 	}
-	const next: Team = { ...current, revision, members, retired, departments, recalls: recalls?.length ? recalls : undefined };
+	const bestBossUsage =
+		(older?.bossUsage?.total ?? 0) > (current.bossUsage?.total ?? 0) ? older?.bossUsage : current.bossUsage;
+	const bestBossCost = Math.max(current.bossCost ?? 0, older?.bossCost ?? 0);
+	const bestBossSession =
+		(older?.bossUsage?.total ?? 0) > (current.bossUsage?.total ?? 0) ? older?.bossSession : (current.bossSession ?? older?.bossSession);
+	const next: Team = {
+		...current,
+		revision,
+		members,
+		retired,
+		departments,
+		recalls: recalls?.length ? recalls : undefined,
+		...(bestBossUsage ? { bossUsage: bestBossUsage } : {}),
+		...(bestBossCost > 0 || current.bossCost !== undefined ? { bossCost: bestBossCost } : {}),
+		...(bestBossSession ? { bossSession: bestBossSession } : {}),
+	};
 	alignDepartments(next);
 	return next;
 }

@@ -350,7 +350,14 @@ export class ViewFeed {
 		this.notify();
 	}
 
-	bossSnapshot(opts: { inMode: boolean; pendingHint?: string; waitingOn?: string[]; cost: number; tokens: number }): BossView {
+	bossSnapshot(opts: {
+		inMode: boolean;
+		pendingHint?: string;
+		waitingOn?: string[];
+		cost: number;
+		tokens: number;
+		usage?: import("../../team/types.js").MemberUsage;
+	}): BossView {
 		return {
 			state: this.bossState,
 			inMode: opts.inMode,
@@ -364,6 +371,7 @@ export class ViewFeed {
 			...(opts.pendingHint ? { pendingHint: opts.pendingHint } : {}),
 			...(this.bossWaitUntil !== undefined ? { waitUntil: this.bossWaitUntil } : {}),
 			...(opts.waitingOn?.length ? { waitingOn: opts.waitingOn } : {}),
+			...(opts.usage ? { usage: opts.usage } : {}),
 			cost: opts.cost,
 			tokens: opts.tokens,
 		};

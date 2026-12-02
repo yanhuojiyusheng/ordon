@@ -133,6 +133,10 @@ export interface StewardCommandDeps {
 		members(): string[];
 		lines(): Array<{ name: string; codename: string; role: string; department: string; state: string; currentTool?: string }>;
 		costReport(): CostReportRow[];
+		syncBossUsage?(
+			sessionId: string | undefined,
+			sessionStats: { usage: import("../team/types.js").MemberUsage; cost: number } | undefined,
+		): { usage: import("../team/types.js").MemberUsage; cost: number } | undefined;
 		taskMetrics?(): TaskMetricRecord[];
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
@@ -172,7 +176,7 @@ export interface StewardCommandDeps {
 	ctx: {
 		cwd: string;
 		ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> };
-		sessionManager?: { getEntries?: () => readonly unknown[] };
+		sessionManager?: { getEntries?: () => readonly unknown[]; getSessionFile?: () => string | undefined; getSessionId?: () => string };
 	};
 	resetAll(): void;
 	reviewPendingHire(): Promise<void>;
@@ -315,7 +319,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "cost": {
 			const detail = restText === "detail" || restText === "--detail" || restText === "-d";
 			const rows = runtime.costReport();
-			const boss = extractSessionUsage(ctx.sessionManager?.getEntries?.());
+			const rawBoss = extractSessionUsage(ctx.sessionManager?.getEntries?.());
+			const sid = ctx.sessionManager?.getSessionFile?.() ? ctx.sessionManager.getSessionId?.() : undefined;
+			const boss = runtime.syncBossUsage ? runtime.syncBossUsage(sid, rawBoss) : rawBoss;
 			const metrics = runtime.taskMetrics?.() ?? [];
 			const lines = renderCostReport({ boss, members: rows, metrics, detail });
 			if (lines.length === 0) {
@@ -456,6 +462,7 @@ export default function (pi: ExtensionAPI) {
 		worktreeBranches: () => new Map(rt.worktreeList().map((rec) => [rec.taskId, rec.branch])),
 		pendingTasks: () => rt.pendingTaskSummaries(),
 		waitingTargets: () => rt.waitingTargetsMap(),
+		resolveMemberModel: (member) => rt.resolvedModelOf(member),
 		reload: () => {
 			rt.reload();
 		},
@@ -468,8 +475,14 @@ export default function (pi: ExtensionAPI) {
 				getSource: () => (runtime ? snapshotSourceOf(runtime) : undefined),
 				isInMode: () => Boolean(ui?.inMode),
 				getBossUsage: () => {
-					const usage = extractSessionUsage(lastCtx?.sessionManager?.getEntries?.());
-					return { cost: usage?.cost ?? 0, tokens: usage?.usage.total ?? 0 };
+					const raw = extractSessionUsage(lastCtx?.sessionManager?.getEntries?.());
+					const sid = lastCtx ? savedSessionId(lastCtx) : runtimeSessionId;
+					const synced = runtime ? runtime.syncBossUsage(sid, raw) : raw;
+					return {
+						cost: synced?.cost ?? 0,
+						tokens: synced?.usage.total ?? 0,
+						...(synced?.usage ? { usage: synced.usage } : {}),
+					};
 				},
 				getViewConfig: () => runtime?.config.view,
 			});
@@ -933,6 +946,15 @@ export default function (pi: ExtensionAPI) {
 			if ((delta?.type === "text_delta" || delta?.type === "thinking_delta") && typeof delta.delta === "string") {
 				viewFeed.onBossTextDelta(delta.delta);
 			}
+		}
+	});
+	pi.on("message_end", (event, ctx) => {
+		if (event.message.role === "assistant") {
+			lastCtx = ctx;
+			const raw = extractSessionUsage(ctx.sessionManager?.getEntries?.());
+			runtime?.syncBossUsage(savedSessionId(ctx), raw);
+			viewFeed.poke();
+			ui?.refresh();
 		}
 	});
 	// boss 切换模型或思考强度时同步给运行时，未单独配置模型的成员自动跟随。
