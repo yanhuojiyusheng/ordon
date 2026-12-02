@@ -3193,3 +3193,183 @@ await check(
 		}
 	},
 );
+
+await check("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿按「失败报告 + 无在途 + 无有效日志」判，且正常 pending_review 打回不受未结 pending 影响", async () => {
+	const dir = initGitRepo("steward-g-unit-");
+	const { reportFile } = await load("project/paths.js");
+	const { readTasks, reportStatKey, updateTasks } = await load("workflow/task-journal.js");
+	const { readReportDigest: digest } = await load("workflow/suspend.js");
+	const unique = () => `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+	const writeFailedReport = (path, error) => {
+		mkdirSync(join(path, ".."), { recursive: true });
+		writeFileSync(path, `# 报告\n\n- status: failed\n- error: ${error}\n\n## Result\n\n(这一轮失败)\n`);
+	};
+	const seedOrphan = (rt, taskId, path, extra) => {
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set(taskId, {
+				taskId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "写点东西",
+				state: "active",
+				reportPath: path,
+				createdAt: Date.now() - 5000,
+				...(extra ?? {}),
+			});
+			markDirty();
+		});
+	};
+	// 子场景之间必须清掉账本上一条，否则残留的 pending_review 会改变下一条 talk 的 scope 口径。
+	const dropRecord = (rt, taskId) => {
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.delete(taskId);
+			markDirty();
+		});
+	};
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" }]);
+		saveTeam(paths, team);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-g-unit", deliverToBoss: () => {} });
+		let runs = 0;
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			runs += 1;
+			return { status: "done", text: "返工完成" };
+		};
+		rt.start();
+
+		// 1｜有效 journal：另一前台登记的同 id 未结返工（priorReportKey 等于当前失败报告 stat）⇒ 不重派。
+		{
+			const taskId = unique();
+			const path = reportFile(paths, taskId);
+			writeFailedReport(path, "rack rack-1 exited (code=null, signal=SIGKILL)");
+			seedOrphan(rt, taskId, path);
+			const priorKey = reportStatKey(path);
+			updateTasks(paths, (tasks) => [
+				...tasks,
+				{ sessionId: "other-fg", taskId, target: "w1", text: "写点东西", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\n请返工", priorReportKey: priorKey },
+			]);
+			assert(digest(path).status === "failed", `夹具失败报告应可读为 failed：${JSON.stringify(digest(path))}`);
+			assert(readTasks(paths).some((t) => t.taskId === taskId), "有效 journal 必须在 readTasks 里可见（否则判据不可达）");
+			const before = runs;
+			const talk = await rt.sendTalk("boss", "w1", `请返工 ${taskId}`);
+			assert(talk.ok, `talk 应返回 ok：${JSON.stringify(talk)}`);
+			// 排程是异步的：必须等本可能在途的返工跑完，才能断言「真的没重派」。
+			await rt.settlePending(2000);
+			assert(runs === before, `有未结 journal 的同 id 孤儿不得重派，runs ${before}→${runs}`);
+			const kept = rt.assignedTasksOf("w1").find((rec) => rec.taskId === taskId);
+			assert(kept?.state === "active", `不重派时账本必须原样停 active，实际 ${kept?.state}`);
+			updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
+			dropRecord(rt, taskId);
+		}
+
+		// 2｜无效 journal：priorReportKey 与当前 stat 不等（返工已写过新报告）⇒ readTasks 不可见 ⇒ 按无 journal 判孤儿，允许重派。
+		{
+			const taskId = unique();
+			const path = reportFile(paths, taskId);
+			writeFailedReport(path, "rack rack-1 exited");
+			seedOrphan(rt, taskId, path);
+			updateTasks(paths, (tasks) => [
+				...tasks,
+				{ sessionId: "other-fg", taskId, target: "w1", text: "写点东西", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\n请返工", priorReportKey: "0:0:0" },
+			]);
+			assert(!readTasks(paths).some((t) => t.taskId === taskId), "已结算的旧 journal 不得再算有效快照");
+			const before = runs;
+			const talk = await rt.sendTalk("boss", "w1", `请返工 ${taskId}`);
+			assert(talk.ok, `talk 应返回 ok：${JSON.stringify(talk)}`);
+			await rt.settlePending(5000);
+			assert(runs > before, `无有效 journal 的失败孤儿必须允许重派，runs ${before}→${runs}`);
+			const rec = rt.assignedTasksOf("w1").find((r) => r.taskId === taskId);
+			assert(rec?.state === "pending_review", `重派完工后应回 pending_review，实际 ${rec?.state}`);
+			updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
+			dropRecord(rt, taskId);
+		}
+
+		// 3｜失败终局：真失败（rack 报错）必须把账本推进 pending_review 并落 failed 报告。
+		{
+			const started = Promise.withResolvers();
+			rt.pool.runTask = async () => {
+				runs += 1;
+				started.resolve();
+				return { status: "failed", text: "", error: "rack rack-1 exited" };
+			};
+			const task = await rt.createTask("w1", "写点东西");
+			await started.promise;
+			await rt.settlePending(5000);
+			const rec = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
+			assert(rec?.state === "pending_review", `失败终局必须推进 pending_review，实际 ${rec?.state}`);
+			assert(digest(rec.reportPath).status === "failed", `失败报告必须落盘 failed：${JSON.stringify(digest(rec.reportPath))}`);
+			dropRecord(rt, task.taskId);
+		}
+
+		// 3｜歧义保护：真 active（带隔离 worktree）与失败孤儿同在时，无 taskId 的 talk 必须要求指名，不得直接切到孤儿。
+		{
+			const started = Promise.withResolvers();
+			const settle = Promise.withResolvers();
+			rt.pool.runTask = async () => {
+				runs += 1;
+				started.resolve();
+				return settle.promise;
+			};
+			const live = await rt.createTask("w1", "在隔离目录里改造模块", undefined, undefined, { isolate: true });
+			await started.promise;
+			// 歧义判据靠 scope 里「有隔离 worktree 的任务」撑起来：没 worktree 的 active 会让 scopeWts 为空，同一 case 也能过（假绿）。
+			const liveWorktree = rt.worktreeOf(live.taskId);
+			assert(
+				liveWorktree !== undefined && existsSync(liveWorktree.path),
+				`真 active 必须真带隔离 worktree（否则 scopeWts 为空，歧义保护走不到）：${JSON.stringify(liveWorktree)}`,
+			);
+			assert(
+				rt.assignedTasksOf("w1").find((rec) => rec.taskId === live.taskId)?.state === "active",
+				`真 active 必须仍在账本里且是 active（歧义不能靠孤儿撑起），实际 ${JSON.stringify(rt.assignedTasksOf("w1").map((r) => [r.taskId, r.state]))}`,
+			);
+			const orphanId = unique();
+			const orphanPath = reportFile(paths, orphanId);
+			writeFailedReport(orphanPath, "rack rack-1 exited");
+			seedOrphan(rt, orphanId, orphanPath);
+			const doomed = rt.assignedTasksOf("w1").find((rec) => rec.taskId === orphanId);
+			assert(doomed?.state === "active", `孤儿夹具应停在 active：${JSON.stringify(doomed)}`);
+			const talk = await rt.sendTalk("boss", "w1", "请返工刚刚那件");
+			assert(!talk.ok, `真 active 与孤儿同在时必须拒绝含糊打回：${JSON.stringify(talk)}`);
+			assert(talk.message.includes("写明具体 taskId"), `拒绝文案必须要求指名 taskId：${talk.message}`);
+			const keptOrphan = rt.assignedTasksOf("w1").find((rec) => rec.taskId === orphanId);
+			assert(keptOrphan?.state === "active", `含糊打回不得把孤儿悄悄改成别的状态：${JSON.stringify(keptOrphan)}`);
+			settle.resolve({ status: "done", text: "隔离任务完工" });
+			await rt.settlePending(5000);
+		}
+
+		// 4｜原 pending_review 打回（同轮未结束先 report(done)）：账本必须回 active、reportedDone=false。
+		{
+			const started = Promise.withResolvers();
+			const settle = Promise.withResolvers();
+			rt.pool.runTask = async () => {
+				runs += 1;
+				started.resolve();
+				return settle.promise;
+			};
+			const task = await rt.createTask("w1", "独立验证交付");
+			await started.promise;
+			rt.delivery.deliverReport(
+				rt.team.members.w1,
+				{ kind: "report", generation: 1, reportKind: "done", escalate: false, taskId: task.taskId, text: "明确已经正式交付的正文" },
+			);
+			const before = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
+			assert(before?.state === "pending_review" && before.reportedDone === true, `report(done) 后应为待验收：${JSON.stringify(before)}`);
+			assert(rt.pending.has(task.taskId), "原轮未结束时 pending 里应仍有它");
+			const talk = await rt.sendTalk("boss", "w1", `请返工 ${task.taskId}`);
+			assert(talk.ok, `talk 应返回 ok：${JSON.stringify(talk)}`);
+			const after = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
+			assert(after?.state === "active" && after.reportedDone === false, `打回后必须回 active 且清 reportedDone，实际 ${JSON.stringify(after)}`);
+			settle.resolve({ status: "done", text: "返工后的交付" });
+		}
+
+		await rt.settlePending(5000);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

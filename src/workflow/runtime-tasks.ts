@@ -26,6 +26,7 @@ import {
 	type TalkResult,
 } from "./runtime-types.js";
 import { safeStatusNote } from "./status.js";
+import { readReportDigest } from "./suspend.js";
 import {
 	isTaskReportSettled,
 	lockTaskSession,
@@ -317,6 +318,22 @@ export class TaskController {
 				(rec.worktreeBranch ? mentionsIdentifier(cleanText, rec.worktreeBranch) : false),
 		);
 
+		// 存量孤儿：账本 `state` 停在 active，但它背后那一个回合其实已经失败收尾了。
+		// 三段同时成立才算孤儿：报告是 `failed`、本进程没有它的在途登记、tasks.json 里没有它的未结条目。
+		const failedOrphans = new Set<string>();
+		try {
+			// `readTasks()` 已按 `isTaskReportSettled` 过滤：`priorReportKey` 与当前报告一致 ⇒ 那一轮尚未写出新报告 ⇒
+			// 仍在途、留在结果里；报告 stat 已变（或非返工任务已有报告）⇒ 已结算、被滤掉。首轮旧报告属无效残留。
+			const journalIds = new Set(readTasks(this.host.paths).map((task) => task.taskId));
+			for (const rec of ownTasks) {
+				if (rec.state !== "active" || this.host.pending.has(rec.taskId) || journalIds.has(rec.taskId)) continue;
+				const digest = existsSync(rec.reportPath) ? readReportDigest(rec.reportPath) : {};
+				if (digest.status === "failed") failedOrphans.add(rec.taskId);
+			}
+		} catch {
+			// 读不到账本/报告时一律不判孤儿：宁可让派活人再发一次带 taskId 的 talk，也不把可能仍在跑的活重新排队。
+		}
+
 		let toReactivateIds: Set<string>;
 		let worktreeCandidate: { rec: AssignedTaskRecord; wt: WorktreeRecord } | undefined;
 		if (mentioned.length > 0) {
@@ -330,11 +347,15 @@ export class TaskController {
 					message: `一次 talk 不能同时返工多个隔离任务（${ids}），请分开发送并在每条消息中只写明一个 taskId。`,
 				};
 			}
-			toReactivateIds = new Set(mentioned.filter((rec) => rec.state === "pending_review").map((rec) => rec.taskId));
+			toReactivateIds = new Set(
+				mentioned.filter((rec) => rec.state === "pending_review" || failedOrphans.has(rec.taskId)).map((rec) => rec.taskId),
+			);
 			worktreeCandidate = mentionedWts[0];
 		} else {
 			const pendingReview = ownTasks.filter((rec) => rec.state === "pending_review");
 			const activeTasks = ownTasks.filter((rec) => rec.state === "active");
+			// scope 保留原口径（先看待验收，再落到全部 active），不能先剔掉真 active：
+			// 否则孤儿与真 active 同在时，下面「含隔离 worktree 必须写明 taskId」的防错会被绕过。
 			const scope = pendingReview.length > 0 ? pendingReview : activeTasks;
 			const scopeWts = scope
 				.map(liveWorktree)
@@ -346,7 +367,12 @@ export class TaskController {
 					message: `${target.codename}(${target.name}) 当前有多个待跟进任务（${ids}）且含隔离 worktree，请在 talk 正文中写明具体 taskId 再打回返工，避免写错 worktree。`,
 				};
 			}
-			toReactivateIds = new Set(pendingReview.map((rec) => rec.taskId));
+			// 只有失败孤儿会被重派（真 active 不重排，否则会重复入队）；无需指名时同样受上面的歧义保护约束。
+			toReactivateIds = new Set(
+				scope
+					.filter((rec) => rec.state === "pending_review" || (failedOrphans.has(rec.taskId) && !this.host.pending.has(rec.taskId)))
+					.map((rec) => rec.taskId),
+			);
 			worktreeCandidate = scopeWts[0];
 		}
 
@@ -355,7 +381,12 @@ export class TaskController {
 				const matched: AssignedTaskRecord[] = [];
 				for (const id of toReactivateIds) {
 					const rec = tasks.get(id);
-					if (rec && rec.target === target.name && rec.assigner === from && rec.state === "pending_review") {
+					// 正常 `pending_review` 返工不看 pending：原轮未结束就先 report(done) 的单必须照样能被打回
+					// （账本回 active、reportedDone=false，后续由 idleReactivated 决定要不要排队）。
+					// 只有「存量 active 孤儿」这条新分支才要 `!pending`：那是另一前台正在跑的同 id，不能重派。
+					const activeOrphan = rec?.state === "active" && failedOrphans.has(id);
+					const reworkable = rec ? rec.state === "pending_review" || (activeOrphan && !this.host.pending.has(id)) : false;
+					if (rec && rec.target === target.name && rec.assigner === from && reworkable) {
 						rec.state = "active";
 						rec.reportedDone = false;
 						markDirty();
@@ -1408,6 +1439,11 @@ export class TaskController {
 				if (!reported && reply.trim()) rec.lastReportText = reply;
 				markDirty();
 			} else if (rec && error) {
+				// 失败终局同样进 `pending_review`（= 等待派活人决定），这样同 taskId 的 talk 打回能真返工，
+				// finish_task(cancelled) 也照旧可取消；停在 active 会把失败工单钉死在「在途」。
+				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
+				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
+				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
 				rec.lastReportText = `失败：${error}`;
 				markDirty();
 			}
