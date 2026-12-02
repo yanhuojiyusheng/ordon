@@ -590,6 +590,14 @@ export default function (pi: ExtensionAPI) {
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			viewFeed.hydrateBossTiming(runtime.bossTiming());
 			runtime.start();
+			// 全局配置坏了不该让扩展起不来：降级后只告知一次（不进回合循环，也不写盘）。
+			const configNotice = runtime.configNotice;
+			if (configNotice) {
+				ctx.ui.notify(
+					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`,
+					"warning",
+				);
+			}
 		}
 		return runtime;
 	};

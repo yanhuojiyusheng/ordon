@@ -152,6 +152,55 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	};
 }
 
+/** 全局（用户级）配置读取失败时的降级记录：扩展照旧启动，只把这件事报给宿主。 */
+export interface GlobalConfigNotice {
+	/** 出问题的全局配置文件路径。 */
+	path: string;
+	/** 失败类型：读不了 / JSON 语法错 / 不是对象。 */
+	kind: "io" | "json" | "shape";
+	/** 失败原因（`ConfigError.message` 去掉尾部 ` (path)`，避免和 `path` 字段重复）。 */
+	message: string;
+}
+
+function noticeKindOf(message: string): GlobalConfigNotice["kind"] {
+	if (/invalid JSON/.test(message)) return "json";
+	if (/JSON object/.test(message)) return "shape";
+	return "io";
+}
+
+/** 去掉 `ConfigError` 消息尾部的 ` (path)`，留下纯原因。 */
+function withoutPath(message: string, path: string): string {
+	const suffix = ` (${path})`;
+	return message.endsWith(suffix) ? message.slice(0, -suffix.length) : message;
+}
+
+/**
+ * 宿主启动用的配置读取：全局配置坏了也照旧把项目配置读出来，只返回一条降级记录。
+ *
+ * 与 [`loadConfig`] 的区别只有一处：读全局文件失败时吞掉错误、按「没有全局配置」重读一次。
+ * 项目配置的错误照旧抛（`path` 判定必须落在全局文件上才降级，否则可能是项目配置的错被遮蔽）。
+ * 降级那次调用固定传空串（等价于「没有全局配置」）：同一个全局文件整个启动只读一次。
+ */
+export function loadConfigForHost(
+	paths: StewardPaths,
+	globalPath: string | undefined = globalConfigPath(),
+): { config: StewardConfig; globalError?: GlobalConfigNotice } {
+	try {
+		return { config: loadConfig(paths, globalPath) };
+	} catch (error) {
+		if (!(error instanceof ConfigError) || globalPath === undefined) throw error;
+		// 项目配置坏了必须照旧抛：只有错误确实指向全局文件时才降级，免得把项目问题吞掉。
+		if (resolve(error.path) !== resolve(globalPath)) throw error;
+		return {
+			// 第二次读必须按「没有全局配置」读：这里不能传 `undefined`——那是 `loadConfig` 默认参数的地盘，
+			// 传 undefined 等于让它再查一次 `globalConfigPath()`、把刚崩过的全局文件又读一遍。
+			// 空串在 `loadConfig` 里等价于「禁用全局配置」（与 `globalConfigPath()` 返回 undefined 同义）。
+			config: loadConfig(paths, ""),
+			globalError: { path: globalPath, kind: noticeKindOf(error.message), message: withoutPath(error.message, globalPath) },
+		};
+	}
+}
+
 /**
  * 读取配置：先读用户级 `~/.pi/steward/config.json`，再与项目级 `.pi/steward/config.json` 合并（项目优先）。
  * 均不存在时返回默认配置。

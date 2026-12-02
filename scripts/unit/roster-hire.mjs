@@ -13,6 +13,7 @@ import {
 	loadTeam,
 	runtimeModule,
 	saveTeam,
+	StewardRuntime,
 } from "./lib/context.mjs";
 
 // ---- codename 校验 ----
@@ -623,4 +624,173 @@ await check("会话文件：分目录路径 sessions/a/2.jsonl 不误判为占�
 		resolveStewardRoot({ sessionFile: join(paths.sessions, "sessions", "1.jsonl"), cwd: dir }) === paths.root,
 		"成员名恰好为 sessions 时分目录回退仍应指回 stewardRoot",
 	);
+});
+
+
+
+// ---- 全局配置损坏时的宿主降级（工单 t-20261202141107-bdd4d0015922） ----
+// 全局配置是用户级文件，坏了不该让整个扩展起不来；项目配置坏了必须照旧抛。
+const withPatchedReads = async (hook, body) => {
+	const fsDefault = (await import("node:fs")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const original = fsDefault.readFileSync;
+	fsDefault.readFileSync = (...args) => {
+		const verdict = hook(...args);
+		return verdict === undefined ? original(...args) : verdict;
+	};
+	syncBuiltinESMExports();
+	try {
+		return await body();
+	} finally {
+		fsDefault.readFileSync = original;
+		syncBuiltinESMExports();
+	}
+};
+
+await check("配置降级：全局配置坏了仍能启动、只报一次，按项目配置取值", async () => {
+	const fsDefault = (await import("node:fs")).default;
+	const { join, resolve } = await import("node:path");
+	const { loadConfigForHost } = await load("project/config.js");
+	const { dir, paths } = freshProject("global-fallback");
+
+	const badGlobal = join(dir, "global-bad-json.json");
+	fsDefault.writeFileSync(badGlobal, '{ "rackSize": 4, }');
+	const badIo = join(dir, "global-bad-io");
+	fsDefault.mkdirSync(badIo);
+	const badShape = join(dir, "global-bad-shape.json");
+	fsDefault.writeFileSync(badShape, "[]");
+	fsDefault.writeFileSync(paths.config, JSON.stringify({ rackSize: 3, bossDelivery: "steer" }));
+
+	// 1. kind 分类：语法错 → json、读不了 → io、不是对象 → shape，path 都指回坏文件。
+	const statBefore = fsDefault.statSync(badGlobal);
+	const bytesBefore = fsDefault.readFileSync(badGlobal, "utf8");
+	let globalReads = 0;
+	const fallback = await withPatchedReads(
+		(path) => {
+			if (resolve(path) === resolve(badGlobal)) globalReads += 1;
+			return undefined;
+		},
+		() => loadConfigForHost(paths, badGlobal),
+	);
+	assert(fallback.config.rackSize === 3, `降级后应取项目值：${fallback.config.rackSize}`);
+	assert(fallback.globalError?.kind === "json", `kind 应为 json：${JSON.stringify(fallback.globalError)}`);
+	assert(resolve(fallback.globalError.path) === resolve(badGlobal), `notice.path 应是坏路径：${fallback.globalError.path}`);
+	assert(/invalid JSON in config/.test(fallback.globalError.message), `notice.message 应保留原文（路径已单独给出，去重）：${fallback.globalError.message}`);
+	assert(!fallback.globalError.message.includes(badGlobal), `message 不该再拼一遍路径：${fallback.globalError.message}`);
+	// 降级时第二次读必须走 `""`（显式无全局），不许再读一遍坏文件。
+	assert(globalReads === 1, `同一启动只许读一次全局配置：globalReads=${globalReads}`);
+	assert(
+		fsDefault.statSync(badGlobal).size === statBefore.size &&
+			fsDefault.statSync(badGlobal).mtimeMs === statBefore.mtimeMs &&
+			fsDefault.readFileSync(badGlobal, "utf8") === bytesBefore,
+		"降级不得改写坏掉的全局配置文件",
+	);
+	for (const [globalPath, kind] of [
+		[badIo, "io"],
+		[badShape, "shape"],
+	]) {
+		const result = loadConfigForHost(paths, globalPath);
+		assert(result.globalError?.kind === kind, `${globalPath} 的 kind 应为 ${kind}：${JSON.stringify(result.globalError)}`);
+		assert(result.config.rackSize === 3, `降级后仍应取项目值：${result.config.rackSize}`);
+	}
+
+	// 2. 真实入口：只给环境变量，走 loadConfigForHost 的默认参数（globalConfigPath()）这条路。
+	globalReads = 0;
+	const runtime = await withPatchedReads(
+		(path) => {
+			if (resolve(path) === resolve(badGlobal)) globalReads += 1;
+			return undefined;
+		},
+		async () => {
+			const previous = process.env.PI_STEWARD_GLOBAL_CONFIG;
+			process.env.PI_STEWARD_GLOBAL_CONFIG = badGlobal;
+			try {
+				return new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+			} finally {
+				if (previous === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+				else process.env.PI_STEWARD_GLOBAL_CONFIG = previous;
+			}
+		},
+	);
+	assert(runtime.config.rackSize === 3, `runtime 应能起来并取项目值：${runtime.config.rackSize}`);
+	assert(runtime.configNotice?.kind === "json" && resolve(runtime.configNotice.path) === resolve(badGlobal), `runtime 应留下 notice：${JSON.stringify(runtime.configNotice)}`);
+	runtime.stop();
+	assert(globalReads === 1, `runtime 构造也只许读一次全局配置（默认参数不许重读）：globalReads=${globalReads}`);
+
+	// 3. 坏全局 + 无项目：降级后走默认值，扩展照样能被构造出来。
+	const bare = freshProject("global-fallback-bare");
+	// freshProject 只建目录，这里再删掉项目配置，模拟「用户没写过项目配置」。
+	fsDefault.rmSync(bare.paths.config, { force: true });
+	globalReads = 0;
+	const bareRuntime = await withPatchedReads(
+		(path) => {
+			if (resolve(path) === resolve(badGlobal)) globalReads += 1;
+			return undefined;
+		},
+		async () => {
+			const previous = process.env.PI_STEWARD_GLOBAL_CONFIG;
+			process.env.PI_STEWARD_GLOBAL_CONFIG = badGlobal;
+			try {
+				return new StewardRuntime({ cwd: bare.dir, deliverToBoss: () => {} });
+			} finally {
+				if (previous === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+				else process.env.PI_STEWARD_GLOBAL_CONFIG = previous;
+			}
+		},
+	);
+	assert(bareRuntime.config.rackSize === DEFAULT_CONFIG.rackSize, `无项目配置时应回落到默认：${bareRuntime.config.rackSize}`);
+	assert(bareRuntime.configNotice !== undefined, "无项目配置时仍要给出全局配置的 notice");
+	bareRuntime.stop();
+});
+
+await check("配置降级：项目级错误必须原样抛出、不得降级吞掉", async () => {
+	const fsDefault = (await import("node:fs")).default;
+	const { join, resolve } = await import("node:path");
+	const { loadConfigForHost, ConfigError } = await load("project/config.js");
+	const { dir, paths } = freshProject("global-fallback-project");
+
+	const goodGlobal = join(dir, "global-good.json");
+	fsDefault.writeFileSync(goodGlobal, JSON.stringify({ rackSize: 5 }));
+	const thrownOf = (fn) => {
+		try {
+			fn();
+			return undefined;
+		} catch (error) {
+			return error;
+		}
+	};
+
+	// 1. 全局好 + 项目坏：抛，且 path 指向项目配置（不许被全局的错遮蔽，也不许降级）。
+	fsDefault.writeFileSync(paths.config, "{ bad project json }");
+	const projectThrown = thrownOf(() => loadConfigForHost(paths, goodGlobal));
+	assert(
+		projectThrown instanceof ConfigError && resolve(projectThrown.path) === resolve(paths.config),
+		`项目坏必须原样抛且 path 指向项目：${projectThrown?.path}`,
+	);
+
+	// 2. 两者都坏：降级后重读项目仍然崩，所以报的必须是项目的错。
+	const badGlobal = join(dir, "global-bad-json.json");
+	fsDefault.writeFileSync(badGlobal, '{ "rackSize": 4, }');
+	const bothThrown = thrownOf(() => loadConfigForHost(paths, badGlobal));
+	assert(bothThrown instanceof ConfigError && resolve(bothThrown.path) === resolve(paths.config), `两者都坏时必须报项目的错：${bothThrown?.path}`);
+
+	// 3. 项目文件瞬时读失败（一次性 EACCES）：同样是项目级问题，必须原样抛，不许当成全局问题降级。
+	fsDefault.writeFileSync(paths.config, JSON.stringify({ rackSize: 5 }));
+	let projectReads = 0;
+	const transient = await withPatchedReads(
+		(path) => {
+			if (resolve(path) !== resolve(paths.config)) return undefined;
+			projectReads += 1;
+			if (projectReads > 1) return undefined;
+			const error = new Error(`EACCES: permission denied, open '${path}'`);
+			Object.assign(error, { code: "EACCES" });
+			throw error;
+		},
+		() => thrownOf(() => loadConfigForHost(paths, goodGlobal)),
+	);
+	assert(
+		transient instanceof ConfigError && resolve(transient.path) === resolve(paths.config),
+		`项目瞬时读失败必须原样抛、不得降级吞掉：${transient?.name}:${transient?.message}`,
+	);
+	assert(projectReads === 1, `不得因降级而重读项目文件：projectReads=${projectReads}`);
 });

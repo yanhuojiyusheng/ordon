@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { loadConfig } from "../project/config.js";
+import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { withStateLock } from "../project/lock.js";
 import { assertSafeName, notesFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
@@ -100,6 +100,8 @@ export class StewardRuntime {
 	/** 这个运行时绑定的项目根：换目录要重建，否则会写进上一个项目的团队。 */
 	readonly cwd: string;
 	readonly config: StewardConfig;
+	/** 全局配置读取失败的记录；只在启动时算一次，不进回合循环。 */
+	readonly configNotice: GlobalConfigNotice | undefined;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
 	team: Team;
@@ -162,7 +164,9 @@ export class StewardRuntime {
 		this.options = options;
 		this.cwd = options.cwd;
 		this.paths = stewardPaths(options.cwd);
-		this.config = loadConfig(this.paths);
+		const loaded = loadConfigForHost(this.paths);
+		this.config = loaded.config;
+		this.configNotice = loaded.globalError;
 		this.defaultModel = options.defaultModel;
 		ensureDirs(this.paths);
 		this.team = loadTeam(this.paths);
