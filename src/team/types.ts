@@ -66,6 +66,8 @@ export interface Member {
 	cost?: MemberCost;
 	/** 当前成员会话已计入 `usage`/`cost` 的水位线，避免跨 reload 重复计数或会话重置丢计数。 */
 	usageWatermark?: { usage: MemberUsage; cost: MemberCost };
+	/** 历史累计活跃运行时长（毫秒，跨重启/reload/pause 持续留存）。 */
+	totalActiveMs?: number;
 }
 
 export interface Department {
@@ -116,6 +118,10 @@ export interface Team {
 	bossCost?: MemberCost;
 	/** 前台 boss 当前会话已计入累计的水位线。 */
 	bossSession?: { id: string; usage: MemberUsage; cost: MemberCost };
+	/** 前台 boss 历史累计活跃运行时长（毫秒，跨重启/reload/pause 持续留存）。 */
+	bossActiveMs?: number;
+	/** 前台 boss 最近一次活跃或结算时间戳（epoch ms），重启后空闲计时不归零。 */
+	bossLastEventAt?: number;
 }
 
 /**
@@ -151,6 +157,10 @@ export interface MemberStatus {
 	lastEventAt: number;
 	/** Epoch ms when the current run started. */
 	runStartedAt?: number;
+	/** 本次未结单任务在暂停/重启前已累计的活跃时长（毫秒，续跑时接着计时，结单后清零）。 */
+	priorRunMs?: number;
+	/** 成员历史累计活跃运行时长（毫秒，跨重启/reload/pause 持久化）。 */
+	totalActiveMs?: number;
 	/**
 	 * 内存里的「人话」当前动作，例如 `bash pnpm test`（**不落盘、不进注入块**）。
 	 *

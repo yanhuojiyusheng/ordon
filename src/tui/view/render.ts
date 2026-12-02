@@ -219,7 +219,8 @@ function drawTopNodes(
 		stateStyle = palette.style("muted");
 	} else if (boss.state === "running") {
 		const spinIdx = Math.floor(state.now / 100) % palette.icons.spinner.length;
-		const dur = boss.runStartedAt ? ` ${formatDuration(state.now - boss.runStartedAt)}` : "";
+		const elapsed = (boss.priorRunMs ?? 0) + (boss.runStartedAt ? Math.max(0, state.now - boss.runStartedAt) : 0);
+		const dur = boss.runStartedAt || (boss.priorRunMs ?? 0) > 0 ? ` ${formatDuration(elapsed)}` : "";
 		stateText = `${palette.icons.spinner[spinIdx]!} 思考中${dur}`;
 		stateStyle = palette.style("success", { bold: true });
 	} else if (boss.state === "waiting") {
@@ -1056,13 +1057,17 @@ function drawDetailPane(
 	const metaLines: string[] = [];
 	if (isBoss) {
 		const b = snapshot.boss;
-		metaLines.push(`状态：${b.state} · 模式：${b.inMode ? "steward" : "普通"} · 模型：${b.model ?? "默认"} · 思考强度：${b.thinkingLevel ?? "默认"}`);
+		const bossActiveMs = (b.totalActiveMs ?? 0) + (b.runStartedAt ? Math.max(0, state.now - b.runStartedAt) : 0);
+		const bossDurPart = bossActiveMs > 0 ? ` · 累计活跃：${formatDuration(bossActiveMs)}` : "";
+		metaLines.push(`状态：${b.state} · 模式：${b.inMode ? "steward" : "普通"} · 模型：${b.model ?? "默认"} · 思考强度：${b.thinkingLevel ?? "默认"}${bossDurPart}`);
 		metaLines.push(`用量：${formatUsageDetail(b.usage, b.tokens)} · ${formatCost(b.cost)}${b.currentTool ? ` · 工具：${b.currentTool}` : ""}`);
 	} else if (member) {
 		const stVis = palette.stateVisual(member.state);
 		const effModel = member.model ?? snapshot.boss.model ?? "默认";
 		const effThinking = member.thinkingLevel ?? snapshot.boss.thinkingLevel ?? "默认";
-		metaLines.push(`状态：${stVis.icon} ${stVis.label} ${memberDuration(member, state.now)} · 模型：${effModel} · 思考强度：${effThinking}`);
+		const memberActiveMs = (member.totalActiveMs ?? 0) + (member.runStartedAt ? Math.max(0, state.now - member.runStartedAt) : 0);
+		const activePart = memberActiveMs > 0 ? ` · 累计活跃：${formatDuration(memberActiveMs)}` : "";
+		metaLines.push(`状态：${stVis.icon} ${stVis.label} ${memberDuration(member, state.now)}${activePart} · 模型：${effModel} · 思考强度：${effThinking}`);
 		metaLines.push(`用量：${formatUsageDetail(member.usage)} · ${formatCost(member.cost)}${member.worktreeBranch ? ` · 隔离：${member.worktreeBranch}` : ""}`);
 		if (member.taskId || member.assigner) {
 			metaLines.push(`当前任务：${member.taskId ?? "-"} · 派活人：${member.assigner ?? "boss"}${member.pendingReplies?.length ? ` · 等回执：${member.pendingReplies.join(", ")}` : ""}`);
@@ -1185,7 +1190,11 @@ function pickStateIcon(state: string, icon: string, altIcon: string | undefined,
 function memberDuration(member: MemberView, now: number): string {
 	if (member.state === "running" || member.state === "waiting" || member.state === "stuck") {
 		const start = member.runStartedAt ?? member.lastEventAt;
-		return formatDuration(now - start);
+		const elapsed = (member.priorRunMs ?? 0) + Math.max(0, now - start);
+		return formatDuration(elapsed);
+	}
+	if (member.state === "interrupted" && member.priorRunMs && member.priorRunMs > 0) {
+		return formatDuration(member.priorRunMs);
 	}
 	if (member.state === "idle") {
 		return formatShortDuration(now - member.lastEventAt);

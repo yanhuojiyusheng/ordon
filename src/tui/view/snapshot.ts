@@ -122,6 +122,7 @@ export function buildViewSnapshot(
 		const resolved = source.resolveMemberModel?.(member);
 		const effectiveModel = resolved?.model ?? member.model;
 		const effectiveThinking = resolved?.thinkingLevel ?? member.thinkingLevel;
+		const totalActiveMs = Math.max(st?.totalActiveMs ?? 0, member.totalActiveMs ?? 0);
 		return {
 			name: member.name,
 			codename: member.codename || member.name,
@@ -139,6 +140,8 @@ export function buildViewSnapshot(
 			...(waitLabels?.length ? { waitingOn: waitLabels } : {}),
 			...(st?.note ? { note: st.note } : {}),
 			...(st?.runStartedAt !== undefined ? { runStartedAt: st.runStartedAt } : {}),
+			...(st?.priorRunMs && st.priorRunMs > 0 ? { priorRunMs: st.priorRunMs } : {}),
+			...(totalActiveMs > 0 ? { totalActiveMs } : {}),
 			lastEventAt: st?.lastEventAt ?? now,
 			...(effectiveModel ? { model: effectiveModel } : {}),
 			...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),

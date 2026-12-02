@@ -91,6 +91,8 @@ export class ViewFeed {
 	private bossModel: string | undefined;
 	private bossThinking: string | undefined;
 	private bossRunStartedAt: number | undefined;
+	private bossPriorRunMs = 0;
+	private bossTotalActiveMs = 0;
 	private bossLastEventAt = Date.now();
 	private bossTool: string | undefined;
 	private bossRecent: string[] = [];
@@ -225,6 +227,9 @@ export class ViewFeed {
 		this.unreadMessages = [];
 		this.bossRecent = [];
 		this.bossLiveTail = "";
+		this.bossRunStartedAt = undefined;
+		this.bossPriorRunMs = 0;
+		this.bossTotalActiveMs = 0;
 		this.nextMsgId = 1;
 		this.timelineFile = undefined;
 		this.notify();
@@ -272,6 +277,38 @@ export class ViewFeed {
 	}
 
 	// ---- boss 状态与实时输出 ----
+
+	/** 从磁盘或 reload handoff 恢复 boss 的累计活跃时长、最近时间戳与未结束回合续计时长。 */
+	hydrateBossTiming(input: { totalActiveMs?: number; lastEventAt?: number; priorRunMs?: number }): void {
+		if (typeof input.totalActiveMs === "number" && Number.isFinite(input.totalActiveMs) && input.totalActiveMs > this.bossTotalActiveMs) {
+			this.bossTotalActiveMs = input.totalActiveMs;
+		}
+		if (typeof input.lastEventAt === "number" && Number.isFinite(input.lastEventAt) && input.lastEventAt > 0 && this.bossState === "idle") {
+			this.bossLastEventAt = input.lastEventAt;
+		}
+		if (typeof input.priorRunMs === "number" && Number.isFinite(input.priorRunMs) && input.priorRunMs > this.bossPriorRunMs) {
+			this.bossPriorRunMs = input.priorRunMs;
+		}
+		this.notify();
+	}
+
+	/** reload 或关闭前结算 boss 当前运行段，返回待持久化/交接的计时快照。 */
+	flushBossTiming(now = Date.now()): { totalActiveMs: number; lastEventAt: number; priorRunMs: number } {
+		if (this.bossRunStartedAt !== undefined) {
+			const seg = Math.max(0, now - this.bossRunStartedAt);
+			if (seg > 0) {
+				this.bossTotalActiveMs += seg;
+				this.bossPriorRunMs += seg;
+			}
+			this.bossRunStartedAt = undefined;
+			this.bossLastEventAt = now;
+		}
+		return {
+			totalActiveMs: this.bossTotalActiveMs,
+			lastEventAt: this.bossLastEventAt,
+			priorRunMs: this.bossPriorRunMs,
+		};
+	}
 
 	setBossModel(model: string | undefined, thinkingLevel?: string): void {
 		this.bossModel = model;
@@ -333,7 +370,7 @@ export class ViewFeed {
 		this.notify();
 	}
 
-	onBossSettled(now = Date.now()): void {
+	onBossSettled(now = Date.now()): { totalActiveMs: number; lastEventAt: number } {
 		if (this.bossLiveTail) {
 			this.bossRecent = [...this.bossRecent, this.bossLiveTail].slice(-BOSS_LOG_MAX);
 			this.bossLiveTail = "";
@@ -343,11 +380,17 @@ export class ViewFeed {
 		if (this.bossWaitUntil && this.bossWaitUntil > now) {
 			this.bossState = "waiting";
 		} else {
+			if (this.bossRunStartedAt !== undefined) {
+				const seg = Math.max(0, now - this.bossRunStartedAt);
+				if (seg > 0) this.bossTotalActiveMs += seg;
+			}
 			this.bossState = "idle";
 			this.bossRunStartedAt = undefined;
+			this.bossPriorRunMs = 0;
 			this.bossWaitUntil = undefined;
 		}
 		this.notify();
+		return { totalActiveMs: this.bossTotalActiveMs, lastEventAt: this.bossLastEventAt };
 	}
 
 	bossSnapshot(opts: {
@@ -364,6 +407,8 @@ export class ViewFeed {
 			...(this.bossModel ? { model: this.bossModel } : {}),
 			...(this.bossThinking ? { thinkingLevel: this.bossThinking } : {}),
 			...(this.bossRunStartedAt !== undefined ? { runStartedAt: this.bossRunStartedAt } : {}),
+			...(this.bossPriorRunMs > 0 ? { priorRunMs: this.bossPriorRunMs } : {}),
+			...(this.bossTotalActiveMs > 0 ? { totalActiveMs: this.bossTotalActiveMs } : {}),
 			lastEventAt: this.bossLastEventAt,
 			...(this.bossTool ? { currentTool: this.bossTool } : {}),
 			recent: this.bossRecent.slice(),

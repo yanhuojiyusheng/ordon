@@ -710,6 +710,38 @@ await check("view/persistence：流水线持久化到项目 timeline.jsonl，重
 	// 空会话统计时仍保留已持久化累计。
 	const emptySync = rt2.syncBossUsage("sess-3", undefined);
 	assert(emptySync?.usage.total === 4500, "空会话时仍应保留已落盘累计用量");
+
+	// boss 与成员运行时间持久化：reload / pause / 重启后当前任务续计 + 详情页展示累计活跃时长。
+	const timingFeed1 = new ViewFeed();
+	timingFeed1.onBossTurnStart(100_000);
+	const flushedBoss = timingFeed1.flushBossTiming(175_000);
+	assert(flushedBoss.totalActiveMs === 75_000 && flushedBoss.priorRunMs === 75_000, `flushBossTiming 应结算已跑 75s：${JSON.stringify(flushedBoss)}`);
+	rt2.persistBossTiming(flushedBoss);
+	const rt3 = new StewardRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
+	assert(rt3.bossTiming().totalActiveMs === 75_000 && rt3.bossTiming().lastEventAt === 175_000, "boss 累计活跃时长与时间戳应跨重启留存");
+	const timingFeed2 = new ViewFeed();
+	timingFeed2.hydrateBossTiming(flushedBoss);
+	timingFeed2.onBossTurnStart(200_000);
+	const bossSnap2 = timingFeed2.bossSnapshot({ inMode: true, cost: 0, tokens: 0 });
+	assert(bossSnap2.priorRunMs === 75_000 && bossSnap2.totalActiveMs === 75_000, "reload 后 boss 应保留续计 priorRunMs 与累计 totalActiveMs");
+
+	// 成员状态追踪器：运行 → 暂停/重启 → 恢复续计 + 累计活跃落盘。
+	const durProj = freshProject("view-duration-persist");
+	hireMembers(durProj.team, durProj.paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+	saveTeam(durProj.paths, durProj.team);
+	const st1 = new statusModule.StatusTracker(durProj.paths, DEFAULT_CONFIG, () => {}, () => {});
+	const started = st1.begin("w1", "T-9");
+	started.runStartedAt = Date.now() - 90_000;
+	st1.flushActiveDurations(started.runStartedAt + 90_000);
+	const st2 = new statusModule.StatusTracker(durProj.paths, DEFAULT_CONFIG, () => {}, () => {});
+	st2.hydrate();
+	const hydrated = st2.get("w1");
+	assert((hydrated?.priorRunMs ?? 0) >= 89_000 && (hydrated?.totalActiveMs ?? 0) >= 89_000, `重启后应保留已跑 90s：${JSON.stringify(hydrated)}`);
+	const resumed = st2.begin("w1", "T-9", { resuming: true });
+	assert((resumed.priorRunMs ?? 0) >= 89_000 && (resumed.totalActiveMs ?? 0) >= 89_000, "续跑原任务时应接着已跑时长继续计时");
+	st2.finish("w1", undefined, true);
+	const finished = st2.get("w1");
+	assert(!finished?.priorRunMs && (finished?.totalActiveMs ?? 0) >= 89_000, "任务完工后清零 priorRunMs 但保留累计 totalActiveMs");
 });
 
 await check("view/hydrate-member：重启从成员 session jsonl 恢复最近输出与预览，同时严守 status json 脱敏（M13）", () => {

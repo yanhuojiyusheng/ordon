@@ -92,6 +92,10 @@ export interface BossView {
 	model?: string;
 	thinkingLevel?: string;
 	runStartedAt?: number;
+	/** 当前未结束回合在 reload/暂停前已累计的活跃时长（毫秒）。 */
+	priorRunMs?: number;
+	/** 历史累计活跃运行时长（毫秒，跨重启/reload/pause 持久化）。 */
+	totalActiveMs?: number;
 	lastEventAt: number;
 	currentTool?: string;
 	/** 已完成的近期输出行。 */
@@ -127,6 +131,10 @@ export interface MemberView {
 	waitingOn?: string[];
 	note?: string;
 	runStartedAt?: number;
+	/** 当前未结束回合在 reload/暂停前已累计的活跃时长（毫秒）。 */
+	priorRunMs?: number;
+	/** 历史累计活跃运行时长（毫秒，跨重启/reload/pause 持久化）。 */
+	totalActiveMs?: number;
 	lastEventAt: number;
 	model?: string;
 	thinkingLevel?: string;

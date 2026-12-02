@@ -178,6 +178,9 @@ function checkMember(
 		...(usage ? { usage } : {}),
 		...(typeof value.cost === "number" && Number.isFinite(value.cost) ? { cost: value.cost } : {}),
 		...(usageWatermark ? { usageWatermark } : {}),
+		...(typeof value.totalActiveMs === "number" && Number.isFinite(value.totalActiveMs) && value.totalActiveMs >= 0
+			? { totalActiveMs: value.totalActiveMs }
+			: {}),
 	};
 	return warn ? { ok: true, member, warn } : { ok: true, member };
 }
@@ -257,6 +260,15 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		if (bsUsage) bossSession = { id: raw.bossSession.id, usage: bsUsage, cost: bsCost };
 	}
 
+	const bossActiveMs =
+		typeof raw.bossActiveMs === "number" && Number.isFinite(raw.bossActiveMs) && raw.bossActiveMs >= 0
+			? raw.bossActiveMs
+			: undefined;
+	const bossLastEventAt =
+		typeof raw.bossLastEventAt === "number" && Number.isFinite(raw.bossLastEventAt) && raw.bossLastEventAt > 0
+			? raw.bossLastEventAt
+			: undefined;
+
 	const team: Team = {
 		version: 1,
 		createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
@@ -267,6 +279,8 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		...(bossUsage ? { bossUsage } : {}),
 		...(bossCost !== undefined ? { bossCost } : {}),
 		...(bossSession ? { bossSession } : {}),
+		...(bossActiveMs !== undefined ? { bossActiveMs } : {}),
+		...(bossLastEventAt !== undefined ? { bossLastEventAt } : {}),
 	};
 
 	if (Array.isArray(raw.recalls)) {
@@ -404,6 +418,8 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 					merged.cost = Math.max(merged.cost ?? 0, previous.cost ?? 0);
 					if (previous.usageWatermark) merged.usageWatermark = previous.usageWatermark;
 				}
+				const bestActiveMs = Math.max(merged.totalActiveMs ?? 0, previous.totalActiveMs ?? 0);
+				if (bestActiveMs > 0) merged.totalActiveMs = bestActiveMs;
 				members[name] = merged;
 			}
 			continue;
@@ -425,6 +441,8 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	const bestBossCost = Math.max(current.bossCost ?? 0, older?.bossCost ?? 0);
 	const bestBossSession =
 		(older?.bossUsage?.total ?? 0) > (current.bossUsage?.total ?? 0) ? older?.bossSession : (current.bossSession ?? older?.bossSession);
+	const bestBossActiveMs = Math.max(current.bossActiveMs ?? 0, older?.bossActiveMs ?? 0);
+	const bestBossLastEventAt = Math.max(current.bossLastEventAt ?? 0, older?.bossLastEventAt ?? 0);
 	const next: Team = {
 		...current,
 		revision,
@@ -435,6 +453,8 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 		...(bestBossUsage ? { bossUsage: bestBossUsage } : {}),
 		...(bestBossCost > 0 || current.bossCost !== undefined ? { bossCost: bestBossCost } : {}),
 		...(bestBossSession ? { bossSession: bestBossSession } : {}),
+		...(bestBossActiveMs > 0 ? { bossActiveMs: bestBossActiveMs } : {}),
+		...(bestBossLastEventAt > 0 ? { bossLastEventAt: bestBossLastEventAt } : {}),
 	};
 	alignDepartments(next);
 	return next;

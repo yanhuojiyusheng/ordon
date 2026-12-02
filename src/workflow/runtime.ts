@@ -453,6 +453,7 @@ export class StewardRuntime {
 		this.waitBarriers.clear();
 		this.followUpBatcher.clear();
 		this.cancelTasks();
+		if (!this.closing) this.tracker.flushActiveDurations();
 		this.tracker.stop();
 	}
 
@@ -625,7 +626,7 @@ export class StewardRuntime {
 		for (const name of savedTalkMembers) {
 			if (!this.team.members[name] || resumedMemberSet.has(name)) continue;
 			if (this.tracker.get(name)?.state === "idle") continue;
-			this.tracker.begin(name);
+			this.tracker.begin(name, undefined, { resuming: true });
 			try {
 				await this.syncMemberContext(name, true);
 				await this.pool.insert(name, wakePrompt);
@@ -1281,6 +1282,46 @@ export class StewardRuntime {
 			Object.assign(this.team, next);
 			this.markRosterSaved();
 			this.options.onChange?.();
+		}
+	}
+
+	/** 读取已持久化的前台 boss 累计活跃时长与最近时间戳。 */
+	bossTiming(): { totalActiveMs: number; lastEventAt?: number } {
+		this.reload();
+		return {
+			totalActiveMs: this.team.bossActiveMs ?? 0,
+			...(this.team.bossLastEventAt ? { lastEventAt: this.team.bossLastEventAt } : {}),
+		};
+	}
+
+	/** 持久化前台 boss 累计活跃时长与最近时间戳到 team.json。 */
+	persistBossTiming(input: { totalActiveMs?: number; lastEventAt?: number }): void {
+		const nextActive = typeof input.totalActiveMs === "number" && Number.isFinite(input.totalActiveMs) && input.totalActiveMs > 0
+			? input.totalActiveMs
+			: 0;
+		const nextLast = typeof input.lastEventAt === "number" && Number.isFinite(input.lastEventAt) && input.lastEventAt > 0
+			? input.lastEventAt
+			: 0;
+		const curActive = this.team.bossActiveMs ?? 0;
+		const curLast = this.team.bossLastEventAt ?? 0;
+		if (nextActive <= curActive && nextLast <= curLast) return;
+		try {
+			const next = withStateLock(this.paths, () => {
+				const team = loadTeam(this.paths);
+				const mergedActive = Math.max(team.bossActiveMs ?? 0, nextActive);
+				const mergedLast = Math.max(team.bossLastEventAt ?? 0, nextLast);
+				if (mergedActive === (team.bossActiveMs ?? 0) && mergedLast === (team.bossLastEventAt ?? 0)) return undefined;
+				if (mergedActive > 0) team.bossActiveMs = mergedActive;
+				if (mergedLast > 0) team.bossLastEventAt = mergedLast;
+				saveTeamNow(this.paths, team);
+				return team;
+			});
+			if (next) {
+				Object.assign(this.team, next);
+				this.markRosterSaved();
+			}
+		} catch {
+			// 旁路统计落盘失败不影响主流程。
 		}
 	}
 

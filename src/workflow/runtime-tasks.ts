@@ -1308,7 +1308,7 @@ export class TaskController {
 			throw new Error(`无法恢复原任务的 worktree：${savedCheckout.path}`);
 		}
 		const startedAt = prior?.at ?? Date.now();
-		this.host.tracker.begin(target, taskId);
+		this.host.tracker.begin(target, taskId, { resuming: Boolean(prior), startedAt });
 		this.host.onChange();
 
 		let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };

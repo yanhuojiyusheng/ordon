@@ -423,6 +423,7 @@ const reloadState = globalThis as typeof globalThis & {
 		focus?: string;
 		plan: PlanEntry;
 		viewOpen?: boolean;
+		bossTiming?: { totalActiveMs: number; lastEventAt: number; priorRunMs: number };
 	};
 };
 
@@ -587,6 +588,7 @@ export default function (pi: ExtensionAPI) {
 			});
 			viewFeed.attachTimeline(runtime.paths.timeline);
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
+			viewFeed.hydrateBossTiming(runtime.bossTiming());
 			runtime.start();
 		}
 		return runtime;
@@ -626,6 +628,9 @@ export default function (pi: ExtensionAPI) {
 				ui.attach();
 			}
 			active.resumeTasks(handoff.tasks);
+			if (handoff.bossTiming) {
+				viewFeed.hydrateBossTiming(handoff.bossTiming);
+			}
 			if (handoff.viewOpen && ctx.hasUI) {
 				ensureView().open(ctx);
 			}
@@ -683,6 +688,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		const sessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
+		const bossTiming = viewFeed.flushBossTiming();
+		runtime?.persistBossTiming(bossTiming);
 		const handoff = runtime && sessionId ? {
 			cwd: runtime.cwd, sessionId, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
 			focus: runtime.focus,
@@ -693,6 +700,7 @@ export default function (pi: ExtensionAPI) {
 				...(runtime.confirmedAt ? { confirmedAt: runtime.confirmedAt } : {}),
 			},
 			viewOpen: Boolean(viewController?.isOpen),
+			bossTiming,
 		} : undefined;
 		const previous = detachRuntime();
 		lastCtx = undefined;
@@ -891,7 +899,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_settled", (event, ctx) => {
 		bossAwaitingReply = false;
 		ui?.refresh();
-		viewFeed.onBossSettled();
+		const bossTiming = viewFeed.onBossSettled();
+		runtime?.persistBossTiming(bossTiming);
 		runtime?.setBossState(bossWait ? "waiting" : "idle");
 		// 不在 agent_settled 无条件 live.clear()：状态块只含慢变结构，跨轮原地冻结保住前缀缓存；
 		// 仅在 scope 变化、告警 reanchor、压缩或切换会话树时才重锚。

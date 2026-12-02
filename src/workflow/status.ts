@@ -426,17 +426,20 @@ export class StatusTracker {
 	private readonly config: StewardConfig;
 	private readonly onChange: () => void;
 	private readonly onStuck: (status: MemberStatus) => void;
+	private readonly onActiveMs?: (name: string, totalActiveMs: number) => void;
 
 	constructor(
 		paths: StewardPaths,
 		config: StewardConfig,
 		onChange: () => void,
 		onStuck: (status: MemberStatus) => void,
+		onActiveMs?: (name: string, totalActiveMs: number) => void,
 	) {
 		this.paths = paths;
 		this.config = config;
 		this.onChange = onChange;
 		this.onStuck = onStuck;
+		this.onActiveMs = onActiveMs;
 	}
 
 	start(): void {
@@ -479,26 +482,53 @@ export class StatusTracker {
 	 */
 	hydrate(): void {
 		const team = loadTeam(this.paths);
+		const now = Date.now();
 		for (const [name, member] of Object.entries(team.members)) {
 			if (this.states.has(name)) continue;
 			const existing = getStatus(this.paths, name);
+			const teamActiveMs = member.totalActiveMs ?? 0;
 			let status: MemberStatus;
 			if (!existing) {
-				status = { name, state: "idle", lastEventAt: Date.now() };
+				status = {
+					name,
+					state: "idle",
+					lastEventAt: now,
+					...(teamActiveMs > 0 ? { totalActiveMs: teamActiveMs } : {}),
+				};
 			} else {
+				let dirty = false;
 				// 重启后没有活可对账：这些状态都不是「现在正在发生的事」。
 				// dead 也算：上一代进程死时留下的 × 没有可重连的对象，重启后不该继续挂着
 				// （否则 canTakeUserInput 会一直拒绝派活，面板也一直红着）。
 				if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting" || existing.state === "dead") {
+					const endAt = existing.lastEventAt && existing.lastEventAt >= (existing.runStartedAt ?? 0)
+						? existing.lastEventAt
+						: now;
+					if (existing.runStartedAt !== undefined) {
+						const seg = Math.max(0, endAt - existing.runStartedAt);
+						if (seg > 0) {
+							existing.priorRunMs = (existing.priorRunMs ?? 0) + seg;
+							existing.totalActiveMs = (existing.totalActiveMs ?? 0) + seg;
+						}
+					}
 					existing.state = "interrupted";
 					existing.note = "上一轮中断（进程重启，无法对账）";
-					existing.lastEventAt = Date.now();
+					existing.lastEventAt = now;
 					delete existing.runStartedAt;
 					delete existing.currentTool;
-					this.persist(redactStatus(existing));
+					dirty = true;
+				}
+				if (teamActiveMs > (existing.totalActiveMs ?? 0)) {
+					existing.totalActiveMs = teamActiveMs;
+					dirty = true;
 				}
 				const safe = redactStatus(existing);
-				if (safe.note !== existing.note) this.persist(safe);
+				if (dirty || safe.note !== existing.note) {
+					this.persist(safe);
+					if (safe.totalActiveMs && safe.totalActiveMs > teamActiveMs) {
+						this.onActiveMs?.(name, safe.totalActiveMs);
+					}
+				}
 				status = safe;
 			}
 			// 仅在内存态补回该成员上一轮输出与单行预览（不回写 status/<name>.json，守住 M13）。
@@ -509,6 +539,39 @@ export class StatusTracker {
 			if (recovered.recent) status.recent = recovered.recent;
 			if (recovered.preview) status.preview = recovered.preview;
 			this.states.set(name, status);
+		}
+	}
+
+	/** 进程优雅退出 / reload 前把仍在跑的运行段结算进 priorRunMs 与 totalActiveMs，保证重启后无缝续计。 */
+	flushActiveDurations(now = Date.now()): void {
+		for (const status of this.states.values()) {
+			if (status.runStartedAt === undefined) continue;
+			const seg = Math.max(0, now - status.runStartedAt);
+			if (seg > 0) {
+				status.priorRunMs = (status.priorRunMs ?? 0) + seg;
+				status.totalActiveMs = (status.totalActiveMs ?? 0) + seg;
+			}
+			delete status.runStartedAt;
+			status.lastEventAt = now;
+			this.persist(redactStatus(status));
+			if (status.totalActiveMs && status.totalActiveMs > 0) {
+				this.onActiveMs?.(status.name, status.totalActiveMs);
+			}
+		}
+	}
+
+	private settleRunSegment(status: MemberStatus, now: number, keepPrior: boolean): void {
+		if (status.runStartedAt !== undefined) {
+			const seg = Math.max(0, now - status.runStartedAt);
+			if (seg > 0) {
+				status.totalActiveMs = (status.totalActiveMs ?? 0) + seg;
+				if (keepPrior) status.priorRunMs = (status.priorRunMs ?? 0) + seg;
+			}
+			delete status.runStartedAt;
+		}
+		if (!keepPrior) delete status.priorRunMs;
+		if (status.totalActiveMs && status.totalActiveMs > 0) {
+			this.onActiveMs?.(status.name, status.totalActiveMs);
 		}
 	}
 
@@ -557,29 +620,46 @@ export class StatusTracker {
 		}
 	}
 
-	/** 一轮开始。 */
-	begin(name: string, taskId?: string): MemberStatus {
+	/** 一轮开始（恢复中断/暂停任务时续接 priorRunMs 与累计 totalActiveMs）。 */
+	begin(name: string, taskId?: string, options?: { resuming?: boolean; startedAt?: number }): MemberStatus {
+		const now = Date.now();
 		const current = this.states.get(name);
+		const carryPrior = Boolean(
+			options?.resuming || (taskId && current?.taskId === taskId && current.state === "interrupted"),
+		);
 		if (current && this.activeSessions.has(name)) {
+			if (current.runStartedAt !== undefined) {
+				const seg = Math.max(0, now - current.runStartedAt);
+				if (seg > 0) current.totalActiveMs = (current.totalActiveMs ?? 0) + seg;
+			}
 			current.taskId = taskId;
 			// 上一轮的失败备注属于上一轮：会话说还活着、新一轮已开工，
 			// 面板却会在同一行写出「running · last task failed: …」，
 			// 用户看到的是「一边在跑一边挂了」。新一轮开始就清掉它。
 			delete current.note;
-			current.runStartedAt = Date.now();
+			if (!carryPrior) delete current.priorRunMs;
+			current.runStartedAt = now;
 			this.flush(current);
 			return current;
 		}
-		const now = Date.now();
+		const prevTotal = current?.totalActiveMs ?? 0;
+		let priorRunMs = carryPrior ? (current?.priorRunMs ?? 0) : 0;
+		if (options?.resuming && priorRunMs === 0 && options.startedAt && options.startedAt < now) {
+			priorRunMs = Math.max(0, now - options.startedAt);
+		}
 		const status: MemberStatus = {
 			name,
 			state: "running",
 			lastEventAt: now,
 			runStartedAt: now,
+			...(priorRunMs > 0 ? { priorRunMs } : {}),
+			...(prevTotal > 0 ? { totalActiveMs: prevTotal } : {}),
 			...(taskId ? { taskId } : {}),
 		};
-		const preview = this.states.get(name)?.preview;
+		const preview = current?.preview;
 		if (preview) status.preview = preview;
+		const recent = current?.recent;
+		if (recent?.length) status.recent = recent;
 		this.activeTools.set(name, 0);
 		this.streaming.delete(name);
 		this.stuckWarned.delete(name);
@@ -681,7 +761,7 @@ export class StatusTracker {
 					this.revision += 1;
 					status.state = "idle";
 					status.lastEventAt = now;
-					delete status.runStartedAt;
+					this.settleRunSegment(status, now, false);
 					delete status.currentTool;
 					delete status.currentToolName;
 					this.activeTools.set(name, 0);
@@ -709,10 +789,11 @@ export class StatusTracker {
 		delete status.taskId;
 		if (note) status.note = safeStatusNote(note) ?? "last task failed";
 		if (sessionStopped || !this.activeSessions.has(name)) {
+			const now = Date.now();
 			finishFocusLine(status);
 			status.state = "idle";
-			status.lastEventAt = Date.now();
-			delete status.runStartedAt;
+			status.lastEventAt = now;
+			this.settleRunSegment(status, now, false);
 			delete status.currentTool;
 			delete status.currentToolName;
 			this.activeTools.set(name, 0);
@@ -724,18 +805,20 @@ export class StatusTracker {
 
 	/** 标记死亡（rack 崩了、进程没了）。 */
 	markDead(name: string): void {
-		const status = this.states.get(name) ?? { name, state: "dead" as MemberState, lastEventAt: Date.now() };
+		const now = Date.now();
+		const status = this.states.get(name) ?? { name, state: "dead" as MemberState, lastEventAt: now };
 		finishFocusLine(status);
+		this.settleRunSegment(status, now, true);
 		status.state = "dead";
 		status.note = "成员进程已中断";
-		status.lastEventAt = Date.now();
+		status.lastEventAt = now;
 		this.activeTools.set(name, 0);
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
 		this.flush(status);
 	}
 
-	/** 标记成员已暂停（保留 taskId 供恢复与展示，不触发卡死告警；空闲成员不调用此方法）。 */
+	/** 标记成员已暂停（保留 taskId 与已跑时长供恢复续计，不触发卡死告警；空闲成员不调用此方法）。 */
 	markPaused(name: string, taskId?: string): MemberStatus {
 		const existing = this.states.get(name);
 		const now = Date.now();
@@ -748,7 +831,7 @@ export class StatusTracker {
 		};
 		finishFocusLine(status);
 		if (taskId) status.taskId = taskId;
-		delete status.runStartedAt;
+		this.settleRunSegment(status, now, true);
 		delete status.currentTool;
 		delete status.currentToolName;
 		this.activeTools.set(name, 0);
