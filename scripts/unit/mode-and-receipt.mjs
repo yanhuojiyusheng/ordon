@@ -1488,6 +1488,135 @@ await check("pause / resume：暂停保存任务与 worktree 状态、不动 idl
 		const bossResumed = runtime.stewardState();
 		assert(bossResumed && !bossResumed.state.includes("paused=yes") && bossResumed.scope !== bossPaused.scope, "恢复后 boss 状态块应切回活跃态");
 		runtime.stop();
+
+		// 3) 生命周期门闩（FIFO）：pause 与 resume 进同一条串行队列，后到者必须等前一个落定才开跑。
+		//    确定性门闩：桩一撞到闸门就 resolve `entered`，用例 await 它再断言；放行只靠 `release.resolve()`，
+		//    用 setImmediate 让出一轮宏任务来判「后序还没完成」，不用定时轮询或竞速。
+		const tick = () => new Promise((resolve) => setImmediate(resolve));
+		// 事件只记发生顺序（`abort:`/`release:`/`markPaused:`/`insert:`），断言只看下标，谁先谁后由真实实现决定。
+		const makeFifo = (tag, gate) => {
+			const repo = mkdtempSync(join(tmpdir(), `steward-fifo-${tag}-`));
+			const fifoPaths = stewardPaths(repo);
+			const fifoTeam = loadTeam(fifoPaths);
+			hireMembers(fifoTeam, fifoPaths, [{ name: "m1", codename: "阿话", role: "manager", department: "core" }]);
+			saveTeam(fifoPaths, fifoTeam);
+			const rt = new StewardRuntime({ cwd: repo, sessionId: `sess-fifo-${tag}`, deliverToBoss: () => {} });
+			rt.tracker.hydrate();
+			const seq = [];
+			const at = (event) => seq.indexOf(event);
+			const entered = Promise.withResolvers();
+			const release = Promise.withResolvers();
+			const hitGate = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			rt.pool.setMemberDir = async () => {};
+			rt.pool.releaseMemberDir = async () => {};
+			rt.pool.setContext = async () => {};
+			rt.pool.runTask = async () => ({ status: "done", text: "完工" });
+			rt.pool.abort = async (name) => {
+				seq.push(`abort:${name}`);
+			};
+			rt.pool.insert = async (name) => {
+				seq.push(`insert:${name}`);
+				if (gate === "insert") await hitGate();
+				return "";
+			};
+			// m1 假装绑着隔离目录：只验 pause 里「先复位成员目录、再标 interrupted」的时序，不建真 worktree。
+			let bound = true;
+			rt.worktrees.isBound = () => bound;
+			rt.worktrees.releaseWorktree = async (name) => {
+				bound = false;
+				seq.push(`release:${name}`);
+				if (gate === "release") await hitGate();
+			};
+			const markPaused = rt.tracker.markPaused.bind(rt.tracker);
+			rt.tracker.markPaused = (name, taskId) => {
+				seq.push(`markPaused:${name}`);
+				return markPaused(name, taskId);
+			};
+			return { rt, seq, at, entered, release, cleanup: () => {
+				rt.stop();
+				rmSync(repo, { recursive: true, force: true });
+			} };
+		};
+		// 起 first、再起 second（后者到就排队）：确定性等到 first 撞上闸门，断言 second 还没完成，再放行取最终状态。
+		const collide = async (fifo, first, second, notYet, during) => {
+			fifo.seq.length = 0;
+			let secondDone = false;
+			const p1 = first();
+			const p2 = second().then((value) => {
+				secondDone = true;
+				return value;
+			});
+			await fifo.entered.promise;
+			await tick();
+			assert(!secondDone, `${notYet}：${JSON.stringify(fifo.seq)}`);
+			during?.(fifo);
+			fifo.release.resolve();
+			const [r1, r2] = await Promise.all([p1, p2]);
+			return { r1, r2, seq: fifo.seq };
+		};
+		const withFifo = async (tag, gate, run) => {
+			const fifo = makeFifo(tag, gate);
+			try {
+				return await run(fifo);
+			} finally {
+				fifo.release.resolve();
+				fifo.cleanup();
+			}
+		};
+		const inserts = (seq) => seq.filter((event) => event.startsWith("insert:")).length;
+
+		// ① 先 resume 后 pause：resume 的 insert 必须先落地，pause 才 abort。
+		await withFifo("a", "insert", async (fifo) => {
+			fifo.rt.tracker.begin("m1");
+			const before = await fifo.rt.pauseWork();
+			assert(before.ok && before.pausedMembers.includes("m1"), `① 前置：应已暂停 talk 成员 m1：${JSON.stringify(before)}`);
+			const { r1, r2 } = await collide(fifo, () => fifo.rt.resumeWork(), () => fifo.rt.pauseWork(), "① resume 的 insert 未放行时 pause 不得提前完成", (f) => {
+				assert(f.at("insert:m1") >= 0 && f.at("abort:m1") < 0, `① resume 应先落在 insert 闸门、pause 还没开始 abort：${JSON.stringify(f.seq)}`);
+			});
+			assert(fifo.at("insert:m1") >= 0 && fifo.at("abort:m1") > fifo.at("insert:m1"), `① 先 resume 后 pause：insert 必须先落地、pause 才 abort（insert@${fifo.at("insert:m1")} < abort@${fifo.at("abort:m1")}）：${JSON.stringify(fifo.seq)}`);
+			assert(r1.resumedMembers.includes("m1") && r2.ok && fifo.rt.isPaused, `① 终态应为暂停且 resume 已唤醒 m1：${JSON.stringify({ r1, r2 })}`);
+		});
+
+		// ② 先 pause 后 resume：后到的 resume 必须等 pause 全部收尾（abort → releaseWorktree → markPaused → insert）。
+		await withFifo("b", "release", async (fifo) => {
+			fifo.rt.tracker.begin("m1");
+			const { r1, r2 } = await collide(fifo, () => fifo.rt.pauseWork(), () => fifo.rt.resumeWork(), "② pause 还在复位成员目录时 resume 不得提前完成", (f) => {
+				assert(f.at("abort:m1") >= 0 && f.at("release:m1") >= 0, `② pause 应已 abort 并进入复位成员目录阶段：${JSON.stringify(f.seq)}`);
+			});
+			const [abortAt, releaseAt, markAt, insertAt] = ["abort:m1", "release:m1", "markPaused:m1", "insert:m1"].map(fifo.at);
+			assert(abortAt >= 0 && releaseAt > abortAt && markAt > releaseAt && insertAt > markAt, `② 先 pause 后 resume：应 abort < releaseWorktree < markPaused < insert（${abortAt}/${releaseAt}/${markAt}/${insertAt}）：${JSON.stringify(fifo.seq)}`);
+			assert(r1.ok && r2.ok && r2.resumedMembers.includes("m1"), `② 两侧都应成功：${JSON.stringify({ r1, r2 })}`);
+		});
+
+		// ③ resume 卡在 insert 门闩时收到 pause：pause 必须仍 pending，放行后才 abort 并进入暂停态。
+		await withFifo("c", "insert", async (fifo) => {
+			fifo.rt.tracker.begin("m1");
+			const before = await fifo.rt.pauseWork();
+			assert(before.ok && before.pausedMembers.includes("m1"), `③ 前置：应已暂停 talk 成员 m1：${JSON.stringify(before)}`);
+			const { r1, r2, seq } = await collide(fifo, () => fifo.rt.resumeWork(), () => fifo.rt.pauseWork(), "③ insert 门闩未放行时 pause 不得提前返回", (f) => {
+				assert(f.rt.isPaused === false, "③ pause 放行前团队不应已进入暂停态");
+			});
+			assert(inserts(seq) === 1, `③ resume 只应唤醒一次，实际 insertCalls=${inserts(seq)}`);
+			assert(seq.lastIndexOf("abort:m1") > fifo.at("insert:m1"), `③ 后到的 pause 必须在 resume 的 insert 之后才 abort（insert@${fifo.at("insert:m1")} < 末次 abort@${fifo.seq.lastIndexOf("abort:m1")}）：${JSON.stringify(fifo.seq)}`);
+			assert(r1.ok && r1.resumedMembers.includes("m1"), `③ resume 应已唤醒 m1：${JSON.stringify(r1)}`);
+			assert(r2.ok && fifo.rt.isPaused === true, `③ 放行后 pause 才执行并进入暂停态（不得出现 ok:true + resumedMembers 含成员 + isPaused:true 三者并存）：${JSON.stringify(r2)}`);
+		});
+
+		// ④ 两次并发 resume：第一次 insert 恰好 1 次；第二次在放行前必须仍 pending，放行后才回早退文案。
+		await withFifo("d", "insert", async (fifo) => {
+			fifo.rt.tracker.begin("m1");
+			const before = await fifo.rt.pauseWork();
+			assert(before.ok && before.pausedMembers.includes("m1"), `④ 前置：应已暂停 talk 成员 m1：${JSON.stringify(before)}`);
+			const { r1, r2, seq } = await collide(fifo, () => fifo.rt.resumeWork(), () => fifo.rt.resumeWork(), "④ 第二次 resume 在放行前必须仍 pending（不得提前回早退文案）", (f) => {
+				assert(inserts(f.seq) === 1, `④ 第一次 resume 应已卡在 insert 闸门，实际 insertCalls=${inserts(f.seq)}`);
+			});
+			assert(inserts(seq) === 1, `④ 第一次成功时 insertCalls 必须恰好 1，实际 ${inserts(seq)}`);
+			assert(r1.resumedMembers.includes("m1"), `④ 第一次应已唤醒 m1：${JSON.stringify(r1)}`);
+			assert(r2.message.includes("当前没有已暂停的工作需要恢复"), `④ 第二次应在排队后回早退文案：${r2.message}`);
+		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

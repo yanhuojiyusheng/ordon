@@ -142,6 +142,8 @@ export class StewardRuntime {
 	private pausedReason: string | undefined;
 	private pausedTasks: ReloadTask[] = [];
 	private pausedTalkMembers: string[] = [];
+	/** pause/resume 的 FIFO 串行队列：同一时刻只允许一次在跑，后到者排队等前一个落定。 */
+	private lifecycle: Promise<void> = Promise.resolve();
 	/** 当前对话对象：undefined = boss（默认），成员 name = 直接跟这个人说。 */
 	private target: string | undefined;
 
@@ -490,8 +492,32 @@ export class StewardRuntime {
 		return this.paused;
 	}
 
+	/**
+	 * 让一次 pause/resume 独占生命周期队列：先把前一个的锁接过来，等它落定再跑自己，跑完才放行后到者。
+	 *
+	 * 用队列而不是「忙就拒绝」的守卫：`pause → resume → pause → resume` 会把布尔 `paused` 来回翻
+	 * （ABA），提前返回等于丢掉请求；排队则两个方向都不会被吞。
+	 */
+	private async withLifecycle<T>(run: () => Promise<T>): Promise<T> {
+		const previous = this.lifecycle;
+		let release: () => void = () => {};
+		this.lifecycle = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await previous;
+		try {
+			return await run();
+		} finally {
+			release();
+		}
+	}
+
 	/** 暂停全部正在工作的成员并保留其任务、账本与 worktree 状态；空闲（idle）成员保持 idle。 */
 	async pauseWork(reason?: string): Promise<PauseResult> {
+		return this.withLifecycle(() => this.pauseWorkInner(reason));
+	}
+
+	private async pauseWorkInner(reason?: string): Promise<PauseResult> {
 		if (this.closing || this.stopped) {
 			return { ok: false, pausedTasks: 0, pausedMembers: [], message: "steward 已关闭或正在清理，无法暂停。" };
 		}
@@ -589,6 +615,10 @@ export class StewardRuntime {
 
 	/** 恢复暂停的工作：只唤醒暂停前在工作的成员（清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 块），空闲成员保持 idle。 */
 	async resumeWork(): Promise<ResumeResult> {
+		return this.withLifecycle(() => this.resumeWorkInner());
+	}
+
+	private async resumeWorkInner(): Promise<ResumeResult> {
 		if (this.closing || this.stopped) {
 			return { ok: false, resumedTasks: 0, resumedMembers: [], message: "steward 已关闭或正在清理，无法恢复。" };
 		}
