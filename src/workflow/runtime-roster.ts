@@ -61,6 +61,12 @@ import { readTasks, updateTasks, type PendingTask } from "./task-journal.js";
 /** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
 
+/** 本次停活实际解析出的成员身份：`name` + 停活前那一刻的代次。 */
+export interface StoppedTargetIdentity {
+	name: string;
+	generation: number;
+}
+
 /**
  * 停活前的「派活账本身份快照」。
  *
@@ -644,7 +650,15 @@ export class RosterController {
 		});
 	}
 
-	private async stopMemberWork<T>(names: string[], finish: (stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[]) => T): Promise<T> {
+	/** `finish` 的第三个参数是本次停活实际解析出的成员身份（`name` + 该代次）：停谁以这份快照为准。 */
+	private async stopMemberWork<T>(
+		names: string[],
+		finish: (
+			stopped: ReadonlySet<string>,
+			assigned: readonly StoppedAssigned[],
+			targets: readonly StoppedTargetIdentity[],
+		) => T,
+	): Promise<T> {
 		const snapshots = names.map((name) => {
 			this.host.assertOpen(name);
 			const member = this.host.team.members[name];
@@ -711,7 +725,13 @@ export class RosterController {
 				// 这里的复核只是一次读盘，花名册真正的最终校验在 finish 回调里 `commitRosterChange` 的锁内。
 				// 两步之间的窗口里别人一改花名册，账本就已经被删光了 —— 账本三步全部交给 finish 在锁内提交之后执行
 				// （`clearStoppedLedger`）。这里只把「停活前确属本代次的 taskId」交出去。
-				return finish(stopped, assignedSnapshot);
+				// 交出去的 `targets` 只认停活前那份花名册快照：请求里写的是代号、调用窗口里代号被改派给别人时，
+				// 这里仍是「本次真正被停的那一位、它当时是哪一代」，调用方不必再靠事后 `locate` 猜。
+				return finish(
+					stopped,
+					assignedSnapshot,
+					snapshots.map((snapshot) => ({ name: snapshot.name, generation: snapshot.generation ?? 1 })),
+				);
 			} catch (error) {
 				// 停活/复核失败：成员还在岗、盘上账本一个字没改，必须让同代任务在当前进程可继续，
 				// 新代一律不接管。代次**现读盘**：停活窗口里成员可能已被重招成新代 / 暂离 / 改部门，
@@ -740,7 +760,12 @@ export class RosterController {
 		}
 	}
 
-	async stopWork(target: string): Promise<{ ok: boolean; message: string }> {
+	async stopWork(target: string): Promise<{
+		ok: boolean;
+		message: string;
+		/** 成功时带上本次实际被停的成员身份（停活前那份花名册快照，不是事后 `locate`）；失败时没有。 */
+		targets?: readonly StoppedTargetIdentity[];
+	}> {
 		this.host.reload();
 		const all = target === "all";
 		const selected = all ? undefined : this.host.memberTarget(target, "stop");
@@ -748,10 +773,10 @@ export class RosterController {
 		const names = selected ? [selected.member.name] : Object.keys(this.host.team.members).filter((name) => name !== "boss");
 		if (!names.length) return { ok: true, message: "没有成员任务可停止" };
 		const who = selected ? selected.member.codename : "全体成员";
-		return this.stopMemberWork(names, (stopped, assigned) => {
+		return this.stopMemberWork(names, (stopped, assigned, targets) => {
 			// `/steward stop` 的既有语义：真停机，成员仍在册，所以删完账本后什么都不用再提交。
 			this.clearStoppedLedger(stopped, assigned);
-			return { ok: true, message: `已停止${who}的工作（取消 ${stopped.size} 条任务）` };
+			return { ok: true, message: `已停止${who}的工作（取消 ${stopped.size} 条任务）`, targets };
 		})
 			.catch((error: Error) => ({ ok: false, message: error.message }));
 	}
@@ -806,7 +831,7 @@ export class RosterController {
 			// 只算不写：落盘挪到 finish 回调里（那时花名册已复核通过）。
 			return this.collectArchive(member, "fire", firedAt, deadline);
 		});
-		return this.stopMemberWork(unique, (stopped, assigned) => {
+		return this.stopMemberWork(unique, (stopped, assigned, _targets) => {
 			let fired: Member[] = [];
 			let vacated: Array<{ name: string; manager: string }> = [];
 			const cleanup = this.commitRosterChange((disk) => {
@@ -908,7 +933,7 @@ export class RosterController {
 			// 只算不写：同 fire，落盘在 finish 回调里。
 			return this.collectArchive(member, "suspend", firedAt, deadline);
 		});
-		return this.stopMemberWork(names, (stopped, assigned) => {
+		return this.stopMemberWork(names, (stopped, assigned, _targets) => {
 			let fired: Member[] = [];
 			let manager: string | undefined;
 			const cleanup = this.commitRosterChange((disk) => {

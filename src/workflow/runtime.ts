@@ -917,6 +917,79 @@ export class StewardRuntime {
 	}
 
 	/**
+	 * 本次暂停/待重试快照里的成员身份，**带暂停那一刻的代次**：旧代的残留条目不算「这个人被暂停了」。
+	 *
+	 * 为什么要快照：`/steward stop` 成功后账本已按 taskId 精确清完，事后再问「他有没有活」永远是
+	 * 「没有」；而暂停快照本身也会在收尾时被摘掉。两件事都必须先拍下来，才能在摘快照之前做完判定。
+	 *
+	 * 为什么要带代次、而不是回一个名字集合：`await roster.stopWork` 期间成员可能被 `fire` + 同名重招。
+	 * 只留名字的话，收尾时只能读 `await` 之后的花名册（新代），于是「快照时是第 1 代、现在已是第 2 代」
+	 * 会被当成同一人，把毫不相干的新代写成「已停止」（C10 那一族的同源问题）。
+	 *
+	 * 这里**不收窄名单**：请求里写的是代号，真正停谁由 `roster.stopWork` 在它自己的 reload 之后解析，
+	 * 与请求这一刻 `locate()` 的结果可能不同（代号在等待中被改派给别人）。名单交给调用方与
+	 * `roster.stopWork` 成功返回的实停身份取交集，配对用的永远是这里拍下的代次，不会拿新花名册的代次去认旧人。
+	 */
+	private pausedSnapshotIdentities(): Map<string, number> {
+		const found = new Map<string, number>();
+		const add = (name: string, generation: number | undefined) => {
+			const member = this.team.members[name];
+			if (!member) return;
+			const current = member.generation ?? 1;
+			// 快照带的是「暂停那一刻那一代」：与队列/账本里记的代次对不上的人，不属于本条快照。
+			if ((generation ?? 1) !== current) return;
+			found.set(name, current);
+		};
+		for (const task of this.pausedTasks) add(task.target, task.generation);
+		for (const name of this.pausedTalkMembers) add(name, this.team.members[name]?.generation);
+		for (const [name, generation] of this.retryMembers) add(name, generation);
+		return found;
+	}
+
+	/**
+	 * 刚被 stop 停完活的成员：**确实在本次暂停快照里**、且已无任何可恢复的在途工作，才把
+	 * `markPaused` 写下的 interrupted 复位成 idle + 「已停止」。
+	 *
+	 * 为什么只认快照：`interrupted` 还有另一个来源 —— 上一轮进程重启时无法对账的遗留态。
+	 * 那种成员从来没被本次暂停过，stop 顺带清掉它等于伪造「它被正常停止」。
+	 * 为什么还要查账本：同一批里可能有成员手上还有别的在途活（停活只清本次抓到的 taskId），
+	 * 把他复位成 idle 会让面板说「闲着」而实际还在跑。
+	 * 不用 `|| state === "interrupted"`：那会把上面两类不该清的都清掉。
+	 */
+	private settlePausedAfterStop(candidates: ReadonlyMap<string, number>): Set<string> {
+		const settled = new Set<string>();
+		if (candidates.size === 0) return settled;
+		// 账本代次只能从同一 taskId 的 `tasks.json` 快照里对：`AssignedTaskRecord` 本身不带成员代次
+		// （`assignerGeneration` 是派活人的，拿来比会把两家搞反）。
+		const generations = new Map(readTasks(this.paths).map((task) => [task.taskId, task.generation]));
+		for (const [name, snapshotGeneration] of candidates) {
+			// 逐条跳过而不是 return：停活途中被别人 stop all 打断时，前一条已算好的照旧生效。
+			// 挡的是**整机**停机（`stopped`/`closing`，此时不再写任何状态）；「本次停活目标」不靠这个字段，
+			// 靠的是下面三道身份闸：快照代次 + 同代在途登记 + 同代账本。
+			if (this.stopped || this.closing) continue;
+			// 身份闸（一）：快照里的那个人现在还在册。停活窗口中他被解雇、同名重招成新代时，这里会拦下来。
+			const member = this.team.members[name];
+			if (!member) continue;
+			const generation = member.generation ?? 1;
+			// 身份闸（二）：代次必须与暂停那一刻相等。隔代不是同一个人，不能拿新代继承旧代的暂停态。
+			if (generation !== snapshotGeneration) continue;
+			if (this.tracker.get(name)?.state !== "interrupted") continue;
+			// 只认当前代的在途登记：旧代残留下来的 pending 不属于这个人，不该拦住复位。
+			if ([...this.pending.values()].some((task) => task.target === name && (task.generation ?? 1) === generation)) continue;
+			// 账本侧同样带代次闸；对不上号的（旧账本没有 journal 那批）按「仍算本代」保守处理。
+			if (this.assignedTasksOf(name).some((rec) => {
+				if (rec.state !== "active" && rec.state !== "queued") return false;
+				const recorded = generations.get(rec.taskId);
+				return recorded === undefined ? true : recorded === generation;
+			})) continue;
+			// `finish` 的 `sessionStopped` 分支会连 interrupted 的「已暂停」note 一起清掉，这里紧跟一句「已停止」。
+			this.tracker.finish(name, "已停止", true);
+			settled.add(name);
+		}
+		return settled;
+	}
+
+	/**
 	 * 仍有效、值得下一次 `resume` 再拾起的遗留暂停快照：成员还在、代次仍是当前代、账本还没结算。
 	 * 「过期代次」与「已结单」的条目一律丢掉 —— 它们不该再被当成本次暂停要保存的工作。
 	 *
@@ -1120,18 +1193,38 @@ export class StewardRuntime {
 
 	async stopWork(target: string): Promise<{ ok: boolean; message: string }> {
 		const trimmed = target.trim();
+		const all = trimmed === "all";
+		// 谁在本次暂停快照里、各自是哪一代，必须在停活**之前**拍下来：`roster.stopWork` 成功返回时
+		// 账本已按 taskId 精确清完，事后再问「他还有没有活」永远是「没有」，分不清「本来就清完了」与「刚被停掉」。
+		const snapshot = this.pausedSnapshotIdentities();
 		const result = await this.roster.stopWork(target);
 		if (result.ok) {
-			if (trimmed === "all") {
+			// 停活窗口里花名册可能被改过（重招/暂离）：代次校验要靠重新读进来的这一份。
+			this.reload();
+			// 「这次到底停了谁」只认 `roster.stopWork` 自己交出来的那份身份快照（它用的花名册与这里不同，
+			// 事后 `locate` 猜不准：请求写代号时等待窗口里代号可能已被改派给别人）。候选 = 暂停快照 ∩ 实停身份，
+			// 且**代次必须相等** —— 隔代不是同一个人，交集为空就一笔都不动。
+			const acted = result.targets;
+			const candidates = [...snapshot].reduce((found, [name, generation]) => {
+				if (!acted?.some((target) => target.name === name && target.generation === generation)) return found;
+				found.set(name, generation);
+				return found;
+			}, new Map<string, number>());
+			// 顺序是硬要求：`clearStoppedLedger` 已在 `roster.stopWork` 的锁内跑过，此时才判「还有没有
+			// 可恢复的活」；而暂停快照要到下面才摘，所以这一步仍能看见谁在快照里。两者都成立才复位。
+			const settled = this.settlePausedAfterStop(candidates);
+			if (all) {
 				this.pausedTasks = [];
 				this.pausedTalkMembers = [];
 				this.retryMembers.clear();
 			} else {
-				const resolved = locate(this.team, trimmed)?.name ?? trimmed;
-				this.prunePausedMembers(new Set([resolved]));
+				// 只摘「这次真被复位成 idle 的那位」的暂停快照：仍有在途活（没改善的可能还要 resume）、
+				// 或期间换代/被改派给别人，一笔都不动 —— 快照是下一次 resume 唯一的唤醒名单。
+				this.prunePausedMembers(settled);
 			}
 		}
-		return result;
+		// 对外仍只有 `{ ok, message }`：`targets` 是内部收尾用的实停身份，不外泄到命令层/视图层。
+		return { ok: result.ok, message: result.message };
 	}
 
 	compactWork(target: string, instructions?: string): Promise<{ ok: boolean; message: string }> {

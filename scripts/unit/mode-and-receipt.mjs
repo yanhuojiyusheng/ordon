@@ -16,6 +16,7 @@ import {
 import {
 	assert,
 	check,
+	fireMembers,
 	hireMembers,
 	load,
 	loadTeam,
@@ -2990,5 +2991,544 @@ await check("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已�
 	} finally {
 		for (const gate of gates) gate.resolve();
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- E：暂停态 stop 后凭快照复位
+const { reportFile, statusFile } = await load("project/paths.js");
+const { updateTasks } = await load("workflow/task-journal.js");
+const { locate } = await load("team/authz.js");
+
+/**
+ * 把「停活锁内最后一次账本写入」挂住：这一刻 roster 的复核已过、runtime 的收尾还没开始，
+ * 正是另一前台改花名册的真实窗口。
+ */
+const holdAssignedTaskWrite = (runtime) => {
+	const reached = Promise.withResolvers();
+	const gate = Promise.withResolvers();
+	const real = runtime.tasks.mutateAssignedTasks.bind(runtime.tasks);
+	let armed = true;
+	runtime.tasks.mutateAssignedTasks = async (mutate, options) => {
+		if (!armed) return real(mutate, options);
+		armed = false;
+		reached.resolve(true);
+		await gate.promise;
+		return real(mutate, options);
+	};
+	return { reached: () => reached.promise, release: () => gate.resolve() };
+};
+
+/** 只把 roster 对某个成员的这次 `pool.abort` 挂住（同名的后续 abort 立刻返回，不重复卡）。 */
+const holdAbort = (runtime, name) => {
+	const reached = Promise.withResolvers();
+	const gate = Promise.withResolvers();
+	const real = runtime.pool.abort.bind(runtime.pool);
+	let armed = true;
+	runtime.pool.abort = async (member) => {
+		if (!armed || member !== name) return real(member);
+		armed = false;
+		reached.resolve(true);
+		await gate.promise;
+		return real(member);
+	};
+	return { reached: () => reached.promise, release: () => gate.resolve() };
+};
+
+/** 每个场景一个干净项目：w1/w2/w3 工人、m1 主管（无工单，只跑对话）。 */
+const eStopScenario = (tag) => {
+	const dir = mkdtempSync(join(tmpdir(), `steward-e-stop-${tag}-`));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		{ name: "w3", codename: "阿三", role: "worker", department: "core" },
+		{ name: "m1", codename: "阿话", role: "manager", department: "core" },
+	]);
+	saveTeam(paths, team);
+	const inserts = [];
+	const started = { w1: Promise.withResolvers(), w2: Promise.withResolvers(), w3: Promise.withResolvers() };
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: `sess-e-${tag}`, deliverToBoss: () => {}, onWarning: () => {} });
+	runtime.tracker.hydrate();
+	runtime.pool.setMemberDir = async () => {};
+	runtime.pool.releaseMemberDir = async () => {};
+	runtime.pool.setContext = async () => {};
+	runtime.pool.abort = async () => {};
+	runtime.pool.say = async () => {};
+	runtime.pool.insert = async (name, text) => {
+		inserts.push({ name, text });
+		return "";
+	};
+	// 工单一直挂着等 abort：只有真被停掉/暂停，runTask 才回来。
+	runtime.pool.runTask = async (name, _prompt, _timeout, signal) => {
+		started[name]?.resolve();
+		await new Promise((resolve) => {
+			if (signal?.aborted) resolve();
+			else signal?.addEventListener("abort", resolve, { once: true });
+		});
+		return { status: "failed", text: "", error: "cancelled" };
+	};
+	return { paths, runtime, inserts, started, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+};
+
+await check("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9，禁泛化清 interrupted）", async () => {
+	// 正例①：正式工单被暂停 → stop w1 → idle + 「已停止」+ taskId 清空。
+	{
+		const s = eStopScenario("pos1");
+		try {
+			const task = await s.runtime.createTask("w1", "写模块一");
+			await s.started.w1.promise;
+			const paused = await s.runtime.pauseWork("E 正例①");
+			assert(paused.ok && paused.pausedMembers.includes("w1"), `① 前置：w1 应被暂停：${JSON.stringify(paused)}`);
+			assert(s.runtime.tracker.get("w1")?.state === "interrupted", `① 前置：w1 应为 interrupted：${JSON.stringify(s.runtime.tracker.get("w1"))}`);
+
+			const stopped = await s.runtime.stopWork("w1");
+			assert(stopped.ok, `① stop w1 应成功：${JSON.stringify(stopped)}`);
+			const after = s.runtime.tracker.get("w1");
+			assert(after?.state === "idle", `① stop 后 w1 必须复位成 idle，实际 ${JSON.stringify(after)}`);
+			assert(after?.note === "已停止", `① note 应为「已停止」，实际 ${JSON.stringify(after?.note)}`);
+			assert(after && !("taskId" in after), `① taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`);
+			assert(task.taskId.length > 0, "① 前置：工单应已登记");
+			assert(s.runtime.hasPausedTasks() === false, "① 停完后不得再报「还有暂停的任务」");
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 正例②：talk-only 暂停（只有会话在跑、没有工单）→ stop m1 → 同上。
+	{
+		const s = eStopScenario("pos2");
+		try {
+			s.runtime.tracker.begin("m1");
+			const paused = await s.runtime.pauseWork("E 正例②");
+			assert(paused.ok && paused.pausedMembers.includes("m1"), `② 前置：m1 应被暂停：${JSON.stringify(paused)}`);
+			assert(s.runtime.tracker.get("m1")?.state === "interrupted", "② 前置：m1 应为 interrupted");
+
+			const stopped = await s.runtime.stopWork("m1");
+			assert(stopped.ok, `② stop m1 应成功：${JSON.stringify(stopped)}`);
+			const after = s.runtime.tracker.get("m1");
+			assert(after?.state === "idle" && after?.note === "已停止", `② talk-only 停后应 idle + 已停止，实际 ${JSON.stringify(after)}`);
+			assert(after && !("taskId" in after), `② taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 正例③：首轮唤醒失败（留下待重试记录）→ stop → 复位且待重试记录已删。
+	{
+		const s = eStopScenario("pos3");
+		try {
+			let failInserts = 1;
+			s.runtime.pool.insert = async (name, text) => {
+				s.inserts.push({ name, text });
+				if (failInserts > 0) {
+					failInserts -= 1;
+					throw new Error("temporary rack failure");
+				}
+				return "";
+			};
+			s.runtime.tracker.begin("m1");
+			const paused = await s.runtime.pauseWork("E 正例③");
+			assert(paused.ok && paused.pausedMembers.includes("m1"), `③ 前置：m1 应被暂停：${JSON.stringify(paused)}`);
+
+			await s.runtime.resumeWork();
+			assert(s.runtime.retryMembers.get("m1") === 1, `③ 前置：应留下 m1 的待重试记录（代次 1），实际 ${JSON.stringify([...s.runtime.retryMembers])}`);
+			assert(s.runtime.tracker.get("m1")?.state === "interrupted", `③ 前置：唤醒失败后 m1 应仍是 interrupted：${JSON.stringify(s.runtime.tracker.get("m1"))}`);
+
+			const stopped = await s.runtime.stopWork("m1");
+			assert(stopped.ok, `③ stop m1 应成功：${JSON.stringify(stopped)}`);
+			const after = s.runtime.tracker.get("m1");
+			assert(after?.state === "idle" && after?.note === "已停止", `③ 待重试成员停后应 idle + 已停止，实际 ${JSON.stringify(after)}`);
+			assert(s.runtime.retryMembers.size === 0, `③ 停后待重试记录必须清空，实际 ${JSON.stringify([...s.runtime.retryMembers])}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 正例④：暂停态 stop all → 全员 idle，三份暂停快照一起清空。
+	{
+		const s = eStopScenario("pos4");
+		try {
+			await s.runtime.createTask("w1", "写模块一");
+			await s.runtime.createTask("w2", "写模块二");
+			await Promise.all([s.started.w1.promise, s.started.w2.promise]);
+			const paused = await s.runtime.pauseWork("E 正例④");
+			assert(paused.ok && paused.pausedMembers.length === 2, `④ 前置：w1/w2 都应被暂停：${JSON.stringify(paused)}`);
+
+			const stopped = await s.runtime.stopWork("all");
+			assert(stopped.ok, `④ stop all 应成功：${JSON.stringify(stopped)}`);
+			for (const name of ["w1", "w2"]) {
+				const after = s.runtime.tracker.get(name);
+				assert(after?.state === "idle" && after?.note === "已停止", `④ stop all 后 ${name} 应 idle + 已停止，实际 ${JSON.stringify(after)}`);
+				assert(after && !("taskId" in after), `④ ${name} 的 taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`);
+			}
+			// stop all 走的是另一条分支（不经 prunePausedMembers），收尾不能漏。
+			assert(
+				s.runtime.pausedTasks.length === 0 && s.runtime.pausedTalkMembers.length === 0 && s.runtime.retryMembers.size === 0,
+				`④ stop all 后三份暂停快照必须清空，实际 ${JSON.stringify({ tasks: s.runtime.pausedTasks.length, talk: s.runtime.pausedTalkMembers.length, retry: s.runtime.retryMembers.size })}`,
+			);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 正例⑤：停完再 resume 不得误唤醒（insert 次数 0）。
+	{
+		const s = eStopScenario("pos5");
+		try {
+			await s.runtime.createTask("w1", "写模块一");
+			await s.started.w1.promise;
+			const paused = await s.runtime.pauseWork("E 正例⑤");
+			assert(paused.ok && paused.pausedMembers.includes("w1"), `⑤ 前置：应能暂停：${JSON.stringify(paused)}`);
+			await s.runtime.stopWork("w1");
+			s.inserts.length = 0;
+
+			const resumed = await s.runtime.resumeWork();
+			assert(resumed.ok, `⑤ resume 应成功：${JSON.stringify(resumed)}`);
+			assert(s.inserts.length === 0, `⑤ 停完后 resume 不得插入任何唤醒（应 0 次），实际 ${s.inserts.length}：${JSON.stringify(s.inserts)}`);
+			assert(resumed.resumedMembers.length === 0, `⑤ 不得报告已唤醒成员：${JSON.stringify(resumed.resumedMembers)}`);
+			assert(s.runtime.tracker.get("w1")?.state === "idle", `⑤ resume 不得把已停止的成员拉起来，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑥：只有历史 interrupted（进程重启无法对账）、无账本、无本次暂停快照 → stop 后仍 interrupted。
+	{
+		const s = eStopScenario("neg6");
+		try {
+			// 造「上一轮进程被杀」的遗留态：盘上写 interrupted，再按重启路径 hydrate 回内存。
+			const legacy = { name: "w1", state: "interrupted", note: "上一轮中断（进程重启，无法对账）", lastEventAt: Date.now() };
+			writeFileSync(statusFile(s.paths, "w1"), JSON.stringify(legacy));
+			s.runtime.tracker.drop("w1");
+			s.runtime.tracker.hydrate();
+			assert(s.runtime.tracker.get("w1")?.state === "interrupted", `⑥ 前置：w1 应接续盘上的历史 interrupted：${JSON.stringify(s.runtime.tracker.get("w1"))}`);
+			assert(
+				s.runtime.pausedTasks.length === 0 && s.runtime.pausedTalkMembers.length === 0 && s.runtime.retryMembers.size === 0,
+				"⑥ 前置：本次暂停快照必须全空",
+			);
+
+			const stopped = await s.runtime.stopWork("w1");
+			assert(stopped.ok, `⑥ stop w1 应成功：${JSON.stringify(stopped)}`);
+			const after = s.runtime.tracker.get("w1");
+			assert(after?.state === "interrupted", `⑥ 只有历史 interrupted 的成员不得被泛化复位，实际 ${JSON.stringify(after)}`);
+			assert(after?.note === "上一轮中断（进程重启，无法对账）", `⑥ 诊断文案必须原样保留，实际 ${JSON.stringify(after?.note)}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑦：只停同批中的 w2，手上仍有在途活的 w1 必须保持 interrupted，resume 后回升。
+	{
+		const s = eStopScenario("neg7");
+		try {
+			const t1 = await s.runtime.createTask("w1", "写模块一");
+			const t2 = await s.runtime.createTask("w2", "写模块二");
+			await Promise.all([s.started.w1.promise, s.started.w2.promise]);
+			const paused = await s.runtime.pauseWork("E 反例⑦");
+			assert(paused.ok && paused.pausedMembers.length === 2, `⑦ 前置：w1/w2 都应被暂停：${JSON.stringify(paused)}`);
+
+			const stopped = await s.runtime.stopWork("w2");
+			assert(stopped.ok, `⑦ stop w2 应成功：${JSON.stringify(stopped)}`);
+			const w2 = s.runtime.tracker.get("w2");
+			assert(w2?.state === "idle" && w2?.note === "已停止", `⑦ 被 stop 的 w2 应复位，实际 ${JSON.stringify(w2)}`);
+			// 停掉的工单会把报告摘掉（被上级取消时也一样）：报告还在盘上会被读成「已结算」，
+			// 这一步是重启会话来对账的真实前置，不删就等于让 w2 的残留把 w1 的恢复一起卡住。
+			rmSync(s.runtime.worktreeOf(t2.taskId)?.path ?? join(tmpdir(), "none"), { recursive: true, force: true });
+			updateTasks(s.paths, (tasks) => tasks.filter((task) => task.taskId !== t2.taskId));
+			rmSync(reportFile(s.paths, t2.taskId), { force: true });
+			s.runtime.pending.delete(t2.taskId);
+			// w1 也在暂停快照里，但它手上还有别的在途活（这次 stop 只清 w2 的），不得被判成「闲着」。
+			assert(s.runtime.tracker.get("w1")?.state === "interrupted", `⑦ 仍有在途账本的 w1 不得被复位，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`);
+			// 收尾只许动「本次真被停掉的那些人」：w1 的暂停快照必须原样留着，下一步 resume 才唤得醒他。
+			assert(
+				s.runtime.pausedTasks.some((task) => task.target === "w1"),
+				`⑦ 前置：w1 的暂停快照不得被 w2 的 stop 顺带摘掉，实际 ${JSON.stringify(s.runtime.pausedTasks.map((task) => task.target))}`,
+			);
+
+			// 恢复走的是同一份暂停快照：w1 该被排回回合，w2 已停掉不该再起。
+			s.started.w1 = Promise.withResolvers();
+			const resumed = await s.runtime.resumeWork();
+			assert(resumed.ok, `⑦ resume 应成功：${JSON.stringify(resumed)}`);
+			await s.started.w1.promise;
+			const w1After = s.runtime.tracker.get("w1");
+			assert(w1After?.state === "running", `⑦ 恢复后 w1 必须重新开工，实际 ${JSON.stringify(w1After)}`);
+			assert(w1After?.taskId === t1.taskId, `⑦ 恢复后 w1 应带回自己的 taskId，实际 ${JSON.stringify(w1After?.taskId)}`);
+			assert(s.runtime.tracker.get("w2")?.state === "idle", `⑦ 已停掉的 w2 不得被同一次恢复拉起来，实际 ${JSON.stringify(s.runtime.tracker.get("w2"))}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑦b：同一批里被 stop 的那位，账本上还挂着没被本次停活覆盖的在途记录 → 不得复位。
+	// 造法：停活已经 abort、账本还没清的窗口里补一条「崩溃遗留」账本（不在 tasks.json、也不在 pending），
+	// 它不在停活快照里，不会被「按身份精确删」带走 —— 停完仍挂在名下。
+	{
+		const s = eStopScenario("neg7b");
+		try {
+			await s.runtime.createTask("w1", "写模块一");
+			await s.started.w1.promise;
+			const paused = await s.runtime.pauseWork("E 反例⑦b");
+			assert(paused.ok && paused.pausedMembers.includes("w1"), `⑦b 前置：w1 应被暂停：${JSON.stringify(paused)}`);
+			const gate = Promise.withResolvers();
+			const entered = Promise.withResolvers();
+			s.runtime.pool.abort = async () => {
+				entered.resolve();
+				await gate.promise;
+			};
+			const stopping = s.runtime.stopWork("w1");
+			await entered.promise;
+			s.runtime.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-20261202132829-000000000000", {
+					taskId: "t-20261202132829-000000000000",
+					target: "w1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					assignerDepartment: "核心",
+					assignerGeneration: 1,
+					text: "崩溃前派下的另一条活",
+					state: "queued",
+					reportPath: reportFile(s.paths, "t-20261202132829-000000000000"),
+					createdAt: Date.now(),
+				});
+				markDirty();
+			});
+			gate.resolve();
+			const stopped = await stopping;
+			assert(stopped.ok, `⑦b stop w1 应成功：${JSON.stringify(stopped)}`);
+			assert(
+				s.runtime.assignedTasksOf("w1").some((rec) => rec.state === "active" || rec.state === "queued"),
+				`⑦b 前置：遗留账本记录应仍在，实际 ${JSON.stringify(s.runtime.assignedTasksOf("w1"))}`,
+			);
+			// 手上还有没停掉的活：复位成 idle 会让面板说「闲着」而实际还有单子挂着。
+			assert(
+				s.runtime.tracker.get("w1")?.state === "interrupted",
+				`⑦b 账本仍有在途记录的成员不得被复位，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`,
+			);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑧：待重试记录属于旧代（gen1），当前成员已是 gen2 → 不得拿旧记录复位新代。
+	{
+		const s = eStopScenario("neg8");
+		try {
+			const fired = await s.runtime.fire(["m1"]);
+			assert(fired.ok, `⑧ 前置：应能暂离 m1：${JSON.stringify(fired)}`);
+			const disk = loadTeam(s.paths);
+			hireMembers(disk, s.paths, [{ name: "m1", codename: "阿新", role: "manager", department: "core" }]);
+			saveTeam(s.paths, disk);
+			s.runtime.reload();
+			assert(s.runtime.team.members.m1?.generation === 2, `⑧ 前置：m1 应为第 2 代，实际 ${JSON.stringify(s.runtime.team.members.m1?.generation)}`);
+			// 旧代留下的待重试记录（值=1）与当前新代（2）不一致：那不是「新代被暂停过」。
+			s.runtime.retryMembers.set("m1", 1);
+			s.runtime.tracker.markPaused("m1");
+			assert(s.runtime.tracker.get("m1")?.state === "interrupted", "⑧ 前置：m1 应为 interrupted");
+
+			const stopped = await s.runtime.stopWork("m1");
+			assert(stopped.ok, `⑧ stop m1 应成功：${JSON.stringify(stopped)}`);
+			assert(
+				s.runtime.tracker.get("m1")?.state === "interrupted",
+				`⑧ 旧代待重试记录不得让新代被复位，实际 ${JSON.stringify(s.runtime.tracker.get("m1"))}`,
+			);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑨：正常在途（无暂停）的 stop 不回归：仍是「停下 + 空闲」，不得被写成暂停态。
+	// 备注文案归被停工单的结算管（`last task failed: cancelled` 或 `已停止`，看谁最后落笔），
+	// 这里只钉两条不会漂的：状态回 idle、暂停标记不得出现在没被暂停过的人身上。
+	{
+		const s = eStopScenario("neg9");
+		try {
+			await s.runtime.createTask("w1", "写模块一");
+			await s.started.w1.promise;
+			assert(s.runtime.tracker.get("w1")?.state === "running", `⑨ 前置：w1 应为 running，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`);
+
+			const stopped = await s.runtime.stopWork("w1");
+			assert(stopped.ok, `⑨ stop w1 应成功：${JSON.stringify(stopped)}`);
+			const after = s.runtime.tracker.get("w1");
+			assert(after?.state === "idle", `⑨ 正常在途 stop 应回 idle，实际 ${JSON.stringify(after)}`);
+			assert(after?.note !== "已暂停（等待 resume 恢复）", `⑨ 没被暂停过的成员不得留下暂停文案，实际 ${JSON.stringify(after?.note)}`);
+			assert(after && !("taskId" in after), `⑨ taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`);
+			assert(s.runtime.hasPausedTasks() === false, "⑨ 正常 stop 不得造出暂停快照");
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑫：两名 talk-only 暂停成员、都零账本，停活途中代号互换 —— 只有**实际被停的那位**可以复位，
+	// 另一位必须原样留在暂停名单里。这一条专门钉「以无活代替实际目标」：两位都过得了「没活可恢复」那
+	// 道闸，靠事后 `locate` 的并集会让两个人一起被剪掉。
+	{
+		const s = eStopScenario("neg12");
+		try {
+			s.runtime.tracker.begin("w1");
+			s.runtime.tracker.begin("w2");
+			const paused = await s.runtime.pauseWork("E 反例⑫");
+			assert(paused.ok && paused.pausedMembers.length === 2, `⑫ 前置：w1/w2 都应被暂停（talk-only）：${JSON.stringify(paused)}`);
+			assert(s.runtime.pausedTasks.length === 0, `⑫ 前置：本轮不应有在途任务快照：${JSON.stringify(s.runtime.pausedTasks.map((t) => t.target))}`);
+			assert(s.runtime.pausedTalkMembers.length === 2, `⑫ 前置：两位都应在 talk-only 快照里：${JSON.stringify(s.runtime.pausedTalkMembers)}`);
+			assert(locate(s.runtime.team, "阿一")?.name === "w1", "⑫ 前置：代号「阿一」此刻应指向 w1");
+
+			// 闸门挂在 roster 对 w1 的停活上：roster 已按请求这一刻的花名册解析出「这次停 w1」。
+			const halt = holdAbort(s.runtime, "w1");
+			const stopping = s.runtime.stopWork("阿一");
+			assert(await halt.reached(), "⑫ 前置：应能停在停 w1 的那次 abort 上");
+			// 另一个前台在同一窗口里把两人的代号对调：此后 locate('阿一') 指向 w2。
+			const disk = loadTeam(s.paths);
+			disk.members.w1.codename = "阿二";
+			disk.members.w2.codename = "阿一";
+			saveTeam(s.paths, disk);
+			halt.release();
+			const stopped = await stopping;
+			assert(stopped.ok, `⑫ stop 阿一 应成功：${JSON.stringify(stopped)}`);
+			s.runtime.reload();
+			assert(locate(s.runtime.team, "阿一")?.name === "w2", `⑫ 前置：await 之后代号应已指向 w2，实际 ${JSON.stringify(locate(s.runtime.team, "阿一")?.name)}`);
+
+			// 被停的 w1 复位成 idle，并从 talk-only 暂停名单里摘掉。
+			const w1After = s.runtime.tracker.get("w1");
+			assert(w1After?.state === "idle" && w1After?.note === "已停止", `⑫ 被停掉的 w1 应复位，实际 ${JSON.stringify(w1After)}`);
+			assert(!s.runtime.pausedTalkMembers.includes("w1"), `⑫ w1 应被摘出暂停名单，实际 ${JSON.stringify(s.runtime.pausedTalkMembers)}`);
+			// 代号新主人 w2 根本没被停：必须原样停在暂停态、仍留在名单里，否则下一次 resume 唤不醒它。
+			const w2After = s.runtime.tracker.get("w2");
+			assert(w2After?.state === "interrupted", `⑫ 未被停的 w2 不得被误复位，实际 ${JSON.stringify(w2After)}`);
+			assert(w2After?.note === "已暂停（等待 resume 恢复）", `⑫ w2 的暂停文案必须原样，实际 ${JSON.stringify(w2After?.note)}`);
+			assert(s.runtime.pausedTalkMembers.includes("w2"), `⑫ w2 必须仍在暂停名单里，实际 ${JSON.stringify(s.runtime.pausedTalkMembers)}`);
+			const resumed = await s.runtime.resumeWork();
+			assert(resumed.resumedMembers.includes("w2"), `⑫ 下一次 resume 必须仍能拾起 w2，实际 ${JSON.stringify(resumed.resumedMembers)}`);
+			assert(s.inserts.some((call) => call.name === "w2"), `⑫ 下一次 resume 必须给 w2 插唤醒消息，实际 ${JSON.stringify(s.inserts.map((c) => c.name))}`);
+		} finally {
+			s.cleanup();
+		}
+	// 反例⑩：停活途中（另一前台已把 w1 解雇并同名重招成第 2 代）→ 新代不得被这次 stop 认领。
+	{
+		const s = eStopScenario("neg10");
+		try {
+			await s.runtime.createTask("w1", "写模块一");
+			await s.runtime.createTask("w2", "写模块二");
+			await Promise.all([s.started.w1.promise, s.started.w2.promise]);
+			const paused = await s.runtime.pauseWork("E 反例⑩");
+			assert(paused.ok && paused.pausedMembers.length === 2, `⑩ 前置：w1/w2 都应被暂停：${JSON.stringify(paused)}`);
+			assert(s.runtime.tracker.get("w1")?.state === "interrupted", "⑩ 前置：w1 应为 interrupted");
+
+			// 闸门挂在 roster 复核之后、账本清理之前（花名册提交前最后一次读盘的位置）：这里正好是
+			// 「停活已在锁内跑过、runtime 还没开始收尾」的窗口，与真实并发换代的时间点一致。
+			const halt = holdAssignedTaskWrite(s.runtime);
+			const stopping = s.runtime.stopWork("w1");
+			assert(await halt.reached(), "⑩ 前置：应能停在停活锁内那一步");
+			// 另一个前台解雇 w1 并同名重招：盘上代次变 2，本进程内存仍是 1。
+			const before = loadTeam(s.paths);
+			fireMembers(before, s.paths, ["w1"]);
+			saveTeam(s.paths, before);
+			const after = loadTeam(s.paths);
+			hireMembers(after, s.paths, [{ name: "w1", codename: "阿新", role: "worker", department: "core" }]);
+			saveTeam(s.paths, after);
+			halt.release();
+			const stopped = await stopping;
+			assert(stopped.ok, `⑩ stop w1 应成功：${JSON.stringify(stopped)}`);
+			s.runtime.reload();
+
+			// 新代确实存在（否则下面只是在验旧代，等于空测）。
+			assert(s.runtime.team.members.w1?.generation === 2, `⑩ 前置：w1 应为第 2 代，实际 ${JSON.stringify(s.runtime.team.members.w1?.generation)}`);
+			// 新代从没被暂停过：既不得被写成 interrupted，也不得被这次旧代的 stop 写成「已停止」。
+			const w1After = s.runtime.tracker.get("w1");
+			assert(w1After?.state !== "idle", `⑩ 换代后的 w1 不得被这次 stop 复位成 idle，实际 ${JSON.stringify(w1After)}`);
+			assert(w1After?.note !== "已停止", `⑩ 换代后的 w1 不得被写成「已停止」，实际 ${JSON.stringify(w1After?.note)}`);
+			// 注：`interrupted` 本身按名字落在 status 文件上，换代后新代读到的仍是旧名的暂态 —— 那是另一条
+			// 按名复用的既有语义（C10 域），不归本单；这里只钉「本次 stop 不得把新代认领成已停止」。
+			// 同批里没被点名、也没被换代的那位必须原样停在暂停态（stop 只作用于被点名的成员）。
+			const w2After = s.runtime.tracker.get("w2");
+			assert(w2After?.state === "interrupted" && w2After?.note === "已暂停（等待 resume 恢复）", `⑩ w2 应保持暂停态，实际 ${JSON.stringify(w2After)}`);
+			// 旧代那条快照必须仍标着第 1 代：被改写成第 2 代就等于把新代认领成「暂停过」，
+			// 下一次 resume 会照着它去唤醒一个从没被暂停的人。
+			const w1Snap = s.runtime.pausedTasks.find((task) => task.target === "w1");
+			assert(w1Snap?.generation === 1, `⑩ 旧代快照的代次必须保持 1，实际 ${JSON.stringify(w1Snap && [w1Snap.target, w1Snap.generation])}`);
+			const resumed = await s.runtime.resumeWork();
+			assert(!resumed.resumedMembers.includes("w1"), `⑩ 下一次 resume 不得唤醒换代后的 w1，实际 ${JSON.stringify(resumed.resumedMembers)}`);
+			assert(!s.inserts.some((call) => call.name === "w1"), `⑩ 下一次 resume 不得给 w1 插入唤醒消息，实际 ${JSON.stringify(s.inserts.map((c) => c.name))}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑬：暂停快照属第 1 代，停活请求落在同名第 2 代身上（另一前台已把它解雇并同名重招）——
+	// 交集必须比代次，新代不得被旧代的暂停快照认领成「已停止」。
+	{
+		const s = eStopScenario("neg13");
+		try {
+			s.runtime.tracker.begin("w1");
+			const paused = await s.runtime.pauseWork("E 反例⑬");
+			assert(paused.ok && paused.pausedMembers.includes("w1"), `⑬ 前置：w1 应被暂停：${JSON.stringify(paused)}`);
+			assert(s.runtime.tracker.get("w1")?.state === "interrupted", "⑬ 前置：w1 应为 interrupted");
+			assert(s.runtime.pausedTalkMembers.includes("w1"), `⑬ 前置：w1 应在 talk-only 快照里：${JSON.stringify(s.runtime.pausedTalkMembers)}`);
+			// 另一个前台（本进程未 reload）把 w1 解雇并同名重招成第 2 代，代号沿用「阿一」。
+			const disk = loadTeam(s.paths);
+			fireMembers(disk, s.paths, ["w1"]);
+			saveTeam(s.paths, disk);
+			const next = loadTeam(s.paths);
+			hireMembers(next, s.paths, [{ name: "w1", codename: "阿一", role: "worker", department: "core" }]);
+			saveTeam(s.paths, next);
+			assert(s.runtime.team.members.w1?.generation === 1, `⑬ 前置：本进程内存仍应是第 1 代，实际 ${JSON.stringify(s.runtime.team.members.w1?.generation)}`);
+
+			const stopped = await s.runtime.stopWork("w1");
+			assert(stopped.ok, `⑬ stop w1 应成功：${JSON.stringify(stopped)}`);
+			s.runtime.reload();
+			assert(s.runtime.team.members.w1?.generation === 2, `⑬ 前置：盘上 w1 应是第 2 代，实际 ${JSON.stringify(s.runtime.team.members.w1?.generation)}`);
+			const fresh = s.runtime.tracker.get("w1");
+			assert(fresh?.state !== "idle", `⑬ 同名第 2 代 w1 不得被旧代的暂停快照复位成 idle，实际 ${JSON.stringify(fresh)}`);
+			assert(fresh?.note !== "已停止", `⑬ 同名第 2 代 w1 不得被写成「已停止」，实际 ${JSON.stringify(fresh?.note)}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
+	// 反例⑪：请求写代号，停活途中代号被改派给另一个人 → 必须按 roster 实际停掉的那位收尾，
+	// 不得按 await 后重解析的代号去 prune（那会删掉别人仍在等待 resume 的暂停快照）。
+	{
+		const s = eStopScenario("neg11");
+		try {
+			await s.runtime.createTask("w1", "写模块一");
+			await s.runtime.createTask("w2", "写模块二");
+			await s.runtime.createTask("w3", "写模块三");
+			await Promise.all([s.started.w1.promise, s.started.w2.promise, s.started.w3.promise]);
+			const paused = await s.runtime.pauseWork("E 反例⑪");
+			assert(paused.ok && paused.pausedMembers.length === 3, `⑪ 前置：w1/w2/w3 都应被暂停：${JSON.stringify(paused)}`);
+			// 请求用代号「阿二」，此刻 roster 会解析到 w2。
+			assert(locate(s.runtime.team, "阿二")?.name === "w2", "⑪ 前置：代号「阿二」此刻应指向 w2");
+
+			// 闸门挂在 roster 对 w2 的停活上：roster 已解析出「这次停 w2」，本进程还没走完 await。
+			const halt = holdAbort(s.runtime, "w2");
+			const stopping = s.runtime.stopWork("阿二");
+			assert(await halt.reached(), "⑪ 前置：应能停在停 w2 的那次 abort 上");
+			// 另一个前台只改代号：阿二 从 w2 名下摘走、改挂 w3（两人代次都不变）。
+			const disk = loadTeam(s.paths);
+			disk.members.w2.codename = "阿二汤";
+			disk.members.w3.codename = "阿二";
+			saveTeam(s.paths, disk);
+			halt.release();
+			const stopped = await stopping;
+			assert(stopped.ok, `⑪ stop 阿二 应成功：${JSON.stringify(stopped)}`);
+			s.runtime.reload();
+			assert(locate(s.runtime.team, "阿二")?.name === "w3", `⑪ 前置：await 之后代号应已指向 w3，实际 ${JSON.stringify(locate(s.runtime.team, "阿二")?.name)}`);
+
+			// 真被停活的是 w2：它必须复位成 idle + 「已停止」，且它的暂停快照被摘掉。
+			const w2After = s.runtime.tracker.get("w2");
+			assert(w2After?.state === "idle" && w2After?.note === "已停止", `⑪ 被停掉的 w2 应复位，实际 ${JSON.stringify(w2After)}`);
+			assert(!s.runtime.pausedTasks.some((task) => task.target === "w2"), `⑪ w2 的暂停快照应被摘掉，实际 ${JSON.stringify(s.runtime.pausedTasks.map((t) => t.target))}`);
+			// 代号新主人 w3 根本没被这次停活动过：状态与快照都必须原样留着，否则下一次 resume 唤不醒它。
+			const w3After = s.runtime.tracker.get("w3");
+			assert(w3After?.state === "interrupted", `⑪ 代号新主人 w3 不得被误复位，实际 ${JSON.stringify(w3After)}`);
+			assert(w3After?.note === "已暂停（等待 resume 恢复）", `⑪ w3 的暂停文案必须原样，实际 ${JSON.stringify(w3After?.note)}`);
+			assert(s.runtime.pausedTasks.some((task) => task.target === "w3"), `⑪ w3 的暂停快照不得被删，实际 ${JSON.stringify(s.runtime.pausedTasks.map((t) => t.target))}`);
+			const resumed = await s.runtime.resumeWork();
+			assert(resumed.resumedMembers.includes("w3"), `⑪ 下一次 resume 必须仍能拾起 w3，实际 ${JSON.stringify(resumed.resumedMembers)}`);
+		} finally {
+			s.cleanup();
+		}
+	}
+
 	}
 });
