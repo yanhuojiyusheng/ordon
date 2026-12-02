@@ -2,7 +2,7 @@ import { upOf } from "../prompts/roles.js";
 import { authorize, locate } from "../team/authz.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
-import type { QueuedFollowUp } from "./followup-batch.js";
+import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { formatDuration } from "./metrics.js";
 import {
 	messageFrom,
@@ -83,12 +83,25 @@ export class DeliveryController {
 	}
 
 	flushFollowUps(owner: string): boolean {
-		const flushed = this.host.followUpBatcher.flush(owner);
-		if (!flushed) return false;
 		if (owner === "boss") {
-			this.host.options.deliverToBoss(flushed.text, "queue");
+			// boss 侧有两个来源：reload 带回来的重放队列（先）与常规缓冲（后）。
+			// 两者必须合成**一次**交付：常规队列的合并契约（`\n\n---\n\n` 拼接、一次投递）
+			// 对重放条目同样成立，拆成多条投递会把一次合并变成一个消息洪流。
+			const replayed = this.host.takeReplayedBoss();
+			const flushed = this.host.followUpBatcher.flush("boss");
+			if (replayed.length === 0 && !flushed) return false;
+			const payload = mergeFollowUpTexts([...replayed, ...(flushed?.items ?? [])]);
+			// `deliverToBoss` 明确返回 false 才说明前台已不可达：此时两条来源都要按原序回填，
+			// 否则出队的条目彻底丢失（旧实现无条件 return true 正是这个坑）。
+			if (this.host.options.deliverToBoss(payload, "queue") === false) {
+				this.host.restoreReplayedBoss(replayed);
+				if (flushed) for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry);
+				return false;
+			}
 			return true;
 		}
+		const flushed = this.host.followUpBatcher.flush(owner);
+		if (!flushed) return false;
 		const recipient = this.host.reload().members[owner];
 		const department = recipient?.department ?? flushed.items[0]?.department;
 		const toHandover = () => {

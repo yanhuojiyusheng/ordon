@@ -40,6 +40,8 @@ import { isStaffRole, type Member, type Team } from "../team/types.js";
 import {
 	acknowledgeHandover,
 	backlog as handoverBacklog,
+	departmentOfVacated,
+	loadHandover,
 	push as pushHandover,
 	readHandover,
 	renderHandover,
@@ -55,6 +57,9 @@ import {
 	writeDepartmentArchive,
 } from "./suspend.js";
 import { readTasks, updateTasks, type PendingTask } from "./task-journal.js";
+
+/** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
+const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
 
 /**
  * 停活前的「派活账本身份快照」。
@@ -74,6 +79,8 @@ interface StoppedAssigned {
  * 团队编制、审批、暂离/召回与部门交接控制器。
  */
 export class RosterController {
+	/** `preserveFollowUps` 只允许在停机时落盘一次。 */
+	private followUpsPreserved = false;
 	private readonly host: RuntimeHost;
 
 	constructor(host: RuntimeHost) {
@@ -128,6 +135,54 @@ export class RosterController {
 		const team = this.host.reload();
 		const name = team.departments.find((dept) => dept.name === department)?.manager;
 		return name && !this.host.stoppingMembers.has(name) ? team.members[name] : undefined;
+	}
+
+	/**
+	 * 停机前把缓冲里尚未投出的 follow-up 落盘，**只入库、不触发任何投递**。
+	 *
+	 * 分界线：这段只在「存储」侧工作——不调 `queueHandover`（它开头就 `if (closing || stopped) return`，
+	 * 停机中一定白做）、不调 `announceToBoss` / `emitViz` / `deliverHandover`（关闸后不得再唤醒任何人）。
+	 * 回放留给下次启动时的现任部长侧 `deliverHandover`。
+	 */
+	preserveFollowUps(): void {
+		// 重入保护：`stop()` 之后再被调一次不应该二次落盘。
+		if (this.followUpsPreserved) return;
+		this.followUpsPreserved = true;
+		const book = (() => {
+			try {
+				return loadHandover(this.host.paths);
+			} catch {
+				return undefined;
+			}
+		})();
+		for (const owner of this.host.followUpBatcher.owners()) {
+			const items = this.host.followUpBatcher.take(owner);
+			if (items.length === 0) continue;
+			// boss 的缓冲有专用通道（reload handoff 的 cwd+sessionId 精确匹配），不在这里落盘。
+			if (owner === "boss") {
+				for (const item of items) this.host.followUpBatcher.enqueue(owner, item);
+				continue;
+			}
+			const department = this.host.team.members[owner]?.department
+				|| items[0]?.department
+				|| (book ? departmentOfVacated(book, owner) : undefined);
+			// 只对真部门落盘：直属 boss 的成员 / `general` 这类历史别名没有交接簿可写，
+			// 写进去只会变成永远没人回放的黑洞。
+			if (!department || LEGACY_DIRECT_NAMES.has(department)) continue;
+			for (const item of items) {
+				try {
+					pushHandover(this.host.paths, department, {
+						kind: item.kind ?? "receipt",
+						from: item.from ?? "?",
+						to: owner,
+						...(item.taskId ? { taskId: item.taskId } : {}),
+						text: item.text,
+					});
+				} catch (error) {
+					this.host.onWarning(`停机时保存「${department}」的待交接消息失败：${(error as Error).message}`);
+				}
+			}
+		}
 	}
 
 	replayHandovers(): void {

@@ -10,6 +10,7 @@ import { StewardViewController, ViewFeed, type SnapshotSource } from "../tui/vie
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
+import type { QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
@@ -424,6 +425,8 @@ const reloadState = globalThis as typeof globalThis & {
 		plan: PlanEntry;
 		viewOpen?: boolean;
 		bossTiming?: { totalActiveMs: number; lastEventAt: number; priorRunMs: number };
+		/** 关闸时还没投出的 boss follow-up 原始条目。 */
+		bossBuffer?: QueuedFollowUp[];
 	};
 };
 
@@ -572,8 +575,10 @@ export default function (pi: ExtensionAPI) {
 						// steer = 立即插进当前回合；queue/auto 默认等本轮结束再给（紧急情况由运行时切 steer）。
 						pi.sendUserMessage(text, { deliverAs: delivery === "steer" ? "steer" : "followUp" });
 					} catch {
-						// 没有收件人（会话已关闭/切换）：丢掉这条回复，别让后台任务崩掉进程。
+						// 没有收件人（会话已关闭/切换）：不假装投出——运行时据此把这条退回缓冲，等下次能投时再试。
+						return false;
 					}
+					return true;
 				},
 				onChange: () => {
 					ui?.refresh();
@@ -636,6 +641,18 @@ export default function (pi: ExtensionAPI) {
 				ui.attach();
 			}
 			active.resumeTasks(handoff.tasks);
+			// 回灌必须在 resumeTasks 之后：先恢复任务才决定要不要再补回执，否则回执可能在任务真正恢复前就投给 boss。
+			active.restoreBossBuffer(handoff.bossBuffer ?? []);
+			// reload 之后不会再有任何外部事件来触发结算，重放只能由扩展自己排一次：
+			// `queueMicrotask` 排在本轮钩子（含 resumeTasks 的回执写入）之后，不依赖外部再发
+			// 消息，也不用 `setTimeout` 那种不确定延迟（后者还会拖住单测进程）。
+			queueMicrotask(() => {
+				try {
+					active.flushReplayedBoss();
+				} catch {
+					// 会话正被拆掉时投递失败属正常，条目仍在重放队列里等下一次机会。
+				}
+			});
 			if (handoff.bossTiming) {
 				viewFeed.hydrateBossTiming(handoff.bossTiming);
 			}
@@ -709,6 +726,9 @@ export default function (pi: ExtensionAPI) {
 			},
 			viewOpen: Boolean(viewController?.isOpen),
 			bossTiming,
+			// 缓冲里还没投出的 follow-up：取走并置空（不 flush），同会话重建时按原条目回灌，
+			// 这样「关闸后 boss 的缓冲」不会随 runtime 一起蒸发。
+			bossBuffer: runtime.takeBossBuffer(),
 		} : undefined;
 		const previous = detachRuntime();
 		lastCtx = undefined;
@@ -919,6 +939,7 @@ export default function (pi: ExtensionAPI) {
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 		}
 		// boss 运行期间暂存的多条 follow-up 在本轮结算时一次性合并投递（显示格式保持不变）。
+		// reload 带回来的重放条目已并在同一次 `flushFollowUps` 里，这里只有一条投递路径。
 		if (!event.aborted && runtime?.flushFollowUps("boss")) {
 			cancelBossWait();
 			return;

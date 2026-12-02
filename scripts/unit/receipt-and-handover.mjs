@@ -297,4 +297,260 @@ await check("交接：部长离任后成员汇报进交接档，不是掉进空�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+// ---------------------------------------------------------------- 关机期 follow-up 缓冲：存储与回放分离（F 单）
+await check("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会话 reload 回放且不丢不重", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const install = (await load("extension/steward.js")).default;
+	// 重放与常规条目共用同一次合并交付，断言直接复用产品的合并函数（而不是手写拼接串）。
+	const { mergeFollowUpTexts } = await load("workflow/followup-batch.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-f-buffer-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(
+			team,
+			paths,
+			[
+				{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
+				{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			],
+			hireMembers,
+		);
+		alignDepartments(team);
+		saveTeam(paths, team);
+
+		// 抓扩展内部造出来的运行时实例：ensureRuntime 只在命令/工具路径触发，光 session_start 拿不到。
+		const started = [];
+		const originalStart = StewardRuntime.prototype.start;
+		StewardRuntime.prototype.start = function patched(...args) {
+			started.push(this);
+			return originalStart.apply(this, args);
+		};
+
+		const ctxFor = (sessionId) => ({
+			cwd: dir,
+			hasUI: false,
+			ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c, t) => t } },
+			sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+		});
+		// 造一个只注册钩子的假 pi；`dead` 时 sendUserMessage 抛错 = 前台不可达。
+		// 等待扩展自己排的两级 microtask 结算（`queueMicrotask` 里还会 await 投递）。
+		const microtaskBoundary = async () => {
+			for (let round = 0; round < 3; round += 1) await new Promise((r) => setImmediate(r));
+		};
+		const makePi = (sent, dead) => {
+			const handlers = new Map();
+			const pi = {
+				on: (name, fn) => handlers.set(name, fn),
+				registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+				registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+				registerShortcut: () => {},
+				appendEntry: () => {},
+				sendUserMessage: (text) => {
+					if (dead.value) throw new Error("no active session");
+					sent.push(text);
+				},
+			};
+			return { handlers, pi };
+		};
+
+		try {
+			// ---- 1) 部长缓冲：停机时原样落进 docs 交接簿，且不得趁机投递 ----
+			// @segment-1
+			const sent1 = [];
+			const { handlers: h1, pi: pi1 } = makePi(sent1, { value: false });
+			install(pi1);
+			await h1.get("session_start")({ reason: "startup" }, ctxFor("sess-f"));
+			await h1.get("cmd:steward")("status", ctxFor("sess-f"));
+			const rt1 = started.at(-1);
+			assert(rt1, "应能拿到扩展内部的运行时实例");
+			rt1.followUpBatcher.enqueue("m1", { text: "给部长的待办回执", kind: "receipt", from: "阿一", to: "m1" });
+			await h1.get("session_shutdown")({ reason: "quit" }, ctxFor("sess-f"));
+			const docsItems = handoverModule.loadHandover(paths).departments["docs"]?.items ?? [];
+			assert(docsItems.length === 1, `停机时部长缓冲必须落进 docs 交接簿，实际 ${docsItems.length}`);
+			assert(docsItems[0].text === "给部长的待办回执", `落盘正文必须原样：${JSON.stringify(docsItems[0].text)}`);
+			assert(docsItems[0].to === "m1" && docsItems[0].from === "阿一", `落盘要保留收发双方：${JSON.stringify(docsItems[0])}`);
+			assert(sent1.length === 0, `落盘期间不得投递任何消息：${JSON.stringify(sent1)}`);
+
+			// ---- 2) boss 缓冲：只随同会话 reload 走 handoff，不落交接簿 ----
+			// @segment-2
+			const sent2 = [];
+			const { handlers: h2, pi: pi2 } = makePi(sent2, { value: false });
+			install(pi2);
+			await h2.get("session_start")({ reason: "startup" }, ctxFor("sess-f"));
+			await h2.get("cmd:steward")("status", ctxFor("sess-f"));
+			const rt2 = started.at(-1);
+			rt2.followUpBatcher.enqueue("boss", { text: "待投回执：w1 已完成" });
+			rt2.followUpBatcher.enqueue("boss", { text: "待投回执：w2 已完成" });
+			assert(rt2.followUpBatcher.count("boss") === 2, "boss 缓冲应先压着 2 条");
+			await h2.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-f"));
+			const handoff = globalThis.__piStewardReload;
+			assert(handoff && Array.isArray(handoff.bossBuffer) && handoff.bossBuffer.length === 2, `reload handoff 应带上 boss 缓冲：${JSON.stringify(handoff?.bossBuffer)}`);
+			assert(handoff.bossBuffer.map((item) => item.text).join("|") === "待投回执：w1 已完成|待投回执：w2 已完成", "handoff 里的正文必须原样且保序");
+			assert(!(handoverModule.loadHandover(paths).departments["@boss"]?.items.length ?? 0), "boss 缓冲不得落进交接簿");
+
+			// ---- 3) 同会话重建：只靠真实 reload，无任何后续事件也投出一次（B）----
+			// @segment-3
+			const sent3 = [];
+			const { handlers: h3, pi: pi3 } = makePi(sent3, { value: false });
+			install(pi3);
+			await h3.get("session_start")({ reason: "reload" }, ctxFor("sess-f"));
+			// 只等扩展自己排的那次 microtask 结算；**不**调 agent_settled、不喂任何 input。
+			await microtaskBoundary();
+			const rt3 = started.at(-1);
+			assert(sent3.length === 1, `reload 后无后续事件也必须投出恰好一次，实际 ${sent3.length}：${JSON.stringify(sent3)}`);
+			// 重放条目与常规条目走同一次合并交付（`followup-batch.ts` 的既有合并契约）。
+			assert(sent3[0] === mergeFollowUpTexts([{ text: "待投回执：w1 已完成" }, { text: "待投回执：w2 已完成" }]), `重放必须按合并契约投原文：${JSON.stringify(sent3[0])}`);
+			assert(!/补任交接|原部长离任|发件人\s*[?？]/.test(sent3[0]), "boss 回放不得套用交接渲染头行");
+			assert(rt3.followUpBatcher.count("boss") === 0, "投出后常规缓冲应清空");
+			assert(rt3.takeReplayedBoss().length === 0, "投出后重放队列应清空");
+			// 再补一次真实结算：两支队列都空就必须返回 false，不得重复投第二遍。
+			await h3.get("agent_settled")({ aborted: false }, ctxFor("sess-f"));
+			await microtaskBoundary();
+			assert(sent3.length === 1, `结算时两支队列皆空，不得重复投递，实际 ${sent3.length}`);
+
+			// ---- 2b) 重放队列必须活到 `session_shutdown` 的 takeBossBuffer：不能被 stopScheduling 清掉 ----
+			// @segment-2b
+			const sent2b = [];
+			const { handlers: h2b, pi: pi2b } = makePi(sent2b, { value: false });
+			install(pi2b);
+			await h2b.get("session_start")({ reason: "startup" }, ctxFor("sess-f-2b"));
+			await h2b.get("cmd:steward")("status", ctxFor("sess-f-2b"));
+			const rt2b = started.at(-1);
+			rt2b.followUpBatcher.enqueue("boss", { text: "常规待投甲" });
+			rt2b.followUpBatcher.enqueue("boss", { text: "常规待投乙" });
+			rt2b.restoreBossBuffer([{ text: "重放待投" }]);
+			// 模拟「重放那次 queueMicrotask 还没跑 / 投递失败」：条目仍在重放队列里。
+			assert(rt2b.takeReplayedBoss().length === 1, "前置：重放队列应有 1 条");
+			rt2b.restoreBossBuffer([{ text: "重放待投" }]);
+			await h2b.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-f-2b"));
+			const handoff2b = globalThis.__piStewardReload;
+			assert(handoff2b && Array.isArray(handoff2b.bossBuffer), `2b reload handoff 应带 bossBuffer：${JSON.stringify(handoff2b?.bossBuffer)}`);
+			// 顺序：重放队列在时间上更早，`takeBossBuffer()` 把它排在常规缓冲之前。
+			assert(handoff2b.bossBuffer.map((item) => item.text).join("|") === "重放待投|常规待投甲|常规待投乙", `2b stopScheduling 不得清掉重放队列，实际 ${JSON.stringify(handoff2b.bossBuffer.map((item) => item.text))}`);
+			assert(sent2b.length === 0, `2b 停机期间不得投递：${JSON.stringify(sent2b)}`);
+			delete globalThis.__piStewardReload;
+
+			// ---- 4) 前台不可达：条目必须退回缓冲等下次，不许静默丢弃 ----
+			// @segment-4
+			const dead = { value: true };
+			const wait = () => new Promise((r) => setTimeout(r, 30));
+			const { handlers: h5, pi: pi5 } = makePi(sent3, dead);
+			install(pi5);
+			await h5.get("session_start")({ reason: "startup" }, ctxFor("sess-f"));
+			await h5.get("cmd:steward")("status", ctxFor("sess-f"));
+			const rt5 = started.at(-1);
+			rt5.followUpBatcher.enqueue("boss", { text: "投不出去的回执" });
+			await h5.get("agent_settled")({ aborted: false }, ctxFor("sess-f"));
+			await wait();
+			assert(rt5.followUpBatcher.count("boss") === 1, `投递失败时条目必须留在缓冲，实际 ${rt5.followUpBatcher.count("boss")}`);
+			dead.value = false;
+			await h5.get("agent_settled")({ aborted: false }, ctxFor("sess-f"));
+			await wait();
+			// 第 3 段已投出 1 条（合并后），这里补投的那条是第 2 条。
+			assert(rt5.followUpBatcher.count("boss") === 0 && sent3.length === 2, `恢复可达后应补投成功：缓冲 ${rt5.followUpBatcher.count("boss")} / 已收 ${sent3.length}`);
+
+			// ---- 5) 异 session 的同 cwd reload 不得消费别人的缓冲 ----
+			// @segment-5
+			rt5.followUpBatcher.enqueue("boss", { text: "不该被别的会话吃掉" });
+			await h5.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-f"));
+			delete globalThis.__piStewardReload;
+			const sent4 = [];
+			const { handlers: h6, pi: pi6 } = makePi(sent4, { value: false });
+			install(pi6);
+			await h6.get("session_start")({ reason: "reload" }, ctxFor("sess-f-other"));
+			await h6.get("cmd:steward")("status", ctxFor("sess-f-other"));
+			const rt6 = started.at(-1);
+			await h6.get("agent_settled")({ aborted: false }, ctxFor("sess-f-other"));
+			await wait();
+			assert(rt6.followUpBatcher.count("boss") === 0, `异会话不得消费别人的缓冲，实际 ${rt6.followUpBatcher.count("boss")}`);
+			assert(sent4.length === 0, `异会话不该收到任何回放，实际 ${JSON.stringify(sent4)}`);
+			// ---- 6) 重放条目必须并进常规队列的**同一次**合并交付，不得按条拆投 ----
+			// @segment-6
+			const sent6 = [];
+			const { handlers: h7, pi: pi7 } = makePi(sent6, { value: false });
+			install(pi7);
+			await h7.get("session_start")({ reason: "startup" }, ctxFor("sess-f-merge"));
+			await h7.get("cmd:steward")("status", ctxFor("sess-f-merge"));
+			const rt7 = started.at(-1);
+			rt7.restoreBossBuffer([{ text: "重放一" }, { text: "重放二" }]);
+			rt7.followUpBatcher.enqueue("boss", { text: "常规三" });
+			assert(rt7.flushFollowUps("boss") === true, "重放与常规都有条目时应投出并返回 true");
+			await wait();
+			assert(sent6.length === 1, `重放与常规必须合成一次交付，实际 ${sent6.length}：${JSON.stringify(sent6)}`);
+			assert(sent6[0] === mergeFollowUpTexts([{ text: "重放一" }, { text: "重放二" }, { text: "常规三" }]), `必须按原序合并：${JSON.stringify(sent6[0])}`);
+			assert(rt7.followUpBatcher.count("boss") === 0 && rt7.takeReplayedBoss().length === 0, "投出后两支队列都要清空");
+
+			// 6b) 前台不可达时两支队列必须各自按原序回填，恢复后仍是一次合并交付。
+			const deadMerge = { value: true };
+			const { handlers: h8, pi: pi8 } = makePi(sent6, deadMerge);
+			install(pi8);
+			await h8.get("session_start")({ reason: "startup" }, ctxFor("sess-f-merge"));
+			await h8.get("cmd:steward")("status", ctxFor("sess-f-merge"));
+			const rt8 = started.at(-1);
+			rt8.restoreBossBuffer([{ text: "重放甲" }, { text: "重放乙" }]);
+			rt8.followUpBatcher.enqueue("boss", { text: "常规丙" });
+			assert(rt8.flushFollowUps("boss") === false, "前台不可达时必须返回 false");
+			assert(rt8.takeReplayedBoss().length === 2 && rt8.followUpBatcher.count("boss") === 1, "失败后两支队列都要回填");
+			rt8.restoreBossBuffer([{ text: "重放甲" }, { text: "重放乙" }]);
+			deadMerge.value = false;
+			const sent6Before = sent6.length;
+			assert(rt8.flushFollowUps("boss") === true, "恢复可达后应投出");
+			await wait();
+			assert(sent6.length === sent6Before + 1, `恢复可达后应只补投一次，实际 +${sent6.length - sent6Before}`);
+			assert(sent6.at(-1) === mergeFollowUpTexts([{ text: "重放甲" }, { text: "重放乙" }, { text: "常规丙" }]), `回填后必须保序合并：${JSON.stringify(sent6.at(-1))}`);
+			// ---- 7) 合并投递：常规 3 条 + 重放 2 条只投一次；失败重填不互相污染 ----
+			// 用 `deliverToBoss` 桩计数真实调用，断言「只调一次」而不是只看正文。
+			const delivered7 = [];
+			const sent7 = [];
+			const dead7 = { value: true };
+			const { handlers: h9, pi: pi9 } = makePi(sent7, dead7);
+			install(pi9);
+			await h9.get("session_start")({ reason: "startup" }, ctxFor("sess-f-ratio"));
+			await h9.get("cmd:steward")("status", ctxFor("sess-f-ratio"));
+			const rt9 = started.at(-1);
+			const countDeliver = () => {
+				const original = rt9.options.deliverToBoss;
+				let calls = 0;
+				rt9.options.deliverToBoss = (text, delivery) => {
+					calls += 1;
+					delivered7.push(text);
+					return dead7.value ? false : original.call(rt9.options, text, delivery);
+				};
+				return () => calls;
+			};
+			const readCalls = countDeliver();
+			const regular7 = [{ text: "常规一" }, { text: "常规二" }, { text: "常规三" }];
+			const replayed7 = [{ text: "重放一" }, { text: "重放二" }];
+			rt9.restoreBossBuffer(replayed7);
+			for (const item of regular7) rt9.followUpBatcher.enqueue("boss", item);
+			const payload7 = mergeFollowUpTexts([...replayed7, ...regular7]);
+			assert(rt9.flushFollowUps("boss") === false, "前台不可达时必须返回 false");
+			assert(readCalls() === 1, `两条来源必须只调一次 deliverToBoss，实际 ${readCalls()}`);
+			assert(delivered7[0] === payload7, `payload 必须重放在前、常规在后并按 --- 连接：${JSON.stringify(delivered7[0])}`);
+			assert(delivered7[0].split("\n\n---\n\n").length === 5, "payload 应是 5 条正文");
+			// 失败重填：重放条回重放队列、常规条回常规队列，各自保序。
+			// （`takeReplayedBoss` 会清空，所以只取一次存下来再断言。）
+			const keptReplayed7 = rt9.takeReplayedBoss();
+			assert(keptReplayed7.length === 2 && rt9.followUpBatcher.count("boss") === 3, `失败后两支队列必须各自回填：重放 ${keptReplayed7.length} / 常规 ${rt9.followUpBatcher.count("boss")}`);
+			assert(keptReplayed7.map((item) => item.text).join("|") === "重放一|重放二", `重放条必须原序回填：${JSON.stringify(keptReplayed7.map((item) => item.text))}`);
+			rt9.restoreReplayedBoss(keptReplayed7);
+			dead7.value = false;
+			assert(rt9.flushFollowUps("boss") === true, "恢复可达后应投出");
+			assert(readCalls() === 2, `恢复后应只再调一次，实际 ${readCalls()}`);
+			assert(delivered7[1] === delivered7[0], `重填后 payload 必须与失败那次逐字相同：${JSON.stringify(delivered7[1])}`);
+			assert(rt9.followUpBatcher.count("boss") === 0 && rt9.takeReplayedBoss().length === 0, "投出后两支队列都要清空");
+		} finally {
+			// 每个装出来的运行时都带定时器（状态心跳/poll），一个不停就会吊住整条单测进程不退。
+			for (const rt of started) {
+				try { rt.stop(); } catch { /* 已停过就算了 */ }
+			}
+			StewardRuntime.prototype.start = originalStart;
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---- 暂离与召回：解雇 = 暂离，30 分钟窗口，整部门解散 ----

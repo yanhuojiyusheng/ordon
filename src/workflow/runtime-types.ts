@@ -116,8 +116,9 @@ export interface StewardRuntimeOptions {
 	sessionId?: string;
 	/** 审批申请写盘后调用。undefined 表示暂不处理。 */
 	requestHireApproval?: (request: HireRequest, signal: AbortSignal) => Promise<boolean | undefined>;
-	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。 */
-	deliverToBoss: (text: string, delivery?: BossDelivery) => void;
+	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。
+	 *  返回 `false` 表示前台已不可达（会话关闭/切换）；`void` 或 `true` 都按投出处理。 */
+	deliverToBoss: (text: string, delivery?: BossDelivery) => boolean | void;
 	/** 状态或团队发生变化时的钩子，用于刷面板。 */
 	onChange?: () => void;
 	/** 可选：可视化事件回调（消息路由、成员活跃度与入职/暂离动画），runtime 不碰 UI。 */
@@ -251,6 +252,9 @@ export interface RuntimeHost {
 		existing?: WorktreeRecord,
 	): ReturnType<WorktreeCoordinator["isolateFor"]>;
 	deliverBossDirect(text: string, urgent: boolean): void;
+	/** 取出重放队列（供 `flushFollowUps` 合并投递）；失败时用 `restoreReplayedBoss` 原序回填。 */
+	takeReplayedBoss(): QueuedFollowUp[];
+	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void;
 	announceToBoss(text: string, urgent?: boolean): void;
 	deliverReceipt(
 		route: string,

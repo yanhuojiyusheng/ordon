@@ -75,4 +75,14 @@ export class FollowUpBatcher {
 	clear(): void {
 		this.queues.clear();
 	}
+
+	/**
+	 * 当前有缓冲的上级名（boss 与现任部长混在同一张表里）。
+	 *
+	 * 停机保存缓冲时需要逐个 owner 取原文落盘，`flush` 会把多条拼成一段文本、丢掉
+	 * `kind/from/taskId` 结构，所以这里只暴露名字，内容仍由调用方用 `take` 原样取走。
+	 */
+	owners(): string[] {
+		return [...this.queues.keys()];
+	}
 }

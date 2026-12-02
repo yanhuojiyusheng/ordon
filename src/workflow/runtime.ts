@@ -26,7 +26,7 @@ import {
 import type { VizEvent } from "../tui/view/types.js";
 import { formatTaskBrief, type TaskBrief } from "./brief.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
-import { FollowUpBatcher } from "./followup-batch.js";
+import { FollowUpBatcher, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
@@ -127,6 +127,13 @@ export class StewardRuntime {
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
 	private readonly followUpBatcher = new FollowUpBatcher();
+	/**
+	 * reload 带回来、还没投出的 boss follow-up。
+	 *
+	 * 刻意**不**和常规缓冲共用队列：常规队列靠 `flush` 合并交付是既有契约，而重放条目
+	 * 在会话刚重建时就要出队，两者混在一起会让常规条目被按条拆投、失败回填后又被重复 flush。
+	 */
+	private replayedBoss: QueuedFollowUp[] = [];
 	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
 	private teamStatKey: string | undefined;
 	private approvalStatKey: string | undefined;
@@ -289,6 +296,8 @@ export class StewardRuntime {
 			isolationVerdict: (target, forceIsolate) => rt.isolationVerdict(target, forceIsolate),
 			isolateFor: (taskId, target, verdict, existing) => rt.isolateFor(taskId, target, verdict, existing),
 			deliverBossDirect: (text, urgent) => rt.delivery.deliverBossDirect(text, urgent),
+			takeReplayedBoss: () => rt.takeReplayedBoss(),
+			restoreReplayedBoss: (items) => rt.restoreReplayedBoss(items),
 			announceToBoss: (text, urgent) => rt.announceToBoss(text, urgent),
 			deliverReceipt: (route, text, meta) => rt.deliverReceipt(route, text, meta),
 			deliverMemberDirect: (route, text, meta) => rt.delivery.deliverMemberDirect(route, text, meta),
@@ -455,6 +464,9 @@ export class StewardRuntime {
 	}
 
 	private stopScheduling(): void {
+		// 第一行、早于 `stopped/closing` 置位：落盘路径绕过 `queueHandover`（它两个标志都挡），
+		// 后置就会变成白做功。
+		this.roster.preserveFollowUps();
 		this.stopped = true;
 		this.closing = true;
 		this.paused = false;
@@ -465,6 +477,9 @@ export class StewardRuntime {
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
 		this.followUpBatcher.clear();
+		// 重放队列**不清**：常规队列有 `preserveFollowUps()` 转交接簿，它没有等价物，
+		// 必须在清空之前先由 `session_shutdown` 的 `takeBossBuffer()` 带走（reload 分支）。
+		// quit 分支当下仍会丢掉它，属后续单范围。
 		this.cancelTasks();
 		// 关闭时结算在跑时长，保留成员的运行状态供重启恢复。
 		this.tracker.flushActiveDurations();
@@ -1164,6 +1179,38 @@ export class StewardRuntime {
 
 	flushFollowUps(owner: string): boolean {
 		return this.delivery.flushFollowUps(owner);
+	}
+
+	/**
+	 * 取走 boss 还没投出的原始条目（取后清空）。停机时交给 reload handoff 落盘。
+	 *
+	 * 重放队列里的条目比常规缓冲更早，按时间顺序排在前面。
+	 */
+	takeBossBuffer(): QueuedFollowUp[] {
+		const replayed = this.replayedBoss;
+		this.replayedBoss = [];
+		return [...replayed, ...this.followUpBatcher.take("boss")];
+	}
+
+	/** 把 reload handoff 带回的条目放进重放队列（顺序不变），等会话重建后的那一次投递。 */
+	restoreBossBuffer(items: readonly QueuedFollowUp[]): void {
+		this.replayedBoss = [...this.replayedBoss, ...items];
+	}
+
+	/** 重放队列的取出与回填；投递语义在 `DeliveryController.flushFollowUps` 里统一处理。 */
+	takeReplayedBoss(): QueuedFollowUp[] {
+		const replayed = this.replayedBoss;
+		this.replayedBoss = [];
+		return replayed;
+	}
+
+	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void {
+		this.replayedBoss = [...this.replayedBoss, ...items];
+	}
+
+	/** 会话重建后的一次重放投递：与常规 flush 同一套语义（合并、失败回填、成功清队）。 */
+	flushReplayedBoss(): boolean {
+		return this.flushFollowUps("boss");
 	}
 
 	checkBossWait(
