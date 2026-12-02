@@ -30,7 +30,7 @@ const FOCUS_LINE_MAX = 2_000;
  * 真正想知道的是它到底在跑什么。
  */
 export function describeTool(tool: string, args: unknown): string {
-	const a = (args ?? {}) as Record<string, unknown>;
+	const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
 	const pick = (...keys: string[]): string | undefined => {
 		for (const key of keys) {
 			const value = a[key];
@@ -38,6 +38,10 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		return undefined;
 	};
+	const pickArray = (key: string): unknown[] => (Array.isArray(a[key]) ? a[key] : []);
+	const pickNum = (key: string): number | undefined =>
+		typeof a[key] === "number" && Number.isFinite(a[key]) ? a[key] : undefined;
+
 	let detail: string | undefined;
 	switch (tool) {
 		case "bash":
@@ -68,8 +72,132 @@ export function describeTool(tool: string, args: unknown): string {
 			}
 			break;
 		}
-		default:
-			detail = pick("task", "text", "name", "prompt");
+		case "create_task": {
+			const target = pick("target");
+			const body = pick("task", "text");
+			const isolate = a.isolate === true ? " [隔离]" : "";
+			detail = [target ? `→ ${target}` : undefined, body].filter(Boolean).join(": ") + isolate;
+			detail = detail.trim() || undefined;
+			break;
+		}
+		case "talk": {
+			const target = pick("target");
+			const body = pick("text", "task");
+			detail = [target ? `→ ${target}` : undefined, body].filter(Boolean).join(": ") || undefined;
+			break;
+		}
+		case "finish_task": {
+			const taskId = pick("taskId");
+			const outcome = a.outcome === "cancelled" ? "取消" : a.outcome === "done" ? "结单" : undefined;
+			const summary = pick("summary");
+			detail = [taskId, outcome, summary].filter(Boolean).join(" ") || undefined;
+			break;
+		}
+		case "hire": {
+			const members = pickArray("members")
+				.map((item) => {
+					if (!item || typeof item !== "object") return undefined;
+					const m = item as Record<string, unknown>;
+					const name = typeof m.name === "string" ? m.name.trim() : "";
+					const codename = typeof m.codename === "string" ? m.codename.trim() : "";
+					if (codename && name && codename !== name) return `${codename}(${name})`;
+					return codename || name || undefined;
+				})
+				.filter((v): v is string => Boolean(v));
+			if (members.length > 0) detail = members.join("、");
+			break;
+		}
+		case "fire": {
+			const names = pickArray("names")
+				.filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
+				.map((v) => v.trim());
+			if (names.length > 0) detail = names.join("、");
+			break;
+		}
+		case "recall": {
+			const target = pick("target", "name");
+			detail = target ? (a.department === true ? `--dept ${target}` : target) : undefined;
+			break;
+		}
+		case "wait": {
+			const mode = pick("mode");
+			const tasks = pickArray("tasks")
+				.filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
+				.map((v) => v.trim());
+			const seconds = pickNum("seconds");
+			const parts = [
+				mode,
+				tasks.length > 0 ? `[${tasks.join(",")}]` : undefined,
+				seconds !== undefined ? `${seconds}s` : undefined,
+			].filter(Boolean);
+			if (parts.length > 0) detail = parts.join(" ");
+			break;
+		}
+		case "worktree": {
+			const action = pick("action");
+			const taskId = pick("taskId");
+			detail = [action, taskId].filter(Boolean).join(" ") || undefined;
+			break;
+		}
+		case "board": {
+			const action = pick("action");
+			const content = pick("content", "text");
+			detail = [action, content].filter(Boolean).join(" ") || undefined;
+			break;
+		}
+		case "notes": {
+			const target = pick("target", "name");
+			const content = pick("content", "text");
+			detail = [target ? `→ ${target}` : undefined, content].filter(Boolean).join(": ") || undefined;
+			break;
+		}
+		case "get_task": {
+			detail = pick("taskId", "section");
+			break;
+		}
+		case "propose_plan": {
+			const task = pick("task");
+			const mCount = pickArray("members").length;
+			const sCount = pickArray("steps").length;
+			const counts = mCount || sCount ? `(${mCount}人/${sCount}步)` : undefined;
+			detail = [task, counts].filter(Boolean).join(" ") || undefined;
+			break;
+		}
+		case "department": {
+			const action = pick("action");
+			const name = pick("name", "department");
+			const manager = pick("manager");
+			detail = [action, name, manager ? `(${manager})` : undefined].filter(Boolean).join(" ") || undefined;
+			break;
+		}
+		case "report": {
+			const kind = pick("kind");
+			const taskId = pick("taskId");
+			const body = pick("text", "summary");
+			detail = [kind, taskId, body].filter(Boolean).join(" ") || undefined;
+			break;
+		}
+		case "pause":
+			detail = pick("reason");
+			break;
+		default: {
+			detail = pick("target", "taskId", "action", "task", "text", "name", "prompt", "query", "url", "path");
+			if (!detail) {
+				const pairs: string[] = [];
+				for (const [k, v] of Object.entries(a)) {
+					if (pairs.length >= 2) break;
+					if (typeof v === "string" && v.trim()) {
+						pairs.push(`${k}=${v.trim()}`);
+					} else if (typeof v === "number" || typeof v === "boolean") {
+						pairs.push(`${k}=${v}`);
+					} else if (Array.isArray(v) && v.length > 0) {
+						const scalars = v.filter((item) => typeof item === "string" || typeof item === "number");
+						if (scalars.length > 0) pairs.push(`${k}=[${scalars.slice(0, 3).join(",")}]`);
+					}
+				}
+				if (pairs.length > 0) detail = pairs.join(" ");
+			}
+		}
 	}
 	if (!detail) return tool;
 	return `${tool} ${collapseWhitespace(detail).slice(0, TOOL_DETAIL_MAX)}`;

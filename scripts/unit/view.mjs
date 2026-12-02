@@ -522,12 +522,18 @@ await check("view/persistence：流水线持久化到项目 timeline.jsonl，重
 				content: [
 					{ type: "text", text: "第一段调研结论\n准备拆活给阿岩" },
 					{ type: "toolCall", name: "bash", arguments: { command: "export SECRET=top-secret" } },
+					{ type: "toolCall", name: "create_task", arguments: { target: "w1", task: "修复缓存" } },
 				],
 			},
 		},
 	]);
 	const bossSnap = feed2.bossSnapshot({ inMode: true, cost: 0, tokens: 0 });
-	assert(bossSnap.recent.includes("第一段调研结论") && bossSnap.recent.includes("▸ bash"), `boss 历史输出应恢复文字与工具名：${JSON.stringify(bossSnap.recent)}`);
+	assert(
+		bossSnap.recent.includes("第一段调研结论")
+		&& bossSnap.recent.includes("▸ bash")
+		&& bossSnap.recent.includes("▸ create_task → w1: 修复缓存"),
+		`boss 历史输出应恢复文字、脱敏 shell 工具名与安全协作工具参数：${JSON.stringify(bossSnap.recent)}`,
+	);
 	assert(!bossSnap.recent.join("\n").includes("top-secret"), "boss 历史工具参数不得被还原");
 
 	// clearHistory 应清空内存历史。

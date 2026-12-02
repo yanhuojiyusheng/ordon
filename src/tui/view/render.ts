@@ -530,8 +530,10 @@ function drawMemberCard(
 		}
 		const line = outputLines[i];
 		if (!line) continue;
+		const isTool = line.startsWith("$ ") || line.startsWith("▸ ");
 		const isLast = i === outputLines.length - 1 && member.state === "running";
-		canvas.drawText(innerX, ry, line, isLast ? palette.style("text") : palette.style("dim"), innerW, true, palette.ascii);
+		const lineStyle = isTool ? palette.style("accent") : isLast ? palette.style("text") : palette.style("dim");
+		canvas.drawText(innerX, ry, line, lineStyle, innerW, true, palette.ascii);
 	}
 
 	// 底栏：worktree / taskId / 费用 / 火花线（宽屏）。
@@ -881,12 +883,14 @@ function drawDetailPane(
 	const start = Math.max(0, rawLogs.length - logRows - clampedScroll);
 	const slice = rawLogs.slice(start, start + logRows);
 	for (let i = 0; i < slice.length; i++) {
+		const text = slice[i]!;
+		const isTool = text.startsWith("▸ ") || text.startsWith("$ ");
 		const isLatest = clampedScroll === 0 && i === slice.length - 1;
 		canvas.drawText(
 			innerX,
 			curY + i,
-			slice[i]!,
-			isLatest ? palette.style("text") : palette.style("dim"),
+			text,
+			isTool ? palette.style("accent") : isLatest ? palette.style("text") : palette.style("dim"),
 			innerW,
 			true,
 			palette.ascii,

@@ -20,6 +20,27 @@ const BUBBLE_TTL_MS = 3_000;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
+/** 历史回放时可安全还原参数摘要的非 shell 工具白名单（严守 M13：bash/codemode 等绝不还原历史参数）。 */
+const SAFE_HYDRATE_ARG_TOOLS = new Set([
+	"create_task",
+	"talk",
+	"finish_task",
+	"hire",
+	"fire",
+	"recall",
+	"wait",
+	"worktree",
+	"get_task",
+	"propose_plan",
+	"department",
+	"pause",
+	"resume",
+	"read",
+	"write",
+	"edit",
+	"ls",
+	"find",
+]);
 
 const VALID_MESSAGE_KINDS = new Set<ViewMessageKind>([
 	"assign",
@@ -232,8 +253,11 @@ export class ViewFeed {
 						if (line.trim()) lines.push(bound(line));
 					}
 				} else if (block.type === "toolCall" && typeof block.name === "string" && block.name.trim()) {
-					// M13：只保留工具名，不还原可能含敏感信息的历史参数。
-					lines.push(`▸ ${block.name.trim()}`);
+					const toolName = block.name.trim();
+					// M13：shell/脚本类工具只保留工具名，不还原可能含敏感信息的历史参数；协作与路径类工具展示可读摘要。
+					const rawArgs = block.arguments ?? block.args ?? block.input;
+					const desc = SAFE_HYDRATE_ARG_TOOLS.has(toolName) ? describeTool(toolName, rawArgs) : toolName;
+					lines.push(`▸ ${desc}`);
 				}
 			}
 		}

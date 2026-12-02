@@ -315,6 +315,26 @@ await check("工具详情：压成一行人话（否则面板只有 `bash` 两�
 	const long = describeTool("bash", { command: "x".repeat(200) });
 	assert(long.length <= 66, `详情要截断，实际 ${long.length} 字`);
 	assert(!long.includes("\n"), "换行要压成空格");
+	assert(
+		describeTool("create_task", { target: "w1", task: "重构登录页", isolate: true }) === "create_task → w1: 重构登录页 [隔离]",
+		describeTool("create_task", { target: "w1", task: "重构登录页", isolate: true }),
+	);
+	assert(
+		describeTool("finish_task", { taskId: "T-12", outcome: "done", summary: "验收通过" }) === "finish_task T-12 结单 验收通过",
+		describeTool("finish_task", { taskId: "T-12", outcome: "done", summary: "验收通过" }),
+	);
+	assert(
+		describeTool("hire", { members: [{ name: "w1", codename: "阿岩" }, { name: "w2", codename: "小李" }] }) === "hire 阿岩(w1)、小李(w2)",
+		describeTool("hire", { members: [{ name: "w1", codename: "阿岩" }, { name: "w2", codename: "小李" }] }),
+	);
+	assert(
+		describeTool("wait", { mode: "all", tasks: ["T-1", "T-2"] }) === "wait all [T-1,T-2]",
+		describeTool("wait", { mode: "all", tasks: ["T-1", "T-2"] }),
+	);
+	assert(
+		describeTool("worktree", { action: "merge", taskId: "T-12" }) === "worktree merge T-12",
+		describeTool("worktree", { action: "merge", taskId: "T-12" }),
+	);
 });
 
 await check("聚焦：switch 后保留段落和代码缩进，工具开始后不重复输出", async () => {

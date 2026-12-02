@@ -860,7 +860,8 @@ export default function (pi: ExtensionAPI) {
 
 	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
 	pi.on("tool_execution_start", (event) => {
-		viewFeed.onBossToolStart(event.toolName, event.args);
+		const rawArgs = event.args ?? (event as { input?: unknown }).input;
+		viewFeed.onBossToolStart(event.toolName, rawArgs);
 	});
 	pi.on("tool_execution_end", (event) => {
 		if (event.toolName === "talk" && !event.isError) bossAwaitingReply = true;
