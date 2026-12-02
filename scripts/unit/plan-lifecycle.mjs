@@ -148,3 +148,140 @@ await check("M9：当前分支没草案时，/steward plan 只读展示已确认
 	assert(runtime.draftPhase === "idle", "看历史计划不等于重新确认计划");
 	runtime.stop();
 });
+
+// ---------------------------------------------------------------- 建单#2：同任务重 start 保住草案
+// 缺陷：草案期按 Esc「继续聊」后再 /steward start <同一任务文字>，setTask 无条件 restoreDraft(undefined)
+// 把内存草案清空，随后的 session reload 只能从分支 entry 读到 undefined ⇒ /steward plan 报「还没有草案」。
+// 断言矩阵按「实测值 vs 期望」逐条打印，②④⑦ 是最容易被改回去的三条。
+const D2_DRAFT = {
+	members: [{ name: "w1", codename: "阿岩", responsibility: "建登录页" }],
+	steps: [{ title: "建页面", owner: "w1" }],
+	acceptance: "能登录",
+};
+const d2state = (rt) => `${rt.draftPhase}/${rt.currentDraft ? "有草案" : "无草案"}/${rt.currentTask ?? "-"}`;
+
+await check("建单#2：同任务重 start 保住草案、换任务/回切/取消/已确认都不复活、清空任务回 idle", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-d2-"));
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	// ① start A（草案期，无草案）
+	runtime.setTask("加登录页");
+	const s1 = d2state(runtime);
+	assert(runtime.draftPhase === "drafting" && runtime.currentDraft === undefined, `① start A 应是 drafting/无草案，实际 ${s1}`);
+	// 交草案（Esc「继续聊」= 草案留在内存，没有确认）
+	const staged = runtime.stageDraft(D2_DRAFT);
+	assert(staged.ok, `① 草案应能暂存：${staged.ok ? "" : staged.message}`);
+	// ② 同一任务再 start：草案必须保住
+	runtime.setTask("加登录页");
+	const s2 = d2state(runtime);
+	console.log(`  ② 同任务重 start：实测 ${s2}（期望 drafting/有草案/加登录页）`);
+	assert(runtime.draftPhase === "drafting" && runtime.currentDraft !== undefined, `② 同任务重 start 必须保住草案，实际 ${s2}`);
+	assert(runtime.currentTask === "加登录页", `② 任务文字不该被改，实际 ${runtime.currentTask}`);
+	// ③ 换任务：清空
+	runtime.setTask("加注册页");
+	console.log(`  ③ 换任务：实测 ${d2state(runtime)}（期望 drafting/无草案/加注册页）`);
+	assert(runtime.currentDraft === undefined && runtime.currentTask === "加注册页", `③ 换任务必须清空草案，实际 ${d2state(runtime)}`);
+	// ④ A→B→A 同文字：不复活
+	runtime.setTask("加登录页");
+	console.log(`  ④ A→B→A：实测 ${d2state(runtime)}（期望 drafting/无草案/加登录页）`);
+	assert(runtime.currentDraft === undefined, `④ 切回同一文字不能复活旧草案，实际 ${d2state(runtime)}`);
+	// ⑥ 全新 idle 直接接 A：不复活
+	const runtime3 = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime3.setTask("加登录页");
+	console.log(`  ⑥ idle→A：实测 ${d2state(runtime3)}（期望 drafting/无草案/加登录页）`);
+	assert(runtime3.draftPhase === "drafting" && runtime3.currentDraft === undefined, `⑥ idle 接活不该凭空有草案，实际 ${d2state(runtime3)}`);
+	// ⑦ 已确认后同任务重 start：不复活
+	runtime3.stageDraft(D2_DRAFT);
+	const ok = runtime3.confirmDraft();
+	assert(ok.ok, `⑦ 草案应能确认：${ok.ok ? "" : ok.message}`);
+	runtime3.setTask("加登录页");
+	console.log(`  ⑦ 已确认后同任务重 start：实测 ${d2state(runtime3)}（期望 drafting/无草案/加登录页）`);
+	assert(runtime3.draftPhase === "drafting" && runtime3.currentDraft === undefined, `⑦ 已确认后同任务重 start 不能复活旧草案，实际 ${d2state(runtime3)}`);
+	// ⑤ cancel 后同文字重 start：不复活
+	const runtime2 = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime2.setTask("加登录页");
+	runtime2.stageDraft(D2_DRAFT);
+	runtime2.cancelDraft();
+	runtime2.setTask("加登录页");
+	console.log(`  ⑤ cancel 后重 start：实测 ${d2state(runtime2)}（期望 drafting/无草案/加登录页）`);
+	assert(runtime2.draftPhase === "drafting" && runtime2.currentDraft === undefined, `⑤ cancel 后同文字重 start 不能复活草案，实际 ${d2state(runtime2)}`);
+	// ⑩ 清空任务：idle
+	runtime3.setTask(undefined);
+	console.log(`  ⑩ 清空任务：实测 ${d2state(runtime3)}（期望 idle/无草案/-）`);
+	assert(runtime3.draftPhase === "idle" && runtime3.currentDraft === undefined, `⑩ 清空任务应回 idle，实际 ${d2state(runtime3)}`);
+	// ⑪ 同一任务连敲 3 次：草案一直在
+	const runtime4 = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime4.setTask("加登录页");
+	runtime4.stageDraft(D2_DRAFT);
+	for (let round = 1; round <= 3; round++) {
+		runtime4.setTask("加登录页");
+		const text = runtime4.currentDraft?.steps[0]?.title;
+		console.log(`  ⑪ 第 ${round} 次重 start：实测 ${d2state(runtime4)}`);
+		assert(runtime4.currentDraft !== undefined && text === "建页面", `⑪ 第 ${round} 次重 start 草案必须仍在，实际 ${d2state(runtime4)}`);
+	}
+	for (const rt of [runtime, runtime2, runtime3, runtime4]) rt.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("建单#2：/steward start 真实命令路径——同任务重 start 后分支 entry 仍带草案（reload 才读得回）", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const handlers = new Map();
+	const branch = [];
+	const notes = [];
+	const fakePi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+		appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
+		sendMessage: () => {},
+		sendUserMessage: () => {},
+	};
+	install(fakePi);
+	const dir = mkdtempSync(join(tmpdir(), "steward-d2cmd-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const ctx = {
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			confirm: async () => true,
+			notify: (text) => notes.push(text),
+			// 草案弹窗：Esc「继续聊」
+			custom: () => new Promise((resolve) => resolve("refine")),
+			input: async () => undefined,
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+		},
+		sessionManager: { getBranch: () => branch, getSessionId: () => "sess-d2", getEntries: () => branch },
+	};
+	const cmd = (args) => handlers.get("cmd:steward")(args, ctx);
+	const reload = async () => {
+		await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
+		await handlers.get("session_start")({ type: "session_start", reason: "reload" }, ctx);
+	};
+	const head = () => branch.at(-1)?.data;
+	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+	await cmd("start 加登录页");
+	assert(head()?.phase === "drafting" && head()?.draft === undefined, `首条 start 的 entry 不该带草案：${JSON.stringify(head())}`);
+	const propose = handlers.get("tool:propose_plan");
+	const params = { members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", responsibility: "建登录页" }], steps: [{ title: "建页面", owner: "w1" }], acceptance: "能登录" };
+	const proposed = await propose.execute("p1", params, undefined, undefined, ctx);
+	assert(proposed.details?.decision === "refine", `草案弹窗应走「继续聊」：${JSON.stringify(proposed.details)}`);
+	assert(head()?.phase === "drafting" && head()?.draft !== undefined, `Continue 之后 entry 应带草案：${JSON.stringify(head())}`);
+	// 同任务再 start：branch 尾 entry 必须仍带草案（否则 reload 读不回来）
+	await cmd("start 加登录页");
+	assert(head()?.phase === "drafting" && head()?.draft !== undefined, `同任务重 start 后 entry 必须带草案，实际 ${JSON.stringify({ phase: head()?.phase, hasDraft: Boolean(head()?.draft) })}`);
+	await reload();
+	notes.length = 0;
+	await cmd("plan");
+	const shown = notes.join("\n");
+	assert(shown.includes("任务：加登录页") && shown.includes("建页面") && shown.includes("验收：能登录"), `reload 后 /steward plan 应读到草案全文，实际 ${JSON.stringify(shown)}`);
+	// 收尾：真 shutdown，别把 runtime 的定时器留给后面的用例。
+	await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+	rmSync(dir, { recursive: true, force: true });
+});

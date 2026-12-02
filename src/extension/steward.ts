@@ -226,7 +226,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// 否则任务会被送进上次 switch 的那个成员）。
 			runtime.focusOn(undefined);
 			runtime.setTask(task);
-			deps.writePlanEntry?.({ draft: undefined, phase: "drafting", task });
+			// 同一任务重接到活时，草案正文仍留在内存（setTask 刚刚保住），分支 entry 也要跟着带上，
+			// 否则下面 session reload 只能从 entry 读回 undefined；换任务时内存已清空，这里自然是 undefined。
+			deps.writePlanEntry?.({ draft: runtime.currentDraft, phase: "drafting", task });
 			ui.enter(task);
 			return;
 		}
@@ -234,7 +236,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			runtime.focusOn(undefined);
 			const task = restText || undefined;
 			runtime.setTask(task);
-			deps.writePlanEntry?.({ draft: undefined, phase: task ? "drafting" : "idle", task });
+			deps.writePlanEntry?.({ draft: runtime.currentDraft, phase: task ? "drafting" : "idle", task });
 			ui.enter(task);
 			return;
 		}

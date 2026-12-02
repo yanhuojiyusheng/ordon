@@ -1900,7 +1900,13 @@ export class StewardRuntime {
 			writeRepoSkeleton(this.paths);
 			clearFacts(this.paths);
 		}
-		this.restoreDraft(undefined, task ? "drafting" : "idle", task);
+		const next = task?.trim() ? task.trim() : undefined;
+		// 同一任务重 start（草案期按 Esc「继续聊」又敲了一遍 /steward start）要保住内存草案，
+		// 否则随后的 session reload 只能从分支 entry 读到 undefined。
+		// 只在「还是草案期」时保留：已确认 / 已取消 / 换任务都不能把旧草案复活。
+		const sameTask = Boolean(next) && next === (this.currentTask ?? "").trim();
+		const keep = sameTask && this.draftPhase === "drafting" ? this.currentDraft : undefined;
+		this.restoreDraft(keep, next ? "drafting" : "idle", next);
 	}
 
 	async sayFocused(text: string): Promise<TalkResult> {
