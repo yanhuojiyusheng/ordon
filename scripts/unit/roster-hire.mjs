@@ -537,3 +537,25 @@ await check("会话文件：部门召回整批恢复后每个成员的绑定与�
 		runtime.stop();
 	}
 });
+
+await check("会话文件：分目录路径 sessions/a/2.jsonl 不误判为占用数字成员 2 的扁平路径，且成员名 sessions 回退推导正确", async () => {
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { resolveStewardRoot } = await load("rack/rack-protocol.js");
+	const { dir, paths } = freshProject("session-numeric-name");
+	const numFlat = join(paths.sessions, "2.jsonl");
+	const aCanonical = join(paths.sessions, "a", "2.jsonl");
+	writeFileSync(numFlat, '{"type":"session","note":"MEMBER-2-HISTORY"}\n');
+	await seedRecallTeam(paths, dir, [], {
+		2: recallMember("2", "二号", 1, numFlat),
+		a: recallMember("a", "甲", 2, aCanonical),
+		"a.2": recallMember("a.2", "点甲", 1, join(paths.sessions, "a.2", "1.jsonl")),
+	});
+	const loaded = loadTeam(paths);
+	assert(loaded.members["2"].sessionFile === numFlat, `成员 2 不应被 sessions/a/2.jsonl 误伤，实际 ${loaded.members["2"].sessionFile}`);
+	assert(loaded.members.a.sessionFile === aCanonical, `成员 a 保持分目录路径，实际 ${loaded.members.a.sessionFile}`);
+	assert(
+		resolveStewardRoot({ sessionFile: join(paths.sessions, "sessions", "1.jsonl"), cwd: dir }) === paths.root,
+		"成员名恰好为 sessions 时分目录回退仍应指回 stewardRoot",
+	);
+});

@@ -133,6 +133,20 @@ export function replyRoute(pending: PendingTask | undefined, team: Team): "boss"
 	return assigner;
 }
 
+/** 零宽集合：U+200B 零宽空格、U+200C 零宽非连接符、U+200D 零宽连接符、U+2060 词连接符（BOM 已被 trim 剥掉）。 */
+const INVISIBLE = /[\u200b\u200c\u200d\u2060]/gu;
+
+/**
+ * 正文里有没有可见字符。
+ *
+ * `String.prototype.trim()` 只剥 Unicode 空白（空格、制表、换行…），零宽字符不在它的集合里：
+ * `"\u200b".trim()` 仍是 `"\u200b"`。这里先剥零宽再 trim，**只用来判空**，不改正文本身
+ * （夹杂零宽的合法正文落盘必须逐字节保留原字符）。
+ */
+export function hasVisibleText(text: string): boolean {
+	return text.replace(INVISIBLE, "").trim().length > 0;
+}
+
 /**
  * 运行时子控制器（Roster / Delivery / Tasks）与 `StewardRuntime` 主壳共享的受控上下文。
  *

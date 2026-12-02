@@ -15,6 +15,7 @@ import { appendTaskMetric, usageDelta } from "./metrics.js";
 import { renderFullPlanDetail, renderPlanStepDetail } from "./plan.js";
 import { makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
+	hasVisibleText,
 	messageFrom,
 	type AssignedTaskRecord,
 	type FinishTaskResult,
@@ -244,16 +245,20 @@ export class TaskController {
 				this.host.concurrentTasks.delete(taskId);
 			}
 			if (!sameGeneration) continue;
-			void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId)).catch(() => {});
-			resumed += 1;
+			try {
+				void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId)).catch(() => {});
+				resumed += 1;
+			} catch (error) {
+				this.host.onWarning(`恢复任务 ${taskId} 失败：${(error as Error).message}`);
+			}
 		}
 		return resumed;
 	}
 
 	async sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult> {
 		this.host.reload();
+		if (!hasVisibleText(text)) return { ok: false, message: "talk 内容不能为空" };
 		const cleanText = text.trim();
-		if (!cleanText) return { ok: false, message: "talk 内容不能为空" };
 		const verdict = authorize(this.host.team, { from, action: "talk", target: targetRaw });
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "talk refused" };
 
@@ -1065,8 +1070,10 @@ export class TaskController {
 
 	/** 撤掉本条的内存占位（pending / concurrentTasks），只撤自己那一份，不碰成员队列。 */
 	private releaseQueueSlot(taskId: string, pending: QueuedTask): void {
-		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
-		this.host.concurrentTasks.delete(taskId);
+		if (this.host.pending.get(taskId) === pending) {
+			this.host.pending.delete(taskId);
+			this.host.concurrentTasks.delete(taskId);
+		}
 		pending.cancellation.abort();
 	}
 

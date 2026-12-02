@@ -1213,6 +1213,26 @@ await check("M14：零宽字符正文与笔记按「可见字符」判空，夹�
 			const sentMixed = await note(mixedNote);
 			assert(sentMixed.viz.length === 1 && sentMixed.viz[0].to === "w2", "夹杂零宽的笔记应产生一条 note 事件");
 			assert(readFileSync(notePath, "utf8").startsWith(mixedNote), `delegate 笔记的正文也必须逐字节保留零宽，实际 ${JSON.stringify(readFileSync(notePath, "utf8"))}`);
+
+			// f) sendTalk 与 sayFocused（含 waiting 状态）同样按可见字符判空，不向成员推送纯零宽消息。
+			let inserted = 0;
+			rt.pool.insert = async () => {
+				inserted += 1;
+				return "";
+			};
+			const talkRes = await rt.sendTalk("boss", "w1", "\u200b\u200d");
+			assert(!talkRes.ok && talkRes.message.includes("不能为空"), `sendTalk 应拒绝纯零宽输入：${JSON.stringify(talkRes)}`);
+			rt.focusOn("w1");
+			rt.tracker.start("w1", task.taskId);
+			rt.tracker.observe("w1", { kind: "waiting" });
+			let focusRejected = "";
+			try {
+				await rt.sayFocused("\u200b\u2060");
+			} catch (error) {
+				focusRejected = error.message;
+			}
+			assert(focusRejected.includes("任务正文不能为空"), `waiting 状态下 sayFocused 也应拒绝纯零宽输入：${JSON.stringify(focusRejected)}`);
+			assert(inserted === 0, `被拒的纯零宽消息不得触发 pool.insert，实际 ${inserted}`);
 		} finally {
 			rt.stop();
 		}

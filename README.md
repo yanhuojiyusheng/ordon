@@ -198,7 +198,7 @@ worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff �
 - 建议：跑不可信的活（外部仓库、陌生 prompt）时放进容器/一次性 clone；重要分支先提交再派活，出事能用 `git diff` 看清并回滚。
 - 想收紧时改 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS`（reviewer/manager 去掉 `bash`）——代价是审查只能读、不能跑测试。
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
-- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`，重招的第 2 代起是 `sessions/<name>/<代次>.jsonl`）。
+- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`，重招的第 2 代起是 `<name>.<代次>.jsonl`，与成员名同形时让位到 `sessions/<name>/<代次>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
 - 部门是**常驻编制**，不是一次任务的分组：成员归属跨任务保留，部门成员由部长管理，部长空缺时部门进入「待补任」状态（离任期间的回执与汇报按部门落盘，补任或召回后按序交接）。
 

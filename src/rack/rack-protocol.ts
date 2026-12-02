@@ -17,8 +17,10 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
 	if (typeof input.stewardRoot === "string" && input.stewardRoot.trim()) return input.stewardRoot.trim();
 	if (typeof input.sessionFile === "string" && input.sessionFile.trim()) {
 		const parent = dirname(input.sessionFile);
-		if (basename(parent) === "sessions") return dirname(parent);
-		return dirname(dirname(parent));
+		const grandParent = dirname(parent);
+		if (basename(grandParent) === "sessions") return dirname(grandParent);
+		if (basename(parent) === "sessions") return grandParent;
+		return dirname(grandParent);
 	}
 	return join(input.cwd, ".pi", "steward");
 }

@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { withStateLock } from "./lock.js";
 
 /**
@@ -225,6 +225,12 @@ function shadowIdentity(owners: SessionOwners, name: string, generation: number)
  * `strict` 时把退位记录里可能出现的下一代替次也算进去：新人入册时用严格口径
  * （不确定就让位），已记下旧路径的老成员用宽松口径（无硬证不搬家，免得丢历史）。
  */
+function isFlatSessionStem(filePath: string | undefined, stem: string): boolean {
+	if (!filePath || basename(filePath) !== stem) return false;
+	const parent = dirname(filePath);
+	return basename(parent) === "sessions" && basename(dirname(parent)) !== "sessions";
+}
+
 function stemTaken(owners: SessionOwners, ownName: string, stem: string, strict: boolean): boolean {
 	const others: Array<{ who: string; member: { generation?: number; sessionFile?: string } }> = [];
 	for (const [key, member] of Object.entries(owners.members)) {
@@ -234,7 +240,7 @@ function stemTaken(owners: SessionOwners, ownName: string, stem: string, strict:
 		if (entry.name !== ownName) others.push({ who: entry.name, member: entry.member });
 	}
 	for (const { who, member } of others) {
-		if (member.sessionFile?.endsWith(`/${stem}`)) return true;
+		if (isFlatSessionStem(member.sessionFile, stem)) return true;
 		if (legacySessionStem(who, member.generation ?? 1) === stem) return true;
 		// 在岗的别人还有下一代：它将来也要落在这个 namespace 里，现在占了就埋雷。
 		if (strict && legacySessionStem(who, (member.generation ?? 1) + 1) === stem) return true;

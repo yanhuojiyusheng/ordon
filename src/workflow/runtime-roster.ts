@@ -46,7 +46,8 @@ import {
 	vacate as vacateDepartment,
 	type HandoverItem,
 } from "./handover.js";
-import type { HireInput, HireResult, QueuedTask, RuntimeHost } from "./runtime-types.js";import {
+import type { HireInput, HireResult, QueuedTask, RuntimeHost } from "./runtime-types.js";
+import {
 	type ArchiveFile,
 	type ArchiveTask,
 	readReportDigest,
