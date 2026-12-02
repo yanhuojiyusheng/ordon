@@ -353,6 +353,92 @@ def display_width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
 
+# 状态条里的任务名不是用户原文，而是 boss 在 `propose_plan` 里写的 `task`
+# （`src/workflow/plan.ts:127 normalizeDraft` → `src/workflow/plan-state.ts:119 this.task = task`
+# → `src/tui/ui.ts:455 runtime.currentTask`），boss 会改写措辞
+# （`修复 README 里的错字` 写成 `修复 README.md 里的错字`），所以判据不能拿固定的 `TASK`
+# 去子串匹配，只能拿 `.pi/steward/plan.md` 里**当前**任务标题去核对屏幕上真实剩下什么。
+def plan_title(cwd: str) -> str:
+    """`.pi/steward/plan.md` 里最后一条 `- 任务：` 行的正文；没有就是空串（调用方判红）。
+
+    plan.md 只增不改，多次 `propose_plan` 会覆盖任务
+    （`src/workflow/plan-state.ts:119 this.task = task`），所以取**最后一条**。
+    """
+    path = os.path.join(cwd, ".pi/steward/plan.md")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return ""
+    title = ""
+    for line in lines:
+        match = re.match(r"^- 任务：(.+)$", line)
+        if match:
+            title = match.group(1).strip()
+    return title
+
+
+def status_task_segment(frame: str) -> str | None:
+    """从帧里实测状态条的任务段：`N 运行` 之后、`─` 之前（`src/tui/ui.ts:456` 拼的那段）。
+
+    剩多少列由 `ui.ts:15/455`（窄屏不拼任务名）+ `frame.ts:26 fitEnds`
+    + `status.ts:234 clipDisplay` 决定，这里不写死列数，直接读屏幕上真实剩下什么：
+    返回 None = 这一帧没有状态条；返回 "" = 状态条在但没拼任务段（窄屏就是这样）。
+    """
+    for line in frame.splitlines():
+        if "对话对象" not in line:
+            continue
+        match = re.search(r"\d+\s*运行(?: · (?P<task>[^─]*?))?\s*─", line)
+        if match is None:
+            continue
+        return (match.group("task") or "").strip()
+    return None
+
+
+def plan_task_line(frame: str) -> str | None:
+    """计划框里的任务行（`src/workflow/plan.ts:292`，那里 push 的是「任务：<draft.task>」）。
+
+    这是和状态条并列的独立载体：窄屏状态条不拼任务名时，计划框仍会写 `任务：<标题>`。
+    只认 `┃ 任务：… ┃` 这一行（去掉护栏与留白后以 `任务：` 开头）；
+    boss 的 `propose_plan task="…"` 回显是模型输出、不是产品标题，不算。
+    """
+    for line in frame.splitlines():
+        text = line.strip().strip("┃").strip()
+        if text.startswith("任务："):
+            return text[len("任务：") :].strip()
+    return None
+
+
+def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, str]:
+    """标题是否真的在屏幕上：三路来源任一命中即可（entered 状态行 / early 状态行 / plan 计划框）。
+
+    **全等优先**：屏上写的就是标题（哪怕标题自身含 `…`）直接算看得见；
+    之后才判截断 —— 只认产品自己追加的 `…`（`src/workflow/status.ts:234 clipDisplay`）：
+    `…` 必须只出现在结尾，去掉它之后必须是标题的**严格前缀**。
+    不对宽度设任何阈值 —— 合法标题本来就可以很短。
+    """
+    seen = []
+    for name, seg in segments.items():
+        if seg is None:
+            continue
+        if not seg:
+            seen.append(f"{name}：空（状态行没拼任务名，或计划框没有 `任务：` 行）")
+            continue
+        if seg == title:
+            return True, f"{name} 完整显示 {seg!r}"
+        if "…" in seg:
+            if not seg.endswith("…"):
+                seen.append(f"{name}：省略号不在结尾 {seg!r}")
+                continue
+            body = seg[:-1]
+            if body and title.startswith(body):
+                return True, f"{name} 截断到 {body!r}（{display_width(body)} 列）+ `…`"
+            seen.append(f"{name}：截断后是 {body!r}，不是标题前缀")
+            continue
+        seen.append(f"{name}：屏幕上写的是 {seg!r}")
+    return False, "；".join(seen) or "屏幕上没有状态条也没有计划框"
+
+
 def panel_window(text: str) -> list[str] | None:
     """取面板聚焦窗口那几行：头部行之下、分隔线之上。
 
@@ -771,12 +857,25 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     head = next((ln.strip() for ln in entered.splitlines() if "对话对象" in ln), "")
     early = snapshots.get("early", "")
     add("不带 start 也能进模式（状态条出现）", bool(head), head[:100] or "没找到 `steward · 对话对象 …` 状态条")
-    # 任务名可以出现在宽屏标题或计划框。
-    titled = TASK in entered or TASK in early or TASK in snapshots.get("plan", "")
+    # 任务名可以出现在宽屏状态条或计划框。判据拿 plan.md 里的**当前**标题去核对屏幕，
+    # 允许产品用 `…` 截断（`status.ts:234`），但不接受被改写成另一个标题（那等于用户看不见自己的任务）。
+    title = plan_title(cwd)
+    titled, title_note = False, "plan.md 里没有 `- 任务：` 行（判红，不跳过）"
+    if title:
+        titled, title_note = title_visible(
+            title,
+            {
+                "entered 状态行": status_task_segment(entered),
+                "early 状态行": status_task_segment(early),
+                "plan 计划框": plan_task_line(snapshots.get("plan", "")),
+            },
+        )
     add(
         "任务名仍然可见（状态行/计划框）",
         titled,
-        "屏幕上能找到任务名" if titled else f"屏幕上没有任务名：{head[:100]}",
+        f"屏幕上能找到任务名（标题 {title!r}：{title_note}）"
+        if titled
+        else f"屏幕上没有任务名：标题 {title!r}，{title_note}；状态条={head[:100]}",
     )
     # 状态条一旦出现就把这一帧存成基准（"entered" 供下面所有断言复用）。
     add(
