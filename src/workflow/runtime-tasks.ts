@@ -27,6 +27,7 @@ import {
 } from "./runtime-types.js";
 import { safeStatusNote } from "./status.js";
 import { readReportDigest } from "./suspend.js";
+import type { BufferedReceipt } from "./wait-barrier.js";
 import {
 	isTaskReportSettled,
 	lockTaskSession,
@@ -608,6 +609,29 @@ export class TaskController {
 		return parts.join("\n\n");
 	}
 
+	/**
+	 * 把屏障结算结果投给登记方：boss 直投；成员一律复用 `deliverMemberDirect` 的现有路由，
+	 * 由它自己处理「不在册 / 已停活 / 暂停中 / 正常」四路（含离任部门交接簿兜底）。
+	 *
+	 * 已知限制（F6 遗留，本单不修）：`hasPausedTask` 只读盘 tasks.json，挡不住「只有 talk、无工单」
+	 * 的暂停主管 —— 这种部长仍会被 `pool.insert` 唤醒；真正的暂停投递收口留给 F6/F9。
+	 */
+	private releaseBarrierEntry(
+		entry: { owner: string; text: string; collected: BufferedReceipt[] },
+		taskId: string,
+	): void {
+		const owner = entry.owner;
+		if (owner === "boss") {
+			this.host.deliverBossDirect(entry.text, false);
+			return;
+		}
+		this.host.deliverMemberDirect(owner, entry.text, {
+			from: "steward",
+			taskId,
+			department: this.host.team.members[owner]?.department,
+		});
+	}
+
 	async finishTask(
 		actor: string,
 		taskId: string,
@@ -708,15 +732,6 @@ export class TaskController {
 			const taskPromise = this.host.taskPromises.get(cleanId);
 			pendingJob.cancellation.abort();
 			this.host.pending.delete(cleanId);
-			if (!this.host.stopped && !this.host.closing) {
-				for (const entry of this.host.waitBarriers.notifyCancelled(new Set([cleanId]))) {
-					if (entry.owner === "boss") {
-						this.host.deliverBossDirect(entry.text, false);
-					} else {
-						this.host.deliverMemberDirect(entry.owner, entry.text, { from: "steward" });
-					}
-				}
-			}
 			if (runningThisTask) {
 				await this.host.pool.abort(target).catch(() => {});
 			}
@@ -730,6 +745,15 @@ export class TaskController {
 			// 上级在原回合自然结束前已完成验收结单：摘出 pending 并打标，避免原回合收尾覆写已验收报告或补发重复回执。
 			pendingJob.settledByFinish = true;
 			this.host.pending.delete(cleanId);
+		}
+		// 显式结单（验收 done / 取消 cancelled）都要结算关注该工单的屏障，同一个成功终局位置只结算一次：
+		// 屏障登记的是工单号，结单后回执不会再由成员回合送达，只能在这里收口。
+		// 放在上面两条分支之外，是因为暂停或跨会话时工单已不在 pending（pendingJob === undefined）。
+		if (!this.host.stopped && !this.host.closing) {
+			const kind = outcome === "cancelled" ? "cancelled" : "done";
+			for (const entry of this.host.waitBarriers.settle(new Set([cleanId]), kind)) {
+				this.releaseBarrierEntry(entry, cleanId);
+			}
 		}
 		if ((this.host.options.sessionId || hadForeignStoredTask) && !this.host.pending.has(cleanId)) {
 			try {

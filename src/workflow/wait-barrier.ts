@@ -28,6 +28,17 @@ export interface BufferedReceipt {
 	from?: string;
 	department?: string;
 	text: string;
+	/**
+	 * 这条回执是否代表「该工单已结束」——只有结单类回执才收缩 `remaining`。
+	 * 调用方核过归属（`taskMatchesSender`）后传 `true`。
+	 */
+	settlesTask?: boolean;
+	/**
+	 * 是否可以「等待收齐再合并」，而不必打断调用方当前回合。
+	 * 完工回执（done）传 `true`：属本批就进缓冲，不属本批按原模式直投（不破屏障）；
+	 * 失败 / 阻塞 / 卡死等紧急告警不传，一律立即断屏。
+	 */
+	deferrable?: boolean;
 }
 
 export interface BarrierEntry {
@@ -41,6 +52,7 @@ export interface BarrierEntry {
 }
 
 export type BarrierOutcome =
+	/** 不进缓冲：调用方按原样直投（无屏障、非本批工单、无编号系统消息、只报进展的回执都走这里）。 */
 	| { action: "pass" }
 	| { action: "buffered"; remaining: number }
 	| { action: "flush"; text: string; urgent: boolean; collected: BufferedReceipt[] };
@@ -122,22 +134,31 @@ export class WaitBarrierManager {
 	 * 拦截投递给 `owner` 的一条回执或紧急消息。
 	 *
 	 * - 没有活跃屏障 → `pass`（调用方照常投递）；
-	 * - 紧急消息（失败 / 卡死 / 阻塞 report）→ 立刻打破屏障并合并已缓冲回执返回 `flush`；
-	 * - 常规完工回执 → 缓冲并扣减 `remaining`，全部收口时返回 `flush`，否则返回 `buffered`。
+	 * - 紧急消息（失败 / 卡死 / 阻塞 report）→ 立刻打破屏障并合并已缓冲回执返回 `flush`（不看归属）；
+	 * - 常规结单回执 → 缓冲并扣减 `remaining`，全部收口时返回 `flush`，否则返回 `buffered`；
+	 * - 其它回执（外来工单 / 不结单的进展 / 无编号系统消息）→ `pass`，调用方原样直投且门闩保留。
 	 */
 	intercept(owner: string, receipt: BufferedReceipt & { urgent?: boolean }): BarrierOutcome {
 		const entry = this.barriers.get(owner);
 		if (!entry) return { action: "pass" };
 
-		if (receipt.taskId) entry.remaining.delete(receipt.taskId);
-		entry.collected.push({
-			taskId: receipt.taskId,
-			from: receipt.from,
-			department: receipt.department,
-			text: receipt.text,
-		});
+		const taskId = receipt.taskId;
+		const inBatch = typeof taskId === "string" && entry.remaining.has(taskId);
+		const settles = receipt.settlesTask ?? true;
 
-		if (receipt.urgent) {
+		// 真正紧急的回执一律先打破屏障，不看归属：外来工单的失败/阻塞同样要把调用方立刻唤醒。
+		// 例外是完工回执（`deferrable`）：它属于「结单类」，可以等收齐合并，不必打断回合。
+		if (receipt.urgent && !receipt.deferrable) {
+			// 只有「已知 id 且确属结单」的紧急回执才从 `remaining` 摘下（如已终止任务的自动失败结算），
+			// 否则（如仍活跃的阻塞 report）继续留在 `remaining`，聚合头里仍应显示为在途。
+			if (inBatch && settles) entry.remaining.delete(taskId!);
+			entry.collected.push({
+				taskId,
+				from: receipt.from,
+				department: receipt.department,
+				text: receipt.text,
+				...(receipt.settlesTask === undefined ? {} : { settlesTask: receipt.settlesTask }),
+			});
 			this.barriers.delete(owner);
 			const remaining = [...entry.remaining];
 			const text = entry.collected.length === 1
@@ -145,6 +166,20 @@ export class WaitBarrierManager {
 				: formatBarrierBatch(entry.collected, { reason: "urgent", total: entry.targets.length, remaining });
 			return { action: "flush", text, urgent: true, collected: entry.collected };
 		}
+
+		// 普通回执必须同时满足「仍在收口清单里」和「确属该工单的结单回执」才进缓冲：
+		// `targets` 是登记时的快照，工单早前已收口时 `includes` 仍为真，不能当本批判据；
+		// 归属由调用方（`taskMatchesSender` / `routeTarget`）核过后以 `settlesTask` 表达。
+		// 不属于本屏障 → `pass`：调用方按原 route/紧急度直投，屏障原样保留。
+		if (!inBatch || !settles) return { action: "pass" };
+
+		entry.remaining.delete(taskId!);
+		entry.collected.push({
+			taskId,
+			from: receipt.from,
+			department: receipt.department,
+			text: receipt.text,
+		});
 
 		if (entry.remaining.size === 0) {
 			this.barriers.delete(owner);
@@ -156,22 +191,44 @@ export class WaitBarrierManager {
 	}
 
 	/**
-	 * 任务被取消或停活时通知所有关注它的屏障。
+	 * 任务被取消或停活时通知所有关注它的屏障（与显式 `cancelled` 结单同一实现）。
 	 * 若某屏障因此再无在途目标，立即释放并返回待投递内容。
 	 */
 	notifyCancelled(taskIds: ReadonlySet<string>): Array<{ owner: string; text: string; collected: BufferedReceipt[] }> {
+		return this.settle(taskIds, "cancelled");
+	}
+
+	/**
+	 * 显式结单（`finish_task` 验收 done / 取消 cancelled）时结算所有关注该工单的屏障。
+	 * 与 `notifyCancelled` 同构，只是按 `kind` 区分回执文案：
+	 * 验收结单记「已验收结单」（reason `completed`），停止/取消记「已停止/取消」（reason `interrupted`）。
+	 * 只对仍在 `entry.remaining` 里的工单号生效；未收齐时留在缓冲，`remaining` 归零才释放。
+	 */
+	settle(
+		taskIds: ReadonlySet<string>,
+		kind: "done" | "cancelled",
+	): Array<{ owner: string; text: string; collected: BufferedReceipt[] }> {
 		const released: Array<{ owner: string; text: string; collected: BufferedReceipt[] }> = [];
 		for (const [owner, entry] of this.barriers) {
 			let touched = false;
 			for (const id of taskIds) {
-				if (entry.remaining.delete(id)) {
-					touched = true;
-					entry.collected.push({ taskId: id, from: "steward", text: `[steward] 任务 ${id} 已停止/取消。` });
-				}
+				// 以 `remaining` 为准（`targets` 只是登记快照，工单早前收口后仍在快照里）；
+				// 同一 id 重复 settle 只记一条缓冲，collected 长度不会溢出 targets 长度。
+				if (!entry.remaining.has(id)) continue;
+				entry.remaining.delete(id);
+				touched = true;
+				entry.collected.push({
+					taskId: id,
+					from: "steward",
+					text: kind === "done" ? `[steward] 任务 ${id} 已验收结单。` : `[steward] 任务 ${id} 已停止/取消。`,
+				});
 			}
 			if (!touched || entry.remaining.size > 0) continue;
 			this.barriers.delete(owner);
-			const text = formatBarrierBatch(entry.collected, { reason: "interrupted", total: entry.targets.length });
+			const text = formatBarrierBatch(entry.collected, {
+				reason: kind === "done" ? "completed" : "interrupted",
+				total: entry.targets.length,
+			});
 			released.push({ owner, text, collected: entry.collected });
 		}
 		return released;

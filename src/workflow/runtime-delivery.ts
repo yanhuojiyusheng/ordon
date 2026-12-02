@@ -14,7 +14,7 @@ import {
 	type TalkEvent,
 } from "./runtime-types.js";
 import { updateTasks } from "./task-journal.js";
-import { resolveWaitMode, type WaitRequest } from "./wait-barrier.js";
+import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 
 /**
  * 协作通信、等待屏障、回执路由与成员事件处理控制器。
@@ -110,14 +110,27 @@ export class DeliveryController {
 		return true;
 	}
 
-	announceToBoss(text: string, urgent = false): void {
-		if (urgent && this.host.waitBarriers.has("boss")) {
-			const outcome = this.host.waitBarriers.intercept("boss", { from: "steward", text, urgent: true });
-			if (outcome.action === "flush") {
-				this.deliverBossDirect(outcome.text, true);
-				return;
-			}
+	announceToBoss(
+		text: string,
+		urgent = false,
+		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean } = {},
+	): void {
+		const barriers = this.host.waitBarriers;
+		// 无屏障，或既不紧急也不结单（如分类进不了本批的 rejected 走原路）→ 维持原投递语义。
+		if (!barriers.has("boss") || (!urgent && !opts.settlesTask && !opts.deferrable)) {
+			this.deliverBossDirect(text, urgent);
+			return;
 		}
+		const receipt: BufferedReceipt & { urgent?: boolean } = { from: "steward", text, urgent };
+		if (opts.taskId) receipt.taskId = opts.taskId;
+		if (opts.settlesTask !== undefined) receipt.settlesTask = opts.settlesTask;
+		if (opts.deferrable !== undefined) receipt.deferrable = opts.deferrable;
+		const outcome = barriers.intercept("boss", receipt);
+		if (outcome.action === "flush") {
+			this.deliverBossDirect(outcome.text, outcome.urgent);
+			return;
+		}
+		if (outcome.action === "buffered") return;
 		this.deliverBossDirect(text, urgent);
 	}
 
@@ -341,7 +354,6 @@ export class DeliveryController {
 	deliverReport(sender: Member, event: ReportEvent): void {
 		const isProgress = event.reportKind === "progress";
 		const isDone = event.reportKind === "done";
-		const urgent = !isProgress;
 		const from = sender.codename;
 		const dept = sender.department;
 
@@ -352,6 +364,12 @@ export class DeliveryController {
 			event.severity === "critical" &&
 			Boolean(event.reason?.trim());
 		const escalate = event.escalate && (roleCanAlwaysEscalate || workerCriticalEscalate);
+
+		// `urgent` 只管「无屏障时是否 steer 打断 boss 回合」，沿用既有口径（失败/阻塞/完工都是 steer）；
+		// 阶段进展恒非紧急 —— 越级的 progress 也不打断 wait-all 屏障。
+		// 完工回执是否进屏障缓冲另由 `settlesTask` / `deferrable` 决定，互不影响：
+		// 越级 done 靠 `deferrable: isDone && !escalate` 变假而落进急分支，即使无人认领也立即 steer。
+		const urgent = !isProgress;
 
 		this.host.reloadAssignedTasks();
 		const linkedTask = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
@@ -410,7 +428,14 @@ export class DeliveryController {
 				: isProgress
 					? `[progress from ${from}]${taskTag} (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中${criticalNote})`
 					: `[reply from ${from}]${taskTag} (${escalate ? "越级上报" : "上报给 boss"}${criticalNote})`;
-			this.announceToBoss(`${header}\n${event.text}${doneHint}`, urgent);
+			this.announceToBoss(`${header}\n${event.text}${doneHint}`, urgent, {
+				...(event.taskId ? { taskId: event.taskId } : {}),
+				// 只有「确属该工单」的完工回执才收口屏障：非本批工单的 done 按原模式直投，门闩保留。
+				settlesTask: isDone && taskMatchesSender,
+				// 完工回执属结单类，可等收齐再合并，不必打断调用方当前回合；
+				// 但越级告警（escalate）必须立即到达，不得被 isDone 降级成排队。
+				deferrable: isDone && !escalate,
+			});
 
 			if (workerCriticalEscalate && dept) {
 				const mgrName = upOf(this.host.team, sender);
@@ -453,7 +478,10 @@ export class DeliveryController {
 			text: fullText,
 		};
 		if (recipient && !this.host.hasPausedTask(recipient.name)) {
-			if (!urgent && recipient.role === "manager") {
+			// 只有「非紧急且不结单」的常规进展才走部长的 follow-up 批量器（既有语义）。
+			// 完工回执（done）必须先进 intercept：屏障在场时缓冲/聚合，无屏障时拦截返回 pass，照原路直投。
+			const batchableFollowUp = !urgent && !isDone && recipient.role === "manager";
+			if (batchableFollowUp) {
 				this.deliverSuperiorFollowUp(recipient.name, {
 					text: fullText,
 					kind: "report",
@@ -463,18 +491,21 @@ export class DeliveryController {
 				});
 				return;
 			}
-			const payload = urgent
-				? (() => {
-					const intercepted = this.host.waitBarriers.intercept(recipient.name, {
-						taskId: event.taskId,
-						from,
-						department: targetDept,
-						text: fullText,
-						urgent: true,
-					});
-					return intercepted.action === "flush" ? intercepted.text : fullText;
-				})()
-				: fullText;
+			const intercepted = urgent || isDone
+				? this.host.waitBarriers.intercept(recipient.name, {
+					taskId: event.taskId,
+					from,
+					department: targetDept,
+					text: fullText,
+					urgent,
+					// 同样只让「确属该工单」的完工回执收口屏障；无归属 done 直投，门闩保留。
+					settlesTask: isDone && taskMatchesSender,
+					// 越级告警的完工回执同样必须立即到达。
+					deferrable: isDone && !escalate,
+				})
+				: undefined;
+			if (intercepted?.action === "buffered") return;
+			const payload = intercepted && intercepted.action === "flush" ? intercepted.text : fullText;
 			void this.host.pool.insert(recipient.name, payload).catch(() => this.host.queueHandover(targetDept, { ...item, text: payload }));
 			return;
 		}
