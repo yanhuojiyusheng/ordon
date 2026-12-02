@@ -32,6 +32,8 @@ export function messageKindLabel(kind: ViewMessageKind, ok?: boolean): string {
 			return "笔记";
 		case "handover":
 			return "交接";
+		case "roster":
+			return ok === false ? "解雇" : "入册";
 		case "system":
 			return "系统";
 	}

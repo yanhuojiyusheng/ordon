@@ -529,7 +529,7 @@ export class DeliveryController {
 					return;
 				}
 			}
-			const result = await this.host.fire(targets.map((target) => target!.name));
+			const result = await this.host.fire(targets.map((target) => target!.name), actor.name);
 			await this.replyToManager(actor, result.message);
 			return;
 		}

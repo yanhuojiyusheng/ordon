@@ -228,7 +228,7 @@ export class RosterController {
 		} catch (error) {
 			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
-		if ("ok" in staged) return this.publishHireResult(staged);
+		if ("ok" in staged) return this.publishHireResult(staged, applicant);
 		this.host.onChange();
 		return (await this.reviewHireApproval(staged.id)) ?? {
 			ok: false,
@@ -337,6 +337,7 @@ export class RosterController {
 
 	async approveHire(requestId?: string): Promise<HireResult> {
 		let result: HireResult;
+		let applicant: HireApplicant | undefined;
 		try {
 			result = withStateLock(this.host.paths, () => {
 				this.host.reload();
@@ -344,6 +345,7 @@ export class RosterController {
 				if (!request || (requestId && request.id !== requestId)) {
 					return { ok: false, status: "error", message: "这份雇佣申请已不再待批，请用 /steward status 查看最新状态。", members: [] };
 				}
+				applicant = request.applicant;
 				const permission = request.applicant && this.managedHireBlock(request.applicant, request.members);
 				if (permission) return this.rejectRequest(request, permission);
 				const recheck = evaluateHire(this.host.team, this.host.config, request.members.length);
@@ -353,7 +355,7 @@ export class RosterController {
 		} catch (error) {
 			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
-		return this.publishHireResult(result);
+		return this.publishHireResult(result, applicant);
 	}
 
 	rejectHire(note = "用户拒绝", requestId?: string): { ok: boolean; message: string } {
@@ -424,13 +426,22 @@ export class RosterController {
 		};
 	}
 
-	private publishHireResult(result: HireResult): HireResult {
+	private publishHireResult(result: HireResult, applicant?: HireApplicant): HireResult {
 		for (const member of result.members) {
 			this.host.wire(member);
 			this.host.tracker.markAlive(member.name);
 		}
 		if (result.members.length > 0) {
-			this.host.emitViz({ kind: "roster_event", action: "hired", names: result.members.map((m) => m.name) });
+			const actor = applicant?.name ?? "boss";
+			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
+			this.host.emitViz({
+				kind: "roster_event",
+				action: "hired",
+				names: result.members.map((m) => m.name),
+				actor,
+				actorLabel,
+				details: result.members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
+			});
 			this.host.broadcastMemberContexts(false);
 		}
 		this.host.onChange();
@@ -721,7 +732,7 @@ export class RosterController {
 		return { ok: failures === 0, message: results.join("\n") };
 	}
 
-	async fire(names: string[]): Promise<{ ok: boolean; message: string }> {
+	async fire(names: string[], actor = "boss"): Promise<{ ok: boolean; message: string }> {
 		this.host.reload();
 		if (names.length === 0) return { ok: false, message: "fire 需要至少一个名字" };
 		const unique = [...new Set([...new Set(names)].map((raw) => locate(this.host.team, raw)?.name ?? raw))];
@@ -769,7 +780,15 @@ export class RosterController {
 				this.host.tracker.drop(member.name);
 			}
 			const firedNames = new Set(fired.map((m) => m.name));
-			this.host.emitViz({ kind: "roster_event", action: "fired", names: [...firedNames] });
+			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
+			this.host.emitViz({
+				kind: "roster_event",
+				action: "fired",
+				names: [...firedNames],
+				actor,
+				actorLabel,
+				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
+			});
 			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
 			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
@@ -870,7 +889,15 @@ export class RosterController {
 				this.host.tracker.drop(member.name);
 			}
 			const firedNames = new Set(fired.map((m) => m.name));
-			this.host.emitViz({ kind: "roster_event", action: "fired", names: [...firedNames] });
+			this.host.emitViz({
+				kind: "roster_event",
+				action: "fired",
+				names: [...firedNames],
+				actor: "boss",
+				actorLabel: "boss",
+				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
+				note: `解散「${department}」`,
+			});
 			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
 			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
@@ -936,7 +963,14 @@ export class RosterController {
 			this.host.tracker.hydrateMember(member);
 		}
 		if (restored.length > 0) {
-			this.host.emitViz({ kind: "roster_event", action: "recalled", names: restored.map((m) => m.name) });
+			this.host.emitViz({
+				kind: "roster_event",
+				action: "recalled",
+				names: restored.map((m) => m.name),
+				actor: "boss",
+				actorLabel: "boss",
+				details: restored.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
+			});
 			this.host.broadcastMemberContexts(false);
 		}
 		this.host.onChange();

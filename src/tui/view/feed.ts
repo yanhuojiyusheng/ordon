@@ -51,6 +51,8 @@ const VALID_MESSAGE_KINDS = new Set<ViewMessageKind>([
 	"report",
 	"escalate",
 	"note",
+	"handover",
+	"roster",
 	"user",
 	"system",
 ]);
@@ -438,7 +440,34 @@ export class ViewFeed {
 			for (const name of event.names) {
 				this.transitions.set(name, { kind: transKind, startedAt: now });
 			}
-			this.notify();
+			const from = event.actor ?? "boss";
+			const fromLabel = event.actorLabel ?? labelOf?.(from) ?? defaultNodeLabel(from);
+			const details: Array<{ name: string; codename: string; role?: string; department?: string }> = event.details?.length
+				? event.details
+				: event.names.map((name) => ({ name, codename: labelOf?.(name) ?? name }));
+			const single = details.length === 1 ? details[0] : undefined;
+			const to = event.action !== "fired" && single ? single.name : "system";
+			const toLabel = single ? single.codename : details.length > 0 ? `${details.length}人` : "团队";
+			const whoList = details
+				.map((item) => {
+					const base = item.codename && item.codename !== item.name ? `${item.codename}(${item.name})` : item.name;
+					return item.role ? `${base}·${item.role}` : base;
+				})
+				.join("、");
+			const verb = event.action === "hired" ? "雇佣入册" : event.action === "recalled" ? "召回入册" : "解雇暂离";
+			const noteSuffix = event.note ? `（${event.note}）` : "";
+			const department = details.length === 1 ? details[0]?.department || undefined : undefined;
+			this.pushMessage({
+				from,
+				fromLabel,
+				to,
+				toLabel,
+				kind: "roster",
+				ok: event.action !== "fired",
+				summary: `${verb}：${whoList || toLabel}${noteSuffix}`,
+				...(department ? { department } : {}),
+				ts: now,
+			});
 			return;
 		}
 		this.pushMessage({

@@ -313,6 +313,16 @@ export function createPalette(theme: ViewThemeLike | undefined, ascii = false): 
 					headChar: ascii ? "~" : "⇄",
 				};
 			}
+			case "roster": {
+				const token = ok === false ? "warning" : "success";
+				return {
+					style: style(token, { bold: true }),
+					dimStyle: style(token, { dim: true }),
+					lineChar: ascii ? "." : "┄",
+					vertChar: ascii ? ":" : "┆",
+					headChar: ok === false ? (ascii ? "-" : "⊖") : (ascii ? "+" : "⊕"),
+				};
+			}
 			case "system": {
 				const st = systemStyle({ bold: true });
 				return {

@@ -261,7 +261,7 @@ export class StewardRuntime {
 			onWarning: (msg) => { rt.options.onWarning?.(msg); },
 
 			hire: (inputs, applicant) => rt.hire(inputs, applicant),
-			fire: (names) => rt.fire(names),
+			fire: (names, actor) => rt.fire(names, actor),
 			createTask: (target, text, assigner, source, brief) => rt.createTask(target, text, assigner, source, brief),
 			sendTalk: (from, targetRaw, text) => rt.sendTalk(from, targetRaw, text),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
@@ -863,9 +863,9 @@ export class StewardRuntime {
 		return this.roster.compactWork(target, instructions);
 	}
 
-	async fire(names: string[]): Promise<{ ok: boolean; message: string }> {
+	async fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }> {
 		const resolved = new Set(names.map((n) => locate(this.team, n.trim())?.name ?? n.trim()));
-		const result = await this.roster.fire(names);
+		const result = await this.roster.fire(names, actor);
 		if (result.ok) this.prunePausedMembers(resolved);
 		return result;
 	}

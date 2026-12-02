@@ -503,10 +503,14 @@ await check("view/controller：/steward view 命令入口、快捷键、弹窗�
 await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回与系统消息", async () => {
 	const { dir } = freshProject("view-runtime-viz");
 	const events = [];
+	const feed = new ViewFeed();
 	const runtime = new StewardRuntime({
 		cwd: dir,
 		deliverToBoss() {},
-		onViz: (event) => events.push(event),
+		onViz: (event) => {
+			events.push(event);
+			feed.ingestVizEvent(event, (id) => runtime.codenameOf(id));
+		},
 	});
 	runtime.start();
 	try {
@@ -521,6 +525,21 @@ await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回�
 
 		await runtime.recall("w1");
 		assert(events.some((e) => e.kind === "roster_event" && e.action === "recalled" && e.names.includes("w1")), "recall 应发 roster_event(recalled)");
+
+		const rosterTimeline = feed.allMessages().filter((m) => m.kind === "roster");
+		assert(rosterTimeline.length === 3, `雇佣/解雇/召回都应记入时间线，实际 ${rosterTimeline.length}`);
+		assert(
+			rosterTimeline[0].ok === true && rosterTimeline[0].summary.includes("雇佣入册") && rosterTimeline[0].summary.includes("小王"),
+			`时间线应记录雇佣：${rosterTimeline[0]?.summary}`,
+		);
+		assert(
+			rosterTimeline[1].ok === false && rosterTimeline[1].summary.includes("解雇暂离") && rosterTimeline[1].summary.includes("小王"),
+			`时间线应记录解雇：${rosterTimeline[1]?.summary}`,
+		);
+		assert(
+			rosterTimeline[2].ok === true && rosterTimeline[2].summary.includes("召回入册") && rosterTimeline[2].summary.includes("小王"),
+			`时间线应记录召回：${rosterTimeline[2]?.summary}`,
+		);
 
 		// finish_task：计划步骤结单与成员工单结单都应发 finish 动画事件并进入时间线。
 		runtime.restoreDraft(

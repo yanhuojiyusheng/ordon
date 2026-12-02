@@ -18,6 +18,7 @@ export type ViewMessageKind =
 	| "escalate"
 	| "note"
 	| "handover"
+	| "roster"
 	| "system";
 
 export interface ViewMessage {
@@ -62,6 +63,13 @@ export type VizEvent =
 			kind: "roster_event";
 			action: "hired" | "fired" | "recalled";
 			names: string[];
+			/** 发起者（默认 `"boss"`，主管代招/代裁时为该主管 name）。 */
+			actor?: string;
+			actorLabel?: string;
+			/** 成员展示摘要，便于解雇后仍能在时间线显示代号与角色。 */
+			details?: Array<{ name: string; codename: string; role?: Role; department?: string }>;
+			/** 补充说明（如部门解散）。 */
+			note?: string;
 			ts?: number;
 	  };
 

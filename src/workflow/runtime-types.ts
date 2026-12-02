@@ -226,7 +226,7 @@ export interface RuntimeHost {
 
 	// 跨子控制器协作入口（通过 runtime 转发，保持单测对 runtime 方法的 spy 依然生效）。
 	hire(inputs: HireInput[], applicant?: { name: string; generation: number; department: string }): Promise<HireResult>;
-	fire(names: string[]): Promise<{ ok: boolean; message: string }>;
+	fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }>;
 	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
 	sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult>;
 	finishTask(actor: string, taskId: string, options?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
