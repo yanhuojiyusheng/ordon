@@ -632,9 +632,22 @@ export default function (pi: ExtensionAPI) {
 			await detachRuntime()?.stopAndWait();
 		}
 		lastCtx = ctx;
+		// 命中判定必须排在摘走之前：不匹配的前台（另一会话 / 另一 cwd）只要 `session_start` 就会把整包
+		// handoff 喝掉，原会话回来时已无东西可拿（在途任务快照与 boss 待投缓冲一起永久丢失）。
+		// 所以错配一律**原样保留**，等真正的主人回来；只有「同 cwd + 同 sessionId」这一种命中才消费。
+		//
+		// 为什么不会双投：`const handoff` → 判定 → `delete` → 下面整段回灌之间没有任何 `await`（临界区
+		// 之外的 `await detachRuntime()` 在上方已结算），而 JS 是单线程的，第二个 start 恢复执行时读到的
+		// 必然是 `undefined`，落进 else 分支。这里刻意不用 `withStateLock`（`src/project/lock.ts:41`）：它是
+		// 跨进程文件锁，包在中间反而引入新的 await 缝隙，正是要避免的东西。
 		const handoff = reloadState.__piStewardReload;
-		delete reloadState.__piStewardReload;
-		if (event?.reason === "reload" && handoff?.cwd === ctx.cwd && handoff.sessionId === ctx.sessionManager?.getSessionId?.()) {
+		if (
+			event?.reason === "reload" &&
+			handoff &&
+			handoff.cwd === ctx.cwd &&
+			handoff.sessionId === ctx.sessionManager?.getSessionId?.()
+		) {
+			delete reloadState.__piStewardReload;
 			const active = ensureRuntime(ctx);
 			active.restoreDraft(handoff.plan.draft, handoff.plan.phase, handoff.plan.task, handoff.plan.confirmedAt);
 			if (handoff.inMode) {

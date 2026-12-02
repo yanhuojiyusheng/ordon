@@ -466,6 +466,80 @@ await check("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只�
 			await wait();
 			assert(rt6.followUpBatcher.count("boss") === 0, `异会话不得消费别人的缓冲，实际 ${rt6.followUpBatcher.count("boss")}`);
 			assert(sent4.length === 0, `异会话不该收到任何回放，实际 ${JSON.stringify(sent4)}`);
+
+			// ---- 5b) 错配先 delete 的回归：别的会话先 start 不得吃掉 handoff，原会话回来仍要拿到 ----
+			// @segment-5b
+			const sentOwnerBefore = [];
+			const { handlers: hA1, pi: piA1 } = makePi(sentOwnerBefore, { value: false });
+			install(piA1);
+			await hA1.get("session_start")({ reason: "startup" }, ctxFor("sess-owner"));
+			await hA1.get("cmd:steward")("status", ctxFor("sess-owner"));
+			const rtOwner = started.at(-1);
+			rtOwner.followUpBatcher.enqueue("boss", { text: "保序甲" });
+			rtOwner.followUpBatcher.enqueue("boss", { text: "保序乙" });
+			await hA1.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-owner"));
+			assert(globalThis.__piStewardReload?.sessionId === "sess-owner", `前置：reload 必须写出本会话的 handoff，实际 ${JSON.stringify(globalThis.__piStewardReload?.sessionId)}`);
+
+			// 同 cwd、异 sessionId 的前台先 start：不得消费（修前这里会把整包删掉）。
+			const sentIntruder = [];
+			const { handlers: hB1, pi: piB1 } = makePi(sentIntruder, { value: false });
+			install(piB1);
+			await hB1.get("session_start")({ reason: "reload" }, ctxFor("sess-intruder"));
+			await hB1.get("cmd:steward")("status", ctxFor("sess-intruder"));
+			await microtaskBoundary();
+			assert(
+				globalThis.__piStewardReload?.sessionId === "sess-owner",
+				`异会话 start 不得吃掉别人的 handoff（错配必须原样保留），实际 ${JSON.stringify(globalThis.__piStewardReload?.sessionId)}`,
+			);
+			assert(sentIntruder.length === 0, `异会话不得收到回放，实际 ${JSON.stringify(sentIntruder)}`);
+
+			// 原会话回来：恰好投一次，按合并契约且保序。
+			const sentOwner = [];
+			const { handlers: hA2, pi: piA2 } = makePi(sentOwner, { value: false });
+			install(piA2);
+			await hA2.get("session_start")({ reason: "reload" }, ctxFor("sess-owner"));
+			await microtaskBoundary();
+			assert(sentOwner.length === 1, `原会话回来必须恰好投一次，实际 ${sentOwner.length}：${JSON.stringify(sentOwner)}`);
+			assert(
+				sentOwner[0] === mergeFollowUpTexts([{ text: "保序甲" }, { text: "保序乙" }]),
+				`回放必须按合并契约保序：${JSON.stringify(sentOwner[0])}`,
+			);
+			assert(globalThis.__piStewardReload === undefined, "命中并投出后 handoff 必须被消费掉");
+
+			// 再 start 一次（同会话）：不得双投。
+			const sentOwnerAgain = [];
+			const { handlers: hA3, pi: piA3 } = makePi(sentOwnerAgain, { value: false });
+			install(piA3);
+			await hA3.get("session_start")({ reason: "reload" }, ctxFor("sess-owner"));
+			await microtaskBoundary();
+			assert(sentOwnerAgain.length === 0, `handoff 已消费，重复 start 不得再投，实际 ${JSON.stringify(sentOwnerAgain)}`);
+
+			// ---- 5c) 并发 start：两个实例同时收到同一会话的 reload ⇒ 合计只投一次 ----
+			// @segment-5c
+			const { handlers: hR0, pi: piR0 } = makePi([], { value: false });
+			install(piR0);
+			await hR0.get("session_start")({ reason: "startup" }, ctxFor("sess-race"));
+			await hR0.get("cmd:steward")("status", ctxFor("sess-race"));
+			started.at(-1).followUpBatcher.enqueue("boss", { text: "并发只一次" });
+			await hR0.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-race"));
+			assert(globalThis.__piStewardReload?.sessionId === "sess-race", "前置：race 场景的 handoff 应已写出");
+			const sentRaceX = [];
+			const sentRaceY = [];
+			const { handlers: hRX, pi: piRX } = makePi(sentRaceX, { value: false });
+			const { handlers: hRY, pi: piRY } = makePi(sentRaceY, { value: false });
+			install(piRX);
+			install(piRY);
+			// 两个实例同时收到同一会话的 reload：不 await 第一个，让它们真正交错。
+			await Promise.all([
+				hRX.get("session_start")({ reason: "reload" }, ctxFor("sess-race")),
+				hRY.get("session_start")({ reason: "reload" }, ctxFor("sess-race")),
+			]);
+			await microtaskBoundary();
+			assert(
+				sentRaceX.length + sentRaceY.length === 1,
+				`并发 start 合计只许投一次，实际 ${sentRaceX.length + sentRaceY.length}：${JSON.stringify([...sentRaceX, ...sentRaceY])}`,
+			);
+			delete globalThis.__piStewardReload;
 			// ---- 6) 重放条目必须并进常规队列的**同一次**合并交付，不得按条拆投 ----
 			// @segment-6
 			const sent6 = [];
