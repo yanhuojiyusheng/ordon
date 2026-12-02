@@ -265,11 +265,12 @@ await check("view/animator：四阶段时间轴、并发上限、300ms 合并、
 	anim.setPaused(false, 5000);
 
 	// 恢复后按暂停偏移继续走完抵达与余晖。
-	const arriveFrame = anim.tick(5000 + 500);
+	// pathLengthHint=40 → flyDurationMs=1111ms，已走 400ms，还需 ~900ms 进入 arrive。
+	const arriveFrame = anim.tick(5000 + 950);
 	assert(arriveFrame[0].phase === "arrive", `应进入抵达期，实际 ${arriveFrame[0]?.phase}`);
-	const afterglowFrame = anim.tick(5000 + 800);
+	const afterglowFrame = anim.tick(5000 + 1350);
 	assert(afterglowFrame[0].phase === "afterglow", `应进入余晖期，实际 ${afterglowFrame[0]?.phase}`);
-	assert(anim.tick(5000 + 2000).length === 0, "生命周期结束后应清空");
+	assert(anim.tick(5000 + 2500).length === 0, "生命周期结束后应清空");
 
 	// 并发上限 6 条。
 	for (let i = 0; i < 8; i++) {
@@ -277,12 +278,12 @@ await check("view/animator：四阶段时间轴、并发上限、300ms 合并、
 	}
 	assert(anim.tick(10010).length === 6, "同时活跃箭头不得超过 6 条");
 
-	// motion: off 走静态 1 秒模式。
+	// motion: off 走静态 1.2 秒模式。
 	const staticAnim = new MessageAnimator("off");
 	staticAnim.enqueue(m1, 20000);
 	const stFrame = staticAnim.tick(20200);
 	assert(stFrame.length === 1 && stFrame[0].phase === "static", "motion=off 应直接进入 static");
-	assert(staticAnim.tick(21100).length === 0, "motion=off 1 秒后消失");
+	assert(staticAnim.tick(21300).length === 0, "motion=off 1.2 秒后消失");
 });
 
 await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出且 30 人性能达标", () => {

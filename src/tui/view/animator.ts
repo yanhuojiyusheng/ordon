@@ -2,10 +2,10 @@ import type { ViewMessage } from "./types.js";
 
 const MAX_CONCURRENT = 6;
 const COALESCE_WINDOW_MS = 300;
-const LAUNCH_MS = 120;
-const ARRIVE_MS = 200;
-const AFTERGLOW_MS = 500;
-const REDUCED_MOTION_MS = 1_000;
+const LAUNCH_MS = 180;
+const ARRIVE_MS = 300;
+const AFTERGLOW_MS = 750;
+const REDUCED_MOTION_MS = 1_200;
 const TAIL_CELLS = 6;
 
 export type ArrowPhase = "launch" | "fly" | "arrive" | "afterglow" | "static";
@@ -113,7 +113,7 @@ export class MessageAnimator {
 	}
 
 	private createItem(msg: ViewMessage, t: number, pathLengthHint: number): InternalArrow {
-		const flyDurationMs = Math.max(350, Math.min(950, Math.round((pathLengthHint / 55) * 1000)));
+		const flyDurationMs = Math.max(550, Math.min(1_400, Math.round((pathLengthHint / 36) * 1000)));
 		return {
 			msg,
 			startedAt: t,
@@ -183,7 +183,7 @@ export class MessageAnimator {
 					phase: "arrive",
 					flyProgress: 1,
 					sourceGlow: false,
-					targetFlash: arriveElapsed < 110,
+					targetFlash: arriveElapsed < 160,
 					tailCells: TAIL_CELLS,
 					elapsedMs: elapsed,
 				});
