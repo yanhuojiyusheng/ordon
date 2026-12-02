@@ -201,3 +201,46 @@ await check("F6：被暂停的成员不收投递，恢复后同一个成员能�
 });
 
 // ---------------------------------------------------------------- F9：零任务续跑也要 replay 交接簿
+await check("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的部长恢复 idle 后积压要送出且只送一次）", async () => {
+	const f = makeRuntime("f9", [
+		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+	]);
+	try {
+		const { runtime, paths, inserts } = f;
+		// 部长手上唯一一条工单：暂停期间被 boss 结单，于是恢复时「零任务续跑」。
+		const task = await runtime.talk("m1", "改文件 A");
+		await runtime.pauseWork();
+		assert(runtime.tracker.get("m1")?.state === "interrupted", `暂停后部长应为 interrupted，实际 ${runtime.tracker.get("m1")?.state}`);
+
+		// 暂停期间一条回执进交接簿（被暂停的部长不该被 insert 唤醒）。
+		runtime.deliverReceipt("m1", "回执：暂停期间的进展", { from: "w1", department: "core" });
+		// 必须让 queueHandover 的 fire-and-forget 投递先失败落定，否则它会躺在微任务队列里、
+		// 等结单后暂停任务被报告结算、闸门自己松开时偷偷送出去，看起来就像 F9 的 replay 生效了。
+		await tick(50);
+		assert(inserts.length === 0, `暂停期间不该投递，实际 insert ${inserts.length} 次`);
+		assert(readHandover(paths, "core").length === 1, `回执应积压在交接簿，实际 ${readHandover(paths, "core").length} 条`);
+
+		const finished = await runtime.finishTask("boss", task.taskId, { outcome: "done", summary: "暂停期间验收" });
+		assert(finished.ok === true, `暂停期间应能结单：${finished.message}`);
+
+		const resumed = await runtime.resumeWork();
+		// replay 同样是 fire-and-forget（`void deliverHandover`），等它落地再断言。
+		await tick(50);
+		assert(resumed.ok === true, `恢复应成功：${resumed.message}`);
+		assert(resumed.resumedTasks === 0, `暂停期工单已结单，本轮不应续跑任何任务，实际 ${resumed.resumedTasks}`);
+		assert(runtime.tracker.get("m1")?.state === "idle", `已无在途工作的部长应复位 idle，实际 ${runtime.tracker.get("m1")?.state}`);
+		console.log(`  F9 恢复后：resumedTasks=${resumed.resumedTasks}，m1=${runtime.tracker.get("m1")?.state}，交接簿剩 ${readHandover(paths, "core").length} 条，insert ${JSON.stringify(inserts.map((item) => item.name))}`);
+		assert(readHandover(paths, "core").length === 0, `恢复收尾应把交接簿 replay 出去，实际还剩 ${readHandover(paths, "core").length} 条`);
+		assert(inserts.length === 1 && inserts[0]?.name === "m1", `交接应恰好 insert 1 次到 m1，实际 ${JSON.stringify(inserts)}`);
+		assert(inserts[0]?.text.includes("暂停期间的进展"), `送出的是那条积压回执：${inserts[0]?.text}`);
+
+		// 只送一次：再次 resume 会早退，交接簿已空，不得重复投递。
+		const again = await runtime.resumeWork();
+		await tick(30);
+		assert(again.ok === true && again.message.includes("没有已暂停的工作"), `第二次恢复应早退，实际：${again.message}`);
+		assert(inserts.length === 1, `第二次恢复不得重复投递，实际 insert ${inserts.length} 次`);
+	} finally {
+		dispose(f);
+	}
+});

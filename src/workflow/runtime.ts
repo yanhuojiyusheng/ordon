@@ -781,6 +781,11 @@ export class StewardRuntime {
 		}
 
 
+		// `resumeTasks` 只在真的续跑了任务时才 replay 交接簿；零任务续跑（暂停期间任务被结单、只有 talk）
+		// 时不会，导致暂停中的部长恢复 idle 后没人把积压交接送出去。这里补一次成功收尾的 replay。
+		// 判据必须是 `resumedTasks === 0`：`resumedMemberSet` 非空不代表交接已有人送（被唤醒的成员 ≠ 部长）。
+		if (resumedTasks === 0) this.roster.replayHandovers();
+
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
 		const pendingRetry = [...this.retryMembers.keys()];
