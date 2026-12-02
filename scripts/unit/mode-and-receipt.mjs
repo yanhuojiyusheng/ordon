@@ -2175,3 +2175,88 @@ await check("投递规则：部长运行期间多条 follow-up 合并并在回�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("C10：暂停门闩期间成员被解雇并同名重招，不得把新代写成 interrupted", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-c10-generation-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-c10", deliverToBoss: () => {} });
+		runtime.tracker.hydrate();
+
+		const started = { w1: Promise.withResolvers(), w2: Promise.withResolvers() };
+		const entered = Promise.withResolvers();
+		const release = Promise.withResolvers();
+		const abortCalls = [];
+		const worktreeCalls = [];
+		let gated = false;
+
+		runtime.pool.setMemberDir = async () => {};
+		runtime.pool.releaseMemberDir = async () => {};
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async () => "";
+		runtime.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			started[name]?.resolve();
+			await new Promise((resolve) => {
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", resolve, { once: true });
+			});
+			return { status: "failed", text: "", error: "cancelled" };
+		};
+		// 只把「暂停自己的第一次 abort(w1)」挂住：同名的 fire 会再 abort 一次，那次必须立刻返回，
+		// 否则 fire 卡在同一个闸门上、重招永远排不到队。
+		runtime.pool.abort = async (name) => {
+			abortCalls.push(name);
+			if (name !== "w1" || gated) return;
+			gated = true;
+			entered.resolve();
+			await release.promise;
+		};
+		runtime.worktrees.isBound = (name) => name === "w1";
+		runtime.worktrees.releaseWorktree = async (name) => {
+			worktreeCalls.push(name);
+		};
+
+		const t1 = await runtime.createTask("w1", "写模块一");
+		const t2 = await runtime.createTask("w2", "写模块二");
+		await Promise.all([started.w1.promise, started.w2.promise]);
+
+		// 起暂停：它会停在 `Promise.allSettled([...taskTargets].map(abort))` 的 w1 闸门上。
+		const pausing = runtime.pauseWork("门闩期间换代");
+		await entered.promise;
+
+		// 门闩期间：解雇 w1 并同名重招第 2 代（代次由 hireMember 依 retired 推导，不能改内存 generation）。
+		const fired = await runtime.fire(["w1"]);
+		assert(fired.ok, `门闩期间应能解雇 w1：${JSON.stringify(fired)}`);
+		const disk = loadTeam(paths);
+		hireMembers(disk, paths, [{ name: "w1", codename: "阿新", role: "worker", department: "core" }]);
+		saveTeam(paths, disk);
+
+		release.resolve();
+		const paused = await pausing;
+
+		// 换代确实发生了（否则下面的断言只是在验旧代，等于空测）。
+		assert(runtime.team.members.w1?.generation === 2, `门闩期间 w1 应为第 2 代，实际 ${JSON.stringify(runtime.team.members.w1?.generation)}`);
+		// 新代不得继承上一代的中断态：它不是被暂停的那个工作成员。
+		assert(runtime.tracker.get("w1")?.state !== "interrupted", `换代后的 w1 不得被写成 interrupted，实际 ${JSON.stringify(runtime.tracker.get("w1"))}`);
+		// 摘要与「真正写了 markPaused 的集合」同源：跳过的人必须一起消失。
+		assert(!paused.pausedMembers.includes("w1"), `pausedMembers 不得含已换代的 w1：${JSON.stringify(paused.pausedMembers)}`);
+		assert(paused.pausedMembers.length === 1 && paused.pausedMembers[0] === "w2", `应只暂停 w2，实际 ${JSON.stringify(paused.pausedMembers)}`);
+		// 同代正常路径一分不让：另一名真在跑的成员照旧被暂停，暂停本身没被废掉。
+		assert(runtime.tracker.get("w2")?.state === "interrupted", `同代的 w2 应被正常暂停，实际 ${JSON.stringify(runtime.tracker.get("w2"))}`);
+		assert(runtime.tracker.get("w2")?.taskId === t2.taskId, `w2 应保留自己的在途 taskId，实际 ${JSON.stringify(runtime.tracker.get("w2")?.taskId)}`);
+		assert(paused.pausedTasks === 2, `任务快照不受换代影响，应仍为 2 条，实际 ${JSON.stringify(paused.pausedTasks)}`);
+		assert(runtime.hasPausedTasks() === true, "暂停态应仍然成立（不得因换代整体作废）");
+		assert(paused.message.includes("已暂停 1 名工作成员"), `摘要里的名数应与实际一致：${paused.message}`);
+		assert(t1.taskId !== t2.taskId && abortCalls.includes("w2") && worktreeCalls.includes("w1"), `前置核对：两条任务与 abort/release 路径都应走到：${JSON.stringify({ abortCalls, worktreeCalls })}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

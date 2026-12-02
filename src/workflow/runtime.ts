@@ -536,17 +536,24 @@ export class StewardRuntime {
 		const taskTargets = new Set<string>();
 		const primaryTaskByMember = new Map<string, string>();
 		const workingMembers = new Set<string>();
+		// 代次快照：与 `workingMembers` 在同一处循环采集，保证「谁该被暂停」与「暂停哪一代」是同一集合。
+		// 下面几个 await 期间成员可能被 fire + 同名重招，事后不能再去扫花名册补齐（集合会漂移）。
+		const workingGenerations = new Map<string, number>();
 
 		for (const task of taskSnapshot) {
 			if (!this.team.members[task.target]) continue;
 			taskTargets.add(task.target);
 			workingMembers.add(task.target);
+			if (!workingGenerations.has(task.target)) workingGenerations.set(task.target, task.generation);
 			if (!primaryTaskByMember.has(task.target)) primaryTaskByMember.set(task.target, task.taskId);
 		}
 		for (const name of Object.keys(this.team.members)) {
+			const member = this.team.members[name];
+			if (!member) continue;
 			const state = this.tracker.get(name)?.state;
 			if (state === "running" || state === "waiting" || state === "stuck") {
 				workingMembers.add(name);
+				if (!workingGenerations.has(name)) workingGenerations.set(name, member.generation ?? 1);
 			}
 		}
 
@@ -589,11 +596,22 @@ export class StewardRuntime {
 				.map((name) => this.releaseWorktree(name)),
 		);
 
+		// 上面的 await 之后必须重新读一次花名册：开头那次 `this.reload()` 拍在所有 await 之前，
+		// 期间 fire + 同名重招落盘的新代它看不见，照着旧 team 写暂停态会写进新代身上。
+		this.reload();
+		const pausedNow: string[] = [];
 		for (const name of workingMembers) {
+			const member = this.team.members[name];
+			if (!member) continue;
+			if (this.stopped || this.closing) continue;
+			// 代次变了就是另一代的人：它不承接上一代的中断态（新代状态由 fire 正常清过）。
+			if ((member.generation ?? 1) !== workingGenerations.get(name)) continue;
 			this.tracker.markPaused(name, primaryTaskByMember.get(name));
+			pausedNow.push(name);
 		}
 
-		const pausedList = [...workingMembers];
+		// 摘要只报真正写了暂停态的名字，否则会「已暂停 2 名」而 tracker 里只有 1 个 interrupted。
+		const pausedList = pausedNow;
 		const who = pausedList.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
 		const reasonSuffix = cleanReason ? `（原因：${cleanReason}）` : "";
 		const summary = `已暂停 ${pausedList.length} 名工作成员（${who}），保留 ${taskSnapshot.length} 条在途任务与当前状态${reasonSuffix}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`;
