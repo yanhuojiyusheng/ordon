@@ -1542,6 +1542,250 @@ await check("pause / resume：仅在跑 talk 对话的工作成员暂停后按�
 	}
 });
 
+await check("pause / resume：暂停期间 finish_task 结单/取消后只复位已无在途工作的成员，正常续跑成员不受影响（F1）", async () => {
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-pause-settle-"));
+	try {
+		const paths = stewardPaths(dir);
+		// 直读原始 tasks.json：`readTasks()` 本身会过滤掉已结算报告，用它看不出被结单那条到底有没有被清。
+		const rawTasksOf = () => JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [];
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+			{ name: "w3", codename: "阿话", role: "worker", department: "core" },
+			{ name: "w4", codename: "阿审", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-pause-settle", deliverToBoss: () => {} });
+		runtime.tracker.hydrate();
+
+		const abortedMembers = [];
+		const runCalls = [];
+		const runDone = [];
+		const insertCalls = [];
+		const sayCalls = [];
+		let phase = "first";
+		// `started[phase][name]` 在 runTask 真正开跑时兑现；`holds[phase][name]` 用来把续跑回合挂住，
+		// 让断言能在「正在跑」这一刻看到 running。
+		const started = {
+			first: { w1: Promise.withResolvers(), w2: Promise.withResolvers() },
+			resumed: { w2: Promise.withResolvers() },
+			again: { w2: Promise.withResolvers() },
+		};
+		const holds = { resumed: { w2: Promise.withResolvers() } };
+		// 第三段（pending_review 对照）专用：w4 第一次 runTask 立刻交卷进 pending_review，
+		// 第二次 runTask 挂闸门等在途，用 `w4SecondStart` 等它真的跑起来。
+		const w4SecondStart = Promise.withResolvers();
+		let w4Runs = 0;
+
+		runtime.pool.setMemberDir = async () => {};
+		runtime.pool.releaseMemberDir = async () => {};
+		runtime.pool.abort = async (name) => {
+			abortedMembers.push(name);
+		};
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			insertCalls.push({ name, text });
+			return "";
+		};
+		runtime.pool.say = async (name, text) => {
+			sayCalls.push({ name, text });
+		};
+		runtime.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			runCalls.push({ phase, name });
+			started[phase]?.[name]?.resolve();
+			if (phase === "review" && name === "w4") {
+				w4Runs += 1;
+				if (w4Runs === 1) {
+					runDone.push({ phase, name });
+					return { status: "done", text: "第一条先交卷等验收" };
+				}
+				w4SecondStart.resolve();
+				await new Promise((resolve) => {
+					if (signal?.aborted) resolve();
+					else signal?.addEventListener("abort", resolve, { once: true });
+				});
+				return { status: "failed", text: "", error: "cancelled" };
+			}
+			if (phase === "first" || phase === "again") {
+				await new Promise((resolve) => {
+					if (signal?.aborted) resolve();
+					else signal?.addEventListener("abort", resolve, { once: true });
+				});
+				return { status: "failed", text: "", error: "cancelled" };
+			}
+			await holds[phase]?.[name]?.promise;
+			runDone.push({ phase, name });
+			return { status: "done", text: `${name} 完工` };
+		};
+
+		const t1 = await runtime.createTask("w1", "写任务一");
+		const t2 = await runtime.createTask("w2", "写任务二");
+		// 第三名成员只在跑普通 talk（无工单），用来证明 resume 仍然正常唤醒它。
+		runtime.tracker.begin("w3");
+		await Promise.all([started.first.w1.promise, started.first.w2.promise]);
+
+		// —— 段 1：暂停期间只结单 w1，w2 必须照常续跑（对照组） ——
+		const paused1 = await runtime.pauseWork("临时暂停");
+		assert(paused1.ok && paused1.pausedTasks === 2, `应暂停 2 条在途任务：${JSON.stringify(paused1)}`);
+		assert(paused1.pausedMembers.includes("w1") && paused1.pausedMembers.includes("w2"), `应暂停 w1/w2：${JSON.stringify(paused1.pausedMembers)}`);
+		assert(runtime.tracker.get("w1")?.state === "interrupted", `w1 应标为 interrupted，实际 ${runtime.tracker.get("w1")?.state}`);
+		assert(runtime.tracker.get("w2")?.state === "interrupted", `w2 应标为 interrupted，实际 ${runtime.tracker.get("w2")?.state}`);
+
+		const doneRes = await runtime.finishTask("boss", t1.taskId, { outcome: "done", summary: "暂停期间验收" });
+		assert(doneRes.ok, `暂停期间 finishTask(done) 应成功：${JSON.stringify(doneRes)}`);
+		assert(runtime.assignedTasksOf("w1").length === 0, "结单后 w1 账本应为空");
+		assert(runtime.assignedTasksOf("w2").length === 1, `对照组 w2 账本应保留 1 条在途任务：${JSON.stringify(runtime.assignedTasksOf("w2"))}`);
+		// 直读原始 tasks.json：`readTasks()` 本身会过滤掉已结算报告，用它看不出 done 那条到底有没有被清。
+		const rawAfterDone = rawTasksOf();
+		assert(
+			rawAfterDone.length === 1 && rawAfterDone[0].taskId === t2.taskId,
+			`结单后 tasks.json 应只剩 w2 的在途快照，实际 ${JSON.stringify(rawAfterDone.map((t) => t.taskId))}`,
+		);
+
+		// 只统计 resume 阶段：暂停期间 finishTask 会走 pool.say 通知中断成员。
+		runCalls.length = 0;
+		insertCalls.length = 0;
+		sayCalls.length = 0;
+		abortedMembers.length = 0;
+		phase = "resumed";
+		const beforeResume1 = Date.now();
+
+		const resumed1 = await runtime.resumeWork();
+		assert(resumed1.ok && !runtime.isPaused, `resumeWork 应成功：${JSON.stringify(resumed1)}`);
+		assert(resumed1.resumedTasks === 1, `应只续跑 w2 那条在途任务，实际 ${resumed1.resumedTasks}`);
+		assert(
+			resumed1.resumedMembers.includes("w2") && resumed1.resumedMembers.includes("w3") && !resumed1.resumedMembers.includes("w1"),
+			`应唤醒 w2/w3 而不含 w1：${JSON.stringify(resumed1.resumedMembers)}`,
+		);
+
+		// 对照组硬断言：w2 正常续跑 —— 回到 running、拿回自己的 taskId、runStartedAt 是恢复后的新时间戳。
+		await started.resumed.w2.promise;
+		const w2Resumed = runtime.tracker.get("w2");
+		assert(w2Resumed?.state === "running", `续跑的 w2 应为 running，实际 ${JSON.stringify(w2Resumed)}`);
+		assert(w2Resumed?.taskId === t2.taskId, `续跑的 w2 应带回自己的 taskId，实际 ${JSON.stringify(w2Resumed?.taskId)}`);
+		assert(
+			typeof w2Resumed?.runStartedAt === "number" && w2Resumed.runStartedAt >= beforeResume1,
+			`续跑的 w2 应带恢复后的新 runStartedAt（≥${beforeResume1}），实际 ${JSON.stringify(w2Resumed?.runStartedAt)}`,
+		);
+		assert(runCalls.some((c) => c.phase === "resumed" && c.name === "w2"), `续跑的 w2 必须真的跑起来：${JSON.stringify(runCalls)}`);
+
+		// 复位侧：w1 已无在途工作，只复位成 idle，不产生任何唤醒。
+		const w1Status = runtime.tracker.get("w1");
+		assert(w1Status?.state === "idle", `恢复后 w1 应复位 idle，实际 ${JSON.stringify(w1Status)}`);
+		assert(w1Status?.taskId === undefined, `恢复后 w1 的 taskId 应清空，实际 ${JSON.stringify(w1Status?.taskId)}`);
+		assert(!w1Status?.note?.includes("已暂停"), `恢复后 w1 的 note 不应残留暂停提示，实际 ${JSON.stringify(w1Status?.note)}`);
+		assert(!resumed1.resumedMembers.includes("w1"), "w1 不应出现在 resumedMembers");
+		assert(!runCalls.some((c) => c.name === "w1"), `resume 阶段不应再跑 w1：${JSON.stringify(runCalls)}`);
+		assert(!insertCalls.some((c) => c.name === "w1"), `resume 阶段不应 insert w1：${JSON.stringify(insertCalls)}`);
+		assert(!abortedMembers.includes("w1"), `resume 阶段不应 abort w1：${JSON.stringify(abortedMembers)}`);
+		assert(runtime.tracker.get("w3")?.state === "running", `w3 应被唤醒为 running，实际 ${runtime.tracker.get("w3")?.state}`);
+		assert(insertCalls.some((c) => c.name === "w3"), `w3 应收到唤醒插入：${JSON.stringify(insertCalls)}`);
+
+		// —— 段 2：放行 w2 的续跑回合，结算轨迹回到 idle；随后在同一成员上再派一条任务，验证暂停期取消后同样只复位不唤醒 ——
+		holds.resumed.w2.resolve();
+		await runtime.settlePending(5000);
+		assert(runtime.tracker.get("w2")?.state === "idle", `w2 续跑回合结束后应回到 idle，实际 ${JSON.stringify(runtime.tracker.get("w2"))}`);
+		// 交付对照：一条续跑回合必须同时留下 runTask-start 与 runTask-done 两条轨迹。
+		assert(
+			runCalls.some((c) => c.phase === "resumed" && c.name === "w2") && runDone.some((c) => c.phase === "resumed" && c.name === "w2"),
+			`续跑回合应同时有 start 与 done：start=${JSON.stringify(runCalls)} done=${JSON.stringify(runDone)}`,
+		);
+		// 续跑回合自然结束只落报告：账本仍是 pending_review、tasks.json 里那条快照也还在，`createTask` 会因
+		// 「还有未结单任务」拒绝派新活。验收属既有产品语义（报告留在 pending_review 等上级 finish_task），
+		// 这里由 boss 收口后再派 t3。
+		const t2Done = await runtime.finishTask("boss", t2.taskId, { outcome: "done", summary: "续跑完工验收" });
+		assert(t2Done.ok, `续跑完工后 finishTask 应成功：${JSON.stringify(t2Done)}`);
+		assert(runtime.assignedTasksOf("w2").length === 0, "w2 结单后账本应为空");
+		assert(readTasks(paths).length === 0, `w2 结单后不应残留任务：${JSON.stringify(readTasks(paths).map((t) => t.taskId))}`);
+
+		phase = "again";
+		const t3 = await runtime.createTask("w2", "写任务三");
+		await started.again.w2.promise;
+		const paused2 = await runtime.pauseWork("再次暂停");
+		assert(paused2.ok && paused2.pausedTasks === 1, `应暂停 1 条在途任务：${JSON.stringify(paused2)}`);
+		assert(paused2.pausedMembers.includes("w2"), `应暂停 w2：${JSON.stringify(paused2.pausedMembers)}`);
+		assert(runtime.tracker.get("w2")?.state === "interrupted", `w2 应再次标为 interrupted，实际 ${runtime.tracker.get("w2")?.state}`);
+
+		const cancelRes = await runtime.finishTask("boss", t3.taskId, { outcome: "cancelled", summary: "暂停期间取消" });
+		assert(cancelRes.ok, `暂停期间 finishTask(cancelled) 应成功：${JSON.stringify(cancelRes)}`);
+		assert(runtime.assignedTasksOf("w2").length === 0, "取消后 w2 账本应为空");
+		// cancelled 在暂停态走 `!pendingJob` 分支：删账本 + `updateTasks` 过滤，必须把在途快照一并清掉。
+		const rawAfterCancel = rawTasksOf();
+		assert(rawAfterCancel.length === 0, `取消后 tasks.json 应为空，实际 ${JSON.stringify(rawAfterCancel.map((t) => t.taskId))}`);
+
+		runCalls.length = 0;
+		insertCalls.length = 0;
+		sayCalls.length = 0;
+		abortedMembers.length = 0;
+		phase = "resumedCancel";
+		const resumed2 = await runtime.resumeWork();
+		assert(resumed2.ok && !runtime.isPaused, `resumeWork 应成功：${JSON.stringify(resumed2)}`);
+		assert(resumed2.resumedTasks === 0, `已取消的任务不应再续跑，实际 ${resumed2.resumedTasks}`);
+		assert(!resumed2.resumedMembers.includes("w2"), `已取消的 w2 不应出现在 resumedMembers：${JSON.stringify(resumed2.resumedMembers)}`);
+		assert(resumed2.resumedMembers.includes("w3"), `仍在跑 talk 的 w3 应被唤醒：${JSON.stringify(resumed2.resumedMembers)}`);
+
+		const w2Cancelled = runtime.tracker.get("w2");
+		assert(w2Cancelled?.state === "idle", `取消后恢复 w2 应复位 idle，实际 ${JSON.stringify(w2Cancelled)}`);
+		assert(w2Cancelled?.taskId === undefined, `取消后恢复 w2 的 taskId 应清空，实际 ${JSON.stringify(w2Cancelled?.taskId)}`);
+		assert(!w2Cancelled?.note?.includes("已暂停"), `取消后恢复 w2 的 note 不应残留暂停提示，实际 ${JSON.stringify(w2Cancelled?.note)}`);
+		assert(!runCalls.some((c) => c.name === "w2"), `resume 阶段不应再跑 w2：${JSON.stringify(runCalls)}`);
+		assert(!insertCalls.some((c) => c.name === "w2"), `resume 阶段不应 insert w2：${JSON.stringify(insertCalls)}`);
+		assert(!abortedMembers.includes("w2"), `resume 阶段不应 abort w2：${JSON.stringify(abortedMembers)}`);
+		// 复位只动状态：已结单/取消的任务一条都不应被复活。
+		assert(readTasks(paths).length === 0, `恢复后不应复活已结单任务：${JSON.stringify(readTasks(paths).map((t) => t.taskId))}`);
+
+		// —— 段 3：pending_review（已交卷待验收）不算在途 ——
+		// 账本里同时挂着 tA(pending_review) 与 tB(active 在途) 时暂停，「在途」判据只认 tB：
+		// 暂停期结掉 tB 后恢复，w4 必须回 idle，而 tA 那条待验收记录一个字段都不许动。
+		phase = "review";
+		const tA = await runtime.createTask("w4", "写任务四甲");
+		const tB = await runtime.createTask("w4", "写任务四乙");
+		await w4SecondStart.promise;
+
+		const paused3 = await runtime.pauseWork("待验收期间暂停");
+		assert(paused3.ok && paused3.pausedTasks === 1, `应暂停 1 条在途任务（tB），实际 ${JSON.stringify(paused3)}`);
+		assert(paused3.pausedMembers.includes("w4"), `应暂停 w4：${JSON.stringify(paused3.pausedMembers)}`);
+		assert(runtime.tracker.get("w4")?.state === "interrupted", `w4 应标为 interrupted，实际 ${JSON.stringify(runtime.tracker.get("w4"))}`);
+		const w4AtPause = runtime.assignedTasksOf("w4");
+		assert(
+			w4AtPause.length === 2 && w4AtPause.some((rec) => rec.taskId === tA.taskId && rec.state === "pending_review"),
+			`暂停那一刻 w4 账本应恰 2 条且含 tA 的 pending_review：${JSON.stringify(w4AtPause)}`,
+		);
+
+		const doneTb = await runtime.finishTask("boss", tB.taskId, { outcome: "done", summary: "暂停期间验收" });
+		assert(doneTb.ok, `暂停期间 finishTask(done) 应成功：${JSON.stringify(doneTb)}`);
+
+		runCalls.length = 0;
+		insertCalls.length = 0;
+		sayCalls.length = 0;
+		abortedMembers.length = 0;
+		phase = "resumedReview";
+		const resumed3 = await runtime.resumeWork();
+		assert(resumed3.ok && !runtime.isPaused, `resumeWork 应成功：${JSON.stringify(resumed3)}`);
+		assert(!resumed3.resumedMembers.includes("w4"), `w4 不应出现在 resumedMembers：${JSON.stringify(resumed3.resumedMembers)}`);
+
+		const w4After = runtime.tracker.get("w4");
+		assert(w4After?.state === "idle", `恢复后 w4 应为 idle，实际 ${JSON.stringify(w4After)}`);
+		assert(w4After?.taskId === undefined, `恢复后 w4 的 taskId 应清空，实际 ${JSON.stringify(w4After?.taskId)}`);
+		assert(!w4After?.note?.includes("已暂停"), `恢复后 w4 的 note 不应残留暂停提示，实际 ${JSON.stringify(w4After?.note)}`);
+		// 复位只改状态：待验收的那条原样留在账本里，state 仍是 pending_review。
+		const w4Ledger = runtime.assignedTasksOf("w4");
+		assert(
+			w4Ledger.length === 1 && w4Ledger[0].taskId === tA.taskId && w4Ledger[0].state === "pending_review",
+			`恢复后 w4 账本应只剩 tA 且仍为 pending_review：${JSON.stringify(w4Ledger)}`,
+		);
+		assert(!runCalls.some((c) => c.name === "w4"), `resume 阶段不应再跑 w4：${JSON.stringify(runCalls)}`);
+		assert(!insertCalls.some((c) => c.name === "w4"), `resume 阶段不应 insert w4：${JSON.stringify(insertCalls)}`);
+		assert(!abortedMembers.includes("w4"), `resume 阶段不应 abort w4：${JSON.stringify(abortedMembers)}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("pause / resume 工具与 /steward pause|resume 子命令端到端", async () => {
 	const { createPauseTool } = await load("tools/boss/pause.js");
 	const { createResumeTool } = await load("tools/boss/resume.js");

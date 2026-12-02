@@ -637,6 +637,22 @@ export class StewardRuntime {
 			}
 		}
 
+		// 暂停快照里出现过、但暂停期间任务已被上级结单/取消的成员：既不在 pending，也没有在途账本，
+		// 靠上面两条来源都捞不回来，`markPaused` 写下的 interrupted 会永久穿越 resume。
+		// 这里只把状态复位成 idle：不 insert/say/runTask，不写 tasks.json，避免多余唤醒。
+		// `pending_review` 是「已交卷待验收」，不算在途 —— 此时成员手上没有活，不能继续挂着中断态。
+		const idleCandidates = new Set<string>();
+		for (const task of savedTasks) idleCandidates.add(task.target);
+		for (const name of savedTalkMembers) idleCandidates.add(name);
+		for (const name of idleCandidates) {
+			if (!this.team.members[name]) continue;
+			if (resumedMemberSet.has(name)) continue;
+			if (this.tracker.get(name)?.state !== "interrupted") continue;
+			if ([...this.pending.values()].some((task) => task.target === name)) continue;
+			if (this.assignedTasksOf(name).some((rec) => rec.state === "active" || rec.state === "queued")) continue;
+			this.tracker.finish(name, undefined, true);
+		}
+
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
 		const message = resumedMembers.length > 0
