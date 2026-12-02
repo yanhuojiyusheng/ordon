@@ -553,4 +553,77 @@ await check("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只�
 	}
 });
 
+// ---------------------------------------------------------------- boss 直投失败：三处都不能吞掉回执
+await check("deliverBossDirect：前台投递失败时三处都必须把回执留在缓冲里，恢复后按原序合成一次投出", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { mergeFollowUpTexts } = await load("workflow/followup-batch.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-direct-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	saveTeam(paths, loadTeam(paths));
+	const sent = [];
+	const dead = { value: false };
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-boss-direct",
+		deliverToBoss: (text, delivery) => {
+			sent.push({ text, delivery });
+			return dead.value ? false : true;
+		},
+	});
+	try {
+		const segments = (text) => text.split("\n\n---\n\n");
+
+		// A) boss 空闲 + 缓冲已有 2 条 + 投递失败：整段（含本次）留在缓冲里，顺序不变。
+		runtime.config.bossDelivery = "queue";
+		runtime.followUpBatcher.enqueue("boss", { text: "甲" });
+		runtime.followUpBatcher.enqueue("boss", { text: "乙" });
+		const mergedABC = mergeFollowUpTexts([{ text: "甲" }, { text: "乙" }, { text: "丙" }]);
+		dead.value = true;
+		runtime.delivery.deliverBossDirect("丙", false);
+		assert(sent.length === 1 && sent.at(-1).text === mergedABC, `失败那次应按「已有 + 本次」合并投一次：${JSON.stringify(sent)}`);
+		assert(runtime.followUpBatcher.count("boss") === 1, `失败后缓冲里应剩一条合成载荷，实际 ${runtime.followUpBatcher.count("boss")}`);
+
+		// B) 恢复可达后 flush：一条合成载荷原样投出，且不会叠出双 `---`。
+		dead.value = false;
+		assert(runtime.flushFollowUps("boss") === true, "恢复可达后应投出并返回 true");
+		assert(sent.length === 2, `恢复后应只补投一次，实际 ${sent.length}：${JSON.stringify(sent)}`);
+		assert(sent.at(-1).text === mergedABC, `回填后正文必须与失败那次逐字相同：${JSON.stringify(sent.at(-1).text)}`);
+		assert(segments(sent.at(-1).text).length === 3, `回填不得叠出多余分隔符：${JSON.stringify(sent.at(-1).text)}`);
+		assert(runtime.followUpBatcher.count("boss") === 0, "投出后缓冲应清空");
+
+		// C-1) 配置成 steer 时投不出去：降级留在缓冲，不丢（宁可下轮走 queue）。
+		runtime.config.bossDelivery = "steer";
+		dead.value = true;
+		runtime.delivery.deliverBossDirect("急件一", false);
+		assert(sent.at(-1).delivery === "steer", `应先按 steer 尝试：${JSON.stringify(sent.at(-1))}`);
+		assert(runtime.followUpBatcher.count("boss") === 1, `steer 失败后必须降级留在缓冲，实际 ${runtime.followUpBatcher.count("boss")}`);
+		dead.value = false;
+		assert(runtime.flushFollowUps("boss") === true, "降级条目恢复可达后应能投出");
+		assert(sent.at(-1).text === "急件一" && sent.at(-1).delivery === "queue", `降级条目应走 queue 投原文：${JSON.stringify(sent.at(-1))}`);
+		assert(runtime.followUpBatcher.count("boss") === 0, "降级条目投出后缓冲应清空");
+
+		// C-2) boss 在跑 + 连发到阈值：`enqueue` 交出的整段投不出去，必须整段回填。
+		runtime.config.bossDelivery = "auto";
+		runtime.setBossState("running");
+		dead.value = true;
+		const five = ["凑数一", "凑数二", "凑数三", "凑数四", "凑数五"];
+		for (const text of five.slice(0, 4)) runtime.delivery.deliverBossDirect(text, false);
+		assert(runtime.followUpBatcher.count("boss") === 4, `未到阈值应照常缓冲，实际 ${runtime.followUpBatcher.count("boss")}`);
+		const mergedFive = mergeFollowUpTexts(five.map((text) => ({ text })));
+		runtime.delivery.deliverBossDirect(five.at(-1), false);
+		assert(sent.at(-1).text === mergedFive && sent.at(-1).delivery === "steer", `第 5 条应触发一次 steer 投递：${JSON.stringify(sent.at(-1))}`);
+		assert(runtime.followUpBatcher.count("boss") === 1, `steer 失败后必须整段回填一条，实际 ${runtime.followUpBatcher.count("boss")}`);
+		dead.value = false;
+		runtime.setBossState("idle");
+		assert(runtime.flushFollowUps("boss") === true, "恢复可达后应投出");
+		assert(sent.at(-1).text === mergedFive, `回填后 5 条必须原序保真：${JSON.stringify(sent.at(-1).text)}`);
+		assert(segments(sent.at(-1).text).length === 5, "回填后仍是 5 条正文");
+		assert(runtime.followUpBatcher.count("boss") === 0, "投出后缓冲应清空");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---- 暂离与召回：解雇 = 暂离，30 分钟窗口，整部门解散 ----

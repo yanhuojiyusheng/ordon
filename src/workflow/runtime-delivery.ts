@@ -26,24 +26,49 @@ export class DeliveryController {
 		this.host = host;
 	}
 
+	/**
+	 * 投递失败时把整段待投文本按原序塞回缓冲： boss 侧只消费合并后的正文（`flushFollowUps` 里
+	 * `mergeFollowUpTexts`），所以回填一条合成载荷就够了，内容与顺序都不丢。
+	 *
+	 * 为什么不逐条塞回：steer 分支交出来的 `items` 通常已经攒到阈值，逐条回填会让 `count` 立刻
+	 * 再次 ≥ 阈值，下一条消息一到就又触发一次 steer，形成「失败 → 回填 → 又失败」的抖动。
+	 * 合成一条只让 `count` 记成 1（阈值计数失真，steer 触发被推迟），换取不丢件、不抖动。
+	 */
+	private requeueBossPayload(payload: string): void {
+		const outcome = this.host.followUpBatcher.enqueue("boss", { text: payload });
+		// 极端边界：回填这一条正好把已有缓冲顶到阈值，`enqueue` 会把整队交出来。此时队列已空，
+		// 再把交出的合并文本塞回一条就只是 buffered（阈值 ≥ 2），内容与顺序仍然保真。
+		if (outcome.action === "steer") {
+			const again = this.host.followUpBatcher.enqueue("boss", { text: outcome.text });
+			if (again.action === "steer") this.host.options.onWarning?.(`boss 回执缓冲回填失败，已丢失：${outcome.text.slice(0, 80)}`);
+		}
+	}
+
 	deliverBossDirect(text: string, urgent: boolean): void {
 		const mode: BossDelivery = this.host.config.bossDelivery === "auto"
 			? (urgent ? "steer" : "queue")
 			: this.host.config.bossDelivery;
 		if (mode === "steer") {
-			this.host.options.deliverToBoss(text, "steer");
+			// 配置成 steer 的这条投不出去也不能吞掉：降级留在缓冲里，等下一次 flush 走 queue。
+			if (this.host.options.deliverToBoss(text, "steer") === false) this.requeueBossPayload(text);
 			return;
 		}
 		if (this.host.bossState === "running") {
 			const outcome = this.host.followUpBatcher.enqueue("boss", { text });
 			if (outcome.action === "steer") {
-				this.host.options.deliverToBoss(outcome.text, "steer");
+				// `enqueue` 已经把队列整段交出（这批条目此刻已不在缓冲里）：投递失败必须整段回填，
+				// 否则这 5 条连同下文的后续消息一起静默丢失。
+				if (this.host.options.deliverToBoss(outcome.text, "steer") === false) this.requeueBossPayload(outcome.text);
 			}
 			return;
 		}
 		const existing = this.host.followUpBatcher.flush("boss");
+		// 手写拼接与 `mergeFollowUpTexts` 同一分隔符；`existing.text` 本身可能已是多次合并的结果。
 		const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
-		this.host.options.deliverToBoss(payload, "queue");
+		// 回填的是合成后的整段，而不是 `existing.items`：boss 侧只消费正文，拆开反而会打乱顺序、
+		// 让本次 `text` 单独的归属丢失。回填后缓冲里只有这一条，再 `flush` 时
+		// `mergeFollowUpTexts([{ text: payload }])` 对单元素就是原文 —— 不会叠出第二个 `---`。
+		if (this.host.options.deliverToBoss(payload, "queue") === false) this.requeueBossPayload(payload);
 	}
 
 	deliverSuperiorFollowUp(owner: string, item: QueuedFollowUp): void {
