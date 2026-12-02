@@ -1426,6 +1426,86 @@ export class TaskController {
 		};
 	}
 
+	/**
+	 * 已交卷但回合被 abort 时的最小收尾：只补「报告落盘 + 摘 pending 自己那条」。
+	 * 不调 `tracker.finish`（成员在暂停中必须保持「已暂停」note）、不发回执（`report(done)` 已经发过）、
+	 * 不 `recordFact`、不新增调度 —— 后半段的 `requeueSurvivingConcurrentTasks` 保持唯一出口。
+	 */
+	private settleDeliveredReport(input: {
+		taskId: string;
+		pending: QueuedTask;
+		reportPath: string;
+		startedAt: number;
+		cleanupWarning: string | undefined;
+	}): void {
+		const { taskId, pending, reportPath, startedAt, cleanupWarning } = input;
+		const target = pending.target;
+		const assigned = this.host.assignedTasks.get(taskId);
+		// 只认已确证的正式交付：打回返工（`sendTalk` 复位 `reportedDone`）或从未交卷都不进。
+		// 这里只读不推终态：报告写不进盘时必须保持 `active`，否则工单会被当成「已结算待验收」而不再重跑。
+		if (!assigned || assigned.reportedDone !== true) return;
+		const body = renderReport({
+			taskId,
+			member: target,
+			task: pending.text,
+			reply: assigned.lastReportText?.trim() || "",
+			// `## Result` 的正文来源：交付正文优先（`report(done)` 那份），没有再退回本轮正文。
+			// 注意 `renderReport` 只在 `status === "failed"` 时才用 `delivery`；这里的状态是 `done`，
+			// 所以正文必须显式进 `reply` —— 把交付正文塞 `delivery` 会让报告印出「这一轮没有任何正文输出」。
+			delivery: assigned.lastReportText?.trim() || undefined,
+			startedAt,
+			finishedAt: Date.now(),
+			sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
+			selfEdits: this.host.planState.selfEditCount,
+			// 绝不复用本回合的失败文本：abort 的 `outcome` 是 `cancelled`，它属于运行状态，不是交付内容。
+			outcome: { status: "done", text: "" },
+			cleanupWarning,
+		});
+		if (this.host.closing) return;
+		try {
+			mkdirSync(this.host.paths.reports, { recursive: true });
+			const tmp = `${reportPath}.${process.pid}.tmp`;
+			writeFileSync(tmp, body, "utf8");
+			renameSync(tmp, reportPath);
+		} catch {
+			// 写不进盘就保持现状：恢复路径仍会按「未结算」再跑一次，不能静默吞掉工单。
+			return;
+		}
+		// 报告已落盘才算结算完成：此刻再推终态，写失败的一路在上面已经原样返回。
+		this.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(taskId);
+			if (rec && rec.reportedDone === true && rec.state !== "pending_review") {
+				rec.state = "pending_review";
+				markDirty();
+			}
+			return { assigned: undefined };
+		});
+		// 删行按「确切执行身份」，不裸删 taskId：结算窗口里同一个 id 可能已被用户打回、进入新一轮
+		// （新 pending、新 startedAt、新 priorReportKey），裸删会把新一轮的 journal 行一起抹掉。
+		// 任何一条身份线索（session、开工时刻、pending 是否已换成新一轮）拿不到就保守不删：
+		// 宁可留一行让 `isTaskReportSettled` 挡住重跑，也不许删掉别人的新返工行。
+		const ownStarted = pending.started?.at;
+		const isOwnJournalRow = (row: StoredTask): boolean => {
+			if (ownStarted === undefined) return false;
+			if (row.taskId !== taskId || row.sessionId !== this.host.options.sessionId) return false;
+			if (row.started?.at !== ownStarted) return false;
+			const live = this.host.pending.get(taskId);
+			return live === undefined || live.started?.at === ownStarted;
+		};
+		if (this.host.options.sessionId) {
+			try {
+				updateTasks(this.host.paths, (tasks) => tasks.filter((task) => !isOwnJournalRow(task)));
+			} catch {
+				// 任务已落盘结算，账本清理失败不回滚报告。
+			}
+		}
+		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
+		// 暂停记录在这里**不摘**：它就是「这条工单在暂停期里等着」的唯一凭据，摘掉会让摘要虚报
+		// 「已恢复 0 条」并把成员从暂停闸门里放出来。收尾统一交给下一次 `resume` 的既有落盘过滤
+		// （报告已写盘 ⇒ `isTaskReportSettled` 为真 ⇒ 不会再被排上）。
+		this.host.onChange();
+	}
+
 	private settleTaskOutcome(input: {
 		taskId: string;
 		pending: QueuedTask;
@@ -1749,6 +1829,16 @@ export class TaskController {
 				cleanupWarning,
 				retries,
 			});
+		} else if (
+			!pending.settledByFinish &&
+			cancellation.signal.aborted &&
+			// 只在「同一 taskId 已被真实地重新 pending」时放弃补写：那说明新一轮已在跑，
+			// 本轮报告落盘归新一轮管。pending 为空（暂停/停活摘走）不算顶替，照旧补写。
+			!(this.host.pending.get(taskId) !== undefined && this.host.pending.get(taskId) !== pending)
+		) {
+			// 已交卷 + 回合被 abort（暂停/取消）：`settleTaskOutcome` 整块按 `active()` 跳过，报告永远不落盘，
+			// 恢复时又因 `isTaskReportSettled` 只看文件而被当成「未结算中断」整轮重跑。这里只补落盘，不重跑。
+			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt, cleanupWarning });
 		}
 		if (this.host.stopped || this.host.closing) return;
 		// 正常结束与取消走同一条尾部：搭乘进来的并行工单（`insert` 只投了一条「新增任务 …」触发消息）
