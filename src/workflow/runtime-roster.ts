@@ -812,7 +812,12 @@ export class RosterController {
 		return { ok: failures === 0, message: results.join("\n") };
 	}
 
-	async fire(names: string[], actor = "boss"): Promise<{ ok: boolean; message: string }> {
+	async fire(names: string[], actor = "boss"): Promise<{
+		ok: boolean;
+		message: string;
+		/** 成功时带上**本次实际被摘出花名册**的那几位（`name` + 停活前那一刻的代次）；失败时没有。 */
+		targets?: readonly StoppedTargetIdentity[];
+	}> {
 		this.host.reload();
 		if (names.length === 0) return { ok: false, message: "fire 需要至少一个名字" };
 		const unique = [...new Set([...new Set(names)].map((raw) => locate(this.host.team, raw)?.name ?? raw))];
@@ -831,7 +836,7 @@ export class RosterController {
 			// 只算不写：落盘挪到 finish 回调里（那时花名册已复核通过）。
 			return this.collectArchive(member, "fire", firedAt, deadline);
 		});
-		return this.stopMemberWork(unique, (stopped, assigned, _targets) => {
+		return this.stopMemberWork(unique, (stopped, assigned, targets) => {
 			let fired: Member[] = [];
 			let vacated: Array<{ name: string; manager: string }> = [];
 			const cleanup = this.commitRosterChange((disk) => {
@@ -874,8 +879,11 @@ export class RosterController {
 			this.host.broadcastMemberContexts(false);
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
+			// 回交身份给调用方去摘暂停快照：调用方不能自己 `locate` 猜 —— 这里用的是 `reload()` 之后、
+			// 停活前那份花名册上真正下手的几位，两次定位在代号改派窗口里会分叉。
 			return {
 				ok: true,
+				targets,
 				message: [
 					`已暂离 ${list}（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
 					`归档：${archived.map((entry) => entry.path).join("、")}`,

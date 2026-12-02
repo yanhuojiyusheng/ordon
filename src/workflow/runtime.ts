@@ -898,11 +898,28 @@ export class StewardRuntime {
 	}
 
 	private prunePausedMembers(names: ReadonlySet<string>): void {
-		if (names.size === 0) return;
-		this.pausedTasks = this.pausedTasks.filter((task) => !names.has(task.target));
-		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !names.has(name));
-		for (const name of names) {
-			this.retryMembers.delete(name);
+		this.prunePausedIdentities([...names].map((name) => ({ name })));
+	}
+
+	/**
+	 * 按「`name` + 代次」摘暂停条目：只摘 `identities` 里那一位、且代次对得上的那一份。
+	 *
+	 * 为什么区分代次：同名重招后是另一个人，新代的重试记录不属于被摘掉的旧代（`pausedTasks` 自带
+	 * `generation`，`retryMembers` 的值就是代次）。`pausedTalkMembers` 是全局单份暂停名单，一次暂停只有
+	 * 一份，按名字摘即可。`generation` 缺省时退回名字级口径。
+	 */
+	private prunePausedIdentities(identities: readonly { name: string; generation?: number }[]): void {
+		if (identities.length === 0) return;
+		const exact = new Map(identities.map((identity) => [identity.name, identity.generation]));
+		const hit = (name: string, generation: number | undefined): boolean => {
+			if (!exact.has(name)) return false;
+			const wanted = exact.get(name);
+			return wanted === undefined || wanted === (generation ?? 1);
+		};
+		this.pausedTasks = this.pausedTasks.filter((task) => !hit(task.target, task.generation));
+		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !exact.has(name));
+		for (const name of exact.keys()) {
+			if (hit(name, this.retryMembers.get(name))) this.retryMembers.delete(name);
 		}
 	}
 
@@ -1233,9 +1250,12 @@ export class StewardRuntime {
 	}
 
 	async fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }> {
-		const resolved = new Set(names.map((n) => locate(this.team, n.trim())?.name ?? n.trim()));
+		// 摘暂停条目要用「真正被摘出花名册的那一位」的身份，不能在这里先 `locate`：
+		// `roster.fire` 自己会先 `reload()` 再重新解析代号，等待窗口里代号可能已被改派给别人，
+		// 两次定位分叉时这里算出来的就是**另一个人的**名字 —— 摘掉的会是还在册、仍在暂停的人的条目，
+		// 他此后永远唤不起来（`prunePausedMembers` 纯内存，误摘即时生效）。
 		const result = await this.roster.fire(names, actor);
-		if (result.ok) this.prunePausedMembers(resolved);
+		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
 		return result;
 	}
 

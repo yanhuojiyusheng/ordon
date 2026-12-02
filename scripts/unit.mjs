@@ -108,6 +108,7 @@ const suites = [
 	"crash-log.mjs",
 	"wait-barrier.mjs",
 	"pause-target.mjs",
+	"fire-identity.mjs",
 	"view.mjs",
 ];
 const domainFiles = readdirSync(new URL("./unit/", import.meta.url)).filter((name) => name.endsWith(".mjs"));
