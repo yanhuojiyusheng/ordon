@@ -58,7 +58,7 @@ import {
 	type UsageEvent,
 } from "./runtime-types.js";
 import { StatusTracker } from "./status.js";
-import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
+import { lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -142,6 +142,12 @@ export class StewardRuntime {
 	private pausedReason: string | undefined;
 	private pausedTasks: ReloadTask[] = [];
 	private pausedTalkMembers: string[] = [];
+	/**
+	 * 唤醒失败、等待下一次 `resume` 重试的 talk 成员（name → 失败当时的成员代次）。
+	 * 失败不能落成「已停止」语义：状态保持在 interrupted + 暂停文案，只把「这个人还没唤醒成功」记下来。
+	 * 代次必须记失败那一刻的，靠它挡「同名允许了换代」后旧名字残留。
+	 */
+	private retryMembers = new Map<string, number>();
 	/** pause/resume 的 FIFO 串行队列：同一时刻只允许一次在跑，后到者排队等前一个落定。 */
 	private lifecycle: Promise<void> = Promise.resolve();
 	/** 当前对话对象：undefined = boss（默认），成员 name = 直接跟这个人说。 */
@@ -451,6 +457,7 @@ export class StewardRuntime {
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
+		this.retryMembers.clear();
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
 		this.followUpBatcher.clear();
@@ -557,7 +564,15 @@ export class StewardRuntime {
 			}
 		}
 
-		if (taskSnapshot.length === 0 && workingMembers.size === 0) {
+		// 上一轮遗留的待重试快照不能在本轮被整体覆盖：`taskSnapshot` 只含当前在途（`pending`），
+		// 而等待重试的任务恰恰已不在 `pending` 里（登记失败/被 pause 摘空）。只算一次，下面合并与早退都用它。
+		const carried = this.carriedRetryTasks();
+		// 早退判据必须把「只剩遗留待重试项」算进来：那说明还有人等着下一次 resume 被拾起，
+		// 不能回「无需暂停」把快照丢掉。
+		// 只有待重试成员（`retryMembers`）时也不能早退：`hasPausedTasks()` 已为 true，回「无需暂停」会
+		// 造出「isPaused=false 却仍待恢复」的矛盾态。候选先按代次/离册筛一遍，旧代残留不算「有活可恢复」。
+		this.pruneRetryMembers();
+		if (taskSnapshot.length === 0 && workingMembers.size === 0 && carried.length === 0 && this.retryMembers.size === 0) {
 			return {
 				ok: true,
 				pausedTasks: 0,
@@ -570,7 +585,16 @@ export class StewardRuntime {
 		const cleanReason = reason?.trim() || undefined;
 		this.paused = true;
 		this.pausedReason = cleanReason;
-		this.pausedTasks = taskSnapshot;
+		// 并集只影响「恢复时该起哪些任务」，不参与 `workingMembers`/`taskTargets` —— 遗留快照的成员不一定在跑，
+		// 不能因此多调一次 `pool.abort`。按 taskId 一次去重，同一 id 以本轮快照为准（它带本轮最新的 started/assigner）。
+		// 不合并就等于丢任务：下一次 `resumeWorkInner` 在 `savedTasks` 非空时只把这份名单交给 `resumeTasks(ids)`。
+		const merged = new Map<string, ReloadTask>();
+		for (const task of taskSnapshot) merged.set(task.taskId, task);
+		for (const task of carried) if (!merged.has(task.taskId)) merged.set(task.taskId, task);
+		// 摘要报「本次暂停保存的条数」，在 await 之前定死：期间若有成员被 fire，`prunePausedMembers`
+		// 会把它的条目从 `pausedTasks` 摘掉，事后读 `pausedTasks.length` 会少报（C10 的换代现场）。
+		const savedCount = merged.size;
+		this.pausedTasks = [...merged.values()];
 		this.pausedTalkMembers = talkOnlyMembers;
 
 		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
@@ -613,8 +637,15 @@ export class StewardRuntime {
 		// 摘要只报真正写了暂停态的名字，否则会「已暂停 2 名」而 tracker 里只有 1 个 interrupted。
 		const pausedList = pausedNow;
 		const who = pausedList.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
+		const whoText = pausedList.length > 0 ? `（${who}）` : "";
 		const reasonSuffix = cleanReason ? `（原因：${cleanReason}）` : "";
-		const summary = `已暂停 ${pausedList.length} 名工作成员（${who}），保留 ${taskSnapshot.length} 条在途任务与当前状态${reasonSuffix}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`;
+		// 计数报合并后的全集（本轮在途 + 上一轮遗留待重试）：它们都会在 resume 时被拾起，
+		// 只报 `taskSnapshot.length` 会让「还有 1 条在等重试」在摘要里隐形。
+		// 只有待重试、没有正在工作的成员时，摘要不能说成「全员空闲」：还有活等下一次「继续」重试。
+		const waiting = this.retryMembers.size;
+		const summary = pausedList.length > 0
+			? `已暂停 ${pausedList.length} 名工作成员${whoText}，保留 ${savedCount} 条在途任务与当前状态${reasonSuffix}${waiting > 0 ? `，另有 ${waiting} 名成员待重试` : ""}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`
+			: `已暂停（当前没有正在运行或等待中的成员${waiting > 0 ? `，另有 ${waiting} 名成员等待下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffix}。恢复时请调用 resume 或 /steward resume。`;
 		this.emitViz({
 			kind: "message",
 			from: "system",
@@ -625,7 +656,7 @@ export class StewardRuntime {
 		this.options.onChange?.();
 		return {
 			ok: true,
-			pausedTasks: taskSnapshot.length,
+			pausedTasks: savedCount,
 			pausedMembers: pausedList,
 			message: summary,
 		};
@@ -644,13 +675,16 @@ export class StewardRuntime {
 		this.reload();
 		const savedTasks = [...this.pausedTasks];
 		const savedTalkMembers = [...this.pausedTalkMembers];
-		const diskTasks = this.options.sessionId
-			? readTasks(this.paths).filter(
-				(task) => task.sessionId === this.options.sessionId && !this.pending.has(task.taskId) && !isTaskReportSettled(this.paths, task),
-			)
-			: [];
+		const retryNames = [...this.retryMembers.keys()];
+		const diskTasks = this.resumableDiskTasks();
 
-		if (!this.paused && savedTasks.length === 0 && savedTalkMembers.length === 0 && diskTasks.length === 0) {
+		if (
+			!this.paused &&
+			savedTasks.length === 0 &&
+			savedTalkMembers.length === 0 &&
+			retryNames.length === 0 &&
+			diskTasks.length === 0
+		) {
 			return {
 				ok: true,
 				resumedTasks: 0,
@@ -670,19 +704,58 @@ export class StewardRuntime {
 		for (const [taskId, task] of this.pending) {
 			if (!beforePending.has(taskId)) resumedMemberSet.add(task.target);
 		}
+		// `resumeTasks` 只回一个计数：没排上回合的任务要自己算，把失败项写回暂停快照等下一次 `resume`。
+		// 判据必须按 taskId 精确匹配账本：用「该成员还有 active」代替会连坐同成员另一条在跑的任务、
+		// 还会把 `queued` 的失败当成已恢复丢掉。
+		// 只有无 sessionId 才需要内存兜底：有 sessionId 时 `resumeOne` 的失败分支已经把快照留在 tasks.json，
+		// 再写回一份会让下一次 `resumeWork` 对同一条任务发两次恢复。
+		// `attempted` 是本轮真正动过恢复的任务全集（快照 + 落盘兜底），两者是不同来源，不能相加：
+		// 无 session 时 `savedTasks` 就是全部，有 session 时 `savedTasks` 已空、只剩 `diskTasks`。
+		const attempted = savedTasks.length > 0 ? savedTasks : diskTasks;
+		const retryTasks = attempted.filter((task) => !this.pending.has(task.taskId) && this.isCurrentTask(task) && this.ledgerLive(task));
+		// 有 sessionId 时 `resumeOne` 的失败分支已把快照留在 tasks.json，再写回内存会让下一次 `resumeWork`
+		// 对同一条任务发两次恢复。
+		if (!this.options.sessionId && retryTasks.length > 0) this.pausedTasks = retryTasks;
 
 		const wakePrompt = messageFrom("steward", "工作已恢复，请继续暂停前的事务（最新状态见下方 [STEWARD ACTIVE] 块）。");
-		for (const name of savedTalkMembers) {
-			if (!this.team.members[name] || resumedMemberSet.has(name)) continue;
-			if (this.tracker.get(name)?.state === "idle") continue;
+		// 代次在拿到名单的这一刻就定死：循环里前面的成员要 await 唤醒，期间后面的成员可能已被 fire + 重招，
+		// 那时再「现取 generation」就会把新代当成这次要唤醒的目标。
+		const savedGenerations = new Map<string, number>();
+		for (const name of new Set([...savedTalkMembers, ...retryNames])) {
+			const member = this.team.members[name];
+			if (member) savedGenerations.set(name, member.generation ?? 1);
+		}
+		for (const name of savedGenerations.keys()) {
+			if (!this.team.members[name] || resumedMemberSet.has(name)) {
+				this.retryMembers.delete(name);
+				continue;
+			}
+			if ((this.team.members[name].generation ?? 1) !== savedGenerations.get(name)) {
+				// 已经换代：这次唤醒请求不属于新代，既不成功也不留待重试。
+				this.retryMembers.delete(name);
+				continue;
+			}
+			// 旧代名的残留就地 prune（同口径，见 `pruneRetryMembers`）。
+			if (this.retryMembers.has(name) && this.retryMembers.get(name) !== (this.team.members[name].generation ?? 1)) {
+				this.retryMembers.delete(name);
+				continue;
+			}
+			if (!this.retryMembers.has(name) && this.tracker.get(name)?.state === "idle") {
+				this.retryMembers.delete(name);
+				continue;
+			}
 			this.tracker.begin(name, undefined, { resuming: true });
 			try {
 				await this.syncMemberContext(name, true);
 				await this.pool.insert(name, wakePrompt);
 				resumedMemberSet.add(name);
+				this.retryMembers.delete(name);
 			} catch (error) {
-				this.tracker.finish(name, "last task failed", true);
-				this.options.onWarning?.(`恢复成员 ${name} 失败：${(error as Error).message}`);
+				// 失败只留待重试记录：`finish(name, ...)` 会写「已停止/last task failed」语义，这里不能吞掉重试机会。
+				// 代次记失败那一刻的（`savedGenerations` 已定死），不用新代现取读数充当原代。
+				this.retryMembers.set(name, savedGenerations.get(name) ?? 1);
+				this.tracker.markPaused(name);
+				this.options.onWarning?.(`恢复成员 ${name} 失败，已保留待重试：${(error as Error).message}`);
 			}
 		}
 
@@ -695,6 +768,7 @@ export class StewardRuntime {
 		for (const name of savedTalkMembers) idleCandidates.add(name);
 		for (const name of idleCandidates) {
 			if (!this.team.members[name]) continue;
+			if (this.retryMembers.has(name)) continue;
 			if (resumedMemberSet.has(name)) continue;
 			if (this.tracker.get(name)?.state !== "interrupted") continue;
 			if ([...this.pending.values()].some((task) => task.target === name)) continue;
@@ -704,9 +778,20 @@ export class StewardRuntime {
 
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
+		const pendingRetry = [...this.retryMembers.keys()];
+		// 待重试任务数按本轮实际尝试过的集合算（不是 `pausedTasks.length`：有 sessionId 时它恒为 0）。
+		const retryTaskCount = retryTasks.length;
+		// A 恢复成功、B 仍待重试时，两条都要报：只报成员数会让「还有任务没起起来」在摘要里隐形。
+		const retryNote = [
+			pendingRetry.length > 0 ? `${pendingRetry.length} 名成员唤醒失败` : "",
+			retryTaskCount > 0 ? `${retryTaskCount} 条在途任务待重试` : "",
+		].filter((part) => part.length > 0).join("、");
+		const retrySuffix = retryNote.length > 0 ? `；另有 ${retryNote}` : "";
 		const message = resumedMembers.length > 0
-			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${who}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}；空闲成员保持 idle。`
-			: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
+			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${who}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}${retrySuffix}；空闲成员保持 idle。`
+			: pendingRetry.length > 0 || retryTaskCount > 0
+				? `已退出暂停，但仍有 ${pendingRetry.length} 名成员唤醒失败、${retryTaskCount} 条在途任务待重试；修好后请再次执行 resume。`
+				: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
 
 		this.emitViz({
 			kind: "message",
@@ -732,6 +817,9 @@ export class StewardRuntime {
 		for (const name of this.pausedTalkMembers) {
 			if (this.team.members[name]) names.add(name);
 		}
+		for (const name of this.retryMembers.keys()) {
+			if (this.team.members[name]) names.add(name);
+		}
 		return [...names];
 	}
 
@@ -739,6 +827,52 @@ export class StewardRuntime {
 		if (names.size === 0) return;
 		this.pausedTasks = this.pausedTasks.filter((task) => !names.has(task.target));
 		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !names.has(name));
+		for (const name of names) {
+			this.retryMembers.delete(name);
+		}
+	}
+
+	/**
+	 * 丢掉已离册、或已换代的待重试记录：那属于「旧代的人」，不该再算作「有活可恢复」。
+	 * `pauseWorkInner` 的早退判据与 `resumeWorkInner` 的唤醒循环共用这一份口径。
+	 */
+	private pruneRetryMembers(): void {
+		for (const [name, generation] of this.retryMembers) {
+			const member = this.team.members[name];
+			if (!member || (member.generation ?? 1) !== generation) this.retryMembers.delete(name);
+		}
+	}
+
+	/**
+	 * 仍有效、值得下一次 `resume` 再拾起的遗留暂停快照：成员还在、代次仍是当前代、账本还没结算。
+	 * 「过期代次」与「已结单」的条目一律丢掉 —— 它们不该再被当成本次暂停要保存的工作。
+	 *
+	 * 有 sessionId 时首次恢复失败只把快照留在 `tasks.json`（内存的 `pausedTasks` 在那次 resume 里已清空），
+	 * 所以盘上的有效未决项也是遗留来源：只看内存会让下一次 `pauseWork` 缺那一条，
+	 * 随后 `resumeTasks(savedTasks)` 按名单里的 id 过滤磁盘就把它漏掉（B 永久 queued）。
+	 */
+	private carriedRetryTasks(): ReloadTask[] {
+		const valid = (task: ReloadTask) =>
+			Boolean(this.team.members[task.target]) && this.isCurrentTask(task) && this.ledgerLive(task);
+		const merged = new Map<string, ReloadTask>();
+		for (const task of this.pausedTasks) if (valid(task)) merged.set(task.taskId, task);
+		if (this.options.sessionId) {
+			for (const task of this.resumableDiskTasks()) if (valid(task) && !merged.has(task.taskId)) merged.set(task.taskId, task);
+		}
+		return [...merged.values()];
+	}
+
+	/**
+	 * 这条任务在账本里是否仍是在途（`active` 或 `queued`）。
+	 * 必须按 taskId 精确匹配：只按成员匹配会让同成员另一条在跑的任务把这条已失败的当成已恢复，
+	 * 而 `queued` 整类会被错丢。
+	 */
+	private ledgerLive(task: ReloadTask): boolean {
+		// 成员已离册（fire 掉了）时账本可能还没落盘清干净：此时不能把遗留快照当「有人还等着恢复」。
+		if (!this.team.members[task.target]) return false;
+		return this.assignedTasksOf(task.target).some(
+			(rec) => rec.taskId === task.taskId && (rec.state === "active" || rec.state === "queued"),
+		);
 	}
 
 	/** 等当前在途任务收尾，供运行时探针和测试使用。 */
@@ -918,6 +1052,7 @@ export class StewardRuntime {
 			if (trimmed === "all") {
 				this.pausedTasks = [];
 				this.pausedTalkMembers = [];
+				this.retryMembers.clear();
 			} else {
 				const resolved = locate(this.team, trimmed)?.name ?? trimmed;
 				this.prunePausedMembers(new Set([resolved]));
@@ -1182,9 +1317,22 @@ export class StewardRuntime {
 	}
 
 	hasPausedTasks(): boolean {
+		if (this.retryMembers.size > 0) return true;
 		if (this.pausedTasks.length > 0 || this.pausedTalkMembers.length > 0) return true;
+		return this.resumableDiskTasks().length > 0;
+	}
+
+	/**
+	 * 本会话尚未完成的落盘任务：`hasPausedTasks()` 与 `resumeWorkInner` 共用这一份判据，
+	 * 两处各写一节等价 filter 时只要漏掉一个分类（例如「成员还在、代次没变」），
+	 * 就会出现「说有待恢复、恢复时又一条都不拾」的撕裂。`readTasks()` 已滤掉已结单的条目。
+	 */
+	private resumableDiskTasks(): ReloadTask[] {
 		const { sessionId } = this.options;
-		return Boolean(sessionId && readTasks(this.paths).some((task) => task.sessionId === sessionId));
+		if (!sessionId) return [];
+		return readTasks(this.paths).filter(
+			(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
+		);
 	}
 
 	snapshotReloadTasks(): ReloadTask[] {

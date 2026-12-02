@@ -1617,6 +1617,408 @@ await check("pause / resume：暂停保存任务与 worktree 状态、不动 idl
 			assert(r1.resumedMembers.includes("m1"), `④ 第一次应已唤醒 m1：${JSON.stringify(r1)}`);
 			assert(r2.message.includes("当前没有已暂停的工作需要恢复"), `④ 第二次应在排队后回早退文案：${r2.message}`);
 		});
+
+		// ⑤ talk 成员唤醒失败必须留下可重试记录：状态仍是 interrupted + 暂停文案，不得落成「已停止」。
+		const retryRepo = mkdtempSync(join(tmpdir(), "steward-retry-talk-"));
+		try {
+			const retryPaths = stewardPaths(retryRepo);
+			const retryTeam = loadTeam(retryPaths);
+			hireMembers(retryTeam, retryPaths, [{ name: "m1", codename: "阿话", role: "manager", department: "core" }]);
+			saveTeam(retryPaths, retryTeam);
+			const retryWarnings = [];
+			const retryRt = new StewardRuntime({
+				cwd: retryRepo,
+				sessionId: "sess-retry-talk",
+				deliverToBoss: () => {},
+				onWarning: (msg) => retryWarnings.push(msg),
+			});
+			retryRt.tracker.hydrate();
+			const retryInserts = [];
+			let failInserts = 2;
+			retryRt.pool.setMemberDir = async () => {};
+			retryRt.pool.releaseMemberDir = async () => {};
+			retryRt.pool.setContext = async () => {};
+			retryRt.pool.abort = async () => {};
+			retryRt.pool.runTask = async () => ({ status: "done", text: "完工" });
+			retryRt.pool.insert = async (name, text) => {
+				retryInserts.push({ name, text });
+				if (failInserts > 0) {
+					failInserts -= 1;
+					throw new Error("temporary rack failure");
+				}
+				return "";
+			};
+			retryRt.tracker.begin("m1");
+			const retryPause = await retryRt.pauseWork("唤醒失败重试");
+			assert(retryPause.ok && retryPause.pausedMembers.includes("m1"), `⑤ 前置：应已暂停 talk 成员 m1：${JSON.stringify(retryPause)}`);
+
+			const firstResume = await retryRt.resumeWork();
+			const failedState = retryRt.tracker.get("m1");
+			assert(failedState?.state === "interrupted", `⑤ 首次唤醒失败后 m1 必须仍是 interrupted 等重试，实际 ${JSON.stringify(failedState)}`);
+			assert(failedState?.note === "已暂停（等待 resume 恢复）", `⑤ 失败后应保留暂停文案，实际 ${JSON.stringify(failedState?.note)}`);
+			assert(failedState?.note !== "last task failed", "⑤ 反向断言：失败待重试不得写成 last task failed");
+			assert(retryRt.retryMembers.has("m1"), `⑤ 失败后必须留下可重试记录，实际 ${JSON.stringify([...retryRt.retryMembers.keys()])}`);
+			assert(retryRt.retryMembers.get("m1") === retryTeam.members.m1.generation, `⑤ 可重试记录必须带上失败当时的成员代次，实际 ${JSON.stringify(retryRt.retryMembers.get("m1"))} / ${retryTeam.members.m1.generation}`);
+			assert(retryRt.hasPausedTasks() === true, "⑤ 失败待重试时 hasPausedTasks 必须仍为 true");
+			assert(firstResume.resumedMembers.length === 0, `⑤ 首次失败不应计入 resumedMembers：${JSON.stringify(firstResume)}`);
+			assert(firstResume.message.includes("待重试"), `⑤ message 必须如实报出待重试：${firstResume.message}`);
+			assert(retryWarnings.some((msg) => msg.includes("已保留待重试")), `⑤ 应发出保留待重试的告警：${JSON.stringify(retryWarnings)}`);
+
+			// ⑥ 第二次 resume 不得回早退文案，且必须真的再插一次。
+			const secondResume = await retryRt.resumeWork();
+			assert(!secondResume.message.includes("当前没有已暂停的工作需要恢复"), `⑥ 有待重试记录时不得回早退文案：${secondResume.message}`);
+			assert(retryInserts.length === 2, `⑥ 第二次 resume 必须真的再试一次，实际 insertCalls=${retryInserts.length}`);
+			assert(retryInserts.every((call) => call.text.includes("工作已恢复")), `⑥ 重试应沿用原唤醒文案：${JSON.stringify(retryInserts)}`);
+			assert(retryRt.retryMembers.has("m1") && retryRt.hasPausedTasks() === true, "⑥ 第二次仍失败时记录与 hasPausedTasks 都要保留");
+
+			// ⑦ 第三次成功：running + note 清 + 记录清空；负对照：无暂停时 hasPausedTasks 为假。
+			const thirdResume = await retryRt.resumeWork();
+			const resumedState = retryRt.tracker.get("m1");
+			assert(retryInserts.length === 3, `⑦ 第三次应补唤醒一次，实际 insertCalls=${retryInserts.length}`);
+			assert(thirdResume.resumedMembers.includes("m1"), `⑦ 第三次应把 m1 计入已唤醒：${JSON.stringify(thirdResume)}`);
+			assert(resumedState?.state === "running" && resumedState?.note === undefined, `⑦ 重试成功后应 running 且清掉暂停文案，实际 ${JSON.stringify(resumedState)}`);
+			assert(retryRt.retryMembers.has("m1") === false, "⑦ 成功后必须清掉可重试记录");
+			assert(retryRt.hasPausedTasks() === false, "⑦ 重试成功后 hasPausedTasks 必须为 false");
+		} finally {
+			rmSync(retryRepo, { recursive: true, force: true });
+		}
+
+		// ⑧ 无 sessionId：任务恢复失败时盘上没有快照，必须留在内存等待下一次 resume 重试。
+		const noSessRepo = mkdtempSync(join(tmpdir(), "steward-retry-nosess-"));
+		try {
+			const noSessPaths = stewardPaths(noSessRepo);
+			const noSessTeam = loadTeam(noSessPaths);
+			hireMembers(noSessTeam, noSessPaths, [{ name: "w5", codename: "阿无", role: "worker", department: "core" }]);
+			saveTeam(noSessPaths, noSessTeam);
+			const noSessWarnings = [];
+			const noSessRt = new StewardRuntime({
+				cwd: noSessRepo,
+				deliverToBoss: () => {},
+				onWarning: (msg) => noSessWarnings.push(msg),
+			});
+			noSessRt.tracker.hydrate();
+			const noSessRuns = [];
+			const firstRunStarted = Promise.withResolvers();
+			const secondRunStarted = Promise.withResolvers();
+			const noSessGate = Promise.withResolvers();
+			noSessRt.pool.setMemberDir = async () => {};
+			noSessRt.pool.releaseMemberDir = async () => {};
+			noSessRt.pool.setContext = async () => {};
+			noSessRt.pool.insert = async () => "";
+			noSessRt.pool.abort = async () => {};
+			noSessRt.pool.runTask = async (name, _prompt, _timeout, signal) => {
+				noSessRuns.push(name);
+				if (noSessRuns.length === 1) {
+					firstRunStarted.resolve();
+					await new Promise((resolve) => {
+						if (signal?.aborted) resolve();
+						else signal?.addEventListener("abort", resolve, { once: true });
+					});
+					return { status: "failed", text: "", error: "cancelled" };
+				}
+				secondRunStarted.resolve();
+				await noSessGate.promise;
+				return { status: "done", text: "无会话任务恢复后完工" };
+			};
+			const noSessTask = await noSessRt.createTask("w5", "无会话在途任务");
+			await firstRunStarted.promise;
+			const noSessPause = await noSessRt.pauseWork("无会话暂停");
+			assert(noSessPause.ok && noSessPause.pausedTasks === 1, `⑧ 前置：应暂停 1 条无会话任务：${JSON.stringify(noSessPause)}`);
+			const originalRegister = noSessRt.tasks.registerTask;
+			noSessRt.tasks.registerTask = () => {
+				throw new Error("tasks.json 写不进盘");
+			};
+			const noSessFirst = await noSessRt.resumeWork();
+			assert(noSessFirst.resumedTasks === 0, `⑧ 首轮失败应恢复 0 条：${JSON.stringify(noSessFirst)}`);
+			assert(noSessRt.pausedTasks.length === 1 && noSessRt.pausedTasks[0].taskId === noSessTask.taskId, `⑧ 无会话恢复失败必须把任务写回暂停快照等重试，实际 ${JSON.stringify(noSessRt.pausedTasks)}`);
+			assert(noSessRt.hasPausedTasks() === true, "⑧ 有待重试任务时 hasPausedTasks 必须仍为 true");
+			assert(noSessFirst.message.includes("待重试"), `⑧ 首轮 message 必须如实报出待重试：${noSessFirst.message}`);
+			assert(noSessWarnings.some((msg) => msg.includes("已保留任务快照供重试")), `⑧ 应发出保留快照的告警：${JSON.stringify(noSessWarnings)}`);
+			noSessRt.tasks.registerTask = originalRegister;
+			const noSessSecond = await noSessRt.resumeWork();
+			assert(noSessSecond.resumedTasks === 1, `⑧ 第二次 resume 应真正续跑 1 条，实际 ${JSON.stringify(noSessSecond)}`);
+			assert(noSessSecond.resumedMembers.includes("w5"), `⑧ 第二次应唤醒 w5：${JSON.stringify(noSessSecond)}`);
+			assert(noSessRt.pausedTasks.length === 0, `⑧ 重试成功应清空待重试快照，实际 ${JSON.stringify(noSessRt.pausedTasks)}`);
+			await secondRunStarted.promise;
+			assert(noSessRuns.length === 2, `⑧ 续跑的 runTask 应真的再跑一次，实际 ${JSON.stringify(noSessRuns)}`);
+			noSessGate.resolve();
+			await noSessRt.settlePending(5000);
+		} finally {
+			rmSync(noSessRepo, { recursive: true, force: true });
+		}
+
+		// ⑨ 快照并集（boss 19:25 实证的边界）：A 已恢复正常在跑、B 恢复登记失败留在待重试，
+		// 再次 pause 不能把 B 整体覆盖掉 —— 第二次 resume 必须把 A、B 两条都起起来。
+		const carryRepo = mkdtempSync(join(tmpdir(), "steward-carry-"));
+		try {
+			const carryPaths = stewardPaths(carryRepo);
+			const carryTeam = loadTeam(carryPaths);
+			hireMembers(carryTeam, carryPaths, [{ name: "w6", codename: "阿六", role: "worker", department: "core" }]);
+			saveTeam(carryPaths, carryTeam);
+			const carryRt = new StewardRuntime({ cwd: carryRepo, sessionId: "sess-carry-1", deliverToBoss: () => {}, onWarning: () => {} });
+			carryRt.tracker.hydrate();
+			const carryRuns = [];
+			const carryAborts = [];
+			const carryReleases = [];
+			let carryPhase = "first";
+			let carryRunNo = 0;
+			const aStarted = Promise.withResolvers();
+			carryRt.pool.setMemberDir = async () => {};
+			carryRt.pool.releaseMemberDir = async () => {};
+			carryRt.pool.setContext = async () => {};
+			carryRt.pool.insert = async () => "";
+			carryRt.pool.abort = async (name) => {
+				carryAborts.push({ phase: carryPhase, name });
+			};
+			carryRt.worktrees.isBound = () => true;
+			carryRt.worktrees.releaseWorktree = async (name) => {
+				carryReleases.push({ phase: carryPhase, name });
+			};
+			carryRt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+				carryRunNo += 1;
+				if (carryPhase !== "again") {
+					if (carryRunNo === 1) aStarted.resolve();
+					await new Promise((resolve) => {
+						if (signal?.aborted) resolve();
+						else signal?.addEventListener("abort", resolve, { once: true });
+					});
+					return { status: "failed", text: "", error: "cancelled" };
+				}
+				carryRuns.push({ phase: carryPhase, name: _name });
+				return { status: "done", text: `${_name} 完工` };
+			};
+
+			const taskA = await carryRt.createTask("w6", "任务甲");
+			await aStarted.promise;
+			const taskB = await carryRt.createTask("w6", "任务乙");
+			assert(carryRt.assignedTasksOf("w6").find((rec) => rec.taskId === taskB.taskId)?.state === "queued", "⑨ 前置：任务乙应排队等同成员空闲");
+			const carryPause1 = await carryRt.pauseWork("第一次暂停");
+			assert(carryPause1.pausedTasks === 2, `⑨ 前置：应暂停 2 条：${JSON.stringify(carryPause1)}`);
+
+			// 让「任务乙」的登记失败：它进不了 pending，只能留在暂停快照里等重试。
+			const carryRegister = carryRt.tasks.registerTask;
+			carryRt.tasks.registerTask = function (taskId, ...args) {
+				if (taskId === taskB.taskId) throw new Error("temporary registration failure for queued task");
+				return carryRegister.call(this, taskId, ...args);
+			};
+			carryPhase = "resumed";
+			const carryResume1 = await carryRt.resumeWork();
+			carryRt.tasks.registerTask = carryRegister;
+			assert(carryResume1.resumedTasks === 1, `⑨ 首轮只应恢复 1 条（乙登记失败）：${JSON.stringify(carryResume1)}`);
+			// 有 sessionId 时失败项留在盘上（`resumeOne` 已保住快照），内存快照不再写回 —— 两处都断言。
+			assert(
+				carryRt.pausedTasks.length === 0 ||
+					(carryRt.pausedTasks.length === 1 && carryRt.pausedTasks[0].taskId === taskB.taskId),
+				`⑨ 登记失败的任务必须留在可重试位置，实际内存快照 ${JSON.stringify(carryRt.pausedTasks.map((t) => t.taskId))}`,
+			);
+			assert(
+				carryRt.resumableDiskTasks().some((t) => t.taskId === taskB.taskId),
+				`⑨ 有 sessionId 时失败项必须留在 tasks.json 等重试，实际 ${JSON.stringify(carryRt.resumableDiskTasks().map((t) => t.taskId))}`,
+			);
+			assert(carryRt.hasPausedTasks() === true, "⑨ 有待重试任务时 hasPausedTasks 必须仍为 true");
+
+			// 第二次 pause：乙不在 pending 里（它只是遗留快照），不能被当成「在跑」再 abort 一次。
+			const abortBefore = carryAborts.length;
+			const releaseBefore = carryReleases.length;
+			const carryPause2 = await carryRt.pauseWork("第二次暂停");
+			const pause2Aborts = carryAborts.slice(abortBefore);
+			const pause2Releases = carryReleases.slice(releaseBefore);
+			assert(
+				carryRt.pausedTasks.some((task) => task.taskId === taskA.taskId) &&
+					carryRt.pausedTasks.some((task) => task.taskId === taskB.taskId),
+				`⑨ 第二次暂停必须把「本轮在途 + 遗留待重试」按 taskId 取并集，实际 ${JSON.stringify(carryRt.pausedTasks.map((t) => t.taskId))}`,
+			);
+			assert(carryPause2.pausedTasks === 2, `⑨ 摘要里的任务数必须含遗留待重试那条：${JSON.stringify(carryPause2)}`);
+			assert(
+				pause2Aborts.length === 1 && pause2Aborts.every((call) => call.name === "w6"),
+				`⑨ 第二次暂停对该成员应恰好 abort 一次（乙不是当前在途），实际 ${JSON.stringify(pause2Aborts)}`,
+			);
+			assert(
+				pause2Releases.length === 1 && pause2Releases.every((call) => call.name === "w6"),
+				`⑨ 第二次暂停对该成员应恰好 releaseWorktree 一次，实际 ${JSON.stringify(pause2Releases)}`,
+			);
+
+			// 第二次 resume：甲、乙都必须起跑。
+			carryPhase = "again";
+			const carryResume2 = await carryRt.resumeWork();
+			assert(carryResume2.resumedTasks === 2, `⑨ 第二次 resume 必须把甲、乙两条都续跑，实际 ${JSON.stringify(carryResume2)}`);
+			await carryRt.settlePending(5000);
+			assert(carryRuns.length === 2 && carryRuns.every((call) => call.phase === "again"), `⑨ 第二次 resume 的 runTask 次数应为 2，实际 ${JSON.stringify(carryRuns)}`);
+			assert(carryRt.pausedTasks.length === 0, `⑨ 两条都续跑后不应残留暂停快照：${JSON.stringify(carryRt.pausedTasks)}`);
+		} finally {
+			rmSync(carryRepo, { recursive: true, force: true });
+		}
+
+		// ⑨b 负对照：乙换成另一个成员（不同 target）—— 它不在第二次 pause 的在途集合里，
+		// 所以既不该被 abort、也不该被 releaseWorktree，但第二次 resume 仍要把它起起来。
+		const crossRepo = mkdtempSync(join(tmpdir(), "steward-carry-cross-"));
+		try {
+			const crossPaths = stewardPaths(crossRepo);
+			const crossTeam = loadTeam(crossPaths);
+			hireMembers(crossTeam, crossPaths, [
+				{ name: "w6", codename: "阿六", role: "worker", department: "core" },
+				{ name: "w7", codename: "阿七", role: "worker", department: "core" },
+			]);
+			saveTeam(crossPaths, crossTeam);
+			const crossRt = new StewardRuntime({ cwd: crossRepo, sessionId: "sess-carry-2", deliverToBoss: () => {}, onWarning: () => {} });
+			crossRt.tracker.hydrate();
+			const crossRuns = [];
+			const crossAborts = [];
+			const crossReleases = [];
+			let crossPhase = "first";
+			let crossRunNo = 0;
+			const crossStarted = Promise.withResolvers();
+			crossRt.pool.setMemberDir = async () => {};
+			crossRt.pool.releaseMemberDir = async () => {};
+			crossRt.pool.setContext = async () => {};
+			crossRt.pool.insert = async () => "";
+			crossRt.pool.abort = async (name) => {
+				crossAborts.push({ phase: crossPhase, name });
+			};
+			crossRt.worktrees.isBound = () => true;
+			crossRt.worktrees.releaseWorktree = async (name) => {
+				crossReleases.push({ phase: crossPhase, name });
+			};
+			crossRt.pool.runTask = async (name, _prompt, _timeout, signal) => {
+				crossRunNo += 1;
+				if (crossPhase !== "again") {
+					if (crossRunNo === 1) crossStarted.resolve();
+					await new Promise((resolve) => {
+						if (signal?.aborted) resolve();
+						else signal?.addEventListener("abort", resolve, { once: true });
+					});
+					return { status: "failed", text: "", error: "cancelled" };
+				}
+				crossRuns.push({ phase: crossPhase, name });
+				return { status: "done", text: `${name} 完工` };
+			};
+
+			const crossA = await crossRt.createTask("w6", "任务甲");
+			await crossStarted.promise;
+			const crossB = await crossRt.createTask("w7", "任务乙");
+			const crossPause1 = await crossRt.pauseWork("第一次暂停");
+			assert(crossPause1.ok && crossPause1.pausedTasks === 2, `⑨b 前置：应暂停 2 条：${JSON.stringify(crossPause1)}`);
+			const crossRegister = crossRt.tasks.registerTask;
+			crossRt.tasks.registerTask = function (taskId, ...args) {
+				if (taskId === crossB.taskId) throw new Error("temporary registration failure for queued task");
+				return crossRegister.call(this, taskId, ...args);
+			};
+			crossPhase = "resumed";
+			const crossResume1 = await crossRt.resumeWork();
+			crossRt.tasks.registerTask = crossRegister;
+			assert(crossResume1.resumedTasks === 1, `⑨b 首轮只应恢复甲：${JSON.stringify(crossResume1)}`);
+			const abortBefore = crossAborts.length;
+			const releaseBefore = crossReleases.length;
+			const crossPause2 = await crossRt.pauseWork("第二次暂停");
+			const pause2Aborts = crossAborts.slice(abortBefore);
+			const pause2Releases = crossReleases.slice(releaseBefore);
+			assert(crossPause2.pausedTasks === 2, `⑨b 第二次暂停仍应保留两条：${JSON.stringify(crossPause2)}`);
+			assert(
+				crossRt.pausedTasks.some((task) => task.taskId === crossA.taskId),
+				`⑨b 甲必须留在暂停快照里：${JSON.stringify(crossRt.pausedTasks.map((task) => task.taskId))}`,
+			);
+			assert(pause2Aborts.length === 1 && pause2Aborts.every((call) => call.name === "w6"), `⑨b 遗留快照的成员不在跑，不得被 abort：${JSON.stringify(pause2Aborts)}`);
+			assert(pause2Releases.length === 1 && pause2Releases.every((call) => call.name === "w6"), `⑨b 遗留快照的成员不得被 releaseWorktree：${JSON.stringify(pause2Releases)}`);
+			crossPhase = "again";
+			const crossResume2 = await crossRt.resumeWork();
+			assert(crossResume2.resumedTasks === 2, `⑨b 第二次 resume 仍必须把两条都起起来：${JSON.stringify(crossResume2)}`);
+			await crossRt.settlePending(5000);
+			assert(crossRuns.length === 2, `⑨b 第二次 resume 的 runTask 次数应为 2，实际 ${JSON.stringify(crossRuns)}`);
+			assert(crossRt.pausedTasks.length === 0, `⑨b 两条都续跑后不应残留暂停快照：${JSON.stringify(crossRt.pausedTasks)}`);
+		} finally {
+			rmSync(crossRepo, { recursive: true, force: true });
+		}
+
+		// ⑨c 早退边界：只剩「遗留待重试项」、没有任何 running 时再 pause，不能回「无需暂停」把快照丢掉。
+		// （`retry-queued-repause` 的第二次 pause 时 A 仍在跑，命中不到这条分支，必须另造真实夹具。）
+		const idleRetryRepo = mkdtempSync(join(tmpdir(), "steward-retry-idle-"));
+		try {
+			const idlePaths = stewardPaths(idleRetryRepo);
+			const idleTeam = loadTeam(idlePaths);
+			hireMembers(idleTeam, idlePaths, [{ name: "w8", codename: "阿八", role: "worker", department: "core" }]);
+			saveTeam(idlePaths, idleTeam);
+			const idleRt = new StewardRuntime({ cwd: idleRetryRepo, sessionId: "sess-idle-retry", deliverToBoss: () => {}, onWarning: () => {} });
+			idleRt.tracker.hydrate();
+			let idlePhase = "first";
+			let idleRunNo = 0;
+			const idleFirstStarted = Promise.withResolvers();
+			idleRt.pool.setMemberDir = async () => {};
+			idleRt.pool.releaseMemberDir = async () => {};
+			idleRt.pool.setContext = async () => {};
+			idleRt.pool.insert = async () => "";
+			idleRt.pool.abort = async () => {};
+			idleRt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+				idleRunNo += 1;
+				if (idlePhase === "first") {
+					idleFirstStarted.resolve();
+					await new Promise((resolve) => {
+						if (signal?.aborted) resolve();
+						else signal?.addEventListener("abort", resolve, { once: true });
+					});
+					return { status: "failed", text: "", error: "cancelled" };
+				}
+				// 「resumed」段让甲自然完工（不 abort），「again」段是乙的续跑。
+				return { status: "done", text: `${_name} 完工` };
+			};
+
+			const taskA = await idleRt.createTask("w8", "任务甲");
+			await idleFirstStarted.promise;
+			const taskB = await idleRt.createTask("w8", "任务乙");
+			const idlePause1 = await idleRt.pauseWork("第一次暂停");
+			assert(idlePause1.ok && idlePause1.pausedTasks === 2, `⑨c 前置：应暂停 2 条：${JSON.stringify(idlePause1)}`);
+			const idleRegister = idleRt.tasks.registerTask;
+			idleRt.tasks.registerTask = function (taskId, ...args) {
+				if (taskId === taskB.taskId) throw new Error("temporary registration failure for queued task");
+				return idleRegister.call(this, taskId, ...args);
+			};
+			idlePhase = "resumed";
+			const idleResume1 = await idleRt.resumeWork();
+			idleRt.tasks.registerTask = idleRegister;
+			assert(idleResume1.resumedTasks === 1, `⑨c 首轮只应恢复甲：${JSON.stringify(idleResume1)}`);
+			await idleRt.settlePending(5000);
+			assert(
+				idleRt.tracker.get("w8")?.state === "idle",
+				`⑨c 前置：甲应已自然完工回到 idle，实际 ${JSON.stringify(idleRt.tracker.get("w8"))}`,
+			);
+			assert(
+				!idleRt.pausedTasks.some((task) => task.taskId === taskA.taskId),
+				`⑨c 甲已结束，不得留在暂停快照：${JSON.stringify(idleRt.pausedTasks.map((task) => task.taskId))}`,
+			);
+			// 有 sessionId 时失败项只留在 tasks.json：它仍必须算作「待重试」，否则下面的早退边界验不到。
+			assert(
+				idleRt.pausedTasks.some((task) => task.taskId === taskB.taskId) ||
+					idleRt.resumableDiskTasks().some((task) => task.taskId === taskB.taskId),
+				`⑨c 前置：此时只剩乙的遗留快照，实际 ${JSON.stringify({
+					mem: idleRt.pausedTasks.map((task) => task.taskId),
+					disk: idleRt.resumableDiskTasks().map((task) => task.taskId),
+				})}`,
+			);
+
+			// 没有 running、只有遗留待重试项：必须走完整流程，不能回「无需暂停」。
+			const idlePause2 = await idleRt.pauseWork("只剩遗留待重试");
+			assert(!idlePause2.message.includes("无需暂停"), `⑨c 只剩遗留待重试项时不得回早退文案：${idlePause2.message}`);
+			assert(idlePause2.pausedTasks === 1, `⑨c 摘要任务数必须等于遗留快照数（1），实际 ${JSON.stringify(idlePause2)}`);
+			// 遗留条目的成员此刻已经 idle（甲跑完回 idle、乙还没起），所以不会被重新标 interrupted：
+			// 摘要如实报 0 名工作成员，但任务数与「有待重试」必须明说。
+			assert(idlePause2.pausedMembers.length === 0, `⑨c 遗留条目的成员已 idle，不该再标暂停：${JSON.stringify(idlePause2.pausedMembers)}`);
+			assert(
+				idleRt.pausedTasks.some((task) => task.taskId === taskB.taskId),
+				`⑨c 早退不得丢快照，实际 ${JSON.stringify(idleRt.pausedTasks.map((t) => t.taskId))}`,
+			);
+
+			idlePhase = "again";
+			const idleResume2 = await idleRt.resumeWork();
+			assert(idleResume2.resumedTasks === 1, `⑨c 后续 resume 必须把乙起起来：${JSON.stringify(idleResume2)}`);
+			await idleRt.settlePending(5000);
+			assert(idleRt.pausedTasks.length === 0, `⑨c 续跑后不应残留快照：${JSON.stringify(idleRt.pausedTasks)}`);
+			assert(idleRunNo === 3, `⑨c runTask 总次数应为 3（甲首次+甲续跑+乙续跑），实际 ${idleRunNo}`);
+			assert(
+				idleRt.assignedTasksOf("w8").find((rec) => rec.taskId === taskB.taskId)?.state !== "queued",
+				`⑨c 乙必须真的跑起来并落回执，实际 ${JSON.stringify(idleRt.assignedTasksOf("w8").map((rec) => [rec.taskId, rec.state]))}`,
+			);
+		} finally {
+			rmSync(idleRetryRepo, { recursive: true, force: true });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

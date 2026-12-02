@@ -824,7 +824,9 @@ export default function (pi: ExtensionAPI) {
 					const active = ensureRuntime(ctx);
 					if (!ui?.inMode) restoreSessionPlan(ctx);
 					let resumedCount = 0;
-					if (active.isPaused) {
+					// 只剩待重试的成员/任务时 `isPaused` 已是 false，但裸「继续」仍必须走 resumeWork。
+					const pausedNow = active.isPaused || active.hasPausedTasks();
+					if (pausedNow) {
 						const res = await active.resumeWork();
 						resumedCount = res.resumedTasks || res.resumedMembers.length;
 					} else {
