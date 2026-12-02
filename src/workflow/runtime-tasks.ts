@@ -1751,33 +1751,11 @@ export class TaskController {
 			});
 		}
 		if (this.host.stopped || this.host.closing) return;
-		if (cancellation.signal.aborted) {
-			this.requeueSurvivingConcurrentTasks(target);
-			return;
-		}
-		for (const otherId of [...this.host.concurrentTasks]) {
-			const otherPending = this.host.pending.get(otherId);
-			if (!otherPending || otherPending.target !== target) continue;
-			this.host.concurrentTasks.delete(otherId);
-			this.host.pending.delete(otherId);
-			if (otherPending.cancellation.signal.aborted || this.host.closing || this.host.stopped) continue;
-			const otherAssigned = this.host.assignedTasks.get(otherId);
-			const otherReportPath = otherAssigned?.reportPath ?? reportFile(this.host.paths, otherId);
-			this.settleTaskOutcome({
-				taskId: otherId,
-				pending: otherPending,
-				reportPath: otherReportPath,
-				startedAt: otherAssigned?.createdAt ?? otherPending.acceptedAt,
-				memberRole,
-				memberDepartment,
-				memberModel,
-				beforeUsage: this.host.usageOf(target),
-				isolation: { isolation: false, reason: "" },
-				beforeMainTree: undefined,
-				outcome,
-				cleanupWarning: undefined,
-				retries: 0,
-			});
-		}
+		// 正常结束与取消走同一条尾部：搭乘进来的并行工单（`insert` 只投了一条「新增任务 …」触发消息）
+		// 在同一轮里没有属于它自己的产出 —— 主回合的 `outcome.text` 是主单那一段，直接拿它结算会让
+		// 两条工单的正文逐字节相同、谁也认不出是谁的交付。统一交给 `requeueSurvivingConcurrentTasks`
+		// 排成独立回合，由各自那一轮正常结算；它已有的 `stoppingMembers`/`isPaused`/`settledByFinish`/
+		// `reportedDone` 三类跳过条件就是这里需要的全部判据，不要在尾部另写一份。
+		this.requeueSurvivingConcurrentTasks(target);
 	}
 }

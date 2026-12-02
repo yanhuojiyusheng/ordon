@@ -38,6 +38,15 @@ function buildSampleTeam(dir) {
 	return { paths, team };
 }
 
+/**
+ * 排空待办：搭乘单（`insert` 只投一条触发消息的并行工单）现在会续跑成独立回合，
+ * 而 `settlePending` 只等调用那一刻在跑的回合，新排上的回合要再等一轮，所以循环到 pending 清空。
+ */
+async function drainPending(runtime, rounds = 6, timeoutMs = 3000) {
+	for (let i = 0; i < rounds && runtime.pending.size > 0; i += 1) await runtime.settlePending(timeoutMs);
+	return runtime.pending.size;
+}
+
 /** 断言某次调用必须抛错，且报错文案命中给定正则（拒绝必须传到调用方，不能被 fire-and-forget 吞掉）。 */
 async function assertRejects(fn, pattern, message) {
 	let error;
@@ -639,10 +648,17 @@ await check("task-model/bug4-concurrent-reviewer：忙碌审查员的第二条�
 		const enteredR1 = Promise.withResolvers();
 		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-bug4", deliverToBoss: (text) => bossMsgs.push(text) });
 		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		// 搭乘单（r1 忙碌时 insert 进来的 t2）没有自己的产出，现在会续跑成独立回合：
+		// 第 0 轮是 t1 的回合，第 1 轮是 t2 自己的一轮，两轮正文必须不同才认得出归属。
+		const roundTexts = ["结论：主任务 A 自己的正文", "结论：搭乘任务 B 续跑后的正文"];
+		let rounds = 0;
 		rt.pool.runTask = async () => {
-			enteredR1.resolve();
+			const index = rounds;
+			rounds += 1;
+			if (index === 0) enteredR1.resolve();
 			await holdR1.promise;
-			return { status: "done", text: "结论：两条审查均已核对完毕" };
+			return { status: "done", text: roundTexts[Math.min(index, roundTexts.length - 1)] };
 		};
 
 		const t1 = await rt.createTask("r1", "审查模块 A");
@@ -661,13 +677,40 @@ await check("task-model/bug4-concurrent-reviewer：忙碌审查员的第二条�
 		const storedIds = readTasks(paths).map((item) => item.taskId);
 		assert(storedIds.includes(t1.taskId) && storedIds.includes(t2.taskId), `tasks.json 应持久化第二条并行任务：${JSON.stringify(storedIds)}`);
 
-		// 3) 审查员未调 report(done) 自然结束回合时，t2 也必须自动生成报告、进入 pending_review 并触发兜底回执。
+		// 3) 第三条搭乘单在回合内用 report(done) 交了自己的正文：`deliverReport` 会当场把它从
+		//    concurrentTasks + pending 摘除 ⇒ 主回合尾部的搭乘循环根本扫不到它。
+		//    S3「已 report 的搭乘单不再多跑一轮」因此不可达，产品不为它加分支（这里只留观测）。
+		const t3 = await rt.createTask("r1", "审查模块 C");
+		rt.start();
+		rt.pool.eventHandlers[0]("r1", {
+			kind: "report",
+			generation: 1,
+			taskId: t3.taskId,
+			reportKind: "done",
+			escalate: false,
+			text: "结论：C 自己的交付正文",
+		});
+		assert(!rt.concurrentTasks.has(t3.taskId), "已 report(done) 的搭乘单必须当场摘出 concurrentTasks");
+		assert(!rt.pending.has(t3.taskId), "已 report(done) 的搭乘单必须当场摘出 pending");
+
+		// 4) 审查员未调 report(done) 自然结束回合时，t2 必须自己续跑一轮并生成**属于它自己**的报告。
 		holdR1.resolve();
-		await rt.settlePending(3000);
+		assert((await drainPending(rt)) === 0, `续跑回合结束后不应再有待办：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`);
 		assert(existsSync(t1.reportPath) && existsSync(t2.reportPath), "两条任务均应生成报告文件");
-		assert(rt.assignedTasksOf("r1").every((item) => item.state === "pending_review"), `两条任务均应进入 pending_review：${JSON.stringify(rt.assignedTasksOf("r1"))}`);
+		const reportA = readFileSync(t1.reportPath, "utf8");
+		const reportB = readFileSync(t2.reportPath, "utf8");
+		assert(reportA.includes(roundTexts[0]), `A 的报告应含 A 自己那一轮的正文：${reportA.slice(0, 200)}`);
+		assert(reportB.includes(roundTexts[1]), `B 的报告应含 B 续跑那一轮的正文：${reportB.slice(0, 200)}`);
+		assert(!reportB.includes(roundTexts[0]), "搭乘单的报告不得复制主回合正文");
+		assert(reportA !== reportB, "主单与搭乘单的报告正文不得逐字节相同");
+		assert(rounds === 2, `搭乘单必须续跑一轮（runTask 共 2 次），实际 ${rounds}`);
+		assert(
+			rt.assignedTasksOf("r1").every((item) => item.state === "pending_review"),
+			`两条任务均应进入 pending_review：${JSON.stringify(rt.assignedTasksOf("r1"))}`,
+		);
 		const allBossText = bossMsgs.join("\n");
-		assert(allBossText.includes(t1.taskId) && allBossText.includes(t2.taskId), `boss 应收到包含两条任务的汇聚兜底回执：${allBossText}`);
+		assert(allBossText.includes(t1.taskId) && allBossText.includes(t2.taskId), `boss 应收到包含两条任务的回执：${allBossText}`);
+		assert(allBossText.includes(roundTexts[0]) && allBossText.includes(roundTexts[1]), `两条回执正文应各不相同：${allBossText}`);
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -1645,8 +1688,9 @@ await check("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一�
 		assert(t3.taskId !== t1.taskId && t3.taskId !== t2.taskId, "忙碌中的第三条任务不应被误打回");
 
 		// 2) 忙碌回合结束后，两条返工都回到 pending_review，不留 active 孤儿。
+		//    这两条是搭乘进来的：没有可归属的正式回复，回合结束后各续跑一轮，故要排空到底。
 		holdRunning.resolve();
-		await rt.settlePending(3000);
+		assert((await drainPending(rt)) === 0, `返工续跑回合结束后不应再有待办：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`);
 		const afterReview = rt.assignedTasksOf("r1");
 		for (const id of [t1.taskId, t2.taskId, t3.taskId]) {
 			const rec = afterReview.find((r) => r.taskId === id);
@@ -1716,7 +1760,7 @@ await check("task-model/r2-5-multi-nonwrite-rework-insert-fails：忙碌非写�
 		);
 
 		holdRunning.resolve();
-		await rt.settlePending(3000);
+		assert((await drainPending(rt)) === 0, `返工续跑回合结束后不应再有待办：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`);
 		assert(reworks.length === 2, `两条返工都应被串行队列执行，实际 ${reworks.length} 条：${JSON.stringify(reworks)}`);
 		const after = rt.assignedTasksOf("r1");
 		for (const id of [t1.taskId, t2.taskId, t3.taskId]) {
@@ -1781,9 +1825,10 @@ await check("task-model/r2-5-multi-nonwrite-rework-cancel-during-insert：插入
 		assert(!readTasks(paths).some((item) => item.taskId === cancelledId), `被取消的返工不应再留在 tasks.json：${JSON.stringify(readTasks(paths).map((i) => i.taskId))}`);
 
 		holdRunning.resolve();
-		await rt.settlePending(3000);
-		// 未被取消的那条在插入成功后已挂进 concurrentTasks，随在跑的第 3 轮一起结算，不再单开回合。
-		assert(reworks.length === 0, `未被取消的返工应搭载当前回合而不是另起回合，实际 ${reworks.length} 条：${JSON.stringify(reworks)}`);
+		assert((await drainPending(rt)) === 0, `返工续跑回合结束后不应再有待办：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`);
+		// 未被取消的那条先搭载当前回合（插入成功即挂进 concurrentTasks，不另起并行回合）；
+		// 但它没有可归属自己的正式回复，主回合结束后按 F8 口径续跑一轮，而不是复用主回合正文。
+		assert(reworks.length === 1, `未被取消的返工应在主回合结束后续跑一轮，实际 ${reworks.length} 条：${JSON.stringify(reworks)}`);
 		const after = rt.assignedTasksOf("r1");
 		assert(!after.some((r) => r.taskId === cancelledId), `被取消的返工不应留在账本：${JSON.stringify(after.map((r) => r.taskId))}`);
 		for (const id of [t2.taskId, t3.taskId]) {
