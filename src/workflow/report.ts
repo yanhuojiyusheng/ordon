@@ -139,9 +139,27 @@ export function renderReport(input: {
 	selfEdits: number;
 	/** 三态结局（报告 H4）：done 有正文 / unknown 跑完没说话 / failed 报错或超时。 */
 	outcome: TaskOutcome;
+	/**
+	 * 正式交付正文（`report(done)` 提交的）；纯失败不传。
+	 *
+	 * 回合末尾的失败只是同一轮的运行状态，不能把成员已交的交付物一起吞掉；
+	 * 但也不能把「纯失败回合的零碎输出」当正文，所以只有正式交付过的才走保留分支。
+	 */
+	delivery?: string;
 	cleanupWarning?: string;
 }): string {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
+	// `## Result` 只放正文：正式交付过正文的失败保留交付物，诊断挪进既有 `## Warnings` 段；
+	// 纯失败（没交过正文）保持旧的 `error:` 单段形态，不新增段名。
+	const failedBody = input.outcome.error ?? input.error ?? "unknown failure";
+	const kept = input.delivery?.trim();
+	const result = input.outcome.status === "failed"
+		? (kept ?? `error: ${failedBody}`)
+		: input.reply.trim() || "(这一轮没有任何正文输出：status=unknown)";
+	const warnings = [
+		input.outcome.status === "failed" && kept ? `error: ${failedBody}` : "",
+		input.cleanupWarning ?? "",
+	].filter((part) => part.trim().length > 0).join("\n\n");
 	return [
 		`# ${input.taskId}`,
 		"",
@@ -158,11 +176,9 @@ export function renderReport(input: {
 		"",
 		"## Result",
 		"",
-		input.outcome.status === "failed"
-			? `error: ${input.outcome.error ?? input.error ?? "unknown failure"}`
-			: input.reply.trim() || "(这一轮没有任何正文输出：status=unknown)",
+		result,
 		"",
-		...(input.cleanupWarning ? ["## Warnings", "", input.cleanupWarning, ""] : []),
+		...(warnings ? ["## Warnings", "", warnings, ""] : []),
 	].join("\n");
 }
 

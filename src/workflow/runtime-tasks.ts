@@ -1468,7 +1468,10 @@ export class TaskController {
 				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
 				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
-				rec.lastReportText = `失败：${error}`;
+				// `report(done)` 提交的正文是成员按派活人要求交的交付物，回合末尾的失败只是同一轮的运行状态，
+				// 两者不可互相覆盖：已正式交卷的任务即使本轮报错，交付正文也必须留着供派活人验收。
+				// 打回返工时 `sendTalk` 会复位 `reportedDone`，故返工后再失败覆盖旧正文仍是正确行为。
+				if (!reported) rec.lastReportText = `失败：${error}`;
 				markDirty();
 			}
 			return { assigned: rec, alreadyReportedDone: reported, effectiveReply: finalText };
@@ -1494,6 +1497,8 @@ export class TaskController {
 			member: target,
 			task: text,
 			reply: effectiveReply,
+			// 只认已确证的正式交付正文：`effectiveReply` 在本回合已被换成末段正文，那正是失败的零碎输出。
+			delivery: alreadyReportedDone ? assigned?.lastReportText?.trim() || undefined : undefined,
 			error,
 			startedAt,
 			finishedAt,

@@ -3373,3 +3373,154 @@ await check("task-model/g-unit：失败工单进 pending_review 可返工，存�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文（报告文件也要保留）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-h-delivery-"));
+	try {
+		buildSampleTeam(dir);
+		const entered = Promise.withResolvers();
+		const holdTurn = Promise.withResolvers();
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-h", deliverToBoss: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			entered.resolve();
+			await holdTurn.promise;
+			return { status: "failed", error: "temporary rack failure" };
+		};
+		rt.start();
+		const handler = rt.pool.eventHandlers[0];
+		const DELIVERY = "结论：已修好，见 lib/hooks.ts:347";
+
+		// ---- 正向：report(done) 后同一回合失败 ----
+		const t1 = await rt.createTask("w1", "修主题切换闪烁");
+		await entered.promise;
+		handler("w1", {
+			kind: "report",
+			generation: 1,
+			taskId: t1.taskId,
+			reportKind: "done",
+			escalate: false,
+			text: DELIVERY,
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		const beforeFail = rt.assignedTasks.get(t1.taskId);
+		assert(beforeFail?.lastReportText === DELIVERY, `交付正文应已落账：${JSON.stringify(beforeFail?.lastReportText)}`);
+		assert(beforeFail?.reportedDone === true, "应记下已正式交卷");
+
+		holdTurn.resolve();
+		await rt.settlePending(3000);
+		const afterFail = rt.assignedTasks.get(t1.taskId);
+		assert(afterFail?.lastReportText === DELIVERY, `同回合失败不得覆盖交付正文，实际 ${JSON.stringify(afterFail?.lastReportText)}`);
+		assert(afterFail?.reportedDone === true, "失败回合不得清掉已交卷标记");
+		assert(afterFail?.state === "pending_review", `失败后应停在 pending_review 等验收，实际 ${afterFail?.state}`);
+
+		// 消费面 1：状态块里回显的 [LAST REPORT] 也必须是交付正文。
+		const taskText = rt.getTaskText({ taskId: t1.taskId });
+		assert(taskText.includes(DELIVERY) && taskText.includes("[LAST REPORT]"), `状态块 [LAST REPORT] 应含交付正文：\n${taskText}`);
+
+		// 消费面 2：交接簿里出现的正文，报告文件里也必须出现（不得出现「只在 handover.json 留了正文」）。
+		const handoverTexts = [];
+		const handoverPath = join(dir, ".pi", "steward", "handover.json");
+		if (existsSync(handoverPath)) {
+			const walk = (value) => {
+				if (Array.isArray(value)) return value.forEach(walk);
+				if (!value || typeof value !== "object") return;
+				if (typeof value.text === "string" && value.text.includes(DELIVERY)) handoverTexts.push(value.text);
+				for (const child of Object.values(value)) walk(child);
+			};
+			walk(JSON.parse(readFileSync(handoverPath, "utf8")));
+		}
+
+		// 自动报告（settleTaskOutcome 落的那份）：正文在 `## Result`、诊断在既有 `## Warnings`、status 仍是 failed。
+		const autoBody = readFileSync(t1.reportPath, "utf8");
+		assert(autoBody.includes("- status: failed"), `自动报告应标出失败：\n${autoBody}`);
+		assert(autoBody.includes(DELIVERY), `自动报告应保留正式交付正文：\n${autoBody}`);
+		assert(!autoBody.includes("> 本轮失败"), `诊断不得内联进正文段：\n${autoBody}`);
+		assert(autoBody.includes("## Warnings") && autoBody.includes("error: temporary rack failure"), `失败诊断应挪进 ## Warnings：\n${autoBody}`);
+		assert(handoverTexts.every((text) => autoBody.includes(text)), `交接簿里的正文报告文件里也必须有：${JSON.stringify(handoverTexts)}`);
+
+		// 最终文件（finish_task 落的那份）同样要保留正文。
+		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "验收通过" });
+		assert(fin.ok, `验收结单应成功：${JSON.stringify(fin)}`);
+		const finalBody = readFileSync(t1.reportPath, "utf8");
+		assert(finalBody.includes(DELIVERY), `最终报告应保留交付正文：\n${finalBody}`);
+		assert(!finalBody.includes("error: temporary rack failure"), `最终报告不得把正文换成裸 error：\n${finalBody}`);
+		assert(!finalBody.includes("## Warnings"), `正常验收（status=done）不该凭空多出 Warnings 段：\n${finalBody}`);
+
+		// ---- 反向 1：纯失败（没 report(done)）仍走旧格式 ----
+		const entered2 = Promise.withResolvers();
+		const holdTurn2 = Promise.withResolvers();
+		rt.pool.runTask = async () => {
+			entered2.resolve();
+			await holdTurn2.promise;
+			return { status: "failed", error: "rack rack-1 exited (code=7, signal=null)" };
+		};
+		const t2 = await rt.createTask("w2", "跑一次冒烟");
+		await entered2.promise;
+		holdTurn2.resolve();
+		await rt.settlePending(3000);
+		const plain = rt.assignedTasks.get(t2.taskId);
+		assert(plain?.lastReportText === "失败：rack rack-1 exited (code=7, signal=null)", `纯失败应写失败文案，实际 ${JSON.stringify(plain?.lastReportText)}`);
+		assert(plain?.reportedDone !== true, "纯失败不应被记成已交卷");
+		const plainBody = readFileSync(t2.reportPath, "utf8");
+		assert(plainBody.includes("## Result\n\nerror: rack rack-1 exited (code=7, signal=null)"), `纯失败报告应保持旧 error 格式：\n${plainBody}`);
+		assert(!plainBody.includes("## Warnings"), `纯失败报告不得新增 Warnings 段：\n${plainBody}`);
+
+		// 不得回归的反例：纯失败工单被 finish_task(done) 收口后，报告仍走 `failed ? … : reply` 的旧形态，
+		// `- status` 变 done、`## Result` 是成员正文（这里就是失败文案），不得凭空带出 `## Warnings`。
+		const plainFin = await rt.finishTask("boss", t2.taskId, { outcome: "done", summary: "验收：这轮确实没产出" });
+		assert(plainFin.ok, `纯失败工单也应能验收结单：${JSON.stringify(plainFin)}`);
+		const plainFinalBody = readFileSync(t2.reportPath, "utf8");
+		assert(plainFinalBody.includes("- status: done"), `结单后应标 done：\n${plainFinalBody}`);
+		assert(plainFinalBody.includes("失败：rack rack-1 exited (code=7, signal=null)"), `结单报告应保留失败文案：\n${plainFinalBody}`);
+		assert(!plainFinalBody.includes("## Warnings"), `没交过正式正文的工单结单时不得新增 Warnings：\n${plainFinalBody}`);
+
+		// ---- 取消路径守门：不许把取消总结从原 `## Result` 路径挪走 ----
+		const entered4 = Promise.withResolvers();
+		const holdTurn4 = Promise.withResolvers();
+		rt.pool.runTask = async () => {
+			entered4.resolve();
+			await holdTurn4.promise;
+			return { status: "failed", error: "temporary rack failure" };
+		};
+		const t4 = await rt.createTask("w1", "改默认并发数");
+		await entered4.promise;
+		handler("w1", { kind: "report", generation: 1, taskId: t4.taskId, reportKind: "done", escalate: false, text: "取消前交付" });
+		await new Promise((resolve) => setImmediate(resolve));
+		const cancel = await rt.finishTask("boss", t4.taskId, { outcome: "cancelled" });
+		assert(cancel.ok, `取消应成功：${JSON.stringify(cancel)}`);
+		holdTurn4.resolve();
+		await rt.settlePending(3000);
+		const cancelBody = readFileSync(t4.reportPath, "utf8");
+		assert(cancelBody.includes("error: cancelled"), `取消报告的 ## Result 段应为 cancelled：\n${cancelBody}`);
+		assert(!cancelBody.includes("取消前交付"), `取消报告不得把交付正文挪进正文段：\n${cancelBody}`);
+		assert(!cancelBody.includes("## Warnings"), `取消路径不得新增 Warnings 段：\n${cancelBody}`);
+
+		// ---- 反向 2：report(done) 两次，以最后一次为准（F8 不回归）----
+		const entered3 = Promise.withResolvers();
+		const holdTurn3 = Promise.withResolvers();
+		rt.pool.runTask = async () => {
+			entered3.resolve();
+			await holdTurn3.promise;
+			return { status: "failed", error: "boom" };
+		};
+		const t3 = await rt.createTask("w1", "改配置默认值");
+		await entered3.promise;
+		handler("w1", { kind: "report", generation: 1, taskId: t3.taskId, reportKind: "done", escalate: false, text: "第一版交付" });
+		await new Promise((resolve) => setImmediate(resolve));
+		handler("w1", { kind: "report", generation: 1, taskId: t3.taskId, reportKind: "done", escalate: false, text: "第二版交付（覆盖第一版）" });
+		await new Promise((resolve) => setImmediate(resolve));
+		const rec3 = rt.assignedTasks.get(t3.taskId);
+		assert(rec3?.lastReportText === "第二版交付（覆盖第一版）", `重复交卷应以最后一次为准，实际 ${JSON.stringify(rec3?.lastReportText)}`);
+		holdTurn3.resolve();
+		await rt.settlePending(3000);
+		const after3 = rt.assignedTasks.get(t3.taskId);
+		assert(after3?.lastReportText === "第二版交付（覆盖第一版）", `重复交卷后再失败仍应保留最后交付正文，实际 ${JSON.stringify(after3?.lastReportText)}`);
+		const body3 = readFileSync(t3.reportPath, "utf8");
+		assert(body3.includes("第二版交付（覆盖第一版）") && !body3.includes("第一版交付"), `报告只应保留最后交付正文：\n${body3}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
