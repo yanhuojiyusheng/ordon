@@ -30,14 +30,14 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward cost                   # Boss 与每成员累计 token、费用、缓存命中率及任务统计（加 detail 看按角色汇总与任务明细）
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
-/steward clear                  # 确认后立即取消成员任务，等 rack 退出再清空团队、会话、报告等状态
+/steward clear [--force]        # 确认后停止任务并清空团队、会话、报告等状态；加 --force 连同待验收隔离目录一并强制清理
 /steward wipe                   # 同 clear（旧名字，保留兼容）
 /steward reset                  # 同 clear（旧名字，保留兼容）
 /steward switch 1               # 按名单上的编号切换，也认代号或内部 name
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
 /steward plan                   # 看当前草案 / 已确认计划的完整正文（计划太长时看这个）
-/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId>
+/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId|--all>
 /steward logs [行数|clear]      # 查看（或清空）全局崩溃日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
 /steward exit                   # 退出模式（esc 也行，随时按随时退）
 ```

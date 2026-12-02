@@ -10,6 +10,7 @@ import {
 	mergeStat,
 	mergeWorktree,
 	needsIsolation,
+	pruneStaleWorktreeArtifacts,
 	removeWorktree,
 	shouldIsolateTask,
 	shouldKeepWorktree,
@@ -152,18 +153,59 @@ export class WorktreeCoordinator {
 		});
 	}
 
-	discardWorktree(taskId: string): { ok: boolean; message: string } {
-		return this.reviewWorktree(taskId, (record) => {
-			const cleaned = removeWorktree(record);
-			return cleaned.ok
-				? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch}）` }
-				: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
-		});
+	discardWorktree(taskId: string, options: { force?: boolean } = {}): { ok: boolean; message: string } {
+		return this.reviewWorktree(
+			taskId,
+			(record) => {
+				const cleaned = removeWorktree(record, options);
+				return cleaned.ok
+					? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch || "无"}）` }
+					: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
+			},
+			options,
+		);
+	}
+
+	/** 批量丢弃全部隔离目录（含孤儿目录与损坏索引），正在被其他进程占用的目录会跳过并报错。 */
+	discardAllWorktrees(options: { force?: boolean } = {}): {
+		ok: boolean;
+		dropped: number;
+		droppedIds: string[];
+		failed: string[];
+		message: string;
+	} {
+		const records = this.worktreeList();
+		const droppedIds: string[] = [];
+		const failed: string[] = [];
+		for (const record of records) {
+			const res = this.discardWorktree(record.taskId, options);
+			if (res.ok) droppedIds.push(record.taskId);
+			else failed.push(`${record.taskId}：${res.message}`);
+		}
+		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd) : 0;
+		const dropped = droppedIds.length + pruned;
+		if (failed.length > 0) {
+			return {
+				ok: false,
+				dropped,
+				droppedIds,
+				failed,
+				message: `已丢弃 ${dropped} 项，但仍有 ${failed.length} 项清理失败：\n${failed.join("\n")}`,
+			};
+		}
+		return {
+			ok: true,
+			dropped,
+			droppedIds,
+			failed,
+			message: dropped > 0 ? `已批量丢弃 ${dropped} 项隔离目录/索引及临时分支` : "没有待清理的隔离目录",
+		};
 	}
 
 	private reviewWorktree(
 		taskId: string,
 		review: (record: WorktreeRecord) => { ok: boolean; message: string },
+		options: { force?: boolean } = {},
 	): { ok: boolean; message: string } {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
@@ -174,7 +216,7 @@ export class WorktreeCoordinator {
 			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
 				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
 			}
-			if (readTasks(this.paths).some((task) => task.taskId === taskId)) {
+			if (!options.force && readTasks(this.paths).some((task) => task.taskId === taskId)) {
 				return { ok: false, message: `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。` };
 			}
 			return review(current);

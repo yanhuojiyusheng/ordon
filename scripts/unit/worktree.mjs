@@ -1446,3 +1446,71 @@ await check("worktree：交付物检测失败不得当成「没有交付物」�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward clear --force 可连同隔离目录与暂停任务一并强制清理", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { runStewardCommand } = await load("extension/steward.js");
+	const { worktreeArtifacts } = await load("project/paths.js");
+	const dir = freshRepo("wt-clear-force");
+	let runtime;
+	try {
+		const paths = stewardPaths(dir);
+		// 1) 正常建一条 worktree + 一条非标准分支名的孤儿 git worktree（无索引）+ 一个未登记残留目录 + 一个损坏索引文件。
+		const normal = wt.createWorktree({ root: dir, taskId: "t-normal" });
+		const orphanPath = join(paths.root, "worktrees", "t-orphan-dir");
+		wt.git(dir, ["worktree", "add", "-b", "steward/cleanup-fail", orphanPath, "HEAD"], false);
+		const staleDir = join(paths.root, "worktrees", "t-unregistered");
+		mkdirSync(staleDir, { recursive: true });
+		writeFileSync(join(staleDir, "junk.txt"), "leftover\n");
+		writeFileSync(join(paths.root, "worktree-index", "corrupt.json"), "{broken json");
+		// 同时在主仓建一个非 steward/ 的用户分支，确认强制清理绝不误删它。
+		wt.git(dir, ["branch", "user-feature"], false);
+
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const listed = runtime.worktreeList();
+		assert(listed.some((r) => r.taskId === "t-normal"), "应列出正常 worktree");
+		assert(listed.some((r) => r.taskId === "t-orphan-dir" && r.branch === "steward/cleanup-fail"), `应发现非标准分支孤儿 worktree：${JSON.stringify(listed)}`);
+		assert(listed.some((r) => r.taskId === "t-unregistered"), `应发现未登记残留目录：${JSON.stringify(listed)}`);
+
+		// 2) 不带 --force 的 /steward clear 仍拒绝删除，并给出 drop --all 与 clear --force 提示。
+		const notes = [];
+		let reset = false;
+		await runStewardCommand("clear", {
+			runtime,
+			ctx: { cwd: dir, ui: { notify: (msg) => notes.push(msg), confirm: async () => true } },
+			resetAll() { reset = true; },
+		});
+		assert(!reset && existsSync(normal.path) && existsSync(orphanPath), "普通 clear 不应删除待验收隔离目录");
+		assert(notes.at(-1)?.includes("/steward worktree drop --all") && notes.at(-1)?.includes("/steward clear --force"),
+			`普通 clear 应给出批量丢弃与强制清理指引：${notes.at(-1)}`);
+
+		// 3) /steward worktree drop --all 一次性清理所有隔离目录、steward/* 分支、残留目录与损坏索引。
+		notes.length = 0;
+		await runStewardCommand("worktree drop --all", {
+			runtime,
+			ctx: { cwd: dir, ui: { notify: (msg) => notes.push(msg), confirm: async () => true } },
+			resetAll() {},
+		});
+		assert(worktreeArtifacts(dir).length === 0, `drop --all 后不应残留任何隔离产物：${JSON.stringify(worktreeArtifacts(dir))}`);
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", normal.branch]).ok, "正常 steward 分支应删除");
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/cleanup-fail"]).ok, "孤儿 steward/* 分支应删除");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "非 steward/ 用户分支绝不能被删");
+
+		// 4) 再建隔离目录并写一条暂停任务快照：/steward clear --force 确认后应连同隔离目录与状态目录一并清干净。
+		const again = wt.createWorktree({ root: dir, taskId: "t-force-clear" });
+		writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks: [{ taskId: "t-force-clear", target: "w1", text: "paused", sessionId: "s-old", createdAt: Date.now() }] }));
+		notes.length = 0;
+		await runStewardCommand("clear --force", {
+			runtime,
+			ctx: { cwd: dir, ui: { notify: (msg) => notes.push(msg), confirm: async () => true } },
+			resetAll() { reset = true; },
+		});
+		assert(reset, `clear --force 应触发 resetAll：${notes.join(" | ")}`);
+		assert(!existsSync(again.path) && !existsSync(paths.root), `clear --force 应清理隔离目录与状态目录：${notes.join(" | ")}`);
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", again.branch]).ok, "clear --force 应一并删除 steward/* 分支");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "clear --force 仍不碰用户分支");
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -388,24 +388,38 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 	);
 }
 
-export async function handleClearCommand(deps: StewardCommandDeps): Promise<void> {
+export async function handleClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
+	const force = rest.some((arg) => arg === "--force" || arg === "-f" || arg === "force");
 	const root = stewardPaths(ctx.cwd).root;
 	if (!existsSync(root)) {
 		ctx.ui.notify(`没有可清的状态（${root} 不存在）`, "info");
 		return;
 	}
+	const previewArtifacts = (artifacts: string[]) => {
+		const head = artifacts.slice(0, 10);
+		const more = artifacts.length > head.length ? `\n… 另有 ${artifacts.length - head.length} 项（共 ${artifacts.length} 项）` : "";
+		return `${head.join("\n")}${more}`;
+	};
 	const retainWorktrees = () => {
+		if (force) return false;
 		const artifacts = worktreeArtifacts(ctx.cwd);
 		if (!artifacts.length) return false;
-		ctx.ui.notify(`有待验收的隔离目录，请先用 /steward worktree list 查看并处理：\n${artifacts.join("\n")}`, "warning");
+		ctx.ui.notify(
+			`有待验收的隔离目录（共 ${artifacts.length} 项）：\n${previewArtifacts(artifacts)}\n\n可先用 /steward worktree list 查看、/steward worktree drop --all 批量丢弃，或直接用 /steward clear --force 连同隔离目录一并强制清理。`,
+			"warning",
+		);
 		return true;
 	};
 	if (retainWorktrees()) return;
+	const pendingArtifacts = force ? worktreeArtifacts(ctx.cwd) : [];
+	const confirmBody = force && pendingArtifacts.length > 0
+		? `将停止所有成员的任务，强制丢弃 ${pendingArtifacts.length} 项隔离目录/索引及 steward/* 临时分支（未合并改动会丢失），然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`
+		: `将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`;
 	const ok = await withDialogGuard(() =>
 		ctx.ui.confirm(
-			"清除全部 steward 设定？",
-			`将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`,
+			force && pendingArtifacts.length > 0 ? "强制清除全部 steward 设定与隔离目录？" : "清除全部 steward 设定？",
+			confirmBody,
 		),
 	);
 	if (!ok) {
@@ -415,10 +429,19 @@ export async function handleClearCommand(deps: StewardCommandDeps): Promise<void
 	if (retainWorktrees()) return;
 	try {
 		await runtime.stopAndWait();
+		let droppedNote = "";
+		if (force && worktreeArtifacts(ctx.cwd).length > 0) {
+			const dropped = runtime.discardAllWorktrees({ force: true });
+			if (!dropped.ok) {
+				ctx.ui.notify(`清理失败：${dropped.message}`, "error");
+				return;
+			}
+			if (dropped.dropped > 0) droppedNote = `（含 ${dropped.dropped} 项隔离目录/索引）`;
+		}
 		deps.resetAll();
 		const { removed } = wipeStewardState(ctx.cwd);
 		deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
-		ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}` : "没有可清的状态", "info");
+		ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
 	} catch (error) {
 		ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
 	}
@@ -432,13 +455,34 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(
 			records.length === 0
 				? "没有隔离中的任务：并行写才会建临时 worktree，串行/非 git 仓库一直在主目录跑"
-				: records.map((r) => `${r.taskId}  ${r.branch}  基线 ${r.base || "未知"}  ${r.path}`).join("\n"),
+				: [
+					`共 ${records.length} 个隔离目录：`,
+					...records.map((r) => `${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${r.path}`),
+					"提示：单条处理用 /steward worktree show|merge|drop <taskId>；批量丢弃用 /steward worktree drop --all",
+				].join("\n"),
 			"info",
 		);
 		return;
 	}
 	if (!taskId) {
-		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId>", "warning");
+		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId> | drop --all", "warning");
+		return;
+	}
+	if (action === "drop" && (taskId === "--all" || taskId === "all")) {
+		const records = runtime.worktreeList();
+		const artifacts = worktreeArtifacts(ctx.cwd);
+		if (records.length === 0 && artifacts.length === 0) {
+			ctx.ui.notify("没有待清理的隔离目录", "info");
+			return;
+		}
+		const count = Math.max(records.length, artifacts.length);
+		const ok = await ctx.ui.confirm("批量丢弃隔离目录", `将强制丢弃全部 ${count} 项隔离目录/索引及 steward/* 临时分支，未合并的改动会丢失。确认继续？`);
+		if (!ok) {
+			ctx.ui.notify("已取消", "info");
+			return;
+		}
+		const result = runtime.discardAllWorktrees({ force: true });
+		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}
 	if (action === "show") {
@@ -447,13 +491,14 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		return;
 	}
 	if (action === "merge" || action === "drop") {
+		const force = action === "drop" && rest.includes("--force");
 		const verb = action === "merge" ? "合并回登记的基线分支" : "丢弃（改动不要了）";
 		const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
 		if (!ok) {
 			ctx.ui.notify("已取消", "info");
 			return;
 		}
-		const result = action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId);
+		const result = action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId, { force });
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}

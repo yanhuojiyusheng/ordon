@@ -184,13 +184,27 @@ export function loadWorktrees(dir: string): WorktreeRecord[] {
 	}
 	const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
 	for (const entry of listed.stdout.split("\0\0")) {
-		const [location, , ref] = entry.split("\0");
+		const parts = entry.split("\0");
+		const location = parts[0];
 		if (!location?.startsWith("worktree ")) continue;
 		const path = location.slice("worktree ".length);
 		if (records.has(path) || !states.some((state) => dirname(path) === join(state, "worktrees"))) continue;
 		const taskId = basename(path);
-		const branch = worktreeBranch(taskId);
-		if (ref === `branch refs/heads/${branch}`) records.set(path, { taskId, root, path, branch, base: "", createdAt: 0 });
+		const branchLine = parts.find((line) => line.startsWith("branch refs/heads/"));
+		const actualBranch = branchLine ? branchLine.slice("branch refs/heads/".length) : "";
+		records.set(path, { taskId, root, path, branch: actualBranch, base: "", createdAt: 0 });
+	}
+	// 兜底扫盘：捕获未登记在 git worktree 或索引损坏遗留的孤儿目录，避免 /steward clear 永久卡死且无法处理。
+	for (const state of states) {
+		const worktreesDir = join(state, "worktrees");
+		if (!existsSync(worktreesDir)) continue;
+		for (const entry of readdirSync(worktreesDir)) {
+			const path = join(worktreesDir, entry);
+			if (records.has(path)) continue;
+			const detected = currentBranch(path);
+			const branch = detected?.startsWith("steward/") ? detected : "";
+			records.set(path, { taskId: entry, root, path, branch, base: "", createdAt: 0 });
+		}
 	}
 	return [...records.values()];
 }
@@ -337,13 +351,31 @@ export function mergeWorktree(record: WorktreeRecord): {
 }
 
 /** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
-export function removeWorktree(record: WorktreeRecord): { ok: boolean; reason?: string } {
-	if (existsSync(record.path) && (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch)) {
+export function removeWorktree(record: WorktreeRecord, options: { force?: boolean } = {}): { ok: boolean; reason?: string } {
+	const force = options.force === true;
+	if (!force && record.branch && existsSync(record.path) && (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch)) {
 		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
 	}
-	const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
-	if (!removed.ok && existsSync(record.path)) return { ok: false, reason: removed.stderr || "worktree remove 失败" };
-	if (git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
+	if (existsSync(record.path)) {
+		const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
+		if (!removed.ok && existsSync(record.path)) {
+			const registered = git(record.root, ["worktree", "list", "--porcelain", "-z"]).stdout
+				.split("\0\0")
+				.some((entry) => entry.split("\0")[0] === `worktree ${record.path}`);
+			if (!registered || force) {
+				try {
+					rmSync(record.path, { recursive: true, force: true });
+					git(record.root, ["worktree", "prune"]);
+				} catch (error) {
+					return { ok: false, reason: (error as Error).message };
+				}
+			} else {
+				return { ok: false, reason: removed.stderr || "worktree remove 失败" };
+			}
+		}
+	}
+	// 只删 steward/* 临时分支，绝不误删用户的主干或特性分支。
+	if (record.branch && record.branch.startsWith("steward/") && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
 		const deleted = git(record.root, ["branch", "-D", record.branch]);
 		if (!deleted.ok) return { ok: false, reason: deleted.stderr || "分支删除失败" };
 	}
@@ -353,6 +385,44 @@ export function removeWorktree(record: WorktreeRecord): { ok: boolean; reason?: 
 	} catch (error) {
 		return { ok: false, reason: (error as Error).message };
 	}
+}
+
+/** 清理损坏或失去对应 checkout 的残留 worktree-index 文件（非 git 仓库下同时清理孤儿目录）。 */
+export function pruneStaleWorktreeArtifacts(dir: string): number {
+	const root = repoRoot(dir) ?? dir;
+	const isGit = Boolean(repoRoot(dir));
+	let pruned = 0;
+	for (const state of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+		const indexDir = join(state, "worktree-index");
+		if (existsSync(indexDir)) {
+			for (const entry of readdirSync(indexDir)) {
+				const stem = entry.endsWith(".json") ? entry.slice(0, -5) : entry;
+				const checkoutPath = join(state, "worktrees", stem);
+				if (existsSync(checkoutPath)) continue;
+				try {
+					rmSync(join(indexDir, entry), { recursive: true, force: true });
+					pruned += 1;
+				} catch {
+					// 留给上层 worktreeArtifacts 复核。
+				}
+			}
+		}
+		if (!isGit) {
+			const worktreesDir = join(state, "worktrees");
+			if (existsSync(worktreesDir)) {
+				for (const entry of readdirSync(worktreesDir)) {
+					try {
+						rmSync(join(worktreesDir, entry), { recursive: true, force: true });
+						pruned += 1;
+					} catch {
+						// 留给上层复核。
+					}
+				}
+			}
+		}
+	}
+	if (isGit) git(root, ["worktree", "prune"]);
+	return pruned;
 }
 
 /** 便利函数：任务名 → worktree 目录（单测与 `/steward worktrees` 都用）。 */

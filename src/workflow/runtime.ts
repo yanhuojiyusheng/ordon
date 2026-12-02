@@ -921,8 +921,8 @@ export class StewardRuntime {
 		return result;
 	}
 
-	discardWorktree(taskId: string): { ok: boolean; message: string } {
-		const result = this.worktrees.discardWorktree(taskId);
+	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string } {
+		const result = this.worktrees.discardWorktree(taskId, options);
 		if (result.ok) {
 			try {
 				removeFact(this.paths, taskId);
@@ -931,6 +931,18 @@ export class StewardRuntime {
 			}
 		}
 		return result;
+	}
+
+	discardAllWorktrees(options?: { force?: boolean }): { ok: boolean; dropped: number; failed: string[]; message: string } {
+		const result = this.worktrees.discardAllWorktrees(options);
+		for (const taskId of result.droppedIds) {
+			try {
+				removeFact(this.paths, taskId);
+			} catch {
+				// ignore
+			}
+		}
+		return { ok: result.ok, dropped: result.dropped, failed: result.failed, message: result.message };
 	}
 
 	private assertOpen(target: string): void {
