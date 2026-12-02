@@ -590,11 +590,12 @@ await check("继续：部长暂停时保留交接，手动恢复后送达", asyn
 	}
 });
 
-await check("wait：真 rack 收到消息或到期才续跑，原派活只回一次", async () => {
+await check("wait：真 rack 拒绝空等，阻塞汇报后收到消息或到期才续跑，原派活只回一次", async () => {
 	const { dir } = freshProject("rack-wait");
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir);
 	const requests = [];
+	const pendingWait = new Map();
 	const server = createServer(async (request, response) => {
 		const chunks = [];
 		for await (const chunk of request) chunks.push(chunk);
@@ -602,15 +603,43 @@ await check("wait：真 rack 收到消息或到期才续跑，原派活只回一
 		const content = body.messages.at(-1)?.content;
 		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
 		requests.push(text);
-		const seconds = { 等消息: 5, 等到期: 0.8, 等关闭: 5 }[text];
-		const delta = seconds ? {
-			tool_calls: [{ index: 0, id: `wait-${requests.length}`, type: "function", function: { name: "wait", arguments: JSON.stringify({ seconds }) } }],
-		} : { content: text.includes("等待到期") ? "到期后完成" : text.includes("补充条件") ? "收到后完成" : `意外投递：${text}` };
-		const frame = (data, finish) => `data: ${JSON.stringify({ id: "wait-probe", object: "chat.completion.chunk", model: "wait-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		let delta;
+		let finish = "stop";
+		if (text === "空等") {
+			delta = {
+				tool_calls: [{ index: 0, id: `wait-${requests.length}`, type: "function", function: { name: "wait", arguments: JSON.stringify({}) } }],
+			};
+			finish = "tool_calls";
+		} else if (text in { 等消息: 1, 等到期: 1, 等关闭: 1 }) {
+			pendingWait.set("next", true);
+			delta = {
+				tool_calls: [{ index: 0, id: `rep-${requests.length}`, type: "function", function: { name: "report", arguments: JSON.stringify({ kind: "blocker", text: "需要补充条件" }) } }],
+			};
+			finish = "tool_calls";
+		} else if (pendingWait.has("next")) {
+			pendingWait.delete("next");
+			delta = {
+				tool_calls: [{ index: 0, id: `wait-${requests.length}`, type: "function", function: { name: "wait", arguments: JSON.stringify({}) } }],
+			};
+			finish = "tool_calls";
+		} else {
+			delta = {
+				content: text.includes("无需 wait")
+					? "空等被拒"
+					: text.includes("等待到期")
+						? "到期后完成"
+						: text.includes("补充条件")
+							? "收到后完成"
+							: `意外投递：${text}`,
+			};
+		}
+		const frame = (data, finishReason) => `data: ${JSON.stringify({ id: "wait-probe", object: "chat.completion.chunk", model: "wait-probe", choices: [{ index: 0, delta: data, finish_reason: finishReason }] })}\n\n`;
 		response.writeHead(200, { "Content-Type": "text/event-stream" });
-		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, seconds ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, finish) + "data: [DONE]\n\n");
 	});
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedWaitSeconds = process.env.PI_STEWARD_WAIT_SECONDS;
+	process.env.PI_STEWARD_WAIT_SECONDS = "1.5";
 	const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1 });
 	let waiting = Promise.withResolvers();
 	const settlements = [];
@@ -626,26 +655,34 @@ await check("wait：真 rack 收到消息或到期才续跑，原派活只回一
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "wait-probe" }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		pool.bindRole("w1", "worker");
+		// 1) 未发任何待回复协作消息直接 wait：真 rack 同步拒绝，不进入 waiting。
+		const emptyRes = await pool.runTask("w1", "空等", 2_000);
+		assert(emptyRes.status === "done" && emptyRes.text === "空等被拒", `空等应在真 rack 中被拒：${JSON.stringify(emptyRes)}`);
+		requests.length = 0;
+		settlements.length = 0;
+
 		const park = async (text, timeout) => {
 			waiting = Promise.withResolvers();
 			const task = pool.runTask("w1", text, timeout);
 			await Promise.race([waiting.promise, task.then((result) => { throw new Error(`等待时提前结算：${JSON.stringify(result)}`); })]);
 			return { task };
 		};
-		const { task: messageTask } = await park("等消息", 2_000);
-		await new Promise((resolve) => setTimeout(resolve, 2_100));
-		assert(requests.length === 1 && settlements.length === 0, "等待应结束模型轮，暂停执行计时，并保留在途派活");
+		const { task: messageTask } = await park("等消息", 800);
+		await new Promise((resolve) => setTimeout(resolve, 950));
+		assert(requests.length === 2 && settlements.length === 0, "等待应结束模型轮，暂停执行计时，并保留在途派活");
 		await pool.insert("w1", "补充条件");
 		const message = await messageTask;
 		assert(message.status === "done" && message.text === "收到后完成", `补充消息应唤醒且归入原回执：${JSON.stringify(message)}`);
-		const { task: timeoutTask } = await park("等到期", 2_000);
+		const { task: timeoutTask } = await park("等到期", 2_500);
 		const timeout = await timeoutTask;
 		assert(timeout.status === "done" && timeout.text === "到期后完成", `到期应唤醒且归入原回执：${JSON.stringify(timeout)}`);
-		assert(requests.length === 4 && new Set(settlements).size === 2 && settlements.length === 2, "消息和到期各只运行一轮、结算一次");
-		const { task: closedTask } = await park("等关闭", 2_000);
+		assert(requests.length === 6 && new Set(settlements).size === 2 && settlements.length === 2, "消息和到期各只结算一次");
+		const { task: closedTask } = await park("等关闭", 2_500);
 		await pool.shutdownAndWait();
-		assert((await closedTask).status === "failed" && requests.length === 5, "rack 退出应取消等待和所有唤醒");
+		assert((await closedTask).status === "failed" && requests.length === 8, "rack 退出应取消等待和所有唤醒");
 	} finally {
+		if (savedWaitSeconds === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
+		else process.env.PI_STEWARD_WAIT_SECONDS = savedWaitSeconds;
 		await pool.shutdownAndWait();
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;

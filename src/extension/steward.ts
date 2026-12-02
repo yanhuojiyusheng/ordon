@@ -401,6 +401,8 @@ export default function (pi: ExtensionAPI) {
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
 	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
+	/** boss 本轮是否发出了尚未收回的 talk（允许同轮紧接 wait，避免成员尚未上报 agent_start 的竞态）。 */
+	let bossAwaitingReply = false;
 	let activatedBossCodemode = false;
 	const viewFeed = new ViewFeed();
 	let viewController: StewardViewController | undefined;
@@ -691,8 +693,12 @@ export default function (pi: ExtensionAPI) {
 		(entry) => writePlanEntry(pi, entry),
 		(request, ctx) => {
 			cancelBossWait();
+			const active = ctx ? ensureRuntime(ctx) : runtime;
+			const verdict = active?.checkBossWait(request, bossAwaitingReply);
+			if (verdict && !verdict.allowed) {
+				return { skipped: true, reason: verdict.reason };
+			}
 			if (request.mode === "all") {
-				const active = ctx ? ensureRuntime(ctx) : runtime;
 				const outcome = active?.armWaitBarrier("boss", request);
 				if (outcome?.skipped) return { skipped: true };
 				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
@@ -711,6 +717,7 @@ export default function (pi: ExtensionAPI) {
 	// 进入 steward 模式后，把 boss 硬规则与人设追加到系统提示里；退出即消失（每次 run 重新拼）。
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
+		bossAwaitingReply = false;
 		const activeInMode = Boolean(ui?.inMode);
 		syncBossCodemode(activeInMode && runtime?.config.codemode !== false);
 		if (!activeInMode) return;
@@ -821,7 +828,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_execution_start", (event) => {
 		viewFeed.onBossToolStart(event.toolName, event.args);
 	});
-	pi.on("tool_execution_end", () => {
+	pi.on("tool_execution_end", (event) => {
+		if (event.toolName === "talk" && !event.isError) bossAwaitingReply = true;
 		viewFeed.onBossToolEnd();
 		ui?.refresh();
 	});
@@ -832,6 +840,7 @@ export default function (pi: ExtensionAPI) {
 		viewFeed.onBossTurnStart();
 	});
 	pi.on("agent_settled", (event, ctx) => {
+		bossAwaitingReply = false;
 		ui?.refresh();
 		viewFeed.onBossSettled();
 		runtime?.setBossState(bossWait ? "waiting" : "idle");

@@ -305,13 +305,25 @@ await check("wait：boss 结束当前轮，真实输入和退出取消定时唤�
 	});
 	const wait = handlers.get("tool:wait");
 	assert(wait, "boss 应能调用 wait");
-	const start = async (seconds = 0.02) => {
-		const result = await wait.execute("test", { seconds }, undefined, undefined, ctx);
+	assert(!("seconds" in (wait.parameters?.properties ?? {})), "wait 工具参数不应再暴露 seconds");
+	const savedWaitSec = process.env.PI_STEWARD_WAIT_SECONDS;
+	process.env.PI_STEWARD_WAIT_SECONDS = "0.02";
+	const start = async () => {
+		// 模拟本轮刚发过 talk（存在待等事项），再调用 wait 进入挂起定时。
+		handlers.get("tool_execution_end")({ type: "tool_execution_end", toolName: "talk", isError: false }, ctx);
+		const result = await wait.execute("test", {}, undefined, undefined, ctx);
 		assert(result.terminate === true, "wait 必须立即结束当前模型运行");
 		assert(messages.length === 0, "工具调用时不应立即唤醒");
 		await handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
 	};
 	try {
+		// 无在途任务、无运行中成员且未发协作消息时禁止 wait（不结束本轮，也不设唤醒定时器）。
+		const emptyWait = await wait.execute("empty", {}, undefined, undefined, ctx);
+		assert(!emptyWait.terminate && emptyWait.details?.skipped === true, `无待等事项时应拒绝 wait：${JSON.stringify(emptyWait)}`);
+		await handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert(messages.length === 0, "被拒绝的空 wait 不应产生超时唤醒");
+
 		await start();
 		await handlers.get("turn_start")({ type: "turn_start" }, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 70));
@@ -325,6 +337,8 @@ await check("wait：boss 结束当前轮，真实输入和退出取消定时唤�
 		await new Promise((resolve) => setTimeout(resolve, 70));
 		assert(messages.length === 0, "退出后不能再唤醒 boss");
 	} finally {
+		if (savedWaitSec === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
+		else process.env.PI_STEWARD_WAIT_SECONDS = savedWaitSec;
 		await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
 	}
 });

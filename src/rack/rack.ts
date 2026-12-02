@@ -36,7 +36,7 @@ import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
-import { toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
+import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -62,6 +62,8 @@ interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	busy: boolean;
+	/** 本轮是否发出了待回复的协作动作（talk / report(blocker) / create_task）；report(done) 或新 run 开始时清空。 */
+	awaitingReply?: boolean;
 	wait?: { deadline: number; notifyHost?: boolean; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
@@ -268,7 +270,10 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
 	if (kind === "agent_start") {
 		const entry = sessions.get(name);
-		if (entry) entry.busy = true;
+		if (entry) {
+			entry.busy = true;
+			entry.awaitingReply = false;
+		}
 		send({ type: "event", name, event: stamp({ kind: "agent_start" }) });
 		return;
 	}
@@ -407,27 +412,31 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 }
 
-function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
+interface DiskTaskRecord {
+	taskId?: string;
+	target?: string;
+	assigner?: string;
+	assignerLabel?: string;
+	state?: string;
+	text?: string;
+	worktreeBranch?: string;
+	reportPath?: string;
+}
+
+function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
 	const ledgerPath = join(stewardRoot, "assigned-tasks.json");
-	interface DiskTaskRecord {
-		taskId?: string;
-		target?: string;
-		assigner?: string;
-		assignerLabel?: string;
-		state?: string;
-		text?: string;
-		worktreeBranch?: string;
-		reportPath?: string;
-	}
-	let all: DiskTaskRecord[] = [];
 	try {
-		if (existsSync(ledgerPath)) {
-			const raw = JSON.parse(readFileSync(ledgerPath, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
-			if (raw?.version === 1 && Array.isArray(raw.tasks)) all = raw.tasks;
-		}
+		if (!existsSync(ledgerPath)) return [];
+		const raw = JSON.parse(readFileSync(ledgerPath, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
+		return raw?.version === 1 && Array.isArray(raw.tasks) ? raw.tasks : [];
 	} catch {
-		return "暂时无法读取任务账本。";
+		return undefined;
 	}
+}
+
+function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
+	const all = loadDiskTaskRecords(stewardRoot);
+	if (!all) return "暂时无法读取任务账本。";
 	const own = all.filter((r) => r.target === memberName);
 	const delegated = role === "manager" ? all.filter((r) => r.assigner === memberName && r.target !== memberName) : [];
 
@@ -537,10 +546,32 @@ async function openMemberSession(
 		generation,
 		role,
 		department,
-		(event) => send({ type: "event", name, event }),
+		(event) => {
+			const entry = sessions.get(name);
+			if (entry) {
+				if (event.kind === "talk" || (event.kind === "delegate" && "task" in event && Boolean(event.task))) {
+					entry.awaitingReply = true;
+				} else if (event.kind === "report") {
+					if (event.reportKind === "blocker") entry.awaitingReply = true;
+					else if (event.reportKind === "done") entry.awaitingReply = false;
+				}
+			}
+			return send({ type: "event", name, event });
+		},
 		(request) => {
 			const entry = requireSession(name);
 			if (entry.stopping) throw new Error(`${name} 正在停活`);
+			const diskTasks = loadDiskTaskRecords(stewardRoot) ?? [];
+			const delegatedTasks = role === "manager" ? diskTasks.filter((r) => r.assigner === name && r.target !== name) : [];
+			const verdict = checkMemberWait({
+				role,
+				awaitingReply: Boolean(entry.awaitingReply),
+				requestedTasks: request.tasks,
+				delegatedTasks,
+			});
+			if (!verdict.allowed) {
+				return { skipped: true, reason: verdict.reason };
+			}
 			cancelWait(entry);
 			const barrier = request.mode === "all";
 			const notifyHost = barrier || role === "manager";
@@ -557,6 +588,7 @@ async function openMemberSession(
 					},
 				});
 			}
+			return undefined;
 		},
 		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
 	);

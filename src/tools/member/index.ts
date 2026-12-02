@@ -1,4 +1,4 @@
-import { createWaitTool, type WaitRequest } from "../wait.ts";
+import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
 import { createMemberCreateTaskTool } from "./create-task.ts";
 import { createMemberFinishTaskTool } from "./finish-task.ts";
 import { createFireTool } from "./fire.ts";
@@ -15,7 +15,7 @@ export function createMemberTools(
 	role: string | undefined,
 	department: string | undefined,
 	emit: EmitMemberEvent,
-	startWait: (request: WaitRequest) => void,
+	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
 	readTasks: (taskId?: string) => string = () => "暂时无未结单任务。",
 ) {
 	return [

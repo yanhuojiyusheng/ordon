@@ -43,6 +43,45 @@ export class DeliveryController {
 		this.deliverBossDirect(text, urgent);
 	}
 
+	/**
+	 * 检查 boss 当前是否有值得等待的在途事项（在途任务、运行/等待中的成员，或本轮刚发出的 talk）。
+	 * 无任何待等事项时禁止 wait，避免空挂定时器与无效唤醒循环。
+	 */
+	checkBossWait(
+		request: Pick<WaitRequest, "tasks" | "mode">,
+		awaitingReply = false,
+	): { allowed: true } | { allowed: false; reason: string } {
+		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
+		if (requested?.length) {
+			const hasActive = requested.some((id) => this.host.pending.has(id));
+			if (!hasActive) {
+				return {
+					allowed: false,
+					reason: "指定的任务均已结束或不在途，无需 wait。请直接验收结单、继续推进或结束本轮。",
+				};
+			}
+			return { allowed: true };
+		}
+		if (this.host.pending.size > 0 || awaitingReply) return { allowed: true };
+		const hasActiveMember = this.host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
+		if (hasActiveMember) return { allowed: true };
+
+		this.host.reloadAssignedTasks();
+		const pendingReview = [...this.host.assignedTasks.values()]
+			.filter((rec) => rec.state === "pending_review")
+			.map((rec) => rec.taskId);
+		if (pendingReview.length > 0) {
+			return {
+				allowed: false,
+				reason: `当前没有在途或运行中的成员任务，无需 wait（仍有 ${pendingReview.length} 条待验收工单：${pendingReview.join("、")}）。请直接验收结单、继续推进，或直接结束本轮。`,
+			};
+		}
+		return {
+			allowed: false,
+			reason: "当前没有发出的在途任务或运行中的成员，无需 wait。如需等待用户输入，直接回复并结束本轮即可。",
+		};
+	}
+
 	armWaitBarrier(
 		owner: string,
 		request: Pick<WaitRequest, "tasks" | "mode">,

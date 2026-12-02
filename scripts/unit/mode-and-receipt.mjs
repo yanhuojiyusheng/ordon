@@ -360,20 +360,23 @@ await check("汇聚等待：boss mode=all 合并多个并行常规回执，全�
 			return { status: "done", text: `${member} 完工` };
 		};
 
-		// 无在途任务时 mode=all 跳过休眠（不 terminate）。
+		// 无在途任务时 mode=all 跳过休眠（不 terminate），且默认兜底时长为 15 分钟（900s）。
+		const seenRequests = [];
 		const waitTool = createWaitTool("boss", (req) => {
+			seenRequests.push(req);
 			const armed = runtime.armWaitBarrier("boss", req);
 			return armed.skipped ? { skipped: true } : armed.armed ? { tracking: armed.tracking } : undefined;
 		});
-		const skipped = await waitTool.execute("w0", { seconds: 60, mode: "all" });
+		const skipped = await waitTool.execute("w0", { mode: "all" });
 		assert(!skipped.terminate && skipped.details?.skipped === true, "无在途任务时应跳过等待而不结束本轮");
+		assert(seenRequests[0]?.seconds === 900, `默认内置唤醒时长应为 900 秒（15 分钟），实际 ${seenRequests[0]?.seconds}`);
 
 		// 派出两个并行任务，然后开启 mode=all 汇聚屏障（不传 tasks 自动追踪全部 boss 在途任务）。
 		gates.set("w1", Promise.withResolvers());
 		gates.set("w2", Promise.withResolvers());
 		const r1 = await runtime.talk("w1", "改文件 A");
 		const r2 = await runtime.talk("w2", "改文件 B");
-		const waitRes = await waitTool.execute("w1", { seconds: 60, mode: "all" });
+		const waitRes = await waitTool.execute("w1", { mode: "all" });
 		assert(waitRes.terminate === true && waitRes.details?.tracking?.length === 2, `应追踪两条在途任务：${JSON.stringify(waitRes)}`);
 
 		// 第一个任务完工：被缓冲，不唤醒 boss。
@@ -1236,6 +1239,80 @@ await check("M14：零宽字符正文与笔记按「可见字符」判空，夹�
 		} finally {
 			rt.stop();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("wait 门禁：无发出的在途任务或待回复事项时禁止 boss、manager 与普通成员空等", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { checkMemberWait } = await load("rack/rack-protocol.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-wait-guard-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "老周", role: "manager", department: "fix" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "fix" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const gate = Promise.withResolvers();
+		runtime.pool.runTask = async () => {
+			await gate.promise;
+			return { status: "done", text: "完工" };
+		};
+
+		// 1) Boss：无在途任务且无运行成员 → 禁止 wait。
+		const emptyBoss = runtime.checkBossWait({ mode: "any" }, false);
+		assert(!emptyBoss.allowed && emptyBoss.reason.includes("无需 wait"), `无在途事项时应拒绝 boss wait：${JSON.stringify(emptyBoss)}`);
+		// 本轮刚发过 talk → 放行。
+		assert(runtime.checkBossWait({ mode: "any" }, true).allowed === true, "boss 本轮发过 talk 应允许 wait");
+
+		// 2) Boss：有在途任务 → 放行；显式指定不存在的任务 → 拒绝。
+		const task = await runtime.createTask("w1", "修复问题");
+		assert(runtime.checkBossWait({ mode: "any" }, false).allowed === true, "有在途任务时应允许 boss wait");
+		const wrongTarget = runtime.checkBossWait({ mode: "any", tasks: ["t-nonexistent"] }, false);
+		assert(!wrongTarget.allowed, `指定不在途任务时应拒绝 boss wait：${JSON.stringify(wrongTarget)}`);
+
+		// 3) 任务完工进入 pending_review 且成员回 idle → 禁止 wait，并提示待验收工单。
+		gate.resolve();
+		await runtime.settlePending(2000);
+		const onlyReview = runtime.checkBossWait({ mode: "any" }, false);
+		assert(!onlyReview.allowed && onlyReview.reason.includes(task.taskId), `仅剩待验收工单时应拒绝 wait 并点名 taskId：${JSON.stringify(onlyReview)}`);
+		runtime.stop();
+
+		// 4) 成员侧（worker/reviewer/planner）：未发 talk/blocker（或刚 report(done) 清空）→ 拒绝；发过 talk/blocker → 放行。
+		const workerIdle = checkMemberWait({ role: "worker", awaitingReply: false, delegatedTasks: [] });
+		assert(!workerIdle.allowed && workerIdle.reason.includes("report(done)"), `worker 无待回复消息应拒绝 wait：${JSON.stringify(workerIdle)}`);
+		assert(checkMemberWait({ role: "worker", awaitingReply: true, delegatedTasks: [] }).allowed === true, "worker 发过 talk/blocker 应允许 wait");
+
+		// 5) 主管（manager）：无在途下属任务且无待回复 → 拒绝（有待验收时提示 taskId）；有 active/queued 下属任务 → 放行。
+		const mgrReview = checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			delegatedTasks: [{ taskId: "t-sub-1", state: "pending_review" }],
+		});
+		assert(!mgrReview.allowed && mgrReview.reason.includes("t-sub-1"), `manager 仅有待验收下属任务应拒绝 wait：${JSON.stringify(mgrReview)}`);
+		assert(
+			checkMemberWait({
+				role: "manager",
+				awaitingReply: false,
+				delegatedTasks: [{ taskId: "t-sub-2", state: "active" }],
+			}).allowed === true,
+			"manager 有在途下属任务时应允许 wait",
+		);
+		const mgrWrongTask = checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			requestedTasks: ["t-sub-1"],
+			delegatedTasks: [
+				{ taskId: "t-sub-1", state: "pending_review" },
+				{ taskId: "t-sub-2", state: "active" },
+			],
+		});
+		assert(!mgrWrongTask.allowed, "manager 显式指定的下属任务已不在途时应拒绝 wait");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

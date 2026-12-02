@@ -25,6 +25,59 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
 	return join(input.cwd, ".pi", "steward");
 }
 
+/**
+ * 成员侧同步判定是否允许调用 `wait`。
+ *
+ * 规则：
+ * - `manager`：名下有发出的 `active`/`queued` 下属任务，或本轮刚发过 `create_task`/`talk`/`report(blocker)`；
+ * - 其他角色（worker/reviewer/planner）：仅本轮刚发过 `talk` 或 `report(blocker)` 等待回复时允许；
+ * - 刚调过 `report(done)` 或没有任何待等事项时一律拒绝，避免空挂定时器与占住 worktree 锁。
+ */
+export function checkMemberWait(input: {
+	role: string | undefined;
+	awaitingReply: boolean;
+	requestedTasks?: readonly string[];
+	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string }>;
+}): { allowed: true } | { allowed: false; reason: string } {
+	const isManager = input.role === "manager";
+	const outgoingActive = isManager
+		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && (t.state === "active" || t.state === "queued"))
+		: [];
+	const outgoingReview = isManager
+		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review")
+		: [];
+	const wanted = input.requestedTasks?.map((id) => id.trim()).filter(Boolean);
+	if (wanted?.length) {
+		const activeIds = new Set(outgoingActive.map((t) => t.taskId));
+		if (!wanted.some((id) => activeIds.has(id))) {
+			return {
+				allowed: false,
+				reason: "指定的下属任务均已结束或不在途，无需 wait。请直接验收结单、继续派活或汇报上级。",
+			};
+		}
+		return { allowed: true };
+	}
+	if ((isManager && outgoingActive.length > 0) || input.awaitingReply) {
+		return { allowed: true };
+	}
+	if (isManager && outgoingReview.length > 0) {
+		return {
+			allowed: false,
+			reason: `当前没有发出的在途下属任务或待回复消息，无需 wait（仍有 ${outgoingReview.length} 条待验收工单：${outgoingReview.map((t) => t.taskId).join("、")}）。请直接验收结单、继续派活，或通过 report(done) 交卷后结束本轮。`,
+		};
+	}
+	if (isManager) {
+		return {
+			allowed: false,
+			reason: "当前没有发出的在途下属任务或待回复消息，无需 wait。请直接推进当前任务，或通过 report(done) 交卷后结束本轮。",
+		};
+	}
+	return {
+		allowed: false,
+		reason: "当前没有待回复的协作消息，无需 wait。若已通过 report(done) 提交验收，请直接结束本轮（不要调用 wait，否则会占着任务与 worktree 锁）。",
+	};
+}
+
 /** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
 export interface MemberContextBlock {
 	state: string;

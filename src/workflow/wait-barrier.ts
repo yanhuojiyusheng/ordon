@@ -1,10 +1,19 @@
 /**
  * 汇聚等待屏障（Join Barrier）：
  *
- * boss 或 manager 并行派出多条任务后调用 `wait({ seconds, tasks?, mode: "all" })`，
- * 屏障会缓冲非紧急的常规完工回执，直到目标任务全部结束（或超时 / 紧急失败 / 用户介入），
+ * boss 或 manager 并行派出多条任务后调用 `wait({ tasks?, mode: "all" })`，
+ * 屏障会缓冲非紧急的常规完工回执，直到目标任务全部结束（或 15 分钟兜底超时 / 紧急失败 / 用户介入），
  * 再合并成一条批量回执唤醒调用方，避免每完工一条就唤醒一次整轮模型推理。
  */
+
+/** 内置兜底唤醒时长：15 分钟（900 秒）。 */
+export const DEFAULT_WAIT_SECONDS = 15 * 60;
+
+/** 取生效的兜底等待秒数（生产固定 15 分钟；单测可通过 `PI_STEWARD_WAIT_SECONDS` 缩短）。 */
+export function resolveWaitSeconds(): number {
+	const override = Number(process.env.PI_STEWARD_WAIT_SECONDS);
+	return Number.isFinite(override) && override > 0 ? override : DEFAULT_WAIT_SECONDS;
+}
 
 export type WaitMode = "any" | "all";
 

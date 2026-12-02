@@ -666,6 +666,13 @@ export class StewardRuntime {
 		this.delivery.announceToBoss(text, urgent);
 	}
 
+	checkBossWait(
+		request: Pick<WaitRequest, "tasks" | "mode">,
+		awaitingReply = false,
+	): { allowed: true } | { allowed: false; reason: string } {
+		return this.delivery.checkBossWait(request, awaitingReply);
+	}
+
 	armWaitBarrier(owner: string, request: Pick<WaitRequest, "tasks" | "mode">): { armed: boolean; skipped?: boolean; tracking: string[] } {
 		return this.delivery.armWaitBarrier(owner, request);
 	}
