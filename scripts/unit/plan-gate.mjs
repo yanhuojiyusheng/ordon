@@ -379,12 +379,20 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	assert(await handlers.get("input")({ ...input, text: "/skill:pony" }, ctx) === undefined, "Pi 仍应展开原生技能命令");
 	assert(branch.at(-1)?.data.phase === "drafting", "接到新任务后就应保存草案阶段");
 	const beforePlanBranch = [...branch];
-	// 1. bash：pi 的真形状是 `input` → 放行 + 改写成沙箱命令。
+	// 1. bash：pi 的真形状是 `input` → 沙箱可用时改写成沙箱命令；无沙箱环境退回严格白名单（只读放行、写命令被拦）。
+	const { sandboxAvailable } = await load("workflow/readonly.js");
+	const hasSandbox = sandboxAvailable(dir);
 	const bash = { type: "tool_call", toolName: "bash", toolCallId: "c1", input: { command: "git log --oneline -1" } };
 	const bashResult = await toolCall(bash);
 	assert(!bashResult?.block, `草案期只读 git log 不该被拦：${JSON.stringify(bashResult)}`);
-	assert(typeof bash.input.command === "string" && /bwrap .*-- sh -c/.test(bash.input.command), `命令应被改写成沙箱版本：${bash.input.command}`);
-	assert(bash.input.command.includes("git log --oneline -1"), "原命令必须完整留在沙箱参数里");
+	if (hasSandbox) {
+		assert(typeof bash.input.command === "string" && /bwrap .*-- sh -c/.test(bash.input.command), `命令应被改写成沙箱版本：${bash.input.command}`);
+		assert(bash.input.command.includes("git log --oneline -1"), "原命令必须完整留在沙箱参数里");
+	} else {
+		assert(bash.input.command === "git log --oneline -1", `无沙箱降级白名单时只读命令应原样放行：${bash.input.command}`);
+		const writeBash = { type: "tool_call", toolName: "bash", toolCallId: "c1-write", input: { command: "touch PWNED_draft" } };
+		assert((await toolCall(writeBash))?.block === true, "无沙箱降级白名单时写命令必须被真钩子拦下");
+	}
 	// 2. 写命令也放行（沙箱里写不动），但 `write` 工具本身被拦。
 	const write = { type: "tool_call", toolName: "write", toolCallId: "c2", input: { path: "a.ts", content: "x" } };
 	assert((await toolCall(write))?.block === true, "草案期 write 应当被拦");
