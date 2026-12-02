@@ -247,7 +247,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
 		}
 	} else if (!input.cancelled && input.planned) {
-		next.push("按已确认计划亲自执行或用 create_task 派活；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。");
+		next.push("优先通过 create_task 将实质性工作委派给团队（优先复用空闲成员，缺角色或可并行加速时主动调 hire 补员），仅极简改动与全局把关可亲自执行，聚焦把控成果、验收合并与交付；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
 	if (input.paused) {

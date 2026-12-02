@@ -53,7 +53,14 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		name: "hire",
 		label: "Hire",
 		exposure: "model-only",
-		description: "批量招募团队成员。首批必须审批，已有团队扩至少于 10 人时直接入册，达到 10 人后按阈值审批；超过硬上限会被拒绝。",
+		description:
+			"批量招募团队成员。优先复用已有空闲且匹配的成员；遇到角色缺口（缺 worker/reviewer/planner）、多模块可并行开发但空闲人手不足，或跨领域需隔离上下文时，应主动调 hire 补员。空团队首批需审批；已有团队招完少于 10 人直接免审入册；满 10 人后单批达到现有规模 30%（向上取整，如 10 人时一次招 3 人及以上）才需审批，低于该批量直接入册；超过硬上限会被拒绝。",
+		promptSnippet: "批量招募团队成员（10 人以下免审直接入册；满 10 人单批达 30% 向上取整才需审批）。",
+		promptGuidelines: [
+			"先看现有成员：有空闲且角色/领域匹配的成员时优先复用，避免重复招人。",
+			"当缺少对应角色（worker/reviewer/planner）、有 ≥2 条互不重叠的子任务可并行加速但空闲 worker 不足、或跨领域需隔离上下文时，主动调用 hire 补员。",
+			"已有团队招完少于 10 人免审批直接入册；满 10 人后仅单批 ≥ ceil(当前人数×30%) 才需用户审批（如 10 人时一次招 3 人及以上）。",
+		],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

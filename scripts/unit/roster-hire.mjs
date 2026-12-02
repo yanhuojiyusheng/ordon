@@ -102,14 +102,22 @@ await check("批量解雇：名单里有不存在的名字就整批不动", () =
 });
 
 // ---- 批次阈值 ----
-await check("批次审批：已有团队招完少于 10 人，首批以外直接入册", () => {
-	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
-	for (const name of ["a", "b", "c"]) {
-		team.members[name] = { name, codename: name, role: "worker", department: "d", hiredAt: "", sessionFile: "" };
-	}
+await check("批次审批：已有团队招完少于 10 人直接入册，满 10 人后按 30% 向上取整审批", () => {
+	const mk = (n) => {
+		const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+		for (let i = 0; i < n; i++) {
+			const name = `m${i}`;
+			team.members[name] = { name, codename: name, role: "worker", department: "d", hiredAt: "", sessionFile: "" };
+		}
+		return team;
+	};
 	const strict = { ...DEFAULT_CONFIG, growthApprovalThreshold: 0, absoluteApprovalThreshold: 1 };
-	assert(evaluateHire(team, strict, 6).smallQuota, "一次从 3 人招到 9 人也应免审批");
-	assert(evaluateHire(team, DEFAULT_CONFIG, 7).needsApproval, "达到 10 人时按扩编阈值审批");
+	assert(evaluateHire(mk(3), strict, 6).smallQuota, "一次从 3 人招到 9 人也应免审批");
+	assert(evaluateHire(mk(3), DEFAULT_CONFIG, 7).needsApproval, "3 人一次招 7 人（满 10 人且 ≥ ceil(3×30%)=1）应走审批");
+	assert(evaluateHire(mk(10), DEFAULT_CONFIG, 2).smallQuota, "10 人时一次招 2 人（< ceil(10×30%)=3）应直接免审入册");
+	assert(evaluateHire(mk(10), DEFAULT_CONFIG, 3).needsApproval, "10 人时一次招 3 人（≥ ceil(10×30%)=3）应触发审批");
+	assert(evaluateHire(mk(11), DEFAULT_CONFIG, 3).smallQuota, "11 人时一次招 3 人（< ceil(11×30%)=4）应直接免审入册");
+	assert(evaluateHire(mk(11), DEFAULT_CONFIG, 4).needsApproval, "11 人时一次招 4 人（≥ ceil(11×30%)=4）应触发审批");
 });
 
 await check("批次审批：空团队招 3 人也必须审批（初始团队要用户点头）", () => {

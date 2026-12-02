@@ -71,25 +71,30 @@ await check("授权：只接受现任主管的普通成员招聘，批准前复�
 	hireMembers(team, paths, [
 		{ name: "m1", codename: "阿满", role: "manager", department: "docs" },
 		{ name: "m2", codename: "小汪", role: "worker", department: "docs" },
-		...Array.from({ length: 7 }, (_, i) => ({ name: `staff-${i}`, role: "worker", department: "" })),
+		...Array.from({ length: 8 }, (_, i) => ({ name: `staff-${i}`, role: "worker", department: "" })),
 	]);
 	saveTeam(paths, team);
 	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		runtime.pool.insert = async () => "";
 		runtime.start();
-		const request = async (sender, role, name, generation = 1) => {
+		const request = async (sender, members, tag, generation = 1) => {
 			for (const handler of runtime.pool.eventHandlers) {
-				handler(sender, { kind: "delegate", generation, requestId: `hire-${name}`, from: "阿满", target: "", task: "", hire: [{ name, role }] });
+				handler(sender, { kind: "delegate", generation, requestId: `hire-${tag}`, from: "阿满", target: "", task: "", hire: members });
 			}
 			await new Promise((resolve) => setImmediate(resolve));
 		};
-		await request("m2", "worker", "fake");
+		await request("m2", [{ name: "fake", role: "worker" }], "fake");
 		assert(!runtime.pendingApproval(), "显示代号不能把普通成员当成主管");
-		await request("m1", "boss", "bad");
-		await request("m1", "manager", "bad2");
+		await request("m1", [{ name: "bad", role: "boss" }], "bad");
+		await request("m1", [{ name: "bad2", role: "manager" }], "bad2");
 		assert(!runtime.pendingApproval(), "主管不能招聘 boss 或另一名主管");
-		await request("m1", "worker", "valid");
+		// 满 10 人后一次招 3 人达到 30%（向上取整）阈值，进入待批申请以验证重启后权限复核。
+		await request("m1", [
+			{ name: "valid", role: "worker" },
+			{ name: "valid2", role: "worker" },
+			{ name: "valid3", role: "reviewer" },
+		], "valid");
 		assert(runtime.pendingApproval()?.members[0]?.name === "valid", "现任主管可以申请本部门普通成员");
 		assert((await runtime.fire(["m1"])).ok, "申请期间原主管暂离");
 		runtime.stop();

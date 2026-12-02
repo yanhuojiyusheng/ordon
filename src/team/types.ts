@@ -190,9 +190,9 @@ export interface StewardConfig {
 	rackSize: number;
 	/** Hard cap on total team size. */
 	maxTeamSize: number;
-	/** Fractional growth requiring approval when the resulting team has at least 10 members. */
+	/** Fractional growth requiring approval when the resulting team has at least 10 members (ceil(current * ratio)). */
 	growthApprovalThreshold: number;
-	/** Size threshold for expansion to 10 or more members. */
+	/** Legacy compatibility field retained for config parsing; expansion approval at >=10 members follows growthApprovalThreshold. */
 	absoluteApprovalThreshold: number;
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;

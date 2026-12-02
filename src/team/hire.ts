@@ -15,11 +15,18 @@ export interface HireVerdict {
 const HIRE_APPROVAL_MIN_SIZE = 10;
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
+/** 计算达到 10 人及以上时触发审批的单批最小人数（现有规模 × 增幅阈值，向上取整，至少 1 人）。 */
+export function approvalBatchThreshold(current: number, growthApprovalThreshold: number): number {
+	return Math.max(1, Math.ceil(Number((current * growthApprovalThreshold).toPrecision(12))));
+}
+
 /**
  * 按人数硬上限和增长额度判断是否能招、是否需要用户审批。
  *
  * - 空团队的第一批一定审批。
- * - 已有团队招完仍少于 10 人时免审批。招完达到 10 人后，按增幅与总数阈值判断。
+ * - 已有团队招完仍少于 10 人时免审批（直接入册）。
+ * - 招完达到 10 人及以上后，单批人数达到现有规模的 growthApprovalThreshold（默认 30%，向上取整；
+ *   例如 10 人时一次招 3 人及以上）需要审批，低于该批量直接入册。
  * - 总数超过 maxTeamSize → 硬拒，审批也不放行。
  */
 export function evaluateHire(team: Team, config: StewardConfig, batch = 1): HireVerdict {
@@ -34,35 +41,34 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		};
 	}
 
-	if (current > 0 && next < HIRE_APPROVAL_MIN_SIZE) {
+	if (current === 0) {
+		return { allowed: true, needsApproval: true, smallQuota: false, reason: `batch ${batch}: first hire: team is empty` };
+	}
+
+	if (next < HIRE_APPROVAL_MIN_SIZE) {
 		return { allowed: true, needsApproval: false, smallQuota: true, reason: `small team: ${current}→${next} (< ${HIRE_APPROVAL_MIN_SIZE})` };
 	}
 
-	const growth = current === 0 ? Number.POSITIVE_INFINITY : batch / current;
-	const overGrowth = current === 0 || growth > config.growthApprovalThreshold;
-	const overTotal = next > config.absoluteApprovalThreshold;
-	const smallQuota = !overGrowth && !overTotal;
+	const growth = batch / current;
+	const thresholdBatch = approvalBatchThreshold(current, config.growthApprovalThreshold);
+	const overGrowth = batch >= thresholdBatch;
+	const smallQuota = !overGrowth;
 
-	if (!overGrowth && !overTotal) {
+	if (!overGrowth) {
 		return {
 			allowed: true,
 			needsApproval: false,
 			smallQuota: true,
-			reason: `small growth: ${current}→${next} (batch ${batch}), +${pct(growth)} within ${pct(config.growthApprovalThreshold)} and total ≤ ${config.absoluteApprovalThreshold}`,
+			reason: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}, +${pct(growth)} within ${pct(config.growthApprovalThreshold)})`,
 		};
 	}
 
-	const why = [
-		current === 0
-			? "first hire: team is empty"
-			: overGrowth
-				? `growth +${pct(growth)} > ${pct(config.growthApprovalThreshold)}`
-				: "",
-		overTotal ? `total ${next} > ${config.absoluteApprovalThreshold}` : "",
-	]
-		.filter(Boolean)
-		.join(", ");
-	return { allowed: true, needsApproval: true, smallQuota, reason: `batch ${batch}: ${why}` };
+	return {
+		allowed: true,
+		needsApproval: true,
+		smallQuota,
+		reason: `batch ${batch}: ≥ ${thresholdBatch} (ceil(${current}×${pct(config.growthApprovalThreshold)}), +${pct(growth)})`,
+	};
 }
 
 /** 审批结果记录，用于面板/日志。用户拒绝与否不在这里——那是 `HireRequest.status`。 */

@@ -44,7 +44,7 @@ export function createProposePlanTool(
 		label: "Propose Plan",
 		exposure: "model-only",
 		description:
-			"交编制计划（成员、分步计划和验收）供用户确认。确认后才可改文件、hire 或 talk。花名册为空时，列出首批拟聘成员，确认后先走 hire 审批组队。已有团队可以复用，步骤可由 boss 亲自执行。",
+			"交编制计划（成员、分步计划和验收）供用户确认。确认后才可改文件、hire 或 create_task。花名册为空时列出首批拟聘成员，确认后先走 hire 审批组队；已有团队优先复用空闲成员，有角色缺口或可并行拆分时补充拟聘成员，实质性工作默认委派给团队，仅极简改动或全局把关步骤由 boss 亲自执行。",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();

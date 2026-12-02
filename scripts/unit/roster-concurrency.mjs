@@ -85,12 +85,16 @@ await check("M1：申请期间队伍被改过，批准时按当时的花名册�
 	const dir = mkdtempSync(join(tmpdir(), "steward-m1b-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, Array.from({ length: 9 }, (_, i) => ({ name: `x${i + 1}`, role: "worker", department: "" })));
+	hireMembers(team, paths, Array.from({ length: 10 }, (_, i) => ({ name: `x${i + 1}`, role: "worker", department: "" })));
 	saveTeam(paths, team);
-	writeFileSync(paths.config, JSON.stringify({ maxTeamSize: 10 }));
+	writeFileSync(paths.config, JSON.stringify({ maxTeamSize: 13 }));
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
-	const asked = await runtime.hire([{ name: "z1", codename: "阿贼", role: "worker", department: "" }]);
-	assert(!asked.ok, "超出阈值，应当先立申请而不是直接入册");
+	const asked = await runtime.hire([
+		{ name: "z1", codename: "阿贼", role: "worker", department: "" },
+		{ name: "z2", codename: "阿二", role: "worker", department: "" },
+		{ name: "z3", codename: "阿三", role: "worker", department: "" },
+	]);
+	assert(!asked.ok, "10 人一次招 3 人达到 30% 审批线，应当先立申请而不是直接入册");
 	assert(runtime.pendingApproval(), "应当留下待处理的申请");
 
 	// 等审批的这段时间里，另一边把额度用完了（模拟并发提交/人手改文件）。

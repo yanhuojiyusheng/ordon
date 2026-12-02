@@ -20,7 +20,13 @@ export function createHireTool(generation: number, emit: EmitMemberEvent) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "hire",
 		label: "Hire",
-		description: "给本部门招人（只能招进自己的部门）。批量：一次传 members。",
+		description:
+			"给本部门批量招人（仅限本部门 worker/reviewer/planner）。优先复用本部门已有空闲成员；遇角色缺口、独立子任务可并行加速但空闲 worker 不足、或跨子模块需隔离上下文时，应主动补员。全队招完少于 10 人免审直接入册；满 10 人后单批达到全队 30%（向上取整，如 10 人时一次招 3 人及以上）才需审批。",
+		promptSnippet: "为本部门批量招人（10 人以下免审直接入册；满 10 人单批达 30% 向上取整才需审批）。",
+		promptGuidelines: [
+			"优先复用本部门现有空闲且角色匹配的成员，不重复招冗余人手。",
+			"遇到角色缺口（缺 worker/reviewer/planner）、可并行拆分的写任务但空闲 worker 不足、或跨子模块需隔离上下文时，主动调用 hire 补员，不要强行串行塞给同 1 个人。",
+		],
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("hire");
