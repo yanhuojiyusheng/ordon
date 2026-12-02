@@ -15,7 +15,9 @@
   2. Pi 原生页脚（路径 + token/上下文/模型）始终可见
   3. 真实审批弹窗出现后才批准，审批终态与 `.pi/steward/team.json` 批次一致
   4. 成员真的跑过工具（面板出现过 `running`）
-  5. 有成员在跑时按 esc：模式立刻退出（壳消失）且进程不退出
+  5. boss 空闲时按 esc：模式退出（壳消失）且进程不退出；boss 忙时按 esc 只中断本轮
+     （src/tui/ui.ts:70-74 的 decideEscape 在 busy 时返回 let-host-handle），
+     故探针先记下按下那一刻状态条右侧是「esc 中断」还是「esc 退出」，再按
   6. 退出后任务继续跑完：报告 status: done
   7. 报告以 `[report/done from <codename>]`（历史为 `[reply from …]`）回到 boss 对话（不是内部 name）
   8. README 里的错字被改掉
@@ -282,10 +284,46 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         snapshots["typed"] = open(screen, encoding="utf-8").read()
         tm("send-keys", "-t", TMUX_SESSION, "C-u")
 
-        tm("send-keys", "-t", TMUX_SESSION, "Escape")
-        time.sleep(3)
+        # 「有成员在跑时按 esc 立刻退模式」是错的期望：src/tui/ui.ts:70-74 的
+        # decideEscape 在 busy 时返回 let-host-handle（交给宿主中断这一轮，不退模式）。
+        # 所以这里先**等 boss 转空闲**（状态条右侧从「esc 中断」变回「esc 退出」），
+        # 再按 esc —— 断言的是「用户空下来能一键退出」这条真需求。
+        # 忙态那一刻的提示也记下来，红了才知道是探针口径还是真卡住。
         capture(screen)
+        before = open(screen, encoding="utf-8").read()
+
+        idle_deadline = time.time() + ESC_IDLE_TIMEOUT
+        while time.time() < idle_deadline and "esc 中断" in before:
+            time.sleep(0.5)
+            capture(screen)
+            before = open(screen, encoding="utf-8").read()
+        snapshots["before_esc"] = before
+        snapshots["before_esc_hint"] = "esc 中断" if "esc 中断" in before else "esc 退出" if "esc 退出" in before else "（未识别）"
+        snapshots["esc_idle_wait"] = "idle" if "esc 中断" not in before else "still-busy"
+
+        # 空闲状态下只允许按一次：第一次就被吞（不退模式）必须判红，
+        # 不能用补按掩盖「esc 第一下没生效」这种真缺陷。
+        # 只有一直等不到空闲（still-busy）时，才允许补按第二下。
+        max_presses = 1 if snapshots["esc_idle_wait"] == "idle" else 2
+        presses = 0
+        gone_at = None
+        while presses < max_presses and gone_at is None:
+            tm("send-keys", "-t", TMUX_SESSION, "Escape")
+            presses += 1
+            deadline = time.time() + ESC_EXIT_TIMEOUT
+            while time.time() < deadline:
+                time.sleep(0.5)
+                capture(screen)
+                snapshots["after_esc"] = open(screen, encoding="utf-8").read()
+                if "对话对象" not in snapshots["after_esc"]:
+                    gone_at = presses
+                    break
         snapshots["after_esc"] = open(screen, encoding="utf-8").read()
+        snapshots["esc_presses"] = str(presses)
+        snapshots["esc_gone_after"] = f"press#{gone_at}" if gone_at else "timeout"
+        # check() 只看 snapshots，拿不到 drive() 的 screen 局部变量；把帧路径随快照传过去，
+        # 否则判红分支里 `帧见 …` 会抛 NameError，把真回归变成探针崩溃。
+        snapshots["screen_path"] = screen
         snapshots["alive_after_esc"] = "true" if tm("has-session", "-t", TMUX_SESSION, check=False).returncode == 0 else "false"
 
         # 等报告和对话回执都写入本轮文件，再退出 Pi。
@@ -298,6 +336,11 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
 
 # 兜底文案：成员还没说话时窗口里就这一行。它不是「成员的输出」，
 # 用它来判「窗口有内容」等于断言恒真（审计就是这么驳回来的）。
+# 等 boss 转空闲的上限：等不到就照旧按 esc 并记为 still-busy（不让探针无限等）。
+ESC_IDLE_TIMEOUT = 10
+# 每次按下 esc 之后等模式消失的上限（含 renderTimer 的 16ms 重绘节流余量）。
+ESC_EXIT_TIMEOUT = 4
+
 FALLBACK_LINE = "正在思考（还没有输出）"
 
 
@@ -883,7 +926,32 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
 
     after_esc = snapshots.get("after_esc", "")
     state_gone = "对话对象" not in after_esc
-    add("esc 立刻退出模式", state_gone, "按 esc 后状态条消失" if state_gone else "按 esc 后状态条还在")
+    # 显式回归判据（不靠「还允许按几次」的余数隐式兜住）：
+    # 按下前已等到空闲（提示「esc 退出」）就**只允许按一次**，第一下没退必须判红。
+    idle_first_press_missed = (
+        snapshots.get("esc_idle_wait") == "idle" and snapshots.get("esc_gone_after") != "press#1"
+    )
+    esc_ok = state_gone and not idle_first_press_missed
+    if esc_ok:
+        esc_note = (
+            f"按 esc 后状态条消失（按下时提示={snapshots.get('before_esc_hint', '?')}，"
+            f"等待结果={snapshots.get('esc_idle_wait', '?')}，按了 {snapshots.get('esc_presses', '?')} 次，"
+            f"命中 {snapshots.get('esc_gone_after', '?')}）"
+        )
+    elif idle_first_press_missed:
+        esc_note = (
+            f"空闲态按一次 esc 却没退（按下时提示={snapshots.get('before_esc_hint', '?')}，"
+            f"结果={snapshots.get('esc_gone_after', '?')}，按了 {snapshots.get('esc_presses', '?')} 次）——"
+            f"这是真产品回归，不给补按洗绿，帧见 {snapshots.get('screen_path', '?')}"
+        )
+    else:
+        esc_note = (
+            f"按 esc {snapshots.get('esc_presses', '?')} 次后状态条还在"
+            f"（按下时提示={snapshots.get('before_esc_hint', '?')}，"
+            f"等待结果={snapshots.get('esc_idle_wait', '?')}）——"
+            f"一直等不到空闲又退不出，按真缺陷判红，帧见 {snapshots.get('screen_path', '?')}"
+        )
+    add("esc 立刻退出模式", esc_ok, esc_note)
     add(
         "esc 没有杀掉 pi（后台继续）",
         snapshots.get("alive_after_esc") == "true",
