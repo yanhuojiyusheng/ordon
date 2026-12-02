@@ -451,6 +451,10 @@ await check("汇聚等待：失败告警与到期立即刷出已缓冲回执，�
 		const flushed = runtime.releaseWaitBarrier("boss", "timeout", true);
 		assert(flushed.delivered && flushed.remaining.includes(t4.taskId), `到期应刷出缓冲并列出在途任务：${JSON.stringify(flushed)}`);
 		assert(delivered.length === 1 && delivered[0].text.includes(t3.taskId) && delivered[0].text.includes(t4.taskId), `到期消息应包含已收与在途：${delivered[0].text}`);
+		assert(
+			delivered[0].text.includes("先处理/验收已收到的部分") && delivered[0].text.includes("[仍在途进度]"),
+			`部分收齐到期时应提示先处理已收到的部分并附仍在途进度：${delivered[0].text}`,
+		);
 		gates.get("w2").resolve();
 		await runtime.settlePending(2000);
 		assert(delivered.length === 2 && delivered[1].text.includes("w2 晚到完工"), "屏障解除后晚到回执照常投递");

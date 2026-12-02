@@ -73,7 +73,9 @@ export function formatBarrierBatch(
 			header = `[steward 批量回执 · 提前唤醒] 收到紧急告警，以下一并交付已收集的 ${collected.length} 条回执${pendingNote}：`;
 			break;
 		case "timeout":
-			header = `[steward 等待到期] 已收集 ${collected.length}/${options.total} 项回执${pendingNote}，请核对当前进度并继续：`;
+			header = options.remaining?.length
+				? `[steward 等待到期] 已收集 ${collected.length}/${options.total} 项回执${pendingNote}。请先处理/验收已收到的部分，其余在途任务可按需继续等待或跟进：`
+				: `[steward 等待到期] 已收集 ${collected.length}/${options.total} 项回执，请核对当前进度并继续：`;
 			break;
 		case "interrupted":
 			header = `[steward 批量回执] 等待提前结束，交付已缓冲的 ${collected.length} 条回执${pendingNote}：`;

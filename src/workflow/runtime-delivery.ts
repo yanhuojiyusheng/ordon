@@ -106,10 +106,15 @@ export class DeliveryController {
 		const released = this.host.waitBarriers.release(owner, reason);
 		if (!released) return { hadBarrier: false, delivered: false, remaining: [] };
 		if (deliver && released.text) {
+			let payload = released.text;
+			if (reason === "timeout" && released.remaining.length > 0) {
+				const progress = this.formatActiveProgress(owner, new Set(released.remaining));
+				if (progress) payload = `${payload}\n\n[仍在途进度]\n${progress}`;
+			}
 			if (owner === "boss") {
-				this.deliverBossDirect(released.text, false);
+				this.deliverBossDirect(payload, false);
 			} else {
-				this.deliverMemberDirect(owner, released.text, {
+				this.deliverMemberDirect(owner, payload, {
 					from: "steward",
 					department: this.host.team.members[owner]?.department,
 				});
@@ -119,10 +124,11 @@ export class DeliveryController {
 		return { hadBarrier: true, delivered: false, remaining: released.remaining };
 	}
 
-	formatActiveProgress(owner = "boss"): string {
+	formatActiveProgress(owner = "boss", onlyTaskIds?: ReadonlySet<string>): string {
 		const now = Date.now();
 		const lines: string[] = [];
 		for (const [taskId, task] of this.host.pending) {
+			if (onlyTaskIds && !onlyTaskIds.has(taskId)) continue;
 			const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
 			if (!belongs) continue;
 			const status = this.host.tracker.get(task.target);
