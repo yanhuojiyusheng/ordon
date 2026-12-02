@@ -2,6 +2,7 @@ import { upOf } from "../prompts/roles.js";
 import { authorize, locate } from "../team/authz.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
+import type { QueuedFollowUp } from "./followup-batch.js";
 import { formatDuration } from "./metrics.js";
 import {
 	messageFrom,
@@ -29,7 +30,84 @@ export class DeliveryController {
 		const mode: BossDelivery = this.host.config.bossDelivery === "auto"
 			? (urgent ? "steer" : "queue")
 			: this.host.config.bossDelivery;
-		this.host.options.deliverToBoss(text, mode);
+		if (mode === "steer") {
+			this.host.options.deliverToBoss(text, "steer");
+			return;
+		}
+		if (this.host.bossState === "running") {
+			const outcome = this.host.followUpBatcher.enqueue("boss", { text });
+			if (outcome.action === "steer") {
+				this.host.options.deliverToBoss(outcome.text, "steer");
+			}
+			return;
+		}
+		const existing = this.host.followUpBatcher.flush("boss");
+		const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
+		this.host.options.deliverToBoss(payload, "queue");
+	}
+
+	deliverSuperiorFollowUp(owner: string, item: QueuedFollowUp): void {
+		if (owner === "boss") {
+			this.deliverBossDirect(item.text, false);
+			return;
+		}
+		const recipient = this.host.reload().members[owner];
+		const department = item.department || recipient?.department;
+		const toHandover = (items: readonly QueuedFollowUp[]) => {
+			for (const entry of items) {
+				this.host.queueHandover(entry.department ?? department, {
+					kind: entry.kind ?? "receipt",
+					from: entry.from ?? "?",
+					to: owner,
+					taskId: entry.taskId,
+					text: entry.text,
+				});
+			}
+		};
+		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.hasPausedTask(owner)) {
+			toHandover([item]);
+			return;
+		}
+		const isRunning = this.host.tracker.get(owner)?.state === "running";
+		if (isRunning) {
+			const outcome = this.host.followUpBatcher.enqueue(owner, item);
+			if (outcome.action === "steer") {
+				void this.host.pool.insert(owner, outcome.text, undefined, "steer").catch(() => toHandover(outcome.items));
+			}
+			return;
+		}
+		const existing = this.host.followUpBatcher.flush(owner);
+		const items = existing ? [...existing.items, item] : [item];
+		const payload = existing ? `${existing.text}\n\n---\n\n${item.text}` : item.text;
+		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => toHandover(items));
+	}
+
+	flushFollowUps(owner: string): boolean {
+		const flushed = this.host.followUpBatcher.flush(owner);
+		if (!flushed) return false;
+		if (owner === "boss") {
+			this.host.options.deliverToBoss(flushed.text, "queue");
+			return true;
+		}
+		const recipient = this.host.reload().members[owner];
+		const department = recipient?.department ?? flushed.items[0]?.department;
+		const toHandover = () => {
+			for (const entry of flushed.items) {
+				this.host.queueHandover(entry.department ?? department, {
+					kind: entry.kind ?? "receipt",
+					from: entry.from ?? "?",
+					to: owner,
+					taskId: entry.taskId,
+					text: entry.text,
+				});
+			}
+		};
+		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.hasPausedTask(owner)) {
+			toHandover();
+			return false;
+		}
+		void this.host.pool.insert(owner, flushed.text, undefined, "followUp").catch(toHandover);
+		return true;
 	}
 
 	announceToBoss(text: string, urgent = false): void {
@@ -151,10 +229,20 @@ export class DeliveryController {
 
 	handoverWaitBarrier(owner: string, department: string | undefined): void {
 		const released = this.host.waitBarriers.release(owner, "interrupted");
-		if (!released?.collected.length) return;
-		for (const item of released.collected) {
+		if (released?.collected.length) {
+			for (const item of released.collected) {
+				this.host.queueHandover(item.department ?? department, {
+					kind: "receipt",
+					from: item.from ?? "?",
+					to: owner,
+					taskId: item.taskId,
+					text: item.text,
+				});
+			}
+		}
+		for (const item of this.host.followUpBatcher.take(owner)) {
 			this.host.queueHandover(item.department ?? department, {
-				kind: "receipt",
+				kind: item.kind ?? "receipt",
 				from: item.from ?? "?",
 				to: owner,
 				taskId: item.taskId,
@@ -234,6 +322,16 @@ export class DeliveryController {
 			!this.host.hasPausedTask(route) &&
 			(meta.generation === undefined || recipient.generation === meta.generation)
 		) {
+			if (recipient.role === "manager") {
+				this.deliverSuperiorFollowUp(route, {
+					text,
+					kind: "receipt",
+					from: meta.from,
+					taskId: meta.taskId,
+					department,
+				});
+				return;
+			}
 			void this.host.pool.insert(route, text).catch(() => this.host.queueHandover(department, item));
 			return;
 		}
@@ -355,6 +453,16 @@ export class DeliveryController {
 			text: fullText,
 		};
 		if (recipient && !this.host.hasPausedTask(recipient.name)) {
+			if (!urgent && recipient.role === "manager") {
+				this.deliverSuperiorFollowUp(recipient.name, {
+					text: fullText,
+					kind: "report",
+					from,
+					taskId: event.taskId,
+					department: targetDept,
+				});
+				return;
+			}
 			const payload = urgent
 				? (() => {
 					const intercepted = this.host.waitBarriers.intercept(recipient.name, {

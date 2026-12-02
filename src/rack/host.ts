@@ -1097,7 +1097,12 @@ export class RackPool implements Host {
 		await rack.send({ type: "say", name, text }, 30_000);
 	}
 
-	private async sendPrompt(name: string, text: string, streaming?: "followUp", deliveryId?: string): Promise<string> {
+	private async sendPrompt(
+		name: string,
+		text: string,
+		streaming?: "steer" | "followUp",
+		deliveryId?: string,
+	): Promise<string> {
 		let permit = this.promptPermits.get(name);
 		if (!permit) {
 			permit = new AbortController();
@@ -1116,13 +1121,18 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 插入一条消息：空闲时立刻开跑，正在跑时插进当前回合的 followUp 队列。
+	 * 插入一条消息：空闲时立刻开跑，正在跑时按 `streaming` 决定是 `steer`（立即插队，上级对下级默认）还是 `followUp`（回合结束后排队）。
 	 *
-	 * 与 `prompt()` 的差别只有 `streaming:"followUp"`：不带这个参数时，
+	 * 与 `prompt()` 的差别在于携带 `streaming`：不带这个参数时，
 	 * 会话在流式期间会直接抛 `Agent is already processing…`。
 	 */
-	insert(name: string, text: string, deliveryId?: string): Promise<string> {
-		return this.sendPrompt(name, text, "followUp", deliveryId);
+	insert(
+		name: string,
+		text: string,
+		deliveryId?: string,
+		streaming: "steer" | "followUp" = "followUp",
+	): Promise<string> {
+		return this.sendPrompt(name, text, streaming, deliveryId);
 	}
 
 	/**
@@ -1154,6 +1164,7 @@ export class RackPool implements Host {
 		timeoutMs = 15 * 60_000,
 		signal?: AbortSignal,
 		maxDurationMs = 0,
+		streaming: "steer" | "followUp" = "followUp",
 	): Promise<TaskOutcome> {
 		const rack = await this.ensureMember(name, signal);
 		signal?.throwIfAborted();
@@ -1176,7 +1187,7 @@ export class RackPool implements Host {
 		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
 		if (!aborted) {
 			try {
-				await rack.send({ type: "prompt", name, text, streaming: "followUp", promptId }, ackTimeoutMs);
+				await rack.send({ type: "prompt", name, text, streaming, promptId }, ackTimeoutMs);
 			} catch (error) {
 				// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
 				this.releasePrompt(promptId, undefined, (error as Error).message);

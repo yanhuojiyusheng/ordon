@@ -25,6 +25,7 @@ import {
 import type { VizEvent } from "../tui/view/types.js";
 import { formatTaskBrief, type TaskBrief } from "./brief.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
+import { FollowUpBatcher } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
 import { readTaskMetrics, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
@@ -122,6 +123,7 @@ export class StewardRuntime {
 	private readonly worktrees: WorktreeCoordinator;
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
+	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
 	private teamStatKey: string | undefined;
 	private approvalStatKey: string | undefined;
@@ -206,6 +208,7 @@ export class StewardRuntime {
 			get worktrees() { return rt.worktrees; },
 			get planState() { return rt.planState; },
 			get waitBarriers() { return rt.waitBarriers; },
+			get followUpBatcher() { return rt.followUpBatcher; },
 			get options() { return rt.options; },
 			get pending() { return rt.pending; },
 			get concurrentTasks() { return rt.concurrentTasks; },
@@ -231,6 +234,7 @@ export class StewardRuntime {
 			get mainWriter() { return rt.mainWriter; },
 			set mainWriter(value) { rt.mainWriter = value; },
 			get defaultModel() { return rt.defaultModel; },
+			get bossState() { return rt.bossLiveState; },
 			get stopped() { return rt.stopped; },
 			get closing() { return rt.closing; },
 			get isPaused() { return rt.paused; },
@@ -275,6 +279,8 @@ export class StewardRuntime {
 			announceToBoss: (text, urgent) => rt.announceToBoss(text, urgent),
 			deliverReceipt: (route, text, meta) => rt.deliverReceipt(route, text, meta),
 			deliverMemberDirect: (route, text, meta) => rt.delivery.deliverMemberDirect(route, text, meta),
+			deliverSuperiorFollowUp: (owner, item) => rt.delivery.deliverSuperiorFollowUp(owner, item),
+			flushFollowUps: (owner) => rt.flushFollowUps(owner),
 			handoverWaitBarrier: (owner, dept) => rt.delivery.handoverWaitBarrier(owner, dept),
 			deliverHandover: (dept) => rt.roster.deliverHandover(dept),
 			queueHandover: (dept, item) => rt.roster.queueHandover(dept, item),
@@ -410,12 +416,22 @@ export class StewardRuntime {
 				this.emitViz({ kind: "member_activity", name: member });
 			}
 			this.tracker.observe(member, event);
+			if (
+				!this.paused &&
+				((event.kind === "settled" && typeof event.id !== "string") || event.kind === "waiting") &&
+				this.followUpBatcher.has(member)
+			) {
+				this.flushFollowUps(member);
+			}
 		});
 		this.pool.onRackCrash((members) => this.handleRackCrash(members));
 		this.pool.onMemberRecovered((member) => {
 			this.tracker.markAlive(member);
 			const department = this.team.members[member]?.department;
 			if (department) void this.roster.deliverHandover(department);
+			if (!this.paused && this.followUpBatcher.has(member)) {
+				this.flushFollowUps(member);
+			}
 			this.options.onChange?.();
 		});
 		this.roster.replayHandovers();
@@ -434,6 +450,7 @@ export class StewardRuntime {
 		this.pausedTalkMembers = [];
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
+		this.followUpBatcher.clear();
 		this.cancelTasks();
 		this.tracker.stop();
 	}
@@ -885,6 +902,10 @@ export class StewardRuntime {
 		this.delivery.announceToBoss(text, urgent);
 	}
 
+	flushFollowUps(owner: string): boolean {
+		return this.delivery.flushFollowUps(owner);
+	}
+
 	checkBossWait(
 		request: Pick<WaitRequest, "tasks" | "mode">,
 		awaitingReply = false,
@@ -1325,7 +1346,7 @@ export class StewardRuntime {
 				taskId,
 				summary: text,
 			});
-			await this.pool.insert(target, messageFrom("user", text));
+			await this.pool.insert(target, messageFrom("user", text), undefined, "steer");
 			return { taskId, target, reply: "", reportPath: reportFile(this.paths, taskId) };
 		}
 		return this.talk(target, text, false, undefined, "user");

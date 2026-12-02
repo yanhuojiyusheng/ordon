@@ -50,6 +50,20 @@ function isCurrentManager(team: Team, member: Member): boolean {
 }
 
 /**
+ * 判断 `from` 是否为 `target` 的上级：
+ * - `boss` / `user` 是所有团队成员的上级；
+ * - 现任部门部长是本部门所有其他成员的上级；
+ * - 同级（含跨部门部长互聊）或下级对上级均返回 false。
+ */
+export function isSuperiorOf(team: Team, from: string, target: Member): boolean {
+	if (from === "boss" || from === "user") return target.role !== "boss";
+	const sender = team.members[from];
+	if (!sender || sender.name === target.name) return false;
+	if (!isCurrentManager(team, sender)) return false;
+	return departmentOf(target) === departmentOf(sender);
+}
+
+/**
  * 判断一次管理或协作动作是否被允许。
  *
  * 纯函数：不读写文件、不改状态，所以单测里可以随便构造花名册。

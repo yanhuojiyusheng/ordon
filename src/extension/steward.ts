@@ -745,6 +745,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
 		bossAwaitingReply = false;
+		runtime?.setBossState("running");
 		const activeInMode = Boolean(ui?.inMode);
 		syncBossCodemode(activeInMode && runtime?.config.codemode !== false);
 		if (!activeInMode) return;
@@ -882,6 +883,11 @@ export default function (pi: ExtensionAPI) {
 		if (event.aborted || ctx.hasPendingMessages?.()) {
 			cancelBossWait();
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
+		}
+		// boss 运行期间暂存的多条 follow-up 在本轮结算时一次性合并投递（显示格式保持不变）。
+		if (!event.aborted && runtime?.flushFollowUps("boss")) {
+			cancelBossWait();
+			return;
 		}
 		const wait = bossWait;
 		if (!wait || wait.timer) return;

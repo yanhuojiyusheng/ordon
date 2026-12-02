@@ -1607,3 +1607,198 @@ await check("pause / resume 工具与 /steward pause|resume 子命令端到端",
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("投递规则：上级对下级发的消息全部走 steer，平级或下级向上走 followUp", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-superior-steer-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "m2", codename: "阿二管", role: "manager", department: "ops" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.tracker.hydrate();
+		const inserts = [];
+		const runs = [];
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text, deliveryId, streaming) => {
+			inserts.push({ name, text, deliveryId, streaming });
+			return "";
+		};
+		runtime.pool.runTask = async (name, prompt, _timeout, _signal, _max, streaming) => {
+			runs.push({ name, prompt, streaming });
+			return { status: "done", text: "ok" };
+		};
+
+		// 1) boss → 下级 talk 必须走 steer
+		await runtime.sendTalk("boss", "w1", "先改这里");
+		assert(inserts.at(-1)?.name === "w1" && inserts.at(-1)?.streaming === "steer", `boss→w1 应走 steer：${JSON.stringify(inserts.at(-1))}`);
+
+		// 2) 部长 → 本部门下级 talk 必须走 steer
+		await runtime.sendTalk("m1", "w2", "把单测补上");
+		assert(inserts.at(-1)?.name === "w2" && inserts.at(-1)?.streaming === "steer", `m1→w2 应走 steer：${JSON.stringify(inserts.at(-1))}`);
+
+		// 3) 平级（worker→worker、部长→其他部长）与下级→上级 talk 保持 followUp
+		await runtime.sendTalk("w1", "w2", "接口已就绪");
+		assert(inserts.at(-1)?.name === "w2" && inserts.at(-1)?.streaming === "followUp", `w1→w2 应走 followUp：${JSON.stringify(inserts.at(-1))}`);
+		await runtime.sendTalk("m1", "m2", "跨部门同步");
+		assert(inserts.at(-1)?.name === "m2" && inserts.at(-1)?.streaming === "followUp", `m1→m2 应走 followUp：${JSON.stringify(inserts.at(-1))}`);
+		await runtime.sendTalk("w1", "m1", "向部长汇报一下");
+		assert(inserts.at(-1)?.name === "m1" && inserts.at(-1)?.streaming === "followUp", `w1→m1 应走 followUp：${JSON.stringify(inserts.at(-1))}`);
+
+		// 4) 上级派活（boss→w1、m1→w2）执行 runTask 走 steer；平级跨部门派活（m1→m2）走 followUp
+		await runtime.createTask("w1", "boss 派的活");
+		await runtime.createTask("w2", "部长派的活", "m1");
+		await runtime.createTask("m2", "跨部门协作任务", "m1");
+		await runtime.settlePending(3000);
+		assert(runs.find((r) => r.name === "w1")?.streaming === "steer", `boss→w1 runTask 应走 steer：${JSON.stringify(runs)}`);
+		assert(runs.find((r) => r.name === "w2")?.streaming === "steer", `m1→w2 runTask 应走 steer：${JSON.stringify(runs)}`);
+		assert(runs.find((r) => r.name === "m2")?.streaming === "followUp", `m1→m2 跨部门平级 runTask 应走 followUp：${JSON.stringify(runs)}`);
+
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("投递规则：boss 运行期间多条 follow-up 保留原格式合并投递，达到 5 条立即合并 steer 注入", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-followup-batch-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const delivered = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, delivery) => delivered.push({ text, delivery }),
+		});
+		runtime.start();
+
+		// 1) boss running 期间发 3 条 follow-up：先暂存不逐条轰炸；回合结束 flush 合并成 1 条，保留原格式。
+		runtime.setBossState("running");
+		await runtime.sendTalk("m1", "boss", "第一条同步");
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("w1", { kind: "report", reportKind: "progress", generation: 1, text: "第二条进展" });
+		}
+		runtime.announceToBoss("[reply from 阿一] (task t-1)\n第三条完工", false);
+		assert(delivered.length === 0, `boss running 且不足 5 条时不应立即投递，实际 ${delivered.length}`);
+
+		// 紧急消息仍按原有规则立即 steer，不破坏缓冲。
+		runtime.announceToBoss("[reply from 阿一] (上报给 boss)\n紧急阻塞", true);
+		assert(delivered.length === 1 && delivered[0].delivery === "steer" && delivered[0].text.includes("紧急阻塞"),
+			`紧急消息应仍走 steer：${JSON.stringify(delivered)}`);
+
+		runtime.setBossState("idle");
+		assert(runtime.flushFollowUps("boss") === true, "应刷出已暂存的 3 条 follow-up");
+		assert(delivered.length === 2 && delivered[1].delivery === "queue", `结算合并投递应为 1 条 queue：${JSON.stringify(delivered)}`);
+		const merged3 = delivered[1].text;
+		assert(
+			merged3.includes("[talk from 阿管]\n第一条同步") &&
+			merged3.includes("[progress from 阿一]") &&
+			merged3.includes("第二条进展") &&
+			merged3.includes("[reply from 阿一] (task t-1)\n第三条完工") &&
+			merged3.split("\n\n---\n\n").length === 3,
+			`3 条 follow-up 应保留原显示格式并用分隔符合并：${merged3}`,
+		);
+
+		// 2) boss running 期间累积达到 5 条（含 5 条）：立刻合并并以 steer 直接注入。
+		delivered.length = 0;
+		runtime.setBossState("running");
+		for (let i = 1; i <= 4; i += 1) {
+			await runtime.sendTalk("m1", "boss", `第 ${i} 条`);
+		}
+		assert(delivered.length === 0, `4 条时应继续缓冲，实际 ${delivered.length}`);
+		await runtime.sendTalk("m1", "boss", "第 5 条");
+		assert(delivered.length === 1 && delivered[0].delivery === "steer", `达到 5 条时应立刻合并并 steer 注入：${JSON.stringify(delivered)}`);
+		assert(
+			delivered[0].text.split("\n\n---\n\n").length === 5 &&
+			delivered[0].text.includes("第 1 条") &&
+			delivered[0].text.includes("第 5 条"),
+			`steer 注入内容应包含全部 5 条原格式消息：${delivered[0].text}`,
+		);
+		assert(runtime.flushFollowUps("boss") === false, "达到 5 条立即注入后缓冲应已清空");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("投递规则：部长运行期间多条 follow-up 合并并在回合结束投递，达到 5 条立即合并 steer 注入，离任时转交接簿", async () => {
+	const { readHandover } = await load("workflow/handover.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-manager-followup-batch-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const inserts = [];
+		runtime.pool.insert = async (name, text, deliveryId, streaming) => {
+			inserts.push({ name, text, deliveryId, streaming });
+			return "";
+		};
+		runtime.pool.abort = async () => {};
+		runtime.start();
+
+		// 1) 部长 running 期间收到 3 条下属 follow-up → 先缓冲，回合 settled 后合并为 1 条 followUp 投递。
+		runtime.tracker.begin("m1");
+		await runtime.sendTalk("w1", "m1", "消息A");
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("w1", { kind: "report", reportKind: "progress", generation: 1, text: "进展B" });
+		}
+		runtime.deliverReceipt("m1", "[reply from 阿一] (task t-m1)\n完工C", { from: "阿一", taskId: "t-m1", department: "core" });
+		assert(inserts.length === 0, `部长 running 且不足 5 条时不应提前投递，实际 ${JSON.stringify(inserts)}`);
+
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("m1", { kind: "settled", generation: 1 });
+		}
+		assert(inserts.length === 1 && inserts[0].name === "m1" && inserts[0].streaming === "followUp",
+			`部长 settled 后应合并为 1 条 followUp 投递：${JSON.stringify(inserts)}`);
+		assert(
+			inserts[0].text.includes("消息A") && inserts[0].text.includes("进展B") && inserts[0].text.includes("完工C") &&
+			inserts[0].text.split("\n\n---\n\n").length === 3,
+			`部长合并内容应保留全部 3 条原格式：${inserts[0].text}`,
+		);
+
+		// 2) 部长 running 期间达到 5 条 follow-up → 立刻合并并以 steer 注入。
+		inserts.length = 0;
+		runtime.tracker.begin("m1");
+		for (let i = 1; i <= 4; i += 1) {
+			await runtime.sendTalk("w1", "m1", `批消息${i}`);
+		}
+		assert(inserts.length === 0, "不足 5 条应继续缓冲");
+		await runtime.sendTalk("w1", "m1", "批消息5");
+		assert(inserts.length === 1 && inserts[0].name === "m1" && inserts[0].streaming === "steer",
+			`部长收到 5 条 follow-up 应立刻合并并 steer 注入：${JSON.stringify(inserts)}`);
+		assert(inserts[0].text.split("\n\n---\n\n").length === 5, `应包含全部 5 条：${inserts[0].text}`);
+
+		// 3) 部长运行期间有 2 条缓冲未刷出时离任 → 全部转入部门交接簿，不丢消息。
+		inserts.length = 0;
+		runtime.tracker.begin("m1");
+		await runtime.sendTalk("w1", "m1", "离任前消息1");
+		await runtime.sendTalk("w1", "m1", "离任前消息2");
+		await runtime.fire(["m1"]);
+		const handover = readHandover(paths, "core");
+		assert(
+			handover.some((h) => h.text.includes("离任前消息1")) && handover.some((h) => h.text.includes("离任前消息2")),
+			`部长离任时缓冲的 follow-up 应全部转交接簿：${JSON.stringify(handover)}`,
+		);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -114,7 +114,7 @@ boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，
 
 成员干完活会以 `[reply from 小满] (task …, report …)` 或 `[report/done from 小满] (task …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
 manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 留给
-`reviewer` / `planner`（`report({ to: "boss" })`），部门内普通 `worker` 仅在极端严重情况且同时提供 `severity: "critical"` 与 `reason` 时允许越级上报并抄送部长；派活人中途被开除时回执退回 boss，不悬空。默认 `auto`：**正常完工走 `queue`（本轮结束再交付），失败、卡死告警与阻塞 `report` 走 `steer`（立刻插进当前回合）**。长回复会自动压缩成紧凑摘要并附 `reports/<taskId>.md` 路径。想强制全部立即插入或全部排队时可切换：
+`reviewer` / `planner`（`report({ to: "boss" })`），部门内普通 `worker` 仅在极端严重情况且同时提供 `severity: "critical"` 与 `reason` 时允许越级上报并抄送部长；派活人中途被开除时回执退回 boss，不悬空。上级对下级发送的消息一律走 `steer`（立刻插进下级当前回合）；下级对上级默认走 `auto`：**正常完工/进展/对话走 `followUp`（上级正在跑回合时多条 `followUp` 自动保留原格式合并，待本轮结束后一次送达；若累积达到 5 条及以上则直接合并并以 `steer` 立即注入当前回合），失败、卡死告警与阻塞/交卷 `report` 走 `steer`（立刻插进当前回合）**。长回复会自动压缩成紧凑摘要并附 `reports/<taskId>.md` 路径。想强制全部立即插入或全部排队时可切换：
 
 ```bash
 /steward delivery steer   # 全部立即插进当前回合

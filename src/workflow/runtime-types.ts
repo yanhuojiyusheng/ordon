@@ -14,6 +14,7 @@ import type {
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
 import type { TaskBrief } from "./brief.js";
+import type { FollowUpBatcher, QueuedFollowUp } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
 import type { TaskLifecycleState } from "./inject.js";
 import type { PlanState } from "./plan-state.js";
@@ -175,6 +176,7 @@ export interface RuntimeHost {
 	readonly worktrees: WorktreeCoordinator;
 	readonly planState: PlanState;
 	readonly waitBarriers: WaitBarrierManager;
+	readonly followUpBatcher: FollowUpBatcher;
 	readonly options: StewardRuntimeOptions;
 
 	readonly pending: Map<string, QueuedTask>;
@@ -195,6 +197,7 @@ export interface RuntimeHost {
 	dispatchBatch: Promise<void> | undefined;
 	mainWriter: Promise<void> | undefined;
 	readonly defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
+	readonly bossState: string;
 	readonly stopped: boolean;
 	readonly closing: boolean;
 	readonly isPaused: boolean;
@@ -259,6 +262,11 @@ export interface RuntimeHost {
 		text: string,
 		meta?: { from?: string; taskId?: string; department?: string; generation?: number },
 	): void;
+	deliverSuperiorFollowUp(
+		owner: string,
+		item: QueuedFollowUp,
+	): void;
+	flushFollowUps(owner: string): boolean;
 	handoverWaitBarrier(owner: string, department: string | undefined): void;
 	deliverHandover(department: string): Promise<number>;
 	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">): void;

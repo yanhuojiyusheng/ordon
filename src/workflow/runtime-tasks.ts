@@ -5,7 +5,7 @@ import { withStateLock } from "../project/lock.js";
 import { assertSafeName, reportFile, sessionFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import type { TaskOutcome } from "../rack/host.js";
-import { authorize, locate } from "../team/authz.js";
+import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { Member, MemberCost, MemberUsage, Role } from "../team/types.js";
 import { findFileOverlaps } from "./brief.js";
@@ -379,6 +379,8 @@ export class TaskController {
 		});
 
 		const talkMessage = `[talk from ${fromLabel}]\n${cleanText}`;
+		const superior = isSuperiorOf(this.host.team, from, target);
+		const talkStreaming: "steer" | "followUp" = superior ? "steer" : "followUp";
 		// 1) 隔离任务的返工必须重新切回对应任务的原 worktree 执行，绝不能在主目录或其它任务的 worktree 里改文件。
 		if (worktreeCandidate && this.host.pool.memberDir(target.name) !== worktreeCandidate.wt.path) {
 			this.enqueueTrackedRework(target.name, worktreeCandidate.rec, fromLabel, talkMessage, worktreeCandidate.wt);
@@ -422,7 +424,7 @@ export class TaskController {
 				}
 				let inserted = false;
 				try {
-					await this.host.pool.insert(target.name, talkMessage);
+					await this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming);
 					inserted = true;
 				} catch {
 					inserted = false;
@@ -437,10 +439,17 @@ export class TaskController {
 					}
 				}
 			} else {
-				void this.host.pool.insert(target.name, talkMessage).catch(() => {});
+				void this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming).catch(() => {});
 			}
+		} else if (!superior && target.role === "manager") {
+			this.host.deliverSuperiorFollowUp(target.name, {
+				text: talkMessage,
+				kind: "receipt",
+				from: fromLabel,
+				department: target.department,
+			});
 		} else {
-			void this.host.pool.insert(target.name, talkMessage).catch(() => {});
+			void this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming).catch(() => {});
 		}
 		this.host.onChange();
 		return {
@@ -938,9 +947,13 @@ export class TaskController {
 			queueFallback();
 		} else {
 			const triggerText = messageFrom(opts.sender ?? fromLabel, `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`);
+			const targetMember = this.host.team.members[target];
+			const triggerStreaming: "steer" | "followUp" = targetMember && isSuperiorOf(this.host.team, fromId, targetMember)
+				? "steer"
+				: "followUp";
 			let inserted = false;
 			try {
-				await this.host.pool.insert(target, triggerText);
+				await this.host.pool.insert(target, triggerText, undefined, triggerStreaming);
 				inserted = true;
 			} catch {
 				inserted = false;
@@ -1589,6 +1602,10 @@ export class TaskController {
 				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 				return;
 			}
+			const taskAssigner = pending.assigner ?? (pending.sender === "user" ? "user" : "boss");
+			const taskStreaming: "steer" | "followUp" = isSuperiorOf(this.host.team, taskAssigner, member)
+				? "steer"
+				: "followUp";
 			try {
 				outcome = await this.host.pool.runTask(
 					target,
@@ -1596,6 +1613,7 @@ export class TaskController {
 					this.host.config.taskTimeoutMs,
 					cancellation.signal,
 					this.host.config.maxTaskDurationMs,
+					taskStreaming,
 				);
 			} catch {
 				if (!active()) {
@@ -1610,6 +1628,7 @@ export class TaskController {
 					this.host.config.taskTimeoutMs,
 					cancellation.signal,
 					this.host.config.maxTaskDurationMs,
+					taskStreaming,
 				);
 			}
 			if (outcome.status !== "failed") {

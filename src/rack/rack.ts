@@ -841,12 +841,12 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 							streamingBehavior: streaming,
 							preflightResult: (disposition) => {
 								handled = disposition === "handled";
-								if (streaming !== "followUp" || promptId || handled) return;
+								if (!streaming || promptId || handled) return;
 								accepted = true;
 								reply(id, true, { disposition });
 							},
 						});
-						if (handled && (promptId || streaming === "followUp")) throw new Error("prompt was handled without delivery");
+						if (handled && (promptId || Boolean(streaming))) throw new Error("prompt was handled without delivery");
 						if (!promptId && !accepted) reply(id, true, { text: entry.session.getLastAssistantText() });
 					} catch (error) {
 						// 跟踪式派活已经回过 ack 了，这里只能把失败通知出去。

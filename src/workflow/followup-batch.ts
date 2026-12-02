@@ -1,0 +1,78 @@
+/**
+ * 上级（`boss` 与现任 `manager`）的 follow-up 消息合并缓冲器：
+ *
+ * - 当上级正在执行回合（`running`）时，将非紧急 follow-up 消息按到达顺序暂存；
+ * - 多条消息合并时保留各自原始展示格式（不改写前缀或正文），以 `\n\n---\n\n` 拼接为一条；
+ * - 缓冲数量达到阈值（默认 5 条，含 5 条）时立刻合并并转为 `steer` 直接注入当前回合；
+ * - 未达阈值时，待上级当前回合结束（boss `agent_settled` / 部长 `settled` 或 `waiting`）一次性合并投递。
+ */
+
+/** 触发立即合并注入（steer）的 follow-up 数量阈值（含该值）。 */
+export const FOLLOWUP_STEER_THRESHOLD = 5;
+
+export interface QueuedFollowUp {
+	text: string;
+	kind?: "report" | "receipt";
+	from?: string;
+	taskId?: string;
+	department?: string;
+}
+
+export function mergeFollowUpTexts(items: readonly Pick<QueuedFollowUp, "text">[]): string {
+	return items.map((item) => item.text).join("\n\n---\n\n");
+}
+
+export class FollowUpBatcher {
+	private readonly queues = new Map<string, QueuedFollowUp[]>();
+	private readonly threshold: number;
+
+	constructor(threshold = FOLLOWUP_STEER_THRESHOLD) {
+		this.threshold = Math.max(1, threshold);
+	}
+
+	has(owner: string): boolean {
+		return (this.queues.get(owner)?.length ?? 0) > 0;
+	}
+
+	count(owner: string): number {
+		return this.queues.get(owner)?.length ?? 0;
+	}
+
+	/**
+	 * 压入一条 follow-up；若达到阈值（≥ 5 条）则立即清空并返回合并后的注入载荷。
+	 */
+	enqueue(
+		owner: string,
+		item: QueuedFollowUp,
+	): { action: "buffered"; count: number } | { action: "steer"; text: string; items: QueuedFollowUp[] } {
+		const list = this.queues.get(owner) ?? [];
+		list.push(item);
+		if (list.length >= this.threshold) {
+			this.queues.delete(owner);
+			return { action: "steer", text: mergeFollowUpTexts(list), items: list };
+		}
+		this.queues.set(owner, list);
+		return { action: "buffered", count: list.length };
+	}
+
+	/** 取出并清空某上级的全部缓冲 follow-up（回合结束合并投递或交接时使用）。 */
+	flush(owner: string): { text: string; items: QueuedFollowUp[] } | undefined {
+		const list = this.queues.get(owner);
+		if (!list || list.length === 0) return undefined;
+		this.queues.delete(owner);
+		return { text: mergeFollowUpTexts(list), items: list };
+	}
+
+	/** 仅取出原始条目列表并清空（供部长离任转交接簿使用）。 */
+	take(owner: string): QueuedFollowUp[] {
+		const list = this.queues.get(owner);
+		if (!list || list.length === 0) return [];
+		this.queues.delete(owner);
+		return list;
+	}
+
+	/** 停机时清空全部缓冲。 */
+	clear(): void {
+		this.queues.clear();
+	}
+}
