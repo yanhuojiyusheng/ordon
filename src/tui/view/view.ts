@@ -428,8 +428,10 @@ export class StewardViewComponent implements Component {
 			const list = this.filteredMessages().slice().reverse();
 			const target = prefs.timelineMode === "expanded" ? list[prefs.timelineCursor] : list[0];
 			if (target) {
+				const now = Date.now();
 				const pathLen = this.lastLayout ? (routeMessage(this.lastLayout, target.from, target.to)?.points.length ?? 40) : 40;
-				this.animator.replay(target, Date.now(), pathLen);
+				this.animator.replay(target, now, pathLen);
+				this.feed.triggerBubble(target, now);
 				this.tui.requestRender();
 			}
 			return;

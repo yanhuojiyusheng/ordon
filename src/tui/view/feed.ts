@@ -16,7 +16,8 @@ import type {
 const MAX_MESSAGES = 500;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
-const BUBBLE_TTL_MS = 3_000;
+const BUBBLE_TTL_MS = 3_200;
+const BUBBLE_TEXT_MAX_COLS = 300;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
@@ -404,7 +405,12 @@ export class ViewFeed {
 				// 流水线落盘失败不影响主流程与内存展示。
 			}
 		}
-		this.bubbles.set(msg.to, { msg, expiresAt: ts + BUBBLE_TTL_MS });
+		const bubbleText = summarizeMessage(input.summary, BUBBLE_TEXT_MAX_COLS);
+		this.bubbles.set(msg.to, {
+			msg,
+			...(bubbleText ? { text: bubbleText } : {}),
+			expiresAt: ts + BUBBLE_TTL_MS,
+		});
 		if (!this.isOpen) {
 			this.unreadCount += 1;
 			this.unreadMessages.push(msg);
@@ -474,6 +480,12 @@ export class ViewFeed {
 
 	allMessages(): ViewMessage[] {
 		return this.messages.slice();
+	}
+
+	/** 重放一条历史消息时同步点亮目标卡片的约 3 秒整卡消息覆盖。 */
+	triggerBubble(msg: ViewMessage, now = Date.now()): void {
+		this.bubbles.set(msg.to, { msg, text: msg.summary, expiresAt: now + BUBBLE_TTL_MS });
+		this.notify();
 	}
 
 	activeBubbles(now = Date.now()): Record<string, CardBubble> {

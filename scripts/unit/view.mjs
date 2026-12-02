@@ -343,6 +343,41 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 
 	// 详情页与帮助浮层。
 	const wideLayout = computeLayout(snap, 130, 38, { page: 0, scrollY: 0, timelineMode: "compact" });
+
+	// 整卡消息覆盖（~3s 内显示消息来源与正文，过期后恢复成员自身输出）。
+	const activeBubbleSnap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 10_550 });
+	const activeBubbleLines = renderViewLines(activeBubbleSnap, wideLayout, palette, {
+		now: 10_550,
+		selectedId: undefined,
+		detailId: undefined,
+		detailScroll: 0,
+		showHelp: false,
+		filter: "all",
+		timelineMode: "compact",
+		timelineCursor: 0,
+		paused: false,
+		arrows,
+	}).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(
+		activeBubbleLines.includes("来自 ") && activeBubbleLines.includes("消息 d1→boss") && activeBubbleLines.includes("消息 w11→m1"),
+		"3 秒内目标卡应整卡展示收到的消息",
+	);
+
+	const expiredBubbleSnap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 14_000 });
+	const expiredBubbleLines = renderViewLines(expiredBubbleSnap, wideLayout, palette, {
+		now: 14_000,
+		selectedId: undefined,
+		detailId: undefined,
+		detailScroll: 0,
+		showHelp: false,
+		filter: "all",
+		timelineMode: "compact",
+		timelineCursor: 0,
+		paused: false,
+		arrows: [],
+	}).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(!expiredBubbleLines.includes("来自 ") && expiredBubbleLines.includes("正在跑登录模块单测"), "3 秒过期后目标卡应恢复原输出内容");
+
 	const detailLines = renderViewLines(snap, wideLayout, palette, {
 		now: 10_550,
 		selectedId: "m1",

@@ -137,6 +137,8 @@ export interface RecallView {
 
 export interface CardBubble {
 	msg: ViewMessage;
+	/** 整卡消息展示用的扩展摘要（缺省回退 msg.summary）。 */
+	text?: string;
 	expiresAt: number;
 }
 

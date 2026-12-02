@@ -1,4 +1,4 @@
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { roleLabel } from "../../rack/rack-protocol.js";
 import type { ActiveArrowState } from "./animator.js";
 import { type BorderStyle, Canvas, type CellStyle } from "./canvas.js";
@@ -17,6 +17,7 @@ import {
 import { renderSparkline, type ViewPalette } from "./palette.js";
 import { pathSegmentChar, routeMessage } from "./route.js";
 import type {
+	CardBubble,
 	MemberView,
 	Rect,
 	TimelineMode,
@@ -188,11 +189,16 @@ function drawTopNodes(
 	const selected = state.selectedId === "boss";
 	const glow = glowingIds.has("boss");
 	const flash = flashingIds.has("boss");
+	const bubble = snapshot.bubbles.boss;
+	const activeBubble = bubble && bubble.expiresAt > state.now ? bubble : undefined;
+	const bubbleVis = activeBubble ? palette.messageVisual(activeBubble.msg.kind, activeBubble.msg.ok) : undefined;
 	const borderStyle: CellStyle = flash
 		? palette.style("warning", { bold: true, inverse: true })
-		: glow || selected
-			? palette.style("warning", { bold: true })
-			: palette.style("warning");
+		: bubbleVis
+			? { fg: bubbleVis.style.fg, bold: true }
+			: glow || selected
+				? palette.style("warning", { bold: true })
+				: palette.style("warning");
 	const borderKind: BorderStyle = selected ? "heavy" : "rounded";
 
 	let stateText: string;
@@ -238,6 +244,11 @@ function drawTopNodes(
 	const bodyRows = Math.max(0, bossCard.h - 2);
 	if (bodyRows === 0) return;
 
+	if (activeBubble) {
+		drawCardMessageOverlay(canvas, innerX, bossCard.y + 1, innerW, bodyRows, activeBubble, palette);
+		return;
+	}
+
 	// 当有 pendingHint 占了右上角时，把状态放进第一行；不在卡片顶部重复展示当前工具（正文区已展示）。
 	let rowOffset = 0;
 	if (boss.pendingHint && bodyRows >= 2) {
@@ -254,7 +265,6 @@ function drawTopNodes(
 	}
 
 	const outputRows = bodyRows - rowOffset;
-	const bubble = snapshot.bubbles.boss;
 	const lines: string[] = [];
 	for (const line of boss.recent) lines.push(line);
 	if (boss.liveTail) {
@@ -265,12 +275,6 @@ function drawTopNodes(
 
 	for (let i = 0; i < outputRows; i++) {
 		const y = bossCard.y + 1 + rowOffset + i;
-		if (i === outputRows - 1 && bubble && bubble.expiresAt > state.now) {
-			const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
-			const text = `${msgVis.headChar} ${bubble.msg.fromLabel}: ${bubble.msg.summary}`;
-			canvas.drawText(innerX, y, text, msgVis.style, innerW, true, palette.ascii);
-			continue;
-		}
 		const text = tailLines[i];
 		if (!text) {
 			if (i === 0 && tailLines.length === 0) {
@@ -283,6 +287,63 @@ function drawTopNodes(
 		const isLast = i === tailLines.length - 1;
 		const st = isTool ? palette.style("accent") : isLast ? palette.style("text") : palette.style("dim");
 		canvas.drawText(innerX, y, text, st, innerW, true, palette.ascii);
+	}
+}
+
+function wrapDisplayLines(text: string, width: number, maxRows: number, ascii: boolean): string[] {
+	if (maxRows <= 0 || width <= 0) return [];
+	const clean = text.trim();
+	if (!clean) return [];
+	const out: string[] = [];
+	let rest = clean;
+	while (rest && out.length < maxRows) {
+		if (visibleWidth(rest) <= width) {
+			out.push(rest);
+			break;
+		}
+		if (out.length === maxRows - 1) {
+			const ellipsis = ascii ? "..." : "…";
+			const ellW = visibleWidth(ellipsis);
+			const slice = sliceByColumn(rest, 0, Math.max(1, width - ellW), true).trimEnd();
+			out.push(`${slice}${ellipsis}`);
+			break;
+		}
+		const chunk = sliceByColumn(rest, 0, width, true);
+		if (!chunk) break;
+		out.push(chunk);
+		rest = rest.slice(chunk.length).trimStart();
+	}
+	return out;
+}
+
+/** 收到消息后的约 3 秒内，暂时借用目标卡片整个内部区域展示消息来源、类型与折行正文。 */
+function drawCardMessageOverlay(
+	canvas: Canvas,
+	x: number,
+	y: number,
+	w: number,
+	h: number,
+	bubble: CardBubble,
+	palette: ViewPalette,
+): void {
+	if (h <= 0 || w <= 0) return;
+	const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
+	const bodyText = bubble.text ?? bubble.msg.summary;
+	const kindText = messageKindLabel(bubble.msg.kind, bubble.msg.ok);
+	const taskSuffix = bubble.msg.taskId ? ` (${bubble.msg.taskId})` : "";
+
+	if (h === 1) {
+		const single = `${msgVis.headChar} ${bubble.msg.fromLabel}·${kindText}: ${bodyText}`;
+		canvas.drawText(x, y, single, { ...msgVis.style, bold: true }, w, true, palette.ascii);
+		return;
+	}
+
+	const header = `${msgVis.headChar} 来自 ${bubble.msg.fromLabel} · ${kindText}${taskSuffix}`;
+	canvas.drawText(x, y, header, { ...msgVis.style, bold: true }, w, true, palette.ascii);
+
+	const wrapped = wrapDisplayLines(bodyText, w, h - 1, palette.ascii);
+	for (let i = 0; i < wrapped.length; i++) {
+		canvas.drawText(x, y + 1 + i, wrapped[i]!, palette.style("text"), w, true, palette.ascii);
 	}
 }
 
@@ -430,13 +491,34 @@ function drawMemberCard(
 	const glow = glowingIds.has(member.name);
 	const flash = flashingIds.has(member.name);
 	const deptBorder = palette.deptStyle(member.department, allDeptNames);
+	const bubble = snapshot.bubbles[member.name];
+	const activeBubble = bubble && bubble.expiresAt > state.now ? bubble : undefined;
+	const bubbleVis = activeBubble ? palette.messageVisual(activeBubble.msg.kind, activeBubble.msg.ok) : undefined;
 
 	// 紧凑模式：2 行卡片。
 	if (layout.mode === "compact") {
-		const barStyle = stVis.borderOverride ?? (selected ? palette.style("accent", { bold: true }) : deptBorder);
+		const barStyle = bubbleVis
+			? { fg: bubbleVis.style.fg, bold: true }
+			: (stVis.borderOverride ?? (selected ? palette.style("accent", { bold: true }) : deptBorder));
 		const bar = palette.ascii ? "|" : "▌";
 		canvas.setCell(x, y, bar, barStyle);
 		canvas.setCell(x, y + 1, bar, barStyle);
+
+		if (activeBubble && bubbleVis) {
+			const kindText = messageKindLabel(activeBubble.msg.kind, activeBubble.msg.ok);
+			const head = `${bubbleVis.headChar} ${member.codename} ← ${activeBubble.msg.fromLabel}·${kindText}`;
+			canvas.drawText(x + 2, y, head, { ...bubbleVis.style, bold: true }, Math.max(1, w - 2), true, palette.ascii);
+			canvas.drawText(
+				x + 2,
+				y + 1,
+				activeBubble.text ?? activeBubble.msg.summary,
+				palette.style("text"),
+				Math.max(1, w - 2),
+				true,
+				palette.ascii,
+			);
+			return;
+		}
 
 		const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
 		const mgrTag = card.isManager ? `${palette.icons.manager} ` : "";
@@ -448,14 +530,8 @@ function drawMemberCard(
 				: stVis.style;
 		canvas.drawText(x + 2, y, head, headStyle, Math.max(1, w - 2), true, palette.ascii);
 
-		const bubble = snapshot.bubbles[member.name];
-		if (bubble && bubble.expiresAt > state.now) {
-			const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
-			canvas.drawText(x + 2, y + 1, `${msgVis.headChar} ${bubble.msg.fromLabel}: ${bubble.msg.summary}`, msgVis.style, Math.max(1, w - 2), true, palette.ascii);
-		} else {
-			const line = latestMemberLine(member);
-			canvas.drawText(x + 2, y + 1, line || stVis.label, palette.style("dim"), Math.max(1, w - 2), true, palette.ascii);
-		}
+		const line = latestMemberLine(member);
+		canvas.drawText(x + 2, y + 1, line || stVis.label, palette.style("dim"), Math.max(1, w - 2), true, palette.ascii);
 		return;
 	}
 
@@ -473,6 +549,9 @@ function drawMemberCard(
 		borderStyle = palette.deptStyle(member.department, allDeptNames, { dim: true });
 	}
 
+	if (bubbleVis) {
+		borderStyle = { fg: bubbleVis.style.fg, bold: true, dim: false };
+	}
 	if (selected) {
 		borderKind = "heavy";
 		borderStyle = { ...borderStyle, bold: true, dim: false };
@@ -500,6 +579,11 @@ function drawMemberCard(
 	const innerW = Math.max(1, w - 4);
 	if (h < 3) return;
 
+	if (activeBubble) {
+		drawCardMessageOverlay(canvas, innerX, y + 1, innerW, h - 2, activeBubble, palette);
+		return;
+	}
+
 	// 行 1：状态 + 时长（不再在顶部重复显示工具调用，正文区已有工具记录）。
 	const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
 	const durStr = memberDuration(member, state.now);
@@ -514,20 +598,13 @@ function drawMemberCard(
 
 	if (h < 4) return;
 
-	// 中间输出行（标准 1 行，宽屏 3 行）与 3 秒抵达气泡。
+	// 中间输出行（标准 1 行，宽屏 3 行）。
 	const hasFooter = h >= 5;
 	const outputRows = Math.max(1, h - 2 - 1 - (hasFooter ? 1 : 0));
-	const bubble = snapshot.bubbles[member.name];
 	const outputLines = recentMemberLines(member, outputRows);
 
 	for (let i = 0; i < outputRows; i++) {
 		const ry = y + 2 + i;
-		if (i === outputRows - 1 && bubble && bubble.expiresAt > state.now) {
-			const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
-			const text = `${msgVis.headChar} ${bubble.msg.fromLabel}: ${bubble.msg.summary}`;
-			canvas.drawText(innerX, ry, text, msgVis.style, innerW, true, palette.ascii);
-			continue;
-		}
 		const line = outputLines[i];
 		if (!line) continue;
 		const isTool = line.startsWith("$ ") || line.startsWith("▸ ");
