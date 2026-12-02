@@ -45,8 +45,10 @@ import {
 	type HireInput,
 	type HireResult,
 	type MemberIdentity,
+	type PauseResult,
 	type QueuedTask,
 	type ReloadTask,
+	type ResumeResult,
 	type RuntimeHost,
 	type SendTalkResult,
 	type StewardRuntimeOptions,
@@ -54,7 +56,7 @@ import {
 	type UsageEvent,
 } from "./runtime-types.js";
 import { StatusTracker } from "./status.js";
-import { lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
+import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -64,7 +66,9 @@ export type {
 	FinishTaskResult,
 	HireInput,
 	HireResult,
+	PauseResult,
 	ReloadTask,
+	ResumeResult,
 	SendTalkResult,
 	StewardRuntimeOptions,
 	TalkResult,
@@ -130,6 +134,11 @@ export class StewardRuntime {
 	private taskQueues = new Map<string, Promise<void>>();
 	/** 已关闸：clear 点了确认之后不再接新派活（M2）。 */
 	private closing = false;
+	/** 团队是否已暂停工作（pause 保存当前状态，resume 仅唤醒原工作成员并重锚状态块，idle 成员保持 idle）。 */
+	private paused = false;
+	private pausedReason: string | undefined;
+	private pausedTasks: ReloadTask[] = [];
+	private pausedTalkMembers: string[] = [];
 	/** 当前对话对象：undefined = boss（默认），成员 name = 直接跟这个人说。 */
 	private target: string | undefined;
 
@@ -224,6 +233,7 @@ export class StewardRuntime {
 			get defaultModel() { return rt.defaultModel; },
 			get stopped() { return rt.stopped; },
 			get closing() { return rt.closing; },
+			get isPaused() { return rt.paused; },
 
 			reload: () => rt.reload(),
 			save: () => rt.save(),
@@ -418,6 +428,10 @@ export class StewardRuntime {
 	private stopScheduling(): void {
 		this.stopped = true;
 		this.closing = true;
+		this.paused = false;
+		this.pausedReason = undefined;
+		this.pausedTasks = [];
+		this.pausedTalkMembers = [];
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
 		this.cancelTasks();
@@ -450,6 +464,197 @@ export class StewardRuntime {
 
 	get isClosing(): boolean {
 		return this.closing;
+	}
+
+	get isPaused(): boolean {
+		return this.paused;
+	}
+
+	/** 暂停全部正在工作的成员并保留其任务、账本与 worktree 状态；空闲（idle）成员保持 idle。 */
+	async pauseWork(reason?: string): Promise<PauseResult> {
+		if (this.closing || this.stopped) {
+			return { ok: false, pausedTasks: 0, pausedMembers: [], message: "steward 已关闭或正在清理，无法暂停。" };
+		}
+		if (this.paused) {
+			const members = this.pausedMemberNames();
+			return {
+				ok: true,
+				pausedTasks: this.pausedTasks.length,
+				pausedMembers: members,
+				message: `团队已处于暂停状态（已保存 ${members.length} 名工作成员、${this.pausedTasks.length} 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /steward resume。`,
+			};
+		}
+
+		this.reload();
+		const taskSnapshot = this.snapshotReloadTasks();
+		const taskTargets = new Set<string>();
+		const primaryTaskByMember = new Map<string, string>();
+		const workingMembers = new Set<string>();
+
+		for (const task of taskSnapshot) {
+			if (!this.team.members[task.target]) continue;
+			taskTargets.add(task.target);
+			workingMembers.add(task.target);
+			if (!primaryTaskByMember.has(task.target)) primaryTaskByMember.set(task.target, task.taskId);
+		}
+		for (const name of Object.keys(this.team.members)) {
+			const state = this.tracker.get(name)?.state;
+			if (state === "running" || state === "waiting" || state === "stuck") {
+				workingMembers.add(name);
+			}
+		}
+
+		if (taskSnapshot.length === 0 && workingMembers.size === 0) {
+			return {
+				ok: true,
+				pausedTasks: 0,
+				pausedMembers: [],
+				message: "当前没有运行中或等待中的成员工作，所有成员均为空闲（idle），无需暂停。",
+			};
+		}
+
+		const talkOnlyMembers = [...workingMembers].filter((name) => !taskTargets.has(name));
+		const cleanReason = reason?.trim() || undefined;
+		this.paused = true;
+		this.pausedReason = cleanReason;
+		this.pausedTasks = taskSnapshot;
+		this.pausedTalkMembers = talkOnlyMembers;
+
+		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
+		const waitRunning = runningPromises.length > 0
+			? new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, 10_000);
+				timer.unref?.();
+				void Promise.allSettled(runningPromises).finally(() => {
+					clearTimeout(timer);
+					resolve();
+				});
+			})
+			: Promise.resolve();
+
+		await Promise.allSettled([
+			waitRunning,
+			...talkOnlyMembers.map((name) => this.pool.abort(name)),
+		]);
+		await Promise.allSettled([...taskTargets].map((name) => this.pool.abort(name)));
+		await Promise.allSettled(
+			[...workingMembers]
+				.filter((name) => this.worktrees.isBound(name))
+				.map((name) => this.releaseWorktree(name)),
+		);
+
+		for (const name of workingMembers) {
+			this.tracker.markPaused(name, primaryTaskByMember.get(name));
+		}
+
+		const pausedList = [...workingMembers];
+		const who = pausedList.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
+		const reasonSuffix = cleanReason ? `（原因：${cleanReason}）` : "";
+		const summary = `已暂停 ${pausedList.length} 名工作成员（${who}），保留 ${taskSnapshot.length} 条在途任务与当前状态${reasonSuffix}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`;
+		this.emitViz({
+			kind: "message",
+			from: "system",
+			to: "boss",
+			messageKind: "system",
+			summary,
+		});
+		this.options.onChange?.();
+		return {
+			ok: true,
+			pausedTasks: taskSnapshot.length,
+			pausedMembers: pausedList,
+			message: summary,
+		};
+	}
+
+	/** 恢复暂停的工作：只唤醒暂停前在工作的成员（清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 块），空闲成员保持 idle。 */
+	async resumeWork(): Promise<ResumeResult> {
+		if (this.closing || this.stopped) {
+			return { ok: false, resumedTasks: 0, resumedMembers: [], message: "steward 已关闭或正在清理，无法恢复。" };
+		}
+
+		this.reload();
+		const savedTasks = [...this.pausedTasks];
+		const savedTalkMembers = [...this.pausedTalkMembers];
+		const diskTasks = this.options.sessionId
+			? readTasks(this.paths).filter(
+				(task) => task.sessionId === this.options.sessionId && !this.pending.has(task.taskId) && !isTaskReportSettled(this.paths, task),
+			)
+			: [];
+
+		if (!this.paused && savedTasks.length === 0 && savedTalkMembers.length === 0 && diskTasks.length === 0) {
+			return {
+				ok: true,
+				resumedTasks: 0,
+				resumedMembers: [],
+				message: "当前没有已暂停的工作需要恢复。",
+			};
+		}
+
+		this.paused = false;
+		this.pausedReason = undefined;
+		this.pausedTasks = [];
+		this.pausedTalkMembers = [];
+
+		const beforePending = new Set(this.pending.keys());
+		const resumedTasks = savedTasks.length > 0 ? this.resumeTasks(savedTasks) : this.resumeTasks();
+		const resumedMemberSet = new Set<string>();
+		for (const [taskId, task] of this.pending) {
+			if (!beforePending.has(taskId)) resumedMemberSet.add(task.target);
+		}
+
+		const wakePrompt = messageFrom("steward", "工作已恢复，请继续暂停前的事务（最新状态见下方 [STEWARD ACTIVE] 块）。");
+		for (const name of savedTalkMembers) {
+			if (!this.team.members[name] || resumedMemberSet.has(name)) continue;
+			if (this.tracker.get(name)?.state === "idle") continue;
+			this.tracker.begin(name);
+			try {
+				await this.syncMemberContext(name, true);
+				await this.pool.insert(name, wakePrompt);
+				resumedMemberSet.add(name);
+			} catch (error) {
+				this.tracker.finish(name, "last task failed", true);
+				this.options.onWarning?.(`恢复成员 ${name} 失败：${(error as Error).message}`);
+			}
+		}
+
+		const resumedMembers = [...resumedMemberSet];
+		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
+		const message = resumedMembers.length > 0
+			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${who}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}；空闲成员保持 idle。`
+			: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
+
+		this.emitViz({
+			kind: "message",
+			from: "system",
+			to: "boss",
+			messageKind: "system",
+			summary: message,
+		});
+		this.options.onChange?.();
+		return {
+			ok: true,
+			resumedTasks,
+			resumedMembers,
+			message,
+		};
+	}
+
+	private pausedMemberNames(): string[] {
+		const names = new Set<string>();
+		for (const task of this.pausedTasks) {
+			if (this.team.members[task.target]) names.add(task.target);
+		}
+		for (const name of this.pausedTalkMembers) {
+			if (this.team.members[name]) names.add(name);
+		}
+		return [...names];
+	}
+
+	private prunePausedMembers(names: ReadonlySet<string>): void {
+		if (names.size === 0) return;
+		this.pausedTasks = this.pausedTasks.filter((task) => !names.has(task.target));
+		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !names.has(name));
 	}
 
 	/** 等当前在途任务收尾，供运行时探针和测试使用。 */
@@ -622,16 +827,30 @@ export class StewardRuntime {
 		return this.roster.rejectHire(note, requestId);
 	}
 
-	stopWork(target: string): Promise<{ ok: boolean; message: string }> {
-		return this.roster.stopWork(target);
+	async stopWork(target: string): Promise<{ ok: boolean; message: string }> {
+		const trimmed = target.trim();
+		const result = await this.roster.stopWork(target);
+		if (result.ok) {
+			if (trimmed === "all") {
+				this.pausedTasks = [];
+				this.pausedTalkMembers = [];
+			} else {
+				const resolved = locate(this.team, trimmed)?.name ?? trimmed;
+				this.prunePausedMembers(new Set([resolved]));
+			}
+		}
+		return result;
 	}
 
 	compactWork(target: string, instructions?: string): Promise<{ ok: boolean; message: string }> {
 		return this.roster.compactWork(target, instructions);
 	}
 
-	fire(names: string[]): Promise<{ ok: boolean; message: string }> {
-		return this.roster.fire(names);
+	async fire(names: string[]): Promise<{ ok: boolean; message: string }> {
+		const resolved = new Set(names.map((n) => locate(this.team, n.trim())?.name ?? n.trim()));
+		const result = await this.roster.fire(names);
+		if (result.ok) this.prunePausedMembers(resolved);
+		return result;
 	}
 
 	recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }> {
@@ -875,6 +1094,7 @@ export class StewardRuntime {
 	}
 
 	hasPausedTasks(): boolean {
+		if (this.pausedTasks.length > 0 || this.pausedTalkMembers.length > 0) return true;
 		const { sessionId } = this.options;
 		return Boolean(sessionId && readTasks(this.paths).some((task) => task.sessionId === sessionId));
 	}
@@ -1241,6 +1461,14 @@ export class StewardRuntime {
 			pendingReview,
 			lastRequest: this.lastRequest,
 			revisionCount: this.tracker.revisionCount,
+			...(this.paused
+				? {
+					paused: true,
+					pausedTasks: this.pausedTasks.length,
+					pausedMembers: this.pausedMemberNames().length,
+					...(this.pausedReason ? { pausedReason: this.pausedReason } : {}),
+				}
+				: {}),
 		});
 	}
 

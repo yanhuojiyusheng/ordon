@@ -10,7 +10,9 @@ import { createFireTool } from "./fire.js";
 import { createGetTaskTool } from "./get-task.js";
 import { createHireTool } from "./hire.js";
 import { createNoteTool } from "./note.js";
+import { createPauseTool } from "./pause.js";
 import { createProposePlanTool } from "./propose-plan.js";
+import { createResumeTool } from "./resume.js";
 import { createTalkTool } from "./talk.js";
 import { createWorktreeTool } from "./worktree.js";
 
@@ -19,8 +21,11 @@ export function registerBossTools(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
 	writePlanEntry: (entry: PlanEntry) => void,
 	startWait: (request: WaitRequest, ctx?: ExtensionContext) => WaitStartOutcome | undefined | void,
+	onPause?: () => void,
 ): void {
 	pi.registerTool(createWaitTool("boss", startWait));
+	pi.registerTool(createPauseTool(getRuntime, onPause));
+	pi.registerTool(createResumeTool(getRuntime));
 	pi.registerTool(createHireTool(getRuntime));
 	pi.registerTool(createFireTool(getRuntime));
 	pi.registerTool(createNoteTool(getRuntime));

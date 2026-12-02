@@ -9,7 +9,7 @@ import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { StewardViewController, ViewFeed, type SnapshotSource } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
-import { messageFrom, StewardRuntime, type ReloadTask } from "../workflow/runtime.js";
+import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
@@ -38,6 +38,8 @@ const SUBCOMMANDS = new Set([
 	"status",
 	"hire",
 	"fire",
+	"pause",
+	"resume",
 	"stop",
 	"compact",
 	"cost",
@@ -144,6 +146,8 @@ export interface StewardCommandDeps {
 		hire(inputs: Array<{ name: string; codename?: string; role: Role; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
 		stopWork(target: string): Promise<{ ok: boolean; message: string }>;
+		pauseWork?(reason?: string): Promise<PauseResult>;
+		resumeWork?(): Promise<ResumeResult>;
 		compactWork?(target: string, instructions?: string): Promise<{ ok: boolean; message: string }>;
 		pendingApproval(): HireRequest | undefined;
 		// 部门：只有 boss 能建部、换部长（部长必须已在岗）。
@@ -172,6 +176,8 @@ export interface StewardCommandDeps {
 	};
 	resetAll(): void;
 	reviewPendingHire(): Promise<void>;
+	/** 暂停工作前取消 boss 侧等待定时器。 */
+	onPause?(): void;
 	/** 打开终端全屏团队可视化视图。 */
 	openView?(): void;
 	/** 把计划状态记录到当前会话分支。 */
@@ -337,6 +343,25 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			ctx.ui.notify(`崩溃日志（${tail.path}，最近 ${maxLines} 行）：\n${tail.text}`, "info");
+			return;
+		}
+		case "pause": {
+			if (!runtime.pauseWork) {
+				ctx.ui.notify("当前运行时不支持 pause", "error");
+				return;
+			}
+			deps.onPause?.();
+			const result = await runtime.pauseWork(restText || undefined);
+			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			return;
+		}
+		case "resume": {
+			if (!runtime.resumeWork) {
+				ctx.ui.notify("当前运行时不支持 resume", "error");
+				return;
+			}
+			const result = await runtime.resumeWork();
+			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "stop": {
@@ -663,7 +688,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|hire|fire|stop|compact|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);
@@ -674,6 +699,7 @@ export default function (pi: ExtensionAPI) {
 				ctx,
 				resetAll,
 				reviewPendingHire: () => reviewPendingHire(runtime, ctx),
+				onPause: cancelBossWait,
 				openView: () => {
 					const bossModel = bossModelOf(ctx);
 					viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
@@ -712,6 +738,7 @@ export default function (pi: ExtensionAPI) {
 			runtime?.setBossState("waiting");
 			return undefined;
 		},
+		cancelBossWait,
 	);
 
 	// 进入 steward 模式后，把 boss 硬规则与人设追加到系统提示里；退出即消失（每次 run 重新拼）。
@@ -760,24 +787,30 @@ export default function (pi: ExtensionAPI) {
 	 * `{ action: "handled" }` 会把这条输入从 pi 的默认流程里摘掉——不摘的话它同时
 	 * 触发 boss 一轮，用户会看到「同一句话被两个人回答」。
 	 */
-	pi.on("input", (event, ctx) => {
+	pi.on("input", async (event, ctx) => {
 		// 回执和报告来自扩展，直接交给 boss，避免触发恢复或被转发给聚焦成员。
 		if (event.source !== "interactive" && event.source !== "rpc") return;
 		if (event.text.trim() === "继续") {
 			const sessionId = savedSessionId(ctx);
 			const plan = readPlanEntry(ctx);
-			const paused = runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId));
+			const paused = runtime?.isPaused || (runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId)));
 			const bossHasPlan = plan?.phase === "drafting" || plan?.phase === "confirmed";
 			if (paused || (!ui?.inMode && bossHasPlan)) {
 				try {
 					lastCtx = ctx;
 					const active = ensureRuntime(ctx);
 					if (!ui?.inMode) restoreSessionPlan(ctx);
-					const resumed = active.resumeTasks();
+					let resumedCount = 0;
+					if (active.isPaused) {
+						const res = await active.resumeWork();
+						resumedCount = res.resumedTasks || res.resumedMembers.length;
+					} else {
+						resumedCount = active.resumeTasks();
+					}
 					ui ??= new StewardUI(pi, active, () => lastCtx);
 					ui.attach();
 					active.focusOn(undefined);
-					const note = resumed ? `\n\n[steward] 已恢复 ${resumed} 条未完成的成员任务。` : "";
+					const note = resumedCount ? `\n\n[steward] 已恢复 ${resumedCount} 项暂停的工作。` : "";
 					return { action: "transform", text: `${messageFrom("user", event.text)}${note}` };
 				} catch (error) {
 					ctx.ui.notify(`恢复任务失败：${(error as Error).message}`, "error");

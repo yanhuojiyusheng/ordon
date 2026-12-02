@@ -46,6 +46,14 @@ export interface InjectInput {
 	approval?: "pending" | "rejected";
 	/** 待批准申请的名单（一句话，已按代号渲染）。 */
 	approvalWho?: string;
+	/** 团队当前是否通过 pause 暂停了在途工作。 */
+	paused?: boolean;
+	/** 已暂停的在途任务数。 */
+	pausedTasks?: number;
+	/** 已暂停的工作成员数。 */
+	pausedMembers?: number;
+	/** 可选的暂停原因。 */
+	pausedReason?: string;
 }
 
 /** 块 + 它属于哪个 scope（scope 变就重锚）。 */
@@ -242,12 +250,21 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		next.push("按已确认计划亲自执行或用 create_task 派活；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
+	if (input.paused) {
+		const detailParts: string[] = [];
+		if (input.pausedMembers) detailParts.push(`${input.pausedMembers} 名工作成员`);
+		if (input.pausedTasks) detailParts.push(`${input.pausedTasks} 条在途任务`);
+		const detail = detailParts.length ? `（已保存 ${detailParts.join("、")} 的状态；空闲成员保持 idle）` : "（空闲成员保持 idle）";
+		const reason = input.pausedReason?.trim() ? `，原因：${input.pausedReason.trim()}` : "";
+		next.unshift(`团队工作已暂停${detail}${reason}。恢复前暂停派发新任务与 wait；需要继续时调用 resume 或输入 /steward resume。`);
+	}
 	if (next.length === 0 && members.length === 0 && !input.task) return undefined;
 
 	const lines: string[] = [];
 	const flags = [
 		`team=${members.length}`,
 		`planned=${input.planned ? "yes" : "no"}`,
+		...(input.paused ? ["paused=yes"] : []),
 	];
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
 
@@ -280,6 +297,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		.join(",");
 	const scope = [
 		input.cancelled ? "cancelled" : (input.phase ?? (input.planned ? "confirmed" : "drafting")),
+		input.paused ? "paused" : "active",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		rosterSig,
 		shortHash(board),

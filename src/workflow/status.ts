@@ -117,7 +117,7 @@ export function displayWidth(text: string): number {
 /** 状态摘要只接受本地生成的短消息。 */
 export function safeStatusNote(note?: string): string | undefined {
 	if (typeof note !== "string") return undefined;
-	if (["已停止", "上一轮中断（进程重启，无法对账）", "成员进程已中断", "last task failed"].includes(note)) return note;
+	if (["已停止", "已暂停（等待 resume 恢复）", "上一轮中断（进程重启，无法对账）", "成员进程已中断", "last task failed"].includes(note)) return note;
 	return /^(?:last task failed: no settle (?:within [0-9]+s|\((?:idle|max duration) [0-9]+s\))|no tokens or tools for [0-9]+s)$/.test(note)
 		? note
 		: undefined;
@@ -605,6 +605,30 @@ export class StatusTracker {
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
 		this.flush(status);
+	}
+
+	/** 标记成员已暂停（保留 taskId 供恢复与展示，不触发卡死告警；空闲成员不调用此方法）。 */
+	markPaused(name: string, taskId?: string): MemberStatus {
+		const existing = this.states.get(name);
+		const now = Date.now();
+		const status: MemberStatus = {
+			...(existing ?? { name, state: "interrupted" as MemberState, lastEventAt: now }),
+			name,
+			state: "interrupted",
+			note: "已暂停（等待 resume 恢复）",
+			lastEventAt: now,
+		};
+		finishFocusLine(status);
+		if (taskId) status.taskId = taskId;
+		delete status.runStartedAt;
+		delete status.currentTool;
+		delete status.currentToolName;
+		this.activeTools.set(name, 0);
+		this.activeSessions.delete(name);
+		this.streaming.delete(name);
+		this.stuckWarned.delete(name);
+		this.flush(status);
+		return status;
 	}
 
 	/**

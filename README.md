@@ -24,6 +24,8 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward recall                 # 列可暂离的成员；recall <成员> 或 recall --dept <部门> 召回
 /steward hire w1:阿岩 --部门 docs  # 手册招人；boss 自己也能用 hire 工具批量招（草案确认后）
 /steward fire w1                # 开除；会话文件保留作审计，同名再招是新人（代次+1）
+/steward pause [原因]           # 暂停全部工作中的成员并保存任务、账本与 worktree 状态，空闲成员保持 idle
+/steward resume                 # 恢复暂停的工作：清除旧状态块并重新注入最新状态块唤醒原工作成员，idle 保持 idle
 /steward stop w1                # 按成员名或代号停止在跑和排队的任务
 /steward stop all               # 停止所有成员的任务，保留成员与会话
 /steward compact w1 [说明]      # 压缩单个空闲成员（或 all）会话上下文并重置共享快照去重缓存
@@ -283,6 +285,8 @@ fire({ names: ["w1", "w2"] })
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
 | `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 15 分钟兜底唤醒并附在途进度快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |
+| `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
+| `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
 
 成员侧另有 `report({ text, to?, kind? })`：默认交给直属上级；长任务阶段性发现或里程碑传 `kind: "progress"`（非打断投递、空闲立即唤醒），硬阻塞/重大风险用默认 `kind: "blocker"`（高优唤醒）；`to: "boss"` 只有 `reviewer` / `planner` 能真越级，其他角色照样逐级走。
 

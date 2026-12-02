@@ -177,6 +177,25 @@ export class TaskController {
 	}
 
 	/**
+	 * 暂停用停活：摘掉 pending / concurrentTasks 身份并 abort 信号，但**不动** `tasks.json`、
+	 * `assigned-tasks.json` 与 `waitBarriers`（不发「任务已取消」通知，保留状态供 `resumeWork` 恢复）。
+	 */
+	pausePendingTasks(taskIds: ReadonlySet<string>): Promise<void>[] {
+		const promises: Promise<void>[] = [];
+		for (const [taskId, task] of [...this.host.pending]) {
+			if (!taskIds.has(taskId)) continue;
+			const running = this.host.taskPromises.get(taskId);
+			if (running) promises.push(running);
+			this.host.pending.delete(taskId);
+			this.host.concurrentTasks.delete(taskId);
+			if (!task.cancellation.signal.aborted) {
+				task.cancellation.abort();
+			}
+		}
+		return promises;
+	}
+
+	/**
 	 * 只掐「结果通道」：**摘掉 pending 身份 + abort 信号 + 取消通知**，账本一个字不动。
 	 *
 	 * 与 `cancelTasks` 的区别在匹配键：这里按 **taskId** 精确，而不是按 `task.target` 名字匹配 ——
@@ -281,6 +300,9 @@ export class TaskController {
 		const target = locate(this.host.team, targetRaw);
 		if (!target) return { ok: false, message: `找不到成员 "${targetRaw}"` };
 		this.host.assertOpen(target.name);
+		if (this.host.isPaused) {
+			return { ok: false, message: "团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再向成员发消息。" };
+		}
 
 		const ownTasks = this.assignedTasksOf(target.name).filter(
 			(rec) => rec.assigner === from && (rec.state === "pending_review" || rec.state === "active"),
@@ -766,6 +788,9 @@ export class TaskController {
 			throw new Error(`unknown member "${target}"; team: ${known}`);
 		}
 		this.host.assertOpen(target);
+		if (this.host.isPaused) {
+			throw new Error("团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再派活。");
+		}
 		const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 		const reportPath = reportFile(this.host.paths, taskId);
 		if (this.host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.host.worktreeOf(taskId))) {
@@ -1496,7 +1521,7 @@ export class TaskController {
 
 	/** 共享回合因主任务取消而中止时，把搭载在该回合上、未被取消的并发非写任务重新排入独立回合执行。 */
 	private requeueSurvivingConcurrentTasks(target: string): void {
-		if (this.host.stopped || this.host.closing || this.host.stoppingMembers.has(target)) return;
+		if (this.host.stopped || this.host.closing || this.host.isPaused || this.host.stoppingMembers.has(target)) return;
 		for (const otherId of [...this.host.concurrentTasks]) {
 			const otherPending = this.host.pending.get(otherId);
 			if (!otherPending || otherPending.target !== target) continue;
@@ -1605,6 +1630,7 @@ export class TaskController {
 			if (
 				(cancellation.signal.aborted || pending.settledByFinish) &&
 				!this.host.stopped &&
+				!this.host.isPaused &&
 				this.host.tracker.get(target)?.taskId === taskId
 			) {
 				this.host.tracker.finish(target, cancellation.signal.aborted ? "cancelled" : undefined);

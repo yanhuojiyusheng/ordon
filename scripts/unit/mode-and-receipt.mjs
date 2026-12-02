@@ -1321,3 +1321,289 @@ await check("wait 门禁：无发出的在途任务或待回复事项时禁止 b
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢复重锚状态块唤醒原工作成员，idle 保持 idle", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const { LiveContext, STEWARD_CONTEXT_TYPE } = await load("extension/retention.js");
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-pause-resume-"));
+	try {
+		execFileSync("git", ["init", "-q"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "test"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		writeFileSync(join(dir, "a.txt"), "init\n", "utf8");
+		execFileSync("git", ["add", "a.txt"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "r1", codename: "阿审", role: "reviewer", department: "core" },
+			{ name: "w2", codename: "阿闲", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-pause-1", deliverToBoss: () => {} });
+		runtime.tracker.hydrate();
+
+		const abortedMembers = [];
+		const contextSyncs = [];
+		const runCalls = [];
+		const insertCalls = [];
+		const liveByMember = new Map();
+		const appliedMessagesByMember = new Map();
+		let phase = "first";
+		const firstStarted = { w1: Promise.withResolvers(), r1: Promise.withResolvers() };
+		const resumeGates = { w1: Promise.withResolvers(), r1: Promise.withResolvers() };
+
+		runtime.pool.setMemberDir = async () => {};
+		runtime.pool.releaseMemberDir = async () => {};
+		runtime.pool.abort = async (name) => {
+			abortedMembers.push(name);
+		};
+		runtime.pool.setContext = async (name, ctx) => {
+			contextSyncs.push({ name, ctx });
+		};
+		runtime.pool.insert = async (name, text) => {
+			insertCalls.push({ name, text });
+			return "";
+		};
+		runtime.pool.runTask = async (name, prompt, _timeout, signal) => {
+			runCalls.push({ phase, name, prompt });
+			// 模拟 rack 侧 LiveContext：每次 run 把最新 context 块应用到历史消息，验证旧块被清除、新块锚在尾部。
+			const latestCtx = [...contextSyncs].reverse().find((item) => item.name === name)?.ctx ?? null;
+			const live = liveByMember.get(name) ?? new LiveContext();
+			liveByMember.set(name, live);
+			const baseHistory = phase === "first"
+				? [{ role: "user", content: prompt }]
+				: [
+					{ role: "user", content: "old turn" },
+					{ role: "assistant", content: "working..." },
+					{ role: "user", content: prompt },
+				];
+			const applied = live.apply(name, baseHistory, latestCtx);
+			appliedMessagesByMember.set(`${phase}:${name}`, applied);
+
+			if (phase === "first") {
+				firstStarted[name]?.resolve();
+				await new Promise((resolve) => {
+					if (signal?.aborted) resolve();
+					else signal?.addEventListener("abort", resolve, { once: true });
+				});
+				return { status: "failed", text: "", error: "cancelled" };
+			}
+			await resumeGates[name]?.promise;
+			return { status: "done", text: `${name} 恢复后完工` };
+		};
+
+		const t1 = await runtime.createTask("w1", "在 worktree 里改造模块", undefined, undefined, { isolate: true });
+		const t2 = await runtime.createTask("r1", "审查核心接口");
+		await Promise.all([firstStarted.w1.promise, firstStarted.r1.promise]);
+
+		const wtBefore = runtime.worktreeOf(t1.taskId);
+		assert(wtBefore && existsSync(wtBefore.path), "暂停前应已创建 w1 的隔离 worktree");
+		assert(runtime.tracker.get("w2")?.state === "idle", "前置条件：w2 应为 idle");
+		const bossBefore = runtime.stewardState();
+
+		// 1) 调用 pauseWork：暂停 w1 与 r1，不动 w2，保留 tasks.json / assigned-tasks.json / worktree。
+		const paused = await runtime.pauseWork("临时切换事务");
+		assert(paused.ok && runtime.isPaused, `pauseWork 应成功进入暂停态：${JSON.stringify(paused)}`);
+		assert(paused.pausedTasks === 2, `应保存 2 条在途任务，实际 ${paused.pausedTasks}`);
+		assert(
+			paused.pausedMembers.includes("w1") && paused.pausedMembers.includes("r1") && !paused.pausedMembers.includes("w2"),
+			`pausedMembers 应仅含原工作成员，不含 idle 的 w2：${JSON.stringify(paused.pausedMembers)}`,
+		);
+		assert(!abortedMembers.includes("w2"), `不应 abort 空闲成员 w2：${JSON.stringify(abortedMembers)}`);
+		assert(runtime.tracker.get("w1")?.state === "interrupted", `w1 应标为 interrupted，实际 ${runtime.tracker.get("w1")?.state}`);
+		assert(runtime.tracker.get("r1")?.state === "interrupted", `r1 应标为 interrupted，实际 ${runtime.tracker.get("r1")?.state}`);
+		assert(runtime.tracker.get("w2")?.state === "idle", `idle 成员 w2 应保持 idle，实际 ${runtime.tracker.get("w2")?.state}`);
+		assert(existsSync(wtBefore.path), "暂停后原 worktree 现场必须完整保留");
+		const diskTasks = readTasks(paths);
+		assert(
+			diskTasks.length === 2 && diskTasks.some((t) => t.taskId === t1.taskId) && diskTasks.some((t) => t.taskId === t2.taskId),
+			`暂停后 tasks.json 必须保留原 2 条任务，实际 ${JSON.stringify(diskTasks.map((t) => t.taskId))}`,
+		);
+		assert(runtime.assignedTasksOf("w1").length === 1 && runtime.assignedTasksOf("r1").length === 1, "暂停后任务账本必须保留");
+
+		// 暂停期间：禁止派活、禁止向成员 talk、禁止 wait；Boss 状态块切到 paused scope。
+		let createBlocked = false;
+		try {
+			await runtime.createTask("w2", "暂停期间派活");
+		} catch (error) {
+			createBlocked = error.message.includes("已暂停");
+		}
+		assert(createBlocked, "暂停期间 createTask 应被拒绝");
+		const talkBlocked = await runtime.sendTalk("boss", "w2", "暂停期间发消息");
+		assert(!talkBlocked.ok && talkBlocked.message.includes("已暂停"), `暂停期间 sendTalk 应被拒绝：${JSON.stringify(talkBlocked)}`);
+		const waitBlocked = runtime.checkBossWait({ mode: "any" }, false);
+		assert(!waitBlocked.allowed && waitBlocked.reason.includes("已暂停"), `暂停期间 wait 应被拒绝：${JSON.stringify(waitBlocked)}`);
+		const bossPaused = runtime.stewardState();
+		assert(
+			bossPaused && bossPaused.state.includes("paused=yes") && bossPaused.scope !== bossBefore?.scope,
+			`暂停后 boss 状态块应标明 paused=yes 并变更 scope：${JSON.stringify(bossPaused)}`,
+		);
+
+		// 2) 调用 resumeWork：仅唤醒 w1 与 r1（reanchor=true 清除旧块并在尾部重新注入），w2 零唤醒保持 idle。
+		phase = "resumed";
+		contextSyncs.length = 0;
+		runCalls.length = 0;
+		insertCalls.length = 0;
+
+		const resumed = await runtime.resumeWork();
+		assert(resumed.ok && !runtime.isPaused, `resumeWork 应成功恢复：${JSON.stringify(resumed)}`);
+		assert(resumed.resumedTasks === 2, `应恢复 2 条任务，实际 ${resumed.resumedTasks}`);
+		assert(
+			resumed.resumedMembers.includes("w1") && resumed.resumedMembers.includes("r1") && !resumed.resumedMembers.includes("w2"),
+			`应仅恢复 w1/r1，不唤醒 w2：${JSON.stringify(resumed.resumedMembers)}`,
+		);
+
+		// 等待恢复后的两个任务完成结算。
+		resumeGates.w1.resolve();
+		resumeGates.r1.resolve();
+		await runtime.settlePending(5000);
+
+		assert(runCalls.map((c) => c.name).sort().join(",") === "r1,w1", `应仅重新跑 r1/w1：${JSON.stringify(runCalls)}`);
+		assert(
+			contextSyncs.some((c) => c.name === "w1" && c.ctx?.reanchor === true) &&
+			contextSyncs.some((c) => c.name === "r1" && c.ctx?.reanchor === true),
+			`恢复时应以 reanchor=true 重新注入 w1/r1 的状态块：${JSON.stringify(contextSyncs)}`,
+		);
+		assert(
+			!contextSyncs.some((c) => c.name === "w2" && c.ctx?.reanchor === true),
+			`idle 成员 w2 不应被 reanchor=true 唤醒：${JSON.stringify(contextSyncs)}`,
+		);
+		assert(insertCalls.length === 0, `任务型恢复走 runTask，不应多余 insert：${JSON.stringify(insertCalls)}`);
+		assert(runtime.tracker.get("w2")?.state === "idle", "恢复后 w2 仍应保持 idle");
+		assert(runtime.worktreeOf(t1.taskId)?.path === wtBefore.path, "恢复后 w1 应复用暂停前的同一个 worktree");
+
+		// 验证 LiveContext 确实清掉了老状态块，只在最新尾部保留 1 份新块。
+		for (const member of ["w1", "r1"]) {
+			const msgs = appliedMessagesByMember.get(`resumed:${member}`) ?? [];
+			const blocks = msgs.filter((m) => m.customType === STEWARD_CONTEXT_TYPE);
+			assert(blocks.length === 1, `${member} 恢复后应只有 1 份最新状态块（旧块已清除），实际 ${blocks.length}`);
+			assert(msgs.at(-1)?.customType === STEWARD_CONTEXT_TYPE, `${member} 恢复后的状态块应重新锚定在最新尾部`);
+		}
+
+		const bossResumed = runtime.stewardState();
+		assert(bossResumed && !bossResumed.state.includes("paused=yes") && bossResumed.scope !== bossPaused.scope, "恢复后 boss 状态块应切回活跃态");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("pause / resume：仅在跑 talk 对话的工作成员暂停后按重锚状态块唤醒，idle 成员保持 idle", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-pause-talk-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w2", codename: "阿闲", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.tracker.hydrate();
+		const events = [];
+		runtime.pool.abort = async (name) => {
+			events.push(`abort:${name}`);
+		};
+		runtime.pool.setContext = async (name, ctx) => {
+			events.push(`context:${name}:reanchor=${Boolean(ctx?.reanchor)}`);
+		};
+		runtime.pool.insert = async (name, text) => {
+			events.push(`insert:${name}:${text}`);
+			return "";
+		};
+
+		// 模拟 m1 正在处理一条普通 talk（无 pending 工单），w2 空闲。
+		runtime.tracker.begin("m1");
+		assert(runtime.tracker.get("m1")?.state === "running" && runtime.tracker.get("w2")?.state === "idle", "前置状态核对");
+
+		const paused = await runtime.pauseWork();
+		assert(paused.ok && paused.pausedTasks === 0, `应成功暂停无工单工作成员：${JSON.stringify(paused)}`);
+		assert(paused.pausedMembers.length === 1 && paused.pausedMembers[0] === "m1", `只应暂停 m1：${JSON.stringify(paused.pausedMembers)}`);
+		assert(events.includes("abort:m1") && !events.includes("abort:w2"), `只应 abort m1：${JSON.stringify(events)}`);
+		assert(runtime.tracker.get("m1")?.state === "interrupted" && runtime.tracker.get("w2")?.state === "idle", "暂停后 m1 interrupted、w2 idle");
+
+		events.length = 0;
+		const resumed = await runtime.resumeWork();
+		assert(resumed.ok && resumed.resumedMembers.length === 1 && resumed.resumedMembers[0] === "m1", `应仅恢复 m1：${JSON.stringify(resumed)}`);
+		const ctxIdx = events.indexOf("context:m1:reanchor=true");
+		const insertIdx = events.findIndex((e) => e.startsWith("insert:m1:"));
+		assert(ctxIdx >= 0 && insertIdx > ctxIdx, `应先以 reanchor=true 清除旧块重注状态块，再唤醒 m1：${JSON.stringify(events)}`);
+		assert(!events.some((e) => e.includes(":w2")), `不应触碰 idle 成员 w2：${JSON.stringify(events)}`);
+		assert(runtime.tracker.get("w2")?.state === "idle", "w2 应保持 idle");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("pause / resume 工具与 /steward pause|resume 子命令端到端", async () => {
+	const { createPauseTool } = await load("tools/boss/pause.js");
+	const { createResumeTool } = await load("tools/boss/resume.js");
+	const { runStewardCommand } = await load("extension/steward.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-pause-tools-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.tracker.hydrate();
+		runtime.pool.abort = async () => {};
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async () => "";
+
+		let cancelledBossWait = 0;
+		const pauseTool = createPauseTool(() => runtime, () => { cancelledBossWait += 1; });
+		const resumeTool = createResumeTool(() => runtime);
+		assert(pauseTool.exposure === "model-only" && resumeTool.exposure === "model-only", "pause/resume 工具应为 model-only");
+
+		// 1) 全员 idle 时调用 pause 工具：提示无需暂停且不锁进暂停态。
+		const idleRes = await pauseTool.execute("c1", {}, undefined, undefined, {});
+		assert(cancelledBossWait === 1, "pause 工具应先取消 boss wait");
+		assert(idleRes.content[0].text.includes("无需暂停") && !runtime.isPaused, `全员 idle 时不应锁进暂停态：${idleRes.content[0].text}`);
+
+		// 2) w1 工作中时用工具暂停，再通过工具恢复。
+		runtime.tracker.begin("w1");
+		const pauseRes = await pauseTool.execute("c2", { reason: "先开个会" }, undefined, undefined, {});
+		assert(runtime.isPaused && pauseRes.content[0].text.includes("先开个会"), `pause 工具应暂停并带原因：${pauseRes.content[0].text}`);
+		const resumeRes = await resumeTool.execute("c3", {}, undefined, undefined, {});
+		assert(!runtime.isPaused && resumeRes.content[0].text.includes("阿一"), `resume 工具应恢复原工作成员：${resumeRes.content[0].text}`);
+
+		// 3) /steward pause 与 /steward resume 子命令端到端。
+		const notices = [];
+		let cmdCancelWait = 0;
+		const deps = {
+			runtime,
+			ui: { enter: () => {}, attach: () => {}, exit: () => {}, refresh: () => {} },
+			ctx: {
+				cwd: dir,
+				ui: {
+					notify: (text, level) => notices.push({ text, level }),
+					confirm: async () => true,
+				},
+			},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+			onPause: () => { cmdCancelWait += 1; },
+		};
+		runtime.tracker.begin("w1");
+		await runStewardCommand("pause 午休一下", deps);
+		assert(cmdCancelWait === 1 && runtime.isPaused, "/steward pause 应取消 boss wait 并暂停工作");
+		assert(notices.at(-1)?.text.includes("午休一下"), `/steward pause 应通知原因：${JSON.stringify(notices)}`);
+
+		await runStewardCommand("resume", deps);
+		assert(!runtime.isPaused && notices.at(-1)?.text.includes("已恢复工作"), `/steward resume 应恢复工作：${JSON.stringify(notices)}`);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -51,6 +51,12 @@ export class DeliveryController {
 		request: Pick<WaitRequest, "tasks" | "mode">,
 		awaitingReply = false,
 	): { allowed: true } | { allowed: false; reason: string } {
+		if (this.host.isPaused) {
+			return {
+				allowed: false,
+				reason: "团队当前已暂停，无需 wait。需要继续工作时请调用 resume 或 /steward resume。",
+			};
+		}
 		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
 		if (requested?.length) {
 			const hasActive = requested.some((id) => this.host.pending.has(id));

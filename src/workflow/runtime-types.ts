@@ -56,6 +56,20 @@ export type SendTalkResult =
 	| { ok: true; target: string; codename: string; message: string }
 	| { ok: false; message: string };
 
+export interface PauseResult {
+	ok: boolean;
+	pausedTasks: number;
+	pausedMembers: string[];
+	message: string;
+}
+
+export interface ResumeResult {
+	ok: boolean;
+	resumedTasks: number;
+	resumedMembers: string[];
+	message: string;
+}
+
 /** 一次 hire 请求里的一个人。 */
 export interface HireInput {
 	name: string;
@@ -183,6 +197,7 @@ export interface RuntimeHost {
 	readonly defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	readonly stopped: boolean;
 	readonly closing: boolean;
+	readonly isPaused: boolean;
 
 	reload(): Team;
 	save(): void;

@@ -173,6 +173,10 @@ export class PlanState {
 		pendingReview?: ReadonlyMap<string, readonly string[]>;
 		lastRequest: HireRequest | undefined;
 		revisionCount: number;
+		paused?: boolean;
+		pausedTasks?: number;
+		pausedMembers?: number;
+		pausedReason?: string;
 	}): StewardState | undefined {
 		const resolveOwner = (owner: string): string => {
 			const byName = input.team.members[owner];
@@ -194,6 +198,14 @@ export class PlanState {
 			stalls: this.stallNotes,
 			tasks: input.tasks,
 			pendingReview: input.pendingReview,
+			...(input.paused
+				? {
+					paused: true,
+					pausedTasks: input.pausedTasks,
+					pausedMembers: input.pausedMembers,
+					...(input.pausedReason ? { pausedReason: input.pausedReason } : {}),
+				}
+				: {}),
 			...(() => {
 				const request = input.lastRequest;
 				if (!request || Object.keys(input.team.members).length > 0) return {};

@@ -18,6 +18,7 @@
    - **日常沟通/打回用 `talk`**：与团队**任意成员**做普通交流、提醒、追问或打回修改，用 `talk({ target, text })`——不建工单、不阻塞队列、立刻唤醒对方。
    - **并行隔离**：同一轮派给多名写者会自动分配独立 git worktree；跨轮或跨部门交错派写任务时，传 `isolate: true` 立刻分配独立 worktree 并行开工。若 `create_task` 返回「文件边界重叠」预警，先核对冲突风险再决定改序或收窄边界。
    - **流水线等待（默认 `mode: "any"`）**：派活后直接调 `wait()`（默认 `mode: "any"`，无需传时间参数，内置 15 分钟兜底唤醒；需要全部齐了再统一汇总时可显式传 `mode: "all"` 或 `tasks`）。任一成员提交验收、发来阶段进展 `[progress from …]` 或发起对话时立刻唤醒你——**马上验收、结单、合并并推进下游**。15 分钟仍无消息时会自动唤醒并附带在途任务实时进度快照。
+   - **整体暂停与恢复**：需要临时中止全部在途工作并保留现场时调 `pause({ reason? })`（只暂停工作中的成员，保存任务、账本与 worktree，空闲成员保持 idle）；恢复时调 `resume()`，系统会清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 块唤醒原工作成员，空闲成员保持 idle。
 6. **按证据验收、结单与合入**：
    - 成员通过 `report({ taskId, kind: "done", text })` 提交验收（任务进入 `pending_review`）。需要独立把关时可由 `reviewer` 复核。
    - 隔离任务先调 `worktree({ action: "show", taskId })` 审 diff，确认后调 `worktree({ action: "merge" | "drop", taskId })` 本地合入或丢弃；冲突时保留现场。
