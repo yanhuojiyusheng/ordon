@@ -594,6 +594,19 @@ export class TaskController {
 					const actionLabel = step.status === "skipped" ? "跳过" : "完成";
 					const summaryNote = options.summary ? `（${options.summary}）` : "";
 					const tail = step.remaining === 0 ? "所有计划步骤已完成。" : `剩余 ${step.remaining} 步待完成。`;
+					const draftStep = this.host.planState.draft?.steps.find((s) => s.id === step.id);
+					const ownerMember = draftStep?.owner ? this.host.team.members[draftStep.owner] : undefined;
+					this.host.emitViz({
+						kind: "message",
+						from: "boss",
+						fromLabel: "boss",
+						to: ownerMember ? ownerMember.name : "system",
+						toLabel: ownerMember ? ownerMember.codename : "steward",
+						messageKind: "finish",
+						ok: outcome === "done",
+						taskId: step.id,
+						summary: `计划步骤 ${step.id}（${step.title}）${actionLabel}${summaryNote}`,
+					});
 					this.host.onChange();
 					return {
 						ok: true,
@@ -759,7 +772,7 @@ export class TaskController {
 			messageKind: "finish",
 			ok: outcome === "done",
 			taskId: cleanId,
-			summary: `${actionLabel}${summaryNote}`,
+			summary: `${actionLabel} ${cleanId}（已移出任务目录）${summaryNote}`,
 		});
 
 		const memberStatus = this.host.tracker.get(target)?.state ?? "idle";

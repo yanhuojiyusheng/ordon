@@ -259,14 +259,16 @@ export function createPalette(theme: ViewThemeLike | undefined, ascii = false): 
 					vertChar: ascii ? "|" : "│",
 					headChar: ascii ? "~" : "💬",
 				};
-			case "finish":
+			case "finish": {
+				const token = ok === false ? "warning" : "success";
 				return {
-					style: style("success", { bold: true }),
-					dimStyle: style("success", { dim: true }),
+					style: style(token, { bold: true }),
+					dimStyle: style(token, { dim: true }),
 					lineChar: ascii ? "=" : "═",
 					vertChar: ascii ? "|" : "│",
-					headChar: ascii ? "v" : "✓",
+					headChar: ok === false ? (ascii ? "x" : "✕") : (ascii ? "v" : "✓"),
 				};
+			}
 			case "receipt": {
 				const token = ok === false ? "error" : "success";
 				return {

@@ -21,7 +21,7 @@ export function messageKindLabel(kind: ViewMessageKind, ok?: boolean): string {
 		case "talk":
 			return "对话";
 		case "finish":
-			return "结单";
+			return ok === false ? "取消" : "结单";
 		case "receipt":
 			return ok === false ? "失败" : "回执";
 		case "report":

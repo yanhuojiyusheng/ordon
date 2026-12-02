@@ -521,6 +521,23 @@ await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回�
 
 		await runtime.recall("w1");
 		assert(events.some((e) => e.kind === "roster_event" && e.action === "recalled" && e.names.includes("w1")), "recall 应发 roster_event(recalled)");
+
+		// finish_task：计划步骤结单与成员工单结单都应发 finish 动画事件并进入时间线。
+		runtime.restoreDraft(
+			{
+				task: "测试结单可视化",
+				members: [{ name: "w1", codename: "小王", role: "worker", department: "", responsibility: "开发" }],
+				steps: [{ id: "S1", title: "完成收尾", owner: "w1", status: "pending" }],
+			},
+			"confirmed",
+			"测试结单可视化",
+		);
+		const stepFinish = await runtime.finishTask("boss", "S1", { outcome: "done", summary: "计划步骤验收通过" });
+		assert(stepFinish.ok, `计划步骤 finishTask 应成功：${stepFinish.message}`);
+		assert(
+			events.some((e) => e.kind === "message" && e.messageKind === "finish" && e.from === "boss" && e.to === "w1" && e.taskId === "S1"),
+			"计划步骤 finish_task 应触发 finish 动画并入时间线",
+		);
 	} finally {
 		await runtime.stopAndWait();
 	}
