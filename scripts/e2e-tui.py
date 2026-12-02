@@ -439,6 +439,28 @@ def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, st
     return False, "；".join(seen) or "屏幕上没有状态条也没有计划框"
 
 
+# 宿主页脚的用量行是**条件渲染**的：`dist/modes/interactive/components/footer.js:151-154`
+# 只在 `usageTotals.input/output` 非 0 时才 push `↑…`/`↓…`，而上下文段 `:185` 是无条件的
+# （`contextPercentDisplay` = `<p>%/<context>` 或 `?/<context>`，可能带 ` (auto)`）。
+# 所以「状态条刚出现」那一帧往往只有 `0.6%/960k`，只认 `↑…↓…` 会把这种正常帧判成没有页脚。
+_USAGE_UP_DOWN = re.compile(r"↑\S+.*↓\S+")
+_USAGE_CONTEXT = re.compile(r"(?:\d+(?:\.\d+)?%|\?)/\d+(?:\.\d+)?[kM]?(?: \(auto\))?")
+
+
+def usage_line_index(lines: list[str]) -> int | None:
+    """认出宿主页脚的用量行并返回下标，找不到返回 None（取最后一条：页脚贴在最下面）。
+
+    认两种形态：有 token 时的 `↑… … ↓…`，和没 token 时仍会渲染的 `<p>%/<ctx>` / `?/<ctx>`
+    （`<ctx>` 走宿主 `formatTokens`，可能是裸数字、`9.6k`、`960k`、`1.5M`、`960M`）。
+    只负责「哪一行是用量行」，位置契约（紧邻上一行是 cwd）由调用方核。
+    """
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if _USAGE_UP_DOWN.search(line) or _USAGE_CONTEXT.search(line):
+            return index
+    return None
+
+
 def panel_window(text: str) -> list[str] | None:
     """取面板聚焦窗口那几行：头部行之下、分隔线之上。
 
@@ -904,13 +926,26 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
     foot = snapshots.get("footer", "")
     # 在两种宽度都找原生路径和用量行，并检查页脚附近没有 Steward 状态。
-    footer_lines = []
-    for frame in (foot, narrow):
+    # 位置契约不放宽：用量行的**紧邻上一行**必须是 cwd 的 basename（不许向上任意找 pwd，
+    # 否则一个伪页脚也能混过）。只放宽「怎么认出用量行」——没有 token 的帧只有上下文段。
+    footer_lines, footer_miss = [], []
+    for label, frame in (("宽帧", foot), ("窄帧", narrow)):
         lines = [line.strip() for line in frame.splitlines() if line.strip()]
-        usage = next((i for i in range(len(lines) - 1, 0, -1) if re.search(r"↑\S+.*↓\S+", lines[i])), 0)
-        if usage and os.path.basename(cwd) in lines[usage - 1] and not any("steward ·" in line for line in lines[usage:]):
+        usage = usage_line_index(lines)
+        if usage is None:
+            footer_miss.append(f"{label}没有用量行")
+        elif usage == 0:
+            footer_miss.append(f"{label}用量行上方没有路径行")
+        elif os.path.basename(cwd) not in lines[usage - 1]:
+            footer_miss.append(f"{label}上一行不是 {os.path.basename(cwd)}：{lines[usage - 1][:60]}")
+        elif any("steward ·" in line for line in lines[usage + 1 :]):
+            footer_miss.append(f"{label}用量行下面还有 steward 状态行")
+        else:
             footer_lines.append(lines[usage][:100])
-    add("Pi 原生页脚可见，无附加状态行", len(footer_lines) == 2, " / ".join(footer_lines) or "未找到原生页脚")
+    footer_note = " / ".join(footer_lines) or "未找到原生页脚"
+    if footer_miss:
+        footer_note += "；" + "；".join(footer_miss)
+    add("Pi 原生页脚可见，无附加状态行", len(footer_lines) == 2, footer_note)
 
     steward = os.path.join(cwd, ".pi/steward")
     team_path = os.path.join(steward, "team.json")
