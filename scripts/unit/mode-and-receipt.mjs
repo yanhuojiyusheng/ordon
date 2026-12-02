@@ -2662,3 +2662,333 @@ await check("C10：暂停门闩期间成员被解雇并同名重招，不得把�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupted，也不得留旧代的重试与暂停快照", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-b-"));
+	// 闸门一律登记后在 `finally` 里兜底放行：断言中途抛错时不能留下悬空 promise。
+	const gates = [];
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const warnings = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-c10b-b",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		runtime.tracker.hydrate();
+		runtime.pool.setMemberDir = async () => {};
+		runtime.pool.releaseMemberDir = async () => {};
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async () => "";
+
+		const pauseNote = "已暂停（等待 resume 恢复）";
+		const assertNoPauseTrace = (label) => {
+			const status = runtime.tracker.get("w1");
+			// `fire` 的 `drop()` 已经把条目删了，换代分支的契约是「不留痕」：既不许写 interrupted，
+			// 也不许补 running/其它终局（是否可见交给入册流程）。
+			assert(status === undefined || status.state !== "interrupted" || !String(status.note ?? "").includes(pauseNote),
+				`${label}：新代不得带暂停中断态，实际 ${JSON.stringify(status)}`);
+			assert(status === undefined || status.state !== "running", `${label}：新代不得被写成 running，实际 ${JSON.stringify(status)}`);
+			assert(runtime.retryMembers.get("w1") === undefined, `${label}：不得留 w1 的旧代重试记录，实际 ${JSON.stringify([...runtime.retryMembers])}`);
+		};
+
+		// ---- 第一段：暂停门闩期间换代（C10 已保证暂停侧不留痕，这里守回归） ----
+		let w1Aborts = 0;
+		const pauseEntered = Promise.withResolvers();
+		const pauseGate = Promise.withResolvers();
+		gates.push(pauseGate);
+		runtime.pool.abort = async (name) => {
+			if (name !== "w1") return;
+			w1Aborts += 1;
+			// `fire` 会再 abort 一次，那次必须立刻返回，否则 fire 卡在同一个闸门上。
+			if (w1Aborts > 1) return;
+			pauseEntered.resolve();
+			await pauseGate.promise;
+		};
+		// 模拟 w1 正在处理一条普通 talk（无 pending 工单），w2 空闲。
+		runtime.tracker.begin("w1");
+		const pausing = runtime.pauseWork("门闩期间换代");
+		await pauseEntered.promise;
+		const fired = await runtime.fire(["w1"]);
+		assert(fired.ok, `门闩期间应能解雇 w1：${JSON.stringify(fired)}`);
+		const disk = loadTeam(paths);
+		hireMembers(disk, paths, [{ name: "w1", codename: "阿新", role: "worker", department: "core" }]);
+		saveTeam(paths, disk);
+		pauseGate.resolve();
+		const paused = await pausing;
+		assert(paused.ok, `暂停应成功：${JSON.stringify(paused)}`);
+		assert(runtime.team.members.w1?.generation === 2, `门闩期间 w1 应为第 2 代，实际 ${JSON.stringify(runtime.team.members.w1?.generation)}`);
+		assertNoPauseTrace("暂停换代");
+		assert(!runtime.pausedTalkMembers.includes("w1"), `旧代的暂停快照必须清干净，实际 ${JSON.stringify(runtime.pausedTalkMembers)}`);
+		assert(!runtime.pausedTasks.some((task) => task.target === "w1"), `旧代任务快照不得残留：${JSON.stringify(runtime.pausedTasks)}`);
+		assert(runtime.hasPausedTasks() === false, `旧代换代后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`);
+		// 下一次 resume 不许报「待重试」：旧代的重试记录不该存在。
+		const emptyResume = await runtime.resumeWork();
+		assert(!emptyResume.message.includes("待重试") && !emptyResume.message.includes("唤醒失败"),
+			`换代后不得凭空报待重试：${emptyResume.message}`);
+
+		// ---- 第二段：恢复失败那一刻已经换代（catch 分支的代次复核） ----
+		runtime.pool.abort = async () => {};
+		runtime.tracker.begin("w1");
+		assert(runtime.tracker.get("w1")?.state === "running", "第二段前置：w1（第 2 代）应在 running");
+		const paused2 = await runtime.pauseWork("第二次暂停");
+		assert(paused2.ok && paused2.pausedMembers.includes("w1"), `第二段应暂停 w1：${JSON.stringify(paused2)}`);
+		const insertEntered = Promise.withResolvers();
+		const insertGate = Promise.withResolvers();
+		gates.push(insertGate);
+		runtime.pool.insert = async (name, text) => {
+			if (name !== "w1" || !text.includes("工作已恢复")) return "";
+			insertEntered.resolve();
+			await insertGate.promise;
+			throw new Error("rack 未注册会话");
+		};
+		const resuming = runtime.resumeWork();
+		await insertEntered.promise;
+		const fired2 = await runtime.fire(["w1"]);
+		assert(fired2.ok, `第二段门闩期间应能解雇 w1：${JSON.stringify(fired2)}`);
+		const disk2 = loadTeam(paths);
+		hireMembers(disk2, paths, [{ name: "w1", codename: "阿再", role: "worker", department: "core" }]);
+		saveTeam(paths, disk2);
+		insertGate.resolve();
+		const resumed2 = await resuming;
+		assert(runtime.team.members.w1?.generation === 3 || loadTeam(paths).members.w1?.generation === 3,
+			`第二段门闩期间 w1 应再换代，实际 ${JSON.stringify({ memory: runtime.team.members.w1?.generation, disk: loadTeam(paths).members.w1?.generation })}`);
+		// 失败发生在换代之后：不许把新代染成 interrupted，也不许记旧代重试、发噪音告警。
+		assertNoPauseTrace("恢复失败换代");
+		assert(!resumed2.resumedMembers.includes("w1"), `失败且换代时不得谎报唤醒了 w1：${JSON.stringify(resumed2.resumedMembers)}`);
+		assert(!warnings.some((message) => message.includes("恢复成员 w1 失败")),
+			`换代导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`);
+		// 侧证「无旧代残条」：下一次 resume 不再报待重试，且没有悬空的待恢复项。
+		const again = await runtime.resumeWork();
+		assert(!again.message.includes("待重试") && !again.message.includes("唤醒失败"), `换代后不得凭空报待重试：${again.message}`);
+		assert(runtime.hasPausedTasks() === false, `第二段收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`);
+
+		// ---- 第三段：恢复失败那一刻成员已离册（fire 不重招） ----
+		// 离册时 `undefined ?? 1` 与旧代 1 会判成「同代」，老代码因此给一个已经不在册的人落
+		// interrupted 条目 + 重试记录 + 告警。这里守 `!current` 那一支。
+		runtime.tracker.begin("w1");
+		const paused3 = await runtime.pauseWork("第三次暂停");
+		assert(paused3.ok && paused3.pausedMembers.includes("w1"), `第三段应暂停 w1：${JSON.stringify(paused3)}`);
+		const departedEntered = Promise.withResolvers();
+		const departedGate = Promise.withResolvers();
+		gates.push(departedGate);
+		runtime.pool.insert = async (name, text) => {
+			if (name !== "w1" || !text.includes("工作已恢复")) return "";
+			departedEntered.resolve();
+			await departedGate.promise;
+			throw new Error("rack 未注册会话");
+		};
+		const resuming3 = runtime.resumeWork();
+		await departedEntered.promise;
+		const fired3 = await runtime.fire(["w1"]);
+		assert(fired3.ok, `第三段门闩期间应能解雇 w1：${JSON.stringify(fired3)}`);
+		assert(!loadTeam(paths).members.w1, `第三段：w1 应已离册，实际 ${JSON.stringify(loadTeam(paths).members.w1?.name)}`);
+		departedGate.resolve();
+		const resumed3 = await resuming3;
+		const gone = runtime.tracker.get("w1");
+		assert(gone === null || gone === undefined, `离册后不得给 w1 留状态条目（尤其不得是 interrupted），实际 ${JSON.stringify(gone)}`);
+		assert(runtime.retryMembers.size === 0, `离册后不得留重试记录，实际 ${JSON.stringify([...runtime.retryMembers])}`);
+		assert(!resumed3.resumedMembers.includes("w1"), `离册时不得谎报唤醒了 w1：${JSON.stringify(resumed3.resumedMembers)}`);
+		assert(!warnings.some((message) => message.includes("恢复成员 w1 失败")),
+			`离册导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`);
+		assert(runtime.hasPausedTasks() === false, `第三段收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`);
+		runtime.stop();
+	} finally {
+		for (const gate of gates) gate.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakePrompt、也不许谎报唤醒或写 tracker 条目", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-a-"));
+	const gates = [];
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+		const oldSession = loadTeam(paths).members.w1?.sessionFile;
+
+		const warnings = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-c10b-a",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		runtime.tracker.hydrate();
+		const inserts = [];
+		const contexts = [];
+		runtime.pool.setMemberDir = async () => {};
+		runtime.pool.releaseMemberDir = async () => {};
+		runtime.pool.abort = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			return "";
+		};
+
+		runtime.tracker.begin("w1");
+		const paused = await runtime.pauseWork();
+		assert(paused.ok && paused.pausedMembers.includes("w1"), `前置：应暂停在跑 talk 的 w1，实际 ${JSON.stringify(paused)}`);
+
+		// `syncMemberContext(name, true)` 是唤醒路径的唯一特征：换锚闸门只能挂这里。
+		// 挂在 `pool.insert` 上会被开跑前的先期 insert 提前命中，测不到这个窗口。
+		const entered = Promise.withResolvers();
+		const gate = Promise.withResolvers();
+		gates.push(gate);
+		// 只把唤醒路径的第一次重锚挂住：`fire` 内部也会对 w1 重锚一次上下文，那次必须立刻返回，
+		// 否则 fire 卡在同一个闸门上、重招永远排不到队。
+		let gated = false;
+		runtime.pool.setContext = async (name, ctx) => {
+			contexts.push({ name, reanchor: Boolean(ctx?.reanchor), state: ctx?.state ?? "" });
+			if (name !== "w1" || !ctx?.reanchor || gated) return;
+			gated = true;
+			entered.resolve();
+			await gate.promise;
+		};
+		const resuming = runtime.resumeWork();
+		await entered.promise;
+		// 唤醒请求已发出、还没落到 insert 的这段窗口里换代。
+		const fired = await runtime.fire(["w1"]);
+		assert(fired.ok, `唤醒窗口里应能解雇 w1：${JSON.stringify(fired)}`);
+		const disk = loadTeam(paths);
+		hireMembers(disk, paths, [{ name: "w1", codename: "阿再", role: "worker", department: "core" }]);
+		saveTeam(paths, disk);
+		gate.resolve();
+		const resumed = await resuming;
+
+		assert(runtime.team.members.w1?.generation === 2 || loadTeam(paths).members.w1?.generation === 2,
+			`唤醒窗口里 w1 应换代，实际 ${JSON.stringify({ memory: runtime.team.members.w1?.generation, disk: loadTeam(paths).members.w1?.generation })}`);
+		// 唤醒请求不属于新代：不许投递旧代的 wakePrompt。
+		assert(!inserts.some((one) => one.name === "w1" && one.text.includes("工作已恢复，请继续暂停前的事务")),
+			`换代后不得向新代投递旧代唤醒：${JSON.stringify(inserts)}`);
+		// 也不许谎报「重新注入状态块唤醒了 w1」。
+		assert(!resumed.resumedMembers.includes("w1"), `resumedMembers 不得含已换代的 w1：${JSON.stringify(resumed.resumedMembers)}`);
+		assert(!resumed.message.includes("阿再(w1)"), `摘要不得声称唤醒了新代：${resumed.message}`);
+		// 换代分支不留痕：`fire` 的 `drop()` 已删掉条目，这里不许补 idle、也不许写 running/暂停态。
+		// 必须显式断「没有条目」：`null` 也满足 `!== "interrupted"`，只用状态词断言会漏掉这条路。
+		const status = runtime.tracker.get("w1");
+		assert(status === null || status === undefined, `换代后新代在 tracker 里不得有条目（fire 已 drop，不得替他补），实际 ${JSON.stringify(status)}`);
+		assert(status === undefined || status.state !== "running", `新代不得被写成 running：${JSON.stringify(status)}`);
+		assert(status === undefined || !String(status.note ?? "").includes("已暂停（等待 resume 恢复）"),
+			`新代不得带暂停 note：${JSON.stringify(status)}`);
+		assert(runtime.retryMembers.get("w1") === undefined, `不得留 w1 的旧代重试记录：${JSON.stringify([...runtime.retryMembers])}`);
+		// 新代只能用它自己的会话文件，不能回落到旧代那条。
+		const newSession = loadTeam(paths).members.w1?.sessionFile;
+		assert(Boolean(newSession) && newSession !== oldSession, `新代应有自己的会话文件，实际 ${JSON.stringify({ oldSession, newSession })}`);
+		// 旧代状态块不得再推给新代（`syncMemberContext` 里那块是换代前拍的，只能用于旧代）。
+		assert(!contexts.some((one) => one.name === "w1" && !one.reanchor && one.state.includes("阿一")),
+			`不得把旧代状态块推给新代：${JSON.stringify(contexts)}`);
+		// 收尾不留悬空待恢复项，也不误发告警。
+		assert(runtime.hasPausedTasks() === false, `收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`);
+		assert(!warnings.some((message) => message.includes("恢复成员 w1 失败")), `换代不是失败，不该告警：${JSON.stringify(warnings)}`);
+		runtime.stop();
+	} finally {
+		for (const gate of gates) gate.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」记到新代头上", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-c-"));
+	const gates = [];
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const warnings = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-c10b-c",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		runtime.tracker.hydrate();
+		runtime.pool.setMemberDir = async () => {};
+		runtime.pool.releaseMemberDir = async () => {};
+		runtime.pool.abort = async () => {};
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async () => "";
+
+		// ---- 对照组：不换代时同一路径必须照常记「已恢复」，证明这道闸只在换代窗口拦 ----
+		runtime.tracker.begin("w1");
+		const paused1 = await runtime.pauseWork("对照暂停");
+		assert(paused1.ok && paused1.pausedMembers.includes("w1"), `对照组应暂停 w1：${JSON.stringify(paused1)}`);
+		const resumed1 = await runtime.resumeWork();
+		assert(JSON.stringify(resumed1.resumedMembers) === '["w1"]',
+			`对照组：未换代时必须照常记「已恢复 w1」，实际 ${JSON.stringify(resumed1.resumedMembers)}`);
+		assert(runtime.tracker.get("w1")?.state === "running",
+			`对照组：未换代时唤醒后应为 running，实际 ${JSON.stringify(runtime.tracker.get("w1"))}`);
+		assert(resumed1.message.includes("重新注入最新状态块唤醒 1 名原工作成员"),
+			`对照组：未换代时应播报唤醒成功，实际 ${resumed1.message}`);
+
+		// ---- 被测段：`pool.insert` 成功返回的那一刻已经换代 ----
+		runtime.tracker.begin("w1");
+		assert(runtime.tracker.get("w1")?.state === "running", "被测段前置：w1 应在 running");
+		const paused2 = await runtime.pauseWork("insert 成功返回窗口");
+		assert(paused2.ok && paused2.pausedMembers.includes("w1"), `被测段应暂停 w1：${JSON.stringify(paused2)}`);
+		const entered = Promise.withResolvers();
+		const gate = Promise.withResolvers();
+		gates.push(gate);
+		const inserts = [];
+		// 闸门挂 `pool.insert`：这条缺陷的窗口就在「旧代唤醒已经投递出去、还没返回」这一段。
+		// 只挂第一次唤醒，`fire` 之后的重招广播 insert 必须立刻返回。
+		let gated = false;
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			if (name !== "w1" || !text.includes("工作已恢复") || gated) return "";
+			gated = true;
+			entered.resolve();
+			await gate.promise;
+			return "";
+		};
+		const resuming = runtime.resumeWork();
+		await entered.promise;
+		const fired = await runtime.fire(["w1"]);
+		assert(fired.ok, `insert 窗口里应能解雇 w1：${JSON.stringify(fired)}`);
+		const disk = loadTeam(paths);
+		hireMembers(disk, paths, [{ name: "w1", codename: "阿再", role: "worker", department: "core" }]);
+		saveTeam(paths, disk);
+		// 放闸：旧代的 insert 成功返回，这正是缺陷成立的条件。
+		gate.resolve();
+		const resumed2 = await resuming;
+
+		assert(loadTeam(paths).members.w1?.generation === 2,
+			`insert 窗口里 w1 应换代，实际 ${JSON.stringify(loadTeam(paths).members.w1?.generation)}`);
+		assert(inserts.some((one) => one.name === "w1" && one.text.includes("工作已恢复，请继续暂停前的事务")),
+			`前置：旧代的 wake 必须真的投递出去了，实际 ${JSON.stringify(inserts)}`);
+		// 唤醒送给了已经不存在的旧代：不许把「已恢复」记到当前这代头上。
+		assert(resumed2.resumedMembers.length === 0,
+			`换代窗口里 insert 成功返回不得记「已恢复」，实际 ${JSON.stringify(resumed2.resumedMembers)}`);
+		assert(resumed2.resumedTasks === 0, `不得续跑任务，实际 ${resumed2.resumedTasks}`);
+		assert(!resumed2.message.includes("重新注入最新状态块唤醒"),
+			`不得播报唤醒成功：${resumed2.message}`);
+		const status = runtime.tracker.get("w1");
+		assert(status === null || status === undefined || (status.state !== "running" && status.state !== "interrupted"),
+			`新代不得被写成 running/interrupted，实际 ${JSON.stringify(status)}`);
+		assert(runtime.retryMembers.size === 0, `不得留待重试记录，实际 ${JSON.stringify([...runtime.retryMembers])}`);
+		assert(!warnings.some((message) => message.includes("恢复成员 w1 失败")),
+			`换代窗口不是失败，不该告警：${JSON.stringify(warnings)}`);
+		assert(runtime.hasPausedTasks() === false, `收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`);
+		runtime.stop();
+	} finally {
+		for (const gate of gates) gate.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

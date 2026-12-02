@@ -748,16 +748,64 @@ export class StewardRuntime {
 				this.retryMembers.delete(name);
 				continue;
 			}
-			this.tracker.begin(name, undefined, { resuming: true });
+			// `begin` 排在状态同步 await 之后、真正唤醒之前：状态采集依赖条目存在，而它之前的唯一 await
+			// 就是换代窗口（`fire` + 同名重招，C10-b 路 A）—— 过了那道闸，写下的 running 才属于当前这代。
 			try {
 				await this.syncMemberContext(name, true);
+				// 唤醒请求只对拿到名单那一刻的那一代有效：上一处 await 里换代（fire + 同名重招）了就整条作废。
+				// 换代分支的契约只有「不留痕」：`fire` 的 `drop()` 已删条目，这里既不写终局、也不替他补
+				// idle（是否可见归入册流程的 `markAlive`/`hydrateMember`），更不能 `begin` 写成假活。
+				const gen = savedGenerations.get(name) ?? 1;
+				// 上一处 await 期间花名册可能已被改，比较代次前必须重读一次；同代才算这次要唤醒的目标。
+				// 已离册必须单独判：成员缺失时 `undefined ?? 1` 与旧代 1 会判成同代，进而给一个不在册的人
+				// 落 interrupted 条目。重读本身可能抛（读盘失败），兜住后沿用当前快照继续判定。
+				try {
+					this.reload();
+				} catch {
+					// 重读失败不影响判定：拿不到新快照就沿用当前这份。
+				}
+				const fresh = this.team.members[name];
+				if (!fresh || (fresh.generation ?? 1) !== gen) {
+					this.retryMembers.delete(name);
+					continue;
+				}
+				this.tracker.begin(name, undefined, { resuming: true });
 				await this.pool.insert(name, wakePrompt);
+				// 唤醒本身也可能发生在换代窗口里：旧 `insert` 成功返回不代表当前这代被唤醒过。
+				// 拿不到新快照就沿用当前这份，判定必须执行（理由同 catch 里那段）。
+				try {
+					this.reload();
+				} catch {
+					// 沿用当前快照。
+				}
+				const after = this.team.members[name];
+				if (!after || (after.generation ?? 1) !== gen) {
+					// 这次唤醒送给的是已经不存在的旧代：既不计「恢复成功」，也不留待重试记录。
+					this.retryMembers.delete(name);
+					continue;
+				}
 				resumedMemberSet.add(name);
 				this.retryMembers.delete(name);
 			} catch (error) {
 				// 失败只留待重试记录：`finish(name, ...)` 会写「已停止/last task failed」语义，这里不能吞掉重试机会。
 				// 代次记失败那一刻的（`savedGenerations` 已定死），不用新代现取读数充当原代。
-				this.retryMembers.set(name, savedGenerations.get(name) ?? 1);
+				const gen = savedGenerations.get(name) ?? 1;
+				// 重读只是为了比代次：这里再抛一次异常就会冲出整个 `for` 循环，`retryMembers`/`markPaused`/
+				// 告警三段全不执行 —— 正是本次要修的「新代被染 interrupted 且永久钉死」会原样复现。
+				try {
+					this.reload();
+				} catch {
+					// 兜住：判定必须永远执行。
+				}
+				const current = this.team.members[name];
+				// 换代或已离册：这条重试记录属于不存在的旧代，写上只会把当前名字下的新代
+				// （`markPaused` 按名字写条目）染成「已暂停」，下一次 resume 又当 stale 抹掉。
+				// 同理不补 idle，也不告警：换代本身不是 boss 的问题，为此发「恢复失败」只是噪音。
+				if (!current || (current.generation ?? 1) !== gen) {
+					this.retryMembers.delete(name);
+					continue;
+				}
+				this.retryMembers.set(name, gen);
 				this.tracker.markPaused(name);
 				this.options.onWarning?.(`恢复成员 ${name} 失败，已保留待重试：${(error as Error).message}`);
 			}
