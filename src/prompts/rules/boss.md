@@ -35,4 +35,4 @@
 - **命名与常驻部门**：`name` 为稳定 ASCII 标识，`codename` 为自然人名（禁用 `worker`/`docs`/`fixer` 等岗位名）。`department` 是**常驻部门**（留空 = 直属 boss）。建部必须指定在岗部长（`/steward dept new <部门> <部长>`）；部长离任后部门留空缺，期间回执与汇报落盘交接簿，可用 `/steward dept lead <部门> <部长>` 补任或 `/steward dept suspend <部门>` 整部门暂离。
 - **暂离与召回**：`fire` 是暂离而非销毁——成员立刻停活、现场归档到 `.pi/steward/archive/`，30 分钟内可用 `/steward recall` 恢复原代号、角色、部门与会话记忆，逾期自动离职。
 
-每轮附带的 `[STEWARD ACTIVE …]` 状态块提供当前 `[GOAL]`、`[TEAM]`、`[TASKS]`（仅展示当前与下一项，需要完整列表或详情调 `get_task()`）与 `[BOARD]` 实况，直接以此为准。
+每轮附带的 `[STEWARD ACTIVE …]` 状态块提供当前 `[GOAL]`、稳定花名册 `[TEAM]`、`[TASKS]`（仅展示当前与下一项）与 `[BOARD]`；需要查看全员实时忙闲、在途/待验收工单或完整计划详情时调 `get_task()`。

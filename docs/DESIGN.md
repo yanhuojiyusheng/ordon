@@ -65,15 +65,14 @@
 
 ## 团队初始化（仿 /goal）
 
-进入 steward 模式后，`context_with_system` 将状态块按尾部锚定方式注入（run 内冻结，瞬态工具名不触发重锚），避免改写对话开头击穿整段历史的 prompt cache。状态块是 `display:false` 的 `custom` 消息，随请求重放、不落盘。
+进入 steward 模式后，`context_with_system` 将状态块按尾部锚定方式注入（慢变 scope 未变时跨轮原地冻结，`[TEAM]` 只放稳定编制，不放实时忙闲与工具态），避免频繁重锚击穿整段历史的 prompt cache。状态块是 `display:false` 的 `custom` 消息，随请求重放、不落盘。
 
 ```
-[STEWARD ACTIVE team=0 running=0 planned=no]
-<objective>
+[STEWARD ACTIVE team=0 planned=no]
+[GOAL]
 …
-</objective>
 [NOW]
-草案期：hire / talk 被拦着，write / edit 也被拦。bash 还能用：命令一律套进只读沙箱跑…
+草案期：hire / create_task 与 write / edit 被拦，bash 走只读沙箱…
 团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。
 ```
 
@@ -85,18 +84,15 @@
 状态块形状：
 
 ```
-[STEWARD ACTIVE team=1 running=0 planned=yes]
-<objective>
+[STEWARD ACTIVE team=1 planned=yes]
+[GOAL]
 …
-</objective>
 [TEAM]
-- 阿岩(w1) · worker/docs · idle
+docs: 阿岩(worker)
 [BOARD]
-<board>
 …
-</board>
 [NOW]
-按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。
+按已确认计划亲自执行或用 create_task 派活；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。
 ```
 
 `[NOW]` 根据花名册和计划确认状态给出下一步。已确认计划而花名册为空时，提示先完成首次雇佣。

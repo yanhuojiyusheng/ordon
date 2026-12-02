@@ -95,11 +95,11 @@ boss 和所有成员可以单独调用 `wait({ seconds: 120 })`（默认 `mode: 
 
 ## 状态块只留一份
 
-boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定**（run 开始或状态变更时删老块并在当前历史尾部锚定新块、一个 run 内冻结重放），既不会每个请求都在历史中段留下一墙重复块，也避免把可变状态钉在对话开头反复击穿历史前缀的 prompt cache。
+boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定 + 跨轮原地冻结**（仅在编制/计划/黑板/目标/告警等慢变 scope 变化、压缩或切分支时删老块并在新尾部重锚），既不会每个请求都在历史中段留下一墙重复块，也最大程度保住 GPT/OpenAI 等隐式前缀缓存。
 
-- **boss**：持有 `[PLAN]`、`[TEAM]`、`[BOARD]`、`[NOW]`。
-- **成员**：持有 `[BOARD]`（自动读取最新 `.pi/steward/board.md`，派活无需重复传 board）、按角色裁剪的 `[TEAM]`（普通成员只见 boss 与本部门；部长见 boss、本部门与其他部门现任部长；直属 boss 成员见 boss、其他直属同事与所有部门现任部长）、`[NOTES]` / `[FACTS]` 及 `[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）。只有 boss 持有 `[PLAN]`。
-- 后台成员瞬态切换工具（`tool_end` / `request_end`）不触发 run 内重锚；成员吐字时面板虚影随之刷新（16ms 节流）。
+- **boss**：持有 `[GOAL]`、稳定编制 `[TEAM]`（不含实时忙闲、工具名与在途工单）、`[TASKS]`、`[BOARD]`、`[NOW]`；实时忙闲与全量在途/待验收工单按需由 `get_task()` 拉取。
+- **成员**：持有 `[BOARD]`（自动读取最新 `.pi/steward/board.md`，派活无需重复传 board）、按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态，普通成员只见 boss 与本部门；部长见 boss、本部门与其他部门现任部长；直属 boss 成员见 boss、其他直属同事与所有部门现任部长）、`[NOTES]` / `[FACTS]` 及 `[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）。只有 boss 持有 `[PLAN]` / 计划游标。
+- 后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮均不触发重锚；成员吐字时面板虚影随之刷新（16ms 节流）。
 
 ## 协作四原语与回执怎么回来
 
@@ -288,22 +288,18 @@ fire({ names: ["w1", "w2"] })
 
 ## 状态注入（仿 pi-goal-x）
 
-`context_with_system` 将 `display:false` 的状态消息按尾部锚定方式注入给 boss 读取，run 内冻结以保住历史对话的 prompt cache 前缀。状态消息不落盘。
+`context_with_system` 将 `display:false` 的状态消息按尾部锚定方式注入给 boss 读取，慢变 scope 未变时跨轮原地冻结以保住历史对话的 prompt cache 前缀。状态消息不落盘。
 
 ```
-[STEWARD ACTIVE team=2 running=0 planned=yes]
-<objective>
+[STEWARD ACTIVE team=2 planned=yes]
+[GOAL]
 修复 README 里的错字
-</objective>
 [TEAM]
-- 阿岩(w1) · worker/docs · idle
-- 小满(w2) · reviewer/docs · idle
+docs: 阿岩(worker) · 小满(reviewer)
 [BOARD]
-<board>
 # 目标 …
-</board>
 [NOW]
-按已确认的计划亲自执行或用 talk 派活，完成并验收后调用 finish。
+按已确认计划亲自执行或用 create_task 派活；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。
 ```
 
 有任务且花名册为空时，`[NOW]` 会提示 boss 在编制计划中列出首批拟聘成员。计划确认后仍为空时，会提示按计划申请首次雇佣；申请提交后提示「正在等用户批准，现在只做调研」。已有团队时，boss 按已确认的计划亲自执行或派活。用户任务会被 `<objective>` 包裹并转义 `& < >`，防止任务文本提前闭合标签。

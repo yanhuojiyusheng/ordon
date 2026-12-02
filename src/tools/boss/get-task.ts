@@ -21,8 +21,8 @@ export function createGetTaskTool(getRuntime: (ctx: ExtensionContext) => Steward
 		label: "Get Task",
 		exposure: "model-only",
 		description:
-			"查看完整任务列表或单条任务的完整详情（包含完整计划步骤、验收标准、边界约束，以及全队在途/排队/待验收工单）。状态块 [TASKS] 只展示当前与下一项，需要看全量或被截断正文时调用本工具。",
-		promptSnippet: "查看完整计划步骤与全队未结单任务，或按 taskId 拉取单条完整详情。",
+			"查看完整任务列表、全员实时忙闲状态，或单条任务的完整详情（包含完整计划步骤、验收标准、边界约束，以及全队在途/排队/待验收工单）。状态块 [TEAM] 只放稳定编制、[TASKS] 只展示当前与下一项，需要看实时状态或全量详情时调用本工具。",
+		promptSnippet: "查看全员实时忙闲状态、完整计划步骤与全队未结单任务，或按 taskId 拉取单条完整详情。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

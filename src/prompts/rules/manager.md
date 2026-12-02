@@ -10,7 +10,7 @@
 
 ## 编制与拆活
 
-- **复用优先、按需补员**：先查看状态块 `[TEAM]` 确认本部门成员、其他部长与在途任务，优先复用；缺人时用 `hire({ members })` 批量申请（仅限本部门 `worker`/`reviewer`/`planner`），确认入册后再派活。可用 `fire({ names })` 暂离本部门普通成员，用 `note({ target, text })` 沉淀交接笔记。
+- **复用优先、按需补员**：先查看状态块 `[TEAM]` 确认本部门成员与其他部长名单，优先复用；缺人时用 `hire({ members })` 批量申请（仅限本部门 `worker`/`reviewer`/`planner`），确认入册后再派活。可用 `fire({ names })` 暂离本部门普通成员，用 `note({ target, text })` 沉淀交接笔记。
 - **按边界拆小任务**：`planner` 做调研规划，`worker` 实施编码，`reviewer` 独立审查明确产物。并行写任务划清互不重叠的文件边界；共用文件或上下游依赖按顺序安排。
 - **结构化派活**：调 `create_task({ target, task, files, context, boundaries, verify, isolate })`（`target` 填稳定成员名），带齐入口路径、局部结论、禁区与验收命令。跨轮交错派写任务传 `isolate: true` 立刻分配独立 worktree；若收到「文件边界重叠」提醒，及时调整顺序或边界。
 

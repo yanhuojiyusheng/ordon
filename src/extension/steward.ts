@@ -723,10 +723,9 @@ export default function (pi: ExtensionAPI) {
 	/**
 	 * 隐藏状态块（仿 pi-goal-x 的 one block / one position）。
 	 *
-	 * 块在 run 开始时锚定在当前历史尾部并在一个 run 内冻结重放，仅在以下时机重锚：
-	 *   - `agent_settled`：模型停下来了，下一个 run 按最新状态重新锚定到新尾部；
-	 *   - 粗粒度 scope 变化（任务/计划/成员/黑板/生命周期状态变化）或卡死告警（reanchor）。
-	 * 后台成员瞬态切换工具不再触发重锚，且非 pinned 尾部锚定保住整段历史对话的前缀缓存。
+	 * 块在首次锚定于历史尾部后保持原地冻结，跨轮继续复用以保住 GPT/OpenAI 前缀缓存；
+	 * 仅在慢变 scope 变化（编制/计划/黑板/目标/审批）、卡死告警（reanchor）或历史改写
+	 * （`session_compact` / `session_tree`）时删老块并在新尾部重锚。
 	 */
 	const live = new LiveContext();
 	const sessionKey = (ctx: { sessionManager?: { getSessionId?: () => string } }): string => {
@@ -835,8 +834,8 @@ export default function (pi: ExtensionAPI) {
 		ui?.refresh();
 		viewFeed.onBossSettled();
 		runtime?.setBossState(bossWait ? "waiting" : "idle");
-		// 一个 run 结束：下一个请求按最新状态重新锚定。
-		live.clear(sessionKey(ctx));
+		// 不在 agent_settled 无条件 live.clear()：状态块只含慢变结构，跨轮原地冻结保住前缀缓存；
+		// 仅在 scope 变化、告警 reanchor、压缩或切换会话树时才重锚。
 		if (event.aborted || ctx.hasPendingMessages?.()) {
 			cancelBossWait();
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);

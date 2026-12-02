@@ -25,6 +25,7 @@ import {
 	type SendTalkResult,
 	type TalkResult,
 } from "./runtime-types.js";
+import { safeStatusNote } from "./status.js";
 import {
 	isTaskReportSettled,
 	lockTaskSession,
@@ -504,6 +505,30 @@ export class TaskController {
 			parts.push(renderFullPlanDetail(this.host.planState.draft, resolveOwner, this.host.planState.task));
 		}
 		if (section === "all" || section === "assigned") {
+			const members = Object.values(this.host.team.members);
+			if (members.length > 0) {
+				const byStatus = new Map(this.host.tracker.all().map((s) => [s.name, s]));
+				const pendingByMember = new Map<string, string[]>();
+				for (const rec of this.host.assignedTasks.values()) {
+					if (rec.state !== "pending_review") continue;
+					const list = pendingByMember.get(rec.target) ?? [];
+					list.push(rec.taskId);
+					pendingByMember.set(rec.target, list);
+				}
+				const statusLines = ["[TEAM STATUS]"];
+				for (const member of [...members].sort((a, b) => a.name.localeCompare(b.name))) {
+					const st = byStatus.get(member.name);
+					const state = st?.state ?? "idle";
+					const dept = member.department?.trim() || "直属";
+					const job = st?.taskId ? ` · ${st.taskId}` : "";
+					const reviews = pendingByMember.get(member.name) ?? [];
+					const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
+					const note = st ? safeStatusNote(st.note) : undefined;
+					const notePart = note && !(state === "idle" && note === "last task failed") ? ` · ${note}` : "";
+					statusLines.push(`- ${this.host.codenameOf(member.name)}(${member.role}) · ${dept} · ${state}${job}${reviewPart}${notePart}`);
+				}
+				parts.push(statusLines.join("\n"));
+			}
 			const assigned = [...this.host.assignedTasks.values()];
 			if (assigned.length === 0) {
 				parts.push("[ASSIGNED TASKS]\n当前没有未结单的成员工单。");

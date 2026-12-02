@@ -32,7 +32,7 @@ await check("注入：空团队先出包含组队人选的编制计划", () => {
 	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false, phase: "drafting" });
 	assert(built, "空团队 + 有任务时必须注入");
 	const block = built.state;
-	assert(block.startsWith("[STEWARD ACTIVE team=0 running=0 planned=no]"), block.slice(0, 80));
+	assert(block.startsWith("[STEWARD ACTIVE team=0 planned=no]"), block.slice(0, 80));
 	assert(!block.includes("task=修 README"), "头行不该再抄一遍任务（下面 [GOAL] 已经有了）");
 	assert(block.includes("[GOAL]\n修 README"), `应有纯 [GOAL] 段：${block}`);
 	assert(!block.includes("<objective>"), "不再使用 XML <objective> 标签");
@@ -107,37 +107,41 @@ await check("注入：收尾后只留一句「已收尾」，不再催活", () =
 	assert(!built.state.includes("招人") && !built.state.includes("[NOW]"), `收尾后不该再催派活: ${built.state}`);
 });
 
-await check("注入：有人有任务时列出成员与运行数", () => {
+await check("注入：有人有任务时只列稳定编制，不含实时工具与忙闲态", () => {
 	const team = {
 		version: 1,
 		createdAt: "",
 		root: "/tmp",
-		departments: [{ name: "docs", manager: "m1", members: ["w1"] }],
+		departments: [{ name: "docs", manager: "m1", members: ["m1", "w1"] }],
 		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "docs", hiredAt: "", sessionFile: "" },
 			w1: { name: "w1", codename: "阿岩", role: "worker", department: "docs", hiredAt: "", sessionFile: "" },
 		},
 	};
-	// M13：注入块只认 currentToolName（工具名），参数不进模型上下文。
 	const statuses = [
 		{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "edit README.md", currentToolName: "edit", taskId: "t-1" },
 	];
 	const tasks = new Map([["t-1", "把 README 里的错字改掉"]]);
 	const built = buildStewardState({ task: "修错字", team, statuses, board: "# 目标\n别碰代码", planned: true, tasks });
 	const block = built.state;
-	assert(block.includes("team=1"), "team=1");
-	assert(block.includes("running=1"), "running=1");
-	assert(block.includes("阿岩(worker)") && !block.includes("阿岩(w1)"), `TEAM 行应只留姓名+完整角色名：${block}`);
-	assert(block.includes("正在 edit"), "带当前工具（只带工具名）");
-	assert(!block.includes("README.md"), "工具参数不该进注入块（M13）");
+	assert(block.startsWith("[STEWARD ACTIVE team=2 planned=yes]"), `头行应只含慢变标记：${block.slice(0, 80)}`);
+	assert(!block.includes("running="), `头行不应带高频 running= 计数：${block}`);
+	assert(block.includes("docs: 老周(manager) · 阿岩(worker)") && !block.includes("阿岩(w1)"), `TEAM 行应按部门稳定列出姓名+角色（部长在前）：${block}`);
+	assert(!block.includes("正在 edit") && !block.includes("README.md"), `注入块不该含实时工具名或参数：${block}`);
+	assert(!block.includes("t-1(") && !block.includes("running"), `TEAM 行不应带实时忙闲与任务摘要：${block}`);
 	assert(block.includes("[BOARD]") && !block.includes("<board>"), "纯 [BOARD] 分段，无 XML 套娃");
 	assert(block.includes("[TEAM]") && block.includes("[BOARD]"), "分段标记");
-	assert(block.includes("t-1(把 README 里的错字改掉)"), `TEAM 行应标出手上的活: ${block}`);
-	const withNote = (note) => buildStewardState({
-		task: "修错字", team, statuses: [{ ...statuses[0], note }], board: "# 目标\n别碰代码", planned: true, tasks,
+	// 实时状态、备注、pending_review 变化不应抖动 scope，避免破前缀缓存。
+	const flipped = buildStewardState({
+		task: "修错字",
+		team,
+		statuses: [{ name: "w1", state: "waiting", lastEventAt: Date.now(), taskId: "t-2", note: "last task failed: no settle within 900s" }],
+		board: "# 目标\n别碰代码",
+		planned: true,
+		tasks: new Map([["t-2", "另一条活"]]),
+		pendingReview: new Map([["w1", ["t-1"]]]),
 	});
-	const failed = withNote("last task failed: no settle within 900s");
-	assert(failed.scope !== built.scope && failed.state.includes("900s"), "可显示的状态备注变化时应重锚");
-	assert(withNote("raw diagnostic").scope === built.scope, "丢弃的备注不应触发重锚");
+	assert(flipped.scope === built.scope && flipped.state === built.state, "成员忙闲、工单与备注变化不应触发 boss 块重锚");
 });
 
 await check("注入：boss 亲自动手会被点名", () => {
@@ -218,13 +222,15 @@ await check("保留：历史被改写（压缩）后重锚", () => {
 	assert(next.at(-1).content === "B2", "历史变了应重锚到尾部");
 });
 
-await check("缓存：状态块默认尾部锚定，瞬态工具名变化不破坏 scope 与 run 内缓存前缀", () => {
+await check("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化不破坏 scope 与跨轮缓存前缀", async () => {
+	const { buildMemberState } = await load("workflow/inject.js");
 	const team = {
 		version: 1,
 		createdAt: "",
 		root: "/tmp",
-		departments: [{ name: "docs", manager: "m1", members: ["w1"] }],
+		departments: [{ name: "docs", manager: "m1", members: ["m1", "w1"] }],
 		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
 			w1: { name: "w1", codename: "阿岩", role: "worker", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
 		},
 	};
@@ -239,14 +245,15 @@ await check("缓存：状态块默认尾部锚定，瞬态工具名变化不破�
 	const second = buildStewardState({
 		task: "修错字",
 		team,
-		statuses: [{ name: "w1", state: "running", lastEventAt: 2, currentToolName: "edit", taskId: "t-1" }],
+		statuses: [{ name: "w1", state: "idle", lastEventAt: 2, currentToolName: "edit" }],
 		planned: true,
-		tasks,
+		tasks: new Map(),
+		pendingReview: new Map([["w1", ["t-1"]]]),
 	});
 	assert(first && second, "应生成状态块");
 	assert(first.pinned !== true, "默认应尾部锚定（非 pinned），避免改写头部破坏整段历史缓存");
-	assert(first.state.includes("正在 read") && second.state.includes("正在 edit"), "块正文仍保留当前工具名以兼容 M13");
-	assert(first.scope === second.scope, "瞬态工具名变化不应改变 scope");
+	assert(!first.state.includes("正在 read") && !second.state.includes("正在 edit"), "块正文不再夹带实时工具名");
+	assert(first.scope === second.scope && first.state === second.state, "成员工具/忙闲/待验收变化不应改变 boss scope 或正文");
 
 	const live = new LiveContext();
 	const history = [{ role: "system", content: "sys" }, msg(1), msg(2)];
@@ -254,10 +261,40 @@ await check("缓存：状态块默认尾部锚定，瞬态工具名变化不破�
 	assert(turn1.at(-1)?.content === first.state, "首次应锚在尾部而非 index 1");
 	assert(turn1[1]?.id === 1, "历史对话首条消息位置不变");
 
-	// 同一个 run 内历史延展，且成员从 read 切换到 edit：块保持冻结在原锚点，不重锚也不改写前缀。
-	const turn2 = live.apply("boss", [...history, msg(3)], second);
-	assert(turn2[3]?.content === first.state, "瞬态工具切换时应继续重放原冻结块");
-	assert(turn2.at(-1)?.id === 3, "新消息跟在锚点之后");
+	// 跨轮不 clear、历史继续追加且成员状态变化：块原地冻结在 index 3，保住前序全部消息的 GPT 前缀缓存。
+	const turn2 = live.apply("boss", [...history, msg(3), msg(4)], second);
+	assert(turn2[3]?.content === first.state, "成员状态变化与跨轮时应继续重放原冻结块");
+	assert(turn2.at(-1)?.id === 4, "新消息跟在锚点之后");
+
+	// 成员侧：bossState、同事状态/工单、facts 变化不击穿成员 scope；本成员自己的任务或黑板变化才改 scope。
+	const mBase = buildMemberState({
+		member: team.members.w1,
+		team,
+		statuses: [{ name: "m1", state: "running", lastEventAt: 1, taskId: "t-m1" }],
+		bossState: "idle",
+		board: "基线 A",
+		facts: "[老周 · t-0] 完成",
+		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
+	});
+	const mPeerChanged = buildMemberState({
+		member: team.members.w1,
+		team,
+		statuses: [{ name: "m1", state: "waiting", lastEventAt: 2 }],
+		bossState: "running",
+		board: "基线 A",
+		facts: "[老周 · t-0] 完成\n[老周 · t-2] 新事实",
+		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
+	});
+	assert(mBase.scope === mPeerChanged.scope, "bossState、同事状态与 facts 变化不应改变成员 scope");
+	assert(!mBase.state.includes("boss: idle") && !mBase.state.includes("t-m1"), `成员 [TEAM] 不应含 boss 实时态或同事工单：\n${mBase.state}`);
+	const mBoardChanged = buildMemberState({
+		member: team.members.w1,
+		team,
+		statuses: [],
+		board: "基线 B",
+		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
+	});
+	assert(mBoardChanged.scope !== mBase.scope, "黑板变化应触发成员 scope 变化");
 
 	// 发生卡死告警时，立即重锚到最新尾部。
 	const stalled = buildStewardState({
@@ -269,7 +306,7 @@ await check("缓存：状态块默认尾部锚定，瞬态工具名变化不破�
 		stalls: ["成员 阿岩 可能卡住了"],
 	});
 	assert(stalled?.reanchor === true, "卡死告警应触发即时重锚");
-	const turn3 = live.apply("boss", [...history, msg(3), msg(4)], stalled);
+	const turn3 = live.apply("boss", [...history, msg(3), msg(4), msg(5)], stalled);
 	assert(turn3.at(-1)?.content === stalled.state, "卡死告警应重锚到当前尾部");
 });
 

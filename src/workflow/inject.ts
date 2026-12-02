@@ -10,16 +10,16 @@
 
 import type { Member, MemberStatus, Team } from "../team/types.js";
 import type { DraftPhase } from "./plan.js";
-import { safeStatusNote } from "./status.js";
 
 /** 块里显示的团队快照。 */
 export interface InjectInput {
 	task?: string;
-	/** 在飞的活：taskId → 派给它的原文，用来在 TEAM 行里标「手上是哪条活」。 */
+	/** 兼容保留字段：已不再渲染到 `[TEAM]`，实时在途工单按需由 `get_task()` 拉取。 */
 	tasks?: Map<string, string>;
-	/** 每个成员名下已交卷待验收的任务编号（memberName -> taskIds）。 */
+	/** 兼容保留字段：已不再渲染到 `[TEAM]`，待验收工单按需由 `get_task()` 拉取。 */
 	pendingReview?: ReadonlyMap<string, readonly string[]>;
 	team: Team;
+	/** 兼容保留字段：实时忙闲与工具态不再进入注入块与 scope，避免频繁重锚破坏前缀缓存。 */
 	statuses: MemberStatus[];
 	board?: string;
 	/** boss 上一轮是否亲自动手改过文件（只用于报告计数，不进注入块）。 */
@@ -162,75 +162,47 @@ function memberLabel(member: Member | undefined, fallbackName: string, dups: Rea
 	return `${code}(${parts.join(",")})`;
 }
 
-/** 过滤空闲成员上无具体原因的陈旧 `last task failed` 残留，避免重启后满屏噪音。 */
-function visibleNote(status: MemberStatus): string | undefined {
-	const summary = safeStatusNote(status.note);
-	if (!summary) return undefined;
-	if (status.state === "idle" && summary === "last task failed") return undefined;
-	return summary;
-}
-
-/** 有活或有异常的成员优先排前面，其余按名字。 */
-function orderStatuses(statuses: MemberStatus[]): MemberStatus[] {
-	const weight = (s: MemberStatus): number => (s.state === "running" ? 0 : s.state === "waiting" ? 1 : s.state === "stuck" ? 2 : s.state === "dead" ? 3 : 4);
-	return [...statuses].sort((a, b) => weight(a) - weight(b) || a.name.localeCompare(b.name));
-}
-
-function formatBossTeam(
-	team: Team,
-	statuses: MemberStatus[],
-	tasks: Map<string, string>,
-	pendingReview: ReadonlyMap<string, readonly string[]> | undefined,
-): string {
+/**
+ * 渲染 boss 侧的稳定编制表 `[TEAM]`（纯花名册，按部门固定排序）。
+ *
+ * 不放实时忙闲（`running`/`waiting`/`idle`）、当前工具（`正在 bash`）、在途工单与摘要：
+ * 高频实况放进常驻注入块会导致每轮重锚击穿 GPT/OpenAI 前缀缓存；实时进展由对话流中的
+ * `create_task` / `report` 消息与按需调用的 `get_task()` 承载。
+ */
+function formatBossTeam(team: Team): string {
 	const members = Object.values(team.members);
 	const dups = duplicateCodenames(members);
-	const byStatus = new Map(statuses.map((s) => [s.name, s]));
-	const ordered = orderStatuses(
-		members.map((m) => byStatus.get(m.name) ?? ({ name: m.name, state: "idle", lastEventAt: 0 } satisfies MemberStatus)),
-	);
-
-	const activeLines: string[] = [];
-	const idleByDept = new Map<string, string[]>();
-
-	for (const status of ordered) {
-		const member = team.members[status.name];
-		const dept = member?.department?.trim() || "直属";
-		const reviews = pendingReview?.get(status.name) ?? [];
-		const note = visibleNote(status);
-		const needsDetail = status.state !== "idle" || Boolean(status.taskId) || reviews.length > 0 || Boolean(note);
-		if (!needsDetail) {
-			const list = idleByDept.get(dept) ?? [];
-			list.push(memberLabel(member, status.name, dups));
-			idleByDept.set(dept, list);
-			continue;
-		}
-		const who = memberLabel(member, status.name, dups);
-		const doing = status.currentToolName ? ` · 正在 ${status.currentToolName}` : "";
-		const taskText = status.taskId ? tasks.get(status.taskId) : undefined;
-		const job = status.taskId ? ` · ${status.taskId}${taskText ? `(${oneLine(taskText)})` : ""}` : "";
-		const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
-		const notePart = note ? ` · ${note}` : "";
-		activeLines.push(`- ${who} · ${dept} · ${status.state}${doing}${job}${reviewPart}${notePart}`);
+	const byDept = new Map<string, Member[]>();
+	for (const member of members) {
+		const dept = member.department?.trim() || "直属";
+		const list = byDept.get(dept) ?? [];
+		list.push(member);
+		byDept.set(dept, list);
 	}
-
-	const idleLines: string[] = [];
-	for (const [dept, names] of idleByDept) {
-		idleLines.push(`${dept} idle: ${names.join(" ")}`);
+	const depts = [...byDept.keys()].sort((a, b) => {
+		if (a === "直属") return -1;
+		if (b === "直属") return 1;
+		return a.localeCompare(b);
+	});
+	const lines: string[] = [];
+	for (const dept of depts) {
+		const group = (byDept.get(dept) ?? []).sort((a, b) => {
+			const rankA = a.role === "manager" ? 0 : 1;
+			const rankB = b.role === "manager" ? 0 : 1;
+			return rankA - rankB || a.name.localeCompare(b.name);
+		});
+		lines.push(`${dept}: ${group.map((m) => memberLabel(m, m.name, dups)).join(" · ")}`);
 	}
-	return [...activeLines, ...idleLines].join("\n");
+	return lines.join("\n");
 }
 
 /**
  * 拼出这一轮的 boss 状态块；返回 undefined 表示「这一轮没什么好说的，别注入」。
  */
 export function buildStewardState(input: InjectInput): StewardState | undefined {
-	const { team, statuses } = input;
+	const { team } = input;
 	const members = Object.values(team.members);
-	const running = statuses.filter((s) => s.state === "running").length;
 	const stalled = (input.stalls ?? []).filter(Boolean);
-	const reviewCount = input.pendingReview
-		? [...input.pendingReview.values()].reduce((sum, list) => sum + list.length, 0)
-		: 0;
 
 	if (input.finished) {
 		return {
@@ -266,8 +238,8 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		} else if (!input.planned && input.task) {
 			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
 		}
-	} else if (!input.cancelled && input.planned && running === 0) {
-		next.push("按已确认计划亲自执行或用 create_task 派活；结单或推进步骤调 finish_task，全部结单后调 finish。");
+	} else if (!input.cancelled && input.planned) {
+		next.push("按已确认计划亲自执行或用 create_task 派活；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。");
 	}
 	for (const stall of stalled) next.push(stall);
 	if (next.length === 0 && members.length === 0 && !input.task) return undefined;
@@ -275,8 +247,6 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const lines: string[] = [];
 	const flags = [
 		`team=${members.length}`,
-		`running=${running}`,
-		...(reviewCount > 0 ? [`review=${reviewCount}`] : []),
 		`planned=${input.planned ? "yes" : "no"}`,
 	];
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
@@ -289,7 +259,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	}
 
 	if (members.length > 0) {
-		lines.push(`[TEAM]\n${formatBossTeam(team, statuses, input.tasks ?? new Map(), input.pendingReview)}`);
+		lines.push(`[TEAM]\n${formatBossTeam(team)}`);
 	}
 
 	const plan = (input.plan ?? "").trim();
@@ -304,18 +274,14 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
 
-	const reviewSig = input.pendingReview
-		? [...input.pendingReview.entries()]
-			.sort(([a], [b]) => a.localeCompare(b))
-			.map(([name, ids]) => `${name}:${ids.join(",")}`)
-			.join(";")
-		: "";
+	const rosterSig = [...members]
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}`)
+		.join(",");
 	const scope = [
-		input.cancelled ? "cancelled" : input.planned ? "plan" : "noplan",
+		input.cancelled ? "cancelled" : (input.phase ?? (input.planned ? "confirmed" : "drafting")),
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
-		members.map((m) => `${m.name}:${m.role}`).join(","),
-		statuses.map((s) => `${s.name}:${s.state}:${s.taskId ?? ""}:${visibleNote(s) ?? ""}`).join(","),
-		reviewSig,
+		rosterSig,
 		shortHash(board),
 		shortHash(taskText),
 		shortHash(plan),
@@ -379,12 +345,8 @@ export function visibleTeamMembersFor(member: Member, team: Team): {
 	return { peers, otherManagers: [] };
 }
 
-function formatPeerInline(m: Member, selfName: string, dups: ReadonlySet<string>, byStatus: Map<string, MemberStatus>): string {
-	const st = byStatus.get(m.name);
-	const state = st?.state ?? "idle";
-	const label = memberLabel(m, m.name, dups, selfName);
-	const job = st?.taskId ? `·${st.taskId}` : "";
-	return state === "idle" && !job ? label : `${label} ${state}${job}`;
+function formatPeerInline(m: Member, selfName: string, dups: ReadonlySet<string>): string {
+	return memberLabel(m, m.name, dups, selfName);
 }
 
 function formatMemberTasks(tasks: readonly MemberTaskEntry[]): string {
@@ -441,9 +403,8 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[]): string {
  * 拼出非 boss 成员的 `[STEWARD ACTIVE]` 动态状态块（纯 `[SECTION]` + Current/Next 游标）。
  */
 export function buildMemberState(input: MemberInjectInput): StewardState {
-	const { member, team, statuses, tasks } = input;
+	const { member, team, tasks } = input;
 	const dept = (member.department ?? "").trim();
-	const byStatus = new Map(statuses.map((s) => [s.name, s]));
 	const activeCount = tasks.filter((t) => t.state === "active").length;
 	const reviewCount = tasks.filter((t) => t.state === "pending_review").length;
 
@@ -458,14 +419,15 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const { peers, otherManagers } = visibleTeamMembersFor(member, team);
 	const visibleAll = [...peers, ...otherManagers];
 	const dups = duplicateCodenames(visibleAll);
-	const teamLines: string[] = [`boss: ${input.bossState ?? "idle"}`];
+	// 成员侧 `[TEAM]` 只保留稳定协作名单，不塞 boss 实时态与同事在途态，防止他人回合切换击穿本成员前缀缓存。
+	const teamLines: string[] = ["总协调: boss"];
 	if (peers.length > 0) {
 		const groupLabel = dept || "直属";
-		teamLines.push(`${groupLabel}: ${peers.map((p) => formatPeerInline(p, member.name, dups, byStatus)).join(" | ")}`);
+		teamLines.push(`${groupLabel}: ${peers.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
 	}
 	if (otherManagers.length > 0) {
 		teamLines.push(
-			`其他部长: ${otherManagers.map((m) => `${formatPeerInline(m, member.name, dups, byStatus)}/${m.department}`).join(" | ")}`,
+			`其他部长: ${otherManagers.map((m) => `${formatPeerInline(m, member.name, dups)}/${m.department}`).join(" · ")}`,
 		);
 	}
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
@@ -491,17 +453,13 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 
 	lines.push(formatMemberTasks(tasks));
 
+	// facts 不进 scope：别的成员完工写 facts 时不打断本成员正在跑的缓存前缀，下次接新单/重锚时自然带入最新 facts。
 	const scope = [
 		member.role,
 		dept,
-		input.bossState ?? "idle",
-		visibleAll.map((m) => {
-			const s = byStatus.get(m.name);
-			return `${m.name}:${m.role}:${s?.state ?? "idle"}:${s?.taskId ?? ""}`;
-		}).join(","),
+		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}`).join(","),
 		shortHash(board),
 		shortHash(notes),
-		shortHash(facts),
 		tasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
 	].join("|");
 

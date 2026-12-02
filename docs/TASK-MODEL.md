@@ -18,11 +18,11 @@
 
 boss 与所有成员共用 `LiveContext`（[retention.ts](../src/extension/retention.ts)）在 `context_with_system` 动态注入，**不落盘到 `.jsonl`，上下文里永远只保留 1 份**：
 
-- **boss**：包含 `[PLAN]`、`[TEAM]`（全员）、`[BOARD]`、`[NOW]`。
-- **非 boss 成员**：包含 `[BOARD]`、`[TEAM]`（按角色裁剪）、`[NOTES]`/`[FACTS]`（有则显示）、`[TASKS]`。
+- **boss**：包含 `[GOAL]`、稳定编制 `[TEAM]`（全员，不含实时忙闲/工具名/在途工单）、`[TASKS]`（计划游标）、`[BOARD]`、`[NOW]`；实时忙闲与在途/待验收工单按需调 `get_task()`。
+- **非 boss 成员**：包含 `[BOARD]`、稳定协作名单 `[TEAM]`（按角色裁剪，不含 boss 与同事实时态）、`[NOTES]`/`[FACTS]`（有则显示）、`[TASKS]`。
   - `[TEAM]` 可见范围：
     - **部长**：`boss` + 本部门全员 + 其他所有部门的部长；
     - **部门内普通成员**：`boss` + 本部门全员；
     - **直属 boss 成员**：`boss` + 其他直属成员 + 所有部门的部长。
-  - **重锚时机**：新增任务、任务状态变更或结单、`board.md` 变更、可见团队成员增删或粗粒度状态变更时，删除旧位置老块并在最新消息之后插入新块；同一 run 内的工具调用与瞬态工具名切换保持冻结以命中 Prompt Cache。
+  - **重锚时机**：`LiveContext` 在慢变 scope 未变时跨轮原地冻结（`agent_settled` 不再无条件清锚），仅在新增/结单本成员任务、计划步骤推进、`board.md` 或个人笔记变更、团队编制增删、卡死告警、压缩或切换分支时，删除旧位置老块并在最新消息之后插入新块，避免后台成员忙闲翻转或工具切换击穿 GPT/OpenAI 前缀缓存。
   - 派活时不再向正文重复拼接 `board`、`notes` 或 `facts`，由状态块直接读取最新状态。

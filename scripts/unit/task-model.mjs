@@ -1194,15 +1194,16 @@ await check("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态�
 			`推进后游标应移到 step-2/step-3：\n${s2.state}`);
 		assert(s2.scope !== s1.scope, "推进步骤后 scope 应变化以触发重锚");
 
-		// 3) 派一条成员工单并完工进入 pending_review：boss 的 [TEAM] 应标出 review=1 与 pending_review
+		// 3) 派一条成员工单并完工进入 pending_review：boss 状态块保持缓存稳定（不重锚），实时待验收由 get_task() 拉取
 		const t1 = await rt.createTask("阿岩", "检查边界条件");
 		await rt.settlePending(2000);
 		const s3 = rt.stewardState();
-		assert(s3.state.includes("review=1") && s3.state.includes(`pending_review: ${t1.taskId}`),
-			`boss 状态块应提示待验收工单：\n${s3.state}`);
+		assert(s3.scope === s2.scope && s3.state === s2.state, `成员工单进入 pending_review 不应击穿 boss 状态块缓存：\n${s3.state}`);
 
-		// 4) get_task() 拉取完整计划 + 工单列表，及按 taskId 查单条详情
+		// 4) get_task() 拉取全员实时状态 + 完整计划 + 工单列表，及按 taskId 查单条详情
 		const fullAll = rt.getTaskText();
+		assert(fullAll.includes("[TEAM STATUS]") && fullAll.includes(`pending_review: ${t1.taskId}`),
+			`get_task() 应返回全员实时状态与待验收工单：\n${fullAll}`);
 		assert(fullAll.includes("[x] step-1") && fullAll.includes("[ ] step-4 · 全量单测") && fullAll.includes(t1.taskId),
 			`get_task() 应返回完整步骤与成员工单：\n${fullAll}`);
 		const step2Detail = rt.getTaskText({ taskId: "step-2" });

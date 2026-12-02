@@ -37,7 +37,7 @@ await check("M13：status json 里不留命令原文，只留工具名", () => {
 	assert((tracker.get("w1")?.currentTool ?? "").includes("curl"), "内存里应当保留可读命令（面板显示用）");
 });
 
-await check("M13：注入块里只有工具名，没有参数", () => {
+await check("M13：注入块不泄漏工具参数与实时工具态", () => {
 	const { buildStewardState } = injectModule;
 	const team = fixtureTeam();
 	// fixtureTeam 里没有 w1，先补一个，否则这一行根本不会被渲染（断言就成了空转）。
@@ -60,7 +60,8 @@ await check("M13：注入块里只有工具名，没有参数", () => {
 	});
 	assert(!built.state.includes("sk-secret-123"), `注入块泄漏了命令参数：${built.state}`);
 	assert(!built.state.includes("export TOKEN"), "注入块不该带命令原文");
-	assert(built.state.includes("bash"), "工具名本身要留着（否则看不出谁在干什么）");
+	assert(!built.state.includes("正在 bash"), `注入块不再包含瞬态工具名以保前缀缓存：${built.state}`);
+	assert(built.state.includes("阿岩(worker)"), `注入块仍应展示稳定花名册：${built.state}`);
 });
 
 // ---------------------------------------------------------------- M9：窄终端不超宽

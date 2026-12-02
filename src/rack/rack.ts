@@ -113,7 +113,8 @@ function createMemberContextExtension(name: string) {
 			}
 			return { messages };
 		});
-		pi.on("agent_settled", () => memberLive.clear(name));
+		// 不在 agent_settled 无条件 clear：状态块只含慢变结构与本成员任务，跨轮原地冻结保住前缀缓存；
+		// 接新单/结单/写笔记/改黑板通过 reanchor 或 scope 变化触发重锚，压缩或切分支仍清理。
 		pi.on("session_compact", () => memberLive.clear(name));
 		pi.on("session_tree", () => memberLive.clear(name));
 	};

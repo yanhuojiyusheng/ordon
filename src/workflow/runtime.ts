@@ -770,7 +770,7 @@ export class StewardRuntime {
 	setBossState(state: string): void {
 		if (this.bossLiveState === state) return;
 		this.bossLiveState = state;
-		this.broadcastMemberContexts(false);
+		// boss 实时态不再写入成员 `[TEAM]` 与 scope，避免 boss 每轮开停都向全员广播并击穿成员缓存。
 	}
 
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
