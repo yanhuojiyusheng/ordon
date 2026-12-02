@@ -238,18 +238,14 @@ function drawTopNodes(
 	const bodyRows = Math.max(0, bossCard.h - 2);
 	if (bodyRows === 0) return;
 
-	// 当有 pendingHint 占了右上角时，把状态放进第一行；或有工具调用时显示工具行。
+	// 当有 pendingHint 占了右上角时，把状态放进第一行；不在卡片顶部重复展示当前工具（正文区已展示）。
 	let rowOffset = 0;
-	if ((boss.currentTool || boss.pendingHint) && bodyRows >= 2) {
-		const parts: string[] = [];
-		if (boss.pendingHint) parts.push(stateText);
-		if (boss.currentTool) parts.push(`${palette.icons.tool} ${boss.currentTool}`);
-		const line = parts.join("  ");
+	if (boss.pendingHint && bodyRows >= 2) {
 		canvas.drawText(
 			innerX,
 			bossCard.y + 1,
-			line,
-			boss.currentTool ? palette.style("accent") : stateStyle,
+			stateText,
+			stateStyle,
 			innerW,
 			true,
 			palette.ascii,
@@ -444,8 +440,7 @@ function drawMemberCard(
 
 		const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
 		const mgrTag = card.isManager ? `${palette.icons.manager} ` : "";
-		const toolStr = member.currentTool ? ` ${palette.icons.tool}${member.currentTool}` : "";
-		const head = `${icon} ${mgrTag}${member.codename}·${roleLabel(member.role)}${toolStr}`;
+		const head = `${icon} ${mgrTag}${member.codename}·${roleLabel(member.role)}`;
 		const headStyle: CellStyle = flash
 			? { ...deptBorder, bold: true, inverse: true }
 			: selected
@@ -505,15 +500,13 @@ function drawMemberCard(
 	const innerW = Math.max(1, w - 4);
 	if (h < 3) return;
 
-	// 行 1：状态 + 时长 + 当前工具。
+	// 行 1：状态 + 时长（不再在顶部重复显示工具调用，正文区已有工具记录）。
 	const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
 	const durStr = memberDuration(member, state.now);
 	let statusLine = `${icon} ${stVis.label}`;
 	if (durStr) statusLine += ` ${durStr}`;
 	if (member.state === "waiting" && member.pendingReplies?.length) {
 		statusLine += ` 等${member.pendingReplies.length}回执`;
-	} else if (member.currentTool) {
-		statusLine += ` ${palette.icons.tool} ${member.currentTool}`;
 	} else if (member.note && (member.state === "stuck" || member.state === "dead" || member.state === "interrupted")) {
 		statusLine += ` ${member.note}`;
 	}

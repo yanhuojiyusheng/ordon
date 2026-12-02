@@ -336,6 +336,9 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		}
 		const plain = lines.map((l) => stripTerminalSequences(l)).join("\n");
 		assert(plain.includes("BOSS") && plain.includes("小规"), `${w}x${h} 应渲染出 boss 与成员`);
+		if (w >= 60) {
+			assert(!plain.includes("⚙ talk") && !plain.includes("⚙ bash"), `${w}x${h} 卡片顶部不应再重复显示当前工具`);
+		}
 	}
 
 	// 详情页与帮助浮层。
