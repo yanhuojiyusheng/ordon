@@ -39,7 +39,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
 /steward plan                   # 看当前草案 / 已确认计划的完整正文（计划太长时看这个）
-/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId|--all>
+/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId|--all> / prune
 /steward logs [行数|clear]      # 查看（或清空）全局崩溃日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
 /steward exit                   # 退出模式（boss 空闲时按一次 esc 也能退；boss 忙时第一下只中断本轮，再按退出）
 ```
@@ -131,10 +131,11 @@ manager 派的就回到这个 manager 的会话（头行写「汇总后上报 bo
 worker A：.pi/steward/worktrees/<任务 A>/（从当前分支切出）
 worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
   ↓ 两人各自完成后，回执带 [worktree] 路径，boss 可直接调 worktree 工具或手动命令验收
-worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff 并本地合并或丢弃（不主动 push）
+worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直接审 diff 并本地合并、丢弃或安全清理失效 worktree（不主动 push）
 /steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
 /steward worktree merge <taskId>    # 合回登记的基线分支，成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
+/steward worktree prune             # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支，不碰脏/未合入目录
 ```
 
 - **已完成事实自动共享与去重注入**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/facts.json`，后续或并行派活自动通过 `<steward-facts>` 带给其他成员（含待合并 worktree 分支标记；合入后自动清除标注并刷新 `.pi/steward/map.md` 代码骨架，新开任务自动清空）。长驻成员连续接活时，未变化的 `<steward-board>` / `<steward-notes>` / `<steward-facts>` 自动替换为一行轻量占位标记而非全文重复注入；`notes/<name>.md` 自动限制长度并裁切最早条目；跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
@@ -178,20 +179,21 @@ worktree({ action: "show" | "merge" | "drop", taskId })  # boss 直接审 diff �
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `create_task` / `finish_task` / `talk` / `codemode`） | 调研、出编制计划、组建团队、亲自执行或派活、验收结单并交付 |
-| manager（部长） | read/grep/find/ls/bash/codemode + hire/fire/create_task/finish_task/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可给本部门或其他部长 `create_task` / `finish_task`；可与 boss、本部门及其他部长 `talk` |
+| boss | 前台会话，全套工具（含 `propose_plan` / `create_task` / `get_task` / `finish_task` / `worktree` / `talk` / `codemode`） | 调研、出编制计划、组建团队、亲自执行或派活、验收结单、合入并交付 |
+| manager（部长） | read/grep/find/ls/bash/codemode + hire/fire/create_task/get_task/finish_task/worktree/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可给本部门或其他部长 `create_task` / `finish_task`；可用 `worktree` 查看/清理本部门隔离目录（无 `merge`）；可与 boss、本部门及其他部长 `talk` |
 | worker | read/write/edit/grep/find/bash/ls/codemode/talk/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `report` 交卷 |
 | reviewer | read/grep/find/ls/bash/codemode/talk/report/wait | 只读 + 跑测试，**没有写权限**；可随时 `report({ to: "boss" })` 越级 |
 | planner | read/grep/find/ls/codemode/talk/report/wait | 只读出计划；可随时 `report({ to: "boss" })` 越级 |
 
 - **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `propose_plan` / `hire` / `finish` 标为 `model-only` 禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
-- manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker。
+- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 与 `manager` 的 `bash` 默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
+- manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker；`manager` 另持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`），主分支 `merge` 仍专属于 boss。
 
 ### 只读是约定，不是沙箱（已接受的风险）
 
 员工会话从 Pi 的扩展配置加载 Bili（`billion-context`）后，可使用 `compress`、`decompress`、`search_context` 等已注册的上下文工具。未加载 Bili 时沿用角色工具表。通过 rack 协议显式指定的工具清单优先。
 
-`reviewer` 与 `manager` 的工具白名单里**有 `bash`**，而 `bash` 能跑 `printf >> file`、`git checkout`、`rm`——所以「只读」只是**角色约定**（工具表 + prompt），**不是文件系统层面的强制**。任何能让它们跑起命令的提示词注入，都可能让它们改到文件。
+`reviewer` 与 `manager` 的工具白名单里**有 `bash`**，虽在 Linux + `bwrap` 可用环境下默认开启了 `readonlySandbox` 内核只读挂载兜底，但在非 Linux、未装 `bwrap` / 禁用 user namespace 或设 `"readonlySandbox": false` 时，`bash` 仍能跑 `printf >> file`、`git checkout`、`rm`——在这些降级场景下「只读」仍是**角色约定**（工具表 + prompt），**不是文件系统层面的强制**。任何能让它们跑起命令的提示词注入，都可能让它们改到文件。
 
 我们**故意**保留 `bash`：审查需要跑测试、看 git 历史、读构建产物，去掉它审查就只剩看代码。接受这个风险的后果与建议：
 
@@ -279,14 +281,20 @@ fire({ names: ["w1", "w2"] })
 
 | 工具 | 作用 |
 | --- | --- |
-| `hire({ members: [...] })` | 批量招人；整批只审批一次。需要审批时先持久化申请，再自动弹窗。首批入册后才放行实施 |
+| `propose_plan({ members, steps, acceptance })` | 提交团队编制与实施计划请用户确认；计划确认前硬拦修改文件、招人与派活 |
+| `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
-| `talk({ target, text })` | 派活。**立刻返回 taskId 不阻塞**；报告写到 `.pi/steward/reports/<taskId>.md`，结果以 `[reply from <codename>]` 回到派活人（boss 派的回对话，manager 派的回主管会话） |
+| `create_task({ target, text, ... })` | 正式派活（生成 `taskId` 并挂入目标 `[TASKS]`）；支持附带 `files`/`context`/`boundaries`/`verify`/`isolate`，立刻返回不阻塞 |
+| `get_task({ taskId?, section? })` | 拉取全员实时忙闲、在途/待验收工单或完整编制计划详情 |
+| `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单（或推进 boss 计划步骤 `step-N`）；结单或取消后提示清理失效 worktree |
+| `talk({ target, text })` | 与任意成员非阻塞对话、催办或按 `taskId` 打回返工；不建新工单、不阻塞串行队列 |
+| `worktree({ action, taskId? })` | 查看（`list`/`show`）、本地合并（`merge`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
 | `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 15 分钟兜底唤醒并附在途进度快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |
 | `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
 | `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
+| `finish({ summary? })` | 全部任务结单且有已确认计划后正式收尾（可选附简短总结） |
 
 成员侧另有 `report({ text, to?, kind? })`：默认交给直属上级；长任务阶段性发现或里程碑传 `kind: "progress"`（非打断投递、空闲立即唤醒），硬阻塞/重大风险用默认 `kind: "blocker"`（高优唤醒）；`to: "boss"` 只有 `reviewer` / `planner` 能真越级，其他角色照样逐级走。
 
@@ -329,7 +337,7 @@ docs: 阿岩(worker) · 小满(reviewer)
   team.json             # 花名册、部门索引和累计用量，revision 与 tombstones 记录状态转换
   approval.json        # 待批申请及其终态
   worktree-index/      # 待验收工作树的任务编号、基线分支和提交
-  tasks.json           # 未完成的派活、原 Pi 会话和工作目录
+  tasks.json           # 统一任务真相源（version=2：未结单任务、状态、交付正文与在途运行快照，自动兼容迁移旧 assigned-tasks.json）
   status/<name>.json    # 每成员状态
   reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
   metrics.jsonl         # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
@@ -337,7 +345,7 @@ docs: 阿岩(worker) · 小满(reviewer)
   handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
   sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl，
                         # 若名字本身与代次同形（如成员 a.2）会让位到 <name>/<代次>.jsonl
-  config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时/roleModels/roleThinking
+  config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时/roleModels/roleThinking/codemode/readonlySandbox
 
 .pi/steward-locks/      # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```
@@ -353,7 +361,7 @@ pnpm install --frozen-lockfile
 pnpm check          # 类型检查、lint、单测、文档断言
 pnpm typecheck      # tsc --noEmit
 pnpm lint           # Biome 检查 src/ 和 scripts/ 中的 TypeScript 和 JavaScript
-pnpm unit           # 单测与本地 rack 集成检查
+pnpm unit           # 单测与本地 rack 集成检查（支持按域筛选：pnpm unit worktree authz）
 pnpm check:docs     # 文档断言
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
 pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
@@ -361,7 +369,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-单测按功能域放在 [`scripts/unit/`](scripts/unit/)，由 `scripts/unit.mjs` 按清单执行。新增功能域时也要更新 runner 清单。每条用例都被 `await`，异步失败照样计入失败。构建目录按运行隔离，runner 会核对「源码注册了几条 vs 实际跑了几条」。`PI_UNIT_SELF_FAIL=1 pnpm unit` 可验证失败能传递为非零退出码。需要模型响应的单测使用本地夹具。
+单测按功能域放在 [`scripts/unit/`](scripts/unit/)，由 `scripts/unit.mjs` 按清单执行（也可传 `node scripts/unit.mjs <suite...>` 只跑指定功能域，如 `pnpm unit worktree`）。新增功能域时也要更新 runner 清单。每条用例都被 `await`，异步失败照样计入失败。构建目录按运行隔离，runner 会核对「源码注册了几条 vs 实际跑了几条」。`PI_UNIT_SELF_FAIL=1 pnpm unit` 可验证失败能传递为非零退出码。需要模型响应的单测使用本地夹具。
 
 [CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
 

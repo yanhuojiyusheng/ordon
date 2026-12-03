@@ -752,7 +752,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|clear；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|logs|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);

@@ -284,3 +284,25 @@ await check("/steward worktree prune 子命令安全触发清理并汇总提示"
 	assert(notes.some((n) => n.text.includes("已清理 1 项无效 worktree") && n.level === "info"), `应通知清理结果：${JSON.stringify(notes)}`);
 });
 
+await check("unit runner：支持按功能域筛选并准确对账条数，未知域直接失败", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const { buildDir } = await import("./lib/context.mjs");
+	const filtered = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "authz"], {
+		cwd: root,
+		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir },
+		encoding: "utf8",
+	});
+	assert(filtered.includes("6 项全部通过"), `单域过滤 authz 应只跑 6 条并对账通过：${filtered}`);
+	let unknownFailed = false;
+	try {
+		execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "no-such-suite"], {
+			cwd: root,
+			env: { ...process.env, STEWARD_UNIT_BUILD: buildDir },
+			encoding: "utf8",
+			stdio: "pipe",
+		});
+	} catch (error) {
+		unknownFailed = (error.status ?? 0) !== 0 && String(error.stderr ?? "").includes("未知测试域");
+	}
+	assert(unknownFailed, "传入未知测试域必须非零退出并提示可用列表");
+});

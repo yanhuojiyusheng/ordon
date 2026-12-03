@@ -10,8 +10,8 @@
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `create_task` / `finish_task` / `talk` / `codemode`） | 调研、组建团队、亲自执行或分工派活、验收结单并交付 |
-| manager（部长） | read/grep/find/ls/bash/codemode + create_task/finish_task/talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收活拆派本部门或跨部联系其他部长、验收结单并向上汇报 |
+| boss | 前台会话，全套工具（含 `propose_plan` / `create_task` / `get_task` / `finish_task` / `worktree` / `talk` / `codemode`） | 调研、组建团队、亲自执行或分工派活、验收结单、合入并交付 |
+| manager（部长） | read/grep/find/ls/bash/codemode + create_task/get_task/finish_task/worktree/talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收活拆派本部门或跨部联系其他部长、验收结单、清理本部门无效 worktree 并向上汇报 |
 | worker | read/write/edit/grep/find/bash/ls/codemode + talk/report/wait | 干活；部门内只可 `talk` 本部门同事与部长（禁止 `talk` boss），做完走 `report(kind="done")` |
 | reviewer | read/grep/find/ls/bash/codemode + talk/report/wait | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由，可越级 `report` 给 boss |
 | planner | read/grep/find/ls/codemode + talk/report/wait | 只读出计划；**可越级上报**给 boss（绕过 manager） |
@@ -23,7 +23,7 @@
   主管离任后，原主管派出的任务回执归原部门交接。没有部门可交接时，回执回到 boss。
 - rack 根据 Pi 加载后的扩展清单识别 `billion-context`，在角色工具表上额外放行该扩展已注册的上下文工具。协议显式指定的工具清单优先。
 - **角色与成员级模型/思考强度分层**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 合并（项目优先，`roleModels` / `roleThinking` 按角色合并并支持 `""` / `null` 清除全局覆盖），`hire` 与 `team.json` 支持单人 `model` / `thinkingLevel` 覆盖（支持 `provider/id`、裸 `id` 与尾部 `:thinking` 后缀）。未单独配置模型的成员默认跟随前台 boss 当前模型与思考强度，并在 `model_select` / `thinking_level_select` 切换后于下次派活前平滑重绑；rack 经 `ModelRuntime` 校验模型与凭证，未命中或无凭证时回退 Pi 默认模型并发出 warning 日志事件，不阻断任务执行。
-- **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，而 `bash` 能改文件，所以工具表只表达「按职责不该改」，不构成强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
+- **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，Linux + `bwrap` 可用环境默认通过 `config.readonlySandbox = true` 对只读成员的 `bash` 套 `--ro-bind / / --tmpfs /tmp` 内核只读挂载；但在非 Linux、未安装 `bwrap`、禁用 user namespace 或显式设 `"readonlySandbox": false` 时退回角色约定，不构成跨平台强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
 - 协作原语与成员动态状态块见 [`docs/TASK-MODEL.md`](TASK-MODEL.md)：`create_task` 正式派活、`finish_task` 统一验收结单、`talk` 非阻塞对话、`report` 向上汇报与交卷（`kind: "progress" | "blocker" | "done"`）。越级上报（`report({ to: "boss", text, kind? })`）默认给 reviewer / planner（`canEscalate`）；部门内普通 worker 仅在 `severity: "critical"` 且附非空 `reason` 时允许越级上报并抄送本部门部长。`kind: "progress"` 以 `[progress from <codename>] (… · 仍在执行中)` 非打断投递（上级空闲/等待时立即唤醒，不打断正在进行的回合），默认 `kind: "blocker"` 走高优打断。所有成员与 boss 共用 `LiveContext` 单块尾部重锚机制承载最新 `[BOARD]` / `[TEAM]` / `[TASKS]`（仅 boss 含 `[PLAN]`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。
 
@@ -52,7 +52,8 @@
 - 任务编号、路径、基线分支及提交保存在 `worktree-index/`，启动后按 Git 工作树恢复。旧记录缺少可信基线时仍可查看。`clear` 会保留尚待验收的工作树。
 - checkout 锁分两层：前台派活持共享锁，rack 拿到目录后再持一份，`merge`/`drop` 要独占。前台退出不影响 rack 持有的锁，另一个实例也不能动正在使用的目录。
 - 冲突：**不 abort**，worktree、分支与主目录里的冲突标记都保留，`conflicting` 列出冲突文件给回执。
-- 入口：boss 的 `/steward worktree list|show|merge|drop`。
+- 入口：boss 的 `worktree` 工具 / `/steward worktree list|show|merge|drop|prune`；部长持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`，严禁跨部门与 `merge`），并在 `finish_task` 后按提示清理失效 worktree。
+- 统一任务账本：`.pi/steward/tasks.json`（version=2）通过 `TaskStore` 作为唯一任务真相源统一管理未结单任务与在途运行快照 `run`，并自动兼容迁移旧 `assigned-tasks.json`。
 - 回执投递：回给主管的回执走 `pool.insert`（followUp），空闲主管会立刻醒来汇总；`pool.say` 只写不醒，用它会让人误以为回执丢了。
 
 为什么不是「写任务就隔离」：多一份 checkout 有代价（成员看不到主目录的新提交、多一份要清理的目录），单人/串行时它只降低效率。
@@ -183,4 +184,4 @@ boss 的权力边界分两层：
 
 ## 不在本轮范围
 
-给每条聊天消息加左右竖线（会破坏 markdown，且 chatContainer 是私有字段）、`/steward log`、`/steward pause`、`/steward tell`、reviewer 自动必审。
+给每条聊天消息加左右竖线（会破坏 markdown，且 chatContainer 是私有字段）、`/steward log`、`/steward tell`、reviewer 自动必审。

@@ -116,9 +116,43 @@ const domainFiles = readdirSync(new URL("./unit/", import.meta.url)).filter((nam
 if (domainFiles.length !== suites.length || domainFiles.some((name) => !suites.includes(name))) {
 	throw new Error("单测 runner 的功能域清单与 scripts/unit/ 不一致");
 }
-for (const suite of suites) await import(`./unit/${suite}`);
+const rawFilters = process.argv.slice(2).filter((arg) => arg !== "--skip-build");
+const requestedSuites = rawFilters.map((arg) => (arg.endsWith(".mjs") ? arg : `${arg}.mjs`));
+const unknownFilters = requestedSuites.filter((name) => !suites.includes(name));
+if (unknownFilters.length > 0) {
+	console.error(`未知测试域：${unknownFilters.join(", ")}\n可选：${suites.map((s) => s.replace(/\.mjs$/, "")).join(", ")}`);
+	process.exit(1);
+}
+const selectedSuites = requestedSuites.length > 0 ? suites.filter((s) => requestedSuites.includes(s)) : suites;
+for (const suite of selectedSuites) await import(`./unit/${suite}`);
 
 const { state, check, assert, statusModule, visibleWidth } = await import("./unit/lib/context.mjs");
+
+function finishUnitRun(targetSuites, includeRunnerChecks) {
+	const { passed, failed } = state;
+	const source = [
+		...(includeRunnerChecks ? [import.meta.url] : []),
+		...targetSuites.map((suite) => new URL(`./unit/${suite}`, import.meta.url)),
+	].map((file) => readFileSync(new URL(file), "utf8")).join("\n");
+	const registered = (source.match(/^\s*await check\(/gm) ?? []).length;
+	const executed = passed + failed;
+	const selfFail = includeRunnerChecks && process.env.PI_UNIT_SELF_FAIL === "1" ? 1 : 0;
+	console.log();
+	if (executed !== registered + selfFail) {
+		console.log(`FAIL  条数对不上：源码注册 ${registered} 条，实际跑了 ${executed} 条（差 ${executed - registered - selfFail}）`);
+		process.exit(1);
+	}
+	if (failed > 0) {
+		console.log(`${passed} 项通过，${failed} 项失败`);
+		process.exit(1);
+	}
+	console.log(`${passed} 项全部通过`);
+	process.exit(0);
+}
+
+if (requestedSuites.length > 0) {
+	finishUnitRun(selectedSuites, false);
+}
 
 // M14：条数必须和实际执行数一致。
 // 静态数自己源码里注册了几条，跟「跑了几条」对账 —— 少一条就说明有人忘了 await
@@ -152,19 +186,4 @@ await check("L4：状态锁的回调必须是同步的（async 一 await 就提�
 	}
 });
 
-const { passed, failed } = state;
-const source = [import.meta.url, ...suites.map((suite) => new URL(`./unit/${suite}`, import.meta.url))]
-	.map((file) => readFileSync(new URL(file), "utf8")).join("\n");
-const registered = (source.match(/^\s*await check\(/gm) ?? []).length;
-const executed = passed + failed;
-const selfFail = process.env.PI_UNIT_SELF_FAIL === "1" ? 1 : 0;
-console.log();
-if (executed !== registered + selfFail) {
-	console.log(`FAIL  条数对不上：源码注册 ${registered} 条，实际跑了 ${executed} 条（差 ${executed - registered - selfFail}）`);
-	process.exit(1);
-}
-if (failed > 0) {
-	console.log(`${passed} 项通过，${failed} 项失败`);
-	process.exit(1);
-}
-console.log(`${passed} 项全部通过`);
+finishUnitRun(selectedSuites, true);
