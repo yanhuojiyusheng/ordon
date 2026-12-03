@@ -169,3 +169,72 @@ await check("FIRE 身份③：正常 fire 只摘自己那一位，其他暂停�
 		dispose(f);
 	}
 });
+
+// ---------------------------------------------------------- ④ 部门解散
+await check("FIRE 身份④：部门解散也要摘净暂停条目（三源全清），同名重招不被旧快照影响", async () => {
+	const f = makeRuntime("suspend", [
+		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+	]);
+	try {
+		// w1 带一条在途工单（进 `pausedTasks`），w2 是 talk-only（进 `pausedTalkMembers`）。
+		let aborted = false;
+		f.runtime.pool.runTask = async (_member, _text, _timeout, signal) => {
+			await new Promise((resolve) => {
+				if (signal?.aborted) return resolve("aborted");
+				signal?.addEventListener("abort", () => resolve("aborted"), { once: true });
+			});
+			aborted = true;
+			return { status: "failed", error: "cancelled" };
+		};
+		const task = await f.runtime.createTask("w1", "改 hooks 防抖（部门解散前）");
+		const entered = Date.now();
+		while (!f.runtime.pending.has(task.taskId) && Date.now() - entered < 2_000) await tick(10);
+		assert(f.runtime.pending.has(task.taskId), "暂停前这条工单应在 pending 里");
+		f.runtime.tracker.begin("w2");
+		await tick(10);
+		const paused = await f.runtime.pauseWork("部门解散前");
+		assert(paused.ok, `暂停应成功：${paused.message}`);
+		assert(aborted, "暂停应收掉在跑的回合");
+		assert(f.runtime.pausedTasks.some((entry) => entry.target === "w1"), `w1 的工单应进暂停快照：${JSON.stringify(f.runtime.pausedTasks)}`);
+		assert(f.runtime.pausedTalkMembers.includes("w2"), `w2 应进 talk-only 暂停名单：${JSON.stringify(f.runtime.pausedTalkMembers)}`);
+		assert(f.runtime.hasPausedTasks() === true, "暂停后应当有「待恢复的工作」");
+		assert(f.runtime.pausedTarget("w1") === true, "暂停后 w1 必须被判为暂停身份");
+
+		// 解散整个部门：成员整批摘出花名册，暂停条目必须跟着走。
+		const dissolved = await f.runtime.suspendDepartment("core");
+		assert(dissolved.ok, `解散部门应成功：${dissolved.message}`);
+		assert(f.runtime.members().length === 0, `core 成员应全部暂离：${f.runtime.members().join(",")}`);
+		assert(
+			f.runtime.hasPausedTasks() === false,
+			`部门解散后 hasPausedTasks 必须为 false（否则面板永远挂着「有暂停的工作待恢复」）：${JSON.stringify({
+				pausedTasks: f.runtime.pausedTasks,
+				talk: f.runtime.pausedTalkMembers,
+				retry: [...f.runtime.retryMembers],
+			})}`,
+		);
+		assert(
+			f.runtime.pausedTasks.length === 0,
+			`部门解散后 pausedTasks 必须摘净（否则 resume 会一直等一个已经不在册的人）：${JSON.stringify(f.runtime.pausedTasks)}`,
+		);
+		assert(
+			f.runtime.pausedTalkMembers.length === 0,
+			`部门解散后 pausedTalkMembers 必须摘净：${JSON.stringify(f.runtime.pausedTalkMembers)}`,
+		);
+		assert(f.runtime.retryMembers.size === 0, `部门解散后 retryMembers 必须摘净：${JSON.stringify([...f.runtime.retryMembers])}`);
+		assert(f.runtime.pausedTarget("w1") === false, "部门解散后原成员不该再被判为暂停身份");
+
+		// 同名重招（第 2 代）：旧快照已摘净，新代不该被任何残留牵连。
+		const disk = loadTeam(f.paths);
+		hireMembers(disk, f.paths, [{ name: "w1", codename: "阿一", role: "worker", department: "ops" }]);
+		saveTeam(f.paths, disk);
+		const reborn = loadTeam(f.paths).members.w1;
+		assert(reborn?.generation === 2, `同名重招应拿第 2 代，实际 ${JSON.stringify(reborn?.generation)}`);
+		f.runtime.reload();
+		assert(f.runtime.pausedTarget("w1") === false, "同名重招的新代不该继承旧代的暂停身份");
+		assert(f.runtime.hasPausedTasks() === false, "同名重招后仍不该有「待恢复的工作」（旧代条目已被摘净）");
+	} finally {
+		dispose(f);
+	}
+});

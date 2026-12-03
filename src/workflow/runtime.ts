@@ -35,7 +35,7 @@ import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } f
 import { writeRepoSkeleton } from "./repo-map.js";
 import { appendBoundedNote, type SnapshotMemory } from "./report.js";
 import { DeliveryController } from "./runtime-delivery.js";
-import { RosterController } from "./runtime-roster.js";
+import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
 import { TaskController } from "./runtime-tasks.js";
 import {
 	hasVisibleText,
@@ -1263,8 +1263,18 @@ export class StewardRuntime {
 		return this.roster.recalls();
 	}
 
-	suspendDepartment(department: string, note = ""): Promise<{ ok: boolean; message: string; archive?: string }> {
-		return this.roster.suspendDepartment(department, note);
+	async suspendDepartment(department: string, note = ""): Promise<{
+		ok: boolean;
+		message: string;
+		archive?: string;
+		targets?: readonly StoppedTargetIdentity[];
+	}> {
+		// 同 `fire`：部门解散会把成员整批摘出花名册，他们名下的暂停条目（`pausedTasks`/`pausedTalkMembers`/
+		// `retryMembers`）必须按「人 + 代次」一起摘掉，否则 `hasPausedTasks()` 会一直为真、
+		// 面板上永远挂着「有暂停的工作待恢复」，`resume` 也永远在等这些已经不在册的人。
+		const result = await this.roster.suspendDepartment(department, note);
+		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
+		return result;
 	}
 
 	recall(target: string, options: { department?: boolean } = {}): Promise<{ ok: boolean; message: string }> {

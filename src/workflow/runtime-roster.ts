@@ -906,7 +906,13 @@ export class RosterController {
 		}));
 	}
 
-	async suspendDepartment(department: string, note = ""): Promise<{ ok: boolean; message: string; archive?: string }> {
+	async suspendDepartment(department: string, note = ""): Promise<{
+		ok: boolean;
+		message: string;
+		archive?: string;
+		/** 成功时带上**本次实际被摘出花名册**的那几位（`name` + 停活前那一刻的代次）；失败时没有。 */
+		targets?: readonly StoppedTargetIdentity[];
+	}> {
 		this.host.reload();
 		const dept = this.host.team.departments.find((d) => d.name === department);
 		if (!dept) return { ok: false, message: `没有部门「${department}」` };
@@ -941,7 +947,7 @@ export class RosterController {
 			// 只算不写：同 fire，落盘在 finish 回调里。
 			return this.collectArchive(member, "suspend", firedAt, deadline);
 		});
-		return this.stopMemberWork(names, (stopped, assigned, _targets) => {
+		return this.stopMemberWork(names, (stopped, assigned, targets) => {
 			let fired: Member[] = [];
 			let manager: string | undefined;
 			const cleanup = this.commitRosterChange((disk) => {
@@ -991,8 +997,11 @@ export class RosterController {
 			this.host.broadcastMemberContexts(false);
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
+			// 同 fire：回交身份给调用方去摘暂停快照。三是「停活前那一份花名册上真正下手的几位」，
+			// 调用方若自己按部门名去 `locate`，两次定位在代号改派窗口里会分叉、摘掉别人的条目。
 			return {
 				ok: true,
+				targets,
 				message: [
 					`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
 					`归档：${archive}`,
