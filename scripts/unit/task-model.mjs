@@ -789,7 +789,9 @@ await check("task-model/bug6-lock-conflict-mainwriter：prepareTaskWorkspace 账
 		const t1 = await rt.createTask("w1", "首单主目录写任务");
 		writeFileSync(paths.tasks, "{corrupt-json", "utf8");
 		await rt.settlePending(2000);
-		assert(existsSync(t1.reportPath), "失败任务应正常收尾写报告");
+		// 账本读坏 ⇒ 本次交付不结算：正式报告一个字节都不写（不能再让未结算的回合去覆写已有报告）；
+		// 这条用例真正要守的是下面的 mainWriter 回滚。
+		assert(!existsSync(t1.reportPath), "账本读坏时本轮不得写正式报告（未结算）");
 
 		// 恢复 tasks.json，立刻派给 w2：如果 mainWriter 未回滚，w2 会永久卡死。
 		writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks: [] }), "utf8");

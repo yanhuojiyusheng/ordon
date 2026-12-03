@@ -20,7 +20,7 @@ import type { PlanState } from "./plan-state.js";
 import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
-import type { TaskRunSnapshot, TaskStore, UnifiedTaskRecord } from "./task-store.js";
+import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
 import type { WaitBarrierManager } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -244,8 +244,9 @@ export interface RuntimeHost {
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
-		options?: { strict?: boolean },
-	): T;
+		// `closing` 只能由 host 注入（进程关闭=不落盘也不告警），调用方不得覆盖。
+		options?: Omit<TaskStoreMutateOptions, "closing">,
+	): TaskStoreMutation<T>;
 	assignedTasksOf(name: string): AssignedTaskRecord[];
 	releaseWorktree(member: string): Promise<void>;
 	worktreeList(): WorktreeRecord[];

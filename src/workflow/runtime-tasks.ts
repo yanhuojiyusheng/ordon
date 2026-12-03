@@ -35,7 +35,7 @@ import {
 	type StoredTask,
 	type TaskStart,
 } from "./task-journal.js";
-import { toRunSnapshot } from "./task-store.js";
+import { toRunSnapshot, type TaskStoreMutateOptions, type TaskStoreMutation } from "./task-store.js";
 import {
 	diffWorkingTreeSnapshot,
 	inspectWorktreeValidity,
@@ -73,14 +73,24 @@ export class TaskController {
 		this.host.taskStore.reload(force);
 	}
 
-	/** 跨前台安全变更统一任务账本（`tasks.json` v2）：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。`strict: true` 时写盘失败直接抛错。 */
+	/**
+	 * 跨前台安全变更统一任务账本（`tasks.json` v2）：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。
+	 *
+	 * 账本没落盘时的两种语义（见 `TaskStore.mutate`）：
+	 * - `strict: true`：抛 `TaskLedgerUnpersistedError`（调用方必须处理，如建单/结单/回滚删除）；
+	 * - 非 strict：不抛，打一条 `onWarning` 并返回 `{ applied: false, reason }` —— 这些调用点几乎都在
+	 *   成员进程与回执的 async 主流程里，抛出去会打断派活/交卷主链。
+	 *
+	 * 返回 `TaskStoreMutation<T>`：`applied: false` 表示这次变更**没有落盘**，调用方不得当成功用。
+	 */
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
-		options?: { strict?: boolean },
-	): T {
+		options?: Omit<TaskStoreMutateOptions, "closing">,
+	): TaskStoreMutation<T> {
 		return this.host.taskStore.mutate(mutate, {
-			strict: options?.strict,
+			...options,
 			closing: this.host.closing,
+			onUnpersisted: options?.onUnpersisted ?? ((message) => this.host.onWarning(message)),
 		});
 	}
 
@@ -311,7 +321,7 @@ export class TaskController {
 			worktreeCandidate = scopeWts[0];
 		}
 
-		const reactivatedRecords: AssignedTaskRecord[] = toReactivateIds.size > 0
+		const reactivation = toReactivateIds.size > 0
 			? this.mutateAssignedTasks((tasks, markDirty) => {
 				const matched: AssignedTaskRecord[] = [];
 				for (const id of toReactivateIds) {
@@ -330,7 +340,8 @@ export class TaskController {
 				}
 				return matched;
 			})
-			: [];
+			: undefined;
+		const reactivatedRecords: AssignedTaskRecord[] = reactivation?.applied ? reactivation.value : [];
 		const reactivated = reactivatedRecords.length > 0;
 		await this.host.syncMemberContext(target.name, reactivated);
 
@@ -1675,7 +1686,8 @@ export class TaskController {
 		// 重新登记过后，这里若无条件 delete，就会把别人的 / 快照里正在等恢复的那条摘掉 ——
 		// 那正是「任务恢复快照丢失」的另一半。
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
-		const { assigned, alreadyReportedDone, effectiveReply } = this.mutateAssignedTasks((tasks, markDirty) => {
+		// 纯函数：只算「这条工单该变成什么」，不碰任何外部状态；结果在回调真正作用到可信磁盘态后才可用。
+		const applyOutcome = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
 			const rec = tasks.get(taskId);
 			const reported = rec?.reportedDone === true;
 			// 成员已用 report(done) 提交正式交付物时，原回合末尾的礼貌回复不得覆盖交付正文。
@@ -1695,8 +1707,23 @@ export class TaskController {
 				if (rec.run) delete rec.run;
 				markDirty();
 			}
-			return { assigned: rec, alreadyReportedDone: reported, effectiveReply: finalText };
-		});
+			return { record: rec, reported, text: finalText };
+		};
+		// `TaskStore.mutate` 内部已经同步重试过一轮（默认 ~500ms）；这里是同步收尾函数，不再叠加等待。
+		// 告警只留下面那一条带 session 位置的：这里给 `onUnpersisted` 一个空实现，免同一故障双告警。
+		const mutation = this.mutateAssignedTasks(applyOutcome, { onUnpersisted: () => {} });
+		if (!mutation.applied) {
+			// 账本这一步没落盘（`reason` = busy/read/write/callback）：本次交付**不结算**。
+			// 正式报告保持原字节、不发 `[reply from …]`、不起 viz、不记 metric/fact、不推进状态、不摘 run ——
+			// 只留一条明确告警，等派活人重试。绝不用本进程内存里的行兜底：那会凭空造出「已收报告 / 已待验收」
+			// 的假象，而磁盘上一行都没变（stale 进程的数据一律不作数）。
+			this.host.onWarning(
+				`任务 ${taskId} 账本未落盘（reason=${mutation.reason}），本次交付未结算；正式报告未写入，成员会话输出保留在原 session 文件（${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)}）。`,
+			);
+			this.host.onChange();
+			return;
+		}
+		const { record: assigned, reported: alreadyReportedDone, text: effectiveReply } = mutation.value;
 		void this.host.syncMemberContext(target, true).catch(() => {});
 		if (!assigned) {
 			// 工单已被本前台或另一前台提前 finish_task（结单/取消）或 stop/fire 移除：

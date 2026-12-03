@@ -415,42 +415,82 @@ export class DeliveryController {
 		// 越级 done 靠 `deferrable: isDone && !escalate` 变假而落进急分支，即使无人认领也立即 steer。
 		const urgent = !isProgress;
 
+		// reload 前快照：仅当这条任务本来就派给发件人时，才允许在盘上消失后沿用它回退路由。
+		const priorLinkedTask = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
 		this.host.reloadAssignedTasks();
 		const linkedTask = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
 		const taskMatchesSender = Boolean(linkedTask && linkedTask.target === sender.name);
-		if (taskMatchesSender && linkedTask && isDone && event.taskId) {
+		// stale 回退：盘上已无该行 && 快照确属发件人（target 相同）。
+		const staleOwnedTask = isDone && event.taskId && !linkedTask && priorLinkedTask?.target === sender.name ? priorLinkedTask : undefined;
+		const routeTask = linkedTask ?? staleOwnedTask;
+		// 交付登记是否真落盘：只有它成功，本次 done 才算「已登记 / 已结算」。
+		let doneRegistered = false;
+		// 未登记的原因：账本没落盘（busy|read|write|callback）或回调什么都没写（no-op）。
+		let unregisteredReason: string | undefined;
+		// done + taskId 无条件走登记：盘上那行已被结单/改派时也必须进到回调里被识破（no-op），
+		// 不能因为「本地看不到这行」就跳过登记、把回执当成已验收发出去。
+		if (isDone && event.taskId) {
 			const doneTaskId = event.taskId;
-			this.host.mutateAssignedTasks((tasks, markDirty) => {
+			const mutation = this.host.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(doneTaskId);
-				if (!rec || rec.target !== sender.name) return;
+				// no-op（盘上已无该行 / target 不符）：什么都没写，绝不能被当成「已登记」。
+				if (!rec || rec.target !== sender.name) return false;
 				rec.state = "pending_review";
 				rec.lastReportText = event.text;
 				rec.reportedDone = true;
 				markDirty();
+				return true;
 			});
-			if (this.host.concurrentTasks.delete(doneTaskId)) {
-				this.host.pending.delete(doneTaskId);
-				if (this.host.options.sessionId) {
-					try {
-						updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== doneTaskId));
-					} catch {
-						// 账本清理失败不阻断交卷投递。
+			if (!mutation.applied) {
+				// 账本未落盘：正文照常投递（不能因此吞掉交付），但不能假装「已待验收」——
+				// 不删 concurrent/pending、不清理 tasks.json、不收 wait 屏障、不提示 finish_task。
+				unregisteredReason = mutation.reason;
+				this.host.onWarning(`任务 ${doneTaskId} 的交付登记未落盘（reason=${mutation.reason}），本次 report/done 未登记 / 未结算；正文已照常投递。`);
+			} else if (mutation.value !== true) {
+				// 账本读得到、但这一行已经不在 / target 已改派 / 已被别台结单：回调什么都没写，
+				// `applied: true` 也不代表登记成功。
+				unregisteredReason = "no-op";
+				this.host.onWarning(
+					`任务 ${doneTaskId} 的交付未登记：账本上该工单已不存在（已被其他前台结单/取消），或归属已变（target 已改派给别的成员），本次 report/done 未结算；正文仅为交付内容。`,
+				);
+			} else {
+				doneRegistered = true;
+				if (this.host.concurrentTasks.delete(doneTaskId)) {
+					this.host.pending.delete(doneTaskId);
+					if (this.host.options.sessionId) {
+						try {
+							updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== doneTaskId));
+						} catch {
+							// 账本清理失败不阻断交卷投递。
+						}
 					}
 				}
+				void this.host.syncMemberContext(sender.name, true).catch(() => {});
 			}
-			void this.host.syncMemberContext(sender.name, true).catch(() => {});
 		}
+		// 登记成功时以锁内读到的行为准（可能来自 reload 之后重建的行，快照里没有）。
+		const registeredTask = doneRegistered && event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
+		// 只有「当前行确属发件人」或「stale 但快照确属发件人」才拿快照定路由；否则用登记成功时锁内读到的行兜底。
+		const ledgerTask = taskMatchesSender || staleOwnedTask ? routeTask : registeredTask;
+		// 结算态只认「锁内 rec.target===sender 且写盘成功」这一权威结果，
+		// 不用 reload 前的 taskMatchesSender 快照做门（行可能在 reload 之后被重建）。
+		const settled = isDone && doneRegistered;
+		// 「没关联工单」的既有形态不再有例外：done + taskId 一律要真登记，否则就是未登记。
+		const unregistered = isDone && Boolean(event.taskId) && !doneRegistered;
+		const unregisteredNote = unregistered
+			? `\n[steward] 本回合交付未登记（reason=${unregisteredReason ?? "unknown"}），本次 report/done 未结算，正文仅为交付内容。`
+			: "";
 
 		const directToBoss = !dept || sender.role === "manager";
-		const shouldGoBoss = escalate || (taskMatchesSender && linkedTask?.assigner === "boss") || (!taskMatchesSender && directToBoss);
+		const shouldGoBoss = escalate || ledgerTask?.assigner === "boss" || (!ledgerTask && directToBoss);
 		const routeTarget = shouldGoBoss
 			? "boss"
-			: taskMatchesSender && linkedTask
-				? linkedTask.assigner
+			: ledgerTask
+				? ledgerTask.assigner
 				: upOf(this.host.team, sender);
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
-		const doneHint = isDone && event.taskId
+		const doneHint = settled
 			? `\n\n[steward] 对方已提交验收，确认无误请调 finish_task({ taskId: "${event.taskId}" }) 结单；如需修改请用 talk 打回。`
 			: "";
 
@@ -468,14 +508,16 @@ export class DeliveryController {
 			});
 			const criticalNote = workerCriticalEscalate ? ` · 紧急越级原因：${event.reason!.trim()}` : "";
 			const header = isDone
-				? `[report/done from ${from}]${taskTag} (提交验收给 boss${criticalNote})`
+				? unregistered
+					? `[report/done from ${from}]${taskTag} (交付未登记 · 未结算${criticalNote})`
+					: `[report/done from ${from}]${taskTag} (提交验收给 boss${criticalNote})`
 				: isProgress
 					? `[progress from ${from}]${taskTag} (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中${criticalNote})`
 					: `[reply from ${from}]${taskTag} (${escalate ? "越级上报" : "上报给 boss"}${criticalNote})`;
-			this.announceToBoss(`${header}\n${event.text}${doneHint}`, urgent, {
+			this.announceToBoss(`${header}\n${event.text}${doneHint}${unregisteredNote}`, urgent, {
 				...(event.taskId ? { taskId: event.taskId } : {}),
-				// 只有「确属该工单」的完工回执才收口屏障：非本批工单的 done 按原模式直投，门闩保留。
-				settlesTask: isDone && taskMatchesSender,
+				// 只有「确属该工单」且登记真落盘的完工回执才收口屏障：未登记按原模式直投，门闩保留。
+				settlesTask: settled,
 				// 完工回执属结单类，可等收齐再合并，不必打断调用方当前回合；
 				// 但越级告警（escalate）必须立即到达，不得被 isDone 降级成排队。
 				deferrable: isDone && !escalate,
@@ -495,7 +537,7 @@ export class DeliveryController {
 		const recipient = routeTarget !== "boss" && !this.host.stoppingMembers.has(routeTarget)
 			? this.host.team.members[routeTarget]
 			: undefined;
-		const targetDept = recipient?.department || (taskMatchesSender ? linkedTask?.assignerDepartment : undefined) || dept;
+		const targetDept = recipient?.department || (ledgerTask ? ledgerTask.assignerDepartment : undefined) || dept;
 		this.host.emitViz({
 			kind: "message",
 			from: sender.name,
@@ -509,11 +551,13 @@ export class DeliveryController {
 		});
 		const recipientLabel = recipient?.codename ?? (targetDept ? `「${targetDept}」部长` : "boss");
 		const header = isDone
-			? `[report/done from ${from}]${taskTag} (提交验收给 ${recipientLabel})`
+			? unregistered
+				? `[report/done from ${from}]${taskTag} (交付未登记 · 未结算)`
+				: `[report/done from ${from}]${taskTag} (提交验收给 ${recipientLabel})`
 			: isProgress
 				? `[progress from ${from}]${taskTag} (阶段进展给 ${recipientLabel} · 仍在执行中)`
 				: `[reply from ${from}]${taskTag} (上报给 ${recipientLabel})`;
-		const fullText = `${header}\n${event.text}${doneHint}`;
+		const fullText = `${header}\n${event.text}${doneHint}${unregisteredNote}`;
 		const item = {
 			kind: "report" as const,
 			from,
@@ -542,8 +586,8 @@ export class DeliveryController {
 					department: targetDept,
 					text: fullText,
 					urgent,
-					// 同样只让「确属该工单」的完工回执收口屏障；无归属 done 直投，门闩保留。
-					settlesTask: isDone && taskMatchesSender,
+					// 同样只让「确属该工单」且登记落盘的完工回执收口屏障；未登记直投，门闩保留。
+					settlesTask: settled,
 					// 越级告警的完工回执同样必须立即到达。
 					deferrable: isDone && !escalate,
 				})

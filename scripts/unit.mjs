@@ -105,6 +105,7 @@ const suites = [
 	"subcommands.mjs",
 	"approval.mjs",
 	"prompts-and-stops.mjs",
+	"task-ledger-persist.mjs",
 	"task-model.mjs",
 	"crash-log.mjs",
 	"wait-barrier.mjs",

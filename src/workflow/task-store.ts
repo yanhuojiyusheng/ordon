@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { withStateLock } from "../project/lock.js";
+import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { TaskLifecycleState } from "./inject.js";
@@ -191,18 +191,92 @@ export function toRunSnapshot(
 	};
 }
 
+/** 账本未落盘的原因：锁忙（可重试）、读盘/解析损坏、写盘 IO 失败。 */
+/**
+ * 未落盘的原因：
+ * - `busy`：锁一直被别的 Steward 进程占着，重试预算耗尽（回调一次都没执行）；
+ * - `read`：账本读不出来或 JSON 损坏（fail-closed，回调一次都没执行）；
+ * - `write`：回调执行了但写盘失败（内存不前进，内存与磁盘仍然一致）；
+ * - `callback`：回调自身抛错（含回调内部抢锁被拒），不可能靠重试救回来。
+ */
+export type TaskLedgerUnpersistedReason = "busy" | "read" | "write" | "callback";
+
+/**
+ * `mutate` 的返回：要么真的落盘了并给出回调结果，要么明确说「没落盘 + 为什么」。
+ *
+ * 调用方必须按 `applied` 分支处理，不允许把 `{ applied: false }` 当成功用；
+ * 只有 `closing`（进程正在退出，有意不落盘）会返回 `applied: true`。
+ */
+export type TaskStoreMutation<T> =
+	| { applied: true; value: T }
+	| { applied: false; reason: TaskLedgerUnpersistedReason };
+
+/**
+ * 账本本次未落盘的统一错误。
+ *
+ * `strict` 调用点（建单、已开工凭据、回滚删除、结单删除）必须拿到确定的失败，不能被
+ * 「非 strict 降级」掩盖成一次成功；`cause` 保留原始的 `ProjectBusyError` 或 IO 错误，
+ * 调用方据此判断是否值得重试。
+ */
+export class TaskLedgerUnpersistedError extends Error {
+	readonly reason: TaskLedgerUnpersistedReason;
+
+	constructor(reason: TaskLedgerUnpersistedReason, message: string, cause?: unknown) {
+		super(message, cause === undefined ? undefined : { cause });
+		this.name = "TaskLedgerUnpersistedError";
+		this.reason = reason;
+	}
+}
+
+/** 锁忙同步重试预算：5ms 间隔 × 约 100 次 ≈ 500ms（真实竞争通常只占一个写盘的几毫秒）。 */
+export const TASK_LEDGER_RETRY_DEFAULTS = { attempts: 100, intervalMs: 5 } as const;
+
+/** 同步睡眠：只阻塞本进程这几毫秒，比在同步读改写里塞 await 安全（锁回调必须是同步的）。 */
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+	if (ms <= 0) return;
+	Atomics.wait(sleepCell, 0, 0, ms);
+}
+
+/** `mutate` 的可选参数：关闭关闸、重试预算、告警落点都从这里注入。 */
+export interface TaskStoreMutateOptions {
+	/** 写盘失败（含读坏、锁忙重试耗尽）直接抛 `TaskLedgerUnpersistedError`。 */
+	strict?: boolean;
+	/** 关闸后有意不再落盘：保持既有语义，不重试、不告警。 */
+	closing?: boolean;
+	/** 锁忙同步重试预算，覆盖构造期默认值（单测用它走快路径）。 */
+	retry?: { attempts?: number; intervalMs?: number };
+	/** 未落盘告警落点（宿主接到 `host.onWarning`）。 */
+	onUnpersisted?: (message: string) => void;
+}
+
+/** 构造期依赖：单测可以注入告警回调与更短的重试预算。 */
+export interface TaskStoreDeps {
+	onUnpersisted?: (message: string) => void;
+	retry?: { attempts?: number; intervalMs?: number };
+}
+
 /**
  * 统一任务账本管理器：
  * - 单一真相源 `.pi/steward/tasks.json`（version=2）
  * - 跨前台按 `withStateLock` 同步读改写并同步本进程内存 Map
+ *
+ * 写盘的唯一合法顺序是：**拿锁 → 读盘 → 回调执行一次 → 写盘 → 成功后才同步内存**。
+ * 所以内存永远只会收敛到「最近一次成功读/写的磁盘态」，不会出现「内存有、盘上无」的幽灵；
+ * 任何一步失败都不写盘、也不动内存，只给出告警或抛错。
  */
 export class TaskStore {
 	readonly records = new Map<string, UnifiedTaskRecord>();
 	private readonly paths: StewardPaths;
+	private readonly deps: TaskStoreDeps;
 	private statKey: string | undefined;
+	/** 同一条未落盘告警 5 秒内只报一次，避免一次锁忙把 20 多处调用点刷成告警风暴。 */
+	private lastWarning: { message: string; at: number } | undefined;
 
-	constructor(paths: StewardPaths) {
+	constructor(paths: StewardPaths, deps: TaskStoreDeps = {}) {
 		this.paths = paths;
+		this.deps = deps;
 	}
 
 	private currentStatKey(): string {
@@ -232,42 +306,114 @@ export class TaskStore {
 
 	mutate<T>(
 		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T,
-		options?: { strict?: boolean; closing?: boolean },
-	): T {
+		options?: TaskStoreMutateOptions,
+	): TaskStoreMutation<T> {
 		if (options?.closing) {
-			return mutate(this.records, () => {});
+			// 关闸后有意不落盘（进程正在退出，盘上文件由下次启动重新读）：不重试、不告警。
+			return { applied: true, value: mutate(this.records, () => {}) };
 		}
-		let ran = false;
-		let result!: T;
-		let diskMap: Map<string, UnifiedTaskRecord> | undefined;
-		try {
-			withStateLock(this.paths, () => {
-				try {
-					diskMap = readTaskLedger(this.paths);
-				} catch (error) {
-					if (options?.strict) throw error;
-					diskMap = new Map([...this.records.entries()].map(([id, rec]) => [id, { ...rec }]));
+		const attempts = Math.max(0, options?.retry?.attempts ?? this.deps.retry?.attempts ?? TASK_LEDGER_RETRY_DEFAULTS.attempts);
+		const intervalMs = Math.max(0, options?.retry?.intervalMs ?? this.deps.retry?.intervalMs ?? TASK_LEDGER_RETRY_DEFAULTS.intervalMs);
+		let busy: ProjectBusyError | undefined;
+		for (let attempt = 0; attempt <= attempts; attempt += 1) {
+			if (attempt > 0) sleepSync(intervalMs);
+			try {
+				return this.commitOnce(mutate, options);
+			} catch (error) {
+				if (!(error instanceof ProjectBusyError)) {
+					if (error instanceof TaskLedgerUnpersistedError && !options?.strict) {
+						// 读坏、写坏、回调抛错：重试救不回来，直接告警降级 —— 但返回值明确写「没落盘」，
+						// 调用方拿不到假结果。
+						this.warn(options, error.message);
+						return { applied: false, reason: error.reason };
+					}
+					throw error;
 				}
-				let dirty = false;
-				result = mutate(diskMap, () => {
+				// 只有锁忙值得重试；读坏/写坏重试也没用，已经在上面的分支里抛出了。
+				busy = error;
+			}
+		}
+		const message = `任务账本忙（另一 Steward 进程持锁），本次未落盘，请稍后重试：${busy?.message ?? ""}`;
+		// strict 也要告警：调用方拿到的是一条可重试错误，用户/前台还需一条「这次真没落盘」的提示；
+		// 只有 `closing` 是有意不落盘，永不告警。
+		this.warn(options, message);
+		if (options?.strict) throw new TaskLedgerUnpersistedError("busy", message, busy);
+		// 非 strict：回调从未执行，内存账本也不前进 —— 与磁盘保持一致，不制造幽灵任务。
+		return { applied: false, reason: "busy" };
+	}
+
+	/** 拿锁后的一次完整提交：读盘 → 回调一次 → 写盘 → 写成功后才同步内存。 */
+	private commitOnce<T>(
+		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T,
+		options?: TaskStoreMutateOptions,
+	): TaskStoreMutation<T> {
+		// `withStateLock` 的泛型要求回调同步且不可 thenable；这里把锁内结果当 unknown 收窄，再断言回 `T`。
+		const committed = withStateLock(this.paths, (): unknown => {
+			let disk: Map<string, UnifiedTaskRecord>;
+			try {
+				disk = readTaskLedger(this.paths);
+			} catch (error) {
+				// fail-closed：绝不拿本进程内存当基底整份覆盖。那会把另一个前台刚写的工单
+				// （含 pending_review 与 lastReportText）连同回滚路线一起静默抹掉。
+				throw new TaskLedgerUnpersistedError(
+					"read",
+					`任务账本损坏，本次未落盘：${(error as Error).message}`,
+					error,
+				);
+			}
+			let dirty = false;
+			let result: T;
+			try {
+				result = mutate(disk, () => {
 					dirty = true;
 				});
-				ran = true;
-				if (dirty) {
-					writeTaskLedger(this.paths, diskMap);
+			} catch (error) {
+				// 回调**只能执行一次**：从回调里冒出来的锁忙绝不能被外层循环当成「没拿到锁」而
+				// sleep 后重跑回调（那会让回调带着半截变更再执行一次）。统一归成不可重试的 callback 失败。
+				if (error instanceof ProjectBusyError) {
+					throw new TaskLedgerUnpersistedError(
+						"callback",
+						`任务账本回调内抢锁失败，本次未落盘，请稍后重试：${error.message}`,
+						error,
+					);
 				}
-				this.syncMemory(diskMap);
-				this.statKey = this.currentStatKey();
-			});
-			return result;
-		} catch (error) {
-			if (options?.strict) throw error;
-			if (!ran) {
-				return mutate(this.records, () => {});
+				// 回调里的非锁错误（如 `insert` 的「任务 X 已存在」「…还有暂停的任务」）是调用方自己的
+				// 业务失败，两种模式都原样上抛 —— 包装成持久化失败会被降级路径吞成静默。
+				throw error;
 			}
-			if (diskMap) this.syncMemory(diskMap);
-			return result;
-		}
+			if (dirty) {
+				try {
+					writeTaskLedger(this.paths, disk);
+				} catch (error) {
+					if (options?.strict) {
+						throw new TaskLedgerUnpersistedError(
+							"write",
+							`任务账本写盘失败，本次未落盘，请稍后重试：${(error as Error).message}`,
+							error,
+						);
+					}
+					// 非 strict：一个字节都不改内存（内存与磁盘仍然一致），并明确返回「未应用」——
+					// 回调确实执行过一次，但结果没落盘，调用方绝不能把它当成功。
+					this.warn(options, `任务账本写盘失败，本次未落盘，请稍后重试：${(error as Error).message}`);
+					return { applied: false, reason: "write" };
+				}
+			}
+			// 只有真写进盘（或本就无需写）才同步内存：内存与磁盘一致只从这里收敛。
+			this.syncMemory(disk);
+			this.statKey = this.currentStatKey();
+			return { applied: true, value: result };
+		});
+		return committed as TaskStoreMutation<T>;
+	}
+
+	/** 一条未落盘告警：同一文案 5 秒内只打一次，避免刷屏。 */
+	private warn(options: TaskStoreMutateOptions | undefined, message: string): void {
+		const onUnpersisted = options?.onUnpersisted ?? this.deps.onUnpersisted;
+		if (!onUnpersisted) return;
+		const now = Date.now();
+		if (this.lastWarning && this.lastWarning.message === message && now - this.lastWarning.at < 5_000) return;
+		this.lastWarning = { message, at: now };
+		onUnpersisted(message);
 	}
 
 	get(taskId: string): UnifiedTaskRecord | undefined {
