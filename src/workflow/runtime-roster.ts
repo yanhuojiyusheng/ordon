@@ -697,6 +697,9 @@ export class RosterController {
 						...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
 						...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
 						summary: reason,
+					}, {
+						// 停机/解散时的历史同样要能被用户看见，不能只落在进程 stderr。
+						onUnpersisted: (message) => this.host.onWarning(message),
 					});
 				} catch {
 					// 任务历史落盘失败不阻断停活与清理。

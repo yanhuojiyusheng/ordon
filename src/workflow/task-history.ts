@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { TaskLifecycleState } from "./inject.js";
 
@@ -7,6 +8,13 @@ const MAX_TASK_HISTORY = 500;
 const COMPACT_THRESHOLD_LINES = 600;
 const MAX_TASK_TEXT = 2_000;
 const MAX_SUMMARY_TEXT = 1_500;
+/** 锁忙时的同步重试预算：5ms 间隔、总时长不超过 500ms（默认值，可注入覆盖）。 */
+const LOCK_RETRY_BUDGET_MS = 500;
+const LOCK_RETRY_INTERVAL_MS = 5;
+/** 历史写盘只抢自己的短锁，不与花名册/任务账本的主 `state.sqlite` 互斥。 */
+const HISTORY_LOCK_FILE = "task-history.sqlite";
+/** 重试间隔下限：`Atomics.wait(…, 0)` 是空转，会把 CPU 烧在锁上。 */
+const MIN_RETRY_INTERVAL_MS = 1;
 
 export type TaskHistoryOutcome = "done" | "cancelled" | "stopped";
 
@@ -47,6 +55,12 @@ export interface InFlightTaskRecord {
 	reportPath?: string;
 	reportedDone?: boolean;
 	lastReportText?: string;
+}
+
+/** 主线程同步睡眠（Node 允许对 SharedArrayBuffer 调用 Atomics.wait）。 */
+const retrySleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms: number): void {
+	Atomics.wait(retrySleepCell, 0, 0, ms);
 }
 
 function clipText(value: string, maxChars: number): string {
@@ -106,8 +120,58 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 	}
 }
 
-/** 追加一条已结单/停止的任务记录到 `.pi/steward/task-history.jsonl`。 */
-export function appendTaskHistory(paths: StewardPaths, record: TaskHistoryRecord): void {
+export interface AppendTaskHistoryOptions {
+	/** 锁忙重试总预算（毫秒），默认 `LOCK_RETRY_BUDGET_MS`；单测可调小以压时间。 */
+	retryBudgetMs?: number;
+	/** 每次重试前的同步睡眠毫秒数，默认 `LOCK_RETRY_INTERVAL_MS`。 */
+	retryIntervalMs?: number;
+	/** 重试耗尽后的告警回调；不传时退回 `console.warn`（绝不静默）。 */
+	onUnpersisted?: (message: string) => void;
+}
+
+function warnUnpersisted(options: AppendTaskHistoryOptions, message: string): void {
+	if (options.onUnpersisted) {
+		try {
+			options.onUnpersisted(message);
+		} catch {
+			// 告警回调本身出错也不能阻断结单。
+		}
+		return;
+	}
+	console.warn(`[pi-steward] ${message}`);
+}
+
+/** 把非锁 IO 错误压成一行可判别的原因（code / errno / errcode / message）。 */
+function describeError(error: unknown): string {
+	const parts: string[] = [];
+	if (error && typeof error === "object") {
+		const fields = error as { code?: unknown; errno?: unknown; errcode?: unknown; message?: unknown };
+		for (const key of ["code", "errno", "errcode"] as const) {
+			const value = fields[key];
+			if (value !== undefined && value !== null) parts.push(`${key}=${String(value)}`);
+		}
+		if (typeof fields.message === "string" && fields.message) parts.push(fields.message);
+	}
+	return parts.length ? parts.join(", ") : String(error);
+}
+
+/**
+ * 追加一条已结单/停止的任务记录到 `.pi/steward/task-history.jsonl`。
+ *
+ * 「追加 1 行 + 阈值压缩」整段都在同一把锁内（`paths.locks/task-history.sqlite`，只保任务历史、
+ * 不与主 `state.sqlite` 互斥，因此不把历史写盘的同步延迟串进花名册/任务账本主链）：另一个进程
+ * 的追加要么排在压缩前、要么排在 rename 之后，不会被「读全量→写 tmp→rename」覆盖掉（旧代码在
+ * 锁外 rename，窗口内的追加会写进被替换的旧 inode 而永久丢失）。
+ *
+ * 锁忙（另一进程正持历史锁）时有界同步重试，间隔下限 1ms（`Atomics.wait(…, 0)` 会变成空转）；
+ * 重试耗尽则明确告警后放弃本次写入。非锁的 IO 错误（EACCES/ENOSPC…）先告警再原样抛出。
+ * 两条路径都不阻断结单、也不引入旁路状态。
+ */
+export function appendTaskHistory(
+	paths: StewardPaths,
+	record: TaskHistoryRecord,
+	options: AppendTaskHistoryOptions = {},
+): void {
 	const summary = record.summary ? clipText(record.summary, MAX_SUMMARY_TEXT) : undefined;
 	const normalized: TaskHistoryRecord = {
 		version: 1,
@@ -129,9 +193,46 @@ export function appendTaskHistory(paths: StewardPaths, record: TaskHistoryRecord
 		...(summary ? { summary } : {}),
 	};
 
-	mkdirSync(dirname(paths.taskHistory), { recursive: true });
-	appendFileSync(paths.taskHistory, `${JSON.stringify(normalized)}\n`, "utf8");
+	const line = `${JSON.stringify(normalized)}\n`;
+	const budgetMs = Math.max(0, options.retryBudgetMs ?? LOCK_RETRY_BUDGET_MS);
+	const intervalMs = Math.max(MIN_RETRY_INTERVAL_MS, options.retryIntervalMs ?? LOCK_RETRY_INTERVAL_MS);
+	const deadline = Date.now() + budgetMs;
 
+	let busy: ProjectBusyError | undefined;
+	for (;;) {
+		try {
+			withPathLock(paths, HISTORY_LOCK_FILE, () => {
+				// 建目录也算写盘的一部分：放在锁内 + try 内，父路径不可建（ENOTDIR/EACCES）时才走
+				// 下面的「先告警再抛」分支，而不是在锁外先抛、被调用点的静默 catch 吞掉。
+				// `recursive: true` 幂等，重试时重复调用无害。
+				mkdirSync(dirname(paths.taskHistory), { recursive: true });
+				appendFileSync(paths.taskHistory, line, "utf8");
+				compactTaskHistory(paths);
+			});
+			return;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) {
+				// 磁盘/权限等非锁错误：调用点会静默 catch，所以必须先把告警交出去再保持原有抛错行为。
+				warnUnpersisted(
+					options,
+					`任务 ${record.taskId} 的结单历史写入 ${paths.taskHistory} 失败（非锁原因：${describeError(error)}）`,
+				);
+				throw error;
+			}
+			busy = error;
+		}
+		if (Date.now() >= deadline) break;
+		sleepSync(intervalMs);
+	}
+
+	warnUnpersisted(
+		options,
+		`任务 ${record.taskId} 的结单历史未能写入 ${paths.taskHistory}（重试 ${budgetMs}ms 仍无法获取任务历史锁，已放弃本次写入）：${busy?.message ?? "锁被占用"}`,
+	);
+}
+
+/** 超过阈值时把文件压缩到最近 `MAX_TASK_HISTORY` 条（需在调用方持有的任务历史锁内执行）。 */
+function compactTaskHistory(paths: StewardPaths): void {
 	try {
 		const content = readFileSync(paths.taskHistory, "utf8");
 		const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);

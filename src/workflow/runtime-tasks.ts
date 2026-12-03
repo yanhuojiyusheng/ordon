@@ -818,6 +818,9 @@ export class TaskController {
 					...(worktreeBranch ? { worktreeBranch } : {}),
 					...(reportPath ? { reportPath } : {}),
 					...(summaryText ? { summary: summaryText } : {}),
+				}, {
+					// 告警必须经 host 转发到 UI：进程内的 console.warn 只进 rack 的 stderr 尾巴，用户看不见。
+					onUnpersisted: (message) => this.host.onWarning(message),
 				});
 			} catch {
 				// 任务历史落盘失败不阻断结单。

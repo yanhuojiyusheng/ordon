@@ -1,0 +1,891 @@
+// 结单历史（`.pi/steward/task-history.jsonl`）：追加 + 阈值压缩必须在**任务历史自己的短锁**内完成。
+// 缺陷背景：①旧实现把「读全量 → 保留最近 500 条 → 写 <taskHistory>.<pid>.tmp → renameSync」
+// 放在锁外，另一个进程在 rename 窗口里的 appendFileSync 会写进被替换掉的旧 inode，永久丢失；
+// ②上一版把它塞进主 `state.sqlite` 的 withStateLock，虽无丢行窗口却把历史写盘串进主链同步延迟。
+// 现在只抢 `paths.locks/task-history.sqlite`，与主状态锁完全解耦。
+import { spawn } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+	assert,
+	check,
+	ensureDirs,
+	freshProject,
+	hireMembers,
+	load,
+	loadTeam,
+	runtimeModule,
+	saveTeam,
+	stewardPaths,
+} from "./lib/context.mjs";
+
+const { appendTaskHistory, readTaskHistory } = await load(
+	"workflow/task-history.js",
+);
+const { withStateLock } = await load("project/lock.js");
+const { StewardRuntime } = runtimeModule;
+const { readTasks } = await load("workflow/task-journal.js");
+
+const HISTORY_LOCK_FILE = "task-history.sqlite";
+const STATE_LOCK_FILE = "state.sqlite";
+
+const record = (taskId, overrides = {}) => ({
+	version: 1,
+	taskId,
+	assigner: "chen",
+	assignerLabel: "陈简",
+	target: "xu",
+	targetLabel: "许禾",
+	department: "修复部",
+	text: `任务 ${taskId} 的正文`,
+	outcome: "done",
+	createdAt: 1000,
+	finishedAt: 2000,
+	durationMs: 1000,
+	closedBy: "chen",
+	closedByLabel: "陈简",
+	...overrides,
+});
+
+const rawLines = (paths) =>
+	readFileSync(paths.taskHistory, "utf8")
+		.split(/\r?\n/)
+		.filter((line) => line.trim().length > 0);
+const historyLines = (paths) => rawLines(paths).map((line) => JSON.parse(line));
+const stateDirFiles = (paths) => readdirSync(dirname(paths.taskHistory));
+
+// ---------------------------------------------------------------- A：追加 1 条可读回
+await check(
+	"结单历史：追加 1 条即落盘 1 行，readTaskHistory 字段齐全且超长正文被截断",
+	() => {
+		const { paths } = freshProject("task-history-append");
+		appendTaskHistory(
+			paths,
+			record("t-single", {
+				text: "甲".repeat(3_000),
+				summary: "乙".repeat(2_000),
+				worktreeBranch: "steward/t-1",
+				reportPath: "/tmp/r.md",
+			}),
+		);
+		const lines = rawLines(paths);
+		assert(
+			lines.length === 1,
+			`追加 1 条后文件应当只有 1 行，实际 ${lines.length} 行`,
+		);
+		const row = JSON.parse(lines[0]);
+		assert(
+			row.taskId === "t-single" && row.outcome === "done",
+			`落盘内容不对：${lines[0]}`,
+		);
+		assert(
+			row.text.length === 2_000 && row.text.endsWith("…"),
+			`正文应截断到 2000 字并带省略号，实际 ${row.text.length}`,
+		);
+		assert(
+			row.summary.length === 1_500 && row.summary.endsWith("…"),
+			`摘要应截断到 1500 字并带省略号，实际 ${row.summary.length}`,
+		);
+		assert(
+			row.worktreeBranch === "steward/t-1" && row.reportPath === "/tmp/r.md",
+			"可选字段应原样保留",
+		);
+		const back = readTaskHistory(paths);
+		assert(
+			back.length === 1,
+			`readTaskHistory 应读回 1 条，实际 ${back.length}`,
+		);
+		const item = back[0];
+		assert(
+			item.taskId === "t-single" &&
+				item.assigner === "chen" &&
+				item.assignerLabel === "陈简" &&
+				item.target === "xu" &&
+				item.targetLabel === "许禾" &&
+				item.department === "修复部" &&
+				item.outcome === "done" &&
+				item.createdAt === 1000 &&
+				item.finishedAt === 2000 &&
+				item.durationMs === 1000 &&
+				item.closedBy === "chen" &&
+				item.closedByLabel === "陈简",
+			`字段不齐全：${JSON.stringify(item)}`,
+		);
+	},
+);
+
+// ---------------------------------------------------------------- B：跨 600 → 压缩到最近 500 条
+await check(
+	"结单历史：超过 600 行压缩为最近 500 条，旧→新顺序且最新一条在末尾",
+	() => {
+		const { paths } = freshProject("task-history-compact");
+		for (let i = 0; i <= 600; i += 1)
+			appendTaskHistory(
+				paths,
+				record(`t-${i}`, { createdAt: 1_000 + i, finishedAt: 2_000 + i }),
+			);
+		const rows = historyLines(paths);
+		assert(
+			rows.length === 500,
+			`超过阈值后应压缩到 500 条，实际 ${rows.length}`,
+		);
+		assert(
+			rows[0].taskId === "t-101",
+			`最早保留的应是 t-101，实际 ${rows[0].taskId}`,
+		);
+		assert(
+			rows[rows.length - 1].taskId === "t-600",
+			`最新一条应在末尾，实际 ${rows[rows.length - 1].taskId}`,
+		);
+		for (let i = 0; i < rows.length; i += 1) {
+			assert(
+				rows[i].taskId === `t-${101 + i}`,
+				`顺序应为旧→新：第 ${i} 条是 ${rows[i].taskId}`,
+			);
+		}
+		const recent = readTaskHistory(paths);
+		assert(
+			recent.length === 200 && recent[recent.length - 1].taskId === "t-600",
+			"readTaskHistory 默认取最近 200 条且末条最新",
+		);
+	},
+);
+
+// ---------------------------------------------------------------- 跨进程并发
+const CHILD_SOURCE = `
+const { existsSync } = await import("node:fs");
+const { join } = await import("node:path");
+const { pathToFileURL } = await import("node:url");
+const buildDir = process.env.STEWARD_UNIT_BUILD;
+const { appendTaskHistory } = await import(pathToFileURL(join(buildDir, "workflow/task-history.js")).href);
+const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+const paths = stewardPaths(process.env.HIST_DIR);
+const gate = process.env.HIST_GATE;
+// 两进程对齐在同一时刻起跑（跨进程真实竞争，不靠注入）。
+if (gate) {
+	const cell = new Int32Array(new SharedArrayBuffer(4));
+	while (!existsSync(gate)) Atomics.wait(cell, 0, 0, 1);
+}
+const prefix = process.env.HIST_PREFIX;
+const count = Number(process.env.HIST_COUNT);
+const done = [];
+const warned = [];
+const realWarn = console.warn;
+console.warn = (message) => warned.push(String(message));
+for (let i = 0; i < count; i += 1) {
+	const taskId = prefix + "-" + i;
+	appendTaskHistory(paths, {
+		version: 1,
+		taskId,
+		assigner: "chen",
+		assignerLabel: "陈简",
+		target: "xu",
+		targetLabel: "许禾",
+		department: "修复部",
+		text: "并发追加 " + taskId,
+		outcome: "done",
+		createdAt: 1000 + i,
+		finishedAt: 2000 + i,
+		durationMs: 1000,
+		closedBy: "chen",
+		closedByLabel: "陈简",
+	});
+	done.push(taskId);
+}
+console.warn = realWarn;
+process.stdout.write(JSON.stringify({ done, warned }));
+`;
+
+const runChild = (dir, prefix, count, gate) =>
+	new Promise((resolve, reject) => {
+		const child = spawn(
+			process.execPath,
+			["--input-type=module", "-e", CHILD_SOURCE],
+			{
+				env: {
+					...process.env,
+					HIST_DIR: dir,
+					HIST_PREFIX: prefix,
+					HIST_COUNT: String(count),
+					HIST_GATE: gate ?? "",
+				},
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+		let out = "";
+		let err = "";
+		child.stdout.on("data", (chunk) => {
+			out += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			err += chunk;
+		});
+		child.on("error", reject);
+		child.on("close", (code) => {
+			if (code !== 0)
+				reject(new Error(`子进程 ${prefix} 退出码 ${code}：${err}`));
+			else resolve(JSON.parse(out));
+		});
+	});
+
+// 预置 600 条合法记录，每条 1900 字正文把「读全量 → 写 tmp → rename」的窗口拉长。
+const seedHistory = (paths, count) => {
+	const seedText = "丙".repeat(1_900);
+	const seed = Array.from({ length: count }, (_, i) =>
+		JSON.stringify(
+			record(`seed-${i}`, { text: seedText, createdAt: i, finishedAt: i }),
+		),
+	);
+	writeFileSync(paths.taskHistory, `${seed.join("\n")}\n`, "utf8");
+};
+
+await check(
+	"结单历史：两进程在同一刻跨 600 行阈值结单，两条记录都在（压缩窗口不丢 append）",
+	async () => {
+		const { dir, paths } = freshProject("task-history-cross-threshold");
+		seedHistory(paths, 600);
+		assert(rawLines(paths).length === 600, "前置：应当预置 600 行");
+		const gate = join(dir, "start.gate");
+		// 先起两个子进程（它们阻塞在 gate 上），再放闸，保证同一时刻竞争同一把锁。
+		const a = runChild(dir, "A", 1, gate);
+		const b = runChild(dir, "B", 1, gate);
+		writeFileSync(gate, "go");
+		const [aRes, bRes] = await Promise.all([a, b]);
+		assert(
+			aRes.done.length === 1 && bRes.done.length === 1,
+			"前置：两个子进程都应成功追加 1 条",
+		);
+		assert(
+			aRes.warned.length === 0 && bRes.warned.length === 0,
+			`前置：两条结单都不应告警：${[...aRes.warned, ...bRes.warned].join(" | ")}`,
+		);
+		const ids = rawLines(paths).map((line) => JSON.parse(line).taskId);
+		// 600 行 → A 追加成 601 触发压缩到 500 → B 追加成 501。若 B 的 append 落进 A 的 rename
+		// 窗口（旧实现），B 会写进旧 inode 而丢失：文件只剩 500 行且缺 B-0。
+		assert(
+			ids.length === 501,
+			`两条记录都应落盘（预期 501 行），实际 ${ids.length} 行`,
+		);
+		assert(
+			ids.includes("A-0") && ids.includes("B-0"),
+			`跨阈值结单丢行：${ids.includes("A-0") ? "" : "缺 A-0 "}${ids.includes("B-0") ? "" : "缺 B-0"}`,
+		);
+		assert(new Set(ids).size === ids.length, "文件里出现重复 taskId");
+		for (const line of rawLines(paths))
+			assert(
+				JSON.parse(line).taskId !== undefined,
+				"文件每行都必须是合法 JSON",
+			);
+		const back = readTaskHistory(paths);
+		const backIds = back.map((row) => row.taskId);
+		assert(
+			backIds.includes("A-0") && backIds.includes("B-0"),
+			`readTaskHistory 应读回两条结单记录：${backIds.slice(-3).join(",")}`,
+		);
+		const leftovers = stateDirFiles(paths).filter(
+			(name) => name.endsWith(".tmp") || name.endsWith(".pending.jsonl"),
+		);
+		assert(
+			leftovers.length === 0,
+			`不应残留 tmp/旁路文件：${leftovers.join(", ")}`,
+		);
+	},
+);
+
+await check(
+	"结单历史：3 个子进程并发追加并反复触发压缩时无静默丢行（丢的必须已明告警）",
+	async () => {
+		const { dir, paths } = freshProject("task-history-race");
+		seedHistory(paths, 599);
+		const children = ["c1", "c2", "c3"].map((prefix) =>
+			runChild(dir, prefix, 100),
+		);
+		// 父进程自己也写 40 条，制造四方争锁。
+		const parentDone = [];
+		const parentWarned = [];
+		const realWarn = console.warn;
+		console.warn = (message) => parentWarned.push(String(message));
+		try {
+			for (let i = 0; i < 40; i += 1) {
+				const taskId = `parent-${i}`;
+				appendTaskHistory(paths, record(taskId));
+				parentDone.push(taskId);
+			}
+		} finally {
+			console.warn = realWarn;
+		}
+		const results = await Promise.all(children);
+		const success = [
+			...results.flatMap((result) => result.done),
+			...parentDone,
+		];
+		const warned = [
+			...results.flatMap((result) => result.warned),
+			...parentWarned,
+		];
+		assert(
+			success.length === 340,
+			`前置：应发起 340 次追加，实际 ${success.length}`,
+		);
+
+		const ids = rawLines(paths).map((line) => JSON.parse(line).taskId);
+		assert(ids.length <= 601, `压缩后文件不应持续增长，实际 ${ids.length} 行`);
+		assert(
+			ids.length >= 500,
+			`触发过压缩后至少保留 500 条，实际 ${ids.length}`,
+		);
+		assert(new Set(ids).size === ids.length, "文件里出现重复 taskId");
+		for (const line of rawLines(paths))
+			assert(
+				JSON.parse(line).taskId !== undefined,
+				`文件每行都必须是合法 JSON：${line.slice(0, 80)}`,
+			);
+
+		// 新写入的记录一定在文件末尾：最近 500 条里找不到的，必须已经在告警里点名（方案 A 的明确失败语义）。
+		const recent = new Set(ids.slice(-500));
+		const missing = success.filter((id) => !recent.has(id));
+		const warnedIds = new Set(
+			warned
+				.map((message) => (message.match(/任务 (\S+) 的结单历史/) ?? [])[1])
+				.filter(Boolean),
+		);
+		const silent = missing.filter((id) => !warnedIds.has(id));
+		assert(
+			silent.length === 0,
+			`静默丢行（已放弃写但无告警）：${silent.slice(0, 10).join(", ")}（共 ${silent.length} 条）`,
+		);
+		for (const message of warned)
+			assert(message.includes("任务历史锁"), `告警文案必须含原因：${message}`);
+		assert(
+			missing.length <= 40,
+			`极端争锁下也不能大面积放弃（上限 40），实际放弃 ${missing.length} 条`,
+		);
+		const firstNew = ids.findIndex((id) => !id.startsWith("seed-"));
+		assert(firstNew > 0, "新写入的记录不应跑到 seed 记录之前");
+	},
+);
+
+// ---------------------------------------------------------------- D：锁忙超过重试预算
+await check(
+	"结单历史：锁忙超过重试预算时明确告警且不静默，释放锁后下一次追加成功",
+	() => {
+		const { paths } = freshProject("task-history-busy");
+		const lockPath = join(paths.locks, HISTORY_LOCK_FILE);
+		mkdirSync(paths.locks, { recursive: true });
+		const holder = new DatabaseSync(lockPath, { timeout: 0 });
+		holder.exec("BEGIN EXCLUSIVE");
+		try {
+			const messages = [];
+			const started = Date.now();
+			appendTaskHistory(paths, record("t-busy"), {
+				retryBudgetMs: 60,
+				onUnpersisted: (message) => messages.push(message),
+			});
+			const elapsed = Date.now() - started;
+			assert(
+				messages.length === 1,
+				`锁忙超预算应触发一次告警，实际 ${messages.length} 次`,
+			);
+			assert(
+				messages[0].includes("t-busy"),
+				`告警文案必须含 taskId：${messages[0]}`,
+			);
+			assert(
+				/另一个 Steward 进程/.test(messages[0]),
+				`告警文案必须含原因：${messages[0]}`,
+			);
+			assert(
+				elapsed >= 40 && elapsed <= 1_000,
+				`重试应当有界（预算 60ms），实际等了 ${elapsed}ms`,
+			);
+			assert(
+				!existsSync(paths.taskHistory) ||
+					!readFileSync(paths.taskHistory, "utf8").includes("t-busy"),
+				"锁被别人持有时不应落盘（旧实现会绕过锁直接写）",
+			);
+
+			// 不传回调时退回 console.warn：明确失败，绝不静默。
+			const warnings = [];
+			const realWarn = console.warn;
+			console.warn = (message) => warnings.push(String(message));
+			try {
+				appendTaskHistory(paths, record("t-busy-silent"), { retryBudgetMs: 0 });
+			} finally {
+				console.warn = realWarn;
+			}
+			assert(
+				warnings.length === 1 && warnings[0].includes("t-busy-silent"),
+				`不传回调时也必须告警：${warnings.join(" | ")}`,
+			);
+		} finally {
+			holder.exec("COMMIT");
+			holder.close();
+		}
+		appendTaskHistory(paths, record("t-busy"));
+		const back = readTaskHistory(paths);
+		assert(
+			back.some((row) => row.taskId === "t-busy"),
+			`释放锁后应恢复追加，实际 ${back.map((row) => row.taskId).join(",")}`,
+		);
+		for (const line of rawLines(paths))
+			assert(
+				JSON.parse(line).taskId !== undefined,
+				`释放锁后文件仍须是合法 JSONL：${line}`,
+			);
+	},
+);
+
+// ---------------------------------------------------------------- F：独立锁路径
+await check(
+	"结单历史：只抢 paths.locks/task-history.sqlite 短锁，不碰主 state.sqlite",
+	() => {
+		const { paths } = freshProject("task-history-own-lock");
+		appendTaskHistory(paths, record("t-own-lock"));
+		assert(
+			existsSync(join(paths.locks, HISTORY_LOCK_FILE)),
+			`历史写应当创建自己的锁文件：${join(paths.locks, HISTORY_LOCK_FILE)}`,
+		);
+		assert(
+			!existsSync(join(paths.locks, STATE_LOCK_FILE)),
+			`历史写不应创建/触碰主状态锁：${join(paths.locks, STATE_LOCK_FILE)}`,
+		);
+	},
+);
+
+await check(
+	"结单历史：另一进程持主 state.sqlite（BEGIN EXCLUSIVE）时，历史追加仍成功落盘",
+	() => {
+		const { paths } = freshProject("task-history-state-lock-free");
+		mkdirSync(paths.locks, { recursive: true });
+		// 父进程直接占住主状态锁（真实 SQLite 独占，不是打桩）。
+		const stateHolder = new DatabaseSync(join(paths.locks, STATE_LOCK_FILE), {
+			timeout: 0,
+		});
+		stateHolder.exec("BEGIN EXCLUSIVE");
+		try {
+			const messages = [];
+			const started = Date.now();
+			appendTaskHistory(paths, record("t-under-state-lock"), {
+				retryBudgetMs: 400,
+				onUnpersisted: (message) => messages.push(message),
+			});
+			const elapsed = Date.now() - started;
+			assert(
+				messages.length === 0,
+				`主状态锁被占不应影响历史写入，却告警了：${messages.join(" | ")}`,
+			);
+			assert(
+				elapsed < 100,
+				`主状态锁被占不该让历史写等锁（实际 ${elapsed}ms，说明仍在抢 state.sqlite）`,
+			);
+			const rows = historyLines(paths);
+			assert(
+				rows.length === 1 && rows[0].taskId === "t-under-state-lock",
+				`历史应已落盘：${rawLines(paths).join(" | ")}`,
+			);
+		} finally {
+			stateHolder.exec("COMMIT");
+			stateHolder.close();
+		}
+	},
+);
+
+await check(
+	"结单历史：本进程持主状态锁时写入历史不死锁（两把锁互不嵌套）",
+	() => {
+		const { paths } = freshProject("task-history-state-lock-local");
+		const messages = [];
+		withStateLock(paths, () => {
+			appendTaskHistory(paths, record("t-inside-state-lock"), {
+				onUnpersisted: (message) => messages.push(message),
+			});
+		});
+		assert(
+			messages.length === 0,
+			`持主状态锁写历史不应告警：${messages.join(" | ")}`,
+		);
+		assert(
+			historyLines(paths).some((row) => row.taskId === "t-inside-state-lock"),
+			"历史应在持主锁期间也能写入",
+		);
+	},
+);
+
+// ---------------------------------------------------------------- G：非锁 IO 错误先告警后抛
+await check(
+	"结单历史：非锁原因（EACCES）先告警再抛，告警含 taskId 与 errcode",
+	() => {
+		const { paths } = freshProject("task-history-eacces");
+		appendTaskHistory(paths, record("t-eacces-seed"));
+		chmodSync(paths.taskHistory, 0o444);
+		try {
+			const messages = [];
+			let thrown;
+			try {
+				appendTaskHistory(paths, record("t-eacces"), {
+					onUnpersisted: (message) => messages.push(message),
+				});
+			} catch (error) {
+				thrown = error;
+			}
+			assert(thrown !== undefined, "非锁错误必须保持原有抛错行为");
+			assert(
+				messages.length === 1,
+				`非锁错误应先告警恰好 1 次，实际 ${messages.length} 次`,
+			);
+			assert(
+				messages[0].includes("t-eacces"),
+				`告警文案必须含 taskId：${messages[0]}`,
+			);
+			assert(
+				/非锁/.test(messages[0]),
+				`告警文案必须注明非锁原因：${messages[0]}`,
+			);
+			assert(
+				/code=EACCES|errcode=/.test(messages[0]),
+				`告警文案必须含可判别 errcode/code：${messages[0]}`,
+			);
+			assert(
+				messages[0].includes(paths.taskHistory),
+				`告警文案必须含文件路径：${messages[0]}`,
+			);
+		} finally {
+			chmodSync(paths.taskHistory, 0o644);
+		}
+		// 恢复可写后仍能正常追加（本轮失败没有留下脏状态）。
+		appendTaskHistory(paths, record("t-eacces-after"));
+		assert(
+			historyLines(paths).some((row) => row.taskId === "t-eacces-after"),
+			"权限恢复后应能继续追加",
+		);
+	},
+);
+// ---------------------------------------------------------------- E：死亡/重启残留 tmp 不自伤
+await check(
+	"结单历史：残留 *.tmp 与 599 行主文件并存时，重跑 append 只追加不误读",
+	() => {
+		const { paths } = freshProject("task-history-stale-tmp");
+		// 残留 tmp 与主文件并存时，重跑 append 只追加、不误读。
+		seedHistory(paths, 599);
+		// 模拟上一个进程在压缩 rename 之前死掉：tmp 里全是别的记录。
+		const staleTmp = `${paths.taskHistory}.999999.tmp`;
+		writeFileSync(
+			staleTmp,
+			`${JSON.stringify(record("ghost-0", { text: "幽灵记录" }))}\n`,
+			"utf8",
+		);
+		appendTaskHistory(paths, record("t-fresh"));
+		const rows = historyLines(paths);
+		assert(
+			rows.length === 600,
+			`应在 599 行上追加成 600 行，实际 ${rows.length}`,
+		);
+		assert(
+			rows[rows.length - 1].taskId === "t-fresh",
+			`最新一条应在末尾，实际 ${rows[rows.length - 1].taskId}`,
+		);
+		const back = readTaskHistory(paths, 1_000);
+		assert(
+			!back.some((row) => row.taskId === "ghost-0"),
+			"残留 tmp 的内容不能被当成历史读回",
+		);
+		assert(back.length === 600, `读回应是主文件 600 条，实际 ${back.length}`);
+		assert(
+			existsSync(staleTmp),
+			"残留 tmp 不属于本次追加，不应被误删（由清理流程处理）",
+		);
+	},
+);
+
+// ---------------------------------------------------------------- H：告警经 host.onWarning 到 UI
+
+/** 兜底超时：某条用例自己挂死时必须报错退出，不能把整个套件拖到超时。 */
+const withTimeout = async (label, run, ms = 20_000) => {
+	let timer;
+	const guard = new Promise((_, reject) => {
+		timer = setTimeout(
+			() => reject(new Error(`${label} 超过 ${ms}ms 未完成（用例自身挂死）`)),
+			ms,
+		);
+	});
+	try {
+		return await Promise.race([run(), guard]);
+	} finally {
+		clearTimeout(timer);
+	}
+};
+
+/**
+ * 真实 `StewardRuntime` + stub pool 的夹具。`pool.runTask` 用**显式 gate** 卡住回合，
+ * 让任务停在「在跑」态：锁忙窗口内 finishTask / stopWork 才能真的去写结单历史。
+ * 绝不能轮询 `runtime.pending` —— 它只在 runTask 返回后的结算里才缩小，等于自旋。
+ */
+const makeRuntime = (tag, hires) => {
+	const dir = mkdtempSync(join(tmpdir(), `steward-hist-warn-${tag}-`));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, hires);
+	saveTeam(paths, team);
+
+	const warnings = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		sessionId: `sess-${tag}`,
+		deliverToBoss: () => {},
+		onWarning: (m) => warnings.push(m),
+	});
+	runtime.tracker.hydrate();
+	runtime.pool.setMemberDir = async () => {};
+	runtime.pool.releaseMemberDir = async () => {};
+	runtime.pool.setContext = async () => {};
+	runtime.pool.abort = async () => {};
+	runtime.pool.say = async () => {};
+	runtime.pool.insert = async () => "";
+	let releaseGate;
+	const gate = new Promise((r) => {
+		releaseGate = r;
+	});
+	const fixture = {
+		dir,
+		paths,
+		runtime,
+		warnings,
+		started: 0,
+		release: () => releaseGate(),
+	};
+	runtime.pool.runTask = async (member) => {
+		fixture.started += 1;
+		await gate;
+		return { status: "done", text: `${member} 完工` };
+	};
+	return fixture;
+};
+
+/** 等 stub 的 runTask 被调用 `count` 次（任务确实开跑），自带兜底超时。 */
+const waitForStart = async (fixture, count = 1, ms = 10_000) => {
+	const begin = Date.now();
+	while (fixture.started < count) {
+		if (Date.now() - begin > ms) {
+			throw new Error(`等待任务开跑超过 ${ms}ms（started=${fixture.started}）`);
+		}
+		await new Promise((r) => setTimeout(r, 5));
+	}
+};
+
+/** 占住历史锁（真实 SQLite 独占），让下一次 `appendTaskHistory` 的同步重试预算耗尽。 */
+const holdHistoryLock = (paths) => {
+	mkdirSync(paths.locks, { recursive: true });
+	const holder = new DatabaseSync(join(paths.locks, HISTORY_LOCK_FILE), {
+		timeout: 0,
+	});
+	holder.exec("BEGIN EXCLUSIVE");
+	return () => {
+		holder.exec("COMMIT");
+		holder.close();
+	};
+};
+
+const TEAM = [
+	{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+	{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+];
+
+// ------------------------------------------------- ① 结单调用点：告警走 host.onWarning
+await check(
+	"结单历史告警①：finishTask 落历史时锁忙超预算 → host.onWarning 恰好 1 次且含 taskId",
+	() =>
+		withTimeout("结单历史告警①", async () => {
+			const f = makeRuntime("finish", TEAM);
+			try {
+				f.runtime.start();
+				const task = await f.runtime.createTask(
+					"w1",
+					"写一条历史会被放弃的任务",
+					"boss",
+				);
+				await waitForStart(f);
+				const releaseLock = holdHistoryLock(f.paths);
+				try {
+					const res = await f.runtime.finishTask("boss", task.taskId, {
+						outcome: "done",
+						summary: "验收通过",
+					});
+					assert(
+						res.ok,
+						`结单本身不能被历史写盘失败阻断：${JSON.stringify(res)}`,
+					);
+				} finally {
+					releaseLock();
+				}
+				const hits = f.warnings.filter((m) => m.includes(task.taskId));
+				assert(
+					hits.length === 1,
+					`结单时历史放弃写应经 host.onWarning 告警恰好 1 次，实际 ${hits.length} 次：${f.warnings.join(" | ")}`,
+				);
+				assert(
+					/另一个 Steward 进程/.test(hits[0]),
+					`告警必须含原因：${hits[0]}`,
+				);
+				assert(
+					f.runtime.taskMetrics().some((m) => m.taskId === task.taskId),
+					"历史失败不影响结单指标",
+				);
+			} finally {
+				f.release();
+				await f.runtime.stopAndWait();
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}),
+);
+
+// ------------------------------------------------- ② 停活调用点：告警走 host.onWarning
+await check(
+	"结单历史告警②：停活清账本时锁忙超预算 → host.onWarning 恰好 1 次且含 taskId",
+	() =>
+		withTimeout("结单历史告警②", async () => {
+			const f = makeRuntime("stop", TEAM);
+			try {
+				f.runtime.start();
+				const task = await f.runtime.createTask(
+					"w1",
+					"停活时会写停止历史",
+					"boss",
+				);
+				await waitForStart(f);
+				assert(
+					f.runtime.assignedTasksOf("w1").length === 1,
+					"前置：w1 应有 1 条在途任务",
+				);
+				const releaseLock = holdHistoryLock(f.paths);
+				try {
+					const res = await f.runtime.stopWork("阿岩");
+					assert(res.ok, `停活不能被历史写盘失败阻断：${JSON.stringify(res)}`);
+				} finally {
+					releaseLock();
+				}
+				const hits = f.warnings.filter((m) => m.includes(task.taskId));
+				assert(
+					hits.length === 1,
+					`停活写历史放弃时应经 host.onWarning 告警恰好 1 次，实际 ${hits.length} 次：${f.warnings.join(" | ")}`,
+				);
+				assert(
+					/另一个 Steward 进程/.test(hits[0]),
+					`告警必须含原因：${hits[0]}`,
+				);
+				assert(
+					!readTasks(f.paths).some((t) => t.taskId === task.taskId),
+					"历史失败不能妨碍账本清理",
+				);
+			} finally {
+				f.release();
+				await f.runtime.stopAndWait();
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}),
+);
+
+// ------------------------------------------------- ③ 两调用点都不再退回 console.warn
+await check(
+	"结单历史告警③：接到 host 时不再退回 console.warn（避免同一失败两条告警）",
+	() =>
+		withTimeout("结单历史告警③", async () => {
+			const f = makeRuntime("no-fallback", TEAM);
+			const consoleHits = [];
+			const realWarn = console.warn;
+			console.warn = (m) => consoleHits.push(String(m));
+			try {
+				f.runtime.start();
+				const task = await f.runtime.createTask(
+					"w1",
+					"只应有一条 UI 告警",
+					"boss",
+				);
+				await waitForStart(f);
+				const releaseLock = holdHistoryLock(f.paths);
+				try {
+					await f.runtime.finishTask("boss", task.taskId, {
+						outcome: "done",
+						summary: "验收",
+					});
+				} finally {
+					releaseLock();
+				}
+			} finally {
+				console.warn = realWarn;
+				f.release();
+				await f.runtime.stopAndWait();
+				const stderr = consoleHits.filter((m) => m.includes("结单历史"));
+				const ui = f.warnings.filter((m) => m.includes("结单历史"));
+				rmSync(f.dir, { recursive: true, force: true });
+				assert(
+					stderr.length === 0,
+					`已接 host 时不该再走 console.warn：${stderr.join(" | ")}`,
+				);
+				assert(ui.length === 1, `UI 侧仍应恰好 1 条：${ui.join(" | ")}`);
+			}
+		}),
+);
+
+// ------------------------------------------------- ④ 父目录不可建：也必须先告警再抛
+await check(
+	"结单历史：历史父目录不可建（ENOTDIR）时先告警再抛，不静默丢弃",
+	() => {
+		const { dir, paths } = freshProject("task-history-enotdir");
+		// 某一级父路径是普通文件 → `mkdirSync(dirname(taskHistory))` 抛 ENOTDIR。
+		// 锁目录另置（历史锁与历史目录无关），确保失败确实发生在锁回调里的 mkdir，
+		// 而不是更早的抢锁阶段：旧实现把这个 mkdir 放在锁外、try 外，会直接抛给静默 catch。
+		const blocker = join(dir, "not-a-dir");
+		writeFileSync(blocker, "占位", "utf8");
+		const historyPaths = {
+			...paths,
+			locks: join(dir, "history-locks"),
+			taskHistory: join(blocker, "steward", "task-history.jsonl"),
+		};
+
+		const messages = [];
+		let caught;
+		try {
+			appendTaskHistory(historyPaths, record("t-enotdir"), {
+				retryBudgetMs: 0,
+				onUnpersisted: (message) => messages.push(message),
+			});
+		} catch (error) {
+			caught = error;
+		}
+
+		assert(caught !== undefined, "父目录不可建时必须抛错，不能静默返回");
+		assert(
+			caught.code === "ENOTDIR",
+			`错误码应是 ENOTDIR，实际 ${caught.code}：${caught.message}`,
+		);
+		assert(
+			messages.length === 1,
+			`非锁失败必须恰好 1 条告警，实际 ${messages.length}`,
+		);
+		assert(
+			messages[0].includes("t-enotdir"),
+			`告警必须含 taskId：${messages[0]}`,
+		);
+		assert(
+			messages[0].includes("非锁原因"),
+			`告警必须点明非锁原因：${messages[0]}`,
+		);
+		assert(messages[0].includes("ENOTDIR"), `告警必须含错误码：${messages[0]}`);
+		assert(
+			existsSync(join(dir, "history-locks", HISTORY_LOCK_FILE)),
+			"失败必须发生在持锁回调内（历史锁已建立）",
+		);
+	},
+);
