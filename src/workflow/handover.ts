@@ -52,7 +52,9 @@ export function handoverFile(paths: StewardPaths): string {
 }
 
 function emptyInbox(): DepartmentInbox {
-	return { vacated: {}, items: [] };
+	// 字典用 null 原型：部门名/部长名可能刚好撞上 `__proto__`/`constructor` 这类原型键。
+	// 普通 `{}` 上 `vacated["__proto__"] = at` 改的是原型而不是建键（静默假成功、且污染原型）。
+	return { vacated: Object.create(null) as Record<string, number>, items: [] };
 }
 
 /** 读交接本；仅 ENOENT 返回空簿，损坏或读取失败抛出，防止后续写回把未交付回执静默抹空。 */
@@ -62,7 +64,9 @@ export function loadHandover(paths: StewardPaths): HandoverBook {
 	try {
 		text = readFileSync(file, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, departments: {} };
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return { version: 1, departments: Object.create(null) as Record<string, DepartmentInbox> };
+		}
 		throw error;
 	}
 	let parsed: unknown;
@@ -74,13 +78,17 @@ export function loadHandover(paths: StewardPaths): HandoverBook {
 	if (!isRecord(parsed) || parsed.version !== 1 || (parsed.departments !== undefined && !isRecord(parsed.departments))) {
 		throw new Error(`交接簿格式无效：${file}`);
 	}
-	const departments: Record<string, DepartmentInbox> = {};
+	// 承载对象必须是 null 原型：`JSON.parse` 出来的 `"__proto__"` 是自有属性，逐项填进普通 `{}` 时
+	// `departments["__proto__"] = box` 会改原型而不是建键（历史数据就此读丢且被污染）。
+	const departments = Object.create(null) as Record<string, DepartmentInbox>;
 	for (const [name, inbox] of Object.entries((parsed.departments as Record<string, unknown> | undefined) ?? {})) {
 		if (!isRecord(inbox)) continue;
-		departments[name] = {
-			vacated: isRecord(inbox.vacated) ? (inbox.vacated as Record<string, number>) : {},
-			items: Array.isArray(inbox.items) ? (inbox.items as HandoverItem[]) : [],
-		};
+		// `vacated` 也要换一进 null 原型：`vacate()` 会往它上面写新键，普通对象对原型键同样会被击穿。
+		const vacated = Object.create(null) as Record<string, number>;
+		if (isRecord(inbox.vacated)) {
+			for (const [who, at] of Object.entries(inbox.vacated)) vacated[who] = at as number;
+		}
+		departments[name] = { vacated, items: Array.isArray(inbox.items) ? (inbox.items as HandoverItem[]) : [] };
 	}
 	return { version: 1, departments };
 }
@@ -95,8 +103,12 @@ function save(paths: StewardPaths, book: HandoverBook): void {
 }
 
 function inbox(book: HandoverBook, department: string): DepartmentInbox {
-	const found = book.departments[department];
-	if (found) return found;
+	// 先问自有属性：普通对象上 `departments["constructor"]` 拿到的是继承来的函数，
+	// 直接 `found.items.push(...)` 就会炸成 `Cannot read properties of undefined`。
+	if (Object.hasOwn(book.departments, department)) {
+		const own = book.departments[department];
+		if (own) return own;
+	}
 	const fresh = emptyInbox();
 	book.departments[department] = fresh;
 	return fresh;
@@ -113,6 +125,10 @@ export function departmentOfVacated(book: HandoverBook, name: string): string | 
 /** 记下「这个部门的部长离任了」。补任前它一直是消息的落处。 */
 export function vacate(paths: StewardPaths, department: string, manager: string): void {
 	if (!department) return;
+	// `manager` 是 `vacated` 的键（成员名索引）：先过字符集，挡掉 JSON 键里的怪字符。
+	// 分工：`assertDepartmentName` 判部门名业务合法性（拒原型键与兜底名），
+	// `assertHandoverName` 判「当键使的成员名」字符集（不拦原型键，历史数据里的这些部门才能继续写）。
+	assertHandoverName(manager);
 	withStateLock(paths, () => {
 		const book = loadHandover(paths);
 		inbox(book, department).vacated[manager] = Date.now();
@@ -132,6 +148,8 @@ export function push(
 	item: Omit<HandoverItem, "id" | "at">,
 ): HandoverItem | undefined {
 	if (!department) return undefined;
+	// `to` 是原收件人（成员 name），落盘后同样当键用，先在入口把字符集挡住。
+	assertHandoverName(item.to);
 	const entry: HandoverItem = {
 		...item,
 		id: randomUUID(),
@@ -159,12 +177,16 @@ export function backlog(paths: StewardPaths): Array<{ department: string; count:
 
 /** 按落盘顺序读取，只有收到会话确认才移除该条消息。 */
 export function readHandover(paths: StewardPaths, department: string): HandoverItem[] {
-	return loadHandover(paths).departments[department]?.items ?? [];
+	const departments = loadHandover(paths).departments;
+	// 读路径对任何部门名都不能抛：原型键在盘上没有就是空数组，绝不能从原型链上“读”出一个假部门。
+	if (!Object.hasOwn(departments, department)) return [];
+	return departments[department]?.items ?? [];
 }
 
 export function acknowledgeHandover(paths: StewardPaths, department: string, id: string): boolean {
 	return withStateLock(paths, () => {
 		const book = loadHandover(paths);
+		if (!Object.hasOwn(book.departments, department)) return false;
 		const box = book.departments[department];
 		if (!box?.items.some((item) => item.id === id)) return false;
 		box.items = box.items.filter((item) => item.id !== id);
@@ -181,7 +203,13 @@ export function renderHandover(item: HandoverItem): string {
 	return `[补任交接 · 原部长离任 ${when}] ${tag}${task}（发件人 ${item.from}）\n${item.text}`;
 }
 
-/** 成员名合法性（交接文件按成员名索引，必须挡住路径穿越）。 */
+/**
+ * 成员名合法性（交接文件按成员名索引，必须挡住路径穿越）。
+ *
+ * 与 `assertDepartmentName` 的分工：那边判部门名的业务合法性（含「不许是原型键」），这边只看
+ * 「作为交接簿键用的字符串」的字符集。所以原型键在这里是**放行**的（历史 `handover.json` 里
+ * 可能已经有 `__proto__` 部门，安全修复不能反过来让旧数据写不进去）。
+ */
 export function assertHandoverName(name: string): string {
 	return assertSafeName(name, "handover key");
 }

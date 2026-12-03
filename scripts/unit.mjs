@@ -93,6 +93,7 @@ const suites = [
 	"panel-render.mjs",
 	"authz.mjs",
 	"department.mjs",
+	"department-keys.mjs",
 	"lifecycle-status.mjs",
 	"reload-and-input.mjs",
 	"mode-and-receipt.mjs",

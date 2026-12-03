@@ -21,6 +21,30 @@ export const DIRECT = "";
 /** 旧的兜底部门名：现在只用来把老数据迁移干净。 */
 const LEGACY_DIRECT = new Set(["general", "全局", "默认"]);
 
+/**
+ * JavaScript 原型上的键（固定表，不用 `name in {}` 那种随原型链变化的判据）。
+ *
+ * 为什么必须挡：部门名会被拿去当字典键（`handover.json` 的 `departments`、`vacated`），
+ * 普通对象上 `box["__proto__"] = x` 改的是原型而不是建键、`box["constructor"]` 拿到的是
+ * 继承来的函数 —— 用户看到的是 `TypeError: Cannot read properties of undefined (reading 'push')`。
+ * 这些名字在业务上也没有任何意义，入口直接拒掉，同时把「谁是谁」留给白名单。
+ */
+const PROTOTYPE_KEYS = new Set([
+	"__proto__",
+	"prototype",
+	"constructor",
+	"toString",
+	"toLocaleString",
+	"valueOf",
+	"hasOwnProperty",
+	"isPrototypeOf",
+	"propertyIsEnumerable",
+	"__defineGetter__",
+	"__defineSetter__",
+	"__lookupGetter__",
+	"__lookupSetter__",
+]);
+
 /** 成员的部门名（空串 = 直属 boss）。 */
 export function departmentOf(member: Pick<Member, "department">): string {
 	return (member.department ?? "").trim();
@@ -81,6 +105,9 @@ export function assertDepartmentName(raw: string | undefined): string {
 	const name = (raw ?? "").trim();
 	if (!name) throw new TeamError("部门名不能是空的（不需要部门的成员留空，表示直属 boss）", "");
 	if (/[\r\n\t]/.test(name)) throw new TeamError(`部门名不能包含换行或制表符: ${JSON.stringify(name)}`, "");
+	if (PROTOTYPE_KEYS.has(name)) {
+		throw new TeamError(`部门名不能是 JavaScript 原型上的键：${name}`, "");
+	}
 	if (name.length > 24) throw new TeamError(`部门名太长（≤24 字符）: ${name}`, "");
 	if (LEGACY_DIRECT.has(name)) {
 		throw new TeamError(`「${name}」不是部门名：不需要部门的成员留空，直属 boss`, "");
