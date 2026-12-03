@@ -3539,9 +3539,13 @@ await check("结算/H：正式 report(done) 后同回合失败，不得覆盖交
 		holdTurn4.resolve();
 		await rt.settlePending(3000);
 		const cancelBody = readFileSync(t4.reportPath, "utf8");
-		assert(cancelBody.includes("error: cancelled"), `取消报告的 ## Result 段应为 cancelled：\n${cancelBody}`);
-		assert(!cancelBody.includes("取消前交付"), `取消报告不得把交付正文挪进正文段：\n${cancelBody}`);
-		assert(!cancelBody.includes("## Warnings"), `取消路径不得新增 Warnings 段：\n${cancelBody}`);
+		// 取消口径已翻转（boss 08:09）：已确证正式交付的工单被取消，`## Result` 必须保留交付正文，
+		// 诊断（`error: cancelled`）挪进既有 `## Warnings` 段 —— 取消不能把成员交的东西一起抹掉。
+		const cancelResult = cancelBody.split("\n## Result\n\n")[1]?.split("\n\n##")[0]?.trim() ?? "";
+		assert(cancelResult === "取消前交付", `取消报告的 ## Result 必须是正式交付正文：\n${cancelBody}`);
+		assert(!cancelResult.includes("[验收结单"), `取消报告不得带验收结单尾注：\n${cancelBody}`);
+		assert(cancelBody.includes("- status: failed"), `取消必须保留 failed 状态：\n${cancelBody}`);
+		assert(cancelBody.includes("## Warnings\n\nerror: cancelled"), `取消原因必须在 ## Warnings 里可见：\n${cancelBody}`);
 
 		// ---- 反向 2：report(done) 两次，以最后一次为准（F8 不回归）----
 		const entered3 = Promise.withResolvers();
@@ -4234,5 +4238,234 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 			}
 		}
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确认的正式交付正文", async () => {
+	const freshDir = () => mkdtempSync(join("/var/tmp", "steward-cancel-delivery-"));
+	const DELIVERY = "结论：正式交付正文，来源 report(done)";
+	const resultSection = (md) => {
+		const rest = md.split("\n## Result\n\n")[1];
+		if (rest === undefined) return "";
+		return rest.split("\n\n##")[0].trim();
+	};
+	const warningsSection = (md) => {
+		const rest = md.split("\n## Warnings\n\n")[1];
+		if (rest === undefined) return "";
+		return rest.split("\n\n##")[0].trim();
+	};
+	const reportBody = (task) => (existsSync(task.reportPath) ? readFileSync(task.reportPath, "utf8") : "");
+	const started = [];
+	const mk = (dir) => {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.start();
+		started.push(rt);
+		return rt;
+	};
+	// 在回合里提交 report(done)：账本写下 reportedDone + lastReportText，正式交付就此确证。
+	const deliverDone = (rt, task, text) =>
+		new Promise((resolve) => {
+			rt.pool.eventHandlers[0]("w1", { kind: "report", generation: 1, escalate: false, taskId: task.taskId, reportKind: "done", text });
+			setImmediate(() => resolve());
+		});
+
+	try {
+		// ---- ① 等待验收的取消：正式交付正文必须逐字留在 `## Result` ----
+		{
+			const dir = freshDir();
+			const rt = mk(dir);
+			const gate = { resolve: () => {} };
+			const opened = new Promise((resolve) => {
+				gate.resolve = resolve;
+			});
+			rt.pool.runTask = async () => {
+				await opened;
+				return { status: "done", text: "" };
+			};
+			const task = await rt.createTask("w1", "改 hooks 防抖");
+			await deliverDone(rt, task, DELIVERY);
+			gate.resolve();
+			await rt.settlePending(2000);
+			const rec = rt.assignedTasks.get(task.taskId);
+			assert(rec?.reportedDone === true && rec.lastReportText === DELIVERY, `① 前置：账本应已确证正式交付：${JSON.stringify(rec)}`);
+			assert(reportBody(task).includes(DELIVERY), "① 前置：正常结算的报告里应已有交付正文");
+			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "派活人取消" });
+			assert(cancelled.ok, `① 取消应成功：${JSON.stringify(cancelled)}`);
+			const body = reportBody(task);
+			console.log(`[① 取消后 ## Result] ${JSON.stringify(resultSection(body))}`);
+			console.log(`[① 取消后 status 行] ${body.split("\n").find((line) => line.startsWith("- status:"))}`);
+			console.log(`[① 取消后 ## Warnings] ${JSON.stringify(warningsSection(body))}`);
+			assert(resultSection(body) === DELIVERY, `① ## Result 必须逐字等于正式交付正文，实际 ${JSON.stringify(resultSection(body))}`);
+			assert(!resultSection(body).includes("[验收结单"), "① ## Result 不得出现验收结单尾注");
+			assert(body.includes("- status: failed"), "① 取消必须保留 failed 状态");
+			assert(warningsSection(body).includes("error: cancelled"), `① 取消原因必须仍可见（## Warnings），实际 ${JSON.stringify(warningsSection(body))}`);
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+
+		// ---- ② 非正式取消：从没交过正文就不能拿验收/取消标记冒充正式结果 ----
+		{
+			const dir = freshDir();
+			const rt = mk(dir);
+			const gate = { resolve: () => {} };
+			const opened = new Promise((resolve) => {
+				gate.resolve = resolve;
+			});
+			rt.pool.runTask = async () => {
+				await opened;
+				return { status: "done", text: "" };
+			};
+			const task = await rt.createTask("w1", "改 merge 策略");
+			gate.resolve();
+			await rt.settlePending(2000);
+			const rec = rt.assignedTasks.get(task.taskId);
+			assert(!rec?.lastReportText, `② 前置：账本不得有正式交付正文：${JSON.stringify(rec)}`);
+			// 让取消真的走到覆盖写：磁盘上没有旧报告时 `finishTask` 必须写一份，`## Result` 才可观测。
+			rmSync(task.reportPath, { force: true });
+			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled" });
+			assert(cancelled.ok, `② 取消应成功：${JSON.stringify(cancelled)}`);
+			const body = reportBody(task);
+			console.log(`[② 非正式取消 ## Result] ${JSON.stringify(resultSection(body))}`);
+			assert(resultSection(body) === "error: cancelled", `② 无正式交付时 ## Result 必须保持失败诊断，实际 ${JSON.stringify(resultSection(body))}`);
+			assert(!resultSection(body).includes("[验收结单"), "② ## Result 不得出现验收结单尾注");
+			assert(!resultSection(body).includes("任务已由上级取消"), "② 不得用取消文案冒充正文");
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+
+		// ---- ③ 已落盘兼容：报告已存在且正文正确，取消的覆盖写不得替换正文 ----
+		{
+			const dir = freshDir();
+			const rt = mk(dir);
+			let aborted = false;
+			rt.pool.abort = async () => {
+				aborted = true;
+			};
+			const entered = { resolve: () => {} };
+			const opened = new Promise((resolve) => {
+				entered.resolve = resolve;
+			});
+			rt.pool.runTask = async (_name, _text, _timeout, signal) => {
+				entered.resolve();
+				await new Promise((resolve) => {
+					if (signal?.aborted) resolve();
+					else signal?.addEventListener("abort", resolve, { once: true });
+				});
+				return { status: "failed", text: "", error: "cancelled" };
+			};
+			const task = await rt.createTask("w1", "改 lint 规则");
+			await opened;
+			await deliverDone(rt, task, DELIVERY);
+			assert(rt.assignedTasks.get(task.taskId)?.reportedDone === true, "③ 前置：回合里应已提交正式交付");
+			// 模拟「报告已落盘且正文正确」：磁盘上先有正文。
+			mkdirSync(join(stewardPaths(dir).reports), { recursive: true });
+			const seeded = ["# 预置报告", "", "## Result", "", DELIVERY, ""].join("\n");
+			writeFileSync(task.reportPath, seeded, "utf8");
+			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "走人在取消" });
+			assert(cancelled.ok, `③ 取消应成功：${JSON.stringify(cancelled)}`);
+			assert(aborted, "③ 取消在跑任务必须 abort 该成员回合");
+			await rt.settlePending(2000);
+			const body = reportBody(task);
+			console.log(`[③ 已落盘后 ## Result] ${JSON.stringify(resultSection(body))}`);
+			console.log(`[③ 已落盘前后缀] ${JSON.stringify(body.slice(0, 40))}`);
+			assert(resultSection(body) === DELIVERY, `③ 覆盖写不得替换正文，实际 ${JSON.stringify(resultSection(body))}`);
+			assert(!resultSection(body).includes("[验收结单"), "③ ## Result 不得出现验收结单尾注");
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+
+		// ---- ④ 普通 done 验收不回归：正文 + `[验收结单 · …]` 尾注的原有形态 ----
+		{
+			const dir = freshDir();
+			const rt = mk(dir);
+			const gate = { resolve: () => {} };
+			const opened = new Promise((resolve) => {
+				gate.resolve = resolve;
+			});
+			rt.pool.runTask = async () => {
+				await opened;
+				return { status: "done", text: "" };
+			};
+			const task = await rt.createTask("w1", "改 prompts 常量");
+			await deliverDone(rt, task, DELIVERY);
+			gate.resolve();
+			await rt.settlePending(2000);
+			const accepted = await rt.finishTask("boss", task.taskId, { outcome: "done", summary: "验收通过" });
+			assert(accepted.ok, `④ 验收应成功：${JSON.stringify(accepted)}`);
+			const body = reportBody(task);
+			const expected = `${DELIVERY}\n\n[验收结单 · boss] 验收通过`;
+			console.log(`[④ done 验收 ## Result] ${JSON.stringify(resultSection(body))}`);
+			assert(resultSection(body) === expected, `④ done 验收的 ## Result 必须与改前逐字相同，实际 ${JSON.stringify(resultSection(body))}`);
+			assert(!body.includes("## Warnings"), "④ done 验收不得新增 ## Warnings 段");
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+
+		// ---- ⑤ 无正式交付的普通验收：兜底串不变 ----
+		{
+			const dir = freshDir();
+			const rt = mk(dir);
+			const gate = { resolve: () => {} };
+			const opened = new Promise((resolve) => {
+				gate.resolve = resolve;
+			});
+			rt.pool.runTask = async () => {
+				await opened;
+				return { status: "done", text: "" };
+			};
+			const task = await rt.createTask("w1", "改 changelog");
+			gate.resolve();
+			await rt.settlePending(2000);
+			assert(!rt.assignedTasks.get(task.taskId)?.lastReportText, "⑤ 前置：账本不得有正式交付正文");
+			// 磁盘上没有旧报告时 `finishTask` 才写兜底报告，兜底串才可观测。
+			rmSync(task.reportPath, { force: true });
+			const accepted = await rt.finishTask("boss", task.taskId, { outcome: "done" });
+			assert(accepted.ok, `⑤ 验收应成功：${JSON.stringify(accepted)}`);
+			const body = reportBody(task);
+			console.log(`[⑤ 无正文验收 ## Result] ${JSON.stringify(resultSection(body))}`);
+			assert(resultSection(body) === "任务已由上级验收结单。", `⑤ 兜底串必须逐字不变，实际 ${JSON.stringify(resultSection(body))}`);
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+
+		// ---- ⑥ 未交卷、但账本里留着失败文案的取消：`delivery` 只有「正式交付正文」才算，
+		//       失败文案不是交付物，取消不该把 `失败：…` 抬成 `## Result` 冒充结果；诊断留在 `## Warnings`。 ----
+		{
+			const dir = freshDir();
+			const rt = mk(dir);
+			// 用真回合抛错造账本：`settleTaskOutcome` 的失败分支写 `lastReportText = "失败：boom"`，`reportedDone` 保持非 true。
+			rt.pool.runTask = async () => ({ status: "failed", text: "", error: "boom" });
+			const task = await rt.createTask("w1", "改 release 脚本");
+			await rt.settlePending(2000);
+			const rec = rt.assignedTasks.get(task.taskId);
+			assert(rec?.lastReportText === "失败：boom" && rec.reportedDone !== true, `⑥ 前置：账本应是失败文案且未确认交付：${JSON.stringify(rec)}`);
+			rmSync(task.reportPath, { force: true });
+			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled" });
+			assert(cancelled.ok, `⑥ 取消应成功：${JSON.stringify(cancelled)}`);
+			const body = reportBody(task);
+			console.log(`[⑥ 取消后 ## Result] ${JSON.stringify(resultSection(body))}`);
+			console.log(`[⑥ ## Warnings] ${JSON.stringify(warningsSection(body))}`);
+			console.log(`[⑥ status 行] ${body.split("\n").find((line) => line.startsWith("- status:"))}`);
+			// 判据是「正式交付标志」而不是文案前缀：`reportedDone` 非 true 时失败文案不进 `## Result`，
+			// 普通 failed 回合不许伪造正文；取消诊断走 `## Warnings`。
+			assert(resultSection(body) === "error: cancelled", `⑥ 未正式交卷的失败文案不得冒充正文，## Result 应为失败诊断，实际 ${JSON.stringify(resultSection(body))}`);
+			assert(!resultSection(body).includes("失败：boom"), "⑥ 取消不得把失败文案抬进 ## Result");
+			assert(!warningsSection(body).includes("失败：boom"), `⑥ ## Warnings 也不该出现交付/失败正文：${JSON.stringify(warningsSection(body))}`);
+			// 无 delivery 时 `renderReport` 走旧的 `error:` 单段形态：取消原因写在 `## Result` 里，`## Warnings` 不出现。
+			assert(warningsSection(body) === "", `⑥ 未传 delivery 时不得新增 Warnings 段：${JSON.stringify(warningsSection(body))}`);
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				/* 已停过 */
+			}
+		}
 	}
 });

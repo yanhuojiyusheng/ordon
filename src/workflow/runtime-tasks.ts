@@ -774,6 +774,10 @@ export class TaskController {
 					member: target,
 					task: record?.text ?? pendingJob?.text ?? "",
 					reply: finalReply || (outcome === "cancelled" ? "任务已由上级取消。" : "任务已由上级验收结单。"),
+					// 取消会把状态写成 `failed`，`renderReport` 那时只认 `delivery`；不传就等于把正式交付正文抹成诊断串。
+					// 但只认账本上的正式交付标志：失败回合留下的 `失败：…` 文案不是交付物，抬进 `## Result` 就是伪造正文。
+					// 判据用标志而不是文案前缀；`finalReply` 也不能用，它带着 `[验收结单 · …]` 验收尾注。
+					delivery: record?.reportedDone === true ? record.lastReportText?.trim() || undefined : undefined,
 					error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
 					startedAt: record?.createdAt ?? pendingJob?.acceptedAt ?? Date.now(),
 					finishedAt: Date.now(),
