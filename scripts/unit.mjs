@@ -126,10 +126,23 @@ if (unknownFilters.length > 0) {
 const selectedSuites = requestedSuites.length > 0 ? suites.filter((s) => requestedSuites.includes(s)) : suites;
 for (const suite of selectedSuites) await import(`./unit/${suite}`);
 
-const { state, check, assert, statusModule, visibleWidth } = await import("./unit/lib/context.mjs");
+const { state, check, assert, statusModule, visibleWidth, load } = await import("./unit/lib/context.mjs");
 
-function finishUnitRun(targetSuites, includeRunnerChecks) {
+async function finishUnitRun(targetSuites, includeRunnerChecks) {
 	const { passed, failed } = state;
+	if (process.env.PI_STEWARD_DISABLE_TMP_CLEANUP !== "1") {
+		try {
+			const { sweepStaleTempDirs } = await load("project/tmp-cleanup.js");
+			sweepStaleTempDirs({
+				maxAgeMs: 30 * 60 * 1000,
+				maxDelete: 300,
+				maxDurationMs: 300,
+				exclude: [buildDir],
+			});
+		} catch {
+			// 清扫异常绝不影响单测结果或退出码。
+		}
+	}
 	const source = [
 		...(includeRunnerChecks ? [import.meta.url] : []),
 		...targetSuites.map((suite) => new URL(`./unit/${suite}`, import.meta.url)),
@@ -151,7 +164,7 @@ function finishUnitRun(targetSuites, includeRunnerChecks) {
 }
 
 if (requestedSuites.length > 0) {
-	finishUnitRun(selectedSuites, false);
+	await finishUnitRun(selectedSuites, false);
 }
 
 // M14：条数必须和实际执行数一致。
@@ -186,4 +199,4 @@ await check("L4：状态锁的回调必须是同步的（async 一 await 就提�
 	}
 });
 
-finishUnitRun(selectedSuites, true);
+await finishUnitRun(selectedSuites, true);

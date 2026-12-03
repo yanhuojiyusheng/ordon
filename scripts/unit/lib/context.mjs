@@ -3,6 +3,7 @@ import {
 	existsSync,
 	mkdtempSync,
 	readFileSync,
+	rmSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -91,9 +92,23 @@ export const assert = (cond, message) => {
 	if (!cond) throw new Error(message);
 };
 
-/** 每次拿一个干净的项目目录。 */
+const createdTempDirs = new Set();
+if (process.env.PI_UNIT_KEEP_TMP !== "1") {
+	process.once("exit", () => {
+		for (const dir of createdTempDirs) {
+			try {
+				rmSync(dir, { recursive: true, force: true });
+			} catch {
+				// 退出清理失败不覆盖测试退出码。
+			}
+		}
+	});
+}
+
+/** 每次拿一个干净的项目目录（退出时自动清理）。 */
 export const freshProject = (tag) => {
 	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	createdTempDirs.add(dir);
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };
@@ -146,9 +161,10 @@ export const handoverModule = await load("workflow/handover.js");
 // ---------------------------------------------------------------- 并行写：git worktree 隔离
 export const wt = await load("workflow/worktree.js");
 
-/** 建一个一次性 git 仓库（带一次提交与一个分支）；不是 git 仓库时只建目录。 */
+/** 建一个一次性 git 仓库（带一次提交与一个分支；不是 git 仓库时只建目录；退出时自动清理）。 */
 export function freshRepo(tag, withGit = true) {
 	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	createdTempDirs.add(dir);
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	if (withGit) {
 		wt.git(dir, ["init", "-q", "-b", "main"]);

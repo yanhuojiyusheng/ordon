@@ -3,6 +3,7 @@ import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js
 import { appendCrashLog } from "../project/crash-log.js";
 import { withStateLock } from "../project/lock.js";
 import { assertSafeName, notesFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
+import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
@@ -166,6 +167,9 @@ export class StewardRuntime {
 	private retryMembers = new Map<string, number>();
 	/** pause/resume 的 FIFO 串行队列：同一时刻只允许一次在跑，后到者排队等前一个落定。 */
 	private lifecycle: Promise<void> = Promise.resolve();
+	/** 后台延迟清扫闲置临时目录的定时器（启动 15 秒后首次、之后每 30 分钟一次）。 */
+	private tmpSweepTimer: NodeJS.Timeout | undefined;
+	private tmpSweepInterval: NodeJS.Timeout | undefined;
 	/** 当前对话对象：undefined = boss（默认），成员 name = 直接跟这个人说。 */
 	private target: string | undefined;
 
@@ -477,6 +481,39 @@ export class StewardRuntime {
 			this.options.onChange?.();
 		});
 		this.roster.replayHandovers();
+		this.scheduleTempCleanup();
+	}
+
+	private clearTempCleanupTimers(): void {
+		if (this.tmpSweepTimer) clearTimeout(this.tmpSweepTimer);
+		if (this.tmpSweepInterval) clearInterval(this.tmpSweepInterval);
+		this.tmpSweepTimer = undefined;
+		this.tmpSweepInterval = undefined;
+	}
+
+	private scheduleTempCleanup(): void {
+		this.clearTempCleanupTimers();
+		if (process.env.PI_STEWARD_DISABLE_TMP_CLEANUP === "1") return;
+		const runSweep = (): void => {
+			if (this.stopped || this.closing) return;
+			try {
+				sweepStaleTempDirs({
+					maxAgeMs: DEFAULT_STALE_TMP_MS,
+					maxDelete: 200,
+					maxDurationMs: 100,
+					exclude: [this.cwd],
+				});
+			} catch {
+				// 后台清扫绝不影响正常工作。
+			}
+		};
+		this.tmpSweepTimer = setTimeout(() => {
+			this.tmpSweepTimer = undefined;
+			runSweep();
+		}, 15_000);
+		this.tmpSweepTimer.unref?.();
+		this.tmpSweepInterval = setInterval(runSweep, DEFAULT_STALE_TMP_MS);
+		this.tmpSweepInterval.unref?.();
 	}
 
 	private cancelTasks(targets?: ReadonlySet<string>): number {
@@ -501,6 +538,7 @@ export class StewardRuntime {
 		// 必须在清空之前先由 `session_shutdown` 的 `takeBossBuffer()` 带走（reload 分支）。
 		// quit 分支当下仍会丢掉它，属后续单范围。
 		this.cancelTasks();
+		this.clearTempCleanupTimers();
 		// 关闭时结算在跑时长，保留成员的运行状态供重启恢复。
 		this.tracker.flushActiveDurations();
 		this.tracker.stop();

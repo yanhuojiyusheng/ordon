@@ -3,6 +3,8 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	rmSync,
+	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -205,5 +207,106 @@ await check("只读沙箱：reviewer / manager 默认启用 bwrap 改写 bash，
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 steward 临时目录，并受预算限制", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { sweepStaleTempDirs, DEFAULT_STALE_TMP_MS } = await load("project/tmp-cleanup.js");
+	const { acquireProjectLock } = await load("project/lock.js");
+
+	const root = mkdtempSync(join(tmpdir(), "tmp-cleanup-suite-"));
+	const now = 1_800_000_000_000;
+	const oldSec = (now - DEFAULT_STALE_TMP_MS - 60_000) / 1000;
+	const recentSec = (now - 120_000) / 1000;
+	const touch = (target, sec) => utimesSync(target, sec, sec);
+
+	try {
+		// 1) 超 30 分钟的 steward-* / pi-steward-* 目录：应当被删。
+		const oldSteward = join(root, "steward-old-1");
+		const oldPiSteward = join(root, "pi-steward-old-2");
+		mkdirSync(join(oldSteward, "sub"), { recursive: true });
+		writeFileSync(join(oldSteward, "sub", "a.txt"), "x", "utf8");
+		touch(join(oldSteward, "sub", "a.txt"), oldSec);
+		touch(join(oldSteward, "sub"), oldSec);
+		touch(oldSteward, oldSec);
+
+		mkdirSync(oldPiSteward, { recursive: true });
+		touch(oldPiSteward, oldSec);
+
+		// 2) 未满 30 分钟的活跃目录：保留。
+		const freshDir = join(root, "steward-fresh");
+		mkdirSync(freshDir, { recursive: true });
+		touch(freshDir, recentSec);
+
+		// 3) 顶层目录 mtime 很旧，但内部子文件 2 分钟前刚被写入：深度校验必须保住它。
+		const deepActive = join(root, "steward-deep-active");
+		mkdirSync(join(deepActive, "nested"), { recursive: true });
+		const nestedFile = join(deepActive, "nested", "live.log");
+		writeFileSync(nestedFile, "running", "utf8");
+		touch(nestedFile, recentSec);
+		touch(join(deepActive, "nested"), oldSec);
+		touch(deepActive, oldSec);
+
+		// 4) 非 steward 前缀与符号链接：一律不得触碰（目标目录也完好）。
+		const otherApp = join(root, "other-app-old");
+		mkdirSync(otherApp, { recursive: true });
+		touch(otherApp, oldSec);
+
+		const symlinkTarget = join(root, "external-target");
+		mkdirSync(symlinkTarget, { recursive: true });
+		touch(symlinkTarget, oldSec);
+		const symlinkEntry = join(root, "steward-symlink-old");
+		symlinkSync(symlinkTarget, symlinkEntry, "dir");
+
+		// 5) 在 exclude 排除清单中的旧目录：保留。
+		const excludedDir = join(root, "steward-excluded-old");
+		mkdirSync(excludedDir, { recursive: true });
+		touch(excludedDir, oldSec);
+
+		// 6) 持有活跃 SQLite 排他锁的旧目录：即使 mtime 很旧也必须跳过。
+		const lockedDir = join(root, "steward-locked-old");
+		const lockFile = join(lockedDir, ".pi/steward-locks/state.sqlite");
+		const release = acquireProjectLock(lockFile, "exclusive");
+		let maxDeleteRes;
+		let sweepRes;
+		try {
+			touch(lockFile, oldSec);
+			touch(join(lockedDir, ".pi/steward-locks"), oldSec);
+			touch(join(lockedDir, ".pi"), oldSec);
+			touch(lockedDir, oldSec);
+
+			// 7) 预算限流：maxDelete: 1 每次至多删 1 条，剩下的留给下一轮。
+			maxDeleteRes = sweepStaleTempDirs({
+				baseDir: root,
+				now,
+				exclude: [excludedDir],
+				maxDelete: 1,
+				maxDurationMs: 5_000,
+			});
+			assert(maxDeleteRes.removed.length === 1, `maxDelete=1 时本轮只能删 1 个，实际 ${JSON.stringify(maxDeleteRes)}`);
+			assert(maxDeleteRes.skippedBudget === 1, `触达 maxDelete 上限时应记入 skippedBudget：${JSON.stringify(maxDeleteRes)}`);
+
+			// 再跑一轮放开预算：剩下的那个超期目录也应删掉，其余全部安然无恙。
+			sweepRes = sweepStaleTempDirs({
+				baseDir: root,
+				now,
+				exclude: [excludedDir],
+				maxDelete: 50,
+				maxDurationMs: 5_000,
+			});
+		} finally {
+			release();
+		}
+
+		assert(!existsSync(oldSteward) && !existsSync(oldPiSteward), "超 30 分钟且无锁的 steward 临时目录均应被清理");
+		assert(existsSync(freshDir), "未满 30 分钟的新临时目录不得清理");
+		assert(existsSync(deepActive) && existsSync(nestedFile), "内部近期活跃写入的临时目录不得清理");
+		assert(existsSync(otherApp), "非 steward 前缀目录不得触碰");
+		assert(existsSync(symlinkEntry) && existsSync(symlinkTarget), "符号链接及目标目录不得删除");
+		assert(existsSync(excludedDir), "exclude 排除目录不得删除");
+		assert(existsSync(lockedDir) && sweepRes.skippedLocked >= 1, `活跃 SQLite 锁占用的目录必须跳过：${JSON.stringify(sweepRes)}`);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });
