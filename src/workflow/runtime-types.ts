@@ -30,6 +30,7 @@ export type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 export type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
 export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
+export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
 export type MemberIdentity = Pick<Member, "name" | "generation">;
 
 export type AssignedTaskRecord = UnifiedTaskRecord;
@@ -238,13 +239,19 @@ export interface RuntimeHost {
 	): T;
 	assignedTasksOf(name: string): AssignedTaskRecord[];
 	releaseWorktree(member: string): Promise<void>;
+	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
+	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
+	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string };
+	pruneWorktrees(options?: { filter?: (record: WorktreeRecord) => boolean; pruneOrphanBranches?: boolean }): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
+	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;
 	isolationVerdict(target: string, forceIsolate?: boolean): ReturnType<WorktreeCoordinator["isolationVerdict"]>;
 	isolateFor(
 		taskId: string,
 		target: string,
 		verdict?: ReturnType<WorktreeCoordinator["isolationVerdict"]>,
 		existing?: WorktreeRecord,
+		assigner?: string,
 	): ReturnType<WorktreeCoordinator["isolateFor"]>;
 	deliverBossDirect(text: string, urgent: boolean): void;
 	/** 取出重放队列（供 `flushFollowUps` 合并投递）；失败时用 `restoreReplayedBoss` 原序回填。 */

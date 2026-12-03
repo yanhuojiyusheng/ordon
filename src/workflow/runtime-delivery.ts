@@ -12,9 +12,11 @@ import {
 	type ReportEvent,
 	type RuntimeHost,
 	type TalkEvent,
+	type WorktreeEvent,
 } from "./runtime-types.js";
 import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
+import { inspectWorktreeValidity } from "./worktree.js";
 
 /**
  * 协作通信、等待屏障、回执路由与成员事件处理控制器。
@@ -571,6 +573,72 @@ export class DeliveryController {
 			summary: event.summary,
 		});
 		await this.replyToManager(actor, result.message);
+	}
+
+	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {
+		const team = this.host.reload();
+		const sender = team.members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const baseVerdict = authorize(team, {
+			from: actor.name,
+			action: "worktree",
+			department: sender.department || undefined,
+		});
+		if (!baseVerdict.ok) {
+			await this.replyToManager(actor, baseVerdict.reason ?? "worktree refused");
+			return;
+		}
+		const dept = sender.department;
+		if (event.action === "list") {
+			const own = this.host.worktreeList().filter((record) => this.host.resolveWorktreeDepartment(record) === dept);
+			if (own.length === 0) {
+				await this.replyToManager(actor, `你所在的「${dept}」部门当前没有隔离中的 worktree。`);
+				return;
+			}
+			const lines = own.map((r) => {
+				const validity = inspectWorktreeValidity(r);
+				const tag = validity.valid ? `[有效：${validity.reason}]` : `[无效：${validity.reason}]`;
+				return `${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${tag}  ${r.path}`;
+			});
+			await this.replyToManager(actor, `「${dept}」部门隔离 worktree（共 ${own.length} 项）：\n${lines.join("\n")}`);
+			return;
+		}
+		if (event.action === "prune") {
+			const result = this.host.pruneWorktrees({
+				filter: (record) => this.host.resolveWorktreeDepartment(record) === dept,
+				pruneOrphanBranches: false,
+			});
+			await this.replyToManager(actor, result.message);
+			return;
+		}
+		const taskId = event.taskId?.trim();
+		if (!taskId) {
+			await this.replyToManager(actor, `worktree ${event.action} 需要传入 taskId`);
+			return;
+		}
+		const record = this.host.worktreeList().find((r) => r.taskId === taskId);
+		if (!record) {
+			await this.replyToManager(actor, `任务 ${taskId} 没有隔离 checkout`);
+			return;
+		}
+		const wtDept = this.host.resolveWorktreeDepartment(record);
+		const targetVerdict = authorize(team, {
+			from: actor.name,
+			action: "worktree",
+			department: wtDept,
+		});
+		if (!targetVerdict.ok) {
+			await this.replyToManager(actor, targetVerdict.reason ?? "worktree refused");
+			return;
+		}
+		if (event.action === "show") {
+			const inspected = this.host.inspectWorktree(taskId);
+			const text = inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
+			await this.replyToManager(actor, text);
+			return;
+		}
+		const dropped = this.host.discardWorktree(taskId);
+		await this.replyToManager(actor, dropped.message);
 	}
 
 	async handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {

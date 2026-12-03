@@ -181,7 +181,9 @@ export type RackEvent =
 			fire?: string[];
 	  }
 	/** manager 给成员留的交接笔记。 */
-	| { kind: "note"; requestId: string; generation: number; target: string; text: string };
+	| { kind: "note"; requestId: string; generation: number; target: string; text: string }
+	/** manager 查看或清理本部门隔离 worktree（严禁 merge）。 */
+	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "drop" | "prune"; taskId?: string };
 
 const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"text_delta",
@@ -202,6 +204,7 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"finish_task",
 	"delegate",
 	"note",
+	"worktree",
 ]);
 
 /** 在 IPC 边界校验入站 JSON 对象是否为已知的 RackEvent。 */
@@ -228,7 +231,7 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "get_task", "finish_task", "talk", "note", "report", "wait"],
+	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "get_task", "finish_task", "worktree", "talk", "note", "report", "wait"],
 	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "talk", "report", "wait"],
 	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "talk", "report", "wait"],
 	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "talk", "report", "wait"],

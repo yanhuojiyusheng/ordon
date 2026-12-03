@@ -1,15 +1,18 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { acquireProjectLock, ProjectBusyError } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import { reportFile, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { readTasks } from "./task-journal.js";
+import type { TaskStore } from "./task-store.js";
 import {
 	createWorktree,
+	inspectWorktreeValidity,
 	loadWorktrees,
 	mergeStat,
 	mergeWorktree,
 	needsIsolation,
+	pruneMergedOrphanBranches,
 	pruneStaleWorktreeArtifacts,
 	removeWorktree,
 	shouldIsolateTask,
@@ -80,6 +83,7 @@ export class WorktreeCoordinator {
 		team: Team,
 		verdict: ReturnType<typeof needsIsolation>,
 		existing?: WorktreeRecord,
+		assigner?: string,
 	): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string } {
 		const isolate = shouldIsolateTask({ role: team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
 		const repo = existing?.root ?? verdict.repo;
@@ -88,7 +92,17 @@ export class WorktreeCoordinator {
 		const release = acquireProjectLock(lockFile, "shared");
 		try {
 			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
-			const record = existing ?? createWorktree({ root: repo, taskId, allowDirty: true });
+			const ownerDept = team.members[target]?.department ?? "";
+			const record =
+				existing ??
+				createWorktree({
+					root: repo,
+					taskId,
+					allowDirty: true,
+					owner: target,
+					department: ownerDept,
+					...(assigner ? { assigner } : {}),
+				});
 			this.boundWorktrees.set(target, release);
 			return { isolation: true, record, lockFile, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
 		} catch (error) {
@@ -112,6 +126,43 @@ export class WorktreeCoordinator {
 
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
 		return this.worktreeList().find((record) => record.taskId === taskId);
+	}
+
+	/**
+	 * 推导一条隔离 worktree 所属的部门（空串 `""` 表示直属 boss；`undefined` 表示无法确定归属）。
+	 * 对部长权限做保守拒绝：仅在明确归属本部门时放行，无法确定时一律拒绝误删。
+	 */
+	resolveWorktreeDepartment(record: WorktreeRecord, team: Team, taskStore?: TaskStore): string | undefined {
+		if (record.department !== undefined) return record.department;
+		const lookupMemberDept = (name: string | undefined): string | undefined => {
+			if (!name) return undefined;
+			const active = team.members[name];
+			if (active) return active.department ?? "";
+			const recalled = team.recalls?.find((entry) => entry.name === name)?.member;
+			if (recalled) return recalled.department ?? "";
+			return undefined;
+		};
+		const taskRec = taskStore?.get(record.taskId);
+		if (taskRec) {
+			const dept = lookupMemberDept(taskRec.target) ?? taskRec.assignerDepartment;
+			if (dept !== undefined) return dept;
+		}
+		if (record.owner) {
+			const dept = lookupMemberDept(record.owner);
+			if (dept !== undefined) return dept;
+		}
+		const rpt = reportFile(this.paths, record.taskId);
+		if (existsSync(rpt)) {
+			try {
+				const raw = readFileSync(rpt, "utf8");
+				const match = /^- member:\s*(\S+)/m.exec(raw);
+				const dept = lookupMemberDept(match?.[1]);
+				if (dept !== undefined) return dept;
+			} catch {
+				// 读报告失败时继续保守拒绝。
+			}
+		}
+		return undefined;
 	}
 
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {
@@ -199,6 +250,96 @@ export class WorktreeCoordinator {
 			droppedIds,
 			failed,
 			message: dropped > 0 ? `已批量丢弃 ${dropped} 项隔离目录/索引及临时分支` : "没有待清理的隔离目录",
+		};
+	}
+
+	/**
+	 * 安全清理失效 worktree（无未提交改动、无未合入提交或目录已失效），可选清理已合入的孤儿 `steward/*` 分支。
+	 * 正在执行、持锁中、有未提交改动或有未合入提交的 worktree 一律保留。
+	 */
+	pruneWorktrees(
+		options: { filter?: (record: WorktreeRecord) => boolean; pruneOrphanBranches?: boolean } = {},
+	): {
+		ok: boolean;
+		prunedIds: string[];
+		prunedBranches: string[];
+		kept: Array<{ taskId: string; reason: string }>;
+		failed: string[];
+		message: string;
+	} {
+		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
+		const records = this.worktreeList();
+		const prunedIds: string[] = [];
+		const kept: Array<{ taskId: string; reason: string }> = [];
+		const failed: string[] = [];
+
+		for (const record of records) {
+			if (options.filter && !options.filter(record)) continue;
+			if (inFlightIds.has(record.taskId)) {
+				kept.push({ taskId: record.taskId, reason: "任务仍在执行中" });
+				continue;
+			}
+			let release: (() => void) | undefined;
+			try {
+				release = acquireProjectLock(worktreeLockFile(record.root, record.taskId), "exclusive");
+				const current = this.worktreeOf(record.taskId);
+				if (!current) continue;
+				const validity = inspectWorktreeValidity(current);
+				if (validity.valid) {
+					kept.push({ taskId: current.taskId, reason: validity.reason });
+					continue;
+				}
+				const cleaned = removeWorktree(current, { force: !validity.exists });
+				if (cleaned.ok) {
+					prunedIds.push(current.taskId);
+				} else {
+					failed.push(`${current.taskId}：${cleaned.reason ?? "清理失败"}`);
+				}
+			} catch (error) {
+				if (error instanceof ProjectBusyError) {
+					kept.push({ taskId: record.taskId, reason: "隔离目录正在使用或验收中" });
+				} else {
+					failed.push(`${record.taskId}：${(error as Error).message}`);
+				}
+			} finally {
+				release?.();
+			}
+		}
+
+		let prunedBranches: string[] = [];
+		if (options.pruneOrphanBranches) {
+			const activeBranches = new Set(
+				this.worktreeList()
+					.map((r) => r.branch)
+					.filter(Boolean),
+			);
+			prunedBranches = pruneMergedOrphanBranches(this.cwd, activeBranches);
+			pruneStaleWorktreeArtifacts(this.cwd);
+		}
+
+		const parts: string[] = [];
+		if (prunedIds.length > 0) {
+			parts.push(`已清理 ${prunedIds.length} 项无效 worktree（${prunedIds.join("、")}）`);
+		} else {
+			parts.push("没有可清理的无效 worktree");
+		}
+		if (prunedBranches.length > 0) {
+			parts.push(`已清理 ${prunedBranches.length} 条已合入孤儿分支（${prunedBranches.join("、")}）`);
+		}
+		if (kept.length > 0) {
+			parts.push(`保留 ${kept.length} 项有效/在途 worktree：\n${kept.map((item) => `- ${item.taskId}：${item.reason}`).join("\n")}`);
+		}
+		if (failed.length > 0) {
+			parts.push(`清理失败 ${failed.length} 项：\n${failed.map((item) => `- ${item}`).join("\n")}`);
+		}
+
+		return {
+			ok: failed.length === 0,
+			prunedIds,
+			prunedBranches,
+			kept,
+			failed,
+			message: parts.join("\n"),
 		};
 	}
 

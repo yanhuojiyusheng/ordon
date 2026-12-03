@@ -23,6 +23,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 		promptGuidelines: [
 			"下属或其他部长通过 report(kind=\"done\") 提交验收且你核对无误后，调用 finish_task({ taskId }) 正式结单。",
 			"如验收不通过需返工，不要调用 finish_task，直接用 talk 打回让其在原任务下继续修改。",
+			"finish_task 结单后如果提示该任务的 worktree 已无效（如无改动、已合并或任务已取消不再需要），请及时调 worktree({ action: \"drop\", taskId }) 或 worktree({ action: \"prune\" }) 清理本部门的无效 worktree。",
 		],
 		parameters,
 		async execute(_id, params) {

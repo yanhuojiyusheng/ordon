@@ -57,6 +57,21 @@ export interface WorktreeRecord {
 	/** 创建时的提交，预览不受主分支后续提交影响。 */
 	baseCommit?: string;
 	createdAt: number;
+	/** 执行该隔离任务的成员 name（供归属与权限校验）。 */
+	owner?: string;
+	/** 所属部门名（空串表示直属 boss；旧记录缺省时为 undefined）。 */
+	department?: string;
+	/** 派活人（`boss` 或成员 name）。 */
+	assigner?: string;
+}
+
+export interface WorktreeValidity {
+	/** `true` = 仍有未合入/未提交改动/被忽略交付物（或状态无法确认），必须保留；`false` = 空或已合入或目录已失效，可安全清理。 */
+	valid: boolean;
+	reason: string;
+	exists: boolean;
+	dirty: boolean;
+	aheadCommits: number;
 }
 
 /**
@@ -172,11 +187,22 @@ export function loadWorktrees(dir: string): WorktreeRecord[] {
 		for (const file of readdirSync(index)) {
 			try {
 				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
-				const { taskId, base, baseCommit, createdAt } = stored;
+				const { taskId, base, baseCommit, createdAt, owner, department, assigner } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
 				const path = join(state, "worktrees", slug(taskId));
-				records.set(path, { taskId, root, path, branch: worktreeBranch(taskId), base, baseCommit, createdAt });
+				records.set(path, {
+					taskId,
+					root,
+					path,
+					branch: worktreeBranch(taskId),
+					base,
+					baseCommit,
+					createdAt,
+					...(typeof owner === "string" ? { owner } : {}),
+					...(typeof department === "string" ? { department } : {}),
+					...(typeof assigner === "string" ? { assigner } : {}),
+				});
 			} catch {
 				// 旧 checkout 或索引损坏时仍可用 Git 的路径与分支找回现场，不猜合并目标。
 			}
@@ -215,6 +241,9 @@ export function createWorktree(input: {
 	taskId: string;
 	/** 并行派活时允许主目录保留已有改动，隔离 checkout 从 HEAD 建立。 */
 	allowDirty?: boolean;
+	owner?: string;
+	department?: string;
+	assigner?: string;
 }): WorktreeRecord {
 	const repo = repoRoot(input.root) ?? input.root;
 	return withStateLock(stewardPaths(repo), () => {
@@ -230,7 +259,18 @@ export function createWorktree(input: {
 		mkdirSync(dirname(path), { recursive: true });
 		const added = git(repo, ["worktree", "add", "-b", branch, path, start]);
 		if (!added.ok) throw new Error(`建 worktree 失败：${added.stderr || added.stdout || path}`);
-		const record = { taskId: input.taskId, root: repo, path, branch, base, baseCommit: start, createdAt: Date.now() };
+		const record: WorktreeRecord = {
+			taskId: input.taskId,
+			root: repo,
+			path,
+			branch,
+			base,
+			baseCommit: start,
+			createdAt: Date.now(),
+			...(input.owner !== undefined ? { owner: input.owner } : {}),
+			...(input.department !== undefined ? { department: input.department } : {}),
+			...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
+		};
 		writeJsonAtomic(recordFile(path), record);
 		return record;
 	});
@@ -423,6 +463,83 @@ export function pruneStaleWorktreeArtifacts(dir: string): number {
 	}
 	if (isGit) git(root, ["worktree", "prune"]);
 	return pruned;
+}
+
+function countAheadCommits(cwd: string, record: WorktreeRecord, targetRef: string): number | undefined {
+	let baselineRef: string | undefined;
+	if (record.base && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.base}`]).ok) {
+		baselineRef = `refs/heads/${record.base}`;
+	} else if (record.baseCommit && git(record.root, ["rev-parse", "--verify", "--quiet", record.baseCommit]).ok) {
+		baselineRef = record.baseCommit;
+	}
+	if (!baselineRef) return undefined;
+	const res = git(cwd, ["rev-list", "--count", `${baselineRef}..${targetRef}`]);
+	if (!res.ok) return undefined;
+	const count = Number(res.stdout.trim());
+	return Number.isFinite(count) && count >= 0 ? count : undefined;
+}
+
+/**
+ * 检查一条隔离 worktree 是否仍然「有效」（存在未提交改动、未合入基线的提交或被忽略交付物）。
+ *
+ * 判定保守：缺基线、分支不匹配或 git 查询失败一律判为 `valid: true` 保留现场，绝不误删未合入成果。
+ */
+export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidity {
+	const dirExists = existsSync(record.path);
+	if (!dirExists) {
+		if (record.branch && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
+			const ahead = countAheadCommits(record.root, record, `refs/heads/${record.branch}`);
+			if (ahead === undefined) {
+				return { valid: true, reason: "目录已不存在但基线未知，保守保留分支", exists: false, dirty: false, aheadCommits: 0 };
+			}
+			if (ahead > 0) {
+				return { valid: true, reason: `目录已不存在但分支仍有 ${ahead} 个未合入提交`, exists: false, dirty: false, aheadCommits: ahead };
+			}
+		}
+		return { valid: false, reason: "隔离目录已不存在且无未合入提交", exists: false, dirty: false, aheadCommits: 0 };
+	}
+
+	if (repoRoot(record.path) !== record.path || (record.branch && currentBranch(record.path) !== record.branch)) {
+		return { valid: true, reason: "目录分支与记录不符，请人工核对后处理", exists: true, dirty: false, aheadCommits: 0 };
+	}
+
+	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+	if (!status.ok) {
+		return { valid: true, reason: "无法读取 worktree 状态，保守保留", exists: true, dirty: true, aheadCommits: 0 };
+	}
+	const dirty = status.stdout.length > 0;
+	const ahead = countAheadCommits(record.path, record, "HEAD");
+	if (ahead === undefined) {
+		return { valid: true, reason: "缺少基线记录，保守保留", exists: true, dirty, aheadCommits: 0 };
+	}
+	if (dirty) {
+		return { valid: true, reason: "存在未提交改动", exists: true, dirty: true, aheadCommits: ahead };
+	}
+	if (ahead > 0) {
+		return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
+	}
+	const ignored = ignoredArtifacts(record.path);
+	if (shouldKeepWorktree(ignored)) {
+		return { valid: true, reason: "存在未纳入提交的被忽略交付物（或无法确认清单），保守保留", exists: true, dirty: false, aheadCommits: 0 };
+	}
+	return { valid: false, reason: "无未提交改动且无未合入提交（空或已合并）", exists: true, dirty: false, aheadCommits: 0 };
+}
+
+/** 清理已合入当前 HEAD 且不再关联任何活动 worktree 的孤儿 `steward/*` 临时分支。 */
+export function pruneMergedOrphanBranches(dir: string, activeBranches: ReadonlySet<string>): string[] {
+	const root = repoRoot(dir);
+	if (!root) return [];
+	const listed = git(root, ["branch", "--merged", "HEAD", "--format=%(refname:short)", "--list", "steward/*"]);
+	if (!listed.ok || !listed.stdout) return [];
+	const removed: string[] = [];
+	for (const line of listed.stdout.split(/\r?\n/)) {
+		const branch = line.trim();
+		if (!branch.startsWith("steward/") || activeBranches.has(branch)) continue;
+		if (git(root, ["branch", "-d", branch]).ok) {
+			removed.push(branch);
+		}
+	}
+	return removed;
 }
 
 /** 便利函数：任务名 → worktree 目录（单测与 `/steward worktrees` 都用）。 */

@@ -1551,3 +1551,256 @@ await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree：prune 安全清理无效/已合并/缺失目录与已合入孤儿分支，保留未提交、未合入与在途目录", async () => {
+	const dir = freshRepo("wt-prune");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+	]);
+	saveTeam(paths, team);
+
+	// 1) 空 worktree（无任何改动）→ 无效，应被清理
+	const wtEmpty = wt.createWorktree({ root: dir, taskId: "t-empty", owner: "w1", department: "core" });
+	// 2) 已提交但尚未合入的 worktree → 有效，必须保留
+	const wtCommitted = wt.createWorktree({ root: dir, taskId: "t-unmerged", owner: "w1", department: "core" });
+	writeFileSync(join(wtCommitted.path, "README.md"), "committed change\n");
+	wt.git(wtCommitted.path, ["add", "README.md"], false);
+	wt.git(wtCommitted.path, ["commit", "-m", "work commit"], false);
+	// 3) 未提交脏改动 worktree → 有效，必须保留
+	const wtDirty = wt.createWorktree({ root: dir, taskId: "t-dirty", owner: "w2", department: "core" });
+	writeFileSync(join(wtDirty.path, "dirty.txt"), "uncommitted\n");
+	// 4) 已合入但目录残留的 worktree → 无效，应被清理
+	const wtMerged = wt.createWorktree({ root: dir, taskId: "t-merged", owner: "w2", department: "core" });
+	writeFileSync(join(wtMerged.path, "merged.txt"), "merged work\n");
+	wt.git(wtMerged.path, ["add", "merged.txt"], false);
+	wt.git(wtMerged.path, ["commit", "-m", "merged work"], false);
+	const mergedRes = wt.mergeWorktree(wtMerged);
+	assert(mergedRes.ok, `前置 merge 应成功：${JSON.stringify(mergedRes)}`);
+	// 5) 在途任务 worktree → 即使暂无改动也仍在跑，必须保留
+	const wtActive = wt.createWorktree({ root: dir, taskId: "t-inflight", owner: "w1", department: "core" });
+	writeFileSync(
+		paths.tasks,
+		JSON.stringify({
+			version: 2,
+			tasks: [{
+				taskId: "t-inflight",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "跑着的任务",
+				state: "active",
+				reportPath: join(paths.reports, "t-inflight.md"),
+				createdAt: Date.now(),
+				generation: 1,
+				run: { sessionId: "s-live", sender: "boss", generation: 1, acceptedAt: Date.now() },
+			}],
+		}),
+	);
+	// 6) 一条已合入孤儿 steward/* 分支 + 一条未合入孤儿 steward/* 分支
+	wt.git(dir, ["branch", "steward/orphan-merged", "HEAD"], false);
+	wt.git(dir, ["branch", "steward/orphan-unmerged", wtCommitted.branch], false);
+
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		assert(wt.inspectWorktreeValidity(wtEmpty).valid === false, "空 worktree 应判无效");
+		assert(wt.inspectWorktreeValidity(wtCommitted).valid === true, "有未合入提交的 worktree 应判有效");
+		assert(wt.inspectWorktreeValidity(wtDirty).valid === true, "有未提交改动的 worktree 应判有效");
+		assert(wt.inspectWorktreeValidity(wtMerged).valid === false, "已合入无残留改动的 worktree 应判无效");
+
+		const pruned = runtime.pruneWorktrees({ pruneOrphanBranches: true });
+		assert(pruned.ok, `prune 应成功：${pruned.message}`);
+		assert(pruned.prunedIds.includes("t-empty") && pruned.prunedIds.includes("t-merged"), `应清理空与已合入 worktree：${JSON.stringify(pruned)}`);
+		assert(!pruned.prunedIds.includes("t-unmerged") && !pruned.prunedIds.includes("t-dirty") && !pruned.prunedIds.includes("t-inflight"), "有效与在途 worktree 不得被清理");
+		assert(!existsSync(wtEmpty.path) && !existsSync(wtMerged.path), "已清理 worktree 目录应消失");
+		assert(existsSync(wtCommitted.path) && existsSync(wtDirty.path) && existsSync(wtActive.path), "被保留的 worktree 目录必须仍在");
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-merged"]).ok, "已合入孤儿 steward 分支应被清理");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-unmerged"]).ok, "未合入孤儿 steward 分支绝不能被删");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的处理与清理动作", async () => {
+	const dir = freshRepo("wt-finish-hint");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "老周", role: "manager", department: "core" },
+		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+	]);
+	saveTeam(paths, team);
+
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-fin-hint", deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+	try {
+		runtime.start();
+		// 1) 无效（空改动）worktree：finish_task(done) 明确提示已无效并要求 drop / prune 清理
+		const emptyWt = wt.createWorktree({ root: dir, taskId: "t-fin-empty", owner: "w1", department: "core", assigner: "m1" });
+		runtime.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-fin-empty", {
+				taskId: "t-fin-empty",
+				target: "w1",
+				assigner: "m1",
+				assignerLabel: "老周",
+				assignerDepartment: "core",
+				text: "空任务",
+				state: "pending_review",
+				worktreeBranch: emptyWt.branch,
+				reportPath: join(paths.reports, "t-fin-empty.md"),
+				createdAt: Date.now(),
+			});
+			markDirty();
+		});
+		const emptyRes = await runtime.finishTask("m1", "t-fin-empty");
+		assert(emptyRes.ok && emptyRes.message.includes("已无效") && emptyRes.message.includes('action: "drop"') && emptyRes.message.includes('action: "prune"'),
+			`失效 worktree 结单应提示清理：${JSON.stringify(emptyRes)}`);
+
+		// 2) 仍有未合入改动的 worktree：manager 结单提示上报 boss 合并或废弃清理；boss 结单提示 show/merge/drop
+		const validWt = wt.createWorktree({ root: dir, taskId: "t-fin-valid", owner: "w1", department: "core", assigner: "m1" });
+		writeFileSync(join(validWt.path, "README.md"), "待合入改动\n");
+		runtime.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-fin-valid", {
+				taskId: "t-fin-valid",
+				target: "w1",
+				assigner: "m1",
+				assignerLabel: "老周",
+				assignerDepartment: "core",
+				text: "有效隔离任务",
+				state: "pending_review",
+				worktreeBranch: validWt.branch,
+				reportPath: join(paths.reports, "t-fin-valid.md"),
+				createdAt: Date.now(),
+			});
+			markDirty();
+		});
+		const validMgrRes = await runtime.finishTask("m1", "t-fin-valid");
+		assert(validMgrRes.ok && validMgrRes.message.includes("仍有未合入内容") && validMgrRes.message.includes("boss"),
+			`有效 worktree 由部长结单应提示上报 boss 合并：${JSON.stringify(validMgrRes)}`);
+
+		// 3) 取消含有效改动的任务（boss 侧）：提示确认废弃后 drop 清理
+		const cancelWt = wt.createWorktree({ root: dir, taskId: "t-fin-cancel", owner: "w1", department: "core", assigner: "boss" });
+		writeFileSync(join(cancelWt.path, "README.md"), "取消前改动\n");
+		runtime.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-fin-cancel", {
+				taskId: "t-fin-cancel",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "被取消的任务",
+				state: "pending_review",
+				worktreeBranch: cancelWt.branch,
+				reportPath: join(paths.reports, "t-fin-cancel.md"),
+				createdAt: Date.now(),
+			});
+			markDirty();
+		});
+		const cancelRes = await runtime.finishTask("boss", "t-fin-cancel", { outcome: "cancelled" });
+		assert(cancelRes.ok && cancelRes.message.includes("任务已取消") && cancelRes.message.includes('action: "drop"'),
+			`取消隔离任务应提示清理：${JSON.stringify(cancelRes)}`);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：manager worktree 工具仅限本部门 list/show/drop/prune，严禁跨部门、直属、未知归属或 merge", async () => {
+	const { ROLE_TOOLS, toolsForRole } = await load("rack/rack-protocol.js");
+	const { authorize } = await load("team/authz.js");
+	const { createMemberWorktreeTool } = await load("tools/member/worktree.js");
+
+	// 1) 工具列表与参数 schema 守卫：只有 manager 有 worktree，且工具 schema 不允许 merge。
+	assert(toolsForRole("manager").includes("worktree"), "manager 应拥有 worktree 工具");
+	for (const role of ["worker", "reviewer", "planner"]) {
+		assert(!ROLE_TOOLS[role].includes("worktree"), `${role} 不应拥有 worktree 工具`);
+	}
+	const emitted = [];
+	const tool = createMemberWorktreeTool(1, (ev) => {
+		emitted.push(ev);
+		return true;
+	});
+	const schemaText = JSON.stringify(tool.parameters);
+	assert(!schemaText.includes('"merge"'), `manager worktree 工具 schema 严禁包含 merge：${schemaText}`);
+	assert(tool.promptGuidelines?.some((g) => g.includes("finish_task") && g.includes("drop")), "工具提示词应写明 finish_task 后清理无效 worktree");
+	const badShow = await tool.execute("wt-1", { action: "show" });
+	assert(badShow.isError === true, "show 缺 taskId 时应拒绝");
+	const okPrune = await tool.execute("wt-2", { action: "prune" });
+	assert(!okPrune.isError && emitted.at(-1)?.kind === "worktree" && emitted.at(-1)?.action === "prune", "prune 应发出 worktree 事件");
+
+	// 2) 运行时权限：core 部长 m_core 只能 list/show/drop/prune 本部门，docs / 直属 / 未知归属全拒。
+	const dir = freshRepo("wt-mgr-authz");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m_core", codename: "周正", role: "manager", department: "core" },
+		{ name: "w_core", codename: "阿岩", role: "worker", department: "core" },
+		{ name: "m_docs", codename: "许墨", role: "manager", department: "docs" },
+		{ name: "w_docs", codename: "小满", role: "worker", department: "docs" },
+		{ name: "w_direct", codename: "直白", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	assert(authorize(team, { from: "w_core", action: "worktree", department: "core" }).ok === false, "非主管不得操作 worktree");
+	assert(authorize(team, { from: "m_core", action: "worktree", department: undefined }).ok === false, "未知归属 worktree 必须被拒绝");
+	assert(authorize(team, { from: "m_core", action: "worktree", department: "" }).ok === false, "直属 boss worktree 必须拒绝主管访问");
+	assert(authorize(team, { from: "m_core", action: "worktree", department: "docs" }).ok === false, "跨部门 worktree 必须拒绝主管访问");
+	assert(authorize(team, { from: "m_core", action: "worktree", department: "core" }).ok === true, "本部门 worktree 应允许主管访问");
+
+	const wtCoreEmpty = wt.createWorktree({ root: dir, taskId: "t-core-empty", owner: "w_core", department: "core" });
+	const wtCoreDirty = wt.createWorktree({ root: dir, taskId: "t-core-dirty", owner: "w_core", department: "core" });
+	writeFileSync(join(wtCoreDirty.path, "README.md"), "core dirty\n");
+	const wtDocs = wt.createWorktree({ root: dir, taskId: "t-docs-1", owner: "w_docs", department: "docs" });
+	writeFileSync(join(wtDocs.path, "README.md"), "docs dirty\n");
+	const wtDirect = wt.createWorktree({ root: dir, taskId: "t-direct-1", owner: "w_direct", department: "" });
+	const wtUnknown = wt.createWorktree({ root: dir, taskId: "t-unknown-1" });
+
+	const replies = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.pool.insert = async (name, text) => {
+		replies.push({ name, text: String(text) });
+		return "";
+	};
+	try {
+		runtime.start();
+		const sendWt = async (sender, payload) => {
+			replies.length = 0;
+			for (const handler of runtime.pool.eventHandlers) {
+				handler(sender, { kind: "worktree", generation: 1, requestId: `r-${payload.action}`, ...payload });
+			}
+			await new Promise((resolve) => setImmediate(resolve));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			return replies.map((r) => r.text).join("\n");
+		};
+
+		const listed = await sendWt("m_core", { action: "list" });
+		assert(listed.includes("t-core-empty") && listed.includes("t-core-dirty"), `本部门 list 应看到本部门条目：${listed}`);
+		assert(!listed.includes("t-docs-1") && !listed.includes("t-direct-1") && !listed.includes("t-unknown-1"),
+			`本部门 list 不得泄漏其他部门/直属/未知条目：${listed}`);
+
+		const deniedDocs = await sendWt("m_core", { action: "drop", taskId: "t-docs-1" });
+		assert(deniedDocs.includes("拒绝") && existsSync(wtDocs.path), `跨部门 drop 必须拒绝并保留目录：${deniedDocs}`);
+
+		const deniedDirect = await sendWt("m_core", { action: "show", taskId: "t-direct-1" });
+		assert(deniedDirect.includes("拒绝"), `直属 worktree show 必须拒绝：${deniedDirect}`);
+
+		const deniedUnknown = await sendWt("m_core", { action: "drop", taskId: "t-unknown-1" });
+		assert(deniedUnknown.includes("拒绝") && existsSync(wtUnknown.path), `未知归属 drop 必须保守拒绝：${deniedUnknown}`);
+
+		const pruned = await sendWt("m_core", { action: "prune" });
+		assert(pruned.includes("t-core-empty") && !existsSync(wtCoreEmpty.path), `本部门 prune 应清理本部门无效条目：${pruned}`);
+		assert(existsSync(wtCoreDirty.path) && existsSync(wtDirect.path) && existsSync(wtUnknown.path), "本部门有效及其他部门/直属/未知条目必须完好");
+
+		const shown = await sendWt("m_core", { action: "show", taskId: "t-core-dirty" });
+		assert(shown.includes("core dirty"), `本部门 show 应返回 diff：${shown}`);
+
+		const dropped = await sendWt("m_core", { action: "drop", taskId: "t-core-dirty" });
+		assert(dropped.includes("已丢弃") && !existsSync(wtCoreDirty.path), `本部门 drop 应清理目标目录：${dropped}`);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

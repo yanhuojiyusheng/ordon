@@ -298,9 +298,14 @@ export class StewardRuntime {
 			mutateAssignedTasks: (mutate, opts) => rt.tasks.mutateAssignedTasks(mutate, opts),
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),
 			releaseWorktree: (member) => rt.releaseWorktree(member),
+			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
+			inspectWorktree: (taskId) => rt.inspectWorktree(taskId),
+			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
+			pruneWorktrees: (options) => rt.pruneWorktrees(options),
+			resolveWorktreeDepartment: (record) => rt.resolveWorktreeDepartment(record),
 			isolationVerdict: (target, forceIsolate) => rt.isolationVerdict(target, forceIsolate),
-			isolateFor: (taskId, target, verdict, existing) => rt.isolateFor(taskId, target, verdict, existing),
+			isolateFor: (taskId, target, verdict, existing, assigner) => rt.isolateFor(taskId, target, verdict, existing, assigner),
 			deliverBossDirect: (text, urgent) => rt.delivery.deliverBossDirect(text, urgent),
 			takeReplayedBoss: () => rt.takeReplayedBoss(),
 			restoreReplayedBoss: (items) => rt.restoreReplayedBoss(items),
@@ -336,6 +341,7 @@ export class StewardRuntime {
 				event.kind === "note" ||
 				event.kind === "talk" ||
 				event.kind === "finish_task" ||
+				event.kind === "worktree" ||
 				event.kind === "wait_timeout" ||
 				event.kind === "wait_barrier"
 			) {
@@ -348,6 +354,8 @@ export class StewardRuntime {
 					void this.delivery.handleMemberTalk(actor, event);
 				} else if (event.kind === "finish_task") {
 					void this.delivery.handleMemberFinishTask(actor, event);
+				} else if (event.kind === "worktree") {
+					void this.delivery.handleMemberWorktree(actor, event);
 				} else if (event.kind === "wait_barrier") {
 					const armed = this.armWaitBarrier(sender.name, { tasks: event.tasks, mode: "all" });
 					if (armed.skipped) {
@@ -1617,8 +1625,14 @@ export class StewardRuntime {
 		return this.worktrees.isolationVerdict(target, this.pending.values(), (name) => this.isWriteTask(name), forceIsolate);
 	}
 
-	private isolateFor(taskId: string, target: string, verdict = this.isolationVerdict(target), existing?: WorktreeRecord) {
-		return this.worktrees.isolateFor(taskId, target, this.team, verdict, existing);
+	private isolateFor(
+		taskId: string,
+		target: string,
+		verdict = this.isolationVerdict(target),
+		existing?: WorktreeRecord,
+		assigner?: string,
+	) {
+		return this.worktrees.isolateFor(taskId, target, this.team, verdict, existing, assigner);
 	}
 
 	private isWriteTask(target: string): boolean {
@@ -1680,6 +1694,24 @@ export class StewardRuntime {
 			}
 		}
 		return { ok: result.ok, dropped: result.dropped, failed: result.failed, message: result.message };
+	}
+
+	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined {
+		this.reload();
+		this.tasks.reloadAssignedTasks();
+		return this.worktrees.resolveWorktreeDepartment(record, this.team, this.taskStore);
+	}
+
+	pruneWorktrees(options?: { filter?: (record: WorktreeRecord) => boolean; pruneOrphanBranches?: boolean }): ReturnType<WorktreeCoordinator["pruneWorktrees"]> {
+		const result = this.worktrees.pruneWorktrees(options);
+		for (const taskId of result.prunedIds) {
+			try {
+				removeFact(this.paths, taskId);
+			} catch {
+				// ignore
+			}
+		}
+		return result;
 	}
 
 	private assertOpen(target: string): void {

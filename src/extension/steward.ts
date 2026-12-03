@@ -166,12 +166,20 @@ export interface StewardCommandDeps {
 		directMembers(): string[];
 		codenameOf(name: string): string;
 		stopAndWait(): Promise<void>;
-		// 并行写任务的隔离 checkout（list / show / merge / drop）。
+		// 并行写任务的隔离 checkout（list / show / merge / drop / prune）。
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
 		inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
 		mergeWorktree(taskId: string): { ok: boolean; message: string };
 		discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string };
 		discardAllWorktrees(options?: { force?: boolean }): { ok: boolean; dropped: number; failed: string[]; message: string };
+		pruneWorktrees?(options?: { pruneOrphanBranches?: boolean }): {
+			ok: boolean;
+			prunedIds: string[];
+			prunedBranches: string[];
+			kept: Array<{ taskId: string; reason: string }>;
+			failed: string[];
+			message: string;
+		};
 	};
 	ui: { enter(task?: string): void; attach(): void; exit(): void; refresh(): void };
 	ctx: {

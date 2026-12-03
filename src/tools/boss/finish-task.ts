@@ -33,6 +33,7 @@ export function createFinishTaskTool(
 			"成员通过 report(kind=\"done\") 提交验收且你确认没问题后，调用 finish_task({ taskId }) 正式结单。",
 			"完成当前计划步骤后，调用 finish_task({ taskId: \"step-N\" }) 推进 [TASKS] 游标到下一步。",
 			"如果成员验收不通过需要继续修改，不要调用 finish_task，直接用 talk 告诉成员修改点。",
+			"finish_task 后若返回提示关联的 worktree 已无效或不再需要，请及时调 worktree({ action: \"drop\", taskId }) 或 worktree({ action: \"prune\" }) 清理。",
 		],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {

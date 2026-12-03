@@ -458,14 +458,23 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 				: [
 					`共 ${records.length} 个隔离目录：`,
 					...records.map((r) => `${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${r.path}`),
-					"提示：单条处理用 /steward worktree show|merge|drop <taskId>；批量丢弃用 /steward worktree drop --all",
+					"提示：单条处理用 /steward worktree show|merge|drop <taskId>；安全清理失效项用 /steward worktree prune；批量丢弃用 /steward worktree drop --all",
 				].join("\n"),
 			"info",
 		);
 		return;
 	}
+	if (action === "prune") {
+		if (!runtime.pruneWorktrees) {
+			ctx.ui.notify("当前运行时不支持 worktree prune", "warning");
+			return;
+		}
+		const result = runtime.pruneWorktrees({ pruneOrphanBranches: true });
+		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+		return;
+	}
 	if (!taskId) {
-		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId> | drop --all", "warning");
+		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId> | drop --all | prune", "warning");
 		return;
 	}
 	if (action === "drop" && (taskId === "--all" || taskId === "all")) {

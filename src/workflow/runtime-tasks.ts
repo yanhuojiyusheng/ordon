@@ -37,6 +37,7 @@ import {
 import { toRunSnapshot } from "./task-store.js";
 import {
 	diffWorkingTreeSnapshot,
+	inspectWorktreeValidity,
 	listChangedFiles,
 	snapshotWorkingTree,
 	type WorkingTreeSnapshot,
@@ -782,6 +783,23 @@ export class TaskController {
 			}
 		}
 
+		const wt = this.host.worktreeOf(cleanId);
+		let worktreeHint = "";
+		if (wt) {
+			const validity = inspectWorktreeValidity(wt);
+			if (outcome === "cancelled") {
+				worktreeHint = validity.valid
+					? `\n[worktree] 任务已取消，关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有现场（${validity.reason}），确认无需保留请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 清理。`
+					: `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）已无效（${validity.reason}），请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 或 worktree({ action: "prune" }) 清理。`;
+			} else if (!validity.valid) {
+				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）已无效（${validity.reason}），请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 或 worktree({ action: "prune" }) 清理。`;
+			} else if (actor === "boss") {
+				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请用 worktree({ action: "show" | "merge" | "drop", taskId: "${cleanId}" }) 处理。`;
+			} else {
+				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请上报 boss 验收合并；若确认废弃可调用 worktree({ action: "drop", taskId: "${cleanId}" }) 清理。`;
+			}
+		}
+
 		this.host.onChange();
 		return {
 			ok: true,
@@ -790,7 +808,7 @@ export class TaskController {
 			codename,
 			outcome,
 			reportPath,
-			message: `已${actionLabel} ${codename} 的任务 ${cleanId}（已从其 [TASKS] 状态块移除，报告：${reportPath}）。`,
+			message: `已${actionLabel} ${codename} 的任务 ${cleanId}（已从其 [TASKS] 状态块移除，报告：${reportPath}）。${worktreeHint}`,
 		};
 	}
 
@@ -1404,7 +1422,7 @@ export class TaskController {
 				const verdict = this.host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree));
 				this.host.worktrees.writers.set(taskId, target);
 				if (existing || (!prior && verdict.isolation)) {
-					isolation = this.host.isolateFor(taskId, target, verdict, existing);
+					isolation = this.host.isolateFor(taskId, target, verdict, existing, pending.assigner ?? "boss");
 				} else if (verdict.branch) {
 					this.host.mainWriter = new Promise<void>((resolve) => {
 						releaseMainWriter = () => {

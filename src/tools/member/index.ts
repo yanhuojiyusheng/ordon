@@ -8,6 +8,7 @@ import { createNoteTool } from "./note.ts";
 import { createReportTool } from "./report.ts";
 import type { EmitMemberEvent } from "./request.ts";
 import { createTalkTool } from "./talk.ts";
+import { createMemberWorktreeTool } from "./worktree.ts";
 
 export function createMemberTools(
 	tools: string[],
@@ -22,6 +23,7 @@ export function createMemberTools(
 		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit)] : []),
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit)] : []),
+		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit)] : []),
 		...(tools.includes("fire") ? [createFireTool(generation, emit)] : []),
 		...(tools.includes("note") ? [createNoteTool(generation, emit)] : []),

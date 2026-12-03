@@ -18,8 +18,8 @@ import { TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import { alignDepartments, checkDepartments, departmentBy, departmentOf, locateMember } from "./department.js";
 
-/** 动作种类：管理类（hire/fire/note/create_task/finish_task）与对话类（talk）统一走授权。 */
-export type Action = "hire" | "fire" | "note" | "create_task" | "finish_task" | "talk";
+/** 动作种类：管理类（hire/fire/note/create_task/finish_task/worktree）与对话类（talk）统一走授权。 */
+export type Action = "hire" | "fire" | "note" | "create_task" | "finish_task" | "worktree" | "talk";
 
 export interface Request {
 	/** 发起者的成员名（前台发起时用 `"boss"`）。 */
@@ -150,6 +150,17 @@ export function authorize(team: Team, request: Request): Verdict {
 		const wanted = (request.department ?? dept).trim();
 		if (wanted !== dept) {
 			return { ok: false, reason: `拒绝：你只管「${dept}」，不能往「${wanted}」部门招人` };
+		}
+		return { ok: true };
+	}
+
+	if (request.action === "worktree") {
+		if (request.department === undefined) {
+			return { ok: false, reason: "拒绝：无法确认该 worktree 的所属部门，为避免误删跨部门隔离目录已拒绝（请联系 boss 处理）" };
+		}
+		if (request.department !== dept) {
+			const where = request.department ? `「${request.department}」` : "boss 直属";
+			return { ok: false, reason: `拒绝：该 worktree 属于${where}，你作为「${dept}」部长只能查看或清理本部门的 worktree` };
 		}
 		return { ok: true };
 	}

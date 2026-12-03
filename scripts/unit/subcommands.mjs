@@ -246,3 +246,41 @@ await check("文档口径：审批阈值的三要素与 README 描述一致", as
 	assert(/首批[^\n]*审批/.test(readme), "README 要写明首批雇佣必须审批");
 	assert(/没有时限|等多久|无时限/.test(readme), "README 要写明审批没有时限");
 });
+
+await check("/steward worktree prune 子命令安全触发清理并汇总提示", async () => {
+	const called = [];
+	const notes = [];
+	await runStewardCommand("worktree prune", {
+		runtime: {
+			members: () => [],
+			lines: () => [],
+			costReport: () => [],
+			focus: undefined,
+			focusOn: () => ({ ok: true, who: "boss" }),
+			config: { bossDelivery: "auto" },
+			paths: stewardPaths(root),
+			blockedByDraft: () => undefined,
+			draftPhase: "idle",
+			currentDraft: undefined,
+			setTask: () => {},
+			hire: async () => ({ ok: true, message: "" }),
+			fire: async () => ({ ok: true, message: "" }),
+			worktreeList: () => [],
+			inspectWorktree: () => ({ ok: false, message: "" }),
+			mergeWorktree: () => ({ ok: false, message: "" }),
+			discardWorktree: () => ({ ok: false, message: "" }),
+			discardAllWorktrees: () => ({ ok: true, dropped: 0, failed: [], message: "" }),
+			pruneWorktrees: (opts) => {
+				called.push(opts);
+				return { ok: true, prunedIds: ["t-1"], prunedBranches: [], kept: [], failed: [], message: "已清理 1 项无效 worktree（t-1）" };
+			},
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, ui: { notify: (text, level) => notes.push({ text, level }), confirm: async () => true } },
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+	});
+	assert(called.length === 1 && called[0]?.pruneOrphanBranches === true, `应传 pruneOrphanBranches: true：${JSON.stringify(called)}`);
+	assert(notes.some((n) => n.text.includes("已清理 1 项无效 worktree") && n.level === "info"), `应通知清理结果：${JSON.stringify(notes)}`);
+});
+
