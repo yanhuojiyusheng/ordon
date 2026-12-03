@@ -1,12 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { withStateLock } from "../project/lock.js";
 import { assertSafeName, reportFile, sessionFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
-import { writeJsonAtomic } from "../team/team.js";
 import type { Member, MemberCost, MemberUsage, Role } from "../team/types.js";
 import { findFileOverlaps } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
@@ -33,10 +31,10 @@ import {
 	lockTaskSession,
 	readTasks,
 	reportStatKey,
-	updateTasks,
 	type StoredTask,
 	type TaskStart,
 } from "./task-journal.js";
+import { toRunSnapshot } from "./task-store.js";
 import {
 	diffWorkingTreeSnapshot,
 	listChangedFiles,
@@ -54,104 +52,38 @@ function mentionsIdentifier(text: string, id: string): boolean {
 
 /**
  * 任务生命周期与执行引擎控制器：
- * - 持久化未结单任务账本（`assigned-tasks.json`，跨前台按锁读改写）
+ * - 持久化统一未结单任务账本（`tasks.json` v2，跨前台按锁读改写）
  * - 建单（含非写并行防死锁）、返工重绑 worktree、取消中止、结单
  * - 三阶段执行管道（工作区准备 → 触发拼装 → 结算落盘与兜底回执）
  */
 export class TaskController {
 	private readonly host: RuntimeHost;
-	private assignedTasksStatKey: string | undefined;
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
 	}
 
-	private readAssignedTasksDisk(): Map<string, AssignedTaskRecord> | undefined {
-		try {
-			const raw = JSON.parse(readFileSync(this.host.paths.assignedTasks, "utf8")) as {
-				version?: number;
-				tasks?: AssignedTaskRecord[];
-			};
-			if (raw?.version !== 1 || !Array.isArray(raw.tasks)) return undefined;
-			const map = new Map<string, AssignedTaskRecord>();
-			for (const entry of raw.tasks) {
-				if (!entry || typeof entry.taskId !== "string" || typeof entry.target !== "string") continue;
-				map.set(entry.taskId, entry);
-			}
-			return map;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
-			return undefined;
-		}
-	}
-
-	private syncAssignedTasksMap(next: Map<string, AssignedTaskRecord>): void {
-		this.host.assignedTasks.clear();
-		for (const [id, rec] of next) this.host.assignedTasks.set(id, rec);
-	}
-
 	loadAssignedTasks(): void {
-		this.reloadAssignedTasks(true);
+		this.host.taskStore.load();
 	}
 
 	reloadAssignedTasks(force = false): void {
-		const nextKey = reportStatKey(this.host.paths.assignedTasks);
-		if (!force && nextKey === this.assignedTasksStatKey) return;
-		const disk = this.readAssignedTasksDisk();
-		if (disk) this.syncAssignedTasksMap(disk);
-		this.assignedTasksStatKey = nextKey;
+		this.host.taskStore.reload(force);
 	}
 
-	/** 跨前台安全变更未结单任务账本：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。`strict: true` 时写盘失败直接抛错。 */
+	/** 跨前台安全变更统一任务账本（`tasks.json` v2）：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。`strict: true` 时写盘失败直接抛错。 */
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
 		options?: { strict?: boolean },
 	): T {
-		if (this.host.closing) {
-			return mutate(this.host.assignedTasks, () => {});
-		}
-		let ran = false;
-		let result!: T;
-		let diskMap: Map<string, AssignedTaskRecord> | undefined;
-		try {
-			withStateLock(this.host.paths, () => {
-				const loaded = this.readAssignedTasksDisk();
-				diskMap = loaded ?? new Map(
-					[...this.host.assignedTasks.entries()].map(([id, rec]) => [id, { ...rec }]),
-				);
-				let dirty = false;
-				result = mutate(diskMap, () => {
-					dirty = true;
-				});
-				ran = true;
-				if (dirty) {
-					writeJsonAtomic(this.host.paths.assignedTasks, {
-						version: 1,
-						tasks: [...diskMap.values()],
-					});
-				}
-				this.syncAssignedTasksMap(diskMap);
-				this.assignedTasksStatKey = reportStatKey(this.host.paths.assignedTasks);
-			});
-			return result;
-		} catch (error) {
-			if (options?.strict) throw error;
-			// 旁路持久化失败（如锁冲突）不阻断当前流程，至少保持本进程内存态一致。
-			if (!ran) {
-				return mutate(this.host.assignedTasks, () => {});
-			}
-			if (diskMap) this.syncAssignedTasksMap(diskMap);
-			return result;
-		}
+		return this.host.taskStore.mutate(mutate, {
+			strict: options?.strict,
+			closing: this.host.closing,
+		});
 	}
 
 	assignedTasksOf(name: string): AssignedTaskRecord[] {
-		this.reloadAssignedTasks();
-		const out: AssignedTaskRecord[] = [];
-		for (const rec of this.host.assignedTasks.values()) {
-			if (rec.target === name) out.push(rec);
-		}
-		return out;
+		return this.host.taskStore.ofMember(name);
 	}
 
 	cancelTasks(targets?: ReadonlySet<string>): number {
@@ -420,40 +352,39 @@ export class TaskController {
 			// 2) 普通（非隔离）工单被打回返工：原回合已结束（不在 pending）时同样走可恢复返工入队路径，
 			// 落盘 tasks.json（带 priorReportKey）以便重启或 /reload 完整恢复并在完工时覆写报告。
 			const idleReactivated = reactivatedRecords.filter((rec) => !this.host.pending.has(rec.taskId));
-			if (idleReactivated.length > 0 && (!this.host.taskQueues.has(target.name) || this.host.isWriteTask(target.name))) {
+			const reworkWork = (idleReactivated.length === 0 || !this.host.taskQueues.has(target.name) || this.host.isWriteTask(target.name))
+				? undefined
+				: (() => {
+					const reworks = new Map<string, { pending: QueuedTask; reportPath: string }>();
+					for (const rec of idleReactivated) {
+						const reworkPending: QueuedTask = {
+							...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, false),
+							reworkPrompt: talkMessage,
+							priorReportKey: reportStatKey(rec.reportPath),
+						};
+						reworks.set(rec.taskId, { pending: reworkPending, reportPath: rec.reportPath });
+						this.host.pending.set(rec.taskId, reworkPending);
+					}
+					if (this.host.options.sessionId) {
+						this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
+						const sessionId = this.host.options.sessionId;
+						this.mutateAssignedTasks((tasks, markDirty) => {
+							for (const [taskId, { pending }] of reworks) {
+								const rec = tasks.get(taskId);
+								if (!rec) continue;
+								rec.generation = pending.generation;
+								rec.run = toRunSnapshot(pending, sessionId);
+								markDirty();
+							}
+						});
+					}
+					return reworks;
+				})();
+			if (idleReactivated.length > 0 && !reworkWork) {
 				for (const rec of idleReactivated) {
 					this.enqueueTrackedRework(target.name, rec, fromLabel, talkMessage, undefined);
 				}
-			} else if (idleReactivated.length > 0) {
-				// 非写成员忙碌时仍可搭载到当前回合。分两阶段：
-				// 阶段一（纯同步，无 await）把每张返工工单一次性写进 pending 与 tasks.json 快照，
-				// 阶段二只插入**一条** talk 触发；插入失败则全部改走串行队列。
-				// 这样「账本置 active」与「有 pending + 有触发」始终一一对应：await 期间即便
-				// `/reload`、取消或进程退出，也不会有工单只停在 active 而没进快照（不留 active 孤儿），
-				// 成员也不会因为一次打回收到 N 条一模一样的消息。
-				const reworks = new Map<string, { pending: QueuedTask; reportPath: string }>();
-				for (const rec of idleReactivated) {
-					const reworkPending: QueuedTask = {
-						...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, false),
-						reworkPrompt: talkMessage,
-						priorReportKey: reportStatKey(rec.reportPath),
-					};
-					reworks.set(rec.taskId, { pending: reworkPending, reportPath: rec.reportPath });
-					// state 已由 mutateAssignedTasks 置为 active，这里只补 pending。
-					this.host.pending.set(rec.taskId, reworkPending);
-				}
-				if (this.host.options.sessionId) {
-					this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
-					const sessionId = this.host.options.sessionId;
-					updateTasks(this.host.paths, (tasks) => {
-						const stored = tasks.filter((t) => !reworks.has(t.taskId));
-						for (const [taskId, { pending }] of reworks) {
-							const { cancellation: _cancellation, ...rest } = pending;
-							stored.push({ ...rest, sessionId, taskId });
-						}
-						return stored;
-					});
-				}
+			} else if (reworkWork && idleReactivated.length > 0) {
 				let inserted = false;
 				try {
 					await this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming);
@@ -461,7 +392,7 @@ export class TaskController {
 				} catch {
 					inserted = false;
 				}
-				for (const [taskId, { pending, reportPath }] of reworks) {
+				for (const [taskId, { pending, reportPath }] of reworkWork) {
 					// 插入期间被取消/结单的工单不挂 concurrentTasks、不再调度。
 					if (!this.host.pending.has(taskId) || pending.cancellation.signal.aborted) continue;
 					if (inserted && this.host.taskQueues.has(target.name)) {
@@ -492,7 +423,7 @@ export class TaskController {
 		};
 	}
 
-	/** 统一入队可恢复的返工任务（隔离返工与普通主目录/只读返工共用），写入 tasks.json 并携带 priorReportKey。 */
+	/** 统一入队可恢复的返工任务（隔离返工与普通主目录/只读返工共用），在统一账本中更新 run 并携带 priorReportKey。 */
 	private enqueueTrackedRework(
 		targetName: string,
 		rec: AssignedTaskRecord,
@@ -510,9 +441,12 @@ export class TaskController {
 				? `${existingPending.reworkPrompt}\n\n${talkMessage}`
 				: talkMessage;
 			if (this.host.options.sessionId) {
-				updateTasks(this.host.paths, (tasks) =>
-					tasks.map((t) => (t.taskId === rec.taskId ? { ...t, reworkPrompt: existingPending.reworkPrompt } : t)),
-				);
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const row = tasks.get(rec.taskId);
+					if (!row?.run) return;
+					row.run.reworkPrompt = existingPending.reworkPrompt;
+					markDirty();
+				});
 			}
 			return;
 		}
@@ -524,11 +458,24 @@ export class TaskController {
 		};
 		if (this.host.options.sessionId) {
 			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
-			const { cancellation: _cancellation, ...stored } = reworkPending;
-			updateTasks(this.host.paths, (tasks) => [
-				...tasks.filter((t) => t.taskId !== rec.taskId),
-				{ ...stored, sessionId: this.host.options.sessionId!, taskId: rec.taskId },
-			]);
+			const sessionId = this.host.options.sessionId;
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				const row = tasks.get(rec.taskId);
+				if (row) {
+					row.generation = reworkPending.generation;
+					row.run = toRunSnapshot(reworkPending, sessionId);
+					markDirty();
+				} else {
+					tasks.set(rec.taskId, {
+						...rec,
+						state: "active",
+						reportedDone: false,
+						generation: reworkPending.generation,
+						run: toRunSnapshot(reworkPending, sessionId),
+					});
+					markDirty();
+				}
+			});
 		}
 		void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
 	}
@@ -686,13 +633,11 @@ export class TaskController {
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
 
 		// 跨前台取消保护：若工单正在另一个仍在线的前台会话运行，当前前台无法发 abort 中止对方回合，直接拒绝而非假报取消成功。
-		let hadForeignStoredTask = false;
 		if (outcome === "cancelled" && !pendingJob) {
 			let foreignRunning = false;
 			try {
 				const stored = readTasks(this.host.paths).find((t) => t.taskId === cleanId);
 				if (stored) {
-					hadForeignStoredTask = true;
 					if (stored.sessionId !== this.host.options.sessionId) {
 						try {
 							const release = lockTaskSession(this.host.paths, stored.sessionId);
@@ -753,13 +698,6 @@ export class TaskController {
 			const kind = outcome === "cancelled" ? "cancelled" : "done";
 			for (const entry of this.host.waitBarriers.settle(new Set([cleanId]), kind)) {
 				this.releaseBarrierEntry(entry, cleanId);
-			}
-		}
-		if ((this.host.options.sessionId || hadForeignStoredTask) && !this.host.pending.has(cleanId)) {
-			try {
-				updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== cleanId));
-			} catch {
-				// 账本清理失败不阻断结单。
 			}
 		}
 
@@ -884,41 +822,57 @@ export class TaskController {
 		const assignerMember = opts.assigner ? this.host.team.members[opts.assigner] : undefined;
 
 		// 第一轮预检：只读盘上账本，不构造 pendingTask、不写任何东西。
-		// 与 registerTask 里的第二轮校验同文案，两轮都在锁外/锁内各挡一次（校验之间被抢跑的窗口由第二轮兜住）。
 		if (this.host.hasPausedTask(target)) throw new Error(`${target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
 		const concurrentNonWrite = !this.host.isWriteTask(target) && this.host.taskQueues.has(target);
 		const initialState: TaskLifecycleState = this.host.isWriteTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
 		const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files);
-		// 同步 try/catch：校验拒绝必须原地抛给调用方；「正文 → 账本 → 排回合 → 事件」都关在同一个 try 里，
-		// 哪一步抛错就按登记状态回滚再原样抛出，调用方永远看不到成功形状。
-		// 成功路径仍只拿到 taskId 就返回，回合在后台跑，不 await 整张工单。
-		// 两个分支共用这一行同步登记：它只做「第二轮校验 + tasks.json 快照 + pending.set」，
-		// 没有账本 / 正文 / 事件副作用，所以不需要额外回滚。
-		// 绝不能走 `acceptTask` —— 它登记完立刻 `queueTask`，而 `queueTask`(`:929`) 自己会同步
-		// `reloadAssignedTasks()` + `mutateAssignedTasks(...)` 并把回合塞进 `taskQueues`；
-		// 那一步若在下面 try 之外，账本写抛错就会留下「已登记未入账」的幽灵和一段已排队的闭包。
-		this.registerTask(taskId, pendingTask);
 
 		let running: Promise<void> | undefined;
 		let taskFile: string | undefined;
 		let taskFilePath: string | undefined;
-		// 账本那一行是否真的写成功过：只有这种情况才需要在失败时删账本。置位放在调用返回之后，
-		// 保证 `mutateAssignedTasks` 自己在拿锁/写盘阶段抛（此时没写进任何人名下）时不会误删同 id。
 		let assignedWritten = false;
+		const { sessionId } = this.host.options;
+		if (sessionId) this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
 		try {
-			if (text.length > MEMBER_TASK_MAX_CHARS) {
-				try {
-					const tasksDir = join(this.host.paths.root, "tasks");
-					mkdirSync(tasksDir, { recursive: true });
-					taskFilePath = join(tasksDir, `${taskId}.md`);
-					writeFileSync(taskFilePath, text, "utf8");
-					taskFile = `.pi/steward/tasks/${taskId}.md`;
-				} catch {
-					// 落盘失败不阻断派活。
-				}
-			}
-
 			this.mutateAssignedTasks((tasks, markDirty) => {
+				const activeRuns: StoredTask[] = [];
+				for (const rec of tasks.values()) {
+					if (!rec.run?.sessionId) continue;
+					const st: StoredTask = {
+						taskId: rec.taskId,
+						target: rec.target,
+						text: rec.text,
+						assigner: rec.assigner === "boss" ? undefined : rec.assigner,
+						assignerDepartment: rec.assignerDepartment,
+						assignerGeneration: rec.assignerGeneration,
+						isolate: rec.run.isolate,
+						files: rec.run.files,
+						sessionId: rec.run.sessionId,
+						sender: rec.run.sender,
+						generation: rec.run.generation ?? rec.generation ?? 1,
+						acceptedAt: rec.run.acceptedAt,
+						started: rec.run.started,
+						reworkPrompt: rec.run.reworkPrompt,
+						reworkWorktree: rec.run.reworkWorktree,
+						priorReportKey: rec.run.priorReportKey,
+					};
+					if (!isTaskReportSettled(this.host.paths, st)) activeRuns.push(st);
+				}
+				if (activeRuns.some((task) => task.taskId === taskId)) throw new Error(`任务 ${taskId} 已存在`);
+				if (this.host.hasPausedTask(pendingTask.target, activeRuns)) {
+					throw new Error(`${pendingTask.target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
+				}
+				if (text.length > MEMBER_TASK_MAX_CHARS) {
+					try {
+						const tasksDir = join(this.host.paths.root, "tasks");
+						mkdirSync(tasksDir, { recursive: true });
+						taskFilePath = join(tasksDir, `${taskId}.md`);
+						writeFileSync(taskFilePath, text, "utf8");
+						taskFile = `.pi/steward/tasks/${taskId}.md`;
+					} catch {
+						// 落盘失败不阻断派活。
+					}
+				}
 				tasks.set(taskId, {
 					taskId,
 					target,
@@ -931,26 +885,19 @@ export class TaskController {
 					state: initialState,
 					reportPath,
 					createdAt: Date.now(),
+					generation: pendingTask.generation,
+					...(sessionId ? { run: toRunSnapshot(pendingTask, sessionId) } : {}),
 				});
 				markDirty();
-				// strict：账本真写不进盘（锁冲突 / rename 失败）必须抛出来，让上面的 catch 回滚，
-				// 不能像默认那样吞掉异常后还返回成功形状（否则 boss 拿到「已创建」回执、盘上却丢单）。
 			}, { strict: true });
 			assignedWritten = true;
+			this.host.pending.set(taskId, pendingTask);
 
 			if (!concurrentNonWrite) {
-				// 账本与正文都已落定，排回合是 try 里最后一个可能失败的副作用（事件发布已经挪到
-				// 整个 rollback try/catch 之外，所以这里失败时不会有「事件已发、回合没排上」的半截态）。
-				// `queueTask` 内 `if (!assignedTasks.has(taskId))` 会跳过重写，state 仍是我们算好的 initialState。
-				// 它是 try 里最后一个动作，所以只要它同步抛出，`running` 仍是 undefined、它还没
-				// `taskQueues.set`/`taskPromises.set`/`draining.add` —— 回滚时既没有已排队的闭包要摘，
-				// 也不会误伤该成员既有的队尾。
 				running = this.queueTask(taskId, pendingTask, reportPath);
-				// 登记已经成功：异步执行失败按原有语义自己结算，这里只兜住不再有人接的 rejection。
 				void running.catch(() => {});
 			}
 		} catch (error) {
-			// 走到这里说明登记已成功、账本/正文可能已写：撤掉属于本次的一切再把原错抛给调用方。
 			this.rollbackInsert(taskId, pendingTask, taskFilePath, assignedWritten);
 			throw error;
 		}
@@ -1007,11 +954,13 @@ export class TaskController {
 		if (this.host.assignedTasks.get(taskId)?.reportedDone) {
 			this.host.pending.delete(taskId);
 			if (this.host.options.sessionId) {
-				try {
-					updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
-				} catch {
-					// 账本清理失败不阻断返回。
-				}
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const row = tasks.get(taskId);
+					if (row?.run) {
+						delete row.run;
+						markDirty();
+					}
+				});
 			}
 			return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
 		}
@@ -1036,11 +985,13 @@ export class TaskController {
 			if (this.host.assignedTasks.get(taskId)?.reportedDone) {
 				this.host.pending.delete(taskId);
 				if (this.host.options.sessionId) {
-					try {
-						updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
-					} catch {
-						// 账本清理失败不阻断返回。
-					}
+					this.mutateAssignedTasks((tasks, markDirty) => {
+						const row = tasks.get(taskId);
+						if (row?.run) {
+							delete row.run;
+							markDirty();
+						}
+					});
 				}
 				return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
 			}
@@ -1107,7 +1058,20 @@ export class TaskController {
 		const pending = (sessionId ? readTasks(this.host.paths).filter((task) => task.sessionId === sessionId) : interrupted ?? [])
 			.filter((task) => !this.host.pending.has(task.taskId) && (!ids || ids.has(task.taskId)) && !isTaskReportSettled(this.host.paths, task));
 		const invalid = new Set(pending.filter((task) => !this.host.isCurrentTask(task)).map((task) => task.taskId));
-		if (sessionId && invalid.size) updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !invalid.has(taskId)));
+		if (sessionId && invalid.size) {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				for (const id of invalid) {
+					const row = tasks.get(id);
+					if (!row?.run) continue;
+					if (row.state !== "pending_review" && !row.reportedDone && !row.lastReportText) {
+						tasks.delete(id);
+					} else {
+						delete row.run;
+					}
+					markDirty();
+				}
+			});
+		}
 		let resumed = 0;
 		for (const { taskId, ...task } of pending) {
 			if (invalid.has(taskId)) continue;
@@ -1163,11 +1127,60 @@ export class TaskController {
 			};
 			if (sessionId) {
 				this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
-				const { cancellation: _cancellation, ...task } = pending;
-				updateTasks(this.host.paths, (tasks) => {
-					verify(tasks);
-					return [...tasks, { ...task, sessionId, taskId }];
-				});
+				this.mutateAssignedTasks((ledger, markDirty) => {
+					const activeRuns: StoredTask[] = [];
+					for (const rec of ledger.values()) {
+						if (!rec.run?.sessionId) continue;
+						const st: StoredTask = {
+							taskId: rec.taskId,
+							target: rec.target,
+							text: rec.text,
+							assigner: rec.assigner === "boss" ? undefined : rec.assigner,
+							assignerDepartment: rec.assignerDepartment,
+							assignerGeneration: rec.assignerGeneration,
+							isolate: rec.run.isolate,
+							files: rec.run.files,
+							sessionId: rec.run.sessionId,
+							sender: rec.run.sender,
+							generation: rec.run.generation ?? rec.generation ?? 1,
+							acceptedAt: rec.run.acceptedAt,
+							started: rec.run.started,
+							reworkPrompt: rec.run.reworkPrompt,
+							reworkWorktree: rec.run.reworkWorktree,
+							priorReportKey: rec.run.priorReportKey,
+						};
+						if (!isTaskReportSettled(this.host.paths, st)) activeRuns.push(st);
+					}
+					verify(activeRuns);
+					const assigner = pending.assigner ?? "boss";
+					const assignerMember = pending.assigner ? this.host.team.members[pending.assigner] : undefined;
+					const assignerLabel = pending.sender === "user" && !pending.assigner
+						? "你"
+						: assigner === "boss"
+							? "boss"
+							: this.host.codenameOf(assigner);
+					const existing = ledger.get(taskId);
+					if (existing) {
+						existing.generation = pending.generation;
+						existing.run = toRunSnapshot(pending, sessionId);
+					} else {
+						ledger.set(taskId, {
+							taskId,
+							target: pending.target,
+							assigner,
+							assignerLabel,
+							...(assignerMember?.department !== undefined ? { assignerDepartment: assignerMember.department } : {}),
+							...(assignerMember?.generation !== undefined ? { assignerGeneration: assignerMember.generation } : {}),
+							text: pending.text,
+							state: "active",
+							reportPath: reportFile(this.host.paths, taskId),
+							createdAt: Date.now(),
+							generation: pending.generation,
+							run: toRunSnapshot(pending, sessionId),
+						});
+					}
+					markDirty();
+				}, { strict: true });
 			} else {
 				verify(readTasks(this.host.paths));
 			}
@@ -1175,23 +1188,25 @@ export class TaskController {
 		this.host.pending.set(taskId, pending);
 	}
 
-	/**
-	 * 撤掉登记留下的内存与盘上残留：pending / tasks.json 快照 / 超长正文文件。
-	 *
-	 * 队列与 `concurrentTasks` **不在这里**动：`insert` 只在账本+正文写妥之后才调 `queueTask`，
-	 * 而 `queueTask` 是 try 里最后一个动作：它同步抛出时 `running` 仍是 undefined，体内的
-	 * `taskQueues.set` / `taskPromises.set` / `draining.add` 都还没跑到，所以此时既没有已排队的
-	 * 闭包要摘，也不该去 `delete(target)` —— 那是整链替换，删了会连该成员原有的队尾一起摘掉。
-	 * assigned 账本同理**不在这里**删：本函数只由 `insert` 的 catch 调一次，账本回滚放在调用处
-	 * 单独一句，避免将来别的路径复用本函数时误删并发方刚插入的同 id。
-	 */
 	private rollbackRegistration(taskId: string, pending: QueuedTask, taskFilePath: string | undefined, options?: { resume?: boolean }): void {
 		this.releaseQueueSlot(taskId, pending);
 		if (this.host.options.sessionId && !options?.resume) {
 			try {
-				updateTasks(this.host.paths, (tasks) => tasks.filter((task) => task.taskId !== taskId));
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(taskId);
+					if (!rec) return;
+					if (rec.reportedDone || rec.state === "pending_review") {
+						if (rec.run) {
+							delete rec.run;
+							markDirty();
+						}
+					} else {
+						tasks.delete(taskId);
+						markDirty();
+					}
+				}, { strict: true });
 			} catch {
-				// 登记都失败了，tasks.json 清理失败也不该盖住原始错误。
+				// 登记都失败了，清理失败也不该盖住原始错误。
 			}
 		}
 		if (taskFilePath) {
@@ -1226,7 +1241,14 @@ export class TaskController {
 		taskFilePath: string | undefined,
 		assignedWritten: boolean,
 	): void {
-		this.rollbackRegistration(taskId, pending, taskFilePath);
+		this.releaseQueueSlot(taskId, pending);
+		if (taskFilePath) {
+			try {
+				rmSync(taskFilePath, { force: true });
+			} catch {
+				// 正文清理失败不盖住原始错误。
+			}
+		}
 		if (!assignedWritten) return;
 		const removeRow = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
 			const rec = tasks.get(taskId);
@@ -1273,7 +1295,7 @@ export class TaskController {
 		this.host.pending.set(taskId, pending);
 		const previous = this.host.taskQueues.get(target);
 		this.reloadAssignedTasks();
-		if (!this.host.assignedTasks.has(taskId)) {
+		if (!this.host.assignedTasks.has(taskId) || pending.resuming) {
 			const assigner = pending.assigner ?? "boss";
 			const assignerMember = pending.assigner ? this.host.team.members[pending.assigner] : undefined;
 			const assignerLabel = pending.sender === "user" && !pending.assigner
@@ -1281,14 +1303,17 @@ export class TaskController {
 				: assigner === "boss"
 					? "boss"
 					: this.host.codenameOf(assigner);
-			// strict：这一行是「已开工」的唯一盘上凭据，必须真写进 `assigned-tasks.json`。
-			// 之前走默认非 strict，真 EISDIR 时异常被吞、账本里没有这条，回合照跑，之后
-			// `settleTaskOutcome` 会把「账本上不存在」的工单当成已结单：删掉 `tasks.json` 快照、
-			// 不写报告 —— 恢复路线因此虚报成功、`executeTask`/`acceptTask` 假成功。
-			// 抛出后由调用方决定如何收尾（恢复路线保留快照与可重试，派活路线整条回滚）。
+			// strict：这一行是「已开工」的唯一盘上凭据，必须真写进 `tasks.json` 统一账本。
 			try {
 				this.mutateAssignedTasks((tasks, markDirty) => {
-					if (tasks.has(taskId)) return;
+					const existing = tasks.get(taskId);
+					if (existing) {
+						if (existing.state === "queued" && !previous) {
+							existing.state = "active";
+						}
+						markDirty();
+						return;
+					}
 					tasks.set(taskId, {
 						taskId,
 						target,
@@ -1300,6 +1325,8 @@ export class TaskController {
 						state: previous && this.host.isWriteTask(target) ? "queued" : "active",
 						reportPath,
 						createdAt: Date.now(),
+						generation: pending.generation,
+						...(this.host.options.sessionId ? { run: toRunSnapshot(pending, this.host.options.sessionId) } : {}),
 					});
 					markDirty();
 				}, { strict: true });
@@ -1391,7 +1418,16 @@ export class TaskController {
 				const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
 				const started: TaskStart = { at: startedAt, worktree };
 				if (this.host.options.sessionId) {
-					updateTasks(this.host.paths, (tasks) => tasks.map((task) => task.taskId === taskId ? { ...task, started } : task));
+					this.mutateAssignedTasks((tasks, markDirty) => {
+						const row = tasks.get(taskId);
+						if (!row) return;
+						if (row.run) {
+							row.run.started = started;
+						} else {
+							row.run = { ...toRunSnapshot(pending, this.host.options.sessionId), started };
+						}
+						markDirty();
+					});
 				}
 				pending.started = started;
 			}
@@ -1475,34 +1511,28 @@ export class TaskController {
 			// 写不进盘就保持现状：恢复路径仍会按「未结算」再跑一次，不能静默吞掉工单。
 			return;
 		}
-		// 报告已落盘才算结算完成：此刻再推终态，写失败的一路在上面已经原样返回。
+		const ownStarted = pending.started?.at;
+		// 报告已落盘才算结算完成：此刻再推终态并按确切执行身份摘除 run 快照，写失败的一路在上面已经原样返回。
 		this.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(taskId);
-			if (rec && rec.reportedDone === true && rec.state !== "pending_review") {
+			if (!rec) return;
+			if (rec.reportedDone === true && rec.state !== "pending_review") {
 				rec.state = "pending_review";
 				markDirty();
 			}
-			return { assigned: undefined };
-		});
-		// 删行按「确切执行身份」，不裸删 taskId：结算窗口里同一个 id 可能已被用户打回、进入新一轮
-		// （新 pending、新 startedAt、新 priorReportKey），裸删会把新一轮的 journal 行一起抹掉。
-		// 任何一条身份线索（session、开工时刻、pending 是否已换成新一轮）拿不到就保守不删：
-		// 宁可留一行让 `isTaskReportSettled` 挡住重跑，也不许删掉别人的新返工行。
-		const ownStarted = pending.started?.at;
-		const isOwnJournalRow = (row: StoredTask): boolean => {
-			if (ownStarted === undefined) return false;
-			if (row.taskId !== taskId || row.sessionId !== this.host.options.sessionId) return false;
-			if (row.started?.at !== ownStarted) return false;
-			const live = this.host.pending.get(taskId);
-			return live === undefined || live.started?.at === ownStarted;
-		};
-		if (this.host.options.sessionId) {
-			try {
-				updateTasks(this.host.paths, (tasks) => tasks.filter((task) => !isOwnJournalRow(task)));
-			} catch {
-				// 任务已落盘结算，账本清理失败不回滚报告。
+			if (
+				this.host.options.sessionId &&
+				ownStarted !== undefined &&
+				rec.run?.sessionId === this.host.options.sessionId &&
+				rec.run.started?.at === ownStarted
+			) {
+				const live = this.host.pending.get(taskId);
+				if (live === undefined || live.started?.at === ownStarted) {
+					delete rec.run;
+					markDirty();
+				}
 			}
-		}
+		});
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 		// 暂停记录在这里**不摘**：它就是「这条工单在暂停期里等着」的唯一凭据，摘掉会让摘要虚报
 		// 「已恢复 0 条」并把成员从暂停闸门里放出来。收尾统一交给下一次 `resume` 的既有落盘过滤
@@ -1545,6 +1575,7 @@ export class TaskController {
 			if (rec && !error) {
 				rec.state = "pending_review";
 				if (!reported && reply.trim()) rec.lastReportText = reply;
+				if (rec.run) delete rec.run;
 				markDirty();
 			} else if (rec && error) {
 				// 失败终局同样进 `pending_review`（= 等待派活人决定），这样同 taskId 的 talk 打回能真返工，
@@ -1552,10 +1583,8 @@ export class TaskController {
 				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
 				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
-				// `report(done)` 提交的正文是成员按派活人要求交的交付物，回合末尾的失败只是同一轮的运行状态，
-				// 两者不可互相覆盖：已正式交卷的任务即使本轮报错，交付正文也必须留着供派活人验收。
-				// 打回返工时 `sendTalk` 会复位 `reportedDone`，故返工后再失败覆盖旧正文仍是正确行为。
 				if (!reported) rec.lastReportText = `失败：${error}`;
+				if (rec.run) delete rec.run;
 				markDirty();
 			}
 			return { assigned: rec, alreadyReportedDone: reported, effectiveReply: finalText };
@@ -1564,13 +1593,6 @@ export class TaskController {
 		if (!assigned) {
 			// 工单已被本前台或另一前台提前 finish_task（结单/取消）或 stop/fire 移除：
 			// 不得把已结单/已取消的报告覆写成 done，也不得补发完工回执。
-			if (this.host.options.sessionId && !this.host.closing) {
-				try {
-					updateTasks(this.host.paths, (tasks) => tasks.filter((task) => task.taskId !== taskId));
-				} catch {
-					// ignore
-				}
-			}
 			this.host.onChange();
 			return;
 		}
@@ -1600,13 +1622,6 @@ export class TaskController {
 				renameSync(tmp, reportPath);
 			} catch (err) {
 				reportError = (err as Error).message;
-			}
-			if (this.host.options.sessionId) {
-				try {
-					updateTasks(this.host.paths, (tasks) => tasks.filter((task) => task.taskId !== taskId));
-				} catch {
-					// 任务已结算，任务记录清理失败也继续投递回执。
-				}
 			}
 			try {
 				const afterUsage = this.host.usageOf(target);

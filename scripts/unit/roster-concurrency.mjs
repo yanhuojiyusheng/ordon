@@ -257,11 +257,39 @@ await check("花名册：用量事件更新实际落盘的同代成员", () => {
 // 竞争只靠临时替换 pool.abort（它是 stopMemberWork 里第一处 await，正好是旧代码「删完账本才停活」的分界线）。
 const ledgerBytes = (paths) => ({
 	tasks: readFileSync(paths.tasks, "utf8"),
-	assigned: readFileSync(paths.assignedTasks, "utf8"),
+	assigned: existsSync(paths.assignedTasks) ? readFileSync(paths.assignedTasks, "utf8") : readFileSync(paths.tasks, "utf8"),
 });
 const seedLedger = (paths, tasks, assigned) => {
-	writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks }));
-	writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: assigned }));
+	if (existsSync(paths.assignedTasks)) rmSync(paths.assignedTasks, { force: true });
+	const byId = new Map();
+	for (const rec of assigned ?? []) byId.set(rec.taskId, { ...rec });
+	for (const t of tasks ?? []) {
+		const existing = byId.get(t.taskId);
+		const run = {
+			...(t.sessionId ? { sessionId: t.sessionId } : {}),
+			sender: t.sender ?? "boss",
+			generation: t.generation ?? 1,
+			acceptedAt: t.acceptedAt ?? Date.now(),
+		};
+		if (existing) {
+			existing.generation = t.generation ?? existing.generation;
+			existing.run = run;
+		} else {
+			byId.set(t.taskId, {
+				taskId: t.taskId,
+				target: t.target,
+				assigner: "boss",
+				assignerLabel: t.sender ?? "boss",
+				text: t.text,
+				state: "active",
+				reportPath: join(paths.reports, `${t.taskId}.md`),
+				createdAt: t.acceptedAt ?? Date.now(),
+				generation: t.generation ?? 1,
+				run,
+			});
+		}
+	}
+	writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [...byId.values()] }));
 };
 const ledgerIds = (raw) => (JSON.parse(raw)?.tasks ?? []).map((entry) => entry.taskId);
 const archiveMarkdown = (paths) => readdirSync(paths.archive).filter((name) => name.endsWith(".md"));
@@ -537,8 +565,8 @@ await check("停活：复核失败后同代在跑的任务必须放回 pending �
 		// 关键判据：内存不许比盘上先空。
 		assert(runtime.pending.has(created.taskId), `复核失败后同代任务必须放回 pending：${[...runtime.pending.keys()]}`);
 		assert(!runtime.pending.get(created.taskId).cancellation.signal.aborted, "放回 pending 的任务必须换新的取消信号（否则永远结算不了）");
-		const assigned = JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? [];
-		assert(assigned.some((rec) => rec.taskId === created.taskId && rec.state === "active"), `盘上该任务仍应是 active：${JSON.stringify(assigned.map((r) => [r.taskId, r.state]))}`);
+		const assigned = JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [];
+		assert(assigned.some((rec) => rec.taskId === created.taskId && (rec.state === "active" || rec.state === "queued")), `盘上该任务仍应保持未结算态：${JSON.stringify(assigned.map((r) => [r.taskId, r.state]))}`);
 		// 同代任务在当前进程可继续处理：把挂住的 runTask 放行，正常收工结单。
 		runtime.pool.abort = async () => {};
 		hold.resolve();
@@ -819,9 +847,9 @@ await check("停活成功：只有 assigned 记录、没有 journal 的旧数据
 		assert(!ledgerIds(before.tasks).includes("t-old"), "前置：旧数据只在 assigned 里，tasks.json 不许有它");
 		const out = await runtime.fire(["w1"]);
 		assert(out.ok, `正常停活必须成功：${out.message}`);
-		const after = ledgerBytes(paths);
-		assert(!ledgerIds(after.assigned).includes("t-old"), `旧 assigned 记录没被停活清掉：${ledgerIds(after.assigned)}`);
-		assert(!ledgerIds(after.tasks).includes("t-old"), `tasks.json 里不该有旧记录，但出现了：${ledgerIds(after.tasks)}`);
+		// 旧文件已被迁移并清理，统一账本里不许留 t-old。
+		assert(!existsSync(paths.assignedTasks), "迁移清理后旧 assigned-tasks.json 应已移除");
+		assert(!ledgerIds(readFileSync(paths.tasks, "utf8")).includes("t-old"), `tasks.json 里不该有旧记录，但出现了：${ledgerIds(readFileSync(paths.tasks, "utf8"))}`);
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -924,7 +952,7 @@ await check("停活：晚到结算不写报告、不发回执、不写账本；�
 		const after = ledgerBytes(paths);
 		assert(after.tasks === before.tasks, `晚到结算改写了 tasks.json：${ledgerIds(before.tasks)} -> ${ledgerIds(after.tasks)}`);
 		assert(after.assigned === before.assigned, `晚到结算改写了派活账本：${ledgerIds(before.assigned)} -> ${ledgerIds(after.assigned)}`);
-		assert(!readFileSync(paths.assignedTasks, "utf8").includes("晚到的完工正文"), "晚到答复不得写进派活账本");
+		assert(!readFileSync(paths.tasks, "utf8").includes("晚到的完工正文"), "晚到答复不得写进派活账本");
 		assert(!readdirSync(paths.archive).some((name) => name.endsWith(".md")), "失败后不应留下归档");
 		// paused 记录原样留着：它是 resumeTasks 的恢复线索。
 		const kept = readTasks(paths).find((rec) => rec.taskId === task.taskId);

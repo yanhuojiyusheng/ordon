@@ -1116,8 +1116,8 @@ await check("M14：零宽字符正文与笔记按「可见字符」判空，夹�
 		rt.start();
 		const ledgerCount = () => rt.assignedTasksOf("w1").length;
 		const diskTaskIds = () => {
-			if (!existsSync(paths.assignedTasks)) return [];
-			return JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks.map((t) => t.taskId);
+			if (!existsSync(paths.tasks)) return [];
+			return JSON.parse(readFileSync(paths.tasks, "utf8")).tasks.map((t) => t.taskId);
 		};
 		const taskFiles = () => {
 			const tasksDir = join(paths.root, "tasks");

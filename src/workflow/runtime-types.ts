@@ -16,11 +16,11 @@ import type { VizEvent } from "../tui/view/types.js";
 import type { TaskBrief } from "./brief.js";
 import type { FollowUpBatcher, QueuedFollowUp } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
-import type { TaskLifecycleState } from "./inject.js";
 import type { PlanState } from "./plan-state.js";
 import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
+import type { TaskRunSnapshot, TaskStore, UnifiedTaskRecord } from "./task-store.js";
 import type { WaitBarrierManager } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -32,22 +32,8 @@ export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
 export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 export type MemberIdentity = Pick<Member, "name" | "generation">;
 
-export interface AssignedTaskRecord {
-	taskId: string;
-	target: string;
-	assigner: string;
-	assignerLabel: string;
-	assignerDepartment?: string;
-	assignerGeneration?: number;
-	text: string;
-	taskFile?: string;
-	state: TaskLifecycleState;
-	worktreeBranch?: string;
-	reportPath: string;
-	lastReportText?: string;
-	reportedDone?: boolean;
-	createdAt: number;
-}
+export type AssignedTaskRecord = UnifiedTaskRecord;
+export type { TaskRunSnapshot };
 
 export type FinishTaskResult =
 	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
@@ -185,6 +171,7 @@ export interface RuntimeHost {
 	readonly concurrentTasks: Set<string>;
 	readonly taskPromises: Map<string, Promise<void>>;
 	readonly assignedTasks: Map<string, AssignedTaskRecord>;
+	readonly taskStore: TaskStore;
 	readonly stoppingMembers: Set<string>;
 	readonly sendingHandovers: Map<string, Promise<number>>;
 	readonly memberSnapshots: Map<string, SnapshotMemory>;

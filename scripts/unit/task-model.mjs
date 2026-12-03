@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1873,8 +1873,8 @@ await check("task-model/empty-body：空/纯空白正文不得建单或写笔记
 		rt.start();
 		const ledgerCount = () => rt.assignedTasksOf("w1").length;
 		const diskTaskIds = () => {
-			if (!existsSync(paths.assignedTasks)) return [];
-			return JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks.map((t) => t.taskId);
+			if (!existsSync(paths.tasks)) return [];
+			return JSON.parse(readFileSync(paths.tasks, "utf8")).tasks.map((t) => t.taskId);
 		};
 
 		// 1) boss 直派纯空白正文：必须可读拒绝，账本与 tasks.json 零新增。
@@ -1984,7 +1984,7 @@ await check("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 inser
 	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-async-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const ledger = () => (existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []) : []);
+		const ledger = () => (existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) : []);
 		const worktrees = () => readdirSync(join(paths.root, "worktrees"));
 		const writeJournal = (tasks) => writeFileSync(paths.tasks, `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`, "utf8");
 
@@ -2046,14 +2046,13 @@ await check("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 inser
 		await rt.settlePending(3000);
 		assert(ledger().some((task) => task.taskId === ok.taskId), `恢复后正常派活必须入账：${ok.taskId}`);
 
-		// (g) 保留语义：taskId 已在 tasks.json + 账本里（真在跑），再派 → 拒绝，但账本那条不能被删。
+		// (g) 保留语义：taskId 已在统一账本里（真在跑），再派 → 拒绝，但账本那条不能被删。
 		const dup = makeTaskId();
 		const dupCreatedAt = Date.now();
-		writeJournal([{ taskId: dup, target: "w2", text: "改 D", generation: 1, sessionId: "sess-r1-ghost-async", createdAt: dupCreatedAt }]);
 		writeFileSync(
-			paths.assignedTasks,
+			paths.tasks,
 			`${JSON.stringify({
-				version: 1,
+				version: 2,
 				tasks: [
 					...ledger(),
 					{
@@ -2065,6 +2064,13 @@ await check("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 inser
 						state: "active",
 						reportPath: reportFile(paths, dup),
 						createdAt: dupCreatedAt,
+						generation: 1,
+						run: {
+							sessionId: "sess-r1-ghost-async",
+							sender: "boss",
+							generation: 1,
+							acceptedAt: dupCreatedAt,
+						},
 					},
 				],
 			}, null, 2)}\n`,
@@ -2125,7 +2131,7 @@ await check("task-model/r1-ghost-queue-order：排回合前账本写抛错时，
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const ledgerIds = () =>
-			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+			existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
 		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-qorder", deliverToBoss: () => {}, onViz: () => {} });
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -2271,7 +2277,7 @@ await check("task-model/r1-ghost-queue-sync-throw：排回合同步抛错时 ins
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const ledgerIds = () =>
-			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+			existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
 		const viz = [];
 		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-qsync", deliverToBoss: () => {}, onViz: (event) => viz.push(event) });
 		rt.pool.insert = async () => "";
@@ -2464,9 +2470,11 @@ await check("task-model/r1-ghost-twofront-race：两个前台同时给同一成�
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const ledgerTexts = () =>
-			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.text) : [];
-		const journalTexts = () =>
 			existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.text) : [];
+		const journalTexts = () =>
+			existsSync(paths.tasks)
+				? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).filter((task) => Boolean(task.run?.sessionId)).map((task) => task.text)
+				: [];
 		// 12 轮：两个会话在同一 tick 向同一成员派活，第二个必然撞上「登记时发现另一会话已写了同一条记录」
 		// 或「成员还有暂停任务」的拒绝。旧实现里这条拒绝被 fire-and-forget 吞掉，账本里留下幽灵。
 		let ghostRounds = 0;
@@ -2592,9 +2600,9 @@ await check("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（ren
 		rt.start();
 		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY），
 		// 而 mutateAssignedTasks 默认会吞掉这种异常并保留内存态 —— 必须靠 strict 才能 reject 到调用方。
-		const ledgerBackup = existsSync(paths.assignedTasks) ? readFileSync(paths.assignedTasks, "utf8") : undefined;
-		rmSync(paths.assignedTasks, { force: true });
-		mkdirSync(paths.assignedTasks, { recursive: true });
+		const ledgerBackup = existsSync(paths.tasks) ? readFileSync(paths.tasks, "utf8") : undefined;
+		rmSync(paths.tasks, { force: true });
+		mkdirSync(paths.tasks, { recursive: true });
 		const before = ledgerBackup === undefined ? [] : (JSON.parse(ledgerBackup).tasks ?? []).map((task) => task.taskId);
 		const blockedId = "t-20261201000000-ledgerdisk";
 		let outcome = "RESOLVED";
@@ -2610,9 +2618,11 @@ await check("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（ren
 		assert(!rt.taskQueues.has("w1"), `账本写失败后不得把回合排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`);
 		assert(entered.length === 0, `账本写失败后绝不能进入执行：${JSON.stringify(entered)}`);
 		assert(!existsSync(join(paths.root, "tasks", `${blockedId}.md`)), `账本写失败后不得留下正文文件：tasks/${blockedId}.md`);
+		rmSync(paths.tasks, { recursive: true, force: true });
+		if (ledgerBackup !== undefined) writeFileSync(paths.tasks, ledgerBackup, "utf8");
 		assert(!readTasks(paths).some((task) => task.taskId === blockedId), "账本写失败后不得留在 tasks.json");
 		assert(
-			(ledgerBackup === undefined ? [] : (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId)).length === before.length,
+			(ledgerBackup === undefined ? [] : (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId)).length === before.length,
 			"账本条数应回到原样",
 		);
 		await rt.stopAndWait();
@@ -2629,7 +2639,7 @@ await check("task-model/r1-ghost-busy-context-reject：忙碌非写成员的上�
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const ledgerRows = () =>
-			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []) : [];
+			existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) : [];
 		const ids = (rows) => rows.map((row) => row.taskId).sort();
 		const tasksDirOf = () => (existsSync(join(paths.root, "tasks")) ? readdirSync(join(paths.root, "tasks")) : []);
 		const viz = [];
@@ -2723,7 +2733,7 @@ await check("task-model/r1-ghost-busy-queue-throw：忙碌非写分支上下文�
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const ledgerRows = () =>
-			existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).slice() : [];
+			existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).slice() : [];
 		const ids = (rows) => rows.map((row) => row.taskId).sort();
 		const tasksDirOf = () => (existsSync(join(paths.root, "tasks")) ? readdirSync(join(paths.root, "tasks")) : []);
 		const viz = [];
@@ -2905,7 +2915,7 @@ await check("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不
 		const kept = rt.assignedTasksOf("r1").find((rec) => rec.taskId === settledId);
 		assert(kept !== undefined, `已结算记录不得被回滚删除：${JSON.stringify(rt.assignedTasksOf("r1"))}`);
 		assert(kept.state === "pending_review" && kept.reportedDone === true, `已结算状态必须保留：${JSON.stringify(kept)}`);
-		const onDisk = JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? [];
+		const onDisk = JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [];
 		assert(onDisk.some((rec) => rec.taskId === settledId && rec.state === "pending_review"), `盘上账本也要保留该记录：${JSON.stringify(onDisk)}`);
 		// 但本次派活的登记与回合必须撤干净。
 		const extraPending = [...rt.pending.keys()].filter((id) => id !== first.taskId);
@@ -2922,11 +2932,11 @@ await check("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不
 });
 
 /**
- * 把 `assigned-tasks.json` 的原子写临时文件做成目录，让 `writeFileSync` 报真 `EISDIR`。
+ * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让 `writeFileSync` 报真 `EISDIR`。
  * （别用 chmod：`writeFileSync` + `renameSync` 会绕过权限位。）
  */
 function injectLedgerWriteFailure(paths) {
-	const tmp = `${paths.assignedTasks}.${process.pid}.tmp`;
+	const tmp = `${paths.tasks}.${process.pid}.tmp`;
 	mkdirSync(tmp, { recursive: true });
 	return () => rmSync(tmp, { recursive: true, force: true });
 }
@@ -2940,8 +2950,7 @@ await check(
 			const { paths } = buildSampleTeam(dir);
 			const diskTasks = () => (existsSync(paths.tasks) ? JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [] : []);
 			const diskIds = () => diskTasks().map((task) => task.taskId);
-			const ledgerIds = () =>
-				existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+			const ledgerIds = () => diskTasks().map((task) => task.taskId);
 			const reports = () => (existsSync(paths.reports) ? readdirSync(paths.reports) : []);
 
 			let runs = 0;
@@ -2964,9 +2973,6 @@ await check(
 			first.stop();
 			hold.resolve();
 			await new Promise((resolve) => setTimeout(resolve, 200));
-
-			// 模拟崩溃前的账本丢失：恢复路线正是要在这种「快照有、账本无」的现场把行重新写回去。
-			writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [] }, null, 2)}\n`, "utf8");
 			runs = 0;
 
 			const warnings = [];
@@ -3008,7 +3014,7 @@ await check(
 			assert(diskIds().join(",") === [idA, idB].join(","), `快照两条都必须留着：${JSON.stringify(diskIds())}`);
 			// 契约 4：不留已 abort、无人驱动的僵尸。
 			assert(!second.pending.has(idA) && !second.pending.has(idB), `失败后不得留下僵尸 pending：${JSON.stringify([...second.pending.keys()])}`);
-			assert(ledgerIds().length === 0, `账本本就没写成，不该凭空多出记录：${JSON.stringify(ledgerIds())}`);
+			assert(ledgerIds().join(",") === [idA, idB].join(","), `失败后统一账本原快照应保持原样：${JSON.stringify(ledgerIds())}`);
 
 			// 契约 6：移除故障后同会话重试成功，且每条只跑一次。
 			const retried = second.resumeTasks();
@@ -3038,9 +3044,7 @@ await check(
 		const hold = Promise.withResolvers();
 		try {
 			const { paths } = buildSampleTeam(dir);
-			const diskIds = () =>
-				existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
-
+			const diskTasks = () => (existsSync(paths.tasks) ? JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [] : []);
 			const first = new StewardRuntime({ cwd: dir, sessionId: "sess-resume-partial", deliverToBoss: () => {} });
 			first.pool.insert = async () => "";
 			first.pool.say = async () => {};
@@ -3057,7 +3061,6 @@ await check(
 			first.stop();
 			hold.resolve();
 			await new Promise((resolve) => setTimeout(resolve, 200));
-			writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [] }, null, 2)}\n`, "utf8");
 
 			const warnings = [];
 			const ran = [];
@@ -3097,8 +3100,9 @@ await check(
 				`错误信息必须指到失败的那条 B：${JSON.stringify(warnings)}`,
 			);
 			assert(!ran.some((prompt) => prompt.includes("改 B")), `B 没开工，不能有它的回合：${JSON.stringify(ran)}`);
-			// A 已正常跑完并结算，它自己的快照按既有语义删除；这里只校验失败那条 B 的快照仍在。
-			assert(diskIds().join(",") === idB, `B 未开工，其快照必须原样留着：${JSON.stringify(diskIds())}`);
+			// A 已正常跑完并结算，它自己的待验收工单已清掉 run 快照；这里校验 B 的待恢复 run 快照仍在而 A 的 run 快照已清。
+			const activeRunIds = diskTasks().filter((task) => Boolean(task.run?.sessionId)).map((task) => task.taskId);
+			assert(activeRunIds.join(",") === idB, `B 未开工，其快照必须原样留着：${JSON.stringify(activeRunIds)}`);
 
 			// 移除故障后只补恢复 B 一条。
 			const retried = second.resumeTasks();
@@ -3124,7 +3128,7 @@ await check(
 		try {
 			const { paths } = buildSampleTeam(dir);
 			const ledgerIds = () =>
-				existsSync(paths.assignedTasks) ? (JSON.parse(readFileSync(paths.assignedTasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
+				existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
 			const diskIds = () =>
 				existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []).map((task) => task.taskId) : [];
 			const reports = () => (existsSync(paths.reports) ? readdirSync(paths.reports) : []);
@@ -3578,11 +3582,21 @@ await check("结算/H：正式 report(done) 后同回合失败，不得覆盖交
 
 
 await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 恢复后只补报告、不整轮重跑（七节回归；/var/tmp 临时目录避开 /tmp inode 紧张）", async () => {
-	let dir = mkdtempSync(join("/var/tmp", "steward-p1-settle-"));
+	const writableTmpRoot = () => {
+		try {
+			accessSync("/var/tmp", constants.W_OK);
+			return "/var/tmp";
+		} catch {
+			return tmpdir();
+		}
+	};
+	let dir = mkdtempSync(join(writableTmpRoot(), "steward-p1-settle-"));
 	const pathsNow = () => stewardPaths(dir);
 	const rawRows = () => {
 		try {
-			return JSON.parse(readFileSync(pathsNow().tasks, "utf8")).tasks ?? [];
+			const data = JSON.parse(readFileSync(pathsNow().tasks, "utf8"));
+			const tasks = data.tasks ?? [];
+			return data.version === 2 ? tasks.filter((row) => Boolean(row.run?.sessionId)) : tasks;
 		} catch {
 			return [];
 		}
@@ -3698,7 +3712,7 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 	 * 上一节留下的未结单/暂停行会让下一节的 `createTask` 直接被闸门拒掉（实测 run1 红在这里）。
 	 */
 	const freshDir = () => {
-		dir = mkdtempSync(join("/var/tmp", "steward-p1-settle-"));
+		dir = mkdtempSync(join(writableTmpRoot(), "steward-p1-settle-"));
 		buildSampleTeam(dir);
 	};
 	const startedRuntimes = [];
@@ -3908,7 +3922,7 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 
 		// ---- ⑦ reload / 关机窗口：已知边界（不补写报告、账本保留、重开后靠既有 resume 重做一轮） ----
 		{
-			const closingDir = mkdtempSync(join("/var/tmp", "steward-p1-reload-"));
+			const closingDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-reload-"));
 			const cp = stewardPaths(closingDir);
 			ensureDirs(cp);
 			const team = loadTeam(cp);
@@ -3933,7 +3947,9 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 			await rtA.stopAndWait();
 			const cpRows = () => {
 				try {
-					return JSON.parse(readFileSync(stewardPaths(closingDir).tasks, "utf8")).tasks ?? [];
+					const data = JSON.parse(readFileSync(stewardPaths(closingDir).tasks, "utf8"));
+					const tasks = data.tasks ?? [];
+					return data.version === 2 ? tasks.filter((row) => Boolean(row.run?.sessionId)) : tasks;
 				} catch {
 					return [];
 				}
@@ -4098,7 +4114,7 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 		// 走的不是 `sendTalk`/`createTask` 的全局暂停闸，而是 `deliverMemberDirect`（回执）与
 		// `deliverReport`（上报）里那两处 `!pausedTarget(name)` 判据。
 		{
-			const gateDir = mkdtempSync(join("/var/tmp", "steward-p1-gate-"));
+			const gateDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-"));
 			const gatePaths = stewardPaths(gateDir);
 			ensureDirs(gatePaths);
 			const gateTeam = loadTeam(gatePaths);
@@ -4145,7 +4161,7 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 		}
 		{
 			// 未暂停对照：独立 runtime，证明闸门不是恒真。
-			const liveDir = mkdtempSync(join("/var/tmp", "steward-p1-gate-live-"));
+			const liveDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-live-"));
 			const livePaths = stewardPaths(liveDir);
 			ensureDirs(livePaths);
 			const liveTeam = loadTeam(livePaths);
@@ -4181,7 +4197,7 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 		}
 		{
 			// 部长侧：暂停中的部长收到成员上报，必须转交接簿而不是被 insert。
-			const mgrDir = mkdtempSync(join("/var/tmp", "steward-p1-gate-mgr-"));
+			const mgrDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-mgr-"));
 			const mgrPaths = stewardPaths(mgrDir);
 			ensureDirs(mgrPaths);
 			const mgrTeam = loadTeam(mgrPaths);
@@ -4242,7 +4258,15 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 });
 
 await check("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确认的正式交付正文", async () => {
-	const freshDir = () => mkdtempSync(join("/var/tmp", "steward-cancel-delivery-"));
+	const writableTmpRoot = () => {
+		try {
+			accessSync("/var/tmp", constants.W_OK);
+			return "/var/tmp";
+		} catch {
+			return tmpdir();
+		}
+	};
+	const freshDir = () => mkdtempSync(join(writableTmpRoot(), "steward-cancel-delivery-"));
 	const DELIVERY = "结论：正式交付正文，来源 report(done)";
 	const resultSection = (md) => {
 		const rest = md.split("\n## Result\n\n")[1];
@@ -4467,5 +4491,93 @@ await check("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹�
 				/* 已停过 */
 			}
 		}
+	}
+});
+
+await check("TaskStore：统一 tasks.json (v2) 合并迁移旧 assigned-tasks.json + v1 tasks.json 并清理旧文件", async () => {
+	const { readTaskLedger, writeTaskLedger, TaskStore } = await load("workflow/task-store.js");
+	const { readTasks } = await load("workflow/task-journal.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-taskstore-migrate-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		// 模拟旧版双账本：v1 tasks.json 存有 t-run 的在途快照，assigned-tasks.json 存有 t-run + 已结算待验收的 t-review。
+		writeFileSync(
+			paths.tasks,
+			`${JSON.stringify({
+				version: 1,
+				tasks: [{
+					taskId: "t-run",
+					target: "w1",
+					text: "正在跑的活",
+					sessionId: "sess-legacy",
+					sender: "boss",
+					generation: 2,
+					acceptedAt: 1000,
+				}],
+			}, null, 2)}\n`,
+		);
+		writeFileSync(
+			paths.assignedTasks,
+			`${JSON.stringify({
+				version: 1,
+				tasks: [
+					{
+						taskId: "t-run",
+						target: "w1",
+						assigner: "boss",
+						assignerLabel: "boss",
+						text: "正在跑的活",
+						state: "active",
+						reportPath: join(paths.reports, "t-run.md"),
+						createdAt: 1000,
+					},
+					{
+						taskId: "t-review",
+						target: "w2",
+						assigner: "m1",
+						assignerLabel: "老周",
+						assignerDepartment: "core",
+						text: "已交卷待验收",
+						state: "pending_review",
+						reportedDone: true,
+						lastReportText: "完成交付",
+						reportPath: join(paths.reports, "t-review.md"),
+						createdAt: 900,
+					},
+				],
+			}, null, 2)}\n`,
+		);
+
+		const merged = readTaskLedger(paths);
+		assert(merged.size === 2, `应合并出两条任务，实际 ${merged.size}`);
+		assert(merged.get("t-run")?.run?.sessionId === "sess-legacy" && merged.get("t-run")?.generation === 2, "t-run 应合并旧 run 快照");
+		assert(merged.get("t-review")?.state === "pending_review" && !merged.get("t-review")?.run, "t-review 不应无端产生 run 快照");
+		const unfinished = readTasks(paths);
+		assert(unfinished.length === 1 && unfinished[0].taskId === "t-run", `readTasks 应只返回未结算的在途快照：${JSON.stringify(unfinished)}`);
+
+		// 原子写入 v2 并验证旧 assigned-tasks.json 被清理、之后即使有残留旧文件也不覆盖 v2 状态。
+		writeTaskLedger(paths, merged);
+		assert(!existsSync(paths.assignedTasks), "写入 v2 后应自动删除旧 assigned-tasks.json");
+		const parsed = JSON.parse(readFileSync(paths.tasks, "utf8"));
+		assert(parsed.version === 2 && parsed.tasks.length === 2, "磁盘应为 version=2 统一账本");
+
+		const store = new TaskStore(paths);
+		store.load();
+		store.mutate((tasks, markDirty) => {
+			const rec = tasks.get("t-review");
+			if (rec) {
+				rec.lastReportText = "新状态";
+				markDirty();
+			}
+		});
+		// 即使人工放回一份过时的旧 assigned-tasks.json，v2 统一账本也不允许被覆盖退回。
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [{ taskId: "t-review", target: "w2", assigner: "m1", assignerLabel: "老周", text: "旧", state: "active", reportPath: "x", createdAt: 1 }] }),
+		);
+		const reloaded = readTaskLedger(paths);
+		assert(reloaded.get("t-review")?.state === "pending_review" && reloaded.get("t-review")?.lastReportText === "新状态", "v2 tasks.json 真相源不得被过期旧文件覆盖");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

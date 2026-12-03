@@ -56,7 +56,7 @@ import {
 	writeArchive,
 	writeDepartmentArchive,
 } from "./suspend.js";
-import { readTasks, updateTasks, type PendingTask } from "./task-journal.js";
+import { readTasks, type PendingTask } from "./task-journal.js";
 
 /** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
@@ -627,15 +627,8 @@ export class RosterController {
 		if (stopped.size === 0 && assigned.length === 0) return;
 		// 内存登记留到这一步才摘（早段只 abort 信号，任务身份要活到复核结果出来）；仍按 id 精确。
 		this.dropPendingStopped(stopped);
-		// 保留既有前置条件（`sessionId || 盘上有暂停任务`）：一次性会话 + 盘上一条暂停任务都没有时不写 tasks.json。
-		// 用同一份 `readTasks` 口径现算（此刻账本还没被本次清理动过）。
-		const pausedOnDisk = Array.from(stopped).some((id) => readTasks(this.host.paths).some((task) => task.taskId === id));
-		if (stopped.size > 0 && (this.host.options.sessionId || pausedOnDisk)) {
-			updateTasks(this.host.paths, (tasks) => tasks.filter(({ taskId }) => !stopped.has(taskId)));
-		}
+		// 单一真相源（tasks.json v2）：在同一次状态锁内按完整身份清理旧账本记录及 journal/pending 侧记录。
 		this.host.mutateAssignedTasks((tasks, markDirty) => {
-			// 旧账本侧（只有 assigned 记录、没有 journal 的那批）按**完整身份**比对后再删：
-			// 停活窗口里被改写（换正文/目标/派活人/创建时间）的就不是我们抓到的那条，绝不误删。
 			for (const snap of assigned) {
 				const live = tasks.get(snap.id);
 				if (!live) continue;
@@ -643,11 +636,10 @@ export class RosterController {
 				tasks.delete(snap.id);
 				markDirty();
 			}
-			// journal / pending 侧的身份是 taskId 本身，精确删除。
 			for (const id of stopped) {
 				if (tasks.delete(id)) markDirty();
 			}
-		});
+		}, { strict: true });
 	}
 
 	/** `finish` 的第三个参数是本次停活实际解析出的成员身份（`name` + 该代次）：停谁以这份快照为准。 */

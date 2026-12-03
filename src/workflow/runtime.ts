@@ -59,6 +59,7 @@ import {
 } from "./runtime-types.js";
 import { StatusTracker } from "./status.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
+import { TaskStore } from "./task-store.js";
 import { WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -115,8 +116,9 @@ export class StewardRuntime {
 	private concurrentTasks = new Set<string>();
 	/** 每个已排入执行队列的任务对应的收尾 Promise（供 cancel 等待释放写锁与 worktree）。 */
 	private taskPromises = new Map<string, Promise<void>>();
-	/** 所有尚未被上级 `finish_task` 结单的任务账本（驱动成员 `[STEWARD ACTIVE]` 的 `[TASKS]` 块）。 */
-	private assignedTasks = new Map<string, AssignedTaskRecord>();
+	/** 所有尚未被上级 `finish_task` 结单的统一任务账本（`tasks.json` v2，驱动恢复与成员 `[TASKS]` 块）。 */
+	private readonly taskStore: TaskStore;
+	readonly assignedTasks: Map<string, AssignedTaskRecord>;
 	/** 前台 boss 当前状态（供成员 `[TEAM]` 首行展示）。 */
 	private bossLiveState = "idle";
 	private releaseTaskSession: (() => void) | undefined;
@@ -211,6 +213,8 @@ export class StewardRuntime {
 		);
 
 		const host = this.createHostBridge();
+		this.taskStore = new TaskStore(this.paths);
+		this.assignedTasks = this.taskStore.records;
 		this.roster = new RosterController(host);
 		this.delivery = new DeliveryController(host);
 		this.tasks = new TaskController(host);
@@ -234,6 +238,7 @@ export class StewardRuntime {
 			get concurrentTasks() { return rt.concurrentTasks; },
 			get taskPromises() { return rt.taskPromises; },
 			get assignedTasks() { return rt.assignedTasks; },
+			get taskStore() { return rt.taskStore; },
 			get stoppingMembers() { return rt.stoppingMembers; },
 			get sendingHandovers() { return rt.sendingHandovers; },
 			get memberSnapshots() { return rt.memberSnapshots; },
@@ -994,10 +999,10 @@ export class StewardRuntime {
 			if (this.tracker.get(name)?.state !== "interrupted") continue;
 			// 只认当前代的在途登记：旧代残留下来的 pending 不属于这个人，不该拦住复位。
 			if ([...this.pending.values()].some((task) => task.target === name && (task.generation ?? 1) === generation)) continue;
-			// 账本侧同样带代次闸；对不上号的（旧账本没有 journal 那批）按「仍算本代」保守处理。
+			// 账本侧同样带代次闸；优先用统一账本记录的 generation，缺省时按 journal 兜底。
 			if (this.assignedTasksOf(name).some((rec) => {
 				if (rec.state !== "active" && rec.state !== "queued") return false;
-				const recorded = generations.get(rec.taskId);
+				const recorded = rec.generation ?? generations.get(rec.taskId);
 				return recorded === undefined ? true : recorded === generation;
 			})) continue;
 			// `finish` 的 `sessionStopped` 分支会连 interrupted 的「已暂停」note 一起清掉，这里紧跟一句「已停止」。

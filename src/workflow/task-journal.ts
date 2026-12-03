@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, reportFile, type StewardPaths } from "../project/paths.js";
-import { writeJsonAtomic } from "../team/team.js";
+import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "./task-store.js";
 import type { WorktreeRecord } from "./worktree.js";
 
 /** 任务正文和派活时的汇报关系。 */
@@ -61,21 +61,98 @@ export function isTaskReportSettled(
 	return true;
 }
 
+function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
+	const run = rec.run;
+	if (!run?.sessionId) return undefined;
+	return {
+		taskId: rec.taskId,
+		target: rec.target,
+		text: rec.text,
+		...(rec.assigner && rec.assigner !== "boss" ? { assigner: rec.assigner } : {}),
+		...(rec.assignerGeneration !== undefined ? { assignerGeneration: rec.assignerGeneration } : {}),
+		...(rec.assignerDepartment !== undefined ? { assignerDepartment: rec.assignerDepartment } : {}),
+		...(run.isolate ? { isolate: true } : {}),
+		...(run.files?.length ? { files: run.files } : {}),
+		sessionId: run.sessionId,
+		sender: run.sender,
+		generation: run.generation ?? rec.generation ?? 1,
+		acceptedAt: run.acceptedAt,
+		...(run.started ? { started: run.started } : {}),
+		...(run.reworkPrompt ? { reworkPrompt: run.reworkPrompt } : {}),
+		...(run.reworkWorktree ? { reworkWorktree: run.reworkWorktree } : {}),
+		...(run.priorReportKey ? { priorReportKey: run.priorReportKey } : {}),
+	};
+}
+
 export function readTasks(paths: StewardPaths): StoredTask[] {
-	let raw: { version?: number; tasks?: StoredTask[] };
-	try {
-		raw = JSON.parse(readFileSync(paths.tasks, "utf8"));
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
+	const ledger = readTaskLedger(paths);
+	const out: StoredTask[] = [];
+	for (const rec of ledger.values()) {
+		const stored = toStoredTask(rec);
+		if (stored && !isTaskReportSettled(paths, stored)) out.push(stored);
 	}
-	if (raw?.version !== 1 || !Array.isArray(raw.tasks)) throw new Error(`无法读取任务记录：${paths.tasks}`);
-	return raw.tasks.filter((task) => !isTaskReportSettled(paths, task));
+	return out;
 }
 
 export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {
 	withStateLock(paths, () => {
-		writeJsonAtomic(paths.tasks, { version: 1, tasks: update(readTasks(paths)) });
+		const ledger = readTaskLedger(paths);
+		const current: StoredTask[] = [];
+		for (const rec of ledger.values()) {
+			const stored = toStoredTask(rec);
+			if (stored && !isTaskReportSettled(paths, stored)) current.push(stored);
+		}
+		const next = update(current);
+		const nextMap = new Map(next.map((task) => [task.taskId, task]));
+
+		for (const [taskId, rec] of [...ledger]) {
+			if (!rec.run?.sessionId) continue;
+			if (nextMap.has(taskId)) continue;
+			// 若该条记录没有进入 pending_review 且未交卷、也未保存正式交付结果，兼容旧「直接移除快照」语义整行删掉；
+			// 否则只清除 run 快照，保留待验收工单。
+			if (rec.state !== "pending_review" && !rec.reportedDone && !rec.lastReportText) {
+				ledger.delete(taskId);
+			} else {
+				delete rec.run;
+			}
+		}
+
+		for (const task of next) {
+			const existing = ledger.get(task.taskId);
+			const run = {
+				sessionId: task.sessionId,
+				sender: task.sender,
+				generation: task.generation,
+				acceptedAt: task.acceptedAt,
+				...(task.started ? { started: task.started } : {}),
+				...(task.isolate ? { isolate: true } : {}),
+				...(task.files?.length ? { files: task.files } : {}),
+				...(task.reworkPrompt ? { reworkPrompt: task.reworkPrompt } : {}),
+				...(task.reworkWorktree ? { reworkWorktree: task.reworkWorktree } : {}),
+				...(task.priorReportKey ? { priorReportKey: task.priorReportKey } : {}),
+			};
+			if (existing) {
+				existing.generation = task.generation;
+				existing.run = run;
+			} else {
+				ledger.set(task.taskId, {
+					taskId: task.taskId,
+					target: task.target,
+					assigner: task.assigner ?? "boss",
+					assignerLabel: task.sender || task.assigner || "boss",
+					...(task.assignerDepartment !== undefined ? { assignerDepartment: task.assignerDepartment } : {}),
+					...(task.assignerGeneration !== undefined ? { assignerGeneration: task.assignerGeneration } : {}),
+					text: task.text,
+					state: "active",
+					reportPath: reportFile(paths, task.taskId),
+					createdAt: task.acceptedAt,
+					generation: task.generation,
+					run,
+				});
+			}
+		}
+
+		writeTaskLedger(paths, ledger);
 	});
 }
 

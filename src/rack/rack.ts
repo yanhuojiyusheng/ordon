@@ -433,14 +433,21 @@ interface DiskTaskRecord {
 }
 
 function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
-	const ledgerPath = join(stewardRoot, "assigned-tasks.json");
-	try {
-		if (!existsSync(ledgerPath)) return [];
-		const raw = JSON.parse(readFileSync(ledgerPath, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
-		return raw?.version === 1 && Array.isArray(raw.tasks) ? raw.tasks : [];
-	} catch {
-		return undefined;
-	}
+	const readTasksArray = (path: string): DiskTaskRecord[] | undefined => {
+		try {
+			if (!existsSync(path)) return undefined;
+			const raw = JSON.parse(readFileSync(path, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
+			if ((raw?.version !== 1 && raw?.version !== 2) || !Array.isArray(raw.tasks)) return [];
+			return raw.tasks;
+		} catch {
+			return undefined;
+		}
+	};
+	const primaryPath = join(stewardRoot, "tasks.json");
+	if (existsSync(primaryPath)) return readTasksArray(primaryPath);
+	const legacyPath = join(stewardRoot, "assigned-tasks.json");
+	if (existsSync(legacyPath)) return readTasksArray(legacyPath);
+	return [];
 }
 
 function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
