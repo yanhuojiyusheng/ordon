@@ -11,7 +11,9 @@
  *   - 块只在「第一次需要它的那个请求」锚在消息尾部，之后每个请求都在同一个位置重放同一份文本；
  *   - 一个 run 结束时（`agent_settled`）丢掉保留副本，下次请求按新状态重新锚定；
  *   - 需要模型「现在就看到」的一次性提醒（`reanchor`）立刻重锚；
- *   - 历史被改写（压缩、恢复、编辑中间消息、工具结果错位）则丢弃保留副本重新锚定。
+ *   - 历史被改写（压缩、恢复、编辑中间消息、工具结果错位）或检测到第三方透明压缩插件
+ *     （如 `billion-context` 在代理层/工具结果中折叠旧消息但未缩减宿主 `messages`、未发 `session_compact`）
+ *     则丢弃保留副本重新锚定。
  *
  * 历史校验是增量的：每条消息只在第一次见到时复制一份快照，之后只比较。超长字符串只留长度与
  * 哈希，避免把巨大的工具输出在内存里存两遍。
@@ -60,6 +62,8 @@ interface Retained {
 	anchorSnapshot: Snapshot;
 	state: string;
 	scope: string;
+	/** 自当前锚点之后观察到的最大单轮输入 prompt token 数（用于兜底识别无工具/无标记的代理透明压缩）。 */
+	maxPromptTokens: number;
 }
 
 interface SessionRetention {
@@ -171,6 +175,111 @@ function pinnedSlot(base: readonly unknown[]): number {
 	return first?.role === "system" ? 1 : 0;
 }
 
+/**
+ * 第三方透明压缩工具白名单（在宿主 `event.messages` 下方折叠旧历史，不删宿主消息也不发 `session_compact`）。
+ * 刻意排除 `decompress`、`search_context`、`acp_status`、`acp_cache`、`acp_restore` 等只读/恢复工具，避免误重锚破坏缓存。
+ */
+const EXTERNAL_COMPRESSION_TOOLS = new Set([
+	"compress",
+	"absorb",
+	"acp_retire",
+	"acp_rewrite",
+	"compact",
+	"compact_context",
+	"compress_context",
+	"summarize_context",
+]);
+
+/** 第三方代理在流式回复中写入的写操作压缩成功标记（对齐 `billion-context` `buildVisibilityMarker`）。 */
+const ACP_COMPRESSION_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
+
+/** 单轮输入 prompt token 骤降兜底阈值（防止无标记/无工具名的透明代理压缩漏判，同时避开正常波动）。 */
+const PROMPT_DROP_MIN_PEAK = 8_000;
+const PROMPT_DROP_MIN_DELTA = 4_000;
+const PROMPT_DROP_RATIO = 0.8;
+
+function finiteNonNegative(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/** 信号 1：检测第三方压缩工具成功执行的结果消息（例如 `compress` / `absorb` / `blocksCreated > 0`）。 */
+function isExternalCompressionToolResult(message: unknown): boolean {
+	if (message === null || typeof message !== "object") return false;
+	const rec = message as Record<string, unknown>;
+	if (rec.role !== "toolResult" && rec.role !== "tool") return false;
+	if (rec.isError === true) return false;
+
+	const details = rec.details;
+	if (details !== null && typeof details === "object" && !Array.isArray(details)) {
+		const det = details as Record<string, unknown>;
+		if (det.outcome === "failure" || det.outcome === "refused" || det.outcome === "noop") {
+			return false;
+		}
+		if (typeof det.blocksCreated === "number" && Number.isFinite(det.blocksCreated) && det.blocksCreated > 0) {
+			return true;
+		}
+	}
+
+	const rawToolName = typeof rec.toolName === "string" ? rec.toolName : typeof rec.name === "string" ? rec.name : "";
+	return rawToolName.length > 0 && EXTERNAL_COMPRESSION_TOOLS.has(rawToolName.toLowerCase());
+}
+
+/** 信号 2：检测代理/wire 模式写入 assistant 可见文本行的成功压缩标记（如 `📦 [ACP] ...`）。 */
+function hasExternalCompressionMarker(message: unknown): boolean {
+	if (message === null || typeof message !== "object") return false;
+	const rec = message as Record<string, unknown>;
+	if (rec.role !== "assistant") return false;
+
+	const content = rec.content;
+	if (typeof content === "string") {
+		return ACP_COMPRESSION_MARKER_RE.test(content);
+	}
+	if (!Array.isArray(content)) return false;
+	for (const block of content) {
+		if (block === null || typeof block !== "object") continue;
+		const entry = block as Record<string, unknown>;
+		if (entry.type === "text" && typeof entry.text === "string" && ACP_COMPRESSION_MARKER_RE.test(entry.text)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** 信号 3：从有效 assistant 消息提取本次请求消耗的 prompt token（`input + cacheRead + cacheWrite`）。 */
+function extractAssistantPromptTokens(message: unknown): number | undefined {
+	if (message === null || typeof message !== "object") return undefined;
+	const rec = message as Record<string, unknown>;
+	if (rec.role !== "assistant") return undefined;
+	if (rec.stopReason === "error" || rec.stopReason === "aborted" || rec.stopReason === "pending") return undefined;
+	const usage = rec.usage;
+	if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+	const u = usage as Record<string, unknown>;
+	const promptTokens = finiteNonNegative(u.input) + finiteNonNegative(u.cacheRead) + finiteNonNegative(u.cacheWrite);
+	return promptTokens > 0 ? promptTokens : undefined;
+}
+
+/** 扫描锚点之后新增的消息，判定是否发生了第三方透明压缩。 */
+function detectExternalCompression(base: readonly unknown[], scanStart: number, retained: Retained): boolean {
+	for (let i = scanStart; i < base.length; i++) {
+		const message = base[i];
+		if (isExternalCompressionToolResult(message) || hasExternalCompressionMarker(message)) {
+			return true;
+		}
+		const promptTokens = extractAssistantPromptTokens(message);
+		if (promptTokens !== undefined) {
+			if (
+				retained.maxPromptTokens >= PROMPT_DROP_MIN_PEAK &&
+				promptTokens <= retained.maxPromptTokens * PROMPT_DROP_RATIO &&
+				retained.maxPromptTokens - promptTokens >= PROMPT_DROP_MIN_DELTA
+			) {
+				return true;
+			}
+			retained.maxPromptTokens = Math.max(retained.maxPromptTokens, promptTokens);
+		}
+	}
+	return false;
+}
+
 function makeLiveMessage(content: string): LiveMessage {
 	return { role: "custom", customType: STEWARD_CONTEXT_TYPE, content, display: false, timestamp: 0 };
 }
@@ -204,6 +313,7 @@ export class LiveContext {
 			session!.retained = undefined;
 			session!.baseSnapshots = [];
 		};
+		const prevBaseLen = session.baseSnapshots.length;
 
 		// 换了任务 / 换了成败状态：旧块里的说法可能与新块冲突，直接作废。
 		if (session.retained !== undefined && session.retained.scope !== fresh.scope) reset();
@@ -223,8 +333,6 @@ export class LiveContext {
 				}
 			}
 		}
-		const snapshots = session.baseSnapshots;
-		for (let i = snapshots.length; i < base.length; i++) snapshots.push(snapshotMessage(base[i]));
 
 		// 锚点失效：越界、前面的消息变了、或者插进去会拆散工具调用与结果。
 		const retained = session.retained;
@@ -237,6 +345,19 @@ export class LiveContext {
 		// 一次性提醒必须让模型「这一轮」看到，冻结的块做不到，只好重锚。
 		if (fresh.reanchor === true) reset();
 
+		// 兼容第三方透明压缩插件（如 billion-context）：在宿主消息之外静默折叠旧范围时，
+		// baseSnapshots 本身不变，但新增消息里会出现压缩工具结果、ACP 成功标记或输入 token 骤降。
+		if (session.retained !== undefined) {
+			const scanStart = Math.max(prevBaseLen, session.retained.anchorIndex);
+			if (detectExternalCompression(base, scanStart, session.retained)) {
+				reset();
+			}
+		}
+
+		// 在全部 reset() 判据之后补齐快照，确保重锚后下一轮不会重复扫描已触发压缩的旧消息。
+		const snapshots = session.baseSnapshots;
+		for (let i = snapshots.length; i < base.length; i++) snapshots.push(snapshotMessage(base[i]));
+
 		if (session.retained === undefined) {
 			const slot = pinned ? pinnedSlot(base) : base.length;
 			session.retained = {
@@ -244,6 +365,7 @@ export class LiveContext {
 				anchorSnapshot: slot === 0 ? null : (snapshots[slot - 1] ?? null),
 				state: fresh.state,
 				scope: fresh.scope,
+				maxPromptTokens: 0,
 			};
 		}
 		const kept = session.retained;

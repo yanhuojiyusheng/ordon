@@ -222,6 +222,90 @@ await check("保留：历史被改写（压缩）后重锚", () => {
 	assert(next.at(-1).content === "B2", "历史变了应重锚到尾部");
 });
 
+await check("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP 代理标记 / prompt token 骤降触发重锚，失败与只读工具不误触）", () => {
+	const assistantUsage = (id, input, cacheRead = 0, extra = {}) => ({
+		id,
+		role: "assistant",
+		content: [{ type: "text", text: `reply-${id}` }],
+		usage: { input, output: 100, cacheRead, cacheWrite: 0, totalTokens: input + cacheRead + 100 },
+		...extra,
+	});
+
+	// 1) 原生插件模式：compress 工具执行成功，即使旧消息一条没删且没发 session_compact，下一轮也应重锚到尾部且后续不重复触发。
+	const liveTool = new LiveContext();
+	const base1 = [msg(1), assistantUsage(2, 10_000, 40_000)];
+	const turn1 = liveTool.apply("k", base1, { state: "BLOCK-1", scope: "s1" });
+	assert(turn1.at(-1)?.content === "BLOCK-1", "首次锚在尾部");
+	const compressCall = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "c1", name: "compress", arguments: {} }],
+		usage: { input: 200, output: 150, cacheRead: 50_000, cacheWrite: 0, totalTokens: 50_350 },
+	};
+	const compressOk = {
+		role: "toolResult",
+		toolCallId: "c1",
+		toolName: "compress",
+		content: [{ type: "text", text: "Compressed m00001-m00020" }],
+		details: { outcome: "success", blocksCreated: 1 },
+		isError: false,
+	};
+	const turn2 = liveTool.apply("k", [...base1, compressCall, compressOk], { state: "BLOCK-2", scope: "s1" });
+	assert(turn2.at(-1)?.content === "BLOCK-2", `compress 工具成功后应重锚到最新尾部：${JSON.stringify(turn2)}`);
+	// 下一轮由于刚压缩完，provider 返回较小的输入 token（例如 18k < 50k），因已重锚 reset()，不应二次重复重锚。
+	const afterDropReply = assistantUsage(3, 18_000, 0);
+	const turn3 = liveTool.apply("k", [...base1, compressCall, compressOk, afterDropReply, msg(4)], { state: "BLOCK-3", scope: "s1" });
+	assert(turn3[4]?.content === "BLOCK-2" && turn3.at(-1)?.id === 4, "重锚后的下一轮不应重复触发重锚");
+
+	// 2) 失败/无操作/只读工具绝不误触发重锚（真实回合中 toolResult 前必然有一个 assistant 工具调用消息占在原锚点位）。
+	const liveSafe = new LiveContext();
+	liveSafe.apply("k", [msg(1)], { state: "KEEP", scope: "s1" });
+	const toolCaller = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "tc-safe", name: "acp_status", arguments: {} }],
+	};
+	const safeSeq = [
+		msg(1),
+		toolCaller,
+		{ role: "toolResult", toolName: "compress", isError: true, content: [{ type: "text", text: "failed" }] },
+		{ role: "toolResult", toolName: "compress", isError: false, details: { outcome: "noop", blocksCreated: 0 }, content: [{ type: "text", text: "nothing" }] },
+		{ role: "toolResult", toolName: "decompress", isError: false, content: [{ type: "text", text: "restored" }] },
+		{ role: "toolResult", toolName: "acp_status", isError: false, content: [{ type: "text", text: "ok" }] },
+		{ role: "toolResult", toolName: "search_context", isError: false, content: [{ type: "text", text: "hits" }] },
+		msg(2),
+	];
+	const keptAfterSafe = liveSafe.apply("k", safeSeq, { state: "NEW-IGNORED", scope: "s1" });
+	assert(keptAfterSafe[1]?.content === "KEEP", "失败/noop/只读工具结果不得触发重锚");
+
+	// 3) 代理/wire 模式标记：assistant 可见正文行首出现 📦/🫧 [ACP] 成功标记时重锚；❌/📊 或缩进引用文本不误触。
+	const liveMarker = new LiveContext();
+	liveMarker.apply("k", [msg(1)], { state: "M1", scope: "s1" });
+	const harmlessAcp = [
+		msg(1),
+		{ role: "assistant", content: [{ type: "text", text: "说明：\n  📦 [ACP] 缩进引用不算\n❌ [ACP] compress FAILED\n📊 [ACP] acp_status result:" }] },
+		msg(2),
+	];
+	assert(liveMarker.apply("k", harmlessAcp, { state: "M1-NEW", scope: "s1" })[1]?.content === "M1", "失败/状态/缩进引用标记不应误触");
+	const withCompressMarker = [
+		...harmlessAcp,
+		{ role: "assistant", content: [{ type: "text", text: "继续工作\n📦 [ACP] Compressed m00001–m00020 (3.2k → 0.4k)\n" }] },
+	];
+	const afterMarker = liveMarker.apply("k", withCompressMarker, { state: "M2", scope: "s1" });
+	assert(afterMarker.at(-1)?.content === "M2", "代理输出 📦 [ACP] 压缩标记后应立即重锚到尾部");
+
+	// 4) 无工具名、无标记的静默代理折叠兜底：同锚点后 prompt token 从 50k 骤降到 18k 时自动重锚，普通小幅波动或 error 回复不误触。
+	const liveDrop = new LiveContext();
+	liveDrop.apply("k", [msg(1)], { state: "D1", scope: "s1" });
+	const peakMsgs = [msg(1), assistantUsage(2, 5_000, 45_000)];
+	assert(liveDrop.apply("k", peakMsgs, { state: "D1-NEW", scope: "s1" })[1]?.content === "D1", "首次建立 50k 峰值时不重锚");
+	const smallJitter = [...peakMsgs, assistantUsage(3, 5_000, 42_000)];
+	assert(liveDrop.apply("k", smallJitter, { state: "D1-NEW", scope: "s1" })[1]?.content === "D1", "正常 cache 波动（50k→47k）不应误重锚");
+	const errorZero = [...smallJitter, assistantUsage(4, 0, 0, { stopReason: "error" })];
+	assert(liveDrop.apply("k", errorZero, { state: "D1-NEW", scope: "s1" })[1]?.content === "D1", "失败回合 0 token 不应误判骤降");
+	const droppedMsgs = [...errorZero, assistantUsage(5, 4_000, 14_000)];
+	const afterDrop = liveDrop.apply("k", droppedMsgs, { state: "D2", scope: "s1" });
+	assert(afterDrop.at(-1)?.content === "D2", "prompt token 骤降（50k → 18k）应兜底触发重锚到尾部");
+});
+
 await check("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化不破坏 scope 与跨轮缓存前缀", async () => {
 	const { buildMemberState } = await load("workflow/inject.js");
 	const team = {
