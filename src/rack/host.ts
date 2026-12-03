@@ -54,6 +54,8 @@ export interface HostOptions {
 	stewardRoot?: string;
 	/** 是否为成员会话注册并激活 codemode 工具（默认 true）。 */
 	codemode?: boolean;
+	/** 是否为 reviewer / manager 的 bash 启用只读沙箱（默认 true）。 */
+	readonlySandbox?: boolean;
 }
 
 interface Pending {
@@ -176,14 +178,16 @@ export class RackProcess {
 
 	private readonly cwd: string;
 	private readonly codemode: boolean;
+	private readonly readonlySandbox: boolean;
 	/** `.pi/steward` 的真实路径（由池下发，成员侧 get_task 据此读账本）。 */
 	private readonly stewardRoot: string | undefined;
 
-	constructor(name: string, cwd: string, codemode = true, stewardRoot?: string) {
+	constructor(name: string, cwd: string, codemode = true, stewardRoot?: string, readonlySandbox = true) {
 		this.name = name;
 		this.cwd = cwd;
 		this.codemode = codemode;
 		this.stewardRoot = stewardRoot;
+		this.readonlySandbox = readonlySandbox;
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -406,6 +410,7 @@ export class RackProcess {
 			department: this.departments.get(name) ?? "",
 			generation: this.generations.get(name) ?? 1,
 			codemode: this.codemode,
+			readonlySandbox: this.readonlySandbox,
 			...(this.stewardRoot ? { stewardRoot: this.stewardRoot } : {}),
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
@@ -900,7 +905,13 @@ export class RackPool implements Host {
 			}
 		}
 		const name = `rack-${++this.seq}`;
-		const rack = new RackProcess(name, this.options.cwd, this.options.codemode ?? true, this.options.stewardRoot);
+		const rack = new RackProcess(
+			name,
+			this.options.cwd,
+			this.options.codemode ?? true,
+			this.options.stewardRoot,
+			this.options.readonlySandbox ?? true,
+		);
 		rack.onEvent((session, event) => {
 			if (event.kind === "settled") {
 				this.releasePrompt(event.id, event.text, event.error);

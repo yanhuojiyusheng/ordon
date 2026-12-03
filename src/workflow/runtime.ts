@@ -189,6 +189,7 @@ export class StewardRuntime {
 			sessionsDir: this.paths.sessions,
 			stewardRoot: this.paths.root,
 			codemode: this.config.codemode,
+			readonlySandbox: this.config.readonlySandbox,
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());

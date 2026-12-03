@@ -35,6 +35,7 @@ import { DatabaseSync } from "node:sqlite";
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
+import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
 
@@ -81,6 +82,7 @@ interface SessionEntry {
 	cwd: string;
 	modelSpec?: string;
 	thinkingSpec?: string;
+	readonlySandbox?: boolean;
 	checkout?: { lockFile: string; db: DatabaseSync };
 }
 
@@ -119,6 +121,21 @@ function createMemberContextExtension(name: string) {
 		// 接新单/结单/写笔记/改黑板通过 reanchor 或 scope 变化触发重锚，压缩或切分支仍清理。
 		pi.on("session_compact", () => memberLive.clear(name));
 		pi.on("session_tree", () => memberLive.clear(name));
+	};
+}
+
+/** 为只读成员角色（reviewer / manager）挂上内核级 bash 只读沙箱（bwrap 不可用或配置关闭时保持原样降级）。 */
+function createReadOnlySandboxExtension(role: string, cwd: string, enabled: boolean) {
+	return (pi: ExtensionAPI): void => {
+		if (!enabled || (role !== "reviewer" && role !== "manager")) return;
+		pi.on("tool_call", (event) => {
+			rewriteReadOnlyBashToolCall(
+				event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+				cwd,
+				{ enabled },
+			);
+			return undefined;
+		});
 	};
 }
 
@@ -360,6 +377,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const lockFile = typeof cmd.worktreeLock === "string" ? cmd.worktreeLock : undefined;
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const thinkingSpec = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
+	const readonlySandbox = cmd.readonlySandbox !== false;
 	const existing = sessions.get(name);
 	if (existing) {
 		if (
@@ -368,6 +386,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 			existing.checkout?.lockFile === lockFile &&
 			existing.modelSpec === modelSpec &&
 			existing.thinkingSpec === thinkingSpec &&
+			existing.readonlySandbox === readonlySandbox &&
 			cmd.type !== "rebind"
 		) {
 			reply(String(cmd.id), true, {
@@ -401,7 +420,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		existing?.session.dispose();
 		existing?.checkout?.db.close();
 		const entry: SessionEntry = {
-			name, session, busy: false, preflights: new Set(), generation, cwd, modelSpec, thinkingSpec, checkout,
+			name, session, busy: false, preflights: new Set(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
 			inflight: previousSession && existing ? existing.inflight : new Map(),
 			wait: previousSession ? existing?.wait : undefined,
 		};
@@ -510,12 +529,16 @@ async function openMemberSession(
 		: sessionFile ? SessionManager.open(sessionFile, sessionDir, cwd) : SessionManager.inMemory(cwd);
 
 	const enableCodemode = cmd.codemode !== false;
+	const enableReadonlySandbox = cmd.readonlySandbox !== false;
 	const agentDir = getAgentDir();
 	if ("initialContext" in cmd) {
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
 	const extensionFactories = [
 		createMemberContextExtension(name),
+		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
+			? [createReadOnlySandboxExtension(role, cwd, true)]
+			: []),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];
 	const loader = new DefaultResourceLoader({

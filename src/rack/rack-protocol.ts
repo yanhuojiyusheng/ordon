@@ -106,6 +106,7 @@ export type RackCommand =
 			model?: string;
 			thinkingLevel?: ThinkingLevel;
 			codemode?: boolean;
+			readonlySandbox?: boolean;
 			initialContext?: MemberContextBlock | null;
 	  }
 	/** 更新成员的动态 `[STEWARD ACTIVE]` 状态块（不落盘，由 rack 侧 LiveContext 注入）。 */

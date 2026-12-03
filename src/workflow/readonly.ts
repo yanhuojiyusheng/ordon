@@ -298,3 +298,35 @@ export function sandboxAvailable(cwd?: string): boolean {
 	sandboxVerdict = { bwrap, ok };
 	return ok;
 }
+
+/**
+ * 把 argv 拼回一条单行命令（每段单引号转义）。
+ *
+ * 只读沙箱要把 `bash -c "<原命令>"` 换成 `bwrap … -- sh -c "<原命令>"`，
+ * argv 已经分好词了，拼回去必须逐段转义，否则原命令里的引号会被外层 shell 再解释。
+ */
+export function shellJoin(argv: string[]): string {
+	return argv.map((part) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(part) ? part : `'${part.replace(/'/g, `'\\''`)}'`)).join(" ");
+}
+
+/**
+ * 将 `tool_call` 中的 `bash` 命令原地包裹进 Linux `bwrap --ro-bind / /` 只读沙箱。
+ * 沙箱不可用或未启用时返回 `false`，不改写原命令（由调用方按角色约定兜底）。
+ */
+export function rewriteReadOnlyBashToolCall(
+	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+	cwd: string,
+	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean } = {},
+): boolean {
+	if (options.enabled === false) return false;
+	if (record.toolName !== "bash") return false;
+	const args = record.input ?? record.args;
+	const command = typeof args?.command === "string" ? args.command : undefined;
+	if (!args || !command?.trim()) return false;
+	const checkSandbox = options.sandboxAvailable ?? sandboxAvailable;
+	if (!checkSandbox(cwd)) return false;
+	const argv = sandboxCommand(command, cwd);
+	if (!argv) return false;
+	args.command = shellJoin(argv);
+	return true;
+}

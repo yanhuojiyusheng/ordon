@@ -146,6 +146,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 				? raw.bossDelivery
 				: base.bossDelivery,
 		codemode: typeof raw.codemode === "boolean" ? raw.codemode : base.codemode,
+		readonlySandbox: typeof raw.readonlySandbox === "boolean" ? raw.readonlySandbox : base.readonlySandbox,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 		...(view ? { view } : {}),

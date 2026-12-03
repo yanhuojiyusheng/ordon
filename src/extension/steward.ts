@@ -9,6 +9,7 @@ import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { StewardViewController, ViewFeed, type SnapshotSource } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
+import { shellJoin } from "../workflow/readonly.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import type { QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
@@ -56,16 +57,6 @@ const SUBCOMMANDS = new Set([
 	"view",
 	"logs",
 ]);
-
-/**
- * 把 argv 拼回一条单行命令（每段单引号转义）。
- *
- * 只读沙箱要把 `bash -c "<原命令>"` 换成 `bwrap … -- sh -c "<原命令>"`，
- * argv 已经分好词了，拼回去必须逐段转义，否则原命令里的引号会被外层 shell 再解释。
- */
-function shellJoin(argv: string[]): string {
-	return argv.map((part) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(part) ? part : `'${part.replace(/'/g, `'\\''`)}'`)).join(" ");
-}
 
 /** 草案期会改仓库的三类工具（shell 另走沙箱判定）。 */
 const SHELL_TOOLS = new Set(["bash", "powershell"]);

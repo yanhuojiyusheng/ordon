@@ -166,3 +166,44 @@ await check("clear：新旧目录都删掉，别留下老 .steward/ 被回退逻
 	// 不许伤到代码/别的插件状态。
 	assert(existsSync(join(dir, ".pi")), ".pi 目录被误删");
 });
+
+await check("只读沙箱：reviewer / manager 默认启用 bwrap 改写 bash，禁用或无沙箱时安全降级且不破坏配置", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { DEFAULT_CONFIG } = await load("team/types.js");
+	const { pickConfig } = await load("project/config.js");
+	const { rewriteReadOnlyBashToolCall, sandboxCommand } = await load("workflow/readonly.js");
+
+	assert(DEFAULT_CONFIG.readonlySandbox === true, "默认应启用只读角色沙箱 readonlySandbox");
+	assert(pickConfig({}, "config.json").readonlySandbox === true, "缺省配置 readonlySandbox 应为 true");
+	assert(pickConfig({ readonlySandbox: false }, "config.json").readonlySandbox === false, "应支持配置关闭 readonlySandbox");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-ro-sandbox-"));
+	try {
+		const nonBash = { toolName: "read", input: { path: "README.md" } };
+		assert(rewriteReadOnlyBashToolCall(nonBash, dir, { enabled: true, sandboxAvailable: () => true }) === false, "非 bash 工具不应改写");
+
+		const disabled = { toolName: "bash", input: { command: "git status" } };
+		assert(rewriteReadOnlyBashToolCall(disabled, dir, { enabled: false, sandboxAvailable: () => true }) === false, "关闭开关时不应改写");
+		assert(disabled.input.command === "git status", "关闭时应保持原命令");
+
+		const unavailable = { toolName: "bash", input: { command: "git status" } };
+		assert(rewriteReadOnlyBashToolCall(unavailable, dir, { enabled: true, sandboxAvailable: () => false }) === false, "无沙箱时应退回原命令");
+		assert(unavailable.input.command === "git status", "无沙箱降级时不得破坏原命令");
+
+		const wrapped = { toolName: "bash", input: { command: "echo 'hi' && git status" } };
+		const rewrote = rewriteReadOnlyBashToolCall(wrapped, dir, { enabled: true, sandboxAvailable: () => true });
+		if (sandboxCommand("true", dir)) {
+			assert(
+				rewrote === true &&
+					(wrapped.input.command.startsWith("bwrap") || wrapped.input.command.includes("/bwrap")) &&
+					wrapped.input.command.includes("--ro-bind") &&
+					wrapped.input.command.includes("git status"),
+				`可用 bwrap 时应把命令包裹在只读挂载里：${wrapped.input.command}`,
+			);
+		} else {
+			assert(rewrote === false && wrapped.input.command === "echo 'hi' && git status", "当前环境无 bwrap 时应静默回退");
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
