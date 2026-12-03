@@ -212,7 +212,306 @@ await check("worktree：冲突时保留现场并上报，不静默丢弃", () =>
 	assert(existsSync(record.path), "冲突后 worktree 不该被删");
 	assert(wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "冲突后临时分支不该被删");
 	assert(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "主目录应留着冲突现场");
+	// 本次冲突与「主目录本来就有未完成合并」必须能区分开。
+	assert(merged.reason.includes("本次合并产生冲突"), `本次冲突要带前缀说明：${merged.reason}`);
+	assert(/git merge --abort/.test(merged.reason), `本次冲突要给出 abort 建议：${merged.reason}`);
+	assert(merged.reason.includes("README.md"), `本次冲突要列出冲突文件：${merged.reason}`);
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("worktree：主目录残留 MERGE_HEAD 时合并前就拦下，不做任何改动", () => {
+	const dir = freshRepo("wt-stale-merge");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-stale" });
+		// 交付用新文件：避免与主目录那次冲突（README.md）叠在一起。
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		// 在主目录制造一次与任务无关的冲突合并，留下 MERGE_HEAD 现场（相当于用户上次没收拾完）。
+		wt.git(dir, ["switch", "-c", "side", record.baseCommit], false);
+		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		wt.git(dir, ["commit", "-qam", "side"], false);
+		wt.git(dir, ["switch", "-", "--discard-changes"], false);
+		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		wt.git(dir, ["commit", "-qam", "main"], false);
+		wt.git(dir, ["merge", "side"]);
+		assert(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：主目录应停在未完成合并");
+		const mainHead = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const mergeHead = wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).stdout;
+		const branchTip = wt.git(dir, ["rev-parse", "--verify", record.branch]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `主目录有未完成合并时不该尝试合并：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未完成的合并"), `reason 应说明主目录有未完成合并：${merged.reason}`);
+		assert(/git merge --abort/.test(merged.reason), `应给出 abort 建议：${merged.reason}`);
+		assert(merged.reason.includes("本次没有对主目录做任何改动"), `应说明没有改动主目录：${merged.reason}`);
+		assert((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`);
+		// 关键证据：根本没跑 git merge —— 否则会冒出 "Merging is not possible" 这类含糊文案。
+		assert(!merged.reason.includes("Merging is not possible"), `不该把 git 的含糊报错透给用户：${merged.reason}`);
+		assert(!merged.reason.includes("原始信息"), "前置拦截不应带 git merge 的原始输出");
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === mainHead, "主目录 HEAD 不该变");
+		assert(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).stdout === mergeHead, "MERGE_HEAD 应保持原值");
+		assert(wt.git(dir, ["rev-parse", "--verify", record.branch]).stdout === branchTip, "任务分支打点不该变");
+		assert(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "用户冲突现场不该被动");
+		// 收拾现场（只在临时仓库内），证明新行为不是靠残留现场"卡死"。
+		wt.git(dir, ["merge", "--abort"], false);
+		const after = wt.mergeWorktree(record);
+		assert(after.ok, `abort 后应能正常合并：${JSON.stringify(after)}`);
+		assert(readFileSync(join(dir, "delivered.txt"), "utf8") === "隔离里的交付\n", "合并后主目录应有隔离改动");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：索引仍有 unmerged 但没有 MERGE_HEAD 时，只报现场不猜 abort 参数", () => {
+	const dir = freshRepo("wt-unmerged-only");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-unmerged-only" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		wt.git(dir, ["switch", "-c", "side", record.baseCommit], false);
+		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		wt.git(dir, ["commit", "-qam", "side"], false);
+		wt.git(dir, ["switch", "-", "--discard-changes"], false);
+		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		wt.git(dir, ["commit", "-qam", "main"], false);
+		wt.git(dir, ["merge", "side"]);
+		// 用户删掉了 MERGE_HEAD 却没解索引：现场还在，但已看不出是 merge 还是别的操作留下的。
+		rmSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim()), { force: true });
+		assert(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：MERGE_HEAD 已清");
+		assert(wt.git(dir, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length > 0, "前置条件：索引仍有 unmerged");
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `索引 unmerged 也应拦下：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("索引里还有未合并的条目"), `应说明索引仍有未合并条目：${merged.reason}`);
+		assert(!/git merge --abort|git rebase --abort|git cherry-pick --abort/.test(merged.reason), `类型拿不准时不该猜 abort 参数：${merged.reason}`);
+		assert(merged.reason.includes("git status"), `应建议用 git status 看清来源：${merged.reason}`);
+		assert((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`);
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "拦下时主目录 HEAD 不该变");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：rebase 现场只建议 rebase --abort，不给 merge --abort", () => {
+	const dir = freshRepo("wt-rebase");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-rebase" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		// 造一次 rebase 冲突（与任务无关，纯属用户上次没收拾完的现场）。
+		wt.git(dir, ["switch", "-c", "rs", record.baseCommit], false);
+		writeFileSync(join(dir, "README.md"), "rs 分支的改法\n");
+		wt.git(dir, ["commit", "-qam", "rs"], false);
+		wt.git(dir, ["switch", "-q", record.base], false);
+		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		wt.git(dir, ["commit", "-qam", "main"], false);
+		wt.git(dir, ["rebase", "rs"]);
+		assert(wt.git(dir, ["rev-parse", "--verify", "REBASE_HEAD"]).ok, "前置条件：应停在 rebase 现场");
+		assert(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：rebase 现场没有 MERGE_HEAD");
+		assert(wt.git(dir, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length > 0, "前置条件：索引有 unmerged");
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `rebase 现场应拦下：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未完成的 rebase"), `应说明是 rebase 现场：${merged.reason}`);
+		assert(/git rebase --abort/.test(merged.reason), `应建议 git rebase --abort：${merged.reason}`);
+		assert(!/git merge --abort/.test(merged.reason), `rebase 现场不能建议 merge --abort：${merged.reason}`);
+		assert((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`);
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "拦下时主目录 HEAD 不该变");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：cherry-pick 现场只建议 cherry-pick --abort", () => {
+	const dir = freshRepo("wt-cherry-pick");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-cherry-pick" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		wt.git(dir, ["switch", "-c", "cp", record.baseCommit], false);
+		writeFileSync(join(dir, "README.md"), "cp 分支的改法\n");
+		wt.git(dir, ["commit", "-qam", "cp"], false);
+		wt.git(dir, ["switch", "-q", record.base], false);
+		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		wt.git(dir, ["commit", "-qam", "main"], false);
+		wt.git(dir, ["cherry-pick", "cp"]);
+		assert(wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "前置条件：应停在 cherry-pick 现场");
+		assert(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：cherry-pick 现场没有 MERGE_HEAD");
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `cherry-pick 现场应拦下：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未完成的 cherry-pick"), `应说明是 cherry-pick 现场：${merged.reason}`);
+		assert(/git cherry-pick --abort/.test(merged.reason), `应建议 git cherry-pick --abort：${merged.reason}`);
+		assert(!/git merge --abort|git rebase --abort/.test(merged.reason), `cherry-pick 现场不该给别的 abort：${merged.reason}`);
+		assert((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：非冲突的 merge 失败原样透传 git 输出，不套「本次冲突」文案", () => {
+	const dir = freshRepo("wt-plain-fail");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-plain-fail" });
+		writeFileSync(join(record.path, "README.md"), "隔离里的改法\n");
+		// 主目录改同一个文件但不提交：git merge 会因「local changes would be overwritten」拒绝，
+		// 这条路径既不产生 MERGE_HEAD 也不产生 unmerged 条目。
+		writeFileSync(join(dir, "README.md"), "主目录未提交的改法\n");
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `脏工作区应报失败：${JSON.stringify(merged)}`);
+		assert(!merged.reason.includes("本次合并产生冲突"), `普通失败不能自造冲突文案：${merged.reason}`);
+		assert(merged.reason.includes("Your local changes to the following files would be overwritten"), `应原样保留 git 原始错误：${merged.reason}`);
+		assert(!merged.reason.includes("git merge --abort"), `普通失败不该附 abort 建议：${merged.reason}`);
+		assert((merged.conflicting ?? []).length === 0, `普通失败不该编出冲突文件：${JSON.stringify(merged)}`);
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "普通失败不该动主目录 HEAD");
+		assert(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "普通失败不该留下 MERGE_HEAD");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：链接 checkout（.git 是文件）时也按 git 解析的路径认出 MERGE_HEAD", () => {
+	const dir = freshRepo("wt-gitfile");
+	const linked = join(dir, "linked");
+	try {
+		wt.git(dir, ["worktree", "add", "-q", "-b", "feature", linked], false);
+		assert(existsSync(linked), "链接 checkout 应建好");
+		assert(!existsSync(join(linked, ".git", "MERGE_HEAD")), "前置条件：链接 checkout 里 .git 是文件，硬拼路径找不到 MERGE_HEAD");
+		// 在链接 checkout 里制造冲突合并：MERGE_HEAD 落在主仓库的 worktrees/<name>/ 下。
+		writeFileSync(join(linked, "README.md"), "linked 分支\n");
+		wt.git(linked, ["commit", "-qam", "feature"], false);
+		wt.git(dir, ["switch", "-c", "other", "main"], false);
+		writeFileSync(join(dir, "README.md"), "other 分支\n");
+		wt.git(dir, ["commit", "-qam", "other"], false);
+		wt.git(dir, ["switch", "-q", "main"], false);
+		wt.git(linked, ["merge", "other"]);
+		assert(wt.git(linked, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：链接 checkout 应停在未完成合并");
+		// 把冲突文件 add 掉，只留 MERGE_HEAD —— 这样只有 MERGE_HEAD 这条判据能拦住，
+		// 而它必须靠 `git rev-parse --git-path` 才找得到。
+		writeFileSync(join(linked, "README.md"), "已解决\n");
+		wt.git(linked, ["add", "README.md"], false);
+		assert(wt.git(linked, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length === 0, "前置条件：索引已无 unmerged");
+		const record = wt.createWorktree({ root: linked, taskId: "t-gitfile", allowDirty: true });
+		writeFileSync(join(record.path, "README.md"), "隔离里的交付\n");
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok && merged.reason.includes("未完成的合并"), `链接 checkout 的 MERGE_HEAD 也应拦下：${JSON.stringify(merged)}`);
+		const gitPath = wt.git(linked, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim();
+		// 链接 checkout 下 git 给的是绝对路径，不能再拼一次 root。
+		const resolved = gitPath.startsWith("/") ? gitPath : join(linked, gitPath);
+		assert(existsSync(resolved), `MERGE_HEAD 仍在原位（没被我们动过）：${resolved}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：git am 现场给 git am --abort，不给必失败的 rebase --abort", () => {
+	const dir = freshRepo("wt-am");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-am" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		// 造一个打不上的补丁：side 分支改了 README，主目录也改了同一行。
+		wt.git(dir, ["switch", "-qc", "side"], false);
+		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		wt.git(dir, ["commit", "-qam", "side"], false);
+		const patch = wt.git(dir, ["format-patch", "-1", "--stdout"], false).stdout;
+		wt.git(dir, ["switch", "-q", "main"], false);
+		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		wt.git(dir, ["commit", "-qam", "main"], false);
+		writeFileSync(join(dir, "p.patch"), `${patch}\n`);
+		const am = wt.git(dir, ["am", "p.patch"]);
+		assert(!am.ok, `前置条件：git am 应打不上：${JSON.stringify(am)}`);
+		assert(wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/applying"]).ok, "前置条件：应留下 rebase-apply");
+		assert(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/applying"]).stdout.trim())), "前置条件：应留下 applying");
+		assert(!wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).ok || !existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).stdout.trim())), "前置条件：am 现场不该有 rebasing");
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const index = wt.git(dir, ["ls-files", "-s"]).stdout;
+		const mergeHeadBefore = wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `am 现场应拦下：${JSON.stringify(merged)}`);
+		assert(/git am/.test(merged.reason), `reason 应说明 am 现场：${merged.reason}`);
+		assert(merged.reason.includes("git am --abort"), `应给 git am --abort：${merged.reason}`);
+		assert(!merged.reason.includes("git rebase --abort"), `不能给必失败的 rebase --abort：${merged.reason}`);
+		assert(!merged.reason.includes("Merging is not possible"), `不该把 git 的含糊报错透给用户：${merged.reason}`);
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "am 现场的 HEAD 不该变");
+		assert(wt.git(dir, ["ls-files", "-s"]).stdout === index, "am 现场的索引不该变");
+		assert(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok === mergeHeadBefore, "MERGE_HEAD 状态不该变");
+		// 照着提示真跑一次：这个提示必须能真收拾现场。
+		wt.git(dir, ["am", "--abort"], false);
+		assert(!existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply"]).stdout.trim())), "提示的 git am --abort 应能清掉现场");
+		const after = wt.mergeWorktree(record);
+		assert(after.ok, `收拾现场后应能正常合并：${JSON.stringify(after)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：git rebase --apply 现场仍判 rebase，不被 am 判据误伤", () => {
+	const dir = freshRepo("wt-rebase-apply");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-rebase-apply" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		wt.git(dir, ["switch", "-qc", "side"], false);
+		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		wt.git(dir, ["commit", "-qam", "side"], false);
+		wt.git(dir, ["switch", "-q", "main"], false);
+		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		wt.git(dir, ["commit", "-qam", "main"], false);
+		wt.git(dir, ["rebase", "--apply", "side"]);
+		assert(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).stdout.trim())), "前置条件：应留下 rebase-apply/rebasing");
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `rebase --apply 现场应拦下：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未完成的 rebase"), `应判成 rebase：${merged.reason}`);
+		assert(merged.reason.includes("git rebase --abort"), `应给 git rebase --abort：${merged.reason}`);
+		assert(!merged.reason.includes("git am --abort"), `不该误报成 am：${merged.reason}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：revert 现场给 git revert --abort，不落回含糊的 unmerged", () => {
+	const dir = freshRepo("wt-revert");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-revert" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		// 三个提交后回退中间那个：反向补丁打不上，留 REVERT_HEAD + unmerged。
+		writeFileSync(join(dir, "f.txt"), "c1\n");
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-qm", "c1"], false);
+		writeFileSync(join(dir, "f.txt"), "c2\n");
+		wt.git(dir, ["commit", "-qam", "c2"], false);
+		writeFileSync(join(dir, "f.txt"), "c3\n");
+		wt.git(dir, ["commit", "-qam", "c3"], false);
+		wt.git(dir, ["revert", "--no-edit", "HEAD~1"]);
+		assert(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "REVERT_HEAD"]).stdout.trim())), "前置条件：应留下 REVERT_HEAD");
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `revert 现场应拦下：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未完成的 revert"), `应判成 revert：${merged.reason}`);
+		assert(merged.reason.includes("git revert --abort"), `应给 git revert --abort：${merged.reason}`);
+		assert(!merged.reason.includes("git merge --abort"), `不该建议 merge --abort：${merged.reason}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：本次冲突时如实说明隔离目录已提交 steward 提交", () => {
+	const dir = freshRepo("wt-iso-commit");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-iso" });
+		// 隔离目录留未提交改动：mergeWorktree 会先 add + commit 到隔离分支。
+		writeFileSync(join(record.path, "README.md"), "隔离里的改法\n");
+		const before = wt.git(record.path, ["rev-parse", "HEAD"]).stdout;
+		assert(wt.isDirty(record.path), "前置条件：隔离目录应有未提交改动");
+		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-qm", "main"], false);
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `冲突应报失败：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("已在隔离目录把改动提交为 steward: t-iso（未合并）"), `文案要如实说已提交：${merged.reason}`);
+		assert(!merged.reason.includes("没有动隔离目录"), `不能再写「没有动隔离目录」：${merged.reason}`);
+		assert(!merged.reason.includes("未产生新提交"), `本次确实产生了新提交：${merged.reason}`);
+		const after = wt.git(record.path, ["rev-parse", "HEAD"]).stdout;
+		assert(after !== before, "隔离分支应多出一条提交");
+		assert(wt.git(record.path, ["rev-list", "--count", `${before}..HEAD`]).stdout === "1", "隔离分支应正好多一条提交");
+		const subject = wt.git(record.path, ["log", "-1", "--format=%s"]).stdout;
+		assert(subject === "steward: t-iso", `提交说明应是 steward: t-iso：${subject}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 await check("worktree：拒绝错分支合并，建树重试保留原 checkout", () => {

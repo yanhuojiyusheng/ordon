@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { shellJoin } from "./readonly.js";
 
 const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
 /**
@@ -353,6 +354,15 @@ export function mergeWorktree(record: WorktreeRecord): {
 	ignoredOk?: boolean;
 } {
 	if (!record.base) return { ok: false, reason: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。" };
+	// 主目录停在一次没做完的操作上时，任何 git merge 都只会回一句含糊的
+	// "Merging is not possible because you have unmerged files."，用户分不清是自己哪一步做错了。
+	// 这一步必须排在分支校验之前：rebase 现场里主目录是 detached HEAD，先报「切回 main」
+	// 会把人引去 `git switch main`，把 rebase 现场连根拔掉。也排在下面 `git add`/`commit` 之前，
+	// 否则 abort 后第二次调用会撞上「隔离目录已被提交过」之类的连带失败。
+	const pending = pendingState(record.root);
+	if (pending) {
+		return { ok: false, reason: pendingReason(record.root, pending, false), conflicting: pending.conflicting };
+	}
 	const active = currentBranch(record.root);
 	if (active !== record.base) {
 		return { ok: false, reason: `基线是 ${record.base}，主目录当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。` };
@@ -367,6 +377,8 @@ export function mergeWorktree(record: WorktreeRecord): {
 	if (history.stdout) return { ok: false, reason: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。" };
 	// 先记下 ignored 交付物：add/commit 看不见它们，合并完 worktree 一删就永久消失。
 	const ignored = ignoredArtifacts(record.path);
+	// 合并失败时要说清楚隔离分支上的提交到底发没发生，所以得在这里留痕。
+	let committedNow = false;
 	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	if (!status.ok) return { ok: false, reason: status.stderr || "读不到 worktree 状态" };
 	if (status.stdout) {
@@ -374,6 +386,7 @@ export function mergeWorktree(record: WorktreeRecord): {
 		if (!added.ok) return { ok: false, reason: `git add 失败：${added.stderr}` };
 		const committed = git(record.path, ["commit", "--only", "-m", `steward: ${record.taskId}`, "--", ...PROJECT_PATHS]);
 		if (!committed.ok) return { ok: false, reason: `提交失败：${committed.stderr || committed.stdout}` };
+		committedNow = true;
 	}
 	if (currentBranch(record.root) !== record.base) return { ok: false, reason: `主目录已切换分支，请回到 ${record.base} 再合并。` };
 	const merged = git(record.root, ["merge", "--no-ff", "-m", `steward: merge ${record.taskId}`, `refs/heads/${record.branch}`]);
@@ -381,13 +394,134 @@ export function mergeWorktree(record: WorktreeRecord): {
 		const sha = git(record.root, ["rev-parse", "--short", "HEAD"]);
 		return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
 	}
-	// 冲突：留下现场，把冲突文件列出来给人看。
-	const conflicts = git(record.root, ["diff", "--name-only", "--diff-filter=U"]);
-	return {
-		ok: false,
-		reason: (merged.stderr || merged.stdout || "merge failed").trim(),
-		conflicting: conflicts.stdout ? conflicts.stdout.split("\n").filter(Boolean) : [],
-	};
+	// 失败不一定是冲突：脏工作区、hook、权限、Git 配置都会让 merge 退出。
+	// 先按**实际落下的现场**判定，只有真留下 MERGE_HEAD / unmerged 条目才敢说「本次冲突」，
+	// 其余情形原样透传 git 的原始输出（自造文案会把用户引到错误的方向）。
+	const after = pendingState(record.root);
+	if (after) {
+		const detail = (merged.stderr || merged.stdout || "merge failed").trim();
+		return {
+			ok: false,
+			reason: pendingReason(record.root, after, true, detail, { taskId: record.taskId, committed: committedNow }),
+			conflicting: after.conflicting,
+		};
+	}
+	return { ok: false, reason: (merged.stderr || merged.stdout || "merge failed").trim(), conflicting: [] };
+}
+
+/**
+ * 主目录的未合并索引（`git diff --diff-filter=U`）：冲突文件的完整清单。
+ *
+ * 合并停在半路时这里非空；工作区干净时为空数组，命令跑不通也按「没有」返回。
+ */
+function unmergedFiles(root: string): string[] {
+	const listed = git(root, ["diff", "--name-only", "--diff-filter=U"]);
+	return listed.stdout ? listed.stdout.split("\n").filter(Boolean) : [];
+}
+
+/**
+ * 主目录里「上一次操作没做完」的现场类型。
+ *
+ * merge / rebase / cherry-pick 都会把索引留在 unmerged 状态，但收尾动作完全不同：
+ * 一律建议 `git merge --abort` 会在 rebase 现场里给出错的命令，所以必须分开认。
+ */
+type PendingState =
+	| { kind: "merge"; conflicting: string[] }
+	| { kind: "rebase"; conflicting: string[] }
+	| { kind: "am"; conflicting: string[] }
+	| { kind: "cherry-pick"; conflicting: string[] }
+	| { kind: "revert"; conflicting: string[] }
+	| { kind: "unmerged"; conflicting: string[] };
+
+/** 主目录里是否存在 Git 的某个标记路径。 */
+function markerExists(root: string, name: string): boolean {
+	const located = git(root, ["rev-parse", "--git-path", name]);
+	const gitPath = located.ok ? located.stdout.trim() : "";
+	// 链接 checkout（`<root>/.git` 是文件、submodule 等）下 git 给的是**绝对路径**，
+	// 不能再拼一次 root；`resolve` 两种形态都对。
+	return Boolean(gitPath) && existsSync(resolve(root, gitPath));
+}
+
+/**
+ * 主目录是不是停在一次没做完的操作上，以及是哪一种。
+ *
+ * 标记路径一律交给 `git rev-parse --git-path` 解析：worktree / submodule 场景下
+ * `<root>/.git` 是指向别处的**文件**，硬拼 `<root>/.git/MERGE_HEAD` 会永远报「不存在」。
+ * 一个标记都认不出、索引却仍有 unmerged 条目时，只报「拿不准」，不替用户猜 abort 参数。
+ */
+function pendingState(root: string): PendingState | undefined {
+	const conflicting = unmergedFiles(root);
+	if (markerExists(root, "MERGE_HEAD")) return { kind: "merge", conflicting };
+	if (markerExists(root, "rebase-merge") || markerExists(root, "REBASE_HEAD")) return { kind: "rebase", conflicting };
+	if (markerExists(root, "rebase-apply")) {
+		// `git am` 也用 `rebase-apply` 目录：有 `applying`、无 `rebasing` 的是 am session。
+		// 这种现场执行 `git rebase --abort` 会直接 fatal（现场还挂着），只能 `git am --abort`。
+		if (markerExists(root, "rebase-apply/applying") && !markerExists(root, "rebase-apply/rebasing")) {
+			return { kind: "am", conflicting };
+		}
+		return { kind: "rebase", conflicting };
+	}
+	if (markerExists(root, "CHERRY_PICK_HEAD")) return { kind: "cherry-pick", conflicting };
+	if (markerExists(root, "REVERT_HEAD")) return { kind: "revert", conflicting };
+	if (conflicting.length) return { kind: "unmerged", conflicting };
+	return undefined;
+}
+
+const PENDING_LABEL: Record<PendingState["kind"], string> = {
+	merge: "主目录有未完成的合并（上次合并冲突留下的现场）",
+	rebase: "主目录有未完成的 rebase（上次 rebase 未完成）",
+	am: "主目录有未完成的 git am（上次打补丁冲突留下的现场）",
+	"cherry-pick": "主目录有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
+	revert: "主目录有未完成的 revert（上次回退冲突留下的现场）",
+	unmerged: "主目录索引里还有未合并的条目（看不出是 merge、rebase 还是 cherry-pick 留下的）",
+};
+
+/** 每种现场对应的收尾命令；`unmerged` 认不出来源，故意不给命令。 */
+const ABORT_COMMAND: Record<Exclude<PendingState["kind"], "unmerged">, string> = {
+	merge: "git merge --abort",
+	rebase: "git rebase --abort",
+	am: "git am --abort",
+	"cherry-pick": "git cherry-pick --abort",
+	revert: "git revert --abort",
+};
+
+/**
+ * 带中止动作的提示。路径一律丢给 `shellJoin` 加引号拼，
+ * 含空格/引号的目录才不会拼出一条执行即错的命令。
+ */
+function abortHint(root: string, kind: PendingState["kind"]): string {
+	if (kind === "unmerged") return "建议先执行 git status 看清这些未合并条目的来源，处理完再重试合并（类型拿不准，这里不替你猜 abort 参数）。";
+	return `建议先执行 ${shellJoin(["cd", root])} && ${ABORT_COMMAND[kind]}（或用 git status 看清后手工解决），再重试合并。`;
+}
+
+/** 本次 merge 失败时，隔离目录到底有没有因此多出一条提交 —— 文案必须照实说。 */
+interface IsolationCommit {
+	taskId: string;
+	committed: boolean;
+}
+
+/** 把现场状态写成给人看的中文 reason；`producedNow` 区分「本次 merge 刚踩出来的」与「上次留下的」。 */
+function pendingReason(
+	root: string,
+	state: PendingState,
+	producedNow: boolean,
+	detail?: string,
+	isolation?: IsolationCommit,
+): string {
+	const files = state.conflicting.length ? `\n冲突文件：\n${state.conflicting.map((file) => `- ${file}`).join("\n")}` : "";
+	const marked = state.kind === "merge" ? `（主目录 ${root} 停在 MERGE_HEAD）` : `（主目录 ${root}）`;
+	if (producedNow) {
+		// 有现场但没有冲突文件（比如 pre-merge-commit hook 拦下）：还不能断言是内容冲突。
+		const headline = state.conflicting.length ? `本次合并产生冲突，已保留现场${marked}` : `合并未完成，Git 已留下现场${marked}`;
+		const isoNote = isolation
+			? isolation.committed
+				? `已在隔离目录把改动提交为 steward: ${isolation.taskId}（未合并）`
+				: "隔离目录本来就没有未提交改动（未产生新提交）"
+			: "";
+		const iso = isoNote ? `${isoNote}。` : "";
+		return `${headline}。${iso}没有替你 abort，也没有改动主目录的冲突内容。${abortHint(root, state.kind)}${files}\n原始信息：${detail ?? "merge failed"}`;
+	}
+	return `${PENDING_LABEL[state.kind]}。本次没有对主目录做任何改动，也没有尝试合并。${files}\n${abortHint(root, state.kind)}`;
 }
 
 /** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
