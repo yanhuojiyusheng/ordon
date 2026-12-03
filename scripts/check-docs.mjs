@@ -238,7 +238,7 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	assert(approval.includes("export function saveApproval"), "approval.ts 应把申请写到磁盘");
 	assert(approval.includes('"pending" | "approved" | "rejected"'), "申请要区分待处理与两个终态");
 	assert(/saveApproval\(this\.(?:host\.)?paths, request\)/.test(runtime), "hire 立申请时必须落盘");
-	assert(/reconcileApproval\(this\.(?:host\.)?paths\)/.test(runtime), "构造运行时要恢复待批申请并与名册对账");
+	assert(runtime.includes("reconcileApproval(this.paths, this.config)"), "构造运行时要恢复待批申请并与名册对账");
 	assert(/withStateLock\(this\.(?:host\.)?paths, \(\) => this\.stageHire/.test(runtime), "立申请、复核、入册和终态要在同一把状态锁下完成");
 	assert(hire.includes("allowed: false"), "hire.ts 要能做硬拒（超硬上限）");
 	assert(runtime.includes("if (!verdict.allowed)"), "runtime 要在立申请前先做硬拒检查");

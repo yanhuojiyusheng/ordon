@@ -392,7 +392,7 @@ export class RosterController {
 	}
 
 	pendingApproval(): HireRequest | undefined {
-		this.host.approval = reconcileApproval(this.host.paths);
+		this.host.approval = reconcileApproval(this.host.paths, this.host.config);
 		return this.host.approval?.status === "pending" ? this.host.approval : undefined;
 	}
 

@@ -1,10 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
-import { loadConfig } from "../project/config.js";
 import type { StewardPaths } from "../project/paths.js";
 import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
-import { isThinkingLevel, type Role, type ThinkingLevel } from "./types.js";
+import { isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
 
 /** 审批申请的状态。`pending` 可以一直挂着（无时限），另两个是终态。 */
 export type ApprovalStatus = "pending" | "approved" | "rejected";
@@ -120,7 +119,7 @@ export function saveApproval(paths: StewardPaths, request: HireRequest): string 
 }
 
 /** 修复花名册已提交、审批仍待处理的状态。 */
-export function reconcileApproval(paths: StewardPaths): HireRequest | undefined {
+export function reconcileApproval(paths: StewardPaths, config: StewardConfig): HireRequest | undefined {
 	const current = loadApproval(paths);
 	if (current?.status !== "pending") return current;
 	try {
@@ -143,7 +142,7 @@ export function reconcileApproval(paths: StewardPaths): HireRequest | undefined 
 			}
 			const first = isEmptyTeam(Object.keys(team.members).length);
 			const refreshed = first === request.first ? request : {
-				...request, first, reason: evaluateHire(team, loadConfig(paths), request.members.length).reason,
+				...request, first, reason: evaluateHire(team, config, request.members.length).reason,
 			};
 			if (!admitted) return refreshed;
 			const approved: HireRequest = { ...refreshed, status: "approved", decidedAt: Date.now(), decidedBy: "user" };

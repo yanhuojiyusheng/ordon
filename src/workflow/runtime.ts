@@ -179,7 +179,7 @@ export class StewardRuntime {
 		this.team = loadTeam(this.paths);
 		if (migrateDirect(this.team)) alignDepartments(this.team);
 		this.teamStatKey = fileStatKey(this.paths.team);
-		this.approval = reconcileApproval(this.paths);
+		this.approval = reconcileApproval(this.paths, this.config);
 		this.approvalStatKey = fileStatKey(this.paths.approval);
 		this.pool = new RackPool({
 			cwd: options.cwd,
@@ -1107,7 +1107,7 @@ export class StewardRuntime {
 		}
 		const nextApprovalKey = fileStatKey(this.paths.approval);
 		if (nextApprovalKey !== this.approvalStatKey) {
-			this.approval = reconcileApproval(this.paths);
+			this.approval = reconcileApproval(this.paths, this.config);
 			this.approvalStatKey = nextApprovalKey;
 		}
 		this.tasks.reloadAssignedTasks();

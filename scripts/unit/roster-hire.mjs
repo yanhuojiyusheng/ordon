@@ -651,7 +651,8 @@ await check("配置降级：全局配置坏了仍能启动、只报一次，按�
 	const fsDefault = (await import("node:fs")).default;
 	const { join, resolve } = await import("node:path");
 	const { loadConfigForHost } = await load("project/config.js");
-	const { dir, paths } = freshProject("global-fallback");
+	const { saveApproval } = await load("team/approval.js");
+	const { dir, paths, team } = freshProject("global-fallback");
 
 	const badGlobal = join(dir, "global-bad-json.json");
 	fsDefault.writeFileSync(badGlobal, '{ "rackSize": 4, }');
@@ -694,7 +695,19 @@ await check("配置降级：全局配置坏了仍能启动、只报一次，按�
 		assert(result.config.rackSize === 3, `降级后仍应取项目值：${result.config.rackSize}`);
 	}
 
-	// 2. 真实入口：只给环境变量，走 loadConfigForHost 的默认参数（globalConfigPath()）这条路。
+	// 2. 有旧的首批申请、但花名册已经有成员时，启动需要重新判定该申请。
+	hireMembers(team, paths, [{ name: "existing", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	saveApproval(paths, {
+		version: 1,
+		id: "stale-first-batch",
+		kind: "hire",
+		status: "pending",
+		requestedAt: Date.now(),
+		reason: "first batch",
+		first: true,
+		members: [{ name: "proposed", role: "worker", department: "" }],
+	});
 	globalReads = 0;
 	const runtime = await withPatchedReads(
 		(path) => {
@@ -714,6 +727,7 @@ await check("配置降级：全局配置坏了仍能启动、只报一次，按�
 	);
 	assert(runtime.config.rackSize === 3, `runtime 应能起来并取项目值：${runtime.config.rackSize}`);
 	assert(runtime.configNotice?.kind === "json" && resolve(runtime.configNotice.path) === resolve(badGlobal), `runtime 应留下 notice：${JSON.stringify(runtime.configNotice)}`);
+	assert(runtime.approval?.status === "pending" && runtime.approval.first === false, "启动应按当前名册重判待批申请为扩编");
 	runtime.stop();
 	assert(globalReads === 1, `runtime 构造也只许读一次全局配置（默认参数不许重读）：globalReads=${globalReads}`);
 
