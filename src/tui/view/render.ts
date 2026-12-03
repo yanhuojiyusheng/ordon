@@ -23,10 +23,13 @@ import type {
 	LinkOverlayMode,
 	MemberView,
 	Rect,
+	TasksTab,
 	TimelineMode,
 	ViewFilter,
 	ViewMessage,
 	ViewSnapshot,
+	ViewTaskHistoryItem,
+	ViewTaskItem,
 } from "./types.js";
 
 export interface RenderState {
@@ -35,6 +38,11 @@ export interface RenderState {
 	detailId: string | undefined;
 	detailScroll: number;
 	showHelp: boolean;
+	tasksOpen?: boolean;
+	tasksTab?: TasksTab;
+	tasksCursor?: number;
+	tasksDetailOpen?: boolean;
+	tasksDetailScroll?: number;
 	filter: ViewFilter;
 	timelineMode: TimelineMode;
 	timelineCursor: number;
@@ -65,7 +73,9 @@ export function renderViewToCanvas(
 	drawTopNodes(canvas, snapshot, layout, palette, state, glowingIds, flashingIds);
 	drawBusLine(canvas, layout, palette);
 
-	if (state.detailId) {
+	if (state.tasksOpen) {
+		drawTasksPane(canvas, snapshot, layout, palette, state);
+	} else if (state.detailId) {
 		drawDetailPane(canvas, snapshot, layout, palette, state, allDeptNames);
 	} else if (layout.mode === "list") {
 		drawListMode(canvas, snapshot, layout, palette, state, allDeptNames);
@@ -77,7 +87,7 @@ export function renderViewToCanvas(
 
 	if (layout.recallBar) drawRecallBar(canvas, snapshot, layout.recallBar, palette, state.now);
 	if (layout.timelineRect) drawTimeline(canvas, snapshot, layout.timelineRect, palette, state);
-	drawBottomBar(canvas, layout, palette, state);
+	drawBottomBar(canvas, snapshot, layout, palette, state);
 
 	if (state.showHelp) drawHelpOverlay(canvas, layout, palette);
 
@@ -155,6 +165,14 @@ function drawTopBar(
 		const alertIcon = palette.ascii ? "!" : "⚠";
 		const alertStyle = palette.style("warning", { bold: true, inverse: blink });
 		x += canvas.drawText(x, 0, ` ${alertIcon}${snapshot.alertCount} `, alertStyle, maxLeftX - x, false, palette.ascii);
+	}
+
+	if (snapshot.tasks.length > 0 && x + 8 < maxLeftX) {
+		const taskBadge = state.tasksOpen ? ` [在途 ${snapshot.tasks.length}] ` : ` 在途 ${snapshot.tasks.length} `;
+		const taskStyle = state.tasksOpen
+			? palette.style("accent", { bold: true, inverse: true })
+			: palette.style("success", { bold: true });
+		x += canvas.drawText(x, 0, taskBadge, taskStyle, maxLeftX - x, false, palette.ascii);
 	}
 
 	const linkMode = state.linkMode ?? "none";
@@ -1121,8 +1139,256 @@ function drawDetailPane(
 	}
 }
 
+function inFlightStateVisual(
+	item: ViewTaskItem,
+	palette: ViewPalette,
+): { icon: string; label: string; style: CellStyle } {
+	if (item.state === "active") {
+		return { icon: palette.ascii ? "*" : "●", label: "运行", style: palette.style("success", { bold: true }) };
+	}
+	if (item.state === "pending_review") {
+		return {
+			icon: palette.ascii ? "?" : "◐",
+			label: item.reportedDone ? "待验" : "待裁",
+			style: palette.style("warning", { bold: true }),
+		};
+	}
+	return { icon: palette.ascii ? "." : "◌", label: "排队", style: palette.style("muted") };
+}
+
+function historyOutcomeVisual(
+	item: ViewTaskHistoryItem,
+	palette: ViewPalette,
+): { icon: string; label: string; style: CellStyle } {
+	if (item.outcome === "done") {
+		return { icon: palette.ascii ? "+" : "✓", label: "完成", style: palette.style("success", { bold: true }) };
+	}
+	if (item.outcome === "cancelled") {
+		return { icon: palette.ascii ? "x" : "✕", label: "取消", style: palette.style("warning", { bold: true }) };
+	}
+	return { icon: palette.ascii ? "!" : "■", label: "停止", style: palette.style("error", { bold: true }) };
+}
+
+function wrapMultiParagraphs(text: string, width: number, ascii: boolean): string[] {
+	const lines: string[] = [];
+	for (const rawLine of text.split(/\r?\n/)) {
+		const trimmed = rawLine.trim();
+		if (!trimmed) continue;
+		const wrapped = wrapDisplayLines(trimmed, width, 40, ascii);
+		lines.push(...wrapped);
+	}
+	return lines;
+}
+
+function drawTasksPane(
+	canvas: Canvas,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+): void {
+	const area = layout.deptArea;
+	if (area.h < 4 || area.w < 16) return;
+
+	const tab: TasksTab = state.tasksTab ?? "inflight";
+	const list = tab === "inflight" ? snapshot.tasks : snapshot.taskHistory;
+	const cursor = list.length > 0 ? Math.max(0, Math.min(state.tasksCursor ?? 0, list.length - 1)) : 0;
+	const detailOpen = Boolean(state.tasksDetailOpen) && list.length > 0;
+
+	const title = detailOpen
+		? " 任务详情 "
+		: ` 任务追踪 · 在途 ${snapshot.tasks.length} · 历史 ${snapshot.taskHistory.length} `;
+	const rightTitle = detailOpen ? " Esc 返回列表 " : " k/Esc 关闭 ";
+
+	canvas.drawBox(area.x, area.y, area.w, area.h, palette.style("accent", { bold: true }), {
+		kind: "rounded",
+		title,
+		rightTitle,
+		rightTitleStyle: palette.style("muted"),
+		fill: true,
+		ascii: palette.ascii,
+	});
+
+	const innerX = area.x + 2;
+	const innerW = Math.max(1, area.w - 4);
+	let curY = area.y + 1;
+	const maxY = area.y + area.h - 2;
+	if (curY > maxY) return;
+
+	const arrow = palette.ascii ? "->" : "→";
+	const hLineChar = palette.ascii ? "-" : "─";
+
+	if (detailOpen) {
+		const selected = list[cursor]!;
+		const deptText = selected.department || "直属 boss";
+		const metaLines: string[] = [
+			`派活流向：${selected.assignerLabel} (${selected.assigner}) ${arrow} ${selected.targetLabel} (${selected.target}) · 部门：${deptText}`,
+		];
+		if (tab === "inflight") {
+			const item = selected as ViewTaskItem;
+			const vis = inFlightStateVisual(item, palette);
+			const elapsed = formatDuration(Math.max(0, state.now - (item.startedAt ?? item.createdAt)));
+			metaLines.push(
+				`状态：${vis.icon} ${vis.label} · 耗时：${elapsed} · 创建：${formatClock(item.createdAt)}${item.reportedDone ? " · 已正式交卷" : ""}`,
+			);
+		} else {
+			const item = selected as ViewTaskHistoryItem;
+			const vis = historyOutcomeVisual(item, palette);
+			metaLines.push(
+				`结局：${vis.icon} ${vis.label} · 结单人：${item.closedByLabel} · 耗时：${formatDuration(item.durationMs)} · 完成：${formatClock(item.finishedAt)}`,
+			);
+		}
+		metaLines.push(`工单：${selected.taskId}${selected.worktreeBranch ? ` · 分支：${selected.worktreeBranch}` : ""}`);
+		if (selected.reportPath) {
+			metaLines.push(`报告：${selected.reportPath}`);
+		}
+
+		for (const line of metaLines) {
+			if (curY > maxY) break;
+			const st = line.startsWith("派活流向：") ? palette.style("text", { bold: true }) : palette.style("muted");
+			canvas.drawText(innerX, curY++, line, st, innerW, true, palette.ascii);
+		}
+		if (curY <= maxY) {
+			canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
+		}
+
+		const bodyRows = Math.max(0, maxY - curY + 1);
+		if (bodyRows <= 0) return;
+
+		const bodyLines: string[] = [];
+		const taskText = selected.text.trim() || "（无任务正文）";
+		bodyLines.push(...wrapMultiParagraphs(`任务内容：${taskText}`, innerW, palette.ascii));
+		if (tab === "inflight") {
+			const item = selected as ViewTaskItem;
+			if (item.lastReportText?.trim()) {
+				bodyLines.push(...wrapMultiParagraphs(`最近汇报：${item.lastReportText}`, innerW, palette.ascii));
+			}
+		} else {
+			const item = selected as ViewTaskHistoryItem;
+			if (item.summary?.trim()) {
+				bodyLines.push(...wrapMultiParagraphs(`结单摘要：${item.summary}`, innerW, palette.ascii));
+			}
+		}
+
+		const maxOffset = Math.max(0, bodyLines.length - bodyRows);
+		const scroll = Math.max(0, Math.min(state.tasksDetailScroll ?? 0, maxOffset));
+		const visible = bodyLines.slice(scroll, scroll + bodyRows);
+		for (let i = 0; i < visible.length; i++) {
+			const line = visible[i]!;
+			const isLabel = line.startsWith("任务内容：") || line.startsWith("最近汇报：") || line.startsWith("结单摘要：");
+			canvas.drawText(
+				innerX,
+				curY + i,
+				line,
+				isLabel ? palette.style("accent", { bold: true }) : palette.style("text"),
+				innerW,
+				true,
+				palette.ascii,
+			);
+		}
+		return;
+	}
+
+	// Tab 栏：在途任务 vs 历史任务
+	let tabX = innerX;
+	const maxTabX = innerX + innerW;
+	const inflightTab = ` [1] 在途任务 (${snapshot.tasks.length}) `;
+	const historyTab = ` [2] 历史任务 (${snapshot.taskHistory.length}) `;
+	const inflightStyle = tab === "inflight"
+		? palette.style("accent", { bold: true, inverse: true })
+		: palette.style("muted");
+	const historyStyle = tab === "history"
+		? palette.style("accent", { bold: true, inverse: true })
+		: palette.style("muted");
+	tabX += canvas.drawText(tabX, curY, inflightTab, inflightStyle, Math.max(0, maxTabX - tabX), true, palette.ascii);
+	if (tabX + 1 < maxTabX) {
+		tabX += 1;
+		tabX += canvas.drawText(tabX, curY, historyTab, historyStyle, Math.max(0, maxTabX - tabX), true, palette.ascii);
+	}
+	if (tabX + 16 < maxTabX) {
+		const subHint = "  Tab/←→ 切换 · ↑↓ 移动 · Enter 详情";
+		canvas.drawText(tabX, curY, subHint, palette.style("dim"), Math.max(0, maxTabX - tabX), true, palette.ascii);
+	}
+	curY += 1;
+
+	if (curY <= maxY) {
+		canvas.drawHLine(innerX, curY, innerW, hLineChar, palette.style("borderMuted"));
+		curY += 1;
+	}
+
+	const listRows = Math.max(0, maxY - curY + 1);
+	if (listRows <= 0) return;
+
+	if (list.length === 0) {
+		const emptyMsg = tab === "inflight"
+			? "当前没有在途或待验收任务 · 对 boss 派活后会在此实时展示「派活人 → 执行人」"
+			: "暂无已结单或停止的历史任务 · 结单/停止后会自动留存在本地 (.pi/steward/task-history.jsonl)";
+		canvas.drawText(innerX, curY, emptyMsg, palette.style("dim"), innerW, true, palette.ascii);
+		return;
+	}
+
+	const startIdx = Math.max(0, Math.min(cursor - Math.floor(listRows / 2), Math.max(0, list.length - listRows)));
+	if (list.length > listRows && curY > area.y + 1) {
+		const scrollTag = ` ${startIdx > 0 ? "↑" : ""}${startIdx + listRows < list.length ? "↓" : ""} `;
+		const sw = visibleWidth(scrollTag);
+		if (innerW > sw + 2) {
+			canvas.drawText(innerX + innerW - sw, curY - 1, scrollTag, palette.style("dim"), sw, false, palette.ascii);
+		}
+	}
+
+	for (let i = 0; i < listRows; i++) {
+		const idx = startIdx + i;
+		const rowItem = list[idx];
+		if (!rowItem) break;
+		const y = curY + i;
+		const selected = idx === cursor;
+		let x = innerX;
+		const rowMaxX = innerX + innerW;
+
+		const marker = selected ? (palette.ascii ? "> " : "▸ ") : "  ";
+		x += canvas.drawText(x, y, marker, selected ? palette.style("accent", { bold: true }) : palette.style("dim"), rowMaxX - x, false, palette.ascii);
+
+		if (tab === "inflight") {
+			const item = rowItem as ViewTaskItem;
+			const vis = inFlightStateVisual(item, palette);
+			x += canvas.drawText(x, y, `${vis.icon} ${vis.label} `, vis.style, rowMaxX - x, false, palette.ascii);
+
+			const routeStr = `${item.assignerLabel} ${arrow} ${item.targetLabel} `;
+			x += canvas.drawText(x, y, routeStr, palette.style("text", { bold: true, inverse: selected }), Math.min(26, Math.max(0, rowMaxX - x)), true, palette.ascii);
+
+			const elapsed = formatDuration(Math.max(0, state.now - (item.startedAt ?? item.createdAt)));
+			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
+			const metaPart = ` ${elapsed}${wtTag} ${item.taskId} `;
+			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
+
+			const summaryText = item.text.replace(/\s+/g, " ").trim();
+			if (x < rowMaxX && summaryText) {
+				canvas.drawText(x, y, summaryText, selected ? palette.style("text", { bold: true }) : palette.style("muted"), rowMaxX - x, true, palette.ascii);
+			}
+		} else {
+			const item = rowItem as ViewTaskHistoryItem;
+			const vis = historyOutcomeVisual(item, palette);
+			x += canvas.drawText(x, y, `${vis.icon} ${vis.label} `, vis.style, rowMaxX - x, false, palette.ascii);
+
+			const routeStr = `${item.assignerLabel} ${arrow} ${item.targetLabel} `;
+			x += canvas.drawText(x, y, routeStr, palette.style("text", { bold: true, inverse: selected }), Math.min(26, Math.max(0, rowMaxX - x)), true, palette.ascii);
+
+			const dur = formatDuration(item.durationMs);
+			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
+			const metaPart = ` ${dur} ${formatClock(item.finishedAt)}${wtTag} ${item.taskId} `;
+			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
+
+			const rawSummary = (item.summary || item.text).replace(/\s+/g, " ").trim();
+			if (x < rowMaxX && rawSummary) {
+				canvas.drawText(x, y, rawSummary, selected ? palette.style("text", { bold: true }) : palette.style("muted"), rowMaxX - x, true, palette.ascii);
+			}
+		}
+	}
+}
+
 function drawBottomBar(
 	canvas: Canvas,
+	snapshot: ViewSnapshot,
 	layout: ViewLayout,
 	palette: ViewPalette,
 	state: RenderState,
@@ -1136,23 +1402,28 @@ function drawBottomBar(
 
 	let hint: string;
 	const modeLabel = linkModeLabel(state.linkMode ?? "none");
-	if (state.detailId) {
+	if (state.tasksOpen) {
+		hint = state.tasksDetailOpen
+			? " Esc 返回列表 · ↑↓/PgUp/PgDn 滚动 · k/q 关闭 "
+			: " Esc/k 返回主图 · Tab/←→ 切换在途/历史 · ↑↓ 选择 · Enter 详情 · q 关闭 ";
+	} else if (state.detailId) {
 		hint = " Esc 返回 · ↑↓/PgUp/PgDn 滚动日志 · q 关闭 ";
 	} else if (w < 54) {
-		hint = ` Esc 关闭 · 空格 连线(${modeLabel}) · h 帮助 `;
+		hint = ` Esc 关闭 · k 任务(${snapshot.tasks.length}) · 空格 连线(${modeLabel}) · h 帮助 `;
 	} else {
-		hint = ` Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · t 时间线 · f 过滤 · r 重放 · 空格 连线(${modeLabel}) · h 帮助 `;
+		hint = ` Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · k 任务(${snapshot.tasks.length}) · t 时间线 · f 过滤 · r 重放 · 空格 连线(${modeLabel}) · h 帮助 `;
 	}
 	canvas.drawText(2, y, hint, palette.style("muted"), Math.max(1, w - 4), true, palette.ascii);
 }
 
 function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
 	const lines = [
-		"Esc / q        关闭视图（详情/帮助中返回上一层）",
-		"← / →          部门翻页",
-		"↑ / ↓ / PgUpDn 纵向滚动（展开时间线时移动选中条）",
+		"Esc / q        关闭视图（详情/任务面板中返回上一层）",
+		"← / →          部门翻页（任务面板中切换在途/历史）",
+		"↑ / ↓ / PgUpDn 纵向滚动（展开时间线/任务面板时移动选中条）",
 		"Tab / ShiftTab 在 boss 与各成员间切换选中（关联连线/箭头高亮）",
-		"Enter          打开选中者的详情页与完整近期日志",
+		"Enter          打开选中者或选中任务的详情页",
+		"k              打开 / 关闭任务面板（在途任务与本地持久化历史）",
 		"t              时间线档位：2 行 → 半屏 → 隐藏",
 		"f              过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中",
 		"r              重放最新或所选消息的箭头动画",
@@ -1160,8 +1431,8 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		"h              打开 / 关闭本帮助",
 	];
 	const boxW = Math.min(layout.width - 4, 66);
-	const boxH = Math.min(layout.height - 4, lines.length + 4);
-	if (boxW < 24 || boxH < 6) return;
+	const boxH = Math.min(layout.height - 4, lines.length + 2);
+	if (boxW < 24 || boxH < 5) return;
 	const x = Math.floor((layout.width - boxW) / 2);
 	const y = Math.floor((layout.height - boxH) / 2);
 
@@ -1174,9 +1445,9 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		ascii: palette.ascii,
 	});
 	const innerW = boxW - 4;
-	const maxRows = boxH - 3;
+	const maxRows = boxH - 2;
 	for (let i = 0; i < Math.min(lines.length, maxRows); i++) {
-		canvas.drawText(x + 2, y + 2 + i, lines[i]!, palette.style("text"), innerW, true, palette.ascii);
+		canvas.drawText(x + 2, y + 1 + i, lines[i]!, palette.style("text"), innerW, true, palette.ascii);
 	}
 }
 

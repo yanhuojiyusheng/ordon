@@ -68,6 +68,8 @@ export interface StewardPaths {
 	facts: string;
 	/** 任务级协作观测指标（JSONL，每任务结算追加一行） */
 	metrics: string;
+	/** 已结单/停止任务历史账本（JSONL，跨重启留存） */
+	taskHistory: string;
 	/** `/steward view` 协作消息流水线记录（JSONL，跨重启留存） */
 	timeline: string;
 	/** 待用户处理的雇佣审批申请（首次组队用；跨会话、跨重启保存） */
@@ -107,6 +109,7 @@ export function stewardPaths(root: string): StewardPaths {
 		board: join(base, "board.md"),
 		facts: join(base, "facts.json"),
 		metrics: join(base, "metrics.jsonl"),
+		taskHistory: join(base, "task-history.jsonl"),
 		timeline: join(base, "timeline.jsonl"),
 		approval: join(base, "approval.json"),
 		archive: join(base, "archive"),

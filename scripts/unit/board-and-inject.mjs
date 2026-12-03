@@ -520,3 +520,95 @@ await check("指标：summarizeTaskMetrics 按 taskId 聚合多次返工轮次�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("指标：提前 finishTask(done) 补记 done 指标，二次 finishTask 不重复计数，failed 后结单修正汇总", async () => {
+	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = await import("./lib/context.mjs");
+	const { summarizeTaskMetrics } = await load("workflow/metrics.js");
+	const { rmSync } = await import("node:fs");
+
+	const { dir, paths } = freshProject("metrics-finish-early");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "老周", role: "manager", department: "core" },
+		{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+	]);
+	saveTeam(paths, team);
+
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-early-done", deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+
+	let releaseM1;
+	const m1Gate = new Promise((resolve) => {
+		releaseM1 = resolve;
+	});
+
+	let mode = "early";
+	runtime.pool.runTask = async (member) => {
+		if (member === "m1" && mode === "early") {
+			runtime.pool.eventHandlers[0]("m1", {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 300, output: 120, cacheRead: 100, cacheWrite: 0, total: 520 },
+				cost: 0.04,
+			});
+			await m1Gate;
+			return { status: "done", text: "自然结束尾声" };
+		}
+		if (member === "w1" && mode === "normal-done") {
+			return { status: "done", text: "正常完成" };
+		}
+		if (member === "w1" && mode === "fail-then-finish") {
+			runtime.pool.eventHandlers[0]("w1", {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, total: 150 },
+				cost: 0.03,
+			});
+			return { status: "failed", text: "", error: "暂时失败" };
+		}
+		return { status: "done", text: "ok" };
+	};
+
+	try {
+		runtime.start();
+
+		// 场景 1：长任务尚未退出回合时，boss 提前调用 finishTask(done)。
+		const task1 = await runtime.createTask("m1", "统筹方案设计", "boss");
+		// 等任务真正进入 runTask。
+		await new Promise((r) => setTimeout(r, 20));
+		const fin1 = await runtime.finishTask("boss", task1.taskId, { outcome: "done", summary: "提前验收通过" });
+		assert(fin1.ok, `提前结单应成功：${fin1.message}`);
+		releaseM1();
+		await new Promise((r) => setTimeout(r, 30));
+		const m1Metrics = runtime.taskMetrics().filter((m) => m.taskId === task1.taskId);
+		assert(m1Metrics.length === 1 && m1Metrics[0]?.status === "done", `提前结单应补记恰好 1 条 done 指标，实际 ${JSON.stringify(m1Metrics)}`);
+		assert(m1Metrics[0]?.usage.total === 520 && Math.abs((m1Metrics[0]?.cost ?? 0) - 0.04) < 1e-6, `提前结单应记录实际用量增量：${JSON.stringify(m1Metrics[0])}`);
+
+		// 场景 2：正常由 settleTaskOutcome 写过 done 后再 finishTask，不得写第二条。
+		mode = "normal-done";
+		const task2 = await runtime.createTask("w1", "修复样式", "boss");
+		await runtime.taskPromises.get(task2.taskId);
+		const fin2 = await runtime.finishTask("boss", task2.taskId, { outcome: "done", summary: "验收" });
+		assert(fin2.ok, "正常结单应成功");
+		const t2Metrics = runtime.taskMetrics().filter((m) => m.taskId === task2.taskId);
+		assert(t2Metrics.length === 1 && t2Metrics[0]?.status === "done", `已记 done 后再次 finishTask 不得重复写指标：${JSON.stringify(t2Metrics)}`);
+
+		// 场景 3：先记为 failed，随后上级直接 finishTask(done) 结单，应补记零用量 done 修正聚合统计且不重复计费。
+		mode = "fail-then-finish";
+		const task3 = await runtime.createTask("w1", "补充单测", "boss");
+		await runtime.taskPromises.get(task3.taskId);
+		const fin3 = await runtime.finishTask("boss", task3.taskId, { outcome: "done", summary: "确认已由其它方式满足" });
+		assert(fin3.ok, "failed 后直接验收结单应成功");
+		const t3Metrics = runtime.taskMetrics().filter((m) => m.taskId === task3.taskId);
+		assert(
+			t3Metrics.length === 2 && t3Metrics[0]?.status === "failed" && t3Metrics[1]?.status === "done" && t3Metrics[1]?.cost === 0,
+			`failed 后 finishTask(done) 应追加零计费 done 记录：${JSON.stringify(t3Metrics)}`,
+		);
+		const t3Summary = summarizeTaskMetrics(t3Metrics);
+		assert(t3Summary.totalTasks === 1 && t3Summary.doneTasks === 1 && t3Summary.failedTasks === 0, `聚合结果应修正为 done：${JSON.stringify(t3Summary)}`);
+	} finally {
+		await runtime.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

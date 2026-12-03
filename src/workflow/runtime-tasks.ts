@@ -5,11 +5,12 @@ import { assertSafeName, reportFile, sessionFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
-import type { Member, MemberCost, MemberUsage, Role } from "../team/types.js";
+import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import { findFileOverlaps } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, usageDelta } from "./metrics.js";
+import { appendTaskHistory } from "./task-history.js";
 import { renderFullPlanDetail, renderPlanStepDetail } from "./plan.js";
 import { makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
@@ -702,6 +703,8 @@ export class TaskController {
 			}
 		}
 
+		const finishedAt = Date.now();
+		const wt = this.host.worktreeOf(cleanId);
 		const finalReply = [record?.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
 			.filter(Boolean)
 			.join("\n\n");
@@ -718,8 +721,8 @@ export class TaskController {
 					// 判据用标志而不是文案前缀；`finalReply` 也不能用，它带着 `[验收结单 · …]` 验收尾注。
 					delivery: record?.reportedDone === true ? record.lastReportText?.trim() || undefined : undefined,
 					error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
-					startedAt: record?.createdAt ?? pendingJob?.acceptedAt ?? Date.now(),
-					finishedAt: Date.now(),
+					startedAt: record?.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
+					finishedAt,
 					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
 					selfEdits: this.host.planState.selfEditCount,
 					outcome: {
@@ -733,6 +736,91 @@ export class TaskController {
 				renameSync(tmp, reportPath);
 			} catch {
 				// 报告落盘失败不阻断结单。
+			}
+		}
+
+		// 若本工单尚未在 metrics.jsonl 记录为 done（例如上级在回合结束前提前 finish_task、并发任务经 report(done) 摘除、
+		// 或前置轮次曾记为 failed/unknown 后由上级直接验收通过），在此补记 done 指标；已记过前置轮次或无基线时使用零用量，避免重复计费。
+		if (!this.host.closing && outcome === "done" && record?.metricStatus !== "done") {
+			try {
+				const baseline = pendingJob?.metricBaseline;
+				const member = this.host.team.members[target];
+				const startedAt =
+					baseline?.startedAt ??
+					pendingJob?.started?.at ??
+					record?.run?.started?.at ??
+					record?.createdAt ??
+					pendingJob?.acceptedAt ??
+					finishedAt;
+				const role: Role = baseline?.memberRole ?? member?.role ?? "worker";
+				const department = baseline?.memberDepartment ?? member?.department ?? record?.assignerDepartment ?? "";
+				const model =
+					baseline?.memberModel ??
+					(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model : undefined);
+				const shouldMeasureDelta = record?.metricStatus === undefined && baseline !== undefined;
+				const afterUsage = shouldMeasureDelta ? this.host.usageOf(target) : undefined;
+				const usage = shouldMeasureDelta && afterUsage
+					? usageDelta(baseline.beforeUsage.usage, afterUsage.usage)
+					: { ...ZERO_USAGE };
+				const cost = shouldMeasureDelta && afterUsage
+					? Math.max(0, afterUsage.cost - baseline.beforeUsage.cost)
+					: 0;
+				appendTaskMetric(this.host.paths, {
+					version: 1,
+					taskId: cleanId,
+					member: target,
+					codename,
+					role,
+					department,
+					status: "done",
+					startedAt,
+					finishedAt,
+					durationMs: Math.max(0, finishedAt - startedAt),
+					usage,
+					cost,
+					worktree: baseline?.worktree ?? Boolean(record?.worktreeBranch || wt),
+					retries: 0,
+					...(model ? { model } : {}),
+				});
+			} catch {
+				// 指标落盘失败不阻断结单。
+			}
+		}
+
+		if (!this.host.closing) {
+			try {
+				const createdAt = record?.createdAt ?? pendingJob?.acceptedAt ?? finishedAt;
+				const assignerLabel =
+					assigner === "boss"
+						? "boss"
+						: assigner === "user"
+							? "用户"
+							: this.host.team.members[assigner]
+								? this.host.codenameOf(assigner)
+								: record?.assignerLabel || assigner;
+				const worktreeBranch = record?.worktreeBranch ?? wt?.branch;
+				const summaryText = options.summary?.trim() || record?.lastReportText?.trim() || undefined;
+				appendTaskHistory(this.host.paths, {
+					version: 1,
+					taskId: cleanId,
+					assigner,
+					assignerLabel,
+					target,
+					targetLabel: codename,
+					department: this.host.team.members[target]?.department ?? record?.assignerDepartment ?? "",
+					text: record?.text ?? pendingJob?.text ?? "",
+					outcome,
+					createdAt,
+					finishedAt,
+					durationMs: Math.max(0, finishedAt - createdAt),
+					closedBy: actor,
+					closedByLabel: actorLabel,
+					...(worktreeBranch ? { worktreeBranch } : {}),
+					...(reportPath ? { reportPath } : {}),
+					...(summaryText ? { summary: summaryText } : {}),
+				});
+			} catch {
+				// 任务历史落盘失败不阻断结单。
 			}
 		}
 
@@ -783,7 +871,6 @@ export class TaskController {
 			}
 		}
 
-		const wt = this.host.worktreeOf(cleanId);
 		let worktreeHint = "";
 		if (wt) {
 			const validity = inspectWorktreeValidity(wt);
@@ -1643,6 +1730,8 @@ export class TaskController {
 			}
 			try {
 				const afterUsage = this.host.usageOf(target);
+				// 成员已通过 report(done) 正式交卷时，不因末尾无输出或被收尾打断而错记为 unknown/failed。
+				const metricStatus = alreadyReportedDone ? "done" : outcome.status;
 				appendTaskMetric(this.host.paths, {
 					version: 1,
 					taskId,
@@ -1650,8 +1739,7 @@ export class TaskController {
 					codename: this.host.codenameOf(target),
 					role: input.memberRole,
 					department: input.memberDepartment,
-					// 成员已通过 report(done) 正式交卷时，不因末尾无输出或被收尾打断而错记为 unknown/failed。
-					status: alreadyReportedDone ? "done" : outcome.status,
+					status: metricStatus,
 					startedAt,
 					finishedAt,
 					durationMs: Math.max(0, finishedAt - startedAt),
@@ -1660,6 +1748,12 @@ export class TaskController {
 					worktree: Boolean(record),
 					retries: input.retries,
 					...(input.memberModel ? { model: input.memberModel } : {}),
+				});
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(taskId);
+					if (!rec) return;
+					rec.metricStatus = metricStatus;
+					markDirty();
 				});
 			} catch {
 				// 指标落盘失败不阻断回执投递。
@@ -1782,6 +1876,14 @@ export class TaskController {
 			memberDepartment = member.department;
 			memberModel = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model;
 			beforeUsage = this.host.usageOf(target);
+			pending.metricBaseline = {
+				startedAt,
+				beforeUsage,
+				memberRole,
+				memberDepartment,
+				memberModel,
+				worktree: isolation.isolation,
+			};
 
 			const { prompt, nextSnapshot } = this.composeTaskPrompt(taskId, pending, member, prior);
 			this.mutateAssignedTasks((tasks, markDirty) => {

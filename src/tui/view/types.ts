@@ -1,4 +1,5 @@
 import type { MemberState, MemberUsage, Role } from "../../team/types.js";
+import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 
 /** 可视化视图配置（位于 config.json 的 `view` 字段）。 */
 export interface ViewConfig {
@@ -78,6 +79,9 @@ export type TimelineMode = "compact" | "expanded" | "hidden";
 export type SizeMode = "wide" | "standard" | "compact" | "list";
 /** 空格切换的连线叠加层模式：空白（默认，等待节点弱提示）→ 等待对象连线 → 任务下发连线。 */
 export type LinkOverlayMode = "none" | "wait" | "assign";
+export type TasksTab = "inflight" | "history";
+export type ViewTaskItem = InFlightTaskRecord;
+export type ViewTaskHistoryItem = TaskHistoryRecord;
 
 export interface ViewLink {
 	from: string;
@@ -194,6 +198,10 @@ export interface ViewSnapshot {
 	waitingLinks: ViewLink[];
 	/** 当前未结单任务的派发关系连线（派活人 → 执行人）。 */
 	assignLinks: ViewLink[];
+	/** 当前在途与待验收任务明细（按优先级与时间排序）。 */
+	tasks: ViewTaskItem[];
+	/** 已结单或停止的历史任务记录（最新在前，持久化于本地）。 */
+	taskHistory: ViewTaskHistoryItem[];
 	unreadWhileClosed: number;
 }
 

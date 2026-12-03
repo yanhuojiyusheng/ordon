@@ -57,6 +57,7 @@ export type {
 	RecallView,
 	Rect,
 	SizeMode,
+	TasksTab,
 	TimelineMode,
 	ViewConfig,
 	ViewFilter,
@@ -64,6 +65,8 @@ export type {
 	ViewMessage,
 	ViewMessageKind,
 	ViewSnapshot,
+	ViewTaskHistoryItem,
+	ViewTaskItem,
 	VizEvent,
 } from "./types.js";
 export { StewardViewComponent, StewardViewController, type ViewHostBridge } from "./view.js";

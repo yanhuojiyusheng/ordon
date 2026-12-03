@@ -93,6 +93,15 @@ export type QueuedTask = PendingTask &
 	resuming?: boolean;
 	/** 上级已在原回合结束前调用 finish_task(done) 结单，收尾时不得覆写报告或补发回执。 */
 	settledByFinish?: boolean;
+	/** 本次执行的指标基线，仅存内存，供提前 finish_task(done) 时补记 metrics。 */
+	metricBaseline?: {
+		startedAt: number;
+		beforeUsage: { usage: MemberUsage; cost: number };
+		memberRole: Role;
+		memberDepartment: string;
+		memberModel?: string;
+		worktree: boolean;
+	};
 };
 
 export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };

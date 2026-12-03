@@ -38,6 +38,8 @@ export interface UnifiedTaskRecord {
 	createdAt: number;
 	/** 执行者入册代次（避免跨文件 join）。 */
 	generation?: number;
+	/** 最近一次写入 metrics.jsonl 的状态，用于避免重复计费及补记提前结单的 done 指标。 */
+	metricStatus?: "done" | "unknown" | "failed";
 	/** 在途执行快照；回合落盘结算后清除，任务仍保留至 `finish_task` 结单。 */
 	run?: TaskRunSnapshot;
 }

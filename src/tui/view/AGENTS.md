@@ -13,5 +13,5 @@
 - [layout.ts](layout.ts) 按四档终端尺寸计算 boss 卡、部门分页、成员网格、走廊坐标与节点锚点。
 - [route.ts](route.ts) 计算不穿卡片的正交走线与屏外方向标。
 - [animator.ts](animator.ts) 的 `MessageAnimator` 负责并发上限、300ms 合并与四阶段飞行时间轴（纯时钟可单测）。
-- [render.ts](render.ts) 将快照、布局和活跃箭头绘制到 `Canvas`，含详情页、帮助浮层和紧凑/列表降级。
+- [render.ts](render.ts) 将快照、布局和活跃箭头绘制到 `Canvas`，含详情页、任务面板（`k` 键切换在途任务与本地持久化历史）、帮助浮层和紧凑/列表降级。
 - [view.ts](view.ts) 的 `StewardViewController` 挂载 `ctx.ui.custom` 全屏 overlay，并在弹窗期间自动 `suspend()` / `resume()`。

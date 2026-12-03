@@ -58,6 +58,11 @@ import {
 	type UsageEvent,
 } from "./runtime-types.js";
 import { StatusTracker } from "./status.js";
+import {
+	readTaskHistory,
+	type InFlightTaskRecord,
+	type TaskHistoryRecord,
+} from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { TaskStore } from "./task-store.js";
 import { WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
@@ -2208,6 +2213,77 @@ export class StewardRuntime {
 			});
 		}
 		return out;
+	}
+
+	/** 返回当前全部未结单的在途/待验收任务明细（持久化于 `tasks.json`，支持跨重启查看）。 */
+	inFlightTasks(): InFlightTaskRecord[] {
+		this.tasks.reloadAssignedTasks();
+		const worktreeMap = new Map(this.worktreeList().map((rec) => [rec.taskId, rec.branch]));
+		const resolveAssignerLabel = (assigner: string, fallback?: string): string => {
+			if (assigner === "boss") return "boss";
+			if (assigner === "user") return "用户";
+			if (this.team.members[assigner]) return this.codenameOf(assigner);
+			return fallback || assigner;
+		};
+		const out: InFlightTaskRecord[] = [];
+		const seen = new Set<string>();
+		for (const [taskId, rec] of this.assignedTasks) {
+			seen.add(taskId);
+			const job = this.pending.get(taskId);
+			const assigner = rec.assigner || "boss";
+			const targetLabel = this.team.members[rec.target] ? this.codenameOf(rec.target) : rec.target;
+			const worktreeBranch = rec.worktreeBranch ?? worktreeMap.get(taskId);
+			const startedAt = job?.started?.at ?? rec.run?.started?.at;
+			out.push({
+				taskId,
+				assigner,
+				assignerLabel: resolveAssignerLabel(assigner, rec.assignerLabel),
+				target: rec.target,
+				targetLabel,
+				department: this.team.members[rec.target]?.department ?? rec.assignerDepartment ?? "",
+				state: rec.state,
+				text: rec.text,
+				createdAt: rec.createdAt,
+				...(startedAt !== undefined ? { startedAt } : {}),
+				...(worktreeBranch ? { worktreeBranch } : {}),
+				...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
+				...(rec.reportedDone ? { reportedDone: true } : {}),
+				...(rec.lastReportText ? { lastReportText: rec.lastReportText } : {}),
+			});
+		}
+		for (const [taskId, job] of this.pending) {
+			if (seen.has(taskId)) continue;
+			const assigner = job.assigner ?? (job.sender === "user" ? "user" : "boss");
+			const targetLabel = this.team.members[job.target] ? this.codenameOf(job.target) : job.target;
+			const worktreeBranch = worktreeMap.get(taskId);
+			const startedAt = job.started?.at;
+			out.push({
+				taskId,
+				assigner,
+				assignerLabel: resolveAssignerLabel(assigner, job.sender),
+				target: job.target,
+				targetLabel,
+				department: this.team.members[job.target]?.department ?? job.assignerDepartment ?? "",
+				state: startedAt !== undefined ? "active" : "queued",
+				text: job.text,
+				createdAt: job.acceptedAt,
+				...(startedAt !== undefined ? { startedAt } : {}),
+				...(worktreeBranch ? { worktreeBranch } : {}),
+			});
+		}
+		const order: Record<string, number> = { active: 0, pending_review: 1, queued: 2 };
+		out.sort((a, b) => {
+			const oa = order[a.state] ?? 3;
+			const ob = order[b.state] ?? 3;
+			if (oa !== ob) return oa - ob;
+			return b.createdAt - a.createdAt;
+		});
+		return out;
+	}
+
+	/** 返回已持久化到本地的已结单/停止任务历史（最新在前）。 */
+	taskHistory(limit = 200): TaskHistoryRecord[] {
+		return readTaskHistory(this.paths, limit).reverse();
 	}
 
 	/** 计算每个处于 waiting 状态的角色正在等待的目标成员名列表（供可视化视图弱提示与等待连线使用）。 */

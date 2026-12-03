@@ -15,7 +15,7 @@ import { createPalette, type ViewThemeLike } from "./palette.js";
 import { renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
-import type { TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
+import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
 
 const ANIM_FRAME_MS = 50; // ~20fps（有动画或流式输出时）
 const IDLE_THROTTLE_MS = 100; // ~10fps（静止时事件触发刷新上限）
@@ -168,6 +168,11 @@ export class StewardViewComponent implements Component {
 	private detailId: string | undefined;
 	private detailScroll = 0;
 	private showHelp = false;
+	private tasksOpen = false;
+	private tasksTab: TasksTab = "inflight";
+	private tasksCursor = 0;
+	private tasksDetailOpen = false;
+	private tasksDetailScroll = 0;
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
 
@@ -277,6 +282,11 @@ export class StewardViewComponent implements Component {
 			detailId: this.detailId,
 			detailScroll: this.detailScroll,
 			showHelp: this.showHelp,
+			tasksOpen: this.tasksOpen,
+			tasksTab: this.tasksTab,
+			tasksCursor: this.tasksCursor,
+			tasksDetailOpen: this.tasksDetailOpen,
+			tasksDetailScroll: this.tasksDetailScroll,
 			filter: this.feed.prefs.filter,
 			timelineMode: this.feed.prefs.timelineMode,
 			timelineCursor: this.feed.prefs.timelineCursor,
@@ -292,7 +302,8 @@ export class StewardViewComponent implements Component {
 			this.feed.hasActiveEffects(now) ||
 			hasRunningMember ||
 			snapshot.boss.state === "waiting" ||
-			snapshot.recalls.length > 0;
+			snapshot.recalls.length > 0 ||
+			(this.tasksOpen && this.tasksTab === "inflight" && snapshot.tasks.length > 0);
 		if (needsLoop && !this.disposed && !this.timer) {
 			const delay = this.animator.hasActive || arrows.length > 0 || snapshot.boss.state === "running" ? ANIM_FRAME_MS : 250;
 			this.timer = setTimeout(() => {
@@ -320,7 +331,34 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 
+		if (data === "k" || data === "K") {
+			this.tasksOpen = !this.tasksOpen;
+			this.tasksDetailOpen = false;
+			this.tasksDetailScroll = 0;
+			if (this.tasksOpen) {
+				this.detailId = undefined;
+				this.detailScroll = 0;
+			}
+			this.tui.requestRender();
+			return;
+		}
+
 		if (matchesKey(data, "escape") || data === "q" || data === "Q") {
+			if (this.tasksOpen) {
+				if (this.tasksDetailOpen) {
+					this.tasksDetailOpen = false;
+					this.tasksDetailScroll = 0;
+					this.tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, "escape")) {
+					this.tasksOpen = false;
+					this.tui.requestRender();
+					return;
+				}
+				this.onClose();
+				return;
+			}
 			if (this.detailId) {
 				this.detailId = undefined;
 				this.detailScroll = 0;
@@ -328,6 +366,11 @@ export class StewardViewComponent implements Component {
 				return;
 			}
 			this.onClose();
+			return;
+		}
+
+		if (this.tasksOpen) {
+			this.handleTasksInput(data);
 			return;
 		}
 
@@ -450,7 +493,14 @@ export class StewardViewComponent implements Component {
 		if (event.type === "wheel") {
 			const delta = event.wheelDelta ?? 0;
 			if (delta !== 0) {
-				if (this.detailId) {
+				if (this.tasksOpen) {
+					if (this.tasksDetailOpen) {
+						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - delta);
+					} else {
+						const maxIdx = Math.max(0, this.currentTasksCount() - 1);
+						this.tasksCursor = Math.max(0, Math.min(maxIdx, this.tasksCursor + (delta > 0 ? 1 : -1)));
+					}
+				} else if (this.detailId) {
 					this.detailScroll = Math.max(0, this.detailScroll - delta);
 				} else {
 					this.feed.prefs.scrollY = Math.max(0, Math.min(this.lastLayout.maxScrollY, this.feed.prefs.scrollY + delta));
@@ -491,6 +541,80 @@ export class StewardViewComponent implements Component {
 			this.tui.requestRender();
 		} else if (matchesKey(data, "pageDown")) {
 			this.detailScroll = Math.max(0, this.detailScroll - 8);
+			this.tui.requestRender();
+		}
+	}
+
+	private currentTasksCount(): number {
+		if (!this.lastSnapshot) return 0;
+		return this.tasksTab === "inflight" ? this.lastSnapshot.tasks.length : this.lastSnapshot.taskHistory.length;
+	}
+
+	private handleTasksInput(data: string): void {
+		if (this.tasksDetailOpen) {
+			if (matchesKey(data, "up")) {
+				this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - 1);
+				this.tui.requestRender();
+			} else if (matchesKey(data, "down")) {
+				this.tasksDetailScroll += 1;
+				this.tui.requestRender();
+			} else if (matchesKey(data, "pageUp")) {
+				this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - 6);
+				this.tui.requestRender();
+			} else if (matchesKey(data, "pageDown")) {
+				this.tasksDetailScroll += 6;
+				this.tui.requestRender();
+			} else if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+				this.tasksDetailOpen = false;
+				this.tasksDetailScroll = 0;
+				this.tui.requestRender();
+			}
+			return;
+		}
+
+		if (matchesKey(data, "tab") || matchesKey(data, "shift+tab") || matchesKey(data, "left") || matchesKey(data, "right")) {
+			this.tasksTab = this.tasksTab === "inflight" ? "history" : "inflight";
+			this.tasksCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (data === "1") {
+			this.tasksTab = "inflight";
+			this.tasksCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (data === "2") {
+			this.tasksTab = "history";
+			this.tasksCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		const count = this.currentTasksCount();
+		const maxIdx = Math.max(0, count - 1);
+		if (matchesKey(data, "up")) {
+			this.tasksCursor = Math.max(0, this.tasksCursor - 1);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "down")) {
+			this.tasksCursor = Math.min(maxIdx, this.tasksCursor + 1);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "pageUp")) {
+			this.tasksCursor = Math.max(0, this.tasksCursor - 6);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "pageDown")) {
+			this.tasksCursor = Math.min(maxIdx, this.tasksCursor + 6);
+			this.tui.requestRender();
+			return;
+		}
+		if ((matchesKey(data, "enter") || matchesKey(data, "return")) && count > 0) {
+			this.tasksDetailOpen = true;
+			this.tasksDetailScroll = 0;
 			this.tui.requestRender();
 		}
 	}

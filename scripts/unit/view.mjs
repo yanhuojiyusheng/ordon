@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	DEFAULT_CONFIG,
@@ -867,4 +867,263 @@ await check("view/hydrate-member：重启从成员 session jsonl 恢复最近输
 		diskStatus.recent === undefined && diskStatus.preview === undefined && diskStatus.lastText === undefined && diskStatus.currentTool === undefined,
 		`status json 必须保持 M13 脱敏：${JSON.stringify(diskStatus)}`,
 	);
+});
+
+await check("view/tasks-persistence：在途任务与结单/停止历史跨重启留存并保留派活流向", async () => {
+	const { dir, paths } = freshProject("view-tasks-persist");
+	const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-tasks-1", deliverToBoss: () => {} });
+	rt1.pool.insert = async () => "";
+	rt1.pool.say = async () => {};
+	rt1.pool.abort = async () => {};
+	rt1.pool.runTask = async () => ({ status: "done", text: "任务交付内容" });
+
+	hireMembers(rt1.team, paths, [
+		{ name: "m1", codename: "承远", role: "manager", department: "core" },
+		{ name: "w1", codename: "小满", role: "worker", department: "core" },
+	]);
+	saveTeam(paths, rt1.team);
+	rt1.reload();
+	rt1.restoreDraft(
+		{
+			task: "任务追踪持久化回归",
+			members: [],
+			steps: [{ id: "S1", title: "验证持久化", owner: "m1", status: "pending" }],
+		},
+		"confirmed",
+		"任务追踪持久化回归",
+	);
+
+	try {
+		rt1.start();
+		// 1) m1 → w1 派发并等待回执，完成验收结单（done）。
+		const tDone = await rt1.createTask("w1", "修复任务历史记录", "m1");
+		await rt1.taskPromises.get(tDone.taskId);
+		const finDone = await rt1.finishTask("m1", tDone.taskId, { outcome: "done", summary: "小满已完成修改" });
+		assert(finDone.ok, `m1 验收结单应成功：${finDone.message}`);
+
+		// 2) boss → m1 派发并保持在途，再造一个已入账但未结单的任务验证手动 stopWork 落盘历史。
+		let holdM1;
+		const gate = new Promise((r) => {
+			holdM1 = r;
+		});
+		rt1.pool.runTask = async (member) => {
+			if (member === "m1") {
+				await gate;
+				return { status: "done", text: "统筹完毕" };
+			}
+			return { status: "done", text: "ok" };
+		};
+		const tInFlight = await rt1.createTask("m1", "统筹前端测试", "boss");
+		await new Promise((r) => setTimeout(r, 20));
+		const liveList = rt1.inFlightTasks();
+		const liveM1 = liveList.find((item) => item.taskId === tInFlight.taskId);
+		assert(
+			liveM1 && liveM1.assigner === "boss" && liveM1.assignerLabel === "boss" && liveM1.target === "m1" && liveM1.targetLabel === "承远",
+			`在途任务应准确记录派活人 → 执行人：${JSON.stringify(liveM1)}`,
+		);
+
+		// 3) 模拟进程重启：关掉 rt1 并用同一项目目录重启 rt2，核对在途与历史均保留在本地。
+		holdM1();
+		await rt1.taskPromises.get(tInFlight.taskId);
+		await rt1.stopAndWait();
+
+		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-tasks-2", deliverToBoss: () => {} });
+		rt2.pool.insert = async () => "";
+		rt2.pool.say = async () => {};
+		rt2.pool.abort = async () => {};
+		try {
+			rt2.start();
+			const afterRestartInFlight = rt2.inFlightTasks();
+			assert(
+				afterRestartInFlight.some((t) => t.taskId === tInFlight.taskId && t.assigner === "boss" && t.target === "m1"),
+				`重启后在途/待验收任务仍应从 tasks.json 恢复：${JSON.stringify(afterRestartInFlight)}`,
+			);
+
+			const history = rt2.taskHistory();
+			const doneHist = history.find((h) => h.taskId === tDone.taskId);
+			assert(
+				doneHist &&
+					doneHist.assigner === "m1" &&
+					doneHist.assignerLabel === "承远" &&
+					doneHist.target === "w1" &&
+					doneHist.targetLabel === "小满" &&
+					doneHist.outcome === "done" &&
+					doneHist.summary === "小满已完成修改",
+				`重启后应从 task-history.jsonl 读回完整历史：${JSON.stringify(doneHist)}`,
+			);
+
+			// 验证手动 stopWork 也会将正在运行（active）的任务计入 stopped 历史。
+			let holdM1Stop;
+			const gate2 = new Promise((r) => {
+				holdM1Stop = r;
+			});
+			rt2.pool.abort = async () => {
+				holdM1Stop?.();
+			};
+			rt2.pool.runTask = async () => {
+				await gate2;
+				return { status: "failed", text: "", error: "aborted" };
+			};
+			const tStopped = await rt2.createTask("m1", "巡检日志目录", "boss");
+			await new Promise((r) => setTimeout(r, 20));
+			const stopRes = await rt2.stopWork("m1");
+			assert(stopRes.ok, `stopWork 应成功：${stopRes.message}`);
+			const stoppedHist = rt2.taskHistory().find((h) => h.taskId === tStopped.taskId);
+			assert(
+				stoppedHist && stoppedHist.outcome === "stopped" && stoppedHist.assignerLabel === "boss" && stoppedHist.targetLabel === "承远",
+				`stopWork 停止的任务应落盘为 stopped 历史：${JSON.stringify(stoppedHist)}`,
+			);
+		} finally {
+			await rt2.stopAndWait();
+		}
+	} finally {
+		await rt1.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("view/tasks-panel：k 键任务面板展示在途与历史、切换标签、详情查看与全尺寸渲染约束", () => {
+	const feed = new ViewFeed();
+	const team = makeTeamFixture(1, 2);
+	team.members.m1.codename = "承远";
+	team.members.w1_1.codename = "小满";
+	const now = 50_000;
+	const source = {
+		...makeSnapshotSource(team),
+		inFlightTasks: () => [
+			{
+				taskId: "t-run-1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "m1",
+				targetLabel: "承远",
+				department: "dept1",
+				state: "active",
+				text: "核查模块 A 的边界情况并补充测试",
+				createdAt: 40_000,
+				startedAt: 42_000,
+				worktreeBranch: "steward/t-run-1",
+			},
+			{
+				taskId: "t-wait-2",
+				assigner: "m1",
+				assignerLabel: "承远",
+				target: "w1_1",
+				targetLabel: "小满",
+				department: "dept1",
+				state: "pending_review",
+				text: "提交登录表单样式修复",
+				createdAt: 35_000,
+				reportedDone: true,
+				lastReportText: "已修好按钮对齐",
+			},
+		],
+		taskHistory: () => [
+			{
+				version: 1,
+				taskId: "t-hist-9",
+				assigner: "m1",
+				assignerLabel: "承远",
+				target: "w1_1",
+				targetLabel: "小满",
+				department: "dept1",
+				text: "重构主题配色逻辑",
+				outcome: "done",
+				createdAt: 10_000,
+				finishedAt: 25_000,
+				durationMs: 15_000,
+				closedBy: "m1",
+				closedByLabel: "承远",
+				summary: "颜色校验全部通过",
+			},
+		],
+	};
+
+	const snapshot = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now });
+	assert(snapshot.tasks.length === 2 && snapshot.taskHistory.length === 1, "快照应携带在途与历史任务");
+
+	// 全尺寸渲染不越界（wide / standard / compact / list），涵盖列表态与详情态。
+	const palette = createPalette(fakeTheme("dark"), false);
+	for (const [label, w, h] of [["wide", 130, 38], ["standard", 100, 30], ["compact", 70, 22], ["list", 46, 16]]) {
+		const layout = computeLayout(snapshot, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
+		for (const state of [
+			{
+				now, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
+				tasksOpen: true, tasksTab: "inflight", tasksCursor: 0, tasksDetailOpen: false,
+				filter: "all", timelineMode: "compact", timelineCursor: 0, arrows: [],
+			},
+			{
+				now, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
+				tasksOpen: true, tasksTab: "history", tasksCursor: 0, tasksDetailOpen: true, tasksDetailScroll: 0,
+				filter: "all", timelineMode: "compact", timelineCursor: 0, arrows: [],
+			},
+		]) {
+			const lines = renderViewLines(snapshot, layout, palette, state);
+			assert(lines.length === h, `${label} 任务面板行数应严格等于 ${h}，实际 ${lines.length}`);
+			for (let i = 0; i < lines.length; i++) {
+				assert(visibleWidth(lines[i]) === w, `${label} 任务面板第 ${i} 行宽度应为 ${w}，实际 ${visibleWidth(lines[i])}`);
+			}
+		}
+	}
+
+	// StewardViewComponent 交互闭环：k 打开 → 看在途流向 → Tab 切历史 → Enter 进详情 → Esc 逐层返回。
+	let closed = false;
+	const fakeTui = { terminal: { rows: 32, columns: 110 }, requestRender() {} };
+	const comp = new StewardViewComponent(
+		fakeTui,
+		fakeTheme("dark"),
+		feed,
+		{
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false }),
+		},
+		[],
+		() => {
+			closed = true;
+		},
+	);
+	try {
+		const mainPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(mainPlain.includes("k 任务(2)") && mainPlain.includes("在途 2"), `主图顶/底栏应展示在途任务计数：${mainPlain}`);
+
+		comp.handleInput("k");
+		const inflightPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(
+			inflightPlain.includes("[1] 在途任务 (2)") &&
+				inflightPlain.includes("boss → 承远") &&
+				inflightPlain.includes("承远 → 小满") &&
+				inflightPlain.includes("t-run-1"),
+			`在途标签应展示「派活人 → 执行人」与工单号：${inflightPlain}`,
+		);
+
+		comp.handleInput("\t");
+		const historyPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(
+			historyPlain.includes("[2] 历史任务 (1)") &&
+				historyPlain.includes("承远 → 小满") &&
+				historyPlain.includes("t-hist-9") &&
+				historyPlain.includes("颜色校验全部通过"),
+			`历史标签应展示已持久化历史记录：${historyPlain}`,
+		);
+
+		comp.handleInput("\r");
+		const detailPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(
+			detailPlain.includes("任务详情") &&
+				detailPlain.includes("派活流向：承远 (m1) → 小满 (w1_1)") &&
+				detailPlain.includes("重构主题配色逻辑") &&
+				detailPlain.includes("颜色校验全部通过"),
+			`任务详情应展示完整流向与摘要：${detailPlain}`,
+		);
+
+		comp.handleInput("\x1b"); // 详情 → 任务列表
+		comp.handleInput("\x1b"); // 任务列表 → 主图
+		assert(!closed, "逐层 Esc 回到主图时不应直接关闭视图");
+		const backPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(!backPlain.includes("[1] 在途任务 (2)"), "关闭任务面板后应回到主图");
+	} finally {
+		comp.dispose();
+	}
 });

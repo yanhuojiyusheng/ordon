@@ -7,6 +7,8 @@ import type {
 	RecallView,
 	ViewLink,
 	ViewSnapshot,
+	ViewTaskHistoryItem,
+	ViewTaskItem,
 } from "./types.js";
 
 /** 从运行时读取可视化快照所需的窄接口（方便单测直接构造桩）。 */
@@ -21,6 +23,8 @@ export interface SnapshotSource {
 	recalls(): RecallView[];
 	worktreeBranches(): Map<string, string>;
 	pendingTasks(): Map<string, { target: string; text: string; assigner?: string }>;
+	inFlightTasks?(): ViewTaskItem[];
+	taskHistory?(): ViewTaskHistoryItem[];
 	waitingTargets?(): Map<string, string[]>;
 	resolveMemberModel?(member: Member): { model?: string; thinkingLevel?: string };
 	reload(): void;
@@ -226,6 +230,37 @@ export function buildViewSnapshot(
 		? bossWaitTargets.map((id) => team.members[id]?.codename || id)
 		: undefined;
 
+	const tasks: ViewTaskItem[] = source.inFlightTasks
+		? source.inFlightTasks()
+		: [...pendingTasks.entries()].map(([taskId, job]) => {
+				const st = statuses.get(job.target);
+				const assigner = job.assigner || "boss";
+				const assignerLabel =
+					assigner === "boss"
+						? "boss"
+						: assigner === "user"
+							? "用户"
+							: team.members[assigner]?.codename || assigner;
+				const targetMember = team.members[job.target];
+				const worktreeBranch = worktrees.get(taskId);
+				const isActive = st?.taskId === taskId && (st.state === "running" || st.state === "waiting" || st.state === "stuck");
+				const startedAt = isActive ? st?.runStartedAt : undefined;
+				return {
+					taskId,
+					assigner,
+					assignerLabel,
+					target: job.target,
+					targetLabel: targetMember?.codename || job.target,
+					department: targetMember?.department ?? "",
+					state: isActive ? "active" : "queued",
+					text: job.text,
+					createdAt: startedAt ?? st?.lastEventAt ?? now,
+					...(startedAt !== undefined ? { startedAt } : {}),
+					...(worktreeBranch ? { worktreeBranch } : {}),
+				};
+			});
+	const taskHistory: ViewTaskHistoryItem[] = source.taskHistory?.() ?? [];
+
 	return {
 		project: basename(source.cwd) || source.cwd,
 		...(source.currentTask ? { taskTitle: source.currentTask } : {}),
@@ -241,6 +276,8 @@ export function buildViewSnapshot(
 		transitions: feed.activeTransitions(now),
 		waitingLinks,
 		assignLinks,
+		tasks,
+		taskHistory,
 		unreadWhileClosed: feed.unreadWhileClosed,
 	};
 }

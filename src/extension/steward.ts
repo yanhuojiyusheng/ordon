@@ -466,6 +466,8 @@ export default function (pi: ExtensionAPI) {
 		recalls: () => rt.recalls(),
 		worktreeBranches: () => new Map(rt.worktreeList().map((rec) => [rec.taskId, rec.branch])),
 		pendingTasks: () => rt.pendingTaskSummaries(),
+		inFlightTasks: () => rt.inFlightTasks(),
+		taskHistory: () => rt.taskHistory(),
 		waitingTargets: () => rt.waitingTargetsMap(),
 		resolveMemberModel: (member) => rt.resolvedModelOf(member),
 		reload: () => {
