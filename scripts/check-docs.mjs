@@ -379,8 +379,8 @@ check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	const team = read("src/team/team.ts");
 	assert(/直属 boss/.test(team) || /member\.department = ""/.test(team), "restoreMember 要能把归属清成直属 boss");
 	const runtime = readRuntimeBundle();
-	assert(/if \(options\.department\) \{[\s\S]{0,400}?this\.(?:host\.)?team\.departments\.push\(/.test(runtime), "只有整部门召回才先把部门壳子立起来");
-	assert(/restoreMember\(this\.(?:host\.)?team, entry\)/.test(runtime), "人还是逐个 restoreMember 放回去");
+	assert(/if \(options\.department\) \{[\s\S]{0,400}?disk\.departments\.push\(/.test(runtime), "只有整部门召回才先把部门壳子立起来");
+	assert(/restoreMember\(disk, entry\)/.test(runtime), "人还是逐个 restoreMember 放回去");
 	assert(/原部门未恢复，现在直属 boss/.test(runtime), "召回结论要说清直属 boss");
 	assert(readme.includes("原部门已解散的话，人回「直属 boss」"), "README 要写这条规则");
 	assert(read("docs/DESIGN.md").includes("直属 boss"), "DESIGN 要写这条规则");

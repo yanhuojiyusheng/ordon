@@ -17,6 +17,7 @@ import {
 	assert,
 	check,
 	freshProject,
+	handoverModule,
 	hireMembers,
 	load,
 	loadTeam,
@@ -1073,6 +1074,130 @@ await check("并发：解散空部门撞上 stale 写，回执不得假成功，
 		// 收尾后内存与磁盘必须一致（不许半写）。
 		assert(!runtime.team.departments.some((dept) => dept.name === "空营"), `内存里部门也必须没了：${runtime.team.departments.map((d) => d.name).join(",")}`);
 		assert(runtime.team.members.x9 !== undefined, "并发方加的人不许丢");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- FIX-4：召回 / 建部 / 补任的锁内提交
+// 缺陷：这三个入口都是「先改内存、再 `save()`」，一旦别的前台在这中间提交过一次（revision 推高），
+// `saveTeam()` 就以盘上版本为准做 stale 合并 —— 召回被盘上的 tombstone 反向删掉，建部/补任的
+// 角色与部门索引被旧值盖回。三条用例都在「入口读完内存、真正写盘之前」注入一次真实落盘。
+
+await check("并发：召回撞上别的前台落盘，内存与盘上都必须真的召回（旧实现被 tombstone 反向吞掉）", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths, team } = freshProject("roster-recall-race");
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "阿一", role: "worker", department: "" },
+		{ name: "w2", codename: "阿二", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		const fired = await runtime.fire(["w2"]);
+		assert(fired.ok, fired.message);
+		const revisionBefore = loadTeam(paths).revision ?? 0;
+		let revisionAfterInject = 0;
+		injectAfterReload(runtime, () => {
+			// 并发方：锁内重读、结算 w1 的 usage 并落盘 —— revision 一定推过 recall 手里那份快照。
+			concurrentWrite(paths, (disk) => {
+				disk.members.w1.usage = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 };
+			});
+			revisionAfterInject = loadTeam(paths).revision ?? 0;
+		});
+		const out = await runtime.recall("w2");
+		assert(out.ok, out.message);
+		assert(revisionAfterInject > revisionBefore, `并发注入必须先把 revision 推高：${revisionBefore} → ${revisionAfterInject}`);
+		// ① 内存：成员必须在岗（旧实现在这里就被 stale 合并的 tombstone 反向删掉）。
+		assert(runtime.team.members.w2 !== undefined, `内存里应已召回 w2，实际 members=${Object.keys(runtime.team.members).join(",")}`);
+		assert(runtime.team.members.w2.generation === 1, "召回应保留原代次");
+		// ② 盘上：成员真的在岗。
+		const disk = loadTeam(paths);
+		assert(disk.members.w2 !== undefined, `盘上应已召回 w2，实际 members=${Object.keys(disk.members).join(",")}`);
+		assert(disk.members.w1.usage?.total === 3, "并发方写的 usage 不能被召回覆盖掉");
+		// ③ 盘上不能残留召回窗口/墓碑。
+		assert(!(disk.recalls ?? []).some((entry) => entry.name === "w2"), `盘上 recalls 仍有 w2 残留：${JSON.stringify((disk.recalls ?? []).map((entry) => entry.name))}`);
+		assert(disk.tombstones?.w2 === undefined, `盘上 tombstones 仍有 w2 残留：${JSON.stringify(disk.tombstones)}`);
+		// ④ 重启语义：重新读盘仍是「离岗 → 召回后的在岗态」。
+		const restarted = loadTeam(paths);
+		assert(restarted.members.w2 !== undefined && restarted.members.w2.generation === 1, "重启后 w2 必须在岗且同代");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("并发：建部撞上别的前台落盘，部门与部长角色必须真落盘", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths, team } = freshProject("roster-dept-race");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.rebindRole = async () => {};
+	try {
+		const revisionBefore = loadTeam(paths).revision ?? 0;
+		let revisionAfterInject = 0;
+		injectAfterReload(runtime, () => {
+			concurrentWrite(paths, (disk) => {
+				hireMembers(disk, paths, [{ name: "x9", codename: "阿叉", role: "worker", department: "" }]);
+			});
+			revisionAfterInject = loadTeam(paths).revision ?? 0;
+		});
+		const out = await runtime.createDepartment("docs", "w1");
+		assert(out.ok, out.message);
+		assert(revisionAfterInject > revisionBefore, `并发注入必须先把 revision 推高：${revisionBefore} → ${revisionAfterInject}`);
+		const disk = loadTeam(paths);
+		const dept = disk.departments.find((entry) => entry.name === "docs");
+		assert(dept !== undefined, `盘上应真的建出 docs，实际：${disk.departments.map((entry) => entry.name).join(",")}`);
+		assert(dept.manager === "w1", `盘上 docs 的部长应是 w1，实际：${dept.manager || "(空)"}`);
+		assert(dept.members.includes("w1"), `盘上 docs 成员应是 w1，实际：${dept.members.join(",")}`);
+		assert(disk.members.w1.role === "manager", `盘上 w1 角色应是 manager，实际：${disk.members.w1.role}`);
+		assert(disk.members.w1.department === "docs", `盘上 w1 应归属 docs，实际：${disk.members.w1.department}`);
+		assert(disk.members.x9 !== undefined, "并发方新增成员不能丢");
+		assert(runtime.team.departments.find((entry) => entry.name === "docs")?.manager === "w1", "内存里 docs 部长也应是 w1");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("并发：换部长撞上别的前台落盘，盘上 dept.manager 必须已换且旧部长移交记录不变", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths, team } = freshProject("roster-appoint-race");
+	hireMembers(team, paths, [
+		{ name: "m0", codename: "阿零", role: "manager", department: "docs" },
+		{ name: "m1", codename: "阿一", role: "worker", department: "docs" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.rebindRole = async () => {};
+	runtime.pool.insert = async () => "";
+	try {
+		// 先让原部长离任：既留下真实的移交记录（vacated），也让 docs 处于待补任状态。
+		const fired = await runtime.fire(["m0"]);
+		assert(fired.ok, fired.message);
+		const vacatedBefore = JSON.stringify(handoverModule.loadHandover(paths).departments.docs?.vacated ?? {});
+		assert(vacatedBefore.includes("m0"), `前置：原部长离任应留下 vacated 记录，实际：${vacatedBefore}`);
+		const revisionBefore = loadTeam(paths).revision ?? 0;
+		let revisionAfterInject = 0;
+		injectAfterReload(runtime, () => {
+			concurrentWrite(paths, (disk) => {
+				disk.members.m1.usage = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 };
+			});
+			revisionAfterInject = loadTeam(paths).revision ?? 0;
+		});
+		const out = await runtime.appointManager("docs", "m1");
+		assert(out.ok, out.message);
+		assert(revisionAfterInject > revisionBefore, `并发注入必须先把 revision 推高：${revisionBefore} → ${revisionAfterInject}`);
+		const disk = loadTeam(paths);
+		const dept = disk.departments.find((entry) => entry.name === "docs");
+		assert(dept?.manager === "m1", `盘上 docs 的部长应换成 m1，实际：${dept?.manager || "(空)"}`);
+		assert(disk.members.m1.role === "manager", `盘上 m1 应是 manager，实际：${disk.members.m1.role}`);
+		assert(disk.members.m1.department === "docs", `盘上 m1 应归属 docs，实际：${disk.members.m1.department}`);
+		assert(disk.members.m1.usage?.total === 3, "并发方写的 usage 不能被补任覆盖");
+		const vacatedAfter = JSON.stringify(handoverModule.loadHandover(paths).departments.docs?.vacated ?? {});
+		assert(vacatedAfter === vacatedBefore, `旧部长移交记录不应被补任改写：${vacatedBefore} → ${vacatedAfter}`);
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });

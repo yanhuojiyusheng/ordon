@@ -98,15 +98,23 @@ export class RosterController {
 	async createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string; department?: string }> {
 		this.host.reload();
 		try {
-			const resolvedManager = locate(this.host.team, manager)?.name ?? manager;
-			const dept = createDepartmentEntry(this.host.team, this.host.paths, { name, manager: resolvedManager });
-			this.host.save();
-			const warning = await this.host.rebind(dept.manager);
+			const paths = this.host.paths;
+			let deptName = "";
+			let deptManager = "";
+			// 锁内重读最新花名册再建部：不能把意图写进内存后交给 `save()` 走 `mergeTeam` 的陈旧合并
+			// （盘上更新的那份会把刚建好的部门角色/成员盖回去）。
+			this.commitRosterChange((disk) => {
+				const resolvedManager = locate(disk, manager)?.name ?? manager;
+				const dept = createDepartmentEntry(disk, paths, { name, manager: resolvedManager });
+				deptName = dept.name;
+				deptManager = dept.manager;
+			});
+			const warning = await this.host.rebind(deptManager);
 			this.host.onChange();
 			return {
 				ok: true,
-				message: `已建部门「${dept.name}」，部长 ${this.host.codenameOf(dept.manager)}(${dept.manager})。${warning}`,
-				department: dept.name,
+				message: `已建部门「${deptName}」，部长 ${this.host.codenameOf(deptManager)}(${deptManager})。${warning}`,
+				department: deptName,
 			};
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
@@ -116,18 +124,27 @@ export class RosterController {
 	async appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }> {
 		this.host.reload();
 		try {
-			const resolvedManager = locate(this.host.team, manager)?.name ?? manager;
-			const { dept, previous } = appointManager(this.host.team, this.host.paths, department, resolvedManager);
-			this.host.save();
+			const paths = this.host.paths;
+			let deptName = "";
+			let deptManager = "";
+			let previous: string | undefined;
+			// 同建部：换部长也要在锁内基于最新花名册执行，否则新旧角色会被 stale 合并反向盖回。
+			this.commitRosterChange((disk) => {
+				const resolvedManager = locate(disk, manager)?.name ?? manager;
+				const result = appointManager(disk, paths, department, resolvedManager);
+				deptName = result.dept.name;
+				deptManager = result.dept.manager;
+				previous = result.previous;
+			});
 			const warnings = await Promise.all(
-				[dept.manager, previous].filter((name): name is string => Boolean(name)).map((name) => this.host.rebind(name)),
+				[deptManager, previous].filter((name): name is string => Boolean(name)).map((name) => this.host.rebind(name)),
 			);
-			const delivered = warnings[0] ? 0 : await this.deliverHandover(dept.name);
-			const summary = this.handoverSummary(dept.name, delivered);
+			const delivered = warnings[0] ? 0 : await this.deliverHandover(deptName);
+			const summary = this.handoverSummary(deptName, delivered);
 			this.host.onChange();
 			return {
 				ok: true,
-				message: `「${dept.name}」的部长已换成 ${this.host.codenameOf(dept.manager)}(${dept.manager})。${warnings.join("")}${summary}`,
+				message: `「${deptName}」的部长已换成 ${this.host.codenameOf(deptManager)}(${deptManager})。${warnings.join("")}${summary}`,
 			};
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
@@ -1051,47 +1068,83 @@ export class RosterController {
 		}).catch((error: Error) => ({ ok: false, message: error.message }));
 	}
 
+	/**
+	 * `recall()` 的锁内提交：与 `commitRosterChange` 同构（锁内重读最新花名册、锁外同步内存），
+	 * 但**写盘时机交给 `apply`**。
+	 *
+	 * 召回有两类结局都要与读到的同一份 disk 一起落盘：真的把成员放回去，以及「这次没召回成功、
+	 * 但逾期记录被清理了」。所以不能套用 `commitRosterChange` 的「apply 之后无条件 saveTeamNow」，
+	 * 也不能把逾期清理留在锁外再单独 `save()` —— 那正是被 `mergeTeam` stale 合并反向吞掉的窗口。
+	 *
+	 * `apply` 抛错即整次放弃（锁内尚未写盘），锁外不同步内存；锁内**必须**只调同步代码。
+	 */
+	private commitRecall(apply: (disk: Team) => void): void {
+		const paths = this.host.paths;
+		const next = withStateLock(paths, () => {
+			const disk = loadTeam(paths);
+			apply(disk);
+			return disk;
+		});
+		Object.assign(this.host.team, next);
+		this.host.markRosterSaved();
+	}
+
 	async recall(target: string, options: { department?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
 		this.host.reload();
-		const expired = expireRecalls(this.host.team);
-		if (expired.length > 0) this.host.save();
-		const wanted = options.department
-			? recallsOf(this.host.team).filter((entry) => (entry.member.department ?? "") === target)
-			: recallsOf(this.host.team).filter((entry) => entry.name === target || entry.member.codename === target);
-		if (wanted.length === 0) {
-			const why = expired.length > 0 ? `（${expired.map((e) => e.name).join("、")} 的 ${Math.round(RECALL_WINDOW_MS / 60000)} 分钟窗口已过，已自动离职）` : "";
-			return { ok: false, message: `没有可召回的成员「${target}」${why}` };
-		}
-		const active = Object.keys(this.host.team.members).length;
-		if (active + wanted.length > this.host.config.maxTeamSize) {
-			return { ok: false, message: `召回会超过在岗硬上限 ${this.host.config.maxTeamSize}（现在 ${active}，要召回 ${wanted.length}）` };
-		}
+		const paths = this.host.paths;
+		const maxTeamSize = this.host.config.maxTeamSize;
+		let failure: string | undefined;
 		const restored: Member[] = [];
-		if (options.department) {
-			const names = [...new Set(wanted.map((entry) => entry.member.department ?? "").filter(Boolean))];
-			for (const name of names) {
-				reviveDepartment(this.host.team, name);
-				if (!this.host.team.departments.some((dept) => dept.name === name)) {
-					this.host.team.departments.push({ name, manager: "", members: [] });
+		try {
+			this.commitRecall((disk) => {
+				// 逾期清理、预算校验、放回成员、会话文件重算、写盘全在同一把锁内对同一份最新花名册完成：
+				// 先改内存再 `save()` 会走 stale 合并，盘上的 tombstone 会把刚召回的人反向删掉。
+				const expired = expireRecalls(disk);
+				const wanted = options.department
+					? recallsOf(disk).filter((entry) => (entry.member.department ?? "") === target)
+					: recallsOf(disk).filter((entry) => entry.name === target || entry.member.codename === target);
+				if (wanted.length === 0) {
+					const why =
+						expired.length > 0
+							? `（${expired.map((e) => e.name).join("、")} 的 ${Math.round(RECALL_WINDOW_MS / 60000)} 分钟窗口已过，已自动离职）`
+							: "";
+					failure = `没有可召回的成员「${target}」${why}`;
+					// 逾期归档本身是真实变更：这次召回没成功也要落盘（原有行为）。
+					if (expired.length > 0) saveTeamNow(paths, disk);
+					return;
 				}
-			}
+				const active = Object.keys(disk.members).length;
+				if (active + wanted.length > maxTeamSize) {
+					failure = `召回会超过在岗硬上限 ${maxTeamSize}（现在 ${active}，要召回 ${wanted.length}）`;
+					if (expired.length > 0) saveTeamNow(paths, disk);
+					return;
+				}
+				if (options.department) {
+					const names = [...new Set(wanted.map((entry) => entry.member.department ?? "").filter(Boolean))];
+					for (const name of names) {
+						reviveDepartment(disk, name);
+						if (!disk.departments.some((dept) => dept.name === name)) {
+							disk.departments.push({ name, manager: "", members: [] });
+						}
+					}
+				}
+				const ordered = [...wanted].sort((a, b) => Number(b.member.role === "manager") - Number(a.member.role === "manager"));
+				for (const entry of ordered) {
+					restored.push(restoreMember(disk, entry));
+				}
+				// 恢复当轮与重启后必须经同一个会话文件：`restoreMember()` 原样继承召回条目里 fire 那一刻的
+				// sessionFile（旧扁平布局），而重启走 `loadTeam()` → `normalizeSessionFiles()` 按现在的花名册重算
+				// 归属。这里不先按同一判定重算一次，恢复当轮写的历史就落在旧扁平文件里，重启后却指向分目录。
+				// 必须对 disk（即将写盘的那份）生效，否则重启后会话文件归属错。
+				for (const member of restored) {
+					member.sessionFile = memberSessionFile(paths, disk, member.name, member.generation ?? 1, member.sessionFile || undefined);
+				}
+				saveTeamNow(paths, disk);
+			});
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
 		}
-		const ordered = [...wanted].sort((a, b) => Number(b.member.role === "manager") - Number(a.member.role === "manager"));
-		for (const entry of ordered) {
-			try {
-				restored.push(restoreMember(this.host.team, entry));
-			} catch (error) {
-				return { ok: false, message: (error as Error).message };
-			}
-		}
-		// 恢复当轮与重启后必须绑同一个会话文件：`restoreMember()` 原样继承召回条目里 fire 那一刻的
-		// sessionFile（旧扁平布局），而重启走 `loadTeam()` → `normalizeSessionFiles()` 按现在的花名册重算
-		// 归属。这里不先按同一判定重算一次，恢复当轮写的历史就落在旧扁平文件里，重启后却指向分目录。
-		// 只调既有判定（9155e4e 定死的口径），不搬旧文件、不猜归属。
-		for (const member of restored) {
-			member.sessionFile = memberSessionFile(this.host.paths, this.host.team, member.name, member.generation ?? 1, member.sessionFile || undefined);
-		}
-		this.host.save();
+		if (failure) return { ok: false, message: failure };
 		for (const member of restored) {
 			this.host.wire(member);
 			this.host.tracker.markAlive(member.name);
