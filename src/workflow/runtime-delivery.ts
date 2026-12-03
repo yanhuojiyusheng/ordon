@@ -18,6 +18,10 @@ import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import { inspectWorktreeValidity } from "./worktree.js";
 
+/** 交付登记的锁内结果：只有 `registered` 才是「锁内确属发件人且已写盘」。 */
+// 登记成功的返回值只带路由需要的字段：锁内那份记录的路由信息（派活人/部门），不搬整行。
+type DoneRegistration = { registered: false } | { registered: true; record: { assigner: string; assignerDepartment?: string } };
+
 /**
  * 协作通信、等待屏障、回执路由与成员事件处理控制器。
  */
@@ -423,30 +427,32 @@ export class DeliveryController {
 		// stale 回退：盘上已无该行 && 快照确属发件人（target 相同）。
 		const staleOwnedTask = isDone && event.taskId && !linkedTask && priorLinkedTask?.target === sender.name ? priorLinkedTask : undefined;
 		const routeTask = linkedTask ?? staleOwnedTask;
-		// 交付登记是否真落盘：只有它成功，本次 done 才算「已登记 / 已结算」。
-		let doneRegistered = false;
+		// 锁内登记成功时拿到的那份路由快照：登记成功后的路由/结算只认它，
+		// 既不回查 reload 前的快照，也不再重读共享内存。它非空就等于「已登记 / 已结算」。
+		let registeredRecord: { assigner: string; assignerDepartment?: string } | undefined;
 		// 未登记的原因：账本没落盘（busy|read|write|callback）或回调什么都没写（no-op）。
 		let unregisteredReason: string | undefined;
 		// done + taskId 无条件走登记：盘上那行已被结单/改派时也必须进到回调里被识破（no-op），
 		// 不能因为「本地看不到这行」就跳过登记、把回执当成已验收发出去。
 		if (isDone && event.taskId) {
 			const doneTaskId = event.taskId;
-			const mutation = this.host.mutateAssignedTasks((tasks, markDirty) => {
+			const mutation = this.host.mutateAssignedTasks((tasks, markDirty): DoneRegistration => {
 				const rec = tasks.get(doneTaskId);
 				// no-op（盘上已无该行 / target 不符）：什么都没写，绝不能被当成「已登记」。
-				if (!rec || rec.target !== sender.name) return false;
+				if (!rec || rec.target !== sender.name) return { registered: false };
 				rec.state = "pending_review";
 				rec.lastReportText = event.text;
 				rec.reportedDone = true;
 				markDirty();
-				return true;
+				// 带上锁内快照：另一前台可能在锁内把 assigner 改掉/改派，路由不能再用 reload 前的 `routeTask`。
+				return { registered: true, record: { assigner: rec.assigner, assignerDepartment: rec.assignerDepartment } };
 			});
 			if (!mutation.applied) {
 				// 账本未落盘：正文照常投递（不能因此吞掉交付），但不能假装「已待验收」——
 				// 不删 concurrent/pending、不清理 tasks.json、不收 wait 屏障、不提示 finish_task。
 				unregisteredReason = mutation.reason;
 				this.host.onWarning(`任务 ${doneTaskId} 的交付登记未落盘（reason=${mutation.reason}），本次 report/done 未登记 / 未结算；正文已照常投递。`);
-			} else if (mutation.value !== true) {
+			} else if (!mutation.value.registered) {
 				// 账本读得到、但这一行已经不在 / target 已改派 / 已被别台结单：回调什么都没写，
 				// `applied: true` 也不代表登记成功。
 				unregisteredReason = "no-op";
@@ -454,7 +460,7 @@ export class DeliveryController {
 					`任务 ${doneTaskId} 的交付未登记：账本上该工单已不存在（已被其他前台结单/取消），或归属已变（target 已改派给别的成员），本次 report/done 未结算；正文仅为交付内容。`,
 				);
 			} else {
-				doneRegistered = true;
+				registeredRecord = mutation.value.record;
 				if (this.host.concurrentTasks.delete(doneTaskId)) {
 					this.host.pending.delete(doneTaskId);
 					if (this.host.options.sessionId) {
@@ -468,15 +474,16 @@ export class DeliveryController {
 				void this.host.syncMemberContext(sender.name, true).catch(() => {});
 			}
 		}
-		// 登记成功时以锁内读到的行为准（可能来自 reload 之后重建的行，快照里没有）。
-		const registeredTask = doneRegistered && event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
-		// 只有「当前行确属发件人」或「stale 但快照确属发件人」才拿快照定路由；否则用登记成功时锁内读到的行兜底。
-		const ledgerTask = taskMatchesSender || staleOwnedTask ? routeTask : registeredTask;
+		// done：成功登记只认锁内那份快照（可能来自 reload 之后重建、assigner 已换的行）。
+		// 未登记时只沿用「确属发件人」的路由快照：stale 回退（行被删）或当前行仍是自己的；
+		// 已被改派的那行不借快照错投。非 done 仍沿用既有语义（当前行确属发件人才拿 reload 后的行定路由）。
+		const ownedRouteSnapshot = routeTask && routeTask.target === sender.name ? routeTask : undefined;
+		const ledgerTask = isDone && event.taskId ? (registeredRecord ?? ownedRouteSnapshot) : taskMatchesSender ? routeTask : undefined;
 		// 结算态只认「锁内 rec.target===sender 且写盘成功」这一权威结果，
 		// 不用 reload 前的 taskMatchesSender 快照做门（行可能在 reload 之后被重建）。
-		const settled = isDone && doneRegistered;
+		const settled = isDone && registeredRecord !== undefined;
 		// 「没关联工单」的既有形态不再有例外：done + taskId 一律要真登记，否则就是未登记。
-		const unregistered = isDone && Boolean(event.taskId) && !doneRegistered;
+		const unregistered = isDone && Boolean(event.taskId) && registeredRecord === undefined;
 		const unregisteredNote = unregistered
 			? `\n[steward] 本回合交付未登记（reason=${unregisteredReason ?? "unknown"}），本次 report/done 未结算，正文仅为交付内容。`
 			: "";

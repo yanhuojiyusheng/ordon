@@ -35,7 +35,12 @@ import {
 	type StoredTask,
 	type TaskStart,
 } from "./task-journal.js";
-import { toRunSnapshot, type TaskStoreMutateOptions, type TaskStoreMutation } from "./task-store.js";
+import {
+	toRunSnapshot,
+	type TaskLedgerUnpersistedReason,
+	type TaskStoreMutateOptions,
+	type TaskStoreMutation,
+} from "./task-store.js";
 import {
 	diffWorkingTreeSnapshot,
 	inspectWorktreeValidity,
@@ -50,6 +55,116 @@ function mentionsIdentifier(text: string, id: string): boolean {
 	if (!id) return false;
 	const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	return new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(text);
+}
+
+/**
+ * 这一轮的 pending 是否已经**真正就绪**：本轮的会话上下文已注入、隔离目录已切好。
+ *
+ * `started` 只代表「准备阶段开始跑」，它在切目录之前就置位；这一段窗口里往成员会话 insert 正文，
+ * 会打进**还没切过去**的那一轮（主目录里跑到一半的回合）。所以正文只能在 `dirReady` 之后投递。
+ * 字段只存内存、不落账本（`runtime-types.ts` 不在本轮改动范围，故用局部类型拓宽）。
+ */
+type PendingWithDir = QueuedTask & { dirReady?: boolean };
+
+/** 一次返工激活的计划：要么把正文并进已存在的未启动 pending，要么新建可恢复的返工 pending。 */
+type ReworkPlan = {
+	pending: QueuedTask;
+	/** 要交给成员的那份正文（`merge` 时是并进旧 pending 的合并正文，并进了活回合则是累加后的正文）。 */
+	prompt: string;
+	/** 隔离返工要切回的 worktree。 */
+	wt?: WorktreeRecord;
+	/** 正文已经并进某条 pending（新建的那条或锁内重取的活 pending）：不再新建入队，只回写正文。 */
+	merge: boolean;
+	/** 本轮只追加正文、置为 defer：账本不动，开跑的那一轮会从 `pending.reworkPrompt` 读到正文。 */
+	appendOnly: boolean;
+	/** 这条工单的报告路径（`queueTask` 失败时要用它回报）。 */
+	reportPath: string;
+};
+
+/**
+ * 返工动作的判定结果：**锁内按当前行**决定到底是哪一种，锁外只执行内存/投递。
+ *
+ * | 情形 | 判定 | 锁内动作 |
+ * | --- | --- | --- |
+ * | R1 全新返工 | `pending_review`（或可重派孤儿）且本进程没有它的 pending | state/reportedDone/generation/run 全写 |
+ * | R2 待启动追加 | `pending_review`、pending 存在未启动、行有 run | 只 `run.reworkPrompt = 合并正文` |
+ * | R2b 待启动但无 run | 同上但行没有 run | 只 `state=active`/`reportedDone=false`，不造 run |
+ * | R3 原轮仍在跑（目录已就绪） | `pending_review`、pending 已启动且 `dirReady` | 只 state/reportedDone，generation/run 不动 |
+ * | R4 隔离切目录 | `active` 且成员不在该 worktree 且本轮未就绪 | 未启动的 pending 才对齐 generation/run，活回合的 run 一律不动 |
+ * | 窗口（任意 kind） | pending 已 `started` 但还没 `dirReady`（见 `PendingWithDir`） | 正文累加进 `pending.reworkPrompt`，并落进 `run.reworkPrompt`（崩溃边界）；判 `defer`，不投递 |
+ * | R5 原地追加 | `active` 且已在该跑的位置（或非隔离） | 锁内什么都不写，根本不进 mutate |
+ * | R6 行没了/归属不符 | 锁内读不到行或 target/assigner 不符 | 不计入成功；全部落这里就 `ok:false` |
+ */
+type ReworkKind = "R1" | "R2" | "R2b" | "R3" | "R4" | "R5" | "R6";
+/**
+ * 锁外怎么把正文送到成员手里 —— 由锁内按「行状态 + pending 绑的目录 + 成员当前目录 + 就绪位」判定，不靠 kind 反推：
+ * 判据只看「这条 pending 有没有驱动者、目录是否就绪」，与成员此刻在哪个目录无关（目录由 `reworkWorktree` 在开跑时自己切）：
+ * `started` 但未 `dirReady` → `defer`（那一轮还在切目录/注入上下文，正文并进 `reworkPrompt` 由它开跑时读）；
+ * `started` 且 `dirReady` → `join`（原轮已经在正确的目录里跑，正文只能 steer 进那个回合）；
+ * `taskPromises.has(id)` → `defer`（已排了独立回合，开跑时会读 `pending.reworkPrompt`）；
+ * `concurrentTasks.has(id)` 且有 pending → `join`（正文当初是靠 insert 进别人那一轮的，没人再读 `pending.reworkPrompt`，
+ * 既不能 `defer` 也不能 `schedule`，否则丢正文或双执行）；
+ * 其余（没有 pending，或 pending 没有任何驱动者）→ `schedule`（新建的 pending 必须靠 `startRework` 真入队）。
+ */
+type ReworkDelivery = "schedule" | "join" | "defer";
+
+/** 判投递方式只需要的几件事实：都是「此刻内存里能看到的状态」，锁内锁外取法相同。 */
+type DeliveryInput = {
+	pending?: PendingWithDir;
+	/** 这条 pending 已挂在独立回合上（`taskPromises` 有链）：它开跑时会读 `reworkPrompt`。 */
+	hasTaskPromise: boolean;
+	/** 这条 pending 的正文当初是 insert 进别人那一轮（`concurrentTasks` 有它）：没人会再读 `reworkPrompt`。 */
+	hasConcurrent: boolean;
+	/** 隔离返工要切回的 worktree。 */
+	wtPath?: string;
+	/** 成员此刻所在的目录（锁内必须重取）。 */
+	memberDir?: string;
+	/** 这一轮（`pending`）的目录/上下文是否已经就绪。 */
+	dirReady: boolean;
+};
+
+/**
+ * 正文该投到哪儿 —— **唯一判定入口**，锁内与锁外都调它，避免两处各写一份然后慢慢漂移。
+ *
+ * - `pending` 已 `started`：那一轮正在跑。目录就绪 → 直接 `join` 进去；还没就绪（窗口，见 `PendingWithDir`）
+ *   → `defer`：正文并进 `pending.reworkPrompt`，由它开跑时读进提示词，此刻投递会打进还没切过去的会话；
+ * - 已排独立回合（`taskPromises`）→ `defer`，等它自己开跑；
+ * - 正文当初靠 insert 驱动（`concurrentTasks`）→ 只能再 `join` 一条，既不能 `defer`（没人读正文）也不能 `schedule`（双执行）；
+ * - 没有 pending 但成员不在该 worktree → `schedule`：要新起一轮来切目录；
+ * - 其余有 pending → `schedule`（真入队），完全没有 pending → `join`（纯对话，正文直接送一条）。
+ */
+function decideDelivery(input: DeliveryInput): ReworkDelivery {
+	if (input.pending?.started !== undefined) return input.dirReady ? "join" : "defer";
+	if (input.hasTaskPromise) return "defer";
+	if (input.pending && input.hasConcurrent) return "join";
+	if (!input.pending && input.wtPath && input.memberDir !== input.wtPath) return "schedule";
+	return input.pending ? "schedule" : "join";
+}
+
+/** 窗口：这一轮已经 `started`，但目录/上下文还没就绪（正文只能并进 `reworkPrompt`）。 */
+function inStartupWindow(pending: PendingWithDir | undefined): boolean {
+	return pending?.started !== undefined && pending.dirReady !== true;
+}
+type ReworkOutcome = {
+	id: string;
+	kind: ReworkKind;
+	plan: ReworkPlan;
+	delivery: ReworkDelivery;
+	why?: string;
+};
+
+/** 把未落盘的英文 reason 翻成人话：调用方看到的必须是能行动的结论，不是裸码。 */
+function describeUnpersistedReason(reason: TaskLedgerUnpersistedReason): string {
+	switch (reason) {
+		case "busy":
+			return "另一个 Steward 进程正占用项目锁";
+		case "read":
+			return "任务账本损坏、读不出来";
+		case "write":
+			return "任务账本写盘失败";
+		case "callback":
+			return "返工写入撞上了另一个 Steward 进程的锁";
+	}
 }
 
 /**
@@ -321,29 +436,277 @@ export class TaskController {
 			worktreeCandidate = scopeWts[0];
 		}
 
-		const reactivation = toReactivateIds.size > 0
-			? this.mutateAssignedTasks((tasks, markDirty) => {
-				const matched: AssignedTaskRecord[] = [];
-				for (const id of toReactivateIds) {
-					const rec = tasks.get(id);
-					// 正常 `pending_review` 返工不看 pending：原轮未结束就先 report(done) 的单必须照样能被打回
-					// （账本回 active、reportedDone=false，后续由 idleReactivated 决定要不要排队）。
-					// 只有「存量 active 孤儿」这条新分支才要 `!pending`：那是另一前台正在跑的同 id，不能重派。
-					const activeOrphan = rec?.state === "active" && failedOrphans.has(id);
-					const reworkable = rec ? rec.state === "pending_review" || (activeOrphan && !this.host.pending.has(id)) : false;
-					if (rec && rec.target === target.name && rec.assigner === from && reworkable) {
-						rec.state = "active";
-						rec.reportedDone = false;
-						markDirty();
-						matched.push({ ...rec });
+		const talkMessage = `[talk from ${fromLabel}]\n${cleanText}`;
+		const sessionId = this.host.options.sessionId;
+		// 一次锁内持久化：激活返工所需的 `active`/`reportedDone`/`generation`/`run`（含 `priorReportKey`）
+		// 必须与「这条返工要跑什么」一起写进同一个账本事务，落盘成功之后才发消息、才挂内存队列。
+		// 反过来（先发消息再补写账本）会出现「账本还是 pending_review，成员却在未激活的工单上返工」。
+		const memberDirNow = this.host.pool.memberDir(target.name);
+		const planFor = (rec: AssignedTaskRecord): ReworkPlan => {
+			const wt = worktreeCandidate && worktreeCandidate.rec.taskId === rec.taskId ? worktreeCandidate.wt : undefined;
+			const existingPending = this.host.pending.get(rec.taskId);
+			// 同一条还没启动、且目录一致的 pending：只把新正文并进去，绝不重复入队。
+			const sameDir = wt ? existingPending?.reworkWorktree?.path === wt.path : !existingPending?.reworkWorktree;
+			const mergeable = existingPending !== undefined && existingPending.started === undefined && sameDir;
+			// 没有能并的 pending（未启动同目录）时：本轮正文由**另外两条路**交付，账本里能不能 merge 是另一回事：
+			// - 进去之后发现活 pending 还没开跑（`dirReady` 就绪）→ 累加进 `reworkPrompt`（`appendOnly`）；
+			// - 否则先排一条新 pending（`reworkWorktree` 在起跑时才切目录），`schedule` 由它把正文带给成员。
+			if (existingPending && mergeable) {
+				return {
+					pending: existingPending,
+					prompt: existingPending.reworkPrompt ? `${existingPending.reworkPrompt}\n\n${talkMessage}` : talkMessage,
+					...(wt ? { wt } : {}),
+					merge: true,
+					appendOnly: false,
+					reportPath: rec.reportPath,
+				};
+			}
+			const reworkPending = this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, Boolean(wt));
+			reworkPending.reworkPrompt = talkMessage;
+			if (wt) reworkPending.reworkWorktree = wt;
+			reworkPending.priorReportKey = reportStatKey(rec.reportPath);
+			return {
+				pending: reworkPending,
+				prompt: talkMessage,
+				...(wt ? { wt } : {}),
+				merge: false,
+				appendOnly: false,
+				reportPath: rec.reportPath,
+			};
+		};
+		const candidateIds = new Set<string>(toReactivateIds);
+		// 隔离工单即使这一轮不用重新激活（成员已经在那个 worktree 里跑），也要算进来判 R4/R5，
+		// 否则追加的正文会被投到主目录去。
+		if (worktreeCandidate) candidateIds.add(worktreeCandidate.rec.taskId);
+		const candidates: Array<{ id: string; rec: AssignedTaskRecord; plan: ReworkPlan }> = [];
+		for (const id of candidateIds) {
+			const rec = this.host.assignedTasks.get(id);
+			if (rec) candidates.push({ id, rec, plan: planFor(rec) });
+		}
+		// 进锁之前先按内存快照粗判：只有可能真要写账本的才进 mutate。
+		// R5（原地追加）根本不写账本，一旦进 mutate 就会被别的进程持锁误拒 —— 那是「无关锁忙挡住正常 talk」。
+		const needsLedgerWrite = candidates.some(({ id, rec, plan }) => {
+			if (rec.target !== target.name || rec.assigner !== from) return false;
+			// `pending_review` 一律要写：R2/R2b 现在也要翻 active，错目录时还要补 run —— 粗判漏了正文就会丢。
+			if (rec.state === "pending_review") return true;
+			if (rec.state !== "active") return false;
+			if (failedOrphans.has(id) && !this.host.pending.has(id)) return true;
+			// 窗口（已 `started`、目录还没就绪）里正文只能并进活 pending 并落盘，必须进锁处理：
+			// 锁外判窗口等于把正文交给一个没人回写的 defer。
+			if (inStartupWindow(this.host.pending.get(id) as PendingWithDir | undefined)) return true;
+			if (!(Boolean(plan.wt) && memberDirNow !== plan.wt?.path)) return false;
+			// R4 一律要写：没有活 pending 时用新排的那条写 run（恢复时才切得回该 worktree），
+			// 有未启动的活 pending 时把正文并进它的 run；只有窗口（已 started 未就绪）才不写 run。
+			return true;
+		});
+		if (sessionId && needsLedgerWrite) {
+			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
+		}
+		// 一次锁内判定 + 持久化：激活返工所需的 `active`/`reportedDone`/`generation`/`run`（含 `priorReportKey`）
+		// 必须与「这条返工要跑什么」写在同一个账本事务里，落盘成功之后才发消息、才挂内存队列。
+		// 反过来（先发消息再补写账本）会出现「账本还是 pending_review，成员却在未激活的工单上返工」。
+		const mutation = needsLedgerWrite
+			? this.mutateAssignedTasks((tasks, markDirty): ReworkOutcome[] => {
+					const outcomes: ReworkOutcome[] = [];
+					for (const { id, plan } of candidates) {
+						const rec = tasks.get(id);
+						// R6：行没了（别的前台刚结单/取消）或归属已变 —— 绝不用旧快照把行重建回来。
+						if (!rec) {
+							outcomes.push({ id, kind: "R6", plan, delivery: "defer", why: "missing" });
+							continue;
+						}
+						if (rec.target !== target.name || rec.assigner !== from) {
+							outcomes.push({ id, kind: "R6", plan, delivery: "defer", why: "mismatch" });
+							continue;
+						}
+						const pending = this.host.pending.get(id) as PendingWithDir | undefined;
+						const started = pending?.started !== undefined;
+						// 正文只允许投给**目录已就绪**的那一轮：`started` 早于 `setMemberDir` 置位（见 `PendingWithDir`）。
+						const dirReady = pending?.dirReady === true;
+						const activeOrphan = rec.state === "active" && failedOrphans.has(id) && !pending;
+						// 成员此刻所在的目录也在锁内重取：锁外的 `memberDirNow` 只用于「要不要进锁」的粗判。
+						const memberDirInLock = this.host.pool.memberDir(target.name);
+						// 投递方式只看这条 pending 有没有驱动者（驱动者标记必须在锁内取，锁外读会跟别的回合竞态）：
+						// 原轮在跑 → steer；已排独立回合 → 它开跑时读 `pending.reworkPrompt`；被 insert 驱动 → 只能再 insert 一条；
+						// 没人驱动（或压根没有 pending）→ 必须入队。目录匹配在这条链上从来不是判据。
+						const delivery = decideDelivery({
+							...(pending ? { pending } : {}),
+							hasTaskPromise: this.host.taskPromises.has(id),
+							hasConcurrent: this.host.concurrentTasks.has(id),
+							...(plan.wt ? { wtPath: plan.wt.path } : {}),
+							...(memberDirInLock ? { memberDir: memberDirInLock } : {}),
+							dirReady,
+						});
+						// 窗口（`started` 但目录还没就绪）里正文**只能**交给那一轮自己读：判 `defer`、只追加不投递。
+						// 行是 active 时窗口与 R4/R5 无关（成员在不在 worktree 都要等这一轮先把目录切好）：
+						// 周宁实测旧口径下这条会判 `join` 再 insert，正文进了会话却没进提示词，静默丢。
+						if (inStartupWindow(pending) && rec.state === "active") {
+							// 注意：这条分支之后**只登记正文**（`plan.appendOnly`），投递交给 `decideDelivery` 判成 `defer` 的那一侧，
+							// 任何 insert 都不该由它触发。
+							plan.pending = pending as PendingWithDir;
+							plan.merge = true;
+							plan.appendOnly = true;
+							plan.prompt = pending?.reworkPrompt ? `${pending.reworkPrompt}\n\n${talkMessage}` : talkMessage;
+							// 窗口里正文只活在内存 pending：进程在 compose 之前崩掉，重启时 `recoverQuiesced` 要靠 run
+							// 把 `reworkPrompt` 还原回来。所以只覆写这一个字段，`started`/`generation`/`acceptedAt`/
+							// `sender`/`priorReportKey` 一字不动（活回合的恢复凭据不许动）；没有 run 就照旧不造（R2b 口径）。
+							if (rec.run) rec.run.reworkPrompt = plan.prompt;
+							markDirty();
+							outcomes.push({ id, kind: "R5", plan, delivery: "defer" });
+							continue;
+						}
+						if (rec.state === "pending_review") {
+							if (pending && started && dirReady) {
+								// R3：原轮还在跑，generation/run 是那个回合的活凭据，只翻状态。
+								rec.state = "active";
+								rec.reportedDone = false;
+								markDirty();
+								outcomes.push({ id, kind: "R3", plan, delivery });
+							} else if (pending && started) {
+								// R3/R4 窗口（已 started 但目录还没就绪）：那一轮马上会按 `pending.reworkPrompt` 组合提示词，
+								// 正文只能累加进去，账本与 generation/run 一律不动（活回合的凭据它自己会写）。
+								plan.pending = pending;
+								plan.merge = true;
+								plan.appendOnly = true;
+								plan.prompt = pending.reworkPrompt
+									? `${pending.reworkPrompt}\n\n${talkMessage}`
+									: talkMessage;
+								rec.state = "active";
+								rec.reportedDone = false;
+								// 窗口里正文只活在内存 pending：进程在 compose 之前崩掉，重启时 `recoverQuiesced` 要靠 run
+								// 把 `reworkPrompt` 还原回来。所以只覆写这一个字段，`started`/`generation`/`acceptedAt`/
+								// `sender`/`priorReportKey` 一字不动（活回合的恢复凭据不许动）；没有 run 就照旧不造（R2b 口径）。
+								if (rec.run) rec.run.reworkPrompt = plan.prompt;
+								markDirty();
+								outcomes.push({ id, kind: "R4", plan, delivery: "defer" });
+							} else if (pending && rec.run) {
+								// R2：待启动的返工把正文并进 run 快照 —— 同时必须真激活（state/reportedDone），
+								// 否则成员跑完会被 `settleTaskOutcome` 认成「已报告过」，整轮返工既不结算也不发回执。
+								// `plan.pending` 可能是另建的一份，回写/快照都只认真正那条 pending，故这里换成它。
+								plan.pending = pending;
+								plan.merge = true;
+								rec.state = "active";
+								rec.reportedDone = false;
+								rec.run.reworkPrompt = plan.prompt;
+								// pending 绑着 worktree 时 run 也要记下来，恢复时才切得回那个目录（新正文不能丢）。
+								if (!rec.run.reworkWorktree && pending.reworkWorktree) rec.run.reworkWorktree = pending.reworkWorktree;
+								markDirty();
+								outcomes.push({ id, kind: "R2", plan, delivery });
+							} else if (pending) {
+								// R2b：待启动但没有 run 快照，只翻状态 + 把正文交给内存 pending，另起一轮会重复入队。
+								plan.pending = pending;
+								plan.merge = true;
+								rec.state = "active";
+								rec.reportedDone = false;
+								// 只翻状态：不造 run（口径如此），正文交给内存 pending —— `defer` 时它开跑会读它，
+								// `schedule` 时由 `queueTask` 挂链后带着这份正文跑。
+								markDirty();
+								outcomes.push({ id, kind: "R2b", plan, delivery });
+							} else {
+								// R1：原回合确实已结束，重建可恢复 run + 返工凭据。
+								rec.state = "active";
+								rec.reportedDone = false;
+								rec.generation = plan.pending.generation;
+								if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
+								markDirty();
+								outcomes.push({ id, kind: "R1", plan, delivery: "schedule" });
+							}
+							continue;
+						}
+						if (activeOrphan) {
+							// R1（孤儿重派）：账本是 active，但原回合早没了，run 也要按新 pending 重写。
+							rec.state = "active";
+							rec.reportedDone = false;
+							rec.generation = plan.pending.generation;
+							if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
+							markDirty();
+							outcomes.push({ id, kind: "R1", plan, delivery: "schedule" });
+							continue;
+						}
+						if (rec.state === "active" && plan.wt && memberDirInLock !== plan.wt.path) {
+							// R4：成员不在该任务的 worktree 里（另一个前台刚跑完/进程重启），切回去之前先把 run 对齐，
+							// 否则会留下「账本说 active 但没有 run」这种恢复不了的半状态。
+							// 快照来源统一成**锁内重取的活 pending**，不再依赖 `plan.merge`：`planFor` 的合并要求
+							// 「未启动且同目录」，pending 一旦开跑就必然是新建对象，用它会盖掉活回合的 `started`/
+							// `generation`/`acceptedAt`/`priorReportKey` —— 账本看起来「没开跑」，`recoverQuiesced` 就会再起一轮。
+							const live = this.host.pending.get(id) as PendingWithDir | undefined;
+							if (live) {
+								plan.pending = live;
+								// 未启动的那条 pending 开跑时读 `reworkPrompt`：正文必须并进去，否则新指令会丢。
+								if (live.started === undefined) plan.merge = true;
+							}
+							// 活回合自己的 run 就是它唯一的恢复凭据：本轮只是 join 进那一条，没有要修的东西。
+							if (!live?.started && sessionId) {
+								rec.generation = plan.pending.generation;
+								rec.run = toRunSnapshot({ ...plan.pending, reworkPrompt: plan.prompt }, sessionId);
+								markDirty();
+							}
+							// 写不出 run 就只登记状态（状态与 run 必须相符），正文靠内存 pending 在开跑时带上。
+							outcomes.push({ id, kind: "R4", plan, delivery });
+							continue;
+						}
+						// R5：原地追加（已经在该跑的位置），账本一个字节都不改。
+						// 投递方式仍由 `decideDelivery` 判（窗口已在上面的分支里拦成 `defer`，不会漏到这里）。
+						outcomes.push({ id, kind: "R5", plan, delivery });
 					}
-				}
-				return matched;
-			})
+					return outcomes;
+				})
 			: undefined;
-		const reactivatedRecords: AssignedTaskRecord[] = reactivation?.applied ? reactivation.value : [];
-		const reactivated = reactivatedRecords.length > 0;
-		await this.host.syncMemberContext(target.name, reactivated);
+		if (mutation && !mutation.applied) {
+			// 账本没落盘：不投递、不挂队列、不改内存，把结论原样回给派活人（成员走 replyToManager）。
+			return {
+				ok: false,
+				message: `任务 ${[...candidateIds].join("、")} 的返工未生效：${describeUnpersistedReason(mutation.reason)}，账本未落盘，消息未发出。请稍后重试。`,
+			};
+		}
+		// 不进 mutate 的那批（R5 与「R4 但没有活 pending」）用同一个纯函数算投递方式：
+		// 一律当 `join` 会把「该起新一轮来切目录」的工单当成 steer 投进主目录，正文就落错了地方。
+		// 窗口候选已经在 `needsLedgerWrite` 里被强制进锁（正文由锁内 append + 落盘），所以这里不会拿到 `defer`；
+		// 真拿到了就放弃执行（`defer` 必须有锁内那一步回写正文，锁外执行只会静默丢正文）。
+		const deliveryOutsideLock = (id: string, plan: ReworkPlan): ReworkDelivery => {
+			const pending = this.host.pending.get(id) as PendingWithDir | undefined;
+			return decideDelivery({
+				...(pending ? { pending } : {}),
+				hasTaskPromise: this.host.taskPromises.has(id),
+				hasConcurrent: this.host.concurrentTasks.has(id),
+				...(plan.wt ? { wtPath: plan.wt.path } : {}),
+				...(memberDirNow ? { memberDir: memberDirNow } : {}),
+				dirReady: pending?.dirReady === true,
+			});
+		};
+		const outcomes: ReworkOutcome[] = mutation
+			? mutation.value
+			: candidates.map(({ id, plan }) => ({
+					id,
+					kind: "R5" as ReworkKind,
+					plan,
+					delivery: deliveryOutsideLock(id, plan),
+				}));
+		const rejected = outcomes.filter((item) => item.kind === "R6");
+		if (rejected.length > 0 && rejected.length === outcomes.length) {
+			// 全都落到 R6：已被别台结单或改派，绝不拿旧快照复活。
+			const why = rejected[0]?.why === "mismatch" ? "归属已变、已改派" : "已被其他前台结单";
+			return {
+				ok: false,
+				message: `任务 ${rejected.map((item) => item.id).join("、")} 未能在账本上激活返工（${why}），消息未发出。`,
+			};
+		}
+		// 隔离目标行在锁内已经消失：连投递都不能做，否则成员会被指去一个已结算的任务。
+		if (worktreeCandidate && rejected.some((item) => item.id === worktreeCandidate?.rec.taskId)) {
+			return {
+				ok: false,
+				message: `任务 ${worktreeCandidate.rec.taskId} 已在账本上消失（可能已被其他前台结单），返工未入队，消息未发出。`,
+			};
+		}
+		// 到这里才允许动内存：失败路径的内存必须零改动。
+		// 凡是「并进已有 pending」的（R2/R2b/R4-merge）都要把正文回写到内存 pending ——
+		// 成员提示词读的是 `pending.reworkPrompt`，漏了等于把新指令丢了（defer 时这是唯一的正文载体）。
+		for (const item of outcomes) {
+			if (item.plan.merge) item.plan.pending.reworkPrompt = item.plan.prompt;
+		}
+		// 窗口（`appendOnly` 的 defer）不需要动成员上下文：它那一轮已经在跑，正文由 `composeTaskPrompt` 读进提示词。
+		const activated = outcomes.filter((item) => item.kind !== "R5" && item.kind !== "R6" && !item.plan.appendOnly);
+		if (activated.length > 0) await this.host.syncMemberContext(target.name, true);
 
 		this.host.emitViz({
 			kind: "message",
@@ -355,76 +718,66 @@ export class TaskController {
 			summary: cleanText,
 		});
 
-		const talkMessage = `[talk from ${fromLabel}]\n${cleanText}`;
 		const superior = isSuperiorOf(this.host.team, from, target);
 		const talkStreaming: "steer" | "followUp" = superior ? "steer" : "followUp";
-		// 1) 隔离任务的返工必须重新切回对应任务的原 worktree 执行，绝不能在主目录或其它任务的 worktree 里改文件。
-		if (worktreeCandidate && this.host.pool.memberDir(target.name) !== worktreeCandidate.wt.path) {
-			this.enqueueTrackedRework(target.name, worktreeCandidate.rec, fromLabel, talkMessage, worktreeCandidate.wt);
-		} else if (reactivatedRecords.length > 0) {
-			// 2) 普通（非隔离）工单被打回返工：原回合已结束（不在 pending）时同样走可恢复返工入队路径，
-			// 落盘 tasks.json（带 priorReportKey）以便重启或 /reload 完整恢复并在完工时覆写报告。
-			const idleReactivated = reactivatedRecords.filter((rec) => !this.host.pending.has(rec.taskId));
-			const reworkWork = (idleReactivated.length === 0 || !this.host.taskQueues.has(target.name) || this.host.isWriteTask(target.name))
-				? undefined
-				: (() => {
-					const reworks = new Map<string, { pending: QueuedTask; reportPath: string }>();
-					for (const rec of idleReactivated) {
-						const reworkPending: QueuedTask = {
-							...this.newPendingTask(target.name, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, false),
-							reworkPrompt: talkMessage,
-							priorReportKey: reportStatKey(rec.reportPath),
-						};
-						reworks.set(rec.taskId, { pending: reworkPending, reportPath: rec.reportPath });
-						this.host.pending.set(rec.taskId, reworkPending);
-					}
-					if (this.host.options.sessionId) {
-						this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
-						const sessionId = this.host.options.sessionId;
-						this.mutateAssignedTasks((tasks, markDirty) => {
-							for (const [taskId, { pending }] of reworks) {
-								const rec = tasks.get(taskId);
-								if (!rec) continue;
-								rec.generation = pending.generation;
-								rec.run = toRunSnapshot(pending, sessionId);
-								markDirty();
-							}
-						});
-					}
-					return reworks;
-				})();
-			if (idleReactivated.length > 0 && !reworkWork) {
-				for (const rec of idleReactivated) {
-					this.enqueueTrackedRework(target.name, rec, fromLabel, talkMessage, undefined);
-				}
-			} else if (reworkWork && idleReactivated.length > 0) {
-				let inserted = false;
-				try {
-					await this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming);
-					inserted = true;
-				} catch {
-					inserted = false;
-				}
-				for (const [taskId, { pending, reportPath }] of reworkWork) {
-					// 插入期间被取消/结单的工单不挂 concurrentTasks、不再调度。
-					if (!this.host.pending.has(taskId) || pending.cancellation.signal.aborted) continue;
-					if (inserted && this.host.taskQueues.has(target.name)) {
-						this.host.concurrentTasks.add(taskId);
-					} else {
-						void this.queueTask(taskId, pending, reportPath).catch(() => {});
-					}
-				}
-			} else {
-				void this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming).catch(() => {});
+		// 投递方式完全由锁内判定（`delivery`），不再按 kind 反推：
+		// `schedule` 新建了 pending 要入队；`join` 并进成员当前目录里已排队/正在跑的那条（只投递一次）；
+		// `defer` 的 pending 已经排在正确 worktree 上、成员此刻不在那儿 —— 只登记不投递，等它开跑时自己切目录。
+		const schedule = outcomes.filter((item) => item.delivery === "schedule");
+		const join = outcomes.filter((item) => item.delivery === "join");
+		// 隔离返工不许靠 insert 驱动：`executeTaskBody` 是先 `await syncMemberContext`、之后才 `setMemberDir`，
+		// 这时 insert 会把正文塞进**主目录**那一轮的会话里（成员还没切过去）。这类一律交给 `startRework`，
+		// 正文由 `pending.reworkPrompt` 带进 `setMemberDir` 之后那一轮。
+		// 隔离的 `schedule` 一律靠 `startRework` 真入队把正文带走：**不许用 insert 驱动**。
+		// `executeTaskBody` 是先 `await syncMemberContext` 再 `setMemberDir`，这时 insert 会把正文塞进
+		// 还没切过去的**主目录**那一轮；正文必须由 `pending.reworkPrompt` 带进 `setMemberDir` 之后那一轮。
+		const isolatedSchedule = schedule.filter((item) => item.plan.pending.reworkWorktree !== undefined);
+		const mainSchedule = schedule.filter((item) => item.plan.pending.reworkWorktree === undefined);
+		for (const item of isolatedSchedule) {
+			const failed = this.startRework(item.id, item.plan, item.plan.reportPath);
+			if (failed) return { ok: false, message: failed };
+		}
+		// 非隔离的 `schedule` 保持原样：成员手里还有队列时先 insert 一条，插入的这条就归那一轮驱动，
+		// 其余的挂 `concurrentTasks`（不另起回合）；没有队列时才真入队。
+		let delivered = false;
+		if (mainSchedule.length > 0 && this.host.taskQueues.has(target.name) && !this.host.isWriteTask(target.name)) {
+			for (const item of mainSchedule) this.host.pending.set(item.id, item.plan.pending);
+			let inserted = false;
+			try {
+				await this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming);
+				inserted = true;
+			} catch {
+				inserted = false;
 			}
-		} else if (!superior && target.role === "manager") {
+			delivered = inserted;
+			for (const item of mainSchedule) {
+				// 插入期间被取消/结单的工单不挂 concurrentTasks、不再调度。
+				if (!this.host.pending.has(item.id) || item.plan.pending.cancellation.signal.aborted) continue;
+				if (inserted && this.host.taskQueues.has(target.name)) {
+					this.host.concurrentTasks.add(item.id);
+					continue;
+				}
+				const failed = this.startRework(item.id, item.plan, item.plan.reportPath);
+				if (failed) return { ok: false, message: failed };
+			}
+		} else if (mainSchedule.length > 0) {
+			for (const item of mainSchedule) {
+				const failed = this.startRework(item.id, item.plan, item.plan.reportPath);
+				if (failed) return { ok: false, message: failed };
+			}
+		}
+		// join = 正文并进成员当前目录里已经排队/正在跑的那条：只投一条，绝不对 defer 的那条提前投递。
+		if (join.length > 0) {
+			if (!delivered) void this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming).catch(() => {});
+		} else if (schedule.length === 0 && outcomes.length === 0 && !superior && target.role === "manager") {
+			// 纯对话才走「部长不在时先落成回执」；只要这一轮动了某条工单，正文就必须当成那条工单的指令立刻送达。
 			this.host.deliverSuperiorFollowUp(target.name, {
 				text: talkMessage,
 				kind: "receipt",
 				from: fromLabel,
 				department: target.department,
 			});
-		} else {
+		} else if (join.length === 0 && schedule.length === 0 && outcomes.length === 0) {
 			void this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming).catch(() => {});
 		}
 		this.host.onChange();
@@ -436,61 +789,34 @@ export class TaskController {
 		};
 	}
 
-	/** 统一入队可恢复的返工任务（隔离返工与普通主目录/只读返工共用），在统一账本中更新 run 并携带 priorReportKey。 */
-	private enqueueTrackedRework(
-		targetName: string,
-		rec: AssignedTaskRecord,
-		fromLabel: string,
-		talkMessage: string,
-		wt: WorktreeRecord | undefined,
-	): void {
-		const existingPending = this.host.pending.get(rec.taskId);
-		if (
-			existingPending &&
-			!existingPending.started &&
-			(wt ? existingPending.reworkWorktree?.path === wt.path : !existingPending.reworkWorktree)
-		) {
-			existingPending.reworkPrompt = existingPending.reworkPrompt
-				? `${existingPending.reworkPrompt}\n\n${talkMessage}`
-				: talkMessage;
-			if (this.host.options.sessionId) {
-				this.mutateAssignedTasks((tasks, markDirty) => {
-					const row = tasks.get(rec.taskId);
-					if (!row?.run) return;
-					row.run.reworkPrompt = existingPending.reworkPrompt;
-					markDirty();
-				});
-			}
-			return;
+	/**
+	 * 把已落盘 run 快照的返工挂到内存队列并启动。
+	 *
+	 * 账本写入已经在激活那一步一次完成，这里只剩内存：所以 `requireExistingRow` 是必须的 ——
+	 * 激活与入队之间有 `await syncMemberContext`，另一前台完全可能刚把这一单结单，缺行时只能放弃，
+	 * 不能拿 reload 前的旧快照把已结算的工单重建回来。返回值是给 `sendTalk` 的失败文案。
+	 */
+	private startRework(taskId: string, plan: ReworkPlan | undefined, reportPath: string): string | undefined {
+		// 只在「没有 pending 计划」时放弃：`plan.merge` 的 pending 若**没有任何驱动者**，分派侧会走 `schedule`，
+		// 这时必须真入队 —— 早退会让那条正文静默丢掉。`queueTask` 对未驱动的 pending 是幂等的
+		// （`pending.set` 同一实例 + 挂链一次），已驱动的那些在分派侧就走 `join`/`defer`，不会到这里。
+		if (!plan) return undefined;
+		// 窗口（只追加正文、那一轮已经在跑）不能入队：再排一轮就是同一段正文跑两遍。
+		if (plan.appendOnly) return undefined;
+		// 激活成功之后、入队之前还隔着一个 `await syncMemberContext`：另一前台可能刚把这一单结单，
+		// 这里是最后一道同步止损 —— 缺行就放弃并如实回报，绝不拿旧快照把已结算的工单重新入队。
+		this.reloadAssignedTasks();
+		if (!this.host.assignedTasks.has(taskId)) {
+			return `任务 ${taskId} 已在账本上消失（可能已被其他前台结单），返工未入队，消息未发出。`;
 		}
-		const reworkPending: QueuedTask = {
-			...this.newPendingTask(targetName, rec.text, rec.assigner === "boss" ? undefined : rec.assigner, fromLabel, Boolean(wt)),
-			reworkPrompt: talkMessage,
-			...(wt ? { reworkWorktree: wt } : {}),
-			priorReportKey: reportStatKey(rec.reportPath),
-		};
-		if (this.host.options.sessionId) {
-			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, this.host.options.sessionId);
-			const sessionId = this.host.options.sessionId;
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				const row = tasks.get(rec.taskId);
-				if (row) {
-					row.generation = reworkPending.generation;
-					row.run = toRunSnapshot(reworkPending, sessionId);
-					markDirty();
-				} else {
-					tasks.set(rec.taskId, {
-						...rec,
-						state: "active",
-						reportedDone: false,
-						generation: reworkPending.generation,
-						run: toRunSnapshot(reworkPending, sessionId),
-					});
-					markDirty();
-				}
-			});
+		// `queueTask` 不是 async：`requireExistingRow` 那条校验是**同步 throw**，`.catch()` 接不住，
+		// 不裹 try/catch 就会让整条 sendTalk 以 rejected 形式炸掉（成员侧拿到未处理拒绝而不是 ok:false 文案）。
+		try {
+			void this.queueTask(taskId, plan.pending, reportPath, { requireExistingRow: true }).catch(() => {});
+		} catch (error) {
+			return `任务 ${taskId} 返工入队失败：${error instanceof Error ? error.message : String(error)}，消息未发出。`;
 		}
-		void this.queueTask(rec.taskId, reworkPending, rec.reportPath).catch(() => {});
+		return undefined;
 	}
 
 	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
@@ -1409,11 +1735,21 @@ export class TaskController {
 		await this.acceptTask(taskId, this.newPendingTask(target, text, assigner, sender), reportPath);
 	}
 
-	queueTask(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
+	queueTask(
+		taskId: string,
+		pending: QueuedTask,
+		reportPath: string,
+		options?: { requireExistingRow?: boolean },
+	): Promise<void> {
 		const { target } = pending;
 		this.host.pending.set(taskId, pending);
 		const previous = this.host.taskQueues.get(target);
 		this.reloadAssignedTasks();
+		if (options?.requireExistingRow && !this.host.assignedTasks.has(taskId)) {
+			// 只给返工入队用：缺行说明这一单已被另一个前台结单/取消，绝不能借 `rec` 旧快照把它重建回来。
+			this.releaseQueueSlot(taskId, pending);
+			throw new Error("账本上已没有该工单（可能已被其他前台结单），返工未入队");
+		}
 		if (!this.host.assignedTasks.has(taskId) || pending.resuming) {
 			const assigner = pending.assigner ?? "boss";
 			const assignerMember = pending.assigner ? this.host.team.members[pending.assigner] : undefined;
@@ -1550,6 +1886,8 @@ export class TaskController {
 				}
 				pending.started = started;
 			}
+			// 新一轮起跑：就绪位先清零，`executeTaskBody` 在目录切好（或非隔离注入完上下文）之后才置位。
+			(pending as PendingWithDir).dirReady = false;
 			return { member, startedAt, prior, isolation, releaseMainWriter };
 		} catch (error) {
 			if (isolation.isolation) {
@@ -1915,7 +2253,9 @@ export class TaskController {
 				worktree: isolation.isolation,
 			};
 
-			const { prompt, nextSnapshot } = this.composeTaskPrompt(taskId, pending, member, prior);
+			// 提示词必须在**目录就绪之后**才组合：窗口里（`prepareTaskWorkspace` 已置 `started`、还没切目录）
+			// 并进 `pending.reworkPrompt` 的正文，要由这一次组合读进提示词 —— 恰好一次、在正确的目录上。
+			// `composeTaskPrompt` 只读 pending/member，与目录无关，挪到这里是安全的。
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const assigned = tasks.get(taskId);
 				if (!assigned) return;
@@ -1926,6 +2266,9 @@ export class TaskController {
 			await this.host.syncMemberContext(target, true);
 			if (isolation.isolation) await this.host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			else if (this.host.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.host.cwd);
+			// 目录/上下文都就绪了：从这一刻起，`sendTalk` 的 `started` 才能判成 `join`（正文可以 steer 进这一轮）。
+			(pending as PendingWithDir).dirReady = true;
+			const { prompt, nextSnapshot } = this.composeTaskPrompt(taskId, pending, member, prior);
 			if (!active()) {
 				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 				return;
