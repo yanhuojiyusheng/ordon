@@ -63,12 +63,95 @@ const PACKAGE_READ_ONLY = new Set([
 /** 会被当作「只读」的包管理脚本前缀（`pnpm run check:docs` 之类）。 */
 const PACKAGE_SCRIPT_PREFIX = /^(check|test|unit|lint|typecheck|probe|e2e)([:.].*)?$/;
 
-/** 把一个命令串切成子命令（按 shell 的连接符）。 */
-function splitCommands(command: string): string[] {
-	return command
-		.split(/\|\||&&|[;&|\n]/)
-		.map((part) => part.trim())
-		.filter(Boolean);
+/**
+ * 引号感知的扫描结果。
+ *
+ * `ok=false`：引号没闭合（或末尾孤立反斜杠），shell 会把整段吃进引号里；
+ * 这种情况一律保守拒绝，不猜「引号一直到结尾」。
+ * `redirect`：**引号外**出现了 `<` / `>`（含 `<(...)` / `>(...)` 进程替换）。
+ * `subst`：出现了会被 shell 执行的命令替换 —— 反引号或 `$(`，引号外与双引号内都算；
+ * 单引号内的不算（POSIX 单引号不做任何展开）。
+ */
+type CommandScan = { ok: boolean; segments: string[]; redirect: boolean; subst: boolean };
+
+/**
+ * 按引号状态扫描一条命令，边扫边把「引号外」的连接符当分隔符。
+ *
+ * 为什么不能用 `/\|\||&&|[;&|\n]/` 盲扫：`git grep -e 'a|b'` 里的 `|` 是模式，
+ * 不是管道；`git log --format='%s > %h'` 里的 `>` 是格式串，不是重定向。盲切
+ * 会把这两条拆成两个都不只读的碎片（`git grep -e 'a` / `b'`），调研命令被误拦。
+ *
+ * 引号**外**的东西一样要判：`$(...)` 与反引号在双引号里照样由 shell 执行，
+ * `<(...)` / `>(...)` 即使没引号也会跑命令。所以切分看引号外，危险字符的观察
+ * 范围按 shell 的执行语义分三档（见 `redirect` / `subst`）。
+ *
+ * 反斜杠：单引号内按 POSIX 当字面量（只认 `'` 闭合），双引号内与引号外按常见语义
+ * 「转义下一个字符」。
+ */
+function scanCommands(command: string): CommandScan {
+	const segments: string[] = [];
+	let current = "";
+	let redirect = false;
+	let subst = false;
+	// 0 = 引号外，1 = 单引号内，2 = 双引号内。
+	let quote = 0;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		const next = command[i + 1];
+		if (quote === 1) {
+			// POSIX 单引号内没有任何转义：反斜杠是字面量，第一个 `'` 就是闭合。
+			// 之前把 `\'` 当转义，会让已闭合的单引号继续吞掉后面的连接符，切分跟 shell 不一致。
+			current += ch;
+			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (quote === 2) {
+			if (ch === "\\" && next !== undefined) {
+				// 双引号内 `\" \\ \$` 等是转义；被转义的字符原样进片段，不参与危险判定。
+				current += ch + next;
+				i++;
+				continue;
+			}
+			// 双引号内 `$(...)` / 反引号是真命令替换（shell 会执行），必须拦。
+			if (ch === "`" || (ch === "$" && next === "(")) subst = true;
+			current += ch;
+			if (ch === '"') quote = 0;
+			continue;
+		}
+		if (ch === "\\" && next !== undefined) {
+			// 引号外反斜杠转义（`a\|b`、`\;`）：被转义的连接符不是分隔符。
+			current += ch + next;
+			i++;
+			continue;
+		}
+		if (ch === "'") {
+			quote = 1;
+			current += ch;
+			continue;
+		}
+		if (ch === '"') {
+			quote = 2;
+			current += ch;
+			continue;
+		}
+		if (ch === ">" || ch === "<") redirect = true;
+		if (ch === "`" || (ch === "$" && next === "(")) subst = true;
+		if (ch === "|" || ch === "&" || ch === ";" || ch === "\n") {
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	// 末尾孤立反斜杠：shell 会等续行，保守拒绝。
+	if (quote !== 0 || command.endsWith("\\")) return { ok: false, segments: [], redirect: false, subst: false };
+	segments.push(current);
+	return {
+		ok: true,
+		segments: segments.map((part) => part.trim()).filter(Boolean),
+		redirect,
+		subst,
+	};
 }
 
 function firstWord(segment: string): string {
@@ -76,13 +159,10 @@ function firstWord(segment: string): string {
 	return match ? match[1]!.toLowerCase() : "";
 }
 
-/** 单个子命令是否只读。 */
+/** 单个子命令是否只读（引号外的重定向/命令替换已在 `scanCommands` 里拦过）。 */
 function isReadOnlySegment(segment: string): boolean {
 	const text = segment.trim();
 	if (!text) return true;
-	// 重定向、命令替换、反引号：会写文件或跑我们看不见的东西。
-	if (/[>`]/.test(text)) return false;
-	if (/\$\(/.test(text)) return false;
 	const words = text.split(/\s+/).filter(Boolean);
 	// 支持 `sudo`/`nohup` 之类的前缀？不支持：带着前缀的命令都不放行。
 	const cmd = firstWord(text);
@@ -175,9 +255,14 @@ function isReadOnlySegment(segment: string): boolean {
  */
 export function isReadOnlyCommand(command: string): boolean {
 	if (!command.trim()) return false;
-	const segments = splitCommands(command);
-	if (segments.length === 0) return false;
-	return segments.every((segment) => isReadOnlySegment(segment));
+	const scan = scanCommands(command);
+	// 未闭合引号 / 末尾孤立反斜杠：shell 的语义说不清，保守拒绝。
+	if (!scan.ok) return false;
+	// 引号外的重定向（含 `<(...)`/`>(...)`、`cat < file`）与任何位置的命令替换
+	// （双引号内的 `$(...)`、反引号也会被 shell 执行）：会写文件或跑未知命令，拦。
+	if (scan.redirect || scan.subst) return false;
+	if (scan.segments.length === 0) return false;
+	return scan.segments.every((segment) => isReadOnlySegment(segment));
 }
 
 /**

@@ -86,6 +86,16 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 		"npm test",
 		"git log --oneline | head -5",
 		"git status --short && git log -1",
+		// 引号内的连接符/重定向是模式与格式串，不是 shell 语法：切分与重定向判定要看引号外。
+		"git grep -e 'a|b'",
+		"git log --format='%s > %h'",
+		"git log --format=\"%s; %&&%h\"",
+		"git grep -e 'a;b' src",
+		"git grep -e 'a> b' src",
+		"rg -n 'a|b' src",
+		// POSIX 单引号内反斜杠是字面量：`'C:\'` 在反斜杠后的 `'` 处就闭合，后面的 `;` 正常切分。
+		"ls 'C:\\' ; git status --short",
+		"rg -n 'C:\\Users\\' a.txt ; rg -n 'D:\\Data\\' b.txt",
 	];
 	for (const command of allowed) assert(isReadOnlyCommand(command), `该放行：${command}`);
 	const blocked = [
