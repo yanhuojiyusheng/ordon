@@ -1650,7 +1650,8 @@ export class TaskController {
 					codename: this.host.codenameOf(target),
 					role: input.memberRole,
 					department: input.memberDepartment,
-					status: outcome.status,
+					// 成员已通过 report(done) 正式交卷时，不因末尾无输出或被收尾打断而错记为 unknown/failed。
+					status: alreadyReportedDone ? "done" : outcome.status,
 					startedAt,
 					finishedAt,
 					durationMs: Math.max(0, finishedAt - startedAt),

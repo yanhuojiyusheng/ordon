@@ -446,3 +446,77 @@ await check("指标：/steward cost 默认展示 boss 与成员缓存命中率�
 	assert(detailOut.includes("按角色汇总") && detailOut.includes("最近任务") && detailOut.includes("t-cost-1") && detailOut.includes("worktree"), `cost detail 应展示角色与任务明细：${detailOut}`);
 	runtime.stop();
 });
+
+await check("指标：summarizeTaskMetrics 按 taskId 聚合多次返工轮次，已 report(done) 的任务回退计为 done", async () => {
+	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = await import("./lib/context.mjs");
+	const { summarizeTaskMetrics } = await load("workflow/metrics.js");
+	const { rmSync } = await import("node:fs");
+
+	// 1) 同一个 taskId 先 failed 后返工 done：只算 1 项任务，最终状态取最新轮次 done，耗时/用量/费用/重试累加。
+	const summary = summarizeTaskMetrics([
+		{
+			version: 1,
+			taskId: "t-dup",
+			member: "w1",
+			codename: "阿岩",
+			role: "worker",
+			department: "core",
+			status: "failed",
+			startedAt: 1000,
+			finishedAt: 3000,
+			durationMs: 2000,
+			usage: { input: 100, output: 50, cacheRead: 200, cacheWrite: 0, total: 350 },
+			cost: 0.01,
+			worktree: false,
+			retries: 1,
+		},
+		{
+			version: 1,
+			taskId: "t-dup",
+			member: "w1",
+			codename: "阿岩",
+			role: "worker",
+			department: "core",
+			status: "done",
+			startedAt: 10_000,
+			finishedAt: 13_000,
+			durationMs: 3000,
+			usage: { input: 200, output: 100, cacheRead: 300, cacheWrite: 0, total: 600 },
+			cost: 0.02,
+			worktree: false,
+			retries: 0,
+		},
+	]);
+	assert(summary.totalTasks === 1 && summary.doneTasks === 1 && summary.failedTasks === 0, `同 taskId 应聚合成 1 项成功任务：${JSON.stringify(summary)}`);
+	assert(summary.totalWorkMs === 5000 && summary.wallClockMs === 5000 && summary.totalRetries === 1, `耗时与重试应累加：${JSON.stringify(summary)}`);
+	assert(summary.byRole[0]?.usage.total === 950 && Math.abs((summary.byRole[0]?.cost ?? 0) - 0.03) < 1e-6, `用量与费用应累加：${JSON.stringify(summary.byRole)}`);
+
+	// 2) 成员通过 report(done) 交卷后本轮末段未额外吐字（outcome.status = "unknown"）：metrics.jsonl 仍应记为 done。
+	const { dir, paths } = freshProject("metrics-reported-done");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", codename: "老周", role: "manager", department: "core" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-m-done", deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+	runtime.pool.runTask = async () => {
+		runtime.pool.eventHandlers[0]("m1", {
+			kind: "report",
+			generation: 1,
+			escalate: false,
+			taskId: "t-mgr-done",
+			reportKind: "done",
+			text: "已汇总完成",
+		});
+		return { status: "unknown", text: "" };
+	};
+	try {
+		runtime.start();
+		await runtime.executeTask("t-mgr-done", "m1", "汇总进展", `${paths.reports}/t-mgr-done.md`);
+		const rec = runtime.taskMetrics().find((m) => m.taskId === "t-mgr-done");
+		assert(rec?.status === "done", `已 report(done) 交卷的任务在 metrics.jsonl 中必须计为 done：${JSON.stringify(rec)}`);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

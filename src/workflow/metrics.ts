@@ -182,9 +182,50 @@ export function mergedActiveWallClockMs(records: ReadonlyArray<{ startedAt: numb
 	return total;
 }
 
-/** 汇总任务级指标（成功率、均耗、活跃并行度、按角色分布）。 */
+/** 汇总任务级指标（按 `taskId` 聚合同一任务的多次返工轮次，计算成功率、均耗、活跃并行度与角色分布）。 */
 export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): MetricsSummary {
-	const totalTasks = records.length;
+	interface AggregatedTask {
+		role: Role;
+		status: "done" | "unknown" | "failed";
+		durationMs: number;
+		retries: number;
+		usage: MemberUsage;
+		cost: number;
+	}
+	const aggregated = new Map<string, AggregatedTask>();
+	for (const r of records) {
+		const prev = aggregated.get(r.taskId);
+		if (!prev) {
+			aggregated.set(r.taskId, {
+				role: r.role,
+				status: r.status,
+				durationMs: num(r.durationMs),
+				retries: num(r.retries),
+				usage: {
+					input: num(r.usage.input),
+					output: num(r.usage.output),
+					cacheRead: num(r.usage.cacheRead),
+					cacheWrite: num(r.usage.cacheWrite),
+					total: num(r.usage.total),
+				},
+				cost: num(r.cost),
+			});
+			continue;
+		}
+		prev.role = r.role;
+		prev.status = r.status;
+		prev.durationMs += num(r.durationMs);
+		prev.retries += num(r.retries);
+		prev.usage.input += num(r.usage.input);
+		prev.usage.output += num(r.usage.output);
+		prev.usage.cacheRead += num(r.usage.cacheRead);
+		prev.usage.cacheWrite += num(r.usage.cacheWrite);
+		prev.usage.total += num(r.usage.total);
+		prev.cost += num(r.cost);
+	}
+
+	const tasks = [...aggregated.values()];
+	const totalTasks = tasks.length;
 	let doneTasks = 0;
 	let failedTasks = 0;
 	let unknownTasks = 0;
@@ -192,12 +233,12 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	let totalRetries = 0;
 	const byRoleMap = new Map<string, RoleMetricSummary>();
 
-	for (const r of records) {
+	for (const r of tasks) {
 		if (r.status === "done") doneTasks += 1;
 		else if (r.status === "failed") failedTasks += 1;
 		else unknownTasks += 1;
-		totalWorkMs += num(r.durationMs);
-		totalRetries += num(r.retries);
+		totalWorkMs += r.durationMs;
+		totalRetries += r.retries;
 
 		let bucket = byRoleMap.get(r.role);
 		if (!bucket) {
@@ -215,7 +256,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		bucket.tasks += 1;
 		if (r.status === "done") bucket.done += 1;
 		else if (r.status === "failed") bucket.failed += 1;
-		bucket.durationMs += num(r.durationMs);
+		bucket.durationMs += r.durationMs;
 		bucket.usage.input += r.usage.input;
 		bucket.usage.output += r.usage.output;
 		bucket.usage.cacheRead += r.usage.cacheRead;
@@ -224,6 +265,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		bucket.cost += r.cost;
 	}
 
+	// 并行度按原始各轮活跃区间并集计算，不把同一任务两轮返工之间的等待空档误并进活跃时间。
 	const wallClockMs = mergedActiveWallClockMs(records);
 	return {
 		totalTasks,
