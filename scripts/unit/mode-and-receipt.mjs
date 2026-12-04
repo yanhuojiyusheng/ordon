@@ -1615,6 +1615,57 @@ await check("mode=all 汇聚目标：非 manager 传入的 tasks 被忽略，不
 	}
 });
 
+await check("armed.skipped 回执只发 manager：非 manager 的 mode=all 空汇聚静默保持等待，manager 文案逐字不变", async () => {
+	const { waitSkippedNotice } = await load("rack/rack-protocol.js");
+	// 1) 角色矩阵：只有 manager 需要 skipped 回执；worker/reviewer/planner 静默保持等待。
+	assert(waitSkippedNotice("manager") === true, "manager 的 skipped 回执应保留");
+	for (const role of ["worker", "reviewer", "planner", undefined]) {
+		assert(waitSkippedNotice(role) === false, `非 manager（${role ?? "角色缺失"}）不应收到 skipped 回执`);
+	}
+	// boss 的 skipped 走 extension 自己的出口（steward.ts 直接 return { skipped: true }），不经成员事件分支。
+	assert(waitSkippedNotice("boss") === false, "boss 不在成员事件分支内，不应由这里回插 followUp");
+
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-skipped-notice-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+		const inserted = [];
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.pool.runTask = async (member) => ({ status: "done", text: `${member} 提交` });
+		runtime.pool.insert = async (name, text) => {
+			inserted.push({ name, text });
+			return "";
+		};
+		runtime.pool.abort = async () => {};
+		runtime.start();
+		const emit = runtime.pool.eventHandlers[0];
+
+		// 2) 非 manager + mode=all + 空汇聚：armed.skipped 但不插 followUp，等待不被这条文案打断。
+		emit("w1", { kind: "wait_barrier", generation: 1, mode: "all" });
+		await runtime.settlePending(200);
+		assert(inserted.length === 0, `worker 空汇聚不应被 skipped 回执打断：${JSON.stringify(inserted)}`);
+		assert(!runtime.waitBarriers.get("w1"), "worker 空汇聚不应登记屏障");
+
+		// 3) manager 同场景：仍插一条原样回执，文案逐字不变。
+		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all" });
+		await runtime.settlePending(200);
+		assert(inserted.length === 1 && inserted[0].name === "m1", `manager 应收到一条 skipped 回执：${JSON.stringify(inserted)}`);
+		assert(
+			inserted[0].text === "[from steward]\n等待的目标任务均已结束或当前无在途任务，请核对回执并继续。",
+			`manager 的 skipped 文案必须逐字不变：${inserted[0].text}`,
+		);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢复重锚状态块唤醒原工作成员，idle 保持 idle", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { LiveContext, STEWARD_CONTEXT_TYPE } = await load("extension/retention.js");

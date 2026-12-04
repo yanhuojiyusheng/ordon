@@ -7,7 +7,7 @@ import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
-import type { MemberContextBlock } from "../rack/rack-protocol.js";
+import { waitSkippedNotice, type MemberContextBlock } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
 import { alignDepartments, membersOf, migrateDirect, vacancies } from "../team/department.js";
@@ -385,7 +385,7 @@ export class StewardRuntime {
 					void this.delivery.handleMemberWorktree(actor, event);
 				} else if (event.kind === "wait_barrier") {
 					const armed = this.armWaitBarrier(sender.name, { tasks: event.tasks, mode: "all" });
-					if (armed.skipped) {
+					if (armed.skipped && waitSkippedNotice(sender.role)) {
 						void this.delivery.replyToManager(actor, "等待的目标任务均已结束或当前无在途任务，请核对回执并继续。");
 					}
 				} else if (event.kind === "wait_timeout") {

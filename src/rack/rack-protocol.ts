@@ -103,6 +103,18 @@ export function waitBarrierTasks(
 		: undefined;
 }
 
+/**
+ * `armed.skipped`（空汇聚 / 无在途任务）时是否回插 followUp 提示发起方。
+ *
+ * 只有 manager 需要这条提示：它发出 `wait_barrier` 后等的是下属回执，空汇聚时须显式收口；
+ * worker/reviewer/planner 没有汇总之说，真回执到达时由 rack 投递触发的 `cancelWait` 自然唤醒，
+ * 插一条「任务均已结束」会瞬间打断它们的 wait 并给出误导文案。
+ * boss 的 skipped 由前台 `src/extension/steward.ts` 直接返回给 wait 工具，不经此处。
+ */
+export function waitSkippedNotice(role: string | undefined): boolean {
+	return role === "manager";
+}
+
 /** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
 export interface MemberContextBlock {
 	state: string;
