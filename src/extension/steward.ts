@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { agentFile, stewardPaths } from "../project/paths.js";
+import { agentFile, legacyLogFile, stewardPaths } from "../project/paths.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
@@ -594,7 +594,7 @@ export default function (pi: ExtensionAPI) {
 					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
 				},
 			});
-			viewFeed.attachTimeline(runtime.paths.timeline);
+			viewFeed.attachTimeline(runtime.paths.timeline, legacyLogFile(runtime.paths, "timeline.jsonl"));
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			viewFeed.hydrateBossTiming(runtime.bossTiming());
 			runtime.start();

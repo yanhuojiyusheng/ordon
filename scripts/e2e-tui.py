@@ -542,13 +542,19 @@ def read_members(cwd: str) -> dict[str, dict]:
 
 
 def read_timeline(cwd: str) -> list[dict]:
-    """读 `.pi/steward/timeline.jsonl`（`src/project/paths.ts:110`），拿派活的绝对时刻。"""
-    path = os.path.join(cwd, ".pi/steward", "timeline.jsonl")
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return [json.loads(line) for line in fh if line.strip()]
-    except (OSError, json.JSONDecodeError):
-        return []
+    """读 `.pi/steward/logs/timeline.jsonl`（兼容旧 `.pi/steward/timeline.jsonl`），拿派活的绝对时刻。"""
+    for path in (
+        os.path.join(cwd, ".pi/steward/logs", "timeline.jsonl"),
+        os.path.join(cwd, ".pi/steward", "timeline.jsonl"),
+    ):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return [json.loads(line) for line in fh if line.strip()]
+        except (OSError, json.JSONDecodeError):
+            return []
+    return []
 
 
 def first_assign_ms(cwd: str, task_id: str) -> int | None:

@@ -1,9 +1,9 @@
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { StewardPaths } from "../project/paths.js";
+import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 
-/** 单条已结算任务的观测指标，按行追加写入 `.pi/steward/metrics.jsonl`。 */
+/** 单条已结算任务的观测指标，按行追加写入 `.pi/steward/logs/metrics.jsonl`。 */
 export interface TaskMetricRecord {
 	version: 1;
 	taskId: string;
@@ -104,17 +104,16 @@ export function formatDuration(ms: number): string {
 	return `${mins}m${secs}s`;
 }
 
-/** 追加单条任务指标到 `.pi/steward/metrics.jsonl`（单行 JSONL，旁路容错）。 */
+/** 追加单条任务指标到 `.pi/steward/logs/metrics.jsonl`（单行 JSONL，旁路容错）。 */
 export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord): void {
 	mkdirSync(dirname(paths.metrics), { recursive: true });
 	appendFileSync(paths.metrics, `${JSON.stringify(record)}\n`, "utf8");
 }
 
-/** 读取已记录的任务指标；文件不存在返回空，单行 JSON 损坏跳过，非 ENOENT 读错误抛出。 */
-export function readTaskMetrics(paths: StewardPaths): TaskMetricRecord[] {
+function readMetricFile(filePath: string): TaskMetricRecord[] {
 	let content: string;
 	try {
-		content = readFileSync(paths.metrics, "utf8");
+		content = readFileSync(filePath, "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw error;
@@ -153,6 +152,14 @@ export function readTaskMetrics(paths: StewardPaths): TaskMetricRecord[] {
 		}
 	}
 	return out;
+}
+
+/** 读取已记录的任务指标（自动合并旧位置 `.pi/steward/metrics.jsonl`）；文件不存在返回空，单行 JSON 损坏跳过，非 ENOENT 读错误抛出。 */
+export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): TaskMetricRecord[] {
+	const legacy = legacyLogFile(paths, "metrics.jsonl");
+	const legacyRecords = legacy !== paths.metrics ? readMetricFile(legacy) : [];
+	const currentRecords = readMetricFile(paths.metrics);
+	return legacyRecords.length > 0 ? [...legacyRecords, ...currentRecords] : currentRecords;
 }
 
 /** 计算重叠时间区间的并集总时长（活跃墙钟时间），避免跨任务空闲间隔拉低并行度。 */

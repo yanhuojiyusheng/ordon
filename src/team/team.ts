@@ -36,6 +36,7 @@ export function ensureDirs(paths: StewardPaths): string[] {
 		[paths.notes, "交接笔记"],
 		[paths.sessions, "成员会话"],
 		[paths.archive, "暂离归档"],
+		[paths.logs, "运行日志"],
 	];
 	for (const [dir, what] of subdirs) {
 		try {

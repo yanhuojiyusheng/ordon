@@ -340,7 +340,11 @@ docs: 阿岩(worker) · 小满(reviewer)
   tasks.json           # 统一任务真相源（version=2：未结单任务、状态、交付正文与在途运行快照，自动兼容迁移旧 assigned-tasks.json）
   status/<name>.json    # 每成员状态
   reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
-  metrics.jsonl         # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
+  logs/
+    metrics.jsonl       # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
+    task-history.jsonl  # 已结单/停止任务历史账本
+    timeline.jsonl      # /steward view 协作消息流水线记录
+    token-trace.jsonl   # 回合级 Token 消耗追踪（每轮 API 往返一条）
   notes/<name>.md       # 交接笔记
   handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
   sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl，

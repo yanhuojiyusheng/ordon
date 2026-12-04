@@ -102,7 +102,7 @@ export class ViewFeed {
 	private isOpen = false;
 	private unreadCount = 0;
 	private unreadMessages: ViewMessage[] = [];
-	/** 持久化消息流水线文件路径（`.pi/steward/timeline.jsonl`）。 */
+	/** 持久化消息流水线文件路径（`.pi/steward/logs/timeline.jsonl`）。 */
 	private timelineFile: string | undefined;
 
 	readonly prefs: ViewPreferences = {
@@ -162,10 +162,10 @@ export class ViewFeed {
 	}
 
 	/**
-	 * 绑定项目级流水线持久化文件（`.pi/steward/timeline.jsonl`），
+	 * 绑定项目级流水线持久化文件（`.pi/steward/logs/timeline.jsonl`，兼容读取旧位置 `.pi/steward/timeline.jsonl`），
 	 * 启动或切换项目时自动恢复历史消息，且不触发气泡与未读角标。
 	 */
-	attachTimeline(filePath: string): void {
+	attachTimeline(filePath: string, legacyFilePath?: string): void {
 		if (this.timelineFile === filePath) return;
 		const switching = this.timelineFile !== undefined && this.timelineFile !== filePath;
 		this.timelineFile = filePath;
@@ -178,26 +178,40 @@ export class ViewFeed {
 			this.bossLiveTail = "";
 			this.nextMsgId = 1;
 		}
-		if (!existsSync(filePath)) return;
-		try {
-			const raw = readFileSync(filePath, "utf8");
+		const loadFile = (path: string | undefined): { messages: ViewMessage[]; lineCount: number } => {
+			if (!path || !existsSync(path)) return { messages: [], lineCount: 0 };
+			const raw = readFileSync(path, "utf8");
 			const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
 			const loaded: ViewMessage[] = [];
 			for (const line of lines) {
 				const parsed = parseTimelineMessage(line);
 				if (parsed) loaded.push(parsed);
 			}
-			const trimmed = loaded.length > MAX_MESSAGES ? loaded.slice(-MAX_MESSAGES) : loaded;
-			// 若磁盘累计超出上限，启动时顺手压回最近 MAX_MESSAGES 条，防止无限膨胀。
-			if (lines.length > MAX_MESSAGES) {
+			return { messages: loaded, lineCount: lines.length };
+		};
+		try {
+			const legacy = legacyFilePath && legacyFilePath !== filePath ? loadFile(legacyFilePath) : { messages: [], lineCount: 0 };
+			const current = loadFile(filePath);
+			if (legacy.messages.length === 0 && current.messages.length === 0) return;
+			const currentTrimmed = current.messages.length > MAX_MESSAGES ? current.messages.slice(-MAX_MESSAGES) : current.messages;
+			// 若磁盘累计超出上限，启动时顺手压回最近 MAX_MESSAGES 条，防止无限膨胀（绝不改写旧路径文件）。
+			if (current.lineCount > MAX_MESSAGES) {
 				try {
 					const tmp = `${filePath}.tmp.${process.pid}`;
-					writeFileSync(tmp, `${trimmed.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
+					writeFileSync(tmp, `${currentTrimmed.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
 					renameSync(tmp, filePath);
 				} catch {
 					// 压缩失败不影响本次恢复。
 				}
 			}
+			const combined: ViewMessage[] = [];
+			const seenLoaded = new Set<string>();
+			for (const item of [...legacy.messages, ...currentTrimmed]) {
+				if (seenLoaded.has(item.id)) continue;
+				seenLoaded.add(item.id);
+				combined.push(item);
+			}
+			const trimmed = combined.length > MAX_MESSAGES ? combined.slice(-MAX_MESSAGES) : combined;
 			const existing = this.messages;
 			const seen = new Set(trimmed.map((m) => m.id));
 			const merged = [...trimmed, ...existing.filter((m) => !seen.has(m.id))].slice(-MAX_MESSAGES);

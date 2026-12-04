@@ -1322,7 +1322,7 @@ function drawTasksPane(
 	if (list.length === 0) {
 		const emptyMsg = tab === "inflight"
 			? "当前没有在途或待验收任务 · 对 boss 派活后会在此实时展示「派活人 → 执行人」"
-			: "暂无已结单或停止的历史任务 · 结单/停止后会自动留存在本地 (.pi/steward/task-history.jsonl)";
+			: "暂无已结单或停止的历史任务 · 结单/停止后会自动留存在本地 (.pi/steward/logs/task-history.jsonl)";
 		canvas.drawText(innerX, curY, emptyMsg, palette.style("dim"), innerW, true, palette.ascii);
 		return;
 	}

@@ -2,6 +2,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -309,4 +310,143 @@ await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非�
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+await check("日志路径归口：metrics / task-history / timeline / token-trace 落入 logs/ 且兼容合并读取旧扁平位置", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { legacyLogFile } = await load("project/paths.js");
+	const { appendTaskMetric, readTaskMetrics } = await load("workflow/metrics.js");
+	const { appendTaskHistory, readTaskHistory } = await load("workflow/task-history.js");
+	const { ViewFeed } = await load("tui/view/feed.js");
+
+	const { dir, paths } = freshProject("logs-unify");
+	assert(paths.logs === join(paths.root, "logs"), `logs 目录应为 ${join(paths.root, "logs")}，实际 ${paths.logs}`);
+	assert(paths.metrics === join(paths.logs, "metrics.jsonl"), `metrics 应落入 logs/：${paths.metrics}`);
+	assert(paths.taskHistory === join(paths.logs, "task-history.jsonl"), `taskHistory 应落入 logs/：${paths.taskHistory}`);
+	assert(paths.timeline === join(paths.logs, "timeline.jsonl"), `timeline 应落入 logs/：${paths.timeline}`);
+	assert(paths.tokenTrace === join(paths.logs, "token-trace.jsonl"), `tokenTrace 应落入 logs/：${paths.tokenTrace}`);
+
+	const legacyMetrics = legacyLogFile(paths, "metrics.jsonl");
+	const legacyHistory = legacyLogFile(paths, "task-history.jsonl");
+	const legacyTimeline = legacyLogFile(paths, "timeline.jsonl");
+
+	// 在旧扁平位置预置记录，模拟升级前的老项目目录。
+	writeFileSync(
+		legacyMetrics,
+		`${JSON.stringify({
+			version: 1,
+			taskId: "t-old",
+			member: "w1",
+			codename: "阿岩",
+			role: "worker",
+			department: "",
+			status: "done",
+			startedAt: 1000,
+			finishedAt: 2000,
+			durationMs: 1000,
+			usage: { input: 10, output: 5, cacheRead: 20, cacheWrite: 0, total: 35 },
+			cost: 0.001,
+			worktree: false,
+			retries: 0,
+		})}\n`,
+		"utf8",
+	);
+	writeFileSync(
+		legacyHistory,
+		`${JSON.stringify({
+			version: 1,
+			taskId: "t-old",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "阿岩",
+			department: "",
+			text: "旧任务",
+			outcome: "done",
+			createdAt: 1000,
+			finishedAt: 2000,
+			durationMs: 1000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		})}\n`,
+		"utf8",
+	);
+	writeFileSync(
+		legacyTimeline,
+		`${JSON.stringify({
+			id: "m-1",
+			ts: 1000,
+			from: "boss",
+			fromLabel: "boss",
+			to: "w1",
+			toLabel: "阿岩",
+			kind: "assign",
+			taskId: "t-old",
+			summary: "旧消息",
+		})}\n`,
+		"utf8",
+	);
+
+	// 新写入应仅落入 logs/，不改动旧文件。
+	appendTaskMetric(paths, {
+		version: 1,
+		taskId: "t-new",
+		member: "w1",
+		codename: "阿岩",
+		role: "worker",
+		department: "",
+		status: "done",
+		startedAt: 3000,
+		finishedAt: 4000,
+		durationMs: 1000,
+		usage: { input: 20, output: 10, cacheRead: 30, cacheWrite: 0, total: 60 },
+		cost: 0.002,
+		worktree: false,
+		retries: 0,
+	});
+	appendTaskHistory(paths, {
+		version: 1,
+		taskId: "t-new",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "阿岩",
+		department: "",
+		text: "新任务",
+		outcome: "done",
+		createdAt: 3000,
+		finishedAt: 4000,
+		durationMs: 1000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+	});
+
+	assert(existsSync(paths.metrics) && existsSync(paths.taskHistory), "新写入必须落到 logs/ 下");
+	assert(
+		readFileSync(legacyMetrics, "utf8").trim().split(/\r?\n/).length === 1 &&
+			readFileSync(legacyHistory, "utf8").trim().split(/\r?\n/).length === 1,
+		"新写入不得改写旧位置文件",
+	);
+
+	const metrics = readTaskMetrics(paths);
+	assert(
+		metrics.length === 2 && metrics[0].taskId === "t-old" && metrics[1].taskId === "t-new",
+		`readTaskMetrics 应合并新旧两条：${JSON.stringify(metrics)}`,
+	);
+	const history = readTaskHistory(paths);
+	assert(
+		history.length === 2 && history[0].taskId === "t-old" && history[1].taskId === "t-new",
+		`readTaskHistory 应合并新旧两条：${JSON.stringify(history)}`,
+	);
+
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline, legacyTimeline);
+	const added = feed.pushMessage({ from: "w1", to: "boss", kind: "report", taskId: "t-new", summary: "新消息", ts: 3500 });
+	assert(added.id === "m-2", `接续旧历史后消息 ID 应顺延为 m-2，实际 ${added.id}`);
+	assert(feed.allMessages().length === 2, "内存流水线应合并旧+新消息");
+	assert(existsSync(paths.timeline), "新消息应落入 logs/timeline.jsonl");
+	assert(
+		readFileSync(legacyTimeline, "utf8").trim().split(/\r?\n/).length === 1,
+		`旧 timeline.jsonl 不应被改写，目录=${dir}`,
+	);
 });

@@ -66,12 +66,16 @@ export interface StewardPaths {
 	board: string;
 	/** 已完成任务自动共享的紧凑事实（同任务内跨成员只读可见） */
 	facts: string;
+	/** 运行记录日志目录（`.pi/steward/logs/`） */
+	logs: string;
 	/** 任务级协作观测指标（JSONL，每任务结算追加一行） */
 	metrics: string;
 	/** 已结单/停止任务历史账本（JSONL，跨重启留存） */
 	taskHistory: string;
 	/** `/steward view` 协作消息流水线记录（JSONL，跨重启留存） */
 	timeline: string;
+	/** 回合级 Token 追踪日志（JSONL，每次模型往返追加一行） */
+	tokenTrace: string;
 	/** 待用户处理的雇佣审批申请（首次组队用；跨会话、跨重启保存） */
 	approval: string;
 	/** 暂离（解雇/部门解散）的归档：待交接内容与召回截止点都在这里 */
@@ -108,12 +112,19 @@ export function stewardPaths(root: string): StewardPaths {
 		planDraft: join(base, "plan.draft.md"),
 		board: join(base, "board.md"),
 		facts: join(base, "facts.json"),
-		metrics: join(base, "metrics.jsonl"),
-		taskHistory: join(base, "task-history.jsonl"),
-		timeline: join(base, "timeline.jsonl"),
+		logs: join(base, "logs"),
+		metrics: join(base, "logs", "metrics.jsonl"),
+		taskHistory: join(base, "logs", "task-history.jsonl"),
+		timeline: join(base, "logs", "timeline.jsonl"),
+		tokenTrace: join(base, "logs", "token-trace.jsonl"),
 		approval: join(base, "approval.json"),
 		archive: join(base, "archive"),
 	};
+}
+
+/** 旧版扁平日志文件位置（`.pi/steward/<filename>`），用于向后兼容读取历史记录。 */
+export function legacyLogFile(paths: Pick<StewardPaths, "root">, filename: string): string {
+	return join(paths.root, filename);
 }
 
 /** 清除状态前检查两个布局，保留待验收 checkout 和重试清理所需的索引。 */

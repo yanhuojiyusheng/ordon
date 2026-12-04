@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import type { TaskLifecycleState } from "./inject.js";
 
 const MAX_TASK_HISTORY = 500;
@@ -156,7 +156,7 @@ function describeError(error: unknown): string {
 }
 
 /**
- * 追加一条已结单/停止的任务记录到 `.pi/steward/task-history.jsonl`。
+ * 追加一条已结单/停止的任务记录到 `.pi/steward/logs/task-history.jsonl`。
  *
  * 「追加 1 行 + 阈值压缩」整段都在同一把锁内（`paths.locks/task-history.sqlite`，只保任务历史、
  * 不与主 `state.sqlite` 互斥，因此不把历史写盘的同步延迟串进花名册/任务账本主链）：另一个进程
@@ -252,12 +252,11 @@ function compactTaskHistory(paths: StewardPaths): void {
 	}
 }
 
-/** 读取 `.pi/steward/task-history.jsonl`（旧 → 新顺序，默认最多返回最近 200 条）。 */
-export function readTaskHistory(paths: StewardPaths, limit = 200): TaskHistoryRecord[] {
-	if (!existsSync(paths.taskHistory) || limit <= 0) return [];
+function readHistoryFile(filePath: string): TaskHistoryRecord[] {
+	if (!existsSync(filePath)) return [];
 	let raw = "";
 	try {
-		raw = readFileSync(paths.taskHistory, "utf8");
+		raw = readFileSync(filePath, "utf8");
 	} catch {
 		return [];
 	}
@@ -266,5 +265,15 @@ export function readTaskHistory(paths: StewardPaths, limit = 200): TaskHistoryRe
 		const parsed = parseHistoryLine(line);
 		if (parsed) out.push(parsed);
 	}
+	return out;
+}
+
+/** 读取 `.pi/steward/logs/task-history.jsonl`（兼容合并旧位置 `.pi/steward/task-history.jsonl`，旧 → 新顺序，默认最多返回最近 200 条）。 */
+export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory">, limit = 200): TaskHistoryRecord[] {
+	if (limit <= 0) return [];
+	const legacy = legacyLogFile(paths, "task-history.jsonl");
+	const legacyRows = legacy !== paths.taskHistory ? readHistoryFile(legacy) : [];
+	const currentRows = readHistoryFile(paths.taskHistory);
+	const out = legacyRows.length > 0 ? [...legacyRows, ...currentRows] : currentRows;
 	return out.length > limit ? out.slice(-limit) : out;
 }
