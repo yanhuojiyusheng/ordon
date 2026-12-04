@@ -1454,6 +1454,23 @@ export class TaskController {
 			// 上级在原回合自然结束前已完成验收结单：摘出 pending 并打标，避免原回合收尾覆写已验收报告或补发重复回执。
 			pendingJob.settledByFinish = true;
 			this.host.pending.delete(cleanId);
+			// 若该成员正挂在当前已结单任务的 `wait` 上，必须主动中止并等待旧回合退出：
+			// 立即释放旧 worktree 与队头，让排在队列后的新单走正规 executeTaskBody 切 worktree 并采集真实 metrics 基线，
+			// 绝不留着僵尸回合被结单通知唤醒去跑下一单。
+			const runningThisTask =
+				!wasConcurrent &&
+				(this.host.tracker.get(target)?.taskId === cleanId || this.host.worktrees.writers.get(cleanId) === target);
+			if (runningThisTask && this.host.tracker.get(target)?.state === "waiting") {
+				const taskPromise = this.host.taskPromises.get(cleanId);
+				pendingJob.cancellation.abort();
+				await this.host.pool.abort(target).catch(() => {});
+				if (taskPromise) {
+					await Promise.race([
+						taskPromise.catch(() => {}),
+						new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+					]);
+				}
+			}
 		}
 		// 显式结单（验收 done / 取消 cancelled）都要结算关注该工单的屏障，同一个成功终局位置只结算一次：
 		// 屏障登记的是工单号，结单后回执不会再由成员回合送达，只能在这里收口。
@@ -1658,10 +1675,20 @@ export class TaskController {
 			summary: `${actionLabel}（已移出任务目录）${summaryNote}`,
 		});
 
-		const memberStatus = this.host.tracker.get(target)?.state ?? "idle";
+		const memberTracker = this.host.tracker.get(target);
+		const memberStatus = memberTracker?.state ?? "idle";
+		const runningFinishedTask = memberTracker?.taskId === cleanId;
+		const hasActiveRemaining = remainingForTarget.some((r) => r.state === "active");
+		const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
 		const notice = `[steward] 任务 ${cleanId} 已由 ${actorLabel} ${actionLabel}${summaryNote}。${remainingForTarget.length === 0 ? "当前已无剩余任务，可保持空闲。" : `当前仍有 ${remainingForTarget.length} 项在途任务（见最新状态块 [TASKS]）。`}`;
 		if (this.host.team.members[target] && !this.host.stoppingMembers.has(target)) {
-			if (memberStatus === "running" || (memberStatus === "waiting" && remainingForTarget.length > 0)) {
+			// 若成员正在收尾刚结掉的 `cleanId` 且剩余任务全在队列里等待出队，一律走 `pool.say` 只记历史不唤醒，
+			// 避免把成员唤醒在已结单任务的僵尸回合/旧 worktree 里提前干掉排队中的下一单并吞掉 metrics 指标；
+			// 仅在运行中且无“仅剩排队单的僵尸续命”风险，或正在等待另一条已激活任务时才用 `pool.insert`。
+			const shouldWake =
+				!hasQueuedOnlyOnFinishedTurn &&
+				(memberStatus === "running" || (memberStatus === "waiting" && !runningFinishedTask && hasActiveRemaining));
+			if (shouldWake) {
 				void this.host.pool.insert(target, notice).catch(() => {});
 			} else {
 				void this.host.pool.say(target, notice).catch(() => {});
@@ -3074,6 +3101,14 @@ export class TaskController {
 			if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 			return;
 		}
+		if (!pending.reworkPrompt && !pending.resuming && this.host.assignedTasks.get(taskId)?.reportedDone === true) {
+			// 该排队新单在出队前已被成员提前 report(done) 交卷：补写报告并释放队列槽，
+			// 不再覆写回 active 空转或写入 0-token 假指标。
+			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt: pending.acceptedAt, cleanupWarning: undefined });
+			this.releaseQueueSlot(taskId, pending);
+			this.host.onChange();
+			return;
+		}
 
 		let startedAt = Date.now();
 		let releaseMainWriter: (() => void) | undefined;
@@ -3228,7 +3263,7 @@ export class TaskController {
 				!this.host.isPaused &&
 				this.host.tracker.get(target)?.taskId === taskId
 			) {
-				this.host.tracker.finish(target, cancellation.signal.aborted ? "cancelled" : undefined);
+				this.host.tracker.finish(target, cancellation.signal.aborted && !pending.settledByFinish ? "cancelled" : undefined);
 			}
 		}
 		if (active() && !pending.settledByFinish) {

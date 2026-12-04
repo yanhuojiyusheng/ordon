@@ -4577,3 +4577,151 @@ await check("TaskStore：统一 tasks.json (v2) 合并迁移旧 assigned-tasks.j
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_task(done) 主动退场，排队新单正确进独立 worktree 并记全量指标（防 46ms/0-token 吞指标）", async () => {
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	const dir = initGitRepo("steward-finish-wait-metrics-");
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-finish-wait-metrics", deliverToBoss: () => {} });
+		let phase = "t1-initial";
+		let abortCount = 0;
+		const inserts = [];
+		const says = [];
+		const t2Prompts = [];
+		const dirsByPhase = new Map();
+		const reworkWaiting = Promise.withResolvers();
+		const reworkHold = Promise.withResolvers();
+		const t2Done = Promise.withResolvers();
+		let currentUsage = { input: 10_000, output: 1_000, cacheRead: 20_000, cacheWrite: 0, total: 31_000 };
+		let currentCost = 0.02;
+
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async (name, targetDir) => {
+			dirsByPhase.set(`${phase}:${name}`, targetDir);
+		};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		rt.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			return "";
+		};
+		rt.pool.say = async (name, text) => {
+			says.push({ name, text });
+		};
+		rt.pool.abort = async () => {
+			abortCount += 1;
+			reworkHold.resolve();
+		};
+		rt.usageOf = () => ({ usage: { ...currentUsage }, cost: currentCost });
+
+		rt.pool.runTask = async (name, prompt, _timeout, signal) => {
+			if (phase === "t1-initial") {
+				currentUsage = { input: 30_000, output: 3_000, cacheRead: 50_000, cacheWrite: 0, total: 83_000 };
+				currentCost = 0.05;
+				return { status: "done", text: "t1 首轮完成" };
+			}
+			if (phase === "t1-rework") {
+				// 模拟成员在被 talk 重开的 t1 回合末尾调用 wait，挂起在 waiting 态。
+				rt.tracker.observe(name, { kind: "waiting" });
+				reworkWaiting.resolve();
+				await reworkHold.promise;
+				if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+				return { status: "done", text: "t1 返工结束" };
+			}
+			// t2 正规出队运行：记录收到的派活提示词并累计真实 Token 与费用。
+			t2Prompts.push(prompt);
+			currentUsage = { input: 150_000, output: 12_000, cacheRead: 600_000, cacheWrite: 0, total: 762_000 };
+			currentCost = 0.17;
+			t2Done.resolve();
+			return { status: "done", text: "t2 编码与验证完成" };
+		};
+
+		// 1) t1 首轮在隔离 worktree 完成进入 pending_review。
+		const t1 = await rt.createTask("w1", "修复 TUI 视图", undefined, undefined, { isolate: true });
+		await rt.settlePending(3000);
+		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "t1 应进入 pending_review");
+
+		// 2) Boss 带单号 talk 重开 t1，w1 进入 waiting 挂起；10 秒内 Boss 派新单 t2（进入排队）。
+		phase = "t1-rework";
+		const talkRes = await rt.sendTalk("boss", "w1", "导出补丁路径", t1.taskId);
+		assert(talkRes.ok, `带单号 talk 重开 t1 应成功：${JSON.stringify(talkRes)}`);
+		await reworkWaiting.promise;
+		assert(rt.tracker.get("w1")?.state === "waiting" && rt.tracker.get("w1")?.taskId === t1.taskId, "w1 应挂起在 t1 的 waiting 态");
+
+		const t2 = await rt.createTask("w1", "修复 host.ts spawn 失败", undefined, undefined, { isolate: true });
+		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state === "queued", "t2 应先排在 t1 后面");
+
+		// 3) Boss 调 finish_task(t1, done)：必须主动结束 t1 挂起的 wait，绝不用 pool.insert 唤醒僵尸回合；
+		//    t2 随即正规出队切进自己的独立 worktree 并完整记录真实 Token/Cost/worktree=true 指标。
+		phase = "t2-run";
+		const fin1 = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "t1 补丁已验收" });
+		assert(fin1.ok, `finishTask(t1, done) 应成功：${JSON.stringify(fin1)}`);
+		assert(abortCount === 1, `应主动 abort 释放 t1 挂起的 wait，实际 abortCount=${abortCount}`);
+		assert(
+			!inserts.some((m) => m.name === "w1" && m.text.includes(t1.taskId)),
+			`不得用 pool.insert 唤醒刚结单的僵尸回合去提前干排队单：${JSON.stringify(inserts)}`,
+		);
+		assert(
+			says.some((m) => m.name === "w1" && m.text.includes(t1.taskId)),
+			`结单通知应通过 pool.say 静默写入历史：${JSON.stringify(says)}`,
+		);
+
+		await t2Done.promise;
+		await rt.settlePending(3000);
+		assert(
+			t2Prompts.length === 1 && t2Prompts[0].includes(t2.taskId),
+			`t2 应由正规 executeTaskBody 恰好启动 1 次并携带自身 taskId：${JSON.stringify(t2Prompts)}`,
+		);
+		assert(dirsByPhase.get("t2-run:w1")?.includes(t2.taskId), `t2 必须切进自己的独立 worktree，实际 ${dirsByPhase.get("t2-run:w1")}`);
+		const t2Metrics = readTaskMetrics(paths).filter((m) => m.taskId === t2.taskId);
+		assert(t2Metrics.length === 1, `t2 应恰好落盘 1 条指标，实际 ${JSON.stringify(t2Metrics)}`);
+		assert(
+			t2Metrics[0].status === "done" &&
+				t2Metrics[0].worktree === true &&
+				t2Metrics[0].usage.total === 679_000 &&
+				Math.abs(t2Metrics[0].cost - 0.12) < 1e-6,
+			`t2 必须完整记录真实 Token/Cost/worktree 指标而非 0-token 假指标：${JSON.stringify(t2Metrics[0])}`,
+		);
+
+		// 4) 兜底防线：若某条排队中的非返工新单 t3 在出队前已被成员提前 report(done)，出队时绝不再空转或写入 0-token 假指标。
+		const holdBlock = Promise.withResolvers();
+		const blockEntered = Promise.withResolvers();
+		let t3Ran = false;
+		let part4Runs = 0;
+		rt.pool.runTask = async () => {
+			part4Runs += 1;
+			if (part4Runs === 1) {
+				blockEntered.resolve();
+				await holdBlock.promise;
+				return { status: "done", text: "占位完成" };
+			}
+			t3Ran = true;
+			return { status: "done", text: "不该跑" };
+		};
+		rt.start();
+		const handler = rt.pool.eventHandlers[0];
+		await rt.createTask("w1", "占位单");
+		await blockEntered.promise;
+		const t3 = await rt.createTask("w1", "被提前交卷的排队单");
+		handler("w1", {
+			kind: "report",
+			generation: 1,
+			taskId: t3.taskId,
+			reportKind: "done",
+			escalate: false,
+			text: "提前交卷内容",
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		holdBlock.resolve();
+		await rt.settlePending(3000);
+		assert(!t3Ran, "出队前已被 report(done) 的排队新单不得再次调 pool.runTask 空转");
+		assert(
+			readTaskMetrics(paths).filter((m) => m.taskId === t3.taskId).length === 0,
+			"兜底早退不得向 metrics.jsonl 写入 0-token 假指标",
+		);
+		assert(existsSync(t3.reportPath) && readFileSync(t3.reportPath, "utf8").includes("提前交卷内容"), "兜底早退应确保正式报告已落盘");
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
