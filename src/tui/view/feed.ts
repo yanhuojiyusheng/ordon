@@ -25,15 +25,16 @@ const TRANSITION_TTL_MS = 500;
 /** 历史回放时可安全还原参数摘要的非 shell 工具白名单（严守 M13：bash/codemode 等绝不还原历史参数）。 */
 const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"create_task",
+	"update_task",
 	"talk",
 	"finish_task",
+	"plan",
 	"hire",
 	"fire",
 	"recall",
 	"wait",
 	"worktree",
 	"get_task",
-	"propose_plan",
 	"department",
 	"pause",
 	"resume",

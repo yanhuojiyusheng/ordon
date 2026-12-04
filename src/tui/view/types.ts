@@ -1,5 +1,6 @@
 import type { MemberState, MemberUsage, Role } from "../../team/types.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
+import type { TaskPlanSnapshot } from "../../workflow/task-plan.js";
 
 /** 可视化视图配置（位于 config.json 的 `view` 字段）。 */
 export interface ViewConfig {
@@ -81,7 +82,7 @@ export type TimelineMode = "compact" | "expanded" | "hidden";
 export type SizeMode = "wide" | "standard" | "compact" | "list";
 /** 空格切换的连线叠加层模式：空白（默认，等待节点弱提示）→ 等待对象连线 → 任务下发连线。 */
 export type LinkOverlayMode = "none" | "wait" | "assign";
-export type TasksTab = "inflight" | "history";
+export type TasksTab = "inflight" | "plans" | "history";
 export type ViewTaskItem = InFlightTaskRecord;
 export type ViewTaskHistoryItem = TaskHistoryRecord;
 
@@ -114,6 +115,8 @@ export interface BossView {
 	waitUntil?: number;
 	/** 等待状态时正在等待的目标成员代号列表。 */
 	waitingOn?: string[];
+	/** Boss 当前激活根任务的个人执行计划快照。 */
+	plan?: TaskPlanSnapshot;
 	usage?: MemberUsage;
 	cost: number;
 	tokens: number;
@@ -147,6 +150,10 @@ export interface MemberView {
 	usage?: MemberUsage;
 	cost: number;
 	worktreeBranch?: string;
+	/** 成员当前激活任务的个人执行计划快照。 */
+	plan?: TaskPlanSnapshot;
+	planDone?: number;
+	planTotal?: number;
 	/** 最近 60 秒按 5 秒分桶的活动计数（固定 12 格）。 */
 	activity: number[];
 }
@@ -186,7 +193,7 @@ export interface CardTransition {
 export interface ViewSnapshot {
 	project: string;
 	taskTitle?: string;
-	draftPhase: string;
+	draftPhase?: string;
 	totalCost: number;
 	totalTokens: number;
 	alertCount: number;

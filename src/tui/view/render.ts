@@ -1,6 +1,8 @@
 import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { roleLabel } from "../../rack/rack-protocol.js";
+import { extractTaskGoal } from "../../workflow/brief.js";
 import { formatCacheRate } from "../../workflow/metrics.js";
+import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ActiveArrowState } from "./animator.js";
 import { type BorderStyle, Canvas, type CellStyle } from "./canvas.js";
 import type { CardPlacement, ViewLayout } from "./layout.js";
@@ -156,7 +158,13 @@ function drawTopBar(
 	x += canvas.drawText(x, 0, ` pi-steward · ${snapshot.project} `, palette.style("accent", { bold: true }), maxLeftX - x, true, palette.ascii);
 
 	if (snapshot.taskTitle && x + 6 < maxLeftX) {
-		const taskStr = `${hChar} ${snapshot.taskTitle} (${phaseLabel(snapshot.draftPhase)}) `;
+		const bossCounts = snapshot.boss.plan?.steps.length ? planCounts(snapshot.boss.plan) : undefined;
+		const tag = bossCounts
+			? `${bossCounts.done}/${bossCounts.total}步`
+			: snapshot.draftPhase
+				? phaseLabel(snapshot.draftPhase)
+				: undefined;
+		const taskStr = `${hChar} ${snapshot.taskTitle}${tag ? ` (${tag})` : ""} `;
 		x += canvas.drawText(x, 0, taskStr, palette.style("text"), maxLeftX - x, true, palette.ascii);
 	}
 
@@ -254,7 +262,8 @@ function drawTopNodes(
 	}
 
 	const shortModel = boss.model ? boss.model.split("/").pop() : undefined;
-	const titleParts = [`${palette.icons.boss} BOSS`];
+	const bossPlanCounts = boss.plan?.steps.length ? planCounts(boss.plan) : undefined;
+	const titleParts = [`${palette.icons.boss} BOSS${bossPlanCounts ? ` [${bossPlanCounts.done}/${bossPlanCounts.total}]` : ""}`];
 	if (shortModel) titleParts.push(shortModel);
 	const rightTitle = boss.pendingHint ? `${palette.icons.pending} ${boss.pendingHint}` : stateText;
 	const rightStyle = boss.pendingHint ? palette.style("warning", { bold: true }) : stateStyle;
@@ -405,7 +414,7 @@ function drawDepartments(
 	flashingIds: ReadonlySet<string>,
 ): void {
 	if (snapshot.departments.length === 0) {
-		const msg = "还没有成员 · 对 boss 下达任务并确认编制计划后即可组建团队";
+		const msg = "还没有成员 · 对 boss 下达任务并批准首批雇佣后即可组建团队";
 		const cx = Math.max(2, Math.floor((layout.width - visibleWidth(msg)) / 2));
 		const cy = layout.deptArea.y + Math.floor(layout.deptArea.h / 2);
 		canvas.drawText(cx, cy, msg, palette.style("muted"), layout.deptArea.w, true, palette.ascii);
@@ -598,7 +607,8 @@ function drawMemberCard(
 	}
 
 	const mgrPrefix = card.isManager ? `${palette.icons.manager} ` : "";
-	const title = ` ${mgrPrefix}${member.codename} · ${roleLabel(member.role)} `;
+	const planBadge = member.planTotal && member.planTotal > 0 ? ` [${member.planDone ?? 0}/${member.planTotal}]` : "";
+	const title = ` ${mgrPrefix}${member.codename} · ${roleLabel(member.role)}${planBadge} `;
 
 	canvas.drawBox(x, y, w, h, borderStyle, {
 		kind: borderKind,
@@ -1101,6 +1111,16 @@ function drawDetailPane(
 		if (curY > maxY) break;
 		canvas.drawText(innerX, curY++, line, palette.style("muted"), innerW, true, palette.ascii);
 	}
+	const detailPlan = isBoss ? snapshot.boss.plan : member?.plan;
+	if (detailPlan?.steps.length && curY <= maxY) {
+		const counts = planCounts(detailPlan);
+		const head = `执行计划：${counts.done}/${counts.total} steps${detailPlan.note ? ` · ${detailPlan.note}` : ""}`;
+		canvas.drawText(innerX, curY++, head, palette.style("accent", { bold: true }), innerW, true, palette.ascii);
+		for (let i = 0; i < detailPlan.steps.length && curY <= maxY; i++) {
+			const step = detailPlan.steps[i]!;
+			drawPlanStepRow(canvas, innerX + 1, curY++, Math.max(1, innerW - 1), step, i === 0, palette);
+		}
+	}
 	if (curY <= maxY) {
 		canvas.drawHLine(innerX, curY++, innerW, palette.ascii ? "-" : "─", palette.style("borderMuted"));
 	}
@@ -1177,6 +1197,58 @@ function wrapMultiParagraphs(text: string, width: number, ascii: boolean): strin
 	return lines;
 }
 
+function drawPlanStepRow(
+	canvas: Canvas,
+	x: number,
+	y: number,
+	maxW: number,
+	step: TaskPlanSnapshot["steps"][number],
+	isFirst: boolean,
+	palette: ViewPalette,
+): void {
+	if (maxW <= 0) return;
+	const branch = isFirst ? (palette.ascii ? "\\- " : "└ ") : "  ";
+	let curX = x;
+	const limitX = x + maxW;
+	curX += canvas.drawText(curX, y, branch, palette.style("dim"), limitX - curX, false, palette.ascii);
+	if (curX >= limitX) return;
+	if (step.status === "done") {
+		const icon = palette.ascii ? "+ " : "✓ ";
+		curX += canvas.drawText(curX, y, icon, palette.style("success", { bold: true }), limitX - curX, false, palette.ascii);
+		if (curX < limitX) {
+			canvas.drawText(curX, y, step.title, palette.style("muted"), limitX - curX, true, palette.ascii);
+		}
+	} else if (step.status === "in_progress") {
+		const icon = palette.ascii ? "* " : "● ";
+		curX += canvas.drawText(curX, y, icon, palette.style("warning", { bold: true }), limitX - curX, false, palette.ascii);
+		if (curX < limitX) {
+			canvas.drawText(curX, y, step.title, palette.style("text", { bold: true }), limitX - curX, true, palette.ascii);
+		}
+	} else {
+		const icon = palette.ascii ? "o " : "○ ";
+		canvas.drawText(curX, y, `${icon}${step.title}`, palette.style("dim"), limitX - curX, true, palette.ascii);
+	}
+}
+
+export function planItemsOf(snapshot: ViewSnapshot): ViewTaskItem[] {
+	const items = snapshot.tasks.filter((t) => Boolean(t.plan?.steps.length));
+	if (snapshot.boss.plan?.steps.length && !items.some((t) => t.target === "boss")) {
+		items.unshift({
+			taskId: "boss-root",
+			assigner: "user",
+			assignerLabel: "用户",
+			target: "boss",
+			targetLabel: "boss",
+			department: "",
+			state: "active",
+			text: snapshot.taskTitle ?? "当前根任务",
+			createdAt: snapshot.boss.plan.updatedAt,
+			plan: snapshot.boss.plan,
+		});
+	}
+	return items;
+}
+
 function drawTasksPane(
 	canvas: Canvas,
 	snapshot: ViewSnapshot,
@@ -1188,14 +1260,15 @@ function drawTasksPane(
 	if (area.h < 4 || area.w < 16) return;
 
 	const tab: TasksTab = state.tasksTab ?? "inflight";
-	const list = tab === "inflight" ? snapshot.tasks : snapshot.taskHistory;
+	const planItems = planItemsOf(snapshot);
+	const list = tab === "inflight" ? snapshot.tasks : tab === "plans" ? planItems : snapshot.taskHistory;
 	const cursor = list.length > 0 ? Math.max(0, Math.min(state.tasksCursor ?? 0, list.length - 1)) : 0;
 	const detailOpen = Boolean(state.tasksDetailOpen) && list.length > 0;
 
 	const title = detailOpen
 		? " 任务详情 "
-		: ` 任务追踪 · 在途 ${snapshot.tasks.length} · 历史 ${snapshot.taskHistory.length} `;
-	const rightTitle = detailOpen ? " Esc 返回列表 " : " k/Esc 关闭 ";
+		: ` 任务追踪 · 在途 ${snapshot.tasks.length} · 计划 ${planItems.length} · 历史 ${snapshot.taskHistory.length} `;
+	const rightTitle = detailOpen ? " Esc 返回列表 " : " k/p/Esc 关闭 ";
 
 	canvas.drawBox(area.x, area.y, area.w, area.h, palette.style("accent", { bold: true }), {
 		kind: "rounded",
@@ -1221,7 +1294,7 @@ function drawTasksPane(
 		const metaLines: string[] = [
 			`派活流向：${selected.assignerLabel} (${selected.assigner}) ${arrow} ${selected.targetLabel} (${selected.target}) · 部门：${deptText}`,
 		];
-		if (tab === "inflight") {
+		if (tab === "inflight" || tab === "plans") {
 			const item = selected as ViewTaskItem;
 			const vis = inFlightStateVisual(item, palette);
 			const elapsed = formatDuration(Math.max(0, state.now - (item.startedAt ?? item.createdAt)));
@@ -1245,6 +1318,22 @@ function drawTasksPane(
 			const st = line.startsWith("派活流向：") ? palette.style("text", { bold: true }) : palette.style("muted");
 			canvas.drawText(innerX, curY++, line, st, innerW, true, palette.ascii);
 		}
+		if ((tab === "inflight" || tab === "plans") && (selected as ViewTaskItem).plan?.steps.length && curY <= maxY) {
+			const itemPlan = (selected as ViewTaskItem).plan!;
+			const counts = planCounts(itemPlan);
+			canvas.drawText(
+				innerX,
+				curY++,
+				`执行计划：${counts.done}/${counts.total} steps${itemPlan.note ? ` · ${itemPlan.note}` : ""}`,
+				palette.style("accent", { bold: true }),
+				innerW,
+				true,
+				palette.ascii,
+			);
+			for (let i = 0; i < itemPlan.steps.length && curY <= maxY; i++) {
+				drawPlanStepRow(canvas, innerX + 1, curY++, Math.max(1, innerW - 1), itemPlan.steps[i]!, i === 0, palette);
+			}
+		}
 		if (curY <= maxY) {
 			canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
 		}
@@ -1255,7 +1344,7 @@ function drawTasksPane(
 		const bodyLines: string[] = [];
 		const taskText = selected.text.trim() || "（无任务正文）";
 		bodyLines.push(...wrapMultiParagraphs(`任务内容：${taskText}`, innerW, palette.ascii));
-		if (tab === "inflight") {
+		if (tab === "inflight" || tab === "plans") {
 			const item = selected as ViewTaskItem;
 			if (item.lastReportText?.trim()) {
 				bodyLines.push(...wrapMultiParagraphs(`最近汇报：${item.lastReportText}`, innerW, palette.ascii));
@@ -1286,24 +1375,25 @@ function drawTasksPane(
 		return;
 	}
 
-	// Tab 栏：在途任务 vs 历史任务
+	// Tab 栏：在途任务 / 执行计划 / 历史任务
 	let tabX = innerX;
 	const maxTabX = innerX + innerW;
 	const inflightTab = ` [1] 在途任务 (${snapshot.tasks.length}) `;
-	const historyTab = ` [2] 历史任务 (${snapshot.taskHistory.length}) `;
-	const inflightStyle = tab === "inflight"
-		? palette.style("accent", { bold: true, inverse: true })
-		: palette.style("muted");
-	const historyStyle = tab === "history"
-		? palette.style("accent", { bold: true, inverse: true })
-		: palette.style("muted");
-	tabX += canvas.drawText(tabX, curY, inflightTab, inflightStyle, Math.max(0, maxTabX - tabX), true, palette.ascii);
+	const plansTab = ` [2] 执行计划 (${planItems.length}) `;
+	const historyTab = ` [3] 历史任务 (${snapshot.taskHistory.length}) `;
+	const tabStyleOf = (target: TasksTab) =>
+		tab === target ? palette.style("accent", { bold: true, inverse: true }) : palette.style("muted");
+	tabX += canvas.drawText(tabX, curY, inflightTab, tabStyleOf("inflight"), Math.max(0, maxTabX - tabX), true, palette.ascii);
 	if (tabX + 1 < maxTabX) {
 		tabX += 1;
-		tabX += canvas.drawText(tabX, curY, historyTab, historyStyle, Math.max(0, maxTabX - tabX), true, palette.ascii);
+		tabX += canvas.drawText(tabX, curY, plansTab, tabStyleOf("plans"), Math.max(0, maxTabX - tabX), true, palette.ascii);
+	}
+	if (tabX + 1 < maxTabX) {
+		tabX += 1;
+		tabX += canvas.drawText(tabX, curY, historyTab, tabStyleOf("history"), Math.max(0, maxTabX - tabX), true, palette.ascii);
 	}
 	if (tabX + 16 < maxTabX) {
-		const subHint = "  Tab/←→ 切换 · ↑↓ 移动 · Enter 详情";
+		const subHint = "  Tab/←→/123 切换 · ↑↓ 移动 · Enter 详情";
 		canvas.drawText(tabX, curY, subHint, palette.style("dim"), Math.max(0, maxTabX - tabX), true, palette.ascii);
 	}
 	curY += 1;
@@ -1317,10 +1407,106 @@ function drawTasksPane(
 	if (listRows <= 0) return;
 
 	if (list.length === 0) {
-		const emptyMsg = tab === "inflight"
-			? "当前没有在途或待验收任务 · 对 boss 派活后会在此实时展示「派活人 → 执行人」"
-			: "暂无已结单或停止的历史任务 · 结单/停止后会自动留存在本地 (.pi/steward/logs/task-history.jsonl)";
+		const emptyMsg =
+			tab === "inflight"
+				? "当前没有在途或待验收任务 · 对 boss 派活后会在此实时展示「派活人 → 执行人」"
+				: tab === "plans"
+					? "当前没有活跃的执行计划 · Boss 或成员对 ≥ 3 步任务调用 plan 后在此实时展示步骤树"
+					: "暂无已结单或停止的历史任务 · 结单/停止后会自动留存在本地 (.pi/steward/logs/task-history.jsonl)";
 		canvas.drawText(innerX, curY, emptyMsg, palette.style("dim"), innerW, true, palette.ascii);
+		return;
+	}
+
+	if (tab === "plans") {
+		type PlanRenderRow =
+			| { kind: "header"; itemIdx: number; item: ViewTaskItem }
+			| { kind: "step"; itemIdx: number; step: TaskPlanSnapshot["steps"][number]; isFirst: boolean }
+			| { kind: "spacer"; itemIdx: number };
+		const planRows: PlanRenderRow[] = [];
+		let selectedStart = 0;
+		let selectedEnd = 0;
+		planItems.forEach((item, itemIdx) => {
+			if (itemIdx === cursor) selectedStart = planRows.length;
+			planRows.push({ kind: "header", itemIdx, item });
+			const steps = item.plan?.steps ?? [];
+			steps.forEach((step, sIdx) => {
+				planRows.push({ kind: "step", itemIdx, step, isFirst: sIdx === 0 });
+			});
+			if (itemIdx < planItems.length - 1) {
+				planRows.push({ kind: "spacer", itemIdx });
+			}
+			if (itemIdx === cursor) selectedEnd = planRows.length - 1;
+		});
+
+		let rowStart = 0;
+		if (planRows.length > listRows) {
+			if (selectedEnd >= listRows) {
+				rowStart = Math.min(selectedStart, Math.max(0, planRows.length - listRows));
+			}
+		}
+		if (planRows.length > listRows && curY > area.y + 1) {
+			const scrollTag = ` ${rowStart > 0 ? "↑" : ""}${rowStart + listRows < planRows.length ? "↓" : ""} `;
+			const sw = visibleWidth(scrollTag);
+			if (innerW > sw + 2) {
+				canvas.drawText(innerX + innerW - sw, curY - 1, scrollTag, palette.style("dim"), sw, false, palette.ascii);
+			}
+		}
+
+		const visibleRows = planRows.slice(rowStart, rowStart + listRows);
+		for (let i = 0; i < visibleRows.length; i++) {
+			const pr = visibleRows[i]!;
+			const y = curY + i;
+			if (pr.kind === "spacer") continue;
+			if (pr.kind === "header") {
+				const selected = pr.itemIdx === cursor;
+				const p = pr.item.plan!;
+				const counts = planCounts(p);
+				let x = innerX;
+				const rowMaxX = innerX + innerW;
+				const marker = selected ? (palette.ascii ? "> " : "▸ ") : "  ";
+				x += canvas.drawText(
+					x,
+					y,
+					marker,
+					selected ? palette.style("accent", { bold: true }) : palette.style("dim"),
+					rowMaxX - x,
+					false,
+					palette.ascii,
+				);
+				const ownerStr =
+					pr.item.target === "boss"
+						? `${palette.icons.boss} BOSS `
+						: `${pr.item.targetLabel}${pr.item.department ? `(${pr.item.department})` : ""} `;
+				x += canvas.drawText(
+					x,
+					y,
+					ownerStr,
+					palette.style(pr.item.target === "boss" ? "warning" : "text", { bold: true, inverse: selected }),
+					Math.min(28, Math.max(0, rowMaxX - x)),
+					true,
+					palette.ascii,
+				);
+				const progressStr = ` ${counts.done}/${counts.total} steps `;
+				x += canvas.drawText(x, y, progressStr, palette.style("accent", { bold: true }), Math.max(0, rowMaxX - x), true, palette.ascii);
+				const age = formatShortDuration(Math.max(0, state.now - p.updatedAt));
+				x += canvas.drawText(x, y, `${age}前 `, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
+				const goalSummary = extractTaskGoal(pr.item.text);
+				const noteOrGoal = p.note ? `${p.note} · ${goalSummary}` : goalSummary;
+				if (x < rowMaxX && noteOrGoal) {
+					canvas.drawText(
+						x,
+						y,
+						noteOrGoal,
+						selected ? palette.style("text", { bold: true }) : palette.style("muted"),
+						rowMaxX - x,
+						true,
+						palette.ascii,
+					);
+				}
+			} else {
+				drawPlanStepRow(canvas, innerX + 3, y, Math.max(1, innerW - 3), pr.step, pr.isFirst, palette);
+			}
+		}
 		return;
 	}
 
@@ -1355,10 +1541,13 @@ function drawTasksPane(
 
 			const elapsed = formatDuration(Math.max(0, state.now - (item.startedAt ?? item.createdAt)));
 			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
-			const metaPart = ` ${elapsed}${wtTag} `;
+			const planCountsPart = item.plan?.steps.length
+				? ` [${planCounts(item.plan).done}/${planCounts(item.plan).total}]`
+				: "";
+			const metaPart = ` ${elapsed}${planCountsPart}${wtTag} `;
 			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
 
-			const summaryText = item.text.replace(/\s+/g, " ").trim();
+			const summaryText = extractTaskGoal(item.text) || item.text.replace(/\s+/g, " ").trim();
 			if (x < rowMaxX && summaryText) {
 				canvas.drawText(x, y, summaryText, selected ? palette.style("text", { bold: true }) : palette.style("muted"), rowMaxX - x, true, palette.ascii);
 			}
@@ -1375,7 +1564,7 @@ function drawTasksPane(
 			const metaPart = ` ${dur} ${formatClock(item.finishedAt)}${wtTag} `;
 			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
 
-			const rawSummary = (item.summary || item.text).replace(/\s+/g, " ").trim();
+			const rawSummary = (item.summary || extractTaskGoal(item.text) || item.text).replace(/\s+/g, " ").trim();
 			if (x < rowMaxX && rawSummary) {
 				canvas.drawText(x, y, rawSummary, selected ? palette.style("text", { bold: true }) : palette.style("muted"), rowMaxX - x, true, palette.ascii);
 			}
@@ -1401,14 +1590,15 @@ function drawBottomBar(
 	const modeLabel = linkModeLabel(state.linkMode ?? "none");
 	if (state.tasksOpen) {
 		hint = state.tasksDetailOpen
-			? " Esc 返回列表 · ↑↓/PgUp/PgDn 滚动 · k/q 关闭 "
-			: " Esc/k 返回主图 · Tab/←→ 切换在途/历史 · ↑↓ 选择 · Enter 详情 · q 关闭 ";
+			? " Esc 返回列表 · ↑↓/PgUp/PgDn 滚动 · k/p/q 关闭 "
+			: " Esc/k 返回主图 · Tab/←→/123 切换在途/计划/历史 · ↑↓ 选择 · Enter 详情 · q 关闭 ";
 	} else if (state.detailId) {
 		hint = " Esc 返回 · ↑↓/PgUp/PgDn 滚动日志 · q 关闭 ";
 	} else if (w < 54) {
-		hint = ` Esc 关闭 · k 任务(${snapshot.tasks.length}) · 空格 连线(${modeLabel}) · h 帮助 `;
+		hint = ` Esc 关闭 · k 任务(${snapshot.tasks.length}) · p 计划 · 空格 连线(${modeLabel}) · h 帮助 `;
 	} else {
-		hint = ` Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · k 任务(${snapshot.tasks.length}) · t 时间线 · f 过滤 · r 重放 · 空格 连线(${modeLabel}) · h 帮助 `;
+		const planCount = planItemsOf(snapshot).length;
+		hint = ` Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · k 任务(${snapshot.tasks.length}) · p 计划(${planCount}) · t 时间线 · f 过滤 · r 重放 · 空格 连线(${modeLabel}) · h 帮助 `;
 	}
 	canvas.drawText(2, y, hint, palette.style("muted"), Math.max(1, w - 4), true, palette.ascii);
 }
@@ -1420,7 +1610,8 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		"↑ / ↓ / PgUpDn 纵向滚动（展开时间线/任务面板时移动选中条）",
 		"Tab / ShiftTab 在 boss 与各成员间切换选中（关联连线/箭头高亮）",
 		"Enter          打开选中者或选中任务的详情页",
-		"k              打开 / 关闭任务面板（在途任务与本地持久化历史）",
+		"k              打开 / 关闭任务面板（在途任务 / 执行计划 / 历史任务）",
+		"p              直达执行计划页签（查看 Boss 与各成员的三态步骤树）",
 		"t              时间线档位：2 行 → 半屏 → 隐藏",
 		"f              过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中",
 		"r              重放最新或所选消息的箭头动画",

@@ -12,7 +12,7 @@ import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
 import { filterMessages, nextFilter, nextLinkMode } from "./messages.js";
 import { createPalette, type ViewThemeLike } from "./palette.js";
-import { renderViewLines } from "./render.js";
+import { planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
@@ -39,10 +39,12 @@ export interface ViewHostBridge {
 export class StewardViewController {
 	private openPromise: Promise<void> | undefined;
 	private closeActive: (() => void) | undefined;
+	private activeComponent: StewardViewComponent | undefined;
 	private overlayHandle: OverlayHandle | undefined;
 	private active = false;
 	private suspendDepth = 0;
 	private reopenAfterSuspend = false;
+	private pendingInitialTab: TasksTab | undefined;
 
 	readonly feed: ViewFeed;
 	private readonly bridge: ViewHostBridge;
@@ -57,22 +59,24 @@ export class StewardViewController {
 		return this.active || this.reopenAfterSuspend;
 	}
 
-	/** 打开全屏视图（已打开时直接复用）。 */
-	open(ctxOverride?: ExtensionContext): boolean {
+	/** 打开全屏视图（已打开时直接复用；可传 initialTab 直接打开任务窗口对应页签）。 */
+	open(ctxOverride?: ExtensionContext, initialTab?: TasksTab): boolean {
 		const ctx = ctxOverride ?? this.bridge.getCtx();
 		if (!ctx || !ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
 			ctx?.ui.notify("可视化视图需要交互终端（去掉 -p）", "warning");
 			return false;
 		}
 		if (this.active) {
+			if (initialTab) this.activeComponent?.openTasksTab(initialTab);
 			this.overlayHandle?.focus();
 			return true;
 		}
 		if (this.suspendDepth > 0) {
 			this.reopenAfterSuspend = true;
+			this.pendingInitialTab = initialTab;
 			return true;
 		}
-		this.launchOverlay(ctx);
+		this.launchOverlay(ctx, initialTab);
 		return true;
 	}
 
@@ -98,14 +102,16 @@ export class StewardViewController {
 		this.suspendDepth -= 1;
 		if (this.suspendDepth === 0 && this.reopenAfterSuspend) {
 			this.reopenAfterSuspend = false;
+			const initialTab = this.pendingInitialTab;
+			this.pendingInitialTab = undefined;
 			const ctx = this.bridge.getCtx();
 			if (ctx && ctx.hasUI && ctx.mode === "tui") {
-				this.launchOverlay(ctx);
+				this.launchOverlay(ctx, initialTab);
 			}
 		}
 	}
 
-	private launchOverlay(ctx: ExtensionContext): void {
+	private launchOverlay(ctx: ExtensionContext, initialTab?: TasksTab): void {
 		this.active = true;
 		const replayMsgs = this.feed.markOpened();
 
@@ -122,7 +128,9 @@ export class StewardViewController {
 							component.dispose();
 							done();
 						},
+						initialTab,
 					);
+					this.activeComponent = component;
 					this.closeActive = () => {
 						component.dispose();
 						done();
@@ -146,6 +154,7 @@ export class StewardViewController {
 			.catch(() => {})
 			.finally(() => {
 				this.active = false;
+				this.activeComponent = undefined;
 				this.closeActive = undefined;
 				this.overlayHandle = undefined;
 				this.feed.markClosed();
@@ -189,12 +198,17 @@ export class StewardViewComponent implements Component {
 		bridge: ViewHostBridge,
 		replayMessages: readonly ViewMessage[],
 		onClose: () => void,
+		initialTab?: TasksTab,
 	) {
 		this.tui = tui;
 		this.theme = theme;
 		this.feed = feed;
 		this.bridge = bridge;
 		this.onClose = onClose;
+		if (initialTab) {
+			this.tasksOpen = true;
+			this.tasksTab = initialTab;
+		}
 		const cfg = bridge.getViewConfig();
 		this.animator = new MessageAnimator(cfg?.motion === "off" ? "off" : "on");
 
@@ -225,6 +239,17 @@ export class StewardViewComponent implements Component {
 		this.timer = undefined;
 		this.unsubMsg();
 		this.unsubUpdate();
+	}
+
+	openTasksTab(tab: TasksTab): void {
+		this.tasksOpen = true;
+		this.tasksTab = tab;
+		this.tasksCursor = 0;
+		this.tasksDetailOpen = false;
+		this.tasksDetailScroll = 0;
+		this.detailId = undefined;
+		this.detailScroll = 0;
+		this.tui.requestRender();
 	}
 
 	invalidate(): void {}
@@ -303,7 +328,7 @@ export class StewardViewComponent implements Component {
 			hasRunningMember ||
 			snapshot.boss.state === "waiting" ||
 			snapshot.recalls.length > 0 ||
-			(this.tasksOpen && this.tasksTab === "inflight" && snapshot.tasks.length > 0);
+			(this.tasksOpen && (this.tasksTab === "inflight" || this.tasksTab === "plans") && snapshot.tasks.length > 0);
 		if (needsLoop && !this.disposed && !this.timer) {
 			const delay = this.animator.hasActive || arrows.length > 0 || snapshot.boss.state === "running" ? ANIM_FRAME_MS : 250;
 			this.timer = setTimeout(() => {
@@ -336,6 +361,22 @@ export class StewardViewComponent implements Component {
 			this.tasksDetailOpen = false;
 			this.tasksDetailScroll = 0;
 			if (this.tasksOpen) {
+				this.detailId = undefined;
+				this.detailScroll = 0;
+			}
+			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "p" || data === "P") {
+			if (this.tasksOpen && this.tasksTab === "plans" && !this.tasksDetailOpen) {
+				this.tasksOpen = false;
+			} else {
+				this.tasksOpen = true;
+				this.tasksTab = "plans";
+				this.tasksCursor = 0;
+				this.tasksDetailOpen = false;
+				this.tasksDetailScroll = 0;
 				this.detailId = undefined;
 				this.detailScroll = 0;
 			}
@@ -547,7 +588,9 @@ export class StewardViewComponent implements Component {
 
 	private currentTasksCount(): number {
 		if (!this.lastSnapshot) return 0;
-		return this.tasksTab === "inflight" ? this.lastSnapshot.tasks.length : this.lastSnapshot.taskHistory.length;
+		if (this.tasksTab === "inflight") return this.lastSnapshot.tasks.length;
+		if (this.tasksTab === "plans") return planItemsOf(this.lastSnapshot).length;
+		return this.lastSnapshot.taskHistory.length;
 	}
 
 	private handleTasksInput(data: string): void {
@@ -572,8 +615,17 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 
-		if (matchesKey(data, "tab") || matchesKey(data, "shift+tab") || matchesKey(data, "left") || matchesKey(data, "right")) {
-			this.tasksTab = this.tasksTab === "inflight" ? "history" : "inflight";
+		const tabOrder: TasksTab[] = ["inflight", "plans", "history"];
+		if (matchesKey(data, "tab") || matchesKey(data, "right")) {
+			const idx = tabOrder.indexOf(this.tasksTab);
+			this.tasksTab = tabOrder[(idx + 1) % tabOrder.length]!;
+			this.tasksCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) {
+			const idx = tabOrder.indexOf(this.tasksTab);
+			this.tasksTab = tabOrder[(idx - 1 + tabOrder.length) % tabOrder.length]!;
 			this.tasksCursor = 0;
 			this.tui.requestRender();
 			return;
@@ -585,6 +637,12 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 		if (data === "2") {
+			this.tasksTab = "plans";
+			this.tasksCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (data === "3") {
 			this.tasksTab = "history";
 			this.tasksCursor = 0;
 			this.tui.requestRender();

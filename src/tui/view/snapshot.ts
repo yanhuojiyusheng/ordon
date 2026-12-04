@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import type { Member, MemberStatus, Team } from "../../team/types.js";
+import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ViewFeed } from "./feed.js";
 import type {
 	DepartmentView,
@@ -15,8 +16,9 @@ import type {
 export interface SnapshotSource {
 	cwd: string;
 	team: Team;
-	draftPhase: string;
+	draftPhase?: string;
 	currentTask?: string;
+	bossActivePlan?(): { taskId: string; plan: TaskPlanSnapshot } | undefined;
 	pendingApproval(): { members: readonly unknown[] } | undefined;
 	statuses(): Map<string, MemberStatus>;
 	handoverCounts(): Map<string, number>;
@@ -51,6 +53,19 @@ export function buildViewSnapshot(
 	const handovers = source.handoverCounts();
 	const worktrees = source.worktreeBranches();
 	const pendingTasks = source.pendingTasks();
+	const rawInFlight = source.inFlightTasks?.();
+	const planByTarget = new Map<string, TaskPlanSnapshot>();
+	if (rawInFlight) {
+		for (const item of rawInFlight) {
+			if (item.plan?.steps.length && !planByTarget.has(item.target)) {
+				planByTarget.set(item.target, item.plan);
+			}
+		}
+	}
+	const bossPlanRef = source.bossActivePlan?.();
+	if (bossPlanRef?.plan?.steps.length && !planByTarget.has("boss")) {
+		planByTarget.set("boss", bossPlanRef.plan);
+	}
 
 	// 反查每个成员在途任务的派活人与正文、每个主管正在等的下属回执，以及派活/等待连线。
 	const taskByTarget = new Map<string, { taskId: string; text: string; assigner?: string }>();
@@ -127,6 +142,10 @@ export function buildViewSnapshot(
 		const effectiveModel = resolved?.model ?? member.model;
 		const effectiveThinking = resolved?.thinkingLevel ?? member.thinkingLevel;
 		const totalActiveMs = Math.max(st?.totalActiveMs ?? 0, member.totalActiveMs ?? 0);
+		const memberPlan = planByTarget.get(member.name);
+		const counts = memberPlan ? planCounts(memberPlan) : undefined;
+		const planTotal = st?.planTotal ?? counts?.total;
+		const planDone = st?.planDone ?? counts?.done;
 		return {
 			name: member.name,
 			codename: member.codename || member.name,
@@ -152,6 +171,8 @@ export function buildViewSnapshot(
 			...(member.usage ? { usage: member.usage } : {}),
 			cost: member.cost ?? 0,
 			...(wt ? { worktreeBranch: wt } : {}),
+			...(memberPlan ? { plan: memberPlan } : {}),
+			...(planTotal && planTotal > 0 ? { planDone: planDone ?? 0, planTotal } : {}),
 			activity: feed.activityOf(member.name, now),
 		};
 	};
@@ -230,8 +251,8 @@ export function buildViewSnapshot(
 		? bossWaitTargets.map((id) => team.members[id]?.codename || id)
 		: undefined;
 
-	const tasks: ViewTaskItem[] = source.inFlightTasks
-		? source.inFlightTasks()
+	const tasks: ViewTaskItem[] = rawInFlight
+		? rawInFlight
 		: [...pendingTasks.entries()].map(([taskId, job]) => {
 				const st = statuses.get(job.target);
 				const assigner = job.assigner || "boss";
@@ -261,14 +282,21 @@ export function buildViewSnapshot(
 			});
 	const taskHistory: ViewTaskHistoryItem[] = source.taskHistory?.() ?? [];
 
+	const bossPlan = planByTarget.get("boss");
+	const bossWithExtras = {
+		...bossPreview,
+		...(bossWaitingOn?.length ? { waitingOn: bossWaitingOn } : {}),
+		...(bossPlan ? { plan: bossPlan } : {}),
+	};
+
 	return {
 		project: basename(source.cwd) || source.cwd,
 		...(source.currentTask ? { taskTitle: source.currentTask } : {}),
-		draftPhase: source.draftPhase,
+		...(source.draftPhase ? { draftPhase: source.draftPhase } : {}),
 		totalCost,
 		totalTokens,
 		alertCount,
-		boss: bossWaitingOn?.length ? { ...bossPreview, waitingOn: bossWaitingOn } : bossPreview,
+		boss: bossWithExtras,
 		departments,
 		recalls: source.recalls(),
 		messages: feed.allMessages(),
