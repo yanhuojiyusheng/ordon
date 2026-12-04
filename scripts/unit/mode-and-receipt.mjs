@@ -1666,6 +1666,100 @@ await check("armed.skipped 回执只发 manager：非 manager 的 mode=all 空�
 	}
 });
 
+await check("mode=all 显式 tasks 按归属过滤：混入他人在途单不再阻塞归零，全他人在途单 skipped 且文案不变", async () => {
+	const { waitBarrierOwnedBy } = await load("rack/rack-protocol.js");
+	// 1) 口径：manager 只认自己派出的在途单；boss 例外（派活人缺省或就是 boss 都算自己的）。
+	assert(waitBarrierOwnedBy("m1", { assigner: "m1" }) === true, "manager 应认自己派出的任务");
+	assert(waitBarrierOwnedBy("m1", { assigner: "m2" }) === false, "manager 不应认其他 manager 派出的任务");
+	assert(waitBarrierOwnedBy("m1", undefined) === false, "账本里没有的任务不算自己的");
+	assert(waitBarrierOwnedBy("boss", { assigner: "boss" }) === true, "boss 应认自己派出的任务");
+	assert(waitBarrierOwnedBy("boss", {}) === true, "boss 的历史账本无 assigner 也应算自己的");
+	assert(waitBarrierOwnedBy("boss", { assigner: "m1" }) === false, "boss 不应认主管派出的任务");
+
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-ownership-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "m2", codename: "阿二管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w3", codename: "阿三", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+		const inserted = [];
+		const gates = new Map();
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.pool.runTask = async (member) => {
+			await gates.get(member)?.promise;
+			return { status: "done", text: `${member} 提交` };
+		};
+		runtime.pool.insert = async (name, text) => {
+			inserted.push({ name, text });
+			return "";
+		};
+		runtime.pool.abort = async () => {};
+		runtime.start();
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w3", Promise.withResolvers());
+		const r1 = await runtime.talk("w1", "实现 A", false, "m1");
+		const r3 = await runtime.talk("w3", "实现 B", false, "m2");
+		const emit = runtime.pool.eventHandlers[0];
+		// w3 一直挂在自己的 gate 上，`settlePending` 的兜底定时器是 unref 的、撑不住事件循环，
+		// 这里按「等到达成条件」轮询，既不死等也不误判时序。
+		const waitFor = async (predicate, timeout = 2000) => {
+			const deadline = Date.now() + timeout;
+			while (Date.now() < deadline) {
+				if (predicate()) return true;
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			return predicate();
+		};
+
+		// 2) 混合列表：他人在途单被剔除，只登记己方 r1。
+		const mixed = runtime.armWaitBarrier("m1", { tasks: [r1.taskId, r3.taskId], mode: "all" });
+		assert(
+			mixed.armed && JSON.stringify(mixed.tracking) === JSON.stringify([r1.taskId]),
+			`混合列表应只登记己方任务：${JSON.stringify(mixed)}`,
+		);
+
+		// 3) 己方单结清后立即归零唤醒，不被 r3 拖到 1 小时兜底。
+		gates.get("w1").resolve();
+		assert(
+			(await waitFor(() => inserted.length >= 1)) && inserted[0].name === "m1" && inserted[0].text.includes(r1.taskId),
+			`己方单结清应立刻唤醒主管：${JSON.stringify(inserted)}`,
+		);
+		assert(!inserted[0].text.includes(r3.taskId), `唤醒回执不应混入他人任务：${inserted[0].text}`);
+
+		// 4) 全他人在途单：skipped，且 manager 回执文案与 R-28 既定逐字一致。
+		const others = runtime.armWaitBarrier("m1", { tasks: [r3.taskId], mode: "all" });
+		assert(
+			!others.armed && others.skipped === true && others.tracking.length === 0,
+			`全他人在途单应 skipped：${JSON.stringify(others)}`,
+		);
+		inserted.length = 0;
+		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all", tasks: [r3.taskId] });
+		await waitFor(() => inserted.length >= 1);
+		assert(
+			inserted.length === 1 &&
+				inserted[0].text === "[from steward]\n等待的目标任务均已结束或当前无在途任务，请核对回执并继续。",
+			`manager 的 skipped 文案必须逐字不变：${JSON.stringify(inserted)}`,
+		);
+
+		// 5) 非 manager 仍静默保持（R-28 既定语义不被本次改动带回退）。
+		emit("w3", { kind: "wait_barrier", generation: 1, mode: "all" });
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		assert(inserted.length === 1, `非 manager 不应被 skipped 回执打断：${JSON.stringify(inserted)}`);
+
+		gates.get("w3").resolve();
+		await waitFor(() => inserted.length >= 2);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢复重锚状态块唤醒原工作成员，idle 保持 idle", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { LiveContext, STEWARD_CONTEXT_TYPE } = await load("extension/retention.js");

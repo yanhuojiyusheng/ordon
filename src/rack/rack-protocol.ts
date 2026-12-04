@@ -115,6 +115,18 @@ export function waitSkippedNotice(role: string | undefined): boolean {
 	return role === "manager";
 }
 
+/**
+ * 屏障汇聚目标是否归发起方所有（显式 `tasks` 与无 `tasks` 兜底两个分支同口径）。
+ *
+ * manager 只认自己派出的在途单；boss 例外——派活人未记或就是 boss 的算自己的，
+ * 避免前台在历史账本上因 `assigner` 缺省而等不到。非本人派出的单一律剔除：
+ * 否则 `remaining` 里混进他人的在途单，己方单结清后仍要空等满 1 小时兜底。
+ */
+export function waitBarrierOwnedBy(owner: string, task: { assigner?: string } | undefined): boolean {
+	if (!task) return false;
+	return owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
+}
+
 /** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
 export interface MemberContextBlock {
 	state: string;

@@ -1,4 +1,5 @@
 import { upOf } from "../prompts/roles.js";
+import { waitBarrierOwnedBy } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
@@ -237,11 +238,12 @@ export class DeliveryController {
 	): { armed: boolean; skipped?: boolean; tracking: string[] } {
 		if (resolveWaitMode(request) !== "all") return { armed: false, tracking: [] };
 		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
+		// 显式 tasks 与无 tasks 兜底同口径：只汇聚归本人所有的在途单，
+		// 否则混进他人的在途单会让 remaining 永不归零，己方结清后仍空等满 1 小时。
+		const ownedByOwner = (id: string) => waitBarrierOwnedBy(owner, this.host.pending.get(id));
 		const activeTaskIds = requested?.length
-			? requested.filter((id) => this.host.pending.has(id))
-			: [...this.host.pending.entries()]
-				.filter(([, task]) => (owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner))
-				.map(([id]) => id);
+			? requested.filter(ownedByOwner)
+			: [...this.host.pending.keys()].filter(ownedByOwner);
 		if (activeTaskIds.length === 0) return { armed: false, skipped: true, tracking: [] };
 		const entry = this.host.waitBarriers.arm(owner, activeTaskIds);
 		return { armed: Boolean(entry), tracking: entry?.targets ?? [] };
