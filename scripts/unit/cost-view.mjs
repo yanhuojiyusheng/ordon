@@ -13,6 +13,7 @@ import {
 } from "./lib/context.mjs";
 
 const costMod = await load("tui/cost/index.js");
+const costRenderMod = await load("tui/cost/render.js");
 const viewMod = await load("tui/view/index.js");
 
 const {
@@ -25,6 +26,7 @@ const {
 	sortCostAgents,
 	turnRecordKey,
 } = costMod;
+const { fitAgentWho } = costRenderMod;
 const { createPalette } = viewMod;
 
 const fakeTheme = (appearance = "dark") => ({
@@ -344,4 +346,100 @@ await check("成本视图：runStewardCommand 默认调用 openCost，--plain �
 	await runStewardCommand("cost --plain", deps);
 	assert(notices.length === 1 && /阿岩\(w1\)\s+1100 tok/.test(notices[0]), `--plain 应回退文本报表：${notices[0]}`);
 	runtime.stop();
+});
+
+await check("成本视图：超长成员名保持列对齐、右侧进度条完整与 E2E 正则兼容", async () => {
+	const palette = createPalette(fakeTheme("dark"), false);
+	const fitted = fitAgentWho({ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false }, 16, false);
+	assert(visibleWidth(fitted) <= 16 && fitted.endsWith("(pei)"), `超长代号截断应保留 (pei)：${fitted}`);
+
+	const baseTs = 1_760_000_000_000;
+	const longSnap = buildCostSnapshot({
+		boss: { usage: { input: 500_000, output: 120_000, cacheRead: 31_735_346, cacheWrite: 0, total: 32_355_346 }, cost: 7.677 },
+		members: [
+			{
+				who: "顾远(gu)",
+				name: "gu",
+				role: "worker",
+				tokens: 128_105_089,
+				cost: 1.899,
+				usage: { input: 1_000_000, output: 800_000, cacheRead: 126_305_089, cacheWrite: 0, total: 128_105_089 },
+				model: "magpie/grok-code-fast-1",
+			},
+			{
+				who: "{{PERSON_tqxij82t}}(pei)",
+				name: "pei",
+				role: "worker",
+				tokens: 11_117_580,
+				cost: 0.1598,
+				usage: { input: 200_000, output: 100_000, cacheRead: 10_817_580, cacheWrite: 0, total: 11_117_580 },
+				model: "magpie/grok-code-fast-1",
+			},
+			{
+				who: "韩沐(hanmu)",
+				name: "hanmu",
+				role: "reviewer",
+				tokens: 2_505_354,
+				cost: 0.0591,
+				usage: { input: 100_000, output: 40_000, cacheRead: 2_365_354, cacheWrite: 0, total: 2_505_354 },
+				model: "magpie/grok-code-fast-1",
+			},
+		],
+		metrics: [],
+		traces: [
+			{
+				version: 1,
+				kind: "turn",
+				ts: baseTs + 1000,
+				agent: { name: "pei", codename: "{{PERSON_tqxij82t}}", role: "worker", department: "核心" },
+				model: { provider: "magpie", id: "grok-code-fast-1" },
+				trigger: { kind: "talk", from: "顾远" },
+				action: { stopReason: "toolUse", textChars: 80, thinkingChars: 0, toolCalls: [{ name: "talk", argsChars: 120, target: "韩沐" }] },
+				usage: { input: 200_000, cacheRead: 10_817_580, cacheWrite: 0, output: 100_000, total: 11_117_580, cost: 0.1598 },
+				cache: { prevPromptTokens: 11_200_000, promptDelta: 0 },
+				compression: { kind: "none" },
+				durationMs: 2500,
+			},
+		],
+	});
+
+	for (const [w, h] of [[80, 24], [100, 26], [120, 35], [140, 35]]) {
+		for (const tabObj of COST_TABS) {
+			const lines = renderCostView(longSnap, { tab: tabObj.key, sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, w, h, palette);
+			assert(lines.length === h, `超长名 ${tabObj.key}@${w}x${h} 行数应为 ${h}`);
+			for (let r = 0; r < lines.length; r++) {
+				assert(visibleWidth(lines[r]) === w, `超长名 ${tabObj.key}@${w}x${h} 第 ${r} 行宽应为 ${w}`);
+			}
+		}
+	}
+
+	for (const width of [120, 140]) {
+		const plainLines = renderCostView(longSnap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, width, 35, palette)
+			.map((l) => stripTerminalSequences(l));
+		const joined = plainLines.join("\n");
+		assert(/\S+\(pei\)\s+11117580 tok/.test(joined), `@${width} 必须保留 E2E 可识别的 (pei) tok 行：${joined}`);
+		assert(/顾远\(gu\)\s+128105089 tok/.test(joined), `@${width} 必须保留顾远(gu) tok 行`);
+
+		const memberLines = plainLines.filter((l) => /\(\S+\)\s+\d+ tok/.test(l));
+		assert(memberLines.length === 4, `@${width} 应渲染全部 4 个成员行，实际 ${memberLines.length}`);
+
+		// 检查每个成员行的右端进度条起点列、tok 列末尾、以及闭合方括号完全对齐且不漏条。
+		const barStarts = new Set();
+		const tokEnds = new Set();
+		for (const ml of memberLines) {
+			const barMatch = /[█░]{6,8}\s*│$/.exec(ml);
+			assert(barMatch, `@${width} 成员行右侧进度条缺失：${ml}`);
+			const barStartCol = visibleWidth(ml.slice(0, barMatch.index));
+			barStarts.add(barStartCol);
+			const tokIdx = ml.indexOf(" tok");
+			assert(tokIdx !== -1, `成员行缺少 tok：${ml}`);
+			tokEnds.add(visibleWidth(ml.slice(0, tokIdx)));
+			const openBracket = ml.indexOf("[");
+			if (openBracket !== -1) {
+				assert(ml.indexOf("]", openBracket) > openBracket, `模型标签方括号未闭合：${ml}`);
+			}
+		}
+		assert(barStarts.size === 1, `@${width} 所有成员行的进度条必须左端对齐，实际列：${JSON.stringify([...barStarts])}`);
+		assert(tokEnds.size === 1, `@${width} 所有成员行的 tok 单位列必须对齐，实际列：${JSON.stringify([...tokEnds])}`);
+	}
 });
