@@ -215,10 +215,16 @@ export function checkDepartments(
 ): { ok: true } | { ok: false; reason: string } {
 	const fresh = new Map<string, boolean>();
 	for (const entry of pending) {
-		const dept = (entry.department ?? "").trim();
-		if (!dept) continue;
-		if (LEGACY_DIRECT.has(dept)) {
-			return { ok: false, reason: `「${dept}」不是部门名：不需要部门的成员把 department 留空（直属 boss）` };
+		const raw = (entry.department ?? "").trim();
+		if (!raw) continue;
+		// 入册入口（runtime-roster / authz）只走这里，必须和建部共用同一套名字校验：
+		// 原型键会当字典键破坏 handover 数据；换行会截断 rolePrompt 身份行、把面板一行撑成两行。
+		let dept: string;
+		try {
+			dept = assertDepartmentName(raw);
+		} catch (error) {
+			if (!(error instanceof TeamError)) throw error;
+			return { ok: false, reason: error.message.replace(/ \(\)$/, "") };
 		}
 		if (departmentBy(team, dept)) continue;
 		const hasManager = pending.some((p) => (p.department ?? "").trim() === dept && p.role === "manager");

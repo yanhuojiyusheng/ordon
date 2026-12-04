@@ -150,6 +150,15 @@ await check("部门：多人进新部门必须带部长，单人可以先落位�
 	assert(checkDepartments(team, [{ name: "w1", role: "worker", department: "ops" }]).ok, "单人进新部门应放行");
 	assert(checkDepartments(team, [{ name: "boss-up", role: "worker", department: "" }]).ok, "直属 boss 不受部门规则限制");
 	assert(!checkDepartments(team, [{ name: "w9", role: "worker", department: "general" }]).ok, "general 不再是合法部门名");
+	// 入册（runtime-roster / authz）只经过 checkDepartments，必须与建部共用同一套名字校验：
+	// 原型键会被当字典键破坏 handover 数据，换行会截断 rolePrompt 身份行并撑坏面板。
+	for (const bad of ["__proto__", "constructor", "toString", "a\nb", "a\tb", "x".repeat(25)]) {
+		const guard = checkDepartments(team, [{ name: "w1", role: "worker", department: bad }]);
+		assert(!guard.ok, `非法部门名 ${JSON.stringify(bad)} 应在入册前被拒`);
+		assert(guard.reason.length > 0, "拒绝理由不能为空");
+	}
+	assert(checkDepartments(team, [{ name: "w1", role: "worker", department: " 产品 体验 " }]).ok, "合法部门名（含空格）trim 后应放行");
+	assert(checkDepartments(team, [{ name: "w1", role: "worker", department: "部".repeat(24) }]).ok, "24 字是合法上限");
 	rmSync(dir, { recursive: true, force: true });
 });
 
