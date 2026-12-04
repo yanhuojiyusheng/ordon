@@ -920,19 +920,36 @@ await check("worktree：超龄占位按 /proc 复核 PID 复用，真长期持�
 	const dir = freshRepo("wt-pid-watchdog");
 	try {
 		const old = staleClaimTime();
+		const oldMs = old * 1000;
 		// 复用现场：占位里的活 pid 是测试进程自己，但它比占位晚出生 → 不该算活持有者。
 		const reuse = `${wt.worktreePath(dir, "t-reuse")}.claim`;
 		mkdirSync(dirname(reuse), { recursive: true });
 		writeFileSync(reuse, String(process.pid));
 		utimesSync(reuse, old, old);
-		// 真持有者现场：pid 1 在本占位落盘之前就活着，再超龄也不许动。
+		// 容器/独立 PID 命名空间或刚开机的机器上 pid 1 可能比超龄阈值（10 分钟）更年轻，
+		// 先核对 pid 1 启动时刻是否确实早于占位；早于占位时同时测真长期持有者，否则先断言复用回收再显式 skip。
+		let pid1OlderThanClaim = false;
+		try {
+			const stat = readFileSync("/proc/1/stat", "utf8");
+			const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+			const uptimeSec = Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]);
+			if (Number.isFinite(ticks) && Number.isFinite(uptimeSec)) {
+				const pid1StartMs = Date.now() - (uptimeSec - ticks / 100) * 1000;
+				pid1OlderThanClaim = pid1StartMs < oldMs - 2_000;
+			}
+		} catch {
+			pid1OlderThanClaim = false;
+		}
 		const keeper = `${wt.worktreePath(dir, "t-init")}.claim`;
-		writeFileSync(keeper, "1");
-		utimesSync(keeper, old, old);
+		if (pid1OlderThanClaim) {
+			writeFileSync(keeper, "1");
+			utimesSync(keeper, old, old);
+		}
 		const pruned = wt.pruneStaleWorktreeArtifacts(dir);
 		assert(!existsSync(reuse), "占位里的 pid 晚于占位落盘 → PID 复用，应判陈旧回收");
-		assert(existsSync(keeper), "真持有者（启动早于占位）再超龄也是活的，一个都不许夺");
 		assert(pruned >= 1, `应回收复用残骸：pruned=${pruned}`);
+		if (!pid1OlderThanClaim) skip("当前 PID 命名空间的 pid 1 存活不足 10 分钟，无法构造早于超龄占位的长期持有者");
+		assert(existsSync(keeper), "真持有者（启动早于占位）再超龄也是活的，一个都不许夺");
 		rmSync(keeper, { force: true });
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
