@@ -269,7 +269,7 @@ export class StewardUI {
 					const focus = this.runtime.focus;
 					if (!focus) return undefined;
 					const row = this.runtime.lines().find((r) => r.name === focus);
-					return `▸ 正在和 ${row ? `${row.codename}(${row.name})` : focus} 说话 · /steward switch boss 回到 boss`;
+					return `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`;
 				},
 			});
 			return this.editor;
@@ -451,7 +451,7 @@ export class StewardPanel implements Component {
 		const running = rows.filter((row) => row.state === "running");
 		const out: string[] = [];
 
-		const who = focused ? `${focused.codename}(${focused.name})` : "boss";
+		const who = focused ? focused.codename : "boss";
 		const task = width >= NARROW_COLUMNS ? this.runtime.currentTask : undefined;
 		const head = ` steward · 对话对象 ${who} · ${rows.length} 人 · ${running.length} 运行${task ? ` · ${task}` : ""}`;
 		// 右边那句要跟着行为走：boss 在干活时 esc 是「中断这一轮」，不是「退出」。
@@ -465,7 +465,7 @@ export class StewardPanel implements Component {
 			out.push(
 				paint(
 					color,
-					clipDisplay(`${icon} ${focused.codename}(${focused.name}) · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}`, width),
+					clipDisplay(`${icon} ${focused.codename} · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}`, width),
 				),
 			);
 			const prefix = "  ";
@@ -518,7 +518,7 @@ export class StewardPanel implements Component {
 				const { icon, color } = stateStyle(row.state);
 				const role = memberWidth >= 25 ? ` · ${row.role}` : "";
 				const status = truncateToWidth(`${role} · ${row.state}`, Math.max(1, memberWidth - 1));
-				const name = truncateToWidth(` ${number}. ${icon} ${row.codename}(${row.name})`, Math.max(1, memberWidth - visibleWidth(status)));
+				const name = truncateToWidth(` ${number}. ${icon} ${row.codename}`, Math.max(1, memberWidth - visibleWidth(status)));
 				const prefix = paint("success", name) + paint(color, status);
 				if (!row.preview) this.previews.delete(row.name);
 				if (!row.preview || !previewWidth) {

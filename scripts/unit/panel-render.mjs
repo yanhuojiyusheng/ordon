@@ -116,9 +116,10 @@ await check("状态条：对话对象、团队人数、运行数都在第一行"
 	assert(head.includes("对话对象 boss"), `状态条没写对话对象：${head}`);
 	assert(head.includes("2 人"), `状态条没写团队人数：${head}`);
 	assert(head.includes("1 运行"), `状态条没写运行数：${head}`);
-	// 成员视图下对话对象要换成那个成员。
+	// 成员视图下对话对象要换成那个成员（只显示中文代号，不带英文 id）。
 	const member = panelOf(rows, "w1").render(100);
-	assert(member[0].includes("阿岩(w1)"), `成员视图没突出当前对象：${member[0]}`);
+	assert(member[0].includes("对话对象 阿岩") && !member[0].includes("(w1)"), `成员视图没突出当前对象：${member[0]}`);
+	assert(member[1].includes("阿岩 · worker") && !member[1].includes("(w1)"), `成员行仅显示中文名字：${member[1]}`);
 });
 
 await check("状态条：空闲与运行成员都有绿色人名、状态和淡色输出", async () => {
@@ -143,6 +144,7 @@ await check("状态条：空闲与运行成员都有绿色人名、状态和淡�
 	const narrow = panel.render(40);
 	assert(narrow.every((line) => visibleWidth(line) <= 40) && narrow[5].includes("manager · idle"), "窄窗也应给职位和状态留空间");
 	assert(rows.every((row) => colors.some(([color, name]) => color === "success" && name.includes(row.codename))), "每个人名都走绿色主题色");
+	assert(!lines.some((line) => /\(w\d\)/.test(line)), `状态面板名单不显示英文 ID：${lines.join("\n")}`);
 	assert(colors.some(([color, text]) => color === "dim" && text.endsWith("检查中")), "右侧预览应使用淡色");
 	assert(!lines.join(" ").includes("现在没人干活"), "空闲成员也有自己的行");
 	const notifications = [];

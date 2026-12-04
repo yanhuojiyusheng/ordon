@@ -621,10 +621,10 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     time.sleep(4)
     capture(screen)
     snapshots["switch"] = open(screen, encoding="utf-8").read()
-    snapshots["switch_who"] = f"{member.get('codename')}({name})"
+    snapshots["switch_who"] = f"{member.get('codename')}"
     # 聚焦后那一格是「他的实时窗口」：头部行 + 8 行正文。
     # 抓得到头部就说明真的换了视图，而不是还停在成员一览。
-    snapshots["switch_head"] = f"{member.get('codename')}({name}) · "
+    snapshots["switch_head"] = f"{member.get('codename')} · "
     # 说一句，确认它进的是那个成员而不是 boss。
     # 用一段长回复观察实时窗口在多个采样之间持续更新。
     tm(
@@ -980,28 +980,25 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     def roster_row(frame: str, name: str, codename: str, strict: bool) -> bool:
         """成员行契约，同时服务两档窗口，靠 `strict` 分流：
 
-        - `strict=True`＝宽档（`src/tui/ui.ts:516` 的 `memberWidth >= 25` 分支，典型 120 列）：
-          **完整 `代号(名)`** 必须原样出现，绝不放宽成前缀。宽档若也吐了省略号，
+        - `strict=True`＝宽档（`src/tui/ui.ts` 的 `memberWidth >= 25` 分支，典型 120 列）：
+          **完整中文代号**必须原样出现，绝不放宽成前缀。宽档若也吐了省略号，
           说明产品在宽档就截断了（例如代号远超 25 列），那是**真红**，这里不许兜。
-        - `strict=False`＝窄档（56 列）：`src/tui/ui.ts:520-521` 先用 `truncateToWidth`
-          占住右端 ` · <role> · <state>`，再把行首 ` 1. ● 代号(名)` 截成「可验证前缀 + `...`」。
-          产品行为正确，探针要认的是**可验证前缀**，两种截断形态都覆盖：
-          形态 A `小雨(fix<ESC>[0m... · worker · running`（`(` 与代号在）、
-          形态 B `一个很长<ESC>[0m... · worker · running`（`(名)` 整个不见）。
+        - `strict=False`＝窄档（56 列）：`src/tui/ui.ts` 先用 `truncateToWidth`
+          占住右端 ` · <role> · <state>`，再把行首 ` 1. ● 代号` 截成「可验证前缀 + `...`」。
+          产品行为正确，探针要认的是**可验证前缀**。
 
         两档共用同一行锚图标集与同一状态词表（`idle|running|starting|stuck|dead|interrupted`），
         刻意不纳入 `waiting`/`stopped`，以免扩大既有断言的判定面。
         `ANSI_RE` 必须先抹：`truncateToWidth` 在截断处夹的 `\x1b[0m` 会把代号与 ` · role` 割开。
         """
-        full = f"{codename}({name})"
+        del name
+        full = codename
         labels = roster_labels(frame)
         if strict:
             # 宽档只认整名原样：截断形态一律不认，宽档塌了就红。
             return full in labels
-        # 窄档：短名压根没截断时整名即合法（`阿岩(ayan) · worker · idle`）；
-        # 被截断时标签必须是 `代号(名)` 的真前缀 + 省略号（`truncateToWidth` 只从右端剪）。
-        # 前缀判定比「前缀正则」更严——`代号` 后面跟任意字串不会被放过，
-        # 也不区分形态 A/B：`小雨(fixer-...` 与 `小雨...` 都是 `小雨(fixer-readme)` 的真前缀。
+        # 窄档：短名压根没截断时整名即合法（`阿岩 · worker · idle`）；
+        # 被截断时标签必须是 `代号` 的真前缀 + 省略号（`truncateToWidth` 只从右端剪）。
         if full in labels:
             return True
         return any(
@@ -1040,7 +1037,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     narrow_elliptical = [label for label in roster_labels(narrow) if label.endswith("...")]
     if same_member:
         note = (
-            f"宽档（120 列）全名在：{'、'.join(f'{c}({n})' for n, c in named.items() if c)}；"
+            f"宽档（120 列）全名在：{'、'.join(c for c in named.values() if c)}；"
             f"窄档（56 列）可验证前缀在："
             f"{narrow_elliptical[0] if narrow_elliptical else '（短名未截断，全名即前缀）'}"
         )
