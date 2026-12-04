@@ -373,6 +373,6 @@ pnpm dev            # pi -e .
 
 [CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
 
-`pnpm e2e` 用 tmux 在临时项目里启动 Pi，验证 29 项行为，涵盖 boss 建立根任务、首次雇佣审批和入册、普通及 56 列终端的状态条与页脚，以及成员修正演示 README 并提交报告。传入 `--keep DIR` 时，演示项目建在 DIR 的新子目录内。任一断言失败时退出码为 1。
+`pnpm e2e` 用 tmux 在临时项目里启动 Pi，然后断言 29 项行为，涵盖 boss 建立根任务、首次雇佣审批和入册、普通及 56 列终端的状态条与页脚，以及成员修正演示 README 并提交报告。传入 `--keep DIR` 时，演示项目建在 DIR 的新子目录内。任一断言失败时退出码为 1。
 
 `python3 scripts/e2e-tui.py --selfcheck` 可离线验证判据和审批按键，使用模拟的 tmux 输出及审批状态。
