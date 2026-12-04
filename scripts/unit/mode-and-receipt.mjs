@@ -140,6 +140,13 @@ await check("代码地图：buildRepoSkeleton 提取符号并忽略 .git / node_
 		const skeleton = buildRepoSkeleton(dir);
 		assert(skeleton.includes("src/: auth.ts (Token, verifyToken)"), `骨架应提取导出符号：${skeleton}`);
 		assert(!skeleton.includes(".git") && !skeleton.includes("node_modules"), "骨架应忽略 .git 与 node_modules");
+		assert(buildRepoSkeleton(dir, { maxChars: 5 }).length <= 5, "截断提示也要计入代码地图长度上限");
+		assert(buildRepoSkeleton(dir, { maxChars: 0 }) === "", "零长度上限不应输出地图");
+		if (process.platform !== "win32") {
+			writeFileSync(join(dir, "src/反\\斜杠.ts"), "export const posixFile = 1;\n", "utf8");
+			const withPosixPath = buildRepoSkeleton(dir);
+			assert(withPosixPath.includes("反\\斜杠.ts (posixFile)"), `非 Git 目录也应读取原始 POSIX 文件名：${withPosixPath}`);
+		}
 
 		const mapFile = writeRepoSkeleton(stewardPaths(dir));
 		assert(mapFile && readFileSync(mapFile, "utf8").includes("verifyToken"), "writeRepoSkeleton 应写出 .pi/steward/map.md");

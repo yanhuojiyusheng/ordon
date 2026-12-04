@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { extname, join, relative } from "node:path";
+import { extname, join, relative, sep } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 
 const IGNORED_DIRS = new Set([
@@ -259,7 +259,7 @@ function collectFiles(
 			if (entry.isFile()) {
 				const ext = extname(entry.name).toLowerCase();
 				if (!SOURCE_EXTS.has(ext)) continue;
-				const rel = relative(root, join(current.dir, entry.name)).replaceAll("\\", "/");
+				const rel = relative(root, join(current.dir, entry.name)).split(sep).join("/");
 				if (ext === ".md") docFiles.push(rel);
 				else codeFiles.push(rel);
 			}
@@ -308,8 +308,10 @@ export function buildRepoSkeleton(
 	let total = 0;
 	for (const [dir, items] of byDir) {
 		const line = `${dir}/: ${items.join(" | ")}`;
-		if (total + line.length + 1 > maxChars) {
-			lines.push("…（仓库骨架已按上限截断，请用 rg/ls 查看其余目录）");
+		const remaining = maxChars - total;
+		if (line.length > remaining) {
+			const notice = "…（仓库骨架已按上限截断，请用 rg/ls 查看其余目录）";
+			if (remaining >= 1) lines.push(remaining >= notice.length ? notice : "…");
 			break;
 		}
 		lines.push(line);
