@@ -118,6 +118,7 @@ const suites = [
 	"task-ledger-persist.mjs",
 	"task-model.mjs",
 	"crash-log.mjs",
+	"rack-routing.mjs",
 	"wait-barrier.mjs",
 	"pause-target.mjs",
 	"fire-identity.mjs",

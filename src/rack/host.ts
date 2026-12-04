@@ -238,6 +238,8 @@ export class RackProcess {
 		this.sessions.delete(member);
 		this.spawned.delete(member);
 		this.contexts.delete(member);
+		// 人已经不在这个 rack 了，别在重拉后还去接回它的会话。
+		this.pendingRecover.delete(member);
 	}
 
 	/**
@@ -288,43 +290,85 @@ export class RackProcess {
 				this.failAll(`rack ${this.name}: ${error.message}`);
 			}
 		});
-		child.on("exit", (code, signal) => {
+		// spawn 失败（cwd 不存在、node 起不来）时 node 只发 error + close，从不发 exit，
+		// 以前只在 exit 上做下线与重拉，这一代进程就成为「永不退出」的僵尸：不报崩溃、
+		// 不标 dead、退避也永远不生效（每次 send 都重新 spawn 一次，3 秒能刷上百次）。
+		// 所以 exit / close 统一收敛到同一个「这一代结束」处理器，且只结算一次。
+		let settled = false;
+		let spawnError: Error | undefined;
+		let spawnLogFile: string | undefined;
+		const settle = (code: number | null, signal: NodeJS.Signals | null) => {
+			if (settled) return;
+			settled = true;
 			// 只有「当前这个」进程退出才清理；否则会误伤刚重拉起来的新进程。
 			if (this.child !== child) return;
 			if (this.disposed) return;
 			this.child = undefined;
 			this.lastStderr = stderrTail;
-			const baseReason = `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-			const headline = extractErrorHeadline(stderrTail);
+			const baseReason = spawnError
+				? `rack ${this.name} spawn failed: ${spawnError.message}（cwd: ${this.cwd}）`
+				: `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})（cwd: ${this.cwd}）`;
+			const headline = spawnError ? undefined : extractErrorHeadline(stderrTail);
 			const wasSpawned = [...this.spawned];
 			const affected = wasSpawned.length > 0 ? wasSpawned : [...this.assigned];
 			const summary = headline ? `${baseReason}: ${headline}` : baseReason;
-			const logFile = appendCrashLog({
-				source: "rack-exit",
-				cwd: this.cwd,
-				rack: this.name,
-				members: affected,
-				exitCode: code,
-				signal,
-				summary,
-				detail: stderrTail || undefined,
-			});
+			// spawn 失败的崩溃日志 error 处理器已经写过一份，这里只引用同一个文件，别重复落盘。
+			const logFile = spawnError
+				? spawnLogFile
+				: appendCrashLog({
+						source: "rack-exit",
+						cwd: this.cwd,
+						rack: this.name,
+						members: affected,
+						exitCode: code,
+						signal,
+						summary,
+						detail: stderrTail || undefined,
+					});
 			const reason = logFile ? `${summary}（崩溃日志：${logFile}）` : summary;
 			this.failAll(reason);
 			// 新进程对旧会话一无所知：作废本代 spawn 记录，稍后按 session 文件重放。
 			this.spawned.clear();
 			this.spawning.clear();
 			this.dead = true;
-			this.pendingRecover = new Set(wasSpawned);
+			// 上一代崩溃时已经把「还活着、等着接回」的成员登在 pendingRecover 里。
+			// 紧接着的一代可能是 spawn 失败（cwd 不可用）而没 spawn 出任何人，
+			// 这时候**不能**用空的 wasSpawned 覆盖它：那些人还没恢复，重拉成功后
+			// 既不会重放会话，也不会发 recover 通知（成员永远停在“活过来但没回线”）。
+			this.pendingRecover = new Set([...this.pendingRecover, ...wasSpawned]);
 			// 先报死（上层标记 dead、重派未完成的活），再立刻重拉并把会话接回来。
 			// 内部自杀（`reportCrashBeforeDeath`）已经代这一代报过一次，别重复报（R-02）。
 			const announced = this.announced === child;
 			this.announced = undefined;
 			if (!announced) this.fireCrash(reason, wasSpawned);
 			this.respawn();
-		});
+		};
+		child.on("exit", (code, signal) => settle(code, signal));
+		// 正常退出会先 exit 后 close，settled 保证不会结算两遍；spawn 失败只有 close。
+		child.on("close", (code, signal) => settle(code, signal));
 		child.on("error", (error) => {
 			if (this.child !== child) return;
+			if (child.pid === undefined) {
+				// 没分到 pid 说明这一代根本没起来：不会有 exit，而 close 可能排到「调用者
+				// await 到拒绝、立刻重试换了 this.child」之后才送达，那条 close 会被引用守卫
+				// 判成「旧进程」而跳过，下线通知就丢了。所以在这里就结算，
+				// close 时由 `settled` + 引用守卫去重（一次失败仍只报一次）。
+				// 只有这种「压根没起来」的 error 才算 spawn 失败：进程已经在跑时收到的
+				// error（如 kill 失败）必须保持原样，别把随后的 exit 结算写成 spawn failed、
+				// 也别让它顶替掉 exit 自己的崩溃日志。
+				spawnError ??= error;
+				spawnLogFile ??= appendCrashLog({
+					source: "rack-spawn-error",
+					cwd: this.cwd,
+					rack: this.name,
+					members: [...this.assigned],
+					summary: `rack ${this.name} spawn error: ${error.message}`,
+					detail: stderrTail || undefined,
+					error,
+				});
+				settle(null, null);
+				return;
+			}
 			const logFile = appendCrashLog({
 				source: "rack-spawn-error",
 				cwd: this.cwd,
