@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
 import { acquireProjectLock, ProjectBusyError } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
@@ -14,6 +15,8 @@ import {
 	needsIsolation,
 	pruneMergedOrphanBranches,
 	pruneStaleWorktreeArtifacts,
+	pruneStaleWorktreeLocks,
+	removeHeldLockFile,
 	removeWorktree,
 	shouldIsolateTask,
 	shouldKeepWorktree,
@@ -234,6 +237,11 @@ export class WorktreeCoordinator {
 			else failed.push(`${record.taskId}：${res.message}`);
 		}
 		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd) : 0;
+		if (options.force) {
+			pruneStaleWorktreeLocks(this.cwd, {
+				activeTaskIds: new Set(readTasks(this.paths).map((task) => task.taskId)),
+			});
+		}
 		const dropped = droppedIds.length + pruned;
 		if (failed.length > 0) {
 			return {
@@ -263,6 +271,7 @@ export class WorktreeCoordinator {
 		ok: boolean;
 		prunedIds: string[];
 		prunedBranches: string[];
+		prunedLocks: string[];
 		kept: Array<{ taskId: string; reason: string }>;
 		failed: string[];
 		message: string;
@@ -270,6 +279,7 @@ export class WorktreeCoordinator {
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
 		const records = this.worktreeList();
 		const prunedIds: string[] = [];
+		let prunedLocks: string[] = [];
 		const kept: Array<{ taskId: string; reason: string }> = [];
 		const failed: string[] = [];
 
@@ -279,9 +289,10 @@ export class WorktreeCoordinator {
 				kept.push({ taskId: record.taskId, reason: "任务仍在执行中" });
 				continue;
 			}
+			const lockPath = worktreeLockFile(record.root, record.taskId);
 			let release: (() => void) | undefined;
 			try {
-				release = acquireProjectLock(worktreeLockFile(record.root, record.taskId), "exclusive");
+				release = acquireProjectLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
 				const validity = inspectWorktreeValidity(current);
@@ -292,6 +303,10 @@ export class WorktreeCoordinator {
 				const cleaned = removeWorktree(current, { force: !validity.exists });
 				if (cleaned.ok) {
 					prunedIds.push(current.taskId);
+					if (removeHeldLockFile(lockPath, release)) {
+						prunedLocks.push(basename(lockPath));
+					}
+					release = undefined;
 				} else {
 					failed.push(`${current.taskId}：${cleaned.reason ?? "清理失败"}`);
 				}
@@ -316,6 +331,9 @@ export class WorktreeCoordinator {
 			prunedBranches = pruneMergedOrphanBranches(this.cwd, activeBranches);
 			pruneStaleWorktreeArtifacts(this.cwd);
 		}
+		if (!options.filter) {
+			prunedLocks = [...new Set([...prunedLocks, ...pruneStaleWorktreeLocks(this.cwd, { activeTaskIds: inFlightIds })])].sort();
+		}
 
 		const parts: string[] = [];
 		if (prunedIds.length > 0) {
@@ -325,6 +343,9 @@ export class WorktreeCoordinator {
 		}
 		if (prunedBranches.length > 0) {
 			parts.push(`已清理 ${prunedBranches.length} 条已合入孤儿分支（${prunedBranches.join("、")}）`);
+		}
+		if (prunedLocks.length > 0) {
+			parts.push(`已回收 ${prunedLocks.length} 个无主陈旧 worktree 锁`);
 		}
 		if (kept.length > 0) {
 			parts.push(`保留 ${kept.length} 项有效/在途 worktree：\n${kept.map((item) => `- ${item.taskId}：${item.reason}`).join("\n")}`);
@@ -337,6 +358,7 @@ export class WorktreeCoordinator {
 			ok: failed.length === 0,
 			prunedIds,
 			prunedBranches,
+			prunedLocks,
 			kept,
 			failed,
 			message: parts.join("\n"),
@@ -350,9 +372,10 @@ export class WorktreeCoordinator {
 	): { ok: boolean; message: string } {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		const lockPath = worktreeLockFile(record.root, taskId);
 		let release: (() => void) | undefined;
 		try {
-			release = acquireProjectLock(worktreeLockFile(record.root, taskId), "exclusive");
+			release = acquireProjectLock(lockPath, "exclusive");
 			const current = this.worktreeOf(taskId);
 			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
 				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
@@ -360,7 +383,16 @@ export class WorktreeCoordinator {
 			if (!options.force && readTasks(this.paths).some((task) => task.taskId === taskId)) {
 				return { ok: false, message: `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。` };
 			}
-			return review(current);
+			const result = review(current);
+			if (
+				result.ok &&
+				!this.worktreeOf(taskId) &&
+				!readTasks(this.paths).some((task) => task.taskId === taskId)
+			) {
+				removeHeldLockFile(lockPath, release);
+				release = undefined;
+			}
+			return result;
 		} catch (error) {
 			const message = error instanceof ProjectBusyError
 				? `任务 ${taskId} 的隔离目录正在使用或验收，稍后再试。`

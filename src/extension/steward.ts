@@ -170,6 +170,7 @@ export interface StewardCommandDeps {
 			ok: boolean;
 			prunedIds: string[];
 			prunedBranches: string[];
+			prunedLocks?: string[];
 			kept: Array<{ taskId: string; reason: string }>;
 			failed: string[];
 			message: string;

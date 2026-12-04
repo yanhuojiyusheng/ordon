@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
-import { withStateLock } from "../project/lock.js";
+import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { shellJoin } from "./readonly.js";
 
@@ -167,9 +167,109 @@ export function worktreeBranch(taskId: string): string {
 	return `steward/${slug(taskId)}`;
 }
 
-/** 两种状态目录共用同一把锁，且清理 checkout 时保留该文件。 */
+/** 两种状态目录共用同一把锁；checkout 与索引均清理后可由上层安全回收。 */
 export function worktreeLockFile(root: string, taskId: string): string {
 	return join(stewardPaths(root).locks, `worktree-${slug(taskId)}.sqlite`);
+}
+
+const LOCK_SIDECAR_SUFFIXES = ["", "-journal", "-wal", "-shm"] as const;
+
+/**
+ * 在独占持有锁期间清理无主 `worktree-*.sqlite` 锁文件（及 SQLite 伴生文件），再关闭句柄；
+ * 若宿主平台禁止删除已打开文件，则先关闭再做一次最佳努力清理。
+ */
+export function removeHeldLockFile(lockPath: string, release: () => void): boolean {
+	const tryUnlinkAll = (): boolean => {
+		for (const suffix of LOCK_SIDECAR_SUFFIXES) {
+			rmSync(`${lockPath}${suffix}`, { force: true });
+		}
+		return !existsSync(lockPath);
+	};
+	let unlinked = false;
+	try {
+		unlinked = tryUnlinkAll();
+	} catch {
+		unlinked = false;
+	}
+	try {
+		release();
+	} catch {
+		// 忽略句柄关闭异常。
+	}
+	if (!unlinked && existsSync(lockPath)) {
+		try {
+			return tryUnlinkAll();
+		} catch {
+			return false;
+		}
+	}
+	return unlinked;
+}
+
+function hasCheckoutOrIndexForSlug(root: string, slugName: string): boolean {
+	for (const state of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+		if (existsSync(join(state, "worktrees", slugName))) return true;
+		if (existsSync(join(state, "worktree-index", `${slugName}.json`))) return true;
+	}
+	return false;
+}
+
+/**
+ * 安全清理无对应 worktree/索引/在途任务、且未加锁的历史 `worktree-*.sqlite` 文件；
+ * 绝不触碰 `state.sqlite`、`task-history.sqlite` 或 `session-*.sqlite`。
+ */
+export function pruneStaleWorktreeLocks(
+	dir: string,
+	options: { activeTaskIds?: ReadonlySet<string> } = {},
+): string[] {
+	const root = repoRoot(dir) ?? dir;
+	const locksDir = stewardPaths(root).locks;
+	if (!existsSync(locksDir)) return [];
+
+	const liveSlugs = new Set<string>();
+	for (const rec of loadWorktrees(root)) liveSlugs.add(slug(rec.taskId));
+	if (options.activeTaskIds) {
+		for (const taskId of options.activeTaskIds) liveSlugs.add(slug(taskId));
+	}
+	for (const state of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+		for (const sub of ["worktrees", "worktree-index"]) {
+			const subDir = join(state, sub);
+			if (!existsSync(subDir)) continue;
+			for (const entry of readdirSync(subDir)) {
+				const stem = sub === "worktree-index" && entry.endsWith(".json") ? entry.slice(0, -5) : entry;
+				if (stem) liveSlugs.add(stem);
+			}
+		}
+	}
+
+	const removed: string[] = [];
+	for (const entry of readdirSync(locksDir).sort((a, b) => a.localeCompare(b))) {
+		const match = /^worktree-(.+)\.sqlite$/.exec(entry);
+		if (!match?.[1]) continue;
+		const lockSlug = match[1];
+		if (liveSlugs.has(lockSlug)) continue;
+		const lockPath = join(locksDir, entry);
+		let release: (() => void) | undefined;
+		try {
+			release = acquireProjectLock(lockPath, "exclusive");
+			if (hasCheckoutOrIndexForSlug(root, lockSlug)) {
+				release();
+				release = undefined;
+				continue;
+			}
+			if (removeHeldLockFile(lockPath, release)) {
+				removed.push(entry);
+			}
+			release = undefined;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) {
+				// 单个锁清理异常不影响其他锁与主清理流程。
+			}
+		} finally {
+			release?.();
+		}
+	}
+	return removed;
 }
 
 function recordFile(path: string): string {

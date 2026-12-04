@@ -2103,3 +2103,68 @@ await check("worktree：manager worktree 工具仅限本部门 list/show/drop/pr
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree：清理 checkout 时回收对应锁文件，prune 清扫历史陈旧 worktree 锁且保留在用锁与常驻锁", async () => {
+	const { acquireProjectLock } = await load("project/lock.js");
+	const dir = freshRepo("wt-lock-cleanup");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m_core", codename: "周正", role: "manager", department: "core" },
+		{ name: "w_core", codename: "阿岩", role: "worker", department: "core" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		// 1) 构造常驻锁、会话锁、历史陈旧孤儿锁与持共享锁中的无目录锁。
+		mkdirSync(paths.locks, { recursive: true });
+		const stateLock = join(paths.locks, "state.sqlite");
+		const historyLock = join(paths.locks, "task-history.sqlite");
+		const sessionLock = join(paths.locks, "session-old-sess.sqlite");
+		const orphanLock = join(paths.locks, "worktree-old-orphan.sqlite");
+		const busyNoDirLock = wt.worktreeLockFile(dir, "t-busy-nodir");
+		for (const p of [stateLock, historyLock, sessionLock, orphanLock, busyNoDirLock]) {
+			writeFileSync(p, "");
+		}
+		const releaseBusy = acquireProjectLock(busyNoDirLock, "shared");
+
+		try {
+			// 2) 创建两个 worktree，并人为落地对应的 worktree 锁文件：drop 后立刻删除对应锁。
+			const wtDrop = wt.createWorktree({ root: dir, taskId: "t-drop-lock", owner: "w_core", department: "core" });
+			const dropLock = wt.worktreeLockFile(dir, "t-drop-lock");
+			writeFileSync(dropLock, "");
+
+			const wtDirty = wt.createWorktree({ root: dir, taskId: "t-keep-dirty", owner: "w_core", department: "core" });
+			writeFileSync(join(wtDirty.path, "README.md"), "keep me\n");
+			const dirtyLock = wt.worktreeLockFile(dir, "t-keep-dirty");
+			writeFileSync(dirtyLock, "");
+
+			const dropped = rt.discardWorktree("t-drop-lock");
+			assert(dropped.ok && !existsSync(wtDrop.path), `discardWorktree 应成功清理目录：${dropped.message}`);
+			assert(!existsSync(dropLock), `discardWorktree 完成后应回收锁文件：${dropLock}`);
+
+			// 3) 带 filter 的局部 prune（模拟部长只清本部门）不得越权清扫其他历史陈旧锁。
+			const wtDeptEmpty = wt.createWorktree({ root: dir, taskId: "t-dept-empty", owner: "w_core", department: "core" });
+			const deptLock = wt.worktreeLockFile(dir, "t-dept-empty");
+			writeFileSync(deptLock, "");
+			const scopedPrune = rt.pruneWorktrees({ filter: (r) => r.department === "core" });
+			assert(scopedPrune.ok && scopedPrune.prunedLocks.includes("worktree-t-dept-empty.sqlite"), `局部 prune 应报告已回收锁：${JSON.stringify(scopedPrune)}`);
+			assert(!existsSync(wtDeptEmpty.path) && !existsSync(deptLock), "局部 prune 应顺便回收本部门已删 worktree 的锁");
+			assert(existsSync(orphanLock), "局部 prune 不得清扫其他全局陈旧 worktree 锁");
+
+			// 4) 全局 prune 清扫孤儿陈旧锁，但必须保留在用/持锁/常驻锁/会话锁。
+			const pruned = rt.pruneWorktrees({ pruneOrphanBranches: true });
+			assert(pruned.ok && pruned.prunedLocks.includes("worktree-old-orphan.sqlite"), `全局 prune 应回收历史陈旧锁：${JSON.stringify(pruned)}`);
+			assert(!existsSync(orphanLock), "历史陈旧 worktree 锁应被删除");
+			assert(existsSync(dirtyLock), "仍有有效 worktree 的锁文件必须保留");
+			assert(existsSync(busyNoDirLock), "另一进程仍持共享锁的 worktree 锁必须保留");
+			assert(existsSync(stateLock) && existsSync(historyLock) && existsSync(sessionLock), "state/task-history/session 锁绝不能被删除");
+		} finally {
+			releaseBusy();
+		}
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
