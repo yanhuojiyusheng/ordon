@@ -1,5 +1,7 @@
 import {
+	mkdirSync,
 	readFileSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	join,
@@ -372,4 +374,60 @@ await check("M14：异步用例里的断言失败会被计入失败，而不是�
 		throw new Error("async boom");
 	});
 	assert(caught === "async boom", `异步抛错被吞掉了（caught=${JSON.stringify(caught)}）`);
+});
+
+await check("虚影：重启/reload 回填或非运行态重挂面板时直接停在末帧，不重播旧滚动；新吐字仍平滑滚动", () => {
+	const { paths } = freshProject("preview-settled-reload");
+	mkdirSync(paths.sessions, { recursive: true });
+	const sessPath = join(paths.sessions, "w1.jsonl");
+	const oldHistory = "已完成旧任务核对：全部 484 项单测与 23 项文档校验均已通过，待进一步验证。";
+	writeFileSync(
+		sessPath,
+		`${JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: oldHistory }] } })}\n`,
+		"utf8",
+	);
+
+	// 1) 从 session JSONL 恢复时自动标定 settledEnd；新面板首次渲染直接停在末帧且不触发滚动定时器。
+	const recovered = statusModule.hydrateMemberOutputFromSession(sessPath);
+	assert(
+		recovered.preview && recovered.preview.settledEnd === recovered.preview.start + recovered.preview.text.trimEnd().length,
+		`hydrate 应设置 settledEnd：${JSON.stringify(recovered.preview)}`,
+	);
+
+	let frames = 0;
+	const reloadedPanel = new PanelForTest(
+		{ lines: () => [runRow("w1", "阿岩", { state: "idle", preview: recovered.preview })] },
+		themeOfTest,
+		() => { frames += 1; },
+	);
+	const idleFirst = reloadedPanel.render(80, 10_000)[1];
+	assert(idleFirst.endsWith("待进一步验证。") && frames === 0, `idle 回填首帧应直达末帧且零动画帧：${idleFirst}`);
+
+	// 2) reload 后成员以 running 恢复且已有 settledEnd 时，历史前缀直接静止，仅新追吐的文字逐帧滚动。
+	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.states.set("w1", { name: "w1", state: "running", lastEventAt: 1000, preview: { ...recovered.preview } });
+	let streamFrames = 0;
+	const runningPanel = new PanelForTest(
+		{ lines: () => [runRow("w1", "阿岩", { state: "running", preview: tracker.get("w1").preview })] },
+		themeOfTest,
+		() => { streamFrames += 1; },
+	);
+	const settledLine = runningPanel.render(80, 10_000)[1];
+	assert(settledLine.endsWith("待进一步验证。") && streamFrames === 0, `running 回填历史前缀首帧不得重播：${settledLine}`);
+
+	tracker.observe("w1", { kind: "text_delta", text: "新增" });
+	const step1 = runningPanel.render(80, 10_040)[1];
+	assert(step1.endsWith("验证。新") && streamFrames > 0, `新吐字应从已静止位置接着滚动（第 1 字）：${step1}`);
+	const step2 = runningPanel.render(80, 10_080)[1];
+	assert(step2.endsWith("验证。新增"), `新吐字应逐帧走完（第 2 字）：${step2}`);
+
+	// 3) 未带 settledEnd 的历史闲置状态（例如 /steward exit 后重新 attach）也不得重播。
+	let attachFrames = 0;
+	const attachedPanel = new PanelForTest(
+		{ lines: () => [runRow("w2", "周宁", { state: "idle", preview: { text: "上一轮报告早已结束并确认无误", start: 0 } })] },
+		themeOfTest,
+		() => { attachFrames += 1; },
+	);
+	const attachLine = attachedPanel.render(80, 20_000)[1];
+	assert(attachLine.endsWith("确认无误") && attachFrames === 0, `非运行态重挂面板不应重播旧滚动：${attachLine}`);
 });

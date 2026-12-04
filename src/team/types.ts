@@ -172,8 +172,8 @@ export interface MemberStatus {
 	currentToolName?: string;
 	/** 聚焦日志中尚未换行的原文，只留内存。 */
 	lastText?: string;
-	/** 面板预览的连续文本。start 是裁剪前的 UTF-16 偏移，原文只留内存。 */
-	preview?: { text: string; start: number };
+	/** 面板预览的连续文本。start 是裁剪前的 UTF-16 偏移，settledEnd 为已静止偏移（回填历史用），原文只留内存。 */
+	preview?: { text: string; start: number; settledEnd?: number };
 	/** 聚焦日志中已经完成的原文行，含空行，新的在后面，只留内存。 */
 	recent?: string[];
 	taskId?: string;

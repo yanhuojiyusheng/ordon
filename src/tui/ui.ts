@@ -525,7 +525,13 @@ export class StewardPanel implements Component {
 					out.push(prefix);
 					continue;
 				}
-				const { text: tail, pending } = this.advancePreview(row.name, row.preview, previewWidth, now);
+				const { text: tail, pending } = this.advancePreview(
+					row.name,
+					row.preview,
+					previewWidth,
+					now,
+					row.state === "running",
+				);
 				animating ||= pending;
 				const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
 				const padding = " ".repeat(previewWidth - visibleWidth(tail));
@@ -541,12 +547,28 @@ export class StewardPanel implements Component {
 		return out;
 	}
 
-	private advancePreview(name: string, preview: NonNullable<PanelRow["preview"]>, width: number, now: number): { text: string; pending: boolean } {
-		const { start } = preview;
+	private advancePreview(
+		name: string,
+		preview: NonNullable<PanelRow["preview"]>,
+		width: number,
+		now: number,
+		isRunning = true,
+	): { text: string; pending: boolean } {
+		const { start, settledEnd } = preview;
 		const text = preview.text.trimEnd();
+		const textEnd = start + text.length;
 		let state = this.previews.get(name);
 		if (!state || state.end > start + preview.text.length) {
-			state = { end: start, nextFrameAt: 0, text: "" };
+			const initialEnd = !isRunning
+				? textEnd
+				: settledEnd !== undefined
+					? Math.max(start, Math.min(textEnd, settledEnd))
+					: start;
+			const rawInit = initialEnd > start ? text.slice(0, initialEnd - start) : "";
+			const initialText = rawInit
+				? sliceByColumn(rawInit, Math.max(0, visibleWidth(rawInit) - width), width, true)
+				: "";
+			state = { end: initialEnd, nextFrameAt: 0, text: initialText };
 			this.previews.set(name, state);
 		}
 		const offset = Math.max(0, state.end - start);
@@ -562,7 +584,7 @@ export class StewardPanel implements Component {
 			state.nextFrameAt = now + PREVIEW_FRAME_MS;
 		}
 		state.text = sliceByColumn(state.text, Math.max(0, visibleWidth(state.text) - width), width, true);
-		return { text: state.text, pending: state.end < start + text.length };
+		return { text: state.text, pending: state.end < textEnd };
 	}
 
 	invalidate(): void {}
@@ -579,7 +601,7 @@ export interface PanelRow {
 	lastText?: string;
 	/** 已完成的原始输出行，只在聚焦成员时展开显示。 */
 	recent?: string[];
-	preview?: { text: string; start: number };
+	preview?: { text: string; start: number; settledEnd?: number };
 }
 
 /** 把一段模型输出压成一行，去掉 markdown 标记与多余空白。 */

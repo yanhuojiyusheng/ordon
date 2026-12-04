@@ -287,7 +287,11 @@ function appendPreview(status: MemberStatus, delta: string): void {
 		const segment = previewGraphemes.segment(combined).containing(first - 1);
 		if (segment) first = segment.index + segment.segment.length;
 	}
-	status.preview = { text: combined.slice(first), start: (status.preview?.start ?? 0) + first };
+	status.preview = {
+		text: combined.slice(first),
+		start: (status.preview?.start ?? 0) + first,
+		...(status.preview?.settledEnd !== undefined ? { settledEnd: status.preview.settledEnd } : {}),
+	};
 }
 
 function appendFocusText(status: MemberStatus, delta: string): void {
@@ -340,7 +344,7 @@ function readFileTailUtf8(path: string, maxBytes: number): string {
  */
 export function hydrateMemberOutputFromSession(sessionPath: string): {
 	recent?: string[];
-	preview?: { text: string; start: number };
+	preview?: MemberStatus["preview"];
 } {
 	if (!sessionPath || !existsSync(sessionPath)) return {};
 	let raw: string;
@@ -395,11 +399,16 @@ export function hydrateMemberOutputFromSession(sessionPath: string): {
 	}
 
 	const boundedRecent = recent.length > FOCUS_LOG_MAX ? recent.slice(-FOCUS_LOG_MAX) : recent;
-	let preview: { text: string; start: number } | undefined;
+	let preview: MemberStatus["preview"];
 	if (lastTextBlock) {
 		const scratch: MemberStatus = { name: "", state: "idle", lastEventAt: 0 };
 		appendPreview(scratch, lastTextBlock);
-		preview = scratch.preview;
+		if (scratch.preview) {
+			preview = {
+				...scratch.preview,
+				settledEnd: scratch.preview.start + scratch.preview.text.trimEnd().length,
+			};
+		}
 	}
 	return {
 		...(boundedRecent.length > 0 ? { recent: boundedRecent } : {}),
