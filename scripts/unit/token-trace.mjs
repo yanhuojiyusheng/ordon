@@ -1,8 +1,8 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assert, check, freshProject, hireMembers, load, loadTeam, saveTeam, StewardRuntime } from "./lib/context.mjs";
+import { assert, check, freshProject, hireMembers, load, loadTeam, saveTeam, StewardRuntime, waitForChildFile } from "./lib/context.mjs";
 
 const traceMod = await load("workflow/token-trace.js");
 const {
@@ -618,4 +618,339 @@ await check("token-trace：analyze-tokens --sessions 支持离线直读 Pi sessi
 	assert(parsed.summary.bili.toolOnlyTurns === 1 && parsed.summary.bili.postFoldTurns === 1 && parsed.summary.bili.blocksCreated === 2, `离线 Bili 归因异常：${JSON.stringify(parsed.summary.bili)}`);
 	assert(parsed.summary.byAgent[0]?.codename === "阿岩" && parsed.summary.byAgent[0]?.role === "worker", `应关联 team.json 的代号与职位：${JSON.stringify(parsed.summary.byAgent)}`);
 	assert(parsed.summary.byEdge.some((e) => e.from === "w1" && e.to === "boss"), "应识别 talk -> boss 边");
+});
+
+// ---------------------------------------------------------------- 并发轮转/读取交错
+
+/** 落盘记录：600 字节量级，配合 maxBytes=1024 让每次追加都触发轮转。 */
+const traceRecord = (ts, name = "w1") => ({
+	version: 1,
+	kind: "turn",
+	ts,
+	// 部门名填充到 300 字符：单条约 600 字节，两条即越过 1024 的轮转阈值。
+	agent: { name, codename: name === "w1" ? "阿岩" : "小禾", role: "worker", department: "core".padEnd(300, ".") },
+	trigger: { kind: "user", from: "user" },
+	action: { stopReason: "stop", textChars: 10, thinkingChars: 0, toolCalls: [] },
+	usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 5, total: 15, cost: 0.001 },
+	compression: { kind: "none" },
+	durationMs: 10,
+});
+const TRACE_MAX_BYTES = 1024;
+
+const readTraceTs = (paths, includeRotated = true) => {
+	const collect = (file) => {
+		if (!existsSync(file)) return [];
+		return readFileSync(file, "utf8")
+			.split("\n")
+			.filter((line) => line.trim())
+			.map((line) => JSON.parse(line).ts);
+	};
+	return [...(includeRotated ? collect(`${paths.tokenTrace}.1`) : []), ...collect(paths.tokenTrace)];
+};
+
+/** 子进程等待放行门的兜底超时；必须小于 `waitForChildFile` 的 12s 等待上限。 */
+const PROBE_GATE_TIMEOUT_MS = 8_000;
+
+/** 探针子进程：`child` 供父进程等门与清理，`done` 在退出后给出 stdout 的 JSON（非零退出即拒绝）。 */
+const spawnProbe = (source, env) => {
+	const child = spawn(process.execPath, ["--input-type=module", "-e", source], {
+		env: { ...process.env, ...env, TRACE_GATE_TIMEOUT_MS: String(PROBE_GATE_TIMEOUT_MS) },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	let err = "";
+	child.stdout.on("data", (chunk) => (out += chunk));
+	child.stderr.on("data", (chunk) => (err += chunk));
+	const done = new Promise((resolve, reject) => {
+		child.on("error", reject);
+		child.on("close", (code) => {
+			if (code !== 0) {
+				reject(new Error(`探针子进程退出码 ${code}：${err.trim()}`));
+				return;
+			}
+			try {
+				resolve(out ? JSON.parse(out) : undefined);
+			} catch (error) {
+				reject(error);
+			}
+		});
+	});
+	// 父进程可能先等放行信号，再 await done。提前处理拒绝以保留正常的断言链路。
+	done.catch(() => {});
+	return { child, done };
+};
+
+/** 放行门写入幂等：正常路径与断言失败后的清理共用同一套门，不会互相干扰。 */
+const openGate = (dir, name) => {
+	try {
+		writeFileSync(join(dir, name), "1");
+	} catch {
+		// 目录已被清理时写门失败不影响断言结论。
+	}
+};
+
+/**
+ * 断言失败也要收尾：先放行所有门，再停止还活着的子进程。
+ */
+const cleanupProbes = (dir, probes) => {
+	for (const name of ["go", "reader-go", "locked-go"]) openGate(dir, name);
+	for (const { child } of probes) {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// 子进程已退出。
+		}
+	}
+};
+
+/** 仅用于「给写方一个固定窗口」的场景：不能换成等子进程退出，否则会掩盖锁竞争。 */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 子进程共用头：按 buildDir 加载真实编译产物（`entry` 决定引入哪个追踪入口）。 */
+const probeHead = (entry) => `
+// 用 default 导入（CJS 命名空间对象可写），再由 syncBuiltinESMExports 把补丁同步回 ESM 绑定。
+const fs = (await import("node:fs")).default;
+const { syncBuiltinESMExports } = await import("node:module");
+const { join } = await import("node:path");
+const { pathToFileURL } = await import("node:url");
+const build = process.env.STEWARD_UNIT_BUILD;
+const load = (rel) => import(pathToFileURL(join(build, rel)).href);
+const { ${entry} } = await load("workflow/token-trace.js");
+const { stewardPaths } = await load("project/paths.js");
+const dir = process.env.TRACE_DIR;
+const paths = stewardPaths(dir);
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+const gateTimeoutMs = Number(process.env.TRACE_GATE_TIMEOUT_MS);
+const waitGate = (name) => {
+	const deadline = Date.now() + gateTimeoutMs;
+	while (!fs.existsSync(join(dir, name))) {
+		// 父进程断言失败/中断时不能永久挂在这里：超时抛错退出，父进程立刻拿到非零退出码。
+		if (Date.now() >= deadline) throw new Error("探针等待放行门 " + name + " 超时（父进程可能已中断）");
+		Atomics.wait(sleepCell, 0, 0, 2);
+	}
+};
+`;
+
+/** 拿旧 stat 后原地停住：让另一个进程在这段窗口里完成一次真实轮转。 */
+const PAUSED_APPEND_PROBE = `${probeHead("appendTokenTrace")}
+const record = JSON.parse(process.env.TRACE_RECORD);
+const realStat = fs.statSync;
+let paused = false;
+fs.statSync = (target, ...rest) => {
+	const stats = realStat(target, ...rest);
+	if (!paused && String(target) === paths.tokenTrace) {
+		paused = true;
+		fs.writeFileSync(join(dir, "a-paused"), "1");
+		waitGate("go");
+	}
+	return stats;
+};
+syncBuiltinESMExports();
+const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES) });
+process.stdout.write(JSON.stringify({ ok }));
+`;
+
+const PLAIN_APPEND_PROBE = `${probeHead("appendTokenTrace")}
+const record = JSON.parse(process.env.TRACE_RECORD);
+const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES) });
+fs.writeFileSync(join(dir, "b-done"), String(ok));
+process.stdout.write(JSON.stringify({ ok }));
+`;
+
+/** 读完旧 .1 后原地停住：让写方在这段窗口里完成轮转与追加。 */
+const PAUSED_READ_PROBE = `${probeHead("readTokenTrace")}
+const realRead = fs.readFileSync;
+let paused = false;
+fs.readFileSync = (target, ...rest) => {
+	const data = realRead(target, ...rest);
+	if (!paused && String(target) === paths.tokenTrace + ".1") {
+		paused = true;
+		fs.writeFileSync(join(dir, "reader-paused"), "1");
+		waitGate("reader-go");
+	}
+	return data;
+};
+syncBuiltinESMExports();
+const rows = readTokenTrace(paths, { env: {} });
+process.stdout.write(JSON.stringify({ ts: rows.map((r) => r.ts) }));
+`;
+
+await check(
+	"token-trace：两进程同时轮转时保留全部历史记录（旧实现丢历史，修复后不丢）",
+	async () => {
+		const { dir, paths } = freshProject("trace-rotate-race");
+		rmSync(dir, { recursive: true, force: true });
+		mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+		const seed = [1, 2, 3].map((ts) => JSON.stringify(traceRecord(ts))).join("\n");
+		writeFileSync(paths.tokenTrace, `${seed}\n`, "utf8");
+		assert(statSync(paths.tokenTrace).size >= TRACE_MAX_BYTES, "前置：种子文件须已超过轮转阈值");
+
+		const env = {
+			STEWARD_UNIT_BUILD: process.env.STEWARD_UNIT_BUILD,
+			TRACE_DIR: dir,
+			TRACE_MAX_BYTES: String(TRACE_MAX_BYTES),
+		};
+		// A 取到「体积超阈值」的旧 stat 后停住；B 在这段窗口里完整跑一次 rename + append。
+		// 旧实现里 A 恢复后会用自己的 stat 结果再次 rename，覆盖 B 刚轮转出的 .1 历史。
+		const probes = [];
+		try {
+			const a = spawnProbe(PAUSED_APPEND_PROBE, { ...env, TRACE_RECORD: JSON.stringify(traceRecord(4)) });
+			probes.push(a);
+			await waitForChildFile(join(dir, "a-paused"), a.child);
+			const b = spawnProbe(PLAIN_APPEND_PROBE, { ...env, TRACE_RECORD: JSON.stringify(traceRecord(5, "w2")) });
+			probes.push(b);
+			// B 要么在这段窗口里直接写完（旧实现），要么被短锁挡住（修复后）：只留 100ms 窗口。
+			await sleep(100);
+			openGate(dir, "go");
+			const [aRes, bRes] = await Promise.all([a.done, b.done]);
+			assert(aRes.ok === true && bRes.ok === true, `两次追加都应成功：A=${JSON.stringify(aRes)} B=${JSON.stringify(bRes)}`);
+			const ts = readTraceTs(paths);
+			assert(
+				ts.join(",") === "1,2,3,4,5",
+				`轮转不得丢任何历史记录，实际 ts=${JSON.stringify(ts)}`,
+			);
+		} finally {
+			cleanupProbes(dir, probes);
+		}
+	},
+);
+
+await check(
+	"token-trace：轮转与读取交错时只返回轮转前后的完整快照（不得拼接混合流水）",
+	async () => {
+		const { dir, paths } = freshProject("trace-read-race");
+		rmSync(dir, { recursive: true, force: true });
+		mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+		// 合法快照只有轮转前 [1,2,3] 与轮转后 [2,3,4]；拼接会得到缺记录的 [1,4]。
+		writeFileSync(`${paths.tokenTrace}.1`, `${JSON.stringify(traceRecord(1))}\n`, "utf8");
+		writeFileSync(
+			paths.tokenTrace,
+			`${[2, 3].map((ts) => JSON.stringify(traceRecord(ts))).join("\n")}\n`,
+			"utf8",
+		);
+		assert(statSync(paths.tokenTrace).size >= TRACE_MAX_BYTES, "前置：主文件须已超过轮转阈值");
+
+		const env = {
+			STEWARD_UNIT_BUILD: process.env.STEWARD_UNIT_BUILD,
+			TRACE_DIR: dir,
+			TRACE_MAX_BYTES: String(TRACE_MAX_BYTES),
+		};
+		const probes = [];
+		try {
+			const reader = spawnProbe(PAUSED_READ_PROBE, { ...env, TRACE_RECORD: JSON.stringify(traceRecord(1)) });
+			probes.push(reader);
+			await waitForChildFile(join(dir, "reader-paused"), reader.child);
+			const writer = spawnProbe(PLAIN_APPEND_PROBE, { ...env, TRACE_RECORD: JSON.stringify(traceRecord(4, "w2")) });
+			probes.push(writer);
+			await sleep(100);
+			openGate(dir, "reader-go");
+			const [readRes, writeRes] = await Promise.all([reader.done, writer.done]);
+			assert(writeRes.ok === true, `写方应成功追加：${JSON.stringify(writeRes)}`);
+			assert(
+				readRes.ts.join(",") === "1,2,3",
+				`读取必须是一致快照（轮转前 [1,2,3]），实际 ts=${JSON.stringify(readRes.ts)}`,
+			);
+			const after = readTraceTs(paths);
+			assert(after.join(",") === "2,3,4", `轮转后合法快照应为 [2,3,4]，实际 ${JSON.stringify(after)}`);
+		} finally {
+			cleanupProbes(dir, probes);
+		}
+	},
+);
+
+const LOCK_HOLDER_PROBE = `
+const fs = (await import("node:fs")).default;
+const { join } = await import("node:path");
+const { pathToFileURL } = await import("node:url");
+const { acquireProjectLock } = await import(pathToFileURL(join(process.env.STEWARD_UNIT_BUILD, "project/lock.js")).href);
+const dir = process.env.TRACE_DIR;
+const deadline = Date.now() + Number(process.env.TRACE_GATE_TIMEOUT_MS);
+const release = acquireProjectLock(process.env.TRACE_LOCK_PATH, "exclusive");
+fs.writeFileSync(join(dir, "locked"), "1");
+const cell = new Int32Array(new SharedArrayBuffer(4));
+while (!fs.existsSync(join(dir, "locked-go"))) {
+	if (Date.now() >= deadline) throw new Error("锁持有探针等待放行超时（父进程可能已中断）");
+	Atomics.wait(cell, 0, 0, 2);
+}
+release();
+process.stdout.write(JSON.stringify({ ok: true }));
+`;
+
+await check("token-trace：追踪锁被长时间占用时追加超预算即放弃，不拖住主流程", async () => {
+	const { dir, paths } = freshProject("trace-lock-budget");
+	// 锁键就是被保护文件自身的绝对路径：两个项目指向同一个自定义 trace 文件时也互斥。
+	const lockPath = `${paths.tokenTrace}.lock`;
+	const probes = [];
+	try {
+		const holder = spawnProbe(LOCK_HOLDER_PROBE, {
+			STEWARD_UNIT_BUILD: process.env.STEWARD_UNIT_BUILD,
+			TRACE_DIR: dir,
+			TRACE_LOCK_PATH: lockPath,
+		});
+		probes.push(holder);
+		await waitForChildFile(join(dir, "locked"), holder.child);
+		const started = Date.now();
+		const ok = appendTokenTrace(paths, traceRecord(7), { env: {}, maxBytes: TRACE_MAX_BYTES, lockBudgetMs: 30 });
+		const elapsed = Date.now() - started;
+		assert(ok === false, "锁被长时间占用时应放弃本次写入（返回 false）");
+		assert(elapsed < 1000, `放弃应在预算内完成，实际耗时 ${elapsed}ms`);
+		assert(readTraceTs(paths, false).length === 0, "放弃写入时不得留下半截记录");
+		openGate(dir, "locked-go");
+		await holder.done;
+		assert(appendTokenTrace(paths, traceRecord(7), { env: {}, maxBytes: TRACE_MAX_BYTES }) === true, "锁释放后应恢复写入");
+		assert(readTraceTs(paths, false).join(",") === "7", "锁释放后的追加应正常落盘");
+	} finally {
+		cleanupProbes(dir, probes);
+	}
+});
+
+await check("token-trace：锁忙时读取只给单一代快照，锁不可写时才无锁整段读取", async () => {
+	const { dir, paths } = freshProject("trace-read-lock-degrade");
+	// 序列化异常也必须是旁路失败：环形记录不得把异常抛给主流程。
+	const cyclic = traceRecord(9);
+	cyclic.self = cyclic;
+	assert(
+		appendTokenTrace(paths, cyclic, { env: {}, maxBytes: TRACE_MAX_BYTES }) === false,
+		"环形记录应只让本次追加失败（返回 false），不得抛出",
+	);
+	assert(readTraceTs(paths, false).length === 0, "序列化失败时不得留下任何记录");
+	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+	// 合法快照：轮转前 [1,2,3]、轮转后 [2,3]；混合拼接会得到缺记录的 [1,2,3] 以外的错序结果。
+	writeFileSync(`${paths.tokenTrace}.1`, `${JSON.stringify(traceRecord(1))}\n`, "utf8");
+	writeFileSync(
+		paths.tokenTrace,
+		`${[2, 3].map((ts) => JSON.stringify(traceRecord(ts))).join("\n")}\n`,
+		"utf8",
+	);
+	const lockPath = `${paths.tokenTrace}.lock`;
+	const probes = [];
+	try {
+		const holder = spawnProbe(LOCK_HOLDER_PROBE, {
+			STEWARD_UNIT_BUILD: process.env.STEWARD_UNIT_BUILD,
+			TRACE_DIR: dir,
+			TRACE_LOCK_PATH: lockPath,
+		});
+		probes.push(holder);
+		await waitForChildFile(join(dir, "locked"), holder.child);
+		// 锁忙超预算：只读最近一代（主文件），绝不把 `.1` 与主文件无锁拼回去。
+		const busy = readTokenTrace(paths, { env: {}, lockBudgetMs: 20 });
+		assert(
+			busy.map((r) => r.ts).join(",") === "2,3",
+			`锁忙时应只返回主文件快照 [2,3]，实际 ts=${JSON.stringify(busy.map((r) => r.ts))}`,
+		);
+		openGate(dir, "locked-go");
+		await holder.done;
+	} finally {
+		cleanupProbes(dir, probes);
+	}
+
+	// 锁文件不可建（同名目录占位模拟只读/权限不足）：没有并发写方，退化为无锁整段读取。
+	rmSync(lockPath, { force: true });
+	mkdirSync(lockPath, { recursive: true });
+	const unlockable = readTokenTrace(paths, { env: {}, lockBudgetMs: 20 });
+	assert(
+		unlockable.map((r) => r.ts).join(",") === "1,2,3",
+		`锁不可写时应无锁整段读取 [1,2,3]，实际 ts=${JSON.stringify(unlockable.map((r) => r.ts))}`,
+	);
+	rmSync(lockPath, { recursive: true, force: true });
 });

@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
+import { tryFileLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import {
 	extractRawUsage,
@@ -308,28 +309,75 @@ export function tokenTraceMaxBytes(env: NodeJS.ProcessEnv = process.env): number
 	return parsed;
 }
 
+/**
+ * 追踪日志短锁的重试预算：普通竞争必须在毫秒级消解（旁路日志不能因并发常态丢记录），
+ * 但持锁方卡死时也不能把主流程一起拖住，超出预算即放弃本次操作（I/O 死锁防线）。
+ */
+const TRACE_LOCK_RETRY_BUDGET_MS = 500;
+const TRACE_LOCK_RETRY_INTERVAL_MS = 5;
+/** `Atomics.wait` 上的同步睡眠单元（不占 CPU）。 */
+const traceLockSleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+/** 抢锁预算用的单调时钟：系统时间被回拨/跳变也不会让预算提前耗尽或无限延长。 */
+const traceClockNow = (): number => performance.now();
+
+/** 追踪文件旁的短锁路径：锁键取被保护文件自身的绝对路径，跨项目共享同一自定义文件也互斥。 */
+function traceLockFile(file: string): string {
+	return `${resolve(file)}.lock`;
+}
+
+/** 在预算内抢追踪文件短锁执行；`undefined` 表示超预算仍被占用。 */
+function tryTraceLock<T>(
+	file: string,
+	opts: TraceLockOptions,
+	run: () => T,
+): { value: T } | undefined {
+	const budgetMs = Math.max(0, opts.lockBudgetMs ?? TRACE_LOCK_RETRY_BUDGET_MS);
+	const intervalMs = Math.max(1, opts.lockIntervalMs ?? TRACE_LOCK_RETRY_INTERVAL_MS);
+	const startedAt = traceClockNow();
+	for (;;) {
+		const locked = tryFileLock(traceLockFile(file), () => ({ value: run() }));
+		if (locked) return locked;
+		const remaining = budgetMs - (traceClockNow() - startedAt);
+		if (remaining <= 0) return undefined;
+		// 最后一次睡眠钳到剩余预算：不在 deadline 之后再睡满一个间隔。
+		Atomics.wait(traceLockSleepCell, 0, 0, Math.min(intervalMs, remaining));
+	}
+}
+
+/** 追踪日志读写的锁预算选项（测试可注入更小预算验证死锁防线）。 */
+interface TraceLockOptions {
+	lockBudgetMs?: number;
+	lockIntervalMs?: number;
+}
+
 /** 追加一条回合级追踪记录（旁路容错：写入或轮转失败绝不抛出影响主流程）。 */
 export function appendTokenTrace(
 	paths: Pick<StewardPaths, "tokenTrace">,
 	record: TokenTraceRecord,
-	opts: { env?: NodeJS.ProcessEnv; maxBytes?: number } = {},
+	opts: { env?: NodeJS.ProcessEnv; maxBytes?: number } & TraceLockOptions = {},
 ): boolean {
 	const file = tokenTraceFile(paths, opts.env);
 	if (!file) return false;
 	const maxBytes = opts.maxBytes !== undefined && opts.maxBytes >= 1024 ? opts.maxBytes : tokenTraceMaxBytes(opts.env);
 	try {
+		// 序列化也放在 try 内：环形结构等序列化异常同样只是旁路失败，不能抛给主流程。
+		const line = `${JSON.stringify(record)}\n`;
 		mkdirSync(dirname(file), { recursive: true });
-		if (existsSync(file)) {
+		// 体积检查、轮转与追加必须在同一把短锁内：否则两个进程会各自拿旧 stat 去轮转，
+		// 后到者用刚写入的新文件覆盖先到者轮转出的 `.1`，成片历史记录被静默丢弃。
+		const written = tryTraceLock(file, opts, () => {
 			try {
-				if (statSync(file).size >= maxBytes) {
+				if (existsSync(file) && statSync(file).size >= maxBytes) {
 					renameSync(file, `${file}.1`);
 				}
 			} catch {
 				// 轮转失败不阻断本次追加。
 			}
-		}
-		appendFileSync(file, `${JSON.stringify(record)}\n`, "utf8");
-		return true;
+			appendFileSync(file, line, "utf8");
+			return true;
+		});
+		return written?.value === true;
 	} catch {
 		return false;
 	}
@@ -475,17 +523,46 @@ function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
 	}
 }
 
+/**
+ * 锁忙时的退化读取：只读最近一代文件（优先主文件；主文件正处在 rename 窗口内缺失时退回 `.1`）。
+ *
+ * 返回的始终是某一代文件的快照，绝不会把 `.1` 与主文件拼成缺记录的混合流水；代价是可能漏掉
+ * 轮转前的旧记录，这是锁忙时明确且一致的退化语义（锁不可用 ≠ 可以无锁拼读）。
+ */
+function readTraceGeneration(filePath: string, rotatedPath: string, includeRotated: boolean): TokenTraceRecord[] {
+	const out: TokenTraceRecord[] = [];
+	if (existsSync(filePath)) readTraceFile(filePath, out);
+	else if (includeRotated) readTraceFile(rotatedPath, out);
+	return out;
+}
+
 /** 读取已落盘的回合级追踪记录（默认合并 `.1` 轮转备份并按时间顺序返回）。 */
 export function readTokenTrace(
 	paths: Pick<StewardPaths, "tokenTrace">,
-	opts: { env?: NodeJS.ProcessEnv; includeRotated?: boolean; limit?: number } = {},
+	opts: { env?: NodeJS.ProcessEnv; includeRotated?: boolean; limit?: number } & TraceLockOptions = {},
 ): TokenTraceRecord[] {
 	const file = readableTokenTraceFile(paths, opts.env);
-	const out: TokenTraceRecord[] = [];
-	if (opts.includeRotated !== false) {
-		readTraceFile(`${file}.1`, out);
+	const includeRotated = opts.includeRotated !== false;
+	const rotated = `${file}.1`;
+	// 两份文件都不存在时无需抢锁，也避免只读场景为抢锁创建目录。
+	if (!existsSync(file) && !(includeRotated && existsSync(rotated))) return [];
+	const collect = (): TokenTraceRecord[] => {
+		const out: TokenTraceRecord[] = [];
+		if (includeRotated) readTraceFile(rotated, out);
+		readTraceFile(file, out);
+		return out;
+	};
+	// 与轮转/追加同锁读取：`.1` 与主文件必须来自同一时刻的快照，否则会把轮转前后的
+	// 两截流水拼成一个缺记录的混合结果。锁不可用分两类，退化语义不同：
+	// - 锁文件不可建/不可写（只读历史、权限不足）：这类目录没有并发写方，退化无锁整段读取；
+	// - 锁忙超预算（有进程正在轮转/追加）：只读最近一代文件，绝不无锁拼接两代。
+	let out: TokenTraceRecord[] | undefined;
+	try {
+		out = tryTraceLock(file, opts, collect)?.value;
+	} catch {
+		out = collect();
 	}
-	readTraceFile(file, out);
+	out ??= readTraceGeneration(file, rotated, includeRotated);
 	if (opts.limit !== undefined && opts.limit > 0 && out.length > opts.limit) {
 		return out.slice(-opts.limit);
 	}
