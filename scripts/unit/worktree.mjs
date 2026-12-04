@@ -3,6 +3,7 @@ import {
 	spawn,
 } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -658,6 +659,49 @@ await check("worktree：拒绝错分支合并，建树重试保留原 checkout",
 		let refused = false;
 		try { wt.createWorktree({ root: dir, taskId: "t-branch" }); } catch { refused = true; }
 		assert(refused && readFileSync(join(record.path, "README.md"), "utf8") === "留在隔离目录\n", "重试不能删除同名 checkout");
+
+		// add 失败（hook 退出非零 / 磁盘满）时目录、登记、分支可能都已落地：必须回滚，
+		// 否则同一 taskId 的重试永远被挡（R-12）。
+		const rollbackDir = freshRepo("wt-add-rollback");
+		try {
+			const failId = "t-add-fail";
+			const failPath = wt.worktreePath(rollbackDir, failId);
+			const failBranch = wt.worktreeBranch(failId);
+			const hook = join(rollbackDir, ".git", "hooks", "post-checkout");
+			writeFileSync(hook, "#!/bin/sh\nexit 1\n");
+			chmodSync(hook, 0o755);
+			let addError;
+			try {
+				wt.createWorktree({ root: rollbackDir, taskId: failId });
+			} catch (caught) {
+				addError = caught;
+			}
+			assert(addError !== undefined, "hook 失败时应向调用方报错");
+			assert(!existsSync(failPath), `失败后不得留下 worktree 目录：${failPath}`);
+			assert(!wt.git(rollbackDir, ["show-ref", "--verify", "--quiet", `refs/heads/${failBranch}`]).ok, `失败后不得留下挡路分支：${failBranch}`);
+			rmSync(hook, { force: true });
+			const retried = wt.createWorktree({ root: rollbackDir, taskId: failId });
+			assert(existsSync(retried.path), "回滚后同一 taskId 重试应成功");
+			wt.removeWorktree(retried, { force: true });
+
+			// 只剩分支的残留：失败回滚一并清掉，不抛 branch already exists。
+			const staleId = "t-stale-branch";
+			const staleBranch = wt.worktreeBranch(staleId);
+			wt.git(rollbackDir, ["branch", staleBranch, "HEAD"], false);
+			let firstStale;
+			try {
+				wt.createWorktree({ root: rollbackDir, taskId: staleId });
+			} catch (caught) {
+				firstStale = caught;
+			}
+			assert(firstStale !== undefined, "stale 分支挡路时应报错");
+			assert(!wt.git(rollbackDir, ["show-ref", "--verify", "--quiet", `refs/heads/${staleBranch}`]).ok, "stale 且无产出的分支应在失败回滚时删掉");
+			const staleRec = wt.createWorktree({ root: rollbackDir, taskId: staleId });
+			assert(existsSync(staleRec.path), "清掉 stale 分支后重试应成功");
+			wt.removeWorktree(staleRec, { force: true });
+		} finally {
+			rmSync(rollbackDir, { recursive: true, force: true });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

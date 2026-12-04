@@ -367,7 +367,27 @@ export function loadWorktrees(dir: string): WorktreeRecord[] {
 	return [...records.values()];
 }
 
-/** 建一份隔离 checkout，记录实际起点。失败时保留已有目录或分支。 */
+/**
+ * 回滚 `git worktree add -b` 的半成品。
+ *
+ * hook（如 post-checkout）或磁盘在 checkout 阶段失败时，目录、`.git/worktrees` 登记甚至分支都已落地，
+ * git 的退出码却是失败；不清理就会让同一 taskId 的重试永远撞 `branch already exists`，该任务再也无法隔离。
+ * 分支只在仍停在本次起点（等于没有产出）时才删，绝不丢别人的提交。
+ */
+function rollbackFailedWorktreeAdd(root: string, branch: string, path: string, start: string): void {
+	if (existsSync(path)) {
+		git(root, ["worktree", "remove", "--force", path]);
+		// remove 被 hook/权限挡住时目录还在；这里只删本次刚建出来的路径。
+		if (existsSync(path)) rmSync(path, { recursive: true, force: true });
+	} else {
+		// 目录没落地但登记可能已写：按路径移除登记，避免残留挡住下一次 add。
+		git(root, ["worktree", "remove", "--force", path]);
+	}
+	const tip = git(root, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+	if (tip.ok && tip.stdout === start) git(root, ["branch", "-D", branch]);
+}
+
+/** 建一份隔离 checkout，记录实际起点。已有目录/登记时直接拒绝；add 失败时回滚半成品。 */
 export function createWorktree(input: {
 	root: string;
 	taskId: string;
@@ -390,7 +410,10 @@ export function createWorktree(input: {
 		const start = git(repo, ["rev-parse", "--verify", "HEAD"], false).stdout;
 		mkdirSync(dirname(path), { recursive: true });
 		const added = git(repo, ["worktree", "add", "-b", branch, path, start]);
-		if (!added.ok) throw new Error(`建 worktree 失败：${added.stderr || added.stdout || path}`);
+		if (!added.ok) {
+			rollbackFailedWorktreeAdd(repo, branch, path, start);
+			throw new Error(`建 worktree 失败：${added.stderr || added.stdout || path}`);
+		}
 		const record: WorktreeRecord = {
 			taskId: input.taskId,
 			root: repo,
