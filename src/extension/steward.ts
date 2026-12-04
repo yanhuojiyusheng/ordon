@@ -8,6 +8,7 @@ import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } fro
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { StewardViewController, ViewFeed, type SnapshotSource } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
+import { appendTokenTrace, SessionTraceTracker, type TurnTracePayload } from "../workflow/token-trace.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
 import { shellJoin } from "../workflow/readonly.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
@@ -443,6 +444,19 @@ export default function (pi: ExtensionAPI) {
 	const viewFeed = new ViewFeed();
 	let viewController: StewardViewController | undefined;
 	let unregisterDialogGuard: (() => void) | undefined;
+	const bossTrace = new SessionTraceTracker();
+	let bossTraceSessionKey: string | undefined;
+
+	const emitBossTrace = (ctx: ExtensionContext | undefined, payload: TurnTracePayload): void => {
+		if (!ui?.inMode && !runtime) return;
+		const paths = runtime?.paths ?? (ctx?.cwd ? stewardPaths(ctx.cwd) : undefined);
+		if (!paths) return;
+		appendTokenTrace(paths, {
+			version: 1,
+			agent: { name: "boss", codename: "boss", role: "boss", department: "" },
+			...payload,
+		});
+	};
 
 	const cancelBossWait = (): void => {
 		clearTimeout(bossWait?.timer);
@@ -629,6 +643,12 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		const sessionId = savedSessionId(ctx);
+		const traceSessKey = ctx.sessionManager?.getSessionId?.() ?? ctx.cwd;
+		if (event?.reason !== "reload" && bossTraceSessionKey !== traceSessKey) {
+			bossTrace.reset();
+		}
+		bossTraceSessionKey = traceSessKey;
+		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
 			await detachRuntime()?.stopAndWait();
 		}
@@ -839,13 +859,16 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 	pi.on("context_with_system", (event, ctx) => {
+		const key = sessionKey(ctx);
 		if (!ui?.inMode || !runtime) {
 			live.clear();
+			bossTrace.onContext(event.messages, false);
 			return;
 		}
 		const fresh = runtime.stewardState() ?? null;
-		const key = sessionKey(ctx);
-		return { messages: live.apply(key, event.messages, fresh) };
+		const messages = live.apply(key, event.messages, fresh);
+		bossTrace.onContext(event.messages, live.didReanchor(key));
+		return { messages };
 	});
 
 	/**
@@ -937,10 +960,18 @@ export default function (pi: ExtensionAPI) {
 		ui?.refresh();
 	});
 	pi.on("turn_start", () => {
+		bossTrace.onTurnStart(false);
 		cancelBossWait();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
 		runtime?.setBossState("running");
 		viewFeed.onBossTurnStart();
+	});
+	pi.on("tool_result", (event, ctx) => {
+		const trace = bossTrace.onToolResult(event);
+		if (trace) {
+			trace.sessionId = ctx?.sessionManager?.getSessionId?.();
+			emitBossTrace(ctx, trace);
+		}
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		bossAwaitingReply = false;
@@ -987,16 +1018,27 @@ export default function (pi: ExtensionAPI) {
 		wait.timer.unref();
 	});
 	// 历史被改写（压缩 / 切换会话树）后旧锚点失效，直接丢掉。
-	pi.on("session_compact", (_event, ctx) => live.clear(sessionKey(ctx)));
-	pi.on("session_tree", (_event, ctx) => {
+	pi.on("session_compact", (event, ctx) => {
+		live.clear(sessionKey(ctx));
+		const trace = bossTrace.onCompaction(event?.compactionEntry, {
+			sessionId: ctx?.sessionManager?.getSessionId?.(),
+		});
+		if (trace) emitBossTrace(ctx, trace);
+	});
+	pi.on("session_tree", (event, ctx) => {
 		cancelBossWait();
 		live.clear(sessionKey(ctx));
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);
+		const trace = bossTrace.onBranchSummary(event?.summaryEntry, {
+			sessionId: ctx?.sessionManager?.getSessionId?.(),
+		});
+		if (trace) emitBossTrace(ctx, trace);
 	});
 	// 成员吐字时面板右边的「虚影」要动，同时把 boss 实时流喂给可视化视图。
 	pi.on("message_update", (event) => {
 		if (event.message.role === "assistant") {
+			bossTrace.onDelta();
 			ui?.refresh();
 			const delta = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
 			if ((delta?.type === "text_delta" || delta?.type === "thinking_delta") && typeof delta.delta === "string") {
@@ -1009,6 +1051,15 @@ export default function (pi: ExtensionAPI) {
 			lastCtx = ctx;
 			const raw = extractSessionUsage(ctx.sessionManager?.getEntries?.());
 			runtime?.syncBossUsage(savedSessionId(ctx), raw);
+			const sid = ctx?.sessionManager?.getSessionId?.();
+			const trace = bossTrace.onAssistantMessageEnd(event.message, {
+				sessionId: sid,
+				thinkingLevel: bossModelOf(ctx).thinkingLevel,
+			});
+			if (trace) emitBossTrace(ctx, trace);
+			for (const side of bossTrace.drainNewUsageEntries(ctx?.sessionManager?.getEntries?.(), { sessionId: sid })) {
+				emitBossTrace(ctx, side);
+			}
 			viewFeed.poke();
 			ui?.refresh();
 		}

@@ -30,6 +30,7 @@ import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "
 import { FollowUpBatcher, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
+import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
 import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
@@ -440,6 +441,23 @@ export class StewardRuntime {
 					summary: event.text,
 				});
 				this.options.onWarning?.(event.text);
+				return;
+			}
+			if (event.kind === "turn_trace") {
+				const taskId = this.tracker.get(member)?.taskId;
+				appendTokenTrace(this.paths, {
+					version: 1,
+					agent: {
+						name: member,
+						codename: active.codename || member,
+						role: active.role,
+						department: active.department ?? "",
+						generation: active.generation ?? 1,
+					},
+					...(taskId ? { taskId } : {}),
+					...event.trace,
+				});
+				this.options.onChange?.();
 				return;
 			}
 			if (event.kind === "usage") {
@@ -2317,6 +2335,11 @@ export class StewardRuntime {
 			return b.createdAt - a.createdAt;
 		});
 		return out;
+	}
+
+	/** 返回已持久化到本地的回合级 Token 追踪记录（默认合并轮转备份，旧 → 新顺序）。 */
+	tokenTraces(limit?: number): TokenTraceRecord[] {
+		return readTokenTrace(this.paths, limit !== undefined ? { limit } : {});
 	}
 
 	/** 返回已持久化到本地的已结单/停止任务历史（最新在前）。 */

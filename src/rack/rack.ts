@@ -38,6 +38,7 @@ import { createMemberTools } from "../tools/member/index.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
+import { SessionTraceTracker } from "./trace-extract.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -84,10 +85,29 @@ interface SessionEntry {
 	thinkingSpec?: string;
 	readonlySandbox?: boolean;
 	checkout?: { lockFile: string; db: DatabaseSync };
+	trace: SessionTraceTracker;
 }
 
-
 const sessions = new Map<string, SessionEntry>();
+/** 按 `(name, generation)` 复用回合追踪器，跨 worktree 目录切换保留 idleMs 与前轮基线。 */
+const memberTraces = new Map<string, SessionTraceTracker>();
+
+function traceFor(name: string, generation: number): SessionTraceTracker {
+	const key = `${name}:${generation}`;
+	let tracker = memberTraces.get(key);
+	if (!tracker) {
+		tracker = new SessionTraceTracker();
+		memberTraces.set(key, tracker);
+	}
+	return tracker;
+}
+
+function clearTracesOf(name: string): void {
+	const prefix = `${name}:`;
+	for (const key of memberTraces.keys()) {
+		if (key.startsWith(prefix)) memberTraces.delete(key);
+	}
+}
 /** 成员最新动态 `[STEWARD ACTIVE]` 块（由前台推入，不落盘，同 run 内冻结）。 */
 const memberContexts = new Map<string, FreshBlock | null>();
 const memberLive = new LiveContext();
@@ -106,21 +126,42 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 }
 
 /** 为成员会话挂上与 boss 同源的 `LiveContext`：删除旧块，在最新位置重锚新块，同 run 内冻结保缓存。 */
-function createMemberContextExtension(name: string) {
+function createMemberContextExtension(name: string, generation: number) {
 	return (pi: ExtensionAPI): void => {
+		const trace = traceFor(name, generation);
 		pi.on("context_with_system", (event) => {
 			const fresh = memberContexts.get(name) ?? null;
 			const messages = memberLive.apply(name, event.messages, fresh);
+			trace.onContext(event.messages, memberLive.didReanchor(name));
 			// reanchor 是一次性信号：首次消费后立刻复位，避免同一 run 内后续工具轮重复重锚破坏缓存。
 			if (fresh?.reanchor) {
 				memberContexts.set(name, { state: fresh.state, scope: fresh.scope });
 			}
 			return { messages };
 		});
+		pi.on("tool_result", (event, ctx) => {
+			const payload = trace.onToolResult(event);
+			if (payload) {
+				payload.sessionId = ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId;
+				send({ type: "event", name, event: { kind: "turn_trace", generation, trace: payload } });
+			}
+		});
 		// 不在 agent_settled 无条件 clear：状态块只含慢变结构与本成员任务，跨轮原地冻结保住前缀缓存；
 		// 接新单/结单/写笔记/改黑板通过 reanchor 或 scope 变化触发重锚，压缩或切分支仍清理。
-		pi.on("session_compact", () => memberLive.clear(name));
-		pi.on("session_tree", () => memberLive.clear(name));
+		pi.on("session_compact", (event, ctx) => {
+			memberLive.clear(name);
+			const payload = trace.onCompaction(event?.compactionEntry, {
+				sessionId: ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId,
+			});
+			if (payload) send({ type: "event", name, event: { kind: "turn_trace", generation, trace: payload } });
+		});
+		pi.on("session_tree", (event, ctx) => {
+			memberLive.clear(name);
+			const payload = trace.onBranchSummary(event?.summaryEntry, {
+				sessionId: ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId,
+			});
+			if (payload) send({ type: "event", name, event: { kind: "turn_trace", generation, trace: payload } });
+		});
 	};
 }
 
@@ -297,7 +338,10 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	if (kind === "turn_start" || kind === "auto_retry_start") {
 		// 下一轮开始意味着真实消息已经唤醒，或模型把 wait 和其他工具一起调用了。
 		const entry = sessions.get(name);
-		if (entry) cancelWait(entry);
+		if (entry) {
+			cancelWait(entry);
+			entry.trace.onTurnStart(kind === "auto_retry_start");
+		}
 		// turn_start 早于供应商首包，自动重试等待也属于请求期。
 		send({ type: "event", name, event: stamp({ kind: "request_start" }) });
 		return;
@@ -306,6 +350,22 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);
 		if (entry) {
+			const sid = entry.session.sessionId;
+			const trace = entry.trace.onAssistantMessageEnd(record.message, {
+				sessionId: sid,
+				thinkingLevel: entry.session.thinkingLevel,
+			});
+			if (trace) {
+				send({ type: "event", name, event: stamp({ kind: "turn_trace", trace }) });
+			}
+			try {
+				const sideEntries = entry.trace.drainNewUsageEntries(entry.session.sessionManager.getEntries(), { sessionId: sid });
+				for (const side of sideEntries) {
+					send({ type: "event", name, event: stamp({ kind: "turn_trace", trace: side }) });
+				}
+			} catch {
+				// 旁路条目提取失败不影响主流程。
+			}
 			try {
 				const stats = entry.session.getSessionStats();
 				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
@@ -320,6 +380,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		// 只转正文会把「正在思考」的成员显示成一片空白（实测：boss 往往在工具之间
 		// 说一大段话，而成员先吐 thinking）。thinking 与正文一起当虚影，用户至少能看到动静。
 		if (delta?.type !== "text_delta" && delta?.type !== "thinking_delta") return;
+		sessions.get(name)?.trace.onDelta();
 		send({ type: "event", name, event: stamp({ kind: "text_delta", text: String(delta.delta ?? "") }) });
 		return;
 	}
@@ -419,8 +480,11 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
 		existing?.session.dispose();
 		existing?.checkout?.db.close();
+		const trace = traceFor(name, generation);
+		trace.seedSeenUsageEntries(session.sessionManager.getEntries());
 		const entry: SessionEntry = {
 			name, session, busy: false, preflights: new Set(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
+			trace,
 			inflight: previousSession && existing ? existing.inflight : new Map(),
 			wait: previousSession ? existing?.wait : undefined,
 		};
@@ -535,7 +599,7 @@ async function openMemberSession(
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
 	const extensionFactories = [
-		createMemberContextExtension(name),
+		createMemberContextExtension(name, generation),
 		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
 			? [createReadOnlySandboxExtension(role, cwd, true)]
 			: []),
@@ -1001,6 +1065,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					sessions.delete(name);
 					memberContexts.delete(name);
 					memberLive.clear(name);
+					clearTracesOf(name);
 				});
 				reply(id, true);
 				return;

@@ -70,6 +70,8 @@ interface SessionRetention {
 	retained: Retained | undefined;
 	/** 上次请求里每条基础消息的样子；任何更早的改写都会让整段作废。 */
 	baseSnapshots: Snapshot[];
+	/** 本次 apply 是否因历史改写/scope 变更/reanchor/透明压缩触发了重锚。 */
+	lastReanchored?: boolean;
 }
 
 /** 超过这个长度的字符串只留长度 + 哈希。 */
@@ -302,13 +304,14 @@ export class LiveContext {
 		}
 		let session = this.sessions.get(sessionKey);
 		if (!session) {
-			session = { retained: undefined, baseSnapshots: [] };
+			session = { retained: undefined, baseSnapshots: [], lastReanchored: false };
 			if (this.sessions.size >= MAX_TRACKED_SESSIONS) {
 				const oldest = this.sessions.keys().next();
 				if (!oldest.done) this.sessions.delete(oldest.value);
 			}
 			this.sessions.set(sessionKey, session);
 		}
+		const hadRetained = session.retained !== undefined;
 		const reset = (): void => {
 			session!.retained = undefined;
 			session!.baseSnapshots = [];
@@ -358,6 +361,7 @@ export class LiveContext {
 		const snapshots = session.baseSnapshots;
 		for (let i = snapshots.length; i < base.length; i++) snapshots.push(snapshotMessage(base[i]));
 
+		session.lastReanchored = hadRetained && session.retained === undefined;
 		if (session.retained === undefined) {
 			const slot = pinned ? pinnedSlot(base) : base.length;
 			session.retained = {
@@ -377,6 +381,11 @@ export class LiveContext {
 	/** 当前保留的块（调试/测试用）。 */
 	stateOf(sessionKey: string): string | undefined {
 		return this.sessions.get(sessionKey)?.retained?.state;
+	}
+
+	/** 最近一次 `apply()` 是否因前置变化/reanchor/透明压缩而重锚了状态块。 */
+	didReanchor(sessionKey: string): boolean {
+		return this.sessions.get(sessionKey)?.lastReanchored === true;
 	}
 
 	/** 丢掉保留副本：下一个请求会按最新状态重新锚定。 */

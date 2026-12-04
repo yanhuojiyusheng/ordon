@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { assert, check, freshProject, load } from "./lib/context.mjs";
+import { assert, check, freshProject, hireMembers, load, loadTeam, saveTeam, StewardRuntime } from "./lib/context.mjs";
 
 const traceMod = await load("workflow/token-trace.js");
 const {
@@ -324,4 +324,215 @@ await check("token-trace：多维聚合准确拆解业务/Bili/压缩成本、�
 	assert(s.cacheHealth.topMisses.length === 3, `非冷启动 Miss 事件应有 3 条，实际 ${s.cacheHealth.topMisses.length}`);
 	// extractRawUsage 兼容性 sanity check
 	assert(extractRawUsage({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5 }).total === 10, "extractRawUsage 应兼容标量 cost");
+});
+
+await check("token-trace：LiveContext.didReanchor 准确区分冷启动、复用与重锚", async () => {
+	const { LiveContext } = await load("extension/retention.js");
+	const live = new LiveContext();
+	const msg1 = { role: "user", content: "hi" };
+	const msg2 = { role: "assistant", content: "ok" };
+
+	live.apply("s1", [msg1], { state: "S1", scope: "task-1" });
+	assert(live.didReanchor("s1") === false, "冷启动首锚不应标为重锚");
+
+	live.apply("s1", [msg1, msg2], { state: "S1", scope: "task-1" });
+	assert(live.didReanchor("s1") === false, "同 scope 且前置未变时复用缓存，不应标为重锚");
+
+	live.apply("s1", [msg1, msg2], { state: "S2", scope: "task-2" });
+	assert(live.didReanchor("s1") === true, "scope 变化触发重锚时 didReanchor 应为 true");
+
+	live.apply("s1", [msg1, msg2], { state: "S2", scope: "task-2", reanchor: true });
+	assert(live.didReanchor("s1") === true, "显式 reanchor 触发重锚时 didReanchor 应为 true");
+
+	// 第三方压缩工具返回成功结果时触发透明压缩重锚。
+	live.apply("s1", [msg1, msg2], { state: "S2", scope: "task-2" });
+	assert(live.didReanchor("s1") === false, "常规复播应回落 false");
+	live.apply(
+		"s1",
+		[msg1, msg2, { role: "toolResult", toolName: "compress", isError: false, details: { outcome: "ok", blocksCreated: 1 } }],
+		{ state: "S2", scope: "task-2" },
+	);
+	assert(live.didReanchor("s1") === true, "第三方透明压缩触发重锚时 didReanchor 应为 true");
+});
+
+await check("token-trace：StewardRuntime 吸收 rack turn_trace 事件并补全角色/部门/taskId 落盘", async () => {
+	const { dir, paths } = freshProject("trace-runtime-absorb");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "core" }]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss() {} });
+	rt.start();
+	rt.tracker.begin("w1", "t-trace-9");
+
+	const emitMemberEvent = (member, event) => {
+		for (const handler of rt.pool.eventHandlers) handler(member, event);
+	};
+	assert(rt.pool.eventHandlers.length > 0, "应注册 pool.eventHandlers 监听");
+	emitMemberEvent("w1", {
+		kind: "turn_trace",
+		generation: 1,
+		trace: {
+			kind: "turn",
+			ts: 5000,
+			sessionId: "mem-s1",
+			turnIndex: 0,
+			model: { provider: "openai", id: "gpt-5.4", thinkingLevel: "medium" },
+			trigger: { kind: "task_assign", from: "boss" },
+			action: { stopReason: "stop", textChars: 42, thinkingChars: 0, toolCalls: [] },
+			usage: { input: 300, cacheRead: 700, cacheWrite: 0, output: 80, total: 1080, cost: 0.012 },
+			compression: { kind: "none" },
+			durationMs: 420,
+		},
+	});
+
+	const rows = rt.tokenTraces();
+	assert(rows.length === 1, `应写入 1 条成员追踪，实际 ${rows.length}`);
+	assert(
+		rows[0].agent.name === "w1" &&
+			rows[0].agent.codename === "阿岩" &&
+			rows[0].agent.role === "worker" &&
+			rows[0].agent.department === "core" &&
+			rows[0].taskId === "t-trace-9" &&
+			rows[0].usage.total === 1080,
+		`成员上下文与 taskId 补全错误：${JSON.stringify(rows[0])}`,
+	);
+
+	// 过时代次事件不得写入。
+	emitMemberEvent("w1", {
+		kind: "turn_trace",
+		generation: 99,
+		trace: { ...rows[0], ts: 6000 },
+	});
+	assert(rt.tokenTraces().length === 1, "过时代次的 turn_trace 应被忽略");
+
+	// 环境变量关闭时不新增写入。
+	const prev = process.env.PI_STEWARD_TOKEN_TRACE;
+	process.env.PI_STEWARD_TOKEN_TRACE = "0";
+	try {
+		emitMemberEvent("w1", {
+			kind: "turn_trace",
+			generation: 1,
+			trace: { ...rows[0], ts: 7000 },
+		});
+		assert(rt.tokenTraces().length === 1, "PI_STEWARD_TOKEN_TRACE=0 时不得写入新追踪");
+	} finally {
+		if (prev === undefined) delete process.env.PI_STEWARD_TOKEN_TRACE;
+		else process.env.PI_STEWARD_TOKEN_TRACE = prev;
+	}
+	await rt.stopAndWait();
+});
+
+await check("token-trace：boss 扩展钩子完整采集 turn / tool_usage / compaction / side_usage 且不重复记旧历史", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const { dir, paths } = freshProject("trace-boss-hooks");
+	const handlers = new Map();
+	const pi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+		appendEntry: () => {},
+		sendMessage: () => {},
+		sendUserMessage: () => {},
+	};
+	install(pi);
+
+	const sessionEntries = [
+		{
+			type: "usage",
+			id: "old-warm-0",
+			kind: "cache_warm",
+			provider: "openai",
+			model: "gpt-5.4",
+			usage: { input: 999, output: 0, totalTokens: 999, cost: { total: 0.05 } },
+		},
+	];
+	const ctx = {
+		cwd: dir,
+		hasUI: false,
+		mode: "print",
+		model: { provider: "openai", id: "gpt-5.4" },
+		ui: {
+			notify() {},
+			confirm: async () => true,
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+			input: async () => undefined,
+		},
+		sessionManager: {
+			getSessionId: () => "boss-sess-1",
+			getSessionFile: () => join(dir, "boss-sess-1.jsonl"),
+			getEntries: () => sessionEntries,
+		},
+	};
+
+	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+	await handlers.get("cmd:steward")("start 排查耗电", ctx);
+
+	// 1) 主回合：context -> turn_start -> delta -> message_end + 新增 side_usage
+	const baseMsgs = [{ role: "user", content: "[from user]\n排查耗电" }];
+	handlers.get("context_with_system")({ type: "context_with_system", messages: baseMsgs }, ctx);
+	handlers.get("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 1000 }, ctx);
+	handlers.get("message_update")({
+		type: "message_update",
+		message: { role: "assistant" },
+		assistantMessageEvent: { type: "text_delta", delta: "ok" },
+	});
+	sessionEntries.push({
+		type: "usage",
+		id: "new-warm-1",
+		kind: "cache_warm",
+		provider: "openai",
+		model: "gpt-5.4",
+		usage: { input: 50, cacheWrite: 200, output: 0, totalTokens: 250, cost: { total: 0.002 } },
+	});
+	handlers.get("message_end")(
+		{
+			type: "message_end",
+			message: {
+				role: "assistant",
+				provider: "openai",
+				model: "gpt-5.4",
+				stopReason: "stop",
+				content: [{ type: "text", text: "收到" }],
+				usage: { input: 100, cacheRead: 400, cacheWrite: 0, output: 20, totalTokens: 520, cost: { total: 0.004 } },
+			},
+		},
+		ctx,
+	);
+
+	// 2) tool_result 带 usage + session_compact 带 usage
+	handlers.get("tool_result")(
+		{
+			type: "tool_result",
+			toolName: "compress",
+			isError: false,
+			usage: { input: 300, output: 60, totalTokens: 360, cost: { total: 0.003 } },
+		},
+		ctx,
+	);
+	handlers.get("session_compact")(
+		{
+			type: "session_compact",
+			compactionEntry: { summary: "摘要", usage: { input: 400, output: 80, totalTokens: 480, cost: { total: 0.005 } } },
+		},
+		ctx,
+	);
+
+	await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, ctx);
+
+	const rows = readTokenTrace(paths);
+	const kinds = rows.map((r) => r.kind);
+	assert(
+		kinds.includes("turn") && kinds.includes("side_usage") && kinds.includes("tool_usage") && kinds.includes("compaction"),
+		`boss 钩子应采集全部四类追踪记录，实际：${JSON.stringify(kinds)}`,
+	);
+	assert(
+		!rows.some((r) => r.kind === "side_usage" && r.usage.total === 999),
+		"恢复会话时历史 UsageEntry 不得重复记入 trace",
+	);
+	assert(rows.every((r) => r.agent.name === "boss" && r.agent.role === "boss"), "boss 追踪记录的 agent 标识必须为 boss");
 });

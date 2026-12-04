@@ -703,6 +703,17 @@ export class SessionTraceTracker {
 		};
 	}
 
+	/** 预标记历史上已落盘的 UsageEntry，避免恢复/重载旧会话时把历史记录当成新消耗再写一遍。 */
+	seedSeenUsageEntries(entries: readonly unknown[] | undefined): void {
+		if (!Array.isArray(entries)) return;
+		for (let i = 0; i < entries.length; i += 1) {
+			const entry = asRecord(entries[i]);
+			if (!entry || entry.type !== "usage") continue;
+			const key = typeof entry.id === "string" && entry.id ? entry.id : `idx:${i}:${String(entry.timestamp ?? "")}`;
+			this.seenEntryIds.add(key);
+		}
+	}
+
 	drainNewUsageEntries(
 		entries: readonly unknown[] | undefined,
 		opts: { sessionId?: string; now?: number } = {},

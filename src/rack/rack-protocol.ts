@@ -4,6 +4,7 @@
 
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
+import type { TurnTracePayload } from "./trace-extract.js";
 
 /**
  * 由 spawn 帧推导成员侧的 `.pi/steward` 路径（`get_task` 读账本的根）。
@@ -149,6 +150,7 @@ export type RackEvent =
 	| { kind: "wait_timeout"; generation: number }
 	| { kind: "settled"; id?: string; text?: string; error?: string; generation?: number }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
+	| { kind: "turn_trace"; trace: TurnTracePayload; generation?: number }
 	| { kind: "log"; text: string; generation?: number; level?: "warning" | "info" }
 	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
 	| {
@@ -199,6 +201,7 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"wait_timeout",
 	"settled",
 	"usage",
+	"turn_trace",
 	"log",
 	"report",
 	"talk",
