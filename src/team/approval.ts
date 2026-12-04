@@ -169,7 +169,7 @@ export function isEmptyTeam(memberCount: number): boolean {
 export function firstBatchNotice(): string {
 	return [
 		"团队还没组建：首批成员需要用户批准。待批申请会自动打开审批框，可用 /steward status 再打开。",
-		"现在可以做的：只读调研、修订并重交编制计划（propose_plan）、等用户处理审批；不要实施计划、不要派活、不要调 finish。",
+		"现在可以做的：只读调研、为根任务维护 plan、等用户处理审批；不要直接改文件、不要给成员派活、也不要提前结单根任务。",
 	].join("\n");
 }
 

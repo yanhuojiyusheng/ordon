@@ -5,10 +5,10 @@ import type { PlanEntry } from "../../extension/plan-entry.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	taskId: Type.String({ description: "要验收结单的任务编号（成员工单 t-xxx，或 boss 自己的计划步骤 step-1/step-2…）" }),
+	taskId: Type.String({ description: "要验收结单的真实任务编号（tasks.json 中的 t-xxx：成员子工单，或 boss 自己的根任务）" }),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: "结单状态：done（默认，验收通过/步骤完成）或 cancelled（取消作废该工单，或跳过该计划步骤）",
+			description: "结单状态：done（默认，验收通过/根任务完成）或 cancelled（取消作废该工单）",
 		}),
 	),
 	summary: Type.Optional(Type.String({ description: "[选填] 一句话结单备注；常规验收直接留空（勿重复粘贴成员报告）" })),
@@ -27,12 +27,12 @@ export function createFinishTaskTool(
 		label: "Finish Task",
 		exposure: "model-only",
 		description:
-			"验收并正式结单一条任务：支持成员工单（t-xxx，写报告并从成员 [TASKS] 移除）以及 boss 自己的计划步骤（step-1/step-2…，勾选完成或跳过并推进 [TASKS] 游标）。",
-		promptSnippet: "验收结单成员工单（t-xxx）或推进 boss 计划步骤（step-N）。",
+			"验收并正式结单一条真实任务（支持成员子工单 t-xxx 与 boss 自己的根任务 t-xxx；结单时自动归档关联 plan 至报告并从 [TASKS] 移除）。",
+		promptSnippet: "验收结单成员工单（t-xxx），或在子工单结清后结单 boss 自身根任务。",
 		promptGuidelines: [
-			"成员通过 report(kind=\"done\") 提交验收且你确认没问题后，调用 finish_task({ taskId }) 正式结单。",
-			"完成当前计划步骤后，调用 finish_task({ taskId: \"step-N\" }) 推进 [TASKS] 游标到下一步。",
-			"如果成员验收不通过需要继续修改，不要调用 finish_task，直接用 talk（可传 taskId）告诉成员增量修改点。",
+			"成员通过 report(kind=\"done\") 提交验收且确认无误后，调用 finish_task({ taskId }) 正式结单。",
+			"所有成员子工单均已结单且最终交付验证完成后，调用 finish_task({ taskId }) 结掉 boss 自己的根任务。",
+			"如果成员验收不通过需要继续修改，不要调用 finish_task，直接用 talk（显式传 taskId）告诉成员增量修改点；若需求本身变了请调 update_task。",
 			"finish_task 后若返回提示关联的 worktree 已无效或不再需要，请及时调 worktree({ action: \"drop\", taskId }) 或 worktree({ action: \"prune\" }) 清理。",
 		],
 		parameters,
@@ -51,11 +51,11 @@ export function createFinishTaskTool(
 						isError: true,
 					};
 				}
-				if (result.target === "boss" && runtime.currentDraft) {
+				if (result.target === "boss") {
 					writePlanEntry?.({
-						draft: runtime.currentDraft,
-						phase: runtime.draftPhase,
-						...(runtime.confirmedAt ? { confirmedAt: runtime.confirmedAt } : {}),
+						taskId: result.taskId,
+						task: runtime.currentTask,
+						bossPlan: null,
 					});
 				}
 				return {

@@ -414,8 +414,8 @@ export async function handleClearCommand(rest: string[], deps: StewardCommandDep
 	if (retainWorktrees()) return;
 	const pendingArtifacts = force ? worktreeArtifacts(ctx.cwd) : [];
 	const confirmBody = force && pendingArtifacts.length > 0
-		? `将停止所有成员的任务，强制丢弃 ${pendingArtifacts.length} 项隔离目录/索引及 steward/* 临时分支（未合并改动会丢失），然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`
-		: `将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、编制计划。`;
+		? `将停止所有成员的任务，强制丢弃 ${pendingArtifacts.length} 项隔离目录/索引及 steward/* 临时分支（未合并改动会丢失），然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、任务账本与计划。`
+		: `将停止所有成员的任务，然后删除 ${root}：团队成员、会话记录、报告、笔记、黑板、任务账本与计划。`;
 	const ok = await withDialogGuard(() =>
 		ctx.ui.confirm(
 			force && pendingArtifacts.length > 0 ? "强制清除全部 steward 设定与隔离目录？" : "清除全部 steward 设定？",
@@ -440,7 +440,7 @@ export async function handleClearCommand(rest: string[], deps: StewardCommandDep
 		}
 		deps.resetAll();
 		const { removed } = wipeStewardState(ctx.cwd);
-		deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
+		deps.writePlanEntry?.({ task: undefined, bossPlan: null });
 		ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
 	} catch (error) {
 		ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");

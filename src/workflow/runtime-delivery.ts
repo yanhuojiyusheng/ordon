@@ -9,11 +9,14 @@ import {
 	type DelegateEvent,
 	type FinishTaskEvent,
 	type MemberIdentity,
+	type PlanEvent,
 	type ReportEvent,
 	type RuntimeHost,
 	type TalkEvent,
+	type UpdateTaskEvent,
 	type WorktreeEvent,
 } from "./runtime-types.js";
+import { planCounts } from "./task-plan.js";
 import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import { inspectWorktreeValidity } from "./worktree.js";
@@ -277,13 +280,20 @@ export class DeliveryController {
 			const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
 			if (!belongs) continue;
 			const status = this.host.tracker.get(task.target);
+			const rec = this.host.assignedTasks.get(taskId);
 			const who = `${this.host.codenameOf(task.target)}(${task.target})`;
 			const state = status?.state ?? "queued";
 			const elapsed = formatDuration(Math.max(0, now - (task.started?.at ?? task.acceptedAt)));
+			const planPart = (() => {
+				if (!rec?.plan || rec.plan.steps.length === 0) return "";
+				const counts = planCounts(rec.plan);
+				const age = formatDuration(Math.max(0, now - rec.plan.updatedAt));
+				return ` · 计划 ${counts.done}/${counts.total}${counts.current ? `「${counts.current}」` : ""}（${age}前更新）`;
+			})();
 			const tool = status?.currentToolName ? ` · 工具 ${status.currentToolName}` : "";
 			const preview = (status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
 			const tail = preview ? ` · 最近：${preview}` : "";
-			lines.push(`- ${who} · ${taskId} · ${state} · 已耗时 ${elapsed}${tool}${tail}`);
+			lines.push(`- ${who} · ${taskId} · ${state} · 已耗时 ${elapsed}${planPart}${tool}${tail}`);
 		}
 		return lines.join("\n");
 	}
@@ -461,6 +471,7 @@ export class DeliveryController {
 				);
 			} else {
 				registeredRecord = mutation.value.record;
+				this.host.refreshMemberPlanStatus(sender.name);
 				if (this.host.concurrentTasks.delete(doneTaskId)) {
 					this.host.pending.delete(doneTaskId);
 					if (this.host.options.sessionId) {
@@ -624,6 +635,35 @@ export class DeliveryController {
 			summary: event.summary,
 		});
 		await this.replyToManager(actor, result.message);
+	}
+
+	async handleMemberUpdateTask(actor: MemberIdentity, event: UpdateTaskEvent): Promise<void> {
+		const sender = this.host.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const result = await this.host.updateTask(actor.name, event.taskId, {
+			...(event.goal !== undefined ? { goal: event.goal } : {}),
+			...(event.files !== undefined ? { files: event.files } : {}),
+			...(event.context !== undefined ? { context: event.context } : {}),
+			...(event.boundaries !== undefined ? { boundaries: event.boundaries } : {}),
+			...(event.verify !== undefined ? { verify: event.verify } : {}),
+		});
+		const warnBlock = result.ok && result.warnings?.length
+			? `\n[注意 · 文件边界重叠]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+			: "";
+		await this.replyToManager(actor, `${result.message}${warnBlock}`);
+	}
+
+	handleMemberPlan(actor: MemberIdentity, event: PlanEvent): void {
+		const sender = this.host.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const result = this.host.updatePlan(actor.name, {
+			...(event.taskId ? { taskId: event.taskId } : {}),
+			...(event.note ? { note: event.note } : {}),
+			steps: event.steps,
+		});
+		if (!result.ok) {
+			void this.replyToManager(actor, `plan 同步未生效：${result.message}`);
+		}
 	}
 
 	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {

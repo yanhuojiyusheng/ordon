@@ -5,13 +5,13 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 const parameters = Type.Object({
 	taskId: Type.Optional(
 		Type.String({
-			description: "可选：查看单条任务的完整详情（可传计划步骤编号如 step-2，或成员工单编号 t-xxx）",
+			description: "可选：查看单条任务的完整详情（含完整契约、关联 plan 步骤树与最新汇报）",
 		}),
 	),
 	section: Type.Optional(
 		Type.Enum(["all", "plan", "assigned"], {
 			description:
-				"可选：不传 taskId 时限定返回范围：assigned（已出计划后默认，仅全员实时忙闲+成员未结单工单）、plan（仅完整计划步骤与边界）、all（完整计划+成员工单）",
+				"可选：不传 taskId 时限定返回范围：assigned（默认，自身根任务 + 全员实时忙闲/plan 进度 + 成员未结单工单）、plan（全队在途执行计划步骤树）、all（计划树 + 全部工单）",
 		}),
 	),
 });
@@ -22,8 +22,8 @@ export function createGetTaskTool(getRuntime: (ctx: ExtensionContext) => Steward
 		label: "Get Task",
 		exposure: "model-only",
 		description:
-			"查看全员实时忙闲状态、成员未结单工单、完整计划步骤，或按 taskId 查看单条完整详情。已出计划后无参调用默认返回 assigned（[TEAM STATUS] + [ASSIGNED TASKS]），避免重复刷出整份计划；需查完整计划步骤/边界传 section=\"plan\" 或 \"all\"。",
-		promptSnippet: "查看全员实时忙闲与未结单工单（默认 assigned），或传 section=\"plan\"/\"all\" 查完整计划、传 taskId 查单条详情。",
+			"查看全员实时忙闲状态、各成员 k/N 执行计划进度、未结单工单列表，或按 taskId 查看单条完整详情与步骤树（无需用 talk 唤醒下属追问进展）。默认返回 assigned，传 section=\"plan\" 可集中查看全队执行计划树。",
+		promptSnippet: "查看全员实时忙闲、plan 进度与未结单工单（默认 assigned），或传 section=\"plan\" / taskId 查详情。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

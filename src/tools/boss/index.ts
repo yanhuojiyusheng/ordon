@@ -5,15 +5,15 @@ import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait
 import { createBoardTool } from "./board.js";
 import { createCreateTaskTool } from "./create-task.js";
 import { createFinishTaskTool } from "./finish-task.js";
-import { createFinishTool } from "./finish.js";
 import { createFireTool } from "./fire.js";
 import { createGetTaskTool } from "./get-task.js";
 import { createHireTool } from "./hire.js";
 import { createNoteTool } from "./note.js";
 import { createPauseTool } from "./pause.js";
-import { createProposePlanTool } from "./propose-plan.js";
+import { createPlanTool } from "./plan.js";
 import { createResumeTool } from "./resume.js";
 import { createTalkTool } from "./talk.js";
+import { createUpdateTaskTool } from "./update-task.js";
 import { createWorktreeTool } from "./worktree.js";
 
 export function registerBossTools(
@@ -30,11 +30,11 @@ export function registerBossTools(
 	pi.registerTool(createFireTool(getRuntime));
 	pi.registerTool(createNoteTool(getRuntime));
 	pi.registerTool(createBoardTool(getRuntime));
-	pi.registerTool(createProposePlanTool(getRuntime, writePlanEntry));
 	pi.registerTool(createCreateTaskTool(getRuntime));
+	pi.registerTool(createUpdateTaskTool(getRuntime));
 	pi.registerTool(createGetTaskTool(getRuntime));
 	pi.registerTool(createFinishTaskTool(getRuntime, writePlanEntry));
+	pi.registerTool(createPlanTool(getRuntime, writePlanEntry));
 	pi.registerTool(createTalkTool(getRuntime));
 	pi.registerTool(createWorktreeTool(getRuntime));
-	pi.registerTool(createFinishTool(getRuntime));
 }

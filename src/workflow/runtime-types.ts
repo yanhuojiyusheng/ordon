@@ -13,7 +13,8 @@ import type {
 	ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
-import type { TaskBrief } from "./brief.js";
+import type { TaskBrief, TaskPatchInput } from "./brief.js";
+import type { TaskPlanSnapshot } from "./task-plan.js";
 import type { FollowUpBatcher, QueuedFollowUp } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
 import type { PlanState } from "./plan-state.js";
@@ -31,6 +32,8 @@ export type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
 export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
+export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
+export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
 export type MemberIdentity = Pick<Member, "name" | "generation">;
 
 export type AssignedTaskRecord = UnifiedTaskRecord;
@@ -38,6 +41,14 @@ export type { TaskRunSnapshot };
 
 export type FinishTaskResult =
 	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
+	| { ok: false; message: string };
+
+export type UpdateTaskResult =
+	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; warnings?: string[]; message: string }
+	| { ok: false; status?: "blocked" | "error"; message: string };
+
+export type UpdatePlanResult =
+	| { ok: true; taskId: string; plan: TaskPlanSnapshot | undefined; message: string }
 	| { ok: false; message: string };
 
 export type SendTalkResult =
@@ -234,8 +245,12 @@ export interface RuntimeHost {
 	hire(inputs: HireInput[], applicant?: { name: string; generation: number; department: string }): Promise<HireResult>;
 	fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }>;
 	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
+	updateTask(actor: string, taskId: string, patch: TaskPatchInput): Promise<UpdateTaskResult>;
+	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
+	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
-	finishTask(actor: string, taskId: string, options?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
+	finishTask(actor: string, taskId: string, opts?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
+	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;
 	/** 只掐结果通道（abort 信号 + 取消通知），按 taskId 精确，不摘 pending。 */
 	quiesceTasks(taskIds: ReadonlySet<string>): number;

@@ -1,72 +1,81 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
-import type { DraftPhase, PlanDraft } from "../workflow/plan.js";
+import { normalizeStoredPlan, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 
-/** 草案在 session 里的 customType。 */
+/** Boss 计划快照在 session 里的 customType（随 `/tree` 分支回滚）。 */
 const PLAN_ENTRY = "steward-plan";
 
-/** 一份可恢复的草案状态。 */
+/** 一份跟随对话分支的 Boss 个人执行计划快照。 */
 export interface PlanEntry {
-	draft: PlanDraft | undefined;
-	phase: DraftPhase;
+	/** 绑定的 Boss 根任务编号（`create_task({ target: "boss" })` 产生）。 */
+	taskId?: string;
+	/** 当前 `/steward <任务>` 会话任务简述。 */
 	task?: string;
-	/** 确认时间跟着会话快照走，恢复后不能改写成「现在」；旧条目没有这个字段。 */
-	confirmedAt?: string;
+	/** Boss 根任务的最新 `Plan` 快照；`null` 表示该分支已清空计划。 */
+	bossPlan?: TaskPlanSnapshot | null;
 }
 
 /**
- * 把草案写进会话（`custom` entry）。
+ * 把 Boss 当前任务与 `Plan` 快照写进会话（`custom` entry）。
  *
- * 为什么不用 plan.md：plan.md 只有确认后的存档价值，草案还得能被压缩/切树后恢复；
- * `custom` entry 跟着分支走，回滚分支时草案也一起回滚，语义正好。
+ * `custom` entry 跟随会话树分支走，`/tree` 切换或回滚分支时 Boss 的 `Plan` 快照一并回退。
  */
 export function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 	try {
 		pi.appendEntry(PLAN_ENTRY, {
-			version: 1,
-			...entry,
-			draft: entry.draft ? structuredClone(entry.draft) : undefined,
+			version: 2,
+			...(entry.taskId ? { taskId: entry.taskId } : {}),
+			...(entry.task !== undefined ? { task: entry.task } : {}),
+			...(entry.bossPlan !== undefined
+				? { bossPlan: entry.bossPlan ? structuredClone(entry.bossPlan) : null }
+				: {}),
 		});
 	} catch {
 		// 没有会话（-p / rpc 的一次性会话）时不需要恢复，写不进去就算了。
 	}
 }
 
-/** 从当前分支倒着找最后一条计划状态，包括尚未交草案的新任务。 */
+/** 从当前分支倒着找最后一条计划快照，兼容旧版 `version: 1` 会话只读提取 `task`。 */
 export function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 	try {
 		const branch = ctx.sessionManager.getBranch();
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
 			if (entry.type !== "custom" || entry.customType !== PLAN_ENTRY) continue;
-			const data = entry.data as (Partial<PlanEntry> & { version?: number }) | undefined;
-			if (data?.version !== 1) return undefined;
-			// version 仍是 1：新增的 confirmedAt 是可选字段，旧会话（无该字段）照旧能读回。
-			return {
-				draft: data.draft ? structuredClone(data.draft) : undefined,
-				phase: data.phase ?? "drafting",
-				task: data.task ?? data.draft?.task,
-				...(typeof data.confirmedAt === "string" ? { confirmedAt: data.confirmedAt } : {}),
-			};
+			const data = entry.data as
+				| {
+						version?: number;
+						taskId?: unknown;
+						task?: unknown;
+						bossPlan?: unknown;
+						draft?: { task?: unknown };
+				  }
+				| undefined;
+			if (data?.version === 2) {
+				const bossPlan =
+					data.bossPlan === null
+						? null
+						: data.bossPlan !== undefined
+							? (normalizeStoredPlan(data.bossPlan) ?? null)
+							: undefined;
+				return {
+					...(typeof data.taskId === "string" && data.taskId ? { taskId: data.taskId } : {}),
+					...(typeof data.task === "string" ? { task: data.task } : { task: undefined }),
+					...(bossPlan !== undefined ? { bossPlan } : {}),
+				};
+			}
+			if (data?.version === 1) {
+				const legacyTask =
+					typeof data.task === "string"
+						? data.task
+						: typeof data.draft?.task === "string"
+							? data.draft.task
+							: undefined;
+				return { task: legacyTask };
+			}
+			return undefined;
 		}
 	} catch {
-		// 老会话 / 非交互宿主没有 sessionManager 的完整 API：当成没有草案。
+		// 老会话 / 非交互宿主没有 sessionManager 的完整 API：当成没有快照。
 	}
 	return undefined;
-}
-
-/**
- * 当前分支没有草案时的只读兜底：把落盘的已确认计划打印出来。
- *
- * 只读，不恢复 draft/phase——打印一份历史计划不能等于用户重新确认，
- * 也不能把取消掉的草案拽回已确认。
- */
-export function persistedPlan(paths: { plan: string }): string {
-	try {
-		const text = readFileSync(paths.plan, "utf8").trimEnd();
-		if (text) return `当前分支还没有草案。已确认的 plan.md（${paths.plan}）：\n\n${text}`;
-	} catch {
-		// 没有计划文件就走下面的默认提示。
-	}
-	return "当前会话分支还没有草案。";
 }

@@ -10,7 +10,7 @@
 
 import type { Member, MemberStatus, Team } from "../team/types.js";
 import { extractTaskGoal } from "./brief.js";
-import type { DraftPhase } from "./plan.js";
+import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 
 /** 块里显示的团队快照。 */
 export interface InjectInput {
@@ -25,21 +25,9 @@ export interface InjectInput {
 	board?: string;
 	/** boss 上一轮是否亲自动手改过文件（只用于报告计数，不进注入块）。 */
 	selfEdit?: { tool: string; path?: string };
-	/** 是否已经出过编制计划（首轮为 false）。 */
-	planned?: boolean;
-	/**
-	 * 真实的计划阶段（来自 PlanState.phase）。
-	 *
-	 * `planned` 只是个布尔，idle（无参 /steward 清空后的常态）与 drafting 都是 false，
-	 * 用它在 [NOW] 里推断「草案期」会把 idle 也说成「被拦」。所以提示要看阶段，不看布尔。
-	 * 缺省时沿用旧行为（兼容不走运行时的直接调用点）。
-	 */
-	phase?: DraftPhase;
-	/** 用户取消了当前任务的编制。 */
-	cancelled?: boolean;
-	/** 精简后的计划游标段（`planContext` 输出，纯 `[TASKS ...]`，只有 boss 看得到）。 */
-	plan?: string;
-	/** 是否已经收尾（boss 调了 finish）。 */
+	/** boss 自己名下未结单的根任务列表（`target === "boss"`）。 */
+	bossTasks?: readonly MemberTaskEntry[];
+	/** 是否已经收尾。 */
 	finished?: boolean;
 	/** 卡死告警（来自 StatusTracker）。 */
 	stalls?: string[];
@@ -105,6 +93,8 @@ export interface MemberTaskEntry {
 	text: string;
 	taskFile?: string;
 	worktreeBranch?: string;
+	/** 个人执行计划快照（不参与 scope 计算，仅在重锚时顺带注入未完结步骤）。 */
+	plan?: TaskPlanSnapshot;
 }
 
 export interface MemberInjectInput {
@@ -212,43 +202,37 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const { team } = input;
 	const members = Object.values(team.members);
 	const stalled = (input.stalls ?? []).filter(Boolean);
+	const bossTasks = input.bossTasks ?? [];
+	const taskText = (input.task ?? "").trim();
 
-	if (input.finished) {
+	if (input.finished && bossTasks.length === 0) {
 		return {
-			state: "[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。",
+			state: "[STEWARD WRAPPING UP]\n当前根任务已结单收尾。只有用户提出新需求时再建立新任务。",
 			scope: "finished",
 		};
 	}
 
 	const next: string[] = [];
-	// 「草案期」的真值是阶段，不是 planned 布尔：idle 与 drafting 的 planned 都是 false。
-	const drafting = input.phase === undefined ? !input.planned : input.phase === "drafting";
-	if (input.cancelled) {
-		next.push("当前计划已取消。继续保持只读；要重启任务，先用 propose_plan 交新草案并等用户确认。");
-	} else if (drafting) {
-		next.push(
-			"草案期：hire / create_task 与 write / edit 被拦，bash 走只读沙箱。先调研摸清情况，再调 propose_plan 提交编制计划（要谁、各干什么、分几步、怎么验收）等用户确认。",
-		);
-	} else if (input.phase === "idle") {
-		// idle 没有任何计划门禁：如实说「没有在跑的计划」，别写成「被拦」。
-		next.push(
-			"当前没有在跑的计划草案。已有工单继续处理；新任务先调研，再调 propose_plan 提交编制计划，等用户确认。",
-		);
-	}
-	if (!input.cancelled && members.length === 0) {
+	if (members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
-				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准前仅做只读调研或修订计划，不要实施、派活或 finish。`,
+				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准前仅做只读调研或用 plan 梳理步骤，不要直接改文件、不要给成员派活、也不要提前结单根任务。`,
 			);
 		} else if (input.approval === "rejected") {
-			next.push("首批雇佣申请被用户拒了，团队仍为空。问清原因后改计划重交 propose_plan 并 hire，不要绕过审批开工。");
-		} else if (input.planned && input.task) {
-			next.push("计划已确认，团队仍为空。若计划缺少拟聘成员，先补全编制并重新提交确认。按已确认计划调用 hire 走首次雇佣审批，成员入册后再实施。");
-		} else if (!input.planned && input.task) {
-			next.push("团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。");
+			next.push("首批雇佣申请被用户拒了，团队仍为空。请与用户确认原因并调整名单后重新调用 hire，不要绕过审批直接改文件。");
+		} else if (taskText || bossTasks.length > 0) {
+			next.push(
+				"团队当前为空（直接改文件与向成员派活已拦截，bash 走只读沙箱）：有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），再调 hire 提交首批雇佣申请等用户批准入册。",
+			);
 		}
-	} else if (!input.cancelled && input.planned) {
-		next.push("优先通过 create_task 将实质性工作委派给团队（优先复用空闲成员，缺角色或可并行加速时主动调 hire 补员），仅极简改动与全局把关可亲自执行，聚焦把控成果、验收合并与交付；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。");
+	} else if (bossTasks.length > 0) {
+		next.push(
+			"优先通过 create_task 将实质性工作委派给团队（优先复用空闲成员，缺角色或可并行加速时主动调 hire 补员；需求调整用 update_task），预计 ≥3 步用 plan 维护步骤；查看全员实时忙闲与在途工单调 get_task()，子工单全部结清后调 finish_task 结掉自己的根任务。",
+		);
+	} else if (taskText || (input.tasks?.size ?? 0) > 0) {
+		next.push(
+			"若有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），优先通过 create_task 委派给团队执行（需求变化用 update_task），全部子工单验收结清后调 finish_task 结单。",
+		);
 	}
 	for (const stall of stalled) next.push(stall);
 	if (input.paused) {
@@ -259,18 +243,18 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		const reason = input.pausedReason?.trim() ? `，原因：${input.pausedReason.trim()}` : "";
 		next.unshift(`团队工作已暂停${detail}${reason}。恢复前暂停派发新任务与 wait；需要继续时调用 resume 或输入 /steward resume。`);
 	}
-	if (next.length === 0 && members.length === 0 && !input.task) return undefined;
+	if (next.length === 0 && members.length === 0 && !taskText && bossTasks.length === 0) return undefined;
 
 	const lines: string[] = [];
+	const activeBossCount = bossTasks.filter((t) => t.state === "active").length;
 	const flags = [
 		`team=${members.length}`,
-		`planned=${input.planned ? "yes" : "no"}`,
+		...(activeBossCount > 0 ? [`tasks=${activeBossCount}`] : []),
 		...(input.paused ? ["paused=yes"] : []),
 	];
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
 
-	const taskText = (input.task ?? "").trim();
-	if (taskText) {
+	if (taskText && bossTasks.length === 0) {
 		const goal = truncateLines(taskText, GOAL_MAX_CHARS);
 		const goalHint = goal.truncated ? "\n… [已截断；完整目标：get_task()]" : "";
 		lines.push(`[GOAL]\n${sanitizeSectionPayload(goal.text)}${goalHint}`);
@@ -280,8 +264,9 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		lines.push(`[TEAM]\n${formatBossTeam(team)}`);
 	}
 
-	const plan = (input.plan ?? "").trim();
-	if (plan) lines.push(plan);
+	if (bossTasks.length > 0) {
+		lines.push(formatMemberTasks(bossTasks));
+	}
 
 	const board = (input.board ?? "").trim();
 	if (board) {
@@ -296,14 +281,14 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		.sort((a, b) => a.name.localeCompare(b.name))
 		.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}`)
 		.join(",");
+	// 注意：bossTasks 中的 plan 字段绝不进入 scope，日常调用 plan 零重锚保缓存；仅在重锚时顺带渲染。
 	const scope = [
-		input.cancelled ? "cancelled" : (input.phase ?? (input.planned ? "confirmed" : "drafting")),
 		input.paused ? "paused" : "active",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		rosterSig,
 		shortHash(board),
-		shortHash(taskText),
-		shortHash(plan),
+		bossTasks.length === 0 ? shortHash(taskText) : "",
+		bossTasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
 		input.approval ?? "-",
 	].join("|");
 
@@ -398,6 +383,14 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[]): string {
 		if (body.truncated) {
 			const fileHint = current.taskFile ? ` 或 read ${current.taskFile}` : "";
 			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
+		}
+		if (current.plan && current.plan.steps.length > 0) {
+			const counts = planCounts(current.plan);
+			if (counts.done < counts.total) {
+				for (const pLine of renderPlanTreeLines(current.plan)) {
+					lines.push(`  ${sanitizeSectionPayload(pLine)}`);
+				}
+			}
 		}
 	}
 

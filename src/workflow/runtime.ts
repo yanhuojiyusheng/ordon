@@ -25,14 +25,14 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
-import { formatTaskBrief, type TaskBrief } from "./brief.js";
+import { extractTaskGoal, formatTaskBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
-import type { DraftPhase, PlanDraft } from "./plan.js";
 import { PlanState } from "./plan-state.js";
+import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { writeRepoSkeleton } from "./repo-map.js";
 import { appendBoundedNote, type SnapshotMemory } from "./report.js";
@@ -57,6 +57,8 @@ import {
 	type SendTalkResult,
 	type StewardRuntimeOptions,
 	type TalkResult,
+	type UpdatePlanResult,
+	type UpdateTaskResult,
 	type UsageEvent,
 } from "./runtime-types.js";
 import { StatusTracker } from "./status.js";
@@ -82,6 +84,8 @@ export type {
 	SendTalkResult,
 	StewardRuntimeOptions,
 	TalkResult,
+	UpdatePlanResult,
+	UpdateTaskResult,
 } from "./runtime-types.js";
 export type { PendingTask } from "./task-journal.js";
 export { messageFrom, replyRoute };
@@ -300,8 +304,12 @@ export class StewardRuntime {
 			hire: (inputs, applicant) => rt.hire(inputs, applicant),
 			fire: (names, actor) => rt.fire(names, actor),
 			createTask: (target, text, assigner, source, brief) => rt.createTask(target, text, assigner, source, brief),
+			updateTask: (actor, taskId, patch) => rt.updateTask(actor, taskId, patch),
+			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
+			refreshMemberPlanStatus: (memberName, treeLines) => rt.refreshMemberPlanStatus(memberName, treeLines),
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
+			pendingApproval: () => rt.pendingApproval(),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
 			quiesceTasks: (taskIds) => rt.tasks.quiesceTasks(taskIds),
 			recoverQuiesced: (taskIds, generations) => rt.tasks.recoverQuiesced(taskIds, generations),
@@ -342,6 +350,7 @@ export class StewardRuntime {
 		if (expireRecalls(this.team).length > 0) this.save();
 		for (const member of Object.values(this.team.members)) {
 			this.wire(member);
+			this.refreshMemberPlanStatus(member.name);
 		}
 		this.pool.onMemberEvent((member, event) => {
 			if (this.stopped) return;
@@ -352,6 +361,8 @@ export class StewardRuntime {
 				event.kind === "note" ||
 				event.kind === "talk" ||
 				event.kind === "finish_task" ||
+				event.kind === "update_task" ||
+				event.kind === "plan" ||
 				event.kind === "worktree" ||
 				event.kind === "wait_timeout" ||
 				event.kind === "wait_barrier"
@@ -365,6 +376,10 @@ export class StewardRuntime {
 					void this.delivery.handleMemberTalk(actor, event);
 				} else if (event.kind === "finish_task") {
 					void this.delivery.handleMemberFinishTask(actor, event);
+				} else if (event.kind === "update_task") {
+					void this.delivery.handleMemberUpdateTask(actor, event);
+				} else if (event.kind === "plan") {
+					this.delivery.handleMemberPlan(actor, event);
 				} else if (event.kind === "worktree") {
 					void this.delivery.handleMemberWorktree(actor, event);
 				} else if (event.kind === "wait_barrier") {
@@ -1492,6 +1507,35 @@ export class StewardRuntime {
 		return this.tasks.finishTask(actor, taskId, options);
 	}
 
+	updateTask(
+		actor: string,
+		taskId: string,
+		patch: TaskPatchInput,
+	): Promise<UpdateTaskResult> {
+		return this.tasks.updateTask(actor, taskId, patch);
+	}
+
+	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
+		return this.tasks.updatePlan(actor, rawInput);
+	}
+
+	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void {
+		const activeTask =
+			this.assignedTasksOf(memberName).find((rec) => rec.state === "active" && rec.plan?.steps.length) ??
+			this.assignedTasksOf(memberName).find((rec) => rec.state === "queued" && rec.plan?.steps.length);
+		if (!activeTask?.plan) {
+			this.tracker.setPlan(memberName, undefined);
+			return;
+		}
+		const counts = planCounts(activeTask.plan);
+		this.tracker.setPlan(memberName, {
+			done: counts.done,
+			total: counts.total,
+			...(counts.current ? { current: counts.current } : {}),
+			...(treeLines ? { treeLines } : {}),
+		});
+	}
+
 	insert(
 		target: string,
 		text: string,
@@ -1545,6 +1589,7 @@ export class StewardRuntime {
 			state: rec.state,
 			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
 			...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
+			...(rec.plan ? { plan: rec.plan } : {}),
 		}));
 		const built = buildMemberState({
 			member,
@@ -2028,12 +2073,8 @@ export class StewardRuntime {
 		return this.blockedFromEditing() === undefined;
 	}
 
-	planIsSoloOnly(): boolean {
-		return this.planState.planIsSoloOnly();
-	}
-
 	shouldWarnSelfEdit(): boolean {
-		return this.blockedFromEditing() === undefined && this.planState.phase !== "confirmed";
+		return this.blockedFromEditing() === undefined && this.assignedTasksOf("boss").length === 0;
 	}
 
 	noteSelfEdit(tool: string, path?: string): void {
@@ -2054,12 +2095,9 @@ export class StewardRuntime {
 			clearFacts(this.paths);
 		}
 		const next = task?.trim() ? task.trim() : undefined;
-		// 同一任务重 start（草案期按 Esc「继续聊」又敲了一遍 /steward start）要保住内存草案，
-		// 否则随后的 session reload 只能从分支 entry 读到 undefined。
-		// 只在「还是草案期」时保留：已确认 / 已取消 / 换任务都不能把旧草案复活。
-		const sameTask = Boolean(next) && next === (this.currentTask ?? "").trim();
-		const keep = sameTask && this.draftPhase === "drafting" ? this.currentDraft : undefined;
-		this.restoreDraft(keep, next ? "drafting" : "idle", next);
+		this.planState.task = next;
+		this.planState.finished = false;
+		this.options.onChange?.();
 	}
 
 	async sayFocused(text: string): Promise<TalkResult> {
@@ -2119,20 +2157,12 @@ export class StewardRuntime {
 		return { message: `没有这个成员：${want}（现有：${known}）` };
 	}
 
-	get draftPhase(): DraftPhase {
-		return this.planState.phase;
-	}
-
-	get currentDraft(): PlanDraft | undefined {
-		return this.planState.draft;
-	}
-
 	blockedByDraft(): string | undefined {
-		return this.planState.phaseBlock() ?? this.firstBatchBlock();
+		return this.firstBatchBlock();
 	}
 
 	hireBlock(): string | undefined {
-		return this.planState.phaseBlock() ?? this.pendingHireBlock();
+		return this.pendingHireBlock();
 	}
 
 	private pendingHireBlock(): string | undefined {
@@ -2148,70 +2178,83 @@ export class StewardRuntime {
 		if (Object.keys(this.team.members).length > 0) return undefined;
 		const request = this.pendingApproval();
 		if (request) return firstBatchNotice();
-		if (this.planState.phase === "confirmed") {
-			return "计划已确认，但团队还是空的：按计划调 hire 提交首批雇佣申请，等用户批准入册后再实施。";
-		}
-		return undefined;
-	}
-
-	finishBlock(): string | undefined {
-		const why = this.blockedByDraft();
-		if (why) return why;
-		if (this.planState.phase === "idle" && Object.keys(this.team.members).length === 0) {
-			return "还没有已确认的计划，团队也空着：先用 propose_plan 交编制计划、等用户确认，再按计划组队并实施，最后才收尾。";
+		if (this.planState.task || this.assignedTasksOf("boss").length > 0) {
+			return '团队还是空的：请先按需调 create_task({ target: "boss", goal: "..." }) 立项，并调 hire 提交首批雇佣申请，等用户批准入册后再改文件或向成员派活。';
 		}
 		return undefined;
 	}
 
 	blockedFromEditing(): string | undefined {
-		const draft = this.blockedByDraft();
-		const reason = draft ?? this.firstBatchBlock();
+		const reason = this.firstBatchBlock();
 		if (!reason) return undefined;
 		return `${reason}\n\n这一轮也**不要改文件**。${READ_ONLY_HINT}`;
 	}
 
-	stageDraft(raw: unknown): { ok: true; draft: PlanDraft } | { ok: false; message: string } {
-		return this.planState.stageDraft(raw);
-	}
-
-	confirmDraft(): { ok: true; path: string } | { ok: false; message: string } {
-		return this.planState.confirmDraft();
-	}
-
-	cancelDraft(): void {
-		this.planState.cancelDraft();
-	}
-
-	get cancelledAtText(): string | undefined {
-		return this.planState.cancelledAt;
-	}
-
-	/** 确认时间：随会话 entry 恢复，供 propose_plan / finish_task 写回 entry 时带上。 */
-	get confirmedAt(): string | undefined {
-		return this.planState.confirmedAt;
-	}
-
-	restoreDraft(draft: PlanDraft | undefined, phase: DraftPhase, task = draft?.task, confirmedAt?: string): void {
-		this.planState.restoreDraft(draft, phase, task, confirmedAt);
+	/** 从会话分支条目恢复 Boss 根任务的个人执行计划快照（支持 `/tree` 回滚）。 */
+	restoreBossBranchPlan(entry: { taskId?: string; task?: string; bossPlan?: TaskPlanSnapshot | null } | undefined): void {
+		if (!entry) return;
+		if (entry.task !== undefined) {
+			this.planState.task = entry.task;
+		}
+		if (entry.taskId && entry.bossPlan !== undefined) {
+			this.tasks.reloadAssignedTasks();
+			const existing = this.assignedTasks.get(entry.taskId);
+			if (existing && existing.target === "boss") {
+				this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(entry.taskId!);
+					if (!rec || rec.target !== "boss") return;
+					if (entry.bossPlan === null || entry.bossPlan === undefined || entry.bossPlan.steps.length === 0) {
+						if (rec.plan) {
+							delete rec.plan;
+							markDirty();
+						}
+					} else {
+						rec.plan = structuredClone(entry.bossPlan);
+						markDirty();
+					}
+				});
+			}
+		}
+		this.options.onChange?.();
 	}
 
 	get currentTask(): string | undefined {
-		return this.planState.task;
+		const bossActive = this.assignedTasksOf("boss").find((r) => r.state === "active") ?? this.assignedTasksOf("boss")[0];
+		return (bossActive ? extractTaskGoal(bossActive.text) : undefined) ?? this.planState.task;
+	}
+
+	/** 返回 Boss 当前主根任务的执行计划快照（供状态条与视图读取）。 */
+	bossActivePlan(): { taskId: string; plan: TaskPlanSnapshot } | undefined {
+		this.tasks.reloadAssignedTasks();
+		const bossTask =
+			this.assignedTasksOf("boss").find((r) => r.state === "active" && r.plan?.steps.length) ??
+			this.assignedTasksOf("boss").find((r) => Boolean(r.plan?.steps.length));
+		return bossTask?.plan ? { taskId: bossTask.taskId, plan: bossTask.plan } : undefined;
 	}
 
 	stewardState(): StewardState | undefined {
 		this.tasks.reloadAssignedTasks();
 		const pendingReview = new Map<string, string[]>();
 		for (const rec of this.assignedTasks.values()) {
-			if (rec.state !== "pending_review") continue;
+			if (rec.target === "boss" || rec.state !== "pending_review") continue;
 			const list = pendingReview.get(rec.target) ?? [];
 			list.push(rec.taskId);
 			pendingReview.set(rec.target, list);
 		}
+		const bossTasks: MemberTaskEntry[] = this.assignedTasksOf("boss").map((rec) => ({
+			taskId: rec.taskId,
+			assigner: rec.assigner,
+			assignerLabel: rec.assignerLabel,
+			text: rec.text,
+			state: rec.state,
+			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
+			...(rec.plan ? { plan: rec.plan } : {}),
+		}));
 		return this.planState.buildState({
 			team: this.team,
 			statuses: this.tracker.all(),
 			board: this.readBoard(),
+			bossTasks,
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
 			pendingReview,
 			lastRequest: this.lastRequest,
@@ -2305,6 +2348,7 @@ export class StewardRuntime {
 				...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.lastReportText ? { lastReportText: rec.lastReportText } : {}),
+				...(rec.plan ? { plan: rec.plan } : {}),
 			});
 		}
 		for (const [taskId, job] of this.pending) {
@@ -2405,10 +2449,22 @@ export class StewardRuntime {
 		lastText?: string;
 		recent?: string[];
 		preview?: MemberStatus["preview"];
+		planDone?: number;
+		planTotal?: number;
+		planCurrent?: string;
+		plan?: TaskPlanSnapshot;
 	}> {
 		this.reload();
+		this.tasks.reloadAssignedTasks();
 		return Object.values(this.team.members).map((member) => {
 			const status = this.tracker.get(member.name);
+			const activePlan =
+				this.assignedTasksOf(member.name).find((r) => r.state === "active" && r.plan?.steps.length)?.plan ??
+				this.assignedTasksOf(member.name).find((r) => Boolean(r.plan?.steps.length))?.plan;
+			const counts = activePlan ? planCounts(activePlan) : undefined;
+			const planTotal = status?.planTotal ?? counts?.total;
+			const planDone = status?.planDone ?? counts?.done;
+			const planCurrent = status?.planCurrent ?? counts?.current;
 			return {
 				name: member.name,
 				codename: member.codename || member.name,
@@ -2419,6 +2475,9 @@ export class StewardRuntime {
 				...(status?.lastText ? { lastText: status.lastText } : {}),
 				...(status?.recent ? { recent: status.recent } : {}),
 				...(status?.preview ? { preview: status.preview } : {}),
+				...(planTotal && planTotal > 0 ? { planDone: planDone ?? 0, planTotal } : {}),
+				...(planCurrent ? { planCurrent } : {}),
+				...(activePlan ? { plan: activePlan } : {}),
 			};
 		});
 	}

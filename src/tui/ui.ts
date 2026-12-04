@@ -3,6 +3,7 @@ import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-wor
 import { matchesKey, sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
+import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
@@ -451,7 +452,13 @@ export class StewardPanel implements Component {
 		const running = rows.filter((row) => row.state === "running");
 		const out: string[] = [];
 
-		const who = focused ? focused.codename : "boss";
+		const bossPlan = !focused ? this.runtime.bossActivePlan?.() : undefined;
+		const bossCounts = bossPlan ? planCounts(bossPlan.plan) : undefined;
+		const who = focused
+			? focused.codename
+			: bossCounts && bossCounts.total > 0
+				? `boss [${bossCounts.done}/${bossCounts.total}]`
+				: "boss";
 		const task = width >= NARROW_COLUMNS ? this.runtime.currentTask : undefined;
 		const head = ` steward · 对话对象 ${who} · ${rows.length} 人 · ${running.length} 运行${task ? ` · ${task}` : ""}`;
 		// 右边那句要跟着行为走：boss 在干活时 esc 是「中断这一轮」，不是「退出」。
@@ -462,12 +469,29 @@ export class StewardPanel implements Component {
 		if (focused) {
 			if (width < NARROW_COLUMNS) return out;
 			const { icon, color } = stateStyle(focused.state);
+			const focusPlanTag =
+				focused.planTotal && focused.planTotal > 0 ? ` · ${focused.planDone ?? 0}/${focused.planTotal}` : "";
 			out.push(
 				paint(
 					color,
-					clipDisplay(`${icon} ${focused.codename} · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}`, width),
+					clipDisplay(`${icon} ${focused.codename} · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}${focusPlanTag}`, width),
 				),
 			);
+			if (focused.plan?.steps.length) {
+				const counts = planCounts(focused.plan);
+				const notePart = focused.plan.note ? ` · ${paint("muted", focused.plan.note)}` : "";
+				out.push(clipDisplay(`  ${paint("accent", `${counts.done}/${counts.total} steps`)}${notePart}`, width));
+				focused.plan.steps.forEach((step, idx) => {
+					const branch = paint("dim", idx === 0 ? "  └ " : "    ");
+					const item =
+						step.status === "done"
+							? `${paint("success", "✓")} ${paint("muted", step.title)}`
+							: step.status === "in_progress"
+								? `${paint("warning", "●")} ${step.title}`
+								: paint("dim", `○ ${step.title}`);
+					out.push(clipDisplay(`${branch}${item}`, width));
+				});
+			}
 			const prefix = "  ";
 			const room = width - prefix.length;
 			const win = focusWindow(
@@ -501,7 +525,7 @@ export class StewardPanel implements Component {
 		const overflow = rows.length + headingRows > MAX_PANEL_ROWS;
 		let slots = MAX_PANEL_ROWS - Number(overflow);
 		const visibleNames = new Set<string>();
-		if (!rows.length) out.push(paint("muted", clipDisplay(" 还没有成员 · 让 boss 先出编制计划再招人", width)));
+		if (!rows.length) out.push(paint("muted", clipDisplay(" 还没有成员 · 让 boss 调用 hire 组建团队", width)));
 
 		const previewWidth = Math.max(0, Math.min(Math.floor(width * 0.55), width - 38));
 		const memberWidth = previewWidth ? width - previewWidth - 2 : width;
@@ -517,11 +541,23 @@ export class StewardPanel implements Component {
 				visibleNames.add(row.name);
 				const { icon, color } = stateStyle(row.state);
 				const role = memberWidth >= 25 ? ` · ${row.role}` : "";
-				const status = truncateToWidth(`${role} · ${row.state}`, Math.max(1, memberWidth - 1));
+				const planTag = row.planTotal && row.planTotal > 0 ? ` · ${row.planDone ?? 0}/${row.planTotal}` : "";
+				const status = truncateToWidth(`${role} · ${row.state}${planTag}`, Math.max(1, memberWidth - 1));
 				const name = truncateToWidth(` ${number}. ${icon} ${row.codename}`, Math.max(1, memberWidth - visibleWidth(status)));
 				const prefix = paint("success", name) + paint(color, status);
 				if (!row.preview) this.previews.delete(row.name);
-				if (!row.preview || !previewWidth) {
+				if (!row.preview) {
+					if (row.planCurrent && previewWidth) {
+						const fallbackTail = truncateToWidth(`● ${row.planCurrent}`, previewWidth, "…");
+						const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
+						const padding = " ".repeat(Math.max(0, previewWidth - visibleWidth(fallbackTail)));
+						out.push(prefix + " ".repeat(space) + paint("dim", padding + fallbackTail));
+					} else {
+						out.push(prefix);
+					}
+					continue;
+				}
+				if (!previewWidth) {
 					out.push(prefix);
 					continue;
 				}
@@ -602,6 +638,10 @@ export interface PanelRow {
 	/** 已完成的原始输出行，只在聚焦成员时展开显示。 */
 	recent?: string[];
 	preview?: { text: string; start: number; settledEnd?: number };
+	planDone?: number;
+	planTotal?: number;
+	planCurrent?: string;
+	plan?: TaskPlanSnapshot;
 }
 
 /** 把一段模型输出压成一行，去掉 markdown 标记与多余空白。 */

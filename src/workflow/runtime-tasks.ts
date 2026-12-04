@@ -7,14 +7,14 @@ import { validateTalkText } from "../rack/rack-protocol.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
-import { extractTaskGoal, findFileOverlaps } from "./brief.js";
+import { extractTaskGoal, findFileOverlaps, mergeTaskBrief, type TaskPatchInput } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
-import { appendTaskMetric, usageDelta } from "./metrics.js";
+import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
 import { appendTaskHistory } from "./task-history.js";
-import { renderFullPlanDetail, renderPlanStepDetail } from "./plan.js";
 import { makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
+	hasVisibleText,
 	messageFrom,
 	type AssignedTaskRecord,
 	type FinishTaskResult,
@@ -23,9 +23,19 @@ import {
 	type RuntimeHost,
 	type SendTalkResult,
 	type TalkResult,
+	type UpdatePlanResult,
+	type UpdateTaskResult,
 } from "./runtime-types.js";
 import { safeStatusNote } from "./status.js";
 import { readReportDigest } from "./suspend.js";
+import {
+	formatPlanReceipt,
+	planCounts,
+	renderPlanMarkdownSection,
+	renderPlanTreeLines,
+	validatePlanInput,
+	type TaskPlanSnapshot,
+} from "./task-plan.js";
 import type { BufferedReceipt } from "./wait-barrier.js";
 import {
 	isTaskReportSettled,
@@ -1173,49 +1183,99 @@ export class TaskController {
 
 	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
 		this.host.reload();
-		const resolveOwner = (owner: string): string => {
-			const byName = this.host.team.members[owner];
-			if (byName?.codename) return byName.codename;
-			const draftMember = this.host.planState.draft?.members.find((m) => m.name === owner);
-			return draftMember?.codename || owner;
+		const now = Date.now();
+		const formatInlinePlan = (plan: TaskPlanSnapshot | undefined): string => {
+			if (!plan || plan.steps.length === 0) return "";
+			const counts = planCounts(plan);
+			const cur = counts.current ? ` · ${counts.current}` : "";
+			return ` [plan ${counts.done}/${counts.total}${cur}]`;
 		};
 		const cleanId = options.taskId?.trim();
 		if (cleanId) {
 			if (cleanId.toLowerCase() === "goal") {
-				const goal = this.host.planState.draft?.task ?? this.host.planState.task;
+				const bossActive = this.assignedTasksOf("boss").find((r) => r.state === "active") ?? this.assignedTasksOf("boss")[0];
+				const goal = bossActive ? extractTaskGoal(bossActive.text) : this.host.planState.task;
 				return goal?.trim() ? `[GOAL]\n${goal.trim()}` : "当前没有设定任务目标。";
 			}
-			const stepDetail = renderPlanStepDetail(this.host.planState.draft, cleanId, resolveOwner);
-			if (stepDetail) return stepDetail;
 			const rec = this.host.assignedTasks.get(cleanId);
 			if (rec) {
 				const wt = rec.worktreeBranch ? `\nworktree：${rec.worktreeBranch}` : "";
+				const planBlock = rec.plan && rec.plan.steps.length > 0
+					? (() => {
+							const counts = planCounts(rec.plan);
+							const age = formatDuration(Math.max(0, now - rec.plan.updatedAt));
+							return `\n\n[PLAN ${counts.done}/${counts.total} · ${age}前更新]\n${renderPlanTreeLines(rec.plan).join("\n")}`;
+						})()
+					: "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
-				return `[TASK ${rec.taskId}]\n状态：${rec.state}\n负责人：${this.host.codenameOf(rec.target)}\n派活人：${rec.assignerLabel}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${last}`;
+				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
+				return `[TASK ${rec.taskId}]\n状态：${rec.state}\n负责人：${ownerLabel}\n派活人：${rec.assignerLabel}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
 				return `[TASK ${cleanId}]\n状态：active\n负责人：${this.host.codenameOf(pending.target)}\n派活人：${pending.sender}\n\n${pending.text}`;
 			}
-			return `找不到任务或计划步骤：${cleanId}`;
+			return `找不到任务：${cleanId}`;
 		}
 
-		const hasDraft = Boolean(this.host.planState.draft);
-		const section = options.section ?? (hasDraft ? "assigned" : "all");
+		const allRecords = [...this.host.assignedTasks.values()];
+		const bossRecords = allRecords.filter((rec) => rec.target === "boss");
+		const memberRecords = allRecords.filter((rec) => rec.target !== "boss");
+		const rawGoal = this.host.planState.task?.trim();
+		const section = options.section ?? "assigned";
 		const parts: string[] = [];
-		if (section === "all" || section === "plan") {
-			parts.push(renderFullPlanDetail(this.host.planState.draft, resolveOwner, this.host.planState.task));
+
+		if (section === "assigned" && options.section === undefined && bossRecords.length === 0 && rawGoal) {
+			parts.push(`[GOAL]\n${rawGoal}`);
 		}
+
+		if (section === "all" || section === "plan") {
+			const withPlan = allRecords.filter((rec) => rec.plan && rec.plan.steps.length > 0);
+			if (withPlan.length === 0) {
+				if (rawGoal && bossRecords.length === 0) {
+					parts.push(`[GOAL]\n${rawGoal}\n\n[ACTIVE PLANS]\n当前暂无登记中的执行计划（plan）。`);
+				} else {
+					parts.push("[ACTIVE PLANS]\n当前暂无登记中的执行计划（plan）。");
+				}
+			} else {
+				const planBlocks = [`[ACTIVE PLANS ${withPlan.length}]`];
+				for (const rec of withPlan) {
+					const ownerLabel = rec.target === "boss" ? "boss" : `${this.host.codenameOf(rec.target)}(${rec.target})`;
+					const age = formatDuration(Math.max(0, now - rec.plan!.updatedAt));
+					const goal = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
+					const shortGoal = goal.length > 80 ? `${goal.slice(0, 79)}…` : goal;
+					planBlocks.push(`- ${ownerLabel} · ${rec.taskId}（${age}前更新）· ${shortGoal}`);
+					for (const line of renderPlanTreeLines(rec.plan!, { indent: "  " })) {
+						planBlocks.push(line);
+					}
+				}
+				parts.push(planBlocks.join("\n"));
+			}
+		}
+
 		if (section === "all" || section === "assigned") {
+			if (bossRecords.length > 0) {
+				const bossLines = [`[BOSS TASKS ${bossRecords.length}]`];
+				for (const rec of bossRecords) {
+					const summary = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
+					const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
+					bossLines.push(`- ${rec.taskId} [${rec.state}]${formatInlinePlan(rec.plan)} · ${short}`);
+				}
+				parts.push(bossLines.join("\n"));
+			}
 			const members = Object.values(this.host.team.members);
 			if (members.length > 0) {
 				const byStatus = new Map(this.host.tracker.all().map((s) => [s.name, s]));
 				const pendingByMember = new Map<string, string[]>();
-				for (const rec of this.host.assignedTasks.values()) {
-					if (rec.state !== "pending_review") continue;
-					const list = pendingByMember.get(rec.target) ?? [];
-					list.push(rec.taskId);
-					pendingByMember.set(rec.target, list);
+				const planByMember = new Map<string, TaskPlanSnapshot>();
+				for (const rec of memberRecords) {
+					if (rec.state === "pending_review") {
+						const list = pendingByMember.get(rec.target) ?? [];
+						list.push(rec.taskId);
+						pendingByMember.set(rec.target, list);
+					} else if (rec.state === "active" && rec.plan && !planByMember.has(rec.target)) {
+						planByMember.set(rec.target, rec.plan);
+					}
 				}
 				const statusLines = ["[TEAM STATUS]"];
 				for (const member of [...members].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1223,29 +1283,37 @@ export class TaskController {
 					const state = st?.state ?? "idle";
 					const dept = member.department?.trim() || "直属";
 					const job = st?.taskId ? ` · ${st.taskId}` : "";
+					const activePlan = planByMember.get(member.name);
+					const planPart = activePlan
+						? (() => {
+								const c = planCounts(activePlan);
+								return ` · plan ${c.done}/${c.total}${c.current ? `(${c.current})` : ""}`;
+							})()
+						: st?.planTotal
+							? ` · plan ${st.planDone ?? 0}/${st.planTotal}`
+							: "";
 					const reviews = pendingByMember.get(member.name) ?? [];
 					const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
 					const note = st ? safeStatusNote(st.note) : undefined;
 					const notePart = note && !(state === "idle" && note === "last task failed") ? ` · ${note}` : "";
-					statusLines.push(`- ${this.host.codenameOf(member.name)}(${member.role}) · ${dept} · ${state}${job}${reviewPart}${notePart}`);
+					statusLines.push(`- ${this.host.codenameOf(member.name)}(${member.role}) · ${dept} · ${state}${job}${planPart}${reviewPart}${notePart}`);
 				}
 				parts.push(statusLines.join("\n"));
 			}
-			const assigned = [...this.host.assignedTasks.values()];
-			if (assigned.length === 0) {
+			if (memberRecords.length === 0) {
 				parts.push("[ASSIGNED TASKS]\n当前没有未结单的成员工单。");
 			} else {
-				const lines = [`[ASSIGNED TASKS ${assigned.length}]`];
-				for (const rec of assigned) {
+				const lines = [`[ASSIGNED TASKS ${memberRecords.length}]`];
+				for (const rec of memberRecords) {
 					const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
 					const summary = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
 					const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
-					lines.push(`- ${rec.taskId} [${rec.state}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${wt} · ${short}`);
+					lines.push(`- ${rec.taskId} [${rec.state}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${wt}${formatInlinePlan(rec.plan)} · ${short}`);
 				}
 				parts.push(lines.join("\n"));
 			}
-			if (section === "assigned" && options.section === undefined && hasDraft) {
-				parts.push('完整编制计划：get_task({ section: "plan" })');
+			if (section === "assigned" && options.section === undefined && allRecords.some((r) => r.plan?.steps.length)) {
+				parts.push('全队执行计划树：get_task({ section: "plan" })');
 			}
 		}
 		return parts.join("\n\n");
@@ -1284,37 +1352,6 @@ export class TaskController {
 		const record = this.host.assignedTasks.get(cleanId);
 		const pendingJob = this.host.pending.get(cleanId);
 		if (!record && !pendingJob) {
-			if (actor === "boss") {
-				const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
-				const step = this.host.planState.completeStep(cleanId, outcome);
-				if (step) {
-					const actionLabel = step.status === "skipped" ? "跳过" : "完成";
-					const summaryNote = options.summary ? `（${options.summary}）` : "";
-					const tail = step.remaining === 0 ? "所有计划步骤已完成。" : `剩余 ${step.remaining} 步待完成。`;
-					const draftStep = this.host.planState.draft?.steps.find((s) => s.id === step.id);
-					const ownerMember = draftStep?.owner ? this.host.team.members[draftStep.owner] : undefined;
-					this.host.emitViz({
-						kind: "message",
-						from: "boss",
-						fromLabel: "boss",
-						to: ownerMember ? ownerMember.name : "system",
-						toLabel: ownerMember ? ownerMember.codename : "steward",
-						messageKind: "finish",
-						ok: outcome === "done",
-						taskId: step.id,
-						summary: `计划步骤 ${step.id}（${step.title}）${actionLabel}${summaryNote}`,
-					});
-					this.host.onChange();
-					return {
-						ok: true,
-						taskId: step.id,
-						target: "boss",
-						codename: "boss",
-						outcome,
-						message: `已将计划步骤 ${step.id}（${step.title}）标记为${actionLabel}${summaryNote}。${tail}`,
-					};
-				}
-			}
 			return { ok: false, message: `找不到在途或待验收的任务 ${cleanId}（可能已结单或编号有误）` };
 		}
 		const target = record?.target ?? pendingJob!.target;
@@ -1323,7 +1360,22 @@ export class TaskController {
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
 
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
-		const codename = this.host.codenameOf(target);
+		if (target === "boss" && outcome === "done") {
+			if (Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
+				return { ok: false, message: "首批雇佣申请仍在等用户批准，暂不能将根任务结单。" };
+			}
+			const openMemberTasks = [...this.host.assignedTasks.values()].filter(
+				(rec) => rec.target !== "boss" && rec.taskId !== cleanId,
+			);
+			if (openMemberTasks.length > 0) {
+				return {
+					ok: false,
+					message: `还有 ${openMemberTasks.length} 条成员工单未结单（${openMemberTasks.map((r) => r.taskId).join("、")}），请先验收或取消子工单后再结单根任务。`,
+				};
+			}
+		}
+
+		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
 
@@ -1418,8 +1470,9 @@ export class TaskController {
 					error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
 					startedAt: record?.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
 					finishedAt,
-					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
+					sessionFile: target === "boss" ? "boss" : (this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)),
 					selfEdits: this.host.planState.selfEditCount,
+					planMarkdown: renderPlanMarkdownSection(record?.plan),
 					outcome: {
 						status: outcome === "cancelled" ? "failed" : "done",
 						text: finalReply,
@@ -1436,7 +1489,7 @@ export class TaskController {
 
 		// 若本工单尚未在 metrics.jsonl 记录为 done（例如上级在回合结束前提前 finish_task、并发任务经 report(done) 摘除、
 		// 或前置轮次曾记为 failed/unknown 后由上级直接验收通过），在此补记 done 指标；已记过前置轮次或无基线时使用零用量，避免重复计费。
-		if (!this.host.closing && outcome === "done" && record?.metricStatus !== "done") {
+		if (!this.host.closing && target !== "boss" && outcome === "done" && record?.metricStatus !== "done") {
 			try {
 				const baseline = pendingJob?.metricBaseline;
 				const member = this.host.team.members[target];
@@ -1541,12 +1594,43 @@ export class TaskController {
 			}
 		}
 
+		const summaryNote = options.summary ? `：${options.summary}` : "";
+		const actionLabel = outcome === "cancelled" ? "取消" : "验收结单";
+		if (target === "boss") {
+			const remainingBoss = this.assignedTasksOf("boss");
+			const nextBoss = remainingBoss.find((r) => r.state === "active") ?? remainingBoss[0];
+			this.host.planState.task = nextBoss ? extractTaskGoal(nextBoss.text) : undefined;
+			if (remainingBoss.length === 0) {
+				this.host.planState.finished = true;
+			}
+			this.host.emitViz({
+				kind: "message",
+				from: "boss",
+				fromLabel: "boss",
+				to: "system",
+				toLabel: "steward",
+				messageKind: "finish",
+				ok: outcome === "done",
+				taskId: cleanId,
+				summary: `根任务${actionLabel}${summaryNote}`,
+			});
+			this.host.onChange();
+			return {
+				ok: true,
+				taskId: cleanId,
+				target: "boss",
+				codename: "boss",
+				outcome,
+				reportPath,
+				message: `已${actionLabel}根任务 ${cleanId}（报告：${reportPath}）。`,
+			};
+		}
+
 		const remainingForTarget = this.assignedTasksOf(target);
+		this.host.refreshMemberPlanStatus(target);
 		await this.host.syncMemberContext(target, true);
 		this.host.broadcastMemberContexts(false);
 
-		const summaryNote = options.summary ? `：${options.summary}` : "";
-		const actionLabel = outcome === "cancelled" ? "取消" : "验收结单";
 		this.host.emitViz({
 			kind: "message",
 			from: actor,
@@ -1597,13 +1681,324 @@ export class TaskController {
 		};
 	}
 
+	async updateTask(
+		actor: string,
+		taskIdRaw: string,
+		patch: TaskPatchInput,
+	): Promise<UpdateTaskResult> {
+		this.host.reload();
+		const cleanId = taskIdRaw.trim();
+		if (!cleanId) return { ok: false, status: "blocked", message: "update_task 的 taskId 不能为空" };
+		const hasAnyField =
+			patch.goal !== undefined ||
+			patch.files !== undefined ||
+			patch.context !== undefined ||
+			patch.boundaries !== undefined ||
+			patch.verify !== undefined;
+		if (!hasAnyField) {
+			return { ok: false, status: "blocked", message: "update_task 至少需要提供一项要修改的字段（goal / files / context / boundaries / verify）" };
+		}
+		if (patch.goal !== undefined && !hasVisibleText(patch.goal)) {
+			return { ok: false, status: "blocked", message: "update_task 的 goal 不能为空" };
+		}
+
+		this.reloadAssignedTasks();
+		const record = this.host.assignedTasks.get(cleanId);
+		if (!record) {
+			return { ok: false, status: "blocked", message: `找不到未结单的任务 ${cleanId}（可能已结单或编号有误）` };
+		}
+		const verdict = authorize(this.host.team, { from: actor, action: "update_task", assigner: record.assigner });
+		if (!verdict.ok) {
+			return { ok: false, status: "blocked", message: verdict.reason ?? "update_task refused" };
+		}
+		if (record.target !== "boss" && this.host.isPaused) {
+			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 恢复工作后再修改成员任务。" };
+		}
+
+		const { text: nextText, files: nextFiles } = mergeTaskBrief(record.text, patch);
+		const warnings =
+			record.target !== "boss" && patch.files !== undefined
+				? this.collectFileOverlapWarnings(record.target, nextFiles)
+				: [];
+
+		let prevState: TaskLifecycleState = record.state;
+		try {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(cleanId);
+				if (!rec) throw new Error(`任务 ${cleanId} 已不存在`);
+				prevState = rec.state;
+				rec.text = nextText;
+				if (rec.run) {
+					if (nextFiles.length > 0) rec.run.files = nextFiles;
+					else delete rec.run.files;
+				}
+				const taskFilePath = join(this.host.paths.root, "tasks", `${cleanId}.md`);
+				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
+					try {
+						mkdirSync(join(this.host.paths.root, "tasks"), { recursive: true });
+						writeFileSync(taskFilePath, nextText, "utf8");
+						rec.taskFile = `.pi/steward/tasks/${cleanId}.md`;
+					} catch {
+						// 落盘失败不阻断修改。
+					}
+				} else if (rec.taskFile) {
+					delete rec.taskFile;
+					try {
+						unlinkSync(taskFilePath);
+					} catch {
+						// ignore
+					}
+				}
+				markDirty();
+			}, { strict: true });
+		} catch (error) {
+			return { ok: false, status: "error", message: `修改任务失败：${(error as Error).message}` };
+		}
+
+		const pendingJob = this.host.pending.get(cleanId);
+		if (pendingJob) {
+			pendingJob.text = nextText;
+			if (nextFiles.length > 0) pendingJob.files = nextFiles;
+			else delete pendingJob.files;
+		}
+
+		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
+		if (record.target === "boss") {
+			this.host.planState.task = extractTaskGoal(nextText);
+			this.host.emitViz({
+				kind: "message",
+				from: actor,
+				fromLabel: actorLabel,
+				to: "boss",
+				toLabel: "boss",
+				messageKind: "assign",
+				taskId: cleanId,
+				summary: `更新根任务：${extractTaskGoal(nextText)}`,
+			});
+			this.host.onChange();
+			return {
+				ok: true,
+				taskId: cleanId,
+				target: "boss",
+				codename: "boss",
+				message: `已更新根任务 ${cleanId}（已同步至最新 [TASKS]）。`,
+			};
+		}
+
+		const codename = this.host.codenameOf(record.target);
+		if (prevState === "pending_review") {
+			const reactivated = await this.sendTalk(
+				actor,
+				record.target,
+				`任务 ${cleanId} 契约已更新，请按最新状态块 [TASKS] 完成调整后重新提交验收。`,
+				cleanId,
+			);
+			if (!reactivated.ok) {
+				await this.host.syncMemberContext(record.target, true).catch(() => {});
+			}
+		} else {
+			await this.host.syncMemberContext(record.target, true).catch(() => {});
+			if (prevState === "active") {
+				const targetMember = this.host.team.members[record.target];
+				const streaming = targetMember && isSuperiorOf(this.host.team, actor, targetMember) ? "steer" : "followUp";
+				void this.host.pool
+					.insert(
+						record.target,
+						`[from ${actorLabel}]\n任务 ${cleanId} 契约已更新（见下方最新状态块 [TASKS]），请按新契约推进。`,
+						undefined,
+						streaming,
+					)
+					.catch(() => {});
+			}
+		}
+		this.host.emitViz({
+			kind: "message",
+			from: actor,
+			fromLabel: actorLabel,
+			to: record.target,
+			toLabel: codename,
+			messageKind: "assign",
+			taskId: cleanId,
+			summary: `更新任务：${extractTaskGoal(nextText)}`,
+		});
+		this.host.onChange();
+		return {
+			ok: true,
+			taskId: cleanId,
+			target: record.target,
+			codename,
+			...(prevState === "pending_review" ? { reactivated: true } : {}),
+			...(warnings.length > 0 ? { warnings } : {}),
+			message: `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState === "pending_review" ? "已重激活为 active" : prevState}）。`,
+		};
+	}
+
+	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
+		const checked = validatePlanInput(rawInput);
+		if (!checked.ok) return { ok: false, message: checked.message };
+
+		this.reloadAssignedTasks();
+		const ownOpen = this.assignedTasksOf(actor).filter(
+			(rec) => rec.state === "active" || rec.state === "queued",
+		);
+		let targetTaskId = checked.taskId;
+		if (targetTaskId) {
+			const exact = this.host.assignedTasks.get(targetTaskId);
+			if (!exact) {
+				return { ok: false, message: `找不到未结单任务 ${targetTaskId}` };
+			}
+			if (exact.target !== actor) {
+				return { ok: false, message: `任务 ${targetTaskId} 不属于你，不能为其写入 plan` };
+			}
+		} else {
+			const activeOwn = ownOpen.filter((rec) => rec.state === "active");
+			const candidates = activeOwn.length > 0 ? activeOwn : ownOpen;
+			if (candidates.length === 0) {
+				return {
+					ok: false,
+					message:
+						actor === "boss"
+							? '当前没有激活的根任务：请先调用 create_task({ target: "boss", goal: "..." }) 创建根任务后再制定 plan。'
+							: "你当前没有激活的任务，无需调用 plan。",
+				};
+			}
+			if (candidates.length > 1) {
+				if (actor === "boss") {
+					targetTaskId = candidates.at(-1)!.taskId;
+				} else {
+					return {
+						ok: false,
+						message: `你当前有 ${candidates.length} 条并行任务（${candidates.map((r) => r.taskId).join("、")}），请在 plan 中显式传 taskId。`,
+					};
+				}
+			} else {
+				targetTaskId = candidates[0]!.taskId;
+			}
+		}
+
+		const resolvedId = targetTaskId;
+		let savedPlan: TaskPlanSnapshot | undefined;
+		const mutation = this.mutateAssignedTasks((tasks, markDirty): { ok: boolean; reason?: string } => {
+			const rec = tasks.get(resolvedId);
+			if (!rec || rec.target !== actor) {
+				return { ok: false, reason: `任务 ${resolvedId} 已不在你的未结单列表中` };
+			}
+			if (checked.steps.length === 0) {
+				if (rec.plan) {
+					delete rec.plan;
+					markDirty();
+				}
+				savedPlan = undefined;
+				return { ok: true };
+			}
+			const unchanged =
+				rec.plan !== undefined &&
+				(rec.plan.note ?? undefined) === checked.note &&
+				rec.plan.steps.length === checked.steps.length &&
+				rec.plan.steps.every(
+					(step, idx) => step.title === checked.steps[idx]?.title && step.status === checked.steps[idx]?.status,
+				);
+			if (unchanged) {
+				savedPlan = rec.plan;
+				return { ok: true };
+			}
+			const nextPlan: TaskPlanSnapshot = {
+				...(checked.note ? { note: checked.note } : {}),
+				steps: checked.steps,
+				updatedAt: Date.now(),
+				revision: (rec.plan?.revision ?? 0) + 1,
+			};
+			rec.plan = nextPlan;
+			savedPlan = nextPlan;
+			markDirty();
+			return { ok: true };
+		});
+
+		if (!mutation.applied) {
+			return { ok: false, message: `plan 未能写入任务账本（reason=${mutation.reason}），请稍后重试。` };
+		}
+		if (!mutation.value.ok) {
+			return { ok: false, message: mutation.value.reason ?? "plan 更新失败" };
+		}
+
+		if (actor !== "boss") {
+			this.host.refreshMemberPlanStatus(actor, savedPlan ? renderPlanTreeLines(savedPlan) : undefined);
+			// 严守零重锚：仅更新宿主缓存块供后续压缩/重启使用，reanchor=false 绝不触发 LiveContext 重锚。
+			void this.host.syncMemberContext(actor, false).catch(() => {});
+		} else {
+			this.host.onChange();
+		}
+
+		return {
+			ok: true,
+			taskId: resolvedId,
+			plan: savedPlan,
+			message: formatPlanReceipt(savedPlan, resolvedId),
+		};
+	}
+
 	async insert(
-		target: string,
+		targetRaw: string,
 		text: string,
 		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[] } = {},
 	): Promise<TalkResult> {
 		this.host.reload();
 		if (!text.trim()) throw new Error("任务正文不能为空");
+		const trimmedTarget = targetRaw.trim();
+		const isSelfBoss = ["boss", "self", "me"].includes(trimmedTarget.toLowerCase());
+		if (isSelfBoss) {
+			if (opts.assigner && opts.assigner !== "boss") {
+				throw new Error("拒绝：不能给 boss 创建任务，向上级汇报请用 report");
+			}
+			const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
+			const reportPath = reportFile(this.host.paths, taskId);
+			if (this.host.assignedTasks.has(taskId) || existsSync(reportPath)) {
+				throw new Error(`任务 ${taskId} 已存在`);
+			}
+			let taskFile: string | undefined;
+			if (text.length > MEMBER_TASK_MAX_CHARS) {
+				try {
+					const tasksDir = join(this.host.paths.root, "tasks");
+					mkdirSync(tasksDir, { recursive: true });
+					writeFileSync(join(tasksDir, `${taskId}.md`), text, "utf8");
+					taskFile = `.pi/steward/tasks/${taskId}.md`;
+				} catch {
+					// 落盘失败不阻断立项。
+				}
+			}
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				if (tasks.has(taskId)) throw new Error(`任务 ${taskId} 已存在`);
+				tasks.set(taskId, {
+					taskId,
+					target: "boss",
+					assigner: "user",
+					assignerLabel: "user",
+					text,
+					...(taskFile ? { taskFile } : {}),
+					state: "active",
+					reportPath,
+					createdAt: Date.now(),
+				});
+				markDirty();
+			}, { strict: true });
+			const pureGoal = extractTaskGoal(text);
+			this.host.planState.task = pureGoal;
+			this.host.planState.finished = false;
+			this.host.emitViz({
+				kind: "message",
+				from: "user",
+				fromLabel: "你",
+				to: "boss",
+				toLabel: "boss",
+				messageKind: "assign",
+				taskId,
+				summary: pureGoal,
+			});
+			this.host.onChange();
+			return { taskId, target: "boss", reply: "", reportPath };
+		}
+
+		const target = trimmedTarget;
 		assertSafeName(target, "member name");
 		if (!this.host.team.members[target]) {
 			const known = Object.keys(this.host.team.members).join(", ") || "(none)";

@@ -7,10 +7,9 @@ import { describeRequest, loadApproval, type HireRequest } from "../team/approva
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { CostOverlayController, parseCostArgs, type CostTab } from "../tui/cost/index.js";
-import { StewardViewController, ViewFeed, type SnapshotSource } from "../tui/view/index.js";
+import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload } from "../workflow/token-trace.js";
-import { renderPlanConfirmation } from "../workflow/plan.js";
 import { shellJoin } from "../workflow/readonly.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import type { QueuedFollowUp } from "../workflow/followup-batch.js";
@@ -27,7 +26,7 @@ import {
 	parseHireArgs,
 	renderRoster,
 } from "./commands.js";
-import { persistedPlan, readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
+import { readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 
@@ -82,13 +81,13 @@ export interface DraftGateDeps {
 }
 
 /**
- * 草案期的 `tool_call` 门禁：返回 `{ block: true, reason }` 就拦，返回 `undefined` 就放行。
+ * 空团队首建期的 `tool_call` 门禁：返回 `{ block: true, reason }` 就拦，返回 `undefined` 就放行。
  *
  * 三种结局：
- * - `write` / `edit` → 拦（返回 block，模型看得到原因，会改走 `propose_plan`）；
+ * - `write` / `edit` → 拦（返回 block，模型看到原因后会先调 `hire` 组建团队）；
  * - `bash` / `powershell` → 交给 `shellGate()`：沙箱可用时把命令改写成沙箱版本（就地改
  *   `record.args.command`）再放行；沙箱不可用时只有白名单命令放行；
- * - 计划已确认 → 不拦（自干是计划内的干法，警示由调用方按 `shouldWarnSelfEdit()` 判）。
+ * - 团队已入册（或尚无任务） → 不拦（零散自改由调用方按 `shouldWarnSelfEdit()` 记录）。
  */
 export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { block: true; reason: string } | undefined {
 	const name = record.toolName ?? "";
@@ -139,8 +138,7 @@ export interface StewardCommandDeps {
 		paths: { config: string; plan: string; planDraft: string; root: string };
 		blockedByDraft(): string | undefined;
 		hireBlock(): string | undefined;
-		draftPhase: string;
-		currentDraft: import("../workflow/plan.js").PlanDraft | undefined;
+		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" }): string;
 		setTask(task: string | undefined): void;
 		hire(inputs: Array<{ name: string; codename?: string; role: Role; department?: string }>): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
@@ -186,8 +184,8 @@ export interface StewardCommandDeps {
 	reviewPendingHire(): Promise<void>;
 	/** 暂停工作前取消 boss 侧等待定时器。 */
 	onPause?(): void;
-	/** 打开终端全屏团队可视化视图。 */
-	openView?(): void;
+	/** 打开终端全屏团队可视化视图（可指定初始进入任务窗口页签，成功打开返回 true）。 */
+	openView?(initialTab?: TasksTab): boolean | void;
 	/** 打开终端全屏成本分析窗口；非交互环境返回 false 以便回退纯文本报表。 */
 	openCost?(tab?: CostTab): boolean;
 	/** 把计划状态记录到当前会话分支。 */
@@ -222,7 +220,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			if (!task.trim()) {
 				// 不带任务的 /steward 清空当前任务，attach 则保留。
 				runtime.setTask(undefined);
-				deps.writePlanEntry?.({ draft: undefined, phase: "idle" });
+				deps.writePlanEntry?.({ task: undefined });
 				ui.attach();
 				ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`, "info");
 				return;
@@ -231,9 +229,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// 否则任务会被送进上次 switch 的那个成员）。
 			runtime.focusOn(undefined);
 			runtime.setTask(task);
-			// 同一任务重接到活时，草案正文仍留在内存（setTask 刚刚保住），分支 entry 也要跟着带上，
-			// 否则下面 session reload 只能从 entry 读回 undefined；换任务时内存已清空，这里自然是 undefined。
-			deps.writePlanEntry?.({ draft: runtime.currentDraft, phase: "drafting", task });
+			deps.writePlanEntry?.({ task });
 			ui.enter(task);
 			return;
 		}
@@ -241,7 +237,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			runtime.focusOn(undefined);
 			const task = restText || undefined;
 			runtime.setTask(task);
-			deps.writePlanEntry?.({ draft: runtime.currentDraft, phase: task ? "drafting" : "idle", task });
+			deps.writePlanEntry?.({ task });
 			ui.enter(task);
 			return;
 		}
@@ -313,12 +309,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			await handleWorktreeCommand(rest, deps);
 			return;
 		case "plan": {
-			const draft = runtime.currentDraft;
-			const phase = runtime.draftPhase;
-			const parts: string[] = [`草案阶段：${phase}`];
-			if (draft) parts.push("", renderPlanConfirmation(draft).join("\n"));
-			else parts.push("", persistedPlan(runtime.paths));
-			ctx.ui.notify(parts.join("\n"), phase === "confirmed" ? "info" : "warning");
+			const wantPlain = restText === "--plain" || restText === "plain";
+			if (!wantPlain && deps.openView?.("plans") === true) {
+				return;
+			}
+			const text = runtime.getTaskText?.({ section: "plan" }) ?? "当前没有活跃的执行计划。";
+			ctx.ui.notify(text, "info");
 			return;
 		}
 		case "switch":
@@ -482,12 +478,10 @@ export default function (pi: ExtensionAPI) {
 		get team() {
 			return rt.team;
 		},
-		get draftPhase() {
-			return rt.draftPhase;
-		},
 		get currentTask() {
 			return rt.currentTask;
 		},
+		bossActivePlan: () => rt.bossActivePlan(),
 		pendingApproval: () => rt.pendingApproval(),
 		statuses: () => new Map(rt.tracker.all().map((st) => [st.name, st])),
 		handoverCounts: () => new Map(rt.handoverBacklog().map((entry) => [entry.department, entry.count])),
@@ -675,16 +669,15 @@ export default function (pi: ExtensionAPI) {
 		const result = await activeRuntime.reviewHireApproval();
 		if (!result) return;
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
-		if (activeRuntime === runtime && ui?.inMode && activeRuntime.draftPhase === "confirmed") {
+		if (activeRuntime === runtime && ui?.inMode && Object.keys(activeRuntime.team.members).length > 0) {
 			activeRuntime.announceToBoss(messageFrom("steward", `[雇佣审批] ${result.message}`));
 		}
 	};
 
 	const restoreSessionPlan = (ctx: ExtensionContext): void => {
 		const restored = readPlanEntry(ctx);
-		if (restored || runtime) {
-			const phase = restored?.phase ?? (ui?.inMode ? "drafting" : "idle");
-			ensureRuntime(ctx).restoreDraft(restored?.draft, phase, restored?.task, restored?.confirmedAt);
+		if (restored) {
+			ensureRuntime(ctx).restoreBossBranchPlan(restored);
 		}
 	};
 
@@ -717,7 +710,7 @@ export default function (pi: ExtensionAPI) {
 		) {
 			delete reloadState.__piStewardReload;
 			const active = ensureRuntime(ctx);
-			active.restoreDraft(handoff.plan.draft, handoff.plan.phase, handoff.plan.task, handoff.plan.confirmedAt);
+			active.restoreBossBranchPlan(handoff.plan);
 			if (handoff.inMode) {
 				ui = new StewardUI(pi, active, () => lastCtx);
 				if (handoff.focus) active.focusOn(handoff.focus);
@@ -776,7 +769,7 @@ export default function (pi: ExtensionAPI) {
 				: typeof fileArgs?.file_path === "string"
 					? fileArgs.file_path
 					: undefined;
-		// 草案期/取消后：拦。返回 block 让模型看到原因并改走 propose_plan。
+		// 空团队首建期：硬拦写文件，只读命令套沙箱放行；返回 block 让模型先调 hire 组建团队。
 		// 判定逻辑在 `draftToolGate()`（导出给单测，免得钩子本身没人测）。
 		const blocked = runtime?.blockedFromEditing();
 		if (blocked) {
@@ -798,14 +791,13 @@ export default function (pi: ExtensionAPI) {
 		const sessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
 		const bossTiming = viewFeed.flushBossTiming();
 		runtime?.persistBossTiming(bossTiming);
+		const bossActive = runtime?.bossActivePlan();
 		const handoff = runtime && sessionId ? {
 			cwd: runtime.cwd, sessionId, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
 			focus: runtime.focus,
 			plan: {
-				draft: runtime.currentDraft,
-				phase: runtime.draftPhase,
 				task: runtime.currentTask,
-				...(runtime.confirmedAt ? { confirmedAt: runtime.confirmedAt } : {}),
+				...(bossActive ? { taskId: bossActive.taskId, bossPlan: bossActive.plan } : {}),
 			},
 			viewOpen: Boolean(viewController?.isOpen),
 			bossTiming,
@@ -833,11 +825,11 @@ export default function (pi: ExtensionAPI) {
 				resetAll,
 				reviewPendingHire: () => reviewPendingHire(runtime, ctx),
 				onPause: cancelBossWait,
-				openView: () => {
+				openView: (initialTab) => {
 					costController?.close();
 					const bossModel = bossModelOf(ctx);
 					viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
-					ensureView().open(ctx);
+					return ensureView().open(ctx, initialTab);
 				},
 				openCost: (tab) => {
 					viewController?.close();
@@ -936,8 +928,8 @@ export default function (pi: ExtensionAPI) {
 			const sessionId = savedSessionId(ctx);
 			const plan = readPlanEntry(ctx);
 			const paused = runtime?.isPaused || (runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId)));
-			const bossHasPlan = plan?.phase === "drafting" || plan?.phase === "confirmed";
-			if (paused || (!ui?.inMode && bossHasPlan)) {
+			const bossHasTask = Boolean(plan?.task || plan?.taskId || runtime?.assignedTasksOf("boss").length);
+			if (paused || (!ui?.inMode && bossHasTask)) {
 				try {
 					lastCtx = ctx;
 					const active = ensureRuntime(ctx);
