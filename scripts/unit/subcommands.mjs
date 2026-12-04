@@ -247,7 +247,7 @@ await check("文档口径：审批阈值的三要素与 README 描述一致", as
 	assert(/没有时限|等多久|无时限/.test(readme), "README 要写明审批没有时限");
 });
 
-await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位", async () => {
+await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位 + R-02 停机失败仍落盘 handoff", async () => {
 	const called = [];
 	const notes = [];
 	await runStewardCommand("worktree prune", {
@@ -326,6 +326,77 @@ await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失
 		assert(resets === 1, `stopAndWait 之后丢弃失败也必须 resetAll，实际 ${resets} 次（runtime 会留在已关闭的 rack 池上）`);
 	} finally {
 		rmSync(clearDir, { recursive: true, force: true });
+	}
+
+	// R-02：rack 4s 未确认退出时 stopAndWait() 会 reject，handoff 必须已经先落盘，
+	// 否则 reload 会丢掉在途任务快照、暂停计划与 boss 待投缓冲。
+	const { default: install } = await load("extension/steward.js");
+	const { StewardRuntime } = runtimeModule;
+	const handoffDir = mkdtempSync(join(tmpdir(), "steward-r02-handoff-"));
+	const handlers = new Map();
+	const branch = [];
+	install({
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+		appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
+		sendMessage: () => {},
+		sendUserMessage: () => {},
+	});
+	const handoffCtx = {
+		cwd: handoffDir,
+		hasUI: false,
+		ui: {
+			confirm: async () => true,
+			notify: () => {},
+			input: async () => undefined,
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+		},
+		sessionManager: { getBranch: () => branch, getSessionId: () => "sess-r02", getEntries: () => branch },
+	};
+	const originalStop = StewardRuntime.prototype.stopAndWait;
+	StewardRuntime.prototype.stopAndWait = async () => {
+		throw new Error("rack rack-1 未确认退出");
+	};
+	try {
+		await handlers.get("session_start")({ type: "session_start", reason: "startup" }, handoffCtx);
+		await handlers.get("cmd:steward")("status", handoffCtx);
+		delete globalThis.__piStewardReload;
+		await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "reload" }, handoffCtx);
+		const handoff = globalThis.__piStewardReload;
+		assert(handoff?.sessionId === "sess-r02", `停机 reject 后仍必须落盘 handoff：${JSON.stringify(handoff)}`);
+		assert(handoff.cwd === handoffDir && Array.isArray(handoff.tasks), "handoff 应带上 cwd 与在途任务快照");
+
+		// R-02b：session_start 的 detach 分支同理——另一会话残留的 runtime 停机 reject 时，
+		// 不能因此跳过命中 handoff 的消费与回灌（在途任务快照与 boss 缓冲必须还在）。
+		const otherDir = mkdtempSync(join(tmpdir(), "steward-r02-other-"));
+		try {
+			const otherCtx = {
+				...handoffCtx,
+				cwd: otherDir,
+				sessionManager: { getBranch: () => branch, getSessionId: () => "sess-other", getEntries: () => branch },
+			};
+			await handlers.get("session_start")({ type: "session_start", reason: "startup" }, otherCtx);
+			assert(
+				globalThis.__piStewardReload?.sessionId === "sess-r02",
+				"另一会话的 startup 不得吞掉不属于它的 handoff",
+			);
+			await handlers.get("session_start")({ type: "session_start", reason: "reload" }, handoffCtx);
+			assert(
+				globalThis.__piStewardReload === undefined,
+				"session_start 停机 reject 时必须仍消费 handoff 并完成回灌（不能吞在 catch 里）",
+			);
+		} finally {
+			rmSync(otherDir, { recursive: true, force: true });
+		}
+	} finally {
+		StewardRuntime.prototype.stopAndWait = originalStop;
+		delete globalThis.__piStewardReload;
+		rmSync(handoffDir, { recursive: true, force: true });
 	}
 });
 

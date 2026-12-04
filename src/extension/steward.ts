@@ -703,7 +703,11 @@ export default function (pi: ExtensionAPI) {
 		bossTraceSessionKey = traceSessKey;
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
-			await detachRuntime()?.stopAndWait();
+			try {
+				await detachRuntime()?.stopAndWait();
+			} catch {
+				// 停机 4s 未确认退出会 reject：不能因此中断后续 handoff 回灌（在途任务快照与 boss 缓冲）。
+			}
 		}
 		lastCtx = ctx;
 		// 命中判定必须排在摘走之前：不匹配的前台（另一会话 / 另一 cwd）只要 `session_start` 就会把整包
@@ -820,8 +824,14 @@ export default function (pi: ExtensionAPI) {
 		} : undefined;
 		const previous = detachRuntime();
 		lastCtx = undefined;
-		await previous?.stopAndWait();
+		// handoff 先落盘再停机：`stopAndWait()` 在 rack 4s 未确认退出时会 reject，
+		// 放在后面会让整包快照（在途任务、暂停计划、boss 待投缓冲）随 reload 一起丢掉。
 		if (handoff) reloadState.__piStewardReload = handoff;
+		try {
+			await previous?.stopAndWait();
+		} catch {
+			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload。
+		}
 	});
 
 	pi.registerCommand("steward", {
