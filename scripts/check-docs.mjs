@@ -113,9 +113,11 @@ check("H1：文档里的 reviewer/manager 工具表与 ROLE_TOOLS 一致（都�
 	for (const role of ["manager", "worker", "reviewer", "planner"]) {
 		const line = protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
 		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} 应当包含 get_task`);
+		assert(line.includes('"plan"'), `ROLE_TOOLS.${role} 应当包含 plan`);
 		for (const [label, doc] of [["README", readme], ["DESIGN", design]]) {
 			const row = doc.split("\n").find((ln) => new RegExp(`^\\|\\s*${role}\\b`).test(ln)) ?? "";
 			assert(row.includes("get_task"), `${label} 的 ${role} 角色工具表漏了 get_task`);
+			assert(row.includes("plan"), `${label} 的 ${role} 角色工具表漏了 plan`);
 		}
 	}
 });
@@ -133,7 +135,7 @@ check("M6/M7：README 说明花名册并发语义（revision / tombstones）", (
 
 // 团队编制、计划确认、逐级回执和并行隔离的说明要与实现同步。
 check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回执和并行隔离", () => {
-	for (const word of ["先调研、再计划、确认后动手", "shouldWarnSelfEdit", "并行写：每个任务一份 checkout", "/steward worktree", "冲突保留现场"]) {
+	for (const word of ["`Task` 契约与 `Plan` 自驱解耦", "shouldWarnSelfEdit", "并行写：每个任务一份 checkout", "/steward worktree", "冲突保留现场"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
 	for (const word of ["replyRoute", "canEscalate", "createWorktree", "needsIsolation", "removeWorktree"]) {
@@ -194,11 +196,12 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(design.includes("allowDirty"), "DESIGN 要说明并行派活会允许主目录已有改动");
 });
 
-// M4/M10：计划门控的两个坑（取消=解禁、长计划看不清）必须在文档里讲明白。
-check("M4/M10：README 写明「取消是终态」与「/steward plan 看全文」", () => {
-	assert(readme.includes("取消是终态"), "README 要写明取消是终态（否则用户以为取消=解禁）");
-	assert(readme.includes("/steward plan"), "README 要给出看完整计划的入口");
-	assert(readme.includes("plan.draft.md"), "README 要提到未确认草案落盘位置");
+// M4/M10：Task + Plan 解耦与查看入口必须在文档里讲明白。
+check("M4/M10：README 写明「Task 契约与 Plan 自驱解耦」与「/steward plan」入口", () => {
+	assert(readme.includes("`Task` 契约与 `Plan` 自驱解耦"), "README 要写明 Task 与 Plan 解耦机制");
+	assert(readme.includes("/steward plan"), "README 要给出 /steward plan 查看入口");
+	assert(readme.includes("update_task"), "README 要说明 update_task 就地修订契约");
+	assert(readme.includes("零重锚"), "README 要写明 plan 零重锚保缓存红线");
 });
 
 // M13/M9：脱敏与窄终端这两条语义也要在文档里落地。
@@ -332,7 +335,7 @@ check("部门：department.ts 的入口函数都在", () => {
 		assert(src.includes(symbol), `department.ts 缺 ${symbol}`);
 	}
 	assert(!/\|\| "general"/.test(read("src/team/authz.ts")), "authz 里不该再有 general 兜底");
-	assert(!/\|\| "general"/.test(read("src/workflow/plan.ts")), "plan 里不该再有 general 兜底");
+	assert(!/\|\| "general"/.test(read("src/workflow/task-plan.ts")), "task-plan 里不该有 general 兜底");
 });
 
 // 交接：部长空缺期间的消息必须有落处（文档 + 实现都要在场）。
@@ -442,7 +445,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const costAgents = read("src/tui/cost/AGENTS.md");
 	assert(costAgents.includes("中文代号") && costAgents.includes("5 个页签"), "src/tui/cost/AGENTS.md 要说明 5 页签与中文代号显示口径");
 	const viewDoc = read("docs/VIEW.md");
-	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板与 timeline.jsonl 持久化");
+	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("执行计划") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板、p 执行计划与 timeline.jsonl 持久化");
 });
 
 // 结案表要被 README 指到，否则没人知道它在。

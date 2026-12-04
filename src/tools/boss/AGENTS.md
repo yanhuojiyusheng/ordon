@@ -2,6 +2,6 @@
 
 [index.ts](index.ts) 将各个前台工具（含共用 `../wait.ts`）注册到 Pi。其余文件各定义一个工具，处理参数校验和结果渲染，通过 `StewardRuntime` 执行操作：
 
-- 计划与编制：`propose-plan.ts` 提交编制计划弹窗确认（由扩展入口记录会话分支状态）、`hire.ts` 批量招人（按阈值免审入册或立无时限审批）、`fire.ts` 批量暂离归档。
-- 任务与对话：`create-task.ts` 正式建任务（`{ target, goal, files?, context?, boundaries?, verify?, isolate? }`）、`get-task.ts` 按需拉取实时忙闲与成员工单（已出计划后默认 `assigned`，可传 `section: "plan" | "all"` 或 `taskId`）、`finish-task.ts` 验收结单成员工单或推进 `step-N` 游标、`talk.ts` 发送非阻塞对话或打回返工（`{ target, text, taskId? }`）。
-- 上下文与运行控制：`board.ts` 读写全员共享黑板、`note.ts` 写成员交接笔记（`{ name, content }`）、`worktree.ts` 查看/本地合并/丢弃/清理隔离目录（不主动 `push`）、`pause.ts` 与 `resume.ts` 整体暂停或恢复工作成员、`finish.ts` 在全部任务结单后收尾。
+- 计划与编制：`plan.ts` 维护自身根任务的 2～8 步三态个人执行清单（极简 `{ note?, steps }` 双参、零弹窗、零 Token 回执 `"Plan updated"`、随会话树分支 `PlanEntry` 回退）、`hire.ts` 批量招人（空团队首批与满 10 人达 30% 增幅走无时限审批，其余免审入册）、`fire.ts` 批量暂离归档。
+- 任务与对话：`create-task.ts` 正式建任务（含 `target: "boss"` 自建根任务与下属委派）、`update-task.ts` 就地修订未结单任务契约、`get-task.ts` 拉取实时忙闲与在途工单/执行计划（默认 `assigned`，附成员 `k/N` 步骤进度；可传 `section: "plan" | "all"` 或 `taskId`）、`finish-task.ts` 验收结单下属工单及自身根单、`talk.ts` 发送在途纠偏或打回返工（`{ target, text, taskId? }`）。
+- 上下文与运行控制：`board.ts` 读写全员共享黑板、`note.ts` 写成员交接笔记（`{ name, content }`）、`worktree.ts` 查看/本地合并/丢弃/清理隔离目录（不主动 `push`）、`pause.ts` 与 `resume.ts` 整体暂停或恢复工作成员。

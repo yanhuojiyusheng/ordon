@@ -15,13 +15,13 @@
 | M1 | 已修：审批后落盘前重读花名册复核（额度/重名/申请方） | `pnpm unit` → `M1：两批并发招聘不会一起越过硬上限`、`M1：申请期间队伍被改过，批准时按当时的花名册复核` | 跳过复核 → 红 |
 | M2 | 已修：clear 取消运行中和排队的任务，等 rack 退出后清理 | `pnpm unit` → `M2：clear 取消在跑和排队的任务，等 rack 退出再清理` | 等任务自然完成或提前删目录 → 红 |
 | M3 | 已修：重启后无法对账的 running 标 `interrupted` | `pnpm unit` → `M3：重启后遗留的 running 标成 interrupted，不再被判 stuck` | hydrate 改回 idle → 红 |
-| M4 | 已修：草案先校验后暂存；取消是终态且仍拦 hire/talk | `pnpm unit` → `M4：先校验再暂存`、`M4：取消后再 hire 被拒，切树恢复 cancelled 仍然被拦` | 取消回 idle / 先存再校验 → 红 |
+| M4 | 已修（已随 `Task + Plan` 重构演进）：`Plan` 先校验再落盘，非法输入零污染，Boss `PlanEntry` 随分支回退 | `pnpm unit` → `M4：先校验再落盘`、`M4：切树回退与 reload 恢复 Boss PlanEntry` | 非法输入写盘 / 切树不回退 → 红 |
 | M5 | 已修：回执改追加 `custom_message`，不触发模型；答复只按 user 轮切片 | `pnpm unit` → `M5：回执走追加（不触发模型）；答复切片只认 user 轮`；`pnpm probe:reply`（真起 rack，7/7：3 秒内 assistant 消息数不变） | say 改回 sendUserMessage → 探针红（1→2） |
 | M6 | 已修：`revision` + `tombstones` + `saveTeam` 合并写 | `pnpm unit` → `M6：旧花名册覆盖写入时，成员不会丢（合并 + revision）`；`scripts/check-docs.mjs` → `M6/M7：README 说明花名册并发语义` | 去掉并集 → 红 |
 | M7 | 已修：fire 先整体去重 + 预检，失败零副作用 | `pnpm unit` → `M7：fire 目标重复时零副作用` | 不去重 / 忽略墓碑 → 红 |
 | M8 | 已修：部长由 boss 任命或同批指定，工人不再自己当主管；上报打给部长 | `pnpm unit` → `M8：新建部门的工人不会自己当主管，部长到岗后上报才指过去`、`部门：多人进新部门必须带部长，单人可以先落位等补任` | 让首个进部门的人当部长 → 红；`applyHire` 不就地任命同批部长 → 红 |
 | M9 | 已修：面板行与提示行统一按显示宽度裁剪（CJK 2 格） | `pnpm unit` → `M9：40 列下面板每一行都不超宽`、`M9：编辑器提示行也按宽度裁` | 左半边不裁 → 红（129 列）；提示不裁 → 红 |
-| M10 | 已修：审批框装不下时给 `/steward plan` 全文入口，草案落盘 | `pnpm unit` → `M10：超长计划能被完整读出`；`scripts/check-docs.mjs` → `M4/M10：README 写明「取消是终态」与「/steward plan 看全文」` | 截断到 18 行 / 不 push 提示 → 红 |
+| M10 | 已修（已随 `Task + Plan` 重构演进）：`/steward plan` 直达视图「执行计划」页签，`--plain` 回退完整纯文本步骤树 | `pnpm unit` → `M10：/steward plan 优先打开视图「执行计划」页签`；`scripts/check-docs.mjs` → `M4/M10：README 写明「Task 契约与 Plan 自驱解耦」与「/steward plan」入口` | 不跳 plans 页签 / 截断步骤 → 红 |
 | M11 | 已修：管理工具首回执只报「已提交」，处理结论自动发回发起人；笔记随活投递 | `pnpm unit` → `M11：被拒的派活只回「已提交」…`、`M11：被拒的派活结论里不出现「已派给」`、`M11：笔记真的随下一次任务带进去` | 回执改回「已派给」/ 笔记不拼 prompt → 红 |
 | M12 | 已修：attach 不改标题；delivery 用解析后的模式；switch 认代号、重名报错 | `pnpm unit` → `M12：/steward attach 不动任务标题`、`M12：/steward delivery 用解析后的模式`、`M12：/steward switch 认代号；代号重名时报错而不是猜人`；`scripts/check-docs.mjs` → `M12：README 写清 attach、delivery、switch 的行为` | 四种退化各红一次 |
 | M13 | 已修：落盘只留工具名（`currentToolName`），注入块不含实时工具与参数，参数仅内存 | `pnpm unit` → `M13：status json 里不留命令原文，只留工具名`、`M13：注入块不泄漏工具参数与实时工具态`；`scripts/check-docs.mjs` → `M13：README 说明落盘脱敏` | 不剥 `currentTool` / 注入回退 → 红 |
@@ -83,8 +83,8 @@
 | P2-6 | 已修。同代成员的累计用量写入最新名册，忽略过时代次与回退的累计值。见 `花名册：用量事件更新实际落盘的同代成员`。 |
 | P2-7 | 已修。预览覆盖已提交、暂存、未暂存和未跟踪改动，并标明截断。见 `worktree：预览所有改动，重启恢复索引并保护清理现场`。 |
 | P2-8 | 已修。任务编号、工作树跟踪路径和基线落盘，重启后核对 Git 并恢复索引。`clear` 保留待验收现场。见工作树预览及恢复单测。 |
-| P2-9 | 已修。开始新任务立即记录草案阶段，启动或切树时从当前分支恢复。见 `门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令、write 被拦` 及 `M4：取消后再 hire 被拒，切树恢复 cancelled 仍然被拦`。 |
-| P2-10 | 已修。短终端预留全文提示，用户退出确认框后可用 `/steward plan` 查看当前草案。见 `M10：超长计划能被完整读出（审批框装不下时有 /steward plan 入口）`。 |
+| P2-9 | 已修（已随 `Task + Plan` 重构演进）。空团队首建期只读沙箱拦截写命令，Boss `PlanEntry` 随分支切换与 reload 恢复。见 `门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令、write 被拦` 及 `M4：切树回退与 reload 恢复 Boss PlanEntry`。 |
+| P2-10 | 已修（已随 `Task + Plan` 重构演进）。`/steward plan` 在交互终端直达视图「执行计划」页签，`--plain` 输出完整步骤树。见 `M10：/steward plan 优先打开视图「执行计划」页签`。 |
 | E2E-1 | 已修。每次测试指定独立 `--session-dir`，仅采集本次项目的 JSONL。回执须与 `talk` 工具返回的任务编号及完成报告对应。 |
 | E2E-2 | 已修。比较首次 `propose_plan`、用户确认后的 `steward-plan` 记录和首次 `hire` 的位置。本次实际会话分别位于第 16、18、20 行。 |
 
@@ -93,7 +93,7 @@
 | 命令或场景 | 结果 |
 | --- | --- |
 | `pnpm typecheck` | 通过 |
-| `pnpm unit` | 487 项全部通过 |
+| `pnpm unit` | 486 项全部通过 |
 | `pnpm check:docs` | 23 项全部通过 |
 | `pnpm e2e --budget 340` | 29 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 项通过 |

@@ -10,21 +10,21 @@
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `propose_plan` / `hire` / `fire` / `create_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `finish` / `codemode`） | 全局把关：只读调研、组建团队、默认委派分工（极简改动与全局验证亲自执行）、验收结单、合入并交付 |
-| manager（部长） | read/grep/find/ls/bash/codemode + create_task/get_task/finish_task/worktree/talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收活拆派本部门或跨部联系其他部长、验收结单、清理本部门无效 worktree 并向上汇报 |
-| worker | read/write/edit/grep/find/bash/ls/codemode + get_task/talk/report/wait | 干活；部门内只可 `talk` 本部门同事与部长（禁止 `talk` boss），做完走 `report(kind="done")` |
-| reviewer | read/grep/find/ls/bash/codemode + get_task/talk/report/wait | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由，可越级 `report` 给 boss |
-| planner | read/grep/find/ls/codemode + get_task/talk/report/wait | 只读出计划；**可越级上报**给 boss（绕过 manager） |
+| boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `create_task` / `update_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：自建根任务、只读调研、组建团队、默认委派分工（极简改动与全局验证亲自执行）、验收结单、合入并交付 |
+| manager（部长） | read/grep/find/ls/bash/codemode + create_task/update_task/get_task/finish_task/plan/worktree/talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收活拆派本部门或跨部联系其他部长、验收结单、清理本部门无效 worktree 并向上汇报 |
+| worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/report/wait | 干活；部门内只可 `talk` 本部门同事与部长（禁止 `talk` boss），做完走 `report(kind="done")` |
+| reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由，可越级 `report` 给 boss |
+| planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | 只读出计划；**可越级上报**给 boss（绕过 manager） |
 
 规则：
-- **全员 `codemode`**：默认通过 `config.codemode = true` 为前台 boss（模式内自动激活、退出恢复）及 rack 内全部员工会话注册 `createCodemodeExtension({ models: false })` 并开放 `codemode` 工具，让调研、多文件读取与批量派活可在单轮 QuickJS 沙箱脚本内完成而不把中间大输出塞进模型历史；控制流/弹窗/状态工具（`wait`、`propose_plan`、`hire`、`get_task`、`finish_task`、`pause`、`resume`、`finish` 及部长侧 `worktree`）标为 `exposure: "model-only"` 避免脚本嵌套破坏回合语义。可在全局或项目 `config.json` 设 `"codemode": false` 关闭。
+- **全员 `codemode`**：默认通过 `config.codemode = true` 为前台 boss（模式内自动激活、退出恢复）及 rack 内全部员工会话注册 `createCodemodeExtension({ models: false })` 并开放 `codemode` 工具，让调研、多文件读取与批量派活可在单轮 QuickJS 沙箱脚本内完成而不把中间大输出塞进模型历史；控制流/弹窗/状态工具（`wait`、`plan`、`hire`、`update_task`、`get_task`、`finish_task`、`talk`、`pause`、`resume` 及部长侧 `worktree`）标为 `exposure: "model-only"` 避免脚本嵌套破坏回合语义。可在全局或项目 `config.json` 设 `"codemode": false` 关闭。
 - **回执逐级回**：谁派的活，回执先回给谁（`replyRoute()` 按 `PendingTask.assigner` 算）——
   boss 派的回到 `[reply from X]` 对话；manager 派的回到该主管会话（`pool.insert`，followUp：主管空闲时当场醒来汇总），由它汇总后上报。
   主管离任后，原主管派出的任务回执归原部门交接。没有部门可交接时，回执回到 boss。
 - rack 根据 Pi 加载后的扩展清单识别 `billion-context`，在角色工具表上额外放行该扩展已注册的上下文工具。协议显式指定的工具清单优先。
 - **角色与成员级模型/思考强度分层**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 合并（项目优先，`roleModels` / `roleThinking` 按角色合并并支持 `""` / `null` 清除全局覆盖），`hire` 与 `team.json` 支持单人 `model` / `thinkingLevel` 覆盖（支持 `provider/id`、裸 `id` 与尾部 `:thinking` 后缀）。未单独配置模型的成员默认跟随前台 boss 当前模型与思考强度，并在 `model_select` / `thinking_level_select` 切换后于下次派活前平滑重绑；rack 经 `ModelRuntime` 校验模型与凭证，未命中或无凭证时回退 Pi 默认模型并发出 warning 日志事件，不阻断任务执行。
 - **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，Linux + `bwrap` 可用环境默认通过 `config.readonlySandbox = true` 对只读成员的 `bash` 套 `--ro-bind / / --tmpfs /tmp` 内核只读挂载；但在非 Linux、未安装 `bwrap`、禁用 user namespace 或显式设 `"readonlySandbox": false` 时退回角色约定，不构成跨平台强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
-- 协作原语与成员动态状态块见 [`docs/TASK-MODEL.md`](TASK-MODEL.md)：`create_task` 正式派活、`finish_task` 统一验收结单、`talk` 非阻塞对话、`report` 向上汇报与交卷（`kind: "progress" | "blocker" | "done"`）。越级上报（`report({ to: "boss", text, kind? })`）默认给 reviewer / planner（`canEscalate`）；部门内普通 worker 仅在 `severity: "critical"` 且附非空 `reason` 时允许越级上报并抄送本部门部长。`kind: "progress"` 以 `[progress from <codename>] (… · 仍在执行中)` 非打断投递（上级空闲/等待时立即唤醒，不打断正在进行的回合），默认 `kind: "blocker"` 走高优打断。所有成员与 boss 共用 `LiveContext` 单块尾部重锚机制承载最新 `[BOARD]` / `[TEAM]` / `[TASKS]`（仅 boss 含 `[PLAN]`）。
+- 协作原语与成员动态状态块见 [`docs/TASK-MODEL.md`](TASK-MODEL.md)：`create_task` 正式派活（含 Boss 自建根单）、`update_task` 修订未结单任务契约、`plan` 全员 0～8 步三态自驱清单、`finish_task` 统一验收结单、`talk` 非阻塞纠偏与返工、`report` 向上汇报与交卷（`kind: "progress" | "blocker" | "done"`）。越级上报（`report({ to: "boss", text, kind? })`）默认给 reviewer / planner（`canEscalate`）；部门内普通 worker 仅在 `severity: "critical"` 且附非空 `reason` 时允许越级上报并抄送本部门部长。`kind: "progress"` 以 `[progress from <codename>] (… · 仍在执行中)` 非打断投递（上级空闲/等待时立即唤醒，不打断正在进行的回合），默认 `kind: "blocker"` 走高优打断。所有成员与 boss 共用 `LiveContext` 单块尾部重锚机制承载最新 `[BOARD]` / `[TEAM]` / `[TASKS]`（`plan` 更新绝不触发重锚，仅在既有重锚发生时顺带渲染于 `Current` 下方）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。
 
 ## 层级
@@ -64,7 +64,7 @@
 - rack 将等待中的成员标为 `waiting`，保留派活编号和目录，暂停任务执行计时。非 `waiting` 期间，`taskTimeoutMs`（默认 15 分钟，`0` 为关闭）按**无活动续期**工作：收到 `text_delta`/`tool_start`/`tool_end`/`request_start`/`request_end`/`agent_start` 等事件自动刷新计时，避免正常干活的长任务被 900s 误杀；另支持可选的 `maxTaskDurationMs`（默认 `0` 不限）限制单任务总活跃时长。真正超时时 `RackPool.runTask()` 先主动 `abort` 后台成员会话再返回 `failed`，防止前后台状态撕裂。回执、交接或用户追问进入原会话。只有任务真正结算后才生成报告。
 - 已接受的派活按队列顺序写入 `tasks.json`，关联发起它的 Pi 会话。Pi 退出时关闭 rack，未完成记录和目录保留，等待计时取消。原会话收到用户的「继续」后，按原任务编号、成员会话和目录恢复。挂起的工作树仍受验收保护，可在明确停活后处理。
 
-## 团队初始化（仿 /goal）
+## 团队初始化与 `Task + Plan` 解耦
 
 进入 steward 模式后，`context_with_system` 将状态块按尾部锚定方式注入（慢变 scope 未变时跨轮原地冻结，`[TEAM]` 只放稳定编制，不放实时忙闲与工具态），避免频繁重锚击穿整段历史的 prompt cache。状态块是 `display:false` 的 `custom` 消息，随请求重放、不落盘。
 
@@ -73,15 +73,14 @@
 [GOAL]
 …
 [NOW]
-草案期：hire / create_task 与 write / edit 被拦，bash 走只读沙箱…
-团队为空：把首批拟聘成员和各自职责写入编制计划，等用户确认后再申请组队。
+团队还是空的：先只读调研并调 create_task({ target: "boss", goal: "..." }) 立项，再调 hire 提交首批雇佣申请，等用户批准入册后再改文件或向成员派活。
 ```
 
-首轮要求 boss 先调研再出编制计划（招谁、干什么、怎么验收）再动手。**草案确认之前，`write`/`edit` 一律被拦**（`runtime.blockedFromEditing()`，`tool_call` 钩子经 `draftToolGate()` 返回 `block`）；`bash` 走 `runtime.shellGate()`：沙箱可用时**每一条**命令都换成**只读沙箱**跑（`bwrap --ro-bind / /`，整个文件系统只读、`/tmp` 换 tmpfs），调研照常出结果但写不动文件。为什么不再靠黑名单：`find`/`fd`/`rg`/`sort`/`less`/`git grep` 每个都带能写文件或执行命令的开关（`fd -x`、`rg --pre`、`find -fls`、`sort -oFILE`、`less -o`、`git grep -O`），而且审计已实测打穿 —— 沙箱不可用时**退回严格白名单**（`isReadOnlyCommand()`，只放行明显只读命令，其余一律拦）。`powershell` 在 Windows 上没有 bwrap，只走白名单那一档。
+立项阶段无计划确认弹窗：用户日常闲聊问答由 boss 直接回复；实质性需求由 boss 调 `create_task({ target: "boss", goal, ... })` 自建根任务（需求演进可调 `update_task` 修订），预计 ≥ 3 步时调 `plan` 维护 0～8 步三态清单。**空团队完成首批雇佣审批之前，`write`/`edit` 一律被拦**（`runtime.blockedFromEditing()`，`tool_call` 钩子经 `draftToolGate()` 返回 `block`）；`bash` 走 `runtime.shellGate()`：沙箱可用时**每一条**命令都换成**只读沙箱**跑（`bwrap --ro-bind / /`，整个文件系统只读、`/tmp` 换 tmpfs），调研照常出结果但写不动文件。为什么不再靠黑名单：`find`/`fd`/`rg`/`sort`/`less`/`git grep` 每个都带能写文件或执行命令的开关（`fd -x`、`rg --pre`、`find -fls`、`sort -oFILE`、`less -o`、`git grep -O`），而且审计已实测打穿 —— 沙箱不可用时**退回严格白名单**（`isReadOnlyCommand()`，只放行明显只读命令，其余一律拦）。`powershell` 在 Windows 上没有 bwrap，只走白名单那一档。
 
-**必须组建团队**。花名册为空时，计划列出首批拟聘成员。计划确认后，首次雇佣另行审批，成员入册后再实施。已有团队跨任务复用，招完少于 10 人直接入册。**默认委派为主，极简改动与全局验证 boss 可以亲自执行**：实质性开发、深度调研和独立审查优先委派给团队成员，仅极简零碎改动或全局把关步骤由 boss 亲自承担（已有团队且本次仅极简步骤由 boss 承担时，计划可以写 `members: []`，负责人仍写 `boss`）。
+**必须组建团队**。花名册为空时，首次雇佣由用户无时限审批，成员入册后再实施。已有团队跨任务复用，招完少于 10 人直接入册，复用团队全程零弹窗。**默认委派为主，极简改动与全局验证 boss 可以亲自执行**：实质性开发、深度调研和独立审查优先委派给团队成员，仅极简零碎改动或全局把关步骤由 boss 亲自承担。
 
-实现见 `src/workflow/inject.ts` 的 `buildStewardContext()` / `escapePromptPayload()`，注入点在 `src/extension/steward.ts` 的 `context_with_system` 处理器。
+实现见 `src/workflow/inject.ts` 的 `buildStewardState()` / `escapePromptPayload()`，注入点在 `src/extension/steward.ts` 的 `context_with_system` 处理器。
 状态块形状：
 
 ```
@@ -90,13 +89,16 @@
 …
 [TEAM]
 docs: 阿岩(worker)
+[TASKS]
+Current: t-abc1 [active · from user]
+修复 README 里的错字
 [BOARD]
 …
 [NOW]
-优先通过 create_task 将实质性工作委派给团队（优先复用空闲成员，缺角色或可并行加速时主动调 hire 补员），仅极简改动与全局把关可亲自执行，聚焦把控成果、验收合并与交付；查看实时忙闲与在途工单调 get_task()，结单或推进步骤调 finish_task，全部结单后调 finish。
+优先通过 create_task 将实质性工作委派给团队（优先复用空闲成员，缺角色或可并行加速时主动调 hire 补员），仅极简改动与全局把关可亲自执行，聚焦把控成果、验收合并与交付；需求变更用 update_task 调整工单，≥ 3 步工作用 plan 维护步骤，查看实时忙闲与在途工单调 get_task()，下属单结清后调 finish_task 结掉自身根任务。
 ```
 
-`[NOW]` 根据花名册和计划确认状态给出下一步。已确认计划而花名册为空时，提示先完成首次雇佣。
+`[NOW]` 根据花名册和根任务状态给出下一步。花名册为空时，提示先通过 `hire` 完成首次雇佣审批。
 
 ## 命名
 
