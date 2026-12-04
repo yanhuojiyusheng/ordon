@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
+import { withPathLock } from "../project/lock.js";
 import type { TaskOutcome } from "../rack/host.js";
 
 /** 生成唯一的任务 ID。 */
@@ -73,54 +74,71 @@ function clipNoteEntry(entry: string, budget: number): string {
 	return `${entry.slice(0, head)}${NOTE_CLIP_MARKER}${entry.slice(-(rest - head))}`;
 }
 
+/** 交接笔记的路径锁名：`writeNotes` 与 `appendBoundedNote` 共用同一把锁，避免读改写互相覆盖。 */
+export function notesLockName(filePath: string): string {
+	return `notes-${basename(filePath)}.sqlite`;
+}
+
+/** 原子写一份笔记（tmp + rename）：写到一半失败也不会截断已有内容。 */
+export function writeNoteFile(filePath: string, content: string): void {
+	mkdirSync(dirname(filePath), { recursive: true });
+	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+	writeFileSync(tmp, content, "utf8");
+	renameSync(tmp, filePath);
+}
+
 /**
  * 追加交接笔记并按总字符上限保留最新条目，防止长驻成员的 `notes/<name>.md` 无限膨胀。
+ *
+ * `locksDir` 传了就会在路径锁内完成「读改写」；生产调用方（`writeNotes`）必须传同一个
+ * `paths.locks`，两条写入路径共用 `notesLockName(filePath)` 那把锁。
  */
-export function appendBoundedNote(filePath: string, entry: string, maxChars = MAX_NOTES_CHARS): void {
-	const sep = "\n\n---\n\n";
-	const notice = "（早期交接笔记已按上限裁剪）";
-	const existing = existsSync(filePath) ? readFileSync(filePath, "utf8").trim() : "";
-	const existingParts = existing
-		? existing.split(/\n\n---\n\n/).map((part) => part.trim()).filter((part) => part && part !== notice)
-		: [];
-	// 单条自身就放不下时先裁它自己（保留头尾），别把署名/开头整段静默丢掉（R-09）。
-	const trimmedEntry = entry.trim();
-	const newest = maxChars > 0 && trimmedEntry.length > maxChars - 1
-		? clipNoteEntry(trimmedEntry, maxChars - 1)
-		: trimmedEntry;
-	const parts = [...existingParts, newest].filter(Boolean);
-	const last = parts.length - 1;
+export function appendBoundedNote(filePath: string, entry: string, maxChars = MAX_NOTES_CHARS, locksDir?: string): void {
+	const write = (): void => {
+		const sep = "\n\n---\n\n";
+		const notice = "（早期交接笔记已按上限裁剪）";
+		const existing = existsSync(filePath) ? readFileSync(filePath, "utf8").trim() : "";
+		const existingParts = existing
+			? existing.split(/\n\n---\n\n/).map((part) => part.trim()).filter((part) => part && part !== notice)
+			: [];
+		// 单条自身就放不下时先裁它自己（保留头尾），别把署名/开头整段静默丢掉（R-09）。
+		const trimmedEntry = entry.trim();
+		const newest = maxChars > 0 && trimmedEntry.length > maxChars - 1
+			? clipNoteEntry(trimmedEntry, maxChars - 1)
+			: trimmedEntry;
+		const parts = [...existingParts, newest].filter(Boolean);
+		const last = parts.length - 1;
 
-	// 从尾部线性回卷，只累加长度不拼接：返回能装下 parts[start..] 的最早下标，
-	// parts.length 表示连最新一条也放不下（预算 headLen 为提示头占用）。
-	const fitFromTail = (headLen: number): number => {
+		// 从尾部线性回卷，只累加长度不拼接：返回能装下 parts[start..] 的最早下标，
+		// parts.length 表示连最新一条也放不下（预算 headLen 为提示头占用）。
+		const fitFromTail = (headLen: number): number => {
+			let start = parts.length;
+			let suffix = 0;
+			for (let i = last; i >= 0; i -= 1) {
+				suffix += parts[i]!.length + (i < last ? sep.length : 0);
+				if (headLen + suffix + 1 > maxChars) break;
+				start = i;
+			}
+			return start;
+		};
+
 		let start = parts.length;
-		let suffix = 0;
-		for (let i = last; i >= 0; i -= 1) {
-			suffix += parts[i]!.length + (i < last ? sep.length : 0);
-			if (headLen + suffix + 1 > maxChars) break;
-			start = i;
+		let withNotice = false;
+		if (maxChars > 1 && parts.length > 0) {
+			start = fitFromTail(0);
+			if (start > 0) {
+				// 真的装不下：提示头先吃预算，再取尾部连续条目；连提示头都放不下就退化为不写提示头。
+				start = fitFromTail(notice.length + sep.length);
+				withNotice = start < parts.length;
+				if (start === parts.length) start = fitFromTail(0);
+			}
 		}
-		return start;
+		const body = start < parts.length ? parts.slice(start).join(sep) : "";
+		const finalText = body ? `${withNotice ? notice + sep : ""}${body}\n` : "";
+		writeNoteFile(filePath, finalText);
 	};
-
-	let start = parts.length;
-	let withNotice = false;
-	if (maxChars > 1 && parts.length > 0) {
-		start = fitFromTail(0);
-		if (start > 0) {
-			// 真的装不下：提示头先吃预算，再取尾部连续条目；连提示头都放不下就退化为不写提示头。
-			start = fitFromTail(notice.length + sep.length);
-			withNotice = start < parts.length;
-			if (start === parts.length) start = fitFromTail(0);
-		}
-	}
-	const body = start < parts.length ? parts.slice(start).join(sep) : "";
-	const finalText = body ? `${withNotice ? notice + sep : ""}${body}\n` : "";
-	mkdirSync(dirname(filePath), { recursive: true });
-	const tmp = `${filePath}.${process.pid}.tmp`;
-	writeFileSync(tmp, finalText, "utf8");
-	renameSync(tmp, filePath);
+	if (locksDir) withPathLock({ locks: locksDir }, notesLockName(filePath), write);
+	else write();
 }
 
 /**

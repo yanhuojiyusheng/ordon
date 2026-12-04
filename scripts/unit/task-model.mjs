@@ -1968,14 +1968,39 @@ await check("task-model/empty-body：空/纯空白正文不得建单或写笔记
 			assert(briefStored.text.includes(line), `契约缺少「${line}」：${briefStored.text}`);
 		}
 
-		// 6) 单条超长要留住开头的署名（R-09）。
-		const { appendBoundedNote, MAX_NOTES_CHARS } = await load("workflow/report.js");
+		// 6) 笔记上限与锁：单条超长要留住开头的署名；writeNotes 与成员笔记追加共用同一把路径锁。
+		const { appendBoundedNote, MAX_NOTES_CHARS, notesLockName } = await load("workflow/report.js");
+		const { ProjectBusyError, acquireProjectLock } = await load("project/lock.js");
 		const heading = "—— 阿岩 · 2026-12-04T00:00:00.000Z";
-		appendBoundedNote(notePath, `${heading}\n${"A".repeat(MAX_NOTES_CHARS + 500)}`, MAX_NOTES_CHARS);
+		appendBoundedNote(notePath, `${heading}\n${"A".repeat(MAX_NOTES_CHARS + 500)}`, MAX_NOTES_CHARS, paths.locks);
 		const clipped = readFileSync(notePath, "utf8");
 		assert(clipped.length <= MAX_NOTES_CHARS, `笔记总长应受限，实际 ${clipped.length}`);
 		assert(clipped.includes(heading), `超长笔记必须保留头部署名，实际开头 ${JSON.stringify(clipped.slice(0, 60))}`);
 		assert(clipped.includes("本条笔记过长，中间已省略"), "超长笔记应显式标注中间省略");
+		const release = acquireProjectLock(join(paths.locks, notesLockName(notePath)), "exclusive");
+		try {
+			let writeError;
+			try {
+				rt.writeNotes("w1", "boss 整份覆盖");
+			} catch (error) {
+				writeError = error;
+			}
+			assert(writeError instanceof ProjectBusyError, `锁被占时 writeNotes 应报 ProjectBusyError，实际 ${String(writeError)}`);
+			let appendError;
+			try {
+				appendBoundedNote(notePath, "成员追加一条", MAX_NOTES_CHARS, paths.locks);
+			} catch (error) {
+				appendError = error;
+			}
+			assert(appendError instanceof ProjectBusyError, `锁被占时成员笔记追加应报 ProjectBusyError，实际 ${String(appendError)}`);
+		} finally {
+			release();
+		}
+		assert(readFileSync(notePath, "utf8") === clipped, "锁冲突期间两条路径都不得改写文件");
+		rt.writeNotes("w1", "new body");
+		assert(readFileSync(notePath, "utf8") === "new body", "writeNotes 应整份覆盖");
+		appendBoundedNote(notePath, "追加", MAX_NOTES_CHARS, paths.locks);
+		assert(readFileSync(notePath, "utf8").includes("追加"), "释放锁后追加应生效");
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

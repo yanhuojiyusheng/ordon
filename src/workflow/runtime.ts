@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
-import { ProjectBusyError, withStateLock } from "../project/lock.js";
+import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, notesFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
@@ -36,7 +36,7 @@ import { PlanState } from "./plan-state.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { writeRepoSkeleton } from "./repo-map.js";
-import { appendBoundedNote, type SnapshotMemory } from "./report.js";
+import { appendBoundedNote, notesLockName, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
 import { TaskController } from "./runtime-tasks.js";
@@ -420,9 +420,12 @@ export class StewardRuntime {
 						result = "笔记内容不能为空";
 					} else if (target) {
 						try {
+							// 与 writeNotes 共用 notesLockName 那把路径锁：成员 note 事件和 boss 整份覆盖不会互相吃掉。
 							appendBoundedNote(
 								notesFile(this.paths, target.name),
 								`${event.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
+								undefined,
+								this.paths.locks,
 							);
 							this.emitViz({
 								kind: "message",
@@ -1842,8 +1845,8 @@ export class StewardRuntime {
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
 		const path = notesFile(this.paths, resolved);
-		mkdirSync(this.paths.notes, { recursive: true });
-		writeFileSync(path, content, "utf8");
+		// 原子写 + 路径锁：与 appendBoundedNote 共用同一把锁，避免读改写路径把这份整份覆盖冲掉。
+		withPathLock({ locks: this.paths.locks }, notesLockName(path), () => writeNoteFile(path, content));
 		void this.syncMemberContext(resolved, true).catch(() => {});
 		this.emitViz({
 			kind: "message",
