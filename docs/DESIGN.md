@@ -60,7 +60,7 @@
 
 ## 会话等待与退出
 
-- boss 和成员单独调用 `wait({ tasks?, mode? })`（取消模型自选秒数，内置 15 分钟兜底唤醒；无在途任务或待回复事项时直接拒绝），工具结果以 `terminate: true` 结束当前模型轮。默认一律 `mode: "any"`（即使传了 `tasks` 也不隐式切汇聚；任一完工回执、阶段进展 `report(kind: "progress")` 或用户消息立刻唤醒，15 分钟兜底到期自动附带 `formatActiveProgress` 在途实时进度快照）；仅 boss 与 manager 显式传入 `mode: "all"` 时在前台 `WaitBarrierManager` 登记汇聚屏障，缓冲常规完工回执直到全部目标完工或到期后合并投递，紧急失败/卡死/阻塞 `report` 与用户介入仍立刻打破屏障并合并刷出，成员暂离时未投递缓冲转入部门交接簿。已经排队的消息会先送达，空闲后才安排一次到期唤醒。
+- boss 和成员单独调用 `wait({ tasks?, mode? })`（取消模型自选秒数，内置 1 小时兜底唤醒；无在途任务或待回复事项时直接拒绝），工具结果以 `terminate: true` 结束当前模型轮。默认一律 `mode: "any"`（即使传了 `tasks` 也不隐式切汇聚；任一完工回执、阶段进展 `report(kind: "progress")` 或用户消息立刻唤醒，1 小时兜底到期自动附带 `formatActiveProgress` 在途实时进度快照）；仅 boss 与 manager 显式传入 `mode: "all"` 时在前台 `WaitBarrierManager` 登记汇聚屏障，缓冲常规完工回执直到全部目标完工或到期后合并投递，紧急失败/卡死/阻塞 `report` 与用户介入仍立刻打破屏障并合并刷出，成员暂离时未投递缓冲转入部门交接簿。已经排队的消息会先送达，空闲后才安排一次到期唤醒。
 - rack 将等待中的成员标为 `waiting`，保留派活编号和目录，暂停任务执行计时。非 `waiting` 期间，`taskTimeoutMs`（默认 15 分钟，`0` 为关闭）按**无活动续期**工作：收到 `text_delta`/`tool_start`/`tool_end`/`request_start`/`request_end`/`agent_start` 等事件自动刷新计时，避免正常干活的长任务被 900s 误杀；另支持可选的 `maxTaskDurationMs`（默认 `0` 不限）限制单任务总活跃时长。真正超时时 `RackPool.runTask()` 先主动 `abort` 后台成员会话再返回 `failed`，防止前后台状态撕裂。回执、交接或用户追问进入原会话。只有任务真正结算后才生成报告。
 - 已接受的派活按队列顺序写入 `tasks.json`，关联发起它的 Pi 会话。Pi 退出时关闭 rack，未完成记录和目录保留，等待计时取消。原会话收到用户的「继续」后，按原任务编号、成员会话和目录恢复。挂起的工作树仍受验收保护，可在明确停活后处理。
 

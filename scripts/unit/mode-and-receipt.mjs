@@ -361,7 +361,7 @@ await check("汇聚等待：boss mode=all 合并多个并行常规回执，全�
 			return { status: "done", text: `${member} 完工` };
 		};
 
-		// 无在途任务时 mode=all 跳过休眠（不 terminate），且默认兜底时长为 15 分钟（900s）。
+		// 无在途任务时 mode=all 跳过休眠（不 terminate），且默认兜底时长为 1 小时（3600s）。
 		const seenRequests = [];
 		const waitTool = createWaitTool("boss", (req) => {
 			seenRequests.push(req);
@@ -370,7 +370,7 @@ await check("汇聚等待：boss mode=all 合并多个并行常规回执，全�
 		});
 		const skipped = await waitTool.execute("w0", { mode: "all" });
 		assert(!skipped.terminate && skipped.details?.skipped === true, "无在途任务时应跳过等待而不结束本轮");
-		assert(seenRequests[0]?.seconds === 900, `默认内置唤醒时长应为 900 秒（15 分钟），实际 ${seenRequests[0]?.seconds}`);
+		assert(seenRequests[0]?.seconds === 3600, `默认内置唤醒时长应为 3600 秒（1 小时），实际 ${seenRequests[0]?.seconds}`);
 
 		// 派出两个并行任务，然后开启 mode=all 汇聚屏障（不传 tasks 自动追踪全部 boss 在途任务）。
 		gates.set("w1", Promise.withResolvers());
