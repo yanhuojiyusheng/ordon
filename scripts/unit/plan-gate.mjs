@@ -144,6 +144,11 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 		"find . -fprintf out '%p'",
 		"sort -oREADME.md f",
 		"uniq input.txt output.txt",
+		// man 会把内容交给 -P/--pager 指定的外部命令，或 -H 指定的浏览器（R-08）。
+		"man ls",
+		"man -P 'sh -c \"touch /tmp/pwned\"' ls",
+		"man --pager=/tmp/pwned ls",
+		"man -Hsh ls",
 		"sort -o/tmp/x f",
 		"tree -o out .",
 		"file -C -m magic",

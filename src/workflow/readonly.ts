@@ -22,9 +22,11 @@ import { execFileSync } from "node:child_process";
  */
 const READ_ONLY_COMMANDS = new Set([
 	// uniq [INPUT [OUTPUT]] 可写入第二个位置参数，降级白名单不放行。
+	// man 也不放行：`-P`/`--pager` 与 `-H` 会把内容交给外部命令或浏览器执行，
+	// 单看命令名判断不出参数语义（R-08）。
 	"cat", "head", "tail", "less", "more", "wc", "sort", "cut", "tr", "diff", "comm",
 	"ls", "pwd", "tree", "file", "stat", "du", "df", "realpath", "basename", "dirname",
-	"grep", "rg", "ag", "fd", "find", "which", "whereis", "type", "man",
+	"grep", "rg", "ag", "fd", "find", "which", "whereis", "type",
 	"git",
 	"echo", "printf", "date", "whoami", "uname", "printenv",
 	"pnpm", "npm", "yarn", "tsc", "jq", "yq",
