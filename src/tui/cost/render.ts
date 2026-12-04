@@ -46,6 +46,11 @@ export function formatAgentWho(row: Pick<CostAgentRow, "codename" | "name" | "is
 	return row.isBoss ? "boss(前台)" : `${row.codename}(${row.name})`;
 }
 
+/** 列表/排行展示名：boss 保留前台标注，成员仅展示中文名字（隐藏英文 ID）。 */
+export function formatAgentLabel(row: Pick<CostAgentRow, "codename" | "name" | "isBoss">): string {
+	return row.isBoss ? "boss(前台)" : (row.codename || row.name);
+}
+
 /** 按终端显示列安全截断单行文本（先清控制字符，再按字素累计显示列宽）。 */
 function clipByWidth(text: string, maxCols: number, ascii: boolean): string {
 	const clean = sanitizeCellText(text).replace(/\r?\n/g, " ");
@@ -89,6 +94,54 @@ export function fitAgentWho(
 		return `${clipByWidth(codename, codeCols, ascii)}(${clipByWidth(inner, nameCols, ascii)})`;
 	}
 	return clipByWidth(full, maxCols, ascii);
+}
+
+/** 在限宽内截断仅含中文代号的列表显示名。 */
+export function fitAgentLabel(
+	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
+	maxCols: number,
+	ascii: boolean,
+): string {
+	const full = formatAgentLabel(row);
+	if (maxCols <= 0) return "";
+	if (visibleWidth(full) <= maxCols) return full;
+	if (row.isBoss && maxCols >= 4) {
+		return clipByWidth("boss", maxCols, ascii);
+	}
+	return clipByWidth(full, maxCols, ascii);
+}
+
+function buildNameLookup(snapshot: CostSnapshot): Map<string, string> {
+	const map = new Map<string, string>([
+		["boss", "boss"],
+		["system", "系统"],
+		["user", "用户"],
+		["dept-up", "部长"],
+	]);
+	for (const a of snapshot.agents) {
+		if (a.name && a.codename && !a.isBoss) {
+			map.set(a.name, a.codename);
+		}
+	}
+	for (const r of snapshot.allTraces) {
+		if (r.agent.name && r.agent.codename && r.agent.name !== "boss" && !map.has(r.agent.name)) {
+			map.set(r.agent.name, r.agent.codename);
+		}
+	}
+	return map;
+}
+
+function displayMemberRef(raw: string, lookup?: ReadonlyMap<string, string>): string {
+	const trimmed = raw.trim();
+	return lookup?.get(trimmed) ?? trimmed;
+}
+
+function formatTriggerKey(key: string, lookup: ReadonlyMap<string, string>): string {
+	const colon = key.indexOf(":");
+	if (colon <= 0 || colon >= key.length - 1) return key;
+	const kind = key.slice(0, colon);
+	const from = key.slice(colon + 1);
+	return `${kind}:${displayMemberRef(from, lookup)}`;
 }
 
 /** 限宽展示模型名：超宽且带 provider 前缀时优先保留具体模型名。 */
@@ -199,8 +252,8 @@ function causeLabel(cause: CacheMissCause): string {
 	}
 }
 
-function triggerLabel(trigger: TokenTraceTrigger): string {
-	const from = trigger.from ? `←${trigger.from}` : "";
+function triggerLabel(trigger: TokenTraceTrigger, lookup?: ReadonlyMap<string, string>): string {
+	const from = trigger.from ? `←${displayMemberRef(trigger.from, lookup)}` : "";
 	switch (trigger.kind) {
 		case "user":
 			return "用户输入";
@@ -496,7 +549,7 @@ function renderOverviewTab(
 
 		const tokTexts = visible.map((row) => `${Math.round(row.usage.total)} tok`);
 		const costTexts = visible.map((row) => fmtUsd(row.cost));
-		const naturalWhoW = Math.max(10, ...visible.map((row) => visibleWidth(formatAgentWho(row))));
+		const naturalWhoW = Math.max(10, ...visible.map((row) => visibleWidth(formatAgentLabel(row))));
 		const tokW = Math.min(16, Math.max(8, ...tokTexts.map((t) => visibleWidth(t))));
 		const costW = Math.min(10, Math.max(7, ...costTexts.map((c) => visibleWidth(c))));
 		const cacheW = 4;
@@ -529,7 +582,7 @@ function renderOverviewTab(
 		for (let i = 0; i < visible.length; i++) {
 			const row = visible[i]!;
 			const ry = memInner.iy + i;
-			const whoText = fitAgentWho(row, whoW, palette.ascii);
+			const whoText = fitAgentLabel(row, whoW, palette.ascii);
 			canvas.drawText(
 				whoX,
 				ry,
@@ -539,7 +592,7 @@ function renderOverviewTab(
 				false,
 				palette.ascii,
 			);
-			// E2E 兼容关键列：`阿岩(w1)  1100 tok` 或 `boss(前台)  2200 tok`，定宽右对齐保证列齐且 bar 永不丢失。
+			// 保持 `阿岩  1100 tok` / `boss(前台)  2200 tok` 列齐且进度条永不丢失。
 			drawRightText(canvas, tokX, ry, tokW, tokTexts[i]!, palette.style("text"), palette.ascii);
 			if (showCost) {
 				drawRightText(canvas, costX, ry, costW, costTexts[i]!, palette.style("muted"), palette.ascii);
@@ -653,7 +706,7 @@ function renderAgentsTab(
 					: palette.style("text");
 			const vals = wide
 				? [
-					fitAgentWho(row, 18, palette.ascii),
+					fitAgentLabel(row, 18, palette.ascii),
 					roleLabel(row.role),
 					row.topModel ? formatModelText(row.topModel, 18, palette.ascii) : "-",
 					String(row.turns),
@@ -666,7 +719,7 @@ function renderAgentsTab(
 				]
 				: mid
 					? [
-						fitAgentWho(row, 17, palette.ascii),
+						fitAgentLabel(row, 17, palette.ascii),
 						roleLabel(row.role),
 						String(row.turns),
 						fmtTok(row.usage.output),
@@ -675,7 +728,7 @@ function renderAgentsTab(
 						fmtUsd(row.cost),
 					]
 					: [
-						fitAgentWho(row, 16, palette.ascii),
+						fitAgentLabel(row, 16, palette.ascii),
 						fmtTok(row.usage.total),
 						fmtRate(row.cacheHitRate),
 						fmtUsd(row.cost),
@@ -718,6 +771,7 @@ function renderToolsTab(
 	top: number,
 	bodyH: number,
 	palette: ViewPalette,
+	lookup: ReadonlyMap<string, string>,
 ): void {
 	const w = canvas.width;
 	const { byTool, byEdge, byTrigger } = snapshot.traceSummary;
@@ -757,7 +811,7 @@ function renderToolsTab(
 		for (let i = 0; i < eInner.ih && i < byEdge.length; i++) {
 			const e = byEdge[i]!;
 			const from = clipByWidth(e.fromLabel, 10, palette.ascii);
-			const to = clipByWidth(e.to, 10, palette.ascii);
+			const to = clipByWidth(displayMemberRef(e.to, lookup), 10, palette.ascii);
 			const line = `${from} -> ${to} [${e.kind}]  ${e.count}次  均${Math.round(e.avgChars)}字  ${fmtUsd(e.cost)}`;
 			canvas.drawText(eInner.ix, eInner.iy + i, line, palette.style("text"), eInner.iw, true, palette.ascii);
 		}
@@ -769,7 +823,7 @@ function renderToolsTab(
 		for (let i = 0; i < gInner.ih && i < byTrigger.length; i++) {
 			const g = byTrigger[i]!;
 			const err = g.errors > 0 ? ` 错${g.errors}` : "";
-			const line = `${g.triggerKey}  ${g.turns}轮${err}  in ${fmtTok(g.usage.input)}  out ${fmtTok(g.usage.output)}  ${fmtUsd(g.cost)}`;
+			const line = `${formatTriggerKey(g.triggerKey, lookup)}  ${g.turns}轮${err}  in ${fmtTok(g.usage.input)}  out ${fmtTok(g.usage.output)}  ${fmtUsd(g.cost)}`;
 			canvas.drawText(gInner.ix, gInner.iy + i, line, g.errors > 0 ? palette.style("warning") : palette.style("text"), gInner.iw, true, palette.ascii);
 		}
 		return;
@@ -788,7 +842,7 @@ function renderToolsTab(
 	lines.push({ text: `── 沟通边 Top (${byEdge.length}) ──`, style: palette.style("accent", { bold: true }) });
 	for (const e of byEdge.slice(0, 10)) {
 		const from = clipByWidth(e.fromLabel, 10, palette.ascii);
-		const to = clipByWidth(e.to, 10, palette.ascii);
+		const to = clipByWidth(displayMemberRef(e.to, lookup), 10, palette.ascii);
 		lines.push({
 			text: `  ${from} -> ${to} [${e.kind}] · ${e.count}次 · ${fmtUsd(e.cost)}`,
 			style: palette.style("text"),
@@ -797,7 +851,7 @@ function renderToolsTab(
 	lines.push({ text: `── 唤醒来源 Top (${byTrigger.length}) ──`, style: palette.style("accent", { bold: true }) });
 	for (const g of byTrigger.slice(0, 10)) {
 		lines.push({
-			text: `  ${g.triggerKey} · ${g.turns}轮 · out ${fmtTok(g.usage.output)} · ${fmtUsd(g.cost)}`,
+			text: `  ${formatTriggerKey(g.triggerKey, lookup)} · ${g.turns}轮 · out ${fmtTok(g.usage.output)} · ${fmtUsd(g.cost)}`,
 			style: palette.style("text"),
 		});
 	}
@@ -815,6 +869,7 @@ function renderCacheTab(
 	top: number,
 	bodyH: number,
 	palette: ViewPalette,
+	lookup: ReadonlyMap<string, string>,
 ): void {
 	const w = canvas.width;
 	const { bili, cacheHealth } = snapshot.traceSummary;
@@ -868,11 +923,11 @@ function renderCacheTab(
 		const ev = misses[start + i]!;
 		const ry = mInner.iy + i;
 		const time = formatClock(ev.ts, true);
-		const who = fitAgentWho({ name: ev.agentName, codename: ev.codename, isBoss: ev.agentName === "boss" }, 16, palette.ascii);
+		const who = fitAgentLabel({ name: ev.agentName, codename: ev.codename, isBoss: ev.agentName === "boss" }, 16, palette.ascii);
 		const idle = ev.idleMs !== undefined ? ` idle ${(ev.idleMs / 1000).toFixed(0)}s` : "";
 		canvas.drawText(mInner.ix, ry, time, palette.style("dim"), 8, false, palette.ascii);
 		canvas.drawText(mInner.ix + 10, ry, who, palette.style("text"), 16, false, palette.ascii);
-		const tail = `${causeLabel(ev.cause)}  miss ${fmtTok(ev.input)}  cw ${fmtTok(ev.cacheWrite)}${idle}  ${fmtUsd(ev.cost)}  [${ev.triggerKey}]`;
+		const tail = `${causeLabel(ev.cause)}  miss ${fmtTok(ev.input)}  cw ${fmtTok(ev.cacheWrite)}${idle}  ${fmtUsd(ev.cost)}  [${formatTriggerKey(ev.triggerKey, lookup)}]`;
 		canvas.drawText(mInner.ix + 28, ry, tail, palette.style("text"), Math.max(0, mInner.iw - 28), true, palette.ascii);
 	}
 }
@@ -884,6 +939,7 @@ function renderTurnsTab(
 	top: number,
 	bodyH: number,
 	palette: ViewPalette,
+	lookup: ReadonlyMap<string, string>,
 ): void {
 	const w = canvas.width;
 	const turns = snapshot.recentTurns;
@@ -919,9 +975,9 @@ function renderTurnsTab(
 		const time = formatClock(r.ts, true);
 		const whoRaw = r.agent.name === "boss" ? "boss" : r.agent.codename;
 		const who = clipByWidth(whoRaw, 10, palette.ascii);
-		const kindTag = r.kind === "turn" ? triggerLabel(r.trigger) : `[${r.kind}]`;
+		const kindTag = r.kind === "turn" ? triggerLabel(r.trigger, lookup) : `[${r.kind}]`;
 		const tools = r.action.toolCalls.length > 0
-			? r.action.toolCalls.map((tc) => (tc.target ? `${tc.name}→${clipByWidth(tc.target, 10, palette.ascii)}` : tc.name)).join(",")
+			? r.action.toolCalls.map((tc) => (tc.target ? `${tc.name}→${clipByWidth(displayMemberRef(tc.target, lookup), 10, palette.ascii)}` : tc.name)).join(",")
 			: `文本${r.action.textChars}字`;
 		const comp = compressionBadge(r.compression);
 		const cacheInfo = `hit ${fmtRate(cacheHitRate(r.usage))}`;
@@ -1066,6 +1122,7 @@ export function renderCostView(
 
 	const bodyTop = 3;
 	const bodyH = Math.max(1, h - 4);
+	const nameLookup = buildNameLookup(snapshot);
 	switch (state.tab as CostTab) {
 		case "overview":
 			renderOverviewTab(canvas, snapshot, bodyTop, bodyH, palette);
@@ -1074,13 +1131,13 @@ export function renderCostView(
 			renderAgentsTab(canvas, snapshot, state, bodyTop, bodyH, palette, sortedAgents);
 			break;
 		case "tools":
-			renderToolsTab(canvas, snapshot, state, bodyTop, bodyH, palette);
+			renderToolsTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup);
 			break;
 		case "cache":
-			renderCacheTab(canvas, snapshot, state, bodyTop, bodyH, palette);
+			renderCacheTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup);
 			break;
 		case "turns":
-			renderTurnsTab(canvas, snapshot, state, bodyTop, bodyH, palette);
+			renderTurnsTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup);
 			break;
 	}
 

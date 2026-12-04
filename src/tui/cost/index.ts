@@ -9,7 +9,7 @@ export {
 	sortKeyLabel,
 	turnRecordKey,
 } from "./model.js";
-export { formatAgentWho, renderCostView } from "./render.js";
+export { fitAgentLabel, formatAgentLabel, formatAgentWho, renderCostView } from "./render.js";
 export type {
 	CostAgentRow,
 	CostArgResult,

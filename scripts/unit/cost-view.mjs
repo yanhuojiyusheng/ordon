@@ -26,7 +26,7 @@ const {
 	sortCostAgents,
 	turnRecordKey,
 } = costMod;
-const { fitAgentWho } = costRenderMod;
+const { fitAgentLabel, fitAgentWho } = costRenderMod;
 const { createPalette } = viewMod;
 
 const fakeTheme = (appearance = "dark") => ({
@@ -236,19 +236,19 @@ await check("成本视图：renderCostView 五页签/弹窗/空态与多尺寸�
 	const overviewPlain = stripTerminalSequences(
 		renderCostView(snap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 100, 26, palette).join("\n"),
 	);
-	assert(/阿岩\(w1\)\s+1100 tok/.test(overviewPlain), `Overview 必须兼容 E2E 正则：${overviewPlain}`);
+	assert(/阿岩\s+1100 tok/.test(overviewPlain) && !overviewPlain.includes("阿岩(w1)"), `Overview 成员行应仅显示中文名字：${overviewPlain}`);
 	assert(/boss\(前台\)\s+2200 tok/.test(overviewPlain), `Overview 应展示 boss(前台) tok：${overviewPlain}`);
 
 	// 成员详情弹窗、回合详情弹窗、帮助弹窗、ASCII 与空态
 	const agentDetail = stripTerminalSequences(
 		renderCostView(snap, { tab: "agents", sortKey: "cost", cursor: 0, scroll: 0, detailKind: "agent", detailId: "r1", detailScroll: 0, showHelp: false }, 100, 26, palette).join("\n"),
 	);
-	assert(agentDetail.includes("成员详情") && agentDetail.includes("Token 明细"), "应渲染成员详情弹窗");
+	assert(agentDetail.includes("成员详情 · 周审(r1)") && agentDetail.includes("Token 明细"), "成员详情弹窗应保留英文 ID");
 
 	const turnDetail = stripTerminalSequences(
-		renderCostView(snap, { tab: "turns", sortKey: "cost", cursor: 0, scroll: 0, detailKind: "turn", detailId: turnRecordKey(snap.recentTurns[0]), detailScroll: 0, showHelp: false }, 100, 26, asciiPalette).join("\n"),
+		renderCostView(snap, { tab: "turns", sortKey: "cost", cursor: 0, scroll: 0, detailKind: "turn", detailId: turnRecordKey(snap.recentTurns[2]), detailScroll: 0, showHelp: false }, 100, 26, asciiPalette).join("\n"),
 	);
-	assert(turnDetail.includes("回合详情") && turnDetail.includes("M13 脱敏摘要"), "应渲染回合详情弹窗");
+	assert(turnDetail.includes("回合详情") && turnDetail.includes("任务ID: t-ui-1") && turnDetail.includes("阿岩(w1)") && turnDetail.includes("M13 脱敏摘要"), "回合详情弹窗应保留任务ID与英文 ID");
 
 	const helpLines = renderCostView(snap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: true }, 90, 24, asciiPalette);
 	assert(helpLines.length === 24 && stripTerminalSequences(helpLines.join("\n")).includes("Cost 分析窗口快捷键"), "应渲染帮助弹窗");
@@ -348,10 +348,12 @@ await check("成本视图：runStewardCommand 默认调用 openCost，--plain �
 	runtime.stop();
 });
 
-await check("成本视图：超长成员名保持列对齐、右侧进度条完整与 E2E 正则兼容", async () => {
+await check("成本视图：超长成员名保持列对齐、右侧进度条完整与中文名展示", async () => {
 	const palette = createPalette(fakeTheme("dark"), false);
-	const fitted = fitAgentWho({ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false }, 16, false);
-	assert(visibleWidth(fitted) <= 16 && fitted.endsWith("(pei)"), `超长代号截断应保留 (pei)：${fitted}`);
+	const fittedWho = fitAgentWho({ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false }, 16, false);
+	assert(visibleWidth(fittedWho) <= 16 && fittedWho.endsWith("(pei)"), `详情超长代号截断应保留 (pei)：${fittedWho}`);
+	const fittedLabel = fitAgentLabel({ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false }, 16, false);
+	assert(visibleWidth(fittedLabel) <= 16 && !fittedLabel.includes("(pei)"), `列表名应隐藏英文 ID：${fittedLabel}`);
 
 	const baseTs = 1_760_000_000_000;
 	const longSnap = buildCostSnapshot({
@@ -417,10 +419,10 @@ await check("成本视图：超长成员名保持列对齐、右侧进度条完�
 		const plainLines = renderCostView(longSnap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, width, 35, palette)
 			.map((l) => stripTerminalSequences(l));
 		const joined = plainLines.join("\n");
-		assert(/\S+\(pei\)\s+11117580 tok/.test(joined), `@${width} 必须保留 E2E 可识别的 (pei) tok 行：${joined}`);
-		assert(/顾远\(gu\)\s+128105089 tok/.test(joined), `@${width} 必须保留顾远(gu) tok 行`);
+		assert(/\{\{PERSON_tqx[^\s]*\s+11117580 tok/.test(joined) && !joined.includes("(pei)"), `@${width} 超长中文名应截断且不显示 (pei)：${joined}`);
+		assert(/顾远\s+128105089 tok/.test(joined) && !joined.includes("顾远(gu)"), `@${width} 必须仅展示顾远中文名：${joined}`);
 
-		const memberLines = plainLines.filter((l) => /\(\S+\)\s+\d+ tok/.test(l));
+		const memberLines = plainLines.filter((l) => /\d+ tok/.test(l) && (l.includes("█") || l.includes("░")));
 		assert(memberLines.length === 4, `@${width} 应渲染全部 4 个成员行，实际 ${memberLines.length}`);
 
 		// 检查每个成员行的右端进度条起点列、tok 列末尾、以及闭合方括号完全对齐且不漏条。

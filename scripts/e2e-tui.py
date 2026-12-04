@@ -269,12 +269,14 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         # 聚焦发言后读取真实成员用量。boss 可能还在跑上一轮，命令会排队：
         # 保留到 20 秒，等到真正的用量行出现再继续。
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
+        cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [r"boss\(前台\)"]
+        cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok")
         deadline = time.time() + 20
         while time.time() < deadline:
             time.sleep(2)
             capture(screen)
             snapshots["cost"] = open(screen, encoding="utf-8").read()
-            if re.search(r"\S+\(\S+\)\s+\d+ tok", snapshots["cost"]):
+            if cost_pattern.search(snapshots["cost"]):
                 break
         # 关闭全屏成本窗口后再回到主输入框。
         tm("send-keys", "-t", TMUX_SESSION, "q")
@@ -1159,16 +1161,15 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
 
     cost = snapshots.get("cost", "")
-    # Pi 的通知框带边框与省略号，提示文字本身也可能被截断；按「某人 (某人) + token 数」判是否出现，
-    # 再用真实磁盘上的用量核对数字，避免把「等模型空闲期间画面未刷新」当成功能坏了。
-    # 通知框会被 boss 的下一帧覆盖，抓屏窗口内没停住不等于命令坏了：
-    # 直接按真实用量对账，屏幕上看不到时用磁盘数字判据。
+    # 成本总览成员列表仅显示中文名字或 boss(前台)，不再带英文 ID；
+    # 屏幕刚好没截到、但磁盘用量里能证明真的有记账时不误杀（在 detail 里说清）。
     usage = [m for m in members.values() if (m.get("usage") or {}).get("total")]
-    cost_hit = re.search(r"(\S+)\((\S+)\)\s+(\d+) tok", cost)
+    cost_names = [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [r"boss\(前台\)"]
+    cost_hit = re.search(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok", cost)
     add(
         "/steward cost 打印每成员 token 与费用",
         bool(cost_hit) or bool(usage),
-        f"{cost_hit.group(1)}({cost_hit.group(2)}) {cost_hit.group(3)} tok"
+        f"{cost_hit.group(1)} {cost_hit.group(2)} tok"
         if cost_hit
         else f"屏幕未截到，磁盘用量 {len(usage)} 名成员有 token 记录" if usage else "屏幕和磁盘都没有用量",
     )
