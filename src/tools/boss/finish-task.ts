@@ -11,7 +11,7 @@ const parameters = Type.Object({
 			description: "结单状态：done（默认，验收通过/步骤完成）或 cancelled（取消作废该工单，或跳过该计划步骤）",
 		}),
 	),
-	summary: Type.Optional(Type.String({ description: "可选：验收结论或结单说明（写入报告并同步给成员）" })),
+	summary: Type.Optional(Type.String({ description: "[选填] 一句话结单备注；常规验收直接留空（勿重复粘贴成员报告）" })),
 });
 
 type FinishTaskDetails =
@@ -32,7 +32,7 @@ export function createFinishTaskTool(
 		promptGuidelines: [
 			"成员通过 report(kind=\"done\") 提交验收且你确认没问题后，调用 finish_task({ taskId }) 正式结单。",
 			"完成当前计划步骤后，调用 finish_task({ taskId: \"step-N\" }) 推进 [TASKS] 游标到下一步。",
-			"如果成员验收不通过需要继续修改，不要调用 finish_task，直接用 talk 告诉成员修改点。",
+			"如果成员验收不通过需要继续修改，不要调用 finish_task，直接用 talk（可传 taskId）告诉成员增量修改点。",
 			"finish_task 后若返回提示关联的 worktree 已无效或不再需要，请及时调 worktree({ action: \"drop\", taskId }) 或 worktree({ action: \"prune\" }) 清理。",
 		],
 		parameters,

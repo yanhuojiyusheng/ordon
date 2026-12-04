@@ -163,8 +163,8 @@ export type RackEvent =
 			severity?: "normal" | "critical";
 			reason?: string;
 	  }
-	/** 纯对话消息（不建工单、不进串行队列，全员按授权范围可用）。 */
-	| { kind: "talk"; requestId: string; generation: number; target: string; text: string }
+	/** 纯对话消息（不建工单、不进串行队列，全员按授权范围可用；可选带 taskId 精准绑定返工）。 */
+	| { kind: "talk"; requestId: string; generation: number; target: string; text: string; taskId?: string }
 	/** 上级验收并结单（删除目标 `[TASKS]` 中的该任务并写报告）。 */
 	| { kind: "finish_task"; requestId: string; generation: number; taskId: string; outcome?: "done" | "cancelled"; summary?: string }
 	/** manager 的派活（create_task）或招裁请求（target 为空表示 hire/fire 请求）。 */

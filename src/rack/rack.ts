@@ -35,6 +35,7 @@ import { DatabaseSync } from "node:sqlite";
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
+import { extractTaskGoal } from "../workflow/brief.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
@@ -554,7 +555,7 @@ function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: 
 		const lines = [`[MY TASKS ${own.length}]`];
 		for (const r of own) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
-			const summary = String(r.text ?? "").replace(/\s+/g, " ").trim();
+			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
 			const short = summary.length > 160 ? `${summary.slice(0, 159)}…` : summary;
 			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${wt} · ${short}`);
 		}
@@ -564,7 +565,7 @@ function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: 
 		const lines = [`[DELEGATED TASKS ${delegated.length}]`];
 		for (const r of delegated) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
-			const summary = String(r.text ?? "").replace(/\s+/g, " ").trim();
+			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
 			const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
 			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt} · ${short}`);
 		}

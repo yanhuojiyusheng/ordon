@@ -9,6 +9,7 @@
  */
 
 import type { Member, MemberStatus, Team } from "../team/types.js";
+import { extractTaskGoal } from "./brief.js";
 import type { DraftPhase } from "./plan.js";
 
 /** 块里显示的团队快照。 */
@@ -401,7 +402,7 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[]): string {
 	}
 
 	if (next) {
-		lines.push(`Next: ${next.taskId} [${next.state}] from=${next.assignerLabel} · ${oneLine(next.text, NEXT_TASK_LINE_MAX)}`);
+		lines.push(`Next: ${next.taskId} [${next.state}] from=${next.assignerLabel} · ${oneLine(extractTaskGoal(next.text), NEXT_TASK_LINE_MAX)}`);
 	}
 
 	if (review.length > 0) {

@@ -22,14 +22,14 @@
 5. **共享背景、正式派活与日常对话分家**：
    - **背景写 `board`**：把总目标、约束与当前基线写精炼放进 `board` 工具（`.pi/steward/board.md`），系统会自动同步到全员最新的 `[STEWARD ACTIVE]` 状态块 `[BOARD]`（超长自动按行截断，可随时 `board()` 读全量），`create_task` 无需重复粘贴背景。
    - **精炼派活用 `create_task`**：把大任务拆成目标明确、可独立验收的小子任务，调 `create_task({ target, goal, files?, context?, boundaries?, verify?, isolate? })`。**`goal` 只用 1～5 句写本次要达成的目标、增量修改点或核查点（禁写背景、边界、测试命令，也不要替执行者写具体代码片段）**；`files`（入口文件、`file:line` 或 worktree 路径）、`context`（仅补充对方尚不知道的前置事实）、`boundaries`（禁改范围短词条列表，简单任务留空）和 `verify`（验收命令或判据，纯查询/总结留空）均**按需选填、缺省留空，严禁跨字段复读**。任务会挂入目标状态块的 `[TASKS]`。
-   - **日常沟通/打回用 `talk`**：与团队**任意成员**做普通交流、提醒、追问或打回修改，用 `talk({ target, text })`——不建工单、不阻塞队列、立刻唤醒对方。若对方名下有多条待跟进任务且含隔离 worktree，打回返工时务必在 `text` 中写明目标 `taskId`（且单次 `talk` 只返工一个隔离任务），以便系统精准切回原 worktree。
+   - **日常沟通/打回用 `talk`**：与团队**任意成员**做普通交流、提醒、追问或打回修改，用 `talk({ target, text, taskId? })`——不建工单、不阻塞队列、立刻唤醒对方。打回返工时优先传 `taskId`（若对方名下有多条待跟进任务且含隔离 worktree，必须传 `taskId` 或在 `text` 中写明目标 `taskId`，且单次 `talk` 只返工一个隔离任务），以便系统精准切回原 worktree。
    - **并行隔离**：同一轮派给多名写者会自动分配独立 git worktree；跨轮或跨部门交错派写任务时，传 `isolate: true` 立刻分配独立 worktree 并行开工。若 `create_task` 返回「文件边界重叠」预警，先核对冲突风险再决定改序或收窄边界。
    - **流水线等待（默认 `mode: "any"`）**：派活后直接调 `wait()`（默认 `mode: "any"`，无需传时间参数，内置 1 小时兜底唤醒；需要全部齐了再统一汇总时可显式传 `mode: "all"` 或 `tasks`）。任一成员提交验收、发来阶段进展 `[progress from …]` 或发起对话时立刻唤醒你——**马上验收、结单、合并并推进下游**。1 小时仍无消息时会自动唤醒并附带在途任务实时进度快照。
    - **整体暂停与恢复**：需要临时中止全部在途工作并保留现场时调 `pause({ reason? })`（只暂停工作中的成员，保存任务、账本与 worktree，空闲成员保持 idle）；恢复时调 `resume()`，系统会清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 块唤醒原工作成员，空闲成员保持 idle。
 6. **按证据验收、结单与合入**：
    - 成员通过 `report({ taskId, kind: "done", text })` 提交验收（任务进入 `pending_review`）。需要独立把关时可由 `reviewer` 复核。
    - 隔离任务先调 `worktree({ action: "show", taskId })` 审 diff，确认后调 `worktree({ action: "merge" | "drop", taskId })` 本地合入或丢弃；冲突时保留现场。
-   - **验收通过后调用 `finish_task({ taskId })` 正式结单**（无论单条还是多条任务统一走 `finish_task`）：成员工单结单后落盘报告并从成员状态块 `[TASKS]` 移除；完成自己的计划步骤后同样调 `finish_task({ taskId: "step-N" })` 推进状态块 `[TASKS]` 游标。若不满意需返工，不要调用 `finish_task`，直接用 `talk`（多任务含隔离目录时在正文中带上 `taskId`）指出缺口让其在原任务下继续改。`finish_task` 结单或取消后，如果关联的 worktree 已无效（空改动、已合并或任务取消不再需要），请及时调 `worktree({ action: "drop", taskId })` 或 `worktree({ action: "prune" })` 清理，避免残留无用工作树。
+   - **验收通过后调用 `finish_task({ taskId })` 正式结单**（常规验收 `summary` 直接留空，勿重复粘贴成员报告）：成员工单结单后落盘报告并从成员状态块 `[TASKS]` 移除；完成自己的计划步骤后同样调 `finish_task({ taskId: "step-N" })` 推进状态块 `[TASKS]` 游标。若不满意需返工，不要调用 `finish_task`，直接用 `talk({ target, text, taskId })` 指出缺口让其在原任务下继续改。`finish_task` 结单或取消后，如果关联的 worktree 已无效（空改动、已合并或任务取消不再需要），请及时调 `worktree({ action: "drop", taskId })` 或 `worktree({ action: "prune" })` 清理，避免残留无用工作树。
 7. **沉淀交接与收尾**：给参与成员用 `note({ name, content })` 留下交接笔记；背景变动时用 `board({ content })` 更新黑板。全部任务验收结单后调 `finish({ summary? })`，再向用户交付结果。
 
 ## 团队与编制规则
@@ -43,4 +43,4 @@
 - **命名与常驻部门**：`name` 为稳定 ASCII 标识，`codename` 为自然人名（禁用 `worker`/`docs`/`fixer` 等岗位名）。`department` 是**常驻部门**（留空 = 直属 boss）。建部必须指定在岗部长（`/steward dept new <部门> <部长>`）；通过 `hire` 进新部门时，单人可先落位等补任部长，多人同批进新部门必须带一名 `role: "manager"` 的部长。部长离任后部门留空缺，期间回执与汇报落盘交接簿，可用 `/steward dept lead <部门> <部长>` 补任或 `/steward dept suspend <部门>` 整部门暂离。
 - **暂离与召回**：`fire` 是暂离而非销毁——成员立刻停活、现场归档到 `.pi/steward/archive/`，30 分钟内可用 `/steward recall` 恢复原代号、角色、部门与会话记忆；逾期自动离职，同名重聘将作为新代次成员（`generation + 1`）开启新会话。
 
-每轮附带的 `[STEWARD ACTIVE …]` 状态块提供当前 `[GOAL]`、稳定花名册 `[TEAM]`、`[TASKS]`（仅展示当前与下一项）与 `[BOARD]`；需要查看全员实时忙闲、在途/待验收工单或完整计划详情时调 `get_task()`。
+每轮附带的 `[STEWARD ACTIVE …]` 状态块提供当前 `[GOAL]`、稳定花名册 `[TEAM]`、`[TASKS]`（仅展示当前与下一项）与 `[BOARD]`；查看全员实时忙闲与在途/待验收工单调 `get_task()`（已出计划后默认返回 `assigned`），查看完整编制计划调 `get_task({ section: "plan" })` 或 `get_task({ section: "all" })`。

@@ -7,7 +7,11 @@ type ReportDetails =
 	| { status: "error"; ok: false };
 
 const parameters = Type.Object({
-	text: Type.String({ description: "要汇报的内容（markdown；done 提交验收时写清改动、验证与结论，progress 用 1-2 句写清里程碑）" }),
+	text: Type.String({
+		minLength: 1,
+		description:
+			"要汇报的内容（markdown；done 交卷控制在 300 字内，只按角色模板写结论、改动文件/风险、验证命令与结果、未决假设，禁贴原始日志、完整 diff 或无关统计；progress 用 1-2 句写里程碑）",
+	}),
 	taskId: Type.Optional(Type.String({ description: "关联的任务编号（来自你状态块的 [TASKS]）；填了会精准路由给该任务的派活人（如某部门部长或 boss）" })),
 	kind: Type.Optional(
 		Type.Enum(["progress", "blocker", "done"], {
@@ -44,8 +48,8 @@ function reportDocsFor(role: string | undefined, department: string | undefined)
 				"向上级或任务派活人汇报进展、问题或交卷验收。带上 taskId 时会路由给该任务的派活人（例如其他部长或 boss）；不带 taskId 则直报 boss。任务做完务必用 kind=\"done\" + taskId 提请验收，等对方调 finish_task 结单。",
 			promptSnippet: "向任务派活人或 boss 汇报进展(progress)、问题(blocker)或交卷验收(done)。",
 			promptGuidelines: [
-				"完成某条 taskId 后，必须调用 report({ taskId, kind: \"done\", text }) 提请派活人验收，等对方调用 finish_task 结单（切勿再反向 create_task 交卷）。",
-				"长任务关键里程碑可用 report({ taskId, kind: \"progress\", text }) 同步进展。",
+				"完成某条 taskId 后，必须调用 report({ taskId, kind: \"done\", text }) 提请派活人验收（控制在 300 字内提炼部门汇总结论，严禁整段粘贴下属报告或原始日志），等对方调 finish_task 结单（切勿反向 create_task 交卷）。",
+				"长任务关键里程碑可用 report({ taskId, kind: \"progress\", text }) 用 1-2 句同步进展。",
 			],
 		};
 	}
@@ -55,8 +59,8 @@ function reportDocsFor(role: string | undefined, department: string | undefined)
 				"向 boss 汇报阶段进展、发现的问题或提交任务验收（kind=\"done\" + taskId）。任务做完后用 report(kind=\"done\") 交卷，等 boss 确认无误后调用 finish_task 将任务从你的状态块中移除。",
 			promptSnippet: "向 boss 汇报阶段进展(progress)、问题(blocker)或交卷验收(done)。",
 			promptGuidelines: [
-				"完成状态块 [TASKS] 中的某条 taskId 后，调用 report({ taskId, kind: \"done\", text }) 提请 boss 验收，等 boss 调 finish_task 结单。",
-				"长任务在关键里程碑主动用 kind=\"progress\" 简短同步。",
+				"完成状态块 [TASKS] 中的某条 taskId 后，调用 report({ taskId, kind: \"done\", text }) 提请 boss 验收（按角色模板控制在 300 字内，禁贴原始命令输出或大段 diff），等 boss 调 finish_task 结单。",
+				"长任务在关键里程碑主动用 kind=\"progress\" 简短同步（1-2 句）。",
 			],
 		};
 	}
@@ -66,7 +70,7 @@ function reportDocsFor(role: string | undefined, department: string | undefined)
 				`向「${dept}」部长或任务派活人汇报进展、问题或交卷验收（kind="done" + taskId）。作为 ${role}，发现重大阻断或关键架构风险时可随时传 to="boss" 越级上报。`,
 			promptSnippet: `向「${dept}」部长汇报进展/问题/交卷(done)，重大风险可传 to="boss" 越级上报。`,
 			promptGuidelines: [
-				"完成 [TASKS] 中的某条 taskId 后，调用 report({ taskId, kind: \"done\", text }) 提请验收，等上级调用 finish_task 结单。",
+				"完成 [TASKS] 中的某条 taskId 后，调用 report({ taskId, kind: \"done\", text }) 按模板精炼提请验收（禁贴原始日志或大段代码片段），等上级调 finish_task 结单。",
 				"发现严重缺陷或需 boss 拍板的架构风险时，可传 to=\"boss\" 越级上报。",
 			],
 		};
@@ -76,8 +80,8 @@ function reportDocsFor(role: string | undefined, department: string | undefined)
 			`向「${dept}」部长汇报阶段进展、发现的问题或交卷验收（kind="done" + taskId）。平时只能报给本部门部长；仅在遇到极其严重或紧急情况（如部长失联、安全/数据损坏级风险或与 board 严重冲突）时，才允许传 to="boss" + severity="critical" + reason 越级上报（会抄送部长）。`,
 		promptSnippet: `向「${dept}」部长汇报进展/问题/交卷(done)；仅极端严重情况可 critical+reason 越级报 boss。`,
 		promptGuidelines: [
-			"完成 [TASKS] 中的某条 taskId 后，调用 report({ taskId, kind: \"done\", text }) 提交交付物，等部长验收后调用 finish_task 结单。",
-			"长任务在定位根因、完成核心改动等里程碑用 kind=\"progress\" 同步进展。",
+			"完成 [TASKS] 中的某条 taskId 后，调用 report({ taskId, kind: \"done\", text }) 按模板精炼提交交付物（控制在 300 字内，禁贴原始日志或完整 diff），等部长验收后调用 finish_task 结单。",
+			"长任务在定位根因、完成核心改动等里程碑用 kind=\"progress\" 用 1-2 句同步进展。",
 			"普通问题一律报给部长；只有极其严重的风险才用 to=\"boss\" + severity=\"critical\" + reason 越级上报。",
 		],
 	};

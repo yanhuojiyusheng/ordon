@@ -363,13 +363,13 @@ export function planContext(draft: PlanDraft | undefined, resolveOwner?: (owner:
 		lines.push(`Next: ${next.id} · ${title.text}${formatOwner(next.step.owner)}`);
 	}
 	if (rest.length > 0) {
-		lines.push(`${rest.length} other tasks omitted. Full list: get_task()`);
+		lines.push(`${rest.length} other tasks omitted. Full plan: get_task({ section: "plan" }) | Assigned: get_task()`);
 	} else if (steps.length > 0) {
-		lines.push("Full plan & tasks: get_task()");
+		lines.push('Full plan: get_task({ section: "plan" }) | Assigned: get_task()');
 	}
 	if (boundaries) {
 		const bounded = compactInline(boundaries, 240);
-		const more = bounded.truncated ? " [more: get_task()]" : "";
+		const more = bounded.truncated ? ' [more: get_task({ section: "plan" })]' : "";
 		lines.push(`Boundaries: ${bounded.text}${more}`);
 	}
 	return lines.join("\n");

@@ -1014,7 +1014,7 @@ await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个�
 		assert(!ambiguous.ok && ambiguous.message.includes("taskId"), `多隔离任务未指定编号应拒绝返工：${JSON.stringify(ambiguous)}`);
 		assert(rt.assignedTasksOf("w1").every((r) => r.state === "pending_review"), "被拒后两条任务均应保持 pending_review");
 
-		// 2) 明确写明第二个任务编号：只重新激活 t2，并切进 wt2 执行。
+		// 2) 正文中写明第二个任务编号：只重新激活 t2，并切进 wt2 执行。
 		const rework = await rt.sendTalk("boss", "w1", `请针对 ${t2.taskId} 补写 round3.txt`);
 		assert(rework.ok, `指定 t2 编号的返工应成功：${JSON.stringify(rework)}`);
 		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "t1 不应被误激活");
@@ -1024,6 +1024,22 @@ await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个�
 		assert(existsSync(join(wt2.path, "round3.txt")), "返工改动必须落在 wt2");
 		assert(!existsSync(join(wt1.path, "round3.txt")), "返工改动绝不能写进 wt1");
 		assert(!existsSync(join(dir, "round3.txt")), "返工改动绝不能写进主目录");
+
+		// 3) 显式传 taskId 参数（正文不写编号）：精准激活 t1 并切进 wt1，同时拦截目标错配与不存在的工单。
+		const wrongTarget = await rt.sendTalk("boss", "w2", "顺手改一下", t1.taskId);
+		assert(!wrongTarget.ok && wrongTarget.message.includes("w1"), `显式 taskId 与 target 不符应拒绝：${JSON.stringify(wrongTarget)}`);
+		const missingId = await rt.sendTalk("boss", "w1", "返工已不存在的工单", "t-missing-999");
+		assert(!missingId.ok && missingId.message.includes("t-missing-999"), `不存在或已结单的显式 taskId 应拒绝：${JSON.stringify(missingId)}`);
+
+		const explicitRework = await rt.sendTalk("boss", "w1", "补写 round4.txt", t1.taskId);
+		assert(explicitRework.ok, `显式传 taskId 的返工应成功：${JSON.stringify(explicitRework)}`);
+		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state === "pending_review", "显式返工 t1 时 t2 应保持 pending_review");
+		await rt.settlePending(3000);
+		assert(
+			observed.length === 4 && observed[3].memberDir === wt1.path && observed[3].prompt.includes(`(task ${t1.taskId})`),
+			`显式 taskId 返工必须切入 wt1 并在消息头附带 taskId：${JSON.stringify(observed[3])}`,
+		);
+		assert(existsSync(join(wt1.path, "round4.txt")) && !existsSync(join(wt2.path, "round4.txt")), "显式返工改动必须只落在 wt1");
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -1240,22 +1256,34 @@ await check("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态�
 			`推进后游标应移到 step-2/step-3：\n${s2.state}`);
 		assert(s2.scope !== s1.scope, "推进步骤后 scope 应变化以触发重锚");
 
-		// 3) 派一条成员工单并完工进入 pending_review：boss 状态块保持缓存稳定（不重锚），实时待验收由 get_task() 拉取
-		const t1 = await rt.createTask("阿岩", "检查边界条件");
+		// 3) 派一条带选填契约的成员工单并完工进入 pending_review：boss 状态块保持缓存稳定（不重锚），实时待验收由 get_task() 拉取
+		const t1 = await rt.createTask("阿岩", "检查边界条件", undefined, undefined, { files: ["src/index.ts:12"], verify: "pnpm unit" });
 		await rt.settlePending(2000);
 		const s3 = rt.stewardState();
 		assert(s3.scope === s2.scope && s3.state === s2.state, `成员工单进入 pending_review 不应击穿 boss 状态块缓存：\n${s3.state}`);
 
-		// 4) get_task() 拉取全员实时状态 + 完整计划 + 工单列表，及按 taskId 查单条详情
-		const fullAll = rt.getTaskText();
-		assert(fullAll.includes("[TEAM STATUS]") && fullAll.includes(`pending_review: ${t1.taskId}`),
-			`get_task() 应返回全员实时状态与待验收工单：\n${fullAll}`);
+		// 4) 已确认计划下 get_task() 默认返回 assigned（全员实时状态 + 纯 goal 工单摘要），传 section="plan"/"all" 拉完整计划，传 taskId 查完整详情
+		const defaultAssigned = rt.getTaskText();
+		assert(defaultAssigned.includes("[TEAM STATUS]") && defaultAssigned.includes(`pending_review: ${t1.taskId}`),
+			`get_task() 默认应返回全员实时状态与待验收工单：\n${defaultAssigned}`);
+		assert(
+			!defaultAssigned.includes("[PLAN TASKS") && defaultAssigned.includes('get_task({ section: "plan" })')
+				&& defaultAssigned.includes("检查边界条件") && !defaultAssigned.includes("- files:") && !defaultAssigned.includes("- verify:"),
+			`get_task() 默认不应重复刷出整份计划，且列表摘要只保留纯 goal：\n${defaultAssigned}`,
+		);
+		const fullAll = rt.getTaskText({ section: "all" });
 		assert(fullAll.includes("[x] step-1") && fullAll.includes("[ ] step-4 · 全量单测") && fullAll.includes(t1.taskId),
-			`get_task() 应返回完整步骤与成员工单：\n${fullAll}`);
+			`get_task({ section: "all" }) 应返回完整步骤与成员工单：\n${fullAll}`);
+		const planOnly = rt.getTaskText({ section: "plan" });
+		assert(planOnly.includes("[x] step-1") && !planOnly.includes("[ASSIGNED TASKS"), `get_task({ section: "plan" }) 应仅返回完整计划：\n${planOnly}`);
 		const step2Detail = rt.getTaskText({ taskId: "step-2" });
 		assert(step2Detail.includes("[TASK step-2]") && step2Detail.includes("boss 和成员都可拉完整列表"), `get_task(step-2) 应返回单步详情：\n${step2Detail}`);
 		const memberTaskDetail = rt.getTaskText({ taskId: t1.taskId });
-		assert(memberTaskDetail.includes(`[TASK ${t1.taskId}]`) && memberTaskDetail.includes("检查边界条件"), `get_task(t1) 应返回成员工单详情：\n${memberTaskDetail}`);
+		assert(
+			memberTaskDetail.includes(`[TASK ${t1.taskId}]`) && memberTaskDetail.includes("检查边界条件")
+				&& memberTaskDetail.includes("- files: src/index.ts:12") && memberTaskDetail.includes("- verify: pnpm unit"),
+			`get_task(t1) 单条详情仍应保留完整契约字段：\n${memberTaskDetail}`,
+		);
 
 		// 5) 姓名（codename）查找：writeNotes 与 fire 直接传中文姓名生效
 		const notePath = rt.writeNotes("阿岩", "交接笔记内容");

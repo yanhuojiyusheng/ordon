@@ -343,6 +343,14 @@ await check("工具详情：压成一行人话（否则面板只有 `bash` 两�
 		describeTool("worktree", { action: "merge", taskId: "T-12" }) === "worktree merge T-12",
 		describeTool("worktree", { action: "merge", taskId: "T-12" }),
 	);
+	assert(
+		describeTool("talk", { target: "w1", taskId: "T-9", text: "补一行测试" }) === "talk → w1 (T-9): 补一行测试",
+		describeTool("talk", { target: "w1", taskId: "T-9", text: "补一行测试" }),
+	);
+	assert(
+		describeTool("talk", { target: "w1", text: "收到" }) === "talk → w1: 收到",
+		describeTool("talk", { target: "w1", text: "收到" }),
+	);
 });
 
 await check("聚焦：switch 后保留段落和代码缩进，工具开始后不重复输出", async () => {

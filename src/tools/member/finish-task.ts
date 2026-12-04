@@ -9,7 +9,7 @@ const parameters = Type.Object({
 			description: "结单状态：done（默认，验收通过）或 cancelled（取消作废）",
 		}),
 	),
-	summary: Type.Optional(Type.String({ description: "可选：简短验收结论或结单说明" })),
+	summary: Type.Optional(Type.String({ description: "[选填] 一句话结单备注；常规验收直接留空（勿重复粘贴下属报告）" })),
 });
 
 export function createMemberFinishTaskTool(generation: number, emit: EmitMemberEvent) {
@@ -22,7 +22,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 		promptSnippet: "验收通过或作废你自己派出的 taskId，从对方状态块中移除该任务。",
 		promptGuidelines: [
 			"下属或其他部长通过 report(kind=\"done\") 提交验收且你核对无误后，调用 finish_task({ taskId }) 正式结单。",
-			"如验收不通过需返工，不要调用 finish_task，直接用 talk 打回让其在原任务下继续修改。",
+			"如验收不通过需返工，不要调用 finish_task，直接用 talk（可传 taskId）打回让其在原任务下继续修改。",
 			"finish_task 结单后如果提示该任务的 worktree 已无效（如无改动、已合并或任务已取消不再需要），请及时调 worktree({ action: \"drop\", taskId }) 或 worktree({ action: \"prune\" }) 清理本部门的无效 worktree。",
 		],
 		parameters,

@@ -4,8 +4,9 @@ import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	target: Type.String({ description: "对话对象成员名（name 或 codename）；boss 可以 talk 团队中的所有人" }),
-	text: Type.String({ description: "要说的话（提醒、追问、沟通细节或打回修改意见；若对方有多个任务且含隔离 worktree，打回返工请在正文中写明目标 taskId）" }),
+	target: Type.String({ description: "[必填] 接收人（name 或 codename）；boss 可以 talk 团队中的所有人" }),
+	text: Type.String({ minLength: 1, description: "[必填] 对话内容或增量修改点（禁重复前文）" }),
+	taskId: Type.Optional(Type.String({ description: "[选填] 打回返工或针对特定工单沟通时指定目标 taskId；日常沟通留空" })),
 });
 
 type TalkDetails =
@@ -21,14 +22,14 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		promptSnippet: "向任意成员发送非阻塞对话/提醒/打回意见（不建工单，立刻唤醒）。",
 		promptGuidelines: [
 			"talk 只用于对话、追问、提醒或打回修改；正式派活建工单请用 create_task。",
-			"打回返工时，若目标成员名下有多个待跟进任务且含隔离 worktree，务必在 text 中写明具体 taskId（单次 talk 勿同时返工多个隔离任务）。",
+			"打回返工时建议显式传 taskId（单次 talk 勿同时返工多个隔离任务）；只写本轮增量修改点，不重复前文。",
 			"boss 可以 talk 团队里的所有人。",
 		],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			try {
-				const result = await runtime.sendTalk("boss", params.target, params.text);
+				const result = await runtime.sendTalk("boss", params.target, params.text, params.taskId);
 				if (!result.ok) {
 					return {
 						content: [{ type: "text", text: result.message }],

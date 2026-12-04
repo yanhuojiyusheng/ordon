@@ -3,8 +3,9 @@ import { Type } from "typebox";
 import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ description: "对话对象名（name、codename，或在允许时填 \"boss\"）" }),
-	text: Type.String({ description: "要发送的对话内容（提醒、沟通细节、追问或打回修改意见；打回含隔离 worktree 的多任务成员时请在正文中写明目标 taskId）" }),
+	target: Type.String({ description: "[必填] 接收人（name、codename，或在允许时填 \"boss\"）" }),
+	text: Type.String({ minLength: 1, description: "[必填] 对话内容或增量修改点（禁重复前文）" }),
+	taskId: Type.Optional(Type.String({ description: "[选填] 打回返工或针对特定工单沟通时指定目标 taskId；日常沟通留空" })),
 });
 
 function talkDocsFor(role: string | undefined, department: string | undefined): {
@@ -17,10 +18,10 @@ function talkDocsFor(role: string | undefined, department: string | undefined): 
 		return {
 			description:
 				"日常对话、协作交流、提醒或打回修改（不建新任务，不阻塞队列，立刻唤醒对方）。作为部长，你只能 talk 给：boss、本部门成员、以及其他部门的现任部长；禁止越权 talk 外部门普通成员。正式派活请用 create_task。",
-			promptSnippet: "向 boss、本部门成员或其他部门部长发送非阻塞对话（不建工单）。",
+			promptSnippet: "向 boss、本部门成员或其他部门部长发送非阻塞对话或传 taskId 打回返工。",
 			promptGuidelines: [
 				"talk 只用于日常沟通、提醒、协作确认或打回修改；需要追踪交付与验收的正式派活请用 create_task。",
-				"打回下属返工时，若对方名下有多个待跟进任务且含隔离 worktree，务必在 text 中写明具体 taskId（单次 talk 勿同时返工多个隔离任务）。",
+				"打回下属返工时建议显式传 taskId（单次 talk 勿同时返工多个隔离任务），text 只写本轮增量修改点。",
 				"可 talk 范围：boss、本部门全员、其他部门现任部长。",
 			],
 		};
@@ -66,6 +67,7 @@ export function createTalkTool(
 		async execute(_id, params) {
 			const target = String(params.target ?? "").trim();
 			const text = String(params.text ?? "").trim();
+			const taskId = params.taskId?.trim() || undefined;
 			if (!target) return refused("talk 的 target 不能为空");
 			if (!text) return refused("talk 的 text 不能为空");
 			const requestId = nextRequestId("talk");
@@ -75,6 +77,7 @@ export function createTalkTool(
 				generation,
 				target,
 				text,
+				...(taskId ? { taskId } : {}),
 			})) {
 				return refused("前台没接住这条 talk（连接已断），等它回来再试。");
 			}

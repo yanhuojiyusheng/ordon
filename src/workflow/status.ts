@@ -82,8 +82,10 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		case "talk": {
 			const target = pick("target");
+			const taskId = pick("taskId");
 			const body = pick("text", "task");
-			detail = [target ? `→ ${target}` : undefined, body].filter(Boolean).join(": ") || undefined;
+			const head = [target ? `→ ${target}` : undefined, taskId ? `(${taskId})` : undefined].filter(Boolean).join(" ");
+			detail = [head || undefined, body].filter(Boolean).join(": ") || undefined;
 			break;
 		}
 		case "finish_task": {

@@ -6,7 +6,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
-import { findFileOverlaps } from "./brief.js";
+import { extractTaskGoal, findFileOverlaps } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, usageDelta } from "./metrics.js";
@@ -356,10 +356,11 @@ export class TaskController {
 		return resumed;
 	}
 
-	async sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult> {
+	async sendTalk(from: string, targetRaw: string, text: string, taskIdRaw?: string): Promise<SendTalkResult> {
 		this.host.reload();
 		if (!hasVisibleText(text)) return { ok: false, message: "talk 内容不能为空" };
 		const cleanText = text.trim();
+		const explicitTaskId = taskIdRaw?.trim() || undefined;
 		const verdict = authorize(this.host.team, { from, action: "talk", target: targetRaw });
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "talk refused" };
 
@@ -372,9 +373,11 @@ export class TaskController {
 				to: "boss",
 				toLabel: "boss",
 				messageKind: "talk",
+				...(explicitTaskId ? { taskId: explicitTaskId } : {}),
 				summary: cleanText,
 			});
-			this.host.announceToBoss(`[talk from ${fromLabel}]\n${cleanText}`, false);
+			const taskTag = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
+			this.host.announceToBoss(`[talk from ${fromLabel}]${taskTag}\n${cleanText}`, false);
 			return { ok: true, target: "boss", codename: "boss", message: "已将对话发送给 boss。" };
 		}
 
@@ -385,6 +388,23 @@ export class TaskController {
 			return { ok: false, message: "团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再向成员发消息。" };
 		}
 
+		if (explicitTaskId) {
+			this.reloadAssignedTasks();
+			const recordById = this.host.assignedTasks.get(explicitTaskId);
+			if (recordById && recordById.target !== target.name) {
+				return {
+					ok: false,
+					message: `任务 ${explicitTaskId} 的负责人是 ${this.host.codenameOf(recordById.target)}(${recordById.target})，不是 ${target.codename}(${target.name})，消息未发出。`,
+				};
+			}
+			if (!recordById && (from === "boss" || this.host.team.members[from]?.role === "manager")) {
+				return {
+					ok: false,
+					message: `任务 ${explicitTaskId} 不存在或已结单，返工消息未发出；若只需日常沟通请去掉 taskId。`,
+				};
+			}
+		}
+
 		const ownTasks = this.assignedTasksOf(target.name).filter(
 			(rec) => rec.assigner === from && (rec.state === "pending_review" || rec.state === "active"),
 		);
@@ -392,11 +412,15 @@ export class TaskController {
 			const wt = this.host.worktreeOf(rec.taskId);
 			return wt && existsSync(wt.path) ? { rec, wt } : undefined;
 		};
-		const mentioned = ownTasks.filter(
+		const textMentioned = ownTasks.filter(
 			(rec) =>
 				mentionsIdentifier(cleanText, rec.taskId) ||
 				(rec.worktreeBranch ? mentionsIdentifier(cleanText, rec.worktreeBranch) : false),
 		);
+		const explicitOwn = explicitTaskId ? ownTasks.find((rec) => rec.taskId === explicitTaskId) : undefined;
+		const mentioned = explicitOwn
+			? [explicitOwn, ...textMentioned.filter((rec) => rec.taskId !== explicitOwn.taskId)]
+			: textMentioned;
 
 		// 存量孤儿：账本 `state` 停在 active，但它背后那一个回合其实已经失败收尾了。
 		// 三段同时成立才算孤儿：报告是 `failed`、本进程没有它的在途登记、tasks.json 里没有它的未结条目。
@@ -444,7 +468,7 @@ export class TaskController {
 				const ids = scope.map((rec) => rec.taskId).join("、");
 				return {
 					ok: false,
-					message: `${target.codename}(${target.name}) 当前有多个待跟进任务（${ids}）且含隔离 worktree，请在 talk 正文中写明具体 taskId 再打回返工，避免写错 worktree。`,
+					message: `${target.codename}(${target.name}) 当前有多个待跟进任务（${ids}）且含隔离 worktree，请传入 taskId（或在 talk 正文中写明具体 taskId）再打回返工，避免写错 worktree。`,
 				};
 			}
 			// 只有失败孤儿会被重派（真 active 不重排，否则会重复入队）；无需指名时同样受上面的歧义保护约束。
@@ -456,7 +480,8 @@ export class TaskController {
 			worktreeCandidate = scopeWts[0];
 		}
 
-		const talkMessage = `[talk from ${fromLabel}]\n${cleanText}`;
+		const talkTaskHeader = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
+		const talkMessage = `[talk from ${fromLabel}]${talkTaskHeader}\n${cleanText}`;
 		const sessionId = this.host.options.sessionId;
 		// 一次锁内持久化：激活返工所需的 `active`/`reportedDone`/`generation`/`run`（含 `priorReportKey`）
 		// 必须与「这条返工要跑什么」一起写进同一个账本事务，落盘成功之后才发消息、才挂内存队列。
@@ -785,6 +810,7 @@ export class TaskController {
 			to: target.name,
 			toLabel: target.codename,
 			messageKind: "talk",
+			...(explicitTaskId ? { taskId: explicitTaskId } : {}),
 			summary: cleanText,
 		});
 
@@ -1120,7 +1146,8 @@ export class TaskController {
 			return `找不到任务或计划步骤：${cleanId}`;
 		}
 
-		const section = options.section ?? "all";
+		const hasDraft = Boolean(this.host.planState.draft);
+		const section = options.section ?? (hasDraft ? "assigned" : "all");
 		const parts: string[] = [];
 		if (section === "all" || section === "plan") {
 			parts.push(renderFullPlanDetail(this.host.planState.draft, resolveOwner, this.host.planState.task));
@@ -1157,11 +1184,14 @@ export class TaskController {
 				const lines = [`[ASSIGNED TASKS ${assigned.length}]`];
 				for (const rec of assigned) {
 					const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
-					const summary = rec.text.replace(/\s+/g, " ").trim();
+					const summary = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
 					const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
 					lines.push(`- ${rec.taskId} [${rec.state}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${wt} · ${short}`);
 				}
 				parts.push(lines.join("\n"));
+			}
+			if (section === "assigned" && options.section === undefined && hasDraft) {
+				parts.push('完整编制计划：get_task({ section: "plan" })');
 			}
 		}
 		return parts.join("\n\n");

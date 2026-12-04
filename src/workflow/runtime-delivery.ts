@@ -610,7 +610,7 @@ export class DeliveryController {
 	async handleMemberTalk(actor: MemberIdentity, event: TalkEvent): Promise<void> {
 		const sender = this.host.reload().members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
-		const result = await this.host.sendTalk(actor.name, event.target, event.text);
+		const result = await this.host.sendTalk(actor.name, event.target, event.text, event.taskId);
 		if (!result.ok) {
 			await this.replyToManager(actor, result.message);
 		}

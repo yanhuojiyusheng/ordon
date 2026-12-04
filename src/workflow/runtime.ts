@@ -1480,8 +1480,8 @@ export class StewardRuntime {
 		return this.createTask(target, text, assigner, source, brief);
 	}
 
-	sendTalk(from: string, targetRaw: string, text: string): Promise<SendTalkResult> {
-		return this.tasks.sendTalk(from, targetRaw, text);
+	sendTalk(from: string, targetRaw: string, text: string, taskId?: string): Promise<SendTalkResult> {
+		return this.tasks.sendTalk(from, targetRaw, text, taskId);
 	}
 
 	finishTask(

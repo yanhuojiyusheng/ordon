@@ -106,3 +106,11 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
 
 	return `${goal.trimEnd()}\n${meta.join("\n")}`;
 }
+
+const BRIEF_META_TAIL_RE = /\n(?:- (?:files|context|boundaries|verify):|\[派活契约\]|<steward-map>)[\s\S]*$/;
+
+/** 提取工单正文中的纯 `goal` 段（剥离尾随契约字段与旧版契约块），用于列表单行摘要。 */
+export function extractTaskGoal(taskText: string): string {
+	const stripped = taskText.replace(BRIEF_META_TAIL_RE, "").trim();
+	return stripped || taskText.trim();
+}
