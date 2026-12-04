@@ -1,4 +1,5 @@
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -154,6 +155,11 @@ await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写�
 	writeMemberPersona(runtime.paths, "r1", "改后的人设");
 	assert(readFileSync(file, "utf8") === "改后的人设\n", "原子替换后应读到完整新人设");
 	assert(statSync(file).ino !== inoBefore, "成员人设应通过 tmp+rename 换新 inode，而非原地覆盖");
+	// 新 inode 默认按 umask 取 0o644：用户收紧到 0o600 的人设不能被覆盖时悄悄放宽（R-15）。
+	chmodSync(file, 0o600);
+	writeMemberPersona(runtime.paths, "r1", "再改一次的人设");
+	assert(readFileSync(file, "utf8") === "再改一次的人设\n", "收紧权限后人设仍应能写回");
+	assert((statSync(file).mode & 0o777) === 0o600, `已存在的 0o600 人设写入后必须仍为 0o600，实际 ${(statSync(file).mode & 0o777).toString(8)}`);
 
 	// 人设文件变成目录/读取失败时必须回退默认，不能把每轮的提示词拼装整体打断。
 	const unreadableTeam = loadTeam(runtime.paths);

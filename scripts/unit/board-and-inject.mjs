@@ -1,7 +1,10 @@
 import {
+	chmodSync,
 	readdirSync,
+	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 } from "node:fs";
 import {
 	LiveContext,
@@ -17,7 +20,7 @@ import {
 } from "./lib/context.mjs";
 
 // ---- 黑板拼进派活文本 ----
-await check("黑板：内容非空时包在 <steward-board> 里拼到任务前面；落盘走 tmp+rename 原子替换", () => {
+await check("黑板：内容非空时包在 <steward-board> 里拼到任务前面；落盘走 tmp+rename 原子替换", async () => {
 	assert(withBoard("", "干活") === "干活", "空黑板不该拼");
 	assert(withBoard("   ", "干活") === "干活", "全空白也不该拼");
 	const out = withBoard("# 目标\n修 README\n", "改错字");
@@ -37,6 +40,37 @@ await check("黑板：内容非空时包在 <steward-board> 里拼到任务前�
 		assert(readBoard(paths) === "新黑板\n", "原子替换后应读到完整新内容");
 		assert(statSync(paths.board).ino !== before, "写黑板应通过 tmp+rename 换新 inode，而非原地覆盖");
 		assert(readdirSync(paths.root).every((name) => !name.endsWith(".tmp")), "不应残留临时文件");
+
+		// 新 inode 默认按 umask 取 0o644：用户手工收紧成 0o600 的黑板/账本不能被悄悄放宽（R-15）。
+		chmodSync(paths.board, 0o600);
+		writeBoard(paths, "收紧后\n");
+		assert(readBoard(paths) === "收紧后\n", "收紧权限后仍应能写入");
+		assert((statSync(paths.board).mode & 0o777) === 0o600, `已存在的 0o600 黑板写入后必须仍为 0o600，实际 ${(statSync(paths.board).mode & 0o777).toString(8)}`);
+
+		const { writeJsonAtomic } = await load("team/team.js");
+		const jsonPath = `${paths.root}/team.json`;
+		writeJsonAtomic(jsonPath, { a: 1 });
+		// 新建文件行为不变：跟随 umask 默认权限，不强行写死某个 mode。
+		assert((statSync(jsonPath).mode & 0o777) === (0o666 & ~process.umask()), `新建 JSON 应跟随 umask 默认权限，实际 ${(statSync(jsonPath).mode & 0o777).toString(8)}`);
+		chmodSync(jsonPath, 0o600);
+		writeJsonAtomic(jsonPath, { a: 2 });
+		assert((statSync(jsonPath).mode & 0o777) === 0o600, `已存在的 0o600 JSON 写入后必须仍为 0o600，实际 ${(statSync(jsonPath).mode & 0o777).toString(8)}`);
+
+		// 目标在写之前已不存在（含被删的 TOCTOU 窗口）也要能落盘：不能把一次正常写入变成 ENOENT 失败。
+		rmSync(jsonPath);
+		writeJsonAtomic(jsonPath, { a: 3 });
+		assert(readFileSync(jsonPath, "utf8").includes('"a": 3'), "目标文件被删后写入仍应成功");
+		assert((statSync(jsonPath).mode & 0o777) === (0o666 & ~process.umask()), "目标被删后重建应回到 umask 默认权限");
+
+		// 权限位只是副产物：chmod 失败不能把已成功的写入拖成失败。
+		// tmp 指向 /dev/null（非 root 下 chmod 必 EPERM）可稳定造出 chmod 失败路径；root 下该构造不成立。
+		if (process.getuid?.() !== 0) {
+			const { writeTempFileKeepingMode } = await load("team/team.js");
+			const devTmp = `${paths.root}/chmod-fail-tmp`;
+			symlinkSync("/dev/null", devTmp);
+			writeTempFileKeepingMode(devTmp, paths.board, "ignored");
+			rmSync(devTmp, { force: true });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

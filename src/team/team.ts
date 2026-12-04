@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
@@ -56,11 +56,37 @@ export function ensureDirs(paths: StewardPaths): string[] {
 	return warnings;
 }
 
+/**
+ * 写临时文件，并沿用目标文件已有的权限。
+ *
+ * rename 换的是新 inode，默认按 umask 取 0o644：用户手工收紧到 0o600 的黑板/账本/人设被覆盖后
+ * 等于被悄悄放宽权限（R-15）。目标已存在就带原 mode 建临时文件，再 chmod 抹平 umask 的削减；
+ * 目标本来不存在则保持现状（跟随 umask），不强行写死某个 mode。
+ */
+export function writeTempFileKeepingMode(tmp: string, target: string, data: string): void {
+	// 一次 stat 取 mode（不存在时返回 undefined，不抛错）：不能拆成 existsSync + statSync，
+	// 目标在两步之间被删掉时 statSync 会抛 ENOENT，把一次正常落盘变成失败。
+	const stats = statSync(target, { throwIfNoEntry: false });
+	if (!stats) {
+		writeFileSync(tmp, data, "utf8");
+		return;
+	}
+	const mode = stats.mode & 0o777;
+	writeFileSync(tmp, data, { encoding: "utf8", mode });
+	// mode 选项会被 umask 削减：再 chmod 一次才能逐位沿用原权限。
+	// 权限位只是副产物，写盘本身已经成功：chmod 失败（权限不足等）不得把落盘整体拖成失败。
+	try {
+		chmodSync(tmp, mode);
+	} catch {
+		// 降级为「沿用不了原权限」，由上层继续 rename。
+	}
+}
+
 /** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */
 export function writeJsonAtomic(path: string, value: unknown): void {
 	mkdirSync(dirname(path), { recursive: true });
 	const tmp = `${path}.${process.pid}.tmp`;
-	writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+	writeTempFileKeepingMode(tmp, path, `${JSON.stringify(value, null, 2)}\n`);
 	renameSync(tmp, path);
 }
 
@@ -879,7 +905,7 @@ export function writeBoard(paths: StewardPaths, content: string): string {
 	const file = boardFile(paths);
 	// 同目录临时文件 + rename：注入块每轮读黑板，直接截断写会让读者拿到半个文件。
 	const tmp = `${file}.${process.pid}.tmp`;
-	writeFileSync(tmp, content, "utf8");
+	writeTempFileKeepingMode(tmp, file, content);
 	renameSync(tmp, file);
 	return file;
 }
