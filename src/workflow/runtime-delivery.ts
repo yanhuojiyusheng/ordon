@@ -4,6 +4,7 @@ import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js"
 import { departmentOfVacated, loadHandover } from "./handover.js";
 import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { formatDuration } from "./metrics.js";
+import { clipText } from "./report.js";
 import {
 	messageFrom,
 	type DelegateEvent,
@@ -49,7 +50,7 @@ export class DeliveryController {
 		// 再把交出的合并文本塞回一条就只是 buffered（阈值 ≥ 2），内容与顺序仍然保真。
 		if (outcome.action === "steer") {
 			const again = this.host.followUpBatcher.enqueue("boss", { text: outcome.text });
-			if (again.action === "steer") this.host.options.onWarning?.(`boss 回执缓冲回填失败，已丢失：${outcome.text.slice(0, 80)}`);
+			if (again.action === "steer") this.host.options.onWarning?.(`boss 回执缓冲回填失败，已丢失：${clipText(outcome.text, 80, "")}`);
 		}
 	}
 
@@ -291,7 +292,7 @@ export class DeliveryController {
 				return ` · 计划 ${counts.done}/${counts.total}${counts.current ? `「${counts.current}」` : ""}（${age}前更新）`;
 			})();
 			const tool = status?.currentToolName ? ` · 工具 ${status.currentToolName}` : "";
-			const preview = (status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+			const preview = clipText((status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim(), 60, "");
 			const tail = preview ? ` · 最近：${preview}` : "";
 			lines.push(`- ${who} · ${taskId} · ${state} · 已耗时 ${elapsed}${planPart}${tool}${tail}`);
 		}

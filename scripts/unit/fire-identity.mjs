@@ -6,6 +6,7 @@ import {
 	check,
 	ensureDirs,
 	hireMembers,
+	load,
 	loadTeam,
 	runtimeModule,
 	saveTeam,
@@ -114,6 +115,27 @@ await check("FIRE 身份②：同名重招拿到新代次后，旧代的暂停�
 			f.runtime.hasPausedTasks() === false,
 			"旧代被摘出花名册后不该再留暂停条目（否则每次启动都会拿一条谁也对不上的快照去唤醒）",
 		);
+
+		// 归档里「任务」一行截到 400 字，且不得切出半个 emoji（裸 slice 会留孤立代理对）：R-23。
+		const { renderArchive } = await load("workflow/suspend.js");
+		const archiveMd = renderArchive({
+			version: 1,
+			name: "w1",
+			codename: "阿一",
+			role: "worker",
+			department: "core",
+			reason: "fire",
+			firedAt: Date.now(),
+			deadline: Date.now() + 60_000,
+			sessionFile: "sessions/w1.jsonl",
+			tasks: [{ text: `${"z".repeat(399)}😀尾巴`, status: "running" }],
+			reports: [],
+			summary: "",
+		});
+		const taskLine = archiveMd.split("\n").find((line) => line.startsWith("- 任务：")) ?? "";
+		const taskText = taskLine.slice("- 任务：".length);
+		assert(taskText.isWellFormed(), `归档任务行不得切出孤立代理对：${JSON.stringify(taskLine)}`);
+		assert(taskText.length <= 400, `归档任务行预算不变：${taskText.length}`);
 
 		// 同名重招：`retired` 把代次推到 2。
 		const disk = loadTeam(f.paths);

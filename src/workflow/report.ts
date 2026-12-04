@@ -42,7 +42,8 @@ export function trimLowSurrogateHead(text: string): string {
 export function clipText(text: string, budget: number, suffix = "…"): string {
 	const limit = Math.max(1, budget);
 	if (text.length <= limit) return text;
-	const keep = limit - 1;
+	// 预算按 suffix 的实际长度预留：`suffix: ""` 时不该白丢一格，省略号仍占 1 格。
+	const keep = Math.max(0, limit - suffix.length);
 	return `${trimHighSurrogateTail(text.slice(0, keep))}${suffix}`;
 }
 

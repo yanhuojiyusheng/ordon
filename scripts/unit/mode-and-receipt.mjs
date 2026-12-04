@@ -730,6 +730,18 @@ await check("等待到期快照：formatActiveProgress 与主管 wait_timeout �
 			`boss 快照应只列直属在途任务与工具：${bossSnapshot}`,
 		);
 
+		// 成员预览同样要截在预算内且不切出半个 emoji（裸 slice 会留下孤立代理对）：R-23。
+		emit("w2", { kind: "text_delta", text: `${"y".repeat(59)}👩‍💻尾巴`, generation: 1 });
+		const longPreview = runtime.formatActiveProgress("boss").split("\n").find((line) => line.includes("最近：")) ?? "";
+		const previewText = longPreview.split("最近：")[1] ?? "";
+		assert(previewText.isWellFormed(), `成员预览不得切出孤立代理对：${JSON.stringify(previewText)}`);
+		assert(previewText.length <= 60, `成员预览预算不变：${previewText.length}`);
+
+		// suffix 为空时预算不该白丢一格：clipText 按 suffix 实际长度预留（R-23 复审补洞）。
+		const { clipText } = await load("workflow/report.js");
+		assert(clipText("x".repeat(50), 10, "").length === 10, `suffix 为空仍须按预算计长：${clipText("x".repeat(50), 10, "").length}`);
+		assert(clipText("x".repeat(50), 10).length === 10, `省略号仍占 1 格：${clipText("x".repeat(50), 10).length}`);
+
 		// 主管普通 wait（无 mode=all 屏障）到期时，也应收到下属的实时进度快照。
 		emit("m1", { kind: "wait_timeout", generation: 1 });
 		await new Promise((resolve) => setTimeout(resolve, 30));

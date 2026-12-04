@@ -4,6 +4,7 @@ import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
 import { memberSessionFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
+import { clipText } from "./report.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
 /**
@@ -231,7 +232,8 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 	}
 	if (!detail) return tool;
-	return `${tool} ${collapseWhitespace(detail).slice(0, TOOL_DETAIL_MAX)}`;
+	// 面板一行放不下太多：换 clipText 是为了不切断代理对（裸 slice 会留下半个 emoji）。
+	return `${tool} ${clipText(collapseWhitespace(detail), TOOL_DETAIL_MAX, "")}`;
 }
 
 /** 工具详情最多多少个字（面板一行放不下太多）。 */

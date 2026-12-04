@@ -333,6 +333,10 @@ await check("工具详情：压成一行人话（否则面板只有 `bash` 两�
 		describeTool("update_task", { taskId: "t-12", goal: "补充单测" }) === "update_task t-12: 补充单测",
 		describeTool("update_task", { taskId: "t-12", goal: "补充单测" }),
 	);
+	// 详情截断不能切出半个代理对（裸 slice 会留下孤立 high surrogate）：R-23。
+	const cut = describeTool("bash", { command: `${"x".repeat(59)}😀尾巴` });
+	assert(cut.isWellFormed(), `工具详情不得切出孤立代理对：${JSON.stringify(cut)}`);
+	assert(cut.length <= "bash ".length + 60, `工具详情预算不变：${cut.length}`);
 });
 
 await check("状态条与聚焦视图：展示 boss [k/N]、成员 k/N、空闲步骤名回退及聚焦步骤树", () => {

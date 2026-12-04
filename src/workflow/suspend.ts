@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertSafeName, type StewardPaths } from "../project/paths.js";
 import type { Member } from "../team/types.js";
+import { clipText } from "./report.js";
 
 /**
  * 暂离（解雇 / 部门解散）的归档。
@@ -84,7 +85,7 @@ export function readReportDigest(path: string): { status?: string; result?: stri
 function renderTask(task: ArchiveTask, index: number): string {
 	const head = `### ${index + 1}. ${task.status === "running" ? "【跑着的时候被停下】" : task.status === "queued" ? "【排队中，没开始】" : task.status === "failed" ? "【已失败】" : "【已完成】"}${task.taskId ? ` \`${task.taskId}\`` : ""}`;
 	const lines = [head, ""];
-	lines.push(`- 任务：${task.text.replace(/\n/g, " ").slice(0, 400)}`);
+	lines.push(`- 任务：${clipText(task.text.replace(/\n/g, " "), 400, "")}`);
 	if (task.report) lines.push(`- 报告：${task.report}`);
 	if (task.note) lines.push(`- 备注：${task.note}`);
 	return lines.join("\n");
