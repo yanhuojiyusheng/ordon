@@ -45,8 +45,15 @@ export const { LiveContext } = await load("extension/retention.js");
 export const { rule } = await load("tui/frame.js");
 export const { FOCUS_WINDOW_ROWS } = focusLogModule;
 export const { displayWidth } = statusModule;
-export const planModule = await load("workflow/plan.js");
-export const { normalizeDraft, validateDraft, renderPlanMarkdown, renderPlanConfirmation, planContext, planTitle } = planModule;
+export const taskPlanModule = await load("workflow/task-plan.js");
+export const {
+	validatePlanInput,
+	planCounts,
+	formatPlanReceipt,
+	renderPlanTreeLines,
+	renderPlanMarkdownSection,
+	normalizeStoredPlan,
+} = taskPlanModule;
 export const uiModule = await load("tui/ui.js");
 export const { cleanGhost } = uiModule;
 export const { visibleWidth, sliceByColumn } = await import("@earendil-works/pi-tui");

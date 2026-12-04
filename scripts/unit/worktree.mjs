@@ -27,6 +27,7 @@ import {
 	freshProject,
 	freshRepo,
 	handoverModule,
+	hireApproved,
 	hireMembers,
 	hostModule,
 	load,
@@ -1194,10 +1195,6 @@ await check("worktree：boss worktree 工具支持 list/show/merge/drop 与草�
 	const dir = freshRepo("wt-boss-tool");
 	const paths = stewardPaths(dir);
 	try {
-		const team = loadTeam(paths);
-		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
-		saveTeam(paths, team);
-
 		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.setTask("验收工作树");
 
@@ -1230,24 +1227,19 @@ await check("worktree：boss worktree 工具支持 list/show/merge/drop 与草�
 		const tool = createWorktreeTool(() => runtime);
 		const ctx = { cwd: dir };
 
-		// 草案期 list / show 可只读查阅，merge / drop 被门禁拦截
+		// 空团队首建期 list / show 可只读查阅，merge / drop 被门禁拦截
 		const listDraft = await tool.execute("1", { action: "list" }, undefined, undefined, ctx);
 		assert(!listDraft.isError && listDraft.content[0].text.includes("t-wt-merge") && listDraft.content[0].text.includes("t-wt-drop"), "list 应列出待验收 worktree");
 		const showDraft = await tool.execute("2", { action: "show", taskId: "t-wt-merge" }, undefined, undefined, ctx);
 		assert(!showDraft.isError && showDraft.content[0].text.includes("feature.txt"), "show 应展示差异");
 		const blockedMerge = await tool.execute("3", { action: "merge", taskId: "t-wt-merge" }, undefined, undefined, ctx);
-		assert(blockedMerge.isError && blockedMerge.details?.blocked === true, "草案期应拦截 merge");
+		assert(blockedMerge.isError && blockedMerge.details?.blocked === true, "空团队首建期应拦截 merge");
 		const blockedDrop = await tool.execute("4", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
-		assert(blockedDrop.isError && blockedDrop.details?.blocked === true, "草案期应拦截 drop");
+		assert(blockedDrop.isError && blockedDrop.details?.blocked === true, "空团队首建期应拦截 drop");
 
-		// 确认计划后 boss 可直接验收 merge 与 drop
-		const staged = runtime.stageDraft({
-			members: [],
-			steps: [{ title: "验收合并", owner: "boss", done: "合入主分支" }],
-			acceptance: "feature.txt 落入主分支",
-		});
-		assert(staged.ok, "草案应校验通过");
-		assert(runtime.confirmDraft().ok, "确认计划应成功");
+		// 首批成员入册后 boss 可直接验收 merge 与 drop
+		const hired = await hireApproved(runtime, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		assert(hired.ok, `入册应成功：${hired.message}`);
 
 		const merged = await tool.execute("5", { action: "merge", taskId: "t-wt-merge" }, undefined, undefined, ctx);
 		assert(!merged.isError && merged.details?.ok === true, `确认后 merge 应成功：${merged.content[0].text}`);

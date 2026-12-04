@@ -65,7 +65,7 @@ await check("H5：没有可接活的成员时，用户的话退回 boss（不扔
 	await runtime.sayFocused("帮我看一下 README");
 	await runtime.talk("w1", "核对文档链接");
 	await runtime.settlePending();
-	assert(runtime.stewardState()?.state.includes("planned=no"), "直聊和派活都不能把计划标成已确认");
+	assert(!runtime.stewardState()?.state.includes("tasks="), "直聊和给成员派活都不能凭空给 boss 建根任务");
 	assert(prompts[0]?.startsWith("[from user]\n新增任务 "), `直聊的首行写用户并指向状态块：${prompts[0]}`);
 	assert(prompts[1]?.startsWith("[from boss]\n新增任务 "), `boss 派活的首行写 boss：${prompts[1]}`);
 	const w1State = runtime.memberContextOf("w1").state;

@@ -27,22 +27,23 @@ await check("用量：cost 是数字（对齐 pi 的 getSessionStats().cost）",
 });
 
 // ---- 状态注入 ----
-await check("注入：空团队先出包含组队人选的编制计划", () => {
+const msg = (id) => ({ id, role: "assistant", content: [{ type: "text", text: `m${id}` }] });
+
+await check("注入：空团队提示立根任务并调 hire 提交首批雇佣申请", () => {
 	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
-	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false, phase: "drafting" });
+	const built = buildStewardState({ task: "修 README", team, statuses: [] });
 	assert(built, "空团队 + 有任务时必须注入");
 	const block = built.state;
-	assert(block.startsWith("[STEWARD ACTIVE team=0 planned=no]"), block.slice(0, 80));
+	assert(block.startsWith("[STEWARD ACTIVE team=0]"), block.slice(0, 80));
 	assert(!block.includes("task=修 README"), "头行不该再抄一遍任务（下面 [GOAL] 已经有了）");
 	assert(block.includes("[GOAL]\n修 README"), `应有纯 [GOAL] 段：${block}`);
 	assert(!block.includes("<objective>"), "不再使用 XML <objective> 标签");
-	assert(block.includes("先出编制计划") || block.includes("编制计划"), "空团队应催编制计划");
-	assert(block.includes("拟聘成员"), "空团队的计划应写清拟聘成员");
-	assert(block.includes("propose_plan"), "应指向 propose_plan 工具");
+	assert(block.includes("hire") && block.includes("首批"), `空团队应指引调 hire 提交首批雇佣申请：${block}`);
+	assert(block.includes("create_task"), `空团队应提及自建根任务：${block}`);
 	assert(block.includes("[NOW]"), "应有 NOW 段");
 });
 
-await check("注入：idle + 已有团队与在跑工单时不谎报「被拦」，草案期才说被拦", () => {
+await check("注入：已有团队全程无草案锁，未建根任务与已建根任务均准确给出指引", () => {
 	const team = {
 		version: 1,
 		createdAt: "",
@@ -65,33 +66,101 @@ await check("注入：idle + 已有团队与在跑工单时不谎报「被拦」
 		{ name: "m1", state: "running", lastEventAt: 1, taskId: "t-3" },
 	];
 
-	// idle 没有任何计划门禁（phaseBlock() 返回 undefined，create_task / hire / write 实际放行）。
-	const idle = buildStewardState({ task: "巡检", team, statuses, planned: false, phase: "idle", tasks });
-	const idleBlock = idle.state;
-	assert(!idleBlock.includes("草案期"), `idle 不该自称草案期：\n${idleBlock}`);
-	assert(!idleBlock.includes("被拦"), `idle 不该说被拦（实际放行）：\n${idleBlock}`);
-	assert(idleBlock.includes("没有在跑的计划"), `idle 应中性说明当前没有计划草案：\n${idleBlock}`);
-	assert(idleBlock.includes("已有工单继续处理") && idleBlock.includes("propose_plan"), `idle 应说明如何继续已有工单与启动新任务：\n${idleBlock}`);
+	const noRoot = buildStewardState({ task: "巡检", team, statuses, tasks });
+	const noRootBlock = noRoot.state;
+	assert(!noRootBlock.includes("草案期") && !noRootBlock.includes("被拦"), `已有团队不该再有草案锁：\n${noRootBlock}`);
+	assert(noRootBlock.startsWith("[STEWARD ACTIVE team=3]"), `未建根任务时无 tasks= 角标：\n${noRootBlock}`);
+	assert(noRootBlock.includes('target: "boss"'), `未建根任务时应指引闲聊直接回复或自建根单：\n${noRootBlock}`);
 
-	// drafting 是真草案期，仍要明确说被拦。
-	const drafting = buildStewardState({ task: "巡检", team, statuses, planned: false, phase: "drafting", tasks });
-	const draftingBlock = drafting.state;
-	assert(draftingBlock.includes("草案期") && draftingBlock.includes("被拦"), `草案期应明说被拦：\n${draftingBlock}`);
-	assert(draftingBlock.includes("propose_plan"), `草案期应指向 propose_plan：\n${draftingBlock}`);
-
-	// cancelled 分支优先，仍维持只读口径。
-	const cancelled = buildStewardState({ task: "巡检", team, statuses, planned: true, cancelled: true, phase: "cancelled", tasks });
-	assert(cancelled.state.includes("已取消") && !cancelled.state.includes("草案期"), `取消后应走取消文案：\n${cancelled.state}`);
+	const withRoot = buildStewardState({
+		task: "巡检",
+		team,
+		statuses,
+		tasks,
+		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }],
+	});
+	assert(withRoot.state.startsWith("[STEWARD ACTIVE team=3 tasks=1]"), `已建根任务时带 tasks=1：\n${withRoot.state}`);
+	assert(withRoot.state.includes("[TASKS active=1]\nCurrent: t-root") && withRoot.state.includes("update_task"), `已建根任务应包含 [TASKS] 与 update_task 指引：\n${withRoot.state}`);
 });
 
-await check("注入：idle 且空团队仍要催组队与编制计划", () => {
-	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
-	const built = buildStewardState({ task: "修 README", team, statuses: [], planned: false, phase: "idle" });
-	assert(built, "空团队 + 有任务 + idle 仍要注入");
-	const block = built.state;
-	assert(!block.includes("被拦"), `idle 空团队也不该说被拦：\n${block}`);
-	assert(block.includes("编制计划") && block.includes("拟聘成员"), `空团队仍要催组队与拟聘成员：\n${block}`);
-	assert(block.includes("propose_plan"), `空团队应指向 propose_plan：\n${block}`);
+await check("注入：零重锚红线 —— plan 更新不改变 Boss 与成员的 scope，重锚时顺带附在 Current 下方", async () => {
+	const { buildMemberState } = await load("workflow/inject.js");
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [],
+		members: {
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const bossWithoutPlan = buildStewardState({
+		task: "重构",
+		team,
+		statuses: [],
+		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "重构模块", state: "active" }],
+	});
+	const bossWithPlan = buildStewardState({
+		task: "重构",
+		team,
+		statuses: [],
+		bossTasks: [
+			{
+				taskId: "t-root",
+				assigner: "user",
+				assignerLabel: "用户",
+				text: "重构模块",
+				state: "active",
+				plan: {
+					note: "阶段一完成",
+					steps: [
+						{ title: "梳理依赖", status: "done" },
+						{ title: "实现核心", status: "in_progress" },
+					],
+					updatedAt: 100,
+				},
+			},
+		],
+	});
+	assert(bossWithPlan.scope === bossWithoutPlan.scope, `Boss 更新 plan 绝不能改变 scope：${bossWithPlan.scope} vs ${bossWithoutPlan.scope}`);
+	assert(bossWithPlan.state.includes("1/2 steps · 阶段一完成") && bossWithPlan.state.includes("● 实现核心"), "重锚生成新块时应包含未完结 Plan 树");
+
+	const live = new LiveContext();
+	const m1 = msg(1);
+	const m2 = msg(2);
+	const applied1 = live.apply("boss", [m1], bossWithoutPlan);
+	const applied2 = live.apply("boss", [m1, m2], bossWithPlan);
+	assert(
+		!live.didReanchor("boss") && applied2[1]?.content === applied1[1]?.content && applied2.at(-1) === m2,
+		"日常更新 plan 不得触发 LiveContext 重锚（块原地冻结在索引 1，不移到尾部）",
+	);
+	live.clear("boss");
+	const afterCompact = live.apply("boss", [m2], bossWithPlan);
+	assert(afterCompact.at(-1).content.includes("● 实现核心"), "压缩/重锚后新块应顺带注入最新 Plan 树");
+
+	const memberBase = buildMemberState({
+		member: team.members.w1,
+		team,
+		board: "",
+		tasks: [{ taskId: "t-sub", assigner: "boss", assignerLabel: "boss", text: "改接口", state: "active" }],
+	});
+	const memberPlanned = buildMemberState({
+		member: team.members.w1,
+		team,
+		board: "",
+		tasks: [
+			{
+				taskId: "t-sub",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "改接口",
+				state: "active",
+				plan: { steps: [{ title: "改签名", status: "in_progress" }], updatedAt: 200 },
+			},
+		],
+	});
+	assert(memberPlanned.scope === memberBase.scope, "成员更新 plan 绝不能改变 scope");
+	assert(memberPlanned.state.includes("0/1 steps") && memberPlanned.state.includes("● 改签名"), "成员重锚时应在 Current 下方附 Plan 树");
 });
 
 await check("注入：没事可说时返回 undefined（不注入）", () => {
@@ -122,9 +191,10 @@ await check("注入：有人有任务时只列稳定编制，不含实时工具�
 		{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "edit README.md", currentToolName: "edit", taskId: "t-1" },
 	];
 	const tasks = new Map([["t-1", "把 README 里的错字改掉"]]);
-	const built = buildStewardState({ task: "修错字", team, statuses, board: "# 目标\n别碰代码", planned: true, tasks });
+	const bossTasks = [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "修错字", state: "active" }];
+	const built = buildStewardState({ task: "修错字", team, statuses, board: "# 目标\n别碰代码", bossTasks, tasks });
 	const block = built.state;
-	assert(block.startsWith("[STEWARD ACTIVE team=2 planned=yes]"), `头行应只含慢变标记：${block.slice(0, 80)}`);
+	assert(block.startsWith("[STEWARD ACTIVE team=2 tasks=1]"), `头行应只含慢变标记：${block.slice(0, 80)}`);
 	assert(!block.includes("running="), `头行不应带高频 running= 计数：${block}`);
 	assert(block.includes("docs: 老周(manager) · 阿岩(worker)") && !block.includes("阿岩(w1)"), `TEAM 行应按部门稳定列出姓名+角色（部长在前）：${block}`);
 	assert(!block.includes("正在 edit") && !block.includes("README.md"), `注入块不该含实时工具名或参数：${block}`);
@@ -137,7 +207,7 @@ await check("注入：有人有任务时只列稳定编制，不含实时工具�
 		team,
 		statuses: [{ name: "w1", state: "waiting", lastEventAt: Date.now(), taskId: "t-2", note: "last task failed: no settle within 900s" }],
 		board: "# 目标\n别碰代码",
-		planned: true,
+		bossTasks,
 		tasks: new Map([["t-2", "另一条活"]]),
 		pendingReview: new Map([["w1", ["t-1"]]]),
 	});
@@ -174,8 +244,6 @@ await check("注入：载荷转义防提前闭合标签", () => {
 });
 
 // ---- 保留副本：一块、一个位置、一个 run 内冻结 ----
-const msg = (id) => ({ id, role: "assistant", content: [{ type: "text", text: `m${id}` }] });
-
 await check("保留：同一轮里块固定在原位，不跟到尾部", () => {
 	const live = new LiveContext();
 	const fresh = { state: "BLOCK", scope: "s1" };

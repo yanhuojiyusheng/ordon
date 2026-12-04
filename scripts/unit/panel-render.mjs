@@ -351,6 +351,83 @@ await check("工具详情：压成一行人话（否则面板只有 `bash` 两�
 		describeTool("talk", { target: "w1", text: "收到" }) === "talk → w1: 收到",
 		describeTool("talk", { target: "w1", text: "收到" }),
 	);
+	assert(
+		describeTool("plan", {
+			steps: [
+				{ title: "读代码", status: "done" },
+				{ title: "改逻辑", status: "in_progress" },
+				{ title: "跑单测", status: "pending" },
+			],
+		}) === "plan 1/3 · 改逻辑",
+		describeTool("plan", {
+			steps: [
+				{ title: "读代码", status: "done" },
+				{ title: "改逻辑", status: "in_progress" },
+				{ title: "跑单测", status: "pending" },
+			],
+		}),
+	);
+	assert(
+		describeTool("update_task", { taskId: "t-12", goal: "补充单测" }) === "update_task t-12: 补充单测",
+		describeTool("update_task", { taskId: "t-12", goal: "补充单测" }),
+	);
+});
+
+await check("状态条与聚焦视图：展示 boss [k/N]、成员 k/N、空闲步骤名回退及聚焦步骤树", () => {
+	const bossPlan = {
+		note: "统筹两步走",
+		steps: [
+			{ title: "立项", status: "done" },
+			{ title: "验收", status: "in_progress" },
+		],
+		updatedAt: 1000,
+	};
+	const memberPlan = {
+		note: "定位核心逻辑",
+		steps: [
+			{ title: "读配置", status: "done" },
+			{ title: "修补分支", status: "in_progress" },
+			{ title: "验证回归", status: "pending" },
+		],
+		updatedAt: 2000,
+	};
+	const rows = [
+		runRow("w1", "顾远", {
+			state: "idle",
+			planDone: 1,
+			planTotal: 3,
+			planCurrent: "修补分支",
+			plan: memberPlan,
+		}),
+	];
+	const panel = new PanelForTest(
+		{
+			lines: () => rows,
+			focus: undefined,
+			bossActivePlan: () => ({ taskId: "t-root", plan: bossPlan }),
+		},
+		themeOfTest,
+	);
+	const bossLines = panel.render(100);
+	assert(bossLines[0].includes("对话对象 boss [1/2]"), `Boss 顶栏应显示 [k/N]：${bossLines[0]}`);
+	assert(bossLines[1].includes("顾远 · worker · idle · 1/3"), `成员行应显示 k/N 进度：${bossLines[1]}`);
+	assert(bossLines[1].endsWith("● 修补分支"), `空闲无流式预览时右侧应回退展示当前 ● 步骤名：${bossLines[1]}`);
+
+	const focusedPanel = new PanelForTest(
+		{
+			lines: () => rows,
+			focus: "w1",
+		},
+		themeOfTest,
+	);
+	const focusLines = focusedPanel.render(100).join("\n");
+	assert(
+		focusLines.includes("1/3 steps · 定位核心逻辑") &&
+			focusLines.includes("└ ✓ 读配置") &&
+			focusLines.includes("● 修补分支") &&
+			focusLines.includes("○ 验证回归"),
+		`/steward switch 聚焦视图应渲染紧凑三态步骤树：\n${focusLines}`,
+	);
 });
 
 await check("聚焦：switch 后保留段落和代码缩进，工具开始后不重复输出", async () => {

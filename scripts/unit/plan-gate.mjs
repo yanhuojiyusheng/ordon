@@ -27,37 +27,39 @@ import {
 	stewardPaths,
 } from "./lib/context.mjs";
 
-// ---------------------------------------------------------------- 先调研再计划 + 确认后自干
-await check("门禁：草案期连 write/edit 也被拦，确认后放行", async () => {
+// ---------------------------------------------------------------- 空团队只读门禁 + 批准后自干
+await check("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后放行，后续任务零门禁", async () => {
 	const { dir } = freshProject("gate-edit");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
 	// 没接活：不拦（零散问答不该被门禁卡住）。
 	assert(runtime.blockedFromEditing() === undefined, "还没接活时不该拦改文件");
 	assert(runtime.canEditFiles(), "还没接活时可以直接改文件");
 	runtime.setTask("修 README 的错字");
-	assert(runtime.draftPhase === "drafting", "接活后应进草案期");
 	const blocked = runtime.blockedFromEditing() ?? "";
-	assert(/草案期/.test(blocked), `草案期应拦改文件：${blocked}`);
+	assert(/团队还是空的|首批/.test(blocked), `空团队接活后应拦改文件并引导组队：${blocked}`);
 	assert(/write \/ edit/.test(blocked) || /只读命令/.test(blocked), "拦截文案要点名怎么调研（否则 boss 只会重试 bash）");
-	assert(!runtime.canEditFiles(), "草案期 canEditFiles 必须是 false");
-	// 交草案但还没确认：仍然拦（确认前不让动手）。
-	runtime.stageDraft({ members: [{ name: "w1", codename: "阿岩", responsibility: "改 README" }], steps: [{ title: "改", owner: "w1" }] });
-	assert(runtime.blockedFromEditing() !== undefined, "只交草案还没确认时仍应拦改文件");
-	const applied = runtime.confirmDraft();
-	assert(applied.ok, `确认失败：${applied.ok ? "" : applied.message}`);
-	// 计划确认只是「可以照这个计划干」，首批成员没入册之前仍然不许动手。
-	assert(/团队还是空的|首批/.test(runtime.blockedFromEditing() ?? ""), "确认后仍要先组队，不能直接开工");
-	assert(!runtime.canEditFiles(), "首批未入册时 canEditFiles 必须是 false");
+	assert(!runtime.canEditFiles(), "空团队未组队时 canEditFiles 必须是 false");
+
+	// Boss 自建根任务并调用 plan：允许立项自驱，但在首批成员入册前仍拦改文件。
+	const rootTask = await runtime.createTask("boss", "修 README 的错字");
+	runtime.updatePlan("boss", {
+		steps: [
+			{ title: "只读核对 README", status: "in_progress" },
+			{ title: "组队修复并验收", status: "pending" },
+		],
+	});
+	assert(rootTask.taskId && !runtime.canEditFiles(), "首批未入册时自建根任务仍保持写文件拦截");
+
 	await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	assert(runtime.blockedFromEditing() !== undefined, "等审批期间仍然不许改文件");
 	assert((await runtime.approveHire()).ok, "批准后应当入册");
 	assert(runtime.blockedFromEditing() === undefined, "首批入册后应放行改文件");
 	assert(runtime.canEditFiles(), "首批入册后 canEditFiles 必须是 true");
-	// 取消是终态：同样拦。
+
+	// 团队已组建后开启下一项新任务：全程零弹窗、无草案锁拦截。
 	runtime.setTask("再来一次");
-	runtime.stageDraft({ steps: [{ title: "重新想" }] });
-	runtime.cancelDraft();
-	assert(/取消/.test(runtime.blockedFromEditing() ?? ""), "取消后仍应拦改文件");
+	assert(runtime.blockedFromEditing() === undefined && runtime.canEditFiles(), "已有团队的新任务不应再锁写权限");
+	runtime.stop();
 });
 
 await check("门禁：草案期只读命令放行、写命令照拦", async () => {
@@ -73,7 +75,7 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 		"git tag -l",
 		"git remote -v",
 		"git config --get user.name",
-		"rg -n 'propose_plan' src",
+		"rg -n 'create_task' src",
 		"ls -la",
 		"cat README.md",
 		"pnpm typecheck",
@@ -151,10 +153,9 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 	const dir = mkdtempSync(join(tmpdir(), "steward-ro-"));
 	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.setTask("看看仓库");
-	runtime.stageDraft({ steps: [{ title: "看", owner: "boss" }] });
-	assert(runtime.blockedFromEditing() !== undefined, "草案期应拦改文件");
-	assert(runtime.allowsReadOnlyCommand("git log --oneline"), "草案期 git log 应放行");
-	assert(!runtime.allowsReadOnlyCommand("rm -rf src"), "草案期 rm 不该放行");
+	assert(runtime.blockedFromEditing() !== undefined, "空团队接活期应拦改文件");
+	assert(runtime.allowsReadOnlyCommand("git log --oneline"), "空团队接活期 git log 应放行");
+	assert(!runtime.allowsReadOnlyCommand("rm -rf src"), "空团队接活期 rm 不该放行");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -368,7 +369,7 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 		sendUserMessage: (text) => messages.push(text),
 	};
 	const messages = [];
-	let branch = [];
+	const branch = [];
 	fakePi.appendEntry = (customType, data) => branch.push({ type: "custom", customType, data });
 	install(fakePi);
 	const toolCall = handlers.get("tool_call");
@@ -401,7 +402,7 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	assert(transformed?.action === "transform" && transformed.text === "[from user]\n补充一个约束", "给 boss 的交互输入需要标注用户身份");
 	assert(await handlers.get("input")({ ...input, source: "extension" }, ctx) === undefined, "内部回执应保留原有发送者");
 	assert(await handlers.get("input")({ ...input, text: "/skill:pony" }, ctx) === undefined, "Pi 仍应展开原生技能命令");
-	assert(branch.at(-1)?.data.phase === "drafting", "接到新任务后就应保存草案阶段");
+	assert(branch.at(-1)?.data.task === "看看仓库", "接到新任务后应保存任务标题");
 	const beforePlanBranch = [...branch];
 	// 1. bash：pi 的真形状是 `input` → 沙箱可用时改写成沙箱命令；无沙箱环境退回严格白名单（只读放行、写命令被拦）。
 	const { sandboxAvailable } = await load("workflow/readonly.js");
@@ -422,41 +423,27 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	assert((await toolCall(write))?.block === true, "草案期 write 应当被拦");
 	const edit = { type: "tool_call", toolName: "edit", toolCallId: "c3", input: { file_path: "a.ts", oldText: "x", newText: "y" } };
 	assert((await toolCall(edit))?.block === true, "草案期 edit 应当被拦（file_path 也要认得）");
-	// 3. propose_plan 确认之后：write 不再被拦（自干是计划内的干法）。
+	// 3. Boss 在空团队下调用 create_task(target="boss") 与 plan 零弹窗立项自驱，但未完成首批雇佣前 write 仍被拦。
 	ctx.hasUI = true;
-	const propose = handlers.get("tool:propose_plan");
-	assert(propose, "扩展应当注册 propose_plan 工具");
-	const params = { members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", responsibility: "看仓库" }], steps: [{ title: "看仓库", owner: "w1" }], acceptance: "看完" };
 	const paths = stewardPaths(dir);
-	const abort = new AbortController();
-	ctx.ui.custom = (factory) => new Promise((resolve) => {
-		factory({}, {}, {}, resolve);
-		queueMicrotask(() => abort.abort());
-	});
-	let deadline;
-	const aborted = await Promise.race([
-		propose.execute("p-abort", params, abort.signal, undefined, ctx),
-		new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error("中止应关闭计划弹窗")), 500); }),
-	]).finally(() => clearTimeout(deadline));
-	assert(aborted.details.decision === "aborted", "应区分中止与用户选择继续聊");
-	assert(branch.at(-1)?.data.phase === "drafting" && existsSync(paths.planDraft) && !existsSync(paths.plan), "中止应保留草案，不能确认计划");
-	const lateAbort = new AbortController();
-	ctx.ui.custom = async () => {
-		lateAbort.abort();
-		return "confirm";
-	};
-	const late = await propose.execute("p-late", params, lateAbort.signal, undefined, ctx);
-	assert(late.details.decision === "aborted" && !existsSync(paths.plan), "中止以后抵达的确认不能落地");
-	// 只替身「用户点了确认」这一步；草案校验与落盘都走真代码。
-	ctx.ui.custom = async () => "confirm";
-	// 计划里列了首批拟聘成员：确认之后还没入册，门禁要继续拦着（不许先斩后奏）。
-	const planned = await propose.execute("p1", params, undefined, undefined, ctx);
-	assert(planned.details?.ok === true, `计划应被确认：${String(planned.content?.[0]?.text ?? "").slice(0, 120)}`);
+	const createTaskHook = handlers.get("tool:create_task");
+	const planHook = handlers.get("tool:plan");
+	assert(createTaskHook && planHook && !handlers.has("tool:propose_plan"), "扩展应注册 create_task 与 plan，不再注册 propose_plan");
+	const rootCreated = await createTaskHook.execute("root-1", { target: "boss", goal: "看仓库并组队" }, undefined, undefined, ctx);
+	assert(!rootCreated.isError && rootCreated.details?.target === "boss", `空团队应允许 Boss 自建根单：${JSON.stringify(rootCreated)}`);
+	const planned = await planHook.execute(
+		"p1",
+		{ steps: [{ title: "调研仓库", status: "done" }, { title: "招募阿岩", status: "in_progress" }] },
+		undefined,
+		undefined,
+		ctx,
+	);
+	assert(!planned.isError && planned.details?.status === "updated", `plan 应零弹窗直接成功：${JSON.stringify(planned)}`);
 	const beforeHire = { type: "tool_call", toolName: "write", toolCallId: "c4", input: { path: "b.ts", content: "y" } };
 	const gated = await toolCall(beforeHire);
-	assert(gated?.block === true, "首批还没获批时 write 应当仍然被拦");
-	assert(/批准|组队|首批/.test(gated.reason ?? ""), `拦截要说明在等审批：${gated.reason}`);
-	// 4. 首批申请获批入册 → 放行（boss 可以亲自执行计划里的任何环节）。
+	assert(gated?.block === true, "首批还没入册时 write 应当仍然被拦");
+	assert(/组队|首批|hire/.test(gated.reason ?? ""), `拦截要引导调 hire 组队：${gated.reason}`);
+	// 4. 首批申请获批入册 → 放行，且后续新任务不再触发写拦截。
 	const hireTool = handlers.get("tool:hire");
 	assert(hireTool, "扩展应当注册 hire 工具");
 	let opened = 0;
@@ -492,21 +479,15 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	assert(collapsed.includes("阿岩 · task-preview") && !collapsed.includes("reports/"), "派活摘要应保留员工和任务编号");
 	assert(expanded.includes("reports/task-preview.md"), "展开派活结果后应显示报告路径");
 	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "批准与入册一起对外可见");
-	const confirmedBranch = [...branch];
 	const after = { type: "tool_call", toolName: "write", toolCallId: "c5", input: { path: "b.ts", content: "y" } };
 	assert(!(await toolCall(after))?.block, "首批入册之后不该再拦 write");
-	branch = beforePlanBranch;
-	await handlers.get("session_tree")({ type: "session_tree" }, ctx);
-	assert((await toolCall(after))?.block, "切到没确认计划的分支后必须重新启用写门禁");
-	branch = confirmedBranch;
-	await handlers.get("session_tree")({ type: "session_tree" }, ctx);
-	assert(!(await toolCall(after))?.block, "切回已确认的分支后允许执行");
+	void beforePlanBranch;
 	await handlers.get("cmd:steward")("start 下一项任务", ctx);
 	assert(branch.at(-1).data.task === "下一项任务", "新任务应记录自己的标题");
 	await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
 	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
 	await handlers.get("cmd:steward")("attach", ctx);
-	assert((await toolCall(after))?.block, "重启后尚未交草案的新任务不能借用上个任务的批准");
+	assert(!(await toolCall(after))?.block, "已有团队重启后继续复用，无需再走立项计划弹窗或拦截");
 	ctx.ui.select = async (_title, choices) => {
 		opened++;
 		return choices[1];
@@ -518,9 +499,8 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	assert(opened === 2 && !loadTeam(paths).members.w3, "扩至 10 人的手动申请应弹窗且允许拒绝");
 	const rejected = JSON.parse(readFileSync(paths.approval, "utf8"));
 	assert(rejected.status === "rejected" && rejected.decidedBy === "user", "明确拒绝应保存用户决定");
-	// 5. finish 只在入册后才允许。
-	const finishTool = handlers.get("tool:finish");
-	assert(finishTool, "扩展应当注册 finish 工具");
+	const finishTaskTool = handlers.get("tool:finish_task");
+	assert(finishTaskTool && !handlers.has("tool:finish"), "扩展统一用 finish_task 收口，不再注册 finish 工具");
 	handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -803,41 +783,38 @@ await check("hire 参数：引号形式的完整部门名仍可用（等号与�
 	h.cleanup();
 });
 
-await check("注入：已有确认计划的空团队仍需组队", () => {
+await check("注入：已自建根任务的空团队仍需调 hire 组队", async () => {
 	const { dir } = freshProject("plan-empty-team");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
-	runtime.restoreDraft({
-		task: "把 README 的错字改了",
-		members: [],
-		steps: [{ title: "改 README", owner: "boss" }],
-	}, "confirmed");
+	await runtime.createTask("boss", "把 README 的错字改了");
 	const state = runtime.stewardState()?.state ?? "";
-	assert(state.includes("hire") && state.includes("首次雇佣审批"), `空团队应先组队：${state}`);
-	assert(state.includes("补全编制并重新提交确认"), `旧计划缺少拟聘成员时应提示修订：${state}`);
-	assert(!state.includes("finish"), `空团队不应被提示直接收尾：${state}`);
+	assert(state.includes("hire") && state.includes("首批"), `空团队应引导调 hire 组队：${state}`);
+	assert(!state.includes("直调 finish"), `空团队不应被提示直接收尾：${state}`);
+	runtime.stop();
 });
 
-await check("已有团队：boss 可亲自执行确认过的计划，无需重复雇佣", () => {
+await check("已有团队：boss 自建根任务后零弹窗执行，不再触发空团队写门禁", async () => {
 	const { dir, paths, team } = freshProject("gate-selfedit");
 	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
-	assert(runtime.shouldWarnSelfEdit(), "没接活时改文件仍应可见（零散动作不该静默）");
-	runtime.setTask("修 README 的错字");
-	const staged = runtime.stageDraft({ members: [], steps: [{ title: "改 README", owner: "boss" }] });
-	assert(staged.ok, "已有团队时允许只给 boss 安排步骤");
-	assert(runtime.confirmDraft().ok, "已有团队时允许确认 boss 执行的计划");
-	assert(runtime.planIsSoloOnly(), "本次计划未安排成员，但团队仍然存在");
+	assert(runtime.shouldWarnSelfEdit(), "未建根任务时改文件仍应记录无单自改");
+	const rootTask = await runtime.createTask("boss", "修 README 的错字");
+	runtime.updatePlan("boss", {
+		steps: [
+			{ title: "定位错字", status: "done" },
+			{ title: "改 README", status: "in_progress" },
+		],
+	});
 	const state = runtime.stewardState()?.state ?? "";
-	assert(state.includes("team=1") && state.includes("亲自执行"), `已组队时应提示按计划执行：${state}`);
+	assert(state.includes("team=1 tasks=1") && state.includes("委派给团队"), `已组队且有根单时应提示执行与委派：${state}`);
 	assert(!state.includes("首次雇佣审批"), `已有团队无需重复雇佣：${state}`);
-	assert(!runtime.shouldWarnSelfEdit(), "计划确认后自干不该再亮 selfEdit 警示");
-	// 收尾之后仍然不亮（计划已确认过，自干是计划内的干法）。
-	runtime.finish();
-	assert(!runtime.shouldWarnSelfEdit(), "计划确认后（含收尾）都不该再亮 selfEdit 警示");
-	// 新任务重新进草案期 → 又该被拦（不是靠警示，而是靠门禁）。
+	assert(!runtime.shouldWarnSelfEdit(), "已立根任务后自干不该再亮 selfEdit 警示");
+	await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
+	// 新任务对已有团队不再弹确认框或锁写权限。
 	runtime.setTask("再改一处");
-	assert(runtime.blockedFromEditing() !== undefined, "新任务重新进草案期应拦改文件");
+	assert(runtime.blockedFromEditing() === undefined, "已有团队开启新任务全程零草案锁");
+	runtime.stop();
 });
 
 /**

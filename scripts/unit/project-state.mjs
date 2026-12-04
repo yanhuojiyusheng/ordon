@@ -106,26 +106,48 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 	const { load, statusModule } = await import("./lib/context.mjs");
 	const { pickConfig } = await load("project/config.js");
 	const { createWaitTool } = await load("tools/wait.js");
-	const { createProposePlanTool } = await load("tools/boss/propose-plan.js");
+	const { createPlanTool } = await load("tools/boss/plan.js");
+	const { createUpdateTaskTool } = await load("tools/boss/update-task.js");
 	const { createHireTool } = await load("tools/boss/hire.js");
-	const { createFinishTool } = await load("tools/boss/finish.js");
 	const { createTalkTool: createBossTalkTool } = await load("tools/boss/talk.js");
 	const { createTalkTool: createMemberTalkTool } = await load("tools/member/talk.js");
+	const { createMemberPlanTool } = await load("tools/member/plan.js");
+	const { createMemberUpdateTaskTool } = await load("tools/member/update-task.js");
 	for (const role of ["manager", "worker", "reviewer", "planner"]) {
 		assert(toolsForRole(role).includes("codemode"), `${role} 默认工具表应包含 codemode`);
+		assert(toolsForRole(role).includes("plan"), `${role} 默认工具表应包含 plan`);
 	}
+	assert(toolsForRole("manager").includes("update_task"), "manager 默认工具表应包含 update_task");
+	assert(!toolsForRole("worker").includes("update_task"), "worker 不应持有 update_task");
 	assert(createWaitTool("boss", () => {}).exposure === "model-only", "wait 应标为 model-only");
-	assert(createProposePlanTool(() => {}, () => {}).exposure === "model-only", "propose_plan 应标为 model-only");
+	const bossPlanTool = createPlanTool(() => {}, () => {});
+	assert(bossPlanTool.exposure === "model-only", "boss plan 应标为 model-only");
+	assert(!("taskId" in bossPlanTool.parameters.properties), "boss plan 极简双参不应暴露无用的 taskId");
+	assert(createUpdateTaskTool(() => {}).exposure === "model-only", "boss update_task 应标为 model-only");
 	assert(createHireTool(() => {}).exposure === "model-only", "hire 应标为 model-only");
-	assert(createFinishTool(() => {}).exposure === "model-only", "finish 应标为 model-only");
 	assert(createBossTalkTool(() => {}).exposure === "model-only", "boss talk 应标为 model-only");
 	assert(createMemberTalkTool(1, "worker", "docs", () => true).exposure === "model-only", "member talk 应标为 model-only");
+	const workerPlanTool = createMemberPlanTool(1, () => [], () => true, "worker");
+	assert(workerPlanTool.exposure === "model-only", "member plan 应标为 model-only");
+	assert(!("taskId" in workerPlanTool.parameters.properties), "串行单任务的 worker plan 不应暴露 taskId");
+	for (const multiRole of ["manager", "reviewer", "planner"]) {
+		const multiPlanTool = createMemberPlanTool(1, () => [], () => true, multiRole);
+		assert("taskId" in multiPlanTool.parameters.properties, `并行角色 ${multiRole} 的 plan 应开放可选 taskId`);
+	}
+	assert(createMemberUpdateTaskTool(1, () => true).exposure === "model-only", "member update_task 应标为 model-only");
 	assert(pickConfig({}, "config.json").codemode === true, "默认应启用 codemode");
 	assert(pickConfig({ codemode: false }, "config.json").codemode === false, "config 应支持关闭 codemode");
 	const preview = statusModule.describeTool("codemode", {
 		code: "// @options: {\"timeout_ms\": 5000}\n\nconst out = await tools.ls({});\nreturn out;",
 	});
 	assert(preview === "codemode const out = await tools.ls({});", `面板应提取首行有效 JS：${preview}`);
+	const planPreview = statusModule.describeTool("plan", {
+		steps: [
+			{ title: "梳理调用链", status: "completed" },
+			{ title: "补齐回归测试", status: "in_progress" },
+		],
+	});
+	assert(planPreview === "plan 1/2 · 补齐回归测试", `面板应兼容 completed 状态预览进度：${planPreview}`);
 });
 
 // ---- 黑板 ----

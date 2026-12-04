@@ -37,7 +37,7 @@ await check("prompts：boss 硬规则与自定义 boss.md 人设分层叠加", (
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-boss-"));
 	const paths = stewardPaths(dir);
 	const baseline = buildBossPrompt(paths);
-	assert(baseline.includes("propose_plan"), "默认 boss 提示应包含硬规则");
+	assert(baseline.includes("create_task") && baseline.includes("update_task") && baseline.includes("plan("), "默认 boss 提示应包含硬规则");
 	assert(baseline.includes(DEFAULT_BOSS_PERSONA), "无 boss.md 时应使用默认 boss 性格");
 
 	mkdirSync(paths.agents, { recursive: true });
@@ -87,7 +87,7 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 		const paths = stewardPaths(dir);
 		const boss = buildBossPrompt(paths);
 		assert(!/\{\{[^}]+\}\}/.test(boss), "boss 提示词不应包含未展开占位符");
-		for (const keyword of ["propose_plan", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "常驻部门", "/steward dept new"]) {
+		for (const keyword of ["update_task", "plan(", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "常驻部门", "/steward dept new"]) {
 			assert(boss.includes(keyword), `boss 提示词应包含关键协作约定：${keyword}`);
 		}
 

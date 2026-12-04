@@ -622,21 +622,14 @@ await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回�
 			`时间线应记录召回：${rosterTimeline[2]?.summary}`,
 		);
 
-		// finish_task：计划步骤结单与成员工单结单都应发 finish 动画事件并进入时间线。
-		runtime.restoreDraft(
-			{
-				task: "测试结单可视化",
-				members: [{ name: "w1", codename: "小王", role: "worker", department: "", responsibility: "开发" }],
-				steps: [{ id: "S1", title: "完成收尾", owner: "w1", status: "pending" }],
-			},
-			"confirmed",
-			"测试结单可视化",
-		);
-		const stepFinish = await runtime.finishTask("boss", "S1", { outcome: "done", summary: "计划步骤验收通过" });
-		assert(stepFinish.ok, `计划步骤 finishTask 应成功：${stepFinish.message}`);
+		// finish_task：成员工单结单应发 finish 动画事件并进入时间线。
+		runtime.pool.runTask = () => new Promise(() => {});
+		const subTask = await runtime.createTask("w1", "完成收尾");
+		const stepFinish = await runtime.finishTask("boss", subTask.taskId, { outcome: "done", summary: "验收通过" });
+		assert(stepFinish.ok, `成员工单 finishTask 应成功：${stepFinish.message}`);
 		assert(
-			events.some((e) => e.kind === "message" && e.messageKind === "finish" && e.from === "boss" && e.to === "w1" && e.taskId === "S1"),
-			"计划步骤 finish_task 应触发 finish 动画并入时间线",
+			events.some((e) => e.kind === "message" && e.messageKind === "finish" && e.from === "boss" && e.to === "w1" && e.taskId === subTask.taskId),
+			"finish_task 应触发 finish 动画并入时间线",
 		);
 	} finally {
 		await runtime.stopAndWait();
@@ -888,15 +881,7 @@ await check("view/tasks-persistence：在途任务与结单/停止历史跨重�
 	]);
 	saveTeam(paths, rt1.team);
 	rt1.reload();
-	rt1.restoreDraft(
-		{
-			task: "任务追踪持久化回归",
-			members: [],
-			steps: [{ id: "S1", title: "验证持久化", owner: "m1", status: "pending" }],
-		},
-		"confirmed",
-		"任务追踪持久化回归",
-	);
+	rt1.setTask("任务追踪持久化回归");
 
 	try {
 		rt1.start();
@@ -1105,9 +1090,16 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		);
 
 		comp.handleInput("\t");
+		const plansEmptyPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(
+			plansEmptyPlain.includes("[2] 执行计划 (0)") && plansEmptyPlain.includes("当前没有活跃的执行计划"),
+			`Tab 第一次应切到 [2] 执行计划页签：\n${plansEmptyPlain}`,
+		);
+
+		comp.handleInput("\t");
 		const historyPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
 		assert(
-			historyPlain.includes("[2] 历史任务 (1)") &&
+			historyPlain.includes("[3] 历史任务 (1)") &&
 				historyPlain.includes("承远 → 小满") &&
 				!historyPlain.includes("t-hist-9") &&
 				historyPlain.includes("颜色校验全部通过"),
@@ -1130,6 +1122,35 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		assert(!closed, "逐层 Esc 回到主图时不应直接关闭视图");
 		const backPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
 		assert(!backPlain.includes("[1] 在途任务 (2)"), "关闭任务面板后应回到主图");
+
+		// p 快捷键直达 [2] 执行计划页签，再按 p 收回主图
+		source.bossActivePlan = () => ({
+			taskId: "t-boss-root",
+			plan: {
+				note: "全局联调阶段",
+				steps: [
+					{ title: "定义协议", status: "done" },
+					{ title: "接入视图页签", status: "in_progress" },
+					{ title: "跑通验收", status: "pending" },
+				],
+				updatedAt: Date.now() - 5000,
+			},
+		});
+		comp.handleInput("p");
+		const plansTreePlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(
+			plansTreePlain.includes("[2] 执行计划 (1)") &&
+				plansTreePlain.includes("BOSS") &&
+				plansTreePlain.includes("1/3 steps") &&
+				plansTreePlain.includes("✓ 定义协议") &&
+				plansTreePlain.includes("● 接入视图页签") &&
+				plansTreePlain.includes("○ 跑通验收"),
+			`按 p 应直达 [2] 执行计划页签并渲染三态步骤树：\n${plansTreePlain}`,
+		);
+		comp.handleInput("p");
+		const closedByP = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(!closedByP.includes("[2] 执行计划"), "在执行计划页签再按 p 应回到主图");
+		assert(closedByP.includes("BOSS [1/3]"), `主图 BOSS 卡片标题应显示 [1/3] 进度角标：\n${closedByP}`);
 	} finally {
 		comp.dispose();
 	}

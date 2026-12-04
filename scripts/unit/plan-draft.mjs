@@ -1,144 +1,230 @@
 import {
-	readFileSync,
-} from "node:fs";
-import {
-	join,
-} from "node:path";
-import {
 	StewardRuntime,
 	assert,
 	check,
+	formatPlanReceipt,
 	freshProject,
-	normalizeDraft,
-	planContext,
-	planTitle,
-	renderPlanConfirmation,
-	renderPlanMarkdown,
-	validateDraft,
+	normalizeStoredPlan,
+	planCounts,
+	renderPlanMarkdownSection,
+	renderPlanTreeLines,
+	validatePlanInput,
 } from "./lib/context.mjs";
 
-// ---- 编制草案（plan gate） ----
-await check("草案：缺字段补默认值，不让一次小失误整单失败", () => {
-	const draft = normalizeDraft(
-		{ members: [{ name: " w1 ", responsibility: " 改 README " }, { codename: "小满" }], steps: [{}, { title: "核对 diff", owner: "w1" }] },
-		"修错字",
-	);
-	assert(draft.task === "修错字", `没回落任务：${draft.task}`);
-	assert(draft.members[0].codename === "w1", "codename 应回落到 name");
-	assert(draft.members[0].role === "worker", "role 默认 worker");
-	assert(draft.members[0].department === "", "没写部门 = 直属 boss（空串）");
-	assert(draft.members[1].name === "m2", `缺 name 应生成 m2：${draft.members[1].name}`);
-	assert(draft.steps[1].title === "核对 diff", "步骤标题丢失");
-	assert(draft.steps[0].title.startsWith("步骤"), "空步骤应有占位标题");
-});
-
-await check("草案：校验卡住空计划、重名、坏 name、没写职责、指派给外人", () => {
-	const base = { task: "t", members: [], steps: [] };
-	assert(!validateDraft(normalizeDraft(base, "t")).ok, "空计划应被拒");
-	const ok = normalizeDraft(
-		{ task: "t", members: [{ name: "w1", responsibility: "干活" }], steps: [{ title: "s", owner: "w1" }] },
-		"t",
-	);
-	assert(validateDraft(ok).ok, "最小合法计划应通过");
-	// 步骤指派给 boss 自己是常态（验收、核对 diff），不能当「外人」拒掉。
-	const withBoss = normalizeDraft(
-		{ task: "t", members: [{ name: "w1", responsibility: "干活" }], steps: [{ title: "改", owner: "w1" }, { title: "核对 diff", owner: "boss" }] },
-		"t",
-	);
-	assert(validateDraft(withBoss).ok, `owner=boss 应放行：${JSON.stringify(validateDraft(withBoss))}`);
-	for (const [label, draft] of [
-		["重名", normalizeDraft({ task: "t", members: [{ name: "w1", responsibility: "a" }, { name: "w1", responsibility: "b" }] }, "t")],
-		["坏 name", normalizeDraft({ task: "t", members: [{ name: "阿 岩", responsibility: "a" }] }, "t")],
-		["没职责", normalizeDraft({ task: "t", members: [{ name: "w1" }] }, "t")],
-		["指派外人", normalizeDraft({ task: "t", members: [{ name: "w1", responsibility: "a" }], steps: [{ title: "s", owner: "w9" }] }, "t")],
-	]) {
-		const verdict = validateDraft(draft);
-		assert(!verdict.ok, `${label} 应被拒`);
-	}
-});
-
-await check("草案：plan.md 是人读的，确认框是纯文本，注入块只给 boss", () => {
-	const draft = normalizeDraft(
-		{
-			task: "修 README 错字",
-			approach: "一个人改，一个人核",
-			members: [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", responsibility: "改 README" }],
-			steps: [{ title: "改错字", owner: "w1", done: "recieve → receive" }],
-			acceptance: "diff 只有一行",
-			boundaries: "不碰 src/",
-		},
-		"x",
-	);
-	const md = renderPlanMarkdown(draft, "2026-01-01T00:00:00Z");
-	for (const needle of ["# 编制计划", "## 成员", "阿岩", "## 计划", "验收：recieve → receive", "## 边界", "不碰 src/", "## 卡住怎么办", "停下问用户"]) {
-		assert(md.includes(needle), `plan.md 缺 ${needle}`);
-	}
-	const confirm = renderPlanConfirmation(draft).join("\n");
-	assert(confirm.includes("阿岩(w1) · worker/docs"), `确认框缺成员行：${confirm}`);
-	const ctxText = planContext(draft);
-	assert(ctxText.startsWith("[TASKS 0/1 done]") && !ctxText.includes("</PLAN>") && !ctxText.includes("<boundaries>"), `注入块应为纯 [TASKS] 游标段：${ctxText}`);
-	assert(ctxText.includes("Current: step-1 · 改错字 @w1"), `注入块应展示 Current 与 step-1：${ctxText}`);
-	assert(ctxText.includes("Done when: recieve → receive"), `注入块应保留当前步验收标准：${ctxText}`);
-	assert(ctxText.includes("Boundaries: 不碰 src/"), `注入块应保留压缩边界：${ctxText}`);
-	// 多步骤只展示 Current + Next，其余折叠并指路 get_task()。
-	const multi = planContext(normalizeDraft({
-		task: "大改造",
+// ---- 通用三态 Plan 模型（task-plan.ts） ----
+await check("Plan 模型：全 pending 初建自动将首步置为 in_progress，传 [] 清空", () => {
+	const initial = validatePlanInput({
+		note: "  先摸清调用链  ",
 		steps: [
-			{ title: "步骤一", owner: "boss", status: "done" },
-			{ title: "步骤二", owner: "boss", done: "验证二" },
-			{ title: "步骤三", owner: "boss" },
-			{ title: "步骤四", owner: "boss" },
+			{ title: "  定位根因  ", status: "pending" },
+			{ title: "实现修复", status: "pending" },
+			{ title: "补齐单测", status: "pending" },
 		],
-	}, "t"));
-	assert(multi.includes("[TASKS 1/4 done]") && multi.includes("Current: step-2") && multi.includes("Next: step-3"), `游标应推进到 step-2/step-3：${multi}`);
-	assert(!multi.includes("步骤四") && multi.includes("1 other tasks omitted") && multi.includes("get_task()"), `后续步骤应折叠并提示 get_task()：${multi}`);
+	});
+	assert(initial.ok, `合法初建应通过：${JSON.stringify(initial)}`);
+	assert(initial.note === "先摸清调用链", "note 应去除首尾空白");
+	assert(initial.steps[0].status === "in_progress" && initial.steps[0].title === "定位根因", "全 pending 时首步应自动提升为 in_progress");
+	assert(initial.steps[1].status === "pending" && initial.steps[2].status === "pending", "其余步骤保持 pending");
+
+	const progressed = validatePlanInput({
+		steps: [
+			{ title: "定位根因", status: "done" },
+			{ title: "实现修复", status: "pending" },
+		],
+	});
+	assert(progressed.ok && progressed.steps[1].status === "in_progress", "已完成首步且无 in_progress 时应自动推进首个 pending 为 in_progress");
+
+	const allDone = validatePlanInput({
+		steps: [
+			{ title: "定位根因", status: "done" },
+			{ title: "实现修复", status: "done" },
+		],
+	});
+	assert(allDone.ok && allDone.steps.every((s) => s.status === "done"), "全部 done 时不再篡改状态");
+
+	const cleared = validatePlanInput({ steps: [] });
+	assert(cleared.ok && cleared.steps.length === 0, "传空数组应清空步骤表");
 });
 
-await check("草案：横幅标题按 40 字符截断", () => {
-	assert(planTitle(undefined, undefined) === undefined, "没任务应返回 undefined");
-	assert(planTitle(undefined, "  a \n b  ") === "a b", `空白应压平：${planTitle(undefined, "  a \n b  ")}`);
-	const long = planTitle({ task: "x".repeat(80) }, undefined);
-	assert(long.length === 40 && long.endsWith("…"), `长任务应截断到 40：${long}`);
+await check("Plan 模型：同步校验不变量 —— 禁单步滥用、最多 8 步、最多 1 项 in_progress、禁换行与超长", () => {
+	const singleStep = validatePlanInput({
+		steps: [{ title: "改一行配置", status: "in_progress" }],
+	});
+	assert(!singleStep.ok && /单步|严禁/.test(singleStep.message), `单步琐碎任务应拒绝建表：${JSON.stringify(singleStep)}`);
+
+	const tooMany = validatePlanInput({
+		steps: Array.from({ length: 9 }, (_, i) => ({ title: `步骤 ${i + 1}`, status: "pending" })),
+	});
+	assert(!tooMany.ok && /最多/.test(tooMany.message), `超过 8 步应拒绝：${JSON.stringify(tooMany)}`);
+
+	const twoActive = validatePlanInput({
+		steps: [
+			{ title: "步骤一", status: "in_progress" },
+			{ title: "步骤二", status: "in_progress" },
+		],
+	});
+	assert(!twoActive.ok && /in_progress/.test(twoActive.message), `多个 in_progress 应拒绝：${JSON.stringify(twoActive)}`);
+
+	const badNoteNewline = validatePlanInput({
+		note: "第一行\n第二行",
+		steps: [
+			{ title: "步骤一", status: "pending" },
+			{ title: "步骤二", status: "pending" },
+		],
+	});
+	assert(!badNoteNewline.ok, "note 含换行应拒绝");
+
+	const badNoteLong = validatePlanInput({
+		note: "字".repeat(101),
+		steps: [
+			{ title: "步骤一", status: "pending" },
+			{ title: "步骤二", status: "pending" },
+		],
+	});
+	assert(!badNoteLong.ok, "note 超过 100 字应拒绝");
+
+	const badTitleNewline = validatePlanInput({
+		steps: [
+			{ title: "步骤\n换行", status: "pending" },
+			{ title: "步骤二", status: "pending" },
+		],
+	});
+	assert(!badTitleNewline.ok, "步骤标题含换行应拒绝");
+
+	const badTitleLong = validatePlanInput({
+		steps: [
+			{ title: "字".repeat(81), status: "pending" },
+			{ title: "步骤二", status: "pending" },
+		],
+	});
+	assert(!badTitleLong.ok, "步骤标题超过 80 字应拒绝");
+
+	const badStatus = validatePlanInput({
+		steps: [
+			{ title: "步骤一", status: "skipped" },
+			{ title: "步骤二", status: "pending" },
+		],
+	});
+	assert(!badStatus.ok, "非三态 status 应拒绝");
 });
 
-await check("草案期：hire / talk 被硬拦，确认后才放行", async () => {
-	const { dir } = freshProject("draft");
+await check("Plan 模型：零 Token 常量回执、紧凑树形渲染、报告归档段落与落盘恢复", () => {
+	const snap = {
+		note: "阶段核心发现摘要",
+		steps: [
+			{ title: "已完成步骤", status: "done" },
+			{ title: "当前聚焦步骤", status: "in_progress" },
+			{ title: "待执行步骤", status: "pending" },
+		],
+		updatedAt: 123456,
+	};
+	const counts = planCounts(snap);
+	assert(counts.done === 1 && counts.total === 3 && counts.current === "当前聚焦步骤", `计数应准确：${JSON.stringify(counts)}`);
+
+	const receipt = formatPlanReceipt(snap, "t-101");
+	assert(receipt === "Plan updated", `对标 Codex 零 Token 常量回执，不回吐 ID 或步骤名：${receipt}`);
+	assert(formatPlanReceipt(undefined, "t-101") === "Plan cleared", "清空回执应为常量 Plan cleared");
+	assert(formatPlanReceipt({ steps: [] }) === "Plan cleared", "空数组回执应为常量 Plan cleared");
+
+	const tree = renderPlanTreeLines(snap).join("\n");
+	assert(
+		tree.includes("1/3 steps · 阶段核心发现摘要") &&
+			tree.includes("└ ✓ 已完成步骤") &&
+			tree.includes("  ● 当前聚焦步骤") &&
+			tree.includes("  ○ 待执行步骤"),
+		`树形渲染应符合三态布局：\n${tree}`,
+	);
+
+	const md = renderPlanMarkdownSection(snap);
+	assert(md.includes("进度：1/3") && md.includes("- [x] 已完成步骤") && md.includes("- [-] 当前聚焦步骤") && md.includes("- [ ] 待执行步骤"), `报告归档 Markdown 格式应完整：\n${md}`);
+
+	assert(normalizeStoredPlan({ steps: [] }) === undefined, "空步骤落盘数据归一化为 undefined");
+	const restored = normalizeStoredPlan(snap);
+	assert(restored?.steps.length === 3 && restored.note === "阶段核心发现摘要", "有效落盘快照应完整还原");
+	const legacySingle = normalizeStoredPlan({ steps: [{ title: "历史遗留单步", status: "in_progress" }] });
+	assert(legacySingle?.steps.length === 1, "历史落盘单步快照读取时仍安全兼容");
+});
+
+await check("Plan 模型：对标 Codex 极简加固 —— completed/别名归一化、剥离序号与拒重、无变化幂等不升 revision", async () => {
+	const codexStyle = validatePlanInput({
+		explanation: "  发现鉴权依赖需先拆接口  ",
+		plan: [
+			{ step: "1. 梳理鉴权调用链", status: "completed" },
+			{ step: "- [ ] 2) 拆分接口契约", status: "pending" },
+			{ step: "3、v1.2 与 3.14 边界回归", status: "pending" },
+		],
+	});
+	assert(codexStyle.ok, `Codex 风格参数应无缝归一化通过：${JSON.stringify(codexStyle)}`);
+	assert(codexStyle.note === "发现鉴权依赖需先拆接口", "explanation 应归一化为 note");
+	assert(codexStyle.steps[0].status === "done" && codexStyle.steps[0].title === "梳理鉴权调用链", `completed 应转 done 且剥离序号：${JSON.stringify(codexStyle.steps[0])}`);
+	assert(codexStyle.steps[1].status === "in_progress" && codexStyle.steps[1].title === "拆分接口契约", `复选框与序号前缀一并剥离并自动推进首 pending：${JSON.stringify(codexStyle.steps[1])}`);
+	assert(codexStyle.steps[2].title === "v1.2 与 3.14 边界回归", `不应误伤版本号与小数：${codexStyle.steps[2].title}`);
+
+	const duplicate = validatePlanInput({
+		steps: [
+			{ title: "1. 定位根因", status: "done" },
+			{ title: "- [ ] 定位根因", status: "in_progress" },
+		],
+	});
+	assert(!duplicate.ok && /重复/.test(duplicate.message), `剥离前缀后同名的重复步骤应拦截：${JSON.stringify(duplicate)}`);
+
+	const { dir } = freshProject("plan-idempotent");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
-	assert(runtime.blockedByDraft() === undefined, "还没接活时不该拦");
-	runtime.setTask("修 README 的错字");
-	assert(runtime.draftPhase === "drafting", "接活后应进草案期");
-	assert(/草案期/.test(runtime.blockedByDraft() ?? ""), "草案期应拦 hire/talk");
-	runtime.stageDraft({ members: [{ name: "w1", codename: "阿岩", responsibility: "改 README" }], steps: [{ title: "改", owner: "w1" }] });
-	assert(runtime.blockedByDraft() !== undefined, "只交草案还没确认时仍应拦");
-	const applied = runtime.confirmDraft();
-	assert(applied.ok, `确认失败：${applied.ok ? "" : applied.message}`);
-	assert(runtime.draftPhase === "confirmed", "确认后应进 confirmed");
-	// 计划确认 ≠ 可以开工：首批成员还没入册，hire 放行、talk 仍然拦着。
-	const firstBatch = runtime.blockedByDraft() ?? "";
-	assert(/团队还是空的|首批/.test(firstBatch), `确认后应先组队：${firstBatch}`);
-	assert(runtime.hireBlock() === undefined, "首批未入册时 hire 必须放行（它正是去申请组队的动作）");
-	const asked = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
-	assert(!asked.ok && runtime.pendingApproval(), "首批应先立申请，不直接入册");
-	assert(/用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时 talk 要继续拦");
-	assert(/已经有一份待批准的雇佣申请/.test(runtime.hireBlock() ?? ""), "已有申请时不该重复提交");
-	assert((await runtime.approveHire()).ok, "用户批准后应当入册");
-	assert(runtime.blockedByDraft() === undefined, "首批入册后应放行 talk");
-	const md = readFileSync(join(dir, ".pi/steward/plan.md"), "utf8");
-	assert(md.includes("修 README 的错字"), "plan.md 没写任务");
-	// 即使已有批准记录，取消后的运行状态也不能再指示开工。
-	runtime.cancelDraft();
-	const cancelled = runtime.stewardState()?.state ?? "";
-	assert(cancelled.includes("planned=no") && cancelled.includes("已取消"), "已确认计划取消后应显示取消状态");
-	assert(!cancelled.includes("按已确认的计划亲自执行"), "取消的计划不能继续指导执行");
-	// 新一轮取消仍保留草案，方便用户参考。
-	runtime.setTask("再来一次");
-	runtime.stageDraft({ steps: [{ title: "重新想" }] });
-	runtime.cancelDraft();
-	assert(runtime.draftPhase === "cancelled", `取消后阶段应是 cancelled，实际 ${runtime.draftPhase}`);
-	assert(runtime.currentDraft !== undefined, "取消后草案正文要留着（用户可能说「刚才那版改成 X」）");
-	assert(/取消/.test(runtime.blockedByDraft() ?? ""), "取消后 hire/talk 仍应被拦");
-	// 交新草案 = 重新开工：取消标记被清掉。
-	const again = runtime.stageDraft({ steps: [{ title: "新计划" }] });
-	assert(again.ok, "新草案应当可以暂存");
-	assert(runtime.draftPhase === "drafting", "交新草案后回到 drafting");
+	try {
+		await runtime.createTask("boss", "验证幂等更新");
+		const first = runtime.updatePlan("boss", {
+			note: "初建",
+			steps: [
+				{ title: "定位问题", status: "in_progress" },
+				{ title: "回归测试", status: "pending" },
+			],
+		});
+		assert(first.ok && first.plan?.revision === 1 && first.message === "Plan updated", "首次更新 revision=1");
+		const repeat = runtime.updatePlan("boss", {
+			note: "初建",
+			steps: [
+				{ title: "1. 定位问题", status: "in_progress" },
+				{ title: "回归测试", status: "pending" },
+			],
+		});
+		assert(repeat.ok && repeat.plan?.revision === 1, `内容实质未变时不应重复写盘自增 revision：${JSON.stringify(repeat)}`);
+	} finally {
+		runtime.stop();
+	}
+});
+
+await check("空团队首建门禁：自建根单/plan/hire 放行，对成员派活/talk 在首批入册前硬拦", async () => {
+	const { dir } = freshProject("empty-team-gate");
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	try {
+		assert(runtime.blockedByDraft() === undefined, "还没接活时不该拦");
+		runtime.setTask("修 README 的错字");
+		assert(/团队还是空的|首批/.test(runtime.blockedByDraft() ?? ""), "空团队立项后应拦成员派活与 talk");
+		assert(runtime.hireBlock() === undefined, "首批未提交时 hire 必须放行");
+
+		// 空团队下 Boss 可正常自建根任务并调用 plan
+		const rootTask = await runtime.createTask("boss", "修 README 的错字");
+		const planned = runtime.updatePlan("boss", {
+			note: "先调研再招人",
+			steps: [
+				{ title: "读 README", status: "done" },
+				{ title: "招募阿岩实施", status: "in_progress" },
+			],
+		});
+		assert(planned.ok && planned.taskId === rootTask.taskId, `空团队下 Boss 自建根任务与 plan 应放行：${JSON.stringify(planned)}`);
+
+		// 提交首批雇佣申请：落入审批，期间继续拦截
+		const asked = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+		assert(!asked.ok && runtime.pendingApproval(), "空团队首批应先立申请");
+		assert(/用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时继续拦成员派活与 talk");
+		assert(/已经有一份待批准的雇佣申请/.test(runtime.hireBlock() ?? ""), "已有待批申请时防重复提交");
+
+		// 用户批准后立即全面放行，后续新任务全程零门禁
+		assert((await runtime.approveHire()).ok, "用户批准后应当入册");
+		assert(runtime.blockedByDraft() === undefined, "首批入册后应放行");
+		runtime.setTask("下一项新任务");
+		assert(runtime.blockedByDraft() === undefined, "已有团队接新任务全程无门禁阻断");
+	} finally {
+		runtime.stop();
+	}
 });

@@ -35,6 +35,14 @@ await check("M13：status json 里不留命令原文，只留工具名", () => {
 	assert(stored.currentTool === undefined, "内存态才有的 currentTool 不该被写盘");
 	// 内存里仍然是人话（面板要显示），只是不落盘。
 	assert((tracker.get("w1")?.currentTool ?? "").includes("curl"), "内存里应当保留可读命令（面板显示用）");
+
+	// Plan 进度落盘脱敏：仅保留 planDone / planTotal 纯数字计数，剥离当前步骤标题与 note。
+	tracker.setPlan("w1", { done: 1, total: 3, current: "注入敏感口令 sk-plan-secret" });
+	const storedPlan = JSON.parse(readFileSync(join(paths.status, "w1.json"), "utf8"));
+	const planRaw = JSON.stringify(storedPlan);
+	assert(storedPlan.planDone === 1 && storedPlan.planTotal === 3, `落盘应保留 planDone/planTotal 计数：${planRaw}`);
+	assert(storedPlan.planCurrent === undefined && !planRaw.includes("sk-plan-secret"), `落盘绝不能保留步骤标题明文：${planRaw}`);
+	assert(tracker.get("w1")?.planCurrent === "注入敏感口令 sk-plan-secret", "内存态仍保留 planCurrent 供空闲预览区展示");
 });
 
 await check("M13：注入块不泄漏工具参数与实时工具态", () => {
@@ -56,7 +64,7 @@ await check("M13：注入块不泄漏工具参数与实时工具态", () => {
 		statuses: [
 			{ name: "w1", state: "running", lastEventAt: Date.now(), currentTool: "bash: export TOKEN=sk-secret-123", currentToolName: "bash" },
 		],
-		planned: true,
+		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "修 README", state: "active" }],
 	});
 	assert(!built.state.includes("sk-secret-123"), `注入块泄漏了命令参数：${built.state}`);
 	assert(!built.state.includes("export TOKEN"), "注入块不该带命令原文");

@@ -87,8 +87,7 @@ const makeCmdDeps = (dir) => {
 			config: { bossDelivery: "steer" },
 			paths: stewardPaths(dir),
 			blockedByDraft: () => undefined,
-			draftPhase: "idle",
-			currentDraft: undefined,
+			getTaskText: () => "当前没有活跃的执行计划。",
 			setTask(task) {
 				calls.title.push(task);
 			},
@@ -260,8 +259,7 @@ await check("/steward worktree prune 子命令安全触发清理并汇总提示"
 			config: { bossDelivery: "auto" },
 			paths: stewardPaths(root),
 			blockedByDraft: () => undefined,
-			draftPhase: "idle",
-			currentDraft: undefined,
+			getTaskText: () => "当前没有活跃的执行计划。",
 			setTask: () => {},
 			hire: async () => ({ ok: true, message: "" }),
 			fire: async () => ({ ok: true, message: "" }),

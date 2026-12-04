@@ -313,18 +313,21 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 		await new Promise((resolve) => setImmediate(resolve));
 		assert(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("t-missing-mgr")), `部长 talk 的显式 taskId 应透传并拦截：${JSON.stringify(memberMsgs)}`);
 
-		// boss talk：草案期 blocked、自发自收 blocked、超长 blocked、取消信号 blocked、投递异常 error
-		const bossTalk = createBossTalkTool(() => runtime);
-		const dummyCtx = { cwd: dir };
-		runtime.setTask("新任务仍在草案期");
-		const draftBlocked = await bossTalk.execute("bt1", { target: "w1", text: "提前开工" }, undefined, undefined, dummyCtx);
+		// boss talk：空团队首建期 blocked、自发自收 blocked、超长 blocked、取消信号 blocked、投递异常 error
+		const emptyDir = mkdtempSync(join(tmpdir(), "steward-talk-empty-"));
+		const emptyRt = new StewardRuntime({ cwd: emptyDir, deliverToBoss: () => {} });
+		emptyRt.setTask("空团队首建期");
+		const emptyBossTalk = createBossTalkTool(() => emptyRt);
+		const draftBlocked = await emptyBossTalk.execute("bt1", { target: "w1", text: "提前开工" }, undefined, undefined, { cwd: emptyDir });
+		emptyRt.stop();
+		rmSync(emptyDir, { recursive: true, force: true });
 		assert(
-			draftBlocked.isError && draftBlocked.details?.status === "blocked" && draftBlocked.content[0].text.includes("草案期"),
-			`草案期 talk 必须返回 status=blocked：${JSON.stringify(draftBlocked)}`,
+			draftBlocked.isError && draftBlocked.details?.status === "blocked" && draftBlocked.content[0].text.includes("团队还是空的"),
+			`空团队首建期 talk 必须返回 status=blocked：${JSON.stringify(draftBlocked)}`,
 		);
 
-		const staged = runtime.stageDraft({ steps: [{ title: "步骤一", owner: "boss" }] });
-		assert(staged.ok && runtime.confirmDraft().ok, `确认计划应成功：${JSON.stringify(staged)}`);
+		const bossTalk = createBossTalkTool(() => runtime);
+		const dummyCtx = { cwd: dir };
 
 		const selfBlocked = await bossTalk.execute("bt2", { target: "boss", text: "自言自语" }, undefined, undefined, dummyCtx);
 		assert(
@@ -1280,74 +1283,79 @@ await check("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态�
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
 
-		// 1) 提交 4 步计划并确认：状态块应为纯 [SECTION]，只展示 Current + Next + Boundaries，且 [TEAM] 只留姓名+完整角色名
+		// 1) Boss 自建根任务 + 维护 Plan：状态块为纯 [SECTION]，[TEAM] 只留姓名+完整角色名，且更新 Plan 零重锚保缓存
 		rt.setTask("完成状态块精简与游标改造");
-		const staged = rt.stageDraft({
-			task: "完成状态块精简与游标改造",
-			approach: "这是一段很长的调研背景，不应重复塞进每轮状态块。".repeat(20),
-			members: [
-				{ name: "m_fix", codename: "老周", role: "manager", department: "修复部", responsibility: "负责修复" },
-				{ name: "m_rev", codename: "老陈", role: "manager", department: "审查部", responsibility: "负责审查" },
-			],
-			steps: [
-				{ title: "实现游标", owner: "m_fix", done: "planContext 只输出 Current 和 Next" },
-				{ title: "补齐 get_task", owner: "m_rev", done: "boss 和成员都可拉完整列表" },
-				{ title: "精简 TEAM", owner: "boss" },
-				{ title: "全量单测", owner: "boss" },
-			],
-			acceptance: "四门禁全绿",
-			boundaries: "永不 push；不碰 node_modules/",
+		const rootTask = await rt.createTask("boss", "完成状态块精简与游标改造", undefined, undefined, {
+			boundaries: ["永不 push", "不碰 node_modules/"],
+			verify: "pnpm check",
 		});
-		assert(staged.ok, `stageDraft 应成功：${staged.ok ? "" : staged.message}`);
-		assert(rt.confirmDraft().ok, "confirmDraft 应成功");
-
 		const s1 = rt.stewardState();
 		assert(s1, "应生成 boss 状态块");
 		assert(!s1.state.includes("<objective>") && !s1.state.includes("</PLAN>") && !s1.state.includes("<board>"), `状态块不应含 XML 标签：\n${s1.state}`);
-		assert(s1.state.includes("[GOAL]\n完成状态块精简与游标改造"), "应有唯一 [GOAL]");
-		assert(s1.state.includes("[TASKS 0/4 done]"), `应统一使用 [TASKS] 游标：\n${s1.state}`);
-		assert(s1.state.includes("Current: step-1 · 实现游标 @老周"), `步骤负责人应解析为代号：\n${s1.state}`);
-		assert(s1.state.includes("Next: step-2 · 补齐 get_task @老陈"), `应展示 Next：\n${s1.state}`);
-		assert(!s1.state.includes("全量单测") && s1.state.includes("2 other tasks omitted"), `后续步骤应折叠：\n${s1.state}`);
-		assert(s1.state.includes("Boundaries: 永不 push；不碰 node_modules/"), "应保留压缩边界");
+		assert(s1.state.includes(`[TASKS active=1]\nCurrent: ${rootTask.taskId}`) && s1.state.includes("完成状态块精简与游标改造"), `应包含自身根任务 [TASKS]：\n${s1.state}`);
+		assert(s1.state.includes("- boundaries: 永不 push | 不碰 node_modules/"), "应保留紧凑边界");
 		assert(s1.state.includes("老周(manager)") && !s1.state.includes("(m_fix)"), `TEAM 应只留姓名+完整角色名：\n${s1.state}`);
 
-		// 2) boss 调 finish_task({ taskId: "step-1" }) 推进计划游标
-		const finStep = await rt.finishTask("boss", "step-1", { outcome: "done", summary: "已完成" });
-		assert(finStep.ok && finStep.taskId === "step-1", `finish_task 应支持推进计划步骤：${JSON.stringify(finStep)}`);
+		// 2) Boss 调 updatePlan 更新 4 步三态清单：scope 不变（零重锚），但新生成的 state 快照包含树形结构供重锚时注入
+		const pRes = rt.updatePlan("boss", {
+			note: "分步推进",
+			steps: [
+				{ title: "实现游标", status: "done" },
+				{ title: "补齐 get_task", status: "in_progress" },
+				{ title: "精简 TEAM", status: "pending" },
+				{ title: "全量单测", status: "pending" },
+			],
+		});
+		assert(pRes.ok && pRes.message === "Plan updated", `updatePlan 应成功并返回零 Token 回执：${JSON.stringify(pRes)}`);
 		const s2 = rt.stewardState();
-		assert(s2.state.includes("[TASKS 1/4 done]") && s2.state.includes("Current: step-2") && s2.state.includes("Next: step-3"),
-			`推进后游标应移到 step-2/step-3：\n${s2.state}`);
-		assert(s2.scope !== s1.scope, "推进步骤后 scope 应变化以触发重锚");
+		assert(s2.scope === s1.scope, "更新 Plan 绝不能改变 scope 触发重锚");
+		assert(s2.state.includes("1/4 steps · 分步推进") && s2.state.includes("● 补齐 get_task"), `state 快照应携带树形结构：\n${s2.state}`);
 
-		// 3) 派一条带选填契约的成员工单并完工进入 pending_review：boss 状态块保持缓存稳定（不重锚），实时待验收由 get_task() 拉取
+		// 3) 派一条带选填契约的成员工单，成员同步 Plan 后完工进入 pending_review：boss 状态块保持缓存稳定（不重锚）
 		const t1 = await rt.createTask("阿岩", "检查边界条件", undefined, undefined, { files: ["src/index.ts:12"], verify: "pnpm unit" });
+		const wPlan = rt.updatePlan("w1", {
+			note: "阅读边界",
+			steps: [
+				{ title: "扫描入口", status: "done" },
+				{ title: "核对断言", status: "in_progress" },
+			],
+		});
+		assert(wPlan.ok && wPlan.taskId === t1.taskId, `成员 updatePlan 应自动绑定单活跃工单：${JSON.stringify(wPlan)}`);
+		const assignedWhileActive = rt.getTaskText();
+		assert(assignedWhileActive.includes("1/2 · 核对断言"), `get_task() 应实时透视成员 k/N 进度与当前步：\n${assignedWhileActive}`);
+
 		await rt.settlePending(2000);
 		const s3 = rt.stewardState();
-		assert(s3.scope === s2.scope && s3.state === s2.state, `成员工单进入 pending_review 不应击穿 boss 状态块缓存：\n${s3.state}`);
+		assert(s3.scope === s2.scope, `成员工单进入 pending_review 不应击穿 boss 状态块缓存：\n${s3.state}`);
 
-		// 4) 已确认计划下 get_task() 默认返回 assigned（全员实时状态 + 纯 goal 工单摘要），传 section="plan"/"all" 拉完整计划，传 taskId 查完整详情
+		// 4) get_task() 默认返回 assigned（全员实时状态 + 纯 goal 工单摘要），传 section="plan"/"all" 拉完整计划，传 taskId 查完整详情
 		const defaultAssigned = rt.getTaskText();
 		assert(defaultAssigned.includes("[TEAM STATUS]") && defaultAssigned.includes(`pending_review: ${t1.taskId}`),
 			`get_task() 默认应返回全员实时状态与待验收工单：\n${defaultAssigned}`);
 		assert(
-			!defaultAssigned.includes("[PLAN TASKS") && defaultAssigned.includes('get_task({ section: "plan" })')
+			!defaultAssigned.includes("[ACTIVE PLANS") && defaultAssigned.includes('get_task({ section: "plan" })')
 				&& defaultAssigned.includes("检查边界条件") && !defaultAssigned.includes("- files:") && !defaultAssigned.includes("- verify:"),
-			`get_task() 默认不应重复刷出整份计划，且列表摘要只保留纯 goal：\n${defaultAssigned}`,
+			`get_task() 默认不应刷出整份计划树，且列表摘要只保留纯 goal：\n${defaultAssigned}`,
 		);
 		const fullAll = rt.getTaskText({ section: "all" });
-		assert(fullAll.includes("[x] step-1") && fullAll.includes("[ ] step-4 · 全量单测") && fullAll.includes(t1.taskId),
-			`get_task({ section: "all" }) 应返回完整步骤与成员工单：\n${fullAll}`);
+		assert(fullAll.includes("✓ 实现游标") && fullAll.includes("○ 全量单测") && fullAll.includes(t1.taskId),
+			`get_task({ section: "all" }) 应返回完整步骤树与成员工单：\n${fullAll}`);
 		const planOnly = rt.getTaskText({ section: "plan" });
-		assert(planOnly.includes("[x] step-1") && !planOnly.includes("[ASSIGNED TASKS"), `get_task({ section: "plan" }) 应仅返回完整计划：\n${planOnly}`);
-		const step2Detail = rt.getTaskText({ taskId: "step-2" });
-		assert(step2Detail.includes("[TASK step-2]") && step2Detail.includes("boss 和成员都可拉完整列表"), `get_task(step-2) 应返回单步详情：\n${step2Detail}`);
+		assert(planOnly.includes("✓ 实现游标") && !planOnly.includes("[ASSIGNED TASKS"), `get_task({ section: "plan" }) 应仅返回活跃计划树：\n${planOnly}`);
+		const bossRootDetail = rt.getTaskText({ taskId: rootTask.taskId });
+		assert(bossRootDetail.includes(`[TASK ${rootTask.taskId}]`) && bossRootDetail.includes("● 补齐 get_task"), `get_task(rootTaskId) 应返回根任务与步骤树：\n${bossRootDetail}`);
 		const memberTaskDetail = rt.getTaskText({ taskId: t1.taskId });
 		assert(
 			memberTaskDetail.includes(`[TASK ${t1.taskId}]`) && memberTaskDetail.includes("检查边界条件")
 				&& memberTaskDetail.includes("- files: src/index.ts:12") && memberTaskDetail.includes("- verify: pnpm unit"),
 			`get_task(t1) 单条详情仍应保留完整契约字段：\n${memberTaskDetail}`,
 		);
+
+		// 4b) update_task：修订 pending_review 成员工单自动重激活回 active
+		const updatedT1 = await rt.updateTask("boss", t1.taskId, { goal: "补充检查异常分支", verify: "pnpm check" });
+		assert(updatedT1.ok && updatedT1.reactivated === true, `update_task 修改 pending_review 工单应自动重激活：${JSON.stringify(updatedT1)}`);
+		await rt.settlePending(2000);
+		assert(rt.getTaskText({ taskId: t1.taskId }).includes("补充检查异常分支"), "update_task 后详情应更新为新 goal");
 
 		// 5) 姓名（codename）查找：writeNotes 与 fire 直接传中文姓名生效
 		const notePath = rt.writeNotes("阿岩", "交接笔记内容");
@@ -1427,7 +1435,7 @@ await check("task-model/r2-1-cross-foreground-cancel：跨前台取消在跑工�
 	}
 });
 
-await check("task-model/r2-2-branch-switch-plan-immutability：完成 step-1 后切回完成前分支，step-1 必须保持 pending 且游标回到 step-1", async () => {
+await check("task-model/r2-2-branch-switch-plan-immutability：推进 Plan 步骤后切回旧分支，PlanEntry 深拷贝不可变且准确回滚", async () => {
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 	const { writePlanEntry, readPlanEntry } = await load("extension/plan-entry.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-r2-2-"));
@@ -1438,188 +1446,83 @@ await check("task-model/r2-2-branch-switch-plan-immutability：完成 step-1 后
 		const fakeCtx = { sessionManager: sm };
 
 		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		rt.setTask("分支回滚不可变性验证");
-		assert(rt.stageDraft({
-			task: "分支回滚不可变性验证",
-			members: [],
+		const rootTask = await rt.createTask("boss", "分支回滚不可变性验证");
+		rt.updatePlan("boss", {
+			note: "阶段一",
 			steps: [
-				{ title: "步骤一", owner: "boss" },
-				{ title: "步骤二", owner: "boss" },
+				{ title: "步骤一", status: "in_progress" },
+				{ title: "步骤二", status: "pending" },
 			],
-		}).ok, "stageDraft 应成功");
-		assert(rt.confirmDraft().ok, "confirmDraft 应成功");
-		// 恢复 confirmed 后完成步骤不得把 plan.md 的确认时间改成「现在」。
-		const confirmedAt = /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-		assert(confirmedAt && !Number.isNaN(Date.parse(confirmedAt)), `确认时间应是 ISO 时间：${confirmedAt}`);
-		// A 方案：确认时间随 entry 走，恢复时优先用 entry 里的值。
-		writePlanEntry(fakePi, { draft: rt.currentDraft, phase: rt.draftPhase, confirmedAt: rt.confirmedAt });
+		});
+		const snapV1 = rt.bossActivePlan().plan;
+		writePlanEntry(fakePi, { taskId: rootTask.taskId, task: rt.currentTask, bossPlan: snapV1 });
 		const leafBeforeDone = sm.getLeafId();
-		assert(leafBeforeDone, "确认后应有会话叶子节点");
+		assert(leafBeforeDone, "写入首版 Plan 后应有会话叶子节点");
 
-		// 完成 step-1 并写入新分支记录
-		const fin = await rt.finishTask("boss", "step-1", { outcome: "done" });
-		assert(fin.ok, `finishTask(step-1) 应成功：${JSON.stringify(fin)}`);
-		writePlanEntry(fakePi, { draft: rt.currentDraft, phase: rt.draftPhase, confirmedAt: rt.confirmedAt });
-		assert(rt.stewardState().state.includes("Current: step-2"), "完成后游标应指向 step-2");
+		// 尝试原地篡改调用方引用，不得污染会话 entry 快照
+		snapV1.steps[0].status = "done";
+
+		// 推进到步骤二并写入新分支记录
+		rt.updatePlan("boss", {
+			note: "阶段二",
+			steps: [
+				{ title: "步骤一", status: "done" },
+				{ title: "步骤二", status: "in_progress" },
+			],
+		});
+		writePlanEntry(fakePi, { taskId: rootTask.taskId, task: rt.currentTask, bossPlan: rt.bossActivePlan()?.plan ?? null });
+		assert(rt.bossActivePlan()?.plan.steps[1].status === "in_progress", "新分支游标应指向步骤二");
 
 		// 切回完成前的旧分支并恢复
 		sm.branch(leafBeforeDone);
 		const restored = readPlanEntry(fakeCtx);
-		assert(restored?.draft, "切回旧分支应读回旧计划快照");
-		assert(restored.draft.steps[0].status === "pending", `旧分支快照的 step-1 绝不能被原地改成 done：${JSON.stringify(restored.draft.steps)}`);
-		assert(restored.confirmedAt === confirmedAt, `entry 应把确认时间带回：${confirmedAt} -> ${restored.confirmedAt}`);
-		rt.restoreDraft(restored.draft, restored.phase, restored.task, restored.confirmedAt);
-		const afterSwitch = rt.stewardState().state;
-		assert(afterSwitch.includes("[TASKS 0/2 done]") && afterSwitch.includes("Current: step-1"), `切回旧分支后游标应回到 step-1：\n${afterSwitch}`);
-		const refinished = await rt.finishTask("boss", "step-1", { outcome: "done" });
-		assert(refinished.ok, `恢复后再结单应成功：${JSON.stringify(refinished)}`);
-		const restoredAt = /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-		assert(restoredAt === confirmedAt, `从会话恢复的 confirmed 计划完成步骤时不得改写确认时间：${confirmedAt} -> ${restoredAt}`);
-		// 旧 version:1 条目（没有 confirmedAt）= 确认时间不可知：plan.md 是共享单文件，
-		// 同名任务行一致也证明不了「这就是本次确认」，所以一律写明确的未知标记。
-		// （曾被判定为缺陷的实现会在这些场景里借用文件里那条确认时间——正是被打回的原因。）
-		const atOf = () => /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-		const isNow = (value) => Math.abs(Date.now() - Date.parse(value ?? "")) < 60_000;
-
-		// 场景 A（boss 点名那条）：plan.md 已被**同名任务**写成别人的确认时间 → 不得借用。
-		const rtSameTitle = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		writeFileSync(stewardPaths(dir).plan, `# 编制计划\n\n- 任务：${restored.draft.task}\n- 确认时间：2026-01-01T00:00:00.000Z\n`, "utf8");
-		rtSameTitle.restoreDraft(restored.draft, "confirmed", restored.draft.task);
-		assert(rtSameTitle.confirmedAt === undefined, `旧条目恢复后确认时间应为未知（undefined）：${rtSameTitle.confirmedAt}`);
-		assert(await rtSameTitle.finishTask("boss", "step-1", { outcome: "done" }).then((r) => r.ok), "旧条目完成步骤应成功");
-		const sameTitleAt = atOf();
-		assert(sameTitleAt === "未知（旧记录）", `旧条目 + 同名任务：应写未知标记：${sameTitleAt}`);
-		assert(sameTitleAt !== "2026-01-01T00:00:00.000Z", `旧条目 + 同名任务：不得借用文件里那条确认时间：${sameTitleAt}`);
-		assert(!isNow(sameTitleAt), `旧条目 + 同名任务：不得写本次 finishTask 的时刻：${sameTitleAt}`);
-		rtSameTitle.stop();
-
-		// 场景 B：plan.md 属于**别的任务** → 同样只写未知标记，不把别人的时间写进本任务计划。
-		const rtOther = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		writeFileSync(stewardPaths(dir).plan, "# 编制计划\n\n- 任务：别的任务\n- 确认时间：2025-05-05T00:00:00.000Z\n", "utf8");
-		rtOther.restoreDraft(restored.draft, "confirmed", restored.draft.task);
-		assert(await rtOther.finishTask("boss", "step-1", { outcome: "done" }).then((r) => r.ok), "旧条目（异名）完成步骤应成功");
-		const otherAt = atOf();
-		assert(otherAt === "未知（旧记录）", `旧条目 + 别的任务：应写未知标记：${otherAt}`);
-		assert(otherAt !== "2025-05-05T00:00:00.000Z", `旧条目 + 别的任务：不得把别人的确认时间写成本任务的：${otherAt}`);
-		rtOther.stop();
-
-		// 场景 C：plan.md 里根本没有确认时间行 → 未知标记（不用当前时刻冒充）。
-		const rtNoAt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		writeFileSync(stewardPaths(dir).plan, `# 编制计划\n\n- 任务：${restored.draft.task}\n`, "utf8");
-		rtNoAt.restoreDraft(restored.draft, "confirmed", restored.draft.task);
-		assert(await rtNoAt.finishTask("boss", "step-1", { outcome: "done" }).then((r) => r.ok), "没有确认时间行时完成步骤仍应成功");
-		assert(atOf() === "未知（旧记录）", `没有确认时间行时应写未知标记：${atOf()}`);
-		rtNoAt.stop();
-
-		// 显式 confirmedAt（新条目）优先于任何文件内容：恢复后完成步骤写回原时间。
-		const rtExplicit = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		const explicitAt = "2026-02-02T00:00:00.000Z";
-		writeFileSync(stewardPaths(dir).plan, `# 编制计划\n\n- 任务：${restored.draft.task}\n- 确认时间：2026-03-03T00:00:00.000Z\n`, "utf8");
-		rtExplicit.restoreDraft(restored.draft, "confirmed", restored.draft.task, explicitAt);
-		assert(await rtExplicit.finishTask("boss", "step-1", { outcome: "done" }).then((r) => r.ok), "带显式确认时间恢复后完成步骤应成功");
-		assert(atOf() === explicitAt, `显式确认时间必须保持：${explicitAt} -> ${atOf()}`);
-		rtExplicit.stop();
-
-		// 交错：A 确认 taskX → B 确认 taskY 覆盖同一份 plan.md → A 恢复后完成步骤，
-		// A 的确认时间既不变、也不能是 Y 的时间。
-		const { SessionManager: SM2 } = await import("@earendil-works/pi-coding-agent");
-		const smA = SM2.inMemory(dir);
-		const piA = { appendEntry: (customType, data) => smA.appendCustomEntry(customType, data) };
-		const rtX = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		rtX.setTask("任务 X");
-		assert(rtX.stageDraft({ task: "任务 X", members: [], steps: [{ title: "一", owner: "boss" }, { title: "二", owner: "boss" }] }).ok, "X 的 stageDraft 应成功");
-		assert(rtX.confirmDraft().ok, "X 的 confirmDraft 应成功");
-		const tX = /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-		writePlanEntry(piA, { draft: rtX.currentDraft, phase: rtX.draftPhase, ...(rtX.confirmedAt ? { confirmedAt: rtX.confirmedAt } : {}) });
-		const entryX = readPlanEntry({ sessionManager: smA });
-		rtX.stop();
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		const rtY = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		rtY.setTask("任务 Y");
-		assert(rtY.stageDraft({ task: "任务 Y", members: [], steps: [{ title: "一", owner: "boss" }] }).ok, "Y 的 stageDraft 应成功");
-		assert(rtY.confirmDraft().ok, "Y 的 confirmDraft 应成功");
-		const tY = /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-		assert(tX && tY && tX !== tY, `X 与 Y 的确认时间必须不同：${tX} / ${tY}`);
-		rtY.stop();
-		const rtX2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		rtX2.restoreDraft(entryX.draft, entryX.phase, entryX.task, entryX.confirmedAt);
-		assert(await rtX2.finishTask("boss", "step-1", { outcome: "done" }).then((r) => r.ok), "A 恢复后完成步骤应成功");
-		const xAfterB = /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-		assert(xAfterB === tX, `A 的确认时间必须保持不变：${tX} -> ${xAfterB}`);
-		assert(xAfterB !== tY, `A 的确认时间不能是 Y 的时间：${xAfterB} / ${tY}`);
-		rtX2.stop();
+		assert(restored?.bossPlan, "切回旧分支应读回旧 Plan 快照");
+		assert(restored.bossPlan.steps[0].status === "in_progress", `旧分支快照的 step-1 绝不能被原地改成 done：${JSON.stringify(restored.bossPlan.steps)}`);
+		rt.restoreBossBranchPlan(restored);
+		assert(rt.bossActivePlan()?.plan.steps[0].status === "in_progress" && rt.bossActivePlan()?.plan.note === "阶段一", "恢复后账本回到旧分支快照");
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-await check("task-model/r2-2-confirmed-at-per-session：同名计划两个会话快照各自保留自己的确认时间", async () => {
-	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-	const { writePlanEntry, readPlanEntry } = await load("extension/plan-entry.js");
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-2-confirmed-at-"));
+await check("task-model/r2-2-per-task-plan-isolation：并行多任务角色必须显式指定 taskId，且各工单 Plan 互不串扰", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-r2-2-multi-plan-"));
 	try {
 		buildSampleTeam(dir);
-		const task = "同名计划跨会话";
-		const draftOf = () => ({
-			task,
-			members: [],
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.runTask = () => new Promise(() => {});
+		const tA = await rt.createTask("m_fix", "修复模块 A");
+		const tB = await rt.createTask("m_fix", "修复模块 B");
+
+		// m_fix 名下有两条活跃工单：省略 taskId 调用 updatePlan 必须拒绝并提示显式指定
+		const ambiguous = rt.updatePlan("m_fix", {
 			steps: [
-				{ title: "步骤一", owner: "boss" },
-				{ title: "步骤二", owner: "boss" },
+				{ title: "拆解", status: "in_progress" },
+				{ title: "汇总", status: "pending" },
 			],
 		});
-		const sessionOf = (label) => {
-			const sm = SessionManager.inMemory(dir);
-			return {
-				sm,
-				ctx: { sessionManager: sm },
-				pi: { appendEntry: (customType, data) => sm.appendCustomEntry(customType, data) },
-				label,
-			};
-		};
-		const entryOf = (session, rt) => {
-			writePlanEntry(session.pi, { draft: rt.currentDraft, phase: rt.draftPhase, confirmedAt: rt.confirmedAt });
-			return readPlanEntry(session.ctx);
-		};
+		assert(!ambiguous.ok && ambiguous.message.includes(tA.taskId) && ambiguous.message.includes(tB.taskId), `多活跃任务省略 taskId 应拒绝：${JSON.stringify(ambiguous)}`);
 
-		// 会话 A 先确认（T1），会话 B 稍后确认同一份计划（T2）；plan.md 归最后确认的那份。
-		const rtA = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		rtA.setTask(task);
-		assert(rtA.stageDraft(draftOf()).ok, "A 的 stageDraft 应成功");
-		assert(rtA.confirmDraft().ok, "A 的 confirmDraft 应成功");
-		const entryA = entryOf(sessionOf("A"), rtA);
-		const t1 = entryA?.confirmedAt;
-		assert(t1 && !Number.isNaN(Date.parse(t1)), `A 的 entry 应带回确认时间：${t1}`);
-		rtA.stop();
-
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		const rtB = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		rtB.setTask(task);
-		assert(rtB.stageDraft(draftOf()).ok, "B 的 stageDraft 应成功");
-		assert(rtB.confirmDraft().ok, "B 的 confirmDraft 应成功");
-		const entryB = entryOf(sessionOf("B"), rtB);
-		const t2 = entryB?.confirmedAt;
-		assert(t2 && !Number.isNaN(Date.parse(t2)), `B 的 entry 应带回确认时间：${t2}`);
-		assert(t1 !== t2, `两份快照的确认时间必须不同：${t1} / ${t2}`);
-		rtB.stop();
-		// 此时 plan.md 记的是 B（最后确认）的时间：谁恢复谁都不该被它带跑。
-		const onDisk = /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-		assert(onDisk === t2, `plan.md 应属于最后确认的会话 B：${onDisk}`);
-
-		const relive = async (entry, label) => {
-			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-			rt.restoreDraft(entry.draft, entry.phase, entry.task, entry.confirmedAt);
-			const done = await rt.finishTask("boss", "step-1", { outcome: "done" });
-			assert(done.ok, `${label} 恢复后完成步骤应成功：${JSON.stringify(done)}`);
-			const at = /^- 确认时间：(.*)$/m.exec(readFileSync(stewardPaths(dir).plan, "utf8"))?.[1];
-			rt.stop();
-			return at;
-		};
-		const reliveA = await relive(entryA, "A");
-		assert(reliveA === t1, `A 恢复后必须写回 A 自己的确认时间：${t1} -> ${reliveA}`);
-		const reliveB = await relive(entryB, "B");
-		assert(reliveB === t2, `B 恢复后必须写回 B 自己的确认时间：${t2} -> ${reliveB}`);
+		const planA = rt.updatePlan("m_fix", {
+			taskId: tA.taskId,
+			note: "A 计划",
+			steps: [
+				{ title: "A-1", status: "in_progress" },
+				{ title: "A-2", status: "pending" },
+			],
+		});
+		const planB = rt.updatePlan("m_fix", {
+			taskId: tB.taskId,
+			note: "B 计划",
+			steps: [
+				{ title: "B-1", status: "done" },
+				{ title: "B-2", status: "in_progress" },
+			],
+		});
+		assert(planA.ok && planB.ok, "显式指定 taskId 后两条任务各自维护独立 Plan");
+		assert(rt.getTaskText({ taskId: tA.taskId }).includes("A-1") && !rt.getTaskText({ taskId: tA.taskId }).includes("B-1"), "两条工单的 Plan 互不覆盖");
+		await rt.stopAndWait();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

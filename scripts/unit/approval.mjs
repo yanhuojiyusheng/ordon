@@ -33,24 +33,23 @@ import {
 } from "./lib/context.mjs";
 
 // 首次组队审批的三条行为（契约：重启后可处理、拒绝后继续拦截、批准入册后放行）。
-await check("门禁：没有计划、团队也空着时，finish 不该把没做过的活记成完成", async () => {
+await check("门禁：空团队待审批或仍有下属工单未结清时，Boss 根任务 finish_task(done) 被拦", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-fin-"));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
-	// 刚进模式：phase=idle、花名册空 —— 这时收尾等于「什么都没做也算完成」。
-	const why = runtime.finishBlock();
-	assert(why, "空团队 + 没有计划时 finish 应被拦");
-	assert(/propose_plan|编制计划/.test(why), `拦下时要指向下一步：${why}`);
-	// 有成员之后放行（老团队跨任务复用，不该被这条拦住）。
-	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
-	saveTeam(paths, team);
-	const runtime2 = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
-	assert(runtime2.finishBlock() === undefined, `有成员时不该拦：${runtime2.finishBlock()}`);
+	const missing = await runtime.finishTask("boss", "t-missing", { outcome: "done" });
+	assert(!missing.ok, "不存在的根任务不能假结单");
+	const rootTask = await runtime.createTask("boss", "整理仓库文档");
+	await runtime.hire([{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
+	assert(runtime.pendingApproval(), "空团队首次雇佣应进入待审批");
+	const whilePending = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
+	assert(!whilePending.ok && /用户批准|审批/.test(whilePending.message), `待审批期间不能结掉根任务：${whilePending.message}`);
+	await runtime.approveHire();
+	const closed = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
+	assert(closed.ok, `审批完成且无未结子单后应能结掉根任务：${closed.message}`);
 	runtime.stop();
-	runtime2.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -242,16 +241,9 @@ await check("审批：拒绝后继续拦截实施与派活，团队保持为空"
 	const paths = stewardPaths(dir);
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.start();
-	// 先确认计划，模拟「用户已点头、boss 已提交首批申请」那一刻。
 	runtime.setTask("整理仓库文档");
-	const staged = runtime.stageDraft({
-		task: "整理仓库文档",
-		approach: "先调研再动手",
-		members: [{ name: "a1", codename: "阿一", role: "worker", department: "docs", responsibility: "改文档" }],
-		steps: [{ title: "调研现状", owner: "boss" }],
-	});
-	assert(staged.ok, `草案应能暂存：${staged.message}`);
-	assert(runtime.confirmDraft().ok, "草案应能确认");
+	const rootTask = await runtime.createTask("boss", "整理仓库文档");
+	assert(rootTask.taskId, "Boss 自建根任务应成功");
 	await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
 	assert(runtime.pendingApproval(), "应当有等批准的申请");
 
@@ -288,13 +280,7 @@ await check("审批：批准入册后 boss 可以亲自执行计划里的任何�
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => runtime.lines() });
 	runtime.start();
 	runtime.setTask("整理仓库文档");
-	runtime.stageDraft({
-		task: "整理仓库文档",
-		approach: "先调研再动手",
-		members: [{ name: "a1", codename: "阿一", role: "worker", department: "docs", responsibility: "改文档" }],
-		steps: [{ title: "调研现状", owner: "boss" }],
-	});
-	runtime.confirmDraft();
+	await runtime.createTask("boss", "整理仓库文档");
 	const asked = await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
 	assert(!asked.ok, "首批应当先立申请");
 	const request = runtime.pendingApproval();
