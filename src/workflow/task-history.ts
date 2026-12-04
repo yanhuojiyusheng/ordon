@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import type { TaskLifecycleState } from "./inject.js";
+import type { TaskPlanSnapshot } from "./task-plan.js";
 
 const MAX_TASK_HISTORY = 500;
 const COMPACT_THRESHOLD_LINES = 600;
@@ -55,6 +56,7 @@ export interface InFlightTaskRecord {
 	reportPath?: string;
 	reportedDone?: boolean;
 	lastReportText?: string;
+	plan?: TaskPlanSnapshot;
 }
 
 /** 主线程同步睡眠（Node 允许对 SharedArrayBuffer 调用 Atomics.wait）。 */

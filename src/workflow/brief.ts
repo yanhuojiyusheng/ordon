@@ -114,3 +114,71 @@ export function extractTaskGoal(taskText: string): string {
 	const stripped = taskText.replace(BRIEF_META_TAIL_RE, "").trim();
 	return stripped || taskText.trim();
 }
+
+export interface TaskPatchInput {
+	goal?: string;
+	files?: string[];
+	context?: string;
+	boundaries?: readonly string[] | string;
+	verify?: string;
+}
+
+/** 从已拼装的工单正文中拆回 `goal` 与选填契约字段，供 `update_task` 做局部覆盖合并。 */
+export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<TaskBrief, "isolate"> } {
+	const match = BRIEF_META_TAIL_RE.exec(taskText);
+	if (!match) {
+		return { goal: taskText.trim(), brief: {} };
+	}
+	const goal = taskText.slice(0, match.index).trim() || taskText.trim();
+	const tail = taskText.slice(match.index + 1);
+	const brief: Omit<TaskBrief, "isolate"> = {};
+	for (const line of tail.split(/\r?\n/)) {
+		if (line.startsWith("- files:")) {
+			const items = line.slice("- files:".length).split(",").map((s) => s.trim()).filter(Boolean);
+			if (items.length > 0) brief.files = items;
+		} else if (line.startsWith("- context:")) {
+			const val = line.slice("- context:".length).trim();
+			if (val) brief.context = val;
+		} else if (line.startsWith("- boundaries:")) {
+			const items = line.slice("- boundaries:".length).split("|").map((s) => s.trim()).filter(Boolean);
+			if (items.length > 0) brief.boundaries = items;
+		} else if (line.startsWith("- verify:")) {
+			const val = line.slice("- verify:".length).trim();
+			if (val) brief.verify = val;
+		}
+	}
+	return { goal, brief };
+}
+
+/** 将 `update_task` 的局部字段合并到既有工单正文上，返回新拼装正文与最新 `files` 列表。 */
+export function mergeTaskBrief(
+	currentText: string,
+	patch: TaskPatchInput,
+): { text: string; files: string[] } {
+	const parsed = parseTaskBrief(currentText);
+	const nextGoal = patch.goal !== undefined ? patch.goal.trim() : parsed.goal;
+	const nextFiles =
+		patch.files !== undefined
+			? patch.files.map((f) => f.trim()).filter(Boolean)
+			: (parsed.brief.files ?? []);
+	const nextContext =
+		patch.context !== undefined
+			? patch.context.trim() || undefined
+			: parsed.brief.context;
+	const nextBoundaries =
+		patch.boundaries !== undefined
+			? normalizeBoundaries(patch.boundaries)
+			: normalizeBoundaries(parsed.brief.boundaries);
+	const nextVerify =
+		patch.verify !== undefined
+			? patch.verify.trim() || undefined
+			: parsed.brief.verify;
+
+	const text = formatTaskBrief(nextGoal, {
+		files: nextFiles,
+		context: nextContext,
+		boundaries: nextBoundaries,
+		verify: nextVerify,
+	});
+	return { text, files: nextFiles };
+}

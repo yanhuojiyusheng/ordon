@@ -18,8 +18,8 @@ import { TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import { alignDepartments, checkDepartments, departmentBy, departmentOf, locateMember } from "./department.js";
 
-/** 动作种类：管理类（hire/fire/note/create_task/finish_task/worktree）与对话类（talk）统一走授权。 */
-export type Action = "hire" | "fire" | "note" | "create_task" | "finish_task" | "worktree" | "talk";
+/** 动作种类：管理类（hire/fire/note/create_task/update_task/finish_task/worktree）与对话类（talk）统一走授权。 */
+export type Action = "hire" | "fire" | "note" | "create_task" | "update_task" | "finish_task" | "worktree" | "talk";
 
 export interface Request {
 	/** 发起者的成员名（前台发起时用 `"boss"`）。 */
@@ -137,12 +137,13 @@ export function authorize(team: Team, request: Request): Verdict {
 		};
 	}
 
-	if (request.action === "finish_task") {
+	if (request.action === "finish_task" || request.action === "update_task") {
+		const actionLabel = request.action === "update_task" ? "update_task 修改任务" : "finish_task 结单";
 		if (!callerIsManager) {
-			return { ok: false, reason: `拒绝：${caller.codename} 不是现任部门主管，只有派活人或 boss 可以 finish_task 结单` };
+			return { ok: false, reason: `拒绝：${caller.codename} 不是现任部门主管，只有派活人或 boss 可以 ${actionLabel}` };
 		}
 		if (request.assigner && request.assigner !== caller.name) {
-			return { ok: false, reason: `拒绝：该任务由 ${request.assigner} 派出，只有原派活人或 boss 可以 finish_task 结单` };
+			return { ok: false, reason: `拒绝：该任务由 ${request.assigner} 派出，只有原派活人或 boss 可以 ${actionLabel}` };
 		}
 		return { ok: true };
 	}

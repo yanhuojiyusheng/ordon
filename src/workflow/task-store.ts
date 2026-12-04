@@ -4,6 +4,7 @@ import { reportFile, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
+import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
 import type { WorktreeRecord } from "./worktree.js";
 
 /** 单条任务在途运行快照（仅在当前执行回合未落盘结算前存在；结单前任务本身保留在统一账本中）。 */
@@ -40,6 +41,8 @@ export interface UnifiedTaskRecord {
 	generation?: number;
 	/** 最近一次写入 metrics.jsonl 的状态，用于避免重复计费及补记提前结单的 done 指标。 */
 	metricStatus?: "done" | "unknown" | "failed";
+	/** 执行人为该工单维护的个人自驱步骤清单（结单时归档至报告）。 */
+	plan?: TaskPlanSnapshot;
 	/** 在途执行快照；回合落盘结算后清除，任务仍保留至 `finish_task` 结单。 */
 	run?: TaskRunSnapshot;
 }
@@ -125,7 +128,13 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 		if (rawTasks.version === 2) {
 			for (const entry of rawTasks.tasks) {
 				if (!isRecord(entry) || typeof entry.taskId !== "string" || typeof entry.target !== "string") continue;
-				map.set(entry.taskId, entry as unknown as UnifiedTaskRecord);
+				const rec = { ...(entry as unknown as UnifiedTaskRecord) };
+				if (entry.plan !== undefined) {
+					const parsedPlan = normalizeStoredPlan(entry.plan);
+					if (parsedPlan) rec.plan = parsedPlan;
+					else delete rec.plan;
+				}
+				map.set(rec.taskId, rec);
 			}
 		} else {
 			for (const entry of rawTasks.tasks) {

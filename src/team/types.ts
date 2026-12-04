@@ -177,6 +177,12 @@ export interface MemberStatus {
 	/** 聚焦日志中已经完成的原文行，含空行，新的在后面，只留内存。 */
 	recent?: string[];
 	taskId?: string;
+	/** M13 安全落盘：个人执行计划已完成步数（纯数字）。 */
+	planDone?: number;
+	/** M13 安全落盘：个人执行计划总步数（纯数字）。 */
+	planTotal?: number;
+	/** 仅留内存展示：当前正在推进的计划步骤标题（落盘时由 redactStatus 剥离）。 */
+	planCurrent?: string;
 	/** Set when state is `stuck` or `dead`. */
 	note?: string;
 }

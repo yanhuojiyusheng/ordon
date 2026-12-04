@@ -4,6 +4,7 @@
 
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
+import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
 
 /**
@@ -187,7 +188,21 @@ export type RackEvent =
 	/** manager 给成员留的交接笔记。 */
 	| { kind: "note"; requestId: string; generation: number; target: string; text: string }
 	/** manager 查看或清理本部门隔离 worktree（严禁 merge）。 */
-	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "drop" | "prune"; taskId?: string };
+	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "drop" | "prune"; taskId?: string }
+	/** 成员同步当前任务的个人执行计划快照（不重锚状态块）。 */
+	| { kind: "plan"; generation: number; taskId?: string; note?: string; steps: PlanStep[]; updatedAt: number }
+	/** manager 修改自己派出的未结单任务契约。 */
+	| {
+			kind: "update_task";
+			requestId: string;
+			generation: number;
+			taskId: string;
+			goal?: string;
+			files?: string[];
+			context?: string;
+			boundaries?: string[] | string;
+			verify?: string;
+	  };
 
 const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"text_delta",
@@ -210,6 +225,8 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"delegate",
 	"note",
 	"worktree",
+	"plan",
+	"update_task",
 ]);
 
 /** 在 IPC 边界校验入站 JSON 对象是否为已知的 RackEvent。 */
@@ -236,10 +253,10 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "get_task", "finish_task", "worktree", "talk", "note", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "talk", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "talk", "report", "wait"],
-	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "talk", "report", "wait"],
+	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "update_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"],
+	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
 };
 
 /** 兼容旧名字：worker 的工具集就是默认工具集。 */

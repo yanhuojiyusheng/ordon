@@ -38,7 +38,12 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		return undefined;
 	};
-	const pickArray = (key: string): unknown[] => (Array.isArray(a[key]) ? a[key] : []);
+	const pickArray = (...keys: string[]): unknown[] => {
+		for (const key of keys) {
+			if (Array.isArray(a[key])) return a[key] as unknown[];
+		}
+		return [];
+	};
 	const pickNum = (key: string): number | undefined =>
 		typeof a[key] === "number" && Number.isFinite(a[key]) ? a[key] : undefined;
 
@@ -78,6 +83,38 @@ export function describeTool(tool: string, args: unknown): string {
 			const isolate = a.isolate === true ? " [隔离]" : "";
 			detail = [target ? `→ ${target}` : undefined, body].filter(Boolean).join(": ") + isolate;
 			detail = detail.trim() || undefined;
+			break;
+		}
+		case "update_task": {
+			const taskId = pick("taskId");
+			const body = pick("goal", "context", "verify");
+			detail = [taskId, body].filter(Boolean).join(": ") || undefined;
+			break;
+		}
+		case "plan": {
+			const steps = pickArray("steps", "plan");
+			const note = pick("note", "explanation");
+			if (steps.length === 0) {
+				detail = "cleared";
+			} else {
+				let done = 0;
+				let current: string | undefined;
+				const stepTitle = (s: Record<string, unknown>): string | undefined =>
+					typeof s.title === "string" ? s.title.trim() : typeof s.step === "string" ? s.step.trim() : undefined;
+				for (const raw of steps) {
+					if (!raw || typeof raw !== "object") continue;
+					const s = raw as Record<string, unknown>;
+					if (s.status === "done" || s.status === "completed") done += 1;
+					else if (s.status === "in_progress" && !current) current = stepTitle(s);
+				}
+				if (!current) {
+					const firstPending = steps.find(
+						(raw) => raw && typeof raw === "object" && (raw as Record<string, unknown>).status === "pending",
+					) as Record<string, unknown> | undefined;
+					if (firstPending) current = stepTitle(firstPending);
+				}
+				detail = [`${done}/${steps.length}`, current ?? note].filter(Boolean).join(" · ") || undefined;
+			}
 			break;
 		}
 		case "talk": {
@@ -155,14 +192,6 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		case "get_task": {
 			detail = pick("taskId", "section");
-			break;
-		}
-		case "propose_plan": {
-			const task = pick("task");
-			const mCount = pickArray("members").length;
-			const sCount = pickArray("steps").length;
-			const counts = mCount || sCount ? `(${mCount}人/${sCount}步)` : undefined;
-			detail = [task, counts].filter(Boolean).join(" ") || undefined;
 			break;
 		}
 		case "department": {
@@ -264,7 +293,15 @@ export function safeStatusNote(note?: string): string | undefined {
  * 会把密钥写进文件；模型原文也可能带用户内容。内存里那份不动，面板照样看得到。
  */
 export function redactStatus(status: MemberStatus): MemberStatus {
-	const { currentTool: _tool, lastText: _text, recent: _recent, preview: _preview, note, ...rest } = status;
+	const {
+		currentTool: _tool,
+		lastText: _text,
+		recent: _recent,
+		preview: _preview,
+		planCurrent: _planCurrent,
+		note,
+		...rest
+	} = status;
 	const safe = safeStatusNote(note);
 	return { ...rest, ...(safe ? { note: safe } : {}) };
 }
@@ -595,6 +632,38 @@ export class StatusTracker {
 		);
 		if (recovered.recent) status.recent = recovered.recent;
 		if (recovered.preview) status.preview = recovered.preview;
+	}
+
+	/**
+	 * 同步成员的个人执行计划进度到状态跟踪器与聚焦日志（不递增 `revision`，绝不触发状态块重锚）。
+	 * 落盘到 `status/<name>.json` 时仅保留 `{ planDone, planTotal }` 计数（遵守 M13 脱敏）。
+	 */
+	setPlan(
+		name: string,
+		plan: { done: number; total: number; current?: string; treeLines?: string[] } | undefined,
+	): void {
+		const status = this.states.get(name) ?? { name, state: "idle" as MemberState, lastEventAt: Date.now() };
+		if (!plan || plan.total <= 0) {
+			delete status.planDone;
+			delete status.planTotal;
+			delete status.planCurrent;
+		} else {
+			status.planDone = plan.done;
+			status.planTotal = plan.total;
+			if (plan.current) status.planCurrent = plan.current;
+			else delete status.planCurrent;
+			if (plan.treeLines && plan.treeLines.length > 0) {
+				if (status.lastText) {
+					status.recent = [...(status.recent ?? []), status.lastText].slice(-FOCUS_LOG_MAX);
+					delete status.lastText;
+				}
+				const formatted = plan.treeLines.map((line) => `  ${line}`);
+				status.recent = [...(status.recent ?? []), ...formatted].slice(-FOCUS_LOG_MAX);
+			}
+		}
+		this.states.set(name, status);
+		this.persist(redactStatus(status));
+		this.onChange();
 	}
 
 	private flush(status: MemberStatus, persist = true): void {

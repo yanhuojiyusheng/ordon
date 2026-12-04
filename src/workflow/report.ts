@@ -147,6 +147,8 @@ export function renderReport(input: {
 	 */
 	delivery?: string;
 	cleanupWarning?: string;
+	/** 结单归档时的个人执行计划 Markdown。 */
+	planMarkdown?: string;
 }): string {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
 	// `## Result` 只放正文：正式交付过正文的失败保留交付物，诊断挪进既有 `## Warnings` 段；
@@ -174,6 +176,7 @@ export function renderReport(input: {
 		"",
 		input.task,
 		"",
+		...(input.planMarkdown?.trim() ? ["## Plan", "", input.planMarkdown.trim(), ""] : []),
 		"## Result",
 		"",
 		result,
