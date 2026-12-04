@@ -1,21 +1,45 @@
 import {
+	readdirSync,
+	rmSync,
+	statSync,
+} from "node:fs";
+import {
 	LiveContext,
 	assert,
 	buildStewardState,
 	check,
 	escapePromptPayload,
+	freshProject,
 	load,
+	readBoard,
 	withBoard,
+	writeBoard,
 } from "./lib/context.mjs";
 
 // ---- 黑板拼进派活文本 ----
-await check("黑板：内容非空时包在 <steward-board> 里拼到任务前面", () => {
+await check("黑板：内容非空时包在 <steward-board> 里拼到任务前面；落盘走 tmp+rename 原子替换", () => {
 	assert(withBoard("", "干活") === "干活", "空黑板不该拼");
 	assert(withBoard("   ", "干活") === "干活", "全空白也不该拼");
 	const out = withBoard("# 目标\n修 README\n", "改错字");
 	assert(out.startsWith("<steward-board>"), "应有 <steward-board> 前缀");
 	assert(out.includes("修 README"), "黑板内容应可见");
 	assert(out.trimEnd().endsWith("改错字"), "任务应在后面");
+
+	// 注入块每轮都读黑板，直接截断写会让读者拿到半个文件。
+	// rename 换的是目录项，旧 inode 在替换前仍被占用，因此写后 inode 必然变化；
+	// 原地 writeFileSync 则保持同一 inode —— 这条断言在修复前会红。
+	const { dir, paths } = freshProject("board-atomic");
+	try {
+		writeBoard(paths, "旧黑板\n");
+		const before = statSync(paths.board).ino;
+		assert(readBoard(paths) === "旧黑板\n", "写入后应能读回");
+		writeBoard(paths, "新黑板\n");
+		assert(readBoard(paths) === "新黑板\n", "原子替换后应读到完整新内容");
+		assert(statSync(paths.board).ino !== before, "写黑板应通过 tmp+rename 换新 inode，而非原地覆盖");
+		assert(readdirSync(paths.root).every((name) => !name.endsWith(".tmp")), "不应残留临时文件");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 // ---- 用量与费用 ----

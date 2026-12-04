@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import type { Member, Role, Team } from "../team/types.js";
 import { departmentBy, departmentOf } from "../team/department.js";
@@ -50,7 +50,10 @@ export function readAgentPersona(paths: StewardPaths | undefined, name: string):
 export function writeMemberPersona(paths: StewardPaths, name: string, persona: string): string {
 	mkdirSync(paths.agents, { recursive: true });
 	const file = agentFile(paths, name);
-	writeFileSync(file, `${persona.trim()}\n`, "utf8");
+	// 同目录临时文件 + rename：读者（每轮提示词拼装）不会读到写了一半的人设。
+	const tmp = `${file}.${process.pid}.tmp`;
+	writeFileSync(tmp, `${persona.trim()}\n`, "utf8");
+	renameSync(tmp, file);
 	return file;
 }
 

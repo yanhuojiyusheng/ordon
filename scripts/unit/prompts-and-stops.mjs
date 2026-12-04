@@ -4,6 +4,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -122,7 +123,7 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 	}
 });
 
-await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt；读取故障回退默认", async () => {
+await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt；落盘原子、读取故障回退默认", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-hire-"));
 	const runtime = new StewardRuntime({
 		cwd: dir,
@@ -145,6 +146,14 @@ await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写�
 	assert(readFileSync(file, "utf8").trim() === "专盯并发竞态和错误处理遗漏。", "落盘内容应与传入 persona 一致");
 	const entry = bound.find((b) => b.name === "r1");
 	assert(entry && entry.prompt.includes("专盯并发竞态和错误处理遗漏。"), "bindRole 传入的 prompt 应带上成员人设");
+
+	// 原子写：rename 换目录项，旧 inode 在替换前仍被占用，写后 inode 必然变化；
+	// 直接 writeFileSync 会原地截断同一 inode，这条断言在修复前会红。
+	const { writeMemberPersona } = await load("prompts/roles.js");
+	const inoBefore = statSync(file).ino;
+	writeMemberPersona(runtime.paths, "r1", "改后的人设");
+	assert(readFileSync(file, "utf8") === "改后的人设\n", "原子替换后应读到完整新人设");
+	assert(statSync(file).ino !== inoBefore, "成员人设应通过 tmp+rename 换新 inode，而非原地覆盖");
 
 	// 人设文件变成目录/读取失败时必须回退默认，不能把每轮的提示词拼装整体打断。
 	const unreadableTeam = loadTeam(runtime.paths);

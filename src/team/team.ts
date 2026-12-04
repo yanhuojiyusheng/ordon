@@ -876,6 +876,10 @@ export function readBoard(paths: StewardPaths): string {
 /** 写共享黑板（boss 用）。 */
 export function writeBoard(paths: StewardPaths, content: string): string {
 	mkdirSync(paths.root, { recursive: true });
-	writeFileSync(boardFile(paths), content, "utf8");
-	return boardFile(paths);
+	const file = boardFile(paths);
+	// 同目录临时文件 + rename：注入块每轮读黑板，直接截断写会让读者拿到半个文件。
+	const tmp = `${file}.${process.pid}.tmp`;
+	writeFileSync(tmp, content, "utf8");
+	renameSync(tmp, file);
+	return file;
 }
