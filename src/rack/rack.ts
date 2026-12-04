@@ -41,7 +41,13 @@ import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { attachMemberCwdBlock, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
-import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
+import {
+	checkMemberWait,
+	toolsForRole as defaultToolsForRole,
+	type MemberContextBlock,
+	resolveStewardRoot,
+	waitBarrierTasks,
+} from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
 import { checkWorktreeToolCall, isIsolatedWorktreeDir } from "./worktree-guard.ts";
 
@@ -729,6 +735,7 @@ async function openMemberSession(
 			const notifyHost = barrier || role === "manager";
 			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(notifyHost ? { notifyHost: true } : {}) };
 			if (barrier) {
+				const barrierTasks = waitBarrierTasks(role, request.tasks);
 				send({
 					type: "event",
 					name,
@@ -736,7 +743,7 @@ async function openMemberSession(
 						kind: "wait_barrier",
 						generation,
 						mode: "all",
-						...(request.tasks?.length ? { tasks: request.tasks } : {}),
+						...(barrierTasks ? { tasks: barrierTasks } : {}),
 					},
 				});
 			}

@@ -1521,6 +1521,95 @@ await check("wait 门禁：无发出的在途任务或待回复事项时禁止 b
 			],
 		});
 		assert(!mgrWrongTask.allowed, "manager 显式指定的下属任务已不在途时应拒绝 wait");
+		assert(
+			checkMemberWait({
+				role: "manager",
+				awaitingReply: false,
+				requestedTasks: ["t-sub-2"],
+				delegatedTasks: [{ taskId: "t-sub-2", state: "queued" }],
+			}).allowed === true,
+			"manager 显式指定的下属任务在途时应允许 wait",
+		);
+
+		// 6) 非 manager（worker/reviewer/planner）：tasks 参数一律忽略，不让「下属任务是否在途」的过滤误拒。
+		for (const role of ["worker", "reviewer", "planner"]) {
+			const withReply = checkMemberWait({
+				role,
+				awaitingReply: true,
+				requestedTasks: ["t-sub-1"],
+				delegatedTasks: [],
+			});
+			assert(withReply.allowed === true, `${role} 发过 talk/blocker 时带 tasks 也应允许 wait：${JSON.stringify(withReply)}`);
+			const idleWithTasks = checkMemberWait({
+				role,
+				awaitingReply: false,
+				requestedTasks: ["t-sub-1"],
+				delegatedTasks: [{ taskId: "t-sub-2", state: "active" }],
+			});
+			assert(!idleWithTasks.allowed, `${role} 无待回复消息时带 tasks 仍应拒绝 wait：${JSON.stringify(idleWithTasks)}`);
+			assert(
+				!idleWithTasks.reason.includes("下属任务") && !idleWithTasks.reason.includes("验收结单"),
+				`${role} 的 wait 拒绝文案不应出现 manager 专属措辞：${idleWithTasks.reason}`,
+			);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("mode=all 汇聚目标：非 manager 传入的 tasks 被忽略，不会借用他人 taskId 被唤醒；manager 仍按 tasks 过滤", async () => {
+	const { waitBarrierTasks } = await load("rack/rack-protocol.js");
+	// 1) rack 下发 wait_barrier 前按角色裁剪：非 manager 一律不带 tasks，manager 原样透传。
+	assert(waitBarrierTasks("worker", ["t-other"]) === undefined, "worker 传入 tasks 应被丢弃");
+	assert(waitBarrierTasks("reviewer", ["t-other"]) === undefined, "reviewer 传入 tasks 应被丢弃");
+	assert(waitBarrierTasks("planner", ["t-other"]) === undefined, "planner 传入 tasks 应被丢弃");
+	assert(waitBarrierTasks(undefined, ["t-other"]) === undefined, "角色缺失时传入 tasks 应被丢弃");
+	assert(
+		JSON.stringify(waitBarrierTasks("manager", ["t-1", "t-2"])) === JSON.stringify(["t-1", "t-2"]),
+		"manager 传入 tasks 应原样透传",
+	);
+	assert(waitBarrierTasks("manager", []) === undefined, "manager 未带 tasks 时不下发该字段");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-tasks-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+		const gates = new Map();
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime.pool.runTask = async (member) => {
+			await gates.get(member)?.promise;
+			return { status: "done", text: `${member} 提交` };
+		};
+		runtime.pool.insert = async () => "";
+		runtime.pool.abort = async () => {};
+		runtime.start();
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w2", Promise.withResolvers());
+		const r1 = await runtime.talk("w1", "实现 A", false, "m1");
+		const r2 = await runtime.talk("w2", "实现 B", false, "m1");
+
+		// 2) 非 manager 带 tasks 的 mode=all：裁剪后与不传 tasks 等价，不会把他人任务登记成汇聚目标。
+		const workerArmed = runtime.armWaitBarrier("w1", { tasks: waitBarrierTasks("worker", [r1.taskId, r2.taskId]), mode: "all" });
+		assert(
+			!workerArmed.armed && !runtime.waitBarriers.get("w1"),
+			`worker 不应把他人任务登记为汇聚目标：${JSON.stringify(workerArmed)}`,
+		);
+
+		// 3) manager 仍按 tasks 过滤：只登记显式关注的那条。
+		const mgrArmed = runtime.armWaitBarrier("m1", { tasks: waitBarrierTasks("manager", [r2.taskId]), mode: "all" });
+		assert(
+			mgrArmed.armed && mgrArmed.tracking.length === 1 && mgrArmed.tracking[0] === r2.taskId,
+			`manager 应只按 tasks 登记汇聚目标：${JSON.stringify(mgrArmed)}`,
+		);
+		for (const gate of gates.values()) gate.resolve();
+		await runtime.settlePending(2000);
+		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -93,7 +93,7 @@
 | 命令或场景 | 结果 |
 | --- | --- |
 | `pnpm typecheck` | 通过 |
-| `pnpm unit` | 543 项全部通过（正常环境） |
+| `pnpm unit` | 544 项全部通过（正常环境） |
 | `pnpm check:docs` | 23 项全部通过 |
 | `pnpm e2e --budget 340` | 29 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 项通过 |
@@ -103,4 +103,4 @@
 | 真实 rack 探针 | 重绑保留成员会话路径和历史，普通 `followUp` 应答，交接入会话才确认，同一 ID 重试去重。 |
 | 审查报告落地（2026-11-28） | H1–H6、M1–M9、L1–L5 与 L8 逐条修复，每项独立提交；e2e 三条陈旧断言（名单行格式、`running` 判据、cost 通知框被覆盖）改为按真实磁盘状态核对，29 项全绿。 |
 
-> root + 无 bwrap 环境下：汇总行是「540 项通过，3 项跳过（共 543 项）」——草案期只读沙箱（无 bwrap）、`task-ledger-persist/I1`（root 下造不出 EACCES）与 `黑板：chmod 失败不能让已成功的写入变失败`（root 下 chmod 不报 EPERM）三项显式 SKIP，不再冒充 PASS；win32 上依赖 POSIX 文件名的五条（`worktree：Git 仓库根路径保留尾随空格、换行和回车`、`worktree：前台退出后，尚未退出的 rack 仍占着 checkout`、`代码地图：非 Git 目录也读取含反斜杠的 POSIX 文件名`、`代码地图：-z 输出保留文件名里的反斜杠` 与上述 `黑板：chmod 失败…`）同样显式 SKIP；正常环境仍是 543 项全部通过。
+> root + 无 bwrap 环境下：汇总行是「541 项通过，3 项跳过（共 544 项）」——草案期只读沙箱（无 bwrap）、`task-ledger-persist/I1`（root 下造不出 EACCES）与 `黑板：chmod 失败不能让已成功的写入变失败`（root 下 chmod 不报 EPERM）三项显式 SKIP，不再冒充 PASS；win32 上依赖 POSIX 文件名的五条（`worktree：Git 仓库根路径保留尾随空格、换行和回车`、`worktree：前台退出后，尚未退出的 rack 仍占着 checkout`、`代码地图：非 Git 目录也读取含反斜杠的 POSIX 文件名`、`代码地图：-z 输出保留文件名里的反斜杠` 与上述 `黑板：chmod 失败…`）同样显式 SKIP；正常环境仍是 544 项全部通过。

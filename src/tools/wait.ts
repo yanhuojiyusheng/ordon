@@ -16,7 +16,8 @@ export interface WaitStartOutcome {
 const parameters = Type.Object({
 	tasks: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "可选：限定关注的任务 taskId 列表（配合 mode=\"all\" 时等这些任务全齐再唤醒；默认 mode=\"any\" 时校验它们仍在途）",
+			description:
+				'可选（仅 manager 生效）：限定关注的下属任务 taskId 列表——mode="all" 时等这些任务全齐再唤醒，mode="any" 时只校验它们仍在途；其他角色传入会被忽略（同步门禁与 mode="all" 汇聚都不使用）',
 		}),
 	),
 	mode: Type.Optional(

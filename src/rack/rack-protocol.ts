@@ -32,7 +32,10 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
  *
  * 规则：
  * - `manager`：名下有发出的 `active`/`queued` 下属任务，或本轮刚发过 `create_task`/`talk`/`report(blocker)`；
+ *   显式传入的 `requestedTasks` 在这里校验是否仍在途，`mode="all"` 时 rack 还会原样透传给
+ *   `wait_barrier` 作为汇聚目标（见 `waitBarrierTasks`）；其他角色两处都不使用；
  * - 其他角色（worker/reviewer/planner）：仅本轮刚发过 `talk` 或 `report(blocker)` 等待回复时允许；
+ *   `requestedTasks` 一律忽略——他们没有下属任务，按在途任务过滤只会误拒；
  * - 刚调过 `report(done)` 或没有任何待等事项时一律拒绝，避免空挂定时器与占住 worktree 锁。
  */
 export function checkMemberWait(input: {
@@ -48,7 +51,11 @@ export function checkMemberWait(input: {
 	const outgoingReview = isManager
 		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review")
 		: [];
-	const wanted = input.requestedTasks?.map((id) => id.trim()).filter(Boolean);
+	// `tasks` 是「校验我派出的下属任务是否仍在途」，只有 manager 有这个视角；
+	// 非 manager 带 tasks 时忽略该参数，落到下面的 awaitingReply 判定。
+	const wanted = isManager
+		? input.requestedTasks?.map((id) => id.trim()).filter(Boolean)
+		: undefined;
 	if (wanted?.length) {
 		const activeIds = new Set(outgoingActive.map((t) => t.taskId));
 		if (!wanted.some((id) => activeIds.has(id))) {
@@ -78,6 +85,22 @@ export function checkMemberWait(input: {
 		allowed: false,
 		reason: "当前没有待回复的协作消息，无需 wait。若已通过 report(done) 提交验收，请直接结束本轮（不要调用 wait，否则会占着任务与 worktree 锁）。",
 	};
+}
+
+/**
+ * rack 下发 `wait_barrier` 时按角色裁剪汇聚目标 `tasks`。
+ *
+ * 只有 manager 有「按 taskId 汇聚下属回执」的视角，原样透传；其他角色传入的 `tasks` 一律丢弃，
+ * 让 `mode="all"` 与「不传 tasks」等价（只按 owner 名下在途任务兜底），
+ * 避免非 manager 借用他人 taskId 被别人任务结单唤醒。
+ */
+export function waitBarrierTasks(
+	role: string | undefined,
+	tasks: readonly string[] | undefined,
+): string[] | undefined {
+	return role === "manager" && tasks && tasks.length > 0
+		? [...tasks]
+		: undefined;
 }
 
 /** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
