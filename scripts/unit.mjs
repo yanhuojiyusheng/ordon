@@ -141,10 +141,11 @@ if (unknownFilters.length > 0) {
 const selectedSuites = requestedSuites.length > 0 ? suites.filter((s) => requestedSuites.includes(s)) : suites;
 for (const suite of selectedSuites) await import(`./unit/${suite}`);
 
-const { state, check, assert, statusModule, visibleWidth, load } = await import("./unit/lib/context.mjs");
+const { state, check, assert, skip, statusModule, visibleWidth, load } = await import("./unit/lib/context.mjs");
+const probeCheck = check;
 
 async function finishUnitRun(targetSuites, includeRunnerChecks) {
-	const { passed, failed } = state;
+	const { passed, failed, skipped } = state;
 	if (process.env.PI_STEWARD_DISABLE_TMP_CLEANUP !== "1") {
 		try {
 			const { sweepStaleTempDirs } = await load("project/tmp-cleanup.js");
@@ -163,7 +164,7 @@ async function finishUnitRun(targetSuites, includeRunnerChecks) {
 		...targetSuites.map((suite) => new URL(`./unit/${suite}`, import.meta.url)),
 	].map((file) => readFileSync(new URL(file), "utf8")).join("\n");
 	const registered = (source.match(/^\s*await check\(/gm) ?? []).length;
-	const executed = passed + failed;
+	const executed = passed + failed + skipped;
 	const selfFail = includeRunnerChecks && process.env.PI_UNIT_SELF_FAIL === "1" ? 1 : 0;
 	console.log();
 	if (executed !== registered + selfFail) {
@@ -171,8 +172,13 @@ async function finishUnitRun(targetSuites, includeRunnerChecks) {
 		process.exit(1);
 	}
 	if (failed > 0) {
-		console.log(`${passed} 项通过，${failed} 项失败`);
+		console.log(`${passed} 项通过，${skipped} 项跳过，${failed} 项失败`);
 		process.exit(1);
+	}
+	// R-17：跳过项不能再装在「全部通过」里——环境不够就得看得见。
+	if (skipped > 0) {
+		console.log(`${passed} 项通过，${skipped} 项跳过（共 ${executed} 项）`);
+		process.exit(0);
 	}
 	console.log(`${passed} 项全部通过`);
 	process.exit(0);
@@ -211,6 +217,27 @@ await check("L4：状态锁的回调必须是同步的（async 一 await 就提�
 		for (const match of text.matchAll(/withStateLock\([^,]+,\s*(async\s*)?\(\)\s*=>/g)) {
 			assert(!match[1], `${file} 里不能给 withStateLock 传 async 回调`);
 		}
+	}
+	// R-17：显式跳过必须单独记账并打 SKIP 行，不能再靠用例体 `return` 冒充 PASS。
+	// 用别名调用 check，不让这行探针被 runner 的静态注册数（/^await check\(/）数进去。
+	const snapshot = { ...state };
+	const lines = [];
+	const originalLog = console.log;
+	console.log = (line) => lines.push(String(line));
+	try {
+		await probeCheck("（内部探针）显式跳过的用例", async () => {
+			skip("环境不满足（探针）");
+		});
+		assert(state.skipped === snapshot.skipped + 1, "显式 skip 必须计入 skipped");
+		assert(state.passed === snapshot.passed && state.failed === snapshot.failed, "显式 skip 不得计入通过或失败");
+		assert(
+			lines.some((line) => line.startsWith("SKIP  ")),
+			`跳过的用例应打印 SKIP 行（不能是 PASS）：${lines.join(" | ")}`,
+		);
+	} finally {
+		// 断言抛错也要复原：否则探针多的那一条 skipped 会带歪后续条数对账。
+		console.log = originalLog;
+		state.skipped = snapshot.skipped;
 	}
 });
 

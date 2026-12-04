@@ -79,7 +79,21 @@ export const { departmentBy: departmentByLike } = await load("team/department.js
 export const { buildBossPrompt, BOSS_RULES, DEFAULT_BOSS_PERSONA } = await load("prompts/boss.js");
 export const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.js");
 
-export const state = { failed: 0, passed: 0 };
+export const state = { failed: 0, passed: 0, skipped: 0 };
+/**
+ * 用例体的「显式跳过」标记。
+ *
+ * 以前环境不满足的用例靠 `return` 早退，runner 照样 state.passed++ 并打 PASS，
+ * 于是本机跑不了的那几条永远看着“绿”。跳过必须由用例显式声明，
+ * 并计入 skipped 而不是 passed。
+ *
+ * 注意：skip() 不得放进 try/catch——它靠抛 CheckSkip 传递标记，被业务 catch 吞掉
+ * 就会被当成正常跑完而记 PASS（skipped 不增），跳过又变回假绿。
+ */
+class CheckSkip extends Error {}
+export const skip = (reason) => {
+	throw new CheckSkip(reason);
+};
 /**
  * 注册一条用例。
  *
@@ -92,6 +106,11 @@ export const check = async (name, fn) => {
 		state.passed++;
 		console.log(`PASS  ${name}`);
 	} catch (error) {
+		if (error instanceof CheckSkip) {
+			state.skipped++;
+			console.log(`SKIP  ${name}: ${error.message}`);
+			return;
+		}
 		state.failed++;
 		console.log(`FAIL  ${name}: ${error.message}`);
 	}

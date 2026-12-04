@@ -24,9 +24,9 @@ import {
 	loadTeam,
 	runtimeModule,
 	saveTeam,
+	skip,
 	stewardPaths,
 } from "./lib/context.mjs";
-
 // ---------------------------------------------------------------- 空团队只读门禁 + 批准后自干
 await check("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后放行，后续任务零门禁", async () => {
 	const { dir } = freshProject("gate-edit");
@@ -182,9 +182,10 @@ await check("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入�
 	const { sandboxAvailable, sandboxCommand, isReadOnlyCommand } = await load("workflow/readonly.js");
 	const probe = mkdtempSync(join(tmpdir(), "steward-sandbox-probe-"));
 	if (!sandboxAvailable(probe)) {
-		// 没沙箱（非 Linux / 没 bwrap / 容器禁 userns）就该退回严格白名单，这条用例跳过。
-		console.log("  · 跳过：本机没有可用的只读沙箱（bwrap）");
-		return;
+		// 没沙箱（非 Linux / 没 bwrap / 容器禁 userns）就该退回严格白名单，这条用例本机跑不了。
+		// R-17：必须显式 skip 并计入 skipped——以前靠 return 早退，runner 照样打 PASS。
+		rmSync(probe, { recursive: true, force: true });
+		skip("本机没有可用的只读沙箱（bwrap），只读门禁无法验证");
 	}
 	const dir = mkdtempSync(join(tmpdir(), "steward-sandbox-"));
 	writeFileSync(join(dir, "a.txt"), "hi\n");

@@ -20,6 +20,7 @@ import {
 	loadTeam,
 	StewardRuntime,
 	saveTeam,
+	skip,
 	stewardPaths,
 } from "./lib/context.mjs";
 
@@ -1091,11 +1092,9 @@ await check(
 	"task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无 [reply from、告警未结算、账本行仍 active 未摘，恢复后续跑才写报告",
 	async () => {
 		// root 下 EACCES 不生效（一切仍可写），这条真写失败用例只能非 root 跑。
+		// R-17：跳过必须显式标记并计入 skipped，不能再早退冒充 PASS。
 		if (process.getuid?.() === 0) {
-			console.log(
-				"SKIP  task-ledger-persist/I1：root 下 EACCES 不生效，无法造真 write 失败",
-			);
-			return;
+			skip("root 下 EACCES 不生效，无法造真 write 失败");
 		}
 		const fixture = freshProject("ledger-settle-eacces");
 		buildTeam(fixture);
