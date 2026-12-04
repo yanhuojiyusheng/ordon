@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import type { Member, Role, Team } from "../team/types.js";
 import { departmentBy, departmentOf } from "../team/department.js";
@@ -34,13 +34,16 @@ export function upOf(team: Team, member: Member): string {
 	return dept?.manager || "boss";
 }
 
-/** 读取 `.pi/steward/agents/<name>.md`；文件不存在或仅空白时返回 undefined。 */
+/** 读取 `.pi/steward/agents/<name>.md`；文件不存在、不可读或仅空白时返回 undefined。 */
 export function readAgentPersona(paths: StewardPaths | undefined, name: string): string | undefined {
 	if (!paths) return undefined;
-	const file = agentFile(paths, name);
-	if (!existsSync(file)) return undefined;
-	const content = readFileSync(file, "utf8").trim();
-	return content || undefined;
+	try {
+		const content = readFileSync(agentFile(paths, name), "utf8").trim();
+		return content || undefined;
+	} catch {
+		// 目录、权限不足或并发重写都会让读取抛错；提示词拼装是每轮热路径，退回默认人设即可。
+		return undefined;
+	}
 }
 
 /** 将成员专属人设落盘到 `.pi/steward/agents/<name>.md`。 */

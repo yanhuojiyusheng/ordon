@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import { readPromptTemplate } from "./template.js";
 
@@ -14,10 +14,14 @@ export const DEFAULT_BOSS_PERSONA = readPromptTemplate("./personas/boss.md");
 
 function readBossPersona(paths?: StewardPaths): string | undefined {
 	if (!paths) return undefined;
-	const file = agentFile(paths, "boss");
-	if (!existsSync(file)) return undefined;
-	const content = readFileSync(file, "utf8").trim();
-	return content || undefined;
+	try {
+		const content = readFileSync(agentFile(paths, "boss"), "utf8").trim();
+		return content || undefined;
+	} catch {
+		// 文件是目录、不可读或被并发重写时，这一轮回退默认人设：
+		// buildBossPrompt 每轮 before_agent_start 都跑，不能因为人设读不到就整体抛错。
+		return undefined;
+	}
 }
 
 /**

@@ -122,7 +122,7 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 	}
 });
 
-await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt", async () => {
+await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt；读取故障回退默认", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-hire-"));
 	const runtime = new StewardRuntime({
 		cwd: dir,
@@ -145,6 +145,16 @@ await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写�
 	assert(readFileSync(file, "utf8").trim() === "专盯并发竞态和错误处理遗漏。", "落盘内容应与传入 persona 一致");
 	const entry = bound.find((b) => b.name === "r1");
 	assert(entry && entry.prompt.includes("专盯并发竞态和错误处理遗漏。"), "bindRole 传入的 prompt 应带上成员人设");
+
+	// 人设文件变成目录/读取失败时必须回退默认，不能把每轮的提示词拼装整体打断。
+	const unreadableTeam = loadTeam(runtime.paths);
+	rmSync(file);
+	mkdirSync(file);
+	mkdirSync(join(runtime.paths.agents, "reviewer.md"));
+	mkdirSync(join(runtime.paths.agents, "boss.md"));
+	assert(buildBossPrompt(runtime.paths).includes(DEFAULT_BOSS_PERSONA), "boss.md 读取失败时应回退默认性格");
+	const fallback = rolePrompt(unreadableTeam, unreadableTeam.members["r1"], runtime.paths);
+	assert(fallback.includes(DEFAULT_ROLE_PERSONAS.reviewer), "角色/成员人设读取失败时应回退默认角色性格");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
