@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -77,6 +77,33 @@ await check("crash-log：appendCrashLog 写入结构化崩溃记录、超限自�
 		assert(
 			clipped.isWellFormed() && !clipped.includes("\uFFFD") && clipped.includes("... [省略 3682 字符] ..."),
 			"head+tail 裁剪不得劈半个代理对，且省略计数与中间标记保持不变",
+		);
+
+		// R-20：锁路径本身不可用（目录 / 残留非 sqlite 内容）时，本条日志一条都不能丢，
+		// 也不能抛出引发二次崩溃；降级只能是无锁追加，不能绕过既有上限与 .1 轮转语义。
+		const dirLockFile = join(dir, "logs", "lock-dir.log");
+		mkdirSync(`${dirLockFile}.lock`, { recursive: true });
+		const dirLockWritten = appendCrashLog({ source: "lock-dir", summary: "dir-lock-entry" }, { path: dirLockFile, maxBytes: 400 });
+		assert(
+			dirLockWritten === dirLockFile && readFileSync(dirLockFile, "utf8").includes("dir-lock-entry"),
+			"锁路径是目录时应降级为无锁追加并照常落盘",
+		);
+
+		const garbageLockFile = join(dir, "logs", "lock-garbage.log");
+		writeFileSync(`${garbageLockFile}.lock`, "not a sqlite database", "utf8");
+		const garbageWritten = appendCrashLog({ source: "lock-garbage", summary: "garbage-lock-entry" }, { path: garbageLockFile, maxBytes: 400 });
+		assert(
+			garbageWritten === garbageLockFile && readFileSync(garbageLockFile, "utf8").includes("garbage-lock-entry"),
+			"锁文件残留非 sqlite 内容时应降级为无锁追加并照常落盘",
+		);
+
+		// R-20 收口：主文件本身是目录时追加必抛（预算取默认 2 MiB，避免目录体积直接触发轮转），
+		// 进过回调 = 没写成功，必须与基线一样返回 undefined，绝不能让 host 把未落盘当已落盘。
+		const dirAsLog = join(dir, "logs", "is-dir.log");
+		mkdirSync(dirAsLog, { recursive: true });
+		assert(
+			appendCrashLog({ source: "dir-as-log", summary: "must-fail" }, { path: dirAsLog }) === undefined,
+			"主文件是目录时 appendCrashLog 必须返回 undefined，不得误报成功",
 		);
 
 		// 不可写路径（父路径是普通文件）必须静默返回 undefined，绝不抛出引发二次崩溃。

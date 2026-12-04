@@ -145,7 +145,12 @@ export function appendCrashLog(
 	try {
 		mkdirSync(dirname(file), { recursive: true });
 		const block = formatBlock(entry);
-		const written = tryFileLock(`${file}.lock`, () => {
+		// 轮转只在持锁时做：锁不可用（被占 / 路径损坏）时无法与其它进程互斥，
+		// 退化路径一律只追加不轮转，宁可主文件多涨一轮，也不覆盖 `.1` 历史或丢本条日志。
+		const appendOnly = (): void => {
+			appendFileSync(file, block, "utf8");
+		};
+		const rotateThenAppend = (): void => {
 			if (existsSync(file)) {
 				try {
 					if (statSync(file).size >= maxBytes) {
@@ -155,11 +160,34 @@ export function appendCrashLog(
 					// 轮转失败不阻断追加写入。
 				}
 			}
-			appendFileSync(file, block, "utf8");
-			return true;
-		});
-		if (written === undefined) appendFileSync(file, block, "utf8");
-		return file;
+			appendOnly();
+		};
+		// `entered` 记「进过锁回调」，`wrote` 记「真的写完了一条」：两者分开，
+		// 回调内追加失败时不得把未落盘当成功（基线同输入返回 undefined）。
+		let entered = false;
+		let wrote = false;
+		try {
+			const locked = tryFileLock(`${file}.lock`, () => {
+				entered = true;
+				rotateThenAppend();
+				wrote = true;
+				return true;
+			});
+			// 锁忙时回调未执行，降级为只追加（不轮转），成功后按实际结果返回。
+			if (locked === undefined && !entered) {
+				appendOnly();
+				wrote = true;
+			}
+		} catch {
+			// 锁路径本身不可用（目录、残留非 sqlite 内容、文件系统不支持锁）且回调未执行：
+			// 降级为无锁追加，绝不因为拿不到锁而丢掉这条日志。
+			if (!entered) {
+				appendOnly();
+				wrote = true;
+			}
+			// 进过回调却抛错：走下面统一返回 undefined，与基线一致，不补偿、不重写。
+		}
+		return wrote ? file : undefined;
 	} catch {
 		return undefined;
 	}
