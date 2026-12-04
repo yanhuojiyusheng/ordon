@@ -1,13 +1,15 @@
 /**
  * 全局崩溃日志（默认 `~/.pi/steward/logs/crash.log`）。
  *
- * 刻意只依赖 `node:*` 内置模块，不引入项目内 `.js` 相对路径，
- * 以便 `src/rack/rack.ts` 在 Node `--experimental-strip-types` 直跑模式下也能直接 import。
+ * 运行时依赖只有 `node:*` 与同样 strip-types 安全的 `lock.ts`：锁模块用 `.ts` 后缀导入，
+ * 让 `src/rack/rack.ts` 在 Node `--experimental-strip-types` 直跑时也能解析；
+ * `tsc` 侧由 `rewriteRelativeImportExtensions` 改写成 `.js`。
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { tryFileLock } from "./lock.ts";
 
 /** 单份崩溃日志上限（默认 2 MiB）；超出后轮转为 `crash.log.1`，最多保留两份。 */
 export const DEFAULT_MAX_CRASH_LOG_BYTES = 2 * 1024 * 1024;
@@ -122,7 +124,11 @@ function formatBlock(entry: CrashLogEntry): string {
 /**
  * 追加写入一条崩溃日志。
  *
- * 写入失败静默吞掉（绝不抛出，避免引发二次崩溃）；成功时返回写入的日志路径。
+ * 轮转的 stat/rename 与追加写入整段抢同一把短锁（`<file>.lock`，见 `tryFileLock`）：
+ * 否则两个进程交错时，后到的 rename 会覆盖先到者刚写好的 `.1`，把更早的历史备份
+ * 整段丢掉。锁忙（`tryFileLock` 返回 `undefined`）时退化为不轮转、直接追加当前这
+ * 一条：宁可让主文件多涨一轮，也不能丢本条。写入失败静默吞掉（绝不抛出，避免引发
+ * 二次崩溃）；成功时返回写入的日志路径。
  */
 export function appendCrashLog(
 	entry: CrashLogEntry,
@@ -133,16 +139,21 @@ export function appendCrashLog(
 	const maxBytes = opts.maxBytes ?? DEFAULT_MAX_CRASH_LOG_BYTES;
 	try {
 		mkdirSync(dirname(file), { recursive: true });
-		if (existsSync(file)) {
-			try {
-				if (statSync(file).size >= maxBytes) {
-					renameSync(file, `${file}.1`);
+		const block = formatBlock(entry);
+		const written = tryFileLock(`${file}.lock`, () => {
+			if (existsSync(file)) {
+				try {
+					if (statSync(file).size >= maxBytes) {
+						renameSync(file, `${file}.1`);
+					}
+				} catch {
+					// 轮转失败不阻断追加写入。
 				}
-			} catch {
-				// 轮转失败不阻断追加写入。
 			}
-		}
-		appendFileSync(file, formatBlock(entry), "utf8");
+			appendFileSync(file, block, "utf8");
+			return true;
+		});
+		if (written === undefined) appendFileSync(file, block, "utf8");
 		return file;
 	} catch {
 		return undefined;

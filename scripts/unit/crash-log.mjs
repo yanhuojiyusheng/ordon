@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { assert, check, hostModule, load } from "./lib/context.mjs";
 
 const {
@@ -45,6 +46,26 @@ await check("crash-log：appendCrashLog 写入结构化崩溃记录、超限自�
 		appendCrashLog({ source: "rack-uncaught", summary: "after-rotate", error: new Error("boom") }, { path: file, maxBytes: 400 });
 		assert(existsSync(`${file}.1`), "超出上限后应轮转出 crash.log.1");
 		assert(readFileSync(file, "utf8").includes("after-rotate") && readFileSync(file, "utf8").includes("Error: boom"), "新文件应记录轮转后的崩溃与堆栈");
+
+		// R-14：轮转的 stat/rename/append 必须整段持同一把短锁；锁被对端进程占用时
+		// 不许轮转覆盖 `.1` 历史备份，也不许丢掉本条日志（退化为直接追加）。
+		writeFileSync(file, "OLD\n".repeat(600), "utf8");
+		writeFileSync(`${file}.1`, "OLDER\n", "utf8");
+		const held = new DatabaseSync(`${file}.lock`, { timeout: 0 });
+		held.exec("BEGIN EXCLUSIVE");
+		try {
+			const busy = appendCrashLog({ source: "lock-busy", summary: "busy-entry" }, { path: file, maxBytes: 400 });
+			assert(busy === file, "锁忙时仍应返回写入路径");
+			assert(readFileSync(`${file}.1`, "utf8") === "OLDER\n", "锁忙时不得轮转覆盖 .1 历史备份");
+			assert(readFileSync(file, "utf8").includes("busy-entry"), "锁忙退化路径不得丢弃本条日志");
+		} finally {
+			held.close();
+		}
+		appendCrashLog({ source: "after-lock", summary: "after-unlock" }, { path: file, maxBytes: 400 });
+		assert(
+			readFileSync(`${file}.1`, "utf8").includes("busy-entry") && readFileSync(file, "utf8").includes("after-unlock"),
+			"释放锁后应恢复轮转并保留上一轮主文件内容",
+		);
 
 		// 不可写路径（父路径是普通文件）必须静默返回 undefined，绝不抛出引发二次崩溃。
 		const blocker = join(dir, "not-a-dir");
