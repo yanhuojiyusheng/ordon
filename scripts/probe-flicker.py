@@ -2,107 +2,206 @@
 """探针：聚焦窗口在流式输出期间**行数是否恒定**（恒定 = 不闪）。
 
 原理：pi 的 alt-screen 每次重绘都会重排整个布局；组件行数一变，屏幕上就是
-「闪一下」。所以判据很简单——在成员持续吐字的那几秒里高频抓屏，
-统计「头部行到分隔线之间」的行数，它必须始终是 `FOCUS_WINDOW_ROWS + 1`。
+「闪一下」。所以判据——先实见 `▸` 流式行，再在流式期间高频抓屏：
+每一帧都必须能解析出 `╭─`/`│` 聚焦块、行数始终一致（且不少于 8 行窗口），
+并且 `▸` 行内容至少变过两种（单帧、全静态、丢帧一律失败）。
 
-用法：python3 scripts/probe-flicker.py [--samples 40]
+用法：
+    python3 scripts/probe-flicker.py [--samples 40] [--budget 420] [--keep DIR]
+    python3 scripts/probe-flicker.py --self-test   # 离线夹具，不启 pi / 不碰模型
+
+退出码：0 = 行数恒定且实见流式；1 = 缺证据；2 = 前置条件缺失或等待超时。
 """
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+
+from probe_screen import (
+    APPROVAL_FRAME,
+    FOCUS_HEAD,
+    REAL_FRAME,
+    approval_prompt_visible,
+    approved_batch,
+    flicker_verdict,
+    focus_frame,
+    focus_state,
+    live_row,
+    nap,
+    panel_window,
+    read_approval,
+    read_members,
+    sees_running,
+    wait_for,
+)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SESSION = "steward-flicker"
+SESSION = f"steward-flicker-{uuid.uuid4().hex[:10]}"
 TASK = "修复 README 里的错字"
+LONG_PROMPT = "用一大段连续的话说明你刚才对 README 做了什么，至少 200 字，中间不要用句号问号感叹号，也不要换行，一口气说完。"
 
 
 def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["tmux", *args], check=check, capture_output=True, text=True)
 
 
-def screen() -> str:
-    return tm("capture-pane", "-p", "-t", SESSION).stdout
+def screen(*, check: bool = True) -> str:
+    return tm("capture-pane", "-p", "-t", SESSION, check=check).stdout
 
 
-def wait_for(pred, budget: float, interval: float = 1.0) -> tuple[bool, str]:
-    deadline = time.time() + budget
-    text = ""
-    while time.time() < deadline:
-        text = screen()
-        if pred(text):
-            return True, text
-        time.sleep(interval)
-    return False, text
+def self_test() -> int:
+    """离线验证审批、`╭─`/`│` 行数判据与超时；不启动 pi。"""
+    failed = 0
 
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        nonlocal failed
+        print(f"{'PASS' if ok else 'FAIL'}  {name}{f'：{detail}' if detail else ''}")
+        if not ok:
+            failed += 1
 
-def panel_rows(text: str) -> int | None:
-    """头部行（`● 代号(name) · …`）到分隔线之间的行数。"""
-    lines = text.splitlines()
-    start = next((i for i, l in enumerate(lines) if re.match(r"^┃[●○◐!] \S+\(.+\) · ", l)), None)
-    if start is None:
-        return None
-    end = next((i for i in range(start + 1, len(lines)) if "─" * 20 in lines[i]), None)
-    if end is None:
-        return None
-    return end - start
+    check("审批弹窗可见", approval_prompt_visible(APPROVAL_FRAME, "req-1"))
+    approval = {"id": "req-1", "status": "approved", "members": [{"name": "阿岩"}]}
+    check("审批终态与名册批次一致", approved_batch("req-1", approval, {"阿岩": {"hireRequestId": "req-1"}}))
+
+    rows_a = panel_window(focus_frame("running", "第一句"))
+    rows_b = panel_window(focus_frame("running", "第二句"))
+    rows_plan = panel_window(focus_frame("running", "还在写", ("✓ 看 README", "● 改错字")))
+    check("行数恒定且 ▸ 在变 = PASS", flicker_verdict([rows_a, rows_b], ["▸ 第一句", "▸ 第二句"])[0])
+    rows_plan2 = panel_window(focus_frame("running", "还在写下一句", ("✓ 看 README", "● 改错字")))
+    check("计划行不破坏窗口行数", flicker_verdict([rows_plan, rows_plan2], ["▸ 还在写", "▸ 还在写下一句"])[0])
+    check("单帧不算证据", not flicker_verdict([rows_a], ["▸ 第一句"])[0])
+    check("全静态不算证据", not flicker_verdict([rows_a, rows_a], ["▸ 第一句", "▸ 第一句"])[0])
+    check("丢帧即失败", not flicker_verdict([rows_a, None], ["▸ 第一句", "▸ 第二句"])[0])
+    check("行数变化即失败", not flicker_verdict([rows_a, panel_window(focus_frame("running", "第二句", ("✓ 一步",)))], ["▸ 一", "▸ 二"])[0])
+    check("旧 `┃` 面板不再误判", panel_window("┃● 阿岩(rk) · running\n┃ ▸ 旧格式\n┃────") is None)
+    check("解出聚焦状态", focus_state(focus_frame("idle")) == "idle")
+    real = panel_window(REAL_FRAME)
+    check("产品实际渲染形状可解析", flicker_verdict([real, real], ["▸   run();", "▸   run(); 后面"])[0])
+
+    zero = time.time()
+    nap(time.time() - 1, 5)
+    check(f"固定等待不越过预算：elapsed={time.time() - zero:.2f}s", time.time() - zero < 0.3)
+    started = time.time()
+    ok, _ = wait_for(lambda: "", lambda _: False, 0.2, 0.05)
+    check("超时按预算返回", not ok and time.time() - started < 1.0, f"elapsed={time.time() - started:.2f}s")
+
+    print("\n全部通过" if not failed else f"\n{failed} 项失败")
+    return 1 if failed else 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", type=int, default=40)
-    ap.add_argument("--keep")
+    ap.add_argument("--budget", type=int, default=420, help="整轮等待上限（秒）")
+    ap.add_argument("--keep", help="保留产物到此父目录（每次新建独立夹具子目录）")
+    ap.add_argument("--self-test", action="store_true", help="离线夹具自检，不启动 pi")
     args = ap.parse_args()
+    if args.self_test:
+        return self_test()
 
-    cwd = args.keep or tempfile.mkdtemp(prefix="steward-flicker-")
-    if not args.keep:
-        with open(os.path.join(cwd, "README.md"), "w", encoding="utf-8") as fh:
-            fh.write("# demo\n\nrecieve the message\n")
-    tm("kill-session", "-t", SESSION, check=False)
+    deadline = time.time() + args.budget
+    # --keep 只当父目录：宁可多建一层夹具目录，也不让模型改到用户现有项目。
+    parent = None
+    if args.keep:
+        parent = os.path.abspath(os.path.expanduser(args.keep))
+        os.makedirs(parent, exist_ok=True)
+    cwd = tempfile.mkdtemp(prefix="steward-flicker-", dir=parent)
+    with open(os.path.join(cwd, "README.md"), "w", encoding="utf-8") as fh:
+        fh.write("# demo\n\nrecieve the message\n")
+    print(f"工作目录：{cwd}")
+    print(f"tmux 会话：{SESSION}")
+
     tm("new-session", "-d", "-s", SESSION, "-x", "120", "-y", "45", "-c", cwd, f"pi -ne -e {REPO}")
+    screen_text = lambda: screen(check=False)  # noqa: E731 - 只给轮询用，会话退出时返回空帧
+
+    def wait_stage(label: str, pred, budget: float, interval: float = 1.0) -> tuple[bool, str]:
+        left = min(budget, max(0.0, deadline - time.time()))
+        ok, text = wait_for(screen_text, pred, left, interval)
+        print(f"{label}：{'OK' if ok else 'MISS'}")
+        return ok, text
+
     try:
-        time.sleep(9)
+        nap(deadline, 9)
         tm("send-keys", "-t", SESSION, f"/steward {TASK}", "C-m")
-        ok, _ = wait_for(lambda t: "编制计划 · 待确认" in t and "选择 · Enter" in t, 120)
-        print(f"计划框：{'OK' if ok else 'MISS'}")
-        time.sleep(1.5)
-        tm("send-keys", "-t", SESSION, "Enter")
-        ok, _ = wait_for(lambda t: "组建团队" in t or ("招 " in t and "人？" in t), 90)
-        print(f"组队框：{'OK' if ok else 'MISS'}")
-        if ok:
-            tm("send-keys", "-t", SESSION, "C-m")
-        ok, text = wait_for(lambda t: "┏ steward ·" in t and "running" in t, 150, 1.5)
-        names = re.findall(r"[●○◐!]\s+\S+?\(([a-z0-9][a-z0-9-]*)\)", text)
+
+        request_id = ""
+        while time.time() < deadline:
+            text = screen_text()
+            pending = read_approval(cwd)
+            candidate = pending.get("id")
+            if pending.get("status") == "pending" and candidate and approval_prompt_visible(text, candidate):
+                request_id = candidate
+                nap(deadline, 1.5)
+                tm("send-keys", "-t", SESSION, "Enter")
+                break
+            nap(deadline, 0.5)
+        if not request_id:
+            print("审批框：MISS")
+            return 2
+        print(f"审批框：OK（{request_id}）")
+
+        ok, _ = wait_stage(
+            "审批入册",
+            lambda _: approved_batch(request_id, read_approval(cwd), read_members(cwd)),
+            30,
+            0.25,
+        )
+        if not ok:
+            return 2
+
+        ok, _ = wait_stage("进入模式", lambda t: "对话对象" in t, 20, 1.0)
+        if not ok:
+            return 2
+
+        ok, text = wait_stage("有人开工", sees_running, 120, 1.5)
+        if not ok:
+            return 2
+
+        names = list(read_members(cwd).keys())
         print(f"成员：{names}")
         if not names:
             return 2
-        tm("send-keys", "-t", SESSION, f"/steward switch {names[0]}", "C-m")
-        time.sleep(2)
-        # 让它说话，然后在高频抓屏期间统计面板行数。
-        tm("send-keys", "-t", SESSION, "把你看到的 README 内容念三遍，中间不要停顿，一口气说完。", "C-m")
 
-        counts: list[int] = []
-        texts: set[str] = set()
+        tm("send-keys", "-t", SESSION, f"/steward switch {names[0]}", "C-m")
+        nap(deadline, 2)
+        ok, _ = wait_stage("切到该成员", lambda t: panel_window(t) is not None, 20, 0.5)
+        if not ok:
+            return 2
+        # 直接发一段长回复（与 e2e 的正常流程一致），让文本持续吐几秒；
+        # 成员在忙时会排队，当前这一轮的流式输出同样能验证行数恒定。
+        tm("send-keys", "-t", SESSION, LONG_PROMPT, "C-m")
+
+        # 先实见流式（▸），再在流式期间采样；没有 ▸ 就是缺证据。
+        ok, _ = wait_stage("出现 ▸ 流式行", lambda t: bool(live_row(panel_window(t))), 120, 0.3)
+        if not ok:
+            print("实见流式：FAIL（预算内没看到 ▸）")
+            return 1
+
+        frames: list[list[str] | None] = []
+        lives: list[str] = []
+        heads: set[str] = set()
         for _ in range(args.samples):
-            text = screen()
-            n = panel_rows(text)
-            if n is not None:
-                counts.append(n)
-                head = next((l for l in text.splitlines() if re.match(r"^┃[●○◐!] \S+\(.+\) · ", l)), "")
-                texts.add(head)
-            time.sleep(0.25)
-        uniq = sorted(set(counts))
-        print(f"抓到 {len(counts)} 帧；面板行数取值：{uniq}")
-        print(f"头部行变体：{len(texts)} 种")
-        stable = len(uniq) == 1
-        print(f"行数恒定（不闪）：{'PASS' if stable else 'FAIL'}")
-        for t in sorted(texts)[:3]:
-            print("  头部样例：", t[:100])
-        return 0 if stable else 1
+            if time.time() >= deadline:
+                break
+            text = screen_text()
+            rows = panel_window(text)
+            frames.append(rows)
+            if rows is not None:
+                lives.append(live_row(rows))
+                heads.add(next((line for line in text.splitlines() if FOCUS_HEAD.match(line)), ""))
+            nap(deadline, 0.25)
+        ok, detail = flicker_verdict(frames, lives)
+        if len(frames) < args.samples:
+            ok, detail = False, f"采样未跑满（{len(frames)}/{args.samples}，预算耗尽）"
+        print(f"采样 {len(frames)} 帧；判定：{detail}")
+        print(f"行数恒定且实见流式：{'PASS' if ok else 'FAIL'}")
+        for head in sorted(heads)[:3]:
+            print("  头部样例：", head[:100])
+        return 0 if ok else 1
     finally:
         tm("kill-session", "-t", SESSION, check=False)
 
