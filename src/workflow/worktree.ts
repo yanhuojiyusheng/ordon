@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
@@ -358,8 +358,9 @@ export function loadWorktrees(dir: string): WorktreeRecord[] {
 		const worktreesDir = join(state, "worktrees");
 		if (!existsSync(worktreesDir)) continue;
 		for (const entry of readdirSync(worktreesDir)) {
-			// `.claim` 是建树期间的占位文件，不是目录也不是记录：当孤儿目录收录会变成 taskId `t-x.claim` 的幽灵记录。
-			if (entry.endsWith(".claim")) continue;
+			// `.claim` 及其夺权残骸（`.claim.stale.<pid>`）是建树期间的临时件，不是目录也不是记录：
+			// 当孤儿目录收录会变成 taskId `t-x.claim` 的幽灵记录。
+			if (entry.includes(".claim")) continue;
 			const path = join(worktreesDir, entry);
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);
@@ -394,25 +395,111 @@ function rollbackFailedWorktreeAdd(root: string, branch: string, path: string, s
 const CLAIM_PARSE_GRACE_MS = 5_000;
 
 /**
+ * 占位的最大存活时间。占位只在 `git worktree add` 期间存在（秒级），超过这个时限的残骸必然是崩溃遗留：
+ * 光靠 `kill(pid, 0)` 会被 PID 复用骗过去，那个 taskId 就永远建不出树了。
+ */
+const CLAIM_MAX_AGE_MS = 10 * 60_000;
+
+/**
  * 占位文件互斥：同 taskId 的并发建树只允许一个进程走到 `git worktree add`。
- * `wx` 创建是原子的，输方当场出局；占位里写持有者 pid，进程被 kill 留下的残骸靠 `kill(pid, 0)` 判活。
+ * `wx` 创建是原子的，输方当场出局；占位里写持有者指纹 `pid:starttimeTicks`，读端比 ticks 判 PID 复用。
  * 判活要留宽限：`open(wx)` 与写入 pid 之间有一瞬是空文件，此刻读到的「不可解析」不能当成陈旧。
  */
 function claimWorktree(path: string): boolean {
 	const claim = `${path}.claim`;
-	for (let attempt = 0; attempt < 2; attempt += 1) {
+	for (let attempt = 0; attempt < 3; attempt += 1) {
 		try {
-			writeFileSync(claim, String(process.pid), { flag: "wx" });
+			writeFileSync(claim, claimFingerprint(), { flag: "wx" });
 			return true;
 		} catch (error) {
 			if ((error as { code?: string }).code !== "EEXIST") throw error;
+			const judged = claimIdentity(claim);
 			const verdict = claimVerdict(claim);
 			if (verdict === "live") return false;
-			if (verdict === "gone") continue;
-			rmSync(claim, { force: true });
+			// 占位名被建成目录（EISDIR）：我们只写文件，这永远是残骸，直接挡着会让那个 taskId 永久建不出树。
+			// 只在 lstat 确认是目录时才递归删掉再重抢；删不动就跳过本轮（EACCES 的文件读不出，走不到这里）。
+			if (verdict === "stale" && claimIsDirectory(claim)) {
+				try {
+					rmSync(claim, { recursive: true, force: true });
+				} catch {
+					continue;
+				}
+				continue;
+			}
+			// 判陈旧与回收之间不能直接 `rmSync` + `wx`：两个进程会互删对方刚建的新占位，双双拿到 claim。
+			// 回收必须原子夺权——rename 到以自己 pid 命名的独占名，只有 rename 成功者才有权删残骸并重抢。
+			const seized = `${claim}.stale.${process.pid}.${attempt}`;
+			// 单测用它把「判完到动手」的窗口撑开，好让这段竞态可复现（见 worktree.mjs 的延迟用例）。
+			const delayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_DELAY_MS ?? 0);
+			if (delayMs > 0) sleepSync(delayMs);
+			try {
+				renameSync(claim, seized);
+			} catch {
+				// 别人先夺走了：回环重判，下一轮多半撞上对方的新占位而认输。
+				continue;
+			}
+			// rename 只保证搬走的是「此刻叫这个名字的文件」：判完到 rename 之间原持有者可能已释放、
+			// 别人立刻用 `wx` 建了新占位。搬走的若不是判完时那一份（内容/inode 变了），必须原样还回去，
+			// 否则会把别人的活占位删掉，两个进程同时走进 `git worktree add`。
+			if (!sameClaim(seized, judged)) {
+				// 单测把「rename 完」到「动手还回」的窗口撑开，让第三方有机会重新占位（见 worktree.mjs）。
+				const restoreDelayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS ?? 0);
+				if (restoreDelayMs > 0) sleepSync(restoreDelayMs);
+				// 还回用硬链接：目标已存在是 EEXIST（原子失败），不像 rename 会把第三方刚建的活占位覆盖掉。
+				// EEXIST 即放弃——不动第三方的占位，自己搬出来的 seized 留给 prune 按指纹回收。
+				try {
+					linkSync(seized, claim);
+					rmSync(seized, { force: true });
+				} catch {
+					// 覆盖风险为零的代价是可能留下一个 seized 残骸，交给 prune 收。
+				}
+				return false;
+			}
+			rmSync(seized, { force: true });
 		}
 	}
 	return false;
+}
+
+/** 判陈旧时看到的那份占位：持有者 pid 与 inode，用来确认夺走的仍是判过的那一份。 */
+function claimIdentity(claim: string): { raw: string; ino: number } | null {
+	try {
+		return { raw: readFileSync(claim, "utf8").trim(), ino: statSync(claim).ino };
+	} catch {
+		return null;
+	}
+}
+
+function sameClaim(candidate: string, judged: { raw: string; ino: number } | null): boolean {
+	if (!judged) return false;
+	const now = claimIdentity(candidate);
+	return now !== null && now.raw === judged.raw && now.ino === judged.ino;
+}
+
+/** 写进占位的持有者指纹：`pid:starttimeTicks`。读端直接比同一把 ticks，不需要知道 HZ；`/proc` 不可用（win32）退回纯 pid。 */
+function claimFingerprint(): string {
+	const ticks = procStartTicks(process.pid);
+	return ticks === null ? String(process.pid) : `${process.pid}:${ticks}`;
+}
+
+/** `/proc/<pid>/stat` 第 22 个字段：进程启动时刻的时钟滴答（不换算成时间，直接可比）。读不到返回 null。 */
+function procStartTicks(pid: number): number | null {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+		return Number.isFinite(ticks) ? ticks : null;
+	} catch {
+		return null;
+	}
+}
+
+/** 只在 lstat 确认这个路径是目录（占位名被建成目录的残骸）时才允许递归删。 */
+function claimIsDirectory(claim: string): boolean {
+	try {
+		return lstatSync(claim).isDirectory();
+	} catch {
+		return false;
+	}
 }
 
 function claimVerdict(claim: string): "live" | "stale" | "gone" {
@@ -422,23 +509,84 @@ function claimVerdict(claim: string): "live" | "stale" | "gone" {
 		raw = readFileSync(claim, "utf8").trim();
 		mtimeMs = statSync(claim).mtimeMs;
 	} catch (error) {
+		const code = (error as { code?: string }).code;
 		// 正被持有者回收：不删不猜，直接再抢一次。
-		if ((error as { code?: string }).code === "ENOENT") return "gone";
+		if (code === "ENOENT") return "gone";
+		// 占位名被建成目录（EISDIR）：我们只写文件，这永远是残骸，判陈旧交给上层递归删掉再重抢。
+		// 读权限都没有的（EACCES）维持抛出，由上层跳过。
+		if (code === "EISDIR") return "stale";
 		throw error;
 	}
+	const ageMs = Date.now() - mtimeMs;
 	const owner = Number.parseInt(raw, 10);
-	if (Number.isFinite(owner) && owner > 0) return processAlive(owner) ? "live" : "stale";
-	return Date.now() - mtimeMs > CLAIM_PARSE_GRACE_MS ? "stale" : "live";
+	// 先问 pid 死活：活着的持有者即便占位超龄（会话跑十几小时很常见）也一个都不许动。
+	if (Number.isFinite(owner) && owner > 0) {
+		if (!processAlive(owner)) return "stale";
+		// 新格式带 `starttimeTicks` 指纹：直接比 ticks——对不上就是这个 pid 已被复用给另一个进程，
+		// 与超龄无关，判陈旧；`/proc` 读不到（非 Linux、跨命名空间）时比不了指纹，退回超龄闸门。
+		const ticks = Number(raw.slice(raw.indexOf(":") + 1));
+		if (raw.includes(":") && Number.isFinite(ticks)) {
+			const now = procStartTicks(owner);
+			if (now === null) return ageMs > CLAIM_MAX_AGE_MS ? "stale" : "live";
+			return now === ticks ? "live" : "stale";
+		}
+		// 旧格式只有 pid：没有指纹可比，超龄时再用 /proc 启动时刻复核（PID 复用兜底）。
+		if (ageMs > CLAIM_MAX_AGE_MS) return pidStartedAfter(owner, mtimeMs) ? "stale" : "live";
+		return "live";
+	}
+	return ageMs > CLAIM_PARSE_GRACE_MS ? "stale" : "live";
+}
+
+/** 超龄占位的 pid 是不是「占位写下之后才启动」的无关进程（PID 复用）。读不到 /proc 时保守认活。 */
+function pidStartedAfter(pid: number, claimMtimeMs: number): boolean {
+	try {
+		// cmdline 为空 = 僵尸/已终止：没有真持有者，不必再看启动时间。
+		if (readFileSync(`/proc/${pid}/cmdline`, "utf8").trim() === "") return true;
+	} catch {
+		return false;
+	}
+	const ticks = procStartTicks(pid);
+	if (ticks === null) return false;
+	const uptimeSec = Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]);
+	if (!Number.isFinite(uptimeSec)) return false;
+	// 留 1s 余量：占位写入与进程启动的先后本就在同一秒内抖动。
+	return Date.now() - (uptimeSec - ticks / 100) * 1000 > claimMtimeMs + 1_000;
 }
 
 /** 只删自己写进去的占位：finally 里绝不能清掉别人刚抢到的 claim。 */
 function releaseClaim(path: string): void {
 	const claim = `${path}.claim`;
 	try {
-		if (readFileSync(claim, "utf8").trim() === String(process.pid)) rmSync(claim, { force: true });
+		const raw = readFileSync(claim, "utf8").trim();
+		// 新指纹（`pid:starttimeTicks`）与旧格式（纯 pid）都要认得是自己写的。
+		if (raw === String(process.pid) || raw.startsWith(`${process.pid}:`)) rmSync(claim, { force: true });
 	} catch {
 		// 已被回收或已换手：无需清理。
 	}
+}
+
+/** 失败信息像不像「和另一个 git 进程抢同一份仓库」：ref 锁、index 锁、分支名撞车。 */
+const CONTENDED_FAILURE = /cannot lock ref|already exists|index\.lock|error: couldn't|unable to create '.*\.lock'/i;
+
+/**
+ * 逐败者视角核实「这份现场是不是别人的」。
+ *
+ * 撞锁失败时赢家可能刚建好分支、登记随后才落盘：先等一小会儿再判，避免在窗口里把赢家删掉；
+ * 而 hook/磁盘这类自家 checkout 阶段的失败不在此列 —— 那登记的是我们自己的半成品，必须回滚。
+ */
+function foreignCheckout(root: string, path: string, failure: string): boolean {
+	if (!CONTENDED_FAILURE.test(failure)) return false;
+	if (existsSync(recordFile(path))) return true;
+	for (let attempt = 0; attempt < 4; attempt += 1) {
+		if (attempt > 0) sleepSync(50);
+		const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
+		if (listed.ok && listed.stdout.split("\0").includes(`worktree ${path}`)) return true;
+	}
+	return false;
+}
+
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 function processAlive(pid: number): boolean {
@@ -487,6 +635,9 @@ export function createWorktree(input: {
 		const failure = `${added.stderr}${added.stdout}`;
 		// 失败信息点名了这个路径：说明目录是别人的现场（git 只在成功时才给我们建目录），不能替它回滚。
 		if (failure.includes(path)) throw new Error(`已有待验收 worktree：${path}`);
+		// 撞 ref/index 锁时对方的 checkout 可能已经在落地，败者 stderr 却只提 ref、不含路径：
+		// 回滚前必须核实这份现场是不是别人的，否则会把赢家的 checkout 与分支一起删掉。
+		if (foreignCheckout(repo, path, failure)) throw new Error(`已有待验收 worktree：${path}`);
 		rollbackFailedWorktreeAdd(repo, branch, path, start);
 		throw new Error(`建 worktree 失败：${failure || path}`);
 	}
@@ -845,16 +996,28 @@ export function pruneStaleWorktreeArtifacts(dir: string): number {
 				}
 			}
 		}
-		if (!isGit) {
-			const worktreesDir = join(state, "worktrees");
-			if (existsSync(worktreesDir)) {
-				for (const entry of readdirSync(worktreesDir)) {
+		const worktreesDir = join(state, "worktrees");
+		if (existsSync(worktreesDir)) {
+			for (const entry of readdirSync(worktreesDir)) {
+				const claim = entry.includes(".claim");
+				// git 仓库下的 checkout 目录归下面的 worktree 登记逻辑管，这里只回收占位残骸。
+				if (isGit && !claim) continue;
+				const target = join(worktreesDir, entry);
+				// 活着持有者的占位一个都不碰；stale/gone（崩溃残骸、PID 复用、被建成目录的 EISDIR）才回收。
+				// 判读本身也可能抛（EACCES）：一次读不动不该让整轮清理中断，更不该让 drop --force /
+				// coordinator 的收尾停在半路，跳过它继续回收其余残骸。
+				if (claim) {
 					try {
-						rmSync(join(worktreesDir, entry), { recursive: true, force: true });
-						pruned += 1;
+						if (claimVerdict(target) === "live") continue;
 					} catch {
-						// 留给上层复核。
+						continue;
 					}
+				}
+				try {
+					rmSync(target, { recursive: true, force: true });
+					pruned += 1;
+				} catch {
+					// 留给上层复核。
 				}
 			}
 		}

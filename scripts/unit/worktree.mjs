@@ -10,6 +10,7 @@ import {
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -803,6 +804,279 @@ await check("worktree：拒绝错分支合并，建树重试保留原 checkout",
 			rmSync(rollbackDir, { recursive: true, force: true });
 		}
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：陈旧占位回收走原子夺权，败者不得回滚赢家 checkout（R-24）", async () => {
+	// 双进程同一瞬间撞上同一个死 pid 残骸：回收若先 rmSync 再 wx，两边会互删对方的新占位、双双进 add，
+	// 败者撞 ref 锁后发现 stderr 不含路径，还会把赢家刚建好的 checkout 一起回滚掉。
+	for (let round = 0; round < 6; round += 1) {
+		const raceDir = freshRepo(`wt-seize-${round}`);
+		try {
+			const taskPath = wt.worktreePath(raceDir, "t-seize");
+			mkdirSync(dirname(taskPath), { recursive: true });
+			const dying = spawn(process.execPath, ["-e", ""]);
+			const deadPid = dying.pid;
+			await new Promise((resolve) => dying.on("close", resolve));
+			writeFileSync(`${taskPath}.claim`, String(deadPid));
+			const script = `import { existsSync, writeFileSync } from "node:fs"; import { createWorktree } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/worktree.js")).href)}; const [dir, tag] = process.argv.slice(1); writeFileSync(dir + "/ready-" + tag, ""); const sleeper = new Int32Array(new SharedArrayBuffer(4)); while (!existsSync(dir + "/go")) Atomics.wait(sleeper, 0, 0, 1); try { const r = createWorktree({ root: dir, taskId: "t-seize" }); writeFileSync(dir + "/out-" + tag, JSON.stringify({ ok: true, path: r.path })); } catch (error) { writeFileSync(dir + "/out-" + tag, JSON.stringify({ ok: false, message: error.message })); }`;
+			const run = (tag) =>
+				new Promise((resolve, reject) => {
+					const child = spawn(process.execPath, ["--input-type=module", "-e", script, raceDir, tag], { stdio: ["ignore", "pipe", "pipe"] });
+					child.on("error", reject);
+					child.on("close", resolve);
+				});
+			const both = Promise.all([run("a"), run("b")]);
+			// 先等两边都站到起跑线，再放闸，让夺权窗口真正重叠。
+			while (!existsSync(join(raceDir, "ready-a")) || !existsSync(join(raceDir, "ready-b"))) await new Promise((resolve) => setTimeout(resolve, 2));
+			writeFileSync(join(raceDir, "go"), "");
+			await both;
+			const results = ["a", "b"].map((tag) => JSON.parse(readFileSync(join(raceDir, `out-${tag}`), "utf8")));
+			const winners = results.filter((result) => result.ok);
+			assert(winners.length === 1, `双进程抢同一残骸只能有一个建树成功：${JSON.stringify(results)}`);
+			assert(existsSync(winners[0].path), "败者不得回滚赢家刚建好的 checkout");
+			assert(wt.loadWorktrees(raceDir).length === 1, "赢家的登记应恰好一份");
+			wt.removeWorktree(wt.loadWorktrees(raceDir)[0], { force: true });
+		} finally {
+			rmSync(raceDir, { recursive: true, force: true });
+		}
+	}
+});
+
+/**
+ * 造「占位落盘早于本进程出生」的陈旧占位时间：既超龄，又保证占位里的活 pid 确实是复用的。
+ * 只写 now-11min 不够：整轮单测跑过 11 分钟后，测试进程本身就比占位老，复用现场就造不出来了。
+ */
+const staleClaimTime = () =>
+	Math.min(Date.now() - 11 * 60_000, Date.now() - process.uptime() * 1000 - 120_000) / 1000;
+
+await check("worktree：崩溃残骸撞 PID 复用不永久占住 taskId，prune 只回收 stale 占位（R-25）", () => {
+	const dir = freshRepo("wt-pid-reuse");
+	try {
+		const old = staleClaimTime();
+		const taskPath = wt.worktreePath(dir, "t-pid");
+		mkdirSync(dirname(taskPath), { recursive: true });
+		// 占位里是我自己的活 pid，但其实是崩溃残骸被别的进程复用了 PID：只靠 kill(pid,0) 会永远判活。
+		writeFileSync(`${taskPath}.claim`, String(process.pid));
+		utimesSync(`${taskPath}.claim`, old, old);
+		const rebuilt = wt.createWorktree({ root: dir, taskId: "t-pid" });
+		assert(existsSync(rebuilt.path), "超龄占位（PID 复用）应判陈旧，不得永久占住 taskId");
+		wt.removeWorktree(rebuilt, { force: true });
+
+		const stale = `${wt.worktreePath(dir, "t-prune")}.claim`;
+		const live = `${wt.worktreePath(dir, "t-live")}.claim`;
+		writeFileSync(stale, String(process.pid));
+		utimesSync(stale, old, old);
+		writeFileSync(live, String(process.pid));
+		const pruned = wt.pruneStaleWorktreeArtifacts(dir);
+		assert(pruned >= 1 && !existsSync(stale), "git 仓库下 prune 也要回收 stale 占位残骸");
+		assert(existsSync(live), "活着持有者的占位一个都不许碰");
+		rmSync(live, { force: true });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：判陈旧后占位被换手时，夺权者必须原样还回并认输（R-24）", async () => {
+	const dir = freshRepo("wt-seize-handover");
+	const claim = `${wt.worktreePath(dir, "t-handover")}.claim`;
+	try {
+		mkdirSync(dirname(claim), { recursive: true });
+		const dying = spawn(process.execPath, ["-e", ""]);
+		const deadPid = dying.pid;
+		await new Promise((resolve) => dying.on("close", resolve));
+		writeFileSync(claim, String(deadPid));
+		const outFile = join(dir, "out.json");
+		const script = `import { writeFileSync } from "node:fs"; import { createWorktree } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/worktree.js")).href)}; const [dir, out] = process.argv.slice(1); let payload; try { payload = { ok: true, path: createWorktree({ root: dir, taskId: "t-handover" }).path }; } catch (error) { payload = { ok: false, message: error.message }; } writeFileSync(out, JSON.stringify(payload));`;
+		const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, outFile], {
+			stdio: ["ignore", "pipe", "pipe"],
+			// 把「判完陈旧」到「动手夺权」的窗口撑到 1.5s，好让下面这次换手稳稳落在窗口里。
+			env: { ...process.env, PI_STEWARD_TEST_CLAIM_DELAY_MS: "1500" },
+		});
+		const done = new Promise((resolve) => child.on("close", resolve));
+		// 子进程一进来就读占位判陈旧，这里在它犹豫的窗口里用活 pid 换掉占位：
+		// 残骸刚被回收、别人立刻抢到——夺权者不能把这份新占位一起搬走删掉。
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		writeFileSync(claim, String(process.pid));
+		await done;
+		const result = JSON.parse(readFileSync(outFile, "utf8"));
+		assert(!result.ok, `占位已被别人换手，夺权者必须认输：${JSON.stringify(result)}`);
+		assert(/已有待验收/.test(result.message ?? ""), `认输要给出现场路径：${result.message}`);
+		assert(existsSync(claim) && readFileSync(claim, "utf8").trim() === String(process.pid), "被换手后的活占位必须原样还回，不能被夺权者搬走删掉");
+		assert(!existsSync(wt.worktreePath(dir, "t-handover")), "认输者不该给自己建出 checkout");
+	} finally {
+		rmSync(claim, { force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：超龄占位按 /proc 复核 PID 复用，真长期持有者绝不能被夺（R-24/R-25）", () => {
+	if (!existsSync("/proc/self/stat")) skip("没有 /proc，无法复核 pid 是不是占位落盘之后才启动的");
+	const dir = freshRepo("wt-pid-watchdog");
+	try {
+		const old = staleClaimTime();
+		// 复用现场：占位里的活 pid 是测试进程自己，但它比占位晚出生 → 不该算活持有者。
+		const reuse = `${wt.worktreePath(dir, "t-reuse")}.claim`;
+		mkdirSync(dirname(reuse), { recursive: true });
+		writeFileSync(reuse, String(process.pid));
+		utimesSync(reuse, old, old);
+		// 真持有者现场：pid 1 在本占位落盘之前就活着，再超龄也不许动。
+		const keeper = `${wt.worktreePath(dir, "t-init")}.claim`;
+		writeFileSync(keeper, "1");
+		utimesSync(keeper, old, old);
+		const pruned = wt.pruneStaleWorktreeArtifacts(dir);
+		assert(!existsSync(reuse), "占位里的 pid 晚于占位落盘 → PID 复用，应判陈旧回收");
+		assert(existsSync(keeper), "真持有者（启动早于占位）再超龄也是活的，一个都不许夺");
+		assert(pruned >= 1, `应回收复用残骸：pruned=${pruned}`);
+		rmSync(keeper, { force: true });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：prune 遇 EACCES 占位跳过、目录残骸照常回收，都不中断整轮（R-24）", async () => {
+	const dir = freshRepo("wt-prune-unreadable");
+	const worktrees = join(dir, ".pi/steward/worktrees");
+	const denied = join(worktrees, "t-denied.claim");
+	try {
+		mkdirSync(worktrees, { recursive: true });
+		// EACCES：非 root 上 000 模式读不动。
+		writeFileSync(denied, "999999");
+		chmodSync(denied, 0o000);
+		// EISDIR：占位名被占成目录，读出来是目录错误。
+		const isDir = join(worktrees, "t-isdir.claim");
+		mkdirSync(isDir, { recursive: true });
+		const dying = spawn(process.execPath, ["-e", ""]);
+		const deadPid = dying.pid;
+		await new Promise((resolve) => dying.on("close", resolve));
+		const dead = join(worktrees, "t-dead.claim");
+		writeFileSync(dead, String(deadPid));
+		const old = Date.now() / 1000 - 11 * 60;
+		utimesSync(dead, old, old);
+		const pruned = wt.pruneStaleWorktreeArtifacts(dir);
+		assert(!existsSync(dead), "读不动的占位不该拖住别的残骸回收");
+		assert(existsSync(denied), "读不动的占位跳过即可，不该被删");
+		assert(!existsSync(isDir), "占位名被占成目录时按残骸回收，别把 taskId 永久挡死");
+		assert(pruned >= 1, `应回收其余残骸：pruned=${pruned}`);
+	} finally {
+		chmodSync(denied, 0o600);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：占位写 pid:starttimeTicks 指纹，读端直接比 ticks 判 PID 复用，旧格式纯 pid 仍可判读（R-24/25 收口）", () => {
+	if (!existsSync("/proc/self/stat")) skip("没有 /proc，造不出 starttimeTicks 指纹");
+	const ticksOf = (pid) => {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+	};
+	const dir = freshRepo("wt-fingerprint");
+	const claim = `${wt.worktreePath(dir, "t-fp")}.claim`;
+	try {
+		const mine = ticksOf(process.pid);
+		assert(Number.isFinite(mine), "应能读到自己的 starttimeTicks");
+		mkdirSync(dirname(claim), { recursive: true });
+		// ① 指纹对得上：活占位，多新鲜都不许动。
+		writeFileSync(claim, `${process.pid}:${mine}`);
+		let refused = "";
+		try {
+			wt.createWorktree({ root: dir, taskId: "t-fp" });
+		} catch (error) {
+			refused = error.message;
+		}
+		assert(/已有待验收/.test(refused), `指纹匹配的活占位不该被夺：${refused}`);
+		// ② 指纹对不上：pid 已被系统复用给别的进程，没超龄也判陈旧。
+		writeFileSync(claim, `${process.pid}:${mine + 999}`);
+		const rec = wt.createWorktree({ root: dir, taskId: "t-fp" });
+		assert(existsSync(rec.path), "指纹不符即 PID 复用，应判陈旧并重抢成功");
+		assert(!existsSync(claim), "建树成功后自己写的指纹占位要回收");
+		wt.removeWorktree(rec, { force: true });
+		// ③ 旧格式纯 pid：没有指纹可比，活得新鲜就还得判读成活占位。
+		const legacy = `${wt.worktreePath(dir, "t-legacy")}.claim`;
+		mkdirSync(dirname(legacy), { recursive: true });
+		writeFileSync(legacy, String(process.pid));
+		let legacyRefused = "";
+		try {
+			wt.createWorktree({ root: dir, taskId: "t-legacy" });
+		} catch (error) {
+			legacyRefused = error.message;
+		}
+		assert(/已有待验收/.test(legacyRefused), `旧格式纯 pid 的活占位不该被夺：${legacyRefused}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：占位被建成目录（EISDIR）按残骸回收，下次仍能建树（R-24/25 收口）", () => {
+	const dir = freshRepo("wt-claim-dir");
+	try {
+		const claim = `${wt.worktreePath(dir, "t-dir")}.claim`;
+		mkdirSync(claim, { recursive: true });
+		const rec = wt.createWorktree({ root: dir, taskId: "t-dir" });
+		assert(existsSync(rec.path), "占位是目录也要能判陈旧清掉再建树");
+		wt.removeWorktree(rec, { force: true });
+		// prune 侧：目录形态的残骸同样要被回收，别把 taskId 永久挡死。
+		const stray = `${wt.worktreePath(dir, "t-dir2")}.claim`;
+		mkdirSync(stray, { recursive: true });
+		const pruned = wt.pruneStaleWorktreeArtifacts(dir);
+		assert(!existsSync(stray), `目录残骸应被 prune 回收：pruned=${pruned}`);
+		assert(pruned >= 1, `应记一次回收：pruned=${pruned}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：夺权还回用 linkSync，第三方已重新占位时放弃而不覆盖（R-24/25 收口）", async () => {
+	const dir = freshRepo("wt-restore-eexist");
+	const claim = `${wt.worktreePath(dir, "t-restore")}.claim`;
+	const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"]);
+	try {
+		mkdirSync(dirname(claim), { recursive: true });
+		const dying = spawn(process.execPath, ["-e", ""]);
+		const deadPid = dying.pid;
+		await new Promise((resolve) => dying.on("close", resolve));
+		writeFileSync(claim, String(deadPid));
+		const outFile = join(dir, "out.json");
+		const script = [
+			'import { writeFileSync } from "node:fs";',
+			`import { createWorktree } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/worktree.js")).href)};`,
+			"const [dir, outFile] = process.argv.slice(1);",
+			"let result;",
+			"try {",
+			'	createWorktree({ root: dir, taskId: "t-restore" });',
+			'	result = { ok: true };',
+			"} catch (error) {",
+			"	result = { ok: false, message: error.message };",
+			"}",
+			"writeFileSync(outFile, JSON.stringify(result));",
+		].join("\n");
+		const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, outFile], {
+			stdio: ["ignore", "pipe", "pipe"],
+			// 先停 1.5s（判完到夺权），再停 1.5s（夺权完到还回），好让第三方在两个窗口里各占一次。
+			env: {
+				...process.env,
+				PI_STEWARD_TEST_CLAIM_DELAY_MS: "1500",
+				PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS: "1500",
+			},
+		});
+		const done = new Promise((resolve) => child.on("close", resolve));
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		// 第一段窗口：残骸刚被回收，别人先用一个活 pid 抢到。
+		rmSync(claim, { force: true });
+		writeFileSync(claim, String(process.pid));
+		// 等子进程真把这份占位 rename 走（seized 出现），再用另一个活 pid 重新占回来。
+		const seized = `${claim}.stale.${child.pid}.0`;
+		while (!existsSync(seized)) await new Promise((resolve) => setTimeout(resolve, 10));
+		writeFileSync(claim, String(sleeper.pid));
+		await done;
+		const result = JSON.parse(readFileSync(outFile, "utf8"));
+		assert(!result.ok, `还回不成时必须认输：${JSON.stringify(result)}`);
+		assert(/已有待验收/.test(result.message ?? ""), `认输要给现场路径：${result.message}`);
+		assert(readFileSync(claim, "utf8").trim() === String(sleeper.pid), "还回只能用 linkSync：第三方刚建的占位绝不能被 rename 覆盖");
+		assert(!existsSync(wt.worktreePath(dir, "t-restore")), "认输者不该给自己建出 checkout");
+	} finally {
+		sleeper.kill("SIGKILL");
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
