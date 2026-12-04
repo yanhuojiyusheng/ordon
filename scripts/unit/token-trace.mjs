@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { assert, check, freshProject, hireMembers, load, loadTeam, saveTeam, StewardRuntime } from "./lib/context.mjs";
 
 const traceMod = await load("workflow/token-trace.js");
@@ -535,4 +537,85 @@ await check("token-trace：boss 扩展钩子完整采集 turn / tool_usage / com
 		"恢复会话时历史 UsageEntry 不得重复记入 trace",
 	);
 	assert(rows.every((r) => r.agent.name === "boss" && r.agent.role === "boss"), "boss 追踪记录的 agent 标识必须为 boss");
+});
+
+const analyzeScript = fileURLToPath(new URL("../analyze-tokens.mjs", import.meta.url));
+
+await check("token-trace：analyze-tokens --file 合并轮转文件并输出结构化 JSON 与人类可读报表", async () => {
+	const { paths } = freshProject("analyze-cli-file");
+	const makeRec = (overrides) => ({
+		version: 1,
+		kind: "turn",
+		ts: 1_760_000_000_000,
+		agent: { name: "w1", codename: "阿岩", role: "worker", department: "核心" },
+		model: { provider: "openai", id: "gpt-5.4" },
+		trigger: { kind: "task_assign", from: "boss" },
+		action: { stopReason: "toolUse", textChars: 30, thinkingChars: 0, toolCalls: [{ name: "talk", argsChars: 120, target: "r1" }] },
+		usage: { input: 200, cacheRead: 800, cacheWrite: 0, output: 100, total: 1100, cost: 0.02 },
+		cache: { prevPromptTokens: 900, promptDelta: 100 },
+		compression: { kind: "none" },
+		durationMs: 600,
+		...overrides,
+	});
+
+	appendTokenTrace(paths, makeRec({ ts: 1000 }));
+	writeFileSync(`${paths.tokenTrace}.1`, `${JSON.stringify(makeRec({ ts: 500, agent: { name: "r1", codename: "周审", role: "reviewer", department: "审查" }, compression: { kind: "bili_tool_only", tools: ["compress"], blocksCreated: 1 }, usage: { input: 100, cacheRead: 300, cacheWrite: 0, output: 50, total: 450, cost: 0.01 } }))}\n`, "utf8");
+
+	const jsonOut = execFileSync(process.execPath, [analyzeScript, "--file", paths.tokenTrace, "--json"], { encoding: "utf8" });
+	const parsed = JSON.parse(jsonOut);
+	assert(parsed.summary.totals.records === 2, `应合并 .1 与当前 trace 共 2 条，实际 ${parsed.summary.totals.records}`);
+	assert(Math.abs(parsed.summary.totals.cost - 0.03) < 1e-9, `合并总成本应为 0.03：${parsed.summary.totals.cost}`);
+	assert(parsed.summary.costSplit.business.count === 1 && parsed.summary.costSplit.biliToolOnly.count === 1, "成本拆解桶计数异常");
+	assert(parsed.summary.byEdge.some((e) => e.from === "w1" && e.to === "r1" && e.count === 1), "应统计 w1 -> r1 沟通边");
+
+	const textOut = execFileSync(process.execPath, [analyzeScript, "--file", paths.tokenTrace, "--top", "5"], { encoding: "utf8" });
+	assert(textOut.includes("成员耗散榜") && textOut.includes("成本归因拆解") && textOut.includes("阿岩(w1)"), `文本报表缺少关键区块：${textOut}`);
+});
+
+await check("token-trace：analyze-tokens --sessions 支持离线直读 Pi session JSONL 并关联花名册", async () => {
+	const { dir, paths } = freshProject("analyze-cli-sessions");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "平台" }]);
+	saveTeam(paths, team);
+
+	const sessDir = join(paths.root, "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const w1Lines = [
+		{ type: "session", id: "sess-w1-offline", timestamp: "2026-12-01T10:00:00Z" },
+		{ type: "message", timestamp: 1000, message: { role: "user", content: "[talk from boss]\n修个 bug" } },
+		{
+			type: "message",
+			timestamp: 2000,
+			message: {
+				role: "assistant",
+				provider: "anthropic",
+				model: "claude-sonnet",
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", name: "compress", arguments: { goal: "shrink" } }],
+				usage: { input: 300, cacheRead: 12000, cacheWrite: 0, output: 150, totalTokens: 12450, cost: { total: 0.04 } },
+			},
+		},
+		{ type: "message", timestamp: 2100, message: { role: "toolResult", toolName: "compress", isError: false, content: "ok", details: { blocksCreated: 2, outcome: "folded" }, usage: { input: 200, output: 40, totalTokens: 240, cost: { total: 0.005 } } } },
+		{
+			type: "message",
+			timestamp: 3000,
+			message: {
+				role: "assistant",
+				provider: "anthropic",
+				model: "claude-sonnet",
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", name: "talk", arguments: { target: "boss", text: "done" } }],
+				usage: { input: 200, cacheRead: 4000, cacheWrite: 1500, output: 120, totalTokens: 5820, cost: { total: 0.03 } },
+			},
+		},
+		{ type: "usage", timestamp: 3500, kind: "cache_warm", provider: "anthropic", model: "claude-sonnet", usage: { input: 50, cacheWrite: 100, output: 0, totalTokens: 150, cost: { total: 0.002 } } },
+	];
+	writeFileSync(join(sessDir, "w1.jsonl"), `${w1Lines.map((l) => JSON.stringify(l)).join("\n")}\n`, "utf8");
+
+	const rawJson = execFileSync(process.execPath, [analyzeScript, "--cwd", dir, "--sessions", sessDir, "--json"], { encoding: "utf8" });
+	const parsed = JSON.parse(rawJson);
+	assert(parsed.summary.totals.turns === 2 && parsed.summary.totals.toolUsages === 1 && parsed.summary.totals.sideUsages === 1, `离线解析条数异常：${JSON.stringify(parsed.summary.totals)}`);
+	assert(parsed.summary.bili.toolOnlyTurns === 1 && parsed.summary.bili.postFoldTurns === 1 && parsed.summary.bili.blocksCreated === 2, `离线 Bili 归因异常：${JSON.stringify(parsed.summary.bili)}`);
+	assert(parsed.summary.byAgent[0]?.codename === "阿岩" && parsed.summary.byAgent[0]?.role === "worker", `应关联 team.json 的代号与职位：${JSON.stringify(parsed.summary.byAgent)}`);
+	assert(parsed.summary.byEdge.some((e) => e.from === "w1" && e.to === "boss"), "应识别 talk -> boss 边");
 });

@@ -26,6 +26,7 @@
 		"e2e": "python3 scripts/e2e-tui.py",
 		"dev": "pi -e .",
 		"unit": "node scripts/unit.mjs",
+		"analyze:tokens": "node scripts/analyze-tokens.mjs",
 		"probe:roles": "node scripts/role-probe.mjs",
 		"probe:bili": "node scripts/bili-probe.mjs",
 		"probe:insert": "node scripts/insert-probe.mjs",

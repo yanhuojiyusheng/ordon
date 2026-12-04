@@ -29,7 +29,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward stop w1                # 按成员名或代号停止在跑和排队的任务
 /steward stop all               # 停止所有成员的任务，保留成员与会话
 /steward compact w1 [说明]      # 压缩单个空闲成员（或 all）会话上下文并重置共享快照去重缓存
-/steward cost                   # Boss 与每成员累计 token、费用、缓存命中率及任务统计（加 detail 看按角色汇总与任务明细）
+/steward cost                   # 打开全屏 5 页签成本分析窗口（支持 1-5/Tab 切页、Enter 看详情；加 detail 直达成员页，--plain 输出纯文本）
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear [--force]        # 确认后停止任务并清空团队、会话、报告等状态；加 --force 连同待验收隔离目录一并强制清理
@@ -322,6 +322,7 @@ docs: 阿岩(worker) · 小满(reviewer)
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
 - **模型与思考强度分层**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 配置合并（项目优先，`roleModels` / `roleThinking` 按角色合并，项目里把某角色写成 `""` 或 `null` 可清除全局覆盖），`hire` 也可传 `model` / `thinkingLevel` 覆盖单人配置。生效优先级：`单人覆盖 > 项目角色配置 > 全局 ~/.pi/steward/config.json 角色配置 > boss 当前模型与思考强度 > Pi 默认`。未单独配置模型的成员默认跟随 boss 当前模型（boss 切模型后下次派活自动同步）；模型名无法解析或缺少 provider 凭证时自动回退 Pi 默认模型并弹出 warning，不阻塞派活。
 - **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
+- **回合级 Token 追踪与成本窗口**：默认开启全链路脱敏埋点，记录 boss 前台、`rack` 成员、工具/旁路用量与 Bili 压缩税到 `.pi/steward/logs/token-trace.jsonl`（可用 `PI_STEWARD_TOKEN_TRACE=0/false/off/none` 关闭或传自定义路径，`PI_STEWARD_TOKEN_TRACE_MAX_BYTES` 控制轮转体积，默认 10 MiB）。`/steward cost` 在交互终端打开 5 页签全屏成本分析窗口（`--plain` 或非交互环境自动回退纯文本报表）。
 - **招人审批**：首批组队必须审批。已有团队招完少于 10 人时免审批，达到 10 人后单批人数达到现有规模 30%（向上取整，例如 10 人时一次招 3 人及以上）才需审批，低于该批量直接入册。需审批的申请先保存到 `.pi/steward/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。
 - **成员任务串行**。同一成员上一个任务结算、退出隔离目录后，才开始下一单。各任务单独保存报告。回执和主管汇总仍可通过 `followUp` 送入成员会话。
 - **初始团队必须审批**：队伍从 0 到 N 是最该让人点头的一次，不算小额度、不会自动通过。等审批期间只剩三件事可做：只读调研（命令进只读沙箱）、修订并重交编制计划、处理审批；实施、派活、`finish` 都被拦着。批准入册后，boss 可以亲自执行计划里的任何环节。
@@ -367,6 +368,7 @@ pnpm typecheck      # tsc --noEmit
 pnpm lint           # Biome 检查 src/ 和 scripts/ 中的 TypeScript 和 JavaScript
 pnpm unit           # 单测与本地 rack 集成检查（支持按域筛选：pnpm unit worktree authz）
 pnpm check:docs     # 文档断言
+pnpm analyze:tokens # 分析 .pi/steward/logs/token-trace.jsonl（可传 --sessions / --file / --json）
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
 pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
 pnpm e2e            # tmux 里真跑一遍闭环
