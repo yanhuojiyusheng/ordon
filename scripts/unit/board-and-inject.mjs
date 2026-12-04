@@ -284,13 +284,73 @@ await check("注入：boss 亲自动手会被点名", () => {
 	assert(built === undefined || !built.state.includes("亲自动手"), String(built && built.state));
 });
 
-await check("注入：黑板超长时截断并指路 board.md", () => {
+await check("注入：黑板超长时截断并指路 board.md", async () => {
 	const team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 	const long = "约束".repeat(1000);
 	const built = buildStewardState({ task: "审查", team, statuses: [], board: long, planned: true });
 	assert(built.state.includes("已截断"), "应提示已截断");
 	assert(built.state.includes(".pi/steward/board.md"), "应指出完整内容在哪");
 	assert(built.state.length < 1400, `块不该被黑板撑爆: ${built.state.length}`);
+
+	// R-16：截断切点落在代理对中间时不得留下孤半，且仍不超预算。
+	const surrogateBoard = `${"x".repeat(598)}😀${"y".repeat(400)}`;
+	const clipped = buildStewardState({ task: "审查", team, statuses: [], board: surrogateBoard, planned: true });
+	const boardLine = clipped.state.split("\n").find((line) => line.startsWith("x"));
+	assert(boardLine !== undefined, "截断后的黑板行应保留在块里");
+	assert(boardLine.length <= 600, `黑板截断不得超原预算: ${boardLine.length}`);
+	assert(clipped.state.isWellFormed(), "截断后不得留下孤立代理项（半个 emoji）");
+
+	// R-16：oneLine（Next 行摘要，预算 120）同类保障。
+	const { buildMemberState } = await load("workflow/inject.js");
+	const memberTeam = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [],
+		members: {
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const memberState = buildMemberState({
+		member: memberTeam.members.w1,
+		team: memberTeam,
+		board: "",
+		tasks: [
+			{ taskId: "t-cur", assigner: "boss", assignerLabel: "boss", text: "改接口", state: "active" },
+			{
+				taskId: "t-q",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: `${"a".repeat(118)}😀${"b".repeat(50)}`,
+				state: "queued",
+			},
+		],
+	});
+	const nextLine = memberState.state.split("\n").find((line) => line.startsWith("Next:"));
+	assert(nextLine !== undefined, "成员块应列出下一项任务");
+	assert(nextLine.isWellFormed(), "Next 行摘要截断不得留下孤立代理项");
+	assert(nextLine.length <= "Next: t-q [queued] from=boss · ".length + 120, `Next 行摘要不得超原预算: ${nextLine.length}`);
+
+	// R-16：facts.ts 的 normalizeGoal 与 FACTS_MAX_CHARS 单条兜底同样复用安全裁剪。
+	const { buildSharedFact, formatFacts } = await load("workflow/facts.js");
+	const goalFact = buildSharedFact({
+		taskId: "t-goal",
+		member: "w1",
+		codename: "阿岩",
+		taskText: `${"a".repeat(70)}😀trailing`,
+		reply: "结论：ok",
+		reportFileName: "t-goal.md",
+	});
+	assert(goalFact.goal.isWellFormed(), `normalizeGoal 截断不得留下孤立代理项: ${JSON.stringify(goalFact.goal)}`);
+	assert(goalFact.goal.length <= 72, `normalizeGoal 不得超原预算: ${goalFact.goal.length}`);
+
+	const baseFact = { taskId: "t-big", member: "m", codename: "c", goal: "g", summary: "S", report: "r.md", at: 1 };
+	const summaryStart = formatFacts([baseFact]).indexOf("S");
+	assert(summaryStart > 0, "探针应能定位 summary 在事实行里的起点");
+	const cutIndex = 1799 - summaryStart;
+	const bigFact = { ...baseFact, summary: `${"a".repeat(cutIndex - 1)}😀tail` };
+	const bigLine = formatFacts([bigFact]);
+	assert(bigLine.length <= 1800 && bigLine.isWellFormed(), "FACTS 单条兜底不得超预算且不得留下孤立代理项");
 });
 
 await check("注入：载荷转义防提前闭合标签", () => {

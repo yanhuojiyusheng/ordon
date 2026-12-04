@@ -15,6 +15,23 @@ export const NOTES_UNCHANGED_MARKER = "（交接笔记无变更，沿用本会�
 export const FACTS_UNCHANGED_MARKER = "（共享事实无变更，沿用本会话前文）";
 export const MAX_NOTES_CHARS = 8_000;
 
+/**
+ * 把单行文本裁到 `budget` 个字符以内（含末尾省略号）。
+ *
+ * 切点落在代理对（emoji 等补充平面字符的高低位）中间时退一位再补 `…`，
+ * 保证输出仍是合法字符串，不会把半个代理项带到提示词里；长度始终不超原预算。
+ */
+export function clipText(text: string, budget: number): string {
+	const limit = Math.max(1, budget);
+	if (text.length <= limit) return text;
+	const keep = limit - 1;
+	let cut = text.slice(0, keep);
+	const last = keep > 0 ? cut.charCodeAt(keep - 1) : 0;
+	// 0xd800～0xdbff 是高位代理：它后面那一半已被切掉，这个孤半必须丢弃。
+	if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+	return `${cut}…`;
+}
+
 /** 生成内容指纹，用于跨任务去重注入。 */
 export function contentFingerprint(text: string | undefined): string {
 	const trimmed = text?.trim() ?? "";

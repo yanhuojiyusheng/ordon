@@ -11,7 +11,7 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 		name: "board",
 		label: "Board",
 		description:
-			"共享黑板 .pi/steward/board.md：写精炼的当前目标、纪律约束与最新基线（不堆历史流水账）。更新后会自动同步进全体成员最新的 [STEWARD ACTIVE] 状态块 [BOARD]（超长按行截断，传空即可读全量）。传 content 就写，不传就读。",
+			"共享黑板 .pi/steward/board.md：写精炼的当前目标、纪律约束与最新基线（不堆历史流水账）。更新后会自动同步进全体成员最新的 [STEWARD ACTIVE] 状态块 [BOARD]（超长按行截断）。不传 content 时返回当前黑板全文；传 content 就写入（传空串会清空黑板）。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

@@ -2,7 +2,7 @@ import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
-import { summarizeReceipt } from "./report.js";
+import { clipText, summarizeReceipt } from "./report.js";
 
 /** 单条已完成任务的共享事实，自动提供给并行或后续派活的成员参考。 */
 export interface SharedFact {
@@ -29,7 +29,7 @@ function normalizeGoal(taskText: string): string {
 	const beforeContract = taskText.split(/\n(?:- (?:files|context|boundaries|verify):|\[派活契约\]|<steward-map>)/)[0] ?? taskText;
 	const flat = beforeContract.replace(/\s+/g, " ").trim();
 	if (!flat) return "(未填写目标)";
-	return flat.length <= GOAL_MAX_CHARS ? flat : `${flat.slice(0, GOAL_MAX_CHARS - 1)}…`;
+	return flat.length <= GOAL_MAX_CHARS ? flat : clipText(flat, GOAL_MAX_CHARS);
 }
 
 function escapeFactsClosingTag(text: string): string {
@@ -166,7 +166,7 @@ export function formatFacts(facts: SharedFact[], excludeTaskId?: string): string
 		const cost = line.length + (selected.length > 0 ? 1 : 0);
 		if (selected.length > 0 && totalChars + cost > FACTS_MAX_CHARS) break;
 		if (selected.length === 0 && line.length > FACTS_MAX_CHARS) {
-			selected.unshift(`${line.slice(0, FACTS_MAX_CHARS - 1)}…`);
+			selected.unshift(clipText(line, FACTS_MAX_CHARS));
 			break;
 		}
 		selected.unshift(line);

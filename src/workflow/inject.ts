@@ -10,6 +10,7 @@
 
 import type { Member, MemberStatus, Team } from "../team/types.js";
 import { extractTaskGoal } from "./brief.js";
+import { clipText } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 
 /** 块里显示的团队快照。 */
@@ -113,8 +114,7 @@ export interface MemberInjectInput {
 
 /** 一行文本压成一行并限长。 */
 function oneLine(text: string, limit = TASK_LINE_MAX): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length > limit ? `${flat.slice(0, Math.max(1, limit - 1))}…` : flat;
+	return clipText(text.replace(/\s+/g, " ").trim(), limit);
 }
 
 /** 按行边界截断多行文本（单行超长时才在行内截断），避免腰斩句子。 */
@@ -133,7 +133,7 @@ function truncateLines(text: string, maxChars: number): { text: string; truncate
 			continue;
 		}
 		if (kept.length === 0) {
-			kept.push(`${line.slice(0, Math.max(1, maxChars - 1))}…`);
+			kept.push(clipText(line, maxChars));
 		}
 		break;
 	}
