@@ -71,26 +71,37 @@ export function appendBoundedNote(filePath: string, entry: string, maxChars = MA
 		? existing.split(/\n\n---\n\n/).map((part) => part.trim()).filter((part) => part && part !== notice)
 		: [];
 	const parts = [...existingParts, entry.trim()].filter(Boolean);
+	const last = parts.length - 1;
 
-	const kept: string[] = [];
-	let total = 0;
-	let trimmed = false;
-	for (let i = parts.length - 1; i >= 0; i -= 1) {
-		const part = parts[i]!;
-		const cost = part.length + (kept.length > 0 ? sep.length : 0);
-		if (kept.length > 0 && total + cost + notice.length + sep.length + 1 > maxChars) {
-			trimmed = true;
-			break;
+	// 从尾部线性回卷，只累加长度不拼接：返回能装下 parts[start..] 的最早下标，
+	// parts.length 表示连最新一条也放不下（预算 headLen 为提示头占用）。
+	const fitFromTail = (headLen: number): number => {
+		let start = parts.length;
+		let suffix = 0;
+		for (let i = last; i >= 0; i -= 1) {
+			suffix += parts[i]!.length + (i < last ? sep.length : 0);
+			if (headLen + suffix + 1 > maxChars) break;
+			start = i;
 		}
-		if (kept.length === 0 && part.length + 1 > maxChars) {
-			kept.unshift(part.slice(-(Math.max(1, maxChars - 1))));
-			trimmed = i > 0;
-			break;
+		return start;
+	};
+
+	let start = parts.length;
+	let withNotice = false;
+	let tail = "";
+	if (maxChars > 0 && parts.length > 0) {
+		start = fitFromTail(0);
+		if (start > 0) {
+			// 真的装不下：提示头先吃预算，再取尾部连续条目；连提示头都放不下就退化为不写提示头。
+			start = fitFromTail(notice.length + sep.length);
+			withNotice = start < parts.length;
+			if (start === parts.length) start = fitFromTail(0);
+			// 一条完整条目都放不下（maxChars=1）时留空；否则只保留最新一条的尾部，预算扣掉末尾换行。
+			if (start === parts.length && maxChars > 1) tail = parts[last]!.slice(-(maxChars - 1));
 		}
-		kept.unshift(part);
-		total += cost;
 	}
-	const finalText = trimmed ? `${notice}${sep}${kept.join(sep)}\n` : `${kept.join(sep)}\n`;
+	const body = tail || (start < parts.length ? parts.slice(start).join(sep) : "");
+	const finalText = body ? `${withNotice ? notice + sep : ""}${body}\n` : "";
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.tmp`;
 	writeFileSync(tmp, finalText, "utf8");

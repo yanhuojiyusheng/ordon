@@ -148,6 +148,44 @@ await check("代码地图：buildRepoSkeleton 提取符号并忽略 .git / node_
 	}
 });
 
+await check("代码地图：-z 输出不做 trim/反斜杠替换，中文名与前导空格文件名都能读到内容", async () => {
+	const { buildRepoSkeleton } = await load("workflow/repo-map.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-map-unicode-"));
+	// 反斜杠在 Windows 上是目录分隔符，无法用作文件名：仅在 POSIX 上断言该文件名。
+	const posix = process.platform !== "win32";
+	try {
+		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		// 前导空格与 `\` 都是合法的 POSIX 文件名字符；旧实现会 trim、并把 `\` 改成 `/`。
+		// 导出名用 ASCII：符号提取器只认 ASCII 标识符，符号能出现才证明文件真被读到（而非只把路径拼进名单）。
+		writeFileSync(join(dir, "中文模块.ts"), "export function totalSum() {}\n", "utf8");
+		writeFileSync(join(dir, " 前导空格.ts"), "export function leadingSpace() {}\n", "utf8");
+		const expected = [
+			["中文模块.ts", "totalSum"],
+			[" 前导空格.ts", "leadingSpace"],
+		];
+		if (posix) {
+			writeFileSync(join(dir, "反\\斜杠.ts"), "export function backslashName() {}\n", "utf8");
+			expected.push(["反\\斜杠.ts", "backslashName"]);
+		}
+		execFileSync("git", ["add", "-A"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+		const skeleton = buildRepoSkeleton(dir);
+		// 导出符号能出现，证明对应文件真的被读到了，而不是路径被改坏后报不存在。
+		for (const [file, symbol] of expected) {
+			assert(skeleton.includes(file), `骨架应保留原始文件名 ${file}：${JSON.stringify(skeleton)}`);
+			assert(skeleton.includes(symbol), `应读到 ${file} 的导出 ${symbol}：${JSON.stringify(skeleton)}`);
+		}
+		assert(!skeleton.includes("\\344"), `不应残留 C 转义路径：${skeleton}`);
+		if (posix) assert(!skeleton.includes("反/斜杠"), `不应把文件名里的反斜杠替换成斜杠：${skeleton}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("结构化派活：formatTaskBrief 拼装紧凑键值契约（无 steward-map），boss/manager 参数对齐并透传", async () => {
 	const { formatTaskBrief } = await load("workflow/brief.js");
 	const { buildSharedFact } = await load("workflow/facts.js");
@@ -760,6 +798,93 @@ await check("笔记限长：appendBoundedNote 超出字符上限时自动裁切�
 		assert(content.includes("#10") && content.includes("第 10 条笔记"), `应保留最新条目：${content}`);
 		assert(!content.includes("#1\n") && !content.includes("第 1 条笔记"), `最早条目应被裁切：${content}`);
 		assert(content.includes("早期交接笔记已按上限裁剪"), `裁切后应保留省略提示头：${content}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("笔记限长：单条超长笔记与旧条目并存时，带裁剪提示的最终文本不得超过上限", async () => {
+	const { appendBoundedNote } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-long-"));
+	try {
+		const file = join(dir, "w1.md");
+		// 旧的普通条目 + 8080 字符的新条目：旧实现按 maxChars-1 截取新条目，再加提示头后实测 8021 字符。
+		appendBoundedNote(file, "2026-11-30 旧条目：别动导出名", 8000);
+		appendBoundedNote(file, `2026-12-01 新条目\n${"B".repeat(8080)}`, 8000);
+		const content = readFileSync(file, "utf8");
+		assert(content.length <= 8000, `带提示头的笔记也必须控制在上限内，实际 ${content.length}`);
+		assert(content.includes("B".repeat(100)) && !content.includes("旧条目：别动导出名"), `应保留最新条目内容并裁掉旧条目`);
+		// 单条自身就放不下时只能截掉它的头部，没有任何旧条目留存，不应谎写「早期笔记已裁剪」。
+		assert(!content.includes("早期交接笔记已按上限裁剪"), `只截了单条尾部时不得写提示头`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("笔记限长：全部条目本来就放得下时不得为提示头预留空间而丢旧条目", async () => {
+	const { appendBoundedNote } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-fit-"));
+	try {
+		const file = join(dir, "w1.md");
+		// 两条例目约 87 字符，渲染共 182 字符；旧实现把 22 字符提示头算进去后 203 > 200 而误裁。
+		const first = "A".repeat(87);
+		const second = "B".repeat(87);
+		appendBoundedNote(file, first, 200);
+		appendBoundedNote(file, second, 200);
+		const content = readFileSync(file, "utf8");
+		assert(content.length <= 200, `未裁剪时也不得超限，实际 ${content.length}`);
+		assert(content.includes(first) && content.includes(second), `两条都放得下就必须都保留：${content.length}`);
+		assert(!content.includes("早期交接笔记已按上限裁剪"), `没真裁掉条目时不得写提示头`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("笔记限长：maxChars 小于提示头长度时宁可不写提示头也不能超限", async () => {
+	const { appendBoundedNote } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-tiny-"));
+	try {
+		const file = join(dir, "w1.md");
+		// 提示头 + 分隔符 + 换行已超过 20 字符，旧逻辑仍会拼提示头后导致超限。
+		appendBoundedNote(file, "2026-11-30 旧条目", 20);
+		appendBoundedNote(file, "ABCDEFGHIJK", 20);
+		const content = readFileSync(file, "utf8");
+		assert(content.length <= 20, `极小上限也必须是硬上限，实际 ${content.length}`);
+		assert(content.trim().includes("CDEFGHIJK"), `应保留最新条目的尾部：${content}`);
+		assert(!content.includes("早期交接笔记已按上限裁剪"), `提示头放不下时不得写提示头：${content}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("笔记限长：显式 maxChars=0 时不写任何内容，不得退化成写换行或丢历史", async () => {
+	const { appendBoundedNote } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-zero-"));
+	try {
+		const file = join(dir, "w1.md");
+		appendBoundedNote(file, "2026-11-30 旧条目", 0);
+		const content = readFileSync(file, "utf8");
+		assert(content === "", `maxChars=0 必须写出空文件，实际 ${JSON.stringify(content)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("笔记限长：真裁掉旧条目时以提示头开头，且提示头计入上限预算", async () => {
+	const { appendBoundedNote } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-notice-"));
+	try {
+		const file = join(dir, "w1.md");
+		// 每条 60 字符：3 条共 192 字符（无提示头）刚好放得下，第 4 条触发裁剪。
+		const body = (tag) => `${tag}${"C".repeat(56)}`;
+		for (let i = 1; i <= 4; i++) appendBoundedNote(file, body(`#${i} `), 200);
+		const content = readFileSync(file, "utf8");
+		assert(content.length <= 200, `提示头 + 保留条目不得超过上限，实际 ${content.length}`);
+		assert(content.startsWith("（早期交接笔记已按上限裁剪）"), `丢了旧条目就应以提示头开头：${content.slice(0, 40)}`);
+		assert(content.includes("#4 "), `最新条目必须保留`);
+		assert(!content.includes("#1 "), `最早的条目应被裁掉`);
+		// 提示头真的吃掉了预算：192（3 条无提示头）放得下，但 192+21 超限，所以只能保留 2 条。
+		assert(!content.includes("#2 "), `提示头预算未计入时会错误多留一条：${content}`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

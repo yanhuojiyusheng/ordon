@@ -210,15 +210,16 @@ function sortFilesBreadthFirst(files: string[]): string[] {
 
 function collectGitFiles(root: string, maxDepth: number, maxFiles: number): string[] | undefined {
 	try {
-		const stdout = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], {
+		// -z 用 NUL 分隔并禁用 core.quotepath 的 C 转义，得到原生字节路径；
+		// 因此不能再 trim 或替换反斜杠：前导空格与文件名里的 `\` 都是合法的 POSIX 文件名字符。
+		const stdout = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
 			cwd: root,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
 			timeout: 2_000,
 		});
 		const filtered = stdout
-			.split(/\r?\n/)
-			.map((line) => line.trim().replaceAll("\\", "/"))
+			.split("\0")
 			.filter((rel) => rel && !isIgnoredRelPath(rel, maxDepth));
 		return sortFilesBreadthFirst(filtered).slice(0, maxFiles);
 	} catch {
