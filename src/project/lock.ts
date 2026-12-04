@@ -16,9 +16,14 @@ export class ProjectBusyError extends Error {
  * 需要「等对方让出锁」的调用方（例如 timeline 追加要等启动压缩的 rename 做完）传正数。
  */
 export function acquireProjectLock(path: string, mode: "shared" | "exclusive", timeoutMs = 0): () => void {
+	if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw new RangeError(`busy timeout 必须是非负整数毫秒：${timeoutMs}`);
 	mkdirSync(dirname(path), { recursive: true });
-	const db = new DatabaseSync(path, { timeout: timeoutMs });
+	const db = new DatabaseSync(path);
 	try {
+		// `new DatabaseSync(path, { timeout })` 是 Node 24 才有的选项，engines 仍声明 >=22.19.0，
+		// Node 22 上直接传会被忽略（拿不到等待），所以统一用 SQLite 自身的 PRAGMA，跨版本语义一致。
+		// PRAGMA 要显式写值（包括 0）：默认非阻塞语义由我们自己定，不依赖各版本构造器的默认行为。
+		db.exec(`PRAGMA busy_timeout = ${timeoutMs}`);
 		if (mode === "exclusive") db.exec("BEGIN EXCLUSIVE");
 		else db.exec("BEGIN; SELECT name FROM sqlite_master LIMIT 1");
 	} catch (error) {

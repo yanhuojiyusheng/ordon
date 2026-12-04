@@ -27,6 +27,7 @@ import {
 	freshProject,
 	hireApproved,
 	hireMembers,
+	load,
 	loadTeam,
 	readBoard,
 	saveTeam,
@@ -524,4 +525,60 @@ await check("日志路径归口：metrics / task-history / timeline / token-trac
 		readFileSync(legacyTimeline, "utf8").trim().split(/\r?\n/).length === 1,
 		`旧 timeline.jsonl 不应被改写，目录=${dir}`,
 	);
+});
+
+await check("锁等待：跨进程持锁期间 busy timeout 必须等待并在释放后成功，默认 0 仍由 errcode 5/6 转 ProjectBusyError（R-31）", async () => {
+	const { spawn } = await import("node:child_process");
+	const { DatabaseSync } = await import("node:sqlite");
+	const { acquireProjectLock, ProjectBusyError } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lock-timeout-"));
+	const lockFile = join(dir, "wait.sqlite");
+	const ready = join(dir, "ready");
+	const childScript = [
+		'import { writeFileSync } from "node:fs";',
+		'import { pathToFileURL } from "node:url";',
+		'const { acquireProjectLock } = await import(pathToFileURL(`${process.argv[1]}/project/lock.js`).href);',
+		'const release = acquireProjectLock(process.argv[2], "exclusive");',
+		'writeFileSync(process.argv[3], "1");',
+		'await new Promise((resolve) => setTimeout(resolve, 2500));',
+		"release();",
+	].join("\n");
+	const child = spawn(process.execPath, ["--input-type=module", "-e", childScript, buildDir, lockFile, ready], {
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	try {
+		const start = Date.now();
+		while (!existsSync(ready) && Date.now() - start < 5000) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert(existsSync(ready), "持锁子进程应先拿到排他锁再通知父进程");
+
+		// 0ms：裸 SQLite 的 SQLITE_BUSY/SQLITE_LOCKED（errcode 5/6）经 acquireProjectLock 转成 ProjectBusyError。
+		const raw = new DatabaseSync(lockFile);
+		let rawCode;
+		try {
+			raw.exec("PRAGMA busy_timeout = 0");
+			raw.exec("BEGIN EXCLUSIVE");
+		} catch (error) {
+			rawCode = error.errcode & 0xff;
+		} finally {
+			raw.close();
+		}
+		assert(rawCode === 5 || rawCode === 6, `裸 SQLite 抢锁失败应报 errcode 5/6，实际 ${rawCode}`);
+		let busy;
+		try {
+			acquireProjectLock(lockFile, "exclusive");
+		} catch (error) {
+			busy = error;
+		}
+		assert(busy instanceof ProjectBusyError, `默认 timeoutMs=0 应立即抛 ProjectBusyError，实际 ${busy}`);
+
+		// 正数：等待期间不能报错，持锁方释放后必须拿到；两种实现（Node 24 的 timeout 选项 / PRAGMA）都成立。
+		const waitedAt = Date.now();
+		const release = acquireProjectLock(lockFile, "exclusive", 4000);
+		const waited = Date.now() - waitedAt;
+		assert(waited >= 500, `持锁方占用期间应真等待，实际 ${waited}ms`);
+		release();
+	} finally {
+		child.kill("SIGKILL");
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

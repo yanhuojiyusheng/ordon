@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
 	DEFAULT_CONFIG,
@@ -1480,4 +1480,18 @@ await check("view/timeline-compact：8 路并发追加与启动压缩共用同�
 		for (const child of children) child.kill("SIGKILL");
 		rmSync(scrub, { recursive: true, force: true });
 	}
+});
+
+await check("view/timeline-compact：timeline 锁路径被占成目录时消息仍照常落盘（降级直写）", () => {
+	const { paths } = freshProject("view-timeline-lock-degraded");
+	// 把锁路径占成目录：SQLite 打不开（errcode 非 5/6），withFileLock 必然抛错，
+	// 正好逼出 pushMessage 的降级直写分支。
+	mkdirSync(`${paths.timeline}.lock`, { recursive: true });
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline);
+	const pushed = feed.pushMessage({ from: "boss", to: "w1", kind: "assign", summary: "锁不可用也要落盘", ts: 1 });
+	const lines = readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	assert(lines.length === 1, `锁路径被占成目录时消息仍应落盘，实际 ${lines.length} 行`);
+	assert(JSON.parse(lines[0]).id === pushed.id, `落盘内容应为刚 push 的消息，实际 ${lines[0]}`);
+	assert(existsSync(`${paths.timeline}.lock`) && statSync(`${paths.timeline}.lock`).isDirectory(), "占位目录原样保留，不得被改写或删除");
 });
