@@ -42,6 +42,7 @@ import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { attachMemberCwdBlock, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
 import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
+import { checkWorktreeToolCall, isIsolatedWorktreeDir } from "./worktree-guard.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -192,6 +193,21 @@ function createReadOnlySandboxExtension(role: string, cwd: string, enabled: bool
 				{ enabled },
 			);
 			return undefined;
+		});
+	};
+}
+
+/** 隔离 worktree 内禁止 `git stash`（所有 worktree 共享同一个 `.git/refs/stash` 栈，并发会串改他人目录）。 */
+function createWorktreeStashGuardExtension(cwd: string, hasWorktreeLock: boolean) {
+	return (pi: ExtensionAPI): void => {
+		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock);
+		if (!isolated) return;
+		pi.on("tool_call", (event) => {
+			return checkWorktreeToolCall(
+				event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+				cwd,
+				{ isolated: true },
+			);
 		});
 	};
 }
@@ -628,8 +644,10 @@ async function openMemberSession(
 	if ("initialContext" in cmd) {
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
+	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd),
+		createWorktreeStashGuardExtension(cwd, hasWorktreeLock),
 		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
 			? [createReadOnlySandboxExtension(role, cwd, true)]
 			: []),

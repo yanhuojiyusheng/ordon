@@ -2565,3 +2565,92 @@ await check("worktree：清理 checkout 时回收对应锁文件，prune 清扫�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree：隔离目录内硬拦 git stash（含链式/选项/子 shell 变形），不误拦普通命令与主仓库", async () => {
+	const {
+		WORKTREE_STASH_BLOCK_REASON,
+		checkWorktreeToolCall,
+		containsGitStashCommand,
+		isIsolatedWorktreeDir,
+	} = await load("rack/worktree-guard.js");
+
+	// 1) 所有应被拦截的 git stash 形态
+	const blocked = [
+		"git stash",
+		"git stash push -m 'wip'",
+		"git stash save",
+		"git stash pop",
+		"git stash apply stash@{0}",
+		"git stash drop",
+		"git stash clear",
+		"git stash list",
+		"git -C /tmp/wt --no-pager stash pop",
+		"/usr/bin/git -c user.name=a --git-dir=/tmp/repo/.git stash",
+		"FOO=1 env git stash",
+		"timeout 10 git stash pop",
+		"pnpm unit && git stash",
+		"echo hi; git stash pop",
+		"git diff || git stash",
+		"echo ok\ngit stash push -u\npnpm unit",
+		"echo $(git stash list)",
+		"echo `git stash`",
+		'bash -c "git stash pop"',
+		"sh -lc 'git -C . stash'",
+		'(git stash)',
+	];
+	for (const cmd of blocked) {
+		assert(containsGitStashCommand(cmd) === true, `必须拦截 git stash 命令：${cmd}`);
+	}
+
+	// 2) 安全命令与仅在注释/字符串中出现 stash 的命令绝不误拦
+	const allowed = [
+		"git status",
+		"git diff",
+		"git archive HEAD | tar -x -C /tmp/baseline",
+		"git diff > /tmp/my.patch && git apply /tmp/my.patch",
+		'git log --grep="stash"',
+		"git diff src/stash.ts",
+		"git checkout -- src/stash.ts",
+		'echo "do not use git stash in worktrees"',
+		'rg "git stash" src/',
+		"# git stash is forbidden\ngit status",
+		"pnpm check",
+	];
+	for (const cmd of allowed) {
+		assert(containsGitStashCommand(cmd) === false, `不应误拦安全命令：${cmd}`);
+	}
+
+	// 3) 真实仓库主目录 vs 真实 git worktree 隔离目录判定 + tool_call 守卫行为
+	const dir = freshRepo("wt-stash-guard");
+	try {
+		assert(isIsolatedWorktreeDir(dir) === false, "主仓库 .git 是目录，不应判为隔离 worktree");
+		assert(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: "git stash" } }, dir) === undefined,
+			"主仓库内运行 git stash 不应被 worktree 守卫拦截",
+		);
+
+		const created = wt.createWorktree({ root: dir, taskId: "t-stash-check", owner: "w1", department: "core" });
+		try {
+			assert(isIsolatedWorktreeDir(created.path) === true, "真实 git worktree 必须被识别为隔离目录");
+			const blockedBash = checkWorktreeToolCall({ toolName: "bash", input: { command: "git stash pop" } }, created.path);
+			assert(
+				blockedBash?.block === true && blockedBash.reason === WORKTREE_STASH_BLOCK_REASON && blockedBash.reason.includes("git archive HEAD"),
+				`隔离 worktree 内 bash 运行 git stash 必须被硬拦并给出替代方案：${JSON.stringify(blockedBash)}`,
+			);
+			const blockedPs = checkWorktreeToolCall({ toolName: "powershell", args: { command: "git.exe stash" } }, created.path);
+			assert(blockedPs?.block === true, "隔离 worktree 内 powershell 运行 git.exe stash 也应被拦截");
+			assert(
+				checkWorktreeToolCall({ toolName: "bash", input: { command: "git archive HEAD | tar -x -C /tmp/base" } }, created.path) === undefined,
+				"隔离 worktree 内使用安全替代 git archive HEAD 必须放行",
+			);
+			assert(
+				checkWorktreeToolCall({ toolName: "read", input: { path: "src/stash.ts" } }, created.path) === undefined,
+				"非 shell 工具不应被拦截",
+			);
+		} finally {
+			wt.removeWorktree(created, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

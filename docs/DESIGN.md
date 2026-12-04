@@ -50,7 +50,7 @@
 - 同一成员的任务串行执行。`RackProcess.setDir()` 等 rack 确认切换目录，重建时沿用成员会话；隔离任务收尾时 `RackPool.setMemberDir(member, undefined)` 改走 `RackProcess.releaseDir()`（`release-dir` 帧）只释放隔离会话与 checkout 锁而不急切在主目录冷启，下次派活再按实际目标目录惰性启动，同 rack 内按配置文件时间戳共享 `ModelRuntime`。等待任务结算且成员离开隔离目录后，才能合并或丢弃。
 - `show` 预览已提交、暂存、未暂存和未跟踪改动，截断时提示查看原工作树。`mergeWorktree()` 要求主目录当前分支等于登记的基线，然后提交工作树改动并执行 `git merge --no-ff`。合并成功后由 `removeWorktree()` 清理。
 - 任务编号、路径、基线分支及提交保存在 `worktree-index/`，启动后按 Git 工作树恢复。旧记录缺少可信基线时仍可查看。`clear` 会保留尚待验收的工作树。
-- checkout 锁分两层：前台派活持共享锁，rack 拿到目录后再持一份，`merge`/`drop` 要独占。前台退出不影响 rack 持有的锁，另一个实例也不能动正在使用的目录。
+- checkout 锁分两层：前台派活持共享锁，rack 拿到目录后再持一份，`merge`/`drop` 要独占。前台退出不影响 rack 持有的锁，另一个实例也不能动正在使用的目录。隔离 worktree 内同时挂载 `worktree-guard`（`src/rack/worktree-guard.ts`），在 `tool_call` 硬拦 `git stash` 以防多 worktree 共享 `.git/refs/stash` 栈并发串改他人目录（引导改用 `git archive HEAD` 导出 `/tmp` 对照或独占 `.patch` 文件）。
 - 冲突：**不 abort**，worktree、分支与主目录里的冲突标记都保留，`conflicting` 列出冲突文件给回执。
 - 入口：boss 的 `worktree` 工具 / `/steward worktree list|show|merge|drop|prune`；部长持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`，严禁跨部门与 `merge`），并在 `finish_task` 后按提示清理失效 worktree。
 - 统一任务账本：`.pi/steward/tasks.json`（version=2）通过 `TaskStore` 作为唯一任务真相源统一管理未结单任务与在途运行快照 `run`，并自动兼容迁移旧 `assigned-tasks.json`。
