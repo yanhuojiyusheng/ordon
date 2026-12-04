@@ -468,6 +468,13 @@ export function mergeWorktree(record: WorktreeRecord): {
 		return { ok: false, reason: `基线是 ${record.base}，主目录当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。` };
 	}
 	if (!existsSync(record.path)) return { ok: false, reason: `worktree 不见了：${record.path}` };
+	// 隔离目录自己也可能停在一次没做完的 Git 操作上（成员在 worktree 里 merge/rebase 时退出）。
+	// 这时 `git add -A` 会把冲突标记当成「已解决」暂存，`commit --only` 再失败，之后每次重试都卡在同一处；
+	// 先认出现场并拒绝，隔离目录与主目录都不动。这一步要排在分支校验之前：rebase 现场里 HEAD 本来就是 detached。
+	const innerPending = pendingState(record.path);
+	if (innerPending) {
+		return { ok: false, reason: pendingReason(record.path, innerPending, false, undefined, undefined, "隔离目录") };
+	}
 	if (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch) {
 		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
 	}
@@ -568,12 +575,12 @@ function pendingState(root: string): PendingState | undefined {
 }
 
 const PENDING_LABEL: Record<PendingState["kind"], string> = {
-	merge: "主目录有未完成的合并（上次合并冲突留下的现场）",
-	rebase: "主目录有未完成的 rebase（上次 rebase 未完成）",
-	am: "主目录有未完成的 git am（上次打补丁冲突留下的现场）",
-	"cherry-pick": "主目录有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
-	revert: "主目录有未完成的 revert（上次回退冲突留下的现场）",
-	unmerged: "主目录索引里还有未合并的条目（看不出是 merge、rebase 还是 cherry-pick 留下的）",
+	merge: "有未完成的合并（上次合并冲突留下的现场）",
+	rebase: "有未完成的 rebase（上次 rebase 未完成）",
+	am: "有未完成的 git am（上次打补丁冲突留下的现场）",
+	"cherry-pick": "有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
+	revert: "有未完成的 revert（上次回退冲突留下的现场）",
+	unmerged: "索引里还有未合并的条目（看不出是 merge、rebase 还是 cherry-pick 留下的）",
 };
 
 /** 每种现场对应的收尾命令；`unmerged` 认不出来源，故意不给命令。 */
@@ -607,9 +614,10 @@ function pendingReason(
 	producedNow: boolean,
 	detail?: string,
 	isolation?: IsolationCommit,
+	where = "主目录",
 ): string {
 	const files = state.conflicting.length ? `\n冲突文件：\n${state.conflicting.map((file) => `- ${file}`).join("\n")}` : "";
-	const marked = state.kind === "merge" ? `（主目录 ${root} 停在 MERGE_HEAD）` : `（主目录 ${root}）`;
+	const marked = state.kind === "merge" ? `（${where} ${root} 停在 MERGE_HEAD）` : `（${where} ${root}）`;
 	if (producedNow) {
 		// 有现场但没有冲突文件（比如 pre-merge-commit hook 拦下）：还不能断言是内容冲突。
 		const headline = state.conflicting.length ? `本次合并产生冲突，已保留现场${marked}` : `合并未完成，Git 已留下现场${marked}`;
@@ -621,7 +629,25 @@ function pendingReason(
 		const iso = isoNote ? `${isoNote}。` : "";
 		return `${headline}。${iso}没有替你 abort，也没有改动主目录的冲突内容。${abortHint(root, state.kind)}${files}\n原始信息：${detail ?? "merge failed"}`;
 	}
-	return `${PENDING_LABEL[state.kind]}。本次没有对主目录做任何改动，也没有尝试合并。${files}\n${abortHint(root, state.kind)}`;
+	return `${where}${PENDING_LABEL[state.kind]}。本次没有对${where}做任何改动，也没有尝试合并。${files}\n${abortHint(root, state.kind)}`;
+}
+
+/**
+ * 删掉隔离期的临时分支。
+ *
+ * 隔离目录被异常退出或人工删除、而 `.git/worktrees` 里的登记还在时，`git branch -D` 会一直回
+ * "cannot delete branch ... used by worktree"。先只移除「目标」这条已缺失的登记再重试。
+ * 绝不能用 `git worktree prune`：它会把其它无关的失联登记一起清掉；`git worktree remove`
+ * 对目录已缺失的路径也能精确移除该登记。仍然失败就如实上报（可能真被别的活 worktree 占用）。
+ */
+function deleteWorktreeBranch(root: string, branch: string, checkoutPath: string): { ok: boolean; reason?: string } {
+	if (!git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok) return { ok: true };
+	const deleted = git(root, ["branch", "-D", branch]);
+	if (deleted.ok) return { ok: true };
+	// 只对「确实已缺失」的目标移除登记；目录还在时交给上层报占用，绝不能删活工作树。
+	if (!existsSync(checkoutPath)) git(root, ["worktree", "remove", "--force", checkoutPath]);
+	const retried = git(root, ["branch", "-D", branch]);
+	return retried.ok ? { ok: true } : { ok: false, reason: retried.stderr || deleted.stderr || "分支删除失败" };
 }
 
 /** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
@@ -639,7 +665,8 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 			if (!registered || force) {
 				try {
 					rmSync(record.path, { recursive: true, force: true });
-					git(record.root, ["worktree", "prune"]);
+					// 同样只移除目标登记：`worktree prune` 会连带清掉无关的失联登记。
+					git(record.root, ["worktree", "remove", "--force", record.path]);
 				} catch (error) {
 					return { ok: false, reason: (error as Error).message };
 				}
@@ -649,9 +676,9 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 		}
 	}
 	// 只删 steward/* 临时分支，绝不误删用户的主干或特性分支。
-	if (record.branch && record.branch.startsWith("steward/") && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
-		const deleted = git(record.root, ["branch", "-D", record.branch]);
-		if (!deleted.ok) return { ok: false, reason: deleted.stderr || "分支删除失败" };
+	if (record.branch && record.branch.startsWith("steward/")) {
+		const deleted = deleteWorktreeBranch(record.root, record.branch, record.path);
+		if (!deleted.ok) return { ok: false, reason: deleted.reason ?? "分支删除失败" };
 	}
 	try {
 		rmSync(recordFile(record.path), { force: true });
@@ -673,6 +700,10 @@ export function pruneStaleWorktreeArtifacts(dir: string): number {
 				const stem = entry.endsWith(".json") ? entry.slice(0, -5) : entry;
 				const checkoutPath = join(state, "worktrees", stem);
 				if (existsSync(checkoutPath)) continue;
+				// checkout 没了但临时分支还在：索引是 taskId / 基线与残留分支之间唯一的线索，删掉后未合入
+				// 提交就成了 list/show/drop 都看不见的孤儿分支（再建同名任务还会撞分支）。分支真正删掉
+				// 之后（drop/merge 收尾），下一次清理才会回收索引。
+				if (isGit && git(root, ["show-ref", "--verify", "--quiet", `refs/heads/steward/${stem}`]).ok) continue;
 				try {
 					rmSync(join(indexDir, entry), { recursive: true, force: true });
 					pruned += 1;
@@ -695,7 +726,21 @@ export function pruneStaleWorktreeArtifacts(dir: string): number {
 			}
 		}
 	}
-	if (isGit) git(root, ["worktree", "prune"]);
+	if (isGit) {
+		// 只清理 Steward 自己 `worktrees/<stem>` 下、目录已缺失的登记。仓库级 `git worktree prune` 会连带
+		// 清掉用户挪走的普通工作树登记，公开 prune/clear 绝不能造成这种副作用。
+		const ownedDirs = [join(root, STEWARD_DIR, "worktrees"), join(root, LEGACY_STEWARD_DIR, "worktrees")];
+		const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
+		if (listed.ok) {
+			for (const entry of listed.stdout.split("\0\0")) {
+				const line = entry.split("\0")[0] ?? "";
+				if (!line.startsWith("worktree ")) continue;
+				const checkout = line.slice("worktree ".length);
+				if (existsSync(checkout) || !ownedDirs.some((owned) => dirname(checkout) === owned)) continue;
+				git(root, ["worktree", "remove", "--force", checkout]);
+			}
+		}
+	}
 	return pruned;
 }
 

@@ -534,6 +534,47 @@ await check("worktree：拒绝错分支合并，建树重试保留原 checkout",
 	}
 });
 
+await check("worktree：隔离目录停在未完成的 merge/rebase 时拒绝自动合并并给出收尾命令", () => {
+	const dir = freshRepo("wt-inner-pending");
+	try {
+		// 成员在隔离目录里 merge 到一半退出：索引里是 UU，MERGE_HEAD 还在。
+		const mergeRec = wt.createWorktree({ root: dir, taskId: "t-inner-merge" });
+		wt.git(mergeRec.path, ["checkout", "-qb", "side-merge"], false);
+		writeFileSync(join(mergeRec.path, "README.md"), "side\n");
+		wt.git(mergeRec.path, ["commit", "-qam", "side"], false);
+		wt.git(mergeRec.path, ["checkout", mergeRec.branch], false);
+		writeFileSync(join(mergeRec.path, "README.md"), "worktree-change\n");
+		wt.git(mergeRec.path, ["commit", "-qam", "worktree-change"], false);
+		wt.git(mergeRec.path, ["merge", "side-merge"]);
+
+		const mainHead = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(mergeRec);
+		assert(!merged.ok, `隔离目录停在合并现场时必须拒绝：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("隔离目录") && merged.reason.includes("git merge --abort"), `应指出隔离目录现场与收尾命令：${merged.reason}`);
+		assert(wt.git(mergeRec.path, ["diff", "--name-only", "--diff-filter=U"]).stdout.includes("README.md"), "拒绝时不得替成员把冲突条目暂存掉");
+		assert(readFileSync(join(mergeRec.path, "README.md"), "utf8").includes("<<<<<<<"), "冲突标记应原样保留");
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === mainHead && readFileSync(join(dir, "README.md"), "utf8") === "hello\n", "主目录不应被触碰");
+
+		// 成员在隔离目录里 rebase 到一半退出：HEAD detached，REBASE_HEAD 还在。
+		const rebaseRec = wt.createWorktree({ root: dir, taskId: "t-inner-rebase" });
+		wt.git(rebaseRec.path, ["checkout", "-qb", "side-rebase"], false);
+		writeFileSync(join(rebaseRec.path, "README.md"), "side\n");
+		wt.git(rebaseRec.path, ["commit", "-qam", "side"], false);
+		wt.git(rebaseRec.path, ["checkout", rebaseRec.branch], false);
+		writeFileSync(join(rebaseRec.path, "README.md"), "worktree-change\n");
+		wt.git(rebaseRec.path, ["commit", "-qam", "worktree-change"], false);
+		wt.git(rebaseRec.path, ["rebase", "side-rebase"]);
+
+		const rebased = wt.mergeWorktree(rebaseRec);
+		assert(!rebased.ok, `隔离目录停在 rebase 现场时必须拒绝：${JSON.stringify(rebased)}`);
+		assert(rebased.reason.includes("隔离目录") && rebased.reason.includes("git rebase --abort"), `应给出 rebase 收尾命令：${rebased.reason}`);
+		assert(!rebased.reason.includes("实际分支与记录不符"), "rebase 现场不应退化成「分支不符」");
+		assert(readFileSync(join(rebaseRec.path, "README.md"), "utf8").includes("<<<<<<<"), "rebase 冲突现场应原样保留");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：预览所有改动，重启恢复索引并保护清理现场", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { runStewardCommand } = await load("extension/steward.js");
@@ -1893,6 +1934,19 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 	// 6) 一条已合入孤儿 steward/* 分支 + 一条未合入孤儿 steward/* 分支
 	wt.git(dir, ["branch", "steward/orphan-merged", "HEAD"], false);
 	wt.git(dir, ["branch", "steward/orphan-unmerged", wtCommitted.branch], false);
+	// 7) 隔离目录被异常删除、但未合入提交还在分支上：索引必须保留，分支不得被清
+	const wtGone = wt.createWorktree({ root: dir, taskId: "t-gone", owner: "w2", department: "core" });
+	writeFileSync(join(wtGone.path, "gone.txt"), "unmerged work\n");
+	wt.git(wtGone.path, ["add", "gone.txt"], false);
+	wt.git(wtGone.path, ["commit", "-m", "gone work"], false);
+	rmSync(wtGone.path, { recursive: true, force: true });
+	// 8) 隔离目录被异常删除且分支无未合入提交：prune 应能删分支并收回索引
+	const wtGoneEmpty = wt.createWorktree({ root: dir, taskId: "t-gone-empty", owner: "w2", department: "core" });
+	rmSync(wtGoneEmpty.path, { recursive: true, force: true });
+	// 9) 普通用户工作树（仓库根下，不在 Steward 状态路径）被挪走：公开 prune 不得清其登记
+	const userCheckout = join(dir, "user-checkout");
+	wt.git(dir, ["worktree", "add", "-q", "-b", "user-side", userCheckout, "HEAD"], false);
+	rmSync(userCheckout, { recursive: true, force: true });
 
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
@@ -1909,8 +1963,77 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 		assert(existsSync(wtCommitted.path) && existsSync(wtDirty.path) && existsSync(wtActive.path), "被保留的 worktree 目录必须仍在");
 		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-merged"]).ok, "已合入孤儿 steward 分支应被清理");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-unmerged"]).ok, "未合入孤儿 steward 分支绝不能被删");
+		assert(!pruned.prunedIds.includes("t-gone") && runtime.worktreeOf("t-gone"), "目录丢失但分支未合入的 worktree 索引不得被清理");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtGone.branch}`]).ok, "其未合入临时分支也必须保留");
+		assert(pruned.prunedIds.includes("t-gone-empty") && !runtime.worktreeOf("t-gone-empty"), `目录丢失的空 worktree 应连索引一起清掉：${JSON.stringify(pruned)}`);
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtGoneEmpty.branch}`]).ok, "失效 worktree 的临时分支应随之删除");
+		const registered = wt.git(dir, ["worktree", "list", "--porcelain"]).stdout;
+		assert(registered.includes(userCheckout), "公开 prune 不得清掉用户挪走的普通工作树登记");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-side"]).ok, "用户工作树分支不得被牵连");
 	} finally {
 		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：隔离目录被异常删除后仍能 drop/prune 收尾，不被 used by worktree 卡死", () => {
+	const dir = freshRepo("wt-gone-dir");
+	try {
+		const gone = wt.createWorktree({ root: dir, taskId: "t-gone-direct" });
+		writeFileSync(join(gone.path, "deliverable.txt"), "work\n");
+		wt.git(gone.path, ["add", "-A"], false);
+		wt.git(gone.path, ["commit", "-qm", "work"], false);
+		const live = wt.createWorktree({ root: dir, taskId: "t-live-direct" });
+		// 另一条无关 checkout 也被挪走、登记仍在：drop 目标时不得被连带清理
+		const bystander = wt.createWorktree({ root: dir, taskId: "t-bystander-direct" });
+		rmSync(bystander.path, { recursive: true, force: true });
+		rmSync(gone.path, { recursive: true, force: true });
+		assert(wt.inspectWorktreeValidity(gone).valid, "有未合入提交的残留分支仍应判有效");
+		const dropped = wt.removeWorktree(gone);
+		assert(dropped.ok, `目录消失后仍应能删分支收尾：${dropped.reason}`);
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${gone.branch}`]).ok, "残留的 steward 分支应已删除");
+		assert(!existsSync(join(dir, ".pi/steward/worktree-index/t-gone-direct.json")), "索引文件应被收回");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${live.branch}`]).ok && existsSync(live.path), "别的活 worktree 不应受牵连");
+		const registered = wt.git(dir, ["worktree", "list", "--porcelain"]).stdout;
+		assert(!registered.includes(gone.path), "目标失联登记应被精确移除");
+		assert(registered.includes(bystander.path), "无关的失联 worktree 登记绝不能连带清掉");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${bystander.branch}`]).ok, "无关失联 worktree 的分支也必须保留");
+		wt.git(dir, ["worktree", "remove", "--force", bystander.path], false);
+		wt.git(dir, ["branch", "-D", bystander.branch], false);
+
+		const empty = wt.createWorktree({ root: dir, taskId: "t-gone-empty-direct" });
+		rmSync(empty.path, { recursive: true, force: true });
+		assert(wt.inspectWorktreeValidity(empty).valid === false, "空且目录已丢失的应判无效");
+		const cleaned = wt.removeWorktree(empty, { force: true });
+		assert(cleaned.ok && !wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${empty.branch}`]).ok, `prune 走 force 路径也要能收尾：${cleaned.reason}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：失效索引清理保留仍有临时分支的恢复线索", () => {
+	const dir = freshRepo("wt-orphan-index");
+	try {
+		const orphan = wt.createWorktree({ root: dir, taskId: "t-orphan-index" });
+		writeFileSync(join(orphan.path, "lost.txt"), "unmerged work\n");
+		wt.git(orphan.path, ["add", "-A"], false);
+		wt.git(orphan.path, ["commit", "-qm", "work"], false);
+		rmSync(orphan.path, { recursive: true, force: true });
+		wt.pruneStaleWorktreeArtifacts(dir);
+		assert(wt.loadWorktrees(dir).some((r) => r.taskId === "t-orphan-index"), "分支还在时不能删索引（否则任务号与基线全丢）");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${orphan.branch}`]).ok, "未合入分支必须保留");
+		const loaded = wt.loadWorktrees(dir).find((r) => r.taskId === "t-orphan-index");
+		assert(wt.removeWorktree(loaded).ok, "保留的索引仍能驱动 drop 收尾");
+		assert(!existsSync(join(dir, ".pi/steward/worktree-index/t-orphan-index.json")), "分支删掉后索引应被收回");
+
+		// 相邻路径：分支已不存在，索引只是垃圾，仍应被清理
+		const dead = wt.createWorktree({ root: dir, taskId: "t-dead-index" });
+		rmSync(dead.path, { recursive: true, force: true });
+		wt.git(dir, ["worktree", "prune"], false);
+		wt.git(dir, ["branch", "-D", dead.branch], false);
+		wt.pruneStaleWorktreeArtifacts(dir);
+		assert(!existsSync(join(dir, ".pi/steward/worktree-index/t-dead-index.json")), "无分支无目录的失效索引应被清理");
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
