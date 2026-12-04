@@ -7,7 +7,7 @@ import { validateTalkText } from "../rack/rack-protocol.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
-import { extractTaskGoal, findFileOverlaps, mergeTaskBrief, type TaskPatchInput } from "./brief.js";
+import { extractTaskGoal, findFileOverlaps, mergeTaskBrief, toStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
@@ -450,8 +450,10 @@ export class TaskController {
 			}
 		}
 
+		// 归属口径见 `canReworkRow`：派活人本人，或点名了 taskId 的 boss（普通 talk 不动他人工单）。
+		const explicitRework = explicitTaskId !== undefined;
 		const ownTasks = this.assignedTasksOf(target.name).filter(
-			(rec) => rec.assigner === from && (rec.state === "pending_review" || rec.state === "active"),
+			(rec) => this.canReworkRow(from, rec, explicitRework) && (rec.state === "pending_review" || rec.state === "active"),
 		);
 		const liveWorktree = (rec: AssignedTaskRecord): { rec: AssignedTaskRecord; wt: WorktreeRecord } | undefined => {
 			const wt = this.host.worktreeOf(rec.taskId);
@@ -578,7 +580,7 @@ export class TaskController {
 		// 进锁之前先按内存快照粗判：只有可能真要写账本的才进 mutate。
 		// R5（原地追加）根本不写账本，一旦进 mutate 就会被别的进程持锁误拒 —— 那是「无关锁忙挡住正常 talk」。
 		const needsLedgerWrite = candidates.some(({ id, rec, plan }) => {
-			if (rec.target !== target.name || rec.assigner !== from) return false;
+			if (rec.target !== target.name || !this.canReworkRow(from, rec, explicitRework)) return false;
 			// `pending_review` 一律要写：R2/R2b 现在也要翻 active，错目录时还要补 run —— 粗判漏了正文就会丢。
 			if (rec.state === "pending_review") return true;
 			if (rec.state !== "active") return false;
@@ -617,7 +619,7 @@ export class TaskController {
 							outcomes.push({ id, kind: "R6", plan, delivery: "defer", why: "missing" });
 							continue;
 						}
-						if (rec.target !== target.name || rec.assigner !== from) {
+						if (rec.target !== target.name || !this.canReworkRow(from, rec, explicitRework)) {
 							outcomes.push({ id, kind: "R6", plan, delivery: "defer", why: "mismatch" });
 							continue;
 						}
@@ -1004,6 +1006,19 @@ export class TaskController {
 			codename: target.codename,
 			message: `已发送对话给 ${target.codename}(${target.name})。`,
 		};
+	}
+
+	/**
+	 * 这条 talk 能不能动 `rec` 的返工状态（打回 / 重激活）：派活人本人，或**显式点名了 taskId 的 boss**。
+	 *
+	 * boss 为什么要额外要求显式 taskId：`authorize` 给 boss 全权，但没点名工单的 talk 只是对话；
+	 * 顺带把部长派出的 `pending_review` 单翻成 active，等于没经协商就改了别人的排期。
+	 * 为什么又不能只认 `rec.assigner === from`：`updateTask` 会带 taskId 调 `sendTalk`，旧口径把 boss 点名
+	 * 修订部长单当成纯对话 —— 账本停在 `pending_review`（成员看不到可执行工单），`updateTask` 却回
+	 * 「已重激活为 active」；正文里带 taskId 也匹配不上返工候选，会掉进「全部 pending_review」兜底分支去激活**另一条**工单。
+	 */
+	private canReworkRow(from: string, rec: AssignedTaskRecord, explicit: boolean): boolean {
+		return rec.assigner === from || (from === "boss" && explicit);
 	}
 
 	/**
@@ -1715,7 +1730,9 @@ export class TaskController {
 			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 恢复工作后再修改成员任务。" };
 		}
 
-		const { text: nextText, files: nextFiles } = mergeTaskBrief(record.text, patch);
+		// 新工单优先用落盘的结构化契约合并（无损）；旧账本没有 `brief` 才回落到解析正文。
+		const merged = mergeTaskBrief(record.text, patch, record.brief);
+		const { text: nextText, files: nextFiles } = merged;
 		const warnings =
 			record.target !== "boss" && patch.files !== undefined
 				? this.collectFileOverlapWarnings(record.target, nextFiles)
@@ -1728,6 +1745,7 @@ export class TaskController {
 				if (!rec) throw new Error(`任务 ${cleanId} 已不存在`);
 				prevState = rec.state;
 				rec.text = nextText;
+				rec.brief = merged.brief;
 				if (rec.run) {
 					if (nextFiles.length > 0) rec.run.files = nextFiles;
 					else delete rec.run.files;
@@ -1786,6 +1804,9 @@ export class TaskController {
 		}
 
 		const codename = this.host.codenameOf(record.target);
+		// 待验收单的契约修订必须真把工单打回返工（成员才会看到可执行的 Current）；
+		// `sendTalk` 也会拒（暂停/账本未落盘/会话不可用），那时不能对上级假报「已重激活」。
+		let reactivateError: string | undefined;
 		if (prevState === "pending_review") {
 			const reactivated = await this.sendTalk(
 				actor,
@@ -1794,6 +1815,7 @@ export class TaskController {
 				cleanId,
 			);
 			if (!reactivated.ok) {
+				reactivateError = reactivated.message ?? "返工未激活";
 				await this.host.syncMemberContext(record.target, true).catch(() => {});
 			}
 		} else {
@@ -1827,9 +1849,14 @@ export class TaskController {
 			taskId: cleanId,
 			target: record.target,
 			codename,
-			...(prevState === "pending_review" ? { reactivated: true } : {}),
+			...(prevState === "pending_review" && !reactivateError ? { reactivated: true } : {}),
 			...(warnings.length > 0 ? { warnings } : {}),
-			message: `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState === "pending_review" ? "已重激活为 active" : prevState}）。`,
+			message:
+				prevState !== "pending_review"
+					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）。`
+					: reactivateError
+						? `已更新 ${codename} 的任务 ${cleanId}，但返工未激活（${reactivateError}）；成员没有按新契约重做，请稍后重试或改派。`
+						: `已更新 ${codename} 的任务 ${cleanId}（状态：已重激活为 active）。`,
 		};
 	}
 
@@ -1864,7 +1891,9 @@ export class TaskController {
 			}
 			if (candidates.length > 1) {
 				if (actor === "boss") {
-					targetTaskId = candidates.at(-1)!.taskId;
+					// 省略 taskId 一律跟着界面 `[TASKS] Current` 走（active 优先，同序第一条）；
+					// 取最后一条会让 boss 想接着做 A 的 plan 静默写到后建的 B 上，而块里仍展示 A 的步骤树。
+					targetTaskId = candidates[0]!.taskId;
 				} else {
 					return {
 						ok: false,
@@ -1940,10 +1969,12 @@ export class TaskController {
 	async insert(
 		targetRaw: string,
 		text: string,
-		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[] } = {},
+		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[]; brief?: TaskBrief } = {},
 	): Promise<TalkResult> {
 		this.host.reload();
 		if (!text.trim()) throw new Error("任务正文不能为空");
+		// 与展示正文同源落盘：局部更新只改这一个字段，不再反解正文。
+		const storedBrief = toStoredBrief(opts.brief);
 		const trimmedTarget = targetRaw.trim();
 		const isSelfBoss = ["boss", "self", "me"].includes(trimmedTarget.toLowerCase());
 		if (isSelfBoss) {
@@ -1974,6 +2005,7 @@ export class TaskController {
 					assigner: "user",
 					assignerLabel: "user",
 					text,
+					...(storedBrief ? { brief: storedBrief } : {}),
 					...(taskFile ? { taskFile } : {}),
 					state: "active",
 					reportPath,
@@ -2079,6 +2111,7 @@ export class TaskController {
 					assignerDepartment: assignerMember?.department,
 					assignerGeneration: assignerMember?.generation,
 					text,
+					...(storedBrief ? { brief: storedBrief } : {}),
 					...(taskFile ? { taskFile } : {}),
 					state: initialState,
 					reportPath,

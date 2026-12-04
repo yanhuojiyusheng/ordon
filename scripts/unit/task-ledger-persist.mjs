@@ -5887,3 +5887,183 @@ await check(
 		}
 	},
 );
+
+// ---------------------------------------------------------------- E. 契约字段合并与账本正文边界
+
+await check(
+	"task-ledger-persist/E1-契约合并：真实 format→merge 往返保留未改字段（多行 context 的空行/缩进/[起始续行、含逗号路径、boundaries、verify）",
+	async () => {
+		const { formatTaskBrief, mergeTaskBrief, parseTaskBrief } = await load("workflow/brief.js");
+		// 输入只走真实入口 `formatTaskBrief`，不手写契约行：手写文本会和拼装输出悄悄分叉。
+		const brief = {
+			files: ["src/a,b.ts", "src/login.ts:12"],
+			context:
+				"已确认回调里 second 分支会重入\n\n[复现] node scripts/unit/login.mjs\n  第二个缩进续行\n<保留> 尖括号开头",
+			boundaries: ["不改 src/tui", "不动公开签名"],
+			verify: "pnpm unit\n  --filter login",
+		};
+		const original = formatTaskBrief("修掉登录回调的死循环", brief);
+		const parsed = parseTaskBrief(original);
+		assert(parsed.goal === "修掉登录回调的死循环", `goal 必须原样剥出：${JSON.stringify(parsed.goal)}`);
+		assert(
+			parsed.brief.context === brief.context,
+			`context 的续行必须原样保留（空行/缩进/[ 开头）：\n${JSON.stringify(parsed.brief.context)}`,
+		);
+		assert(parsed.brief.verify === brief.verify, `verify 的续行必须保留：${JSON.stringify(parsed.brief.verify)}`);
+		assert(
+			JSON.stringify(parsed.brief.files) === JSON.stringify(brief.files),
+			`含逗号的路径不得被拆成两条：${JSON.stringify(parsed.brief.files)}`,
+		);
+		assert(
+			JSON.stringify(parsed.brief.boundaries) === JSON.stringify(brief.boundaries),
+			`boundaries 必须逐条还原：${JSON.stringify(parsed.brief.boundaries)}`,
+		);
+
+		// 真入口语义：只改 goal，其余字段一字不动。
+		const merged = mergeTaskBrief(original, { goal: "修掉登录回调的死循环（含 SSO 分支）" });
+		assert(merged.text.startsWith("修掉登录回调的死循环（含 SSO 分支）\n"), `goal 必须更新：\n${merged.text}`);
+		const reparsed = parseTaskBrief(merged.text);
+		assert(
+			reparsed.brief.context === brief.context &&
+				reparsed.brief.verify === brief.verify &&
+				JSON.stringify(reparsed.brief.files) === JSON.stringify(brief.files) &&
+				JSON.stringify(reparsed.brief.boundaries) === JSON.stringify(brief.boundaries),
+			`只改 goal 时未修改的契约字段必须完整保留：\n${merged.text}`,
+		);
+		// 幂等：合并结果再解析再拼装必须回到同一份字节，否则下一次 update_task 会二次丢失。
+		assert(
+			formatTaskBrief(reparsed.goal, reparsed.brief) === merged.text,
+			`合并后再解析必须稳定：\n${merged.text}\n---\n${formatTaskBrief(reparsed.goal, reparsed.brief)}`,
+		);
+
+		// 落盘契约按未知值验证：手改过的 tasks.json 里 `boundaries: {}` / `[1]` 都出现过，
+		// 读取/更新边界抛错会把整条 update_task 打成 error，不能靠 `.map`/`.trim` 直接信任类型。
+		const { toStoredBrief, makeStoredBrief } = await load("workflow/brief.js");
+		assert(toStoredBrief({ boundaries: {} }) === undefined, `boundaries 非数组不得抛错：${JSON.stringify(toStoredBrief({ boundaries: {} }))}`);
+		assert(
+			JSON.stringify(toStoredBrief({ boundaries: [1], files: [1, "a.ts"], context: 42, verify: null })) ===
+				JSON.stringify({ files: ["a.ts"] }),
+			`非字符串条目必须被剔掉而不是抛错：${JSON.stringify(toStoredBrief({ boundaries: [1], files: [1, "a.ts"], context: 42, verify: null }))}`,
+		);
+		assert(toStoredBrief("oops") === undefined && toStoredBrief([1]) === undefined, "非对象入参不得抛错");
+
+		// goal 原文进结构化契约：goal 自带换行与 `- verify:` 样式的行，正文解析只能截到第一行，
+		// 局部改别的字段时必须靠 `brief.goal` 原样带回（含一条选填项都没有的工单）。
+		const trickyGoal = "迁移导出流水线\n- verify: 手工核对导出样例\n并保留这段说明";
+		const noOptional = makeStoredBrief(trickyGoal, undefined);
+		assert(noOptional.goal === trickyGoal, `无选填项也要存 goal：${JSON.stringify(noOptional)}`);
+		const trickyText = formatTaskBrief(trickyGoal, undefined);
+		const trickyMerged = mergeTaskBrief(trickyText, { context: "补一条背景" }, noOptional);
+		assert(trickyMerged.text.startsWith(`${trickyGoal}\n`), `只改 context 时 goal 必须完整保留：\n${trickyMerged.text}`);
+		assert(trickyMerged.brief.goal === trickyGoal, `回写契约里的 goal 必须原样：${JSON.stringify(trickyMerged.brief.goal)}`);
+		assert(trickyMerged.brief.context === "补一条背景", "新字段应写入契约");
+
+		// 旧版 `[派活契约]` / `<steward-map>` 段：整段归契约、不当 goal，旧式中文字段名也不当新字段读。
+		const oldStyle = "旧正文\n[派活契约]\n- 入口路径：src/x.ts\n\n<steward-map>\nsrc/x.ts\n\tts\n</steward-map>";
+		const oldParsed = parseTaskBrief(oldStyle);
+		assert(oldParsed.goal === "旧正文", `旧版契约段必须整段剥掉：${JSON.stringify(oldParsed.goal)}`);
+		assert(Object.keys(oldParsed.brief).length === 0, `旧版字段名不得被误读成新字段：${JSON.stringify(oldParsed.brief)}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/E2-真入口：boss 修订部长派出的 pending_review 单——账本翻 active 且不误伤他人的待验收单",
+	async () => {
+		const fixture = freshProject("ledger-rework-manager");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
+		stubPool(rt);
+		try {
+			await rt.createTask("boss", "根任务");
+			const managerTask = await rt.createTask("w1", "老周派给 w1 的单", "m_fix");
+			const managerTask2 = await rt.createTask("w1", "老周派给 w1 的第二单", "m_fix");
+			await rt.settlePending(3000);
+			for (const id of [managerTask.taskId, managerTask2.taskId]) {
+				assert(readTaskLedger(fixture.paths).get(id)?.state === "pending_review", "前置：部长派出的单先进入 pending_review");
+			}
+			// boss 不点名工单的普通 talk 只是对话：不许顺手把部长派的单翻成 active。
+			const chatted = await rt.sendTalk("boss", "w1", "顺带问一句进度");
+			assert(chatted.ok, `普通 talk 必须正常送达：${JSON.stringify(chatted)}`);
+			for (const id of [managerTask.taskId, managerTask2.taskId]) {
+				assert(
+					readTaskLedger(fixture.paths).get(id)?.state === "pending_review",
+					`普通 talk 不得悄悄重激活他人工单：${JSON.stringify(readTaskLedger(fixture.paths).get(id))}`,
+				);
+			}
+			// 旧实现只认「派活人本人是本条 talk 的发送者」：boss 显式点名修订部长单时目标单账本停在
+			// pending_review，兜底分支反而把列表里另一条待验收单翻成 active（正文送到错误工单）。
+			const updated = await rt.updateTask("boss", managerTask.taskId, { goal: "修订后目标" });
+			assert(updated.ok, `boss 必须能修订部长派出的单：${JSON.stringify(updated)}`);
+			const ledger = readTaskLedger(fixture.paths);
+			assert(
+				ledger.get(managerTask.taskId)?.state === "active",
+				`被点名的单必须重激活为 active：${JSON.stringify(ledger.get(managerTask.taskId))}`,
+			);
+			assert(
+				ledger.get(managerTask.taskId)?.text.startsWith("修订后目标"),
+				`goal 必须写到目标单上：${ledger.get(managerTask.taskId)?.text}`,
+			);
+			assert(
+				ledger.get(managerTask2.taskId)?.state === "pending_review",
+				`无关的待验收单不得被重激活：${JSON.stringify(ledger.get(managerTask2.taskId))}`,
+			);
+			assert(
+				ledger.get(managerTask2.taskId)?.text === "老周派给 w1 的第二单",
+				`无关工单正文不得被改写：${ledger.get(managerTask2.taskId)?.text}`,
+			);
+			assert(updated.reactivated === true, `重激活成功时回执必须写明：${JSON.stringify(updated)}`);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/F1-账本正文边界：text 缺失/非字符串的记录在读取边界收口，currentTask/get_task 不抛错",
+	async () => {
+		const fixture = freshProject("ledger-bad-text");
+		buildTeam(fixture);
+		const base = {
+			target: "boss",
+			assigner: "boss",
+			assignerLabel: "boss",
+			state: "active",
+			createdAt: 1,
+			generation: 1,
+		};
+		const brokenId = "t-20261203120000-bad-text";
+		const numericId = "t-20261203120000-numeric-text";
+		// 直接落盘一份「外部写坏」的账本：一条没有 text，一条 text 是数字。
+		writeFileSync(
+			fixture.paths.tasks,
+			JSON.stringify({
+				version: 2,
+				tasks: [
+					{ taskId: brokenId, ...base, reportPath: reportFile(fixture.paths, brokenId) },
+					{ taskId: numericId, ...base, text: 42, reportPath: reportFile(fixture.paths, numericId) },
+				],
+			}),
+		);
+		const rt = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
+		stubPool(rt);
+		try {
+			const ledger = readTaskLedger(fixture.paths);
+			assert(
+				ledger.get(brokenId)?.text === "",
+				`缺失 text 必须在读取边界收口成空串：${JSON.stringify(ledger.get(brokenId)?.text)}`,
+			);
+			assert(
+				ledger.get(numericId)?.text === "42",
+				`非字符串 text 必须在读取边界转成字符串：${JSON.stringify(ledger.get(numericId)?.text)}`,
+			);
+			// 真入口：这两个都是 `extractTaskGoal` 的调用方，旧实现直接 TypeError。
+			assert(typeof rt.currentTask === "string", `currentTask 不得抛错：${rt.currentTask}`);
+			const text = rt.getTaskText();
+			assert(typeof text === "string" && text.includes(brokenId), `get_task 不得抛错：${text.slice(0, 200)}`);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);

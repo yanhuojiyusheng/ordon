@@ -2,6 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { toStoredBrief, type StoredBrief } from "./brief.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
@@ -30,6 +31,11 @@ export interface UnifiedTaskRecord {
 	assignerDepartment?: string;
 	assignerGeneration?: number;
 	text: string;
+	/**
+	 * 派活时的结构化契约快照（新工单才写；旧账本无此字段）。
+	 * 展示仍用紧凑的 `text`，`update_task` 的局部合并从这份字段出发，避免正文不可逆解析丢数据。
+	 */
+	brief?: StoredBrief;
 	taskFile?: string;
 	state: TaskLifecycleState;
 	worktreeBranch?: string;
@@ -51,6 +57,13 @@ type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 账本里 `text` 可能是缺失/非字符串（旧版本写入、外部工具或手改过）：统一在读取边界收口成字符串。 */
+function normalizeLedgerText(text: unknown): string {
+	if (typeof text === "string") return text;
+	if (typeof text === "number" || typeof text === "boolean") return String(text);
+	return "";
 }
 
 function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRecord {
@@ -129,6 +142,12 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 			for (const entry of rawTasks.tasks) {
 				if (!isRecord(entry) || typeof entry.taskId !== "string" || typeof entry.target !== "string") continue;
 				const rec = { ...(entry as unknown as UnifiedTaskRecord) };
+				// 手工改过或旧版本残留的畸形 brief 不带进内存：`update_task` 会用它覆盖正文。
+				if (entry.brief !== undefined) {
+					const brief = toStoredBrief(entry.brief);
+					if (brief) rec.brief = brief;
+					else delete rec.brief;
+				}
 				if (entry.plan !== undefined) {
 					const parsedPlan = normalizeStoredPlan(entry.plan);
 					if (parsedPlan) rec.plan = parsedPlan;
@@ -161,6 +180,13 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 		} catch {
 			// 旧账本损坏时不阻断主任务表。
 		}
+	}
+
+	// 正文取自 `task.text`，`currentTask`/`get_task`/TUI 摘要都会拿它跑 `extractTaskGoal`（字符串切分）。
+	// 缺字段或非字符串的记录不能带着原值流出去：一处没判就抛 TypeError，整块视图/入口直接崩。
+	for (const [taskId, rec] of map) {
+		if (typeof rec.text === "string") continue;
+		map.set(taskId, { ...rec, text: normalizeLedgerText(rec.text) });
 	}
 
 	return map;

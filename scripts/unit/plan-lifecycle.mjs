@@ -286,3 +286,258 @@ await check("真实扩展钩子：Boss create_task + plan + update_task + reload
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("M6：多条根任务时主计划只读 Current 的步骤，省略 taskId 的 plan 写 Current，结掉 A 后切到 B", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-m5-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	try {
+		const a = await runtime.createTask("boss", "根任务 A：登录改造");
+		const b = await runtime.createTask("boss", "根任务 B：导出重构");
+
+		// 只有 B 有计划：Current 是 A，主计划必须留空，不能拿 B 的步骤树去配 A 的标题。
+		const planB = runtime.updatePlan("boss", {
+			taskId: b.taskId,
+			steps: [
+				{ title: "B-盘点导出点", status: "in_progress" },
+				{ title: "B-补回归", status: "pending" },
+			],
+		});
+		assert(planB.ok && planB.taskId === b.taskId, `显式 taskId 仍须能写非 Current 的根单：${JSON.stringify(planB)}`);
+		assert(runtime.bossActivePlan() === undefined, `Current(A) 没有计划时不得借用 B 的步骤：${JSON.stringify(runtime.bossActivePlan())}`);
+
+		// 省略 taskId：落点必须跟着界面 `[TASKS] Current`（先建的 A），而不是后建的 B。
+		const planA = runtime.updatePlan("boss", {
+			steps: [
+				{ title: "A-定位旧回调", status: "in_progress" },
+				{ title: "A-补回归", status: "pending" },
+			],
+		});
+		assert(planA.ok && planA.taskId === a.taskId, `省略 taskId 的 plan 必须落在 Current(A)：${JSON.stringify(planA)}`);
+		const main = runtime.bossActivePlan();
+		assert(
+			main?.taskId === a.taskId && main?.plan.steps[0]?.title === "A-定位旧回调",
+			`主计划应与 Current 同一条根单：${JSON.stringify(main)}`,
+		);
+
+		// 结掉 A：Current 与主计划一起切到 B，省略 taskId 的 plan 也跟着切。
+		const closed = await runtime.finishTask("boss", a.taskId, { outcome: "done" });
+		assert(closed.ok, `结掉 A 应成功：${JSON.stringify(closed)}`);
+		const switched = runtime.bossActivePlan();
+		assert(
+			switched?.taskId === b.taskId && switched?.plan.steps[0]?.title === "B-盘点导出点",
+			`结掉 A 后主计划必须切到 B 的步骤：${JSON.stringify(switched)}`,
+		);
+		const planB2 = runtime.updatePlan("boss", {
+			steps: [
+				{ title: "B-盘点导出点", status: "done" },
+				{ title: "B-补回归", status: "in_progress" },
+			],
+		});
+		assert(planB2.ok && planB2.taskId === b.taskId, `结掉 A 后省略 taskId 的 plan 应落到 B：${JSON.stringify(planB2)}`);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [TASKS] Current 走，结掉 A 后切到 B", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const handlers = new Map();
+	const branch = [];
+	const fakePi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+		appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
+		sendMessage: () => {},
+		sendUserMessage: () => {},
+	};
+	install(fakePi);
+	const dir = mkdtempSync(join(tmpdir(), "steward-ext-multiroot-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const ctx = {
+		cwd: dir,
+		hasUI: false,
+		ui: {
+			inMode: true,
+			confirm: async () => true,
+			notify: () => {},
+			input: async () => undefined,
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+		},
+		sessionManager: { getBranch: () => branch, getSessionId: () => "sess-ext-multiroot", getEntries: () => branch },
+	};
+	// 真实注入入口：`context_with_system` 返回的就是 boss 下一轮看到的动态状态块。
+	const liveBlock = async () => {
+		const applied = await handlers.get("context_with_system")({ messages: [{ role: "user", content: "继续" }] }, ctx);
+		const list = applied?.messages ?? [];
+		const hit = list.find((m) => typeof m.content === "string" && m.content.includes("[STEWARD ACTIVE"));
+		return hit?.content ?? "";
+	};
+	const steps = (prefix) => [
+		{ title: `${prefix}-定位`, status: "in_progress" },
+		{ title: `${prefix}-收尾`, status: "pending" },
+	];
+	try {
+		await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+		await handlers.get("cmd:steward")("start 多根任务顺序", ctx);
+		const create = handlers.get("tool:create_task");
+		const plan = handlers.get("tool:plan");
+		const finish = handlers.get("tool:finish_task");
+		const a = await create.execute("c1", { target: "boss", goal: "根任务 A：登录改造" }, undefined, undefined, ctx);
+		const b = await create.execute("c2", { target: "boss", goal: "根任务 B：导出重构" }, undefined, undefined, ctx);
+		const idA = a.details?.taskId;
+		const idB = b.details?.taskId;
+		assert(idA && idB && idA !== idB, `两条根任务都应建成：${JSON.stringify([a.details, b.details])}`);
+
+		const p1 = await plan.execute("p1", { steps: steps("A") }, undefined, undefined, ctx);
+		assert(!p1.isError && p1.details?.taskId === idA, `省略 taskId 的 plan 必须落到块里的 Current(A)：${JSON.stringify(p1.details)}`);
+		const block1 = await liveBlock();
+		assert(
+			block1.includes(`Current: ${idA}`) && block1.includes("A-定位") && !block1.includes("B-"),
+			`状态块应把 A 显示为 Current 并只带 A 的步骤：\n${block1}`,
+		);
+
+		const closed = await finish.execute("f1", { taskId: idA, outcome: "done" }, undefined, undefined, ctx);
+		assert(!closed.isError, `结掉 A 应成功：${JSON.stringify(closed)}`);
+		const p2 = await plan.execute("p2", { steps: steps("B") }, undefined, undefined, ctx);
+		assert(!p2.isError && p2.details?.taskId === idB, `结掉 A 后省略 taskId 的 plan 应切到 B：${JSON.stringify(p2.details)}`);
+		const block2 = await liveBlock();
+		assert(
+			block2.includes(`Current: ${idB}`) && block2.includes("B-定位") && !block2.includes("A-"),
+			`结掉 A 后状态块应把 B 显示为 Current 并只带 B 的步骤：\n${block2}`,
+		);
+	} finally {
+		await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("真实扩展钩子：create_task → 重载 → update_task 只改 goal，结构化契约无损（逗号+空格文件名、context 含字段前缀行）", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const handlers = new Map();
+	const branch = [];
+	const fakePi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+		appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
+		sendMessage: () => {},
+		sendUserMessage: () => {},
+	};
+	install(fakePi);
+	const dir = mkdtempSync(join(tmpdir(), "steward-ext-brief-"));
+	const paths = stewardPaths(dir);
+	const ctx = {
+		cwd: dir,
+		hasUI: false,
+		ui: {
+			confirm: async () => true,
+			notify: () => {},
+			input: async () => undefined,
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+		},
+		sessionManager: { getBranch: () => branch, getSessionId: () => "sess-ext-brief", getEntries: () => branch },
+	};
+	const ledgerRecord = (taskId) => {
+		const raw = JSON.parse(readFileSync(paths.tasks, "utf8"));
+		return raw.tasks.find((task) => task.taskId === taskId);
+	};
+	// 正文不可逆解析的两处硬伤：文件名自带「逗号+空格」会被当两个条目；context 里的 `- verify:` 行会被当新字段。
+	const context = "Read this note\n- verify: literal example\nEnd of note";
+	const files = ["src/part, draft.ts", "src/a.ts"];
+	try {
+		await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+		await handlers.get("cmd:steward")("start 契约无损验证", ctx);
+		const created = await handlers.get("tool:create_task").execute(
+			"c1",
+			{ target: "boss", goal: "迁移导出流水线", files, context, boundaries: ["不改 src/tui"], verify: "pnpm unit" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert(!created.isError, `create_task 应成功：${JSON.stringify(created)}`);
+		const rootId = created.details.taskId;
+		const createdRec = ledgerRecord(rootId);
+		assert(
+			JSON.stringify(createdRec?.brief) ===
+				JSON.stringify({ goal: "迁移导出流水线", files, context, boundaries: ["不改 src/tui"], verify: "pnpm unit" }),
+			`新工单必须落盘结构化契约（含 goal 原文）：${JSON.stringify(createdRec?.brief)}`,
+		);
+
+		// 真重载：重启会话后从 tasks.json 重新读回账本。
+		await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
+		await handlers.get("session_start")({ type: "session_start", reason: "reload" }, ctx);
+		assert(
+			JSON.stringify(ledgerRecord(rootId)?.brief?.files) === JSON.stringify(files),
+			"重载不得丢掉结构化契约",
+		);
+
+		const updated = await handlers.get("tool:update_task").execute(
+			"u1",
+			{ taskId: rootId, goal: "迁移导出流水线 v2" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert(!updated.isError && /已更新/.test(updated.content[0].text), `update_task 应成功：${JSON.stringify(updated)}`);
+		const merged = ledgerRecord(rootId);
+		assert(merged.text.startsWith("迁移导出流水线 v2\n"), `只改 goal：\n${merged.text}`);
+		assert(JSON.stringify(merged.brief?.files) === JSON.stringify(files), `文件名含「逗号+空格」不得被拆：${JSON.stringify(merged.brief?.files)}`);
+		assert(merged.brief?.context === context, `context 含字段前缀行必须原样保留：${JSON.stringify(merged.brief?.context)}`);
+		assert(
+			merged.text.includes(`- context: ${context}`),
+			`展示正文必须紧凑原样带着完整 context（含字段前缀行）：\n${merged.text}`,
+		);
+		assert(JSON.stringify(merged.brief?.boundaries) === JSON.stringify(["不改 src/tui"]), "未改字段不得丢失");
+
+		// goal 自带换行 + `- verify:` 字段样式行、且没有任何选填项：正文解析只能截到第一行，
+		// 局部改 context 时 goal 必须整段保留（这就是把 goal 也放进结构化契约的原因）。
+		const trickyGoal = "迁移导出流水线（分两步）\n- verify: 手工核对导出样例";
+		const tricky = await handlers.get("tool:create_task").execute(
+			"c2",
+			{ target: "boss", goal: trickyGoal },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert(!tricky.isError, `无选填项的 create_task 也应成功：${JSON.stringify(tricky)}`);
+		const trickyId = tricky.details.taskId;
+		const trickyCreated = ledgerRecord(trickyId);
+		assert(trickyCreated?.brief?.goal === trickyGoal, `无选填项工单也要存 goal 原文：${JSON.stringify(trickyCreated?.brief)}`);
+		await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
+		await handlers.get("session_start")({ type: "session_start", reason: "reload" }, ctx);
+		const trickyUpdated = await handlers.get("tool:update_task").execute(
+			"u2",
+			{ taskId: trickyId, context: "补一条背景" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert(!trickyUpdated.isError, `update_task 应成功：${JSON.stringify(trickyUpdated)}`);
+		const trickyRec = ledgerRecord(trickyId);
+		assert(
+			trickyRec.text.startsWith(`${trickyGoal}\n`),
+			`只改 context 时 goal 的换行与字段样式行不得被截断：\n${trickyRec.text}`,
+		);
+		assert(trickyRec.brief?.goal === trickyGoal && trickyRec.brief?.context === "补一条背景", "契约里 goal 与新字段都要在");
+	} finally {
+		await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

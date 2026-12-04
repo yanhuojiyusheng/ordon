@@ -26,7 +26,7 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
-import { extractTaskGoal, formatTaskBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
+import { extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
@@ -1479,6 +1479,8 @@ export class StewardRuntime {
 		return this.insert(resolved, payload, {
 			assigner,
 			sender,
+			// 落盘契约含 goal 原文：即使没有选填项也存，否则 goal 自带换行/字段样式行时只能靠正文反解。
+			brief: makeStoredBrief(text, brief),
 			...(brief?.isolate ? { isolate: true } : {}),
 			...(brief?.files?.length ? { files: brief.files } : {}),
 		});
@@ -1540,7 +1542,7 @@ export class StewardRuntime {
 	insert(
 		target: string,
 		text: string,
-		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[] } = {},
+		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[]; brief?: TaskBrief } = {},
 	): Promise<TalkResult> {
 		return this.tasks.insert(target, text, opts);
 	}
@@ -2249,17 +2251,26 @@ export class StewardRuntime {
 		this.options.onChange?.();
 	}
 
+	/**
+	 * `[TASKS] Current` 指向的那条根任务：账本顺序里第一条 active，没有 active 时退到第一条未结单。
+	 *
+	 * 界面游标、`currentTask` 标题、TUI 主计划、`plan` 省略 taskId 时的落点都从这里取 —— 各自另行挑选
+	 * 就会出现「Current 是 A，步骤树却是 B 的」这种同屏各说各话。
+	 */
+	private bossCurrentRecord(): AssignedTaskRecord | undefined {
+		this.tasks.reloadAssignedTasks();
+		const own = this.assignedTasksOf("boss");
+		return own.find((r) => r.state === "active") ?? own[0];
+	}
+
 	get currentTask(): string | undefined {
-		const bossActive = this.assignedTasksOf("boss").find((r) => r.state === "active") ?? this.assignedTasksOf("boss")[0];
+		const bossActive = this.bossCurrentRecord();
 		return (bossActive ? extractTaskGoal(bossActive.text) : undefined) ?? this.planState.task;
 	}
 
-	/** 返回 Boss 当前主根任务的执行计划快照（供状态条与视图读取）。 */
+	/** 返回 Boss 当前主根任务的执行计划快照（供状态条与视图读取）；只认 Current，不借用其他根单的步骤。 */
 	bossActivePlan(): { taskId: string; plan: TaskPlanSnapshot } | undefined {
-		this.tasks.reloadAssignedTasks();
-		const bossTask =
-			this.assignedTasksOf("boss").find((r) => r.state === "active" && r.plan?.steps.length) ??
-			this.assignedTasksOf("boss").find((r) => Boolean(r.plan?.steps.length));
+		const bossTask = this.bossCurrentRecord();
 		return bossTask?.plan ? { taskId: bossTask.taskId, plan: bossTask.plan } : undefined;
 	}
 
