@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { acquireProjectLock } from "./lock.js";
@@ -6,13 +6,27 @@ import { STEWARD_LOCK_DIR } from "./paths.js";
 
 /** 默认超过 30 分钟没有任何文件改动才允许清理的闲置阈值。 */
 export const DEFAULT_STALE_TMP_MS = 30 * 60 * 1000;
-/** 仅清理带有 steward 管理前缀的临时目录，绝不触碰其它程序或系统目录。 */
+/**
+ * 归属标记文件名。写到目录里的这份 JSON 才是「属于本项目」的唯一凭据：
+ * 只靠目录名前缀会把别的程序/用户恰好叫 `steward-unrelated-project` 的目录当成自家产物删掉。
+ */
+export const MANAGED_TMP_MARKER = ".steward-tmp-owner.json";
+/** 目录名前缀仅作廉价的扫描预筛，是否可清理一律由标记文件决定。 */
 export const MANAGED_TMP_PREFIXES = ["steward-", "pi-steward-"] as const;
 
 const DEFAULT_MAX_DELETE = 200;
 const DEFAULT_MAX_DURATION_MS = 100;
 const STALE_SCAN_MAX_DEPTH = 4;
 const STALE_SCAN_BUDGET = 200;
+/** 归属标记只可能是几十字节的 JSON；超过这个体积按非本标记处理，不读入内存。 */
+const MAX_MARKER_BYTES = 4096;
+
+interface TempOwnerMarker {
+	version: 1;
+	tool: "pi-steward";
+	pid: number;
+	createdAt: string;
+}
 
 export interface SweepStaleTempOptions {
 	/** 要扫描的临时目录根（默认为系统 `tmpdir()`）。 */
@@ -27,7 +41,7 @@ export interface SweepStaleTempOptions {
 	maxDelete?: number;
 	/** 单次清扫耗时预算毫秒数（默认 100ms），超预算即停以免阻塞事件循环。 */
 	maxDurationMs?: number;
-	/** 允许处理的目录名前缀（默认 `MANAGED_TMP_PREFIXES`）。 */
+	/** 允许处理的目录名前缀（默认 `MANAGED_TMP_PREFIXES`），仅用于预筛。 */
 	prefixes?: readonly string[];
 }
 
@@ -36,6 +50,8 @@ export interface SweepStaleTempResult {
 	skippedActive: number;
 	skippedLocked: number;
 	skippedBudget: number;
+	/** 前缀相符但没有归属标记：绝不清理。 */
+	skippedUnowned: number;
 	errors: number;
 }
 
@@ -49,9 +65,51 @@ function isExcludedPath(candidate: string, excludedResolved: readonly string[]):
 	return false;
 }
 
+/** 写入归属标记；只有带标记的临时目录才会被自动清理。 */
+export function markManagedTempDir(dir: string): void {
+	const marker: TempOwnerMarker = {
+		version: 1,
+		tool: "pi-steward",
+		pid: process.pid,
+		createdAt: new Date().toISOString(),
+	};
+	const target = join(dir, MANAGED_TMP_MARKER);
+	const tmp = `${target}.tmp`;
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(tmp, `${JSON.stringify(marker)}\n`, "utf8");
+	renameSync(tmp, target);
+}
+
+/**
+ * 只有带合法归属标记的目录才算本项目产物。
+ * 标记只接受小的普通文件：符号链接、FIFO/设备等先经 `lstat` 拒掉，
+ * 免得把别人指向的标记文件认成自己的，或在读管道时阻塞。
+ */
+function hasManagedMarker(dir: string): boolean {
+	const markerPath = join(dir, MANAGED_TMP_MARKER);
+	try {
+		const st = lstatSync(markerPath);
+		if (!st.isFile() || st.size > MAX_MARKER_BYTES) return false;
+		const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as Partial<TempOwnerMarker>;
+		return parsed.version === 1 && parsed.tool === "pi-steward";
+	} catch {
+		return false;
+	}
+}
+
+/** 目录里是否有任何条目（不递归）。用于扫描深度到顶时的保守判定。 */
+function hasAnyEntry(dir: string): boolean {
+	try {
+		return readdirSync(dir).length > 0;
+	} catch {
+		return true;
+	}
+}
+
 /**
  * 递归检查目录及其内部子项是否在最近一段时间内有过改动。
- * 只要任意嵌套文件/子目录在 `cutoffMs` 之后修改过、超出预算或遇到权限错误，一律保守返回 `false`（不删除）。
+ * 只要任意嵌套文件/子目录在 `cutoffMs` 之后修改过、超出预算或遇到权限错误，一律保守返回 `false`（不删除）；
+ * 扫描到深度上限后仍存在子目录时无法确认更深处没有新写入，同样保守保留。
  */
 function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 	let rootStat: ReturnType<typeof lstatSync>;
@@ -67,7 +125,6 @@ function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 	const stack: Array<{ path: string; depth: number }> = [{ path: dir, depth: 0 }];
 	while (stack.length > 0) {
 		const current = stack.pop()!;
-		if (current.depth >= STALE_SCAN_MAX_DEPTH) continue;
 		let entries: string[];
 		try {
 			entries = readdirSync(current.path);
@@ -86,6 +143,11 @@ function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 			}
 			if (st.mtimeMs > cutoffMs) return false;
 			if (st.isDirectory() && !st.isSymbolicLink()) {
+				// 到深度上限后不再递归：只要还有子目录/内容，就无法证明深处没有新写入 → 保留。
+				if (current.depth + 1 >= STALE_SCAN_MAX_DEPTH) {
+					if (hasAnyEntry(child)) return false;
+					continue;
+				}
 				stack.push({ path: child, depth: current.depth + 1 });
 			}
 		}
@@ -119,9 +181,10 @@ function hasActiveStewardLock(dir: string): boolean {
 
 /**
  * 安全延迟清理闲置临时目录：
- * - 仅匹配 `steward-` / `pi-steward-` 前缀的一级真实目录（忽略符号链接）；
+ * - 只处理一级真实目录（忽略符号链接），且必须带本项目的归属标记（`MANAGED_TMP_MARKER`）：
+ *   目录名前缀仅是预筛，绝不单独作为归属凭据（否则会误删同名无关目录）；
  * - 排除 `process.cwd()` 与调用方 `exclude`（含祖先/子路径）；
- * - 深度检查最近 `maxAgeMs`（默认 30 分钟）内无写入且无活跃 `.pi/steward-locks/*.sqlite` 锁后才删除；
+ * - 深度检查最近 `maxAgeMs`（默认 30 分钟）内无写入（扫描超出深度上限时按「无法确认即保留」）且无活跃 `.pi/steward-locks/*.sqlite` 锁后才删除；
  * - 受数量与耗时预算约束，任何异常绝不向外抛错。
  */
 export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepStaleTempResult {
@@ -130,6 +193,7 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 		skippedActive: 0,
 		skippedLocked: 0,
 		skippedBudget: 0,
+		skippedUnowned: 0,
 		errors: 0,
 	};
 
@@ -170,9 +234,16 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 		}
 		if (st.isSymbolicLink() || !st.isDirectory()) continue;
 
+		// 预算先于读标记：同名前缀目录再多，也不能在归属判定上花掉超过预算的 IO。
 		if (result.removed.length >= maxDelete || performance.now() - startedAt >= maxDurationMs) {
 			result.skippedBudget += 1;
 			break;
+		}
+
+		// 归属标记是硬门槛：没有它就不是本项目的临时产物，绝不删除。
+		if (!hasManagedMarker(fullPath)) {
+			result.skippedUnowned += 1;
+			continue;
 		}
 
 		if (!isDirectoryStale(fullPath, cutoffMs)) {

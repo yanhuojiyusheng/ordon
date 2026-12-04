@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const skipBuild = process.argv.includes("--skip-build");
@@ -81,6 +81,16 @@ if (modulesLinkState === "missing" || modulesLinkState === "dangling") {
 	symlinkSync(join(root, "node_modules"), modulesLink, "dir");
 }
 process.env.STEWARD_UNIT_BUILD = buildDir;
+// 自己建的构建目录也打归属标记：正常退出会自己删，被 kill 留下的残骸才能被后台清扫回收。
+// 复用外部 STEWARD_UNIT_BUILD 时不动别人的目录。
+if (ownBuildDir) {
+	try {
+		const { markManagedTempDir } = await import(pathToFileURL(join(buildDir, "project/tmp-cleanup.js")).href);
+		markManagedTempDir(buildDir);
+	} catch {
+		// 标记失败不影响单测本身，只是残留目录少了一道自动回收。
+	}
+}
 
 // 按原有顺序运行各功能域。
 const suites = [

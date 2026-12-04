@@ -27,6 +27,8 @@ process.env.PI_STEWARD_CRASH_LOG ??= "none";
 export const load = (file) => import(pathToFileURL(join(buildDir, file)).href);
 export const { hireMembers, fireMembers, loadTeam, saveTeam, ensureDirs, assertCodename, findCodename, writeBoard, readBoard } =
 	await load("team/team.js");
+// 测试夹具目录也是本项目的临时产物：建好就打归属标记，进程被 kill 后的残骸才能被后台清扫回收。
+export const { markManagedTempDir } = await load("project/tmp-cleanup.js");
 export const { stewardPaths, wipeStewardState } = await load("project/paths.js");
 export const { evaluateHire } = await load("team/hire.js");
 export const { toolsForRole, ROLE_TOOLS } = await load("rack/rack-protocol.js");
@@ -115,6 +117,7 @@ if (process.env.PI_UNIT_KEEP_TMP !== "1") {
 /** 每次拿一个干净的项目目录（退出时自动清理）。 */
 export const freshProject = (tag) => {
 	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	markManagedTempDir(dir);
 	createdTempDirs.add(dir);
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
@@ -171,6 +174,7 @@ export const wt = await load("workflow/worktree.js");
 /** 建一个一次性 git 仓库（带一次提交与一个分支；不是 git 仓库时只建目录；退出时自动清理）。 */
 export function freshRepo(tag, withGit = true) {
 	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	markManagedTempDir(dir);
 	createdTempDirs.add(dir);
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	if (withGit) {

@@ -239,7 +239,7 @@ await check("只读沙箱：reviewer / manager 默认启用 bwrap 改写 bash，
 
 await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 steward 临时目录，并受预算限制", async () => {
 	const { load } = await import("./lib/context.mjs");
-	const { sweepStaleTempDirs, DEFAULT_STALE_TMP_MS } = await load("project/tmp-cleanup.js");
+	const { sweepStaleTempDirs, DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER, markManagedTempDir } = await load("project/tmp-cleanup.js");
 	const { acquireProjectLock } = await load("project/lock.js");
 
 	const root = mkdtempSync(join(tmpdir(), "tmp-cleanup-suite-"));
@@ -249,17 +249,55 @@ await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非�
 	const touch = (target, sec) => utimesSync(target, sec, sec);
 
 	try {
-		// 1) 超 30 分钟的 steward-* / pi-steward-* 目录：应当被删。
+		// 1) 超 30 分钟的 steward-* / pi-steward-* 目录（带归属标记）：应当被删。
 		const oldSteward = join(root, "steward-old-1");
 		const oldPiSteward = join(root, "pi-steward-old-2");
 		mkdirSync(join(oldSteward, "sub"), { recursive: true });
 		writeFileSync(join(oldSteward, "sub", "a.txt"), "x", "utf8");
+		markManagedTempDir(oldSteward);
+		touch(join(oldSteward, MANAGED_TMP_MARKER), oldSec);
 		touch(join(oldSteward, "sub", "a.txt"), oldSec);
 		touch(join(oldSteward, "sub"), oldSec);
 		touch(oldSteward, oldSec);
 
 		mkdirSync(oldPiSteward, { recursive: true });
+		markManagedTempDir(oldPiSteward);
+		touch(join(oldPiSteward, MANAGED_TMP_MARKER), oldSec);
 		touch(oldPiSteward, oldSec);
+
+		// 1b) 同前缀但没有任何归属标记的真实目录：无论多旧都不得删（旧实现会把它当自家产物）。
+		const unowned = join(root, "steward-unrelated-project");
+		mkdirSync(unowned, { recursive: true });
+		writeFileSync(join(unowned, "draft.txt"), "别动我", "utf8");
+		touch(join(unowned, "draft.txt"), oldSec);
+		touch(unowned, oldSec);
+
+		// 1d) 标记是符号链接（指向别处一份合法标记）：不认作自家产物，绝不清理。
+		const markerSource = join(root, "marker-source");
+		mkdirSync(markerSource, { recursive: true });
+		markManagedTempDir(markerSource);
+		const symlinkMarkerDir = join(root, "steward-symlink-marker");
+		mkdirSync(symlinkMarkerDir, { recursive: true });
+		writeFileSync(join(symlinkMarkerDir, "payload.txt"), "别人的", "utf8");
+		symlinkSync(join(markerSource, MANAGED_TMP_MARKER), join(symlinkMarkerDir, MANAGED_TMP_MARKER), "file");
+
+		// 1e) 标记存在但不是普通文件（目录）：同样不认。
+		const dirMarkerDir = join(root, "steward-dir-marker");
+		mkdirSync(join(dirMarkerDir, MANAGED_TMP_MARKER), { recursive: true });
+		writeFileSync(join(dirMarkerDir, "payload.txt"), "别人的", "utf8");
+		for (const rel of ["payload.txt", MANAGED_TMP_MARKER, ""]) {
+			touch(join(dirMarkerDir, rel), oldSec);
+			touch(join(symlinkMarkerDir, rel), oldSec);
+		}
+
+		// 1c) 有标记，但扫描深度上限（4 层）处还有子目录：无法确认深处没有新写入，必须保留。
+		const deepUnknown = join(root, "steward-deep-unknown");
+		mkdirSync(join(deepUnknown, "a/b/c/d/live"), { recursive: true });
+		writeFileSync(join(deepUnknown, "a/b/c/d/live", "blob.bin"), "x", "utf8");
+		markManagedTempDir(deepUnknown);
+		for (const rel of ["a/b/c/d/live/blob.bin", "a/b/c/d/live", "a/b/c/d", "a/b/c", "a/b", "a", "", MANAGED_TMP_MARKER]) {
+			touch(join(deepUnknown, rel), oldSec);
+		}
 
 		// 2) 未满 30 分钟的活跃目录：保留。
 		const freshDir = join(root, "steward-fresh");
@@ -269,6 +307,8 @@ await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非�
 		// 3) 顶层目录 mtime 很旧，但内部子文件 2 分钟前刚被写入：深度校验必须保住它。
 		const deepActive = join(root, "steward-deep-active");
 		mkdirSync(join(deepActive, "nested"), { recursive: true });
+		markManagedTempDir(deepActive);
+		touch(join(deepActive, MANAGED_TMP_MARKER), oldSec);
 		const nestedFile = join(deepActive, "nested", "live.log");
 		writeFileSync(nestedFile, "running", "utf8");
 		touch(nestedFile, recentSec);
@@ -289,6 +329,8 @@ await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非�
 		// 5) 在 exclude 排除清单中的旧目录：保留。
 		const excludedDir = join(root, "steward-excluded-old");
 		mkdirSync(excludedDir, { recursive: true });
+		markManagedTempDir(excludedDir);
+		touch(join(excludedDir, MANAGED_TMP_MARKER), oldSec);
 		touch(excludedDir, oldSec);
 
 		// 6) 持有活跃 SQLite 排他锁的旧目录：即使 mtime 很旧也必须跳过。
@@ -298,6 +340,8 @@ await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非�
 		let maxDeleteRes;
 		let sweepRes;
 		try {
+			markManagedTempDir(lockedDir);
+			touch(join(lockedDir, MANAGED_TMP_MARKER), oldSec);
 			touch(lockFile, oldSec);
 			touch(join(lockedDir, ".pi/steward-locks"), oldSec);
 			touch(join(lockedDir, ".pi"), oldSec);
@@ -328,6 +372,11 @@ await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非�
 
 		assert(!existsSync(oldSteward) && !existsSync(oldPiSteward), "超 30 分钟且无锁的 steward 临时目录均应被清理");
 		assert(existsSync(freshDir), "未满 30 分钟的新临时目录不得清理");
+		assert(existsSync(unowned) && existsSync(join(unowned, "draft.txt")), "无归属标记的同前缀目录及其内容一律不得删除");
+		assert(sweepRes.skippedUnowned >= 1, `无归属标记的同前缀目录应计入 skippedUnowned：${JSON.stringify(sweepRes)}`);
+		assert(existsSync(deepUnknown), "超出扫描深度仍可能有新写入时无法确认，必须保留");
+		assert(existsSync(symlinkMarkerDir) && existsSync(join(symlinkMarkerDir, "payload.txt")), "标记为符号链接的目录不得清理");
+		assert(existsSync(dirMarkerDir) && existsSync(join(dirMarkerDir, "payload.txt")), "标记不是普通文件的目录不得清理");
 		assert(existsSync(deepActive) && existsSync(nestedFile), "内部近期活跃写入的临时目录不得清理");
 		assert(existsSync(otherApp), "非 steward 前缀目录不得触碰");
 		assert(existsSync(symlinkEntry) && existsSync(symlinkTarget), "符号链接及目标目录不得删除");
