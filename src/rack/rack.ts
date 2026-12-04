@@ -37,6 +37,7 @@ import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
 import { extractTaskGoal } from "../workflow/brief.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
+import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
@@ -545,8 +546,22 @@ function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: 
 		if (!found) return `找不到你可以查看的未结单任务：${taskId}`;
 		const wt = found.worktreeBranch ? `\nworktree：${found.worktreeBranch}` : "";
 		const targetLine = found.target !== memberName ? `\n负责人：${found.target}` : "";
-		return `[TASK ${found.taskId}]\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${wt}\n\n${found.text ?? ""}`;
+		const parsedPlan = normalizeStoredPlan((found as Record<string, unknown>).plan);
+		const planPart = parsedPlan
+			? (() => {
+					const c = planCounts(parsedPlan);
+					return `\n\n[PLAN ${c.done}/${c.total}]\n${renderPlanTreeLines(parsedPlan).join("\n")}`;
+				})()
+			: "";
+		return `[TASK ${found.taskId}]\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${wt}\n\n${found.text ?? ""}${planPart}`;
 	}
+
+	const formatDiskInlinePlan = (raw: unknown): string => {
+		const parsed = normalizeStoredPlan(raw);
+		if (!parsed) return "";
+		const c = planCounts(parsed);
+		return ` [plan ${c.done}/${c.total}${c.current ? ` · ${c.current}` : ""}]`;
+	};
 
 	const sections: string[] = [];
 	if (own.length === 0) {
@@ -557,7 +572,7 @@ function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: 
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
 			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
 			const short = summary.length > 160 ? `${summary.slice(0, 159)}…` : summary;
-			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${wt} · ${short}`);
+			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${wt}${formatDiskInlinePlan((r as Record<string, unknown>).plan)} · ${short}`);
 		}
 		sections.push(lines.join("\n"));
 	}
@@ -567,7 +582,7 @@ function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: 
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
 			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
 			const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
-			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt} · ${short}`);
+			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt}${formatDiskInlinePlan((r as Record<string, unknown>).plan)} · ${short}`);
 		}
 		sections.push(lines.join("\n"));
 	}
@@ -695,6 +710,12 @@ async function openMemberSession(
 			return undefined;
 		},
 		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
+		() =>
+			(loadDiskTaskRecords(stewardRoot) ?? []).flatMap((r) =>
+				r.target === name && typeof r.taskId === "string" && r.taskId
+					? [{ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) }]
+					: [],
+			),
 	);
 
 	const { session } = await createAgentSession({
