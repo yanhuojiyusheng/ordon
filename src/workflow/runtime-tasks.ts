@@ -803,7 +803,15 @@ export class TaskController {
 		// 非隔离的 `schedule` 保持原样：成员手里还有队列时先 insert 一条，插入的这条就归那一轮驱动，
 		// 其余的挂 `concurrentTasks`（不另起回合）；没有队列时才真入队。
 		let delivered = false;
-		if (mainSchedule.length > 0 && this.host.taskQueues.has(target.name) && !this.host.isWriteTask(target.name)) {
+		// 投前的权威重读：`await syncMemberContext` 期间别台可能已经 `finishTask` 把行删掉/结单，
+		// `misses.ledger` 还是激活时那份快照，拿它放行会把旧正文送给一条已结算的工单。
+		// 本阶段整批只读一次（每条一读等于把竞争窗口再放大一遍），读失败就 fail closed：一条都不发。
+		const ledgerReady = mainSchedule.length === 0 || this.refreshReworkLedger(misses);
+		if (mainSchedule.length > 0 && !ledgerReady) {
+			for (const item of mainSchedule) {
+				this.dropDelivery(item, `任务 ${item.id} 的返工未发出：账本读失败（无法确认工单仍有效）。`, misses);
+			}
+		} else if (mainSchedule.length > 0 && this.host.taskQueues.has(target.name) && !this.host.isWriteTask(target.name)) {
 			// 登记身份要在**入队/挂并发之前**比一次：另一个 talk 已经把对象换掉时不许覆盖，也不许挂并发。
 			const sending = mainSchedule.filter((item) => this.mayDeliver(item, { sent: false, owner: true }, misses));
 			if (sending.length > 0) {
@@ -847,7 +855,15 @@ export class TaskController {
 		// join = 正文并进成员当前目录里已经排队/正在跑的那条（R3 打回走的正是这条路）：只投一条，
 		// 投前投后都要复核 —— 取消窗口里这条 insert 一样会把旧正文送给已取消的工单。
 		if (join.length > 0 && !delivered) {
-			const live = join.filter((item) => this.mayDeliver(item, { sent: false }, misses));
+			// `join` 阶段同样在投前重读一次：`mainSchedule` 可能是空的（这条分支没读），不能复用上面的结果。
+			// `finishTask(done)` 删行时不会 abort 回合，取消信号在这里靠不住，只能看盘上这一行还在不在。
+			const joinFresh = this.refreshReworkLedger(misses);
+			if (!joinFresh) {
+				for (const item of join) {
+					this.dropDelivery(item, `任务 ${item.id} 的返工未发出：账本读失败（无法确认工单仍有效）。`, misses);
+				}
+			}
+			const live = joinFresh ? join.filter((item) => this.mayDeliver(item, { sent: false }, misses)) : [];
 			let sent = false;
 			if (live.length > 0) {
 				try {

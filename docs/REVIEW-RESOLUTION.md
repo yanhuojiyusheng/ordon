@@ -93,7 +93,7 @@
 | 命令或场景 | 结果 |
 | --- | --- |
 | `pnpm typecheck` | 通过 |
-| `pnpm unit` | 465 项全部通过 |
+| `pnpm unit` | 468 项全部通过 |
 | `pnpm check:docs` | 23 项全部通过 |
 | `pnpm e2e --budget 340` | 29 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 项通过 |

@@ -5659,3 +5659,231 @@ await check(
 		}
 	},
 );
+
+// ---------------------------------------------------------------- E33/E34. 跨 `await syncMemberContext` 的误投递（投前必须重读权威账本）
+
+await check(
+	"task-ledger-persist/E33-跨 await 误投递(原回合在跑+真取消)：屏障期间别台 finishTask(cancelled) 删行 → 零投递、ok:false「未发出」",
+	async () => {
+		const fixture = freshProject("ledger-cancel-live-round");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-cancel-live-round",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const observations = observeDelivery(rt);
+		const taskId = "t-20261204010000-cancel-live-round";
+		// 原回合仍在跑：账本 `pending_review` + 已 started 的活 run，内存那条 pending 已 `dirReady`。
+		// 打回走 R3 → `decideDelivery` 判 `join`（正文本该 steer 进那一轮），投递点在 `await syncMemberContext` 之后。
+		// 原回合跑在**另一个前台**的会话里（这正是「本前台没法 abort 它」的真实形态），
+		// 所以 `run.sessionId` 必须写成那个前台的 session，别台的 `finishTask(cancelled)` 才走得通。
+		const seededRun = {
+			sessionId: "sess-other-frontend-e33",
+			sender: "boss",
+			generation: 1,
+			acceptedAt: 1700000000000,
+			started: { at: 1700000001000 },
+			priorReportKey: "k-e33",
+		};
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: `${taskId} 的正文`,
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: reportFile(fixture.paths, taskId),
+				createdAt: 1,
+				generation: 1,
+				run: JSON.parse(JSON.stringify(seededRun)),
+			},
+		]);
+		rt.tasks.reloadAssignedTasks();
+		const pendingEntry = liveRoundPending(taskId, undefined, {
+			generation: 1,
+			dirReady: true,
+			prompt: "[talk from boss]\n第一次打回",
+		});
+		rt.pending.set(taskId, pendingEntry);
+		const other = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-other-frontend-e33",
+			deliverToBoss: () => {},
+		});
+		stubPool(other);
+		const fence = fenceSyncMemberContext(rt);
+		try {
+			const text = `打回：${taskId} 原回合还在跑，补一条约束`;
+			const talk = rt.sendTalk("boss", "w1", text);
+			await fence.entered;
+			// 真实结单入口（另一个前台）：取消会先删账本行，而 `plan.pending` 是这次 talk 新造的对象，
+			// 拿不到那条 `cancellation` —— 只有投前重读盘才看得出来。
+			const cancelled = await other.finishTask("boss", taskId, { outcome: "cancelled" });
+			assert(cancelled.ok, `前置：别台的取消必须成功：${JSON.stringify(cancelled)}`);
+			assert(!readTaskLedger(fixture.paths).has(taskId), "前置：取消必须先把账本行删掉");
+			fence.release();
+			const result = await talk;
+			assert(!result.ok, `取消之后这条 talk 不得报成功：${JSON.stringify(result)}`);
+			assert(result.message.includes(taskId), `失败文案必须带 taskId：${result.message}`);
+			assert(result.message.includes("未发出"), `失败文案必须写清未发出：${result.message}`);
+			const talkInserts = observations.inserts.filter((item) => item.text?.includes("补一条约束"));
+			assert(talkInserts.length === 0, `账本行已删就一条都不许投：${JSON.stringify(talkInserts.map((i) => i.name))}`);
+			assert(observations.announced.length === 0, "取消后不得向 boss 回执已登记");
+			assert(!rt.concurrentTasks.has(taskId), "投前复核失败后不得挂 concurrentTasks");
+			assert(!rt.taskPromises.has(taskId), "投前复核失败后不得另起回合链");
+			assert(rt.pending.get(taskId) === pendingEntry, "活回合的那条 pending 不得被换掉/摘掉");
+			assert(!readTaskLedger(fixture.paths).has(taskId), "账本上不得把已结单的行复活回来");
+		} finally {
+			fence.release();
+			await other.stopAndWait();
+			other.stop();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/E34-跨 await 误投递(忙碌主管+真结单)：屏障期间别台 finishTask(done) 删行 → 零投递、ok:false「未发出」",
+	async () => {
+		const fixture = freshProject("ledger-done-busy-supervisor");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-done-busy-supervisor",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const observations = observeDelivery(rt);
+		// 主管手里有在途队列 → 非隔离返工走「先 insert 一条驱动那一轮」的分支（insert 之后才挂 concurrentTasks）。
+		const headGate = Promise.withResolvers();
+		let runs = 0;
+		rt.pool.runTask = async () => {
+			runs += 1;
+			await headGate.promise;
+			return { status: "done", text: "完成" };
+		};
+		const taskId = "t-20261204010000-done-busy-supervisor";
+		const other = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-other-frontend-e34",
+			deliverToBoss: () => {},
+		});
+		stubPool(other);
+		const fence = fenceSyncMemberContext(rt);
+		try {
+			await rt.insert("m_fix", "先跑的单", { taskId: "t-20261204010000-head-e34" });
+			assert(rt.taskQueues.has("m_fix"), "前置：主管手里必须有一条在途队列");
+			appendLedger(fixture.paths, [
+				{
+					taskId,
+					target: "m_fix",
+					assigner: "boss",
+					assignerLabel: "boss",
+					text: `${taskId} 的正文`,
+					state: "pending_review",
+					reportedDone: true,
+					reportPath: reportFile(fixture.paths, taskId),
+					createdAt: 2,
+					generation: 1,
+				},
+			]);
+			rt.tasks.reloadAssignedTasks();
+			observations.inserts.length = 0;
+			const text = `打回：${taskId} 补断言`;
+			const talk = rt.sendTalk("boss", "m_fix", text);
+			await fence.entered;
+			// 别台直接验收结单：`done` 不 abort 回合，取消信号在这条路上靠不住，只能靠投前重读。
+			const finished = await other.finishTask("boss", taskId, { outcome: "done" });
+			assert(finished.ok, `前置：别台的结单必须成功：${JSON.stringify(finished)}`);
+			assert(!readTaskLedger(fixture.paths).has(taskId), "前置：结单必须先把账本行删掉");
+			fence.release();
+			const result = await talk;
+			assert(!result.ok, `结单之后这条 talk 不得报成功：${JSON.stringify(result)}`);
+			assert(result.message.includes(taskId), `失败文案必须带 taskId：${result.message}`);
+			assert(result.message.includes("未发出"), `失败文案必须写清未发出：${result.message}`);
+			const talkInserts = observations.inserts.filter((item) => item.text?.includes("补断言"));
+			assert(talkInserts.length === 0, `账本行已删就一条都不许投：${JSON.stringify(talkInserts.map((i) => i.name))}`);
+			assert(!rt.concurrentTasks.has(taskId), "投前复核失败后不得挂 concurrentTasks");
+			assert(!rt.pending.has(taskId), "投前复核失败后不得把 pending 挂回来");
+			assert(runs === 1, `返工不得另起回合：runs=${runs}`);
+		} finally {
+			headGate.resolve();
+			fence.release();
+			await other.stopAndWait();
+			other.stop();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/E35-投前权威读失败：屏障期间账本被写坏 → fail closed，零投递、ok:false「账本读失败」「未发出」",
+	async () => {
+		const fixture = freshProject("ledger-predeliver-read-fail");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-predeliver-read-fail",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const observations = observeDelivery(rt);
+		const headGate = Promise.withResolvers();
+		rt.pool.runTask = async () => {
+			await headGate.promise;
+			return { status: "done", text: "完成" };
+		};
+		const taskId = "t-20261204010000-predeliver-read-fail";
+		const fence = fenceSyncMemberContext(rt);
+		try {
+			await rt.insert("m_fix", "先跑的单", { taskId: "t-20261204010000-head-e35" });
+			assert(rt.taskQueues.has("m_fix"), "前置：主管手里必须有一条在途队列");
+			appendLedger(fixture.paths, [
+				{
+					taskId,
+					target: "m_fix",
+					assigner: "boss",
+					assignerLabel: "boss",
+					text: `${taskId} 的正文`,
+					state: "pending_review",
+					reportedDone: true,
+					reportPath: reportFile(fixture.paths, taskId),
+					createdAt: 2,
+					generation: 1,
+				},
+			]);
+			rt.tasks.reloadAssignedTasks();
+			observations.inserts.length = 0;
+			const talk = rt.sendTalk("boss", "m_fix", `打回：${taskId} 补断言`);
+			await fence.entered;
+			// 屏障期间账本被写坏：激活时那份快照已经过期，投前这一次重读必须拿到「读不出来」并 fail closed。
+			const good = readFileSync(fixture.paths.tasks);
+			writeFileSync(fixture.paths.tasks, good.subarray(0, good.length - 40));
+			const broken = ledgerBytes(fixture.paths);
+			fence.release();
+			const result = await talk;
+			assert(!result.ok, `读不到权威行就不许报成功：${JSON.stringify(result)}`);
+			assert(result.message.includes(taskId), `失败文案必须带 taskId：${result.message}`);
+			assert(result.message.includes("账本读失败"), `失败文案必须说清读失败：${result.message}`);
+			assert(result.message.includes("未发出"), `失败文案必须写清未发出：${result.message}`);
+			assert(
+				observations.inserts.filter((item) => item.text?.includes("补断言")).length === 0,
+				`读失败时一条都不许投：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
+			);
+			assert(!rt.concurrentTasks.has(taskId), "读失败后不得挂 concurrentTasks");
+			assert(!rt.pending.has(taskId), "读失败后不得把 pending 挂回来");
+			assert(sameBytes(broken, ledgerBytes(fixture.paths)), "读失败不得改动账本字节");
+		} finally {
+			headGate.resolve();
+			fence.release();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
