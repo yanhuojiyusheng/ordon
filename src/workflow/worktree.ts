@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
@@ -76,6 +76,37 @@ export interface WorktreeValidity {
 }
 
 /**
+ * 只删掉输出末尾的一个换行（含 CRLF），不做 `trim()`。
+ *
+ * `trim()` 会吃掉 `-z` 输出里**首个**文件名的前导空格：`git ls-files -z` 吐出的
+ * ` ignored.txt \0` 被裁成 `ignored.txt`，路径就此失真、`existsSync` 也找不到它。
+ */
+function stripFinalNewline(text: string): string {
+	return text.replace(/\r?\n$/, "");
+}
+
+/**
+ * 路径自身是否存在（不跟随符号链接）。
+ *
+ * `existsSync` 会跟随链接：被忽略的交付物若是一条断链（`release-link -> missing`），
+ * Git 明明列出来了，`existsSync` 却返回 false，于是判定「没有交付物」、worktree 被清掉。
+ * 用 `lstat` 看目录项本身，断链也算存在，交给用户处理。
+ */
+function listedPathMayExist(path: string): boolean {
+	try {
+		return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+	} catch {
+		// Git 列出了该路径，权限或 I/O 错误时不能确认它已消失。
+		return true;
+	}
+}
+
+/** 解析 `-z` 输出：按 NUL 切分，保留路径的原始字节形态（前导/尾随空格、中文都不动）。 */
+function splitNul(text: string): string[] {
+	return text.split("\0").filter(Boolean);
+}
+
+/**
  * 在任意目录里跑一条 git 命令。
  *
  * 不用 shell：分支名与路径都来自调用方拼进来的字符串，走 shell 会有注入面。
@@ -90,11 +121,11 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 			// 合并/提交都可能要写索引：不要让编辑器或 GIT_DIR 之类的环境把它带偏。
 			env: { ...process.env, GIT_EDITOR: "true", GIT_TERMINAL_PROMPT: "0" },
 		});
-		return { ok: true, stdout: stdout.trim(), stderr: "" };
+		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
 	} catch (error) {
 		const e = error as { stdout?: string; stderr?: string; message?: string };
 		if (!allowFail) throw new Error(`git ${args.join(" ")} failed: ${(e.stderr ?? e.message ?? "").trim()}`);
-		return { ok: false, stdout: (e.stdout ?? "").trim(), stderr: (e.stderr ?? e.message ?? "").trim() };
+		return { ok: false, stdout: stripFinalNewline(e.stdout ?? ""), stderr: (e.stderr ?? e.message ?? "").trim() };
 	}
 }
 
@@ -424,10 +455,9 @@ export function shouldIsolateTask(input: {
 export function ignoredArtifacts(dir: string): { ok: boolean; files: string[]; more: number } {
 	const listed = git(dir, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...PROJECT_PATHS, ...DEPENDENCY_PATHSPECS]);
 	if (!listed.ok) return { ok: false, files: [], more: 0 };
-	const all = listed.stdout
-		.split("\0")
-		.map((path) => path.replace(/\/+$/, ""))
-		.filter((path) => Boolean(path) && !path.split("/").includes("node_modules") && existsSync(join(dir, path)))
+	const all = splitNul(listed.stdout)
+		.map((path) => path.replace(/\/+$/, "")) // 目录路径的旧规范化：去掉尾斜线再拼 lstat。
+		.filter((path) => !path.split("/").includes("node_modules") && listedPathMayExist(join(dir, path)))
 		.sort();
 	return { ok: true, files: all.slice(0, IGNORED_DELIVERY_LIMIT), more: Math.max(0, all.length - IGNORED_DELIVERY_LIMIT) };
 }
@@ -522,8 +552,8 @@ export function mergeWorktree(record: WorktreeRecord): {
  * 合并停在半路时这里非空；工作区干净时为空数组，命令跑不通也按「没有」返回。
  */
 function unmergedFiles(root: string): string[] {
-	const listed = git(root, ["diff", "--name-only", "--diff-filter=U"]);
-	return listed.stdout ? listed.stdout.split("\n").filter(Boolean) : [];
+	const listed = git(root, ["diff", "--name-only", "--diff-filter=U", "-z"]);
+	return listed.ok ? splitNul(listed.stdout) : [];
 }
 
 /**
@@ -865,23 +895,18 @@ export function mergeStat(dir: string, base?: string): { summary: string; diff: 
 	return { summary: `改动：\n${clipPreview(summaries.join("\n") || "(没有改动)")}`, diff: clipPreview(patches.join("\n")) };
 }
 
-function splitLines(text: string): string[] {
-	return text
-		.split(/\r?\n/)
-		.map((line) => line.trim().replaceAll("\\", "/"))
-		.filter(Boolean);
-}
-
 /** 列出目录下相对 baseRef（默认 HEAD）的所有实际改动及未跟踪文件，自动排除 Steward 状态目录。 */
 export function listChangedFiles(dir: string, baseRef?: string): string[] {
 	const found = new Set<string>();
-	const diff = git(dir, ["diff", "--name-only", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
+	// 一律 `-z`：不带 NUL 时 Git 会把 `中文.ts` 转义成 `"\\344\\270\\255..."` 并加引号，
+	// 按行切再 trim 还会吞掉 ` leading.js ` 的前后空格。
+	const diff = git(dir, ["diff", "--name-only", "-z", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
 	if (diff.ok && diff.stdout) {
-		for (const file of splitLines(diff.stdout)) found.add(file);
+		for (const file of splitNul(diff.stdout)) found.add(file);
 	}
-	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "--", ...PROJECT_PATHS]);
+	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
 	if (untracked.ok && untracked.stdout) {
-		for (const file of splitLines(untracked.stdout)) found.add(file);
+		for (const file of splitNul(untracked.stdout)) found.add(file);
 	}
 	return [...found].sort((a, b) => a.localeCompare(b));
 }
@@ -906,9 +931,9 @@ export function diffWorkingTreeSnapshot(dir: string, before: WorkingTreeSnapshot
 	const changed = new Set<string>();
 	const afterHead = git(dir, ["rev-parse", "HEAD"]);
 	if (before.head && afterHead.ok && afterHead.stdout && before.head !== afterHead.stdout) {
-		const committed = git(dir, ["diff", "--name-only", before.head, afterHead.stdout, "--", ...PROJECT_PATHS]);
+		const committed = git(dir, ["diff", "--name-only", "-z", before.head, afterHead.stdout, "--", ...PROJECT_PATHS]);
 		if (committed.ok && committed.stdout) {
-			for (const file of splitLines(committed.stdout)) changed.add(file);
+			for (const file of splitNul(committed.stdout)) changed.add(file);
 		}
 	}
 	for (const file of listChangedFiles(dir)) {

@@ -4,9 +4,11 @@ import {
 } from "node:child_process";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -174,6 +176,120 @@ await check("worktree：子目录 cwd 下的嵌套 Steward 状态不进入改动
 		// 已跟踪的嵌套状态在主目录回到基线内容：pathspec 只影响后续 add/commit，不重写已有历史。
 		for (const file of trackedNested) assert(readFileSync(join(dir, file), "utf8") === "baseline tracked state\n", `主目录 ${file} 应保留基线内容`);
 		assert(!wt.git(dir, ["status", "--porcelain", "--", ...nested]).stdout, "主目录不该因嵌套状态产生待提交改动");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：中文与含前后空格的文件名在变更回执里不失真", () => {
+	const dir = freshRepo("wt-path-fidelity");
+	try {
+		const trackedChinese = "中文.ts";
+		const trackedSpaced = " 已跟踪.js ";
+		for (const file of [trackedChinese, trackedSpaced]) writeFileSync(join(dir, file), "const 值 = 0;\n");
+		writeFileSync(join(dir, ".gitignore"), "dist/\n\\ ignored.txt\\ \n");
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-q", "-m", "path fixtures"], false);
+
+		const record = wt.createWorktree({ root: dir, taskId: "t-path-fidelity" });
+		const untrackedSpaced = " leading.js ";
+		const untrackedChinese = "新增.ts";
+		for (const file of [trackedChinese, trackedSpaced]) writeFileSync(join(record.path, file), "改过\n");
+		for (const file of [untrackedSpaced, untrackedChinese]) writeFileSync(join(record.path, file), "新增\n");
+
+		const listed = wt.listChangedFiles(record.path);
+		const expected = [trackedChinese, trackedSpaced, untrackedSpaced, untrackedChinese];
+		for (const file of expected) assert(listed.includes(file), `变更回执应原样保留 ${JSON.stringify(file)}：${JSON.stringify(listed)}`);
+		assert(!listed.some((file) => file.includes('"') || /\\[0-7]{3}/.test(file)), `不该出现 Git 八进制转义：${JSON.stringify(listed)}`);
+
+		// 已提交路径（diff baseCommit..HEAD）同样不能失真。
+		wt.git(record.path, ["add", "-A"], false);
+		wt.git(record.path, ["commit", "-q", "-m", "交付"], false);
+		const committed = wt.listChangedFiles(record.path, record.baseCommit);
+		for (const file of expected) assert(committed.includes(file), `已提交回执应原样保留 ${JSON.stringify(file)}：${JSON.stringify(committed)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：带前导空格的被忽略交付物必须被认出并保留现场", () => {
+	const dir = freshRepo("wt-ignored-space");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "\\ ignored.txt\\ \n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-q", "-m", "ignore leading-space delivery"], false);
+		const record = wt.createWorktree({ root: dir, taskId: "t-ignored-space" });
+		const ignoredName = " ignored.txt ";
+		// 只放这一份被忽略交付物：`ls-files -z` 的第一条就带前导空格，trim 会把它吃掉。
+		writeFileSync(join(record.path, ignoredName), "交付物\n");
+		try {
+			const artifacts = wt.ignoredArtifacts(record.path);
+			assert(artifacts.ok, `检测应成功：${JSON.stringify(artifacts)}`);
+			assert(artifacts.files.includes(ignoredName), `应原样认出前导空格交付物：${JSON.stringify(artifacts)}`);
+			assert(wt.shouldKeepWorktree(artifacts), "有被忽略交付物时必须保留现场");
+			const validity = wt.inspectWorktreeValidity(record);
+			assert(validity.valid, `清理判据必须保留现场：${JSON.stringify(validity)}`);
+			const merged = wt.mergeWorktree(record);
+			assert(merged.ok, `空提交的合并应成功：${JSON.stringify(merged)}`);
+			assert(merged.ignoredOk && merged.ignored?.includes(ignoredName), `合并回执应点名交付物：${JSON.stringify(merged)}`);
+			assert(existsSync(join(record.path, ignoredName)), "交付物必须仍可读取");
+		} finally {
+			wt.removeWorktree(record, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：被忽略的断链交付物按目录项本身保留现场", () => {
+	const dir = freshRepo("wt-ignored-dangling");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "release-link\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-q", "-m", "ignore dangling delivery"], false);
+		const record = wt.createWorktree({ root: dir, taskId: "t-ignored-dangling" });
+		const linkName = "release-link";
+		const linkPath = join(record.path, linkName);
+		// 断链：链接本身存在，目标不存在。follow 的 existsSync 会说不存在。
+		symlinkSync("missing-target", linkPath);
+		try {
+			assert(!existsSync(linkPath), "前置：断链目标不存在，existsSync 必须为 false");
+			assert(lstatSync(linkPath).isSymbolicLink(), "前置：目录项本身是一条符号链接");
+			const artifacts = wt.ignoredArtifacts(record.path);
+			assert(artifacts.ok, `检测应成功：${JSON.stringify(artifacts)}`);
+			assert(artifacts.files.includes(linkName), `断链也是被忽略交付物，必须点名：${JSON.stringify(artifacts)}`);
+			assert(wt.shouldKeepWorktree(artifacts), "断链交付物也必须保留现场");
+			const validity = wt.inspectWorktreeValidity(record);
+			assert(validity.valid, `断链交付物不能被判成空目录：${JSON.stringify(validity)}`);
+			const merged = wt.mergeWorktree(record);
+			assert(merged.ok, `空提交的合并应成功：${JSON.stringify(merged)}`);
+			assert(merged.ignoredOk && merged.ignored?.includes(linkName), `合并回执应点名断链：${JSON.stringify(merged)}`);
+			assert(lstatSync(linkPath).isSymbolicLink(), "清理前断链必须原样保留");
+		} finally {
+			wt.removeWorktree(record, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：主目录快照对比保留中文与空格路径", () => {
+	const dir = freshRepo("wt-snapshot-paths");
+	try {
+		const before = wt.snapshotWorkingTree(dir);
+		const committed = ["中文.ts", " 带空格.js "];
+		for (const file of committed) writeFileSync(join(dir, file), "x\n");
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-q", "-m", "新增"], false);
+		const after = wt.diffWorkingTreeSnapshot(dir, before);
+		for (const file of committed) assert(after.includes(file), `快照对比应保留已提交路径 ${JSON.stringify(file)}：${JSON.stringify(after)}`);
+
+		const mid = wt.snapshotWorkingTree(dir);
+		const uncommitted = " 未提交.ts ";
+		writeFileSync(join(dir, uncommitted), "y\n");
+		const delta = wt.diffWorkingTreeSnapshot(dir, mid);
+		assert(delta.includes(uncommitted), `快照对比应保留未提交路径：${JSON.stringify(delta)}`);
+		assert(!delta.some((file) => file.includes('"')), `快照对比不该出现转义引号：${JSON.stringify(delta)}`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
