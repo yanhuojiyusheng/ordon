@@ -599,6 +599,176 @@ await check("指标：/steward cost 默认展示 boss 与成员缓存命中率�
 	runtime.stop();
 });
 
+await check("指标：纯文本成本视图在只有历史任务指标时仍展示统计与明细", async () => {
+	const { renderCostReport } = await load("workflow/metrics.js");
+	const record = {
+		version: 1,
+		taskId: "t-orphan",
+		member: "w9",
+		codename: "阿九",
+		role: "worker",
+		department: "",
+		status: "done",
+		startedAt: 1000,
+		finishedAt: 3000,
+		durationMs: 2000,
+		usage: { input: 100, output: 50, cacheRead: 200, cacheWrite: 0, total: 350 },
+		cost: 0.01,
+		worktree: false,
+		retries: 0,
+	};
+	const base = renderCostReport({ members: [], metrics: [record] });
+	assert(
+		base.length === 1 && base[0].includes("任务统计") && base[0].includes("共 1 项"),
+		`没有 boss / 成员行但有历史指标时仍应输出任务统计：${JSON.stringify(base)}`,
+	);
+	const detail = renderCostReport({ members: [], metrics: [record], detail: true });
+	const detailText = detail.join("\n");
+	assert(detail.length > 1 && detailText.includes("按角色汇总"), `detail 应输出角色汇总：${detailText}`);
+	assert(detailText.includes("最近任务") && detailText.includes("t-orphan") && detailText.includes("350 tok"), `detail 应输出任务明细与 token：${detailText}`);
+});
+
+await check("用量：前台多会话交替同步只补各自增量，回访旧会话与重载不重复累计", async () => {
+	const { StewardRuntime, freshProject } = await import("./lib/context.mjs");
+	const { readFileSync, writeFileSync, rmSync } = await import("node:fs");
+	const { dir } = freshProject("boss-usage-alternate");
+	const snapshot = (total) => ({
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total },
+		cost: total / 10_000,
+	});
+	const a = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const b = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+
+	const firstA = a.syncBossUsage("sess-a", snapshot(100));
+	assert(firstA?.usage.total === 100 && Math.abs(firstA.cost - 0.01) < 1e-9, `A 首次应记 100 tok / $0.01：${JSON.stringify(firstA)}`);
+	const firstB = b.syncBossUsage("sess-b", snapshot(200));
+	assert(firstB?.usage.total === 300 && Math.abs(firstB.cost - 0.03) < 1e-9, `B 首次应累计到 300 tok / $0.03：${JSON.stringify(firstB)}`);
+
+	// 回到已记录过的 A：只补 25 tok / $0.0025，而不是把 A 的 125 再整段计入。
+	const revisitA = a.syncBossUsage("sess-a", snapshot(125));
+	assert(
+		revisitA?.usage.total === 325 && Math.abs(revisitA.cost - 0.0325) < 1e-9,
+		`回访旧会话应只补增量（期望 325 tok / $0.0325）：${JSON.stringify(revisitA)}`,
+	);
+	// 同会话统计无新增时不得重复计数。
+	const sameA = a.syncBossUsage("sess-a", snapshot(125));
+	assert(sameA?.usage.total === 325 && Math.abs(sameA.cost - 0.0325) < 1e-9, `同会话无新增不得重复计数：${JSON.stringify(sameA)}`);
+
+	// 重载后（新 StewardRuntime）回访已记录会话仍只补增量。
+	const reloaded = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const reloadA = reloaded.syncBossUsage("sess-a", snapshot(125));
+	assert(reloadA?.usage.total === 325 && Math.abs(reloadA.cost - 0.0325) < 1e-9, `重载后回访 A 不应重复累计：${JSON.stringify(reloadA)}`);
+	const growB = reloaded.syncBossUsage("sess-b", snapshot(260));
+	assert(
+		growB?.usage.total === 385 && Math.abs(growB.cost - 0.0385) < 1e-9,
+		`重载后 B 增长 60 应只补增量（期望 385 tok / $0.0385）：${JSON.stringify(growB)}`,
+	);
+
+	// 兼容旧 team.json：直接写一份旧形态夹具（没有 bossSessions，只有最近一条 bossSession 水位线）。
+	// 旧实现回到 sess-old 时会把它的 150 整段再加一遍（275），新实现只补 25。
+	const legacyProject = freshProject("boss-usage-legacy");
+	const legacyUsage = { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, total: 100 };
+	writeFileSync(
+		legacyProject.paths.team,
+		JSON.stringify({
+			version: 1,
+			createdAt: new Date().toISOString(),
+			root: legacyProject.dir,
+			departments: [],
+			members: {},
+			bossUsage: legacyUsage,
+			bossCost: 0.01,
+			bossSession: { id: "sess-old", usage: legacyUsage, cost: 0.01 },
+		}),
+	);
+	const legacyRuntime = new StewardRuntime({ cwd: legacyProject.dir, deliverToBoss: () => {} });
+	const oldSame = legacyRuntime.syncBossUsage("sess-old", snapshot(125));
+	assert(oldSame?.usage.total === 125 && Math.abs(oldSame.cost - 0.0125) < 1e-9, `旧水位线上同会话只补 25（期望 125 tok / $0.0125）：${JSON.stringify(oldSame)}`);
+	const oldOther = legacyRuntime.syncBossUsage("sess-new", snapshot(50));
+	assert(oldOther?.usage.total === 175 && Math.abs(oldOther.cost - 0.0175) < 1e-9, `旧夹具上的新会话整段计入（期望 175 tok / $0.0175）：${JSON.stringify(oldOther)}`);
+	const oldBack = legacyRuntime.syncBossUsage("sess-old", snapshot(150));
+	assert(
+		oldBack?.usage.total === 200 && Math.abs(oldBack.cost - 0.02) < 1e-9,
+		`回访旧夹具里的 sess-old 只补 25（期望 200 tok / $0.02）：${JSON.stringify(oldBack)}`,
+	);
+	const savedLegacy = JSON.parse(readFileSync(legacyProject.paths.team, "utf8"));
+	assert(
+		savedLegacy.bossSessions?.["sess-old"]?.usage.total === 150 && savedLegacy.bossSessions?.["sess-new"]?.usage.total === 50,
+		`旧夹具升级后应写出两条会话水位线：${JSON.stringify(savedLegacy.bossSessions)}`,
+	);
+	assert(
+		savedLegacy.bossSession?.id === "sess-old" && savedLegacy.bossSession?.usage.total === 150,
+		`旧字段 bossSession 继续保留最近水位线，旧版本回读不失真：${JSON.stringify(savedLegacy.bossSession)}`,
+	);
+
+	a.stop();
+	b.stop();
+	reloaded.stop();
+	legacyRuntime.stop();
+	rmSync(legacyProject.dir, { recursive: true, force: true });
+});
+
+await check("用量：扩展入口对没有 session file 的内存前台也按真实会话 ID 分账", async () => {
+	const { StewardRuntime, freshProject } = await import("./lib/context.mjs");
+	const { readFileSync, rmSync } = await import("node:fs");
+	const install = (await load("extension/steward.js")).default;
+	const { dir, paths } = freshProject("boss-usage-memory");
+	const handlers = new Map();
+	const pi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: () => {},
+		registerShortcut: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => true,
+	};
+	// 扩展内部的运行时只在命令/工具路径创建，patch start 抓实例。
+	const originalStart = StewardRuntime.prototype.start;
+	let started;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started = this;
+		return originalStart.apply(this, args);
+	};
+	const turnMessage = (total) => ({
+		role: "assistant",
+		content: [{ type: "text", text: "hi" }],
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total, cost: { total: total / 10_000 } },
+	});
+	// 内存会话：有 getSessionId，没有 session file。
+	const ctxFor = (sessionId, total) => ({
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c, t) => t } },
+		sessionManager: { getEntries: () => [{ type: "message", message: turnMessage(total) }], getSessionId: () => sessionId, getSessionFile: () => undefined },
+	});
+	const endTurn = async (sessionId, total) => {
+		await handlers.get("message_end")({ message: turnMessage(total) }, ctxFor(sessionId, total));
+	};
+	try {
+		install(pi);
+		await handlers.get("session_start")({ reason: "startup" }, ctxFor("mem-a", 0));
+		await handlers.get("cmd:steward")("status", ctxFor("mem-a", 0));
+		assert(started, "应能拿到扩展内部的运行时");
+		await endTurn("mem-a", 100);
+		await endTurn("mem-b", 200);
+		await endTurn("mem-a", 125);
+		await endTurn("mem-b", 260);
+		const saved = JSON.parse(readFileSync(paths.team, "utf8"));
+		assert(
+			saved.bossUsage?.total === 385 && Math.abs((saved.bossCost ?? 0) - 0.0385) < 1e-9,
+			`两段内存会话交替增长应累计到 385 tok / $0.0385：${JSON.stringify({ usage: saved.bossUsage, cost: saved.bossCost })}`,
+		);
+		assert(
+			saved.bossSessions?.["mem-a"]?.usage.total === 125 && saved.bossSessions?.["mem-b"]?.usage.total === 260,
+			`内存会话应按真实 ID 分账：${JSON.stringify(saved.bossSessions)}`,
+		);
+	} finally {
+		StewardRuntime.prototype.start = originalStart;
+		started?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("指标：summarizeTaskMetrics 按 taskId 聚合多次返工轮次，已 report(done) 的任务回退计为 done", async () => {
 	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = await import("./lib/context.mjs");
 	const { summarizeTaskMetrics } = await load("workflow/metrics.js");

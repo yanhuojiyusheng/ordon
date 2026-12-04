@@ -12,10 +12,11 @@ import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireReque
 import { authorize, locate } from "../team/authz.js";
 import { alignDepartments, membersOf, migrateDirect, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
-import { ensureDirs, expireRecalls, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard } from "../team/team.js";
+import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard } from "../team/team.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
+	maxUsage,
 	type Member,
 	type MemberCost,
 	type MemberStatus,
@@ -1969,10 +1970,9 @@ export class StewardRuntime {
 
 		const incoming = normalizeUsage(sessionStats.usage);
 		const incomingCost = Number.isFinite(sessionStats.cost) && sessionStats.cost >= 0 ? sessionStats.cost : 0;
-		const existingSession = this.team.bossSession;
+		const existingSession = this.team.bossSessions?.[sessionKey];
 		if (
 			existingSession &&
-			existingSession.id === sessionKey &&
 			existingSession.usage.total === incoming.total &&
 			existingSession.usage.input === incoming.input &&
 			existingSession.usage.output === incoming.output &&
@@ -1989,23 +1989,29 @@ export class StewardRuntime {
 			const team = loadTeam(this.paths);
 			const prevTotal = normalizeUsage(team.bossUsage);
 			const prevCost = team.bossCost ?? 0;
-			const wm = team.bossSession;
+			const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
+			// 兼容旧 team.json：旧版只保留最近一个会话的水位线，先并进会话表。
+			const legacy = team.bossSession;
+			if (legacy && !sessions[legacy.id]) sessions[legacy.id] = legacy;
+			const wm = sessions[sessionKey];
 
-			let nextUsage: MemberUsage;
-			let nextCost: number;
-			if (wm && wm.id === sessionKey && incoming.total >= wm.usage.total) {
-				const delta = usageDelta(wm.usage, incoming);
-				const costDelta = Math.max(0, incomingCost - wm.cost);
-				nextUsage = StewardRuntime.sumUsage(prevTotal, delta);
-				nextCost = prevCost + costDelta;
-			} else {
-				nextUsage = StewardRuntime.sumUsage(prevTotal, incoming);
-				nextCost = prevCost + incomingCost;
-			}
+			// 已有水位线（含回访的旧会话）只补增量；新会话才整段计入。
+			const delta = wm ? usageDelta(wm.usage, incoming) : incoming;
+			const costDelta = wm ? Math.max(0, incomingCost - wm.cost) : incomingCost;
+			const nextUsage = StewardRuntime.sumUsage(prevTotal, delta);
+			const nextCost = prevCost + costDelta;
+			// 水位线逐项取最大值：会话统计回退或重载时不会重复累计，也不会因回退后再增长而重复补。
+			const watermark = {
+				id: sessionKey,
+				usage: maxUsage(wm?.usage, incoming),
+				cost: Math.max(wm?.cost ?? 0, incomingCost),
+			};
+			sessions[sessionKey] = watermark;
 
 			team.bossUsage = nextUsage;
 			team.bossCost = nextCost;
-			team.bossSession = { id: sessionKey, usage: incoming, cost: incomingCost };
+			team.bossSession = watermark;
+			team.bossSessions = sessions;
 			saveTeamNow(this.paths, team);
 			return team;
 		});

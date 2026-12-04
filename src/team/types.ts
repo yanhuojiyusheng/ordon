@@ -118,6 +118,8 @@ export interface Team {
 	bossCost?: MemberCost;
 	/** 前台 boss 当前会话已计入累计的水位线。 */
 	bossSession?: { id: string; usage: MemberUsage; cost: MemberCost };
+	/** 前台 boss 各会话的水位线（按真实 sessionId 分账，回访只补增量）。 */
+	bossSessions?: Record<string, { id: string; usage: MemberUsage; cost: MemberCost }>;
 	/** 前台 boss 历史累计活跃运行时长（毫秒，跨重启/reload/pause 持续留存）。 */
 	bossActiveMs?: number;
 	/** 前台 boss 最近一次活跃或结算时间戳（epoch ms），重启后空闲计时不归零。 */
@@ -207,6 +209,22 @@ export type MemberCost = number;
 /** 零值，用作累计起点。 */
 export const ZERO_USAGE: MemberUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 export const ZERO_COST: MemberCost = 0;
+
+/**
+ * 逐项取两次用量快照的最大值。
+ *
+ * 会话水位线只能进不能退：前台统计偶发回退（重载、切树）后再增长时，
+ * 按最大值推进才不会把已经计过的量再补一遍。
+ */
+export function maxUsage(a: MemberUsage | undefined, b: MemberUsage | undefined): MemberUsage {
+	return {
+		input: Math.max(a?.input ?? 0, b?.input ?? 0),
+		output: Math.max(a?.output ?? 0, b?.output ?? 0),
+		cacheRead: Math.max(a?.cacheRead ?? 0, b?.cacheRead ?? 0),
+		cacheWrite: Math.max(a?.cacheWrite ?? 0, b?.cacheWrite ?? 0),
+		total: Math.max(a?.total ?? 0, b?.total ?? 0),
+	};
+}
 
 export interface StewardConfig {
 	/** Sessions hosted per rack process. */

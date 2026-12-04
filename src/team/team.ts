@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { alignDepartments } from "./department.js";
-import { isStaffRole, isThinkingLevel, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
+import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
 /** team.json 结构不合法时抛出。 */
 export class TeamError extends Error {
@@ -74,7 +74,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * （T-02z 的 `locateMember` 就是这么把真部长降成 worker 的）。
  * 只换容器，不去逐个调用点补 `Object.hasOwn` —— 后者漏一处就漏一处。
  */
-function bareRecord<T>(source: Record<string, T> | undefined): Record<string, T> {
+export function bareRecord<T>(source: Record<string, T> | undefined): Record<string, T> {
 	return Object.assign(Object.create(null) as Record<string, T>, source ?? {});
 }
 
@@ -261,6 +261,19 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		if (bsUsage) bossSession = { id: raw.bossSession.id, usage: bsUsage, cost: bsCost };
 	}
 
+	let bossSessions: Team["bossSessions"];
+	if (isRecord(raw.bossSessions)) {
+		const parsed: NonNullable<Team["bossSessions"]> = bareRecord(undefined);
+		for (const [id, value] of Object.entries(raw.bossSessions)) {
+			if (!id || !isRecord(value)) continue;
+			const usage = parseUsage(value.usage);
+			if (!usage) continue;
+			const cost = typeof value.cost === "number" && Number.isFinite(value.cost) ? value.cost : 0;
+			parsed[id] = { id, usage, cost };
+		}
+		if (Object.keys(parsed).length > 0) bossSessions = parsed;
+	}
+
 	const bossActiveMs =
 		typeof raw.bossActiveMs === "number" && Number.isFinite(raw.bossActiveMs) && raw.bossActiveMs >= 0
 			? raw.bossActiveMs
@@ -280,6 +293,7 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		...(bossUsage ? { bossUsage } : {}),
 		...(bossCost !== undefined ? { bossCost } : {}),
 		...(bossSession ? { bossSession } : {}),
+		...(bossSessions ? { bossSessions } : {}),
 		...(bossActiveMs !== undefined ? { bossActiveMs } : {}),
 		...(bossLastEventAt !== undefined ? { bossLastEventAt } : {}),
 	};
@@ -399,6 +413,30 @@ export function saveTeamNow(paths: StewardPaths, team: Team): void {
 	writeJsonAtomic(paths.team, team);
 }
 
+type BossSession = NonNullable<Team["bossSession"]>;
+
+/** 合并各会话水位线：同名会话逐项取最大值，保证累计用量单调不丢增量。 */
+function mergeBossSessions(
+	...sources: (Record<string, BossSession> | undefined)[]
+): Record<string, BossSession> | undefined {
+	const out = bareRecord<BossSession>(undefined);
+	for (const source of sources) {
+		for (const [id, entry] of Object.entries(source ?? {})) {
+			const prev = out[id];
+			if (!prev) {
+				out[id] = { id, usage: { ...entry.usage }, cost: entry.cost };
+				continue;
+			}
+			out[id] = {
+				id,
+				usage: maxUsage(prev.usage, entry.usage),
+				cost: Math.max(prev.cost, entry.cost),
+			};
+		}
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** 已知身份的角色和在岗状态由最新版本决定，旧快照可以补充独立新增的成员。 */
 export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	const revision = Math.max(memory.revision ?? 0, disk?.revision ?? 0) + 1;
@@ -442,6 +480,11 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	const bestBossCost = Math.max(current.bossCost ?? 0, older?.bossCost ?? 0);
 	const bestBossSession =
 		(older?.bossUsage?.total ?? 0) > (current.bossUsage?.total ?? 0) ? older?.bossSession : (current.bossSession ?? older?.bossSession);
+	const bossSessions = mergeBossSessions(
+		current.bossSessions,
+		older?.bossSessions,
+		bestBossSession ? { [bestBossSession.id]: bestBossSession } : undefined,
+	);
 	const bestBossActiveMs = Math.max(current.bossActiveMs ?? 0, older?.bossActiveMs ?? 0);
 	const bestBossLastEventAt = Math.max(current.bossLastEventAt ?? 0, older?.bossLastEventAt ?? 0);
 	const next: Team = {
@@ -454,6 +497,7 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 		...(bestBossUsage ? { bossUsage: bestBossUsage } : {}),
 		...(bestBossCost > 0 || current.bossCost !== undefined ? { bossCost: bestBossCost } : {}),
 		...(bestBossSession ? { bossSession: bestBossSession } : {}),
+		...(bossSessions ? { bossSessions } : {}),
 		...(bestBossActiveMs > 0 ? { bossActiveMs: bestBossActiveMs } : {}),
 		...(bestBossLastEventAt > 0 ? { bossLastEventAt: bestBossLastEventAt } : {}),
 	};

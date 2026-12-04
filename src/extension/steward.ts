@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { agentFile, legacyLogFile, stewardPaths } from "../project/paths.js";
+import { liveSessionId } from "./session-id.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
@@ -327,7 +328,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			}
 			const rows = runtime.costReport();
 			const rawBoss = extractSessionUsage(ctx.sessionManager?.getEntries?.());
-			const sid = ctx.sessionManager?.getSessionFile?.() ? ctx.sessionManager.getSessionId?.() : undefined;
+			const sid = liveSessionId(ctx);
 			const boss = runtime.syncBossUsage ? runtime.syncBossUsage(sid, rawBoss) : rawBoss;
 			const metrics = runtime.taskMetrics?.() ?? [];
 			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail });
@@ -500,7 +501,7 @@ export default function (pi: ExtensionAPI) {
 	const resolveBossUsage = (ctxOverride?: ExtensionContext) => {
 		const target = ctxOverride ?? lastCtx;
 		const raw = extractSessionUsage(target?.sessionManager?.getEntries?.());
-		const sid = target ? savedSessionId(target) : runtimeSessionId;
+		const sid = liveSessionId(target) ?? runtimeSessionId;
 		return runtime ? runtime.syncBossUsage(sid, raw) : raw;
 	};
 
@@ -1094,8 +1095,8 @@ export default function (pi: ExtensionAPI) {
 		if (event.message.role === "assistant") {
 			lastCtx = ctx;
 			const raw = extractSessionUsage(ctx.sessionManager?.getEntries?.());
-			runtime?.syncBossUsage(savedSessionId(ctx), raw);
-			const sid = ctx?.sessionManager?.getSessionId?.();
+			const sid = liveSessionId(ctx);
+			runtime?.syncBossUsage(sid, raw);
 			const trace = bossTrace.onAssistantMessageEnd(event.message, {
 				sessionId: sid,
 				thinkingLevel: bossModelOf(ctx).thinkingLevel,

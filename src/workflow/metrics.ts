@@ -372,7 +372,9 @@ export function renderCostReport(input: {
 		lines.push(`${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}  ${cache}${model}`);
 	}
 
-	if (lines.length === 0) return [];
+	// 即使没有 boss / 成员行，只要历史任务指标可用，也要输出统计而不是直接返回空。
+	const summary = summarizeTaskMetrics(input.metrics);
+	if (lines.length === 0 && summary.totalTasks === 0) return [];
 
 	if (lines.length > 1 || input.boss) {
 		lines.push(
@@ -380,7 +382,6 @@ export function renderCostReport(input: {
 		);
 	}
 
-	const summary = summarizeTaskMetrics(input.metrics);
 	if (summary.totalTasks > 0) {
 		const rate = summary.successRate !== undefined ? `${(summary.successRate * 100).toFixed(0)}%` : "-";
 		const avg = summary.avgDurationMs !== undefined ? formatDuration(summary.avgDurationMs) : "-";
