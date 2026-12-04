@@ -109,8 +109,8 @@ await check("crash-log：extractErrorHeadline 精准抽取报错首行，/stewar
 	}
 });
 
-await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日志并清掉半行缓冲", async () => {
-	const { RackPool } = hostModule;
+await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日志、清掉半行缓冲且不重复报死", async () => {
+	const { RackPool, RackProcess } = hostModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crashlog-"));
 	const logPath = join(dir, "global-crash.log");
 	const prevEnv = process.env.PI_STEWARD_CRASH_LOG;
@@ -151,6 +151,42 @@ await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局
 			&& logged.includes(`cwd: ${dir}`),
 			`全局崩溃日志应完整保留 stderr 与项目路径：\n${logged}`,
 		);
+
+		// R-04a：同一代进程存活期内重复「内部自杀报死」只认第一次。
+		const waitChildChange = async (prev) => {
+			const deadline = Date.now() + 5_000;
+			while (Date.now() < deadline) {
+				if (rack.child && rack.child !== prev) return;
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			throw new Error("等待 rack 重拉超时");
+		};
+		const dedupeA = [];
+		rack.onCrash((reason) => dedupeA.push(reason));
+		rack.reportCrashBeforeDeath("rack-dup");
+		rack.reportCrashBeforeDeath("rack-dup");
+		assert(dedupeA.length === 1, `child 存活期重复报死只应报一次：${JSON.stringify(dedupeA)}`);
+		const generationA = rack.child;
+		await waitChildChange(generationA);
+		// 同一代进程被杀后 exit 派发：`announced` 认准它，不能再补报第二遍。
+		assert(dedupeA.length === 1, `exit 处理器不得为已报过的崩溃补报：${JSON.stringify(dedupeA)}`);
+
+		// R-04b：连续两次 killRack 命中同一代进程，也只能报一次崩溃。
+		const dedupeB = [];
+		rack.onCrash((reason) => dedupeB.push(reason));
+		const generationB = rack.child;
+		pool.killRack("w1");
+		pool.killRack("w1");
+		assert(dedupeB.length === 1, `连续两次 killRack 只应报一次崩溃：${JSON.stringify(dedupeB)}`);
+		await waitChildChange(generationB);
+		assert(dedupeB.length === 1, `同一代崩溃不得被 exit 处理器再报一次：${JSON.stringify(dedupeB)}`);
+
+		// R-04c：settle() 已把 child/announced 一起清空（进程已退出），再报死不能补发崩溃通知。
+		const settled = new RackProcess("rack-settled", dir);
+		const settledCrashes = [];
+		settled.onCrash((reason) => settledCrashes.push(reason));
+		settled.reportCrashBeforeDeath("rack-settled");
+		assert(settledCrashes.length === 0, `进程已退出后再报死不该补发崩溃：${JSON.stringify(settledCrashes)}`);
 	} finally {
 		pool.shutdown();
 		if (prevEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;

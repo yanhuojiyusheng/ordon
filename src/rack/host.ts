@@ -723,7 +723,9 @@ export class RackProcess {
 		// 还没退出（SIGKILL 到 exit 事件之间），第二次进来会把 `announced` 重新赋成
 		// 同一个 child、再报一次 —— 上层于是收到两条一模一样的崩溃通知（R-02x）。
 		// 同一代进程只认第一次：已经认过就直接返回，退出处理器照样靠它吞掉 `exited`。
-		if (this.announced === this.child && this.child !== undefined) return;
+		// 只比 `announced === child`：settle() 会把两者一起清空（进程已退出），
+		// 旧守卫额外要求 `child !== undefined`，清空后再调 killRack 就会补报一次崩溃（R-04）。
+		if (this.announced === this.child) return;
 		this.announced = this.child;
 		this.child?.kill("SIGKILL");
 		this.fireCrash(`rack ${rackName} killed externally`, alive);
