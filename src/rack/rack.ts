@@ -36,6 +36,7 @@ import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
 import { extractTaskGoal } from "../workflow/brief.ts";
+import { clipText } from "../workflow/report.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
@@ -601,7 +602,7 @@ function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: 
 		for (const r of own) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
 			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
-			const short = summary.length > 160 ? `${summary.slice(0, 159)}…` : summary;
+			const short = clipText(summary, 160);
 			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${wt}${formatDiskInlinePlan((r as Record<string, unknown>).plan)} · ${short}`);
 		}
 		sections.push(lines.join("\n"));
@@ -611,7 +612,7 @@ function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: 
 		for (const r of delegated) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
 			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
-			const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
+			const short = clipText(summary, 140);
 			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt}${formatDiskInlinePlan((r as Record<string, unknown>).plan)} · ${short}`);
 		}
 		sections.push(lines.join("\n"));

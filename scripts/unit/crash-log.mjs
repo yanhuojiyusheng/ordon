@@ -95,6 +95,12 @@ await check("crash-log：extractErrorHeadline 精准抽取报错首行，/stewar
 		`应精准抽取 SyntaxError 首行，实际：${headline}`,
 	);
 	assert(extractErrorHeadline("   \n  ") === undefined, "空 stderr 应返回 undefined");
+	// 跨文件回归：排行榜摘要与崩溃日志首行共用 report.ts 的 clipText，切点落在代理对中间时不得留半个 emoji。
+	const wideHeadline = extractErrorHeadline(`Error: ${"a".repeat(171)}😀tail`) ?? "";
+	assert(
+		wideHeadline.length <= 180 && wideHeadline.isWellFormed() && wideHeadline.endsWith("…"),
+		`崩溃首行按预算截断时不得劈半个 emoji，实际：${JSON.stringify(wideHeadline)}`,
+	);
 
 	// 通过环境变量指向临时崩溃日志，验证 /steward logs 查看与 /steward logs clear 清空。
 	const dir = mkdtempSync(join(tmpdir(), "steward-logs-cmd-"));

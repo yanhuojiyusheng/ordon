@@ -1,12 +1,14 @@
 /**
  * 回合级 Token 追踪提取器（纯 TS，零 `.js` 相对运行时依赖）。
  *
- * 刻意只使用类型与纯语法，以便 `src/rack/rack.ts` 在 Node `--experimental-strip-types`
+ * 刻意只使用类型与纯语法，另加一个 `.ts` 后缀导入的 `workflow/report.ts`（同样 strip-types 安全），以便 `src/rack/rack.ts` 在 Node `--experimental-strip-types`
  * 直跑模式与 `tsc` 编译后的前台宿主页之间共用同一套提取、触发归因与 Bili 压缩识别逻辑。
  *
  * 严守 M13 脱敏口径：只提取数值、字符长度、工具名、协作对象与归因标签，
  * 绝不落盘原始消息正文、thinking 原文、shell 命令或工具参数内容。
  */
+
+import { clipText } from "../workflow/report.ts";
 
 export type TokenTraceKind = "turn" | "tool_usage" | "compaction" | "branch_summary" | "side_usage";
 
@@ -185,7 +187,7 @@ function shortMetaString(value: unknown, maxLen = 64): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const trimmed = value.trim();
 	if (!trimmed) return undefined;
-	return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+	return clipText(trimmed, maxLen);
 }
 
 /** 从 pi-ai `Usage` 或兼容结构中提取精确用量与分项费用。 */

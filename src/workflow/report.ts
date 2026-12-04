@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
-import { withPathLock } from "../project/lock.js";
-import type { TaskOutcome } from "../rack/host.js";
+import { withPathLock } from "../project/lock.ts";
+import type { TaskOutcome } from "../rack/host.ts";
 
 /** 生成唯一的任务 ID。 */
 export function makeTaskId(): string {
@@ -16,12 +16,13 @@ export const FACTS_UNCHANGED_MARKER = "（共享事实无变更，沿用本会�
 export const MAX_NOTES_CHARS = 8_000;
 
 /**
- * 把单行文本裁到 `budget` 个字符以内（含末尾省略号）。
+ * 把单行文本裁到 `budget` 个字符以内（默认含末尾省略号）。
  *
- * 切点落在代理对（emoji 等补充平面字符的高低位）中间时退一位再补 `…`，
+ * 切点落在代理对（emoji 等补充平面字符的高低位）中间时退一位再补省略号，
  * 保证输出仍是合法字符串，不会把半个代理项带到提示词里；长度始终不超原预算。
+ * 调用方自己会补「…（详见 …）」提示行时，传 `suffix: ""` 只裁不补，仍按 `budget` 计长。
  */
-export function clipText(text: string, budget: number): string {
+export function clipText(text: string, budget: number, suffix = "…"): string {
 	const limit = Math.max(1, budget);
 	if (text.length <= limit) return text;
 	const keep = limit - 1;
@@ -29,7 +30,7 @@ export function clipText(text: string, budget: number): string {
 	const last = keep > 0 ? cut.charCodeAt(keep - 1) : 0;
 	// 0xd800～0xdbff 是高位代理：它后面那一半已被切掉，这个孤半必须丢弃。
 	if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-	return `${cut}…`;
+	return `${cut}${suffix}`;
 }
 
 /** 生成内容指纹，用于跨任务去重注入。 */
@@ -275,7 +276,7 @@ export function summarizeReceipt(
 ): string {
 	if (error) {
 		const raw = `[task ${taskId} failed] ${error.trim()}`;
-		return raw.length <= limit ? raw : `${raw.slice(0, limit - 1)}…（详见 ${reportFileName}）`;
+		return raw.length <= limit ? raw : `${clipText(raw, limit)}（详见 ${reportFileName}）`;
 	}
 	const trimmed = reply.trim();
 	if (!trimmed) return `(无正文输出，详见 ${reportFileName})`;
@@ -287,5 +288,5 @@ export function summarizeReceipt(
 	if (source.length <= limit) {
 		return `${source}\n…（完整正文见 ${reportFileName}）`;
 	}
-	return `${source.slice(0, limit).trimEnd()}\n…（已摘要，完整正文见 ${reportFileName}）`;
+	return `${clipText(source, limit, "").trimEnd()}\n…（已摘要，完整正文见 ${reportFileName}）`;
 }

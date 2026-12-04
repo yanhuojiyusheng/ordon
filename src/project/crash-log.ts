@@ -1,7 +1,7 @@
 /**
  * 全局崩溃日志（默认 `~/.pi/steward/logs/crash.log`）。
  *
- * 运行时依赖只有 `node:*` 与同样 strip-types 安全的 `lock.ts`：锁模块用 `.ts` 后缀导入，
+ * 运行时依赖只有 `node:*` 与同样 strip-types 安全的 `lock.ts`、`workflow/report.ts`：这两个模块用 `.ts` 后缀导入，
  * 让 `src/rack/rack.ts` 在 Node `--experimental-strip-types` 直跑时也能解析；
  * `tsc` 侧由 `rewriteRelativeImportExtensions` 改写成 `.js`。
  */
@@ -9,6 +9,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { clipText } from "../workflow/report.ts";
 import { tryFileLock } from "./lock.ts";
 
 /** 单份崩溃日志上限（默认 2 MiB）；超出后轮转为 `crash.log.1`，最多保留两份。 */
@@ -83,7 +84,7 @@ export function extractErrorHeadline(stderr: string): string | undefined {
 	const errorPattern = /\b(SyntaxError|TypeError|ReferenceError|RangeError|URIError|EvalError|AggregateError|Error)\b(?:\s*\[[^\]]+\])?:|ERR_[A-Z0-9_]+|FATAL ERROR/i;
 	const matched = lines.find((line) => errorPattern.test(line));
 	const chosen = matched ?? lines.find((line) => !/^at\s+/.test(line) && !/^[~^]+$/.test(line) && !/^Node\.js\s+v/i.test(line)) ?? lines[0]!;
-	return chosen.length > MAX_HEADLINE_CHARS ? `${chosen.slice(0, MAX_HEADLINE_CHARS - 1)}…` : chosen;
+	return clipText(chosen, MAX_HEADLINE_CHARS);
 }
 
 function clipDetail(text: string): string {

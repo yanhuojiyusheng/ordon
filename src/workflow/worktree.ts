@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { clipText } from "./report.js";
 import { shellJoin } from "./readonly.js";
 
 const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
@@ -882,7 +883,7 @@ export function worktreeName(path: string): string {
 const PREVIEW_LIMIT = 4000;
 
 function clipPreview(value: string): string {
-	return value.length <= PREVIEW_LIMIT ? value : `${value.slice(0, PREVIEW_LIMIT)}\n… 预览已截断，完整改动见 worktree。`;
+	return value.length <= PREVIEW_LIMIT ? value : `${clipText(value, PREVIEW_LIMIT, "")}\n… 预览已截断，完整改动见 worktree。`;
 }
 
 /** 分别预览已提交、已暂存、未暂存与未跟踪的内容。 */

@@ -12,7 +12,7 @@ import { buildSharedFact, recordFact } from "./facts.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
 import { appendTaskHistory } from "./task-history.js";
-import { makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
+import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
 	hasVisibleText,
 	messageFrom,
@@ -1258,7 +1258,7 @@ export class TaskController {
 					const ownerLabel = rec.target === "boss" ? "boss" : `${this.host.codenameOf(rec.target)}(${rec.target})`;
 					const age = formatDuration(Math.max(0, now - rec.plan!.updatedAt));
 					const goal = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
-					const shortGoal = goal.length > 80 ? `${goal.slice(0, 79)}…` : goal;
+					const shortGoal = clipText(goal, 80);
 					planBlocks.push(`- ${ownerLabel} · ${rec.taskId}（${age}前更新）· ${shortGoal}`);
 					for (const line of renderPlanTreeLines(rec.plan!, { indent: "  " })) {
 						planBlocks.push(line);
@@ -1273,7 +1273,7 @@ export class TaskController {
 				const bossLines = [`[BOSS TASKS ${bossRecords.length}]`];
 				for (const rec of bossRecords) {
 					const summary = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
-					const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
+					const short = clipText(summary, 140);
 					bossLines.push(`- ${rec.taskId} [${rec.state}]${formatInlinePlan(rec.plan)} · ${short}`);
 				}
 				parts.push(bossLines.join("\n"));
@@ -1322,7 +1322,7 @@ export class TaskController {
 				for (const rec of memberRecords) {
 					const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
 					const summary = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
-					const short = summary.length > 140 ? `${summary.slice(0, 139)}…` : summary;
+					const short = clipText(summary, 140);
 					lines.push(`- ${rec.taskId} [${rec.state}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${wt}${formatInlinePlan(rec.plan)} · ${short}`);
 				}
 				parts.push(lines.join("\n"));

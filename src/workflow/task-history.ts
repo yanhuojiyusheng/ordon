@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
+import { clipText } from "./report.js";
 import type { TaskLifecycleState } from "./inject.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
 
@@ -65,10 +66,9 @@ function sleepSync(ms: number): void {
 	Atomics.wait(retrySleepCell, 0, 0, ms);
 }
 
-function clipText(value: string, maxChars: number): string {
-	const trimmed = value.trim();
-	if (trimmed.length <= maxChars) return trimmed;
-	return `${trimmed.slice(0, Math.max(0, maxChars - 1))}…`;
+/** 历史条目落盘前按预算裁剪：先 trim 再交给代理对安全的 `clipText`（不越预算、不劈半个 emoji）。 */
+function clipHistory(value: string, maxChars: number): string {
+	return clipText(value.trim(), maxChars);
 }
 
 function isValidOutcome(value: unknown): value is TaskHistoryOutcome {
@@ -174,7 +174,7 @@ export function appendTaskHistory(
 	record: TaskHistoryRecord,
 	options: AppendTaskHistoryOptions = {},
 ): void {
-	const summary = record.summary ? clipText(record.summary, MAX_SUMMARY_TEXT) : undefined;
+	const summary = record.summary ? clipHistory(record.summary, MAX_SUMMARY_TEXT) : undefined;
 	const normalized: TaskHistoryRecord = {
 		version: 1,
 		taskId: record.taskId,
@@ -183,7 +183,7 @@ export function appendTaskHistory(
 		target: record.target,
 		targetLabel: record.targetLabel || record.target,
 		department: record.department,
-		text: clipText(record.text, MAX_TASK_TEXT),
+		text: clipHistory(record.text, MAX_TASK_TEXT),
 		outcome: record.outcome,
 		createdAt: record.createdAt,
 		finishedAt: record.finishedAt,
