@@ -438,12 +438,16 @@ export async function handleClearCommand(rest: string[], deps: StewardCommandDep
 			}
 			if (dropped.dropped > 0) droppedNote = `（含 ${dropped.dropped} 项隔离目录/索引）`;
 		}
-		deps.resetAll();
 		const { removed } = wipeStewardState(ctx.cwd);
 		deps.writePlanEntry?.({ task: undefined, bossPlan: null });
 		ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
 	} catch (error) {
 		ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
+	} finally {
+		// `stopAndWait()` 已经把 RackPool 标成 closed，此时再 discard 失败或抛错若直接 return，
+		// runtime 会挂在已关闭的池上（之后任何 /steward 命令都抛 rack pool is closed）。
+		// 复位必须无条件执行：下一轮命令会按需重建 runtime 与 rack 池。
+		deps.resetAll();
 	}
 }
 

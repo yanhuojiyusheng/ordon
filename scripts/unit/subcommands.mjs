@@ -1,4 +1,5 @@
 import {
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -246,7 +247,7 @@ await check("文档口径：审批阈值的三要素与 README 描述一致", as
 	assert(/没有时限|等多久|无时限/.test(readme), "README 要写明审批没有时限");
 });
 
-await check("/steward worktree prune 子命令安全触发清理并汇总提示", async () => {
+await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位", async () => {
 	const called = [];
 	const notes = [];
 	await runStewardCommand("worktree prune", {
@@ -280,6 +281,52 @@ await check("/steward worktree prune 子命令安全触发清理并汇总提示"
 	});
 	assert(called.length === 1 && called[0]?.pruneOrphanBranches === true, `应传 pruneOrphanBranches: true：${JSON.stringify(called)}`);
 	assert(notes.some((n) => n.text.includes("已清理 1 项无效 worktree") && n.level === "info"), `应通知清理结果：${JSON.stringify(notes)}`);
+
+	// R-01：stopAndWait() 已把 RackPool 标成 closed，丢弃隔离目录失败直接 return 也必须 resetAll，
+	// 否则 runtime 留在已关闭的池上，之后任何 /steward 命令都抛 rack pool is closed。
+	const clearDir = mkdtempSync(join(tmpdir(), "steward-clear-force-"));
+	const clearPaths = stewardPaths(clearDir);
+	mkdirSync(join(clearPaths.root, "worktrees", "t-1"), { recursive: true });
+	const clearNotes = [];
+	let resets = 0;
+	let stops = 0;
+	try {
+		await runStewardCommand("clear --force", {
+			runtime: {
+				members: () => [],
+				lines: () => [],
+				costReport: () => [],
+				focus: undefined,
+				focusOn: () => ({ ok: true, who: "boss" }),
+				config: { bossDelivery: "auto" },
+				paths: clearPaths,
+				blockedByDraft: () => undefined,
+				getTaskText: () => "当前没有活跃的执行计划。",
+				setTask: () => {},
+				hire: async () => ({ ok: true, message: "" }),
+				fire: async () => ({ ok: true, message: "" }),
+				worktreeList: () => [],
+				inspectWorktree: () => ({ ok: false, message: "" }),
+				mergeWorktree: () => ({ ok: false, message: "" }),
+				discardWorktree: () => ({ ok: false, message: "" }),
+				discardAllWorktrees: () => ({ ok: false, dropped: 0, failed: ["t-1"], message: "隔离目录被占用" }),
+				stopAndWait: async () => {
+					stops += 1;
+				},
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: clearDir, ui: { notify: (text, level) => clearNotes.push({ text, level }), confirm: async () => true } },
+			resetAll: () => {
+				resets += 1;
+			},
+			reviewPendingHire: async () => {},
+		});
+		assert(stops === 1, `应先 stopAndWait 一次：${stops}`);
+		assert(clearNotes.some((n) => n.text.includes("清理失败") && n.level === "error"), `丢弃失败应提示错误：${JSON.stringify(clearNotes)}`);
+		assert(resets === 1, `stopAndWait 之后丢弃失败也必须 resetAll，实际 ${resets} 次（runtime 会留在已关闭的 rack 池上）`);
+	} finally {
+		rmSync(clearDir, { recursive: true, force: true });
+	}
 });
 
 await check("unit runner：支持按功能域筛选并准确对账条数，未知域直接失败", async () => {
