@@ -173,7 +173,7 @@ Current: t-abc1 [active · from user]
 
 ## 共享黑板与长驻成员上下文
 
-- `.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；连同个人笔记与共享事实统一由 `buildMemberState()` 注入成员的 `[STEWARD ACTIVE]` 动态状态块（`[BOARD]` / `[NOTES]` / `[FACTS]` / `[TASKS]`），经 `LiveContext` 单块尾部锚定并采用统一的双层 `scope` / `lazyScope` 搭便车重锚策略：成员自身任务/笔记/角色部门变动立刻重锚，同事列表与全局黑板变动标脏后随压缩、4.5 分钟缓存 TTL 过期、下次强一致重锚或 33 轮漂移兜底刷新（不再向派活正文重复拼接 `<steward-*>` XML 标签，也不再因改黑板/招新人广播打断在途工具链缓存；`/steward compact`、显式压缩或切分支后自动重锚）。
+- `.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；连同个人笔记与共享事实统一由 `buildMemberState()` 注入成员的 `[STEWARD ACTIVE]` 动态状态块（`[CWD]` / `[TEAM]` / `[BOARD]` / `[NOTES]` / `[FACTS]` / `[TASKS]`），经 `LiveContext` 单块尾部锚定并采用统一的双层 `scope` / `lazyScope` 搭便车重锚策略：成员顶部系统提示词移除 `<cwd>` 并将项目内 `AGENTS.md`/技能路径归一为相对路径，真实工作目录由尾部 `[CWD]` 承载并归入强一致 `scope`（切换 worktree 立刻重锚尾部块而不击穿系统提示词与旧锚点前缓存）；成员自身任务/笔记/角色部门变动同样立刻重锚，同事列表与全局黑板变动标脏后随压缩、4.5 分钟缓存 TTL 过期、下次强一致重锚或 33 轮漂移兜底刷新（不再向派活正文重复拼接 `<steward-*>` XML 标签，也不再因改黑板/招新人广播打断在途工具链缓存；`/steward compact`、显式压缩或切分支后自动重锚）。
 - `.pi/steward/notes/<name>.md`：交接笔记通过 `appendBoundedNote()` 写入，超过字符上限（默认 8000 字）时保留最新条目并裁切最早历史，防止多轮积累撑爆成员上下文。
 - `.pi/steward/map.md` 与 `facts.json`：代码骨架优先按 `git ls-files` 与广度优先（浅层源码优先于文档）生成并提取 TS/JS/Python/Rust 类与 `impl` 方法行号，在 `mergeWorktree()` 成功后自动刷新；成员完工写共享事实时同步采集 git 实测改动文件 `touchedFiles`（排除 Steward 状态目录）；`summarizeReceipt()` 兼容中英文及 Markdown 粗体要点行。
 

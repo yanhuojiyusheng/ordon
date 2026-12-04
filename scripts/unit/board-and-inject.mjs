@@ -446,6 +446,98 @@ await check("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TT
 	assert(extFollow[2]?.content === "E1" && liveExt.didReanchor("ext") === false, "requestReanchor 消费一次后应恢复原地冻结");
 });
 
+await check("缓存：成员系统提示词彻底去 <cwd> 并归一化相对路径，真实 cwd 放注入块且切换即刻重锚", async () => {
+	const {
+		attachMemberCwdBlock,
+		stabilizeMemberSystemPromptOptions,
+		stripSystemCwdSections,
+		toRelativeIfInside,
+	} = await load("rack/member-cwd.js");
+	const { formatSkillsForPrompt } = await import("@earendil-works/pi-coding-agent");
+	const buildSections = (opts) => ({
+		preamble: "You are a coding assistant running inside pi.",
+		project_context: `<project_context>\n${opts.contextFiles.map((f) => `<project_instructions path="${f.path}">\n${f.content}\n</project_instructions>`).join("\n\n")}\n</project_context>`,
+		skills: `<skills>\n${formatSkillsForPrompt(opts.skills, "read").trim()}\n</skills>`,
+		cwd: `<cwd>\n${opts.cwd}\n</cwd>`,
+	});
+	const renderSystemSections = (sysMsg) => Object.values(sysMsg.sections ?? {}).filter(Boolean).join("\n\n");
+
+	// 1) toRelativeIfInside：仅目录内路径转相对路径，全局路径原样保留。
+	const wtA = "/repo/.pi/steward/worktrees/t-aaa";
+	const wtB = "/repo/.pi/steward/worktrees/t-bbb";
+	assert(toRelativeIfInside(`${wtA}/AGENTS.md`, wtA) === "AGENTS.md", "worktree 根 AGENTS.md 应转为相对路径");
+	assert(toRelativeIfInside(`${wtA}/src/AGENTS.md`, wtA) === "src/AGENTS.md", "子目录 AGENTS.md 应转为相对路径");
+	assert(
+		toRelativeIfInside("/home/user/.pi/agent/AGENTS.md", wtA) === "/home/user/.pi/agent/AGENTS.md",
+		"全局 ~/.pi 路径不得被改写",
+	);
+
+	// 2) before_agent_start 稳定化：主目录 / worktreeA / worktreeB 经真实 Pi buildSystemPromptSections 比较，diff 为 undefined（零补丁）。
+	const makeOpts = (dir) => ({
+		cwd: dir,
+		selectedTools: ["read", "bash", "edit", "write"],
+		contextFiles: [
+			{ path: `${dir}/AGENTS.md`, content: "# repo rules" },
+			{ path: "/home/user/.pi/agent/AGENTS.md", content: "# global rules" },
+		],
+		skills: [
+			{ name: "local-skill", description: "repo skill", filePath: `${dir}/.pi/skills/local/SKILL.md` },
+			{ name: "global-skill", description: "global skill", filePath: "/home/user/.pi/skills/global/SKILL.md" },
+		],
+	});
+	const optsMain = makeOpts("/repo");
+	const optsA = makeOpts(wtA);
+	const optsB = makeOpts(wtB);
+	stabilizeMemberSystemPromptOptions(optsMain, "/repo");
+	stabilizeMemberSystemPromptOptions(optsA, wtA);
+	stabilizeMemberSystemPromptOptions(optsB, wtB);
+	assert(optsA.cwd === "" && optsB.cwd === "", "systemPromptOptions.cwd 应统一稳定为空串");
+	assert(optsA.contextFiles[0].path === "AGENTS.md" && optsB.contextFiles[0].path === "AGENTS.md", "项目 AGENTS.md 路径应一致");
+	assert(optsA.contextFiles[1].path === "/home/user/.pi/agent/AGENTS.md", "全局 AGENTS.md 路径应原样保留");
+	assert(optsA.skills[0].filePath === ".pi/skills/local/SKILL.md" && optsB.skills[0].filePath === ".pi/skills/local/SKILL.md", "本地 skill 路径应一致");
+	assert(optsA.skills[1].filePath === "/home/user/.pi/skills/global/SKILL.md", "全局 skill 路径应原样保留");
+
+	const secMain = buildSections(optsMain);
+	const secA = buildSections(optsA);
+	const secB = buildSections(optsB);
+	assert(JSON.stringify(secMain) === JSON.stringify(secA), "主目录切换到 worktreeA 的系统提示词分段必须 100% 字节一致");
+	assert(JSON.stringify(secA) === JSON.stringify(secB), "worktreeA 切换到 worktreeB 的系统提示词分段必须 100% 字节一致");
+
+	// 3) context_with_system 彻底剔除 sections.cwd，发给 LLM 的系统提示词不再包含 <cwd>。
+	const rawSysMsg = { role: "system", content: "", sections: secA, timestamp: 1 };
+	const strippedMsgs = stripSystemCwdSections([rawSysMsg, msg(1)]);
+	assert(!("cwd" in strippedMsgs[0].sections), "剔除后 system.sections 不得含 cwd 键");
+	assert("cwd" in rawSysMsg.sections, "stripSystemCwdSections 不得原地修改原始消息对象");
+	const renderedPrompt = renderSystemSections(strippedMsgs[0]);
+	assert(!renderedPrompt.includes("<cwd>") && !renderedPrompt.includes("t-aaa"), `发给模型的系统提示词不得含 <cwd> 或 taskId：\n${renderedPrompt}`);
+	assert(renderedPrompt.includes('path="AGENTS.md"'), "系统提示词应保留相对路径 AGENTS.md");
+
+	// 4) attachMemberCwdBlock + LiveContext：真实 cwd 注入 [STEWARD ACTIVE] 且切换 cwd 立刻触发尾部重锚。
+	const live = new LiveContext();
+	const baseFresh = { state: "[STEWARD ACTIVE role=worker]\n[TEAM]\n总协调: boss\n[TASKS]\nCurrent: t-1", scope: "worker|docs|h0|t-1", lazyScope: "L1" };
+	const freshA = attachMemberCwdBlock(baseFresh, wtA);
+	assert(freshA.state.includes(`[STEWARD ACTIVE role=worker]\n[CWD]\n${wtA}\n[TEAM]`), `应紧跟首行插入 [CWD]：\n${freshA.state}`);
+	assert(freshA.lazyScope === "L1", "attachMemberCwdBlock 应保留 lazyScope");
+
+	const turn1 = live.apply("yan", strippedMsgs, freshA);
+	assert(turn1.at(-1)?.content?.includes(`[CWD]\n${wtA}`), "首次应在尾部注入带 worktreeA 的 [CWD]");
+	assert(live.didReanchor("yan") === false, "首次注入为冷锚");
+
+	// 同 worktreeA 下一轮：原地冻结保缓存。
+	const turn2 = live.apply("yan", [...strippedMsgs, msg(2)], attachMemberCwdBlock(baseFresh, wtA));
+	assert(turn2[2]?.content?.includes(`[CWD]\n${wtA}`) && live.didReanchor("yan") === false, "cwd 不变时应原地冻结保缓存");
+
+	// 切换到 worktreeB（即使未传 reanchor=true 且业务 scope 未变）：因 cwd 在强一致 scope 内，必须立刻重锚到最新尾部！
+	const turn3 = live.apply("yan", [...strippedMsgs, msg(2), msg(3)], attachMemberCwdBlock(baseFresh, wtB));
+	assert(live.didReanchor("yan") === true, "cwd 改变后必须立刻触发重锚");
+	assert(turn3.at(-1)?.content?.includes(`[CWD]\n${wtB}`), "重锚后的最新尾部块必须携带 worktreeB");
+	assert(turn3.filter((m) => m.customType === "steward-context").length === 1, "重锚后上下文中仍严格只有 1 份状态块");
+	assert(renderSystemSections(turn3[0]) === renderedPrompt, "切换 worktree 后顶部系统提示词必须 100% 字节不变");
+
+	// 未启用 Steward 状态块（fresh === null）时不凭空注入块，保持原生会话行为。
+	assert(attachMemberCwdBlock(null, wtB) === null, "fresh 为 null 时应返回 null");
+});
+
 await check("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化不破坏 scope 与跨轮缓存前缀", async () => {
 	const { buildMemberState } = await load("workflow/inject.js");
 	const team = {

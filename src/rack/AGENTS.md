@@ -9,6 +9,7 @@
 - `wait` 结束模型轮，保留待回执的派活。回执、交接及用户追问送入原任务会话，到期只唤醒一次。等待期间暂停派活的执行超时计时，非等待期间按活跃事件自动续期超时，rack 退出时取消等待。
 - [rack-protocol.ts](rack-protocol.ts) 定义前台与 rack 共用的 JSONL 协议、`checkMemberWait` 和 `ROLE_TOOLS`。员工工具由 [tools/member/](../tools/member/AGENTS.md) 提供。
 - [model-spec.ts](model-spec.ts) 解析角色级与成员级模型及思考强度配置（支持 `provider/id`、裸 `id` 与 `:thinking` 后缀，无法解析或无凭证时回退默认模型并告警）。
+- [member-cwd.ts](member-cwd.ts) 将成员会话的易变 worktree 路径从顶部系统提示词剥离（`before_agent_start` 稳定 `cwd` 并将目录内 `AGENTS.md`/本地 `skills` 路径归一为相对路径，`context_with_system` 剔除 `sections.cwd`），把真实 `ctx.cwd` 注入尾部 `[STEWARD ACTIVE]` 的 `[CWD]` 段并纳入强一致 `scope`（切换目录立刻重锚尾部块，保住顶部系统提示词与旧锚点前缓存）。
 - [trace-extract.ts](trace-extract.ts) 提取脱敏的回合级 Token 消耗、触发来源与 Bili/Pi 压缩归因；保持零 `.js` 相对运行时依赖，供 `rack.ts` 直跑与前台共用。
 - 成员在隔离 checkout 里工作时，rack 持该目录的共享锁直到换出或退出，前台退出也不释放。
 - `host.ts` 按同目录查找 `rack.ts` 或 `rack.js`。Node 直接执行源码时使用 `.ts` 相对导入，`tsc` 编译时将它们改写为 `.js`。

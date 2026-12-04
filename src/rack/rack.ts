@@ -39,6 +39,7 @@ import { extractTaskGoal } from "../workflow/brief.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
+import { attachMemberCwdBlock, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
 import { checkMemberWait, toolsForRole as defaultToolsForRole, resolveStewardRoot, type MemberContextBlock } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
 
@@ -128,23 +129,31 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 	};
 }
 
-/** 为成员会话挂上与 boss 同源的 `LiveContext`：删除旧块，在最新位置重锚新块，同 run 内冻结保缓存。 */
-function createMemberContextExtension(name: string, generation: number) {
+/** 为成员会话挂上与 boss 同源的 `LiveContext`：稳定系统提示词去 `<cwd>`，把真实目录放入尾部动态块（变更即刻重锚）。 */
+function createMemberContextExtension(name: string, generation: number, sessionCwd: string) {
 	return (pi: ExtensionAPI): void => {
 		const trace = traceFor(name, generation);
-		pi.on("context_with_system", (event) => {
-			const fresh = memberContexts.get(name) ?? null;
-			const messages = memberLive.apply(name, event.messages, fresh);
-			trace.onContext(event.messages, memberLive.didReanchor(name));
+		pi.on("before_agent_start", (event, ctx) => {
+			if (!memberContexts.get(name)) return;
+			stabilizeMemberSystemPromptOptions(event.systemPromptOptions, ctx?.cwd || sessionCwd);
+		});
+		pi.on("context_with_system", (event, ctx) => {
+			const rawFresh = memberContexts.get(name) ?? null;
+			const baseMessages = rawFresh
+				? stripSystemCwdSections(event.messages as Array<Record<string, unknown>>)
+				: (event.messages as Array<Record<string, unknown>>);
+			const fresh = attachMemberCwdBlock(rawFresh, ctx?.cwd || sessionCwd);
+			const messages = memberLive.apply(name, baseMessages, fresh);
+			trace.onContext(baseMessages, memberLive.didReanchor(name));
 			// reanchor 是一次性信号：首次消费后立刻复位，同时保留 lazyScope 避免下轮误判变脏。
-			if (fresh?.reanchor) {
+			if (rawFresh?.reanchor) {
 				memberContexts.set(name, {
-					state: fresh.state,
-					scope: fresh.scope,
-					...(fresh.lazyScope !== undefined ? { lazyScope: fresh.lazyScope } : {}),
+					state: rawFresh.state,
+					scope: rawFresh.scope,
+					...(rawFresh.lazyScope !== undefined ? { lazyScope: rawFresh.lazyScope } : {}),
 				});
 			}
-			return { messages };
+			return { messages: messages as typeof event.messages };
 		});
 		pi.on("tool_result", (event, ctx) => {
 			const payload = trace.onToolResult(event);
@@ -620,7 +629,7 @@ async function openMemberSession(
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
 	const extensionFactories = [
-		createMemberContextExtension(name, generation),
+		createMemberContextExtension(name, generation, cwd),
 		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
 			? [createReadOnlySandboxExtension(role, cwd, true)]
 			: []),

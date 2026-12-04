@@ -1,0 +1,108 @@
+/**
+ * 成员会话工作目录解耦：将易变的 worktree 路径移出顶部系统提示词，转由尾部 `[STEWARD ACTIVE]` 承载。
+ *
+ * 为什么必须把 `<cwd>` 与 worktree 下的绝对路径从系统提示词里摘出来：
+ * - Pi 构造系统提示词时，会把 `cwd` 与 `<project_instructions path=".../AGENTS.md">` 放在顶部（约第 2,048 token 处）；
+ * - 成员跨工单切换隔离 worktree（`.pi/steward/worktrees/<taskId>`）时，这两处路径一变就会触发 `role: "system"` 补丁，
+ *   并在不支持 mid-convo system message 的 provider 上折叠回 `message[0]`，导致整段历史缓存瞬间跌回 ~2,048 tokens；
+ * - 将 `cwd` 移到 `[STEWARD ACTIVE]` 的 `[CWD]` 段并纳入强一致 `scope` 后：
+ *   1) 系统提示词跨主目录与所有 worktree 100% 字节一致，不再击穿系统提示词与旧锚点前的对话前缀缓存；
+ *   2) 工具（read/write/edit/bash/grep/find/ls/codemode）仍真实绑定在当前 worktree，零行为变化；
+ *   3) 一旦工作目录发生切换，`scope` 中的 `cwd=` 立刻变化，触发 `LiveContext` 当轮重锚尾部状态块，保证成员第一时间拿到新路径。
+ */
+
+import { isAbsolute, relative, resolve } from "node:path";
+
+import type { FreshBlock } from "../extension/retention.ts";
+
+export interface MutableMemberSystemPromptOptions {
+	cwd: string;
+	contextFiles?: Array<{ path: string; content: string }>;
+	skills?: Array<{ filePath?: string }>;
+}
+
+/** 仅当 `filePath` 严格位于 `baseDir` 内部时转为 POSIX 相对路径；全局路径（如 `~/.pi/...`）原样保留。 */
+export function toRelativeIfInside(filePath: string, baseDir: string): string {
+	const rawFile = filePath.trim();
+	const rawBase = baseDir.trim();
+	if (!rawFile || !rawBase) return filePath;
+	const rel = relative(resolve(rawBase), resolve(rawFile));
+	if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) return filePath;
+	return rel.replace(/\\/g, "/");
+}
+
+/**
+ * 在 `before_agent_start` 中将系统提示词里随 worktree 变化的路径稳定化：
+ * - `options.cwd` 置为固定空串，防止 `diffSystemPromptSections` 在切换目录时向 `.jsonl` 追加 `role: "system"` 补丁；
+ * - `contextFiles[].path` 与 `skills[].filePath` 若位于当前 `cwd` 下则转为相对路径（内容仍读当前 worktree 最新版）。
+ */
+export function stabilizeMemberSystemPromptOptions(
+	options: MutableMemberSystemPromptOptions | undefined,
+	fallbackCwd?: string,
+): void {
+	if (!options) return;
+	const baseDir = (fallbackCwd || options.cwd || "").trim();
+	options.cwd = "";
+	if (!baseDir) return;
+	if (Array.isArray(options.contextFiles)) {
+		for (const file of options.contextFiles) {
+			if (typeof file?.path === "string") {
+				file.path = toRelativeIfInside(file.path, baseDir);
+			}
+		}
+	}
+	if (Array.isArray(options.skills)) {
+		for (const skill of options.skills) {
+			if (typeof skill?.filePath === "string") {
+				skill.filePath = toRelativeIfInside(skill.filePath, baseDir);
+			}
+		}
+	}
+}
+
+/**
+ * 在 `context_with_system` 中彻底移除所有 `role: "system"` 消息的 `sections.cwd`，
+ * 让发给模型的系统提示词中完全不再出现 `<cwd>` 段（不修改调用方原对象）。
+ */
+export function stripSystemCwdSections<T extends Record<string, unknown>>(messages: T[]): T[] {
+	let changed = false;
+	const out = messages.map((msg) => {
+		if (msg?.role !== "system") return msg;
+		const sections = msg.sections;
+		if (!sections || typeof sections !== "object" || Array.isArray(sections)) return msg;
+		if (!("cwd" in sections)) return msg;
+		changed = true;
+		const { cwd: _dropped, ...restSections } = sections as Record<string, unknown>;
+		return { ...msg, sections: restSections };
+	});
+	return changed ? out : messages;
+}
+
+function normalizeDisplayCwd(cwd: string | undefined): string {
+	if (!cwd) return "";
+	return cwd.replace(/[\r\n]+/g, " ").trim().replace(/\\/g, "/");
+}
+
+/**
+ * 将成员会话当前真实 `cwd` 注入尾部 `[STEWARD ACTIVE]` 状态块的 `[CWD]` 段，
+ * 并将其拼入强一致 `scope` —— 只要工作目录变化，下一轮 `LiveContext.apply()` 必然立刻重锚。
+ * 若当前会话未启用 Steward 状态块（`fresh === null`），保持返回 `null`，不凭空注入块。
+ */
+export function attachMemberCwdBlock(fresh: FreshBlock | null, cwd: string | undefined): FreshBlock | null {
+	if (!fresh) return null;
+	const normalizedCwd = normalizeDisplayCwd(cwd);
+	if (!normalizedCwd) return fresh;
+	const cwdSection = `[CWD]\n${normalizedCwd}`;
+	const hasCwdSection = /(?:^|\n)\[CWD\]\n/.test(fresh.state);
+	let state = fresh.state;
+	if (!hasCwdSection) {
+		const nl = state.indexOf("\n");
+		state = nl >= 0 ? `${state.slice(0, nl)}\n${cwdSection}${state.slice(nl)}` : `${state}\n${cwdSection}`;
+	}
+	return {
+		state,
+		scope: `${fresh.scope}|cwd=${normalizedCwd}`,
+		...(fresh.lazyScope !== undefined ? { lazyScope: fresh.lazyScope } : {}),
+		...(fresh.reanchor ? { reanchor: true } : {}),
+	};
+}
