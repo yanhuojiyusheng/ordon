@@ -1967,6 +1967,15 @@ await check("task-model/empty-body：空/纯空白正文不得建单或写笔记
 		for (const line of ["- files: src/index.ts", "- context: 已核实入口在 createTask", "- boundaries: 只改 src/workflow/runtime.ts", "- verify: pnpm unit"]) {
 			assert(briefStored.text.includes(line), `契约缺少「${line}」：${briefStored.text}`);
 		}
+
+		// 6) 单条超长要留住开头的署名（R-09）。
+		const { appendBoundedNote, MAX_NOTES_CHARS } = await load("workflow/report.js");
+		const heading = "—— 阿岩 · 2026-12-04T00:00:00.000Z";
+		appendBoundedNote(notePath, `${heading}\n${"A".repeat(MAX_NOTES_CHARS + 500)}`, MAX_NOTES_CHARS);
+		const clipped = readFileSync(notePath, "utf8");
+		assert(clipped.length <= MAX_NOTES_CHARS, `笔记总长应受限，实际 ${clipped.length}`);
+		assert(clipped.includes(heading), `超长笔记必须保留头部署名，实际开头 ${JSON.stringify(clipped.slice(0, 60))}`);
+		assert(clipped.includes("本条笔记过长，中间已省略"), "超长笔记应显式标注中间省略");
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

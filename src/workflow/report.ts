@@ -60,6 +60,19 @@ export function composeMemberContext(input: {
 	return { text, next };
 }
 
+/** 单条笔记自身超过上限时的中间省略标记（保留头部与落款，不静默丢掉任何一端）。 */
+const NOTE_CLIP_MARKER = "\n…（本条笔记过长，中间已省略）…\n";
+
+/** 把一条笔记裁到 `budget` 字符内：留头部（署名/标题）与尾部（落款/最新结论），中间省略。 */
+function clipNoteEntry(entry: string, budget: number): string {
+	if (entry.length <= budget) return entry;
+	// 预算连标记都放不下时只能从头硬切，但绝不返回超预算内容。
+	if (budget <= NOTE_CLIP_MARKER.length + 2) return entry.slice(0, Math.max(0, budget));
+	const rest = budget - NOTE_CLIP_MARKER.length;
+	const head = Math.ceil(rest / 2);
+	return `${entry.slice(0, head)}${NOTE_CLIP_MARKER}${entry.slice(-(rest - head))}`;
+}
+
 /**
  * 追加交接笔记并按总字符上限保留最新条目，防止长驻成员的 `notes/<name>.md` 无限膨胀。
  */
@@ -70,7 +83,12 @@ export function appendBoundedNote(filePath: string, entry: string, maxChars = MA
 	const existingParts = existing
 		? existing.split(/\n\n---\n\n/).map((part) => part.trim()).filter((part) => part && part !== notice)
 		: [];
-	const parts = [...existingParts, entry.trim()].filter(Boolean);
+	// 单条自身就放不下时先裁它自己（保留头尾），别把署名/开头整段静默丢掉（R-09）。
+	const trimmedEntry = entry.trim();
+	const newest = maxChars > 0 && trimmedEntry.length > maxChars - 1
+		? clipNoteEntry(trimmedEntry, maxChars - 1)
+		: trimmedEntry;
+	const parts = [...existingParts, newest].filter(Boolean);
 	const last = parts.length - 1;
 
 	// 从尾部线性回卷，只累加长度不拼接：返回能装下 parts[start..] 的最早下标，
@@ -88,19 +106,16 @@ export function appendBoundedNote(filePath: string, entry: string, maxChars = MA
 
 	let start = parts.length;
 	let withNotice = false;
-	let tail = "";
-	if (maxChars > 0 && parts.length > 0) {
+	if (maxChars > 1 && parts.length > 0) {
 		start = fitFromTail(0);
 		if (start > 0) {
 			// 真的装不下：提示头先吃预算，再取尾部连续条目；连提示头都放不下就退化为不写提示头。
 			start = fitFromTail(notice.length + sep.length);
 			withNotice = start < parts.length;
 			if (start === parts.length) start = fitFromTail(0);
-			// 一条完整条目都放不下（maxChars=1）时留空；否则只保留最新一条的尾部，预算扣掉末尾换行。
-			if (start === parts.length && maxChars > 1) tail = parts[last]!.slice(-(maxChars - 1));
 		}
 	}
-	const body = tail || (start < parts.length ? parts.slice(start).join(sep) : "");
+	const body = start < parts.length ? parts.slice(start).join(sep) : "";
 	const finalText = body ? `${withNotice ? notice + sep : ""}${body}\n` : "";
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.tmp`;
