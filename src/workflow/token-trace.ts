@@ -311,10 +311,20 @@ export function tokenTraceMaxBytes(env: NodeJS.ProcessEnv = process.env): number
 
 /**
  * 追踪日志短锁的重试预算：普通竞争必须在毫秒级消解（旁路日志不能因并发常态丢记录），
- * 但持锁方卡死时也不能把主流程一起拖住，超出预算即放弃本次操作（I/O 死锁防线）。
+ * 但持锁方卡死时也不能把主流程一起拖住：这里在宿主主线程用 Atomics.wait 同步轮询，
+ * 常态临界区 <1ms，50ms 足够消解正常竞争，超预算即放弃本次操作（I/O 死锁防线）。
  */
-const TRACE_LOCK_RETRY_BUDGET_MS = 500;
+const TRACE_LOCK_RETRY_BUDGET_MS = 50;
 const TRACE_LOCK_RETRY_INTERVAL_MS = 5;
+
+/** 锁预算耗尽被放弃的累计次数（旁路日志丢弃不再静默：供告警与测试断言）。 */
+const traceLockTimeouts = { append: 0, read: 0 };
+
+/** 读取锁预算耗尽的累计计数快照（append 对应写入丢弃，read 对应退化到单代快照）。 */
+export function tokenTraceLockStats(): { appendTimeouts: number; readTimeouts: number } {
+	return { appendTimeouts: traceLockTimeouts.append, readTimeouts: traceLockTimeouts.read };
+}
+
 /** `Atomics.wait` 上的同步睡眠单元（不占 CPU）。 */
 const traceLockSleepCell = new Int32Array(new SharedArrayBuffer(4));
 
@@ -331,6 +341,7 @@ function tryTraceLock<T>(
 	file: string,
 	opts: TraceLockOptions,
 	run: () => T,
+	onTimeout?: () => void,
 ): { value: T } | undefined {
 	const budgetMs = Math.max(0, opts.lockBudgetMs ?? TRACE_LOCK_RETRY_BUDGET_MS);
 	const intervalMs = Math.max(1, opts.lockIntervalMs ?? TRACE_LOCK_RETRY_INTERVAL_MS);
@@ -339,7 +350,10 @@ function tryTraceLock<T>(
 		const locked = tryFileLock(traceLockFile(file), () => ({ value: run() }));
 		if (locked) return locked;
 		const remaining = budgetMs - (traceClockNow() - startedAt);
-		if (remaining <= 0) return undefined;
+		if (remaining <= 0) {
+			onTimeout?.();
+			return undefined;
+		}
 		// 最后一次睡眠钳到剩余预算：不在 deadline 之后再睡满一个间隔。
 		Atomics.wait(traceLockSleepCell, 0, 0, Math.min(intervalMs, remaining));
 	}
@@ -366,17 +380,24 @@ export function appendTokenTrace(
 		mkdirSync(dirname(file), { recursive: true });
 		// 体积检查、轮转与追加必须在同一把短锁内：否则两个进程会各自拿旧 stat 去轮转，
 		// 后到者用刚写入的新文件覆盖先到者轮转出的 `.1`，成片历史记录被静默丢弃。
-		const written = tryTraceLock(file, opts, () => {
-			try {
-				if (existsSync(file) && statSync(file).size >= maxBytes) {
-					renameSync(file, `${file}.1`);
+		const written = tryTraceLock(
+			file,
+			opts,
+			() => {
+				try {
+					if (existsSync(file) && statSync(file).size >= maxBytes) {
+						renameSync(file, `${file}.1`);
+					}
+				} catch {
+					// 轮转失败不阻断本次追加。
 				}
-			} catch {
-				// 轮转失败不阻断本次追加。
-			}
-			appendFileSync(file, line, "utf8");
-			return true;
-		});
+				appendFileSync(file, line, "utf8");
+				return true;
+			},
+			() => {
+				traceLockTimeouts.append += 1;
+			},
+		);
 		return written?.value === true;
 	} catch {
 		return false;
@@ -558,7 +579,9 @@ export function readTokenTrace(
 	// - 锁忙超预算（有进程正在轮转/追加）：只读最近一代文件，绝不无锁拼接两代。
 	let out: TokenTraceRecord[] | undefined;
 	try {
-		out = tryTraceLock(file, opts, collect)?.value;
+		out = tryTraceLock(file, opts, collect, () => {
+			traceLockTimeouts.read += 1;
+		})?.value;
 	} catch {
 		out = collect();
 	}

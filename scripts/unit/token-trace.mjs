@@ -17,6 +17,7 @@ const {
 	readTokenTrace,
 	summarizeTokenTrace,
 	tokenTraceFile,
+	tokenTraceLockStats,
 	tokenTraceMaxBytes,
 } = traceMod;
 
@@ -746,13 +747,15 @@ fs.statSync = (target, ...rest) => {
 	return stats;
 };
 syncBuiltinESMExports();
-const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES) });
+// 竞态窗口故意让对方持锁 100ms：这里显式给足预算，验证的是「等到后不丢历史」而非默认短预算放弃。
+const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES), lockBudgetMs: 500 });
 process.stdout.write(JSON.stringify({ ok }));
 `;
 
 const PLAIN_APPEND_PROBE = `${probeHead("appendTokenTrace")}
 const record = JSON.parse(process.env.TRACE_RECORD);
-const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES) });
+// 同上：等 A 的 100ms 持锁窗口，验证锁序列化后的轮转结果。
+const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES), lockBudgetMs: 500 });
 fs.writeFileSync(join(dir, "b-done"), String(ok));
 process.stdout.write(JSON.stringify({ ok }));
 `;
@@ -771,7 +774,8 @@ fs.readFileSync = (target, ...rest) => {
 	return data;
 };
 syncBuiltinESMExports();
-const rows = readTokenTrace(paths, { env: {} });
+// 同上：读取必须等 PAUSED 写方放锁（其内部停 100ms），才算真正验证两代快照一致性。
+const rows = readTokenTrace(paths, { env: {}, lockBudgetMs: 500 });
 process.stdout.write(JSON.stringify({ ts: rows.map((r) => r.ts) }));
 `;
 
@@ -876,12 +880,20 @@ release();
 process.stdout.write(JSON.stringify({ ok: true }));
 `;
 
-await check("token-trace：追踪锁被长时间占用时追加超预算即放弃，不拖住主流程", async () => {
+await check("token-trace：追踪锁被长时间占用时按默认预算放弃且丢弃计数可见，不拖住主流程", async () => {
 	const { dir, paths } = freshProject("trace-lock-budget");
 	// 锁键就是被保护文件自身的绝对路径：两个项目指向同一个自定义 trace 文件时也互斥。
 	const lockPath = `${paths.tokenTrace}.lock`;
 	const probes = [];
 	try {
+		// 预算内正常写入：锁空闲时默认预算（50ms）一次即成，不因收紧预算误丢常态记录。
+		assert(
+			appendTokenTrace(paths, traceRecord(6), { env: {}, maxBytes: TRACE_MAX_BYTES }) === true,
+			"锁空闲时默认预算内应正常写入",
+		);
+		assert(readTraceTs(paths, false).join(",") === "6", "预算内写入应落盘");
+		rmSync(paths.tokenTrace, { force: true });
+		const before = tokenTraceLockStats();
 		const holder = spawnProbe(LOCK_HOLDER_PROBE, {
 			STEWARD_UNIT_BUILD: process.env.STEWARD_UNIT_BUILD,
 			TRACE_DIR: dir,
@@ -889,6 +901,16 @@ await check("token-trace：追踪锁被长时间占用时追加超预算即放�
 		});
 		probes.push(holder);
 		await waitForChildFile(join(dir, "locked"), holder.child);
+		// 默认预算必须是毫秒级：持锁方挂 2s 时单次追加最多阻塞一个短预算，不再拖住主线程 500ms。
+		const defaultStarted = Date.now();
+		const defaultDropped = appendTokenTrace(paths, traceRecord(8), { env: {}, maxBytes: TRACE_MAX_BYTES });
+		const defaultElapsed = Date.now() - defaultStarted;
+		assert(defaultDropped === false, "锁被长时间占用时默认预算内应放弃本次写入");
+		assert(defaultElapsed < 200, `默认预算应在 50ms 量级返回，实际阻塞 ${defaultElapsed}ms`);
+		assert(
+			(tokenTraceLockStats().appendTimeouts ?? 0) >= (before.appendTimeouts ?? 0) + 1,
+			"超预算丢弃必须累计计数（不能静默丢记录）",
+		);
 		const started = Date.now();
 		const ok = appendTokenTrace(paths, traceRecord(7), { env: {}, maxBytes: TRACE_MAX_BYTES, lockBudgetMs: 30 });
 		const elapsed = Date.now() - started;
@@ -933,7 +955,12 @@ await check("token-trace：锁忙时读取只给单一代快照，锁不可写�
 		probes.push(holder);
 		await waitForChildFile(join(dir, "locked"), holder.child);
 		// 锁忙超预算：只读最近一代（主文件），绝不把 `.1` 与主文件无锁拼回去。
+		const readBefore = tokenTraceLockStats();
 		const busy = readTokenTrace(paths, { env: {}, lockBudgetMs: 20 });
+		assert(
+			(tokenTraceLockStats().readTimeouts ?? 0) >= (readBefore.readTimeouts ?? 0) + 1,
+			"读取超预算退化时也必须累计计数，让锁竞争可见",
+		);
 		assert(
 			busy.map((r) => r.ts).join(",") === "2,3",
 			`锁忙时应只返回主文件快照 [2,3]，实际 ts=${JSON.stringify(busy.map((r) => r.ts))}`,

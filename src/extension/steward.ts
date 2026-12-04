@@ -10,7 +10,7 @@ import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { CostOverlayController, parseCostArgs, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
-import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload } from "../workflow/token-trace.js";
+import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
 import { shellJoin } from "../workflow/readonly.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import type { QueuedFollowUp } from "../workflow/followup-batch.js";
@@ -464,20 +464,32 @@ export default function (pi: ExtensionAPI) {
 	let unregisterCostDialogGuard: (() => void) | undefined;
 	const bossTrace = new SessionTraceTracker();
 	let bossTraceSessionKey: string | undefined;
+	/** 追踪锁超预算丢弃的告警节流：累计计数变化时才提示，且最多 30s 一次，避免刷屏。 */
+	let seenTraceAppendTimeouts = 0;
+	let lastTraceTimeoutNoticeAt = 0;
 
 	const emitBossTrace = (ctx: ExtensionContext | undefined, payload: TurnTracePayload): void => {
 		if (!ui?.inMode && !runtime) return;
 		const paths = runtime?.paths ?? (ctx?.cwd ? stewardPaths(ctx.cwd) : undefined);
 		if (!paths) return;
-		if (
-			appendTokenTrace(paths, {
-				version: 1,
-				agent: { name: "boss", codename: "boss", role: "boss", department: "" },
-				...payload,
-			})
-		) {
+		const written = appendTokenTrace(paths, {
+			version: 1,
+			agent: { name: "boss", codename: "boss", role: "boss", department: "" },
+			...payload,
+		});
+		if (written) {
 			viewFeed.poke();
+			return;
 		}
+		// 锁被长时间占用导致本次记录被丢弃：计数已累计在 tokenTraceLockStats()，这里再加节流告警，
+		// 让「追踪静默缺记录」在宿主界面可见，而不是只在 cost 视图里少一行。
+		const { appendTimeouts } = tokenTraceLockStats();
+		if (appendTimeouts <= seenTraceAppendTimeouts) return;
+		seenTraceAppendTimeouts = appendTimeouts;
+		const now = Date.now();
+		if (now - lastTraceTimeoutNoticeAt < 30_000) return;
+		lastTraceTimeoutNoticeAt = now;
+		(lastCtx ?? ctx)?.ui?.notify(`token-trace：追踪锁占用超预算，本次记录已丢弃（累计 ${appendTimeouts} 次）`, "warning");
 	};
 
 	const cancelBossWait = (): void => {
