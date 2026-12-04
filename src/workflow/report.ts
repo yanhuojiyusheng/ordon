@@ -16,6 +16,23 @@ export const FACTS_UNCHANGED_MARKER = "（共享事实无变更，沿用本会�
 export const MAX_NOTES_CHARS = 8_000;
 
 /**
+ * 前段末尾若只剩高位代理（其低位已被切掉）就丢一位，避免拼出半个 emoji。
+ * 供 head+tail 复合裁剪与 `clipText` 共用，保证注入到提示词里的文本始终合法。
+ */
+export function trimHighSurrogateTail(text: string): string {
+	const last = text.length > 0 ? text.charCodeAt(text.length - 1) : 0;
+	// 0xd800～0xdbff 是高位代理：它后面那一半已被切掉，这个孤半必须丢弃。
+	return last >= 0xd800 && last <= 0xdbff ? text.slice(0, -1) : text;
+}
+
+/** 后段首位若是低位代理（其高位已在前段被切掉）就丢一位，避免后段以半个 emoji 开头。 */
+export function trimLowSurrogateHead(text: string): string {
+	const first = text.length > 0 ? text.charCodeAt(0) : 0;
+	// 0xdc00～0xdfff 是低位代理：它前面那一半已被切掉，这个孤半必须丢弃。
+	return first >= 0xdc00 && first <= 0xdfff ? text.slice(1) : text;
+}
+
+/**
  * 把单行文本裁到 `budget` 个字符以内（默认含末尾省略号）。
  *
  * 切点落在代理对（emoji 等补充平面字符的高低位）中间时退一位再补省略号，
@@ -26,11 +43,7 @@ export function clipText(text: string, budget: number, suffix = "…"): string {
 	const limit = Math.max(1, budget);
 	if (text.length <= limit) return text;
 	const keep = limit - 1;
-	let cut = text.slice(0, keep);
-	const last = keep > 0 ? cut.charCodeAt(keep - 1) : 0;
-	// 0xd800～0xdbff 是高位代理：它后面那一半已被切掉，这个孤半必须丢弃。
-	if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-	return `${cut}${suffix}`;
+	return `${trimHighSurrogateTail(text.slice(0, keep))}${suffix}`;
 }
 
 /** 生成内容指纹，用于跨任务去重注入。 */
@@ -86,10 +99,11 @@ const NOTE_CLIP_MARKER = "\n…（本条笔记过长，中间已省略）…\n";
 function clipNoteEntry(entry: string, budget: number): string {
 	if (entry.length <= budget) return entry;
 	// 预算连标记都放不下时只能从头硬切，但绝不返回超预算内容。
-	if (budget <= NOTE_CLIP_MARKER.length + 2) return entry.slice(0, Math.max(0, budget));
+	if (budget <= NOTE_CLIP_MARKER.length + 2) return trimHighSurrogateTail(entry.slice(0, Math.max(0, budget)));
 	const rest = budget - NOTE_CLIP_MARKER.length;
 	const head = Math.ceil(rest / 2);
-	return `${entry.slice(0, head)}${NOTE_CLIP_MARKER}${entry.slice(-(rest - head))}`;
+	// 两段各自的切点都可能落在代理对中间：前段丢孤立高位、后段丢孤立低位，预算与标记不改。
+	return `${trimHighSurrogateTail(entry.slice(0, head))}${NOTE_CLIP_MARKER}${trimLowSurrogateHead(entry.slice(-(rest - head)))}`;
 }
 
 /** 交接笔记的路径锁名：`writeNotes` 与 `appendBoundedNote` 共用同一把锁，避免读改写互相覆盖。 */

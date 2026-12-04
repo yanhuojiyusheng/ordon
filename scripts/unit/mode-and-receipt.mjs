@@ -805,6 +805,15 @@ await check("笔记限长：appendBoundedNote 超出字符上限时自动裁切�
 		assert(content.includes("#10") && content.includes("第 10 条笔记"), `应保留最新条目：${content}`);
 		assert(!content.includes("#1\n") && !content.includes("第 1 条笔记"), `最早条目应被裁切：${content}`);
 		assert(content.includes("早期交接笔记已按上限裁剪"), `裁切后应保留省略提示头：${content}`);
+		// R-19：预算连中间标记都放不下时的「从头硬切」兜底同样不得劈开代理对
+		// （utf8 落盘会把孤立代理写成 U+FFFD，因此用替换符缺席来探真）。
+		const tight = join(dir, "w2.md");
+		appendBoundedNote(tight, `${"x".repeat(17)}😀`, 19);
+		const tightContent = readFileSync(tight, "utf8");
+		assert(
+			tightContent.length <= 19 && tightContent.isWellFormed() && !tightContent.includes("\uFFFD"),
+			`小预算兜底裁剪不得劈半个 emoji：${JSON.stringify(tightContent)}`,
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -823,6 +832,16 @@ await check("笔记限长：单条超长笔记与旧条目并存时，带裁剪�
 		assert(content.includes("B".repeat(100)) && !content.includes("旧条目：别动导出名"), `应保留最新条目内容并裁掉旧条目`);
 		// 单条自身就放不下时只能截掉它的头部，没有任何旧条目留存，不应谎写「早期笔记已裁剪」。
 		assert(!content.includes("早期交接笔记已按上限裁剪"), `只截了单条尾部时不得写提示头`);
+		// R-19：head+tail 两段切点都可能劈代理对——前段末位是 😀 高位、尾段首位是另一对 😀 的低位。
+		const wide = join(dir, "w2.md");
+		const entry = `${"x".repeat(3990)}😀${"y".repeat(100)}😀${"z".repeat(3990)}`;
+		appendBoundedNote(wide, entry, 8000);
+		const clipped = readFileSync(wide, "utf8");
+		assert(
+			clipped.length <= 8000 && clipped.isWellFormed() && !clipped.includes("\uFFFD") && clipped.includes("中间已省略")
+				&& clipped.startsWith("x".repeat(20)) && clipped.trimEnd().endsWith("z".repeat(20)),
+			`head+tail 裁剪不得劈半个代理对且必须保留首尾与省略标记：len=${clipped.length}`,
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

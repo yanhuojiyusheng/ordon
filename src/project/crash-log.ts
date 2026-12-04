@@ -9,7 +9,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { clipText } from "../workflow/report.ts";
+import { clipText, trimHighSurrogateTail, trimLowSurrogateHead } from "../workflow/report.ts";
 import { tryFileLock } from "./lock.ts";
 
 /** 单份崩溃日志上限（默认 2 MiB）；超出后轮转为 `crash.log.1`，最多保留两份。 */
@@ -91,8 +91,12 @@ function clipDetail(text: string): string {
 	if (text.length <= DEFAULT_MAX_DETAIL_CHARS) return text;
 	const headLen = 4096;
 	const tailLen = DEFAULT_MAX_DETAIL_CHARS - headLen - 64;
-	const omitted = text.length - headLen - tailLen;
-	return `${text.slice(0, headLen)}\n... [省略 ${omitted} 字符] ...\n${text.slice(text.length - tailLen)}`;
+	// 头尾两段切点都可能劈代理对：首段丢孤立高位，尾段丢孤立低位，预算与省略标记不变。
+	const head = trimHighSurrogateTail(text.slice(0, headLen));
+	const tail = trimLowSurrogateHead(text.slice(text.length - tailLen));
+	// 两段都裁时各少保一位，省略数按实际保留长度回算，避免少报。
+	const omitted = text.length - head.length - tail.length;
+	return `${head}\n... [省略 ${omitted} 字符] ...\n${tail}`;
 }
 
 function formatBlock(entry: CrashLogEntry): string {

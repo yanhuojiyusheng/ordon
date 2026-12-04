@@ -67,6 +67,18 @@ await check("crash-log：appendCrashLog 写入结构化崩溃记录、超限自�
 			"释放锁后应恢复轮转并保留上一轮主文件内容",
 		);
 
+		// R-19：detail 的 head+tail 复合裁剪两段切点都可能劈代理对；utf8 落盘会把孤立代理写成 U+FFFD，
+		// 所以用「替换符缺席 + 省略计数/标记不变」来探真。
+		// 输入构造成第 4095 位是 😀 高位、尾段首位（总长 − tailLen）是另一对 😀 的低位。
+		const clipFile = join(dir, "logs", "clip.log");
+		const clipDetail = `${"x".repeat(4095)}😀${"y".repeat(3678)}😀${"z".repeat(12223)}`;
+		appendCrashLog({ source: "runtime", summary: "clip-detail", detail: clipDetail }, { path: clipFile, maxBytes: 2 * 1024 * 1024 });
+		const clipped = readFileSync(clipFile, "utf8");
+		assert(
+			clipped.isWellFormed() && !clipped.includes("\uFFFD") && clipped.includes("... [省略 3682 字符] ..."),
+			"head+tail 裁剪不得劈半个代理对，且省略计数与中间标记保持不变",
+		);
+
 		// 不可写路径（父路径是普通文件）必须静默返回 undefined，绝不抛出引发二次崩溃。
 		const blocker = join(dir, "not-a-dir");
 		writeFileSync(blocker, "file", "utf8");
