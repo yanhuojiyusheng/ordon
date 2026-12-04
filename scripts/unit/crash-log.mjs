@@ -109,7 +109,7 @@ await check("crash-log：extractErrorHeadline 精准抽取报错首行，/stewar
 	}
 });
 
-await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日志并在失败原因附带根因", async () => {
+await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日志并清掉半行缓冲", async () => {
 	const { RackPool } = hostModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crashlog-"));
 	const logPath = join(dir, "global-crash.log");
@@ -125,6 +125,9 @@ await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局
 		await rack.send({ type: "hello" });
 		const stderrLine = "SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]: simulated strip-only crash\n    at file:///tmp/fake.ts:1:1\n";
 		rack.child.stderr.emit("data", stderrLine);
+		// R-03：上一代输出到一半就被 SIGKILL，buffer 里会留下没有换行的半行 JSON。
+		rack.child.stdout.emit("data", '{"type":"reply","id":"trunc');
+		assert(rack.buffer.length > 0, "半行帧应先留在 buffer 里");
 
 		const exited = new Promise((resolve) => {
 			rack.onCrash((reason, members) => resolve({ reason, members }));
@@ -137,6 +140,10 @@ await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局
 			`崩溃 reason 应包含抽取的错误首行与日志路径：${crash.reason}`,
 		);
 		assert(existsSync(logPath), "rack 异常退出后应自动写入全局崩溃日志");
+		assert(
+			rack.buffer === "",
+			`结算后必须清空上一代缓冲，否则新代首帧会与半行拼坏并被 JSON.parse 静默丢弃：${JSON.stringify(rack.buffer)}`,
+		);
 		const logged = readFileSync(logPath, "utf8");
 		assert(
 			logged.includes("[rack-exit]")

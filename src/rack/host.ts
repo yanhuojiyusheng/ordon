@@ -304,6 +304,9 @@ export class RackProcess {
 			if (this.child !== child) return;
 			if (this.disposed) return;
 			this.child = undefined;
+			// 上一代可能被 SIGKILL 截断在半行 JSON 上：不清缓冲的话，它在新进程首帧到达时
+			// 会拼成 `{...半行}{...first frame}`，JSON.parse 失败被静默丢弃，新代首帧凭空消失。
+			this.buffer = "";
 			this.lastStderr = stderrTail;
 			const baseReason = spawnError
 				? `rack ${this.name} spawn failed: ${spawnError.message}（cwd: ${this.cwd}）`
