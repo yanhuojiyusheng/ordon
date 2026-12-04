@@ -1,21 +1,19 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { matchesKey, sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { departmentLabel, numberedRoster } from "../team/department.js";
+import { matchesKey } from "@earendil-works/pi-tui";
 import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
 import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
-import { rule } from "./frame.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
+import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
 const PANEL_KEY = "steward-panel";
-const MAX_PANEL_ROWS = 12;
-/** 聚焦日志在窄窗口折叠，名单仍显示姓名和状态。 */
+/** boss 计划框最多 9 行（标题 + `plan` 工具上限的 8 步），状态条另占一行。 */
+const MAX_PANEL_ROWS = 9;
+/** 聚焦日志在窄窗口折叠、状态条丢掉任务名，只留对话对象与计数。 */
 const NARROW_COLUMNS = 60;
-const PREVIEW_FRAME_MS = 40;
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
  * 两次手动重绘的最小间隔（毫秒）。
@@ -102,8 +100,8 @@ function stateStyle(state: string): { icon: string; color: string } {
  * steward 模式的界面层。
  *
  * 前台会话本身就是 boss，因此「进入模式」只改外观与提示注入：
- * 编辑器上方一条状态行（`─ steward · 对话对象 boss · N 人 · M 运行 ─────`），
- * boss 视图显示成员名单及滚动预览，成员视图显示实时日志。
+ * 编辑器上方一条状态行（`── steward · 对话对象 boss · N 人 · M 运行 ─────`），
+ * boss 有执行计划时在状态条上方挂计划框，聚焦成员时挂该成员的实时日志。
  * Pi 自己的页脚始终保留，退出时移除面板并还原编辑器。
  */
 export class StewardUI {
@@ -276,12 +274,12 @@ export class StewardUI {
 			return this.editor;
 		});
 
-		// 成员名单和状态都画在输入框上方。
+		// 状态条（以及 boss 计划或聚焦成员日志）画在输入框上方。
 		ctx.ui.setWidget(
 			PANEL_KEY,
 			(tui, theme) => {
 				this.tui = tui;
-				return new StewardPanel(this.runtime, theme, () => this.renderPanel(PREVIEW_FRAME_MS), () => {
+				return new StewardPanel(this.runtime, theme, () => {
 					// 面板每帧都会调它：stale ctx 上抛出的异常会直接炸掉渲染。
 					const ctx = this.getCtx();
 					return ctx ? this.safeBossBusy(ctx) : false;
@@ -415,212 +413,180 @@ export class StewardEditor extends CustomEditor {
 	}
 }
 
-/** 输入框上方的团队概览、成员预览和聚焦日志。 */
+/**
+ * 输入框上方的面板：最下面恒为一行状态条，上面按需挂一块内容。
+ *
+ * - 对话对象是 boss：boss 有执行计划时，在状态条上方画计划框（标题 + 三态步骤），没有就只剩状态条。
+ * - 对话对象是成员（`/steward switch`）：在状态条上方画该成员的聚焦头、步骤树与固定 8 行实时日志。
+ *
+ * 成员名单不再常驻面板，完整名单用 `/steward status` 或 `/steward view` 查看。
+ */
 export class StewardPanel implements Component {
-	private previews = new Map<string, { end: number; nextFrameAt: number; text: string }>();
-
 	private readonly runtime: StewardRuntime;
 	private readonly theme: Theme;
-	private readonly requestFrame?: () => void;
 	/** boss 这一侧在不在干活：决定状态条右边写「esc 中断」还是「esc 退出」。 */
 	private readonly bossBusy: () => boolean;
 
-	constructor(
-		runtime: StewardRuntime,
-		theme: Theme,
-		requestFrame?: () => void,
-		bossBusy: () => boolean = () => false,
-	) {
+	constructor(runtime: StewardRuntime, theme: Theme, bossBusy: () => boolean = () => false) {
 		this.runtime = runtime;
 		this.theme = theme;
-		this.requestFrame = requestFrame;
 		this.bossBusy = bossBusy;
 	}
 
-	render(width: number, now = Date.now()): string[] {
-		const paint = (color: string, text: string) => {
-			try {
-				return this.theme.fg(color as never, text);
-			} catch {
-				return text;
-			}
-		};
+	private readonly paint = (color: string, text: string, bold = false): string => {
+		if (!text) return "";
+		let out = text;
+		try {
+			if (bold && typeof this.theme.bold === "function") out = this.theme.bold(out);
+		} catch {
+			// 加粗失败就不加粗，颜色照上。
+		}
+		try {
+			return this.theme.fg(color as never, out);
+		} catch {
+			return out;
+		}
+	};
+
+	private line(segs: readonly Seg[], width: number): string {
+		return segLine(segs, width, this.paint);
+	}
+
+	render(width: number): string[] {
 		if (width <= 2) return [];
 		const rows = this.runtime.lines();
 		const focus = this.runtime.focus;
 		const focused = focus ? rows.find((row) => row.name === focus) : undefined;
-		const running = rows.filter((row) => row.state === "running");
-		const out: string[] = [];
-
 		const bossPlan = !focused ? this.runtime.bossActivePlan?.() : undefined;
-		const bossCounts = bossPlan ? planCounts(bossPlan.plan) : undefined;
-		const who = focused
-			? focused.codename
-			: bossCounts && bossCounts.total > 0
-				? `boss [${bossCounts.done}/${bossCounts.total}]`
-				: "boss";
-		const task = width >= NARROW_COLUMNS ? this.runtime.currentTask : undefined;
-		const head = ` steward · 对话对象 ${who} · ${rows.length} 人 · ${running.length} 运行${task ? ` · ${task}` : ""}`;
-		// 右边那句要跟着行为走：boss 在干活时 esc 是「中断这一轮」，不是「退出」。
-		// 以前永远写「esc 退出」，与新行为矛盾（用户会按下去发现没退）。
-		const escapeHint = this.bossBusy() ? "esc 中断" : "esc 退出";
-		out.push(paint("accent", rule(width, ` ${head} `, ` ${escapeHint} `)));
-
-		if (focused) {
-			if (width < NARROW_COLUMNS) return out;
-			const { icon, color } = stateStyle(focused.state);
-			const focusPlanTag =
-				focused.planTotal && focused.planTotal > 0 ? ` · ${focused.planDone ?? 0}/${focused.planTotal}` : "";
-			out.push(
-				paint(
-					color,
-					clipDisplay(`${icon} ${focused.codename} · ${focused.role}/${focused.department || "boss 直属"} · ${focused.state}${focusPlanTag}`, width),
-				),
-			);
-			if (focused.plan?.steps.length) {
-				const counts = planCounts(focused.plan);
-				const notePart = focused.plan.note ? ` · ${paint("muted", focused.plan.note)}` : "";
-				out.push(clipDisplay(`  ${paint("accent", `${counts.done}/${counts.total} steps`)}${notePart}`, width));
-				focused.plan.steps.forEach((step, idx) => {
-					const branch = paint("dim", idx === 0 ? "  └ " : "    ");
-					const item =
-						step.status === "done"
-							? `${paint("success", "✓")} ${paint("muted", step.title)}`
-							: step.status === "in_progress"
-								? `${paint("warning", "●")} ${step.title}`
-								: paint("dim", `○ ${step.title}`);
-					out.push(clipDisplay(`${branch}${item}`, width));
-				});
-			}
-			const prefix = "  ";
-			const room = width - prefix.length;
-			const win = focusWindow(
-				focused.recent ?? [],
-				focused.lastText,
-				FOCUS_WINDOW_ROWS,
-				room,
-				focused.state === "running" ? "… 正在思考（还没有输出）" : undefined,
-			);
-			win.lines.forEach((line, index) => {
-				const isLive = win.live && index === win.lines.length - 1;
-				let text = line;
-				if (index === 0 && win.hidden > 0) text = line ? `↑ ${win.hidden} 行 · ${line}` : `↑ ${win.hidden} 行`;
-				const clipped = truncateToWidth(text, room);
-				const body = isLive ? clipped : paint("dim", clipped);
-				out.push(paint("dim", isLive ? "▸ " : prefix) + body);
-			});
-			// 分隔线：把「这个人的日志」和「其他人概览」分开（e2e 也按它找窗口的下沿）。
-			out.push(paint("dim", clipDisplay(` ${"─".repeat(Math.max(0, width - 2))}`, width)));
-			const others = rows.filter((row) => row.name !== focus);
-			if (others.length > 0) {
-				const brief = others.map((row) => `${stateStyle(row.state).icon} ${row.codename} ${row.state}`).join("  ");
-				out.push(paint("muted", clipDisplay(`  ${brief}`, width)));
-			}
-			return out;
-		}
-
-		const groups = numberedRoster(rows);
-		const grouped = groups.size > 1;
-		const headingRows = grouped ? groups.size : 0;
-		const overflow = rows.length + headingRows > MAX_PANEL_ROWS;
-		let slots = MAX_PANEL_ROWS - Number(overflow);
-		const visibleNames = new Set<string>();
-		if (!rows.length) out.push(paint("muted", clipDisplay(" 还没有成员 · 让 boss 调用 hire 组建团队", width)));
-
-		const previewWidth = Math.max(0, Math.min(Math.floor(width * 0.55), width - 38));
-		const memberWidth = previewWidth ? width - previewWidth - 2 : width;
-		let animating = false;
-		for (const group of groups.values()) {
-			if (slots <= Number(grouped)) break;
-			if (grouped) {
-				out.push(paint("muted", clipDisplay(` ${departmentLabel(group[0]!.member)}`, width)));
-				slots--;
-			}
-			for (const { member: row, number } of group.slice(0, slots)) {
-				slots--;
-				visibleNames.add(row.name);
-				const { icon, color } = stateStyle(row.state);
-				const role = memberWidth >= 25 ? ` · ${row.role}` : "";
-				const planTag = row.planTotal && row.planTotal > 0 ? ` · ${row.planDone ?? 0}/${row.planTotal}` : "";
-				const status = truncateToWidth(`${role} · ${row.state}${planTag}`, Math.max(1, memberWidth - 1));
-				const name = truncateToWidth(` ${number}. ${icon} ${row.codename}`, Math.max(1, memberWidth - visibleWidth(status)));
-				const prefix = paint("success", name) + paint(color, status);
-				if (!row.preview) this.previews.delete(row.name);
-				if (!row.preview) {
-					if (row.planCurrent && previewWidth) {
-						const fallbackTail = truncateToWidth(`● ${row.planCurrent}`, previewWidth, "…");
-						const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
-						const padding = " ".repeat(Math.max(0, previewWidth - visibleWidth(fallbackTail)));
-						out.push(prefix + " ".repeat(space) + paint("dim", padding + fallbackTail));
-					} else {
-						out.push(prefix);
-					}
-					continue;
-				}
-				if (!previewWidth) {
-					out.push(prefix);
-					continue;
-				}
-				const { text: tail, pending } = this.advancePreview(
-					row.name,
-					row.preview,
-					previewWidth,
-					now,
-					row.state === "running",
-				);
-				animating ||= pending;
-				const space = Math.max(0, width - previewWidth - visibleWidth(prefix));
-				const padding = " ".repeat(previewWidth - visibleWidth(tail));
-				out.push(prefix + " ".repeat(space) + paint("dim", padding + tail));
-			}
-		}
-		for (const name of this.previews.keys()) {
-			if (!visibleNames.has(name)) this.previews.delete(name);
-		}
-		if (animating) this.requestFrame?.();
-		const hidden = rows.length - visibleNames.size;
-		if (hidden > 0) out.push(paint("dim", clipDisplay(` … 另有 ${hidden} 位成员（/steward status 看全部）`, width)));
-		return out;
+		const body = focused
+			? width >= NARROW_COLUMNS
+				? this.focusBlock(focused, width)
+				: []
+			: bossPlan?.plan.steps.length
+				? this.planBlock(bossPlan.plan, width)
+				: [];
+		return [...body, this.statusBar(rows, focused, bossPlan?.plan, width, body.length > 0)];
 	}
 
-	private advancePreview(
-		name: string,
-		preview: NonNullable<PanelRow["preview"]>,
+	/** 最下面那一行：`├─ steward · 对话对象 boss [1/3] · 7 人 · 2 运行 · 任务 ──── ⚠ 1 异常 · esc 中断 ─`。 */
+	private statusBar(
+		rows: PanelRow[],
+		focused: PanelRow | undefined,
+		bossPlan: TaskPlanSnapshot | undefined,
 		width: number,
-		now: number,
-		isRunning = true,
-	): { text: string; pending: boolean } {
-		const { start, settledEnd } = preview;
-		const text = preview.text.trimEnd();
-		const textEnd = start + text.length;
-		let state = this.previews.get(name);
-		if (!state || state.end > start + preview.text.length) {
-			const initialEnd = !isRunning
-				? textEnd
-				: settledEnd !== undefined
-					? Math.max(start, Math.min(textEnd, settledEnd))
-					: start;
-			const rawInit = initialEnd > start ? text.slice(0, initialEnd - start) : "";
-			const initialText = rawInit
-				? sliceByColumn(rawInit, Math.max(0, visibleWidth(rawInit) - width), width, true)
-				: "";
-			state = { end: initialEnd, nextFrameAt: 0, text: initialText };
-			this.previews.set(name, state);
+		boxed: boolean,
+	): string {
+		const running = rows.filter((row) => row.state === "running").length;
+		const alerts = rows.filter((row) => row.state === "stuck" || row.state === "dead").length;
+		const counts = bossPlan ? planCounts(bossPlan) : undefined;
+		const who = focused
+			? focused.codename
+			: counts && counts.total > 0
+				? `boss [${counts.done}/${counts.total}]`
+				: "boss";
+		const task = width >= NARROW_COLUMNS ? this.runtime.currentTask : undefined;
+		const head: Seg[] = [
+			["borderMuted", boxed ? GUTTER.joint : GUTTER.plain],
+			["accent", "steward", true],
+			["dim", " · "],
+			["muted", "对话对象 "],
+			[focused ? "success" : "accent", who, true],
+			["dim", " · "],
+			["text", `${rows.length} 人`],
+			["dim", " · "],
+			[running > 0 ? "accent" : "muted", `${running} 运行`],
+		];
+		const taskSegs: Seg[] = task ? [["dim", " · "], ["muted", task]] : [];
+		// 右边那句要跟着行为走：boss 在干活时 esc 是「中断这一轮」，不是「退出」。
+		const escape: Seg[] = [["muted", this.bossBusy() ? "esc 中断" : "esc 退出"]];
+		const alert: Seg[] = alerts > 0 ? [["warning", `⚠ ${alerts} 异常`], ["dim", " · "]] : [];
+		// 放不下时按优先级逐级让位：先丢任务名，再丢异常数，最后丢右侧提示，左侧计数始终保留。
+		const candidates: Array<[Seg[], Seg[]]> = [
+			[[...head, ...taskSegs], [...alert, ...escape]],
+			[head, [...alert, ...escape]],
+			[head, escape],
+			[head, []],
+		];
+		for (const [left, right] of candidates) {
+			const tail: Seg[] = right.length ? [["borderMuted", " "], ...right, ["borderMuted", " ─"]] : [];
+			const fill = width - segWidth(left) - 1 - segWidth(tail);
+			if (fill >= 1) return this.line([...left, ["borderMuted", ` ${"─".repeat(fill)}`], ...tail], width);
 		}
-		const offset = Math.max(0, state.end - start);
-		if (offset < text.length && now >= state.nextFrameAt) {
-			const next = graphemes.segment(text).containing(offset);
-			if (next) {
-				// 流式输出可能补全上帧的字形。源缓冲裁掉的内容则留在显示缓冲里逐步移出。
-				const overlap = offset - next.index;
-				if (overlap > 0) state.text = state.text.slice(0, -overlap);
-				state.text += next.segment;
-				state.end = start + next.index + next.segment.length;
+		return this.line(head, width);
+	}
+
+	/** boss 计划框：标题一行 + 每步一行。 */
+	private planBlock(plan: TaskPlanSnapshot, width: number): string[] {
+		const counts = planCounts(plan);
+		const title: Seg[] = [
+			["borderMuted", GUTTER.top],
+			["accent", "boss 计划", true],
+			["dim", " · "],
+			["text", `${counts.done}/${counts.total}`],
+			...(plan.note ? ([["dim", " · "], ["muted", plan.note]] as Seg[]) : []),
+		];
+		const steps = plan.steps.slice(0, MAX_PANEL_ROWS - 1).map((step) => this.line([["borderMuted", GUTTER.side], ...this.stepSegs(step)], width));
+		return [this.line(title, width), ...steps];
+	}
+
+	/** 三态步骤：✓ 已完成（淡）· ● 进行中（高亮）· ○ 待办（暗）。 */
+	private stepSegs(step: TaskPlanSnapshot["steps"][number]): Seg[] {
+		if (step.status === "done") return [["success", "✓ "], ["muted", step.title]];
+		if (step.status === "in_progress") return [["warning", "● "], ["text", step.title, true]];
+		return [["dim", `○ ${step.title}`]];
+	}
+
+	/** 聚焦成员：聚焦头 + 步骤树（如有）+ 固定行数的实时日志。 */
+	private focusBlock(focused: PanelRow, width: number): string[] {
+		const out: string[] = [];
+		const { icon, color } = stateStyle(focused.state);
+		const planTag = focused.planTotal && focused.planTotal > 0 ? ` · ${focused.planDone ?? 0}/${focused.planTotal}` : "";
+		out.push(
+			this.line(
+				[
+					["borderMuted", GUTTER.top],
+					[color, `${icon} `],
+					["success", focused.codename, true],
+					["muted", ` · ${focused.role}/${focused.department || "boss 直属"} · `],
+					[color, focused.state],
+					["muted", planTag],
+				],
+				width,
+			),
+		);
+		if (focused.plan?.steps.length) {
+			if (focused.plan.note) out.push(this.line([["borderMuted", GUTTER.side], ["muted", focused.plan.note]], width));
+			for (const step of focused.plan.steps) out.push(this.line([["borderMuted", GUTTER.side], ...this.stepSegs(step)], width));
+		}
+		const marker = "  ";
+		const room = Math.max(1, width - GUTTER.side.length - marker.length);
+		const win = focusWindow(
+			focused.recent ?? [],
+			focused.lastText,
+			FOCUS_WINDOW_ROWS,
+			room,
+			focused.state === "running" ? "… 正在思考（还没有输出）" : undefined,
+		);
+		win.lines.forEach((text, index) => {
+			const isLive = win.live && index === win.lines.length - 1;
+			const shown = index === 0 && win.hidden > 0 ? (text ? `↑ ${win.hidden} 行 · ${text}` : `↑ ${win.hidden} 行`) : text;
+			// 补位的空行只画竖线：行数固定（防闪），但不留一串尾随空格。
+			if (!shown && !isLive) {
+				out.push(this.paint("borderMuted", GUTTER.side.trimEnd()));
+				return;
 			}
-			state.nextFrameAt = now + PREVIEW_FRAME_MS;
-		}
-		state.text = sliceByColumn(state.text, Math.max(0, visibleWidth(state.text) - width), width, true);
-		return { text: state.text, pending: state.end < textEnd };
+			out.push(
+				this.line(
+					[
+						["borderMuted", GUTTER.side],
+						[isLive ? "accent" : "dim", isLive ? "▸ " : marker],
+						[isLive ? "text" : "dim", shown],
+					],
+					width,
+				),
+			);
+		});
+		return out;
 	}
 
 	invalidate(): void {}

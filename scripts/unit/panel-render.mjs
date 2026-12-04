@@ -23,7 +23,6 @@ import {
 	root,
 	runStewardCommand,
 	saveTeam,
-	sliceByColumn,
 	statusModule,
 	stewardPaths,
 	uiModule,
@@ -105,116 +104,78 @@ const runRow = (name, codename, extra = {}) => ({
 	...extra,
 });
 
-await check("状态条：对话对象、团队人数、运行数都在第一行", () => {
+await check("状态条：恒为面板最后一行，写清对话对象、团队人数、运行数", () => {
 	const rows = [
 		runRow("w1", "阿岩", { currentTool: "bash", lastText: "正在跑 pnpm test" }),
 		runRow("w2", "小满", { state: "idle" }),
 	];
 	const boss = panelOf(rows, undefined).render(100);
-	assert(boss.length >= 1, "boss 视图至少要有状态条");
-	const head = boss[0];
+	assert(boss.length === 1, `boss 没有计划时面板只剩一行状态条：${JSON.stringify(boss)}`);
+	const head = boss.at(-1);
 	assert(head.includes("对话对象 boss"), `状态条没写对话对象：${head}`);
 	assert(head.includes("2 人"), `状态条没写团队人数：${head}`);
 	assert(head.includes("1 运行"), `状态条没写运行数：${head}`);
+	assert(head.startsWith("── steward") && visibleWidth(head) === 100, `无内容挂载时状态条以横线起头并铺满整行：${head}`);
 	// 成员视图下对话对象要换成那个成员（只显示中文代号，不带英文 id）。
 	const member = panelOf(rows, "w1").render(100);
-	assert(member[0].includes("对话对象 阿岩") && !member[0].includes("(w1)"), `成员视图没突出当前对象：${member[0]}`);
-	assert(member[1].includes("阿岩 · worker") && !member[1].includes("(w1)"), `成员行仅显示中文名字：${member[1]}`);
+	assert(member.at(-1).includes("对话对象 阿岩") && !member.at(-1).includes("(w1)"), `成员视图没突出当前对象：${member.at(-1)}`);
+	assert(member.at(-1).startsWith("├─ steward"), `聚焦日志挂在状态条上方时用 ├ 接口：${member.at(-1)}`);
+	assert(member[0].includes("阿岩 · worker") && !member[0].includes("(w1)"), `聚焦头仅显示中文名字：${member[0]}`);
 });
 
-await check("状态条：空闲与运行成员都有绿色人名、状态和淡色输出", async () => {
+await check("面板：不再常驻成员名单，异常成员在状态条右侧计数；/steward status 仍给完整名单", async () => {
 	const rows = [
 		runRow("w1", "阿岩", { currentTool: "bash", preview: { text: "检查中", start: 0 } }),
 		runRow("w2", "小满", { department: "体验", role: "manager", state: "idle" }),
-		runRow("w3", "老周", { currentTool: "read", role: "reviewer" }),
-		runRow("w4", "小雨", { department: "", role: "planner", state: "idle" }),
+		runRow("w3", "老周", { currentTool: "read", role: "reviewer", state: "stuck" }),
+		runRow("w4", "小雨", { department: "", role: "planner", state: "dead" }),
 	];
 	const colors = [];
-	const panel = new PanelForTest({ lines: () => rows }, { fg(color, text) { colors.push([color, text]); return text; } });
-	panel.render(100, 0);
-	panel.render(100, 40);
-	const lines = panel.render(100, 80);
-	assert(lines.length === 8, "三个分组标题和四位成员各占一行");
-	assert(lines[0].includes("2 运行"), "状态条应给出运行数");
-	assert(lines[1].includes("core") && lines[2].includes("worker · running") && lines[3].includes("reviewer"), "同部门成员相邻，每人显示职位和状态");
-	assert(!lines.some((line) => /\b(?:bash|read)\b/.test(line)), "工具详情不在名单或文字预览中闪现");
-	assert(lines[4].includes("体验") && lines[5].includes("manager · idle"), "另一部门有自己的名单");
-	assert(lines[6].includes("boss 直属") && lines[7].includes("planner"), "直属成员单独列出");
-	assert([2, 3, 5, 7].every((line, i) => lines[line].includes(`${i + 1}. `)), "面板编号按分组后的显示顺序连续递增");
-	const narrow = panel.render(40);
-	assert(narrow.every((line) => visibleWidth(line) <= 40) && narrow[5].includes("manager · idle"), "窄窗也应给职位和状态留空间");
-	assert(rows.every((row) => colors.some(([color, name]) => color === "success" && name.includes(row.codename))), "每个人名都走绿色主题色");
-	assert(!lines.some((line) => /\(w\d\)/.test(line)), `状态面板名单不显示英文 ID：${lines.join("\n")}`);
-	assert(colors.some(([color, text]) => color === "dim" && text.endsWith("检查中")), "右侧预览应使用淡色");
-	assert(!lines.join(" ").includes("现在没人干活"), "空闲成员也有自己的行");
+	const panel = new PanelForTest({ lines: () => rows }, { fg(color, text) { colors.push([color, text]); return text; } }, () => true);
+	const lines = panel.render(100);
+	assert(lines.length === 1, `名单不再画进面板：${JSON.stringify(lines)}`);
+	assert(!rows.some((row) => lines[0].includes(row.codename)), `状态条里不应出现成员名：${lines[0]}`);
+	assert(lines[0].includes("1 运行") && lines[0].includes("4 人"), `状态条应给出人数与运行数：${lines[0]}`);
+	assert(lines[0].includes("⚠ 2 异常 · esc 中断"), `卡住与失联合计为异常数，紧挨 esc 提示：${lines[0]}`);
+	assert(colors.some(([color, text]) => color === "warning" && text.includes("2 异常")), "异常数走 warning 色");
+	assert(colors.some(([color, text]) => color === "accent" && text === "steward"), "steward 标识走 accent 色");
+	assert(colors.some(([color, text]) => color === "borderMuted" && /^ ─+$/.test(text)), "填充横线走 borderMuted 色");
 	const notifications = [];
 	await runStewardCommand("status", {
 		runtime: { lines: () => rows, pendingApproval: () => undefined },
 		ctx: { ui: { notify: (text) => notifications.push(text) } },
 		reviewPendingHire: async () => {},
 	});
-	assert(/core[^\n]*\n[^\n]*1\. 阿岩[^\n]*worker[^\n]*\n[^\n]*2\. 老周[^\n]*reviewer/.test(notifications[0]), "完整名单复用面板的编号与分组顺序");
+	assert(/core[^\n]*\n[^\n]*1\. 阿岩[^\n]*worker[^\n]*\n[^\n]*2\. 老周[^\n]*reviewer/.test(notifications[0]), "完整名单仍按分组编号列出");
 });
 
-await check("状态条：部门标题、成员和省略提示共用名单行数上限", () => {
-	const rows = Array.from({ length: 12 }, (_, i) => runRow(`w${i}`, `成员${i}`, { department: `部门${i}` }));
-	const partial = panelOf(rows, undefined).render(56);
-	assert(partial.length <= 13, "概览下面的名单最多 12 行，包含部门标题和省略提示");
-	assert(partial[1].includes("部门0") && partial[2].includes("1. "), "每个显示的部门标题都要有对应成员");
-	assert(partial.at(-2).includes("5. ") && partial.at(-1).includes("另有 7 位成员"), "裁切时保持原编号并标明隐藏人数");
-	const full = panelOf(rows.slice(0, 6), undefined).render(56);
-	assert(full.length === 13 && full.at(-1).includes("6. "), "刚好放下时不需要预留省略行");
+await check("计划框：boss 有计划时挂在状态条上方，标题 + 三态步骤，最多 9 行", () => {
+	const steps = Array.from({ length: 10 }, (_, i) => ({ title: `第${i + 1}步`, status: i < 2 ? "done" : i === 2 ? "in_progress" : "pending" }));
+	const panel = new PanelForTest(
+		{ lines: () => [], bossActivePlan: () => ({ taskId: "t-root", plan: { note: "全局联调", steps, updatedAt: 1 } }) },
+		themeOfTest,
+	);
+	const lines = panel.render(80);
+	assert(lines.length === 10, `计划框最多 9 行（标题 + 8 步）+ 状态条 1 行，实际 ${lines.length}`);
+	assert(lines[0] === "╭─ boss 计划 · 2/10 · 全局联调", `计划框标题：${lines[0]}`);
+	assert(lines[1] === "│ ✓ 第1步" && lines[3] === "│ ● 第3步" && lines[4] === "│ ○ 第4步", `三态步骤：${JSON.stringify(lines.slice(1, 5))}`);
+	assert(lines.at(-1).startsWith("├─ steward") && lines.at(-1).includes("对话对象 boss [2/10]"), `状态条在最下方：${lines.at(-1)}`);
+	for (const width of [30, 56]) {
+		assert(panel.render(width).every((line) => visibleWidth(line) <= width), `${width} 列下计划框不超宽`);
+	}
 });
 
-await check("虚影：固定区域从右补字、从左退出，并保留最后一帧", () => {
-	const text = "abcdefghijklmnopqrstuvw xyz ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-	const row = runRow("w1", "阿岩", { preview: { text, start: 0 } });
-	let frames = 0;
-	const panel = new PanelForTest({ lines: () => [row] }, themeOfTest, () => frames++);
-	let before;
-	for (let frame = 0; frame < 60; frame++) before = panel.render(60, frame * 40)[1];
-	const extra = " 确认👩‍💻通过。最后一句";
-	row.preview = { text: text + extra, start: 0 };
-	const first = panel.render(60, 2_400)[1];
-	const next = panel.render(60, 2_440)[1];
-	assert(first.endsWith("YZ ") && next.endsWith("YZ 确"), "每帧只从右边补一个完整字形");
-	assert(panel.render(60, 2_445)[1] === next, "密集重绘不应加快滚动");
-	assert(sliceByColumn(first, 0, 30) === sliceByColumn(before, 0, 30), "输出不能推动姓名和状态");
-	let last;
-	for (let frame = 62; frame < 80; frame++) last = panel.render(60, frame * 40)[1];
-	assert(last.endsWith(extra) && !last.includes("abcdefghijklmnop"), "新字到右边，早先的字离开左边");
-	assert(visibleWidth(last) === 60, "中文和 emoji 也要占固定列宽");
-	const count = frames;
-	assert(panel.render(60, 60_000)[1] === last && frames === count, "输出停下后原位保留，不再排帧");
-
+await check("虚影：成块换行、空白和标记只产生一个分隔空格（view 卡片与回执摘要共用）", () => {
 	const { paths } = freshProject("preview-whitespace");
 	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
-	const update = (delta) => {
-		tracker.observe("w1", { kind: "text_delta", text: delta });
-		row.preview = tracker.get("w1").preview;
-	};
 	tracker.begin("w1");
-	const streamingPanel = new PanelForTest({ lines: () => [row] }, themeOfTest, () => frames++);
-	update("确认👩‍💻通过");
-	let stable;
-	for (let frame = 0; frame < 10; frame++) stable = streamingPanel.render(60, frame * 40)[1];
-	const stableFrames = frames;
-	update("\r\n\t> ".repeat(100));
-	assert(streamingPanel.render(60, 500)[1] === stable && frames === stableFrames, "成块换行、空白和标记不应挤出旧字或触发空动画");
-	update("\r\n\t**新行**");
-	streamingPanel.render(60, 600);
-	streamingPanel.render(60, 640);
-	const previous = streamingPanel.render(60, 680)[1];
-	assert(previous.endsWith("确认👩‍💻通过 新行"), "跨批次的换行只产生一个分隔空格");
-	update("B".repeat(250) + "最后一段");
-	assert(streamingPanel.render(60, 690)[1] === previous, "原始缓冲即使换过一轮，当前帧也要留住");
-	assert(streamingPanel.render(60, 720)[1].endsWith("通过 新行B"), "缓冲截断后旧字也应逐步从左退出");
-	let final;
-	for (let frame = 19; frame < 230; frame++) final = streamingPanel.render(60, frame * 40)[1];
-	assert(final.endsWith("最后一段"), "大量输出结束后保留最新一段");
+	tracker.observe("w1", { kind: "text_delta", text: "确认👩‍💻通过" });
+	tracker.observe("w1", { kind: "text_delta", text: "\r\n\t> ".repeat(100) });
+	tracker.observe("w1", { kind: "text_delta", text: "\r\n\t**新行**" });
+	assert(tracker.get("w1").preview.text.trimEnd().endsWith("确认👩‍💻通过 新行"), `跨批次的换行只产生一个分隔空格：${tracker.get("w1").preview.text}`);
 });
 
-await check("状态条：成员视图给几行实时日志，别人只留概览", () => {
+await check("状态条：成员视图给几行实时日志，状态条压在最下方", () => {
 	const rows = [
 		runRow("w1", "阿岩", {
 			currentTool: "bash",
@@ -225,13 +186,13 @@ await check("状态条：成员视图给几行实时日志，别人只留概览"
 		runRow("w2", "小满", { state: "idle" }),
 	];
 	const lines = panelOf(rows, "w1").render(100);
-	// 状态条 + 成员行 + FOCUS_WINDOW_ROWS 行日志 + 其他人概览
-	assert(lines.length >= 3 + FOCUS_WINDOW_ROWS, `成员视图要给够实时日志，实际只有 ${lines.length} 行`);
-	assert(lines.join("\n").includes("正在跑 pnpm test"), "实时日志里没有最新一句");
-	assert(lines.at(-1).includes("小满"), `末尾应给其他人一句概览：${lines.at(-1)}`);
+	// 聚焦头 + FOCUS_WINDOW_ROWS 行日志 + 状态条
+	assert(lines.length === 2 + FOCUS_WINDOW_ROWS, `成员视图行数应恒定，实际 ${lines.length}`);
+	assert(lines.at(-2) === "│ ▸ 正在跑 pnpm test", `正在写的一行贴着状态条：${lines.at(-2)}`);
+	assert(lines.at(-1).includes("对话对象 阿岩") && !lines.join("\n").includes("小满"), `其他成员不再出现在面板：${lines.join("\n")}`);
 });
 
-await check("状态条：窄窗口保留名字与状态，不撑出屏幕", () => {
+await check("状态条：窄窗口只留一行状态条，计数不丢、不撑出屏幕", () => {
 	const rows = [
 		runRow("w1", "阿岩", {
 			currentTool: "bash",
@@ -241,15 +202,16 @@ await check("状态条：窄窗口保留名字与状态，不撑出屏幕", () =
 		}),
 		runRow("w2", "小满", { state: "idle" }),
 	];
-	for (const width of [40, 59]) {
+	for (const width of [40, 56, 59]) {
 		for (const focus of ["w1", undefined]) {
 			const lines = panelOf(rows, focus).render(width);
-			assert(lines.length === (focus ? 1 : 3), `${width} 列下：聚焦折叠日志，boss 保留两行成员`);
+			assert(lines.length === 1, `${width} 列下聚焦日志折叠、只剩状态条`);
 			assert(lines[0].includes("对话对象"), `${width} 列下要保留对话对象`);
-			assert(lines.every((line) => visibleWidth(line) <= width), `${width} 列下成员面板超宽`);
-			if (!focus) assert(lines[1].includes("阿岩") && lines[1].includes("running") && lines[2].includes("小满") && lines[2].includes("idle"), "窄窗优先留人名及状态");
+			assert(lines.every((line) => visibleWidth(line) <= width), `${width} 列下面板超宽`);
 		}
 	}
+	const narrow = panelOf(rows, undefined).render(56)[0];
+	assert(narrow.includes("2 人") && narrow.includes("1 运行") && visibleWidth(narrow) === 56, `56 列下计数完整并铺满：${narrow}`);
 });
 
 await check("编辑器：paddingX 至少 1，避免第一个字符被左侧竖线盖住", () => {
@@ -275,7 +237,7 @@ await check("虚影：工具开始后不清空（否则干活那几分钟面板�
 	const status = tracker.get("w1");
 	assert(status.preview.text === "先核对 README 的原文 确认。再核对！", "预览跨工具与句末标点延续");
 	const lines = panelOf([runRow("w1", "阿岩", status)], "w1").render(100);
-	assert(lines.includes("  $ bash git status --short"), "工具结束后仍可在聚焦日志回看详情");
+	assert(lines.includes("│   $ bash git status --short"), `工具结束后仍可在聚焦日志回看详情：${JSON.stringify(lines)}`);
 	const stored = getStatus(stewardPaths(dir), "w1");
 	assert(stored.preview === undefined && stored.recent === undefined, "预览和工具日志不能落盘");
 });
@@ -409,9 +371,10 @@ await check("状态条与聚焦视图：展示 boss [k/N]、成员 k/N、空闲�
 		themeOfTest,
 	);
 	const bossLines = panel.render(100);
-	assert(bossLines[0].includes("对话对象 boss [1/2]"), `Boss 顶栏应显示 [k/N]：${bossLines[0]}`);
-	assert(bossLines[1].includes("顾远 · worker · idle · 1/3"), `成员行应显示 k/N 进度：${bossLines[1]}`);
-	assert(bossLines[1].endsWith("● 修补分支"), `空闲无流式预览时右侧应回退展示当前 ● 步骤名：${bossLines[1]}`);
+	assert(bossLines.at(-1).includes("对话对象 boss [1/2]"), `Boss 状态条应显示 [k/N]：${bossLines.at(-1)}`);
+	assert(bossLines[0] === "╭─ boss 计划 · 1/2 · 统筹两步走", `计划框标题带进度与备注：${bossLines[0]}`);
+	assert(bossLines[1] === "│ ✓ 立项" && bossLines[2] === "│ ● 验收", `计划框逐步列出三态：${JSON.stringify(bossLines)}`);
+	assert(!bossLines.join("\n").includes("顾远"), "boss 视图不再列成员行");
 
 	const focusedPanel = new PanelForTest(
 		{
@@ -420,13 +383,14 @@ await check("状态条与聚焦视图：展示 boss [k/N]、成员 k/N、空闲�
 		},
 		themeOfTest,
 	);
-	const focusLines = focusedPanel.render(100).join("\n");
+	const focusLines = focusedPanel.render(100);
+	assert(focusLines[0] === "╭─ ○ 顾远 · worker/core · idle · 1/3", `聚焦头：${focusLines[0]}`);
 	assert(
-		focusLines.includes("1/3 steps · 定位核心逻辑") &&
-			focusLines.includes("└ ✓ 读配置") &&
-			focusLines.includes("● 修补分支") &&
-			focusLines.includes("○ 验证回归"),
-		`/steward switch 聚焦视图应渲染紧凑三态步骤树：\n${focusLines}`,
+		focusLines[1] === "│ 定位核心逻辑" &&
+			focusLines[2] === "│ ✓ 读配置" &&
+			focusLines[3] === "│ ● 修补分支" &&
+			focusLines[4] === "│ ○ 验证回归",
+		`/steward switch 聚焦视图应渲染紧凑三态步骤树：\n${focusLines.join("\n")}`,
 	);
 });
 
@@ -441,11 +405,11 @@ await check("聚焦：switch 后保留段落和代码缩进，工具开始后不
 	runtime.tracker.begin("lin");
 	runtime.tracker.observe("lin", { kind: "text_delta", text: "先看 README.md。\n\n```ts\n  run();" });
 	let lines = panel.render(80);
-	assert(lines.slice(6, 10).join("\n") === "  先看 README.md。\n  \n  ```ts\n▸   run();", `切换后应保留输出格式：${JSON.stringify(lines)}`);
+	assert(lines.slice(5, 9).join("\n") === "│   先看 README.md。\n│\n│   ```ts\n│ ▸   run();", `切换后应保留输出格式：${JSON.stringify(lines)}`);
 	runtime.tracker.observe("lin", { kind: "tool_start", tool: "edit" });
 	lines = panel.render(80);
-	const fence = lines.indexOf("  ```ts");
-	assert(fence >= 0 && lines[fence + 1] === "    run();" && lines[fence + 2] === "  $ edit", `工具详情追加在上一行之后，实时标记消失：${JSON.stringify(lines)}`);
+	const fence = lines.indexOf("│   ```ts");
+	assert(fence >= 0 && lines[fence + 1] === "│     run();" && lines[fence + 2] === "│   $ edit", `工具详情追加在上一行之后，实时标记消失：${JSON.stringify(lines)}`);
 	runtime.stop();
 });
 
@@ -467,7 +431,7 @@ await check("M14：异步用例里的断言失败会被计入失败，而不是�
 	assert(caught === "async boom", `异步抛错被吞掉了（caught=${JSON.stringify(caught)}）`);
 });
 
-await check("虚影：重启/reload 回填或非运行态重挂面板时直接停在末帧，不重播旧滚动；新吐字仍平滑滚动", () => {
+await check("虚影：重启/reload 从会话回填时标定 settledEnd（view 卡片直接停在末帧）", () => {
 	const { paths } = freshProject("preview-settled-reload");
 	mkdirSync(paths.sessions, { recursive: true });
 	const sessPath = join(paths.sessions, "w1.jsonl");
@@ -477,48 +441,9 @@ await check("虚影：重启/reload 回填或非运行态重挂面板时直接�
 		`${JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: oldHistory }] } })}\n`,
 		"utf8",
 	);
-
-	// 1) 从 session JSONL 恢复时自动标定 settledEnd；新面板首次渲染直接停在末帧且不触发滚动定时器。
 	const recovered = statusModule.hydrateMemberOutputFromSession(sessPath);
 	assert(
 		recovered.preview && recovered.preview.settledEnd === recovered.preview.start + recovered.preview.text.trimEnd().length,
 		`hydrate 应设置 settledEnd：${JSON.stringify(recovered.preview)}`,
 	);
-
-	let frames = 0;
-	const reloadedPanel = new PanelForTest(
-		{ lines: () => [runRow("w1", "阿岩", { state: "idle", preview: recovered.preview })] },
-		themeOfTest,
-		() => { frames += 1; },
-	);
-	const idleFirst = reloadedPanel.render(80, 10_000)[1];
-	assert(idleFirst.endsWith("待进一步验证。") && frames === 0, `idle 回填首帧应直达末帧且零动画帧：${idleFirst}`);
-
-	// 2) reload 后成员以 running 恢复且已有 settledEnd 时，历史前缀直接静止，仅新追吐的文字逐帧滚动。
-	const tracker = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
-	tracker.states.set("w1", { name: "w1", state: "running", lastEventAt: 1000, preview: { ...recovered.preview } });
-	let streamFrames = 0;
-	const runningPanel = new PanelForTest(
-		{ lines: () => [runRow("w1", "阿岩", { state: "running", preview: tracker.get("w1").preview })] },
-		themeOfTest,
-		() => { streamFrames += 1; },
-	);
-	const settledLine = runningPanel.render(80, 10_000)[1];
-	assert(settledLine.endsWith("待进一步验证。") && streamFrames === 0, `running 回填历史前缀首帧不得重播：${settledLine}`);
-
-	tracker.observe("w1", { kind: "text_delta", text: "新增" });
-	const step1 = runningPanel.render(80, 10_040)[1];
-	assert(step1.endsWith("验证。新") && streamFrames > 0, `新吐字应从已静止位置接着滚动（第 1 字）：${step1}`);
-	const step2 = runningPanel.render(80, 10_080)[1];
-	assert(step2.endsWith("验证。新增"), `新吐字应逐帧走完（第 2 字）：${step2}`);
-
-	// 3) 未带 settledEnd 的历史闲置状态（例如 /steward exit 后重新 attach）也不得重播。
-	let attachFrames = 0;
-	const attachedPanel = new PanelForTest(
-		{ lines: () => [runRow("w2", "周宁", { state: "idle", preview: { text: "上一轮报告早已结束并确认无误", start: 0 } })] },
-		themeOfTest,
-		() => { attachFrames += 1; },
-	);
-	const attachLine = attachedPanel.render(80, 20_000)[1];
-	assert(attachLine.endsWith("确认无误") && attachFrames === 0, `非运行态重挂面板不应重播旧滚动：${attachLine}`);
 });

@@ -362,8 +362,8 @@ check("界面：不画整屏框、不接管页脚，状态条写清对话对象/
 	assert(!/class StewardFooter/.test(tui), "StewardFooter 已移除：接管 footer 会盖住 pi 原生页脚");
 	assert(!/ui\.setFooter\(/.test(tui) && !/ui\.setStatus\(/.test(tui), "Steward 面板只放在编辑器上方");
 	assert(!/tui\.showOverlay\(/.test(frame), "整屏 overlay 已移除（上沿/两侧竖线）");
-	assert(/export function rule\(/.test(frame), "状态条要靠 frame.ts 的 rule() 画");
-	assert(/NARROW_COLUMNS/.test(tui) && /MAX_PANEL_ROWS/.test(tui), "窄终端宽度与成员行数上限要有定义");
+	assert(/export function segLine\(/.test(frame) && /segLine\(/.test(tui), "状态条要靠 frame.ts 的 segLine() 按显示列排版");
+	assert(/NARROW_COLUMNS/.test(tui) && /MAX_PANEL_ROWS/.test(tui), "窄终端宽度与计划框行数上限要有定义");
 	assert(/对话对象/.test(tui) && /运行/.test(tui), "状态条要写清对话对象与运行数");
 	assert(readme.includes("Pi 原生页脚") || readme.includes("pi 自己的页脚"), "README 要说明页脚必须可见");
 	assert(read("docs/DESIGN.md").includes("不接管页脚"), "DESIGN 要说明为什么不接管页脚");
@@ -421,8 +421,8 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const rows = /MAX_PANEL_ROWS = (\d+)/.exec(runtimeUi)?.[1];
 	assert(rows, "ui.ts 要有 MAX_PANEL_ROWS");
 	for (const [label, text] of [["src/tui/AGENTS.md", tuiAgents], ["README", readme]]) {
-		assert(text.includes(`最多 ${rows} 行`), `${label} 的成员行数要与 MAX_PANEL_ROWS 一致`);
-		assert(text.includes("淡色预览"), `${label} 要说明成员输出预览`);
+		assert(text.includes(`最多 ${rows} 行`), `${label} 的计划框行数要与 MAX_PANEL_ROWS 一致`);
+		assert(text.includes("计划框") && text.includes("/steward status"), `${label} 要说明面板挂 boss 计划框、完整名单去 /steward status`);
 	}
 	const bossRules = read("src/prompts/rules/boss.md");
 	const managerRules = read("src/prompts/rules/manager.md");

@@ -14,7 +14,7 @@
   1. 不带 start 也能进模式：编辑器上方出现 `steward · 对话对象 …` 状态条
   2. Pi 原生页脚（路径 + token/上下文/模型）始终可见
   3. 真实审批弹窗出现后才批准，审批终态与 `.pi/steward/team.json` 批次一致
-  4. 成员真的跑过工具（面板出现过 `running`）
+  4. 成员真的跑过工具（状态条出现过 `N 运行`，N ≥ 1）
   5. boss 空闲时按 esc：模式退出（壳消失）且进程不退出；boss 忙时按 esc 只中断本轮
      （src/tui/ui.ts:70-74 的 decideEscape 在 busy 时返回 let-host-handle），
      故探针先记下按下那一刻状态条右侧是「esc 中断」还是「esc 退出」，再按
@@ -57,52 +57,32 @@ TMUX_SESSION = f"steward-e2e-{uuid.uuid4().hex[:12]}"
 # 这里只用来抹掉夹具残留的内嵌 reset，避免它把代号与状态词割开。
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-# 成员行行锚图标 = `src/tui/ui.ts:76-96 stateStyle()` 与 `src/tui/view/palette.ts:183-233
-# stateVisual()` 两个 icon 集的并集：● running / ◐ waiting / ! stuck / ◌ interrupted /
-# × dead / ○ idle / ■ stopped / ? 兜底，加上 `◉`（仅卡片视图 running 的呼吸帧，
-# `src/tui/view/render.ts:962-967`，500ms 交替）、`⚠`/`◍`/`✖`（同样只属卡片视图）。
-# 注意：名单行与聚焦行恒用 stateStyle，`running` 在那里只画 `●`，**不会出现 `◉`**。
-# 图标只用来认「这是一行成员行」，能不能算命中只由行尾的 `· <state>` 决定。
-ROW_ICONS = "[●◉◐⚠!◌◍×✖■○?]"
-MEMBER_ROW = re.compile(
-    rf"^\s*(?:\d+\.\s*)?{ROW_ICONS}\s+\S", re.MULTILINE
-)
-MEMBER_ROW_RUNNING = re.compile(
-    rf"^\s*(?:\d+\.\s*)?{ROW_ICONS}\s+\S+.*? · (?:manager|worker|reviewer|planner)(?:/[^·\n]*)? · running(?=\s|$)",
-    re.MULTILINE,
-)
-# 状态条计数（`src/tui/ui.ts:456` 的 `${running.length} 运行`）只作合取项：
-# 单独成立绝不能算命中——旧口径的假阳性正出在「状态条 1 运行 + 面板全 idle」。
+# 面板不再常驻成员名单：输入框上方最下面恒为一行状态条
+# `── steward · 对话对象 … · N 人 · M 运行 · 任务 ──── esc 中断 ─`（boss 有计划或聚焦成员时左端是 `├─`），
+# 上面按需挂 boss 计划框或聚焦成员的实时日志（左侧 `╭─` / `│` 竖线）。
+STATUS_BAR_LINE = re.compile(r"^\s*(?:──|├─) steward · 对话对象 [^\n]*$", re.MULTILINE)
 STATUS_BAR_RUNNING = re.compile(r"· [1-9]\d* 运行\b")
-# 成员行里「图标与 ` · role · state` 之间」的标签段（第 1 组）。
-# 只给 `roster_row_full` / `roster_row_prefix` 两档契约切标签用，状态词表与行锚图标
-# 必须和 `MEMBER_ROW_RUNNING` 保持同一集合，否则同一帧在两个谓词里会得出不同结论。
-_LABEL_ROW = re.compile(
-    rf"^\s*(?:\d+\.\s*)?{ROW_ICONS}\s+([^\s·][^·\n]*?)"
-    r"\s* · (?:manager|worker|reviewer|planner)(?:/[^·\n]*)?"
-    r" · (?:idle|running|starting|stuck|dead|interrupted)\b",
-    re.MULTILINE,
+# 旧版常驻名单的成员行（`1. ● 阿岩 · worker · running`）：新面板里**不该**再出现。
+ROW_ICONS = "[●◐!◌×○■?]"
+OLD_ROSTER_ROW = re.compile(
+    rf"^\s*\d+\.\s*{ROW_ICONS}\s+\S+.*? · (?:manager|worker|reviewer|planner) · \w+", re.MULTILINE
 )
+# 聚焦块头部：`╭─ ● 阿岩 · worker/docs · running`。
+FOCUS_HEAD = re.compile(rf"^\s*╭─ {ROW_ICONS} \S+ · ")
+
+
+def status_bar_lines(text: str) -> list[str]:
+    """屏幕上所有状态条行（去掉 SGR 残留）。"""
+    return STATUS_BAR_LINE.findall(ANSI_RE.sub("", text))
 
 
 def sees_member_running(text: str) -> bool:
-    """成员行里真有 `· <role> · running` 才算数；状态条计数单独成立一律 False。
+    """状态条里出现 `· N 运行`（N ≥ 1）才算成员在干活。
 
-    三条硬约束（改动时不许破）：
-    1. 本函数【不读盘】：纯字符串谓词，只回答「这一帧算不算命中」。
-       诊断读盘（会话 JSONL / timeline.jsonl）只发生在 `busy_miss_reason()` 里，
-       且仅在忙等段超时后调用一次——否则每 1s 采样都读盘，IO 面放大 150 倍，
-       还会让断言依赖外部状态。
-    2. `MEMBER_ROW_RUNNING` 的行锚图标类【只】用于识别「这是一行成员行」，
-       能不能算命中只由行尾状态词决定，状态词必须锁死 `running`。
-       `■`(stopped) / `○`(idle) / `◐`(waiting) 等图标只进行锚、绝不当命中，
-       否则 `■` 行会被误判成在干活。
-    3. `STATUS_BAR_RUNNING` 的合取【不许删】。对话正文会回显面板行原文
-       （`  1. ● x · worker · running`），只靠成员行正则会在这种帧上假阳；
-       真值表第 ⑪ 帧（正文回显 + 状态条 0 运行 → 期望 False）就是这条护栏的
-       唯一守卫，删掉合取该帧立刻变红。
+    只认以 `── steward · 对话对象` / `├─ steward · 对话对象` 起头的整行：
+    对话正文里提到「1 运行」不会被当成命中。本函数不读盘，纯字符串谓词。
     """
-    return bool(STATUS_BAR_RUNNING.search(text) and MEMBER_ROW_RUNNING.search(text))
+    return any(STATUS_BAR_RUNNING.search(line) for line in status_bar_lines(text))
 
 
 def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -227,7 +207,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         snapshots["early"] = snapshots["entered"]
         # Pi 原生页脚那一帧：状态条出现时同时抓一次，后面断言它没被盖住。
         snapshots["footer"] = snapshots["entered"]
-        # 真正缩窄窗格，验证 56 列时页脚、对话对象和成员姓名、状态仍可见。
+        # 真正缩窄窗格，验证 56 列时页脚、状态条的对话对象和计数仍可见。
         tm("resize-window", "-t", TMUX_SESSION, "-x", "56", "-y", "40")
         time.sleep(3)
         capture(screen)
@@ -235,8 +215,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         tm("resize-window", "-t", TMUX_SESSION, "-x", "120", "-y", "45")
         time.sleep(2)
         capture(screen)
-        # 等成员实际开始接单：只有成员行里出现 `· <role> · running` 才算数，
-        # 状态条 `· N 运行` 单独成立一律不算（旧口径的假阳性就出在这里）。
+        # 等成员实际开始接单：状态条行里出现 `· N 运行`（N ≥ 1）才算数。
         # 窗口从「审批入册后」起算，与 `--budget` 的结算等待各自独立计，避免两份预算叠峰。
         busy_since = time.time()
         deadline = busy_since + busy_budget
@@ -474,7 +453,7 @@ def panel_window(text: str) -> list[str] | None:
     全局搜 `┃▸` 会命中它，于是「窗口里没有输出」也能通过。
     """
     lines = text.splitlines()
-    start = next((i for i, line in enumerate(lines) if re.match(r"^[●○◐!×] \S+\(.+\) · ", line)), None)
+    start = next((i for i, line in enumerate(lines) if FOCUS_HEAD.match(line)), None)
     if start is None:
         return None
     end = next((i for i in range(start + 1, len(lines)) if "─" * 20 in lines[i]), None)
@@ -482,8 +461,8 @@ def panel_window(text: str) -> list[str] | None:
         return None
     out = []
     for i in range(start + 1, end):
-        # 面板自己不再带竖线（整屏粗框已移除），行首可能是 `▸ ` 或两个空格的缩进。
-        out.append(lines[i].strip().strip("┃").rstrip())
+        # 聚焦块左侧是 `│ ` 竖线，其后是 `▸ ` 或两个空格的缩进。
+        out.append(lines[i].strip().strip("┃│").rstrip())
     return out
 
 
@@ -493,6 +472,9 @@ def window_content(rows: list[str] | None) -> list[str]:
     for row in rows or []:
         body = row.strip().strip("┃│")
         if not body or FALLBACK_LINE in body:
+            continue
+        # 三态步骤行（`✓ / ● / ○ 步骤`）属于计划，不算成员输出。
+        if re.match(r"^[✓●○] ", body):
             continue
         body = re.sub(r"^↑ \d+ 行 · ", "", body)
         body = re.sub(r"^[▸$] ", "", body)
@@ -599,8 +581,8 @@ def busy_miss_reason(frame: str, session_dir: str, cwd: str) -> str:
         elapsed = "派活时刻未知（timeline 里没有该 taskId 的 assign 记录）"
     else:
         elapsed = f"派活后 {(time.time() * 1000 - assign_ms) / 1000:.1f}s "
-    rows = [line.strip() for line in frame.splitlines() if MEMBER_ROW.match(line)]
-    tail = f"；帧里最后看到的成员行：{' / '.join(rows[:3])}" if rows else "；帧里没有任何成员行"
+    bars = [line.strip() for line in status_bar_lines(frame)]
+    tail = f"；帧里最后看到的状态条：{bars[-1][:100]}" if bars else "；帧里没有状态条"
     return f"{elapsed}仍未出现 running（task {task_id} → {assignment['target'] or '?'}）{tail}"
 
 
@@ -979,90 +961,25 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         f"codename={named}" if members else "没有人",
     )
 
-    def roster_row(frame: str, name: str, codename: str, strict: bool) -> bool:
-        """成员行契约，同时服务两档窗口，靠 `strict` 分流：
-
-        - `strict=True`＝宽档（`src/tui/ui.ts` 的 `memberWidth >= 25` 分支，典型 120 列）：
-          **完整中文代号**必须原样出现，绝不放宽成前缀。宽档若也吐了省略号，
-          说明产品在宽档就截断了（例如代号远超 25 列），那是**真红**，这里不许兜。
-        - `strict=False`＝窄档（56 列）：`src/tui/ui.ts` 先用 `truncateToWidth`
-          占住右端 ` · <role> · <state>`，再把行首 ` 1. ● 代号` 截成「可验证前缀 + `...`」。
-          产品行为正确，探针要认的是**可验证前缀**。
-
-        两档共用同一行锚图标集与同一状态词表（`idle|running|starting|stuck|dead|interrupted`），
-        刻意不纳入 `waiting`/`stopped`，以免扩大既有断言的判定面。
-        `ANSI_RE` 必须先抹：`truncateToWidth` 在截断处夹的 `\x1b[0m` 会把代号与 ` · role` 割开。
-        """
-        del name
-        full = codename
-        labels = roster_labels(frame)
-        if strict:
-            # 宽档只认整名原样：截断形态一律不认，宽档塌了就红。
-            return full in labels
-        # 窄档：短名压根没截断时整名即合法（`阿岩 · worker · idle`）；
-        # 被截断时标签必须是 `代号` 的真前缀 + 省略号（`truncateToWidth` 只从右端剪）。
-        if full in labels:
-            return True
-        return any(
-            label[:-3]
-            and len(label[:-3]) >= 2
-            and len(label[:-3]) < len(full)
-            and full.startswith(label[:-3])
-            for label in labels
-            if label.endswith("...")
-        )
-
-    def roster_labels(frame: str) -> list[str]:
-        """只把每行「图标与 ` · <role>` 之间」的标签段切出来，纯粹为了写 detail 证据。"""
-        return [
-            label.strip()
-            for label in _LABEL_ROW.findall(ANSI_RE.sub("", frame))
-        ]
-
-    # 同一名成员两档都要成立（断言名就是「普通与窄窗口**均**保留」）：
-    # 宽档一律 `strict=True` —— 宽档只要显示 `小雨(fix...` 也绿，就是这次复审点名的那条降级。
-    same_member = any(
-        code
-        and roster_row(foot, name, code, True)
-        and roster_row(narrow, name, code, False)
-        for name, code in named.items()
+    # 面板不再常驻成员名单：宽窄两帧里都不该出现旧版 `1. ● 阿岩 · worker · running` 成员行，
+    # 状态条仍是一行且落在宽度以内。
+    stale_rows = [m.group(0).strip() for frame in (foot, narrow) for m in OLD_ROSTER_ROW.finditer(ANSI_RE.sub("", frame))]
+    bars = status_bar_lines(foot)
+    add(
+        "面板不再常驻成员名单",
+        not stale_rows and len(bars) == 1,
+        f"状态条：{bars[0].strip()[:100]}" if bars and not stale_rows
+        else f"仍有名单行：{stale_rows[:2]}" if stale_rows
+        else f"状态条行数 {len(bars)}（应为 1）",
     )
-    wide_ok = any(
-        code and roster_row(foot, name, code, True) for name, code in named.items()
-    )
-    narrow_ok = any(
-        code and roster_row(narrow, name, code, False) for name, code in named.items()
-    )
-    # 边界：代号超长时宽档也会截断（boss 实测 `a-very-long-member-name` @120 列）。
-    # 那时 wide_ok=False 是真红，detail 必须说出「宽档也截断」，别让人以为窄档容错没覆盖。
-    wide_elliptical = [label for label in roster_labels(foot) if label.endswith("...")]
-    narrow_elliptical = [label for label in roster_labels(narrow) if label.endswith("...")]
-    if same_member:
-        note = (
-            f"宽档（120 列）全名在：{'、'.join(c for c in named.values() if c)}；"
-            f"窄档（56 列）可验证前缀在："
-            f"{narrow_elliptical[0] if narrow_elliptical else '（短名未截断，全名即前缀）'}"
-        )
-    else:
-        note = (
-            f"宽档（120 列）全名在={wide_ok}"
-            + (
-                f"（宽档也截断：{wide_elliptical[0]}，代号 "
-                f"{max(len(c) for c in named.values() if c)} 字符，非窄档容错可覆盖）"
-                if not wide_ok and wide_elliptical
-                else ""
-            )
-            + f"；窄档（56 列）可验证前缀在={narrow_ok}；候选成员={named}"
-        )
-    add("普通与窄窗口均保留成员姓名和状态", same_member, note)
 
     busy = snapshots.get("busy", "")
     seen_running = sees_member_running(busy)
     detail = (
-        f"面板行里有成员 running（第一段等待 {snapshots.get('busy_wait', '?')}，"
+        f"状态条里有 N 运行（第一段等待 {snapshots.get('busy_wait', '?')}，"
         f"命中 at_ms={snapshots.get('busy_at_ms', '?')}）"
         if seen_running
-        else f"第一段（等首次 running）{snapshots.get('busy_wait', '?')} 未命中：{snapshots.get('busy_miss', '帧里没有成员行 running')}"
+        else f"第一段（等首次 running）{snapshots.get('busy_wait', '?')} 未命中：{snapshots.get('busy_miss', '状态条里没有 N 运行')}"
     )
     add("出现 running（成员在干活）", seen_running, detail)
 
