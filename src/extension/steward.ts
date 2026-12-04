@@ -6,9 +6,10 @@ import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
+import { CostOverlayController, parseCostArgs, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
-import { appendTokenTrace, SessionTraceTracker, type TurnTracePayload } from "../workflow/token-trace.js";
+import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload } from "../workflow/token-trace.js";
 import { renderPlanConfirmation } from "../workflow/plan.js";
 import { shellJoin } from "../workflow/readonly.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
@@ -131,6 +132,7 @@ export interface StewardCommandDeps {
 			sessionStats: { usage: import("../team/types.js").MemberUsage; cost: number } | undefined,
 		): { usage: import("../team/types.js").MemberUsage; cost: number } | undefined;
 		taskMetrics?(): TaskMetricRecord[];
+		tokenTraces?(): TokenTraceRecord[];
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
 		config: { bossDelivery: string };
@@ -185,6 +187,8 @@ export interface StewardCommandDeps {
 	onPause?(): void;
 	/** 打开终端全屏团队可视化视图。 */
 	openView?(): void;
+	/** 打开终端全屏成本分析窗口；非交互环境返回 false 以便回退纯文本报表。 */
+	openCost?(tab?: CostTab): boolean;
 	/** 把计划状态记录到当前会话分支。 */
 	writePlanEntry?(entry: PlanEntry): void;
 }
@@ -320,13 +324,16 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			handleSwitchCommand(restText, deps);
 			return;
 		case "cost": {
-			const detail = restText === "detail" || restText === "--detail" || restText === "-d";
+			const parsed = parseCostArgs(restText);
+			if (parsed.mode === "window" && deps.openCost?.(parsed.tab ?? (parsed.detail ? "agents" : undefined))) {
+				return;
+			}
 			const rows = runtime.costReport();
 			const rawBoss = extractSessionUsage(ctx.sessionManager?.getEntries?.());
 			const sid = ctx.sessionManager?.getSessionFile?.() ? ctx.sessionManager.getSessionId?.() : undefined;
 			const boss = runtime.syncBossUsage ? runtime.syncBossUsage(sid, rawBoss) : rawBoss;
 			const metrics = runtime.taskMetrics?.() ?? [];
-			const lines = renderCostReport({ boss, members: rows, metrics, detail });
+			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail });
 			if (lines.length === 0) {
 				ctx.ui.notify("还没有人干过活：团队为空或成员没有跑过任务", "info");
 				return;
@@ -444,6 +451,8 @@ export default function (pi: ExtensionAPI) {
 	const viewFeed = new ViewFeed();
 	let viewController: StewardViewController | undefined;
 	let unregisterDialogGuard: (() => void) | undefined;
+	let costController: CostOverlayController | undefined;
+	let unregisterCostDialogGuard: (() => void) | undefined;
 	const bossTrace = new SessionTraceTracker();
 	let bossTraceSessionKey: string | undefined;
 
@@ -451,11 +460,15 @@ export default function (pi: ExtensionAPI) {
 		if (!ui?.inMode && !runtime) return;
 		const paths = runtime?.paths ?? (ctx?.cwd ? stewardPaths(ctx.cwd) : undefined);
 		if (!paths) return;
-		appendTokenTrace(paths, {
-			version: 1,
-			agent: { name: "boss", codename: "boss", role: "boss", department: "" },
-			...payload,
-		});
+		if (
+			appendTokenTrace(paths, {
+				version: 1,
+				agent: { name: "boss", codename: "boss", role: "boss", department: "" },
+				...payload,
+			})
+		) {
+			viewFeed.poke();
+		}
 	};
 
 	const cancelBossWait = (): void => {
@@ -489,6 +502,13 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	const resolveBossUsage = (ctxOverride?: ExtensionContext) => {
+		const target = ctxOverride ?? lastCtx;
+		const raw = extractSessionUsage(target?.sessionManager?.getEntries?.());
+		const sid = target ? savedSessionId(target) : runtimeSessionId;
+		return runtime ? runtime.syncBossUsage(sid, raw) : raw;
+	};
+
 	const ensureView = (): StewardViewController => {
 		if (!viewController) {
 			viewController = new StewardViewController(viewFeed, {
@@ -496,9 +516,7 @@ export default function (pi: ExtensionAPI) {
 				getSource: () => (runtime ? snapshotSourceOf(runtime) : undefined),
 				isInMode: () => Boolean(ui?.inMode),
 				getBossUsage: () => {
-					const raw = extractSessionUsage(lastCtx?.sessionManager?.getEntries?.());
-					const sid = lastCtx ? savedSessionId(lastCtx) : runtimeSessionId;
-					const synced = runtime ? runtime.syncBossUsage(sid, raw) : raw;
+					const synced = resolveBossUsage();
 					return {
 						cost: synced?.cost ?? 0,
 						tokens: synced?.usage.total ?? 0,
@@ -513,6 +531,30 @@ export default function (pi: ExtensionAPI) {
 			});
 		}
 		return viewController;
+	};
+
+	const ensureCost = (): CostOverlayController => {
+		if (!costController) {
+			costController = new CostOverlayController({
+				getCtx: () => lastCtx,
+				getSnapshotInput: () => {
+					const synced = resolveBossUsage();
+					return {
+						...(synced ? { boss: synced } : {}),
+						members: runtime?.costReport() ?? [],
+						metrics: runtime?.taskMetrics() ?? [],
+						traces: runtime?.tokenTraces() ?? [],
+					};
+				},
+				getViewConfig: () => runtime?.config.view,
+				subscribe: (onChange) => viewFeed.onUpdate(onChange),
+			});
+			unregisterCostDialogGuard = registerDialogGuard({
+				before: () => costController?.suspend(),
+				after: () => costController?.resume(),
+			});
+		}
+		return costController;
 	};
 
 	/** 进入 steward 模式且配置允许时为前台 boss 激活 codemode；退出或关闭时恢复原激活集合。 */
@@ -546,6 +588,10 @@ export default function (pi: ExtensionAPI) {
 		unregisterDialogGuard?.();
 		unregisterDialogGuard = undefined;
 		viewController = undefined;
+		costController?.close();
+		unregisterCostDialogGuard?.();
+		unregisterCostDialogGuard = undefined;
+		costController = undefined;
 		const previous = runtime;
 		ui?.exit();
 		runtime = undefined;
@@ -787,9 +833,14 @@ export default function (pi: ExtensionAPI) {
 				reviewPendingHire: () => reviewPendingHire(runtime, ctx),
 				onPause: cancelBossWait,
 				openView: () => {
+					costController?.close();
 					const bossModel = bossModelOf(ctx);
 					viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
 					ensureView().open(ctx);
+				},
+				openCost: (tab) => {
+					viewController?.close();
+					return ensureCost().open(ctx, tab);
 				},
 				writePlanEntry: (entry) => writePlanEntry(pi, entry),
 			});

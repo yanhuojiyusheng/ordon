@@ -1,0 +1,430 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	type Component,
+	matchesKey,
+	type OverlayHandle,
+	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import { createPalette, type ViewThemeLike } from "../view/palette.js";
+import type { ViewConfig } from "../view/types.js";
+import { buildCostSnapshot, COST_TABS, nextSortKey, sortCostAgents, turnRecordKey } from "./model.js";
+import { renderCostView } from "./render.js";
+import type { CostAgentRow, CostSnapshot, CostSnapshotInput, CostTab, CostViewState } from "./types.js";
+
+const LIVE_THROTTLE_MS = 250;
+
+export interface CostHostBridge {
+	getCtx(): ExtensionContext | undefined;
+	getSnapshotInput(): CostSnapshotInput;
+	getViewConfig(): ViewConfig | undefined;
+	subscribe?(onChange: () => void): () => void;
+}
+
+/**
+ * `/steward cost` 全屏可视化成本分析窗口控制器。
+ *
+ * 复用 `StewardViewController` 的 overlay + `registerDialogGuard` 生命周期约定：
+ * - 非交互终端返回 `false` 以便命令处理器回退到纯文本成本摘要；
+ * - 弹窗期间 `suspend()` 自动让位，`resume()` 自动恢复。
+ */
+export class CostOverlayController {
+	private openPromise: Promise<void> | undefined;
+	private closeActive: (() => void) | undefined;
+	private overlayHandle: OverlayHandle | undefined;
+	private activeComponent: CostOverlayComponent | undefined;
+	private active = false;
+	private suspendDepth = 0;
+	private reopenAfterSuspend = false;
+	private pendingTab: CostTab | undefined;
+
+	private readonly bridge: CostHostBridge;
+
+	constructor(bridge: CostHostBridge) {
+		this.bridge = bridge;
+	}
+
+	/** 窗口是否处于打开或挂起待恢复状态。 */
+	get isOpen(): boolean {
+		return this.active || this.reopenAfterSuspend;
+	}
+
+	/** 打开全屏成本窗口；非交互环境静默返回 `false` 以回退文本输出。 */
+	open(ctxOverride?: ExtensionContext, initialTab?: CostTab): boolean {
+		const ctx = ctxOverride ?? this.bridge.getCtx();
+		if (!ctx || !ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
+			return false;
+		}
+		if (this.active) {
+			if (initialTab) this.activeComponent?.setTab(initialTab);
+			this.overlayHandle?.focus();
+			return true;
+		}
+		if (this.suspendDepth > 0) {
+			if (initialTab) this.pendingTab = initialTab;
+			this.reopenAfterSuspend = true;
+			return true;
+		}
+		this.launchOverlay(ctx, initialTab);
+		return true;
+	}
+
+	/** 立即关闭成本窗口并清除挂起恢复标记。 */
+	close(): void {
+		this.reopenAfterSuspend = false;
+		this.pendingTab = undefined;
+		this.closeActive?.();
+	}
+
+	/** 弹窗前临时收起；最外层 `resume()` 时若原本打开则自动恢复。 */
+	suspend(): void {
+		this.suspendDepth += 1;
+		if (this.suspendDepth === 1 && this.active) {
+			this.pendingTab = this.activeComponent?.currentTab;
+			this.reopenAfterSuspend = true;
+			this.closeActive?.();
+		}
+	}
+
+	resume(): void {
+		if (this.suspendDepth <= 0) return;
+		this.suspendDepth -= 1;
+		if (this.suspendDepth === 0 && this.reopenAfterSuspend) {
+			const tab = this.pendingTab;
+			this.reopenAfterSuspend = false;
+			this.pendingTab = undefined;
+			const ctx = this.bridge.getCtx();
+			if (ctx && ctx.hasUI && ctx.mode === "tui") {
+				this.launchOverlay(ctx, tab);
+			}
+		}
+	}
+
+	private launchOverlay(ctx: ExtensionContext, initialTab?: CostTab): void {
+		this.active = true;
+		const donePromise = ctx.ui
+			.custom<void>(
+				(tui, theme, _kb, done) => {
+					const component = new CostOverlayComponent(
+						tui,
+						theme as unknown as ViewThemeLike,
+						this.bridge,
+						() => {
+							component.dispose();
+							done();
+						},
+						initialTab,
+					);
+					this.activeComponent = component;
+					this.closeActive = () => {
+						component.dispose();
+						done();
+					};
+					return component;
+				},
+				{
+					overlay: true,
+					overlayOptions: () => ({
+						width: "100%",
+						maxHeight: "100%",
+						row: 0,
+						col: 0,
+						margin: 0,
+					}),
+					onHandle: (handle) => {
+						this.overlayHandle = handle;
+					},
+				},
+			)
+			.catch(() => {})
+			.finally(() => {
+				this.active = false;
+				this.activeComponent = undefined;
+				this.closeActive = undefined;
+				this.overlayHandle = undefined;
+			});
+		this.openPromise = donePromise;
+		void this.openPromise;
+	}
+}
+
+export class CostOverlayComponent implements Component {
+	capturesViewportInput = true;
+	private readonly tui: TUI;
+	private readonly theme: ViewThemeLike;
+	private readonly bridge: CostHostBridge;
+	private readonly onClose: () => void;
+	private readonly unsub: (() => void) | undefined;
+
+	private timer: ReturnType<typeof setTimeout> | undefined;
+	private disposed = false;
+	private dirty = true;
+	private lastRefreshAt = 0;
+	private lastHeight = 24;
+
+	private snapshot: CostSnapshot | undefined;
+	private sortedAgents: CostAgentRow[] = [];
+	private readonly state: CostViewState;
+
+	constructor(
+		tui: TUI,
+		theme: ViewThemeLike,
+		bridge: CostHostBridge,
+		onClose: () => void,
+		initialTab: CostTab = "overview",
+	) {
+		this.tui = tui;
+		this.theme = theme;
+		this.bridge = bridge;
+		this.onClose = onClose;
+		this.state = {
+			tab: initialTab,
+			sortKey: "cost",
+			cursor: 0,
+			scroll: 0,
+			detailScroll: 0,
+			showHelp: false,
+		};
+		this.unsub = bridge.subscribe?.(() => {
+			if (this.disposed) return;
+			this.dirty = true;
+			this.scheduleRefresh();
+		});
+	}
+
+	get currentTab(): CostTab {
+		return this.state.tab;
+	}
+
+	setTab(tab: CostTab): void {
+		if (this.state.tab === tab && !this.state.detailKind && !this.state.showHelp) return;
+		this.state.tab = tab;
+		this.state.cursor = 0;
+		this.state.scroll = 0;
+		this.state.detailKind = undefined;
+		this.state.detailId = undefined;
+		this.state.detailScroll = 0;
+		this.state.showHelp = false;
+		this.tui.requestRender();
+	}
+
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = undefined;
+		this.unsub?.();
+	}
+
+	invalidate(): void {}
+
+	private scheduleRefresh(): void {
+		if (this.disposed || this.timer) return;
+		const wait = Math.max(0, LIVE_THROTTLE_MS - (Date.now() - this.lastRefreshAt));
+		this.timer = setTimeout(() => {
+			this.timer = undefined;
+			if (!this.disposed) this.tui.requestRender();
+		}, wait);
+		this.timer.unref?.();
+	}
+
+	private ensureSnapshot(): CostSnapshot {
+		if (!this.snapshot || this.dirty) {
+			this.dirty = false;
+			this.lastRefreshAt = Date.now();
+			this.snapshot = buildCostSnapshot(this.bridge.getSnapshotInput());
+			this.sortedAgents = sortCostAgents(this.snapshot.agents, this.state.sortKey);
+		}
+		return this.snapshot;
+	}
+
+	render(width: number): string[] {
+		const height = Math.max(10, this.tui.terminal?.rows || 24);
+		this.lastHeight = height;
+		const snapshot = this.ensureSnapshot();
+		const cfg = this.bridge.getViewConfig();
+		const palette = createPalette(this.theme, Boolean(cfg?.ascii));
+		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents);
+	}
+
+	handleInput(data: string): void {
+		if (this.disposed) return;
+
+		if (matchesKey(data, "ctrl+c") || data === "q" || data === "Q") {
+			this.onClose();
+			return;
+		}
+
+		if (this.state.showHelp) {
+			this.state.showHelp = false;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "?" || data === "h" || data === "H") {
+			this.state.showHelp = true;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (this.state.detailKind) {
+			this.handleDetailInput(data);
+			return;
+		}
+
+		if (matchesKey(data, "escape")) {
+			this.onClose();
+			return;
+		}
+
+		if (data === "r" || data === "R") {
+			this.dirty = true;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "s" || data === "S") {
+			this.state.sortKey = nextSortKey(this.state.sortKey);
+			this.state.cursor = 0;
+			this.state.scroll = 0;
+			if (this.snapshot) {
+				this.sortedAgents = sortCostAgents(this.snapshot.agents, this.state.sortKey);
+			}
+			this.tui.requestRender();
+			return;
+		}
+
+		const tabIdx = ["1", "2", "3", "4", "5"].indexOf(data);
+		if (tabIdx !== -1) {
+			const target = COST_TABS[tabIdx];
+			if (target) this.setTab(target.key);
+			return;
+		}
+
+		if (matchesKey(data, "tab") || matchesKey(data, "right")) {
+			const idx = COST_TABS.findIndex((t) => t.key === this.state.tab);
+			const next = COST_TABS[(idx + 1) % COST_TABS.length]!;
+			this.setTab(next.key);
+			return;
+		}
+
+		if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) {
+			const idx = COST_TABS.findIndex((t) => t.key === this.state.tab);
+			const prev = COST_TABS[(idx - 1 + COST_TABS.length) % COST_TABS.length]!;
+			this.setTab(prev.key);
+			return;
+		}
+
+		if (matchesKey(data, "up") || data === "k" || data === "K") {
+			this.moveSelection(-1);
+			return;
+		}
+		if (matchesKey(data, "down") || data === "j" || data === "J") {
+			this.moveSelection(1);
+			return;
+		}
+		if (matchesKey(data, "pageUp")) {
+			this.moveSelection(-6);
+			return;
+		}
+		if (matchesKey(data, "pageDown")) {
+			this.moveSelection(6);
+			return;
+		}
+
+		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+			this.openSelectedDetail();
+		}
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.disposed) return undefined;
+		if (event.type === "wheel" && event.wheelDelta) {
+			const delta = event.wheelDelta > 0 ? 1 : -1;
+			if (this.state.detailKind) {
+				this.state.detailScroll = Math.max(0, this.state.detailScroll + delta);
+				this.tui.requestRender();
+			} else {
+				this.moveSelection(delta);
+			}
+			return { handled: true };
+		}
+		return undefined;
+	}
+
+	private handleDetailInput(data: string): void {
+		if (matchesKey(data, "escape") || matchesKey(data, "enter") || matchesKey(data, "return")) {
+			this.state.detailKind = undefined;
+			this.state.detailId = undefined;
+			this.state.detailScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "up") || data === "k" || data === "K") {
+			this.state.detailScroll = Math.max(0, this.state.detailScroll - 1);
+			this.tui.requestRender();
+		} else if (matchesKey(data, "down") || data === "j" || data === "J") {
+			this.state.detailScroll += 1;
+			this.tui.requestRender();
+		} else if (matchesKey(data, "pageUp")) {
+			this.state.detailScroll = Math.max(0, this.state.detailScroll - 6);
+			this.tui.requestRender();
+		} else if (matchesKey(data, "pageDown")) {
+			this.state.detailScroll += 6;
+			this.tui.requestRender();
+		} else if (data === "r" || data === "R") {
+			this.dirty = true;
+			this.tui.requestRender();
+		}
+	}
+
+	private currentSelectableCount(): number {
+		const snap = this.ensureSnapshot();
+		if (this.state.tab === "agents") return this.sortedAgents.length;
+		if (this.state.tab === "turns") return snap.recentTurns.length;
+		return 0;
+	}
+
+	private moveSelection(delta: number): void {
+		const count = this.currentSelectableCount();
+		if (count > 0) {
+			const maxIdx = count - 1;
+			const nextCursor = Math.max(0, Math.min(maxIdx, this.state.cursor + delta));
+			this.state.cursor = nextCursor;
+			const visibleRows = Math.max(3, this.lastHeight - 8);
+			if (nextCursor < this.state.scroll) {
+				this.state.scroll = nextCursor;
+			} else if (nextCursor >= this.state.scroll + visibleRows) {
+				this.state.scroll = nextCursor - visibleRows + 1;
+			}
+			this.tui.requestRender();
+			return;
+		}
+		if (this.state.tab === "tools" || this.state.tab === "cache") {
+			this.state.scroll = Math.max(0, this.state.scroll + delta);
+			this.tui.requestRender();
+		}
+	}
+
+	private openSelectedDetail(): void {
+		const snap = this.ensureSnapshot();
+		if (this.state.tab === "agents") {
+			const target = this.sortedAgents[this.state.cursor];
+			if (!target) return;
+			this.state.detailKind = "agent";
+			this.state.detailId = target.name;
+			this.state.detailScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (this.state.tab === "turns") {
+			const target = snap.recentTurns[this.state.cursor];
+			if (!target) return;
+			this.state.detailKind = "turn";
+			this.state.detailId = turnRecordKey(target);
+			this.state.detailScroll = 0;
+			this.tui.requestRender();
+		}
+	}
+}

@@ -112,6 +112,7 @@ const suites = [
 	"pause-target.mjs",
 	"fire-identity.mjs",
 	"view.mjs",
+	"cost-view.mjs",
 	"task-history.mjs",
 	"token-trace.mjs",
 ];

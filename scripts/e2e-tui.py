@@ -276,6 +276,9 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
             snapshots["cost"] = open(screen, encoding="utf-8").read()
             if re.search(r"\S+\(\S+\)\s+\d+ tok", snapshots["cost"]):
                 break
+        # 关闭全屏成本窗口后再回到主输入框。
+        tm("send-keys", "-t", TMUX_SESSION, "q")
+        time.sleep(0.5)
 
         # 打个样张验证输入框不被竖线遮住，再清空。
         tm("send-keys", "-t", TMUX_SESSION, "abcdef")

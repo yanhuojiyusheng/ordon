@@ -1,0 +1,347 @@
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import {
+	assert,
+	check,
+	freshProject,
+	hireMembers,
+	load,
+	loadTeam,
+	runStewardCommand,
+	saveTeam,
+	StewardRuntime,
+	visibleWidth,
+} from "./lib/context.mjs";
+
+const costMod = await load("tui/cost/index.js");
+const viewMod = await load("tui/view/index.js");
+
+const {
+	buildCostSnapshot,
+	COST_TABS,
+	CostOverlayComponent,
+	CostOverlayController,
+	parseCostArgs,
+	renderCostView,
+	sortCostAgents,
+	turnRecordKey,
+} = costMod;
+const { createPalette } = viewMod;
+
+const fakeTheme = (appearance = "dark") => ({
+	appearance,
+	getColorMode: () => "truecolor",
+	getFgAnsi: (token) => {
+		const map = {
+			accent: "\x1b[38;2;90;170;255m",
+			success: "\x1b[38;2;80;210;130m",
+			warning: "\x1b[38;2;240;190;70m",
+			error: "\x1b[38;2;240;90;90m",
+			muted: "\x1b[38;2;140;145;160m",
+			dim: "\x1b[38;2;100;105;120m",
+			text: "\x1b[38;2;230;235;245m",
+			borderMuted: "\x1b[38;2;75;80;95m",
+			mdLink: "\x1b[38;2;160;140;255m",
+			customMessageLabel: "\x1b[38;2;195;130;255m",
+		};
+		return map[token] ?? "";
+	},
+});
+
+function makeRichSnapshotInput() {
+	const baseTs = 1_760_000_000_000;
+	return {
+		now: baseTs + 120_000,
+		boss: {
+			usage: { input: 500, output: 200, cacheRead: 1500, cacheWrite: 0, total: 2200 },
+			cost: 0.03,
+		},
+		members: [
+			{
+				who: "阿岩(w1)",
+				name: "w1",
+				role: "worker",
+				tokens: 1100,
+				cost: 0.015,
+				usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 },
+				model: "stub/fast-worker",
+			},
+			{
+				who: "周审(r1)",
+				name: "r1",
+				role: "reviewer",
+				tokens: 5000,
+				cost: 0.12,
+				usage: { input: 400, output: 2600, cacheRead: 1500, cacheWrite: 500, total: 5000 },
+				model: "stub/smart-reviewer",
+			},
+		],
+		metrics: [
+			{
+				version: 1,
+				taskId: "t-ui-1",
+				member: "w1",
+				codename: "阿岩",
+				role: "worker",
+				department: "核心",
+				status: "done",
+				startedAt: baseTs,
+				finishedAt: baseTs + 3000,
+				durationMs: 3000,
+				usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 },
+				cost: 0.015,
+				worktree: false,
+				retries: 0,
+				model: "stub/fast-worker",
+			},
+		],
+		traces: [
+			{
+				version: 1,
+				kind: "turn",
+				ts: baseTs + 1000,
+				agent: { name: "boss", codename: "boss", role: "boss", department: "" },
+				model: { provider: "stub", id: "boss-model" },
+				trigger: { kind: "user" },
+				action: {
+					stopReason: "toolUse",
+					textChars: 60,
+					thinkingChars: 120,
+					toolCalls: [{ name: "create_task", argsChars: 240, target: "w1", taskId: "t-ui-1" }],
+				},
+				usage: {
+					input: 500,
+					cacheRead: 1500,
+					cacheWrite: 0,
+					output: 200,
+					total: 2200,
+					cost: 0.03,
+					costBreakdown: { input: 0.005, output: 0.02, cacheRead: 0.005, cacheWrite: 0 },
+				},
+				compression: { kind: "none" },
+				durationMs: 1400,
+			},
+			{
+				version: 1,
+				kind: "turn",
+				ts: baseTs + 2000,
+				agent: { name: "w1", codename: "阿岩", role: "worker", department: "核心" },
+				taskId: "t-ui-1",
+				model: { provider: "stub", id: "fast-worker" },
+				trigger: { kind: "task_assign", from: "boss", prevToolResultChars: 180 },
+				action: {
+					stopReason: "toolUse",
+					textChars: 40,
+					thinkingChars: 0,
+					toolCalls: [{ name: "bash", argsChars: 80 }],
+				},
+				usage: { input: 200, cacheRead: 800, cacheWrite: 0, output: 100, total: 1100, cost: 0.015 },
+				compression: { kind: "none" },
+				durationMs: 900,
+			},
+			{
+				version: 1,
+				kind: "turn",
+				ts: baseTs + 4000,
+				agent: { name: "r1", codename: "周审", role: "reviewer", department: "审查" },
+				model: { provider: "stub", id: "smart-reviewer" },
+				trigger: { kind: "talk", from: "w1" },
+				action: {
+					stopReason: "toolUse",
+					textChars: 300,
+					thinkingChars: 900,
+					toolCalls: [
+						{ name: "compress", argsChars: 120 },
+						{ name: "talk", argsChars: 420, target: "w1" },
+					],
+				},
+				usage: { input: 400, cacheRead: 1500, cacheWrite: 500, output: 2600, total: 5000, cost: 0.12 },
+				cache: { prevPromptTokens: 4500, promptDelta: -2100, idleMs: 360_000, stewardReanchored: true },
+				compression: { kind: "bili_tool_mixed", tools: ["compress"], blocksCreated: 1, postFoldTurn: true },
+				durationMs: 5200,
+			},
+			{
+				version: 1,
+				kind: "turn",
+				ts: baseTs + 6000,
+				agent: { name: "ghost", codename: "旧工", role: "worker", department: "临时" },
+				model: { provider: "stub", id: "old-model" },
+				trigger: { kind: "tool_result", from: "bash", isError: true, prevToolResultChars: 3200 },
+				action: { stopReason: "stop", textChars: 180, thinkingChars: 0, toolCalls: [] },
+				usage: { input: 100, cacheRead: 100, cacheWrite: 50, output: 150, total: 400, cost: 0.004 },
+				compression: { kind: "bili_auto_fold", postFoldTurn: true },
+				durationMs: 800,
+				isRetry: true,
+			},
+		],
+	};
+}
+
+await check("成本视图：parseCostArgs 解析 --plain / detail / 页签快捷词", async () => {
+	const dflt = parseCostArgs("");
+	assert(dflt.mode === "window" && dflt.detail === false && dflt.tab === undefined, `默认解析异常：${JSON.stringify(dflt)}`);
+
+	const detailArg = parseCostArgs("detail");
+	assert(detailArg.mode === "window" && detailArg.detail === true, `detail 解析异常：${JSON.stringify(detailArg)}`);
+
+	const plain = parseCostArgs("--plain -d");
+	assert(plain.mode === "plain" && plain.detail === true, `--plain 解析异常：${JSON.stringify(plain)}`);
+
+	assert(parseCostArgs("tools").tab === "tools", "tools 页签解析失败");
+	assert(parseCostArgs("bili").tab === "cache", "bili/cache 页签解析失败");
+	assert(parseCostArgs("turns").tab === "turns", "turns 页签解析失败");
+	assert(parseCostArgs("5").tab === "turns", "数字 5 页签解析失败");
+});
+
+await check("成本视图：buildCostSnapshot 合并 boss/成员/历史 trace 并按多维排序", async () => {
+	const snap = buildCostSnapshot(makeRichSnapshotInput());
+	assert(snap.hasData && snap.hasTraces, "应识别有数据且有 trace");
+	assert(snap.agents.length === 4, `应合并 boss + w1 + r1 + 历史 ghost 共 4 人：${snap.agents.length}`);
+	assert(snap.agents[0]?.name === "r1", `默认按费用降序首行应为 r1：${snap.agents[0]?.name}`);
+
+	const byOutput = sortCostAgents(snap.agents, "output");
+	assert(byOutput[0]?.name === "r1", "按 output 排序首行应为 r1");
+	const byCache = sortCostAgents(snap.agents, "cache");
+	assert(byCache[0]?.name === "w1", `按 cache 排序首行应为 w1(73%)：${byCache[0]?.name}`);
+
+	// Live 用量高于 trace 时应保留更大累计值
+	const liveHigher = buildCostSnapshot({
+		boss: { usage: { input: 5000, output: 1000, cacheRead: 2000, cacheWrite: 0, total: 8000 }, cost: 0.25 },
+		members: [],
+		metrics: [],
+		traces: makeRichSnapshotInput().traces.filter((r) => r.agent.name === "boss"),
+	});
+	const bossRow = liveHigher.agents.find((a) => a.name === "boss");
+	assert(bossRow && bossRow.usage.total === 8000 && bossRow.cost === 0.25, `live>trace 合并失败：${JSON.stringify(bossRow)}`);
+});
+
+await check("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定高 + E2E 正则兼容", async () => {
+	const snap = buildCostSnapshot(makeRichSnapshotInput());
+	const palette = createPalette(fakeTheme("dark"), false);
+	const asciiPalette = createPalette(fakeTheme("light"), true);
+
+	for (const [w, h] of [[60, 18], [80, 24], [120, 35], [160, 45]]) {
+		for (const tabObj of COST_TABS) {
+			const state = { tab: tabObj.key, sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false };
+			const lines = renderCostView(snap, state, w, h, palette);
+			assert(lines.length === h, `${tabObj.key}@${w}x${h} 行数应为 ${h}，实际 ${lines.length}`);
+			for (let row = 0; row < lines.length; row++) {
+				const vw = visibleWidth(lines[row]);
+				assert(vw === w, `${tabObj.key}@${w}x${h} 第 ${row} 行宽应为 ${w}，实际 ${vw}`);
+			}
+		}
+	}
+
+	const overviewPlain = stripTerminalSequences(
+		renderCostView(snap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 100, 26, palette).join("\n"),
+	);
+	assert(/阿岩\(w1\)\s+1100 tok/.test(overviewPlain), `Overview 必须兼容 E2E 正则：${overviewPlain}`);
+	assert(/boss\(前台\)\s+2200 tok/.test(overviewPlain), `Overview 应展示 boss(前台) tok：${overviewPlain}`);
+
+	// 成员详情弹窗、回合详情弹窗、帮助弹窗、ASCII 与空态
+	const agentDetail = stripTerminalSequences(
+		renderCostView(snap, { tab: "agents", sortKey: "cost", cursor: 0, scroll: 0, detailKind: "agent", detailId: "r1", detailScroll: 0, showHelp: false }, 100, 26, palette).join("\n"),
+	);
+	assert(agentDetail.includes("成员详情") && agentDetail.includes("Token 明细"), "应渲染成员详情弹窗");
+
+	const turnDetail = stripTerminalSequences(
+		renderCostView(snap, { tab: "turns", sortKey: "cost", cursor: 0, scroll: 0, detailKind: "turn", detailId: turnRecordKey(snap.recentTurns[0]), detailScroll: 0, showHelp: false }, 100, 26, asciiPalette).join("\n"),
+	);
+	assert(turnDetail.includes("回合详情") && turnDetail.includes("M13 脱敏摘要"), "应渲染回合详情弹窗");
+
+	const helpLines = renderCostView(snap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: true }, 90, 24, asciiPalette);
+	assert(helpLines.length === 24 && stripTerminalSequences(helpLines.join("\n")).includes("Cost 分析窗口快捷键"), "应渲染帮助弹窗");
+
+	const emptySnap = buildCostSnapshot({ members: [], metrics: [], traces: [] });
+	const emptyText = stripTerminalSequences(
+		renderCostView(emptySnap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 80, 20, palette).join("\n"),
+	);
+	assert(emptyText.includes("暂无成员消耗数据"), "空态应给出清晰提示");
+});
+
+await check("成本视图：CostOverlayComponent 键盘交互与 CostOverlayController 非交互降级", async () => {
+	let renders = 0;
+	let closed = 0;
+	const comp = new CostOverlayComponent(
+		{ terminal: { rows: 24 }, requestRender: () => { renders += 1; } },
+		fakeTheme("dark"),
+		{
+			getCtx: () => undefined,
+			getSnapshotInput: () => makeRichSnapshotInput(),
+			getViewConfig: () => ({ ascii: false }),
+		},
+		() => { closed += 1; },
+	);
+
+	assert(comp.currentTab === "overview", "初始应在 overview 页");
+	comp.handleInput("2");
+	assert(comp.currentTab === "agents" && renders === 1, "按 2 应切到 agents");
+	comp.handleInput("s");
+	comp.handleInput("\r");
+	let out = stripTerminalSequences(comp.render(100).join("\n"));
+	assert(out.includes("成员详情 ·") && out.includes("Token 明细"), "agents 按 Enter 应打开成员详情弹窗");
+	comp.handleInput("\x1b");
+	out = stripTerminalSequences(comp.render(100).join("\n"));
+	assert(!out.includes("Token 明细") && closed === 0, "按 Esc 应关闭详情弹窗而非直接退出窗口");
+
+	comp.handleInput("?");
+	out = stripTerminalSequences(comp.render(100).join("\n"));
+	assert(out.includes("Cost 分析窗口快捷键"), "按 ? 应打开帮助");
+	comp.handleInput("\x1b");
+
+	comp.handleInput("\t");
+	assert(comp.currentTab === "tools", `Tab 应前进到 tools：${comp.currentTab}`);
+	comp.handleInput("5");
+	assert(comp.currentTab === "turns", "按 5 应切到 turns");
+	comp.handleInput("\x1b");
+	assert(closed === 1, "在主页面按 Esc 应关闭窗口");
+	comp.dispose();
+
+	// 非 TUI ctx 静默返回 false 以便命令回退纯文本
+	const ctrl = new CostOverlayController({
+		getCtx: () => ({ hasUI: false, mode: "print", ui: {} }),
+		getSnapshotInput: () => ({ members: [], metrics: [], traces: [] }),
+		getViewConfig: () => undefined,
+	});
+	assert(ctrl.open() === false && !ctrl.isOpen, "非 TUI 环境 open() 应返回 false");
+});
+
+await check("成本视图：runStewardCommand 默认调用 openCost，--plain 回退纯文本报表", async () => {
+	const { dir, paths } = freshProject("cost-cmd-window");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	team.members.w1.usage = { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 };
+	team.members.w1.cost = 0.015;
+	saveTeam(paths, team);
+
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const openedTabs = [];
+	const notices = [];
+	const deps = {
+		runtime,
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: {
+			cwd: dir,
+			ui: { notify: (text) => notices.push(text), confirm: async () => true },
+			sessionManager: { getEntries: () => [] },
+		},
+		resetAll() {},
+		reviewPendingHire: async () => {},
+		openCost: (tab) => {
+			openedTabs.push(tab ?? "default");
+			return true;
+		},
+	};
+
+	await runStewardCommand("cost", deps);
+	await runStewardCommand("cost detail", deps);
+	await runStewardCommand("cost cache", deps);
+	assert(
+		openedTabs.length === 3 && openedTabs[0] === "default" && openedTabs[1] === "agents" && openedTabs[2] === "cache",
+		`openCost 接收页签异常：${JSON.stringify(openedTabs)}`,
+	);
+	assert(notices.length === 0, "窗口打开成功时不应额外刷 notify 文本");
+
+	await runStewardCommand("cost --plain", deps);
+	assert(notices.length === 1 && /阿岩\(w1\)\s+1100 tok/.test(notices[0]), `--plain 应回退文本报表：${notices[0]}`);
+	runtime.stop();
+});
