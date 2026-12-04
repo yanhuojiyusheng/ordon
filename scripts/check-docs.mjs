@@ -426,6 +426,8 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(bossRules.includes("常驻部门"), "boss 提示词要写部门是常驻部门");
 	assert(bossRules.includes("写明目标 `taskId`") && managerRules.includes("写明目标 `taskId`"), "boss 与 manager 提示词要提醒隔离多任务返工写明 taskId");
+	assert(bossRules.includes("create_task({ target, goal,") && managerRules.includes("create_task({ target, goal,"), "boss 与 manager 提示词的 create_task 参数应统一为 goal");
+	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts 不应再自动注入 steward-map");
 	const hireTool = read("src/tools/boss/hire.ts");
 	assert(!/分组名，按任务内容起/.test(hireTool), "hire 工具描述不该再把部门说成分组名");
 	assert(/常驻部门名/.test(hireTool), "hire 的 department 描述要写常驻部门");

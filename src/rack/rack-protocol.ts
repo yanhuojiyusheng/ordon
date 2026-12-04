@@ -175,9 +175,10 @@ export type RackEvent =
 			generation: number;
 			target: string;
 			task: string;
+			goal?: string;
 			files?: string[];
 			context?: string;
-			boundaries?: string;
+			boundaries?: string[] | string;
 			verify?: string;
 			isolate?: boolean;
 			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string; model?: string; thinkingLevel?: ThinkingLevel }>;

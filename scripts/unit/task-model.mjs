@@ -1969,8 +1969,7 @@ await check("task-model/empty-body：空/纯空白正文不得建单或写笔记
 		const briefStored = rt.assignedTasksOf("w1").find((t) => t.taskId === briefTask.taskId);
 		assert(briefStored !== undefined, "合法正文带契约应正常建单");
 		assert(briefStored.text.startsWith("修 createTask 判空顺序"), `正文应保留在最前，实际 ${JSON.stringify(briefStored.text.slice(0, 40))}`);
-		assert(briefStored.text.includes("[派活契约]"), "应拼装派活契约段");
-		for (const line of ["入口路径：src/index.ts", "已知结论：已核实入口在 createTask", "操作边界：只改 src/workflow/runtime.ts", "验收方式：pnpm unit"]) {
+		for (const line of ["- files: src/index.ts", "- context: 已核实入口在 createTask", "- boundaries: 只改 src/workflow/runtime.ts", "- verify: pnpm unit"]) {
 			assert(briefStored.text.includes(line), `契约缺少「${line}」：${briefStored.text}`);
 		}
 		rt.stop();

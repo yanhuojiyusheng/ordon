@@ -486,7 +486,7 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 		codenameOf: () => "阿岩",
 		createTask: async () => ({ taskId: "task-preview", target: "w1", reportPath: "reports/task-preview.md", reply: "" }),
 	}));
-	const dispatched = await createTask.execute("t1", { target: "w1", text: "看仓库" });
+	const dispatched = await createTask.execute("t1", { target: "w1", goal: "看仓库" });
 	const collapsed = createTask.renderResult(dispatched, { expanded: false }, theme, renderContext).render(80).join("\n");
 	const expanded = createTask.renderResult(dispatched, { expanded: true }, theme, renderContext).render(80).join("\n");
 	assert(collapsed.includes("阿岩 · task-preview") && !collapsed.includes("reports/"), "派活摘要应保留员工和任务编号");

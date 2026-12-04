@@ -320,8 +320,12 @@ await check("工具详情：压成一行人话（否则面板只有 `bash` 两�
 	assert(long.length <= 66, `详情要截断，实际 ${long.length} 字`);
 	assert(!long.includes("\n"), "换行要压成空格");
 	assert(
-		describeTool("create_task", { target: "w1", task: "重构登录页", isolate: true }) === "create_task → w1: 重构登录页 [隔离]",
-		describeTool("create_task", { target: "w1", task: "重构登录页", isolate: true }),
+		describeTool("create_task", { target: "w1", goal: "重构登录页", isolate: true }) === "create_task → w1: 重构登录页 [隔离]",
+		describeTool("create_task", { target: "w1", goal: "重构登录页", isolate: true }),
+	);
+	assert(
+		describeTool("create_task", { target: "w1", task: "兼容历史日志" }) === "create_task → w1: 兼容历史日志",
+		describeTool("create_task", { target: "w1", task: "兼容历史日志" }),
 	);
 	assert(
 		describeTool("finish_task", { taskId: "T-12", outcome: "done", summary: "验收通过" }) === "finish_task T-12 结单 验收通过",

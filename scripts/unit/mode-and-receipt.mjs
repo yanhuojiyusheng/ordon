@@ -54,7 +54,7 @@ await check("M11：被拒的派活只回「已提交」，管理请求有编号"
 	const { createMemberTools } = await load("tools/member/index.js");
 	const requests = [];
 	const inputs = {
-		create_task: { target: "w1", task: "改文档" },
+		create_task: { target: "w1", goal: "改文档" },
 		finish_task: { taskId: "t-1" },
 		talk: { target: "w1", text: "补一句说明" },
 		hire: { members: [{ name: "w2" }] },
@@ -126,8 +126,8 @@ await check("M11：笔记真的随下一次任务带进去（不是只落盘）"
 	assert(withNotes("   ", "把错字修掉") === "把错字修掉", "空白笔记也不该加标签");
 });
 
-await check("代码地图：buildRepoSkeleton 与 extractFileOutlines 提取符号并拦截越界路径", async () => {
-	const { buildRepoSkeleton, extractFileOutlines, writeRepoSkeleton } = await load("workflow/repo-map.js");
+await check("代码地图：buildRepoSkeleton 提取符号并忽略 .git / node_modules", async () => {
+	const { buildRepoSkeleton, writeRepoSkeleton } = await load("workflow/repo-map.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-"));
 	try {
 		mkdirSync(join(dir, "src"), { recursive: true });
@@ -141,10 +141,6 @@ await check("代码地图：buildRepoSkeleton 与 extractFileOutlines 提取符�
 		assert(skeleton.includes("src/: auth.ts (Token, verifyToken)"), `骨架应提取导出符号：${skeleton}`);
 		assert(!skeleton.includes(".git") && !skeleton.includes("node_modules"), "骨架应忽略 .git 与 node_modules");
 
-		const outlines = extractFileOutlines(dir, ["src/auth.ts", "../etc/passwd"]);
-		assert(outlines.includes("src/auth.ts (6 行): L1 export interface Token | L4 export function verifyToken"), `局部轮廓应含行号：${outlines}`);
-		assert(!outlines.includes("passwd"), "不得提取仓库外路径");
-
 		const mapFile = writeRepoSkeleton(stewardPaths(dir));
 		assert(mapFile && readFileSync(mapFile, "utf8").includes("verifyToken"), "writeRepoSkeleton 应写出 .pi/steward/map.md");
 	} finally {
@@ -152,8 +148,10 @@ await check("代码地图：buildRepoSkeleton 与 extractFileOutlines 提取符�
 	}
 });
 
-await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager 透传结构化字段", async () => {
+await check("结构化派活：formatTaskBrief 拼装紧凑键值契约（无 steward-map），boss/manager 参数对齐并透传", async () => {
 	const { formatTaskBrief } = await load("workflow/brief.js");
+	const { buildSharedFact } = await load("workflow/facts.js");
+	const { createCreateTaskTool } = await load("tools/boss/create-task.js");
 	const { createMemberTools } = await load("tools/member/index.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-brief-"));
 	try {
@@ -162,27 +160,45 @@ await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager �
 
 		assert(formatTaskBrief("只改错字", undefined, dir) === "只改错字", "无契约时保持原文");
 		const briefText = formatTaskBrief("补上校验", {
-			files: ["src/api.ts"],
+			files: ["src/api.ts:1-12"],
 			context: "已核实入口在 fetchUser",
-			boundaries: "只改 src/api.ts，不要动测试",
+			boundaries: ["只改 src/api.ts", "不要动测试"],
 			verify: "pnpm typecheck",
 		}, dir);
-		assert(briefText.includes("[派活契约]"), "应包含派活契约段");
-		assert(briefText.includes("入口路径：src/api.ts") && briefText.includes("已知结论：已核实入口在 fetchUser"), "应拼装契约字段");
-		assert(briefText.includes("操作边界：只改 src/api.ts") && briefText.includes("验收方式：pnpm typecheck"), "应拼装边界与验收");
-		assert(briefText.includes("<steward-map>") && briefText.includes("L1 export function fetchUser"), `应附带目标符号轮廓：${briefText}`);
+		assert(briefText.startsWith("补上校验\n- files: src/api.ts:1-12\n"), `应拼装紧凑键值头：${briefText}`);
+		assert(briefText.includes("- context: 已核实入口在 fetchUser"), "应拼装 context");
+		assert(briefText.includes("- boundaries: 只改 src/api.ts | 不要动测试") && briefText.includes("- verify: pnpm typecheck"), `应拼装数组边界与验收：${briefText}`);
+		assert(!briefText.includes("<steward-map>") && !briefText.includes("[派活契约]"), `不应再附带 steward-map 或旧标题：${briefText}`);
 
+		const fact = buildSharedFact({
+			taskId: "t-fact-goal",
+			member: "w1",
+			codename: "阿一",
+			taskText: briefText,
+			reply: "结论：已补上校验",
+			reportFileName: "t-fact-goal.md",
+		});
+		assert(fact.goal === "补上校验", `共享事实只应抽取纯 goal，实际：${fact.goal}`);
+
+		const bossCreate = createCreateTaskTool(() => {
+			throw new Error("unused");
+		});
 		const events = [];
 		const [createTaskTool] = createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {});
+		const expectedKeys = "target,goal,files,context,boundaries,verify,isolate";
+		assert(Object.keys(bossCreate.parameters.properties).join(",") === expectedKeys, `boss create_task 字段应对齐模板：${Object.keys(bossCreate.parameters.properties)}`);
+		assert(Object.keys(createTaskTool.parameters.properties).join(",") === expectedKeys, `manager create_task 字段应对齐模板：${Object.keys(createTaskTool.parameters.properties)}`);
+		assert(bossCreate.parameters.properties.boundaries.type === "array" && createTaskTool.parameters.properties.boundaries.type === "array", "boundaries 应为字符串数组");
+
 		await createTaskTool.execute("c1", {
 			target: "w1",
-			task: "修接口",
-			files: ["src/api.ts"],
+			goal: "修接口",
+			files: ["src/api.ts:1"],
 			context: "已查明入参为 string",
-			boundaries: "勿改返回值",
+			boundaries: ["勿改返回值", "不 commit"],
 			verify: "pnpm unit",
 		});
-		assert(events[0]?.files?.[0] === "src/api.ts" && events[0]?.verify === "pnpm unit", "manager create_task 应透传结构化字段");
+		assert(events[0]?.goal === "修接口" && events[0]?.files?.[0] === "src/api.ts:1" && events[0]?.boundaries?.length === 2 && events[0]?.verify === "pnpm unit", "manager create_task 应透传结构化字段");
 
 		const team = loadTeam(stewardPaths(dir));
 		hireMembers(team, stewardPaths(dir), [
@@ -202,7 +218,7 @@ await check("结构化派活：formatTaskBrief 拼装契约与轮廓，manager �
 		await runtime.handleDelegate({ name: "m1", generation: 1 }, events[0]);
 		await runtime.settlePending(1000);
 		assert(sent[0]?.includes("新增任务 "), `manager 派活应发精简触发消息：${sent[0]}`);
-		assert(activeW1State.includes("[派活契约]") && activeW1State.includes("L1 export function fetchUser"), `manager 派活应把契约与轮廓送达 worker 状态块：${activeW1State}`);
+		assert(activeW1State.includes("- files: src/api.ts:1") && activeW1State.includes("- boundaries: 勿改返回值 | 不 commit") && !activeW1State.includes("<steward-map>"), `manager 派活应把紧凑契约送达 worker 状态块：${activeW1State}`);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -808,7 +824,7 @@ await check("会话压缩：/steward compact 拒绝运行中成员，空闲成�
 });
 
 await check("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防深层文档饿死，合入后刷新 map.md", async () => {
-	const { buildRepoSkeleton, extractFileOutlines, extractSymbols } = await load("workflow/repo-map.js");
+	const { buildRepoSkeleton, extractSymbols } = await load("workflow/repo-map.js");
 	const { execFileSync } = await import("node:child_process");
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-v2-"));
 	try {
@@ -854,9 +870,6 @@ await check("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优�
 		const skeleton = buildRepoSkeleton(dir, { maxFiles: 5 });
 		assert(skeleton.includes("src/: core.ts (entryCore)"), `BFS 应优先收录浅层源码 src/core.ts：${skeleton}`);
 		assert(!skeleton.includes("shouldIgnore"), `应尊重 .gitignore 排除忽略目录：${skeleton}`);
-
-		const outline = extractFileOutlines(dir, ["src/core.ts"]);
-		assert(outline.includes("L1 export function entryCore"), `局部轮廓应正常提取：${outline}`);
 
 		// 3. mergeWorktree 成功后自动刷新 .pi/steward/map.md。
 		const paths = stewardPaths(dir);

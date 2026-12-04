@@ -284,7 +284,7 @@ fire({ names: ["w1", "w2"] })
 | `propose_plan({ members, steps, acceptance })` | 提交团队编制与实施计划请用户确认；计划确认前硬拦修改文件、招人与派活 |
 | `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
-| `create_task({ target, text, ... })` | 正式派活（生成 `taskId` 并挂入目标 `[TASKS]`）；支持附带 `files`/`context`/`boundaries`/`verify`/`isolate`，立刻返回不阻塞 |
+| `create_task({ target, goal, ... })` | 正式派活（生成 `taskId` 并挂入目标 `[TASKS]`）；`goal` 只写核心目标，`files`（支持 `file:line`）/`context`/`boundaries`/`verify`/`isolate` 按需选填、缺省留空，立刻返回不阻塞 |
 | `get_task({ taskId?, section? })` | 拉取全员实时忙闲、在途/待验收工单或完整编制计划详情 |
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单（或推进 boss 计划步骤 `step-N`）；结单或取消后提示清理失效 worktree |
 | `talk({ target, text })` | 与任意成员非阻塞对话、催办或打回返工（目标有多条任务且含隔离 worktree 时需在 `text` 中写明 `taskId`）；不建新工单、不阻塞串行队列 |

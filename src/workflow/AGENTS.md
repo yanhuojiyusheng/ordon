@@ -16,7 +16,7 @@
 - [task-store.ts](task-store.ts) 的 `TaskStore` 管理 `.pi/steward/tasks.json`（v2）统一任务账本与在途运行快照，跨进程加锁读写并兼容迁移旧账本。[task-journal.ts](task-journal.ts) 提供原前台会话未完成派活的恢复判断，关闭 Pi 时暂停任务，用户说「继续」后在原会话恢复。[task-history.ts](task-history.ts) 以独立短锁追加并自动压缩 `.pi/steward/logs/task-history.jsonl` 结单历史。
 - [wait-barrier.ts](wait-barrier.ts) 管理 `wait({ mode: "all" })` 汇聚屏障与 1 小时兜底唤醒。[followup-batch.ts](followup-batch.ts) 暂存运行中上级的非紧急 `followUp`，满 5 条立即合并转 `steer`，否则在本轮结束时一次送达。
 - [report.ts](report.ts) 生成任务编号、控长写入交接笔记（`appendBoundedNote`）、抽取紧凑回执摘要并渲染任务报告（旧 XML 拼接函数仅作兼容导出）。[facts.ts](facts.ts) 在任务结算时抽取并持久化已完成事实（`facts.json`），新任务启动或 worktree 丢弃/合并时同步维护。
-- [brief.ts](brief.ts) 组装 `create_task` 的结构化派活契约、文件边界重叠检测与目标符号轮廓。[repo-map.ts](repo-map.ts) 生成本地免费仓库骨架（`map.md`）与目标文件符号轮廓。
+- [brief.ts](brief.ts) 组装 `create_task` 的紧凑键值契约，并在剥离 `file:line` 行号后做并行写文件边界重叠检测。[repo-map.ts](repo-map.ts) 生成本地免费仓库骨架（`map.md`）。
 - [worktree-coordinator.ts](worktree-coordinator.ts) 协调并行写任务的隔离锁、目录切换与验收合并。
 - [metrics.ts](metrics.ts) 记录每任务结算指标（`logs/metrics.jsonl`）并生成纯文本成本摘要。[token-trace.ts](token-trace.ts) 持久化并聚合脱敏的回合级 Token 消耗、缓存失配与压缩税追踪（`logs/token-trace.jsonl`）。
 - [status.ts](status.ts) 处理 rack 事件和成员状态（含跨重启/暂停累计活跃时长）。实时文本和工具详情留在内存，状态落盘经 `redactStatus`；进程重启 `hydrate()` 时从各成员 session 文件（`sessions/<name>.jsonl`；名字与代次同形时是 `sessions/<name>/<代次>.jsonl`）尾部仅往内存恢复最近输出与单行预览（工具调用只还原工具名，不回写 `status/*.json`）。

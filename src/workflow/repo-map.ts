@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { extname, join, relative } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 
 const IGNORED_DIRS = new Set([
@@ -338,65 +338,4 @@ export function writeRepoSkeleton(paths: StewardPaths): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-
-/**
- * 提取派活目标路径（文件或目录）的局部符号轮廓与行号。
- */
-export function extractFileOutlines(
-	root: string,
-	targets: readonly string[],
-	options: { maxFiles?: number; maxSymbolsPerFile?: number; maxChars?: number } = {},
-): string {
-	const maxFiles = options.maxFiles ?? 16;
-	const maxSymbols = options.maxSymbolsPerFile ?? 12;
-	const maxChars = options.maxChars ?? 1800;
-	const resolvedFiles: string[] = [];
-	const seen = new Set<string>();
-
-	const addRel = (rel: string) => {
-		const clean = rel.replaceAll("\\", "/");
-		if (!clean || seen.has(clean) || resolvedFiles.length >= maxFiles) return;
-		seen.add(clean);
-		resolvedFiles.push(clean);
-	};
-
-	for (const rawTarget of targets) {
-		if (resolvedFiles.length >= maxFiles) break;
-		const trimmed = rawTarget.trim();
-		if (!trimmed) continue;
-		const abs = resolve(root, trimmed);
-		const rel = relative(root, abs);
-		if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue;
-		try {
-			const stat = statSync(abs);
-			if (stat.isFile()) {
-				addRel(rel);
-			} else if (stat.isDirectory()) {
-				const nested: string[] = [];
-				collectFiles(root, abs, 2, maxFiles - resolvedFiles.length, nested);
-				for (const item of nested) addRel(item);
-			}
-		} catch {
-			// 目标文件尚未创建或不存在：跳过轮廓提取，保留路径在契约里。
-		}
-	}
-
-	if (resolvedFiles.length === 0) return "";
-	const lines: string[] = [];
-	let total = 0;
-	for (const rel of resolvedFiles) {
-		const content = readTextBounded(join(root, rel));
-		if (!content) continue;
-		const lineCount = content.trimEnd() ? content.trimEnd().split(/\r?\n/).length : 0;
-		const symbols = extractSymbols(rel, content, maxSymbols);
-		const summary = symbols.length
-			? symbols.map((s) => `L${s.line} ${s.label}`).join(" | ")
-			: "（无顶层符号）";
-		const row = `- ${rel} (${lineCount} 行): ${summary}`;
-		if (total + row.length + 1 > maxChars) break;
-		lines.push(row);
-		total += row.length + 1;
-	}
-	return lines.join("\n");
 }

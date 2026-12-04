@@ -26,7 +26,7 @@ const GOAL_MAX_CHARS = 72;
 const FACT_SUMMARY_MAX_CHARS = 280;
 
 function normalizeGoal(taskText: string): string {
-	const beforeContract = taskText.split(/\n\[派活契约\]|\n<steward-map>/)[0] ?? taskText;
+	const beforeContract = taskText.split(/\n(?:- (?:files|context|boundaries|verify):|\[派活契约\]|<steward-map>)/)[0] ?? taskText;
 	const flat = beforeContract.replace(/\s+/g, " ").trim();
 	if (!flat) return "(未填写目标)";
 	return flat.length <= GOAL_MAX_CHARS ? flat : `${flat.slice(0, GOAL_MAX_CHARS - 1)}…`;

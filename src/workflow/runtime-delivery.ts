@@ -741,7 +741,8 @@ export class DeliveryController {
 				...(event.isolate ? { isolate: true } : {}),
 			}
 			: undefined;
-		const result = await this.host.createTask(target.name, event.task, manager.name, undefined, brief);
+		const goal = event.goal ?? event.task;
+		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief);
 		const warn = result.warnings?.length ? `\n注意：${result.warnings.join("；")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask

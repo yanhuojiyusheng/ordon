@@ -1537,23 +1537,23 @@ await check("派活预警：并行写任务声明重叠文件或父子目录时�
 			await hold.promise;
 			return { status: "done", text: "ok" };
 		};
-		// w1 正在改 src/workflow/runtime.ts。
-		const first = await runtime.createTask("w1", "修改运行时", undefined, undefined, { files: ["./src/workflow/runtime.ts"] });
+		// w1 正在改 src/workflow/runtime.ts（带 file:line 行号）。
+		const first = await runtime.createTask("w1", "修改运行时", undefined, undefined, { files: ["./src/workflow/runtime.ts:750-820"] });
 		assert(!first.warnings?.length, "首个写任务不应有重叠警告");
 
 		// 同一成员 w1 再排一单同文件：串行执行，不应误报。
-		const sameMember = await runtime.createTask("w1", "追加注释", undefined, undefined, { files: ["src/workflow/runtime.ts"] });
+		const sameMember = await runtime.createTask("w1", "追加注释", undefined, undefined, { files: ["src/workflow/runtime.ts#L10-L20"] });
 		assert(!sameMember.warnings?.length, "同一成员串行任务不应误报重叠");
 
 		// 只读 reviewer 读同一文件：不改文件，不应误报。
-		const reader = await runtime.createTask("r1", "审查运行时", undefined, undefined, { files: ["src/workflow/runtime.ts"] });
+		const reader = await runtime.createTask("r1", "审查运行时", undefined, undefined, { files: ["src/workflow/runtime.ts:12"] });
 		assert(!reader.warnings?.length, "只读成员不应触发写重叠预警");
 
-		// 另一写成员 w2 声明父目录 src/workflow/（与 src/workflow/runtime.ts 重叠）→ 返回非阻断预警。
+		// 另一写成员 w2 声明父目录 src/workflow/（与剥离行号后的 src/workflow/runtime.ts 重叠）→ 返回非阻断预警。
 		const createTaskTool = createCreateTaskTool(() => runtime);
 		const toolRes = await createTaskTool.execute("t-ov", {
 			target: "w2",
-			text: "重构工作流目录",
+			goal: "重构工作流目录",
 			files: ["src/workflow/"],
 			isolate: true,
 		}, undefined, undefined, { cwd: dir });

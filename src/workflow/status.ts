@@ -74,7 +74,7 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		case "create_task": {
 			const target = pick("target");
-			const body = pick("task", "text");
+			const body = pick("goal", "task", "text");
 			const isolate = a.isolate === true ? " [隔离]" : "";
 			detail = [target ? `→ ${target}` : undefined, body].filter(Boolean).join(": ") + isolate;
 			detail = detail.trim() || undefined;
