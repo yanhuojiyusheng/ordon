@@ -96,7 +96,7 @@ export function createReportTool(
 	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
 	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : maybeEmit!;
 	const dept = (department ?? "").trim();
-	const canAlwaysEscalate = role === "reviewer" || role === "planner" || role === "manager" || !dept;
+	const canAlwaysEscalate = role === "reviewer" || role === "planner" || !dept;
 	const docs = reportDocsFor(role, department);
 	return defineTool<typeof parameters, ReportDetails>({
 		name: "report",
@@ -116,6 +116,14 @@ export function createReportTool(
 
 			let escalate = false;
 			if (wantsBoss) {
+				if (role === "manager" && dept) {
+					// 部长的 report 本来就会直达 boss（无 taskId）或派活人（带 taskId）；
+					// 再传 to="boss" 只会被静默受理却不标越级（R-11）。这里不能提 severity/reason，
+					// 本分支先 return，写了也会被同一分支拦，只会让部长反复重试。
+					return refused(
+						`部长无需传 to="boss"：不带 taskId 的 report 会自动直达 boss，带 taskId 的 report 路由给派活人；直接调 report（不带 to）即可。`,
+					);
+				}
 				if (canAlwaysEscalate) {
 					escalate = role === "reviewer" || role === "planner";
 				} else if (severity === "critical" && reason) {
