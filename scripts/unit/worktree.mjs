@@ -37,6 +37,7 @@ import {
 	loadTeam,
 	runtimeModule,
 	saveTeam,
+	skip,
 	statusModule,
 	stewardPaths,
 	waitForChildFile,
@@ -58,7 +59,7 @@ await check("worktree：非 git 仓库 / 单人写都回退主目录，并行写
 });
 
 await check("worktree：Git 仓库根路径保留尾随空格、换行和回车", () => {
-	if (process.platform === "win32") return;
+	if (process.platform === "win32") skip("win32 上目录名不能含尾随空格/换行/回车，建不出该仓库根");
 	const parent = freshRepo("wt-root-paths", false);
 	for (const name of ["workspace ", "line\nbreak", "carriage\r"]) {
 		const dir = join(parent, name);
@@ -1359,15 +1360,18 @@ await check("wait：真 rack 拒绝空等，阻塞汇报后收到消息或到期
 	}
 });
 
-await check("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录", async () => {
-	const dir = freshRepo("wt-process");
+// 起一个前台子进程把 checkout 交给它的 rack：交接由 ready / rackReady / startRack 三个文件推进，
+// 句柄与清理都归调用方（两个 check 各造一次现场，互不影响）。
+async function spawnCheckoutHolder(dir) {
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
 	saveTeam(paths, team);
-	const ready = join(paths.root, "worktree-owner-ready");
-	const rackReady = join(paths.root, "worktree-rack-ready");
-	const startRack = join(paths.root, "worktree-start-rack");
+	const files = {
+		ready: join(paths.root, "worktree-owner-ready"),
+		rackReady: join(paths.root, "worktree-rack-ready"),
+		startRack: join(paths.root, "worktree-start-rack"),
+	};
 	const child = spawn(process.execPath, ["--input-type=module", "-e", `
 		import { existsSync, renameSync, writeFileSync } from "node:fs";
 		const [module, cwd, ready, rackReady, startRack] = process.argv.slice(1);
@@ -1390,26 +1394,32 @@ await check("worktree：其他前台不能清理运行中或尚未退出 rack �
 			return new Promise(() => {});
 		};
 		await runtime.talk("w1", "hold checkout");
-	`, pathToFileURL(join(buildDir, "workflow/runtime.js")).href, dir, ready, rackReady, startRack], { stdio: ["ignore", "ignore", "inherit"] });
+	`, pathToFileURL(join(buildDir, "workflow/runtime.js")).href, dir, files.ready, files.rackReady, files.startRack], { stdio: ["ignore", "ignore", "inherit"] });
 	const exited = new Promise((resolve) => child.once("exit", resolve));
+	return { ...files, child, exited };
+}
+
+await check("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录", async () => {
+	const dir = freshRepo("wt-process");
+	const holder = await spawnCheckoutHolder(dir);
 	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let frozenRack;
 	try {
-		const { taskId, path } = JSON.parse(await waitForChildFile(ready, child));
+		const { taskId, path } = JSON.parse(await waitForChildFile(holder.ready, holder.child));
 		assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "目录交给 rack 之前，另一个前台也不可验收或丢弃");
-		writeFileSync(startRack, "start");
-		const rackPid = Number(await waitForChildFile(rackReady, child));
-		if (process.platform !== "win32") {
+		writeFileSync(holder.startRack, "start");
+		const rackPid = Number(await waitForChildFile(holder.rackReady, holder.child));
+		if (process.platform === "win32") {
+			holder.child.kill();
+			await holder.exited;
+		} else {
+			// 冻住 rack 再杀前台，rack 才会在前台退出后继续持有 checkout；「仍在使用」的断言单列在下面一条 check 里。
 			process.kill(rackPid, "SIGSTOP");
 			frozenRack = rackPid;
-			child.kill("SIGKILL");
-			await exited;
-			assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "前台退出后，尚未退出的 rack 仍使用 checkout");
+			holder.child.kill("SIGKILL");
+			await holder.exited;
 			process.kill(rackPid, "SIGCONT");
 			frozenRack = undefined;
-		} else {
-			child.kill();
-			await exited;
 		}
 		const deadline = Date.now() + 5000;
 		let discarded = reviewer.discardWorktree(taskId);
@@ -1419,8 +1429,35 @@ await check("worktree：其他前台不能清理运行中或尚未退出 rack �
 		}
 		assert(discarded.ok && !existsSync(path) && !reviewer.worktreeOf(taskId), `rack 离开后可验收或丢弃：${discarded.message}`);
 	} finally {
-		if (child.exitCode === null && child.signalCode === null) child.kill();
-		await exited;
+		if (holder.child.exitCode === null && holder.child.signalCode === null) holder.child.kill();
+		await holder.exited;
+		if (frozenRack) {
+			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack 已退出 */ }
+		}
+		reviewer.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// win32 没有 SIGSTOP：造不出「前台已被杀、rack 还活着持有 checkout」的现场，只能显式跳过而不是冒充 PASS。
+await check("worktree：前台退出后，尚未退出的 rack 仍占着 checkout（win32 无 SIGSTOP）", async () => {
+	if (process.platform === "win32") skip("win32 没有 SIGSTOP，造不出前台已退出而 rack 仍存活的现场");
+	const dir = freshRepo("wt-process-exit");
+	const holder = await spawnCheckoutHolder(dir);
+	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	let frozenRack;
+	try {
+		const { taskId, path } = JSON.parse(await waitForChildFile(holder.ready, holder.child));
+		writeFileSync(holder.startRack, "start");
+		const rackPid = Number(await waitForChildFile(holder.rackReady, holder.child));
+		process.kill(rackPid, "SIGSTOP");
+		frozenRack = rackPid;
+		holder.child.kill("SIGKILL");
+		await holder.exited;
+		assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "前台退出后，尚未退出的 rack 仍使用 checkout");
+	} finally {
+		if (holder.child.exitCode === null && holder.child.signalCode === null) holder.child.kill();
+		await holder.exited;
 		if (frozenRack) {
 			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack 已退出 */ }
 		}

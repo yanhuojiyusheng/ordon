@@ -15,6 +15,7 @@ import {
 	freshProject,
 	load,
 	readBoard,
+	skip,
 	withBoard,
 	writeBoard,
 } from "./lib/context.mjs";
@@ -62,15 +63,26 @@ await check("黑板：内容非空时包在 <steward-board> 里拼到任务前�
 		assert(readFileSync(jsonPath, "utf8").includes('"a": 3'), "目标文件被删后写入仍应成功");
 		assert((statSync(jsonPath).mode & 0o777) === (0o666 & ~process.umask()), "目标被删后重建应回到 umask 默认权限");
 
-		// 权限位只是副产物：chmod 失败不能把已成功的写入拖成失败。
-		// tmp 指向 /dev/null（非 root 下 chmod 必 EPERM）可稳定造出 chmod 失败路径；root 下该构造不成立。
-		if (process.getuid?.() !== 0) {
-			const { writeTempFileKeepingMode } = await load("team/team.js");
-			const devTmp = `${paths.root}/chmod-fail-tmp`;
-			symlinkSync("/dev/null", devTmp);
-			writeTempFileKeepingMode(devTmp, paths.board, "ignored");
-			rmSync(devTmp, { force: true });
-		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 权限位只是副产物：chmod 失败不能把已成功的写入拖成失败。
+// tmp 指向 /dev/null（非 root 下 chmod 必 EPERM）可稳定造出 chmod 失败路径；root 下该构造不成立，只能显式跳过。
+await check("黑板：chmod 失败不能让已成功的写入变失败（需非 root 才能造 EPERM）", async () => {
+	if (process.platform === "win32") skip("win32 没有 /dev/null 与 uid 语义，造不出 chmod 失败路径");
+	if (process.getuid?.() === 0) skip("root 下 chmod 不会 EPERM，造不出 chmod 失败路径");
+	const { writeTempFileKeepingMode } = await load("team/team.js");
+	const { dir, paths } = freshProject("board-chmod-fail");
+	try {
+		writeBoard(paths, "旧黑板\n");
+		const devTmp = `${paths.root}/chmod-fail-tmp`;
+		symlinkSync("/dev/null", devTmp);
+		// 目标存在才会走到 chmod 分支；/dev/null 上 chmod 必 EPERM，失败必须被吞掉而不是把写入拖成异常。
+		writeTempFileKeepingMode(devTmp, paths.board, "ignored");
+		assert(readBoard(paths) === "旧黑板\n", "chmod 失败不该改动目标黑板");
+		rmSync(devTmp, { force: true });
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

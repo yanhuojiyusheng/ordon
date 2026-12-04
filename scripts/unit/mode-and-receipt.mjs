@@ -23,6 +23,7 @@ import {
 	root,
 	runtimeModule,
 	saveTeam,
+	skip,
 	stewardPaths,
 	stripComments,
 } from "./lib/context.mjs";
@@ -142,14 +143,24 @@ await check("代码地图：buildRepoSkeleton 提取符号并忽略 .git / node_
 		assert(!skeleton.includes(".git") && !skeleton.includes("node_modules"), "骨架应忽略 .git 与 node_modules");
 		assert(buildRepoSkeleton(dir, { maxChars: 5 }).length <= 5, "截断提示也要计入代码地图长度上限");
 		assert(buildRepoSkeleton(dir, { maxChars: 0 }) === "", "零长度上限不应输出地图");
-		if (process.platform !== "win32") {
-			writeFileSync(join(dir, "src/反\\斜杠.ts"), "export const posixFile = 1;\n", "utf8");
-			const withPosixPath = buildRepoSkeleton(dir);
-			assert(withPosixPath.includes("反\\斜杠.ts (posixFile)"), `非 Git 目录也应读取原始 POSIX 文件名：${withPosixPath}`);
-		}
 
 		const mapFile = writeRepoSkeleton(stewardPaths(dir));
 		assert(mapFile && readFileSync(mapFile, "utf8").includes("verifyToken"), "writeRepoSkeleton 应写出 .pi/steward/map.md");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 反斜杠在 Windows 上是目录分隔符，建不出该文件名：独立成条，win32 下显式跳过。
+await check("代码地图：非 Git 目录也读取含反斜杠的 POSIX 文件名（win32 无此文件名）", async () => {
+	if (process.platform === "win32") skip("win32 上反斜杠是目录分隔符，建不出该文件名");
+	const { buildRepoSkeleton } = await load("workflow/repo-map.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-map-posix-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src/反\\斜杠.ts"), "export const posixFile = 1;\n", "utf8");
+		const withPosixPath = buildRepoSkeleton(dir);
+		assert(withPosixPath.includes("反\\斜杠.ts (posixFile)"), `非 Git 目录也应读取原始 POSIX 文件名：${withPosixPath}`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -159,8 +170,6 @@ await check("代码地图：-z 输出不做 trim/反斜杠替换，中文名与�
 	const { buildRepoSkeleton } = await load("workflow/repo-map.js");
 	const { execFileSync } = await import("node:child_process");
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-unicode-"));
-	// 反斜杠在 Windows 上是目录分隔符，无法用作文件名：仅在 POSIX 上断言该文件名。
-	const posix = process.platform !== "win32";
 	try {
 		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
@@ -173,10 +182,6 @@ await check("代码地图：-z 输出不做 trim/反斜杠替换，中文名与�
 			["中文模块.ts", "totalSum"],
 			[" 前导空格.ts", "leadingSpace"],
 		];
-		if (posix) {
-			writeFileSync(join(dir, "反\\斜杠.ts"), "export function backslashName() {}\n", "utf8");
-			expected.push(["反\\斜杠.ts", "backslashName"]);
-		}
 		execFileSync("git", ["add", "-A"], { cwd: dir });
 		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 
@@ -187,7 +192,29 @@ await check("代码地图：-z 输出不做 trim/反斜杠替换，中文名与�
 			assert(skeleton.includes(symbol), `应读到 ${file} 的导出 ${symbol}：${JSON.stringify(skeleton)}`);
 		}
 		assert(!skeleton.includes("\\344"), `不应残留 C 转义路径：${skeleton}`);
-		if (posix) assert(!skeleton.includes("反/斜杠"), `不应把文件名里的反斜杠替换成斜杠：${skeleton}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 反斜杠在 Windows 上是目录分隔符，建不出该文件名：独立成条，win32 下显式跳过。
+await check("代码地图：-z 输出保留文件名里的反斜杠（win32 无此文件名）", async () => {
+	if (process.platform === "win32") skip("win32 上反斜杠是目录分隔符，建不出该文件名");
+	const { buildRepoSkeleton } = await load("workflow/repo-map.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-map-backslash-"));
+	try {
+		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		writeFileSync(join(dir, "反\\斜杠.ts"), "export function backslashName() {}\n", "utf8");
+		execFileSync("git", ["add", "-A"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+		const skeleton = buildRepoSkeleton(dir);
+		assert(skeleton.includes("反\\斜杠.ts"), `骨架应保留原始文件名：${JSON.stringify(skeleton)}`);
+		assert(skeleton.includes("backslashName"), `应读到该文件的导出：${JSON.stringify(skeleton)}`);
+		assert(!skeleton.includes("\\344"), `不应残留 C 转义路径：${skeleton}`);
+		assert(!skeleton.includes("反/斜杠"), `不应把文件名里的反斜杠替换成斜杠：${skeleton}`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
