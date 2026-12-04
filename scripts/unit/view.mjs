@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	DEFAULT_CONFIG,
@@ -1313,4 +1313,100 @@ await check("view/detail-scroll：详情日志滚过头后按键立刻有反应�
 	} finally {
 		comp.dispose();
 	}
+});
+
+await check("view/timeline-compact：启动压缩在锁内重读落盘，锁被别的进程占住时跳过压缩且不丢并发追加行", async () => {
+	const { spawn } = await import("node:child_process");
+	const { paths } = freshProject("view-timeline-compact");
+	const line = (i) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
+	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
+	// 另一个 pi 进程：先拿 timeline 锁，再按老写法裸 appendFileSync 往下追加（写盘方不持锁）。
+	const holderScript = [
+		"(async () => {",
+		'  const { DatabaseSync } = await import("node:sqlite");',
+		'  const { appendFileSync, mkdirSync } = await import("node:fs");',
+		'  const { dirname } = await import("node:path");',
+		"  const [timeline, ...extra] = process.argv.slice(1);",
+		"  mkdirSync(dirname(`${timeline}.lock`), { recursive: true });",
+		'  const db = new DatabaseSync(`${timeline}.lock`, { timeout: 0 });',
+		'  db.exec("BEGIN EXCLUSIVE");',
+		"  for (const one of extra) appendFileSync(timeline, `${one}\\n`, \"utf8\");",
+		'  process.stdout.write("LOCKED\\n");',
+		"  const keep = setInterval(() => {}, 1000);",
+		"  const bye = () => { clearInterval(keep); try { db.close(); } catch {} process.exit(0); };",
+		'  process.on("SIGTERM", bye);',
+		'  process.on("SIGINT", bye);',
+		"})();",
+	].join("\n");
+	const holder = spawn(process.execPath, ["-e", holderScript, paths.timeline, ...[601, 602, 603, 604, 605].map(line)], {
+		stdio: ["ignore", "pipe", "inherit"],
+	});
+	const countLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	try {
+		await new Promise((resolve, reject) => {
+			let out = "";
+			const timer = setTimeout(() => reject(new Error("占锁进程未就绪")), 15_000);
+			holder.stdout.on("data", (chunk) => {
+				out += chunk;
+				if (out.includes("LOCKED")) {
+					clearTimeout(timer);
+					resolve();
+				}
+			});
+			holder.on("exit", () => {
+				clearTimeout(timer);
+				reject(new Error("占锁进程提前退出"));
+			});
+		});
+		assert(countLines().length === 605, "占锁进程应已追加到 605 行");
+
+		// 锁被占：本次启动必须跳过压缩、不阻塞、不抛错，磁盘内容一字不动。
+		const lockedFeed = new ViewFeed();
+		const startedAt = Date.now();
+		lockedFeed.attachTimeline(paths.timeline);
+		const elapsed = Date.now() - startedAt;
+		assert(elapsed < 2000, `拿不到锁应立刻跳过压缩，实际耗时 ${elapsed}ms`);
+		assert(countLines().length === 605, `锁被占时不得压缩 timeline，实际剩 ${countLines().length} 行`);
+		const lockedAll = lockedFeed.allMessages();
+		assert(lockedAll.length === 500 && lockedAll.at(-1)?.id === "m-605", `锁被占时仍要恢复最近 500 条（末条 m-605），实际 ${lockedAll.length}/${lockedAll.at(-1)?.id}`);
+	} finally {
+		holder.kill("SIGTERM");
+		await new Promise((resolve) => holder.once("exit", resolve));
+	}
+
+	// 锁释放后再启动：压缩只保留最近 500 条，且并发追加进来的 601~605 一条不少。
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline);
+	const compacted = countLines();
+	assert(compacted.length === 500, `压缩后应只剩 500 行，实际 ${compacted.length}`);
+	const ids = compacted.map((one) => JSON.parse(one).id);
+	assert(ids[0] === "m-106" && ids.at(-1) === "m-605", `压缩应保留 m-106~m-605，实际 ${ids[0]}~${ids.at(-1)}`);
+	assert([601, 602, 603, 604, 605].every((i) => ids.includes(`m-${i}`)), `压缩不得吞掉并发追加的 601~605：${ids.slice(-6)}`);
+	assert(feed.allMessages().length === 500 && feed.allMessages().at(-1)?.id === "m-605", "压缩后恢复的仍是最近 500 条");
+});
+
+await check("view/timeline-compact：压缩读盘之后、rename 之前到达的并发追加行必须并入产物（删掉补尾巴分支即红）", () => {
+	const { paths } = freshProject("view-timeline-compact-drain");
+	const line = (i) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
+	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
+	const readLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	const feed = new ViewFeed();
+	let drained = 0;
+	// 注入点落在「本轮读盘 + 裁剪写完 tmp」之后、「补读磁盘尾巴」之前：这里追加等于
+	// 另一进程正好在 read→rename 窗口里写了一行（写方不持锁，压缩侧只能靠补读兜住）。
+	feed.compactDrainHook = () => {
+		drained += 1;
+		appendFileSync(paths.timeline, `${line(601)}\n${line(602)}\n`, "utf8");
+	};
+	try {
+		feed.attachTimeline(paths.timeline);
+	} finally {
+		feed.compactDrainHook = undefined;
+	}
+	assert(drained === 1, `压缩应恰好经注入点一次，实际 ${drained}`);
+	const ids = readLines().map((one) => JSON.parse(one).id);
+	assert(ids.length === 502, `压缩产物应为 500 条留存 + 2 条窗口内追加，实际 ${ids.length} 条（${ids[0]}~${ids.at(-1)}）`);
+	assert(ids[0] === "m-101" && ids.at(-1) === "m-602", `应保留 m-101~m-602，实际 ${ids[0]}~${ids.at(-1)}`);
+	assert(ids.includes("m-601") && ids.includes("m-602"), `窗口内追加的 m-601/m-602 不得被 rename 吃掉：${ids.slice(-4)}`);
+	assert(!existsSync(`${paths.timeline}.tmp.${process.pid}`), "压缩临时文件应已被 rename 消费");
 });

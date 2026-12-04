@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { tryFileLock } from "../../project/lock.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
 import type {
@@ -107,6 +108,13 @@ export class ViewFeed {
 	/** 持久化消息流水线文件路径（`.pi/steward/logs/timeline.jsonl`）。 */
 	private timelineFile: string | undefined;
 
+	/**
+	 * 仅测试注入点：timeline 启动压缩在「本轮读盘 + 裁剪完成、即将补读磁盘尾巴」处回调一次。
+	 * 生产环境恒为 undefined，不产生任何副作用；用例借此把「压缩读盘之后的并发追加」摆进
+	 * read→rename 窗口，验证补尾巴分支确实把追加行写进了产物。
+	 */
+	compactDrainHook: (() => void) | undefined;
+
 	readonly prefs: ViewPreferences = {
 		page: 0,
 		scrollY: 0,
@@ -197,11 +205,35 @@ export class ViewFeed {
 			if (legacy.messages.length === 0 && current.messages.length === 0) return;
 			const currentTrimmed = current.messages.length > MAX_MESSAGES ? current.messages.slice(-MAX_MESSAGES) : current.messages;
 			// 若磁盘累计超出上限，启动时顺手压回最近 MAX_MESSAGES 条，防止无限膨胀（绝不改写旧路径文件）。
+			// 压缩必须在锁内重读再落盘：拿锁前读到的内容可能已落后于其它进程的追加，
+			// 直接拿旧快照 rename 会把 read→rename 窗口期写入的行整段丢掉（第 5 轮换防实测丢了 m-601）。
+			// 拿不到锁就跳过本次压缩：既不阻塞启动，也不冒丢行的风险。
 			if (current.lineCount > MAX_MESSAGES) {
 				try {
-					const tmp = `${filePath}.tmp.${process.pid}`;
-					writeFileSync(tmp, `${currentTrimmed.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
-					renameSync(tmp, filePath);
+					tryFileLock(`${filePath}.lock`, () => {
+						const fresh = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+						const lines = fresh.split(/\r?\n/).filter((line) => line.trim().length > 0);
+						if (lines.length <= MAX_MESSAGES) return true;
+						const kept: string[] = [];
+						for (const line of lines.slice(-MAX_MESSAGES)) {
+							const parsed = parseTimelineMessage(line);
+							if (parsed) kept.push(JSON.stringify(parsed));
+						}
+						const tmp = `${filePath}.tmp.${process.pid}`;
+						writeFileSync(tmp, `${kept.join("\n")}\n`, "utf8");
+						// 测试注入点：生产环境恒空。放这里等于把「本轮读盘之后才到达的追加」摆到补读之前，
+						// 删掉下面的补尾巴分支用例就会红。
+						this.compactDrainHook?.();
+						// rename 前再读一眼：本轮读盘之后才追加的行（写 timeline 的外进程并不持锁）也要并进产物，
+						// 否则这些行写进的是马上被 rename 覆盖掉的旧 inode，等于凭空消失。
+						const late = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+						if (late.startsWith(fresh)) {
+							const appended = late.slice(fresh.length);
+							if (appended.trim().length > 0) appendFileSync(tmp, appended, "utf8");
+						}
+						renameSync(tmp, filePath);
+						return true;
+					});
 				} catch {
 					// 压缩失败不影响本次恢复。
 				}
