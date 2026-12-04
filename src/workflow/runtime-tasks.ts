@@ -2621,7 +2621,7 @@ export class TaskController {
 		if (!active() || this.host.closing) {
 			return undefined;
 		}
-		if (this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target);
+		if (this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
 		while (active() && this.host.isWriteTask(target) && !pending.isolate && !pending.reworkWorktree && this.host.mainWriter) {
 			await this.host.mainWriter;
 		}
@@ -3215,7 +3215,7 @@ export class TaskController {
 		} finally {
 			if (isolation.isolation && !this.host.stopped) {
 				try {
-					await this.host.releaseWorktree(target);
+					cleanupWarning = await this.host.releaseWorktree(target);
 				} catch (error) {
 					cleanupWarning = `成员目录未能复位：${(error as Error).message}。隔离目录仍受保护，待成员离开后再验收。`;
 				}

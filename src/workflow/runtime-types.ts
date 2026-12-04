@@ -263,7 +263,7 @@ export interface RuntimeHost {
 		options?: Omit<TaskStoreMutateOptions, "closing">,
 	): TaskStoreMutation<T>;
 	assignedTasksOf(name: string): AssignedTaskRecord[];
-	releaseWorktree(member: string): Promise<void>;
+	releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };

@@ -389,6 +389,16 @@ export class RackProcess {
 	}
 
 	/**
+	 * 丢掉某个成员的目录登记（只改本进程的账，不发 RPC）。
+	 *
+	 * 只在 `release-dir` 根本发不出去（进程已失效）时用：没有会话可迁，
+	 * 留着登记会让下一次 spawn 又落回马上要被清理的 checkout。
+	 */
+	forgetDir(member: string): void {
+		this.dirs.delete(member);
+	}
+
+	/**
 	 * 登记「这个成员的旧会话正在被丢弃」。
 	 *
 	 * `spawnMember()` 会先等它：dispose 与 spawn 争同一个名字时，新会话会拿不到自己的
@@ -1051,6 +1061,55 @@ export class RackPool implements Host {
 			}
 			if (dir) this.memberDirs.set(member, { cwd: dir, worktreeLock });
 			else this.memberDirs.delete(member);
+		});
+	}
+
+	/**
+	 * 尽力把成员放回主目录，并报告能否确认它不会再写旧 checkout。
+	 *
+	 * 判定必须在 `changeBinding` 里做：换目录、重拉、释放都排在同一条队列上，
+	 * 否则「确认退场」与「新绑定」交错时会清掉刚换上的目录登记。
+	 * - 进程已退出（`!rack.isUp`）：没有会话能继续写 → 清掉仍指向 `expectedDir`
+	 *   的登记并算确认；登记已被新绑定改到别处就只算确认，绝不动新绑定。
+	 * - `release-dir` RPC 超时/失败：进程可能还活着（只是没回话）→ 未确认，
+	 *   登记原样保留，调用方据此保留共享锁并重试。
+	 */
+	releaseMemberDir(
+		member: string,
+		expectedDir?: string,
+	): Promise<{ confirmed: boolean; reason?: string } | void> {
+		return this.changeBinding(member, async () => {
+			const rackName = this.memberRack.get(member);
+			const rack = rackName ? this.racks.get(rackName) : undefined;
+			const registered = this.memberDirs.get(member);
+			// 登记已被新绑定改走：这次复位只针对旧 checkout，确认即可，绝不碰新登记。
+			if (expectedDir !== undefined && registered && registered.cwd !== expectedDir) {
+				return { confirmed: true };
+			}
+			const forget = (): void => {
+				rack?.forgetDir(member);
+				this.memberDirs.delete(member);
+			};
+			if (!rack) {
+				this.memberDirs.delete(member);
+				return { confirmed: true };
+			}
+			if (!rack.isUp) {
+				forget();
+				return { confirmed: true };
+			}
+			try {
+				await rack.releaseDir(member);
+			} catch (error) {
+				// RPC 途中进程刚死：这次失败没有会话能继续写，按确认处理。
+				if (!rack.isUp) {
+					forget();
+					return { confirmed: true };
+				}
+				return { confirmed: false, reason: (error as Error).message };
+			}
+			this.memberDirs.delete(member);
+			return { confirmed: true };
 		});
 	}
 

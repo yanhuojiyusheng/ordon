@@ -819,13 +819,11 @@ await check("worktree：成员目录复位失败仍保留任务结果和隔离�
 	saveTeam(paths, team);
 	const receipts = [];
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
-	const setDir = runtime.pool.setMemberDir.bind(runtime.pool);
+	const releaseMemberDir = runtime.pool.releaseMemberDir.bind(runtime.pool);
 	try {
 		runtime.writers.set("other-writer", "w2");
-		runtime.pool.setMemberDir = async (name, cwd, lock) => {
-			if (!cwd) throw new Error("reset failed");
-			return setDir(name, cwd, lock);
-		};
+		// 复位 RPC 超时/失败：进程可能还活着，只能算未确认。
+		runtime.pool.releaseMemberDir = async () => ({ confirmed: false, reason: "reset failed" });
 		runtime.pool.runTask = async () => ({ status: "done", text: "已完成修改" });
 		const task = await runtime.talk("w1", "核对工作区");
 		await runtime.settlePending();
@@ -833,13 +831,168 @@ await check("worktree：成员目录复位失败仍保留任务结果和隔离�
 		assert(report.includes("- status: done") && report.includes("已完成修改") && report.includes("reset failed"), "报告应保留原结果并记录复位失败");
 		assert(receipts.some((text) => text.includes("已完成修改") && text.includes("reset failed")), "原回执应附上复位警告");
 		assert(!runtime.discardWorktree(task.taskId).ok, "无法确认成员离开时不能清理隔离目录");
-		runtime.pool.setMemberDir = setDir;
+		runtime.pool.releaseMemberDir = releaseMemberDir;
 		await runtime.releaseWorktree("w1");
 		assert(runtime.discardWorktree(task.taskId).ok, "成员离开后可以清理");
 	} finally {
 		await runtime.stopAndWait();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+await check("worktree：releaseMemberDir 只把「进程已退出」当确认，RPC 超时保留登记", async () => {
+	const { RackPool } = hostModule;
+	const dir = freshRepo("wt-release-member-dir");
+	const checkout = join(dir, "..", `wt-release-member-dir-checkout-${process.pid}`);
+	const freshDir = join(dir, "..", `wt-release-member-dir-new-${process.pid}`);
+	mkdirSync(checkout, { recursive: true });
+	mkdirSync(freshDir, { recursive: true });
+	const pool = new RackPool({ cwd: dir, rackSize: 1 });
+	try {
+		const rack = pool.rackFor("w1");
+		// 还没 spawn：child 不存在，进程就是已退出。
+		pool.memberDirs.set("w1", { cwd: checkout });
+		rack.dirs.set("w1", { cwd: checkout });
+		const exited = await pool.releaseMemberDir("w1", checkout);
+		assert(exited.confirmed === true, `进程已退出应算确认：${JSON.stringify(exited)}`);
+		assert(pool.memberDir("w1") === undefined, "确认退场要清掉池里的目录登记");
+		assert(rack.dirOf("w1") === dir, "确认退场也要清掉 rack 侧登记，下次 spawn 才能回主目录");
+
+		// 登记已被新绑定改走：旧 checkout 的复位只能确认，不许动新登记。
+		pool.memberDirs.set("w1", { cwd: freshDir });
+		rack.dirs.set("w1", { cwd: freshDir });
+		const stale = await pool.releaseMemberDir("w1", checkout);
+		assert(stale.confirmed === true, "旧 checkout 已不在登记里也应算确认");
+		assert(pool.memberDir("w1") === freshDir && rack.dirOf("w1") === freshDir, "不能把新绑定一起清掉");
+
+		// 进程还在、只是 release-dir 没回话：不能当死亡。
+		Object.defineProperty(rack, "isUp", { value: true, configurable: true });
+		rack.releaseDir = async () => {
+			throw new Error("release-dir timed out");
+		};
+		let releaseCalls = 0;
+		rack.releaseDir = async () => {
+			releaseCalls += 1;
+		};
+		// 进程还活着、登记已指向新 checkout：旧复位必须直接确认返回，连 RPC 都不发。
+		const newBinding = await pool.releaseMemberDir("w1", checkout);
+		assert(newBinding.confirmed === true && releaseCalls === 0, `新绑定不得为旧 checkout 发 release-dir：${JSON.stringify(newBinding)} calls=${releaseCalls}`);
+		assert(pool.memberDir("w1") === freshDir && rack.dirOf("w1") === freshDir, "新绑定登记与 rack 账都必须原样保留");
+
+		// 超时：进程还在，保留登记等重试。
+		rack.releaseDir = async () => {
+			throw new Error("release-dir timed out");
+		};
+		const timedOut = await pool.releaseMemberDir("w1", freshDir);
+		assert(timedOut.confirmed === false && timedOut.reason.includes("timed out"), `RPC 超时必须算未确认：${JSON.stringify(timedOut)}`);
+		assert(pool.memberDir("w1") === freshDir, "未确认时目录登记必须原样保留");
+
+		// RPC 途中进程刚死：这次失败之后已没人能写，按确认处理并清登记。
+		rack.releaseDir = async () => {
+			Object.defineProperty(rack, "isUp", { value: false, configurable: true });
+			throw new Error("release-dir failed");
+		};
+		const diedMidRpc = await pool.releaseMemberDir("w1", freshDir);
+		assert(diedMidRpc.confirmed === true, `RPC 途中进程死亡应按确认处理：${JSON.stringify(diedMidRpc)}`);
+		assert(pool.memberDir("w1") === undefined && rack.dirOf("w1") === dir, "确认退场必须清掉两侧登记");
+	} finally {
+		await pool.shutdown();
+		rmSync(checkout, { recursive: true, force: true });
+		rmSync(freshDir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：真实 RuntimeHost 起跑前拒绝复位未确认的成员", async () => {
+	const dir = freshRepo("wt-start-block");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	let runs = 0;
+	try {
+		runtime.writers.set("other-writer", "w2");
+		// 模拟「进程还在、复位没回话」：锁保留，起跑必须被拒。
+		runtime.pool.releaseMemberDir = async () => ({ confirmed: false, reason: "release-dir timed out" });
+		runtime.pool.runTask = async () => {
+			runs += 1;
+			return { status: "done", text: "已完成修改" };
+		};
+		const first = await runtime.talk("w1", "核对工作区");
+		await runtime.settlePending();
+		assert(readFileSync(first.reportPath, "utf8").includes("release-dir timed out"), "第一单报告应如实记录复位未确认");
+		const second = await runtime.talk("w1", "继续核对");
+		await runtime.settlePending();
+		const secondReport = readFileSync(second.reportPath, "utf8");
+		assert(runs === 1, `复位未确认时第二单必须在起跑前被挡住，实际跑了 ${runs} 轮`);
+		assert(secondReport.includes("release-dir timed out"), `第二单报告应写明起跑被拒的原因：${secondReport.slice(0, 200)}`);
+	} finally {
+		await runtime.stopAndWait();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：复位失败与新建绑定交错时只释放自己的锁", async () => {
+	const { WorktreeCoordinator } = await load("workflow/worktree-coordinator.js");
+	const { acquireProjectLock, ProjectBusyError } = await load("project/lock.js");
+	const dir = freshRepo("wt-release-interleave");
+	const paths = stewardPaths(dir);
+	const team = { members: { w1: { role: "worker", department: "" } } };
+	let settleRelease;
+	const pool = {
+		releaseMemberDir: () => new Promise((resolve) => { settleRelease = resolve; }),
+	};
+	const coord = new WorktreeCoordinator(dir, paths, pool);
+	const verdict = { isolation: true, reason: "", repo: dir, branch: "main" };
+	const first = coord.isolateFor("t-first", "w1", team, verdict);
+	assert(first.isolation, `第一单应隔离：${JSON.stringify(first)}`);
+	const releasing = coord.releaseWorktree("w1");
+	// 复位 RPC 还没落地，同一成员已被新任务绑到另一份 checkout。
+	const second = coord.isolateFor("t-second", "w1", team, verdict);
+	assert(second.isolation && second.record.taskId === "t-second", `新绑定应换上新锁：${JSON.stringify(second)}`);
+	settleRelease({ confirmed: false, reason: "release-dir timed out" });
+	await releasing;
+	assert(coord.isBound("w1"), "新绑定必须原样保留");
+
+	const lockBusy = (taskId) => {
+		try {
+			acquireProjectLock(wt.worktreeLockFile(dir, taskId), "exclusive")();
+			return false;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) throw error;
+			return true;
+		}
+	};
+	assert(lockBusy("t-second"), "错交错的复位绝不能释放新任务刚拿到的共享锁");
+	assert(lockBusy("t-first"), "自己那份旧锁没确认前也先留着");
+
+	coord.releaseAllLocks();
+	assert(!lockBusy("t-second") && !lockBusy("t-first"), "停止时两把锁都要兜底释放，不能永久留在磁盘上");
+	for (const taskId of ["t-first", "t-second"]) {
+		const record = coord.worktreeOf(taskId);
+		if (record) wt.removeWorktree(record, { force: true });
+	}
+
+	// 另一条交错：确认退场（进程已死）时，旧失败只释放自己的锁，新绑定原样保留。
+	const deadPool = {
+		releaseMemberDir: () => new Promise((resolve) => { settleRelease = resolve; }),
+	};
+	const dead = new WorktreeCoordinator(dir, paths, deadPool);
+	assert(dead.isolateFor("t-third", "w1", team, verdict).isolation, "第三单应隔离");
+	const releasingDead = dead.releaseWorktree("w1");
+	assert(dead.isolateFor("t-fourth", "w1", team, verdict).isolation, "第四单应隔离");
+	settleRelease({ confirmed: true });
+	await releasingDead;
+	assert(dead.isBound("w1"), "确认退场也不能动新绑定");
+	assert(lockBusy("t-fourth"), "新绑定的共享锁必须还在");
+	assert(!lockBusy("t-third"), "旧 checkout 已确认没人能写，旧锁应当释放");
+	dead.releaseAllLocks();
+	for (const taskId of ["t-third", "t-fourth"]) {
+		const record = dead.worktreeOf(taskId);
+		if (record) wt.removeWorktree(record, { force: true });
+	}
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await check("worktree：同一轮的写任务各自隔离，后来者等待已开始的主目录写者", async () => {

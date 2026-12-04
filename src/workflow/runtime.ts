@@ -317,7 +317,7 @@ export class StewardRuntime {
 			reloadAssignedTasks: (force) => rt.tasks.reloadAssignedTasks(force),
 			mutateAssignedTasks: (mutate, opts) => rt.tasks.mutateAssignedTasks(mutate, opts),
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),
-			releaseWorktree: (member) => rt.releaseWorktree(member),
+			releaseWorktree: (member, options) => rt.releaseWorktree(member, options),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
 			inspectWorktree: (taskId) => rt.inspectWorktree(taskId),
@@ -1757,8 +1757,8 @@ export class StewardRuntime {
 		return this.worktrees.worktreeOf(taskId);
 	}
 
-	private async releaseWorktree(member: string): Promise<void> {
-		await this.worktrees.releaseWorktree(member);
+	private async releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined> {
+		return this.worktrees.releaseWorktree(member, options);
 	}
 
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {

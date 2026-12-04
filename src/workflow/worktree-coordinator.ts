@@ -31,7 +31,9 @@ export class WorktreeCoordinator {
 	/** 已经开工的写任务（taskId → member name）。 */
 	readonly writers = new Map<string, string>();
 	/** 成员切入隔离目录前加锁，收到复位确认后才释放。 */
-	private readonly boundWorktrees = new Map<string, () => void>();
+	private readonly boundWorktrees = new Map<string, { release: () => void; dir: string }>();
+	/** 复位未确认却被新绑定顶替的旧锁：停止时兜底释放，免得永久留在磁盘上。 */
+	private readonly orphanedLocks = new Set<() => void>();
 
 	private readonly cwd: string;
 	private readonly paths: StewardPaths;
@@ -48,8 +50,10 @@ export class WorktreeCoordinator {
 	}
 
 	releaseAllLocks(): void {
-		for (const release of this.boundWorktrees.values()) release();
+		for (const bound of this.boundWorktrees.values()) bound.release();
 		this.boundWorktrees.clear();
+		for (const release of this.orphanedLocks) release();
+		this.orphanedLocks.clear();
 	}
 
 	/** 判定当前目标是否需要建临时 worktree。 */
@@ -106,7 +110,7 @@ export class WorktreeCoordinator {
 					department: ownerDept,
 					...(assigner ? { assigner } : {}),
 				});
-			this.boundWorktrees.set(target, release);
+			this.boundWorktrees.set(target, { release, dir: record.path });
 			return { isolation: true, record, lockFile, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
 		} catch (error) {
 			release();
@@ -114,13 +118,46 @@ export class WorktreeCoordinator {
 		}
 	}
 
-	async releaseWorktree(member: string): Promise<void> {
+	/**
+	 * 把成员放回主目录并释放它的共享锁。
+	 *
+	 * 返回 `undefined` 表示已确认成员不会再写那个 checkout；否则返回一句可以如实
+	 * 转述给用户的提示，并保留共享锁等下一次起跑/显式复位再重试。
+	 *
+	 * 「已确认」由 `RackPool.releaseMemberDir` 在它自己的 `changeBinding` 内判定：
+	 * 进程已退出（没有会话能继续写）才算退场；`release-dir` RPC 超时/失败一律算
+	 * 未确认 —— 进程可能还活着，只是没回话，绝不能因此放掉仍在用的 checkout。
+	 */
+	async releaseWorktree(member: string, options: { requireConfirmed?: boolean } = {}): Promise<string | undefined> {
 		const current = this.boundWorktrees.get(member);
-		if (!current) return;
-		await this.pool.setMemberDir(member, undefined);
-		if (this.boundWorktrees.get(member) !== current) return;
-		this.boundWorktrees.delete(member);
-		current();
+		if (!current) return undefined;
+		let confirmed = false;
+		let reason = "成员目录复位未确认";
+		try {
+			const result = await this.pool.releaseMemberDir(member, current.dir);
+			// 旧式假池/桩返回 void 时按「复位成功」处理（`setMemberDir` 不抛就是确认）。
+			confirmed = result?.confirmed !== false;
+			if (result && result.confirmed === false && result.reason) reason = result.reason;
+		} catch (error) {
+			reason = (error as Error).message;
+		}
+		// 复位期间可能已经换上了新绑定（新任务/新 worktree）：那把锁不属于本次，绝不释放。
+		const replaced = this.boundWorktrees.get(member) !== current;
+		if (!replaced && confirmed) {
+			this.boundWorktrees.delete(member);
+			current.release();
+			return undefined;
+		}
+		if (replaced && confirmed) {
+			current.release();
+			return undefined;
+		}
+		if (replaced) this.orphanedLocks.add(current.release);
+		// 起跑前必须先确认上一个 checkout 真的放手了：这里抛错等于拒绝在目录不明的状态下开工。
+		if (options.requireConfirmed) throw new Error(reason);
+		return replaced
+			? `成员目录未能复位：${reason}。该成员已被新任务重新绑定，旧锁不会释放新绑定。`
+			: `成员目录未能复位：${reason}。隔离目录仍受保护，待成员离开后再验收。`;
 	}
 
 	worktreeList(): WorktreeRecord[] {
