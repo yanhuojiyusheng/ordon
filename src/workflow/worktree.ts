@@ -76,13 +76,14 @@ export interface WorktreeValidity {
 }
 
 /**
- * 只删掉输出末尾的一个换行（含 CRLF），不做 `trim()`。
+ * 只删掉 Git 输出的末尾换行，不做 `trim()`。
  *
  * `trim()` 会吃掉 `-z` 输出里**首个**文件名的前导空格：`git ls-files -z` 吐出的
  * ` ignored.txt \0` 被裁成 `ignored.txt`，路径就此失真、`existsSync` 也找不到它。
  */
 function stripFinalNewline(text: string): string {
-	return text.replace(/\r?\n$/, "");
+	// POSIX 路径的末尾可能本来就有回车，只消费 Git 加上的 LF。
+	return text.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
 }
 
 /**
@@ -132,8 +133,7 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 /** 这个目录是不是 git 仓库的工作树根（子目录里跑也可以，返回 `--show-toplevel`）。 */
 export function repoRoot(dir: string): string | undefined {
 	const result = git(dir, ["rev-parse", "--show-toplevel"]);
-	if (!result.ok || !result.stdout) return undefined;
-	return result.stdout.split("\n")[0]?.trim() || undefined;
+	return result.ok ? result.stdout || undefined : undefined;
 }
 
 /** 当前分支名；detached HEAD 或缺仓库时 undefined（没有基线就没法合并回来）。 */

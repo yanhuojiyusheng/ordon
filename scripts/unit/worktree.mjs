@@ -56,6 +56,19 @@ await check("worktree：非 git 仓库 / 单人写都回退主目录，并行写
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("worktree：Git 仓库根路径保留尾随空格、换行和回车", () => {
+	if (process.platform === "win32") return;
+	const parent = freshRepo("wt-root-paths", false);
+	for (const name of ["workspace ", "line\nbreak", "carriage\r"]) {
+		const dir = join(parent, name);
+		mkdirSync(dir);
+		wt.git(dir, ["init", "-q", "-b", "main"], false);
+		wt.git(dir, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "--allow-empty", "-qm", "base"], false);
+		const verdict = wt.needsIsolation({ root: dir, hasWriter: true });
+		assert(verdict.isolation && verdict.repo === dir, `并行写应识别真实根路径 ${JSON.stringify(dir)}：${JSON.stringify(verdict)}`);
+	}
+});
+
 await check("worktree：主目录有未提交改动时拒绝隔离，不 stash 不覆盖", () => {
 	const dir = freshRepo("wt-dirty");
 	writeFileSync(join(dir, "README.md"), "改了一半\n");
