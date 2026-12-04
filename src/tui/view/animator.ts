@@ -2,9 +2,17 @@ import type { ViewMessage } from "./types.js";
 
 const MAX_CONCURRENT = 6;
 const COALESCE_WINDOW_MS = 300;
-const LAUNCH_MS = 180;
-const ARRIVE_MS = 300;
-const AFTERGLOW_MS = 750;
+/** 起飞：发送方边框高亮、整条路线以淡点线预告。 */
+const LAUNCH_MS = 220;
+/** 抵达：整条线点亮、目标边框反色闪一下。 */
+const ARRIVE_MS = 500;
+const ARRIVE_FLASH_MS = 220;
+/** 余晖：线退回淡点线后消失。 */
+const AFTERGLOW_MS = 650;
+/** 飞行速度（格/秒）与时长上下限：短路线也要看得清，长路线不拖沓。 */
+const FLY_CELLS_PER_SEC = 40;
+const FLY_MIN_MS = 550;
+const FLY_MAX_MS = 1_500;
 const REDUCED_MOTION_MS = 1_200;
 const TAIL_CELLS = 6;
 
@@ -113,7 +121,7 @@ export class MessageAnimator {
 	}
 
 	private createItem(msg: ViewMessage, t: number, pathLengthHint: number): InternalArrow {
-		const flyDurationMs = Math.max(550, Math.min(1_400, Math.round((pathLengthHint / 36) * 1000)));
+		const flyDurationMs = Math.max(FLY_MIN_MS, Math.min(FLY_MAX_MS, Math.round((pathLengthHint / FLY_CELLS_PER_SEC) * 1000)));
 		return {
 			msg,
 			startedAt: t,
@@ -183,7 +191,7 @@ export class MessageAnimator {
 					phase: "arrive",
 					flyProgress: 1,
 					sourceGlow: false,
-					targetFlash: arriveElapsed < 160,
+					targetFlash: arriveElapsed < ARRIVE_FLASH_MS,
 					tailCells: TAIL_CELLS,
 					elapsedMs: elapsed,
 				});

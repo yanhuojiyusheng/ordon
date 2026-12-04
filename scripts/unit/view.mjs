@@ -239,6 +239,14 @@ await check("view/route：正交走线不穿卡片、同栏短连与屏外边缘
 		}
 	}
 
+	// 端口：boss 从下边框正中出发，落在部长卡上边框（右侧端口，避开部门标题文字）；同栏上下级从下边框出、上边框进。
+	const m1Rect = layout.anchors.get("m1").rect;
+	assert(rBossMgr.points[0].y === layout.bossCard.y + layout.bossCard.h - 1, "boss 出发点应在下边框上");
+	const bossMgrEnd = rBossMgr.points.at(-1);
+	assert(bossMgrEnd.y === m1Rect.y && bossMgrEnd.x > m1Rect.x + m1Rect.w / 2, `落点应在部长卡上边框右侧：${JSON.stringify(bossMgrEnd)}`);
+	assert(rSameCol.points[0].y === m1Rect.y + m1Rect.h - 1 && rSameCol.points.at(-1).y === layout.anchors.get("w1_1").rect.y, "同栏直连应从下边框出、从上边框进");
+	assert(layout.colGapXs.slice(1, -1).every((x) => x > 1 && x < layout.width - 2), "栏间走廊应位于内部");
+
 	// 屏外目标应返回 offscreenEdge。
 	const rOff = routeMessage(layout, "boss", "m4");
 	assert(rOff?.offscreenEdge?.side === "right" && rOff.offscreenEdge.label.includes("部长4"), "屏外目标应给出边缘方向标");
@@ -316,6 +324,23 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 	const arrows = anim.tick(10_550);
 	const palette = createPalette(fakeTheme("dark"), false);
 
+	// 飞行期：飞信头朝行进方向，身后有粗线彗星尾；整帧有完整外框，总线标签位显示正在飞的消息。
+	{
+		const flyLayout = computeLayout(snap, 140, 40, { page: 0, scrollY: 0, timelineMode: "compact" });
+		const midFlight = new MessageAnimator("on");
+		for (const [from, to, kind] of pairs) midFlight.enqueue({ ...feed.allMessages()[0], from, to, kind, ts: 10_300 }, 10_300, 40);
+		const midArrows = midFlight.tick(11_000);
+		assert(midArrows.every((a) => a.phase === "fly" && a.flyProgress > 0.3), "中段应处于飞行期");
+		const flyPlain = renderViewLines(snap, flyLayout, palette, {
+			now: 11_000, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
+			filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: midArrows,
+		}).map((l) => stripTerminalSequences(l));
+		const body = flyPlain.slice(1, -1).join("\n");
+		assert(/[▶◀▲▼]/.test(body) && /[━┃]/.test(body), "飞行中应画出方向飞信头与粗线彗星尾");
+		assert(flyPlain.slice(1, -1).every((line) => line.startsWith("│") || line.startsWith("╞") || line.startsWith("├")), `左侧外框应完整：${flyPlain.filter((line, i) => i > 0 && i < flyPlain.length - 1 && !/^[│╞├]/.test(line)).join("\n")}`);
+		assert(/→ .* · /.test(flyPlain[flyLayout.busY]), `总线标签位应显示飞行中的消息：${flyPlain[flyLayout.busY]}`);
+	}
+
 	// 四档尺寸逐一断言行数严格等于 height、每行宽度不超过 width。
 	for (const [w, h] of [[140, 40], [96, 28], [66, 20], [48, 16]]) {
 		const layout = computeLayout(snap, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
@@ -358,19 +383,25 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		timelineMode: "compact",
 		timelineCursor: 0,
 		linkMode: "none",
-		arrows,
+		arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
+	// 箭头还在飞（launch/fly）时目标卡先不弹气泡，等抵达再弹，避免「消息还没到卡片就先亮了」。
+	const inFlightLines = renderViewLines(activeBubbleSnap, wideLayout, palette, {
+		now: 10_550, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows,
+	}).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(arrows.every((a) => a.phase === "fly") && !inFlightLines.includes("来自 "), "飞行途中目标卡不应提前弹出消息气泡");
 	assert(
 		activeBubbleLines.includes("来自 ") &&
 			activeBubbleLines.includes("消息 d1→boss") &&
 			activeBubbleLines.includes("消息 w11→m1") &&
 			!activeBubbleLines.includes("T-12"),
-		"3 秒内目标卡应整卡展示收到的消息且不显示任务编号",
+		"气泡期内目标卡应整卡展示收到的消息且不显示任务编号",
 	);
 
-	const expiredBubbleSnap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 14_000 });
+	const expiredBubbleSnap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 15_500 });
 	const expiredBubbleLines = renderViewLines(expiredBubbleSnap, wideLayout, palette, {
-		now: 14_000,
+		now: 15_500,
 		selectedId: undefined,
 		detailId: undefined,
 		detailScroll: 0,
@@ -381,7 +412,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		linkMode: "none",
 		arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
-	assert(!expiredBubbleLines.includes("来自 ") && expiredBubbleLines.includes("正在跑登录模块单测"), "3 秒过期后目标卡应恢复原输出内容");
+	assert(!expiredBubbleLines.includes("来自 ") && expiredBubbleLines.includes("正在跑登录模块单测"), "气泡（约 4.8 秒）过期后目标卡应恢复原输出内容");
 
 	const detailLines = renderViewLines(snap, wideLayout, palette, {
 		now: 10_550,
@@ -398,7 +429,12 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 	const detailPlain = detailLines.map((l) => stripTerminalSequences(l)).join("\n");
 	assert(detailPlain.includes("拆成两步完成") && detailPlain.includes("快捷键"), "详情页应含日志且帮助浮层可见");
 	assert(detailPlain.includes("(m1)") && detailPlain.includes("T-12"), "成员详情页应保持显示英文 ID 与任务编号");
-	assert(!detailPlain.includes("跟随 boss") && detailPlain.includes("思考强度："), "详情页应显示解析后的具体模型与思考强度");
+	// 帮助浮层会盖住详情页中部，模型行在关掉浮层后核对。
+	const detailNoHelp = renderViewLines(snap, wideLayout, palette, {
+		now: 10_550, selectedId: "m1", detailId: "m1", detailScroll: 0, showHelp: false,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows,
+	}).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(!detailNoHelp.includes("跟随 boss") && detailNoHelp.includes("思考强度："), "详情页应显示解析后的具体模型与思考强度");
 	assert(renderSparkline([0, 1, 3, 5, 2, 0, 0, 4, 8, 2, 1, 0], palette.icons).length === 12, "火花线固定 12 格");
 
 	// 解析后的角色分层模型、思考强度与详细缓存 token 应在详情页展示。
@@ -451,15 +487,27 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	assert(nonePlain.includes("等 部长1") && nonePlain.includes("等 员工1-1"), "默认空白模式下等待节点应弱提示在等谁");
-	for (const [mode, badge] of [["wait", "等待连线"], ["assign", "任务连线"]]) {
+	assert(nonePlain.includes("空格 连线:关") && !nonePlain.includes("p 计划(") && !nonePlain.includes("…─╯"), `底栏应显示连线档位（精简掉冗余 p 计划）且不截断：${nonePlain.split("\n").at(-1)}`);
+	for (const [mode, badge] of [["wait", "等待关系"], ["assign", "派活关系"]]) {
 		const rendered = renderViewLines(linkSnap, linkLayout, palette, {
 			now: 10_500, selectedId: "m1", detailId: undefined, detailScroll: 0, showHelp: false,
 			filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: mode, arrows: [],
 		});
 		assert(rendered.length === 38, `${mode} 模式行数不变`);
 		for (const line of rendered) assert(visibleWidth(line) === 130, `${mode} 模式每行宽度严格 130`);
-		assert(rendered.map((l) => stripTerminalSequences(l)).join("\n").includes(badge), `${mode} 模式顶栏应显示 ${badge}`);
+		const plainLinks = rendered.map((l) => stripTerminalSequences(l));
+		assert(plainLinks[0].includes(badge), `${mode} 模式顶栏应显示 ${badge}`);
+		const busLine = plainLinks[linkLayout.busY];
+		assert(/[◇◈] (等待|派活)关系 \d+ 条/.test(busLine), `${mode} 模式总线标签位应给出图例与条数：${busLine}`);
+		assert(plainLinks.join("\n").includes(mode === "wait" ? "┄" : "─") && /[▼▲]/.test(plainLinks.slice(linkLayout.deptArea.y).join("\n")), `${mode} 模式应画出连线并以箭头插进目标边框`);
 	}
+	// 没有任何关系时图例直说「暂无」，不让人以为按键没反应。
+	const emptyLinkSnap = { ...linkSnap, waitingLinks: [], assignLinks: [] };
+	const emptyBus = stripTerminalSequences(renderViewLines(emptyLinkSnap, linkLayout, palette, {
+		now: 10_500, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "assign", arrows: [],
+	})[linkLayout.busY]);
+	assert(emptyBus.includes("当前没有在途派活"), `无关系时总线图例应说明暂无：${emptyBus}`);
 
 	// 性能校验：31 人 + 6 条活跃箭头连续渲染 20 帧，均值应远低于 15ms。
 	const t0 = performance.now();

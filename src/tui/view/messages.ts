@@ -67,7 +67,7 @@ export function nextFilter(filter: ViewFilter): ViewFilter {
 	}
 }
 
-/** 下一档连线叠加模式：空白 → 等待连线 → 任务下发连线 → 空白。 */
+/** 下一档关系连线：关 → 等待关系 → 派活关系 → 关。 */
 export function nextLinkMode(mode: LinkOverlayMode): LinkOverlayMode {
 	switch (mode) {
 		case "none":
@@ -79,11 +79,11 @@ export function nextLinkMode(mode: LinkOverlayMode): LinkOverlayMode {
 	}
 }
 
-/** 连线叠加模式的中文短标签。 */
+/** 关系连线档位的中文短标签（底栏 `空格 连线:关` 用）。 */
 export function linkModeLabel(mode: LinkOverlayMode): string {
 	switch (mode) {
 		case "none":
-			return "空白";
+			return "关";
 		case "wait":
 			return "等待";
 		case "assign":

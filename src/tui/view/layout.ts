@@ -111,18 +111,18 @@ export function computeLayout(
 	const bossX = Math.max(1, Math.floor((W - bossW) / 2));
 	const bossCard: Rect = { x: bossX, y: bossY, w: bossW, h: bossH };
 
-	const userW = Math.min(5, Math.max(4, bossX - 2));
+	const userW = Math.min(5, Math.max(4, bossX - 3));
 	const userNode: Rect = {
-		x: 1,
+		x: 2,
 		y: bossY + Math.min(1, bossH - 1),
 		w: userW,
 		h: 1,
 	};
 
-	const sysAvail = W - (bossX + bossW) - 2;
+	const sysAvail = W - (bossX + bossW) - 3;
 	const sysW = Math.min(10, Math.max(5, sysAvail));
 	const systemNode: Rect = {
-		x: Math.max(bossX + bossW + 1, W - sysW - 1),
+		x: Math.max(bossX + bossW + 1, W - sysW - 2),
 		y: bossY + Math.min(1, bossH - 1),
 		w: sysW,
 		h: 1,
@@ -152,7 +152,8 @@ export function computeLayout(
 		: undefined;
 
 	const deptAreaH = Math.max(1, H - 1 - timelineH - recallH - deptTop);
-	const deptArea: Rect = { x: 1, y: deptTop, w: Math.max(1, W - 2), h: deptAreaH };
+	// 左右各留 2 列：第 0 / W-1 列是外框竖线，第 1 / W-2 列是贴边走廊（连线不压外框）。
+	const deptArea: Rect = { x: 2, y: deptTop, w: Math.max(1, W - 4), h: deptAreaH };
 
 	// 建立基础锚点。
 	const anchors = new Map<string, NodeAnchor>();
@@ -188,7 +189,8 @@ export function computeLayout(
 	}
 
 	// 计算部门分页与列宽。
-	const colGap = 2;
+	// 栏间留 3 列：中间那列是竖向走廊，连线两侧各空一格，不贴着卡片边框走。
+	const colGap = 3;
 	const minColW = mode === "compact" ? 22 : 26;
 	const deptCount = snapshot.departments.length;
 	const colsPerPage = Math.max(1, Math.floor((deptArea.w + colGap) / (minColW + colGap)));
@@ -210,7 +212,7 @@ export function computeLayout(
 	const viewportH = Math.max(1, deptArea.h - headerH);
 
 	const columns: ColumnLayout[] = [];
-	const colGapXs: number[] = [0];
+	const colGapXs: number[] = [deptArea.x - 1];
 	const rawCards: CardPlacement[] = [];
 
 	let curX = deptArea.x;
@@ -218,7 +220,7 @@ export function computeLayout(
 
 	visibleDepts.forEach((dept, idx) => {
 		const colW = baseColW + (idx < extraCols ? 1 : 0);
-		if (idx > 0) colGapXs.push(curX - 1);
+		if (idx > 0) colGapXs.push(curX - 2);
 		const rowGapYs: number[] = [];
 
 		let relY = 0;
@@ -302,7 +304,7 @@ export function computeLayout(
 		});
 		curX += colW + colGap;
 	});
-	colGapXs.push(W - 1);
+	colGapXs.push(deptArea.x + deptArea.w);
 
 	const maxScrollY = Math.max(0, maxContentH - viewportH);
 	const scrollY = Math.max(0, Math.min(options.scrollY, maxScrollY));

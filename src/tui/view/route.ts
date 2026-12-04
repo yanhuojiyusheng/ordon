@@ -32,6 +32,27 @@ function centerY(rect: Rect): number {
 	return rect.y + Math.floor(rect.h / 2);
 }
 
+/**
+ * 成员卡片的连线端口列：取右侧（离右边框 3 格）而不是正中，
+ * 这样竖线穿过部门标题行时落在 `┄┄┄` 填充上，不会盖住左侧的部门名与人数。
+ */
+export function portX(rect: Rect): number {
+	if (rect.w < 12) return centerX(rect);
+	return rect.x + rect.w - 4;
+}
+
+function anchorPortX(anchor: NodeAnchor): number {
+	return isTopZone(anchor) ? centerX(anchor.rect) : portX(anchor.rect);
+}
+
+function topBorderY(rect: Rect): number {
+	return rect.y;
+}
+
+function bottomBorderY(rect: Rect): number {
+	return rect.y + rect.h - 1;
+}
+
 /** 追加一段正交折线（自动去重连续同点）。 */
 function pushSegment(points: GridPoint[], toX: number, toY: number): void {
 	if (points.length === 0) {
@@ -51,13 +72,20 @@ function pushSegment(points: GridPoint[], toX: number, toY: number): void {
 	}
 }
 
-/** 选一条离某列最近的垂直走廊 X（不会穿过卡片）。 */
-function nearestCorridorX(layout: ViewLayout, colIndex: number | undefined, preferRight: boolean): number {
-	if (layout.colGapXs.length === 0) return 0;
-	if (colIndex === undefined) return layout.colGapXs[0]!;
-	const leftIdx = Math.max(0, Math.min(colIndex, layout.colGapXs.length - 1));
-	const rightIdx = Math.max(0, Math.min(colIndex + 1, layout.colGapXs.length - 1));
-	return preferRight ? layout.colGapXs[rightIdx]! : layout.colGapXs[leftIdx]!;
+/**
+ * 选一条离某列最近的垂直走廊 X（不会穿过卡片）。
+ * 优先用栏间走廊而不是贴着外框的边缘走廊：首栏只能往右，其余栏走左侧。
+ */
+function nearestCorridorX(layout: ViewLayout, colIndex: number | undefined, _preferRight: boolean): number {
+	const gaps = layout.colGapXs;
+	if (gaps.length === 0) return 0;
+	if (colIndex === undefined) return gaps[0]!;
+	const leftIdx = Math.max(0, Math.min(colIndex, gaps.length - 1));
+	const rightIdx = Math.max(0, Math.min(colIndex + 1, gaps.length - 1));
+	const interior = (idx: number) => idx > 0 && idx < gaps.length - 1;
+	if (interior(leftIdx)) return gaps[leftIdx]!;
+	if (interior(rightIdx)) return gaps[rightIdx]!;
+	return gaps[leftIdx]!;
 }
 
 /** 选一条目标卡片上方最近的水平走廊 Y。 */
@@ -78,6 +106,18 @@ function exitCorridorY(layout: ViewLayout, anchor: NodeAnchor): number {
 	return Math.max(layout.busY ?? 0, above);
 }
 
+/** 拐角字符集：细线（默认）与粗线（飞行中的彗星尾迹）。 */
+export interface CornerSet {
+	tl: string;
+	tr: string;
+	bl: string;
+	br: string;
+	cross: string;
+}
+
+export const THIN_CORNERS: CornerSet = { tl: "┌", tr: "┐", bl: "└", br: "┘", cross: "┼" };
+export const HEAVY_CORNERS: CornerSet = { tl: "┏", tr: "┓", bl: "┗", br: "┛", cross: "╋" };
+
 /** 计算正交路径上某一点应该画的线段或拐角字符。 */
 export function pathSegmentChar(
 	prev: GridPoint | undefined,
@@ -86,6 +126,7 @@ export function pathSegmentChar(
 	hChar: string,
 	vChar: string,
 	ascii: boolean,
+	corners: CornerSet = THIN_CORNERS,
 ): string {
 	const fromLeft = prev ? prev.x < curr.x : false;
 	const fromRight = prev ? prev.x > curr.x : false;
@@ -110,11 +151,11 @@ export function pathSegmentChar(
 	const up = fromUp || toUp;
 	const down = fromDown || toDown;
 
-	if (right && down) return "┌";
-	if (left && down) return "┐";
-	if (right && up) return "└";
-	if (left && up) return "┘";
-	return "┼";
+	if (right && down) return corners.tl;
+	if (left && down) return corners.tr;
+	if (right && up) return corners.bl;
+	if (left && up) return corners.br;
+	return corners.cross;
 }
 
 /** 计算从 `fromId` 到 `toId` 的正交路由路径，尽量沿走廊走线，不穿卡片。 */
@@ -176,7 +217,7 @@ export function routeMessage(
 		}
 	}
 
-	// 2. 同栏上下级直连（两个卡片都可见，且在同一部门栏内）：走栏内空隙，不绕回总线。
+	// 2. 同栏上下级直连（两个卡片都可见，且在同一部门栏内）：从源卡边框出发，走栏内空隙，落在目标卡边框上。
 	if (
 		from.visible &&
 		to.visible &&
@@ -185,23 +226,35 @@ export function routeMessage(
 		from.id !== "boss" &&
 		to.id !== "boss"
 	) {
+		const startX = portX(from.rect);
+		const endX = portX(to.rect);
+		if (to.rect.y === from.rect.y) {
+			// 同一行左右相邻（双列网格）：从上边框出、经上方空隙、再从上边框进。
+			const gapY = from.rect.y - 1;
+			pushSegment(points, startX, topBorderY(from.rect));
+			pushSegment(points, startX, gapY);
+			pushSegment(points, endX, gapY);
+			pushSegment(points, endX, topBorderY(to.rect));
+			return { points, entryDir: "down" };
+		}
 		const goingDown = to.rect.y > from.rect.y;
-		const startX = centerX(from.rect);
-		const endX = centerX(to.rect);
-		const startY = goingDown ? from.rect.y + from.rect.h : from.rect.y - 1;
-		const endY = goingDown ? to.rect.y - 1 : to.rect.y + to.rect.h;
+		const startY = goingDown ? bottomBorderY(from.rect) : topBorderY(from.rect);
+		const exitGap = goingDown ? startY + 1 : startY - 1;
+		const endY = goingDown ? topBorderY(to.rect) : bottomBorderY(to.rect);
+		const entryGap = goingDown ? endY - 1 : endY + 1;
+		pushSegment(points, startX, startY);
 		if (Math.abs((from.rowIndex ?? 0) - (to.rowIndex ?? 0)) <= 1) {
-			const midY = goingDown ? Math.min(startY, endY) : Math.max(startY, endY);
-			pushSegment(points, startX, midY);
-			pushSegment(points, endX, midY);
-			if (endY !== midY) pushSegment(points, endX, endY);
+			pushSegment(points, startX, exitGap);
+			pushSegment(points, endX, exitGap);
+			pushSegment(points, endX, endY);
 			return { points, entryDir: goingDown ? "down" : "up" };
 		}
 		// 跨越多行时沿本栏侧边垂直走廊走，避免穿过中间卡片。
 		const sideX = nearestCorridorX(layout, from.colIndex, false);
-		pushSegment(points, startX, startY);
-		pushSegment(points, sideX, startY);
-		pushSegment(points, sideX, endY);
+		pushSegment(points, startX, exitGap);
+		pushSegment(points, sideX, exitGap);
+		pushSegment(points, sideX, entryGap);
+		pushSegment(points, endX, entryGap);
 		pushSegment(points, endX, endY);
 		return { points, entryDir: goingDown ? "down" : "up" };
 	}
@@ -237,6 +290,14 @@ function isTopZone(anchor: NodeAnchor): boolean {
 }
 
 function computeBusDeparture(layout: ViewLayout, from: NodeAnchor, busY: number): GridPoint[] {
+	if (from.id === "boss") {
+		// boss 卡下边框正好压在总线上方：从下边框中点出发。
+		const sx = centerX(from.rect);
+		return [
+			{ x: sx, y: Math.min(busY, bottomBorderY(from.rect)) },
+			{ x: sx, y: busY },
+		];
+	}
 	if (isTopZone(from)) {
 		const sx = centerX(from.rect);
 		const sy = Math.min(busY, from.rect.y + from.rect.h);
@@ -252,17 +313,18 @@ function computeBusDeparture(layout: ViewLayout, from: NodeAnchor, busY: number)
 			{ x: edge.x, y: busY },
 		];
 	}
-	const sx = centerX(from.rect);
+	const sx = anchorPortX(from);
 	const rowY = exitCorridorY(layout, from);
-	// 首行（主管或直属第一行）可直接向上到总线，无需借列间走廊。
+	// 首行（主管或直属第一行）从上边框直接向上到总线，无需借列间走廊。
 	if ((from.rowIndex ?? 0) === 0 || rowY <= busY) {
 		return [
-			{ x: sx, y: Math.max(busY, from.rect.y - 1) },
+			{ x: sx, y: Math.max(busY, topBorderY(from.rect)) },
 			{ x: sx, y: busY },
 		];
 	}
 	const corrX = nearestCorridorX(layout, from.colIndex, false);
 	return [
+		{ x: sx, y: topBorderY(from.rect) },
 		{ x: sx, y: rowY },
 		{ x: corrX, y: rowY },
 		{ x: corrX, y: busY },
@@ -274,6 +336,16 @@ function computeBusArrival(
 	to: NodeAnchor,
 	busY: number,
 ): { waypoints: GridPoint[]; entryDir: ArrowDirection } {
+	if (to.id === "boss") {
+		const tx = centerX(to.rect);
+		return {
+			waypoints: [
+				{ x: tx, y: busY },
+				{ x: tx, y: Math.min(busY, bottomBorderY(to.rect)) },
+			],
+			entryDir: "up",
+		};
+	}
 	if (isTopZone(to)) {
 		const tx = centerX(to.rect);
 		const ty = Math.min(busY, to.rect.y + to.rect.h);
@@ -285,13 +357,13 @@ function computeBusArrival(
 			entryDir: "up",
 		};
 	}
-	const tx = centerX(to.rect);
+	const tx = anchorPortX(to);
 	const entryY = Math.max(busY, to.rect.y - 1);
 	if ((to.rowIndex ?? 0) === 0 || entryY <= busY + 1) {
 		return {
 			waypoints: [
 				{ x: tx, y: busY },
-				{ x: tx, y: entryY },
+				{ x: tx, y: Math.max(busY, topBorderY(to.rect)) },
 			],
 			entryDir: "down",
 		};
@@ -303,6 +375,7 @@ function computeBusArrival(
 			{ x: corrX, y: busY },
 			{ x: corrX, y: rowY },
 			{ x: tx, y: rowY },
+			{ x: tx, y: topBorderY(to.rect) },
 		],
 		entryDir: "down",
 	};
@@ -311,10 +384,11 @@ function computeBusArrival(
 function computeOffscreenEdge(layout: ViewLayout, anchor: NodeAnchor): OffscreenEdge {
 	const side = anchor.offscreen ?? "right";
 	if (side === "left") {
-		return { side, x: 0, y: Math.min(layout.deptArea.y + 1, layout.deptArea.y + layout.deptArea.h - 1), label: anchor.label };
+		// 屏外（其他页）目标：箭头停在部门标题行的边缘走廊上，方向标写在标题行里，不压卡片标题。
+		return { side, x: Math.max(0, layout.deptArea.x - 1), y: layout.deptArea.y, label: anchor.label };
 	}
 	if (side === "right") {
-		return { side, x: layout.width - 1, y: Math.min(layout.deptArea.y + 1, layout.deptArea.y + layout.deptArea.h - 1), label: anchor.label };
+		return { side, x: Math.min(layout.width - 1, layout.deptArea.x + layout.deptArea.w), y: layout.deptArea.y, label: anchor.label };
 	}
 	if (side === "up") {
 		return { side, x: Math.max(1, Math.min(layout.width - 2, centerX(anchor.rect))), y: layout.deptArea.y, label: anchor.label };

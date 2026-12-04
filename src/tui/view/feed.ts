@@ -17,7 +17,8 @@ import type {
 const MAX_MESSAGES = 500;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
-const BUBBLE_TTL_MS = 3_200;
+/** 气泡寿命：箭头飞行期间先不弹（见 render），抵达后还能停留约 3 秒。 */
+const BUBBLE_TTL_MS = 4_800;
 const BUBBLE_TEXT_MAX_COLS = 420;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;

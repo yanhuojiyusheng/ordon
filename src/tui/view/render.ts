@@ -19,7 +19,7 @@ import {
 	messageKindLabel,
 } from "./messages.js";
 import { renderSparkline, type ViewPalette } from "./palette.js";
-import { pathSegmentChar, routeMessage } from "./route.js";
+import { drawMessageArrows, drawRelationLinks, linkParticipants } from "./paths.js";
 import type {
 	CardBubble,
 	LinkOverlayMode,
@@ -54,27 +54,42 @@ export interface RenderState {
 
 /** 把视图快照、布局与活跃箭头渲染到二维字符画布，返回固定行数 ANSI 文本。 */
 export function renderViewToCanvas(
-	snapshot: ViewSnapshot,
+	inputSnapshot: ViewSnapshot,
 	layout: ViewLayout,
 	palette: ViewPalette,
 	state: RenderState,
 ): Canvas {
+	let snapshot = inputSnapshot;
 	const canvas = new Canvas(layout.width, layout.height);
 	const allDeptNames = snapshot.departments.map((d) => d.name).filter(Boolean);
 
-	// 收集起飞高亮与抵达闪烁的目标集合。
+	// 收集起飞高亮与抵达闪烁的目标集合；飞行途中的目标先不弹消息气泡，等箭头抵达再弹。
 	const glowingIds = new Set<string>();
 	const flashingIds = new Set<string>();
+	const inFlightTargets = new Set<string>();
 	for (const arrow of state.arrows) {
 		if (!passesFilter(arrow.msg, state.filter, state.selectedId)) continue;
 		if (arrow.sourceGlow) glowingIds.add(arrow.msg.from);
 		if (arrow.targetFlash) flashingIds.add(arrow.msg.to);
+		if (arrow.phase === "launch" || arrow.phase === "fly") inFlightTargets.add(arrow.msg.to);
+	}
+	if (inFlightTargets.size > 0) {
+		const bubbles = { ...snapshot.bubbles };
+		for (const id of inFlightTargets) delete bubbles[id];
+		snapshot = { ...snapshot, bubbles };
 	}
 
+	// 空格关系连线：当前档位的连线与参与者（无关卡片调暗）。
+	const linkMode = state.linkMode ?? "none";
+	const links = linkMode === "wait" ? snapshot.waitingLinks : linkMode === "assign" ? snapshot.assignLinks : [];
+	const participants = linkMode !== "none" && links.length > 0 ? linkParticipants(links) : undefined;
+
 	drawTopBar(canvas, snapshot, layout, palette, state);
+	drawFrame(canvas, layout, palette);
 	drawTopNodes(canvas, snapshot, layout, palette, state, glowingIds, flashingIds);
 	drawBusLine(canvas, layout, palette);
 
+	const mainView = !state.tasksOpen && !state.detailId && layout.mode !== "list";
 	if (state.tasksOpen) {
 		drawTasksPane(canvas, snapshot, layout, palette, state);
 	} else if (state.detailId) {
@@ -82,10 +97,13 @@ export function renderViewToCanvas(
 	} else if (layout.mode === "list") {
 		drawListMode(canvas, snapshot, layout, palette, state, allDeptNames);
 	} else {
-		drawDepartments(canvas, snapshot, layout, palette, state, allDeptNames, glowingIds, flashingIds);
-		drawOverlayLinks(canvas, snapshot, layout, palette, state, allDeptNames);
-		drawArrows(canvas, layout, palette, state);
+		drawDepartments(canvas, snapshot, layout, palette, state, allDeptNames, glowingIds, flashingIds, participants);
+		drawRelationLinks(canvas, layout, palette, linkMode, links, state.selectedId, allDeptNames);
+		drawMessageArrows(canvas, layout, palette, state.arrows, state.selectedId, (msg) =>
+			passesFilter(msg, state.filter, state.selectedId),
+		);
 	}
+	drawBusLabel(canvas, layout, palette, mainView ? state : undefined, linkMode, links.length);
 
 	if (layout.recallBar) drawRecallBar(canvas, snapshot, layout.recallBar, palette, state.now);
 	if (layout.timelineRect) drawTimeline(canvas, snapshot, layout.timelineRect, palette, state);
@@ -186,8 +204,8 @@ function drawTopBar(
 	const linkMode = state.linkMode ?? "none";
 	if (linkMode !== "none" && x + 8 < maxLeftX) {
 		const badge = linkMode === "wait"
-			? (palette.ascii ? " [wait] " : " ◇ 等待连线 ")
-			: (palette.ascii ? " [assign] " : " ◈ 任务连线 ");
+			? (palette.ascii ? " [wait] " : " ◇ 等待关系 ")
+			: (palette.ascii ? " [assign] " : " ◈ 派活关系 ");
 		const badgeStyle = linkMode === "wait"
 			? palette.style("mdLink", { bold: true })
 			: palette.style("accent", { bold: true });
@@ -308,6 +326,25 @@ function drawTopNodes(
 		rowOffset = 1;
 	}
 
+	// boss 有执行计划且卡片够高时，首行给一条计划进度：`计划 1/3 · ● 当前步骤`（完整步骤树按 p 查看）。
+	if (boss.plan?.steps.length && bossPlanCounts && bodyRows - rowOffset >= 3) {
+		const current =
+			boss.plan.steps.find((step) => step.status === "in_progress") ?? boss.plan.steps.find((step) => step.status === "pending");
+		const y = bossCard.y + 1 + rowOffset;
+		let px = innerX;
+		const end = innerX + innerW;
+		px += canvas.drawText(px, y, `计划 ${bossPlanCounts.done}/${bossPlanCounts.total}`, palette.style("accent", { bold: true }), end - px, true, palette.ascii);
+		if (current && px < end) {
+			const icon = current.status === "in_progress" ? (palette.ascii ? "*" : "●") : palette.ascii ? "o" : "○";
+			px += canvas.drawText(px, y, " · ", palette.style("dim"), end - px, false, palette.ascii);
+			px += canvas.drawText(px, y, `${icon} `, palette.style(current.status === "in_progress" ? "warning" : "dim", { bold: true }), end - px, false, palette.ascii);
+			canvas.drawText(px, y, current.title, palette.style("text"), end - px, true, palette.ascii);
+		} else if (!current && px < end) {
+			canvas.drawText(px, y, " · 全部完成", palette.style("success"), end - px, true, palette.ascii);
+		}
+		rowOffset += 1;
+	}
+
 	const outputRows = bodyRows - rowOffset;
 	const lines: string[] = [];
 	for (const line of boss.recent) lines.push(line);
@@ -374,14 +411,18 @@ function drawCardMessageOverlay(
 	const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
 	const bodyText = bubble.text ?? bubble.msg.detail ?? bubble.msg.summary;
 	const kindText = messageKindLabel(bubble.msg.kind, bubble.msg.ok);
+	// 系统消息的来源标签本身带 `⚙`，与类型图标重复时去掉一个（`⚙ 来自 steward`，而不是 `⚙ 来自 ⚙ steward`）。
+	const fromLabel = bubble.msg.fromLabel.startsWith(`${msgVis.headChar} `)
+		? bubble.msg.fromLabel.slice(msgVis.headChar.length + 1)
+		: bubble.msg.fromLabel;
 
 	if (h === 1) {
-		const single = `${msgVis.headChar} ${bubble.msg.fromLabel}·${kindText}: ${bodyText}`;
+		const single = `${msgVis.headChar} ${fromLabel}·${kindText}: ${bodyText}`;
 		canvas.drawText(x, y, single, { ...msgVis.style, bold: true }, w, true, palette.ascii);
 		return;
 	}
 
-	const header = `${msgVis.headChar} 来自 ${bubble.msg.fromLabel} · ${kindText}`;
+	const header = `${msgVis.headChar} 来自 ${fromLabel} · ${kindText}`;
 	canvas.drawText(x, y, header, { ...msgVis.style, bold: true }, w, true, palette.ascii);
 
 	const wrapped = wrapDisplayLines(bodyText, w, h - 1, palette.ascii);
@@ -390,16 +431,77 @@ function drawCardMessageOverlay(
 	}
 }
 
+/** 外框左右两条竖线（顶栏、时间线标题、底栏各自画自己的角）。 */
+function drawFrame(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
+	const style = palette.style("borderMuted");
+	const v = palette.ascii ? "|" : "│";
+	const len = Math.max(0, layout.height - 2);
+	canvas.drawVLine(0, 1, len, v, style);
+	canvas.drawVLine(layout.width - 1, 1, len, v, style);
+}
+
 function drawBusLine(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
 	if (layout.busY === undefined) return;
 	const y = layout.busY;
 	const busChar = palette.ascii ? "=" : "═";
-	const busStyle = palette.style("borderMuted", { dim: true });
+	const busStyle = palette.style("borderMuted");
 	canvas.drawHLine(1, y, Math.max(0, layout.width - 2), busChar, busStyle);
-	const label = " 消息总线 ";
-	if (layout.width >= 30) {
-		const lx = Math.max(2, layout.width - visibleWidth(label) - 4);
-		canvas.drawText(lx, y, label, palette.style("dim"), visibleWidth(label), false, palette.ascii);
+	// 总线两端接到外框上。
+	canvas.setCell(0, y, palette.ascii ? "+" : "╞", busStyle);
+	canvas.setCell(layout.width - 1, y, palette.ascii ? "+" : "╡", busStyle);
+}
+
+/**
+ * 总线右端的标签位：
+ * - 空格连线打开时显示图例（档位、条数、线型含义；没有关系时直说「暂无」）；
+ * - 有消息在飞时显示最新一条的「发送方 → 接收方 · 类型」，颜色与箭头一致；
+ * - 其余时候显示「消息总线」。
+ */
+function drawBusLabel(
+	canvas: Canvas,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState | undefined,
+	linkMode: LinkOverlayMode,
+	linkCount: number,
+): void {
+	if (layout.busY === undefined || layout.width < 30) return;
+	const y = layout.busY;
+	const ascii = palette.ascii;
+	const arrowR = palette.icons.arrow.right;
+	let segs: Array<[string, CellStyle]> = [[" 消息总线 ", palette.style("dim")]];
+	if (state && linkMode !== "none") {
+		const wait = linkMode === "wait";
+		const accent = wait ? palette.style("mdLink", { bold: true }) : palette.style("accent", { bold: true });
+		const name = wait ? "等待关系" : "派活关系";
+		segs =
+			linkCount > 0
+				? [
+						[` ${wait ? (ascii ? "<>" : "◇") : ascii ? "<#>" : "◈"} ${name} ${linkCount} 条 `, accent],
+						[wait ? `等待方 ${ascii ? "..>" : `┄┄${arrowR}`} 被等的人 ` : `派活人 ${ascii ? "-->" : `──${arrowR}`} 执行人 `, palette.style("muted")],
+					]
+				: [[` ${name}：${wait ? "当前没有人在等待" : "当前没有在途派活"} `, { ...accent, bold: false }]];
+	} else if (state) {
+		const flying = state.arrows
+			.filter((a) => a.phase !== "afterglow" && passesFilter(a.msg, state.filter, state.selectedId))
+			.sort((a, b) => b.msg.ts - a.msg.ts)[0];
+		if (flying) {
+			const vis = palette.messageVisual(flying.msg.kind, flying.msg.ok);
+			const kind = messageKindLabel(flying.msg.kind, flying.msg.ok);
+			const more = state.arrows.length > 1 ? ` +${state.arrows.length - 1}` : "";
+			segs = [
+				[` ${arrowR} ${flying.msg.fromLabel} ${ascii ? "->" : "→"} ${flying.msg.toLabel} `, { ...vis.style, bold: true }],
+				[`· ${kind}${flying.count > 1 ? ` ×${flying.count}` : ""}${more} `, palette.style("muted")],
+			];
+		}
+	}
+	const maxW = Math.max(10, Math.floor(layout.width * 0.6));
+	const total = Math.min(maxW, segs.reduce((sum, [text]) => sum + visibleWidth(text), 0));
+	let x = Math.max(2, layout.width - total - 4);
+	const end = x + total;
+	for (const [text, style] of segs) {
+		if (x >= end) break;
+		x += canvas.drawText(x, y, text, style, end - x, true, ascii);
 	}
 }
 
@@ -412,6 +514,7 @@ function drawDepartments(
 	allDeptNames: readonly string[],
 	glowingIds: ReadonlySet<string>,
 	flashingIds: ReadonlySet<string>,
+	participants?: ReadonlySet<string>,
 ): void {
 	if (snapshot.departments.length === 0) {
 		const msg = "还没有成员 · 对 boss 下达任务并批准首批雇佣后即可组建团队";
@@ -432,21 +535,13 @@ function drawDepartments(
 		canvas.drawText(col.x + 1, col.headerY, header, deptStyle, Math.max(1, col.w - 2), true, palette.ascii);
 	}
 
-	// 部门分页角标（右上角）。
-	if (layout.totalPages > 1) {
+	// 部门分页角标：画在总线左端（标题行右端留给屏外方向标）。
+	if (layout.totalPages > 1 && layout.busY !== undefined) {
 		const pageLabel = palette.ascii
 			? ` < ${layout.page + 1}/${layout.totalPages} > `
 			: ` ‹ ${layout.page + 1}/${layout.totalPages} › `;
 		const pw = visibleWidth(pageLabel);
-		canvas.drawText(
-			Math.max(1, layout.width - pw - 1),
-			layout.deptArea.y,
-			pageLabel,
-			palette.style("accent", { bold: true }),
-			pw,
-			false,
-			palette.ascii,
-		);
+		canvas.drawText(3, layout.busY, pageLabel, palette.style("accent", { bold: true }), pw, false, palette.ascii);
 	}
 
 	// 纵向滚动提示。
@@ -479,6 +574,7 @@ function drawDepartments(
 				allDeptNames,
 				glowingIds,
 				flashingIds,
+				Boolean(participants && !participants.has(card.member.name)),
 			);
 		}
 	}
@@ -510,6 +606,8 @@ function drawMemberCard(
 	allDeptNames: readonly string[],
 	glowingIds: ReadonlySet<string>,
 	flashingIds: ReadonlySet<string>,
+	/** 空格关系连线打开时，与任何连线无关的卡片调暗，让相关的人一眼凸显。 */
+	dimmed = false,
 ): void {
 	const tr = snapshot.transitions[member.name];
 	let { x, y, w, h } = card.rect;
@@ -605,6 +703,9 @@ function drawMemberCard(
 	if (flash) {
 		borderStyle = { ...borderStyle, bold: true, inverse: true, dim: false };
 	}
+	if (dimmed && !selected && !flash) {
+		borderStyle = { ...borderStyle, bold: false, dim: true };
+	}
 
 	const mgrPrefix = card.isManager ? `${palette.icons.manager} ` : "";
 	const planBadge = member.planTotal && member.planTotal > 0 ? ` [${member.planDone ?? 0}/${member.planTotal}]` : "";
@@ -613,7 +714,11 @@ function drawMemberCard(
 	canvas.drawBox(x, y, w, h, borderStyle, {
 		kind: borderKind,
 		title,
-		titleStyle: selected ? { ...deptBorder, bold: true } : palette.roleStyle(member.role),
+		titleStyle: selected
+			? { ...deptBorder, bold: true }
+			: dimmed
+				? { ...palette.roleStyle(member.role), bold: false, dim: true }
+				: palette.roleStyle(member.role),
 		fill: true,
 		ascii: palette.ascii,
 	});
@@ -731,230 +836,6 @@ function drawListMode(
 	}
 }
 
-/** 按空格切换的连线叠加层：等待对象依赖连线（淡紫虚线）或任务下发连线（按部门配色实线）。 */
-function drawOverlayLinks(
-	canvas: Canvas,
-	snapshot: ViewSnapshot,
-	layout: ViewLayout,
-	palette: ViewPalette,
-	state: RenderState,
-	allDeptNames: readonly string[],
-): void {
-	const mode = state.linkMode ?? "none";
-	if (mode === "none" || layout.mode === "list") return;
-
-	const links = mode === "wait" ? snapshot.waitingLinks : snapshot.assignLinks;
-	if (!links || links.length === 0) return;
-
-	const cellOrient = new Map<number, "h" | "v" | "both">();
-	const isInsideAnyCard = (x: number, y: number): boolean => {
-		if (isInsideInterior(x, y, layout.bossCard)) return true;
-		for (const card of layout.cards) {
-			if (isInsideInterior(x, y, card.rect)) return true;
-		}
-		return false;
-	};
-
-	const setLineCell = (x: number, y: number, ch: string, style: CellStyle, orient: "h" | "v" | "corner"): void => {
-		if (!canvas.inBounds(x, y) || isInsideAnyCard(x, y)) return;
-		const key = y * layout.width + x;
-		const prev = cellOrient.get(key);
-		if (prev && orient !== "corner" && prev !== orient) {
-			cellOrient.set(key, "both");
-			canvas.setCell(x, y, palette.ascii ? "+" : "┼", style);
-			return;
-		}
-		cellOrient.set(key, orient === "corner" ? "both" : orient);
-		canvas.setCell(x, y, ch, style);
-	};
-
-	const hChar = mode === "wait" ? (palette.ascii ? "." : "┄") : (palette.ascii ? "-" : "─");
-	const vChar = mode === "wait" ? (palette.ascii ? ":" : "┆") : (palette.ascii ? "|" : "│");
-
-	// 未与选中节点相关的连线先画，相关的后画以覆盖高亮。
-	const ordered = state.selectedId
-		? [...links].sort((a, b) => {
-			const ar = a.from === state.selectedId || a.to === state.selectedId ? 1 : 0;
-			const br = b.from === state.selectedId || b.to === state.selectedId ? 1 : 0;
-			return ar - br;
-		})
-		: links;
-
-	for (const link of ordered) {
-		const route = routeMessage(layout, link.from, link.to);
-		if (!route || route.points.length === 0) continue;
-
-		const related = !state.selectedId || link.from === state.selectedId || link.to === state.selectedId;
-		const lineStyle: CellStyle = mode === "wait"
-			? palette.style("mdLink", { bold: Boolean(state.selectedId && related), dim: !related })
-			: link.department
-				? palette.deptStyle(link.department, allDeptNames, { bold: Boolean(state.selectedId && related), dim: !related })
-				: palette.style("accent", { bold: Boolean(state.selectedId && related), dim: !related });
-		const tipStyle: CellStyle = { ...lineStyle, bold: related, dim: !related };
-
-		const pts = route.points;
-		for (let i = 0; i < pts.length; i++) {
-			const pt = pts[i]!;
-			const prev = pts[i - 1];
-			const next = pts[i + 1];
-			const ch = pathSegmentChar(prev, pt, next, hChar, vChar, palette.ascii);
-			const orient = ch === hChar ? "h" : ch === vChar ? "v" : "corner";
-			setLineCell(pt.x, pt.y, ch, lineStyle, orient);
-		}
-
-		// 起点与终点标记：等待连线用柔和圆点+方向箭头，派活连线用实心起点+清晰箭头。
-		const startPt = pts[0]!;
-		if (!isInsideAnyCard(startPt.x, startPt.y)) {
-			const originCh = mode === "wait" ? (palette.ascii ? "o" : "◌") : (palette.ascii ? "*" : "•");
-			canvas.setCell(startPt.x, startPt.y, originCh, tipStyle);
-		}
-		const endPt = pts[pts.length - 1]!;
-		if (!isInsideAnyCard(endPt.x, endPt.y)) {
-			canvas.setCell(endPt.x, endPt.y, palette.icons.arrow[route.entryDir], tipStyle);
-		}
-
-		if (route.offscreenEdge) {
-			const edge = route.offscreenEdge;
-			const tag =
-				edge.side === "left"
-					? `${palette.icons.arrow.left} ${edge.label}`
-					: edge.side === "right"
-						? `${edge.label} ${palette.icons.arrow.right}`
-						: edge.side === "up"
-							? `${palette.icons.arrow.up} ${edge.label}`
-							: `${palette.icons.arrow.down} ${edge.label}`;
-			const tagW = Math.min(visibleWidth(tag), 18);
-			const tx = edge.side === "right"
-				? Math.max(1, layout.width - tagW - 1)
-				: edge.side === "left"
-					? 1
-					: Math.max(1, Math.min(layout.width - tagW - 1, edge.x - Math.floor(tagW / 2)));
-			canvas.drawText(tx, edge.y, tag, tipStyle, tagW, true, palette.ascii);
-		}
-	}
-}
-
-function drawArrows(
-	canvas: Canvas,
-	layout: ViewLayout,
-	palette: ViewPalette,
-	state: RenderState,
-): void {
-	if (state.arrows.length === 0 || layout.mode === "list") return;
-
-	// 记录哪些格子属于可见卡片内部（不覆盖卡片正文），以及已画箭头的水平/垂直方向以生成十字交叉 `┼`。
-	const arrowOrient = new Map<number, "h" | "v" | "both">();
-	const isInsideAnyCard = (x: number, y: number): boolean => {
-		if (isInsideInterior(x, y, layout.bossCard)) return true;
-		for (const card of layout.cards) {
-			if (isInsideInterior(x, y, card.rect)) return true;
-		}
-		return false;
-	};
-
-	const setLineCell = (x: number, y: number, ch: string, style: CellStyle, orient: "h" | "v" | "corner"): void => {
-		if (!canvas.inBounds(x, y) || isInsideAnyCard(x, y)) return;
-		const key = y * layout.width + x;
-		const prev = arrowOrient.get(key);
-		if (prev && orient !== "corner" && prev !== orient) {
-			arrowOrient.set(key, "both");
-			canvas.setCell(x, y, palette.ascii ? "+" : "┼", style);
-			return;
-		}
-		if (orient !== "corner") arrowOrient.set(key, orient);
-		canvas.setCell(x, y, ch, style);
-	};
-
-	for (const arrow of state.arrows) {
-		if (!passesFilter(arrow.msg, state.filter, state.selectedId)) continue;
-		const route = routeMessage(layout, arrow.msg.from, arrow.msg.to);
-		if (!route || route.points.length === 0) continue;
-
-		const msgVis = palette.messageVisual(arrow.msg.kind, arrow.msg.ok);
-		const related = isMessageRelated(arrow.msg, state.selectedId);
-		const brightStyle = related ? msgVis.style : msgVis.dimStyle;
-		const trailDimStyle = msgVis.dimStyle;
-
-		const pts = route.points;
-		const headIdx =
-			arrow.phase === "launch"
-				? 0
-				: arrow.phase === "fly"
-					? Math.min(pts.length - 1, Math.floor(arrow.flyProgress * (pts.length - 1)))
-					: pts.length - 1;
-
-		const maxDrawIdx = arrow.phase === "fly" ? headIdx : pts.length - 1;
-		for (let i = 0; i <= maxDrawIdx; i++) {
-			const pt = pts[i]!;
-			const prev = pts[i - 1];
-			const next = i < maxDrawIdx ? pts[i + 1] : pts[i + 1];
-			const ch = pathSegmentChar(prev, pt, next, msgVis.lineChar, msgVis.vertChar, palette.ascii);
-			const orient: "h" | "v" | "corner" =
-				ch === msgVis.lineChar ? "h" : ch === msgVis.vertChar ? "v" : "corner";
-
-			let st = trailDimStyle;
-			if (arrow.phase === "fly") {
-				if (i >= headIdx - arrow.tailCells) st = brightStyle;
-			} else if (arrow.phase === "arrive" || arrow.phase === "static") {
-				st = brightStyle;
-			} else if (arrow.phase === "afterglow") {
-				st = trailDimStyle;
-			}
-			setLineCell(pt.x, pt.y, ch, st, orient);
-		}
-
-		// 绘制飞信头或抵达入口箭头。
-		const tip = pts[headIdx]!;
-		if (arrow.phase === "fly") {
-			if (!isInsideAnyCard(tip.x, tip.y)) {
-				canvas.setCell(tip.x, tip.y, msgVis.headChar, brightStyle);
-			}
-			if (arrow.count > 1) {
-				const badge = `×${arrow.count}`;
-				const bx = tip.x + 2 < layout.width ? tip.x + 2 : Math.max(0, tip.x - badge.length);
-				if (!isInsideAnyCard(bx, tip.y)) {
-					canvas.drawText(bx, tip.y, badge, brightStyle, badge.length, false, palette.ascii);
-				}
-			}
-		} else if (arrow.phase === "arrive" || arrow.phase === "static" || arrow.phase === "afterglow") {
-			const endPt = pts[pts.length - 1]!;
-			const arrowCh = palette.icons.arrow[route.entryDir];
-			const tipStyle = arrow.phase === "afterglow" ? trailDimStyle : brightStyle;
-			if (!isInsideAnyCard(endPt.x, endPt.y)) {
-				canvas.setCell(endPt.x, endPt.y, arrowCh, tipStyle);
-			}
-			if (arrow.count > 1 && arrow.phase !== "afterglow") {
-				const badge = `×${arrow.count}`;
-				const bx = endPt.x + 1 + badge.length < layout.width ? endPt.x + 1 : Math.max(0, endPt.x - badge.length);
-				if (!isInsideAnyCard(bx, endPt.y)) {
-					canvas.drawText(bx, endPt.y, badge, brightStyle, badge.length, false, palette.ascii);
-				}
-			}
-		}
-
-		// 屏外目标方向标。
-		if (route.offscreenEdge) {
-			const edge = route.offscreenEdge;
-			const tag =
-				edge.side === "left"
-					? `${palette.icons.arrow.left} ${edge.label}`
-					: edge.side === "right"
-						? `${edge.label} ${palette.icons.arrow.right}`
-						: edge.side === "up"
-							? `${palette.icons.arrow.up} ${edge.label}`
-							: `${palette.icons.arrow.down} ${edge.label}`;
-			const tagW = Math.min(visibleWidth(tag), 18);
-			const tx = edge.side === "right" ? Math.max(1, layout.width - tagW - 1) : edge.side === "left" ? 1 : Math.max(1, Math.min(layout.width - tagW - 1, edge.x - Math.floor(tagW / 2)));
-			canvas.drawText(tx, edge.y, tag, brightStyle, tagW, true, palette.ascii);
-		}
-	}
-}
-
-function isInsideInterior(x: number, y: number, rect: Rect): boolean {
-	if (rect.w < 3 || rect.h < 3) return false;
-	return x > rect.x && x < rect.x + rect.w - 1 && y > rect.y && y < rect.y + rect.h - 1;
-}
-
 function drawRecallBar(
 	canvas: Canvas,
 	snapshot: ViewSnapshot,
@@ -968,7 +849,7 @@ function drawRecallBar(
 		return `${r.codename}(剩 ${formatDuration(remain)})`;
 	});
 	const line = ` ${dash} 暂离 ${dash} ${items.join(" · ")}`;
-	canvas.drawText(rect.x, rect.y, line, palette.style("muted", { dim: true }), rect.w, true, palette.ascii);
+	canvas.drawText(rect.x + 1, rect.y, line, palette.style("muted", { dim: true }), Math.max(1, rect.w - 2), true, palette.ascii);
 }
 
 function drawTimeline(
@@ -1586,43 +1467,80 @@ function drawBottomBar(
 	canvas.drawHLine(1, y, Math.max(0, w - 2), hChar, borderStyle);
 	canvas.setCell(w - 1, y, palette.ascii ? "+" : "╯", borderStyle);
 
-	let hint: string;
-	const modeLabel = linkModeLabel(state.linkMode ?? "none");
+	// [按键, 说明, 优先级]：放不下时从优先级最低的开始丢，绝不截成半截；「h 帮助」永远保留。
+	type Hint = [key: string, label: string, priority: number];
+	let hints: Hint[];
 	if (state.tasksOpen) {
-		hint = state.tasksDetailOpen
-			? " Esc 返回列表 · ↑↓/PgUp/PgDn 滚动 · k/p/q 关闭 "
-			: " Esc/k 返回主图 · Tab/←→/123 切换在途/计划/历史 · ↑↓ 选择 · Enter 详情 · q 关闭 ";
+		hints = state.tasksDetailOpen
+			? [["Esc", "返回列表", 0], ["↑↓", "滚动", 1], ["q", "关闭", 0]]
+			: [["Esc/k", "返回主图", 0], ["Tab/←→", "切页签", 1], ["↑↓", "选择", 1], ["Enter", "详情", 1], ["q", "关闭", 0]];
 	} else if (state.detailId) {
-		hint = " Esc 返回 · ↑↓/PgUp/PgDn 滚动日志 · q 关闭 ";
-	} else if (w < 54) {
-		hint = ` Esc 关闭 · k 任务(${snapshot.tasks.length}) · p 计划 · 空格 连线(${modeLabel}) · h 帮助 `;
+		hints = [["Esc", "返回", 0], ["↑↓", "滚动日志", 1], ["q", "关闭", 0]];
 	} else {
-		const planCount = planItemsOf(snapshot).length;
-		hint = ` Esc 关闭 · ←→ 翻页 · ↑↓ 滚动 · Tab 选人 · Enter 详情 · k 任务(${snapshot.tasks.length}) · p 计划(${planCount}) · t 时间线 · f 过滤 · r 重放 · 空格 连线(${modeLabel}) · h 帮助 `;
+		hints = [
+			["Esc", "关闭", 0],
+			["Tab", "选人", 3],
+			["Enter", "详情", 4],
+			["k", `任务(${snapshot.tasks.length})`, 1],
+			["空格", `连线:${linkModeLabel(state.linkMode ?? "none")}`, 1],
+			["t", "时间线", 6],
+			["f", "过滤", 6],
+			["r", "重放", 7],
+			...(layout.totalPages > 1 ? ([["←→", "翻页", 5]] as Hint[]) : []),
+			...(layout.maxScrollY > 0 ? ([["↑↓", "滚动", 5]] as Hint[]) : []),
+		];
 	}
-	canvas.drawText(2, y, hint, palette.style("muted"), Math.max(1, w - 4), true, palette.ascii);
+	hints.push(["h", "帮助", 0]);
+	const sep = " · ";
+	const widthOf = (list: Hint[]) =>
+		list.reduce((sum, [key, label]) => sum + visibleWidth(key) + 1 + visibleWidth(label), 0) + Math.max(0, list.length - 1) * visibleWidth(sep) + 2;
+	const room = Math.max(1, w - 4);
+	while (hints.length > 1 && widthOf(hints) > room) {
+		const worst = hints.reduce((idx, hint, i) => (hint[2] > hints[idx]![2] ? i : idx), 0);
+		if (hints[worst]![2] === 0) break;
+		hints.splice(worst, 1);
+	}
+	const keyStyle = palette.style("accent", { bold: true });
+	const labelStyle = palette.style("muted");
+	const sepStyle = palette.style("dim");
+	let x = 2;
+	const end = 2 + room;
+	x += canvas.drawText(x, y, " ", labelStyle, end - x, false, palette.ascii);
+	hints.forEach(([key, label], i) => {
+		if (x >= end) return;
+		if (i > 0) x += canvas.drawText(x, y, sep, sepStyle, end - x, false, palette.ascii);
+		x += canvas.drawText(x, y, key, keyStyle, end - x, true, palette.ascii);
+		x += canvas.drawText(x, y, ` ${label}`, labelStyle, end - x, true, palette.ascii);
+	});
+	if (x < end) canvas.drawText(x, y, " ", labelStyle, end - x, false, palette.ascii);
 }
 
 function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
-	const lines = [
-		"Esc / q        关闭视图（详情/任务面板中返回上一层）",
-		"← / →          部门翻页（任务面板中切换在途/历史）",
-		"↑ / ↓ / PgUpDn 纵向滚动（展开时间线/任务面板时移动选中条）",
-		"Tab / ShiftTab 在 boss 与各成员间切换选中（关联连线/箭头高亮）",
-		"Enter          打开选中者或选中任务的详情页",
-		"k              打开 / 关闭任务面板（在途任务 / 执行计划 / 历史任务）",
-		"p              直达执行计划页签（查看 Boss 与各成员的三态步骤树）",
-		"t              时间线档位：2 行 → 半屏 → 隐藏",
-		"f              过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中",
-		"r              重放最新或所选消息的箭头动画",
-		"空格           切换连线视图：空白（等待弱提示）→ 等待连线 → 任务下发连线",
-		"h              打开 / 关闭本帮助",
+	const rows: Array<[string, string]> = [
+		["Esc / q", "关闭视图（详情 / 任务面板中返回上一层）"],
+		["← / →", "部门翻页（任务面板中切换页签）"],
+		["↑ / ↓ / PgUp / PgDn", "纵向滚动（展开时间线 / 任务面板时移动选中项）"],
+		["Tab / Shift+Tab", "在 boss 与各成员间切换选中，只高亮与他相关的线"],
+		["Enter", "打开选中者或选中任务的详情页"],
+		["k", "任务面板：在途任务 / 执行计划 / 历史任务"],
+		["p", "直达执行计划页签（三态步骤树）"],
+		["t", "时间线档位：2 行 → 半屏 → 隐藏"],
+		["f", "过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中"],
+		["r", "重放最新（或时间线所选）消息的飞行动画"],
+		["空格", "关系连线：关 → 等待关系（谁在等谁）→ 派活关系（谁派给谁）"],
+		["h", "打开 / 关闭本帮助"],
 	];
-	const boxW = Math.min(layout.width - 4, 66);
-	const boxH = Math.min(layout.height - 4, lines.length + 2);
+	const legend: Array<[string, string]> = palette.ascii
+		? [["> ===", "message in flight: head + trail"], ["...", "route preview / afterglow"]]
+		: [["▶━━━━", "飞行中的消息：飞信头朝向行进方向，身后是彗星尾"], ["┈┈┈▼", "淡点线：即将经过的路线 / 抵达后的余晖"]];
+	const keyW = Math.max(...rows.map(([key]) => visibleWidth(key)), ...legend.map(([key]) => visibleWidth(key))) + 2;
+	const textW = Math.max(...rows.map(([, text]) => visibleWidth(text)), ...legend.map(([, text]) => visibleWidth(text)));
+	const boxW = Math.min(layout.width - 4, keyW + textW + 4);
+	const totalRows = rows.length + 1 + legend.length;
+	const boxH = Math.min(layout.height - 2, totalRows + 2);
 	if (boxW < 24 || boxH < 5) return;
 	const x = Math.floor((layout.width - boxW) / 2);
-	const y = Math.floor((layout.height - boxH) / 2);
+	const y = Math.max(1, Math.floor((layout.height - boxH) / 2));
 
 	canvas.drawBox(x, y, boxW, boxH, palette.style("accent", { bold: true }), {
 		kind: "rounded",
@@ -1633,9 +1551,17 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		ascii: palette.ascii,
 	});
 	const innerW = boxW - 4;
-	const maxRows = boxH - 2;
-	for (let i = 0; i < Math.min(lines.length, maxRows); i++) {
-		canvas.drawText(x + 2, y + 1 + i, lines[i]!, palette.style("text"), innerW, true, palette.ascii);
+	const lines: Array<[string, string, CellStyle] | undefined> = [
+		...rows.map(([key, text]): [string, string, CellStyle] => [key, text, palette.style("accent", { bold: true })]),
+		undefined,
+		...legend.map(([key, text]): [string, string, CellStyle] => [key, text, palette.style("success", { bold: true })]),
+	];
+	for (let i = 0; i < Math.min(lines.length, boxH - 2); i++) {
+		const line = lines[i];
+		if (!line) continue;
+		const [key, text, keyStyle] = line;
+		const used = canvas.drawText(x + 2, y + 1 + i, key, keyStyle, Math.min(keyW, innerW), true, palette.ascii);
+		canvas.drawText(x + 2 + Math.max(used, keyW), y + 1 + i, text, palette.style("text"), Math.max(1, innerW - keyW), true, palette.ascii);
 	}
 }
 
