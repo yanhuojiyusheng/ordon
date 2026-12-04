@@ -769,6 +769,196 @@ await check("用量：扩展入口对没有 session file 的内存前台也按�
 	}
 });
 
+await check("用量：会话 ID 暂时不可用时同一份快照不重复记账，也不落身份不明的水位线", async () => {
+	const { StewardRuntime, freshProject } = await import("./lib/context.mjs");
+	const { readFileSync, rmSync } = await import("node:fs");
+	const install = (await load("extension/steward.js")).default;
+	const { dir, paths } = freshProject("boss-usage-idless");
+	const handlers = new Map();
+	const pi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: () => {},
+		registerShortcut: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => true,
+	};
+	const originalStart = StewardRuntime.prototype.start;
+	let started;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started = this;
+		return originalStart.apply(this, args);
+	};
+	const turnMessage = (total) => ({
+		role: "assistant",
+		content: [{ type: "text", text: "hi" }],
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total, cost: { total: total / 10_000 } },
+	});
+	// 模拟宿主：会话关闭/切换瞬间 getSessionId 直接抛，entries 还在。
+	let entries = [{ type: "message", message: turnMessage(100) }];
+	let sessionId = "live-a";
+	const ctx = () => ({
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c, t) => t } },
+		sessionManager: {
+			getEntries: () => entries,
+			getSessionId: () => {
+				if (sessionId === undefined) throw new Error("session closed");
+				return sessionId;
+			},
+			getSessionFile: () => undefined,
+		},
+	});
+	const endTurn = async () => {
+		await handlers.get("message_end")({ message: turnMessage(0) }, ctx());
+	};
+	const readSaved = () => JSON.parse(readFileSync(paths.team, "utf8"));
+	try {
+		install(pi);
+		await handlers.get("session_start")({ reason: "startup" }, ctx());
+		await handlers.get("cmd:steward")("status", ctx());
+		assert(started, "应能拿到扩展内部的运行时");
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 100, `真实 ID 首轮应记 100：${JSON.stringify(readSaved().bossUsage)}`);
+
+		// 同一份快照回到身份缺失：旧实现会再记 100（累计 200），且写下 __default__ 水位线。
+		sessionId = undefined;
+		await endTurn();
+		const savedIdless = readSaved();
+		assert(savedIdless.bossUsage?.total === 100, `缺 ID 的同快照不得再记一次：${JSON.stringify(savedIdless.bossUsage)}`);
+		assert(
+			!savedIdless.bossSessions?.["__default__"],
+			`不得落身份不明的持久水位线：${JSON.stringify(savedIdless.bossSessions)}`,
+		);
+
+		// 身份仍缺失、快照已增长：保留已有累计，不把这段用量记到任何会话上。
+		entries = [{ type: "message", message: turnMessage(140) }];
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 100, `缺 ID 的增长不得记账：${JSON.stringify(readSaved().bossUsage)}`);
+
+		// ID 恢复后按整段快照的老水位线只补一次增量。
+		sessionId = "live-a";
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 140, `ID 恢复后应只补 40（期望 140）：${JSON.stringify(readSaved().bossUsage)}`);
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 140, `同快照重复同步不得重计：${JSON.stringify(readSaved().bossUsage)}`);
+	} finally {
+		StewardRuntime.prototype.start = originalStart;
+		started?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("用量：状态锁被别的 Steward 进程占住时丢一轮但不虚增，释放后补上增量且不打断消息回调", async () => {
+	const { spawn } = await import("node:child_process");
+	const { StewardRuntime, freshProject } = await import("./lib/context.mjs");
+	const { readFileSync, rmSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const install = (await load("extension/steward.js")).default;
+	const { dir, paths } = freshProject("boss-usage-lock-busy");
+	const handlers = new Map();
+	const pi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: () => {},
+		registerShortcut: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => true,
+	};
+	const originalStart = StewardRuntime.prototype.start;
+	let started;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started = this;
+		return originalStart.apply(this, args);
+	};
+	const turnMessage = (total) => ({
+		role: "assistant",
+		content: [{ type: "text", text: "hi" }],
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total, cost: { total: total / 10_000 } },
+	});
+	let entries = [];
+	const sessionId = "sess-busy";
+	const ctx = () => ({
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c, t) => t } },
+		sessionManager: {
+			getEntries: () => entries,
+			getSessionId: () => sessionId,
+			getSessionFile: () => undefined,
+		},
+	});
+	const endTurn = async () => {
+		await handlers.get("message_end")({ message: turnMessage(0) }, ctx());
+	};
+	const readSaved = () => JSON.parse(readFileSync(paths.team, "utf8"));
+	// 另一个 Steward 进程用 SQLite 独占锁占住 state.sqlite（同一进程内重入不会判忙，必须真起子进程）。
+	const holderScript = [
+		"(async () => {",
+		'  const { DatabaseSync } = await import("node:sqlite");',
+		'  const { mkdirSync } = await import("node:fs");',
+		'  const { dirname } = await import("node:path");',
+		"  mkdirSync(dirname(process.argv[1]), { recursive: true });",
+		'  const db = new DatabaseSync(process.argv[1], { timeout: 0 });',
+		'  db.exec("BEGIN EXCLUSIVE");',
+		'  process.stdout.write("LOCKED\\n");',
+		"  const keep = setInterval(() => {}, 1000);",
+		"  const bye = () => { clearInterval(keep); try { db.close(); } catch {} process.exit(0); };",
+		'  process.on("SIGTERM", bye);',
+		'  process.on("SIGINT", bye);',
+		"})();",
+	].join("\n");
+	const holder = spawn(process.execPath, ["-e", holderScript, join(paths.locks, "state.sqlite")], {
+		stdio: ["ignore", "pipe", "inherit"],
+	});
+	try {
+		install(pi);
+		await handlers.get("session_start")({ reason: "startup" }, ctx());
+		await handlers.get("cmd:steward")("status", ctx());
+		assert(started, "应能拿到扩展内部的运行时");
+		// 先正常记 100。
+		entries = [{ type: "message", message: turnMessage(100) }];
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 100, `先记 100：${JSON.stringify(readSaved().bossUsage)}`);
+
+		await new Promise((resolve, reject) => {
+			let out = "";
+			const timer = setTimeout(() => reject(new Error("锁占用进程未就绪")), 15_000);
+			holder.stdout.on("data", (chunk) => {
+				out += chunk;
+				if (out.includes("LOCKED")) {
+					clearTimeout(timer);
+					resolve();
+				}
+			});
+			holder.on("exit", () => {
+				clearTimeout(timer);
+				reject(new Error("锁占用进程提前退出"));
+			});
+		});
+
+		// 锁被外进程占住：message_end 不应抛、也不该把 125 记成成功。
+		entries = [{ type: "message", message: turnMessage(125) }];
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 100, `锁争用的一轮不得虚增（期望仍是 100）：${JSON.stringify(readSaved().bossUsage)}`);
+
+		holder.kill("SIGTERM");
+		await new Promise((resolve) => (holder.exitCode !== null ? resolve() : holder.once("exit", resolve)));
+		// 释放后按旧水位线把这一轮的增量补上，再同步同一份快照不重复。
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 125, `释放后应补到 125：${JSON.stringify(readSaved().bossUsage)}`);
+		await endTurn();
+		assert(readSaved().bossUsage?.total === 125, `同一份快照不得重计：${JSON.stringify(readSaved().bossUsage)}`);
+	} finally {
+		if (holder.exitCode === null) holder.kill("SIGKILL");
+		StewardRuntime.prototype.start = originalStart;
+		started?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
 await check("指标：summarizeTaskMetrics 按 taskId 聚合多次返工轮次，已 report(done) 的任务回退计为 done", async () => {
 	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = await import("./lib/context.mjs");
 	const { summarizeTaskMetrics } = await load("workflow/metrics.js");

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
-import { withStateLock } from "../project/lock.js";
+import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { assertSafeName, notesFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
@@ -1955,13 +1955,28 @@ export class StewardRuntime {
 	/**
 	 * 同步并持久化前台 boss 累计用量与费用（跨 reload / pause / 新会话持续累计，不重复计数）。
 	 * 无变化时直接返回内存快照，避免渲染循环触发多余磁盘写。
+	 *
+	 * 身份缺失（`sessionId` 不可用）时不落持久水位线，只回退展示；
+	 * 短暂争用状态锁也不算记账失败，下一轮同步会补上这段增量。
 	 */
 	syncBossUsage(
 		sessionId: string | undefined,
 		sessionStats: { usage: MemberUsage; cost: number } | undefined,
 	): { usage: MemberUsage; cost: number } | undefined {
 		this.reload();
-		const sessionKey = sessionId || "__default__";
+		if (!sessionId) {
+			// 缺 ID 的快照不能记到身份不明的水位线上：同一段用量会先在未识别水位线上计一次，
+			// 真实 ID 出现后再按整段计入。这里只回退展示：已有累计就沿用，没有才展示当前快照（不写盘）。
+			const persisted = normalizeUsage(this.team.bossUsage);
+			const persistedCost = this.team.bossCost ?? 0;
+			if (persisted.total > 0 || persistedCost > 0) return { usage: persisted, cost: persistedCost };
+			if (!sessionStats || (sessionStats.usage.total <= 0 && sessionStats.cost <= 0)) return undefined;
+			return {
+				usage: normalizeUsage(sessionStats.usage),
+				cost: Number.isFinite(sessionStats.cost) && sessionStats.cost > 0 ? sessionStats.cost : 0,
+			};
+		}
+		const sessionKey = sessionId;
 		if (!sessionStats || (sessionStats.usage.total <= 0 && sessionStats.cost <= 0)) {
 			const persisted = normalizeUsage(this.team.bossUsage);
 			const persistedCost = this.team.bossCost ?? 0;
@@ -1985,36 +2000,46 @@ export class StewardRuntime {
 			return persisted.total > 0 || persistedCost > 0 ? { usage: persisted, cost: persistedCost } : undefined;
 		}
 
-		const next = withStateLock(this.paths, () => {
-			const team = loadTeam(this.paths);
-			const prevTotal = normalizeUsage(team.bossUsage);
-			const prevCost = team.bossCost ?? 0;
-			const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
-			// 兼容旧 team.json：旧版只保留最近一个会话的水位线，先并进会话表。
-			const legacy = team.bossSession;
-			if (legacy && !sessions[legacy.id]) sessions[legacy.id] = legacy;
-			const wm = sessions[sessionKey];
+		let next: Team | undefined;
+		try {
+			next = withStateLock(this.paths, () => {
+				const team = loadTeam(this.paths);
+				const prevTotal = normalizeUsage(team.bossUsage);
+				const prevCost = team.bossCost ?? 0;
+				const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
+				// 兼容旧 team.json：旧版只保留最近一个会话的水位线，先并进会话表。
+				const legacy = team.bossSession;
+				if (legacy && !sessions[legacy.id]) sessions[legacy.id] = legacy;
+				const wm = sessions[sessionKey];
 
-			// 已有水位线（含回访的旧会话）只补增量；新会话才整段计入。
-			const delta = wm ? usageDelta(wm.usage, incoming) : incoming;
-			const costDelta = wm ? Math.max(0, incomingCost - wm.cost) : incomingCost;
-			const nextUsage = StewardRuntime.sumUsage(prevTotal, delta);
-			const nextCost = prevCost + costDelta;
-			// 水位线逐项取最大值：会话统计回退或重载时不会重复累计，也不会因回退后再增长而重复补。
-			const watermark = {
-				id: sessionKey,
-				usage: maxUsage(wm?.usage, incoming),
-				cost: Math.max(wm?.cost ?? 0, incomingCost),
-			};
-			sessions[sessionKey] = watermark;
+				// 已有水位线（含回访的旧会话）只补增量；新会话才整段计入。
+				const delta = wm ? usageDelta(wm.usage, incoming) : incoming;
+				const costDelta = wm ? Math.max(0, incomingCost - wm.cost) : incomingCost;
+				const nextUsage = StewardRuntime.sumUsage(prevTotal, delta);
+				const nextCost = prevCost + costDelta;
+				// 水位线逐项取最大值：会话统计回退或重载时不会重复累计，也不会因回退后再增长而重复补。
+				const watermark = {
+					id: sessionKey,
+					usage: maxUsage(wm?.usage, incoming),
+					cost: Math.max(wm?.cost ?? 0, incomingCost),
+				};
+				sessions[sessionKey] = watermark;
 
-			team.bossUsage = nextUsage;
-			team.bossCost = nextCost;
-			team.bossSession = watermark;
-			team.bossSessions = sessions;
-			saveTeamNow(this.paths, team);
-			return team;
-		});
+				team.bossUsage = nextUsage;
+				team.bossCost = nextCost;
+				team.bossSession = watermark;
+				team.bossSessions = sessions;
+				saveTeamNow(this.paths, team);
+				return team;
+			});
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) throw error;
+			// 另一个 Steward 进程正占着状态锁：这一轮不落盘也不当成功，水位线不动；
+			// 下一轮拿到锁时会按旧水位线把这段增量补上，视图先沿用已提交的总量。
+			const committed = normalizeUsage(this.team.bossUsage);
+			const committedCost = this.team.bossCost ?? 0;
+			return committed.total > 0 || committedCost > 0 ? { usage: committed, cost: committedCost } : undefined;
+		}
 
 		Object.assign(this.team, next);
 		this.markRosterSaved();

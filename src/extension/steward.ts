@@ -501,7 +501,8 @@ export default function (pi: ExtensionAPI) {
 	const resolveBossUsage = (ctxOverride?: ExtensionContext) => {
 		const target = ctxOverride ?? lastCtx;
 		const raw = extractSessionUsage(target?.sessionManager?.getEntries?.());
-		const sid = liveSessionId(target) ?? runtimeSessionId;
+		// 缺 ID 时只回退展示：拿上一次的 runtimeSessionId 冒充当前会话，会把别的会话的用量记到它名下。
+		const sid = liveSessionId(target);
 		return runtime ? runtime.syncBossUsage(sid, raw) : raw;
 	};
 
