@@ -1007,11 +1007,47 @@ export function pruneStaleWorktreeArtifacts(dir: string): number {
 				// 判读本身也可能抛（EACCES）：一次读不动不该让整轮清理中断，更不该让 drop --force /
 				// coordinator 的收尾停在半路，跳过它继续回收其余残骸。
 				if (claim) {
+					// 判读与回收必须分两步各自原子：判完到 rm 之间原持有者可能已释放、别人立刻用 `wx`
+					// 建了活占位，直接 rmSync 会把刚建立的活占位删掉（两个进程同时走进 `git worktree add`）。
+					// 这里沿用 claimWorktree 的夺权步骤：先记下判读时那一份的指纹，rename 到独占名，
+					// 确认搬走的仍是它才删；搬走的不是，用硬链接原子还回（EEXIST 即让出）。
+					let judged: { raw: string; ino: number } | null;
+					let verdict: "live" | "stale" | "gone";
 					try {
-						if (claimVerdict(target) === "live") continue;
+						judged = claimIdentity(target);
+						verdict = claimVerdict(target);
 					} catch {
 						continue;
 					}
+					if (verdict === "live") continue;
+					const seized = `${target}.pruned.${process.pid}`;
+					// 单测用它把「判完到动手」的窗口撑开，好让第三方在这段时间重建活占位（见 worktree.mjs）。
+					const delayMs = Number(process.env.PI_STEWARD_TEST_PRUNE_DELAY_MS ?? 0);
+					if (delayMs > 0) sleepSync(delayMs);
+					try {
+						renameSync(target, seized);
+					} catch {
+						// 别人先夺走/先删掉：不碰，回合结束。
+						continue;
+					}
+					// `judged` 为 null 只可能是 EISDIR（占位名被建成目录，永远算残骸），此时按目录本身认领。
+					const stillOurs = judged === null ? claimIsDirectory(seized) : sameClaim(seized, judged);
+					if (!stillOurs) {
+						try {
+							linkSync(seized, target);
+							rmSync(seized, { force: true });
+						} catch {
+							// 还回失败只留一个 seized 残骸（下次 prune 按指纹回收），绝不动第三方的活占位。
+						}
+						continue;
+					}
+					try {
+						rmSync(seized, { recursive: true, force: true });
+						pruned += 1;
+					} catch {
+						// 留给上层复核。
+					}
+					continue;
 				}
 				try {
 					rmSync(target, { recursive: true, force: true });

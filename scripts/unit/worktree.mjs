@@ -4,14 +4,18 @@ import {
 } from "node:child_process";
 import {
 	chmodSync,
+	closeSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import {
 	createServer,
@@ -3109,3 +3113,78 @@ await check("worktree：隔离目录内硬拦 git stash（含链式/选项/子 s
 	}
 });
 
+
+await check("worktree：prune 只回收它判过的那份占位，判完被换手的活占位一条都不许删（R-30）", async () => {
+	// 用 FIFO 当占位：prune 的判读会卡在 open/read 上，正好把「判完到动手」的窗口钉死，不靠 sleep 猜时序。
+	// 流程：子进程 open/read(FIFO) 堵住 → 父进程把占位路径换成一份活占位 → 再喂陈旧内容让判读返回。
+	const hasFifo = (() => {
+		try {
+			execFileSync("mkfifo", ["--help"], { stdio: "ignore" });
+			return true;
+		} catch {
+			return false;
+		}
+	})();
+	if (!hasFifo) skip("没有 mkfifo，无法构造可暂停的占位");
+	const dir = freshRepo("wt-prune-seize");
+	const claim = `${wt.worktreePath(dir, "t-prune-seize")}.claim`;
+	const outFile = join(dir, "pruned.json");
+	mkdirSync(dirname(claim), { recursive: true });
+	execFileSync("mkfifo", [claim]);
+	const script = `import { writeFileSync } from "node:fs"; import { pathToFileURL } from "node:url"; const wt = await import(pathToFileURL(${JSON.stringify(join(buildDir, "workflow/worktree.js"))}).href); const [dir, out] = process.argv.slice(1); let payload; try { payload = { ok: true, pruned: wt.pruneStaleWorktreeArtifacts(dir) }; } catch (error) { payload = { ok: false, message: error.message }; } writeFileSync(out, JSON.stringify(payload));`;
+	const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, outFile], { stdio: ["ignore", "pipe", "pipe"] });
+	const closed = new Promise((resolve) => child.on("close", resolve));
+	let writer;
+	try {
+		// 给子进程时间卡进 read；此时占位还是一条没人写过的 FIFO。
+		await new Promise((resolve) => setTimeout(resolve, 600));
+		writer = openSync(claim, "w");
+		// 判读还堵着：此刻把路径原子换成本进程的活占位（内容带活 pid），FIFO inode 仍被子进程握着。
+		rmSync(claim, { force: true });
+		writeFileSync(claim, String(process.pid));
+		// 再喂陈旧内容：判读结果仍是「陈旧」，但路径上已经是别人的活占位了。
+		writeSync(writer, "999999" + String.fromCharCode(10));
+		closeSync(writer);
+		writer = undefined;
+		await closed;
+		const payload = JSON.parse(readFileSync(outFile, "utf8"));
+		assert(payload.ok, `prune 不该抛错：${JSON.stringify(payload)}`);
+		assert(existsSync(claim), "判完到动手之间换上的活占位不得被 prune 删掉（R-30）");
+		assert(lstatSync(claim).isFile() && readFileSync(claim, "utf8").trim() === String(process.pid), "活占位必须原样留在原地");
+	} finally {
+		if (writer !== undefined) closeSync(writer);
+		rmSync(claim, { force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：prune 夺权后确认搬走的不是判过的那份，必须原样还回并跳过（R-30）", async () => {
+	const dir = freshRepo("wt-prune-restore");
+	const claim = `${wt.worktreePath(dir, "t-prune-restore")}.claim`;
+	const outFile = join(dir, "pruned.json");
+	try {
+		mkdirSync(dirname(claim), { recursive: true });
+		const dying = spawn(process.execPath, ["-e", ""]);
+		const deadPid = dying.pid;
+		await new Promise((resolve) => dying.on("close", resolve));
+		writeFileSync(claim, String(deadPid));
+		const script = `import { writeFileSync } from "node:fs"; import { pathToFileURL } from "node:url"; const wt = await import(pathToFileURL(${JSON.stringify(join(buildDir, "workflow/worktree.js"))}).href); const [dir, out] = process.argv.slice(1); let payload; try { payload = { ok: true, pruned: wt.pruneStaleWorktreeArtifacts(dir) }; } catch (error) { payload = { ok: false, message: error.message }; } writeFileSync(out, JSON.stringify(payload));`;
+		const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, outFile], {
+			stdio: ["ignore", "pipe", "pipe"],
+			// 把「判完」到「rename 夺权」的窗口撑开，好让下面这次换手稳稳落在窗口里。
+			env: { ...process.env, PI_STEWARD_TEST_PRUNE_DELAY_MS: "1200" },
+		});
+		const closed = new Promise((resolve) => child.on("close", resolve));
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		writeFileSync(claim, String(process.pid));
+		await closed;
+		const payload = JSON.parse(readFileSync(outFile, "utf8"));
+		assert(payload.ok, `prune 不该抛错：${JSON.stringify(payload)}`);
+		assert(existsSync(claim) && readFileSync(claim, "utf8").trim() === String(process.pid), "夺到的不是判过的那份，必须硬链接还回并认输");
+		const leftovers = readdirSync(dirname(claim)).filter((entry) => entry.includes(".pruned."));
+		assert(leftovers.length === 0, `还回后不该留下夺权残骸：${leftovers.join(",")}`);
+	} finally {
+		rmSync(claim, { force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
