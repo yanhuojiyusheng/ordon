@@ -1,0 +1,739 @@
+/**
+ * 回合级 Token 追踪提取器（纯 TS，零 `.js` 相对运行时依赖）。
+ *
+ * 刻意只使用类型与纯语法，以便 `src/rack/rack.ts` 在 Node `--experimental-strip-types`
+ * 直跑模式与 `tsc` 编译后的前台宿主页之间共用同一套提取、触发归因与 Bili 压缩识别逻辑。
+ *
+ * 严守 M13 脱敏口径：只提取数值、字符长度、工具名、协作对象与归因标签，
+ * 绝不落盘原始消息正文、thinking 原文、shell 命令或工具参数内容。
+ */
+
+export type TokenTraceKind = "turn" | "tool_usage" | "compaction" | "branch_summary" | "side_usage";
+
+export type TokenTraceTriggerKind =
+	| "user"
+	| "task_assign"
+	| "talk"
+	| "report"
+	| "receipt"
+	| "handover"
+	| "wait_timeout"
+	| "tool_result"
+	| "compaction"
+	| "side"
+	| "unknown";
+
+export type TokenTraceCompressionKind =
+	| "none"
+	| "bili_tool_only"
+	| "bili_tool_mixed"
+	| "bili_auto_fold"
+	| "bili_acp_marker"
+	| "pi_compact";
+
+export interface TokenTraceToolCall {
+	name: string;
+	argsChars: number;
+	target?: string;
+	reportKind?: string;
+	taskId?: string;
+}
+
+export interface TokenTraceUsage {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cacheWrite1h?: number;
+	output: number;
+	reasoning?: number;
+	total: number;
+	cost: number;
+	costBreakdown?: {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+	};
+}
+
+export interface TokenTraceTrigger {
+	kind: TokenTraceTriggerKind;
+	from?: string;
+	isError?: boolean;
+	prevToolResultChars?: number;
+}
+
+export interface TokenTraceAction {
+	stopReason?: string;
+	textChars: number;
+	thinkingChars: number;
+	toolCalls: TokenTraceToolCall[];
+}
+
+export interface TokenTraceCache {
+	prevPromptTokens?: number;
+	promptDelta?: number;
+	idleMs?: number;
+	stewardReanchored?: boolean;
+}
+
+export interface TokenTraceCompression {
+	kind: TokenTraceCompressionKind;
+	tools?: string[];
+	blocksCreated?: number;
+	outcome?: string;
+	postFoldTurn?: boolean;
+}
+
+export interface TurnTracePayload {
+	kind: TokenTraceKind;
+	ts: number;
+	sessionId?: string;
+	turnIndex?: number;
+	model?: {
+		provider?: string;
+		id?: string;
+		thinkingLevel?: string;
+	};
+	trigger: TokenTraceTrigger;
+	action: TokenTraceAction;
+	usage: TokenTraceUsage;
+	cache?: TokenTraceCache;
+	compression: TokenTraceCompression;
+	durationMs: number;
+	ttftMs?: number;
+	isRetry?: boolean;
+}
+
+/** `billion-context` 注册或拦截的上下文管理/检索工具。 */
+export const BILI_TOOL_NAMES = new Set([
+	"compress",
+	"absorb",
+	"decompress",
+	"search_context",
+	"acp_status",
+	"acp_cache",
+	"acp_read_original_image",
+	"acp_rule",
+	"acp_retire",
+	"acp_rewrite",
+]);
+
+/** 会实际触发上下文折叠/前缀改写的 Bili 写操作工具。 */
+export const BILI_FOLD_TOOLS = new Set(["compress", "absorb", "acp_retire", "acp_rewrite"]);
+
+/** 与 `retention.ts` / `billion-context` 一致的成功压缩可见标记。 */
+export const ACP_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
+
+/** 仅允许提取安全协作元数据的工具白名单（M13 脱敏）。 */
+const SAFE_META_TOOLS = new Set(["talk", "create_task", "note", "report", "finish_task"]);
+
+const PROMPT_DROP_MIN_PEAK = 8_000;
+const PROMPT_DROP_MIN_DELTA = 4_000;
+const PROMPT_DROP_RATIO = 0.8;
+
+function nonNeg(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function optNonNeg(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function safeJsonLength(value: unknown): number {
+	if (value === undefined || value === null) return 0;
+	if (typeof value === "string") return value.length;
+	try {
+		return JSON.stringify(value).length;
+	} catch {
+		return 0;
+	}
+}
+
+function textLengthOfContent(content: unknown): number {
+	if (typeof content === "string") return content.length;
+	if (!Array.isArray(content)) return 0;
+	let total = 0;
+	for (const part of content) {
+		const block = asRecord(part);
+		if (!block) continue;
+		if (typeof block.text === "string") total += block.text.length;
+	}
+	return total;
+}
+
+function textStringOfContent(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const item of content) {
+		const block = asRecord(item);
+		if (block && block.type === "text" && typeof block.text === "string") {
+			parts.push(block.text);
+		}
+	}
+	return parts.join("\n");
+}
+
+function shortMetaString(value: unknown, maxLen = 64): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+/** 从 pi-ai `Usage` 或兼容结构中提取精确用量与分项费用。 */
+export function extractRawUsage(raw: unknown): TokenTraceUsage {
+	const u = asRecord(raw);
+	if (!u) {
+		return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, cost: 0 };
+	}
+	const input = nonNeg(u.input);
+	const cacheRead = nonNeg(u.cacheRead);
+	const cacheWrite = nonNeg(u.cacheWrite);
+	const cacheWrite1h = optNonNeg(u.cacheWrite1h);
+	const output = nonNeg(u.output);
+	const reasoning = optNonNeg(u.reasoning);
+	const total = nonNeg(u.totalTokens) || nonNeg(u.total) || input + output + cacheRead + cacheWrite;
+
+	let cost = 0;
+	let costBreakdown: TokenTraceUsage["costBreakdown"];
+	const costField = u.cost;
+	if (typeof costField === "number") {
+		cost = nonNeg(costField);
+	} else {
+		const cb = asRecord(costField);
+		if (cb) {
+			const ci = nonNeg(cb.input);
+			const co = nonNeg(cb.output);
+			const cr = nonNeg(cb.cacheRead);
+			const cw = nonNeg(cb.cacheWrite);
+			const ct = optNonNeg(cb.total);
+			cost = ct ?? ci + co + cr + cw;
+			if (ci > 0 || co > 0 || cr > 0 || cw > 0) {
+				costBreakdown = { input: ci, output: co, cacheRead: cr, cacheWrite: cw };
+			}
+		}
+	}
+
+	return {
+		input,
+		cacheRead,
+		cacheWrite,
+		...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
+		output,
+		...(reasoning !== undefined ? { reasoning } : {}),
+		total,
+		cost,
+		...(costBreakdown ? { costBreakdown } : {}),
+	};
+}
+
+/** 提取单次 assistant 响应的脱敏动作结构（正文/思考字数 + 工具调用元数据）。 */
+export function extractAssistantAction(message: unknown): TokenTraceAction {
+	const rec = asRecord(message);
+	if (!rec) return { textChars: 0, thinkingChars: 0, toolCalls: [] };
+	const stopReason = typeof rec.stopReason === "string" ? rec.stopReason : undefined;
+	const content = rec.content;
+	let textChars = 0;
+	let thinkingChars = 0;
+	const toolCalls: TokenTraceToolCall[] = [];
+
+	if (typeof content === "string") {
+		textChars = content.length;
+	} else if (Array.isArray(content)) {
+		for (const item of content) {
+			const block = asRecord(item);
+			if (!block) continue;
+			if (block.type === "text" && typeof block.text === "string") {
+				textChars += block.text.length;
+			} else if (block.type === "thinking" && typeof block.thinking === "string") {
+				thinkingChars += block.thinking.length;
+			} else if (block.type === "toolCall") {
+				const name = typeof block.name === "string" ? block.name.trim() : "";
+				if (!name) continue;
+				const rawArgs = block.arguments ?? block.args ?? block.input;
+				const argsChars = safeJsonLength(rawArgs);
+				const entry: TokenTraceToolCall = { name, argsChars };
+				if (SAFE_META_TOOLS.has(name)) {
+					const argsObj = asRecord(rawArgs);
+					if (argsObj) {
+						const target = shortMetaString(argsObj.target);
+						if (target && (name === "talk" || name === "create_task" || name === "note")) {
+							entry.target = target;
+						}
+						const taskId = shortMetaString(argsObj.taskId);
+						if (taskId && (name === "report" || name === "finish_task" || name === "talk")) {
+							entry.taskId = taskId;
+						}
+						if (name === "report") {
+							const reportKind = shortMetaString(argsObj.kind, 24);
+							if (reportKind) entry.reportKind = reportKind;
+						}
+					}
+				}
+				toolCalls.push(entry);
+			}
+		}
+	}
+
+	return {
+		...(stopReason ? { stopReason } : {}),
+		textChars,
+		thinkingChars,
+		toolCalls,
+	};
+}
+
+function classifyInboundText(text: string): TokenTraceTrigger {
+	const trimmed = text.trimStart();
+	if (!trimmed) return { kind: "unknown" };
+
+	if (trimmed.startsWith("[steward 批量回执")) {
+		return { kind: "receipt", from: "system" };
+	}
+	if (trimmed.startsWith("[steward 等待到期") || trimmed.startsWith("[steward] 等待到期")) {
+		return { kind: "wait_timeout", from: "system" };
+	}
+	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接")) {
+		return { kind: "handover", from: "system" };
+	}
+
+	const talkMatch = /^\[talk from ([^\]\n]+)\]/.exec(trimmed);
+	if (talkMatch?.[1]) {
+		return { kind: "talk", from: talkMatch[1].trim() };
+	}
+
+	const reportMatch = /^\[(?:report\/done|progress|reply) from ([^\]\n]+)\]/.exec(trimmed);
+	if (reportMatch?.[1]) {
+		return { kind: "report", from: reportMatch[1].trim() };
+	}
+
+	const fromMatch = /^\[from ([^\]\n]+)\]\s*\n?([\s\S]*)$/.exec(trimmed);
+	if (fromMatch?.[1]) {
+		const sender = fromMatch[1].trim();
+		const body = (fromMatch[2] ?? "").trimStart();
+		if (body.startsWith("新增任务 ") || body.startsWith("继续原任务 ")) {
+			return { kind: "task_assign", from: sender };
+		}
+		if (body.startsWith("[talk from ")) {
+			const nested = /^\[talk from ([^\]\n]+)\]/.exec(body);
+			return { kind: "talk", from: nested?.[1]?.trim() || sender };
+		}
+		if (/^\[(?:report\/done|progress|reply) from /.test(body)) {
+			const nested = /^\[(?:report\/done|progress|reply) from ([^\]\n]+)\]/.exec(body);
+			return { kind: "report", from: nested?.[1]?.trim() || sender };
+		}
+		if (sender === "steward" || sender === "system") {
+			return { kind: "receipt", from: sender };
+		}
+		return { kind: "user", from: sender };
+	}
+
+	if (trimmed.startsWith("[TASK ") || trimmed.startsWith("新增任务 ") || trimmed.startsWith("继续原任务 ")) {
+		return { kind: "task_assign" };
+	}
+
+	return { kind: "user", from: "user" };
+}
+
+/** 根据发送给模型的消息尾部推断本轮唤醒源与上轮工具返回体积。 */
+export function classifyTriggerFromMessages(messages: readonly unknown[]): TokenTraceTrigger {
+	if (!Array.isArray(messages) || messages.length === 0) return { kind: "unknown" };
+
+	let index = messages.length - 1;
+	while (index >= 0) {
+		const rec = asRecord(messages[index]);
+		if (!rec) {
+			index -= 1;
+			continue;
+		}
+		if (rec.customType === "steward-context") {
+			index -= 1;
+			continue;
+		}
+		if (rec.role === "system" && index === 0) break;
+		break;
+	}
+	if (index < 0) return { kind: "unknown" };
+
+	const tail = asRecord(messages[index]);
+	if (!tail) return { kind: "unknown" };
+
+	if (tail.role === "toolResult" || tail.role === "tool") {
+		let prevToolResultChars = 0;
+		let anyError = false;
+		let lastToolName = "";
+		for (let i = index; i >= 0; i -= 1) {
+			const item = asRecord(messages[i]);
+			if (!item) continue;
+			if (item.customType === "steward-context") continue;
+			if (item.role !== "toolResult" && item.role !== "tool") break;
+			prevToolResultChars += textLengthOfContent(item.content);
+			if (item.isError === true) anyError = true;
+			if (!lastToolName) {
+				const name = typeof item.toolName === "string" ? item.toolName : typeof item.name === "string" ? item.name : "";
+				if (name.trim()) lastToolName = name.trim();
+			}
+		}
+		return {
+			kind: "tool_result",
+			from: lastToolName || "tool",
+			...(anyError ? { isError: true } : {}),
+			prevToolResultChars,
+		};
+	}
+
+	if (tail.customType === "steward-wait") {
+		return { kind: "wait_timeout", from: "system" };
+	}
+	if (tail.customType === "steward-handover") {
+		return { kind: "handover", from: "system" };
+	}
+	if (tail.customType === "steward-receipt") {
+		const text = textStringOfContent(tail.content);
+		const parsed = classifyInboundText(text);
+		return parsed.kind === "talk" || parsed.kind === "report" || parsed.kind === "task_assign"
+			? { kind: "receipt", ...(parsed.from ? { from: parsed.from } : {}) }
+			: { kind: "receipt", from: parsed.from ?? "system" };
+	}
+
+	if (tail.role === "user" || tail.role === "custom") {
+		return classifyInboundText(textStringOfContent(tail.content));
+	}
+
+	return { kind: "unknown" };
+}
+
+function assistantTextOf(message: unknown): string {
+	const rec = asRecord(message);
+	if (!rec) return "";
+	return textStringOfContent(rec.content);
+}
+
+/** 识别本轮响应涉及的 Bili 工具调用、ACP 代理标记与自动透明折叠。 */
+export function classifyTurnCompression(input: {
+	message: unknown;
+	action: TokenTraceAction;
+	promptTokens: number;
+	prevPromptTokens?: number;
+	postFoldTurn?: boolean;
+	biliDetails?: { blocksCreated?: number; outcome?: string };
+}): TokenTraceCompression {
+	const biliTools = input.action.toolCalls
+		.map((tc) => tc.name)
+		.filter((name) => BILI_TOOL_NAMES.has(name.toLowerCase()));
+	const postFlag = input.postFoldTurn ? { postFoldTurn: true } : {};
+	const detailFields = {
+		...(input.biliDetails?.blocksCreated !== undefined ? { blocksCreated: input.biliDetails.blocksCreated } : {}),
+		...(input.biliDetails?.outcome ? { outcome: input.biliDetails.outcome } : {}),
+	};
+
+	if (biliTools.length > 0) {
+		const allBili = biliTools.length === input.action.toolCalls.length;
+		const kind: TokenTraceCompressionKind =
+			allBili && input.action.textChars < 200 ? "bili_tool_only" : "bili_tool_mixed";
+		return {
+			kind,
+			tools: [...new Set(biliTools)],
+			...detailFields,
+			...postFlag,
+		};
+	}
+
+	const text = assistantTextOf(input.message);
+	if (text && ACP_MARKER_RE.test(text)) {
+		return {
+			kind: "bili_acp_marker",
+			...detailFields,
+			postFoldTurn: true,
+		};
+	}
+
+	if (
+		input.prevPromptTokens !== undefined &&
+		input.prevPromptTokens >= PROMPT_DROP_MIN_PEAK &&
+		input.promptTokens > 0 &&
+		input.promptTokens <= input.prevPromptTokens * PROMPT_DROP_RATIO &&
+		input.prevPromptTokens - input.promptTokens >= PROMPT_DROP_MIN_DELTA
+	) {
+		return {
+			kind: "bili_auto_fold",
+			...detailFields,
+			postFoldTurn: true,
+		};
+	}
+
+	return {
+		kind: "none",
+		...(input.postFoldTurn ? detailFields : {}),
+		...postFlag,
+	};
+}
+
+/**
+ * 单会话的回合追踪状态机（供 boss 前台与 rack 成员会话共同复用）。
+ */
+export class SessionTraceTracker {
+	private turnIndex = 0;
+	private turnStartAt: number | undefined;
+	private firstDeltaAt: number | undefined;
+	private isRetry = false;
+	private lastTurnEndAt: number | undefined;
+	private prevPromptTokens: number | undefined;
+	private pendingPostFold = false;
+	private lastReanchored = false;
+	private lastTrigger: TokenTraceTrigger | undefined;
+	private lastBiliOutcome: { blocksCreated?: number; outcome?: string } | undefined;
+	private readonly seenEntryIds = new Set<string>();
+
+	reset(): void {
+		this.turnIndex = 0;
+		this.turnStartAt = undefined;
+		this.firstDeltaAt = undefined;
+		this.isRetry = false;
+		this.lastTurnEndAt = undefined;
+		this.prevPromptTokens = undefined;
+		this.pendingPostFold = false;
+		this.lastReanchored = false;
+		this.lastTrigger = undefined;
+		this.lastBiliOutcome = undefined;
+		this.seenEntryIds.clear();
+	}
+
+	onContext(messages: readonly unknown[], reanchored: boolean): void {
+		this.lastReanchored = reanchored;
+		this.lastTrigger = classifyTriggerFromMessages(messages);
+	}
+
+	onTurnStart(isRetry = false, now = Date.now()): void {
+		this.turnStartAt = now;
+		this.firstDeltaAt = undefined;
+		this.isRetry = isRetry;
+	}
+
+	onDelta(now = Date.now()): void {
+		if (this.turnStartAt !== undefined && this.firstDeltaAt === undefined) {
+			this.firstDeltaAt = now;
+		}
+	}
+
+	onToolResult(event: unknown, now = Date.now()): TurnTracePayload | undefined {
+		const rec = asRecord(event);
+		if (!rec) return undefined;
+		const toolName = typeof rec.toolName === "string" ? rec.toolName.trim() : "";
+		const isError = rec.isError === true;
+		const details = asRecord(rec.details);
+		const outcome = typeof details?.outcome === "string" ? details.outcome : undefined;
+		const blocksCreated = optNonNeg(details?.blocksCreated);
+
+		if (toolName && BILI_TOOL_NAMES.has(toolName.toLowerCase()) && !isError) {
+			if (outcome !== "failure" && outcome !== "refused" && outcome !== "noop") {
+				if (blocksCreated !== undefined || outcome !== undefined) {
+					this.lastBiliOutcome = {
+						...(blocksCreated !== undefined ? { blocksCreated } : {}),
+						...(outcome ? { outcome } : {}),
+					};
+				}
+				if ((blocksCreated !== undefined && blocksCreated > 0) || BILI_FOLD_TOOLS.has(toolName.toLowerCase())) {
+					this.pendingPostFold = true;
+				}
+			}
+		}
+
+		if (rec.usage === undefined) return undefined;
+		const usage = extractRawUsage(rec.usage);
+		if (usage.total <= 0 && usage.cost <= 0) return undefined;
+
+		return {
+			kind: "tool_usage",
+			ts: now,
+			trigger: {
+				kind: "tool_result",
+				from: toolName || "tool",
+				...(isError ? { isError: true } : {}),
+			},
+			action: {
+				textChars: 0,
+				thinkingChars: 0,
+				toolCalls: toolName ? [{ name: toolName, argsChars: 0 }] : [],
+			},
+			usage,
+			compression: { kind: "none" },
+			durationMs: 0,
+		};
+	}
+
+	onAssistantMessageEnd(
+		message: unknown,
+		opts: { sessionId?: string; thinkingLevel?: string; now?: number } = {},
+	): TurnTracePayload | undefined {
+		const rec = asRecord(message);
+		if (!rec || rec.role !== "assistant") return undefined;
+		const action = extractAssistantAction(rec);
+		if (action.stopReason === "pending") return undefined;
+
+		const now = opts.now ?? Date.now();
+		const usage = extractRawUsage(rec.usage);
+		const durationMs = this.turnStartAt !== undefined ? Math.max(0, now - this.turnStartAt) : 0;
+		const ttftMs =
+			this.turnStartAt !== undefined && this.firstDeltaAt !== undefined
+				? Math.max(0, this.firstDeltaAt - this.turnStartAt)
+				: undefined;
+		const idleMs =
+			this.lastTurnEndAt !== undefined && this.turnStartAt !== undefined
+				? Math.max(0, this.turnStartAt - this.lastTurnEndAt)
+				: undefined;
+
+		const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+		const prevPromptTokens = this.prevPromptTokens;
+		const promptDelta =
+			prevPromptTokens !== undefined && promptTokens > 0 ? promptTokens - prevPromptTokens : undefined;
+
+		const compression = classifyTurnCompression({
+			message: rec,
+			action,
+			promptTokens,
+			prevPromptTokens,
+			postFoldTurn: this.pendingPostFold,
+			biliDetails: this.lastBiliOutcome,
+		});
+		this.pendingPostFold = false;
+		this.lastBiliOutcome = undefined;
+
+		const provider = typeof rec.provider === "string" && rec.provider ? rec.provider : undefined;
+		const modelIdRaw =
+			typeof rec.responseModel === "string" && rec.responseModel
+				? rec.responseModel
+				: typeof rec.model === "string" && rec.model
+					? rec.model
+					: undefined;
+		const model =
+			provider || modelIdRaw || opts.thinkingLevel
+				? {
+						...(provider ? { provider } : {}),
+						...(modelIdRaw ? { id: modelIdRaw } : {}),
+						...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+					}
+				: undefined;
+
+		const cache: TokenTraceCache | undefined =
+			prevPromptTokens !== undefined || promptDelta !== undefined || idleMs !== undefined || this.lastReanchored
+				? {
+						...(prevPromptTokens !== undefined ? { prevPromptTokens } : {}),
+						...(promptDelta !== undefined ? { promptDelta } : {}),
+						...(idleMs !== undefined ? { idleMs } : {}),
+						...(this.lastReanchored ? { stewardReanchored: true } : {}),
+					}
+				: undefined;
+
+		const turnIndex = this.turnIndex;
+		this.turnIndex += 1;
+		if (promptTokens > 0 && action.stopReason !== "error" && action.stopReason !== "aborted") {
+			this.prevPromptTokens = promptTokens;
+		}
+		this.lastTurnEndAt = now;
+
+		const trigger = this.lastTrigger ?? { kind: "unknown" };
+		const isRetry = this.isRetry;
+		this.turnStartAt = undefined;
+		this.firstDeltaAt = undefined;
+		this.isRetry = false;
+		this.lastReanchored = false;
+		this.lastTrigger = undefined;
+
+		return {
+			kind: "turn",
+			ts: now,
+			...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+			turnIndex,
+			...(model ? { model } : {}),
+			trigger,
+			action,
+			usage,
+			...(cache ? { cache } : {}),
+			compression,
+			durationMs,
+			...(ttftMs !== undefined ? { ttftMs } : {}),
+			...(isRetry ? { isRetry: true } : {}),
+		};
+	}
+
+	onCompaction(entry: unknown, opts: { sessionId?: string; now?: number } = {}): TurnTracePayload | undefined {
+		this.pendingPostFold = true;
+		const rec = asRecord(entry);
+		if (!rec) return undefined;
+		const usage = extractRawUsage(rec.usage);
+		if (usage.total <= 0 && usage.cost <= 0) return undefined;
+		const summaryText = typeof rec.summary === "string" ? rec.summary : "";
+		return {
+			kind: "compaction",
+			ts: opts.now ?? Date.now(),
+			...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+			trigger: { kind: "compaction", from: "pi" },
+			action: { textChars: summaryText.length, thinkingChars: 0, toolCalls: [] },
+			usage,
+			compression: { kind: "pi_compact", postFoldTurn: true },
+			durationMs: 0,
+		};
+	}
+
+	onBranchSummary(entry: unknown, opts: { sessionId?: string; now?: number } = {}): TurnTracePayload | undefined {
+		this.pendingPostFold = true;
+		const rec = asRecord(entry);
+		if (!rec) return undefined;
+		const usage = extractRawUsage(rec.usage);
+		if (usage.total <= 0 && usage.cost <= 0) return undefined;
+		const summaryText = typeof rec.summary === "string" ? rec.summary : "";
+		return {
+			kind: "branch_summary",
+			ts: opts.now ?? Date.now(),
+			...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+			trigger: { kind: "compaction", from: "branch_summary" },
+			action: { textChars: summaryText.length, thinkingChars: 0, toolCalls: [] },
+			usage,
+			compression: { kind: "pi_compact", postFoldTurn: true },
+			durationMs: 0,
+		};
+	}
+
+	drainNewUsageEntries(
+		entries: readonly unknown[] | undefined,
+		opts: { sessionId?: string; now?: number } = {},
+	): TurnTracePayload[] {
+		if (!Array.isArray(entries) || entries.length === 0) return [];
+		const out: TurnTracePayload[] = [];
+		for (let i = 0; i < entries.length; i += 1) {
+			const entry = asRecord(entries[i]);
+			if (!entry || entry.type !== "usage") continue;
+			const key = typeof entry.id === "string" && entry.id ? entry.id : `idx:${i}:${String(entry.timestamp ?? "")}`;
+			if (this.seenEntryIds.has(key)) continue;
+			this.seenEntryIds.add(key);
+			const usage = extractRawUsage(entry.usage);
+			if (usage.total <= 0 && usage.cost <= 0) continue;
+			const provider = typeof entry.provider === "string" && entry.provider ? entry.provider : undefined;
+			const modelId = typeof entry.model === "string" && entry.model ? entry.model : undefined;
+			const kindName = typeof entry.kind === "string" && entry.kind ? entry.kind : "side";
+			out.push({
+				kind: "side_usage",
+				ts: opts.now ?? Date.now(),
+				...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+				...(provider || modelId
+					? { model: { ...(provider ? { provider } : {}), ...(modelId ? { id: modelId } : {}) } }
+					: {}),
+				trigger: { kind: "side", from: kindName },
+				action: { textChars: 0, thinkingChars: 0, toolCalls: [] },
+				usage,
+				compression: { kind: "none" },
+				durationMs: 0,
+			});
+		}
+		return out;
+	}
+}
