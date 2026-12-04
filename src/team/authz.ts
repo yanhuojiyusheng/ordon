@@ -80,7 +80,12 @@ export function isSuperiorOf(team: Team, from: string, target: Member): boolean 
  */
 export function authorize(team: Team, request: Request): Verdict {
 	const from = request.from;
-	if (from === "boss") return { ok: true };
+	if (from === "boss") {
+		if (request.action === "talk" && request.target?.trim() === "boss") {
+			return { ok: false, reason: "拒绝：不能给自己发 talk" };
+		}
+		return { ok: true };
+	}
 
 	const caller = team.members[from];
 	if (!caller || caller.name !== from) return { ok: false, reason: `拒绝：找不到发起者 "${from}"（可能已被解雇）` };

@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSafeName, reportFile, sessionFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
+import { validateTalkText } from "../rack/rack-protocol.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
@@ -14,7 +15,6 @@ import { appendTaskHistory } from "./task-history.js";
 import { renderFullPlanDetail, renderPlanStepDetail } from "./plan.js";
 import { makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
-	hasVisibleText,
 	messageFrom,
 	type AssignedTaskRecord,
 	type FinishTaskResult,
@@ -112,6 +112,31 @@ type ReworkDelivery = "schedule" | "join" | "defer";
 /** 判投递方式只需要的几件事实：都是「此刻内存里能看到的状态」，锁内锁外取法相同。 */
 /** `sendTalk` 一次投递里「没送到」的汇总：理由文案 + 涉及的 taskId。 */
 type DeliveryMisses = { reasons: string[]; ids: Set<string>; ledger: Map<string, AssignedTaskRecord> };
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) {
+		void promise.catch(() => {});
+		return Promise.reject(new DOMException("The operation was aborted", "AbortError"));
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			void promise.catch(() => {});
+			reject(new DOMException("The operation was aborted", "AbortError"));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
 
 type DeliveryInput = {
 	pending?: PendingWithDir;
@@ -356,13 +381,21 @@ export class TaskController {
 		return resumed;
 	}
 
-	async sendTalk(from: string, targetRaw: string, text: string, taskIdRaw?: string): Promise<SendTalkResult> {
+	async sendTalk(
+		from: string,
+		targetRaw: string,
+		text: string,
+		taskIdRaw?: string,
+		signal?: AbortSignal,
+	): Promise<SendTalkResult> {
+		if (signal?.aborted) return { ok: false, status: "blocked", message: "talk 已取消。" };
 		this.host.reload();
-		if (!hasVisibleText(text)) return { ok: false, message: "talk 内容不能为空" };
-		const cleanText = text.trim();
+		const checkedText = validateTalkText(text);
+		if (!checkedText.ok) return { ok: false, status: "blocked", message: checkedText.message };
+		const cleanText = checkedText.text;
 		const explicitTaskId = taskIdRaw?.trim() || undefined;
 		const verdict = authorize(this.host.team, { from, action: "talk", target: targetRaw });
-		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "talk refused" };
+		if (!verdict.ok) return { ok: false, status: "blocked", message: verdict.reason ?? "talk refused" };
 
 		const fromLabel = from === "boss" ? "boss" : this.host.codenameOf(from);
 		if (targetRaw.trim() === "boss") {
@@ -382,10 +415,10 @@ export class TaskController {
 		}
 
 		const target = locate(this.host.team, targetRaw);
-		if (!target) return { ok: false, message: `找不到成员 "${targetRaw}"` };
+		if (!target) return { ok: false, status: "error", message: `找不到成员 "${targetRaw}"` };
 		this.host.assertOpen(target.name);
 		if (this.host.isPaused) {
-			return { ok: false, message: "团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再向成员发消息。" };
+			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再向成员发消息。" };
 		}
 
 		if (explicitTaskId) {
@@ -394,12 +427,14 @@ export class TaskController {
 			if (recordById && recordById.target !== target.name) {
 				return {
 					ok: false,
+					status: "blocked",
 					message: `任务 ${explicitTaskId} 的负责人是 ${this.host.codenameOf(recordById.target)}(${recordById.target})，不是 ${target.codename}(${target.name})，消息未发出。`,
 				};
 			}
 			if (!recordById && (from === "boss" || this.host.team.members[from]?.role === "manager")) {
 				return {
 					ok: false,
+					status: "blocked",
 					message: `任务 ${explicitTaskId} 不存在或已结单，返工消息未发出；若只需日常沟通请去掉 taskId。`,
 				};
 			}
@@ -448,6 +483,7 @@ export class TaskController {
 				const ids = mentionedWts.map((item) => item.rec.taskId).join("、");
 				return {
 					ok: false,
+					status: "blocked",
 					message: `一次 talk 不能同时返工多个隔离任务（${ids}），请分开发送并在每条消息中只写明一个 taskId。`,
 				};
 			}
@@ -468,6 +504,7 @@ export class TaskController {
 				const ids = scope.map((rec) => rec.taskId).join("、");
 				return {
 					ok: false,
+					status: "blocked",
 					message: `${target.codename}(${target.name}) 当前有多个待跟进任务（${ids}）且含隔离 worktree，请传入 taskId（或在 talk 正文中写明具体 taskId）再打回返工，避免写错 worktree。`,
 				};
 			}
@@ -551,6 +588,9 @@ export class TaskController {
 			// 有未启动的活 pending 时把正文并进它的 run；只有窗口（已 started 未就绪）才不写 run。
 			return true;
 		});
+		if (signal?.aborted) {
+			return { ok: false, status: "blocked", message: "talk 已取消。" };
+		}
 		if (sessionId && needsLedgerWrite) {
 			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
 		}
@@ -803,17 +843,6 @@ export class TaskController {
 		const activated = outcomes.filter((item) => item.kind !== "R5" && item.kind !== "R6" && !item.plan.appendOnly);
 		if (activated.length > 0) await this.host.syncMemberContext(target.name, true);
 
-		this.host.emitViz({
-			kind: "message",
-			from,
-			fromLabel,
-			to: target.name,
-			toLabel: target.codename,
-			messageKind: "talk",
-			...(explicitTaskId ? { taskId: explicitTaskId } : {}),
-			summary: cleanText,
-		});
-
 		const superior = isSuperiorOf(this.host.team, from, target);
 		const talkStreaming: "steer" | "followUp" = superior ? "steer" : "followUp";
 		// 投递方式完全由锁内判定（`delivery`），不再按 kind 反推：
@@ -868,7 +897,7 @@ export class TaskController {
 						continue;
 					}
 					const failed = this.startRework(item.id, item.plan, item.plan.reportPath);
-					if (failed) return { ok: false, message: failed };
+					if (failed) return { ok: false, status: "error", message: failed };
 				}
 			}
 		} else if (mainSchedule.length > 0) {
@@ -893,9 +922,13 @@ export class TaskController {
 			let sent = false;
 			if (live.length > 0) {
 				try {
-					await this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming);
+					const insertCall = this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming);
+					await (!mutation && schedule.length === 0 ? raceAbort(insertCall, signal) : insertCall);
 					sent = true;
 				} catch {
+					if (!mutation && schedule.length === 0 && signal?.aborted) {
+						return { ok: false, status: "blocked", message: "talk 已取消。" };
+					}
 					sent = false;
 				}
 			}
@@ -923,7 +956,18 @@ export class TaskController {
 				department: target.department,
 			});
 		} else if (join.length === 0 && schedule.length === 0 && outcomes.length === 0) {
-			void this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming).catch(() => {});
+			try {
+				await raceAbort(this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming), signal);
+			} catch (error) {
+				if (signal?.aborted) {
+					return { ok: false, status: "blocked", message: "talk 已取消。" };
+				}
+				return {
+					ok: false,
+					status: "error",
+					message: `对话投递失败（成员会话不可用）：${(error as Error).message}`,
+				};
+			}
 		}
 		this.host.onChange();
 		// 落空的那些只在「整条 talk 一无所得」时把整体判成失败：多条打回里有一条被取消时，
@@ -932,8 +976,18 @@ export class TaskController {
 		// R6 是「行没了/归属变了」——它本来就没送出去，不能算落地。
 		const landed = outcomes.filter((item) => item.kind !== "R6" && !misses.ids.has(item.id)).length;
 		if (misses.reasons.length > 0 && landed === 0) {
-			return { ok: false, message: [...new Set(misses.reasons)].join("；") };
+			return { ok: false, status: "error", message: [...new Set(misses.reasons)].join("；") };
 		}
+		this.host.emitViz({
+			kind: "message",
+			from,
+			fromLabel,
+			to: target.name,
+			toLabel: target.codename,
+			messageKind: "talk",
+			...(explicitTaskId ? { taskId: explicitTaskId } : {}),
+			summary: cleanText,
+		});
 		return {
 			ok: true,
 			target: target.name,

@@ -259,15 +259,23 @@ await check("task-model/authz：create_task / finish_task / talk 完整权限矩
 });
 
 await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端严重越级抄送部长", async () => {
+	const { createTalkTool: createBossTalkTool } = await load("tools/boss/talk.js");
 	const { createTalkTool } = await load("tools/member/talk.js");
 	const { createReportTool } = await load("tools/member/report.js");
 
 	const mgrTalk = createTalkTool(1, "manager", "审查部", () => true);
 	const directTalk = createTalkTool(1, "planner", "", () => true);
-	const deptTalk = createTalkTool(1, "worker", "修复部", () => true);
+	const talkEmitted = [];
+	const deptTalk = createTalkTool(1, "worker", "修复部", (ev) => { talkEmitted.push(ev); return true; });
 	assert(mgrTalk.description.includes("其他部门的现任部长"), `部长 talk 描述应写明可联系其他部长：${mgrTalk.description}`);
 	assert(directTalk.description.includes("boss 直属成员") && directTalk.description.includes("所有部门的现任部长"), `直属 talk 描述应写明权限：${directTalk.description}`);
 	assert(deptTalk.description.includes("修复部") && deptTalk.description.includes("严禁直接 talk boss"), `部门成员 talk 描述应禁 talk boss：${deptTalk.description}`);
+
+	// member talk 长度与可见字符护栏
+	const emptyMemberTalk = await deptTalk.execute("mt1", { target: "m_fix", text: "\u200b\u200d" });
+	assert(emptyMemberTalk.isError && talkEmitted.length === 0, "member talk 纯零宽字符必须拦截");
+	const longMemberTalk = await deptTalk.execute("mt2", { target: "m_fix", text: "长".repeat(401) });
+	assert(longMemberTalk.isError && talkEmitted.length === 0, "member talk 超过 400 字必须拦截");
 
 	// 部门普通 worker 越级 report 校验
 	const emitted = [];
@@ -279,13 +287,18 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 	const okEsc = await workerReport.execute("c3", { text: "数据损坏风险", to: "boss", severity: "critical", reason: "部长失联且可能丢数据" });
 	assert(!okEsc.isError && emitted.length === 1 && emitted[0].escalate === true && emitted[0].severity === "critical", "critical+reason 越级应放行");
 
-	// runtime 投递：放行到 boss 并抄送本部门在岗部长
+	// runtime 投递：放行到 boss 并抄送本部门在岗部长 + boss talk 门禁/信号/错误分态
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-esc-"));
 	try {
 		buildSampleTeam(dir);
 		const bossMsgs = [];
 		const memberMsgs = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => bossMsgs.push(text) });
+		const vizEvents = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => bossMsgs.push(text),
+			onViz: (ev) => vizEvents.push(ev),
+		});
 		runtime.pool.insert = async (name, text) => { memberMsgs.push({ name, text }); return ""; };
 		runtime.start();
 		const handler = runtime.pool.eventHandlers[0];
@@ -293,6 +306,57 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 		await new Promise((resolve) => setImmediate(resolve));
 		assert(bossMsgs.some((m) => m.includes("数据损坏风险") && m.includes("部长失联且可能丢数据")), `boss 应收到紧急越级上报：${JSON.stringify(bossMsgs)}`);
 		assert(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("抄送") && m.text.includes("数据损坏风险")), `本部门部长应收到抄送：${JSON.stringify(memberMsgs)}`);
+
+		// 部长侧 handleMemberTalk 桥接透传 taskId：传不存在的 taskId 应被拦截并回复给部长
+		memberMsgs.length = 0;
+		handler("m_fix", { kind: "talk", requestId: "req-m-talk", generation: 1, target: "w1", text: "补改一处", taskId: "t-missing-mgr" });
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("t-missing-mgr")), `部长 talk 的显式 taskId 应透传并拦截：${JSON.stringify(memberMsgs)}`);
+
+		// boss talk：草案期 blocked、自发自收 blocked、超长 blocked、取消信号 blocked、投递异常 error
+		const bossTalk = createBossTalkTool(() => runtime);
+		const dummyCtx = { cwd: dir };
+		runtime.setTask("新任务仍在草案期");
+		const draftBlocked = await bossTalk.execute("bt1", { target: "w1", text: "提前开工" }, undefined, undefined, dummyCtx);
+		assert(
+			draftBlocked.isError && draftBlocked.details?.status === "blocked" && draftBlocked.content[0].text.includes("草案期"),
+			`草案期 talk 必须返回 status=blocked：${JSON.stringify(draftBlocked)}`,
+		);
+
+		const staged = runtime.stageDraft({ steps: [{ title: "步骤一", owner: "boss" }] });
+		assert(staged.ok && runtime.confirmDraft().ok, `确认计划应成功：${JSON.stringify(staged)}`);
+
+		const selfBlocked = await bossTalk.execute("bt2", { target: "boss", text: "自言自语" }, undefined, undefined, dummyCtx);
+		assert(
+			selfBlocked.isError && selfBlocked.details?.status === "blocked" && selfBlocked.content[0].text.includes("给自己"),
+			`boss 自发自收必须返回 status=blocked：${JSON.stringify(selfBlocked)}`,
+		);
+
+		const overlongBlocked = await bossTalk.execute("bt3", { target: "w1", text: "超".repeat(401) }, undefined, undefined, dummyCtx);
+		assert(
+			overlongBlocked.isError && overlongBlocked.details?.status === "blocked" && overlongBlocked.content[0].text.includes("过长"),
+			`超长 talk 必须返回 status=blocked：${JSON.stringify(overlongBlocked)}`,
+		);
+
+		const abortCtrl = new AbortController();
+		runtime.pool.insert = () => new Promise(() => {});
+		const pendingCall = bossTalk.execute("bt4", { target: "w1", text: "等取消" }, abortCtrl.signal, undefined, dummyCtx);
+		abortCtrl.abort();
+		const abortedRes = await pendingCall;
+		assert(
+			abortedRes.isError && abortedRes.details?.status === "blocked" && abortedRes.content[0].text.includes("已取消"),
+			`取消信号中断应返回 status=blocked：${JSON.stringify(abortedRes)}`,
+		);
+
+		vizEvents.length = 0;
+		runtime.pool.insert = async () => { throw new Error("rack pipe broken"); };
+		const errRes = await bossTalk.execute("bt5", { target: "w1", text: "测投递报错" }, undefined, undefined, dummyCtx);
+		assert(
+			errRes.isError && errRes.details?.status === "error" && errRes.content[0].text.includes("rack pipe broken"),
+			`底层投递异常必须返回 status=error 而非静默吞掉：${JSON.stringify(errRes)}`,
+		);
+		assert(vizEvents.length === 0, `投递失败不应发出虚假的 viz 气泡：${JSON.stringify(vizEvents)}`);
+
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

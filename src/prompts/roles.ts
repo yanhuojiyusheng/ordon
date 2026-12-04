@@ -66,10 +66,10 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 	const identity = dept ? `你是「${dept}」部门的成员。` : "你是 boss 直属的成员。";
 	const up = upOf(team, member);
 	const talkScope = member.role === "manager"
-		? `你作为「${dept}」部长，可与 boss、本部门所有成员以及其他部门现任部长用 talk 交流（不建工单）；正式派活用 create_task，验收结单用 finish_task。`
+		? `你作为「${dept}」部长，talk 仅限对 boss、本部门成员或其他部门现任部长做在途纠偏、阻断澄清或传 taskId 打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁发「收到/好的」礼貌回执）；正式派活用 create_task，验收结单用 finish_task，向上汇报用 report。`
 		: !dept
-			? "你是 boss 直属成员，可与 boss、各部门现任部长及其他直属同事用 talk 交流（不建工单）；你没有 create_task / finish_task 权限。"
-			: `你是「${dept}」部门成员，只能与本部门同事及本部门部长用 talk 交流，严禁直接 talk boss；向上级汇报或交卷请用 report。`;
+			? "你是 boss 直属成员，talk 仅限对 boss、各部门现任部长或其他直属同事做阻断性单点澄清（限 400 字内，禁贴代码/日志、禁发「收到/好的」礼貌回执）；向 boss 汇报进展、阻塞或交卷一律用 report。"
+			: `你是「${dept}」部门成员，talk 仅限对本部门同事及本部门部长做阻断性单点澄清（严禁直接 talk boss，限 400 字内，禁贴代码/日志、禁发「收到/好的」礼貌回执）；向部长汇报进展、阻塞或交卷一律用 report。`;
 	const roleRules = member.role !== "boss" && Object.hasOwn(ROLE_RULES, member.role)
 		? `${ROLE_RULES[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
 		: "";

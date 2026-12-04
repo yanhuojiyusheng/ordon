@@ -300,7 +300,7 @@ export class StewardRuntime {
 			hire: (inputs, applicant) => rt.hire(inputs, applicant),
 			fire: (names, actor) => rt.fire(names, actor),
 			createTask: (target, text, assigner, source, brief) => rt.createTask(target, text, assigner, source, brief),
-			sendTalk: (from, targetRaw, text) => rt.sendTalk(from, targetRaw, text),
+			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
 			quiesceTasks: (taskIds) => rt.tasks.quiesceTasks(taskIds),
@@ -1480,8 +1480,8 @@ export class StewardRuntime {
 		return this.createTask(target, text, assigner, source, brief);
 	}
 
-	sendTalk(from: string, targetRaw: string, text: string, taskId?: string): Promise<SendTalkResult> {
-		return this.tasks.sendTalk(from, targetRaw, text, taskId);
+	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult> {
+		return this.tasks.sendTalk(from, targetRaw, text, taskId, signal);
 	}
 
 	finishTask(

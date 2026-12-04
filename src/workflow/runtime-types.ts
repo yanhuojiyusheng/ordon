@@ -42,7 +42,7 @@ export type FinishTaskResult =
 
 export type SendTalkResult =
 	| { ok: true; target: string; codename: string; message: string }
-	| { ok: false; message: string };
+	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export interface PauseResult {
 	ok: boolean;
@@ -234,7 +234,7 @@ export interface RuntimeHost {
 	hire(inputs: HireInput[], applicant?: { name: string; generation: number; department: string }): Promise<HireResult>;
 	fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }>;
 	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
-	sendTalk(from: string, targetRaw: string, text: string, taskId?: string): Promise<SendTalkResult>;
+	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
 	finishTask(actor: string, taskId: string, options?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
 	cancelTasks(targets?: ReadonlySet<string>): number;
 	/** 只掐结果通道（abort 信号 + 取消通知），按 taskId 精确，不摘 pending。 */

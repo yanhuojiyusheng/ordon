@@ -109,6 +109,8 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 	const { createProposePlanTool } = await load("tools/boss/propose-plan.js");
 	const { createHireTool } = await load("tools/boss/hire.js");
 	const { createFinishTool } = await load("tools/boss/finish.js");
+	const { createTalkTool: createBossTalkTool } = await load("tools/boss/talk.js");
+	const { createTalkTool: createMemberTalkTool } = await load("tools/member/talk.js");
 	for (const role of ["manager", "worker", "reviewer", "planner"]) {
 		assert(toolsForRole(role).includes("codemode"), `${role} 默认工具表应包含 codemode`);
 	}
@@ -116,6 +118,8 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 	assert(createProposePlanTool(() => {}, () => {}).exposure === "model-only", "propose_plan 应标为 model-only");
 	assert(createHireTool(() => {}).exposure === "model-only", "hire 应标为 model-only");
 	assert(createFinishTool(() => {}).exposure === "model-only", "finish 应标为 model-only");
+	assert(createBossTalkTool(() => {}).exposure === "model-only", "boss talk 应标为 model-only");
+	assert(createMemberTalkTool(1, "worker", "docs", () => true).exposure === "model-only", "member talk 应标为 model-only");
 	assert(pickConfig({}, "config.json").codemode === true, "默认应启用 codemode");
 	assert(pickConfig({ codemode: false }, "config.json").codemode === false, "config 应支持关闭 codemode");
 	const preview = statusModule.describeTool("codemode", {

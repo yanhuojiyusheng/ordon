@@ -279,3 +279,24 @@ export interface MemberLine {
 	currentTool?: string;
 	lastText?: string;
 }
+
+/** `talk` 单条消息正文最大字符数（按 `trim()` 后计）。 */
+export const TALK_MAX_CHARS = 400;
+
+const TALK_INVISIBLE = /[\u200b\u200c\u200d\u2060]/gu;
+
+/** 校验 `talk` 正文：拒绝空串/纯零宽字符与超长粘贴（代码片段、大段日志）。 */
+export function validateTalkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {
+	const text = typeof raw === "string" ? raw : String(raw ?? "");
+	if (text.replace(TALK_INVISIBLE, "").trim().length === 0) {
+		return { ok: false, message: "talk 内容不能为空" };
+	}
+	const clean = text.trim();
+	if (clean.length > TALK_MAX_CHARS) {
+		return {
+			ok: false,
+			message: `talk 内容过长（${clean.length}/${TALK_MAX_CHARS} 字）：talk 仅限在途纠偏、阻断澄清或返工要点，严禁粘贴代码片段或原始日志；长背景请写 board / note 或仅传 file:line。`,
+		};
+	}
+	return { ok: true, text: clean };
+}

@@ -428,7 +428,11 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	assert(bossRules.includes("写明目标 `taskId`") && managerRules.includes("写明目标 `taskId`"), "boss 与 manager 提示词要提醒隔离多任务返工写明 taskId");
 	assert(bossRules.includes("create_task({ target, goal,") && managerRules.includes("create_task({ target, goal,"), "boss 与 manager 提示词的 create_task 参数应统一为 goal");
 	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts 不应再自动注入 steward-map");
-	assert(read("src/tools/boss/talk.ts").includes("taskId:") && read("src/tools/member/talk.ts").includes("taskId:"), "boss 与 member 的 talk 工具应支持可选 taskId");
+	const bossTalk = read("src/tools/boss/talk.ts");
+	const memberTalk = read("src/tools/member/talk.ts");
+	assert(bossTalk.includes("taskId:") && memberTalk.includes("taskId:"), "boss 与 member 的 talk 工具应支持可选 taskId");
+	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "boss 与 member 的 talk 工具应标为 model-only");
+	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "talk 工具应具备草案门禁与长度护栏");
 	assert(read("src/tools/boss/get-task.ts").includes('params.section ?? "assigned"'), "boss get_task 应默认聚焦 assigned");
 	assert(read("src/tools/member/report.ts").includes("300 字内"), "member report 应约束 done 交卷精炼长度");
 	const hireTool = read("src/tools/boss/hire.ts");

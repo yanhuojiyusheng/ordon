@@ -109,7 +109,7 @@ boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，
 
 - **`create_task`（正式派活）**：boss 可派全员，部长可派本部门成员或其他部门现任部长（直属与普通成员无此工具）。新任务写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\n新增任务 <taskId>（详情见下方最新状态块 [TASKS]）`。非写角色（部长 / 审查 / 规划）支持多任务并行激活，消除跨部门 AB-BA 死锁。
 - **`finish_task`（验收结单）**：无论单条还是多条任务统一由派活上级或 boss 调用 `finish_task` 结单（`done` / `cancelled`），落盘报告、从成员 `[TASKS]` 删除该任务并重锚最新状态块。
-- **`talk`（非阻塞对话）**：全员可用（`talk({ target, text, taskId? })`），用于提醒、沟通细节或打回修改（返工可传 `taskId` 精准绑定目标任务与隔离 worktree），不建任务且立刻唤醒对方。权限硬校验：boss 可 talk 全员；部长可 talk boss、本部门与其他部长；直属 boss 成员可 talk boss、所有部长与其他直属同事；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
+- **`talk`（在途纠偏 / 阻断澄清 / 打回返工）**：全员可用但标为 `model-only`（`talk({ target, text, taskId? })`，正文限 400 字内），仅限在途任务的紧急纠偏、阻断性单点澄清或打回返工（对 `pending_review` 工单打回会改写账本回 `active`、重挂隔离 worktree 并入队；查进度请用 `get_task`，共享背景用 `board`/`note`，禁贴代码/日志与「收到/好的」等礼貌回执）。草案期、团队暂停或越权调用统一拦截并返回 `blocked`；支持取消信号透传与投递失败显式报错。权限硬校验：boss 可 talk 任意成员（禁止自发自收）；部长可 talk boss、本部门与其他部长；直属 boss 成员可 talk boss、所有部长与其他直属同事；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
 - **`report`（向上汇报与交卷）**：支持 `kind: "progress" | "blocker" | "done"`，带 `taskId` 时精准路由给派活人。成员做完任务调 `report({ taskId, kind: "done", text })` 提交验收，由派活人确认后调 `finish_task` 结单；未调 `report(done)` 直接结束回合时自动兜底转发并提醒上级结单。
 
 成员干完活会以 `[reply from 小满] (task …, report …)` 或 `[report/done from 小满] (task …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
@@ -185,7 +185,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直�
 | reviewer | read/grep/find/ls/bash/codemode + get_task/talk/report/wait | 只读 + 跑测试，**没有写权限**；可随时 `report({ to: "boss" })` 越级 |
 | planner | read/grep/find/ls/codemode + get_task/talk/report/wait | 纯只读调研与拆解方案；可随时 `report({ to: "boss" })` 越级 |
 
-- **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `propose_plan` / `hire` / `get_task` / `finish_task` / `pause` / `resume` / `finish`（及部长侧 `worktree`）标为 `model-only`，禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
+- **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `propose_plan` / `hire` / `get_task` / `finish_task` / `talk` / `pause` / `resume` / `finish`（及部长侧 `worktree`）标为 `model-only`，禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
 - **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 与 `manager` 的 `bash` 默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
 - manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker；`manager` 另持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`），主分支 `merge` 仍专属于 boss。
 
@@ -287,7 +287,7 @@ fire({ names: ["w1", "w2"] })
 | `create_task({ target, goal, ... })` | 正式派活（生成 `taskId` 并挂入目标 `[TASKS]`）；`goal` 只写核心目标，`files`（支持 `file:line`）/`context`/`boundaries`/`verify`/`isolate` 按需选填、缺省留空，立刻返回不阻塞 |
 | `get_task({ taskId?, section? })` | 拉取全员实时忙闲与成员未结单工单（已出计划后默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查完整编制计划、传 `taskId` 查单条详情 |
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单（常规验收 `summary` 直接留空）或推进 boss 计划步骤 `step-N`；结单或取消后提示清理失效 worktree |
-| `talk({ target, text, taskId? })` | 与任意成员非阻塞对话、催办或打回返工（可显式传 `taskId` 绑定返工目标；目标有多条任务且含隔离 worktree 时需传 `taskId` 或在 `text` 中写明 `taskId`）；不建新工单、不阻塞串行队列 |
+| `talk({ target, text, taskId? })` | 向团队成员发送在途纠偏、阻断澄清或打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁礼貌回执；打回 `pending_review` 工单会重激活账本并切回 worktree，优先传 `taskId`） |
 | `worktree({ action, taskId? })` | 查看（`list`/`show`）、本地合并（`merge`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
 | `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
