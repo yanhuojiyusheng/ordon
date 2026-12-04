@@ -1608,6 +1608,7 @@ export class StewardRuntime {
 		return {
 			state: built.state,
 			scope: built.scope,
+			...(built.lazyScope !== undefined ? { lazyScope: built.lazyScope } : {}),
 			...(built.reanchor ? { reanchor: true } : {}),
 		};
 	}
@@ -2330,7 +2331,8 @@ export class StewardRuntime {
 
 	writeBoard(content: string): string {
 		const path = writeBoard(this.paths, content);
-		this.broadcastMemberContexts(true);
+		// 全局黑板变更归入成员 lazyScope，推送最新缓冲快照但不强制立刻重锚，避免打断在途成员缓存。
+		this.broadcastMemberContexts(false);
 		this.options.onChange?.();
 		return path;
 	}

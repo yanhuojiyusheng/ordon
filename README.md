@@ -287,7 +287,7 @@ fire({ names: ["w1", "w2"] })
 
 ## 状态注入（仿 pi-goal-x）
 
-`context_with_system` 将 `display:false` 的状态消息按尾部锚定方式注入给 boss 读取，慢变 scope 未变时跨轮原地冻结以保住历史对话的 prompt cache 前缀。状态消息不落盘。
+`context_with_system` 将 `display:false` 的单块 `[STEWARD ACTIVE]` 状态消息按尾部锚定方式注入给 boss 与成员读取（状态消息不落盘，历史里永远只保留 1 份）。`LiveContext` 采用全员统一的双层 `scope` / `lazyScope` 搭便车重锚策略：强一致状态变动（如 Boss 空团队首建/告警/审批/外部 `/steward` 命令、成员自身任务/笔记/角色部门变更）立刻重锚；弱一致变动（如 Boss 自身工具引发的编制/黑板/根单变更、成员的 `[TEAM]`/`[BOARD]` 广播）仅标记漂移，在显式压缩、4.5 分钟缓存 TTL 过期、下次强一致重锚或首次漂移后满 33 次请求时才重锚刷新（`plan` 与 `facts` 永不触发重锚），最大化保住 GPT/OpenAI 前缀缓存。详设计见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)。
 
 ```
 [STEWARD ACTIVE team=2 tasks=1]

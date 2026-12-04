@@ -24,7 +24,7 @@
 - rack 根据 Pi 加载后的扩展清单识别 `billion-context`，在角色工具表上额外放行该扩展已注册的上下文工具。协议显式指定的工具清单优先。
 - **角色与成员级模型/思考强度分层**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 合并（项目优先，`roleModels` / `roleThinking` 按角色合并并支持 `""` / `null` 清除全局覆盖），`hire` 与 `team.json` 支持单人 `model` / `thinkingLevel` 覆盖（支持 `provider/id`、裸 `id` 与尾部 `:thinking` 后缀）。未单独配置模型的成员默认跟随前台 boss 当前模型与思考强度，并在 `model_select` / `thinking_level_select` 切换后于下次派活前平滑重绑；rack 经 `ModelRuntime` 校验模型与凭证，未命中或无凭证时回退 Pi 默认模型并发出 warning 日志事件，不阻断任务执行。
 - **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，Linux + `bwrap` 可用环境默认通过 `config.readonlySandbox = true` 对只读成员的 `bash` 套 `--ro-bind / / --tmpfs /tmp` 内核只读挂载；但在非 Linux、未安装 `bwrap`、禁用 user namespace 或显式设 `"readonlySandbox": false` 时退回角色约定，不构成跨平台强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
-- 协作原语与成员动态状态块见 [`docs/TASK-MODEL.md`](TASK-MODEL.md)：`create_task` 正式派活（含 Boss 自建根单）、`update_task` 修订未结单任务契约、`plan` 全员 0～8 步三态自驱清单、`finish_task` 统一验收结单、`talk` 非阻塞纠偏与返工、`report` 向上汇报与交卷（`kind: "progress" | "blocker" | "done"`）。越级上报（`report({ to: "boss", text, kind? })`）默认给 reviewer / planner（`canEscalate`）；部门内普通 worker 仅在 `severity: "critical"` 且附非空 `reason` 时允许越级上报并抄送本部门部长。`kind: "progress"` 以 `[progress from <codename>] (… · 仍在执行中)` 非打断投递（上级空闲/等待时立即唤醒，不打断正在进行的回合），默认 `kind: "blocker"` 走高优打断。所有成员与 boss 共用 `LiveContext` 单块尾部重锚机制承载最新 `[BOARD]` / `[TEAM]` / `[TASKS]`（`plan` 更新绝不触发重锚，仅在既有重锚发生时顺带渲染于 `Current` 下方）。
+- 协作原语与成员动态状态块见 [`docs/TASK-MODEL.md`](TASK-MODEL.md)：`create_task` 正式派活（含 Boss 自建根单）、`update_task` 修订未结单任务契约、`plan` 全员 0～8 步三态自驱清单、`finish_task` 统一验收结单、`talk` 非阻塞纠偏与返工、`report` 向上汇报与交卷（`kind: "progress" | "blocker" | "done"`）。越级上报（`report({ to: "boss", text, kind? })`）默认给 reviewer / planner（`canEscalate`）；部门内普通 worker 仅在 `severity: "critical"` 且附非空 `reason` 时允许越级上报并抄送本部门部长。`kind: "progress"` 以 `[progress from <codename>] (… · 仍在执行中)` 非打断投递（上级空闲/等待时立即唤醒，不打断正在进行的回合），默认 `kind: "blocker"` 走高优打断。所有成员与 boss 统一共用 `LiveContext` 单块双层 `scope` / `lazyScope` 尾部重锚机制承载最新 `[BOARD]` / `[TEAM]` / `[TASKS]`：强一致字段（如成员自身任务/笔记、Boss 首建/告警/审批/外部 CLI 变更）立刻重锚，弱一致字段（如 Boss 自身工具变更、成员 `[TEAM]`/`[BOARD]` 广播）走压缩/TTL 搭便车 + 33 轮漂移上限兜底（`plan` 更新绝不触发重锚，仅在既有重锚发生时顺带渲染于 `Current` 下方）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。
 
 ## 层级
@@ -173,7 +173,7 @@ Current: t-abc1 [active · from user]
 
 ## 共享黑板与长驻成员上下文
 
-- `.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；连同个人笔记与共享事实统一由 `buildMemberState()` 注入成员的 `[STEWARD ACTIVE]` 动态状态块（`[BOARD]` / `[NOTES]` / `[FACTS]` / `[TASKS]`），经 `LiveContext` 尾部锚定并在慢变 scope 未变时跨轮原地冻结（不再向派活正文重复拼接 `<steward-*>` XML 标签；`/steward compact`、透明压缩或切分支后自动重锚）。
+- `.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；连同个人笔记与共享事实统一由 `buildMemberState()` 注入成员的 `[STEWARD ACTIVE]` 动态状态块（`[BOARD]` / `[NOTES]` / `[FACTS]` / `[TASKS]`），经 `LiveContext` 单块尾部锚定并采用统一的双层 `scope` / `lazyScope` 搭便车重锚策略：成员自身任务/笔记/角色部门变动立刻重锚，同事列表与全局黑板变动标脏后随压缩、4.5 分钟缓存 TTL 过期、下次强一致重锚或 33 轮漂移兜底刷新（不再向派活正文重复拼接 `<steward-*>` XML 标签，也不再因改黑板/招新人广播打断在途工具链缓存；`/steward compact`、显式压缩或切分支后自动重锚）。
 - `.pi/steward/notes/<name>.md`：交接笔记通过 `appendBoundedNote()` 写入，超过字符上限（默认 8000 字）时保留最新条目并裁切最早历史，防止多轮积累撑爆成员上下文。
 - `.pi/steward/map.md` 与 `facts.json`：代码骨架优先按 `git ls-files` 与广度优先（浅层源码优先于文档）生成并提取 TS/JS/Python/Rust 类与 `impl` 方法行号，在 `mergeWorktree()` 成功后自动刷新；成员完工写共享事实时同步采集 git 实测改动文件 `touchedFiles`（排除 Steward 状态目录）；`summarizeReceipt()` 兼容中英文及 Markdown 粗体要点行。
 

@@ -174,11 +174,11 @@ await check("task-model/reanchor：状态块单块重锚、run 内冻结保缓�
 		assert(out3.filter((m) => m.customType === "steward-context").length === 1, "重锚后旧块必须被删除，只留 1 个最新块");
 		assert(out3.at(-1)?.customType === "steward-context" && out3.at(-1).content.includes("t-2"), "新块必须落在最新尾部");
 
-		// boss 修改 board 自动广播给全员状态块，无需在 create_task 里重复传 board
+		// boss 修改 board 自动广播给全员状态块（不强推 reanchor，由成员侧 lazyScope 搭便车或下次派活同步），无需在 create_task 里重复传 board
 		runtime.writeBoard("黑板 v2：优先修 R38");
 		await new Promise((resolve) => setImmediate(resolve));
-		assert(pushed.some((p) => p.member === "w1" && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应自动同步给修复部成员");
-		assert(pushed.some((p) => p.member === "m_rev" && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应自动同步给审查部部长");
+		assert(pushed.some((p) => p.member === "w1" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应以非强重锚方式同步给修复部成员");
+		assert(pushed.some((p) => p.member === "m_rev" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应以非强重锚方式同步给审查部部长");
 
 		// 派活后 finish_task 移除任务并重锚为 idle 提示
 		const t = await runtime.createTask("w1", "修复 R38 palette 缓存");
@@ -1308,7 +1308,7 @@ await check("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态�
 		});
 		assert(pRes.ok && pRes.message === "Plan updated", `updatePlan 应成功并返回零 Token 回执：${JSON.stringify(pRes)}`);
 		const s2 = rt.stewardState();
-		assert(s2.scope === s1.scope, "更新 Plan 绝不能改变 scope 触发重锚");
+		assert(s2.scope === s1.scope && s2.lazyScope === s1.lazyScope, "更新 Plan 绝不能改变 scope 或 lazyScope 触发重锚");
 		assert(s2.state.includes("1/4 steps · 分步推进") && s2.state.includes("● 补齐 get_task"), `state 快照应携带树形结构：\n${s2.state}`);
 
 		// 3) 派一条带选填契约的成员工单，成员同步 Plan 后完工进入 pending_review：boss 状态块保持缓存稳定（不重锚）

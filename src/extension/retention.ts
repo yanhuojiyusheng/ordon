@@ -37,8 +37,16 @@ export interface LiveMessage {
 export interface FreshBlock {
 	/** 完整的那一块文本。 */
 	state: string;
-	/** 这块讲的是哪件事。scope 变了就重锚（换了任务、换了成败状态都算）。 */
+	/**
+	 * 强一致 scope：变化时**立即重锚**（例如成员自身任务/契约/笔记变动、Boss 审批态或空团队首建切换）。
+	 */
 	scope: string;
+	/**
+	 * 慢变/可搭便车 scope：变化时不立刻删旧块打穿缓存，而是保持原地冻结并标记 dirty，
+	 * 等待下一次免费窗口（显式压缩、原生 compact、切树、缓存 TTL 过期、强一致 `scope` 变更或显式 `reanchor`）
+	 * 顺带刷新；若从首次变脏起连续 `lazyReanchorTurns`（默认 33）次请求仍未搭上便车，则主动重锚 1 次。
+	 */
+	lazyScope?: string;
 	/**
 	 * 块里带了一次性提醒（必须让模型「这一轮」就看到）。块在一个 run 内是冻结的，
 	 * 所以这种提醒不能靠改文本，只能重锚一次。
@@ -56,12 +64,35 @@ export interface FreshBlock {
 	pinned?: boolean;
 }
 
+/** 慢变 `lazyScope` 变脏后，未遇免费窗口时主动重锚的默认兜底请求轮数。 */
+export const DEFAULT_LAZY_REANCHOR_TURNS = 33;
+/** 距上次请求空闲达到此阈值视为模型前缀缓存 TTL 已自然过期，可免费搭便车刷新脏块（默认 4.5 分钟）。 */
+export const DEFAULT_CACHE_TTL_MS = 270_000;
+
+export interface LiveContextOptions {
+	/** 自首次变脏起连续多少次请求未搭上免费窗口时主动重锚（默认 33；传 <= 1 等价立即重锚）。 */
+	lazyReanchorTurns?: number;
+	/** 距上次请求空闲超过多少毫秒视为缓存 TTL 已过期，可免费搭便车（默认 270_000；传 0 禁用 TTL 判定）。 */
+	cacheTtlMs?: number;
+	/** 时间源（默认 `Date.now`，便于单测注入虚拟时钟）。 */
+	now?: () => number;
+}
+
 interface Retained {
 	anchorIndex: number;
 	/** 块前面那条消息在锚定时的样子，用来判断历史有没有被改写。 */
 	anchorSnapshot: Snapshot;
 	state: string;
 	scope: string;
+	lazyScope: string;
+	/** 是否存在尚未刷新的慢变变更（`lazyScope` 漂移或静默 `PROMPT_DROP` 降级标记）。 */
+	lazyDirty: boolean;
+	/** 静默 `PROMPT_DROP` 导致的脏标记（不随 `lazyScope` 回到原值而自动清除）。 */
+	dropDirty: boolean;
+	/** 自首次变脏起已历经的请求轮数。 */
+	dirtyTurns: number;
+	/** 上次 `apply()` 调用时间戳，用于判定空闲是否已超缓存 TTL。 */
+	lastApplyAt: number;
 	/** 自当前锚点之后观察到的最大单轮输入 prompt token 数（用于兜底识别无工具/无标记的代理透明压缩）。 */
 	maxPromptTokens: number;
 }
@@ -70,8 +101,10 @@ interface SessionRetention {
 	retained: Retained | undefined;
 	/** 上次请求里每条基础消息的样子；任何更早的改写都会让整段作废。 */
 	baseSnapshots: Snapshot[];
-	/** 本次 apply 是否因历史改写/scope 变更/reanchor/透明压缩触发了重锚。 */
+	/** 本次 apply 是否因前置变化/reanchor/透明压缩/兜底刷新触发了重锚。 */
 	lastReanchored?: boolean;
+	/** 外部指令（如用户手敲 `/steward` 子命令）要求下一次请求立即重锚。 */
+	pendingReanchor?: boolean;
 }
 
 /** 超过这个长度的字符串只留长度 + 哈希。 */
@@ -260,12 +293,22 @@ function extractAssistantPromptTokens(message: unknown): number | undefined {
 	return promptTokens > 0 ? promptTokens : undefined;
 }
 
-/** 扫描锚点之后新增的消息，判定是否发生了第三方透明压缩。 */
-function detectExternalCompression(base: readonly unknown[], scanStart: number, retained: Retained): boolean {
+/**
+ * 扫描锚点之后新增的消息，判定是否发生了第三方透明压缩：
+ * - `"immediate"`：显式 `compress` 等压缩工具结果或 `📦 [ACP]` 标记 —— 当轮缓存本已重建，立刻免费搭便车重锚；
+ * - `"lazy"`：仅观测到上一轮 `usage` 的 prompt token 骤降（如 `bili_auto_fold` 滞后 1 轮感知）——
+ *   标为 `lazyDirty` 进入搭便车/33 轮兜底，避免刚建好的折叠后缓存紧接着被二次打穿。
+ */
+function detectExternalCompression(
+	base: readonly unknown[],
+	scanStart: number,
+	retained: Retained,
+): "none" | "immediate" | "lazy" {
+	let sawDrop = false;
 	for (let i = scanStart; i < base.length; i++) {
 		const message = base[i];
 		if (isExternalCompressionToolResult(message) || hasExternalCompressionMarker(message)) {
-			return true;
+			return "immediate";
 		}
 		const promptTokens = extractAssistantPromptTokens(message);
 		if (promptTokens !== undefined) {
@@ -274,12 +317,15 @@ function detectExternalCompression(base: readonly unknown[], scanStart: number, 
 				promptTokens <= retained.maxPromptTokens * PROMPT_DROP_RATIO &&
 				retained.maxPromptTokens - promptTokens >= PROMPT_DROP_MIN_DELTA
 			) {
-				return true;
+				// 将峰值同步到折叠后的新水位，避免后续正常回合反复触发骤降判定。
+				retained.maxPromptTokens = promptTokens;
+				sawDrop = true;
+			} else {
+				retained.maxPromptTokens = Math.max(retained.maxPromptTokens, promptTokens);
 			}
-			retained.maxPromptTokens = Math.max(retained.maxPromptTokens, promptTokens);
 		}
 	}
-	return false;
+	return sawDrop ? "lazy" : "none";
 }
 
 function makeLiveMessage(content: string): LiveMessage {
@@ -287,13 +333,29 @@ function makeLiveMessage(content: string): LiveMessage {
 }
 
 /**
- * 保留副本的管家。
+ * 保留副本的管家（双层 `scope` / `lazyScope` + 搭便车重锚 + 33 轮兜底）。
  *
  * 用法：`apply(sessionKey, base, fresh)`；`fresh` 为 null 表示「这一轮什么都不该注入」，
- * 顺手清掉保留副本。`agent_settled` 时调 `clear(sessionKey)` 让下一轮重新锚定。
+ * 顺手清掉保留副本。`session_compact` / `session_tree` 时调 `clear(sessionKey)`；
+ * 外部用户 CLI 命令改写状态时调 `requestReanchor(sessionKey)` 令下轮立即刷新。
  */
 export class LiveContext {
 	private readonly sessions = new Map<string, SessionRetention>();
+	private readonly lazyReanchorTurns: number;
+	private readonly cacheTtlMs: number;
+	private readonly now: () => number;
+
+	constructor(options: LiveContextOptions = {}) {
+		this.lazyReanchorTurns =
+			options.lazyReanchorTurns !== undefined && Number.isFinite(options.lazyReanchorTurns)
+				? Math.max(1, Math.floor(options.lazyReanchorTurns))
+				: DEFAULT_LAZY_REANCHOR_TURNS;
+		this.cacheTtlMs =
+			options.cacheTtlMs !== undefined && Number.isFinite(options.cacheTtlMs)
+				? Math.max(0, options.cacheTtlMs)
+				: DEFAULT_CACHE_TTL_MS;
+		this.now = options.now ?? Date.now;
+	}
 
 	/** 重放（或首次锚定）注入块，返回要交给模型的消息数组。 */
 	apply<T>(sessionKey: string, base: readonly T[], fresh: FreshBlock | null): Array<T | LiveMessage> {
@@ -302,9 +364,10 @@ export class LiveContext {
 			this.sessions.delete(sessionKey);
 			return [...base];
 		}
+		const nowMs = this.now();
 		let session = this.sessions.get(sessionKey);
 		if (!session) {
-			session = { retained: undefined, baseSnapshots: [], lastReanchored: false };
+			session = { retained: undefined, baseSnapshots: [], lastReanchored: false, pendingReanchor: false };
 			if (this.sessions.size >= MAX_TRACKED_SESSIONS) {
 				const oldest = this.sessions.keys().next();
 				if (!oldest.done) this.sessions.delete(oldest.value);
@@ -318,7 +381,12 @@ export class LiveContext {
 		};
 		const prevBaseLen = session.baseSnapshots.length;
 
-		// 换了任务 / 换了成败状态：旧块里的说法可能与新块冲突，直接作废。
+		// 外部用户命令请求立即刷新（例如 /steward hire/dept/pause）。
+		if (session.pendingReanchor) {
+			session.pendingReanchor = false;
+			reset();
+		}
+		// 强一致 scope 变化：立即作废并重锚。
 		if (session.retained !== undefined && session.retained.scope !== fresh.scope) reset();
 		// 历史为空时锚定的块会在真实历史到来后卡在最前面，先重置一次让它落到尾部。
 		// 钉在头部的块本来就在最前面，不适用。
@@ -345,15 +413,54 @@ export class LiveContext {
 			// 插在 0 位置前面没有调用可拆，只有中间插入才可能拆散。
 			else if (retained.anchorIndex > 0 && splitsToolBatch(base[retained.anchorIndex])) reset();
 		}
-		// 一次性提醒必须让模型「这一轮」看到，冻结的块做不到，只好重锚。
+		// 一次性提醒必须让模型「这一轮」就看到，冻结的块做不到，只好重锚。
 		if (fresh.reanchor === true) reset();
 
-		// 兼容第三方透明压缩插件（如 billion-context）：在宿主消息之外静默折叠旧范围时，
-		// baseSnapshots 本身不变，但新增消息里会出现压缩工具结果、ACP 成功标记或输入 token 骤降。
+		// 兼容第三方透明压缩插件（如 billion-context）：
+		// - Signal 1/2（显式 compress 结果或 [ACP] 标记）：当轮本就重建前缀，立刻免费搭便车重锚；
+		// - Signal 3（仅事后观测到 prompt token 骤降，如 bili_auto_fold）：降级为 lazyDirty，避免滞后 1 轮二次打穿缓存。
 		if (session.retained !== undefined) {
 			const scanStart = Math.max(prevBaseLen, session.retained.anchorIndex);
-			if (detectExternalCompression(base, scanStart, session.retained)) {
+			const compressionSignal = detectExternalCompression(base, scanStart, session.retained);
+			if (compressionSignal === "immediate") {
 				reset();
+			} else if (compressionSignal === "lazy") {
+				if (!session.retained.lazyDirty) {
+					session.retained.lazyDirty = true;
+					session.retained.dirtyTurns = 0;
+				}
+				session.retained.dropDirty = true;
+			}
+		}
+
+		// 慢变 lazyScope 搭便车重锚与 33 轮兜底：
+		// - 未变脏时保持原地冻结；
+		// - 变脏后优先等压缩 / TTL 自然过期（免费搭便车）或强一致 scope 变更顺带刷新；
+		// - 若连续 lazyReanchorTurns（默认 33）次请求仍未搭上便车，则主动重锚 1 次。
+		const nextLazyScope = fresh.lazyScope ?? "";
+		if (session.retained !== undefined) {
+			if (nextLazyScope !== session.retained.lazyScope) {
+				if (!session.retained.lazyDirty) {
+					session.retained.lazyDirty = true;
+					session.retained.dirtyTurns = 0;
+				}
+			} else if (session.retained.lazyDirty && !session.retained.dropDirty) {
+				// 慢变状态又回到了冻结块一致的值（例如 pause 后迅速 resume），无需重锚。
+				session.retained.lazyDirty = false;
+				session.retained.dirtyTurns = 0;
+			}
+
+			if (session.retained.lazyDirty) {
+				const idleMs = Math.max(0, nowMs - session.retained.lastApplyAt);
+				if (this.cacheTtlMs > 0 && idleMs >= this.cacheTtlMs) {
+					// 距上次请求已超缓存 TTL，前缀缓存本已自然冷却，顺手免费搭便车重锚。
+					reset();
+				} else {
+					session.retained.dirtyTurns += 1;
+					if (session.retained.dirtyTurns >= this.lazyReanchorTurns) {
+						reset();
+					}
+				}
 			}
 		}
 
@@ -369,8 +476,15 @@ export class LiveContext {
 				anchorSnapshot: slot === 0 ? null : (snapshots[slot - 1] ?? null),
 				state: fresh.state,
 				scope: fresh.scope,
+				lazyScope: nextLazyScope,
+				lazyDirty: false,
+				dropDirty: false,
+				dirtyTurns: 0,
+				lastApplyAt: nowMs,
 				maxPromptTokens: 0,
 			};
+		} else {
+			session.retained.lastApplyAt = nowMs;
 		}
 		const kept = session.retained;
 		const messages: Array<T | LiveMessage> = [...base];
@@ -378,12 +492,22 @@ export class LiveContext {
 		return messages;
 	}
 
+	/** 标记下一次 `apply()` 立即重锚（用于外部用户 CLI 修改状态，保留 `didReanchor` 遥测语义）。 */
+	requestReanchor(sessionKey?: string): void {
+		if (sessionKey === undefined) {
+			for (const session of this.sessions.values()) session.pendingReanchor = true;
+			return;
+		}
+		const session = this.sessions.get(sessionKey);
+		if (session) session.pendingReanchor = true;
+	}
+
 	/** 当前保留的块（调试/测试用）。 */
 	stateOf(sessionKey: string): string | undefined {
 		return this.sessions.get(sessionKey)?.retained?.state;
 	}
 
-	/** 最近一次 `apply()` 是否因前置变化/reanchor/透明压缩而重锚了状态块。 */
+	/** 最近一次 `apply()` 是否因前置变化/reanchor/透明压缩/兜底刷新而重锚了状态块。 */
 	didReanchor(sessionKey: string): boolean {
 		return this.sessions.get(sessionKey)?.lastReanchored === true;
 	}

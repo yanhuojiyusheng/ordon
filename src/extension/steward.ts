@@ -191,6 +191,8 @@ export interface StewardCommandDeps {
 	openCost?(tab?: CostTab): boolean;
 	/** 把计划状态记录到当前会话分支。 */
 	writePlanEntry?(entry: PlanEntry): void;
+	/** 用户通过 `/steward` 子命令直接改写外部状态时通知 Boss 下轮立即重锚。 */
+	onExternalStateChange?(): void;
 }
 
 /**
@@ -231,6 +233,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			runtime.focusOn(undefined);
 			runtime.setTask(task);
 			deps.writePlanEntry?.({ task });
+			deps.onExternalStateChange?.();
 			ui.enter(task);
 			return;
 		}
@@ -239,6 +242,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const task = restText || undefined;
 			runtime.setTask(task);
 			deps.writePlanEntry?.({ task });
+			deps.onExternalStateChange?.();
 			ui.enter(task);
 			return;
 		}
@@ -272,9 +276,11 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "dept":
 			await handleDeptCommand(rest, deps);
+			deps.onExternalStateChange?.();
 			return;
 		case "recall":
 			await handleRecallCommand(rest, restText, deps);
+			deps.onExternalStateChange?.();
 			return;
 		case "hire": {
 			if (!rest[0]) {
@@ -292,6 +298,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const result = await runtime.hire(inputs);
+			if (result.ok) deps.onExternalStateChange?.();
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
@@ -305,6 +312,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "wipe":
 		case "reset":
 			await handleClearCommand(rest, deps);
+			deps.onExternalStateChange?.();
 			return;
 		case "worktree":
 			await handleWorktreeCommand(rest, deps);
@@ -366,6 +374,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			}
 			deps.onPause?.();
 			const result = await runtime.pauseWork(restText || undefined);
+			if (result.ok) deps.onExternalStateChange?.();
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
@@ -375,6 +384,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const result = await runtime.resumeWork();
+			if (result.ok) deps.onExternalStateChange?.();
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
@@ -408,6 +418,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const result = await runtime.fire(rest.filter((r) => !r.startsWith("--")));
+			if (result.ok) deps.onExternalStateChange?.();
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
@@ -838,6 +849,7 @@ export default function (pi: ExtensionAPI) {
 					return ensureCost().open(ctx, tab);
 				},
 				writePlanEntry: (entry) => writePlanEntry(pi, entry),
+				onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 			});
 		},
 	});
@@ -892,8 +904,9 @@ export default function (pi: ExtensionAPI) {
 	 * 隐藏状态块（仿 pi-goal-x 的 one block / one position）。
 	 *
 	 * 块在首次锚定于历史尾部后保持原地冻结，跨轮继续复用以保住 GPT/OpenAI 前缀缓存；
-	 * 仅在慢变 scope 变化（编制/计划/黑板/目标/审批）、卡死告警（reanchor）或历史改写
-	 * （`session_compact` / `session_tree`）时删老块并在新尾部重锚。
+	 * 强一致 scope（首建切换/审批/卡死告警/结单）与外部 `/steward` 命令（`requestReanchor`）立刻重锚，
+	 * 弱一致 lazyScope（Boss 自身工具引发的编制/黑板/根单/暂停变更）在显式压缩、TTL 过期、
+	 * 历史改写（`session_compact` / `session_tree`）或首次漂移后满 33 轮时搭便车/兜底重锚。
 	 */
 	const live = new LiveContext();
 	const sessionKey = (ctx: { sessionManager?: { getSessionId?: () => string } }): string => {

@@ -84,6 +84,7 @@ export function checkMemberWait(input: {
 export interface MemberContextBlock {
 	state: string;
 	scope: string;
+	lazyScope?: string;
 	reanchor?: boolean;
 }
 

@@ -1586,8 +1586,8 @@ await check("pause / resume：暂停保存任务与 worktree 状态、不动 idl
 		assert(!waitBlocked.allowed && waitBlocked.reason.includes("已暂停"), `暂停期间 wait 应被拒绝：${JSON.stringify(waitBlocked)}`);
 		const bossPaused = runtime.stewardState();
 		assert(
-			bossPaused && bossPaused.state.includes("paused=yes") && bossPaused.scope !== bossBefore?.scope,
-			`暂停后 boss 状态块应标明 paused=yes 并变更 scope：${JSON.stringify(bossPaused)}`,
+			bossPaused && bossPaused.state.includes("paused=yes") && bossPaused.lazyScope !== bossBefore?.lazyScope,
+			`暂停后 boss 状态块应标明 paused=yes 并变更 lazyScope：${JSON.stringify(bossPaused)}`,
 		);
 
 		// 2) 调用 resumeWork：仅唤醒 w1 与 r1（reanchor=true 清除旧块并在尾部重新注入），w2 零唤醒保持 idle。
@@ -1632,7 +1632,7 @@ await check("pause / resume：暂停保存任务与 worktree 状态、不动 idl
 		}
 
 		const bossResumed = runtime.stewardState();
-		assert(bossResumed && !bossResumed.state.includes("paused=yes") && bossResumed.scope !== bossPaused.scope, "恢复后 boss 状态块应切回活跃态");
+		assert(bossResumed && !bossResumed.state.includes("paused=yes") && bossResumed.lazyScope !== bossPaused.lazyScope, "恢复后 boss 状态块应切回活跃态");
 		runtime.stop();
 
 		// 3) 生命周期门闩（FIFO）：pause 与 resume 进同一条串行队列，后到者必须等前一个落定才开跑。

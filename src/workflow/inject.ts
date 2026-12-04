@@ -45,10 +45,11 @@ export interface InjectInput {
 	pausedReason?: string;
 }
 
-/** 块 + 它属于哪个 scope（scope 变就重锚）。 */
+/** 块 + 它属于哪个 scope（`scope` 变立刻重锚，`lazyScope` 变走搭便车与 33 轮兜底）。 */
 export interface StewardState {
 	state: string;
 	scope: string;
+	lazyScope?: string;
 	reanchor?: boolean;
 	pinned?: boolean;
 }
@@ -281,20 +282,27 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		.sort((a, b) => a.name.localeCompare(b.name))
 		.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}`)
 		.join(",");
-	// 注意：bossTasks 中的 plan 字段绝不进入 scope，日常调用 plan 零重锚保缓存；仅在重锚时顺带渲染。
+	// 强一致 scope：仅空团队首建切换（0 ↔ N）、审批状态切换、卡死告警与收尾终态会立刻重锚；
+	// 其余由 Boss 自身工具触发的编制/黑板/根任务/暂停变化（tool_result 已在上下文尾部）归入 lazyScope，
+	// 走压缩/TTL 免费搭便车 + 33 轮兜底（plan 更新仍不进入任一 scope）。
 	const scope = [
-		input.paused ? "paused" : "active",
+		members.length === 0 ? "empty" : "has-team",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
+		input.approval ?? "-",
+		input.finished ? "finished" : "open",
+	].join("|");
+	const lazyScope = [
+		input.paused ? "paused" : "active",
 		rosterSig,
 		shortHash(board),
 		bossTasks.length === 0 ? shortHash(taskText) : "",
 		bossTasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
-		input.approval ?? "-",
 	].join("|");
 
 	return {
 		state: lines.join("\n"),
 		scope,
+		lazyScope,
 		...(stalled.length > 0 ? { reanchor: true } : {}),
 	};
 }
@@ -465,19 +473,25 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 
 	lines.push(formatMemberTasks(tasks));
 
-	// facts 不进 scope：别的成员完工写 facts 时不打断本成员正在跑的缓存前缀，下次接新单/重锚时自然带入最新 facts。
+	// 成员侧双层 scope：
+	// - 强一致 scope：自身角色/部门、个人交接笔记、自身工单（新派活/update_task/结单）变化时立刻重锚；
+	// - 慢变 lazyScope：同事名单（[TEAM]）与全局黑板（[BOARD]）变化走搭便车 + 33 轮兜底，避免 Boss 招人或写黑板把在途成员的缓存集体打穿；
+	// - facts 与 plan 不进任一 scope，下次重锚时顺带刷新。
 	const scope = [
 		member.role,
 		dept,
-		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}`).join(","),
-		shortHash(board),
 		shortHash(notes),
 		tasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
+	].join("|");
+	const lazyScope = [
+		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}`).join(","),
+		shortHash(board),
 	].join("|");
 
 	return {
 		state: lines.join("\n"),
 		scope,
+		lazyScope,
 		...(input.reanchor ? { reanchor: true } : {}),
 	};
 }

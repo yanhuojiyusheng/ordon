@@ -360,18 +360,90 @@ await check("保留：兼容第三方透明压缩（billion-context 工具回执
 	const afterMarker = liveMarker.apply("k", withCompressMarker, { state: "M2", scope: "s1" });
 	assert(afterMarker.at(-1)?.content === "M2", "代理输出 📦 [ACP] 压缩标记后应立即重锚到尾部");
 
-	// 4) 无工具名、无标记的静默代理折叠兜底：同锚点后 prompt token 从 50k 骤降到 18k 时自动重锚，普通小幅波动或 error 回复不误触。
-	const liveDrop = new LiveContext();
-	liveDrop.apply("k", [msg(1)], { state: "D1", scope: "s1" });
+	// 4) 无工具名、无标记的静默代理折叠（Signal 3）：折叠已发生在上一轮内部，当轮不立即重锚（防刚重建的折叠缓存被二次击穿），
+	//    而是刷新 maxPromptTokens 基线并标记 lazyDirty，走搭便车（显式压缩 / TTL / 强 scope 变更）或到达漂移上限后重锚。
+	const liveDrop = new LiveContext({ lazyReanchorTurns: 3 });
+	liveDrop.apply("k", [msg(1)], { state: "D1", scope: "s1", lazyScope: "l1" });
 	const peakMsgs = [msg(1), assistantUsage(2, 5_000, 45_000)];
-	assert(liveDrop.apply("k", peakMsgs, { state: "D1-NEW", scope: "s1" })[1]?.content === "D1", "首次建立 50k 峰值时不重锚");
+	assert(liveDrop.apply("k", peakMsgs, { state: "D1-NEW", scope: "s1", lazyScope: "l1" })[1]?.content === "D1", "首次建立 50k 峰值时不重锚");
 	const smallJitter = [...peakMsgs, assistantUsage(3, 5_000, 42_000)];
-	assert(liveDrop.apply("k", smallJitter, { state: "D1-NEW", scope: "s1" })[1]?.content === "D1", "正常 cache 波动（50k→47k）不应误重锚");
+	assert(liveDrop.apply("k", smallJitter, { state: "D1-NEW", scope: "s1", lazyScope: "l1" })[1]?.content === "D1", "正常 cache 波动（50k→47k）不应误重锚");
 	const errorZero = [...smallJitter, assistantUsage(4, 0, 0, { stopReason: "error" })];
-	assert(liveDrop.apply("k", errorZero, { state: "D1-NEW", scope: "s1" })[1]?.content === "D1", "失败回合 0 token 不应误判骤降");
+	assert(liveDrop.apply("k", errorZero, { state: "D1-NEW", scope: "s1", lazyScope: "l1" })[1]?.content === "D1", "失败回合 0 token 不应误判骤降");
 	const droppedMsgs = [...errorZero, assistantUsage(5, 4_000, 14_000)];
-	const afterDrop = liveDrop.apply("k", droppedMsgs, { state: "D2", scope: "s1" });
-	assert(afterDrop.at(-1)?.content === "D2", "prompt token 骤降（50k → 18k）应兜底触发重锚到尾部");
+	const afterDrop1 = liveDrop.apply("k", droppedMsgs, { state: "D2", scope: "s1", lazyScope: "l1" });
+	assert(afterDrop1[1]?.content === "D1" && liveDrop.didReanchor("k") === false, "prompt token 骤降（50k → 18k）当轮应降级为 lazyDirty 而非立刻二次击穿");
+	const afterDrop2 = liveDrop.apply("k", [...droppedMsgs, msg(6)], { state: "D2", scope: "s1", lazyScope: "l1" });
+	assert(afterDrop2[1]?.content === "D1" && liveDrop.didReanchor("k") === false, "漂移第 2 轮仍应保持冻结等待便车");
+	const afterDrop3 = liveDrop.apply("k", [...droppedMsgs, msg(6), msg(7)], { state: "D2", scope: "s1", lazyScope: "l1" });
+	assert(afterDrop3.at(-1)?.content === "D2" && liveDrop.didReanchor("k") === true, "到达漂移上限（第 3 轮）后应主动重锚到尾部");
+});
+
+await check("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TTL 过期刷新与外部 requestReanchor", async () => {
+	const { DEFAULT_CACHE_TTL_MS, DEFAULT_LAZY_REANCHOR_TURNS, LiveContext: RetentionLiveContext } = await load("extension/retention.js");
+	assert(DEFAULT_LAZY_REANCHOR_TURNS === 33, `默认漂移兜底上限应为 33 轮，实际 ${DEFAULT_LAZY_REANCHOR_TURNS}`);
+	assert(DEFAULT_CACHE_TTL_MS === 270_000, `默认缓存 TTL 应为 270000ms（4.5 分钟），实际 ${DEFAULT_CACHE_TTL_MS}`);
+
+	// 1) lazyScope 变更在漂移上限前原地冻结，第 33 轮（从首次漂移起算）主动重锚一次。
+	let fakeNow = 1_000_000;
+	const liveCap = new RetentionLiveContext({ now: () => fakeNow });
+	let hist = [msg(1)];
+	liveCap.apply("s", hist, { state: "B0", scope: "S1", lazyScope: "L0" });
+	assert(liveCap.didReanchor("s") === false, "首次注入为冷锚而非重锚");
+	// 先跑 10 轮干净请求，验证不提前消耗漂移计数
+	for (let i = 0; i < 10; i++) {
+		fakeNow += 5_000;
+		hist = [...hist, msg(10 + i)];
+		const out = liveCap.apply("s", hist, { state: "B0", scope: "S1", lazyScope: "L0" });
+		assert(out[1]?.content === "B0" && liveCap.didReanchor("s") === false, "干净回合不应消耗漂移计数");
+	}
+	// 从首次 lazyScope 变化起算：第 1..32 轮全部冻结，第 33 轮主动重锚
+	for (let turn = 1; turn < DEFAULT_LAZY_REANCHOR_TURNS; turn++) {
+		fakeNow += 5_000;
+		hist = [...hist, msg(100 + turn)];
+		const out = liveCap.apply("s", hist, { state: `B-${turn}`, scope: "S1", lazyScope: "L1" });
+		assert(out[1]?.content === "B0" && liveCap.didReanchor("s") === false, `漂移第 ${turn} 轮应继续冻结保缓存`);
+	}
+	fakeNow += 5_000;
+	hist = [...hist, msg(200)];
+	const flushed = liveCap.apply("s", hist, { state: "B-33", scope: "S1", lazyScope: "L1" });
+	assert(flushed.at(-1)?.content === "B-33" && liveCap.didReanchor("s") === true, "首次漂移后满 33 轮应主动重锚到最新尾部");
+	assert(flushed.filter((m) => m.customType === "steward-context").length === 1, "重锚后上下文始终只保留 1 份状态块");
+
+	// 2) 重锚前 lazyScope 改回与已锚定值一致时，自动清除脏标且零重锚。
+	let revNow = 2_000_000;
+	const liveRevert = new RetentionLiveContext({ lazyReanchorTurns: 3, now: () => revNow });
+	liveRevert.apply("r", [msg(1)], { state: "R0", scope: "S1", lazyScope: "L0" });
+	revNow += 1_000;
+	liveRevert.apply("r", [msg(1), msg(2)], { state: "R1", scope: "S1", lazyScope: "L1" });
+	revNow += 1_000;
+	liveRevert.apply("r", [msg(1), msg(2), msg(3)], { state: "R0", scope: "S1", lazyScope: "L0" });
+	revNow += 1_000;
+	const afterRevert = liveRevert.apply("r", [msg(1), msg(2), msg(3), msg(4)], { state: "R0", scope: "S1", lazyScope: "L0" });
+	assert(afterRevert[1]?.content === "R0" && liveRevert.didReanchor("r") === false, "lazyScope 恢复一致后应清脏，不再触发兜底重锚");
+
+	// 3) 缓存 TTL 自然过期（空闲 >= 4.5 分钟）：仅在 lazyDirty 时搭便车重锚；干净状态不白白重锚。
+	let ttlNow = 3_000_000;
+	const liveTtl = new RetentionLiveContext({ now: () => ttlNow });
+	liveTtl.apply("t", [msg(1)], { state: "T0", scope: "S1", lazyScope: "L0" });
+	ttlNow += DEFAULT_CACHE_TTL_MS + 1_000;
+	const cleanAfterTtl = liveTtl.apply("t", [msg(1), msg(2)], { state: "T0-NOOP", scope: "S1", lazyScope: "L0" });
+	assert(cleanAfterTtl[1]?.content === "T0" && liveTtl.didReanchor("t") === false, "无漂移时即使超过 TTL 也不应多余重锚");
+	ttlNow += 1_000;
+	liveTtl.apply("t", [msg(1), msg(2), msg(3)], { state: "T1", scope: "S1", lazyScope: "L1" });
+	assert(liveTtl.didReanchor("t") === false, "短间隔内 lazyScope 变脏应先原地冻结");
+	ttlNow += DEFAULT_CACHE_TTL_MS;
+	const dirtyAfterTtl = liveTtl.apply("t", [msg(1), msg(2), msg(3), msg(4)], { state: "T1", scope: "S1", lazyScope: "L1" });
+	assert(dirtyAfterTtl.at(-1)?.content === "T1" && liveTtl.didReanchor("t") === true, "脏状态下空闲满 TTL 应借势搭便车重锚");
+
+	// 4) 外部 CLI 变更通过 requestReanchor() 强制下一轮立刻重锚（如用户执行 /steward hire 或 /steward pause）。
+	const liveExt = new RetentionLiveContext();
+	liveExt.apply("ext", [msg(1)], { state: "E0", scope: "S1", lazyScope: "L0" });
+	liveExt.requestReanchor("ext");
+	const extOut = liveExt.apply("ext", [msg(1), msg(2)], { state: "E1", scope: "S1", lazyScope: "L1" });
+	assert(extOut.at(-1)?.content === "E1" && liveExt.didReanchor("ext") === true, "requestReanchor 后下一轮应立刻重锚到尾部");
+	const extFollow = liveExt.apply("ext", [msg(1), msg(2), msg(3)], { state: "E1", scope: "S1", lazyScope: "L1" });
+	assert(extFollow[2]?.content === "E1" && liveExt.didReanchor("ext") === false, "requestReanchor 消费一次后应恢复原地冻结");
 });
 
 await check("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化不破坏 scope 与跨轮缓存前缀", async () => {
@@ -418,7 +490,29 @@ await check("缓存：状态块默认尾部锚定，成员实时态与 bossState
 	assert(turn2[3]?.content === first.state, "成员状态变化与跨轮时应继续重放原冻结块");
 	assert(turn2.at(-1)?.id === 4, "新消息跟在锚点之后");
 
-	// 成员侧：bossState、同事状态/工单、facts 变化不击穿成员 scope；本成员自己的任务或黑板变化才改 scope。
+	// Boss 侧双层切分：已有团队下改黑板或再招人不改变强一致 scope，仅改变 lazyScope；空团队 0↔N 与审批态变更改变强一致 scope。
+	const bossBoardChanged = buildStewardState({
+		task: "修错字",
+		team,
+		statuses: [],
+		planned: true,
+		tasks,
+		board: "新全局黑板",
+	});
+	assert(
+		bossBoardChanged?.scope === first.scope && bossBoardChanged?.lazyScope !== first.lazyScope,
+		"Boss 修改黑板应只改 lazyScope（走搭便车 + 33 轮兜底），不改强一致 scope",
+	);
+	const bossEmptyTeam = buildStewardState({
+		task: "修错字",
+		team: { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} },
+		statuses: [],
+		planned: false,
+	});
+	assert(bossEmptyTeam?.scope !== first.scope, "Boss 空团队 ↔ 已有团队切换必须改变强一致 scope");
+
+	// 成员侧：bossState、同事状态/工单、facts 变化不改任何指纹；黑板或同事编制变化仅改 lazyScope（不打断在途工具链缓存）；
+	// 本成员自己的任务或交接笔记变化才改强一致 scope 立刻重锚。
 	const mBase = buildMemberState({
 		member: team.members.w1,
 		team,
@@ -437,7 +531,10 @@ await check("缓存：状态块默认尾部锚定，成员实时态与 bossState
 		facts: "[老周 · t-0] 完成\n[老周 · t-2] 新事实",
 		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
 	});
-	assert(mBase.scope === mPeerChanged.scope, "bossState、同事状态与 facts 变化不应改变成员 scope");
+	assert(
+		mBase.scope === mPeerChanged.scope && mBase.lazyScope === mPeerChanged.lazyScope,
+		"bossState、同事状态与 facts 变化不应改变成员 scope 或 lazyScope",
+	);
 	assert(!mBase.state.includes("boss: idle") && !mBase.state.includes("t-m1"), `成员 [TEAM] 不应含 boss 实时态或同事工单：\n${mBase.state}`);
 	const mBoardChanged = buildMemberState({
 		member: team.members.w1,
@@ -446,7 +543,49 @@ await check("缓存：状态块默认尾部锚定，成员实时态与 bossState
 		board: "基线 B",
 		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
 	});
-	assert(mBoardChanged.scope !== mBase.scope, "黑板变化应触发成员 scope 变化");
+	assert(
+		mBoardChanged.scope === mBase.scope && mBoardChanged.lazyScope !== mBase.lazyScope,
+		"黑板变化应仅改变成员 lazyScope（走搭便车 + 33 轮兜底），不直接击穿强一致 scope",
+	);
+	const teamWithNewPeer = {
+		...team,
+		departments: [{ name: "docs", manager: "m1", members: ["m1", "w1", "w2"] }],
+		members: {
+			...team.members,
+			w2: { name: "w2", codename: "小满", role: "reviewer", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
+		},
+	};
+	const mRosterChanged = buildMemberState({
+		member: team.members.w1,
+		team: teamWithNewPeer,
+		statuses: [],
+		board: "基线 A",
+		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
+	});
+	assert(
+		mRosterChanged.scope === mBase.scope && mRosterChanged.lazyScope !== mBase.lazyScope,
+		"同部门招新人（[TEAM] 变化）应仅改变成员 lazyScope，不打断在途缓存",
+	);
+	const mTaskChanged = buildMemberState({
+		member: team.members.w1,
+		team,
+		statuses: [],
+		board: "基线 A",
+		tasks: [
+			{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" },
+			{ taskId: "t-2", assigner: "boss", assignerLabel: "boss", state: "queued", text: "补单测" },
+		],
+	});
+	assert(mTaskChanged.scope !== mBase.scope, "成员自身任务变更必须立刻改变强一致 scope");
+	const mNotesChanged = buildMemberState({
+		member: team.members.w1,
+		team,
+		statuses: [],
+		board: "基线 A",
+		notes: "新增交接注意事项",
+		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
+	});
+	assert(mNotesChanged.scope !== mBase.scope, "成员个人交接笔记变更必须立刻改变强一致 scope");
 
 	// 发生卡死告警时，立即重锚到最新尾部。
 	const stalled = buildStewardState({

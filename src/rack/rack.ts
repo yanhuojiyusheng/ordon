@@ -123,6 +123,7 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 	return {
 		state: rec.state,
 		scope: rec.scope,
+		...(typeof rec.lazyScope === "string" ? { lazyScope: rec.lazyScope } : {}),
 		...(rec.reanchor === true ? { reanchor: true } : {}),
 	};
 }
@@ -135,9 +136,13 @@ function createMemberContextExtension(name: string, generation: number) {
 			const fresh = memberContexts.get(name) ?? null;
 			const messages = memberLive.apply(name, event.messages, fresh);
 			trace.onContext(event.messages, memberLive.didReanchor(name));
-			// reanchor 是一次性信号：首次消费后立刻复位，避免同一 run 内后续工具轮重复重锚破坏缓存。
+			// reanchor 是一次性信号：首次消费后立刻复位，同时保留 lazyScope 避免下轮误判变脏。
 			if (fresh?.reanchor) {
-				memberContexts.set(name, { state: fresh.state, scope: fresh.scope });
+				memberContexts.set(name, {
+					state: fresh.state,
+					scope: fresh.scope,
+					...(fresh.lazyScope !== undefined ? { lazyScope: fresh.lazyScope } : {}),
+				});
 			}
 			return { messages };
 		});

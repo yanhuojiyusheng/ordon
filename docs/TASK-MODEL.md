@@ -26,5 +26,17 @@ boss 与所有成员共用 `LiveContext`（[retention.ts](../src/extension/reten
     - **部长**：`boss` + 本部门全员 + 其他所有部门的部长；
     - **部门内普通成员**：`boss` + 本部门全员；
     - **直属 boss 成员**：`boss` + 其他直属成员 + 所有部门的部长。
-  - **重锚时机**：`LiveContext` 在慢变 scope 未变时跨轮原地冻结（`agent_settled` 与日常 `plan` 更新均不触发重锚），仅在新增/修订/结单任务、`board.md` 或个人笔记变更、团队编制增删、卡死告警、压缩或切换分支时，删除旧位置老块并在最新消息之后插入新块，死守 GPT/OpenAI 前缀缓存。
+  - **双层 `scope` / `lazyScope` 搭便车重锚与 33 轮漂移上限**（全员统一，[retention.ts](../src/extension/retention.ts)）：
+    - **单块约束**：上下文里始终严格只保留 1 份 `[STEWARD ACTIVE]` 块（绝不追加多块污染无压缩场景的历史），仅在需要刷新时删除旧位置老块并在最新消息之后插入新块。
+    - **为何分层**：在 GPT/OpenAI 等严格整段前缀缓存后端上，修改或删除历史中已锚定的状态块会击穿整段对话缓存（退回仅命中系统提示词 + 工具定义）。而 Boss 自身发起的工具变更（`create_task` / `finish_task` / `hire` / `board` / `pause` 等）已天然位于对话尾部的 `tool_call` / `tool_result` 中；成员在执行工具链中途也不应因 Boss 招新人或改全局黑板而被广播击穿缓存。
+    - **全员双层字段划分**：
+
+      | 角色 | `scope`（强一致：立刻重锚） | `lazyScope`（弱一致：搭便车 + 33 轮兜底） | 永不触发重锚（顺带渲染） |
+      | --- | --- | --- | --- |
+      | **Boss** | 空团队首建切换（`empty ↔ has-team`）、卡死告警（`stall`）、雇佣审批态（`approval`）、结单态（`finished`），以及用户外部 `/steward` 命令变更（经 `live.requestReanchor()`） | Boss 自身工具可感知的慢变字段：暂停态（`paused`）、已有团队后的编制变更（`roster`）、`board.md`、任务标题与自身根单（`bossTasks`） | `plan`、`facts`、成员实时忙闲 |
+      | **非 boss 成员** | 自身角色/部门（`role`/`dept`）、个人交接笔记（`notes`）、自身任务表（`tasks`：派活、`update_task`、状态变更、`finish_task`） | 同事列表（`[TEAM]`）与全局黑板（`[BOARD]`）——改黑板/招新人广播不再强推 `reanchor`，等下一次派活或便车窗口同步 | `plan`、`facts`、同事与 boss 实时态 |
+
+    - **搭便车窗口（`lazyDirty` 时零成本顺带刷新）**：一旦出现显式 `compress` 工具回执（Signal 1）、`📦 [ACP]` 压缩标记（Signal 2）、Pi 原生 `session_compact` / 切分支 `session_tree`、任意强一致 `scope` 变更、显式 `reanchor: true` / `requestReanchor()`，或距上次请求空闲超过缓存 TTL（`DEFAULT_CACHE_TTL_MS = 270_000`，即 4.5 分钟自然失效窗口），立刻借势重锚并清零漂移计数。
+    - **33 轮漂移兜底（`DEFAULT_LAZY_REANCHOR_TURNS = 33`）**：从**首次出现 `lazyScope` 漂移的回合**开始计请求次数（`dirtyTurns`）；若连续 33 次 LLM 请求都未搭上任何便车窗口，第 33 轮主动重锚一次，确保长对话不滞留过期状态块。若重锚前 `lazyScope` 改回与已锚定值一致（且非折叠脏标），自动清除脏标、零重锚。
+    - **静默折叠防二次击穿（Signal 3 降级）**：第三方透明折叠（如 `bili_auto_fold`）发生在上一次请求内部、下一轮才经 `promptTokens` 骤降观测到；若当轮立刻重锚会刚重建完折叠缓存就再击穿一次。因此 Signal 3 不再当轮硬重锚，而是同步刷新 `maxPromptTokens` 基线并挂 `lazyDirty`（`dropDirty = true`），并入搭便车 + 33 轮兜底路径（显式 `compress` 与 `📦 [ACP]` 仍当轮搭便车重锚）。
   - 派活时不再向正文重复拼接 `board`、`notes` 或 `facts`，由状态块直接读取最新状态。

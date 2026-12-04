@@ -413,10 +413,14 @@ await check("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [
 		assert(!closed.isError, `结掉 A 应成功：${JSON.stringify(closed)}`);
 		const p2 = await plan.execute("p2", { steps: steps("B") }, undefined, undefined, ctx);
 		assert(!p2.isError && p2.details?.taskId === idB, `结掉 A 后省略 taskId 的 plan 应切到 B：${JSON.stringify(p2.details)}`);
+		// Boss 自身根单变更落入 lazyScope：当轮未搭上压缩/TTL 便车时继续原地冻结保缓存；触发压缩便车后重锚出最新 B。
+		const frozen = await liveBlock();
+		assert(frozen.includes(`Current: ${idA}`), `未到便车窗口时应继续原地冻结旧块保缓存：\n${frozen}`);
+		await handlers.get("session_compact")({}, ctx);
 		const block2 = await liveBlock();
 		assert(
 			block2.includes(`Current: ${idB}`) && block2.includes("B-定位") && !block2.includes("A-"),
-			`结掉 A 后状态块应把 B 显示为 Current 并只带 B 的步骤：\n${block2}`,
+			`结掉 A 后重锚的状态块应把 B 显示为 Current 并只带 B 的步骤：\n${block2}`,
 		);
 	} finally {
 		await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
