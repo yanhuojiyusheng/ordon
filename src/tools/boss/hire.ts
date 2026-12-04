@@ -13,7 +13,7 @@ const parameters = Type.Object({
 			department: Type.Optional(
 				Type.String({
 					description:
-						"常驻部门名（跨任务保留，如 docs / core）。部门成员由部长管理，部长可派活给本部门成员或其他在岗部长；留空 = 直属 boss。进一个新部门时这一批里必须带 role: \"manager\" 的部长，否则整批被拒",
+						"常驻部门名（跨任务保留，如 docs / core）。部门成员由部长管理，部长可派活给本部门成员或其他在岗部长；留空 = 直属 boss。进一个还不存在的新部门时，要么单人先落位等后续补任部长，要么同批带一名 role: \"manager\" 的部长，否则整批被拒",
 				}),
 			),
 			persona: Type.Optional(

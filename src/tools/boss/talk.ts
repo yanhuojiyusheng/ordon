@@ -5,7 +5,7 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	target: Type.String({ description: "对话对象成员名（name 或 codename）；boss 可以 talk 团队中的所有人" }),
-	text: Type.String({ description: "要说的话（提醒、追问、沟通细节或打回修改意见）" }),
+	text: Type.String({ description: "要说的话（提醒、追问、沟通细节或打回修改意见；若对方有多个任务且含隔离 worktree，打回返工请在正文中写明目标 taskId）" }),
 });
 
 type TalkDetails =
@@ -21,6 +21,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		promptSnippet: "向任意成员发送非阻塞对话/提醒/打回意见（不建工单，立刻唤醒）。",
 		promptGuidelines: [
 			"talk 只用于对话、追问、提醒或打回修改；正式派活建工单请用 create_task。",
+			"打回返工时，若目标成员名下有多个待跟进任务且含隔离 worktree，务必在 text 中写明具体 taskId（单次 talk 勿同时返工多个隔离任务）。",
 			"boss 可以 talk 团队里的所有人。",
 		],
 		parameters,

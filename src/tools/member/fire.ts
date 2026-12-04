@@ -3,14 +3,14 @@ import { Type } from "typebox";
 import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	names: Type.Array(Type.String(), { description: "要开除的成员名" }),
+	names: Type.Array(Type.String(), { description: "要暂离（开除）的本部门普通成员名" }),
 });
 
 export function createFireTool(generation: number, emit: EmitMemberEvent) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "fire",
 		label: "Fire",
-		description: "开除本部门的成员（用成员名，可一次多个）。",
+		description: "暂离（开除）本部门的普通成员（用成员名，可一次多个）：立即停活并归档现场，30 分钟内可由 boss 召回；同名重招将开启新代次会话。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("fire");

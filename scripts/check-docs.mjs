@@ -110,6 +110,14 @@ check("H1：文档里的 reviewer/manager 工具表与 ROLE_TOOLS 一致（都�
 		assert(line.includes('"bash"'), `ROLE_TOOLS.${role} 里没有 bash（文档说保留 bash 跑测试）`);
 		assert(!line.includes('"write"') && !line.includes('"edit"'), `ROLE_TOOLS.${role} 竟然给了 write/edit`);
 	}
+	for (const role of ["manager", "worker", "reviewer", "planner"]) {
+		const line = protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
+		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} 应当包含 get_task`);
+		for (const [label, doc] of [["README", readme], ["DESIGN", design]]) {
+			const row = doc.split("\n").find((ln) => new RegExp(`^\\|\\s*${role}\\b`).test(ln)) ?? "";
+			assert(row.includes("get_task"), `${label} 的 ${role} 角色工具表漏了 get_task`);
+		}
+	}
 });
 
 // M6/M7：花名册的并发语义要在文档里说明，否则「为什么还留着 revision/tombstones」没人知道。
@@ -150,13 +158,18 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(/const record: ToolCallRecord = event;/.test(steward), "钩子里不许用 `as` 硬转事件（字段名改了要编译不过）");
 	assert(/shellGate\(command: string \| undefined, sandbox = sandboxAvailable\(this\.cwd\)\)/.test(runtimeSrc), "shellGate 签名要对得上");
 	assert(!/if \(isReadOnlyCommand\(command\)\) return \{ allow: true \};\n\t\tif \(!sandbox\)/.test(runtimeSrc), "shellGate 不能把白名单当快速通道（白名单只在无沙箱时降级）");
-	// 注入块示例：README 与 DESIGN 都不能再写成 <team>/<next> 的旧形状。
+	// 注入块示例与默认委派口径：README 与 DESIGN 都不能再写成 <team>/<next> 或旧 XML/talk 门禁。
+	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md", "src/prompts/rules/boss.md"]) {
+		assert(read(file).includes("默认委派"), `${file} 要统一写清「默认委派」原则`);
+	}
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		const text = read(file);
 		for (const rule of ["必须组建团队", "boss 可以亲自执行"]) {
 			assert(text.includes(rule), `${file} 要写清「${rule}」`);
 		}
 		assert(!/<team>/i.test(text) && !/<next>/i.test(text), `${file} 的注入块示例不能还用 <team>/<next>（代码输出的是 [TEAM]/[BOARD]/[NOW]）`);
+		assert(!/composeMemberContext\(\)/.test(text), `${file} 不能再把旧 XML 去重写成现行注入机制`);
+		assert(!/hire\s*\/\s*talk\s*(?:被硬拦|直接返回|同样被拦|仍然被拦)/.test(text), `${file} 草案期拦截的是 hire / create_task，不是 talk`);
 		assert(/\[NOW\]/.test(text) && /\[TEAM\]/.test(text), `${file} 的注入块示例要写成代码真正的分段`);
 	}
 	for (const word of ["只读命令", "isReadOnlyCommand", "shellGate", "bwrap"]) {
@@ -409,11 +422,18 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 		assert(text.includes("淡色预览"), `${label} 要说明成员输出预览`);
 	}
 	const bossRules = read("src/prompts/rules/boss.md");
+	const managerRules = read("src/prompts/rules/manager.md");
 	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(bossRules.includes("常驻部门"), "boss 提示词要写部门是常驻部门");
+	assert(bossRules.includes("写明目标 `taskId`") && managerRules.includes("写明目标 `taskId`"), "boss 与 manager 提示词要提醒隔离多任务返工写明 taskId");
 	const hireTool = read("src/tools/boss/hire.ts");
 	assert(!/分组名，按任务内容起/.test(hireTool), "hire 工具描述不该再把部门说成分组名");
 	assert(/常驻部门名/.test(hireTool), "hire 的 department 描述要写常驻部门");
+	assert(!read("src/tools/boss/fire.ts").includes("同名再招可以续上"), "fire 工具描述不能违背 H3 代次隔离");
+	const costAgents = read("src/tui/cost/AGENTS.md");
+	assert(costAgents.includes("中文代号") && costAgents.includes("5 个页签"), "src/tui/cost/AGENTS.md 要说明 5 页签与中文代号显示口径");
+	const viewDoc = read("docs/VIEW.md");
+	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板与 timeline.jsonl 持久化");
 });
 
 // 结案表要被 README 指到，否则没人知道它在。

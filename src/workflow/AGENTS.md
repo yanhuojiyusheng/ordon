@@ -12,10 +12,11 @@
 - [worktree.ts](worktree.ts) 管并行写任务的隔离和验收。创建时保存任务编号、基线分支和提交，重启后按磁盘索引与 Git 工作树恢复。预览和自动提交过滤项目内的 Steward 状态目录，分支历史已含这些目录的改动时保留工作树。合并前核对主目录分支，发生冲突时保留现场。`runtime.ts` 对同一成员串行派活，等 rack 确认成员退出隔离目录后才允许合并或丢弃。
 - [handover.ts](handover.ts) 管部长空缺期间的收件箱：`vacate()` 记下谁离任、`push()` 按部门落盘（`handover.json`）、`readHandover()` 按到达顺序读出待交接消息，`acknowledgeHandover()` 在 rack 确认消息已写入成员会话后逐条清除。补任、召回及项目恢复会尝试投递积压。
 - [suspend.ts](suspend.ts) 管暂离归档：`collectArchive()` 把「停下时手上的活」（running / 排队 / 已出报告 + 摘要）写成 `archive/<name>-<时间>.md`，解散部门时另写整部门清单；召回依据是同名快照 `team.recalls`（30 分钟按实际时间算，随项目保存，逾期 `expireRecalls()` 落进 `team.archived`）。
-- [plan.ts](plan.ts) 校验和渲染计划草案。[plan-state.ts](plan-state.ts) 维护草案阶段与状态注入。[inject.ts](inject.ts) 组装注入 boss 与成员会话的 `[STEWARD ACTIVE]` 动态状态块（成员块按角色裁剪 `[TEAM]` 并承载最新 `[BOARD]` 与 `[TASKS]`，不含 `[PLAN]`）。
-- [report.ts](report.ts) 生成任务编号、拼接交接与黑板上下文（及 `<steward-facts>`）、抽取紧凑回执摘要，并渲染任务报告。
-- [facts.ts](facts.ts) 在任务结算时抽取并持久化已完成事实（`facts.json`），供同任务并行或后续派活自动共享，新任务启动或 worktree 丢弃/合并时同步维护。
-- [brief.ts](brief.ts) 组装 `talk` 的结构化派活契约与目标符号轮廓。[repo-map.ts](repo-map.ts) 生成本地免费仓库骨架（`map.md`）与目标文件符号轮廓。
+- [plan.ts](plan.ts) 校验和渲染计划草案。[plan-state.ts](plan-state.ts) 维护草案阶段与状态注入。[readonly.ts](readonly.ts) 提供草案期只读命令严格白名单与 Linux `bwrap` 只读沙箱包装。[inject.ts](inject.ts) 组装注入 boss 与成员会话的 `[STEWARD ACTIVE]` 动态状态块（成员块按角色裁剪 `[TEAM]` 并直接承载最新 `[BOARD]`、`[NOTES]`、`[FACTS]` 与 `[TASKS]`，不含 `[PLAN]`）。
+- [task-store.ts](task-store.ts) 的 `TaskStore` 管理 `.pi/steward/tasks.json`（v2）统一任务账本与在途运行快照，跨进程加锁读写并兼容迁移旧账本。[task-journal.ts](task-journal.ts) 提供原前台会话未完成派活的恢复判断，关闭 Pi 时暂停任务，用户说「继续」后在原会话恢复。[task-history.ts](task-history.ts) 以独立短锁追加并自动压缩 `.pi/steward/logs/task-history.jsonl` 结单历史。
+- [wait-barrier.ts](wait-barrier.ts) 管理 `wait({ mode: "all" })` 汇聚屏障与 1 小时兜底唤醒。[followup-batch.ts](followup-batch.ts) 暂存运行中上级的非紧急 `followUp`，满 5 条立即合并转 `steer`，否则在本轮结束时一次送达。
+- [report.ts](report.ts) 生成任务编号、控长写入交接笔记（`appendBoundedNote`）、抽取紧凑回执摘要并渲染任务报告（旧 XML 拼接函数仅作兼容导出）。[facts.ts](facts.ts) 在任务结算时抽取并持久化已完成事实（`facts.json`），新任务启动或 worktree 丢弃/合并时同步维护。
+- [brief.ts](brief.ts) 组装 `create_task` 的结构化派活契约、文件边界重叠检测与目标符号轮廓。[repo-map.ts](repo-map.ts) 生成本地免费仓库骨架（`map.md`）与目标文件符号轮廓。
 - [worktree-coordinator.ts](worktree-coordinator.ts) 协调并行写任务的隔离锁、目录切换与验收合并。
-- [task-journal.ts](task-journal.ts) 记录原前台会话的未完成任务、派活顺序和已分配目录。`runtime.ts` 在关闭 Pi 时暂停任务，用户说「继续」后在原会话恢复。
-- [status.ts](status.ts) 处理 rack 事件和成员状态。实时文本和工具详情留在内存，状态落盘经 `redactStatus`；进程重启 `hydrate()` 时从各成员 session 文件（`sessions/<name>.jsonl`；名字与代次同形时是 `sessions/<name>/<代次>.jsonl`）尾部仅往内存恢复最近输出与单行预览（工具调用只还原工具名，不回写 `status/*.json`）。
+- [metrics.ts](metrics.ts) 记录每任务结算指标（`logs/metrics.jsonl`）并生成纯文本成本摘要。[token-trace.ts](token-trace.ts) 持久化并聚合脱敏的回合级 Token 消耗、缓存失配与压缩税追踪（`logs/token-trace.jsonl`）。
+- [status.ts](status.ts) 处理 rack 事件和成员状态（含跨重启/暂停累计活跃时长）。实时文本和工具详情留在内存，状态落盘经 `redactStatus`；进程重启 `hydrate()` 时从各成员 session 文件（`sessions/<name>.jsonl`；名字与代次同形时是 `sessions/<name>/<代次>.jsonl`）尾部仅往内存恢复最近输出与单行预览（工具调用只还原工具名，不回写 `status/*.json`）。

@@ -10,5 +10,5 @@
 | [workflow/](workflow/AGENTS.md) | 编排计划确认、雇佣、派活、回执、运行状态和任务 worktree。 |
 | [team/](team/AGENTS.md) | 管理成员名册、角色与部门数据、雇佣审批及操作权限。 |
 | [rack/](rack/AGENTS.md) | 管理执行成员会话的子进程，以及与前台的通信协议。 |
-| [tui/](tui/AGENTS.md) | 处理终端输入、确认对话框、任务面板和成员日志。 |
-| [project/](project/AGENTS.md) | 定义用户项目的状态文件布局与配置。 |
+| [tui/](tui/AGENTS.md) | 处理终端输入、确认弹窗、状态面板，以及 `/steward view` 和 `/steward cost` 全屏视图。 |
+| [project/](project/AGENTS.md) | 定义用户项目的状态文件布局、跨进程锁、配置合并与临时目录清理。 |

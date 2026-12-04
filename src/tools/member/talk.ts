@@ -4,7 +4,7 @@ import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails
 
 const parameters = Type.Object({
 	target: Type.String({ description: "对话对象名（name、codename，或在允许时填 \"boss\"）" }),
-	text: Type.String({ description: "要发送的对话内容（提醒、沟通细节、追问或打回修改意见）" }),
+	text: Type.String({ description: "要发送的对话内容（提醒、沟通细节、追问或打回修改意见；打回含隔离 worktree 的多任务成员时请在正文中写明目标 taskId）" }),
 });
 
 function talkDocsFor(role: string | undefined, department: string | undefined): {
@@ -20,6 +20,7 @@ function talkDocsFor(role: string | undefined, department: string | undefined): 
 			promptSnippet: "向 boss、本部门成员或其他部门部长发送非阻塞对话（不建工单）。",
 			promptGuidelines: [
 				"talk 只用于日常沟通、提醒、协作确认或打回修改；需要追踪交付与验收的正式派活请用 create_task。",
+				"打回下属返工时，若对方名下有多个待跟进任务且含隔离 worktree，务必在 text 中写明具体 taskId（单次 talk 勿同时返工多个隔离任务）。",
 				"可 talk 范围：boss、本部门全员、其他部门现任部长。",
 			],
 		};
