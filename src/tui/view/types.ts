@@ -37,6 +37,8 @@ export interface ViewMessage {
 	taskId?: string;
 	/** 已脱敏与裁切的单行摘要。 */
 	summary: string;
+	/** 卡片覆盖气泡与 `r` 键重放保留的扩展单行摘要（仅长于 `summary` 时写入）。 */
+	detail?: string;
 	department?: string;
 }
 

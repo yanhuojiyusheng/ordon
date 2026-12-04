@@ -363,7 +363,7 @@ function drawCardMessageOverlay(
 ): void {
 	if (h <= 0 || w <= 0) return;
 	const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
-	const bodyText = bubble.text ?? bubble.msg.summary;
+	const bodyText = bubble.text ?? bubble.msg.detail ?? bubble.msg.summary;
 	const kindText = messageKindLabel(bubble.msg.kind, bubble.msg.ok);
 	const taskSuffix = bubble.msg.taskId ? ` (${bubble.msg.taskId})` : "";
 
@@ -546,7 +546,7 @@ function drawMemberCard(
 			canvas.drawText(
 				x + 2,
 				y + 1,
-				activeBubble.text ?? activeBubble.msg.summary,
+				activeBubble.text ?? activeBubble.msg.detail ?? activeBubble.msg.summary,
 				palette.style("text"),
 				Math.max(1, w - 2),
 				true,
@@ -1015,7 +1015,7 @@ function drawTimeline(
 		const tag = `[${messageKindLabel(msg.kind, msg.ok)}] `;
 		x += canvas.drawText(x, y, tag, vis.style, maxX - x, false, palette.ascii);
 
-		const body = `${msg.taskId ? `${msg.taskId} ` : ""}${msg.summary}`;
+		const body = `${msg.taskId ? `${msg.taskId} ` : ""}${msg.detail ?? msg.summary}`;
 		const bodyStyle: CellStyle = msg.kind === "system" ? palette.systemStyle() : isCursor ? palette.style("text", { bold: true }) : palette.style("muted");
 		canvas.drawText(x, y, body, bodyStyle, maxX - x, true, palette.ascii);
 	}

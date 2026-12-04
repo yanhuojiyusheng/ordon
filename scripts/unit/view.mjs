@@ -1127,3 +1127,56 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		comp.dispose();
 	}
 });
+
+await check("view/replay-bubble：按 r 重放与 timeline 重启恢复保留扩展正文，填满卡片可用行而非提前在 60 列省略", () => {
+	const { paths } = freshProject("view-replay-bubble");
+	const longBody =
+		"已完成根因排查并验证全链路逻辑，先补充第一段核验说明确保超六十列后仍继续保留完整语境，" +
+		"【中段核验标记】继续补充第三行与第四行的详细校验记录覆盖边界条件与并发恢复，" +
+		"【尾段核验标记】最终全部单测与文档检查全数通过待你验收确认。";
+	assert(visibleWidth(longBody) > 220, "构造测试正文应足够长以跨越 60 列并占满 4~5 行宽卡");
+
+	const feed1 = new ViewFeed();
+	feed1.attachTimeline(paths.timeline);
+	const pushed = feed1.pushMessage({
+		from: "w1_1",
+		fromLabel: "阿岩",
+		to: "boss",
+		toLabel: "boss",
+		kind: "report",
+		taskId: "T-88",
+		summary: longBody,
+		ts: 1000,
+	});
+	assert(!pushed.summary.includes("【中段核验标记】"), "短 summary 仍保持 ~60 列紧凑口径");
+	assert(pushed.detail?.includes("【尾段核验标记】"), `detail 应完整保留长正文：${pushed.detail}`);
+
+	// 模拟重启恢复 timeline 后触发 r 键重放。
+	const feed2 = new ViewFeed();
+	feed2.attachTimeline(paths.timeline);
+	const restored = feed2.allMessages();
+	assert(restored.length === 1 && restored[0].detail?.includes("【尾段核验标记】"), "重启从 timeline.jsonl 恢复时应保留 detail");
+
+	const source = makeSnapshotSource(makeTeamFixture(1, 2));
+	const fakeTui = { terminal: { rows: 40, columns: 140 }, requestRender() {} };
+	const comp = new StewardViewComponent(
+		fakeTui,
+		fakeTheme("dark"),
+		feed2,
+		{
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0.2, tokens: 8000 }),
+			getViewConfig: () => ({ motion: "off", ascii: false }),
+		},
+		[],
+		() => {},
+	);
+	try {
+		comp.handleInput("r");
+		const plain = comp.render(140).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(plain.includes("【中段核验标记】") && plain.includes("【尾段核验标记】"), `按 r 重放后卡片内应完整展示多行而非在 60 列两行截断：\n${plain}`);
+	} finally {
+		comp.dispose();
+	}
+});

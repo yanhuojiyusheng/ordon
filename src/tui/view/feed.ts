@@ -18,7 +18,7 @@ const MAX_MESSAGES = 500;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
 const BUBBLE_TTL_MS = 3_200;
-const BUBBLE_TEXT_MAX_COLS = 300;
+const BUBBLE_TEXT_MAX_COLS = 420;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
@@ -451,6 +451,8 @@ export class ViewFeed {
 		ts?: number;
 	}): ViewMessage {
 		const ts = input.ts ?? Date.now();
+		const summary = summarizeMessage(input.summary);
+		const detail = summarizeMessage(input.summary, BUBBLE_TEXT_MAX_COLS);
 		const msg: ViewMessage = {
 			id: `m-${this.nextMsgId++}`,
 			ts,
@@ -461,7 +463,8 @@ export class ViewFeed {
 			kind: input.kind,
 			...(input.ok !== undefined ? { ok: input.ok } : {}),
 			...(input.taskId ? { taskId: input.taskId } : {}),
-			summary: summarizeMessage(input.summary),
+			summary,
+			...(detail && detail !== summary ? { detail } : {}),
 			...(input.department ? { department: input.department } : {}),
 		};
 		this.messages.push(msg);
@@ -476,7 +479,7 @@ export class ViewFeed {
 				// 流水线落盘失败不影响主流程与内存展示。
 			}
 		}
-		const bubbleText = summarizeMessage(input.summary, BUBBLE_TEXT_MAX_COLS);
+		const bubbleText = detail || summary;
 		this.bubbles.set(msg.to, {
 			msg,
 			...(bubbleText ? { text: bubbleText } : {}),
@@ -582,7 +585,12 @@ export class ViewFeed {
 
 	/** 重放一条历史消息时同步点亮目标卡片的约 3 秒整卡消息覆盖。 */
 	triggerBubble(msg: ViewMessage, now = Date.now()): void {
-		this.bubbles.set(msg.to, { msg, text: msg.summary, expiresAt: now + BUBBLE_TTL_MS });
+		const text = msg.detail ?? msg.summary;
+		this.bubbles.set(msg.to, {
+			msg,
+			...(text ? { text } : {}),
+			expiresAt: now + BUBBLE_TTL_MS,
+		});
 		this.notify();
 	}
 
@@ -635,6 +643,11 @@ function parseTimelineMessage(line: string): ViewMessage | undefined {
 		if (typeof raw.from !== "string" || typeof raw.to !== "string" || typeof raw.summary !== "string") return undefined;
 		const kind = raw.kind as ViewMessageKind;
 		if (!VALID_MESSAGE_KINDS.has(kind)) return undefined;
+		const summary = summarizeMessage(raw.summary);
+		const detail =
+			typeof raw.detail === "string" && raw.detail
+				? summarizeMessage(raw.detail, BUBBLE_TEXT_MAX_COLS)
+				: summarizeMessage(raw.summary, BUBBLE_TEXT_MAX_COLS);
 		return {
 			id: raw.id,
 			ts: raw.ts,
@@ -645,7 +658,8 @@ function parseTimelineMessage(line: string): ViewMessage | undefined {
 			kind,
 			...(typeof raw.ok === "boolean" ? { ok: raw.ok } : {}),
 			...(typeof raw.taskId === "string" && raw.taskId ? { taskId: raw.taskId } : {}),
-			summary: summarizeMessage(raw.summary),
+			summary,
+			...(detail && detail !== summary ? { detail } : {}),
 			...(typeof raw.department === "string" && raw.department ? { department: raw.department } : {}),
 		};
 	} catch {
