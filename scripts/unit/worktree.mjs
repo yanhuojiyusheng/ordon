@@ -16,6 +16,7 @@ import {
 	createServer,
 } from "node:http";
 import {
+	dirname,
 	join,
 } from "node:path";
 import {
@@ -646,7 +647,7 @@ await check("worktree：本次冲突时如实说明隔离目录已提交 steward
 	}
 });
 
-await check("worktree：拒绝错分支合并，建树重试保留原 checkout", () => {
+await check("worktree：拒绝错分支合并，建树重试保留原 checkout", async () => {
 	const dir = freshRepo("wt-wrong-branch");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-branch" });
@@ -700,6 +701,104 @@ await check("worktree：拒绝错分支合并，建树重试保留原 checkout",
 			const staleRec = wt.createWorktree({ root: rollbackDir, taskId: staleId });
 			assert(existsSync(staleRec.path), "清掉 stale 分支后重试应成功");
 			wt.removeWorktree(staleRec, { force: true });
+
+			// 建树期间的 git 子进程不能攥着 state 锁：否则另一前台会话结单时
+			// acquireProjectLock(timeout:0) 立刻抛 ProjectBusyError，用户看到的是「请稍后重试」（R-22）。
+			const lockfreeDir = freshRepo("wt-lockfree");
+			const probeOut = `${lockfreeDir}-lockfree-probe`;
+			const lockHook = join(lockfreeDir, ".git", "hooks", "post-checkout");
+			try {
+				// post-checkout 正好落在「建树中途」：让另一个进程趁这个窗口去抢 state 锁，结果写进 probeOut。
+				writeFileSync(
+					lockHook,
+					[
+						"#!/bin/sh",
+						`node --input-type=module -e "import { writeFileSync } from 'node:fs'; const [mod, lock, out] = process.argv.slice(1); const { acquireProjectLock } = await import(mod); try { const release = acquireProjectLock(lock, 'exclusive'); release(); writeFileSync(out, 'free'); } catch (error) { writeFileSync(out, error.constructor?.name ?? error.name); }" "${pathToFileURL(join(buildDir, "project/lock.js")).href}" "${join(stewardPaths(lockfreeDir).locks, "state.sqlite")}" "${probeOut}"`,
+						"exit 0",
+						"",
+					].join("\n"),
+				);
+				chmodSync(lockHook, 0o755);
+				const lockfreeRec = wt.createWorktree({ root: lockfreeDir, taskId: "t-lockfree" });
+				assert(existsSync(lockfreeRec.path), "建树本身应成功");
+				const probe = existsSync(probeOut) ? readFileSync(probeOut, "utf8") : "missing";
+				assert(probe === "free", `建树期间不得占着 state 锁，另一个进程拿到的是 ${probe}`);
+				assert(wt.loadWorktrees(lockfreeDir).length === 1, "登记仍应落盘");
+				wt.removeWorktree(lockfreeRec, { force: true });
+			} finally {
+				rmSync(lockfreeDir, { recursive: true, force: true });
+				rmSync(probeOut, { force: true });
+			}
+
+			// 同 taskId 并发建树：只能有一个成功，另一个必须被「已有待验收 worktree」挡住（锁外建树也不得削弱互斥）。
+			const raceDir = freshRepo("wt-race");
+			try {
+				const script = `import { createWorktree } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/worktree.js")).href)}; try { const r = createWorktree({ root: process.argv[1], taskId: "t-race" }); console.log(JSON.stringify({ ok: true, path: r.path })); } catch (error) { console.log(JSON.stringify({ ok: false, message: error.message })); }`;
+				const run = () =>
+					new Promise((resolve, reject) => {
+						const child = spawn(process.execPath, ["--input-type=module", "-e", script, raceDir], { stdio: ["ignore", "pipe", "pipe"] });
+						let out = "";
+						child.stdout.on("data", (chunk) => {
+							out += chunk;
+						});
+						child.on("error", reject);
+						child.on("close", () => {
+							try {
+								resolve(JSON.parse(out.trim()));
+							} catch {
+								reject(new Error(`子进程输出不是 JSON：${out}`));
+							}
+						});
+					});
+				const results = await Promise.all([run(), run()]);
+				const winners = results.filter((r) => r.ok);
+				assert(winners.length === 1, `同 taskId 并发建树只能成功一个：${JSON.stringify(results)}`);
+				const loser = results.find((r) => !r.ok);
+				assert(loser.message.includes("已有待验收 worktree"), `落败方必须报已有待验收 worktree：${loser.message}`);
+				assert(existsSync(winners[0].path), "落败方不得删掉赢家刚建好的 checkout");
+				const raceRecord = wt.loadWorktrees(raceDir)[0];
+				assert(raceRecord !== undefined, "赢家的登记仍应落盘");
+				wt.removeWorktree(raceRecord, { force: true });
+			} finally {
+				rmSync(raceDir, { recursive: true, force: true });
+			}
+
+			// 占位文件的生命周期：持有者活着就挡住并点出 .claim 路径；持有者被 kill 留下的死 pid 不能永久占住 taskId。
+			const claimDir = freshRepo("wt-claim");
+			try {
+				const claimPath = `${wt.worktreePath(claimDir, "t-claim")}.claim`;
+				mkdirSync(dirname(claimPath), { recursive: true });
+				const blockedBy = (taskId) => {
+					try {
+						wt.createWorktree({ root: claimDir, taskId });
+						return "";
+					} catch (error) {
+						return error.message;
+					}
+				};
+				// 空内容 = 持有者刚 `open(wx)` 还没写 pid：宽限窗口内一律当活占位，既不能抢也不能删。
+				writeFileSync(claimPath, "");
+				const emptyBlocked = blockedBy("t-claim");
+				assert(emptyBlocked.includes("已有待验收 worktree") && emptyBlocked.includes(".claim"), `空内容的活占位必须挡住：${emptyBlocked || "（没报错）"}`);
+				assert(existsSync(claimPath), "输方不得删掉别人的占位文件");
+				writeFileSync(claimPath, String(process.pid));
+				const blocked = blockedBy("t-claim");
+				assert(blocked.includes("已有待验收 worktree") && blocked.includes(".claim"), `活着的持有者必须挡住并在报错里点出占位文件：${blocked || "（没报错）"}`);
+				const dying = spawn(process.execPath, ["-e", ""]);
+				const deadPid = dying.pid;
+				await new Promise((resolve) => dying.on("close", resolve));
+				writeFileSync(claimPath, String(deadPid));
+				const rebuilt = wt.createWorktree({ root: claimDir, taskId: "t-claim" });
+				assert(existsSync(rebuilt.path), "陈旧占位（死 pid）不得永久占住 taskId，应能重新建树");
+				// 占位文件是建树期的临时件，扫盘兜底不得把它当孤儿目录收成幽灵记录。
+				writeFileSync(claimPath, String(process.pid));
+				const listed = wt.loadWorktrees(claimDir);
+				assert(!listed.some((record) => record.taskId === "t-claim.claim" || record.path.endsWith(".claim")), `扫盘不得收录 .claim：${listed.map((record) => record.taskId).join(",")}`);
+				rmSync(claimPath, { force: true });
+				wt.removeWorktree(rebuilt, { force: true });
+			} finally {
+				rmSync(claimDir, { recursive: true, force: true });
+			}
 		} finally {
 			rmSync(rollbackDir, { recursive: true, force: true });
 		}
@@ -2735,3 +2834,4 @@ await check("worktree：隔离目录内硬拦 git stash（含链式/选项/子 s
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+

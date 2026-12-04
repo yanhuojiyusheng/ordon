@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
@@ -358,6 +358,8 @@ export function loadWorktrees(dir: string): WorktreeRecord[] {
 		const worktreesDir = join(state, "worktrees");
 		if (!existsSync(worktreesDir)) continue;
 		for (const entry of readdirSync(worktreesDir)) {
+			// `.claim` 是建树期间的占位文件，不是目录也不是记录：当孤儿目录收录会变成 taskId `t-x.claim` 的幽灵记录。
+			if (entry.endsWith(".claim")) continue;
 			const path = join(worktreesDir, entry);
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);
@@ -388,6 +390,66 @@ function rollbackFailedWorktreeAdd(root: string, branch: string, path: string, s
 	if (tip.ok && tip.stdout === start) git(root, ["branch", "-D", branch]);
 }
 
+/** 占位文件内容暂不可解析（持有者刚 open 还没写）时的宽限：这段窗口内一律视为存活，绝不删。 */
+const CLAIM_PARSE_GRACE_MS = 5_000;
+
+/**
+ * 占位文件互斥：同 taskId 的并发建树只允许一个进程走到 `git worktree add`。
+ * `wx` 创建是原子的，输方当场出局；占位里写持有者 pid，进程被 kill 留下的残骸靠 `kill(pid, 0)` 判活。
+ * 判活要留宽限：`open(wx)` 与写入 pid 之间有一瞬是空文件，此刻读到的「不可解析」不能当成陈旧。
+ */
+function claimWorktree(path: string): boolean {
+	const claim = `${path}.claim`;
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		try {
+			writeFileSync(claim, String(process.pid), { flag: "wx" });
+			return true;
+		} catch (error) {
+			if ((error as { code?: string }).code !== "EEXIST") throw error;
+			const verdict = claimVerdict(claim);
+			if (verdict === "live") return false;
+			if (verdict === "gone") continue;
+			rmSync(claim, { force: true });
+		}
+	}
+	return false;
+}
+
+function claimVerdict(claim: string): "live" | "stale" | "gone" {
+	let raw: string;
+	let mtimeMs: number;
+	try {
+		raw = readFileSync(claim, "utf8").trim();
+		mtimeMs = statSync(claim).mtimeMs;
+	} catch (error) {
+		// 正被持有者回收：不删不猜，直接再抢一次。
+		if ((error as { code?: string }).code === "ENOENT") return "gone";
+		throw error;
+	}
+	const owner = Number.parseInt(raw, 10);
+	if (Number.isFinite(owner) && owner > 0) return processAlive(owner) ? "live" : "stale";
+	return Date.now() - mtimeMs > CLAIM_PARSE_GRACE_MS ? "stale" : "live";
+}
+
+/** 只删自己写进去的占位：finally 里绝不能清掉别人刚抢到的 claim。 */
+function releaseClaim(path: string): void {
+	const claim = `${path}.claim`;
+	try {
+		if (readFileSync(claim, "utf8").trim() === String(process.pid)) rmSync(claim, { force: true });
+	} catch {
+		// 已被回收或已换手：无需清理。
+	}
+}
+
+function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as { code?: string }).code === "EPERM";
+	}
+}
+
 /** 建一份隔离 checkout，记录实际起点。已有目录/登记时直接拒绝；add 失败时回滚半成品。 */
 export function createWorktree(input: {
 	root: string;
@@ -399,34 +461,51 @@ export function createWorktree(input: {
 	assigner?: string;
 }): WorktreeRecord {
 	const repo = repoRoot(input.root) ?? input.root;
+	const path = worktreePath(repo, input.taskId);
+	const branch = worktreeBranch(input.taskId);
+	// `git worktree add` 要 checkout 整份仓库，慢起来没上限：这些 git 子进程（含建目录）全放在 lock 外。
+	// 持有 state 锁期间跑 git，另一个前台会话的结单会在 acquireProjectLock(timeout:0) 上立刻抛
+	// ProjectBusyError，用户看到的就是「无法写入任务账本…请稍后重试」且窗口无上限。
+	// 锁内只保留占用复核与登记落盘，两者都是微秒级的本地读写。
+	const base = currentBranch(repo);
+	if (!base) throw new Error("detached HEAD：没有分支可作基线，无法隔离");
+	if (!input.allowDirty && isDirty(repo)) {
+		throw new Error("主目录有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）");
+	}
+	// 明显的重复先快速失败，省掉一次 checkout；抢占并发仍由锁内二次复核兜底。
+	if (existsSync(path) || existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
+	const start = git(repo, ["rev-parse", "--verify", "HEAD"], false).stdout;
+	mkdirSync(dirname(path), { recursive: true });
+	if (!claimWorktree(path)) throw new Error(`已有待验收 worktree：${path}（占位文件：${path}.claim）`);
+	let added: ReturnType<typeof git>;
+	try {
+		added = git(repo, ["worktree", "add", "-b", branch, path, start]);
+	} finally {
+		releaseClaim(path);
+	}
+	if (!added.ok) {
+		const failure = `${added.stderr}${added.stdout}`;
+		// 失败信息点名了这个路径：说明目录是别人的现场（git 只在成功时才给我们建目录），不能替它回滚。
+		if (failure.includes(path)) throw new Error(`已有待验收 worktree：${path}`);
+		rollbackFailedWorktreeAdd(repo, branch, path, start);
+		throw new Error(`建 worktree 失败：${failure || path}`);
+	}
+	const record: WorktreeRecord = {
+		taskId: input.taskId,
+		root: repo,
+		path,
+		branch,
+		base,
+		baseCommit: start,
+		createdAt: Date.now(),
+		...(input.owner !== undefined ? { owner: input.owner } : {}),
+		...(input.department !== undefined ? { department: input.department } : {}),
+		...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
+	};
 	return withStateLock(stewardPaths(repo), () => {
-		const base = currentBranch(repo);
-		if (!base) throw new Error("detached HEAD：没有分支可作基线，无法隔离");
-		if (!input.allowDirty && isDirty(repo)) {
-			throw new Error("主目录有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）");
-		}
-		const path = worktreePath(repo, input.taskId);
-		const branch = worktreeBranch(input.taskId);
-		if (existsSync(path) || existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
-		const start = git(repo, ["rev-parse", "--verify", "HEAD"], false).stdout;
-		mkdirSync(dirname(path), { recursive: true });
-		const added = git(repo, ["worktree", "add", "-b", branch, path, start]);
-		if (!added.ok) {
-			rollbackFailedWorktreeAdd(repo, branch, path, start);
-			throw new Error(`建 worktree 失败：${added.stderr || added.stdout || path}`);
-		}
-		const record: WorktreeRecord = {
-			taskId: input.taskId,
-			root: repo,
-			path,
-			branch,
-			base,
-			baseCommit: start,
-			createdAt: Date.now(),
-			...(input.owner !== undefined ? { owner: input.owner } : {}),
-			...(input.department !== undefined ? { department: input.department } : {}),
-			...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
-		};
+		// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
+		// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
+		if (existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
 		writeJsonAtomic(recordFile(path), record);
 		return record;
 	});
