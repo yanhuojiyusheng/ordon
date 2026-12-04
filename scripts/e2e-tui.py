@@ -3,7 +3,8 @@
 
 用法：
     python3 scripts/e2e-tui.py            # 临时目录里跑，跑完保留现场并打印路径
-    python3 scripts/e2e-tui.py --keep DIR # 指定工作目录
+    python3 scripts/e2e-tui.py --keep DIR # 在 DIR 下的全新子目录里跑，不碰 DIR 自身文件
+    python3 scripts/e2e-tui.py --selfcheck # 只跑离线确定性探针（不启 tmux/pi，不调用模型）
 
 为什么用 tmux 而不是裸 pty：
   裸 pty 只能拿到「终端写入了什么」，退出模式后重绘的画面会混在历史输出里，
@@ -20,10 +21,12 @@
      故探针先记下按下那一刻状态条右侧是「esc 中断」还是「esc 退出」，再按
   6. 退出后任务继续跑完：报告 status: done
   7. 报告以 `[report/done from <codename>]`（历史为 `[reply from …]`）回到 boss 对话（不是内部 name）
-  8. README 里的错字被改掉
+  8. README 演示文件的错字被改掉，且运行目录之外的 README 一个字节没动
+     （不需要模型凭证的判据可单独跑：`python3 scripts/e2e-tui.py --selfcheck`）
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -52,6 +55,36 @@ def strip_ansi(raw: str) -> str:
 
 
 TMUX_SESSION = f"steward-e2e-{uuid.uuid4().hex[:12]}"
+
+# `--keep` 与临时目录共用同一份演示现场：一个带错字的小 README。
+DEMO_README = "# demo\n\nhelo wrld\n"
+
+
+def seed_workdir(cwd: str) -> tuple[bool, str]:
+    """在全新的运行目录里铺演示 README；已存在则不动。返回 (是否铺过, sha256)。"""
+    path = os.path.join(cwd, "README.md")
+    if os.path.exists(path):
+        return False, file_sha(path)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(DEMO_README)
+    return True, file_sha(path)
+
+
+def file_sha(path: str | None) -> str | None:
+    """文件 sha256；不存在返回 None（用来断言目录外的文件一个字节没动）。"""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except (OSError, TypeError):
+        return None
+
+
+def isolate_workdir(base: str) -> str:
+    """在 base 下开一个全新子目录跑：模型会改文件，绝不能落在用户目录上。"""
+    cwd = os.path.join(base, f"steward-e2e-{uuid.uuid4().hex[:8]}")
+    os.makedirs(cwd)
+    return cwd
+
 
 # SGR 序列（`\x1b[…m`）：`capture()` 用 `tmux capture-pane -p`（无 `-e`）本就不带，
 # 这里只用来抹掉夹具残留的内嵌 reset，避免它把代号与状态词割开。
@@ -89,7 +122,7 @@ def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["tmux", *args], check=check, capture_output=True, text=True)
 
 
-def capture(screen: str, check: bool = True) -> None:
+def capture(screen: str, check: bool = True) -> bool:
     """把当前屏幕整屏快照写进 screen（不追加，覆盖式取最后一次）。
 
     `check=False` 给「等成员吐字」这种长采样用：pi 可能已经自己退出
@@ -98,9 +131,10 @@ def capture(screen: str, check: bool = True) -> None:
     """
     out = tm("capture-pane", "-p", "-t", TMUX_SESSION, check=check)
     if out.returncode != 0:
-        return
+        return False
     with open(screen, "w", encoding="utf-8") as fh:
         fh.write(out.stdout)
+    return True
 
 
 def read_approval(cwd: str) -> dict:
@@ -118,6 +152,57 @@ def approved_batch(request_id: str, approval: dict, members: dict[str, dict]) ->
         and bool(approval.get("members"))
         and all(members.get(m["name"], {}).get("hireRequestId") == request_id for m in approval["members"])
     )
+
+
+def send_enter() -> None:
+    """审批框出现后发送 Enter：选择器默认停在「同意雇佣」。缺了这一步审批永远停在 pending。"""
+    time.sleep(APPROVAL_ENTER_DELAY)  # 弹框异步挂载，抓屏那一瞬可能只渲染了一半
+    tm("send-keys", "-t", TMUX_SESSION, "Enter")
+
+
+def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
+    """等首批雇佣审批框 → 钉住根任务标题 → 发 Enter 选「同意雇佣」→ 等审批入册。
+
+    返回的快照带上 `approval`（命中帧）与 `approval_saved`（终态）；
+    没等到框或发了 Enter 仍未入册时带 `hire_wait_timeout` / `approval_timeout`，由 check 判红。
+    """
+    out: dict[str, str] = {}
+    saw_plan_dialog = False
+    deadline = time.time() + HIRE_DIALOG_TIMEOUT
+    while time.time() < deadline:
+        time.sleep(0.5)
+        if not capture(screen, check=False):
+            out["hire_wait_timeout"] = "等待审批时 tmux 窗格已不可读"
+            return out
+        text = open(screen, encoding="utf-8").read()
+        if REMOVED_PLAN_DIALOG in text:
+            saw_plan_dialog = True
+        pending = read_approval(cwd)
+        request_id = pending.get("id")
+        if pending.get("status") == "pending" and request_id and f"雇佣审批 · {request_id}" in text and "同意雇佣" in text:
+            out["approval"] = text
+            out["request_id"] = request_id
+            out["members_before_approval"] = json.dumps(read_members(cwd), ensure_ascii=False)
+            break
+    else:
+        out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
+        out["hire_wait_timeout"] = f"{HIRE_DIALOG_TIMEOUT}s 内没等到雇佣审批框"
+        return out
+    out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
+    print("已直接进入首批雇佣审批（无计划确认框）", flush=True)
+    # 根任务标题在审批帧就钉住：结单后根任务归档，事后再读只能拿到归档后的样子。
+    out["root_titles"] = json.dumps(boss_root_titles(cwd), ensure_ascii=False)
+    send_enter()
+    deadline = time.time() + APPROVAL_ADMIT_TIMEOUT
+    while time.time() < deadline:
+        approval = read_approval(cwd)
+        if approved_batch(request_id, approval, read_members(cwd)):
+            out["approval_saved"] = json.dumps(approval, ensure_ascii=False)
+            print(f"申请 {request_id} 已批准并入册", flush=True)
+            return out
+        time.sleep(0.25)
+    out["approval_timeout"] = f"Enter 后 {APPROVAL_ADMIT_TIMEOUT}s 内审批未转 approved"
+    return out
 
 
 def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int) -> dict[str, str]:
@@ -145,56 +230,14 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         # 关键：不带 start。首词不是子命令就当任务。
         tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}，请派一位执行者处理并验收。", "C-m")
 
-        # 草案必须先于任何招人出现：模型自己把编制计划交上来，用户点头才继续。
-        # 选择器默认停在「确认开工」，Enter 即确认。
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            time.sleep(1)
-            capture(screen)
-            text = open(screen, encoding="utf-8").read()
-            # 必须看到弹框本身的两个记号：标题行 `┏ 编制计划 · 待确认` 与底部 `↑↓ 选择`。
-            # 只匹配「确认开工」会被 boss 自己写的正文命中（「确认开工后，我会…」），
-            # 于是 Enter 打在对话框还没出现的时候，等于什么都没选。
-            if "编制计划 · 待确认" in text and "选择 · Enter" in text:
-                snapshots["plan"] = text
-                # 弹框是异步挂上去的：抓屏那一瞬可能只渲染了一半，
-                # 直接发 Enter 会被编辑器吃掉（实测 e2e 就这样选了「继续聊」）。
-                time.sleep(1.5)
-                tm("send-keys", "-t", TMUX_SESSION, "Enter")
-                break
-
-        if "plan" not in snapshots:
+        # 新流程（932386f）：立项由 boss 自己 `create_task({ target: "boss" })` 完成，
+        # 没有前置的计划确认框；首批 hire 审批仍是必须人工点头的那一道。
+        approval_snap = await_hire_approval(cwd, screen)
+        snapshots.update(approval_snap)
+        if "approval" not in approval_snap:
             return snapshots
-        print("已在计划弹窗选择确认", flush=True)
-
-        # 看到自动弹窗和对应的落盘申请后，才选择「同意雇佣」。
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            time.sleep(0.5)
-            capture(screen)
-            text = open(screen, encoding="utf-8").read()
-            pending = read_approval(cwd)
-            request_id = pending.get("id")
-            if pending.get("status") == "pending" and request_id and f"雇佣审批 · {request_id}" in text and "同意雇佣" in text:
-                snapshots["approval"] = text
-                snapshots["request_id"] = request_id
-                snapshots["members_before_approval"] = json.dumps(read_members(cwd), ensure_ascii=False)
-                tm("send-keys", "-t", TMUX_SESSION, "Enter")
-                break
-        else:
-            return snapshots
-
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            approval = read_approval(cwd)
-            members = read_members(cwd)
-            if approved_batch(request_id, approval, members):
-                snapshots["approval_saved"] = json.dumps(approval, ensure_ascii=False)
-                print(f"申请 {request_id} 已批准并入册", flush=True)
-                break
-            time.sleep(0.25)
-        else:
-            return snapshots
+        request_id = approval_snap["request_id"]
+        titles = json.loads(approval_snap.get("root_titles", "[]"))
 
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -205,6 +248,9 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
                 break
 
         snapshots["early"] = snapshots["entered"]
+        # 状态条这一帧再记一次标题：两处取并集，归档前后都不会漏。
+        titles.extend(boss_root_titles(cwd))
+        snapshots["root_titles"] = json.dumps(list(dict.fromkeys(titles)), ensure_ascii=False)
         # Pi 原生页脚那一帧：状态条出现时同时抓一次，后面断言它没被盖住。
         snapshots["footer"] = snapshots["entered"]
         # 真正缩窄窗格，验证 56 列时页脚、状态条的对话对象和计数仍可见。
@@ -320,6 +366,14 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
 
 # 兜底文案：成员还没说话时窗口里就这一行。它不是「成员的输出」，
 # 用它来判「窗口有内容」等于断言恒真（审计就是这么驳回来的）。
+# 等首批雇佣审批框出现的上限（含 boss 立项调研与 hire 落盘的时间）。
+HIRE_DIALOG_TIMEOUT = 120
+# 审批框出现后到发 Enter 的间隔：弹框是异步挂上去的，抓屏那一瞬可能只渲染了一半。
+APPROVAL_ENTER_DELAY = 1.5
+# 发了 Enter 之后等审批转 approved、成员入册的上限。
+APPROVAL_ADMIT_TIMEOUT = 30
+# 932386f 已移除的前置计划确认框。只用来断言它**没有**出现，不能拿来等。
+REMOVED_PLAN_DIALOG = "编制计划 · 待确认"
 # 等 boss 转空闲的上限：等不到就照旧按 esc 并记为 still-busy（不让探针无限等）。
 ESC_IDLE_TIMEOUT = 10
 # 每次按下 esc 之后等模式消失的上限（含 renderTimer 的 16ms 重绘节流余量）。
@@ -337,29 +391,54 @@ def display_width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
 
-# 状态条里的任务名不是用户原文，而是 boss 在 `propose_plan` 里写的 `task`
-# （`src/workflow/plan.ts:127 normalizeDraft` → `src/workflow/plan-state.ts:119 this.task = task`
-# → `src/tui/ui.ts:455 runtime.currentTask`），boss 会改写措辞
-# （`修复 README 里的错字` 写成 `修复 README.md 里的错字`），所以判据不能拿固定的 `TASK`
-# 去子串匹配，只能拿 `.pi/steward/plan.md` 里**当前**任务标题去核对屏幕上真实剩下什么。
-def plan_title(cwd: str) -> str:
-    """`.pi/steward/plan.md` 里最后一条 `- 任务：` 行的正文；没有就是空串（调用方判红）。
+# 状态条里的任务名不是用户原文，而是 boss 根任务的 goal
+# （`src/workflow/runtime.ts:2221 runtime.currentTask` → `assignedTasksOf("boss")` 里 active 那条的
+# `text`，再经 `src/workflow/brief.ts:113 extractTaskGoal` 剥掉 files/context/boundaries/verify 尾巴），
+# boss 会改写措辞（`修复 README 里的错字` 写成 `修复 README.md 里的错字`），
+# 所以判据不能拿固定的 `TASK` 去子串匹配，只能拿账本里的根任务 goal 核对屏幕上剩下什么；
+# 结单后根任务会归档，因此要在审批帧就把标题快照下来。
+#
+# 旧脚本读的是 `.pi/steward/plan.md` 的 `- 任务：` 行 —— 那个文件在 932386f 之后全仓没人写了，
+# 返回值恒为空串，于是「任务名仍然可见」永远判红。
+BRIEF_META_TAIL = re.compile(r"\n(?:- (?:files|context|boundaries|verify):|\[派活契约\]|<steward-map>)[\s\S]*$")
 
-    plan.md 只增不改，多次 `propose_plan` 会覆盖任务
-    （`src/workflow/plan-state.ts:119 this.task = task`），所以取**最后一条**。
-    """
-    path = os.path.join(cwd, ".pi/steward/plan.md")
+
+def extract_task_goal(task_text: str) -> str:
+    """与 `src/workflow/brief.ts:113 extractTaskGoal` 同口径：剥掉尾随契约字段后的纯 goal。"""
+    stripped = BRIEF_META_TAIL.sub("", task_text).strip()
+    return stripped or task_text.strip()
+
+
+def read_tasks(cwd: str) -> list[dict]:
+    """读 `.pi/steward/tasks.json`（v1/v2 都含 `taskId`/`target`/`text`）；不在就是空表。"""
     try:
-        with open(path, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-    except OSError:
-        return ""
-    title = ""
-    for line in lines:
-        match = re.match(r"^- 任务：(.+)$", line)
-        if match:
-            title = match.group(1).strip()
-    return title
+        with open(os.path.join(cwd, ".pi/steward/tasks.json"), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return []
+    tasks = raw.get("tasks") if isinstance(raw, dict) else None
+    return [
+        task for task in tasks or [] if isinstance(task, dict) and isinstance(task.get("taskId"), str) and isinstance(task.get("text"), str)
+    ]
+
+
+def boss_root_task(cwd: str) -> dict | None:
+    """boss 的根任务：与 `runtime.currentTask` 同序（active 优先，否则第一条）。"""
+    roots = [task for task in read_tasks(cwd) if task.get("target") == "boss"]
+    return next((task for task in roots if task.get("state") == "active"), roots[0] if roots else None)
+
+
+def boss_root_titles(cwd: str) -> list[str]:
+    """boss 根任务的 goal 列表（active 优先）；结单后 archived，所以要在审批帧就取。"""
+    roots = [task for task in read_tasks(cwd) if task.get("target") == "boss"]
+    roots.sort(key=lambda task: task.get("state") != "active")
+    return [extract_task_goal(task["text"]) for task in roots]
+
+
+def boss_task_title(cwd: str) -> str:
+    """屏幕上应当出现的任务名：boss 根任务的 goal（没根任务就是空串，调用方判红）。"""
+    root = boss_root_task(cwd)
+    return extract_task_goal(root["text"]) if root else ""
 
 
 def status_task_segment(frame: str) -> str | None:
@@ -379,22 +458,45 @@ def status_task_segment(frame: str) -> str | None:
     return None
 
 
-def plan_task_line(frame: str) -> str | None:
-    """计划框里的任务行（`src/workflow/plan.ts:292`，那里 push 的是「任务：<draft.task>」）。
+def status_fill(frame: str) -> int | None:
+    """状态行 `N 运行` 与右侧提示之间那段填充横线的长度；拼了任务段时返回 None。
 
-    这是和状态条并列的独立载体：窄屏状态条不拼任务名时，计划框仍会写 `任务：<标题>`。
-    只认 `┃ 任务：… ┃` 这一行（去掉护栏与留白后以 `任务：` 开头）；
-    boss 的 `propose_plan task="…"` 回显是模型输出、不是产品标题，不算。
+    `src/tui/ui.ts:471-514` 的 statusBar 是 `left + " " + "─"*fill + " " + right + " ─"`，
+    任务段 ` · ` + 标题（3 + 标题宽）从这段 fill 里扣；产品放不下时**整段让位**而不是截断，
+    所以这段 fill 就是判「真放不下」的实测量。
     """
     for line in frame.splitlines():
-        text = line.strip().strip("┃").strip()
-        if text.startswith("任务："):
-            return text[len("任务：") :].strip()
+        if "对话对象" not in line:
+            continue
+        match = re.search(r"\d+\s*运行 (─+)", line)
+        if match:
+            return len(match.group(1))
     return None
 
 
+def title_on_status(title: str, frames: dict[str, str]) -> tuple[bool, str]:
+    """标题是否真的在状态条上：完整/产品截断算命中；整段让位只在「确实放不下」时算通过。
+
+    product 拼任务名时会从填充横线里扣 ` · `（3 列）+ 标题，所以「剩余横线 ≥ 需宽 + 1 却没拼任务名」
+    就是真回归；否则是宽屏放不下的正常降级（不算红，也不放弃这条断言）。
+    """
+    segments = {f"{name} 状态行": status_task_segment(frame) for name, frame in frames.items()}
+    ok, note = title_visible(title, segments)
+    if ok:
+        return True, note
+    if any(seg for seg in segments.values()):
+        return False, note
+    fills = [f for f in (status_fill(frame) for frame in frames.values()) if f is not None]
+    if not fills:
+        return False, f"{note}（既没任务段、也没可量的填充横线）"
+    need = 3 + display_width(title)  # ` · ` + 标题
+    if min(fills) >= need + 1:
+        return False, f"状态条还剩 {min(fills)} 列填充，标题只需 {need} 列却没拼任务名（{note}）"
+    return True, f"标题需 {need} 列 > 状态条剩 {min(fills)} 列填充，产品整段让位"
+
+
 def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, str]:
-    """标题是否真的在屏幕上：三路来源任一命中即可（entered 状态行 / early 状态行 / plan 计划框）。
+    """标题是否真的在屏幕上：任一状态条来源命中即可（entered / early 两帧）。
 
     **全等优先**：屏上写的就是标题（哪怕标题自身含 `…`）直接算看得见；
     之后才判截断 —— 只认产品自己追加的 `…`（`src/workflow/status.ts:234 clipDisplay`）：
@@ -406,7 +508,7 @@ def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, st
         if seg is None:
             continue
         if not seg:
-            seen.append(f"{name}：空（状态行没拼任务名，或计划框没有 `任务：` 行）")
+            seen.append(f"{name}：空（状态行没拼任务名，窄屏就是这样）")
             continue
         if seg == title:
             return True, f"{name} 完整显示 {seg!r}"
@@ -420,7 +522,7 @@ def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, st
             seen.append(f"{name}：截断后是 {body!r}，不是标题前缀")
             continue
         seen.append(f"{name}：屏幕上写的是 {seg!r}")
-    return False, "；".join(seen) or "屏幕上没有状态条也没有计划框"
+    return False, "；".join(seen) or "屏幕上没有状态条"
 
 
 # 宿主页脚的用量行是**条件渲染**的：`dist/modes/interactive/components/footer.js:151-154`
@@ -748,9 +850,29 @@ ASSIGN_TOOLS = {"talk", "create_task"}
 RECEIPT_LABEL = re.compile(r"^\[(?:report/done|reply) from ([^\n]+?)\]")
 
 
-def first_assignment(entries: list[dict]) -> dict | None:
-    """会话里第一条成功派活；不看报告是否存在、不按花名册过滤。"""
+def tool_calls(entry: dict) -> list[dict]:
+    """assistant 消息里的 toolCall 块（带 `id` 与 `arguments`）。"""
+    message = entry.get("message") or {}
+    if message.get("role") != "assistant":
+        return []
+    return [b for b in message.get("content") or [] if isinstance(b, dict) and b.get("type") == "toolCall"]
+
+
+def assignments(entries: list[dict]) -> list[dict]:
+    """会话里所有「派给成员」的工单，按派活顺序。
+
+    必须 toolCall 与 toolResult 按 `toolCallId` 配对：真 Pi 的第一条 `create_task` 结果是
+    boss 自建的根任务（`target=boss`），只按 toolResult 顺序取第一条会把它当成派给成员的首单，
+    后续报告/回执/代号三连红。收件人是 boss/self 的一律不算派活。
+    只看工具结果是否成功，不要求报告已存在、不按花名册过滤。
+    """
+    calls: dict[str, dict] = {}
+    out: list[dict] = []
     for entry in entries:
+        for block in tool_calls(entry):
+            key = str(block.get("id") or "")
+            if key:
+                calls[key] = block
         message = entry.get("message") or {}
         if message.get("role") != "toolResult" or message.get("isError"):
             continue
@@ -760,12 +882,18 @@ def first_assignment(entries: list[dict]) -> dict | None:
         task_id = details.get("taskId") or ""
         if not re.fullmatch(r"[\w-]+", task_id):
             continue
-        return {
-            "taskId": task_id,
-            "target": details.get("target") or "",
-            "codename": details.get("codename") or "",
-        }
-    return None
+        block = calls.get(str(message.get("toolCallId") or "")) or {}
+        target = str(details.get("target") or tool_call_target(block)).strip()
+        if not target or target.casefold() in SELF_TARGETS:
+            continue
+        out.append({"taskId": task_id, "target": target, "codename": details.get("codename") or ""})
+    return out
+
+
+def first_assignment(entries: list[dict]) -> dict | None:
+    """第一条真正派给**成员**的工单；boss 自建根任务不算。"""
+    found = assignments(entries)
+    return found[0] if found else None
 
 
 def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
@@ -782,7 +910,7 @@ def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
 
 
 def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
-    """返回首单的 ID、报告完成状态及收到的 boss 回执。"""
+    """返回成员首单的 ID、报告完成状态及收到的 boss 回执。"""
     assignment = first_assignment(entries)
     if not assignment:
         return "", False, []
@@ -825,26 +953,46 @@ def recipient_codename(members: dict[str, dict], assignment: dict) -> str:
     return ""
 
 
-def planned_before_hire(entries: list[dict]) -> tuple[bool, str]:
-    """核对发起计划、用户确认和首次招聘的实际会话顺序。"""
-    proposal = confirmed = hire = None
+# 立项工具：`create_task({ target: "boss" })`（也兼容旧写法 self/me）。
+SELF_TARGETS = {"boss", "self", "me"}
+
+
+def tool_call_target(block: dict) -> str:
+    """工具调用的 `target` 参数：会话里 `arguments` 可能是已解析的对象或 JSON 串。"""
+    raw = block.get("arguments") or block.get("args") or block.get("input")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return ""
+    if not isinstance(raw, dict):
+        return ""
+    target = raw.get("target")
+    return target.strip() if isinstance(target, str) else ""
+
+
+def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
+    """核对「boss 先自建根任务，再提交首次招聘」的实际会话顺序。
+
+    932386f 把前置的计划确认框换成了 boss 自己 `create_task({ target: "boss" })`，
+    所以旧脚本的 `propose_plan` / `steward-plan` 确认条目已经无人写入（恒判红）。
+    这里只认会话里真实发生过的两次工具调用顺序。
+    """
+    root = hire = None
     for line, entry in enumerate(entries, 1):
-        if confirmed is None and entry.get("type") == "custom" and entry.get("customType") == "steward-plan":
-            data = entry.get("data") or {}
-            if data.get("version") == 1 and data.get("phase") == "confirmed" and data.get("draft"):
-                confirmed = line
         message = entry.get("message") or {}
         if message.get("role") != "assistant":
             continue
         for block in message.get("content") or []:
             if block.get("type") != "toolCall":
                 continue
-            if block.get("name") == "propose_plan" and proposal is None:
-                proposal = line
-            if block.get("name") == "hire" and hire is None:
+            name = block.get("name")
+            if name == "create_task" and root is None and tool_call_target(block).casefold() in SELF_TARGETS:
+                root = line
+            if name == "hire" and hire is None:
                 hire = line
-    ordered = all(line is not None for line in (proposal, confirmed, hire)) and proposal < confirmed < hire
-    return ordered, f"propose_plan 第 {proposal} 行，确认计划第 {confirmed} 行，首次 hire 第 {hire} 行"
+    ordered = root is not None and hire is not None and root < hire
+    return ordered, f"create_task(target=boss) 第 {root} 行，首次 hire 第 {hire} 行"
 
 
 def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
@@ -853,11 +1001,18 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     def add(name: str, ok: bool, detail: str) -> None:
         results.append((name, ok, detail))
 
-    plan = snapshots.get("plan", "")
+    # 932386f 移除了前置的计划确认弹窗：boss 自己 `create_task({ target: "boss" })` 立项后
+    # 直接进首批 hire 审批。这条断言因此换了口径 —— 证明「不弹框也能立项」。
+    # 根任务标题用 drive 在审批帧记下的快照：结单后根任务会归档，现读会假红。
+    titles = json.loads(snapshots.get("root_titles", "[]"))
+    no_dialog = snapshots.get("saw_plan_dialog") != "true"
     add(
-        "先交编制计划等确认",
-        "编制计划" in plan and "确认开工" in plan,
-        "抓到计划确认框" if plan else "没弹计划框，boss 直接开干了",
+        "立项不弹计划确认框（create_task 自建根任务）",
+        no_dialog and bool(titles),
+        f"根任务『{titles[0][:40]}』，全程未出现计划确认框"
+        if no_dialog and titles
+        else f"计划确认框闪现={not no_dialog}；运行中记下的根任务标题={titles or '无'}"
+        f"；等待结果={snapshots.get('hire_wait_timeout', '已等到审批框')}",
     )
 
     request_id = snapshots.get("request_id", "")
@@ -866,31 +1021,29 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     add("首批雇佣自动弹窗，批准前无人入册", asked, f"待批申请 {request_id}" if asked else "未同时看到弹窗、待批申请和空花名册")
     saved = read_approval(cwd)
     admitted = bool(request_id) and "approval_saved" in snapshots and approved_batch(request_id, saved, read_members(cwd))
-    add("选择同意后审批和入册批次持久化", admitted, f"申请 {saved.get('id')} 终态 {saved.get('status')}")
+    add(
+        "选择同意后审批和入册批次持久化",
+        admitted,
+        f"申请 {saved.get('id')} 终态 {saved.get('status')}；{snapshots.get('approval_timeout', 'Enter 后已入册')}",
+    )
 
     entered = snapshots.get("entered", "")
     head = next((ln.strip() for ln in entered.splitlines() if "对话对象" in ln), "")
     early = snapshots.get("early", "")
     add("不带 start 也能进模式（状态条出现）", bool(head), head[:100] or "没找到 `steward · 对话对象 …` 状态条")
-    # 任务名可以出现在宽屏状态条或计划框。判据拿 plan.md 里的**当前**标题去核对屏幕，
-    # 允许产品用 `…` 截断（`status.ts:234`），但不接受被改写成另一个标题（那等于用户看不见自己的任务）。
-    title = plan_title(cwd)
-    titled, title_note = False, "plan.md 里没有 `- 任务：` 行（判红，不跳过）"
-    if title:
-        titled, title_note = title_visible(
-            title,
-            {
-                "entered 状态行": status_task_segment(entered),
-                "early 状态行": status_task_segment(early),
-                "plan 计划框": plan_task_line(snapshots.get("plan", "")),
-            },
-        )
+    # 任务名来自 boss 根任务的 goal（tasks.json），可以出现在宽屏状态条上。
+    # 判据拿审批帧记下的**当时**标题核对屏幕，允许产品用 `…` 截断（`status.ts:234`），
+    # 但不接受被改写成另一个标题（那等于用户看不见自己的任务）。
+    titled, title_note = False, "运行中没记下 boss 根任务标题（判红，不跳过）"
+    for title in titles:
+        titled, title_note = title_on_status(title, {"entered": entered, "early": early})
+        title_note = f"标题 {title!r}：{title_note}"
+        if titled:
+            break
     add(
-        "任务名仍然可见（状态行/计划框）",
+        "任务名仍然可见（状态行）",
         titled,
-        f"屏幕上能找到任务名（标题 {title!r}：{title_note}）"
-        if titled
-        else f"屏幕上没有任务名：标题 {title!r}，{title_note}；状态条={head[:100]}",
+        f"屏幕上能找到任务名（{title_note}）" if titled else f"屏幕上没有任务名：{title_note}；状态条={head[:100]}",
     )
     # 状态条一旦出现就把这一帧存成基准（"entered" 供下面所有断言复用）。
     add(
@@ -1065,8 +1218,8 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         bool(entries) and persisted == 0,
         f"注入块 {persisted} 条，检查 {session_path}" if entries else session_path,
     )
-    planned_ok, planned_detail = planned_before_hire(entries)
-    add("本轮计划确认在首次招聘之前", planned_ok, planned_detail if entries else session_path)
+    planned_ok, planned_detail = root_task_before_hire(entries)
+    add("本轮先建根任务再首次招聘", planned_ok, planned_detail if entries else session_path)
 
     # 输入的第一个字符不能被左侧竖线盖住（v0.4 的真 bug：输入 abcdef 只显示 bcdef）。
     typed = snapshots.get("typed", "")
@@ -1164,18 +1317,261 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         print(f"      （额外证据：▸ 行 {live_changed}）")
 
     # 错字必须改掉，但「改写成什么样」不该绑死（模型可能写成 `Hello, World!`）。
-    # 判据：原文的错拼消失 + 新写的内容是 hello/Hello 那一族。
+    # 同时核对运行目录外的 README 一个字节没动：--keep 指向用户项目时模型只能改子目录。
     readme = open(os.path.join(cwd, "README.md"), encoding="utf-8").read()
     low = readme.lower()
-    fixed = ("recieve" not in low and "helo" not in low) and "hello" in low
-    add("README 错字已修", fixed, readme.strip().replace("\n", " ⏎ "))
+    fixed = "recieve" not in low and "helo" not in low and "hello" in low
+    untouched = file_sha(snapshots.get("base_readme_path")) == snapshots.get("base_readme_sha")
+    add(
+        "README 错字已修，且未改到运行目录之外",
+        fixed and untouched,
+        f"{readme.strip().replace(chr(10), ' ⏎ ')}；外层 README 未变={untouched}",
+    )
 
     return results
 
 
+def selfcheck() -> int:
+    """离线确定性探针：不启 pi、不碰 tmux、不调用任何模型。
+
+    只覆盖易退化成「恒红/恒空转」的纯判据（目录隔离、根任务标题、会话顺序、成员首单、状态条宽度），
+    外加用假 tmux 跑真驱动函数的审批入册回归（含 Enter 无效的负控）。
+    真实模型链路（boss 是否先 `create_task` 再 `hire`、是否真去改 README）只能靠 `pnpm e2e` 验。
+    """
+    results: list[tuple[str, bool, str]] = []
+
+    def expect(name: str, ok: bool, detail: str) -> None:
+        results.append((name, ok, detail))
+
+    work = tempfile.mkdtemp(prefix="steward-e2e-selfcheck-")
+    try:
+        # 1) --keep 指向用户项目：只能在它里面开全新子目录跑，外层 README 不许动。
+        base_readme = os.path.join(work, "README.md")
+        with open(base_readme, "w", encoding="utf-8") as fh:
+            fh.write("# 我自己的项目\n\n别动我\n")
+        before = file_sha(base_readme)
+        cwd = isolate_workdir(work)
+        seeded, _ = seed_workdir(cwd)
+        expect(
+            "--keep 在子目录里跑，外层 README 不动",
+            os.path.dirname(cwd) == work and seeded and file_sha(base_readme) == before,
+            f"cwd={os.path.relpath(cwd, work)} 铺了演示 README={seeded}",
+        )
+
+        # 2) 任务名取 boss 根任务（active 那条）的 goal，剥掉 files/context/… 尾巴；v1 账本同样可读。
+        proj = os.path.join(work, "proj")
+        os.makedirs(os.path.join(proj, ".pi/steward"))
+        with open(os.path.join(proj, ".pi/steward/tasks.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "version": 2,
+                    "tasks": [
+                        {"taskId": "t-old", "target": "boss", "text": "旧任务\n", "state": "done"},
+                        {
+                            "taskId": "t-live",
+                            "target": "boss",
+                            "text": "修复 README 里的错字\n- files: README.md\n- verify: 看文件\n",
+                            "state": "active",
+                        },
+                        {"taskId": "t-sub", "target": "worker", "text": "子任务\n", "state": "active"},
+                    ],
+                },
+                fh,
+                ensure_ascii=False,
+            )
+        expect(
+            "根任务取 active 那条的 goal",
+            boss_task_title(proj) == "修复 README 里的错字" and boss_root_titles(proj)[0] == "修复 README 里的错字",
+            repr(boss_root_titles(proj)),
+        )
+        with open(os.path.join(proj, ".pi/steward/tasks.json"), "w", encoding="utf-8") as fh:
+            json.dump({"tasks": [{"taskId": "t-v1", "target": "boss", "text": "v1 任务\n", "state": "active"}]}, fh)
+        expect("v1 账本也能读出根任务", boss_task_title(proj) == "v1 任务", repr(boss_task_title(proj)))
+
+        def call(name: str, call_id: str = "", **arguments) -> dict:
+            block = {"type": "toolCall", "name": name, "arguments": arguments}
+            if call_id:
+                block["id"] = call_id
+            return {"message": {"role": "assistant", "content": [block]}}
+
+        def result(name: str, call_id: str, **details) -> dict:
+            return {
+                "message": {"role": "toolResult", "toolName": name, "toolCallId": call_id, "details": details}
+            }
+
+        current_flow = [
+            {"type": "message", "message": {"role": "user", "content": "修 README"}},
+            call("read", path="README.md"),
+            call("create_task", target="boss", goal="修复 README 里的错字"),
+            call("hire", members=[{"name": "小满", "role": "worker"}]),
+        ]
+
+        # 3) 新口径：自建根任务早于首次招聘；颠倒与 target=self 都各自判对。
+        expect("新流程判定：create_task 早于首次 hire", *root_task_before_hire(current_flow))
+        relaxed = root_task_before_hire([call("create_task", target="self", goal="x"), call("hire", members=[])])
+        expect("create_task(target=self) 也认作自建根任务", *relaxed)
+        reversed_flow = root_task_before_hire([call("hire", members=[]), call("create_task", target="boss", goal="x")])
+        expect("顺序颠倒判红", not reversed_flow[0], reversed_flow[1])
+
+        # 3') 真 Pi 的会话形状：先 create_task(target=boss) 立根单，再派给成员；首单不能被根单顶包。
+        real_flow = [
+            call("create_task", "c1", target="boss", goal="修复 README 里的错字"),
+            result("create_task", "c1", taskId="t-root", target="boss"),
+            call("hire", "c2", members=[{"name": "audit-member", "role": "worker"}]),
+            result("hire", "c2", ok=True, status="admitted", requestId="hire-1"),
+            call("create_task", "c3", target="audit-member", goal="修复 README 里的错字"),
+            result("create_task", "c3", taskId="t-member", target="audit-member"),
+            {"message": {"role": "user", "content": "[reply from 小泉] (task t-member, report t-member.md)\n已完成。"}},
+        ]
+        first = first_assignment(real_flow)
+        expect(
+            "首单筛掉自建根单，取派给成员那单",
+            bool(first) and first["taskId"] == "t-member" and first["target"] == "audit-member",
+            repr(first),
+        )
+        expect("只有根单时没有首单", first_assignment(real_flow[:2]) is None, repr(first_assignment(real_flow[:2])))
+        tid, _, delivered = first_task_result(proj, real_flow)
+        expect("成员单的 boss 回执配对正确", tid == "t-member" and bool(delivered), repr((tid, delivered)))
+        expect(
+            "回执代号绑到首单成员",
+            recipient_codename({"audit-member": {"codename": "小泉"}}, first or {}) == "小泉",
+            repr(recipient_codename({"audit-member": {"codename": "小泉"}}, first or {})),
+        )
+
+        # 4) 状态条判据：完整/截断算可见，改写判红，窄屏无任务段。
+        title = "修复 README 里的错字"
+        wide = f"── steward · 对话对象 boss [1/3] · 3 人 · 1 运行 · {title} ──── esc 中断 ─"
+        narrow = "── steward · 对话对象 boss [1/4] · 3 人 · 1 运行 ──── esc 中断 ─"
+        expect("状态条任务段可解析", status_task_segment(wide) == title, repr(status_task_segment(wide)))
+        expect("标题完整可见即通过", *title_visible(title, {"entered": status_task_segment(wide)}))
+        expect("产品截断到标题前缀仍算可见", *title_visible("修复 README 里的错字并跑通 e2e", {"entered": "修复 README 里的错字并跑通…"}))
+        expect("标题被改写判红", not title_visible(title, {"entered": "改一改别的"})[0], "换成别的标题不通过")
+        expect("窄屏状态行没有任务段", status_task_segment(narrow) == "", repr(status_task_segment(narrow)))
+
+        # 5) 填充横线按 src/tui/ui.ts:471-514 真实格式量：`left + " " + "─"*fill + " " + right + " ─"`，
+        #    任务分隔符 ` · ` 宽 3；真实标题宽度也要算对（emoji 不能按 1 列）。
+        def bar(fill: int, right: str = "esc 中断") -> str:
+            return "── steward · 对话对象 boss [1/3] · 3 人 · 1 运行" + " " + "─" * fill + f" {right} ─"
+
+        long_title = "修复终端端到端测试仍等待已移除编制计划弹窗及其衍生旧断言的问题"
+        expect("填充横线按真实格式量得准", status_fill(bar(4)) == 4, repr(status_fill(bar(4))))
+        expect("无右侧提示时同样量得准", status_fill(bar(7, "")) == 7, repr(status_fill(bar(7, ""))))
+        expect("任务名真放不下时整段让位算通过", *title_on_status(long_title, {"entered": bar(4)}))
+        roomy = title_on_status(title, {"entered": bar(40)})
+        expect("放得下却没拼任务名判红", not roomy[0], roomy[1])
+
+        # 6) 驱动层：假 tmux 跑真 `await_hire_approval`（不是只匹配屏幕文字）。
+        driver_layer_checks(expect, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    for name, ok, detail in results:
+        print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
+    passed = sum(1 for _, ok, _ in results if ok)
+    print(f"{passed}/{len(results)} 项通过")
+    return 0 if passed == len(results) else 1
+
+
+def driver_layer_checks(expect, work: str) -> None:
+    """用假 tmux 验证发送 Enter 与审批入册。"""
+    from unittest.mock import patch
+
+    root = os.path.join(work, "drive")
+    bin_dir, state, cwd = (os.path.join(root, d) for d in ("bin", "state", "proj"))
+    for path in (bin_dir, state, cwd):
+        os.makedirs(path)
+    screen = os.path.join(root, "screen.log")
+    with open(os.path.join(state, "frame"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "── steward · 对话对象 boss [1/3] · 0 人 · 0 运行 ──── esc 中断 ─\n"
+            "● 雇佣审批 · hire-test\n"
+            "  团队还是空的，先批一批人\n"
+            "  同意雇佣\n  拒绝雇佣\n"
+        )
+    fake_tmux = os.path.join(bin_dir, "tmux")
+    with open(fake_tmux, "w", encoding="utf-8") as fh:
+        fh.write(
+            "#!/usr/bin/env bash\n"
+            "set -u\n"
+            'state="${FAKE_STATE}"\n'
+            "printf '%s\\n' \"$*\" >> \"$state/tmux.log\"\n"
+            'case "${1:-}" in\n'
+            '  capture-pane) cat "$state/frame" ;;\n'
+            "  send-keys)\n"
+            '    for a in "$@"; do last="$a"; done\n'
+            '    if [ "$last" = "Enter" ] && [ "${FAKE_IGNORE_ENTER:-0}" != "1" ]; then\n'
+            '      cwd=$(cat "$state/cwd-path")\n'
+            "      sed -i 's/\"pending\"/\"approved\"/' \"$cwd/.pi/steward/approval.json\"\n"
+            "      printf '%s' '{\"members\":{\"小满\":{\"name\":\"小满\",\"codename\":\"小满\",\"role\":\"worker\",\"status\":\"idle\",\"hireRequestId\":\"hire-test\"}}}' > \"$cwd/.pi/steward/team.json\"\n"
+            "    fi ;;\n"
+            "  has-session) ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+    os.chmod(fake_tmux, 0o755)
+
+    def reset() -> None:
+        os.makedirs(os.path.join(cwd, ".pi/steward"), exist_ok=True)
+        with open(os.path.join(state, "cwd-path"), "w", encoding="utf-8") as fh:
+            fh.write(cwd)
+        with open(os.path.join(cwd, ".pi/steward/approval.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"id":"hire-test","status":"pending","members":[{"name":"小满"}]}')
+        with open(os.path.join(cwd, ".pi/steward/team.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"members":{}}')
+        with open(os.path.join(cwd, ".pi/steward/tasks.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"version":2,"tasks":[{"taskId":"t-root","target":"boss","text":"修错字\\n","state":"active"}]}')
+
+    def run(ignore_enter: bool) -> tuple[dict, str]:
+        log_path = os.path.join(state, "tmux.log")
+        if os.path.exists(log_path):
+            os.remove(log_path)
+        reset()
+        environment = {
+            "PATH": os.pathsep.join((bin_dir, os.environ.get("PATH", ""))),
+            "FAKE_STATE": state,
+            "FAKE_IGNORE_ENTER": "1" if ignore_enter else "0",
+        }
+        with patch.dict(os.environ, environment), patch.multiple(
+            sys.modules[__name__],
+            TMUX_SESSION="e2e-drive-test",
+            APPROVAL_ENTER_DELAY=0,
+            APPROVAL_ADMIT_TIMEOUT=1,
+        ):
+            snap = await_hire_approval(cwd, screen)
+        log = open(log_path, encoding="utf-8").read() if os.path.exists(log_path) else ""
+        return snap, log
+
+    snap, log = run(ignore_enter=False)
+    approval = json.loads(snap.get("approval_saved", "{}"))
+    members = json.loads(open(os.path.join(cwd, ".pi/steward/team.json"), encoding="utf-8").read())["members"]
+    expect(
+        "驱动层：命中审批框后真发 Enter 并转入册终态",
+        "approval" in snap
+        and "send-keys" in log
+        and "Enter" in log
+        and approval.get("status") == "approved"
+        and all(members.get(m["name"], {}).get("hireRequestId") == "hire-test" for m in approval.get("members", []))
+        and snap.get("root_titles") not in (None, "[]"),
+        f"snap={sorted(snap)}；Enter={'Enter' in log}",
+    )
+    snap, _ = run(ignore_enter=True)
+    expect(
+        "驱动层：Enter 不生效必须判出未入册（负控）",
+        "approval" in snap and "approval_saved" not in snap and "approval_timeout" in snap,
+        f"snap={sorted(snap)}",
+    )
+    with patch(f"{__name__}.tm", return_value=subprocess.CompletedProcess(["tmux"], 1)):
+        snap = await_hire_approval(cwd, screen)
+    expect(
+        "驱动层：窗格消失时报告审批不可用",
+        "approval" not in snap and "hire_wait_timeout" in snap,
+        repr(snap),
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--keep", metavar="DIR", help="用指定目录当工作目录（不建临时目录）")
+    ap.add_argument("--keep", metavar="DIR", help="在指定目录下创建独立的演示项目")
     ap.add_argument("--budget", type=int, default=180, help="等 boss 干活的最长秒数")
     ap.add_argument(
         "--busy-budget",
@@ -1184,19 +1580,28 @@ def main() -> int:
         help="等成员首次进入 running 的最长秒数（与 --budget 的结算等待分开计）",
     )
     ap.add_argument("--screen", metavar="FILE", help="把 TUI 原始输出存到这个文件")
+    ap.add_argument("--selfcheck", action="store_true", help="只跑离线确定性探针（不启 tmux/pi，不调用模型）")
     args = ap.parse_args()
 
-    cwd = os.path.realpath(args.keep or tempfile.mkdtemp(prefix="steward-e2e-"))
-    os.makedirs(cwd, exist_ok=True)
-    with open(os.path.join(cwd, "README.md"), "w", encoding="utf-8") as fh:
-        fh.write("# demo\n\nhelo wrld\n")
+    if args.selfcheck:
+        return selfcheck()
+
+    base = os.path.realpath(args.keep or tempfile.mkdtemp(prefix="steward-e2e-"))
+    os.makedirs(base, exist_ok=True)
+    base_readme = os.path.join(base, "README.md")
+    base_sha = file_sha(base_readme)
+    cwd = isolate_workdir(base)
+    seeded, _ = seed_workdir(cwd)
     screen = args.screen or os.path.join(cwd, "screen.log")
     session_dir = tempfile.mkdtemp(prefix="pi-session-", dir=cwd)
 
     print(f"工作目录: {cwd}")
+    print(f"README 演示文件: {'已铺设' if seeded else '已存在，未覆盖'}")
     print(f"屏幕记录: {screen}")
     print(f"本轮 Pi 会话目录: {session_dir}")
     snapshots = drive(cwd, screen, session_dir, args.budget, args.busy_budget)
+    snapshots["base_readme_path"] = base_readme
+    snapshots["base_readme_sha"] = base_sha
 
     results = check(cwd, session_dir, snapshots)
     print()
@@ -1204,7 +1609,7 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
 
     if not args.keep and os.environ.get("STEWARD_E2E_CLEANUP") == "1":
-        shutil.rmtree(cwd, ignore_errors=True)
+        shutil.rmtree(base, ignore_errors=True)
 
     return 0 if all(ok for _, ok, _ in results) else 1
 
