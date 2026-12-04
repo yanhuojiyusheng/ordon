@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	DEFAULT_CONFIG,
 	StewardRuntime,
@@ -1409,4 +1409,75 @@ await check("view/timeline-compact：压缩读盘之后、rename 之前到达的
 	assert(ids[0] === "m-101" && ids.at(-1) === "m-602", `应保留 m-101~m-602，实际 ${ids[0]}~${ids.at(-1)}`);
 	assert(ids.includes("m-601") && ids.includes("m-602"), `窗口内追加的 m-601/m-602 不得被 rename 吃掉：${ids.slice(-4)}`);
 	assert(!existsSync(`${paths.timeline}.tmp.${process.pid}`), "压缩临时文件应已被 rename 消费");
+});
+
+await check("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁，窗口内到达的行一条不丢（R-29）", async () => {
+	const { spawn } = await import("node:child_process");
+	const { paths } = freshProject("view-timeline-append-lock");
+	const line = (i) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
+	writeFileSync(paths.timeline, "", "utf8");
+	const readLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	const scrub = join(dirname(paths.timeline), "append-lock");
+	mkdirSync(scrub, { recursive: true });
+	const windowFile = join(scrub, "window");
+	const doneFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `done-${i}`));
+	const childScript = [
+		'import { existsSync, writeFileSync } from "node:fs";',
+		'import { pathToFileURL } from "node:url";',
+		'const build = process.env.STEWARD_UNIT_BUILD;',
+		'const { ViewFeed } = await import(pathToFileURL(`${build}/tui/view/feed.js`).href);',
+		"const [timeline, windowFile, doneFile, tag] = process.argv.slice(1);",
+		"const feed = new ViewFeed();",
+		"feed.attachTimeline(timeline);",
+		"const spin = (path, limitMs) => { const t0 = Date.now(); while (!existsSync(path)) { if (Date.now() - t0 > limitMs) return false; } return true; };",
+		"if (!spin(windowFile, 10_000)) { process.exit(3); }",
+		"for (let i = 0; i < 20; i += 1) feed.pushMessage({ from: 'boss', to: `w${tag}`, kind: 'assign', summary: `${tag}-${i}`, ts: Date.now() });",
+		"writeFileSync(doneFile, '1');",
+	].join("\n");
+	// 8 个真实子进程先各自 attach（此时文件还是空的，不会触发压缩），再等父进程开窗后连续追加。
+	const children = doneFiles.map((doneFile, i) =>
+		spawn(process.execPath, ["--input-type=module", "-e", childScript, paths.timeline, windowFile, doneFile, String(i)], {
+			stdio: ["ignore", "pipe", "pipe"],
+			env: { ...process.env },
+		}),
+	);
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 600));
+		// 种子行放在子进程 attach 之后：它们 attach 时不该触发压缩，压缩只由下面的父进程做一次。
+		writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
+		const feed = new ViewFeed();
+		// 注入点选在「补读完磁盘尾巴、即将 rename」这一刻：这是没有锁时唯一还会丢行的窗口。
+		// 追加方也持锁之后这里进不来（子进程会卡在锁上，等 rename 完成后才写），所以此处自旋是安全的。
+		feed.compactRenameHook = () => {
+			writeFileSync(windowFile, "1");
+			const t0 = Date.now();
+			while (Date.now() - t0 < 800 && !doneFiles.every((one) => existsSync(one))) {
+				// 同步自旋：压缩全程持锁，持锁的追加方在这段时间一条都写不进来。
+			}
+		};
+		try {
+			feed.attachTimeline(paths.timeline);
+		} finally {
+			feed.compactRenameHook = undefined;
+		}
+		await Promise.all(children.map((child) => new Promise((resolve, reject) => {
+			child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`追加子进程异常退出：${code}`))));
+		})));
+		const texts = readLines().map((one) => JSON.parse(one).summary);
+		const missing = [];
+		for (let tag = 0; tag < 8; tag += 1) {
+			for (let i = 0; i < 20; i += 1) if (!texts.includes(`${tag}-${i}`)) missing.push(`${tag}-${i}`);
+		}
+		assert(missing.length === 0, `并发追加的行不得落进被 rename 覆盖的旧 inode，丢了 ${missing.length} 条：${missing.slice(0, 8).join(",")}`);
+		assert(readLines().length === 660, `压缩产物应为 500 条留存 + 160 条并发追加，实际 ${readLines().length} 条`);
+		// 第二轮：再启动一次（660 行 > 上限）压回 500 条，追加进来的行必须仍一条不少——两轮压缩不累计丢行。
+		new ViewFeed().attachTimeline(paths.timeline);
+		const again = readLines().map((one) => JSON.parse(one).summary);
+		const lostAgain = again.filter((one) => /^\d+-\d+$/.test(String(one))).length;
+		assert(readLines().length === 500, `第二轮压缩应压回 500 条，实际 ${readLines().length} 条`);
+		assert(lostAgain === 160, `第二轮压缩后并发追加的 160 条仍须全在，实际 ${lostAgain} 条`);
+	} finally {
+		for (const child of children) child.kill("SIGKILL");
+		rmSync(scrub, { recursive: true, force: true });
+	}
 });

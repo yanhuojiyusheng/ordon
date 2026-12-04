@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { tryFileLock } from "../../project/lock.js";
+import { tryFileLock, withFileLock } from "../../project/lock.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
 import type {
@@ -114,6 +114,12 @@ export class ViewFeed {
 	 * read→rename 窗口，验证补尾巴分支确实把追加行写进了产物。
 	 */
 	compactDrainHook: (() => void) | undefined;
+
+	/**
+	 * 仅测试注入点：启动压缩在「补读完磁盘尾巴、即将 rename」处回调一次（生产恒 undefined）。
+	 * 追加方也持同一把锁之后，这段窗口里正常追加进不来；用例把窗口撑开，验证追加方确实被锁挡住。
+	 */
+	compactRenameHook: (() => void) | undefined;
 
 	readonly prefs: ViewPreferences = {
 		page: 0,
@@ -231,6 +237,9 @@ export class ViewFeed {
 							const appended = late.slice(fresh.length);
 							if (appended.trim().length > 0) appendFileSync(tmp, appended, "utf8");
 						}
+						// 测试注入点：生产恒空。这里已经是 rename 前最后一刻——没有锁的追加方会落进旧 inode，
+						// 持锁的追加方则会被挡在锁外，等 rename 之后才写。
+						this.compactRenameHook?.();
 						renameSync(tmp, filePath);
 						return true;
 					});
@@ -506,9 +515,21 @@ export class ViewFeed {
 			this.messages.splice(0, this.messages.length - MAX_MESSAGES);
 		}
 		if (this.timelineFile) {
+			const file = this.timelineFile;
 			try {
-				mkdirSync(dirname(this.timelineFile), { recursive: true });
-				appendFileSync(this.timelineFile, `${JSON.stringify(msg)}\n`, "utf8");
+				mkdirSync(dirname(file), { recursive: true });
+				const line = `${JSON.stringify(msg)}\n`;
+				// 追加与启动压缩共用同一把 `<timeline>.lock`：压缩持锁期间这里会等它让出，
+				// 行就不会落进马上被 rename 覆盖掉的旧 inode（第 6 轮换防实测 8 路并发丢了 7/16 行）。
+				// 等不到锁（理论上不该发生：压缩只持几个同步 syscall）就直接写，宁可冒极小的窗口风险，
+				// 也不静默丢掉这一行。
+				try {
+					withFileLock(`${file}.lock`, () => {
+						appendFileSync(file, line, "utf8");
+					});
+				} catch {
+					appendFileSync(file, line, "utf8");
+				}
 			} catch {
 				// 流水线落盘失败不影响主流程与内存展示。
 			}

@@ -9,10 +9,15 @@ export class ProjectBusyError extends Error {
 	}
 }
 
-/** SQLite 的文件锁由操作系统在进程退出时释放。锁文件本身应保留。 */
-export function acquireProjectLock(path: string, mode: "shared" | "exclusive"): () => void {
+/**
+ * SQLite 的文件锁由操作系统在进程退出时释放。锁文件本身应保留。
+ *
+ * `timeoutMs` 是 busy timeout：默认 0 = 抢不到当场报 `ProjectBusyError`；
+ * 需要「等对方让出锁」的调用方（例如 timeline 追加要等启动压缩的 rename 做完）传正数。
+ */
+export function acquireProjectLock(path: string, mode: "shared" | "exclusive", timeoutMs = 0): () => void {
 	mkdirSync(dirname(path), { recursive: true });
-	const db = new DatabaseSync(path, { timeout: 0 });
+	const db = new DatabaseSync(path, { timeout: timeoutMs });
 	try {
 		if (mode === "exclusive") db.exec("BEGIN EXCLUSIVE");
 		else db.exec("BEGIN; SELECT name FROM sqlite_master LIMIT 1");
@@ -36,6 +41,9 @@ const heldPathLocks = new Set<string>();
 /** 拒绝 thenable：async 回调在这里应当是编译错误，而不是运行期提前解锁。 */
 type NotPromise<T> = "then" extends keyof T ? never : unknown;
 
+/** `withFileLock` 的默认等待：压缩持锁只有几个同步 syscall，5s 足够，也不会把主流程卡住太久。 */
+const FILE_LOCK_TIMEOUT_MS = 5_000;
+
 /** 锁竞争标记：只有 `tryFileLock` 会传 `busy`，拿到它时把异常换成「当场被占用」。 */
 const LOCK_BUSY = Symbol("lock-busy");
 
@@ -44,13 +52,13 @@ const LOCK_BUSY = Symbol("lock-busy");
  *
  * `busy` 非空时锁竞争不抛 `ProjectBusyError`，直接返回该标记，由调用方决定如何处理。
  */
-function lockPathOnce<T>(path: string, run: () => T): T;
-function lockPathOnce<T>(path: string, run: () => T, busy: typeof LOCK_BUSY): T | typeof LOCK_BUSY;
-function lockPathOnce<T>(path: string, run: () => T, busy?: typeof LOCK_BUSY): T | typeof LOCK_BUSY {
+function lockPathOnce<T>(path: string, run: () => T, busy?: undefined, timeoutMs?: number): T;
+function lockPathOnce<T>(path: string, run: () => T, busy: typeof LOCK_BUSY, timeoutMs?: number): T | typeof LOCK_BUSY;
+function lockPathOnce<T>(path: string, run: () => T, busy?: typeof LOCK_BUSY, timeoutMs = 0): T | typeof LOCK_BUSY {
 	if (heldPathLocks.has(path)) return run();
 	let release: () => void;
 	try {
-		release = acquireProjectLock(path, "exclusive");
+		release = acquireProjectLock(path, "exclusive", timeoutMs);
 	} catch (error) {
 		if (busy === LOCK_BUSY && error instanceof ProjectBusyError) return LOCK_BUSY;
 		throw error;
@@ -76,6 +84,16 @@ export function withPathLock<T>(
 	run: () => T & NotPromise<T>,
 ): T {
 	return lockPathOnce(join(paths.locks, lockFileName), run);
+}
+
+/**
+ * 任意**绝对路径**锁文件上的阻塞短锁：抢不到就等 `timeoutMs`（默认 5s），仍抢不到才抛 `ProjectBusyError`。
+ *
+ * 用在「必须写进去、晚一点写也可以」的旁路写方（例如 timeline 追加）：与启动压缩共用同一把锁时，
+ * 它能保证本次写入不会落进马上被 rename 覆盖掉的旧 inode；等不到锁也比静默丢行好，所以交给调用方兜底。
+ */
+export function withFileLock<T>(lockFile: string, run: () => T & NotPromise<T>, options?: { timeoutMs?: number }): T {
+	return lockPathOnce(lockFile, run, undefined, options?.timeoutMs ?? FILE_LOCK_TIMEOUT_MS);
 }
 
 /**
