@@ -1472,7 +1472,7 @@ export class TaskController {
 			messageKind: "finish",
 			ok: outcome === "done",
 			taskId: cleanId,
-			summary: `${actionLabel} ${cleanId}（已移出任务目录）${summaryNote}`,
+			summary: `${actionLabel}（已移出任务目录）${summaryNote}`,
 		});
 
 		const memberStatus = this.host.tracker.get(target)?.state ?? "idle";

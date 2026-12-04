@@ -365,7 +365,6 @@ function drawCardMessageOverlay(
 	const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
 	const bodyText = bubble.text ?? bubble.msg.detail ?? bubble.msg.summary;
 	const kindText = messageKindLabel(bubble.msg.kind, bubble.msg.ok);
-	const taskSuffix = bubble.msg.taskId ? ` (${bubble.msg.taskId})` : "";
 
 	if (h === 1) {
 		const single = `${msgVis.headChar} ${bubble.msg.fromLabel}·${kindText}: ${bodyText}`;
@@ -373,7 +372,7 @@ function drawCardMessageOverlay(
 		return;
 	}
 
-	const header = `${msgVis.headChar} 来自 ${bubble.msg.fromLabel} · ${kindText}${taskSuffix}`;
+	const header = `${msgVis.headChar} 来自 ${bubble.msg.fromLabel} · ${kindText}`;
 	canvas.drawText(x, y, header, { ...msgVis.style, bold: true }, w, true, palette.ascii);
 
 	const wrapped = wrapDisplayLines(bodyText, w, h - 1, palette.ascii);
@@ -599,8 +598,7 @@ function drawMemberCard(
 	}
 
 	const mgrPrefix = card.isManager ? `${palette.icons.manager} ` : "";
-	const namePart = w >= 28 && member.codename !== member.name ? `${member.codename} ${member.name}` : member.codename;
-	const title = ` ${mgrPrefix}${namePart} · ${roleLabel(member.role)} `;
+	const title = ` ${mgrPrefix}${member.codename} · ${roleLabel(member.role)} `;
 
 	canvas.drawBox(x, y, w, h, borderStyle, {
 		kind: borderKind,
@@ -657,12 +655,11 @@ function drawMemberCard(
 		canvas.drawText(innerX, ry, line, lineStyle, innerW, true, palette.ascii);
 	}
 
-	// 底栏：worktree / taskId / 费用 / 火花线（宽屏）。
+	// 底栏：worktree 标记 / 费用 / 火花线（宽屏）；任务编号统一留到详情页查看。
 	if (hasFooter) {
 		const footerY = y + h - 2;
 		const leftParts: string[] = [];
-		if (member.worktreeBranch) leftParts.push(`${palette.icons.worktree} ${member.worktreeBranch}`);
-		if (member.taskId) leftParts.push(member.taskId);
+		if (member.worktreeBranch) leftParts.push(`${palette.icons.worktree} ${palette.ascii ? "worktree" : "隔离"}`);
 		if (member.cost > 0) leftParts.push(formatCost(member.cost));
 		const leftText = leftParts.join(" · ");
 
@@ -1015,7 +1012,7 @@ function drawTimeline(
 		const tag = `[${messageKindLabel(msg.kind, msg.ok)}] `;
 		x += canvas.drawText(x, y, tag, vis.style, maxX - x, false, palette.ascii);
 
-		const body = `${msg.taskId ? `${msg.taskId} ` : ""}${msg.detail ?? msg.summary}`;
+		const body = msg.detail ?? msg.summary;
 		const bodyStyle: CellStyle = msg.kind === "system" ? palette.systemStyle() : isCursor ? palette.style("text", { bold: true }) : palette.style("muted");
 		canvas.drawText(x, y, body, bodyStyle, maxX - x, true, palette.ascii);
 	}
@@ -1358,7 +1355,7 @@ function drawTasksPane(
 
 			const elapsed = formatDuration(Math.max(0, state.now - (item.startedAt ?? item.createdAt)));
 			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
-			const metaPart = ` ${elapsed}${wtTag} ${item.taskId} `;
+			const metaPart = ` ${elapsed}${wtTag} `;
 			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
 
 			const summaryText = item.text.replace(/\s+/g, " ").trim();
@@ -1375,7 +1372,7 @@ function drawTasksPane(
 
 			const dur = formatDuration(item.durationMs);
 			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
-			const metaPart = ` ${dur} ${formatClock(item.finishedAt)}${wtTag} ${item.taskId} `;
+			const metaPart = ` ${dur} ${formatClock(item.finishedAt)}${wtTag} `;
 			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
 
 			const rawSummary = (item.summary || item.text).replace(/\s+/g, " ").trim();

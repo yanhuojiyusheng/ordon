@@ -337,6 +337,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		}
 		const plain = lines.map((l) => stripTerminalSequences(l)).join("\n");
 		assert(plain.includes("BOSS") && plain.includes("小规"), `${w}x${h} 应渲染出 boss 与成员`);
+		assert(!plain.includes("T-12") && !plain.includes("部长1 m1"), `${w}x${h} 主视图应隐藏任务编号与成员英文 ID`);
 		if (w >= 60) {
 			assert(!plain.includes("⚙ talk") && !plain.includes("⚙ bash"), `${w}x${h} 卡片顶部不应再重复显示当前工具`);
 		}
@@ -360,8 +361,11 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		arrows,
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	assert(
-		activeBubbleLines.includes("来自 ") && activeBubbleLines.includes("消息 d1→boss") && activeBubbleLines.includes("消息 w11→m1"),
-		"3 秒内目标卡应整卡展示收到的消息",
+		activeBubbleLines.includes("来自 ") &&
+			activeBubbleLines.includes("消息 d1→boss") &&
+			activeBubbleLines.includes("消息 w11→m1") &&
+			!activeBubbleLines.includes("T-12"),
+		"3 秒内目标卡应整卡展示收到的消息且不显示任务编号",
 	);
 
 	const expiredBubbleSnap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 14_000 });
@@ -393,6 +397,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 	});
 	const detailPlain = detailLines.map((l) => stripTerminalSequences(l)).join("\n");
 	assert(detailPlain.includes("拆成两步完成") && detailPlain.includes("快捷键"), "详情页应含日志且帮助浮层可见");
+	assert(detailPlain.includes("(m1)") && detailPlain.includes("T-12"), "成员详情页应保持显示英文 ID 与任务编号");
 	assert(!detailPlain.includes("跟随 boss") && detailPlain.includes("思考强度："), "详情页应显示解析后的具体模型与思考强度");
 	assert(renderSparkline([0, 1, 3, 5, 2, 0, 0, 4, 8, 2, 1, 0], palette.icons).length === 12, "火花线固定 12 格");
 
@@ -1094,8 +1099,9 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 			inflightPlain.includes("[1] 在途任务 (2)") &&
 				inflightPlain.includes("boss → 承远") &&
 				inflightPlain.includes("承远 → 小满") &&
-				inflightPlain.includes("t-run-1"),
-			`在途标签应展示「派活人 → 执行人」与工单号：${inflightPlain}`,
+				!inflightPlain.includes("t-run-1") &&
+				!inflightPlain.includes("t-wait-2"),
+			`在途列表应仅展示「派活人 → 执行人」中文名，隐藏任务编号：${inflightPlain}`,
 		);
 
 		comp.handleInput("\t");
@@ -1103,9 +1109,9 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		assert(
 			historyPlain.includes("[2] 历史任务 (1)") &&
 				historyPlain.includes("承远 → 小满") &&
-				historyPlain.includes("t-hist-9") &&
+				!historyPlain.includes("t-hist-9") &&
 				historyPlain.includes("颜色校验全部通过"),
-			`历史标签应展示已持久化历史记录：${historyPlain}`,
+			`历史列表应展示已持久化历史记录且隐藏任务编号：${historyPlain}`,
 		);
 
 		comp.handleInput("\r");
@@ -1113,9 +1119,10 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		assert(
 			detailPlain.includes("任务详情") &&
 				detailPlain.includes("派活流向：承远 (m1) → 小满 (w1_1)") &&
+				detailPlain.includes("t-hist-9") &&
 				detailPlain.includes("重构主题配色逻辑") &&
 				detailPlain.includes("颜色校验全部通过"),
-			`任务详情应展示完整流向与摘要：${detailPlain}`,
+			`任务详情页应保留完整流向、编号与摘要：${detailPlain}`,
 		);
 
 		comp.handleInput("\x1b"); // 详情 → 任务列表

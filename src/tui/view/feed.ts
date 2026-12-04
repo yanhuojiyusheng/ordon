@@ -522,7 +522,7 @@ export class ViewFeed {
 			const toLabel = single ? single.codename : details.length > 0 ? `${details.length}人` : "团队";
 			const whoList = details
 				.map((item) => {
-					const base = item.codename && item.codename !== item.name ? `${item.codename}(${item.name})` : item.name;
+					const base = item.codename || item.name;
 					return item.role ? `${base}·${item.role}` : base;
 				})
 				.join("、");
