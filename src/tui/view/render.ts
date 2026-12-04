@@ -50,6 +50,11 @@ export interface RenderState {
 	timelineCursor: number;
 	linkMode?: LinkOverlayMode;
 	arrows: readonly ActiveArrowState[];
+	/**
+	 * 渲染期回写的「还能滚多远」上限：详情页画完就写入，调用方据此把
+	 * detailScroll / tasksDetailScroll 钳回区间，避免滚过头之后要连按十几次才回来。
+	 */
+	scrollLimits?: { detail: number; tasksDetail: number };
 }
 
 /** 把视图快照、布局与活跃箭头渲染到二维字符画布，返回固定行数 ANSI 文本。 */
@@ -61,6 +66,11 @@ export function renderViewToCanvas(
 ): Canvas {
 	let snapshot = inputSnapshot;
 	const canvas = new Canvas(layout.width, layout.height);
+	// 每帧重算滚动上限：本帧没画到的详情页对应上限为 0（等于回到顶部）。
+	if (state.scrollLimits) {
+		state.scrollLimits.detail = 0;
+		state.scrollLimits.tasksDetail = 0;
+	}
 	const allDeptNames = snapshot.departments.map((d) => d.name).filter(Boolean);
 
 	// 收集起飞高亮与抵达闪烁的目标集合；飞行途中的目标先不弹消息气泡，等箭头抵达再弹。
@@ -1018,6 +1028,7 @@ function drawDetailPane(
 	}
 
 	const maxOffset = Math.max(0, rawLogs.length - logRows);
+	if (state.scrollLimits) state.scrollLimits.detail = maxOffset;
 	const clampedScroll = Math.max(0, Math.min(state.detailScroll, maxOffset));
 	const start = Math.max(0, rawLogs.length - logRows - clampedScroll);
 	const slice = rawLogs.slice(start, start + logRows);
@@ -1238,6 +1249,7 @@ function drawTasksPane(
 		}
 
 		const maxOffset = Math.max(0, bodyLines.length - bodyRows);
+		if (state.scrollLimits) state.scrollLimits.tasksDetail = maxOffset;
 		const scroll = Math.max(0, Math.min(state.tasksDetailScroll ?? 0, maxOffset));
 		const visible = bodyLines.slice(scroll, scroll + bodyRows);
 		for (let i = 0; i < visible.length; i++) {

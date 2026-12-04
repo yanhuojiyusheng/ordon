@@ -1256,3 +1256,61 @@ await check("view/replay-bubble：按 r 重放与 timeline 重启恢复保留扩
 		comp.dispose();
 	}
 });
+
+await check("view/animator：排队补位沿用真实路线长度，短路线不再被拉成 1 秒匀速", () => {
+	const anim = new MessageAnimator("on");
+	const mk = (i) => ({ id: `m-${i}`, ts: 0, from: "boss", fromLabel: "boss", to: `w${i}`, toLabel: `w${i}`, kind: "assign", summary: `t${i}` });
+	for (let i = 0; i < 6; i++) anim.enqueue(mk(i), 0, 40);
+	assert(anim.tick(10).length === 6, "6 条并发槽应被前 6 条占满");
+	// 第 7 条只走 4 格（飞行 550ms），第 8 条 400 格（封顶 1500ms），都先进队列。
+	anim.enqueue(mk(6), 20, 4);
+	anim.enqueue(mk(7), 30, 400);
+	// 前 6 条生命周期 220+1000+500+650=2370ms，补位项在 t=2370 起飞。
+	const drained = anim.tick(2370).filter((a) => a.msg.id === "m-6" || a.msg.id === "m-7");
+	assert(drained.length === 2, `队列补位后应同时起飞两条款：${drained.map((a) => a.msg.id)}`);
+	const shortLine = anim.tick(2370 + 800).find((a) => a.msg.id === "m-6");
+	assert(shortLine?.phase === "arrive", `4 格短路线 770ms 就该抵达，实际 ${shortLine?.phase}`);
+	const longLine = anim.tick(2370 + 800).find((a) => a.msg.id === "m-7");
+	assert(longLine?.phase === "fly", `400 格长路线此刻应仍在飞行，实际 ${longLine?.phase}`);
+});
+
+await check("view/detail-scroll：详情日志滚过头后按键立刻有反应，不必用超出量换来回收", () => {
+	const logs = Array.from({ length: 200 }, (_, i) => `第 ${String(i).padStart(3, "0")} 行日志`);
+	const source = makeSnapshotSource(makeTeamFixture(1, 2), {
+		statuses: new Map([["m1", { name: "m1", state: "running", lastEventAt: 60_000, recent: logs }]]),
+	});
+	const feed = new ViewFeed();
+	const fakeTui = { terminal: { rows: 32, columns: 110 }, requestRender() {} };
+	const comp = new StewardViewComponent(
+		fakeTui,
+		fakeTheme("dark"),
+		feed,
+		{
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false }),
+		},
+		[],
+		() => {},
+	);
+	try {
+		feed.prefs.selectedId = "m1";
+		comp.handleInput("\r");
+		const opened = stripTerminalSequences(comp.render(110).join("\n"));
+		assert(opened.includes("第 199 行日志"), `详情页默认停在最新日志：\n${opened.slice(0, 160)}`);
+		// 一路 pageUp 到顶（远超上限），每步都按真实循环重渲染。
+		for (let i = 0; i < 60; i++) {
+			comp.handleInput("\x1b[5~");
+			comp.render(110);
+		}
+		const top = stripTerminalSequences(comp.render(110).join("\n"));
+		assert(top.includes("第 000 行日志"), `pageUp 到顶应露出最早一行：\n${top.slice(0, 160)}`);
+		// 到顶后按一次 pageDown 必须立刻回落；旧实现状态记着超出的偏移，这一下毫无反应。
+		comp.handleInput("\x1b[6~");
+		const back = stripTerminalSequences(comp.render(110).join("\n"));
+		assert(!back.includes("第 000 行日志"), `到顶后按一次 pageDown 应立即离开顶部：\n${back.slice(0, 160)}`);
+	} finally {
+		comp.dispose();
+	}
+});

@@ -52,7 +52,8 @@ interface InternalArrow {
  */
 export class MessageAnimator {
 	private active: InternalArrow[] = [];
-	private queue: ViewMessage[] = [];
+	/** 排队项连同入队时的路线长度一起记住，补位时按真实距离算飞行时长。 */
+	private queue: { msg: ViewMessage; pathLengthHint: number }[] = [];
 	private motion: "on" | "off";
 	private paused = false;
 	private pausedAt: number | undefined;
@@ -109,7 +110,7 @@ export class MessageAnimator {
 			this.active.push(this.createItem(msg, t, pathLengthHint));
 		} else {
 			if (this.queue.length >= 64) this.queue.shift();
-			this.queue.push(msg);
+			this.queue.push({ msg, pathLengthHint });
 		}
 	}
 
@@ -211,8 +212,8 @@ export class MessageAnimator {
 
 		this.active = nextActive;
 		while (this.active.length < MAX_CONCURRENT && this.queue.length > 0) {
-			const msg = this.queue.shift()!;
-			const item = this.createItem(msg, t, 40);
+			const queued = this.queue.shift()!;
+			const item = this.createItem(queued.msg, t, queued.pathLengthHint);
 			this.active.push(item);
 			out.push({
 				msg: item.msg,

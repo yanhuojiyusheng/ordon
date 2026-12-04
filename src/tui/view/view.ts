@@ -182,6 +182,8 @@ export class StewardViewComponent implements Component {
 	private tasksCursor = 0;
 	private tasksDetailOpen = false;
 	private tasksDetailScroll = 0;
+	/** 渲染期回写的滚动上限，按键处理后据它把详情滚动钳回区间。 */
+	private readonly scrollLimits = { detail: 0, tasksDetail: 0 };
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
 
@@ -317,7 +319,12 @@ export class StewardViewComponent implements Component {
 			timelineCursor: this.feed.prefs.timelineCursor,
 			linkMode: this.feed.prefs.linkMode,
 			arrows,
+			scrollLimits: this.scrollLimits,
 		});
+
+		// 详情页滚过头后把状态钳回上限，否则要连按十几次才能看到内容回落。
+		this.detailScroll = Math.min(this.detailScroll, this.scrollLimits.detail);
+		this.tasksDetailScroll = Math.min(this.tasksDetailScroll, this.scrollLimits.tasksDetail);
 
 		// 有活跃动画、运行中成员或闪烁告警时维持 20fps 驱动；静止时不挂定时器。
 		const hasRunningMember = snapshot.departments.some((d) => d.runningCount > 0 || d.alertCount > 0);
