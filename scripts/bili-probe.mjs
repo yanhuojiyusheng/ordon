@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 const rackPath = fileURLToPath(new URL("../src/rack/rack.ts", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "steward-bili-"));
 const biliTools = ["compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule"];
+// 管理工具只属于 manager；talk 则每个角色都有，只是能联系的对象受运行时约束。
+const MANAGEMENT_TOOLS = ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"];
 const fixture = `export default (pi) => {
 	for (const name of ${JSON.stringify([...biliTools, "unrelated_tool"])}) {
 		pi.registerTool({ name, label: name, description: name, parameters: { type: "object", properties: {} },
@@ -72,8 +74,11 @@ try {
 			const tools = await listTools(role);
 			assert.deepEqual(biliTools.filter((name) => !tools.includes(name)), [], role);
 			assert(tools.includes("wait"), role);
+			assert(tools.includes("talk"), `${role} 应保留受范围约束的 talk`);
 			assert(!tools.includes("unrelated_tool"), role);
-			if (role !== "manager") assert(!tools.includes("hire") && !tools.includes("talk"), role);
+			const management = MANAGEMENT_TOOLS.filter((name) => tools.includes(name));
+			if (role === "manager") assert.deepEqual(management, MANAGEMENT_TOOLS, role);
+			else assert.deepEqual(management, [], `${role} 不应拿到管理工具：${management.join(",")}`);
 			if (role === "reviewer" || role === "planner") assert(!tools.includes("write") && !tools.includes("edit"), role);
 		}
 		assert.deepEqual(await listTools("worker", ["read"]), ["read"]);

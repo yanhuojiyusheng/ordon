@@ -65,11 +65,12 @@ const check = (name, ok, detail) => {
 try {
 	await send({ type: "hello" });
 
+	// talk 是每个角色都有的受范围约束工具；管理工具（hire/fire/create_task/update_task/finish_task/worktree/note）只给 manager。
 	for (const [role, expected, forbidden] of [
-		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "talk", "report", "wait"], ["write", "edit", "hire", "fire", "create_task", "finish_task", "worktree"]],
-		["planner", ["read", "grep", "find", "ls", "codemode", "talk", "report", "wait"], ["write", "edit", "bash", "hire", "fire", "create_task", "finish_task", "worktree"]],
-		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "finish_task", "worktree", "talk", "note", "report", "wait"], ["write", "edit"]],
-		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "talk", "report", "wait"], ["hire", "fire", "create_task", "finish_task", "worktree"]],
+		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
+		["planner", ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "bash", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
+		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "update_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"], ["write", "edit"]],
+		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"], ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
 	]) {
 		const name = `probe-${role}`;
 		await send({ type: "spawn", name, cwd: workdir, role, codename: "探针", up: "boss" });
