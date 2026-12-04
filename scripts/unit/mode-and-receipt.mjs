@@ -1760,6 +1760,92 @@ await check("mode=all 显式 tasks 按归属过滤：混入他人在途单不再
 	}
 });
 
+await check("checkBossWait 显式 tasks 与 armWaitBarrier 同口径：跨部门混跑时他人在途单不再被放行、也不出错文案回执", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-wait-ownership-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m2", codename: "阿二管", role: "manager", department: "ops" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w3", codename: "阿三", role: "worker", department: "ops" },
+		]);
+		saveTeam(paths, team);
+		const bossInbox = [];
+		const gates = new Map();
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				bossInbox.push(text);
+			},
+		});
+		runtime.pool.runTask = async (member) => {
+			await gates.get(member)?.promise;
+			return { status: "done", text: `${member} 提交` };
+		};
+		runtime.pool.insert = async () => "";
+		runtime.pool.abort = async () => {};
+		runtime.start();
+		gates.set("w1", Promise.withResolvers());
+		gates.set("w3", Promise.withResolvers());
+		const own = await runtime.talk("w1", "boss 直派 A", false);
+		const foreign = await runtime.talk("w3", "跨部门 B", false, "m2");
+		const waitFor = async (predicate, timeout = 2000) => {
+			const deadline = Date.now() + timeout;
+			while (Date.now() < deadline) {
+				if (predicate()) return true;
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			return predicate();
+		};
+
+		// 1) 混合列表（己方直派 + 他部门主管在途）：门禁放行，屏障只汇聚己方。
+		assert(
+			runtime.checkBossWait({ mode: "all", tasks: [own.taskId, foreign.taskId] }).allowed === true,
+			"混入他人在途单的列表应放行 boss wait",
+		);
+		const mixed = runtime.armWaitBarrier("boss", { mode: "all", tasks: [own.taskId, foreign.taskId] });
+		assert(
+			mixed.armed && JSON.stringify(mixed.tracking) === JSON.stringify([own.taskId]),
+			`boss 屏障应只登记己方任务：${JSON.stringify(mixed)}`,
+		);
+
+		// 2) 己方结清即醒，回执只汇聚己方，且不出现「均已结束」这类与事实相反的文案。
+		gates.get("w1").resolve();
+		assert(await waitFor(() => bossInbox.length >= 1), "己方单结清应立刻唤醒 boss");
+		assert(
+			bossInbox[0].includes(own.taskId) && !bossInbox[0].includes(foreign.taskId),
+			`唤醒回执只应汇聚己方任务：${bossInbox[0]}`,
+		);
+		assert(!bossInbox[0].includes("均已结束"), `回执不应声称目标已结束：${bossInbox[0]}`);
+
+		// 3) 全他人在途单：门禁直接拒绝，理由如实说明「并非由你派出」。
+		const foreignOnly = runtime.checkBossWait({ mode: "all", tasks: [foreign.taskId] });
+		assert(foreignOnly.allowed === false, "全他人在途单不应被放行");
+		assert(
+			foreignOnly.reason.includes("并非由你派出") && !foreignOnly.reason.includes("均已结束"),
+			`理由应如实覆盖「非己方派出」：${foreignOnly.reason}`,
+		);
+
+		// 4) 全己方已结束：仍拒绝，且沿用既有「已结束/不在途」文案。
+		assert(
+			await waitFor(() => runtime.checkBossWait({ mode: "any", tasks: [own.taskId] }).allowed === false),
+			"己方单结清后不应再放行",
+		);
+		const ended = runtime.checkBossWait({ mode: "any", tasks: [own.taskId] });
+		assert(
+			ended.reason === "指定的任务均已结束或不在途，无需 wait。请直接验收结单、继续推进或结束本轮。",
+			`己方已结束的文案应逐字不变：${ended.reason}`,
+		);
+
+		gates.get("w3").resolve();
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢复重锚状态块唤醒原工作成员，idle 保持 idle", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { LiveContext, STEWARD_CONTEXT_TYPE } = await load("extension/retention.js");

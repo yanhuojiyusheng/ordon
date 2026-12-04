@@ -203,11 +203,16 @@ export class DeliveryController {
 		}
 		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
 		if (requested?.length) {
-			const hasActive = requested.some((id) => this.host.pending.has(id));
-			if (!hasActive) {
+			// 与 armWaitBarrier 同口径：只认归自己所有的在途单，否则他人在途单先被放行、
+			// 再被 arm 剔除成 skipped，回执却称「均已结束」，与事实相反并诱导重复派活。
+			const hasOwnActive = requested.some((id) => waitBarrierOwnedBy("boss", this.host.pending.get(id)));
+			if (!hasOwnActive) {
+				const stillInFlight = requested.some((id) => this.host.pending.has(id));
 				return {
 					allowed: false,
-					reason: "指定的任务均已结束或不在途，无需 wait。请直接验收结单、继续推进或结束本轮。",
+					reason: stillInFlight
+						? "指定的任务仍在途，但并非由你派出、不在你的等待范围内，无需 wait。请等待自己派出的任务，或直接结束本轮。"
+						: "指定的任务均已结束或不在途，无需 wait。请直接验收结单、继续推进或结束本轮。",
 				};
 			}
 			return { allowed: true };
