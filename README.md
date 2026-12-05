@@ -55,7 +55,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```
 /steward 修复 README 里的错字
   ↓ 闲聊问答直接回复；实质性需求由 boss 先只读调研，调 create_task({ target: "boss", goal: "..." }) 自建根任务
-  ↓ 1~2 步免调 plan；预计 ≥ 3 步调 plan({ note?, steps }) 维护 0~8 步三态清单（零弹窗、保前缀缓存）
+  ↓ 1~2 步免调 plan；预计 ≥ 3 步调 plan({ note?, steps }) 维护 2～8 步三态清单（传 [] 清空，零弹窗、保前缀缓存）
   ↓ 空团队首建期：write / edit 与对成员 create_task / talk 被硬拦；bash 套只读沙箱跑
   ↓ hire 提交首批雇佣申请（落盘 approval.json，无时限）→ 自动弹出雇佣审批 → 用户同意 → 成员入册
   ↓ 已有团队跨任务复用全程无弹窗（招完少于 10 人直接免审入册）
