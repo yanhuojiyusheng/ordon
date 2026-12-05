@@ -87,6 +87,34 @@ check("H1：docs/DESIGN.md 同样写明只读是约定", () => {
 	assert(design.includes("bash"), "DESIGN.md 的说明里要点出 bash 这个口子");
 });
 
+// H1：`/tmp` 语义不能写成「常驻可写」。`sandboxCommand()` 的 `--tmpfs /tmp` 只活在单条命令里，
+// 且 cwd 落在 /tmp 下时 `covered()` 干脆不挂 tmpfs（此时 /tmp 只读）。写成「仅 /tmp 可写」会
+// 让审查者跨调用在 /tmp 建夹具，下一条命令就 ENOENT。
+check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、不跨调用保留、cwd 在 /tmp 下也只读", () => {
+	const texts = [
+		["src/prompts/rules/reviewer.md", read("src/prompts/rules/reviewer.md")],
+		["src/prompts/rules/manager.md", read("src/prompts/rules/manager.md")],
+		["src/prompts/rules/boss.md", read("src/prompts/rules/boss.md")],
+		["docs/DESIGN.md", read("docs/DESIGN.md")],
+		["README.md", readme],
+	];
+	for (const [file, text] of texts) {
+		assert(!/仅\s*`?\/tmp`?\s*可写/.test(text), `${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`);
+		assert(/不跨(?:调用|下一次)/.test(text), `${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`);
+	}
+	const design = read("docs/DESIGN.md");
+	assert(design.includes("单条命令") && design.includes("covered()"), "DESIGN 要写清 tmpfs 的单条命令生命周期与 cwd 覆盖例外");
+});
+
+// worktree 的 node_modules 只是「共享软链」，写入拦截靠 worktree-guard，不是文件系统级只读。
+check("H1：DESIGN 的 worktree node_modules 写明共享软链 + 守卫禁写，不写成只读软链", () => {
+	const design = read("docs/DESIGN.md");
+	const worktreeSection = design.slice(design.indexOf("## 并行写与隔离"));
+	assert(!worktreeSection.includes("只读软链"), "DESIGN 不能把 worktree 的 node_modules 说成「只读软链」（实际是共享软链 + 守卫拦写入）");
+	assert(/共享符号链接|共享软链/.test(worktreeSection), "DESIGN 要写明 node_modules 是逐包/逐 `.bin` 的共享软链");
+	assert(worktreeSection.includes("worktree-guard"), "DESIGN 要写明写入靠 worktree-guard 拦，而非文件系统只读");
+});
+
 // L1：README 版本号跟 package.json、src/extension/steward.ts 三处一致。
 check("L1：README 版本号与 package.json / src/extension/steward.ts 一致", () => {
 	const fromPkg = pkg.version;

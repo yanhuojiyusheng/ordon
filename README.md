@@ -67,7 +67,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 - **需求演进可就地修订**：用户中途调整或补充需求时，boss 与部长可调用 `update_task({ taskId, goal?, files?, context?, boundaries?, verify? })` 就地更新未结单任务的契约（若下属工单处于 `pending_review`，会自动重激活并切回原隔离 worktree 续改）。
 - **空团队硬拦而不是软提示**：花名册为空且尚未完成首批入册时，对成员的 `create_task` / `talk` 直接拦截，`write` / `edit` 以及**会写文件的** `bash` / `powershell` 命令被 `tool_call` 钩子 `block`（`runtime.blockedFromEditing()`）。
 - **bash 交给内核，不靠字符串黑名单**：调研全靠 `bash`（`git log`、`git diff`、`rg`、`ls`、`pnpm typecheck`），一刀切会把调研也堵死。`runtime.shellGate()` 只有一种判法：
-  沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换 tmpfs，命令照常出结果但写不动任何东西。
+  沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换一份**只活这一条命令**的 tmpfs，命令照常出结果但写不动任何业务文件（写进 `/tmp` 的内容命令结束即丢弃，不跨下一次调用保留；cwd 落在 `/tmp` 下时这份 tmpfs 不挂，`/tmp` 也一并只读）。
   白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
   沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只放行明显只读命令（`isReadOnlyCommand()`），其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
 - **必须组建团队**。花名册为空时用 `hire` 申请首次雇佣，成员入册后再实施；**审批没有时限**，切会话、重启 Pi 都不影响，用户回来批了才算数。已有团队跨任务复用，招完少于 10 人直接入册。
@@ -177,7 +177,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直�
 | planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | 纯只读调研与拆解方案；可随时 `report({ to: "boss" })` 越级 |
 
 - **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `plan` / `hire` / `update_task` / `get_task` / `finish_task` / `talk` / `pause` / `resume`（及部长侧 `worktree`）标为 `model-only`，禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
-- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 与 `manager` 的 `bash` 默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
+- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 与 `manager` 的 `bash` 默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
 - manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker；`manager` 另持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`），主分支 `merge` 仍专属于 boss。
 
 ### 只读是约定，不是沙箱（已接受的风险）
