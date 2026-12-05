@@ -206,10 +206,20 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const bossTasks = input.bossTasks ?? [];
 	const taskText = (input.task ?? "").trim();
 
+	// 强一致 scope：仅空团队首建切换（0 ↔ N）、审批状态切换与卡死告警会立刻重锚；
+	// 收尾终态（finished）与其余由 Boss 自身工具触发的变更一样归入 lazyScope，
+	// 避免 Boss 调完 finish_task 吐最后一句交付总结时击穿整段对话缓存。
+	const scope = [
+		members.length === 0 ? "empty" : "has-team",
+		stalled.length > 0 ? `stall:${stalled.length}` : "",
+		input.approval ?? "-",
+	].join("|");
+
 	if (input.finished && bossTasks.length === 0) {
 		return {
 			state: "[STEWARD WRAPPING UP]\n当前根任务已结单收尾。只有用户提出新需求时再建立新任务。",
-			scope: "finished",
+			scope,
+			lazyScope: "finished",
 		};
 	}
 
@@ -282,17 +292,11 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		.sort((a, b) => a.name.localeCompare(b.name))
 		.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}`)
 		.join(",");
-	// 强一致 scope：仅空团队首建切换（0 ↔ N）、审批状态切换、卡死告警与收尾终态会立刻重锚；
-	// 其余由 Boss 自身工具触发的编制/黑板/根任务/暂停变化（tool_result 已在上下文尾部）归入 lazyScope，
+	// 其余由 Boss 自身工具触发的编制/黑板/根任务/暂停/收尾终态变化（tool_result 已在上下文尾部）归入 lazyScope，
 	// 走压缩/TTL 免费搭便车 + 33 轮兜底（plan 更新仍不进入任一 scope）。
-	const scope = [
-		members.length === 0 ? "empty" : "has-team",
-		stalled.length > 0 ? `stall:${stalled.length}` : "",
-		input.approval ?? "-",
-		input.finished ? "finished" : "open",
-	].join("|");
 	const lazyScope = [
 		input.paused ? "paused" : "active",
+		input.finished ? "finished" : "open",
 		rosterSig,
 		shortHash(board),
 		bossTasks.length === 0 ? shortHash(taskText) : "",

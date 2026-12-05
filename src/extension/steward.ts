@@ -926,8 +926,8 @@ export default function (pi: ExtensionAPI) {
 	 * 隐藏状态块（仿 pi-goal-x 的 one block / one position）。
 	 *
 	 * 块在首次锚定于历史尾部后保持原地冻结，跨轮继续复用以保住 GPT/OpenAI 前缀缓存；
-	 * 强一致 scope（首建切换/审批/卡死告警/结单）与外部 `/steward` 命令（`requestReanchor`）立刻重锚，
-	 * 弱一致 lazyScope（Boss 自身工具引发的编制/黑板/根单/暂停变更）在显式压缩、TTL 过期、
+	 * 强一致 scope（首建切换/审批/卡死告警）与外部 `/steward` 命令（`requestReanchor`）立刻重锚，
+	 * 弱一致 lazyScope（Boss 自身工具引发的编制/黑板/根单/暂停/结单收尾变更）在显式压缩、TTL 过期、
 	 * 历史改写（`session_compact` / `session_tree`）或首次漂移后满 33 轮时搭便车/兜底重锚。
 	 */
 	const live = new LiveContext();

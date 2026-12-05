@@ -33,7 +33,7 @@ boss 与所有成员共用 `LiveContext`（[retention.ts](../src/extension/reten
 
       | 角色 | `scope`（强一致：立刻重锚） | `lazyScope`（弱一致：搭便车 + 33 轮兜底） | 永不触发重锚（顺带渲染） |
       | --- | --- | --- | --- |
-      | **Boss** | 空团队首建切换（`empty ↔ has-team`）、卡死告警（`stall`）、雇佣审批态（`approval`）、结单态（`finished`），以及用户外部 `/steward` 命令变更（经 `live.requestReanchor()`） | Boss 自身工具可感知的慢变字段：暂停态（`paused`）、已有团队后的编制变更（`roster`）、`board.md`、任务标题与自身根单（`bossTasks`） | `plan`、`facts`、成员实时忙闲 |
+      | **Boss** | 空团队首建切换（`empty ↔ has-team`）、卡死告警（`stall`）、雇佣审批态（`approval`），以及用户外部 `/steward` 命令变更（经 `live.requestReanchor()`） | Boss 自身工具可感知的慢变字段：暂停态（`paused`）、结单收尾态（`finished`）、已有团队后的编制变更（`roster`）、`board.md`、任务标题与自身根单（`bossTasks`） | `plan`、`facts`、成员实时忙闲 |
       | **非 boss 成员** | 自身工作目录（`[CWD]`，切 worktree 立刻重锚）、自身角色/部门（`role`/`dept`）、个人交接笔记（`notes`）、自身任务表（`tasks`：派活、`update_task`、状态变更、`finish_task`） | 同事列表（`[TEAM]`）与全局黑板（`[BOARD]`）——改黑板/招新人广播不再强推 `reanchor`，等下一次派活或便车窗口同步 | `plan`、`facts`、同事与 boss 实时态 |
 
     - **搭便车窗口（`lazyDirty` 时零成本顺带刷新）**：一旦出现显式 `compress` 工具回执（Signal 1）、`📦 [ACP]` 压缩标记（Signal 2）、Pi 原生 `session_compact` / 切分支 `session_tree`、任意强一致 `scope` 变更、显式 `reanchor: true` / `requestReanchor()`，或距上次请求空闲超过缓存 TTL（`DEFAULT_CACHE_TTL_MS = 270_000`，即 4.5 分钟自然失效窗口），立刻借势重锚并清零漂移计数。

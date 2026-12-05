@@ -725,6 +725,18 @@ await check("缓存：状态块默认尾部锚定，成员实时态与 bossState
 		bossBoardChanged?.scope === first.scope && bossBoardChanged?.lazyScope !== first.lazyScope,
 		"Boss 修改黑板应只改 lazyScope（走搭便车 + 33 轮兜底），不改强一致 scope",
 	);
+	const bossFinished = buildStewardState({
+		task: "修错字",
+		team,
+		statuses: [],
+		planned: true,
+		tasks: new Map(),
+		finished: true,
+	});
+	assert(
+		bossFinished?.scope === first.scope && bossFinished?.lazyScope !== first.lazyScope,
+		"Boss 结单收尾（finished=true）应只改 lazyScope，避免收尾最后一句击穿整段对话缓存",
+	);
 	const bossEmptyTeam = buildStewardState({
 		task: "修错字",
 		team: { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} },
