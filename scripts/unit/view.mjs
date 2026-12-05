@@ -1672,49 +1672,152 @@ await check("view/timeline-compact：8 路并发追加与启动压缩共用同�
 	const scrub = join(dirname(paths.timeline), "append-lock");
 	mkdirSync(scrub, { recursive: true });
 	const windowFile = join(scrub, "window");
+	const readyFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `ready-${i}`));
+	const startedFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `started-${i}`));
 	const doneFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `done-${i}`));
+	const stallFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `stall-${i}`));
+	// 夹具窗口预算：独立于生产 `withFileLock` 的 5s 追加锁等待（`src/project/lock.ts:50`），
+	// 3000ms 自旋 + 400ms 宽窗 = 持锁最多 3400ms，明显小于 5000。
+	// 预算内没到齐就立刻释放压缩锁并点名判红，绝不让早到的写者撞上生产锁超时后的无锁写入。
+	const WINDOW_BUDGET_MS = 3_000;
 	const childScript = [
 		'import { existsSync, writeFileSync } from "node:fs";',
 		'import { pathToFileURL } from "node:url";',
 		'const build = process.env.STEWARD_UNIT_BUILD;',
 		'const { ViewFeed } = await import(pathToFileURL(`${build}/tui/view/feed.js`).href);',
-		"const [timeline, windowFile, doneFile, tag] = process.argv.slice(1);",
+		"const [timeline, windowFile, readyFile, startedFile, doneFile, stallFile, tag] = process.argv.slice(1);",
+		"const slowMs = Number(process.env.STEWARD_R29_SLOW_ATTACH_MS ?? 0);",
+		"if (slowMs > 0) await new Promise((resolve) => setTimeout(resolve, slowMs));",
+		"const lateMs = Number(process.env.STEWARD_R29_LATE_WRITER_MS ?? 0);",
+		"const lateTag = process.env.STEWARD_R29_LATE_WRITER_TAG;",
+		"const bornAt = Date.now();",
 		"const feed = new ViewFeed();",
 		"feed.attachTimeline(timeline);",
+		// attach 完成必须显式上报：父进程收齐 8 份 ready 才写种子并开窗，不再靠 sleep 猜谁已经 attach 完；
+		// 文件内容记本路真实 attach 耗时（失败时点名用）。
+		"writeFileSync(readyFile, String(Date.now() - bornAt));",
+		// 仅夹具用：制造「某一路迟迟不进窗口」的负控场景（验证夹具预算能点名判红而不是挂起）。
+		"if (lateMs > 0 && tag === lateTag) {",
+		"  writeFileSync(stallFile, String(lateMs));",
+		"  await new Promise((resolve) => setTimeout(resolve, lateMs));",
+		"}",
 		"const spin = (path, limitMs) => { const t0 = Date.now(); while (!existsSync(path)) { if (Date.now() - t0 > limitMs) return false; } return true; };",
 		"if (!spin(windowFile, 10_000)) { process.exit(3); }",
+		// 进窗口先打标记，父进程据此确认 8 路都真的站到了 rename 窗口里（而不是还在启动）。
+		"writeFileSync(startedFile, '1');",
+		"const pushAt = Date.now();",
 		"for (let i = 0; i < 20; i += 1) feed.pushMessage({ from: 'boss', to: `w${tag}`, kind: 'assign', summary: `${tag}-${i}`, ts: Date.now() });",
-		"writeFileSync(doneFile, '1');",
+		// 记下这 20 次追加的总耗时（包含等锁），用来证明全程没撞上生产 `withFileLock` 的 5s 等待上限、
+		// 因而不会走无锁降级写入。
+		"writeFileSync(doneFile, String(Date.now() - pushAt));",
 	].join("\n");
-	// 8 个真实子进程先各自 attach（此时文件还是空的，不会触发压缩），再等父进程开窗后连续追加。
-	const children = doneFiles.map((doneFile, i) =>
-		spawn(process.execPath, ["--input-type=module", "-e", childScript, paths.timeline, windowFile, doneFile, String(i)], {
-			stdio: ["ignore", "pipe", "pipe"],
-			env: { ...process.env },
-		}),
+	// 8 个真实子进程先各自 attach 并写 ready 文件（此时文件还是空的，不会触发压缩），
+	// 父进程等齐 8 份 ready 才写种子并开窗，压缩只由下面的父进程做一次。
+	const children = readyFiles.map((readyFile, i) =>
+		spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				childScript,
+				paths.timeline,
+				windowFile,
+				readyFile,
+				startedFiles[i],
+				doneFiles[i],
+				stallFiles[i],
+				String(i),
+			],
+			{ stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
+		),
 	);
+	// 等齐一批标记文件；任一路子进程提前退出或超时就抛错——失败有界，不会在 try 里挂死。
+	const waitForMarks = async (label, files, deadlineMs = 15_000) => {
+		const t0 = Date.now();
+		while (!files.every((one) => existsSync(one))) {
+			const dead = children.findIndex((child) => child.exitCode !== null || child.signalCode !== null);
+			if (dead >= 0) throw new Error(`${label}：子进程 ${dead} 提前退出（${children[dead].exitCode ?? children[dead].signalCode}）`);
+			if (Date.now() - t0 > deadlineMs) {
+				throw new Error(`${label}：${deadlineMs}ms 内仍有 ${files.filter((one) => !existsSync(one)).length} 路子进程未上报`);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+	};
+	let enteredWindow = 0;
+	let wroteInsideWindow = 0;
+	let windowShortfall = "";
 	try {
-		await new Promise((resolve) => setTimeout(resolve, 600));
-		// 种子行放在子进程 attach 之后：它们 attach 时不该触发压缩，压缩只由下面的父进程做一次。
+		await waitForMarks("attach 上报", readyFiles);
+		// 种子行放在 8 路 attach 之后：它们 attach 时不该触发压缩，压缩只由下面的父进程做一次。
 		writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
 		const feed = new ViewFeed();
 		// 注入点选在「补读完磁盘尾巴、即将 rename」这一刻：这是没有锁时唯一还会丢行的窗口。
 		// 追加方也持锁之后这里进不来（子进程会卡在锁上，等 rename 完成后才写），所以此处自旋是安全的。
 		feed.compactRenameHook = () => {
 			writeFileSync(windowFile, "1");
-			const t0 = Date.now();
-			while (Date.now() - t0 < 800 && !doneFiles.every((one) => existsSync(one))) {
-				// 同步自旋：压缩全程持锁，持锁的追加方在这段时间一条都写不进来。
+			// 只等夹具自己的预算：不再拿生产 5s 追加锁超时当护栏。
+			const openedAt = Date.now();
+			while (Date.now() - openedAt < WINDOW_BUDGET_MS && !startedFiles.every((one) => existsSync(one))) {
+				// 同步自旋：压缩全程持锁，先确认 8 路都真的站进了窗口。
 			}
+			enteredWindow = startedFiles.filter((one) => existsSync(one)).length;
+			if (enteredWindow < 8) {
+				// 超限立刻返回：放掉 rename 与压缩锁，把「谁没到」留给断言点名，
+				// 不让早到的写者去撞生产锁超时、更不让它们走无锁降级写入。
+				const elapsed = (file) => {
+					if (!existsSync(file)) return "未上报";
+					const mark = Number(readFileSync(file, "utf8").trim());
+					return `${mark}ms`;
+				};
+				const missing = [];
+				for (let i = 0; i < startedFiles.length; i += 1) {
+					if (existsSync(startedFiles[i])) continue;
+					const stall = existsSync(stallFiles[i]) ? `，被注入延时 ${readFileSync(stallFiles[i], "utf8").trim()}ms` : "";
+					const waited = existsSync(doneFiles[i]) ? `，已追加 ${readFileSync(doneFiles[i], "utf8").trim()}ms` : "";
+					missing.push(`第 ${i} 路（attach 耗时 ${elapsed(readyFiles[i])}${stall}${waited}）`);
+				}
+				windowShortfall = `夹具窗口预算 ${WINDOW_BUDGET_MS}ms 内仍有 ${missing.length} 路写者未进入 rename 窗口：${missing.join("、")}；各子进程 attach 耗时 ${readyFiles.map((one) => elapsed(one)).join(" / ")}`;
+				return;
+			}
+			// 8 路到齐后再撑一小段：持锁的追加方写不进来，不持锁的会立刻落进旧 inode。
+			// 这段宽窗既保留「锁把追加挡到 rename 之后」的因果，也让「删掉追加方持锁」必然判红。
+			const extraUntil = Date.now() + 400;
+			while (Date.now() < extraUntil && !doneFiles.every((one) => existsSync(one))) {
+				// 同上，同步自旋。
+			}
+			wroteInsideWindow = doneFiles.filter((one) => existsSync(one)).length;
 		};
 		try {
 			feed.attachTimeline(paths.timeline);
 		} finally {
 			feed.compactRenameHook = undefined;
 		}
-		await Promise.all(children.map((child) => new Promise((resolve, reject) => {
-			child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`追加子进程异常退出：${code}`))));
+		assert(windowShortfall === "", windowShortfall || "8 路追加子进程都应在夹具窗口预算内站进 rename 窗口");
+		assert(enteredWindow === 8, `8 路追加子进程都应站进 rename 窗口，实际只有 ${enteredWindow} 路`);
+		assert(wroteInsideWindow === 0, `持锁的追加方不得在 rename 窗口内写盘，窗口内已写完 ${wroteInsideWindow} 路（说明追加方丢锁）`);
+		const closeResults = await Promise.allSettled(children.map((child) => new Promise((resolve, reject) => {
+			const settle = () => {
+				if (child.exitCode === null && child.signalCode === null) return false;
+				if (child.exitCode === 0) resolve();
+				else reject(new Error(`追加子进程异常退出：${child.exitCode ?? child.signalCode}`));
+				return true;
+			};
+			if (settle()) return;
+			const timer = setTimeout(() => reject(new Error(`追加子进程 15s 内未退出（pid ${child.pid}）`)), 15_000);
+			child.on("close", () => {
+				clearTimeout(timer);
+				settle();
+			});
 		})));
+		for (const result of closeResults) {
+			if (result.status === "rejected") throw result.reason;
+		}
+		// 每次追加的等锁耗时都必须远低于生产 5s 上限：否则说明夹具窗口把写者逼进了生产超时后的无锁分支。
+		const pushElapsed = doneFiles.map((one) => Number(readFileSync(one, "utf8").trim()));
+		assert(
+			pushElapsed.every((one) => Number.isFinite(one) && one < 5_000),
+			`追加耗时应远低于生产 5s 锁等待，实际 ${pushElapsed.join(" / ")}ms（说明夹具窗口逼出了无锁降级写入）`,
+		);
 		const texts = readLines().map((one) => JSON.parse(one).summary);
 		const missing = [];
 		for (let tag = 0; tag < 8; tag += 1) {
@@ -1730,6 +1833,14 @@ await check("view/timeline-compact：8 路并发追加与启动压缩共用同�
 		assert(lostAgain === 160, `第二轮压缩后并发追加的 160 条仍须全在，实际 ${lostAgain} 条`);
 	} finally {
 		for (const child of children) child.kill("SIGKILL");
+		// 等 8 路真的收尸（最多 3s）再清临时目录，失败路径也不留下还在跑的子进程。
+		const alive = children.filter((child) => child.exitCode === null && child.signalCode === null);
+		if (alive.length > 0) {
+			await Promise.race([
+				Promise.all(alive.map((child) => new Promise((resolve) => child.once("exit", resolve)))),
+				new Promise((resolve) => setTimeout(resolve, 3_000)),
+			]);
+		}
 		rmSync(scrub, { recursive: true, force: true });
 	}
 });
