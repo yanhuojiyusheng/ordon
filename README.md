@@ -372,7 +372,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-单测按功能域放在 [`scripts/unit/`](scripts/unit/)，由 `scripts/unit.mjs` 按清单执行（也可传 `node scripts/unit.mjs <suite...>` 只跑指定功能域，如 `pnpm unit worktree`）。新增功能域时也要更新 runner 清单。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整输出缓冲日志与失败明细），排查明细时可加 `--verbose` / `-v` 或设置 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`）。每条用例都被 `await`，异步失败照样计入失败。构建目录按运行隔离，runner 会核对「源码注册了几条 vs 实际跑了几条」。`PI_UNIT_SELF_FAIL=1 pnpm unit` 可验证失败能传递为非零退出码。需要模型响应的单测使用本地夹具。
+单测按功能域放在 [`scripts/unit/`](scripts/unit/)，由 `scripts/unit.mjs` 按清单执行（也可传 `node scripts/unit.mjs <suite...>` 只跑指定功能域，如 `pnpm unit worktree`）。新增功能域时也要更新 runner 清单。`pnpm unit` 默认开启源码指纹构建缓存（相同 `src/` / 配置直接复用已编产物，可用 `--no-cache` 或 `PI_UNIT_NO_CACHE=1` 关闭）与多域进程池并行（可用 `-j <N>` / `--jobs <N>` / `PI_UNIT_JOBS` 调并发，或 `--serial` 强制串行）。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整输出缓冲日志与失败明细），排查明细时可加 `--verbose` / `-v` 或设置 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`）。每条用例都被 `await`，异步失败照样计入失败。构建目录按运行隔离（缓存目录按内容指纹原子发布），runner 会核对「源码注册了几条 vs 实际跑了几条」。`PI_UNIT_SELF_FAIL=1 pnpm unit` 可验证失败能传递为非零退出码。需要模型响应的单测使用本地夹具。
 
 [CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
 

@@ -637,3 +637,194 @@ console.log("不应继续执行到后续用例");
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序输出、准确对账并校验参数", async () => {
+	const { execFileSync, spawnSync } = await import("node:child_process");
+	const { buildDir } = await import("./lib/context.mjs");
+	const baseEnv = { ...process.env, STEWARD_UNIT_BUILD: buildDir };
+	delete baseEnv.PI_UNIT_VERBOSE;
+	delete baseEnv.PI_UNIT_JOBS;
+
+	const helpOut = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "-h"], { cwd: root, encoding: "utf8" });
+	for (const token of ["--jobs", "--serial", "--no-cache", "PI_UNIT_JOBS", "PI_UNIT_NO_CACHE"]) {
+		assert(helpOut.includes(token), `unit.mjs -h 应包含 ${token} 说明：${helpOut}`);
+	}
+
+	const parallelCompact = execFileSync(
+		process.execPath,
+		[join(root, "scripts/unit.mjs"), "--skip-build", "-j", "2", "authz", "department"],
+		{ cwd: root, env: baseEnv, encoding: "utf8" },
+	);
+	assert(parallelCompact.includes("2 个域 · 19 项全部通过"), `并行两域应对账通过：${parallelCompact}`);
+	assert(!parallelCompact.includes("PASS  "), `并行默认精简模式不应输出 PASS 明细：${parallelCompact}`);
+
+	const parallelVerbose = execFileSync(
+		process.execPath,
+		[join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "--jobs=2", "department", "authz"],
+		{ cwd: root, env: baseEnv, encoding: "utf8" },
+	);
+	assert(parallelVerbose.includes("2 个域 · 19 项全部通过"), `并行 verbose 应对账通过：${parallelVerbose}`);
+	const passLines = parallelVerbose.split("\n").filter((line) => line.startsWith("PASS  "));
+	assert(passLines.length === 19, `并行 verbose 应完整打印 19 条 PASS，实际 ${passLines.length}`);
+	// suites 清单中 authz 排在 department 之前，即便命令行倒序传入且并发执行，输出仍按原清单顺序聚合。
+	const authzIdx = parallelVerbose.indexOf("H2：主管不能解雇别的部门的人");
+	const deptIdx = parallelVerbose.indexOf("部门：");
+	assert(authzIdx >= 0 && deptIdx > authzIdx, `并行输出应按清单确定性排序（authz=${authzIdx}, dept=${deptIdx}）`);
+
+	const serialOut = execFileSync(
+		process.execPath,
+		[join(root, "scripts/unit.mjs"), "--skip-build", "--serial", "authz", "department"],
+		{ cwd: root, env: baseEnv, encoding: "utf8" },
+	);
+	assert(serialOut.includes("2 个域 · 19 项全部通过"), `--serial 应对账通过：${serialOut}`);
+
+	const badJobs = spawnSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "-j", "0", "authz"], {
+		cwd: root,
+		env: baseEnv,
+		encoding: "utf8",
+	});
+	assert(badJobs.status !== 0 && `${badJobs.stderr ?? ""}`.includes("参数错误"), `非法 -j 0 应非零退出并提示参数错误：${badJobs.stderr}`);
+});
+
+await check("unit runner：源码指纹构建缓存可跨运行零编译复用、改源失效、并发不踩踏且 --no-cache 不落缓存", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const { cpSync, mkdirSync, readdirSync, statSync, symlinkSync, utimesSync } = await import("node:fs");
+	const { buildDir } = await import("./lib/context.mjs");
+	const {
+		CACHE_PREFIX,
+		CACHE_READY_MARKER,
+		computeBuildFingerprint,
+		ensureNodeModulesLink,
+		pruneOldBuildCaches,
+		resolveNodeModulesDir,
+		resolveUnitBuild,
+	} = await import("./lib/build-cache.mjs");
+	const workRoot = mkdtempSync(join(tmpdir(), "steward-unit-cache-test-"));
+	const fakeProject = join(workRoot, "proj");
+	const fakeModules = join(workRoot, "fake_modules");
+	const cacheRoot = join(workRoot, "cache");
+	const cliCacheRoot = join(workRoot, "cli-cache");
+	mkdirSync(join(fakeProject, "src"), { recursive: true });
+	mkdirSync(fakeModules, { recursive: true });
+	mkdirSync(cacheRoot, { recursive: true });
+	mkdirSync(cliCacheRoot, { recursive: true });
+	writeFileSync(join(fakeProject, "tsconfig.json"), '{"include":["src/**/*.ts"]}\n', "utf8");
+	writeFileSync(join(fakeProject, "src", "index.ts"), "export const v = 1;\n", "utf8");
+
+	let compileCount = 0;
+	const fakeCompile = (targetDir, _proj, modulesDir) => {
+		compileCount += 1;
+		writeFileSync(join(targetDir, "index.js"), `export const build = ${compileCount};\n`, "utf8");
+		ensureNodeModulesLink(targetDir, modulesDir);
+	};
+	const fakeMark = async (targetDir) => {
+		writeFileSync(join(targetDir, ".steward-tmp-owner.json"), '{"version":1,"tool":"pi-steward"}\n', "utf8");
+	};
+
+	try {
+		// 1) 冷构建 → 原子发布缓存；二次同源码零编译命中。
+		const first = await resolveUnitBuild({
+			root: fakeProject,
+			nodeModulesDir: fakeModules,
+			cacheBaseDir: cacheRoot,
+			compile: fakeCompile,
+			markTempDir: fakeMark,
+		});
+		assert(!first.cacheHit && !first.ephemeral && compileCount === 1, `首次应冷构建一次：${JSON.stringify(first)} count=${compileCount}`);
+		assert(existsSync(join(first.buildDir, CACHE_READY_MARKER)), "缓存目录必须含就绪标记");
+		assert(existsSync(join(first.buildDir, ".steward-tmp-owner.json")), "缓存目录必须含托管归属标记");
+
+		const second = await resolveUnitBuild({
+			root: fakeProject,
+			nodeModulesDir: fakeModules,
+			cacheBaseDir: cacheRoot,
+			compile: fakeCompile,
+			markTempDir: fakeMark,
+		});
+		assert(second.cacheHit && second.buildDir === first.buildDir && compileCount === 1, `同源码二次运行必须零编译命中缓存：${JSON.stringify(second)} count=${compileCount}`);
+
+		// 2) 改动 src/ 内容后指纹立即变化并触发重编，不误复用旧产物。
+		writeFileSync(join(fakeProject, "src", "index.ts"), "export const v = 2;\n", "utf8");
+		const third = await resolveUnitBuild({
+			root: fakeProject,
+			nodeModulesDir: fakeModules,
+			cacheBaseDir: cacheRoot,
+			compile: fakeCompile,
+			markTempDir: fakeMark,
+		});
+		assert(!third.cacheHit && third.buildDir !== first.buildDir && compileCount === 2, `改动源码必须切新指纹并重编：${JSON.stringify(third)} count=${compileCount}`);
+
+		// 3) 并发发布竞态（onBeforePublish 模拟另一进程先一步落地 cacheDir）：安全复用胜者并清掉自己的暂存目录。
+		writeFileSync(join(fakeProject, "src", "index.ts"), "export const v = 3;\n", "utf8");
+		let stageSeen = "";
+		const raced = await resolveUnitBuild({
+			root: fakeProject,
+			nodeModulesDir: fakeModules,
+			cacheBaseDir: cacheRoot,
+			compile: fakeCompile,
+			markTempDir: fakeMark,
+			onBeforePublish: ({ stageDir, cacheDir, fingerprint }) => {
+				stageSeen = stageDir;
+				mkdirSync(cacheDir, { recursive: true });
+				writeFileSync(join(cacheDir, "index.js"), "export const winner = true;\n", "utf8");
+				ensureNodeModulesLink(cacheDir, fakeModules);
+				writeFileSync(join(cacheDir, CACHE_READY_MARKER), JSON.stringify({ version: 1, fingerprint }), "utf8");
+			},
+		});
+		assert(raced.cacheHit && !raced.ephemeral && !existsSync(stageSeen), `并发发布竞态应安全复用胜者并清掉暂存目录：${JSON.stringify(raced)}`);
+		assert(readFileSync(join(raced.buildDir, "index.js"), "utf8").includes("winner"), "并发竞态应保留胜者缓存内容");
+
+		// 4) --no-cache：走临时目录、不污染缓存根。
+		const noCacheRoot = join(workRoot, "no-cache");
+		mkdirSync(noCacheRoot, { recursive: true });
+		const uncached = await resolveUnitBuild({
+			root: fakeProject,
+			nodeModulesDir: fakeModules,
+			noCache: true,
+			cacheBaseDir: noCacheRoot,
+			compile: fakeCompile,
+			markTempDir: fakeMark,
+		});
+		try {
+			assert(uncached.ephemeral && !uncached.cacheHit && readdirSync(noCacheRoot).length === 0, `--no-cache 应走临时目录且不写缓存根：${JSON.stringify(uncached)}`);
+		} finally {
+			rmSync(uncached.buildDir, { recursive: true, force: true });
+		}
+
+		// 5) 缓存淘汰：保留最近 N 个及活跃/未超龄条目，清理超龄陈旧缓存。
+		const oldTime = new Date(Date.now() - 20 * 60 * 1000);
+		utimesSync(first.buildDir, oldTime, oldTime);
+		const pruned = pruneOldBuildCaches(cacheRoot, third.buildDir, { keepRecent: 1, minAgeMs: 10 * 60 * 1000 });
+		assert(pruned.includes(first.buildDir) && !existsSync(first.buildDir) && existsSync(third.buildDir), `应清理超龄旧缓存并保留活跃缓存：${JSON.stringify(pruned)}`);
+
+		// 6) 真实 CLI 端到端热缓存复用：以当前 buildDir 预置同指纹缓存目录，不传 --skip-build 直接跑 authz 零 tsc 命中。
+		const realModules = resolveNodeModulesDir(root);
+		const realFp = computeBuildFingerprint(root, realModules);
+		const prebuiltCache = join(cliCacheRoot, `${CACHE_PREFIX}${realFp}`);
+		mkdirSync(prebuiltCache, { recursive: true });
+		for (const entry of readdirSync(buildDir)) {
+			if (entry === "node_modules") continue;
+			cpSync(join(buildDir, entry), join(prebuiltCache, entry), { recursive: true });
+		}
+		symlinkSync(realModules, join(prebuiltCache, "node_modules"), "dir");
+		writeFileSync(join(prebuiltCache, CACHE_READY_MARKER), JSON.stringify({ version: 1, fingerprint: realFp }), "utf8");
+		const indexBefore = statSync(join(prebuiltCache, "index.js"));
+		const probeFile = join(prebuiltCache, ".cache-reuse-probe");
+		writeFileSync(probeFile, "ok", "utf8");
+
+		const cliEnv = { ...process.env, PI_UNIT_CACHE_DIR: cliCacheRoot, PI_STEWARD_DISABLE_TMP_CLEANUP: "1" };
+		delete cliEnv.STEWARD_UNIT_BUILD;
+		delete cliEnv.PI_UNIT_VERBOSE;
+		delete cliEnv.PI_UNIT_NO_CACHE;
+		const cliOut = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "authz"], {
+			cwd: root,
+			env: cliEnv,
+			encoding: "utf8",
+		});
+		assert(cliOut.includes("1 个域 · 6 项全部通过"), `真实 CLI 命中缓存应直接通过：${cliOut}`);
+		const indexAfter = statSync(join(prebuiltCache, "index.js"));
+		assert(indexAfter.ino === indexBefore.ino && indexAfter.mtimeMs === indexBefore.mtimeMs && existsSync(probeFile), "真实 CLI 命中缓存不得重新编译覆盖 index.js");
+	} finally {
+		rmSync(workRoot, { recursive: true, force: true });
+	}
+});

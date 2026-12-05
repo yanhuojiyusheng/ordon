@@ -3559,9 +3559,15 @@ await check("结算/H：正式 report(done) 后同回合失败，不得覆盖交
 		// ---- 取消路径守门：不许把取消总结从原 `## Result` 路径挪走 ----
 		const entered4 = Promise.withResolvers();
 		const holdTurn4 = Promise.withResolvers();
-		rt.pool.runTask = async () => {
+		rt.pool.runTask = async (_name, _text, _timeout, signal) => {
 			entered4.resolve();
-			await holdTurn4.promise;
+			await Promise.race([
+				holdTurn4.promise,
+				new Promise((resolve) => {
+					if (signal?.aborted) return resolve();
+					signal?.addEventListener("abort", resolve, { once: true });
+				}),
+			]);
 			return { status: "failed", error: "temporary rack failure" };
 		};
 		const t4 = await rt.createTask("w1", "改默认并发数");

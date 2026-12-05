@@ -4,147 +4,237 @@
  * 做法：先用 tsc 把 src/ 编到临时目录，再对着编出来的 JS 跑断言。
  * 这样断言跑的是真正会被 pi 加载的那份代码，不需要 tsx / vitest。
  *
- *   pnpm unit              # 编 + 跑（默认精简输出）
+ * 加速机制：
+ * - 源码指纹构建缓存：对 tsconfig.json、package.json、node_modules 真实路径与 src/ 全量文件算 SHA-256，
+ *   命中时直接复用已编好的缓存目录（0.02s 跳过 tsc）；未命中时在独立临时目录编译并原子 rename 发布，
+ *   多进程并发互不踩踏。可用 `--no-cache` / `PI_UNIT_NO_CACHE=1` 关闭。
+ * - 常驻进程池并行：多域执行时按 LPT（耗时最长的域先派）调度到常驻 worker 进程池，输出按原清单顺序聚合；
+ *   单域或 `--serial` / `-j 1` 走进程内零开销串行。
+ *
+ *   pnpm unit              # 编（带指纹缓存）+ 并行跑（默认精简输出）
  *   pnpm unit -- --verbose # 展开逐条 PASS 与用例内日志（也可用 -v 或 PI_UNIT_VERBOSE=1）
+ *   pnpm unit -- --serial  # 串行执行（等价于 -j 1）
  *   node scripts/unit.mjs --skip-build
  */
 
-import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fork } from "node:child_process";
+import { readFileSync, readdirSync, rmSync } from "node:fs";
+import { cpus, tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { pruneOldBuildCaches, resolveNodeModulesDir, resolveUnitBuild } from "./unit/lib/build-cache.mjs";
 
+const selfPath = fileURLToPath(import.meta.url);
 const root = fileURLToPath(new URL("..", import.meta.url));
-const tscBin = process.platform === "win32" ? "tsc.cmd" : "tsc";
+const SENTINEL_PREFIX = "\x1e__STEWARD_SUITE_END_";
+const SENTINEL_SUFFIX = "__\x1e\n";
 
-/**
- * 解析当前工作区可用的 `node_modules` 目录（优先当前目录，缺失时向上回溯主仓或通过
- * `git rev-parse --git-common-dir` 定位主仓 `node_modules`，兼容手工或历史隔离 worktree）。
- */
-function resolveNodeModulesDir(startRoot) {
-	let cur = startRoot;
-	while (true) {
-		const candidate = join(cur, "node_modules");
-		if (existsSync(join(candidate, ".bin", tscBin))) return candidate;
-		const parent = dirname(cur);
-		if (parent === cur) break;
-		cur = parent;
+// LPT 调度权重（基于实测秒数 × 10）：让耗时最长的功能域先占 worker，压低整体木桶短板。
+const SUITE_WEIGHTS = {
+	"worktree.mjs": 220,
+	"task-model.mjs": 125,
+	"task-ledger-persist.mjs": 75,
+	"subcommands.mjs": 75,
+	"rack-routing.mjs": 63,
+	"task-history.mjs": 60,
+	"view.mjs": 41,
+	"receipt-and-handover.mjs": 35,
+	"project-state.mjs": 33,
+	"plan-gate.mjs": 22,
+	"lifecycle-status.mjs": 20,
+	"crash-log.mjs": 19,
+	"token-trace.mjs": 19,
+	"mode-and-receipt.mjs": 17,
+	"plan-lifecycle.mjs": 17,
+	"roster-concurrency.mjs": 14,
+	"prompts-and-stops.mjs": 14,
+	"reload-and-input.mjs": 13,
+	"wait-barrier.mjs": 12,
+};
+
+const cliArgs = process.argv.slice(2);
+
+/** 常驻 worker 子进程循环：加载一次 context.mjs，按 IPC 指令顺序承接多个功能域。 */
+async function runWorkerLoop() {
+	if (typeof process.send !== "function") {
+		console.error("--worker-loop 仅限 unit.mjs 协调器内部通过 IPC 调用");
+		process.exit(1);
 	}
-	try {
-		const commonDir = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-			cwd: startRoot,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-		if (commonDir) {
-			const candidate = join(dirname(commonDir), "node_modules");
-			if (existsSync(join(candidate, ".bin", tscBin))) return candidate;
+	const { state } = await import("./unit/lib/context.mjs");
+	const envSnapshot = { ...process.env };
+	const keepEnvKeys = new Set(["STEWARD_UNIT_BUILD", "PI_UNIT_VERBOSE", "PI_UNIT_CHECK_TIMEOUT_MS", "PI_UNIT_KEEP_TMP", "PI_STEWARD_DISABLE_TMP_CLEANUP", "PI_UNIT_SELF_FAIL"]);
+
+	const restoreEnv = () => {
+		for (const key of Object.keys(process.env)) {
+			if (keepEnvKeys.has(key)) continue;
+			if (!(key in envSnapshot)) delete process.env[key];
+			else if (process.env[key] !== envSnapshot[key]) process.env[key] = envSnapshot[key];
 		}
-	} catch {
-		// 非 git 目录或 git 不可用时退回默认路径。
-	}
-	return join(startRoot, "node_modules");
+		for (const [key, value] of Object.entries(envSnapshot)) {
+			if (keepEnvKeys.has(key)) continue;
+			if (process.env[key] !== value) process.env[key] = value;
+		}
+	};
+
+	process.on("message", async (msg) => {
+		if (!msg || typeof msg !== "object") return;
+		if (msg.type === "shutdown") {
+			process.exit(0);
+		}
+		if (msg.type !== "run") return;
+		const { suite, token } = msg;
+		const before = { passed: state.passed, failed: state.failed, skipped: state.skipped };
+		try {
+			await import(`./unit/${suite}`);
+		} catch (error) {
+			console.error(`FAIL  测试域 ${suite} 顶层异常: ${error instanceof Error ? error.stack || error.message : String(error)}`);
+			process.exit(1);
+		}
+		restoreEnv();
+		const sentinel = `${SENTINEL_PREFIX}${token}${SENTINEL_SUFFIX}`;
+		process.stdout.write(sentinel);
+		process.stderr.write(sentinel);
+		process.send({
+			type: "done",
+			suite,
+			token,
+			passed: state.passed - before.passed,
+			failed: state.failed - before.failed,
+			skipped: state.skipped - before.skipped,
+		});
+	});
+	process.send({ type: "ready" });
 }
 
-const nodeModulesDir = resolveNodeModulesDir(root);
-const cliArgs = process.argv.slice(2);
-if (cliArgs.includes("-h") || cliArgs.includes("--help")) {
+if (cliArgs.includes("--worker-loop")) {
+	await runWorkerLoop();
+	// 保持事件循环等待 IPC 消息，不继续走协调器路径。
+	await new Promise(() => {});
+}
+
+function defaultJobsCount() {
+	// 单机多核时默认 4 路并发（受限于最长单域 worktree ~22s，4 路已贴近理论下限，同时避免多成员并行跑测把宿主机打爆）。
+	const coreCount = Math.max(1, cpus().length || 1);
+	return Math.min(4, Math.max(2, Math.floor(coreCount / 2)));
+}
+
+function parseCliArgs(args) {
+	let help = false;
+	let skipBuild = false;
+	let noCache = process.env.PI_UNIT_NO_CACHE === "1";
+	let verbose = false;
+	let jobs;
+	const filters = [];
+
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i];
+		if (arg === "--") continue;
+		if (arg === "-h" || arg === "--help") {
+			help = true;
+			continue;
+		}
+		if (arg === "--skip-build") {
+			skipBuild = true;
+			continue;
+		}
+		if (arg === "--no-cache") {
+			noCache = true;
+			continue;
+		}
+		if (arg === "--verbose" || arg === "-v") {
+			verbose = true;
+			continue;
+		}
+		if (arg === "--serial") {
+			jobs = 1;
+			continue;
+		}
+		if (arg === "-j" || arg === "--jobs") {
+			const next = args[i + 1];
+			if (next === undefined) {
+				console.error(`参数错误：${arg} 需要一个正整数并发数`);
+				process.exit(1);
+			}
+			jobs = parseJobsValue(next, arg);
+			i += 1;
+			continue;
+		}
+		if (arg.startsWith("--jobs=")) {
+			jobs = parseJobsValue(arg.slice("--jobs=".length), "--jobs");
+			continue;
+		}
+		if (arg.startsWith("-j") && arg.length > 2) {
+			jobs = parseJobsValue(arg.slice(2), "-j");
+			continue;
+		}
+		filters.push(arg);
+	}
+
+	if (jobs === undefined) {
+		const envJobs = process.env.PI_UNIT_JOBS?.trim();
+		jobs = envJobs ? parseJobsValue(envJobs, "PI_UNIT_JOBS") : defaultJobsCount();
+	}
+
+	return { help, skipBuild, noCache, verbose, jobs, filters };
+}
+
+function parseJobsValue(raw, sourceLabel) {
+	if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+		console.error(`参数错误：${sourceLabel} 必须是正整数（收到 ${JSON.stringify(raw)}）`);
+		process.exit(1);
+	}
+	return Number(raw);
+}
+
+const parsedArgs = parseCliArgs(cliArgs);
+if (parsedArgs.help) {
 	console.log(`用法: pnpm unit [-- <选项>] [测试域...]
 
 选项:
   -v, --verbose        展开逐条 PASS 与用例内日志（等价于 PI_UNIT_VERBOSE=1）
+  -j, --jobs <N>       并行 worker 数量（默认 ${defaultJobsCount()}，等价于 PI_UNIT_JOBS）
+  --serial             强制串行执行（等价于 -j 1）
+  --no-cache           禁用源码指纹构建缓存，本次强制重新 tsc 编译（等价于 PI_UNIT_NO_CACHE=1）
   --skip-build         跳过 tsc 编译，复用已有构建产物（可配合 STEWARD_UNIT_BUILD）
   -h, --help           显示帮助信息
 
 环境变量:
   PI_UNIT_CHECK_TIMEOUT_MS  单条用例超时阈值（毫秒，默认 60000；设为 0 关闭）
+  PI_UNIT_JOBS              并行 worker 数量（正整数）
+  PI_UNIT_NO_CACHE          设为 1 禁用源码指纹构建缓存
 
 示例:
-  pnpm unit                          # 默认精简模式跑全量单测
+  pnpm unit                          # 默认精简模式 + 构建缓存 + 并行跑全量单测
   pnpm unit worktree authz           # 只跑指定功能域
+  pnpm unit -- --serial authz        # 串行跑指定功能域
   pnpm unit -- --verbose authz       # 展开指定功能域的完整通过明细`);
 	process.exit(0);
 }
-const skipBuild = cliArgs.includes("--skip-build");
-if (cliArgs.includes("--verbose") || cliArgs.includes("-v")) {
+
+const { skipBuild, noCache, jobs, filters: rawFilters } = parsedArgs;
+if (parsedArgs.verbose) {
 	process.env.PI_UNIT_VERBOSE = "1";
 }
-// 报告 M14：构建目录要按运行隔离。以前固定 /tmp/steward-unit，
-// 两个人（或 CI 上两个 job）同时跑就会互相删对方的产物，报出莫名其妙的
-// "Cannot find module"，看起来像代码坏了。
+
+const nodeModulesDir = resolveNodeModulesDir(root);
+// 报告 M14：构建目录要按运行隔离（或按源码内容指纹内容寻址缓存），绝不再把所有并发运行写进同一个固定目录。
 // --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
-const ownBuildDir = !process.env.STEWARD_UNIT_BUILD && !skipBuild;
-const buildDir = process.env.STEWARD_UNIT_BUILD ?? (skipBuild ? join(tmpdir(), "steward-unit") : mkdtempSync(join(tmpdir(), "steward-unit-")));
-if (ownBuildDir) {
+const cacheBaseDir = process.env.PI_UNIT_CACHE_DIR || tmpdir();
+const resolvedBuild = await resolveUnitBuild({
+	root,
+	nodeModulesDir,
+	skipBuild,
+	noCache,
+	envBuildDir: process.env.STEWARD_UNIT_BUILD,
+	cacheBaseDir,
+});
+const buildDir = resolvedBuild.buildDir;
+if (resolvedBuild.ephemeral) {
 	process.once("exit", () => {
 		rmSync(buildDir, { recursive: true, force: true });
 	});
 }
 
-if (!skipBuild) {
-	execFileSync(
-		join(nodeModulesDir, ".bin", tscBin),
-		["--noEmit", "false", "--outDir", buildDir, "--declaration", "false", "--sourceMap", "false"],
-		{ cwd: root, stdio: "inherit" },
-	);
-	for (const dir of ["rules", "personas"]) {
-		cpSync(join(root, "src/prompts", dir), join(buildDir, "prompts", dir), { recursive: true });
-	}
-}
-
-// 复用一个既有 buildDir 时，node_modules 可能已经是链接、甚至是指向已删目标
-// 的悬挂链接。这里不能用 existsSync 判「有效」：它在目标不可访问（EACCES）
-// 时同样返回 false，于是「本来有效、只是目标暂时没权限」的链接会被误判成
-// 悬挂并 rmSync 掉 —— 等于删掉别人建好的依赖目录链接。所以统一用能拿到
-// 错误码的 lstat/stat 判定：
-//   missing  → 新建链接
-//   dangling → 目标确实不存在（ENOENT），链接可以安全删掉重建
-//   link     → 指向可访问的目录，原样复用
-//   path     → 实体目录，一个字都不动
-//   denied   → 目标不可访问（EACCES/EPERM）：绝不删除，报错让人去确认
-// 非目录也非链接的占位物（普通文件等）没法当依赖目录用，且沿用旧行为只会在
-// 后面爆一句莫名其妙的 "Cannot find module"，所以这里直接报错。
-const modulesLink = join(buildDir, "node_modules");
-let modulesLinkState = "missing";
-try {
-	const stats = lstatSync(modulesLink);
-	if (stats.isSymbolicLink()) modulesLinkState = "link";
-	else if (stats.isDirectory()) modulesLinkState = "path";
-	else throw new Error(`${modulesLink} 已存在但不是目录也不指向目录，请先清理后再跑单测`);
-} catch (error) {
-	// 只有「路径本身不存在」才往下走，权限不足等其它错误照常抛。
-	if (error.code !== "ENOENT") throw error;
-}
-if (modulesLinkState === "link") {
-	let target;
-	try {
-		target = statSync(modulesLink);
-	} catch (error) {
-		if (error.code === "ENOENT") modulesLinkState = "dangling";
-		else if (error.code === "EACCES" || error.code === "EPERM")
-			// 目标还在，只是当前进程碰不到：删了这个链接就是丢东西。
-			throw new Error(`${modulesLink} 指向的目标暂时无法访问（${error.code}），很可能只是权限问题（目标暂无访问权限，不删除已有链接）。请确认目标目录可读，或先手动处理这个链接再跑单测`);
-		else throw error;
-	}
-	if (target && !target.isDirectory())
-		throw new Error(`${modulesLink} 指向的不是目录，请先清理后再跑单测`);
-}
-if (modulesLinkState === "dangling") rmSync(modulesLink, { force: true });
-if (modulesLinkState === "missing" || modulesLinkState === "dangling") {
-	symlinkSync(nodeModulesDir, modulesLink, "dir");
-}
 process.env.STEWARD_UNIT_BUILD = buildDir;
-// 自己建的构建目录也打归属标记：正常退出会自己删，被 kill 留下的残骸才能被后台清扫回收。
-// 复用外部 STEWARD_UNIT_BUILD 时不动别人的目录。
-if (ownBuildDir) {
-	try {
-		const { markManagedTempDir } = await import(pathToFileURL(join(buildDir, "project/tmp-cleanup.js")).href);
-		markManagedTempDir(buildDir);
-	} catch {
-		// 标记失败不影响单测本身，只是残留目录少了一道自动回收。
-	}
-}
 
 // 按原有顺序运行各功能域。
 const suites = [
@@ -185,8 +275,6 @@ const domainFiles = readdirSync(new URL("./unit/", import.meta.url)).filter((nam
 if (domainFiles.length !== suites.length || domainFiles.some((name) => !suites.includes(name))) {
 	throw new Error("单测 runner 的功能域清单与 scripts/unit/ 不一致");
 }
-const flagArgs = new Set(["--", "--skip-build", "--verbose", "-v"]);
-const rawFilters = cliArgs.filter((arg) => !flagArgs.has(arg));
 const requestedSuites = rawFilters.map((arg) => (arg.endsWith(".mjs") ? arg : `${arg}.mjs`));
 const unknownFilters = requestedSuites.filter((name) => !suites.includes(name));
 if (unknownFilters.length > 0) {
@@ -198,11 +286,190 @@ const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose 
 	await import("./unit/lib/context.mjs");
 const probeCheck = check;
 const startedAt = Date.now();
-for (const suite of selectedSuites) await import(`./unit/${suite}`);
+
+/** 多域并行调度：按 LPT（耗时最长优先）喂给常驻 worker 进程池，最终按 selectedSuites 原顺序吐出输出。 */
+async function runSuitesInParallel(targetSuites, workerLimit) {
+	const queue = [...targetSuites].sort((a, b) => (SUITE_WEIGHTS[b] ?? 10) - (SUITE_WEIGHTS[a] ?? 10));
+	const workerCount = Math.min(workerLimit, queue.length);
+	const resultsBySuite = new Map();
+	const workers = new Set();
+	let nextTokenSeq = 0;
+	let shuttingDown = false;
+	let aborted = false;
+
+	const killAllWorkers = () => {
+		shuttingDown = true;
+		for (const worker of workers) {
+			try {
+				if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+			} catch {
+				// 忽略已退出子进程
+			}
+		}
+	};
+
+	const onSignal = (sig) => {
+		killAllWorkers();
+		process.exit(sig === "SIGINT" ? 130 : 143);
+	};
+	process.once("SIGINT", onSignal);
+	process.once("SIGTERM", onSignal);
+
+	try {
+		await new Promise((resolveAll, rejectAll) => {
+			let remaining = targetSuites.length;
+
+			const abortOnWorkerCrash = (suite, stdoutText, stderrText, detail) => {
+				if (aborted) return;
+				aborted = true;
+				const cleanStdout = stripSentinels(stdoutText);
+				const cleanStderr = stripSentinels(stderrText);
+				if (cleanStdout) process.stdout.write(cleanStdout);
+				if (cleanStderr) process.stderr.write(cleanStderr);
+				if (!cleanStdout.includes("FAIL  ") && !cleanStderr.includes("FAIL  ")) {
+					console.error(`FAIL  测试域 ${suite ?? "(未知)"} 异常终止（${detail}）`);
+				}
+				killAllWorkers();
+				rejectAll(new Error("worker-aborted"));
+			};
+
+			for (let i = 0; i < workerCount; i += 1) {
+				const child = fork(selfPath, ["--worker-loop"], {
+					cwd: root,
+					env: {
+						...process.env,
+						STEWARD_UNIT_BUILD: buildDir,
+						PI_STEWARD_DISABLE_TMP_CLEANUP: "1",
+					},
+					stdio: ["ignore", "pipe", "pipe", "ipc"],
+				});
+				workers.add(child);
+				child.stdout.setEncoding("utf8");
+				child.stderr.setEncoding("utf8");
+
+				let current = null;
+				let stdoutBuf = "";
+				let stderrBuf = "";
+
+				const dispatchNext = () => {
+					if (aborted || shuttingDown) return;
+					const suite = queue.shift();
+					if (!suite) {
+						try {
+							if (child.connected) child.send({ type: "shutdown" });
+						} catch {
+							// 忽略断开的通道
+						}
+						return;
+					}
+					nextTokenSeq += 1;
+					const token = `${nextTokenSeq}-${Math.random().toString(36).slice(2, 8)}`;
+					current = {
+						suite,
+						token,
+						sentinel: `${SENTINEL_PREFIX}${token}${SENTINEL_SUFFIX}`,
+						doneMsg: null,
+					};
+					child.send({ type: "run", suite, token });
+				};
+
+				const tryComplete = () => {
+					if (!current || !current.doneMsg) return;
+					const outIdx = stdoutBuf.indexOf(current.sentinel);
+					const errIdx = stderrBuf.indexOf(current.sentinel);
+					if (outIdx === -1 || errIdx === -1) return;
+
+					const suiteStdout = stdoutBuf.slice(0, outIdx);
+					const suiteStderr = stderrBuf.slice(0, errIdx);
+					stdoutBuf = stdoutBuf.slice(outIdx + current.sentinel.length);
+					stderrBuf = stderrBuf.slice(errIdx + current.sentinel.length);
+
+					const { suite, passed, failed, skipped } = current.doneMsg;
+					resultsBySuite.set(suite, { passed, failed, skipped, stdout: suiteStdout, stderr: suiteStderr });
+					current = null;
+					remaining -= 1;
+					if (remaining === 0) {
+						shuttingDown = true;
+						for (const w of workers) {
+							try {
+								if (w.connected) w.send({ type: "shutdown" });
+							} catch {
+								// 忽略已退出
+							}
+						}
+						resolveAll();
+						return;
+					}
+					dispatchNext();
+				};
+
+				child.stdout.on("data", (chunk) => {
+					stdoutBuf += chunk;
+					tryComplete();
+				});
+				child.stderr.on("data", (chunk) => {
+					stderrBuf += chunk;
+					tryComplete();
+				});
+				child.on("message", (msg) => {
+					if (!msg || typeof msg !== "object") return;
+					if (msg.type === "ready") {
+						dispatchNext();
+						return;
+					}
+					if (msg.type === "done" && current && msg.token === current.token) {
+						current.doneMsg = msg;
+						tryComplete();
+					}
+				});
+				child.on("error", (err) => {
+					abortOnWorkerCrash(current?.suite, stdoutBuf, stderrBuf, `spawn error: ${err.message}`);
+				});
+				child.on("close", (code, signal) => {
+					workers.delete(child);
+					if (shuttingDown || aborted) return;
+					if (current || code !== 0 || signal) {
+						abortOnWorkerCrash(current?.suite, stdoutBuf, stderrBuf, `code=${code}, signal=${signal}`);
+					}
+				});
+			}
+		});
+	} catch (error) {
+		if (error?.message === "worker-aborted") {
+			process.exit(1);
+		}
+		throw error;
+	} finally {
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+		killAllWorkers();
+	}
+
+	for (const suite of targetSuites) {
+		const res = resultsBySuite.get(suite);
+		if (!res) continue;
+		if (res.stdout) process.stdout.write(res.stdout);
+		if (res.stderr) process.stderr.write(res.stderr);
+		state.passed += res.passed;
+		state.failed += res.failed;
+		state.skipped += res.skipped;
+	}
+}
+
+function stripSentinels(text) {
+	return text.replace(/\x1e__STEWARD_SUITE_END_[^\x1e]*__\x1e\n?/g, "");
+}
+
+if (selectedSuites.length > 1 && jobs > 1) {
+	await runSuitesInParallel(selectedSuites, jobs);
+} else {
+	for (const suite of selectedSuites) await import(`./unit/${suite}`);
+}
 
 async function finishUnitRun(targetSuites, includeRunnerChecks) {
 	const { passed, failed, skipped } = state;
 	if (process.env.PI_STEWARD_DISABLE_TMP_CLEANUP !== "1") {
+		pruneOldBuildCaches(cacheBaseDir, buildDir);
 		try {
 			const { sweepStaleTempDirs } = await load("project/tmp-cleanup.js");
 			sweepStaleTempDirs({

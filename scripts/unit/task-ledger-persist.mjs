@@ -5198,6 +5198,9 @@ await check(
 			const roundEntered = Promise.withResolvers();
 			const holdRound = Promise.withResolvers();
 			releaseRound = () => holdRound.resolve();
+			const cancel = new AbortController();
+			// pauseWork 会先同步 abort 当前任务再等运行中 Promise 落地；接到 abort 即放行，避免把 10s 兜底超时耗满。
+			cancel.signal.addEventListener("abort", () => releaseRound(), { once: true });
 		rt.pool.runTask = async (_name, _text, _timeout, signal) => {
 			roundEntered.resolve();
 			// 交卷走真实入口 `delivery.deliverReport`（`pool.eventHandlers` 只有 `start()` 之后才有）。
@@ -5225,7 +5228,7 @@ await check(
 					assigner: "boss",
 					text: "结账时锁忙的单",
 					generation: rt.team.members.w1?.generation ?? 1,
-					cancellation: new AbortController(),
+					cancellation: cancel,
 					reworkPrompt: reworkText,
 				},
 				reportPath,
@@ -5471,6 +5474,9 @@ await check(
 			rt.tasks.reloadAssignedTasks();
 			warnings.length = 0;
 			const fence = fenceSyncMemberContext(rt);
+			const earlyCancel = new AbortController();
+			// finishTask(cancelled) 先改写账本并同步 abort，再等在途 Promise 收尾；接到 abort 后立即放行栅栏，免耗 5s 兜底等待。
+			earlyCancel.signal.addEventListener("abort", () => fence.release(), { once: true });
 			// 不 await：`queueTask` 返回的是整轮收尾的链，而这一轮正被下面的栅栏卡住 —— await 会自锁。
 			void rt.tasks.queueTask(
 				earlyId,
@@ -5480,7 +5486,7 @@ await check(
 					assigner: "boss",
 					text: "早处取消的单",
 					generation: rt.team.members.w1?.generation ?? 1,
-					cancellation: new AbortController(),
+					cancellation: earlyCancel,
 					reworkPrompt: "[talk from boss]\n打回：早处取消",
 				},
 				reportFile(fixture.paths, earlyId),
@@ -5496,6 +5502,8 @@ await check(
 			// 晚处：先起跑（`setMemberDir` 之后的窗口），再取消。
 			const lateId = "t-20261203180000-cancel-late";
 			const runGate = Promise.withResolvers();
+			const lateCancel = new AbortController();
+			lateCancel.signal.addEventListener("abort", () => runGate.resolve(), { once: true });
 			rt.pool.runTask = async (name, text) => {
 				observations.prompts.push({ name, text, dir: rt.pool.memberDir(name) });
 				await runGate.promise;
@@ -5526,7 +5534,7 @@ await check(
 					assigner: "boss",
 					text: "晚处取消的单",
 					generation: rt.team.members.w1?.generation ?? 1,
-					cancellation: new AbortController(),
+					cancellation: lateCancel,
 					reworkPrompt: "[talk from boss]\n打回：晚处取消",
 				},
 				reportFile(fixture.paths, lateId),
