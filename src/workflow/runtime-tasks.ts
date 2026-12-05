@@ -1455,14 +1455,32 @@ export class TaskController {
 			}
 		}
 
+		let removed = false;
 		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				if (tasks.delete(cleanId)) markDirty();
+			// 结单是账本上的**删除事务**：只有本次在写锁内真的删掉了这一行才算结单成功。
+			// 锁内重读的盘上账本若已无此行（另一个前台抢先结单/取消），`delete` 返回 false、`dirty`
+			// 不置位，本次不能拿 `applied: true` 当成功——否则报告/历史/指标/屏障会重复跑一遍并
+			// 覆盖先到者的成果。"记录不存在"与"报告文件已存在"都不是可靠判据：对方删账本与写报告
+			// 之间本来就有窗口，所以这里不再有任何 "ok=true" 的例外分支。
+			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
+				if (!tasks.delete(cleanId)) return false;
+				markDirty();
+				return true;
 			}, { strict: true });
+			removed = mutation.applied && mutation.value === true;
 		} catch (error) {
 			return {
 				ok: false,
 				message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
+			};
+		}
+		if (!removed) {
+			// 锁内没删到这一行：这张单已被另一个前台结单/取消（或已不在盘上账本里）。一律不做任何
+			// 副作用，并把本地视图同步回盘上真相，让调用方明确知道这次结单没有生效。
+			this.host.reload();
+			return {
+				ok: false,
+				message: `结单失败：任务 ${cleanId} 已被另一个前台结单或取消（盘上账本已无此行），本次未写入报告、历史与指标，请刷新后确认。`,
 			};
 		}
 

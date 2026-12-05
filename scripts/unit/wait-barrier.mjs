@@ -6,7 +6,7 @@
  * 断言读取的 `runtime.waitBarriers` 是 `WaitBarrierManager` 实例本身（纯内存只读，可靠且无需改生产 API）。
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -23,6 +23,7 @@ import {
 const { StewardRuntime } = runtimeModule;
 const { readHandover } = await load("workflow/handover.js");
 const { readTasks } = await load("workflow/task-journal.js");
+const { readTaskLedger, writeTaskLedger } = await load("workflow/task-store.js");
 
 const MEMBERS = [
 	{ name: "w1", codename: "阿一", role: "worker", department: "core" },
@@ -273,13 +274,26 @@ await check("屏障/F7-7：暂停中的部长收不到 insert 唤醒，结算聚
 		const b = await f.runtime.talk("w2", "实现 B", false, "m1");
 		f.runtime.armWaitBarrier("m1", { tasks: [a.taskId, b.taskId], mode: "all" });
 
-		// 盘上留一条「暂停中的当前任务」给 m1：hasPausedTask 判真（不触发 pause/resume 机制本身）。
-		writeFileSync(
-			f.paths.tasks,
-			`${JSON.stringify({ version: 1, tasks: [{ taskId: "t-paused-m1", target: "m1", text: "旧任务", generation: 1, sessionId: "sess-other", createdAt: Date.now() }] }, null, 2)}\n`,
-			"utf8",
-		);
+		// 盘上给 m1 追加一条「暂停中的当前任务」：`hasPausedTask` 判真（不触发 pause/resume 机制本身）。
+		// 必须「读现有账本 → 追加 → 写回」：整本覆盖会把上面 `talk` 刚建的 a/b 两行抹掉，那样结单
+		// 的 `tasks.delete` 必然不命中，用例就变成靠「删不到也当成功」的兜底路径才绿（掩盖真语义）。
+		{
+			const pausedRow = { taskId: "t-paused-m1", target: "m1", text: "旧任务", generation: 1, sessionId: "sess-other", createdAt: Date.now() };
+			const ledger = readTaskLedger(f.paths);
+			ledger.set(pausedRow.taskId, {
+				...pausedRow,
+				assigner: "boss",
+				assignerLabel: "boss",
+				state: "active",
+				reportPath: "",
+				run: { sessionId: pausedRow.sessionId, sender: "user", generation: pausedRow.generation, acceptedAt: pausedRow.createdAt },
+			});
+			writeTaskLedger(f.paths, ledger);
+		}
 		assert(readTasks(f.paths).some((task) => task.taskId === "t-paused-m1"), "夹具暂停任务应可读");
+		// 看原始账本行（`readTasks` 会按报告新旧过滤，判不了「行是否还在」）。
+		assert(readTaskLedger(f.paths).has(a.taskId) && readTaskLedger(f.paths).has(b.taskId),
+			"夹具不得抹掉真实工单：a/b 两行必须留在账本里");
 		assert(f.runtime.hasPausedTask("m1"), "夹具应让 m1 处于「有暂停任务」状态");
 
 		await f.runtime.finishTask("m1", a.taskId, { outcome: "done", summary: "A 验收通过" });

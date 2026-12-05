@@ -1092,6 +1092,73 @@ await check("task-model/p1-2-multi-foreground-ledger：两个前台并发派活�
 	}
 });
 
+await check("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚未落盘时，本前台结单必须明确失败且不写历史/报告", async () => {
+	// 复刻 boss 双 PID 探针里 A 的窗口：A 经真实入口派活后只有**本地在途**（pending），盘上账本行已被
+	// B 删掉、而 B 的报告还没来得及落盘。此时 `record === undefined && !existsSync(reportPath)` 两条都成立，
+	// 「报告文件在不在」根本不是可靠判据 —— 上一版正是在这里返回 ok=true，历史变成 [loser A, winner B]。
+	// 窗口用「盘上状态复刻」而不是调度复刻：B 真实结单后把报告删掉，盘上就是那一刻的准确状态，
+	// 不依赖进程间时序抖动，但前提条件与真实双进程窗口逐项相同。
+	const dir = mkdtempSync(join(tmpdir(), "steward-finish-race-claim-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const { readTaskLedger } = await load("workflow/task-store.js");
+		const { readTaskHistory } = await load("workflow/task-history.js");
+		const { reportFile } = await load("project/paths.js");
+		const taskId = "t-race-claim";
+		const reportPath = reportFile(paths, taskId);
+
+		// A：成员回合挂在闸门上 → 只有本地在途，不结算成 pending_review。
+		const holdA = Promise.withResolvers();
+		const enteredA = Promise.withResolvers();
+		const rtA = new StewardRuntime({ cwd: dir, sessionId: "sess-race-a", deliverToBoss: () => {} });
+		rtA.pool.say = async () => {};
+		rtA.pool.insert = async () => "";
+		rtA.pool.runTask = async () => {
+			enteredA.resolve();
+			await holdA.promise;
+			return { status: "done", text: "A 晚到的完工正文" };
+		};
+		// 不 await：回合挂在闸门上，A 就是「有本地在途、回合没结束」的那一侧。
+		const runA = rtA.executeTask(taskId, "w1", "A 的在途单", reportPath);
+		await enteredA.promise;
+		assert(readTaskLedger(paths).has(taskId), "A 派活后账本应有一行");
+
+		// B：另一个前台真实结单（删账本行 + 写报告 + 写历史）。
+		const rtB = new StewardRuntime({ cwd: dir, sessionId: "sess-race-b", deliverToBoss: () => {} });
+		rtB.pool.say = async () => {};
+		rtB.pool.insert = async () => "";
+		const win = await rtB.finishTask("boss", taskId, { outcome: "done", summary: "B winner" });
+		assert(win.ok, `B 应先结单成功：${JSON.stringify(win)}`);
+		assert(!readTaskLedger(paths).has(taskId), "B 结单后账本上不应再有该工单");
+
+		// 窗口的另一半：B 的删账本与写报告之间 —— 报告此刻还不在盘上。
+		rmSync(reportPath, { force: true });
+		assert(!existsSync(reportPath), "夹具应复刻「B 尚未写报告」的窗口");
+
+		const a = await rtA.finishTask("boss", taskId, { outcome: "done", summary: "A loser" });
+		assert(a.ok === false, `账本行已被删掉时 A 必须明确失败，不能二次成功：${JSON.stringify(a)}`);
+		assert(/已被另一个前台结单或取消/.test(a.message), `A 的失败文案应指明已被别人结单：${a.message}`);
+		const rows = readTaskHistory(paths).filter((r) => r.taskId === taskId);
+		assert(rows.length === 1 && rows[0].summary === "B winner", `历史必须恰一条且属 B：${JSON.stringify(rows.map((r) => r.summary))}`);
+		assert(!existsSync(reportPath), "A 不得替 B 写报告：窗口内报告缺失也不能补一份 loser 报告");
+
+		// 窗口的另一种切片：报告已由 B 落盘、账本行已删。此时 A 同样不能成功 —— 也不能靠「报告在不在」判抢功。
+		writeFileSync(reportPath, "# 报告由 B 写出\n\nB winner\n", "utf8");
+		const a2 = await rtA.finishTask("boss", taskId, { outcome: "done", summary: "A loser 2" });
+		assert(a2.ok === false && /已被另一个前台结单或取消/.test(a2.message), `报告已在盘上时 A 也必须明确失败：${JSON.stringify(a2)}`);
+		const rows2 = readTaskHistory(paths).filter((r) => r.taskId === taskId);
+		assert(rows2.length === 1 && rows2[0].summary === "B winner", `A 的第二次尝试也不得写历史：${JSON.stringify(rows2.map((r) => r.summary))}`);
+
+		holdA.resolve();
+		await runA.catch(() => {});
+		await rtA.settlePending(2000);
+		await rtA.stopAndWait();
+		await rtB.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个隔离任务时，按 talk 中的 taskId 精准激活并切进对应 worktree", async () => {
 	const dir = initGitRepo("steward-p1-3-");
 	try {
