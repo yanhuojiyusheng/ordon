@@ -353,3 +353,150 @@ await check("超时兜底：无活动或超过 maxTaskDurationMs 时判失败并
 		pool.shutdown();
 	}
 });
+
+await check("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执、报告与下轮派单自动附带现场且按代次仅消费一次", async () => {
+	const { RackPool, formatTimeoutDiagnostic, redactCommandSecrets } = hostModule;
+	const { hireApproved } = await import("./lib/context.mjs");
+
+	// 1) 密钥脱敏保留测试路径与常规环境变量，遮蔽敏感令牌/密码/URL 凭据。
+	const redacted = redactCommandSecrets(
+		"export API_TOKEN=sk-secret-999 PASSWORD='abc 123' STEWARD_UNIT_BUILD=/tmp/b26 && curl -H 'Authorization: Bearer eyJhbGci1234' https://alice:pass99@example.com/api && node scripts/unit.mjs worktree",
+	);
+	assert(!redacted.includes("sk-secret-999") && !redacted.includes("abc 123") && !redacted.includes("eyJhbGci1234") && !redacted.includes("pass99"), `密钥/密码/令牌必须脱敏：${redacted}`);
+	assert(redacted.includes("STEWARD_UNIT_BUILD=/tmp/b26") && redacted.includes("node scripts/unit.mjs worktree"), `普通路径与测试环境变量应保留：${redacted}`);
+
+	// 2) RackPool 在 abort() 清空状态前先抓拍正在执行的工具与命令摘要（剥离 worktree pnpm env 前缀）。
+	const { dir: poolDir } = freshProject("timeout-diag-pool");
+	const pool = new RackPool({ cwd: poolDir, rackSize: 4 });
+	const rack = pool.rackFor("w1");
+	const emit = (event) => {
+		for (const listener of rack.listeners) listener("w1", event);
+	};
+	pool.ensureMember = async () => rack;
+	pool.abort = async () => {
+		// 模拟真实 abort 立刻触发 tool_end + settled 清空运行中状态。
+		emit({ kind: "tool_end", tool: "bash" });
+		emit({ kind: "settled", id: "aborted", text: "" });
+	};
+	rack.send = async () => ({ queued: true });
+	try {
+		const stuckCmd =
+			"export pnpm_config_verify_deps_before_run=false\n" +
+			"export TOKEN=sk-secret-888 && cd /repo/.pi/steward/worktrees/t-1 && STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build 2>&1 | tail -30";
+		const p1 = pool.runTask("w1", "跑单测", 80);
+		setTimeout(() => emit({ kind: "tool_start", tool: "bash", args: { command: stuckCmd } }), 15);
+		const out1 = await p1;
+		assert(out1.status === "failed" && /no settle \(idle /.test(out1.error ?? ""), `应报 idle 超时：${JSON.stringify(out1)}`);
+		assert(out1.timeoutContext?.toolName === "bash" && out1.timeoutContext.toolActive === true, `超时前应抓到运行中工具：${JSON.stringify(out1.timeoutContext)}`);
+		const summary1 = out1.timeoutContext.toolSummary ?? "";
+		assert(
+			summary1.includes("node scripts/unit.mjs worktree --skip-build") &&
+				!summary1.includes("sk-secret-888") &&
+				!summary1.includes("pnpm_config_verify_deps_before_run") &&
+				summary1.includes("[REDACTED]"),
+			`命令摘要应保留真实命令、剥离注入前缀并遮蔽密钥：${summary1}`,
+		);
+		const line1 = formatTimeoutDiagnostic(out1.timeoutContext);
+		assert(line1.includes("超时现场：卡在 bash:") && line1.includes("勿原样重跑同一命令"), `运行中工具诊断文案不符：${line1}`);
+
+		// 工具结束后才无活动超时：应标 toolActive=false 并提示「最后执行的工具为」。
+		const p2 = pool.runTask("w1", "工具后挂起", 80);
+		setTimeout(() => {
+			emit({ kind: "tool_start", tool: "read", args: { path: "src/workflow/worktree.ts" } });
+			emit({ kind: "tool_end", tool: "read" });
+		}, 10);
+		const out2 = await p2;
+		assert(out2.timeoutContext?.toolActive === false && out2.timeoutContext.toolName === "read", `工具结束后超时应标 toolActive=false：${JSON.stringify(out2.timeoutContext)}`);
+		assert(formatTimeoutDiagnostic(out2.timeoutContext).includes("最后执行的工具为 read: src/workflow/worktree.ts"), "工具后挂起文案不符");
+
+		// 从未调用工具就超时：明确说明未在执行工具。
+		const out3 = await pool.runTask("w1", "纯等待超时", 60);
+		assert(out3.timeoutContext && out3.timeoutContext.toolName === undefined, `无工具超时不应伪造工具名：${JSON.stringify(out3.timeoutContext)}`);
+		assert(formatTimeoutDiagnostic(out3.timeoutContext).includes("当时未在执行工具"), "无工具超时文案不符");
+	} finally {
+		pool.shutdown();
+	}
+
+	// 3) StewardRuntime 端到端：失败回执、报告与下轮续跑提示都带超时现场，消费一次即清且跨代次不串。
+	const { dir } = freshProject("timeout-diag-rt");
+	const delivered = [];
+	const capturedPrompts = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: (text) => { delivered.push(text); },
+	});
+	try {
+		await hireApproved(runtime, [{ name: "w1", codename: "霍然", role: "worker" }]);
+		runtime.syncMemberContext = async () => {};
+		let runSeq = 0;
+		runtime.pool.runTask = async (_name, prompt) => {
+			runSeq += 1;
+			capturedPrompts.push(prompt);
+			if (runSeq === 1 || runSeq === 4) {
+				return {
+					status: "failed",
+					text: "",
+					error: "no settle (idle 900s)",
+					timeoutContext: {
+						kind: "idle",
+						elapsedSeconds: 900,
+						toolName: "bash",
+						toolSummary: "bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build",
+						toolActive: true,
+						toolRunningSeconds: 900,
+					},
+				};
+			}
+			return { status: "done", text: `第 ${runSeq} 轮完成` };
+		};
+
+		// 第 1 单超时失败：回执和报告都应带上卡住的命令现场，status.json 仍遵守 M13 不泄裸命令。
+		const t1 = await runtime.createTask("w1", "收口 R-24/25");
+		assert(t1.taskId, `第 1 单应派活成功：${JSON.stringify(t1)}`);
+		await runtime.settlePending();
+		const receipt1 = delivered.find((msg) => msg.includes(t1.taskId)) ?? "";
+		assert(
+			receipt1.includes(`[task ${t1.taskId} failed] no settle (idle 900s)`) &&
+				receipt1.includes("超时现场：卡在 bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"),
+			`失败回执必须带上超时现场：${receipt1}`,
+		);
+		const report1 = readFileSync(join(dir, ".pi/steward/reports", `${t1.taskId}.md`), "utf8");
+		assert(
+			report1.includes("error: no settle (idle 900s)") &&
+				report1.includes("超时现场：卡在 bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"),
+			`任务报告必须记录超时现场：${report1}`,
+		);
+		const diskStatus = getStatus(runtime.paths, "w1");
+		assert(diskStatus?.note === "last task failed: no settle (idle 900s)" && !diskStatus.currentTool, `落盘 status.json 仍应遵守 M13 脱敏：${JSON.stringify(diskStatus)}`);
+
+		// 第 2 单续跑给同一成员：提示词自动附带上一轮超时现场，防止傻傻重跑同一死锁命令。
+		const t2 = await runtime.createTask("w1", "收口上一轮 WIP");
+		assert(t2.taskId, `第 2 单应派活成功：${JSON.stringify(t2)}`);
+		await runtime.settlePending();
+		assert(
+			capturedPrompts[1]?.includes("[上一轮超时现场]") &&
+				capturedPrompts[1]?.includes(t1.taskId) &&
+				capturedPrompts[1]?.includes("node scripts/unit.mjs worktree --skip-build"),
+			`续跑第 2 单必须自动附上上一轮超时现场：${capturedPrompts[1]}`,
+		);
+
+		// 第 3 单（前单已正常完成）：超时提醒仅消费一次，不再污染后续轮次。
+		const t3 = await runtime.createTask("w1", "正常新任务");
+		assert(t3.taskId, `第 3 单应派活成功：${JSON.stringify(t3)}`);
+		await runtime.settlePending();
+		assert(!capturedPrompts[2]?.includes("[上一轮超时现场]"), `超时现场消费一次后不应重复注入：${capturedPrompts[2]}`);
+
+		// 第 4 单再次超时后换代次（模拟解雇重聘 generation+1）：新人不得继承旧代次的超时现场。
+		const t4 = await runtime.createTask("w1", "再次超时");
+		assert(t4.taskId, `第 4 单应派活成功：${JSON.stringify(t4)}`);
+		await runtime.settlePending();
+		runtime.team.members.w1.generation = (runtime.team.members.w1.generation ?? 1) + 1;
+		saveTeam(runtime.paths, runtime.team);
+		const t5 = await runtime.createTask("w1", "新代次首单");
+		assert(t5.taskId, `第 5 单应派活成功：${JSON.stringify(t5)}`);
+		await runtime.settlePending();
+		assert(!capturedPrompts[4]?.includes("[上一轮超时现场]"), `新代次成员不应继承旧代次的超时现场：${capturedPrompts[4]}`);
+	} finally {
+		await runtime.stop();
+	}
+});

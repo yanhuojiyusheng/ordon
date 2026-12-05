@@ -2,8 +2,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
+import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
 import type { ThinkingLevel } from "./model-spec.js";
 import { isRackEvent, type MemberContextBlock, type RackEvent } from "./rack-protocol.js";
+
+export { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets };
 
 /** 前台与某一个成员的通信把手。 */
 export interface Host {
@@ -29,6 +32,21 @@ export interface Host {
 	shutdown(): void;
 }
 
+/** 超时中止前抓拍到的脱敏执行现场（记录卡在哪个工具/命令，便于派活人定位与成员避免原样重跑）。 */
+export interface TimeoutDiagnostic {
+	kind: "idle" | "max" | "overall";
+	/** 触发超时的阈值秒数（idle / max / overall）。 */
+	elapsedSeconds: number;
+	/** 当时正在执行或最后一次调用的工具名（如 `bash`、`edit`）。 */
+	toolName?: string;
+	/** 经密钥脱敏与头尾保留裁剪后的工具/命令摘要。 */
+	toolSummary?: string;
+	/** 工具仍在运行中时已持续的秒数。 */
+	toolRunningSeconds?: number;
+	/** true 表示超时瞬间工具仍未结束（卡在工具本身）；false 表示工具已结束、后续等待模型无活动。 */
+	toolActive?: boolean;
+}
+
 /**
  * 一条活的真实结局（报告 H4）。
  *
@@ -40,6 +58,8 @@ export interface TaskOutcome {
 	status: "done" | "unknown" | "failed";
 	text: string;
 	error?: string;
+	/** 超时失败时在 abort 前捕获的脱敏现场，供回执、报告与下轮续跑提示使用。 */
+	timeoutContext?: TimeoutDiagnostic;
 }
 
 export interface HostOptions {
@@ -792,6 +812,8 @@ export class RackPool implements Host {
 	private memberDirs = new Map<string, MemberDirectory>();
 	/** 成员 → 最新 `[STEWARD ACTIVE]` 动态状态块（用于惰性 spawn 与热推送）。 */
 	private memberContexts = new Map<string, MemberContextBlock | null>();
+	/** 成员 → 当前/最近一次工具执行摘要（仅存内存，用于在超时 abort 清空状态前抓拍现场）。 */
+	private memberToolState = new Map<string, { toolName: string; toolSummary: string; startedAt: number; active: boolean }>();
 	private bindingChanges = new Map<string, Promise<unknown>>();
 	private promptPermits = new Map<string, AbortController>();
 	private rolesToRefresh = new Set<string>();
@@ -972,9 +994,21 @@ export class RackPool implements Host {
 			this.options.readonlySandbox ?? true,
 		);
 		rack.onEvent((session, event) => {
+			if (event.kind === "agent_start") {
+				this.memberToolState.delete(session);
+			} else if (event.kind === "tool_start") {
+				const { toolName, toolSummary } = describeToolForTimeout(String(event.tool ?? "?"), event.args);
+				this.memberToolState.set(session, { toolName, toolSummary, startedAt: Date.now(), active: true });
+			} else if (event.kind === "tool_end") {
+				const current = this.memberToolState.get(session);
+				if (current) current.active = false;
+			}
 			if (event.kind === "settled") {
+				this.memberToolState.delete(session);
 				this.releasePrompt(event.id, event.text, event.error);
 			} else if (event.kind === "waiting") {
+				const current = this.memberToolState.get(session);
+				if (current) current.active = false;
 				for (const waiter of this.promptWaiters.values()) {
 					if (waiter.rack === name && waiter.member === session) waiter.pause(true);
 				}
@@ -986,6 +1020,7 @@ export class RackPool implements Host {
 			for (const handler of this.eventHandlers) handler(session, event);
 		});
 		rack.onCrash((reason, members) => {
+			for (const m of members) this.memberToolState.delete(m);
 			// 本进程上的活先按失败结束，不要等到超时（H4）；别的 rack 不受影响。
 			this.failWaiters(reason, name);
 			for (const handler of this.crashHandlers) handler(members, reason);
@@ -1277,6 +1312,27 @@ export class RackPool implements Host {
 	 *   助手消息」兜底，那条往往是上一轮的旧话，报告里就变成了别人的成功；
 	 * - `failed`：rack 报错、进程没了、或等到超时。
 	 */
+	private captureTimeoutDiagnostic(
+		member: string,
+		timeoutKind: "idle" | "max" | undefined,
+		idleTimeoutMs: number,
+		maxDurationMs: number,
+	): TimeoutDiagnostic {
+		const kind = timeoutKind ?? "overall";
+		const elapsedSeconds = Math.round((kind === "max" ? maxDurationMs : idleTimeoutMs) / 1000);
+		const snap = this.memberToolState?.get(member);
+		if (!snap) return { kind, elapsedSeconds };
+		const toolRunningSeconds = snap.active ? Math.max(0, Math.round((Date.now() - snap.startedAt) / 1000)) : undefined;
+		return {
+			kind,
+			elapsedSeconds,
+			toolName: snap.toolName,
+			toolSummary: snap.toolSummary,
+			toolActive: snap.active,
+			...(toolRunningSeconds !== undefined ? { toolRunningSeconds } : {}),
+		};
+	}
+
 	async runTask(
 		name: string,
 		text: string,
@@ -1325,6 +1381,9 @@ export class RackPool implements Host {
 			return { status: "failed", text: "", error: "cancelled" };
 		}
 		if (settled.timedOut) {
+			// 必须在 abort() 之前抓拍现场：abort() 会触发 tool_end / settled 清空正在运行的工具态。
+			const timeoutContext = this.captureTimeoutDiagnostic(name, settled.timeoutKind, timeoutMs, maxDurationMs);
+			this.memberToolState?.delete(name);
 			// 超时后主动中止后台会话，避免前台已判失败/释放 worktree 而后台仍在运行。
 			if (this.racks) {
 				await this.abort(name).catch(() => {});
@@ -1334,7 +1393,7 @@ export class RackPool implements Host {
 				: settled.timeoutKind === "idle"
 					? `no settle (idle ${Math.round(timeoutMs / 1000)}s)`
 					: `no settle within ${Math.round(timeoutMs / 1000)}s`;
-			return { status: "failed", text: "", error };
+			return { status: "failed", text: "", error, timeoutContext };
 		}
 		if (settled.error) return { status: "failed", text: "", error: settled.error };
 		// 答复由 rack 按「这条活投递之后」的消息区间切出来，不共用 getLastAssistantText()。
@@ -1441,6 +1500,7 @@ export class RackPool implements Host {
 		this.memberRole.delete(member);
 		this.memberDirs.delete(member);
 		this.memberContexts.delete(member);
+		this.memberToolState.delete(member);
 		this.memberRack.delete(member);
 		// **代次不能在这里删**：`bindGeneration()` 判「代次变了」时才会给 rack 发
 		// `dropSession`（真正 dispose 旧会话）。删掉之后池里认为「从来没这个人」，
@@ -1470,6 +1530,8 @@ export class RackPool implements Host {
 				this.memberSession.clear();
 				this.memberRole.clear();
 				this.memberDirs.clear();
+				this.memberContexts.clear();
+				this.memberToolState.clear();
 				this.rolesToRefresh.clear();
 				this.generations.clear();
 			})

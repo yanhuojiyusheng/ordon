@@ -57,6 +57,9 @@ if (cliArgs.includes("-h") || cliArgs.includes("--help")) {
   --skip-build         跳过 tsc 编译，复用已有构建产物（可配合 STEWARD_UNIT_BUILD）
   -h, --help           显示帮助信息
 
+环境变量:
+  PI_UNIT_CHECK_TIMEOUT_MS  单条用例超时阈值（毫秒，默认 60000；设为 0 关闭）
+
 示例:
   pnpm unit                          # 默认精简模式跑全量单测
   pnpm unit worktree authz           # 只跑指定功能域
@@ -319,6 +322,22 @@ await check("L4：状态锁的回调必须是同步的（async 一 await 就提�
 		assert(
 			lines.includes("verbose 实时日志") && lines.some((line) => line.startsWith("PASS  ")),
 			`verbose 模式应保留实时日志与 PASS 行：${lines.join(" | ")}`,
+		);
+
+		lines.length = 0;
+		delete process.env.PI_UNIT_VERBOSE;
+		await probeCheck(
+			"（内部探针）单条超时保护",
+			async () => {
+				console.log("卡死前的缓冲日志");
+				await new Promise(() => {});
+			},
+			{ timeoutMs: 40, exitOnTimeout: false },
+		);
+		assert(
+			lines.includes("卡死前的缓冲日志") &&
+				lines.some((line) => line.startsWith("FAIL  （内部探针）单条超时保护:") && line.includes("用例超时")),
+			`单条超时应吐出缓冲日志并标 FAIL：${lines.join(" | ")}`,
 		);
 	} finally {
 		// 断言抛错也要复原：否则探针多的计数会带歪后续条数对账，环境变量也会泄露。

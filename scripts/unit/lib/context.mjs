@@ -2,6 +2,7 @@
 import {
 	existsSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -81,6 +82,54 @@ export const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.j
 
 export const state = { failed: 0, passed: 0, skipped: 0 };
 export const isVerbose = () => process.env.PI_UNIT_VERBOSE === "1";
+/** 单条用例默认超时（毫秒）：避免单测子进程死锁/死循环静默挂死到外层 900s 空闲超时。 */
+export const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
+
+export function resolveCheckTimeoutMs(options) {
+	if (typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0) {
+		return options.timeoutMs;
+	}
+	const raw = process.env.PI_UNIT_CHECK_TIMEOUT_MS;
+	if (raw !== undefined && raw.trim() !== "") {
+		const parsed = Number(raw.trim());
+		if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+	}
+	return DEFAULT_CHECK_TIMEOUT_MS;
+}
+
+function formatTimeoutDuration(ms) {
+	if (ms >= 1_000 && ms % 1_000 === 0) return `${ms / 1_000}s`;
+	if (ms >= 1_000) return `${(ms / 1_000).toFixed(1)}s`;
+	return `${ms}ms`;
+}
+
+/**
+ * 超时提前退出前，尽力结束本进程直接派生、仍未退出的子进程（Linux 经 `/proc` 枚举 ppid），
+ * 防止死锁测试留下的子进程继续占着 stdout/stderr 管道拖住外层 `| tail` 等命令。
+ */
+function killDirectChildren() {
+	if (process.platform !== "linux") return;
+	try {
+		const myPid = process.pid;
+		for (const entry of readdirSync("/proc")) {
+			if (!/^\d+$/.test(entry)) continue;
+			const pid = Number(entry);
+			if (pid === myPid) continue;
+			try {
+				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				const afterComm = stat.slice(stat.lastIndexOf(")") + 2);
+				const ppid = Number(afterComm.split(" ")[1]);
+				if (ppid === myPid) process.kill(pid, "SIGKILL");
+			} catch {
+				// 进程可能刚退出或无权访问，忽略。
+			}
+		}
+	} catch {
+		// /proc 不可用时跳过。
+	}
+}
+
+class CheckTimeoutError extends Error {}
 
 /**
  * 用例体的「显式跳过」标记。
@@ -106,9 +155,15 @@ export const skip = (reason) => {
  * 用例内的 console.log 先缓冲并在通过后丢弃；一旦失败，先按原序吐出缓冲日志再打 FAIL，
  * 保留完整排错上下文；SKIP 始终照常显示。
  * 设置 PI_UNIT_VERBOSE=1（或传 --verbose / -v）恢复逐条实时输出。
+ *
+ * 单条超时保护：默认 60s（可用 `PI_UNIT_CHECK_TIMEOUT_MS` 或 `options.timeoutMs` 覆盖，`0` 关闭）；
+ * 超时后立即吐出缓冲日志与失败原因、清理临时目录并终止残留直接子进程后以退出码 1 提前结束，
+ * 避免无界轮询或子进程死锁把整轮单测拖死。
  */
-export const check = async (name, fn) => {
+export const check = async (name, fn, options) => {
 	const verbose = isVerbose();
+	const timeoutMs = resolveCheckTimeoutMs(options);
+	const exitOnTimeout = options?.exitOnTimeout !== false;
 	const outerLog = console.log;
 	const buffered = [];
 	if (!verbose) {
@@ -116,8 +171,25 @@ export const check = async (name, fn) => {
 			buffered.push(args);
 		};
 	}
+	let timer;
 	try {
-		await fn();
+		if (timeoutMs > 0) {
+			const runPromise = Promise.resolve().then(() => fn());
+			// 避免超时后原 Promise 延迟 reject 变成 UnhandledPromiseRejection。
+			runPromise.catch(() => {});
+			const timeoutPromise = new Promise((_, reject) => {
+				timer = setTimeout(() => {
+					reject(
+						new CheckTimeoutError(
+							`用例超时（> ${formatTimeoutDuration(timeoutMs)}，可能存在死循环或未退出子进程；可设 PI_UNIT_CHECK_TIMEOUT_MS 调整或设为 0 关闭）`,
+						),
+					);
+				}, timeoutMs);
+			});
+			await Promise.race([runPromise, timeoutPromise]);
+		} else {
+			await fn();
+		}
 		state.passed++;
 		if (verbose) {
 			outerLog(`PASS  ${name}`);
@@ -131,7 +203,15 @@ export const check = async (name, fn) => {
 		state.failed++;
 		for (const args of buffered) outerLog(...args);
 		outerLog(`FAIL  ${name}: ${error.message}`);
+		if (error instanceof CheckTimeoutError && exitOnTimeout) {
+			if (!verbose) console.log = outerLog;
+			killDirectChildren();
+			cleanupCreatedTempDirs();
+			outerLog(`unit: 因单条用例超时提前终止（已通过 ${state.passed}，跳过 ${state.skipped}，失败 ${state.failed}）`);
+			process.exit(1);
+		}
 	} finally {
+		if (timer !== undefined) clearTimeout(timer);
 		if (!verbose) console.log = outerLog;
 	}
 };
@@ -141,16 +221,19 @@ export const assert = (cond, message) => {
 };
 
 const createdTempDirs = new Set();
-if (process.env.PI_UNIT_KEEP_TMP !== "1") {
-	process.once("exit", () => {
-		for (const dir of createdTempDirs) {
-			try {
-				rmSync(dir, { recursive: true, force: true });
-			} catch {
-				// 退出清理失败不覆盖测试退出码。
-			}
+function cleanupCreatedTempDirs() {
+	if (process.env.PI_UNIT_KEEP_TMP === "1") return;
+	for (const dir of [...createdTempDirs]) {
+		createdTempDirs.delete(dir);
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// 退出清理失败不覆盖测试退出码。
 		}
-	});
+	}
+}
+if (process.env.PI_UNIT_KEEP_TMP !== "1") {
+	process.once("exit", cleanupCreatedTempDirs);
 }
 
 /** 每次拿一个干净的项目目录（退出时自动清理）。 */

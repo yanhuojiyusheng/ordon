@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { withPathLock } from "../project/lock.ts";
-import type { TaskOutcome } from "../rack/host.ts";
+import type { TaskOutcome, TimeoutDiagnostic } from "../rack/host.ts";
 
 /** 生成唯一的任务 ID。 */
 export function makeTaskId(): string {
@@ -45,6 +45,78 @@ export function clipText(text: string, budget: number, suffix = "…"): string {
 	// 预算按 suffix 的实际长度预留：`suffix: ""` 时不该白丢一格，省略号仍占 1 格。
 	const keep = Math.max(0, limit - suffix.length);
 	return `${trimHighSurrogateTail(text.slice(0, keep))}${suffix}`;
+}
+
+const TIMEOUT_DETAIL_MAX = 240;
+const WORKTREE_PNPM_ENV_PREFIX_RE = /^(?:export pnpm_config_verify_deps_before_run=false|\$env:pnpm_config_verify_deps_before_run = 'false')\r?\n/;
+const SECRET_ASSIGN_RE =
+	/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,})\b/g;
+const URL_CRED_RE = /(\bhttps?:\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
+
+/** 遮蔽命令行或参数摘要里常见的密钥、令牌与 URL 凭据（保留普通路径与测试环境变量）。 */
+export function redactCommandSecrets(text: string): string {
+	return text
+		.replace(SECRET_ASSIGN_RE, "$1[REDACTED]")
+		.replace(BEARER_RE, "$1 [REDACTED]")
+		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
+		.replace(URL_CRED_RE, "$1[REDACTED]@");
+}
+
+function clipTimeoutDetail(text: string, maxChars = TIMEOUT_DETAIL_MAX): string {
+	const collapsed = text.replace(/\s+/g, " ").trim();
+	if (collapsed.length <= maxChars) return collapsed;
+	const keep = Math.max(2, maxChars - 1);
+	const headLen = Math.ceil(keep / 2);
+	const tailLen = keep - headLen;
+	return `${trimHighSurrogateTail(collapsed.slice(0, headLen))}…${trimLowSurrogateHead(collapsed.slice(-tailLen))}`;
+}
+
+/** 提取用于超时诊断的工具名与脱敏命令摘要（优先保留头尾，避免 `cd <worktree> && ...` 吃掉真实命令）。 */
+export function describeToolForTimeout(tool: string, args: unknown): { toolName: string; toolSummary: string } {
+	const toolName = tool.replace(/[^A-Za-z0-9_.-].*$/s, "").slice(0, 32) || "?";
+	const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : undefined;
+	const pick = (...keys: string[]): string | undefined => {
+		if (!rec) return undefined;
+		for (const key of keys) {
+			const val = rec[key];
+			if (typeof val === "string" && val.trim()) return val;
+		}
+		return undefined;
+	};
+	let rawDetail: string | undefined;
+	if (toolName === "bash" || toolName === "powershell") {
+		const cmd = pick("command", "cmd");
+		rawDetail = cmd ? cmd.replace(WORKTREE_PNPM_ENV_PREFIX_RE, "") : undefined;
+	} else if (toolName === "read" || toolName === "write" || toolName === "edit" || toolName === "ls") {
+		rawDetail = pick("path", "file");
+	} else if (toolName === "grep" || toolName === "find") {
+		const parts = [pick("pattern", "query"), pick("path")].filter(Boolean);
+		rawDetail = parts.length > 0 ? parts.join(" @ ") : undefined;
+	} else if (toolName === "codemode") {
+		rawDetail = pick("code");
+	} else {
+		rawDetail = pick("command", "path", "taskId", "target", "action", "query", "url");
+	}
+	if (!rawDetail) return { toolName, toolSummary: toolName };
+	const safe = clipTimeoutDetail(redactCommandSecrets(rawDetail));
+	return { toolName, toolSummary: safe ? `${toolName}: ${safe}` : toolName };
+}
+
+/** 将超时现场渲染为一行给派活人与下轮成员看的明确诊断。 */
+export function formatTimeoutDiagnostic(ctx: TimeoutDiagnostic): string {
+	if (ctx.toolSummary) {
+		if (ctx.toolActive) {
+			const dur = ctx.toolRunningSeconds !== undefined ? `持续约 ${ctx.toolRunningSeconds}s 无响应` : `已超时 ${ctx.elapsedSeconds}s`;
+			return `超时现场：卡在 ${ctx.toolSummary}（该工具${dur}；请先排查卡死原因或缩小范围，勿原样重跑同一命令）`;
+		}
+		return `超时现场：最后执行的工具为 ${ctx.toolSummary}（之后持续 ${ctx.elapsedSeconds}s 无新输出）`;
+	}
+	if (ctx.toolName) {
+		return `超时现场：卡在工具 ${ctx.toolName}（持续 ${ctx.elapsedSeconds}s 无活动）`;
+	}
+	return `超时现场：当时未在执行工具（连续 ${ctx.elapsedSeconds}s 无模型输出或工具事件）`;
 }
 
 /** 生成内容指纹，用于跨任务去重注入。 */
@@ -229,14 +301,18 @@ export function renderReport(input: {
 }): string {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
 	// `## Result` 只放正文：正式交付过正文的失败保留交付物，诊断挪进既有 `## Warnings` 段；
-	// 纯失败（没交过正文）保持旧的 `error:` 单段形态，不新增段名。
+	// 纯失败（没交过正文）保持旧的 `error:` 单段形态，超时失败附一行脱敏现场。
 	const failedBody = input.outcome.error ?? input.error ?? "unknown failure";
+	const timeoutDetail = input.outcome.status === "failed" && input.outcome.timeoutContext
+		? formatTimeoutDiagnostic(input.outcome.timeoutContext)
+		: undefined;
 	const kept = input.delivery?.trim();
 	const result = input.outcome.status === "failed"
-		? (kept ?? `error: ${failedBody}`)
+		? (kept ?? (timeoutDetail ? `error: ${failedBody}\n\n${timeoutDetail}` : `error: ${failedBody}`))
 		: input.reply.trim() || "(这一轮没有任何正文输出：status=unknown)";
 	const warnings = [
 		input.outcome.status === "failed" && kept ? `error: ${failedBody}` : "",
+		input.outcome.status === "failed" && kept && timeoutDetail ? timeoutDetail : "",
 		input.cleanupWarning ?? "",
 	].filter((part) => part.trim().length > 0).join("\n\n");
 	return [
@@ -288,9 +364,11 @@ export function summarizeReceipt(
 	taskId: string,
 	reportFileName: string,
 	limit = 600,
+	timeoutDetail?: string,
 ): string {
 	if (error) {
-		const raw = `[task ${taskId} failed] ${error.trim()}`;
+		const base = `[task ${taskId} failed] ${error.trim()}`;
+		const raw = timeoutDetail ? `${base}\n${timeoutDetail}` : base;
 		return raw.length <= limit ? raw : `${clipText(raw, limit)}（详见 ${reportFileName}）`;
 	}
 	const trimmed = reply.trim();

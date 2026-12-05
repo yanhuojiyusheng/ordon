@@ -1,4 +1,5 @@
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -550,10 +551,89 @@ await check("专属命令帮助：/steward -h 与全部子命令 -h/--help 输�
 
 		// CLI 专属脚本 unit.mjs / check-docs.mjs 均支持 -h。
 		const unitHelp = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "-h"], { cwd: root, encoding: "utf8" });
-		assert(unitHelp.includes("用法:") && unitHelp.includes("--verbose"), `unit.mjs -h 应输出用法：${unitHelp}`);
+		assert(
+			unitHelp.includes("用法:") && unitHelp.includes("--verbose") && unitHelp.includes("PI_UNIT_CHECK_TIMEOUT_MS"),
+			`unit.mjs -h 应输出用法与超时环境变量说明：${unitHelp}`,
+		);
 		const docsHelp = execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs"), "-h"], { cwd: root, encoding: "utf8" });
 		assert(docsHelp.includes("用法:") && docsHelp.includes("--verbose"), `check-docs.mjs -h 应输出用法：${docsHelp}`);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：单条 check 超时立即标红、吐出缓冲日志、清掉派生子进程并快速退出（防 900s 死锁）", async () => {
+	const { spawnSync } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const { buildDir } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-timeout-"));
+	const pidFile = join(dir, "sleeper.pid");
+	const contextUrl = pathToFileURL(join(root, "scripts/unit/lib/context.mjs")).href;
+	const script = `
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const { check: runCheck } = await import(${JSON.stringify(contextUrl)});
+await runCheck("模拟死锁用例", async () => {
+	console.log("死锁前诊断输出");
+	const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });
+	writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
+	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+});
+console.log("不应继续执行到后续用例");
+`;
+	try {
+		const env = { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_CHECK_TIMEOUT_MS: "250" };
+		delete env.PI_UNIT_VERBOSE;
+		const t0 = Date.now();
+		const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		const elapsed = Date.now() - t0;
+		const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+		assert(res.status === 1 && !res.error, `单条超时应以退出码 1 快速退出：status=${res.status} err=${res.error?.message} out=${out}`);
+		assert(elapsed < 5_000, `250ms 超时用例不应长时间挂起，实际 ${elapsed}ms`);
+		assert(out.includes("死锁前诊断输出"), `精简模式下超时也必须吐出已缓冲日志：${out}`);
+		assert(out.includes("FAIL  模拟死锁用例:") && out.includes("用例超时"), `应明确标红并点名超时用例：${out}`);
+		assert(out.includes("因单条用例超时提前终止") && !out.includes("不应继续执行到后续用例"), `超时后应立即终止 runner：${out}`);
+		if (process.platform === "linux" && existsSync(pidFile)) {
+			const sleeperPid = Number(readFileSync(pidFile, "utf8").trim());
+			if (Number.isFinite(sleeperPid) && sleeperPid > 0) {
+				// SIGKILL 后若容器内 pid 1 未及时回收孤儿，进程会停在僵尸态（stat 首字段 Z，对 kill(pid, 0) 仍返回 0）。
+				const isGoneOrZombie = () => {
+					try {
+						process.kill(sleeperPid, 0);
+					} catch {
+						return true;
+					}
+					try {
+						const stat = readFileSync(`/proc/${sleeperPid}/stat`, "utf8");
+						const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+						return state === "Z" || state === "X";
+					} catch {
+						return true;
+					}
+				};
+				let terminated = isGoneOrZombie();
+				const deadline = Date.now() + 1_500;
+				while (!terminated && Date.now() < deadline) {
+					await new Promise((resolve) => setTimeout(resolve, 20));
+					terminated = isGoneOrZombie();
+				}
+				assert(terminated, `超时退出前应终止派生的子进程 sleeper(${sleeperPid})`);
+			}
+		}
+	} finally {
+		if (existsSync(pidFile)) {
+			const sleeperPid = Number(readFileSync(pidFile, "utf8").trim());
+			if (Number.isFinite(sleeperPid) && sleeperPid > 0) {
+				try {
+					process.kill(sleeperPid, "SIGKILL");
+				} catch {}
+			}
+		}
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

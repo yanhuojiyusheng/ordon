@@ -4,7 +4,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSafeName, reportFile, sessionFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateTalkText } from "../rack/rack-protocol.js";
-import type { TaskOutcome } from "../rack/host.js";
+import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import { extractTaskGoal, findFileOverlaps, mergeTaskBrief, toStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
@@ -230,6 +230,11 @@ function describeUnpersistedReason(reason: TaskLedgerUnpersistedReason): string 
  */
 export class TaskController {
 	private readonly host: RuntimeHost;
+	/**
+	 * 成员最近一次因超时被中止的脱敏现场（仅驻留内存，按 generation 隔离）。
+	 * 下一次给同一成员派新单或打回返工时自动附带一次，避免成员只见到 `Command aborted` 而原样重跑死锁命令。
+	 */
+	private lastTimeoutByMember = new Map<string, { taskId: string; generation: number; error: string; detail: string }>();
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
@@ -2811,22 +2816,33 @@ export class TaskController {
 		pending: QueuedTask,
 		member: Member,
 		prior: TaskStart | undefined,
-	): { prompt: string; nextSnapshot: SnapshotMemory } {
+	): { prompt: string; nextSnapshot: SnapshotMemory; consumedTimeout?: { taskId: string; generation: number; error: string; detail: string } } {
+		const generation = member.generation ?? 1;
+		const prevTimeout = this.lastTimeoutByMember.get(pending.target);
+		const consumedTimeout = prevTimeout && prevTimeout.generation === generation ? prevTimeout : undefined;
+		const timeoutNote = consumedTimeout
+			? `[上一轮超时现场] 上一轮任务 ${consumedTimeout.taskId} 因「${consumedTimeout.error}」被中止。\n${consumedTimeout.detail}`
+			: undefined;
+
 		if (pending.reworkPrompt) {
 			const resumeNote = pending.reworkWorktree
 				? `（注：上次返工因会话中断未完成，请先核对当前 worktree 已有改动再继续完成任务 ${taskId}。）`
 				: `（注：上次返工因会话中断未完成，请先核对已有改动再继续完成任务 ${taskId}。）`;
+			const parts = [pending.reworkPrompt, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
 			return {
-				prompt: prior ? `${pending.reworkPrompt}\n\n${resumeNote}` : pending.reworkPrompt,
-				nextSnapshot: { generation: member.generation ?? 1 },
+				prompt: parts.join("\n\n"),
+				nextSnapshot: { generation },
+				consumedTimeout,
 			};
 		}
 		const trigger = prior
 			? `继续原任务 ${taskId}（先核对中断前的操作结果，完整任务与背景见下方最新状态块 [TASKS]）`
 			: `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`;
+		const body = timeoutNote ? `${trigger}\n\n${timeoutNote}` : trigger;
 		return {
-			prompt: messageFrom(pending.sender, trigger),
-			nextSnapshot: { generation: member.generation ?? 1 },
+			prompt: messageFrom(pending.sender, body),
+			nextSnapshot: { generation },
+			consumedTimeout,
 		};
 	}
 
@@ -2995,6 +3011,40 @@ export class TaskController {
 		const reply = outcome.text;
 		const error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
 
+		// 兼容测试替身或未带 timeoutContext 的超时失败：在 tracker.finish 清空 currentTool 前先尝试兜底抓拍一次。
+		let resolvedTimeoutContext: TimeoutDiagnostic | undefined = outcome.timeoutContext;
+		if (!resolvedTimeoutContext && outcome.status === "failed" && error && /^no settle\b/.test(error)) {
+			const liveStatus = this.host.tracker.get(target);
+			const secMatch = /(\d+)s\b/.exec(error);
+			const elapsedSeconds = secMatch ? Number(secMatch[1]) : Math.round(this.host.config.taskTimeoutMs / 1000);
+			const kind: TimeoutDiagnostic["kind"] = error.includes("(max duration ")
+				? "max"
+				: error.includes("(idle ")
+					? "idle"
+					: "overall";
+			if (liveStatus?.currentTool || liveStatus?.currentToolName) {
+				resolvedTimeoutContext = {
+					kind,
+					elapsedSeconds,
+					...(liveStatus.currentToolName ? { toolName: liveStatus.currentToolName } : {}),
+					...(liveStatus.currentTool ? { toolSummary: redactCommandSecrets(liveStatus.currentTool), toolActive: true } : {}),
+				};
+			}
+		}
+		const effectiveOutcome: TaskOutcome = resolvedTimeoutContext && !outcome.timeoutContext
+			? { ...outcome, timeoutContext: resolvedTimeoutContext }
+			: outcome;
+		const timeoutDetail = effectiveOutcome.status === "failed" && effectiveOutcome.timeoutContext
+			? formatTimeoutDiagnostic(effectiveOutcome.timeoutContext)
+			: undefined;
+
+		if (timeoutDetail && error) {
+			const gen = pending.generation ?? this.host.team.members[target]?.generation ?? 1;
+			this.lastTimeoutByMember.set(target, { taskId, generation: gen, error, detail: timeoutDetail });
+		} else if (!error) {
+			this.lastTimeoutByMember.delete(target);
+		}
+
 		this.host.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
 		// 只摘**自己这次登记**的那一条：`queueTask` 的 finally 也是这个判据。登记失败、或同 id 被
 		// 重新登记过后，这里若无条件 delete，就会把别人的 / 快照里正在等恢复的那条摘掉 ——
@@ -3022,7 +3072,7 @@ export class TaskController {
 				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
 				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
-				if (!reported) rec.lastReportText = `失败：${error}`;
+				if (!reported) rec.lastReportText = timeoutDetail ? `失败：${error}；${timeoutDetail}` : `失败：${error}`;
 				if (rec.run) delete rec.run;
 				markDirty();
 			}
@@ -3072,7 +3122,7 @@ export class TaskController {
 			finishedAt,
 			sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
 			selfEdits: this.host.planState.selfEditCount,
-			outcome: alreadyReportedDone && effectiveReply !== reply ? { ...outcome, text: effectiveReply } : outcome,
+			outcome: alreadyReportedDone && effectiveReply !== reply ? { ...effectiveOutcome, text: effectiveReply } : effectiveOutcome,
 			cleanupWarning,
 		});
 		let reportError: string | undefined;
@@ -3119,7 +3169,7 @@ export class TaskController {
 		}
 		this.host.onChange();
 
-		const summary = summarizeReceipt(reply, error, taskId, basename(reportPath));
+		const summary = summarizeReceipt(reply, error, taskId, basename(reportPath), undefined, timeoutDetail);
 		const who = this.host.codenameOf(target);
 		if (!this.host.closing && !error && reply.trim()) {
 			try {
@@ -3310,7 +3360,7 @@ export class TaskController {
 			// 这两次 await 才是真正的窗口 —— 卡在这里时另一个前台完全可能把行结单或改派。`sendTalk` 的 gate
 			// 管不到（这个回合是 `queueTask` 早就注册好的），所以只认盘上的行：归属/派活人/状态对不上就不跑，
 			// 绝不把旧正文送给已被改派走的成员。读盘失败同样 fail closed（宁可不跑）。
-			const { prompt, nextSnapshot } = this.composeTaskPrompt(taskId, pending, member, prior);
+			const { prompt, nextSnapshot, consumedTimeout } = this.composeTaskPrompt(taskId, pending, member, prior);
 			if (!active()) {
 				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 				return;
@@ -3329,6 +3379,9 @@ export class TaskController {
 				this.releaseQueueSlot(taskId, pending);
 				this.host.onChange();
 				return;
+			}
+			if (consumedTimeout && this.lastTimeoutByMember.get(target) === consumedTimeout) {
+				this.lastTimeoutByMember.delete(target);
 			}
 			try {
 				outcome = await this.host.pool.runTask(
