@@ -1,6 +1,8 @@
 import {
+	chmodSync,
 	existsSync,
 	readFileSync,
+	rmSync,
 } from "node:fs";
 import {
 	join,
@@ -13,14 +15,17 @@ import {
 	check,
 	freshProject,
 	getStatus,
+	hireApproved,
 	hireMembers,
 	hostModule,
+	load,
 	loadTeam,
 	runStewardCommand,
 	runtimeModule,
 	saveTeam,
 	setStatus,
 	statusModule,
+	uiModule,
 } from "./lib/context.mjs";
 
 // ---- H4 / M2 / M3：终态与生命周期 ----
@@ -498,5 +503,294 @@ await check("超时现场：abort 前抓拍卡住的工具与脱敏命令，失�
 		assert(!capturedPrompts[4]?.includes("[上一轮超时现场]"), `新代次成员不应继承旧代次的超时现场：${capturedPrompts[4]}`);
 	} finally {
 		await runtime.stop();
+	}
+});
+
+/**
+ * 会话内新入册的成员**不进**本地状态表，面板重复渲染也不得反复读 status 文件。
+ *
+ * 现象：`hydrate()` 只在 `start()` 跑一次，`fire()` 又走 `drop()` 把条目删干净，于是会话中
+ * 新招/召回/被另一个前台写进花名册的人没有内存条目 → `get()` 每帧回落 `getStatus()`
+ * 读 `status/<name>.json`（实测本进程 `hire()` 后渲染 100 帧就是 100 次盘读）。
+ *
+ * 修法：`get()` 回落分支改读一份按状态文件签名失效的**远端展示快照**，与本地 `states`
+ * 严格隔开（不进表、不参与 tick、不落盘），`markAlive()`/`ensureIdle()` 原语义不动。
+ * 这里用**真实入口**（`start()` → `hire()`/外部写花名册 → `lines()`/面板 `render()`）
+ * 统计该成员状态文件的读次数，并核对展示快照与本地生命周期的边界。
+ */
+await check("状态：会话内新入册的空闲成员不进本地表，面板重复渲染不再读 status 文件", async () => {
+	const { paths, dir } = freshProject("hire-status-cache");
+	// 启动前就有一位在岗成员：他的条目由 `hydrate()` 建好，用作对照组。
+	const seeded = loadTeam(paths);
+	hireMembers(seeded, paths, [{ name: "old", codename: "老周", role: "worker", department: "复核" }]);
+	saveTeam(paths, seeded);
+
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	/** 统计某个具体文件的 `readFileSync` 次数（token-trace 同款补丁：ESM 命名绑定要同步）。 */
+	const countReads = async (target, body) => {
+		const fsDefault = (await import("node:fs")).default;
+		const { syncBuiltinESMExports } = await import("node:module");
+		const original = fsDefault.readFileSync;
+		let hits = 0;
+		fsDefault.readFileSync = (target0, ...rest) => {
+			if (String(target0) === target) hits += 1;
+			return original.call(fsDefault, target0, ...rest);
+		};
+		syncBuiltinESMExports();
+		try {
+			await body();
+		} finally {
+			fsDefault.readFileSync = original;
+			syncBuiltinESMExports();
+		}
+		return hits;
+	};
+	const { statusFile } = await load("project/paths.js");
+	const { StewardPanel } = uiModule;
+	const theme = { fg: (_c, text) => text, bold: (text) => text };
+
+	try {
+		runtime.start();
+		const hired = await hireApproved(runtime, [{ name: "fresh", codename: "小柯", role: "worker", department: "复核" }]);
+		assert(hired.ok, `招人应成功：${JSON.stringify(hired)}`);
+		// 本进程入册不改 `markAlive()` 的既有语义（有条目才动），这里只保证读盘被缓存挡住。
+		assert(!runtime.tracker.all().some((s) => s.name === "fresh"), "入册不得凭空写本地条目（保留 markAlive 原语义）");
+
+		const freshFile = statusFile(runtime.paths, "fresh");
+		const oldFile = statusFile(runtime.paths, "old");
+		// 首帧取一次快照（之后按文件签名失效，不再重读）。
+		runtime.lines();
+		const freshHits = await countReads(freshFile, () => {
+			// 面板挂在每帧渲染链上：`lines()` + 真面板 `render()` 各跑 50 帧。
+			const panel = new StewardPanel(runtime, theme);
+			for (let i = 0; i < 50; i += 1) {
+				runtime.lines();
+				panel.render(120);
+			}
+		});
+		const oldHits = await countReads(oldFile, () => {
+			for (let i = 0; i < 50; i += 1) runtime.lines();
+		});
+		assert(freshHits === 0, `新入册成员渲染 100 帧不得读 state 文件，实际 ${freshHits} 次：${freshFile}`);
+		assert(oldHits === 0, `启动前已有的成员同样不得重复读，实际 ${oldHits} 次：${oldFile}`);
+		// `markAlive()` 原语义不改：本进程入册不写状态文件（没有条目就不落盘），
+		// 但「文件还不存在」这一情形同样要缓存住，否则每帧一次空读。
+		assert(!existsSync(freshFile), "保留原语义：本进程入册不凭空落盘");
+		const row = runtime.lines().find((r) => r.name === "fresh");
+		assert(row?.state === "idle", `面板行应为 idle，实际 ${JSON.stringify(row)}`);
+		assert(runtime.lines().find((r) => r.name === "fresh")?.codename === "小柯", "面板行必须来自当前花名册");
+
+		// ---- 重聘代次：暂离后重招同名第 2 代，仍须立即入表、且不继承上一代痕迹 ----
+		const fired = await runtime.fire(["fresh"]);
+		assert(fired.ok, `暂离应成功：${JSON.stringify(fired)}`);
+		const rehired = await hireApproved(runtime, [{ name: "fresh", codename: "小柯", role: "worker", department: "复核" }]);
+		assert(rehired.ok, `重招应成功：${JSON.stringify(rehired)}`);
+		assert((runtime.team.members.fresh?.generation ?? 0) === 2, "重招应是第 2 代");
+		const rehiredRow = runtime.lines().find((r) => r.name === "fresh");
+		assert(rehiredRow?.state === "idle", `重招成员应立即入表并显示 idle，实际 ${JSON.stringify(rehiredRow)}`);
+
+		// ---- 另一个前台正在带他跑：盘上 running 不得被我们改写成 idle ----
+		setStatus(runtime.paths, { name: "fresh", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now(), currentTool: "bash" });
+		runtime.tracker.drop("fresh");
+		runtime.tracker.markAlive("fresh");
+		const adopted = runtime.lines().find((r) => r.name === "fresh");
+		assert(adopted?.state === "running", `盘上正在跑的实时状态不得被改写为 idle，实际 ${JSON.stringify(adopted)}`);
+		assert(adopted?.currentTool === undefined, `读入的盘上状态仍须脱敏（不得带 currentTool），实际 ${JSON.stringify(adopted)}`);
+
+		// ---- 另一个前台在会话中入册：只改磁盘、不动本进程内存 ----
+		const external = loadTeam(runtime.paths);
+		hireMembers(external, runtime.paths, [{ name: "outside", codename: "小季", role: "worker", department: "复核" }]);
+		saveTeam(runtime.paths, external);
+		runtime.lines();
+		const outsideFile = statusFile(runtime.paths, "outside");
+		const outsideHits = await countReads(outsideFile, () => {
+			for (let i = 0; i < 50; i += 1) runtime.lines();
+		});
+		assert(outsideHits === 0, `外部入册的成员首帧之后不得再读 state 文件，实际 ${outsideHits} 次：${outsideFile}`);
+		assert(
+			runtime.lines().find((r) => r.name === "outside")?.codename === "小季",
+			"外部入册的成员必须出现在面板行里",
+		);
+		// 展示缓存不得进本地状态表：进表就会被 tick 当成自己带的活在跑。
+		assert(!runtime.tracker.all().some((s) => s.name === "outside"), "远端展示快照不得混进本地状态表");
+
+		// ---- 回归1：外部成员先 idle，随后盘上变 running，面板必须跟上 ----
+		setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now(), currentTool: "bash" });
+		const busy = runtime.tracker.get("outside");
+		assert(busy?.state === "running", `状态文件改成 running 后面板必须显示 running，实际 ${JSON.stringify(busy)}`);
+		assert(busy?.currentTool === undefined, "远端展示快照仍须脱敏（不得带 currentTool 原文）");
+		assert(busy?.currentToolName === undefined, "远端展示快照不得带工具参数细节");
+
+		// ---- 回归2：外部快照偏旧、对方其实已续跑，tick 不得误告警、不得把共享状态写成 stuck ----
+		const staleAt = Date.now() - 600_000;
+		const stale = { name: "outside", state: "running", lastEventAt: staleAt, runStartedAt: staleAt - 100_000 };
+		setStatus(runtime.paths, stale);
+		const viewed = runtime.tracker.get("outside");
+		assert(viewed?.state === "running", "前置：偏旧的快照也要按 running 展示");
+		// 面板必须先看到文件里的**新**快照：展示缓存被本地状态表短路就会停在上一份。
+		assert(viewed?.lastEventAt === staleAt, `面板必须跟上状态文件的新内容，实际 ${viewed?.lastEventAt}`);
+		const stuck = runtime.tracker.tick(Date.now());
+		assert(!stuck.some((one) => one.name === "outside"), `远端快照不得被判卡死，实际 ${JSON.stringify(stuck)}`);
+		const onDisk = getStatus(runtime.paths, "outside");
+		assert(onDisk?.state === "running", `远端展示缓存不得写回共享状态，实际 ${JSON.stringify(onDisk)}`);
+		assert(onDisk?.lastEventAt === stale.lastEventAt, `远端展示缓存不得改共享状态时间戳，实际 ${onDisk?.lastEventAt}`);
+
+		// ---- 回归3：瞬时读失败不得把自己永久钉成「看不见」 ----
+		// 只靠 ino/mtime/size 三项做签名时，一次读失败会被一直复用：文件其实没变、内容也早就好了，
+		// 面板却永远看不到这个人。这里用「同签名下的读失败」直接打靶：先让读取抛错，再让它恢复。
+		const { syncBuiltinESMExports } = await import("node:module");
+		const fsDefault = (await import("node:fs")).default;
+		const realRead = fsDefault.readFileSync;
+		const failReads = (on) => {
+			fsDefault.readFileSync = on
+				? (target0, ...rest) => {
+						if (String(target0) === outsideFile) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+						return realRead.call(fsDefault, target0, ...rest);
+					}
+				: realRead;
+			syncBuiltinESMExports();
+		};
+		// 清掉已有快照，模拟「这一刻第一次读到这个文件」。
+		runtime.tracker.drop("outside");
+		try {
+			failReads(true);
+			// 文件与签名都没变，只是这一刻读不出来：必须回落到无条目，且不抛错。
+			assert(runtime.tracker.get("outside") === undefined, "读不出状态文件时应回落到无条目，而不是抛错");
+		} finally {
+			failReads(false);
+		}
+		// 签名未变（inode/mtime/size 全都没动）、读取已恢复：必须立刻重新读到 running。
+		assert(
+			runtime.tracker.get("outside")?.state === "running",
+			`读取恢复后必须重新显示 running，实际 ${JSON.stringify(runtime.tracker.get("outside"))}`,
+		);
+		// 权限位变化同样是「只改 mode、不动 inode/mtime/size」的故障：
+		// 此时手上已有 running 快照，签名不含 mode 就会一直拿它当「没变」继续展示。
+		if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+			chmodSync(outsideFile, 0o000);
+			try {
+				assert(runtime.tracker.get("outside") === undefined, "权限被收回时必须停止展示那份陈旧快照");
+			} finally {
+				chmodSync(outsideFile, 0o600);
+			}
+			assert(runtime.tracker.get("outside")?.state === "running", "权限恢复后必须重新读到 running");
+		}
+
+		// ---- 回归4：stat 先见 ENOENT、随后别的前台发布内容（读成功）不得污染负缓存 ----
+		// 交错细节：这一刻 stat 报「文件不在」，同一刻 `getStatus()` 却读到了 running。
+		// 若把这份 running 记到 `missing` 键上，等文件真被删掉后签名仍是 missing，
+		// 面板就会永远显示一个已经不存在的 running。
+		{
+			// 先把文件与内容准备好，再装 stat 假件，只覆盖这一次 `get()`。
+			rmSync(outsideFile);
+			setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now() });
+			runtime.tracker.drop("outside");
+			const realStat = fsDefault.statSync;
+			let statMisses = 1;
+			fsDefault.statSync = (target0, ...rest) => {
+				if (String(target0) === outsideFile && statMisses > 0) {
+					statMisses -= 1;
+					throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+				}
+				return realStat.call(fsDefault, target0, ...rest);
+			};
+			syncBuiltinESMExports();
+			try {
+				// 文件其实在、内容也是 running：不能因为一次 ENOENT 就把人弄丢。
+				assert(runtime.tracker.get("outside")?.state === "running", "stat 见 ENOENT 但读到内容时必须照常展示");
+			} finally {
+				fsDefault.statSync = realStat;
+				syncBuiltinESMExports();
+			}
+		}
+		// ---- 回归5：stat 报非 ENOENT 的错误（如 EACCES）不得当成「文件不存在」负缓存 ----
+		// 一次瞬时 stat 故障不该把成员永久钉成看不见：文件还在、权限恢复后必须重新显示。
+		setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now() });
+		runtime.tracker.drop("outside");
+		{
+			const realStat = fsDefault.statSync;
+			fsDefault.statSync = (target0, ...rest) => {
+				if (String(target0) === outsideFile) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+				return realStat.call(fsDefault, target0, ...rest);
+			};
+			syncBuiltinESMExports();
+			try {
+				// 内容本身读得到：照常展示，但「签名不可信」不得被缓存成任何持久判定。
+				assert(runtime.tracker.get("outside")?.state === "running", "stat 报 EACCES 但内容可读时仍须展示 running");
+				const hits = await countReads(outsideFile, () => {
+					for (let i = 0; i < 5; i += 1) runtime.lines();
+				});
+				assert(hits >= 1, `stat 故障期间不得把结果缓存成持久判定，实际 ${hits} 次读`);
+			} finally {
+				fsDefault.statSync = realStat;
+				syncBuiltinESMExports();
+			}
+		}
+		assert(runtime.tracker.get("outside")?.state === "running", "stat 故障恢复后必须重新读到 running");
+
+		// ---- 回归6：读到旧 inode 内容后、读后 stat 前被原子替换为新 inode ----
+		// 发版顺序是 A(读前 stat) → read 返回 A 的内容 → B 原子落位 → 读后 stat 见到 B。
+		// 只校「读后文件仍在」就会把 A 的内容记到 B 的键上，此后 B 不再变就一直显示 A 的陈旧内容。
+		{
+			setStatus(runtime.paths, { name: "outside", state: "idle", lastEventAt: Date.now() });
+			runtime.tracker.drop("outside");
+			const realReadSync = fsDefault.readFileSync;
+			let replaced = false;
+			fsDefault.readFileSync = (target0, ...rest) => {
+				const result = realReadSync.call(fsDefault, target0, ...rest);
+				if (String(target0) === outsideFile && !replaced) {
+					replaced = true;
+					// 读已返回旧内容，此刻别的前台把 B 原子落位（新 inode）。
+					// 走真实的原子发布路径（临时文件 + rename，换新 inode）。
+					setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now() });
+				}
+				return result;
+			};
+			syncBuiltinESMExports();
+			let firstRead;
+			try {
+				firstRead = runtime.tracker.get("outside");
+			} finally {
+				fsDefault.readFileSync = realReadSync;
+				syncBuiltinESMExports();
+			}
+			// 本次读取返回的是 A 的内容（旧 inode 的那份 idle），这是允许的：调用方只看当次真实读到的。
+			assert(firstRead?.state === "idle", `A→B 交错当次应返回 A 的 idle，实际 ${JSON.stringify(firstRead)}`);
+			// 但绝不能把它缓存成 B 的内容：下一个 get 必须看到 B。
+			assert(replaced, "前置：读取期间必须真的发生 A→B 替换");
+			const seen = runtime.tracker.get("outside");
+			assert(
+				seen?.state === "running",
+				`A→B 交错后不得把旧内容缓存到新签名上，下一个 get 必须看到 B 的 running，实际 ${JSON.stringify(seen)}`,
+			);
+		}
+
+		// 现在文件被真删掉：面板必须立刻停止显示那个 running（不能复用被污染的快照）。
+		rmSync(outsideFile);
+		assert(
+			runtime.tracker.get("outside") === undefined,
+			`文件删除后不得继续显示旧的 running，实际 ${JSON.stringify(runtime.tracker.get("outside"))}`,
+		);
+
+		// ---- 真缺文件的负缓存仍要热命中（见开头 `fresh` 没有状态文件时的 100 帧 0 读） ----
+		// ---- 外部状态再变（对方收工回 idle），面板同样必须跟上 ----
+		setStatus(runtime.paths, { name: "outside", state: "idle", lastEventAt: Date.now() });
+		assert(runtime.tracker.get("outside")?.state === "idle", `状态文件回 idle 后面板必须显示 idle，实际 ${JSON.stringify(runtime.tracker.get("outside"))}`);
+
+		// ---- 本进程真的开始带他跑之后，才轮到本地生命周期管他 ----
+		runtime.tracker.begin("outside");
+		assert(runtime.tracker.all().some((s) => s.name === "outside"), "本进程接手后必须进本地状态表");
+		const afterOwn = runtime.tracker.tick(Date.now());
+		assert(!afterOwn.some((one) => one.name === "outside"), "刚接手的人此刻不该被判卡死");
+
+		// ---- 已有条目绝不被覆盖：最近输出与当前状态都要留着 ----
+		runtime.tracker.observe("old", { kind: "text_delta", text: "上一句回复", generation: 1 });
+		const beforeAlive = runtime.tracker.get("old");
+		assert(beforeAlive?.lastText?.includes("上一句回复"), "前置：事件应写进最近输出");
+		runtime.tracker.markAlive("old");
+		const afterAlive = runtime.tracker.get("old");
+		assert(afterAlive?.lastText?.includes("上一句回复"), `已有条目的最近输出不得被清掉，实际 ${JSON.stringify(afterAlive)}`);
+	} finally {
+		runtime.stop();
 	}
 });

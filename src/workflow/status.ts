@@ -2,7 +2,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
-import { memberSessionFile, type StewardPaths } from "../project/paths.js";
+import { memberSessionFile, statusFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { clipText } from "./report.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
@@ -461,8 +461,48 @@ function finishFocusLine(status: MemberStatus): void {
 	if (status.lastText) appendFocusText(status, "\n");
 }
 
+/**
+ * 状态文件的签名：`present` 与 `key` 一起比。
+ *
+ * `mode` 必须带上：`chmod` 只改权限位，不动 inode/mtime/size。文件被临时改成不可读再改回
+ * 可读，只凭 ino/mtime/size 会认为「没变化」，一直复用那次读失败。
+ *
+ * 真 ENOENT / ENOTDIR（`key === "missing"`）是**唯一**允许做负缓存的签名；其它 stat 错误
+ * （EACCES、EMFILE 等）带上各自 code，自然对不上任何已存签名，于是**不参与缓存判定**，
+ * 避免一次瞬时 stat 故障把成员永久钉成「看不见」。
+ */
+type StatusFileSignature = { present: boolean; key: string };
+
+function statusSignature(path: string): StatusFileSignature {
+	try {
+		const stat = statSync(path);
+		return { present: true, key: `present:${stat.ino}:${stat.mtimeMs}:${stat.size}:${stat.mode}` };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { present: false, key: "missing" };
+		return { present: false, key: `error:${code ?? "unknown"}` };
+	}
+}
+
+function sameSignature(a: StatusFileSignature, b: StatusFileSignature): boolean {
+	return a.present === b.present && a.key === b.key;
+}
+
 export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
+	/**
+	 * 远端展示缓存：另一个前台正在带的成员，读 `status/<name>.json` 换来的**只读快照**。
+	 *
+	 * 与 `states` 严格分开：快照不属于本进程的生命周期，进了 `states` 就会被 `tick()` 当作
+	 * 本地在跑的活判卡死、还会把 `stuck` 写回共享状态文件（另一个前台其实早就在续跑）。
+	 * 所以这里只服务于 `get()`/面板展示，**不参与 tick、不落盘、不动 revision**；
+	 * 失效条件是状态文件本身变了（inode/mtime/size/mode 签名）。
+	 *
+	 * 为什么需要缓存：原先 `get()` 每次缺条目都 `readFileSync` + `JSON.parse`，而常驻面板
+	 * 每帧对每个成员都调一次，等于每帧一次盘读（实测招人后 100 帧 100 次）。改成先 stat
+	 * （metadata 缓存下极廉价），仅当文件真变了才重读。
+	 */
+	private remote = new Map<string, { sig: StatusFileSignature; status: MemberStatus | undefined }>();
 	private activeTools = new Map<string, number>();
 	private activeSessions = new Set<string>();
 	private stuckWarned = new Set<string>();
@@ -511,8 +551,55 @@ export class StatusTracker {
 	get(name: string): MemberStatus | undefined {
 		const current = this.states.get(name);
 		if (current) return current;
+		const remote = this.remoteStatus(name);
+		// 展示快照是共享缓存：调用方拿到的是拷贝，别让它误改缓存里的那份（改了什么也不会生效）。
+		return remote ? { ...remote } : undefined;
+	}
+
+	/**
+	 * 读别人的实时状态，只为展示：按状态文件签名失效，返回**共享的只读对象**（调用方只读不写）。
+	 *
+	 * 与原先「缺条目就回落 `getStatus()`」可见字段一致（同样过 `redactStatus`），只是不再每次重读。
+	 *
+	 * 缓存**只在读前/读后签名完全一致、且签名能解释读取结果时才写**：
+	 * - 读到了内容且前后签名相同且文件在 → 记在该签名上；
+	 * - 没读到内容且前后签名相同且是真 ENOENT → 才是负缓存热命中（会话内新招的人此刻
+	 *   还没有状态文件）；
+	 * - 前后签名不一致（stat 先看 A、读到旧 inode 的内容、读后 stat 已是新 inode B；或 stat
+	 *   先看到 ENOENT、随后别的前台发布了内容）→ **一律不缓存**，仅本次返回读取结果；
+	 * - 前后一致但解释不通（文件在却读不出来、stat 报 EACCES）→ 同样不缓存，下一帧重试。
+	 *
+	 * 为什么连正向也要同签名：若只校 `after.present`，把旧 inode A 的内容记到新 inode B 的键上，
+	 * 此后 B 再不变就一直展示 A 的陈旧内容。另：若让「成功读到的 running」落进 `missing` 键，
+	 * 等文件真被删掉后签名仍是 `missing`，面板就会永远显示一个已经不存在的 running。
+	 */
+	private remoteStatus(name: string): MemberStatus | undefined {
+		const file = statusFile(this.paths, name);
+		const before = statusSignature(file);
+		const cached = this.remote.get(name);
+		if (cached && sameSignature(cached.sig, before)) return cached.status;
 		const saved = getStatus(this.paths, name);
-		return saved && redactStatus(saved);
+		const status = saved ? redactStatus(saved) : undefined;
+		// 读后再取一次签名：stat 与 read 之间文件可能刚好被别的前台原子替换或删掉。
+		const after = statusSignature(file);
+		// 只有「读前/读后签名一致」且「签名能解释读取结果」时才缓存：
+		// - 读到内容 = 文件必须在（present）；
+		// - 没读到内容 = 文件必须真的不在（真 ENOENT 的 `missing`）。
+		// 文件在却读不出（权限不足/写一半）或 stat 报非 ENOENT → 不缓存，否则一次瞬时故障
+		// 会把这个成员永久钉成「看不见」。
+		if (sameSignature(before, after)) {
+			if (saved && after.present) {
+				this.remote.set(name, { sig: after, status });
+				return status;
+			}
+			if (!saved && !after.present && after.key === "missing") {
+				this.remote.set(name, { sig: after, status: undefined });
+				return undefined;
+			}
+		}
+		// 读取期间文件换了/读不出来：仅返回本次读取结果，不污染缓存。
+		this.remote.delete(name);
+		return status;
 	}
 
 	all(): MemberStatus[] {
@@ -531,6 +618,8 @@ export class StatusTracker {
 	 * `interrupted` 并写清原因：它没在跑，也没卡死，只是上一轮被中断了。
 	 */
 	hydrate(): void {
+		// 进程重启：上一轮的远端快照一律作废，重新按盘上现状读。
+		this.remote.clear();
 		const team = loadTeam(this.paths);
 		const now = Date.now();
 		for (const [name, member] of Object.entries(team.members)) {
@@ -752,6 +841,7 @@ export class StatusTracker {
 	/** 减少成员（fire 时清掉内存痕迹）。 */
 	drop(name: string): void {
 		this.states.delete(name);
+		this.remote.delete(name);
 		this.activeTools.delete(name);
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
