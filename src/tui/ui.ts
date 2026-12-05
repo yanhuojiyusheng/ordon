@@ -485,9 +485,19 @@ export class StewardPanel implements Component {
 				? `boss [${counts.done}/${counts.total}]`
 				: "boss";
 		const task = width >= NARROW_COLUMNS ? this.runtime.currentTask : undefined;
+		const teamName = this.runtime.paths?.teamName;
+		const teamSegs: Seg[] =
+			teamName && teamName !== "default"
+				? [
+						["dim", " ["],
+						["warning", teamName],
+						["dim", "]"],
+					]
+				: [];
 		const head: Seg[] = [
 			["borderMuted", boxed ? GUTTER.joint : GUTTER.plain],
 			["accent", "steward", true],
+			...teamSegs,
 			["dim", " · "],
 			["muted", "对话对象 "],
 			[focused ? "success" : "accent", who, true],

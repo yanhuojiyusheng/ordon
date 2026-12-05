@@ -3,7 +3,8 @@
  * pi-steward 回合级 Token 消耗分析脚本（纯 Node ESM，零构建依赖）。
  *
  * 用法：
- *   pnpm analyze:tokens                                  # 分析默认 .pi/steward/logs/token-trace.jsonl(.1)
+ *   pnpm analyze:tokens                                  # 分析当前团队 .pi/steward[/teams/<name>]/logs/token-trace.jsonl(.1)
+ *   pnpm analyze:tokens -- --team <name>                 # 指定命名团队（默认读 PI_STEWARD_TEAM / active-team / default）
  *   pnpm analyze:tokens -- --cwd /path/to/repo           # 指定项目目录
  *   pnpm analyze:tokens -- --file /path/to/trace.jsonl   # 指定追踪文件（自动合并同名 .1 轮转文件）
  *   pnpm analyze:tokens -- --sessions [dir-or-file]      # 离线直读 Pi session JSONL（无需预先埋点）
@@ -42,8 +43,9 @@ function usageHelp() {
 
 选项:
   --cwd <dir>          指定项目根目录（默认当前目录）
+  --team <name>        指定团队名（默认读 PI_STEWARD_TEAM / active-team / default）
   --file <path>        分析指定 token-trace.jsonl（自动拼接同目录 .1 备份）
-  --sessions [path]    离线扫描 Pi session JSONL 目录或单文件（默认 .pi/steward/sessions）
+  --sessions [path]    离线扫描 Pi session JSONL 目录或单文件（默认当前团队 sessions 目录）
   --top <N>            每个榜单显示前 N 项（默认 10）
   --json               以 JSON 格式输出结果
   -h, --help           显示帮助信息`);
@@ -52,6 +54,7 @@ function usageHelp() {
 function parseCliArgs(argv) {
 	const opts = {
 		cwd: process.cwd(),
+		team: undefined,
 		file: undefined,
 		sessions: undefined,
 		sessionsDefault: false,
@@ -67,6 +70,8 @@ function parseCliArgs(argv) {
 			opts.json = true;
 		} else if (arg === "--cwd" && i + 1 < argv.length) {
 			opts.cwd = resolve(argv[++i]);
+		} else if (arg === "--team" && i + 1 < argv.length) {
+			opts.team = argv[++i].trim();
 		} else if (arg === "--file" && i + 1 < argv.length) {
 			opts.file = resolve(argv[++i]);
 		} else if (arg === "--top" && i + 1 < argv.length) {
@@ -348,8 +353,37 @@ function classifyTurnCompression(message, action, promptTokens, prevPromptTokens
 	return { kind: "none", ...(postFoldTurn ? detailFields : {}), ...postFlag };
 }
 
-function resolveDefaultTraceFile(cwd, env = process.env) {
-	const stewardRoot = existsSync(join(cwd, ".pi", "steward")) ? join(cwd, ".pi", "steward") : existsSync(join(cwd, ".steward")) ? join(cwd, ".steward") : join(cwd, ".pi", "steward");
+function resolveTeamRoot(cwd, teamOpt, env = process.env) {
+	const next = join(cwd, ".pi", "steward");
+	const legacy = join(cwd, ".steward");
+	const hasNext =
+		existsSync(join(next, "team.json")) || existsSync(join(next, "teams")) || existsSync(join(next, "active-team"));
+	const projectBase = !existsSync(next)
+		? existsSync(legacy)
+			? legacy
+			: next
+		: !hasNext && existsSync(join(legacy, "team.json"))
+			? legacy
+			: next;
+	let team = (teamOpt ?? env.PI_STEWARD_TEAM ?? "").trim();
+	if (!team) {
+		const activeFile = join(projectBase, "active-team");
+		if (existsSync(activeFile)) {
+			try {
+				const raw = readFileSync(activeFile, "utf8").trim();
+				if (raw && raw !== "default" && existsSync(join(projectBase, "teams", raw))) {
+					team = raw;
+				}
+			} catch {
+				// 忽略损坏指针
+			}
+		}
+	}
+	return !team || team === "default" ? projectBase : join(projectBase, "teams", team);
+}
+
+function resolveDefaultTraceFile(cwd, teamOpt, env = process.env) {
+	const stewardRoot = resolveTeamRoot(cwd, teamOpt, env);
 	const def = join(stewardRoot, "logs", "token-trace.jsonl");
 	const raw = env.PI_STEWARD_TOKEN_TRACE;
 	if (raw === undefined) return def;
@@ -380,9 +414,10 @@ function readTraceRecords(filePath) {
 	return rawItems.filter((item) => item && typeof item === "object" && item.version === 1 && typeof item.kind === "string" && item.agent?.name);
 }
 
-function loadTeamLookup(cwd) {
+function loadTeamLookup(cwd, teamOpt) {
 	const map = new Map();
-	for (const candidate of [join(cwd, ".pi", "steward", "team.json"), join(cwd, ".steward", "team.json")]) {
+	const teamRoot = resolveTeamRoot(cwd, teamOpt);
+	for (const candidate of [join(teamRoot, "team.json"), join(cwd, ".pi", "steward", "team.json"), join(cwd, ".steward", "team.json")]) {
 		if (!existsSync(candidate)) continue;
 		try {
 			const parsed = JSON.parse(readFileSync(candidate, "utf8"));
@@ -458,8 +493,8 @@ function parseTimestamp(value, fallback) {
 	return fallback;
 }
 
-function readOfflineSessions(targetPath, cwd) {
-	const teamMap = loadTeamLookup(cwd);
+function readOfflineSessions(targetPath, cwd, teamOpt) {
+	const teamMap = loadTeamLookup(cwd, teamOpt);
 	const isDir = existsSync(targetPath) && statSync(targetPath).isDirectory();
 	const files = collectJsonlFiles(targetPath);
 	const records = [];
@@ -1015,12 +1050,12 @@ function main() {
 	let records = [];
 	let sourceLabel = "";
 	if (opts.sessions || opts.sessionsDefault) {
-		const target = opts.sessions ?? join(opts.cwd, ".pi", "steward", "sessions");
-		const res = readOfflineSessions(target, opts.cwd);
+		const target = opts.sessions ?? join(resolveTeamRoot(opts.cwd, opts.team), "sessions");
+		const res = readOfflineSessions(target, opts.cwd, opts.team);
 		records = res.records;
 		sourceLabel = `sessions:${target} (${res.files.length} files)`;
 	} else {
-		const target = opts.file ?? resolveDefaultTraceFile(opts.cwd);
+		const target = opts.file ?? resolveDefaultTraceFile(opts.cwd, opts.team);
 		records = readTraceRecords(target);
 		sourceLabel = `trace:${target}`;
 	}

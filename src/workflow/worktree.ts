@@ -1,7 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, stewardPaths, stewardRoot } from "../project/paths.js";
+import {
+	DEFAULT_TEAM,
+	LEGACY_STEWARD_DIR,
+	normalizeTeamName,
+	STEWARD_DIR,
+	STEWARD_LOCK_DIR,
+	stewardPaths,
+	stewardRoot,
+	teamStateDirs,
+} from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { clipText } from "./report.js";
@@ -189,19 +198,20 @@ function slug(taskId: string): string {
 	return cleaned.replace(/^[-.]+/, "").slice(0, 64) || "task";
 }
 
-/** 任务 worktree 放在项目当前使用的 Steward 状态目录。 */
-export function worktreePath(root: string, taskId: string): string {
-	return join(stewardRoot(root), "worktrees", slug(taskId));
+/** 任务 worktree 放在对应团队的 Steward 状态目录。 */
+export function worktreePath(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
+	return join(stewardRoot(root, teamName), "worktrees", slug(taskId));
 }
 
-/** 隔离期的临时分支名。 */
-export function worktreeBranch(taskId: string): string {
-	return `steward/${slug(taskId)}`;
+/** 隔离期的临时分支名（默认团队沿用 `steward/<taskId>`，命名团队使用 `steward-team/<team>/<taskId>` 防冲突）。 */
+export function worktreeBranch(taskId: string, teamName: string = DEFAULT_TEAM): string {
+	const resolved = normalizeTeamName(teamName);
+	return resolved === DEFAULT_TEAM ? `steward/${slug(taskId)}` : `steward-team/${slug(resolved)}/${slug(taskId)}`;
 }
 
-/** 两种状态目录共用同一把锁；checkout 与索引均清理后可由上层安全回收。 */
-export function worktreeLockFile(root: string, taskId: string): string {
-	return join(stewardPaths(root).locks, `worktree-${slug(taskId)}.sqlite`);
+/** 对应团队的 worktree 锁文件；checkout 与索引均清理后可由上层安全回收。 */
+export function worktreeLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
+	return join(stewardPaths(root, teamName).locks, `worktree-${slug(taskId)}.sqlite`);
 }
 
 const LOCK_SIDECAR_SUFFIXES = ["", "-journal", "-wal", "-shm"] as const;
@@ -238,8 +248,8 @@ export function removeHeldLockFile(lockPath: string, release: () => void): boole
 	return unlinked;
 }
 
-function hasCheckoutOrIndexForSlug(root: string, slugName: string): boolean {
-	for (const state of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+function hasCheckoutOrIndexForSlug(root: string, slugName: string, teamName: string = DEFAULT_TEAM): boolean {
+	for (const state of teamStateDirs(root, teamName)) {
 		if (existsSync(join(state, "worktrees", slugName))) return true;
 		if (existsSync(join(state, "worktree-index", `${slugName}.json`))) return true;
 	}
@@ -252,18 +262,19 @@ function hasCheckoutOrIndexForSlug(root: string, slugName: string): boolean {
  */
 export function pruneStaleWorktreeLocks(
 	dir: string,
-	options: { activeTaskIds?: ReadonlySet<string> } = {},
+	options: { activeTaskIds?: ReadonlySet<string>; teamName?: string } = {},
 ): string[] {
+	const teamName = options.teamName ?? DEFAULT_TEAM;
 	const root = repoRoot(dir) ?? dir;
-	const locksDir = stewardPaths(root).locks;
+	const locksDir = stewardPaths(root, teamName).locks;
 	if (!existsSync(locksDir)) return [];
 
 	const liveSlugs = new Set<string>();
-	for (const rec of loadWorktrees(root)) liveSlugs.add(slug(rec.taskId));
+	for (const rec of loadWorktrees(root, teamName)) liveSlugs.add(slug(rec.taskId));
 	if (options.activeTaskIds) {
 		for (const taskId of options.activeTaskIds) liveSlugs.add(slug(taskId));
 	}
-	for (const state of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+	for (const state of teamStateDirs(root, teamName)) {
 		for (const sub of ["worktrees", "worktree-index"]) {
 			const subDir = join(state, sub);
 			if (!existsSync(subDir)) continue;
@@ -284,7 +295,7 @@ export function pruneStaleWorktreeLocks(
 		let release: (() => void) | undefined;
 		try {
 			release = acquireProjectLock(lockPath, "exclusive");
-			if (hasCheckoutOrIndexForSlug(root, lockSlug)) {
+			if (hasCheckoutOrIndexForSlug(root, lockSlug, teamName)) {
 				release();
 				release = undefined;
 				continue;
@@ -309,18 +320,18 @@ function recordFile(path: string): string {
 }
 
 /** 从落盘索引恢复验收入口，兼容没有基线记录的旧 Git worktree。 */
-export function loadWorktrees(dir: string): WorktreeRecord[] {
+export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): WorktreeRecord[] {
 	const root = repoRoot(dir);
 	if (!root) return [];
 	const records = new Map<string, WorktreeRecord>();
-	const states = [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)];
+	const states = teamStateDirs(root, teamName);
 	for (const state of states) {
 		const index = join(state, "worktree-index");
 		if (!existsSync(index)) continue;
 		for (const file of readdirSync(index)) {
 			try {
 				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
-				const { taskId, base, baseCommit, createdAt, owner, department, assigner } = stored;
+				const { taskId, base, baseCommit, createdAt, owner, department, assigner, branch } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
 				const path = join(state, "worktrees", slug(taskId));
@@ -328,7 +339,7 @@ export function loadWorktrees(dir: string): WorktreeRecord[] {
 					taskId,
 					root,
 					path,
-					branch: worktreeBranch(taskId),
+					branch: typeof branch === "string" && branch ? branch : worktreeBranch(taskId, teamName),
 					base,
 					baseCommit,
 					createdAt,
@@ -602,15 +613,18 @@ function processAlive(pid: number): boolean {
 export function createWorktree(input: {
 	root: string;
 	taskId: string;
+	/** 所属团队名（默认 `"default"`，用于隔离 worktree 目录与分支命名）。 */
+	teamName?: string;
 	/** 并行派活时允许主目录保留已有改动，隔离 checkout 从 HEAD 建立。 */
 	allowDirty?: boolean;
 	owner?: string;
 	department?: string;
 	assigner?: string;
 }): WorktreeRecord {
+	const teamName = input.teamName ?? DEFAULT_TEAM;
 	const repo = repoRoot(input.root) ?? input.root;
-	const path = worktreePath(repo, input.taskId);
-	const branch = worktreeBranch(input.taskId);
+	const path = worktreePath(repo, input.taskId, teamName);
+	const branch = worktreeBranch(input.taskId, teamName);
 	// `git worktree add` 要 checkout 整份仓库，慢起来没上限：这些 git 子进程（含建目录）全放在 lock 外。
 	// 持有 state 锁期间跑 git，另一个前台会话的结单会在 acquireProjectLock(timeout:0) 上立刻抛
 	// ProjectBusyError，用户看到的就是「无法写入任务账本…请稍后重试」且窗口无上限。
@@ -653,7 +667,7 @@ export function createWorktree(input: {
 		...(input.department !== undefined ? { department: input.department } : {}),
 		...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
 	};
-	return withStateLock(stewardPaths(repo), () => {
+	return withStateLock(stewardPaths(repo, teamName), () => {
 		// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
 		// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
 		if (existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
@@ -973,11 +987,12 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 }
 
 /** 清理损坏或失去对应 checkout 的残留 worktree-index 文件（非 git 仓库下同时清理孤儿目录）。 */
-export function pruneStaleWorktreeArtifacts(dir: string): number {
+export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFAULT_TEAM): number {
 	const root = repoRoot(dir) ?? dir;
 	const isGit = Boolean(repoRoot(dir));
 	let pruned = 0;
-	for (const state of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+	const states = teamStateDirs(root, teamName);
+	for (const state of states) {
 		const indexDir = join(state, "worktree-index");
 		if (existsSync(indexDir)) {
 			for (const entry of readdirSync(indexDir)) {
@@ -987,7 +1002,7 @@ export function pruneStaleWorktreeArtifacts(dir: string): number {
 				// checkout 没了但临时分支还在：索引是 taskId / 基线与残留分支之间唯一的线索，删掉后未合入
 				// 提交就成了 list/show/drop 都看不见的孤儿分支（再建同名任务还会撞分支）。分支真正删掉
 				// 之后（drop/merge 收尾），下一次清理才会回收索引。
-				if (isGit && git(root, ["show-ref", "--verify", "--quiet", `refs/heads/steward/${stem}`]).ok) continue;
+				if (isGit && git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${worktreeBranch(stem, teamName)}`]).ok) continue;
 				try {
 					rmSync(join(indexDir, entry), { recursive: true, force: true });
 					pruned += 1;
@@ -1061,7 +1076,7 @@ export function pruneStaleWorktreeArtifacts(dir: string): number {
 	if (isGit) {
 		// 只清理 Steward 自己 `worktrees/<stem>` 下、目录已缺失的登记。仓库级 `git worktree prune` 会连带
 		// 清掉用户挪走的普通工作树登记，公开 prune/clear 绝不能造成这种副作用。
-		const ownedDirs = [join(root, STEWARD_DIR, "worktrees"), join(root, LEGACY_STEWARD_DIR, "worktrees")];
+		const ownedDirs = states.map((state) => join(state, "worktrees"));
 		const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
 		if (listed.ok) {
 			for (const entry of listed.stdout.split("\0\0")) {
@@ -1136,16 +1151,22 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 	return { valid: false, reason: "无未提交改动且无未合入提交（空或已合并）", exists: true, dirty: false, aheadCommits: 0 };
 }
 
-/** 清理已合入当前 HEAD 且不再关联任何活动 worktree 的孤儿 `steward/*` 临时分支。 */
-export function pruneMergedOrphanBranches(dir: string, activeBranches: ReadonlySet<string>): string[] {
+/** 清理已合入当前 HEAD 且不再关联任何活动 worktree 的孤儿临时分支（仅限当前团队分支前缀）。 */
+export function pruneMergedOrphanBranches(
+	dir: string,
+	activeBranches: ReadonlySet<string>,
+	teamName: string = DEFAULT_TEAM,
+): string[] {
 	const root = repoRoot(dir);
 	if (!root) return [];
-	const listed = git(root, ["branch", "--merged", "HEAD", "--format=%(refname:short)", "--list", "steward/*"]);
+	const resolved = normalizeTeamName(teamName);
+	const prefix = resolved === DEFAULT_TEAM ? "steward/" : `steward-team/${slug(resolved)}/`;
+	const listed = git(root, ["branch", "--merged", "HEAD", "--format=%(refname:short)", "--list", `${prefix}*`]);
 	if (!listed.ok || !listed.stdout) return [];
 	const removed: string[] = [];
 	for (const line of listed.stdout.split(/\r?\n/)) {
 		const branch = line.trim();
-		if (!branch.startsWith("steward/") || activeBranches.has(branch)) continue;
+		if (!branch.startsWith(prefix) || activeBranches.has(branch)) continue;
 		if (git(root, ["branch", "-d", branch]).ok) {
 			removed.push(branch);
 		}

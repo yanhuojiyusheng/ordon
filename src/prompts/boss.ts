@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { agentFile, type StewardPaths } from "../project/paths.js";
+import { join } from "node:path";
+import { agentFile, DEFAULT_TEAM, projectStewardRoot, type StewardPaths } from "../project/paths.js";
 import { readPromptTemplate } from "./template.js";
 
 /**
@@ -12,16 +13,25 @@ export const BOSS_RULES = readPromptTemplate("./rules/boss.md");
  */
 export const DEFAULT_BOSS_PERSONA = readPromptTemplate("./personas/boss.md");
 
-function readBossPersona(paths?: StewardPaths): string | undefined {
-	if (!paths) return undefined;
+function readPersonaFile(filePath: string): string | undefined {
 	try {
-		const content = readFileSync(agentFile(paths, "boss"), "utf8").trim();
+		const content = readFileSync(filePath, "utf8").trim();
 		return content || undefined;
 	} catch {
 		// 文件是目录、不可读或被并发重写时，这一轮回退默认人设：
 		// buildBossPrompt 每轮 before_agent_start 都跑，不能因为人设读不到就整体抛错。
 		return undefined;
 	}
+}
+
+function readBossPersona(paths?: StewardPaths): string | undefined {
+	if (!paths) return undefined;
+	const teamPersona = readPersonaFile(agentFile(paths, "boss"));
+	if (teamPersona) return teamPersona;
+	if (paths.teamName && paths.teamName !== DEFAULT_TEAM && paths.projectRoot) {
+		return readPersonaFile(join(projectStewardRoot(paths.projectRoot), "agents", "boss.md"));
+	}
+	return undefined;
 }
 
 /**

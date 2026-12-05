@@ -187,7 +187,7 @@ export class StewardRuntime {
 	constructor(options: StewardRuntimeOptions) {
 		this.options = options;
 		this.cwd = options.cwd;
-		this.paths = stewardPaths(options.cwd);
+		this.paths = stewardPaths(options.cwd, options.teamName);
 		const loaded = loadConfigForHost(this.paths);
 		this.config = loaded.config;
 		this.configNotice = loaded.globalError;

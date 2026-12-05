@@ -95,7 +95,7 @@ export class WorktreeCoordinator {
 		const isolate = shouldIsolateTask({ role: team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
 		const repo = existing?.root ?? verdict.repo;
 		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
-		const lockFile = worktreeLockFile(repo, taskId);
+		const lockFile = worktreeLockFile(repo, taskId, this.paths.teamName);
 		const release = acquireProjectLock(lockFile, "shared");
 		try {
 			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
@@ -105,6 +105,7 @@ export class WorktreeCoordinator {
 				createWorktree({
 					root: repo,
 					taskId,
+					teamName: this.paths.teamName,
 					allowDirty: true,
 					owner: target,
 					department: ownerDept,
@@ -161,7 +162,7 @@ export class WorktreeCoordinator {
 	}
 
 	worktreeList(): WorktreeRecord[] {
-		return loadWorktrees(this.cwd);
+		return loadWorktrees(this.cwd, this.paths.teamName);
 	}
 
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
@@ -273,10 +274,11 @@ export class WorktreeCoordinator {
 			if (res.ok) droppedIds.push(record.taskId);
 			else failed.push(`${record.taskId}：${res.message}`);
 		}
-		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd) : 0;
+		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName) : 0;
 		if (options.force) {
 			pruneStaleWorktreeLocks(this.cwd, {
 				activeTaskIds: new Set(readTasks(this.paths).map((task) => task.taskId)),
+				teamName: this.paths.teamName,
 			});
 		}
 		const dropped = droppedIds.length + pruned;
@@ -326,7 +328,7 @@ export class WorktreeCoordinator {
 				kept.push({ taskId: record.taskId, reason: "任务仍在执行中" });
 				continue;
 			}
-			const lockPath = worktreeLockFile(record.root, record.taskId);
+			const lockPath = worktreeLockFile(record.root, record.taskId, this.paths.teamName);
 			let release: (() => void) | undefined;
 			try {
 				release = acquireProjectLock(lockPath, "exclusive");
@@ -365,11 +367,16 @@ export class WorktreeCoordinator {
 					.map((r) => r.branch)
 					.filter(Boolean),
 			);
-			prunedBranches = pruneMergedOrphanBranches(this.cwd, activeBranches);
-			pruneStaleWorktreeArtifacts(this.cwd);
+			prunedBranches = pruneMergedOrphanBranches(this.cwd, activeBranches, this.paths.teamName);
+			pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName);
 		}
 		if (!options.filter) {
-			prunedLocks = [...new Set([...prunedLocks, ...pruneStaleWorktreeLocks(this.cwd, { activeTaskIds: inFlightIds })])].sort();
+			prunedLocks = [
+				...new Set([
+					...prunedLocks,
+					...pruneStaleWorktreeLocks(this.cwd, { activeTaskIds: inFlightIds, teamName: this.paths.teamName }),
+				]),
+			].sort();
 		}
 
 		const parts: string[] = [];
@@ -409,7 +416,7 @@ export class WorktreeCoordinator {
 	): { ok: boolean; message: string } {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
-		const lockPath = worktreeLockFile(record.root, taskId);
+		const lockPath = worktreeLockFile(record.root, taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
 		try {
 			release = acquireProjectLock(lockPath, "exclusive");

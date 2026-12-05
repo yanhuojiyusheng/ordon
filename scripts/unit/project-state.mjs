@@ -582,3 +582,284 @@ await check("锁等待：跨进程持锁期间 busy timeout 必须等待并在�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("多团队：目录、独立日志、锁与 clear/delete 严格隔离", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const {
+		stewardPaths,
+		createTeamDir,
+		listTeamNames,
+		readActiveTeam,
+		writeActiveTeam,
+		wipeStewardState,
+		deleteTeamState,
+		normalizeTeamName,
+	} = await load("project/paths.js");
+	const { ensureDirs, saveTeam, loadTeam } = await load("team/team.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-multiteam-"));
+	try {
+		const defPaths = stewardPaths(dir, "default");
+		ensureDirs(defPaths);
+		saveTeam(defPaths, {
+			...loadTeam(defPaths),
+			members: { w0: { name: "w0", codename: "老默", role: "worker", department: "", hiredAt: "", sessionFile: "" } },
+		});
+		writeFileSync(defPaths.tokenTrace, '{"default":1}\n', "utf8");
+		writeFileSync(defPaths.metrics, '{"default":1}\n', "utf8");
+
+		const alphaPaths = createTeamDir(dir, "alpha");
+		const betaPaths = createTeamDir(dir, "beta");
+		ensureDirs(alphaPaths);
+		ensureDirs(betaPaths);
+		saveTeam(alphaPaths, {
+			...loadTeam(alphaPaths),
+			members: { w1: { name: "w1", codename: "小满", role: "worker", department: "", hiredAt: "", sessionFile: "" } },
+		});
+		writeFileSync(alphaPaths.tokenTrace, '{"alpha":1}\n', "utf8");
+		writeFileSync(betaPaths.tokenTrace, '{"beta":1}\n', "utf8");
+
+		assert(alphaPaths.logs !== defPaths.logs && alphaPaths.logs !== betaPaths.logs, "各团队 logs 目录必须独立");
+		assert(alphaPaths.locks !== defPaths.locks && alphaPaths.locks !== betaPaths.locks, "各团队锁目录必须独立");
+		assert(JSON.stringify(listTeamNames(dir)) === JSON.stringify(["default", "alpha", "beta"]), "listTeamNames 应列出 default 与所有命名团队");
+
+		writeActiveTeam(dir, "beta");
+		assert(readActiveTeam(dir) === "beta", "active-team 指针应持久化");
+
+		// 清空 default 时不得误删 alpha / beta 及各自日志。
+		wipeStewardState(dir, "default");
+		assert(!existsSync(defPaths.tokenTrace) && !existsSync(defPaths.team), "clear default 应清除 default 的花名册与日志");
+		assert(readFileSync(alphaPaths.tokenTrace, "utf8").includes("alpha"), "clear default 绝不能影响 alpha 日志");
+		assert(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clear default 绝不能影响 beta 日志");
+		assert(readActiveTeam(dir) === "beta", "clear default 不应破坏 active-team 指针");
+
+		// 清空 alpha 仅清空 alpha 内容，保留 alpha 团队目录且不动 beta。
+		wipeStewardState(dir, "alpha");
+		assert(existsSync(alphaPaths.root) && !existsSync(alphaPaths.tokenTrace), "clear alpha 应清空其日志并保留空团队目录");
+		assert(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clear alpha 不得影响 beta");
+
+		// 删除当前激活的 beta 应移除目录并将 active-team 回退到 default。
+		deleteTeamState(dir, "beta");
+		assert(!existsSync(betaPaths.root), "deleteTeamState 应彻底移除 beta 目录");
+		assert(readActiveTeam(dir) === "default", "删除当前激活团队后 active-team 应回退 default");
+
+		// 禁止删除 default 与非法团队名。
+		let rejectedDefault = false;
+		try {
+			deleteTeamState(dir, "default");
+		} catch {
+			rejectedDefault = true;
+		}
+		assert(rejectedDefault, "必须拒绝删除内置 default 团队");
+		let rejectedBad = false;
+		try {
+			normalizeTeamName("../evil");
+		} catch {
+			rejectedBad = true;
+		}
+		assert(rejectedBad, "必须拒绝路径穿越团队名");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("多团队：三层配置继承（全局 → 项目 → 团队）与 PI_STEWARD_TEAM 隔离", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { stewardPaths, createTeamDir, writeActiveTeam } = await load("project/paths.js");
+	const { loadConfig } = await load("project/config.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-multiteam-cfg-"));
+	const globalDir = mkdtempSync(join(tmpdir(), "steward-multiteam-global-"));
+	const globalFile = join(globalDir, "config.json");
+	const prevEnv = process.env.PI_STEWARD_TEAM;
+	try {
+		writeFileSync(
+			globalFile,
+			JSON.stringify({ rackSize: 3, bossDelivery: "queue", roleModels: { worker: "g-worker", reviewer: "g-rev" } }),
+			"utf8",
+		);
+		const defPaths = stewardPaths(dir, "default");
+		mkdirSync(defPaths.root, { recursive: true });
+		writeFileSync(
+			defPaths.config,
+			JSON.stringify({ bossDelivery: "steer", roleModels: { worker: "p-worker" } }),
+			"utf8",
+		);
+		const fastPaths = createTeamDir(dir, "fast");
+		writeFileSync(
+			fastPaths.config,
+			JSON.stringify({ roleModels: { worker: "t-worker" }, maxTeamSize: 12 }),
+			"utf8",
+		);
+
+		const defCfg = loadConfig(defPaths, globalFile);
+		const fastCfg = loadConfig(fastPaths, globalFile);
+		assert(
+			defCfg.rackSize === 3 &&
+				defCfg.bossDelivery === "steer" &&
+				defCfg.roleModels?.worker === "p-worker" &&
+				defCfg.roleModels?.reviewer === "g-rev",
+			`default 团队应合并全局+项目配置：${JSON.stringify(defCfg)}`,
+		);
+		assert(
+			fastCfg.rackSize === 3 &&
+				fastCfg.bossDelivery === "steer" &&
+				fastCfg.maxTeamSize === 12 &&
+				fastCfg.roleModels?.worker === "t-worker" &&
+				fastCfg.roleModels?.reviewer === "g-rev",
+			`命名团队应按 全局→项目→团队 三层继承：${JSON.stringify(fastCfg)}`,
+		);
+
+		writeActiveTeam(dir, "default");
+		process.env.PI_STEWARD_TEAM = "fast";
+		assert(stewardPaths(dir).teamName === "fast", "PI_STEWARD_TEAM 应覆盖 active-team 指针");
+		assert(stewardPaths(dir, "default").teamName === "default", "显式 teamName 应优先于环境变量");
+	} finally {
+		if (prevEnv === undefined) delete process.env.PI_STEWARD_TEAM;
+		else process.env.PI_STEWARD_TEAM = prevEnv;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(globalDir, { recursive: true, force: true });
+	}
+});
+
+await check("多团队：worktree 目录、分支前缀与清理按团队隔离互不干扰", async () => {
+	const { load, freshRepo } = await import("./lib/context.mjs");
+	const { createTeamDir, wipeStewardState, worktreeArtifacts } = await load("project/paths.js");
+	const { createWorktree, loadWorktrees, removeWorktree, worktreeBranch } = await load("workflow/worktree.js");
+	const { isIsolatedWorktreeDir } = await load("rack/worktree-guard.js");
+
+	const repo = freshRepo("multiteam-wt", true);
+	createTeamDir(repo, "alpha");
+	const recDef = createWorktree({ root: repo, taskId: "t-same", teamName: "default" });
+	const recAlpha = createWorktree({ root: repo, taskId: "t-same", teamName: "alpha" });
+
+	assert(recDef.branch === "steward/t-same", `default 分支应保持 steward/t-same：${recDef.branch}`);
+	assert(recAlpha.branch === worktreeBranch("t-same", "alpha") && recAlpha.branch === "steward-team/alpha/t-same", `alpha 分支应带团队隔离前缀：${recAlpha.branch}`);
+	assert(recDef.path !== recAlpha.path && recAlpha.path.includes("/teams/alpha/worktrees/"), `alpha worktree 路径应独立：${recAlpha.path}`);
+	assert(isIsolatedWorktreeDir(recAlpha.path), "worktree-guard 必须识别命名团队下的 worktree 目录");
+
+	assert(loadWorktrees(repo, "default").length === 1 && loadWorktrees(repo, "default")[0].branch === recDef.branch, "default 视图只见 default worktree");
+	assert(loadWorktrees(repo, "alpha").length === 1 && loadWorktrees(repo, "alpha")[0].branch === recAlpha.branch, "alpha 视图只见 alpha worktree");
+
+	// 移除 default 的 worktree 后清空 default，不得被 alpha 的 worktree 阻塞，也不得误删 alpha。
+	assert(removeWorktree(recDef, { force: true }).ok, "应能移除 default worktree");
+	assert(worktreeArtifacts(repo, "default").length === 0 && worktreeArtifacts(repo, "alpha").length > 0, "worktreeArtifacts 应按团队独立统计");
+	wipeStewardState(repo, "default");
+	assert(existsSync(recAlpha.path), "clear default 后 alpha 的 worktree 必须完好保留");
+	assert(removeWorktree(recAlpha, { force: true }).ok, "清理 alpha worktree");
+});
+
+await check("多团队：仅用户可通过 /steward team 切换，对 Boss 透明且各团队独立记录 token-trace", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const { load, root } = await import("./lib/context.mjs");
+	const { default: registerSteward } = await load("extension/steward.js");
+	const { buildBossPrompt } = await load("prompts/boss.js");
+	const { stewardPaths, readActiveTeam } = await load("project/paths.js");
+	const { StewardPanel } = await load("tui/ui.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-multiteam-ext-"));
+	const prevEnv = process.env.PI_STEWARD_TEAM;
+	delete process.env.PI_STEWARD_TEAM;
+	const commands = new Map();
+	const tools = [];
+	const handlers = new Map();
+	const sentUserMessages = [];
+	const pi = {
+		registerCommand: (name, def) => commands.set(name, def),
+		registerTool: (def) => tools.push(def),
+		on: (event, fn) => {
+			if (!handlers.has(event)) handlers.set(event, []);
+			handlers.get(event).push(fn);
+		},
+		sendUserMessage: (text) => sentUserMessages.push(text),
+		appendEntry: () => {},
+		getActiveTools: () => [],
+		getAllTools: () => [],
+		setActiveTools: () => {},
+	};
+	const notices = [];
+	const ctx = {
+		cwd: dir,
+		mode: "tui",
+		hasUI: true,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			confirm: async () => true,
+			getEditorComponent: () => () => ({}),
+			setEditorComponent: () => {},
+			setWidget: () => {},
+			theme: { fg: (_c, t) => t, bold: (t) => t },
+		},
+		sessionManager: {
+			getSessionId: () => "sess-mt-1",
+			getSessionFile: () => join(dir, "boss-session.jsonl"),
+			getEntries: () => [],
+		},
+		isIdle: () => true,
+		hasPendingMessages: () => false,
+	};
+
+	try {
+		registerSteward(pi);
+		// 1) Boss 工具集中不得出现多团队管理工具（对 Boss 透明）。
+		assert(
+			!tools.some((t) => /team/i.test(t.name)),
+			`Boss 工具集不应暴露任何多团队切换/管理接口：${tools.map((t) => t.name).join(", ")}`,
+		);
+
+		const cmd = commands.get("steward");
+		assert(cmd, "应注册 /steward 命令");
+
+		// 2) 创建并切换到命名团队 perf。
+		await cmd.handler("team create perf", ctx);
+		assert(readActiveTeam(dir) === "perf", "创建后应自动切换到 perf 并更新 active-team");
+		assert(sentUserMessages.length === 0, "切换团队绝不向 Boss 对话注入系统消息");
+
+		// 3) Boss 提示词与动态状态块均不含 perf 或多团队字样。
+		const perfPaths = stewardPaths(dir, "perf");
+		const bossPrompt = buildBossPrompt(perfPaths);
+		assert(!bossPrompt.includes("perf") && !bossPrompt.includes("teams/"), "Boss 系统提示词应对团队名透明");
+		const ctxResult = handlers.get("context_with_system")?.[0]?.({ messages: [{ role: "user", content: "hi" }] }, ctx);
+		assert(!JSON.stringify(ctxResult ?? "").includes("perf"), "动态状态块不应向 Boss 暴露团队名");
+
+		// 4) 用户侧 TUI 状态条展示 [perf]，default 团队不展示标签。
+		const theme = { fg: (_c, t) => t, bold: (t) => t };
+		const perfPanel = new StewardPanel({ lines: () => [], focus: undefined, currentTask: undefined, paths: { teamName: "perf" } }, theme);
+		const defPanel = new StewardPanel({ lines: () => [], focus: undefined, currentTask: undefined, paths: { teamName: "default" } }, theme);
+		assert(perfPanel.render(100).join("\n").includes("steward [perf]"), "非默认团队在用户状态条应显示 [perf]");
+		assert(!defPanel.render(100).join("\n").includes("[default]"), "默认团队状态条保持原样不加 [default]");
+
+		// 5) analyze-tokens --team 应读取指定团队独立日志。
+		mkdirSync(perfPaths.logs, { recursive: true });
+		writeFileSync(
+			perfPaths.tokenTrace,
+			`${JSON.stringify({
+				version: 1,
+				ts: Date.now(),
+				kind: "turn",
+				agent: { name: "w1", codename: "小满", role: "worker", department: "" },
+				usage: { input: 100, output: 50, cacheRead: 200, cacheWrite: 0, total: 350, cost: 0.01 },
+				action: { toolCalls: [], textChars: 20 },
+			})}\n`,
+			"utf8",
+		);
+		const reportJson = execFileSync(
+			process.execPath,
+			[join(root, "scripts/analyze-tokens.mjs"), "--cwd", dir, "--team", "perf", "--json"],
+			{ cwd: root, encoding: "utf8" },
+		);
+		const parsed = JSON.parse(reportJson);
+		assert(parsed.summary.totals.records === 1 && parsed.source.includes("/teams/perf/logs/token-trace.jsonl"), `analyze-tokens --team perf 应读取 perf 独立日志：${reportJson}`);
+
+		// 6) 删除当前团队 perf 自动切回 default。
+		await cmd.handler("team delete perf", ctx);
+		assert(readActiveTeam(dir) === "default" && !existsSync(perfPaths.root), "删除当前团队后应切回 default 并移除目录");
+
+		// 清理扩展停机。
+		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "exit" }, ctx);
+	} finally {
+		if (prevEnv === undefined) delete process.env.PI_STEWARD_TEAM;
+		else process.env.PI_STEWARD_TEAM = prevEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

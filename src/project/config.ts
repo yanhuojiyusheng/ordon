@@ -203,16 +203,36 @@ export function loadConfigForHost(
 }
 
 /**
- * 读取配置：先读用户级 `~/.pi/steward/config.json`，再与项目级 `.pi/steward/config.json` 合并（项目优先）。
+ * 读取配置（三层继承，后者覆盖前者）：
+ * 1. 用户级全局配置 `~/.pi/steward/config.json`；
+ * 2. 项目级共享配置 `.pi/steward/config.json`（`paths.projectConfig`）；
+ * 3. 命名团队专属配置 `.pi/steward/teams/<name>/config.json`（`paths.config` 与 `projectConfig` 不同时生效）。
  * 均不存在时返回默认配置。
  */
 export function loadConfig(paths: StewardPaths, globalPath: string | undefined = globalConfigPath()): StewardConfig {
-	const sameFile = globalPath !== undefined && resolve(globalPath) === resolve(paths.config);
-	const globalRaw = globalPath && !sameFile ? readRawConfigFile(globalPath) : undefined;
-	const projectRaw = readRawConfigFile(paths.config);
-	if (!globalRaw && !projectRaw) return { ...DEFAULT_CONFIG };
-	const base = globalRaw ? pickConfig(globalRaw, globalPath!, DEFAULT_CONFIG) : DEFAULT_CONFIG;
-	if (!projectRaw) return base;
-	const merged = mergeRawConfigs(globalRaw, projectRaw);
-	return pickConfig(merged, paths.config, base);
+	const projectConfigPath = paths.projectConfig ?? paths.config;
+	const hasTeamConfig = resolve(paths.config) !== resolve(projectConfigPath);
+	const sameAsProject = globalPath !== undefined && resolve(globalPath) === resolve(projectConfigPath);
+	const sameAsTeam = globalPath !== undefined && resolve(globalPath) === resolve(paths.config);
+	const globalRaw = globalPath && !sameAsProject && !sameAsTeam ? readRawConfigFile(globalPath) : undefined;
+	const projectRaw = readRawConfigFile(projectConfigPath);
+	const teamRaw = hasTeamConfig ? readRawConfigFile(paths.config) : undefined;
+
+	if (!globalRaw && !projectRaw && !teamRaw) return { ...DEFAULT_CONFIG };
+
+	let currentBase = DEFAULT_CONFIG;
+	let mergedRaw: Record<string, unknown> | undefined;
+	if (globalRaw) {
+		currentBase = pickConfig(globalRaw, globalPath!, currentBase);
+		mergedRaw = globalRaw;
+	}
+	if (projectRaw) {
+		mergedRaw = mergeRawConfigs(mergedRaw, projectRaw);
+		currentBase = pickConfig(mergedRaw, projectConfigPath, currentBase);
+	}
+	if (teamRaw) {
+		mergedRaw = mergeRawConfigs(mergedRaw, teamRaw);
+		currentBase = pickConfig(mergedRaw, paths.config, currentBase);
+	}
+	return currentBase;
 }

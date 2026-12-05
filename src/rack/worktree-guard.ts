@@ -17,7 +17,7 @@ export const WORKTREE_STASH_BLOCK_REASON =
 	"安全替代：① 验证旧版 HEAD 红灯请用 `git archive HEAD | tar -x -C /tmp/baseline` 导出到 `/tmp` 独立目录测试；" +
 	"② 临时保存/恢复当前改动请用独占补丁文件 `git diff > /tmp/my.patch` 与 `git apply /tmp/my.patch`。";
 
-const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward[\\/]worktrees(?:[\\/]|$)/;
+const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward(?:[\\/]teams[\\/][^\\/]+)?[\\/]worktrees(?:[\\/]|$)/;
 
 /** 判断目录是否为隔离 git worktree（持有 worktree 锁、位于 steward worktrees 目录、或 `.git` 为文件指针）。 */
 export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false): boolean {

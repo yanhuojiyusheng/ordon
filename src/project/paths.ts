@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { withStateLock } from "./lock.js";
@@ -13,6 +13,33 @@ export const STEWARD_DIR = ".pi/steward";
 /** 兼容旧位置：老项目里已经有 `.steward/`，读的时候先看新位置、再看老位置。 */
 export const LEGACY_STEWARD_DIR = ".steward";
 export const STEWARD_LOCK_DIR = ".pi/steward-locks";
+/** 默认团队名（沿用项目根 `.pi/steward/`，老项目零迁移）。 */
+export const DEFAULT_TEAM = "default";
+/** 命名团队根目录名（`.pi/steward/teams/<name>/`）。 */
+export const TEAMS_DIR = "teams";
+/** 项目默认激活团队指针文件名（`.pi/steward/active-team`）。 */
+export const ACTIVE_TEAM_FILE = "active-team";
+
+const TEAM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** 校验并规范化团队名（空串或 `"default"` 归为默认团队；非法字符或路径穿越直接报错）。 */
+export function normalizeTeamName(name?: string): string {
+	const trimmed = (name ?? "").trim();
+	if (!trimmed || trimmed === DEFAULT_TEAM) return DEFAULT_TEAM;
+	if (trimmed === "." || trimmed === ".." || !TEAM_NAME_RE.test(trimmed)) {
+		throw new Error(`非法团队名：${JSON.stringify(name)}（仅允许 1-64 位字母、数字及 . _ -，且需以字母或数字开头）`);
+	}
+	return trimmed;
+}
+
+/** 仅允许命名团队名（拒绝 `"default"`），供 create / delete 使用。 */
+export function assertNamedTeam(name: string): string {
+	const normalized = normalizeTeamName(name);
+	if (normalized === DEFAULT_TEAM) {
+		throw new Error(`「${DEFAULT_TEAM}」是内置默认团队名，请换一个名称`);
+	}
+	return normalized;
+}
 
 /**
  * 用户级全局配置文件路径（默认 `~/.pi/steward/config.json`）。
@@ -36,10 +63,14 @@ export function globalConfigPath(): string | undefined {
 export interface StewardPaths {
 	/** 项目目录，供花名册记录项目根。 */
 	projectRoot: string;
-	/** 状态目录根 */
+	/** 当前团队名（默认 `"default"`，命名团队对应 `.pi/steward/teams/<name>/`）。 */
+	teamName: string;
+	/** 状态目录根（默认团队在 `.pi/steward`，命名团队在 `.pi/steward/teams/<name>`）。 */
 	root: string;
-	/** 跨进程锁文件，清除状态时保留。 */
+	/** 跨进程锁文件，清除状态时保留（命名团队按子目录隔离）。 */
 	locks: string;
+	/** 项目共享配置文件（`.pi/steward/config.json`，供三层配置继承）。 */
+	projectConfig: string;
 	/** 角色 prompt，人可改 */
 	agents: string;
 	/** 花名册：departments + members 双表 */
@@ -83,22 +114,127 @@ export interface StewardPaths {
 }
 
 /**
- * 新位置优先。新目录只有初始化骨架时，继续读取已有花名册的旧目录。
+ * 项目级 steward 根目录（不含具体团队子目录）。
+ * 新位置优先；新目录尚无花名册/多团队记录而旧目录有花名册时，继续读取旧目录。
  */
-export function stewardRoot(root: string): string {
+export function projectStewardRoot(root: string): string {
 	const next = join(root, STEWARD_DIR);
 	const legacy = join(root, LEGACY_STEWARD_DIR);
 	if (!existsSync(next)) return existsSync(legacy) ? legacy : next;
-	return !existsSync(join(next, "team.json")) && existsSync(join(legacy, "team.json")) ? legacy : next;
+	const hasNextState =
+		existsSync(join(next, "team.json")) ||
+		existsSync(join(next, TEAMS_DIR)) ||
+		existsSync(join(next, ACTIVE_TEAM_FILE));
+	return !hasNextState && existsSync(join(legacy, "team.json")) ? legacy : next;
 }
 
-/** 由项目根目录推导出状态目录的完整布局。 */
-export function stewardPaths(root: string): StewardPaths {
-	const base = stewardRoot(root);
+/** 项目默认激活团队指针文件路径（`.pi/steward/active-team`）。 */
+export function activeTeamFile(root: string): string {
+	return join(projectStewardRoot(root), ACTIVE_TEAM_FILE);
+}
+
+/** 读取磁盘记录的项目默认激活团队（损坏或指向不存在的团队时静默回退 `"default"`）。 */
+export function readActiveTeam(root: string): string {
+	const file = activeTeamFile(root);
+	if (!existsSync(file)) return DEFAULT_TEAM;
+	try {
+		const raw = readFileSync(file, "utf8").trim();
+		if (!raw || raw === DEFAULT_TEAM) return DEFAULT_TEAM;
+		const normalized = normalizeTeamName(raw);
+		return existsSync(join(projectStewardRoot(root), TEAMS_DIR, normalized)) ? normalized : DEFAULT_TEAM;
+	} catch {
+		return DEFAULT_TEAM;
+	}
+}
+
+/** 原子写入项目默认激活团队指针（供下次启动/新会话记住上次选择的团队）。 */
+export function writeActiveTeam(root: string, teamName: string): string {
+	const normalized = normalizeTeamName(teamName);
+	const file = activeTeamFile(root);
+	mkdirSync(dirname(file), { recursive: true });
+	const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+	writeFileSync(tmp, `${normalized}\n`, "utf8");
+	renameSync(tmp, file);
+	return normalized;
+}
+
+/**
+ * 解析本次调用对应的团队名：
+ * 1. 显式传入 `explicitTeam` 时严格校验并直接使用；
+ * 2. 否则读环境变量 `PI_STEWARD_TEAM`（合法则生效，非法忽略）；
+ * 3. 最后读项目指针 `.pi/steward/active-team`，缺失或无效回退 `"default"`。
+ */
+export function resolveTeamName(root: string, explicitTeam?: string): string {
+	if (explicitTeam !== undefined) return normalizeTeamName(explicitTeam);
+	const envTeam = process.env.PI_STEWARD_TEAM?.trim();
+	if (envTeam) {
+		try {
+			return normalizeTeamName(envTeam);
+		} catch {
+			// 非法环境变量不阻断启动，回退项目默认指针。
+		}
+	}
+	return readActiveTeam(root);
+}
+
+/** 列出项目下全部团队名（`"default"` 固定排第一，其余按字母序）。 */
+export function listTeamNames(root: string): string[] {
+	const names = new Set<string>([DEFAULT_TEAM]);
+	const dir = join(projectStewardRoot(root), TEAMS_DIR);
+	if (existsSync(dir)) {
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			if (entry.name !== DEFAULT_TEAM && TEAM_NAME_RE.test(entry.name)) {
+				names.add(entry.name);
+			}
+		}
+	}
+	return [DEFAULT_TEAM, ...[...names].filter((name) => name !== DEFAULT_TEAM).sort((a, b) => a.localeCompare(b))];
+}
+
+/** 判断指定团队是否已存在（`"default"` 始终视为存在）。 */
+export function teamExists(root: string, teamName: string): boolean {
+	const normalized = normalizeTeamName(teamName);
+	if (normalized === DEFAULT_TEAM) return true;
+	return existsSync(join(projectStewardRoot(root), TEAMS_DIR, normalized));
+}
+
+/** 创建新的命名团队目录并返回其路径布局。 */
+export function createTeamDir(root: string, teamName: string): StewardPaths {
+	const normalized = assertNamedTeam(teamName);
+	const paths = stewardPaths(root, normalized);
+	if (existsSync(paths.root)) {
+		throw new Error(`团队「${normalized}」已存在`);
+	}
+	mkdirSync(paths.root, { recursive: true });
+	return paths;
+}
+
+/**
+ * 当前团队的状态目录根。
+ * 默认团队沿用 `.pi/steward`（或旧目录 `.steward`）；命名团队位于 `<projectBase>/teams/<name>`。
+ */
+export function stewardRoot(root: string, teamName?: string): string {
+	const resolved = resolveTeamName(root, teamName);
+	const projectBase = projectStewardRoot(root);
+	return resolved === DEFAULT_TEAM ? projectBase : join(projectBase, TEAMS_DIR, resolved);
+}
+
+/** 由项目根目录（及可选团队名）推导出状态目录的完整布局。 */
+export function stewardPaths(root: string, teamName?: string): StewardPaths {
+	const resolved = resolveTeamName(root, teamName);
+	const projectBase = projectStewardRoot(root);
+	const base = resolved === DEFAULT_TEAM ? projectBase : join(projectBase, TEAMS_DIR, resolved);
+	const locks =
+		resolved === DEFAULT_TEAM
+			? join(root, STEWARD_LOCK_DIR)
+			: join(root, STEWARD_LOCK_DIR, TEAMS_DIR, resolved);
 	return {
 		projectRoot: root,
+		teamName: resolved,
 		root: base,
-		locks: join(root, STEWARD_LOCK_DIR),
+		locks,
+		projectConfig: join(projectBase, "config.json"),
 		agents: join(base, "agents"),
 		team: join(base, "team.json"),
 		status: join(base, "status"),
@@ -122,17 +258,26 @@ export function stewardPaths(root: string): StewardPaths {
 	};
 }
 
+/** 返回指定团队对应的新旧状态根目录列表（供 worktree 扫描与清理复用）。 */
+export function teamStateDirs(root: string, teamName?: string): string[] {
+	const resolved = resolveTeamName(root, teamName);
+	if (resolved === DEFAULT_TEAM) {
+		return [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)];
+	}
+	return [join(root, STEWARD_DIR, TEAMS_DIR, resolved), join(root, LEGACY_STEWARD_DIR, TEAMS_DIR, resolved)];
+}
+
 /** 旧版扁平日志文件位置（`.pi/steward/<filename>`），用于向后兼容读取历史记录。 */
 export function legacyLogFile(paths: Pick<StewardPaths, "root">, filename: string): string {
 	return join(paths.root, filename);
 }
 
-/** 清除状态前检查两个布局，保留待验收 checkout 和重试清理所需的索引。 */
-export function worktreeArtifacts(root: string): string[] {
+/** 清除状态前检查指定团队的两个布局，保留待验收 checkout 和重试清理所需的索引。 */
+export function worktreeArtifacts(root: string, teamName?: string): string[] {
 	const artifacts: string[] = [];
-	for (const state of [STEWARD_DIR, LEGACY_STEWARD_DIR]) {
+	for (const state of teamStateDirs(root, teamName)) {
 		for (const folder of ["worktrees", "worktree-index"]) {
-			const path = join(root, state, folder);
+			const path = join(state, folder);
 			const stat = lstatSync(path, { throwIfNoEntry: false });
 			if (!stat) continue;
 			if (!stat.isDirectory()) artifacts.push(path);
@@ -142,22 +287,80 @@ export function worktreeArtifacts(root: string): string[] {
 	return artifacts;
 }
 
+function hasOtherNamedTeams(dir: string): boolean {
+	const teamsDir = join(dir, TEAMS_DIR);
+	if (!existsSync(teamsDir)) return false;
+	try {
+		return readdirSync(teamsDir).length > 0;
+	} catch {
+		return false;
+	}
+}
+
 /**
- * 清空一个项目的全部 steward 痕迹。
+ * 清空指定团队（默认当前团队）的 steward 状态与日志，绝不误删其他团队数据。
  *
- * 新旧两个位置都删：只删新的会留下老的 `.steward/` 让下次开机又读回来
- * （`stewardRoot` 的回退逻辑会把它当老项目继续用）。
- * 只动 steward 自己的目录，不碰 `.pi/` 下别的插件的文件。
+ * - 默认团队 `default`：
+ *   - 若无其他命名团队：沿用原有行为，删除整个 `.pi/steward/`（及 `.steward/`）；
+ *   - 若存在其他命名团队：仅清理根目录内属于 `default` 的文件/子目录，保留 `teams/` 与 `active-team`。
+ * - 命名团队 `<name>`：
+ *   - 清空 `.pi/steward/teams/<name>/` 内全部文件与日志（保留空团队目录以便继续使用）。
  */
-export function wipeStewardState(root: string): { removed: string[] } {
-	return withStateLock(stewardPaths(root), () => {
-		const worktrees = worktreeArtifacts(root);
+export function wipeStewardState(root: string, teamName?: string): { removed: string[] } {
+	const resolved = resolveTeamName(root, teamName);
+	const paths = stewardPaths(root, resolved);
+	return withStateLock(paths, () => {
+		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`存在待处理的 worktree，请先验收或丢弃：\n${worktrees.join("\n")}`);
 		const removed: string[] = [];
+		if (resolved !== DEFAULT_TEAM) {
+			for (const dir of teamStateDirs(root, resolved)) {
+				if (!existsSync(dir)) continue;
+				if (dir === paths.root) {
+					for (const entry of readdirSync(dir)) {
+						rmSync(join(dir, entry), { recursive: true, force: true });
+					}
+				} else {
+					rmSync(dir, { recursive: true, force: true });
+				}
+				removed.push(dir);
+			}
+			return { removed };
+		}
 		for (const dir of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+			if (!existsSync(dir)) continue;
+			if (hasOtherNamedTeams(dir)) {
+				let cleanedAny = false;
+				for (const entry of readdirSync(dir)) {
+					if (entry === TEAMS_DIR || entry === ACTIVE_TEAM_FILE) continue;
+					rmSync(join(dir, entry), { recursive: true, force: true });
+					cleanedAny = true;
+				}
+				if (cleanedAny) removed.push(dir);
+			} else {
+				rmSync(dir, { recursive: true, force: true });
+				removed.push(dir);
+			}
+		}
+		return { removed };
+	});
+}
+
+/** 彻底删除一个命名团队目录（禁止删除 `default`；有待验收 worktree 时拦截）。 */
+export function deleteTeamState(root: string, teamName: string): { removed: string[] } {
+	const resolved = assertNamedTeam(teamName);
+	const paths = stewardPaths(root, resolved);
+	return withStateLock(paths, () => {
+		const worktrees = worktreeArtifacts(root, resolved);
+		if (worktrees.length) throw new Error(`团队「${resolved}」存在待处理的 worktree，请先验收或丢弃：\n${worktrees.join("\n")}`);
+		const removed: string[] = [];
+		for (const dir of teamStateDirs(root, resolved)) {
 			if (!existsSync(dir)) continue;
 			rmSync(dir, { recursive: true, force: true });
 			removed.push(dir);
+		}
+		if (readActiveTeam(root) === resolved) {
+			writeActiveTeam(root, DEFAULT_TEAM);
 		}
 		return { removed };
 	});

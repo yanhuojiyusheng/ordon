@@ -119,6 +119,8 @@ export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
 
 export interface StewardRuntimeOptions {
 	cwd: string;
+	/** 指定要加载的团队名（默认读 `PI_STEWARD_TEAM` / `active-team` / `"default"`）。 */
+	teamName?: string;
 	/** 持久化的前台 Pi 会话。一次性会话的任务只在进程内保留。 */
 	sessionId?: string;
 	/** 审批申请写盘后调用。undefined 表示暂不处理。 */

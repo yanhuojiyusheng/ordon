@@ -1,6 +1,15 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { agentFile, legacyLogFile, stewardPaths } from "../project/paths.js";
+import {
+	agentFile,
+	DEFAULT_TEAM,
+	legacyLogFile,
+	normalizeTeamName,
+	resolveTeamName,
+	stewardPaths,
+	teamExists,
+	writeActiveTeam,
+} from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
@@ -22,6 +31,7 @@ import {
 	handleDeptCommand,
 	handleRecallCommand,
 	handleSwitchCommand,
+	handleTeamCommand,
 	handleWorktreeCommand,
 	HIRE_USAGE,
 	parseHireArgs,
@@ -58,6 +68,7 @@ const SUBCOMMANDS = new Set([
 	"worktree",
 	"view",
 	"logs",
+	"team",
 ]);
 
 /** 草案期会改仓库的三类工具（shell 另走沙箱判定）。 */
@@ -136,7 +147,7 @@ export interface StewardCommandDeps {
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
 		config: { bossDelivery: string };
-		paths: { config: string; plan: string; planDraft: string; root: string };
+		paths: { config: string; plan: string; planDraft: string; root: string; teamName?: string };
 		blockedByDraft(): string | undefined;
 		hireBlock(): string | undefined;
 		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" }): string;
@@ -193,6 +204,10 @@ export interface StewardCommandDeps {
 	writePlanEntry?(entry: PlanEntry): void;
 	/** 用户通过 `/steward` 子命令直接改写外部状态时通知 Boss 下轮立即重锚。 */
 	onExternalStateChange?(): void;
+	/** 返回当前会话激活的团队名（默认 `"default"`）。 */
+	currentTeam?(): string;
+	/** 仅由用户命令触发的热切换团队（对 Boss 完全透明，自动暂停原团队运行中任务并重锚动态状态块）。 */
+	switchTeam?(teamName: string, options?: { skipPause?: boolean }): Promise<{ ok: boolean; message: string }>;
 }
 
 /**
@@ -247,7 +262,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		}
 		case "init": {
-			const paths = stewardPaths(ctx.cwd);
+			const teamName = deps.currentTeam?.() ?? runtime.paths.teamName;
+			const paths = stewardPaths(ctx.cwd, teamName);
 			mkdirSync(paths.agents, { recursive: true });
 			const file = agentFile(paths, "boss");
 			if (existsSync(file)) {
@@ -430,6 +446,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			deps.openView();
 			return;
 		}
+		case "team": {
+			await handleTeamCommand(rest, deps);
+			return;
+		}
 	}
 }
 
@@ -437,6 +457,7 @@ const reloadState = globalThis as typeof globalThis & {
 	__piStewardReload?: {
 		cwd: string;
 		sessionId: string;
+		teamName?: string;
 		tasks: ReloadTask[];
 		inMode: boolean;
 		focus?: string;
@@ -451,8 +472,24 @@ const reloadState = globalThis as typeof globalThis & {
 export default function (pi: ExtensionAPI) {
 	let runtime: StewardRuntime | undefined;
 	let runtimeSessionId: string | undefined;
+	/** 当前会话绑定的团队名（支持同项目多终端各自跑不同团队，仅由用户命令切换）。 */
+	let activeTeamName: string | undefined;
+	let activeTeamCwd: string | undefined;
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
+
+	const resolveSessionTeam = (cwd: string): string => {
+		if (activeTeamName && activeTeamCwd === cwd) {
+			if (activeTeamName === DEFAULT_TEAM || teamExists(cwd, activeTeamName)) {
+				return activeTeamName;
+			}
+			activeTeamName = DEFAULT_TEAM;
+			return activeTeamName;
+		}
+		activeTeamCwd = cwd;
+		activeTeamName = resolveTeamName(cwd);
+		return activeTeamName;
+	};
 	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
 	/** boss 本轮是否发出了尚未收回的 talk（允许同轮紧接 wait，避免成员尚未上报 agent_start 的竞态）。 */
 	let bossAwaitingReply = false;
@@ -470,7 +507,7 @@ export default function (pi: ExtensionAPI) {
 
 	const emitBossTrace = (ctx: ExtensionContext | undefined, payload: TurnTracePayload): void => {
 		if (!ui?.inMode && !runtime) return;
-		const paths = runtime?.paths ?? (ctx?.cwd ? stewardPaths(ctx.cwd) : undefined);
+		const paths = runtime?.paths ?? (ctx?.cwd ? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd)) : undefined);
 		if (!paths) return;
 		const written = appendTokenTrace(paths, {
 			version: 1,
@@ -645,9 +682,11 @@ export default function (pi: ExtensionAPI) {
 
 	const ensureRuntime = (ctx: ExtensionContext): StewardRuntime => {
 		if (!runtime) {
+			const teamName = resolveSessionTeam(ctx.cwd);
 			runtimeSessionId = savedSessionId(ctx);
 			runtime = new StewardRuntime({
 				cwd: ctx.cwd,
+				teamName,
 				sessionId: runtimeSessionId,
 				defaultModel: bossModelOf(ctx),
 				requestHireApproval: (request, signal) => hireApprovalDialog(lastCtx ?? ctx, request, signal),
@@ -690,6 +729,64 @@ export default function (pi: ExtensionAPI) {
 		return runtime;
 	};
 
+	const switchTeam = async (
+		targetTeam: string,
+		ctx: ExtensionContext,
+		options?: { skipPause?: boolean },
+	): Promise<{ ok: boolean; message: string }> => {
+		let normalized: string;
+		try {
+			normalized = normalizeTeamName(targetTeam);
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+		if (!teamExists(ctx.cwd, normalized)) {
+			return { ok: false, message: `团队「${normalized}」不存在，可先用 /steward team create ${normalized} 创建` };
+		}
+		const prevTeam = resolveSessionTeam(ctx.cwd);
+		if (prevTeam === normalized) {
+			return { ok: true, message: `当前已在团队「${normalized}」（日志目录：${stewardPaths(ctx.cwd, normalized).logs}）` };
+		}
+		const wasInMode = Boolean(ui?.inMode);
+		let pausedNote = "";
+		if (!options?.skipPause && runtime) {
+			cancelBossWait();
+			try {
+				const paused = await runtime.pauseWork(`切换团队（${prevTeam} -> ${normalized}）自动暂停`);
+				if (paused.ok && (paused.pausedTasks > 0 || paused.pausedMembers.length > 0)) {
+					pausedNote = `；已自动暂停原团队「${prevTeam}」的 ${paused.pausedTasks} 项任务（${paused.pausedMembers.length} 名工作成员），切回后可 /steward resume 恢复`;
+				}
+			} catch {
+				// 暂停异常不阻断切团队，下面停机兜底收尾。
+			}
+		}
+		const bossTiming = viewFeed.flushBossTiming();
+		runtime?.persistBossTiming(bossTiming);
+		const previous = detachRuntime();
+		try {
+			await previous?.stopAndWait();
+		} catch {
+			// 停机超时不阻断切团队。
+		}
+		viewFeed.clearHistory();
+		activeTeamName = normalized;
+		activeTeamCwd = ctx.cwd;
+		writeActiveTeam(ctx.cwd, normalized);
+		live.clear();
+		live.requestReanchor(sessionKey(ctx));
+		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
+		const nextRuntime = ensureRuntime(ctx);
+		if (wasInMode) {
+			ui = new StewardUI(pi, nextRuntime, () => lastCtx);
+			ui.attach();
+		}
+		const resumeHint = nextRuntime.hasPausedTasks() ? "；该团队有待恢复任务，可 /steward resume 继续" : "";
+		return {
+			ok: true,
+			message: `已切换到团队「${normalized}」（${nextRuntime.members().length} 名成员，日志目录：${nextRuntime.paths.logs}）${pausedNote}${resumeHint}`,
+		};
+	};
+
 	const reviewPendingHire = async (activeRuntime: StewardRuntime, ctx: ExtensionContext): Promise<void> => {
 		const result = await activeRuntime.reviewHireApproval();
 		if (!result) return;
@@ -721,6 +818,10 @@ export default function (pi: ExtensionAPI) {
 				// 停机 4s 未确认退出会 reject：不能因此中断后续 handoff 回灌（在途任务快照与 boss 缓冲）。
 			}
 		}
+		if (activeTeamCwd && activeTeamCwd !== ctx.cwd) {
+			activeTeamName = undefined;
+			activeTeamCwd = undefined;
+		}
 		lastCtx = ctx;
 		// 命中判定必须排在摘走之前：不匹配的前台（另一会话 / 另一 cwd）只要 `session_start` 就会把整包
 		// handoff 喝掉，原会话回来时已无东西可拿（在途任务快照与 boss 待投缓冲一起永久丢失）。
@@ -738,6 +839,10 @@ export default function (pi: ExtensionAPI) {
 			handoff.sessionId === ctx.sessionManager?.getSessionId?.()
 		) {
 			delete reloadState.__piStewardReload;
+			if (handoff.teamName) {
+				activeTeamName = handoff.teamName;
+				activeTeamCwd = ctx.cwd;
+			}
 			const active = ensureRuntime(ctx);
 			active.restoreBossBranchPlan(handoff.plan);
 			if (handoff.inMode) {
@@ -770,10 +875,11 @@ export default function (pi: ExtensionAPI) {
 		const bossModel = bossModelOf(ctx);
 		runtime?.setDefaultModel(bossModel);
 		viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
-		if (ctx.hasUI && sessionId && (runtime?.hasPausedTasks() ?? readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId))) {
+		const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
+		if (ctx.hasUI && sessionId && (runtime?.hasPausedTasks() ?? readTasks(teamPaths).some((task) => task.sessionId === sessionId))) {
 			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
 		}
-		if (ctx.hasUI && loadApproval(stewardPaths(ctx.cwd))?.status === "pending") {
+		if (ctx.hasUI && loadApproval(teamPaths)?.status === "pending") {
 			void reviewPendingHire(ensureRuntime(ctx), ctx).catch((error) => {
 				ctx.ui.notify(`打开雇佣审批失败：${(error as Error).message}`, "error");
 			});
@@ -822,7 +928,7 @@ export default function (pi: ExtensionAPI) {
 		runtime?.persistBossTiming(bossTiming);
 		const bossActive = runtime?.bossActivePlan();
 		const handoff = runtime && sessionId ? {
-			cwd: runtime.cwd, sessionId, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
+			cwd: runtime.cwd, sessionId, teamName: runtime.paths.teamName, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
 			focus: runtime.focus,
 			plan: {
 				task: runtime.currentTask,
@@ -848,7 +954,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|logs|clear；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|logs|clear；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const runtime = ensureRuntime(ctx);
@@ -872,6 +978,8 @@ export default function (pi: ExtensionAPI) {
 				},
 				writePlanEntry: (entry) => writePlanEntry(pi, entry),
 				onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
+				currentTeam: () => resolveSessionTeam(ctx.cwd),
+				switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
 			});
 		},
 	});
@@ -915,7 +1023,7 @@ export default function (pi: ExtensionAPI) {
 		const activeInMode = Boolean(ui?.inMode);
 		syncBossCodemode(activeInMode && runtime?.config.codemode !== false);
 		if (!activeInMode) return;
-		const paths = stewardPaths(ctx.cwd);
+		const paths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const extra = buildBossPrompt(paths);
 		return {
 			systemPrompt: `${event.systemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`,
@@ -964,7 +1072,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.text.trim() === "继续") {
 			const sessionId = savedSessionId(ctx);
 			const plan = readPlanEntry(ctx);
-			const paused = runtime?.isPaused || (runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd)).some((task) => task.sessionId === sessionId)));
+			const paused = runtime?.isPaused || (runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd))).some((task) => task.sessionId === sessionId)));
 			const bossHasTask = Boolean(plan?.task || plan?.taskId || runtime?.assignedTasksOf("boss").length);
 			if (paused || (!ui?.inMode && bossHasTask)) {
 				try {

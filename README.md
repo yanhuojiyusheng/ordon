@@ -40,6 +40,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward switch boss            # 切回老板
 /steward plan                   # 打开视图「执行计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端输出纯文本）
 /steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId|--all> / prune
+/steward team [list|create|use|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；仅用户可切换，对 boss 完全透明）
 /steward logs [行数|clear]      # 查看（或清空）全局崩溃日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
 /steward exit                   # 退出模式（boss 空闲时按一次 esc 也能退；boss 忙时第一下只中断本轮，再按退出）
 ```
@@ -349,7 +350,7 @@ Current: t-20261204-01 [active] · 修复 README 里的错字
 .pi/steward-locks/      # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```
 
-一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。
+一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：默认团队 `default` 沿用 `.pi/steward/`，命名团队隔离在 `.pi/steward/teams/<name>/`（各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理当前激活团队，绝不误删其他团队数据与日志。
 
 两轮审查的处理结果及对应验证见 [结案表](docs/REVIEW-RESOLUTION.md)。`pnpm check:docs` 校验编号和断言引用。
 
