@@ -512,7 +512,7 @@ await check("保留：兼容第三方透明压缩（billion-context 工具回执
 await check("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TTL 过期刷新与外部 requestReanchor", async () => {
 	const { DEFAULT_CACHE_TTL_MS, DEFAULT_LAZY_REANCHOR_TURNS, LiveContext: RetentionLiveContext } = await load("extension/retention.js");
 	assert(DEFAULT_LAZY_REANCHOR_TURNS === 33, `默认漂移兜底上限应为 33 轮，实际 ${DEFAULT_LAZY_REANCHOR_TURNS}`);
-	assert(DEFAULT_CACHE_TTL_MS === 270_000, `默认缓存 TTL 应为 270000ms（4.5 分钟），实际 ${DEFAULT_CACHE_TTL_MS}`);
+	assert(DEFAULT_CACHE_TTL_MS === Number.POSITIVE_INFINITY, `默认缓存 TTL 应为 Infinity（暂禁用按时间猜过期），实际 ${DEFAULT_CACHE_TTL_MS}`);
 
 	// 1) lazyScope 变更在漂移上限前原地冻结，第 33 轮（从首次漂移起算）主动重锚一次。
 	let fakeNow = 1_000_000;
@@ -552,19 +552,26 @@ await check("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TT
 	const afterRevert = liveRevert.apply("r", [msg(1), msg(2), msg(3), msg(4)], { state: "R0", scope: "S1", lazyScope: "L0" });
 	assert(afterRevert[1]?.content === "R0" && liveRevert.didReanchor("r") === false, "lazyScope 恢复一致后应清脏，不再触发兜底重锚");
 
-	// 3) 缓存 TTL 自然过期（空闲 >= 4.5 分钟）：仅在 lazyDirty 时搭便车重锚；干净状态不白白重锚。
+	// 3) 默认 TTL 为 Infinity（即使空闲 1 小时也不按时间误杀活缓存）；仅显式传入有限 cacheTtlMs 时才按时间搭便车。
 	let ttlNow = 3_000_000;
-	const liveTtl = new RetentionLiveContext({ now: () => ttlNow });
+	const liveNoTtl = new RetentionLiveContext({ now: () => ttlNow });
+	liveNoTtl.apply("nt", [msg(1)], { state: "NT0", scope: "S1", lazyScope: "L0" });
+	ttlNow += 3_600_000;
+	const stillFrozen = liveNoTtl.apply("nt", [msg(1), msg(2)], { state: "NT1", scope: "S1", lazyScope: "L1" });
+	assert(stillFrozen[1]?.content === "NT0" && liveNoTtl.didReanchor("nt") === false, "默认禁用时间 TTL 时，空闲 1 小时也不得提前打穿活缓存");
+
+	const explicitTtlMs = 270_000;
+	const liveTtl = new RetentionLiveContext({ cacheTtlMs: explicitTtlMs, now: () => ttlNow });
 	liveTtl.apply("t", [msg(1)], { state: "T0", scope: "S1", lazyScope: "L0" });
-	ttlNow += DEFAULT_CACHE_TTL_MS + 1_000;
+	ttlNow += explicitTtlMs + 1_000;
 	const cleanAfterTtl = liveTtl.apply("t", [msg(1), msg(2)], { state: "T0-NOOP", scope: "S1", lazyScope: "L0" });
-	assert(cleanAfterTtl[1]?.content === "T0" && liveTtl.didReanchor("t") === false, "无漂移时即使超过 TTL 也不应多余重锚");
+	assert(cleanAfterTtl[1]?.content === "T0" && liveTtl.didReanchor("t") === false, "无漂移时即使超过显式 TTL 也不应多余重锚");
 	ttlNow += 1_000;
 	liveTtl.apply("t", [msg(1), msg(2), msg(3)], { state: "T1", scope: "S1", lazyScope: "L1" });
 	assert(liveTtl.didReanchor("t") === false, "短间隔内 lazyScope 变脏应先原地冻结");
-	ttlNow += DEFAULT_CACHE_TTL_MS;
+	ttlNow += explicitTtlMs;
 	const dirtyAfterTtl = liveTtl.apply("t", [msg(1), msg(2), msg(3), msg(4)], { state: "T1", scope: "S1", lazyScope: "L1" });
-	assert(dirtyAfterTtl.at(-1)?.content === "T1" && liveTtl.didReanchor("t") === true, "脏状态下空闲满 TTL 应借势搭便车重锚");
+	assert(dirtyAfterTtl.at(-1)?.content === "T1" && liveTtl.didReanchor("t") === true, "显式开启 cacheTtlMs 时，脏状态下空闲满 TTL 应借势搭便车重锚");
 
 	// 4) 外部 CLI 变更通过 requestReanchor() 强制下一轮立刻重锚（如用户执行 /steward hire 或 /steward pause）。
 	const liveExt = new RetentionLiveContext();

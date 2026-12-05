@@ -66,13 +66,18 @@ export interface FreshBlock {
 
 /** 慢变 `lazyScope` 变脏后，未遇免费窗口时主动重锚的默认兜底请求轮数。 */
 export const DEFAULT_LAZY_REANCHOR_TURNS = 33;
-/** 距上次请求空闲达到此阈值视为模型前缀缓存 TTL 已自然过期，可免费搭便车刷新脏块（默认 4.5 分钟）。 */
-export const DEFAULT_CACHE_TTL_MS = 270_000;
+/**
+ * 缓存 TTL 搭便车阈值（暂时调为 `Infinity` 禁用按时间猜过期）：
+ * 实测 Gemini 可保活 10～15 分钟、DeepSeek 可保活 28 分钟以上，按固定短 TTL 猜过期反而会提前打穿活缓存；
+ * 当前已有 `DEFAULT_LAZY_REANCHOR_TURNS = 33` 轮次兜底 + 显式压缩搭便车，默认不按时间触发重锚。
+ * 仅在调用方显式传入有限正数 `cacheTtlMs` 时启用。
+ */
+export const DEFAULT_CACHE_TTL_MS = Number.POSITIVE_INFINITY;
 
 export interface LiveContextOptions {
 	/** 自首次变脏起连续多少次请求未搭上免费窗口时主动重锚（默认 33；传 <= 1 等价立即重锚）。 */
 	lazyReanchorTurns?: number;
-	/** 距上次请求空闲超过多少毫秒视为缓存 TTL 已过期，可免费搭便车（默认 270_000；传 0 禁用 TTL 判定）。 */
+	/** 可选：显式指定空闲超过多少毫秒视为缓存 TTL 过期以搭便车（默认 `Infinity` 即禁用；传 <= 0 或 `Infinity` 均禁用）。 */
 	cacheTtlMs?: number;
 	/** 时间源（默认 `Date.now`，便于单测注入虚拟时钟）。 */
 	now?: () => number;
@@ -452,8 +457,8 @@ export class LiveContext {
 
 			if (session.retained.lazyDirty) {
 				const idleMs = Math.max(0, nowMs - session.retained.lastApplyAt);
-				if (this.cacheTtlMs > 0 && idleMs >= this.cacheTtlMs) {
-					// 距上次请求已超缓存 TTL，前缀缓存本已自然冷却，顺手免费搭便车重锚。
+				if (Number.isFinite(this.cacheTtlMs) && this.cacheTtlMs > 0 && idleMs >= this.cacheTtlMs) {
+					// 调用方显式开启了有限 TTL 阈值且空闲超限：顺手搭便车重锚。
 					reset();
 				} else {
 					session.retained.dirtyTurns += 1;
