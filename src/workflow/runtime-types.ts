@@ -15,6 +15,7 @@ import type {
 import type { VizEvent } from "../tui/view/types.js";
 import type { TaskBrief, TaskPatchInput } from "./brief.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
+import type { TaskUsageTracker } from "./task-usage.js";
 import type { FollowUpBatcher, QueuedFollowUp } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
 import type { PlanState } from "./plan-state.js";
@@ -188,6 +189,7 @@ export interface RuntimeHost {
 	readonly planState: PlanState;
 	readonly waitBarriers: WaitBarrierManager;
 	readonly followUpBatcher: FollowUpBatcher;
+	readonly usageTracker: TaskUsageTracker;
 	readonly options: StewardRuntimeOptions;
 
 	readonly pending: Map<string, QueuedTask>;

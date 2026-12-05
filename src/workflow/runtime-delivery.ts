@@ -1,4 +1,5 @@
 import { upOf } from "../prompts/roles.js";
+import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
@@ -480,6 +481,31 @@ export class DeliveryController {
 			} else {
 				registeredRecord = mutation.value.record;
 				this.host.refreshMemberPlanStatus(sender.name);
+				const pendingJob = this.host.pending.get(doneTaskId);
+				const taskRec = this.host.assignedTasks.get(doneTaskId) ?? linkedTask;
+				const senderGen = pendingJob?.generation ?? taskRec?.generation ?? sender.generation ?? 1;
+				const fallbackModel = resolveMemberModelConfig(sender, this.host.config, this.host.defaultModel).model;
+				this.host.usageTracker.markReportedDone(
+					sender.name,
+					senderGen,
+					doneTaskId,
+					{
+						member: sender.name,
+						generation: senderGen,
+						role: sender.role,
+						department: sender.department ?? "",
+						...(fallbackModel ? { model: fallbackModel } : {}),
+						worktree: Boolean(taskRec?.worktreeBranch || this.host.worktreeOf(doneTaskId)),
+						startedAt:
+							pendingJob?.metricBaseline?.startedAt ??
+							pendingJob?.started?.at ??
+							taskRec?.run?.started?.at ??
+							taskRec?.createdAt ??
+							pendingJob?.acceptedAt ??
+							Date.now(),
+					},
+					this.host.usageOf(sender.name),
+				);
 				if (this.host.concurrentTasks.delete(doneTaskId)) {
 					this.host.pending.delete(doneTaskId);
 					if (this.host.options.sessionId) {

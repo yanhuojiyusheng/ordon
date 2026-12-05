@@ -906,6 +906,20 @@ export class TaskController {
 					if (!this.mayDeliver(item, { sent: inserted, owner: true }, misses)) continue;
 					if (inserted && this.host.taskQueues.has(target.name)) {
 						this.host.concurrentTasks.add(item.id);
+						const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel).model;
+						this.host.usageTracker.activateConcurrent(
+							item.id,
+							{
+								member: target.name,
+								generation: item.plan.pending.generation,
+								role: target.role,
+								department: target.department ?? "",
+								...(model ? { model } : {}),
+								worktree: false,
+								startedAt: Date.now(),
+							},
+							this.host.usageOf(target.name),
+						);
 						continue;
 					}
 					const failed = this.startRework(item.id, item.plan, item.plan.reportPath);
@@ -957,6 +971,22 @@ export class TaskController {
 					continue;
 				}
 				this.mayDeliver(item, { sent: true }, misses);
+				if ((item.kind === "R3" || item.kind === "R4") && !misses.ids.has(item.id)) {
+					const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel).model;
+					this.host.usageTracker.reopenTask(
+						item.id,
+						{
+							member: target.name,
+							generation: item.plan.pending.generation,
+							role: target.role,
+							department: target.department ?? "",
+							...(model ? { model } : {}),
+							worktree: Boolean(item.plan.wt),
+							startedAt: item.plan.pending.metricBaseline?.startedAt ?? Date.now(),
+						},
+						this.host.usageOf(target.name),
+					);
+				}
 			}
 			delivered = sent;
 		} else if (schedule.length === 0 && outcomes.length === 0 && !superior && target.role === "manager") {
@@ -1432,6 +1462,10 @@ export class TaskController {
 		}
 
 		const wasConcurrent = this.host.concurrentTasks.delete(cleanId);
+		const metricGen = pendingJob?.generation ?? record?.generation ?? this.host.team.members[target]?.generation ?? 1;
+		if (outcome === "cancelled" && target !== "boss") {
+			this.host.usageTracker.cancelTask(target, metricGen, cleanId, this.host.usageOf(target));
+		}
 		if (outcome === "cancelled" && pendingJob) {
 			const runningThisTask =
 				!wasConcurrent &&
@@ -1454,13 +1488,18 @@ export class TaskController {
 			// 上级在原回合自然结束前已完成验收结单：摘出 pending 并打标，避免原回合收尾覆写已验收报告或补发重复回执。
 			pendingJob.settledByFinish = true;
 			this.host.pending.delete(cleanId);
-			// 若该成员正挂在当前已结单任务的 `wait` 上，必须主动中止并等待旧回合退出：
-			// 立即释放旧 worktree 与队头，让排在队列后的新单走正规 executeTaskBody 切 worktree 并采集真实 metrics 基线，
-			// 绝不留着僵尸回合被结单通知唤醒去跑下一单。
+			// 若该成员正挂在当前已结单任务的 `wait` 上，或写者已交卷并有排队新单等待出队，主动中止旧回合：
+			// 立即释放旧 worktree 与队头，让排队新单走正规 executeTaskBody 切 worktree 并采集真实 metrics 基线，
+			// 绝不留着僵尸回合继续运行或偷跑后续工单。
 			const runningThisTask =
 				!wasConcurrent &&
 				(this.host.tracker.get(target)?.taskId === cleanId || this.host.worktrees.writers.get(cleanId) === target);
-			if (runningThisTask && this.host.tracker.get(target)?.state === "waiting") {
+			const memberState = this.host.tracker.get(target)?.state;
+			const hasNextQueued = [...this.host.pending.values()].some((p) => p !== pendingJob && p.target === target);
+			if (
+				runningThisTask &&
+				(memberState === "waiting" || (this.host.isWriteTask(target) && record?.reportedDone === true && hasNextQueued))
+			) {
 				const taskPromise = this.host.taskPromises.get(cleanId);
 				pendingJob.cancellation.abort();
 				await this.host.pool.abort(target).catch(() => {});
@@ -1519,49 +1558,62 @@ export class TaskController {
 			}
 		}
 
-		// 若本工单尚未在 metrics.jsonl 记录为 done（例如上级在回合结束前提前 finish_task、并发任务经 report(done) 摘除、
-		// 或前置轮次曾记为 failed/unknown 后由上级直接验收通过），在此补记 done 指标；已记过前置轮次或无基线时使用零用量，避免重复计费。
-		if (!this.host.closing && target !== "boss" && outcome === "done" && record?.metricStatus !== "done") {
+		// 若本工单尚未在 metrics.jsonl 记录为 done（或返工轮次持有未结算桶），在此补记 done 指标；
+		// 并行任务与提前偷跑排队单均从 `usageTracker` 提取真实归账用量，不再写成 0。
+		const hasUnsettledBucket = target !== "boss" && outcome === "done"
+			? this.host.usageTracker.hasUnsettledBucket(target, metricGen, cleanId)
+			: false;
+		if (!this.host.closing && target !== "boss" && outcome === "done" && (record?.metricStatus !== "done" || hasUnsettledBucket)) {
 			try {
 				const baseline = pendingJob?.metricBaseline;
 				const member = this.host.team.members[target];
-				const startedAt =
-					baseline?.startedAt ??
-					pendingJob?.started?.at ??
-					record?.run?.started?.at ??
-					record?.createdAt ??
-					pendingJob?.acceptedAt ??
-					finishedAt;
-				const role: Role = baseline?.memberRole ?? member?.role ?? "worker";
-				const department = baseline?.memberDepartment ?? member?.department ?? record?.assignerDepartment ?? "";
-				const model =
-					baseline?.memberModel ??
-					(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model : undefined);
-				const shouldMeasureDelta = record?.metricStatus === undefined && baseline !== undefined;
-				const afterUsage = shouldMeasureDelta ? this.host.usageOf(target) : undefined;
-				const usage = shouldMeasureDelta && afterUsage
-					? usageDelta(baseline.beforeUsage.usage, afterUsage.usage)
-					: { ...ZERO_USAGE };
-				const cost = shouldMeasureDelta && afterUsage
-					? Math.max(0, afterUsage.cost - baseline.beforeUsage.cost)
-					: 0;
-				appendTaskMetric(this.host.paths, {
-					version: 1,
-					taskId: cleanId,
-					member: target,
-					codename,
-					role,
-					department,
-					status: "done",
-					startedAt,
-					finishedAt,
-					durationMs: Math.max(0, finishedAt - startedAt),
-					usage,
-					cost,
-					worktree: baseline?.worktree ?? Boolean(record?.worktreeBranch || wt),
-					retries: 0,
-					...(model ? { model } : {}),
-				});
+				const settled = this.host.usageTracker.consumeTask(target, metricGen, cleanId, this.host.usageOf(target), finishedAt);
+				const skipEmptyDuplicate = record?.metricStatus === "done" && settled && settled.usage.total === 0 && settled.cost === 0;
+				if (!skipEmptyDuplicate) {
+					const startedAt =
+						settled?.meta.startedAt ??
+						baseline?.startedAt ??
+						pendingJob?.started?.at ??
+						record?.run?.started?.at ??
+						record?.createdAt ??
+						pendingJob?.acceptedAt ??
+						finishedAt;
+					const role: Role = settled?.meta.role ?? baseline?.memberRole ?? member?.role ?? "worker";
+					const department = settled?.meta.department ?? baseline?.memberDepartment ?? member?.department ?? record?.assignerDepartment ?? "";
+					const model =
+						settled?.meta.model ??
+						baseline?.memberModel ??
+						(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model : undefined);
+					let usage = { ...ZERO_USAGE };
+					let cost = 0;
+					if (record?.metricStatus === undefined || hasUnsettledBucket) {
+						if (settled) {
+							usage = settled.usage;
+							cost = settled.cost;
+						} else if (baseline !== undefined && record?.metricStatus === undefined) {
+							const afterUsage = this.host.usageOf(target);
+							usage = usageDelta(baseline.beforeUsage.usage, afterUsage.usage);
+							cost = Math.max(0, afterUsage.cost - baseline.beforeUsage.cost);
+						}
+					}
+					appendTaskMetric(this.host.paths, {
+						version: 1,
+						taskId: cleanId,
+						member: target,
+						codename,
+						role,
+						department,
+						status: "done",
+						startedAt,
+						finishedAt,
+						durationMs: Math.max(0, finishedAt - startedAt),
+						usage,
+						cost,
+						worktree: settled?.meta.worktree ?? baseline?.worktree ?? Boolean(record?.worktreeBranch || wt),
+						retries: 0,
+						...(model ? { model } : {}),
+					});
+				}
 			} catch {
 				// 指标落盘失败不阻断结单。
 			}
@@ -2255,6 +2307,21 @@ export class TaskController {
 			}
 			if (inserted && this.host.taskQueues.has(target)) {
 				this.host.concurrentTasks.add(taskId);
+				const targetMember = this.host.team.members[target];
+				const model = targetMember ? resolveMemberModelConfig(targetMember, this.host.config, this.host.defaultModel).model : undefined;
+				this.host.usageTracker.activateConcurrent(
+					taskId,
+					{
+						member: target,
+						generation: pendingTask.generation,
+						role: targetMember?.role ?? "worker",
+						department: targetMember?.department ?? "",
+						...(model ? { model } : {}),
+						worktree: false,
+						startedAt: Date.now(),
+					},
+					this.host.usageOf(target),
+				);
 				announce();
 			} else {
 				queueFallback();
@@ -2783,8 +2850,15 @@ export class TaskController {
 		if (this.host.closing) return;
 		const ownStarted = pending.started?.at;
 		const tmp = `${reportPath}.${process.pid}.tmp`;
+		const metricGen = pending.generation ?? this.host.team.members[target]?.generation ?? 1;
+		const hasTrackedBucket = this.host.usageTracker.hasUnsettledBucket(target, metricGen, taskId);
+		const peekedMetric = hasTrackedBucket
+			? this.host.usageTracker.peekTask(target, metricGen, taskId, this.host.usageOf(target))
+			: undefined;
+		const shouldWriteNonZeroMetric = Boolean(peekedMetric && (peekedMetric.usage.total > 0 || peekedMetric.cost > 0));
 		let refused: string | undefined;
 		let published = false;
+		let wroteMetricDone = false;
 		// **一次**锁内提交，把「判归属 → 写报告（发布）→ 推终态」全部放在同一把锁里：
 		// 分开做必然留缝 —— 锁外的 `rename` 与锁内的状态推进之间，别的前台完全可以把这一单结单或改派，
 		// 那就会发布一份属于旧回合的报告、再去推别人的行；而锁忙/写坏时回调根本没跑，`refused` 仍是
@@ -2835,6 +2909,11 @@ export class TaskController {
 					rec.state = "pending_review";
 					markDirty();
 				}
+				if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
+					rec.metricStatus = "done";
+					wroteMetricDone = true;
+					markDirty();
+				}
 				if (
 					this.host.options.sessionId &&
 					ownStarted !== undefined &&
@@ -2859,6 +2938,33 @@ export class TaskController {
 			);
 		} else if (refused !== undefined) {
 			this.host.onWarning(`任务 ${taskId} 的交付未结算：${refused}`);
+		} else if (published && wroteMetricDone) {
+			try {
+				const finishedAt = Date.now();
+				const settled = this.host.usageTracker.consumeIfNonZero(target, metricGen, taskId, this.host.usageOf(target), finishedAt);
+				if (settled) {
+					const metricStart = Math.min(settled.meta.startedAt, finishedAt);
+					appendTaskMetric(this.host.paths, {
+						version: 1,
+						taskId,
+						member: target,
+						codename: this.host.codenameOf(target),
+						role: settled.meta.role,
+						department: settled.meta.department,
+						status: "done",
+						startedAt: metricStart,
+						finishedAt,
+						durationMs: Math.max(0, finishedAt - metricStart),
+						usage: settled.usage,
+						cost: settled.cost,
+						worktree: settled.meta.worktree,
+						retries: 0,
+						...(settled.meta.model ? { model: settled.meta.model } : {}),
+					});
+				}
+			} catch {
+				// 指标落盘失败不阻断交付结算。
+			}
 		}
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 		// 暂停记录在这里**不摘**：它就是「这条工单在暂停期里等着」的唯一凭据，摘掉会让摘要虚报
@@ -2981,6 +3087,7 @@ export class TaskController {
 			}
 			try {
 				const afterUsage = this.host.usageOf(target);
+				const tracked = this.host.usageTracker.consumeTask(target, input.pending.generation, taskId, afterUsage, finishedAt);
 				// 成员已通过 report(done) 正式交卷时，不因末尾无输出或被收尾打断而错记为 unknown/failed。
 				const metricStatus = alreadyReportedDone ? "done" : outcome.status;
 				appendTaskMetric(this.host.paths, {
@@ -2994,8 +3101,8 @@ export class TaskController {
 					startedAt,
 					finishedAt,
 					durationMs: Math.max(0, finishedAt - startedAt),
-					usage: usageDelta(input.beforeUsage.usage, afterUsage.usage),
-					cost: Math.max(0, afterUsage.cost - input.beforeUsage.cost),
+					usage: tracked ? tracked.usage : usageDelta(input.beforeUsage.usage, afterUsage.usage),
+					cost: tracked ? tracked.cost : Math.max(0, afterUsage.cost - input.beforeUsage.cost),
 					worktree: Boolean(record),
 					retries: input.retries,
 					...(input.memberModel ? { model: input.memberModel } : {}),
@@ -3154,6 +3261,20 @@ export class TaskController {
 				memberModel,
 				worktree: isolation.isolation,
 			};
+			this.host.usageTracker.activatePrimary(
+				taskId,
+				{
+					member: target,
+					generation: pending.generation,
+					role: memberRole,
+					department: memberDepartment,
+					...(memberModel ? { model: memberModel } : {}),
+					worktree: isolation.isolation,
+					startedAt,
+				},
+				beforeUsage,
+				startedAt,
+			);
 
 			// 提示词必须在**目录就绪之后**才组合：窗口里（`prepareTaskWorkspace` 已置 `started`、还没切目录）
 			// 并进 `pending.reworkPrompt` 的正文，要由这一次组合读进提示词 —— 恰好一次、在正确的目录上。

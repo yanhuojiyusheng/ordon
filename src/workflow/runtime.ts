@@ -33,6 +33,7 @@ import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inj
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
+import { TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { writeRepoSkeleton } from "./repo-map.js";
@@ -141,6 +142,7 @@ export class StewardRuntime {
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
 	private readonly followUpBatcher = new FollowUpBatcher();
+	private readonly usageTracker = new TaskUsageTracker();
 	/**
 	 * reload 带回来、还没投出的 boss follow-up。
 	 *
@@ -249,6 +251,7 @@ export class StewardRuntime {
 			get planState() { return rt.planState; },
 			get waitBarriers() { return rt.waitBarriers; },
 			get followUpBatcher() { return rt.followUpBatcher; },
+			get usageTracker() { return rt.usageTracker; },
 			get options() { return rt.options; },
 			get pending() { return rt.pending; },
 			get concurrentTasks() { return rt.concurrentTasks; },
@@ -1914,6 +1917,17 @@ export class StewardRuntime {
 		if (updated && next) {
 			Object.assign(this.team, next);
 			this.markRosterSaved();
+			const activeEntry = next.members[member];
+			if (activeEntry) {
+				this.usageTracker.observeUsage(
+					member,
+					activeEntry.generation ?? 1,
+					{
+						usage: normalizeUsage(activeEntry.usage),
+						cost: activeEntry.cost ?? ZERO_COST,
+					},
+				);
+			}
 			this.options.onChange?.();
 		}
 	}

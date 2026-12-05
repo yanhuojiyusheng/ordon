@@ -4759,3 +4759,294 @@ await check("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂多单（先后 report 或主单提前结单）双侧均记真实增量且总和守恒", async () => {
+	const { ZERO_USAGE } = await load("team/types.js");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	// A) B 先于 A 调用 report(done) 被从 pending 摘除，再由上级分别 finish_task：B 不得记 0，A+B 总量守恒。
+	const dir1 = mkdtempSync(join(tmpdir(), "steward-concurrent-metrics-1-"));
+	try {
+		const { paths } = buildSampleTeam(dir1);
+		const rt = new StewardRuntime({ cwd: dir1, sessionId: "sess-cm-1", deliverToBoss: () => {} });
+		let usage = { input: 1000, output: 200, cacheRead: 3000, cacheWrite: 0, total: 4200 };
+		let cost = 0.01;
+		const enteredA = Promise.withResolvers();
+		const allowFinishA = Promise.withResolvers();
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.runTask = async () => {
+			// A 单独跑阶段：+100_000
+			usage = { input: 20_000, output: 5_000, cacheRead: 79_200, cacheWrite: 0, total: 104_200 };
+			cost = 0.11;
+			enteredA.resolve();
+			await allowFinishA.promise;
+			// A 结回前（仅 A 仍在 active）：在累计 304_200 基础上再增 +40_000 → 344_200
+			usage = { input: 68_000, output: 17_000, cacheRead: 259_200, cacheWrite: 0, total: 344_200 };
+			cost = 0.39;
+			return { status: "done", text: "A 完工" };
+		};
+		rt.start();
+		const emit = rt.pool.eventHandlers[0];
+
+		const tA = await rt.createTask("m_fix", "主单 A");
+		await enteredA.promise;
+		// B 并行加入时，前 100_000 独占归 A；随后两人共跑增加 200_000。
+		const tB = await rt.createTask("m_fix", "并发单 B");
+		usage = { input: 60_000, output: 15_000, cacheRead: 229_200, cacheWrite: 0, total: 304_200 };
+		cost = 0.35;
+		emit("m_fix", { kind: "report", generation: 1, taskId: tB.taskId, reportKind: "done", escalate: false, text: "B 交卷" });
+		await new Promise((r) => setImmediate(r));
+
+		allowFinishA.resolve();
+		await rt.settlePending(3000);
+		await rt.finishTask("boss", tB.taskId, { outcome: "done", summary: "B 验收" });
+		await rt.finishTask("boss", tA.taskId, { outcome: "done", summary: "A 验收" });
+
+		const rows = readTaskMetrics(paths);
+		const mA = rows.find((r) => r.taskId === tA.taskId);
+		const mB = rows.find((r) => r.taskId === tB.taskId);
+		assert(mA && mB, `A 与 B 都应落盘指标：${JSON.stringify(rows)}`);
+		assert(mB.usage.total === 100_000 && Math.abs(mB.cost - 0.12) < 1e-6, `B 应分得并发阶段半额 100k：${JSON.stringify(mB)}`);
+		assert(mA.usage.total === 240_000 && Math.abs(mA.cost - 0.26) < 1e-6, `A 应得独占+半额+尾段 240k：${JSON.stringify(mA)}`);
+		assert(mA.usage.total + mB.usage.total === 340_000, "A + B 总用量必须精确守恒");
+		rt.stop();
+	} finally {
+		rmSync(dir1, { recursive: true, force: true });
+	}
+
+	// B) 主单 A 被提前 finish_task 结单后，B 仍在原共享回合内续跑消耗（类似林修 a657+aeda），后续消耗必须 100% 归入 B。
+	const dir2 = mkdtempSync(join(tmpdir(), "steward-concurrent-metrics-2-"));
+	try {
+		const { paths } = buildSampleTeam(dir2);
+		const rt = new StewardRuntime({ cwd: dir2, sessionId: "sess-cm-2", deliverToBoss: () => {} });
+		let usage = { ...ZERO_USAGE };
+		let cost = 0;
+		const enteredA = Promise.withResolvers();
+		const allowFinishBAfterA = Promise.withResolvers();
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.runTask = async () => {
+			usage = { input: 10_000, output: 2_000, cacheRead: 38_000, cacheWrite: 0, total: 50_000 };
+			cost = 0.05;
+			enteredA.resolve();
+			await allowFinishBAfterA.promise;
+			// A 已提前 finish_task，此时只剩 B 在 active：+180_000 必须全部归 B！
+			usage = { input: 50_000, output: 10_000, cacheRead: 270_000, cacheWrite: 0, total: 330_000 };
+			cost = 0.33;
+			return { status: "done", text: "回合收尾" };
+		};
+		rt.start();
+		const emit = rt.pool.eventHandlers[0];
+
+		const tA = await rt.createTask("m_fix", "主单 A");
+		await enteredA.promise;
+		const tB = await rt.createTask("m_fix", "并发单 B");
+		// 重叠期新增 100_000 -> A/B 各 50_000（此时 A 累计 100_000，B 累计 50_000）
+		usage = { input: 30_000, output: 6_000, cacheRead: 114_000, cacheWrite: 0, total: 150_000 };
+		cost = 0.15;
+		await rt.finishTask("boss", tA.taskId, { outcome: "done", summary: "A 先结单" });
+
+		allowFinishBAfterA.resolve();
+		await new Promise((r) => setTimeout(r, 30));
+		emit("m_fix", { kind: "report", generation: 1, taskId: tB.taskId, reportKind: "done", escalate: false, text: "B 完成" });
+		await rt.settlePending(3000);
+		await rt.finishTask("boss", tB.taskId, { outcome: "done", summary: "B 验收" });
+
+		const rows = readTaskMetrics(paths);
+		const mA = rows.find((r) => r.taskId === tA.taskId);
+		const mB = rows.find((r) => r.taskId === tB.taskId);
+		assert(mA && mB, `A 与 B 都应落盘：${JSON.stringify(rows)}`);
+		assert(mA.usage.total === 100_000, `A 应记 100k：${JSON.stringify(mA)}`);
+		assert(mB.usage.total === 230_000, `B 应得重叠 50k + A 结单后独占 180k = 230k：${JSON.stringify(mB)}`);
+		assert(mA.usage.total + mB.usage.total === 330_000, "总消耗 330k 必须一 token 不差");
+		rt.stop();
+	} finally {
+		rmSync(dir2, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/worker-queued-early-finish-and-report-metrics：写者带排队单提前 finish_task 强制退场，未退场时偷跑交卷也能捕获真实用量（修陈砚 5761 归零）", async () => {
+	const { ZERO_USAGE } = await load("team/types.js");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	// 场景 1：worker 已 report(done) t1 并处在 running，t2 正在排队时上级 finish_task(t1, done) → 立即 abort 释放旧回合，t2 正规跑并记账。
+	const dir1 = initGitRepo("steward-worker-finish-running-");
+	try {
+		const { paths } = buildSampleTeam(dir1);
+		const rt = new StewardRuntime({ cwd: dir1, sessionId: "sess-wf-1", deliverToBoss: () => {} });
+		let usage = { ...ZERO_USAGE };
+		let cost = 0;
+		let abortCalls = 0;
+		const t1Hold = Promise.withResolvers();
+		const t1Entered = Promise.withResolvers();
+		const t2Ran = Promise.withResolvers();
+		let runs = 0;
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.abort = async () => {
+			abortCalls += 1;
+			t1Hold.resolve();
+		};
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			runs += 1;
+			if (runs === 1) {
+				rt.tracker.observe(name, { kind: "tool_start", tool: "bash" });
+				usage = { input: 20_000, output: 3_000, cacheRead: 77_000, cacheWrite: 0, total: 100_000 };
+				cost = 0.08;
+				t1Entered.resolve();
+				await t1Hold.promise;
+				if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+				return { status: "done", text: "t1 结束" };
+			}
+			usage = { input: 60_000, output: 8_000, cacheRead: 232_000, cacheWrite: 0, total: 300_000 };
+			cost = 0.22;
+			t2Ran.resolve();
+			return { status: "done", text: "t2 独立完成" };
+		};
+		rt.start();
+		const emit = rt.pool.eventHandlers[0];
+
+		const t1 = await rt.createTask("w1", "首单 4799", undefined, undefined, { isolate: true });
+		await t1Entered.promise;
+		emit("w1", { kind: "report", generation: 1, taskId: t1.taskId, reportKind: "done", escalate: false, text: "4799 交付" });
+		await new Promise((r) => setImmediate(r));
+		const t2 = await rt.createTask("w1", "排队单 5761", undefined, undefined, { isolate: true });
+
+		// w1 此时仍为 running（非 waiting），finish_task(t1, done) 仍须立即退场以放出排队单 t2。
+		assert(rt.tracker.get("w1")?.state === "running", "前置：w1 应处于 running 状态");
+		const fin1 = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "4799 验收" });
+		assert(fin1.ok && abortCalls === 1, `写者已 report(done) 且有排队单时 finish_task 应中止旧回合：abortCalls=${abortCalls}`);
+		await t2Ran.promise;
+		await rt.settlePending(3000);
+
+		const m1 = readTaskMetrics(paths).find((m) => m.taskId === t1.taskId);
+		const m2 = readTaskMetrics(paths).find((m) => m.taskId === t2.taskId);
+		assert(m1?.usage.total === 100_000 && m2?.usage.total === 200_000, `t1(100k) 与 t2(200k) 均应精确记账：m1=${JSON.stringify(m1)} m2=${JSON.stringify(m2)}`);
+		rt.stop();
+	} finally {
+		rmSync(dir1, { recursive: true, force: true });
+	}
+
+	// 场景 2：成员在 t1 report(done) 后、退出前直接跑完了排队的 t2 并调用 report(done, t2)，
+	//         t2 出队走早退分支时仍须把真实 500k 增量记进 metrics.jsonl（不再写 0）。
+	const dir2 = mkdtempSync(join(tmpdir(), "steward-worker-steal-queue-"));
+	try {
+		const { paths } = buildSampleTeam(dir2);
+		const rt = new StewardRuntime({ cwd: dir2, sessionId: "sess-wf-2", deliverToBoss: () => {} });
+		let usage = { ...ZERO_USAGE };
+		let cost = 0;
+		const t1Entered = Promise.withResolvers();
+		const allowT1Exit = Promise.withResolvers();
+		let runs = 0;
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.runTask = async () => {
+			runs += 1;
+			await t1Entered.promise;
+			await allowT1Exit.promise;
+			return { status: "done", text: "t1 回合彻底结束" };
+		};
+		rt.start();
+		const emit = rt.pool.eventHandlers[0];
+
+		const t1 = await rt.createTask("w1", "首单 4799");
+		t1Entered.resolve();
+		await new Promise((r) => setTimeout(r, 20));
+		const t2 = await rt.createTask("w1", "排队单 5761");
+
+		usage = { input: 40_000, output: 5_000, cacheRead: 155_000, cacheWrite: 0, total: 200_000 };
+		cost = 0.1;
+		emit("w1", { kind: "report", generation: 1, taskId: t1.taskId, reportKind: "done", escalate: false, text: "4799 交付" });
+		await new Promise((r) => setImmediate(r));
+
+		// 此时还在 t1 回合里：成员在 t1 交卷后多耗 500k 把 t2 做完并交卷。
+		usage = { input: 140_000, output: 15_000, cacheRead: 545_000, cacheWrite: 0, total: 700_000 };
+		cost = 0.45;
+		emit("w1", { kind: "report", generation: 1, taskId: t2.taskId, reportKind: "done", escalate: false, text: "5761 提前交付" });
+		await new Promise((r) => setImmediate(r));
+
+		allowT1Exit.resolve();
+		await rt.settlePending(3000);
+		await rt.finishTask("boss", t2.taskId, { outcome: "done", summary: "5761 验收" });
+
+		assert(runs === 1, `已提前交卷的排队单 t2 出队时不得再重跑：runs=${runs}`);
+		const m1 = readTaskMetrics(paths).find((m) => m.taskId === t1.taskId);
+		const m2Rows = readTaskMetrics(paths).filter((m) => m.taskId === t2.taskId);
+		assert(m1?.usage.total === 200_000, `t1 应记 200k：${JSON.stringify(m1)}`);
+		assert(
+			m2Rows.length === 1 && m2Rows[0].usage.total === 500_000 && Math.abs(m2Rows[0].cost - 0.35) < 1e-6,
+			`t2 应恰好落盘 1 条并捕获 500k 真实用量（非 0）：${JSON.stringify(m2Rows)}`,
+		);
+		rt.stop();
+	} finally {
+		rmSync(dir2, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/rework-early-finish-metrics：首轮已记 metricStatus=done，经 talk 打回返工并提前 finish_task(done) 时第二轮增量不丢", async () => {
+	const { ZERO_USAGE } = await load("team/types.js");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	const { summarizeTaskMetrics } = await load("workflow/metrics.js");
+	const dir = initGitRepo("steward-rework-early-metrics-");
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-rework-metrics", deliverToBoss: () => {} });
+		let usage = { ...ZERO_USAGE };
+		let cost = 0;
+		let phase = "r1";
+		const r2Waiting = Promise.withResolvers();
+		const r2Release = Promise.withResolvers();
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.abort = async () => r2Release.resolve();
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			if (phase === "r1") {
+				usage = { input: 10_000, output: 1_000, cacheRead: 39_000, cacheWrite: 0, total: 50_000 };
+				cost = 0.04;
+				return { status: "done", text: "首轮完成" };
+			}
+			usage = { input: 90_000, output: 9_000, cacheRead: 351_000, cacheWrite: 0, total: 450_000 };
+			cost = 0.34;
+			rt.tracker.observe(name, { kind: "waiting" });
+			r2Waiting.resolve();
+			await r2Release.promise;
+			if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+			return { status: "done", text: "返工完成" };
+		};
+		rt.start();
+
+		const t1 = await rt.createTask("w1", "返工指标测试");
+		await rt.settlePending(3000);
+		phase = "r2";
+		const talked = await rt.sendTalk("boss", "w1", "再补两条边界检验", t1.taskId);
+		assert(talked.ok, `talk 重开应成功：${JSON.stringify(talked)}`);
+		await r2Waiting.promise;
+
+		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "返工验收通过" });
+		assert(fin.ok, `返工提前 finish_task 应成功：${JSON.stringify(fin)}`);
+
+		const rows = readTaskMetrics(paths).filter((m) => m.taskId === t1.taskId);
+		const sum = summarizeTaskMetrics(rows);
+		assert(
+			rows.length === 2 && rows[0].usage.total === 50_000 && rows[1].usage.total === 400_000,
+			`两轮应分别记 50k 与 400k：${JSON.stringify(rows)}`,
+		);
+		assert(sum.byRole[0].usage.total === 450_000, `聚合总计应为 450k：${JSON.stringify(sum)}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

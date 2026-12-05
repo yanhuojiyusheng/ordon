@@ -664,6 +664,14 @@ export class RosterController {
 			}
 		}, { strict: true });
 
+		const seenCancelledIds = new Set<string>();
+		for (const rec of removed) {
+			if (seenCancelledIds.has(rec.taskId)) continue;
+			seenCancelledIds.add(rec.taskId);
+			const gen = rec.generation ?? this.host.team.members[rec.target]?.generation ?? 1;
+			this.host.usageTracker.cancelTask(rec.target, gen, rec.taskId, this.host.usageOf(rec.target));
+		}
+
 		if (!this.host.closing && removed.length > 0) {
 			const now = Date.now();
 			const seen = new Set<string>();
