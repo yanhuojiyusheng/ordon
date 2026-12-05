@@ -1,9 +1,12 @@
 import {
+	appendFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
@@ -525,6 +528,278 @@ await check("日志路径归口：metrics / task-history / timeline / token-trac
 		readFileSync(legacyTimeline, "utf8").trim().split(/\r?\n/).length === 1,
 		`旧 timeline.jsonl 不应被改写，目录=${dir}`,
 	);
+});
+
+/** 指标记录夹具：只保留读取路径真正关心的字段，便于按 ts 序列比对。 */
+const metricRecord = (taskId, usageInput = 10, status = "done") => ({
+	version: 1,
+	taskId,
+	member: "w1",
+	codename: "阿岩",
+	role: "worker",
+	department: "",
+	status,
+	startedAt: 1000,
+	finishedAt: 2000,
+	durationMs: 1000,
+	usage: { input: usageInput, output: 5, cacheRead: 0, cacheWrite: 0, total: usageInput + 5 },
+	cost: 0.001,
+	worktree: false,
+	retries: 0,
+});
+
+/** 冷读基准：直接按磁盘原文解析 taskId 序列，完全不经过被测模块的读取缓存。 */
+const diskTaskIds = (file) => {
+	if (!existsSync(file)) return [];
+	return readFileSync(file, "utf8")
+		.split(/\r?\n/)
+		.filter((line) => line.trim())
+		.flatMap((line) => {
+			try {
+				return [JSON.parse(line).taskId];
+			} catch {
+				return [];
+			}
+		});
+};
+
+/** 热读：走被测模块的 readTaskMetrics（legacy 空时即单文件口径）。 */
+const hotTaskIds = (readTaskMetrics, paths) => readTaskMetrics(paths).map((r) => r.taskId).join(",");
+
+const writeMetricRows = (file, rows) =>
+	writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
+
+await check("metrics 读取缓存：指纹完全一致才复用解析，任何变化一律整份重解（同 inode 改写/截断/换 inode/追加）", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { appendTaskMetric, readTaskMetrics } = await load("workflow/metrics.js");
+
+	const { dir, paths } = freshProject("metrics-cache-fingerprint");
+	mkdirSync(paths.logs, { recursive: true });
+	/** 热读必须等于磁盘原文冷读（缓存只要能改变观测结果，这里就会不等）。 */
+	const coldAssert = (label) => {
+		const hot = hotTaskIds(readTaskMetrics, paths);
+		const cold = diskTaskIds(paths.metrics).join(",");
+		assert(hot === cold, `${label}：热读必须等于冷读，hot=${hot} cold=${cold}`);
+		return hot;
+	};
+
+	// A) 指纹不变时重复读结果稳定（命中缓存路径）。
+	writeMetricRows(paths.metrics, [metricRecord("t-1"), metricRecord("t-2")]);
+	assert(hotTaskIds(readTaskMetrics, paths) === "t-1,t-2", "首读应为 t-1,t-2");
+	assert(coldAssert("指纹不变重复读") === "t-1,t-2", "指纹不变时重复读必须仍为 t-1,t-2");
+
+	// B) 追加后下一次读立刻可见，且不重复既有记录。
+	appendTaskMetric(paths, metricRecord("t-3"));
+	assert(hotTaskIds(readTaskMetrics, paths) === "t-1,t-2,t-3", "追加后必须立刻可见");
+
+	// C) 同 inode 原地改写：只改中间行且体积变大（末行链与旧行数都还在，增量续读会漏掉）。
+	const inoBefore = statSync(paths.metrics).ino;
+	writeMetricRows(paths.metrics, [metricRecord("t-1"), metricRecord("t-9"), metricRecord("t-3"), metricRecord("t-4")]);
+	assert(statSync(paths.metrics).ino === inoBefore, "夹具要求原地改写（同 inode）");
+	assert(coldAssert("同 inode 中间行改写") === "t-1,t-9,t-3,t-4", "同 inode 改写必须整份重解");
+
+	// D) 同 inode 同体积改写：只能靠 mtime/ctime 指纹失配重解。
+	writeMetricRows(paths.metrics, [metricRecord("t-20"), metricRecord("t-21")]);
+	const sameSize = statSync(paths.metrics).size;
+	writeMetricRows(paths.metrics, [metricRecord("t-30"), metricRecord("t-31")]);
+	const later = new Date(Date.now() + 1000);
+	utimesSync(paths.metrics, later, later); // 拉开 mtime，避免连续写落入同一毫秒
+	assert(statSync(paths.metrics).ino === inoBefore, "夹具要求同 inode");
+	assert(statSync(paths.metrics).size === sameSize, "夹具要求同体积");
+	assert(coldAssert("同 inode 同体积改写") === "t-30,t-31", "同体积改写必须整份重解");
+
+	// E) 换 inode（rename 覆盖）：不得复用旧 inode 的解析结果。
+	const staging = join(paths.logs, "staging.jsonl");
+	writeMetricRows(staging, [metricRecord("t-50"), metricRecord("t-51"), metricRecord("t-52")]);
+	renameSync(staging, paths.metrics);
+	assert(statSync(paths.metrics).ino !== inoBefore, "夹具要求换 inode");
+	assert(coldAssert("换 inode") === "t-50,t-51,t-52", "换 inode 必须重新解析");
+
+	// F) 原地截断（同 inode 变小）：不得保留旧记录。
+	writeMetricRows(paths.metrics, [metricRecord("t-60")]);
+	assert(coldAssert("原地截断") === "t-60", "截断后必须只返回剩余记录");
+
+	// G) 坏行跳过语义不变；文件消失（ENOENT）返回空而非报错。
+	appendFileSync(paths.metrics, '{"version":1,' , "utf8");
+	assert(coldAssert("尾部坏半行") === "t-60", "坏半行必须跳过");
+	rmSync(paths.metrics);
+	assert(readTaskMetrics(paths).length === 0, "ENOENT 仍应返回空数组");
+	assert(coldAssert("文件消失后") === "", "文件消失后热读也应为空");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("metrics 读取缓存：legacy 与当前文件合并口径/顺序不变，改写上一轮返回值不得写脏缓存", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { legacyLogFile } = await load("project/paths.js");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+
+	const { dir, paths } = freshProject("metrics-cache-merge-isolation");
+	mkdirSync(paths.logs, { recursive: true });
+	const legacy = legacyLogFile(paths, "metrics.jsonl");
+	writeMetricRows(legacy, [metricRecord("t-legacy-1"), metricRecord("t-legacy-2")]);
+	writeMetricRows(paths.metrics, [metricRecord("t-current-1")]);
+
+	// 合并顺序：legacy 在前、current 在后，逐条与磁盘原文一致。
+	const diskMerged = [...diskTaskIds(legacy), ...diskTaskIds(paths.metrics)].join(",");
+	assert(hotTaskIds(readTaskMetrics, paths) === diskMerged, `合并口径应为 ${diskMerged}`);
+	assert(hotTaskIds(readTaskMetrics, paths) === diskMerged, "热读第二遍必须仍与冷读一致");
+
+	// 命中缓存期间向 legacy 追加：下一次读必须立刻可见（两份文件各自独立指纹）。
+	appendFileSync(legacy, `${JSON.stringify(metricRecord("t-legacy-3"))}\n`, "utf8");
+	assert(
+		hotTaskIds(readTaskMetrics, paths) === "t-legacy-1,t-legacy-2,t-legacy-3,t-current-1",
+		`legacy 追加后必须立刻可见，实际 ${hotTaskIds(readTaskMetrics, paths)}`,
+	);
+
+	// 读方就地改写上一轮返回对象：下一轮必须返回缓存原文。
+	const first = readTaskMetrics(paths);
+	assert(first[0].usage.input === 10 && first[0].codename === "阿岩", "首读字段应来自磁盘");
+	first[0].usage.input = 999;
+	first[0].codename = "tampered";
+	const second = readTaskMetrics(paths);
+	assert(second[0].usage.input === 10, `第二轮 usage 不得被写脏，实际 ${second[0].usage.input}`);
+	assert(second[0].codename === "阿岩", `第二轮 codename 不得被写脏，实际 ${second[0].codename}`);
+	assert(second[0] !== first[0] && second[0].usage !== first[0].usage, "命中缓存必须交付新对象，不得共享引用");
+
+	// 替换记录（同 taskId 新内容）在正常刷新中可见，且不产生额外条目。
+	writeMetricRows(paths.metrics, [metricRecord("t-current-2")]);
+	assert(
+		hotTaskIds(readTaskMetrics, paths) === "t-legacy-1,t-legacy-2,t-legacy-3,t-current-2",
+		"替换后的 current 记录必须可见",
+	);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+/**
+ * 统计「被测代码对某个具体路径」的 `readFileSync` 次数，用来判定「命中缓存时没有真的重读文件」。
+ *
+ * 不能用进程级字节计数（Linux `/proc/self/io` 的 `rchar`）：那个计数按字节累计，任何无关读写、
+ * 甚至行内容长度/数字位数的变化都会让差值为非零而假红。这里改用 token-trace 同一套做法：
+ * 取 `node:fs` 的 default（CJS 命名空间对象可写）包一层同名方法，再用 `syncBuiltinESMExports()`
+ * 把补丁同步回 ESM 命名导入绑定（编译产物走的是 ESM 绑定），只统计目标路径，其余原样放行。
+ * 回调结束（含抛错）后在 finally 里还原原始方法并再次同步，绝不留全局副作用。
+ */
+const pristineReadFileSync = readFileSync;
+const readFileSyncCalls = async (targets, run) => {
+	const fs = (await import("node:fs")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	// 上一轮（含抛错）没还原干净就不允许继续往下跑，否则后续用例会静默测到错的东西。
+	assert(fs.readFileSync === pristineReadFileSync, "进入统计前 fs.readFileSync 必须已是原始实现");
+	const wanted = new Set(targets);
+	const counts = new Map(targets.map((target) => [target, 0]));
+	const original = fs.readFileSync;
+	fs.readFileSync = (target, ...rest) => {
+		const key = String(target);
+		if (wanted.has(key)) counts.set(key, counts.get(key) + 1);
+		return original.call(fs, target, ...rest);
+	};
+	syncBuiltinESMExports();
+	try {
+		await run();
+	} finally {
+		fs.readFileSync = original;
+		syncBuiltinESMExports();
+		// 还原失败会污染同进程后续所有用例，必须显式报错而不是静静带着补丁往下跑。
+		assert(fs.readFileSync === pristineReadFileSync, "统计结束后必须把 fs.readFileSync 还原为原始实现");
+	}
+	return Object.fromEntries(counts);
+};
+
+await check("metrics 读取缓存：畸形 role 归一为 worker 且 role 不回写缓存，命中时零读取、指纹变化时必重读", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { appendTaskMetric, readTaskMetrics } = await load("workflow/metrics.js");
+
+	const { dir, paths } = freshProject("metrics-cache-role-shape");
+	mkdirSync(paths.logs, { recursive: true });
+	// 合法行（version/taskId/member 都齐），但 role 写成对象：宝塔式畸形历史数据。
+	// 若按 `as Role` 直接 cast，对象引用会进记录；一旦共享引用，读方改 `role.label` 就会把缓存写脏。
+	const malformed = { ...metricRecord("t-role-obj"), role: { label: "worker" } };
+	const good = { ...metricRecord("t-role-str"), role: "reviewer" };
+	writeMetricRows(paths.metrics, [malformed, good]);
+
+	const first = readTaskMetrics(paths);
+	assert(first.length === 2 && first[0].taskId === "t-role-obj", `两条记录都应读出，实际 ${first.map((r) => r.taskId)}`);
+	assert(first[0].role === "worker", `畸形 role 必须归一为 worker 字符串，实际 ${JSON.stringify(first[0].role)}`);
+	assert(typeof first[0].role === "string", "role 必须是字符串，绝不能是外部对象引用");
+	assert(first[1].role === "reviewer", "字符串 role 必须原样保留");
+
+	// 读方把 role 改成对象并就地改字段：下一轮必须仍是归一后的原值。
+	first[0].role = { label: "tampered" };
+	first[1].role = "manager";
+	const second = readTaskMetrics(paths);
+	assert(typeof second[0].role === "string" && second[0].role === "worker", `第二轮 role 不得被写脏，实际 ${JSON.stringify(second[0].role)}`);
+	assert(second[1].role === "reviewer", `第二轮字符串 role 不得被写脏，实际 ${second[1].role}`);
+	// 再改一轮，第三轮仍干净；且每轮都是不同对象。
+	second[0].role = { label: "tampered-again" };
+	const third = readTaskMetrics(paths);
+	assert(typeof third[0].role === "string" && third[0].role === "worker", "任意轮次改写都不得回写缓存");
+	assert(third[0] !== second[0], "每轮必须交付新对象");
+
+	// 正常记录与合并口径不受影响：legacy 仍在前。
+	const { legacyLogFile } = await load("project/paths.js");
+	const legacy = legacyLogFile(paths, "metrics.jsonl");
+	writeMetricRows(legacy, [metricRecord("t-legacy-role")]);
+	assert(
+		readTaskMetrics(paths).map((r) => r.taskId).join(",") === "t-legacy-role,t-role-obj,t-role-str",
+		"合并顺序仍应是 legacy 在前、current 在后",
+	);
+
+	// 冷读 = 磁盘原文（role 归一后），逐字段与热读一致。
+	assert(
+		readTaskMetrics(paths).map((r) => `${r.taskId}:${r.role}`).join(",") ===
+			"t-legacy-role:worker,t-role-obj:worker,t-role-str:reviewer",
+		"冷读归一结果必须与热读一致",
+	);
+
+	// 「缓存复用」断言：命中时只 stat 取指纹 + 交付，不得真的把文件读进内存（读次数为 0）。
+	// 按目标路径统计 fs 读取次数，而不是照着进程级字节计数：计数按字节累计，命中窗口里只要有
+	// 任何无关读写（甚至同一份数据的行长度/数字位数变化）就会让差值为非零而假红；
+	// 耗时阈值在单测里同样不可靠。缓存被禁用（每次都重读）时这条必红。
+	const noise = join(dir, "noise.txt");
+	const hitReads = await readFileSyncCalls([paths.metrics], () => {
+		const hit = readTaskMetrics(paths);
+		assert(hit.length === 3, "命中路径仍应返回 3 条");
+		// 反假红：命中窗口里故意做两次长度不同的无关读写，旧 rchar 断言会因此漂移，
+		// 按目标路径计数则完全不受影响。
+		writeFileSync(noise, "x");
+		readFileSync(noise, "utf8");
+		writeFileSync(noise, "x".repeat(4096));
+		readFileSync(noise, "utf8");
+	});
+	assert(
+		hitReads[paths.metrics] === 0,
+		`指纹未变时命中缓存不得重读文件，实际读 ${hitReads[paths.metrics]} 次：${paths.metrics}`,
+	);
+	// 反向验证：文件指纹真变了（追加一行）就必须重新读取，而不是继续交旧结果。
+	appendTaskMetric(paths, metricRecord("t-append-fresh"));
+	const missReads = await readFileSyncCalls([paths.metrics], () => {
+		readTaskMetrics(paths);
+	});
+	assert(missReads[paths.metrics] >= 1, `指纹变化时必须重读文件，实际读 ${missReads[paths.metrics]} 次`);
+	// 计数窗口结束后补丁必须已拆：此刻的读走的是原始实现，计数与上一轮无关。
+	assert(readFileSync === pristineReadFileSync, "两轮统计过后 readFileSync 应已回到原始实现");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("metrics 读取缓存：5 万条以上记录冷热读都不抛 RangeError，且热读等于冷读", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+
+	const { dir, paths } = freshProject("metrics-cache-huge");
+	mkdirSync(paths.logs, { recursive: true });
+	const ROWS = 60_000;
+	const lines = [];
+	for (let i = 0; i < ROWS; i += 1) lines.push(JSON.stringify(metricRecord(`t-${i}`)));
+	writeFileSync(paths.metrics, `${lines.join("\n")}\n`, "utf8");
+
+	const cold = readTaskMetrics(paths);
+	assert(cold.length === ROWS, `冷读条数应为 ${ROWS}，实际 ${cold.length}`);
+	assert(cold[ROWS - 1].taskId === `t-${ROWS - 1}`, "冷读必须读到末条");
+	const hot = readTaskMetrics(paths);
+	assert(hot.length === ROWS, `缓存命中条数应为 ${ROWS}，实际 ${hot.length}`);
+	assert(hot[ROWS - 1].taskId === `t-${ROWS - 1}`, "缓存命中必须读到末条");
+	assert(hot[0] !== cold[0], "缓存命中必须交付独立对象");
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await check("锁等待：跨进程持锁期间 busy timeout 必须等待并在释放后成功，默认 0 仍由 errcode 5/6 转 ProjectBusyError（R-31）", async () => {

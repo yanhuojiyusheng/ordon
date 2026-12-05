@@ -1,5 +1,5 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 
@@ -110,14 +110,69 @@ export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord):
 	appendFileSync(paths.metrics, `${JSON.stringify(record)}\n`, "utf8");
 }
 
-function readMetricFile(filePath: string): TaskMetricRecord[] {
-	let content: string;
+/**
+ * 单份指标文件的解析结果缓存条目：身份+版本指纹 + 已解析记录。
+ *
+ * 指纹取 `ino:mtimeMs:ctimeMs:size`：同 inode 原地改写会同时改 mtime/ctime，
+ * 换文件（rename/重写）改 inode，追加与截断改 size，任何一项变化都让指纹失配，
+ * 因而绝不会拿旧解析结果冒充新内容——缓存只在「指纹逐项完全一致」时复用。
+ */
+interface MetricFileCache {
+	key: string;
+	/** 缓存时该文件的实际字节数（= 读到内容的长度），用于驻留字节上限统计。 */
+	bytes: number;
+	records: TaskMetricRecord[];
+}
+
+/** 缓存按文件绝对路径索引：不同团队/自定义路径各自独立，不做跨团队共享。 */
+const metricFileCache = new Map<string, MetricFileCache>();
+/** 条目数上限：正常只有 legacy 与当前两个路径，多团队也不会无界增长。 */
+const METRIC_FILE_CACHE_MAX_ENTRIES = 32;
+/** 驻留字节上限（按被缓存的源文件字节数计）。 */
+const METRIC_FILE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+let metricFileCacheBytes = 0;
+
+/** 文件指纹：`ino:mtimeMs:ctimeMs:size`；stat 失败返回 `undefined`（等价旧实现的「读不到」）。 */
+function metricFingerprint(filePath: string): { key: string; size: number } | undefined {
 	try {
-		content = readFileSync(filePath, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
+		const stat = statSync(filePath);
+		return { key: `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`, size: stat.size };
+	} catch {
+		return undefined;
 	}
+}
+
+/** 丢弃单份文件的缓存条目（释放其驻留字节配额）。 */
+function forgetMetricFile(filePath: string): void {
+	const entry = metricFileCache.get(filePath);
+	if (!entry) return;
+	metricFileCache.delete(filePath);
+	metricFileCacheBytes -= entry.bytes;
+}
+
+/** 写入（或重建）缓存条目：先按条目数与驻留字节上限淘汰最早插入的条目。 */
+function rememberMetricFile(filePath: string, entry: MetricFileCache): void {
+	forgetMetricFile(filePath);
+	metricFileCache.set(filePath, entry);
+	metricFileCacheBytes += entry.bytes;
+	while (metricFileCache.size > METRIC_FILE_CACHE_MAX_ENTRIES || metricFileCacheBytes > METRIC_FILE_CACHE_MAX_BYTES) {
+		const oldest = metricFileCache.keys().next();
+		if (oldest.done) break;
+		forgetMetricFile(oldest.value);
+	}
+}
+
+/**
+ * 拷贝一条记录给调用方：命中缓存时绝不能把缓存里的同一批对象交出去，否则调用方
+ * （或统计/报表渲染）就地改写 `usage` 之类字段会把缓存写脏，下一次命中就返回被改过的值。
+ * 记录是纯 JSON 树，逐层新建对象即可，代价远低于整份重读重解。
+ */
+function cloneMetricRecord(r: TaskMetricRecord): TaskMetricRecord {
+	return { ...r, usage: { ...r.usage } };
+}
+
+/** 解析一份指标文件的原始文本（坏行/截断半行跳过，保留顺序）。 */
+function parseMetricText(content: string): TaskMetricRecord[] {
 	const out: TaskMetricRecord[] = [];
 	for (const line of content.split(/\r?\n/)) {
 		const trimmed = line.trim();
@@ -128,6 +183,9 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 			const status = parsed.status === "done" || parsed.status === "failed" || parsed.status === "unknown"
 				? parsed.status
 				: "unknown";
+			// role 只接受字符串：写成对象/数组等畸形值时归一为 "worker"，绝不让外部对象引用进记录
+			// （否则调用方就地改 `role.label` 会把缓存写脏，而冷读仍是原值）。
+			const role: Role = typeof parsed.role === "string" ? (parsed.role as Role) : "worker";
 			const startedAt = num(parsed.startedAt);
 			const finishedAt = Math.max(startedAt, num(parsed.finishedAt));
 			out.push({
@@ -135,7 +193,7 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 				taskId: parsed.taskId,
 				member: parsed.member,
 				codename: typeof parsed.codename === "string" && parsed.codename ? parsed.codename : parsed.member,
-				role: (parsed.role as Role) ?? "worker",
+				role,
 				department: typeof parsed.department === "string" ? parsed.department : "",
 				status,
 				startedAt,
@@ -154,12 +212,53 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 	return out;
 }
 
+/**
+ * 读取单份指标文件：指纹与缓存条目逐项一致才复用上次解析结果，否则整份重读重解析。
+ *
+ * 三条硬约束（都是为了让缓存「在观测上等同于没缓存」）：
+ * - 只有 `ino:mtimeMs:ctimeMs:size` 完全一致才复用；追加改 size、同 inode 改写改 mtime/ctime、
+ *   换文件改 inode，都会失配而重新解析，因此新增与替换记录下一次刷新必然可见；
+ * - 不做任何「增量续读/末行锚点」：只要指纹变了就整份重读，绝不可能把新增片段拼到旧记录上；
+ * - 挂缓存前后各取一次指纹，要求两次指纹完全一致且 `size` 等于实际读到的字节数，否则丢弃条目
+ *   不挂缓存。读失败与坏行容错语义不变：ENOENT 返回空，其它读错误抛出。
+ *
+ * 命中缓存时直接交回缓存条目内的对象，深拷贝隔离统一在 `readTaskMetrics` 的唯一出口做。
+ */
+function readMetricFile(filePath: string): TaskMetricRecord[] {
+	// 缓存键取绝对路径：同一文件换 cwd 写法也不会串味。
+	const cacheKey = resolve(filePath);
+	const before = metricFingerprint(filePath);
+	const cached = before ? metricFileCache.get(cacheKey) : undefined;
+	if (before && cached && cached.key === before.key) return cached.records;
+	// 未命中：整份读入，错误语义与旧实现逐字一致（ENOENT 返回空，其它读错误抛出）。
+	let content: string;
+	try {
+		content = readFileSync(filePath, "utf8");
+	} catch (error) {
+		forgetMetricFile(cacheKey);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	const records = parseMetricText(content);
+	// 读取后必须与读取前指纹完全一致、且体积等于实际读到的字节数，这份解析结果才配挂缓存。
+	const after = metricFingerprint(filePath);
+	if (before && after && after.key === before.key && after.size === Buffer.byteLength(content, "utf8")) {
+		rememberMetricFile(cacheKey, { key: after.key, bytes: after.size, records });
+	}
+	return records;
+}
+
 /** 读取已记录的任务指标（自动合并旧位置 `.pi/steward/metrics.jsonl`）；文件不存在返回空，单行 JSON 损坏跳过，非 ENOENT 读错误抛出。 */
 export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): TaskMetricRecord[] {
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
 	const legacyRecords = legacy !== paths.metrics ? readMetricFile(legacy) : [];
 	const currentRecords = readMetricFile(paths.metrics);
-	return legacyRecords.length > 0 ? [...legacyRecords, ...currentRecords] : currentRecords;
+	// 唯一隔离出口：逐条深拷贝交付，缓存条目内的对象永远不会被调用方拿到。
+	// 合并口径与顺序不变（legacy 在前，仅当 legacy 有记录时拼接），逐条 push 避开实参上限。
+	const merged = legacyRecords.length > 0 ? [legacyRecords, currentRecords] : [currentRecords];
+	const out: TaskMetricRecord[] = [];
+	for (const records of merged) for (const r of records) out.push(cloneMetricRecord(r));
+	return out;
 }
 
 /** 计算重叠时间区间的并集总时长（活跃墙钟时间），避免跨任务空闲间隔拉低并行度。 */
