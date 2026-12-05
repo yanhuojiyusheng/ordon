@@ -59,6 +59,12 @@
 | `npm pack --dry-run` | 成功（21 files, 100.5 kB） |
 | `git status` | 干净 |
 
+> 上表只记 2026-11-27 当天真跑过的命令与数字，不改写；其中 `pnpm e2e --budget 340` 是当时手工显式传参（`scripts/e2e-tui.py` 的 `--budget` 默认为 180）。
+>
+> Nightly 自动化是之后才有的：`.github/workflows/nightly.yml` 由 `619bd94`（2026-11-30）引入，每天 18:23 UTC（北京时间 02:23）定时跑 `pnpm e2e`（不传 `--budget`，用脚本默认的 180 秒），另有 `workflow_dispatch` 手动触发，且只在默认分支上跑、没有 `OPENAI_API_KEY` 仓库密钥时跳过。因此它不能当作上表 340 秒那行的复现手段。
+>
+> 那天之后才引入的探针也不并入上表：`pnpm probe:bili`（`scripts/bili-probe.mjs`）由 `9b09b51`（2026-11-30）引入，当前 3 PASS（bili-loaded / bili-absent / unrelated-extension），不是 11-27 实测。
+
 ## `df68bb6` 审查的处理结果
 
 逐项对照 `pi-steward-review-df68bb6.md`。下表的单测可用 `pnpm unit` 复跑，真实终端用例可用 `pnpm e2e --budget 340` 复跑。
