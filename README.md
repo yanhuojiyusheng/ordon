@@ -10,7 +10,7 @@ Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/pla
 pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```
 
-需要 Node.js >= 22.19.0。
+需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时用 `tsc` 编过的 `rack.js` 仍可正常工作，仅源码直跑会被拒绝并给出提示：换用官方 Node.js ≥ 22.19.0 / 24.x，或在完整构建下运行。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。
 
 ## 用法
 

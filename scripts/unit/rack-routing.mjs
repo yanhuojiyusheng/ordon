@@ -4,12 +4,13 @@
 // （exitCode=-2，从不发 exit），上层一次 crash 都收不到、child 还挂在池子里，重拉退避
 // 也永远不生效（每次 send 重 spawn 一次）。这里把三种结局都钉住：
 // 拉不起来、拉起来后被 SIGKILL、主动 shutdown。
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assert, check, markManagedTempDir, hostModule } from "./lib/context.mjs";
+import { assert, check, markManagedTempDir, skip, hostModule } from "./lib/context.mjs";
 
-const { RackProcess } = hostModule;
+const { RackProcess, rackRuntime, typeScriptEnvironmentHint } = hostModule;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** 等到 `predicate()` 为真，最多等 `timeoutMs`；返回是否等到。 */
@@ -250,5 +251,266 @@ await check("rack-routing：主动 shutdown 不报崩溃、也不重拉", async 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 		scope.restore();
+	}
+});
+
+// ---- TypeScript 擦除能力：发行版 Node（编译期关掉 Amaro）上的源码启动诊断 ----
+//
+// 审查部实测 /usr/bin/node v22.22.1 的 `process.config.variables.node_use_amaro === false`，
+// 源码 rack 一起来就 `ERR_NO_TYPESCRIPT`。这以前被当成普通崩溃：退避重拉 5 次、刷 5 条崩溃
+// 日志，用户只看到 "exited (code=1)"，既不知道是环境不兼容，也不知道该换 Node。这里钉住：
+// 1) 环境不兼容时给出可操作提示，不 spawn、不排重拉、不刷崩溃噪声；
+// 2) 能力判定只看构建期 node_use_amaro，父进程 `--no-experimental-strip-types` 不算缺能力；
+// 3) 编译版 rack.js 在发行版 Node 上照旧能 hello。
+
+const TS_STRIP_FLAG = "--experimental-strip-types";
+const DISTRO_NODE = "/usr/bin/node";
+/** Node 自己报「本机没编译 TS 擦除」时的完整一行（发行版 v22.22.1 实测原文）。 */
+const NO_TYPESCRIPT_LINE = "Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support";
+const NO_TYPESCRIPT_STDERR = `${NO_TYPESCRIPT_LINE}\n`;
+
+/** 跑一条最小子进程：只有「非零退出 + Node 完整报错行」才当「本机编译期没开擦除」。 */
+function probeTypeScriptStrip(bin = process.execPath, flags = [TS_STRIP_FLAG]) {
+	const result = spawnSync(bin, [...flags, "-e", "const answer: number = 1; console.log(answer)"], { encoding: "utf8", timeout: 15_000 });
+	const stderr = result.stderr ?? "";
+	const unsupported = result.status !== 0 && stderr.split("\n").some((line) => line.trimEnd() === NO_TYPESCRIPT_LINE);
+	return { ok: result.status === 0, unsupported, stderr };
+}
+
+const localStrip = probeTypeScriptStrip();
+if (!localStrip.unsupported && !localStrip.ok) {
+	// 既没擦除能力、又不报 ERR_NO_TYPESCRIPT：环境本身有别的问题，别把结论混进这两条用例。
+	process.stderr.write(`rack-routing: 本机 Node 跑不了 TS 探针（${localStrip.stderr.split("\n")[0]}）\n`);
+}
+
+await check("rack-routing：能力判定只看构建期 node_use_amaro，父进程禁用 strip-types 不算缺能力", () => {
+	// 官方 Node 父进程带 --no-experimental-strip-types 时 process.features.typescript 会变 false，
+	// 但子进程显式加 --experimental-strip-types 照样能跑；按 features 判会把正常环境误判成不兼容。
+	assert(
+		rackRuntime.typescriptSupported({ variables: { node_use_amaro: true } }),
+		"构建期启用 Amaro 时必须判定为支持（与父进程的 --no-experimental-strip-types 无关）",
+	);
+	assert(!rackRuntime.typescriptSupported({ variables: { node_use_amaro: false } }), "构建期关闭 Amaro 时必须判定为不支持");
+	assert(
+		rackRuntime.typescriptSupported({ variables: {} }) && rackRuntime.typescriptSupported({}),
+		"拿不到构建字段时不能预先拒绝（交给子进程自己报错，别误伤新版本 Node）",
+	);
+	const hint = typeScriptEnvironmentHint();
+	for (const word of ["22.19.0", "rack.js"]) {
+		assert(hint.includes(word), `修复提示必须能照做（缺「${word}」）：${hint}`);
+	}
+	// 子进程报错行只能证明「这个 Node 直跑不了」，字段可能压根没读到：提示里不得编造它的值。
+	assert(!hint.includes("node_use_amaro"), `子进程判据的提示不得宣称 node_use_amaro 的取值：${hint}`);
+	// 只有构建期字段真读到 false 时才能指名道姓说出字段值。
+	const buildHint = typeScriptEnvironmentHint("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）");
+	assert(buildHint.includes("node_use_amaro=false"), `构建期字段为 false 时提示应说清原因：${buildHint}`);
+});
+
+await check("rack-routing：源码入口判定看同目录有没有 rack.ts", () => {
+	assert(typeof process.versions.node === "string" && rackRuntime.isSourceEntry() === false, "tsc 编译产物目录里没有 rack.ts，应判成非源码直跑");
+	const sourceDir = mkdtempSync(join(tmpdir(), "steward-rack-src-"));
+	markManagedTempDir(sourceDir);
+	try {
+		assert(!rackRuntime.isSourceEntry(sourceDir), "空目录不是源码入口");
+		writeFileSync(join(sourceDir, "rack.ts"), "export {};\n");
+		assert(rackRuntime.isSourceEntry(sourceDir), "同目录有 rack.ts 就是源码直跑（只有源码才需要擦除能力）");
+	} finally {
+		rmSync(sourceDir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：Node 缺 TypeScript 擦除时源码启动给可操作提示，且不空转重拉", async () => {
+	// 能力判定已被下面的替身接管，本机支不支持都能造出「缺能力」分支，不必再按本机能力 skip。
+	const scope = crashScope();
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-nots-"));
+	markManagedTempDir(dir);
+	// 只换能力判定：`node_use_amaro` 是编译期常量，本机改不了；其余流程走真实的 ensure/settle。
+	const original = { isSourceEntry: rackRuntime.isSourceEntry, typescriptSupported: rackRuntime.typescriptSupported };
+	rackRuntime.isSourceEntry = () => true;
+	rackRuntime.typescriptSupported = () => false;
+	const rack = new RackProcess("rack-no-ts", dir);
+	const crashes = [];
+	rack.onCrash((reason) => crashes.push(reason));
+	try {
+		const error = await rack.send({ type: "hello" }, 3000).catch((err) => err);
+		// 预检分支是真读到了 `node_use_amaro === false`，这里可以说出字段值。
+		const hint = typeScriptEnvironmentHint("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）");
+		assert(error instanceof Error && error.message.includes(hint), `源码起不来时必须同步给出可操作提示：${error?.message ?? error}`);
+		assert(error.message.includes("node_use_amaro=false"), `预检分支可说明是因为构建期字段为 false：${error.message}`);
+		assert(rack.child === undefined, "环境不兼容时不该 spawn（否则只会多刷一条 ERR_NO_TYPESCRIPT 崩溃）");
+		assert(rack.respawnTimer === undefined, "环境不兼容时不得排退避重拉");
+		// 再派一次活：同一条提示，不重新 spawn、不重复刷崩溃。
+		const again = await rack.send({ type: "hello" }, 3000).catch((err) => err);
+		assert(again instanceof Error && again.message.includes(hint), `重复派活要给同一条提示：${again?.message ?? again}`);
+		await sleep(400);
+		assert(crashes.length === 0, `环境不兼容不是崩溃，不该上报下线：${crashes.length} 次`);
+		assert(scope.entries("rack-exit").length === 0, "环境不兼容不该写 rack-exit 崩溃日志");
+	} finally {
+		rackRuntime.isSourceEntry = original.isSourceEntry;
+		rackRuntime.typescriptSupported = original.typescriptSupported;
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+		scope.restore();
+	}
+});
+
+await check("rack-routing：父进程仅禁用 strip-types 时子进程仍能 hello（能力判定不误伤正常环境）", async () => {
+	if (!localStrip.ok || localStrip.unsupported) skip("本机 Node 缺少 TypeScript 擦除，跑不了这条正向对照");
+	const off = spawnSync(process.execPath, ["--no-experimental-strip-types", "-e", "console.log(JSON.stringify(process.features.typescript))"], {
+		encoding: "utf8",
+		timeout: 15_000,
+	});
+	// 前提核对：这个 flag 只关掉本次进程自身的擦除（features 变 false），构建期能力仍是支持的。
+	assert(off.status === 0 && off.stdout.trim() === "false", `--no-experimental-strip-types 应只影响本进程自身（features.typescript=false）：${off.stdout}${off.stderr}`);
+	assert(rackRuntime.typescriptSupported(), "父进程禁用 strip-types 不得影响构建期能力判定，否则会误伤正常环境");
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-parent-flag-"));
+	markManagedTempDir(dir);
+	const rack = new RackProcess("rack-parent-flag", dir);
+	try {
+		const hello = await rack.send({ type: "hello" }, 8000);
+		assert(typeof hello.pid === "number", `子进程显式启用擦除后必须能起来：${JSON.stringify(hello)}`);
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/**
+ * 跨平台假 node：`spawn(process.execPath, [driver])`，吃掉第一帧后往 stderr 写指定文本再 exit 1。
+ *
+ * 不用 `#!/bin/sh` shebang 夹具：Windows 跑不了 shebang，整个域会变成平台相关的红。
+ */
+function writeFakeNode(dir, stderrText, exitAfterMs = 0, exitCode = 1) {
+	const file = join(dir, "fake-node.mjs");
+	writeFileSync(
+		file,
+		// 先 read 掉一帧再退出：否则 stdin 侧 EPIPE 会抢在 exit 前把等待打成 stdin error，测不到 settle。
+		// stderr 的写入走回调再退出：`process.exit()` 会截断管道上还没 flush 的写入，
+		// 那样 host 侧在 exit 时可能看到空 stderr，判据就变成了抽奖（实测偶发）。
+		// exitAfterMs 是给「重拉后没人派活的那一代」的退出兜底：没这行它会挂在 stdin 上不出错，
+		// 只能看到第一次崩溃，测不出「照常重拉」。
+		`const die = () => process.stderr.write(${JSON.stringify(stderrText)}, () => process.exit(${exitCode}));\nif (${exitAfterMs} > 0) setTimeout(die, ${exitAfterMs});\nlet line = "";\nprocess.stdin.setEncoding("utf8");\nprocess.stdin.on("data", (chunk) => {\n  line += chunk;\n  if (line.includes("\\n")) die();\n});\n`,
+	);
+	return file;
+}
+
+
+await check("rack-routing：预检放行后子进程报 ERR_NO_TYPESCRIPT，只结算一次且不再重拉", async () => {
+	// 确定性夹具：把预检改成「放行」，再让子进程自己报 ERR_NO_TYPESCRIPT（发行版 Node 上源码 rack
+	// 的原样输出），专门盯 settle / respawn 里两道 `environmentFailure` 停止重拉守卫。
+	// 负控实测：两道守卫是冗余的双保险（各自单独保留时都不会重拉），**同时**删掉才会让本用例变红
+	// （实测 crashes=2）；否则「预检分支有覆盖、停止重拉根本没有」的洞会一直存在。
+	const scope = crashScope();
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-errnots-"));
+	markManagedTempDir(dir);
+	// 假 node 就是官方 Node 跑一个脚本：跨平台，且不依赖发行版 Node 是否存在。
+	const driver = writeFakeNode(dir, NO_TYPESCRIPT_STDERR);
+	const rack = new RackProcess("rack-err-nots", dir, true, undefined, true, { execPath: process.execPath, entry: driver });
+	const original = { isSourceEntry: rackRuntime.isSourceEntry, typescriptSupported: rackRuntime.typescriptSupported };
+	rackRuntime.isSourceEntry = () => true;
+	rackRuntime.typescriptSupported = () => true;
+	const crashes = [];
+	rack.onCrash((reason) => crashes.push(reason));
+	try {
+		const error = await rack.send({ type: "hello" }, 8000).catch((err) => err);
+		const hint = typeScriptEnvironmentHint();
+		assert(error instanceof Error, `子进程报错后 send 必须 reject：${error}`);
+		assert(error.message.includes(hint), `首次失败就要带可操作修法：${error.message}`);
+		assert(rack.child === undefined, "退出后不该留着 child");
+		assert(rack.respawnTimer === undefined, "ERR_NO_TYPESCRIPT 不是偶发崩溃，不得排退避重拉");
+		await sleep(600);
+		assert(crashes.length === 1, `这一代只结算一次崩溃（没重拉就不会有第二次）：${crashes.length} 次`);
+		assert(crashes[0].includes(hint), `崩溃原因要带可操作修法：${crashes[0]}`);
+		assert(scope.entries("rack-exit").length === 1, `只该写一条 rack-exit 崩溃日志：${scope.entries("rack-exit").length} 条`);
+		// 下一次派活：同一条修法，且不会因为「上次崩过」而无谓再起一代。
+		const again = await rack.send({ type: "hello" }, 5000).catch((err) => err);
+		assert(again instanceof Error && again.message.includes(hint), `下一次 send 必须给同一修法：${again?.message ?? again}`);
+		assert(rack.respawnTimer === undefined, "重试后同样不得排重拉");
+		await sleep(400);
+		assert(crashes.length === 1, `重试也不该再报崩溃：${crashes.length} 次`);
+		assert(scope.entries("rack-exit").length === 1, `重试也不该再写崩溃日志：${scope.entries("rack-exit").length} 条`);
+	} finally {
+		rackRuntime.isSourceEntry = original.isSourceEntry;
+		rackRuntime.typescriptSupported = original.typescriptSupported;
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+		scope.restore();
+	}
+});
+
+await check("rack-routing：非「源码直跑＋非零退出＋Node 完整报错行」的 ERR_NO_TYPESCRIPT 字样都必须照常重拉", async () => {
+	// 回复边界（实测 /tmp/steward-rack-marker.*、/tmp/steward-rack-exit0.*）：误把**普通运行错误**
+	// 当成「本机缺擦除能力」，就会永久停掉重拉 —— 那会把「重启一次就好」的偶发失败变成再也起不来。
+	// 三半各盯一个写错的方向，都能单独被负控打红：
+	//   编译版：子进程真打出 Node 的完整报错行，但编译产物不该因环境能力停手 → 删 `this.sourceEntry &&` 变红；
+	//   源码＋普通方括号日志：只看片段（`[ERR_NO_TYPESCRIPT]`）不看整行 → 把判据放宽成 `includes` 变红；
+	//   源码＋原生形态但 exit=0：只看 stderr 不核退出码 → 去掉非零退出前置变红。
+	const plainBracketStderr = "test harness: [ERR_NO_TYPESCRIPT] ignored\n";
+	const plainWordStderr = "Error: ENOENT: no such file or directory, open '/tmp/rack/ERR_NO_TYPESCRIPT'\n";
+	const hint = typeScriptEnvironmentHint();
+	for (const [label, sourceEntry, stderrText, exitCode] of [
+		["编译版（Node 报错形态）", false, NO_TYPESCRIPT_STDERR, 1],
+		["源码版（普通方括号日志，非报告行）", true, plainBracketStderr, 1],
+		["源码版（只有词，非报告形态）", true, plainWordStderr, 1],
+		["源码版（原生形态但 exit=0）", true, NO_TYPESCRIPT_STDERR, 0],
+	]) {
+		const scope = crashScope();
+		const dir = mkdtempSync(join(tmpdir(), "steward-rack-marker-"));
+		markManagedTempDir(dir);
+		// exitAfterMs：重拉起来的那一代没人派活，靠定时自己退，才能观察到第二次崩溃。
+		const driver = writeFakeNode(dir, stderrText, 400, exitCode);
+		const rack = new RackProcess(`rack-marker-${sourceEntry ? "src" : "bin"}`, dir, true, undefined, true, {
+			execPath: process.execPath,
+			entry: driver,
+		});
+		const original = { isSourceEntry: rackRuntime.isSourceEntry, typescriptSupported: rackRuntime.typescriptSupported };
+		// 源码版必须让预检放行，否则测的又是预检分支、走不到 settle 的判据。
+		rackRuntime.isSourceEntry = () => sourceEntry;
+		rackRuntime.typescriptSupported = () => true;
+		const crashes = [];
+		rack.onCrash((reason) => {
+			crashes.push(reason);
+			// 必须靠重拉恢复：撞够几次就收手，别让退避循环把用例拖长。
+			if (crashes.length >= 3) void rack.shutdown().catch(() => undefined);
+		});
+		try {
+			const error = await rack.send({ type: "hello" }, 8000).catch((err) => err);
+			assert(error instanceof Error, `${label}：子进程报普通错误后 send 必须 reject：${error}`);
+			assert(!error.message.includes(hint), `${label}：普通错误不得带环境不兼容修法：${error.message}`);
+			assert(await until(() => crashes.length >= 2, 8000), `${label}：必须照常重拉（实测 ${crashes.length} 次崩溃）`);
+			assert(rack.environmentFailure === undefined, `${label}：普通错误不得被标成环境不兼容：${rack.environmentFailure}`);
+			assert(
+				crashes.every((reason) => !reason.includes("无法启动")),
+				`${label}：崩溃原因不得写成环境不兼容：${JSON.stringify(crashes.slice(0, 2))}`,
+			);
+			assert(scope.entries("rack-exit").length >= 2, `${label}：每次崩溃都该有 rack-exit 日志：${scope.entries("rack-exit").length} 条`);
+		} finally {
+			rackRuntime.isSourceEntry = original.isSourceEntry;
+			rackRuntime.typescriptSupported = original.typescriptSupported;
+			await rack.shutdown().catch(() => undefined);
+			rmSync(dir, { recursive: true, force: true });
+			scope.restore();
+		}
+	}
+});
+
+
+await check("rack-routing：编译版 rack 在发行版 Node 上继续成功 hello", async () => {
+	// 发行版 Node 缺擦除能力，但编译产物 rack.js 不需要它：环境不兼容只能拦住源码直跑，不能连累编译版。
+	const probe = existsSync(DISTRO_NODE) ? probeTypeScriptStrip(DISTRO_NODE) : undefined;
+	if (!probe?.unsupported) skip(`本机没有缺擦除能力的发行版 Node（${DISTRO_NODE}）`);
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-distro-"));
+	markManagedTempDir(dir);
+	// 真用那个二进制跑子进程，而不是 trust 能力判定；构建缓存里的 rack.js 就是 tsc 产物。
+	const rack = new RackProcess("rack-distro", dir, true, undefined, true, { execPath: DISTRO_NODE });
+	try {
+		// 全量并行跑时机器很忙，发行版 Node 起进程（含 SQLite 警告）比官方 Node 慢，给足余量。
+		const hello = await rack.send({ type: "hello" }, 30_000);
+		assert(typeof hello.pid === "number", `编译版 rack 在发行版 Node 上必须能起来：${JSON.stringify(hello)}`);
+		assert(rack.child !== undefined && rack.child.exitCode === null, "发行版 Node 的子进程必须还活着（起来就退出说明编译版也要擦除能力）");
+		assert(rack.environmentFailure === undefined, `编译版不该被环境能力判定拦住：${rack.environmentFailure}`);
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

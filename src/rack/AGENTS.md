@@ -14,3 +14,4 @@
 - [trace-extract.ts](trace-extract.ts) 提取脱敏的回合级 Token 消耗、触发来源与 Bili/Pi 压缩归因；保持零 `.js` 相对运行时依赖，供 `rack.ts` 直跑与前台共用。元数据短串裁剪复用 [../workflow/report.ts](../workflow/report.ts) 的 `clipText`，该模块同样用 `.ts` 后缀导入且 strip-types 安全，不影响 rack 直跑。
 - 成员在隔离 checkout 里工作时，rack 持该目录的共享锁直到换出或退出，前台退出也不释放。
 - `host.ts` 按同目录查找 `rack.ts` 或 `rack.js`。Node 直接执行源码时使用 `.ts` 相对导入，`tsc` 编译时将它们改写为 `.js`。
+- 源码直跑依赖编译期的 TypeScript 擦除能力：`host.ts` 的 `rackRuntime.typescriptSupported()` 只看构建期 `process.config.variables.node_use_amaro`（**不用** `process.features.typescript`：父进程带 `--no-experimental-strip-types` 会让它为 `false`，但子进程显式启用仍能跑）。发行版 Node 编译期关掉 Amaro 时 `ensure()` 预检直接拒绝并给出 `typeScriptEnvironmentHint()`（换官方 Node 或改用 `rack.js`），子进程以**非零退出码**并打出 Node 的完整报错行 `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support` 时 `settle()` 才记下同一原因并**停止重拉**（只匹配错误码片段、`exit=0`、或普通日志里提一句该词，都照常重拉）：这不是偶发崩溃，退避重试只会刷满崩溃日志。编译产物 `rack.js` 不需要该能力，照常运行。

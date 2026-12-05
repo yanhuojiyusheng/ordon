@@ -107,6 +107,58 @@ const RESPAWN_MAX_ATTEMPTS = 5;
 /** 活过这么久就当作「上一轮重拉成功了」，连续失败计数归零。 */
 const RESPAWN_HEALTHY_MS = 10_000;
 
+/** 子进程 stderr 里「这个 Node 根本没编译进 TypeScript 擦除」的错误码。 */
+const NO_TYPESCRIPT_ERROR = "ERR_NO_TYPESCRIPT";
+
+/**
+ * Node 自己报「没编译 TS 擦除」时的**完整一行**，必须逐字相等才算证据。
+ *
+ * 只认片段（`[ERR_NO_TYPESCRIPT]` 或 `new ERR_NO_TYPESCRIPT()`）不行：普通运行错误的 stderr
+ * 里随手提一句（`open '/tmp/.../ERR_NO_TYPESCRIPT'`、`test harness: [ERR_NO_TYPESCRIPT] ignored`）
+ * 就会被当成「本机没编译 TS 擦除」而永久停掉重拉 —— 明明重启一次就好的偶发失败，变成再也起不来。
+ * 发行版 Node v22.22.1 实测原文即这一行（前一行是 `throw tsError;`，后接堆栈）。
+ */
+const NO_TYPESCRIPT_LINE = `Error [${NO_TYPESCRIPT_ERROR}]: Node.js is not compiled with TypeScript support`;
+
+/**
+ * 启动源码 rack 所需的能力，导出给单测构造夹具（`node_use_amaro` 是编译期常量，本机改不了）。
+ *
+ * - `isSourceEntry`：同目录有 `rack.ts` 就是源码直跑，只有编译产物才需要额外能力；
+ * - `typescriptSupported`：只看构建期的 `node_use_amaro`。**不能**用
+ *   `process.features.typescript`：官方 Node 父进程带 `--no-experimental-strip-types` 时它是
+ *   `false`，但子进程显式加 `--experimental-strip-types` 仍能跑，按它判会误伤正常环境。
+ */
+export const rackRuntime = {
+	isSourceEntry(dir: string = import.meta.dirname): boolean {
+		return existsSync(join(dir, "rack.ts"));
+	},
+	typescriptSupported(config: { variables?: Record<string, unknown> } = process.config): boolean {
+		// 只有构建期明确关掉才算不支持；字段缺失时交给子进程自己报错，不预先拒绝新版本 Node。
+		return config?.variables?.["node_use_amaro"] !== false;
+	},
+};
+
+/**
+ * 环境缺 TypeScript 擦除时给用户的可操作提示（不贴堆栈，只讲怎么修）。
+ *
+ * `reason` 由调用方给出**已核实**的原因：只有构建期字段真读到 `false` 才能说
+ * `node_use_amaro=false`；靠子进程报错行判出来的情形字段可能根本没读到，不能编造它的值。
+ */
+export function typeScriptEnvironmentHint(reason = "在编译期没有启用 TypeScript 擦除支持"): string {
+	return `Node.js ${process.version}（${process.execPath}）${reason}，无法直接运行 rack 源码；请改用官方 Node.js ≥22.19.0 / 24.x（或发行版的完整构建），或改用 tsc 编译后的 rack.js 运行`;
+}
+
+/**
+ * 子进程是否真的因「本机 Node 缺 TypeScript 擦除」而退出（这类失败重拉多少次都一样）。
+ *
+ * 两条同时成立才算：**非零退出** + stderr 里有一行与 `NO_TYPESCRIPT_LINE` 逐字相等。
+ * 成功进程的启动提示、路径、夹具日志里提一句同样的话都不算证据。
+ */
+function typeScriptUnsupportedEvidence(stderr: string, exitCode: number | null | undefined): boolean {
+	if (exitCode === 0 || exitCode === null || exitCode === undefined) return false;
+	return stderr.split("\n").some((line) => line.trimEnd() === NO_TYPESCRIPT_LINE);
+}
+
 export class RackProcess {
 	readonly name: string;
 	private child: ChildProcess | undefined;
@@ -195,19 +247,55 @@ export class RackProcess {
 	private respawnTimer: NodeJS.Timeout | undefined;
 	/** 最近一次子进程崩溃时捕获到的 stderr 尾部（用于重拉耗尽时附带根因）。 */
 	private lastStderr = "";
+	/**
+	 * 环境本身缺 TypeScript 擦除时的可操作提示（非空即表示「重拉必然失败」）。
+	 *
+	 * 发行版 Node（如 Debian/Ubuntu 的 /usr/bin/node）常在编译期关掉 Amaro，源码 rack 一起来就
+	 * `ERR_NO_TYPESCRIPT`。这不是偶发崩溃，退避重拉再多次也是同样的错误，只会刷满崩溃日志，
+	 * 所以记下原因后直接停手，让上层把成员标 dead、把提示原样交给用户。
+	 */
+	private environmentFailure: string | undefined;
+	/**
+	 * 本代进程跑的是源码入口（`rack.ts`）还是编译产物（`rack.js`）。
+	 *
+	 * 只有源码直跑才可能撞上「本机 Node 没编译 TS 擦除」：编译产物压根不擦除类型，
+	 * 它的普通运行错误不该被当成环境不兼容而永久停掉重拉。
+	 */
+	private sourceEntry = false;
 
 	private readonly cwd: string;
 	private readonly codemode: boolean;
 	private readonly readonlySandbox: boolean;
+	/** 子进程的 Node 二进制（默认自身；单测可换成发行版 Node 做对照）。 */
+	private readonly execPath: string;
+	/**
+	 * 子进程入口覆盖（默认按 `rack.ts` / `rack.js` 自动选）。只给单测造夹具用：
+	 * 「编译版撞上普通错误」这类分支需要一个既有进程、又不依赖真实 rack 运行的入口。
+	 */
+	private readonly entryOverride: string | undefined;
 	/** `.pi/steward` 的真实路径（由池下发，成员侧 get_task 据此读账本）。 */
 	private readonly stewardRoot: string | undefined;
 
-	constructor(name: string, cwd: string, codemode = true, stewardRoot?: string, readonlySandbox = true) {
+	/**
+	 * `options.execPath` 覆盖子进程用的 Node 二进制，只给单测对照用（真实运行永远是 process.execPath）：
+	 * 「编译版 rack 在发行版 Node 上照样能起」这条回归必须真用那个二进制，而不是 trust 能力判定。
+	 * `options.entry` 同理覆盖入口脚本，用来构造「编译版子进程报普通错误」的确定性夹具。
+	 */
+	constructor(
+		name: string,
+		cwd: string,
+		codemode = true,
+		stewardRoot?: string,
+		readonlySandbox = true,
+		options: { execPath?: string; entry?: string } = {},
+	) {
 		this.name = name;
 		this.cwd = cwd;
 		this.codemode = codemode;
 		this.stewardRoot = stewardRoot;
 		this.readonlySandbox = readonlySandbox;
+		this.execPath = options.execPath ?? process.execPath;
+		this.entryOverride = options.entry;
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -273,12 +361,22 @@ export class RackProcess {
 	private ensure(): void {
 		if (this.disposed) throw new Error(`rack ${this.name} is closed`);
 		if (this.isUp) return;
+		// 环境缺能力时只报一次：上一次抛出的提示已经交给上层，再刷也不会变好。
+		if (this.environmentFailure) throw new Error(`rack ${this.name} 无法启动：${this.environmentFailure}`);
 		// 真有一个进程要拉起来了：之前排队的退避重拉作废（否则起来后又多拉一个）。
 		this.clearRespawnTimer();
 		// 源码运行时是 rack.ts；被 tsc 编过（单测/手工验证）时是 rack.js。
 		const dir = import.meta.dirname;
-		const entry = existsSync(join(dir, "rack.ts")) ? join(dir, "rack.ts") : join(dir, "rack.js");
-		const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
+		const source = rackRuntime.isSourceEntry(dir);
+		this.sourceEntry = source;
+		// 环境缺 TypeScript 擦除时，源码入口连 spawn 都不用试：先给出能照做的修法。
+		// 这里能说 `node_use_amaro=false`：`typescriptSupported()` 只在构建期字段真读到 false 时才否定。
+		if (source && !rackRuntime.typescriptSupported()) {
+			this.environmentFailure = typeScriptEnvironmentHint("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）");
+			throw new Error(`rack ${this.name} 无法启动：${this.environmentFailure}`);
+		}
+		const entry = this.entryOverride ?? (source ? join(dir, "rack.ts") : join(dir, "rack.js"));
+		const child = spawn(this.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
@@ -328,13 +426,23 @@ export class RackProcess {
 			// 会拼成 `{...半行}{...first frame}`，JSON.parse 失败被静默丢弃，新代首帧凭空消失。
 			this.buffer = "";
 			this.lastStderr = stderrTail;
+			// 子进程自己报「本机 Node 没编译 TypeScript 擦除」：记下原因并停止无谓重拉。
+			// 只在源码直跑、且**非零退出 + Node 完整报错行**时成立：编译版的普通错误、成功进程
+			// 启动提示里提到这个错误码，都必须照常重拉。字段值未必读到，提示不编造 `node_use_amaro`。
+			const unsupported = this.sourceEntry && typeScriptUnsupportedEvidence(stderrTail, code);
+			if (unsupported) this.environmentFailure = typeScriptEnvironmentHint();
 			const baseReason = spawnError
 				? `rack ${this.name} spawn failed: ${spawnError.message}（cwd: ${this.cwd}）`
 				: `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})（cwd: ${this.cwd}）`;
 			const headline = spawnError ? undefined : extractErrorHeadline(stderrTail);
 			const wasSpawned = [...this.spawned];
 			const affected = wasSpawned.length > 0 ? wasSpawned : [...this.assigned];
-			const summary = headline ? `${baseReason}: ${headline}` : baseReason;
+			// 环境不兼容时要让人看到「怎么修」，而不只是退出码与堆栈首行。
+			const summary = unsupported
+				? `rack ${this.name} 无法启动：${this.environmentFailure}`
+				: headline
+					? `${baseReason}: ${headline}`
+					: baseReason;
 			// spawn 失败的崩溃日志 error 处理器已经写过一份，这里只引用同一个文件，别重复落盘。
 			const logFile = spawnError
 				? spawnLogFile
@@ -364,6 +472,8 @@ export class RackProcess {
 			const announced = this.announced === child;
 			this.announced = undefined;
 			if (!announced) this.fireCrash(reason, wasSpawned);
+			// 环境缺能力不是偶发崩溃：重拉只会重复同一个错误，停手等上层把提示交给用户。
+			if (this.environmentFailure) return;
 			this.respawn();
 		};
 		child.on("exit", (code, signal) => settle(code, signal));
@@ -553,6 +663,8 @@ export class RackProcess {
 	 */
 	private respawn(): void {
 		this.clearRespawnTimer();
+		// 环境本身不满足（缺 TypeScript 擦除）：任何一次重拉都必然失败，直接不排。
+		if (this.environmentFailure) return;
 		const lived = this.spawnedAt === undefined ? Number.POSITIVE_INFINITY : Date.now() - this.spawnedAt;
 		this.respawnFailures = lived >= RESPAWN_HEALTHY_MS ? 0 : this.respawnFailures + 1;
 		if (this.respawnFailures > RESPAWN_MAX_ATTEMPTS) {
@@ -661,7 +773,12 @@ export class RackProcess {
 
 	/** 会话管理和既有 RPC 调用沿用默认时限，跟踪式任务显式传入其时限。 */
 	send(cmd: Record<string, unknown>, timeoutMs = 900_000): Promise<Record<string, unknown>> {
-		this.ensure();
+		// 启动失败要变成 rejected promise：`send(...).catch()` 的调用方不少，同步抛出会绕过它们。
+		try {
+			this.ensure();
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		return this.dispatch(cmd, timeoutMs);
 	}
 
