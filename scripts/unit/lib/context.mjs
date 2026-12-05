@@ -83,6 +83,19 @@ export const { buildBossPrompt, BOSS_RULES, DEFAULT_BOSS_PERSONA } = await load(
 export const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.js");
 
 export const state = { failed: 0, passed: 0, skipped: 0 };
+/**
+ * 已启动但尚未结算的用例（id → 用例名）。
+ *
+ * 条数对账只看「源码里注册了几条 await check」vs「state 里计了几条」，它抓不到
+ * 「函数被调用但永远不结算」这种形态（`void check(...)`、或被某个不 resolve 的 await
+ * 卡住的用例）：这种用例根本走不到 state.passed++，于是静态条数与实际计数刚好相等，
+ * 运行器会当成“全部通过”并发退出码 0。收口时必须额外看这份名单。
+ * 用自增 id 而不是用例名做键：同名用例并发（探针喜欢复用同名）不能互相抹掉。
+ */
+const unsettledChecks = new Map();
+let unsettledSeq = 0;
+/** 当前未结算用例的 `(id, 名)` 快照：id 才是身份，名字可能同域或跨域重复。 */
+export const unsettledCheckEntries = () => [...unsettledChecks].map(([id, name]) => ({ id, name }));
 export const isVerbose = () => process.env.PI_UNIT_VERBOSE === "1";
 /** 单条用例默认超时（毫秒）：避免单测子进程死锁/死循环静默挂死到外层 900s 空闲超时。 */
 export const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
@@ -241,6 +254,8 @@ export const check = async (name, fn, options) => {
 		};
 	}
 	let timer;
+	const unsettledId = ++unsettledSeq;
+	unsettledChecks.set(unsettledId, name);
 	try {
 		if (timeoutMs > 0) {
 			const runPromise = Promise.resolve().then(() => fn());
@@ -281,6 +296,7 @@ export const check = async (name, fn, options) => {
 		}
 	} finally {
 		if (timer !== undefined) clearTimeout(timer);
+		unsettledChecks.delete(unsettledId);
 		if (!verbose) console.log = outerLog;
 	}
 };

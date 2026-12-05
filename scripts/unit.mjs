@@ -59,7 +59,7 @@ async function runWorkerLoop() {
 		console.error("--worker-loop 仅限 unit.mjs 协调器内部通过 IPC 调用");
 		process.exit(1);
 	}
-	const { state } = await import("./unit/lib/context.mjs");
+	const { state, unsettledCheckEntries } = await import("./unit/lib/context.mjs");
 	const envSnapshot = { ...process.env };
 	const keepEnvKeys = new Set(["STEWARD_UNIT_BUILD", "PI_UNIT_VERBOSE", "PI_UNIT_CHECK_TIMEOUT_MS", "PI_UNIT_KEEP_TMP", "PI_STEWARD_DISABLE_TMP_CLEANUP", "PI_UNIT_SELF_FAIL"]);
 
@@ -83,6 +83,7 @@ async function runWorkerLoop() {
 		if (msg.type !== "run") return;
 		const { suite, token } = msg;
 		const before = { passed: state.passed, failed: state.failed, skipped: state.skipped };
+		const beforeUnsettledIds = new Set(unsettledCheckEntries().map((entry) => entry.id));
 		try {
 			await import(`./unit/${suite}`);
 		} catch (error) {
@@ -100,6 +101,8 @@ async function runWorkerLoop() {
 			passed: state.passed - before.passed,
 			failed: state.failed - before.failed,
 			skipped: state.skipped - before.skipped,
+			// 按 id 判差：同名用例（同域多条或跨域同名）各有各的身份，按名字做集合差会互相抹掉。
+			unsettled: unsettledCheckEntries().filter((entry) => !beforeUnsettledIds.has(entry.id)),
 		});
 	});
 	process.send({ type: "ready" });
@@ -283,10 +286,13 @@ if (unknownFilters.length > 0) {
 	process.exit(1);
 }
 const selectedSuites = requestedSuites.length > 0 ? suites.filter((s) => requestedSuites.includes(s)) : suites;
-const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose } =
+const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose, unsettledCheckEntries } =
 	await import("./unit/lib/context.mjs");
 const probeCheck = check;
 const startedAt = Date.now();
+
+/** 并行池里回报的「已启动但未结算」用例（跨 worker 累积，供收口对账）。按 `域#id` 去重。 */
+const unsettledFromPool = new Map();
 
 /** 多域并行调度：按 LPT（耗时最长优先）喂给常驻 worker 进程池，最终按 selectedSuites 原顺序吐出输出。 */
 async function runSuitesInParallel(targetSuites, workerLimit) {
@@ -385,7 +391,8 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 					stdoutBuf = stdoutBuf.slice(outIdx + current.sentinel.length);
 					stderrBuf = stderrBuf.slice(errIdx + current.sentinel.length);
 
-					const { suite, passed, failed, skipped } = current.doneMsg;
+					const { suite, passed, failed, skipped, unsettled } = current.doneMsg;
+					for (const entry of unsettled ?? []) unsettledFromPool.set(`${suite}#${entry.id}`, entry.name);
 					resultsBySuite.set(suite, { passed, failed, skipped, stdout: suiteStdout, stderr: suiteStderr });
 					current = null;
 					remaining -= 1;
@@ -533,8 +540,19 @@ async function finishUnitRun(targetSuites, includeRunnerChecks) {
 	const selfFail = includeRunnerChecks && process.env.PI_UNIT_SELF_FAIL === "1" ? 1 : 0;
 	const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
 	const scopeLabel = `${targetSuites.length} 个域`;
+	// 「已启动但未结算」单独对账：条数差只管「条数对不对」，管不了「check() 被调用却永远不结束」——
+	// 那种用例走不到记账，静态条数与实计数刚好相等，于是忘了 await 的断言会被当成全量通过。
+	// （串行/单域读本进程，池里读 worker 回报。）
+	// 池里各 worker 的 id 序列都从 1 开始、会跨 worker 撞号，所以键位是 `域#id`：
+	// 同域同名多条各是独立 id，不会被并成一条；跨域同名也因域前缀而不混淆。
+	const unsettled = [...unsettledFromPool.values(), ...unsettledCheckEntries().map((entry) => entry.name)];
 	const lines = [];
-	if (isVerbose() || failed > 0 || skipped > 0 || executed !== registered + selfFail) lines.push("");
+	if (isVerbose() || failed > 0 || skipped > 0 || executed !== registered + selfFail || unsettled.length > 0) lines.push("");
+	if (unsettled.length > 0) {
+		for (const name of unsettled) lines.push(`FAIL  用例已启动但未结算（可能忘了 await）：${name}`);
+		lines.push(`unit: ${scopeLabel} · ${unsettled.length} 项未结算（已通过 ${passed}，跳过 ${skipped}，失败 ${failed}）`);
+		process.exit(await flushStdoutThenExit(lines, 1));
+	}
 	if (executed !== registered + selfFail) {
 		lines.push(`FAIL  条数对不上：源码注册 ${registered} 条，实际跑了 ${executed} 条（差 ${executed - registered - selfFail}）`);
 		process.exit(await flushStdoutThenExit(lines, 1));

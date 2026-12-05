@@ -1211,3 +1211,132 @@ await check("unit runner：源码指纹构建缓存可跨运行零编译复用�
 		rmSync(workRoot, { recursive: true, force: true });
 	}
 });
+
+// 假绿：`check()` 被调用却永远不结算（典型是忘了 await）——那条用例走不到 state.passed++，
+// 静态条数与实计数刚好相等，旧 runner 判成「全部通过」并 exit 0。三条入口都得判红并点名。
+//
+// 夹具要真走进进程池，又不能让自己撞上「条数对不上」：
+//  1. 本仓这行及以下所有夹具源码都只是字符串，注册语句不能出现在本文件的行首——
+//     静态条数正则 `^\s*await check\(` 是逐行扫整份源码的，夹具若写成行首 await 会把自己算进
+//     注册条数（差 -N），抢先判红，把「未结算」这条判据整个盖住。所以统一用 `CHECK_REG` 常量拼注册行。
+//  2. 副本里 scripts/unit/ 与 suites 清单必须严格一致：新增域要同时登记进副本的域清单。
+//  3. 池入口必须选两个域：selectedSuites 只有 1 个时协调器走进程内 import，压根不进 worker 池。
+const CHECK_REG = "await check(";
+const UNSETTLED_POOL_DOMAIN = "zz-unsettled-pool";
+
+/** 拼一条夹具注册语句（行首是 CHECK_REG，写进副本后就是行首 `await check(`，按原契约计数）。 */
+const fixtureCheck = (name, body) => `${CHECK_REG}"${name}", () => {\n${body}\n});\n`;
+
+/** 拼一条「1s 后抛错、不 await」的夹具用例：行首是 void，既不计入注册条数，又已启动。 */
+const fixtureVoid = (name) => `void check("${name}", async () => {\n\tawait new Promise((resolve) => setTimeout(resolve, 1000));\n\tthrow new Error("${name}：这条不该被判绿");\n});\n`;
+
+/** 造「照抄 scripts/」的最小工程副本，把这些域的内容换掉，新增域同时登记进副本的域清单。 */
+async function buildUnsettledSandbox(injections) {
+	const { cpSync, mkdtempSync, symlinkSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { resolveNodeModulesDir } = await import("./lib/build-cache.mjs");
+	const sandbox = mkdtempSync(join(tmpdir(), "steward-unit-unsettled-"));
+	const proj = join(sandbox, "proj");
+	cpSync(join(root, "scripts"), join(proj, "scripts"), { recursive: true });
+	cpSync(join(root, "package.json"), join(proj, "package.json"));
+	// 复用本仓 node_modules（只读软链）：不复制依赖树、不装包。
+	symlinkSync(resolveNodeModulesDir(root), join(proj, "node_modules"), "dir");
+	let extraDomains = "";
+	for (const [domain, source] of Object.entries(injections)) {
+		writeFileSync(join(proj, "scripts", "unit", domain), source, "utf8");
+		if (domain !== "fault.mjs") extraDomains += `\t"${domain}",\n`;
+	}
+	if (extraDomains) {
+		const runnerPath = join(proj, "scripts", "unit.mjs");
+		const runnerSrc = readFileSync(runnerPath, "utf8");
+		const anchor = '\t"token-trace.mjs",\n];';
+		assert(runnerSrc.includes(anchor), "域清单锚点变了，新增域无法登记");
+		writeFileSync(runnerPath, runnerSrc.replace(anchor, `\t"token-trace.mjs",\n${extraDomains}];`), "utf8");
+	}
+	return { sandbox, proj };
+}
+
+/** 在副本工程里跑一次真 CLI（单域/串行/真进程池），返回退出码与合并输出。 */
+async function runUnsettledCli(proj, args, buildDir) {
+	const { spawnSync } = await import("node:child_process");
+	const { join } = await import("node:path");
+	const env = { ...process.env, STEWARD_UNIT_BUILD: buildDir };
+	delete env.PI_UNIT_VERBOSE;
+	delete env.PI_UNIT_JOBS;
+	const res = spawnSync(process.execPath, [join(proj, "scripts", "unit.mjs"), "--skip-build", ...args], {
+		cwd: proj,
+		env,
+		encoding: "utf8",
+		timeout: 120_000,
+		killSignal: "SIGKILL",
+	});
+	return { status: res.status, signal: res.signal, out: `${res.stdout ?? ""}${res.stderr ?? ""}` };
+}
+
+await check("unit runner：已启动但未完成的用例不会被算成全量通过（单域/串行/并行池三条入口）", async () => {
+	const { rmSync } = await import("node:fs");
+	const { buildDir } = await import("./lib/context.mjs");
+	const header = 'import { assert, check } from "./lib/context.mjs";\n';
+	// 基准：两条正常 await，失败那条照原契约报 FAIL 并 exit 1。
+	const normalFixture = `${header}${fixtureCheck("夹具：正常通过", '\tassert(true, "夹具：正常通过");')}\n${fixtureCheck("夹具：正常失败", '\tassert(false, "夹具：正常失败（按 await 基准应当报错）");')}`;
+	// 假绿：一条正常 await 通过 + 一条 1s 后抛错却写成 void（不结算）。
+	// 静态注册只数到 1 条，实际记账也是 1 条，旧 runner 因此判成「全部通过」。
+	const fakeGreenFixture = `${header}${fixtureCheck("夹具：正常通过", '\tassert(true, "夹具：正常通过");')}\n${fixtureVoid("夹具：未结算")}`;
+	// 池入口的第二个域：把 selectedSuites 撑到 2，逼协调器真起 worker 池。
+	const poolFixture = `${header}${fixtureCheck("夹具：池域通过", '\tassert(true, "夹具：池域通过");')}`;
+	// 同名两条一起不结算：收口计数必须按 id 算成 2，不能被名字去重抹成 1。
+	const dupFixture = `${header}${fixtureCheck("夹具：正常通过", '\tassert(true, "夹具：正常通过");')}\n${fixtureVoid("夹具：未结算（同名）")}${fixtureVoid("夹具：未结算（同名）")}`;
+	const base = await buildUnsettledSandbox({ "fault.mjs": normalFixture });
+	const fakeGreen = await buildUnsettledSandbox({ "fault.mjs": fakeGreenFixture, [`${UNSETTLED_POOL_DOMAIN}.mjs`]: poolFixture });
+	const dupSame = await buildUnsettledSandbox({ "fault.mjs": dupFixture });
+	// 跨域同名：两个域各一条同名未结算，池里必须仍报 2 条。
+	const dupPool = await buildUnsettledSandbox({
+		"fault.mjs": `${header}${fixtureCheck("夹具：正常通过", '\tassert(true, "夹具：正常通过");')}\n${fixtureVoid("夹具：未结算（跨域同名）")}`,
+		[`${UNSETTLED_POOL_DOMAIN}.mjs`]: `${header}${fixtureCheck("夹具：池域通过", '\tassert(true, "夹具：池域通过");')}\n${fixtureVoid("夹具：未结算（跨域同名）")}`,
+	});
+	try {
+		// 基准：正常 await 的失败照原契约判红，且新对账不得误报「未结算」。
+		const baseline = await runUnsettledCli(base.proj, ["--serial", "fault"], buildDir);
+		assert(baseline.status === 1, `正常 await 的失败仍应以 1 退出：status=${baseline.status} signal=${baseline.signal} out=${baseline.out}`);
+		assert(baseline.out.includes("FAIL  夹具：正常失败"), `正常失败应按原契约点名：${baseline.out}`);
+		assert(!baseline.out.includes("已启动但未结算"), `没有未结算用例时不得误报未结算：${baseline.out}`);
+		// 假绿：同一条夹具换成 void check，三条入口都必须判红并点名，且不得靠「条数对不上」蒙对。
+		for (const [label, args] of [
+			["单域", ["fault"]],
+			["串行", ["--serial", "fault"]],
+			["并行池", ["-j", "2", "fault", UNSETTLED_POOL_DOMAIN]],
+		]) {
+			const res = await runUnsettledCli(fakeGreen.proj, args, buildDir);
+			assert(
+				res.signal === null && res.status === 1,
+				`${label}：已启动但未结算必须以 1 退出而不是被外层超时杀掉：status=${res.status} signal=${res.signal} out=${res.out}`,
+			);
+			assert(res.out.includes("已启动但未结算"), `${label}：必须给出未结算的可见诊断：${res.out}`);
+			assert(res.out.includes("夹具：未结算"), `${label}：诊断要点名到底哪条没结算：${res.out}`);
+			assert(!res.out.includes("全部通过"), `${label}：未结算不得被算成「全部通过」：${res.out}`);
+			assert(!res.out.includes("条数对不上"), `${label}：判红只能来自未结算对账，不能靠静态条数差蒙对：${res.out}`);
+			assert(res.out.includes("1 项未结算"), `${label}：单条未结算应准确计成 1 项：${res.out}`);
+			// 池入口必须真起 worker 池：selectedSuites 只有 1 个时协调器走进程内 import，不进池。
+			if (label === "并行池") assert(res.out.includes("2 个域"), `${label}：必须选两个域真走进进程池：${res.out}`);
+		}
+		// 同域同名两条：按名字做集合会退化成 1，按 id 判差才是 2。
+		const same = await runUnsettledCli(dupSame.proj, ["--serial", "fault"], buildDir);
+		assert(same.signal === null && same.status === 1, `同域同名：必须以 1 退出：status=${same.status} signal=${same.signal} out=${same.out}`);
+		assert(same.out.includes("2 项未结算"), `同域同名两条未结算必须计成 2 项而不是被名字去重：${same.out}`);
+		assert(
+			same.out.split("夹具：未结算（同名）").length - 1 === 2,
+			`同域同名两条应各占一行诊断：${same.out}`,
+		);
+		// 跨域同名两条（并行池）：worker 各自的 id 序列会撞号，合并键必须带上域。
+		const cross = await runUnsettledCli(dupPool.proj, ["-j", "2", "fault", UNSETTLED_POOL_DOMAIN], buildDir);
+		assert(cross.signal === null && cross.status === 1, `跨域同名：必须以 1 退出：status=${cross.status} signal=${cross.signal} out=${cross.out}`);
+		assert(cross.out.includes("2 项未结算"), `跨域同名两条未结算必须计成 2 项：${cross.out}`);
+		assert(
+			cross.out.split("夹具：未结算（跨域同名）").length - 1 === 2,
+			`跨域同名两条应各占一行诊断：${cross.out}`,
+		);
+	} finally {
+		for (const box of [base, fakeGreen, dupSame, dupPool]) rmSync(box.sandbox, { recursive: true, force: true });
+	}
+});
