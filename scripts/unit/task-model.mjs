@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import {
 	loadTeam,
 	root,
 	saveTeam,
+	skip,
 	stewardPaths,
 	writeBoard,
 } from "./lib/context.mjs";
@@ -509,7 +510,40 @@ await check("task-model/fallback：成员未调 report(done) 结束回合时自�
 	}
 });
 
+/**
+ * 本机 Node 是否在**编译期**就关掉了 TypeScript 擦除（Debian/Ubuntu 仓库的 `/usr/bin/node` 即如此，
+ * 强行 `--experimental-strip-types` 也只会抛 `ERR_NO_TYPESCRIPT`）。
+ *
+ * 只看构建期的 `node_use_amaro`，**不能**用 `process.features.typescript`：官方 Node 父进程带
+ * `--no-experimental-strip-types` 时它是 `false`，但测试子进程显式加标志仍能直跑 `.ts`，按它判
+ * 会把正常环境误报成跳过（静默假绿）。
+ *
+ * 返回 `undefined` 表示「没证据判成不支持」（照常跑断言），否则返回给用户看的跳过原因。
+ * 构建字段缺失时退回一次最小子进程探针，且必须**两条同时成立**才算证据：探针非零退出 + Node
+ * 自己的整行 `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`。
+ * 只看 stderr 里有没有 `[ERR_NO_TYPESCRIPT]` 这个片段不行：成功子进程的启动提示、路径、或夹具
+ * 自己的 `test harness: [ERR_NO_TYPESCRIPT] ignored` 都能把整条用例静默跳过（假绿）。
+ */
+function typeScriptStripUnsupported() {
+	const amaro = process.config?.variables?.["node_use_amaro"];
+	if (amaro === true) return undefined;
+	if (amaro === false) return "编译期未启用 TypeScript 擦除（node_use_amaro=false）";
+	const probe = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "-e", "const answer: number = 1;"], {
+		encoding: "utf8",
+		timeout: 15_000,
+	});
+	// status 为 null（被信号打断/超时）说明不是「缺擦除能力」，不拿它当跳过理由。
+	if (probe.status === null || probe.status === 0) return undefined;
+	// 认 Node 的**完整报错行**：发行版 v22.22.1 实测为
+	// `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`。
+	if (!/^Error \[ERR_NO_TYPESCRIPT\]: Node\.js is not compiled with TypeScript support$/m.test(probe.stderr ?? "")) return undefined;
+	return `构建字段 node_use_amaro 缺失，且子进程以 exit=${probe.status} 报 Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`;
+}
+
 await check("task-model/rack-strip-types：src/rack/rack.ts 在 Node --experimental-strip-types 模式下能直接启动并应答 hello", async () => {
+	// 发行版 Node 没有擦除能力：这不是回归，环境就直跑不了，正式计跳过而不是让整个域红。
+	const unsupportedReason = typeScriptStripUnsupported();
+	if (unsupportedReason) skip(`本机 Node ${process.version} ${unsupportedReason}，直跑源码 rack 必然失败`);
 	const child = spawn(
 		process.execPath,
 		["--experimental-strip-types", "--no-warnings", join(root, "src/rack/rack.ts")],
