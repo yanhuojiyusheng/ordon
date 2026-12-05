@@ -524,14 +524,9 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 	};
 }
 
-function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
-	if (!existsSync(filePath)) return;
-	let raw = "";
-	try {
-		raw = readFileSync(filePath, "utf8");
-	} catch {
-		return;
-	}
+/** 解析一份追踪文件的原始文本（坏行/截断半行跳过，保留顺序）。 */
+function parseTraceText(raw: string): TokenTraceRecord[] {
+	const out: TokenTraceRecord[] = [];
 	for (const line of raw.split(/\r?\n/)) {
 		const trimmed = line.trim();
 		if (!trimmed) continue;
@@ -542,6 +537,132 @@ function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
 			// 跳过损坏或截断的半行 JSON。
 		}
 	}
+	return out;
+}
+
+/**
+ * 单份追踪文件的解析结果缓存条目：身份+版本指纹 + 已解析记录。
+ *
+ * 指纹取 `ino + mtimeMs + ctimeMs + size`：同 inode 原地改写会同时改 mtime/ctime，
+ * 轮转（rename）换 inode，追加改 size，任何一项变化都让指纹失配，因而绝不会拿旧解析结果
+ * 冒充新内容——缓存只在「指纹逐项完全一致」时复用。
+ */
+interface TraceFileCache {
+	key: string;
+	/** 缓存时该文件的实际字节数（= 读到内容的长度），用于驻留字节上限统计。 */
+	bytes: number;
+	records: TokenTraceRecord[];
+}
+
+/** 缓存按文件绝对路径索引：不同团队/自定义追踪路径各自独立，切路径不会串味。 */
+const traceFileCache = new Map<string, TraceFileCache>();
+/** 条目数上限：正常只有主文件与 `.1` 两个路径，多团队/自定义路径也不会无界增长。 */
+const TRACE_FILE_CACHE_MAX_ENTRIES = 32;
+/** 驻留字节上限（按被缓存的源文件字节数计）：4.4MB~22MB 量级的两代夹具也稳稳装得下。 */
+const TRACE_FILE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+let traceFileCacheBytes = 0;
+
+/** 文件指纹：`ino:mtimeMs:ctimeMs:size`；stat 失败返回 `undefined`（等价旧实现的「读不到」）。 */
+function traceFingerprint(filePath: string): { key: string; size: number } | undefined {
+	try {
+		const stat = statSync(filePath);
+		return { key: `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`, size: stat.size };
+	} catch {
+		return undefined;
+	}
+}
+
+/** 丢弃单份文件的缓存条目（释放其驻留字节配额）。 */
+function forgetTraceFile(filePath: string): void {
+	const entry = traceFileCache.get(filePath);
+	if (!entry) return;
+	traceFileCache.delete(filePath);
+	traceFileCacheBytes -= entry.bytes;
+}
+
+/** 写入（或重建）缓存条目：先按条目数与驻留字节上限淘汰最早插入的条目。 */
+function rememberTraceFile(filePath: string, entry: TraceFileCache): void {
+	forgetTraceFile(filePath);
+	traceFileCache.set(filePath, entry);
+	traceFileCacheBytes += entry.bytes;
+	while (traceFileCache.size > TRACE_FILE_CACHE_MAX_ENTRIES || traceFileCacheBytes > TRACE_FILE_CACHE_MAX_BYTES) {
+		const oldest = traceFileCache.keys().next();
+		if (oldest.done) break;
+		forgetTraceFile(oldest.value);
+	}
+}
+
+/**
+ * 深拷贝一条记录给调用方：命中缓存时绝不能把缓存里的同一批对象交出去，否则调用方
+ * （或报表渲染）就地改写 `agent.name`、`usage` 之类字段会把缓存写脏，下一次命中就返回被改过的值。
+ * 记录是纯 JSON 树，逐层新建对象/数组即可，代价远低于整份重读重解。
+ */
+function cloneTraceRecord(r: TokenTraceRecord): TokenTraceRecord {
+	return {
+		...r,
+		agent: { ...r.agent },
+		...(r.model ? { model: { ...r.model } } : {}),
+		trigger: { ...r.trigger },
+		action: {
+			...r.action,
+			toolCalls: r.action.toolCalls.map((tc) => ({ ...tc })),
+		},
+		usage: {
+			...r.usage,
+			...(r.usage.costBreakdown ? { costBreakdown: { ...r.usage.costBreakdown } } : {}),
+		},
+		...(r.cache ? { cache: { ...r.cache } } : {}),
+		compression: {
+			...r.compression,
+			...(r.compression.tools ? { tools: [...r.compression.tools] } : {}),
+		},
+	};
+}
+
+/**
+ * 读取单份追踪文件：指纹与缓存条目逐项一致才复用上次解析结果，否则整份重读重解析。
+ *
+ * 三条硬约束（都是为了让缓存「在观测上等同于没缓存」）：
+ * - 只有 `ino + mtime + ctime + size` 完全一致才复用；追加改 size、同 inode 改写改 mtime/ctime、
+ *   轮转 rename 换 inode，都会失配而重新解析，因此新记录下一次刷新必然可见；
+ * - 不做任何「增量续读/末行锚点」：只要指纹变了就整份重读，绝不可能把新增片段拼到旧记录上；
+ * - 挂缓存前后各取一次指纹，要求两次指纹完全一致且 `size` 等于实际读到的字节数，否则丢弃条目
+ *   不挂缓存（防止读取窗口内被轮转/改写时把旧数据挂到新签名）。读失败与坏行容错语义不变。
+ *
+ * 命中缓存时直接交回缓存条目内的对象，深拷贝隔离统一在 `readTokenTrace` 的唯一出口做。
+ */
+function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
+	// 缓存键取绝对路径：自定义 `PI_STEWARD_TOKEN_TRACE` 可能是相对路径，同一文件换个 cwd 写法也不串味。
+	const cacheKey = resolve(filePath);
+	if (!existsSync(filePath)) {
+		forgetTraceFile(cacheKey);
+		return;
+	}
+	const before = traceFingerprint(filePath);
+	if (!before) return;
+	const cached = traceFileCache.get(cacheKey);
+	if (cached && cached.key === before.key) {
+		// 逐条 push（不用 `out.push(...cached.records)`）：十几万条时展开参数会撞 V8 的实参上限而抛 RangeError。
+		// 这里交出的仍是缓存条目内的同一批对象，深拷贝隔离统一在 `readTokenTrace` 唯一出口做。
+		for (const r of cached.records) out.push(r);
+		return;
+	}
+	forgetTraceFile(cacheKey);
+	if (before.size === 0) return;
+	let buffer: Buffer;
+	try {
+		buffer = readFileSync(filePath);
+	} catch {
+		return;
+	}
+	const records = parseTraceText(buffer.toString("utf8"));
+	// 读取后必须与读取前指纹完全一致、且体积等于实际读到的字节数，这份解析结果才配挂缓存。
+	const after = traceFingerprint(filePath);
+	if (after && after.key === before.key && after.size === buffer.length) {
+		rememberTraceFile(cacheKey, { key: after.key, bytes: buffer.length, records });
+	}
+	// 逐条 push 避开实参上限；深拷贝隔离在 `readTokenTrace` 出口统一做。
+	for (const r of records) out.push(r);
 }
 
 /**
@@ -557,7 +678,14 @@ function readTraceGeneration(filePath: string, rotatedPath: string, includeRotat
 	return out;
 }
 
-/** 读取已落盘的回合级追踪记录（默认合并 `.1` 轮转备份并按时间顺序返回）。 */
+/**
+ * 读取已落盘的回合级追踪记录（默认合并 `.1` 轮转备份并按时间顺序返回）。
+ *
+ * 性能：`/steward cost` 每帧刷新都会调到这里，原实现每次都把整份历史（可能 4~22MB）读进来重新解析。
+ * 现在单份文件经 `readTraceFile` 按身份+版本指纹缓存解析结果，指纹未变时只做一次 stat；
+ * 指纹有任何变化（追改、同 inode 改写、轮转换 inode）一律整份重读重解析，绝不增量拼接。
+ * 对外语义不变：返回值、顺序、`limit` 截取口径与锁/退化路径都与旧实现一致。
+ */
 export function readTokenTrace(
 	paths: Pick<StewardPaths, "tokenTrace">,
 	opts: { env?: NodeJS.ProcessEnv; includeRotated?: boolean; limit?: number } & TraceLockOptions = {},
@@ -586,10 +714,13 @@ export function readTokenTrace(
 		out = collect();
 	}
 	out ??= readTraceGeneration(file, rotated, includeRotated);
-	if (opts.limit !== undefined && opts.limit > 0 && out.length > opts.limit) {
-		return out.slice(-opts.limit);
-	}
-	return out;
+	// 唯一隔离出口：先把选定代与 `limit` 算定，再把交付的每一条深拷贝出去（逐条循环，不展开）。
+	// 缓存条目内的对象永远不会被调用方拿到，任意改写（含跨代、带 limit 的重复读取）都不会回写缓存。
+	const selected =
+		opts.limit !== undefined && opts.limit > 0 && out.length > opts.limit ? out.slice(-opts.limit) : out;
+	const delivered: TokenTraceRecord[] = [];
+	for (const r of selected) delivered.push(cloneTraceRecord(r));
+	return delivered;
 }
 
 function modelLabelOf(record: TokenTraceRecord): string | undefined {

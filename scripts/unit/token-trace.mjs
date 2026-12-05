@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert, check, freshProject, hireMembers, load, loadTeam, saveTeam, StewardRuntime, waitForChildFile } from "./lib/context.mjs";
@@ -980,4 +980,212 @@ await check("token-trace：锁忙时读取只给单一代快照，锁不可写�
 		`锁不可写时应无锁整段读取 [1,2,3]，实际 ts=${JSON.stringify(unlockable.map((r) => r.ts))}`,
 	);
 	rmSync(lockPath, { recursive: true, force: true });
+});
+
+/** 冷读基准：直接按磁盘原文解析出 ts 序列，完全不经过被测模块的解析缓存。 */
+const diskTs = (paths, includeRotated = true) => {
+	const collect = (file) => {
+		if (!existsSync(file)) return [];
+		return readFileSync(file, "utf8")
+			.split(/\r?\n/)
+			.filter((line) => line.trim())
+			.flatMap((line) => {
+				try {
+					return [JSON.parse(line).ts];
+				} catch {
+					return [];
+				}
+			});
+	};
+	return [...(includeRotated ? collect(`${paths.tokenTrace}.1`) : []), ...collect(paths.tokenTrace)];
+};
+const hotTs = (paths, opts = {}) =>
+	readTokenTrace(paths, { env: {}, ...opts })
+		.map((r) => r.ts)
+		.join(",");
+const writeRows = (file, rows) => writeFileSync(file, `${rows.map((ts) => JSON.stringify(traceRecord(ts))).join("\n")}\n`, "utf8");
+
+await check("token-trace：解析缓存只在身份+版本指纹完全一致时复用，同 inode 改写一律整份重解", () => {
+	// 热读窗口里用磁盘原文解析结果作为「冷读」基准：缓存只要能改变观测结果，这里就会不等。
+	const coldAssert = (paths, label, includeRotated = false) => {
+		// 第三参必须同时喂给热读与冷读两侧；只传冷读会让「两代」场景下热读只读主文件而误判。
+		const hot = hotTs(paths, { includeRotated });
+		const cold = diskTs(paths, includeRotated).join(",");
+		assert(hot === cold, `${label}：热读必须等于冷读，hot=${hot} cold=${cold}`);
+		return hot;
+	};
+
+	// A) 退回场景：先读 [1,2]，同 inode 原地重写成 [9,2,3]。旧末行 2 与偏移都没变，
+	//    首版「末行锚点续读尾巴」会误返 [1,2,3]，这里必须返回 [9,2,3]。
+	const a = freshProject("trace-cache-rewrite-inplace");
+	mkdirSync(join(a.dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(a.paths.tokenTrace, [1, 2]);
+	const inoA = statSync(a.paths.tokenTrace).ino;
+	assert(hotTs(a.paths) === "1,2", `首读应为 [1,2]，实际 ${hotTs(a.paths)}`);
+	writeRows(a.paths.tokenTrace, [9, 2, 3]);
+	assert(statSync(a.paths.tokenTrace).ino === inoA, "夹具要求原地改写（同 inode）");
+	assert(statSync(a.paths.tokenTrace).size > 0, "改写后体积应大于 0");
+	assert(coldAssert(a.paths, "同 inode 尾行不变改写") === "9,2,3", "同 inode 改写必须整份重解");
+
+	// B) 首末行位置不变、只改中间行且体积变大：[1,2,3] → [1,9,3,4]。
+	//    旧末行 3 与偏移不变，任何「首末行哨兵」都会误返 [1,2,3,4]。
+	const b = freshProject("trace-cache-rewrite-middle");
+	mkdirSync(join(b.dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(b.paths.tokenTrace, [1, 2, 3]);
+	const inoB = statSync(b.paths.tokenTrace).ino;
+	assert(hotTs(b.paths) === "1,2,3", `首读应为 [1,2,3]，实际 ${hotTs(b.paths)}`);
+	writeRows(b.paths.tokenTrace, [1, 9, 3, 4]);
+	assert(statSync(b.paths.tokenTrace).ino === inoB, "夹具要求原地改写（同 inode）");
+	assert(coldAssert(b.paths, "同 inode 中间行改写") === "1,9,3,4", "中间行改写必须整份重解");
+
+	// C) 同 inode 同体积改写：体积没变，只能靠 mtime/ctime 指纹失配重解。
+	const c = freshProject("trace-cache-same-size");
+	mkdirSync(join(c.dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(c.paths.tokenTrace, [20, 21, 22]);
+	const inoCs = statSync(c.paths.tokenTrace).ino;
+	const sizeCs = statSync(c.paths.tokenTrace).size;
+	assert(hotTs(c.paths) === "20,21,22", `首读应为 [20,21,22]，实际 ${hotTs(c.paths)}`);
+	writeRows(c.paths.tokenTrace, [30, 31, 32]);
+	const later = new Date(Date.now() + 1000);
+	utimesSync(c.paths.tokenTrace, later, later); // 拉开 mtime，避免快速连续写落入同一毫秒
+	assert(statSync(c.paths.tokenTrace).ino === inoCs, "夹具要求同 inode");
+	assert(statSync(c.paths.tokenTrace).size === sizeCs, "夹具要求同体积");
+	assert(coldAssert(c.paths, "同 inode 同体积改写") === "30,31,32", "同体积改写必须整份重解");
+
+	// D) 原地截断（同 inode 变小）：不得保留旧记录。
+	const d = freshProject("trace-cache-truncate");
+	mkdirSync(join(d.dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(d.paths.tokenTrace, [40, 41, 42, 43]);
+	assert(hotTs(d.paths) === "40,41,42,43", `首读应为 4 条，实际 ${hotTs(d.paths)}`);
+	writeRows(d.paths.tokenTrace, [44]);
+	assert(coldAssert(d.paths, "原地截断") === "44", "截断后必须只返回剩余记录");
+});
+
+await check("token-trace：缓存不得吞掉追加/轮转/坏行补全，也不得跨路径串味", () => {
+	// 1) 追加后下一次读取必须立刻可见。
+	const e = freshProject("trace-cache-append");
+	mkdirSync(join(e.dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(e.paths.tokenTrace, [1, 2]);
+	assert(hotTs(e.paths) === "1,2");
+	appendFileSync(e.paths.tokenTrace, `${JSON.stringify(traceRecord(3))}\n`, "utf8");
+	assert(hotTs(e.paths) === "1,2,3", `追加后必须立刻可见，实际 ${hotTs(e.paths)}`);
+	// limit 口径不变：仍取最后 N 条。
+	assert(hotTs(e.paths, { limit: 2 }) === "2,3", `limit=2 应取最后两条，实际 ${hotTs(e.paths, { limit: 2 })}`);
+	// 缓存命中不得改变汇总口径。
+	assert(
+		summarizeTokenTrace(readTokenTrace(e.paths, { env: {} })).totals.records === 3,
+		"缓存命中后汇总条数必须仍为 3",
+	);
+
+	// 2) 坏半行跳过；补全成合法整行后必须被读到，且不重复既有记录。
+	appendFileSync(e.paths.tokenTrace, '{"version":1,"kind":"turn"', "utf8"); // 截断且无换行
+	assert(hotTs(e.paths) === "1,2,3", `坏半行只应被跳过，实际 ${hotTs(e.paths)}`);
+	appendFileSync(e.paths.tokenTrace, ',"ts":9}\n', "utf8"); // 仍是缺字段的坏行
+	assert(hotTs(e.paths) === "1,2,3", `补全后仍不合法，应继续保持 3 条，实际 ${hotTs(e.paths)}`);
+	appendFileSync(e.paths.tokenTrace, `${JSON.stringify(traceRecord(4))}\n`, "utf8");
+	assert(hotTs(e.paths) === "1,2,3,4", `坏行之后的正常记录必须可见，实际 ${hotTs(e.paths)}`);
+
+	// 3) 轮转换 inode：`.1` 换成旧主文件、主文件重建，缓存必须跟着换。
+	const f = freshProject("trace-cache-rotate");
+	mkdirSync(join(f.dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(`${f.paths.tokenTrace}.1`, [1, 2]);
+	writeRows(f.paths.tokenTrace, [3, 4, 5]);
+	assert(hotTs(f.paths) === "1,2,3,4,5", `两代合并应为 [1..5]，实际 ${hotTs(f.paths)}`);
+	renameSync(f.paths.tokenTrace, `${f.paths.tokenTrace}.1`);
+	writeRows(f.paths.tokenTrace, [8]);
+	assert(hotTs(f.paths) === "3,4,5,8", `轮转后必须按新两代合并，实际 ${hotTs(f.paths)}`);
+	assert(hotTs(f.paths) === diskTs(f.paths).join(","), "轮转后热读必须等于冷读");
+
+	// 4) 缺 `.1`：只读主文件，不得因缓存残留返回轮转前的旧记录。
+	rmSync(`${f.paths.tokenTrace}.1`, { force: true });
+	assert(hotTs(f.paths) === "8", `缺 .1 时只应返回主文件，实际 ${hotTs(f.paths)}`);
+
+	// 5) 切路径不串味：两条不同追踪路径各自独立，交替读取互不影响。
+	const g1 = freshProject("trace-cache-switch-a");
+	const g2 = freshProject("trace-cache-switch-b");
+	mkdirSync(join(g1.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(g2.dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(g1.paths.tokenTrace, [61]);
+	writeRows(g2.paths.tokenTrace, [62, 63]);
+	assert(hotTs(g1.paths) === "61" && hotTs(g2.paths) === "62,63", "两步首读应各自正确");
+	writeRows(g2.paths.tokenTrace, [64]);
+	assert(hotTs(g1.paths) === "61", `切回第一路径不得串味，实际 ${hotTs(g1.paths)}`);
+	assert(hotTs(g2.paths) === "64", `第二路径改写必须自己重解，实际 ${hotTs(g2.paths)}`);
+});
+
+await check("token-trace：多路径交错读取下缓存淘汰不影响正确性（条目上限有界）", () => {
+	// 条目上限 32：造 40 条不同路径，读完后回读最早的几条，必须仍按各自文件内容返回。
+	const projects = [];
+	for (let i = 0; i < 40; i += 1) {
+		const p = freshProject(`trace-cache-many-${i}`);
+		mkdirSync(join(p.dir, ".pi/steward/logs"), { recursive: true });
+		writeRows(p.paths.tokenTrace, [1000 + i]);
+		assert(hotTs(p.paths) === String(1000 + i), `路径 ${i} 首读应正确`);
+		projects.push(p);
+	}
+	assert(hotTs(projects[0].paths) === "1000", "被淘汰的最早条目回读必须仍返回自身内容");
+	assert(hotTs(projects[39].paths) === "1039", "最后一条路径必须仍正确");
+});
+
+await check("token-trace：返回值相互独立，调用方改写不得回写缓存与他人的返回值", () => {
+	const { dir, paths } = freshProject("trace-cache-isolation");
+	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+	writeRows(paths.tokenTrace, [1, 2, 3]);
+
+	const first = readTokenTrace(paths, { env: {} });
+	assert(first.map((r) => r.agent.name).join(",") === "w1,w1,w1", `首读代号应为 w1，实际 ${first.map((r) => r.agent.name)}`);
+	// 调用方就地改写第一轮返回的对象（含嵌套的 agent / toolCalls / usage）。
+	for (const r of first) {
+		r.agent.name = "tampered";
+		r.usage.input = 999;
+		r.action.toolCalls.push({ name: "injected", argsChars: 1 });
+	}
+	assert(first[0].agent.name === "tampered", "就地改写应作用在调用方那份对象上");
+
+	const second = readTokenTrace(paths, { env: {} });
+	assert(
+		second.map((r) => r.agent.name).join(",") === "w1,w1,w1",
+		`第二轮必须返回缓存原文，实际 ${second.map((r) => r.agent.name)}`,
+	);
+	assert(second.every((r) => r.usage.input === 10), "第二轮 usage 不得被第一轮改写污染");
+	assert(
+		second.every((r) => r.action.toolCalls.length === 0),
+		`第二轮 toolCalls 不得被第一轮追加污染，实际 ${JSON.stringify(second[0].action.toolCalls)}`,
+	);
+	// 两轮必须是不同对象（否则第二轮的改写会串回第一轮与缓存）。
+	assert(second[0] !== first[0], "命中缓存必须返回新对象，不得共享同一对象引用");
+	assert(second[0].agent !== first[0].agent, "嵌套 agent 也必须是新对象");
+
+	// 第三次再改，第四次仍应干净：任何次数都不能把缓存写脏。
+	second[0].agent.name = "tampered-again";
+	assert(
+		readTokenTrace(paths, { env: {} })[0].agent.name === "w1",
+		"任意轮次的改写都不得回写缓存",
+	);
+});
+
+await check("token-trace：单代 15 万条合法记录读取不抛（避免展开参数上限）", () => {
+	const { dir, paths } = freshProject("trace-cache-huge");
+	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+	// 15 万条合法短行（仅 version/kind/ts/agent.name，约 65B/行，合计约 9.3MB）：
+	// 旧实现的 `out.push(...records)` 正是十几万条量级上撞 V8 实参上限而抛 RangeError。
+	const ROWS = 150_000;
+	const baseTs = 100_000_000;
+	const line = (ts) => `{"version":1,"kind":"turn","ts":${ts},"agent":{"name":"w1"}}`;
+	const lines = [];
+	for (let i = 1; i <= ROWS; i += 1) lines.push(line(baseTs + i));
+	writeFileSync(paths.tokenTrace, `${lines.join("\n")}\n`, "utf8");
+	assert(
+		Math.abs(statSync(paths.tokenTrace).size / 1048576 - 9.3) < 0.3,
+		`夹具体积应约 9.3MB，实际 ${(statSync(paths.tokenTrace).size / 1048576).toFixed(2)}MB`,
+	);
+
+	const cold = readTokenTrace(paths, { env: {} });
+	assert(cold.length === ROWS, `冷读条数应为 ${ROWS}，实际 ${cold.length}`);
+	assert(cold.at(-1)?.ts === baseTs + ROWS, "冷读必须读到末条");
+	const hot = readTokenTrace(paths, { env: {} });
+	assert(hot.length === ROWS, `缓存命中条数应为 ${ROWS}，实际 ${hot.length}`);
+	assert(hot.at(-1)?.ts === baseTs + ROWS, "缓存命中必须读到末条");
+	// 聚合也要在大规模记录上跑通（summarize 逐条遍历，不展开）。
+	assert(summarizeTokenTrace(hot).totals.turns === ROWS, "大规模记录聚合条数必须正确");
 });
