@@ -18,7 +18,7 @@ import type {
 const MAX_MESSAGES = 500;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
-/** 气泡寿命：箭头飞行期间先不弹（见 render），抵达后还能停留约 3 秒。 */
+/** 气泡过期时间：起点 + 4.8 秒（入账 ts 或按 `r` 重放的 now）；`motion: on` 时目标处于起飞/飞行阶段不画（见 render），单条即时消息抵达后约可见 3.1～4.0 秒；后到消息覆盖同一卡片气泡并重设过期；`motion: off` 不飞箭头，总按过期时间画；关闭视图不清空气泡。 */
 const BUBBLE_TTL_MS = 4_800;
 const BUBBLE_TEXT_MAX_COLS = 420;
 const ACTIVITY_BUCKETS = 12;
@@ -638,7 +638,7 @@ export class ViewFeed {
 		return this.messages.slice();
 	}
 
-	/** 重放一条历史消息时同步点亮目标卡片的约 3 秒整卡消息覆盖。 */
+	/** 重放一条历史消息时同步点亮目标卡片气泡，并从按下这一刻重新计算过期时间（起点 + 4.8 秒），与它是否仍在旧有效期内无关。 */
 	triggerBubble(msg: ViewMessage, now = Date.now()): void {
 		const text = msg.detail ?? msg.summary;
 		this.bubbles.set(msg.to, {

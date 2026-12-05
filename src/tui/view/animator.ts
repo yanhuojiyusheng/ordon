@@ -89,7 +89,7 @@ export class MessageAnimator {
 	/** 入队一条新消息（支持 300ms 合并）。 */
 	enqueue(msg: ViewMessage, now = Date.now(), pathLengthHint = 40): void {
 		const t = this.clock(now);
-		// 先尝试与同收发方、同类型的近期动画合并。
+		// 先尝试合并进活跃箭头：同收发方、同类型且距该箭头上次合并 ≤ 300ms；只更新正文与计数，起点不动，排队中的不参与合并。
 		for (const item of this.active) {
 			if (
 				item.msg.from === msg.from &&

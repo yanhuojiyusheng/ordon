@@ -73,7 +73,7 @@ export function renderViewToCanvas(
 	}
 	const allDeptNames = snapshot.departments.map((d) => d.name).filter(Boolean);
 
-	// 收集起飞高亮与抵达闪烁的目标集合；飞行途中的目标先不弹消息气泡，等箭头抵达再弹。
+	// 收集起飞高亮与抵达闪烁的目标集合；通过过滤的箭头目标处于起飞/飞行阶段时先不画气泡（实时与 `r` 重放同一条动画路径），抵达后再画。
 	const glowingIds = new Set<string>();
 	const flashingIds = new Set<string>();
 	const inFlightTargets = new Set<string>();
@@ -407,7 +407,7 @@ function wrapDisplayLines(text: string, width: number, maxRows: number, ascii: b
 	return out;
 }
 
-/** 收到消息后的约 3 秒内，暂时借用目标卡片整个内部区域展示消息来源、类型与折行正文。 */
+/** 在气泡有效期内暂时借用目标卡片内部区域展示消息来源、类型与折行正文；正文超出卡片内宽或可用行数就截断。 */
 function drawCardMessageOverlay(
 	canvas: Canvas,
 	x: number,
