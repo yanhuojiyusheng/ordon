@@ -1516,21 +1516,28 @@ def retention_checks(expect, work: str) -> None:
         keep_dir: str | None = None,
         drive_impl=fake_drive,
         api_key: str = secret,
+        capture: list[str] | None = None,
+        pin_keep: bool | None = None,
     ) -> tuple[int, str, str]:
         base = os.path.join(root, tag) if keep_dir is None else keep_dir
         artifacts = os.path.join(root, f"{tag}-artifacts")
         environment = {"OPENAI_API_KEY": api_key, "STEWARD_E2E_CLEANUP": "1", "STEWARD_E2E_ARTIFACTS": artifacts}
         # 失败/崩溃用 `--keep` 钉住目录便于断言现场；成功分支刻意不传 --keep，验证自动清理。
-        argv = ["e2e-tui.py"] if keep_dir is None and check_impl is passing else ["e2e-tui.py", "--keep", base]
+        # `pin_keep` 可显式指定是否传 --keep：空结果用例要能不钉住，才能证明现场不会被清掉。
+        pinned = (keep_dir is not None or check_impl is not passing) if pin_keep is None else pin_keep
+        argv = ["e2e-tui.py", "--keep", base] if pinned else ["e2e-tui.py"]
         # 嵌套跑的 main() 会把它自己的 PASS/FAIL 行印到 stdout：截进来当夹具噪声丢掉，
-        # 免得全绿的 selfcheck 输出里混进「故意判红」的合成断言。
+        # 免得全绿的 selfcheck 输出里混进「故意判红」的合成断言；要断言诊断文案时再用 `capture` 收一份。
+        sink = io.StringIO()
         with (
             patch.dict(os.environ, environment),
             patch.multiple(sys.modules[__name__], drive=drive_impl, check=check_impl),
             patch.object(sys, "argv", argv),
-            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stdout(sink),
         ):
             code = main()
+        if capture is not None:
+            capture.append(sink.getvalue())
         return code, base, artifacts
 
     code, base, artifacts = run("fail", failing)
@@ -1555,6 +1562,38 @@ def retention_checks(expect, work: str) -> None:
     code, base, artifacts = run("pass", passing)
     expect("成功后按 STEWARD_E2E_CLEANUP 清理", code == 0 and not os.path.exists(base), f"退出码={code} 残留={os.path.exists(base)}")
     expect("成功分支不产生 artifact 目录", not os.path.exists(artifacts), f"残留={os.path.exists(artifacts)}")
+
+    # 一条断言都没执行：`all([])` 恒为 True，旧实现判绿、退出 0 并按成功清理，把唯一的失败现场删了，
+    # Nightly 也就没东西可上传。用替身 check 返回 [] 跑真 main()（同审查部的构造）。
+    # 这条刻意不传 --keep（pin_keep=False）且开着 STEWARD_E2E_CLEANUP=1：旧实现会把 mkdtemp 的运行目录
+    # 直接 rmtree 掉，新实现必须把现场留住。因为不传 --keep 时目录名由 mkdtemp 决定，
+    # 从 main() 自己的「工作目录」行取真实路径，而不是用 run() 拼的 base。
+    empty = lambda *a, **k: []  # noqa: E731
+    empty_said: list[str] = []
+    code, empty_base, artifacts = run("empty", empty, capture=empty_said, pin_keep=False)
+    empty_log = empty_said[0] if empty_said else ""
+    field = next((line.split(":", 1)[1].strip() for line in empty_log.splitlines() if line.startswith("工作目录:")), "")
+    empty_run = os.path.dirname(field) if field else ""
+    empty_exposed = sorted(os.listdir(artifacts)) if os.path.isdir(artifacts) else []
+    expect(
+        "一条断言都没执行时必须判红、退出 1 并保留现场",
+        code == 1 and bool(empty_run) and os.path.isdir(empty_run) and os.path.isfile(os.path.join(field, "screen.log")),
+        f"退出码={code} 运行目录={'在' if empty_run and os.path.isdir(empty_run) else '没了'}",
+    )
+    expect(
+        "空结果也走失败产物分支（脱敏副本照旧写出）",
+        empty_exposed == ["pi.stderr.log", "screen.log"],
+        f"artifact={empty_exposed}",
+    )
+    expect(
+        "空结果给出可读诊断，且仍打印现场路径",
+        "一条断言都没有执行" in empty_log and "排障现场已保留" in empty_log,
+        f"诊断={'有' if '一条断言都没有执行' in empty_log else '无'} 现场提示={'有' if '排障现场已保留' in empty_log else '无'}",
+    )
+    # 这条刻意走 mkdtemp（不带 --keep），断言完自己把保留的现场删干净，
+    # 免得每次 --selfcheck 都在 /tmp 漏一个 steward-e2e-* 目录。
+    if empty_run:
+        shutil.rmtree(empty_run, ignore_errors=True)
 
     code, base, artifacts = run("keep", passing, keep_dir=os.path.join(root, "keep"))
     expect("成功且显式 --keep 时不清理", code == 0 and os.path.isdir(base), f"退出码={code}")
@@ -2308,6 +2347,14 @@ def main() -> int:
     print()
     for name, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
+
+    # 一条断言都没执行时 `all([])` 恒为 True：旧实现会判绿、退出 0 并按成功清理，
+    # 把唯一的失败现场连目录一起删掉，Nightly 也就没有证据可上传。
+    # 空结果本身说明探针失效（判据被替身或短路掉），必须按失败处理并保留现场。
+    if not results:
+        print("FAIL  一条断言都没有执行：探针判据缺失，按失败处理（不清理现场）")
+        finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
+        return 1
 
     passed = all(ok for _, ok, _ in results)
     finish_run(base, screen, cwd, passed, keep=bool(args.keep))
