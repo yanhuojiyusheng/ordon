@@ -1518,7 +1518,8 @@ def retention_checks(expect, work: str) -> None:
         api_key: str = secret,
         capture: list[str] | None = None,
         pin_keep: bool | None = None,
-    ) -> tuple[int, str, str]:
+        error_sink: list[BaseException] | None = None,
+    ) -> tuple[int | None, str, str]:
         base = os.path.join(root, tag) if keep_dir is None else keep_dir
         artifacts = os.path.join(root, f"{tag}-artifacts")
         environment = {"OPENAI_API_KEY": api_key, "STEWARD_E2E_CLEANUP": "1", "STEWARD_E2E_ARTIFACTS": artifacts}
@@ -1529,15 +1530,27 @@ def retention_checks(expect, work: str) -> None:
         # 嵌套跑的 main() 会把它自己的 PASS/FAIL 行印到 stdout：截进来当夹具噪声丢掉，
         # 免得全绿的 selfcheck 输出里混进「故意判红」的合成断言；要断言诊断文案时再用 `capture` 收一份。
         sink = io.StringIO()
-        with (
-            patch.dict(os.environ, environment),
-            patch.multiple(sys.modules[__name__], drive=drive_impl, check=check_impl),
-            patch.object(sys, "argv", argv),
-            contextlib.redirect_stdout(sink),
-        ):
-            code = main()
-        if capture is not None:
-            capture.append(sink.getvalue())
+        code: int | None = None
+        raised: BaseException | None = None
+        try:
+            with (
+                patch.dict(os.environ, environment),
+                patch.multiple(sys.modules[__name__], drive=drive_impl, check=check_impl),
+                patch.object(sys, "argv", argv),
+                contextlib.redirect_stdout(sink),
+            ):
+                code = main()
+        except BaseException as err:  # noqa: BLE001 —— 夹具只收不乱接，用 error_sink 显式转手
+            raised = err
+        finally:
+            # 异常路径下 main() 里 `finish_run` 的「排障现场已保留」提示同样要收到 capture，
+            # 否则只能断言「异常仍上抛」，核不了「现场与副本都在」这句；故放 finally。
+            if capture is not None:
+                capture.append(sink.getvalue())
+        if raised is not None:
+            if error_sink is None:
+                raise raised
+            error_sink.append(raised)
         return code, base, artifacts
 
     code, base, artifacts = run("fail", failing)
@@ -1594,6 +1607,42 @@ def retention_checks(expect, work: str) -> None:
     # 免得每次 --selfcheck 都在 /tmp 漏一个 steward-e2e-* 目录。
     if empty_run:
         shutil.rmtree(empty_run, ignore_errors=True)
+
+    # 结果处理阶段抛异常：旧实现把 gather 放在保护块之外，异常一冒就跳过 `finish_run`——
+    # 本地原始 screen.log / pi.stderr.log 虽因没走清理分支而仍在原地，但没人打印「排障现场已保留」，
+    # 也没有可下载的脱敏副本，Nightly 只剩一条无证据的 Traceback。
+    # 两个抛点各验一次：`list(results)` 不可遍历（读取阶段）与某条不是三元组（解包阶段）；
+    # 直用 `run()` 夹具（不是另建一套嵌套 patch），异常由 `error_sink` 接住。
+    class Uniterable:
+        def __iter__(self):
+            raise TypeError("结果对象不可遍历")
+
+    for case, check_impl, expectation in (
+        ("uniterable", lambda *a, **k: Uniterable(), (TypeError, "结果对象不可遍历")),
+        ("malformed", lambda *a, **k: [("只两项", False)], (ValueError, "not enough values to unpack")),
+    ):
+        said: list[str] = []
+        raised: list[BaseException] = []
+        code, raised_base, raised_artifacts = run(
+            case, check_impl, capture=said, error_sink=raised, keep_dir=os.path.join(root, case)
+        )
+        err = raised[0] if raised else None
+        run_cwd = os.path.join(raised_base, os.listdir(raised_base)[0]) if os.path.isdir(raised_base) and os.listdir(raised_base) else ""
+        local = bool(run_cwd) and os.path.isfile(os.path.join(run_cwd, "screen.log")) and os.path.isfile(os.path.join(run_cwd, "pi.stderr.log"))
+        uploaded = sorted(os.listdir(raised_artifacts)) if os.path.isdir(raised_artifacts) else []
+        # 两份副本必须真的脱过敏：只验「文件存在」会让空副本 / 未脱敏副本假绿。
+        copies = [open(os.path.join(raised_artifacts, n), encoding="utf-8", errors="replace").read() for n in uploaded]
+        expect(
+            f"结果{('读取' if case == 'uniterable' else '解包')}阶段抛异常：原异常仍上抛、现场与两份脱敏副本都在",
+            code is None
+            and isinstance(err, expectation[0])
+            and expectation[1] in str(err)
+            and local
+            and uploaded == ["pi.stderr.log", "screen.log"]
+            and all(secret not in body and REDACTED in body for body in copies)
+            and "排障现场已保留" in (said[0] if said else ""),
+            f"异常={type(err).__name__ if err else '无'} 本地现场={'在' if local else '没了'} 副本={uploaded} 脱敏={'是' if uploaded and all(REDACTED in b for b in copies) else '否'}",
+        )
 
     code, base, artifacts = run("keep", passing, keep_dir=os.path.join(root, "keep"))
     expect("成功且显式 --keep 时不清理", code == 0 and os.path.isdir(base), f"退出码={code}")
@@ -2339,24 +2388,29 @@ def main() -> int:
         snapshots["base_readme_path"] = base_readme
         snapshots["base_readme_sha"] = base_sha
         results = check(cwd, session_dir, snapshots)
+        print()
+        # 结果处理与通过判定也在这同一个保护块里：`results` 不可遍历、或某一条不是三元组
+        # 而在打印解包时报错，异常若冒到 try 外，`finish_run` 就被整段跳过—本地原始
+        # screen.log / pi.stderr.log 虽因没走到清理分支而仍在原地，却没人打印「排障现场
+        # 已保留」，也没有任何可下载的脱敏副本，Nightly 只能看到一条无证据的 Traceback。
+        items = list(results)
+        for name, ok, detail in items:
+            print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
+        passed = all(ok for _, ok, _ in items) if items else False
     except BaseException:
-        # 探针自己崩溃时也按失败处理：保留现场并把证据复制进 artifact 目录，
-        # 免得 Traceback 一个跑就把唯一的 screen.log / pi.stderr.log 一起带走。
+        # 探针自己崩溃（或结果处理阶段抛错）时同样按失败收尾：就地保留现场并把脱敏
+        # 副本复制进 artifact 目录，然后照旧上抛，原始 Traceback 仍可见。
         finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
         raise
-    print()
-    for name, ok, detail in results:
-        print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
 
     # 一条断言都没执行时 `all([])` 恒为 True：旧实现会判绿、退出 0 并按成功清理，
     # 把唯一的失败现场连目录一起删掉，Nightly 也就没有证据可上传。
     # 空结果本身说明探针失效（判据被替身或短路掉），必须按失败处理并保留现场。
-    if not results:
+    if not items:
         print("FAIL  一条断言都没有执行：探针判据缺失，按失败处理（不清理现场）")
         finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
         return 1
 
-    passed = all(ok for _, ok, _ in results)
     finish_run(base, screen, cwd, passed, keep=bool(args.keep))
 
     return 0 if passed else 1
