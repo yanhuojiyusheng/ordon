@@ -14,7 +14,6 @@ const FLY_CELLS_PER_SEC = 40;
 const FLY_MIN_MS = 550;
 const FLY_MAX_MS = 1_500;
 const REDUCED_MOTION_MS = 1_200;
-const TAIL_CELLS = 6;
 
 export type ArrowPhase = "launch" | "fly" | "arrive" | "afterglow" | "static";
 
@@ -28,8 +27,6 @@ export interface ActiveArrowState {
 	sourceGlow: boolean;
 	/** 目标方反色闪烁（抵达期前两帧）。 */
 	targetFlash: boolean;
-	/** 拖尾长度（格数）。 */
-	tailCells: number;
 	/** 剩余生命比例（用于淡出或排序）。 */
 	elapsedMs: number;
 }
@@ -155,7 +152,6 @@ export class MessageAnimator {
 					flyProgress: 1,
 					sourceGlow: false,
 					targetFlash: false,
-					tailCells: TAIL_CELLS,
 					elapsedMs: elapsed,
 				});
 				continue;
@@ -169,7 +165,6 @@ export class MessageAnimator {
 					flyProgress: 0,
 					sourceGlow: true,
 					targetFlash: false,
-					tailCells: TAIL_CELLS,
 					elapsedMs: elapsed,
 				});
 			} else if (elapsed < LAUNCH_MS + item.flyDurationMs) {
@@ -181,7 +176,6 @@ export class MessageAnimator {
 					flyProgress: Math.min(1, flyElapsed / item.flyDurationMs),
 					sourceGlow: false,
 					targetFlash: false,
-					tailCells: TAIL_CELLS,
 					elapsedMs: elapsed,
 				});
 			} else if (elapsed < LAUNCH_MS + item.flyDurationMs + ARRIVE_MS) {
@@ -193,7 +187,6 @@ export class MessageAnimator {
 					flyProgress: 1,
 					sourceGlow: false,
 					targetFlash: arriveElapsed < ARRIVE_FLASH_MS,
-					tailCells: TAIL_CELLS,
 					elapsedMs: elapsed,
 				});
 			} else {
@@ -204,7 +197,6 @@ export class MessageAnimator {
 					flyProgress: 1,
 					sourceGlow: false,
 					targetFlash: false,
-					tailCells: TAIL_CELLS,
 					elapsedMs: elapsed,
 				});
 			}
@@ -222,7 +214,6 @@ export class MessageAnimator {
 				flyProgress: this.motion === "off" ? 1 : 0,
 				sourceGlow: this.motion !== "off",
 				targetFlash: false,
-				tailCells: TAIL_CELLS,
 				elapsedMs: 0,
 			});
 		}
