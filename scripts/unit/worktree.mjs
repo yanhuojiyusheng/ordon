@@ -1842,9 +1842,28 @@ await check("wait：真 rack 拒绝空等，阻塞汇报后收到消息或到期
 	}
 });
 
+// 夹具启动预算：这里等的是「真起一个前台 + 真 spawn 一个 rack 进程（Node + --experimental-strip-types）」，
+// 不是被测算的业务路径。8 路并行下实测（16 核、PI_UNIT_JOBS=8）ready 307~999ms，
+// startRack→rackReady 2.0~9.6s；核少或负载更重时尾巴更长（本机 JOBS=16 上见过 >12s 才红）。
+// 判据本身的严格性不变（rack 活着期间仍必须拒绝清理），只是给夹具启动留出真实预算。
+//
+// 预算只有**一个**绝对截止时间（holder.deadlineAt）：ready 与 rackReady 两段共享它，
+// 子进程的放行门也从它算剩余时间。各段各开一份预算，最坏能把一条用例拖成两倍。
+// 单条用例的看门狗必须比整段预算更长（RACK_FIXTURE_WATCHDOG_MS），否则预算耗尽时
+// 会先被默认 60s 看门狗截成「用例超时」，把「夹具启动慢」伪装成死循环，
+// 还丢掉带 pid/stderr 的精确诊断（下面那条负控用例锁的就是这个）。
+const RACK_FIXTURE_BUDGET_MS = 45_000;
+const RACK_FIXTURE_WATCHDOG_MS = RACK_FIXTURE_BUDGET_MS * 2;
+
+// 按 holder 的同一个绝对截止时间等信号文件：剩余预算由 waitForChildFile 自己结算，
+// 耗尽时立刻抛出带现场（子进程 pid/退出码/stderr 尾行/预期文件）的失败。
+const waitForHolderFile = (holder, path, label) =>
+	waitForChildFile(path, holder.child, { timeoutMs: Math.max(0, holder.deadlineAt - Date.now()), label });
+
 // 起一个前台子进程把 checkout 交给它的 rack：交接由 ready / rackReady / startRack 三个文件推进，
 // 句柄与清理都归调用方（两个 check 各造一次现场，互不影响）。
-async function spawnCheckoutHolder(dir) {
+// budgetMs 只供负控用例缩短（验证预算耗尽的诊断）；默认用 RACK_FIXTURE_BUDGET_MS。
+async function spawnCheckoutHolder(dir, budgetMs = RACK_FIXTURE_BUDGET_MS) {
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
@@ -1854,6 +1873,8 @@ async function spawnCheckoutHolder(dir) {
 		rackReady: join(paths.root, "worktree-rack-ready"),
 		startRack: join(paths.root, "worktree-start-rack"),
 	};
+	// 整段等待的同一个截止时间：子进程放行门与父进程两段等待都从它算剩余预算。
+	const deadlineAt = Date.now() + budgetMs;
 	const child = spawn(process.execPath, ["--input-type=module", "-e", `
 		import { existsSync, renameSync, writeFileSync } from "node:fs";
 		const [module, cwd, ready, rackReady, startRack] = process.argv.slice(1);
@@ -1867,7 +1888,9 @@ async function spawnCheckoutHolder(dir) {
 		runtime.pool.runTask = async (name) => {
 			const [record] = runtime.worktreeList();
 			publish(ready, JSON.stringify({ taskId: record.taskId, path: record.path }));
-			const deadline = Date.now() + 10_000;
+			// 放行门只防「父进程永远不写 startRack」的挂死，截止时间由父进程算好传进来，
+			// 与两段等待共享同一个预算——两边不会再各写一份常量而互相错位。
+			const deadline = Number(process.env.PI_STEWARD_TEST_HOLDER_DEADLINE_AT);
 			while (!existsSync(startRack) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
 			if (!existsSync(startRack)) throw new Error("timed out waiting to start rack");
 			const rack = await runtime.pool.ensureMember(name);
@@ -1876,9 +1899,17 @@ async function spawnCheckoutHolder(dir) {
 			return new Promise(() => {});
 		};
 		await runtime.talk("w1", "hold checkout");
-	`, pathToFileURL(join(buildDir, "workflow/runtime.js")).href, dir, files.ready, files.rackReady, files.startRack], { stdio: ["ignore", "ignore", "inherit"] });
+	`, pathToFileURL(join(buildDir, "workflow/runtime.js")).href, dir, files.ready, files.rackReady, files.startRack], {
+		// stderr 走 pipe 而不是 inherit：waitForChildFile 的失败诊断宣称带 stderr 尾行，
+		// inherit 时 child.stderr 是 null，诊断只会写「子进程 stderr 为空」——宣称与实际不符。
+		// 这里 pipe 下来再由本进程转发到 stderr，既保住原来「inherit 可见」的效果，又让诊断真能取到内容。
+		stdio: ["ignore", "ignore", "pipe"],
+		// 放行门用父进程算出的那个截止时间：预算换了（含负控缩短）子进程跟着换。
+		env: { ...process.env, PI_STEWARD_TEST_HOLDER_DEADLINE_AT: String(deadlineAt) },
+	});
+	child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
 	const exited = new Promise((resolve) => child.once("exit", resolve));
-	return { ...files, child, exited };
+	return { ...files, child, exited, deadlineAt };
 }
 
 await check("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录", async () => {
@@ -1887,10 +1918,11 @@ await check("worktree：其他前台不能清理运行中或尚未退出 rack �
 	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let frozenRack;
 	try {
-		const { taskId, path } = JSON.parse(await waitForChildFile(holder.ready, holder.child));
+		const { taskId, path } = JSON.parse(await waitForHolderFile(holder, holder.ready, "checkout 交接就绪信号（worktree-owner-ready）"));
 		assert(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "目录交给 rack 之前，另一个前台也不可验收或丢弃");
 		writeFileSync(holder.startRack, "start");
-		const rackPid = Number(await waitForChildFile(holder.rackReady, holder.child));
+		const rackPid = Number(await waitForHolderFile(holder, holder.rackReady, "rack 就绪信号（worktree-rack-ready）"));
+		assert(Number.isFinite(rackPid) && rackPid > 0, `rack 就绪信号里应是进程号：${rackPid}`);
 		if (process.platform === "win32") {
 			holder.child.kill();
 			await holder.exited;
@@ -1919,7 +1951,9 @@ await check("worktree：其他前台不能清理运行中或尚未退出 rack �
 		reviewer.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
+	// 看门狗必须长于整段夹具预算：预算耗尽要让本用例自己抛出带 pid/stderr 的精确诊断，
+	// 不能被默认 60s 看门狗抢先截成「用例超时」，把夹具启动慢伪装成死循环。
+}, { timeoutMs: RACK_FIXTURE_WATCHDOG_MS });
 
 // win32 没有 SIGSTOP：造不出「前台已被杀、rack 还活着持有 checkout」的现场，只能显式跳过而不是冒充 PASS。
 await check("worktree：前台退出后，尚未退出的 rack 仍占着 checkout（win32 无 SIGSTOP）", async () => {
@@ -1929,9 +1963,10 @@ await check("worktree：前台退出后，尚未退出的 rack 仍占着 checkou
 	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let frozenRack;
 	try {
-		const { taskId, path } = JSON.parse(await waitForChildFile(holder.ready, holder.child));
+		const { taskId, path } = JSON.parse(await waitForHolderFile(holder, holder.ready, "checkout 交接就绪信号（worktree-owner-ready）"));
 		writeFileSync(holder.startRack, "start");
-		const rackPid = Number(await waitForChildFile(holder.rackReady, holder.child));
+		const rackPid = Number(await waitForHolderFile(holder, holder.rackReady, "rack 就绪信号（worktree-rack-ready）"));
+		assert(Number.isFinite(rackPid) && rackPid > 0, `rack 就绪信号里应是进程号：${rackPid}`);
 		process.kill(rackPid, "SIGSTOP");
 		frozenRack = rackPid;
 		holder.child.kill("SIGKILL");
@@ -1946,7 +1981,52 @@ await check("worktree：前台退出后，尚未退出的 rack 仍占着 checkou
 		reviewer.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
+}, { timeoutMs: RACK_FIXTURE_WATCHDOG_MS });
+
+await check("worktree：等不到期望信号时报精确超时诊断，且看门狗不会抢先截成「用例超时」（握手门）", async () => {
+	assert(
+		RACK_FIXTURE_WATCHDOG_MS > RACK_FIXTURE_BUDGET_MS,
+		`看门狗必须长于夹具预算，否则诊断会被截断：watchdog=${RACK_FIXTURE_WATCHDOG_MS}ms budget=${RACK_FIXTURE_BUDGET_MS}ms`,
+	);
+	const dir = freshRepo("wt-signal-blocked");
+	// 确定性：ready 等够预算，但**故意不写 startRack**，子进程就永远到不了 ensureMember，
+	// rackReady 无论机器多快都写不出来——不是赌「机器慢到超时」。
+	const holder = await spawnCheckoutHolder(dir);
+	// 诊断文案宣称带 stderr 尾行：stdin 忽略、stderr 必须是 pipe 且被转发，
+	// 否则 child.stderr 为 null，诊断永远只写「子进程 stderr 为空」——宣称与实际不符。
+	assert(holder.child.stderr !== null, "holder 的 stderr 必须是 pipe，诊断才真能取到内容");
+	assert(holder.child.stderr.listenerCount("data") > 0, "holder 的 stderr 要有转发监听，否则内容既不进诊断也不再可见");
+	// 清理前先采集存在性，清理后只断言这些常量（断言不跑在已被删掉的目录上）。
+	let readyWritten = false;
+	let rackReadyWritten = false;
+	let error;
+	try {
+		await waitForHolderFile(holder, holder.ready, "checkout 交接就绪信号（worktree-owner-ready）");
+		readyWritten = existsSync(holder.ready);
+		// 这段等待是测试自己给的短预算（不依赖整段夹具预算），只为验证诊断形状。
+		await waitForChildFile(holder.rackReady, holder.child, {
+			timeoutMs: 1_200,
+			label: "rack 就绪信号（worktree-rack-ready）",
+		});
+	} catch (caught) {
+		error = caught;
+	} finally {
+		rackReadyWritten = existsSync(holder.rackReady);
+		if (holder.child.exitCode === null && holder.child.signalCode === null) holder.child.kill();
+		await holder.exited;
+		rmSync(dir, { recursive: true, force: true });
+	}
+	const message = error ? String(error.message) : "";
+	// 关键性质：失败必须来自「等不到那个被故意堵住的信号」，且带标签/预期文件/子进程现场，
+	// 而不是被用例级看门狗截成不知所云的「用例超时」。
+	assert(readyWritten, "ready 应已写出（子进程确实跑起来了）");
+	assert(error, "故意不写 startRack 时，等 rackReady 必须超时报错");
+	assert(/等 rack 就绪信号（worktree-rack-ready） 超时（/.test(message), `诊断该带标签与预算，实际：${message}`);
+	assert(/预期文件 /.test(message), `诊断必须带预期文件路径，实际：${message}`);
+	assert(/(仍在运行（pid=|已退出（code=)/.test(message), `诊断必须带子进程现场，实际：${message}`);
+	assert(!/用例超时（/.test(message), `不能被用例级看门狗抢先截断，实际：${message}`);
+	assert(!rackReadyWritten, "startRack 从未写出，rackReady 不可能出现");
+}, { timeoutMs: RACK_FIXTURE_WATCHDOG_MS });
 
 await check("worktree：换目录走 cwd 帧（不靠重复 spawn），会话真的被重建", async () => {
 	const { RackProcess } = hostModule;
