@@ -629,6 +629,61 @@ await check("view/controller：/steward view 命令入口、快捷键、弹窗�
 	assert(cfg.view?.motion === "off" && cfg.view?.ascii === false, "项目配置应按字段覆盖全局 view 配置");
 });
 
+await check("view/controller：团队数据读失败出可读错误行、数据恢复后自动恢复正常画面", () => {
+	const feed = new ViewFeed();
+	const team = makeTeamFixture(1, 2);
+	const base = makeSnapshotSource(team);
+	let broken = true;
+	const source = {
+		...base,
+		handoverCounts: () => {
+			if (broken) throw new Error("loadHandover failed: /home/someone/secret/handover.json 解析失败");
+			return new Map();
+		},
+	};
+	let closed = 0;
+	const comp = new StewardViewComponent(
+		{ terminal: { rows: 28, columns: 100 }, requestRender() {} },
+		fakeTheme("dark"),
+		feed,
+		{
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: true }),
+		},
+		[],
+		() => {
+			closed += 1;
+		},
+	);
+	try {
+		// 冷启动即失败：旧实现会把异常冒到 pi-tui 定时渲染（宿主退出），这里必须返回整屏错误行。
+		const errLines = comp.render(100);
+		assert(errLines.length === 28, `读失败时仍应输出终端高度行数，实际 ${errLines.length}`);
+		const errText = stripTerminalSequences(errLines.join("\n"));
+		assert(errText.includes("读取团队数据失败") && errText.includes("loadHandover failed"), `应展示可读错误原因：${errText}`);
+		// 保留原始 message（含路径）供排障，只要求不夹堆栈、不夹控制字符。
+		assert(errText.includes("/home/someone/secret/handover.json"), "错误行应保留原始 message 供排障");
+		assert(!/\bat\s/.test(errText) && !/\n\s*at\s/.test(errText), "错误行不得包含堆栈");
+
+		// 数据修好后无需重开窗口，下一次渲染自动恢复为正常画面。
+		broken = false;
+		const okText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(!okText.includes("读取团队数据失败"), "数据恢复后不应继续粘住错误画面");
+		assert(okText.includes("前端部"), `数据恢复后应渲染正常画面：${okText.slice(0, 200)}`);
+
+		// 错误态下窗口仍可关闭。
+		broken = true;
+		comp.render(100);
+		comp.handleInput("\x1b");
+		assert(closed === 1, "错误画面下按 Esc 仍应能关闭视图");
+	} finally {
+		comp.dispose();
+	}
+});
+
 await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回与系统消息", async () => {
 	const { dir } = freshProject("view-runtime-viz");
 	const events = [];

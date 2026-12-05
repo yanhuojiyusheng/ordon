@@ -307,6 +307,56 @@ await check("成本视图：CostOverlayComponent 键盘交互与 CostOverlayCont
 	assert(ctrl.open() === false && !ctrl.isOpen, "非 TUI 环境 open() 应返回 false");
 });
 
+await check("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在修复后自动重试", () => {
+	let broken = true;
+	let closed = 0;
+	const comp = new CostOverlayComponent(
+		{ terminal: { rows: 24 }, requestRender() {} },
+		fakeTheme("dark"),
+		{
+			getCtx: () => undefined,
+			getSnapshotInput: () => {
+				if (broken) throw new Error("loadCostReport failed: /home/someone/secret/cost.json 读取失败");
+				return makeRichSnapshotInput();
+			},
+			getViewConfig: () => ({ ascii: true }),
+		},
+		() => {
+			closed += 1;
+		},
+	);
+	try {
+		// 冷启动即失败：旧实现下 render/moveSelection 会把异常冒到 pi-tui 定时渲染（宿主退出）。
+		const errText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(errText.includes("读取用量数据失败") && errText.includes("loadCostReport failed"), `应展示可读错误原因：${errText}`);
+		assert(errText.includes("/home/someone/secret/cost.json"), "错误行应保留原始 message 供排障");
+		assert(!/\n\s*at\s/.test(errText), "错误行不得包含堆栈");
+
+		// 错误态下键盘选择、Tab 切页、滚轮都不得抛异常。
+		comp.handleInput("\r");
+		comp.handleInput("\t");
+		comp.handleMouse({ type: "wheel", wheelDelta: 1 });
+		comp.handleInput("\x1b");
+		assert(closed === 1, "错误态下按 Esc 仍应能关闭窗口");
+
+		// 数据修复后下一次 render 自动重建快照并恢复正常画面。
+		broken = false;
+		const okText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(!okText.includes("读取用量数据失败") && okText.includes("阿岩"), `数据恢复后应渲染正常画面：${okText.slice(0, 200)}`);
+
+		// 已有快照后刷新失败：不得永久粘住旧的 dirty 状态，再次修复后仍可自动重试。
+		comp.handleInput("r");
+		broken = true;
+		const staleText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(staleText.includes("读取用量数据失败"), "刷新失败应转成可读错误画面而非保留旧数据");
+		broken = false;
+		const recovered = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(!recovered.includes("读取用量数据失败"), "修复后 dirty 必须保留重试机会，下一帧应自动恢复");
+	} finally {
+		comp.dispose();
+	}
+});
+
 await check("成本视图：runStewardCommand 默认调用 openCost，--plain 回退纯文本报表", async () => {
 	const { dir, paths } = freshProject("cost-cmd-window");
 	const team = loadTeam(paths);

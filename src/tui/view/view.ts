@@ -7,6 +7,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
+import { errorScreenLines, summarizeTuiError } from "../fault.js";
 import { MessageAnimator } from "./animator.js";
 import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
@@ -282,19 +283,34 @@ export class StewardViewComponent implements Component {
 			return emptyScreen(width, height, "steward 运行时尚未初始化 · 按 Esc 关闭");
 		}
 
-		const bossUsage = this.bridge.getBossUsage();
-		const snapshot = buildViewSnapshot(source, this.feed, {
-			inMode: this.bridge.isInMode(),
-			bossCost: bossUsage.cost,
-			bossTokens: bossUsage.tokens,
-			...(bossUsage.usage ? { bossUsage: bossUsage.usage } : {}),
-			now,
-		});
-		const layout = computeLayout(snapshot, width, height, {
-			page: this.feed.prefs.page,
-			scrollY: this.feed.prefs.scrollY,
-			timelineMode: this.feed.prefs.timelineMode,
-		});
+		// 团队/交接/用量数据读失败不能冒到 pi-tui 定时渲染（宿主 uncaughtException 会退出），
+		// 退化成一行可读错误；下次渲染（数据修好后）会重新读取并自动恢复正常画面。
+		let snapshot: ViewSnapshot;
+		let layout: ViewLayout;
+		try {
+			const bossUsage = this.bridge.getBossUsage();
+			snapshot = buildViewSnapshot(source, this.feed, {
+				inMode: this.bridge.isInMode(),
+				bossCost: bossUsage.cost,
+				bossTokens: bossUsage.tokens,
+				...(bossUsage.usage ? { bossUsage: bossUsage.usage } : {}),
+				now,
+			});
+			layout = computeLayout(snapshot, width, height, {
+				page: this.feed.prefs.page,
+				scrollY: this.feed.prefs.scrollY,
+				timelineMode: this.feed.prefs.timelineMode,
+			});
+		} catch (error) {
+			this.lastLayout = undefined;
+			this.lastSnapshot = undefined;
+			return errorScreenLines(
+				width,
+				height,
+				"steward 视图读取团队数据失败 · 按 Esc 关闭",
+				`原因: ${summarizeTuiError(error, Math.max(20, width - 10))}`,
+			);
+		}
 		// 回写被边界钳制过的页码与滚动位置。
 		this.feed.prefs.page = layout.page;
 		this.feed.prefs.scrollY = layout.scrollY;

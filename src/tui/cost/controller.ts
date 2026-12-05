@@ -7,6 +7,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
+import { errorScreenLines, summarizeTuiError } from "../fault.js";
 import { createPalette, type ViewThemeLike } from "../view/palette.js";
 import type { ViewConfig } from "../view/types.js";
 import { buildCostSnapshot, COST_TABS, nextSortKey, sortCostAgents, turnRecordKey } from "./model.js";
@@ -165,6 +166,7 @@ export class CostOverlayComponent implements Component {
 
 	private snapshot: CostSnapshot | undefined;
 	private sortedAgents: CostAgentRow[] = [];
+	private loadError: string | undefined;
 	private readonly state: CostViewState;
 
 	constructor(
@@ -229,20 +231,44 @@ export class CostOverlayComponent implements Component {
 		this.timer.unref?.();
 	}
 
-	private ensureSnapshot(): CostSnapshot {
-		if (!this.snapshot || this.dirty) {
+	/**
+	 * 读取快照；数据源抛错时返回 `undefined` 并记录可读原因。
+	 *
+	 * 关键：失败时保持 `dirty` 不清，下一帧（或任何重绘触发）会重新读取——冷启动失败也能出错误行，
+	 * 数据修好后自动恢复正常画面；异常不冒到 pi-tui 的定时渲染（宿主 uncaughtException 会退出）。
+	 */
+	private ensureSnapshot(): CostSnapshot | undefined {
+		if (this.snapshot && !this.dirty) return this.snapshot;
+		try {
+			const next = buildCostSnapshot(this.bridge.getSnapshotInput());
+			this.snapshot = next;
+			this.sortedAgents = sortCostAgents(next.agents, this.state.sortKey);
+			this.loadError = undefined;
 			this.dirty = false;
 			this.lastRefreshAt = Date.now();
-			this.snapshot = buildCostSnapshot(this.bridge.getSnapshotInput());
-			this.sortedAgents = sortCostAgents(this.snapshot.agents, this.state.sortKey);
+		} catch (error) {
+			this.snapshot = undefined;
+			this.loadError = summarizeTuiError(error);
+			this.dirty = true;
+			this.lastRefreshAt = Date.now();
 		}
 		return this.snapshot;
+	}
+
+	private errorLines(width: number, height: number): string[] {
+		return errorScreenLines(
+			width,
+			height,
+			"steward 成本窗口读取用量数据失败 · 按 q 关闭",
+			`原因: ${summarizeTuiError(this.loadError, Math.max(20, width - 10))}`,
+		);
 	}
 
 	render(width: number): string[] {
 		const height = Math.max(10, this.tui.terminal?.rows || 24);
 		this.lastHeight = height;
 		const snapshot = this.ensureSnapshot();
+		if (!snapshot) return this.errorLines(width, height);
 		const cfg = this.bridge.getViewConfig();
 		const palette = createPalette(this.theme, Boolean(cfg?.ascii));
 		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents);
@@ -381,12 +407,18 @@ export class CostOverlayComponent implements Component {
 
 	private currentSelectableCount(): number {
 		const snap = this.ensureSnapshot();
+		if (!snap) return 0;
 		if (this.state.tab === "agents") return this.sortedAgents.length;
 		if (this.state.tab === "turns") return snap.recentTurns.length;
 		return 0;
 	}
 
 	private moveSelection(delta: number): void {
+		// 快照读失败时列表为空：任何移动都转成一次重绘请求，让数据修好后能立即重试。
+		if (!this.snapshot) {
+			this.tui.requestRender();
+			return;
+		}
 		const count = this.currentSelectableCount();
 		if (count > 0) {
 			const maxIdx = count - 1;
@@ -409,6 +441,11 @@ export class CostOverlayComponent implements Component {
 
 	private openSelectedDetail(): void {
 		const snap = this.ensureSnapshot();
+		if (!snap) {
+			// 数据读失败时当前只剩错误画面，Enter 不应打开详情；请求重绘让错误原因保持可见。
+			this.tui.requestRender();
+			return;
+		}
 		if (this.state.tab === "agents") {
 			const target = this.sortedAgents[this.state.cursor];
 			if (!target) return;
