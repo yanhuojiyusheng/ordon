@@ -35,6 +35,7 @@ const {
 	formatCost,
 	formatDuration,
 	formatTokens,
+	helpOverlayGeometry,
 	nextFilter,
 	pathSegmentChar,
 	renderSparkline,
@@ -1549,4 +1550,244 @@ await check("view/timeline-compact：timeline 锁路径被占成目录时消息�
 	assert(lines.length === 1, `锁路径被占成目录时消息仍应落盘，实际 ${lines.length} 行`);
 	assert(JSON.parse(lines[0]).id === pushed.id, `落盘内容应为刚 push 的消息，实际 ${lines[0]}`);
 	assert(existsSync(`${paths.timeline}.lock`) && statSync(`${paths.timeline}.lock`).isDirectory(), "占位目录原样保留，不得被改写或删除");
+});
+
+await check("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现半截词组", () => {
+	const team = makeTeamFixture(2, 2);
+	const feed = new ViewFeed();
+	const source = makeSnapshotSource(team, {
+		pendingTasks: new Map([["T-1", { target: "m1", text: "统筹前端重构" }]]),
+	});
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_000 });
+	const palette = createPalette(fakeTheme("dark"), false);
+	const states = {
+		main: {},
+		tasks: { tasksOpen: true, tasksTab: "inflight", tasksCursor: 0, tasksDetailOpen: false },
+		tasksDetail: { tasksOpen: true, tasksTab: "inflight", tasksCursor: 0, tasksDetailOpen: true },
+		memberDetail: { detailId: "m1" },
+	};
+	// 每个词组都必须是「键 + 空格 + 完整说明」，白名单即唯一合法全集。
+	const allowed = {
+		main: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "空格 连线:关", "t 时间线", "f 过滤", "r 重放", "h 帮助"],
+		tasks: ["Esc/k 返回主图", "Tab/←→ 切页签", "↑↓ 选择", "Enter 详情", "q 关闭", "h 帮助"],
+		tasksDetail: ["Esc/q 返回列表", "↑↓ 滚动", "h 帮助"],
+		memberDetail: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
+	};
+	const exitKey = { main: "Esc 关闭", tasks: "Esc/k 返回主图", tasksDetail: "Esc/q 返回列表", memberDetail: "Esc/q 返回" };
+	// 列界实测（w 与 22 行高的浮层可达性联动）：w < 28 列连帮助浮层都画不出，
+	// 此时底栏不广告 `h`，详情页的 `q`（返回上一层）直接并进必留项；28 列起才出现 `h 帮助`。
+	const expected = {
+		main: {
+			20: ["Esc 关闭"],
+			22: ["Esc 关闭"],
+			26: ["Esc 关闭"],
+			27: ["Esc 关闭"],
+			28: ["Esc 关闭", "h 帮助"],
+			30: ["Esc 关闭", "h 帮助"],
+			37: ["Esc 关闭", "空格 连线:关", "h 帮助"],
+			40: ["Esc 关闭", "空格 连线:关", "h 帮助"],
+			49: ["Esc 关闭", "k 任务(1)", "空格 连线:关", "h 帮助"],
+			60: ["Esc 关闭", "Tab 选人", "k 任务(1)", "空格 连线:关", "h 帮助"],
+			73: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "空格 连线:关", "h 帮助"],
+		},
+		tasks: {
+			20: ["Esc/k 返回主图"],
+			22: ["Esc/k 返回主图"],
+			27: ["Esc/k 返回主图"],
+			28: ["Esc/k 返回主图", "h 帮助"],
+			37: ["Esc/k 返回主图", "q 关闭", "h 帮助"],
+			60: ["Esc/k 返回主图", "Tab/←→ 切页签", "q 关闭", "h 帮助"],
+			72: ["Esc/k 返回主图", "Tab/←→ 切页签", "↑↓ 选择", "q 关闭", "h 帮助"],
+			80: ["Esc/k 返回主图", "Tab/←→ 切页签", "↑↓ 选择", "Enter 详情", "q 关闭", "h 帮助"],
+		},
+		tasksDetail: {
+			20: ["Esc/q 返回列表"],
+			22: ["Esc/q 返回列表"],
+			27: ["Esc/q 返回列表"],
+			28: ["Esc/q 返回列表", "h 帮助"],
+			37: ["Esc/q 返回列表", "h 帮助"],
+			40: ["Esc/q 返回列表", "↑↓ 滚动", "h 帮助"],
+			130: ["Esc/q 返回列表", "↑↓ 滚动", "h 帮助"],
+		},
+		memberDetail: {
+			20: ["Esc/q 返回"],
+			22: ["Esc/q 返回"],
+			27: ["Esc/q 返回"],
+			28: ["Esc/q 返回", "h 帮助"],
+			40: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
+			130: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
+		},
+	};
+	const base = {
+		now: 10_000, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
+	};
+	const bottomGroups = (name, w) => {
+		const layout = computeLayout(snap, w, 22, { page: 0, scrollY: 0, timelineMode: "compact" });
+		const lines = renderViewLines(snap, layout, palette, { ...base, ...states[name] });
+		const bar = stripTerminalSequences(lines[lines.length - 1]);
+		assert(visibleWidth(bar) === w, `${name} w=${w} 底栏宽度应为 ${w}，实际 ${visibleWidth(bar)}`);
+		// 掐掉外框与右侧补白，再按分隔符切词组；任何残留（如 `h 帮助-+`）都会原样暴露。
+		return bar.slice(1, -1).replace(/[─-]+$/, "").replace(/^[─-]+/, "").split(" · ").map((g) => g.trim()).filter((g) => g.length > 0);
+	};
+
+	for (const [name, widths] of Object.entries(expected)) {
+		for (const [wKey, want] of Object.entries(widths)) {
+			const w = Number(wKey);
+			const got = bottomGroups(name, w);
+			assert(got.length === want.length, `${name} w=${w} 应保留 ${want.length} 个词组，实际 ${got.length}：${got.join(" | ")}`);
+			for (let i = 0; i < want.length; i++) assert(got[i] === want[i], `${name} w=${w} 第 ${i + 1} 个词组应为「${want[i]}」，实际「${got[i]}」：${got.join(" | ")}`);
+		}
+		// 逐列扫：任何宽度下每个词组都必须完整命中白名单、退出键恒在、保留集合随宽度单调增大；
+		// 且 `h 帮助` 的出现必须与帮助浮层真能画出严格同步（w < 28 时广告 h 会被判不合格）。
+		let prev = new Set();
+		for (let w = 20; w <= 90; w++) {
+			const got = bottomGroups(name, w);
+			assert(got[0] === exitKey[name], `${name} w=${w} 首项必须是当前页退出键，实际「${got[0]}」`);
+			for (const group of got) assert(allowed[name].includes(group), `${name} w=${w} 出现半截或未知词组「${group}」：${got.join(" | ")}`);
+			const helpVisible = helpOverlayGeometry(computeLayout(snap, w, 22, { page: 0, scrollY: 0, timelineMode: "compact" }), false) !== undefined;
+			assert(got.includes("h 帮助") === helpVisible, `${name} w=${w} 帮助提示应与浮层可见性一致（浮层${helpVisible ? "可画" : "不可画"}）：${got.join(" | ")}`);
+			const cur = new Set(got);
+			for (const group of prev) assert(cur.has(group), `${name} 宽度增大到 ${w} 时不应丢掉已显示的「${group}」`);
+			prev = cur;
+		}
+	}
+	// 宽屏 130 列保持原有提示顺序与键位，交互不变。
+	const wide = bottomGroups("main", 130);
+	// 主图还剩左右翻页/滚动两条按需提示，这里只看稳定出现的固定序列。
+	const fixed = ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "空格 连线:关", "t 时间线", "f 过滤", "r 重放", "h 帮助"];
+	assert(fixed.every((group, i) => wide[i] === group), `宽屏底栏顺序应与原来一致：${wide.join(" | ")}`);
+});
+
+await check("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，收窄后下一键仍生效，q 与 Esc 一致返回上一层", () => {
+	const team = makeTeamFixture(2, 2);
+	const feed = new ViewFeed();
+	const source = makeSnapshotSource(team, {
+		pendingTasks: new Map([["T-1", { target: "m1", text: "统筹前端重构" }]]),
+	});
+	let closed = 0;
+	const tui = { terminal: { rows: 22, columns: 100 }, requestRender() {} };
+	const comp = new StewardViewComponent(
+		tui,
+		fakeTheme("dark"),
+		feed,
+		{
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false }),
+		},
+		[],
+		() => {
+			closed += 1;
+		},
+	);
+	const plain = (w) => comp.render(w).map((line) => stripTerminalSequences(line)).join("\n");
+	const bar = (w) => {
+		const lines = comp.render(w).map((line) => stripTerminalSequences(line));
+		return lines[lines.length - 1].slice(1, -1).replace(/[─-]+$/, "").replace(/^[─-]+/, "").trim();
+	};
+	// 窄宽下浮层标题会被省略号截断，用不会被截掉的「任意键关」判定浮层是否真的画出来。
+	const helpShown = (w) => plain(w).includes("任意键关");
+	const immersive = ["main", "tasks", "tasksDetail", "memberDetail"];
+	const enter = {
+		main: () => {},
+		tasks: () => comp.handleInput("k"),
+		tasksDetail: () => {
+			comp.handleInput("k");
+			comp.handleInput("\r");
+		},
+		memberDetail: () => comp.handleInput("\r"),
+	};
+	// 每个页面各自挑一个「一定会有可观察副作用」的键，用来证明按键没被隐形帮助吞掉。
+	const probe = {
+		main: () => {
+			feed.prefs.linkMode = "none";
+			comp.handleInput(" ");
+			return feed.prefs.linkMode === "wait";
+		},
+		tasks: () => {
+			comp.handleInput("\r");
+			return bar(28).includes("Esc/q 返回列表");
+		},
+		tasksDetail: () => {
+			comp.handleInput("\r");
+			return bar(28).includes("Esc/k 返回主图");
+		},
+		memberDetail: () => {
+			comp.handleInput("q");
+			return bar(28).includes("Esc 关闭");
+		},
+	};
+	for (const name of immersive) {
+		for (const w of [22, 26, 27, 28]) {
+			// 每轮都从干净的主图状态出发，进入对应页面后再测帮助可见性与按键行为。
+			comp.handleInput("\x1b");
+			comp.handleInput("\x1b");
+			comp.handleInput("\x1b");
+			feed.prefs.linkMode = "none";
+			enter[name]();
+			const barText = bar(w);
+			if (w < 28) {
+				assert(!barText.includes("h 帮助"), `${name} w=${w} 浮层画不出时底栏不应广告 h 帮助：${barText}`);
+				assert(!barText.includes("q 关闭"), `${name} w=${w} 详情页不应把 q 当成「关闭」广告：${barText}`);
+				// 按 h 不该打开一个看不见的浮层；随后的按键必须真正生效（证明没被吞）。
+				comp.handleInput("h");
+				assert(!helpShown(w), `${name} w=${w} 按 h 不应进入不可见的帮助状态`);
+				assert(probe[name](), `${name} w=${w} 隐形帮助不得吞掉下一次按键：${bar(w)}`);
+			} else {
+				assert(barText.includes("h 帮助"), `${name} w=28 浮层可画时底栏应广告 h 帮助：${barText}`);
+				comp.handleInput("h");
+				assert(helpShown(28), `${name} w=28 按 h 应打开帮助浮层`);
+				// 浮层打开后任意键只关闭浮层，不触发该键本身。
+				comp.handleInput(" ");
+				assert(!helpShown(28) && feed.prefs.linkMode === "none", `${name} 浮层打开时第一键只关闭浮层`);
+				assert(probe[name](), `${name} 关闭浮层后的下一键应正常生效`);
+			}
+		}
+	}
+	// 宽屏打开帮助后收窄到 27 列：浮层画不出来，状态必须自动收起，下一次按键仍生效。
+	comp.handleInput("\x1b");
+	comp.handleInput("\x1b");
+	comp.handleInput("\x1b");
+	feed.prefs.linkMode = "none";
+	comp.render(100);
+	comp.handleInput("h");
+	assert(helpShown(100), "宽屏按 h 应打开帮助");
+	comp.render(27);
+	assert(!helpShown(27), "收窄到 27 列后浮层不应再显示");
+	comp.handleInput(" ");
+	assert(feed.prefs.linkMode === "wait", "收窄后留下的隐形帮助不得吞掉下一次按键");
+
+	// 详情页 q 与 Esc 一致：都是「返回上一层」，不是关闭视图。
+	// 主图上的 Esc/q 会关闭视图（closed 会涨），所以只看按 q / Esc 前后的增量。
+	// 之前若干轮的 Esc 已在主图上关过视图（closed 会涨），这里只看按 q / Esc 前后的增量。
+	comp.handleInput("q");
+	comp.handleInput("\x1b");
+	comp.handleInput("\t");
+	comp.handleInput("\r");
+	assert(bar(27).includes("Esc/q 返回"), `成员详情底栏应显示「Esc/q 返回」：${bar(27)}`);
+	const qBefore = closed;
+	comp.handleInput("q");
+	assert(bar(27).includes("Esc 关闭") && closed === qBefore, "详情页按 q 应回到主图，而不是关闭视图");
+	comp.handleInput("\t");
+	comp.handleInput("\r");
+	comp.handleInput("\x1b");
+	assert(bar(27).includes("Esc 关闭") && closed === qBefore, "详情页按 Esc 也应回到主图");
+
+	// 任务面板：q 在列表页才是关闭视图，Esc 是返回主图。
+	comp.handleInput("k");
+	assert(bar(27).includes("Esc/k 返回主图"), `任务列表底栏应为「Esc/k 返回主图」：${bar(27)}`);
+	comp.handleInput("\x1b");
+	assert(bar(27).includes("Esc 关闭"), "任务列表按 Esc 应返回主图");
+	comp.handleInput("k");
+	comp.handleInput("\r");
+	assert(bar(27).includes("Esc/q 返回列表"), `任务详情底栏应显示「Esc/q 返回列表」：${bar(27)}`);
+	comp.handleInput("q");
+	assert(bar(27).includes("Esc/k 返回主图"), "任务详情按 q 应回到任务列表");
+	comp.handleInput("\r");
+	comp.handleInput("\x1b");
+	assert(bar(27).includes("Esc/k 返回主图"), "任务详情按 Esc 应回到任务列表");
+	comp.handleInput("k");
+	assert(bar(27).includes("Esc 关闭"), "任务列表按 k 应返回主图");
 });

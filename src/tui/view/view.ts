@@ -13,7 +13,7 @@ import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
 import { filterMessages, nextFilter, nextLinkMode } from "./messages.js";
 import { createPalette, type ViewThemeLike } from "./palette.js";
-import { planItemsOf, renderViewLines } from "./render.js";
+import { helpOverlayGeometry, planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
@@ -316,6 +316,10 @@ export class StewardViewComponent implements Component {
 		this.feed.prefs.scrollY = layout.scrollY;
 		this.lastLayout = layout;
 		this.lastSnapshot = snapshot;
+		// 帮助浮层在当前尺寸下画不出来（w < 28 或 h 太小）时直接收起状态：
+		// 否则「按 h 打开后把窗口缩窄」会留下一个看不见却吞下一次按键的浮层。
+		const helpVisible = helpOverlayGeometry(layout, ascii) !== undefined;
+		if (this.showHelp && !helpVisible) this.showHelp = false;
 
 		const arrows = this.animator.tick(now);
 		const palette = createPalette(this.theme, ascii);
@@ -367,13 +371,15 @@ export class StewardViewComponent implements Component {
 	handleInput(data: string): void {
 		if (this.disposed) return;
 
+		// 浮层只在真能画出来时才存在：画不出来时既不吞键，也不响应 `h`。
 		if (this.showHelp) {
+			const visible = this.helpOverlayVisible();
 			this.showHelp = false;
 			this.tui.requestRender();
-			return;
+			if (visible) return;
 		}
 
-		if (data === "h" || data === "H") {
+		if ((data === "h" || data === "H") && this.helpOverlayVisible()) {
 			this.showHelp = true;
 			this.tui.requestRender();
 			return;
@@ -574,7 +580,7 @@ export class StewardViewComponent implements Component {
 			}
 		}
 		if (event.type === "click" && event.button === "left") {
-			if (this.showHelp) {
+			if (this.showHelp && this.helpOverlayVisible()) {
 				this.showHelp = false;
 				this.tui.requestRender();
 				return { handled: true };
@@ -607,6 +613,12 @@ export class StewardViewComponent implements Component {
 			this.detailScroll = Math.max(0, this.detailScroll - 8);
 			this.tui.requestRender();
 		}
+	}
+
+	/** 帮助浮层在当前布局下是否真能画出（与渲染侧同一判定）。 */
+	private helpOverlayVisible(): boolean {
+		if (!this.lastLayout) return false;
+		return helpOverlayGeometry(this.lastLayout, Boolean(this.bridge.getViewConfig()?.ascii)) !== undefined;
 	}
 
 	private currentTasksCount(): number {

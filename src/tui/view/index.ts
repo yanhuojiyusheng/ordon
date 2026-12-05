@@ -36,7 +36,7 @@ export {
 	type ViewPalette,
 	type ViewThemeLike,
 } from "./palette.js";
-export { renderViewLines, renderViewToCanvas, type RenderState } from "./render.js";
+export { helpOverlayGeometry, planItemsOf, renderViewLines, renderViewToCanvas, type RenderState } from "./render.js";
 export {
 	anchorCenter,
 	pathSegmentChar,

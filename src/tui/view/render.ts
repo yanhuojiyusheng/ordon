@@ -1479,56 +1479,103 @@ function drawBottomBar(
 	canvas.drawHLine(1, y, Math.max(0, w - 2), hChar, borderStyle);
 	canvas.setCell(w - 1, y, palette.ascii ? "+" : "╯", borderStyle);
 
-	// [按键, 说明, 优先级]：放不下时从优先级最低的开始丢，绝不截成半截；「h 帮助」永远保留。
+	// [按键, 说明, 优先级]：0 为必留项（当前页的关闭 / 返回键），数字越大越先整项让位。
+	// 让位顺序固定：`Esc`（恒留）→ `h 帮助` → `空格 连线` → `k 任务` → 其余附加提示。
+	// 每个词组都是「键 + 空格 + 完整说明」整体入座或整体让位，任何宽度下都不切半截。
+	// 详情页（成员详情 / 任务详情）的 `q` 与 `Esc` 一样只是返回上一层，故并进必留项，
+	// 省下的宽度留给下面真正可能需要让位的提示。
 	type Hint = [key: string, label: string, priority: number];
 	let hints: Hint[];
 	if (state.tasksOpen) {
 		hints = state.tasksDetailOpen
-			? [["Esc", "返回列表", 0], ["↑↓", "滚动", 1], ["q", "关闭", 0]]
-			: [["Esc/k", "返回主图", 0], ["Tab/←→", "切页签", 1], ["↑↓", "选择", 1], ["Enter", "详情", 1], ["q", "关闭", 0]];
+			? [["Esc/q", "返回列表", 0], ["↑↓", "滚动", 4]]
+			: [["Esc/k", "返回主图", 0], ["Tab/←→", "切页签", 4], ["↑↓", "选择", 4], ["Enter", "详情", 4], ["q", "关闭", 2]];
 	} else if (state.detailId) {
-		hints = [["Esc", "返回", 0], ["↑↓", "滚动日志", 1], ["q", "关闭", 0]];
+		hints = [["Esc/q", "返回", 0], ["↑↓", "滚动日志", 4]];
 	} else {
+		// 数组顺序即渲染顺序（宽屏下与原有提示顺序一致），优先级只决定谁先让位。
 		hints = [
 			["Esc", "关闭", 0],
-			["Tab", "选人", 3],
-			["Enter", "详情", 4],
-			["k", `任务(${snapshot.tasks.length})`, 1],
-			["空格", `连线:${linkModeLabel(state.linkMode ?? "none")}`, 1],
-			["t", "时间线", 6],
-			["f", "过滤", 6],
-			["r", "重放", 7],
-			...(layout.totalPages > 1 ? ([["←→", "翻页", 5]] as Hint[]) : []),
-			...(layout.maxScrollY > 0 ? ([["↑↓", "滚动", 5]] as Hint[]) : []),
+			["Tab", "选人", 4],
+			["Enter", "详情", 5],
+			["k", `任务(${snapshot.tasks.length})`, 3],
+			["空格", `连线:${linkModeLabel(state.linkMode ?? "none")}`, 2],
+			["t", "时间线", 7],
+			["f", "过滤", 7],
+			["r", "重放", 8],
+			...(layout.totalPages > 1 ? ([["←→", "翻页", 6]] as Hint[]) : []),
+			...(layout.maxScrollY > 0 ? ([["↑↓", "滚动", 6]] as Hint[]) : []),
 		];
 	}
-	hints.push(["h", "帮助", 0]);
+	// 只有帮助浮层在当前宽度真能画出来时才广告 `h`：画不出来时整项不显示，
+	// 把位子留给本页能真正生效的 `q` / `↑↓`，也不再展示一个按键后毫无反应的提示。
+	if (helpOverlayGeometry(layout, palette.ascii)) hints.push(["h", "帮助", 1]);
+
 	const sep = " · ";
-	const widthOf = (list: Hint[]) =>
-		list.reduce((sum, [key, label]) => sum + visibleWidth(key) + 1 + visibleWidth(label), 0) + Math.max(0, list.length - 1) * visibleWidth(sep) + 2;
-	const room = Math.max(1, w - 4);
-	while (hints.length > 1 && widthOf(hints) > room) {
-		const worst = hints.reduce((idx, hint, i) => (hint[2] > hints[idx]![2] ? i : idx), 0);
-		if (hints[worst]![2] === 0) break;
-		hints.splice(worst, 1);
+	const cellW = ([key, label]: Hint) => visibleWidth(key) + 1 + visibleWidth(label);
+	/**
+	 * 词组总宽 = 各词组 + 词组间分隔符。底栏左右各占 1 列外框、词组区左侧留 1 列空白、
+	 * 右侧再留 2 列不贴框，因此可用宽度是 w - 5（20 列下限时正好只留当前页退出键）。
+	 */
+	const barW = (list: Hint[]) =>
+		list.reduce((sum, hint) => sum + cellW(hint), 0) + Math.max(0, list.length - 1) * visibleWidth(sep);
+	const capacity = w - 5;
+	// 按优先级从低到高顺序入座，遇到第一个放不下的就停：让位严格按优先级递减，
+	// 不会出现「低优先级的小词组挤进来、高优先级的反而缺席」这种不连续的底栏。
+	const kept = new Set<number>([0]);
+	const candidates = hints
+		.slice(1)
+		.map((hint, i) => ({ hint, i: i + 1 }))
+		.sort((a, b) => a.hint[2] - b.hint[2] || a.i - b.i);
+	for (const { i } of candidates) {
+		if (barW(hints.filter((_, idx) => kept.has(idx) || idx === i)) > capacity) break;
+		kept.add(i);
 	}
 	const keyStyle = palette.style("accent", { bold: true });
 	const labelStyle = palette.style("muted");
 	const sepStyle = palette.style("dim");
 	let x = 2;
-	const end = 2 + room;
-	x += canvas.drawText(x, y, " ", labelStyle, end - x, false, palette.ascii);
-	hints.forEach(([key, label], i) => {
-		if (x >= end) return;
-		if (i > 0) x += canvas.drawText(x, y, sep, sepStyle, end - x, false, palette.ascii);
-		x += canvas.drawText(x, y, key, keyStyle, end - x, true, palette.ascii);
+	const end = w - 2;
+	// 按原始顺序渲染保留项：宽屏下提示顺序与键位保持不变。
+	let first = true;
+	for (const [i, [key, label]] of hints.entries()) {
+		if (!kept.has(i)) continue;
+		if (!first) x += canvas.drawText(x, y, sep, sepStyle, end - x, false, palette.ascii);
+		first = false;
+		// 正常保留项都经过宽度预算，不会触发省略号；只有极窄宽度下连必留项都放不下时
+		// 才退成省略号截断，避免溢出外框。
+		x += canvas.drawText(x, y, key, keyStyle, end - x, false, palette.ascii);
 		x += canvas.drawText(x, y, ` ${label}`, labelStyle, end - x, true, palette.ascii);
-	});
-	if (x < end) canvas.drawText(x, y, " ", labelStyle, end - x, false, palette.ascii);
+	}
 }
 
-function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
-	const rows: Array<[string, string]> = [
+/**
+ * 帮助浮层的几何与可见性判定：底栏据此决定要不要广告 `h`，绘制与输入吞键也共用它，
+ * 保证「广告的键一定可见」且「浮层画不出来时不会白吃按键」。
+ */
+export function helpOverlayGeometry(
+	layout: ViewLayout,
+	ascii: boolean,
+): { x: number; y: number; boxW: number; boxH: number; keyW: number } | undefined {
+	const rows = helpRows();
+	const legend = helpLegend(ascii);
+	const keyW = Math.max(...rows.map(([key]) => visibleWidth(key)), ...legend.map(([key]) => visibleWidth(key))) + 2;
+	const textW = Math.max(...rows.map(([, text]) => visibleWidth(text)), ...legend.map(([, text]) => visibleWidth(text)));
+	const boxW = Math.min(layout.width - 4, keyW + textW + 4);
+	const totalRows = rows.length + 1 + legend.length;
+	const boxH = Math.min(layout.height - 2, totalRows + 2);
+	if (boxW < 24 || boxH < 5) return undefined;
+	return {
+		x: Math.floor((layout.width - boxW) / 2),
+		y: Math.max(1, Math.floor((layout.height - boxH) / 2)),
+		boxW,
+		boxH,
+		keyW,
+	};
+}
+
+function helpRows(): Array<[string, string]> {
+	return [
 		["Esc / q", "关闭视图（详情 / 任务面板中返回上一层）"],
 		["← / →", "部门翻页（任务面板中切换页签）"],
 		["↑ / ↓ / PgUp / PgDn", "纵向滚动（展开时间线 / 任务面板时移动选中项）"],
@@ -1542,18 +1589,26 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		["空格", "关系连线：关 → 等待关系（谁在等谁）→ 派活关系（谁派给谁）"],
 		["h", "打开 / 关闭本帮助"],
 	];
-	const legend: Array<[string, string]> = palette.ascii
-		? [["> ===", "message in flight: head + trail"], ["...", "route preview / afterglow"]]
-		: [["▶━━━━", "飞行中的消息：飞信头朝向行进方向，身后是彗星尾"], ["┈┈┈▼", "淡点线：即将经过的路线 / 抵达后的余晖"]];
-	const keyW = Math.max(...rows.map(([key]) => visibleWidth(key)), ...legend.map(([key]) => visibleWidth(key))) + 2;
-	const textW = Math.max(...rows.map(([, text]) => visibleWidth(text)), ...legend.map(([, text]) => visibleWidth(text)));
-	const boxW = Math.min(layout.width - 4, keyW + textW + 4);
-	const totalRows = rows.length + 1 + legend.length;
-	const boxH = Math.min(layout.height - 2, totalRows + 2);
-	if (boxW < 24 || boxH < 5) return;
-	const x = Math.floor((layout.width - boxW) / 2);
-	const y = Math.max(1, Math.floor((layout.height - boxH) / 2));
+}
 
+function helpLegend(ascii: boolean): Array<[string, string]> {
+	return ascii
+		? [
+				["> ===", "message in flight: head + trail"],
+				["...", "route preview / afterglow"],
+			]
+		: [
+				["▶━━━━", "飞行中的消息：飞信头朝向行进方向，身后是彗星尾"],
+				["┈┈┈▼", "淡点线：即将经过的路线 / 抵达后的余晖"],
+			];
+}
+
+function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
+	const geo = helpOverlayGeometry(layout, palette.ascii);
+	if (!geo) return;
+	const rows = helpRows();
+	const legend = helpLegend(palette.ascii);
+	const { x, y, boxW, boxH, keyW } = geo;
 	canvas.drawBox(x, y, boxW, boxH, palette.style("accent", { bold: true }), {
 		kind: "rounded",
 		title: " /steward view 快捷键 ",
