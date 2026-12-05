@@ -3,6 +3,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	chmodSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -24,6 +25,7 @@ import {
 	runStewardCommand,
 	runtimeModule,
 	saveTeam,
+	skip,
 	stewardPaths,
 } from "./lib/context.mjs";
 
@@ -562,68 +564,130 @@ await check("专属命令帮助：/steward -h 与全部子命令 -h/--help 输�
 	}
 });
 
+// 复现「模块加载吃掉 5s+ 仍须通过」：`STEWARD_UNIT_TEST_CHILD_START_DELAY_MS=6500 node scripts/unit.mjs subcommands`。
+// 复现「无子进程枚举能力的平台（win32）」：`STEWARD_UNIT_TEST_CHILD_ENUM=none node scripts/unit.mjs subcommands`。
+// 复现「调度慢」：`STEWARD_UNIT_TEST_CHILD_FN_DELAY_MS=2000 node scripts/unit.mjs subcommands`
+// （让看门狗 timer 比注册值晚一大截才拿到事件循环，旧版 `watchdog.ms < 2000` 会在这种情况下假红）。
+// 这三个注入变量只影响本用例 spawn 出来的那个被测子进程，其它用例与生产逻辑不动。
+const WATCHDOG_TIMEOUT_MS = 250;
+
 await check("unit runner：单条 check 超时立即标红、吐出缓冲日志、清掉派生子进程并快速退出（防 900s 死锁）", async () => {
 	const { spawnSync } = await import("node:child_process");
 	const { pathToFileURL } = await import("node:url");
-	const { buildDir } = await import("./lib/context.mjs");
+	const { buildDir, childEnumMode } = await import("./lib/context.mjs");
+	// 枚举能力由平台决定，但可用 `STEWARD_UNIT_TEST_CHILD_ENUM` 强制注入：
+	// 无枚举能力的平台（win32）在本机跑不到，不注入就永远验不了它不会假红。
+	const enumMode = childEnumMode();
+	const canEnumerate = enumMode !== "none";
 	const dir = mkdtempSync(join(tmpdir(), "steward-unit-timeout-"));
 	const pidFile = join(dir, "sleeper.pid");
+	// 断言证据：被测子进程落盘「用例体是否真进过」与「超时后是否继续往下执行」。
+	// 超时是否按注册值触发，只靠真实报错文本里的毫秒数验证，不再由夹具自产自验一个数值。
+	const evidenceFile = join(dir, "watchdog.json");
 	const contextUrl = pathToFileURL(join(root, "scripts/unit/lib/context.mjs")).href;
+	const startDelayMs = Math.max(0, Number(process.env.STEWARD_UNIT_TEST_CHILD_START_DELAY_MS ?? 0) || 0);
+	// 模拟「调度的恶意延迟」：在用例体里同步占住事件循环，看门狗 timer 只能晚于注册值才拿到事件循环。
+	const fnDelayMs = Math.max(0, Number(process.env.STEWARD_UNIT_TEST_CHILD_FN_DELAY_MS ?? 0) || 0);
 	const script = `
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, existsSync } from "node:fs";
+const startDelayMs = ${startDelayMs};
+// 模拟「模块加载比 5s 还慢」：延时放在 import 之前，属于看门狗之外的启动开销。
+if (startDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, startDelayMs));
 const { check: runCheck } = await import(${JSON.stringify(contextUrl)});
-await runCheck("模拟死锁用例", async () => {
-	console.log("死锁前诊断输出");
-	const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });
-	writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
-	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+const canEnumerate = ${canEnumerate};
+const fnDelayMs = ${fnDelayMs};
+let bodyEntered = false;
+process.on("exit", () => {
+	try {
+		writeFileSync(
+			${JSON.stringify(evidenceFile)},
+			JSON.stringify({ bodyEntered, reachedAfter: false }),
+		);
+	} catch {}
 });
+await runCheck("模拟死锁用例", async () => {
+	bodyEntered = true;
+	console.log("死锁前诊断输出");
+	// 调度慢的等效场景：同步阻塞让 timer 迟到（墙钟上已远超 250ms），看门狗照样得按注册值报超时。
+	if (fnDelayMs > 0) {
+		const until = Date.now() + fnDelayMs;
+		while (Date.now() < until) {}
+	}
+	// 只在本平台真能枚举子进程时才起 60s sleeper：无枚举能力时起了也没人能清理，
+	// 它用 stdio:"inherit" 持住输出管道会让父进程一直等 EOF（60s 假死）。
+	if (canEnumerate) {
+		const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });
+		writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
+	}
+	// 死循环：本用例唯一的正常退出路径只能是看门狗（这也是“超时”的因果证据）。
+	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+}, { timeoutMs: ${WATCHDOG_TIMEOUT_MS} });
+writeFileSync(${JSON.stringify(evidenceFile)}, JSON.stringify({ bodyEntered, reachedAfter: true }));
 console.log("不应继续执行到后续用例");
 `;
 	try {
-		const env = { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_CHECK_TIMEOUT_MS: "250" };
+		const env = { ...process.env, STEWARD_UNIT_BUILD: buildDir };
 		delete env.PI_UNIT_VERBOSE;
-		const t0 = Date.now();
+		delete env.PI_UNIT_CHECK_TIMEOUT_MS;
+		// 外部硬边界：只为避免用例真挂死（中途包含 node 启动、人工拖慢与故意占住事件循环的时长），不属于被测断言。
+		const hardLimitMs = 10_000 + startDelayMs + fnDelayMs;
 		const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
 			cwd: root,
 			env,
 			encoding: "utf8",
-			timeout: 10_000,
+			timeout: hardLimitMs,
 		});
-		const elapsed = Date.now() - t0;
 		const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
-		assert(res.status === 1 && !res.error, `单条超时应以退出码 1 快速退出：status=${res.status} err=${res.error?.message} out=${out}`);
-		assert(elapsed < 5_000, `250ms 超时用例不应长时间挂起，实际 ${elapsed}ms`);
+		assert(
+			res.status === 1 && !res.error,
+			`单条超时应以退出码 1 快速退出（外部硬边界 ${hardLimitMs}ms）：status=${res.status} err=${res.error?.message} out=${out}`,
+		);
 		assert(out.includes("死锁前诊断输出"), `精简模式下超时也必须吐出已缓冲日志：${out}`);
 		assert(out.includes("FAIL  模拟死锁用例:") && out.includes("用例超时"), `应明确标红并点名超时用例：${out}`);
 		assert(out.includes("因单条用例超时提前终止") && !out.includes("不应继续执行到后续用例"), `超时后应立即终止 runner：${out}`);
-		if (process.platform === "linux" && existsSync(pidFile)) {
-			const sleeperPid = Number(readFileSync(pidFile, "utf8").trim());
-			if (Number.isFinite(sleeperPid) && sleeperPid > 0) {
-				// SIGKILL 后若容器内 pid 1 未及时回收孤儿，进程会停在僵尸态（stat 首字段 Z，对 kill(pid, 0) 仍返回 0）。
-				const isGoneOrZombie = () => {
-					try {
-						process.kill(sleeperPid, 0);
-					} catch {
-						return true;
-					}
-					try {
-						const stat = readFileSync(`/proc/${sleeperPid}/stat`, "utf8");
-						const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
-						return state === "Z" || state === "X";
-					} catch {
-						return true;
-					}
-				};
-				let terminated = isGoneOrZombie();
-				const deadline = Date.now() + 1_500;
-				while (!terminated && Date.now() < deadline) {
-					await new Promise((resolve) => setTimeout(resolve, 20));
-					terminated = isGoneOrZombie();
+		// 注册值证据：超时消息里的时长就是生产代码实际注册的 `timeoutMs`（经 formatTimeoutDuration 格式化），
+		// 换成墙钟窗口只能验“差不多快到 250ms”，验不了“按注册值触发”。
+		assert(out.includes(`用例超时（> ${WATCHDOG_TIMEOUT_MS}ms`), `超时消息应点名 ${WATCHDOG_TIMEOUT_MS}ms 这一注册值：${out}`);
+		assert(existsSync(evidenceFile), `用例体未落盘证据，无法判定它是否真进过死循环：${out}`);
+		const evidence = JSON.parse(readFileSync(evidenceFile, "utf8"));
+		assert(evidence.bodyEntered === true, "用例体必须真进入过死循环，否则超时不是被看门狗掐断的");
+		assert(evidence.reachedAfter === false, `超时后不得继续执行后续语句（进程应被 process.exit 提前终止）`);
+		if (canEnumerate) {
+			// 派生子进程 sleeper 用 stdio:"inherit" 持有本进程的输出管道，必须被看门狗清理，否则外层 `| tail` 会一直等 EOF。
+			// pid 文件缺一不可：读不到就无法证明清理发生过，直接判红而不是跳过。
+			assert(existsSync(pidFile), `sleeper 未写出 pid 文件，无法验证子进程清理：${out}`);
+			const pidRaw = readFileSync(pidFile, "utf8");
+			const sleeperPid = Number(pidRaw.trim());
+			assert(Number.isInteger(sleeperPid) && sleeperPid > 0, `pid 文件内容应为正整数 pid，实际 ${JSON.stringify(pidRaw)}`);
+			// SIGKILL 后若容器内 pid 1 未及时回收孤儿，进程会停在僵尸态（stat 首字段 Z，对 kill(pid, 0) 仍返回 0）；
+			// 非 Linux 没有 /proc，只靠 signal 0 探活（孤儿被 init 立即回收，无需僵尸特判）。
+			const isGoneOrZombie = () => {
+				try {
+					process.kill(sleeperPid, 0);
+				} catch (error) {
+					return error?.code !== "EPERM";
 				}
-				assert(terminated, `超时退出前应终止派生的子进程 sleeper(${sleeperPid})`);
+				if (enumMode !== "proc") return false;
+				try {
+					const stat = readFileSync(`/proc/${sleeperPid}/stat`, "utf8");
+					const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+					return state === "Z" || state === "X";
+				} catch {
+					return true;
+				}
+			};
+			let terminated = isGoneOrZombie();
+			// 这是「等内核完成回收」的有界轮询，不是延迟阈值断言：只要最终被回收就算通过。
+			const reapedDeadline = Date.now() + 5_000;
+			while (!terminated && Date.now() < reapedDeadline) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				terminated = isGoneOrZombie();
 			}
+			assert(terminated, `超时退出前应终止派生的子进程 sleeper(${sleeperPid})`);
+		} else {
+			// 无枚举能力：按平台约束根本不启用 sleeper，也就不能硬断言“它已退出”（必误红）。
+			assert(!existsSync(pidFile), `无子进程枚举能力（${enumMode}）时不得启动无人清理的 60s sleeper：${out}`);
 		}
 	} finally {
 		if (existsSync(pidFile)) {
@@ -634,6 +698,203 @@ console.log("不应继续执行到后续用例");
 				} catch {}
 			}
 		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 收口①：非法枚举值只该“跳过清理”，绝不能把异常抛回调用者——收尾路径上的异常会盖掉
+// `cleanupCreatedTempDirs()` 与 `process.exit(1)`（旧版表现：缺“提前终止”行，且对外吐出栈帧）。
+await check("unit runner：非法 STEWARD_UNIT_TEST_CHILD_ENUM 时超时退出仍清理临时目录并 exit(1)", async () => {
+	const { spawnSync } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const { buildDir } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-bogus-enum-"));
+	const tmpDirFile = join(dir, "tmpdir.txt");
+	const contextUrl = pathToFileURL(join(root, "scripts/unit/lib/context.mjs")).href;
+	const script = `
+import { writeFileSync } from "node:fs";
+const { check: runCheck, freshProject } = await import(${JSON.stringify(contextUrl)});
+// 交给 runner 托管一个临时目录：只有 cleanupCreatedTempDirs 真跑过，它才会消失。
+writeFileSync(${JSON.stringify(tmpDirFile)}, freshProject("bogus-enum").dir);
+await runCheck("模拟死锁用例", async () => {
+	console.log("死锁前诊断输出");
+	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+}, { timeoutMs: ${WATCHDOG_TIMEOUT_MS} });
+`;
+	try {
+		const env = { ...process.env, STEWARD_UNIT_BUILD: buildDir, STEWARD_UNIT_TEST_CHILD_ENUM: "bogus" };
+		delete env.PI_UNIT_VERBOSE;
+		delete env.PI_UNIT_CHECK_TIMEOUT_MS;
+		delete env.PI_UNIT_KEEP_TMP;
+		const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+		assert(
+			res.status === 1 && !res.error,
+			`非法枚举值也必须以退出码 1 收尾：status=${res.status} err=${res.error?.message} out=${out}`,
+		);
+		assert(out.includes("因单条用例超时提前终止"), `收尾路径不得被异常跳过：${out}`);
+		assert(!out.includes("killDirectChildren"), `枚举失败不得把异常抛回调用者（输出里出现了对外栈帧）：${out}`);
+		const tmpDir = readFileSync(tmpDirFile, "utf8").trim();
+		assert(!existsSync(tmpDir), `超时退出前应清理用例托管的临时目录：${tmpDir} 仍存在`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 收口②：`ps` 是外部命令，可能被负载/权限/PATH 拖得永不返回。没有自身预算时，
+// 超时退出路径会被它拖住，外层只剩硬边界（旧版表现：status=null + ETIMEDOUT）。
+// 假 `ps` 靠 POSIX shell 脚本 + `chmod` 模拟挂起；无 POSIX shell 的平台（win32）无法构造该现场，显式跳过。
+await check("unit runner：子进程枚举的 ps 挂起时不拖死超时退出（有界预算）", async () => {
+	if (process.platform === "win32") skip("win32 没有 POSIX shell，造不出会挂起的假 ps");
+	const { spawnSync } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const { buildDir } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-ps-hang-"));
+	const usedFile = join(dir, "ps-used.txt");
+	// 标记文件路径经环境变量传入、脚本内用双引号安全引用：TMPDIR 里带字面 `$`、空格或反引号也不会写歪。
+	const fakeBin = join(dir, "bin");
+	mkdirSync(fakeBin, { recursive: true });
+	// 挂起时长 15s：远超外层 12s 硬边界（足以证明“没有自身预算就会被拖死”），
+	// 但自身必定结束，因此故意去掉 ps timeout 的负控跑完后不会留下长寿命 sleep 孤儿。
+	const fakePs = join(fakeBin, "ps");
+	writeFileSync(fakePs, "#!/bin/sh\necho used > \"$STEWARD_FAKE_PS_MARKER\"\nexec sleep 15\n", "utf8");
+	chmodSync(fakePs, 0o755);
+	const contextUrl = pathToFileURL(join(root, "scripts/unit/lib/context.mjs")).href;
+	const script = `
+const { check: runCheck } = await import(${JSON.stringify(contextUrl)});
+await runCheck("模拟死锁用例", async () => {
+	console.log("死锁前诊断输出");
+	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+}, { timeoutMs: ${WATCHDOG_TIMEOUT_MS} });
+`;
+	// 外层硬边界比 ps 自身预算宽裕：挂起的 ps 若有界被杀，这条路径只多花它那点预算。
+	const hardLimitMs = 12_000;
+	try {
+		const env = {
+			...process.env,
+			PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+			STEWARD_UNIT_BUILD: buildDir,
+			STEWARD_UNIT_TEST_CHILD_ENUM: "ps",
+			// 路径只在这里出现一次：由假 ps 自己展开变量，避免拼接时被再解释。
+			STEWARD_FAKE_PS_MARKER: usedFile,
+		};
+		delete env.PI_UNIT_VERBOSE;
+		delete env.PI_UNIT_CHECK_TIMEOUT_MS;
+		const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+			timeout: hardLimitMs,
+		});
+		const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+		assert(
+			res.status === 1 && !res.error,
+			`ps 挂起时仍须在自身预算内以退出码 1 收尾（不得拖到外层硬边界 ${hardLimitMs}ms）：status=${res.status} err=${res.error?.message} out=${out}`,
+		);
+		assert(out.includes("因单条用例超时提前终止"), `ps 挂起不得跳过收尾：${out}`);
+		assert(out.includes(`用例超时（> ${WATCHDOG_TIMEOUT_MS}ms`), `退出码变了也不得改报错文本：${out}`);
+		// 证明本次真走了 ps 分支（而不是枚举方式被悄悄跳过）。
+		assert(existsSync(usedFile), `假 ps 未被调用，未覆盖 ps 分支：${out}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 收尾③：`ps` 只输出文本，pid 必须自己校验。`process.kill(0)` 打整进程组、`process.kill(-1)` 打全部可杀进程，
+// 小数、超出安全整数范围的文本也根本不是可寻址 pid——这些值一旦外传就是灾难。
+// 本用例不起真实 sleeper、不发任何真实信号：子进程内把 `process.kill` 换成纯记录器（一律不转交），
+// 用固定在假 ps 输出里的正 PID 验证「解析出的目标」与「信号参数」，因此与内核回收时序（含 subreaper 延迟回收）无关。
+const STATIC_CHILD_PID = 424242;
+
+await check("unit runner：ps 输出的 0/-1/越界 pid 不得传给 process.kill（只杀正的安全整数）", async () => {
+	if (process.platform === "win32") skip("win32 没有 POSIX shell 与 ps，造不出该分支");
+	const { spawnSync } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const { buildDir } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-ps-pid-"));
+	const killLog = join(dir, "kill.log");
+	const psOut = join(dir, "ps-out.txt");
+	const usedFile = join(dir, "ps-used.txt");
+	const fakeBin = join(dir, "bin");
+	mkdirSync(fakeBin, { recursive: true });
+	const fakePs = join(fakeBin, "ps");
+	writeFileSync(fakePs, "#!/bin/sh\necho used > \"$STEWARD_FAKE_PS_MARKER\"\ncat \"$STEWARD_FAKE_PS_OUT\"\n", "utf8");
+	chmodSync(fakePs, 0o755);
+	const contextUrl = pathToFileURL(join(root, "scripts/unit/lib/context.mjs")).href;
+	const script = `
+import { appendFileSync, writeFileSync } from "node:fs";
+const killLog = ${JSON.stringify(killLog)};
+const psOut = ${JSON.stringify(psOut)};
+// 纯记录器：把全部入参落盘，但绝不转交真实 kill——危险值（0/-1/越界）只记录、永不执行。
+process.kill = (pid, signal) => {
+	try {
+		appendFileSync(killLog, JSON.stringify({ pid, signal }) + "\\n");
+	} catch {}
+	return true;
+};
+const { check: runCheck } = await import(${JSON.stringify(contextUrl)});
+await runCheck("模拟死锁用例", async () => {
+	console.log("死锁前诊断输出");
+	// 假 ps 的输出：前五行都是绝不能被接受的 pid（整组播/越界/非整数），最后一行是固定的正 PID。
+	writeFileSync(psOut, [
+		"0 " + process.pid,
+		"-1 " + process.pid,
+		"9007199254740993 " + process.pid,
+		"12345678901234567890 " + process.pid,
+		"3.5 " + process.pid,
+		"${STATIC_CHILD_PID} " + process.pid,
+	].join("\\n") + "\\n");
+	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+}, { timeoutMs: ${WATCHDOG_TIMEOUT_MS} });
+`;
+	const hardLimitMs = 10_000;
+	try {
+		const env = {
+			...process.env,
+			PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+			STEWARD_UNIT_BUILD: buildDir,
+			STEWARD_UNIT_TEST_CHILD_ENUM: "ps",
+			STEWARD_FAKE_PS_MARKER: usedFile,
+			STEWARD_FAKE_PS_OUT: psOut,
+		};
+		delete env.PI_UNIT_VERBOSE;
+		delete env.PI_UNIT_CHECK_TIMEOUT_MS;
+		const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+			timeout: hardLimitMs,
+		});
+		const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+		assert(res.status === 1 && !res.error, `超时仍须以退出码 1 收尾：status=${res.status} err=${res.error?.message} out=${out}`);
+		assert(out.includes("因单条用例超时提前终止"), `收尾路径不得被跳过：${out}`);
+		// 假 ps 真被调用过，且它吐出的危险行确实存在：否则“没传给 kill”是空断言。
+		assert(existsSync(usedFile), `假 ps 未被调用，未覆盖 ps 分支：${out}`);
+		const psLines = readFileSync(psOut, "utf8").trim().split("\n");
+		assert(psLines.length === 6, `假 ps 输出应有 6 行（5 条危险 pid + 1 条固定正 PID），实际 ${psLines.length} 行`);
+		assert(existsSync(killLog), `一次 kill 都没记录，无法证明收尾路径走到了清理：${out}`);
+		const kills = readFileSync(killLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+		const badPids = kills.filter((k) => !(Number.isSafeInteger(k.pid) && k.pid > 0)).map((k) => k.pid);
+		assert(
+			badPids.length === 0,
+			`ps 输出的非法 pid 被传给了 process.kill（0=整进程组、-1=全部可杀）：${JSON.stringify(badPids)}`,
+		);
+		// 正向断言：解析出的目标就是假 ps 里那条固定正 PID，且信号固定为 SIGKILL。
+		assert(kills.length > 0, `固定正 PID 应被传入 process.kill，实际一次都没有：${out}`);
+		assert(
+			kills.every((k) => k.pid === STATIC_CHILD_PID),
+			`只允许把固定正 PID ${STATIC_CHILD_PID} 传给 kill，实际 ${JSON.stringify(kills.map((k) => k.pid))}`,
+		);
+		assert(
+			kills.every((k) => k.signal === "SIGKILL"),
+			`清理用的信号必须是 SIGKILL，实际 ${JSON.stringify(kills.map((k) => k.signal))}`,
+		);
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

@@ -7,6 +7,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import {
 	tmpdir,
 } from "node:os";
@@ -104,29 +105,96 @@ function formatTimeoutDuration(ms) {
 }
 
 /**
- * 超时提前退出前，尽力结束本进程直接派生、仍未退出的子进程（Linux 经 `/proc` 枚举 ppid），
+ * 子进程枚举能力：`proc`（Linux 经 `/proc` 枚举 ppid）、`ps`（其它 POSIX 经 `ps -A -o pid= -o ppid=`）、
+ * `none`（win32 无此类枚举手段）。
+ *
+ * `STEWARD_UNIT_TEST_CHILD_ENUM` 仅供单测夹具注入：用来强制走某一条分支
+ * （特别是 `none`），否则「无枚举能力的平台」这条路径在本机永远跑不到，
+ * 也就永远发现不了它在硬断言“sleeper 已退出”时必然误红。
+ */
+export function childEnumMode() {
+	const forced = process.env.STEWARD_UNIT_TEST_CHILD_ENUM?.trim();
+	if (forced === "none" || forced === "proc" || forced === "ps") return forced;
+	if (forced !== undefined && forced !== "" && forced !== "auto") {
+		throw new Error(`STEWARD_UNIT_TEST_CHILD_ENUM 只支持 auto/proc/ps/none，实际 ${JSON.stringify(forced)}`);
+	}
+	if (process.platform === "linux") return "proc";
+	if (process.platform === "win32") return "none";
+	return "ps";
+}
+
+/**
+ * 超时提前退出前，尽力结束本进程直接派生、仍未退出的子进程（Linux 经 `/proc` 枚举 ppid，
+ * 其它 POSIX 经 `ps` 枚举 ppid；无枚举能力时不做），
  * 防止死锁测试留下的子进程继续占着 stdout/stderr 管道拖住外层 `| tail` 等命令。
  */
 function killDirectChildren() {
-	if (process.platform !== "linux") return;
+	const myPid = process.pid;
 	try {
-		const myPid = process.pid;
-		for (const entry of readdirSync("/proc")) {
-			if (!/^\d+$/.test(entry)) continue;
-			const pid = Number(entry);
-			if (pid === myPid) continue;
+		const mode = childEnumMode();
+		if (mode === "none") return;
+		const pids = mode === "proc" ? directChildrenViaProc(myPid) : directChildrenViaPs(myPid);
+		for (const pid of pids) {
 			try {
-				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-				const afterComm = stat.slice(stat.lastIndexOf(")") + 2);
-				const ppid = Number(afterComm.split(" ")[1]);
-				if (ppid === myPid) process.kill(pid, "SIGKILL");
+				process.kill(pid, "SIGKILL");
 			} catch {
 				// 进程可能刚退出或无权访问，忽略。
 			}
 		}
 	} catch {
-		// /proc 不可用时跳过。
+		// 枚举方式非法（如 STEWARD_UNIT_TEST_CHILD_ENUM=bogus）或 `/proc`/`ps` 不可用时跳过；
+		// 本函数在超时退出的收尾路径上，绝不能抛回调用者，否则清理临时目录与 exit(1) 会被跳过。
 	}
+}
+
+function directChildrenViaProc(myPid) {
+	const out = [];
+	for (const entry of readdirSync("/proc")) {
+		if (!/^\d+$/.test(entry)) continue;
+		const pid = Number(entry);
+		if (pid === myPid) continue;
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			const afterComm = stat.slice(stat.lastIndexOf(")") + 2);
+			if (Number(afterComm.split(" ")[1]) === myPid) out.push(pid);
+		} catch {
+			// 进程可能刚退出或无权访问，忽略。
+		}
+	}
+	return out;
+}
+
+// `ps` 是外部命令，可能因机器负载、权限或 PATH 异常而卡住：给一个有限预算，
+// 超时由 execFileSync 杀掉子进程并抛 ETIMEDOUT，由 killDirectChildren 的 catch 跳过清理。
+// 不设预算时 `ps` 挂起会把超时退出路径一起拖住（外层等不到 exit 1）。
+const PS_TIMEOUT_MS = 3_000;
+
+/**
+ * `ps` 的输出只是文本，pid 必须自己校验：`process.kill` 把 `0` 解释成「本进程所在的整个进程组」、
+ * `-1` 解释成「全部可杀进程」，另外小数/超出安全整数范围的值根本不是可寻址 pid。
+ * 只收正的安全整数，其余一律丢弃，绝不外传给 `process.kill`。
+ */
+function isKillableChildPid(pid) {
+	return Number.isSafeInteger(pid) && pid > 0;
+}
+
+function directChildrenViaPs(myPid) {
+	// macOS / BSD 没有 /proc；`ps -A -o pid= -o ppid=` 输出与 Linux 上的 `ps` 兼容（两列空白分隔）。
+	const raw = execFileSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "ignore"],
+		timeout: PS_TIMEOUT_MS,
+		killSignal: "SIGKILL",
+	});
+	const out = [];
+	for (const line of raw.split("\n")) {
+		const cols = line.trim().split(/\s+/);
+		if (cols.length !== 2) continue;
+		const pid = Number(cols[0]);
+		if (!isKillableChildPid(pid) || pid === myPid) continue;
+		if (Number(cols[1]) === myPid) out.push(pid);
+	}
+	return out;
 }
 
 class CheckTimeoutError extends Error {}
