@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
 	LiveContext,
 	ROLE_TOOLS,
@@ -19,10 +19,14 @@ import {
 	saveTeam,
 	skip,
 	stewardPaths,
+	createTeamDir,
+	notesFile,
+	taskBodyFile,
+	taskBodyHint,
 	writeBoard,
 } from "./lib/context.mjs";
 
-const { buildMemberState, visibleTeamMembersFor, MEMBER_TASK_MAX_CHARS } = injectModule;
+const { buildMemberState, visibleTeamMembersFor, MEMBER_TASK_MAX_CHARS, MEMBER_NOTES_MAX_CHARS, BOARD_MAX_CHARS } = injectModule;
 
 function buildSampleTeam(dir) {
 	const paths = stewardPaths(dir);
@@ -127,8 +131,11 @@ await check("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离
 		const spilledPath = join(paths.root, "tasks", `${res.taskId}.md`);
 		assert(existsSync(spilledPath) && readFileSync(spilledPath, "utf8") === huge, "超长任务应完整落盘到 tasks/<taskId>.md");
 		const w1ActiveCtx = runtime.memberContextOf("w1").state;
-		assert(w1ActiveCtx.includes(`get_task({ taskId: "${res.taskId}" })`) && w1ActiveCtx.includes(`.pi/steward/tasks/${res.taskId}.md`),
-			`active 状态块应给出 get_task 与全文路径：${w1ActiveCtx}`);
+		// 指路必须指向**本团队**状态目录的真实绝对路径：隔离 checkout 里相对项目根的
+		// `.pi/steward/...` 读不到，命名团队下还会指到别的团队。
+		const spilledHint = taskBodyFile(paths, res.taskId);
+		assert(w1ActiveCtx.includes(`get_task({ taskId: "${res.taskId}" })`) && w1ActiveCtx.includes(`read ${spilledHint}`),
+			`active 状态块应给出 get_task 与全文绝对路径 ${spilledHint}：${w1ActiveCtx}`);
 		hold.resolve();
 		await runtime.settlePending(2000);
 		const w1ReviewCtx = runtime.memberContextOf("w1").state;
@@ -5085,6 +5092,158 @@ await check("task-model/rework-early-finish-metrics：首轮已记 metricStatus=
 			`两轮应分别记 50k 与 400k：${JSON.stringify(rows)}`,
 		);
 		assert(sum.byRole[0].usage.total === 450_000, `聚合总计应为 450k：${JSON.stringify(sum)}`);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都指向本团队真实文件，默认与旧账本兼容", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tm-statepaths-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		// 命名团队：必须能用真实团队路径造出可读文件（而不是默认团队的 `.pi/steward/`）。
+		const namedPaths = createTeamDir(dir, "alpha");
+		ensureDirs(namedPaths);
+		const namedTeam = loadTeam(namedPaths);
+		hireMembers(namedTeam, namedPaths, [
+			{ name: "m_fix", codename: "老周", role: "manager", department: "修复部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" },
+		]);
+		saveTeam(namedPaths, namedTeam);
+		const longText = (max, unit) => unit.repeat(Math.ceil((max + 400) / unit.length));
+		const board = longText(BOARD_MAX_CHARS, "命名团队黑板行。");
+		const notes = longText(MEMBER_NOTES_MAX_CHARS, "命名团队交接笔记。");
+		writeBoard(namedPaths, board);
+		writeFileSync(notesFile(namedPaths, "w1"), notes, "utf8");
+		const longGoal = "命名团队超长工单正文。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 11));
+		const bodyPath = taskBodyFile(namedPaths, "t-named-long");
+		mkdirSync(join(namedPaths.root, "tasks"), { recursive: true });
+		writeFileSync(bodyPath, longGoal, "utf8");
+
+		const team = loadTeam(namedPaths);
+		const entry = (taskId, text, taskFile) => ({
+			taskId,
+			assigner: "boss",
+			assignerLabel: "boss",
+			state: "active",
+			text,
+			...(taskFile ? { taskFile } : {}),
+		});
+
+		// 1) 三处截断指路：给出的是本团队真实绝对路径，且照提示 read 得到完整内容。
+		const named = buildMemberState({
+			member: team.members.w1,
+			team,
+			statuses: [],
+			paths: namedPaths,
+			board,
+			notes,
+			tasks: [entry("t-named-long", longGoal, bodyPath)],
+		}).state;
+		const hints = [notesFile(namedPaths, "w1"), namedPaths.board, bodyPath];
+		for (const hint of hints) assert(named.includes(`read ${hint}`), `命名团队指路应指向 ${hint}：${named.slice(0, 400)}`);
+		assert(!named.includes("read .pi/steward/board.md") && !named.includes("read .pi/steward/notes/w1.md"),
+			"命名团队不应再给默认团队的相对路径");
+		assert(existsSync(namedPaths.board) && readFileSync(namedPaths.board, "utf8") === board, "黑板指路文件应可读且是完整内容");
+		assert(readFileSync(notesFile(namedPaths, "w1"), "utf8") === notes, "笔记指路文件应可读且是完整内容");
+		assert(readFileSync(bodyPath, "utf8") === longGoal, "正文指路文件应可读且是完整内容");
+
+		// 2) 默认团队：路径仍落在 `.pi/steward/`（绝对路径前缀正确、内容可读）。
+		ensureDirs(paths);
+		writeBoard(paths, board);
+		writeFileSync(notesFile(paths, "w1"), notes, "utf8");
+		const defBody = taskBodyFile(paths, "t-def-long");
+		mkdirSync(join(paths.root, "tasks"), { recursive: true });
+		writeFileSync(defBody, longGoal, "utf8");
+		assert(defBody.startsWith(paths.root) && defBody.includes(".pi/steward/tasks/"), `默认团队正文路径应在 .pi/steward/tasks 下：${defBody}`);
+		const defState = buildMemberState({
+			member: team.members.w1,
+			team,
+			statuses: [],
+			paths,
+			board,
+			notes,
+			tasks: [entry("t-def-long", longGoal, defBody)],
+		}).state;
+		for (const hint of [notesFile(paths, "w1"), paths.board, defBody]) {
+			assert(defState.includes(`read ${hint}`), `默认团队指路应指向 ${hint}`);
+			assert(existsSync(hint), `默认团队指路文件应存在：${hint}`);
+		}
+
+		// 2b) 隔离 checkout：指路必须是绝对路径，换个 cwd 也能打开（相对路径在 worktree 里会指错地方）。
+		for (const hint of [notesFile(namedPaths, "w1"), namedPaths.board, bodyPath]) {
+			assert(isAbsolute(hint), `指路必须是绝对路径才能在隔离 checkout 打开：${hint}`);
+		}
+		// 不用 process.chdir 验证：单测是多域名进程池，worker 的 cwd 一旦悬空（临时目录随后被删）
+		// 会把后续跨进程域一起带红；绝对路径本身即保证任何 cwd 下都能打开。
+
+		// 3) 账本里遗留的默认团队相对路径 + 本团队正文缺失：不得回退到默认团队的同 ID 正文，
+		//    只保留 get_task 指路。旧三处写盘一直用本团队 paths.root，旧相对值本身就是指路 bug，
+		//    靠它「救」会把 read 引到另一个团队的同序号正文（跨队串正文比不给指路更危险）。
+		const legacyDir = join(dir, ".pi", "steward", "tasks");
+		mkdirSync(legacyDir, { recursive: true });
+		const legacyAbs = join(legacyDir, "t-legacy.md");
+		writeFileSync(legacyAbs, longGoal, "utf8");
+		// 默认团队同 ID 正文真实存在（正是旧回退会命中的那个文件），用来挡住跨队串正文回归。
+		const defaultSameId = taskBodyFile(paths, "t-legacy");
+		mkdirSync(join(paths.root, "tasks"), { recursive: true });
+		writeFileSync(defaultSameId, longGoal, "utf8");
+		rmSync(join(namedPaths.root, "tasks", "t-legacy.md"), { force: true });
+		assert(taskBodyHint(namedPaths, "t-legacy") === undefined, "本团队正文缺失时不得派生指路路径");
+		const legacyState = buildMemberState({
+			member: team.members.w1,
+			team,
+			statuses: [],
+			paths: namedPaths,
+			tasks: [entry("t-legacy", longGoal, ".pi/steward/tasks/t-legacy.md")],
+		}).state;
+		assert(legacyState.includes('get_task({ taskId: "t-legacy" })'), `缺正文仍应给 get_task 指路：${legacyState.slice(0, 300)}`);
+		assert(!legacyState.includes(`read ${legacyAbs}`) && !legacyState.includes(`read ${defaultSameId}`),
+			`缺正文时不得给任何 read 指路（尤其不能指向默认团队同 ID 正文）：${legacyState.slice(0, 300)}`);
+		assert(!legacyState.includes("read .pi/steward/tasks/t-legacy.md"), "不得把账本里的旧相对路径原样抛给用户");
+
+		// 4) 派活 + 更新落盘也按团队派生：命名团队里长正文写在本团队目录，短工单不留任何 taskFile 文件。
+		const rt = new StewardRuntime({ cwd: dir, teamName: "alpha", deliverToBoss: () => {} });
+		rt.pool.runTask = async () => ({ status: "done", text: "ok" });
+		const long = "命名团队派活长正文。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 10));
+		const created = await rt.createTask("w1", long);
+		const writePath = taskBodyFile(rt.paths, created.taskId);
+		assert(existsSync(writePath) && readFileSync(writePath, "utf8") === long, `命名团队派活正文应落在 ${writePath}`);
+		const rec = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId);
+		assert(rec?.taskFile === writePath, `账本应记绝对路径，实际 ${rec?.taskFile}`);
+		const shortRes = await rt.createTask("w1", "短工单");
+		const shortPath = taskBodyFile(namedPaths, shortRes.taskId);
+		assert(!existsSync(shortPath), "短工单不应落盘正文文件");
+		assert(!rt.assignedTasksOf("w1").find((item) => item.taskId === shortRes.taskId)?.taskFile, "短工单账本不应有 taskFile");
+		const updated = await rt.updateTask("boss", created.taskId, { goal: `${long}补一句` });
+		assert(updated.ok, `update_task 应成功：${JSON.stringify(updated)}`);
+		assert(readFileSync(writePath, "utf8").includes("补一句"), "更新后长正文应写回同一团队目录");
+		const updatedRec = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId);
+		assert(updatedRec?.taskFile === writePath, `更新长正文后账本应仍是本团队绝对路径，实际 ${updatedRec?.taskFile}`);
+		assert(isAbsolute(updatedRec.taskFile), `账本正文路径必须是绝对路径：${updatedRec.taskFile}`);
+
+		// 5) 旧 `.steward/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
+		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));
+		try {
+			mkdirSync(join(legacyRoot, ".steward"), { recursive: true });
+			writeFileSync(join(legacyRoot, ".steward", "team.json"), JSON.stringify({ version: 1, members: {} }), "utf8");
+			const legacyPaths = stewardPaths(legacyRoot, "default");
+			assert(legacyPaths.root === join(legacyRoot, ".steward"), `旧布局应继续落在 .steward：${legacyPaths.root}`);
+			assert(legacyPaths.board === join(legacyRoot, ".steward", "board.md"), `旧布局黑板路径应在 .steward 下：${legacyPaths.board}`);
+			const legacyHint = buildMemberState({
+				member: team.members.w1,
+				team,
+				statuses: [],
+				paths: legacyPaths,
+				board,
+				tasks: [],
+			}).state;
+			assert(legacyHint.includes(`read ${legacyPaths.board}`) && !legacyHint.includes("read .pi/steward/board.md"),
+				`旧 .steward 布局应给旧目录真实路径：${legacyHint.slice(0, 200)}`);
+		} finally {
+			rmSync(legacyRoot, { recursive: true, force: true });
+		}
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

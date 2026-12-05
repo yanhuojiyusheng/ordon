@@ -523,8 +523,27 @@ export function reportFile(paths: StewardPaths, taskId: string): string {
 }
 
 /** 成员交接笔记路径。 */
-export function notesFile(paths: StewardPaths, name: string): string {
+export function notesFile(paths: Pick<StewardPaths, "notes">, name: string): string {
 	return join(paths.notes, `${name}.md`);
+}
+
+/** 超长任务正文的落盘路径（按当前团队状态目录派生，默认团队与命名团队各自独立）。 */
+export function taskBodyFile(paths: Pick<StewardPaths, "root">, taskId: string): string {
+	return join(paths.root, "tasks", `${taskId}.md`);
+}
+
+/**
+ * 状态块里展示的任务正文路径（只用于「完整正文：read ...」的指路）。
+ *
+ * 一律按当前团队状态目录派生（默认团队、命名团队、旧 `.steward/` 布局各自独立），
+ * **且只有该路径上的文件真的存在时才返给指路**：找不到就让调用方只保留 `get_task`，
+ * 绝不回退到账本里的 `taskFile` 原值 —— 旧账本记的默认团队相对路径/绝对路径在命名
+ * 团队里会指向另一个团队的同序号正文，把 `read` 引到错的正文比不给指路更危险。
+ * 旧布局不需要靠账本原值救：`stewardPaths` 已按 `.steward`/`.pi/steward` 与团队名派生。
+ */
+export function taskBodyHint(paths: Pick<StewardPaths, "root">, taskId: string): string | undefined {
+	const derived = taskBodyFile(paths, taskId);
+	return existsSync(derived) ? derived : undefined;
 }
 
 /** 角色 prompt 路径。 */

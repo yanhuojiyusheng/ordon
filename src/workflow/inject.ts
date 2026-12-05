@@ -8,10 +8,20 @@
  * 4. **没事就不注入**：不在模式里、没有成员也没有可提醒的事 → 返回 undefined。
  */
 
+import { notesFile, STEWARD_DIR, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import type { Member, MemberStatus, Team } from "../team/types.js";
 import { extractTaskGoal } from "./brief.js";
 import { clipText } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
+
+/**
+ * 状态块指路所需的团队路径子集。
+ *
+ * 命名团队的状态目录在 `.pi/steward/teams/<name>/` 下，成员又常在隔离 worktree 里开工：
+ * 硬编码默认团队的 `.pi/steward/...` 会让 `read` 读到别的团队的黑板/笔记，或者干脆不存在。
+ * 因此指路一律用当前团队派生的路径；调用点拿不到 `paths` 时才回退旧的默认团队文案。
+ */
+export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "notes">;
 
 /** 块里显示的团队快照。 */
 export interface InjectInput {
@@ -23,6 +33,11 @@ export interface InjectInput {
 	team: Team;
 	/** 兼容保留字段：实时忙闲与工具态不再进入注入块与 scope，避免频繁重锚破坏前缀缓存。 */
 	statuses: MemberStatus[];
+	/**
+	 * 当前团队的状态目录布局：截断指路要用真实团队路径（命名团队在 `teams/<name>/` 下），
+	 * 不再硬编码默认团队的 `.pi/steward/`。不传时回退默认团队的旧文案。
+	 */
+	paths?: StatePaths;
 	board?: string;
 	/** boss 上一轮是否亲自动手改过文件（只用于报告计数，不进注入块）。 */
 	selfEdit?: { tool: string; path?: string };
@@ -74,9 +89,9 @@ export function sanitizeSectionPayload(text: string): string {
 
 /** 目标文本内联上限。 */
 export const GOAL_MAX_CHARS = 300;
-/** 黑板注入上限：超出按行边界截断并指路 `board()` / `read .pi/steward/board.md`。 */
+/** 黑板注入上限：超出按行边界截断并指路 `board()` / 当前团队的真实 `board.md`。 */
 export const BOARD_MAX_CHARS = 600;
-/** 成员状态块里当前任务正文上限：超长时落盘到 `.pi/steward/tasks/<taskId>.md` 并指路 `get_task`。 */
+/** 成员状态块里当前任务正文上限：超长时落盘到当前团队的 `tasks/<taskId>.md` 并指路 `get_task`。 */
 export const MEMBER_TASK_MAX_CHARS = 1200;
 /** 成员状态块里个人笔记上限。 */
 export const MEMBER_NOTES_MAX_CHARS = 800;
@@ -108,6 +123,8 @@ export interface MemberInjectInput {
 	notes?: string;
 	facts?: string;
 	tasks: readonly MemberTaskEntry[];
+	/** 当前团队状态目录布局：黑板/笔记/长任务正文的截断指路按它派生（不传时回退默认团队文案）。 */
+	paths?: StatePaths;
 	/** 强制删老块并在最新位置重锚（如刚收到新任务或刚结单）。 */
 	reanchor?: boolean;
 }
@@ -276,13 +293,15 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	}
 
 	if (bossTasks.length > 0) {
-		lines.push(formatMemberTasks(bossTasks));
+		lines.push(formatMemberTasks(bossTasks, input.paths));
 	}
 
 	const board = (input.board ?? "").trim();
 	if (board) {
 		const cut = truncateLines(board, BOARD_MAX_CHARS);
-		const hint = cut.truncated ? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：board() 或 read .pi/steward/board.md]` : "";
+		const hint = cut.truncated
+			? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：board() 或 read ${boardHintPath(input.paths)}]`
+			: "";
 		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
@@ -311,7 +330,6 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	};
 }
 
-/** 32 位 FNV-1a 指纹：只用来判「内容有没有变」，不需要抗碰撞，也不引入 node:crypto。 */
 function shortHash(text: string): string {
 	let hashText = 0x811c9dc5;
 	for (let i = 0; i < text.length; i += 1) {
@@ -319,6 +337,33 @@ function shortHash(text: string): string {
 		hashText = Math.imul(hashText, 0x01000193);
 	}
 	return `${text.length}:${(hashText >>> 0).toString(16)}`;
+}
+
+/**
+ * 截断后的「完整内容在哪」指路路径。
+ *
+ * 命名团队的状态目录在 `.pi/steward/teams/<name>/` 下，成员又常在隔离 worktree 里开工：
+ * 硬编码默认团队的 `.pi/steward/...` 会让 `read` 读到别的团队的黑板/笔记，或者干脆不存在。
+ * 有 `paths` 时一律给当前团队的真实绝对路径（worktree 里也可直接打开）；没有 `paths`
+ * （纯文案拼装的调用点）才回退默认团队的旧相对路径。
+ */
+function boardHintPath(paths: StatePaths | undefined): string {
+	return paths ? paths.board : `${STEWARD_DIR}/board.md`;
+}
+
+function notesHintPath(paths: StatePaths | undefined, memberName: string): string {
+	return paths ? notesFile(paths, memberName) : `${STEWARD_DIR}/notes/${memberName}.md`;
+}
+
+function taskBodyHintPath(
+	paths: StatePaths | undefined,
+	taskId: string,
+	recorded?: string,
+): string | undefined {
+	// 拿不到 `paths` 的纯文案调用点保留旧行为（账本原值）；有 `paths` 时只认本团队实际存在的正文，
+	// 缺失一律不给 read 指路（`get_task` 仍然可用，绝不把 read 引到别的团队的同 ID 正文）。
+	if (!paths) return recorded;
+	return taskBodyHint(paths, taskId);
 }
 
 /** 兼容旧调用点：只要块文本。 */
@@ -365,7 +410,7 @@ function formatPeerInline(m: Member, selfName: string, dups: ReadonlySet<string>
 	return memberLabel(m, m.name, dups, selfName);
 }
 
-function formatMemberTasks(tasks: readonly MemberTaskEntry[]): string {
+function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths): string {
 	if (tasks.length === 0) {
 		return "[TASKS]\n暂时无任务，可保持空闲（idle）。";
 	}
@@ -393,7 +438,8 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[]): string {
 			.join("\n");
 		lines.push(indented);
 		if (body.truncated) {
-			const fileHint = current.taskFile ? ` 或 read ${current.taskFile}` : "";
+			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile);
+			const fileHint = bodyPath ? ` 或 read ${bodyPath}` : "";
 			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
 		}
 		if (current.plan && current.plan.steps.length > 0) {
@@ -459,14 +505,16 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const board = (input.board ?? "").trim();
 	if (board) {
 		const cut = truncateLines(board, BOARD_MAX_CHARS);
-		const hint = cut.truncated ? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：read .pi/steward/board.md]` : "";
+		const hint = cut.truncated
+			? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：read ${boardHintPath(input.paths)}]`
+			: "";
 		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
 	const notes = (input.notes ?? "").trim();
 	if (notes) {
 		const cut = truncateLines(notes, MEMBER_NOTES_MAX_CHARS);
-		const hint = cut.truncated ? `\n… [已截断；完整笔记：read .pi/steward/notes/${member.name}.md]` : "";
+		const hint = cut.truncated ? `\n… [已截断；完整笔记：read ${notesHintPath(input.paths, member.name)}]` : "";
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
@@ -475,7 +523,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		lines.push(`[FACTS]\n${sanitizeSectionPayload(facts)}`);
 	}
 
-	lines.push(formatMemberTasks(tasks));
+	lines.push(formatMemberTasks(tasks, input.paths));
 
 	// 成员侧双层 scope：
 	// - 强一致 scope：自身角色/部门、个人交接笔记、自身工单（新派活/update_task/结单）变化时立刻重锚；

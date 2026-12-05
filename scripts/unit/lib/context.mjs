@@ -31,7 +31,8 @@ export const { hireMembers, fireMembers, loadTeam, saveTeam, ensureDirs, assertC
 	await load("team/team.js");
 // 测试夹具目录也是本项目的临时产物：建好就打归属标记，进程被 kill 后的残骸才能被后台清扫回收。
 export const { markManagedTempDir } = await load("project/tmp-cleanup.js");
-export const { stewardPaths, wipeStewardState } = await load("project/paths.js");
+export const { stewardPaths, wipeStewardState, taskBodyFile, taskBodyHint, notesFile, createTeamDir, activeTeamFile } =
+	await load("project/paths.js");
 export const { evaluateHire } = await load("team/hire.js");
 export const { toolsForRole, ROLE_TOOLS } = await load("rack/rack-protocol.js");
 export const { DEFAULT_CONFIG } = await load("team/types.js");

@@ -1605,6 +1605,7 @@ export class StewardRuntime {
 			team: this.team,
 			statuses: this.tracker.all(),
 			bossState: this.bossLiveState,
+			paths: this.paths,
 			board,
 			notes,
 			facts: factsText,
@@ -2313,6 +2314,7 @@ export class StewardRuntime {
 		return this.planState.buildState({
 			team: this.team,
 			statuses: this.tracker.all(),
+			paths: this.paths,
 			board: this.readBoard(),
 			bossTasks,
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),

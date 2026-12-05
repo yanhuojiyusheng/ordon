@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { assertSafeName, reportFile, sessionFile } from "../project/paths.js";
+import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
@@ -1834,12 +1834,13 @@ export class TaskController {
 					if (nextFiles.length > 0) rec.run.files = nextFiles;
 					else delete rec.run.files;
 				}
-				const taskFilePath = join(this.host.paths.root, "tasks", `${cleanId}.md`);
+				const taskFilePath = taskBodyFile(this.host.paths, cleanId);
 				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
 					try {
-						mkdirSync(join(this.host.paths.root, "tasks"), { recursive: true });
+						mkdirSync(dirname(taskFilePath), { recursive: true });
 						writeFileSync(taskFilePath, nextText, "utf8");
-						rec.taskFile = `.pi/steward/tasks/${cleanId}.md`;
+						// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
+						rec.taskFile = taskFilePath;
 					} catch {
 						// 落盘失败不阻断修改。
 					}
@@ -2073,10 +2074,10 @@ export class TaskController {
 			let taskFile: string | undefined;
 			if (text.length > MEMBER_TASK_MAX_CHARS) {
 				try {
-					const tasksDir = join(this.host.paths.root, "tasks");
-					mkdirSync(tasksDir, { recursive: true });
-					writeFileSync(join(tasksDir, `${taskId}.md`), text, "utf8");
-					taskFile = `.pi/steward/tasks/${taskId}.md`;
+					const bodyPath = taskBodyFile(this.host.paths, taskId);
+					mkdirSync(dirname(bodyPath), { recursive: true });
+					writeFileSync(bodyPath, text, "utf8");
+					taskFile = bodyPath;
 				} catch {
 					// 落盘失败不阻断立项。
 				}
@@ -2178,11 +2179,10 @@ export class TaskController {
 				}
 				if (text.length > MEMBER_TASK_MAX_CHARS) {
 					try {
-						const tasksDir = join(this.host.paths.root, "tasks");
-						mkdirSync(tasksDir, { recursive: true });
-						taskFilePath = join(tasksDir, `${taskId}.md`);
+						taskFilePath = taskBodyFile(this.host.paths, taskId);
+						mkdirSync(dirname(taskFilePath), { recursive: true });
 						writeFileSync(taskFilePath, text, "utf8");
-						taskFile = `.pi/steward/tasks/${taskId}.md`;
+						taskFile = taskFilePath;
 					} catch {
 						// 落盘失败不阻断派活。
 					}

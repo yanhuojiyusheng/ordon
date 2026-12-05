@@ -21,7 +21,8 @@
 boss 与所有成员共用 `LiveContext`（[retention.ts](../src/extension/retention.ts)）在 `context_with_system` 动态注入，**不落盘到 `.jsonl`，上下文里永远只保留 1 份**：
 
 - **boss**：包含 `[GOAL]`、稳定编制 `[TEAM]`（全员，不含实时忙闲/工具名/在途工单）、`[TASKS]`（自身根任务游标；重锚时顺带展示未完结 `Plan`）、`[BOARD]`、`[NOW]`；实时忙闲、在途工单与成员 `k/N` 步骤进度按需调 `get_task({ taskId?, section? })`（默认 `section: "assigned"`；查全队活跃步骤树传 `section: "plan"`）。
-- **非 boss 成员**：包含 `[CWD]`（由 rack 注入的当前真实工作目录，即主目录或隔离 worktree 路径）、`[TEAM]`（首行固定 `总协调: boss`，其余按角色裁剪且不含 boss 与同事实时态）、`[BOARD]`、`[NOTES]`/`[FACTS]`（有则显示）、`[TASKS]`（仅展开 `Current` 与 `Next`，重锚时顺带附当前 `Plan`，超长正文落盘至 `.pi/steward/tasks/<taskId>.md`，全员可调 `get_task({ taskId? })` 查看完整列表或全文）。
+- **非 boss 成员**：包含 `[CWD]`（由 rack 注入的当前真实工作目录，即主目录或隔离 worktree 路径）、`[TEAM]`（首行固定 `总协调: boss`，其余按角色裁剪且不含 boss 与同事实时态）、`[BOARD]`、`[NOTES]`/`[FACTS]`（有则显示）、`[TASKS]`（仅展开 `Current` 与 `Next`，重锚时顺带附当前 `Plan`，超长正文落盘至当前团队的 `tasks/<taskId>.md`，全员可调 `get_task({ taskId? })` 查看完整列表或全文）。
+  - **截断指路一律指向当前团队的真实路径**：`[BOARD]` / `[NOTES]` / 长工单正文被截断时，提示里的 `read` 路径由 `stewardPaths` 派生（默认团队为 `.pi/steward/board.md`，命名团队为 `.pi/steward/teams/<name>/board.md`），账本 `taskFile` 同样写绝对路径；成员在隔离 checkout 里也能直接打开。长工单正文只在**本团队目录下那份文件真的存在**时才给 `read` 指路，缺失就只保留 `get_task({ taskId })`——账本里遗留的默认团队相对路径一概不再作为回退候选（旧三处写盘始终用本团队 `paths.root`，旧相对值本身就是指路 bug，照它读会串到另一个团队的同序 ID 正文）。不重写历史数据。
   - `[TEAM]` 可见范围：
     - **部长**：`boss` + 本部门全员 + 其他所有部门的部长；
     - **部门内普通成员**：`boss` + 本部门全员；

@@ -1,7 +1,7 @@
 import type { StewardPaths } from "../project/paths.js";
 import type { HireRequest } from "../team/approval.js";
 import type { MemberStatus, Team } from "../team/types.js";
-import { buildStewardState, type MemberTaskEntry, type StewardState } from "./inject.js";
+import { buildStewardState, type MemberTaskEntry, type StewardState, type StatePaths } from "./inject.js";
 
 /**
  * 前台 Boss 的任务标题、自改统计、卡死提醒与 `[STEWARD ACTIVE]` 状态块组装器。
@@ -45,6 +45,8 @@ export class PlanState {
 	buildState(input: {
 		team: Team;
 		statuses: MemberStatus[];
+		/** 当前团队状态目录布局：截断指路按它派生（命名团队在 `teams/<name>/` 下）。 */
+		paths?: StatePaths;
 		board: string;
 		bossTasks: MemberTaskEntry[];
 		tasks: Map<string, string>;
@@ -60,6 +62,7 @@ export class PlanState {
 			task: this.task,
 			team: input.team,
 			statuses: input.statuses,
+			...(input.paths ? { paths: input.paths } : {}),
 			board: input.board,
 			bossTasks: input.bossTasks,
 			selfEdit: this.recentSelfEdit(),
