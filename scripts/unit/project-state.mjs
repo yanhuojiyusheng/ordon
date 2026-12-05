@@ -1,5 +1,6 @@
 import {
 	appendFileSync,
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -34,6 +35,7 @@ import {
 	loadTeam,
 	readBoard,
 	saveTeam,
+	skip,
 	stewardPaths,
 	toolsForRole,
 	wipeStewardState,
@@ -390,6 +392,73 @@ await check("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非�
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+await check(
+	"临时清理：清扫撞 0500 子目录报 EACCES 时保留原归属标记（原字节），不降级为 skippedUnowned，恢复权限后二扫成功删除",
+	async () => {
+		const { load } = await import("./lib/context.mjs");
+		const { sweepStaleTempDirs, DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER } = await load("project/tmp-cleanup.js");
+
+		// 0500 子目录挡得住的只有非 root 的 POSIX 运行时。
+		if (process.platform === "win32") skip("win32 没有 POSIX 目录权限语义，造不出 EACCES");
+		if (process.getuid?.() === 0) skip("root 下 0500 挡不住递归删除，造不出 EACCES");
+
+		const root = mkdtempSync(join(tmpdir(), "tmp-cleanup-eacces-"));
+		const now = 1_800_000_000_000;
+		const oldSec = (now - DEFAULT_STALE_TMP_MS - 60_000) / 1000;
+		const touch = (target, sec) => utimesSync(target, sec, sec);
+
+		// 原标记的 pid/createdAt 明显不是当前进程：复原必须原样回写，不得拿新标记覆盖。
+		const dir = join(root, "steward-eacces-marker");
+		const blocked = join(dir, "s-blocked");
+		const markerPath = join(dir, MANAGED_TMP_MARKER);
+		const markerBytes = `${JSON.stringify({
+			version: 1,
+			tool: "pi-steward",
+			pid: 424242,
+			createdAt: "1999-01-01T00:00:00.000Z",
+		})}\n`;
+		let unlocked = false;
+		try {
+			mkdirSync(blocked, { recursive: true });
+			writeFileSync(join(blocked, "payload.txt"), "x", "utf8");
+			writeFileSync(markerPath, markerBytes, "utf8");
+			for (const target of [join(blocked, "payload.txt"), blocked, markerPath, dir]) touch(target, oldSec);
+			chmodSync(blocked, 0o500);
+
+			const first = sweepStaleTempDirs({ baseDir: root, now, maxDurationMs: 5_000 });
+			assert(first.errors >= 1, `撞 0500 子目录应记入 errors：${JSON.stringify(first)}`);
+			assert(first.removed.length === 0, `未真正删除时不得计入 removed：${JSON.stringify(first)}`);
+			assert(existsSync(dir), "rmSync 半途失败后目录仍在，必须保留");
+			assert(
+				first.skippedUnowned === 0,
+				`保留标记后不得降级为 skippedUnowned：${JSON.stringify(first)}`,
+			);
+			assert(existsSync(markerPath), "清扫失败后归属标记必须仍在（否则下一轮会被当成无主残留永久滞留）");
+			assert(
+				readFileSync(markerPath, "utf8") === markerBytes,
+				`复原必须原样写回原标记（pid/createdAt 不得改），实际 ${readFileSync(markerPath, "utf8").slice(0, 80)}`,
+			);
+
+			// 恢复权限后第二次清扫：这次应当真正删掉，且不再报错。
+			chmodSync(blocked, 0o700);
+			unlocked = true;
+			const second = sweepStaleTempDirs({ baseDir: root, now, maxDurationMs: 5_000 });
+			assert(second.errors === 0, `恢复权限后二次清扫不应再报错：${JSON.stringify(second)}`);
+			assert(second.removed.includes(dir), `恢复权限后应成功删除该目录：${JSON.stringify(second)}`);
+			assert(!existsSync(dir), "二次清扫成功后目录必须已从磁盘消失");
+		} finally {
+			if (!unlocked) {
+				try {
+					chmodSync(blocked, 0o700);
+				} catch {
+					// 夹具可能未建成，忽略。
+				}
+			}
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
 
 await check("日志路径归口：metrics / task-history / timeline / token-trace 落入 logs/ 且兼容合并读取旧扁平位置", async () => {
 	const { load } = await import("./lib/context.mjs");

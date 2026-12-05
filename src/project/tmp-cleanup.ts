@@ -81,19 +81,49 @@ export function markManagedTempDir(dir: string): void {
 }
 
 /**
- * 只有带合法归属标记的目录才算本项目产物。
- * 标记只接受小的普通文件：符号链接、FIFO/设备等先经 `lstat` 拒掉，
- * 免得把别人指向的标记文件认成自己的，或在读管道时阻塞。
+ * 读出合法归属标记的**原始字节**；不是本项目产物时返回 `null`。
+ *
+ * 保留原始字节是为了在 `rmSync` 中途失败时原样复原：某些运行时（Node 22）的递归删除会
+ * 先删掉标记、再撞上 0500 子目录抛 EACCES，目录还在却没标记，下一轮就会被当成
+ * 「无主残留」永久滞留。复原必须写回原字节，不能拿当前进程新建的标记覆盖 `createdAt`/`pid`。
  */
-function hasManagedMarker(dir: string): boolean {
+function readManagedMarker(dir: string): string | null {
 	const markerPath = join(dir, MANAGED_TMP_MARKER);
 	try {
 		const st = lstatSync(markerPath);
-		if (!st.isFile() || st.size > MAX_MARKER_BYTES) return false;
-		const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as Partial<TempOwnerMarker>;
-		return parsed.version === 1 && parsed.tool === "pi-steward";
+		if (!st.isFile() || st.size > MAX_MARKER_BYTES) return null;
+		const raw = readFileSync(markerPath, "utf8");
+		const parsed = JSON.parse(raw) as Partial<TempOwnerMarker>;
+		if (parsed.version !== 1 || parsed.tool !== "pi-steward") return null;
+		return raw;
 	} catch {
-		return false;
+		return null;
+	}
+}
+
+/**
+ * `rmSync` 半途失败后，若目录仍在而标记已被删掉，就把原标记字节静默写回。
+ * 标记还在（有的运行时先删子项、标记留到最后）则什么都不做；任何失败一律吞掉。
+ */
+function restoreManagedMarker(dir: string, raw: string): void {
+	const target = join(dir, MANAGED_TMP_MARKER);
+	try {
+		lstatSync(target);
+		return;
+	} catch {
+		// 只有确认标记缺失才复原。
+	}
+	const tmp = `${target}.restore.tmp`;
+	try {
+		// 写临时文件再 rename，避免留下只写了一半的标记；内容原样，不改 pid/createdAt。
+		writeFileSync(tmp, raw, "utf8");
+		renameSync(tmp, target);
+	} catch {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {
+			// 残留临时文件无归属标记，下一轮清扫也不会误删，无需上报。
+		}
 	}
 }
 
@@ -241,7 +271,9 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 		}
 
 		// 归属标记是硬门槛：没有它就不是本项目的临时产物，绝不删除。
-		if (!hasManagedMarker(fullPath)) {
+		// 顺手留下原始字节：删除半途失败时要用它原样复原。
+		const markerBytes = readManagedMarker(fullPath);
+		if (markerBytes === null) {
 			result.skippedUnowned += 1;
 			continue;
 		}
@@ -266,6 +298,9 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 			result.removed.push(fullPath);
 		} catch {
 			result.errors += 1;
+			// 递归删除可能先删掉标记、再撞上 0500 子目录抛 EACCES（Node 22 实测如此）：
+			// 目录还在却没有标记，下一轮就会被误判为无主残留而永久滞留。原样复原标记。
+			restoreManagedMarker(fullPath, markerBytes);
 		}
 	}
 
