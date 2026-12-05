@@ -21,6 +21,7 @@
 	},
 	"scripts": {
 		"check": "pnpm typecheck && pnpm lint && pnpm unit && pnpm check:docs",
+		"check:verbose": "PI_UNIT_VERBOSE=1 pnpm check",
 		"typecheck": "tsc --noEmit",
 		"lint": "biome lint src scripts",
 		"e2e": "python3 scripts/e2e-tui.py",

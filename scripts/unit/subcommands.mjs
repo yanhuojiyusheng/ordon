@@ -403,17 +403,32 @@ await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失
 await check("unit runner：支持按功能域筛选并准确对账条数，未知域直接失败", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { buildDir } = await import("./lib/context.mjs");
+	const compactEnv = { ...process.env, STEWARD_UNIT_BUILD: buildDir };
+	delete compactEnv.PI_UNIT_VERBOSE;
 	const filtered = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "authz"], {
 		cwd: root,
-		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir },
+		env: compactEnv,
 		encoding: "utf8",
 	});
 	assert(filtered.includes("6 项全部通过"), `单域过滤 authz 应只跑 6 条并对账通过：${filtered}`);
+	assert(!filtered.includes("PASS  "), `默认精简模式不应打印逐条 PASS 行：${filtered}`);
+	const verbose = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "authz"], {
+		cwd: root,
+		env: compactEnv,
+		encoding: "utf8",
+	});
+	assert(verbose.includes("PASS  ") && verbose.includes("6 项全部通过"), `--verbose 应展开逐条 PASS 行并对账通过：${verbose}`);
+	const shortVerbose = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "--", "-v", "authz"], {
+		cwd: root,
+		env: compactEnv,
+		encoding: "utf8",
+	});
+	assert(shortVerbose.includes("PASS  ") && shortVerbose.includes("6 项全部通过"), `-- -v 应跳过 pnpm 透传分隔符并展开逐条 PASS 行：${shortVerbose}`);
 	let unknownFailed = false;
 	try {
 		execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "no-such-suite"], {
 			cwd: root,
-			env: { ...process.env, STEWARD_UNIT_BUILD: buildDir },
+			env: compactEnv,
 			encoding: "utf8",
 			stdio: "pipe",
 		});

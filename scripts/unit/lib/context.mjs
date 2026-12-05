@@ -80,6 +80,8 @@ export const { buildBossPrompt, BOSS_RULES, DEFAULT_BOSS_PERSONA } = await load(
 export const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.js");
 
 export const state = { failed: 0, passed: 0, skipped: 0 };
+export const isVerbose = () => process.env.PI_UNIT_VERBOSE === "1";
+
 /**
  * 用例体的「显式跳过」标记。
  *
@@ -99,20 +101,38 @@ export const skip = (reason) => {
  *
  * `fn` 可以是 async（报告 M14：以前不 await，异步用例里的断言抛错会被吞掉，
  * 于是它们永远 PASS）。异步用例的失败也要计入 failed，所以这里 await 它。
+ *
+ * 默认精简模式：通过的用例不逐条打印 PASS，也不刷进度条（避免 PTY 捕获大量 \r 噪声），
+ * 用例内的 console.log 先缓冲并在通过后丢弃；一旦失败，先按原序吐出缓冲日志再打 FAIL，
+ * 保留完整排错上下文；SKIP 始终照常显示。
+ * 设置 PI_UNIT_VERBOSE=1（或传 --verbose / -v）恢复逐条实时输出。
  */
 export const check = async (name, fn) => {
+	const verbose = isVerbose();
+	const outerLog = console.log;
+	const buffered = [];
+	if (!verbose) {
+		console.log = (...args) => {
+			buffered.push(args);
+		};
+	}
 	try {
 		await fn();
 		state.passed++;
-		console.log(`PASS  ${name}`);
+		if (verbose) {
+			outerLog(`PASS  ${name}`);
+		}
 	} catch (error) {
 		if (error instanceof CheckSkip) {
 			state.skipped++;
-			console.log(`SKIP  ${name}: ${error.message}`);
+			outerLog(`SKIP  ${name}: ${error.message}`);
 			return;
 		}
 		state.failed++;
-		console.log(`FAIL  ${name}: ${error.message}`);
+		for (const args of buffered) outerLog(...args);
+		outerLog(`FAIL  ${name}: ${error.message}`);
+	} finally {
+		if (!verbose) console.log = outerLog;
 	}
 };
 

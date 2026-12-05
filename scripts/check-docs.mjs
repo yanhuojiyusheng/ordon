@@ -5,7 +5,8 @@
  * H1（reviewer/manager 的「只读」其实是约定，有 bash 就能绕）都只能靠文档结案。
  * 靠人记着改文档是不成立的，所以这里用字符串断言把它们钉住：
  *
- *   pnpm check:docs
+ *   pnpm check:docs              # 默认精简输出（仅汇总与失败明细）
+ *   pnpm check:docs -- --verbose # 展开逐条 PASS 明细（也可用 -v 或 PI_UNIT_VERBOSE=1）
  *
  * 断言失败 = 文档与代码不一致，直接退出码 1（可接进 CI 或收尾门禁）。
  */
@@ -28,11 +29,15 @@ const unitScripts = ["scripts/unit.mjs", ...readdirSync(join(root, "scripts/unit
 	.filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
 	.map((entry) => `scripts/unit/${entry.name}`)];
 
+const verbose = process.argv.includes("--verbose") || process.argv.includes("-v") || process.env.PI_UNIT_VERBOSE === "1";
+
+let passed = 0;
 let failed = 0;
 const check = (name, fn) => {
 	try {
 		fn();
-		console.log(`PASS  ${name}`);
+		passed++;
+		if (verbose) console.log(`PASS  ${name}`);
 	} catch (error) {
 		failed++;
 		console.log(`FAIL  ${name}: ${error.message}`);
@@ -469,9 +474,9 @@ check("结案表：门禁表里的统计数字与实测一致", () => {
 	}
 });
 
-console.log();
+if (verbose || failed > 0) console.log();
 if (failed > 0) {
-	console.log(`${failed} 项失败`);
+	console.log(`check:docs: ${passed} 项通过，${failed} 项失败`);
 	process.exit(1);
 }
-console.log("全部通过");
+console.log(`check:docs: ${passed} 项全部通过`);

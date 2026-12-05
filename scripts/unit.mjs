@@ -4,7 +4,8 @@
  * 做法：先用 tsc 把 src/ 编到临时目录，再对着编出来的 JS 跑断言。
  * 这样断言跑的是真正会被 pi 加载的那份代码，不需要 tsx / vitest。
  *
- *   pnpm unit            # 编 + 跑
+ *   pnpm unit              # 编 + 跑（默认精简输出）
+ *   pnpm unit -- --verbose # 展开逐条 PASS 与用例内日志（也可用 -v 或 PI_UNIT_VERBOSE=1）
  *   node scripts/unit.mjs --skip-build
  */
 
@@ -15,7 +16,11 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const skipBuild = process.argv.includes("--skip-build");
+const cliArgs = process.argv.slice(2);
+const skipBuild = cliArgs.includes("--skip-build");
+if (cliArgs.includes("--verbose") || cliArgs.includes("-v")) {
+	process.env.PI_UNIT_VERBOSE = "1";
+}
 // 报告 M14：构建目录要按运行隔离。以前固定 /tmp/steward-unit，
 // 两个人（或 CI 上两个 job）同时跑就会互相删对方的产物，报出莫名其妙的
 // "Cannot find module"，看起来像代码坏了。
@@ -131,7 +136,8 @@ const domainFiles = readdirSync(new URL("./unit/", import.meta.url)).filter((nam
 if (domainFiles.length !== suites.length || domainFiles.some((name) => !suites.includes(name))) {
 	throw new Error("单测 runner 的功能域清单与 scripts/unit/ 不一致");
 }
-const rawFilters = process.argv.slice(2).filter((arg) => arg !== "--skip-build");
+const flagArgs = new Set(["--", "--skip-build", "--verbose", "-v"]);
+const rawFilters = cliArgs.filter((arg) => !flagArgs.has(arg));
 const requestedSuites = rawFilters.map((arg) => (arg.endsWith(".mjs") ? arg : `${arg}.mjs`));
 const unknownFilters = requestedSuites.filter((name) => !suites.includes(name));
 if (unknownFilters.length > 0) {
@@ -139,10 +145,11 @@ if (unknownFilters.length > 0) {
 	process.exit(1);
 }
 const selectedSuites = requestedSuites.length > 0 ? suites.filter((s) => requestedSuites.includes(s)) : suites;
-for (const suite of selectedSuites) await import(`./unit/${suite}`);
-
-const { state, check, assert, skip, statusModule, visibleWidth, load } = await import("./unit/lib/context.mjs");
+const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose } =
+	await import("./unit/lib/context.mjs");
 const probeCheck = check;
+const startedAt = Date.now();
+for (const suite of selectedSuites) await import(`./unit/${suite}`);
 
 async function finishUnitRun(targetSuites, includeRunnerChecks) {
 	const { passed, failed, skipped } = state;
@@ -166,21 +173,25 @@ async function finishUnitRun(targetSuites, includeRunnerChecks) {
 	const registered = (source.match(/^\s*await check\(/gm) ?? []).length;
 	const executed = passed + failed + skipped;
 	const selfFail = includeRunnerChecks && process.env.PI_UNIT_SELF_FAIL === "1" ? 1 : 0;
-	console.log();
+	const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+	const scopeLabel = `${targetSuites.length} 个域`;
+	if (isVerbose() || failed > 0 || skipped > 0 || executed !== registered + selfFail) {
+		console.log();
+	}
 	if (executed !== registered + selfFail) {
 		console.log(`FAIL  条数对不上：源码注册 ${registered} 条，实际跑了 ${executed} 条（差 ${executed - registered - selfFail}）`);
 		process.exit(1);
 	}
 	if (failed > 0) {
-		console.log(`${passed} 项通过，${skipped} 项跳过，${failed} 项失败`);
+		console.log(`unit: ${scopeLabel} · ${passed} 项通过，${skipped} 项跳过，${failed} 项失败（${elapsed}s）`);
 		process.exit(1);
 	}
 	// R-17：跳过项不能再装在「全部通过」里——环境不够就得看得见。
 	if (skipped > 0) {
-		console.log(`${passed} 项通过，${skipped} 项跳过（共 ${executed} 项）`);
+		console.log(`unit: ${scopeLabel} · ${passed} 项通过，${skipped} 项跳过（共 ${executed} 项，${elapsed}s）`);
 		process.exit(0);
 	}
-	console.log(`${passed} 项全部通过`);
+	console.log(`unit: ${scopeLabel} · ${passed} 项全部通过（${elapsed}s）`);
 	process.exit(0);
 }
 
@@ -218,13 +229,16 @@ await check("L4：状态锁的回调必须是同步的（async 一 await 就提�
 			assert(!match[1], `${file} 里不能给 withStateLock 传 async 回调`);
 		}
 	}
-	// R-17：显式跳过必须单独记账并打 SKIP 行，不能再靠用例体 `return` 冒充 PASS。
-	// 用别名调用 check，不让这行探针被 runner 的静态注册数（/^await check\(/）数进去。
+	// R-17 & 精简输出：显式跳过打 SKIP 行；默认精简模式吞掉通过用例的 PASS 与内部调试日志，
+	// 失败时把缓冲日志与 FAIL 一并吐出；PI_UNIT_VERBOSE=1 恢复逐条 PASS 输出。
+	// 用别名调用 check，不让探针被 runner 的静态注册数（/^await check\(/）数进去。
 	const snapshot = { ...state };
+	const prevVerbose = process.env.PI_UNIT_VERBOSE;
 	const lines = [];
 	const originalLog = console.log;
-	console.log = (line) => lines.push(String(line));
+	console.log = (...args) => lines.push(args.map(String).join(" "));
 	try {
+		delete process.env.PI_UNIT_VERBOSE;
 		await probeCheck("（内部探针）显式跳过的用例", async () => {
 			skip("环境不满足（探针）");
 		});
@@ -234,9 +248,39 @@ await check("L4：状态锁的回调必须是同步的（async 一 await 就提�
 			lines.some((line) => line.startsWith("SKIP  ")),
 			`跳过的用例应打印 SKIP 行（不能是 PASS）：${lines.join(" | ")}`,
 		);
+
+		lines.length = 0;
+		await probeCheck("（内部探针）精简模式通过用例", async () => {
+			console.log("通过时的噪声日志");
+		});
+		assert(lines.length === 0, `精简模式通过用例不应打印 PASS 或内部日志：${lines.join(" | ")}`);
+
+		lines.length = 0;
+		await probeCheck("（内部探针）精简模式失败用例", async () => {
+			console.log("失败前的诊断上下文");
+			throw new Error("探针断言失败");
+		});
+		assert(
+			lines.includes("失败前的诊断上下文") && lines.some((line) => line.startsWith("FAIL  ") && line.includes("探针断言失败")),
+			`精简模式失败时应先吐出缓冲日志再打印 FAIL：${lines.join(" | ")}`,
+		);
+
+		lines.length = 0;
+		process.env.PI_UNIT_VERBOSE = "1";
+		await probeCheck("（内部探针）verbose 模式通过用例", async () => {
+			console.log("verbose 实时日志");
+		});
+		assert(
+			lines.includes("verbose 实时日志") && lines.some((line) => line.startsWith("PASS  ")),
+			`verbose 模式应保留实时日志与 PASS 行：${lines.join(" | ")}`,
+		);
 	} finally {
-		// 断言抛错也要复原：否则探针多的那一条 skipped 会带歪后续条数对账。
+		// 断言抛错也要复原：否则探针多的计数会带歪后续条数对账，环境变量也会泄露。
 		console.log = originalLog;
+		if (prevVerbose === undefined) delete process.env.PI_UNIT_VERBOSE;
+		else process.env.PI_UNIT_VERBOSE = prevVerbose;
+		state.passed = snapshot.passed;
+		state.failed = snapshot.failed;
 		state.skipped = snapshot.skipped;
 	}
 });
