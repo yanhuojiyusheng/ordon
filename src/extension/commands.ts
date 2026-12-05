@@ -631,7 +631,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			} else if (force && artifacts.length > 0) {
 				const records = loadWorktrees(ctx.cwd, target);
 				for (const record of records) {
-					const removed = removeWorktree(record, { force: true });
+					const removed = removeWorktree(record, { force: true, teamName: target });
 					if (!removed.ok) {
 						ctx.ui.notify(`强制清理隔离目录 ${record.taskId} 失败：${removed.reason ?? "未知错误"}`, "error");
 						return;

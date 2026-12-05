@@ -237,7 +237,7 @@ export class WorktreeCoordinator {
 					message: `已合并回 ${record.base}（${merged.commit ?? "?"}）。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
 				};
 			}
-			const cleaned = removeWorktree(record);
+			const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
 			return {
 				ok: cleaned.ok,
 				message: cleaned.ok
@@ -251,7 +251,7 @@ export class WorktreeCoordinator {
 		return this.reviewWorktree(
 			taskId,
 			(record) => {
-				const cleaned = removeWorktree(record, options);
+				const cleaned = removeWorktree(record, { ...options, teamName: this.paths.teamName });
 				return cleaned.ok
 					? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch || "无"}）` }
 					: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
@@ -341,7 +341,7 @@ export class WorktreeCoordinator {
 					kept.push({ taskId: current.taskId, reason: validity.reason });
 					continue;
 				}
-				const cleaned = removeWorktree(current, { force: !validity.exists });
+				const cleaned = removeWorktree(current, { force: !validity.exists, teamName: this.paths.teamName });
 				if (cleaned.ok) {
 					prunedIds.push(current.taskId);
 					if (removeHeldLockFile(lockPath, release)) {

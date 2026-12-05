@@ -203,10 +203,28 @@ export function worktreePath(root: string, taskId: string, teamName: string = DE
 	return join(stewardRoot(root, teamName), "worktrees", slug(taskId));
 }
 
+/** 隔离临时分支的团队前缀（默认团队 `steward/`，命名团队 `steward-team/<team>/`）。 */
+export function worktreeBranchPrefix(teamName: string = DEFAULT_TEAM): string {
+	const resolved = normalizeTeamName(teamName);
+	return resolved === DEFAULT_TEAM ? "steward/" : `steward-team/${slug(resolved)}/`;
+}
+
+/**
+ * 分支是否属于本团队的隔离临时分支。兜底扫盘、清理与孤儿分支回收共用这一处判断，避免规则在几处漂移：
+ * 旧实现只认 `steward/`，命名团队的分支被记成空串、清理时也删不掉，同一 taskId 重建就撞
+ * `branch already exists`。
+ *
+ * 不传 teamName 时按缺省团队（`steward/`）判断，不猜「任意团队」：拿不到团队上下文的调用方
+ * 删不动别的团队的分支是可以接受的（保留现场），反过来把 `steward-team/<任意团队>/` 都认成
+ * 自己的临时分支，就会在没有归属证据时误删他队的待合并提交。
+ */
+export function isWorktreeBranch(branch: string, teamName: string = DEFAULT_TEAM): boolean {
+	return branch.startsWith(worktreeBranchPrefix(teamName));
+}
+
 /** 隔离期的临时分支名（默认团队沿用 `steward/<taskId>`，命名团队使用 `steward-team/<team>/<taskId>` 防冲突）。 */
 export function worktreeBranch(taskId: string, teamName: string = DEFAULT_TEAM): string {
-	const resolved = normalizeTeamName(teamName);
-	return resolved === DEFAULT_TEAM ? `steward/${slug(taskId)}` : `steward-team/${slug(resolved)}/${slug(taskId)}`;
+	return `${worktreeBranchPrefix(teamName)}${slug(taskId)}`;
 }
 
 /** 对应团队的 worktree 锁文件；checkout 与索引均清理后可由上层安全回收。 */
@@ -375,7 +393,7 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 			const path = join(worktreesDir, entry);
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);
-			const branch = detected?.startsWith("steward/") ? detected : "";
+			const branch = detected && isWorktreeBranch(detected, teamName) ? detected : "";
 			records.set(path, { taskId: entry, root, path, branch, base: "", createdAt: 0 });
 		}
 	}
@@ -1062,7 +1080,7 @@ function deleteWorktreeBranch(root: string, branch: string, checkoutPath: string
 }
 
 /** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
-export function removeWorktree(record: WorktreeRecord, options: { force?: boolean } = {}): { ok: boolean; reason?: string } {
+export function removeWorktree(record: WorktreeRecord, options: { force?: boolean; teamName?: string } = {}): { ok: boolean; reason?: string } {
 	const force = options.force === true;
 	if (!force && record.branch && existsSync(record.path) && (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch)) {
 		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
@@ -1086,8 +1104,8 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 			}
 		}
 	}
-	// 只删 steward/* 临时分支，绝不误删用户的主干或特性分支。
-	if (record.branch && record.branch.startsWith("steward/")) {
+	// 只删隔离临时分支（默认团队 `steward/`、命名团队 `steward-team/<team>/`），绝不误删用户的主干或特性分支。
+	if (record.branch && isWorktreeBranch(record.branch, options.teamName)) {
 		const deleted = deleteWorktreeBranch(record.root, record.branch, record.path);
 		if (!deleted.ok) return { ok: false, reason: deleted.reason ?? "分支删除失败" };
 	}
@@ -1272,8 +1290,7 @@ export function pruneMergedOrphanBranches(
 ): string[] {
 	const root = repoRoot(dir);
 	if (!root) return [];
-	const resolved = normalizeTeamName(teamName);
-	const prefix = resolved === DEFAULT_TEAM ? "steward/" : `steward-team/${slug(resolved)}/`;
+	const prefix = worktreeBranchPrefix(teamName);
 	const listed = git(root, ["branch", "--merged", "HEAD", "--format=%(refname:short)", "--list", `${prefix}*`]);
 	if (!listed.ok || !listed.stdout) return [];
 	const removed: string[] = [];

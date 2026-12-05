@@ -12,6 +12,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -3485,6 +3486,80 @@ await check("worktree：隔离目录内硬拦包管理器写依赖与整目录 n
 		} finally {
 			wt.removeWorktree(created, { force: true });
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：命名团队分支归属识别（清理删分支、兜底扫盘不记空串）", async () => {
+	const { createTeamDir } = await load("project/paths.js");
+	const dir = freshRepo("wt-named-team");
+	createTeamDir(dir, "alpha");
+	const state = join(dir, ".pi/steward/teams/alpha");
+	try {
+		// 1) 正常清理：命名团队的临时分支必须一并删除，否则同一 taskId 重建会撞 `branch already exists`。
+		const first = wt.createWorktree({ root: dir, taskId: "t-named", teamName: "alpha" });
+		assert(first.branch === "steward-team/alpha/t-named", `命名团队分支名不符：${first.branch}`);
+		const cleaned = wt.removeWorktree(first, { force: true, teamName: "alpha" });
+		assert(cleaned.ok, `命名团队 worktree 应能清理：${cleaned.reason}`);
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${first.branch}`]).ok,
+			"清理后命名团队临时分支必须删除（残留会让同 taskId 重撞 branch already exists）");
+		const rebuilt = wt.createWorktree({ root: dir, taskId: "t-named", teamName: "alpha" });
+		assert(rebuilt.branch === first.branch && existsSync(rebuilt.path), `同 taskId 应能重建：${rebuilt.branch}`);
+		wt.removeWorktree(rebuilt, { force: true, teamName: "alpha" });
+
+		// 2) 兜底扫盘：索引丢失且目录脱离 git 登记（被改名）后，仍应识别命名团队分支而不是空串。
+		const scanned = wt.createWorktree({ root: dir, taskId: "t-named-scan", teamName: "alpha" });
+		const expectedBranch = scanned.branch;
+		rmSync(join(state, "worktree-index", "t-named-scan.json"), { force: true });
+		const movedPath = join(state, "worktrees", "t-named-orphan");
+		renameSync(scanned.path, movedPath);
+		const listed = wt.loadWorktrees(dir, "alpha");
+		const orphan = listed.find((record) => record.taskId === "t-named-orphan");
+		assert(orphan, `兜底扫盘应收录改名后的目录：${JSON.stringify(listed)}`);
+		assert(orphan.branch === expectedBranch,
+			`兜底扫盘应识别命名团队分支（旧实现只认 steward/ 会记成空串）：${JSON.stringify(orphan)}`);
+		// 收尾：改名不动的旧登记已成陈旧条目，prune 掉再删分支（真实 drop 路径已在上一步验证）。
+		wt.git(dir, ["worktree", "prune"]);
+		rmSync(movedPath, { recursive: true, force: true });
+		wt.git(dir, ["branch", "-D", expectedBranch], false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：分支归属缺省按默认团队，清理绝不波及其他团队", async () => {
+	const { createTeamDir } = await load("project/paths.js");
+	const { isWorktreeBranch } = wt;
+	// 1) 缺省语义：不传 teamName 只认默认团队前缀，绝不把命名团队的分支都当成自己的临时分支。
+	assert(isWorktreeBranch("steward/t-x"), "缺省应识别默认团队临时分支");
+	assert(!isWorktreeBranch("steward-team/alpha/t-x"), "缺省（无团队上下文）不得把命名团队分支当成自己的临时分支");
+	assert(isWorktreeBranch("steward-team/alpha/t-x", "alpha"), "显式 alpha 应识别 alpha 分支");
+	assert(!isWorktreeBranch("steward-team/beta/t-x", "alpha"), "显式 alpha 不得跨团队识别");
+	assert(!isWorktreeBranch("steward/t-x", "alpha"), "显式 alpha 不得识别默认团队分支");
+	assert(!isWorktreeBranch("user-feature"), "普通用户分支永远不算临时分支");
+
+	const dir = freshRepo("wt-cross-team");
+	createTeamDir(dir, "alpha");
+	createTeamDir(dir, "beta");
+	try {
+		const alpha = wt.createWorktree({ root: dir, taskId: "t-shared", teamName: "alpha" });
+		const beta = wt.createWorktree({ root: dir, taskId: "t-shared", teamName: "beta" });
+		const hasBranch = (branch) => wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
+
+		// 2) 显式 teamName 的清理只删本团队分支，同名的另一团队 checkout/分支原样保留。
+		const cleanedAlpha = wt.removeWorktree(alpha, { force: true, teamName: "alpha" });
+		assert(cleanedAlpha.ok, `显式 alpha 清理应成功：${cleanedAlpha.reason}`);
+		assert(!hasBranch(alpha.branch), "显式 alpha 清理应删除 alpha 分支");
+		assert(existsSync(beta.path) && hasBranch(beta.branch), "显式 alpha 清理绝不能动 beta 的目录与分支");
+
+		// 3) 无 teamName 的清理：目录照删，但缺省团队语义下不得删命名团队分支。
+		const cleanedBeta = wt.removeWorktree(beta, { force: true });
+		assert(cleanedBeta.ok, `无 teamName 清理应成功：${cleanedBeta.reason}`);
+		assert(!existsSync(beta.path), "无 teamName 清理仍应移除 checkout 目录");
+		assert(hasBranch(beta.branch),
+			"无 teamName（缺省默认团队语义）绝不能删命名团队分支，缺少归属就不猜");
+		wt.git(dir, ["branch", "-D", beta.branch], false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

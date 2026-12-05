@@ -746,7 +746,7 @@ await check("多团队：worktree 目录、分支前缀与清理按团队隔离�
 	assert(worktreeArtifacts(repo, "default").length === 0 && worktreeArtifacts(repo, "alpha").length > 0, "worktreeArtifacts 应按团队独立统计");
 	wipeStewardState(repo, "default");
 	assert(existsSync(recAlpha.path), "clear default 后 alpha 的 worktree 必须完好保留");
-	assert(removeWorktree(recAlpha, { force: true }).ok, "清理 alpha worktree");
+	assert(removeWorktree(recAlpha, { force: true, teamName: "alpha" }).ok, "清理 alpha worktree");
 });
 
 await check("多团队：仅用户可通过 /steward team 切换，对 Boss 透明且各团队独立记录 token-trace", async () => {
@@ -860,6 +860,41 @@ await check("多团队：仅用户可通过 /steward team 切换，对 Boss 透�
 	} finally {
 		if (prevEnv === undefined) delete process.env.PI_STEWARD_TEAM;
 		else process.env.PI_STEWARD_TEAM = prevEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("多团队：team delete --force 只清目标团队的隔离目录与分支，不波及其他团队", async () => {
+	const { load, freshRepo } = await import("./lib/context.mjs");
+	const { createTeamDir } = await load("project/paths.js");
+	const { createWorktree, git } = await load("workflow/worktree.js");
+
+	const dir = freshRepo("multiteam-delete-force", true);
+	createTeamDir(dir, "alpha");
+	createTeamDir(dir, "beta");
+	const alphaRec = createWorktree({ root: dir, taskId: "t-shared", teamName: "alpha" });
+	const betaRec = createWorktree({ root: dir, taskId: "t-shared", teamName: "beta" });
+	const hasBranch = (branch) => git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
+	const notes = [];
+	const commands = new Map();
+	const registerSteward = (await load("extension/steward.js")).default;
+	const pi = {
+		registerCommand: (name, def) => commands.set(name, def),
+		registerTool: () => {},
+		on: () => {},
+	};
+	registerSteward(pi);
+	const cmd = commands.get("steward");
+	const ctx = { cwd: dir, ui: { notify: (msg) => notes.push(msg), confirm: async () => true } };
+	try {
+		// 先切到 alpha，再删 beta（非当前团队）：走 commands.ts 的逐条 removeWorktree 分支。
+		await cmd.handler("team use alpha", ctx);
+		notes.length = 0;
+		await cmd.handler("team delete beta --force", ctx);
+		assert(!existsSync(join(dir, ".pi/steward/teams/beta")), `beta 团队目录应被删除：${notes.join(" | ")}`);
+		assert(existsSync(alphaRec.path) && hasBranch(alphaRec.branch), "删除 beta 绝不能波及 alpha 的隔离目录与分支");
+		assert(!existsSync(betaRec.path) && !hasBranch(betaRec.branch), `beta 的隔离目录与分支应一并清理：${notes.join(" | ")}`);
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
