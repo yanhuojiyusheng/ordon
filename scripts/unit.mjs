@@ -17,6 +17,20 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const cliArgs = process.argv.slice(2);
+if (cliArgs.includes("-h") || cliArgs.includes("--help")) {
+	console.log(`用法: pnpm unit [-- <选项>] [测试域...]
+
+选项:
+  -v, --verbose        展开逐条 PASS 与用例内日志（等价于 PI_UNIT_VERBOSE=1）
+  --skip-build         跳过 tsc 编译，复用已有构建产物（可配合 STEWARD_UNIT_BUILD）
+  -h, --help           显示帮助信息
+
+示例:
+  pnpm unit                          # 默认精简模式跑全量单测
+  pnpm unit worktree authz           # 只跑指定功能域
+  pnpm unit -- --verbose authz       # 展开指定功能域的完整通过明细`);
+	process.exit(0);
+}
 const skipBuild = cliArgs.includes("--skip-build");
 if (cliArgs.includes("--verbose") || cliArgs.includes("-v")) {
 	process.env.PI_UNIT_VERBOSE = "1";

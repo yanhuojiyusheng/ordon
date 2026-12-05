@@ -685,8 +685,9 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		return;
 	}
 	if (action === "drop" && (taskId === "--all" || taskId === "all")) {
+		const teamName = deps.currentTeam?.() ?? runtime.paths.teamName;
 		const records = runtime.worktreeList();
-		const artifacts = worktreeArtifacts(ctx.cwd);
+		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
 		if (records.length === 0 && artifacts.length === 0) {
 			ctx.ui.notify("没有待清理的隔离目录", "info");
 			return;

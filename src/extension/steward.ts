@@ -37,6 +37,12 @@ import {
 	parseHireArgs,
 	renderRoster,
 } from "./commands.js";
+import {
+	formatAllCommandsHelp,
+	formatSubcommandHelp,
+	isSubcommandHelpRequest,
+	type StewardSubcommand,
+} from "./command-help.js";
 import { readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
@@ -69,6 +75,7 @@ const SUBCOMMANDS = new Set([
 	"view",
 	"logs",
 	"team",
+	"help",
 ]);
 
 /** 草案期会改仓库的三类工具（shell 另走沙箱判定）。 */
@@ -219,12 +226,40 @@ export interface StewardCommandDeps {
 export function parseStewardCommand(raw: string): { sub: string; rest: string[]; restText: string; task: string } {
 	const text = raw.trim();
 	const [first = "", ...rest] = text.split(/\s+/);
-	const sub = SUBCOMMANDS.has(first) ? first : "";
+	if (first === "-h" || first === "--help") {
+		return { sub: "help", rest, restText: rest.join(" ").trim(), task: text };
+	}
+	const sub = SUBCOMMANDS.has(first as StewardSubcommand) ? first : "";
 	return { sub, rest, restText: rest.join(" ").trim(), task: text };
+}
+
+/** 若整条 `/steward` 输入是在请求 `-h` / `--help` / `help`，返回应展示的帮助文本与级别。 */
+export function resolveCommandHelp(raw: string): { text: string; level: "info" | "warning" } | undefined {
+	const [first = ""] = raw.trim().split(/\s+/);
+	const { sub, rest } = parseStewardCommand(raw);
+	if (sub === "help") {
+		if (first === "help" && rest.length > 0 && rest.every((tok) => tok === "-h" || tok === "--help")) {
+			return { text: formatSubcommandHelp("help") ?? formatAllCommandsHelp(), level: "info" };
+		}
+		const target = rest.find((tok) => tok !== "-h" && tok !== "--help");
+		if (!target) return { text: formatAllCommandsHelp(), level: "info" };
+		const detail = formatSubcommandHelp(target);
+		if (detail) return { text: detail, level: "info" };
+		return { text: `未知子命令：${target}\n\n${formatAllCommandsHelp()}`, level: "warning" };
+	}
+	if (sub && isSubcommandHelpRequest(sub, rest)) {
+		return { text: formatSubcommandHelp(sub) ?? formatAllCommandsHelp(), level: "info" };
+	}
+	return undefined;
 }
 
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
+	const help = resolveCommandHelp(args);
+	if (help) {
+		ctx.ui.notify(help.text, help.level);
+		return;
+	}
 	const { sub, rest, restText, task } = parseStewardCommand(args);
 	switch (sub) {
 		case "attach": {
@@ -954,9 +989,14 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|logs|clear；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队（-h 查看全部用法）：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|logs|clear|help；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
+			const help = resolveCommandHelp(args);
+			if (help) {
+				ctx.ui.notify(help.text, help.level);
+				return;
+			}
 			const runtime = ensureRuntime(ctx);
 			ui ??= new StewardUI(pi, runtime, () => lastCtx);
 			await runStewardCommand(args, {

@@ -42,6 +42,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId|--all> / prune
 /steward team [list|create|use|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；仅用户可切换，对 boss 完全透明）
 /steward logs [行数|clear]      # 查看（或清空）全局崩溃日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
+/steward help [子命令]          # 查看全部专属命令总览或指定子命令用法（也支持 /steward -h、/steward <子命令> -h）
 /steward exit                   # 退出模式（boss 空闲时按一次 esc 也能退；boss 忙时第一下只中断本轮，再按退出）
 ```
 

@@ -29,7 +29,19 @@ const unitScripts = ["scripts/unit.mjs", ...readdirSync(join(root, "scripts/unit
 	.filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
 	.map((entry) => `scripts/unit/${entry.name}`)];
 
-const verbose = process.argv.includes("--verbose") || process.argv.includes("-v") || process.env.PI_UNIT_VERBOSE === "1";
+const cliArgs = process.argv.slice(2);
+if (cliArgs.includes("-h") || cliArgs.includes("--help")) {
+	console.log(`用法: pnpm check:docs [-- <选项>]
+
+选项:
+  -v, --verbose        展开逐条 PASS 明细（等价于 PI_UNIT_VERBOSE=1）
+  -h, --help           显示帮助信息
+
+说明:
+  校验 README.md、docs/ 与源码契约是否一致；任一项失败返回退出码 1。`);
+	process.exit(0);
+}
+const verbose = cliArgs.includes("--verbose") || cliArgs.includes("-v") || process.env.PI_UNIT_VERBOSE === "1";
 
 let passed = 0;
 let failed = 0;

@@ -437,3 +437,123 @@ await check("unit runner：支持按功能域筛选并准确对账条数，未�
 	}
 	assert(unknownFailed, "传入未知测试域必须非零退出并提示可用列表");
 });
+
+await check("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法且无副作用，不误拦含 -h 的任务正文", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const { load } = await import("./lib/context.mjs");
+	const { SUBCOMMAND_LIST } = await load("extension/command-help.js");
+	const { parseStewardCommand, runStewardCommand } = await load("extension/steward.js");
+
+	// 1) SUBCOMMANDS 与帮助清单完全一致，杜绝漏写帮助。
+	const stewardSrc = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
+	const block = /const SUBCOMMANDS = new Set\(\[([\s\S]*?)\]\);/.exec(stewardSrc)?.[1] ?? "";
+	const registeredSubs = [...block.matchAll(/"([a-z]+)"/g)].map((m) => m[1]);
+	assert(
+		registeredSubs.length === SUBCOMMAND_LIST.length && registeredSubs.every((s) => SUBCOMMAND_LIST.includes(s)),
+		`SUBCOMMANDS 与 command-help.ts 清单必须一致：registered=${registeredSubs.join(",")} help=${SUBCOMMAND_LIST.join(",")}`,
+	);
+
+	// 2) 构造带副作用探针的 deps：所有 -h/--help 调用都绝不能触发真实执行。
+	const dir = mkdtempSync(join(tmpdir(), "steward-help-test-"));
+	let sideEffects = 0;
+	const notices = [];
+	const deps = {
+		runtime: {
+			members: () => [],
+			lines: () => [],
+			costReport: () => [],
+			focus: undefined,
+			focusOn: () => { sideEffects++; return { ok: true, who: "boss" }; },
+			config: { bossDelivery: "auto" },
+			paths: { config: join(dir, "config.json"), plan: join(dir, "plan.md"), planDraft: join(dir, "plan.draft.md"), root: dir, teamName: "default" },
+			blockedByDraft: () => undefined,
+			hireBlock: () => undefined,
+			setTask: () => { sideEffects++; },
+			hire: async () => { sideEffects++; return { ok: true, message: "" }; },
+			fire: async () => { sideEffects++; return { ok: true, message: "" }; },
+			stopWork: async () => { sideEffects++; return { ok: true, message: "" }; },
+			pauseWork: async () => { sideEffects++; return { ok: true, pausedTasks: 0, pausedMembers: [], message: "" }; },
+			resumeWork: async () => { sideEffects++; return { ok: true, resumedTasks: 0, resumedMembers: [], message: "" }; },
+			compactWork: async () => { sideEffects++; return { ok: true, message: "" }; },
+			pendingApproval: () => undefined,
+			createDepartment: async () => { sideEffects++; return { ok: true, message: "" }; },
+			appointManager: async () => { sideEffects++; return { ok: true, message: "" }; },
+			departmentLines: () => [],
+			suspendDepartment: async () => { sideEffects++; return { ok: true, message: "" }; },
+			recall: async () => { sideEffects++; return { ok: true, message: "" }; },
+			recalls: () => [],
+			directMembers: () => [],
+			codenameOf: (n) => n,
+			stopAndWait: async () => { sideEffects++; },
+			worktreeList: () => [],
+			inspectWorktree: () => { sideEffects++; return { ok: true, message: "" }; },
+			mergeWorktree: () => { sideEffects++; return { ok: true, message: "" }; },
+			discardWorktree: () => { sideEffects++; return { ok: true, message: "" }; },
+			discardAllWorktrees: () => { sideEffects++; return { ok: true, dropped: 0, droppedIds: [], failed: [], message: "" }; },
+		},
+		ui: {
+			enter: () => { sideEffects++; },
+			attach: () => { sideEffects++; },
+			exit: () => { sideEffects++; },
+			refresh: () => { sideEffects++; },
+		},
+		ctx: {
+			cwd: dir,
+			ui: {
+				notify: (text, level) => notices.push({ text, level }),
+				confirm: async () => { sideEffects++; return true; },
+			},
+		},
+		resetAll: () => { sideEffects++; },
+		reviewPendingHire: async () => { sideEffects++; },
+		openView: () => { sideEffects++; return true; },
+		openCost: () => { sideEffects++; return true; },
+	};
+
+	try {
+		// 根命令总览：-h / --help / help
+		for (const input of ["-h", "--help", "help"]) {
+			notices.length = 0;
+			await runStewardCommand(input, deps);
+			assert(
+				notices.length === 1 && notices[0].level === "info" && notices[0].text.includes("pi-steward 专属命令总览") && notices[0].text.includes("/steward team"),
+				`/steward ${input} 应输出完整总览帮助：${JSON.stringify(notices)}`,
+			);
+		}
+
+		// 每个注册子命令都支持 -h 与 --help，且不产生任何副作用。
+		for (const sub of registeredSubs) {
+			for (const flag of ["-h", "--help"]) {
+				notices.length = 0;
+				await runStewardCommand(`${sub} ${flag}`, deps);
+				assert(
+					notices.length === 1 && notices[0].level === "info" && notices[0].text.includes(`/steward ${sub}`) && notices[0].text.includes("用法："),
+					`/steward ${sub} ${flag} 应输出该命令详细用法：${JSON.stringify(notices)}`,
+				);
+			}
+		}
+
+		// 多级子命令后跟 -h（如 team create -h、worktree drop -h）与 help <subcommand>
+		for (const input of ["team create -h", "worktree drop --help", "help hire", "-h clear"]) {
+			notices.length = 0;
+			await runStewardCommand(input, deps);
+			assert(notices.length === 1 && notices[0].level === "info" && notices[0].text.includes("用法："), `/steward ${input} 应展示对应帮助`);
+		}
+		assert(sideEffects === 0, `所有 -h / --help / help 调用都不应触发任何副作用，实际触发 ${sideEffects} 次`);
+
+		// 自然语言任务里包含 -h 时不得误判为查帮助。
+		const bareTask = parseStewardCommand("给脚本加上 -h 参数");
+		assert(bareTask.sub === "" && bareTask.task === "给脚本加上 -h 参数", "自然语言任务含 -h 仍应作为任务交给 boss");
+		notices.length = 0;
+		await runStewardCommand("start 给脚本加上 -h 参数", deps);
+		assert(sideEffects > 0 && notices.length === 0, "start 后跟含 -h 的任务正文不应被误拦截为帮助");
+
+		// CLI 专属脚本 unit.mjs / check-docs.mjs 均支持 -h。
+		const unitHelp = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "-h"], { cwd: root, encoding: "utf8" });
+		assert(unitHelp.includes("用法:") && unitHelp.includes("--verbose"), `unit.mjs -h 应输出用法：${unitHelp}`);
+		const docsHelp = execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs"), "-h"], { cwd: root, encoding: "utf8" });
+		assert(docsHelp.includes("用法:") && docsHelp.includes("--verbose"), `check-docs.mjs -h 应输出用法：${docsHelp}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
