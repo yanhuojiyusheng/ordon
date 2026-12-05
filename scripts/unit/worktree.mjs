@@ -884,6 +884,66 @@ await check("worktree：崩溃残骸撞 PID 复用不永久占住 taskId，prune
 	}
 });
 
+/**
+ * 两段测试暂停点（判完→夺权、搬完→还回）的硬上界。子进程等父进程 ack 最多等这么久，
+ * 超时即失败——绝不允许无界等待；父进程侧另有自己的 waitForChildFile 预算。
+ */
+const SEIZE_GATE_BUDGET_MS = 20_000;
+
+/**
+ * 造一个「已判陈旧、正停在夺权窗口里」的子进程现场。
+ *
+ * 父进程一律靠子进程写出的信号文件决定动手时机：固定 sleep 在宿主负载高、node 冷启慢时会错过窗口，
+ * 早先的写法错过之后就卡在 `while (!existsSync(seized))` 里无限等，把整轮单测拖到全局超时。
+ * `bootDelayMs` 只改测试脚本自己的启动节奏（模拟冷启/负载），不影响被测算代码。
+ */
+function spawnSeizeChild(dir, { bootDelayMs = 0, claimDelayMs = SEIZE_GATE_BUDGET_MS, restoreDelayMs = SEIZE_GATE_BUDGET_MS, body, outFile }) {
+	// 两段暂停点都是握手：子进程先写 signal 报「我已停在窗口里」，父进程摆好现场后写 ack 才继续。
+	// 这样父进程即使被暂停或负载卡住，窗口也不会自己关掉；两段各有明确上界（SEIZE_GATE_BUDGET_MS）。
+	const signalFile = join(dir, "seize-signal");
+	const ackFile = join(dir, "seize-ack");
+	const restoreSignalFile = join(dir, "seize-restore-signal");
+	const restoreAckFile = join(dir, "seize-restore-ack");
+	const script = [
+		'import { writeFileSync } from "node:fs";',
+		`import { createWorktree } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/worktree.js")).href)};`,
+		"const [dir, outFile] = process.argv.slice(1);",
+		bootDelayMs > 0 ? `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${bootDelayMs});` : "",
+		body,
+	]
+		.filter(Boolean)
+		.join("\n");
+	const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, outFile], {
+		stdio: ["ignore", "pipe", "pipe"],
+		env: {
+			...process.env,
+			PI_STEWARD_TEST_CLAIM_DELAY_MS: String(claimDelayMs),
+			PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS: String(restoreDelayMs),
+			PI_STEWARD_TEST_CLAIM_SIGNAL_FILE: signalFile,
+			PI_STEWARD_TEST_CLAIM_ACK_FILE: ackFile,
+			PI_STEWARD_TEST_CLAIM_RESTORE_SIGNAL_FILE: restoreSignalFile,
+			PI_STEWARD_TEST_CLAIM_RESTORE_ACK_FILE: restoreAckFile,
+		},
+	});
+	return { child, signalFile, ackFile, restoreSignalFile, restoreAckFile };
+}
+
+/** 父进程确认：窗口里要放的现场已经摆好，子进程可以继续了。 */
+const ackSeize = (path) => writeFileSync(path, "1");
+
+// 子进程侧公共尾巴：抢树的结果无论成败都写进 outFile，父进程按它断言而不是靠退出码猜。
+const seizeBody = (taskId) =>
+	[
+		"let result;",
+		"try {",
+		`\tcreateWorktree({ root: dir, taskId: ${JSON.stringify(taskId)} });`,
+		"\tresult = { ok: true };",
+		"} catch (error) {",
+		"\tresult = { ok: false, message: error.message };",
+		"}",
+		"writeFileSync(outFile, JSON.stringify(result));",
+	].join("\n");
+
 await check("worktree：判陈旧后占位被换手时，夺权者必须原样还回并认输（R-24）", async () => {
 	const dir = freshRepo("wt-seize-handover");
 	const claim = `${wt.worktreePath(dir, "t-handover")}.claim`;
@@ -894,17 +954,22 @@ await check("worktree：判陈旧后占位被换手时，夺权者必须原样�
 		await new Promise((resolve) => dying.on("close", resolve));
 		writeFileSync(claim, String(deadPid));
 		const outFile = join(dir, "out.json");
-		const script = `import { writeFileSync } from "node:fs"; import { createWorktree } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/worktree.js")).href)}; const [dir, out] = process.argv.slice(1); let payload; try { payload = { ok: true, path: createWorktree({ root: dir, taskId: "t-handover" }).path }; } catch (error) { payload = { ok: false, message: error.message }; } writeFileSync(out, JSON.stringify(payload));`;
-		const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, outFile], {
-			stdio: ["ignore", "pipe", "pipe"],
-			// 把「判完陈旧」到「动手夺权」的窗口撑到 1.5s，好让下面这次换手稳稳落在窗口里。
-			env: { ...process.env, PI_STEWARD_TEST_CLAIM_DELAY_MS: "1500" },
+		const spawned = spawnSeizeChild(dir, {
+			body: seizeBody("t-handover"),
+			outFile,
 		});
+		const child = spawned.child;
 		const done = new Promise((resolve) => child.on("close", resolve));
-		// 子进程一进来就读占位判陈旧，这里在它犹豫的窗口里用活 pid 换掉占位：
+		// 等子进程报「已判陈旧、停在夺权窗口里」，再用活 pid 换掉占位：
 		// 残骸刚被回收、别人立刻抢到——夺权者不能把这份新占位一起搬走删掉。
-		await new Promise((resolve) => setTimeout(resolve, 400));
+		// 换手写完后才 ack，子进程不会在换手落盘之前就动手（固定 sleep 会因父进程被卡而错过窗口）。
+		await waitForChildFile(spawned.signalFile, child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: "夺权窗口信号" });
 		writeFileSync(claim, String(process.pid));
+		ackSeize(spawned.ackFile);
+		// 第二段窗口：子进程已把「它判过的那份残骸」rename 走，停住等确认。这里什么都不改
+		// （占位已经是我们的活 pid），立即 ack 让它去还回——还回只能用 linkSync，撞 EEXIST 认输。
+		await waitForChildFile(spawned.restoreSignalFile, child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: "夺权还回窗口信号" });
+		ackSeize(spawned.restoreAckFile);
 		await done;
 		const result = JSON.parse(readFileSync(outFile, "utf8"));
 		assert(!result.ok, `占位已被别人换手，夺权者必须认输：${JSON.stringify(result)}`);
@@ -1051,55 +1116,76 @@ await check("worktree：占位被建成目录（EISDIR）按残骸回收，下�
 });
 
 await check("worktree：夺权还回用 linkSync，第三方已重新占位时放弃而不覆盖（R-24/25 收口）", async () => {
-	const dir = freshRepo("wt-restore-eexist");
-	const claim = `${wt.worktreePath(dir, "t-restore")}.claim`;
-	const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"]);
+	// 正常启动与慢启动各跑一遍：等待必须由子进程的信号驱动，而不是固定 sleep 的运气。
+	for (const [label, bootDelayMs] of [
+		["正常启动", 0],
+		["慢启动", 1800],
+	]) {
+		const dir = freshRepo(`wt-restore-eexist-${bootDelayMs}`);
+		const claim = `${wt.worktreePath(dir, "t-restore")}.claim`;
+		const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"]);
+		let child;
+		try {
+			mkdirSync(dirname(claim), { recursive: true });
+			const dying = spawn(process.execPath, ["-e", ""]);
+			const deadPid = dying.pid;
+			await new Promise((resolve) => dying.on("close", resolve));
+			writeFileSync(claim, String(deadPid));
+			const outFile = join(dir, "out.json");
+			const spawned = spawnSeizeChild(dir, { bootDelayMs, body: seizeBody("t-restore"), outFile });
+			child = spawned.child;
+			const done = new Promise((resolve) => child.on("close", resolve));
+			// 第一段窗口（握手）：子进程已判陈旧并停住，这里用活 pid 抢到占位后才 ack 放行。
+			// 只发信号再睡固定时长的话，本进程被暂停/负载卡住就会错过窗口，用例会误判成别的失败。
+			await waitForChildFile(spawned.signalFile, child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: `${label}时的夺权窗口信号` });
+			rmSync(claim, { force: true });
+			writeFileSync(claim, String(process.pid));
+			ackSeize(spawned.ackFile);
+			// 第二段窗口（握手）：子进程已把占位 rename 走并停住，这里用另一个活 pid 重新占回来后才 ack。
+			await waitForChildFile(spawned.restoreSignalFile, child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: `${label}时的夺权还回窗口信号` });
+			writeFileSync(claim, String(sleeper.pid));
+			ackSeize(spawned.restoreAckFile);
+			await done;
+			const result = JSON.parse(readFileSync(outFile, "utf8"));
+			assert(!result.ok, `${label}：还回不成时必须认输：${JSON.stringify(result)}`);
+			assert(/已有待验收/.test(result.message ?? ""), `${label}：认输要给现场路径：${result.message}`);
+			assert(readFileSync(claim, "utf8").trim() === String(sleeper.pid), `${label}：还回只能用 linkSync，第三方刚建的占位绝不能被 rename 覆盖`);
+			assert(!existsSync(wt.worktreePath(dir, "t-restore")), `${label}：认输者不该给自己建出 checkout`);
+		} finally {
+			if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			sleeper.kill("SIGKILL");
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+await check("worktree：夺权子进程早退时快速报错并带 stderr，不无限等信号文件", async () => {
+	const dir = freshRepo("wt-seize-early-exit");
 	try {
-		mkdirSync(dirname(claim), { recursive: true });
-		const dying = spawn(process.execPath, ["-e", ""]);
-		const deadPid = dying.pid;
-		await new Promise((resolve) => dying.on("close", resolve));
-		writeFileSync(claim, String(deadPid));
 		const outFile = join(dir, "out.json");
-		const script = [
-			'import { writeFileSync } from "node:fs";',
-			`import { createWorktree } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/worktree.js")).href)};`,
-			"const [dir, outFile] = process.argv.slice(1);",
-			"let result;",
-			"try {",
-			'	createWorktree({ root: dir, taskId: "t-restore" });',
-			'	result = { ok: true };',
-			"} catch (error) {",
-			"	result = { ok: false, message: error.message };",
-			"}",
-			"writeFileSync(outFile, JSON.stringify(result));",
-		].join("\n");
-		const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, outFile], {
-			stdio: ["ignore", "pipe", "pipe"],
-			// 先停 1.5s（判完到夺权），再停 1.5s（夺权完到还回），好让第三方在两个窗口里各占一次。
-			env: {
-				...process.env,
-				PI_STEWARD_TEST_CLAIM_DELAY_MS: "1500",
-				PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS: "1500",
-			},
+		// 子进程在读模块前就炸（模拟脚本写错/import 失败）：父进程必须几百毫秒内就拿到诊断，
+		// 而不是卡在 `while (!existsSync(...))` 里干等到整轮用例超时。
+		const spawned = spawnSeizeChild(dir, {
+			bootDelayMs: 0,
+			body: 'process.stderr.write("boom from seize child\\n");\nthrow new Error("seize child exploded");',
+			outFile,
 		});
-		const done = new Promise((resolve) => child.on("close", resolve));
-		await new Promise((resolve) => setTimeout(resolve, 400));
-		// 第一段窗口：残骸刚被回收，别人先用一个活 pid 抢到。
-		rmSync(claim, { force: true });
-		writeFileSync(claim, String(process.pid));
-		// 等子进程真把这份占位 rename 走（seized 出现），再用另一个活 pid 重新占回来。
-		const seized = `${claim}.stale.${child.pid}.0`;
-		while (!existsSync(seized)) await new Promise((resolve) => setTimeout(resolve, 10));
-		writeFileSync(claim, String(sleeper.pid));
-		await done;
-		const result = JSON.parse(readFileSync(outFile, "utf8"));
-		assert(!result.ok, `还回不成时必须认输：${JSON.stringify(result)}`);
-		assert(/已有待验收/.test(result.message ?? ""), `认输要给现场路径：${result.message}`);
-		assert(readFileSync(claim, "utf8").trim() === String(sleeper.pid), "还回只能用 linkSync：第三方刚建的占位绝不能被 rename 覆盖");
-		assert(!existsSync(wt.worktreePath(dir, "t-restore")), "认输者不该给自己建出 checkout");
+		const started = Date.now();
+		let message = "";
+		try {
+			await waitForChildFile(spawned.signalFile, spawned.child, { timeoutMs: 20_000, label: "夺权窗口信号" });
+		} catch (error) {
+			message = error.message;
+		}
+		const elapsed = Date.now() - started;
+		// 子进程可能在 waitForChildFile 抛错前就已 close：先看退出现场，别盲目等一个已经过去的 close 事件（会永远等不到）。
+		if (spawned.child.exitCode === null && spawned.child.signalCode === null) {
+			await new Promise((resolve) => spawned.child.once("close", resolve));
+		}
+		assert(/子进程先退出/.test(message), `应直接报「子进程先退出」：${message}`);
+		assert(/boom from seize child/.test(message), `诊断应带上子进程 stderr：${message}`);
+		assert(elapsed < 5_000, `早退必须在几秒内报错，实际等了 ${elapsed}ms：${message}`);
 	} finally {
-		sleeper.kill("SIGKILL");
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

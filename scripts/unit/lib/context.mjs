@@ -379,13 +379,56 @@ export function freshRepo(tag, withGit = true) {
 	return dir;
 }
 
-export async function waitForChildFile(path, child) {
-	const deadline = Date.now() + 12_000;
-	while (!existsSync(path)) {
-		if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
-			throw new Error(`子进程未写出 ${path}（${child.exitCode ?? child.signalCode ?? "超时"}）`);
+/**
+ * 等子进程写出某个信号文件。
+ *
+ * 三件事必须同时做到，否则用例会挂死到全局超时、或者把失败读成「环境慢」：
+ * 1. 子进程早退（退出码/信号）立刻报错，带上已缓存的 stderr 与还剩多少预算；
+ * 2. 等不到文件时按 deadline 报错，绝不 `while (!existsSync(...))` 无界自旋；
+ * 3. 报错能区分「子进程先死了」「启动慢没赶上」「写错路径」三类现场。
+ */
+export async function waitForChildFile(path, child, options = {}) {
+	const timeoutMs = options.timeoutMs ?? 12_000;
+	const label = options.label ?? path;
+	const deadline = Date.now() + timeoutMs;
+	let seenExit = null;
+	const onExit = (code, signal) => {
+		seenExit = `${signal ? `signal=${signal}` : `code=${code}`}`;
+	};
+	child.once("exit", onExit);
+	// stderr 只在这里收集，用于失败诊断。不提前挂监听就只能读到还没被 destroy() 抛的缓冲；
+	// 挂上 data 监听后流保持流动，子进程崩溃前写的最后一行才不会丢（否则诊断会变成空串）。
+	const stderrChunks = [];
+	const onStderr = (chunk) => {
+		stderrChunks.push(String(chunk));
+		if (stderrChunks.length > 32) stderrChunks.splice(0, stderrChunks.length - 32);
+	};
+	if (child.stderr) child.stderr.on("data", onStderr);
+	try {
+		while (!existsSync(path)) {
+			if (seenExit !== null || child.exitCode !== null || child.signalCode !== null) {
+				const why = seenExit ?? `code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}`;
+				throw new Error(`子进程先退出了（${why}），没写出 ${label}：${describeChild(child, stderrChunks.join(""), path)}`);
+			}
+			const left = deadline - Date.now();
+			if (left <= 0) {
+				throw new Error(`等 ${label} 超时（${timeoutMs}ms）：${describeChild(child, stderrChunks.join(""), path)}`);
+			}
+			await new Promise((resolve) => setTimeout(resolve, Math.min(20, left)));
 		}
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		return readFileSync(path, "utf8");
+	} finally {
+		child.off("exit", onExit);
+		child.stderr?.off("data", onStderr);
 	}
-	return readFileSync(path, "utf8");
+}
+
+/** 子进程现场描述：活着就报 pid 与终止状态，死了带退出码、信号与 stderr 尾行。 */
+function describeChild(child, stderr, path) {
+	const text = stderr.trim();
+	const tail = text ? `\n  子进程 stderr（尾 800 字）：${text.slice(-800)}` : "\n  子进程 stderr 为空";
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return `已退出（code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}，预期文件 ${path}）${tail}`;
+	}
+	return `仍在运行（pid=${child.pid}，${child.killed ? "已收到终止信号" : "未收到终止信号"}，预期文件 ${path}）${tail}`;
 }

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_TEAM,
@@ -460,7 +460,16 @@ function claimWorktree(path: string): boolean {
 			const seized = `${claim}.stale.${process.pid}.${attempt}`;
 			// 单测用它把「判完到动手」的窗口撑开，好让这段竞态可复现（见 worktree.mjs 的延迟用例）。
 			const delayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_DELAY_MS ?? 0);
-			if (delayMs > 0) sleepSync(delayMs);
+			if (delayMs > 0) {
+				// 测试握手：写「已判陈旧、尚未夺权」信号，然后等父进程确认文件才继续夺权。
+				// 只发信号再睡固定时长的话，父进程被暂停/负载卡住时会错过窗口，用例就会误判。
+				// 无确认文件环境变量时退回原来的「只撑开固定窗口」行为（生产路径完全不受影响）。
+				pauseAtTestGate(
+					"PI_STEWARD_TEST_CLAIM_SIGNAL_FILE",
+					"PI_STEWARD_TEST_CLAIM_ACK_FILE",
+					delayMs,
+				);
+			}
 			try {
 				renameSync(claim, seized);
 			} catch {
@@ -473,7 +482,14 @@ function claimWorktree(path: string): boolean {
 			if (!sameClaim(seized, judged)) {
 				// 单测把「rename 完」到「动手还回」的窗口撑开，让第三方有机会重新占位（见 worktree.mjs）。
 				const restoreDelayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS ?? 0);
-				if (restoreDelayMs > 0) sleepSync(restoreDelayMs);
+				if (restoreDelayMs > 0) {
+					// 第二段窗口同样走握手：先报「已搬走、尚未还回」，等父进程摆好第三方占位再继续。
+					pauseAtTestGate(
+						"PI_STEWARD_TEST_CLAIM_RESTORE_SIGNAL_FILE",
+						"PI_STEWARD_TEST_CLAIM_RESTORE_ACK_FILE",
+						restoreDelayMs,
+					);
+				}
 				// 还回用硬链接：目标已存在是 EEXIST（原子失败），不像 rename 会把第三方刚建的活占位覆盖掉。
 				// EEXIST 即放弃——不动第三方的占位，自己搬出来的 seized 留给 prune 按指纹回收。
 				try {
@@ -616,6 +632,42 @@ function foreignCheckout(root: string, path: string, failure: string): boolean {
 
 function sleepSync(ms: number): void {
 	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * 单测专用「暂停点」：把「判完/搬完」到「下一步动手」的窗口撑开，直到测试进程确认文件落地为止。
+ *
+ * 之前这里只 `sleepSync(delayMs)`，父进程必须在固定预算内把占位改完——父进程被暂停或负载卡住
+ * 超过预算时窗口就已关闭，测试会以「认输/成功」的产物误判，而不是明确超时。
+ * 现在改成双向握手：先写 signalFile 表示「我已停在窗口里」，再等 ackFile 出现才继续；
+ * 两侧各有明确上界（delayMs 是硬上限，不会无限等）。生产未设这两个环境变量时行为不变。
+ */
+function pauseAtTestGate(signalFileEnv: string, ackFileEnv: string, delayMs: number): void {
+	const signalFile = process.env[signalFileEnv];
+	const ackFile = process.env[ackFileEnv];
+	const deadline = Date.now() + delayMs;
+	const signal = () => {
+		if (!signalFile) return;
+		try {
+			writeFileSync(signalFile, claimFingerprint());
+		} catch {
+			// 纯测试信号：写不进去不影响建树本身。
+		}
+	};
+	if (!ackFile) {
+		// 没有握手对端：维持旧行为（只撑开固定窗口）。
+		signal();
+		sleepSync(delayMs);
+		return;
+	}
+	signal();
+	while (!existsSync(ackFile) && Date.now() < deadline) sleepSync(20);
+	if (!existsSync(ackFile)) throw new Error(`等测试握手确认超时（${delayMs}ms）：${ackFile}`);
+	try {
+		unlinkSync(ackFile);
+	} catch {
+		// 确认文件已被对端清理也可以继续。
+	}
 }
 
 function processAlive(pid: number): boolean {
