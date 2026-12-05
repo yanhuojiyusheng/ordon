@@ -461,6 +461,47 @@ function stripSentinels(text) {
 	return text.replace(/\x1e__STEWARD_SUITE_END_[^\x1e]*__\x1e\n?/g, "");
 }
 
+/** 收口写出最多等这么久让 stdout 把字节交给内核（读者卡死时不无限拖延退出）。 */
+const FLUSH_GRACE_MS = 5_000;
+
+/**
+ * 收口诊断走 `process.stdout` 的有序写出并等它真正落盘，不走 `console.log`、也不用 `writeSync`。
+ *
+ * 两层坑要同时躲开：
+ * - `console.log` 在精简模式下会被 `check()` 换成缓冲区函数（通过用例的日志随之丢弃），
+ *   而缺跑恰恰常见于「某条用例忘了 await」：那条 check 停在第一个 await 上，永远走不到
+ *   复原 `console.log` 的 finally —— 收口阶段的“条数对不上”就写进缓冲数组，随 exit 一起消失。
+ * - `writeSync(1, …)` 在 stdout 已是非阻塞 fd 时（libuv 初始化 pipe 时置 O_NONBLOCK）会抛 EAGAIN，
+ *   慢读者 + 大日志下被 catch 吞掉，同样一个字都出不去。
+ *
+ * 异步 stream 写入会把内容排进 libuv 队列（天然接在前面的输出之后，顺序不乱），
+ * 等 write 回调触发才说明这份字节已被内核接收，此时退出才不截断；
+ * 读者始终不消费时最多等 {@link FLUSH_GRACE_MS} 就放行，避免被挂起的用例或卡死的管道拖住进程。
+ */
+function flushStdoutThenExit(lines, code) {
+	if (lines.length === 0) return Promise.resolve(code);
+	const text = `${lines.join("\n")}\n`;
+	return new Promise((resolve) => {
+		let timer;
+		let settled = false;
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve(code);
+		};
+		// 读端已关闭（EPIPE）、写回调报错、读者卡死都只影响这份诊断，绝不改退出码。
+		// 监听器不摘：EPIPE 可能先由 write 回调报告、再以 'error' 事件重发一次，摘早了就变成未捕获异常。
+		process.stdout.on("error", finish);
+		timer = setTimeout(finish, FLUSH_GRACE_MS);
+		try {
+			process.stdout.write(text, finish);
+		} catch {
+			finish();
+		}
+	});
+}
+
 if (selectedSuites.length > 1 && jobs > 1) {
 	await runSuitesInParallel(selectedSuites, jobs);
 } else {
@@ -492,24 +533,23 @@ async function finishUnitRun(targetSuites, includeRunnerChecks) {
 	const selfFail = includeRunnerChecks && process.env.PI_UNIT_SELF_FAIL === "1" ? 1 : 0;
 	const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
 	const scopeLabel = `${targetSuites.length} 个域`;
-	if (isVerbose() || failed > 0 || skipped > 0 || executed !== registered + selfFail) {
-		console.log();
-	}
+	const lines = [];
+	if (isVerbose() || failed > 0 || skipped > 0 || executed !== registered + selfFail) lines.push("");
 	if (executed !== registered + selfFail) {
-		console.log(`FAIL  条数对不上：源码注册 ${registered} 条，实际跑了 ${executed} 条（差 ${executed - registered - selfFail}）`);
-		process.exit(1);
+		lines.push(`FAIL  条数对不上：源码注册 ${registered} 条，实际跑了 ${executed} 条（差 ${executed - registered - selfFail}）`);
+		process.exit(await flushStdoutThenExit(lines, 1));
 	}
 	if (failed > 0) {
-		console.log(`unit: ${scopeLabel} · ${passed} 项通过，${skipped} 项跳过，${failed} 项失败（${elapsed}s）`);
-		process.exit(1);
+		lines.push(`unit: ${scopeLabel} · ${passed} 项通过，${skipped} 项跳过，${failed} 项失败（${elapsed}s）`);
+		process.exit(await flushStdoutThenExit(lines, 1));
 	}
 	// R-17：跳过项不能再装在「全部通过」里——环境不够就得看得见。
 	if (skipped > 0) {
-		console.log(`unit: ${scopeLabel} · ${passed} 项通过，${skipped} 项跳过（共 ${executed} 项，${elapsed}s）`);
-		process.exit(0);
+		lines.push(`unit: ${scopeLabel} · ${passed} 项通过，${skipped} 项跳过（共 ${executed} 项，${elapsed}s）`);
+		process.exit(await flushStdoutThenExit(lines, 0));
 	}
-	console.log(`unit: ${scopeLabel} · ${passed} 项全部通过（${elapsed}s）`);
-	process.exit(0);
+	lines.push(`unit: ${scopeLabel} · ${passed} 项全部通过（${elapsed}s）`);
+	process.exit(await flushStdoutThenExit(lines, 0));
 }
 
 if (requestedSuites.length > 0) {

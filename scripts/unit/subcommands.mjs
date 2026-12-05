@@ -947,6 +947,128 @@ await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序
 	assert(badJobs.status !== 0 && `${badJobs.stderr ?? ""}`.includes("参数错误"), `非法 -j 0 应非零退出并提示参数错误：${badJobs.stderr}`);
 });
 
+// 条数对账的收口诊断必须"慢管道也能写完"：`console.log` 会被 check() 换走、`writeSync` 在非阻塞 fd 上会
+// 抛 EAGAIN，两者都不保证诊断到达读者。夹具用两条同构域分别演"大日志 + 慢读者"与"读端提前关闭"。
+const REG = "await check(";
+
+/** 一条"注册即计数"的用例：直接行首 `await check(`，静态正则能数到。 */
+const FLUSH_REG = `${REG}"夹具：正常通过", async () => {});`;
+
+/** 两条"经 run() 间接调用 check"的用例：静态正则数不到，于是收口必然走条数对账分支。 */
+const FLUSH_RUN = 'const run = (name) => check(name, async () => {});';
+
+/** 造"照抄 scripts/"的最小工程副本，并注入两个域（都要登记进副本域清单）。 */
+async function buildPipeSandbox(domains) {
+	const { cpSync, mkdtempSync, symlinkSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { resolveNodeModulesDir } = await import("./lib/build-cache.mjs");
+	const sandbox = mkdtempSync(join(tmpdir(), "steward-unit-pipe-"));
+	const proj = join(sandbox, "proj");
+	cpSync(join(root, "scripts"), join(proj, "scripts"), { recursive: true });
+	cpSync(join(root, "package.json"), join(proj, "package.json"));
+	// 只读软链复用本仓依赖树：不复制、不装包。
+	symlinkSync(resolveNodeModulesDir(root), join(proj, "node_modules"), "dir");
+	let extra = "";
+	for (const [domain, source] of Object.entries(domains)) {
+		writeFileSync(join(proj, "scripts", "unit", domain), source, "utf8");
+		extra += `\t"${domain}",\n`;
+	}
+	const runnerPath = join(proj, "scripts", "unit.mjs");
+	const runnerSrc = readFileSync(runnerPath, "utf8");
+	const anchor = '\t"token-trace.mjs",\n];';
+	assert(runnerSrc.includes(anchor), "域清单锚点变了，注入域无法登记");
+	writeFileSync(runnerPath, runnerSrc.replace(anchor, `\t"token-trace.mjs",\n${extra}];`), "utf8");
+	return { sandbox, proj };
+}
+
+/**
+ * 用指定读法跑一次被测 runner，返回退出码/耗时/已收字节与诊断是否到达。
+ * - slow：开始 2.5s 完全不读（把 64KB 内核管道塞满），之后正常读——收口写诊断时管道必然是满的；
+ * - closed：读端立刻关闭（等价 `| head -n1`，写方会吃 EPIPE）；
+ * - stuck：始终不读，验"有界"。
+ */
+async function runPipeCli(proj, domain, mode, buildDir) {
+	const { spawn } = await import("node:child_process");
+	const { join } = await import("node:path");
+	const startedAt = Date.now();
+	const child = spawn(process.execPath, [join(proj, "scripts", "unit.mjs"), "--skip-build", "--serial", domain], {
+		cwd: proj,
+		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_VERBOSE: "" },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	let err = "";
+	child.stdout.pause();
+	child.stdout.on("data", (chunk) => {
+		out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		err += chunk;
+	});
+	if (mode === "slow") setTimeout(() => child.stdout.resume(), 2_500);
+	if (mode === "closed") child.stdout.destroy();
+	// stuck：始终不读也不关管道——验的正是"读者完全不消费时进程仍有界收尾"。
+	const result = await new Promise((resolve) => {
+		child.on("close", (code, signal) => {
+			child.stdout.resume();
+			resolve({ code, signal, ms: Date.now() - startedAt, out, err });
+		});
+		child.on("error", (error) => resolve({ code: null, signal: null, ms: Date.now() - startedAt, out, err, error }));
+	});
+	return result;
+}
+
+await check("unit runner：条数对账诊断在慢管道/读端提前关闭下仍写完再退出且保持有界", async () => {
+	const { rmSync } = await import("node:fs");
+	const { buildDir } = await import("./lib/context.mjs");
+	// 域 A：先灌 ~480KB 日志填满管道，再加两条经由 run() 间接注册、静态正则数不到的用例 → 收口必走条数对账分支。
+	const flood = [
+		'import { check } from "./lib/context.mjs";',
+		FLUSH_RUN,
+		FLUSH_REG.trimEnd(),
+		'await check("夹具：灌满管道", async () => {',
+		'\tconst line = "y".repeat(400) + "\\n";',
+		"\t// 每 8 块让出事件循环一次：libuv 才有机会把字节真推进内核管道（纯同步循环全堵在用户态，塞不满）。",
+		"\tfor (let i = 0; i < 1200; i += 1) {",
+		"\t\tprocess.stdout.write(line);",
+		"\t\tif (i % 8 === 7) await new Promise((resolve) => setImmediate(resolve));",
+		"\t}",
+		"});",
+		'await run("夹具：第二条");',
+		'await run("夹具：第三条");',
+		"",
+	].join("\n");
+	// 域 B：不灌日志，只验"读端早早关掉后退出码仍正确、也不再冒未捕获 EPIPE"。
+	const early = [
+		'import { check } from "./lib/context.mjs";',
+		FLUSH_RUN,
+		FLUSH_REG.trimEnd(),
+		'await run("夹具：未结算第二条");',
+		'await run("夹具：未结算第三条");',
+		"",
+	].join("\n");
+	const box = await buildPipeSandbox({ "zz-pipe-flood.mjs": flood, "zz-pipe-early.mjs": early });
+	try {
+		const slow = await runPipeCli(box.proj, "zz-pipe-flood", "slow", buildDir);
+		assert(slow.code === 1 && slow.signal === null, `慢读者下仍应以退出码 1 退出：code=${slow.code} signal=${slow.signal} ms=${slow.ms}`);
+		assert(slow.out.includes("条数对不上"), `慢读者下诊断不得被 EAGAIN/exit 截断：已收 ${slow.out.length} 字节`);
+		assert(slow.out.includes("实际跑了 4 条") && slow.out.includes("差 2"), `诊断内容要准确：${slow.out.slice(-120)}`);
+		assert(slow.ms < 20_000, `不该被慢读者拖成假死：${slow.ms}ms`);
+
+		const closed = await runPipeCli(box.proj, "zz-pipe-early", "closed", buildDir);
+		assert(closed.code === 1, `读端提前关闭时退出码仍须为 1：code=${closed.code} signal=${closed.signal} ms=${closed.ms}`);
+		assert(!closed.err.includes("EPIPE") && !closed.err.includes("Unhandled 'error' event"), `读端关闭不得冒未捕获 EPIPE 崩栈：${closed.err.slice(-200)}`);
+		assert(closed.ms < 20_000, `读端关闭后应及时退出：${closed.ms}ms`);
+
+		const stuck = await runPipeCli(box.proj, "zz-pipe-early", "stuck", buildDir);
+		assert(stuck.code === 1 && stuck.signal === null, `读者始终不消费时仍须有界退出且码为 1：code=${stuck.code} signal=${stuck.signal} ms=${stuck.ms}`);
+		assert(stuck.ms < 30_000, `读者卡死不得无限拖住进程：${stuck.ms}ms`);
+	} finally {
+		rmSync(box.sandbox, { recursive: true, force: true });
+	}
+});
+
 await check("unit runner：源码指纹构建缓存可跨运行零编译复用、改源失效、并发不踩踏且 --no-cache 不落缓存", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { cpSync, mkdirSync, readdirSync, statSync, symlinkSync, utimesSync } = await import("node:fs");
