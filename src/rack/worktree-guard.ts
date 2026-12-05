@@ -1,12 +1,10 @@
 /**
- * 隔离 worktree 内的工具守卫：禁止运行 `git stash`。
- *
- * 为什么必须硬拦：
- * - Git 多个 `worktree` 虽然各自独立隔离工作区、暂存区和 `HEAD`，但共享同一个主仓库的 `.git/refs/stash` 栈；
- * - 多个并行 worker 在各自 worktree 里同时执行 `git stash` / `git stash pop`（例如临时回退验证红灯），
- *   会把别人刚压栈的补丁弹进自己的目录，造成严重的跨目录串改污染。
- * - 替代做法：对照旧版 `HEAD` 跑红灯测试用 `git archive HEAD | tar -x -C /tmp/baseline` 导出到 `/tmp` 独立目录；
- *   临时备份/恢复自己的改动用独立补丁文件 `git diff > /tmp/my.patch` 与 `git apply /tmp/my.patch`。
+ * 隔离 worktree 内的工具守卫：
+ * 1. 禁止运行 `git stash`（多 worktree 共用 `.git/refs/stash` 栈，并发会串改他人目录）；
+ * 2. 禁止运行包管理器安装/改写依赖命令（`pnpm install`/`add`/`npm install`/`yarn`/`bun install` 等）；
+ * 3. 禁止把主仓 `node_modules` 整目录软链进当前 worktree（`ln -s .../node_modules node_modules`）；
+ * 4. 自动注入 `pnpm_config_verify_deps_before_run=false`，避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等
+ *    脚本执行前因 `.pnpm-workspace-state-v1.json` 路径不匹配而隐式触发依赖重装。
  */
 
 import { statSync } from "node:fs";
@@ -16,6 +14,19 @@ export const WORKTREE_STASH_BLOCK_REASON =
 	"隔离 worktree 内禁止使用 `git stash`：所有并行 worktree 共用同一个仓库级 `.git/refs/stash` 栈，并发 stash/pop 会把他人改动串改到当前目录。" +
 	"安全替代：① 验证旧版 HEAD 红灯请用 `git archive HEAD | tar -x -C /tmp/baseline` 导出到 `/tmp` 独立目录测试；" +
 	"② 临时保存/恢复当前改动请用独占补丁文件 `git diff > /tmp/my.patch` 与 `git apply /tmp/my.patch`。";
+
+export const WORKTREE_DEP_INSTALL_BLOCK_REASON =
+	"隔离 worktree 内禁止执行包管理器安装/改写依赖命令（如 `pnpm install`/`pnpm add`/`npm install`/`yarn add`/`bun install` 等）：" +
+	"steward 创建 worktree 时已自动映射安全只读 `node_modules`，直接运行 `pnpm check`/`pnpm unit`/`pnpm typecheck`/`pnpm lint` 或 `./node_modules/.bin/*` 即可；" +
+	"确需增删依赖或重建 `node_modules` 时，请提交报告由 boss 在主仓库统一处理。";
+
+export const WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON =
+	"隔离 worktree 内禁止将主仓 `node_modules` 整目录软链进当前工作树（如 `ln -s .../node_modules node_modules`）：" +
+	"包管理器会顺着整目录软链改写主仓 `.pnpm` 与依赖软链，worktree 删除后会导致主仓依赖全线悬空断链。" +
+	"steward 创建 worktree 时已自动映射安全只读 `node_modules`，直接使用当前目录依赖与命令即可；若需在 `/tmp` 自建构建目录，仅限在 `/tmp` 下建立软链。";
+
+const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
+const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
 const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward(?:[\\/]teams[\\/][^\\/]+)?[\\/]worktrees(?:[\\/]|$)/;
 
@@ -52,6 +63,113 @@ const TRANSPARENT_WRAPPERS = new Set(["env", "command", "builtin", "time", "nice
 const WRAPPER_OPTS_WITH_VALUE = new Set(["-u", "--unset", "-C", "--chdir", "-n", "-s", "--signal", "-k", "--kill-after"]);
 
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "pwsh", "powershell", "powershell.exe"]);
+
+const PNPM_BINARIES = new Set(["pnpm", "pnpm.exe", "pnpm.cmd", "pn", "pn.exe", "pn.cmd"]);
+const PNPM_OPTS_WITH_VALUE = new Set([
+	"-C",
+	"--dir",
+	"-F",
+	"--filter",
+	"--filter-prod",
+	"--test-pattern",
+	"--changed-files-ignore-pattern",
+	"--loglevel",
+	"--reporter",
+	"--store-dir",
+	"--virtual-store-dir",
+	"--modules-dir",
+	"--prefix",
+	"--config",
+]);
+const PNPM_MUTATE_SUBCOMMANDS = new Set([
+	"install",
+	"i",
+	"ci",
+	"add",
+	"remove",
+	"rm",
+	"uninstall",
+	"un",
+	"update",
+	"up",
+	"upgrade",
+	"link",
+	"ln",
+	"unlink",
+	"prune",
+	"rebuild",
+	"rb",
+	"dedupe",
+	"import",
+	"install-test",
+	"it",
+	"patch-commit",
+	"approve-builds",
+]);
+
+const NPM_BINARIES = new Set(["npm", "npm.exe", "npm.cmd"]);
+const NPM_OPTS_WITH_VALUE = new Set(["-C", "--prefix", "-w", "--workspace", "--loglevel", "--registry", "--cache", "--userconfig"]);
+const NPM_MUTATE_SUBCOMMANDS = new Set([
+	"install",
+	"i",
+	"in",
+	"ins",
+	"inst",
+	"insta",
+	"instal",
+	"isnt",
+	"isnta",
+	"isntal",
+	"isntall",
+	"add",
+	"ci",
+	"clean-install",
+	"ic",
+	"uninstall",
+	"un",
+	"unlink",
+	"remove",
+	"rm",
+	"r",
+	"update",
+	"up",
+	"upgrade",
+	"udpate",
+	"dedupe",
+	"ddp",
+	"prune",
+	"rebuild",
+	"rb",
+	"link",
+	"ln",
+	"install-test",
+	"it",
+	"install-ci-test",
+	"cit",
+]);
+
+const YARN_BINARIES = new Set(["yarn", "yarn.exe", "yarn.cmd"]);
+const YARN_OPTS_WITH_VALUE = new Set(["--cwd", "--modules-folder", "--cache-folder", "--preferred-cache-folder"]);
+const YARN_MUTATE_SUBCOMMANDS = new Set([
+	"install",
+	"add",
+	"remove",
+	"up",
+	"upgrade",
+	"upgrade-interactive",
+	"link",
+	"unlink",
+	"dedupe",
+	"rebuild",
+	"unplug",
+]);
+
+const BUN_BINARIES = new Set(["bun", "bun.exe"]);
+const BUN_OPTS_WITH_VALUE = new Set(["--cwd", "-c", "--config"]);
+const BUN_MUTATE_SUBCOMMANDS = new Set(["install", "i", "add", "a", "remove", "rm", "update", "link", "unlink"]);
+
+const LN_BINARIES = new Set(["ln", "ln.exe"]);
+const LN_OPTS_WITH_VALUE = new Set(["-t", "--target-directory", "-S", "--suffix"]);
 
 interface SplitResult {
 	segments: string[];
@@ -258,10 +376,7 @@ function commandBasename(token: string): string {
 	return (token.split(/[\\/]/).pop() ?? token).toLowerCase();
 }
 
-function segmentInvokesGitStash(segment: string, depth: number): boolean {
-	const tokens = tokenizeSegment(segment);
-	if (tokens.length === 0) return false;
-
+function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } | undefined {
 	let idx = 0;
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
@@ -271,7 +386,7 @@ function segmentInvokesGitStash(segment: string, depth: number): boolean {
 			continue;
 		}
 		// 跳过 shell 关键字（if / then / else / do / !）。
-		if (tok === "!" || tok === "then" || tok === "do" || tok === "else" || tok === "elif") {
+		if (tok === "!" || tok === "if" || tok === "then" || tok === "do" || tok === "else" || tok === "elif") {
 			idx++;
 			continue;
 		}
@@ -303,39 +418,157 @@ function segmentInvokesGitStash(segment: string, depth: number): boolean {
 		}
 		break;
 	}
+	if (idx >= tokens.length) return undefined;
+	return { cmd: commandBasename(tokens[idx]!), rest: tokens.slice(idx + 1) };
+}
 
-	if (idx >= tokens.length) return false;
-	const cmd = commandBasename(tokens[idx]!);
-
-	// 递归检查 `bash -c "git stash"` / `sh -lc '...'` / `pwsh -Command "..."`。
-	if (SHELL_BINARIES.has(cmd) && depth < 4) {
-		for (let i = idx + 1; i < tokens.length - 1; i++) {
-			const flag = tokens[i]!;
-			if (/^-[a-zA-Z]*c$/.test(flag) || flag.toLowerCase() === "-command") {
-				const inner = tokens[i + 1]!;
-				if (containsGitStashCommand(inner, depth + 1)) return true;
+function inspectShellCommand(
+	command: string,
+	depth: number,
+	matcher: (cmd: string, rest: string[]) => boolean,
+): boolean {
+	if (!command || depth > 4) return false;
+	const { segments, substitutions } = splitShellSegments(command);
+	for (const seg of segments) {
+		const tokens = tokenizeSegment(seg);
+		if (tokens.length === 0) continue;
+		const unwrapped = unwrapCommandTokens(tokens);
+		if (!unwrapped) continue;
+		const { cmd, rest } = unwrapped;
+		// 递归检查 `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`。
+		if (SHELL_BINARIES.has(cmd) && depth < 4) {
+			for (let i = 0; i < rest.length - 1; i++) {
+				const flag = rest[i]!;
+				if (/^-[a-zA-Z]*c$/.test(flag) || flag.toLowerCase() === "-command") {
+					if (inspectShellCommand(rest[i + 1]!, depth + 1, matcher)) return true;
+				}
 			}
+			continue;
 		}
-		return false;
+		if (matcher(cmd, rest)) return true;
 	}
+	for (const sub of substitutions) {
+		if (inspectShellCommand(sub, depth + 1, matcher)) return true;
+	}
+	return false;
+}
 
-	if (cmd !== "git" && cmd !== "git.exe") return false;
-
-	// 跳过 `git` 全局选项，取真正的第一个子命令。
-	let i = idx + 1;
-	while (i < tokens.length) {
-		const arg = tokens[i]!;
-		if (arg === "--") return false;
-		if (!arg.startsWith("-")) {
-			return arg.toLowerCase() === "stash";
-		}
-		if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) {
+function firstPositionalSubcommand(rest: string[], optsWithValue: Set<string>): { sub?: string; flags: string[] } {
+	const flags: string[] = [];
+	let i = 0;
+	while (i < rest.length) {
+		const arg = rest[i]!;
+		if (arg === "--") return { flags };
+		if (!arg.startsWith("-")) return { sub: arg, flags };
+		flags.push(arg);
+		if (optsWithValue.has(arg)) {
 			i += 2;
 		} else {
 			i += 1;
 		}
 	}
+	return { flags };
+}
+
+function tokensInvokeGitStash(cmd: string, rest: string[]): boolean {
+	if (cmd !== "git" && cmd !== "git.exe") return false;
+	const { sub } = firstPositionalSubcommand(rest, GIT_GLOBAL_OPTS_WITH_VALUE);
+	return sub?.toLowerCase() === "stash";
+}
+
+function tokensInvokePkgInstall(cmd: string, rest: string[]): boolean {
+	if (PNPM_BINARIES.has(cmd)) {
+		const { sub } = firstPositionalSubcommand(rest, PNPM_OPTS_WITH_VALUE);
+		return Boolean(sub && PNPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
+	}
+	if (NPM_BINARIES.has(cmd)) {
+		const { sub } = firstPositionalSubcommand(rest, NPM_OPTS_WITH_VALUE);
+		return Boolean(sub && NPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
+	}
+	if (YARN_BINARIES.has(cmd)) {
+		const { sub, flags } = firstPositionalSubcommand(rest, YARN_OPTS_WITH_VALUE);
+		if (sub) return YARN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase());
+		// 裸 `yarn`（不含 `--version`/`-v`/`--help`/`-h`）等价于 `yarn install`。
+		const infoFlag = flags.some((flag) => flag === "--version" || flag === "-v" || flag === "-V" || flag === "--help" || flag === "-h");
+		return !infoFlag;
+	}
+	if (BUN_BINARIES.has(cmd)) {
+		const { sub } = firstPositionalSubcommand(rest, BUN_OPTS_WITH_VALUE);
+		return Boolean(sub && BUN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
+	}
 	return false;
+}
+
+function isNodeModulesPath(rawPath: string): boolean {
+	const cleaned = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+	return cleaned === "node_modules" || cleaned.endsWith("/node_modules");
+}
+
+function isSafeScratchDest(rawPath: string): boolean {
+	const cleaned = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+	if (!cleaned) return false;
+	if (cleaned.split("/").includes("..")) return false;
+	return (
+		cleaned === "/tmp" ||
+		cleaned.startsWith("/tmp/") ||
+		cleaned === "/var/tmp" ||
+		cleaned.startsWith("/var/tmp/") ||
+		cleaned === "$TMPDIR" ||
+		cleaned.startsWith("$TMPDIR/") ||
+		cleaned === "${TMPDIR}" ||
+		cleaned.startsWith("${TMPDIR}/")
+	);
+}
+
+function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
+	if (!LN_BINARIES.has(cmd)) return false;
+	let symbolic = false;
+	let targetDir: string | undefined;
+	const operands: string[] = [];
+	let endOfOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!endOfOpts && arg === "--") {
+			endOfOpts = true;
+			continue;
+		}
+		if (!endOfOpts && arg.startsWith("-") && arg.length > 1) {
+			if (arg === "--symbolic") {
+				symbolic = true;
+				continue;
+			}
+			if (arg.startsWith("--target-directory=")) {
+				targetDir = arg.slice("--target-directory=".length);
+				continue;
+			}
+			if (LN_OPTS_WITH_VALUE.has(arg)) {
+				if ((arg === "-t" || arg === "--target-directory") && i + 1 < rest.length) {
+					targetDir = rest[i + 1];
+				}
+				i++;
+				continue;
+			}
+			// 短选项组合（如 `-sfn`、`-sf`）：不是长选项且含 `s` 即表示创建符号链接。
+			if (!arg.startsWith("--") && arg.includes("s")) {
+				symbolic = true;
+			}
+			continue;
+		}
+		operands.push(arg);
+	}
+	if (!symbolic || operands.length === 0) return false;
+	if (targetDir !== undefined) {
+		if (isSafeScratchDest(targetDir)) return false;
+		return operands.some((src) => isNodeModulesPath(src));
+	}
+	if (operands.length === 1) {
+		return isNodeModulesPath(operands[0]!);
+	}
+	const dest = operands[operands.length - 1]!;
+	if (isSafeScratchDest(dest)) return false;
+	if (isNodeModulesPath(dest)) return true;
+	const srcs = operands.slice(0, -1);
+	return srcs.some((src) => isNodeModulesPath(src));
 }
 
 /** 检查一条 shell 命令是否包含对 `git stash` 的调用（不误拦注释、引号普通文本与其他 git 子命令）。 */
@@ -343,19 +576,30 @@ export function containsGitStashCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
 	// 快速路径：整条命令里连 `stash` 词元都没有时直接放行。
 	if (!/\bstash\b/i.test(command)) return false;
-	const { segments, substitutions } = splitShellSegments(command);
-	for (const seg of segments) {
-		if (segmentInvokesGitStash(seg, depth)) return true;
-	}
-	for (const sub of substitutions) {
-		if (containsGitStashCommand(sub, depth + 1)) return true;
-	}
-	return false;
+	return inspectShellCommand(command, depth, tokensInvokeGitStash);
+}
+
+/** 检查一条 shell 命令是否包含包管理器安装/改写依赖动作（放行 `pnpm check`/`unit`/`typecheck`/`lint`/`run` 等）。 */
+export function containsWorktreeDepInstallCommand(command: string, depth = 0): boolean {
+	if (!command || depth > 4) return false;
+	if (!/\b(?:pnpm|pn|npm|yarn|bun)(?:\.(?:exe|cmd))?\b/i.test(command)) return false;
+	return inspectShellCommand(command, depth, tokensInvokePkgInstall);
+}
+
+/** 检查一条 shell 命令是否试图通过 `ln -s` 把 `node_modules` 整目录软链进工作区（放行指向 `/tmp` 构建目录的软链）。 */
+export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth = 0): boolean {
+	if (!command || depth > 4) return false;
+	if (!/\bln(?:\.exe)?\b/i.test(command) || !/node_modules/i.test(command)) return false;
+	return inspectShellCommand(command, depth, tokensLinkWorktreeNodeModules);
 }
 
 /**
- * 隔离 worktree 内的 `tool_call` 守卫：在 `bash` / `powershell` 中拦下 `git stash`。
- * 非隔离目录（如主仓库）或其他工具直接放行（返回 `undefined`）。
+ * 隔离 worktree 内的 `tool_call` 守卫：在 `bash` / `powershell` 中硬拦：
+ * - `git stash`
+ * - `pnpm`/`npm`/`yarn`/`bun` 依赖安装与改写命令
+ * - 把 `node_modules` 整目录软链进当前工作树的 `ln -s`
+ *
+ * 非隔离目录（如主仓库）且命令未指向 steward worktree 目录、或其他工具直接放行（返回 `undefined`）。
  */
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -367,7 +611,34 @@ export function checkWorktreeToolCall(
 	const command = typeof args?.command === "string" ? args.command : undefined;
 	if (!command?.trim()) return undefined;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
-	if (!isolated) return undefined;
-	if (!containsGitStashCommand(command)) return undefined;
-	return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
+	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
+	if (!targetsWorktree) return undefined;
+	if (containsGitStashCommand(command)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
+	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
+	if (containsWorktreeNodeModulesSymlinkCommand(command)) {
+		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
+	}
+	return undefined;
+}
+
+/**
+ * 在隔离 worktree 内（或命令显式指向 steward worktree 路径时）为 shell 命令注入
+ * `pnpm_config_verify_deps_before_run=false`，防止 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前
+ * 自动触发隐式 `install` 破坏依赖目录或在只读沙箱里报锁错误。
+ */
+export function rewriteWorktreeBashEnv(
+	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+	cwd: string,
+	options: { isolated?: boolean } = {},
+): boolean {
+	if (record.toolName !== "bash" && record.toolName !== "powershell") return false;
+	const args = record.input ?? record.args;
+	const command = typeof args?.command === "string" ? args.command : undefined;
+	if (!args || !command?.trim()) return false;
+	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
+	if (!isolated && !STEWARD_WORKTREE_PATH.test(command)) return false;
+	const prefix = record.toolName === "powershell" ? PWSH_PNPM_ENV_PREFIX : BASH_PNPM_ENV_PREFIX;
+	if (command.startsWith(prefix)) return false;
+	args.command = `${prefix}${command}`;
+	return true;
 }

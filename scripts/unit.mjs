@@ -10,12 +10,44 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { cpSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+const tscBin = process.platform === "win32" ? "tsc.cmd" : "tsc";
+
+/**
+ * 解析当前工作区可用的 `node_modules` 目录（优先当前目录，缺失时向上回溯主仓或通过
+ * `git rev-parse --git-common-dir` 定位主仓 `node_modules`，兼容手工或历史隔离 worktree）。
+ */
+function resolveNodeModulesDir(startRoot) {
+	let cur = startRoot;
+	while (true) {
+		const candidate = join(cur, "node_modules");
+		if (existsSync(join(candidate, ".bin", tscBin))) return candidate;
+		const parent = dirname(cur);
+		if (parent === cur) break;
+		cur = parent;
+	}
+	try {
+		const commonDir = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+			cwd: startRoot,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		if (commonDir) {
+			const candidate = join(dirname(commonDir), "node_modules");
+			if (existsSync(join(candidate, ".bin", tscBin))) return candidate;
+		}
+	} catch {
+		// 非 git 目录或 git 不可用时退回默认路径。
+	}
+	return join(startRoot, "node_modules");
+}
+
+const nodeModulesDir = resolveNodeModulesDir(root);
 const cliArgs = process.argv.slice(2);
 if (cliArgs.includes("-h") || cliArgs.includes("--help")) {
 	console.log(`用法: pnpm unit [-- <选项>] [测试域...]
@@ -49,7 +81,7 @@ if (ownBuildDir) {
 
 if (!skipBuild) {
 	execFileSync(
-		join(root, "node_modules/.bin/tsc"),
+		join(nodeModulesDir, ".bin", tscBin),
 		["--noEmit", "false", "--outDir", buildDir, "--declaration", "false", "--sourceMap", "false"],
 		{ cwd: root, stdio: "inherit" },
 	);
@@ -97,7 +129,7 @@ if (modulesLinkState === "link") {
 }
 if (modulesLinkState === "dangling") rmSync(modulesLink, { force: true });
 if (modulesLinkState === "missing" || modulesLinkState === "dangling") {
-	symlinkSync(join(root, "node_modules"), modulesLink, "dir");
+	symlinkSync(nodeModulesDir, modulesLink, "dir");
 }
 process.env.STEWARD_UNIT_BUILD = buildDir;
 // 自己建的构建目录也打归属标记：正常退出会自己删，被 kill 留下的残骸才能被后台清扫回收。

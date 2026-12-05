@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_TEAM,
@@ -609,6 +609,117 @@ function processAlive(pid: number): boolean {
 	}
 }
 
+function createSafeSymlink(target: string, linkPath: string): boolean {
+	try {
+		if (process.platform === "win32") {
+			const isDir = statSync(target).isDirectory();
+			symlinkSync(target, linkPath, isDir ? "junction" : "file");
+		} else {
+			symlinkSync(target, linkPath);
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 为隔离 worktree 映射只读 `node_modules` 视图：创建真实的 `worktree/node_modules/`（以及
+ * 真实的 `.bin/` 与 `@scope/` 目录），仅将各依赖包与可执行入口按条目软链到主仓 `node_modules`。
+ *
+ * 为什么不能整目录 `ln -s <主仓>/node_modules node_modules`：
+ * pnpm 12 等包管理器在执行 `pnpm check`/`pnpm unit` 等脚本前会校验 `.pnpm-workspace-state-v1.json`，
+ * 发现当前 worktree 路径与主仓不一致后会隐式触发安装，顺着目录软链直接改写主仓 `node_modules`
+ * 的软链指向 worktree 内的 `.pnpm`；worktree 删除后主仓即全线断链。
+ *
+ * 这里刻意跳过 `.pnpm`、`.modules.yaml`、`.pnpm-workspace-state-v1.json` 等全部包管理器内部状态
+ * 文件（点开头条目仅保留 `.bin`），并要求 Git 已忽略 `node_modules/`，避免给非 JS 或未忽略仓库
+ * 制造脏工作区。
+ */
+export function projectWorktreeNodeModules(repo: string, checkoutPath: string): boolean {
+	const srcNm = join(repo, "node_modules");
+	const dstNm = join(checkoutPath, "node_modules");
+	try {
+		if (!statSync(srcNm).isDirectory()) return false;
+	} catch {
+		return false;
+	}
+	try {
+		lstatSync(dstNm);
+		// 目标已存在（真实目录或已有软链）：原样保留，绝不覆写。
+		return false;
+	} catch (error) {
+		if ((error as { code?: string }).code !== "ENOENT") return false;
+	}
+	// 必须带尾斜杠：目录尚未落盘时，`node_modules/` 同时匹配 `.gitignore` 中的 `node_modules/` 与 `node_modules`。
+	if (!git(checkoutPath, ["check-ignore", "-q", "node_modules/"]).ok) return false;
+
+	let created = false;
+	let linked = 0;
+	try {
+		const entries = readdirSync(srcNm, { withFileTypes: true });
+		mkdirSync(dstNm, { recursive: true });
+		created = true;
+		for (const entry of entries) {
+			const name = entry.name;
+			// 跳过所有点开头包管理器元数据与虚拟存储（`.pnpm`、`.modules.yaml`、`.pnpm-workspace-state-v1.json` 等），仅保留 `.bin`。
+			if (name.startsWith(".") && name !== ".bin") continue;
+			const srcEntry = join(srcNm, name);
+			if (!existsSync(srcEntry)) continue;
+			if (name === ".bin") {
+				try {
+					if (!statSync(srcEntry).isDirectory()) continue;
+				} catch {
+					continue;
+				}
+				const dstBin = join(dstNm, ".bin");
+				mkdirSync(dstBin, { recursive: true });
+				for (const binName of readdirSync(srcEntry)) {
+					const srcBin = join(srcEntry, binName);
+					if (!existsSync(srcBin)) continue;
+					if (createSafeSymlink(srcBin, join(dstBin, binName))) linked++;
+				}
+				continue;
+			}
+			// `@scope` 建为真实目录后逐包软链，防止针对作用域内条目的写入穿透到主仓。
+			if (name.startsWith("@")) {
+				let isScopeDir = false;
+				try {
+					isScopeDir = statSync(srcEntry).isDirectory();
+				} catch {
+					continue;
+				}
+				if (isScopeDir) {
+					const dstScope = join(dstNm, name);
+					mkdirSync(dstScope, { recursive: true });
+					for (const subName of readdirSync(srcEntry)) {
+						if (subName.startsWith(".")) continue;
+						const srcSub = join(srcEntry, subName);
+						if (!existsSync(srcSub)) continue;
+						if (createSafeSymlink(srcSub, join(dstScope, subName))) linked++;
+					}
+					continue;
+				}
+			}
+			if (createSafeSymlink(srcEntry, join(dstNm, name))) linked++;
+		}
+		if (linked === 0) {
+			rmSync(dstNm, { recursive: true, force: true });
+			return false;
+		}
+		return true;
+	} catch {
+		if (created) {
+			try {
+				rmSync(dstNm, { recursive: true, force: true });
+			} catch {
+				// 清理失败也不阻断 worktree 创建。
+			}
+		}
+		return false;
+	}
+}
+
 /** 建一份隔离 checkout，记录实际起点。已有目录/登记时直接拒绝；add 失败时回滚半成品。 */
 export function createWorktree(input: {
 	root: string;
@@ -667,13 +778,15 @@ export function createWorktree(input: {
 		...(input.department !== undefined ? { department: input.department } : {}),
 		...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
 	};
-	return withStateLock(stewardPaths(repo, teamName), () => {
+	const saved = withStateLock(stewardPaths(repo, teamName), () => {
 		// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
 		// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
 		if (existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
 		writeJsonAtomic(recordFile(path), record);
 		return record;
 	});
+	projectWorktreeNodeModules(repo, saved.path);
+	return saved;
 }
 
 /** 隔离 checkout 是否有提交或工作区改动。 */

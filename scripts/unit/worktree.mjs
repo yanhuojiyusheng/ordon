@@ -11,6 +11,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -3202,6 +3203,289 @@ await check("worktree：prune 夺权后确认搬走的不是判过的那份，�
 		assert(leftovers.length === 0, `还回后不该留下夺权残骸：${leftovers.join(",")}`);
 	} finally {
 		rmSync(claim, { force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：创建时自动投影安全只读 node_modules（真实目录 + 逐包/.bin 软链，跳过 .pnpm 元数据，不污染 git 状态，删除不伤主仓）", () => {
+	// 1) 已在 .gitignore 忽略 node_modules/ 的仓库：自动投影并保护主仓
+	const dir = freshRepo("wt-nm-project");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "node_modules/\n.pi/\n");
+		execFileSync("git", ["add", ".gitignore"], { cwd: dir });
+		execFileSync("git", ["commit", "-m", "ignore node_modules"], { cwd: dir, stdio: "ignore" });
+
+		// 构造仿真 pnpm 布局：.pnpm 真实包 + 顶层相对软链 + @scope 相对软链 + .bin 可执行入口 + 元数据文件 + 悬空断链
+		const mainNm = join(dir, "node_modules");
+		const tsStore = join(mainNm, ".pnpm/typescript@5.9.3/node_modules/typescript");
+		const scopeStore = join(mainNm, ".pnpm/@scope+pkg@1.0.0/node_modules/@scope/pkg");
+		mkdirSync(tsStore, { recursive: true });
+		mkdirSync(scopeStore, { recursive: true });
+		mkdirSync(join(mainNm, "@scope"), { recursive: true });
+		mkdirSync(join(mainNm, ".bin"), { recursive: true });
+		writeFileSync(join(tsStore, "index.js"), "export const ts = '5.9.3';\n");
+		writeFileSync(join(scopeStore, "index.js"), "export const pkg = '1.0.0';\n");
+		writeFileSync(join(mainNm, ".bin/tsc"), "#!/bin/sh\necho tsc-ok\n");
+		writeFileSync(join(mainNm, ".modules.yaml"), "layoutVersion: 5\n");
+		writeFileSync(join(mainNm, ".pnpm-workspace-state-v1.json"), JSON.stringify({ projects: { [dir]: { name: "demo" } } }));
+		const linkType = process.platform === "win32" ? "junction" : undefined;
+		symlinkSync(".pnpm/typescript@5.9.3/node_modules/typescript", join(mainNm, "typescript"), linkType);
+		symlinkSync("../.pnpm/@scope+pkg@1.0.0/node_modules/@scope/pkg", join(mainNm, "@scope/pkg"), linkType);
+		symlinkSync(".pnpm/missing@0.0.0/node_modules/broken", join(mainNm, "broken-pkg"), linkType);
+
+		const created = wt.createWorktree({ root: dir, taskId: "t-nm-proj", owner: "w1", department: "core" });
+		try {
+			const wtNm = join(created.path, "node_modules");
+			assert(!lstatSync(wtNm).isSymbolicLink() && lstatSync(wtNm).isDirectory(), "worktree/node_modules 必须是真实目录，绝不能整目录软链指向主仓");
+			assert(!lstatSync(join(wtNm, ".bin")).isSymbolicLink() && lstatSync(join(wtNm, ".bin")).isDirectory(), "worktree/node_modules/.bin 必须是真实目录");
+			assert(!lstatSync(join(wtNm, "@scope")).isSymbolicLink() && lstatSync(join(wtNm, "@scope")).isDirectory(), "worktree/node_modules/@scope 必须是真实目录");
+
+			// 顶层包、@scope 包与 .bin 入口可读且解析到主仓真身
+			assert(lstatSync(join(wtNm, "typescript")).isSymbolicLink(), "顶层包应按条目软链");
+			assert(readFileSync(join(wtNm, "typescript/index.js"), "utf8").includes("5.9.3"), "顶层包软链应解析到主仓真实包");
+			assert(lstatSync(join(wtNm, "@scope/pkg")).isSymbolicLink(), "@scope 包应按条目软链");
+			assert(readFileSync(join(wtNm, "@scope/pkg/index.js"), "utf8").includes("1.0.0"), "@scope 包软链应解析到主仓真实包");
+			assert(lstatSync(join(wtNm, ".bin/tsc")).isSymbolicLink(), ".bin 入口应按条目软链");
+			assert(readFileSync(join(wtNm, ".bin/tsc"), "utf8").includes("tsc-ok"), ".bin 入口软链应可读");
+
+			// .pnpm、.modules.yaml、.pnpm-workspace-state-v1.json 与悬空断链不得投影进 worktree
+			assert(!existsSync(join(wtNm, ".pnpm")), "不得把 .pnpm 虚拟存储映射到 worktree");
+			assert(!existsSync(join(wtNm, ".modules.yaml")), "不得把 .modules.yaml 映射到 worktree");
+			assert(!existsSync(join(wtNm, ".pnpm-workspace-state-v1.json")), "不得把 .pnpm-workspace-state-v1.json 映射到 worktree");
+			let brokenExists = true;
+			try {
+				lstatSync(join(wtNm, "broken-pkg"));
+			} catch {
+				brokenExists = false;
+			}
+			assert(!brokenExists, "主仓悬空断链不应被复制到 worktree");
+
+			// 不污染 git status 也不阻塞合并清理
+			assert(wt.hasChanges(created) === false, "投影后的 node_modules 不得造成 worktree 变脏");
+			const ignored = wt.ignoredArtifacts(created.path);
+			assert(ignored.ok && ignored.files.length === 0, `投影后的 node_modules 不得被当成未提交交付物：${JSON.stringify(ignored)}`);
+
+			// 删改 worktree 里的包软链，主仓必须丝毫无损
+			rmSync(join(wtNm, "typescript"), { force: true });
+			rmSync(join(wtNm, "@scope/pkg"), { force: true });
+			assert(
+				readlinkSync(join(mainNm, "typescript")) === ".pnpm/typescript@5.9.3/node_modules/typescript",
+				"删改 worktree 包软链绝不能影响主仓顶层软链",
+			);
+			assert(
+				readlinkSync(join(mainNm, "@scope/pkg")) === "../.pnpm/@scope+pkg@1.0.0/node_modules/@scope/pkg",
+				"删改 worktree @scope 软链绝不能影响主仓 @scope 软链",
+			);
+
+			// 已有 node_modules 时再次调用投影必须原样跳过，删掉后可重新投影（兼容既有 worktree 复用）
+			assert(wt.projectWorktreeNodeModules(dir, created.path) === false, "目标 node_modules 已存在时不得覆写");
+			rmSync(wtNm, { recursive: true, force: true });
+			assert(wt.projectWorktreeNodeModules(dir, created.path) === true, "缺失 node_modules 的既有 worktree 复用时应可自动补投");
+			assert(readFileSync(join(wtNm, "typescript/index.js"), "utf8").includes("5.9.3"), "补投后应立即可读");
+		} finally {
+			const removed = wt.removeWorktree(created, { force: true });
+			assert(removed.ok, `删除带投影 node_modules 的 worktree 应成功：${removed.reason}`);
+		}
+
+		// worktree 删除后主仓 node_modules 与真身文件全部完好
+		assert(readFileSync(join(mainNm, "typescript/index.js"), "utf8").includes("5.9.3"), "删 worktree 后主仓 typescript 必须完好");
+		assert(readFileSync(join(mainNm, "@scope/pkg/index.js"), "utf8").includes("1.0.0"), "删 worktree 后主仓 @scope/pkg 必须完好");
+		assert(readFileSync(join(mainNm, ".bin/tsc"), "utf8").includes("tsc-ok"), "删 worktree 后主仓 .bin/tsc 必须完好");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	// 2) 未在 .gitignore 忽略 node_modules/ 的仓库：不得投影，防止出现未跟踪文件
+	const plain = freshRepo("wt-nm-no-ignore");
+	try {
+		mkdirSync(join(plain, "node_modules/foo"), { recursive: true });
+		writeFileSync(join(plain, "node_modules/foo/index.js"), "export const foo = 1;\n");
+		const created = wt.createWorktree({ root: plain, taskId: "t-nm-no-ign", allowDirty: true, owner: "w1", department: "core" });
+		try {
+			assert(!existsSync(join(created.path, "node_modules")), "未忽略 node_modules 的仓库不得自动投影");
+			assert(wt.hasChanges(created) === false, "未投影时 worktree 应保持干净");
+		} finally {
+			wt.removeWorktree(created, { force: true });
+		}
+	} finally {
+		rmSync(plain, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：隔离目录内硬拦包管理器写依赖与整目录 node_modules 软链，同时注入 pnpm_config_verify_deps_before_run=false", async () => {
+	const {
+		WORKTREE_DEP_INSTALL_BLOCK_REASON,
+		WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
+		checkWorktreeToolCall,
+		containsWorktreeDepInstallCommand,
+		containsWorktreeNodeModulesSymlinkCommand,
+		rewriteWorktreeBashEnv,
+	} = await load("rack/worktree-guard.js");
+
+	// 1) 包管理器安装/改写依赖命令应被硬拦
+	const blockedInstalls = [
+		"pnpm install",
+		"pnpm install --frozen-lockfile",
+		"pnpm i",
+		"pnpm --offline i",
+		"pnpm -C . add lodash",
+		"pnpm --dir /tmp/wt install",
+		"pnpm add -D foo",
+		"pnpm remove foo",
+		"pnpm rm foo",
+		"pnpm up",
+		"pnpm link",
+		"pnpm prune",
+		"pnpm rebuild",
+		"pnpm dedupe",
+		"pnpm approve-builds",
+		"pn i",
+		"/usr/local/bin/pnpm install",
+		"npm install",
+		"npm i",
+		"npm ci",
+		"npm uninstall foo",
+		"yarn",
+		"yarn --frozen-lockfile",
+		"yarn install",
+		"yarn add foo",
+		"yarn remove foo",
+		"bun install",
+		"bun add foo",
+		"echo ok && pnpm install",
+		'bash -c "pnpm i --offline"',
+		"echo $(pnpm install)",
+		"FOO=1 timeout 30 pnpm add x",
+		"pnpm.exe install",
+	];
+	for (const cmd of blockedInstalls) {
+		assert(containsWorktreeDepInstallCommand(cmd) === true, `必须拦截依赖安装/改写命令：${cmd}`);
+	}
+
+	// 2) 安全脚本与只读命令绝不误拦
+	const allowedPkgCmds = [
+		"pnpm check",
+		"pnpm check:verbose",
+		"pnpm unit",
+		"pnpm unit worktree",
+		"pnpm typecheck",
+		"pnpm lint",
+		"pnpm check:docs",
+		"pnpm run check",
+		"pnpm exec tsc --noEmit",
+		"pnpm --config.verifyDepsBeforeRun=false typecheck",
+		"pnpm ls",
+		"pnpm why typescript",
+		"pnpm --version",
+		"npm test",
+		"npm run lint",
+		"npm --version",
+		"yarn test",
+		"yarn run check",
+		"yarn --version",
+		"yarn -h",
+		"bun test",
+		"bun run check",
+		'echo "pnpm install"',
+		'rg "pnpm install" src/',
+		"# pnpm install\npnpm unit",
+	];
+	for (const cmd of allowedPkgCmds) {
+		assert(containsWorktreeDepInstallCommand(cmd) === false, `不应误拦合法包管理器命令：${cmd}`);
+	}
+
+	// 3) 把 node_modules 整目录软链进当前工作树必须被硬拦，/tmp 构建目录软链照常放行
+	const blockedSymlinks = [
+		"ln -s /repo/node_modules node_modules",
+		"ln -sfn /repo/node_modules ./node_modules",
+		"ln -sf ../../node_modules node_modules/",
+		"ln --symbolic /repo/node_modules node_modules",
+		"ln -s /repo/node_modules .",
+		"ln -s /repo/node_modules",
+		"ln -s -t . /repo/node_modules",
+		"ln -s --target-directory=. /repo/node_modules",
+		"ln -s /repo/node_modules /tmp/../repo/node_modules",
+		"rm -f node_modules && ln -sfn /repo/node_modules node_modules",
+		'bash -c "ln -s /repo/node_modules node_modules"',
+	];
+	for (const cmd of blockedSymlinks) {
+		assert(containsWorktreeNodeModulesSymlinkCommand(cmd) === true, `必须拦截 worktree node_modules 整目录软链：${cmd}`);
+	}
+	const allowedSymlinks = [
+		'ln -sfn "$PWD/node_modules" /tmp/build/node_modules',
+		"ln -s /repo/node_modules /tmp/r21/node_modules",
+		"ln -s -t /tmp/build /repo/node_modules",
+		'ln -s /repo/node_modules "$TMPDIR/build/node_modules"',
+		"ln -s src/a.ts src/b.ts",
+		"ln /tmp/a /tmp/b",
+		'echo "ln -s /repo/node_modules node_modules"',
+		"# ln -s /repo/node_modules node_modules\npnpm check",
+	];
+	for (const cmd of allowedSymlinks) {
+		assert(containsWorktreeNodeModulesSymlinkCommand(cmd) === false, `不应误拦合法软链命令：${cmd}`);
+	}
+
+	// 4) 真实主仓 vs 隔离 worktree 的 tool_call 守卫与环境变量注入
+	const dir = freshRepo("wt-dep-guard");
+	try {
+		assert(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: "pnpm install" } }, dir) === undefined,
+			"主仓库内运行 pnpm install 不应被 worktree 守卫拦截",
+		);
+		const mainCheckRecord = { toolName: "bash", input: { command: "pnpm check" } };
+		assert(rewriteWorktreeBashEnv(mainCheckRecord, dir) === false, "主仓库普通命令不应被改写环境变量");
+		assert(mainCheckRecord.input.command === "pnpm check", "主仓库普通命令内容应保持不变");
+
+		const created = wt.createWorktree({ root: dir, taskId: "t-dep-guard", owner: "w1", department: "core" });
+		try {
+			const blockedInstall = checkWorktreeToolCall({ toolName: "bash", input: { command: "pnpm install --frozen-lockfile" } }, created.path);
+			assert(
+				blockedInstall?.block === true && blockedInstall.reason === WORKTREE_DEP_INSTALL_BLOCK_REASON,
+				`隔离 worktree 内 pnpm install 必须被拦截：${JSON.stringify(blockedInstall)}`,
+			);
+			const blockedLink = checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: `ln -sfn ${dir}/node_modules node_modules` } },
+				created.path,
+			);
+			assert(
+				blockedLink?.block === true && blockedLink.reason === WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
+				`隔离 worktree 内整目录 ln -s node_modules 必须被拦截：${JSON.stringify(blockedLink)}`,
+			);
+
+			// 隔离目录内的 pnpm check 放行，并自动注入 pnpm_config_verify_deps_before_run=false（幂等）
+			const wtBash = { toolName: "bash", input: { command: "pnpm check" } };
+			assert(checkWorktreeToolCall(wtBash, created.path) === undefined, "隔离 worktree 内 pnpm check 应放行");
+			assert(rewriteWorktreeBashEnv(wtBash, created.path) === true, "隔离 worktree 内 bash 应注入 pnpm 环境变量");
+			assert(
+				wtBash.input.command === "export pnpm_config_verify_deps_before_run=false\npnpm check",
+				`bash 注入结果不符：${wtBash.input.command}`,
+			);
+			assert(rewriteWorktreeBashEnv(wtBash, created.path) === false, "重复注入必须幂等跳过");
+
+			const wtPwsh = { toolName: "powershell", args: { command: "pnpm unit" } };
+			assert(rewriteWorktreeBashEnv(wtPwsh, created.path) === true, "隔离 worktree 内 powershell 也应注入环境变量");
+			assert(
+				wtPwsh.args.command === "$env:pnpm_config_verify_deps_before_run = 'false'\npnpm unit",
+				`powershell 注入结果不符：${wtPwsh.args.command}`,
+			);
+
+			// 从主仓显式 cd 进入 steward worktree 时，同样阻断写依赖/软链并为 pnpm check 注入关闭自动重装变量
+			const crossInstall = checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: `cd ${created.path} && pnpm install` } },
+				dir,
+			);
+			assert(crossInstall?.block === true, "从主仓 cd 进入 worktree 执行 pnpm install 也应拦截");
+			const crossCheck = { toolName: "bash", input: { command: `cd ${created.path} && pnpm check` } };
+			assert(checkWorktreeToolCall(crossCheck, dir) === undefined, "从主仓 cd 进入 worktree 跑 pnpm check 应放行");
+			assert(rewriteWorktreeBashEnv(crossCheck, dir) === true, "从主仓 cd 进入 worktree 跑 pnpm check 应注入关闭自动重装变量");
+			assert(
+				crossCheck.input.command.startsWith("export pnpm_config_verify_deps_before_run=false\n"),
+				"跨目录进入 worktree 的命令应带上 pnpm 环境变量前缀",
+			);
+		} finally {
+			wt.removeWorktree(created, { force: true });
+		}
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

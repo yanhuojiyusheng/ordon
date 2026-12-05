@@ -46,11 +46,11 @@
 同一目录里的多个写任务会互相踩对方的半成品 diff，所以**并行**写任务各占一份临时 git worktree（`src/workflow/worktree.ts`）：
 
 - 判定（`needsIsolation()`）：同一事件循环内的派活先排队，再按不同的写者决定目录。Git 主目录已有写者开工时，后续默认写任务等待它结束；若调用 `create_task` 显式传入 `isolate: true`，则跳过主目录等待并直接为该写任务分配独立 worktree（适用于跨轮/跨部门交错派活）。派活声明的 `files` 与其他成员在途写任务存在文件或父子目录重叠时，`findFileOverlaps()` 会在派活结果中返回非阻断的重叠预警。单个写者、非 Git 仓库和 detached HEAD 使用主目录。
-- 建（`createWorktree()`）：从当前分支切出 `steward/<taskId>` 到 `.pi/steward/worktrees/<taskId>`。直接建树时主目录有已跟踪文件的未提交改动就拒绝。并行派活使用 `allowDirty`，每份 checkout 从同一个已提交的 HEAD 建立，主目录已有改动留在原处。
+- 建（`createWorktree()`）：从当前分支切出 `steward/<taskId>` 到 `.pi/steward/worktrees/<taskId>`，并在仓库已忽略 `node_modules/` 且主仓存在依赖时通过 `projectWorktreeNodeModules()` 建立真实目录 + 逐包/逐 `.bin` 只读软链映射（跳过 `.pnpm`、`.modules.yaml`、`.pnpm-workspace-state-v1.json` 等包管理器内部状态文件），避免成员手工整目录软链导致主仓依赖被改写。直接建树时主目录有已跟踪文件的未提交改动就拒绝。并行派活使用 `allowDirty`，每份 checkout 从同一个已提交的 HEAD 建立，主目录已有改动留在原处。
 - 同一成员的任务串行执行。`RackProcess.setDir()` 等 rack 确认切换目录，重建时沿用成员会话；隔离任务收尾时 `RackPool.setMemberDir(member, undefined)` 改走 `RackProcess.releaseDir()`（`release-dir` 帧）只释放隔离会话与 checkout 锁而不急切在主目录冷启，下次派活再按实际目标目录惰性启动，同 rack 内按配置文件时间戳共享 `ModelRuntime`。等待任务结算且成员离开隔离目录后，才能合并或丢弃。
 - `show` 预览已提交、暂存、未暂存和未跟踪改动，截断时提示查看原工作树。`mergeWorktree()` 要求主目录当前分支等于登记的基线，然后提交工作树改动并执行 `git merge --no-ff`。合并成功后由 `removeWorktree()` 清理。
 - 任务编号、路径、基线分支及提交保存在 `worktree-index/`，启动后按 Git 工作树恢复。旧记录缺少可信基线时仍可查看。`clear` 会保留尚待验收的工作树。
-- checkout 锁分两层：前台派活持共享锁，rack 拿到目录后再持一份，`merge`/`drop` 要独占。前台退出不影响 rack 持有的锁，另一个实例也不能动正在使用的目录。隔离 worktree 内同时挂载 `worktree-guard`（`src/rack/worktree-guard.ts`），在 `tool_call` 硬拦 `git stash` 以防多 worktree 共享 `.git/refs/stash` 栈并发串改他人目录（引导改用 `git archive HEAD` 导出 `/tmp` 对照或独占 `.patch` 文件）。
+- checkout 锁分两层：前台派活持共享锁，rack 拿到目录后再持一份，`merge`/`drop` 要独占。前台退出不影响 rack 持有的锁，另一个实例也不能动正在使用的目录。隔离 worktree 内同时挂载 `worktree-guard`（`src/rack/worktree-guard.ts`），在 `tool_call` 硬拦 `git stash`（防多 worktree 共享 `.git/refs/stash` 栈并发串改他人目录）、包管理器安装/改写依赖命令与整目录 `ln -s ... node_modules`，并自动注入 `pnpm_config_verify_deps_before_run=false` 防止 pnpm 12+ 在 `pnpm check`/`pnpm unit` 前隐式重装破坏主仓软链。
 - 冲突：**不 abort**，worktree、分支与主目录里的冲突标记都保留，`conflicting` 列出冲突文件给回执。
 - 入口：boss 的 `worktree` 工具 / `/steward worktree list|show|merge|drop|prune`；部长持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`，严禁跨部门与 `merge`），并在 `finish_task` 后按提示清理失效 worktree。
 - 统一任务账本：`.pi/steward/tasks.json`（version=2）通过 `TaskStore` 作为唯一任务真相源统一管理未结单任务与在途运行快照 `run`，并自动兼容迁移旧 `assigned-tasks.json`。

@@ -13,6 +13,7 @@ import {
 	mergeStat,
 	mergeWorktree,
 	needsIsolation,
+	projectWorktreeNodeModules,
 	pruneMergedOrphanBranches,
 	pruneStaleWorktreeArtifacts,
 	pruneStaleWorktreeLocks,
@@ -99,6 +100,7 @@ export class WorktreeCoordinator {
 		const release = acquireProjectLock(lockFile, "shared");
 		try {
 			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
+			if (existing) projectWorktreeNodeModules(repo, existing.path);
 			const ownerDept = team.members[target]?.department ?? "";
 			const record =
 				existing ??

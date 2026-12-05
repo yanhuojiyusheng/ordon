@@ -49,7 +49,7 @@ import {
 	waitBarrierTasks,
 } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
-import { checkWorktreeToolCall, isIsolatedWorktreeDir } from "./worktree-guard.ts";
+import { checkWorktreeToolCall, isIsolatedWorktreeDir, rewriteWorktreeBashEnv } from "./worktree-guard.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -204,17 +204,21 @@ function createReadOnlySandboxExtension(role: string, cwd: string, enabled: bool
 	};
 }
 
-/** 隔离 worktree 内禁止 `git stash`（所有 worktree 共享同一个 `.git/refs/stash` 栈，并发会串改他人目录）。 */
-function createWorktreeStashGuardExtension(cwd: string, hasWorktreeLock: boolean) {
+/**
+ * 隔离 worktree 内的工具守卫：
+ * - 硬拦 `git stash`、包管理器安装/改写依赖命令、以及将 `node_modules` 整目录软链进当前工作树；
+ * - 为隔离 worktree（或显式切入 worktree 目录的命令）注入 `pnpm_config_verify_deps_before_run=false`，
+ *   避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前触发隐式安装。
+ */
+function createWorktreeGuardExtension(cwd: string, hasWorktreeLock: boolean) {
 	return (pi: ExtensionAPI): void => {
 		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock);
-		if (!isolated) return;
 		pi.on("tool_call", (event) => {
-			return checkWorktreeToolCall(
-				event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
-				cwd,
-				{ isolated: true },
-			);
+			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
+			const blocked = checkWorktreeToolCall(record, cwd, isolated ? { isolated: true } : {});
+			if (blocked) return blocked;
+			rewriteWorktreeBashEnv(record, cwd, { isolated });
+			return undefined;
 		});
 	};
 }
@@ -654,7 +658,7 @@ async function openMemberSession(
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd),
-		createWorktreeStashGuardExtension(cwd, hasWorktreeLock),
+		createWorktreeGuardExtension(cwd, hasWorktreeLock),
 		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
 			? [createReadOnlySandboxExtension(role, cwd, true)]
 			: []),
