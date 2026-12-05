@@ -115,6 +115,8 @@ await check("M9：编辑器提示行也按宽度裁（窄终端下不再撑出�
 	// 光有工具函数不算修好：要断言生产代码真的走了它（编辑器那行渲染要构造
 	// 整个 TUI 上下文才能跑，这里按本仓库既有做法断言源码调用点）。
 	const source = readFileSync(join(root, "src/tui/ui.ts"), "utf8");
-	assert(source.includes("const clipped = clipDisplay(` ${hint}`, width);"), "编辑器提示行没有走 clipDisplay");
+	assert(source.includes("clipDisplay(` ${hint}`, width)"), "编辑器提示行没有走 clipDisplay");
+	// 提示行在 width <= 1 时直接不画（clipDisplay 保底要 2 列，硬凑会超宽）。
+	assert(/width >= 2 \? clipDisplay/.test(source), "编辑器提示行缺少极窄宽度的兜底");
 	assert(!/truncateToWidth\(body, room/.test(source), "窗口正文仍在用 truncateToWidth（不走显示宽度算法）");
 });

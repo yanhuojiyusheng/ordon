@@ -6,10 +6,13 @@ import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
 import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
+import { summarizeTuiError } from "./fault.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
 const PANEL_KEY = "steward-panel";
+/** 降级状态条里原因至少要有这么多列才值得显示：再窄只剩半截 `TeamError: …`，不如不显示。 */
+const MIN_REASON_COLS = 16;
 /** boss 计划框最多 9 行（标题 + `plan` 工具上限的 8 步），状态条另占一行。 */
 const MAX_PANEL_ROWS = 9;
 /** 聚焦日志在窄窗口折叠、状态条丢掉任务名，只留对话对象与计数。 */
@@ -264,12 +267,7 @@ export class StewardUI {
 			this.editor = new StewardEditor(tui, theme, keybindings, {
 				escape,
 				themeOf,
-				prompt: () => {
-					const focus = this.runtime.focus;
-					if (!focus) return undefined;
-					const row = this.runtime.lines().find((r) => r.name === focus);
-					return `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`;
-				},
+				prompt: () => focusPrompt(this.runtime),
 			});
 			return this.editor;
 		});
@@ -287,6 +285,25 @@ export class StewardUI {
 			},
 			{ placement: "aboveEditor" },
 		);
+	}
+}
+
+/**
+ * 聚焦成员的输入框提示：`▸ 正在和 阿岩 说话 · /steward switch boss 回到 boss`。
+ *
+ * 每帧渲染都会调它，而 `runtime.lines()` 在坏 `team.json` 上抛 TeamError —— 异常一旦冒到
+ * pi-tui 的定时渲染链，宿主会直接退出。所以这里自己兜：读失败也照样说出「说给谁」，
+ * 另起一栏提示团队数据坏了；文件修好后下一次渲染自动回到正常文案。
+ */
+export function focusPrompt(runtime: Pick<StewardRuntime, "focus" | "lines">): string | undefined {
+	const focus = runtime.focus;
+	if (!focus) return undefined;
+	try {
+		const row = runtime.lines().find((r) => r.name === focus);
+		return `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`;
+	} catch {
+		// 读盘失败，但「说给谁」和怎么切回 boss 照旧写出来：数据坏了也不该让用户卡在成员里。
+		return `▸ 正在和 ${focus} 说话 · 团队数据读取失败 · /steward switch boss 回到 boss`;
 	}
 }
 
@@ -396,20 +413,33 @@ export class StewardEditor extends CustomEditor {
 	 */
 	override render(width: number): string[] {
 		const lines = super.render(width);
-		const hint = this.prompt?.();
+		// 提示回调同样画在每帧渲染链上：任何异常（stale ctx、坏数据）都只丢这一行提示，
+		// 绝不让整个编辑器（连带输入框）渲染失败。
+		let hint: string | undefined;
+		try {
+			hint = this.prompt?.();
+		} catch {
+			hint = undefined;
+		}
 		if (!hint) return lines;
 		// 空输入时把焦点写在边框上方（pi 的编辑器没有 placeholder 概念），
 		// 有字时也留着——用户在打字时更需要知道这句话给谁。
-		// 用主题色给提示上色（拿不到就退化成纯文本，绝不因为配色失败就少画一行）。
+		// M9：提示行先按显示宽度裁（窄终端下这句话比屏幕宽好几倍）。宽度 ≤ 1 时连省略号
+		// 都放不下（clipDisplay 保底留 1 列内容 + 1 列 `…`，合计 2 列），直接不画提示行。
+		const clipped = width >= 2 ? clipDisplay(` ${hint}`, width) : "";
+		if (!clipped) return lines;
+		// 配色失败（themeOf 缺失/抛错、fg 抛错或返回空串）也必须回到同一条已裁剪纯文本：
+		// 不能退回去画未裁剪的 ` ${hint}`，那等于把「兜住读盘错误」又换成一次超宽。
 		try {
 			const theme = this.tuiTheme?.();
-			// M9：提示行也要按显示宽度裁（窄终端下这句话比屏幕宽好几倍）。
-			const clipped = clipDisplay(` ${hint}`, width);
-			if (theme) return [theme.fg("dim", clipped), ...lines];
+			if (theme) {
+				const painted = theme.fg("dim", clipped);
+				if (painted) return [painted, ...lines];
+			}
 		} catch {
-			// 落到下面的纯文本分支。
+			// 落到下面的纯文本分支（同一个 clipped）。
 		}
-		return [` ${hint}`, ...lines];
+		return [clipped, ...lines];
 	}
 }
 
@@ -454,6 +484,17 @@ export class StewardPanel implements Component {
 
 	render(width: number): string[] {
 		if (width <= 2) return [];
+		// 面板挂在 pi-tui 每帧渲染链上：`team.json` 坏掉时 `lines()` 抛 TeamError，
+		// 冒出去就是宿主 uncaughtException（整个 TUI 退出）。这里统一兜成一行可读状态条，
+		// 文件修好后下一帧自动恢复正常内容（`runtime.reload()` 按文件签名判断，不需要重启）。
+		try {
+			return this.layout(width);
+		} catch (error) {
+			return [this.failureBar(error, width)];
+		}
+	}
+
+	private layout(width: number): string[] {
 		const rows = this.runtime.lines();
 		const focus = this.runtime.focus;
 		const focused = focus ? rows.find((row) => row.name === focus) : undefined;
@@ -466,6 +507,73 @@ export class StewardPanel implements Component {
 				? this.planBlock(bossPlan.plan, width)
 				: [];
 		return [...body, this.statusBar(rows, focused, bossPlan?.plan, width, body.length > 0)];
+	}
+
+	/**
+	 * 读盘失败时的降级状态条：一行交代「数据坏了、怎么切回 boss、esc 能干什么」，
+	 * 让用户知道 TUI 没崩、键还能按；宽度够才把原因摘要接在后面。
+	 */
+	private failureBar(error: unknown, width: number): string {
+		let who = "";
+		let esc = "esc 退出";
+		try {
+			const focus = this.runtime.focus;
+			if (focus) who = focus;
+			esc = this.bossBusy() ? "esc 中断" : "esc 退出";
+		} catch {
+			// 读焦点/忙闲也失败就按 boss + esc 退出画，绝不因为兜底再抛。
+		}
+		// 数据坏了也不能把用户卡在成员里：切回 boss 的指引与 esc 是恒留段，
+		// 宽度不够时按「先让装饰 → 会话说明 → 原因」的顺序逐级瘦身。
+		const deco: Seg[] = [
+			["borderMuted", GUTTER.plain],
+			["accent", "steward", true],
+			["dim", " · "],
+		];
+		const core: Seg[] = [["warning", "团队数据读取失败", true]];
+		const whoPart: Seg[] = who ? [["dim", " · "], ["muted", `正在和 ${who} 说话`]] : [];
+		const reasonPrefix = " · 原因: ";
+		const tail: Seg[] = [
+			["borderMuted", " /steward switch boss 回到 boss"],
+			["dim", " · "],
+			["muted", esc],
+			["borderMuted", " ─"],
+		];
+		// 舍弃顺序固定为「先省略装饰 → 会话说明 → 原因」，恒留段（切回指引 + esc）永不删：
+		// 装饰（横线、steward 标识、分隔点）只影响观感；会话说明（正在和谁说话）与目标身份重复；
+		// 原因最后才舍，且半截的 `TeamError: in…` 既不排障又挤掉指引，不够宽就干脆不出。
+		const heads: Seg[][] = [
+			[...deco, ...core, ...whoPart],
+			[...core, ...whoPart],
+			[...core],
+		];
+		const candidates: Seg[][] = [];
+		for (const head of heads) {
+			// 预算先给填充分隔（≥1 列）与其两侧留白（各 1 列）、以及原因前缀的显示宽度
+			// （`原因: ` 里汉字占两列）留出来，剩下的才给原因。
+			const budget = width - segWidth(head) - segWidth(tail) - 3 - segWidth([["muted", reasonPrefix]]);
+			if (budget >= MIN_REASON_COLS) candidates.push([...head, ["muted", `${reasonPrefix}${summarizeTuiError(error, budget)}`], ...tail]);
+			candidates.push([...head, ...tail]);
+		}
+		// 极端窄时连「错误」也想省，只剩恒留段（指引 + esc）。
+		candidates.push([...tail]);
+		// 再窄一档（20–43 列）：恒留段整段（44 列）放不下，但聚焦成员时最短命令本身就放得下。
+		// 不给这一档的话，这一带只剩「团队数据读取失败」而没有出路——用户知道数据坏了，
+		// 却看不到怎么回 boss。boss 焦点不加此档（现有错误提示保持不变）。
+		if (who) candidates.push([["borderMuted", "/steward switch boss"]]);
+		for (const segs of candidates) {
+			const at = segs.length - tail.length;
+			// 只剩尾部（恒留段自己就占了大半行）时不再加填充：行首顶一条 `────` 比留白更难看。
+			if (at > 0) {
+				// 填充条两侧各留 1 列，`─` 的接缝才不会贴死到内容上。
+				const fill = width - segWidth(segs) - 2;
+				if (fill >= 1) return this.line([...segs.slice(0, at), ["borderMuted", ` ${"─".repeat(fill)} `], ...segs.slice(at)], width);
+			}
+			// 窄栏：宁可不要填充条，也要把整段指引完整写出来（刚好占满也算画得下）。
+			if (width - segWidth(segs) >= 0) return this.line(segs, width);
+		}
+		// 极端窄：连恒留段都放不下，退到最简一行交给 segLine 按显示列裁（绝不整行丢掉）。
+		return this.line([...deco, ...core], width);
 	}
 
 	/** 最下面那一行：`├─ steward · 对话对象 boss [1/3] · 7 人 · 2 运行 · 任务 ──── ⚠ 1 异常 · esc 中断 ─`。 */

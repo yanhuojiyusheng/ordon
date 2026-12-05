@@ -92,7 +92,20 @@ await check("虚影：模型输出压成一行、去掉 markdown 标记", () => 
 	assert(cleanGhost("  \n\n  ") === "", "空白应压成空串");
 });
 
-const { StewardPanel: PanelForTest } = uiModule;
+const { StewardPanel: PanelForTest, StewardEditor: EditorForTest, focusPrompt: focusPromptOfModule } = uiModule;
+const { stripTerminalSequences: stripAnsi } = await import("@earendil-works/pi-tui");
+/**
+ * 聚焦提示的取值入口。本文件同时扮演「补丁前读到红灯」的基线：老实现没有导出 `focusPrompt`，
+ * 就按老写法内联复刻（prompt 回调里直接 `lines()`），好让覆盖回原版时这里确实抛 TeamError。
+ */
+const focusPrompt =
+	focusPromptOfModule ??
+	((runtime) => {
+		const focus = runtime.focus;
+		if (!focus) return undefined;
+		const row = runtime.lines().find((r) => r.name === focus);
+		return `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`;
+	});
 const themeOfTest = { fg: (_c, t) => t };
 const panelOf = (rows, focus) => new PanelForTest({ lines: () => rows, focus }, themeOfTest);
 const runRow = (name, codename, extra = {}) => ({
@@ -450,4 +463,247 @@ await check("虚影：重启/reload 从会话回填时标定 settledEnd（view �
 		recovered.preview && recovered.preview.settledEnd === recovered.preview.start + recovered.preview.text.trimEnd().length,
 		`hydrate 应设置 settledEnd：${JSON.stringify(recovered.preview)}`,
 	);
+});
+
+// ---------------------------------------------------------------- 常驻状态栏 / 聚焦提示读盘失败兜底
+/**
+ * 造一份「真实运行时 + 真实坏 team.json」的夹具：先正常组队，再把花名册写成坏 JSON。
+ * 返回 `repair()` 修好文件（模拟用户/宿主把数据补回来），用于断言下一帧自动恢复。
+ */
+const brokenTeamFixture = async (tag, { focus } = {}) => {
+	const { dir } = freshProject(tag);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
+	runtime.start();
+	const hired = await hireApproved(runtime, [{ name: "w1", codename: "阿岩", role: "worker" }]);
+	assert(hired.ok, `hire 失败：${hired.message}`);
+	const { paths } = runtime;
+	const good = readFileSync(paths.team, "utf8");
+	if (focus) {
+		const switched = runtime.focusOn(focus);
+		assert(switched.ok, `聚焦失败：${JSON.stringify(switched)}`);
+	}
+	writeFileSync(paths.team, "{ 这 不 是 JSON", "utf8");
+	return {
+		runtime,
+		repair: () => writeFileSync(paths.team, good, "utf8"),
+		stop: () => runtime.stop(),
+	};
+};
+
+await check("兜底：坏 team.json 时状态条不抛，降级为可读提示且状态条仍是完整一行", async () => {
+	const fx = await brokenTeamFixture("panel-broken-team");
+	const panel = new PanelForTest(fx.runtime, themeOfTest);
+	const colors = [];
+	const painted = new PanelForTest(fx.runtime, { fg: (color, text) => (colors.push([color, text]), text) });
+	try {
+		// 冷启动即坏：旧实现直接抛 TeamError（pi-tui 定时渲染会因此把宿主带走）。
+		for (const width of [140, 100, 40, 30]) {
+			const lines = panel.render(width);
+			assert(lines.length === 1, `${width} 列下失败态也应只画一行状态条，实际 ${lines.length}`);
+			assert(lines.every((line) => visibleWidth(line) <= width), `${width} 列下兜底行不得超宽`);
+			const text = stripAnsi(lines[0]);
+			assert(text.includes("steward") && text.includes("团队数据读取失败"), `兜底行应保留 steward 标识与原因：${text}`);
+			assert(!/\n/.test(text) && !text.includes("at parseTeam"), `兜底行不得夹堆栈：${text}`);
+			assert(!text.includes("undefined") && !text.includes("[object"), `兜底行不得出现序列化残留：${text}`);
+			// 窄窗口靠 segLine 按显示列截断，不能整行丢掉：内容必须非空且仍以 steward 起头。
+			assert(text.trim().length > 4 && text.startsWith("── steward"), `${width} 列下兜底行不得被裁空：${JSON.stringify(text)}`);
+			// 切回 boss 的指引是固定段：只要这一行画得下固定段，就不得丢掉它。
+			if (width >= 100) {
+				assert(text.includes("/steward switch boss 回到 boss"), `${width} 列下必须保留切回 boss 的指引：${text}`);
+				assert(text.includes("esc 退出"), `${width} 列下必须保留 esc 提示：${text}`);
+			}
+			if (width >= 140) {
+				// 够宽时把原因摘要接在后面排障（复用 fault.ts 的 summarizeTuiError）。
+				assert(text.includes("TeamError") && text.includes("invalid JSON in team"), `宽窗口应保留原因摘要：${text}`);
+			}
+		}
+		const lines = painted.render(100);
+		assert(colors.some(([c, t]) => c === "warning" && t.includes("团队数据读取失败")), `错误提示走 warning 色：${JSON.stringify(colors.slice(0, 4))}`);
+		assert(colors.some(([c]) => c === "accent"), "steward 标识走 accent 色");
+		assert(lines.length === 1, "配色失败也不得少画行");
+
+		// 宽窄两种状态栏都要能画：≥60 与 <60 都只一行且给出 esc 提示（宽时）。
+		const wide = stripAnsi(panel.render(80)[0]);
+		assert(wide.includes("esc 退出") || wide.includes("esc 中断"), `宽状态栏应保留 esc 提示：${wide}`);
+		const narrow = stripAnsi(panel.render(40)[0]);
+		assert(narrow.startsWith("── steward"), `窄状态栏仍以 steward 起头：${narrow}`);
+
+		// 修好文件：下一帧自动恢复正常内容，不需要重启或按键。
+		fx.repair();
+		const recovered = stripAnsi(panel.render(100)[0]);
+		assert(!recovered.includes("团队数据读取失败"), `修复后不应粘住错误提示：${recovered}`);
+		assert(recovered.includes("对话对象 boss") && recovered.includes("人 · "), `修复后应恢复常规状态条：${recovered}`);
+	} finally {
+		fx.stop();
+	}
+});
+
+await check("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染都不抛、键入仍可用", async () => {
+	const fx = await brokenTeamFixture("panel-broken-team-focus", { focus: "w1" });
+	try {
+		const hinted = focusPrompt(fx.runtime);
+		// 读盘已失败，中文代号取不到，但「说给谁」必须照旧写出来（退化成内部 name）。
+		assert(hinted.startsWith("▸ 正在和 w1 说话"), `聚焦提示应照旧说出说给谁：${hinted}`);
+		assert(hinted.includes("团队数据读取失败"), `聚焦提示应补一句数据读取失败：${hinted}`);
+		assert(!hinted.includes("invalid JSON in team.json"), `提示行不放堆栈/长原因（留给状态条）：${hinted}`);
+
+		// 真实编辑器：render 不得抛，键入后仍可继续输入（输入框没被兜底拖死）。
+		const tui = { terminal: { rows: 24, columns: 80 }, requestRender: () => {} };
+		const keys = { matches: (_data, action) => action === "app.interrupt" && _data === "\x1b" };
+		const keybindings = {
+			matches: (data, action, ...rest) => keys.matches(data, action, ...rest),
+			get: () => undefined,
+			keys: new Map(),
+			reverseLookup: () => [],
+			isBareKey: () => false,
+		};
+		const editorTheme = {
+			borderColor: (t) => t,
+			selectList: { selected: (t) => t, unselected: (t) => t, match: (t) => t, description: (t) => t },
+		};
+		const editor = new EditorForTest(tui, editorTheme, keybindings, {
+			escape: () => false,
+			themeOf: () => ({ fg: (_c, t) => t }),
+			prompt: () => focusPrompt(fx.runtime),
+		});
+		// 旧实现：prompt 回调里 `lines()` 抛 TeamError，render 直接炸。
+		for (const width of [80, 40]) {
+			const lines = editor.render(width);
+			assert(lines.length > 0, `${width} 列下编辑器必须画出行`);
+			const text = stripAnsi(lines.join("\n"));
+			assert(text.includes("正在和 w1 说话"), `${width} 列下提示行仍在：${text}`);
+			assert(lines.every((line) => visibleWidth(line) <= width), `${width} 列下编辑器不得超宽`);
+		}
+		editor.handleInput("a");
+		assert(editor.getText() === "a", `错误态下键入仍应进入输入框，实际 ${JSON.stringify(editor.getText())}`);
+		editor.handleInput("b");
+		assert(editor.getText() === "ab", `连续键入应可用，实际 ${JSON.stringify(editor.getText())}`);
+		// 面板与编辑器共用同一份运行时：坏数据下面板也必须能画（聚焦成员是窄窗口空 body 分支）。
+		const panel = new PanelForTest(fx.runtime, themeOfTest);
+		assert(panel.render(40).length === 1, "聚焦失败态下面板仍只画状态条");
+
+		// 修好文件后下一帧自动回到正常提示。
+		fx.repair();
+		const fixed = focusPrompt(fx.runtime);
+		assert(!fixed.includes("团队数据读取失败") && fixed.includes("/steward switch boss"), `修复后提示应恢复常规文案：${fixed}`);
+	} finally {
+		fx.stop();
+	}
+});
+
+// ---------------------------------------------------------------- 编辑器提示行：配色失败也不得超宽
+/** 提示行够长，任何一条未裁剪分支都会在 40 列下超宽。 */
+const LONG_HINT = "▸ 正在和 阿岩(project-survey-with-a-very-long-name) 说话 · /steward switch boss 回到 boss";
+
+const makeEditor = (options) => {
+	const tui = { terminal: { rows: 24, columns: 80 }, requestRender: () => {} };
+	const keybindings = {
+		matches: () => false,
+		get: () => undefined,
+		keys: new Map(),
+		reverseLookup: () => [],
+		isBareKey: () => false,
+	};
+	const editorTheme = {
+		borderColor: (t) => t,
+		selectList: { selected: (t) => t, unselected: (t) => t, match: (t) => t, description: (t) => t },
+	};
+	return new EditorForTest(tui, editorTheme, keybindings, { escape: () => false, prompt: () => LONG_HINT, ...options });
+};
+
+await check("M9：编辑器提示行在 themeOf 缺失/抛错、fg 抛错时都只画已裁剪的同一行，且不超宽", () => {
+	// 三种配色失败情形 × 宽度 1/30/40：两条返回分支（上色分支与纯文本分支）都必须 ≤ width。
+	const variants = {
+		"themeOf 缺失": {},
+		"themeOf 抛错": { themeOf: () => { throw new Error("theme boom"); } },
+		"fg 抛错": { themeOf: () => ({ fg: () => { throw new Error("fg boom"); } }) },
+	};
+	const seen = {};
+	for (const [name, options] of Object.entries(variants)) {
+		const editor = makeEditor(options);
+		for (const width of [1, 30, 40]) {
+			const lines = editor.render(width);
+			assert(lines.length > 0, `${name} / ${width} 列：编辑器必须画出行`);
+			for (const line of lines) {
+				assert(visibleWidth(line) <= width, `${name} / ${width} 列下超宽（${visibleWidth(line)}）：${stripAnsi(line)}`);
+			}
+			// 宽度 ≥ 30 时提示行必须还在并带省略号（窄到 1 列连省略号都放不下，允许整行省略）。
+			const hintLine = stripAnsi(lines[0]);
+			if (width >= 30) assert(hintLine.includes("正在和") && hintLine.endsWith("…"), `${name} / ${width} 列：提示行应裁剪后仍可见：${hintLine}`);
+			// 键入仍可用：兜底分支不得碰输入状态。
+			editor.handleInput("x");
+			assert(editor.getText().includes("x"), `${name} / ${width} 列：键入应仍进入输入框`);
+			editor.setText("");
+			// 三条兜底路径必须落到同一条已裁剪纯文本（不能一条裁剪、一条原样）。
+			seen[width] ??= hintLine;
+			assert(seen[width] === hintLine, `${name} / ${width} 列：兜底分支应与其它配色失败分支返回同一条文本（${JSON.stringify(seen[width])} vs ${JSON.stringify(hintLine)}）`);
+		}
+	}
+	// 光跑用例不算修好：生产代码那行必须真的走裁剪并只回已裁剪文本。
+	const source = readFileSync(join(root, "src/tui/ui.ts"), "utf8");
+	assert(source.includes("clipDisplay(` ${hint}`, width)"), "编辑器提示行没有走 clipDisplay");
+	assert(/return \[clipped, ...lines\];/.test(source), "纯文本分支必须返回已裁剪文本");
+});
+
+await check("优先级：成员焦点下 60–92 列仍完整保留切回指引与 esc，先省装饰再省会话说明", async () => {
+	const fx = await brokenTeamFixture("panel-degrade-order", { focus: "w1" });
+	try {
+		const panel = new PanelForTest(fx.runtime, themeOfTest);
+		for (const width of [60, 70, 80, 90, 92]) {
+			const text = stripAnsi(panel.render(width)[0]);
+			assert(text.includes("/steward switch boss 回到 boss"), `${width} 列下必须保留切回指引：${text}`);
+			assert(text.includes("esc 退出"), `${width} 列下必须保留 esc：${text}`);
+			assert(visibleWidth(text) <= width, `${width} 列下不得超宽（${visibleWidth(text)}）：${text}`);
+		}
+		// 20–43：恒留段整段放不下，但聚焦成员时至少保住最短命令 `/steward switch boss`。
+		for (const width of [20, 25, 30, 40, 43]) {
+			const text = stripAnsi(panel.render(width)[0]);
+			assert(text.includes("/steward switch boss"), `${width} 列下应保留最短切回命令：${text}`);
+			for (const line of panel.render(width)) assert(visibleWidth(line) <= width, `${width} 列下超宽：${stripAnsi(line)}`);
+		}
+		// 44–59：整段恒留段刚好放得下，此时必须带上「回到 boss」与 esc，而不是退成裸命令。
+		for (const width of [44, 50, 52, 59]) {
+			const text = stripAnsi(panel.render(width)[0]);
+			assert(text.includes("/steward switch boss 回到 boss"), `${width} 列下应保留完整切回指引：${text}`);
+			assert(text.includes("esc 退出"), `${width} 列下应保留 esc：${text}`);
+			assert(visibleWidth(text) <= width, `${width} 列下超宽（${visibleWidth(text)}）：${text}`);
+		}
+		// 60：装饰与会话说明都先让位——只剩「错误 + 恒留段」，错误仍顶到行首。
+		const narrow = stripAnsi(panel.render(60)[0]);
+		assert(!narrow.startsWith("── steward") && !narrow.includes("正在和 w1 说话"), `60 列应已让出装饰与会话说明：${narrow}`);
+		assert(narrow.startsWith("团队数据读取失败"), `60 列下错误信息仍要顶到行首：${narrow}`);
+		// 80：装饰仍让位，会话说明保住了（舍弃顺序固定，不按宽度随机丢）。
+		const mid = stripAnsi(panel.render(80)[0]);
+		assert(!mid.startsWith("── steward") && mid.includes("正在和 w1 说话"), `80 列应保留会话说明、仍让出装饰：${mid}`);
+		// 90 起装饰回归（横线与 steward 标识），原因继续按宽度取舍。
+		const richer = stripAnsi(panel.render(90)[0]);
+		assert(richer.startsWith("── steward · 团队数据读取失败"), `90 列应保留装饰：${richer}`);
+		assert(!richer.includes("原因"), `90 列仍放不下原因：${richer}`);
+	} finally {
+		fx.stop();
+	}
+});
+
+await check("兜底：坏 team.json 下真实 `/steward switch boss` 仍能切回 boss 并刷新界面", async () => {
+	const fx = await brokenTeamFixture("panel-switch-back", { focus: "w1" });
+	try {
+		assert(fx.runtime.focus === "w1", "夹具应已聚焦成员");
+		const notices = [];
+		let refreshed = 0;
+		const deps = {
+			runtime: fx.runtime,
+			ui: { refresh: () => (refreshed += 1) },
+			ctx: { ui: { notify: (text, level) => notices.push([level, text]) } },
+		};
+		await runStewardCommand("switch boss", deps);
+		const [level, text] = notices.at(-1) ?? [];
+		assert(level === "info", `切回 boss 不应报错：${JSON.stringify([level, text])}`);
+		assert(String(text).includes("回到 boss"), `应提示已回到 boss：${text}`);
+		assert(fx.runtime.focus === undefined, `焦点应回到 boss，实际 ${JSON.stringify(fx.runtime.focus)}`);
+		assert(refreshed === 1, `应刷新界面一次，实际 ${refreshed} 次`);
+		// 切回后提示行回到 boss 口径（不再是成员提示）。
+		assert(focusPrompt(fx.runtime) === undefined, "回到 boss 后不应再有成员聚焦提示");
+	} finally {
+		fx.stop();
+	}
 });
