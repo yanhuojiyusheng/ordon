@@ -368,6 +368,10 @@ pnpm check:docs     # 文档断言（传 --verbose / -v 展开全部通过明细
 pnpm analyze:tokens # 分析 .pi/steward/logs/token-trace.jsonl（可传 --sessions / --file / --json）
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
 pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
+pnpm probe:insert   # 真起 rack 子进程，验证成员跑活时再插一条 followUp 不被拒、两条都跑完
+pnpm probe:generation # 真起 rack 子进程，验证解雇同名重招时旧会话真被 dispose（换代次不复用旧会话）
+pnpm probe:reply    # 真起 rack 子进程，验证回执只追加 custom_message、3 秒内不额外触发一轮模型
+pnpm probe:terminal # 真起 rack 子进程，验证成员这轮抛出时报告落 failed 并带错误文本
 pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
