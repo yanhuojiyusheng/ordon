@@ -21,6 +21,9 @@ const viewMod = await load("tui/view/index.js");
 const dialogMod = await load("tui/dialog.js");
 const { stripTerminalSequences } = await import("@earendil-works/pi-tui");
 
+/** randomUUID 输出形状：`xxxxxxxx-xxxx-…`（8-4-4-4-12 hex）。 */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 const {
 	Canvas,
 	MessageAnimator,
@@ -759,7 +762,8 @@ await check("view/persistence：流水线持久化到项目 timeline.jsonl，重
 
 	// 重启后再追加新消息，ID 必须顺延不撞车且继续落盘。
 	const next = feed2.pushMessage({ from: "boss", to: "w1", toLabel: "阿岩", kind: "talk", summary: "干得漂亮", ts: 4000 });
-	assert(next.id === "m-4", `新消息 ID 应顺延，实际 ${next.id}`);
+	assert(UUID_RE.test(next.id), `新消息 ID 应为 randomUUID 输出，实际 ${next.id}`);
+	assert(!restored.some((one) => one.id === next.id), `新消息 ID 不得与已恢复的历史记录撞车：${next.id}`);
 	assert(readFileSync(paths.timeline, "utf8").trim().split(/\r?\n/).length === 4, "新消息应继续追加落盘");
 
 	// boss 历史输出从 session entries 恢复且不还原工具参数（M13）。
@@ -1439,6 +1443,198 @@ await check("view/timeline-compact：启动压缩在锁内重读落盘，锁被�
 	assert(ids[0] === "m-106" && ids.at(-1) === "m-605", `压缩应保留 m-106~m-605，实际 ${ids[0]}~${ids.at(-1)}`);
 	assert([601, 602, 603, 604, 605].every((i) => ids.includes(`m-${i}`)), `压缩不得吞掉并发追加的 601~605：${ids.slice(-6)}`);
 	assert(feed.allMessages().length === 500 && feed.allMessages().at(-1)?.id === "m-605", "压缩后恢复的仍是最近 500 条");
+});
+
+await check("view/timeline-multifront：两个独立前台写同一 timeline 各 N 条，恢复后必须全量（同 ID 不同消息不得互相吞）", () => {
+	const { paths } = freshProject("view-timeline-multifront");
+	// 两个独立 ViewFeed 同时开着（模拟同一项目里的两个前台），交替追加到同一 timeline.jsonl。
+	const frontA = new ViewFeed();
+	const frontB = new ViewFeed();
+	frontA.attachTimeline(paths.timeline);
+	frontB.attachTimeline(paths.timeline);
+	const pushed = [];
+	for (let i = 0; i < 10; i += 1) {
+		pushed.push(frontA.pushMessage({ from: "boss", to: "w1", kind: "assign", summary: `A-${i}`, ts: 1000 + i * 2 }));
+		pushed.push(frontB.pushMessage({ from: "w2", to: "boss", kind: "report", summary: `B-${i}`, ts: 1000 + i * 2 + 1 }));
+	}
+	assert(new Set(pushed.map((one) => one.id)).size === 20, `每个写入者各自 randomUUID，20 条 id 必须全唯一：${pushed.map((one) => one.id).join(", ")}`);
+	const restored = new ViewFeed();
+	restored.attachTimeline(paths.timeline);
+	const all = restored.allMessages();
+	assert(all.length === 20, `两前台各写 10 条，恢复后必须 20 条，实际 ${all.length}：${all.map((one) => `${one.id}/${one.summary}`).join(", ")}`);
+	// 每条原文都还在：既不因 ID 碰撞被吞，也不能出现重复副本。
+	const texts = all.map((one) => one.summary);
+	assert(texts.filter((one) => one.startsWith("A-")).length === 10, `A 前台的 10 条应全在，实际 ${texts.filter((one) => one.startsWith("A-")).length}`);
+	assert(texts.filter((one) => one.startsWith("B-")).length === 10, `B 前台的 10 条应全在，实际 ${texts.filter((one) => one.startsWith("B-")).length}`);
+	assert(texts.length === new Set(texts).size, `恢复结果不得出现重复副本：${texts.join(", ")}`);
+	// 落盘顺序（按 ts 排序）也要完整，不能因为去重把中间那段整段丢掉。
+	assert(all.every((one, i) => i === 0 || all[i - 1].ts <= one.ts), "恢复顺序应按写入顺序保持递增");
+
+	// 重启后再追加：ID 仍必须与磁盘已有记录不撞车。
+	const again = restored.pushMessage({ from: "boss", to: "w1", kind: "talk", summary: "C-0", ts: 5000 });
+	assert(!all.some((one) => one.id === again.id), `重启后新消息 ID 不得与历史记录撞车，实际 ${again.id}`);
+});
+
+await check("view/timeline-id-unique：同毫秒同内容双写入者落盘必须两个不同 ID，重启保留两条；内存副本与落盘副本不重复显示", () => {
+	const { paths } = freshProject("view-timeline-id-unique");
+	const frontA = new ViewFeed();
+	const frontB = new ViewFeed();
+	frontA.attachTimeline(paths.timeline);
+	frontB.attachTimeline(paths.timeline);
+	// 两个独立写入者在同一毫秒发出完全相同的一条消息：ID 仍必须彼此不同（前缀区分写入者）。
+	const payload = { from: "boss", to: "w1", kind: "assign", taskId: "t-x", summary: "同一毫秒同内容", ts: 2000 };
+	const a = frontA.pushMessage(payload);
+	const b = frontB.pushMessage(payload);
+	assert(a.id !== b.id, `同毫秒同内容的两个写入者必须拿到不同 ID，实际都是 ${a.id}`);
+	const lines = readFileSync(paths.timeline, "utf8").trim().split(/\r?\n/);
+	assert(lines.length === 2, `磁盘必须是两行，实际 ${lines.length} 行`);
+	const ids = lines.map((one) => JSON.parse(one).id);
+	assert(ids.length === 2 && ids[0] !== ids[1], `磁盘两行的 ID 必须不同，实际 ${ids.join(", ")}`);
+	// 重启后两条都在，且不被内容去重合并。
+	const restored = new ViewFeed();
+	restored.attachTimeline(paths.timeline);
+	const all = restored.allMessages();
+	assert(all.length === 2, `重启后必须保留两条（同内容不同 ID 不得被合并），实际 ${all.length}`);
+	assert(all[0].id !== all[1].id, `恢复的两条 ID 必须不同：${all.map((one) => one.id).join(", ")}`);
+	assert(all.every((one) => one.summary === "同一毫秒同内容"), `两条内容应都保留原文：${all.map((one) => one.summary).join(", ")}`);
+	// 注：内存副本 vs 落盘副本的合并分支要首次 attach 才走得到（同路径二次 attach 会提前 return），
+	// 真正的覆盖见 view/timeline-memory-merge。
+});
+
+await check("view/timeline-identity-nul-split：分隔符藏在字段内的两条不同记录不得被编成同一内容键（从磁盘读入必须两条都保留）", () => {
+	const { paths } = freshProject("view-timeline-identity-nul");
+	const rec = (o) => JSON.stringify(o);
+	// 一对「拼分隔符才会撞」的记录：id/ts/summary 全同，只有 NUL 落在 from/to 的不同位置。
+	// 用 `\u0000` 拼接时两条会得到完全相同的键，读盘只剩 1 条；JSON 编码必须能区分。
+	const a = { id: "m-1", ts: 1000, from: "a\u0000b", to: "c", kind: "assign", summary: "同刻同正文" };
+	const b = { id: "m-1", ts: 1000, from: "a", to: "b\u0000c", kind: "assign", summary: "同刻同正文" };
+	mkdirSync(dirname(paths.timeline), { recursive: true });
+	writeFileSync(paths.timeline, `${rec(a)}\n${rec(b)}\n`, "utf8");
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline);
+	const all = feed.allMessages();
+	assert(all.length === 2, `NUL 分割撞键的两条不同记录必须都保留，实际 ${all.length} 条：${all.map((one) => `${one.from}|${one.to}`).join(", ")}`);
+	assert(all.filter((one) => one.from === "a\u0000b" && one.to === "c").length === 1, `第一条必须原样保留：${all.map((one) => `${one.from}|${one.to}`).join(", ")}`);
+	assert(all.filter((one) => one.from === "a" && one.to === "b\u0000c").length === 1, `第二条必须原样保留：${all.map((one) => `${one.from}|${one.to}`).join(", ")}`);
+	assert(all.every((one) => one.summary === "同刻同正文" && one.id === "m-1"), "两条原文与旧 ID 都应原样读入");
+});
+
+await check("view/timeline-migration-copy：真实迁移副本（同一条记录在旧日志与新日志各存一份）仍归并成一条不重复显示", () => {
+	const { paths } = freshProject("view-timeline-migration-copy");
+	const legacy = `${paths.timeline}.legacy.jsonl`;
+	const rec = (o) => JSON.stringify(o);
+	// 真实迁移场景：同一条记录被逐字段原样拷到新位置，旧位置也还在。
+	const migrated = { id: "m-3", ts: 1234, from: "boss", to: "w1", kind: "assign", taskId: "t-mig", summary: "迁移那条", detail: "带扩展正文的那条" };
+	// 再加一条只在旧位置、一条只在新位置，确认归并没有把无关记录一起吞掉。
+	const legacyOnly = { id: "m-4", ts: 1300, from: "w1", to: "boss", kind: "report", taskId: "t-mig", summary: "只在旧位置" };
+	const currentOnly = { id: "m-5", ts: 1400, from: "boss", to: "w1", kind: "finish", taskId: "t-mig", summary: "只在新位置" };
+	mkdirSync(dirname(paths.timeline), { recursive: true });
+	writeFileSync(legacy, `${rec(migrated)}\n${rec(legacyOnly)}\n`, "utf8");
+	writeFileSync(paths.timeline, `${rec(migrated)}\n${rec(currentOnly)}\n`, "utf8");
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline, legacy);
+	const all = feed.allMessages();
+	assert(all.length === 3, `迁移副本只应显示一次，两侧独有各留一条（共 3），实际 ${all.length} 条：${all.map((one) => `${one.id}/${one.summary}`).join(", ")}`);
+	assert(all.filter((one) => one.id === "m-3").length === 1, `同一条记录的两份拷贝必须归并成一条：${all.map((one) => one.id).join(", ")}`);
+	assert(all.some((one) => one.summary === "只在旧位置") && all.some((one) => one.summary === "只在新位置"), `两侧独有条目都不得丢：${all.map((one) => one.summary).join(", ")}`);
+	assert(readFileSync(legacy, "utf8").includes("迁移那条"), "旧位置文件不得被改写");
+});
+
+await check("view/timeline-memory-merge：attach 前内存里已有的记录与落盘副本归并成一条，仅存在于内存的记录也不丢", () => {
+	const { paths } = freshProject("view-timeline-memory-merge");
+	// 先不绑路径，直接在内存里造两条记录：A 稍后也落盘（同一条记录两份拷贝），B 只在内存里有。
+	const feed = new ViewFeed();
+	const inMemoryA = feed.pushMessage({ from: "boss", to: "w1", kind: "assign", taskId: "t-m", summary: "内存里先有的那条", ts: 1000 });
+	const inMemoryB = feed.pushMessage({ from: "w1", to: "boss", kind: "report", taskId: "t-m", summary: "只在内存里有那条", ts: 1500 });
+	assert(feed.timelineFile === undefined, "首次 attach 之前不应有绑定路径（夹具前提）");
+	assert(feed.allMessages().length === 2, `attach 前内存应有 2 条，实际 ${feed.allMessages().length}`);
+	// 把 A 逐字段相同地落到磁盘，然后才首次 attach 同一路径：走「内存副本 vs 落盘副本」合并分支。
+	mkdirSync(dirname(paths.timeline), { recursive: true });
+	writeFileSync(paths.timeline, `${JSON.stringify(inMemoryA)}\n`, "utf8");
+	feed.attachTimeline(paths.timeline);
+	const after = feed.allMessages();
+	// A 只显示一次（贴盘副本与内存副本归并），B 不能因为读盘而被丢掉。
+	assert(after.length === 2, `A 应只留一条、B 必须保留，实际 ${after.length} 条：${after.map((one) => `${one.id}/${one.summary}`).join(", ")}`);
+	assert(after.filter((one) => one.id === inMemoryA.id && one.summary === "内存里先有的那条").length === 1, `A 的内存副本与落盘副本必须归并成一条，实际 ${after.length} 条：${after.map((one) => `${one.id}/${one.summary}`).join(", ")}`);
+	assert(after.some((one) => one.id === inMemoryB.id), `只在内存里的 B 不得被读盘覆盖丢掉：${after.map((one) => one.id).join(", ")}`);
+	assert(feed.timelineFile === paths.timeline, "attach 后应绑定该路径");
+
+	// 归并之后再写一条：与两条旧记录都不同，且继续落盘。
+	const nextOne = feed.pushMessage({ from: "boss", to: "w1", kind: "talk", summary: "归并后新写的一条", ts: 2000 });
+	assert(nextOne.id !== inMemoryA.id && nextOne.id !== inMemoryB.id, `新记录 ID 必须与旧记录不同：${nextOne.id}`);
+	assert(feed.allMessages().length === 3, `归并后追加应共 3 条，实际 ${feed.allMessages().length}`);
+	const lines = readFileSync(paths.timeline, "utf8").trim().split(/\r?\n/);
+	assert(lines.length === 2, `磁盘应为 A + 新写入 2 行，实际 ${lines.length} 行`);
+	assert(lines.map((one) => JSON.parse(one).id).includes(nextOne.id), "新记录必须落盘");
+	assert(feed.allMessages().every((one) => UUID_RE.test(one.id)), `新写入的 ID 应为 UUID：${feed.allMessages().map((one) => one.id).join(", ")}`);
+});
+
+await check("view/timeline-legacy-bigint-id：读入 m-9007199254740992 这类超大数字 ID 后，新消息 ID 不撞它且可连续写多条", () => {
+	const { paths } = freshProject("view-timeline-bigint-id");
+	const HUGEST = "m-9007199254740992"; // 2^53：Number.MAX_SAFE_INTEGER+1，+1 在 JS 里仍是原值
+	const rec = (o) => JSON.stringify(o);
+	// 注意：这类数字在 JS 里做 `+1` 会「粘住」不动（9007199254740992 + 1 === 9007199254740992），
+	// 所以这里手写递增字符串，别用数值加法生成 ID 文案。
+	const oldRecords = Array.from({ length: 3 }, (_, i) => ({
+		id: ["m-9007199254740992", "m-9007199254740993", "m-9007199254740994"][i],
+		ts: 1000 + i,
+		from: "boss",
+		to: "w1",
+		kind: "assign",
+		summary: `旧记录 ${i}`,
+	}));
+	mkdirSync(dirname(paths.timeline), { recursive: true });
+	writeFileSync(paths.timeline, `${oldRecords.map(rec).join("\n")}\n`, "utf8");
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline);
+	const loaded = feed.allMessages();
+	assert(loaded.length === 3 && loaded[0].id === HUGEST, `旧超大数字 ID 必须原样只读兼容读入：${loaded.map((one) => one.id).join(", ")}`);
+	assert(Number(HUGEST.slice(2)) + 1 === Number(HUGEST.slice(2)), "夹具前提：该数字 +1 在 JS 里仍是原值（旧序号推导必然撞号）");
+
+	// 同一实例连续写多条：ID 全部是合法 UUID，互不相同，也绝不等于那个超大数字 ID。
+	const written = [];
+	for (let i = 0; i < 5; i += 1) {
+		written.push(feed.pushMessage({ from: "boss", to: "w1", kind: "talk", summary: `新记录 ${i}`, ts: 4000 + i }));
+	}
+	assert(written.every((one) => UUID_RE.test(one.id)), `新记录 ID 应全部为 UUID：${written.map((one) => one.id).join(", ")}`);
+	assert(new Set(written.map((one) => one.id)).size === 5, `连续写入 5 条 ID 必须互不相同：${written.map((one) => one.id).join(", ")}`);
+	assert(!written.some((one) => one.id === HUGEST || oldRecords.some((oldOne) => oldOne.id === one.id)), `新 ID 不得与任何旧记录撞号：${written.map((one) => one.id).join(", ")}`);
+	const all = feed.allMessages();
+	assert(all.length === 8, `内存应共 3 旧 + 5 新，实际 ${all.length}`);
+	assert(new Set(all.map((one) => one.id)).size === 8, `内存 8 条 ID 必须全唯一：${all.map((one) => one.id).join(", ")}`);
+	const lines = readFileSync(paths.timeline, "utf8").trim().split(/\r?\n/);
+	assert(lines.length === 8, `磁盘应为 3 旧 + 5 新 = 8 行，实际 ${lines.length} 行`);
+	assert(new Set(lines.map((one) => JSON.parse(one).id)).size === 8, "落盘 8 条 ID 必须全唯一");
+});
+
+await check("view/timeline-legacy-dedupe：旧位置迁移副本按内容去重（同一条记录两份拷贝只显示一次），不同记录同 ID 都保留", () => {
+	const { paths } = freshProject("view-timeline-legacy-dedupe");
+	const legacy = `${paths.timeline}.legacy.jsonl`;
+	const rec = (o) => JSON.stringify(o);
+	// 同一条记录同时留在旧位置与新位置（迁移时的拷贝）：只应显示一次。
+	const shared = { id: "m-1", ts: 1000, from: "boss", to: "w1", kind: "assign", taskId: "t-a", summary: "迁移前那一条" };
+	// 旧位置独有的一条，且数字 ID 与新位置另一条撞车（内容完全不同）：两条都必须保留。
+	const legacyOnly = { id: "m-2", ts: 1100, from: "w1", to: "boss", kind: "report", summary: "只有旧位置有" };
+	const currentSameId = { id: "m-2", ts: 1200, from: "boss", to: "w2", kind: "assign", summary: "只有新位置有" };
+	writeFileSync(legacy, `${rec(shared)}\n${rec(legacyOnly)}\n`, "utf8");
+	writeFileSync(paths.timeline, `${rec(shared)}\n${rec(currentSameId)}\n`, "utf8");
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline, legacy);
+	const texts = feed.allMessages().map((one) => one.summary);
+	assert(texts.length === 3, `同记录拷贝应只留一份、同 ID 不同消息都保留，实际 ${texts.length} 条：${texts.join(", ")}`);
+	assert(texts.filter((one) => one === "迁移前那一条").length === 1, `迁移副本只应显示一次：${texts.join(", ")}`);
+	assert(texts.includes("只有旧位置有") && texts.includes("只有新位置有"), `同 ID 的两条不同消息都必须保留：${texts.join(", ")}`);
+	assert(!readFileSync(legacy, "utf8").includes("只有新位置有"), "旧位置文件不得被改写");
+
+	// 旧碰撞记录里 detail / ok 不同也是两条不同消息，内容身份必须能区分，不能合并成一条。
+	const legacy2 = `${paths.timeline}.legacy2.jsonl`;
+	const clashBase = { id: "m-7", ts: 1500, from: "boss", to: "w1", kind: "receipt", summary: "同一句摘要" };
+	writeFileSync(legacy2, `${rec({ ...clashBase, ok: true, detail: "长正文甲" })}\n${rec({ ...clashBase, ok: false, detail: "长正文乙" })}\n`, "utf8");
+	const feed2 = new ViewFeed();
+	feed2.attachTimeline(paths.timeline, legacy2);
+	const clashTexts = feed2.allMessages().map((one) => `${one.ok}/${one.detail}`);
+	assert(feed2.allMessages().length >= 2, `同 id 但 ok/detail 不同的两条都不得被合并：${clashTexts.join(", ")}`);
+	assert(clashTexts.includes("true/长正文甲") && clashTexts.includes("false/长正文乙"), `ok/detail 差异应各留一条：${clashTexts.join(", ")}`);
 });
 
 await check("view/timeline-compact：压缩读盘之后、rename 之前到达的并发追加行必须并入产物（删掉补尾巴分支即红）", () => {

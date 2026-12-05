@@ -521,7 +521,7 @@ await check("日志路径归口：metrics / task-history / timeline / token-trac
 	const feed = new ViewFeed();
 	feed.attachTimeline(paths.timeline, legacyTimeline);
 	const added = feed.pushMessage({ from: "w1", to: "boss", kind: "report", taskId: "t-new", summary: "新消息", ts: 3500 });
-	assert(added.id === "m-2", `接续旧历史后消息 ID 应顺延为 m-2，实际 ${added.id}`);
+	assert(added.id !== "m-2" && !feed.allMessages().some((one) => one !== added && one.id === added.id), `接续旧历史后新消息 ID 不得与旧记录 m-1/m-2 撞车，实际 ${added.id}`);
 	assert(feed.allMessages().length === 2, "内存流水线应合并旧+新消息");
 	assert(existsSync(paths.timeline), "新消息应落入 logs/timeline.jsonl");
 	assert(

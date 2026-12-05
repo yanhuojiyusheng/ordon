@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { tryFileLock, withFileLock } from "../../project/lock.js";
@@ -83,7 +84,6 @@ export interface ViewPreferences {
  */
 export class ViewFeed {
 	private messages: ViewMessage[] = [];
-	private nextMsgId = 1;
 	private bubbles = new Map<string, CardBubble>();
 	private activities = new Map<string, ActivitySeries>();
 	private transitions = new Map<string, CardTransition>();
@@ -192,7 +192,6 @@ export class ViewFeed {
 			this.unreadMessages = [];
 			this.bossRecent = [];
 			this.bossLiveTail = "";
-			this.nextMsgId = 1;
 		}
 		const loadFile = (path: string | undefined): { messages: ViewMessage[]; lineCount: number } => {
 			if (!path || !existsSync(path)) return { messages: [], lineCount: 0 };
@@ -250,24 +249,16 @@ export class ViewFeed {
 			const combined: ViewMessage[] = [];
 			const seenLoaded = new Set<string>();
 			for (const item of [...legacy.messages, ...currentTrimmed]) {
-				if (seenLoaded.has(item.id)) continue;
-				seenLoaded.add(item.id);
+				const key = recordIdentity(item);
+				if (seenLoaded.has(key)) continue;
+				seenLoaded.add(key);
 				combined.push(item);
 			}
 			const trimmed = combined.length > MAX_MESSAGES ? combined.slice(-MAX_MESSAGES) : combined;
 			const existing = this.messages;
-			const seen = new Set(trimmed.map((m) => m.id));
-			const merged = [...trimmed, ...existing.filter((m) => !seen.has(m.id))].slice(-MAX_MESSAGES);
+			const seen = new Set(trimmed.map((m) => recordIdentity(m)));
+			const merged = [...trimmed, ...existing.filter((m) => !seen.has(recordIdentity(m)))].slice(-MAX_MESSAGES);
 			this.messages = merged;
-			let maxSeq = this.nextMsgId - 1;
-			for (const item of merged) {
-				const match = /^m-(\d+)$/.exec(item.id);
-				if (match) {
-					const seq = Number.parseInt(match[1]!, 10);
-					if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
-				}
-			}
-			this.nextMsgId = maxSeq + 1;
 			this.notify();
 		} catch {
 			// 历史文件读取失败不阻塞启动。
@@ -287,7 +278,6 @@ export class ViewFeed {
 		this.bossRunStartedAt = undefined;
 		this.bossPriorRunMs = 0;
 		this.bossTotalActiveMs = 0;
-		this.nextMsgId = 1;
 		this.timelineFile = undefined;
 		this.notify();
 	}
@@ -497,7 +487,7 @@ export class ViewFeed {
 		const summary = summarizeMessage(input.summary);
 		const detail = summarizeMessage(input.summary, BUBBLE_TEXT_MAX_COLS);
 		const msg: ViewMessage = {
-			id: `m-${this.nextMsgId++}`,
+			id: randomUUID(),
 			ts,
 			from: input.from,
 			fromLabel: input.fromLabel ?? defaultNodeLabel(input.from),
@@ -688,6 +678,33 @@ function advanceSeries(series: ActivitySeries, targetBucket: number): void {
 		while (series.counts.length < ACTIVITY_BUCKETS) series.counts.push(0);
 	}
 	series.bucketId = targetBucket;
+}
+
+/**
+ * timeline 记录的内容身份：同一记录在 legacy / current 两份文件里的拷贝必须归并为一条（迁移副本去重），
+ * 但旧记录里 id 撞车、字段各有差异的两条消息绝不能被当成同一条吞掉。
+ * 身份取「全部可观察字段」，只有逐字段一致才算同一记录（`detail`/`ok`/`department` 差异都算不同）。
+ * 不含 `fromLabel`/`toLabel`：它们是展示层派生值，同一记录在迁移前后可能被补算成不同文案。
+ * 新记录 ID 由 `randomUUID()` 直接生成，全局唯一，不再依赖进程内序号或旧记录的序号推导；
+ * 旧版纯数字 `m-N` 只按只读兼容解析，既不参与新编号，也不会被新编号撞上。
+ *
+ * 编码用 `JSON.stringify` 而不是拼接分隔符：字段里出现任意字符（包括 `\u0000`、引号、反斜杠）
+ * 都会被 JSON 转义成有边界的形式，所以 `from="a\0b"/to="c"` 与 `from="a"/to="b\0c"`
+ * 这类「分隔符藏在字段内」的两条不同记录不会被编成同一个键。
+ */
+function recordIdentity(msg: ViewMessage): string {
+	return JSON.stringify([
+		msg.id,
+		msg.ts,
+		msg.from,
+		msg.to,
+		msg.kind,
+		msg.ok ?? null,
+		msg.taskId ?? null,
+		msg.summary,
+		msg.detail ?? null,
+		msg.department ?? null,
+	]);
 }
 
 function parseTimelineMessage(line: string): ViewMessage | undefined {
