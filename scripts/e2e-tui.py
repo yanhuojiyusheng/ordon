@@ -6,6 +6,10 @@
     python3 scripts/e2e-tui.py --keep DIR # 在 DIR 下的全新子目录里跑，不碰 DIR 自身文件
     python3 scripts/e2e-tui.py --selfcheck # 只跑离线确定性探针（不启 tmux/pi，不调用模型）
 
+`STEWARD_E2E_CLEANUP=1`（nightly workflow 用）：只在全部断言通过时清理运行目录；
+失败时保留运行目录原样，并（设了 `STEWARD_E2E_ARTIFACTS` 时）把脱敏后的
+screen.log 与 pi.stderr.log 副本写进该目录，由 workflow 上传。
+
 为什么用 tmux 而不是裸 pty：
   裸 pty 只能拿到「终端写入了什么」，退出模式后重绘的画面会混在历史输出里，
   分不清某个边框是「现在还在」还是「刚刚被擦掉」。tmux capture-pane 拿的是
@@ -26,7 +30,9 @@
 """
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -1460,7 +1466,11 @@ def selfcheck() -> int:
         roomy = title_on_status(title, {"entered": bar(40)})
         expect("放得下却没拼任务名判红", not roomy[0], roomy[1])
 
-        # 6) 驱动层：假 tmux 跑真 `await_hire_approval`（不是只匹配屏幕文字）。
+        # 6) 收尾：失败保留可上传现场（含凭证遮盖），成功才按 STEWARD_E2E_CLEANUP 清理，
+        #    --keep 任何情况下都不删。
+        retention_checks(expect, work)
+
+        # 7) 驱动层：假 tmux 跑真 `await_hire_approval`（不是只匹配屏幕文字）。
         driver_layer_checks(expect, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1470,6 +1480,463 @@ def selfcheck() -> int:
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"{passed}/{len(results)} 项通过")
     return 0 if passed == len(results) else 1
+
+
+def retention_checks(expect, work: str) -> None:
+    """用真实 `main()` 跑收尾三态：失败保留+脱敏证据、成功清理、`--keep` 不删。
+
+    夹具里真跑一遍 main（只把 drive/check 换成合成实现），断言的是端到端收尾行为，
+    不是对 workflow YAML 的字符串匹配。
+    """
+    from unittest.mock import patch
+
+    secret = "sk-test-redaction-canary"
+    root = os.path.join(work, "retain")
+
+    def fake_drive(cwd, screen, session_dir, budget, busy_budget):
+        # 和真 drive 一样：屏幕快照落在 screen，stderr 落在 cwd/pi.stderr.log。
+        with open(screen, "w", encoding="utf-8") as fh:
+            fh.write(f"FAIL 某断言\napi_key={secret}\n")
+        with open(os.path.join(cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
+            fh.write(f"Authorization: Bearer {secret}\nstack\n")
+        os.makedirs(os.path.join(cwd, "pi-session-fixture"), exist_ok=True)
+        with open(os.path.join(cwd, "pi-session-fixture", "session.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("private session\n")
+        os.makedirs(os.path.join(cwd, ".pi/steward"), exist_ok=True)
+        with open(os.path.join(cwd, ".pi/steward/team.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        return {"screen_path": screen}
+
+    failing = lambda *a, **k: [("合成断言", False, "故意判红")]  # noqa: E731
+    passing = lambda *a, **k: [("合成断言", True, "故意判绿")]  # noqa: E731
+
+    def run(
+        tag: str,
+        check_impl,
+        keep_dir: str | None = None,
+        drive_impl=fake_drive,
+        api_key: str = secret,
+    ) -> tuple[int, str, str]:
+        base = os.path.join(root, tag) if keep_dir is None else keep_dir
+        artifacts = os.path.join(root, f"{tag}-artifacts")
+        environment = {"OPENAI_API_KEY": api_key, "STEWARD_E2E_CLEANUP": "1", "STEWARD_E2E_ARTIFACTS": artifacts}
+        # 失败/崩溃用 `--keep` 钉住目录便于断言现场；成功分支刻意不传 --keep，验证自动清理。
+        argv = ["e2e-tui.py"] if keep_dir is None and check_impl is passing else ["e2e-tui.py", "--keep", base]
+        # 嵌套跑的 main() 会把它自己的 PASS/FAIL 行印到 stdout：截进来当夹具噪声丢掉，
+        # 免得全绿的 selfcheck 输出里混进「故意判红」的合成断言。
+        with (
+            patch.dict(os.environ, environment),
+            patch.multiple(sys.modules[__name__], drive=drive_impl, check=check_impl),
+            patch.object(sys, "argv", argv),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = main()
+        return code, base, artifacts
+
+    code, base, artifacts = run("fail", failing)
+    cwd = os.path.join(base, os.listdir(base)[0])
+    screened = os.path.join(cwd, "screen.log")
+    stderr_log = os.path.join(cwd, "pi.stderr.log")
+    exposed = sorted(os.listdir(artifacts)) if os.path.isdir(artifacts) else []
+    expect(
+        "失败时保留运行目录与两份证据",
+        code == 1 and os.path.isfile(screened) and os.path.isfile(stderr_log),
+        f"退出码={code} 目录={'在' if os.path.isdir(base) else '没了'}",
+    )
+    expect("artifact 只含屏幕快照与 Pi stderr", exposed == ["pi.stderr.log", "screen.log"], f"artifact={exposed}")
+    leaked = [p for p in exposed if secret in open(os.path.join(artifacts, p), encoding="utf-8").read()]
+    expect("上传副本里抹掉 API key 原文", not leaked, f"泄漏文件={leaked}")
+    expect(
+        "本地原始日志保持不动（只在副本脱敏）",
+        secret in open(screened, encoding="utf-8").read() and "FAIL 某断言" in open(screened, encoding="utf-8").read(),
+        "现场原文被就地改写或丢内容",
+    )
+
+    code, base, artifacts = run("pass", passing)
+    expect("成功后按 STEWARD_E2E_CLEANUP 清理", code == 0 and not os.path.exists(base), f"退出码={code} 残留={os.path.exists(base)}")
+    expect("成功分支不产生 artifact 目录", not os.path.exists(artifacts), f"残留={os.path.exists(artifacts)}")
+
+    code, base, artifacts = run("keep", passing, keep_dir=os.path.join(root, "keep"))
+    expect("成功且显式 --keep 时不清理", code == 0 and os.path.isdir(base), f"退出码={code}")
+
+    # 真实屏宽折行：80 列窗格里长凭证被终端软折成多段（此处 2 段），副本里不得留下任何残片。
+    wide = "sk-proj-" + "".join(chr(0x30 + i % 10) + chr(0x61 + i % 26) for i in range(56))
+
+    def wrap_drive(cwd, screen, session_dir, budget, busy_budget):
+        # 按 80 列折算：前缀 + 每行 38 字符，行间断行处是换行 + 续行缩进（终端折行的实际形态）。
+        chunks = [wide[i : i + 38] for i in range(0, len(wide), 38)]
+        with open(screen, "w", encoding="utf-8") as fh:
+            fh.write("FAIL 抬手到网络层\n")
+            fh.write("OPENAI_API_KEY=" + chunks[0] + "\n")
+            for chunk in chunks[1:]:
+                fh.write("  " + chunk + "\n")
+        with open(os.path.join(cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
+            fh.write("request failed: 401\nAuthorization: Bearer " + "\n".join(chunks) + "\n")
+        return {"screen_path": screen}
+
+    code, base, artifacts = run("wrap", failing, drive_impl=wrap_drive, api_key=wide)
+    wrap_cwd = os.path.join(base, os.listdir(base)[0])
+    wrap_screen = os.path.join(wrap_cwd, "screen.log")
+    # 期望值与归一化都由本用例手写：从生产函数 `_secret_fragments` / `_compact_for_match`
+    # 推导，会让实现坏掉时断言跟着一起坏（苏禾判过的 P1）。
+    probes = [wide[i : i + 8] for i in (0, 13, 27, 38, 44)]
+
+    def unfold(body: str) -> str:
+        """测试自备的折行归一：去掉换行、行首缩进与框线字符（不调用生产 helper）。"""
+        return "".join(ch for ch in body if ch not in "\r\n \u2500\u2501\u2502\u2503\u256d\u2570\u2571\u2572")
+
+    uploaded = ["screen.log", "pi.stderr.log"]
+    residual: list[str] = []
+    for name in uploaded:
+        path = os.path.join(artifacts, name)
+        if not os.path.isfile(path):
+            residual.append(f"{name} 缺失")
+            continue
+        body = open(path, encoding="utf-8").read()
+        flat = unfold(body)
+        residual += [f"{name}:{probe}" for probe in probes if probe in body or probe in flat]
+    # 夹具必须真折行（至少 3 行：抬头 + 首段 + 续段）；折行本身得看未脱敏的本地现场，
+    # 因为副本把跨行区间合成一个 `[redacted]`，折行痕迹在副本里自然消失了。
+    local_body = open(wrap_screen, encoding="utf-8").read()
+    local_stderr = open(os.path.join(wrap_cwd, "pi.stderr.log"), encoding="utf-8").read()
+    wrapped_lines = max(len(local_body.splitlines()), len(local_stderr.splitlines())) >= 3
+    expect(
+        "折行后的凭证残片不进上传副本",
+        code == 1 and not residual and wrapped_lines,
+        f"退出码={code} 折行={'是' if wrapped_lines else '否'} 残留={residual[:3] or '无'}",
+    )
+    expect(
+        "折行场景本地原文保持不动、报错信息照旧",
+        "401" in local_stderr
+        and "FAIL 抬手到网络层" in local_body
+        and wide in _compact_for_match(local_body)[0]
+        and wide in _compact_for_match(local_stderr)[0],
+        f"stderr401={'401' in local_stderr} 拼回={'是' if wide in _compact_for_match(local_body)[0] else '否'}",
+    )
+
+    # 短合成凭证（<8 字符，比残片窗口还短）：只能整串遮盖，且不得改动周边文本。
+    short_key = "s3cr37"
+    short_body = f"OPENAI_API_KEY={short_key}\nreason=invalid_api_key ({short_key})\n"
+
+    def short_drive(cwd, screen, session_dir, budget, busy_budget):
+        with open(screen, "w", encoding="utf-8") as fh:
+            fh.write("FAIL 认证被拒\n" + short_body)
+        with open(os.path.join(cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
+            fh.write(short_body)
+        return {"screen_path": screen}
+
+    code, base, artifacts = run("short", failing, drive_impl=short_drive, api_key=short_key)
+    short_cwd = os.path.join(base, os.listdir(base)[0])
+    short_uploaded = [open(os.path.join(artifacts, n), encoding="utf-8").read() for n in uploaded]
+    expect(
+        "短合成凭证整串遮盖且不动周边文本",
+        code == 1 and all(short_key not in body for body in short_uploaded) and "reason=invalid_api_key" in short_uploaded[1],
+        f"退出码={code} 残留={[n for n, b in zip(uploaded, short_uploaded) if short_key in b] or '无'} 周边文本完整={'reason=invalid_api_key' in short_uploaded[1]}",
+    )
+    expect(
+        "短凭证也只在副本脱敏（本地原文不动）",
+        short_key in open(os.path.join(short_cwd, "screen.log"), encoding="utf-8").read(),
+        "本地 screen.log 里的凭证被就地抹掉了",
+    )
+
+    # 残片表就是手写的 8 字符窗口序列（期望值在本用例里写死，不由生产函数推导）。
+    windowed = "abcdefghijklmnop"
+    expected_windows = [
+        "abcdefgh",
+        "bcdefghi",
+        "cdefghij",
+        "defghijk",
+        "efghijkl",
+        "fghijklm",
+        "ghijklmn",
+        "hijklmno",
+        "ijklmnop",
+    ]
+    actual_windows = _secret_fragments(windowed)
+    expect(
+        "残片表等于手写的 8 字符窗口序列",
+        actual_windows == expected_windows,
+        f"实际={len(actual_windows)} 项 期望={len(expected_windows)} 项",
+    )
+
+    # 重复窗口去重：固定制凭证里同一 8 字符片段只入表一次，避免同一位置反复入表。
+    repetitive = "abababab" * 4
+    fragments_of = _secret_fragments(repetitive)
+    expect(
+        "重复窗口去重（同一片段只入表一次）",
+        len(fragments_of) == len(set(fragments_of)),
+        f"入表={len(fragments_of)} 去重后={len(set(fragments_of))}",
+    )
+
+    # 脱敏步骤本身抛错：上传目录里不得留任何原文（先复制再脱敏的旧写法会在此报红）。
+    raise_dir = os.path.join(root, "redact-raise")
+    os.makedirs(raise_dir, exist_ok=True)
+    raise_src = os.path.join(root, "raise-src")
+    os.makedirs(raise_src, exist_ok=True)
+    raise_screen = os.path.join(raise_src, "screen.log")
+    with open(raise_screen, "w", encoding="utf-8") as fh:
+        fh.write(f"FAIL 某断言 api_key={secret}\n")
+    with open(os.path.join(raise_src, "pi.stderr.log"), "w", encoding="utf-8") as fh:
+        fh.write(f"Authorization: Bearer {secret}\n")
+
+    def boom(text, s=None):
+        raise OSError("模拟脱敏写盘失败")
+
+    with (
+        patch.dict(os.environ, {"OPENAI_API_KEY": secret}),
+        patch.object(sys.modules[__name__], "redact_text", boom),
+    ):
+        raised = write_artifacts(raise_screen, os.path.join(raise_src, "pi.stderr.log"), raise_dir)
+    leftovers = sorted(os.listdir(raise_dir))
+    plain = [n for n in leftovers if secret in open(os.path.join(raise_dir, n), encoding="utf-8", errors="replace").read()]
+    expect(
+        "脱敏抛错时上传目录不留原文",
+        plain == [] and raised == [],
+        f"上报={raised} 落盘={leftovers} 含原文={plain}",
+    )
+
+    def read_or_empty(path: str) -> str:
+        return open(path, encoding="utf-8", errors="replace").read() if os.path.isfile(path) else ""
+
+    # 缺源分支清理旧副本时遇到「旧位置被目录占住」：IsADirectoryError 不得穿出 finish_run，
+    # 只报警、继续收集后面的 pi.stderr.log，且 E2E 原始失败信息仍在。
+    run_occupied = os.path.join(root, "occupied")
+    run_occupied_cwd = os.path.join(run_occupied, "run")
+    os.makedirs(run_occupied_cwd, exist_ok=True)
+    occupied_artifacts = os.path.join(run_occupied, "artifacts")
+    os.makedirs(occupied_artifacts, exist_ok=True)
+    # 上一轮的 screen.log 副本位置被一个目录占住（unlink 它会抛 IsADirectoryError）。
+    os.makedirs(os.path.join(occupied_artifacts, "screen.log"))
+    with open(os.path.join(occupied_artifacts, "screen.log", "旧内容"), "w", encoding="utf-8") as fh:
+        fh.write("上一轮塞进去的东西\n")
+    # 本轮 screen.log 源缺失，但 pi.stderr.log 照常产出。
+    occupied_stderr = os.path.join(run_occupied_cwd, "pi.stderr.log")
+    with open(occupied_stderr, "w", encoding="utf-8") as fh:
+        fh.write(f"原始失败: 脱手到网络层 api_key={secret}\n")
+    warnings = io.StringIO()
+    cleared: list[bool] = []
+    # 变异验证锚点：这里捕获异常并判红（不抛），确保「缺源分支被挪回 try 外」时报一条 FAIL。
+    try:
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": occupied_artifacts}),
+            contextlib.redirect_stdout(warnings),
+        ):
+            finish_run(
+                run_occupied,
+                os.path.join(run_occupied_cwd, "screen.log"),
+                run_occupied_cwd,
+                passed=False,
+                keep=True,
+            )
+        cleared.append(True)
+    except OSError as err:
+        cleared.append(False)
+        warnings.seek(0)
+        warnings.write(f"::warning::异常逃出 finish_run（会盖掉 E2E 原失败）: {err}\n")
+    said = warnings.getvalue()
+    occupied_uploaded = sorted(n for n in os.listdir(occupied_artifacts) if n != "screen.log")
+    expect(
+        "旧副本被目录占住时只报警、不抛，并继续收集后面的证据",
+        cleared == [True]
+        and occupied_uploaded == ["pi.stderr.log"]
+        and "::warning::" in said
+        and "排障现场已保留" in said,
+        f"异常逃出={'是' if cleared != [True] else '否'} 上报={occupied_uploaded} 有告警={'::warning::' in said} 原始失败行={'排障现场已保留' in said}",
+    )
+    # 上传副本照旧脱敏，原始 E2E 失败信息仍在（不被收集失败盖掉）。
+    occupied_copy = read_or_empty(os.path.join(occupied_artifacts, "pi.stderr.log"))
+    expect(
+        "目录占用时 stderr 副本仍脱敏且原始失败信息在",
+        occupied_copy != "" and secret not in occupied_copy and "原始失败" in occupied_copy,
+        f"副本={'有' if occupied_copy else '无'} 原文混入={secret in occupied_copy} 失败信息={'原始失败' in occupied_copy}",
+    )
+
+    # 空密钥（未配 secret 时脚本压根不跑，这里只保证脱敏路径不炸不改文本）：
+    # 无凭证可遮时 `redact_text` 原样返回，日志不被误改。
+    plain_text = "FAIL 演示失败\nTraceback ...\napi_key=<空>\n"
+    expect(
+        "空密钥时脱敏不改文本也不报错",
+        redact_text(plain_text, secret="") == plain_text and redact_text(plain_text, secret=None) == plain_text,
+        f"空串={redact_text(plain_text, secret='') == plain_text} None={redact_text(plain_text, secret=None) == plain_text}",
+    )
+
+    # 同源分支只是防御：nightly.yml 每次运行都新开一个证据目录（带 run_id/run_attempt），
+    # 脚本的 mkdtemp / --keep 运行目录在另一棵树，正常流程永不走到同源分支。
+    workflow_paths = _nightly_artifact_paths()
+    e2e_artifacts_env = _nightly_env("STEWARD_E2E_ARTIFACTS")
+    upload_root = os.path.join("/tmp/gha-runner-temp", "e2e-artifacts", "1001-1")
+    run_dir = tempfile.mkdtemp(prefix="steward-e2e-")
+    try:
+        overlaps = [
+            p
+            for p in workflow_paths
+            if os.path.commonpath([os.path.realpath(p), os.path.realpath(run_dir)]) == os.path.realpath(run_dir)
+            or os.path.commonpath([os.path.realpath(p), os.path.realpath(run_dir)]) == os.path.realpath(p)
+        ]
+        names_ok = [os.path.basename(p) for p in workflow_paths] == list(ARTIFACT_EVIDENCE)
+        under_root = [p for p in workflow_paths if os.path.dirname(p) == upload_root]
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+    expect(
+        "Nightly 上传目录与运行目录互不重叠（走不到同源分支）",
+        len(workflow_paths) == 2
+        and names_ok
+        and len(under_root) == 2
+        and overlaps == []
+        and e2e_artifacts_env == "${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}",
+        f"上传路径={len(workflow_paths)} 项 清单吻合={names_ok} 同根={len(under_root)} 重叠={overlaps or '无'} env={e2e_artifacts_env or '缺'}",
+    )
+
+    # 两次 Nightly 运行（同一 runner.temp、不同 run_id/attempt）：新目录不得拾取上一轮的旧副本。
+    first_run = _nightly_artifact_paths(run_id="1001", run_attempt="1")
+    second_run = _nightly_artifact_paths(run_id="1002", run_attempt="1")
+    rerun_same = _nightly_artifact_paths(run_id="1001", run_attempt="2")
+    expect(
+        "两次 Nightly 运行的证据目录互相独立（含重跑）",
+        len(first_run) == 2
+        and second_run != first_run
+        and rerun_same != first_run
+        and all(os.path.dirname(p) != os.path.dirname(q) for p in first_run for q in second_run)
+        and all(os.path.dirname(p) != os.path.dirname(q) for p in first_run for q in rerun_same),
+        f"首轮目录={len(set(os.path.dirname(p) for p in first_run))} 次轮={os.path.dirname(second_run[0]) if second_run else '缺'} 重跑={os.path.dirname(rerun_same[0]) if rerun_same else '缺'}",
+    )
+    # 真正的隔离：上一轮目录里留两份旧副本（含 `.part`），本轮在另一目录跑收尾，
+    # 不得把旧内容当本轮证据，旧目录也不得被本轮改写。
+    iso_root = os.path.join(root, "runs")
+    iso_run1 = os.path.join(iso_root, "artifacts-1001-1")
+    iso_run2 = os.path.join(iso_root, "artifacts-1002-1")
+    os.makedirs(iso_run1, exist_ok=True)
+    for stub in ("screen.log", "pi.stderr.log.part"):
+        with open(os.path.join(iso_run1, stub), "w", encoding="utf-8") as fh:
+            fh.write(f"上一轮旧副本 api_key={secret}\n")
+    iso_run1_before = sorted(os.listdir(iso_run1))
+    iso_cwd = os.path.join(iso_root, "run")
+    os.makedirs(iso_cwd, exist_ok=True)
+    with open(os.path.join(iso_cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
+        fh.write(f"本轮失败 api_key={secret}\n")
+    with (
+        patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": iso_run2}),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        finish_run(iso_root, os.path.join(iso_cwd, "screen.log"), iso_cwd, passed=False, keep=True)
+    iso_fresh = sorted(os.listdir(iso_run2)) if os.path.isdir(iso_run2) else []
+    iso_fresh_body = read_or_empty(os.path.join(iso_run2, "pi.stderr.log")) if iso_fresh else ""
+    expect(
+        "两次合成 Nightly 运行各自独立、新目录不拾取旧副本",
+        iso_fresh == ["pi.stderr.log"]
+        and "本轮失败" in iso_fresh_body
+        and secret not in iso_fresh_body
+        and sorted(os.listdir(iso_run1)) == iso_run1_before,
+        f"新目录={iso_fresh} 本轮内容={'在' if '本轮失败' in iso_fresh_body else '缺'} 上轮目录变动={sorted(os.listdir(iso_run1)) != iso_run1_before}",
+    )
+
+    # 源本轮没产出：上一轮遗留的副本必须清掉，不能当本轮证据上传（整条收尾路径，不单测 helper）。
+    stale_root = os.path.join(root, "stale")
+    stale_cwd = os.path.join(stale_root, "run")
+    os.makedirs(stale_cwd, exist_ok=True)
+    stale_artifacts = os.path.join(stale_root, "artifacts")
+    os.makedirs(stale_artifacts, exist_ok=True)
+    stale_screen = os.path.join(stale_artifacts, "screen.log")
+    with open(stale_screen, "w", encoding="utf-8") as fh:
+        fh.write(f"上一轮的旧现场 api_key={secret}\n")
+    with open(f"{stale_screen}.part", "w", encoding="utf-8") as fh:
+        fh.write("半个旧副本\n")
+    # 本轮一个证据都没产出（源文件根本不存在）。
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": stale_artifacts}):
+        finish_run(stale_root, os.path.join(stale_cwd, "screen.log"), stale_cwd, passed=False, keep=True)
+    leftovers = sorted(os.listdir(stale_artifacts))
+    expect(
+        "源缺失时清掉遗留的上传副本",
+        leftovers == [] and not os.path.exists(os.path.join(stale_cwd, "pi.stderr.log")),
+        f"遗留={leftovers or '无'}",
+    )
+
+    # 源与上传目标同路径：绝不就地改写，只保留本地原日志并明确报告不上传。
+    same_dir = os.path.join(root, "same-path")
+    os.makedirs(same_dir, exist_ok=True)
+    same_log = os.path.join(same_dir, "screen.log")
+    with open(same_log, "w", encoding="utf-8") as fh:
+        fh.write(f"本地原日志 api_key={secret}\n")
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": same_dir}):
+        written = write_artifacts(same_log, os.path.join(root, "nowhere", "pi.stderr.log"), same_dir)
+    same_after = read_or_empty(same_log)
+    expect(
+        "同源同目标时保留本地原日志且不上传",
+        written == [] and f"api_key={secret}" in same_after,
+        f"上报={written} 现场被改写={'是' if f'api_key={secret}' not in same_after else '否'}",
+    )
+
+    # 软链别名：上传目录是运行目录的软链时，两条路径 abspath 不同但指向同一份原始日志。
+    # 旧实现按 abspath 判同源会把本地现场当「旧副本」删掉，必须按 realpath/samefile 认出来。
+    alias_run = os.path.join(root, "alias", "run")
+    os.makedirs(alias_run, exist_ok=True)
+    alias_screen = os.path.join(alias_run, "screen.log")
+    with open(alias_screen, "w", encoding="utf-8") as fh:
+        fh.write(f"FAIL 真实现场 api_key={secret}\n")
+    alias_artifacts = os.path.join(root, "alias", "artifacts")
+    os.symlink(alias_run, alias_artifacts, target_is_directory=True)
+    alias_before = os.path.getsize(alias_screen), hashlib.sha256(open(alias_screen, "rb").read()).hexdigest()
+    alias_raised: list[bool] = []
+    try:
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": alias_artifacts}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            finish_run(os.path.join(root, "alias"), alias_screen, alias_run, passed=False, keep=True)
+        alias_raised.append(True)
+    except OSError:
+        alias_raised.append(False)
+    # 变异锚点：旧「abspath 判同源」实现会把现场当旧副本删掉，这里不能直接抛 Traceback。
+    alias_exists = os.path.isfile(alias_screen)
+    alias_after = (
+        (os.path.getsize(alias_screen), hashlib.sha256(open(alias_screen, "rb").read()).hexdigest())
+        if alias_exists
+        else (0, "")
+    )
+    alias_files = sorted(os.listdir(alias_run))
+    expect(
+        "上传目录是运行目录软链时原始证据逐字节不变",
+        alias_raised == [True]
+        and os.path.islink(alias_artifacts)
+        and alias_exists
+        and alias_after == alias_before,
+        f"异常={'无' if alias_raised == [True] else '有'} 软链={'在' if os.path.islink(alias_artifacts) else '没了'} 现场={'在' if alias_exists else '被删'} 字节一致={alias_after == alias_before} 目录={alias_files}",
+    )
+
+    # 探针自身崩溃（Traceback）同样按失败保留现场，而不是把目录连带证据一起丢掉。
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_CLEANUP": "1"}):
+        try:
+            run("crash", failing, drive_impl=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("drive 抛错时 main() 必须继续上抛")
+    expect(
+        "崩溃时也保留运行目录",
+        os.path.isdir(os.path.join(root, "crash")),
+        f"base={'在' if os.path.isdir(os.path.join(root, 'crash')) else '没了'}",
+    )
+
+    # 脱敏落盘中途 I/O 失败：只报警、不抛（不掩盖 E2E 原始失败），且不留原文。
+    # 造一个「artifacts 路径被普通文件占住」的现场：目录建不出来，写入必然失败。
+    broken = os.path.join(root, "broken-artifacts")
+    with open(broken, "w", encoding="utf-8") as fh:
+        fh.write("occupied\n")
+    crash_cwd = os.path.join(root, "crash", os.listdir(os.path.join(root, "crash"))[0])
+    crash_screen = os.path.join(crash_cwd, "screen.log")
+    raw_before = open(crash_screen, encoding="utf-8").read() if os.path.isfile(crash_screen) else ""
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": broken}):
+        try:
+            finish_run(os.path.join(root, "crash"), crash_screen, crash_cwd, passed=False, keep=False)
+        except OSError:
+            raise AssertionError("收集失败不得抛给上游（会掩盖 E2E 的原始失败）")
+    stray = secret in open(broken, encoding="utf-8").read()
+    untouched = not os.path.isfile(crash_screen) or open(crash_screen, encoding="utf-8").read() == raw_before
+    expect(
+        "收集失败不掩盖原始失败且不上传原文",
+        not stray and untouched,
+        f"原文混进上传路径={stray} 本地现场被改写={not untouched}",
+    )
 
 
 def driver_layer_checks(expect, work: str) -> None:
@@ -1569,6 +2036,235 @@ def driver_layer_checks(expect, work: str) -> None:
     )
 
 
+# nightly 上传的证据清单：只有这两份（合成夹具的屏幕快照与 Pi stderr），
+# 凭证、会话账本、team.json 一律不拷进 artifact 目录。
+ARTIFACT_EVIDENCE = ("screen.log", "pi.stderr.log")
+
+# nightly.yml 里上传步骤的固定证据清单：脚本侧读回来做「上传目录与运行目录互不重叠」的断言。
+NIGHTLY_WORKFLOW = os.path.join(REPO, ".github", "workflows", "nightly.yml")
+
+
+def _nightly_env(name: str) -> str:
+    """读 nightly.yml E2E 步骤里某个 env 的表达式原文（找不到返回空串）。"""
+    with open(NIGHTLY_WORKFLOW, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(f"{name}:"):
+            return stripped.split(":", 1)[1].strip()
+    return ""
+
+
+def _nightly_artifact_paths(
+    runner_temp: str = "/tmp/gha-runner-temp", run_id: str = "1001", run_attempt: str = "1"
+) -> list[str]:
+    """从 nightly.yml 上传步骤的 `path:` 块里提取证据清单（把 runner.temp 与 run 相关的表达式换成给定值）。"""
+    with open(NIGHTLY_WORKFLOW, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    in_upload = False
+    found: list[str] = []
+    indent = -1
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("uses: actions/upload-artifact"):
+            in_upload = True
+            continue
+        if not in_upload:
+            continue
+        if indent < 0:
+            if stripped == "path: |":
+                indent = len(line) - len(line.lstrip())
+            continue
+        # `path:` 块只含比键更深缩进的行，遇到第一行等/更浅缩进就结束。
+        if not stripped:
+            continue
+        if len(line) - len(line.lstrip()) <= indent:
+            break
+        found.append(
+            stripped.replace("${{ runner.temp }}", runner_temp)
+            .replace("${{ github.run_id }}", run_id)
+            .replace("${{ github.run_attempt }}", run_attempt)
+        )
+    return found
+
+
+# 终端把长凭证折行时只是插入换行，有的视图还会在续行前补 `│`/`─` 之类框线；
+# 归一化时把这些「拼接字符」和续行前的行首空格删掉，碎片才能重新拼回完整密钥再匹配。
+WRAP_JOIN_CHARS = "\r\n\u2500\u2501\u2502\u2503\u2570\u256d\u2571\u2572"
+# 残片窗口长度：任意 ≥8 字符的折行残片必含一个 8 字符滑动窗口，扫这一档足够。
+FRAGMENT_MIN = 8
+REDACTED = "[redacted]"
+
+
+def _compact_for_match(text: str) -> tuple[str, list[int]]:
+    """删掉折行拼接字符（换行、框线、其后的行首空格），返回 (紧凑串, 每个字符在原文中的下标)。"""
+    parts: list[str] = []
+    indices: list[int] = []
+    strip_leading_space = False
+    for i, ch in enumerate(text):
+        if ch in WRAP_JOIN_CHARS:
+            strip_leading_space = True
+            continue
+        if strip_leading_space and ch == " ":
+            continue
+        strip_leading_space = False
+        parts.append(ch)
+        indices.append(i)
+    return "".join(parts), indices
+
+
+def _secret_fragments(secret: str) -> list[str]:
+    """密钥的 8 字符滑动窗口；重复窗口去重（固定制凭证的同一片段只入表一次）。"""
+    if len(secret) < FRAGMENT_MIN:
+        return [secret]
+    return list(dict.fromkeys(secret[i : i + FRAGMENT_MIN] for i in range(len(secret) - FRAGMENT_MIN + 1)))
+
+
+def redact_text(text: str, secret: str | None = None) -> str:
+    """把模型凭证原文从文本里抹掉，含被折行拆成多段的碎片。
+
+    先把折行拼接字符剔掉得到紧凑串，在其中逐一查找凭证的 8 字符滑动窗口；
+    命中区间（含被剔掉的那几个拼接字符）合并后整段替换为 `[redacted]`，
+    其余日志（含正常报错文本）原样保留。不匹配完整密钥，短凭证按整串匹配。
+    """
+    secret = os.environ.get("OPENAI_API_KEY") if secret is None else secret
+    if not secret:
+        return text
+    compact, indices = _compact_for_match(text)
+    spans: list[tuple[int, int]] = []
+    for fragment in _secret_fragments(secret):
+        cursor = 0
+        while (hit := compact.find(fragment, cursor)) >= 0:
+            spans.append((indices[hit], indices[hit + len(fragment) - 1] + 1))
+            cursor = hit + 1
+    if not spans:
+        return text
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    prev = 0
+    for start, end in merged:
+        out.append(text[prev:start])
+        out.append(REDACTED)
+        prev = end
+    out.append(text[prev:])
+    return "".join(out)
+
+
+def _same_file(a: str, b: str) -> bool:
+    """两个路径是否指向同一份文件/同一位置。
+
+    先比对 `realpath`（消解软链别名：上传目录是运行目录的软链时，两条路径拼回来是同一份
+    原始日志），文件都存在时再叠一层 `samefile`（消解硬链等）。单看 `abspath` 会把软链
+    当成两份不同文件，进而把本地现场当「旧副本」删掉。
+    """
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _discard_stale(dst: str) -> bool:
+    """删掉上一轮遗留的上传副本（含 `.part` 残片），返回是否真的删掉了至少一个。
+
+    只忽略「本来就不存在」这一类；旧副本位置被目录占住等其余 OSError 向上报，
+    由调用方的逐文件 `try/except OSError` 处理（不静默当作「已清理」）。
+    """
+    removed = False
+    for path in (dst, f"{dst}.part"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+            removed = True
+    return removed
+
+
+def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
+    """把屏幕快照与 Pi stderr 的**脱敏副本**写进 artifact 目录，返回实际写出的路径。
+
+    先读进内存、脱敏后才落盘：任何一步 I/O 失败都不会把未脱敏的原文留在上传目录
+    （原先先 copyfile 再就地脱敏，脱敏写失败时原文已经躺在待上传目录里）。
+    源本轮没产出时清掉上一轮的旧副本，不留过期现场。
+    同源分支只是防御性兜底：源与本轮目标解析后是同一份文件（含软链别名）时不碰它，
+    只把该文件排除出返回列表、原文件一字不改；Nightly 的每次上传目录都是新开的，与
+    `mkdtemp`（或 `--keep`）的运行目录互不重叠，正常流程走不到这里。
+    收集是尽力而为：逐文件的任何 I/O 失败（含清理旧副本时遇到目录占用）只报警、不抛，
+    免得掩盖 E2E 本身的失败，也免得一个文件出错就跳过后面还没收集的证据。
+    """
+    written: list[str] = []
+    sources = {"screen.log": screen, "pi.stderr.log": stderr_log}
+    try:
+        os.makedirs(artifacts, exist_ok=True)
+    except OSError as err:
+        print(f"::warning::artifact 目录不可用（{err}）；不上传任何证据")
+        return written
+    for name in ARTIFACT_EVIDENCE:
+        src = sources[name]
+        dst = os.path.join(artifacts, name)
+        tmp = f"{dst}.part"
+        # 防御性兜底：源与本轮要写的目标实际上是同一份文件时绝不脱敏、绝不清理，
+        # 只把该文件排除出返回列表（不上传），原文件一个字都不改。判定用 `_same_file`
+        # （realpath + samefile）：上传目录是运行目录的软链时 abspath 看不出来，
+        # 会通过软链把本地原始证据删掉。
+        # Nightly 的上传目录每次运行都是新开的（nightly.yml 带 `github.run_id`/`run_attempt`），
+        # 运行目录是 `mkdtemp`（或 `--keep`）另开的树，两者互不重叠 ⇒ 正常流程走不到这条分支。
+        if _same_file(src, dst):
+            print(f"::warning::证据 {name} 与上传目标同路径；保留本地原日志，不上传该文件")
+            continue
+        try:
+            # 本轮没产出该文件：不能留着上一轮的副本当本轮证据上传。
+            if not os.path.isfile(src):
+                stale = _discard_stale(dst)
+                print(
+                    f"::warning::证据 {name} 本轮未生成（{src}）；{'已清理遗留副本' if stale else '无遗留副本'}，不上传"
+                )
+                continue
+            # 先清掉上一次可能残留的同名副本，免得本次失败时把旧原文留在待上传目录。
+            _discard_stale(dst)
+            with open(src, encoding="utf-8", errors="replace") as fh:
+                safe = redact_text(fh.read())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(safe)
+            os.replace(tmp, dst)
+        except OSError as err:
+            # 清理旧副本也可能失败（例如旧位置被目录占住 → IsADirectoryError）：
+            # 一并落在这里，只报警并继续收集下一个文件。
+            print(f"::warning::证据 {name} 未能收集进 artifact 目录（{err}）；不上传未脱敏原文")
+            continue
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        written.append(dst)
+    return written
+
+
+def finish_run(base: str, screen: str, cwd: str, passed: bool, keep: bool) -> None:
+    """收尾：失败就地保留现场并打印可上传路径；成功才按 `STEWARD_E2E_CLEANUP=1` 清理。
+
+    `--keep` 是用户指定的目录，任何情况下都不删。清理只在成功后做，避免断言失败时
+    把 screen.log 与 pi.stderr.log 这条唯一证据连同运行目录一起 rmtree 掉。
+    本地原始日志始终不动；设了 `STEWARD_E2E_ARTIFACTS` 时另行写出脱敏副本供上传。
+    """
+    if not passed:
+        stderr_log = os.path.join(cwd, "pi.stderr.log")
+        artifacts = os.environ.get("STEWARD_E2E_ARTIFACTS")
+        exposed: list[str] = [screen, stderr_log]
+        if artifacts:
+            exposed = write_artifacts(screen, stderr_log, artifacts)
+        print()
+        print(f"排障现场已保留: {base}")
+        for path in exposed:
+            print(f"证据: {path}")
+        return
+    if not keep and os.environ.get("STEWARD_E2E_CLEANUP") == "1":
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", metavar="DIR", help="在指定目录下创建独立的演示项目")
@@ -1599,19 +2295,24 @@ def main() -> int:
     print(f"README 演示文件: {'已铺设' if seeded else '已存在，未覆盖'}")
     print(f"屏幕记录: {screen}")
     print(f"本轮 Pi 会话目录: {session_dir}")
-    snapshots = drive(cwd, screen, session_dir, args.budget, args.busy_budget)
-    snapshots["base_readme_path"] = base_readme
-    snapshots["base_readme_sha"] = base_sha
-
-    results = check(cwd, session_dir, snapshots)
+    try:
+        snapshots = drive(cwd, screen, session_dir, args.budget, args.busy_budget)
+        snapshots["base_readme_path"] = base_readme
+        snapshots["base_readme_sha"] = base_sha
+        results = check(cwd, session_dir, snapshots)
+    except BaseException:
+        # 探针自己崩溃时也按失败处理：保留现场并把证据复制进 artifact 目录，
+        # 免得 Traceback 一个跑就把唯一的 screen.log / pi.stderr.log 一起带走。
+        finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
+        raise
     print()
     for name, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
 
-    if not args.keep and os.environ.get("STEWARD_E2E_CLEANUP") == "1":
-        shutil.rmtree(base, ignore_errors=True)
+    passed = all(ok for _, ok, _ in results)
+    finish_run(base, screen, cwd, passed, keep=bool(args.keep))
 
-    return 0 if all(ok for _, ok, _ in results) else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
