@@ -10,6 +10,8 @@ Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/pla
 pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```
 
+需要 Node.js >= 22.19.0。
+
 ## 用法
 
 ```bash
