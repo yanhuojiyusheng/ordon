@@ -489,10 +489,10 @@ await check("worktree：非冲突的 merge 失败原样透传 git 输出，不�
 		const record = wt.createWorktree({ root: dir, taskId: "t-plain-fail" });
 		writeFileSync(join(record.path, "README.md"), "隔离里的改法\n");
 		// 主目录改同一个文件但不提交：git merge 会因「local changes would be overwritten」拒绝，
-		// 这条路径既不产生 MERGE_HEAD 也不产生 unmerged 条目。
+		// 这条路径既不产生 MERGE_HEAD 也不产生 unmerged 条目（显式 allowDirtyMain 以测底层 git 失败透传）。
 		writeFileSync(join(dir, "README.md"), "主目录未提交的改法\n");
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
-		const merged = wt.mergeWorktree(record);
+		const merged = wt.mergeWorktree(record, { allowDirtyMain: true });
 		assert(!merged.ok, `脏工作区应报失败：${JSON.stringify(merged)}`);
 		assert(!merged.reason.includes("本次合并产生冲突"), `普通失败不能自造冲突文案：${merged.reason}`);
 		assert(merged.reason.includes("Your local changes to the following files would be overwritten"), `应原样保留 git 原始错误：${merged.reason}`);
@@ -570,8 +570,9 @@ await check("worktree：git am 现场给 git am --abort，不给必失败的 reb
 		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "am 现场的 HEAD 不该变");
 		assert(wt.git(dir, ["ls-files", "-s"]).stdout === index, "am 现场的索引不该变");
 		assert(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok === mergeHeadBefore, "MERGE_HEAD 状态不该变");
-		// 照着提示真跑一次：这个提示必须能真收拾现场。
+		// 照着提示真跑一次：这个提示必须能真收拾现场（并删掉测试构造用的临时补丁文件）。
 		wt.git(dir, ["am", "--abort"], false);
+		rmSync(join(dir, "p.patch"), { force: true });
 		assert(!existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply"]).stdout.trim())), "提示的 git am --abort 应能清掉现场");
 		const after = wt.mergeWorktree(record);
 		assert(after.ok, `收拾现场后应能正常合并：${JSON.stringify(after)}`);
@@ -3896,6 +3897,144 @@ await check("依赖断链防护：非隔离会话也拦整目录 node_modules �
 			wt.removeWorktree(created, { force: true });
 		}
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：主目录有未提交项目改动时默认拒绝 mergeWorktree（含无关文件），且不污染 worktree 提交", () => {
+	const dir = freshRepo("wt-dirty-main-merge");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-dirty-main" });
+		writeFileSync(join(record.path, "feature.txt"), "隔离交付\n");
+		// 主目录改的是无关文件（原生 git merge --no-ff 会静默成功并改写 HEAD）：必须先拦下。
+		writeFileSync(join(dir, "unrelated.txt"), "主目录未提交改动\n");
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `主目录脏态应默认拒绝合并：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未提交的改动") && merged.reason.includes("unrelated.txt"), `应点名主目录脏文件：${merged.reason}`);
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head, "拒绝后主目录 HEAD 不应移动");
+		assert(wt.git(record.path, ["status", "--porcelain"]).stdout.includes("feature.txt"), "拒绝应在隔离目录自动提交之前发生");
+		// 清理主目录后重试应顺利合并。
+		rmSync(join(dir, "unrelated.txt"), { force: true });
+		const retried = wt.mergeWorktree(record);
+		assert(retried.ok, `清理主目录后应可正常合并：${JSON.stringify(retried)}`);
+		wt.removeWorktree(record, { force: true });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：活跃 mainWriter 写主目录期间禁止并发 mergeWorktree，且主目录脏态开隔离 worktree 发出告警", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = freshRepo("wt-mainwriter-merge-guard");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }, { name: "w2", role: "worker" }]);
+	saveTeam(paths, team);
+	const warnings = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => {},
+		onWarning: (msg) => warnings.push(msg),
+	});
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	try {
+		runtime.pool.runTask = async (name) => {
+			if (name === "w1") {
+				entered.resolve();
+				await release.promise;
+				return { status: "done", text: "main done" };
+			}
+			const dirNow = runtime.pool.memberDir(name);
+			if (dirNow) writeFileSync(join(dirNow, "iso.txt"), "isolated work\n");
+			return { status: "done", text: "iso done" };
+		};
+		// 1) w1 单写占住主目录，并在主目录制造一个未提交改动。
+		await runtime.talk("w1", "solo main work");
+		await entered.promise;
+		writeFileSync(join(dir, "wip-main.txt"), "uncommitted main edit\n");
+
+		// 2) w2 走 isolate: true 建隔离 worktree：主目录脏态应触发显式告警，提醒未提交改动未带入。
+		const iso = await runtime.createTask("w2", "isolated work", "boss", undefined, { isolate: true });
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		const deadline = Date.now() + 3000;
+		while (runtime.tracker.get("w2")?.state === "running" && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert(
+			warnings.some((w) => w.includes("wip-main.txt") && w.includes("不包含这些未提交改动")),
+			`主目录脏态切隔离 worktree 应发告警：${JSON.stringify(warnings)}`,
+		);
+
+		// 3) w1 仍在主目录写：此时合并 w2 的隔离 worktree 必须被活跃 mainWriter 守卫拦下。
+		const blockedMerge = runtime.mergeWorktree(iso.taskId);
+		assert(!blockedMerge.ok && blockedMerge.message.includes("w1") && blockedMerge.message.includes("主目录"), `活跃 mainWriter 应拦下合并：${blockedMerge.message}`);
+
+		// 4) 放行 w1 并清理主目录未提交改动后，再合并应成功。
+		release.resolve();
+		await runtime.settlePending(3000);
+		rmSync(join(dir, "wip-main.txt"), { force: true });
+		const okMerge = runtime.mergeWorktree(iso.taskId);
+		assert(okMerge.ok, `mainWriter 收工且主目录干净后应可合并：${okMerge.message}`);
+	} finally {
+		release.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：主目录停在 MERGE_HEAD 冲突态时拒绝新单写任务落入主目录，isolate 任务仍可正常隔离执行", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = freshRepo("wt-merge-head-single-writer");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const notices = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: (msg) => notices.push(msg),
+	});
+	try {
+		// 制造 MERGE_HEAD 冲突态。
+		wt.git(dir, ["checkout", "-q", "-b", "conflict-side"], false);
+		writeFileSync(join(dir, "README.md"), "side\n");
+		wt.git(dir, ["add", "README.md"], false);
+		wt.git(dir, ["commit", "-q", "-m", "side"], false);
+		wt.git(dir, ["checkout", "-q", "main"], false);
+		writeFileSync(join(dir, "README.md"), "main\n");
+		wt.git(dir, ["add", "README.md"], false);
+		wt.git(dir, ["commit", "-q", "-m", "main"], false);
+		wt.git(dir, ["merge", "conflict-side"]);
+		assert(wt.pendingGitState(dir)?.kind === "merge", "前置：主目录应处于 MERGE_HEAD 状态");
+
+		let mainCalls = 0;
+		let isoCalls = 0;
+		runtime.pool.runTask = async (name) => {
+			if (runtime.pool.memberDir(name)) isoCalls++;
+			else mainCalls++;
+			return { status: "done", text: "ok" };
+		};
+
+		// 单写落主目录：必须拒绝，不得执行 runTask。
+		await runtime.talk("w1", "do single write");
+		await runtime.settlePending(3000);
+		assert(mainCalls === 0, "MERGE_HEAD 冲突态下不得放行单写任务落入主目录");
+		assert(
+			notices.some((n) => n.includes("禁止让单写任务落入主目录")),
+			`应向 boss 报告单写被 MERGE_HEAD 拦下：${JSON.stringify(notices)}`,
+		);
+
+		// 显式 isolate: true 任务不受主目录冲突影响，仍可在隔离 worktree 中运行。
+		const iso = await runtime.createTask("w1", "do isolated write", "boss", undefined, { isolate: true });
+		await runtime.settlePending(3000);
+		assert(isoCalls === 1, "isolate 任务应仍在独立 worktree 中执行");
+		if (runtime.worktreeOf(iso.taskId)) runtime.discardWorktree(iso.taskId, { force: true });
+	} finally {
+		wt.git(dir, ["merge", "--abort"]);
+		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

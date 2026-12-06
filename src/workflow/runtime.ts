@@ -162,6 +162,7 @@ export class StewardRuntime {
 	private dispatchBatch: Promise<void> | undefined;
 	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
 	private mainWriter: Promise<void> | undefined;
+	private mainWriterMember: string | undefined;
 	/** 包含排队及正在收尾的任务，用于等待清理。 */
 	private draining = new Set<Promise<void>>();
 	private taskQueues = new Map<string, Promise<void>>();
@@ -287,6 +288,8 @@ export class StewardRuntime {
 			set dispatchBatch(value) { rt.dispatchBatch = value; },
 			get mainWriter() { return rt.mainWriter; },
 			set mainWriter(value) { rt.mainWriter = value; },
+			get mainWriterMember() { return rt.mainWriterMember; },
+			set mainWriterMember(value) { rt.mainWriterMember = value; },
 			get defaultModel() { return rt.defaultModel; },
 			get bossState() { return rt.bossLiveState; },
 			get stopped() { return rt.stopped; },
@@ -2161,7 +2164,7 @@ export class StewardRuntime {
 	}
 
 	mergeWorktree(taskId: string): { ok: boolean; message: string } {
-		const result = this.worktrees.mergeWorktree(taskId);
+		const result = this.worktrees.mergeWorktree(taskId, { mainWriter: this.mainWriterMember });
 		if (result.ok) {
 			try {
 				markFactMerged(this.paths, taskId);

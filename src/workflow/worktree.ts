@@ -1054,7 +1054,40 @@ export function shouldKeepWorktree(ignored: { ok: boolean; files: readonly strin
 	return !ignored.ok || ignored.files.length > 0;
 }
 
-export function mergeWorktree(record: WorktreeRecord): {
+/**
+ * 列出主目录（或任意 checkout）里属于项目代码的未提交改动（排除 `.pi/steward*` / `.steward*` 状态目录）。
+ * 使用 `-z` 输出避免中文/空格路径被 Git 八进制转义；rename 行跳过旧路径仅取目标路径。
+ */
+export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; files: string[]; more: number } {
+	const status = git(root, ["status", "--porcelain", "-z", "--", ...PROJECT_PATHS]);
+	if (!status.ok) return { ok: false, files: [], more: 0 };
+	const raw = status.stdout;
+	if (!raw) return { ok: true, files: [], more: 0 };
+	const parts = raw.split("\0");
+	const found: string[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		const entry = parts[i];
+		if (!entry || entry.length < 4) continue;
+		const code = entry.slice(0, 2);
+		const file = entry.slice(3);
+		// `-z` 模式下 R/C 记录紧随其后多一条原路径字段，跳过以免把旧路径当成额外文件。
+		if (code.includes("R") || code.includes("C")) i += 1;
+		if (file) found.push(file);
+	}
+	return { ok: true, files: found.slice(0, limit), more: Math.max(0, found.length - limit) };
+}
+
+/** 检测目录是否停留在未完成的 Git 操作现场（MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD / unmerged）。 */
+export function pendingGitState(root: string): { kind: PendingState["kind"]; reason: string; conflicting: string[] } | undefined {
+	const state = pendingState(root);
+	if (!state) return undefined;
+	return { kind: state.kind, reason: pendingReason(root, state, false), conflicting: state.conflicting };
+}
+
+export function mergeWorktree(
+	record: WorktreeRecord,
+	options: { /** 默认 false：主目录存在未提交项目改动时先拒绝合并，避免破坏主目录工作区或污染改动归因。 */ allowDirtyMain?: boolean } = {},
+): {
 	ok: boolean;
 	commit?: string;
 	reason?: string;
@@ -1079,6 +1112,21 @@ export function mergeWorktree(record: WorktreeRecord): {
 	const active = currentBranch(record.root);
 	if (active !== record.base) {
 		return { ok: false, reason: `基线是 ${record.base}，主目录当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。` };
+	}
+	if (!options.allowDirtyMain) {
+		const dirty = dirtyProjectFiles(record.root);
+		if (!dirty.ok) {
+			return { ok: false, reason: "读不到主目录工作区状态，为避免破坏未提交改动已中止合并。" };
+		}
+		if (dirty.files.length > 0) {
+			const total = dirty.files.length + dirty.more;
+			const listed = dirty.files.map((file) => `- ${file}`).join("\n");
+			const extra = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
+			return {
+				ok: false,
+				reason: `主目录存在未提交的改动（共 ${total} 个文件），为避免破坏主目录工作区或污染改动归因，已拒绝合并。请先在主目录提交、暂存或清理后再重试：\n${listed}${extra}`,
+			};
+		}
 	}
 	if (!existsSync(record.path)) return { ok: false, reason: `worktree 不见了：${record.path}` };
 	// 隔离目录自己也可能停在一次没做完的 Git 操作上（成员在 worktree 里 merge/rebase 时退出）。

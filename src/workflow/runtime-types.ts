@@ -219,6 +219,7 @@ export interface RuntimeHost {
 	releaseTaskSession: (() => void) | undefined;
 	dispatchBatch: Promise<void> | undefined;
 	mainWriter: Promise<void> | undefined;
+	mainWriterMember: string | undefined;
 	readonly defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	readonly bossState: string;
 	readonly stopped: boolean;

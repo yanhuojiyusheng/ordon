@@ -9,6 +9,7 @@ import type { TaskStore } from "./task-store.js";
 import {
 	acquireWorktreeLock,
 	createWorktree,
+	dirtyProjectFiles,
 	inspectWorktreeValidity,
 	loadWorktrees,
 	mergeStat,
@@ -93,7 +94,7 @@ export class WorktreeCoordinator {
 		verdict: ReturnType<typeof needsIsolation>,
 		existing?: WorktreeRecord,
 		assigner?: string,
-	): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string } {
+	): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string; warning?: string } {
 		const isolate = shouldIsolateTask({ role: team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
 		const repo = existing?.root ?? verdict.repo;
 		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
@@ -103,6 +104,15 @@ export class WorktreeCoordinator {
 		try {
 			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
 			if (existing) projectWorktreeNodeModules(repo, existing.path);
+			let warning: string | undefined;
+			if (!existing) {
+				const dirty = dirtyProjectFiles(repo, 5);
+				if (dirty.ok && dirty.files.length > 0) {
+					const total = dirty.files.length + dirty.more;
+					const preview = dirty.files.join("、") + (dirty.more > 0 ? ` 等共 ${total} 个文件` : "");
+					warning = `注意：主目录有未提交改动（${preview}），任务 ${taskId} 的隔离 worktree 从 HEAD 切出，不包含这些未提交改动；如需基于这些改动开发请先提交。`;
+				}
+			}
 			const ownerDept = team.members[target]?.department ?? "";
 			const record =
 				existing ??
@@ -116,7 +126,13 @@ export class WorktreeCoordinator {
 					...(assigner ? { assigner } : {}),
 				});
 			this.boundWorktrees.set(target, { release, dir: record.path });
-			return { isolation: true, record, lockFile, reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）` };
+			return {
+				isolation: true,
+				record,
+				lockFile,
+				reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）`,
+				...(warning ? { warning } : {}),
+			};
 		} catch (error) {
 			release();
 			throw error;
@@ -218,7 +234,13 @@ export class WorktreeCoordinator {
 		return { ok: true, message: `worktree: ${record.path}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
 	}
 
-	mergeWorktree(taskId: string): { ok: boolean; message: string } {
+	mergeWorktree(taskId: string, options: { mainWriter?: string } = {}): { ok: boolean; message: string } {
+		if (options.mainWriter) {
+			return {
+				ok: false,
+				message: `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`,
+			};
+		}
 		return this.reviewWorktree(taskId, (record) => {
 			const merged = mergeWorktree(record);
 			if (!merged.ok) {

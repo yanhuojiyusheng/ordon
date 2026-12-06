@@ -66,6 +66,7 @@ import {
 	diffWorkingTreeSnapshot,
 	inspectWorktreeValidity,
 	listChangedFiles,
+	pendingGitState,
 	snapshotWorkingTree,
 	type WorkingTreeSnapshot,
 	type WorktreeRecord,
@@ -2958,9 +2959,20 @@ export class TaskController {
 				this.host.worktrees.writers.set(taskId, target);
 				if (existing || (!prior && verdict.isolation)) {
 					isolation = this.host.isolateFor(taskId, target, verdict, existing, pending.assigner ?? "boss");
+					if (isolation.isolation && isolation.warning) {
+						this.host.onWarning(isolation.warning);
+					}
 				} else if (verdict.branch) {
+					const mainPending = pendingGitState(verdict.repo ?? this.host.cwd);
+					if (mainPending) {
+						throw new Error(
+							`主目录处于未完成的 Git 操作现场（${mainPending.kind}），禁止让单写任务落入主目录。请先在主目录解决或中止该操作，或使用 isolate: true 在隔离 worktree 中执行。\n${mainPending.reason}`,
+						);
+					}
+					this.host.mainWriterMember = target;
 					this.host.mainWriter = new Promise<void>((resolve) => {
 						releaseMainWriter = () => {
+							if (this.host.mainWriterMember === target) this.host.mainWriterMember = undefined;
 							this.host.mainWriter = undefined;
 							resolve();
 						};
