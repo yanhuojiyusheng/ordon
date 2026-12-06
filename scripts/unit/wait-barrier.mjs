@@ -6,7 +6,7 @@
  * 断言读取的 `runtime.waitBarriers` 是 `WaitBarrierManager` 实例本身（纯内存只读，可靠且无需改生产 API）。
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,6 +22,7 @@ import {
 } from "./lib/context.mjs";
 
 const { StewardRuntime } = runtimeModule;
+const { bossBufferFile } = await load("project/paths.js");
 const { readHandover } = await load("workflow/handover.js");
 const { readTasks } = await load("workflow/task-journal.js");
 const { readTaskLedger, writeTaskLedger } = await load("workflow/task-store.js");
@@ -1117,5 +1118,91 @@ await check("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("屏障/F7-16：停机/reload 时 boss 屏障已收回执转待投缓冲，重启只重放一次", async () => {
+	// 再次构造一个 runtime（模拟同会话 reload 重建 / 进程重启），只记录 boss 投递。
+	const mkNext = (dir) => {
+		const delivered = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				delivered.push(text);
+				return true;
+			},
+		});
+		return { rt, delivered };
+	};
+
+	// A) reload 路径：`session_shutdown` 只 `takeBossBuffer()` 带走、不投递，同会话重建后只重放一次。
+	const fA = makeRuntime("16a");
+	try {
+		fA.openGate("w1");
+		fA.openGate("w2");
+		const a = await fA.runtime.talk("w1", "改文件 A");
+		const b = await fA.runtime.talk("w2", "改文件 B");
+		fA.runtime.armWaitBarrier("boss", { tasks: [a.taskId, b.taskId], mode: "all" });
+		fA.emit("w1", done(a.taskId, "结论：A 已修好"));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(fA.barrier("boss")?.collected === 1, `前置：首条 done 应进缓冲，实际 ${JSON.stringify(fA.barrier("boss"))}`);
+		assert(fA.bossMsgs.length === 0, `前置：未收齐不得打扰 boss：${JSON.stringify(fA.bossMsgs)}`);
+
+		const handoffBuf = fA.runtime.takeBossBuffer();
+		assert(
+			handoffBuf.length === 1 && handoffBuf[0].text.includes("结论：A 已修好"),
+			`reload 停机应把屏障回执带进待投缓冲：${JSON.stringify(handoffBuf)}`,
+		);
+		assert(!fA.barrier("boss"), "停机后屏障应释放");
+		assert(fA.bossMsgs.length === 0, `停机期间不得投递：${JSON.stringify(fA.bossMsgs)}`);
+		assert(!existsSync(bossBufferFile(fA.paths)), "reload handoff 不落盘（由同会话回灌）");
+
+		const nextA = mkNext(fA.dir);
+		nextA.rt.restoreBossBuffer(handoffBuf);
+		assert(nextA.rt.flushReplayedBoss() === true, "重建后应成功重放");
+		assert(
+			nextA.delivered.length === 1 && nextA.delivered[0].includes("结论：A 已修好") && nextA.delivered[0].split("结论：A 已修好").length === 2,
+			`只投一次原文：${JSON.stringify(nextA.delivered)}`,
+		);
+		assert(nextA.rt.flushReplayedBoss() === false && nextA.delivered.length === 1, `重放队列已空不得重投：${JSON.stringify(nextA.delivered)}`);
+		nextA.rt.stop();
+		await fA.shutdown();
+	} finally {
+		rmSync(fA.dir, { recursive: true, force: true });
+	}
+
+	// B) quit/切团队路径：`persistBossBuffer()` 落盘，重启 hydrate 后只重放一次，投递成功后按 persistedId 清盘。
+	const fB = makeRuntime("16b");
+	try {
+		fB.openGate("w1");
+		fB.openGate("w2");
+		const a = await fB.runtime.talk("w1", "改文件 A");
+		const b = await fB.runtime.talk("w2", "改文件 B");
+		fB.runtime.armWaitBarrier("boss", { tasks: [a.taskId, b.taskId], mode: "all" });
+		fB.emit("w1", done(a.taskId, "结论：A 已修好"));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(fB.barrier("boss")?.collected === 1, "前置：首条 done 应进缓冲");
+		assert(!existsSync(bossBufferFile(fB.paths)), "前置：尚无 boss-buffer.json");
+
+		assert(fB.runtime.persistBossBuffer() === 1, "quit/切团队应把屏障回执落盘为 1 条");
+		assert(
+			existsSync(bossBufferFile(fB.paths)) && readFileSync(bossBufferFile(fB.paths), "utf8").includes("结论：A 已修好"),
+			"落盘应保留回执原文",
+		);
+		assert(fB.bossMsgs.length === 0, `落盘期间不得投递：${JSON.stringify(fB.bossMsgs)}`);
+
+		const nextB = mkNext(fB.dir);
+		assert(existsSync(bossBufferFile(fB.paths)), "构造期不得提前删除 boss-buffer.json");
+		assert(nextB.rt.flushReplayedBoss() === true, "重启后应成功重放");
+		assert(
+			nextB.delivered.length === 1 && nextB.delivered[0].includes("结论：A 已修好") && nextB.delivered[0].split("结论：A 已修好").length === 2,
+			`只投一次原文：${JSON.stringify(nextB.delivered)}`,
+		);
+		assert(nextB.rt.flushReplayedBoss() === false && nextB.delivered.length === 1, "重放队列已空不得重投");
+		assert(!existsSync(bossBufferFile(fB.paths)), "投递成功后应清盘");
+		nextB.rt.stop();
+		await fB.shutdown();
+	} finally {
+		rmSync(fB.dir, { recursive: true, force: true });
 	}
 });

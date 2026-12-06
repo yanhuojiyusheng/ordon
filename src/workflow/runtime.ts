@@ -786,15 +786,8 @@ export class StewardRuntime {
 		// 释放活跃的 waitBarriers，避免暂停期间屏障滞留或吞掉缓冲回执：
 		// - Boss 侧屏障回执同步持久化至 `boss-buffer.json`（保留在内存重放队列中，投递成功后再清盘），防止暂停期间崩溃丢失；
 		// - 成员侧屏障与 follow-up 以 silent 模式静默入库交接簿，绝不在暂停/切团队时唤醒 Boss 或正在暂停的部长。
-		const bossBarrier = this.waitBarriers.release("boss", "interrupted");
-		if (bossBarrier?.collected.length) {
-			const releasedItems: QueuedFollowUp[] = bossBarrier.collected.map((item) => ({
-				text: item.text,
-				kind: "receipt",
-				from: item.from,
-				taskId: item.taskId,
-				department: item.department,
-			}));
+		const releasedItems = this.drainBossBarrierBuffer();
+		if (releasedItems.length > 0) {
 			this.restoreBossBuffer(releasedItems);
 			try {
 				this.writeBossBufferLocked(releasedItems);
@@ -1692,15 +1685,24 @@ export class StewardRuntime {
 		}
 	}
 
-	/**
-	 * 取走 boss 还没投出的原始条目（取后清空）。停机时交给 reload handoff 落盘。
-	 *
-	 * 重放队列里的条目比常规缓冲更早，按时间顺序排在前面。
-	 */
+	/** 暂停或停机前取出屏障已收回执，沿用 Boss 重放队列的标识和确认机制。 */
+	private drainBossBarrierBuffer(): QueuedFollowUp[] {
+		const released = this.waitBarriers.release("boss", "interrupted");
+		return (released?.collected ?? []).map((item) => ({
+			text: item.text,
+			kind: "receipt",
+			from: item.from,
+			taskId: item.taskId,
+			department: item.department,
+			persistedId: randomUUID(),
+		}));
+	}
+
+	/** 取走 Boss 尚未投出的原始条目，供 reload 交接或停机落盘。既有重放队列优先。 */
 	takeBossBuffer(): QueuedFollowUp[] {
 		const replayed = this.replayedBoss;
 		this.replayedBoss = [];
-		return [...replayed, ...this.followUpBatcher.take("boss")];
+		return [...replayed, ...this.drainBossBarrierBuffer(), ...this.followUpBatcher.take("boss")];
 	}
 
 	/** 把 reload handoff 或持久化缓冲带回的条目放进重放队列（按 `persistedId` 去重、顺序不变），等会话重建后的那一次投递。 */
