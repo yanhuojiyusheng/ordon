@@ -2,9 +2,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import {
 	agentFile,
+	bossBufferFile,
 	DEFAULT_TEAM,
 	legacyLogFile,
 	normalizeTeamName,
+	pauseStateFile,
 	resolveTeamName,
 	stewardPaths,
 	teamExists,
@@ -918,6 +920,7 @@ export default function (pi: ExtensionAPI) {
 		live.requestReanchor(sessionKey(ctx));
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		const nextRuntime = ensureRuntime(ctx);
+		restoreSessionPlan(ctx);
 		if (wasInMode) {
 			ui = createStewardUi(nextRuntime);
 			ui.attach();
@@ -1024,12 +1027,23 @@ export default function (pi: ExtensionAPI) {
 			}
 		} else {
 			restoreSessionPlan(ctx);
+			// 冷重启且没有 PlanEntry 时，若磁盘存在未解除的 pause-state.json 或未投出的 boss-buffer.json，
+			// 仍必须初始化 runtime，确保恢复暂停提示、重放缓冲回执以及响应裸「继续」。
+			const coldPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
+			if (!runtime && (existsSync(pauseStateFile(coldPaths)) || existsSync(bossBufferFile(coldPaths)))) {
+				ensureRuntime(ctx);
+			}
 		}
 		const bossModel = bossModelOf(ctx);
 		runtime?.setDefaultModel(bossModel);
 		viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
 		const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
-		if (ctx.hasUI && sessionId && (runtime?.isPaused || (runtime?.hasPausedTasks() ?? readTasks(teamPaths).some((task) => task.sessionId === sessionId)))) {
+		const hasPaused =
+			runtime?.isPaused ||
+			(runtime?.hasPausedTasks() ??
+				(existsSync(pauseStateFile(teamPaths)) ||
+					Boolean(sessionId && readTasks(teamPaths).some((task) => task.sessionId === sessionId))));
+		if (ctx.hasUI && hasPaused) {
 			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
 		}
 		if (runtime) {
@@ -1242,8 +1256,14 @@ export default function (pi: ExtensionAPI) {
 		if (event.source !== "interactive" && event.source !== "rpc") return;
 		if (event.text.trim() === "继续") {
 			const sessionId = savedSessionId(ctx);
-			const plan = readPlanEntry(ctx, resolveSessionTeam(ctx.cwd));
-			const paused = runtime?.isPaused || (runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd))).some((task) => task.sessionId === sessionId)));
+			const teamName = resolveSessionTeam(ctx.cwd);
+			const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, teamName);
+			const plan = readPlanEntry(ctx, teamName);
+			const paused =
+				runtime?.isPaused ||
+				(runtime?.hasPausedTasks() ??
+					(existsSync(pauseStateFile(teamPaths)) ||
+						Boolean(sessionId && readTasks(teamPaths).some((task) => task.sessionId === sessionId))));
 			const bossHasTask = Boolean(plan?.task || plan?.taskId || runtime?.assignedTasksOf("boss").length);
 			if (paused || (!ui?.inMode && bossHasTask)) {
 				try {

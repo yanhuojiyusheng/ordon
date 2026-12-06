@@ -16,6 +16,8 @@ export interface QueuedFollowUp {
 	from?: string;
 	taskId?: string;
 	department?: string;
+	/** 已落盘至 `boss-buffer.json` 时的去重与确认 ID，仅在成功投递后从磁盘摘除。 */
+	persistedId?: string;
 }
 
 export function mergeFollowUpTexts(items: readonly Pick<QueuedFollowUp, "text">[]): string {

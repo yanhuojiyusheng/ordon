@@ -219,6 +219,7 @@ export function appendTaskHistory(
 	let busy: ProjectBusyError | undefined;
 	for (;;) {
 		try {
+			// 外部已有独立自旋重试循环（budgetMs），单次加锁用 timeoutMs: 0 避免与默认 500ms 锁等待叠加翻倍卡顿事件循环。
 			withPathLock(paths, HISTORY_LOCK_FILE, () => {
 				// 建目录也算写盘的一部分：放在锁内 + try 内，父路径不可建（ENOTDIR/EACCES）时才走
 				// 下面的「先告警再抛」分支，而不是在锁外先抛、被调用点的静默 catch 吞掉。
@@ -226,7 +227,7 @@ export function appendTaskHistory(
 				mkdirSync(dirname(paths.taskHistory), { recursive: true });
 				appendFileSync(paths.taskHistory, fileEndsWithNewline(paths.taskHistory) ? line : `\n${line}`, "utf8");
 				compactTaskHistory(paths);
-			});
+			}, { timeoutMs: 0 });
 			return;
 		} catch (error) {
 			if (!(error instanceof ProjectBusyError)) {

@@ -323,6 +323,8 @@ export interface RuntimeHost {
 	/** 取出重放队列（供 `flushFollowUps` 合并投递）；失败时用 `restoreReplayedBoss` 原序回填。 */
 	takeReplayedBoss(): QueuedFollowUp[];
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void;
+	/** 确认已成功投递给 Boss 的缓冲条目，并从持久化 `boss-buffer.json` 中原子摘除对应记录。 */
+	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void;
 	announceToBoss(text: string, urgent?: boolean): void;
 	deliverReceipt(
 		route: string,
@@ -339,9 +341,9 @@ export interface RuntimeHost {
 		item: QueuedFollowUp,
 	): void;
 	flushFollowUps(owner: string): boolean;
-	handoverWaitBarrier(owner: string, department: string | undefined): void;
+	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void;
 	deliverHandover(department: string): Promise<number>;
-	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">): void;
+	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">, options?: { silent?: boolean }): void;
 	/** 记录 `from` 向 `target` 发出了等待回复的对话/阻塞上报，同时解除 `target` 对 `from` 的等待期待。 */
 	noteAwaitingReply(from: string, target: string): void;
 	/** 标记对 `target` 的 `talk` 投递正在进行中，避免 IPC 窗口期被误判为孤立空等。 */

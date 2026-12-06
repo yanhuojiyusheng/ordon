@@ -570,6 +570,16 @@ export function agentFile(paths: StewardPaths, name: string): string {
 	return join(paths.agents, `${name}.md`);
 }
 
+/** 团队暂停态持久化文件路径（`.pi/steward/.../pause-state.json`）。 */
+export function pauseStateFile(paths: Pick<StewardPaths, "root">): string {
+	return join(paths.root, "pause-state.json");
+}
+
+/** Boss 待投缓冲持久化文件路径（`.pi/steward/.../boss-buffer.json`）。 */
+export function bossBufferFile(paths: Pick<StewardPaths, "root">): string {
+	return join(paths.root, "boss-buffer.json");
+}
+
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** 校验成员/任务名，防止路径穿越。 */

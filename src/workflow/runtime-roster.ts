@@ -735,13 +735,33 @@ export class RosterController {
 		);
 	}
 
-	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">): void {
+	queueHandover(
+		department: string | undefined,
+		item: Omit<HandoverItem, "id" | "at">,
+		options?: { silent?: boolean },
+	): void {
 		if (this.host.closing || this.host.stopped) return;
+		const silent = options?.silent === true;
 		let saved: ReturnType<typeof pushHandover>;
 		try {
 			saved = department ? pushHandover(this.host.paths, department, item) : undefined;
 		} catch (error) {
+			if (silent) {
+				this.host.restoreReplayedBoss([
+					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department },
+				]);
+				return;
+			}
 			this.host.announceToBoss(`${item.text}\n\n[交接] 「${department}」的交接框暂时打不开（${(error as Error).message}），这条消息先交给你处理。`);
+			return;
+		}
+		if (silent) {
+			// 暂停或切团队期间静默入库：绝不唤醒 Boss（防串团队泄漏），也绝不立刻 deliverHandover 唤醒正在暂停的部长。
+			if (!saved) {
+				this.host.restoreReplayedBoss([
+					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department },
+				]);
+			}
 			return;
 		}
 		this.host.emitViz({

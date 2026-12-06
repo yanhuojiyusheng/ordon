@@ -1,9 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, notesFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -369,14 +369,15 @@ export class StewardRuntime {
 			deliverBossDirect: (text, urgent) => rt.delivery.deliverBossDirect(text, urgent),
 			takeReplayedBoss: () => rt.takeReplayedBoss(),
 			restoreReplayedBoss: (items) => rt.restoreReplayedBoss(items),
+			acknowledgePersistedBossBuffer: (items) => rt.acknowledgePersistedBossBuffer(items),
 			announceToBoss: (text, urgent) => rt.announceToBoss(text, urgent),
 			deliverReceipt: (route, text, meta) => rt.deliverReceipt(route, text, meta),
 			deliverMemberDirect: (route, text, meta) => rt.delivery.deliverMemberDirect(route, text, meta),
 			deliverSuperiorFollowUp: (owner, item) => rt.delivery.deliverSuperiorFollowUp(owner, item),
 			flushFollowUps: (owner) => rt.flushFollowUps(owner),
-			handoverWaitBarrier: (owner, dept) => rt.delivery.handoverWaitBarrier(owner, dept),
+			handoverWaitBarrier: (owner, dept, options) => rt.delivery.handoverWaitBarrier(owner, dept, options),
 			deliverHandover: (dept) => rt.roster.deliverHandover(dept),
-			queueHandover: (dept, item) => rt.roster.queueHandover(dept, item),
+			queueHandover: (dept, item, options) => rt.roster.queueHandover(dept, item, options),
 			noteAwaitingReply: (from, target) => rt.noteAwaitingReply(from, target),
 			markTalkDeliveryInFlight: (target, active) => rt.markTalkDeliveryInFlight(target, active),
 			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
@@ -782,23 +783,29 @@ export class StewardRuntime {
 		this.pausedTasks = [...merged.values()];
 		this.pausedTalkMembers = talkOnlyMembers;
 
-		// 释放活跃的 waitBarriers，避免暂停期间屏障滞留或吞掉缓冲回执。
+		// 释放活跃的 waitBarriers，避免暂停期间屏障滞留或吞掉缓冲回执：
+		// - Boss 侧屏障回执同步持久化至 `boss-buffer.json`（保留在内存重放队列中，投递成功后再清盘），防止暂停期间崩溃丢失；
+		// - 成员侧屏障与 follow-up 以 silent 模式静默入库交接簿，绝不在暂停/切团队时唤醒 Boss 或正在暂停的部长。
 		const bossBarrier = this.waitBarriers.release("boss", "interrupted");
 		if (bossBarrier?.collected.length) {
-			for (const item of bossBarrier.collected) {
-				this.replayedBoss.push({
-					text: item.text,
-					kind: "receipt",
-					from: item.from,
-					taskId: item.taskId,
-					department: item.department,
-				});
+			const releasedItems: QueuedFollowUp[] = bossBarrier.collected.map((item) => ({
+				text: item.text,
+				kind: "receipt",
+				from: item.from,
+				taskId: item.taskId,
+				department: item.department,
+			}));
+			this.restoreBossBuffer(releasedItems);
+			try {
+				this.writeBossBufferLocked(releasedItems);
+			} catch {
+				// 落盘失败时条目仍在 replayedBoss 内存队列中。
 			}
 		}
 		for (const owner of Object.keys(this.team.members)) {
 			if (owner === "boss") continue;
-			if (this.waitBarriers.has(owner)) {
-				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department);
+			if (this.waitBarriers.has(owner) || this.followUpBatcher.has(owner)) {
+				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department, { silent: true });
 			}
 		}
 		this.persistPauseState();
@@ -1108,7 +1115,7 @@ export class StewardRuntime {
 		for (const name of exact.keys()) {
 			if (hit(name, this.retryMembers.get(name))) this.retryMembers.delete(name);
 		}
-		if (this.paused || existsSync(this.pauseStateFile())) {
+		if (this.paused || existsSync(pauseStateFile(this.paths))) {
 			this.persistPauseState();
 		}
 	}
@@ -1514,29 +1521,23 @@ export class StewardRuntime {
 		return this.delivery.flushFollowUps(owner);
 	}
 
-	private pauseStateFile(): string {
-		return join(this.paths.root, "pause-state.json");
-	}
-
-	private bossBufferFile(): string {
-		return join(this.paths.root, "boss-buffer.json");
-	}
-
-	/** 原子持久化当前团队的暂停态（跨 /reload 与重启保持暂停与 talk-only 成员名单）。 */
+	/** 原子持久化当前团队的暂停态（跨 /reload 与重启保持暂停与 talk-only 成员名单），全程持状态锁防并发覆盖。 */
 	private persistPauseState(): void {
-		const file = this.pauseStateFile();
+		const file = pauseStateFile(this.paths);
 		try {
-			if (!this.paused && this.pausedTasks.length === 0 && this.pausedTalkMembers.length === 0) {
-				rmSync(file, { force: true });
-				return;
-			}
-			writeJsonAtomic(file, {
-				version: 1,
-				paused: this.paused,
-				...(this.pausedReason ? { reason: this.pausedReason } : {}),
-				tasks: this.pausedTasks,
-				talkMembers: this.pausedTalkMembers,
-				updatedAt: Date.now(),
+			withStateLock(this.paths, () => {
+				if (!this.paused && this.pausedTasks.length === 0 && this.pausedTalkMembers.length === 0) {
+					rmSync(file, { force: true });
+					return;
+				}
+				writeJsonAtomic(file, {
+					version: 1,
+					paused: this.paused,
+					...(this.pausedReason ? { reason: this.pausedReason } : {}),
+					tasks: this.pausedTasks,
+					talkMembers: this.pausedTalkMembers,
+					updatedAt: Date.now(),
+				});
 			});
 		} catch {
 			// 暂停态落盘失败不阻断内存暂停/恢复流程。
@@ -1545,7 +1546,7 @@ export class StewardRuntime {
 
 	/** 启动/重载时恢复本团队未解除的暂停态。 */
 	private loadPauseState(): void {
-		const file = this.pauseStateFile();
+		const file = pauseStateFile(this.paths);
 		if (!existsSync(file)) return;
 		try {
 			const raw = JSON.parse(readFileSync(file, "utf8")) as {
@@ -1579,18 +1580,46 @@ export class StewardRuntime {
 		}
 	}
 
+	/** 在状态锁保护下将 Boss 待投条目去重追加至 `boss-buffer.json`（每条分配稳定 `persistedId`）。 */
+	private writeBossBufferLocked(items: QueuedFollowUp[]): number {
+		if (items.length === 0) return 0;
+		const file = bossBufferFile(this.paths);
+		return withStateLock(this.paths, () => {
+			let existing: QueuedFollowUp[] = [];
+			if (existsSync(file)) {
+				try {
+					const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+					if (parsed?.version === 1 && Array.isArray(parsed.items)) {
+						existing = parsed.items.filter((i) => i && typeof i.text === "string" && i.text.trim().length > 0);
+					}
+				} catch {
+					existing = [];
+				}
+			}
+			const existingIds = new Set<string>();
+			for (const entry of existing) {
+				if (!entry.persistedId) entry.persistedId = randomUUID();
+				existingIds.add(entry.persistedId);
+			}
+			let added = 0;
+			for (const item of items) {
+				if (!item.persistedId) item.persistedId = randomUUID();
+				if (existingIds.has(item.persistedId)) continue;
+				existingIds.add(item.persistedId);
+				existing.push({ ...item });
+				added++;
+			}
+			writeJsonAtomic(file, { version: 1, items: existing, updatedAt: Date.now() });
+			return added;
+		});
+	}
+
 	/** 切团队或非 reload 停机退出前把尚未投出的 boss 缓冲回执落盘至当前团队目录，避免静默丢失。 */
 	persistBossBuffer(): number {
 		const items = this.takeBossBuffer();
 		if (items.length === 0) return 0;
-		const file = this.bossBufferFile();
 		try {
-			let existing: QueuedFollowUp[] = [];
-			if (existsSync(file)) {
-				const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
-				if (parsed?.version === 1 && Array.isArray(parsed.items)) existing = parsed.items;
-			}
-			writeJsonAtomic(file, { version: 1, items: [...existing, ...items], updatedAt: Date.now() });
+			this.writeBossBufferLocked(items);
 			return items.length;
 		} catch {
 			// 落盘失败时回填内存，不吞掉消息。
@@ -1599,19 +1628,67 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 启动/切回团队时加载先前持久化的 boss 待投缓冲，并清理磁盘文件。 */
+	/**
+	 * 启动/切回团队时加载先前持久化的 boss 待投缓冲。
+	 *
+	 * 刻意不在构造期删除 `boss-buffer.json`：若构造后尚未成功投递即崩溃退出，磁盘缓冲依然完好；
+	 * 仅在 `flushFollowUps("boss")` 真实投递成功后通过 `acknowledgePersistedBossBuffer` 按 `persistedId` 原子摘除。
+	 */
 	private hydratePersistedBossBuffer(): void {
-		const file = this.bossBufferFile();
+		const file = bossBufferFile(this.paths);
 		if (!existsSync(file)) return;
 		try {
-			const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
-			rmSync(file, { force: true });
-			if (parsed?.version === 1 && Array.isArray(parsed.items) && parsed.items.length > 0) {
+			const loaded = withStateLock(this.paths, () => {
+				if (!existsSync(file)) return [] as QueuedFollowUp[];
+				const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+				if (parsed?.version !== 1 || !Array.isArray(parsed.items) || parsed.items.length === 0) {
+					return [] as QueuedFollowUp[];
+				}
 				const valid = parsed.items.filter((i) => i && typeof i.text === "string" && i.text.trim().length > 0);
-				if (valid.length > 0) this.restoreBossBuffer(valid);
-			}
+				let needsIdUpgrade = false;
+				for (const item of valid) {
+					if (!item.persistedId) {
+						item.persistedId = randomUUID();
+						needsIdUpgrade = true;
+					}
+				}
+				if (needsIdUpgrade) {
+					writeJsonAtomic(file, { version: 1, items: valid, updatedAt: Date.now() });
+				}
+				return valid;
+			});
+			if (loaded.length > 0) this.restoreBossBuffer(loaded);
 		} catch {
 			// 缓冲文件损坏不阻断启动。
+		}
+	}
+
+	/** 投递给 Boss 成功后，在状态锁内按 `persistedId` 精准清理 `boss-buffer.json`（保留并发追加的未投条目）。 */
+	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void {
+		const ackIds = new Set<string>();
+		for (const item of items) {
+			if (item.persistedId) ackIds.add(item.persistedId);
+		}
+		if (ackIds.size === 0) return;
+		const file = bossBufferFile(this.paths);
+		if (!existsSync(file)) return;
+		try {
+			withStateLock(this.paths, () => {
+				if (!existsSync(file)) return;
+				const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+				if (parsed?.version !== 1 || !Array.isArray(parsed.items)) {
+					rmSync(file, { force: true });
+					return;
+				}
+				const remaining = parsed.items.filter((i) => !(i?.persistedId && ackIds.has(i.persistedId)));
+				if (remaining.length === 0) {
+					rmSync(file, { force: true });
+				} else {
+					writeJsonAtomic(file, { version: 1, items: remaining, updatedAt: Date.now() });
+				}
+			});
+		} catch {
+			// 清理失败不影响已送达的消息。
 		}
 	}
 
@@ -1626,9 +1703,17 @@ export class StewardRuntime {
 		return [...replayed, ...this.followUpBatcher.take("boss")];
 	}
 
-	/** 把 reload handoff 带回的条目放进重放队列（顺序不变），等会话重建后的那一次投递。 */
+	/** 把 reload handoff 或持久化缓冲带回的条目放进重放队列（按 `persistedId` 去重、顺序不变），等会话重建后的那一次投递。 */
 	restoreBossBuffer(items: readonly QueuedFollowUp[]): void {
-		this.replayedBoss = [...this.replayedBoss, ...items];
+		const seenIds = new Set<string>();
+		for (const existing of this.replayedBoss) {
+			if (existing.persistedId) seenIds.add(existing.persistedId);
+		}
+		for (const item of items) {
+			if (item.persistedId && seenIds.has(item.persistedId)) continue;
+			if (item.persistedId) seenIds.add(item.persistedId);
+			this.replayedBoss.push(item);
+		}
 	}
 
 	/** 重放队列的取出与回填；投递语义在 `DeliveryController.flushFollowUps` 里统一处理。 */
@@ -1639,7 +1724,7 @@ export class StewardRuntime {
 	}
 
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void {
-		this.replayedBoss = [...this.replayedBoss, ...items];
+		this.restoreBossBuffer(items);
 	}
 
 	/** 会话重建后的一次重放投递：与常规 flush 同一套语义（合并、失败回填、成功清队）。 */

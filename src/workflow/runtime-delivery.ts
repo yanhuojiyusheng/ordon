@@ -139,7 +139,8 @@ export class DeliveryController {
 			const replayed = this.host.takeReplayedBoss();
 			const flushed = this.host.followUpBatcher.flush("boss");
 			if (replayed.length === 0 && !flushed) return false;
-			const payload = mergeFollowUpTexts([...replayed, ...(flushed?.items ?? [])]);
+			const deliveredItems = [...replayed, ...(flushed?.items ?? [])];
+			const payload = mergeFollowUpTexts(deliveredItems);
 			// `deliverToBoss` 明确返回 false 才说明前台已不可达：此时两条来源都要按原序回填，
 			// 否则出队的条目彻底丢失（旧实现无条件 return true 正是这个坑）。
 			if (this.host.options.deliverToBoss(payload, "queue") === false) {
@@ -148,6 +149,7 @@ export class DeliveryController {
 				if (flushed) for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry, { allowSteer: false });
 				return false;
 			}
+			this.host.acknowledgePersistedBossBuffer(deliveredItems);
 			return true;
 		}
 		const flushed = this.host.followUpBatcher.flush(owner);
@@ -316,27 +318,35 @@ export class DeliveryController {
 		return lines.join("\n");
 	}
 
-	handoverWaitBarrier(owner: string, department: string | undefined): void {
+	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void {
 		const released = this.host.waitBarriers.release(owner, "interrupted");
 		if (released?.collected.length) {
 			for (const item of released.collected) {
-				this.host.queueHandover(item.department ?? department, {
-					kind: "receipt",
+				this.host.queueHandover(
+					item.department ?? department,
+					{
+						kind: "receipt",
+						from: item.from ?? "?",
+						to: owner,
+						taskId: item.taskId,
+						text: item.text,
+					},
+					options,
+				);
+			}
+		}
+		for (const item of this.host.followUpBatcher.take(owner)) {
+			this.host.queueHandover(
+				item.department ?? department,
+				{
+					kind: item.kind ?? "receipt",
 					from: item.from ?? "?",
 					to: owner,
 					taskId: item.taskId,
 					text: item.text,
-				});
-			}
-		}
-		for (const item of this.host.followUpBatcher.take(owner)) {
-			this.host.queueHandover(item.department ?? department, {
-				kind: item.kind ?? "receipt",
-				from: item.from ?? "?",
-				to: owner,
-				taskId: item.taskId,
-				text: item.text,
-			});
+				},
+				options,
+			);
 		}
 	}
 
@@ -411,10 +421,12 @@ export class DeliveryController {
 		// 才重定向到该部门现任部长或交接簿，绝不影响发给普通在岗/暂停成员自身的直投消息。
 		if (department && meta.taskId && recipient) {
 			const deptRec = departmentBy(team, department);
-			const stillDeptManager = Boolean(
-				deptRec && deptRec.manager === route && recipient.role === "manager" && departmentOf(recipient) === department,
+			const lostDeptManagerSeat = Boolean(
+				recipient.role !== "manager" ||
+					departmentOf(recipient) !== department ||
+					(deptRec?.manager && deptRec.manager !== route),
 			);
-			if (!stillDeptManager && deptRec) {
+			if (lostDeptManagerSeat && deptRec) {
 				const rec = this.host.assignedTasks.get(meta.taskId);
 				const isFormerDeptAssigner = Boolean(rec && rec.assigner === route && rec.assignerDepartment === department);
 				if (isFormerDeptAssigner) {

@@ -1,7 +1,9 @@
 import {
+	existsSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	tmpdir,
@@ -13,6 +15,7 @@ import {
 	assert,
 	check,
 	hireMembers,
+	load,
 	loadTeam,
 	root,
 	runtimeModule,
@@ -73,4 +76,212 @@ await check("H5：没有可接活的成员时，用户的话退回 boss（不扔
 	assert(w1State.includes("帮我看一下 README") && w1State.includes("核对文档链接"), `两条任务均应出现在成员状态块 [TASKS]：${w1State}`);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("P1 回归：boss-buffer 仅投递成功后清盘防崩溃丢件、reload 不重投、pause 静默交接不唤醒 Boss", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { bossBufferFile } = await load("project/paths.js");
+	const { readHandover } = await load("workflow/handover.js");
+	const { appendTaskHistory } = await load("workflow/task-history.js");
+	const { withPathLock } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-buffer-pause-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		// 1) persistBossBuffer 落盘后，构造新 runtime 不得提前删盘；投递失败留盘；reload 合并不重投；成功投递后清盘
+		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		rt1.restoreBossBuffer([{ text: "回执 A", kind: "receipt", from: "w1", taskId: "t-a" }]);
+		assert(rt1.persistBossBuffer() === 1, "应落盘 1 条 boss 缓冲");
+		rt1.stop();
+		const bufPath = bossBufferFile(paths);
+		assert(existsSync(bufPath), "boss-buffer.json 应已落盘");
+
+		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		assert(existsSync(bufPath), "构造期加载缓冲不得提前删除 boss-buffer.json（防崩溃丢件）");
+		assert(rt2.flushReplayedBoss() === false, "deliverToBoss 返回 false 时投递失败");
+		assert(existsSync(bufPath), "投递失败后 boss-buffer.json 必须仍在盘上");
+		const handoffBuf = rt2.takeBossBuffer();
+		rt2.stop();
+
+		const delivered = [];
+		const rt3 = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				delivered.push(text);
+				return true;
+			},
+		});
+		// 模拟 reload：rt3 已从盘加载 + restoreBossBuffer 收到 handoff 同批条目，按 persistedId 去重只投一次
+		rt3.restoreBossBuffer([...handoffBuf, { text: "回执 B", kind: "receipt", from: "w1", taskId: "t-b" }]);
+		assert(rt3.flushReplayedBoss() === true, "投递应成功");
+		assert(delivered.length === 1 && delivered[0].includes("回执 A") && delivered[0].includes("回执 B"), `应合并投递一次：${JSON.stringify(delivered)}`);
+		assert(delivered[0].indexOf("回执 A") === delivered[0].lastIndexOf("回执 A"), `回执 A 不得重复投递：${delivered[0]}`);
+		assert(!existsSync(bufPath), "成功投递后应清除已确认的 boss-buffer.json");
+		rt3.stop();
+
+		// 2) pauseWork：boss 屏障缓冲同步落盘至 boss-buffer.json；成员屏障静默入库交接簿，绝不调用 deliverToBoss 或唤醒部长
+		const bossCalls = [];
+		const memberInserts = [];
+		const rt4 = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				bossCalls.push(text);
+				return true;
+			},
+		});
+		rt4.pool.abort = async () => {};
+		rt4.pool.insert = async (who, text) => {
+			memberInserts.push({ who, text });
+		};
+		rt4.tracker.begin("m1");
+		rt4.waitBarriers.arm("boss", ["t-b1", "t-b2"]);
+		rt4.waitBarriers.intercept("boss", { taskId: "t-b1", from: "w1", text: "boss 屏障回执" });
+		rt4.waitBarriers.arm("m1", ["t-m1", "t-m2"]);
+		rt4.waitBarriers.intercept("m1", { taskId: "t-m1", from: "w1", department: "core", text: "部长屏障回执" });
+		const paused = await rt4.pauseWork("切队暂停");
+		assert(paused.ok, `pauseWork 应成功：${paused.message}`);
+		assert(bossCalls.length === 0, `pauseWork 静默交接不得唤醒 Boss（防切团队泄漏）：${JSON.stringify(bossCalls)}`);
+		assert(memberInserts.length === 0, `pauseWork 静默交接不得唤醒暂停中的部长：${JSON.stringify(memberInserts)}`);
+		assert(existsSync(bufPath) && readFileSync(bufPath, "utf8").includes("boss 屏障回执"), "boss 屏障释放回执应同步落盘至 boss-buffer.json");
+		assert(readHandover(paths, "core").some((h) => h.text.includes("部长屏障回执")), "成员屏障回执应静默存入交接簿");
+		rt4.stop();
+
+		// 3) task-history.ts：外部持锁时 appendTaskHistory 不受默认 500ms 锁超时叠加影响
+		let elapsed = 0;
+		withPathLock(paths, "task-history.lock", () => {
+			const t0 = Date.now();
+			try {
+				appendTaskHistory(
+					paths,
+					{
+						version: 1,
+						taskId: "t-lock-budget",
+						assigner: "boss",
+						assignerLabel: "boss",
+						target: "w1",
+						targetLabel: "阿一",
+						department: "core",
+						text: "test",
+						outcome: "done",
+						createdAt: t0,
+						finishedAt: t0,
+						durationMs: 0,
+						closedBy: "boss",
+						closedByLabel: "boss",
+					},
+					{ retryBudgetMs: 30, retryIntervalMs: 10 },
+				);
+			} catch {
+				// 预期超时抛 ProjectBusyError
+			}
+			elapsed = Date.now() - t0;
+		});
+		assert(elapsed < 350, `appendTaskHistory 单次加锁应传 timeoutMs: 0，避免与外层重试叠加（耗时 ${elapsed}ms）`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("P1 回归：冷重启无 PlanEntry 时仍加载 pause-state/boss-buffer 并响应「继续」；switchTeam 恢复目标团队 PlanEntry", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const { bossBufferFile, createTeamDir, pauseStateFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-cold-switch-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		createTeamDir(dir, "alpha");
+		const alphaPaths = stewardPaths(dir, "alpha");
+		const alphaTeam = loadTeam(alphaPaths);
+		hireMembers(alphaTeam, alphaPaths, [{ name: "a1", codename: "甲一", role: "worker", department: "ops" }]);
+		saveTeam(alphaPaths, alphaTeam);
+
+		// 写入暂停态与未投出的 boss-buffer（磁盘无 PlanEntry、无 tasks.json）
+		writeFileSync(
+			pauseStateFile(paths),
+			JSON.stringify({ version: 1, paused: true, reason: "重启前暂停", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+		);
+		writeFileSync(
+			bossBufferFile(paths),
+			JSON.stringify({ version: 1, items: [{ text: "冷重启待投回执", kind: "receipt", persistedId: "cold-1" }], updatedAt: Date.now() }),
+		);
+
+		const handlers = new Map();
+		const commands = new Map();
+		const tools = new Map();
+		const sentUser = [];
+		const notifies = [];
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => commands.set(name, def),
+			registerTool: (def) => tools.set(def.name, def),
+			appendEntry: () => {},
+			sendUserMessage: (text) => {
+				sentUser.push(text);
+			},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(pi);
+
+		const branchEntries = [
+			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "default", task: "默认团队目标" } },
+			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "alpha", task: "Alpha 团队目标" } },
+		];
+		const ctxCold = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: (msg, level) => notifies.push({ msg, level }),
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-cold-1",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		};
+
+		// 1) 无 PlanEntry 冷重启 session_start：应初始化 runtime、提示有暂停任务，并在微任务刷出 boss-buffer.json
+		await handlers.get("session_start")({ reason: "startup" }, ctxCold);
+		await new Promise((r) => setTimeout(r, 20));
+		assert(notifies.some((n) => n.msg.includes("暂停的任务")), `无 PlanEntry 冷重启也应提示暂停状态：${JSON.stringify(notifies)}`);
+		assert(sentUser.some((s) => s.includes("冷重启待投回执")), `无 PlanEntry 冷重启也应重放 boss-buffer.json：${JSON.stringify(sentUser)}`);
+
+		// 2) 输入裸「继续」应识别纯 talk 暂停态并走恢复分支（返回 transform）
+		const resumed = await handlers.get("input")({ source: "interactive", text: "继续" }, ctxCold);
+		assert(resumed?.action === "transform", `无 PlanEntry/tasks.json 的纯 talk 暂停态输入「继续」应恢复：${JSON.stringify(resumed)}`);
+
+		// 3) switchTeam 切到 alpha 后应自动恢复 alpha 的 PlanEntry（通过 get_task 验证当前目标已恢复）
+		const ctxBranch = {
+			...ctxCold,
+			sessionManager: {
+				getSessionId: () => "sess-cold-1",
+				getEntries: () => branchEntries,
+				getBranch: () => branchEntries,
+			},
+		};
+		notifies.length = 0;
+		await commands.get("steward").handler("team switch alpha", ctxBranch);
+		const alphaTasks = await tools.get("get_task").execute("gt-1", {}, undefined, undefined, ctxBranch);
+		assert(
+			alphaTasks.content[0].text.includes("Alpha 团队目标"),
+			`switchTeam 后应恢复目标团队 alpha 的 PlanEntry：${alphaTasks.content[0].text}`,
+		);
+
+		await handlers.get("session_shutdown")({ reason: "exit" }, ctxBranch);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
