@@ -1,6 +1,6 @@
 import { reviveDepartment, TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
-import type { Department, Member, Role, Team } from "./types.js";
+import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.js";
 
 /**
  * 部门：谁在哪个口子上干活、归谁管。
@@ -88,6 +88,186 @@ export function departmentBy(team: Team, name: string): Department | undefined {
 	return team.departments.find((d) => d.name === name);
 }
 
+/** 返回部门的有效父部门名（一级部门或父部门不存在时返回 undefined）。 */
+export function parentOf(team: Team, deptName: string): string | undefined {
+	const dept = departmentBy(team, deptName);
+	const parent = dept?.parent?.trim();
+	if (!parent || parent === deptName) return undefined;
+	return departmentBy(team, parent) ? parent : undefined;
+}
+
+/** 计算部门嵌套深度：一级部门 = 1，二级子部门 = 2，不存在 = 0（防环保护）。 */
+export function departmentDepth(team: Team, deptName: string): number {
+	if (!departmentBy(team, deptName)) return 0;
+	let depth = 1;
+	const seen = new Set<string>([deptName]);
+	let cur = parentOf(team, deptName);
+	while (cur && !seen.has(cur)) {
+		seen.add(cur);
+		depth += 1;
+		cur = parentOf(team, cur);
+	}
+	return depth;
+}
+
+/** 列出指定父部门下的直接子部门（`parentName` 为空时返回所有一级部门），按名称排序。 */
+export function childDepartments(team: Team, parentName?: string): Department[] {
+	const targetParent = (parentName ?? "").trim();
+	return team.departments
+		.filter((d) => (parentOf(team, d.name) ?? "") === targetParent)
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** 判断 `candidate` 是否是 `ancestor` 的严格子孙部门（防环保护）。 */
+export function isDescendantDepartment(team: Team, candidate: string, ancestor: string): boolean {
+	if (!candidate || !ancestor || candidate === ancestor) return false;
+	const seen = new Set<string>([candidate]);
+	let cur = parentOf(team, candidate);
+	while (cur && !seen.has(cur)) {
+		if (cur === ancestor) return true;
+		seen.add(cur);
+		cur = parentOf(team, cur);
+	}
+	return false;
+}
+
+/** 判断 `candidate` 是否等于 `deptName` 或其直接子部门（两级管理范围）。 */
+export function isSameOrDirectChildDepartment(team: Team, candidate: string, deptName: string): boolean {
+	if (!candidate || !deptName) return false;
+	return candidate === deptName || parentOf(team, candidate) === deptName;
+}
+
+/** 返回 `deptName` 从直属父部门一路到一级根部门的祖先列表（不含自身，防环）。 */
+export function departmentAncestors(team: Team, deptName: string): Department[] {
+	const out: Department[] = [];
+	const seen = new Set<string>([deptName]);
+	let cur = parentOf(team, deptName);
+	while (cur && !seen.has(cur)) {
+		seen.add(cur);
+		const dept = departmentBy(team, cur);
+		if (!dept) break;
+		out.push(dept);
+		cur = parentOf(team, cur);
+	}
+	return out;
+}
+
+/** 按部门树前序遍历输出全部部门（供人类 UI 缩进展示，保证同一父部下的子部门紧随其后）。 */
+export function departmentTreeOrder(team: Team): Array<{ dept: Department; depth: number; path: string[] }> {
+	const out: Array<{ dept: Department; depth: number; path: string[] }> = [];
+	const visited = new Set<string>();
+	const visit = (parentName: string | undefined, depth: number, prefix: string[]): void => {
+		for (const dept of childDepartments(team, parentName)) {
+			if (visited.has(dept.name)) continue;
+			visited.add(dept.name);
+			const path = [...prefix, dept.name];
+			out.push({ dept, depth, path });
+			visit(dept.name, depth + 1, path);
+		}
+	};
+	visit(undefined, 1, []);
+	// 兜底：若有异常未挂到树上的孤立部门，仍补在尾部保证不丢人。
+	for (const dept of team.departments) {
+		if (!visited.has(dept.name)) {
+			visited.add(dept.name);
+			out.push({ dept, depth: 1, path: [dept.name] });
+		}
+	}
+	return out;
+}
+
+/**
+ * 返回指定领导（`"boss"` 或现任部门部长）的**第一级直属下属**：
+ * - `boss`：未进部门的直属成员 + 所有一级部门现任部长；
+ * - `部门 D 的现任部长`：D 内非部长直属成员 + D 下所有直接子部门的现任部长；
+ * - 其他角色：空数组。
+ */
+export function directReportsOf(team: Team, leaderName: string): Member[] {
+	if (leaderName === "boss") {
+		const directStaff = Object.values(team.members).filter((m) => !departmentOf(m));
+		const l1Managers = childDepartments(team, undefined)
+			.map((d) => (d.manager ? team.members[d.manager] : undefined))
+			.filter((m): m is Member => Boolean(m && m.role === "manager" && departmentOf(m) === dManagerDept(team, m)));
+		return dedupeSortMembers([...directStaff, ...l1Managers]);
+	}
+	const leader = team.members[leaderName];
+	if (!leader || leader.role !== "manager") return [];
+	const deptName = departmentOf(leader);
+	const dept = departmentBy(team, deptName);
+	if (!dept || dept.manager !== leader.name) return [];
+	const ownStaff = membersOf(team, deptName).filter((m) => m.name !== leader.name);
+	const childManagers = childDepartments(team, deptName)
+		.map((child) => (child.manager ? team.members[child.manager] : undefined))
+		.filter((m): m is Member => Boolean(m && m.role === "manager" && departmentOf(m) === dManagerDept(team, m)));
+	return dedupeSortMembers([...ownStaff, ...childManagers]);
+}
+
+function dManagerDept(team: Team, member: Member): string {
+	const dept = departmentOf(member);
+	return departmentBy(team, dept)?.manager === member.name ? dept : "";
+}
+
+function dedupeSortMembers(list: readonly Member[]): Member[] {
+	const byName = new Map<string, Member>();
+	for (const m of list) byName.set(m.name, m);
+	return [...byName.values()].sort((a, b) => {
+		const rankA = a.role === "manager" ? 0 : 1;
+		const rankB = b.role === "manager" ? 0 : 1;
+		return rankA - rankB || a.name.localeCompare(b.name);
+	});
+}
+
+/**
+ * 返回成员的**直线上级部门链**（从直属上级部门一路向上到一级部门，不含 `boss` 本身）：
+ * - 普通成员：从本部门开始向上（本部门部长 → 父部门部长 → …）；
+ * - 现任部长：从父部门开始向上（父部门部长 → 祖父部门部长 → …）；
+ * - 直属 boss 成员或一级部长：返回空数组（直属上级即为 boss）。
+ */
+export function ancestorManagersOf(
+	team: Team,
+	member: Member,
+): Array<{ department: string; manager?: Member }> {
+	const deptName = departmentOf(member);
+	if (!deptName) return [];
+	const dept = departmentBy(team, deptName);
+	if (!dept) return [];
+	const isHead = member.role === "manager" && dept.manager === member.name;
+	const chainDepts = isHead ? departmentAncestors(team, deptName) : [dept, ...departmentAncestors(team, deptName)];
+	return chainDepts.map((d) => {
+		const lead = d.manager ? team.members[d.manager] : undefined;
+		const validLead = lead && lead.role === "manager" && departmentOf(lead) === d.name ? lead : undefined;
+		return { department: d.name, ...(validLead ? { manager: validLead } : {}) };
+	});
+}
+
+/** 返回现任部长的**同父部门兄弟部门现任部长**（树形同级隔离，不含自己，不含跨分支部门部长）。 */
+export function siblingManagersOf(team: Team, member: Member): Member[] {
+	const deptName = departmentOf(member);
+	if (!deptName || member.role !== "manager") return [];
+	const dept = departmentBy(team, deptName);
+	if (!dept || dept.manager !== member.name) return [];
+	const parent = parentOf(team, deptName);
+	return childDepartments(team, parent)
+		.filter((d) => d.name !== deptName)
+		.map((d) => (d.manager ? team.members[d.manager] : undefined))
+		.filter((m): m is Member => Boolean(m && m.name !== member.name && m.role === "manager" && departmentOf(m) === dManagerDept(team, m)))
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** 将成员迁出原部门并调回直属 boss（若原为部长，原部门留空缺且该成员降为 worker）。 */
+export function moveMemberToDirect(team: Team, member: Member): void {
+	const from = departmentOf(member);
+	if (from) {
+		const old = departmentBy(team, from);
+		if (old) {
+			old.members = old.members.filter((n) => n !== member.name);
+			if (old.manager === member.name) old.manager = "";
+		}
+	}
+	member.department = DIRECT;
+	if (member.role === "manager") member.role = "worker";
+}
+
 /** 某部门的成员（按名字排序，输出稳定）。 */
 export function membersOf(team: Team, name: string): Member[] {
 	return Object.values(team.members)
@@ -151,7 +331,7 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 }
 
 /**
- * 建部：boss 指定部门名与部长。
+ * 建部：指定部门名、部长与可选父部门（留空 = 一级部门，非空 = 子部门）。
  *
  * 部长必须是已在岗的成员（会被任命为 manager 并迁进这个部门）。不能是 boss 自己——
  * boss 不挂在部门里，它是用户这一侧的负责人。
@@ -159,16 +339,36 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 export function createDepartment(
 	team: Team,
 	paths: StewardPaths,
-	input: { name: string; manager: string },
+	input: { name: string; manager: string; parent?: string; maxDepth?: number },
 ): Department {
 	const name = assertDepartmentName(input.name);
 	if (departmentBy(team, name)) throw new TeamError(`部门已存在：${name}`, paths.team);
+	const rawParent = (input.parent ?? "").trim();
+	let parent: string | undefined;
+	const maxDepth = Math.max(1, Math.floor(input.maxDepth ?? DEFAULT_CONFIG.maxDepartmentDepth));
+	if (rawParent) {
+		const parentDept = departmentBy(team, rawParent);
+		if (!parentDept) throw new TeamError(`父部门不存在：${rawParent}`, paths.team);
+		const nextDepth = departmentDepth(team, parentDept.name) + 1;
+		if (nextDepth > maxDepth) {
+			throw new TeamError(
+				`部门层级超出上限：最多允许 ${maxDepth} 级部门（含 boss 共 ${maxDepth + 1} 级管理层），不能在「${parentDept.name}」下再建子部门`,
+				paths.team,
+			);
+		}
+		parent = parentDept.name;
+	}
 	const member = locateMember(team, input.manager);
 	if (!member) {
 		throw new TeamError(`没有成员「${input.manager}」：建部要先招募一名部长，部长必须是已在岗的成员`, paths.team);
 	}
 	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss 不能担任部门部长", paths.team);
-	const dept: Department = { name, manager: member.name, members: [] };
+	const dept: Department = {
+		name,
+		manager: member.name,
+		members: [],
+		...(parent ? { parent } : {}),
+	};
 	reviveDepartment(team, name);
 	moveInto(team, dept, member, "manager");
 	return dept;
@@ -260,14 +460,39 @@ export function alignDepartments(team: Team): void {
 	for (const dept of team.departments) {
 		const lead = team.members[dept.manager];
 		const manager = lead?.role === "manager" && lead.name !== "boss" && departmentOf(lead) === dept.name ? lead.name : "";
+		const parent = typeof dept.parent === "string" && dept.parent.trim() ? dept.parent.trim() : undefined;
 		const previous = distinct.get(dept.name);
-		if (previous) previous.manager ||= manager;
-		else {
+		if (previous) {
+			previous.manager ||= manager;
+			if (!previous.parent && parent) previous.parent = parent;
+		} else {
 			dept.manager = manager;
+			if (parent) dept.parent = parent;
+			else delete dept.parent;
 			distinct.set(dept.name, dept);
 		}
 	}
 	team.departments = [...distinct.values()];
+	// 清理失效或成环的 parent 指针，确保部门树严格无环。
+	for (const dept of team.departments) {
+		if (!dept.parent) continue;
+		if (dept.parent === dept.name || !distinct.has(dept.parent)) {
+			delete dept.parent;
+			continue;
+		}
+		const seen = new Set<string>([dept.name]);
+		let cur: string | undefined = dept.parent;
+		let cyclic = false;
+		while (cur) {
+			if (seen.has(cur)) {
+				cyclic = true;
+				break;
+			}
+			seen.add(cur);
+			cur = distinct.get(cur)?.parent;
+		}
+		if (cyclic) delete dept.parent;
+	}
 	for (const dept of team.departments) {
 		const members = membersOf(team, dept.name);
 		dept.members = members.map((member) => member.name);

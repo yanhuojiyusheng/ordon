@@ -75,6 +75,8 @@ export interface Department {
 	/** Member name of the department head. */
 	manager: string;
 	members: string[];
+	/** Optional parent department name (empty/undefined = L1 department directly under boss). */
+	parent?: string;
 }
 
 export interface Team {
@@ -231,6 +233,8 @@ export interface StewardConfig {
 	rackSize: number;
 	/** Hard cap on total team size. */
 	maxTeamSize: number;
+	/** Maximum nested department depth (default 2: boss -> L1 dept -> L2 sub-dept -> staff, 3 management tiers). */
+	maxDepartmentDepth: number;
 	/** Fractional growth requiring approval when the resulting team has at least 10 members (ceil(current * ratio)). */
 	growthApprovalThreshold: number;
 	/** Legacy compatibility field retained for config parsing; expansion approval at >=10 members follows growthApprovalThreshold. */
@@ -281,6 +285,7 @@ export type BossDelivery = "auto" | "steer" | "queue";
 export const DEFAULT_CONFIG: StewardConfig = {
 	rackSize: 6,
 	maxTeamSize: 30,
+	maxDepartmentDepth: 2,
 	growthApprovalThreshold: 0.3,
 	absoluteApprovalThreshold: 9,
 	stallTimeoutMs: 120_000,

@@ -269,10 +269,12 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 			return;
 		}
 		// manager / members 由 alignDepartments() 按成员表重算，这里只保证形状对。
+		const parent = typeof value.parent === "string" && value.parent.trim() ? value.parent.trim() : undefined;
 		departments.push({
 			name: value.name,
 			manager: typeof value.manager === "string" ? value.manager : "",
 			members: Array.isArray(value.members) ? value.members.filter((item): item is string => typeof item === "string") : [],
+			...(parent ? { parent } : {}),
 		});
 	});
 
@@ -781,7 +783,16 @@ export function expireRecalls(team: Team, now = Date.now()): RecallEntry[] {
 
 /** 解散部门（显式记号：合并写时据它把磁盘上的旧部门过滤掉）。 */
 export function dissolveDepartment(team: Team, name: string, now = Date.now()): void {
+	const removed = team.departments.find((dept) => dept.name === name);
+	const fallbackParent = removed?.parent;
 	team.departments = team.departments.filter((dept) => dept.name !== name);
+	// 若被解散的是父部门，其子部门自动上挂到祖父部门（或一级），避免留悬空 parent。
+	for (const dept of team.departments) {
+		if (dept.parent === name) {
+			if (fallbackParent && fallbackParent !== dept.name) dept.parent = fallbackParent;
+			else delete dept.parent;
+		}
+	}
 	team.dissolvedDep = { ...(team.dissolvedDep ?? {}), [name]: now };
 }
 

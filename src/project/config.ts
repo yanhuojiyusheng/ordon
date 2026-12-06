@@ -136,6 +136,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	return {
 		rackSize: pickNumber("rackSize", 1, true),
 		maxTeamSize: pickNumber("maxTeamSize", 1, true),
+		maxDepartmentDepth: pickNumber("maxDepartmentDepth", 1, true),
 		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
 		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),

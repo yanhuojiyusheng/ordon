@@ -28,6 +28,7 @@ import {
 	freshProject,
 	hireApproved,
 	hireMembers,
+	load,
 	loadTeam,
 	membersOf,
 	migrateDirect,
@@ -398,4 +399,98 @@ await check("M8：新建部门的工人不会自己当主管，部长到岗后�
 	assert(dept.manager === "m1", `部长应是 m1，实际 ${dept.manager}`);
 	assert(dept.members.includes("w2"), "w2 应进索引");
 	assert(upOfLike(team, team.members["w2"]) === "m1", "w2 的上报目标应指向 m1");
+});
+
+await check("多级部门树：parent 持久化、maxDepartmentDepth 校验、直属/祖先链/兄弟部长与 upOf 汇报链", async () => {
+	const deptMod = await load("team/department.js");
+	const { dissolveDepartment } = await load("team/team.js");
+	const { pickConfig } = await load("project/config.js");
+	const { upOf } = await load("prompts/roles.js");
+	const { DEFAULT_CONFIG } = await load("team/types.js");
+
+	assert(DEFAULT_CONFIG.maxDepartmentDepth === 2, `默认最大部门深度应为 2（含 boss 共 3 级管理层），实际 ${DEFAULT_CONFIG.maxDepartmentDepth}`);
+	assert(pickConfig({ maxDepartmentDepth: 3 }, "cfg.json").maxDepartmentDepth === 3, "配置应支持覆盖 maxDepartmentDepth");
+	assert(pickConfig({ maxDepartmentDepth: 0 }, "cfg.json").maxDepartmentDepth === 2, "非法 maxDepartmentDepth 应回退默认值");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-tree-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "direct1", codename: "小直", role: "worker", department: "" },
+			{ name: "l1a", codename: "林舟", role: "worker", department: "" },
+			{ name: "l1b", codename: "周宁", role: "worker", department: "" },
+			{ name: "l2a1", codename: "陈屿", role: "worker", department: "" },
+			{ name: "l2a2", codename: "唐溪", role: "worker", department: "" },
+			{ name: "l2b1", codename: "顾青", role: "worker", department: "" },
+			{ name: "w_leaf", codename: "阿岩", role: "worker", department: "" },
+			{ name: "w_l1", codename: "小陆", role: "worker", department: "" },
+		]);
+
+		// 一级部门：eng（林舟）、qa（周宁）
+		const eng = deptMod.createDepartment(team, paths, { name: "eng", manager: "l1a" });
+		deptMod.createDepartment(team, paths, { name: "qa", manager: "l1b" });
+		deptMod.moveInto(team, eng, team.members.w_l1);
+		// 二级子部门：cache（陈屿，隶属 eng）、runtime（唐溪，隶属 eng）、e2e（顾青，隶属 qa）
+		const cache = deptMod.createDepartment(team, paths, { name: "cache", manager: "l2a1", parent: "eng" });
+		deptMod.createDepartment(team, paths, { name: "runtime", manager: "l2a2", parent: "eng" });
+		deptMod.createDepartment(team, paths, { name: "e2e", manager: "l2b1", parent: "qa" });
+		deptMod.moveInto(team, cache, team.members.w_leaf);
+
+		// 默认深度上限 2：在二级部门下再建三级子部门必须报错，调高 maxDepth=3 则允许。
+		let depthErr = "";
+		try {
+			deptMod.createDepartment(team, paths, { name: "leaf-sub", manager: "w_leaf", parent: "cache" });
+		} catch (error) {
+			depthErr = error.message;
+		}
+		assert(depthErr.includes("部门层级超出上限"), `超出默认 2 级必须拦截：${depthErr}`);
+
+		saveTeam(paths, team);
+		const reloaded = loadTeam(paths);
+		assert(deptMod.parentOf(reloaded, "cache") === "eng", "持久化后二级部门 parent 应保留");
+		assert(deptMod.departmentDepth(reloaded, "eng") === 1 && deptMod.departmentDepth(reloaded, "cache") === 2, "深度应分别为 1 与 2");
+
+		// 1) 直属关系
+		const bossDirect = deptMod.directReportsOf(reloaded, "boss").map((m) => m.name);
+		assert(bossDirect.join(",") === "l1a,l1b,direct1", `boss 直属应为一级部长 + 直属员工：${bossDirect.join(",")}`);
+		const engDirect = deptMod.directReportsOf(reloaded, "l1a").map((m) => m.name);
+		assert(engDirect.join(",") === "l2a1,l2a2,w_l1", `一级部长直属应为直属二级部长 + 本部直属员工：${engDirect.join(",")}`);
+		const cacheDirect = deptMod.directReportsOf(reloaded, "l2a1").map((m) => m.name);
+		assert(cacheDirect.join(",") === "w_leaf", `二级部长直属应为本子部门员工：${cacheDirect.join(",")}`);
+
+		// 2) 祖先汇报链与 upOf
+		assert(upOf(reloaded, reloaded.members.w_leaf) === "l2a1", "底层员工 upOf 应指向二级部长");
+		assert(upOf(reloaded, reloaded.members.l2a1) === "l1a", "二级部长 upOf 应指向一级部长，不能直跳 boss");
+		assert(upOf(reloaded, reloaded.members.l1a) === "boss", "一级部长 upOf 应指向 boss");
+		const leafChain = deptMod.ancestorManagersOf(reloaded, reloaded.members.w_leaf).map((x) => `${x.department}:${x.manager?.name}`);
+		assert(leafChain.join("->") === "cache:l2a1->eng:l1a", `底层员工直线上级链应为 cache:l2a1->eng:l1a：${leafChain.join("->")}`);
+
+		// 3) 同父部门兄弟部长隔离
+		assert(deptMod.siblingManagersOf(reloaded, reloaded.members.l1a).map((m) => m.name).join(",") === "l1b", "一级部长兄弟为其他一级部长");
+		assert(
+			deptMod.siblingManagersOf(reloaded, reloaded.members.l2a1).map((m) => m.name).join(",") === "l2a2",
+			"二级部长兄弟仅限同父部门下的二级部长（不得看到 qa 下的 l2b1）",
+		);
+		assert(deptMod.siblingManagersOf(reloaded, reloaded.members.l2b1).length === 0, "qa 下唯一二级部长无兄弟部长");
+
+		// 4) 前序树遍历 + 解散父部门自动上挂子部门 + 环检测清理
+		const order = deptMod.departmentTreeOrder(reloaded).map((item) => `${item.depth}:${item.dept.name}`);
+		assert(order.join(",") === "1:eng,2:cache,2:runtime,1:qa,2:e2e", `树形前序顺序应稳定：${order.join(",")}`);
+		dissolveDepartment(reloaded, "eng");
+		assert(deptMod.parentOf(reloaded, "cache") === undefined, "父部门解散后子部门应自动上挂避免悬空 parent");
+
+		// 5) 环检测容错
+		reloaded.departments.find((d) => d.name === "cache").parent = "runtime";
+		reloaded.departments.find((d) => d.name === "runtime").parent = "cache";
+		alignDepartments(reloaded);
+		assert(deptMod.departmentDepth(reloaded, "cache") === 1, "成环 parent 必须在 alignDepartments 中解环");
+
+		// 6) 调回直属 boss
+		deptMod.moveMemberToDirect(reloaded, reloaded.members.l2b1);
+		assert(reloaded.members.l2b1.department === "" && reloaded.members.l2b1.role === "worker", "调回直属应清空部门并将原部长降为 worker");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

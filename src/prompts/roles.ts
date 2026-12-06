@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync } from "node:fs";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
 import type { Member, Role, Team } from "../team/types.js";
-import { departmentBy, departmentOf } from "../team/department.js";
+import { ancestorManagersOf, departmentOf, parentOf } from "../team/department.js";
 import { readPromptTemplate } from "./template.js";
 
 const MEMBER_RULES = readPromptTemplate("./rules/member.md");
@@ -24,15 +24,19 @@ export const DEFAULT_ROLE_PERSONAS: Record<Exclude<Role, "boss">, string> = {
 };
 
 /**
- * 成员的默认直属上级：部门有主管则报给主管，否则直报 boss。
+ * 成员的默认直属上级：
+ * - 部门内非部长成员 → 本部门部长（空缺时向上找最近在岗祖先部长，直至 boss）；
+ * - 现任子部门部长 → 父部门部长（空缺时继续向上找，直至 boss）；
+ * - 一级部门部长或直属 boss 成员 → boss。
  *
- * 部长空缺（原部长已离任、还没补任）时也返回 "boss" —— 报告不会掉进空洞：
- * `deliverReport()` 会把面向该部门的汇报落盘，补任后按序交接（`src/workflow/handover.ts`）。
+ * 部长空缺时 `deliverReport()` 会把面向该空缺部门的汇报落盘到交接簿，补任后按序交接。
  */
 export function upOf(team: Team, member: Member): string {
-	if (member.role === "manager" || member.role === "boss") return "boss";
-	const dept = departmentBy(team, departmentOf(member));
-	return dept?.manager || "boss";
+	if (member.role === "boss") return "boss";
+	for (const ancestor of ancestorManagersOf(team, member)) {
+		if (ancestor.manager) return ancestor.manager.name;
+	}
+	return "boss";
 }
 
 /** 读取 `.pi/steward/agents/<name>.md`；文件不存在、不可读或仅空白时返回 undefined。 */
@@ -72,10 +76,14 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 	const where = dept ? `「${dept}」部门` : "boss 直属";
 	const identity = dept ? `你是「${dept}」部门的成员。` : "你是 boss 直属的成员。";
 	const up = upOf(team, member);
+	const parentDept = dept ? parentOf(team, dept) : undefined;
+	const upLabel = up === "boss" ? "boss" : (team.members[up]?.codename ? `${team.members[up]!.codename}(${up})` : up);
 	const talkScope = member.role === "manager"
-		? `你作为「${dept}」部长，talk 仅限对 boss、本部门成员或其他部门现任部长做在途纠偏、阻断澄清或传 taskId 打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁发「收到/好的」礼貌回执）；正式派活用 create_task，验收结单用 finish_task，向上汇报用 report。`
+		? parentDept
+			? `你作为「${dept}」（隶属「${parentDept}」）子部门部长，talk 仅限对直属上级 ${upLabel}、本部门直属下属（含直接子部门部长）或同属「${parentDept}」的兄弟部长做在途纠偏、阻断澄清或传 taskId 打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁发「收到/好的」礼貌回执）；正式派活用 create_task（优先派给直属，严禁跨级），验收结单用 finish_task，向上汇报用 report。`
+			: `你作为「${dept}」部长，talk 仅限对 boss、本部门直属下属（含直接子部门部长）或其他一级部门现任部长做在途纠偏、阻断澄清或传 taskId 打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁发「收到/好的」礼貌回执）；正式派活用 create_task（优先派给直属，严禁跨级），验收结单用 finish_task，向上汇报用 report。`
 		: !dept
-			? "你是 boss 直属成员，talk 仅限对 boss、各部门现任部长或其他直属同事做阻断性单点澄清（限 400 字内，禁贴代码/日志、禁发「收到/好的」礼貌回执）；向 boss 汇报进展、阻塞或交卷一律用 report。"
+			? "你是 boss 直属成员，talk 仅限对 boss、各一级部门现任部长或其他直属同事做阻断性单点澄清（限 400 字内，禁贴代码/日志、禁发「收到/好的」礼貌回执）；向 boss 汇报进展、阻塞或交卷一律用 report。"
 			: `你是「${dept}」部门成员，talk 仅限对本部门同事及本部门部长做阻断性单点澄清（严禁直接 talk boss，限 400 字内，禁贴代码/日志、禁发「收到/好的」礼貌回执）；向部长汇报进展、阻塞或交卷一律用 report。`;
 	const roleRules = member.role !== "boss" && Object.hasOwn(ROLE_RULES, member.role)
 		? `${ROLE_RULES[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
