@@ -73,7 +73,7 @@ import {
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { TaskStore } from "./task-store.js";
-import { detectWaitStalls, WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
+import { detectWaitStalls, WaitBarrierManager, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
@@ -1972,10 +1972,14 @@ export class StewardRuntime {
 
 		const edges = new Map<string, string[]>();
 		const priority = new Map<string, number>();
+		const modes = new Map<string, WaitMode>();
 		for (const owner of waiters) {
 			priority.set(owner, owner === "boss" ? 3 : this.team.members[owner]?.role === "manager" ? 2 : 1);
-			const targets = new Set<string>();
 			const barrier = this.waitBarriers.get(owner);
+			// 有活跃屏障即 wait(all)（必须等齐全部目标）；无屏障的 waiting 一律按默认 wait(any) 语义，
+			// 任一目标回执即可唤醒，环上只要还有别的可推进路径就不算死锁。
+			modes.set(owner, barrier && barrier.remaining.size > 0 ? "all" : "any");
+			const targets = new Set<string>();
 			if (barrier && barrier.remaining.size > 0) {
 				for (const taskId of barrier.remaining) {
 					const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
@@ -2006,7 +2010,7 @@ export class StewardRuntime {
 			edges.set(owner, [...targets]);
 		}
 
-		const stalls = detectWaitStalls({ waiters, activeNodes, edges, priority });
+		const stalls = detectWaitStalls({ waiters, activeNodes, edges, priority, modes });
 		for (const stall of stalls) {
 			const target = stall.kind === "deadlock" ? stall.breaker : stall.waiter;
 			if (this.wakingWaiters.has(target)) continue;

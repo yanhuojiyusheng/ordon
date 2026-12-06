@@ -814,6 +814,103 @@ await check("汇聚屏障范围回归：屏障内真循环等待仍唤醒", asyn
 	}
 });
 
+await check("等待语义（图算法）：wait(any) 有可推进路径时环不算死锁，wait(all) 仍被必要目标阻塞", async () => {
+	const { detectWaitStalls } = await load("workflow/wait-barrier.js");
+	const priority = new Map([["boss", 3], ["m1", 2], ["m2", 2]]);
+
+	// 1) boss(wait any) <-> m1 成环，但 boss 另有 w2(running) 可推进：不是死锁。
+	const s1 = detectWaitStalls({
+		waiters: new Set(["boss", "m1"]),
+		activeNodes: new Set(["w2"]),
+		edges: new Map([["boss", ["m1", "w2"]], ["m1", ["boss"]]]),
+		priority,
+		modes: new Map([["boss", "any"], ["m1", "any"]]),
+	});
+	assert(s1.length === 0, `wait(any) 有独立在跑路径不得误报：${JSON.stringify(s1)}`);
+
+	// 2) 经另一等待者链可推进：boss(any) -> m1(环) 与 m2(waiting) -> w3(running)。
+	const s2 = detectWaitStalls({
+		waiters: new Set(["boss", "m1", "m2"]),
+		activeNodes: new Set(["w3"]),
+		edges: new Map([["boss", ["m1", "m2"]], ["m1", ["boss"]], ["m2", ["w3"]]]),
+		priority,
+		modes: new Map([["boss", "any"], ["m1", "any"], ["m2", "any"]]),
+	});
+	assert(s2.length === 0, `经可推进等待者链不得误报：${JSON.stringify(s2)}`);
+
+	// 3) 同一图 boss 改成 wait(all)：仍被必要目标 m1 阻塞，必须报死锁。
+	const s3 = detectWaitStalls({
+		waiters: new Set(["boss", "m1"]),
+		activeNodes: new Set(["w2"]),
+		edges: new Map([["boss", ["m1", "w2"]], ["m1", ["boss"]]]),
+		priority,
+		modes: new Map([["boss", "all"], ["m1", "any"]]),
+	});
+	assert(
+		s3.length === 1 && s3[0].kind === "deadlock" && s3[0].breaker === "boss",
+		`wait(all) 必要目标成环仍须唤醒 breaker：${JSON.stringify(s3)}`,
+	);
+
+	// 4) 没有任何可推进路径：wait(any) 环仍按死锁唤醒。
+	const s4 = detectWaitStalls({
+		waiters: new Set(["boss", "m1"]),
+		activeNodes: new Set(),
+		edges: new Map([["boss", ["m1"]], ["m1", ["boss"]]]),
+		priority,
+		modes: new Map([["boss", "any"], ["m1", "any"]]),
+	});
+	assert(
+		s4.length === 1 && s4[0].kind === "deadlock" && s4[0].breaker === "boss",
+		`无可推进路径的 wait(any) 环仍须唤醒 breaker：${JSON.stringify(s4)}`,
+	);
+
+	// 5) 可推进节点只在环外仍可漏报：a(all)->[p,b]、p(any)->[b,running]、b(all)->[a]。
+	// p 可经 running 推进，但 a↔b 仍互相阻塞，DFS 必须先剔除 p 再在不可推进子图上找环。
+	const s5 = detectWaitStalls({
+		waiters: new Set(["a", "b", "p"]),
+		activeNodes: new Set(["running"]),
+		edges: new Map([["a", ["p", "b"]], ["p", ["b", "running"]], ["b", ["a"]]]),
+		priority: new Map([["a", 2], ["b", 1], ["p", 1]]),
+		modes: new Map([["a", "all"], ["b", "all"], ["p", "any"]]),
+	});
+	assert(
+		s5.length === 1 &&
+			s5[0].kind === "deadlock" &&
+			s5[0].breaker === "a" &&
+			s5[0].cycle.length === 3 &&
+			["a", "b"].every((name) => s5[0].cycle.includes(name)) &&
+			!s5[0].cycle.includes("p"),
+		`可推进节点不应让共享节点的真死锁环漏报：${JSON.stringify(s5)}`,
+	);
+});
+
+await check("等待语义（Runtime 集成）：默认 wait(any) 有独立在跑任务时不得误报死锁，独立任务完工仍唤醒 boss", async () => {
+	const f = makeRuntime("any-progress");
+	try {
+		// boss 并行派 m1 与 w2；m1 的 talk 已交付并进 waiting，w2 仍在 running。
+		f.openGate("m1");
+		await f.runtime.talk("m1", "统筹方案");
+		f.openGate("w2");
+		const w2Task = await f.runtime.talk("w2", "独立可完成的任务");
+		await f.runtime.sendTalk("m1", "boss", "需要你拍板接口方向");
+		f.bossMsgs.length = 0;
+		f.emit("m1", { kind: "waiting", generation: 1 });
+		f.runtime.setBossState("waiting"); // 默认 wait(any)，无屏障
+		assert(f.bossMsgs.length === 0, `w2 仍在 running 时不得误报死锁：${JSON.stringify(f.bossMsgs)}`);
+
+		// w2 独立完工应正常唤醒 boss（任一返回）。
+		f.emit("w2", done(w2Task.taskId, "结论：w2 已完工"));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(
+			f.bossMsgs.length === 1 && f.bossMsgs[0].text.includes("w2 已完工"),
+			`独立任务完工必须唤醒 boss：${JSON.stringify(f.bossMsgs)}`,
+		);
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
 await check("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、显式 queue 满 5 条不转 steer、agent_settled 刷缓冲清屏障复位 idle", async () => {
 	const { load, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule, stewardPaths } = await import("./lib/context.mjs");
 	const dir = mkdtempSync(join(tmpdir(), "steward-urgent-queue-"));

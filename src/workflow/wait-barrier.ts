@@ -264,6 +264,11 @@ export interface WaitGraphSnapshot {
 	edges: ReadonlyMap<string, ReadonlyArray<string>>;
 	/** 节点优先级（死锁环中选出优先唤醒者：数字越大越优先，如 boss=3, manager=2, 其他=1）。 */
 	priority?: ReadonlyMap<string, number>;
+	/**
+	 * 每个 waiting 节点的等待语义：`"any"`（默认 wait，任一目标回执即可唤醒）或 `"all"`（屏障，
+	 * 必须等齐全部目标）。缺省按 `"all"` 保守处理（宁可唤醒也不漏掉真死锁）。
+	 */
+	modes?: ReadonlyMap<string, WaitMode>;
 }
 
 export type WaitStall =
@@ -273,14 +278,47 @@ export type WaitStall =
 /**
  * 纯函数检查当前等待有向图中的两类停滞：
  * 1. `deadlock`：全部节点处于 `waiting` 的循环依赖环（如 `A -> B -> A`），挑选优先级最高者作为 `breaker` 唤醒；
+ *    但若环上某个节点仍有可推进的唤醒路径（`any` 语义下任一目标可达活跃节点，`all` 语义下全部目标可达），
+ *    它并不真的被卡住，该环不算死锁。
  * 2. `orphan`：某个 `waiting` 节点既无活跃目标（`activeNodes`），也没有指向其它仍有望推进的 `waiting` 节点
  *    （即其依赖目标均已回 `idle`/离职，且不属于已被死锁检测覆盖的环）。
  *
  * 链式等待（如 `boss(waiting) -> m1(waiting) -> w1(idle)`）只唤醒末端的 `m1`，避免无谓同时唤醒整条链。
  */
 export function detectWaitStalls(snapshot: WaitGraphSnapshot): WaitStall[] {
-	const { waiters, activeNodes, edges, priority } = snapshot;
+	const { waiters, activeNodes, edges, priority, modes } = snapshot;
 	if (waiters.size === 0) return [];
+
+	// 先求「可推进」不动点：只有真正在跑（未被 waiting 卡住）的节点才可作为推进起点，
+	// 仅因挂着 pending 工单而被计入 activeNodes 的 waiting 节点不能自我“救活”死锁环。
+	const progressable = new Set<string>();
+	for (const node of activeNodes) {
+		if (!waiters.has(node)) progressable.add(node);
+	}
+	let grown = true;
+	while (grown) {
+		grown = false;
+		for (const waiter of waiters) {
+			if (progressable.has(waiter)) continue;
+			const targets = edges.get(waiter) ?? [];
+			if (targets.length === 0) continue;
+			const mode = modes?.get(waiter) ?? "all";
+			const canProceed = mode === "any"
+				? targets.some((target) => progressable.has(target))
+				: targets.every((target) => progressable.has(target));
+			if (canProceed) {
+				progressable.add(waiter);
+				grown = true;
+			}
+		}
+	}
+
+	// 只在「不可推进」节点诱导出的子图上找环：可推进节点即使与环共享也不能参与 DFS，
+	// 否则它会把路径上的环成员先标记为已完成，导致共享该节点的真死锁被漏报。
+	const stuckWaiters = new Set<string>();
+	for (const waiter of waiters) {
+		if (!progressable.has(waiter)) stuckWaiters.add(waiter);
+	}
 
 	const stalls: WaitStall[] = [];
 	const inDeadlock = new Set<string>();
@@ -292,7 +330,7 @@ export function detectWaitStalls(snapshot: WaitGraphSnapshot): WaitStall[] {
 		color.set(node, 1);
 		stack.push(node);
 		for (const next of edges.get(node) ?? []) {
-			if (!waiters.has(next)) continue;
+			if (!stuckWaiters.has(next)) continue;
 			const c = color.get(next) ?? 0;
 			if (c === 1) {
 				const idx = stack.indexOf(next);
@@ -324,7 +362,7 @@ export function detectWaitStalls(snapshot: WaitGraphSnapshot): WaitStall[] {
 	};
 
 	for (const waiter of waiters) {
-		if ((color.get(waiter) ?? 0) === 0) dfs(waiter);
+		if (stuckWaiters.has(waiter) && (color.get(waiter) ?? 0) === 0) dfs(waiter);
 	}
 
 	for (const waiter of waiters) {
