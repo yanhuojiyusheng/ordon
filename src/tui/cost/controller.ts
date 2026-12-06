@@ -205,10 +205,7 @@ export class CostOverlayComponent implements Component {
 		this.state.cursor = 0;
 		this.state.scroll = 0;
 		this.state.scrollLimit = undefined;
-		this.state.detailKind = undefined;
-		this.state.detailId = undefined;
-		this.state.detailScroll = 0;
-		this.state.detailScrollLimit = undefined;
+		this.clearDetail();
 		this.state.showHelp = false;
 		this.tui.requestRender();
 	}
@@ -247,11 +244,13 @@ export class CostOverlayComponent implements Component {
 			this.sortedAgents = sortCostAgents(next.agents, this.state.sortKey);
 			// 列表缩短后，下一次移动和 Enter 都从当前可见行开始。
 			this.state.cursor = Math.max(0, Math.min(this.state.cursor, this.currentSelectableCount(next) - 1));
+			this.pruneMissingDetail(next);
 			this.loadError = undefined;
 			this.dirty = false;
 			this.lastRefreshAt = Date.now();
 		} catch (error) {
 			this.snapshot = undefined;
+			this.clearDetail();
 			this.loadError = summarizeTuiError(error);
 			this.dirty = true;
 			this.lastRefreshAt = Date.now();
@@ -278,6 +277,33 @@ export class CostOverlayComponent implements Component {
 		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents);
 	}
 
+	private pruneMissingDetail(snapshot: CostSnapshot): void {
+		const { detailKind, detailId } = this.state;
+		if (!detailKind) return;
+		const hasTarget = detailKind === "agent"
+			? this.sortedAgents.some((agent) => agent.name === detailId)
+			: detailKind === "turn"
+				? snapshot.recentTurns.some((turn) => turnRecordKey(turn) === detailId)
+				: snapshot.goalRows.some((goal) => goal.taskId === detailId);
+		if (!hasTarget) this.clearDetail();
+	}
+
+	private clearDetail(): void {
+		this.state.detailKind = undefined;
+		this.state.detailId = undefined;
+		this.state.detailScroll = 0;
+		this.state.detailScrollLimit = undefined;
+	}
+
+	private hasCurrentDetail(): boolean {
+		if (!this.state.detailKind) return false;
+		// 实时更新可能在重绘前移除详情目标，按最新快照决定按键和滚轮的去向。
+		this.ensureSnapshot();
+		if (this.state.detailKind) return true;
+		this.tui.requestRender();
+		return false;
+	}
+
 	handleInput(data: string): void {
 		if (this.disposed) return;
 
@@ -298,7 +324,7 @@ export class CostOverlayComponent implements Component {
 			return;
 		}
 
-		if (this.state.detailKind) {
+		if (this.hasCurrentDetail()) {
 			this.handleDetailInput(data);
 			return;
 		}
@@ -372,7 +398,7 @@ export class CostOverlayComponent implements Component {
 		if (this.disposed) return undefined;
 		if (event.type === "wheel" && event.wheelDelta) {
 			const delta = event.wheelDelta > 0 ? 1 : -1;
-			if (this.state.detailKind) {
+			if (this.hasCurrentDetail()) {
 				this.scrollDetailBy(delta);
 			} else {
 				this.moveSelection(delta);
@@ -384,10 +410,7 @@ export class CostOverlayComponent implements Component {
 
 	private handleDetailInput(data: string): void {
 		if (matchesKey(data, "escape") || matchesKey(data, "enter") || matchesKey(data, "return")) {
-			this.state.detailKind = undefined;
-			this.state.detailId = undefined;
-			this.state.detailScroll = 0;
-			this.state.detailScrollLimit = undefined;
+			this.clearDetail();
 			this.tui.requestRender();
 			return;
 		}

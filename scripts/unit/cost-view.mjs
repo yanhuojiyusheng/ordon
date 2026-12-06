@@ -930,3 +930,92 @@ await check("成本视图：实时缩短列表后 Enter 按当前高亮合法行
 		comp.dispose();
 	}
 });
+
+await check("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复，目标仍在时详情保留", () => {
+	const input = makeRichSnapshotInput();
+	input.traces = [];
+	let onChange = () => {};
+	let closed = 0;
+	const tui = { terminal: { rows: 26 }, requestRender: () => {} };
+	const comp = new CostOverlayComponent(
+		tui,
+		fakeTheme("dark"),
+		{
+			getSnapshotInput: () => input,
+			getViewConfig: () => ({ ascii: false }),
+			getCtx: () => undefined,
+			subscribe: (cb) => {
+				onChange = cb;
+				return () => {};
+			},
+		},
+		() => {
+			closed += 1;
+		},
+		"agents",
+	);
+	const plainText = () => comp.render(140).map((l) => stripTerminalSequences(l)).join("\n");
+
+	plainText();
+	comp.handleInput("\x1b[B");
+	comp.handleInput("\x1b[B");
+	plainText();
+	comp.handleInput("\r");
+	const opened = plainText();
+	assert(opened.includes("成员详情 · 阿岩(w1)"), `Enter 应打开阿岩详情：${opened.slice(0, 200)}`);
+
+	// 实时刷新把详情目标移除：不重绘就直接按键，键盘必须已恢复。
+	input.members = input.members.filter((m) => m.name !== "w1");
+	onChange();
+	comp.handleInput("5");
+	assert(comp.currentTab === "turns", `详情目标消失后按 5 应切换回合流水，实际 ${comp.currentTab}`);
+	const turnsPlain = plainText();
+	assert(!turnsPlain.includes("成员详情 · ") && turnsPlain.includes("回合流水"), `目标消失后不应再画详情弹窗，且应处于回合流水页：\n${turnsPlain}`);
+	assert(closed === 0, "切页不应关闭窗口");
+
+	// 目标仍在时刷新：详情保留，滚动与 Esc 照常。
+	comp.handleInput("2");
+	plainText();
+	comp.handleInput("\r");
+	const keeper = plainText();
+	assert(keeper.includes("成员详情 · 周审(r1)"), `Enter 应打开周审详情：${keeper.slice(0, 200)}`);
+	input.now += 1;
+	onChange();
+	const afterRefresh = plainText();
+	assert(afterRefresh.includes("成员详情 · 周审(r1)"), `目标仍在时刷新应保留详情：${afterRefresh.slice(0, 200)}`);
+	comp.handleInput("\x1b[A");
+	const afterScroll = plainText();
+	assert(afterScroll.includes("成员详情 · 周审(r1)"), "目标仍在时详情滚动应正常");
+	comp.handleInput("\x1b");
+	const closedDetail = plainText();
+	assert(!closedDetail.includes("成员详情 · "), `Esc 应关闭详情：${closedDetail.slice(0, 200)}`);
+	assert(closed === 0, "详情交互不应关闭窗口");
+
+	// 回合详情用 turnRecordKey 匹配，移除目标后数字键同样立即恢复。
+	comp.handleInput("5");
+	input.traces = [
+		{
+			version: 1,
+			kind: "turn",
+			ts: 5_000,
+			agent: { name: "w1", codename: "阿岩", role: "worker", department: "核心" },
+			model: { provider: "stub", id: "fast-worker" },
+			trigger: { kind: "user" },
+			action: { stopReason: "toolUse", textChars: 10, thinkingChars: 0, toolCalls: [] },
+			usage: { input: 20, cacheRead: 80, cacheWrite: 0, output: 10, total: 110 },
+			compression: { kind: "none" },
+			durationMs: 900,
+		},
+	];
+	onChange();
+	plainText();
+	comp.handleInput("\r");
+	const turnOpened = plainText();
+	assert(turnOpened.includes("回合详情 · 阿岩(w1)"), `Enter 应打开回合详情：${turnOpened.slice(0, 200)}`);
+	input.traces = [];
+	onChange();
+	comp.handleInput("1");
+	assert(comp.currentTab === "overview", `回合详情目标消失后按 1 应切总览，实际 ${comp.currentTab}`);
+	const overviewPlain = plainText();
+	assert(!overviewPlain.includes("回合详情 · "), `回合目标消失后不应再画详情弹窗：\n${overviewPlain}`);
+});
