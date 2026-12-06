@@ -389,7 +389,9 @@ export class DeliveryController {
 		text: string,
 		meta: { from?: string; taskId?: string; department?: string; generation?: number } = {},
 	): void {
-		const recipient = this.host.reload().members[route];
+		const team = this.host.reload();
+		let effectiveRoute = route;
+		let recipient = team.members[effectiveRoute];
 		let department = meta.department;
 		if (!department) {
 			try {
@@ -398,15 +400,29 @@ export class DeliveryController {
 				this.host.onWarning(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
 			}
 		}
-		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: route, taskId: meta.taskId, text };
+		// 仅当本次投递确为「部门派活工单回执」（taskId 对应工单的 assigner === route 且属该部门）
+		// 且原派活部长已被降职为非部长（例如经 dept move 调离岗位但未 fire）时，
+		// 才重定向到该部门现任部长或交接簿，绝不影响发给普通在岗/暂停成员自身的直投消息。
+		if (department && meta.taskId && recipient && recipient.role !== "manager") {
+			const rec = this.host.assignedTasks.get(meta.taskId);
+			const isDemotedTaskAssigner = Boolean(rec && rec.assigner === route && rec.assignerDepartment === department);
+			if (isDemotedTaskAssigner) {
+				const deptRec = departmentBy(team, department);
+				if (deptRec) {
+					effectiveRoute = deptRec.manager || "";
+					recipient = effectiveRoute ? team.members[effectiveRoute] : undefined;
+				}
+			}
+		}
+		const item = { kind: "receipt" as const, from: meta.from ?? "?", to: effectiveRoute || route, taskId: meta.taskId, text };
 		if (
 			recipient &&
-			!this.host.stoppingMembers.has(route) &&
-			!this.host.pausedTarget(route) &&
-			(meta.generation === undefined || recipient.generation === meta.generation)
+			!this.host.stoppingMembers.has(effectiveRoute) &&
+			!this.host.pausedTarget(effectiveRoute) &&
+			(effectiveRoute !== route || meta.generation === undefined || recipient.generation === meta.generation)
 		) {
 			if (recipient.role === "manager") {
-				this.deliverSuperiorFollowUp(route, {
+				this.deliverSuperiorFollowUp(effectiveRoute, {
 					text,
 					kind: "receipt",
 					from: meta.from,
@@ -415,7 +431,7 @@ export class DeliveryController {
 				});
 				return;
 			}
-			void this.host.pool.insert(route, text).catch(() => this.host.queueHandover(department, item));
+			void this.host.pool.insert(effectiveRoute, text).catch(() => this.host.queueHandover(department, item));
 			return;
 		}
 		this.host.queueHandover(department, item);
@@ -548,13 +564,28 @@ export class DeliveryController {
 		const shouldGoBoss = escalate || ledgerTask?.assigner === "boss" || (!ledgerTask && directToBoss);
 		// 二级（及以上）子部门部长向上汇报时默认投给父部门部长；若父部门部长空缺，routeTarget 置空以转入父部门交接簿。
 		const parentLead = parentDept ? departmentBy(this.host.team, parentDept)?.manager : undefined;
-		const routeTarget = shouldGoBoss
+		let routeTarget = shouldGoBoss
 			? "boss"
 			: ledgerTask
 				? ledgerTask.assigner
 				: sender.role === "manager" && parentDept
 					? (parentLead || "")
 					: upOf(this.host.team, sender);
+		// 防前部长降职留任（未 fire）误收下属工单汇报：若工单带 assignerDepartment 且原 assigner 已不再担任该部部长，
+		// 改投该部现任部长（若已空缺则置空转交接簿）。
+		if (!shouldGoBoss && ledgerTask?.assignerDepartment && routeTarget && routeTarget !== "boss") {
+			const assignerDeptRec = departmentBy(this.host.team, ledgerTask.assignerDepartment);
+			const assignerMember = this.host.team.members[routeTarget];
+			const stillCurrentDeptMgr = Boolean(
+				assignerDeptRec &&
+				assignerDeptRec.manager === routeTarget &&
+				assignerMember?.role === "manager" &&
+				assignerMember.department === ledgerTask.assignerDepartment,
+			);
+			if (assignerDeptRec && !stillCurrentDeptMgr) {
+				routeTarget = assignerDeptRec.manager || "";
+			}
+		}
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
 		const doneHint = settled

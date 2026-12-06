@@ -957,3 +957,148 @@ await check("子部门部长越级 report：要求 critical+reason 才可直达 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("换任 dept lead：职务工单原子过户新部长、防新部长自验、降职前部长不再误收 report", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const { readHandover } = await load("workflow/handover.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lead-transfer-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "l1", codename: "周宁", role: "manager", department: "eng" },
+			{ name: "old_m", codename: "旧帅", role: "worker", department: "eng" },
+			{ name: "new_m", codename: "新帅", role: "worker", department: "eng" },
+			{ name: "w1", codename: "小甲", role: "worker", department: "eng" },
+		], hireMembers);
+		team.departments = [{ name: "eng", manager: "l1", members: ["l1", "old_m", "new_m", "w1"] }];
+		saveTeam(paths, team);
+
+		const inserts = [];
+		const bossMsgs = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: (text, mode) => bossMsgs.push({ text, mode }),
+			onChange: () => {},
+		});
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async (who, text) => { inserts.push({ who, text }); };
+		try {
+			// 在 eng 下建二级子部门 cache（部长 old_m，成员 new_m、w1）
+			const mk = await rt.createDepartment("cache", "old_m", { parent: "eng", members: ["new_m", "w1"] });
+			assert(mk.ok, `建子部门失败：${mk.message}`);
+
+			// 写入两条由 old_m 以 cache 职务派出的未结单工单：一条给 w1，一条给即将升任的 new_m
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-sub-w1", {
+					taskId: "t-sub-w1",
+					target: "w1",
+					assigner: "old_m",
+					assignerLabel: "旧帅",
+					assignerDepartment: "cache",
+					assignerGeneration: 1,
+					text: "修复缓存写锁",
+					state: "active",
+					reportPath: join(paths.reports, "t-sub-w1.md"),
+					createdAt: Date.now() - 1000,
+				});
+				tasks.set("t-sub-self", {
+					taskId: "t-sub-self",
+					target: "new_m",
+					assigner: "old_m",
+					assignerLabel: "旧帅",
+					assignerDepartment: "cache",
+					assignerGeneration: 1,
+					text: "补充基准测试",
+					state: "active",
+					reportPath: join(paths.reports, "t-sub-self.md"),
+					createdAt: Date.now() - 900,
+				});
+				markDirty();
+			});
+			rt.reload();
+
+			// 1) 一级部长 l1 将 cache 换帅为 new_m（old_m 降职为 worker，不 fire）
+			const swap = await rt.appointManager("cache", "new_m", { actor: "l1" });
+			assert(swap.ok && swap.message.includes("t-sub-w1") && swap.message.includes("t-sub-self"), `换任应返回过户摘要：${swap.message}`);
+
+			const ledger = readTaskLedger(paths);
+			assert(ledger.get("t-sub-w1")?.assigner === "new_m" && ledger.get("t-sub-w1")?.assignerDepartment === "cache", "下属工单应过户给新部长 new_m");
+			assert(
+				ledger.get("t-sub-self")?.assigner === "l1" && ledger.get("t-sub-self")?.assignerDepartment === "eng",
+				`新部长本人原接工单不得过户给自己，应转归父部长 l1：${JSON.stringify(ledger.get("t-sub-self"))}`,
+			);
+
+			// 2) w1 交卷 report(done)：必须送给新部长 new_m，绝对不能送给已降职的 old_m
+			inserts.length = 0;
+			const w1 = loadTeam(paths).members.w1;
+			rt.delivery.deliverReport(w1, {
+				kind: "report",
+				generation: 1,
+				reportKind: "done",
+				taskId: "t-sub-w1",
+				text: "已完成修复并通过验证",
+			});
+			assert(
+				inserts.some((x) => x.who === "new_m" && x.text.includes("t-sub-w1")),
+				`w1 交卷应路由给新部长 new_m：${JSON.stringify(inserts)}`,
+			);
+			assert(!inserts.some((x) => x.who === "old_m"), `已降职前部长 old_m 不得再收到验收通知：${JSON.stringify(inserts)}`);
+
+			// 3) 鉴权闭环：old_m 无权结单，new_m 可直接 update_task / finish_task 结单
+			const oldFinish = await rt.finishTask("old_m", "t-sub-w1");
+			assert(!oldFinish.ok, "已降职前部长不得再结单");
+			const newUpdate = await rt.updateTask("new_m", "t-sub-w1", { verify: "pnpm unit" });
+			assert(newUpdate.ok, `新部长应可直接 update_task 过户工单：${newUpdate.message}`);
+			const newFinish = await rt.finishTask("new_m", "t-sub-w1");
+			assert(newFinish.ok, `新部长应可直接 finish_task 过户工单：${newFinish.message}`);
+			// 父部长 l1 可结掉转归上级的 t-sub-self
+			const parentFinish = await rt.finishTask("l1", "t-sub-self");
+			assert(parentFinish.ok, `父部长应可结单转归上级的原新部长工单：${parentFinish.message}`);
+
+			// 4) 部长被 dept move 调离岗位致空缺（未 fire、未 dept lead）时，下属 report(done) 不得误投已降职前部长，应入交接簿
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-vacant-move", {
+					taskId: "t-vacant-move",
+					target: "w1",
+					assigner: "new_m",
+					assignerLabel: "新帅",
+					assignerDepartment: "cache",
+					assignerGeneration: 1,
+					text: "空缺前派出的任务",
+					state: "active",
+					reportPath: join(paths.reports, "t-vacant-move.md"),
+					createdAt: Date.now(),
+				});
+				markDirty();
+			});
+			const moved = await rt.moveMembers("", ["new_m"]);
+			assert(moved.ok && loadTeam(paths).members.new_m.role === "worker", `boss 调离部长应降为直属 worker：${moved.message}`);
+			inserts.length = 0;
+			rt.delivery.deliverReport(loadTeam(paths).members.w1, {
+				kind: "report",
+				generation: 1,
+				reportKind: "done",
+				taskId: "t-vacant-move",
+				text: "空缺期交卷",
+			});
+			assert(!inserts.some((x) => x.who === "new_m"), `已调离降职的前部长 new_m 不得误收 report：${JSON.stringify(inserts)}`);
+			assert(readHandover(paths, "cache").some((h) => h.taskId === "t-vacant-move"), "空缺部门的 report 应落入 cache 交接簿");
+
+			// 5) 空缺后补任 old_m 回任 cache 部长 → 空缺前遗留工单 t-vacant-move 自动过户给 old_m 并可结单
+			const reAppoint = await rt.appointManager("cache", "old_m", { actor: "l1" });
+			assert(reAppoint.ok, `补任应成功：${reAppoint.message}`);
+			assert(readTaskLedger(paths).get("t-vacant-move")?.assigner === "old_m", "空缺期遗留工单应在补任时过户给新任部长");
+			const finVacant = await rt.finishTask("old_m", "t-vacant-move");
+			assert(finVacant.ok, `补任部长应可直接结掉空缺期遗留工单：${finVacant.message}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
