@@ -128,7 +128,7 @@ export const BILI_FOLD_TOOLS = new Set(["compress", "absorb", "acp_retire", "acp
 export const ACP_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
 
 /** 仅允许提取安全协作元数据的工具白名单（M13 脱敏）。 */
-const SAFE_META_TOOLS = new Set(["talk", "create_task", "note", "report", "finish_task"]);
+const SAFE_META_TOOLS = new Set(["talk", "create_task", "rework_task", "note", "report", "finish_task"]);
 
 const PROMPT_DROP_MIN_PEAK = 8_000;
 const PROMPT_DROP_MIN_DELTA = 4_000;
@@ -271,7 +271,7 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 							entry.target = target;
 						}
 						const taskId = shortMetaString(argsObj.taskId);
-						if (taskId && (name === "report" || name === "finish_task" || name === "talk")) {
+						if (taskId && (name === "report" || name === "finish_task" || name === "rework_task" || name === "talk")) {
 							entry.taskId = taskId;
 						}
 						if (name === "report") {

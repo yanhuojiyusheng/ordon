@@ -212,8 +212,10 @@ export type RackEvent =
 			severity?: "normal" | "critical";
 			reason?: string;
 	  }
-	/** 纯对话消息（不建工单、不进串行队列，全员按授权范围可用；可选带 taskId 精准绑定返工）。 */
+	/** 纯对话消息（不建工单、不重激活任务状态、不挂 worktree，全员按授权范围可用）。 */
 	| { kind: "talk"; requestId: string; generation: number; target: string; text: string; taskId?: string }
+	/** 上级显式打回返工（重激活待验收工单并重挂原 worktree）。 */
+	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
 	/** 上级验收并结单（删除目标 `[TASKS]` 中的该任务并写报告）。 */
 	| { kind: "finish_task"; requestId: string; generation: number; taskId: string; outcome?: "done" | "cancelled"; summary?: string }
 	/** manager 的派活（create_task）或招裁请求（target 为空表示 hire/fire 请求）。 */
@@ -283,6 +285,7 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"log",
 	"report",
 	"talk",
+	"rework_task",
 	"finish_task",
 	"delegate",
 	"note",
@@ -316,7 +319,7 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "dept", "create_task", "update_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
+	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
 	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
 	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"],
 	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],

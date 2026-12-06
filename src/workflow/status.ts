@@ -92,6 +92,12 @@ export function describeTool(tool: string, args: unknown): string {
 			detail = [taskId, body].filter(Boolean).join(": ") || undefined;
 			break;
 		}
+		case "rework_task": {
+			const taskId = pick("taskId");
+			const body = pick("text");
+			detail = [taskId, body].filter(Boolean).join(": ") || undefined;
+			break;
+		}
 		case "plan": {
 			const steps = pickArray("steps", "plan");
 			const note = pick("note", "explanation");

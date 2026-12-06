@@ -9,9 +9,9 @@ const parameters = Type.Object({
 	text: Type.String({
 		minLength: 1,
 		maxLength: TALK_MAX_CHARS,
-		description: `[必填] 在途纠偏、阻断性单点澄清或返工要点（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁复述前文、禁发「收到/好的」等礼貌回执）`,
+		description: `[必填] 短促对话、在途纠偏或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁发「收到/好的」等礼貌回执）`,
 	}),
-	taskId: Type.Optional(Type.String({ description: "[选填] 打回返工（会重激活原工单并重挂 worktree）或关联特定工单时指定目标 taskId" })),
+	taskId: Type.Optional(Type.String({ description: "[选填] 仅作上下文标注关联的 taskId（纯沟通，不会重激活工单或重挂 worktree；打回返工请用 rework_task）" })),
 });
 
 type TalkDetails =
@@ -24,11 +24,11 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Talk",
 		exposure: "model-only",
 		description:
-			`仅用于向团队成员发送在途任务紧急纠偏、阻断性单点澄清或打回返工（限 ${TALK_MAX_CHARS} 字内；注意：对 pending_review 工单打回会改写账本回 active、重挂隔离 worktree 并入队，非打回时勿误触）。查实时进展请调 get_task，同步共享背景请写 board / note，新派工单请调 create_task。`,
-		promptSnippet: `向成员发送短促纠偏/阻断澄清，或传 taskId 打回返工（限 ${TALK_MAX_CHARS} 字，禁催进度与闲聊）。`,
+			`向团队成员发送纯沟通消息（在途纠偏、验收前事实核实或阻断性单点澄清，限 ${TALK_MAX_CHARS} 字内；绝不改动工单状态、不重激活 pending_review 也不重挂 worktree）。打回返工请调 rework_task，查实时进展调 get_task，新派工单调 create_task。`,
+		promptSnippet: `向成员发送纯沟通/纠偏/事实询问（限 ${TALK_MAX_CHARS} 字，不动工单状态；打回返工请用 rework_task）。`,
 		promptGuidelines: [
-			"严控使用范围：仅限在途纠偏、阻断澄清或打回返工；禁催进度（用 get_task）、禁广播背景（用 board/note）、禁贴代码块与原始日志、禁发「收到/好的」等无增量回执。",
-			"打回返工时显式传 taskId（单次 talk 勿同时返工多个隔离任务）；只写本轮增量修改点。",
+			"纯沟通工具：仅用于纠偏、事实核实或阻断澄清；禁催进度（用 get_task）、禁广播背景（用 board/note）、禁贴代码块与原始日志、禁发礼貌回执。",
+			"验收不通过需成员重做时请显式调用 rework_task({ taskId, text })，不要靠 talk 打回。",
 		],
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {

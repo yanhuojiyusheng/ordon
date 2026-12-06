@@ -13,6 +13,7 @@ import { createNoteTool } from "./note.js";
 import { createPauseTool } from "./pause.js";
 import { createPlanTool } from "./plan.js";
 import { createResumeTool } from "./resume.js";
+import { createReworkTaskTool } from "./rework-task.js";
 import { createTalkTool } from "./talk.js";
 import { createUpdateTaskTool } from "./update-task.js";
 import { createWorktreeTool } from "./worktree.js";
@@ -34,6 +35,7 @@ export function registerBossTools(
 	pi.registerTool(createBoardTool(getRuntime));
 	pi.registerTool(createCreateTaskTool(getRuntime));
 	pi.registerTool(createUpdateTaskTool(getRuntime));
+	pi.registerTool(createReworkTaskTool(getRuntime));
 	pi.registerTool(createGetTaskTool(getRuntime));
 	pi.registerTool(createFinishTaskTool(getRuntime, writePlanEntry));
 	pi.registerTool(createPlanTool(getRuntime, writePlanEntry));

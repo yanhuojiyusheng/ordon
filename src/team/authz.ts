@@ -27,8 +27,8 @@ import {
 	parentOf,
 } from "./department.js";
 
-/** 动作种类：管理类（hire/fire/note/dept/create_task/update_task/finish_task/worktree）与对话类（talk）统一走授权。 */
-export type Action = "hire" | "fire" | "note" | "dept" | "create_task" | "update_task" | "finish_task" | "worktree" | "talk";
+/** 动作种类：管理类（hire/fire/note/dept/create_task/update_task/rework_task/finish_task/worktree）与对话类（talk）统一走授权。 */
+export type Action = "hire" | "fire" | "note" | "dept" | "create_task" | "update_task" | "rework_task" | "finish_task" | "worktree" | "talk";
 
 export interface Request {
 	/** 发起者的成员名（前台发起时用 `"boss"`）。 */
@@ -178,8 +178,13 @@ export function authorize(team: Team, request: Request): Verdict {
 		};
 	}
 
-	if (request.action === "finish_task" || request.action === "update_task") {
-		const actionLabel = request.action === "update_task" ? "update_task 修改任务" : "finish_task 结单";
+	if (request.action === "finish_task" || request.action === "update_task" || request.action === "rework_task") {
+		const actionLabel =
+			request.action === "update_task"
+				? "update_task 修改任务"
+				: request.action === "rework_task"
+					? "rework_task 打回返工"
+					: "finish_task 结单";
 		if (!callerIsManager) {
 			return { ok: false, reason: `拒绝：${caller.codename} 不是现任部门主管，只有派活人或 boss 可以 ${actionLabel}` };
 		}

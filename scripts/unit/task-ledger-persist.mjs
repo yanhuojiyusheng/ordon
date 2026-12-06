@@ -488,7 +488,7 @@ await check(
 			assert(lock.ok, "前置：子进程必须真的占住项目锁");
 			try {
 				// 真入口：部长打回成员。返工激活与 run 快照必须一次落盘；落不了盘就只能显式失败。
-				const talk = await rt.sendTalk("boss", "w1", "打回：请补测试");
+				const talk = await rt.reworkTask("boss", taskId, "打回：请补测试");
 				assert(
 					!talk.ok,
 					`锁忙时返工必须显式失败（不能返回成功却只把消息发出去）：${JSON.stringify(talk)}`,
@@ -532,11 +532,7 @@ await check(
 				await lock.release();
 			}
 			// 锁释放后同样的返工动作真正落盘，这时才允许投递。
-			const again = await rt.sendTalk(
-				"boss",
-				"w1",
-				"打回：请补测试（锁已释放）",
-			);
+			const again = await rt.reworkTask("boss", taskId, "打回：请补测试（锁已释放）");
 			assert(again.ok, `锁释放后打回必须成功：${JSON.stringify(again)}`);
 			const ledged = readTaskLedger(fixture.paths).get(taskId);
 			assert(
@@ -2330,7 +2326,7 @@ await check(
 			const before = ledgerBytes(fixture.paths);
 			const cleanup = breakLedgerWrite(fixture.paths);
 			try {
-				const talk = await rt.sendTalk("boss", "w1", `打回：${taskId} 请继续改`);
+				const talk = await rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改`);
 				assert(!talk.ok, `写盘失败时返工必须显式失败：${JSON.stringify(talk)}`);
 				assert(
 					talk.message.includes(taskId) && talk.message.includes("账本未落盘"),
@@ -2354,7 +2350,7 @@ await check(
 				cleanup();
 			}
 			// 恢复后同一个 taskId 重试才允许返工。
-			const again = await rt.sendTalk("boss", "w1", `打回：${taskId} 请继续改（已恢复）`);
+			const again = await rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改（已恢复）`);
 			assert(again.ok, `恢复后返工必须成功：${JSON.stringify(again)}`);
 			const ledged = readTaskLedger(fixture.paths).get(taskId);
 			assert(ledged?.state === "active", `返工必须落成 active：${JSON.stringify(ledged)}`);
@@ -2410,7 +2406,7 @@ await check(
 			const before = ledgerBytes(fixture.paths);
 			const cleanup = breakLedgerWrite(fixture.paths);
 			try {
-				const talk = await rt.sendTalk("boss", "w1", `打回：${taskId} 请补测试`);
+				const talk = await rt.reworkTask("boss", taskId, `打回：${taskId} 请补测试`);
 				assert(!talk.ok, `写盘失败时返工必须显式失败：${JSON.stringify(talk)}`);
 				assert(
 					talk.message.includes(taskId) && talk.message.includes("账本未落盘"),
@@ -2429,7 +2425,7 @@ await check(
 			} finally {
 				cleanup();
 			}
-			const again = await rt.sendTalk("boss", "w1", `打回：${taskId} 请补测试（已恢复）`);
+			const again = await rt.reworkTask("boss", taskId, `打回：${taskId} 请补测试（已恢复）`);
 			assert(again.ok, `恢复后返工必须成功：${JSON.stringify(again)}`);
 			const ledged = readTaskLedger(fixture.paths).get(taskId);
 			assert(ledged?.state === "active", `返工必须落成 active：${JSON.stringify(ledged)}`);
@@ -2497,7 +2493,7 @@ await check(
 				},
 			]);
 			rt.tasks.reloadAssignedTasks();
-			const talk = rt.sendTalk("boss", "m_fix", `打回：${taskId} 请继续改`);
+			const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改`);
 			await insertEntered.promise;
 			// 他台结单：把整份账本换空（这就是另一个前台删掉这一行的效果）。
 			writeTaskLedger(fixture.paths, new Map());
@@ -2687,7 +2683,7 @@ await check(
 			const lock = await holdLockElsewhere(fixture.paths);
 			assert(lock.ok, "前置：子进程必须真的占住项目锁");
 			try {
-				const talk = await rt.sendTalk("boss", "w1", `打回：${taskId} 补测试`);
+				const talk = await rt.reworkTask("boss", taskId, `打回：${taskId} 补测试`);
 				assert(!talk.ok, `锁忙返工必须显式失败：${JSON.stringify(talk)}`);
 				assert(syncCalls === 0, `未生效的返工不得重锚成员上下文（syncCalls=${syncCalls}）`);
 				assert(
@@ -2745,7 +2741,7 @@ await check(
 			assert(rt.pending.get(taskId)?.started !== undefined, "前置：原轮的 pending 必须已 started");
 			observations.inserts.length = 0;
 			const runsBefore = runs;
-			const talk = await rt.sendTalk("boss", "w1", `打回：${taskId} 先把收尾做完`);
+			const talk = await rt.reworkTask("boss", taskId, `打回：${taskId} 先把收尾做完`);
 			assert(talk.ok, `原轮仍在跑时的打回必须成功：${JSON.stringify(talk)}`);
 			const after = readTaskLedger(fixture.paths).get(taskId);
 			assert(after?.state === "active", `打回后账本必须回到 active：${JSON.stringify(after)}`);
@@ -2848,7 +2844,7 @@ await check(
 				return result;
 			};
 			observations.inserts.length = 0;
-			const talk = await rt.sendTalk("boss", "w1", `追加 ${taskId}：把日志也补上`);
+			const talk = await rt.reworkTask("boss", taskId, `追加 ${taskId}：把日志也补上`);
 			await secondRun.promise;
 			assert(talk.ok, `真 active 隔离单追加指令必须成功：${JSON.stringify(talk)}`);
 			assert(runs === 2, `必须为该 worktree 起一轮返工：runs=${runs}`);
@@ -2870,7 +2866,7 @@ await check(
 			);
 			// E4：R4 非 merge（新建 pending 切目录）必须走 `schedule`，run 正文就是这次 talk，不许退化成 defer。
 			assert(
-				ownMutation.run?.reworkPrompt === `[talk from boss]\n追加 ${taskId}：把日志也补上`,
+				ownMutation.run?.reworkPrompt === `[rework from boss]\n追加 ${taskId}：把日志也补上`,
 				`R4 非 merge 的 run 正文必须就是本次 talk：${JSON.stringify(ownMutation.run?.reworkPrompt)}`,
 			);
 			assert(
@@ -2935,7 +2931,7 @@ await check(
 			const lock = await holdLockElsewhere(fixture.paths);
 			assert(lock.ok, "前置：子进程必须真的占住项目锁");
 			try {
-				const talk = await rt.sendTalk("boss", "w1", `追加 ${taskId}：顺手把日志也补上`);
+				const talk = await rt.reworkTask("boss", taskId, `追加 ${taskId}：顺手把日志也补上`);
 				dirDuringTalk = rt.pool.memberDir("w1");
 				assert(talk.ok, `原地追加不写账本，锁忙也必须成功：${JSON.stringify(talk)}`);
 				assert(mutateCalls === 0, `原地追加根本不该进 mutate（否则会被无关锁忙拒掉）：mutateCalls=${mutateCalls}`);
@@ -3016,7 +3012,7 @@ await check(
 		rt.taskPromises.set(noRunId, Promise.resolve());
 		try {
 			// R2：行里有 run ⇒ 只把正文并进 run 快照。
-			const talkR2 = await rt.sendTalk("boss", "w1", `再补一句：${withRunId} 加断言`);
+			const talkR2 = await rt.reworkTask("boss", withRunId, `再补一句：${withRunId} 加断言`);
 			assert(talkR2.ok, `R2 追加必须成功：${JSON.stringify(talkR2)}`);
 			const r2Row = readTaskLedger(fixture.paths).get(withRunId);
 			assert(
@@ -3032,7 +3028,7 @@ await check(
 				`R2 必须回写内存 pending.reworkPrompt：${withRunPending.reworkPrompt}`,
 			);
 			// R2b：行里没有 run ⇒ 只翻 state，不造 run、不再排队。
-			const talkR2b = await rt.sendTalk("boss", "w1", `再补一句：${noRunId} 加断言`);
+			const talkR2b = await rt.reworkTask("boss", noRunId, `再补一句：${noRunId} 加断言`);
 			assert(talkR2b.ok, `R2b 追加必须成功：${JSON.stringify(talkR2b)}`);
 			const r2bRow = readTaskLedger(fixture.paths).get(noRunId);
 			assert(r2bRow?.state === "active" && r2bRow?.reportedDone === false, `R2b 必须翻回 active：${JSON.stringify(r2bRow)}`);
@@ -3140,7 +3136,7 @@ await check(
 			assert(rt.pending.get(taskId)?.started === undefined, "前置：被长任务挡着，这条 pending 还没开跑");
 			const runsBefore = runs;
 			observations.inserts.length = 0;
-			const talk = await rt.sendTalk("boss", "w1", `再补一句：${taskId} 加断言`);
+			const talk = await rt.reworkTask("boss", taskId, `再补一句：${taskId} 加断言`);
 			assert(talk.ok, `R2 追加必须成功：${JSON.stringify(talk)}`);
 			const row = readTaskLedger(fixture.paths).get(taskId);
 			assert(
@@ -3226,7 +3222,7 @@ await check(
 			const runsBefore = runs;
 			observations.inserts.length = 0;
 			prompts.length = 0;
-			const talk = await rt.sendTalk("boss", "w1", `再补一句：${taskId} 加断言`);
+			const talk = await rt.reworkTask("boss", taskId, `再补一句：${taskId} 加断言`);
 			assert(talk.ok, `未驱动 pending 必须真入队，ok:true：${JSON.stringify(talk)}`);
 			// 没有任何驱动者 ⇒ `schedule`：这一轮必须自己把 pending 挂上队列并跑起来（否则正文静默丢失）。
 			for (let i = 0; i < 400 && runs === runsBefore; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -3314,7 +3310,7 @@ await check(
 			rt.taskPromises.set(taskId, Promise.resolve());
 			const runsBefore = runs;
 			observations.inserts.length = 0;
-			const talk = await rt.sendTalk("boss", "w1", `再补一句：${taskId} 加断言`);
+			const talk = await rt.reworkTask("boss", taskId, `再补一句：${taskId} 加断言`);
 			assert(talk.ok, `R4 merge 必须成功：${JSON.stringify(talk)}`);
 			const after = readTaskLedger(fixture.paths).get(taskId);
 			assert(
@@ -3398,14 +3394,14 @@ await check(
 		rt.pending.set(taskId, pendingEntry);
 		try {
 			const text = `再补一句：${taskId} 再加点注释`;
-			const talk = await rt.sendTalk("boss", "w1", text);
+			const talk = await rt.reworkTask("boss", taskId, text);
 			assert(talk.ok, `R3 打回必须成功：${JSON.stringify(talk)}`);
 			assert(
 				observations.inserts.length === 1,
 				`R3 的原轮在跑，正文只能靠 steer 送一条：${JSON.stringify(observations.inserts.map((item) => item.name))}`,
 			);
 			assert(
-				observations.inserts[0].text === `[talk from boss]\n${text}`,
+				observations.inserts[0].text === `[rework from boss]\n${text}`,
 				`steer 的正文必须是本次 talk 全文：${JSON.stringify(observations.inserts[0].text)}`,
 			);
 			const row = readTaskLedger(fixture.paths).get(taskId);
@@ -3485,14 +3481,14 @@ await check(
 		rt.concurrentTasks.add(taskId);
 		try {
 			const text = `再补一句：${taskId} 加断言`;
-			const talk = await rt.sendTalk("boss", "w1", text);
+			const talk = await rt.reworkTask("boss", taskId, text);
 			assert(talk.ok, `insert 驱动的 pending 追加必须成功：${JSON.stringify(talk)}`);
 			assert(
 				observations.inserts.length === 1,
 				`insert 驱动的 pending 只能再 insert 一条：${JSON.stringify(observations.inserts.map((item) => item.name))}`,
 			);
 			assert(
-				observations.inserts[0].text === `[talk from boss]\n${text}`,
+				observations.inserts[0].text === `[rework from boss]\n${text}`,
 				`insert 的正文必须是本次 talk 全文：${JSON.stringify(observations.inserts[0].text)}`,
 			);
 			assert(runs === 0, `insert 驱动的追加不得另起回合：runs=${runs}`);
@@ -3605,7 +3601,7 @@ await check(
 		try {
 			const text = `再补一句：${taskId} 把日志也补上`;
 			const rowBefore = JSON.stringify(readTaskLedger(fixture.paths).get(taskId));
-			const talk = await rt.sendTalk("boss", "w1", text);
+			const talk = await rt.reworkTask("boss", taskId, text);
 			assert(talk.ok, `R4-started 追加指令必须成功：${JSON.stringify(talk)}`);
 			// 正文只能 steer 进那一轮：一条 insert、不另起回合。
 			assert(
@@ -3613,7 +3609,7 @@ await check(
 				`R4-started 的正文只能 steer 一条：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 			);
 			assert(
-				observations.inserts[0].text === `[talk from boss]\n${text}`,
+				observations.inserts[0].text === `[rework from boss]\n${text}`,
 				`steer 的正文必须是本次 talk 全文：${JSON.stringify(observations.inserts[0].text)}`,
 			);
 			const rowAfter = JSON.stringify(readTaskLedger(fixture.paths).get(taskId));
@@ -3676,7 +3672,7 @@ await check(
 			observations.inserts.length = 0;
 			observations.prompts.length = 0;
 			const text = `追加：${taskId} 切目录之后的追加`;
-			const talk = await rt.sendTalk("boss", "w1", text);
+			const talk = await rt.reworkTask("boss", taskId, text);
 			assert(talk.ok, `隔离返工必须成功：${JSON.stringify(talk)}`);
 			await rt.settlePending(8000);
 			// 只认「这一轮返工」的切目录：窗口内可能因为别的回合也切一次，所以按「切到该 worktree」筛。
@@ -3699,7 +3695,7 @@ await check(
 				`本次正文必须投在 worktree 目录里：期望 ${wtRec.path}，实际 ${JSON.stringify(carriers[0])}`,
 			);
 			assert(
-				carriers[0].text === `[talk from boss]\n${text}`,
+				carriers[0].text === `[rework from boss]\n${text}`,
 				`投递的正文必须是本次 talk 全文：${JSON.stringify(carriers[0].text)}`,
 			);
 			// 主目录会话里一条都不能有。
@@ -3755,7 +3751,7 @@ await check(
 			const pendingEntry = liveRoundPending(taskId, wtRec, { generation: 1, prompt: seededRun.reworkPrompt });
 			rt.pending.set(taskId, pendingEntry);
 			const text = `窗口里的追加：${taskId} 补一句`;
-			const talk = await rt.sendTalk("boss", "w1", text);
+			const talk = await rt.reworkTask("boss", taskId, text);
 			assert(talk.ok, `窗口内的追加必须成功：${JSON.stringify(talk)}`);
 			// 窗口不投递：正文交给开跑的那一轮（`composeTaskPrompt` 会读它）。
 			assert(observations.inserts.length === 0, `窗口内不得 insert：${JSON.stringify(observations.inserts)}`);
@@ -3832,8 +3828,8 @@ await check(
 			rt.tasks.reloadAssignedTasks();
 			const pendingEntry = liveRoundPending(taskId, wtRec, { generation: 1, prompt: "[talk from boss]\n旧指令" });
 			rt.pending.set(taskId, pendingEntry);
-			const talkA = await rt.sendTalk("boss", "w1", `第一段：${taskId} 甲`);
-			const talkB = await rt.sendTalk("boss", "w1", `第二段：${taskId} 乙`);
+			const talkA = await rt.reworkTask("boss", taskId, `第一段：${taskId} 甲`);
+			const talkB = await rt.reworkTask("boss", taskId, `第二段：${taskId} 乙`);
 			assert(talkA.ok && talkB.ok, `窗口内两次 talk 都必须成功：${JSON.stringify([talkA.ok, talkB.ok])}`);
 			assert(observations.inserts.length === 0, `窗口内不得 insert：${JSON.stringify(observations.inserts)}`);
 			const body = pendingEntry.reworkPrompt;
@@ -3906,7 +3902,7 @@ await check(
 			observations.inserts.length = 0;
 			observations.prompts.length = 0;
 			const text = `窗口里的正文：${taskId} 崩溃前必落盘`;
-			const talk = await rt.sendTalk("boss", "w1", text);
+			const talk = await rt.reworkTask("boss", taskId, text);
 			assert(talk.ok, `窗口内的追加必须成功：${JSON.stringify(talk)}`);
 			// ① 锁内必须把它写进 run.reworkPrompt（崩溃前唯一的盘上载体）。
 			const after = readTaskLedger(fixture.paths).get(taskId);
@@ -4015,7 +4011,7 @@ await check(
 			observations.inserts.length = 0;
 			observations.prompts.length = 0;
 			const text = `窗口里的正文：${taskId} 不许 insert`;
-			const talk = await rt.sendTalk("boss", "w1", text);
+			const talk = await rt.reworkTask("boss", taskId, text);
 			assert(talk.ok, `R5 窗口内的追加必须成功：${JSON.stringify(talk)}`);
 			// 判 defer：一条 insert 都不许有（周宁实测旧口径会 insert 一条但正文进不了提示词 = 静默丢）。
 			assert(
@@ -4057,20 +4053,22 @@ await check(
 		stubPool(rt);
 		const observations = observeDirs(rt);
 		const realSetMemberDir = rt.pool.setMemberDir.bind(rt.pool);
+		let taskId = "";
 		let windowTalk;
 		rt.pool.setMemberDir = async (...args) => {
-			// 真实 barrier：`setMemberDir` 还没返回（`memberDirs` 未更新、`dirReady` 未置），此刻打回一条 talk。
+			// 真实 barrier：`setMemberDir` 还没返回（`memberDirs` 未更新、`dirReady` 未置），此刻打回一条 reworkTask。
 			// 这一轮的组合提示词必须发生在切目录之后，否则这段正文只会进会话、永远进不了提示词。
-			if (windowTalk === undefined && args[1] !== undefined) {
-				windowTalk = rt.sendTalk("boss", "w1", windowText);
+			if (taskId && windowTalk === undefined && args[1] !== undefined) {
+				windowTalk = rt.reworkTask("boss", taskId, windowText);
 			}
 			await realSetMemberDir(...args);
 		};
 		const windowText = "窗口 barrier 里的正文";
 		try {
 			const created = await rt.createTask("w1", "窗口 barrier 单", undefined, undefined, { isolate: true });
-			const taskId = created.taskId;
+			const createdId = created.taskId;
 			await rt.settlePending(5000);
+			taskId = createdId;
 			const wtRec = rt.worktreeOf(taskId);
 			assert(wtRec !== undefined, "前置：隔离任务必须留下 worktree");
 			assert(
@@ -4081,7 +4079,7 @@ await check(
 			observations.prompts.length = 0;
 			windowTalk = undefined;
 			// 打回一条：这一轮会切回该 worktree，钩子在 `setMemberDir` 里再追加一条 talk（= 窗口内）。
-			const talk = await rt.sendTalk("boss", "w1", `打回：${taskId} 切目录前的追加`);
+			const talk = await rt.reworkTask("boss", taskId, `打回：${taskId} 切目录前的追加`);
 			assert(talk.ok, `打回必须成功：${JSON.stringify(talk)}`);
 			if (windowTalk) await windowTalk;
 			await rt.settlePending(8000);
@@ -4167,10 +4165,10 @@ await check(
 			roundPrompts.length = 0;
 			const fence = fenceSyncMemberContext(rt);
 			// 第一条：激活后卡在 `syncMemberContext` 上（已登记、未入队）。
-			const firstTalk = rt.sendTalk("boss", "w1", `${firstText}（${taskId}）`);
+			const firstTalk = rt.reworkTask("boss", taskId, `${firstText}（${taskId}）`);
 			await fence.entered;
 			// 第二条：此刻账本已是 active、内存里必须已经有第一条登记的那条 pending。
-			const secondTalk = await rt.sendTalk("boss", "w1", `${secondText}（${taskId}）`);
+			const secondTalk = await rt.reworkTask("boss", taskId, `${secondText}（${taskId}）`);
 			fence.release();
 			const firstResult = await firstTalk;
 			assert(firstResult.ok, `第一条 talk 必须成功：${JSON.stringify(firstResult)}`);
@@ -4256,7 +4254,7 @@ await check(
 			]);
 			rt.tasks.reloadAssignedTasks();
 			const fence = fenceSyncMemberContext(rt);
-			const talk = rt.sendTalk("boss", "m_fix", `打回：${taskId} 请补测试`);
+			const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请补测试`);
 			await fence.entered;
 			const cancelled = await rt.finishTask("boss", taskId, { outcome: "cancelled" });
 			assert(cancelled.ok, `取消必须成功：${JSON.stringify(cancelled)}`);
@@ -4331,7 +4329,7 @@ await check(
 				},
 			]);
 			rt.tasks.reloadAssignedTasks();
-			const talk = rt.sendTalk("boss", "m_fix", `打回：${taskId} 请补断言`);
+			const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请补断言`);
 			await insertEntered.promise;
 			const cancelled = await rt.finishTask("boss", taskId, { outcome: "cancelled" });
 			assert(cancelled.ok, `取消必须成功：${JSON.stringify(cancelled)}`);
@@ -4394,7 +4392,7 @@ await check(
 			});
 			rt.pending.get(taskId).dirReady = true;
 			observations.inserts.length = 0;
-			const talk = rt.sendTalk("boss", "m_fix", `打回：${taskId} 请补测试`);
+			const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请补测试`);
 			await insertEntered.promise;
 			const cancelled = await rt.finishTask("boss", taskId, { outcome: "cancelled" });
 			assert(cancelled.ok, `取消必须成功：${JSON.stringify(cancelled)}`);
@@ -4467,11 +4465,11 @@ await check(
 			observations.inserts.length = 0;
 			observations.prompts.length = 0;
 			try {
-				const talk = await rt.sendTalk("boss", "w1", `再补一句：${taskId} ${appendText}`);
+				const talk = await rt.reworkTask("boss", taskId, `再补一句：${taskId} ${appendText}`);
 				assert(talk.ok, `早排现场的同目录追加必须成功：${JSON.stringify(talk)}`);
 				const recorded = readTaskLedger(fixture.paths).get(taskId);
 				assert(
-					recorded?.run?.reworkPrompt === `[talk from boss]\n再补一句：${taskId} ${appendText}`,
+					recorded?.run?.reworkPrompt === `[rework from boss]\n再补一句：${taskId} ${appendText}`,
 					`账本 run.reworkPrompt 必须正好是本次正文（不得有伪造旧段）：${JSON.stringify(recorded?.run?.reworkPrompt)}`,
 				);
 				assert(
@@ -4484,7 +4482,7 @@ await check(
 				);
 				assert(recorded?.run?.acceptedAt === acceptedAt, `活的恢复凭据 acceptedAt 不许动：${recorded?.run?.acceptedAt}`);
 				assert(
-					rt.pending.get(taskId)?.reworkPrompt === `[talk from boss]\n再补一句：${taskId} ${appendText}`,
+					rt.pending.get(taskId)?.reworkPrompt === `[rework from boss]\n再补一句：${taskId} ${appendText}`,
 					`内存 pending 也要补上同一段正文：${JSON.stringify(rt.pending.get(taskId)?.reworkPrompt)}`,
 				);
 				assert(
@@ -4554,7 +4552,7 @@ await check(
 			observations.inserts.length = 0;
 			observations.prompts.length = 0;
 			try {
-				const talk = await rt.sendTalk("boss", "w1", `再补一句：${taskId} ${secondText}`);
+				const talk = await rt.reworkTask("boss", taskId, `再补一句：${taskId} ${secondText}`);
 				const recorded = readTaskLedger(fixture.paths).get(taskId);
 				assert(talk.ok, `同目录追加必须成功：${JSON.stringify(talk)}`);
 				assert(
@@ -4637,7 +4635,7 @@ await check(
 			observations.inserts.length = 0;
 			observations.prompts.length = 0;
 			const runsBefore = runs;
-			const talk = await rt.sendTalk("boss", "w1", `再补一句：${taskId} ${newText}`);
+			const talk = await rt.reworkTask("boss", taskId, `再补一句：${taskId} ${newText}`);
 			assert(talk.ok, `接管驱动必须成功：${JSON.stringify(talk)}`);
 			for (let i = 0; i < 400 && runs === runsBefore; i += 1) {
 				await new Promise((resolve) => setTimeout(resolve, 10));
@@ -4690,7 +4688,7 @@ await check(
 			rt.pool.insert = async () => {
 				throw new Error("rack down");
 			};
-			const talk = await rt.sendTalk("boss", "m_fix", `打回：${taskId} 请补测试`);
+			const talk = await rt.reworkTask("boss", taskId, `打回：${taskId} 请补测试`);
 			assert(!talk.ok, `join 投递失败必须显式失败：${JSON.stringify(talk)}`);
 			assert(talk.message.includes(taskId), `失败文案必须带 taskId：${talk.message}`);
 			assert(talk.message.includes("未发出"), `失败文案必须说「未发出」：${talk.message}`);
@@ -4765,7 +4763,7 @@ await check(
 			};
 			observations.inserts.length = 0;
 			observations.prompts.length = 0;
-			const talk = await rt.sendTalk("boss", "w1", `再补一句：${taskId} ${text}`);
+			const talk = await rt.reworkTask("boss", taskId, `再补一句：${taskId} ${text}`);
 			assert(talk.ok, `隔离活 pending 的追加必须成功：${JSON.stringify(talk)}`);
 			const recorded = readTaskLedger(fixture.paths).get(taskId);
 			assert(
@@ -5402,7 +5400,7 @@ await check(
 			observations.prompts.length = 0;
 			warnings.length = 0;
 			const fence = fenceSyncMemberContext(rt);
-			const talk = rt.sendTalk("boss", "w1", `打回：${taskId} 请继续改`);
+			const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改`);
 			await fence.entered;
 			// 执行期窗口：另一个前台在锁内把这一单改派给 w2（并把状态翻回待验收）。
 			const beforeText = readTaskLedger(fixture.paths).get(taskId)?.lastReportText;
@@ -5652,7 +5650,7 @@ await check(
 			writeFileSync(fixture.paths.tasks, good.subarray(0, good.length - 40));
 			const broken = ledgerBytes(fixture.paths);
 			observations.inserts.length = 0;
-			const talk = await rt.sendTalk("boss", "m_fix", `打回：${taskId} 请继续改`);
+			const talk = await rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改`);
 			assert(!talk.ok, `账本读失败必须显式失败：${JSON.stringify(talk)}`);
 			assert(talk.message.includes("未发出"), `文案必须说「未发出」：${talk.message}`);
 			assert(
@@ -5725,7 +5723,7 @@ await check(
 		const fence = fenceSyncMemberContext(rt);
 		try {
 			const text = `打回：${taskId} 原回合还在跑，补一条约束`;
-			const talk = rt.sendTalk("boss", "w1", text);
+			const talk = rt.reworkTask("boss", taskId, text);
 			await fence.entered;
 			// 真实结单入口（另一个前台）：取消会先删账本行，而 `plan.pending` 是这次 talk 新造的对象，
 			// 拿不到那条 `cancellation` —— 只有投前重读盘才看得出来。
@@ -5802,7 +5800,7 @@ await check(
 			rt.tasks.reloadAssignedTasks();
 			observations.inserts.length = 0;
 			const text = `打回：${taskId} 补断言`;
-			const talk = rt.sendTalk("boss", "m_fix", text);
+			const talk = rt.reworkTask("boss", taskId, text);
 			await fence.entered;
 			// 别台直接验收结单：`done` 不 abort 回合，取消信号在这条路上靠不住，只能靠投前重读。
 			const finished = await other.finishTask("boss", taskId, { outcome: "done" });
@@ -5867,7 +5865,7 @@ await check(
 			]);
 			rt.tasks.reloadAssignedTasks();
 			observations.inserts.length = 0;
-			const talk = rt.sendTalk("boss", "m_fix", `打回：${taskId} 补断言`);
+			const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 补断言`);
 			await fence.entered;
 			// 屏障期间账本被写坏：激活时那份快照已经过期，投前这一次重读必须拿到「读不出来」并 fail closed。
 			const good = readFileSync(fixture.paths.tasks);

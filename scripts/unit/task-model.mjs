@@ -275,7 +275,7 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 	const directTalk = createTalkTool(1, "planner", "", () => true);
 	const talkEmitted = [];
 	const deptTalk = createTalkTool(1, "worker", "修复部", (ev) => { talkEmitted.push(ev); return true; });
-	assert(mgrTalk.description.includes("其他部门的现任部长"), `部长 talk 描述应写明可联系其他部长：${mgrTalk.description}`);
+	assert(mgrTalk.description.includes("直属子部门部长") && mgrTalk.description.includes("兄弟部长"), `部长 talk 描述应写明树形部门联系范围：${mgrTalk.description}`);
 	assert(directTalk.description.includes("boss 直属成员") && directTalk.description.includes("所有部门的现任部长"), `直属 talk 描述应写明权限：${directTalk.description}`);
 	assert(deptTalk.description.includes("修复部") && deptTalk.description.includes("严禁直接 talk boss"), `部门成员 talk 描述应禁 talk boss：${deptTalk.description}`);
 
@@ -315,11 +315,11 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 		assert(bossMsgs.some((m) => m.includes("数据损坏风险") && m.includes("部长失联且可能丢数据")), `boss 应收到紧急越级上报：${JSON.stringify(bossMsgs)}`);
 		assert(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("抄送") && m.text.includes("数据损坏风险")), `本部门部长应收到抄送：${JSON.stringify(memberMsgs)}`);
 
-		// 部长侧 handleMemberTalk 桥接透传 taskId：传不存在的 taskId 应被拦截并回复给部长
+		// 部长侧 handleMemberReworkTask 桥接透传 taskId：传不存在的 taskId 应被拦截并回复给部长
 		memberMsgs.length = 0;
-		handler("m_fix", { kind: "talk", requestId: "req-m-talk", generation: 1, target: "w1", text: "补改一处", taskId: "t-missing-mgr" });
+		handler("m_fix", { kind: "rework_task", requestId: "req-m-rework", generation: 1, taskId: "t-missing-mgr", text: "补改一处" });
 		await new Promise((resolve) => setImmediate(resolve));
-		assert(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("t-missing-mgr")), `部长 talk 的显式 taskId 应透传并拦截：${JSON.stringify(memberMsgs)}`);
+		assert(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("t-missing-mgr")), `部长 rework_task 的不存在 taskId 应透传并拦截：${JSON.stringify(memberMsgs)}`);
 
 		// boss talk：空团队首建期 blocked、自发自收 blocked、超长 blocked、取消信号 blocked、投递异常 error
 		const emptyDir = mkdtempSync(join(tmpdir(), "steward-talk-empty-"));
@@ -446,20 +446,20 @@ await check("task-model/lifecycle：审查部↔修复部跨部协作、并行�
 		);
 		assert(runtime.memberContextOf("m_fix").state.includes("pending_review"), "交卷后老周状态块该任务应标为 pending_review");
 
-		// 5) 老陈先用 talk 打回修改（不结单、立刻唤醒老周）
+		// 5) 老陈先用 rework_task 打回修改（不结单、立刻唤醒老周）
 		handler("m_rev", {
-			kind: "talk",
-			requestId: "talk-1",
+			kind: "rework_task",
+			requestId: "rework-1",
 			generation: 1,
-			target: "m_fix",
+			taskId: t2Id,
 			text: "请补一条暗色模式切换断言",
 		});
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		assert(
-			inserted.some((m) => m.name === "m_fix" && m.text.includes("[talk from 老陈]") && m.text.includes("暗色模式切换断言")),
-			`老陈 talk 应立即送达老周：${JSON.stringify(inserted)}`,
+			inserted.some((m) => m.name === "m_fix" && m.text.includes("[rework from 老陈]") && m.text.includes("暗色模式切换断言")),
+			`老陈 rework_task 应立即送达老周：${JSON.stringify(inserted)}`,
 		);
-		assert(runtime.assignedTasksOf("m_fix").some((t) => t.taskId === t2Id), "talk 打回不应删除任务");
+		assert(runtime.assignedTasksOf("m_fix").some((t) => t.taskId === t2Id && t.state === "active"), "rework_task 打回应保留任务并重激活为 active");
 
 		// 6) 老陈确认无误，调用 finish_task 结单 t2Id → 从老周状态块删除并重锚为 idle
 		handler("m_rev", {
@@ -692,9 +692,9 @@ await check("task-model/bug2-worktree-rework：隔离任务被 talk 打回返工
 		assert(runtime.pool.memberDir("w1") === undefined, "首轮结束后应复位主目录以便 boss 检查");
 		assert(existsSync(join(wt.path, "round1.txt")) && !existsSync(join(dir, "round1.txt")), "首轮改动只在 worktree");
 
-		// 上级通过 talk 打回修改
-		const talked = await runtime.sendTalk("boss", "w1", "请补写 round2.txt");
-		assert(talked.ok, `talk 打回应成功：${talked.message}`);
+		// 上级通过 rework_task 显式打回修改
+		const talked = await runtime.reworkTask("boss", t1.taskId, "请补写 round2.txt");
+		assert(talked.ok, `rework_task 打回应成功：${talked.message}`);
 		await reworkDone.promise;
 		await runtime.settlePending(3000);
 
@@ -1184,13 +1184,19 @@ await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个�
 		const wt2 = rt.worktreeOf(t2.taskId);
 		assert(wt1 && wt2 && wt1.path !== wt2.path, "两条任务应各自拥有独立 worktree");
 
-		// 1) 未写明 taskId 的模糊返工应被拒绝，避免写错 worktree。
-		const ambiguous = await rt.sendTalk("boss", "w1", "请补写边界测试");
-		assert(!ambiguous.ok && ambiguous.message.includes("taskId"), `多隔离任务未指定编号应拒绝返工：${JSON.stringify(ambiguous)}`);
-		assert(rt.assignedTasksOf("w1").every((r) => r.state === "pending_review"), "被拒后两条任务均应保持 pending_review");
+		// 1) 纯 talk（即使不带 taskId 或正文提及）绝不误触发返工，两条任务保持 pending_review。
+		const talkInserts = [];
+		rt.pool.insert = async (name, text) => {
+			talkInserts.push({ name, text });
+			return "";
+		};
+		const pureTalk = await rt.sendTalk("boss", "w1", "顺便问一句，刚才的边界测试覆盖了哪些分支？");
+		assert(pureTalk.ok, `纯 talk 询问事实应成功：${JSON.stringify(pureTalk)}`);
+		assert(talkInserts.length === 1 && observed.length === 2, "纯 talk 不得触发新的返工回合");
+		assert(rt.assignedTasksOf("w1").every((r) => r.state === "pending_review"), "纯 talk 后两条待验收任务均应保持 pending_review");
 
-		// 2) 正文中写明第二个任务编号：只重新激活 t2，并切进 wt2 执行。
-		const rework = await rt.sendTalk("boss", "w1", `请针对 ${t2.taskId} 补写 round3.txt`);
+		// 2) 通过 reworkTask 指定第二个任务编号：只重新激活 t2，并切进 wt2 执行。
+		const rework = await rt.reworkTask("boss", t2.taskId, "请补写 round3.txt");
 		assert(rework.ok, `指定 t2 编号的返工应成功：${JSON.stringify(rework)}`);
 		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "t1 不应被误激活");
 		await rt.settlePending(3000);
@@ -1200,14 +1206,14 @@ await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个�
 		assert(!existsSync(join(wt1.path, "round3.txt")), "返工改动绝不能写进 wt1");
 		assert(!existsSync(join(dir, "round3.txt")), "返工改动绝不能写进主目录");
 
-		// 3) 显式传 taskId 参数（正文不写编号）：精准激活 t1 并切进 wt1，同时拦截目标错配与不存在的工单。
-		const wrongTarget = await rt.sendTalk("boss", "w2", "顺手改一下", t1.taskId);
+		// 3) 校验 talk 错配 taskId 拦截、reworkTask 拦截不存在工单、以及显式返工 t1 切进 wt1。
+		const wrongTarget = await rt.sendTalk("boss", "w2", "顺手问一下", t1.taskId);
 		assert(!wrongTarget.ok && wrongTarget.message.includes("w1"), `显式 taskId 与 target 不符应拒绝：${JSON.stringify(wrongTarget)}`);
-		const missingId = await rt.sendTalk("boss", "w1", "返工已不存在的工单", "t-missing-999");
-		assert(!missingId.ok && missingId.message.includes("t-missing-999"), `不存在或已结单的显式 taskId 应拒绝：${JSON.stringify(missingId)}`);
+		const missingId = await rt.reworkTask("boss", "t-missing-999", "返工已不存在的工单");
+		assert(!missingId.ok && missingId.message.includes("t-missing-999"), `不存在或已结单的 taskId 应拒绝：${JSON.stringify(missingId)}`);
 
-		const explicitRework = await rt.sendTalk("boss", "w1", "补写 round4.txt", t1.taskId);
-		assert(explicitRework.ok, `显式传 taskId 的返工应成功：${JSON.stringify(explicitRework)}`);
+		const explicitRework = await rt.reworkTask("boss", t1.taskId, "补写 round4.txt");
+		assert(explicitRework.ok, `显式返工 t1 应成功：${JSON.stringify(explicitRework)}`);
 		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state === "pending_review", "显式返工 t1 时 t2 应保持 pending_review");
 		await rt.settlePending(3000);
 		assert(
@@ -1301,7 +1307,7 @@ await check("task-model/p2-5-rework-recovery-restart-and-reload：隔离返工�
 		const wt1 = rt1.worktreeOf(t1.taskId);
 		assert(wt1 && existsSync(t1.reportPath), "首轮应建出 worktree 并写出报告");
 
-		const talked = await rt1.sendTalk("boss", "w1", `请针对 ${t1.taskId} 补写 r2.txt`);
+		const talked = await rt1.reworkTask("boss", t1.taskId, "请补写 r2.txt");
 		assert(talked.ok, `发起返工应成功：${talked.message}`);
 		await enteredRework.promise;
 		await rt1.stopAndWait();
@@ -1355,7 +1361,7 @@ await check("task-model/p2-5-rework-recovery-restart-and-reload：隔离返工�
 		const t2 = await rt3.createTask("w1", "隔离任务 reload", undefined, undefined, { isolate: true });
 		await rt3.settlePending(3000);
 		const wt2 = rt3.worktreeOf(t2.taskId);
-		const talked = await rt3.sendTalk("boss", "w1", `请针对 ${t2.taskId} 补写 reload.txt`);
+		const talked = await rt3.reworkTask("boss", t2.taskId, "请补写 reload.txt");
 		assert(talked.ok, `发起返工应成功：${talked.message}`);
 		await enteredRework.promise;
 		const snapshot = rt3.snapshotReloadTasks();
@@ -1694,7 +1700,7 @@ await check("task-model/r2-4-normal-rework-recovery：普通（非隔离）工�
 		await rt1.settlePending(2000);
 		assert(readFileSync(t1.reportPath, "utf8").includes("普通任务初稿正文"), "首轮应写出初稿报告");
 
-		const talked = await rt1.sendTalk("boss", "w1", "请把初稿改成终稿");
+		const talked = await rt1.reworkTask("boss", t1.taskId, "请把初稿改成终稿");
 		assert(talked.ok, `打回返工应成功：${talked.message}`);
 		await enteredRework.promise;
 		await rt1.stopAndWait();
@@ -1763,9 +1769,11 @@ await check("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一�
 		const t3 = await rt.createTask("r1", "审查模块 C");
 		await enteredRunning.promise;
 
-		// 不带 taskId 的一句 talk：两张 pending_review 一起打回。
-		const talked = await rt.sendTalk("boss", "r1", "两份初稿都请补充边界测试后重提");
-		assert(talked.ok, `打回返工应成功：${talked.message}`);
+		// 逐单显式 reworkTask：两张 pending_review 分别打回。
+		const rw1 = await rt.reworkTask("boss", t1.taskId, "第一份初稿请补充边界测试后重提");
+		assert(rw1.ok, `打回返工 t1 应成功：${rw1.message}`);
+		const rw2 = await rt.reworkTask("boss", t2.taskId, "第二份初稿请补充边界测试后重提");
+		assert(rw2.ok, `打回返工 t2 应成功：${rw2.message}`);
 
 		// 1) 每条被打回的工单都必须进入 pending、落盘 tasks.json，并各自收到一条触发消息。
 		const reactivatedIds = [t1.taskId, t2.taskId];
@@ -1780,16 +1788,16 @@ await check("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一�
 		for (const item of storedAll) {
 			assert(item.reworkPrompt?.includes("补充边界测试") && Boolean(item.priorReportKey), `tasks.json 条目 ${item.taskId} 应带 reworkPrompt 与 priorReportKey`);
 		}
-		assert(inserts.length === 1, `同一条 talk 只能插入一次，实际 ${inserts.length} 条：${JSON.stringify(inserts)}`);
-		assert(inserts[0]?.includes("补充边界测试"), `插入的触发消息应含打回内容：${inserts[0]}`);
+		assert(inserts.length === 2, `两条 rework_task 各插入一次，实际 ${inserts.length} 条：${JSON.stringify(inserts)}`);
+		assert(inserts.every((text) => text.includes("补充边界测试")), `插入的触发消息应含打回内容：${JSON.stringify(inserts)}`);
 		// 插入那一刻（早于任何异步唤醒完成）两条工单就必须已经持久化并可恢复。
 		assert(
 			pendingAtInsert !== null && reactivatedIds.every((id) => pendingAtInsert.includes(id)),
-			`插入发生时两条返工都必须已在内存 pending：${JSON.stringify(pendingAtInsert)}`,
+			`第二条插入发生时两条返工都必须已在内存 pending：${JSON.stringify(pendingAtInsert)}`,
 		);
 		assert(
 			storedAtInsert !== null && reactivatedIds.every((id) => storedAtInsert.includes(id)),
-			`插入发生时两条返工都必须已落盘 tasks.json：${JSON.stringify(storedAtInsert)}`,
+			`第二条插入发生时两条返工都必须已落盘 tasks.json：${JSON.stringify(storedAtInsert)}`,
 		);
 		assert(t3.taskId !== t1.taskId && t3.taskId !== t2.taskId, "忙碌中的第三条任务不应被误打回");
 
@@ -1852,9 +1860,11 @@ await check("task-model/r2-5-multi-nonwrite-rework-insert-fails：忙碌非写�
 		const t3 = await rt.createTask("r1", "审查模块 C");
 		await enteredRunning.promise;
 
-		const talked = await rt.sendTalk("boss", "r1", "两份初稿都请补充边界测试后重提");
-		assert(talked.ok, `触发插入失败不应让 talk 整体失败：${talked.message}`);
-		assert(inserts.length === 1, `同一条 talk 只插入一次，实际 ${inserts.length} 条`);
+		const rw1 = await rt.reworkTask("boss", t1.taskId, "初稿 1 请补充边界测试后重提");
+		assert(rw1.ok, `触发插入失败不应让 reworkTask t1 整体失败：${rw1.message}`);
+		const rw2 = await rt.reworkTask("boss", t2.taskId, "初稿 2 请补充边界测试后重提");
+		assert(rw2.ok, `触发插入失败不应让 reworkTask t2 整体失败：${rw2.message}`);
+		assert(inserts.length === 2, `两条 rework_task 各尝试插入一次，实际 ${inserts.length} 条`);
 		// 插入失败时，补位走的不是「跳过」：两条返工仍在 pending 与快照里，等串行队列执行。
 		assert(
 			pendingAtInsert !== null && [t1.taskId, t2.taskId].every((id) => pendingAtInsert.includes(id)),
@@ -1923,10 +1933,12 @@ await check("task-model/r2-5-multi-nonwrite-rework-cancel-during-insert：插入
 		await enteredRunning.promise;
 
 		cancelledId = t1.taskId;
-		const talked = await rt.sendTalk("boss", "r1", "两份初稿都请补充边界测试后重提");
-		assert(talked.ok, `打回返工应成功：${talked.message}`);
-		// finish_task 取消时也会给成员插入一条通知，所以只教打回触发那一条。
-		assert(inserts.filter((text) => text.includes("补充边界测试")).length === 1, `同一条 talk 只应插入一次，实际 ${JSON.stringify(inserts)}`);
+		const rw1 = await rt.reworkTask("boss", t1.taskId, "初稿 1 请补充边界测试后重提");
+		assert(!rw1.ok, `插入期间被取消的单条返工应显式失败：${JSON.stringify(rw1)}`);
+		const rw2 = await rt.reworkTask("boss", t2.taskId, "初稿 2 请补充边界测试后重提");
+		assert(rw2.ok, `未取消的返工 t2 应成功：${rw2.message}`);
+		// finish_task 取消时也会给成员插入一条通知，所以只数打回触发那两条。
+		assert(inserts.filter((text) => text.includes("补充边界测试")).length === 2, `两条返工应各插入一次，实际 ${JSON.stringify(inserts)}`);
 		assert(!rt.snapshotReloadTasks().some((item) => item.taskId === cancelledId), `被取消的返工不应再留在 pending：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`);
 		assert(!readTasks(paths).some((item) => item.taskId === cancelledId), `被取消的返工不应再留在 tasks.json：${JSON.stringify(readTasks(paths).map((i) => i.taskId))}`);
 
@@ -3444,8 +3456,8 @@ await check("task-model/g-unit：失败工单进 pending_review 可返工，存�
 			assert(digest(path).status === "failed", `夹具失败报告应可读为 failed：${JSON.stringify(digest(path))}`);
 			assert(readTasks(paths).some((t) => t.taskId === taskId), "有效 journal 必须在 readTasks 里可见（否则判据不可达）");
 			const before = runs;
-			const talk = await rt.sendTalk("boss", "w1", `请返工 ${taskId}`);
-			assert(talk.ok, `talk 应返回 ok：${JSON.stringify(talk)}`);
+			const talk = await rt.reworkTask("boss", taskId, "请返工");
+			assert(talk.ok, `reworkTask 应返回 ok：${JSON.stringify(talk)}`);
 			// 排程是异步的：必须等本可能在途的返工跑完，才能断言「真的没重派」。
 			await rt.settlePending(2000);
 			assert(runs === before, `有未结 journal 的同 id 孤儿不得重派，runs ${before}→${runs}`);
@@ -3467,8 +3479,8 @@ await check("task-model/g-unit：失败工单进 pending_review 可返工，存�
 			]);
 			assert(!readTasks(paths).some((t) => t.taskId === taskId), "已结算的旧 journal 不得再算有效快照");
 			const before = runs;
-			const talk = await rt.sendTalk("boss", "w1", `请返工 ${taskId}`);
-			assert(talk.ok, `talk 应返回 ok：${JSON.stringify(talk)}`);
+			const talk = await rt.reworkTask("boss", taskId, "请返工");
+			assert(talk.ok, `reworkTask 应返回 ok：${JSON.stringify(talk)}`);
 			await rt.settlePending(5000);
 			assert(runs > before, `无有效 journal 的失败孤儿必须允许重派，runs ${before}→${runs}`);
 			const rec = rt.assignedTasksOf("w1").find((r) => r.taskId === taskId);
@@ -3521,11 +3533,11 @@ await check("task-model/g-unit：失败工单进 pending_review 可返工，存�
 			seedOrphan(rt, orphanId, orphanPath);
 			const doomed = rt.assignedTasksOf("w1").find((rec) => rec.taskId === orphanId);
 			assert(doomed?.state === "active", `孤儿夹具应停在 active：${JSON.stringify(doomed)}`);
-			const talk = await rt.sendTalk("boss", "w1", "请返工刚刚那件");
-			assert(!talk.ok, `真 active 与孤儿同在时必须拒绝含糊打回：${JSON.stringify(talk)}`);
-			assert(talk.message.includes("写明具体 taskId"), `拒绝文案必须要求指名 taskId：${talk.message}`);
+			const talked = await rt.sendTalk("boss", "w1", "顺便问一下现在到哪步了");
+			assert(talked.ok, `纯 talk 不应误触发孤儿重排：${JSON.stringify(talked)}`);
 			const keptOrphan = rt.assignedTasksOf("w1").find((rec) => rec.taskId === orphanId);
-			assert(keptOrphan?.state === "active", `含糊打回不得把孤儿悄悄改成别的状态：${JSON.stringify(keptOrphan)}`);
+			assert(keptOrphan?.state === "active", `纯 talk 不得把孤儿悄悄改成别的状态：${JSON.stringify(keptOrphan)}`);
+			assert(!rt.pending.has(orphanId), "纯 talk 不得把孤儿偷偷入队");
 			settle.resolve({ status: "done", text: "隔离任务完工" });
 			await rt.settlePending(5000);
 		}
@@ -3548,8 +3560,8 @@ await check("task-model/g-unit：失败工单进 pending_review 可返工，存�
 			const before = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
 			assert(before?.state === "pending_review" && before.reportedDone === true, `report(done) 后应为待验收：${JSON.stringify(before)}`);
 			assert(rt.pending.has(task.taskId), "原轮未结束时 pending 里应仍有它");
-			const talk = await rt.sendTalk("boss", "w1", `请返工 ${task.taskId}`);
-			assert(talk.ok, `talk 应返回 ok：${JSON.stringify(talk)}`);
+			const talk = await rt.reworkTask("boss", task.taskId, "请返工");
+			assert(talk.ok, `reworkTask 应返回 ok：${JSON.stringify(talk)}`);
 			const after = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
 			assert(after?.state === "active" && after.reportedDone === false, `打回后必须回 active 且清 reportedDone，实际 ${JSON.stringify(after)}`);
 			settle.resolve({ status: "done", text: "返工后的交付" });
@@ -3965,7 +3977,7 @@ await check("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 a
 			// 否则打回写入的 `active` 会被那一轮的尾巴按 `pending_review` 覆盖回去。
 			await rt.settlePending(3000);
 			assert(rt.assignedTasks.get(task.taskId)?.state === "pending_review", "首轮正常结算应进待验收");
-			const talk = await rt.sendTalk("boss", "w1", `返工 ${task.taskId}：报告不完整`);
+			const talk = await rt.reworkTask("boss", task.taskId, "报告不完整");
 			assert(talk.ok, `打回应成功：${JSON.stringify(talk)}`);
 			const reworked = rt.assignedTasks.get(task.taskId);
 			assert(reworked?.state === "active" && reworked.reportedDone === false, `打回后账本必须回 active 且清 reportedDone：${JSON.stringify(reworked)}`);
@@ -4791,8 +4803,8 @@ await check("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_
 
 		// 2) Boss 带单号 talk 重开 t1，w1 进入 waiting 挂起；10 秒内 Boss 派新单 t2（进入排队）。
 		phase = "t1-rework";
-		const talkRes = await rt.sendTalk("boss", "w1", "导出补丁路径", t1.taskId);
-		assert(talkRes.ok, `带单号 talk 重开 t1 应成功：${JSON.stringify(talkRes)}`);
+		const talkRes = await rt.reworkTask("boss", t1.taskId, "导出补丁路径");
+		assert(talkRes.ok, `reworkTask 重开 t1 应成功：${JSON.stringify(talkRes)}`);
 		await reworkWaiting.promise;
 		assert(rt.tracker.get("w1")?.state === "waiting" && rt.tracker.get("w1")?.taskId === t1.taskId, "w1 应挂起在 t1 的 waiting 态");
 
@@ -5145,8 +5157,8 @@ await check("task-model/rework-early-finish-metrics：首轮已记 metricStatus=
 		const t1 = await rt.createTask("w1", "返工指标测试");
 		await rt.settlePending(3000);
 		phase = "r2";
-		const talked = await rt.sendTalk("boss", "w1", "再补两条边界检验", t1.taskId);
-		assert(talked.ok, `talk 重开应成功：${JSON.stringify(talked)}`);
+		const talked = await rt.reworkTask("boss", t1.taskId, "再补两条边界检验");
+		assert(talked.ok, `reworkTask 重开应成功：${JSON.stringify(talked)}`);
 		await r2Waiting.promise;
 
 		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "返工验收通过" });
@@ -5458,6 +5470,76 @@ await check("task-model/member-parent-visibility：成员注入块先己后父�
 		} finally {
 			rt.stop();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/rework-task-decoupled：talk 纯净化绝不误激活单条 pending_review，rework_task 显式打回并重挂 worktree", async () => {
+	const { createReworkTaskTool } = await load("tools/boss/rework-task.js");
+	const { createMemberReworkTaskTool } = await load("tools/member/rework-task.js");
+	const { authorize } = await load("team/authz.js");
+
+	const dir = initGitRepo("steward-rework-decoupled-");
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-rework-decoupled", deliverToBoss: () => {} });
+		const inserts = [];
+		let runs = 0;
+		const observedDirs = [];
+		rt.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			return "";
+		};
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async (name, prompt) => {
+			runs += 1;
+			observedDirs.push({ runs, dir: rt.pool.memberDir(name), prompt });
+			return { status: "done", text: `第 ${runs} 轮完成` };
+		};
+
+		// 权限校验：仅 boss 与原派活部长可 rework_task
+		assert(authorize(rt.team, { from: "boss", action: "rework_task", assigner: "m_fix" }).ok, "boss 应可 rework_task");
+		assert(authorize(rt.team, { from: "m_fix", action: "rework_task", assigner: "m_fix" }).ok, "原派活部长应可 rework_task");
+		assert(!authorize(rt.team, { from: "m_rev", action: "rework_task", assigner: "m_fix" }).ok, "非派活部长不得 rework_task");
+		assert(!authorize(rt.team, { from: "w1", action: "rework_task", assigner: "w1" }).ok, "普通成员不得 rework_task");
+
+		const bossRoot = await rt.createTask("boss", "顶层根任务");
+		const t1 = await rt.createTask("w1", "修复边界分支", undefined, undefined, { isolate: true });
+		await rt.settlePending(3000);
+		const wt = rt.worktreeOf(t1.taskId);
+		assert(wt && rt.assignedTasksOf("w1")[0]?.state === "pending_review", "前置：隔离单应进入 pending_review");
+
+		// 1) 验收前用 talk 询问事实（无论是否传 taskId）：绝不能把 pending_review 翻成 active，也不重跑、不切 worktree。
+		const ask1 = await rt.sendTalk("boss", "w1", "你改动的边界条件具体在哪一行？");
+		const ask2 = await rt.sendTalk("boss", "w1", "顺便确认下缓存失效分支测过没？", t1.taskId);
+		assert(ask1.ok && ask2.ok, `纯 talk 应均成功：${JSON.stringify([ask1, ask2])}`);
+		assert(runs === 1, `纯 talk 不得触发返工重跑，实际 runs=${runs}`);
+		assert(rt.assignedTasksOf("w1")[0]?.state === "pending_review", "纯 talk 后工单必须保持 pending_review");
+		assert(rt.pool.memberDir("w1") === undefined, "纯 talk 不得重挂隔离 worktree");
+		assert(inserts.length === 2 && inserts[1].text.includes(`(task ${t1.taskId})`), "带 taskId 的纯 talk 仅作上下文标注");
+
+		// 2) Boss 工具与 Member 工具校验：拒绝 boss 根任务，正常任务显式打回并切回原 worktree。
+		const bossTool = createReworkTaskTool(() => rt);
+		assert(bossTool.exposure === "model-only", "boss rework_task 须声明 model-only");
+		const rootRefused = await bossTool.execute("rw-root", { taskId: bossRoot.taskId, text: "重做" }, undefined, undefined, { cwd: dir });
+		assert(rootRefused.isError && rootRefused.content[0].text.includes("根任务"), `不得对 boss 根任务调 rework_task：${JSON.stringify(rootRefused)}`);
+
+		const rwRes = await bossTool.execute("rw-1", { taskId: t1.taskId, text: "补齐空数组边界单测" }, undefined, undefined, { cwd: dir });
+		assert(!rwRes.isError && rwRes.details?.status === "reworked", `rework_task 应成功打回：${JSON.stringify(rwRes)}`);
+		await rt.settlePending(3000);
+		assert(runs === 2 && observedDirs[1]?.dir === wt.path, `rework_task 必须切回原 worktree 执行：${JSON.stringify(observedDirs)}`);
+		assert(observedDirs[1]?.prompt.includes("[rework from boss]"), `返工消息头应使用 [rework from boss]：${observedDirs[1]?.prompt}`);
+
+		// 3) Manager 侧工具发出 rework_task 事件帧
+		const emitted = [];
+		const mgrTool = createMemberReworkTaskTool(1, (ev) => { emitted.push(ev); return true; });
+		assert(mgrTool.exposure === "model-only", "member rework_task 须声明 model-only");
+		const mgrRes = await mgrTool.execute("rw-m1", { taskId: t1.taskId, text: "补齐日志断言" });
+		assert(!mgrRes.isError && emitted.length === 1 && emitted[0].kind === "rework_task" && emitted[0].taskId === t1.taskId, `部长工具应发出 rework_task 帧：${JSON.stringify(emitted)}`);
+
+		await rt.stopAndWait();
+		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

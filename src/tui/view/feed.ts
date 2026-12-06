@@ -28,6 +28,7 @@ const TRANSITION_TTL_MS = 500;
 const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"create_task",
 	"update_task",
+	"rework_task",
 	"talk",
 	"finish_task",
 	"plan",

@@ -601,7 +601,11 @@ async function openMemberSession(
 		(event) => {
 			const entry = sessions.get(name);
 			if (entry) {
-				if (event.kind === "talk" || (event.kind === "delegate" && "task" in event && Boolean(event.task))) {
+				if (
+					event.kind === "talk" ||
+					event.kind === "rework_task" ||
+					(event.kind === "delegate" && "task" in event && Boolean(event.task))
+				) {
 					entry.awaitingReply = true;
 				} else if (event.kind === "report") {
 					if (event.reportKind === "blocker") entry.awaitingReply = true;

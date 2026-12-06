@@ -8,9 +8,9 @@ const parameters = Type.Object({
 	text: Type.String({
 		minLength: 1,
 		maxLength: TALK_MAX_CHARS,
-		description: `[必填] 在途纠偏、阻断性单点澄清或返工要点（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁复述前文、禁发「收到/好的」等无增量回执）`,
+		description: `[必填] 短促对话、在途纠偏或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁发「收到/好的」等礼貌回执）`,
 	}),
-	taskId: Type.Optional(Type.String({ description: "[选填] 打回返工（会重激活原工单并重挂 worktree）或关联特定工单时填写目标 taskId" })),
+	taskId: Type.Optional(Type.String({ description: "[选填] 仅作上下文标注关联的 taskId（纯沟通，不会重激活工单或重挂 worktree；打回返工请用 rework_task）" })),
 });
 
 function talkDocsFor(role: string | undefined, department: string | undefined): {
@@ -22,12 +22,11 @@ function talkDocsFor(role: string | undefined, department: string | undefined): 
 	if (role === "manager") {
 		return {
 			description:
-				`仅用于在途任务紧急纠偏、阻断性单点澄清或打回返工（限 ${TALK_MAX_CHARS} 字内；打回待验收工单会将其重激活回 active、重挂隔离 worktree 并入队，非打回沟通勿误触）。作为部长，你只能 talk 给：boss、本部门成员、以及其他部门的现任部长；禁止越权 talk 外部门普通成员。正式派活用 create_task，查进度用 get_task，向上汇报用 report。`,
-			promptSnippet: `向 boss、本部门成员或其他部门部长发送短促纠偏/阻断澄清，或传 taskId 打回返工（限 ${TALK_MAX_CHARS} 字）。`,
+				`纯沟通工具：用于在途纠偏、验收前事实核实或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；不动工单状态也不重挂 worktree）。可联系上级（boss 或父部门部长）、本部门直属成员、直属子部门部长及同父级兄弟部长。打回返工请调 rework_task，正式派活调 create_task，查进度调 get_task，向上汇报调 report。`,
+			promptSnippet: `向授权范围内同事/下属/上级发送纯沟通澄清（限 ${TALK_MAX_CHARS} 字，不动工单状态；打回返工用 rework_task）。`,
 			promptGuidelines: [
-				"严控使用范围：仅限紧急纠偏、阻断澄清或打回返工；禁催问进度（用 get_task）、禁同步长背景（用 note）、禁贴代码块与原始日志、禁发「收到/好的」礼貌回执。",
-				"打回下属返工时显式传 taskId（单次 talk 勿同时返工多个隔离任务），text 只写本轮增量修改点。",
-				"可 talk 范围：boss、本部门全员、其他部门现任部长；向上级汇报进展/阻塞/交卷一律用 report。",
+				"纯沟通工具：禁催进度（用 get_task）、禁同步长背景（用 note）、禁贴代码块与原始日志、禁发礼貌回执。",
+				"打回下属返工请显式调用 rework_task({ taskId, text })；向上级汇报进展/阻塞/交卷一律用 report。",
 			],
 		};
 	}

@@ -31,6 +31,7 @@ export type ReportEvent = Extract<RackEvent, { kind: "report" }>;
 export type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 export type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
+export type ReworkTaskEvent = Extract<RackEvent, { kind: "rework_task" }>;
 export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
 export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
@@ -55,6 +56,10 @@ export type UpdatePlanResult =
 
 export type SendTalkResult =
 	| { ok: true; target: string; codename: string; message: string }
+	| { ok: false; status?: "blocked" | "error"; message: string };
+
+export type ReworkTaskResult =
+	| { ok: true; taskId: string; target: string; codename: string; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export interface PauseResult {
@@ -272,6 +277,7 @@ export interface RuntimeHost {
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
+	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult>;
 	finishTask(actor: string, taskId: string, opts?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;

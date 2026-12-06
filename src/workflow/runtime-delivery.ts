@@ -16,6 +16,7 @@ import {
 	type MemberIdentity,
 	type PlanEvent,
 	type ReportEvent,
+	type ReworkTaskEvent,
 	type RuntimeHost,
 	type TalkEvent,
 	type UpdateTaskEvent,
@@ -550,7 +551,7 @@ export class DeliveryController {
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
 		const doneHint = settled
-			? `\n\n[steward] 对方已提交验收，确认无误请调 finish_task({ taskId: "${event.taskId}" }) 结单；如需修改请用 talk 打回。`
+			? `\n\n[steward] 对方已提交验收，确认无误请调 finish_task({ taskId: "${event.taskId}" }) 结单；如需修改请调 rework_task({ taskId: "${event.taskId}", text }) 打回返工。`
 			: "";
 
 		if (shouldGoBoss) {
@@ -675,6 +676,13 @@ export class DeliveryController {
 		if (!result.ok) {
 			await this.replyToManager(actor, result.message);
 		}
+	}
+
+	async handleMemberReworkTask(actor: MemberIdentity, event: ReworkTaskEvent): Promise<void> {
+		const sender = this.host.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const result = await this.host.reworkTask(actor.name, event.taskId, event.text);
+		await this.replyToManager(actor, result.message);
 	}
 
 	async handleMemberFinishTask(actor: MemberIdentity, event: FinishTaskEvent): Promise<void> {

@@ -55,6 +55,7 @@ import {
 	type QueuedTask,
 	type ReloadTask,
 	type ResumeResult,
+	type ReworkTaskResult,
 	type RuntimeHost,
 	type SendTalkResult,
 	type StewardRuntimeOptions,
@@ -318,6 +319,7 @@ export class StewardRuntime {
 			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
 			refreshMemberPlanStatus: (memberName, treeLines) => rt.refreshMemberPlanStatus(memberName, treeLines),
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
+			reworkTask: (from, taskId, text, signal) => rt.reworkTask(from, taskId, text, signal),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			pendingApproval: () => rt.pendingApproval(),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
@@ -373,6 +375,7 @@ export class StewardRuntime {
 				event.kind === "delegate" ||
 				event.kind === "note" ||
 				event.kind === "talk" ||
+				event.kind === "rework_task" ||
 				event.kind === "finish_task" ||
 				event.kind === "update_task" ||
 				event.kind === "plan" ||
@@ -388,6 +391,8 @@ export class StewardRuntime {
 					this.delivery.deliverReport(sender, event);
 				} else if (event.kind === "talk") {
 					void this.delivery.handleMemberTalk(actor, event);
+				} else if (event.kind === "rework_task") {
+					void this.delivery.handleMemberReworkTask(actor, event);
 				} else if (event.kind === "finish_task") {
 					void this.delivery.handleMemberFinishTask(actor, event);
 				} else if (event.kind === "update_task") {
@@ -1561,6 +1566,10 @@ export class StewardRuntime {
 
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult> {
 		return this.tasks.sendTalk(from, targetRaw, text, taskId, signal);
+	}
+
+	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult> {
+		return this.tasks.reworkTask(from, taskId, text, signal);
 	}
 
 	finishTask(

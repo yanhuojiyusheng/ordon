@@ -9,6 +9,7 @@ import { createNoteTool } from "./note.ts";
 import { createMemberPlanTool, type MemberActiveTaskRef } from "./plan.ts";
 import { createReportTool } from "./report.ts";
 import type { EmitMemberEvent } from "./request.ts";
+import { createMemberReworkTaskTool } from "./rework-task.ts";
 import { createTalkTool } from "./talk.ts";
 import { createMemberUpdateTaskTool } from "./update-task.ts";
 import { createMemberWorktreeTool } from "./worktree.ts";
@@ -26,6 +27,7 @@ export function createMemberTools(
 	return [
 		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit)] : []),
 		...(tools.includes("update_task") ? [createMemberUpdateTaskTool(generation, emit)] : []),
+		...(tools.includes("rework_task") ? [createMemberReworkTaskTool(generation, emit)] : []),
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit)] : []),
 		...(tools.includes("plan") ? [createMemberPlanTool(generation, listOwnOpenTasks, emit, role)] : []),
