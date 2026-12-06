@@ -1206,3 +1206,35 @@ await check("屏障/F7-16：停机/reload 时 boss 屏障已收回执转待投�
 		rmSync(fB.dir, { recursive: true, force: true });
 	}
 });
+
+await check("屏障/F7-16：已缓冲 done + 卡死告警不得把在途任务当结单摘掉", async () => {
+	const f = makeRuntime("16");
+	try {
+		f.openGate("w1");
+		f.openGate("w2");
+		const a = await f.runtime.talk("w1", "改文件 A");
+		const b = await f.runtime.talk("w2", "改文件 B");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId, b.taskId], mode: "all" });
+
+		// 先缓冲 A 的完工回执，屏障只剩 w2 在途。
+		f.emit("w1", done(a.taskId, "结论：A 已修好"));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(f.barrier("boss")?.remaining === 1, "A 的 done 应先把 remaining 收缩到 1");
+		f.runtime.tracker.finish("w1");
+
+		// 真实入口：状态跟踪器判 w2 卡死 → runtime-delivery.notifyStuck → deliverReceipt(urgent)。
+		f.runtime.tracker.begin("w2", b.taskId);
+		const stuck = f.runtime.tracker.tick(Date.now() + 10_000_000);
+		assert(stuck.length === 1 && stuck[0]?.name === "w2", `应判 w2 卡死：${JSON.stringify(stuck)}`);
+		await new Promise((resolve) => setImmediate(resolve));
+
+		assert(!f.barrier("boss"), "卡死告警应打破屏障立即唤醒 boss");
+		assert(f.bossMsgs.length === 1, `应投递 1 条聚合回执，实际 ${JSON.stringify(f.bossMsgs)}`);
+		const text = f.bossMsgs[0].text;
+		assert(text.includes(`仍在途：${b.taskId}`), `卡死告警应把 w2 保留在在途列表：${text}`);
+		assert(text.includes("可能卡住") && text.includes("A 已修好"), `聚合回执应同时含告警与已缓冲的 done：${text}`);
+	} finally {
+		await f.shutdown();
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});

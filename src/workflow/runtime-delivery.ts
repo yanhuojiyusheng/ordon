@@ -374,13 +374,14 @@ export class DeliveryController {
 			department: task?.assignerDepartment,
 			generation: task?.assignerGeneration,
 			urgent: true,
+			settlesTask: false,
 		});
 	}
 
 	deliverReceipt(
 		route: string,
 		text: string,
-		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
+		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean; settlesTask?: boolean } = {},
 	): void {
 		const urgent = meta.urgent === true;
 		const intercepted = this.host.waitBarriers.intercept(route, {
@@ -389,6 +390,7 @@ export class DeliveryController {
 			department: meta.department,
 			text,
 			urgent,
+			settlesTask: meta.settlesTask,
 		});
 		if (intercepted.action === "buffered") return;
 		const payload = intercepted.action === "flush" ? intercepted.text : text;
