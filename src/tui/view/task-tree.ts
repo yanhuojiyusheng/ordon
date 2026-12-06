@@ -6,7 +6,7 @@
  *   并把仍在途的父任务或同树在途子任务一并纳入并标为 `live-in-history` 特殊高亮）。
  */
 
-import { deriveTaskTitle } from "../../workflow/brief.js";
+import { deriveTaskTitle, taskDisplayTitle } from "../../workflow/brief.js";
 import type { MemberView, ViewSnapshot, ViewTaskHistoryItem, ViewTaskItem } from "./types.js";
 
 export interface TaskAncestorRef {
@@ -28,7 +28,10 @@ export interface TaskTreeRow {
 	/** `ghost-closed` = 在途树里的灰色已结父占位；`live-in-history` = 历史树里纳入的仍在途节点。 */
 	highlight?: "ghost-closed" | "live-in-history";
 	taskId: string;
+	/** ≤20 字短标题（供祖先面包屑、子任务列表等紧凑上下文使用）。 */
 	title: string;
+	/** UI 列表/详情主展示文本（有显式 title 用 title，否则保留完整 goal 首行按终端宽度动态裁切）。 */
+	displayTitle: string;
 	depth: number;
 	branchPrefix: string;
 	branchPrefixAscii: string;
@@ -57,6 +60,7 @@ interface UnifiedTreeNode {
 	taskId: string;
 	kind: "inflight" | "history";
 	title: string;
+	displayTitle: string;
 	parentTaskId?: string;
 	rootTaskId: string;
 	target: string;
@@ -102,6 +106,7 @@ function toUnifiedNodes(snapshot: ViewSnapshot): Map<string, UnifiedTreeNode> {
 			taskId: h.taskId,
 			kind: "history",
 			title: deriveTaskTitle(h.title, h.text) || h.taskId,
+			displayTitle: taskDisplayTitle(h.title, h.text) || h.taskId,
 			...(h.parentTaskId ? { parentTaskId: h.parentTaskId } : {}),
 			rootTaskId: h.rootTaskId || h.taskId,
 			target: h.target,
@@ -119,6 +124,7 @@ function toUnifiedNodes(snapshot: ViewSnapshot): Map<string, UnifiedTreeNode> {
 			taskId: t.taskId,
 			kind: "inflight",
 			title: deriveTaskTitle(t.title, t.text) || t.taskId,
+			displayTitle: taskDisplayTitle(t.title, t.text) || t.taskId,
 			...(t.parentTaskId ? { parentTaskId: t.parentTaskId } : {}),
 			rootTaskId: t.rootTaskId || t.taskId,
 			target: t.target,
@@ -201,6 +207,7 @@ function buildRowsFromSubset(
 			...(highlight ? { highlight } : {}),
 			taskId: node.taskId,
 			title: node.title,
+			displayTitle: node.displayTitle,
 			depth,
 			branchPrefix: prefix.unicode,
 			branchPrefixAscii: prefix.ascii,

@@ -1,6 +1,6 @@
 import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { roleLabel } from "../../rack/rack-protocol.js";
-import { deriveTaskTitle, extractTaskGoal } from "../../workflow/brief.js";
+import { taskDisplayTitle } from "../../workflow/brief.js";
 import { formatCacheRate } from "../../workflow/metrics.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ActiveArrowState } from "./animator.js";
@@ -894,7 +894,8 @@ function drawTimeline(
 
 		const arrowStr = palette.ascii ? "->" : "→";
 		const routeStr = `${msg.fromLabel} ${arrowStr} ${msg.toLabel} `;
-		x += canvas.drawText(x, y, routeStr, isCursor ? palette.style("text", { bold: true }) : palette.style("text"), Math.min(24, maxX - x), true, palette.ascii);
+		const routeCap = rect.w >= 110 ? 34 : 24;
+		x += canvas.drawText(x, y, routeStr, isCursor ? palette.style("text", { bold: true }) : palette.style("text"), Math.min(routeCap, maxX - x), true, palette.ascii);
 
 		const tag = `[${messageKindLabel(msg.kind, msg.ok)}] `;
 		x += canvas.drawText(x, y, tag, vis.style, maxX - x, false, palette.ascii);
@@ -1134,6 +1135,39 @@ export function planItemsOf(snapshot: ViewSnapshot): ViewTaskItem[] {
 	return items;
 }
 
+/**
+ * 在 `[x, maxX)` 内先为尾部元信息预留空间，把剩余列宽全部交给主文本；
+ * 仅在整行真正放不下时截断主文本，并在主文本与元信息之间始终保留 1 格空白。
+ */
+function drawPrimaryWithMeta(
+	canvas: Canvas,
+	x: number,
+	y: number,
+	maxX: number,
+	primary: string,
+	primaryStyle: CellStyle,
+	meta: string,
+	metaStyle: CellStyle,
+	ascii: boolean,
+): void {
+	const avail = Math.max(0, maxX - x);
+	if (avail <= 0) return;
+	if (!meta) {
+		canvas.drawText(x, y, primary, primaryStyle, avail, true, ascii);
+		return;
+	}
+	const metaW = visibleWidth(meta);
+	const primaryBudget =
+		avail > metaW + 8
+			? avail - metaW - 1
+			: Math.max(4, Math.min(avail, Math.floor(avail * 0.55)));
+	const used = canvas.drawText(x, y, primary, primaryStyle, primaryBudget, true, ascii);
+	const metaX = used > 0 ? x + used + 1 : x;
+	if (metaX < maxX) {
+		canvas.drawText(metaX, y, meta, metaStyle, maxX - metaX, true, ascii);
+	}
+}
+
 function drawTasksPane(
 	canvas: Canvas,
 	snapshot: ViewSnapshot,
@@ -1192,7 +1226,7 @@ function drawTasksPane(
 			];
 			const task = row.task;
 			if (task) {
-				const tTitle = deriveTaskTitle(task.title, task.text);
+				const tTitle = taskDisplayTitle(task.title, task.text);
 				metaLines.push(`关联工单：${task.taskId}${tTitle ? ` · ${tTitle}` : ""}（${task.assignerLabel} ${arrow} ${task.targetLabel}）`);
 			}
 			for (const line of metaLines) {
@@ -1248,7 +1282,7 @@ function drawTasksPane(
 		if (!selected) return;
 
 		const deptText = selected.department || "直属 boss";
-		const taskTitle = treeRow?.title ?? deriveTaskTitle(selected.title, selected.text);
+		const taskTitle = treeRow?.displayTitle ?? taskDisplayTitle(selected.title, selected.text);
 		const metaLines: string[] = [];
 		if (taskTitle) {
 			metaLines.push(`标题：${taskTitle} (${selected.taskId})`);
@@ -1451,12 +1485,13 @@ function drawTasksPane(
 					pr.item.target === "boss"
 						? `${palette.icons.boss} BOSS `
 						: `${pr.item.targetLabel}${pr.item.department ? `(${pr.item.department})` : ""} `;
+				const ownerCap = Math.max(28, Math.floor((rowMaxX - x) * 0.35));
 				x += canvas.drawText(
 					x,
 					y,
 					ownerStr,
 					palette.style(pr.item.target === "boss" ? "warning" : "text", { bold: true, inverse: selected }),
-					Math.min(28, Math.max(0, rowMaxX - x)),
+					Math.min(ownerCap, Math.max(0, rowMaxX - x)),
 					true,
 					palette.ascii,
 				);
@@ -1464,7 +1499,7 @@ function drawTasksPane(
 				x += canvas.drawText(x, y, progressStr, palette.style("accent", { bold: true }), Math.max(0, rowMaxX - x), true, palette.ascii);
 				const age = formatShortDuration(Math.max(0, state.now - p.updatedAt));
 				x += canvas.drawText(x, y, `${age}前 `, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
-				const goalSummary = pr.item.title || extractTaskGoal(pr.item.text);
+				const goalSummary = taskDisplayTitle(pr.item.title, pr.item.text);
 				const noteOrGoal = p.note ? `${p.note} · ${goalSummary}` : goalSummary;
 				if (x < rowMaxX && noteOrGoal) {
 					canvas.drawText(
@@ -1511,27 +1546,31 @@ function drawTasksPane(
 			}
 			const stVis = palette.stateVisual(row.state);
 			x += canvas.drawText(x, y, `${stVis.icon} `, stVis.style, rowMaxX - x, false, palette.ascii);
+			const labelCap = Math.max(26, Math.floor((rowMaxX - x) * 0.32));
 			x += canvas.drawText(
 				x,
 				y,
 				`${row.label} `,
 				palette.style(row.nodeId === "boss" ? "warning" : "text", { bold: true, inverse: selected }),
-				Math.min(26, Math.max(0, rowMaxX - x)),
+				Math.min(labelCap, Math.max(0, rowMaxX - x)),
 				true,
 				palette.ascii,
 			);
 			const statusStyle = row.isWarning ? palette.style("warning", { bold: true }) : palette.style("accent");
-			x += canvas.drawText(x, y, `[${row.statusNote}] `, statusStyle, Math.max(0, rowMaxX - x), true, palette.ascii);
+			const statusCap = row.task ? Math.max(18, Math.floor((rowMaxX - x) * 0.45)) : Math.max(0, rowMaxX - x);
+			x += canvas.drawText(x, y, `[${row.statusNote}] `, statusStyle, Math.min(statusCap, Math.max(0, rowMaxX - x)), true, palette.ascii);
 			if (row.task && x < rowMaxX) {
-				const tTitle = deriveTaskTitle(row.task.title, row.task.text);
+				const tTitle = taskDisplayTitle(row.task.title, row.task.text);
 				const elapsed = formatShortDuration(Math.max(0, state.now - (row.task.startedAt ?? row.task.createdAt)));
-				canvas.drawText(
+				drawPrimaryWithMeta(
+					canvas,
 					x,
 					y,
-					`${tTitle} · ${elapsed}`,
+					rowMaxX,
+					tTitle,
 					selected ? palette.style("text", { bold: true }) : palette.style("muted"),
-					rowMaxX - x,
-					true,
+					`· ${elapsed}`,
+					palette.style("dim"),
 					palette.ascii,
 				);
 			}
@@ -1555,20 +1594,6 @@ function drawTasksPane(
 				: vis.style;
 			x += canvas.drawText(x, y, `${liveTag}${vis.icon} ${vis.label} `, badgeStyle, rowMaxX - x, false, palette.ascii);
 
-			x += canvas.drawText(
-				x,
-				y,
-				`${row.title} `,
-				selected
-					? palette.style("accent", { bold: true, inverse: true })
-					: row.highlight === "live-in-history"
-						? palette.style("warning", { bold: true })
-						: palette.style("text", { bold: row.depth === 0 }),
-				Math.min(36, Math.max(0, rowMaxX - x)),
-				true,
-				palette.ascii,
-			);
-
 			const ownerStr = row.depth === 0 && item.assigner !== "user"
 				? `${item.assignerLabel} ${arrow} ${item.targetLabel}`
 				: item.targetLabel;
@@ -1578,9 +1603,12 @@ function drawTasksPane(
 				? ` [${planCounts(item.plan).done}/${planCounts(item.plan).total}]`
 				: "";
 			const metaPart = `(${ownerStr} · ${elapsed}${planCountsPart}${wtTag})`;
-			if (x < rowMaxX) {
-				canvas.drawText(x, y, metaPart, palette.style("dim"), rowMaxX - x, true, palette.ascii);
-			}
+			const titleStyle = selected
+				? palette.style("accent", { bold: true, inverse: true })
+				: row.highlight === "live-in-history"
+					? palette.style("warning", { bold: true })
+					: palette.style("text", { bold: row.depth === 0 });
+			drawPrimaryWithMeta(canvas, x, y, rowMaxX, row.displayTitle, titleStyle, metaPart, palette.style("dim"), palette.ascii);
 		} else if (row.history) {
 			const item = row.history;
 			const vis = historyOutcomeVisual(item, palette);
@@ -1589,29 +1617,18 @@ function drawTasksPane(
 			const ghostPrefix = isGhost ? "[已结] " : "";
 			x += canvas.drawText(x, y, `${ghostPrefix}${vis.icon} ${vis.label} `, stateStyle, rowMaxX - x, false, palette.ascii);
 
-			x += canvas.drawText(
-				x,
-				y,
-				`${row.title} `,
-				selected
-					? palette.style("accent", { bold: true, inverse: true })
-					: isGhost
-						? palette.style("dim")
-						: palette.style("text", { bold: row.depth === 0 }),
-				Math.min(36, Math.max(0, rowMaxX - x)),
-				true,
-				palette.ascii,
-			);
-
 			const ownerStr = row.depth === 0 && item.assigner !== "user"
 				? `${item.assignerLabel} ${arrow} ${item.targetLabel}`
 				: item.targetLabel;
 			const dur = formatDuration(item.durationMs);
 			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
 			const metaPart = `(${ownerStr} · ${dur} · ${formatClock(item.finishedAt)}${wtTag})`;
-			if (x < rowMaxX) {
-				canvas.drawText(x, y, metaPart, palette.style("dim"), rowMaxX - x, true, palette.ascii);
-			}
+			const titleStyle = selected
+				? palette.style("accent", { bold: true, inverse: true })
+				: isGhost
+					? palette.style("dim")
+					: palette.style("text", { bold: row.depth === 0 });
+			drawPrimaryWithMeta(canvas, x, y, rowMaxX, row.displayTitle, titleStyle, metaPart, palette.style("dim"), palette.ascii);
 		}
 	}
 }

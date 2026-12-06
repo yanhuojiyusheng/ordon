@@ -1,5 +1,5 @@
 import { ZERO_USAGE, type Role } from "../../team/types.js";
-import { deriveTaskTitle } from "../../workflow/brief.js";
+import { taskDisplayTitle } from "../../workflow/brief.js";
 import { cacheHitRate, formatDuration, normalizeUsage, summarizeTaskMetrics } from "../../workflow/metrics.js";
 import {
 	summarizeTokenTrace,
@@ -358,7 +358,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	// 2) taskHistory 补齐标题、父子血缘、正文与结单摘要。
 	for (const h of input.taskHistory ?? []) {
 		const prev = nodes.get(h.taskId);
-		const title = deriveTaskTitle(h.title, h.text) || h.taskId;
+		const title = taskDisplayTitle(h.title, h.text) || h.taskId;
 		if (prev) {
 			prev.title = title;
 			if (h.parentTaskId) prev.parentTaskId = h.parentTaskId;
@@ -397,7 +397,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	// 3) 在途任务覆盖实时态（含 boss 根任务与尚未结单的父/子任务）。
 	for (const t of input.tasks ?? []) {
 		const prev = nodes.get(t.taskId);
-		const title = deriveTaskTitle(t.title, t.text) || t.taskId;
+		const title = taskDisplayTitle(t.title, t.text) || t.taskId;
 		if (prev) {
 			prev.title = title;
 			if (t.parentTaskId) prev.parentTaskId = t.parentTaskId;

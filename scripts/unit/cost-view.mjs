@@ -634,3 +634,58 @@ await check("成本视图：6 目标树页签按大目标汇总子树耗时/Toke
 		`--plain 目标树文本输出不完整：\n${plainReport}`,
 	);
 });
+
+await check("成本视图：宽屏下目标树长标题、成员表长模型名与总览模型标签不再硬截断", () => {
+	const palette = createPalette(fakeTheme("dark"), false);
+	const longGoal = "对 HEAD dc3a500 的「rack-route 边界与重试策略」做独立复核";
+	const longModel = "anthropic/claude-sonnet-4-5-20250929";
+	const snap = buildCostSnapshot({
+		members: [
+			{
+				who: "阿岩(w1)",
+				name: "w1",
+				role: "worker",
+				tokens: 50_000,
+				cost: 0.42,
+				usage: { input: 10_000, output: 5_000, cacheRead: 35_000, cacheWrite: 0, total: 50_000 },
+				model: longModel,
+			},
+		],
+		metrics: [],
+		traces: [],
+		taskHistory: [
+			{
+				version: 1,
+				taskId: "t-long",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "阿岩",
+				department: "修复部",
+				text: longGoal,
+				outcome: "done",
+				createdAt: 1_000,
+				finishedAt: 10_000,
+				durationMs: 9_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+				summary: "复核完成",
+			},
+		],
+	});
+
+	const goalsPlain = renderCostView(snap, { tab: "goals", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 140, 26, palette)
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	assert(goalsPlain.includes(`${longGoal} (阿岩)`), `goals@140 宽屏应完整展示无 title 的长目标：\n${goalsPlain}`);
+
+	const agentsPlain = renderCostView(snap, { tab: "agents", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 140, 26, palette)
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	assert(agentsPlain.includes(longModel), `agents@140 宽屏应完整展示长模型名而非硬截 18 列：\n${agentsPlain}`);
+
+	const overviewPlain = renderCostView(snap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 150, 26, palette)
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	assert(overviewPlain.includes(`[${longModel}]`) || overviewPlain.includes("claude-sonnet-4-5-20250929]"), `overview@150 宽屏模型标签不应被硬截在 20 列：\n${overviewPlain}`);
+});

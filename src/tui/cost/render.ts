@@ -551,7 +551,7 @@ function renderOverviewTab(
 
 		const tokTexts = visible.map((row) => `${Math.round(row.usage.total)} tok`);
 		const costTexts = visible.map((row) => fmtUsd(row.cost));
-		const naturalWhoW = Math.max(10, ...visible.map((row) => visibleWidth(formatAgentLabel(row))));
+		const naturalWhoW = Math.max(4, ...visible.map((row) => visibleWidth(formatAgentLabel(row))));
 		const tokW = Math.min(16, Math.max(8, ...tokTexts.map((t) => visibleWidth(t))));
 		const costW = Math.min(10, Math.max(7, ...costTexts.map((c) => visibleWidth(c))));
 		const cacheW = 4;
@@ -569,7 +569,8 @@ function renderOverviewTab(
 		let whoW = Math.min(avail, Math.min(20, naturalWhoW));
 		if (hasModels && avail >= 26) {
 			whoW = Math.min(16, naturalWhoW);
-			modelW = Math.min(20, avail - whoW - 2);
+			// 不再把模型标签硬截在 20 列，宽屏下尽量完整展示 `[provider/model]`。
+			modelW = Math.max(0, avail - whoW - 2);
 		} else {
 			whoW = Math.min(avail, Math.max(12, Math.min(20, naturalWhoW)));
 		}
@@ -652,18 +653,21 @@ function renderAgentsTab(
 		const hdrY = inner.iy;
 		const wide = inner.iw >= 96;
 		const mid = inner.iw >= 70;
+		// 宽屏富余宽度优先分配给「模型」列，避免 140+ 列时模型名仍被硬截在 18 列而费用列大片留白。
+		const wideModelW = wide ? 18 + Math.max(0, Math.min(28, inner.iw - 106)) : 18;
+		const wideDelta = wideModelW - 18;
 		const cols = wide
 			? [
 				{ x: inner.ix + 2, w: 18, label: "成员" },
 				{ x: inner.ix + 21, w: 6, label: "角色" },
-				{ x: inner.ix + 28, w: 18, label: "模型" },
-				{ x: inner.ix + 47, w: 6, label: "回合" },
-				{ x: inner.ix + 54, w: 8, label: "输入缺" },
-				{ x: inner.ix + 63, w: 8, label: "输出" },
-				{ x: inner.ix + 72, w: 8, label: "缓存读" },
-				{ x: inner.ix + 81, w: 8, label: "缓存写" },
-				{ x: inner.ix + 90, w: 6, label: "命中" },
-				{ x: inner.ix + 97, w: Math.max(8, inner.iw - 97), label: "费用" },
+				{ x: inner.ix + 28, w: wideModelW, label: "模型" },
+				{ x: inner.ix + 47 + wideDelta, w: 6, label: "回合" },
+				{ x: inner.ix + 54 + wideDelta, w: 8, label: "输入缺" },
+				{ x: inner.ix + 63 + wideDelta, w: 8, label: "输出" },
+				{ x: inner.ix + 72 + wideDelta, w: 8, label: "缓存读" },
+				{ x: inner.ix + 81 + wideDelta, w: 8, label: "缓存写" },
+				{ x: inner.ix + 90 + wideDelta, w: 6, label: "命中" },
+				{ x: inner.ix + 97 + wideDelta, w: Math.max(8, inner.iw - (97 + wideDelta)), label: "费用" },
 			]
 			: mid
 				? [
@@ -710,7 +714,7 @@ function renderAgentsTab(
 				? [
 					fitAgentLabel(row, 18, palette.ascii),
 					roleLabel(row.role),
-					row.topModel ? formatModelText(row.topModel, 18, palette.ascii) : "-",
+					row.topModel ? formatModelText(row.topModel, wideModelW, palette.ascii) : "-",
 					String(row.turns),
 					fmtTok(row.usage.input),
 					fmtTok(row.usage.output),
@@ -810,10 +814,11 @@ function renderToolsTab(
 		}
 
 		const eInner = drawBoxSection(canvas, leftW, top, rightW, edgeH, `成员沟通边 From → To (${byEdge.length})`, palette);
+		const edgeNameCap = Math.max(10, Math.min(24, Math.floor((eInner.iw - 34) / 2)));
 		for (let i = 0; i < eInner.ih && i < byEdge.length; i++) {
 			const e = byEdge[i]!;
-			const from = clipByWidth(e.fromLabel, 10, palette.ascii);
-			const to = clipByWidth(displayMemberRef(e.to, lookup), 10, palette.ascii);
+			const from = clipByWidth(e.fromLabel, edgeNameCap, palette.ascii);
+			const to = clipByWidth(displayMemberRef(e.to, lookup), edgeNameCap, palette.ascii);
 			const line = `${from} -> ${to} [${e.kind}]  ${e.count}次  均${Math.round(e.avgChars)}字  ${fmtUsd(e.cost)}`;
 			canvas.drawText(eInner.ix, eInner.iy + i, line, palette.style("text"), eInner.iw, true, palette.ascii);
 		}
@@ -842,9 +847,10 @@ function renderToolsTab(
 		});
 	}
 	lines.push({ text: `── 沟通边 Top (${byEdge.length}) ──`, style: palette.style("accent", { bold: true }) });
+	const narrowEdgeNameCap = Math.max(10, Math.min(24, Math.floor((inner.iw - 28) / 2)));
 	for (const e of byEdge.slice(0, 10)) {
-		const from = clipByWidth(e.fromLabel, 10, palette.ascii);
-		const to = clipByWidth(displayMemberRef(e.to, lookup), 10, palette.ascii);
+		const from = clipByWidth(e.fromLabel, narrowEdgeNameCap, palette.ascii);
+		const to = clipByWidth(displayMemberRef(e.to, lookup), narrowEdgeNameCap, palette.ascii);
 		lines.push({
 			text: `  ${from} -> ${to} [${e.kind}] · ${e.count}次 · ${fmtUsd(e.cost)}`,
 			style: palette.style("text"),
@@ -993,12 +999,14 @@ function renderTurnsTab(
 		if (inner.iw >= 90) {
 			const rowX = inner.ix + 2;
 			const rowW = inner.iw - 2;
+			const whoW = inner.iw >= 116 ? 12 : 10;
+			const kindW = inner.iw >= 116 ? 18 : 14;
 			const metricsStr = `out ${fmtTok(r.usage.output)}  ${cacheInfo}  ${formatDuration(r.durationMs)}  ${fmtUsd(r.usage.cost)}${comp ? ` ${comp}` : ""}`;
-			const metricsW = Math.min(38, visibleWidth(metricsStr));
+			const metricsW = Math.min(Math.max(38, Math.floor(rowW * 0.42)), visibleWidth(metricsStr));
 			canvas.drawText(rowX, ry, time, st, 8, false, palette.ascii);
-			canvas.drawText(rowX + 10, ry, who, st, 10, false, palette.ascii);
-			canvas.drawText(rowX + 22, ry, kindTag, st, 14, true, palette.ascii);
-			const midX = rowX + 38;
+			canvas.drawText(rowX + 10, ry, clipByWidth(whoRaw, whoW, palette.ascii), st, whoW, false, palette.ascii);
+			canvas.drawText(rowX + 12 + whoW, ry, kindTag, st, kindW, true, palette.ascii);
+			const midX = rowX + 14 + whoW + kindW;
 			const midW = Math.max(0, rowX + rowW - metricsW - 2 - midX);
 			if (midW > 4) {
 				canvas.drawText(midX, ry, tools, st, midW, true, palette.ascii);
@@ -1153,16 +1161,36 @@ function renderGoalsTab(
 			: row.depth === 0
 				? palette.style("text", { bold: true })
 				: palette.style("text");
-		x += canvas.drawText(x, y, `${row.title} `, titleStyle, Math.min(34, Math.max(0, maxX - x)), true, palette.ascii);
-
-		const ownerPart = `(${row.targetLabel}) `;
-		x += canvas.drawText(x, y, ownerPart, palette.style("muted"), Math.min(18, Math.max(0, maxX - x)), true, palette.ascii);
+		const ownerPart = `(${row.targetLabel})`;
+		const statText =
+			row.depth === 0 && row.treeTasks > 1
+				? `[${row.treeDone}/${row.treeTasks}完工${row.treeLive > 0 ? ` · ${row.treeLive}在途` : ""}] ${formatDuration(row.treeDurationMs)} · ${fmtTok(row.treeTokens)} · ${fmtUsd(row.treeCost)}`
+				: `${formatDuration(row.ownDurationMs)} · ${fmtTok(row.ownTokens)} · ${fmtUsd(row.ownCost)}`;
+		const avail = Math.max(0, maxX - x);
+		const ownerW = visibleWidth(ownerPart);
+		const statW = visibleWidth(statText);
+		const tailW = ownerW + 1 + statW;
+		const titleBudget =
+			avail > tailW + 8
+				? avail - tailW - 1
+				: Math.max(8, Math.min(avail, Math.floor(avail * 0.5)));
+		const titleUsed = canvas.drawText(x, y, row.title, titleStyle, titleBudget, true, palette.ascii);
+		x += titleUsed > 0 ? titleUsed + 1 : 0;
 
 		if (x < maxX) {
-			const statText =
-				row.depth === 0 && row.treeTasks > 1
-					? `[${row.treeDone}/${row.treeTasks}完工${row.treeLive > 0 ? ` · ${row.treeLive}在途` : ""}] ${formatDuration(row.treeDurationMs)} · ${fmtTok(row.treeTokens)} · ${fmtUsd(row.treeCost)}`
-					: `${formatDuration(row.ownDurationMs)} · ${fmtTok(row.ownTokens)} · ${fmtUsd(row.ownCost)}`;
+			const ownerUsed = canvas.drawText(
+				x,
+				y,
+				ownerPart,
+				palette.style("muted"),
+				Math.min(ownerW, Math.max(0, maxX - x)),
+				true,
+				palette.ascii,
+			);
+			x += ownerUsed > 0 ? ownerUsed + 1 : 0;
+		}
+
+		if (x < maxX) {
 			canvas.drawText(x, y, statText, selected ? palette.style("text", { bold: true }) : palette.style("dim"), maxX - x, true, palette.ascii);
 		}
 	}
@@ -1198,7 +1226,7 @@ function renderModalLines(
 	scroll: number,
 	palette: ViewPalette,
 ): void {
-	const mw = Math.max(30, Math.min(canvas.width - 4, 108));
+	const mw = Math.max(30, Math.min(canvas.width - 4, 128));
 	const mh = Math.max(8, Math.min(canvas.height - 2, lines.length + 4));
 	const mx = Math.floor((canvas.width - mw) / 2);
 	const my = Math.floor((canvas.height - mh) / 2);

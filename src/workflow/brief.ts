@@ -185,6 +185,21 @@ export function deriveTaskTitle(title: string | undefined, taskText: string): st
 	return `${chars.slice(0, TASK_TITLE_MAX_CHARS - 1).join("")}…`;
 }
 
+/**
+ * UI 列表/详情用的展示标题：
+ * - 若工单带显式 `title`（≤20 字），直接展示显式标题；
+ * - 若未传 `title`（如历史旧工单），保留完整 `goal` 首行交由 TUI 按实际可用列宽动态截断，避免宽屏下 20 字硬砍留白。
+ */
+export function taskDisplayTitle(title: string | undefined, taskText: string): string {
+	const explicit = normalizeTaskTitle(title);
+	if (explicit) return explicit;
+	const firstLine = extractTaskGoal(taskText)
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.find(Boolean) ?? "";
+	return firstLine.replace(/\s+/g, " ").trim();
+}
+
 export interface TaskPatchInput {
 	title?: string;
 	goal?: string;

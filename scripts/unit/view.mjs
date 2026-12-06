@@ -2486,3 +2486,113 @@ await check("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、
 	assert(feed.prefs.selectedId === "m1", `点击局部卡片可见行应选中 m1，实际 ${feed.prefs.selectedId}`);
 	comp.dispose();
 });
+
+await check("view/tasks-width：宽屏历史树与在途树按剩余列宽完整展示，不再 20 字/36 列硬截断", async () => {
+	const team = makeTeamFixture(1, 2);
+	const feed = new ViewFeed();
+	const longGoal = "对 HEAD dc3a500 的「rack-route 边界与重试策略」做独立复核";
+	const full20Title = "组织修复部和审查部多轮审查修复回归验收";
+	const source = {
+		...makeSnapshotSource(team),
+		inFlightTasks: () => [
+			{
+				taskId: "t-live-long",
+				assigner: "m1",
+				assignerLabel: "周宁",
+				target: "w1_1",
+				targetLabel: "顾青",
+				department: "前端部",
+				state: "active",
+				text: longGoal,
+				createdAt: 10_000,
+			},
+		],
+		taskHistory: () => [
+			{
+				version: 1,
+				taskId: "t-hist-long",
+				assigner: "m1",
+				assignerLabel: "周宁",
+				target: "w1_1",
+				targetLabel: "顾青",
+				department: "前端部",
+				text: longGoal,
+				outcome: "done",
+				createdAt: 1_000,
+				finishedAt: 5_000,
+				durationMs: 4_000,
+				closedBy: "m1",
+				closedByLabel: "周宁",
+				summary: "复核完成",
+			},
+			{
+				version: 1,
+				taskId: "t-hist-20c",
+				assigner: "user",
+				assignerLabel: "用户",
+				target: "boss",
+				targetLabel: "boss",
+				department: "",
+				title: full20Title,
+				text: "长目标正文",
+				outcome: "done",
+				createdAt: 500,
+				finishedAt: 6_000,
+				durationMs: 5_500,
+				closedBy: "boss",
+				closedByLabel: "boss",
+				summary: "全部完工",
+			},
+		],
+	};
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 12_000 });
+	const palette = createPalette(fakeTheme("dark"), false);
+
+	const wideLayout = computeLayout(snap, 140, 32, { page: 0, scrollY: 0, timelineMode: "hidden" });
+	for (const tab of ["inflight", "history"]) {
+		const rendered = renderViewLines(snap, wideLayout, palette, {
+			now: 12_000,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			tasksOpen: true,
+			tasksTab: tab,
+			tasksCursor: 0,
+			tasksDetailOpen: false,
+			tasksDetailScroll: 0,
+			filter: "all",
+			timelineMode: "hidden",
+			timelineCursor: 0,
+			arrows: [],
+		});
+		assert(rendered.every((l) => visibleWidth(l) === 140), `${tab}@140 每行宽须严格 140`);
+		const plain = rendered.map((l) => stripTerminalSequences(l)).join("\n");
+		assert(plain.includes(`${longGoal} (`), `${tab}@140 宽屏应完整展示无 title 任务的 goal 且与括号间留空：\n${plain}`);
+		if (tab === "history") {
+			assert(plain.includes(`${full20Title} (`), `history@140 宽屏 20 个汉字标题(40列)不得被 36 列硬截断：\n${plain}`);
+		}
+	}
+
+	// 窄屏下应安全截断并保留主文本与元信息之间的空格，不破宽。
+	const narrowLayout = computeLayout(snap, 64, 20, { page: 0, scrollY: 0, timelineMode: "hidden" });
+	const narrowRendered = renderViewLines(snap, narrowLayout, palette, {
+		now: 12_000,
+		selectedId: undefined,
+		detailId: undefined,
+		detailScroll: 0,
+		showHelp: false,
+		tasksOpen: true,
+		tasksTab: "history",
+		tasksCursor: 0,
+		tasksDetailOpen: false,
+		tasksDetailScroll: 0,
+		filter: "all",
+		timelineMode: "hidden",
+		timelineCursor: 0,
+		arrows: [],
+	});
+	assert(narrowRendered.every((l) => visibleWidth(l) === 64), "history@64 窄屏每行宽须严格 64");
+	const narrowPlain = narrowRendered.map((l) => stripTerminalSequences(l)).join("\n");
+	assert(/… \(/.test(narrowPlain), `窄屏截断后省略号与元信息括号间仍应保留空格：\n${narrowPlain}`);
+});
