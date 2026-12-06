@@ -592,6 +592,7 @@ async function openMemberSession(
 	}
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";
+	const parentDepartment = typeof cmd.parentDepartment === "string" ? cmd.parentDepartment : "";
 	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
 	const customTools = createMemberTools(
 		tools,
@@ -654,6 +655,7 @@ async function openMemberSession(
 					? [{ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) }]
 					: [],
 			),
+		parentDepartment,
 	);
 
 	const { session } = await createAgentSession({

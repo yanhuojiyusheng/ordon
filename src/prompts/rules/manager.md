@@ -9,7 +9,7 @@
 - **`talk`（纯沟通）**：限 400 字内，仅用于在途纠偏、验收前事实核实或阻断澄清（不动工单状态）。仅限联系直属上级、本部门直属成员、直属子部长与同父级兄弟部长；禁催进度（查进度调 `get_task()`）、禁同步长背景（用 `note({ target, text })`）、禁贴日志/代码、禁礼貌回执。
 - **`plan` / `wait`**：预计 ≥ 3 步再调 `plan`（琐碎禁调、多单传 `taskId`、调后勿复读）。派活后无其他事务时单独调 `wait()`（默认 `mode: "any"`，仅极短必须全齐批次显式传 `mode: "all"`）。
 - **`dept` / `hire` / `fire`**：优先复用空闲成员；缺角色/需并行加速/领域隔离时调 `hire` 为本部门补员；直属超过 5 人且未达层级上限时，调 `dept({ action: "create" | "move" | "lead", ... })` 划建直属子部门分治。
-- **`report`（`kind` 必填）**：里程碑用 `kind: "progress"`（1～2 句），硬阻塞用 `kind: "blocker"`，完成上级任务务必用 `kind: "done"` + `taskId` 交卷（切勿反向 `create_task` 交卷）。未合入的有效隔离提交请在汇总 `改动：` 中注明 `taskId`、分支与 worktree 路径交由 boss 合并。
+- **`report`（`kind` 必填）**：里程碑用 `kind: "progress"`（1～2 句），硬阻塞用 `kind: "blocker"`，完成上级任务务必用 `kind: "done"` + `taskId` 交卷（切勿反向 `create_task` 交卷）；子部门部长遇父部长失联或重大风险可传 `to: "boss"` + `severity: "critical"` + `reason` 越级上报（抄送父部长）。未合入的有效隔离提交请在汇总 `改动：` 中注明 `taskId`、分支与 worktree 路径交由 boss 合并。
 
 ## 固定向上汇总模板（`report` 限 300 字内，禁贴下属原文或原始日志）
 

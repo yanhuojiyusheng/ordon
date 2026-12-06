@@ -23,6 +23,7 @@ export function createMemberTools(
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
 	readTasks: (taskId?: string) => string = () => "暂时无未结单任务。",
 	listOwnOpenTasks: () => MemberActiveTaskRef[] = () => [],
+	parentDepartment?: string,
 ) {
 	return [
 		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit)] : []),
@@ -38,6 +39,6 @@ export function createMemberTools(
 		...(tools.includes("note") ? [createNoteTool(generation, emit)] : []),
 		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
-		...(tools.includes("report") ? [createReportTool(generation, role, department, emit)] : []),
+		...(tools.includes("report") ? [createReportTool(generation, role, department, emit, parentDepartment)] : []),
 	];
 }

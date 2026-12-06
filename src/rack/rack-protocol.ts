@@ -152,6 +152,7 @@ export type RackCommand =
 			codename?: string;
 			up?: string;
 			department?: string;
+			parentDepartment?: string;
 			generation?: number;
 			model?: string;
 			thinkingLevel?: ThinkingLevel;

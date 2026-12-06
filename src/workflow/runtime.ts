@@ -10,7 +10,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
-import { alignDepartments, departmentTreeOrder, membersOf, migrateDirect, vacancies } from "../team/department.js";
+import { alignDepartments, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard } from "../team/team.js";
 import {
@@ -1212,6 +1212,7 @@ export class StewardRuntime {
 			codename: member.codename,
 			up: upOf(this.team, member),
 			department: member.department,
+			parentDepartment: member.department ? (parentOf(this.team, member.department) ?? "") : "",
 			...(resolved.model ? { model: resolved.model } : {}),
 			...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
 		});

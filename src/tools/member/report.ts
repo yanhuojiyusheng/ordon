@@ -19,28 +19,39 @@ const parameters = Type.Object({
 	}),
 	to: Type.Optional(
 		Type.Enum(["up", "boss"], {
-			description: "默认 up（按 taskId 派活人或直属上级路由）；boss 仅用于审查/规划/直属成员越级，或普通 worker 遇到重大严重问题（需配合 severity=\"critical\" 与 reason）",
+			description: "默认 up（按 taskId 派活人或直属上级路由）；boss 仅用于审查/规划/直属成员越级，或子部门部长/部门 worker 遇到重大严重问题（需配合 severity=\"critical\" 与 reason）",
 		}),
 	),
 	severity: Type.Optional(
 		Type.Enum(["normal", "critical"], {
-			description: "严重级别：默认 normal；部门内普通 worker 越级 report 给 boss 时必须设为 critical 并填写 reason",
+			description: "严重级别：默认 normal；子部门部长或部门内普通 worker 越级 report 给 boss 时必须设为 critical 并填写 reason",
 		}),
 	),
 	reason: Type.Optional(
 		Type.String({
-			description: "越级原因：部门内普通 worker 设 to=\"boss\" + severity=\"critical\" 时必填，说明为何不能先走部长（如部长失联、安全/数据损坏级风险或严重冲突）",
+			description: "越级原因：子部门部长或部门内普通 worker 设 to=\"boss\" + severity=\"critical\" 时必填，说明为何不能先走直属上级（如父部长/本部门部长失联、安全/数据损坏级风险或严重冲突）",
 		}),
 	),
 });
 
-function reportDocsFor(role: string | undefined, department: string | undefined): {
+function reportDocsFor(role: string | undefined, department: string | undefined, parentDepartment?: string): {
 	description: string;
 	promptSnippet: string;
 	promptGuidelines: string[];
 } {
 	const dept = (department ?? "").trim();
+	const parentDept = (parentDepartment ?? "").trim();
 	if (role === "manager") {
+		if (parentDept) {
+			return {
+				description:
+					`向「${parentDept}」部长或任务派活人汇报进展/问题/交卷（带 taskId 路由给派活人，不带则报父部长；kind 必填）。仅在父部长失联或重大严重风险时，才可传 to="boss" + severity="critical" + reason 越级上报（抄送父部长）。`,
+				promptSnippet: `向「${parentDept}」部长或派活人汇报进展/问题/交卷(done)；极端情况可 critical+reason 越级报 boss。`,
+				promptGuidelines: [
+					"完成 taskId 调 report({ taskId, kind: \"done\", text }) 交卷（300 字内提炼结论，禁粘贴下属全文）；里程碑用 kind: \"progress\"；仅父部长失联或重大风险才 critical+reason 越级报 boss。",
+				],
+			};
+		}
 		return {
 			description:
 				"向上级或派活人汇报进展/问题/交卷（带 taskId 路由给派活人，不带则直报 boss；kind 必填）。",
@@ -85,12 +96,14 @@ export function createReportTool(
 	role: string | undefined,
 	departmentOrEmit: string | undefined | EmitMemberEvent,
 	maybeEmit?: EmitMemberEvent,
+	parentDepartment?: string,
 ) {
 	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
 	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : maybeEmit!;
 	const dept = (department ?? "").trim();
+	const parentDept = (parentDepartment ?? "").trim();
 	const canAlwaysEscalate = role === "reviewer" || role === "planner" || !dept;
-	const docs = reportDocsFor(role, department);
+	const docs = reportDocsFor(role, department, parentDept);
 	return defineTool<typeof parameters, ReportDetails>({
 		name: "report",
 		label: "Report",
@@ -114,15 +127,23 @@ export function createReportTool(
 
 			let escalate = false;
 			if (wantsBoss) {
-				if (role === "manager" && dept) {
-					// 部长的 report 本来就会直达 boss（无 taskId）或派活人（带 taskId）；
+				if (role === "manager" && dept && !parentDept) {
+					// 一级部长的 report 本来就会直达 boss（无 taskId）或派活人（带 taskId）；
 					// 再传 to="boss" 只会被静默受理却不标越级（R-11）。这里不能提 severity/reason，
 					// 本分支先 return，写了也会被同一分支拦，只会让部长反复重试。
 					return refused(
 						`部长无需传 to="boss"：不带 taskId 的 report 会自动直达 boss，带 taskId 的 report 路由给派活人；直接调 report（不带 to）即可。`,
 					);
 				}
-				if (canAlwaysEscalate) {
+				if (role === "manager" && dept && parentDept) {
+					if (severity === "critical" && reason) {
+						escalate = true;
+					} else {
+						return refused(
+							`拒绝越级：子部门部长平时请去掉 to="boss" 汇报给「${parentDept}」部长；仅在父部长失联或遇到极端严重情况时，才允许同时传 to="boss"、severity="critical" 与非空 reason 越级上报 boss。`,
+						);
+					}
+				} else if (canAlwaysEscalate) {
 					escalate = role === "reviewer" || role === "planner";
 				} else if (severity === "critical" && reason) {
 					escalate = true;

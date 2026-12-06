@@ -195,6 +195,7 @@ export class RackProcess {
 	private ups = new Map<string, string>();
 	/** 成员 → 所属部门（空串 = 直属 boss）；report 帧带出去，供交接落盘。 */
 	private departments = new Map<string, string>();
+	private parentDepartments = new Map<string, string>();
 	/** 成员 → 模型与思考强度配置（覆盖 Pi 默认）。 */
 	private models = new Map<string, string>();
 	private thinkingLevels = new Map<string, ThinkingLevel>();
@@ -623,6 +624,7 @@ export class RackProcess {
 			codename: this.codenames.get(name) ?? name,
 			up: this.ups.get(name) ?? "boss",
 			department: this.departments.get(name) ?? "",
+			parentDepartment: this.parentDepartments.get(name) ?? "",
 			generation: this.generations.get(name) ?? 1,
 			codemode: this.codemode,
 			readonlySandbox: this.readonlySandbox,
@@ -837,7 +839,14 @@ export class RackProcess {
 		name: string,
 		role: string,
 		systemPrompt?: string,
-		identity?: { codename?: string; up?: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel },
+		identity?: {
+			codename?: string;
+			up?: string;
+			department?: string;
+			parentDepartment?: string;
+			model?: string;
+			thinkingLevel?: ThinkingLevel;
+		},
 	): void {
 		this.roles.set(name, role);
 		if (systemPrompt) this.prompts.set(name, systemPrompt);
@@ -845,6 +854,7 @@ export class RackProcess {
 		if (identity?.codename) this.codenames.set(name, identity.codename);
 		if (identity?.up) this.ups.set(name, identity.up);
 		if (identity?.department !== undefined) this.departments.set(name, identity.department);
+		if (identity?.parentDepartment !== undefined) this.parentDepartments.set(name, identity.parentDepartment);
 		if (identity?.model) this.models.set(name, identity.model);
 		else this.models.delete(name);
 		if (identity?.thinkingLevel) this.thinkingLevels.set(name, identity.thinkingLevel);
@@ -949,7 +959,7 @@ export class RackPool implements Host {
 	private racks = new Map<string, RackProcess>();
 	private memberRack = new Map<string, string>();
 	private memberSession = new Map<string, string>();
-	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel }>();
+	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; parentDepartment?: string; model?: string; thinkingLevel?: ThinkingLevel }>();
 	/** 成员 → 代次（H3）。换代次时先让 rack dispose 旧会话，避免新人继承旧账。 */
 	private generations = new Map<string, number>();
 
@@ -1214,6 +1224,7 @@ export class RackPool implements Host {
 				codename: role.codename,
 				up: role.up,
 				department: role.department ?? "",
+				parentDepartment: role.parentDepartment ?? "",
 				model: role.model,
 				thinkingLevel: role.thinkingLevel,
 			});
@@ -1314,7 +1325,14 @@ export class RackPool implements Host {
 		member: string,
 		role: string,
 		systemPrompt?: string,
-		identity?: { codename?: string; up?: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel },
+		identity?: {
+			codename?: string;
+			up?: string;
+			department?: string;
+			parentDepartment?: string;
+			model?: string;
+			thinkingLevel?: ThinkingLevel;
+		},
 	): void {
 		const previous = this.memberRole.get(member);
 		const next = {
@@ -1324,6 +1342,7 @@ export class RackPool implements Host {
 			...(identity?.up ? { up: identity.up } : {}),
 			// 部门也随身份走：report 帧带上它，部长离任后前台才能把汇报落到该部门的交接档。
 			...(identity?.department !== undefined ? { department: identity.department } : {}),
+			...(identity?.parentDepartment !== undefined ? { parentDepartment: identity.parentDepartment } : {}),
 			...(identity?.model ? { model: identity.model } : {}),
 			...(identity?.thinkingLevel ? { thinkingLevel: identity.thinkingLevel } : {}),
 		};

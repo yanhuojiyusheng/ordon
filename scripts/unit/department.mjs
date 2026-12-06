@@ -865,3 +865,95 @@ await check("hire 超员提醒：直属人数超过 5 人时提示建部门/子�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("子部门部长越级 report：要求 critical+reason 才可直达 boss 并抄送父部长，一级部长维持拒传 to=boss", async () => {
+	const { createReportTool } = await load("tools/member/report.js");
+	const emitted = [];
+	const l1Report = createReportTool(1, "manager", "eng", (ev) => { emitted.push(ev); return true; }, "");
+	const l2Report = createReportTool(1, "manager", "cache", (ev) => { emitted.push(ev); return true; }, "eng");
+
+	// 一级部长本来直报 boss，传 to="boss" 依然拒绝
+	const l1Res = await l1Report.execute("r1", { text: "进展", kind: "blocker", to: "boss", severity: "critical", reason: "无需" });
+	assert(l1Res.isError && l1Res.content[0].text.includes("无需传"), `一级部长传 to=boss 应继续拦截：${l1Res.content[0].text}`);
+
+	// 子部门部长仅传 to="boss" 缺 critical+reason 必须拒绝
+	const l2NoReason = await l2Report.execute("r2", { text: "异常", kind: "blocker", to: "boss" });
+	assert(l2NoReason.isError && l2NoReason.content[0].text.includes("critical"), `子部门部长缺 critical+reason 应被拒：${l2NoReason.content[0].text}`);
+
+	// 子部门部长传 to="boss" + severity="critical" + reason 放行并标记 escalate=true
+	const l2Ok = await l2Report.execute("r3", {
+		text: "核心存储发生死锁",
+		kind: "blocker",
+		to: "boss",
+		severity: "critical",
+		reason: "父部长长时间未响应且有数据损坏风险",
+	});
+	assert(!l2Ok.isError && l2Ok.details?.escalate === true, `子部门部长 critical+reason 应放行越级：${JSON.stringify(l2Ok)}`);
+	assert(emitted.length === 1 && emitted[0].escalate === true && emitted[0].severity === "critical", "应发出 escalate=true 事件");
+
+	// 运行时验证：deliverReport 把子部门部长紧急越级直达 boss 并抄送在岗父部长；父部长空缺时不自抄送
+	const dir = mkdtempSync(join(tmpdir(), "steward-submgr-escalate-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "l1", codename: "周宁", role: "manager", department: "eng" },
+			{ name: "l2", codename: "陈屿", role: "worker", department: "eng" },
+		], hireMembers);
+		team.departments = [{ name: "eng", manager: "l1", members: ["l1", "l2"] }];
+		saveTeam(paths, team);
+
+		const bossMsgs = [];
+		const inserts = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: (text, urgent) => bossMsgs.push({ text, urgent }),
+			onChange: () => {},
+		});
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async (who, text) => { inserts.push({ who, text }); };
+		try {
+			await rt.createDepartment("cache", "l2", { parent: "eng" });
+			const subMgr = loadTeam(paths).members.l2;
+			rt.delivery.deliverReport(subMgr, {
+				kind: "report",
+				generation: 1,
+				reportKind: "blocker",
+				text: "缓存写盘校验失败",
+				escalate: true,
+				severity: "critical",
+				reason: "父部长失联且存在数据损坏风险",
+			});
+			assert(bossMsgs.length === 1 && bossMsgs[0].urgent === "steer", `子部门部长紧急越级应立即 steer 送达 boss：${JSON.stringify(bossMsgs)}`);
+			assert(
+				bossMsgs[0].text.includes("越级上报") && bossMsgs[0].text.includes("父部长失联"),
+				`boss 消息应含越级标注与原因：${bossMsgs[0].text}`,
+			);
+			assert(
+				inserts.some((x) => x.who === "l1" && x.text.includes("抄送") && x.text.includes("缓存写盘校验失败")),
+				`应抄送在岗父部长 l1：${JSON.stringify(inserts)}`,
+			);
+
+			// 缺 reason/critical 时运行时兜底不越级，仍路由给父部长
+			bossMsgs.length = 0;
+			inserts.length = 0;
+			rt.delivery.deliverReport(subMgr, {
+				kind: "report",
+				generation: 1,
+				reportKind: "blocker",
+				text: "普通阻塞",
+				escalate: true,
+				severity: "normal",
+			});
+			assert(bossMsgs.length === 0, "非 critical 越级不应送达 boss");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

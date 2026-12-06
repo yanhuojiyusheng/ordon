@@ -426,6 +426,7 @@ export class DeliveryController {
 		const isDone = event.reportKind === "done";
 		const from = sender.codename;
 		const dept = sender.department;
+		const parentDept = dept ? parentOf(this.host.team, dept) : undefined;
 
 		const roleCanAlwaysEscalate = sender.role === "reviewer" || sender.role === "planner";
 		const workerCriticalEscalate =
@@ -433,7 +434,14 @@ export class DeliveryController {
 			sender.role === "worker" &&
 			event.severity === "critical" &&
 			Boolean(event.reason?.trim());
-		const escalate = event.escalate && (roleCanAlwaysEscalate || workerCriticalEscalate);
+		const subManagerCriticalEscalate =
+			event.escalate &&
+			sender.role === "manager" &&
+			Boolean(parentDept) &&
+			event.severity === "critical" &&
+			Boolean(event.reason?.trim());
+		const criticalEscalate = workerCriticalEscalate || subManagerCriticalEscalate;
+		const escalate = event.escalate && (roleCanAlwaysEscalate || criticalEscalate);
 
 		// `urgent` 只管「无屏障时是否 steer 打断 boss 回合」，沿用既有口径（失败/阻塞/完工都是 steer）；
 		// 阶段进展恒非紧急 —— 越级的 progress 也不打断 wait-all 屏障。
@@ -536,7 +544,6 @@ export class DeliveryController {
 			? `\n[steward] 本回合交付未登记（reason=${unregisteredReason ?? "unknown"}），本次 report/done 未结算，正文仅为交付内容。`
 			: "";
 
-		const parentDept = dept ? parentOf(this.host.team, dept) : undefined;
 		const directToBoss = !dept || (sender.role === "manager" && !parentDept);
 		const shouldGoBoss = escalate || ledgerTask?.assigner === "boss" || (!ledgerTask && directToBoss);
 		// 二级（及以上）子部门部长向上汇报时默认投给父部门部长；若父部门部长空缺，routeTarget 置空以转入父部门交接簿。
@@ -566,7 +573,7 @@ export class DeliveryController {
 				department: dept || undefined,
 				summary: event.text,
 			});
-			const criticalNote = workerCriticalEscalate ? ` · 紧急越级原因：${event.reason!.trim()}` : "";
+			const criticalNote = criticalEscalate ? ` · 紧急越级原因：${event.reason!.trim()}` : "";
 			const header = isDone
 				? unregistered
 					? `[report/done from ${from}]${taskTag} (交付未登记 · 未结算${criticalNote})`
@@ -586,7 +593,7 @@ export class DeliveryController {
 				deferrable: isDone && !escalate,
 			});
 
-			if (workerCriticalEscalate && dept) {
+			if (criticalEscalate && dept) {
 				const mgrName = upOf(this.host.team, sender);
 				const mgr = mgrName !== "boss" && !this.host.stoppingMembers.has(mgrName) ? this.host.team.members[mgrName] : undefined;
 				if (mgr && !this.host.pausedTarget(mgr.name)) {
