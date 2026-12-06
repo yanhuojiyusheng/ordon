@@ -11,7 +11,7 @@ import { type BorderStyle, Canvas, type CellStyle, sanitizeCellText } from "../v
 import { formatClock } from "../view/messages.js";
 import type { ViewPalette } from "../view/palette.js";
 import { COST_TABS, sortKeyLabel, turnRecordKey } from "./model.js";
-import type { CostAgentRow, CostSnapshot, CostTab, CostViewState } from "./types.js";
+import type { CostAgentRow, CostGoalRow, CostSnapshot, CostTab, CostViewState } from "./types.js";
 
 function fmtUsd(cost: number): string {
 	if (!Number.isFinite(cost) || cost <= 0) return "$0.0000";
@@ -348,13 +348,15 @@ function renderChrome(
 	if (state.detailKind) {
 		footerText = " [↑↓/PgUp/PgDn] 滚动详情   [Esc/Enter] 返回列表   [q] 关闭窗口";
 	} else if (state.tab === "agents") {
-		footerText = ` [↑↓] 选择   [Enter] 成员详情   [s] 排序(${sortKeyLabel(state.sortKey)})   [1-5/Tab] 切页   [?] 帮助   [q/Esc] 关闭`;
+		footerText = ` [↑↓] 选择   [Enter] 成员详情   [s] 排序(${sortKeyLabel(state.sortKey)})   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭`;
 	} else if (state.tab === "turns") {
-		footerText = " [↑↓/PgUp/PgDn] 选流水   [Enter] 回合详情   [r] 刷新   [1-5/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
+		footerText = " [↑↓/PgUp/PgDn] 选流水   [Enter] 回合详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
+	} else if (state.tab === "goals") {
+		footerText = " [↑↓/PgUp/PgDn] 选任务   [Enter] 目标详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
 	} else if (state.tab === "tools" || state.tab === "cache") {
-		footerText = " [↑↓/PgUp/PgDn] 滚动   [r] 刷新   [1-5/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
+		footerText = " [↑↓/PgUp/PgDn] 滚动   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
 	} else {
-		footerText = " [1-5/Tab] 切页   [r] 刷新   [?] 帮助   [--plain] 文本版   [q/Esc] 关闭";
+		footerText = " [1-6/Tab] 切页   [r] 刷新   [?] 帮助   [--plain] 文本版   [q/Esc] 关闭";
 	}
 	canvas.drawText(0, fy, footerText, palette.style("dim"), w, true, palette.ascii);
 }
@@ -1075,6 +1077,119 @@ function buildTurnDetailLines(r: TokenTraceRecord): string[] {
 	return lines;
 }
 
+function goalStatusVisual(row: CostGoalRow, palette: ViewPalette): { icon: string; style: CellStyle } {
+	if (row.isLive) {
+		if (row.status === "pending_review") {
+			return { icon: palette.ascii ? "o" : "◐", style: palette.style("warning", { bold: true }) };
+		}
+		if (row.status === "queued") {
+			return { icon: palette.ascii ? "." : "◷", style: palette.style("accent", { bold: true }) };
+		}
+		return { icon: palette.ascii ? "*" : "●", style: palette.style("warning", { bold: true }) };
+	}
+	if (row.status === "done") {
+		return { icon: palette.ascii ? "+" : "✓", style: palette.style("success", { bold: true }) };
+	}
+	if (row.status === "failed") {
+		return { icon: palette.ascii ? "!" : "✕", style: palette.style("error", { bold: true }) };
+	}
+	if (row.status === "stopped") {
+		return { icon: palette.ascii ? "#" : "■", style: palette.style("warning") };
+	}
+	return { icon: palette.ascii ? "x" : "✕", style: palette.style("muted") };
+}
+
+function renderGoalsTab(
+	canvas: Canvas,
+	snapshot: CostSnapshot,
+	state: CostViewState,
+	top: number,
+	height: number,
+	palette: ViewPalette,
+): void {
+	const w = canvas.width;
+	const rows = snapshot.goalRows;
+	const { ix, iy, iw, ih } = drawBoxSection(
+		canvas,
+		0,
+		top,
+		w,
+		height,
+		`按大目标归因任务树 (${snapshot.goalRootCount} 目标 · ${rows.length} 项)`,
+		palette,
+		rows.length > 0 ? `[${Math.min(state.cursor + 1, rows.length)}/${rows.length}] Enter 看详情` : undefined,
+	);
+	if (rows.length === 0) {
+		canvas.drawText(ix, iy, "暂无可归因的任务树记录（立项或派活后将按根目标自动汇总）。", palette.style("muted"), iw, true, palette.ascii);
+		return;
+	}
+	const listRows = Math.max(1, ih);
+	const cursor = Math.max(0, Math.min(state.cursor, rows.length - 1));
+	const start = Math.max(0, Math.min(state.scroll, Math.max(0, rows.length - listRows)));
+	const adjStart = cursor < start ? cursor : cursor >= start + listRows ? cursor - listRows + 1 : start;
+
+	for (let i = 0; i < listRows && adjStart + i < rows.length; i += 1) {
+		const idx = adjStart + i;
+		const row = rows[idx]!;
+		const y = iy + i;
+		const selected = idx === cursor;
+		let x = ix;
+		const maxX = ix + iw;
+
+		const marker = selected ? (palette.ascii ? "> " : "▸ ") : "  ";
+		x += canvas.drawText(x, y, marker, selected ? palette.style("accent", { bold: true }) : palette.style("dim"), maxX - x, false, palette.ascii);
+
+		const branch = palette.ascii ? row.branchPrefixAscii : row.branchPrefix;
+		if (branch) {
+			x += canvas.drawText(x, y, branch, palette.style("borderMuted"), maxX - x, false, palette.ascii);
+		}
+
+		const vis = goalStatusVisual(row, palette);
+		const liveTag = row.isLive ? "[在途] " : "";
+		x += canvas.drawText(x, y, `${liveTag}${vis.icon} `, vis.style, maxX - x, false, palette.ascii);
+
+		const titleStyle = selected
+			? palette.style("accent", { bold: true, inverse: true })
+			: row.depth === 0
+				? palette.style("text", { bold: true })
+				: palette.style("text");
+		x += canvas.drawText(x, y, `${row.title} `, titleStyle, Math.min(34, Math.max(0, maxX - x)), true, palette.ascii);
+
+		const ownerPart = `(${row.targetLabel}) `;
+		x += canvas.drawText(x, y, ownerPart, palette.style("muted"), Math.min(18, Math.max(0, maxX - x)), true, palette.ascii);
+
+		if (x < maxX) {
+			const statText =
+				row.depth === 0 && row.treeTasks > 1
+					? `[${row.treeDone}/${row.treeTasks}完工${row.treeLive > 0 ? ` · ${row.treeLive}在途` : ""}] ${formatDuration(row.treeDurationMs)} · ${fmtTok(row.treeTokens)} · ${fmtUsd(row.treeCost)}`
+					: `${formatDuration(row.ownDurationMs)} · ${fmtTok(row.ownTokens)} · ${fmtUsd(row.ownCost)}`;
+			canvas.drawText(x, y, statText, selected ? palette.style("text", { bold: true }) : palette.style("dim"), maxX - x, true, palette.ascii);
+		}
+	}
+}
+
+function buildGoalDetailLines(row: CostGoalRow): string[] {
+	const lines: string[] = [
+		`标题: ${row.title}    工单: ${row.taskId}`,
+		`归属: 根目标 ${row.rootTaskId}${row.parentTaskId ? `    直属上级 ${row.parentTaskId}` : "（自身为根目标）"}`,
+		`负责人: ${row.targetLabel}(${row.target})    部门: ${row.department || "直属"}    状态: ${row.isLive ? `在途(${row.status})` : row.status}`,
+		"",
+		"自身消耗:",
+		`  耗时=${formatDuration(row.ownDurationMs)}    Token=${row.ownTokens}    费用=${fmtUsd(row.ownCost)}`,
+		"",
+		"整棵子树汇总（含自身及全部后代任务）:",
+		`  任务数=${row.treeTasks}（完工 ${row.treeDone} / 在途 ${row.treeLive}）    总耗时=${formatDuration(row.treeDurationMs)}`,
+		`  总Token=${row.treeTokens}    总费用=${fmtUsd(row.treeCost)}`,
+	];
+	if (row.text?.trim()) {
+		lines.push("", "任务正文:", ...row.text.trim().split(/\r?\n/).slice(0, 12).map((l) => `  ${l}`));
+	}
+	if (row.summary?.trim()) {
+		lines.push("", "结单摘要:", ...row.summary.trim().split(/\r?\n/).slice(0, 8).map((l) => `  ${l}`));
+	}
+	return lines;
+}
+
 function renderModalLines(
 	canvas: Canvas,
 	title: string,
@@ -1139,6 +1254,9 @@ export function renderCostView(
 		case "turns":
 			renderTurnsTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup);
 			break;
+		case "goals":
+			renderGoalsTab(canvas, snapshot, state, bodyTop, bodyH, palette);
+			break;
 	}
 
 	if (state.detailKind === "agent" && state.detailId) {
@@ -1165,6 +1283,18 @@ export function renderCostView(
 				palette,
 			);
 		}
+	} else if (state.detailKind === "goal" && state.detailId) {
+		const target = snapshot.goalRows.find((r) => r.taskId === state.detailId);
+		if (target) {
+			renderModalLines(
+				canvas,
+				`目标任务详情 · ${target.title}`,
+				"↑↓ 滚动 · Esc 返回",
+				buildGoalDetailLines(target),
+				state.detailScroll,
+				palette,
+			);
+		}
 	}
 
 	if (state.showHelp) {
@@ -1173,18 +1303,18 @@ export function renderCostView(
 			"Cost 分析窗口快捷键",
 			"按任意关闭键退出帮助",
 			[
-				"1 / 2 / 3 / 4 / 5   切换 总览 / 成员 / 工具与沟通 / 缓存与压缩 / 明细流水",
-				"Tab / Shift+Tab     循环切换标签页（← / → 同效）",
-				"↑ / ↓ / j / k       移动列表光标或滚动当前面板",
-				"PgUp / PgDn         快速翻页（每次 6 行）",
-				"Enter               在「成员」或「明细流水」打开详细归因弹窗",
-				"s                   循环切换成员排序（费用 / 输出 / 总Token / 缓存命中 / 回合数）",
-				"r                   手动立即重新读取并刷新追踪快照",
-				"h / ?               打开/关闭本快捷键说明",
-				"Esc                 关闭详情或帮助弹窗；在主页面则退出窗口",
-				"q / Ctrl+C          直接关闭成本分析窗口",
+				"1 / 2 / 3 / 4 / 5 / 6  切换 总览 / 成员 / 工具 / 缓存 / 流水 / 目标树",
+				"Tab / Shift+Tab        循环切换标签页（← / → 同效）",
+				"↑ / ↓ / j / k          移动列表光标或滚动当前面板",
+				"PgUp / PgDn            快速翻页（每次 6 行）",
+				"Enter                  在「成员 / 流水 / 目标树」打开详细归因弹窗",
+				"s                      循环切换成员排序（费用 / 输出 / 总Token / 缓存命中 / 回合数）",
+				"r                      手动立即重新读取并刷新追踪快照",
+				"h / ?                  打开/关闭本快捷键说明",
+				"Esc                    关闭详情或帮助弹窗；在主页面则退出窗口",
+				"q / Ctrl+C             直接关闭成本分析窗口",
 				"",
-				"命令行补充: `/steward cost --plain` 输出纯文本；`pnpm analyze:tokens` 离线分析",
+				"命令行补充: `/steward cost goals --plain` 输出目标树纯文本；`pnpm analyze:tokens` 离线分析",
 			],
 			0,
 			palette,

@@ -495,3 +495,142 @@ await check("成本视图：超长成员名保持列对齐、右侧进度条完�
 		assert(tokEnds.size === 1, `@${width} 所有成员行的 tok 单位列必须对齐，实际列：${JSON.stringify([...tokEnds])}`);
 	}
 });
+
+await check("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用、渲染弹窗并支持 --plain 输出", async () => {
+	const { renderGoalTreePlain } = await load("tui/cost/index.js");
+	assert(parseCostArgs("goals").tab === "goals", "goals 参数应定位到目标树页签");
+	assert(parseCostArgs("6").tab === "goals", "数字 6 应定位到目标树页签");
+
+	const snap = buildCostSnapshot({
+		members: [],
+		traces: [],
+		metrics: [
+			{
+				version: 1,
+				taskId: "t-l2a",
+				member: "w1",
+				codename: "阿岩",
+				role: "worker",
+				department: "eng",
+				status: "done",
+				startedAt: 2_000,
+				finishedAt: 12_000,
+				durationMs: 10_000,
+				usage: { input: 2000, output: 500, cacheRead: 1000, cacheWrite: 0, total: 3500 },
+				cost: 0.042,
+				worktree: true,
+				retries: 0,
+				title: "实现分段锁LRU",
+				parentTaskId: "t-l1",
+				rootTaskId: "t-root",
+			},
+			{
+				version: 1,
+				taskId: "t-l1",
+				member: "m1",
+				codename: "林舟",
+				role: "manager",
+				department: "eng",
+				status: "done",
+				startedAt: 1_500,
+				finishedAt: 15_000,
+				durationMs: 13_500,
+				usage: { input: 1000, output: 300, cacheRead: 200, cacheWrite: 0, total: 1500 },
+				cost: 0.018,
+				worktree: false,
+				retries: 0,
+				title: "缓存层拆分统筹",
+				parentTaskId: "t-root",
+				rootTaskId: "t-root",
+			},
+		],
+		tasks: [
+			{
+				taskId: "t-root",
+				assigner: "user",
+				assignerLabel: "用户",
+				target: "boss",
+				targetLabel: "boss",
+				department: "",
+				state: "active",
+				title: "重构缓存引擎",
+				rootTaskId: "t-root",
+				text: "完成全仓缓存重构",
+				createdAt: 1_000,
+			},
+			{
+				taskId: "t-l2b",
+				assigner: "m1",
+				assignerLabel: "林舟",
+				target: "w2",
+				targetLabel: "何明",
+				department: "eng",
+				state: "active",
+				title: "补齐监控指标",
+				parentTaskId: "t-l1",
+				rootTaskId: "t-root",
+				text: "编写监控指标",
+				createdAt: 3_000,
+			},
+		],
+		taskHistory: [
+			{
+				version: 1,
+				taskId: "t-l2a",
+				assigner: "m1",
+				assignerLabel: "林舟",
+				target: "w1",
+				targetLabel: "阿岩",
+				department: "eng",
+				title: "实现分段锁LRU",
+				parentTaskId: "t-l1",
+				rootTaskId: "t-root",
+				text: "实现分段锁 LRU 淘汰策略",
+				outcome: "done",
+				createdAt: 2_000,
+				finishedAt: 12_000,
+				durationMs: 10_000,
+				closedBy: "m1",
+				closedByLabel: "林舟",
+				summary: "单测全绿",
+			},
+		],
+	});
+
+	assert(snap.goalRootCount === 1 && snap.goalRows.length === 4, `应汇总为 1 个根目标共 4 个节点，实际 root=${snap.goalRootCount} rows=${snap.goalRows.length}`);
+	const rootRow = snap.goalRows[0];
+	assert(
+		rootRow.taskId === "t-root" &&
+		rootRow.isLive === true &&
+		rootRow.treeTasks === 4 &&
+		rootRow.treeDone === 2 &&
+		rootRow.treeLive === 2 &&
+		rootRow.treeTokens === 5000 &&
+		Math.abs(rootRow.treeCost - 0.06) < 1e-6,
+		`根目标子树汇总错误：${JSON.stringify(rootRow)}`,
+	);
+
+	const palette = createPalette(undefined, false);
+	for (const [w, h] of [[80, 24], [120, 30]]) {
+		const lines = renderCostView(snap, { tab: "goals", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, w, h, palette);
+		assert(lines.length === h && lines.every((l) => visibleWidth(l) === w), `goals@${w}x${h} 尺寸应严格对齐`);
+		const plain = lines.map((l) => stripTerminalSequences(l)).join("\n");
+		assert(plain.includes("重构缓存引擎") && plain.includes("实现分段锁LRU") && plain.includes("[在途]"), `目标树页签应展示根目标、子任务与在途标记：\n${plain}`);
+
+		const modalLines = renderCostView(
+			snap,
+			{ tab: "goals", sortKey: "cost", cursor: 0, scroll: 0, detailKind: "goal", detailId: "t-root", detailScroll: 0, showHelp: false },
+			w,
+			h,
+			palette,
+		);
+		const modalPlain = modalLines.map((l) => stripTerminalSequences(l)).join("\n");
+		assert(modalPlain.includes("目标任务详情") && modalPlain.includes("总Token=5000"), `目标树 Enter 详情应显示整棵子树统计：\n${modalPlain}`);
+	}
+
+	const plainReport = renderGoalTreePlain(snap.goalRows).join("\n");
+	assert(
+		plainReport.includes("按大目标汇总（任务树）") && plainReport.includes("重构缓存引擎") && plainReport.includes("共 4 项（完工 2/在途 2）"),
+		`--plain 目标树文本输出不完整：\n${plainReport}`,
+	);
+});

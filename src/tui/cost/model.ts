@@ -1,12 +1,13 @@
 import { ZERO_USAGE, type Role } from "../../team/types.js";
-import { cacheHitRate, normalizeUsage, summarizeTaskMetrics } from "../../workflow/metrics.js";
+import { deriveTaskTitle } from "../../workflow/brief.js";
+import { cacheHitRate, formatDuration, normalizeUsage, summarizeTaskMetrics } from "../../workflow/metrics.js";
 import {
 	summarizeTokenTrace,
 	type AgentTraceSummary,
 	type TokenTraceRecord,
 	type TraceUsageTotals,
 } from "../../workflow/token-trace.js";
-import type { CostAgentRow, CostArgResult, CostSnapshot, CostSnapshotInput, CostSortKey, CostTab } from "./types.js";
+import type { CostAgentRow, CostArgResult, CostGoalRow, CostSnapshot, CostSnapshotInput, CostSortKey, CostTab } from "./types.js";
 
 export const COST_TABS: readonly { key: CostTab; num: string; label: string; shortLabel: string }[] = [
 	{ key: "overview", num: "1", label: "总览", shortLabel: "总览" },
@@ -14,6 +15,7 @@ export const COST_TABS: readonly { key: CostTab; num: string; label: string; sho
 	{ key: "tools", num: "3", label: "工具与沟通", shortLabel: "工具" },
 	{ key: "cache", num: "4", label: "缓存与压缩", shortLabel: "缓存" },
 	{ key: "turns", num: "5", label: "明细流水", shortLabel: "流水" },
+	{ key: "goals", num: "6", label: "目标树", shortLabel: "目标" },
 ];
 
 export const COST_SORT_ORDER: readonly CostSortKey[] = ["cost", "output", "total", "cache", "turns"];
@@ -73,6 +75,8 @@ export function parseCostArgs(restText: string): CostArgResult {
 			tab = "cache";
 		} else if (tok === "turns" || tok === "turn" || tok === "log" || tok === "logs" || tok === "trace" || tok === "5") {
 			tab = "turns";
+		} else if (tok === "goals" || tok === "goal" || tok === "tree" || tok === "tasks" || tok === "6") {
+			tab = "goals";
 		}
 	}
 
@@ -259,10 +263,11 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	const recentTurns = [...input.traces]
 		.sort((a, b) => b.ts - a.ts)
 		.slice(0, 200);
+	const { rows: goalRows, rootCount: goalRootCount } = buildCostGoalRows(input);
 
 	return {
 		generatedAt: now,
-		hasData: agents.length > 0 || input.metrics.length > 0 || input.traces.length > 0,
+		hasData: agents.length > 0 || input.metrics.length > 0 || input.traces.length > 0 || goalRows.length > 0,
 		hasTraces: input.traces.length > 0,
 		totalTokens: totalUsage.total,
 		totalCost,
@@ -273,7 +278,293 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		traceSummary,
 		recentTurns,
 		allTraces: input.traces.slice(),
+		goalRows,
+		goalRootCount,
 	};
+}
+
+interface GoalDraftNode {
+	taskId: string;
+	parentTaskId?: string;
+	rootTaskId?: string;
+	title: string;
+	target: string;
+	targetLabel: string;
+	department: string;
+	status: string;
+	isLive: boolean;
+	createdAt: number;
+	activityAt: number;
+	ownDurationMs: number;
+	ownTokens: number;
+	ownCost: number;
+	summary?: string;
+	text?: string;
+}
+
+function makeCostTreePrefixes(ancestorsHasNext: readonly boolean[], isLast: boolean): { unicode: string; ascii: string } {
+	if (ancestorsHasNext.length === 0) return { unicode: "", ascii: "" };
+	let unicode = "";
+	let ascii = "";
+	for (let i = 0; i < ancestorsHasNext.length - 1; i += 1) {
+		const hasNext = ancestorsHasNext[i];
+		unicode += hasNext ? "│  " : "   ";
+		ascii += hasNext ? "|  " : "   ";
+	}
+	unicode += isLast ? "└─ " : "├─ ";
+	ascii += isLast ? "`- " : "|- ";
+	return { unicode, ascii };
+}
+
+/** 融合 metrics / taskHistory / inFlightTasks 构建按大目标归因的成本任务树。 */
+export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "tasks" | "taskHistory">): {
+	rows: CostGoalRow[];
+	rootCount: number;
+} {
+	const nodes = new Map<string, GoalDraftNode>();
+
+	// 1) metrics 累计每条任务自身的耗时、Token 与费用。
+	for (const m of input.metrics) {
+		const prev = nodes.get(m.taskId);
+		if (prev) {
+			prev.ownDurationMs += m.durationMs;
+			prev.ownTokens += m.usage.total;
+			prev.ownCost += m.cost;
+			prev.status = m.status;
+			prev.activityAt = Math.max(prev.activityAt, m.finishedAt);
+			if (!prev.parentTaskId && m.parentTaskId) prev.parentTaskId = m.parentTaskId;
+			if (!prev.rootTaskId && m.rootTaskId) prev.rootTaskId = m.rootTaskId;
+			if (m.title && prev.title === prev.taskId) prev.title = m.title;
+		} else {
+			nodes.set(m.taskId, {
+				taskId: m.taskId,
+				...(m.parentTaskId ? { parentTaskId: m.parentTaskId } : {}),
+				...(m.rootTaskId ? { rootTaskId: m.rootTaskId } : {}),
+				title: m.title || m.taskId,
+				target: m.member,
+				targetLabel: m.codename || m.member,
+				department: m.department,
+				status: m.status,
+				isLive: false,
+				createdAt: m.startedAt,
+				activityAt: m.finishedAt,
+				ownDurationMs: m.durationMs,
+				ownTokens: m.usage.total,
+				ownCost: m.cost,
+			});
+		}
+	}
+
+	// 2) taskHistory 补齐标题、父子血缘、正文与结单摘要。
+	for (const h of input.taskHistory ?? []) {
+		const prev = nodes.get(h.taskId);
+		const title = deriveTaskTitle(h.title, h.text) || h.taskId;
+		if (prev) {
+			prev.title = title;
+			if (h.parentTaskId) prev.parentTaskId = h.parentTaskId;
+			if (h.rootTaskId) prev.rootTaskId = h.rootTaskId;
+			prev.target = h.target;
+			prev.targetLabel = h.targetLabel;
+			prev.department = h.department;
+			prev.status = h.outcome;
+			prev.createdAt = Math.min(prev.createdAt || h.createdAt, h.createdAt);
+			prev.activityAt = Math.max(prev.activityAt, h.finishedAt);
+			if (prev.ownDurationMs === 0) prev.ownDurationMs = h.durationMs;
+			prev.summary = h.summary;
+			prev.text = h.text;
+		} else {
+			nodes.set(h.taskId, {
+				taskId: h.taskId,
+				...(h.parentTaskId ? { parentTaskId: h.parentTaskId } : {}),
+				...(h.rootTaskId ? { rootTaskId: h.rootTaskId } : {}),
+				title,
+				target: h.target,
+				targetLabel: h.targetLabel,
+				department: h.department,
+				status: h.outcome,
+				isLive: false,
+				createdAt: h.createdAt,
+				activityAt: h.finishedAt,
+				ownDurationMs: h.durationMs,
+				ownTokens: 0,
+				ownCost: 0,
+				summary: h.summary,
+				text: h.text,
+			});
+		}
+	}
+
+	// 3) 在途任务覆盖实时态（含 boss 根任务与尚未结单的父/子任务）。
+	for (const t of input.tasks ?? []) {
+		const prev = nodes.get(t.taskId);
+		const title = deriveTaskTitle(t.title, t.text) || t.taskId;
+		if (prev) {
+			prev.title = title;
+			if (t.parentTaskId) prev.parentTaskId = t.parentTaskId;
+			if (t.rootTaskId) prev.rootTaskId = t.rootTaskId;
+			prev.target = t.target;
+			prev.targetLabel = t.targetLabel;
+			prev.department = t.department;
+			prev.status = t.state;
+			prev.isLive = true;
+			prev.activityAt = Math.max(prev.activityAt, t.startedAt ?? t.createdAt);
+			prev.text = t.text;
+		} else {
+			nodes.set(t.taskId, {
+				taskId: t.taskId,
+				...(t.parentTaskId ? { parentTaskId: t.parentTaskId } : {}),
+				...(t.rootTaskId ? { rootTaskId: t.rootTaskId } : {}),
+				title,
+				target: t.target,
+				targetLabel: t.targetLabel,
+				department: t.department,
+				status: t.state,
+				isLive: true,
+				createdAt: t.createdAt,
+				activityAt: t.startedAt ?? t.createdAt,
+				ownDurationMs: 0,
+				ownTokens: 0,
+				ownCost: 0,
+				text: t.text,
+			});
+		}
+	}
+
+	if (nodes.size === 0) return { rows: [], rootCount: 0 };
+
+	const childrenMap = new Map<string, GoalDraftNode[]>();
+	const roots: GoalDraftNode[] = [];
+	for (const node of nodes.values()) {
+		const pid = node.parentTaskId && node.parentTaskId !== node.taskId && nodes.has(node.parentTaskId)
+			? node.parentTaskId
+			: node.rootTaskId && node.rootTaskId !== node.taskId && nodes.has(node.rootTaskId)
+				? node.rootTaskId
+				: undefined;
+		if (pid) {
+			const list = childrenMap.get(pid) ?? [];
+			list.push(node);
+			childrenMap.set(pid, list);
+		} else {
+			roots.push(node);
+		}
+	}
+
+	interface Rollup {
+		tasks: number;
+		done: number;
+		live: number;
+		durationMs: number;
+		tokens: number;
+		cost: number;
+		maxActivity: number;
+	}
+	const rollups = new Map<string, Rollup>();
+	const computeRollup = (id: string, stack = new Set<string>()): Rollup => {
+		const cached = rollups.get(id);
+		if (cached) return cached;
+		const node = nodes.get(id);
+		if (!node || stack.has(id)) {
+			return { tasks: 0, done: 0, live: 0, durationMs: 0, tokens: 0, cost: 0, maxActivity: 0 };
+		}
+		stack.add(id);
+		const res: Rollup = {
+			tasks: 1,
+			done: node.status === "done" ? 1 : 0,
+			live: node.isLive ? 1 : 0,
+			durationMs: node.ownDurationMs,
+			tokens: node.ownTokens,
+			cost: node.ownCost,
+			maxActivity: node.activityAt,
+		};
+		for (const child of childrenMap.get(id) ?? []) {
+			const sub = computeRollup(child.taskId, stack);
+			res.tasks += sub.tasks;
+			res.done += sub.done;
+			res.live += sub.live;
+			res.durationMs += sub.durationMs;
+			res.tokens += sub.tokens;
+			res.cost += sub.cost;
+			res.maxActivity = Math.max(res.maxActivity, sub.maxActivity);
+		}
+		stack.delete(id);
+		rollups.set(id, res);
+		return res;
+	};
+
+	for (const node of nodes.values()) computeRollup(node.taskId);
+	roots.sort((a, b) => {
+		const ra = rollups.get(a.taskId)!;
+		const rb = rollups.get(b.taskId)!;
+		return rb.maxActivity - ra.maxActivity || rb.cost - ra.cost || a.taskId.localeCompare(b.taskId);
+	});
+	for (const kids of childrenMap.values()) {
+		kids.sort((a, b) => a.createdAt - b.createdAt || a.taskId.localeCompare(b.taskId));
+	}
+
+	const rows: CostGoalRow[] = [];
+	const visited = new Set<string>();
+	const visit = (node: GoalDraftNode, rootId: string, depth: number, ancestorsHasNext: boolean[], isLast: boolean): void => {
+		if (visited.has(node.taskId)) return;
+		visited.add(node.taskId);
+		const r = rollups.get(node.taskId)!;
+		const prefix = makeCostTreePrefixes(ancestorsHasNext, isLast);
+		rows.push({
+			taskId: node.taskId,
+			rootTaskId: rootId,
+			...(node.parentTaskId ? { parentTaskId: node.parentTaskId } : {}),
+			title: node.title,
+			target: node.target,
+			targetLabel: node.targetLabel,
+			department: node.department,
+			depth,
+			branchPrefix: prefix.unicode,
+			branchPrefixAscii: prefix.ascii,
+			status: node.status,
+			isLive: node.isLive,
+			ownDurationMs: node.ownDurationMs,
+			ownTokens: node.ownTokens,
+			ownCost: node.ownCost,
+			treeTasks: r.tasks,
+			treeDone: r.done,
+			treeLive: r.live,
+			treeDurationMs: r.durationMs,
+			treeTokens: r.tokens,
+			treeCost: r.cost,
+			...(node.summary ? { summary: node.summary } : {}),
+			...(node.text ? { text: node.text } : {}),
+		});
+		const kids = childrenMap.get(node.taskId) ?? [];
+		kids.forEach((child, idx) => {
+			const childLast = idx === kids.length - 1;
+			visit(child, rootId, depth + 1, [...ancestorsHasNext, !childLast], childLast);
+		});
+	};
+
+	roots.forEach((root, idx) => {
+		visit(root, root.taskId, 0, [], idx === roots.length - 1);
+	});
+	return { rows, rootCount: roots.length };
+}
+
+/** 渲染纯文本版「按大目标任务树归因」（供 `/steward cost goals --plain` 与 `--plain -d` 使用）。 */
+export function renderGoalTreePlain(rows: readonly CostGoalRow[]): string[] {
+	if (rows.length === 0) return [];
+	const lines = ["按大目标汇总（任务树）："];
+	for (const row of rows) {
+		const statusMark = row.isLive
+			? `[在途:${row.status}]`
+			: row.status === "done"
+				? "[完成]"
+				: row.status === "failed"
+					? "[失败]"
+					: `[${row.status}]`;
+		const metricsText =
+			row.depth === 0 && row.treeTasks > 1
+				? `共 ${row.treeTasks} 项（完工 ${row.treeDone}${row.treeLive > 0 ? `/在途 ${row.treeLive}` : ""}）  ${formatDuration(row.treeDurationMs)}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`
+				: `${formatDuration(row.ownDurationMs)}  ${row.ownTokens} tok  $${row.ownCost.toFixed(4)}`;
+		lines.push(`  ${row.branchPrefix}${statusMark} ${row.title} (${row.targetLabel})  ${metricsText}`);
+	}
+	return lines;
 }
 
 export function sortCostAgents(agents: readonly CostAgentRow[], sortKey: CostSortKey): CostAgentRow[] {

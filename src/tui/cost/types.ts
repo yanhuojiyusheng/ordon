@@ -1,8 +1,9 @@
 import type { Role } from "../../team/types.js";
 import type { CostReportRow, MetricsSummary, TaskMetricRecord } from "../../workflow/metrics.js";
+import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TokenTraceRecord, TokenTraceSummary, TraceUsageTotals } from "../../workflow/token-trace.js";
 
-export type CostTab = "overview" | "agents" | "tools" | "cache" | "turns";
+export type CostTab = "overview" | "agents" | "tools" | "cache" | "turns" | "goals";
 
 export type CostSortKey = "cost" | "output" | "total" | "cache" | "turns";
 
@@ -33,11 +34,39 @@ export interface CostAgentRow {
 	failed?: number;
 }
 
+export interface CostGoalRow {
+	taskId: string;
+	rootTaskId: string;
+	parentTaskId?: string;
+	title: string;
+	target: string;
+	targetLabel: string;
+	department: string;
+	depth: number;
+	branchPrefix: string;
+	branchPrefixAscii: string;
+	status: string;
+	isLive: boolean;
+	ownDurationMs: number;
+	ownTokens: number;
+	ownCost: number;
+	treeTasks: number;
+	treeDone: number;
+	treeLive: number;
+	treeDurationMs: number;
+	treeTokens: number;
+	treeCost: number;
+	summary?: string;
+	text?: string;
+}
+
 export interface CostSnapshotInput {
 	boss?: { usage: import("../../team/types.js").MemberUsage; cost: number };
 	members: readonly CostReportRow[];
 	metrics: readonly TaskMetricRecord[];
 	traces: readonly TokenTraceRecord[];
+	tasks?: readonly InFlightTaskRecord[];
+	taskHistory?: readonly TaskHistoryRecord[];
 	now?: number;
 }
 
@@ -54,6 +83,8 @@ export interface CostSnapshot {
 	traceSummary: TokenTraceSummary;
 	recentTurns: TokenTraceRecord[];
 	allTraces: TokenTraceRecord[];
+	goalRows: CostGoalRow[];
+	goalRootCount: number;
 }
 
 export interface CostViewState {
@@ -61,7 +92,7 @@ export interface CostViewState {
 	sortKey: CostSortKey;
 	cursor: number;
 	scroll: number;
-	detailKind?: "agent" | "turn";
+	detailKind?: "agent" | "turn" | "goal";
 	detailId?: string;
 	detailScroll: number;
 	showHelp: boolean;

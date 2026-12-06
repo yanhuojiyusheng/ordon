@@ -16,7 +16,7 @@ import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
-import { CostOverlayController, parseCostArgs, type CostTab } from "../tui/cost/index.js";
+import { buildCostGoalRows, CostOverlayController, parseCostArgs, renderGoalTreePlain, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
@@ -183,6 +183,8 @@ export interface StewardCommandDeps {
 		codenameOf(name: string): string;
 		stopAndWait(): Promise<void>;
 		// 并行写任务的隔离 checkout（list / show / merge / drop / prune）。
+		inFlightTasks?(): import("../workflow/task-history.js").InFlightTaskRecord[];
+		taskHistory?(): import("../workflow/task-history.js").TaskHistoryRecord[];
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
 		inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
 		mergeWorktree(taskId: string): { ok: boolean; message: string };
@@ -395,7 +397,23 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const sid = liveSessionId(ctx);
 			const boss = runtime.syncBossUsage ? runtime.syncBossUsage(sid, rawBoss) : rawBoss;
 			const metrics = runtime.taskMetrics?.() ?? [];
+			const tasks = runtime.inFlightTasks?.() ?? [];
+			const taskHistory = runtime.taskHistory?.() ?? [];
+			if (parsed.tab === "goals") {
+				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
+				const goalLines = renderGoalTreePlain(goalRows);
+				ctx.ui.notify(
+					goalLines.length > 0 ? goalLines.join("\n") : "暂无可按目标树统计的任务记录",
+					"info",
+				);
+				return;
+			}
 			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail });
+			if (parsed.detail) {
+				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
+				const goalLines = renderGoalTreePlain(goalRows);
+				if (goalLines.length > 0) lines.push("", ...goalLines);
+			}
 			if (lines.length === 0) {
 				ctx.ui.notify("还没有人干过活：团队为空或成员没有跑过任务", "info");
 				return;
@@ -641,6 +659,8 @@ export default function (pi: ExtensionAPI) {
 						members: runtime?.costReport() ?? [],
 						metrics: runtime?.taskMetrics() ?? [],
 						traces: runtime?.tokenTraces() ?? [],
+						tasks: runtime?.inFlightTasks() ?? [],
+						taskHistory: runtime?.taskHistory() ?? [],
 					};
 				},
 				getViewConfig: () => runtime?.config.view,

@@ -321,7 +321,7 @@ export class CostOverlayComponent implements Component {
 			return;
 		}
 
-		const tabIdx = ["1", "2", "3", "4", "5"].indexOf(data);
+		const tabIdx = ["1", "2", "3", "4", "5", "6"].indexOf(data);
 		if (tabIdx !== -1) {
 			const target = COST_TABS[tabIdx];
 			if (target) this.setTab(target.key);
@@ -410,6 +410,7 @@ export class CostOverlayComponent implements Component {
 		if (!snap) return 0;
 		if (this.state.tab === "agents") return this.sortedAgents.length;
 		if (this.state.tab === "turns") return snap.recentTurns.length;
+		if (this.state.tab === "goals") return snap.goalRows.length;
 		return 0;
 	}
 
@@ -460,6 +461,15 @@ export class CostOverlayComponent implements Component {
 			if (!target) return;
 			this.state.detailKind = "turn";
 			this.state.detailId = turnRecordKey(target);
+			this.state.detailScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (this.state.tab === "goals") {
+			const target = snap.goalRows[this.state.cursor];
+			if (!target) return;
+			this.state.detailKind = "goal";
+			this.state.detailId = target.taskId;
 			this.state.detailScroll = 0;
 			this.tui.requestRender();
 		}
