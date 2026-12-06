@@ -2155,3 +2155,71 @@ await check("view：流水线主日志缺尾换行时自动补分隔，28 列帮
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("view：多级树形部门全量展示（不按两级裁剪）、树序排列且列头/列表/详情均显示父子层级", async () => {
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp/tree-view",
+		departments: [
+			{ name: "qa", manager: "l1_qa", members: ["l1_qa"] },
+			{ name: "cache", parent: "eng", manager: "l2_cache", members: ["l2_cache", "leaf_w"] },
+			{ name: "eng", manager: "l1_eng", members: ["l1_eng", "eng_w"] },
+		],
+		members: {
+			d0: { name: "d0", codename: "小直", role: "worker", department: "", hiredAt: "", sessionFile: "" },
+			l1_eng: { name: "l1_eng", codename: "林舟", role: "manager", department: "eng", hiredAt: "", sessionFile: "" },
+			eng_w: { name: "eng_w", codename: "小陆", role: "worker", department: "eng", hiredAt: "", sessionFile: "" },
+			l2_cache: { name: "l2_cache", codename: "陈屿", role: "manager", department: "cache", hiredAt: "", sessionFile: "" },
+			leaf_w: { name: "leaf_w", codename: "阿岩", role: "worker", department: "cache", hiredAt: "", sessionFile: "" },
+			l1_qa: { name: "l1_qa", codename: "周宁", role: "manager", department: "qa", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const feed = new ViewFeed();
+	const snap = buildViewSnapshot(makeSnapshotSource(team), feed, {
+		inMode: true,
+		bossCost: 0,
+		bossTokens: 0,
+		now: 5000,
+	});
+	// 1) 快照树序：直属 → eng → cache（紧跟父部 eng 后）→ qa，且包含第三级底层员工阿岩（不裁剪）
+	assert(
+		snap.departments.map((d) => d.name).join(",") === ",eng,cache,qa",
+		`视图快照应按完整部门树序排列：${snap.departments.map((d) => d.name).join(",")}`,
+	);
+	const cacheDept = snap.departments.find((d) => d.name === "cache");
+	assert(
+		cacheDept?.parent === "eng" && cacheDept?.depth === 2 && cacheDept?.pathLabel === "eng/cache",
+		`子部门视图元数据不完整：${JSON.stringify(cacheDept)}`,
+	);
+	assert(cacheDept.members.some((m) => m.name === "leaf_w"), "视图 UI 必须展示底层叶子成员（不可按两级裁剪）");
+
+	const palette = createPalette(undefined, false);
+	const baseState = {
+		now: 5000,
+		selectedId: "leaf_w",
+		detailId: undefined,
+		detailScroll: 0,
+		showHelp: false,
+		filter: "all",
+		timelineMode: "hidden",
+		timelineCursor: 0,
+		linkMode: "none",
+		arrows: [],
+	};
+	// 2) 宽屏卡片模式：子部门列头显示树形前缀与父部门标
+	const wideLayout = computeLayout(snap, 140, 38, { page: 0, scrollY: 0, timelineMode: "hidden" });
+	const widePlain = renderViewLines(snap, wideLayout, palette, baseState).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(widePlain.includes("└─ cache ↖eng") && widePlain.includes("阿岩"), `宽屏视图应显示子部门层级标与底层员工：\n${widePlain}`);
+
+	// 3) 窄屏 list 模式：成员标签显示完整路径 [eng/cache]
+	const listLayout = computeLayout(snap, 54, 16, { page: 0, scrollY: 0, timelineMode: "hidden" });
+	const listPlain = renderViewLines(snap, listLayout, palette, baseState).map((l) => stripTerminalSequences(l)).join("\n");
+	assert(listPlain.includes("[eng/cache]") && listPlain.includes("阿岩"), `窄屏列表模式应显示完整部门路径：\n${listPlain}`);
+
+	// 4) 详情面板：显示完整部门路径与上级部门
+	const detailPlain = renderViewLines(snap, wideLayout, palette, { ...baseState, detailId: "leaf_w" })
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	assert(detailPlain.includes("eng/cache") && detailPlain.includes("上级部门：eng"), `成员详情页应显示父子部门层级：\n${detailPlain}`);
+});

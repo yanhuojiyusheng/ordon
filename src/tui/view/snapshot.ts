@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { departmentTreeOrder } from "../../team/department.js";
 import type { Member, MemberStatus, Team } from "../../team/types.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ViewFeed } from "./feed.js";
@@ -189,16 +190,17 @@ export function buildViewSnapshot(
 	const departments: DepartmentView[] = [];
 	const directMembers = byDept.get("") ?? [];
 	if (directMembers.length > 0) {
-		departments.push(makeDepartmentView("", "直属 boss", undefined, false, 0, directMembers));
+		departments.push(makeDepartmentView("", "直属 boss", undefined, false, 0, directMembers, { depth: 0, pathLabel: "直属 boss" }));
 	}
 
 	const seen = new Set<string>([""]);
-	for (const dept of team.departments) {
+	for (const { dept, depth, path } of departmentTreeOrder(team)) {
 		if (!dept.name || seen.has(dept.name)) continue;
 		seen.add(dept.name);
 		const members = byDept.get(dept.name) ?? [];
 		const manager = dept.manager && team.members[dept.manager] ? dept.manager : undefined;
 		const ordered = orderDeptMembers(members, manager);
+		const pathLabel = path.join("/");
 		departments.push(
 			makeDepartmentView(
 				dept.name,
@@ -207,6 +209,11 @@ export function buildViewSnapshot(
 				!manager,
 				handovers.get(dept.name) ?? 0,
 				ordered,
+				{
+					...(dept.parent ? { parent: dept.parent } : {}),
+					depth,
+					pathLabel,
+				},
 			),
 		);
 	}
@@ -215,7 +222,7 @@ export function buildViewSnapshot(
 		if (seen.has(deptName) || members.length === 0) continue;
 		seen.add(deptName);
 		departments.push(
-			makeDepartmentView(deptName, deptName, undefined, true, handovers.get(deptName) ?? 0, members),
+			makeDepartmentView(deptName, deptName, undefined, true, handovers.get(deptName) ?? 0, members, { depth: 1, pathLabel: deptName }),
 		);
 	}
 
@@ -324,6 +331,7 @@ function makeDepartmentView(
 	vacancy: boolean,
 	handoverCount: number,
 	members: MemberView[],
+	tree?: { parent?: string; depth?: number; pathLabel?: string },
 ): DepartmentView {
 	let runningCount = 0;
 	let alertCount = 0;
@@ -331,5 +339,17 @@ function makeDepartmentView(
 		if (m.state === "running") runningCount += 1;
 		if (m.state === "stuck" || m.state === "dead") alertCount += 1;
 	}
-	return { name, label, manager, vacancy, handoverCount, members, runningCount, alertCount };
+	return {
+		name,
+		label,
+		...(tree?.parent ? { parent: tree.parent } : {}),
+		...(tree?.depth !== undefined ? { depth: tree.depth } : {}),
+		...(tree?.pathLabel ? { pathLabel: tree.pathLabel } : {}),
+		manager,
+		vacancy,
+		handoverCount,
+		members,
+		runningCount,
+		alertCount,
+	};
 }

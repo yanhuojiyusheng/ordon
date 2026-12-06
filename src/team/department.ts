@@ -73,10 +73,32 @@ function groupByDepartment<T extends Pick<Member, "department">>(rows: readonly 
 	return groups;
 }
 
-/** 名单展示与数字切换使用相同的分组和顺序。 */
-export function numberedRoster<T extends Pick<Member, "department">>(rows: readonly T[]): Map<string, Array<{ member: T; number: number }>> {
+/** 名单展示与数字切换使用相同的分组和顺序（可选传入树序部门名列表）。 */
+export function numberedRoster<T extends Pick<Member, "department">>(
+	rows: readonly T[],
+	departmentOrder?: readonly string[],
+): Map<string, Array<{ member: T; number: number }>> {
+	const groups = groupByDepartment(rows);
+	let entries: Array<[string, T[]]>;
+	if (departmentOrder && departmentOrder.length > 0) {
+		const ordered: Array<[string, T[]]> = [];
+		const added = new Set<string>();
+		const pushKey = (key: string) => {
+			if (added.has(key)) return;
+			const group = groups.get(key);
+			if (!group) return;
+			added.add(key);
+			ordered.push([key, group]);
+		};
+		pushKey("");
+		for (const name of departmentOrder) pushKey(name);
+		for (const key of groups.keys()) pushKey(key);
+		entries = ordered;
+	} else {
+		entries = [...groups];
+	}
 	let number = 0;
-	return new Map([...groupByDepartment(rows)].map(([department, group]) => [
+	return new Map(entries.map(([department, group]) => [
 		department,
 		group.map((member) => ({ member, number: ++number })),
 	]));

@@ -162,6 +162,12 @@ export interface DepartmentView {
 	/** 空字符串表示直属 boss。 */
 	name: string;
 	label: string;
+	/** 父部门名（一级部门与直属为空）。 */
+	parent?: string;
+	/** 部门层级深度（0 = 直属，1 = 一级部门，2 = 二级子部门…）。 */
+	depth?: number;
+	/** 完整层级路径标签（如 `eng/cache`，用于列表与详情视图）。 */
+	pathLabel?: string;
 	manager?: string;
 	vacancy: boolean;
 	handoverCount: number;

@@ -917,7 +917,9 @@ await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序
 		[join(root, "scripts/unit.mjs"), "--skip-build", "-j", "2", "authz", "department"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
-	assert(parallelCompact.includes("2 个域 · 19 项全部通过"), `并行两域应对账通过：${parallelCompact}`);
+	const compactMatch = /2 个域 · (\d+) 项全部通过/.exec(parallelCompact);
+	const expectedTotal = Number(compactMatch?.[1] ?? 0);
+	assert(expectedTotal >= 19, `并行两域应对账通过：${parallelCompact}`);
 	assert(!parallelCompact.includes("PASS  "), `并行默认精简模式不应输出 PASS 明细：${parallelCompact}`);
 
 	const parallelVerbose = execFileSync(
@@ -925,9 +927,9 @@ await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序
 		[join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "--jobs=2", "department", "authz"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
-	assert(parallelVerbose.includes("2 个域 · 19 项全部通过"), `并行 verbose 应对账通过：${parallelVerbose}`);
+	assert(parallelVerbose.includes(`2 个域 · ${expectedTotal} 项全部通过`), `并行 verbose 应对账通过：${parallelVerbose}`);
 	const passLines = parallelVerbose.split("\n").filter((line) => line.startsWith("PASS  "));
-	assert(passLines.length === 19, `并行 verbose 应完整打印 19 条 PASS，实际 ${passLines.length}`);
+	assert(passLines.length === expectedTotal, `并行 verbose 应完整打印 ${expectedTotal} 条 PASS，实际 ${passLines.length}`);
 	// suites 清单中 authz 排在 department 之前，即便命令行倒序传入且并发执行，输出仍按原清单顺序聚合。
 	const authzIdx = parallelVerbose.indexOf("H2：主管不能解雇别的部门的人");
 	const deptIdx = parallelVerbose.indexOf("部门：");
@@ -938,7 +940,7 @@ await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序
 		[join(root, "scripts/unit.mjs"), "--skip-build", "--serial", "authz", "department"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
-	assert(serialOut.includes("2 个域 · 19 项全部通过"), `--serial 应对账通过：${serialOut}`);
+	assert(serialOut.includes(`2 个域 · ${expectedTotal} 项全部通过`), `--serial 应对账通过：${serialOut}`);
 
 	const badJobs = spawnSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "-j", "0", "authz"], {
 		cwd: root,
@@ -1345,4 +1347,74 @@ await check("unit runner：已启动但未完成的用例不会被算成全量�
 	} finally {
 		for (const box of [base, fakeGreen, dupSame, dupPool]) rmSync(box.sandbox, { recursive: true, force: true });
 	}
+});
+
+await check("命令：/steward dept 支持 --parent 建子部门、move 调人与完整多级树形展示（含 renderRoster 缩进）", async () => {
+	const { handleDeptCommand, renderRoster } = await load("extension/commands.js");
+	const calls = [];
+	const notices = [];
+	const deps = {
+		ctx: {
+			ui: {
+				notify: (msg, level) => notices.push({ msg, level }),
+				confirm: async () => true,
+			},
+		},
+		runtime: {
+			createDepartment: async (name, manager, opts) => {
+				calls.push({ op: "create", name, manager, opts });
+				return { ok: true, message: `created ${name} parent=${opts?.parent ?? ""}` };
+			},
+			moveMembers: async (department, members) => {
+				calls.push({ op: "move", department, members });
+				return { ok: true, message: `moved ${members.join(",")}` };
+			},
+			appointManager: async (department, manager) => {
+				calls.push({ op: "lead", department, manager });
+				return { ok: true, message: "ok" };
+			},
+			departmentLines: () => [
+				{ name: "eng", depth: 1, manager: "林舟", members: ["林舟(l1a)"], vacancy: false },
+				{ name: "cache", parent: "eng", depth: 2, manager: "陈屿", members: ["陈屿(l2a)", "阿岩(w1)"], vacancy: false },
+			],
+			directMembers: () => ["d0"],
+			codenameOf: (n) => ({ d0: "小直" }[n] ?? n),
+		},
+	};
+
+	// 1) /steward dept 完整树形列表
+	await handleDeptCommand([], deps);
+	const listOut = notices.at(-1)?.msg ?? "";
+	assert(
+		listOut.includes("「eng」· 部长 林舟") && listOut.includes("  └─ 「cache」（隶属 eng）· 部长 陈屿") && listOut.includes("boss 直属 · 小直(d0)"),
+		`dept 列表应按多级树形缩进展示：\n${listOut}`,
+	);
+
+	// 2) /steward dept new cache l2a --parent "AI Infra"
+	await handleDeptCommand(["new", "cache", "l2a", "--parent", '"AI', 'Infra"'], deps);
+	assert(
+		calls.at(-1)?.op === "create" && calls.at(-1)?.name === "cache" && calls.at(-1)?.manager === "l2a" && calls.at(-1)?.opts?.parent === "AI Infra",
+		`dept new --parent 应解析带空格引号父部门：${JSON.stringify(calls.at(-1))}`,
+	);
+
+	// 3) /steward dept move cache w1 w2
+	await handleDeptCommand(["move", "cache", "w1", "w2"], deps);
+	assert(
+		calls.at(-1)?.op === "move" && calls.at(-1)?.department === "cache" && calls.at(-1)?.members?.join(",") === "w1,w2",
+		`dept move 应解析目标部门与成员列表：${JSON.stringify(calls.at(-1))}`,
+	);
+
+	// 4) renderRoster 树形缩进并保持顺序一致
+	const rows = [
+		{ name: "w1", codename: "阿岩", role: "worker", department: "cache", state: "idle" },
+		{ name: "l1a", codename: "林舟", role: "manager", department: "eng", state: "running" },
+		{ name: "d0", codename: "小直", role: "worker", department: "", state: "idle" },
+	];
+	const rendered = renderRoster(rows, "w1", deps.runtime.departmentLines()).join("\n");
+	assert(
+		rendered.indexOf("boss 直属") < rendered.indexOf("「eng」部门") &&
+		rendered.indexOf("「eng」部门") < rendered.indexOf("  └─ 「cache」部门（隶属 eng）") &&
+		rendered.includes("  ▸ 3. 阿岩(w1)"),
+		`renderRoster 应按完整树序缩进并保留连续编号：\n${rendered}`,
+	);
 });

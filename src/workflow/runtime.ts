@@ -10,7 +10,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
-import { alignDepartments, membersOf, migrateDirect, vacancies } from "../team/department.js";
+import { alignDepartments, departmentTreeOrder, membersOf, migrateDirect, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard } from "../team/team.js";
 import {
@@ -1305,10 +1305,12 @@ export class StewardRuntime {
 		return this.roster.handoverBacklog();
 	}
 
-	departmentLines(): Array<{ name: string; manager: string; members: string[]; vacancy: boolean }> {
+	departmentLines(): Array<{ name: string; parent?: string; depth: number; manager: string; members: string[]; vacancy: boolean }> {
 		this.reload();
-		return this.team.departments.map((dept) => ({
+		return departmentTreeOrder(this.team).map(({ dept, depth }) => ({
 			name: dept.name,
+			...(dept.parent ? { parent: dept.parent } : {}),
+			depth,
 			manager: dept.manager ? this.codenameOf(dept.manager) : "",
 			members: membersOf(this.team, dept.name).map((m) => `${m.codename}(${m.name})`),
 			vacancy: !dept.manager || !this.team.members[dept.manager],

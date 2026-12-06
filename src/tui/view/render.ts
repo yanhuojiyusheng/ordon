@@ -537,7 +537,12 @@ function drawDepartments(
 	const hDash = palette.ascii ? "-" : "┄";
 	for (const col of layout.columns) {
 		const deptStyle = palette.deptStyle(col.dept.name, allDeptNames, { bold: true });
-		const parts = [`${col.dept.label} ${col.dept.members.length}人`];
+		const depth = col.dept.depth ?? (col.dept.name ? 1 : 0);
+		const treePrefix = depth > 1 ? (palette.ascii ? "+- " : "└─ ") : "";
+		const parentSuffix = col.dept.parent
+			? (palette.ascii ? ` <-${col.dept.parent}` : ` ↖${col.dept.parent}`)
+			: "";
+		const parts = [`${treePrefix}${col.dept.label}${parentSuffix} ${col.dept.members.length}人`];
 		if (col.dept.runningCount > 0) parts.push(`${palette.ascii ? "*" : "●"}${col.dept.runningCount}`);
 		if (col.dept.alertCount > 0) parts.push(`${palette.ascii ? "!" : "⚠"}${col.dept.alertCount}`);
 		const header = ` ${parts.join(" ")} `;
@@ -815,6 +820,7 @@ function drawListMode(
 		canvas.drawText(layout.deptArea.x, layout.deptArea.y, "暂无成员", palette.style("muted"), layout.deptArea.w, true, palette.ascii);
 		return;
 	}
+	const pathByDept = new Map(snapshot.departments.map((d) => [d.name, d.pathLabel || d.label]));
 	for (const card of layout.cards) {
 		const member = card.member;
 		if (!member) continue;
@@ -822,7 +828,7 @@ function drawListMode(
 		const stVis = palette.stateVisual(member.state);
 		const selected = state.selectedId === member.name;
 		const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
-		const deptTag = member.department ? `[${member.department}]` : "[直属]";
+		const deptTag = member.department ? `[${pathByDept.get(member.department) ?? member.department}]` : "[直属]";
 		const bubble = snapshot.bubbles[member.name];
 
 		let rightStr = "";
@@ -934,11 +940,15 @@ function drawDetailPane(
 	const member = isBoss
 		? undefined
 		: snapshot.departments.flatMap((d) => d.members).find((m) => m.name === state.detailId);
+	const memberDeptView = member
+		? snapshot.departments.find((d) => d.name === member.department)
+		: undefined;
+	const memberDeptLabel = memberDeptView?.pathLabel || member?.department || "直属 boss";
 
 	const title = isBoss
 		? ` ${palette.icons.boss} BOSS 详情 `
 		: member
-			? ` ${member.codename} (${member.name}) · ${roleLabel(member.role)} · ${member.department || "直属 boss"} `
+			? ` ${member.codename} (${member.name}) · ${roleLabel(member.role)} · ${memberDeptLabel} `
 			: ` 详情：${state.detailId} `;
 	const borderStyle = isBoss
 		? palette.style("warning", { bold: true })
@@ -984,6 +994,9 @@ function drawDetailPane(
 		const memberActiveMs = (member.totalActiveMs ?? 0) + (member.runStartedAt ? Math.max(0, state.now - member.runStartedAt) : 0);
 		const activePart = memberActiveMs > 0 ? ` · 累计活跃：${formatDuration(memberActiveMs)}` : "";
 		metaLines.push(`状态：${stVis.icon} ${stVis.label} ${memberDuration(member, state.now)}${activePart} · 模型：${effModel} · 思考强度：${effThinking}`);
+		if (memberDeptView?.parent) {
+			metaLines.push(`部门层级：${memberDeptLabel}（上级部门：${memberDeptView.parent}）`);
+		}
 		metaLines.push(`用量：${formatUsageDetail(member.usage)} · ${formatCost(member.cost)}${member.worktreeBranch ? ` · 隔离：${member.worktreeBranch}` : ""}`);
 		if (member.taskId || member.assigner) {
 			metaLines.push(`当前任务：${member.taskId ?? "-"} · 派活人：${member.assigner ?? "boss"}${member.pendingReplies?.length ? ` · 等回执：${member.pendingReplies.join(", ")}` : ""}`);

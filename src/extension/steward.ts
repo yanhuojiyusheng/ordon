@@ -166,10 +166,15 @@ export interface StewardCommandDeps {
 		resumeWork?(): Promise<ResumeResult>;
 		compactWork?(target: string, instructions?: string): Promise<{ ok: boolean; message: string }>;
 		pendingApproval(): HireRequest | undefined;
-		// 部门：只有 boss 能建部、换部长（部长必须已在岗）。
-		createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string }>;
+		// 部门：boss 建部/子部门、调动成员、换部长（部长必须已在岗）。
+		createDepartment(
+			name: string,
+			manager: string,
+			options?: { parent?: string; members?: string[] },
+		): Promise<{ ok: boolean; message: string }>;
+		moveMembers?(department: string, members: string[]): Promise<{ ok: boolean; message: string; moved?: string[] }>;
 		appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }>;
-		departmentLines(): Array<{ name: string; manager: string; members: string[]; vacancy: boolean }>;
+		departmentLines(): Array<{ name: string; parent?: string; depth?: number; manager: string; members: string[]; vacancy: boolean }>;
 		// 暂离与召回：解散部门返回归档路径，召回只校验在岗硬上限。
 		suspendDepartment(department: string, note?: string): Promise<{ ok: boolean; message: string; archive?: string }>;
 		recall(target: string, options?: { department?: boolean }): Promise<{ ok: boolean; message: string }>;
@@ -322,7 +327,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				if (!pending) ctx.ui.notify("团队为空", "info");
 				return;
 			}
-			ctx.ui.notify(renderRoster(rows).join("\n"), "info");
+			ctx.ui.notify(renderRoster(rows, undefined, runtime.departmentLines?.()).join("\n"), "info");
 			return;
 		}
 		case "dept":

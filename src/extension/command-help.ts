@@ -109,18 +109,25 @@ const HELP_ENTRIES = {
 	},
 	dept: {
 		group: "团队与部门",
-		summary: "管理常驻部门（列表、建部、补任部长、解散）",
+		summary: "管理多级树形部门（列表、建部/子部门、调人、补任部长、解散）",
 		usage: [
-			"/steward dept                                    列出全部部门与 boss 直属成员",
-			"/steward dept new <部门名> <成员名>               新建部门并任命该在岗成员为部长",
-			"/steward dept lead <部门名> <成员名>              部长空缺时补任新部长",
-			"/steward dept suspend <部门名> [说明]             解散部门并整批暂离（别名 dissolve）",
+			"/steward dept                                          按树形层级列出全部部门与 boss 直属成员",
+			"/steward dept new <部门名> <成员名> [--parent <父部门>] 新建部门或子部门并任命该在岗成员为部长",
+			"/steward dept move <部门名|direct> <成员名...>          将已有成员调入目标部门或调回直属 boss",
+			"/steward dept lead <部门名> <成员名>                    部长空缺时补任或更换部门部长",
+			"/steward dept suspend <部门名> [说明]                   解散部门并整批暂离（别名 dissolve）",
 		],
 		details: [
+			"支持多级嵌套部门（默认最多 2 级部门，即含 boss 共 3 级管理层，可在 config.json 通过 maxDepartmentDepth 调整）。",
 			"带空格的部门名必须用双引号包裹，例如 `\"AI Infra\"`。",
-			"部长空缺期间的回执与汇报会自动写入交接簿，补任后按序交付。",
+			"调整部门后会自动刷新受影响成员的身份与编制块并静默通知；部长空缺期间的回执与汇报会自动写入交接簿，补任后按序交付。",
 		],
-		examples: ['/steward dept new docs w1', '/steward dept suspend "AI Infra" 阶段任务已结案'],
+		examples: [
+			"/steward dept new eng w1",
+			"/steward dept new cache w2 --parent eng",
+			"/steward dept move cache w3 w4",
+			'/steward dept suspend "AI Infra" 阶段任务已结案',
+		],
 	},
 	recall: {
 		group: "团队与部门",

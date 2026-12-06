@@ -239,16 +239,34 @@ export function parseHireArgs(
 	return out.map((entry) => ({ ...entry, department }));
 }
 
-export function renderRoster(rows: ReturnType<StewardRuntime["lines"]>, focus?: string): string[] {
-	return [...numberedRoster(rows)].flatMap(([department, group]) => [
-		departmentLabel({ department }),
-		...group.map(({ member, number }) => {
-			const marker = member.name === focus ? "▸ " : "  ";
-			const tool = member.currentTool ? ` · ${member.currentTool}` : "";
-			return `${marker}${number}. ${member.codename}(${member.name}) · ${member.role} · ${member.state}${tool}`;
-		}),
-	]);
+export function renderRoster(
+	rows: ReturnType<StewardRuntime["lines"]>,
+	focus?: string,
+	departments?: ReadonlyArray<{ name: string; parent?: string; depth?: number }>,
+): string[] {
+	const metaByDept = new Map((departments ?? []).map((d) => [d.name, d]));
+	const hasHierarchy = Boolean(departments?.some((d) => (d.depth ?? 1) > 1 || Boolean(d.parent)));
+	const order = hasHierarchy ? departments?.map((d) => d.name) : undefined;
+	return [...numberedRoster(rows, order)].flatMap(([department, group]) => {
+		const meta = department ? metaByDept.get(department) : undefined;
+		const depth = department ? Math.max(1, meta?.depth ?? 1) : 0;
+		const indent = depth > 1 ? "  ".repeat(depth - 1) : "";
+		const heading = depth > 1 && meta?.parent
+			? `${indent}└─ 「${department}」部门（隶属 ${meta.parent}）`
+			: `${indent}${departmentLabel({ department })}`;
+		return [
+			heading,
+			...group.map(({ member, number }) => {
+				const marker = member.name === focus ? "▸ " : "  ";
+				const tool = member.currentTool ? ` · ${member.currentTool}` : "";
+				return `${indent}${marker}${number}. ${member.codename}(${member.name}) · ${member.role} · ${member.state}${tool}`;
+			}),
+		];
+	});
 }
+
+const PARENT_FLAG = /^(?:--parent|--父部门)$/;
+const PARENT_INLINE = /^(?:--parent|--父部门)=([\s\S]*)$/;
 
 export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
@@ -256,12 +274,41 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 	if (!action) {
 		const depts = runtime.departmentLines();
 		const direct = runtime.directMembers();
-		const lines = depts.map(
-			(d) =>
-				`「${d.name}」· ${d.vacancy ? `（部长空缺，用 /steward dept lead ${d.name} <成员> 补任）` : `部长 ${d.manager}`} · ${d.members.join("、") || "（无成员）"}`,
-		);
+		const lines = depts.map((d) => {
+			const depth = Math.max(1, d.depth ?? 1);
+			const prefix = depth > 1 ? `${"  ".repeat(depth - 1)}└─ ` : "";
+			const parentTag = d.parent ? `（隶属 ${d.parent}）` : "";
+			const leadText = d.vacancy
+				? `（部长空缺，用 /steward dept lead ${d.name} <成员> 补任）`
+				: `部长 ${d.manager}`;
+			return `${prefix}「${d.name}」${parentTag}· ${leadText} · ${d.members.join("、") || "（无成员）"}`;
+		});
 		lines.push(`boss 直属 · ${direct.length ? direct.map((n) => `${runtime.codenameOf(n)}(${n})`).join("、") : "（无）"}`);
 		ctx.ui.notify(lines.join("\n"), "info");
+		return;
+	}
+	if (action === "move") {
+		const usage = '用法：/steward dept move <部门名|direct> <成员名...>（带空格的部门名请用引号：/steward dept move "AI Infra" w1 w2）';
+		let target: string;
+		let members: string[];
+		try {
+			const read = readQuotedDeptName("move", rest, 1);
+			target = read.value;
+			members = rest.slice(read.next).map((token) => token.trim()).filter(Boolean);
+		} catch (error) {
+			ctx.ui.notify(`${(error as Error).message}\n${usage}`, "warning");
+			return;
+		}
+		if (!target || members.length === 0) {
+			ctx.ui.notify(usage, "warning");
+			return;
+		}
+		if (typeof runtime.moveMembers !== "function") {
+			ctx.ui.notify("当前运行时不支持部门成员调动", "error");
+			return;
+		}
+		const result = await runtime.moveMembers(target, members);
+		ctx.ui.notify(result.message, result.ok ? "info" : "error");
 		return;
 	}
 	if (action === "suspend" || action === "dissolve") {
@@ -296,17 +343,41 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		return;
 	}
 	if (action === "new" || action === "lead") {
-		const usage = `用法：/steward dept ${action} <部门名> <成员名>（带空格的部门名请用引号：/steward dept ${action} "AI Infra" <成员名>）`;
+		const usage = action === "new"
+			? '用法：/steward dept new <部门名> <成员名> [--parent <父部门>]（带空格的部门名请用引号：/steward dept new "AI Infra" <成员名>）'
+			: '用法：/steward dept lead <部门名> <成员名>（带空格的部门名请用引号：/steward dept lead "AI Infra" <成员名>）';
 		let name: string;
 		let who: string | undefined;
+		let parent: string | undefined;
 		try {
 			const read = readQuotedDeptName(action, rest, 1);
 			name = read.value;
 			const tail = rest.slice(read.next).filter((token) => token !== "");
+			const positional: string[] = [];
+			for (let i = 0; i < tail.length; i += 1) {
+				const token = tail[i]!;
+				if (action === "new" && PARENT_FLAG.test(token)) {
+					if (i + 1 >= tail.length) throw new DeptArgsError("--parent 后面要写父部门名");
+					const parsed = readQuotedDeptName("--parent", tail, i + 1);
+					parent = parsed.value;
+					i = parsed.next - 1;
+					continue;
+				}
+				const inlineMatch = action === "new" ? PARENT_INLINE.exec(token) : null;
+				if (inlineMatch) {
+					const first = inlineMatch[1] ?? "";
+					if (!first) throw new DeptArgsError("--parent= 后面要写父部门名");
+					const parsed = readQuotedDeptName("--parent", [first, ...tail.slice(i + 1)], 0);
+					parent = parsed.value;
+					i += parsed.next - 1;
+					continue;
+				}
+				positional.push(token);
+			}
 			// 成员名只认一个 token：多出来的词归属未知（可能是部门名后半截、也可能是笔误的第二个成员），
 			// 旧实现只取 `rest[2]`，`dept new AI Infra d2` 会拿 `Infra` 当部长去查花名册。
-			if (tail.length > 1) throw new DeptArgsError(`成员名只写一个：「${tail.join(" ")}」里多出来的词归属未知，带空格的部门名请用引号`);
-			who = tail[0];
+			if (positional.length > 1) throw new DeptArgsError(`成员名只写一个：「${positional.join(" ")}」里多出来的词归属未知，带空格的部门名请用引号`);
+			who = positional[0];
 		} catch (error) {
 			ctx.ui.notify(`${(error as Error).message}\n${usage}`, "warning");
 			return;
@@ -315,11 +386,13 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			ctx.ui.notify(usage, "warning");
 			return;
 		}
-		const result = action === "new" ? await runtime.createDepartment(name, who) : await runtime.appointManager(name, who);
+		const result = action === "new"
+			? await runtime.createDepartment(name, who, parent ? { parent } : undefined)
+			: await runtime.appointManager(name, who);
 		ctx.ui.notify(result.message, result.ok ? "info" : "error");
 		return;
 	}
-	ctx.ui.notify(`不认识的子命令：dept ${action}（用 new / lead，或不带参数看列表）`, "warning");
+	ctx.ui.notify(`不认识的子命令：dept ${action}（用 new / move / lead / suspend，或不带参数看列表）`, "warning");
 }
 
 export async function handleRecallCommand(rest: string[], restText: string, deps: StewardCommandDeps): Promise<void> {
@@ -730,12 +803,16 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 		const rows = runtime.lines();
 		const current = runtime.focus;
 		const who = rows.find((row) => row.name === current)?.codename ?? current ?? "boss";
-		const body = renderRoster(rows, current);
+		const body = renderRoster(rows, current, runtime.departmentLines?.());
 		ctx.ui.notify([`对话对象：${who}`, ...body, "用法：/steward switch <编号|代号|name|boss>"].join("\n"), "info");
 		return;
 	}
 	if (/^\d+$/.test(want) || want.startsWith("name:")) {
-		const roster = [...numberedRoster(runtime.lines()).values()].flat();
+		const deptLines = runtime.departmentLines?.();
+		const order = deptLines?.some((d) => (d.depth ?? 1) > 1 || Boolean(d.parent))
+			? deptLines.map((d) => d.name)
+			: undefined;
+		const roster = [...numberedRoster(runtime.lines(), order).values()].flat();
 		const exact = want.startsWith("name:");
 		const selected = exact ? roster.find(({ member }) => member.name === want.slice(5)) : roster[Number(want) - 1];
 		if (!selected) {
