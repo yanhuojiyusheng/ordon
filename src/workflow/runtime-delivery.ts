@@ -2,6 +2,7 @@ import { upOf } from "../prompts/roles.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
+import { departmentBy, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
 import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
@@ -533,13 +534,18 @@ export class DeliveryController {
 			? `\n[steward] 本回合交付未登记（reason=${unregisteredReason ?? "unknown"}），本次 report/done 未结算，正文仅为交付内容。`
 			: "";
 
-		const directToBoss = !dept || sender.role === "manager";
+		const parentDept = dept ? parentOf(this.host.team, dept) : undefined;
+		const directToBoss = !dept || (sender.role === "manager" && !parentDept);
 		const shouldGoBoss = escalate || ledgerTask?.assigner === "boss" || (!ledgerTask && directToBoss);
+		// 二级（及以上）子部门部长向上汇报时默认投给父部门部长；若父部门部长空缺，routeTarget 置空以转入父部门交接簿。
+		const parentLead = parentDept ? departmentBy(this.host.team, parentDept)?.manager : undefined;
 		const routeTarget = shouldGoBoss
 			? "boss"
 			: ledgerTask
 				? ledgerTask.assigner
-				: upOf(this.host.team, sender);
+				: sender.role === "manager" && parentDept
+					? (parentLead || "")
+					: upOf(this.host.team, sender);
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
 		const doneHint = settled
@@ -589,10 +595,13 @@ export class DeliveryController {
 			return;
 		}
 
-		const recipient = routeTarget !== "boss" && !this.host.stoppingMembers.has(routeTarget)
+		const recipient = routeTarget && routeTarget !== "boss" && !this.host.stoppingMembers.has(routeTarget)
 			? this.host.team.members[routeTarget]
 			: undefined;
-		const targetDept = recipient?.department || (ledgerTask ? ledgerTask.assignerDepartment : undefined) || dept;
+		const targetDept =
+			recipient?.department ||
+			(ledgerTask ? ledgerTask.assignerDepartment : undefined) ||
+			(sender.role === "manager" && parentDept ? parentDept : dept);
 		this.host.emitViz({
 			kind: "message",
 			from: sender.name,
@@ -616,7 +625,7 @@ export class DeliveryController {
 		const item = {
 			kind: "report" as const,
 			from,
-			to: recipient?.name ?? routeTarget,
+			to: recipient?.name ?? (routeTarget || "vacant"),
 			...(event.taskId ? { taskId: event.taskId } : {}),
 			text: fullText,
 		};
@@ -721,22 +730,30 @@ export class DeliveryController {
 		}
 		const dept = sender.department;
 		if (event.action === "list") {
-			const own = this.host.worktreeList().filter((record) => this.host.resolveWorktreeDepartment(record) === dept);
+			const own = this.host.worktreeList().filter((record) => {
+				const wtDept = this.host.resolveWorktreeDepartment(record);
+				return Boolean(wtDept && isSameOrDirectChildDepartment(team, wtDept, dept));
+			});
 			if (own.length === 0) {
-				await this.replyToManager(actor, `你所在的「${dept}」部门当前没有隔离中的 worktree。`);
+				await this.replyToManager(actor, `你所在的「${dept}」部门及直属子部门当前没有隔离中的 worktree。`);
 				return;
 			}
 			const lines = own.map((r) => {
 				const validity = inspectWorktreeValidity(r);
 				const tag = validity.valid ? `[有效：${validity.reason}]` : `[无效：${validity.reason}]`;
-				return `${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${tag}  ${r.path}`;
+				const wtDept = this.host.resolveWorktreeDepartment(r);
+				const deptTag = wtDept && wtDept !== dept ? ` [${wtDept}]` : "";
+				return `${r.taskId}${deptTag}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${tag}  ${r.path}`;
 			});
 			await this.replyToManager(actor, `「${dept}」部门隔离 worktree（共 ${own.length} 项）：\n${lines.join("\n")}`);
 			return;
 		}
 		if (event.action === "prune") {
 			const result = this.host.pruneWorktrees({
-				filter: (record) => this.host.resolveWorktreeDepartment(record) === dept,
+				filter: (record) => {
+					const wtDept = this.host.resolveWorktreeDepartment(record);
+					return Boolean(wtDept && isSameOrDirectChildDepartment(team, wtDept, dept));
+				},
 				pruneOrphanBranches: false,
 			});
 			await this.replyToManager(actor, result.message);

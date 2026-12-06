@@ -494,3 +494,102 @@ await check("多级部门树：parent 持久化、maxDepartmentDepth 校验、�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("多级权限与汇报路由：部长硬拦跨级与跨分支、二级部长上报归一级部长（空缺进父部交接簿）、worktree 限两级", async () => {
+	const deptMod = await load("team/department.js");
+	const { isSuperiorOf } = await load("team/authz.js");
+	const { readHandover } = await load("workflow/handover.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-authz-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "l1a", codename: "林舟", role: "worker", department: "" },
+			{ name: "l1b", codename: "周宁", role: "worker", department: "" },
+			{ name: "l2a1", codename: "陈屿", role: "worker", department: "" },
+			{ name: "l2a2", codename: "唐溪", role: "worker", department: "" },
+			{ name: "l2b1", codename: "顾青", role: "worker", department: "" },
+			{ name: "w_leaf", codename: "阿岩", role: "worker", department: "" },
+		]);
+		deptMod.createDepartment(team, paths, { name: "eng", manager: "l1a" });
+		deptMod.createDepartment(team, paths, { name: "qa", manager: "l1b" });
+		const cache = deptMod.createDepartment(team, paths, { name: "cache", manager: "l2a1", parent: "eng" });
+		deptMod.createDepartment(team, paths, { name: "runtime", manager: "l2a2", parent: "eng" });
+		deptMod.createDepartment(team, paths, { name: "e2e", manager: "l2b1", parent: "qa" });
+		deptMod.moveInto(team, cache, team.members.w_leaf);
+		saveTeam(paths, team);
+
+		// 1) 上级判定沿祖先链
+		assert(isSuperiorOf(team, "l1a", team.members.l2a1), "一级部长应是二级部长的上级");
+		assert(isSuperiorOf(team, "l1a", team.members.w_leaf), "一级部长应是孙部门员工的上级");
+		assert(!isSuperiorOf(team, "l1b", team.members.w_leaf), "外部门一级部长不是本部门上级");
+
+		// 2) 一级部长权限：可派直属二级部长和兄弟一级部长；硬拦跨级派孙部门员工与跨分支找他部二级部长
+		assert(authorize(team, { from: "l1a", action: "create_task", target: "l2a1" }).ok, "一级部长可派直属二级部长");
+		assert(authorize(team, { from: "l1a", action: "create_task", target: "l1b" }).ok, "一级部长可派兄弟一级部长");
+		assert(!authorize(team, { from: "l1a", action: "create_task", target: "w_leaf" }).ok, "一级部长不得跨级派孙部门底层员工");
+		assert(!authorize(team, { from: "l1a", action: "talk", target: "w_leaf" }).ok, "一级部长不得跨级直接 talk 孙部门底层员工");
+		assert(!authorize(team, { from: "l1a", action: "create_task", target: "l2b1" }).ok, "一级部长不得跨分支派他部二级部长");
+
+		// 3) 二级部长权限：可 talk 一级部长、本子部员工、同父兄弟二级部长；硬拦直接 talk boss 与他部二级部长
+		assert(authorize(team, { from: "l2a1", action: "talk", target: "l1a" }).ok, "二级部长可 talk 直属一级部长");
+		assert(authorize(team, { from: "l2a1", action: "create_task", target: "w_leaf" }).ok, "二级部长可派本子部员工");
+		assert(authorize(team, { from: "l2a1", action: "create_task", target: "l2a2" }).ok, "二级部长可与同父兄弟二级部长协作");
+		assert(!authorize(team, { from: "l2a1", action: "talk", target: "boss" }).ok, "二级部长不得越级直接 talk boss");
+		assert(!authorize(team, { from: "l2a1", action: "talk", target: "l2b1" }).ok, "不同大部门的二级部长彼此隔离不可 talk");
+		assert(!authorize(team, { from: "l2a1", action: "create_task", target: "l1a" }).ok, "二级部长不得反向给一级部长派活");
+
+		// 4) worktree 权限覆盖本部门 + 直属子部门（两级），跨分支拒绝
+		assert(authorize(team, { from: "l1a", action: "worktree", department: "eng" }).ok, "一级部长可操作本部门 worktree");
+		assert(authorize(team, { from: "l1a", action: "worktree", department: "cache" }).ok, "一级部长可操作直属二级子部门 worktree");
+		assert(!authorize(team, { from: "l1a", action: "worktree", department: "e2e" }).ok, "一级部长不得操作他部子部门 worktree");
+		assert(!authorize(team, { from: "l2a1", action: "worktree", department: "eng" }).ok, "二级部长不得操作父部门 worktree");
+
+		// 5) 二级部长向上汇报路由：投给一级部长（不直跳 boss）；若一级部长空缺则落父部门交接簿
+		const bossMsgs = [];
+		const inserts = [];
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => bossMsgs.push(text) });
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			return "";
+		};
+		runtime.pool.say = async () => {};
+		runtime.pool.abort = async () => {};
+		runtime.start();
+		try {
+			for (const handler of runtime.pool.eventHandlers) {
+				handler("l2a1", { kind: "report", generation: 1, text: "缓存组完成压测" });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			assert(bossMsgs.length === 0, `二级部长常规汇报不应直跳 boss：${JSON.stringify(bossMsgs)}`);
+			assert(
+				inserts.some((item) => item.name === "l1a" && item.text.includes("缓存组完成压测")),
+				`二级部长汇报应投给一级部长 l1a：${JSON.stringify(inserts)}`,
+			);
+
+			// 一级部长暂离导致 eng 空缺：二级部长再汇报应进 eng 交接簿
+			await runtime.fire(["l1a"]);
+			inserts.length = 0;
+			bossMsgs.length = 0;
+			for (const handler of runtime.pool.eventHandlers) {
+				handler("l2a1", { kind: "report", generation: 1, text: "空缺期汇总" });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			assert(
+				bossMsgs.some((t) => t.includes("已保存到「eng」")),
+				`父部空缺时应落入 eng 交接簿并通知 boss 补任：${JSON.stringify(bossMsgs)}`,
+			);
+			const handoverItems = readHandover(paths, "eng");
+			assert(
+				handoverItems.some((item) => item.text.includes("空缺期汇总")),
+				`父部空缺时应落入父部 eng 交接簿：${JSON.stringify(handoverItems)}`,
+			);
+		} finally {
+			runtime.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
