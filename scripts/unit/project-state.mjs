@@ -1452,3 +1452,74 @@ await check("StatusTracker.onActiveMs 接线：成员累计活跃时长单调持
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("Pause 持久化 + 释放 waitBarriers、PlanEntry 按 teamName 隔离、退出/切队保留 Boss 缓冲", async () => {
+	const { load, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule } = await import("./lib/context.mjs");
+	const { stewardPaths } = await load("project/paths.js");
+	const { writePlanEntry, readPlanEntry } = await load("extension/plan-entry.js");
+
+	// 1) PlanEntry 按 teamName 隔离（旧版无 teamName 仅归 default）
+	const branch = [];
+	const fakePi = {
+		appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
+	};
+	const fakeCtx = { sessionManager: { getBranch: () => branch } };
+	writePlanEntry(fakePi, { task: "默认团队目标" }); // legacy 无 teamName
+	writePlanEntry(fakePi, { teamName: "alpha", taskId: "t-alpha", task: "Alpha 专属目标" });
+	assert(readPlanEntry(fakeCtx, "alpha")?.task === "Alpha 专属目标", "alpha 应读到自身 PlanEntry");
+	assert(readPlanEntry(fakeCtx, "default")?.task === "默认团队目标", "default 应兼容读到无 teamName 的旧条目");
+	assert(readPlanEntry(fakeCtx, "beta") === undefined, "空团队 beta 不得串扰读到 default/alpha 的 PlanEntry");
+
+	// 2) Pause 持久化 + waitBarriers 释放 + 重启恢复 talk-only 成员 + Boss 缓冲落盘重放
+	const dir = mkdtempSync(join(tmpdir(), "steward-pause-persist-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "小满", role: "worker", department: "" }], hireMembers);
+		saveTeam(paths, team);
+
+		const rt1 = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt1.pool.abort = async () => {};
+		rt1.pool.setContext = async () => {};
+		try {
+			// 模拟 talk-only 运行成员（无任务账本行）+ Boss 运行中有一条未投出缓冲回执
+			rt1.tracker.begin("w1");
+			rt1.setBossState("running");
+			rt1.announceToBoss("关闸前待投回执-1", false);
+			const paused = await rt1.pauseWork("用户临时暂停");
+			assert(paused.ok && rt1.isPaused, `暂停应成功：${paused.message}`);
+			assert(existsSync(join(paths.root, "pause-state.json")), "暂停态应原子落盘至 pause-state.json");
+			assert(rt1.persistBossBuffer() === 1, "退出前 persistBossBuffer 应保存 1 条未投出 Boss 回执");
+			assert(existsSync(join(paths.root, "boss-buffer.json")), "boss-buffer.json 应已落盘");
+		} finally {
+			rt1.stop();
+		}
+
+		// 模拟重启 / reload 后新建 StewardRuntime：自动恢复暂停态、talk-only 成员及 Boss 缓冲
+		const replayed = [];
+		const rt2 = new runtimeModule.StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, mode) => { replayed.push({ text, mode }); },
+			onChange: () => {},
+		});
+		const woken = [];
+		rt2.pool.setContext = async () => {};
+		rt2.pool.insert = async (who, text) => { woken.push({ who, text }); return ""; };
+		try {
+			assert(rt2.isPaused, "重启后应保持暂停态，绝不蒸发");
+			assert(rt2.flushReplayedBoss() === true && replayed.some((r) => r.text.includes("关闸前待投回执-1")), `重启后应重放持久化 Boss 缓冲：${JSON.stringify(replayed)}`);
+			assert(!existsSync(join(paths.root, "boss-buffer.json")), "重放加载后应清理 boss-buffer.json");
+
+			rt2.tracker.markPaused("w1");
+			const resumed = await rt2.resumeWork();
+			assert(resumed.ok && !rt2.isPaused, `恢复工作应成功：${resumed.message}`);
+			assert(woken.some((w) => w.who === "w1"), `恢复工作应唤醒重启前暂停的 talk-only 成员 w1：${JSON.stringify(woken)}`);
+			assert(!existsSync(join(paths.root, "pause-state.json")), "恢复后应清理 pause-state.json");
+		} finally {
+			rt2.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

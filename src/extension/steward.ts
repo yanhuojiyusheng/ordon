@@ -824,6 +824,8 @@ export default function (pi: ExtensionAPI) {
 		}
 		const bossTiming = viewFeed.flushBossTiming();
 		runtime?.persistBossTiming(bossTiming);
+		// 切换团队前持久化尚未投出的 boss 缓冲回执，切回原团队时自动恢复重放。
+		runtime?.persistBossBuffer();
 		const previous = detachRuntime();
 		try {
 			await previous?.stopAndWait();
@@ -842,7 +844,14 @@ export default function (pi: ExtensionAPI) {
 			ui = new StewardUI(pi, nextRuntime, () => lastCtx);
 			ui.attach();
 		}
-		const resumeHint = nextRuntime.hasPausedTasks() ? "；该团队有待恢复任务，可 /steward resume 继续" : "";
+		queueMicrotask(() => {
+			try {
+				nextRuntime.flushReplayedBoss();
+			} catch {
+				// 切队后投递失败留在重放队列等待下次机会。
+			}
+		});
+		const resumeHint = nextRuntime.isPaused || nextRuntime.hasPausedTasks() ? "；该团队有待恢复任务，可 /steward resume 继续" : "";
 		return {
 			ok: true,
 			message: `已切换到团队「${normalized}」（${nextRuntime.members().length} 名成员，日志目录：${nextRuntime.paths.logs}）${pausedNote}${resumeHint}`,
@@ -859,7 +868,8 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const restoreSessionPlan = (ctx: ExtensionContext): void => {
-		const restored = readPlanEntry(ctx);
+		const teamName = resolveSessionTeam(ctx.cwd);
+		const restored = readPlanEntry(ctx, teamName);
 		if (restored) {
 			ensureRuntime(ctx).restoreBossBranchPlan(restored);
 		}
@@ -912,7 +922,10 @@ export default function (pi: ExtensionAPI) {
 				if (handoff.focus) active.focusOn(handoff.focus);
 				ui.attach();
 			}
-			active.resumeTasks(handoff.tasks);
+			// 若 reload 前团队处于显式暂停态（pause-state.json 已恢复），绝不擅自自动续跑任务。
+			if (!active.isPaused) {
+				active.resumeTasks(handoff.tasks);
+			}
 			// 回灌必须在 resumeTasks 之后：先恢复任务才决定要不要再补回执，否则回执可能在任务真正恢复前就投给 boss。
 			active.restoreBossBuffer(handoff.bossBuffer ?? []);
 			// reload 之后不会再有任何外部事件来触发结算，重放只能由扩展自己排一次：
@@ -938,8 +951,18 @@ export default function (pi: ExtensionAPI) {
 		runtime?.setDefaultModel(bossModel);
 		viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
 		const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
-		if (ctx.hasUI && sessionId && (runtime?.hasPausedTasks() ?? readTasks(teamPaths).some((task) => task.sessionId === sessionId))) {
+		if (ctx.hasUI && sessionId && (runtime?.isPaused || (runtime?.hasPausedTasks() ?? readTasks(teamPaths).some((task) => task.sessionId === sessionId)))) {
 			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
+		}
+		if (runtime) {
+			const active = runtime;
+			queueMicrotask(() => {
+				try {
+					active.flushReplayedBoss();
+				} catch {
+					// 投递失败留在重放队列等待下次机会。
+				}
+			});
 		}
 		if (ctx.hasUI && loadApproval(teamPaths)?.status === "pending") {
 			void reviewPendingHire(ensureRuntime(ctx), ctx).catch((error) => {
@@ -993,6 +1016,7 @@ export default function (pi: ExtensionAPI) {
 			cwd: runtime.cwd, sessionId, teamName: runtime.paths.teamName, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
 			focus: runtime.focus,
 			plan: {
+				teamName: runtime.paths.teamName,
 				task: runtime.currentTask,
 				...(bossActive ? { taskId: bossActive.taskId, bossPlan: bossActive.plan } : {}),
 			},
@@ -1002,6 +1026,10 @@ export default function (pi: ExtensionAPI) {
 			// 这样「关闸后 boss 的缓冲」不会随 runtime 一起蒸发。
 			bossBuffer: runtime.takeBossBuffer(),
 		} : undefined;
+		// 非 reload 退出（如进程关闭）同样将未投出的 boss 缓冲落盘至本团队目录，避免重启丢失。
+		if (runtime && !handoff) {
+			runtime.persistBossBuffer();
+		}
 		const previous = detachRuntime();
 		lastCtx = undefined;
 		// handoff 先落盘再停机：`stopAndWait()` 在 rack 4s 未确认退出时会 reject，
@@ -1043,7 +1071,7 @@ export default function (pi: ExtensionAPI) {
 					viewController?.close();
 					return ensureCost().open(ctx, tab);
 				},
-				writePlanEntry: (entry) => writePlanEntry(pi, entry),
+				writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
 				onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 				currentTeam: () => resolveSessionTeam(ctx.cwd),
 				switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
@@ -1057,7 +1085,7 @@ export default function (pi: ExtensionAPI) {
 			lastCtx ??= ctx;
 			return ensureRuntime(ctx);
 		},
-		(entry) => writePlanEntry(pi, entry),
+		(entry) => writePlanEntry(pi, { ...entry, teamName: runtime?.paths.teamName ?? (lastCtx ? resolveSessionTeam(lastCtx.cwd) : DEFAULT_TEAM) }),
 		(request, ctx) => {
 			cancelBossWait();
 			const active = ctx ? ensureRuntime(ctx) : runtime;
@@ -1138,7 +1166,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.source !== "interactive" && event.source !== "rpc") return;
 		if (event.text.trim() === "继续") {
 			const sessionId = savedSessionId(ctx);
-			const plan = readPlanEntry(ctx);
+			const plan = readPlanEntry(ctx, resolveSessionTeam(ctx.cwd));
 			const paused = runtime?.isPaused || (runtime?.hasPausedTasks() ?? Boolean(sessionId && readTasks(stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd))).some((task) => task.sessionId === sessionId)));
 			const bossHasTask = Boolean(plan?.task || plan?.taskId || runtime?.assignedTasksOf("boss").length);
 			if (paused || (!ui?.inMode && bossHasTask)) {

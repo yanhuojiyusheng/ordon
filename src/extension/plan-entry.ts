@@ -6,6 +6,8 @@ const PLAN_ENTRY = "steward-plan";
 
 /** 一份跟随对话分支的 Boss 个人执行计划快照。 */
 export interface PlanEntry {
+	/** 所属团队名（缺省视作 `"default"`，用于跨团队切换防串扰）。 */
+	teamName?: string;
 	/** 绑定的 Boss 根任务编号（`create_task({ target: "boss" })` 产生）。 */
 	taskId?: string;
 	/** 当前 `/steward <任务>` 会话任务简述。 */
@@ -23,6 +25,7 @@ export function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 	try {
 		pi.appendEntry(PLAN_ENTRY, {
 			version: 2,
+			...(entry.teamName ? { teamName: entry.teamName } : {}),
 			...(entry.taskId ? { taskId: entry.taskId } : {}),
 			...(entry.task !== undefined ? { task: entry.task } : {}),
 			...(entry.bossPlan !== undefined
@@ -34,8 +37,8 @@ export function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 	}
 }
 
-/** 从当前分支倒着找最后一条计划快照，兼容旧版 `version: 1` 会话只读提取 `task`。 */
-export function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
+/** 从当前分支倒着找最后一条匹配团队的计划快照，兼容旧版无 `teamName`（归属 `"default"`）及 `version: 1` 会话。 */
+export function readPlanEntry(ctx: ExtensionContext, expectedTeamName?: string): PlanEntry | undefined {
 	try {
 		const branch = ctx.sessionManager.getBranch();
 		for (let i = branch.length - 1; i >= 0; i--) {
@@ -44,12 +47,15 @@ export function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 			const data = entry.data as
 				| {
 						version?: number;
+						teamName?: unknown;
 						taskId?: unknown;
 						task?: unknown;
 						bossPlan?: unknown;
 						draft?: { task?: unknown };
 				  }
 				| undefined;
+			const entryTeam = typeof data?.teamName === "string" && data.teamName.trim() ? data.teamName.trim() : "default";
+			if (expectedTeamName && entryTeam !== expectedTeamName) continue;
 			if (data?.version === 2) {
 				const bossPlan =
 					data.bossPlan === null
@@ -58,6 +64,7 @@ export function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 							? (normalizeStoredPlan(data.bossPlan) ?? null)
 							: undefined;
 				return {
+					teamName: entryTeam,
 					...(typeof data.taskId === "string" && data.taskId ? { taskId: data.taskId } : {}),
 					...(typeof data.task === "string" ? { task: data.task } : { task: undefined }),
 					...(bossPlan !== undefined ? { bossPlan } : {}),
@@ -70,7 +77,7 @@ export function readPlanEntry(ctx: ExtensionContext): PlanEntry | undefined {
 						: typeof data.draft?.task === "string"
 							? data.draft.task
 							: undefined;
-				return { task: legacyTask };
+				return { teamName: entryTeam, task: legacyTask };
 			}
 			return undefined;
 		}

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
@@ -12,7 +13,7 @@ import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireReque
 import { authorize, locate } from "../team/authz.js";
 import { alignDepartments, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
-import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard } from "../team/team.js";
+import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard, writeJsonAtomic } from "../team/team.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
@@ -244,6 +245,8 @@ export class StewardRuntime {
 		this.delivery = new DeliveryController(host);
 		this.tasks = new TaskController(host);
 		this.tasks.loadAssignedTasks();
+		this.loadPauseState();
+		this.hydratePersistedBossBuffer();
 	}
 
 	private createHostBridge(): RuntimeHost {
@@ -774,6 +777,27 @@ export class StewardRuntime {
 		this.pausedTasks = [...merged.values()];
 		this.pausedTalkMembers = talkOnlyMembers;
 
+		// 释放活跃的 waitBarriers，避免暂停期间屏障滞留或吞掉缓冲回执。
+		const bossBarrier = this.waitBarriers.release("boss", "interrupted");
+		if (bossBarrier?.collected.length) {
+			for (const item of bossBarrier.collected) {
+				this.replayedBoss.push({
+					text: item.text,
+					kind: "receipt",
+					from: item.from,
+					taskId: item.taskId,
+					department: item.department,
+				});
+			}
+		}
+		for (const owner of Object.keys(this.team.members)) {
+			if (owner === "boss") continue;
+			if (this.waitBarriers.has(owner)) {
+				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department);
+			}
+		}
+		this.persistPauseState();
+
 		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
 		const waitRunning = runningPromises.length > 0
 			? new Promise<void>((resolve) => {
@@ -874,6 +898,7 @@ export class StewardRuntime {
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
+		this.persistPauseState();
 
 		const beforePending = new Set(this.pending.keys());
 		const resumedTasks = savedTasks.length > 0 ? this.resumeTasks(savedTasks) : this.resumeTasks();
@@ -1077,6 +1102,9 @@ export class StewardRuntime {
 		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !exact.has(name));
 		for (const name of exact.keys()) {
 			if (hit(name, this.retryMembers.get(name))) this.retryMembers.delete(name);
+		}
+		if (this.paused || existsSync(this.pauseStateFile())) {
+			this.persistPauseState();
 		}
 	}
 
@@ -1479,6 +1507,107 @@ export class StewardRuntime {
 
 	flushFollowUps(owner: string): boolean {
 		return this.delivery.flushFollowUps(owner);
+	}
+
+	private pauseStateFile(): string {
+		return join(this.paths.root, "pause-state.json");
+	}
+
+	private bossBufferFile(): string {
+		return join(this.paths.root, "boss-buffer.json");
+	}
+
+	/** 原子持久化当前团队的暂停态（跨 /reload 与重启保持暂停与 talk-only 成员名单）。 */
+	private persistPauseState(): void {
+		const file = this.pauseStateFile();
+		try {
+			if (!this.paused && this.pausedTasks.length === 0 && this.pausedTalkMembers.length === 0) {
+				rmSync(file, { force: true });
+				return;
+			}
+			writeJsonAtomic(file, {
+				version: 1,
+				paused: this.paused,
+				...(this.pausedReason ? { reason: this.pausedReason } : {}),
+				tasks: this.pausedTasks,
+				talkMembers: this.pausedTalkMembers,
+				updatedAt: Date.now(),
+			});
+		} catch {
+			// 暂停态落盘失败不阻断内存暂停/恢复流程。
+		}
+	}
+
+	/** 启动/重载时恢复本团队未解除的暂停态。 */
+	private loadPauseState(): void {
+		const file = this.pauseStateFile();
+		if (!existsSync(file)) return;
+		try {
+			const raw = JSON.parse(readFileSync(file, "utf8")) as {
+				version?: number;
+				paused?: unknown;
+				reason?: unknown;
+				tasks?: unknown;
+				talkMembers?: unknown;
+			};
+			if (raw?.version !== 1) return;
+			const tasks = Array.isArray(raw.tasks)
+				? (raw.tasks as ReloadTask[]).filter(
+						(t) =>
+							t &&
+							typeof t.taskId === "string" &&
+							typeof t.target === "string" &&
+							Boolean(this.team.members[t.target]),
+					)
+				: [];
+			const talkMembers = Array.isArray(raw.talkMembers)
+				? raw.talkMembers.filter((n): n is string => typeof n === "string" && Boolean(this.team.members[n]))
+				: [];
+			if (raw.paused === true || tasks.length > 0 || talkMembers.length > 0) {
+				this.paused = raw.paused === true;
+				this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
+				this.pausedTasks = tasks;
+				this.pausedTalkMembers = talkMembers;
+			}
+		} catch {
+			// 损坏的暂停态文件不影响正常启动。
+		}
+	}
+
+	/** 切团队或非 reload 停机退出前把尚未投出的 boss 缓冲回执落盘至当前团队目录，避免静默丢失。 */
+	persistBossBuffer(): number {
+		const items = this.takeBossBuffer();
+		if (items.length === 0) return 0;
+		const file = this.bossBufferFile();
+		try {
+			let existing: QueuedFollowUp[] = [];
+			if (existsSync(file)) {
+				const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+				if (parsed?.version === 1 && Array.isArray(parsed.items)) existing = parsed.items;
+			}
+			writeJsonAtomic(file, { version: 1, items: [...existing, ...items], updatedAt: Date.now() });
+			return items.length;
+		} catch {
+			// 落盘失败时回填内存，不吞掉消息。
+			this.restoreBossBuffer(items);
+			return 0;
+		}
+	}
+
+	/** 启动/切回团队时加载先前持久化的 boss 待投缓冲，并清理磁盘文件。 */
+	private hydratePersistedBossBuffer(): void {
+		const file = this.bossBufferFile();
+		if (!existsSync(file)) return;
+		try {
+			const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+			rmSync(file, { force: true });
+			if (parsed?.version === 1 && Array.isArray(parsed.items) && parsed.items.length > 0) {
+				const valid = parsed.items.filter((i) => i && typeof i.text === "string" && i.text.trim().length > 0);
+				if (valid.length > 0) this.restoreBossBuffer(valid);
+			}
+		} catch {
+			// 缓冲文件损坏不阻断启动。
+		}
 	}
 
 	/**
