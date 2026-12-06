@@ -2964,12 +2964,17 @@ export class TaskController {
 					if (isolation.isolation && isolation.warning) {
 						this.host.onWarning(isolation.warning);
 					}
-				} else if (verdict.branch) {
-					const mainPending = pendingGitState(verdict.repo ?? this.host.cwd);
-					if (mainPending) {
-						throw new Error(
-							`主目录处于未完成的 Git 操作现场（${mainPending.kind}），禁止让单写任务落入主目录。请先在主目录解决或中止该操作，或使用 isolate: true 在隔离 worktree 中执行。\n${mainPending.reason}`,
-						);
+				} else {
+					// 只要写任务落入主目录（含 detached HEAD / git rebase 冲突态 / 非 git 目录）：
+					// 1) 若是 git 仓库，必须先拦截任何未完成的 merge/rebase/am/cherry-pick/revert 冲突现场；
+					// 2) 一律登记 mainWriter 互斥位，防止 detached HEAD 或非 git 仓库下多写者并发互踩。
+					if (verdict.repo) {
+						const mainPending = pendingGitState(verdict.repo);
+						if (mainPending) {
+							throw new Error(
+								`主目录处于未完成的 Git 操作现场（${mainPending.kind}），禁止让单写任务落入主目录。请先在主目录解决或中止该操作，或使用 isolate: true 在隔离 worktree 中执行。\n${mainPending.reason}`,
+							);
+						}
 					}
 					this.host.mainWriterMember = target;
 					this.host.mainWriter = new Promise<void>((resolve) => {

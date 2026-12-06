@@ -4169,3 +4169,43 @@ await check("P1 回归：子目录启动的 worktree 优先按 .git 指针拦截
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1 回归：git rebase 冲突（detached HEAD）不得绕过 pendingGitState 守卫，必须拒绝单写落主目录", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = freshRepo("wt-rebase-single-writer");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker" }]);
+	saveTeam(paths, team);
+	const notices = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (msg) => notices.push(msg) });
+	try {
+		wt.git(dir, ["checkout", "-q", "-b", "feat"], false);
+		writeFileSync(join(dir, "README.md"), "feat edit\n");
+		wt.git(dir, ["commit", "-qam", "feat"], false);
+		wt.git(dir, ["checkout", "-q", "main"], false);
+		writeFileSync(join(dir, "README.md"), "main edit\n");
+		wt.git(dir, ["commit", "-qam", "main"], false);
+		wt.git(dir, ["checkout", "-q", "feat"], false);
+		wt.git(dir, ["rebase", "main"]);
+		assert(wt.pendingGitState(dir)?.kind === "rebase", "前置：主目录应处于 detached HEAD 的 rebase 冲突态");
+		assert(wt.needsIsolation({ root: dir, hasWriter: false }).branch === undefined, "前置：rebase 冲突态下 branch 应为 undefined");
+
+		let mainCalls = 0;
+		runtime.pool.runTask = async () => {
+			mainCalls++;
+			return { status: "done", text: "ok" };
+		};
+		await runtime.talk("w1", "edit during rebase");
+		await runtime.settlePending(3000);
+		assert(mainCalls === 0, "git rebase detached HEAD 冲突态下绝不能放行单写落主目录");
+		assert(
+			notices.some((n) => n.includes("rebase") && n.includes("禁止让单写任务落入主目录")),
+			`应明确报告 rebase 现场拦截单写：${JSON.stringify(notices)}`,
+		);
+	} finally {
+		wt.git(dir, ["rebase", "--abort"]);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

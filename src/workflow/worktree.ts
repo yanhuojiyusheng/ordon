@@ -187,7 +187,7 @@ export function needsIsolation(input: {
 	const repo = repoRoot(input.root);
 	if (!repo) return { isolation: false, reason: "不是 git 仓库：写任务照旧在主目录跑（隔离有代价，非 git 仓库没有基线可合）" };
 	const branch = currentBranch(repo);
-	if (!branch) return { isolation: false, reason: "HEAD 处于 detached 状态：没有分支可合并回，写任务照旧在主目录跑" };
+	if (!branch) return { isolation: false, reason: "HEAD 处于 detached 状态：没有分支可合并回，写任务照旧在主目录跑", repo };
 	if (!input.hasWriter) {
 		return { isolation: false, reason: "当前只有一个写任务：直接在 main 目录跑，不必多开一份 checkout", repo, branch };
 	}
