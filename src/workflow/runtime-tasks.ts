@@ -1391,17 +1391,49 @@ export class TaskController {
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
 
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
-		if (target === "boss" && outcome === "done") {
-			if (Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
+		if (outcome === "done") {
+			if (target === "boss" && Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
 				return { ok: false, message: "首批雇佣申请仍在等用户批准，暂不能将根任务结单。" };
 			}
-			const openMemberTasks = [...this.host.assignedTasks.values()].filter(
-				(rec) => rec.target !== "boss" && rec.taskId !== cleanId,
-			);
-			if (openMemberTasks.length > 0) {
+			const allOpen = this.host.assignedTasks;
+			const openBossRoots = [...allOpen.values()].filter((r) => r.target === "boss");
+			const soleBossRoot = target === "boss" && openBossRoots.length === 1;
+			const isDescendant = (rec: AssignedTaskRecord): boolean => {
+				if (rec.taskId === cleanId || rec.target === "boss") return false;
+				// 兄弟部长 AB-BA 互派场景（如 A 派单给 B，B 反向给 A 派复测单）：
+				// 落在调用者自己身上的反向子单不得反过来卡死调用者结单，避免无解死锁。
+				if (actor !== "boss" && rec.target === actor) return false;
+				if (target === "boss" && rec.rootTaskId === cleanId) return true;
+				let cursor = rec.parentTaskId?.trim();
+				const seen = new Set<string>([rec.taskId]);
+				while (cursor && !seen.has(cursor)) {
+					if (cursor === cleanId) return true;
+					seen.add(cursor);
+					cursor = allOpen.get(cursor)?.parentTaskId?.trim();
+				}
+				// 兼容无 rootTaskId/parentTaskId 的历史旧账本记录：仅在唯一 boss 根任务时兜底拦截非用户直派的旧单。
+				if (soleBossRoot && !rec.rootTaskId && !rec.parentTaskId && rec.assigner !== "user") {
+					return true;
+				}
+				return false;
+			};
+			const openDescendants = [...allOpen.values()].filter(isDescendant);
+			if (openDescendants.length > 0) {
+				const describe = (r: AssignedTaskRecord): string => {
+					const m = this.host.team.members[r.target];
+					const dept = m?.department?.trim() || r.assignerDepartment?.trim() || "直属";
+					const owner = r.target === "boss" ? "boss" : this.host.codenameOf(r.target);
+					return `${r.taskId}[${r.state} · ${dept} · ${owner} ← ${r.assignerLabel}]`;
+				};
+				if (target === "boss") {
+					return {
+						ok: false,
+						message: `该根任务名下还有 ${openDescendants.length} 条成员工单未结单（${openDescendants.map(describe).join("、")}），请先验收或取消子工单后再结单根任务（可按 taskId 调 get_task 查看详情或联系对应部门部长收口）。`,
+					};
+				}
 				return {
 					ok: false,
-					message: `还有 ${openMemberTasks.length} 条成员工单未结单（${openMemberTasks.map((r) => r.taskId).join("、")}），请先验收或取消子工单后再结单根任务。`,
+					message: `任务 ${cleanId} 名下还有 ${openDescendants.length} 条未结子工单（${openDescendants.map(describe).join("、")}），请先验收或取消下级子工单后再将本单结为 done（如需作废请传 outcome: "cancelled"）。`,
 				};
 			}
 		}

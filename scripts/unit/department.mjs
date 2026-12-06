@@ -1220,3 +1220,179 @@ await check("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("任务树逐级结单校验：多根任务与用户直派互不卡死、三级孙工单暴露部门与派活人、中间层结 done 拦未结子单", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tree-finish-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "l1", codename: "周宁", role: "manager", department: "eng" },
+			{ name: "l2", codename: "陈屿", role: "worker", department: "eng" },
+			{ name: "w_leaf", codename: "林叶", role: "worker", department: "eng" },
+			{ name: "w_direct", codename: "阿直", role: "worker", department: "" },
+		], hireMembers);
+		team.departments = [{ name: "eng", manager: "l1", members: ["l1", "l2", "w_leaf"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: () => {},
+			onChange: () => {},
+		});
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.setContext = async () => {};
+		try {
+			await rt.createDepartment("cache", "l2", { parent: "eng", members: ["w_leaf"] });
+			const now = Date.now();
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				// 根任务 A（无未结子单）
+				tasks.set("t-root-a", {
+					taskId: "t-root-a",
+					target: "boss",
+					assigner: "boss",
+					assignerLabel: "boss",
+					rootTaskId: "t-root-a",
+					text: "目标 A：文档更新",
+					state: "active",
+					reportPath: join(paths.reports, "t-root-a.md"),
+					createdAt: now - 5000,
+				});
+				// 根任务 B → 一级部长单 → 二级部长单 → 三级孙工单（对 boss 默认两级不可见）
+				tasks.set("t-root-b", {
+					taskId: "t-root-b",
+					target: "boss",
+					assigner: "boss",
+					assignerLabel: "boss",
+					rootTaskId: "t-root-b",
+					text: "目标 B：缓存重构",
+					state: "active",
+					reportPath: join(paths.reports, "t-root-b.md"),
+					createdAt: now - 4000,
+				});
+				tasks.set("t-l1", {
+					taskId: "t-l1",
+					target: "l1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					parentTaskId: "t-root-b",
+					rootTaskId: "t-root-b",
+					text: "一级统筹",
+					state: "pending_review",
+					reportPath: join(paths.reports, "t-l1.md"),
+					createdAt: now - 3000,
+				});
+				tasks.set("t-l2", {
+					taskId: "t-l2",
+					target: "l2",
+					assigner: "l1",
+					assignerLabel: "周宁",
+					assignerDepartment: "eng",
+					parentTaskId: "t-l1",
+					rootTaskId: "t-root-b",
+					text: "二级缓存拆分",
+					state: "pending_review",
+					reportPath: join(paths.reports, "t-l2.md"),
+					createdAt: now - 2000,
+				});
+				tasks.set("t-leaf", {
+					taskId: "t-leaf",
+					target: "w_leaf",
+					assigner: "l2",
+					assignerLabel: "陈屿",
+					assignerDepartment: "cache",
+					parentTaskId: "t-l2",
+					rootTaskId: "t-root-b",
+					text: "三级写锁实现",
+					state: "active",
+					reportPath: join(paths.reports, "t-leaf.md"),
+					createdAt: now - 1000,
+				});
+				// 用户直派独立单（独立 rootTaskId === 自身）
+				tasks.set("t-user-indep", {
+					taskId: "t-user-indep",
+					target: "w_direct",
+					assigner: "user",
+					assignerLabel: "用户",
+					rootTaskId: "t-user-indep",
+					text: "用户临时直派单",
+					state: "active",
+					reportPath: join(paths.reports, "t-user-indep.md"),
+					createdAt: now - 500,
+				});
+				markDirty();
+			});
+			rt.reload();
+
+			// 1) 多根任务并行 & 用户直派独立单：根任务 A 无子单，可直接结单，不被 B 的子树或用户直派单卡死
+			const finA = await rt.finishTask("boss", "t-root-a");
+			assert(finA.ok, `根任务 A 不应被根任务 B 或用户直派单阻塞：${finA.message}`);
+
+			// 2) 中间层逐级卡口：l1 试图在 t-leaf 未结前把 t-l2 结为 done → 被拦截并列出未结子单
+			const finL2Early = await rt.finishTask("l1", "t-l2");
+			assert(
+				!finL2Early.ok && finL2Early.message.includes("t-leaf") && finL2Early.message.includes("cache"),
+				`t-l2 名下有未结子单 t-leaf 时不得结为 done：${finL2Early.message}`,
+			);
+
+			// 3) 即使 boss 试图结根任务 B，报错要暴露被两级隐藏的三级孙工单部门与派活人，且支持按 taskId 查详情
+			const finBEarly = await rt.finishTask("boss", "t-root-b");
+			assert(
+				!finBEarly.ok &&
+				finBEarly.message.includes("t-leaf") &&
+				finBEarly.message.includes("cache") &&
+				finBEarly.message.includes("林叶") &&
+				finBEarly.message.includes("陈屿"),
+				`根任务 B 结单报错应明确给出隐藏孙工单的部门、负责人与派活人：${finBEarly.message}`,
+			);
+			const leafDetail = rt.getTaskText({ taskId: "t-leaf" });
+			assert(leafDetail.includes("t-leaf") && leafDetail.includes("三级写锁实现"), `boss 按 taskId 应可穿透查孙工单详情：${leafDetail}`);
+
+			// 4) 按自底向上顺序逐级结清后，根任务 B 顺利结单（此时用户直派单 t-user-indep 仍在途，不卡 B）
+			assert((await rt.finishTask("l2", "t-leaf")).ok, "二级部长先结清三级孙工单");
+			assert((await rt.finishTask("l1", "t-l2")).ok, "一级部长随后结清二级部长工单");
+			assert((await rt.finishTask("boss", "t-l1")).ok, "boss 结清一级部长工单");
+			const finB = await rt.finishTask("boss", "t-root-b");
+			assert(finB.ok, `根任务 B 子树结清后应可顺利结单，不被用户直派单卡死：${finB.message}`);
+
+			// 5) outcome: "cancelled" 允许直接作废带未结子单的分支（防死锁）
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-cancel-parent", {
+					taskId: "t-cancel-parent",
+					target: "l1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					rootTaskId: "t-cancel-parent",
+					text: "待取消父单",
+					state: "active",
+					reportPath: join(paths.reports, "t-cancel-parent.md"),
+					createdAt: Date.now(),
+				});
+				tasks.set("t-cancel-child", {
+					taskId: "t-cancel-child",
+					target: "l2",
+					assigner: "l1",
+					assignerLabel: "周宁",
+					assignerDepartment: "eng",
+					parentTaskId: "t-cancel-parent",
+					rootTaskId: "t-cancel-parent",
+					text: "未结子单",
+					state: "active",
+					reportPath: join(paths.reports, "t-cancel-child.md"),
+					createdAt: Date.now(),
+				});
+				markDirty();
+			});
+			rt.reload();
+			const cancelParent = await rt.finishTask("boss", "t-cancel-parent", { outcome: "cancelled" });
+			assert(cancelParent.ok, `outcome=cancelled 不应被未结子单阻塞：${cancelParent.message}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

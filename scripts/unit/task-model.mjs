@@ -5460,11 +5460,14 @@ await check("task-model/member-parent-visibility：成员注入块先己后父�
 			const siblingRefused = readMemberTasksFromDisk(paths.root, "w1", "worker", sibling.taskId);
 			assert(siblingRefused.includes("找不到你可以查看"), `成员不得读取兄弟子任务：${siblingRefused}`);
 
-			// 3) 即使父任务已结单进入 task-history.jsonl，仍在途的子任务执行人依然能查到直属父任务
-			await rt.finishTask("boss", l1.taskId, { outcome: "done", summary: "统筹阶段已收口" });
+			// 3) 名下仍有未结子单时，父任务不能直接结为 done；若父任务取消进入 task-history.jsonl，仍在途的子任务执行人依然能查到直属父任务
+			const blockedDone = await rt.finishTask("boss", l1.taskId, { outcome: "done", summary: "统筹阶段已收口" });
+			assert(!blockedDone.ok && blockedDone.message.includes(l2.taskId), `有未结子单时父任务不得直接结为 done：${blockedDone.message}`);
+			const cancelledParent = await rt.finishTask("boss", l1.taskId, { outcome: "cancelled", summary: "统筹阶段已收口" });
+			assert(cancelledParent.ok, `取消父任务应成功：${cancelledParent.message}`);
 			const closedParentDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l1.taskId);
 			assert(
-				closedParentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && closedParentDetail.includes("已结单 done") && closedParentDetail.includes("统筹阶段已收口"),
+				closedParentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && closedParentDetail.includes("已结单 cancelled") && closedParentDetail.includes("统筹阶段已收口"),
 				`父任务结单后成员仍应可查阅直属父任务历史：\n${closedParentDetail}`,
 			);
 		} finally {
