@@ -25,7 +25,7 @@ import {
 } from "./lib/context.mjs";
 
 const { ProjectBusyError } = await load("project/lock.js");
-const { readTaskLedger, writeTaskLedger, TaskLedgerUnpersistedError } =
+const { readTaskLedger, writeTaskLedger, TaskLedgerUnpersistedError, TaskStore } =
 	await load("workflow/task-store.js");
 const { reportFile } = await load("project/paths.js");
 
@@ -6070,5 +6070,50 @@ await check(
 			await rt.stopAndWait();
 			rt.stop();
 		}
+	},
+);
+
+await check(
+	"task-ledger-persist/I7-读盘暂失败后同 stat 的普通 reload 必须重试并恢复新账本",
+	async () => {
+		if (process.platform === "win32") skip("Windows 下 chmod 不产生可移植的读失败");
+		if (process.getuid?.() === 0) skip("root 下撤读权限不产生 EACCES");
+		const fixture = freshProject("ledger-reload-retry");
+		const makeRecord = (taskId, text) => ({
+			taskId,
+			target: "boss",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text,
+			state: "active",
+			reportPath: reportFile(fixture.paths, taskId),
+			createdAt: 1,
+			generation: 1,
+		});
+		seedLedger(fixture.paths, [makeRecord("t-old", "旧账本")]);
+		const store = new TaskStore(fixture.paths);
+		store.reload();
+		assert(store.records.has("t-old"), "前置：首次普通 reload 应读到旧账本");
+
+		// 盘上换成新账本（新 inode/mtime/size），但先撤读权限：stat 仍成功、读取失败。
+		seedLedger(fixture.paths, [makeRecord("t-new", "恢复后新账本")]);
+		chmodSync(fixture.paths.tasks, 0o000);
+		try {
+			store.reload();
+			assert(
+				store.records.has("t-old") && !store.records.has("t-new"),
+				`读盘失败必须保留已知内存态、不得清空：${JSON.stringify([...store.records.keys()])}`,
+			);
+		} finally {
+			chmodSync(fixture.paths.tasks, 0o644);
+		}
+		// 权限恢复不改变 statKey；此时普通 reload 必须重试，而不是命中失败时留下的缓存键。
+		store.reload();
+		assert(
+			store.records.has("t-new") && !store.records.has("t-old"),
+			`同 stat 的普通 reload 必须重新读盘并看到新账本：${JSON.stringify([...store.records.keys()])}`,
+		);
+		store.reload();
+		assert(store.records.has("t-new"), "紧接着的下一次普通 reload 不得丢内容");
 	},
 );

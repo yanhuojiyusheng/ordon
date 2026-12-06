@@ -357,10 +357,11 @@ export class TaskStore {
 		try {
 			const disk = readTaskLedger(this.paths);
 			this.syncMemory(disk);
+			this.statKey = nextKey;
 		} catch {
-			// 读盘暂时失败时保留当前内存态，不静默清空。
+			// 读盘暂时失败时保留当前内存态，不静默清空；也不推进 statKey，
+			// 否则同一文件状态下的后续普通 reload 会被缓存命中跳过、永远读不到恢复后的账本。
 		}
-		this.statKey = nextKey;
 	}
 
 	mutate<T>(
