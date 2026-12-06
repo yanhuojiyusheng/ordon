@@ -97,7 +97,8 @@ export class WorktreeCoordinator {
 		const isolate = shouldIsolateTask({ role: team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
 		const repo = existing?.root ?? verdict.repo;
 		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
-		const lockFile = worktreeLockFile(repo, taskId, this.paths.teamName);
+		const lockRoot = existing?.stateRoot ?? this.cwd;
+		const lockFile = worktreeLockFile(lockRoot, taskId, this.paths.teamName);
 		const release = acquireWorktreeLock(lockFile, "shared");
 		try {
 			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
@@ -106,7 +107,7 @@ export class WorktreeCoordinator {
 			const record =
 				existing ??
 				createWorktree({
-					root: repo,
+					root: this.cwd,
 					taskId,
 					teamName: this.paths.teamName,
 					allowDirty: true,
@@ -340,7 +341,7 @@ export class WorktreeCoordinator {
 				kept.push({ taskId: record.taskId, reason: "任务仍在执行中" });
 				continue;
 			}
-			const lockPath = worktreeLockFile(record.root, record.taskId, this.paths.teamName);
+			const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
 			let release: (() => void) | undefined;
 			try {
 				release = acquireWorktreeLock(lockPath, "exclusive");
@@ -428,7 +429,7 @@ export class WorktreeCoordinator {
 	): { ok: boolean; message: string } {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
-		const lockPath = worktreeLockFile(record.root, taskId, this.paths.teamName);
+		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
 		try {
 			release = acquireWorktreeLock(lockPath, "exclusive");

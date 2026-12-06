@@ -1369,3 +1369,54 @@ await check("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、cre
 		rmSync(dir3, { recursive: true, force: true });
 	}
 });
+
+await check("子目录启动（cwd ≠ repoRoot）：worktree 与索引锚定 cwd，worktreeArtifacts 兼容拦截仓库根遗留且隔离兄弟子包", async () => {
+	const { load, freshRepo } = await import("./lib/context.mjs");
+	const { worktreeArtifacts, wipeStewardState, deleteTeamState, createTeamDir } = await load("project/paths.js");
+	const { createWorktree, loadWorktrees, removeWorktree } = await load("workflow/worktree.js");
+
+	const repo = freshRepo("monorepo-subdir", true);
+	const pkgA = join(repo, "packages", "app-a");
+	const pkgB = join(repo, "packages", "app-b");
+	mkdirSync(pkgA, { recursive: true });
+	mkdirSync(pkgB, { recursive: true });
+	try {
+		// 1) 在子目录 pkgA 创建 worktree：checkout 与索引锚定在 pkgA/.pi/steward/，git root 仍为 repo
+		const recA = createWorktree({ root: pkgA, taskId: "t-pkg-a" });
+		assert(recA.root === repo, `record.root 应为 git 仓根：${recA.root}`);
+		assert(recA.stateRoot === pkgA && recA.path.startsWith(join(pkgA, ".pi", "steward")), `worktree 应锚定在子目录 cwd：${recA.path}`);
+		assert(loadWorktrees(pkgA).some((r) => r.taskId === "t-pkg-a"), "loadWorktrees(pkgA) 应看到 pkgA 的 worktree");
+		assert(worktreeArtifacts(pkgA).length > 0, "worktreeArtifacts(pkgA) 应命中未清理 worktree");
+		assert(worktreeArtifacts(pkgB).length === 0, "兄弟子包 pkgB 不应误见 pkgA 的 worktree");
+
+		// wipeStewardState(pkgA) 必须被未处理 worktree 拦住
+		let blockedA = false;
+		try {
+			wipeStewardState(pkgA);
+		} catch (err) {
+			blockedA = String(err.message).includes("worktree");
+		}
+		assert(blockedA, "子目录 wipeStewardState 必须拦截本子目录未处理 worktree");
+
+		// 2) 兼容历史：若仓根 repo/.pi/steward/teams/legacy 下留有未合并 worktree，在子目录 pkgB 执行 deleteTeamState("legacy") 同样被拦
+		createTeamDir(pkgB, "legacy");
+		const recRootLegacy = createWorktree({ root: repo, taskId: "t-root-legacy", teamName: "legacy" });
+		assert(loadWorktrees(pkgB, "legacy").some((r) => r.taskId === "t-root-legacy"), "子目录 loadWorktrees 应兼容发现仓根遗留 worktree");
+		assert(worktreeArtifacts(pkgB, "legacy").length > 0, "子目录 worktreeArtifacts 应兼容拦截仓根遗留 worktree");
+		let blockedLegacy = false;
+		try {
+			deleteTeamState(pkgB, "legacy");
+		} catch (err) {
+			blockedLegacy = String(err.message).includes("worktree");
+		}
+		assert(blockedLegacy, "子目录 deleteTeamState 绝不能绕过仓根遗留 worktree 保护");
+
+		// 清理后两处均可顺利清空
+		assert(removeWorktree(recA, { force: true }).ok, "清理 recA");
+		assert(removeWorktree(recRootLegacy, { force: true, teamName: "legacy" }).ok, "清理 recRootLegacy");
+		assert(worktreeArtifacts(pkgA).length === 0 && worktreeArtifacts(pkgB, "legacy").length === 0, "清理后应无残留 worktree");
+		deleteTeamState(pkgB, "legacy");
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
+});

@@ -57,8 +57,10 @@ export interface GitOutcome {
 
 export interface WorktreeRecord {
 	taskId: string;
-	/** 主工作目录（被隔离的是它）。 */
+	/** Git 仓库根目录（所有 git 命令在此执行）。 */
 	root: string;
+	/** Steward 状态锚定根目录（单仓时等于 root；monorepo 子目录启动时等于 cwd，用于对齐锁与状态目录）。 */
+	stateRoot?: string;
 	/** 隔离出来的那个 checkout。 */
 	path: string;
 	/** 隔离期间的临时分支名。 */
@@ -295,6 +297,26 @@ function hasCheckoutOrIndexForSlug(root: string, slugName: string, teamName: str
 	return false;
 }
 
+function candidateRoots(dir: string): string[] {
+	const anchor = resolve(dir);
+	const repo = repoRoot(anchor);
+	return repo && repo !== anchor ? [anchor, repo] : [anchor];
+}
+
+function candidateStateDirs(dir: string, teamName: string): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const r of candidateRoots(dir)) {
+		for (const state of teamStateDirs(r, teamName)) {
+			if (!seen.has(state)) {
+				seen.add(state);
+				out.push(state);
+			}
+		}
+	}
+	return out;
+}
+
 /**
  * 安全清理无对应 worktree/索引/在途任务、且未加锁的历史 `worktree-*.sqlite` 文件；
  * 绝不触碰 `state.sqlite`、`task-history.sqlite` 或 `session-*.sqlite`。
@@ -304,16 +326,15 @@ export function pruneStaleWorktreeLocks(
 	options: { activeTaskIds?: ReadonlySet<string>; teamName?: string } = {},
 ): string[] {
 	const teamName = options.teamName ?? DEFAULT_TEAM;
-	const root = repoRoot(dir) ?? dir;
-	const locksDir = stewardPaths(root, teamName).locks;
-	if (!existsSync(locksDir)) return [];
+	const roots = candidateRoots(dir);
+	const states = candidateStateDirs(dir, teamName);
 
 	const liveSlugs = new Set<string>();
-	for (const rec of loadWorktrees(root, teamName)) liveSlugs.add(slug(rec.taskId));
+	for (const rec of loadWorktrees(dir, teamName)) liveSlugs.add(slug(rec.taskId));
 	if (options.activeTaskIds) {
 		for (const taskId of options.activeTaskIds) liveSlugs.add(slug(taskId));
 	}
-	for (const state of teamStateDirs(root, teamName)) {
+	for (const state of states) {
 		for (const sub of ["worktrees", "worktree-index"]) {
 			const subDir = join(state, sub);
 			if (!existsSync(subDir)) continue;
@@ -325,30 +346,36 @@ export function pruneStaleWorktreeLocks(
 	}
 
 	const removed: string[] = [];
-	for (const entry of readdirSync(locksDir).sort((a, b) => a.localeCompare(b))) {
-		const match = /^worktree-(.+)\.sqlite$/.exec(entry);
-		if (!match?.[1]) continue;
-		const lockSlug = match[1];
-		if (liveSlugs.has(lockSlug)) continue;
-		const lockPath = join(locksDir, entry);
-		let release: (() => void) | undefined;
-		try {
-			release = acquireWorktreeLock(lockPath, "exclusive");
-			if (hasCheckoutOrIndexForSlug(root, lockSlug, teamName)) {
-				release();
+	const seenLockDirs = new Set<string>();
+	for (const r of roots) {
+		const locksDir = stewardPaths(r, teamName).locks;
+		if (seenLockDirs.has(locksDir) || !existsSync(locksDir)) continue;
+		seenLockDirs.add(locksDir);
+		for (const entry of readdirSync(locksDir).sort((a, b) => a.localeCompare(b))) {
+			const match = /^worktree-(.+)\.sqlite$/.exec(entry);
+			if (!match?.[1]) continue;
+			const lockSlug = match[1];
+			if (liveSlugs.has(lockSlug)) continue;
+			const lockPath = join(locksDir, entry);
+			let release: (() => void) | undefined;
+			try {
+				release = acquireWorktreeLock(lockPath, "exclusive");
+				if (roots.some((cand) => hasCheckoutOrIndexForSlug(cand, lockSlug, teamName))) {
+					release();
+					release = undefined;
+					continue;
+				}
+				if (removeHeldLockFile(lockPath, release)) {
+					removed.push(entry);
+				}
 				release = undefined;
-				continue;
+			} catch (error) {
+				if (!(error instanceof ProjectBusyError)) {
+					// 单个锁清理异常不影响其他锁与主清理流程。
+				}
+			} finally {
+				release?.();
 			}
-			if (removeHeldLockFile(lockPath, release)) {
-				removed.push(entry);
-			}
-			release = undefined;
-		} catch (error) {
-			if (!(error instanceof ProjectBusyError)) {
-				// 单个锁清理异常不影响其他锁与主清理流程。
-			}
-		} finally {
-			release?.();
 		}
 	}
 	return removed;
@@ -363,10 +390,17 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 	const root = repoRoot(dir);
 	if (!root) return [];
 	const records = new Map<string, WorktreeRecord>();
-	const states = teamStateDirs(root, teamName);
+	const states = candidateStateDirs(dir, teamName);
+	const stateRootOf = (stateDir: string): string => {
+		for (const r of candidateRoots(dir)) {
+			if (teamStateDirs(r, teamName).includes(stateDir)) return r;
+		}
+		return root;
+	};
 	for (const state of states) {
 		const index = join(state, "worktree-index");
 		if (!existsSync(index)) continue;
+		const stateRoot = stateRootOf(state);
 		for (const file of readdirSync(index)) {
 			try {
 				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
@@ -377,6 +411,7 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 				records.set(path, {
 					taskId,
 					root,
+					stateRoot: typeof stored.stateRoot === "string" && stored.stateRoot ? stored.stateRoot : stateRoot,
 					path,
 					branch: typeof branch === "string" && branch ? branch : worktreeBranch(taskId, teamName),
 					base,
@@ -397,16 +432,18 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 		const location = parts[0];
 		if (!location?.startsWith("worktree ")) continue;
 		const path = location.slice("worktree ".length);
-		if (records.has(path) || !states.some((state) => dirname(path) === join(state, "worktrees"))) continue;
+		const matchedState = states.find((state) => dirname(path) === join(state, "worktrees"));
+		if (records.has(path) || !matchedState) continue;
 		const taskId = basename(path);
 		const branchLine = parts.find((line) => line.startsWith("branch refs/heads/"));
 		const actualBranch = branchLine ? branchLine.slice("branch refs/heads/".length) : "";
-		records.set(path, { taskId, root, path, branch: actualBranch, base: "", createdAt: 0 });
+		records.set(path, { taskId, root, stateRoot: stateRootOf(matchedState), path, branch: actualBranch, base: "", createdAt: 0 });
 	}
 	// 兜底扫盘：捕获未登记在 git worktree 或索引损坏遗留的孤儿目录，避免 /steward clear 永久卡死且无法处理。
 	for (const state of states) {
 		const worktreesDir = join(state, "worktrees");
 		if (!existsSync(worktreesDir)) continue;
+		const stateRoot = stateRootOf(state);
 		for (const entry of readdirSync(worktreesDir)) {
 			// `.claim` 及其夺权残骸（`.claim.stale.<pid>`）是建树期间的临时件，不是目录也不是记录：
 			// 当孤儿目录收录会变成 taskId `t-x.claim` 的幽灵记录。
@@ -415,7 +452,7 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);
 			const branch = detected && isWorktreeBranch(detected, teamName) ? detected : "";
-			records.set(path, { taskId: entry, root, path, branch, base: "", createdAt: 0 });
+			records.set(path, { taskId: entry, root, stateRoot, path, branch, base: "", createdAt: 0 });
 		}
 	}
 	return [...records.values()];
@@ -886,8 +923,9 @@ export function createWorktree(input: {
 	assigner?: string;
 }): WorktreeRecord {
 	const teamName = input.teamName ?? DEFAULT_TEAM;
-	const repo = repoRoot(input.root) ?? input.root;
-	const path = worktreePath(repo, input.taskId, teamName);
+	const anchor = resolve(input.root);
+	const repo = repoRoot(anchor) ?? anchor;
+	const path = worktreePath(anchor, input.taskId, teamName);
 	const branch = worktreeBranch(input.taskId, teamName);
 	// `git worktree add` 要 checkout 整份仓库，慢起来没上限：这些 git 子进程（含建目录）全放在 lock 外。
 	// 持有 state 锁期间跑 git，另一个前台会话的结单会在 acquireProjectLock(timeout:0) 上立刻抛
@@ -922,6 +960,7 @@ export function createWorktree(input: {
 	const record: WorktreeRecord = {
 		taskId: input.taskId,
 		root: repo,
+		stateRoot: anchor,
 		path,
 		branch,
 		base,
@@ -933,7 +972,7 @@ export function createWorktree(input: {
 	};
 	let saved: WorktreeRecord;
 	try {
-		saved = withStateLock(stewardPaths(repo, teamName), () => {
+		saved = withStateLock(stewardPaths(anchor, teamName), () => {
 			// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
 			// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
 			if (existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
@@ -1267,7 +1306,7 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 	const root = repoRoot(dir) ?? dir;
 	const isGit = Boolean(repoRoot(dir));
 	let pruned = 0;
-	const states = teamStateDirs(root, teamName);
+	const states = candidateStateDirs(dir, teamName);
 	for (const state of states) {
 		const indexDir = join(state, "worktree-index");
 		if (existsSync(indexDir)) {

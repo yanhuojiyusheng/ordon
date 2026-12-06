@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { withStateLock } from "./lock.js";
 
 /**
@@ -272,16 +272,35 @@ export function legacyLogFile(paths: Pick<StewardPaths, "root">, filename: strin
 	return join(paths.root, filename);
 }
 
-/** 清除状态前检查指定团队的两个布局，保留待验收 checkout 和重试清理所需的索引。 */
+/** 向上查找最近的 git 仓库根（仅做本地文件系统 `.git` 探测，零子进程开销）。 */
+export function findGitRoot(dir: string): string | undefined {
+	let current = resolve(dir);
+	while (true) {
+		if (existsSync(join(current, ".git"))) return current;
+		const parent = dirname(current);
+		if (parent === current) return undefined;
+		current = parent;
+	}
+}
+
+/** 清除状态前检查指定团队的布局（子目录启动时同时兼容扫描 git 仓库根遗留目录），保留待验收 checkout 和重试清理所需的索引。 */
 export function worktreeArtifacts(root: string, teamName?: string): string[] {
 	const artifacts: string[] = [];
-	for (const state of teamStateDirs(root, teamName)) {
-		for (const folder of ["worktrees", "worktree-index"]) {
-			const path = join(state, folder);
-			const stat = lstatSync(path, { throwIfNoEntry: false });
-			if (!stat) continue;
-			if (!stat.isDirectory()) artifacts.push(path);
-			else artifacts.push(...readdirSync(path).map((entry) => join(path, entry)));
+	const seenDirs = new Set<string>();
+	const roots = [resolve(root)];
+	const gitRoot = findGitRoot(root);
+	if (gitRoot && gitRoot !== roots[0]) roots.push(gitRoot);
+	for (const baseRoot of roots) {
+		for (const state of teamStateDirs(baseRoot, teamName)) {
+			if (seenDirs.has(state)) continue;
+			seenDirs.add(state);
+			for (const folder of ["worktrees", "worktree-index"]) {
+				const path = join(state, folder);
+				const stat = lstatSync(path, { throwIfNoEntry: false });
+				if (!stat) continue;
+				if (!stat.isDirectory()) artifacts.push(path);
+				else artifacts.push(...readdirSync(path).map((entry) => join(path, entry)));
+			}
 		}
 	}
 	return artifacts;
