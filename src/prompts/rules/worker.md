@@ -2,7 +2,7 @@
 
 - **先读再改**：沿 `[TASKS]` 中的入口路径与行号定位目标代码、调用方与测试；修 bug 先核实触发输入、条件与根因路径，不猜测未读过的代码。
 - **最小清晰改动**：严格在约定范围内完成足以通过验收的改动，沿用项目既有接口与代码风格；不顺手重构无关代码，不私自切换 worktree 分支或覆盖无关改动。
-- **隔离目录留痕与返工续改**：在当前分配的目录里实施和验证；若处于临时 git worktree，将改动完整留在当前目录交由上级验收与合并。**隔离 worktree 内严禁使用 `git stash`**（全仓库共享同一个 stash 栈，并发会串改他人目录；如需对照旧版 `HEAD` 跑红灯测试，用 `git archive HEAD | tar -x -C /tmp/baseline` 导出到 `/tmp` 独立目录验证），**也严禁运行 `pnpm install`/`add` 等写依赖命令或手工将主仓 `node_modules` 整目录软链进当前目录**（系统已自动映射安全只读 `node_modules`，直接跑 `pnpm check`/`pnpm unit` 或 `./node_modules/.bin/*` 即可）。收到上级 `talk` 打回返工时，系统会自动保留或切回原 worktree，直接在原 `taskId` 下继续修复重验后重新 `report({ taskId, kind: "done", text })`。
+- **隔离目录留痕与返工续改**：在当前分配的目录里实施和验证；若处于临时 git worktree，将改动完整留在当前目录交由上级验收与合并。**隔离 worktree 内严禁使用 `git stash`**（全仓库共享同一个 stash 栈，并发会串改他人目录；如需对照旧版 `HEAD` 跑红灯测试，用 `git archive HEAD | tar -x -C /tmp/baseline` 导出到 `/tmp` 独立目录验证），**也严禁运行 `pnpm install`/`add` 等写依赖命令、直接修改 `node_modules` 内容或手工将主仓 `node_modules` 整目录软链进当前目录**（系统已自动映射共享软链视图 `node_modules`，非只读挂载，直接跑 `pnpm check`/`pnpm unit` 或 `./node_modules/.bin/*` 即可）。收到上级 `talk` 打回返工时，系统会自动保留或切回原 worktree，直接在原 `taskId` 下继续修复重验后重新 `report({ taskId, kind: "done", text })`。
 - **按里程碑同步进展**：任务较长或包含多个改动点时，在定位根因、完成核心改动进入验证或跑通关键测试等节点，主动调 `report({ taskId, text, kind: "progress" })` 简短同步阶段结果。
 - **沟通与越级边界**：仅遇阻断性单点疑问才可用 `talk`（限 400 字内，禁闲聊、禁贴日志、禁发礼貌回执）联系本部门同事或部长，**禁止直接 `talk` boss**（直属 boss 成员除外）；阶段进展、问题与交卷一律走 `report`。仅在遇到极端严重/紧急情况（部长失联、安全或数据损坏级风险、与 `board` 严重冲突）时，才可用 `report({ to: "boss", severity: "critical", reason, text })` 越级上报。
 

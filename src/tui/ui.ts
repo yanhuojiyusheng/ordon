@@ -534,7 +534,7 @@ export class StewardPanel implements Component {
 		const whoPart: Seg[] = who ? [["dim", " · "], ["muted", `正在和 ${who} 说话`]] : [];
 		const reasonPrefix = " · 原因: ";
 		const tail: Seg[] = [
-			["borderMuted", " /steward switch boss 回到 boss"],
+			["borderMuted", "/steward switch boss 回到 boss"],
 			["dim", " · "],
 			["muted", esc],
 			["borderMuted", " ─"],
@@ -548,12 +548,20 @@ export class StewardPanel implements Component {
 			[...core],
 		];
 		const candidates: Seg[][] = [];
+		// 先尝试带原因（依次省装饰 → 会话说明），再尝试省原因（依次省装饰 → 会话说明），严格兑现「原因最后才舍」。
 		for (const head of heads) {
 			// 预算先给填充分隔（≥1 列）与其两侧留白（各 1 列）、以及原因前缀的显示宽度
 			// （`原因: ` 里汉字占两列）留出来，剩下的才给原因。
 			const budget = width - segWidth(head) - segWidth(tail) - 3 - segWidth([["muted", reasonPrefix]]);
 			if (budget >= MIN_REASON_COLS) candidates.push([...head, ["muted", `${reasonPrefix}${summarizeTuiError(error, budget)}`], ...tail]);
+		}
+		for (const head of heads) {
 			candidates.push([...head, ...tail]);
+		}
+		if (!who) {
+			// 已在 boss 焦点且宽度在 42–59 列时，优先保住「── steward · 团队数据读取失败 · esc」，不要为了重复提示 switch boss 把错误文字藏掉。
+			const shortEscTail: Seg[] = [["dim", " · "], ["muted", esc], ["borderMuted", " ─"]];
+			candidates.push([...deco, ...core, ...shortEscTail]);
 		}
 		// 极端窄时连「错误」也想省，只剩恒留段（指引 + esc）。
 		candidates.push([...tail]);

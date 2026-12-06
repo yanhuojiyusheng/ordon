@@ -528,6 +528,13 @@ await check("兜底：坏 team.json 时状态条不抛，降级为可读提示�
 		const narrow = stripAnsi(panel.render(40)[0]);
 		assert(narrow.startsWith("── steward"), `窄状态栏仍以 steward 起头：${narrow}`);
 
+		// 窄窗口 44–59 列在 boss 焦点下也必须保住「团队数据读取失败」与 esc，不能为了重复提示 switch boss 把错误藏掉。
+		for (const width of [44, 50, 59]) {
+			const bossNarrow = stripAnsi(panel.render(width)[0]);
+			assert(bossNarrow.includes("团队数据读取失败") && bossNarrow.includes("esc 退出"), `boss 焦点 ${width} 列应保留错误与 esc：${bossNarrow}`);
+			assert(visibleWidth(bossNarrow) <= width, `boss 焦点 ${width} 列不得超宽`);
+		}
+
 		// 修好文件：下一帧自动恢复正常内容，不需要重启或按键。
 		fx.repair();
 		const recovered = stripAnsi(panel.render(100)[0]);
@@ -675,10 +682,10 @@ await check("优先级：成员焦点下 60–92 列仍完整保留切回指引�
 		// 80：装饰仍让位，会话说明保住了（舍弃顺序固定，不按宽度随机丢）。
 		const mid = stripAnsi(panel.render(80)[0]);
 		assert(!mid.startsWith("── steward") && mid.includes("正在和 w1 说话"), `80 列应保留会话说明、仍让出装饰：${mid}`);
-		// 90 起装饰回归（横线与 steward 标识），原因继续按宽度取舍。
+		// 90 列：按「先让装饰 → 会话说明 → 最后才省原因」的顺序，原因先于装饰与会话说明保住。
 		const richer = stripAnsi(panel.render(90)[0]);
-		assert(richer.startsWith("── steward · 团队数据读取失败"), `90 列应保留装饰：${richer}`);
-		assert(!richer.includes("原因"), `90 列仍放不下原因：${richer}`);
+		assert(richer.includes("团队数据读取失败") && richer.includes("原因:"), `90 列应优先保住原因摘要：${richer}`);
+		assert(richer.includes("/steward switch boss 回到 boss") && richer.includes("esc 退出"), `90 列应保留恒留段：${richer}`);
 	} finally {
 		fx.stop();
 	}

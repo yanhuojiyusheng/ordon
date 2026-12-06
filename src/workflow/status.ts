@@ -2,7 +2,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
-import { memberSessionFile, statusFile, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, memberSessionFile, statusFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { clipText } from "./report.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
@@ -473,10 +473,12 @@ function finishFocusLine(status: MemberStatus): void {
  */
 type StatusFileSignature = { present: boolean; key: string };
 
+const MAX_REMOTE_STATUS_CACHE = 128;
+
 function statusSignature(path: string): StatusFileSignature {
 	try {
 		const stat = statSync(path);
-		return { present: true, key: `present:${stat.ino}:${stat.mtimeMs}:${stat.size}:${stat.mode}` };
+		return { present: true, key: `present:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.mode}` };
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException | undefined)?.code;
 		if (code === "ENOENT" || code === "ENOTDIR") return { present: false, key: "missing" };
@@ -573,12 +575,23 @@ export class StatusTracker {
 	 * 此后 B 再不变就一直展示 A 的陈旧内容。另：若让「成功读到的 running」落进 `missing` 键，
 	 * 等文件真被删掉后签名仍是 `missing`，面板就会永远显示一个已经不存在的 running。
 	 */
+	private rememberRemoteStatus(name: string, entry: { sig: StatusFileSignature; status: MemberStatus | undefined }): void {
+		if (this.remote.has(name)) {
+			this.remote.delete(name);
+		} else if (this.remote.size >= MAX_REMOTE_STATUS_CACHE) {
+			const oldest = this.remote.keys().next().value;
+			if (oldest !== undefined) this.remote.delete(oldest);
+		}
+		this.remote.set(name, entry);
+	}
+
 	private remoteStatus(name: string): MemberStatus | undefined {
-		const file = statusFile(this.paths, name);
+		const safeName = assertSafeName(name, "member name");
+		const file = statusFile(this.paths, safeName);
 		const before = statusSignature(file);
-		const cached = this.remote.get(name);
+		const cached = this.remote.get(safeName);
 		if (cached && sameSignature(cached.sig, before)) return cached.status;
-		const saved = getStatus(this.paths, name);
+		const saved = getStatus(this.paths, safeName);
 		const status = saved ? redactStatus(saved) : undefined;
 		// 读后再取一次签名：stat 与 read 之间文件可能刚好被别的前台原子替换或删掉。
 		const after = statusSignature(file);
@@ -589,16 +602,16 @@ export class StatusTracker {
 		// 会把这个成员永久钉成「看不见」。
 		if (sameSignature(before, after)) {
 			if (saved && after.present) {
-				this.remote.set(name, { sig: after, status });
+				this.rememberRemoteStatus(safeName, { sig: after, status });
 				return status;
 			}
 			if (!saved && !after.present && after.key === "missing") {
-				this.remote.set(name, { sig: after, status: undefined });
+				this.rememberRemoteStatus(safeName, { sig: after, status: undefined });
 				return undefined;
 			}
 		}
 		// 读取期间文件换了/读不出来：仅返回本次读取结果，不污染缓存。
-		this.remote.delete(name);
+		this.remote.delete(safeName);
 		return status;
 	}
 
@@ -677,6 +690,7 @@ export class StatusTracker {
 			);
 			if (recovered.recent) status.recent = recovered.recent;
 			if (recovered.preview) status.preview = recovered.preview;
+			this.remote.delete(name);
 			this.states.set(name, status);
 		}
 	}
@@ -752,12 +766,14 @@ export class StatusTracker {
 				status.recent = [...(status.recent ?? []), ...formatted].slice(-FOCUS_LOG_MAX);
 			}
 		}
+		this.remote.delete(name);
 		this.states.set(name, status);
 		this.persist(redactStatus(status));
 		this.onChange();
 	}
 
 	private flush(status: MemberStatus, persist = true): void {
+		this.remote.delete(status.name);
 		this.states.set(status.name, status);
 		if (persist) this.persist(redactStatus(status));
 		this.revision += 1;
@@ -946,6 +962,7 @@ export class StatusTracker {
 				status.lastEventAt = now;
 		}
 
+		this.remote.delete(name);
 		this.states.set(name, status);
 		// 吐字时**不落盘**：一个 token 一次 writeFileSync 会卡住整个前台。
 		// 工具起落等状态事件才写，面板读内存里的最新内容。
@@ -1063,6 +1080,7 @@ export class StatusTracker {
 			this.stuckWarned.add(status.name);
 			// 这一步在 5 秒定时器里跑：写不进去只能丢，抛出就是无人接的未知异常。
 			this.persist(redactStatus(status));
+			this.remote.delete(status.name);
 			this.states.set(status.name, status);
 			this.revision += 1;
 			freshlyStuck.push(status);

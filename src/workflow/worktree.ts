@@ -694,8 +694,10 @@ function createSafeSymlink(target: string, linkPath: string): boolean {
 }
 
 /**
- * 为隔离 worktree 映射只读 `node_modules` 视图：创建真实的 `worktree/node_modules/`（以及
+ * 为隔离 worktree 映射 `node_modules` 共享软链视图：创建真实的 `worktree/node_modules/`（以及
  * 真实的 `.bin/` 与 `@scope/` 目录），仅将各依赖包与可执行入口按条目软链到主仓 `node_modules`。
+ *
+ * 注意：该映射并非文件系统级只读挂载，写保护由 `rack/worktree-guard.ts` 承担。
  *
  * 为什么不能整目录 `ln -s <主仓>/node_modules node_modules`：
  * pnpm 12 等包管理器在执行 `pnpm check`/`pnpm unit` 等脚本前会校验 `.pnpm-workspace-state-v1.json`，

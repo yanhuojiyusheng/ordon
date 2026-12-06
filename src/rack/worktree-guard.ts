@@ -8,7 +8,7 @@
  */
 
 import { statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 export const WORKTREE_STASH_BLOCK_REASON =
 	"隔离 worktree 内禁止使用 `git stash`：所有并行 worktree 共用同一个仓库级 `.git/refs/stash` 栈，并发 stash/pop 会把他人改动串改到当前目录。" +
@@ -17,13 +17,17 @@ export const WORKTREE_STASH_BLOCK_REASON =
 
 export const WORKTREE_DEP_INSTALL_BLOCK_REASON =
 	"隔离 worktree 内禁止执行包管理器安装/改写依赖命令（如 `pnpm install`/`pnpm add`/`npm install`/`yarn add`/`bun install` 等）：" +
-	"steward 创建 worktree 时已自动映射安全只读 `node_modules`，直接运行 `pnpm check`/`pnpm unit`/`pnpm typecheck`/`pnpm lint` 或 `./node_modules/.bin/*` 即可；" +
+	"steward 创建 worktree 时已自动映射共享软链视图 `node_modules`（非只读挂载，严禁修改其内容），直接运行 `pnpm check`/`pnpm unit`/`pnpm typecheck`/`pnpm lint` 或 `./node_modules/.bin/*` 即可；" +
 	"确需增删依赖或重建 `node_modules` 时，请提交报告由 boss 在主仓库统一处理。";
 
 export const WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON =
 	"隔离 worktree 内禁止将主仓 `node_modules` 整目录软链进当前工作树（如 `ln -s .../node_modules node_modules`）：" +
 	"包管理器会顺着整目录软链改写主仓 `.pnpm` 与依赖软链，worktree 删除后会导致主仓依赖全线悬空断链。" +
-	"steward 创建 worktree 时已自动映射安全只读 `node_modules`，直接使用当前目录依赖与命令即可；若需在 `/tmp` 自建构建目录，仅限在 `/tmp` 下建立软链。";
+	"steward 创建 worktree 时已自动映射共享软链视图 `node_modules`，直接使用当前目录依赖与命令即可；若需在 `/tmp` 自建构建目录，仅限在 `/tmp` 下建立软链。";
+
+export const WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON =
+	"隔离 worktree 内禁止直接写入或编辑 `node_modules` 下的文件：worktree 中的 `node_modules` 条目是指向主仓的共享软链（并非内核只读挂载），写入会穿透污染主仓依赖。" +
+	"只读检查与运行 `./node_modules/.bin/*` 照常可用；如需临时写入测试夹具，请改写到 `/tmp`。";
 
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
@@ -593,24 +597,51 @@ export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth
 	return inspectShellCommand(command, depth, tokensLinkWorktreeNodeModules);
 }
 
+/** 判断 `write`/`edit` 的目标路径是否落入隔离 worktree 的 `node_modules` 目录树内（`/tmp` 临时目录放行）。 */
+export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, isolated = false): boolean {
+	const trimmed = rawPath.trim();
+	if (!trimmed) return false;
+	const normalizedRaw = trimmed.replace(/\\/g, "/");
+	if (isSafeScratchDest(normalizedRaw)) return false;
+	const abs = (isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw)).replace(/\\/g, "/");
+	if (isSafeScratchDest(abs)) return false;
+	const normCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	const cwdModules = `${normCwd}/node_modules`;
+	if (isolated && (abs === cwdModules || abs.startsWith(`${cwdModules}/`))) return true;
+	return /(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/worktrees\/[^/]+\/node_modules(?:\/|$)/.test(abs);
+}
+
 /**
- * 隔离 worktree 内的 `tool_call` 守卫：在 `bash` / `powershell` 中硬拦：
- * - `git stash`
- * - `pnpm`/`npm`/`yarn`/`bun` 依赖安装与改写命令
- * - 把 `node_modules` 整目录软链进当前工作树的 `ln -s`
+ * 隔离 worktree 内的 `tool_call` 守卫：
+ * - `write` / `edit`：硬拦目标落入隔离 worktree `node_modules/**` 的直写/编辑；
+ * - `bash` / `powershell`：硬拦 `git stash`、包管理器安装/改写依赖命令、以及将 `node_modules` 整目录软链进工作树。
  *
- * 非隔离目录（如主仓库）且命令未指向 steward worktree 目录、或其他工具直接放行（返回 `undefined`）。
+ * 非隔离目录（如主仓库）且命令/路径未指向 steward worktree 目录、或其他工具直接放行（返回 `undefined`）。
  */
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
 	options: { isolated?: boolean } = {},
 ): { block: true; reason: string } | undefined {
-	if (record.toolName !== "bash" && record.toolName !== "powershell") return undefined;
 	const args = record.input ?? record.args;
+	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
+	if (record.toolName === "write" || record.toolName === "edit") {
+		const rawPath =
+			typeof args?.path === "string"
+				? args.path
+				: typeof args?.file_path === "string"
+					? args.file_path
+					: typeof args?.filePath === "string"
+						? args.filePath
+						: undefined;
+		if (rawPath && isWorktreeNodeModulesWritePath(rawPath, cwd, isolated)) {
+			return { block: true, reason: WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON };
+		}
+		return undefined;
+	}
+	if (record.toolName !== "bash" && record.toolName !== "powershell") return undefined;
 	const command = typeof args?.command === "string" ? args.command : undefined;
 	if (!command?.trim()) return undefined;
-	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
 	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;
 	if (containsGitStashCommand(command)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };

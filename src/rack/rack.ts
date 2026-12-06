@@ -206,7 +206,8 @@ function createReadOnlySandboxExtension(role: string, cwd: string, enabled: bool
 
 /**
  * 隔离 worktree 内的工具守卫：
- * - 硬拦 `git stash`、包管理器安装/改写依赖命令、以及将 `node_modules` 整目录软链进当前工作树；
+ * - 硬拦 `git stash`、包管理器安装/改写依赖命令、将 `node_modules` 整目录软链进当前工作树，
+ *   以及 `write`/`edit` 直写隔离 worktree 的 `node_modules/**`（条目为指向主仓的共享软链，写入会穿透污染主仓）；
  * - 为隔离 worktree（或显式切入 worktree 目录的命令）注入 `pnpm_config_verify_deps_before_run=false`，
  *   避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前触发隐式安装。
  */

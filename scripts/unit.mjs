@@ -31,9 +31,9 @@ const SENTINEL_SUFFIX = "__\x1e\n";
 // LPT 调度权重（基于实测秒数 × 10）：让耗时最长的功能域先占 worker，压低整体木桶短板。
 const SUITE_WEIGHTS = {
 	"worktree.mjs": 220,
+	"subcommands.mjs": 180,
 	"task-model.mjs": 125,
 	"task-ledger-persist.mjs": 75,
-	"subcommands.mjs": 75,
 	"rack-routing.mjs": 63,
 	"task-history.mjs": 60,
 	"view.mjs": 41,
@@ -444,12 +444,26 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 		});
 	} catch (error) {
 		if (error?.message === "worker-aborted") {
-			process.exit(1);
+			process.exit(await flushStdoutThenExit([], 1));
 		}
 		throw error;
 	} finally {
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
+		if (workers.size > 0 && !aborted) {
+			await new Promise((resolve) => {
+				const timer = setTimeout(resolve, 250);
+				timer.unref?.();
+				const checkDone = () => {
+					if (workers.size === 0) {
+						clearTimeout(timer);
+						resolve();
+					}
+				};
+				for (const w of workers) w.once("close", checkDone);
+				checkDone();
+			});
+		}
 		killAllWorkers();
 	}
 
@@ -469,7 +483,7 @@ function stripSentinels(text) {
 }
 
 /** 收口写出最多等这么久让 stdout 把字节交给内核（读者卡死时不无限拖延退出）。 */
-const FLUSH_GRACE_MS = 5_000;
+const FLUSH_GRACE_MS = Number(process.env.PI_UNIT_FLUSH_GRACE_MS) > 0 ? Number(process.env.PI_UNIT_FLUSH_GRACE_MS) : 5_000;
 
 /**
  * 收口诊断走 `process.stdout` 的有序写出并等它真正落盘，不走 `console.log`、也不用 `writeSync`。

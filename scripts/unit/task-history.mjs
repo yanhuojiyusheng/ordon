@@ -889,3 +889,16 @@ await check(
 		);
 	},
 );
+
+await check("结单历史：已有文件缺少尾部换行时自动补分隔再追加，两行均合法可解析", () => {
+	const { paths } = freshProject("task-history-missing-nl");
+	mkdirSync(dirname(paths.taskHistory), { recursive: true });
+	const existing = { ...record("t-no-nl-1"), closedAt: 100 };
+	writeFileSync(paths.taskHistory, JSON.stringify(existing), "utf8");
+	appendTaskHistory(paths, record("t-no-nl-2"));
+	const rows = readTaskHistory(paths);
+	assert(
+		rows.length === 2 && rows[0].taskId === "t-no-nl-1" && rows[1].taskId === "t-no-nl-2",
+		`缺尾换行追加后两条记录都应完整可读：${JSON.stringify(rows.map((r) => r.taskId))}`,
+	);
+});

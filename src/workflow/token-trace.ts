@@ -639,7 +639,10 @@ function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
 		return;
 	}
 	const before = traceFingerprint(filePath);
-	if (!before) return;
+	if (!before) {
+		forgetTraceFile(cacheKey);
+		return;
+	}
 	const cached = traceFileCache.get(cacheKey);
 	if (cached && cached.key === before.key) {
 		// 逐条 push（不用 `out.push(...cached.records)`）：十几万条时展开参数会撞 V8 的实参上限而抛 RangeError。

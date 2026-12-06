@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { tryFileLock, withFileLock } from "../../project/lock.js";
 import { describeTool } from "../../workflow/status.js";
@@ -515,10 +515,10 @@ export class ViewFeed {
 				// 也不静默丢掉这一行。
 				try {
 					withFileLock(`${file}.lock`, () => {
-						appendFileSync(file, line, "utf8");
+						appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
 					});
 				} catch {
-					appendFileSync(file, line, "utf8");
+					appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
 				}
 			} catch {
 				// 流水线落盘失败不影响主流程与内存展示。
@@ -745,4 +745,32 @@ export function defaultNodeLabel(id: string): string {
 	if (id === "system" || id === "steward") return "⚙ steward";
 	if (id.startsWith("dept:")) return `${id.slice(5)}收件箱`;
 	return id;
+}
+
+/** 检查非空 JSONL 文件末尾是否为 `\n`：仅 ENOENT/0 字节返回 true；任何异常或短读保守返回 false，宁可多一空行也不粘坏记录。 */
+function fileEndsWithNewline(filePath: string): boolean {
+	let size = 0;
+	try {
+		size = statSync(filePath).size;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+	if (size <= 0) return true;
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, "r");
+		const buf = Buffer.allocUnsafe(1);
+		const read = readSync(fd, buf, 0, 1, size - 1);
+		return read === 1 && buf[0] === 0x0a;
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// 忽略关闭句柄异常。
+			}
+		}
+	}
 }

@@ -780,6 +780,7 @@ await runCheck("模拟死锁用例", async () => {
 			PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
 			STEWARD_UNIT_BUILD: buildDir,
 			STEWARD_UNIT_TEST_CHILD_ENUM: "ps",
+			PI_UNIT_PS_TIMEOUT_MS: "400",
 			// 路径只在这里出现一次：由假 ps 自己展开变量，避免拼接时被再解释。
 			STEWARD_FAKE_PS_MARKER: usedFile,
 		};
@@ -994,7 +995,12 @@ async function runPipeCli(proj, domain, mode, buildDir) {
 	const startedAt = Date.now();
 	const child = spawn(process.execPath, [join(proj, "scripts", "unit.mjs"), "--skip-build", "--serial", domain], {
 		cwd: proj,
-		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_VERBOSE: "" },
+		env: {
+			...process.env,
+			STEWARD_UNIT_BUILD: buildDir,
+			PI_UNIT_VERBOSE: "",
+			...(mode === "stuck" ? { PI_UNIT_FLUSH_GRACE_MS: "400" } : {}),
+		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	let out = "";
@@ -1006,7 +1012,7 @@ async function runPipeCli(proj, domain, mode, buildDir) {
 	child.stderr.on("data", (chunk) => {
 		err += chunk;
 	});
-	if (mode === "slow") setTimeout(() => child.stdout.resume(), 2_500);
+	if (mode === "slow") setTimeout(() => child.stdout.resume(), 600);
 	if (mode === "closed") child.stdout.destroy();
 	// stuck：始终不读也不关管道——验的正是"读者完全不消费时进程仍有界收尾"。
 	const result = await new Promise((resolve) => {

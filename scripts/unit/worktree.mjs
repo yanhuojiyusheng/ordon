@@ -3730,3 +3730,43 @@ await check("worktree：分支归属缺省按默认团队，清理绝不波及�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree 守卫：write/edit 禁写 node_modules，日常合法命令不误杀", async () => {
+	const { checkWorktreeToolCall } = await load("rack/worktree-guard.js");
+	const wtCwd = "/repo/.pi/steward/worktrees/t-guard-1";
+	for (const toolName of ["write", "edit"]) {
+		assert(
+			checkWorktreeToolCall({ toolName, input: { path: "node_modules/pkg/index.js" } }, wtCwd, { isolated: true })?.block === true,
+			`${toolName} 相对路径写 node_modules 应拦截`,
+		);
+		assert(
+			checkWorktreeToolCall({ toolName, input: { path: `${wtCwd}/node_modules/@scope/a/index.js` } }, wtCwd, { isolated: true })?.block === true,
+			`${toolName} 绝对路径写 worktree node_modules 应拦截`,
+		);
+		assert(
+			checkWorktreeToolCall({ toolName, input: { path: `${wtCwd}/node_modules/pkg/a.js` } }, "/repo", { isolated: false })?.block === true,
+			`从主仓 ${toolName} 跨目录写 worktree node_modules 也应拦截`,
+		);
+		assert(
+			checkWorktreeToolCall({ toolName, input: { path: "/tmp/scratch/node_modules/a.js" } }, wtCwd, { isolated: true }) === undefined,
+			`${toolName} 写 /tmp 下的临时 node_modules 应放行`,
+		);
+		assert(
+			checkWorktreeToolCall({ toolName, input: { path: "src/index.ts" } }, wtCwd, { isolated: true }) === undefined,
+			`${toolName} 正常业务文件应放行`,
+		);
+	}
+	// 日常合法命令（排除 node_modules 的 find、sed 替换字面量、rg 搜源码、node -e 写 /tmp）不得误杀。
+	for (const cmd of [
+		'find . -name node_modules -prune -o -name "*.ts" -exec wc -l {} +',
+		'sed -i "s/node_modules/vendor/g" src/config.ts',
+		'git clean -fd -e node_modules',
+		'rg ">>node_modules" src/rack/worktree-guard.ts',
+		'node -e "const fs = require(\'fs\'); fs.writeFileSync(\'/tmp/list.txt\', \'node_modules\')"',
+	]) {
+		assert(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: cmd } }, wtCwd, { isolated: true }) === undefined,
+			`合法命令不得误杀：${cmd}`,
+		);
+	}
+});

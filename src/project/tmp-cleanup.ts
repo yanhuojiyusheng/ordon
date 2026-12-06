@@ -110,10 +110,11 @@ function restoreManagedMarker(dir: string, raw: string): void {
 	try {
 		lstatSync(target);
 		return;
-	} catch {
-		// 只有确认标记缺失才复原。
+	} catch (error) {
+		// 只有确认标记确实缺失（ENOENT）才复原；目录本身无权访问（EACCES）时无需瞎写。
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
 	}
-	const tmp = `${target}.restore.tmp`;
+	const tmp = `${target}.restore.${process.pid}.tmp`;
 	try {
 		// 写临时文件再 rename，避免留下只写了一半的标记；内容原样，不改 pid/createdAt。
 		writeFileSync(tmp, raw, "utf8");

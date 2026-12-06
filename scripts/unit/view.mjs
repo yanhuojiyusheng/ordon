@@ -1701,7 +1701,8 @@ await check("view/timeline-compact：8 路并发追加与启动压缩共用同�
 		"  writeFileSync(stallFile, String(lateMs));",
 		"  await new Promise((resolve) => setTimeout(resolve, lateMs));",
 		"}",
-		"const spin = (path, limitMs) => { const t0 = Date.now(); while (!existsSync(path)) { if (Date.now() - t0 > limitMs) return false; } return true; };",
+		"const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);",
+		"const spin = (path, limitMs) => { const t0 = Date.now(); while (!existsSync(path)) { if (Date.now() - t0 > limitMs) return false; sleepSync(5); } return true; };",
 		"if (!spin(windowFile, 10_000)) { process.exit(3); }",
 		// 进窗口先打标记，父进程据此确认 8 路都真的站到了 rename 窗口里（而不是还在启动）。
 		"writeFileSync(startedFile, '1');",
@@ -1756,9 +1757,10 @@ await check("view/timeline-compact：8 路并发追加与启动压缩共用同�
 		feed.compactRenameHook = () => {
 			writeFileSync(windowFile, "1");
 			// 只等夹具自己的预算：不再拿生产 5s 追加锁超时当护栏。
+			const syncSleep = new Int32Array(new SharedArrayBuffer(4));
 			const openedAt = Date.now();
 			while (Date.now() - openedAt < WINDOW_BUDGET_MS && !startedFiles.every((one) => existsSync(one))) {
-				// 同步自旋：压缩全程持锁，先确认 8 路都真的站进了窗口。
+				Atomics.wait(syncSleep, 0, 0, 5);
 			}
 			enteredWindow = startedFiles.filter((one) => existsSync(one)).length;
 			if (enteredWindow < 8) {
@@ -1783,7 +1785,7 @@ await check("view/timeline-compact：8 路并发追加与启动压缩共用同�
 			// 这段宽窗既保留「锁把追加挡到 rename 之后」的因果，也让「删掉追加方持锁」必然判红。
 			const extraUntil = Date.now() + 400;
 			while (Date.now() < extraUntil && !doneFiles.every((one) => existsSync(one))) {
-				// 同上，同步自旋。
+				Atomics.wait(syncSleep, 0, 0, 10);
 			}
 			wroteInsideWindow = doneFiles.filter((one) => existsSync(one)).length;
 		};
@@ -2097,4 +2099,59 @@ await check("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 
 	assert(bar(27).includes("Esc/k 返回主图"), "任务详情按 Esc 应回到任务列表");
 	comp.handleInput("k");
 	assert(bar(27).includes("Esc 关闭"), "任务列表按 k 应返回主图");
+});
+
+await check("view：流水线主日志缺尾换行时自动补分隔，28 列帮助浮层不覆盖右边框", async () => {
+	const { dir, paths } = freshProject("view-nl-and-narrow-help");
+	try {
+		mkdirSync(dirname(paths.timeline), { recursive: true });
+		const first = { id: "m-no-nl", ts: 1000, from: "boss", fromLabel: "boss", to: "w1", toLabel: "w1", kind: "assign", summary: "旧消息" };
+		writeFileSync(paths.timeline, JSON.stringify(first), "utf8");
+		const feed = new ViewFeed();
+		feed.attachTimeline(paths.timeline);
+		feed.pushMessage({ from: "w1", to: "boss", kind: "report", summary: "新消息", ts: 2000 });
+		const feed2 = new ViewFeed();
+		feed2.attachTimeline(paths.timeline);
+		const summaries = feed2.allMessages().map((m) => m.summary);
+		assert(summaries.includes("旧消息") && summaries.includes("新消息"), `缺尾换行追加后两条消息都应可读：${JSON.stringify(summaries)}`);
+
+		// 28 列下帮助浮层（boxW=24）右边框 `│` 不得被文字覆盖。
+		const snap = buildViewSnapshot(makeSnapshotSource(makeTeamFixture(0, 0)), feed2, {
+			inMode: true,
+			bossCost: 0,
+			bossTokens: 0,
+			now: 2000,
+		});
+		const layout = computeLayout(snap, 28, 12, { page: 0, scrollY: 0, timelineMode: "compact" });
+		const palette = createPalette(undefined, false);
+		const lines = renderViewLines(snap, layout, palette, {
+			now: 2000,
+			selectedId: "boss",
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: true,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			linkMode: "none",
+			arrows: [],
+		});
+		const geo = helpOverlayGeometry(layout, false);
+		assert(geo && geo.boxW === 24, `28 列下帮助浮层应存在且宽 24：${JSON.stringify(geo)}`);
+		const plainLines = lines.map((l) => stripTerminalSequences(l));
+		for (let row = geo.y + 1; row < geo.y + geo.boxH - 1; row += 1) {
+			const chars = [...(plainLines[row] ?? "")];
+			// 28 列下帮助浮层每行左右边框列（geo.x 与 geo.x + geo.boxW - 1）都必须是 `│`，绝不被文字覆盖。
+			assert(plainLines[row]?.includes("│"), `帮助浮层第 ${row} 行应含边框：${JSON.stringify(plainLines[row])}`);
+			const rightSlice = plainLines[row]?.slice(geo.x, geo.x + geo.boxW) ?? "";
+			assert(
+				chars[geo.x] === "│" && visibleWidth(plainLines[row] ?? "") <= 28 && rightSlice.includes("│"),
+				`28 列帮助浮层边框被破坏：${JSON.stringify(plainLines[row])}`,
+			);
+			const boxBorderCount = (plainLines[row]?.match(/│/g) ?? []).length;
+			assert(boxBorderCount >= 2, `28 列帮助浮层右边框不得被文字覆盖：${JSON.stringify(plainLines[row])}`);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

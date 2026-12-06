@@ -1572,9 +1572,33 @@ def retention_checks(expect, work: str) -> None:
         "现场原文被就地改写或丢内容",
     )
 
-    code, base, artifacts = run("pass", passing)
-    expect("成功后按 STEWARD_E2E_CLEANUP 清理", code == 0 and not os.path.exists(base), f"退出码={code} 残留={os.path.exists(base)}")
+    pass_said: list[str] = []
+    code, _, artifacts = run("pass", passing, capture=pass_said, pin_keep=False)
+    pass_log = pass_said[0] if pass_said else ""
+    pass_field = next((line.split(":", 1)[1].strip() for line in pass_log.splitlines() if line.startswith("工作目录:")), "")
+    pass_run = os.path.dirname(pass_field) if pass_field else ""
+    expect(
+        "成功后按 STEWARD_E2E_CLEANUP 清理",
+        code == 0 and bool(pass_run) and not os.path.exists(pass_run),
+        f"退出码={code} 真实运行目录={pass_run!r} 残留={bool(pass_run) and os.path.exists(pass_run)}",
+    )
     expect("成功分支不产生 artifact 目录", not os.path.exists(artifacts), f"残留={os.path.exists(artifacts)}")
+
+    # 未传 --keep 但开启 STEWARD_E2E_CLEANUP=1 时，失败也必须保留真实运行目录。
+    unpinned_fail_said: list[str] = []
+    uf_code, _, uf_artifacts = run("unpinned-fail", failing, capture=unpinned_fail_said, pin_keep=False)
+    uf_log = unpinned_fail_said[0] if unpinned_fail_said else ""
+    uf_field = next((line.split(":", 1)[1].strip() for line in uf_log.splitlines() if line.startswith("工作目录:")), "")
+    uf_run = os.path.dirname(uf_field) if uf_field else ""
+    try:
+        expect(
+            "未传 --keep 失败时 STEWARD_E2E_CLEANUP=1 不得误删真实运行目录",
+            uf_code == 1 and bool(uf_run) and os.path.isdir(uf_run) and os.path.isfile(os.path.join(uf_field, "screen.log")),
+            f"退出码={uf_code} 运行目录={uf_run!r}",
+        )
+    finally:
+        if uf_run and os.path.isdir(uf_run):
+            shutil.rmtree(uf_run, ignore_errors=True)
 
     # 一条断言都没执行：`all([])` 恒为 True，旧实现判绿、退出 0 并按成功清理，把唯一的失败现场删了，
     # Nightly 也就没东西可上传。用替身 check 返回 [] 跑真 main()（同审查部的构造）。

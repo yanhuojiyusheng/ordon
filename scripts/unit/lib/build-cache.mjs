@@ -18,7 +18,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 export const CACHE_PREFIX = "steward-unit-cache-";
 export const CACHE_READY_MARKER = ".steward-unit-ready.json";
@@ -110,11 +109,17 @@ export function computeBuildFingerprint(projectRoot, modulesDir) {
 	}
 	hash.update(`${resolvedModules}\0`);
 
-	for (const metaFile of ["tsconfig.json", "package.json"]) {
+	for (const metaFile of ["tsconfig.json", "package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"]) {
 		const full = join(projectRoot, metaFile);
 		if (!existsSync(full)) continue;
 		hash.update(`meta:${metaFile}\0`);
 		hash.update(readFileSync(full));
+		hash.update("\0");
+	}
+	const tsPkg = join(modulesDir, "typescript", "package.json");
+	if (existsSync(tsPkg)) {
+		hash.update("meta:typescript/package.json\0");
+		hash.update(readFileSync(tsPkg));
 		hash.update("\0");
 	}
 
@@ -186,8 +191,11 @@ export function compileIntoDir(targetDir, projectRoot, modulesDir) {
 
 export async function markBuildTempDir(targetDir) {
 	try {
-		const { markManagedTempDir } = await import(pathToFileURL(join(targetDir, "project/tmp-cleanup.js")).href);
-		markManagedTempDir(targetDir);
+		const marker = { version: 1, tool: "pi-steward", pid: process.pid, createdAt: new Date().toISOString() };
+		const target = join(targetDir, ".steward-tmp-owner.json");
+		const tmp = `${target}.${process.pid}.tmp`;
+		writeFileSync(tmp, `${JSON.stringify(marker)}\n`, "utf8");
+		renameSync(tmp, target);
 	} catch {
 		// 标记失败不影响单测本身，只是残留目录少了一道自动回收。
 	}
@@ -262,8 +270,8 @@ export async function resolveUnitBuild(options) {
 
 	if (noCache) {
 		const buildDir = mkdtempSync(join(tmpdir(), "steward-unit-"));
-		compile(buildDir, root, nodeModulesDir);
 		await markTempDir(buildDir);
+		compile(buildDir, root, nodeModulesDir);
 		return { buildDir, ephemeral: true, cacheHit: false };
 	}
 
@@ -277,8 +285,8 @@ export async function resolveUnitBuild(options) {
 	const stageDir = mkdtempSync(join(cacheBaseDir, "steward-unit-build-"));
 	let cleanupStage = true;
 	try {
-		compile(stageDir, root, nodeModulesDir);
 		await markTempDir(stageDir);
+		compile(stageDir, root, nodeModulesDir);
 		writeFileSync(
 			join(stageDir, CACHE_READY_MARKER),
 			`${JSON.stringify({ version: 1, fingerprint, createdAt: new Date().toISOString() })}\n`,
@@ -293,7 +301,11 @@ export async function resolveUnitBuild(options) {
 		} catch (error) {
 			if ((error.code === "EEXIST" || error.code === "ENOTEMPTY" || error.code === "EPERM") && isCacheReady(cacheDir)) {
 				// 并发进程先一步发布了同一指纹的缓存，安全复用对方产物并清掉自己的暂存目录。
-				rmSync(stageDir, { recursive: true, force: true });
+				try {
+					rmSync(stageDir, { recursive: true, force: true });
+				} catch {
+					// 清理失败不阻断已命中缓存；暂存目录已带归属标记，后续可自动回收。
+				}
 				cleanupStage = false;
 				touchCacheDir(cacheDir);
 				return { buildDir: cacheDir, ephemeral: false, cacheHit: true, fingerprint };
@@ -304,7 +316,11 @@ export async function resolveUnitBuild(options) {
 		}
 	} finally {
 		if (cleanupStage) {
-			rmSync(stageDir, { recursive: true, force: true });
+			try {
+				rmSync(stageDir, { recursive: true, force: true });
+			} catch {
+				// 清理异常不得掩盖编译原错；暂存目录已提前打归属标记，超龄后自动回收。
+			}
 		}
 	}
 }

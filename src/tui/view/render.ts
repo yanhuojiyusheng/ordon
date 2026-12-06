@@ -1618,6 +1618,8 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		ascii: palette.ascii,
 	});
 	const innerW = boxW - 4;
+	// 窄窗（如 28 列、innerW=20）下压缩键位列宽，保证说明文字绝不越过右边框 `│`。
+	const colKeyW = Math.min(keyW, Math.max(8, innerW - 6));
 	const lines: Array<[string, string, CellStyle] | undefined> = [
 		...rows.map(([key, text]): [string, string, CellStyle] => [key, text, palette.style("accent", { bold: true })]),
 		undefined,
@@ -1627,8 +1629,12 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		const line = lines[i];
 		if (!line) continue;
 		const [key, text, keyStyle] = line;
-		const used = canvas.drawText(x + 2, y + 1 + i, key, keyStyle, Math.min(keyW, innerW), true, palette.ascii);
-		canvas.drawText(x + 2 + Math.max(used, keyW), y + 1 + i, text, palette.style("text"), Math.max(1, innerW - keyW), true, palette.ascii);
+		const used = canvas.drawText(x + 2, y + 1 + i, key, keyStyle, Math.min(colKeyW, innerW), true, palette.ascii);
+		const textStart = x + 2 + Math.max(used, colKeyW);
+		const remainW = x + 2 + innerW - textStart;
+		if (remainW > 0) {
+			canvas.drawText(textStart, y + 1 + i, text, palette.style("text"), remainW, true, palette.ascii);
+		}
 	}
 }
 

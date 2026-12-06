@@ -181,7 +181,7 @@ function directChildrenViaProc(myPid) {
 // `ps` 是外部命令，可能因机器负载、权限或 PATH 异常而卡住：给一个有限预算，
 // 超时由 execFileSync 杀掉子进程并抛 ETIMEDOUT，由 killDirectChildren 的 catch 跳过清理。
 // 不设预算时 `ps` 挂起会把超时退出路径一起拖住（外层等不到 exit 1）。
-const PS_TIMEOUT_MS = 3_000;
+const PS_TIMEOUT_MS = Number(process.env.PI_UNIT_PS_TIMEOUT_MS) > 0 ? Number(process.env.PI_UNIT_PS_TIMEOUT_MS) : 3_000;
 
 /**
  * `ps` 的输出只是文本，pid 必须自己校验：`process.kill` 把 `0` 解释成「本进程所在的整个进程组」、

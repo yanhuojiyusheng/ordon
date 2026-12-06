@@ -230,20 +230,20 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 	const before = metricFingerprint(filePath);
 	const cached = before ? metricFileCache.get(cacheKey) : undefined;
 	if (before && cached && cached.key === before.key) return cached.records;
-	// 未命中：整份读入，错误语义与旧实现逐字一致（ENOENT 返回空，其它读错误抛出）。
-	let content: string;
+	// 未命中：先清掉旧条目，再整份读入原始字节（错误语义与旧实现一致：ENOENT 返回空，其它读错误抛出）。
+	forgetMetricFile(cacheKey);
+	let buffer: Buffer;
 	try {
-		content = readFileSync(filePath, "utf8");
+		buffer = readFileSync(filePath);
 	} catch (error) {
-		forgetMetricFile(cacheKey);
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw error;
 	}
-	const records = parseMetricText(content);
+	const records = parseMetricText(buffer.toString("utf8"));
 	// 读取后必须与读取前指纹完全一致、且体积等于实际读到的字节数，这份解析结果才配挂缓存。
 	const after = metricFingerprint(filePath);
-	if (before && after && after.key === before.key && after.size === Buffer.byteLength(content, "utf8")) {
-		rememberMetricFile(cacheKey, { key: after.key, bytes: after.size, records });
+	if (before && after && after.key === before.key && after.size === buffer.length) {
+		rememberMetricFile(cacheKey, { key: after.key, bytes: buffer.length, records });
 	}
 	return records;
 }

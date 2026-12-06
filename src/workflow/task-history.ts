@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
@@ -208,7 +208,7 @@ export function appendTaskHistory(
 				// 下面的「先告警再抛」分支，而不是在锁外先抛、被调用点的静默 catch 吞掉。
 				// `recursive: true` 幂等，重试时重复调用无害。
 				mkdirSync(dirname(paths.taskHistory), { recursive: true });
-				appendFileSync(paths.taskHistory, line, "utf8");
+				appendFileSync(paths.taskHistory, fileEndsWithNewline(paths.taskHistory) ? line : `\n${line}`, "utf8");
 				compactTaskHistory(paths);
 			});
 			return;
@@ -231,6 +231,34 @@ export function appendTaskHistory(
 		options,
 		`任务 ${record.taskId} 的结单历史未能写入 ${paths.taskHistory}（重试 ${budgetMs}ms 仍无法获取任务历史锁，已放弃本次写入）：${busy?.message ?? "锁被占用"}`,
 	);
+}
+
+/** 检查非空 JSONL 文件末尾是否为 `\n`：仅 ENOENT/0 字节返回 true；任何异常或短读保守返回 false，宁可多一空行也不粘坏记录。 */
+function fileEndsWithNewline(filePath: string): boolean {
+	let size = 0;
+	try {
+		size = statSync(filePath).size;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+	if (size <= 0) return true;
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, "r");
+		const buf = Buffer.allocUnsafe(1);
+		const read = readSync(fd, buf, 0, 1, size - 1);
+		return read === 1 && buf[0] === 0x0a;
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// 忽略关闭句柄异常。
+			}
+		}
+	}
 }
 
 /** 超过阈值时把文件压缩到最近 `MAX_TASK_HISTORY` 条（需在调用方持有的任务历史锁内执行）。 */
