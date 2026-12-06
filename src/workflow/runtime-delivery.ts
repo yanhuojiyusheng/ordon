@@ -691,6 +691,7 @@ export class DeliveryController {
 		const sender = this.host.reload().members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
 		const result = await this.host.updateTask(actor.name, event.taskId, {
+			...(event.title !== undefined ? { title: event.title } : {}),
 			...(event.goal !== undefined ? { goal: event.goal } : {}),
 			...(event.files !== undefined ? { files: event.files } : {}),
 			...(event.context !== undefined ? { context: event.context } : {}),
@@ -875,8 +876,10 @@ export class DeliveryController {
 			await this.replyToManager(actor, verdict.reason ?? "create_task refused");
 			return;
 		}
-		const brief = event.files || event.context || event.boundaries || event.verify || event.isolate
+		const brief = event.title || event.parentTaskId || event.files || event.context || event.boundaries || event.verify || event.isolate
 			? {
+				...(event.title !== undefined ? { title: event.title } : {}),
+				...(event.parentTaskId?.trim() ? { parentTaskId: event.parentTaskId.trim() } : {}),
 				files: event.files,
 				context: event.context,
 				boundaries: event.boundaries,

@@ -224,6 +224,8 @@ export type RackEvent =
 			generation: number;
 			target: string;
 			task: string;
+			title?: string;
+			parentTaskId?: string;
 			goal?: string;
 			files?: string[];
 			context?: string;
@@ -256,6 +258,7 @@ export type RackEvent =
 			requestId: string;
 			generation: number;
 			taskId: string;
+			title?: string;
 			goal?: string;
 			files?: string[];
 			context?: string;

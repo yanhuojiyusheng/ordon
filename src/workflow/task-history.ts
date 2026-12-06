@@ -2,6 +2,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
+import { normalizeTaskTitle } from "./brief.js";
 import { clipText } from "./report.js";
 import type { TaskLifecycleState } from "./inject.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
@@ -29,6 +30,9 @@ export interface TaskHistoryRecord {
 	target: string;
 	targetLabel: string;
 	department: string;
+	title?: string;
+	parentTaskId?: string;
+	rootTaskId?: string;
 	text: string;
 	outcome: TaskHistoryOutcome;
 	createdAt: number;
@@ -50,6 +54,9 @@ export interface InFlightTaskRecord {
 	targetLabel: string;
 	department: string;
 	state: TaskLifecycleState;
+	title?: string;
+	parentTaskId?: string;
+	rootTaskId?: string;
 	text: string;
 	createdAt: number;
 	startedAt?: number;
@@ -98,6 +105,9 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			target: raw.target,
 			targetLabel: typeof raw.targetLabel === "string" && raw.targetLabel ? raw.targetLabel : raw.target,
 			department: typeof raw.department === "string" ? raw.department : "",
+			...(normalizeTaskTitle(raw.title) ? { title: normalizeTaskTitle(raw.title) } : {}),
+			...(typeof raw.parentTaskId === "string" && raw.parentTaskId.trim() ? { parentTaskId: raw.parentTaskId.trim() } : {}),
+			...(typeof raw.rootTaskId === "string" && raw.rootTaskId.trim() ? { rootTaskId: raw.rootTaskId.trim() } : {}),
 			text: typeof raw.text === "string" ? raw.text : "",
 			outcome: raw.outcome,
 			createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : raw.finishedAt,
@@ -175,6 +185,9 @@ export function appendTaskHistory(
 	options: AppendTaskHistoryOptions = {},
 ): void {
 	const summary = record.summary ? clipHistory(record.summary, MAX_SUMMARY_TEXT) : undefined;
+	const normTitle = normalizeTaskTitle(record.title);
+	const parentTaskId = record.parentTaskId?.trim() || undefined;
+	const rootTaskId = record.rootTaskId?.trim() || undefined;
 	const normalized: TaskHistoryRecord = {
 		version: 1,
 		taskId: record.taskId,
@@ -183,6 +196,9 @@ export function appendTaskHistory(
 		target: record.target,
 		targetLabel: record.targetLabel || record.target,
 		department: record.department,
+		...(normTitle ? { title: normTitle } : {}),
+		...(parentTaskId ? { parentTaskId } : {}),
+		...(rootTaskId ? { rootTaskId } : {}),
 		text: clipHistory(record.text, MAX_TASK_TEXT),
 		outcome: record.outcome,
 		createdAt: record.createdAt,

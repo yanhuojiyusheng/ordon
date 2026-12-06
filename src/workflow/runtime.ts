@@ -1540,6 +1540,8 @@ export class StewardRuntime {
 			sender,
 			// 落盘契约含 goal 原文：即使没有选填项也存，否则 goal 自带换行/字段样式行时只能靠正文反解。
 			brief: makeStoredBrief(text, brief),
+			...(brief?.title !== undefined ? { title: brief.title } : {}),
+			...(brief?.parentTaskId?.trim() ? { parentTaskId: brief.parentTaskId.trim() } : {}),
 			...(brief?.isolate ? { isolate: true } : {}),
 			...(brief?.files?.length ? { files: brief.files } : {}),
 		});
@@ -1601,7 +1603,16 @@ export class StewardRuntime {
 	insert(
 		target: string,
 		text: string,
-		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[]; brief?: TaskBrief } = {},
+		opts: {
+			taskId?: string;
+			assigner?: string;
+			sender?: string;
+			title?: string;
+			parentTaskId?: string;
+			isolate?: boolean;
+			files?: string[];
+			brief?: TaskBrief;
+		} = {},
 	): Promise<TalkResult> {
 		return this.tasks.insert(target, text, opts);
 	}
@@ -2591,6 +2602,9 @@ export class StewardRuntime {
 				targetLabel,
 				department: this.team.members[rec.target]?.department ?? rec.assignerDepartment ?? "",
 				state: rec.state,
+				...(rec.title ? { title: rec.title } : {}),
+				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
+				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
 				text: rec.text,
 				createdAt: rec.createdAt,
 				...(startedAt !== undefined ? { startedAt } : {}),

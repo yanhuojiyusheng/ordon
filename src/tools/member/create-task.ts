@@ -3,11 +3,21 @@ import { Type } from "typebox";
 import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ description: "[必填] 接收人（name 或 codename）：仅限本部门成员或其他部门的现任部长" }),
+	target: Type.String({ description: "[必填] 接收人（name 或 codename）：仅限本部门直属成员、直属子部门部长或同父级兄弟部长" }),
+	title: Type.Optional(
+		Type.String({
+			description: "[选填] ≤20 字的简短任务标题（便于任务树、等待树、统计与下级查看上级任务；省略时自动从 goal 提炼）",
+		}),
+	),
 	goal: Type.String({
 		minLength: 1,
 		description: "[必填] 仅写本次要达成的目标、增量修改点或核查点（禁写背景、边界、测试命令与大段具体代码实现）",
 	}),
+	parentTaskId: Type.Optional(
+		Type.String({
+			description: "[选填] 上级任务 taskId（默认自动挂载到你当前激活的接单任务下；同时并行处理多条上级任务时可显式指定）",
+		}),
+	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[选填] 入口文件、file:line 或 worktree 路径" })),
 	context: Type.Optional(
 		Type.String({
@@ -48,6 +58,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				target: params.target,
 				task: params.goal,
 				goal: params.goal,
+				...(params.title !== undefined ? { title: params.title } : {}),
+				...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
 				...(params.files ? { files: params.files } : {}),
 				...(params.context ? { context: params.context } : {}),
 				...(params.boundaries ? { boundaries: params.boundaries } : {}),

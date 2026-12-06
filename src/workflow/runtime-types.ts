@@ -93,6 +93,9 @@ export interface HireResult {
 export interface TalkResult {
 	taskId: string;
 	target: string;
+	title?: string;
+	parentTaskId?: string;
+	rootTaskId?: string;
 	/** 保留旧调用兼容。结果稍后以 `[reply from …]` 的形式回给派活人。 */
 	reply: string;
 	reportPath: string;

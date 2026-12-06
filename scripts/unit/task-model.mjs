@@ -5316,3 +5316,83 @@ await check("task-model/state-paths：命名团队的黑板/笔记/超长正文�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/task-tree-and-title：三级任务树自动继承、显式 parentTaskId 校验、≤20 字 title 与历史/指标持久化", async () => {
+	const { normalizeTaskTitle, deriveTaskTitle } = await load("workflow/brief.js");
+	const { readTaskHistory } = await load("workflow/task-history.js");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	const { readTaskLedger } = await load("workflow/task-store.js");
+
+	assert(normalizeTaskTitle("  重构缓存模块  ") === "重构缓存模块", "title 应去除首尾空白");
+	assert([...normalizeTaskTitle("一二三四五六七八九十一二三四五六七八九十超长")].length === 20, "超长 title 应按码点截断至 20 字");
+	assert(deriveTaskTitle(undefined, "修好登录态刷新边界问题并补充完整集成回归测试").length <= 20, "缺省 title 应从 goal 自动派生 ≤20 字");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-task-tree-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.runTask = async () => ({ status: "done", text: "交付完成" });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		try {
+			// 1) boss 建根任务（带 title）
+			const root = await rt.createTask("boss", "完成缓存架构整体升级并验收", undefined, undefined, {
+				title: "缓存架构整体升级",
+			});
+			assert(root.title === "缓存架构整体升级" && root.rootTaskId === root.taskId && !root.parentTaskId, `根任务树元数据错误：${JSON.stringify(root)}`);
+
+			// 2) boss 派一级任务给 m_fix（省略 parentTaskId，自动挂到 boss 当前根任务）
+			const l1 = await rt.createTask("m_fix", "统筹缓存层拆分与压测", "boss", undefined, {
+				title: "缓存层拆分统筹",
+			});
+			assert(l1.parentTaskId === root.taskId && l1.rootTaskId === root.taskId, `一级任务应自动继承根任务：${JSON.stringify(l1)}`);
+
+			// 3) m_fix 派二级子任务给 w1（省略 parentTaskId，自动挂到 m_fix 当前激活任务）
+			const l2 = await rt.createTask("w1", "实现分段锁淘汰策略并补单测", "m_fix", undefined, {
+				title: "实现分段锁淘汰策略并补齐全部并发单测回归用例验证",
+			});
+			assert([...l2.title].length === 20, `超长 title 应自动裁剪到 20 字，实际：${l2.title}`);
+			assert(l2.parentTaskId === l1.taskId && l2.rootTaskId === root.taskId, `二级子任务应继承 l1 为父、root 为根：${JSON.stringify(l2)}`);
+
+			// 4) 账本与 inFlightTasks 同步携带 title / parentTaskId / rootTaskId
+			const ledger = readTaskLedger(paths);
+			assert(ledger.get(l2.taskId)?.parentTaskId === l1.taskId && ledger.get(l2.taskId)?.rootTaskId === root.taskId, "tasks.json 应持久化父子与根任务 ID");
+			const inflight = rt.inFlightTasks();
+			const l2Flight = inflight.find((t) => t.taskId === l2.taskId);
+			assert(l2Flight?.parentTaskId === l1.taskId && l2Flight?.rootTaskId === root.taskId && l2Flight?.title === l2.title, `inFlightTasks 应含完整树元数据：${JSON.stringify(l2Flight)}`);
+
+			// 5) update_task 支持局部修改 title
+			const upd = await rt.updateTask("m_fix", l2.taskId, { title: "分段锁淘汰与单测" });
+			assert(upd.ok && readTaskLedger(paths).get(l2.taskId)?.title === "分段锁淘汰与单测", `update_task 应更新 title：${JSON.stringify(upd)}`);
+
+			// 6) 非法跨人挂接父任务被拒绝
+			let crossErr = "";
+			try {
+				await rt.createTask("w1", "越权挂接测试", "m_fix", undefined, { parentTaskId: root.taskId });
+			} catch (err) {
+				crossErr = err.message;
+			}
+			assert(crossErr.includes("不属于你名下"), `主管不得把子任务挂在非本人名下的父任务下：${crossErr}`);
+
+			// 7) 结单后 history 与 metrics 均保留 title / parentTaskId / rootTaskId
+			await rt.settlePending(3000);
+			const fin = await rt.finishTask("m_fix", l2.taskId, { outcome: "done", summary: "分段锁已落地" });
+			assert(fin.ok, `结单应成功：${fin.message}`);
+			const hist = readTaskHistory(paths).find((h) => h.taskId === l2.taskId);
+			assert(
+				hist?.title === "分段锁淘汰与单测" && hist?.parentTaskId === l1.taskId && hist?.rootTaskId === root.taskId,
+				`task-history.jsonl 应保留 title 与父/根任务 ID：${JSON.stringify(hist)}`,
+			);
+			const metric = readTaskMetrics(paths).find((m) => m.taskId === l2.taskId);
+			assert(
+				metric?.parentTaskId === l1.taskId && metric?.rootTaskId === root.taskId,
+				`metrics.jsonl 应保留父/根任务 ID：${JSON.stringify(metric)}`,
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

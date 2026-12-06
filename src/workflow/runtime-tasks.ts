@@ -7,11 +7,19 @@ import { validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
-import { extractTaskGoal, findFileOverlaps, mergeTaskBrief, toStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
+import {
+	extractTaskGoal,
+	findFileOverlaps,
+	mergeTaskBrief,
+	normalizeTaskTitle,
+	toStoredBrief,
+	type TaskBrief,
+	type TaskPatchInput,
+} from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
-import { appendTaskHistory } from "./task-history.js";
+import { appendTaskHistory, readTaskHistory } from "./task-history.js";
 import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
 	hasVisibleText,
@@ -1717,6 +1725,9 @@ export class TaskController {
 						worktree: settled?.meta.worktree ?? baseline?.worktree ?? Boolean(record?.worktreeBranch || wt),
 						retries: 0,
 						...(model ? { model } : {}),
+						...(record?.title ? { title: record.title } : {}),
+						...(record?.parentTaskId ? { parentTaskId: record.parentTaskId } : {}),
+						...(record?.rootTaskId ? { rootTaskId: record.rootTaskId } : {}),
 					});
 				}
 			} catch {
@@ -1745,6 +1756,9 @@ export class TaskController {
 					target,
 					targetLabel: codename,
 					department: this.host.team.members[target]?.department ?? record?.assignerDepartment ?? "",
+					...(record?.title ? { title: record.title } : {}),
+					...(record?.parentTaskId ? { parentTaskId: record.parentTaskId } : {}),
+					...(record?.rootTaskId ? { rootTaskId: record.rootTaskId } : {}),
 					text: record?.text ?? pendingJob?.text ?? "",
 					outcome,
 					createdAt,
@@ -1893,13 +1907,14 @@ export class TaskController {
 		const cleanId = taskIdRaw.trim();
 		if (!cleanId) return { ok: false, status: "blocked", message: "update_task 的 taskId 不能为空" };
 		const hasAnyField =
+			patch.title !== undefined ||
 			patch.goal !== undefined ||
 			patch.files !== undefined ||
 			patch.context !== undefined ||
 			patch.boundaries !== undefined ||
 			patch.verify !== undefined;
 		if (!hasAnyField) {
-			return { ok: false, status: "blocked", message: "update_task 至少需要提供一项要修改的字段（goal / files / context / boundaries / verify）" };
+			return { ok: false, status: "blocked", message: "update_task 至少需要提供一项要修改的字段（title / goal / files / context / boundaries / verify）" };
 		}
 		if (patch.goal !== undefined && !hasVisibleText(patch.goal)) {
 			return { ok: false, status: "blocked", message: "update_task 的 goal 不能为空" };
@@ -1932,6 +1947,11 @@ export class TaskController {
 				const rec = tasks.get(cleanId);
 				if (!rec) throw new Error(`任务 ${cleanId} 已不存在`);
 				prevState = rec.state;
+				if (patch.title !== undefined) {
+					const nextTitle = normalizeTaskTitle(patch.title);
+					if (nextTitle) rec.title = nextTitle;
+					else delete rec.title;
+				}
 				rec.text = nextText;
 				rec.brief = merged.brief;
 				if (rec.run) {
@@ -2155,15 +2175,87 @@ export class TaskController {
 		};
 	}
 
+	private resolveTaskLineage(
+		taskId: string,
+		assignerId: string,
+		isUserDirect: boolean,
+		explicitParentId: string | undefined,
+		tasks: ReadonlyMap<string, AssignedTaskRecord>,
+	): { parentTaskId?: string; rootTaskId: string } {
+		let cachedHistory: Map<string, { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string }> | undefined;
+		const lookup = (id: string): { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string } | undefined => {
+			const live = tasks.get(id);
+			if (live) return live;
+			if (!cachedHistory) {
+				cachedHistory = new Map(readTaskHistory(this.host.paths).map((h) => [h.taskId, h]));
+			}
+			return cachedHistory.get(id);
+		};
+
+		let parentId: string | undefined;
+		const rawExplicit = explicitParentId?.trim();
+		if (rawExplicit) {
+			if (rawExplicit === taskId) throw new Error("父任务不能指向自身");
+			const found = lookup(rawExplicit);
+			if (!found) throw new Error(`找不到指定的父任务：${rawExplicit}`);
+			if (assignerId !== "boss" && found.target !== assignerId) {
+				throw new Error(`指定的父任务 ${rawExplicit} 不属于你名下的任务，无法挂接子任务`);
+			}
+			parentId = found.taskId;
+		} else if (!isUserDirect) {
+			const candidates = [...tasks.values()].filter(
+				(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
+			);
+			candidates.sort((a, b) => {
+				const rankA = a.state === "active" ? 0 : 1;
+				const rankB = b.state === "active" ? 0 : 1;
+				return rankA - rankB || b.createdAt - a.createdAt;
+			});
+			parentId = candidates[0]?.taskId;
+		}
+
+		if (!parentId) return { rootTaskId: taskId };
+
+		let rootId = parentId;
+		const visited = new Set<string>([taskId]);
+		let cursor: string | undefined = parentId;
+		while (cursor && !visited.has(cursor)) {
+			visited.add(cursor);
+			const node = lookup(cursor);
+			if (!node) {
+				rootId = cursor;
+				break;
+			}
+			if (node.rootTaskId) {
+				rootId = node.rootTaskId;
+				break;
+			}
+			rootId = node.taskId;
+			cursor = node.parentTaskId;
+		}
+		return { parentTaskId: parentId, rootTaskId: rootId };
+	}
+
 	async insert(
 		targetRaw: string,
 		text: string,
-		opts: { taskId?: string; assigner?: string; sender?: string; isolate?: boolean; files?: string[]; brief?: TaskBrief } = {},
+		opts: {
+			taskId?: string;
+			assigner?: string;
+			sender?: string;
+			title?: string;
+			parentTaskId?: string;
+			isolate?: boolean;
+			files?: string[];
+			brief?: TaskBrief;
+		} = {},
 	): Promise<TalkResult> {
 		this.host.reload();
 		if (!text.trim()) throw new Error("任务正文不能为空");
 		// 与展示正文同源落盘：局部更新只改这一个字段，不再反解正文。
 		const storedBrief = toStoredBrief(opts.brief);
+		const normTitle = normalizeTaskTitle(opts.title ?? opts.brief?.title);
+		const explicitParentId = (opts.parentTaskId ?? opts.brief?.parentTaskId)?.trim() || undefined;
 		const trimmedTarget = targetRaw.trim();
 		const isSelfBoss = ["boss", "self", "me"].includes(trimmedTarget.toLowerCase());
 		if (isSelfBoss) {
@@ -2193,6 +2285,8 @@ export class TaskController {
 					target: "boss",
 					assigner: "user",
 					assignerLabel: "user",
+					...(normTitle ? { title: normTitle } : {}),
+					rootTaskId: taskId,
 					text,
 					...(storedBrief ? { brief: storedBrief } : {}),
 					...(taskFile ? { taskFile } : {}),
@@ -2213,10 +2307,17 @@ export class TaskController {
 				toLabel: "boss",
 				messageKind: "assign",
 				taskId,
-				summary: pureGoal,
+				summary: normTitle ?? pureGoal,
 			});
 			this.host.onChange();
-			return { taskId, target: "boss", reply: "", reportPath };
+			return {
+				taskId,
+				target: "boss",
+				...(normTitle ? { title: normTitle } : {}),
+				rootTaskId: taskId,
+				reply: "",
+				reportPath,
+			};
 		}
 
 		const target = trimmedTarget;
@@ -2250,6 +2351,7 @@ export class TaskController {
 		let taskFile: string | undefined;
 		let taskFilePath: string | undefined;
 		let assignedWritten = false;
+		let resolvedLineage: { parentTaskId?: string; rootTaskId: string } = { rootTaskId: taskId };
 		const { sessionId } = this.host.options;
 		if (sessionId) this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
 		try {
@@ -2281,6 +2383,13 @@ export class TaskController {
 				if (this.host.hasPausedTask(pendingTask.target, activeRuns)) {
 					throw new Error(`${pendingTask.target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
 				}
+				resolvedLineage = this.resolveTaskLineage(
+					taskId,
+					opts.assigner ?? "boss",
+					isUserDirect,
+					explicitParentId,
+					tasks,
+				);
 				if (text.length > MEMBER_TASK_MAX_CHARS) {
 					try {
 						taskFilePath = taskBodyFile(this.host.paths, taskId);
@@ -2298,6 +2407,9 @@ export class TaskController {
 					assignerLabel: fromLabel,
 					assignerDepartment: assignerMember?.department,
 					assignerGeneration: assignerMember?.generation,
+					...(normTitle ? { title: normTitle } : {}),
+					...(resolvedLineage.parentTaskId ? { parentTaskId: resolvedLineage.parentTaskId } : {}),
+					rootTaskId: resolvedLineage.rootTaskId,
 					text,
 					...(storedBrief ? { brief: storedBrief } : {}),
 					...(taskFile ? { taskFile } : {}),
@@ -2351,11 +2463,22 @@ export class TaskController {
 			announce();
 		};
 
+		const talkResult: TalkResult = {
+			taskId,
+			target,
+			...(normTitle ? { title: normTitle } : {}),
+			...(resolvedLineage.parentTaskId ? { parentTaskId: resolvedLineage.parentTaskId } : {}),
+			rootTaskId: resolvedLineage.rootTaskId,
+			reply: "",
+			reportPath,
+			...(warnings.length ? { warnings } : {}),
+		};
+
 		if (!concurrentNonWrite) {
 			// 登记已在上面同步完成（失败就在登记那里抛出去）；回合本身在后台跑，不 await 整张工单。
 			announce();
 			void this.host.syncMemberContext(target, true).catch(() => {});
-			return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+			return talkResult;
 		}
 
 		// 尚未把触发消息送进成员当前回合前，绝不能加入 concurrentTasks，
@@ -2368,7 +2491,7 @@ export class TaskController {
 			throw error;
 		}
 		if (!this.host.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {
-			return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+			return talkResult;
 		}
 		if (this.host.assignedTasks.get(taskId)?.reportedDone) {
 			this.host.pending.delete(taskId);
@@ -2381,7 +2504,7 @@ export class TaskController {
 					}
 				});
 			}
-			return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+			return talkResult;
 		}
 		if (!this.host.taskQueues.has(target)) {
 			queueFallback();
@@ -2399,7 +2522,7 @@ export class TaskController {
 				inserted = false;
 			}
 			if (!this.host.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {
-				return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+				return talkResult;
 			}
 			if (this.host.assignedTasks.get(taskId)?.reportedDone) {
 				this.host.pending.delete(taskId);
@@ -2412,7 +2535,7 @@ export class TaskController {
 						}
 					});
 				}
-				return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+				return talkResult;
 			}
 			if (inserted && this.host.taskQueues.has(target)) {
 				this.host.concurrentTasks.add(taskId);
@@ -2437,7 +2560,7 @@ export class TaskController {
 			}
 		}
 		this.host.onChange();
-		return { taskId, target, reply: "", reportPath, ...(warnings.length ? { warnings } : {}) };
+		return talkResult;
 	}
 
 	private collectFileOverlapWarnings(target: string, incomingFiles: readonly string[] | undefined): string[] {
@@ -3064,6 +3187,7 @@ export class TaskController {
 				const settled = this.host.usageTracker.consumeIfNonZero(target, metricGen, taskId, this.host.usageOf(target), finishedAt);
 				if (settled) {
 					const metricStart = Math.min(settled.meta.startedAt, finishedAt);
+					const ledgerRec = this.host.assignedTasks.get(taskId);
 					appendTaskMetric(this.host.paths, {
 						version: 1,
 						taskId,
@@ -3080,6 +3204,9 @@ export class TaskController {
 						worktree: settled.meta.worktree,
 						retries: 0,
 						...(settled.meta.model ? { model: settled.meta.model } : {}),
+						...(ledgerRec?.title ? { title: ledgerRec.title } : {}),
+						...(ledgerRec?.parentTaskId ? { parentTaskId: ledgerRec.parentTaskId } : {}),
+						...(ledgerRec?.rootTaskId ? { rootTaskId: ledgerRec.rootTaskId } : {}),
 					});
 				}
 			} catch {
@@ -3256,6 +3383,7 @@ export class TaskController {
 				const tracked = this.host.usageTracker.consumeTask(target, input.pending.generation, taskId, afterUsage, finishedAt);
 				// 成员已通过 report(done) 正式交卷时，不因末尾无输出或被收尾打断而错记为 unknown/failed。
 				const metricStatus = alreadyReportedDone ? "done" : outcome.status;
+				const ledgerRec = this.host.assignedTasks.get(taskId);
 				appendTaskMetric(this.host.paths, {
 					version: 1,
 					taskId,
@@ -3272,6 +3400,9 @@ export class TaskController {
 					worktree: Boolean(record),
 					retries: input.retries,
 					...(input.memberModel ? { model: input.memberModel } : {}),
+					...(ledgerRec?.title ? { title: ledgerRec.title } : {}),
+					...(ledgerRec?.parentTaskId ? { parentTaskId: ledgerRec.parentTaskId } : {}),
+					...(ledgerRec?.rootTaskId ? { rootTaskId: ledgerRec.rootTaskId } : {}),
 				});
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const rec = tasks.get(taskId);

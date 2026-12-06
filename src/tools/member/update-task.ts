@@ -4,6 +4,11 @@ import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails
 
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[必填] 你派出的未结单 taskId" }),
+	title: Type.Optional(
+		Type.String({
+			description: "[选填] 更新后的 ≤20 字简短任务标题（传空串清空，不传保留原值）",
+		}),
+	),
 	goal: Type.Optional(
 		Type.String({
 			minLength: 1,
@@ -49,6 +54,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 			const cleanId = params.taskId.trim();
 			if (!cleanId) return refused("update_task 的 taskId 不能为空");
 			const hasAny =
+				params.title !== undefined ||
 				params.goal !== undefined ||
 				params.files !== undefined ||
 				params.context !== undefined ||
@@ -63,6 +69,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 				requestId,
 				generation,
 				taskId: cleanId,
+				...(params.title !== undefined ? { title: params.title } : {}),
 				...(params.goal !== undefined ? { goal: params.goal } : {}),
 				...(params.files !== undefined ? { files: params.files } : {}),
 				...(params.context !== undefined ? { context: params.context } : {}),

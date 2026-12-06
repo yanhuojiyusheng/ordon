@@ -9,10 +9,20 @@ const parameters = Type.Object({
 	target: Type.String({
 		description: "[必填] 接收人：填 \"boss\" 表示为自己建立当前用户需求的根任务；填成员名 name 或代号 codename 表示下派子任务",
 	}),
+	title: Type.Optional(
+		Type.String({
+			description: "[选填] ≤20 字的简短任务标题（便于任务树、等待树、统计与下级查看上级任务；省略时自动从 goal 提炼）",
+		}),
+	),
 	goal: Type.String({
 		minLength: 1,
 		description: "[必填] 仅写本次要达成的目标、增量修改点或核查点（禁写背景、边界、测试命令与大段具体代码实现）",
 	}),
+	parentTaskId: Type.Optional(
+		Type.String({
+			description: "[选填] 上级任务 taskId（派给成员时默认自动挂载到你当前激活的根任务下；同时推进多个大目标时可显式指定）",
+		}),
+	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[选填] 入口文件、file:line 或 worktree 路径" })),
 	context: Type.Optional(
 		Type.String({
@@ -59,6 +69,8 @@ export function createCreateTaskTool(
 			}
 			try {
 				const result = await runtime.createTask(params.target, params.goal, undefined, undefined, {
+					title: params.title,
+					parentTaskId: params.parentTaskId,
 					files: params.files,
 					context: params.context,
 					boundaries: params.boundaries,

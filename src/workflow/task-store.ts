@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
-import { toStoredBrief, type StoredBrief } from "./brief.js";
+import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
@@ -30,6 +30,12 @@ export interface UnifiedTaskRecord {
 	assignerLabel: string;
 	assignerDepartment?: string;
 	assignerGeneration?: number;
+	/** ≤20 字简短任务标题（选填，用于树形视图、等待树与成员上级摘要）。 */
+	title?: string;
+	/** 直属上级任务编号（形成多级任务树；根任务留空）。 */
+	parentTaskId?: string;
+	/** 所属顶层根任务编号（用于按大目标聚合历史与成本统计）。 */
+	rootTaskId?: string;
 	text: string;
 	/**
 	 * 派活时的结构化契约快照（新工单才写；旧账本无此字段）。
@@ -152,6 +158,19 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 					const parsedPlan = normalizeStoredPlan(entry.plan);
 					if (parsedPlan) rec.plan = parsedPlan;
 					else delete rec.plan;
+				}
+				const normTitle = normalizeTaskTitle(entry.title);
+				if (normTitle) rec.title = normTitle;
+				else delete rec.title;
+				if (typeof entry.parentTaskId === "string" && entry.parentTaskId.trim()) {
+					rec.parentTaskId = entry.parentTaskId.trim();
+				} else {
+					delete rec.parentTaskId;
+				}
+				if (typeof entry.rootTaskId === "string" && entry.rootTaskId.trim()) {
+					rec.rootTaskId = entry.rootTaskId.trim();
+				} else {
+					delete rec.rootTaskId;
 				}
 				map.set(rec.taskId, rec);
 			}

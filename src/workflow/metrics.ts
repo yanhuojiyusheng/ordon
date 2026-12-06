@@ -20,6 +20,9 @@ export interface TaskMetricRecord {
 	worktree: boolean;
 	retries: number;
 	model?: string;
+	title?: string;
+	parentTaskId?: string;
+	rootTaskId?: string;
 }
 
 export interface CostReportRow {
@@ -204,6 +207,9 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 				worktree: parsed.worktree === true,
 				retries: num(parsed.retries),
 				...(typeof parsed.model === "string" && parsed.model ? { model: parsed.model } : {}),
+				...(typeof parsed.title === "string" && parsed.title.trim() ? { title: parsed.title.trim() } : {}),
+				...(typeof parsed.parentTaskId === "string" && parsed.parentTaskId.trim() ? { parentTaskId: parsed.parentTaskId.trim() } : {}),
+				...(typeof parsed.rootTaskId === "string" && parsed.rootTaskId.trim() ? { rootTaskId: parsed.rootTaskId.trim() } : {}),
 			});
 		} catch {
 			// 忽略半截行或坏 JSON。

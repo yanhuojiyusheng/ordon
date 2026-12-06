@@ -5,6 +5,11 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[必填] 要修改的未结单 taskId（boss 自己的根任务，或派给成员的子任务）" }),
+	title: Type.Optional(
+		Type.String({
+			description: "[选填] 更新后的 ≤20 字简短任务标题（传空串清空，不传保留原值）",
+		}),
+	),
 	goal: Type.Optional(
 		Type.String({
 			minLength: 1,
@@ -55,6 +60,7 @@ export function createUpdateTaskTool(
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const result = await runtime.updateTask("boss", params.taskId, {
+				...(params.title !== undefined ? { title: params.title } : {}),
 				...(params.goal !== undefined ? { goal: params.goal } : {}),
 				...(params.files !== undefined ? { files: params.files } : {}),
 				...(params.context !== undefined ? { context: params.context } : {}),
