@@ -58,7 +58,11 @@ const makeRuntime = (tag, members = MEMBERS) => {
 	runtime.pool.say = async () => {};
 	runtime.start();
 	const emit = runtime.pool.eventHandlers[0];
-	const openGate = (member) => gates.set(member, Promise.withResolvers());
+	const openGate = (member) => {
+		const gate = Promise.withResolvers();
+		gates.set(member, gate);
+		return gate;
+	};
 	// 屏障体温计：只读，不碰生产 API。
 	const barrier = (owner) => {
 		const entry = runtime.waitBarriers.get(owner);
@@ -552,6 +556,195 @@ await check("屏障/F7-15：他成员冒认本批 taskId 报 done 不得收缩�
 		assert(
 			f.bossMsgs[0].text.includes("等待的 2 项任务已全部完成（合并 2 条回执）"),
 			`聚合头应只按本批计数：${f.bossMsgs[0].text}`,
+		);
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+await check("盲区 A（策略 A1）：mode=any 等待时下属单被 stopWork 或他人 cancel，立刻唤醒派活人且不重发", async () => {
+	const f = makeRuntime("blindspot-a");
+	try {
+		f.openGate("w1");
+		f.openGate("w2");
+		// 1) Boss 在 mode="any" 等待两单，w1 被 stopWork 强停：立刻唤醒 boss 并告知剩余 1 项在途。
+		const a = await f.runtime.talk("w1", "子任务 A");
+		const b = await f.runtime.talk("w2", "子任务 B");
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+
+		const stopped = await f.runtime.stopWork("w1");
+		assert(stopped.ok, `stopWork w1 应成功：${JSON.stringify(stopped)}`);
+		assert(
+			f.bossMsgs.length === 1 &&
+			f.bossMsgs[0].delivery === "steer" &&
+			f.bossMsgs[0].text.includes(a.taskId) &&
+			f.bossMsgs[0].text.includes("仍有 1 项在途任务"),
+			`策略 A1：mode=any 下任一任务被强停应立刻唤醒一次 boss 并提示剩余在途：${JSON.stringify(f.bossMsgs)}`,
+		);
+
+		// 2) 部长 m1 在 mode="any" 等待自己派给 w2 的单，boss 取消该单：立刻唤醒 m1，不空等 1 小时。
+		f.runtime.setBossState("running");
+		await f.runtime.finishTask("boss", b.taskId, { outcome: "cancelled" });
+		f.openGate("w2");
+		const mTask = await f.runtime.createTask("w2", "部门单 C", "m1");
+		f.emit("m1", { kind: "waiting", generation: 1 });
+		f.inserts.length = 0;
+
+		const cancelledByBoss = await f.runtime.finishTask("boss", mTask.taskId, { outcome: "cancelled" });
+		assert(cancelledByBoss.ok, `boss 取消部门单应成功：${JSON.stringify(cancelledByBoss)}`);
+		const m1Wakes = f.inserts.filter((item) => item.name === "m1" && item.text.includes(mTask.taskId));
+		assert(
+			m1Wakes.length === 1 && m1Wakes[0].text.includes("已停止/取消"),
+			`部长在 mode=any 等待时被他人取消任务，应立刻唤醒一次部长：${JSON.stringify(m1Wakes)}`,
+		);
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+await check("盲区 B：任务收尾遇到外部删行/归属拒绝早退时，不伪造交付但释放等待屏障", async () => {
+	const f = makeRuntime("blindspot-b");
+	try {
+		const gate = f.openGate("w1");
+		const a = await f.runtime.talk("w1", "可能被外部结单的任务");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		assert(f.barrier("boss")?.remaining === 1, "前置：屏障应跟踪 1 项");
+
+		// 模拟另一个前台直接在磁盘账本里删掉该行（本前台内存仍认为任务在跑）。
+		const ledger = readTaskLedger(f.paths);
+		ledger.delete(a.taskId);
+		writeTaskLedger(f.paths, ledger);
+		f.bossMsgs.length = 0;
+
+		// 放行回合结束：settleTaskOutcome 锁内发现 !assigned 早退，仍必须释放屏障唤醒 boss。
+		gate.resolve({ status: "done", text: "晚到正文" });
+		await f.runtime.taskPromises.get(a.taskId);
+		assert(!f.barrier("boss"), "早退后屏障必须释放，不得挂满 1 小时");
+		assert(
+			f.bossMsgs.length === 1 &&
+			f.bossMsgs[0].text.includes(a.taskId) &&
+			!f.bossMsgs[0].text.includes("晚到正文"),
+			`应通过屏障取消语义唤醒 boss 且不伪造晚到交付正文：${JSON.stringify(f.bossMsgs)}`,
+		);
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+await check("盲区 C（图算法）：detectWaitStalls 准确识别死锁环优先级、链式空等末端与正常活跃链", async () => {
+	const { detectWaitStalls } = await load("workflow/wait-barrier.js");
+
+	// 1) 二元环 boss <-> m1：选最高优先级 boss 打破。
+	const s1 = detectWaitStalls({
+		waiters: new Set(["boss", "m1"]),
+		activeNodes: new Set(),
+		edges: new Map([["boss", ["m1"]], ["m1", ["boss"]]]),
+		priority: new Map([["boss", 3], ["m1", 2]]),
+	});
+	assert(
+		s1.length === 1 && s1[0].kind === "deadlock" && s1[0].breaker === "boss",
+		`二元环应选 boss 打破：${JSON.stringify(s1)}`,
+	);
+
+	// 2) 三元环 m1 -> w1 -> w2 -> m1：选 manager m1 打破。
+	const s2 = detectWaitStalls({
+		waiters: new Set(["m1", "w1", "w2"]),
+		activeNodes: new Set(),
+		edges: new Map([["m1", ["w1"]], ["w1", ["w2"]], ["w2", ["m1"]]]),
+		priority: new Map([["m1", 2], ["w1", 1], ["w2", 1]]),
+	});
+	assert(
+		s2.length === 1 && s2[0].kind === "deadlock" && s2[0].breaker === "m1",
+		`三元环应选 manager m1 打破：${JSON.stringify(s2)}`,
+	);
+
+	// 3) 链式空等 boss(waiting) -> m1(waiting) -> w1(idle)：只唤醒末端 m1，不误同时唤醒 boss。
+	const s3 = detectWaitStalls({
+		waiters: new Set(["boss", "m1"]),
+		activeNodes: new Set(),
+		edges: new Map([["boss", ["m1"]], ["m1", ["w1"]]]),
+		priority: new Map([["boss", 3], ["m1", 2]]),
+	});
+	assert(
+		s3.length === 1 && s3[0].kind === "orphan" && s3[0].waiter === "m1",
+		`链式空等应只唤醒末端 m1：${JSON.stringify(s3)}`,
+	);
+
+	// 4) 正常活跃链 boss(waiting) -> m1(waiting) -> w1(running)：零误报。
+	const s4 = detectWaitStalls({
+		waiters: new Set(["boss", "m1"]),
+		activeNodes: new Set(["w1"]),
+		edges: new Map([["boss", ["m1"]], ["m1", ["w1"]]]),
+		priority: new Map([["boss", 3], ["m1", 2]]),
+	});
+	assert(s4.length === 0, `正常活跃链不得误报：${JSON.stringify(s4)}`);
+});
+
+await check("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对话目标静默结束变 idle 时立刻唤醒等待者", async () => {
+	const f = makeRuntime("blindspot-c");
+	try {
+		// 1) 循环死锁：boss 派单给 m1，m1 发 talk 给 boss 后进 waiting，boss 也进 waiting → 立刻打破死锁唤醒 boss。
+		const m1Gate = f.openGate("m1");
+		const m1Task = await f.runtime.talk("m1", "统筹方案");
+		await f.runtime.sendTalk("m1", "boss", "需要你拍板接口方向");
+		f.bossMsgs.length = 0;
+
+		f.emit("m1", { kind: "waiting", generation: 1 });
+		assert(f.bossMsgs.length === 0, "此时 boss 还没 waiting，不应触发死锁告警");
+
+		f.runtime.setBossState("waiting");
+		assert(
+			f.bossMsgs.length === 1 &&
+			f.bossMsgs[0].delivery === "steer" &&
+			f.bossMsgs[0].text.includes("死锁告警") &&
+			f.bossMsgs[0].text.includes("阿管"),
+			`双方互等必须立刻向 boss 发死锁告警唤醒：${JSON.stringify(f.bossMsgs)}`,
+		);
+		// 重复调用 checkWaitStalls 不应二次轰炸。
+		f.runtime.checkWaitStalls();
+		assert(f.bossMsgs.length === 1, `未恢复运行前不得重复发死锁唤醒：${JSON.stringify(f.bossMsgs)}`);
+
+		// 结束第 1 步的 m1 任务，让 m1 后续可真正回到 idle。
+		f.runtime.setBossState("running");
+		m1Gate.resolve({ status: "done", text: "方案已交" });
+		await f.runtime.taskPromises.get(m1Task.taskId);
+
+		// 2) 孤立空等：w1 给 m1 发 talk 后进 waiting，m1 跑完直接 settled 变 idle 未回复 → 立刻唤醒 w1。
+		f.emit("m1", { kind: "agent_start", generation: 1 });
+		f.emit("w1", { kind: "agent_start", generation: 1 });
+		await f.runtime.sendTalk("w1", "m1", "请问这个字段怎么定义？");
+		f.inserts.length = 0;
+
+		// m1 仍在 running，w1 进入 waiting 时不应误唤醒。
+		f.emit("w1", { kind: "waiting", generation: 1 });
+		assert(
+			f.inserts.filter((item) => item.name === "w1").length === 0,
+			`目标 m1 仍在 running 时不得提前唤醒 w1：${JSON.stringify(f.inserts)}`,
+		);
+
+		// 第 1 次 m1 settled 时，followUpBatcher 会先把 w1 的提问冲给 m1 读（m1 即将起新一轮答复），此时不得误唤醒 w1。
+		f.emit("m1", { kind: "settled", generation: 1 });
+		assert(
+			f.inserts.some((item) => item.name === "m1" && item.text.includes("怎么定义")),
+			`第 1 次 settled 应先把缓冲提问投给 m1：${JSON.stringify(f.inserts)}`,
+		);
+		assert(
+			f.inserts.filter((item) => item.name === "w1").length === 0,
+			`提问刚冲给 m1 时不得提前误唤醒 w1：${JSON.stringify(f.inserts)}`,
+		);
+
+		// m1 读完提问起跑但依然没回复 w1 就 settled 回 idle：此刻立刻触发孤立空等唤醒 w1。
+		f.emit("m1", { kind: "agent_start", generation: 1 });
+		f.emit("m1", { kind: "settled", generation: 1 });
+		const w1Wakes = f.inserts.filter((item) => item.name === "w1");
+		assert(
+			w1Wakes.length === 1 && w1Wakes[0].text.includes("等待结束"),
+			`目标读完后回 idle 且未回复时必须立刻唤醒孤立空等的 w1：${JSON.stringify(w1Wakes)}`,
 		);
 		await f.shutdown();
 	} finally {

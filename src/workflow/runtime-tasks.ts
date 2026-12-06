@@ -273,26 +273,89 @@ export class TaskController {
 		return this.host.taskStore.ofMember(name);
 	}
 
+	/**
+	 * 任务被强停、取消或异常早退时的统一等待收口：
+	 * - `mode="all"`（有 `waitBarrier`）：从屏障 `remaining` 摘除对应 `taskId`，全部收口时立刻释放；
+	 * - `mode="any"`（无屏障，策略 A1）：只要派活人当前处于 `waiting`（且非暂停/停活/本人主动取消），
+	 *   立刻发系统通知唤醒，避免空等满 1 小时兜底。
+	 */
+	private notifyWaitersTaskEnded(
+		items: ReadonlyArray<{ taskId: string; target: string; assigner?: string }>,
+		options: {
+			kind: "done" | "cancelled";
+			reason?: string;
+			skipOwners?: ReadonlySet<string>;
+			skipBarrierOwners?: ReadonlySet<string>;
+		},
+	): void {
+		if (this.host.stopped || this.host.closing || items.length === 0) return;
+		const ids = new Set(items.map((item) => item.taskId));
+		const wokenOwners = new Set<string>();
+		const barrierOwners = new Set<string>();
+		// 1) mode="all" 屏障必须照既有语义结算（含 paused 成员经 releaseBarrierEntry → deliverMemberDirect 转交接簿）。
+		for (const entry of this.host.waitBarriers.settle(ids, options.kind)) {
+			barrierOwners.add(entry.owner);
+			if (options.skipBarrierOwners?.has(entry.owner)) continue;
+			this.releaseBarrierEntry(entry, items[0]!.taskId);
+			wokenOwners.add(entry.owner);
+		}
+		if (this.host.isPaused) return;
+		// 2) mode="any"（策略 A1）：对当前正处于 waiting 且无活跃屏障的派活人，按派活人合并后立刻唤醒。
+		const byAssigner = new Map<string, Array<{ taskId: string; target: string }>>();
+		for (const item of items) {
+			const owner = item.assigner ?? "boss";
+			if (owner === "user") continue;
+			if (options.skipOwners?.has(owner) || options.skipBarrierOwners?.has(owner)) continue;
+			if (barrierOwners.has(owner) || this.host.waitBarriers.has(owner)) continue;
+			const isWaiting = owner === "boss"
+				? this.host.bossState === "waiting"
+				: this.host.tracker.get(owner)?.state === "waiting";
+			if (!isWaiting) continue;
+			if (owner !== "boss" && (this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner))) continue;
+			const list = byAssigner.get(owner) ?? [];
+			list.push({ taskId: item.taskId, target: item.target });
+			byAssigner.set(owner, list);
+		}
+		for (const [owner, stoppedList] of byAssigner) {
+			const remainingCount = [...this.host.pending.values()].filter((job) => (job.assigner ?? "boss") === owner).length;
+			const label = options.kind === "done" ? "已结单" : "已停止/取消";
+			const reasonNote = options.reason ? `（${options.reason}）` : "";
+			const summary = stoppedList
+				.map((entry) => `${entry.taskId}（${this.host.codenameOf(entry.target)}）`)
+				.join("、");
+			const tail = remainingCount > 0 ? `当前仍有 ${remainingCount} 项在途任务，请决定是否调整或继续等待。` : "当前已无其他在途任务，请决定下一步动作。";
+			const notice = `[steward] 你派出的任务 ${summary} ${label}${reasonNote}。${tail}`;
+			if (owner === "boss") {
+				this.host.deliverBossDirect(notice, true);
+			} else {
+				this.host.deliverMemberDirect(owner, notice, {
+					from: "steward",
+					taskId: stoppedList[0]!.taskId,
+					department: this.host.team.members[owner]?.department,
+				});
+			}
+			wokenOwners.add(owner);
+		}
+		this.host.checkWaitStalls(wokenOwners);
+	}
+
 	cancelTasks(targets?: ReadonlySet<string>): number {
 		let cancelled = 0;
-		const cancelledIds = new Set<string>();
+		const interrupted: Array<{ taskId: string; target: string; assigner?: string }> = [];
 		for (const [taskId, task] of this.host.pending) {
 			if (targets && !targets.has(task.target)) continue;
 			this.host.pending.delete(taskId);
 			this.host.concurrentTasks.delete(taskId);
 			task.cancellation.abort();
-			cancelledIds.add(taskId);
+			interrupted.push({ taskId, target: task.target, assigner: task.assigner });
 			cancelled += 1;
 		}
-		if (!this.host.stopped && !this.host.closing && cancelledIds.size > 0) {
-			for (const entry of this.host.waitBarriers.notifyCancelled(cancelledIds)) {
-				if (targets?.has(entry.owner)) continue;
-				if (entry.owner === "boss") {
-					this.host.deliverBossDirect(entry.text, false);
-				} else {
-					this.host.deliverMemberDirect(entry.owner, entry.text, { from: "steward" });
-				}
-			}
+		if (interrupted.length > 0) {
+			this.notifyWaitersTaskEnded(interrupted, {
+				kind: "cancelled",
+				reason: "任务已停止",
+				skipBarrierOwners: targets,
+			});
 		}
 		return cancelled;
 	}
@@ -331,22 +394,25 @@ export class TaskController {
 	 */
 	quiesceTasks(taskIds: ReadonlySet<string>): number {
 		let cancelled = 0;
-		const ids = new Set<string>();
+		const interrupted: Array<{ taskId: string; target: string; assigner?: string }> = [];
+		const stoppedTargets = new Set<string>();
 		for (const [taskId, task] of [...this.host.pending]) {
 			if (!taskIds.has(taskId)) continue;
 			this.host.pending.delete(taskId);
 			this.host.concurrentTasks.delete(taskId);
 			if (!task.cancellation.signal.aborted) {
 				task.cancellation.abort();
-				ids.add(taskId);
+				interrupted.push({ taskId, target: task.target, assigner: task.assigner });
+				stoppedTargets.add(task.target);
 				cancelled += 1;
 			}
 		}
-		if (!this.host.stopped && !this.host.closing && ids.size > 0) {
-			for (const entry of this.host.waitBarriers.notifyCancelled(ids)) {
-				if (entry.owner === "boss") this.host.deliverBossDirect(entry.text, false);
-				else this.host.deliverMemberDirect(entry.owner, entry.text, { from: "steward" });
-			}
+		if (interrupted.length > 0) {
+			this.notifyWaitersTaskEnded(interrupted, {
+				kind: "cancelled",
+				reason: "成员停活",
+				skipOwners: stoppedTargets,
+			});
 		}
 		return cancelled;
 	}
@@ -425,6 +491,7 @@ export class TaskController {
 				summary: cleanText,
 			});
 			const taskTag = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
+			this.host.noteAwaitingReply(from, "boss");
 			this.host.announceToBoss(`[talk from ${fromLabel}]${taskTag}\n${cleanText}`, false);
 			return { ok: true, target: "boss", codename: "boss", message: "已将对话发送给 boss。" };
 		}
@@ -1003,6 +1070,7 @@ export class TaskController {
 				department: target.department,
 			});
 		} else if (join.length === 0 && schedule.length === 0 && outcomes.length === 0) {
+			this.host.markTalkDeliveryInFlight(target.name, true);
 			try {
 				await raceAbort(this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming), signal);
 			} catch (error) {
@@ -1014,8 +1082,11 @@ export class TaskController {
 					status: "error",
 					message: `对话投递失败（成员会话不可用）：${(error as Error).message}`,
 				};
+			} finally {
+				this.host.markTalkDeliveryInFlight(target.name, false);
 			}
 		}
+		this.host.noteAwaitingReply(from, target.name);
 		this.host.onChange();
 		// 落空的那些只在「整条 talk 一无所得」时把整体判成失败：多条打回里有一条被取消时，
 		// 其余工单的返工照常生效（既有契约：`task-model/r2-5-multi-nonwrite-rework-cancel-during-insert`
@@ -1537,15 +1608,15 @@ export class TaskController {
 				}
 			}
 		}
-		// 显式结单（验收 done / 取消 cancelled）都要结算关注该工单的屏障，同一个成功终局位置只结算一次：
+		// 显式结单（验收 done / 取消 cancelled）都要结算关注该工单的屏障，同时唤醒处于 mode="any" 等待的派活人：
 		// 屏障登记的是工单号，结单后回执不会再由成员回合送达，只能在这里收口。
 		// 放在上面两条分支之外，是因为暂停或跨会话时工单已不在 pending（pendingJob === undefined）。
-		if (!this.host.stopped && !this.host.closing) {
-			const kind = outcome === "cancelled" ? "cancelled" : "done";
-			for (const entry of this.host.waitBarriers.settle(new Set([cleanId]), kind)) {
-				this.releaseBarrierEntry(entry, cleanId);
-			}
-		}
+		const kind = outcome === "cancelled" ? "cancelled" : "done";
+		this.notifyWaitersTaskEnded([{ taskId: cleanId, target, assigner }], {
+			kind,
+			reason: outcome === "cancelled" ? `由 ${actorLabel} 取消` : `由 ${actorLabel} 结单`,
+			skipOwners: new Set([actor]),
+		});
 
 		const finishedAt = Date.now();
 		const wt = this.host.worktreeOf(cleanId);
@@ -3114,6 +3185,10 @@ export class TaskController {
 			this.host.onWarning(
 				`任务 ${taskId} 账本未落盘（reason=${mutation.reason}），本次交付未结算；正式报告未写入，成员会话输出保留在原 session 文件（${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)}）。`,
 			);
+			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
+				kind: "cancelled",
+				reason: `账本未落盘（reason=${mutation.reason}），交付未结算`,
+			});
 			this.host.onChange();
 			return;
 		}
@@ -3121,15 +3196,23 @@ export class TaskController {
 		void this.host.syncMemberContext(target, true).catch(() => {});
 		if (refused !== undefined) {
 			// 锁内判定：这一行已不属于本次回合（被其他前台结单/改派，或成员代次已变）。收尾零写入，
-			// 只摘自己这条 pending 并告警一条 —— 既不写报告、也不发回执、也不推状态。
+			// 只摘自己这条 pending 并告警一条 —— 既不写报告、也不发回执、也不推状态；同时释放等待方避免空等 1 小时。
 			if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 			this.host.onWarning(`任务 ${taskId} 本轮产出未结算：${refused}`);
+			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
+				kind: "cancelled",
+				reason: refused,
+			});
 			this.host.onChange();
 			return;
 		}
 		if (!assigned) {
 			// 工单已被本前台或另一前台提前 finish_task（结单/取消）或 stop/fire 移除：
-			// 不得把已结单/已取消的报告覆写成 done，也不得补发完工回执。
+			// 不得把已结单/已取消的报告覆写成 done，也不得补发完工回执；只释放可能仍挂着的等待方。
+			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
+				kind: "cancelled",
+				reason: "工单已被结单或移除",
+			});
 			this.host.onChange();
 			return;
 		}
@@ -3313,6 +3396,10 @@ export class TaskController {
 				if (!active()) return;
 				this.host.onWarning(`任务 ${taskId} 本轮未执行：${prepared.reason}`);
 				this.releaseQueueSlot(taskId, pending);
+				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+					kind: "cancelled",
+					reason: prepared.reason,
+				});
 				this.host.onChange();
 				return;
 			}
@@ -3373,6 +3460,10 @@ export class TaskController {
 				if (!active()) return;
 				this.host.onWarning(`任务 ${taskId} 本轮未执行：${refusedState}`);
 				this.releaseQueueSlot(taskId, pending);
+				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+					kind: "cancelled",
+					reason: refusedState,
+				});
 				this.host.onChange();
 				return;
 			}
@@ -3402,6 +3493,10 @@ export class TaskController {
 				if (!active()) return;
 				this.host.onWarning(`任务 ${taskId} 本轮未执行：${beforeRun}`);
 				this.releaseQueueSlot(taskId, pending);
+				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+					kind: "cancelled",
+					reason: beforeRun,
+				});
 				this.host.onChange();
 				return;
 			}
@@ -3429,6 +3524,10 @@ export class TaskController {
 				if (beforeRetry) {
 					this.host.onWarning(`任务 ${taskId} 本轮未重跑：${beforeRetry}`);
 					this.releaseQueueSlot(taskId, pending);
+					this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+						kind: "cancelled",
+						reason: beforeRetry,
+					});
 					this.host.onChange();
 					return;
 				}

@@ -71,7 +71,7 @@ import {
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { TaskStore } from "./task-store.js";
-import { WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
+import { detectWaitStalls, WaitBarrierManager, type WaitRequest } from "./wait-barrier.js";
 import type { WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
@@ -141,6 +141,9 @@ export class StewardRuntime {
 	private readonly worktrees: WorktreeCoordinator;
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
+	private readonly awaitingReplyTargets = new Map<string, Set<string>>();
+	private readonly talkDeliveriesInFlight = new Map<string, number>();
+	private readonly wakingWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly usageTracker = new TaskUsageTracker();
 	/**
@@ -340,6 +343,9 @@ export class StewardRuntime {
 			handoverWaitBarrier: (owner, dept) => rt.delivery.handoverWaitBarrier(owner, dept),
 			deliverHandover: (dept) => rt.roster.deliverHandover(dept),
 			queueHandover: (dept, item) => rt.roster.queueHandover(dept, item),
+			noteAwaitingReply: (from, target) => rt.noteAwaitingReply(from, target),
+			markTalkDeliveryInFlight: (target, active) => rt.markTalkDeliveryInFlight(target, active),
+			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
 		};
 	}
 
@@ -450,8 +456,15 @@ export class StewardRuntime {
 			}
 			const active = this.team.members[member];
 			if (!active || (generation !== undefined && generation !== (active.generation ?? 1))) return;
-			if (event.kind === "request_start" && this.waitBarriers.has(member)) {
-				this.releaseWaitBarrier(member, "interrupted", true);
+			if (event.kind === "agent_start") {
+				this.awaitingReplyTargets.delete(member);
+				this.wakingWaiters.delete(member);
+			}
+			if (event.kind === "request_start") {
+				this.wakingWaiters.delete(member);
+				if (this.waitBarriers.has(member)) {
+					this.releaseWaitBarrier(member, "interrupted", true);
+				}
 			}
 			if (event.kind === "log" && event.level === "warning" && typeof event.text === "string") {
 				this.emitViz({
@@ -502,12 +515,25 @@ export class StewardRuntime {
 				this.emitViz({ kind: "member_activity", name: member });
 			}
 			this.tracker.observe(member, event);
+			if (event.kind === "settled" && typeof event.id !== "string") {
+				this.awaitingReplyTargets.delete(member);
+				this.wakingWaiters.delete(member);
+			} else if (event.kind === "waiting") {
+				this.wakingWaiters.delete(member);
+			}
+			let flushedOnEvent = false;
 			if (
 				!this.paused &&
 				((event.kind === "settled" && typeof event.id !== "string") || event.kind === "waiting") &&
 				this.followUpBatcher.has(member)
 			) {
-				this.flushFollowUps(member);
+				flushedOnEvent = this.flushFollowUps(member);
+			}
+			if (
+				!flushedOnEvent &&
+				(event.kind === "waiting" || (event.kind === "settled" && typeof event.id !== "string"))
+			) {
+				this.checkWaitStalls();
 			}
 		});
 		this.pool.onRackCrash((members) => this.handleRackCrash(members));
@@ -573,6 +599,9 @@ export class StewardRuntime {
 		this.retryMembers.clear();
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
+		this.awaitingReplyTargets.clear();
+		this.talkDeliveriesInFlight.clear();
+		this.wakingWaiters.clear();
 		this.followUpBatcher.clear();
 		// 重放队列**不清**：常规队列有 `preserveFollowUps()` 转交接簿，它没有等价物，
 		// 必须在清空之前先由 `session_shutdown` 的 `takeBossBuffer()` 带走（reload 分支）。
@@ -1575,8 +1604,142 @@ export class StewardRuntime {
 
 	setBossState(state: string): void {
 		if (this.bossLiveState === state) return;
+		const prev = this.bossLiveState;
 		this.bossLiveState = state;
+		this.wakingWaiters.delete("boss");
+		if (state === "idle" || (state === "running" && prev === "waiting")) {
+			this.awaitingReplyTargets.delete("boss");
+		}
+		if (state === "waiting" || state === "idle") {
+			this.checkWaitStalls();
+		}
 		// boss 实时态不再写入成员 `[TEAM]` 与 scope，避免 boss 每轮开停都向全员广播并击穿成员缓存。
+	}
+
+	noteAwaitingReply(from: string, target: string): void {
+		if (!from || !target || from === target) return;
+		let set = this.awaitingReplyTargets.get(from);
+		if (!set) {
+			set = new Set<string>();
+			this.awaitingReplyTargets.set(from, set);
+		}
+		set.add(target);
+		// `from` 刚向 `target` 说话/回报：若 `target` 原本在等 `from` 回复，解除那条旧边。
+		const reverse = this.awaitingReplyTargets.get(target);
+		if (reverse) {
+			reverse.delete(from);
+			if (reverse.size === 0) this.awaitingReplyTargets.delete(target);
+		}
+	}
+
+	markTalkDeliveryInFlight(target: string, active: boolean): void {
+		if (!target) return;
+		const cur = this.talkDeliveriesInFlight.get(target) ?? 0;
+		if (active) {
+			this.talkDeliveriesInFlight.set(target, cur + 1);
+		} else if (cur <= 1) {
+			this.talkDeliveriesInFlight.delete(target);
+		} else {
+			this.talkDeliveriesInFlight.set(target, cur - 1);
+		}
+	}
+
+	/**
+	 * 事件驱动检查当前等待图中的两类停滞：
+	 * 1. 循环等待死锁（如 `A -> B -> A`）：立刻唤醒环中层级最高的一方；
+	 * 2. 孤立空等（等待的所有目标均已回 `idle`/离职且无待跑任务）：立刻唤醒空等方，避免挂满 1 小时兜底。
+	 */
+	checkWaitStalls(justWoken?: ReadonlySet<string>): void {
+		if (justWoken) {
+			for (const owner of justWoken) this.wakingWaiters.add(owner);
+		}
+		if (this.stopped || this.closing || this.paused) return;
+		const waiters = new Set<string>();
+		if (this.bossLiveState === "waiting") waiters.add("boss");
+		for (const st of this.tracker.all()) {
+			if (
+				st.state === "waiting" &&
+				this.team.members[st.name] &&
+				!this.stoppingMembers.has(st.name) &&
+				!this.pausedTarget(st.name)
+			) {
+				waiters.add(st.name);
+			}
+		}
+		if (waiters.size === 0) return;
+
+		const activeNodes = new Set<string>();
+		if (this.bossLiveState === "running") activeNodes.add("boss");
+		for (const st of this.tracker.all()) {
+			if (st.state === "running" && this.team.members[st.name]) activeNodes.add(st.name);
+		}
+		for (const job of this.pending.values()) {
+			if (this.team.members[job.target]) activeNodes.add(job.target);
+		}
+		for (const [target, count] of this.talkDeliveriesInFlight) {
+			if (count > 0 && (target === "boss" || this.team.members[target])) activeNodes.add(target);
+		}
+		for (const name of Object.keys(this.team.members)) {
+			if (this.followUpBatcher.has(name)) activeNodes.add(name);
+		}
+
+		const edges = new Map<string, string[]>();
+		const priority = new Map<string, number>();
+		for (const owner of waiters) {
+			priority.set(owner, owner === "boss" ? 3 : this.team.members[owner]?.role === "manager" ? 2 : 1);
+			const targets = new Set<string>();
+			const barrier = this.waitBarriers.get(owner);
+			if (barrier && barrier.remaining.size > 0) {
+				for (const taskId of barrier.remaining) {
+					const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
+					if (target && (target === "boss" || this.team.members[target])) targets.add(target);
+				}
+			}
+			for (const job of this.pending.values()) {
+				const jobOwner = job.assigner || "boss";
+				if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
+			}
+			const replyTargets = this.awaitingReplyTargets.get(owner);
+			if (replyTargets) {
+				for (const target of replyTargets) {
+					if (target === "boss" || this.team.members[target]) targets.add(target);
+				}
+			}
+			if (owner === "boss" && targets.size === 0) {
+				for (const st of this.tracker.all()) {
+					if ((st.state === "running" || st.state === "waiting") && this.team.members[st.name]) {
+						targets.add(st.name);
+					}
+				}
+			}
+			edges.set(owner, [...targets]);
+		}
+
+		const stalls = detectWaitStalls({ waiters, activeNodes, edges, priority });
+		for (const stall of stalls) {
+			const target = stall.kind === "deadlock" ? stall.breaker : stall.waiter;
+			if (this.wakingWaiters.has(target)) continue;
+			if (target !== "boss" && (this.stoppingMembers.has(target) || this.pausedTarget(target))) continue;
+			this.wakingWaiters.add(target);
+
+			const buffered = this.waitBarriers.release(target, "interrupted")?.text;
+			let notice: string;
+			if (stall.kind === "deadlock") {
+				const chain = stall.cycle.map((n) => (n === "boss" ? "boss" : this.codenameOf(n))).join(" → ");
+				notice = `[steward 死锁告警] 检测到循环等待（${chain}），各方均处于 waiting 态不会自动推进，已提前唤醒你打破死锁，请直接决策、回复或推进任务。`;
+			} else {
+				notice = "[steward 等待结束] 你等待的目标任务或对话对象当前均已不在途（已结束或空闲，不会再有回执到达），已提前唤醒你，请核对当前状态并继续。";
+			}
+			const payload = buffered ? `${notice}\n\n${buffered}` : notice;
+			if (target === "boss") {
+				this.delivery.deliverBossDirect(payload, true);
+			} else {
+				this.delivery.deliverMemberDirect(target, payload, {
+					from: "steward",
+					department: this.team.members[target]?.department,
+				});
+			}
+		}
 	}
 
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
@@ -2470,6 +2633,12 @@ export class StewardRuntime {
 				for (const [, job] of this.pending) {
 					const jobOwner = job.assigner || "boss";
 					if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
+				}
+			}
+			const replyTargets = this.awaitingReplyTargets.get(owner);
+			if (replyTargets) {
+				for (const target of replyTargets) {
+					if (target === "boss" || this.team.members[target]) targets.add(target);
 				}
 			}
 			if (targets.size === 0 && owner === "boss") {

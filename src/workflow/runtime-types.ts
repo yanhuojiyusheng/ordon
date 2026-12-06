@@ -305,4 +305,10 @@ export interface RuntimeHost {
 	handoverWaitBarrier(owner: string, department: string | undefined): void;
 	deliverHandover(department: string): Promise<number>;
 	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">): void;
+	/** 记录 `from` 向 `target` 发出了等待回复的对话/阻塞上报，同时解除 `target` 对 `from` 的等待期待。 */
+	noteAwaitingReply(from: string, target: string): void;
+	/** 标记对 `target` 的 `talk` 投递正在进行中，避免 IPC 窗口期被误判为孤立空等。 */
+	markTalkDeliveryInFlight(target: string, active: boolean): void;
+	/** 检查当前等待图中的死锁环与孤立空等，并即时唤醒打破；`justWoken` 里的节点刚被唤醒，跳过防重发。 */
+	checkWaitStalls(justWoken?: ReadonlySet<string>): void;
 }

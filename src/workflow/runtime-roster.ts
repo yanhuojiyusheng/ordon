@@ -987,6 +987,7 @@ export class RosterController {
 			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
 			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
+			this.host.checkWaitStalls();
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			// 回交身份给调用方去摘暂停快照：调用方不能自己 `locate` 猜 —— 这里用的是 `reload()` 之后、
@@ -1105,6 +1106,7 @@ export class RosterController {
 			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
 			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
+			this.host.checkWaitStalls();
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
 			// 同 fire：回交身份给调用方去摘暂停快照。三是「停活前那一份花名册上真正下手的几位」，

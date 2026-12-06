@@ -566,6 +566,9 @@ export class DeliveryController {
 				: isProgress
 					? `[progress from ${from}]${taskTag} (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中${criticalNote})`
 					: `[reply from ${from}]${taskTag} (${escalate ? "越级上报" : "上报给 boss"}${criticalNote})`;
+			if (!isProgress && !isDone) {
+				this.host.noteAwaitingReply(sender.name, "boss");
+			}
 			this.announceToBoss(`${header}\n${event.text}${doneHint}${unregisteredNote}`, urgent, {
 				...(event.taskId ? { taskId: event.taskId } : {}),
 				// 只有「确属该工单」且登记真落盘的完工回执才收口屏障：未登记按原模式直投，门闩保留。
@@ -617,6 +620,9 @@ export class DeliveryController {
 			...(event.taskId ? { taskId: event.taskId } : {}),
 			text: fullText,
 		};
+		if (!isProgress && !isDone) {
+			this.host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
+		}
 		if (recipient && !this.host.pausedTarget(recipient.name)) {
 			// 只有「非紧急且不结单」的常规进展才走部长的 follow-up 批量器（既有语义）。
 			// 完工回执（done）必须先进 intercept：屏障在场时缓冲/聚合，无屏障时拦截返回 pass，照原路直投。

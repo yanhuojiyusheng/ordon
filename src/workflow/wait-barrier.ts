@@ -254,3 +254,87 @@ export class WaitBarrierManager {
 		this.barriers.clear();
 	}
 }
+
+export interface WaitGraphSnapshot {
+	/** 当前处于 waiting 状态的全部节点（`"boss"` 或成员名）。 */
+	waiters: ReadonlySet<string>;
+	/** 当前处于活跃运行态（running、存在 pending 任务或正在投递 talk）的节点。 */
+	activeNodes: ReadonlySet<string>;
+	/** 每个 waiting 节点所等待的目标节点列表。 */
+	edges: ReadonlyMap<string, ReadonlyArray<string>>;
+	/** 节点优先级（死锁环中选出优先唤醒者：数字越大越优先，如 boss=3, manager=2, 其他=1）。 */
+	priority?: ReadonlyMap<string, number>;
+}
+
+export type WaitStall =
+	| { kind: "deadlock"; cycle: string[]; breaker: string }
+	| { kind: "orphan"; waiter: string };
+
+/**
+ * 纯函数检查当前等待有向图中的两类停滞：
+ * 1. `deadlock`：全部节点处于 `waiting` 的循环依赖环（如 `A -> B -> A`），挑选优先级最高者作为 `breaker` 唤醒；
+ * 2. `orphan`：某个 `waiting` 节点既无活跃目标（`activeNodes`），也没有指向其它仍有望推进的 `waiting` 节点
+ *    （即其依赖目标均已回 `idle`/离职，且不属于已被死锁检测覆盖的环）。
+ *
+ * 链式等待（如 `boss(waiting) -> m1(waiting) -> w1(idle)`）只唤醒末端的 `m1`，避免无谓同时唤醒整条链。
+ */
+export function detectWaitStalls(snapshot: WaitGraphSnapshot): WaitStall[] {
+	const { waiters, activeNodes, edges, priority } = snapshot;
+	if (waiters.size === 0) return [];
+
+	const stalls: WaitStall[] = [];
+	const inDeadlock = new Set<string>();
+	const color = new Map<string, 0 | 1 | 2>(); // 0=未访问, 1=在栈中, 2=已完成
+	const stack: string[] = [];
+	const seenCycleKeys = new Set<string>();
+
+	const dfs = (node: string): void => {
+		color.set(node, 1);
+		stack.push(node);
+		for (const next of edges.get(node) ?? []) {
+			if (!waiters.has(next)) continue;
+			const c = color.get(next) ?? 0;
+			if (c === 1) {
+				const idx = stack.indexOf(next);
+				if (idx >= 0) {
+					const ring = stack.slice(idx);
+					const key = [...ring].sort().join("\0");
+					if (!seenCycleKeys.has(key)) {
+						seenCycleKeys.add(key);
+						let breaker = ring[0]!;
+						let bestPri = priority?.get(breaker) ?? 0;
+						for (let i = 1; i < ring.length; i += 1) {
+							const cand = ring[i]!;
+							const pri = priority?.get(cand) ?? 0;
+							if (pri > bestPri) {
+								bestPri = pri;
+								breaker = cand;
+							}
+						}
+						for (const member of ring) inDeadlock.add(member);
+						stalls.push({ kind: "deadlock", cycle: [...ring, ring[0]!], breaker });
+					}
+				}
+				continue;
+			}
+			if (c === 0) dfs(next);
+		}
+		stack.pop();
+		color.set(node, 2);
+	};
+
+	for (const waiter of waiters) {
+		if ((color.get(waiter) ?? 0) === 0) dfs(waiter);
+	}
+
+	for (const waiter of waiters) {
+		if (inDeadlock.has(waiter)) continue;
+		const targets = edges.get(waiter) ?? [];
+		const hasLiveDependency = targets.some((target) => target !== waiter && (activeNodes.has(target) || waiters.has(target)));
+		if (!hasLiveDependency) {
+			stalls.push({ kind: "orphan", waiter });
+		}
+	}
+
+	return stalls;
+}
