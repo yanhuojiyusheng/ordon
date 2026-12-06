@@ -316,12 +316,20 @@ function compactTaskHistoryLocked(paths: StewardPaths): void {
 	renameSync(tmp, paths.taskHistory);
 }
 
-function readHistoryFile(filePath: string): TaskHistoryRecord[] {
+/**
+ * 读取单个历史文件。
+ *
+ * - 文件不存在（含旧位置未迁移）：返回空数组，属于正常情况；
+ * - `strict: true` 时读失败**抛出**，供结单守卫拒绝 fail-open（EISDIR/EACCES 等不能静默当成「没有历史」）；
+ * - 默认宽松模式供展示路径使用，读失败退回空数组，不打断 TUI。
+ */
+function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] {
 	if (!existsSync(filePath)) return [];
 	let raw = "";
 	try {
 		raw = readFileSync(filePath, "utf8");
-	} catch {
+	} catch (error) {
+		if (strict) throw error;
 		return [];
 	}
 	const out: TaskHistoryRecord[] = [];
@@ -332,11 +340,11 @@ function readHistoryFile(filePath: string): TaskHistoryRecord[] {
 	return out;
 }
 
-/** 读取两处历史文件的全部行（旧位置在前、当前文件在后，保持旧 → 新顺序）。 */
-function readAllHistoryRows(paths: Pick<StewardPaths, "root" | "taskHistory">): TaskHistoryRecord[] {
+/** 读取两处历史文件的全部行（旧位置在前、当前文件在后，保持旧 → 新顺序；`strict` 透传给单文件读取）。 */
+function readAllHistoryRows(paths: Pick<StewardPaths, "root" | "taskHistory">, strict = false): TaskHistoryRecord[] {
 	const legacy = legacyLogFile(paths, "task-history.jsonl");
-	const legacyRows = legacy !== paths.taskHistory ? readHistoryFile(legacy) : [];
-	const currentRows = readHistoryFile(paths.taskHistory);
+	const legacyRows = legacy !== paths.taskHistory ? readHistoryFile(legacy, strict) : [];
+	const currentRows = readHistoryFile(paths.taskHistory, strict);
 	return legacyRows.length > 0 ? [...legacyRows, ...currentRows] : currentRows;
 }
 
@@ -354,7 +362,9 @@ export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory"
  * 「找不到指定的父任务」，`rootTaskId` 也会推成中间单而不是根。
  */
 export function readTaskHistoryAll(paths: Pick<StewardPaths, "root" | "taskHistory">): TaskHistoryRecord[] {
-	return readAllHistoryRows(paths);
+	// 严格模式：读失败（EISDIR/EACCES…）抛出而不是静默当空历史。结单守卫与父链回溯依赖这里，
+	// 静默退化成「历史里没有这条父单」会把仍在途的孙单漏判成非后代，进而 fail-open 放行结单。
+	return readAllHistoryRows(paths, true);
 }
 
 /**

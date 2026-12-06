@@ -1461,6 +1461,9 @@ export class TaskController {
 			// 中间层工单若已被取消或提前结单（移出 tasks.json 进入 task-history.jsonl），
 			// 仅查 allOpen 会导致父链在中间断裂、放跑仍在途的孙单；按需懒加载历史父链兜住多层任务树。
 			let historyParentById: Map<string, string> | undefined;
+			// 历史读失败不能静默退化为「只查活账本」：父链在历史里的在途孙单会被漏判成非后代，
+			// finish_task 随后 fail-open 放行（实测历史文件被目录占位时孙单仍 active 却返回 ok:true）。
+			let historyReadError: unknown;
 			const lookupParentId = (id: string): string | undefined => {
 				const openParent = allOpen.get(id)?.parentTaskId?.trim();
 				if (openParent) return openParent;
@@ -1472,8 +1475,9 @@ export class TaskController {
 							const p = h.parentTaskId?.trim();
 							if (p) historyParentById.set(h.taskId, p);
 						}
-					} catch {
-						// 历史读取失败时退化为仅按活账本判定。
+					} catch (error) {
+						historyReadError = error;
+						return undefined;
 					}
 				}
 				return historyParentById.get(id);
@@ -1483,7 +1487,8 @@ export class TaskController {
 				// 兄弟部长 AB-BA 互派场景（如 A 派单给 B，B 反向给 A 派复测单）：
 				// 落在调用者自己身上的反向子单不得反过来卡死调用者结单，避免无解死锁。
 				if (actor !== "boss" && rec.target === actor) return false;
-				if (liveTarget === "boss" && rec.rootTaskId === cleanId) return true;
+				// rootTaskId 短路不限于 boss 根单：成员名下的根单同样可能挂着只带 rootTaskId 的旧账本孙单。
+				if (rec.rootTaskId === cleanId) return true;
 				let cursor = rec.parentTaskId?.trim();
 				const seen = new Set<string>([rec.taskId]);
 				while (cursor && !seen.has(cursor)) {
@@ -1504,6 +1509,10 @@ export class TaskController {
 				return false;
 			};
 			const openDescendants = [...allOpen.values()].filter(isDescendant);
+			if (historyReadError) {
+				const detail = historyReadError instanceof Error ? historyReadError.message : String(historyReadError);
+				return `无法读取任务历史（${this.host.paths.taskHistory}：${detail}），为免放跑在途子单，暂不能结单；请修复该文件后重试。`;
+			}
 			if (openDescendants.length === 0) return undefined;
 			const describe = (r: AssignedTaskRecord): string => {
 				const m = this.host.team.members[r.target];

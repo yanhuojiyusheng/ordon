@@ -5784,6 +5784,63 @@ await check("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复�
 });
 
 await check(
+	"task-model/ancestry-guard-readfail：历史读失败不得放行结单、rootTaskId 短路不再限定 boss 根单",
+	async () => {
+		const buildTree = async (prefix) => {
+			const dir = mkdtempSync(join(tmpdir(), prefix));
+			const { paths } = buildSampleTeam(dir);
+			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+			rt.pool.runTask = async () => ({ status: "done", text: "结论：子单交付完成" });
+			rt.pool.insert = async () => "";
+			rt.pool.say = async () => {};
+			rt.pool.setContext = async () => {};
+			return { dir, paths, rt };
+		};
+		// 场景 1：父链只在历史里，历史文件被目录占位（EISDIR）⇒ 结单必须失败而不是 ok:true
+		const a = await buildTree("steward-readfail-eisdir-");
+		try {
+			await a.rt.createTask("boss", "根任务：读失败守卫");
+			const m1 = await a.rt.createTask("m_rev", "顶层单：审查部收口", "boss");
+			const m2 = await a.rt.createTask("m_fix", "中间单：修复部实现", "m_rev");
+			await a.rt.settlePending(3000);
+			const m2Fin = await a.rt.finishTask("m_rev", m2.taskId, { outcome: "done", summary: "中间单已完成" });
+			assert(m2Fin.ok, `中间单应能正常结单：${m2Fin.message}`);
+			const c = await a.rt.createTask("w1", "孙单：回归复测", "m_fix", undefined, { parentTaskId: m2.taskId });
+			await a.rt.settlePending(3000);
+			rmSync(a.paths.taskHistory, { force: true });
+			mkdirSync(a.paths.taskHistory, { recursive: true });
+			writeFileSync(join(a.paths.taskHistory, "sentinel"), "x");
+			const fin = await a.rt.finishTask("boss", m1.taskId, { outcome: "done", summary: "顶层单收口" });
+			assert(!fin.ok, `历史读失败时结单必须被拒绝：${JSON.stringify(fin)}`);
+			assert(String(fin.message).includes("任务历史"), `读失败回执必须点明历史读取问题：${fin.message}`);
+			assert(a.rt.assignedTasks.has(c.taskId), "读失败被拦后孙单必须仍在活账本里（不得误判结清）");
+		} finally {
+			a.rt.stop();
+			rmSync(a.dir, { recursive: true, force: true });
+		}
+		// 场景 2：非 boss 根的成员单，孙单只带 rootTaskId（旧账本无 parentTaskId）也必须拦住
+		const b = await buildTree("steward-rootid-member-");
+		try {
+			const t = await b.rt.createTask("w1", "成员根单", "boss");
+			const y = await b.rt.createTask("w1", "成员孙单", "m_fix");
+			await b.rt.settlePending(3000);
+			const ledger = JSON.parse(readFileSync(b.paths.tasks, "utf8"));
+			const row = ledger.tasks.find((item) => item.taskId === y.taskId);
+			assert(row, "夹具记账里应能找到成员孙单");
+			delete row.parentTaskId;
+			row.rootTaskId = t.taskId;
+			writeFileSync(b.paths.tasks, JSON.stringify(ledger), "utf8");
+			const fin = await b.rt.finishTask("boss", t.taskId, { outcome: "done", summary: "成员根单收口" });
+			assert(!fin.ok, `带 rootTaskId 的在途孙单必须拦住成员根单结单：${JSON.stringify(fin)}`);
+			assert(b.rt.assignedTasks.has(y.taskId), "拦结单后孙单必须仍在活账本里");
+		} finally {
+			b.rt.stop();
+			rmSync(b.dir, { recursive: true, force: true });
+		}
+	},
+);
+
+await check(
 	"task-model/task-lineage-history-all：>200 条历史时显式挂旧父单成功、root 沿历史链推导、跨人父单仍被拒",
 	async () => {
 		const { appendTaskHistory, readTaskHistory } = await load("workflow/task-history.js");
