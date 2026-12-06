@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
 	DEFAULT_TEAM,
 	LEGACY_STEWARD_DIR,
@@ -778,7 +778,7 @@ export interface BrokenSymlinkInfo {
 export function findBrokenNodeModulesSymlinks(
 	nodeModulesDir: string,
 	limit = 5,
-	options: { includeTopLevel?: boolean } = {},
+	options: { includeTopLevel?: boolean; includeBin?: boolean } = {},
 ): { total: number; samples: BrokenSymlinkInfo[] } {
 	let total = 0;
 	const samples: BrokenSymlinkInfo[] = [];
@@ -819,21 +819,90 @@ export function findBrokenNodeModulesSymlinks(
 		}
 	};
 	if (options.includeTopLevel !== false) inspectDir(nodeModulesDir, true);
-	inspectDir(join(nodeModulesDir, ".bin"), false);
+	if (options.includeBin !== false) inspectDir(join(nodeModulesDir, ".bin"), false);
 	inspectDir(join(nodeModulesDir, ".pnpm", "node_modules"), true);
 	return { total, samples };
 }
 
-export function projectWorktreeNodeModules(repo: string, checkoutPath: string): boolean {
-	const srcNm = join(repo, "node_modules");
-	const dstNm = join(checkoutPath, "node_modules");
+/**
+ * 跳过包管理器内部状态文件与虚拟存储，但保留 `.prisma`、`.nuxt`、`.vite`、`.cache` 等
+ * 代码生成/构建运行时点号目录。
+ */
+function isPackageManagerDotEntry(name: string): boolean {
+	if (!name.startsWith(".")) return false;
+	return /^(?:\.pnpm(?:-|$|\.)|\.modules\.yaml$|\.package-lock\.json$|\.yarn(?:-|$|\.)|\.npm(?:-|$|\.)|\.bun(?:-|$|\.)|\.DS_Store$|\.ignored_)/i.test(name);
+}
+
+/**
+ * 解析投影条目目标：
+ * - 若条目在主仓已断链，返回 `undefined`（单条跳过，不连累整仓投影）；
+ * - 若条目真实路径落入主仓源码树（且不在任何 `node_modules` 下），视为 Monorepo `workspace:*` 内部包，
+ *   重映射到当前 worktree 对应路径，避免隔离测试静默读取主仓旧源码；
+ * - 其余外部依赖直接指向主仓条目。
+ */
+function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal: string): string | undefined {
+	if (!existsSync(srcEntry)) return undefined;
+	try {
+		const targetReal = realpathSync(srcEntry);
+		const rel = relative(repoReal, targetReal);
+		if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+			const segments = rel.split(/[\\/]+/);
+			if (!segments.includes("node_modules")) {
+				const wtTarget = join(checkoutReal, rel);
+				return existsSync(wtTarget) ? wtTarget : undefined;
+			}
+		}
+	} catch {
+		// realpath 不可解析时退回原条目（前面已通过 existsSync）。
+	}
+	return srcEntry;
+}
+
+/** 投影 `.bin` 条目：Windows `.cmd`/`.ps1` shim 优先复制以保 `%dp0%` 相对解析，其余走软链并支持 workspace 重定向。 */
+function projectBinEntry(srcBin: string, dstBin: string, binName: string, repoReal: string, checkoutReal: string): boolean {
+	const resolved = resolveProjectedTarget(srcBin, repoReal, checkoutReal);
+	if (!resolved) return false;
+	if (process.platform === "win32" && /\.(?:cmd|ps1|bat)$/i.test(binName)) {
+		try {
+			if (statSync(resolved).isFile()) {
+				copyFileSync(resolved, dstBin);
+				return true;
+			}
+		} catch {
+			// 回退软链。
+		}
+	}
+	if (createSafeSymlink(resolved, dstBin)) return true;
+	// Windows 非开发者模式无法创建文件软链时，对小可执行 shim 退回复制。
+	if (process.platform === "win32") {
+		try {
+			if (statSync(resolved).isFile()) {
+				copyFileSync(resolved, dstBin);
+				return true;
+			}
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+function projectSingleNodeModulesDir(
+	srcNm: string,
+	dstNm: string,
+	repoReal: string,
+	checkoutReal: string,
+	checkoutPath: string,
+	gitIgnorePath: string,
+): boolean {
 	try {
 		if (!statSync(srcNm).isDirectory()) return false;
 	} catch {
 		return false;
 	}
-	// 主仓 .pnpm/node_modules 或 .bin 存在悬空软链时拒绝静默投影破损依赖树（顶层孤立断链由下方逐条 existsSync 跳过）。
-	if (findBrokenNodeModulesSymlinks(srcNm, 1, { includeTopLevel: false }).total > 0) return false;
+	// 主仓 `.pnpm/node_modules` 存在悬空软链时拒绝静默投影破损依赖树；
+	// 顶层与 `.bin` 里的孤立断链由下方逐条跳过，不再一断全弃。
+	if (findBrokenNodeModulesSymlinks(srcNm, 1, { includeTopLevel: false, includeBin: false }).total > 0) return false;
 	try {
 		lstatSync(dstNm);
 		// 目标已存在（真实目录或已有软链）：原样保留，绝不覆写。
@@ -842,7 +911,7 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 		if ((error as { code?: string }).code !== "ENOENT") return false;
 	}
 	// 必须带尾斜杠：目录尚未落盘时，`node_modules/` 同时匹配 `.gitignore` 中的 `node_modules/` 与 `node_modules`。
-	if (!git(checkoutPath, ["check-ignore", "-q", "node_modules/"]).ok) return false;
+	if (!git(checkoutPath, ["check-ignore", "-q", gitIgnorePath]).ok) return false;
 
 	let created = false;
 	let linked = 0;
@@ -852,10 +921,7 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 		created = true;
 		for (const entry of entries) {
 			const name = entry.name;
-			// 跳过所有点开头包管理器元数据与虚拟存储（`.pnpm`、`.modules.yaml`、`.pnpm-workspace-state-v1.json` 等），仅保留 `.bin`。
-			if (name.startsWith(".") && name !== ".bin") continue;
 			const srcEntry = join(srcNm, name);
-			if (!existsSync(srcEntry)) continue;
 			if (name === ".bin") {
 				try {
 					if (!statSync(srcEntry).isDirectory()) continue;
@@ -866,12 +932,25 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 				mkdirSync(dstBin, { recursive: true });
 				for (const binName of readdirSync(srcEntry)) {
 					const srcBin = join(srcEntry, binName);
-					if (!existsSync(srcBin)) continue;
-					if (createSafeSymlink(srcBin, join(dstBin, binName))) linked++;
+					if (projectBinEntry(srcBin, join(dstBin, binName), binName, repoReal, checkoutReal)) linked++;
 				}
 				continue;
 			}
-			// `@scope` 建为真实目录后逐包软链，防止针对作用域内条目的写入穿透到主仓。
+			if (name.startsWith(".")) {
+				// 跳过包管理器元数据与虚拟存储；其余真实点号目录（如 `.prisma`、`.nuxt`、`.vite`）按需投影。
+				if (isPackageManagerDotEntry(name)) continue;
+				let isDotDir = false;
+				try {
+					isDotDir = statSync(srcEntry).isDirectory();
+				} catch {
+					continue;
+				}
+				if (!isDotDir) continue;
+				const target = resolveProjectedTarget(srcEntry, repoReal, checkoutReal);
+				if (target && createSafeSymlink(target, join(dstNm, name))) linked++;
+				continue;
+			}
+			// `@scope` 建为真实目录后逐包软链，防止针对作用域内条目的写入穿透到主仓，同时支持 workspace 内部包重定向。
 			if (name.startsWith("@")) {
 				let isScopeDir = false;
 				try {
@@ -882,16 +961,28 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 				if (isScopeDir) {
 					const dstScope = join(dstNm, name);
 					mkdirSync(dstScope, { recursive: true });
+					let scopeLinked = 0;
 					for (const subName of readdirSync(srcEntry)) {
 						if (subName.startsWith(".")) continue;
 						const srcSub = join(srcEntry, subName);
-						if (!existsSync(srcSub)) continue;
-						if (createSafeSymlink(srcSub, join(dstScope, subName))) linked++;
+						const target = resolveProjectedTarget(srcSub, repoReal, checkoutReal);
+						if (target && createSafeSymlink(target, join(dstScope, subName))) {
+							linked++;
+							scopeLinked++;
+						}
+					}
+					if (scopeLinked === 0) {
+						try {
+							rmSync(dstScope, { recursive: true, force: true });
+						} catch {
+							// 清理空 scope 目录失败不影响主流程。
+						}
 					}
 					continue;
 				}
 			}
-			if (createSafeSymlink(srcEntry, join(dstNm, name))) linked++;
+			const target = resolveProjectedTarget(srcEntry, repoReal, checkoutReal);
+			if (target && createSafeSymlink(target, join(dstNm, name))) linked++;
 		}
 		if (linked === 0) {
 			rmSync(dstNm, { recursive: true, force: true });
@@ -908,6 +999,82 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 		}
 		return false;
 	}
+}
+
+const WORKSPACE_SCAN_SKIP = new Set([
+	"node_modules",
+	".git",
+	".pi",
+	".steward",
+	"dist",
+	"build",
+	"out",
+	"coverage",
+	"tmp",
+	"temp",
+]);
+
+/** 发现 Monorepo 中自带 `node_modules` 的子包相对目录（最多扫描 2 层且上限 64 个，保持建树极速）。 */
+function discoverWorkspaceNodeModulesRelDirs(repo: string): string[] {
+	const found: string[] = [];
+	const walk = (relDir: string, depth: number): void => {
+		if (found.length >= 64 || depth > 2) return;
+		const abs = relDir ? join(repo, relDir) : repo;
+		let entries;
+		try {
+			entries = readdirSync(abs, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (found.length >= 64) return;
+			if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+			if (entry.name.startsWith(".") || WORKSPACE_SCAN_SKIP.has(entry.name)) continue;
+			const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+			const childAbs = join(repo, childRel);
+			if (existsSync(join(childAbs, "package.json")) && existsSync(join(childAbs, "node_modules"))) {
+				found.push(childRel);
+				continue;
+			}
+			if (depth < 2) walk(childRel, depth + 1);
+		}
+	};
+	walk("", 1);
+	return found;
+}
+
+export function projectWorktreeNodeModules(repo: string, checkoutPath: string): boolean {
+	let repoReal: string;
+	let checkoutReal: string;
+	try {
+		repoReal = realpathSync(repo);
+		checkoutReal = realpathSync(checkoutPath);
+	} catch {
+		repoReal = resolve(repo);
+		checkoutReal = resolve(checkoutPath);
+	}
+	let projected = projectSingleNodeModulesDir(
+		join(repo, "node_modules"),
+		join(checkoutPath, "node_modules"),
+		repoReal,
+		checkoutReal,
+		checkoutPath,
+		"node_modules/",
+	);
+	for (const relPkg of discoverWorkspaceNodeModulesRelDirs(repo)) {
+		const wtPkgDir = join(checkoutPath, relPkg);
+		if (!existsSync(wtPkgDir)) continue;
+		const subProjected = projectSingleNodeModulesDir(
+			join(repo, relPkg, "node_modules"),
+			join(wtPkgDir, "node_modules"),
+			repoReal,
+			checkoutReal,
+			checkoutPath,
+			`${relPkg}/node_modules/`,
+		);
+		if (subProjected) projected = true;
+	}
+	return projected;
 }
 
 /** 建一份隔离 checkout，记录实际起点。已有目录/登记时直接拒绝；add 失败时回滚半成品。 */

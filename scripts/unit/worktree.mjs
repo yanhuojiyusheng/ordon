@@ -4038,3 +4038,80 @@ await check("worktree：主目录停在 MERGE_HEAD 冲突态时拒绝新单写�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree：node_modules 投影重定向 workspace 内部包、保留生成点目录、投影子包依赖且逐条跳过 .bin 断链", () => {
+	const dir = freshRepo("wt-nm-monorepo");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
+		mkdirSync(join(dir, "packages/core"), { recursive: true });
+		mkdirSync(join(dir, "packages/app"), { recursive: true });
+		writeFileSync(join(dir, "packages/core/package.json"), JSON.stringify({ name: "@mono/core", version: "1.0.0" }));
+		writeFileSync(join(dir, "packages/core/index.js"), "export const ver = 'main-v1';\n");
+		writeFileSync(join(dir, "packages/app/package.json"), JSON.stringify({ name: "@mono/app", version: "1.0.0" }));
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-q", "-m", "monorepo layout"], false);
+
+		const mainNm = join(dir, "node_modules");
+		const extPkg = join(mainNm, ".pnpm/ext@1.0.0/node_modules/ext");
+		mkdirSync(extPkg, { recursive: true });
+		writeFileSync(join(extPkg, "index.js"), "export const ext = 1;\n");
+		mkdirSync(join(mainNm, "@mono"), { recursive: true });
+		mkdirSync(join(mainNm, ".bin"), { recursive: true });
+		mkdirSync(join(mainNm, ".prisma/client"), { recursive: true });
+		writeFileSync(join(mainNm, ".prisma/client/index.js"), "export const prisma = true;\n");
+		writeFileSync(join(mainNm, ".package-lock.json"), "{}\n");
+		writeFileSync(join(mainNm, ".bin/good-cli"), "#!/bin/sh\necho ok\n");
+
+		const linkType = process.platform === "win32" ? "junction" : undefined;
+		symlinkSync(".pnpm/ext@1.0.0/node_modules/ext", join(mainNm, "ext"), linkType);
+		// workspace:* 内部包软链指向主仓 packages/core
+		symlinkSync("../../packages/core", join(mainNm, "@mono/core"), linkType);
+		// .bin 存在孤立断链：不能因此全盘放弃 node_modules 投影
+		symlinkSync("../missing-cli/bin.js", join(mainNm, ".bin/dead-cli"));
+
+		// 子包 packages/app 也有自己的 node_modules（含外部包与 workspace 内部包）
+		const appNm = join(dir, "packages/app/node_modules");
+		mkdirSync(join(appNm, "@mono"), { recursive: true });
+		symlinkSync("../../../node_modules/.pnpm/ext@1.0.0/node_modules/ext", join(appNm, "ext"), linkType);
+		symlinkSync("../../../../packages/core", join(appNm, "@mono/core"), linkType);
+		assert(existsSync(join(appNm, "@mono/core/index.js")), "前置：子包 workspace 软链应指向有效源码");
+
+		const created = wt.createWorktree({ root: dir, taskId: "t-mono-nm", owner: "w1", department: "core" });
+		try {
+			const wtNm = join(created.path, "node_modules");
+			// 1) .bin 孤立断链只跳过该条目，其余依赖与 .bin/good-cli 正常投影
+			assert(existsSync(join(wtNm, "ext/index.js")), "外部依赖应正常投影");
+			assert(existsSync(join(wtNm, ".bin/good-cli")), "有效 .bin 条目应正常投影");
+			let deadBinExists = true;
+			try {
+				lstatSync(join(wtNm, ".bin/dead-cli"));
+			} catch {
+				deadBinExists = false;
+			}
+			assert(!deadBinExists, "断链 .bin 条目应单独跳过");
+
+			// 2) 生成点目录 .prisma 保留，包管理器元数据 .package-lock.json 排除
+			assert(readFileSync(join(wtNm, ".prisma/client/index.js"), "utf8").includes("prisma = true"), "生成点目录 .prisma 应被投影");
+			assert(!existsSync(join(wtNm, ".package-lock.json")), "包管理器元数据 .package-lock.json 不应投影");
+
+			// 3) workspace:* 内部包必须重定向到 worktree 自己的 packages/core，而不是主仓旧源码
+			writeFileSync(join(created.path, "packages/core/index.js"), "export const ver = 'worktree-v2';\n");
+			assert(
+				readFileSync(join(wtNm, "@mono/core/index.js"), "utf8").includes("worktree-v2"),
+				"根 node_modules/@mono/core 必须指向 worktree 内修改后的源码",
+			);
+			assert(
+				readFileSync(join(created.path, "packages/app/node_modules/@mono/core/index.js"), "utf8").includes("worktree-v2"),
+				"子包 packages/app/node_modules/@mono/core 也必须指向 worktree 内修改后的源码",
+			);
+			assert(
+				readFileSync(join(dir, "packages/core/index.js"), "utf8").includes("main-v1"),
+				"主仓 packages/core 必须毫发无损",
+			);
+		} finally {
+			wt.removeWorktree(created, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

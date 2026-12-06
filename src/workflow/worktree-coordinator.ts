@@ -10,6 +10,7 @@ import {
 	acquireWorktreeLock,
 	createWorktree,
 	dirtyProjectFiles,
+	findBrokenNodeModulesSymlinks,
 	inspectWorktreeValidity,
 	loadWorktrees,
 	mergeStat,
@@ -104,15 +105,20 @@ export class WorktreeCoordinator {
 		try {
 			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
 			if (existing) projectWorktreeNodeModules(repo, existing.path);
-			let warning: string | undefined;
+			const warnings: string[] = [];
 			if (!existing) {
 				const dirty = dirtyProjectFiles(repo, 5);
 				if (dirty.ok && dirty.files.length > 0) {
 					const total = dirty.files.length + dirty.more;
 					const preview = dirty.files.join("、") + (dirty.more > 0 ? ` 等共 ${total} 个文件` : "");
-					warning = `注意：主目录有未提交改动（${preview}），任务 ${taskId} 的隔离 worktree 从 HEAD 切出，不包含这些未提交改动；如需基于这些改动开发请先提交。`;
+					warnings.push(`注意：主目录有未提交改动（${preview}），任务 ${taskId} 的隔离 worktree 从 HEAD 切出，不包含这些未提交改动；如需基于这些改动开发请先提交。`);
 				}
 			}
+			const brokenPnpm = findBrokenNodeModulesSymlinks(`${repo}/node_modules`, 1, { includeTopLevel: false, includeBin: false });
+			if (brokenPnpm.total > 0) {
+				warnings.push(`注意：主仓 node_modules/.pnpm 存在悬空软链，任务 ${taskId} 的隔离 worktree 未投影依赖目录；建议在主仓执行 pnpm install --frozen-lockfile 修复。`);
+			}
+			const warning = warnings.length > 0 ? warnings.join("\n") : undefined;
 			const ownerDept = team.members[target]?.department ?? "";
 			const record =
 				existing ??
