@@ -1070,13 +1070,13 @@ export default function (pi: ExtensionAPI) {
 				if (outcome?.skipped) return { skipped: true };
 				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
-				runtime?.setBossState("waiting");
+				// bossState 不在工具执行期内提前切 "waiting"（回合尚未结算，提前切换易被误判成 orphan 空等），
+				// 统一由下方 agent_settled 在回合真正结算后再切 "waiting"。
 				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			bossWait = { deadline: performance.now() + request.seconds * 1000 };
 			viewFeed.onBossWait(Date.now() + request.seconds * 1000);
-			runtime?.setBossState("waiting");
 			return undefined;
 		},
 		cancelBossWait,
@@ -1245,6 +1245,8 @@ export default function (pi: ExtensionAPI) {
 		// reload 带回来的重放条目已并在同一次 `flushFollowUps` 里，这里只有一条投递路径。
 		if (!event.aborted && runtime?.flushFollowUps("boss")) {
 			cancelBossWait();
+			runtime.releaseWaitBarrier("boss", "interrupted", true);
+			runtime.setBossState("idle");
 			return;
 		}
 		const wait = bossWait;

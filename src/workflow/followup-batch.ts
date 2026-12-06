@@ -39,15 +39,17 @@ export class FollowUpBatcher {
 	}
 
 	/**
-	 * 压入一条 follow-up；若达到阈值（≥ 5 条）则立即清空并返回合并后的注入载荷。
+	 * 压入一条 follow-up；`allowSteer` 为真（默认）且达到阈值（≥ 5 条）时立即清空并返回合并后的注入载荷；
+	 * 显式配置 `bossDelivery: "queue"` 时传 `allowSteer: false`，始终留在队列等回合结算统一投递。
 	 */
 	enqueue(
 		owner: string,
 		item: QueuedFollowUp,
+		options?: { allowSteer?: boolean },
 	): { action: "buffered"; count: number } | { action: "steer"; text: string; items: QueuedFollowUp[] } {
 		const list = this.queues.get(owner) ?? [];
 		list.push(item);
-		if (list.length >= this.threshold) {
+		if (options?.allowSteer !== false && list.length >= this.threshold) {
 			this.queues.delete(owner);
 			return { action: "steer", text: mergeFollowUpTexts(list), items: list };
 		}

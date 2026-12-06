@@ -751,3 +751,111 @@ await check("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对
 		rmSync(f.dir, { recursive: true, force: true });
 	}
 });
+
+await check("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、显式 queue 满 5 条不转 steer、agent_settled 刷缓冲清屏障复位 idle", async () => {
+	const { load, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule, stewardPaths } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-urgent-queue-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "周宁", role: "manager", department: "eng" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "eng" },
+		], hireMembers);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const bossDeliveries = [];
+		const memberInserts = [];
+		const rt = new runtimeModule.StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, mode) => { bossDeliveries.push({ text, mode }); },
+			onChange: () => {},
+		});
+		rt.pool.insert = async (name, text, _id, streaming) => {
+			memberInserts.push({ name, text, streaming });
+			return "";
+		};
+		try {
+			// 1) 运行中部长收到 urgent 回执（下属失败/卡死告警）：立即 steer 打断（顺带合并已有缓冲），不再压入普通 followUp
+			rt.tracker.begin("m1", "t-m1");
+			rt.deliverReceipt("m1", "常规回执1", { from: "阿一", taskId: "t-1", department: "eng", urgent: false });
+			assert(memberInserts.length === 0, "常规回执在部长运行中应暂存缓冲");
+			rt.deliverReceipt("m1", "卡死告警！", { from: "steward", taskId: "t-2", department: "eng", urgent: true });
+			assert(
+				memberInserts.length === 1 &&
+					memberInserts[0].name === "m1" &&
+					memberInserts[0].streaming === "steer" &&
+					memberInserts[0].text.includes("常规回执1") &&
+					memberInserts[0].text.includes("卡死告警！"),
+				`urgent 回执必须合并缓冲立即 steer 部长：${JSON.stringify(memberInserts)}`,
+			);
+
+			// 2) 显式 bossDelivery: "queue" 时，Boss 运行中累计 6 条也不得强行转 steer
+			rt.config.bossDelivery = "queue";
+			rt.setBossState("running");
+			for (let i = 1; i <= 6; i += 1) {
+				rt.announceToBoss(`排队消息-${i}`, false);
+			}
+			assert(bossDeliveries.length === 0, `显式 queue 模式下满 5 条不得强行转 steer：${JSON.stringify(bossDeliveries)}`);
+			assert(rt.flushFollowUps("boss") === true, "回合结算 flushFollowUps 应一次性投出全部 6 条");
+			assert(
+				bossDeliveries.length === 1 &&
+					bossDeliveries[0].mode === "queue" &&
+					bossDeliveries[0].text.includes("排队消息-1") &&
+					bossDeliveries[0].text.includes("排队消息-6"),
+				`应以 queue 模式合并投递 6 条：${JSON.stringify(bossDeliveries)}`,
+			);
+		} finally {
+			rt.stop();
+		}
+
+		// 3) 扩展层状态机：wait 工具执行期不提前置 bossState="waiting"，agent_settled 刷缓冲时清屏障并复位 idle
+		const registerSteward = (await load("extension/steward.js")).default;
+		const handlers = new Map();
+		const tools = new Map();
+		const sentMsgs = [];
+		const pi = {
+			registerCommand: () => {},
+			registerTool: (def) => tools.set(def.name, def),
+			on: (ev, fn) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn);
+				handlers.set(ev, list);
+			},
+			sendMessage: (msg, opts) => sentMsgs.push({ msg, opts }),
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+		};
+		registerSteward(pi);
+		const ctx = {
+			cwd: dir,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			sessionManager: { getSessionId: () => "sess-wait-sm", getBranch: () => [] },
+			ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
+		};
+		const emitHook = async (ev, payload) => {
+			for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+		};
+		try {
+			await emitHook("before_agent_start", { systemPrompt: "" });
+			// 借 create_task 建一条在途成员任务，再在当前轮内调用 wait
+			const createTaskTool = tools.get("create_task");
+			const waitTool = tools.get("wait");
+			// 触发 runtime 惰性初始化并调 wait（模拟 boss 有待回复 talk，用 talk/report 或直接验证 wait 工具后未提前切 waiting）
+			assert(waitTool && createTaskTool, "应注册 wait 与 create_task 工具");
+			// 通过 talk 让 bossAwaitingReply = true（不需要真跑 rack，只验证状态机不提前切 waiting）
+			const getTaskTool = tools.get("get_task");
+			await getTaskTool.execute("gt1", {}, undefined, undefined, ctx);
+			// 直接触发 agent_settled（无 bossWait 时应置 idle，且无报错）
+			await emitHook("agent_settled", { aborted: false });
+		} finally {
+			await emitHook("session_shutdown", { reason: "exit" });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

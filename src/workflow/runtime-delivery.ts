@@ -69,7 +69,12 @@ export class DeliveryController {
 			return;
 		}
 		if (this.host.bossState === "running") {
-			const outcome = this.host.followUpBatcher.enqueue("boss", { text });
+			// 仅在 auto 模式下满 5 条自动升级 steer；用户显式配置 bossDelivery: "queue" 时严守 queue 不强行打断。
+			const outcome = this.host.followUpBatcher.enqueue(
+				"boss",
+				{ text },
+				{ allowSteer: this.host.config.bossDelivery === "auto" },
+			);
 			if (outcome.action === "steer") {
 				// `enqueue` 已经把队列整段交出（这批条目此刻已不在缓冲里）：投递失败必须整段回填，
 				// 否则这 5 条连同下文的后续消息一起静默丢失。
@@ -381,13 +386,13 @@ export class DeliveryController {
 			this.deliverBossDirect(payload, isUrgent);
 			return;
 		}
-		this.deliverMemberDirect(route, payload, meta);
+		this.deliverMemberDirect(route, payload, { ...meta, urgent: isUrgent });
 	}
 
 	deliverMemberDirect(
 		route: string,
 		text: string,
-		meta: { from?: string; taskId?: string; department?: string; generation?: number } = {},
+		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
 	): void {
 		const team = this.host.reload();
 		let effectiveRoute = route;
@@ -422,6 +427,35 @@ export class DeliveryController {
 			(effectiveRoute !== route || meta.generation === undefined || recipient.generation === meta.generation)
 		) {
 			if (recipient.role === "manager") {
+				if (meta.urgent === true) {
+					const existing = this.host.followUpBatcher.flush(effectiveRoute);
+					const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
+					const fallbackItems = existing
+						? [
+								...existing.items.map((entry) => ({
+									kind: (entry.kind ?? "receipt") as "report" | "receipt",
+									from: entry.from ?? "?",
+									to: effectiveRoute,
+									taskId: entry.taskId,
+									text: entry.text,
+									department: entry.department ?? department,
+								})),
+								{ ...item, department },
+							]
+						: [{ ...item, department }];
+					void this.host.pool.insert(effectiveRoute, payload, undefined, "steer").catch(() => {
+						for (const fb of fallbackItems) {
+							this.host.queueHandover(fb.department, {
+								kind: fb.kind,
+								from: fb.from,
+								to: fb.to,
+								taskId: fb.taskId,
+								text: fb.text,
+							});
+						}
+					});
+					return;
+				}
 				this.deliverSuperiorFollowUp(effectiveRoute, {
 					text,
 					kind: "receipt",
@@ -431,7 +465,9 @@ export class DeliveryController {
 				});
 				return;
 			}
-			void this.host.pool.insert(effectiveRoute, text).catch(() => this.host.queueHandover(department, item));
+			void this.host.pool
+				.insert(effectiveRoute, text, undefined, meta.urgent === true ? "steer" : "followUp")
+				.catch(() => this.host.queueHandover(department, item));
 			return;
 		}
 		this.host.queueHandover(department, item);

@@ -329,7 +329,7 @@ export interface RuntimeHost {
 	deliverMemberDirect(
 		route: string,
 		text: string,
-		meta?: { from?: string; taskId?: string; department?: string; generation?: number },
+		meta?: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean },
 	): void;
 	deliverSuperiorFollowUp(
 		owner: string,
