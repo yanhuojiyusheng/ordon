@@ -514,3 +514,70 @@ await check("rack-routing：编译版 rack 在发行版 Node 上继续成功 hel
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("rack-routing：盘中崩溃（crash:true）自动自愈重跑 1 次，普通失败不重试，release-dir 超时强杀僵死 rack", async () => {
+	const { load, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule, stewardPaths } = await import("./lib/context.mjs");
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crash-retry-"));
+	markManagedTempDir(dir);
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "小满", role: "worker", department: "" }], hireMembers);
+		saveTeam(paths, team);
+
+		const rt = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		try {
+			// 1) 首轮返回 crash: true（模拟 rack 盘中崩溃）→ 必须自动重跑 1 次并成功（metrics 记录 retries=1）
+			let calls = 0;
+			rt.pool.runTask = async () => {
+				calls += 1;
+				if (calls === 1) return { status: "failed", text: "", error: "rack rack-1 exited (code=137)", crash: true };
+				return { status: "done", text: "结论：崩溃后自愈重跑成功" };
+			};
+			const t1 = await rt.createTask("w1", "验证崩溃自愈重跑", "boss");
+			await rt.settlePending(3000);
+			assert(calls === 2, `rack 崩溃（crash:true）必须触发一次自动重跑，实际调用 ${calls} 次`);
+			const m1 = readTaskMetrics(paths).find((m) => m.taskId === t1.taskId);
+			assert(m1 && m1.status === "done" && m1.retries === 1, `指标应记录 done + retries=1：${JSON.stringify(m1)}`);
+
+			// 2) 非崩溃失败（普通超时/模型错误，无 crash:true）不误触发重跑（retries=0）
+			let normalCalls = 0;
+			rt.pool.runTask = async () => {
+				normalCalls += 1;
+				return { status: "failed", text: "", error: "no settle (idle 120s)" };
+			};
+			const t2 = await rt.createTask("w1", "验证普通超时不重跑", "boss");
+			await rt.settlePending(3000);
+			assert(normalCalls === 1, `非崩溃失败不应自动重跑，实际调用 ${normalCalls} 次`);
+			const m2 = readTaskMetrics(paths).find((m) => m.taskId === t2.taskId);
+			assert(m2 && m2.status === "failed" && m2.retries === 0, `非崩溃失败应记 retries=0：${JSON.stringify(m2)}`);
+
+			// 3) RackPool.releaseMemberDir 遇 `timeout on release-dir` 时强杀僵死 rack 并返回 confirmed: true
+			const killed = [];
+			const fakeRack = {
+				name: "rack-hung",
+				isUp: true,
+				releaseDir: async () => { throw new Error("rack rack-hung: timeout on release-dir after 15s"); },
+				reportCrashBeforeDeath: (n) => { killed.push(n); fakeRack.isUp = false; },
+				forgetDir: () => {},
+				shutdown: async () => {},
+			};
+			rt.pool.racks.set("rack-hung", fakeRack);
+			rt.pool.memberRack.set("w1", "rack-hung");
+			rt.pool.memberDirs.set("w1", { cwd: "/tmp/wt-hung" });
+			const rel = await rt.pool.releaseMemberDir("w1", "/tmp/wt-hung");
+			assert(killed.includes("rack-hung"), "release-dir 超时必须强杀僵死 rack");
+			assert(rel?.confirmed === true, `强杀僵死 rack 后应返回 confirmed:true：${JSON.stringify(rel)}`);
+			assert(!rt.pool.memberDirs.has("w1"), "强杀后应清理 memberDirs 登记");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

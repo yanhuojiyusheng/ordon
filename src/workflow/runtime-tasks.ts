@@ -3606,6 +3606,7 @@ export class TaskController {
 			if (consumedTimeout && this.lastTimeoutByMember.get(target) === consumedTimeout) {
 				this.lastTimeoutByMember.delete(target);
 			}
+			let crashedOnFirstTry = false;
 			try {
 				outcome = await this.host.pool.runTask(
 					target,
@@ -3615,14 +3616,20 @@ export class TaskController {
 					this.host.config.maxTaskDurationMs,
 					taskStreaming,
 				);
+				if (outcome.status === "failed" && outcome.crash === true) {
+					crashedOnFirstTry = true;
+				}
 			} catch {
+				crashedOnFirstTry = true;
+			}
+			if (crashedOnFirstTry) {
 				if (!active()) {
 					if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 					return;
 				}
 				retries += 1;
 				this.host.tracker.markDead(target);
-				// 重试就是第二次真实投递：首轮异常期间别的前台完全可能把这一单结单/改派，所以再读一次。
+				// 重试就是第二次真实投递：首轮崩溃期间别的前台完全可能把这一单结单/改派，所以再读一次。
 				const beforeRetry = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 				if (beforeRetry) {
 					this.host.onWarning(`任务 ${taskId} 本轮未重跑：${beforeRetry}`);

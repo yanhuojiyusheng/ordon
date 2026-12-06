@@ -58,6 +58,8 @@ export interface TaskOutcome {
 	status: "done" | "unknown" | "failed";
 	text: string;
 	error?: string;
+	/** true 表示本次失败源于所属 rack 进程意外崩溃退出（非超时/业务错误），上层据此触发一次自愈重跑。 */
+	crash?: boolean;
 	/** 超时失败时在 abort 前捕获的脱敏现场，供回执、报告与下轮续跑提示使用。 */
 	timeoutContext?: TimeoutDiagnostic;
 }
@@ -227,11 +229,11 @@ export class RackProcess {
 	}
 
 	/** 惰性退出隔离目录：只释放隔离会话与 checkout 锁，不在主目录急切冷启（下次派活再按目标目录创建）。 */
-	async releaseDir(member: string): Promise<void> {
+	async releaseDir(member: string, timeoutMs = RELEASE_DIR_TIMEOUT_MS): Promise<void> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
 		if (this.spawned.has(member) && this.dirs.has(member)) {
-			await this.send({ type: "release-dir", name: member });
+			await this.send({ type: "release-dir", name: member }, timeoutMs);
 			this.spawned.delete(member);
 		}
 		this.dirs.delete(member);
@@ -936,7 +938,9 @@ export class RackProcess {
 	}
 }
 
-type PromptSettlement = { text?: string; error?: string; timedOut?: boolean; timeoutKind?: "idle" | "max" };
+type PromptSettlement = { text?: string; error?: string; crash?: boolean; timedOut?: boolean; timeoutKind?: "idle" | "max" };
+/** `release-dir` RPC 短超时（ms）：避免卡死工具未响应 `abort` 时按 900s 默认 RPC 超时锁死队列与 worktree 锁。 */
+const RELEASE_DIR_TIMEOUT_MS = 15_000;
 
 /** 成员还在持续推进工作的事件：每次收到都会刷新无活动超时计时器。 */
 const ACTIVITY_EVENTS = new Set([
@@ -1088,10 +1092,10 @@ export class RackPool implements Host {
 		});
 	}
 
-	/** 某个 rack 进程没了：只把它自己的活按失败结束（H4），别的 rack 不受影响。 */
+	/** 某个 rack 进程没了：只把它自己的活按崩溃失败结束（H4），别的 rack 不受影响。 */
 	private failWaiters(reason: string, rackName: string): void {
 		for (const waiter of this.promptWaiters.values()) {
-			if (waiter.rack === rackName) waiter.finish({ error: reason });
+			if (waiter.rack === rackName) waiter.finish({ error: reason, crash: true });
 		}
 	}
 
@@ -1101,9 +1105,13 @@ export class RackPool implements Host {
 	 * 带 `error` 的终态帧表示这一轮失败了（模型报错、会话崩了）——不能当成
 	 * 「跑完了但没说话」，否则报告里是新成功（报告 H4）。
 	 */
-	private releasePrompt(id: unknown, text: unknown, error?: unknown): void {
+	private releasePrompt(id: unknown, text: unknown, error?: unknown, crash = false): void {
 		if (typeof id !== "string") return;
-		this.promptWaiters.get(id)?.finish({ text: typeof text === "string" ? text : undefined, ...(typeof error === "string" ? { error } : {}) });
+		this.promptWaiters.get(id)?.finish({
+			text: typeof text === "string" ? text : undefined,
+			...(typeof error === "string" ? { error } : {}),
+			...(crash ? { crash: true } : {}),
+		});
 	}
 
 	/** 订阅成员事件（text_delta / tool_start / …），用于刷状态与面板。 */
@@ -1303,7 +1311,15 @@ export class RackPool implements Host {
 					forget();
 					return { confirmed: true };
 				}
-				return { confirmed: false, reason: (error as Error).message };
+				const msg = (error as Error).message;
+				// `release-dir` 15s 超时说明该 rack 里的后台工具已彻底僵死不响应 abort：
+				// 强杀僵死 rack 以立刻释放 OS checkout 锁，同 rack 其余在跑成员借 crash:true 自动重跑自愈。
+				if (/\btimeout on release-dir\b/i.test(msg)) {
+					rack.reportCrashBeforeDeath(rack.name);
+					forget();
+					return { confirmed: true };
+				}
+				return { confirmed: false, reason: msg };
 			}
 			this.memberDirs.delete(member);
 			return { confirmed: true };
@@ -1542,7 +1558,7 @@ export class RackPool implements Host {
 				await rack.send({ type: "prompt", name, text, streaming, promptId }, ackTimeoutMs);
 			} catch (error) {
 				// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
-				this.releasePrompt(promptId, undefined, (error as Error).message);
+				this.releasePrompt(promptId, undefined, (error as Error).message, !rack.isUp);
 			}
 		}
 		let settled: PromptSettlement;
@@ -1572,7 +1588,14 @@ export class RackPool implements Host {
 					: `no settle within ${Math.round(timeoutMs / 1000)}s`;
 			return { status: "failed", text: "", error, timeoutContext };
 		}
-		if (settled.error) return { status: "failed", text: "", error: settled.error };
+		if (settled.error) {
+			return {
+				status: "failed",
+				text: "",
+				error: settled.error,
+				...(settled.crash ? { crash: true } : {}),
+			};
+		}
 		// 答复由 rack 按「这条活投递之后」的消息区间切出来，不共用 getLastAssistantText()。
 		const answer = typeof settled.text === "string" ? settled.text : "";
 		if (answer.trim().length > 0) return { status: "done", text: answer };
