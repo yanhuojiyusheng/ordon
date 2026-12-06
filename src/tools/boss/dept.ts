@@ -29,6 +29,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 	return {
 		name: "dept",
 		label: "Dept",
+		exposure: "model-only",
 		description:
 			"组织架构调整工具：建部门/子部门（create）、将已有成员调入部门或调回直属（move）、更换/补任部门部长（lead）。调整后自动重绑受影响成员的角色与 [STEWARD ACTIVE] 编制块，并静默写入组织变更通知（不打断在途任务）。",
 		promptSnippet: "建部门/子部门、调整现有成员所属部门或换任部长（自动刷新成员编制并静默通知）。",

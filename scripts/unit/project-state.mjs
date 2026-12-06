@@ -111,28 +111,54 @@ await check("角色工具集：reviewer 没有写权限，planner 纯只读", ()
 await check("codemode：全角色含 codemode、控制流工具标 model-only、配置支持开关且面板能摘要代码首行", async () => {
 	const { load, statusModule } = await import("./lib/context.mjs");
 	const { pickConfig } = await load("project/config.js");
-	const { createWaitTool } = await load("tools/wait.js");
-	const { createPlanTool } = await load("tools/boss/plan.js");
-	const { createUpdateTaskTool } = await load("tools/boss/update-task.js");
-	const { createHireTool } = await load("tools/boss/hire.js");
-	const { createTalkTool: createBossTalkTool } = await load("tools/boss/talk.js");
-	const { createTalkTool: createMemberTalkTool } = await load("tools/member/talk.js");
+	const { registerBossTools } = await load("tools/boss/index.js");
+	const { createMemberTools } = await load("tools/member/index.js");
 	const { createMemberPlanTool } = await load("tools/member/plan.js");
-	const { createMemberUpdateTaskTool } = await load("tools/member/update-task.js");
+	const { rackSpawnEnv } = await load("rack/host.js");
 	for (const role of ["manager", "worker", "reviewer", "planner"]) {
 		assert(toolsForRole(role).includes("codemode"), `${role} 默认工具表应包含 codemode`);
 		assert(toolsForRole(role).includes("plan"), `${role} 默认工具表应包含 plan`);
 	}
 	assert(toolsForRole("manager").includes("update_task"), "manager 默认工具表应包含 update_task");
+	assert(toolsForRole("manager").includes("rework_task"), "manager 默认工具表应包含 rework_task");
 	assert(!toolsForRole("worker").includes("update_task"), "worker 不应持有 update_task");
-	assert(createWaitTool("boss", () => {}).exposure === "model-only", "wait 应标为 model-only");
-	const bossPlanTool = createPlanTool(() => {}, () => {});
-	assert(bossPlanTool.exposure === "model-only", "boss plan 应标为 model-only");
-	assert(!("taskId" in bossPlanTool.parameters.properties), "boss plan 极简双参不应暴露无用的 taskId");
-	assert(createUpdateTaskTool(() => {}).exposure === "model-only", "boss update_task 应标为 model-only");
-	assert(createHireTool(() => {}).exposure === "model-only", "hire 应标为 model-only");
-	assert(createBossTalkTool(() => {}).exposure === "model-only", "boss talk 应标为 model-only");
-	assert(createMemberTalkTool(1, "worker", "docs", () => true).exposure === "model-only", "member talk 应标为 model-only");
+	assert(!toolsForRole("worker").includes("rework_task"), "worker 不应持有 rework_task");
+
+	// 全量双侧 exposure 矩阵校验：控制流/审批/组织/破坏性/状态机一律 model-only，纯只读 get_task 放开给脚本批量查询。
+	const bossTools = new Map();
+	registerBossTools({ registerTool: (tool) => bossTools.set(tool.name, tool) }, () => {}, () => {}, () => {});
+	const expectedBossModelOnly = new Set([
+		"wait", "pause", "resume", "hire", "fire", "dept", "worktree",
+		"update_task", "rework_task", "finish_task", "plan", "talk",
+	]);
+	const expectedBossOpen = new Set(["get_task", "create_task", "note", "board"]);
+	for (const [name, tool] of bossTools) {
+		if (expectedBossModelOnly.has(name)) {
+			assert(tool.exposure === "model-only", `boss 工具 ${name} 必须标为 model-only`);
+		} else {
+			assert(expectedBossOpen.has(name), `未知 boss 工具 ${name} 未登记在 exposure 矩阵`);
+			assert(tool.exposure !== "model-only", `boss 工具 ${name} 不应标为 model-only`);
+		}
+	}
+	const bossPlanTool = bossTools.get("plan");
+	assert("taskId" in bossPlanTool.parameters.properties, "boss plan 应开放可选 taskId 以支持多根任务");
+
+	const memberToolsList = createMemberTools(toolsForRole("manager"), 1, "manager", "docs", () => true, () => {});
+	const memberTools = new Map(memberToolsList.map((t) => [t.name, t]));
+	const expectedMemberModelOnly = new Set([
+		"wait", "hire", "fire", "dept", "worktree",
+		"update_task", "rework_task", "finish_task", "plan", "talk", "report",
+	]);
+	const expectedMemberOpen = new Set(["get_task", "create_task", "note"]);
+	for (const [name, tool] of memberTools) {
+		if (expectedMemberModelOnly.has(name)) {
+			assert(tool.exposure === "model-only", `member 工具 ${name} 必须标为 model-only`);
+		} else {
+			assert(expectedMemberOpen.has(name), `未知 member 工具 ${name} 未登记在 exposure 矩阵`);
+			assert(tool.exposure !== "model-only", `member 工具 ${name} 不应标为 model-only`);
+		}
+	}
+
 	const workerPlanTool = createMemberPlanTool(1, () => [], () => true, "worker");
 	assert(workerPlanTool.exposure === "model-only", "member plan 应标为 model-only");
 	assert(!("taskId" in workerPlanTool.parameters.properties), "串行单任务的 worker plan 不应暴露 taskId");
@@ -140,7 +166,14 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 		const multiPlanTool = createMemberPlanTool(1, () => [], () => true, multiRole);
 		assert("taskId" in multiPlanTool.parameters.properties, `并行角色 ${multiRole} 的 plan 应开放可选 taskId`);
 	}
-	assert(createMemberUpdateTaskTool(1, () => true).exposure === "model-only", "member update_task 应标为 model-only");
+
+	// rackSpawnEnv：默认按 rackSize 透传 PI_CODEMODE_MAX_WORKERS，避免同 rack 6 人抢 2 槽饿死，且尊重显式配置。
+	assert(rackSpawnEnv(6, {}).PI_CODEMODE_MAX_WORKERS === "6", "rackSize=6 应透传 PI_CODEMODE_MAX_WORKERS=6");
+	assert(rackSpawnEnv(1, {}).PI_CODEMODE_MAX_WORKERS === "2", "rackSize<2 至少保留默认 2 槽");
+	assert(
+		rackSpawnEnv(6, { PI_CODEMODE_MAX_WORKERS: "12" }).PI_CODEMODE_MAX_WORKERS === "12",
+		"用户显式设置的 PI_CODEMODE_MAX_WORKERS 不得被覆盖",
+	);
 	assert(pickConfig({}, "config.json").codemode === true, "默认应启用 codemode");
 	assert(pickConfig({ codemode: false }, "config.json").codemode === false, "config 应支持关闭 codemode");
 	const preview = statusModule.describeTool("codemode", {

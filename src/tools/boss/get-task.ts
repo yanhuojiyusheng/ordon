@@ -20,7 +20,6 @@ export function createGetTaskTool(getRuntime: (ctx: ExtensionContext) => Steward
 	return {
 		name: "get_task",
 		label: "Get Task",
-		exposure: "model-only",
 		description:
 			"查看全员实时忙闲状态、各成员 k/N 执行计划进度、未结单工单列表，或按 taskId 查看单条完整详情与步骤树（无需用 talk 唤醒下属追问进展）。默认返回 assigned，传 section=\"plan\" 可集中查看全队执行计划树。",
 		promptSnippet: "查看全员实时忙闲、plan 进度与未结单工单（默认 assigned），或传 section=\"plan\" / taskId 查详情。",

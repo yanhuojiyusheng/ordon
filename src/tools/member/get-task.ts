@@ -15,7 +15,6 @@ export function createMemberGetTaskTool(
 	return {
 		name: "get_task",
 		label: "Get Task",
-		exposure: "model-only",
 		description:
 			"查看你名下完整的未结单任务列表（部长同时可见自己派给下属的未结单任务），或按 taskId 拉取完整正文（支持查看自己未结单任务的直属上一级任务，仅限向上 1 层只读参考）。状态块 [TASKS] 只展示 Current 与 Next，查看其余任务、上级任务或全文时调用本工具。",
 		promptSnippet: "查看未结单任务列表，或按 taskId 拉取任务/直属上级任务完整正文。",

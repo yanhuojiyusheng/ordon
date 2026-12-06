@@ -99,6 +99,7 @@ export function createReportTool(
 	return defineTool<typeof parameters, ReportDetails>({
 		name: "report",
 		label: "Report",
+		exposure: "model-only",
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		promptGuidelines: docs.promptGuidelines,

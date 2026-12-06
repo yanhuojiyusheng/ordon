@@ -159,6 +159,25 @@ function typeScriptUnsupportedEvidence(stderr: string, exitCode: number | null |
 	return stderr.split("\n").some((line) => line.trimEnd() === NO_TYPESCRIPT_LINE);
 }
 
+/**
+ * 为 rack 子进程构造环境变量：
+ * Pi SDK 的 codemode 模块默认全局 `DEFAULT_MAX_CODEMODE_WORKERS = 2`（排队 60s 超时），
+ * 但单个 rack 进程承载 `rackSize`（默认 6）名成员；未显式配置 `PI_CODEMODE_MAX_WORKERS` 时
+ * 自动按 `max(2, rackSize)` 透传，避免同 rack 并发跑慢脚本互相饿死。
+ */
+export function rackSpawnEnv(rackSize: number, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const existing = baseEnv.PI_CODEMODE_MAX_WORKERS;
+	if (existing !== undefined) {
+		const parsed = Number(existing);
+		if (Number.isInteger(parsed) && parsed > 0) return { ...baseEnv };
+	}
+	const workers = Math.max(2, Math.floor(Number.isFinite(rackSize) ? rackSize : 6));
+	return {
+		...baseEnv,
+		PI_CODEMODE_MAX_WORKERS: String(workers),
+	};
+}
+
 export class RackProcess {
 	readonly name: string;
 	private child: ChildProcess | undefined;
@@ -280,6 +299,8 @@ export class RackProcess {
 	private readonly entryOverride: string | undefined;
 	/** `.pi/steward` 的真实路径（由池下发，成员侧 get_task 据此读账本）。 */
 	private readonly stewardRoot: string | undefined;
+	/** 本 rack 设计的并发成员容量，用于按比例透传 `PI_CODEMODE_MAX_WORKERS`。 */
+	private readonly rackSize: number;
 
 	/**
 	 * `options.execPath` 覆盖子进程用的 Node 二进制，只给单测对照用（真实运行永远是 process.execPath）：
@@ -292,7 +313,7 @@ export class RackProcess {
 		codemode = true,
 		stewardRoot?: string,
 		readonlySandbox = true,
-		options: { execPath?: string; entry?: string } = {},
+		options: { execPath?: string; entry?: string; rackSize?: number } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
@@ -301,6 +322,7 @@ export class RackProcess {
 		this.readonlySandbox = readonlySandbox;
 		this.execPath = options.execPath ?? process.execPath;
 		this.entryOverride = options.entry;
+		this.rackSize = options.rackSize ?? 6;
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -384,6 +406,7 @@ export class RackProcess {
 		const child = spawn(this.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
+			env: rackSpawnEnv(this.rackSize),
 		});
 		this.child = child;
 		this.dead = false;
@@ -1114,6 +1137,7 @@ export class RackPool implements Host {
 			this.options.codemode ?? true,
 			this.options.stewardRoot,
 			this.options.readonlySandbox ?? true,
+			{ rackSize: this.options.rackSize },
 		);
 		rack.onEvent((session, event) => {
 			if (event.kind === "agent_start") {

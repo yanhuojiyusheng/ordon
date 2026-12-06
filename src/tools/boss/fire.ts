@@ -10,6 +10,7 @@ export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 	return {
 		name: "fire",
 		label: "Fire",
+		exposure: "model-only",
 		description:
 			"暂离（开除）一名或多名成员（一次传给 names）：立即停活并将现场归档至 .pi/steward/archive/，30 分钟内可用 /steward recall 恢复原身份与会话；逾期自动离职，同名重招将作为新代次成员开启新会话。",
 		parameters,

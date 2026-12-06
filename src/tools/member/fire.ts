@@ -10,6 +10,7 @@ export function createFireTool(generation: number, emit: EmitMemberEvent) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "fire",
 		label: "Fire",
+		exposure: "model-only",
 		description: "暂离（开除）本部门的普通成员（用成员名，可一次多个）：立即停活并归档现场，30 分钟内可由 boss 召回；同名重招将开启新代次会话。",
 		parameters,
 		async execute(_id, params) {
