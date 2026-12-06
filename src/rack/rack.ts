@@ -43,9 +43,13 @@ import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { attachMemberCwdBlock, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
 import {
 	checkMemberWait,
+	createPromptGate,
 	toolsForRole as defaultToolsForRole,
+	type InflightPrompt,
 	type MemberContextBlock,
 	resolveStewardRoot,
+	sliceInflightAnswers,
+	type SlicedPromptAnswer,
 	waitBarrierTasks,
 } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
@@ -80,14 +84,14 @@ interface SessionEntry {
 	wait?: { deadline: number; notifyHost?: boolean; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
-	preflights: Set<Promise<void>>;
+	promptGate: ReturnType<typeof createPromptGate>;
 	/**
 	 * 还没回执的派活：promptId → 它的原文与投递时的消息下标。
 	 *
 	 * 留着原文与下标是为了**按活取答复**：同一轮里可能插了好几条，
 	 * 都结束时 `getLastAssistantText()` 只剩最后一条，前一条会拿到别人的答复。
 	 */
-	inflight: Map<string, { text: string; from: number }>;
+	inflight: Map<string, InflightPrompt>;
 	/** 代次（报告 H3）：同名重招时 spawn 命令带新代次，旧会话必须先丢弃。 */
 	generation: number;
 	/** 会话当前所在的工作目录（并行写任务的 worktree 会换它）。 */
@@ -283,48 +287,12 @@ function requireSession(name: string): SessionEntry {
  * 所以按顺序找「第 k 条活的用户消息」，答案就是它到下一条用户消息之间的正文。
  * 直接用 `getLastAssistantText()` 的话，几条活会拿到同一段（最后那条）文本 —— insert-probe 就是这么抓到的。
  */
-function drainAnswers(entry: SessionEntry): Array<[string, string]> {
+function drainAnswers(entry: SessionEntry): SlicedPromptAnswer[] {
 	const messages = entry.session.messages as Array<Record<string, unknown>>;
 	const jobs = [...entry.inflight.entries()];
 	entry.inflight.clear();
-	if (jobs.length === 0) return [];
-	let cursor = Math.max(0, jobs[0]![1].from);
-	const out: Array<[string, string]> = [];
-	for (const [id] of jobs) {
-		// 找到这条活对应的那条用户消息。
-		//
-		// 只认真正的用户输入：回执现在是 role:"custom" 的追加条目（报告 M5），
-		// 以前它是 role:"user"，会在这里被当成「下一条活的起点」，
-		// 于是答复被切到回执名下 --- 张冠李戴的根因。
-		while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
-		const start = cursor + 1;
-		let end = start;
-		while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
-		const collected: string[] = [];
-		for (let index = start; index < end; index += 1) {
-			const message = messages[index]!;
-			if (message.role !== "assistant") continue;
-			for (const block of (message.content as Array<Record<string, unknown>>) ?? []) {
-				if (block.type === "text" && typeof block.text === "string") collected.push(block.text);
-			}
-		}
-		out.push([id, collected.join("\n").trim()]);
-		cursor = end;
-	}
-	// 不兜底（报告 H4）：切不到就是「这一轮没说话」，如实回空串。
-	// 以前在这里退回 `getLastAssistantText()`，那条多半是**上一轮**的旧话，
-	// 报告于是把「这活没干成」写成「干成了」。
-	return out;
-}
-
-/**
- * 这条消息算不算「一次活的起点」。
- *
- * 只认 role:"user"：扩展投递的回执是 role:"custom"（`steward-receipt`），
- * 它留在历史里给模型看，但绝不能把一条活切成两段（报告 M5 的错配就是这么来的）。
- */
-function isUserTurn(message: Record<string, unknown>): boolean {
-	return message.role === "user";
+	// 不兜底（报告 H4）：切不到就是「这一轮没说话」，如实回空串；末条助手为 error 时透传真实错误。
+	return sliceInflightAnswers(messages, jobs);
 }
 
 function cancelWait(entry: SessionEntry): void {
@@ -333,8 +301,13 @@ function cancelWait(entry: SessionEntry): void {
 }
 
 function settleTasks(entry: SessionEntry, error?: string): void {
-	for (const [id, text] of drainAnswers(entry)) {
-		send({ type: "event", name: entry.name, event: { kind: "settled", id, text, error, generation: entry.generation } });
+	for (const answer of drainAnswers(entry)) {
+		const finalError = error ?? answer.error;
+		send({
+			type: "event",
+			name: entry.name,
+			event: { kind: "settled", id: answer.id, text: answer.text, ...(finalError ? { error: finalError } : {}), generation: entry.generation },
+		});
 	}
 }
 
@@ -353,7 +326,8 @@ function armWait(entry: SessionEntry): void {
 				return;
 			}
 		}
-		void entry.session.sendCustomMessage(
+		void submitCustomMessage(
+			entry,
 			{ customType: "steward-wait", content: "[steward] 等待到期，请检查当前进度并继续。", display: true },
 			{ triggerTurn: true, deliverAs: "followUp" },
 		).catch((error: Error) => {
@@ -464,7 +438,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 					send({ type: "event", name, event: stamp({ kind: "waiting" }) });
 					armWait(entry);
 				} else {
-					settleTasks(entry);
+					settleTasks(entry, record.aborted ? "任务已中断" : undefined);
 				}
 			}
 		}
@@ -527,7 +501,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		const trace = traceFor(name, generation);
 		trace.seedSeenUsageEntries(session.sessionManager.getEntries());
 		const entry: SessionEntry = {
-			name, session, busy: false, preflights: new Set(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
+			name, session, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
 			trace,
 			inflight: previousSession && existing ? existing.inflight : new Map(),
 			wait: previousSession ? existing?.wait : undefined,
@@ -826,24 +800,45 @@ async function changeSession(name: string, change: () => Promise<void>): Promise
 	}
 }
 
-/** 停活时还要等待 Pi 正在准备的输入，避免它在取消后才进入会话。 */
+/**
+ * 串行化提交 `prompt`：等前一条预检落地后再调用底层 `session.prompt`，
+ * 防止两路并发输入同时穿过 `_preparePrompt` 撞进 `_startRun` 并破坏 `_isAgentRunActive`；
+ * 停活时也会等待所有在途预检，避免取消后才进入会话。
+ */
 function submitPrompt(entry: SessionEntry, text: string, options: NonNullable<Parameters<SessionEntry["session"]["prompt"]>[1]>): Promise<void> {
 	if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
 	if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
-	let signalReady!: () => void;
-	const ready = new Promise<void>((resolve) => { signalReady = resolve; });
-	const endPreflight = () => {
-		entry.preflights.delete(ready);
-		signalReady();
-	};
-	entry.preflights.add(ready);
-	return entry.session.prompt(text, {
-		...options,
-		preflightResult: (disposition) => {
-			endPreflight();
-			options.preflightResult?.(disposition);
-		},
-	}).finally(endPreflight);
+	return entry.promptGate.enqueue((release) => {
+		if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
+		if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+		if (sessions.get(entry.name) !== entry) return Promise.reject(new Error(`session changed: ${entry.name}`));
+		return entry.session.prompt(text, {
+			...options,
+			preflightResult: (disposition) => {
+				release();
+				options.preflightResult?.(disposition);
+			},
+		});
+	});
+}
+
+/** 经同一预检门控投递 custom message，避免与正在 `_preparePrompt` 的 `prompt` 并发起跑。 */
+function submitCustomMessage(
+	entry: SessionEntry,
+	message: Parameters<SessionEntry["session"]["sendCustomMessage"]>[0],
+	options: Parameters<SessionEntry["session"]["sendCustomMessage"]>[1],
+): Promise<void> {
+	if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
+	if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+	return entry.promptGate.enqueue((release) => {
+		if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
+		if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+		if (sessions.get(entry.name) !== entry) return Promise.reject(new Error(`session changed: ${entry.name}`));
+		// `sendCustomMessage` 在同步段内已置 `_isAgentRunActive = true` 或入队，立即释放门控避免阻塞后续 steer/followUp。
+		const delivery = entry.session.sendCustomMessage(message, options);
+		release();
+		return delivery;
+	});
 }
 
 async function abortMember(entry: SessionEntry): Promise<void> {
@@ -858,11 +853,11 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	try {
 		session.clearQueue();
 		const aborting = session.abort();
-		if (entry.preflights.size === 0) {
+		if (entry.promptGate.pending.size === 0) {
 			await aborting;
 		} else {
 			// Pi 的输入钩子和鉴权可能仍在异步准备这条消息。准备结束后再取消一次。
-			const abortPreflights = Promise.all([...entry.preflights]).then(async () => {
+			const abortPreflights = Promise.all([...entry.promptGate.pending]).then(async () => {
 				session.clearQueue();
 				await session.abort();
 			});
@@ -906,7 +901,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 			});
 			const content = marker + text;
 			const delivery = entry.inflight.size || entry.wait
-				? session.sendCustomMessage({ customType: "steward-handover", content, display: true }, { triggerTurn: true, deliverAs: "followUp" })
+				? submitCustomMessage(entry, { customType: "steward-handover", content, display: true }, { triggerTurn: true, deliverAs: "followUp" })
 				: submitPrompt(entry, content, { source: "extension", expandPromptTemplates: false });
 			void delivery.then(
 				() => received() ? resolve() : reject(new Error("交接消息未写入成员会话")),
@@ -982,7 +977,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && (entry.wait || (streaming && entry.inflight.size))) {
 					// 回执和追问留在同一任务内，不占新的用户消息区间。
-					void entry.session.sendCustomMessage(
+					void submitCustomMessage(
+						entry,
 						{ customType: "steward-receipt", content: String(cmd.text ?? ""), display: true },
 						{ triggerTurn: true, deliverAs: streaming ?? "followUp" },
 					).catch((error: Error) => {

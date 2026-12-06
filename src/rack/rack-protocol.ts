@@ -318,6 +318,126 @@ export function toolsForRole(role: string | undefined): string[] {
 	return [...ROLE_TOOLS.worker];
 }
 
+export interface InflightPrompt {
+	text: string;
+	from: number;
+}
+
+export interface SlicedPromptAnswer {
+	id: string;
+	text: string;
+	error?: string;
+}
+
+function isUserTurn(message: Record<string, unknown>): boolean {
+	return message.role === "user";
+}
+
+function userTurnText(message: Record<string, unknown>): string {
+	const content = message.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content as Array<Record<string, unknown>>) {
+		if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+	}
+	return parts.join("\n");
+}
+
+/**
+ * 按投递区间切出本轮所有跟踪式派活的答复与终态错误。
+ *
+ * - 只认真正的 `role === "user"` 消息作为任务边界（`steward-receipt` 等 `role === "custom"` 不切段）；
+ * - 若起始偏移之后混入了未跟踪的 `user` 通知（例如无 `promptId` 的 `insert`），且后续存在与当前任务原文一致的
+ *   `user` 消息，则跳到对应那条 `user` 轮，避免张冠李戴；
+ * - 若该任务区间内最后一条 `assistant` 消息以 `stopReason === "error"` 结束（例如上游流中断
+ *   `upstream_stream_interrupted`），透传 `errorMessage`（或兜底文案）为 `error`，避免被伪装成
+ *   `status: "unknown"` / `(无正文输出)`。
+ */
+export function sliceInflightAnswers(
+	messages: ReadonlyArray<Record<string, unknown>>,
+	jobs: ReadonlyArray<readonly [string, InflightPrompt]>,
+): SlicedPromptAnswer[] {
+	if (jobs.length === 0) return [];
+	let cursor = Math.max(0, jobs[0]![1].from);
+	const out: SlicedPromptAnswer[] = [];
+	for (const [id, job] of jobs) {
+		while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
+		if (job.text && cursor < messages.length && userTurnText(messages[cursor]!) !== job.text) {
+			for (let probe = cursor + 1; probe < messages.length; probe += 1) {
+				if (isUserTurn(messages[probe]!) && userTurnText(messages[probe]!) === job.text) {
+					cursor = probe;
+					break;
+				}
+			}
+		}
+		const start = cursor + 1;
+		let end = start;
+		while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
+		const collected: string[] = [];
+		let lastAssistant: Record<string, unknown> | undefined;
+		for (let index = start; index < end; index += 1) {
+			const message = messages[index]!;
+			if (message.role !== "assistant") continue;
+			lastAssistant = message;
+			for (const block of (message.content as Array<Record<string, unknown>>) ?? []) {
+				if (block.type === "text" && typeof block.text === "string") collected.push(block.text);
+			}
+		}
+		const text = collected.join("\n").trim();
+		let error: string | undefined;
+		if (lastAssistant?.stopReason === "error") {
+			const rawError = typeof lastAssistant.errorMessage === "string" ? lastAssistant.errorMessage.trim() : "";
+			error = rawError || "assistant response error";
+		}
+		out.push({ id, text, ...(error ? { error } : {}) });
+		cursor = end;
+	}
+	return out;
+}
+
+/**
+ * 串行化同一会话的预检入口（`prompt` 与 `sendCustomMessage` 共用）。
+ *
+ * Pi 的 `AgentSession.prompt()` 在 `_preparePrompt()` 期间仍是异步的，`_isAgentRunActive`
+ * 直到进入 `_startRun()` 才置 `true`。若两条输入同时穿过 `_preparePrompt()`，两者都会判成空闲并
+ * 并发进入 `_startRun()`，第二条在 `agent.prompt()` 抛 `already processing` 时还会经 `finally`
+ * 的 `_emitAgentSettled()` 把 `_isAgentRunActive` 覆写成 `false`，引发后续多单连续崩塌。
+ *
+ * 通过该门控保证：后一条输入必须等前一条预检落地（进入 `started`/`queued`/`handled` 或异常退出）后
+ * 才调用底层会话入口，同时保留 `pending` 集合供 `abortMember` 统一等待。
+ */
+export function createPromptGate(): {
+	readonly pending: Set<Promise<void>>;
+	enqueue: <T>(run: (release: () => void) => Promise<T>) => Promise<T>;
+} {
+	const pending = new Set<Promise<void>>();
+	let tail: Promise<void> = Promise.resolve();
+	return {
+		pending,
+		enqueue<T>(run: (release: () => void) => Promise<T>): Promise<T> {
+			const prev = tail;
+			let signalReady!: () => void;
+			let released = false;
+			const ready = new Promise<void>((resolve) => {
+				signalReady = resolve;
+			});
+			const release = () => {
+				if (released) return;
+				released = true;
+				pending.delete(ready);
+				signalReady();
+			};
+			pending.add(ready);
+			tail = ready;
+			return (async () => {
+				await prev;
+				return await run(release);
+			})().finally(release);
+		},
+	};
+}
+
 /** 角色的人话说明，报错与面板用。 */
 export function roleLabel(role: string): string {
 	switch (role) {

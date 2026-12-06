@@ -1489,6 +1489,7 @@ export class TaskController {
 		if (outcome === "cancelled" && target !== "boss") {
 			this.host.usageTracker.cancelTask(target, metricGen, cleanId, this.host.usageOf(target));
 		}
+		let abortedFinishedTurn = false;
 		if (outcome === "cancelled" && pendingJob) {
 			const runningThisTask =
 				!wasConcurrent &&
@@ -1499,6 +1500,7 @@ export class TaskController {
 			pendingJob.cancellation.abort();
 			this.host.pending.delete(cleanId);
 			if (runningThisTask) {
+				abortedFinishedTurn = true;
 				await this.host.pool.abort(target).catch(() => {});
 			}
 			if (taskPromise) {
@@ -1523,6 +1525,7 @@ export class TaskController {
 				runningThisTask &&
 				(memberState === "waiting" || (this.host.isWriteTask(target) && record?.reportedDone === true && hasNextQueued))
 			) {
+				abortedFinishedTurn = true;
 				const taskPromise = this.host.taskPromises.get(cleanId);
 				pendingJob.cancellation.abort();
 				await this.host.pool.abort(target).catch(() => {});
@@ -1757,10 +1760,12 @@ export class TaskController {
 		const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
 		const notice = `[steward] 任务 ${cleanId} 已由 ${actorLabel} ${actionLabel}${summaryNote}。${remainingForTarget.length === 0 ? "当前已无剩余任务，可保持空闲。" : `当前仍有 ${remainingForTarget.length} 项在途任务（见最新状态块 [TASKS]）。`}`;
 		if (this.host.team.members[target] && !this.host.stoppingMembers.has(target)) {
-			// 若成员正在收尾刚结掉的 `cleanId` 且剩余任务全在队列里等待出队，一律走 `pool.say` 只记历史不唤醒，
-			// 避免把成员唤醒在已结单任务的僵尸回合/旧 worktree 里提前干掉排队中的下一单并吞掉 metrics 指标；
-			// 仅在运行中且无“仅剩排队单的僵尸续命”风险，或正在等待另一条已激活任务时才用 `pool.insert`。
+			// 若刚中止了 `cleanId` 的旧回合（可能刚由 `requeueSurvivingConcurrentTasks` 排起下一单），
+			// 或成员正在收尾刚结掉的 `cleanId` 且剩余任务全在队列里等待出队，一律走 `pool.say` 只记历史不唤醒，
+			// 避免与新出队任务的 `pool.runTask` 抢跑开新回合或把成员唤醒在已结单任务的僵尸回合里；
+			// 仅在运行中且无上述竞态风险，或正在等待另一条已激活任务时才用 `pool.insert`。
 			const shouldWake =
+				!abortedFinishedTurn &&
 				!hasQueuedOnlyOnFinishedTurn &&
 				(memberStatus === "running" || (memberStatus === "waiting" && !runningFinishedTask && hasActiveRemaining));
 			if (shouldWake) {

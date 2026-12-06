@@ -4055,3 +4055,193 @@ await check("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / �
 
 	}
 });
+
+// ---------------------------------------------------------------- unknown 结算双缺陷回归
+await check("rack 结算切片：助手 stopReason=error 透传真实 error（不伪装 unknown），自动重试恢复后正常 done，跳过未跟踪 user 通知", async () => {
+	const { sliceInflightAnswers } = await load("rack/rack-protocol.js");
+
+	// 1) 复刻 89ee8b：若干工具调用后末条助手以 upstream_stream_interrupted 报错且无正文。
+	const interruptedMessages = [
+		{ role: "user", content: [{ type: "text", text: "审一下结单竞态修复" }] },
+		{ role: "assistant", stopReason: "toolUse", content: [{ type: "thinking", thinking: "check" }, { type: "toolCall", name: "bash" }] },
+		{ role: "toolResult", content: [{ type: "text", text: "ok" }] },
+		{
+			role: "assistant",
+			stopReason: "error",
+			errorMessage: "[code=upstream_stream_interrupted] The response was interrupted. Please retry.",
+			content: [{ type: "toolCall", name: "bash" }],
+		},
+	];
+	const [r1] = sliceInflightAnswers(interruptedMessages, [["p1", { text: "审一下结单竞态修复", from: 0 }]]);
+	assert(r1?.id === "p1", `应返回 p1：${JSON.stringify(r1)}`);
+	assert(r1?.text === "", `报错且无正文时 text 为空：${JSON.stringify(r1)}`);
+	assert(
+		r1?.error === "[code=upstream_stream_interrupted] The response was interrupted. Please retry.",
+		`末条助手 stopReason=error 必须透传 errorMessage，不能留空伪装 unknown：${JSON.stringify(r1)}`,
+	);
+
+	// 2) 中间有过渡文字但末条助手 stopReason=error：仍必须报 error，不把半成品文字当成 done。
+	const partialErrorMessages = [
+		{ role: "user", content: [{ type: "text", text: "任务 B" }] },
+		{ role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "先跑一下测试" }, { type: "toolCall", name: "bash" }] },
+		{ role: "toolResult", content: [{ type: "text", text: "pass" }] },
+		{ role: "assistant", stopReason: "error", errorMessage: "", content: [] },
+	];
+	const [r2] = sliceInflightAnswers(partialErrorMessages, [["p2", { text: "任务 B", from: 0 }]]);
+	assert(r2?.error === "assistant response error", `errorMessage 为空时应给兜底 error：${JSON.stringify(r2)}`);
+
+	// 3) 中间出错后自动重试成功（末条助手 stopReason=stop）：正常返回正文且无 error。
+	const recoveredMessages = [
+		{ role: "user", content: [{ type: "text", text: "任务 C" }] },
+		{ role: "assistant", stopReason: "error", errorMessage: "transient 503", content: [] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "全部核查通过" }] },
+	];
+	const [r3] = sliceInflightAnswers(recoveredMessages, [["p3", { text: "任务 C", from: 0 }]]);
+	assert(r3?.error === undefined && r3?.text === "全部核查通过", `自动重试恢复后应正常 done：${JSON.stringify(r3)}`);
+
+	// 4) 起始偏移处混入未跟踪 user 通知：应对齐到 job.text 对应的 user 轮，避免张冠李戴。
+	const interleavedMessages = [
+		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+		{ role: "user", content: [{ type: "text", text: "[task from boss] 执行 6c65ff" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "6c65ff 已完成" }] },
+	];
+	const [r4] = sliceInflightAnswers(interleavedMessages, [["p4", { text: "[task from boss] 执行 6c65ff", from: 0 }]]);
+	assert(r4?.error === undefined && r4?.text === "6c65ff 已完成", `应跳过未跟踪通知并切出目标任务答复：${JSON.stringify(r4)}`);
+});
+
+await check("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _startRun 引发 already processing；异常后门控不死锁", async () => {
+	const { createPromptGate } = await load("rack/rack-protocol.js");
+	const gate = createPromptGate();
+	let isStreaming = false;
+	let concurrentStarts = 0;
+	let activeStarts = 0;
+	const dispositions = [];
+
+	const fakePrompt = (label) => gate.enqueue(async (release) => {
+		// 模拟异步 _preparePrompt（输入钩子 / 鉴权），此时 isStreaming 尚未被本调用置 true。
+		await new Promise((r) => setTimeout(r, 15));
+		if (isStreaming) {
+			dispositions.push(`${label}:queued`);
+			release();
+			return;
+		}
+		isStreaming = true;
+		activeStarts += 1;
+		if (activeStarts > 1) concurrentStarts += 1;
+		dispositions.push(`${label}:started`);
+		// 进入 _startRun 并同步占住 activeRun 后放开门控，不阻塞整轮 LLM 执行。
+		release();
+		await new Promise((r) => setTimeout(r, 40));
+		activeStarts -= 1;
+		isStreaming = false;
+	});
+
+	await Promise.all([fakePrompt("notice"), fakePrompt("6c65ff"), fakePrompt("628aca")]);
+	assert(concurrentStarts === 0, `不得出现并发进入 _startRun：实际 ${concurrentStarts}`);
+	assert(
+		dispositions.join(",") === "notice:started,6c65ff:queued,628aca:queued",
+		`后两条必须在第一条置位 streaming 后以 queued 放行：${dispositions.join(",")}`,
+	);
+	assert(gate.pending.size === 0, `全部落地后 pending 应清空：${gate.pending.size}`);
+
+	// 异常路径：前一条预检失败不得锁死后续提交。
+	const failed = gate.enqueue(async () => {
+		await new Promise((r) => setTimeout(r, 5));
+		throw new Error("auth failed");
+	});
+	const next = gate.enqueue(async (release) => {
+		release();
+		return "ok";
+	});
+	const err = await failed.catch((e) => e);
+	assert(err instanceof Error && err.message === "auth failed", `首条应正常透传异常：${err}`);
+	assert((await next) === "ok", "首条预检抛错后后续提交必须正常放行");
+	assert(gate.pending.size === 0, `异常退出后 pending 也必须清空：${gate.pending.size}`);
+});
+
+await check("finishTask 中止 waiting 主单并重排并发单时，结单通知走 say 不发 insert 抢跑新回合", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-finish-requeue-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "lead", codename: "林舟", role: "manager", department: "修复部" }]);
+		saveTeam(paths, team);
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-finish-requeue", deliverToBoss: () => {} });
+		const inserts = [];
+		const says = [];
+		let releaseT2;
+		let runCount = 0;
+		const t2Started = new Promise((resolve) => {
+			runtime.pool.runTask = async (name, text, _timeout, signal) => {
+				runCount += 1;
+				if (runCount === 1) {
+					// 模拟主单进入 waiting，等待 finishTask 触发 abort。
+					runtime.tracker.observe(name, { kind: "waiting" });
+					return await new Promise((resolveTask) => {
+						signal?.addEventListener("abort", () => resolveTask({ status: "failed", text: "", error: "cancelled" }), { once: true });
+					});
+				}
+				resolve(text);
+				await new Promise((r) => { releaseT2 = r; });
+				return { status: "done", text: "6c65ff 正式交付完成" };
+			};
+		});
+		runtime.pool.abort = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			return "";
+		};
+		runtime.pool.say = async (name, text) => {
+			says.push({ name, text });
+		};
+		runtime.pool.syncContext = async () => {};
+		runtime.pool.setContext = async () => {};
+
+		try {
+			const t1 = await runtime.createTask("lead", "主单 e8e821");
+			// 等 t1 进入 waiting。
+			for (let i = 0; i < 40 && runtime.tracker.get("lead")?.state !== "waiting"; i += 1) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			assert(
+				runtime.tracker.get("lead")?.state === "waiting",
+				`前置：主单应进入 waiting 态，实际 t1=${JSON.stringify(t1)} tracker=${JSON.stringify(runtime.tracker.get("lead"))}`,
+			);
+
+			// 搭载第二张并发非写单 6c65ff（manager 在途时 createTask 会先走 concurrent + insert 通知）。
+			const t2 = await runtime.createTask("lead", "并发单 6c65ff");
+			inserts.length = 0; // 清空创建并发单时的通知，只观测 finishTask 阶段的调用。
+
+			const fin = await runtime.finishTask("boss", t1.taskId, { outcome: "done", summary: "e8e821 验收通过" });
+			assert(fin.ok, `finishTask 应成功：${JSON.stringify(fin)}`);
+			await t2Started;
+
+			const finishInserts = inserts.filter((item) => item.text.includes(t1.taskId));
+			const finishSays = says.filter((item) => item.text.includes(t1.taskId));
+			assert(
+				finishInserts.length === 0,
+				`finishTask 中止旧回合触发并发单重排后不得再用 pool.insert 抢跑：实际 ${JSON.stringify(finishInserts)}`,
+			);
+			assert(
+				finishSays.length === 1,
+				`finishTask 结单通知应走 pool.say 静默记入历史：实际 ${JSON.stringify(finishSays)}`,
+			);
+
+			releaseT2?.();
+			await runtime.taskPromises.get(t2.taskId);
+			const { readTaskMetrics } = await load("workflow/metrics.js");
+			const rows = readTaskMetrics(paths);
+			const t2Rows = rows.filter((row) => row.taskId === t2.taskId);
+			assert(
+				t2Rows.length === 1 && t2Rows[0].status === "done",
+				`重排后的并发单应正常结算为 done，不得出现 unknown：${JSON.stringify(t2Rows)}`,
+			);
+		} finally {
+			releaseT2?.();
+			runtime.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
