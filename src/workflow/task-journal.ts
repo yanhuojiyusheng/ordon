@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { lstatSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, reportFile, type StewardPaths } from "../project/paths.js";
@@ -38,25 +38,67 @@ export interface StoredTask extends PendingTask {
 	priorReportKey?: string;
 }
 
-/** 取报告文件的轻量 stat 签名（writeFile + renameSync 每次换新 inode）。 */
-export function reportStatKey(path: string): string {
+/**
+ * 报告路径的 lstat：只有**可读的普通文件**才算报告。
+ *
+ * `reportPath` 被占成目录或是指向别处的符号链接时都返回 `undefined` —— 报告是用
+ * `writeFile + renameSync` 落成的普通文件；目录的 ino/mtime/size 也能装成「报告已更新」，
+ * 拿它当凭据会把还在跑的回合误结算成已交卷。`lstat` 不跟随链接，链接同样不算。
+ */
+function reportFileStat(path: string): Stats | undefined {
 	try {
-		const stat = statSync(path);
-		return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+		const stat = lstatSync(path);
+		return stat.isFile() ? stat : undefined;
 	} catch {
-		return "missing";
+		return undefined;
 	}
 }
 
-/** 判断某条在途任务是否已经写出本次结算报告。返工任务允许首轮报告已存在，直到报告文件变更才算本次已结算。 */
+/** 一次报告快照：同一份 lstat 既当「有可读普通文件」的证据，又给出 key 与 mtime。 */
+export interface ReportSnapshot {
+	key: string;
+	mtimeMs: number;
+}
+
+/**
+ * 取报告路径的单次 lstat 快照；目录/符号链接/stat 失败一律 `undefined`。
+ *
+ * 结算判定必须只用这一份快照：先验证存在性、再单独 stat 一次算 key 会留出窗口 ——
+ * 文件恰好在两次 stat 之间消失时，第二次会给出 `"missing"` 与旧 `priorReportKey` 比成「已结算」。
+ */
+export function reportSnapshot(path: string): ReportSnapshot | undefined {
+	const stat = reportFileStat(path);
+	if (!stat) return undefined;
+	return { key: `${stat.ino}:${stat.mtimeMs}:${stat.size}`, mtimeMs: stat.mtimeMs };
+}
+
+/** 取报告文件的轻量 stat 签名（writeFile + renameSync 每次换新 inode）；目录/链接/stat 失败一律 `"missing"`。 */
+export function reportStatKey(path: string): string {
+	return reportSnapshot(path)?.key ?? "missing";
+}
+
+/**
+ * 判断某条在途任务是否已经写出本次结算报告。返工任务允许首轮报告已存在，直到报告文件变更才算本次已结算。
+ *
+ * 旧版账本（merge/窗口分支只写 `reworkPrompt`）没有 `priorReportKey` 基线：此时用报告写入时间与本轮起跑
+ * 时间对照判定归属 —— 报告早于起跑必然是上一轮的旧报告（仍需重跑）；晚于起跑则是本轮已经交卷，不能
+ * 再被 `resumeTasks` 误恢复成在途任务。
+ */
 export function isTaskReportSettled(
 	paths: StewardPaths,
-	task: Pick<StoredTask, "taskId" | "reworkPrompt" | "reworkWorktree" | "priorReportKey">,
+	task: Pick<
+		StoredTask,
+		"taskId" | "reworkPrompt" | "reworkWorktree" | "priorReportKey" | "acceptedAt" | "started"
+	>,
 ): boolean {
 	const file = reportFile(paths, assertSafeName(task.taskId, "task id"));
-	if (!existsSync(file)) return false;
+	// 只做一次 lstat 快照：它既证明「有可读普通文件」，又提供 key/mtime，避免两次 stat 之间文件消失
+	// 导致 "missing" 与旧 priorReportKey 比成「已结算」。
+	const snap = reportSnapshot(file);
+	if (!snap) return false;
 	if (task.reworkPrompt || task.reworkWorktree) {
-		return Boolean(task.priorReportKey && reportStatKey(file) !== task.priorReportKey);
+		if (task.priorReportKey) return snap.key !== task.priorReportKey;
+		return snap.mtimeMs > (task.started?.at ?? task.acceptedAt);
 	}
 	return true;
 }

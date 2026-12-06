@@ -584,6 +584,22 @@ export class TaskController {
 	}
 
 	/**
+	 * merge/窗口分支只追加正文、不新建 run 快照时，在事务内补一份「这次返工开始前的报告基线」。
+	 *
+	 * `isTaskReportSettled` 对带 `reworkPrompt` 的行要求 `priorReportKey` 才能判结算；缺基线时只要报告文件
+	 * 存在就会被永远判成「未结算」→ `readTasks` 保留它、`resumeTasks` 每次重启重跑（误恢复）。
+	 * 只在字段为空时补，已有基线（含部分追加前的原有凭据）一字不动；本次返工还没写过报告时补 `"missing"`，
+	 * 等它真正写出新报告后 stat 必然不同，恰好结算一次。
+	 *
+	 * 只动事务内的账本副本；内存里活 `pending` 的基线由调用方在账本确认落盘后再继承（见 reworkTask），
+	 * 避免写盘失败/重试时提前污染这一轮的凭据。
+	 */
+	private backfillPriorReportKey(rec: AssignedTaskRecord): void {
+		const key = reportStatKey(rec.reportPath ?? reportFile(this.host.paths, rec.taskId));
+		if (rec.run && !rec.run.priorReportKey) rec.run.priorReportKey = key;
+	}
+
+	/**
 	 * 显式工单打回返工原语：
 	 * 按指定 `taskId` 执行事务性账本激活（R1～R6）、隔离 worktree 重挂与投递调度；
 	 * 彻底与 `sendTalk` 解耦，避免纯对话误触发重跑或靠正文猜测意图。
@@ -755,6 +771,7 @@ export class TaskController {
 						plan.appendOnly = true;
 						plan.prompt = pending?.reworkPrompt ? `${pending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage;
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
+						this.backfillPriorReportKey(rec);
 						markDirty();
 						return { id: taskId, kind: "R5", plan, delivery: "defer" };
 					}
@@ -773,6 +790,7 @@ export class TaskController {
 							rec.state = "active";
 							rec.reportedDone = false;
 							if (rec.run) rec.run.reworkPrompt = plan.prompt;
+							this.backfillPriorReportKey(rec);
 							markDirty();
 							return { id: taskId, kind: "R4", plan, delivery: "defer" };
 						}
@@ -783,6 +801,7 @@ export class TaskController {
 							rec.reportedDone = false;
 							rec.run.reworkPrompt = plan.prompt;
 							if (!rec.run.reworkWorktree && pending.reworkWorktree) rec.run.reworkWorktree = pending.reworkWorktree;
+							this.backfillPriorReportKey(rec);
 							markDirty();
 							return { id: taskId, kind: "R2", plan, delivery };
 						}
@@ -818,6 +837,7 @@ export class TaskController {
 						if (!live?.started && sessionId) {
 							rec.generation = plan.pending.generation;
 							rec.run = toRunSnapshot({ ...plan.pending, reworkPrompt: plan.prompt }, sessionId);
+							this.backfillPriorReportKey(rec);
 							markDirty();
 						}
 						return { id: taskId, kind: "R4", plan, delivery };
@@ -828,6 +848,7 @@ export class TaskController {
 							plan.pending = live;
 							plan.merge = true;
 							rec.run.reworkPrompt = plan.prompt;
+							this.backfillPriorReportKey(rec);
 							markDirty();
 						}
 						return { id: taskId, kind: "R5", plan, delivery };
@@ -879,6 +900,12 @@ export class TaskController {
 		}
 
 		const misses: DeliveryMisses = { reasons: [], ids: new Set<string>(), ledger: authoritative };
+		// pending 上的基线只在账本确认落盘之后才继承：写盘失败/重试时回调已经跑过一次，
+		// 但内存里的活回合凭据不能先带上没落盘的基线（否则重试或后续快照会把它当成本轮已结算的证据）。
+		if (mutation?.applied && outcome.plan.pending && !outcome.plan.pending.priorReportKey) {
+			const persistedKey = authoritative.get(taskId)?.run?.priorReportKey;
+			if (persistedKey) outcome.plan.pending.priorReportKey = persistedKey;
+		}
 		if (outcome.plan.merge) outcome.plan.pending.reworkPrompt = outcome.plan.prompt;
 		if (outcome.delivery === "schedule") {
 			if (!this.isIsolatedRework(outcome)) {

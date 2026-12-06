@@ -6,6 +6,8 @@ import {
 	mkdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -6115,5 +6117,450 @@ await check(
 		);
 		store.reload();
 		assert(store.records.has("t-new"), "紧接着的下一次普通 reload 不得丢内容");
+	},
+);
+
+await check(
+	"task-ledger-persist/E33-窗口返工给首跑 run 补 priorReportKey：带 reworkPrompt 的行报告一落地即已结算，重启不再误恢复",
+	async () => {
+		const fixture = freshGitProject("ledger-window-prior-key");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-window-prior-key",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const roundEntered = Promise.withResolvers();
+		rt.pool.runTask = async () => {
+			roundEntered.resolve();
+			throw new Error("E33 只验证窗口 merge，不跑完这一轮");
+		};
+		const journal = await load("workflow/task-journal.js");
+		let taskId;
+		try {
+			const created = await rt.createTask("w1", "首轮任务：窗口里被追加指令");
+			taskId = created.taskId;
+			await roundEntered.promise;
+			const runBefore = readTaskLedger(fixture.paths).get(taskId)?.run;
+			assert(
+				runBefore && runBefore.priorReportKey === undefined,
+				`前置：首跑 run 不带 priorReportKey：${JSON.stringify(runBefore)}`,
+			);
+			// 执行期窗口：`prepareTaskWorkspace` 已置 started，`pending.dirReady` 还没置位（真实入口此时走 R5 merge）。
+			const livePending = rt.pending.get(taskId);
+			assert(livePending?.started !== undefined, "前置：回合必须已在跑");
+			livePending.dirReady = false;
+			const talk = await rt.reworkTask("boss", taskId, `窗口里的追加：${taskId} 补一句`);
+			assert(talk.ok, `窗口内追加必须成功：${JSON.stringify(talk)}`);
+			const afterTalk = readTaskLedger(fixture.paths).get(taskId);
+			assert(
+				afterTalk?.run?.reworkPrompt?.includes("补一句"),
+				`窗口分支必须把正文落进 run.reworkPrompt（崩溃边界）：${JSON.stringify(afterTalk?.run)}`,
+			);
+			assert(
+				typeof afterTalk?.run?.priorReportKey === "string" && afterTalk.run.priorReportKey.length > 0,
+				`窗口分支只补正文时也必须补上返工前的报告基线（缺它报告落地后也判永不结算）：${JSON.stringify(afterTalk?.run)}`,
+			);
+			// 报告发布但 run 被保留（真实收尾里 `ownStarted`/session 对不上就不摘 run，见 `settleDeliveredReport`；
+			// 跨前台登记或旧版遗留行都会走到这个口径）。
+			const member = rt.team.members.w1;
+			rt.delivery.deliverReport(member, {
+				kind: "report",
+				generation: member.generation ?? 1,
+				escalate: false,
+				reportKind: "done",
+				taskId,
+				text: "结论：按追加后的指令交付完成",
+			});
+			rt.tasks.settleDeliveredReport({
+				taskId,
+				pending: { ...livePending, started: undefined },
+				reportPath: reportFile(fixture.paths, taskId),
+				startedAt: livePending.acceptedAt,
+				cleanupWarning: undefined,
+			});
+			const reportPath = reportFile(fixture.paths, taskId);
+			assert(existsSync(reportPath), "前置：收尾必须把报告发布到盘上");
+			const settledRow = readTaskLedger(fixture.paths).get(taskId);
+			assert(settledRow?.reportedDone === true, `前置：账本必须已交卷：${JSON.stringify(settledRow)}`);
+			assert(settledRow?.run?.reworkPrompt !== undefined, "前置：收尾必须保留这次返工的 run 快照");
+			const settled = journal.isTaskReportSettled(fixture.paths, {
+				taskId,
+				reworkPrompt: settledRow?.run?.reworkPrompt,
+				priorReportKey: settledRow?.run?.priorReportKey,
+			});
+			assert(
+				settled === true,
+				`报告落地后这一轮必须已结算（缺基线会永远判未结算 → 重启反复误恢复）：${JSON.stringify(settledRow?.run)}`,
+			);
+			assert(
+				!journal.readTasks(fixture.paths).some((item) => item.taskId === taskId),
+				"已结算的返工行不得再出现在待恢复快照里",
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+		// 重启：已结算的行不得被 resumeTasks 再排一轮。
+		const rt2 = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-window-prior-key",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt2);
+		let reruns = 0;
+		rt2.pool.runTask = async () => {
+			reruns += 1;
+			return { status: "done", text: "不应再跑" };
+		};
+		try {
+			const resumed = rt2.tasks.resumeTasks();
+			assert(
+				resumed === 0 && reruns === 0,
+				`已交卷待验收的返工轮不得被误恢复：resumed=${resumed}, reruns=${reruns}`,
+			);
+		} finally {
+			await rt2.stopAndWait();
+			rt2.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/E34-旧版缺基线行按报告写入时间判定：前轮旧报告=未结算、本轮新报告=已结算，有基线两侧照旧",
+	async () => {
+		const fixture = freshProject("journal-legacy-settle");
+		const journal = await load("workflow/task-journal.js");
+		const taskId = "t-20261206132000-legacy-settle";
+		const reportPath = reportFile(fixture.paths, taskId);
+		mkdirSync(dirname(reportPath), { recursive: true });
+		const base = { taskId, reworkPrompt: "[rework from boss]\n补一句" };
+		try {
+			// ① 无报告：无论有无基线都未结算。
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, acceptedAt: Date.now(), started: { at: Date.now() } }) === false,
+				"没有报告文件时必须判未结算",
+			);
+			// ② 前轮旧报告（mtime 早于本轮起跑）：缺基线也必须判未结算，供恢复重跑。
+			const oldAt = Date.now() - 60_000;
+			writeFileSync(reportPath, "前轮旧报告", "utf8");
+			utimesSync(reportPath, oldAt / 1000, oldAt / 1000);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, {
+					...base,
+					acceptedAt: oldAt + 1_000,
+					started: { at: oldAt + 2_000 },
+				}) === false,
+				`缺基线且报告早于本轮起跑时必须判未结算：${JSON.stringify(journal.reportStatKey(reportPath))}`,
+			);
+			// ③ 本轮新报告（mtime 晚于本轮起跑）：缺基线也要判已结算，不误恢复。
+			writeFileSync(reportPath, "本轮新报告", "utf8");
+			const startedAt = Date.now() - 5_000;
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, acceptedAt: startedAt - 1_000, started: { at: startedAt } }) === true,
+				"缺基线但报告写于本轮起跑之后时必须判已结算",
+			);
+			// ④ 有基线：既有语义不动——基线等于当前 stat ⇒ 未结算；不等 ⇒ 已结算。
+			const currentKey = journal.reportStatKey(reportPath);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, {
+					...base,
+					priorReportKey: currentKey,
+					acceptedAt: 1,
+					started: { at: 1 },
+				}) === false,
+				"有基线且与当前报告一致时必须判未结算",
+			);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, {
+					...base,
+					priorReportKey: "0:0:0",
+					acceptedAt: 1,
+					started: { at: 1 },
+				}) === true,
+				"有基线且报告已更新时必须判已结算",
+			);
+			// ⑤ 非返工行保持「报告存在即已结算」。
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { taskId, acceptedAt: 1, started: { at: 1 } }) === true,
+				"非返工行报告存在即已结算",
+			);
+		} finally {
+			rmSync(fixture.dir, { recursive: true, force: true });
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/E35a-窗口返工写盘失败（非 root/Windows）：回调跑过也不泄漏 pending 基线、账本零写入",
+	async () => {
+		// chmod 造真写失败在 root / Windows 上不成立：沿用本域 I7 的条件跳过；成功路径断言留在 E35。
+		if (process.platform === "win32") skip("Windows 下 chmod 不产生可移植的读失败");
+		if (process.getuid?.() === 0) skip("root 下撤写权限不产生 EACCES");
+		const fixture = freshGitProject("ledger-window-baseline-unpersisted");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-window-baseline-unpersisted",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const roundEntered = Promise.withResolvers();
+		rt.pool.runTask = async (_name, _text, _timeout, signal) => {
+			roundEntered.resolve();
+			await new Promise((resolve) => {
+				if (signal?.aborted) return resolve();
+				signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { status: "failed", error: "cancelled" };
+		};
+		const stewardDir = dirname(fixture.paths.tasks);
+		let taskId;
+		try {
+			const created = await rt.createTask("w1", "窗口返工基线：写盘失败");
+			taskId = created.taskId;
+			await roundEntered.promise;
+			const pending = rt.pending.get(taskId);
+			assert(pending?.started !== undefined, "前置：回合必须已在跑");
+			pending.dirReady = false;
+			// 账本写盘失败（steward 根只读）：回调执行过一次但没落盘，pending 上的基线不得先落内存
+			// （否则重试/后续快照会把没落盘的基线带进下一轮，变成泄漏的"已结算"凭据）。
+			chmodSync(stewardDir, 0o555);
+			try {
+				const talk = await rt.reworkTask("boss", taskId, "写盘失败时打回");
+				assert(!talk.ok, `写盘失败返工必须显式失败：${JSON.stringify(talk)}`);
+			} finally {
+				chmodSync(stewardDir, 0o755);
+			}
+			assert(
+				rt.pending.get(taskId)?.priorReportKey === undefined,
+				`未落盘不得先污染活 pending 的基线：${JSON.stringify(rt.pending.get(taskId)?.priorReportKey)}`,
+			);
+			const failedRow = readTaskLedger(fixture.paths).get(taskId);
+			assert(failedRow?.run?.priorReportKey === undefined, `账本不得有基线写入：${JSON.stringify(failedRow?.run)}`);
+			assert(failedRow?.run?.reworkPrompt === undefined, `账本不得有正文写入：${JSON.stringify(failedRow?.run)}`);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/E35-窗口返工补基线只认落盘：已有基线一字不动，成功落盘后 pending 继承同一基线",
+	async () => {
+		const fixture = freshGitProject("ledger-window-baseline-persist");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-window-baseline-persist",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const roundEntered = Promise.withResolvers();
+		rt.pool.runTask = async (_name, _text, _timeout, signal) => {
+			roundEntered.resolve();
+			await new Promise((resolve) => {
+				if (signal?.aborted) return resolve();
+				signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { status: "failed", error: "cancelled" };
+		};
+		let taskId;
+		try {
+			const created = await rt.createTask("w1", "窗口返工基线：已有基线不动、缺基线后续继承");
+			taskId = created.taskId;
+			await roundEntered.promise;
+			const pending = rt.pending.get(taskId);
+			assert(pending?.started !== undefined, "前置：回合必须已在跑");
+			pending.dirReady = false;
+			// ② 已有基线（run 与 pending 各带一个）：成功返工后一字不动。
+			const ledger = readTaskLedger(fixture.paths);
+			ledger.get(taskId).run.priorReportKey = "k-keep";
+			writeTaskLedger(fixture.paths, ledger);
+			rt.tasks.reloadAssignedTasks();
+			pending.priorReportKey = "k-keep";
+			const keep = await rt.reworkTask("boss", taskId, `已有基线：${taskId} 再补一句`);
+			assert(keep.ok, `已有基线的窗口返工必须成功：${JSON.stringify(keep)}`);
+			const keptRow = readTaskLedger(fixture.paths).get(taskId);
+			assert(keptRow?.run?.priorReportKey === "k-keep", `已有基线必须一字不动：${JSON.stringify(keptRow?.run)}`);
+			assert(pending.priorReportKey === "k-keep", `pending 已有基线必须一字不动：${pending.priorReportKey}`);
+
+			// ③ 无基线的成功路径：落盘后 pending 继承账本上那一份（同一值，不许各写各的）。
+			const ledger2 = readTaskLedger(fixture.paths);
+			delete ledger2.get(taskId).run.priorReportKey;
+			writeTaskLedger(fixture.paths, ledger2);
+			rt.tasks.reloadAssignedTasks();
+			delete pending.priorReportKey;
+			const fresh = await rt.reworkTask("boss", taskId, `补基线：${taskId} 收尾`);
+			assert(fresh.ok, `无基线的窗口返工必须成功：${JSON.stringify(fresh)}`);
+			const freshRow = readTaskLedger(fixture.paths).get(taskId);
+			assert(
+				typeof freshRow?.run?.priorReportKey === "string" && freshRow.run.priorReportKey.length > 0,
+				`成功落盘后 run 必须带基线：${JSON.stringify(freshRow?.run)}`,
+			);
+			assert(
+				pending.priorReportKey === freshRow.run.priorReportKey,
+				`pending 只有在账本确认落盘后才继承同一基线：${JSON.stringify({ pending: pending.priorReportKey, run: freshRow.run.priorReportKey })}`,
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/N1-非文件 report 不判结算：目录/符号链接占位保留恢复资格、可读普通文件才算结算证据",
+	async () => {
+		const fixture = freshProject("journal-nonfile-report");
+		const journal = await load("workflow/task-journal.js");
+		const taskId = "t-20261206133000-nonfile-report";
+		const reportPath = reportFile(fixture.paths, taskId);
+		mkdirSync(dirname(reportPath), { recursive: true });
+		const startedAt = Date.now() - 5_000;
+		const base = {
+			taskId,
+			reworkPrompt: "[rework from boss]\n补一句",
+			acceptedAt: startedAt - 1_000,
+			started: { at: startedAt },
+		};
+		const seededRec = {
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "正文",
+			state: "active",
+			reportPath,
+			createdAt: base.acceptedAt,
+			generation: 1,
+			run: {
+				sessionId: "sess-nonfile-report",
+				sender: "boss",
+				generation: 1,
+				acceptedAt: base.acceptedAt,
+				started: { at: startedAt },
+				reworkPrompt: base.reworkPrompt,
+			},
+		};
+		try {
+			// ① 报告路径被占为目录：目录也有 ino/mtime/size，但绝不是本轮结算报告 —— 判结算就会误恢复后重跑。
+			mkdirSync(reportPath);
+			utimesSync(reportPath, Date.now() / 1000, Date.now() / 1000);
+			assert(
+				journal.reportStatKey(reportPath) === "missing",
+				`目录占位不得给报告签名：${JSON.stringify(journal.reportStatKey(reportPath))}`,
+			);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, base) === false,
+				`缺基线 + 目录占位必须判未结算：${JSON.stringify(journal.reportStatKey(reportPath))}`,
+			);
+			seedLedger(fixture.paths, [seededRec]);
+			assert(
+				journal.readTasks(fixture.paths).some((task) => task.taskId === taskId),
+				"目录占位行必须保留在 readTasks 里等恢复重结算/重跑",
+			);
+			// ② 有基线(missing) + 目录占位：两侧都必须是 "missing"，不得比出一份「更新过的报告」。
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, priorReportKey: "missing" }) === false,
+				`有基线(missing) + 目录占位必须判未结算：${JSON.stringify(journal.reportStatKey(reportPath))}`,
+			);
+			// ③ 同一路径换成写于起跑之后的可读普通文件：这才算本轮结算证据，账本行被收掉。
+			rmSync(reportPath, { recursive: true, force: true });
+			writeFileSync(reportPath, "本轮报告", "utf8");
+			const currentKey = journal.reportStatKey(reportPath);
+			assert(currentKey !== "missing", "可读普通文件必须给 stat 签名");
+			assert(
+				journal.isTaskReportSettled(fixture.paths, base) === true,
+				"可读普通文件写于本轮起跑之后必须判结算",
+			);
+			assert(
+				!journal.readTasks(fixture.paths).some((task) => task.taskId === taskId),
+				"已结算行必须从 readTasks 收掉",
+			);
+			// ④ 有基线两侧：与当前普通文件 stat 一致 ⇒ 未结算；换成新普通文件 ⇒ 已结算。
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, priorReportKey: currentKey }) === false,
+				"有基线(旧文件)且报告未更新时必须判未结算",
+			);
+			writeFileSync(reportPath, "返工后的新报告", "utf8");
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, priorReportKey: currentKey }) === true,
+				"有基线(旧文件) + 换新普通文件必须判结算",
+			);
+			// ⑤ 符号链接指向普通文件：链接本身不是报告文件（写报告用的是 writeFile+renameSync 的普通文件）。
+			const realReport = join(fixture.dir, "real-report-target.md");
+			writeFileSync(realReport, "链接目标的报告", "utf8");
+			rmSync(reportPath, { force: true });
+			symlinkSync(realReport, reportPath);
+			assert(
+				journal.reportStatKey(reportPath) === "missing",
+				`符号链接不得给报告签名：${JSON.stringify(journal.reportStatKey(reportPath))}`,
+			);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, base) === false,
+				"符号链接占位必须判未结算（保留恢复资格）",
+			);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, priorReportKey: "missing" }) === false,
+				"有基线(missing) + 符号链接占位必须判未结算",
+			);
+			// ⑥ 非返工行同样只认普通文件：目录/链接占位不是报告，不得因此收掉恢复资格。
+			rmSync(reportPath, { force: true });
+			mkdirSync(reportPath);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { taskId, acceptedAt: base.acceptedAt }) === false,
+				"非返工行遇到目录占位也必须判未结算",
+			);
+		} finally {
+			rmSync(fixture.dir, { recursive: true, force: true });
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/N2-结算判定只用一次 lstat 快照：存在性证据与 key/mtime 同源，不再二次 stat",
+	async () => {
+		const fixture = freshProject("journal-single-snapshot");
+		const journal = await load("workflow/task-journal.js");
+		const taskId = "t-20261206134000-single-snapshot";
+		const reportPath = reportFile(fixture.paths, taskId);
+		mkdirSync(dirname(reportPath), { recursive: true });
+		const startedAt = Date.now() - 5_000;
+		const base = {
+			taskId,
+			reworkPrompt: "[rework from boss]\n补一句",
+			acceptedAt: startedAt - 1_000,
+			started: { at: startedAt },
+		};
+		try {
+			// ① 目录占位没有快照：判定入口拿不到「普通文件」证据时直接未结算，不会再去算 key。
+			mkdirSync(reportPath);
+			assert(journal.reportSnapshot(reportPath) === undefined, "目录占位不得产出报告快照");
+			assert(journal.reportStatKey(reportPath) === "missing", "目录占位不得给报告签名");
+			// ② 普通文件：同一份快照既作证据又给出 key/mtime，key 与 reportStatKey 完全同源。
+			rmSync(reportPath, { recursive: true, force: true });
+			writeFileSync(reportPath, "本轮报告", "utf8");
+			const snap = journal.reportSnapshot(reportPath);
+			assert(
+				snap !== undefined && typeof snap.key === "string" && typeof snap.mtimeMs === "number",
+				`普通文件必须产出快照：${JSON.stringify(snap)}`,
+			);
+			assert(snap.key === journal.reportStatKey(reportPath), "key 必须与快照同源，不能第二次 stat 得出");
+			assert(snap.mtimeMs > startedAt, "快照 mtime 必须是这份文件自己的");
+			// ③ 判定与快照自洽：拿快照 key 当基线 ⇒ 未结算；换旧基线 ⇒ 已结算。
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, priorReportKey: snap.key }) === false,
+				"快照 key 作基线时必须判未结算",
+			);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, { ...base, priorReportKey: "0:0:0" }) === true,
+				"旧基线 + 快照证明有新报告时必须判结算",
+			);
+		} finally {
+			rmSync(fixture.dir, { recursive: true, force: true });
+		}
 	},
 );
