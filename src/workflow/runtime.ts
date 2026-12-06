@@ -310,6 +310,9 @@ export class StewardRuntime {
 
 			hire: (inputs, applicant) => rt.hire(inputs, applicant),
 			fire: (names, actor) => rt.fire(names, actor),
+			createDepartment: (name, manager, options) => rt.createDepartment(name, manager, options),
+			moveMembers: (department, members, options) => rt.moveMembers(department, members, options),
+			appointManager: (department, manager, options) => rt.appointManager(department, manager, options),
 			createTask: (target, text, assigner, source, brief) => rt.createTask(target, text, assigner, source, brief),
 			updateTask: (actor, taskId, patch) => rt.updateTask(actor, taskId, patch),
 			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
@@ -374,6 +377,7 @@ export class StewardRuntime {
 				event.kind === "update_task" ||
 				event.kind === "plan" ||
 				event.kind === "worktree" ||
+				event.kind === "dept" ||
 				event.kind === "wait_timeout" ||
 				event.kind === "wait_barrier"
 			) {
@@ -392,6 +396,8 @@ export class StewardRuntime {
 					this.delivery.handleMemberPlan(actor, event);
 				} else if (event.kind === "worktree") {
 					void this.delivery.handleMemberWorktree(actor, event);
+				} else if (event.kind === "dept") {
+					void this.delivery.handleMemberDept(actor, event);
 				} else if (event.kind === "wait_barrier") {
 					const armed = this.armWaitBarrier(sender.name, { tasks: event.tasks, mode: "all" });
 					if (armed.skipped && waitSkippedNotice(sender.role)) {
@@ -1271,12 +1277,28 @@ export class StewardRuntime {
 
 	// ---- 团队编制、审批、暂离/召回与交接（委派给 RosterController） ----
 
-	createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string; department?: string }> {
-		return this.roster.createDepartment(name, manager);
+	createDepartment(
+		name: string,
+		manager: string,
+		options?: { parent?: string; members?: string[]; actor?: string },
+	): Promise<{ ok: boolean; message: string; department?: string }> {
+		return this.roster.createDepartment(name, manager, options);
 	}
 
-	appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }> {
-		return this.roster.appointManager(department, manager);
+	moveMembers(
+		department: string,
+		members: string[],
+		options?: { actor?: string },
+	): Promise<{ ok: boolean; message: string; moved?: string[] }> {
+		return this.roster.moveMembers(department, members, options);
+	}
+
+	appointManager(
+		department: string,
+		manager: string,
+		options?: { actor?: string },
+	): Promise<{ ok: boolean; message: string }> {
+		return this.roster.appointManager(department, manager, options);
 	}
 
 	handoverBacklog(): Array<{ department: string; count: number; vacated: string[] }> {

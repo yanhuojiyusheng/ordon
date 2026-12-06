@@ -679,3 +679,189 @@ await check("两级可见与汇报链：boss 与各级部长向下只看两级�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("dept 工具与组织调整：boss 与部长建部/调人/换帅均静默通知、自动重绑且遵守层级边界", async () => {
+	const { ROLE_TOOLS } = await load("rack/rack-protocol.js");
+	const { createDeptTool } = await load("tools/boss/dept.js");
+	const { createMemberTools } = await load("tools/member/index.js");
+	assert(ROLE_TOOLS.manager.includes("dept"), "manager 应拥有 dept 工具");
+	for (const role of ["worker", "reviewer", "planner"]) {
+		assert(!ROLE_TOOLS[role].includes("dept"), `${role} 不应拥有 dept 工具`);
+	}
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-tool-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "worker", department: "" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "" },
+			{ name: "w2", codename: "何明", role: "worker", department: "" },
+			{ name: "w3", codename: "沈砚", role: "worker", department: "" },
+			{ name: "w4", codename: "顾青", role: "worker", department: "" },
+			{ name: "other", codename: "周宁", role: "worker", department: "" },
+		], hireMembers);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rebound = [];
+		const dirtyMarked = [];
+		const said = [];
+		const inserted = [];
+		const contexts = new Map();
+		rt.pool.rebindRole = async (name) => { rebound.push(name); };
+		rt.pool.markRoleDirty = (name) => { dirtyMarked.push(name); };
+		rt.pool.say = async (name, text, opts) => { said.push({ name, text, opts }); return true; };
+		rt.pool.insert = async (name, text) => { inserted.push({ name, text }); return ""; };
+		rt.pool.setContext = async (name, ctx) => { contexts.set(name, ctx); };
+		try {
+			const bossDeptTool = createDeptTool(() => rt);
+			// 1) boss 建一级部门并同步划入多名现有直属成员
+			const c1 = await bossDeptTool.execute("t1", {
+				action: "create",
+				name: "eng",
+				manager: "m1",
+				members: ["w1", "w2", "w3"],
+			}, undefined, undefined, {});
+			assert(!c1.isError, `boss 建部应成功：${c1.content[0].text}`);
+			const afterC1 = loadTeam(paths);
+			assert(afterC1.members.m1.role === "manager" && afterC1.members.m1.department === "eng", "m1 应升为 eng 部长");
+			assert(["w1", "w2", "w3"].every((n) => afterC1.members[n].department === "eng"), "w1/w2/w3 应进入 eng");
+			assert(rebound.includes("m1") && rebound.includes("w1") && rebound.includes("w2") && rebound.includes("w3"), `全部受影响成员都应 rebind：${rebound}`);
+			assert(said.length === 4 && said.every((s) => s.opts?.spawn === false && s.text.includes("组织调整通知") && s.text.includes("汇报链")), `受影响成员应收到静默组织调整通知：${JSON.stringify(said)}`);
+			assert(inserted.length === 0, `组织调整不得触发 pool.insert 唤醒模型：${inserted.length}`);
+			assert(contexts.get("w1")?.state?.includes("dept=eng") && contexts.get("w1")?.state?.includes("林舟(manager)"), `w1 的注入块应立即刷新所属部门与上级：${contexts.get("w1")?.state}`);
+
+			// 2) 在跑成员调部门走延迟重绑，不阻断也不丢失通知
+			rebound.length = 0;
+			dirtyMarked.length = 0;
+			said.length = 0;
+			rt.tracker.begin("w4", "t-run");
+			const mv1 = await bossDeptTool.execute("t2", { action: "move", department: "eng", members: ["w4"] }, undefined, undefined, {});
+			assert(!mv1.isError, `boss 调入在跑成员应成功：${mv1.content[0].text}`);
+			assert(dirtyMarked.includes("w4") && !rebound.includes("w4"), `在跑成员应标记延迟重绑而非阻塞 rebind：dirty=${dirtyMarked} rebound=${rebound}`);
+			assert(said.some((s) => s.name === "w4" && s.text.includes("eng")), "在跑成员仍应收到静默通知");
+			rt.tracker.finish("w4");
+
+			// 3) 成员侧 dept 工具发事件 → 一级部长在 eng 下建二级子部门、调人、换帅
+			const emitted = [];
+			const [memberDeptTool] = createMemberTools(["dept"], 1, "manager", "eng", (ev) => { emitted.push(ev); return true; }, () => {});
+			const subCall = await memberDeptTool.execute("m-1", { action: "create", name: "cache", manager: "w1", members: ["w2"] });
+			assert(subCall.details.status === "submitted" && emitted.length === 1 && emitted[0].kind === "dept", "成员 dept 工具应产出 dept 事件");
+
+			const replies = [];
+			rt.delivery.replyToManager = async (_actor, text) => { replies.push(text); };
+			said.length = 0;
+			await rt.delivery.handleMemberDept({ name: "m1", generation: 1 }, emitted[0]);
+			const afterSub = loadTeam(paths);
+			assert(afterSub.departments.find((d) => d.name === "cache")?.parent === "eng", "m1 建的 cache 应隶属 eng");
+			assert(afterSub.members.w1.role === "manager" && afterSub.members.w1.department === "cache", "w1 应升为 cache 部长");
+			assert(afterSub.members.w2.department === "cache", "w2 应调入 cache");
+			assert(said.some((s) => s.name === "w2" && s.text.includes("阿岩(w1)/cache → 林舟(m1)/eng → boss")), `w2 通知应带完整三级汇报链：${JSON.stringify(said)}`);
+
+			// 4) 一级部长可在本部与直属子部间调非部长成员，且可更换直属子部部长
+			await rt.delivery.handleMemberDept({ name: "m1", generation: 1 }, {
+				kind: "dept", requestId: "r-mv", generation: 1, action: "move", department: "cache", members: ["w3"],
+			});
+			assert(loadTeam(paths).members.w3.department === "cache", "m1 应能把本部直属 w3 调进 cache");
+
+			await rt.delivery.handleMemberDept({ name: "m1", generation: 1 }, {
+				kind: "dept", requestId: "r-lead", generation: 1, action: "lead", department: "cache", manager: "w2",
+			});
+			const afterLead = loadTeam(paths);
+			assert(afterLead.departments.find((d) => d.name === "cache")?.manager === "w2" && afterLead.members.w1.role === "worker", "m1 应能更换直属子部 cache 部长");
+
+			// 5) 边界拦截：二级部长再建三级子部被层级上限拦；一级部长越界调外部成员或调回直属被拦；普通员工被拦
+			replies.length = 0;
+			await rt.delivery.handleMemberDept({ name: "w2", generation: 1 }, {
+				kind: "dept", requestId: "r-deep", generation: 1, action: "create", name: "l3", manager: "w3",
+			});
+			assert(replies.at(-1)?.includes("层级超出上限"), `二级部长再建子部应被 maxDepartmentDepth 拦截：${replies.at(-1)}`);
+
+			await rt.delivery.handleMemberDept({ name: "m1", generation: 1 }, {
+				kind: "dept", requestId: "r-out", generation: 1, action: "move", department: "eng", members: ["other"],
+			});
+			assert(replies.at(-1)?.includes("不在") && loadTeam(paths).members.other.department === "", `一级部长不得跨界调外部门成员：${replies.at(-1)}`);
+
+			await rt.delivery.handleMemberDept({ name: "m1", generation: 1 }, {
+				kind: "dept", requestId: "r-direct", generation: 1, action: "move", department: "direct", members: ["w4"],
+			});
+			assert(replies.at(-1)?.includes("仅 boss") && loadTeam(paths).members.w4.department === "eng", `主管不得把成员调回直属：${replies.at(-1)}`);
+
+			await rt.delivery.handleMemberDept({ name: "w3", generation: 1 }, {
+				kind: "dept", requestId: "r-worker", generation: 1, action: "create", name: "bad", manager: "w1",
+			});
+			assert(replies.at(-1)?.includes("主管"), `普通员工不得调用 dept：${replies.at(-1)}`);
+
+			// 6) boss 可将成员调回直属 boss
+			const back = await bossDeptTool.execute("t3", { action: "move", department: "", members: ["w4"] }, undefined, undefined, {});
+			assert(!back.isError && loadTeam(paths).members.w4.department === "", `boss 应可将成员调回直属：${back.content[0].text}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("hire 超员提醒：直属人数超过 5 人时提示建部门/子部门，已达层级上限不误报", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-hire-hint-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "d1", codename: "甲一", role: "worker", department: "" },
+			{ name: "d2", codename: "甲二", role: "worker", department: "" },
+			{ name: "d3", codename: "甲三", role: "worker", department: "" },
+			{ name: "d4", codename: "甲四", role: "worker", department: "" },
+		], hireMembers);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: () => {},
+			onChange: () => {},
+		});
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.setContext = async () => {};
+		try {
+			// 第 5 人：正好 5 人，不触发提醒
+			const h5 = await rt.hire([{ name: "d5", codename: "甲五", role: "worker", department: "" }]);
+			assert(h5.ok && !h5.message.includes("组织建议"), `直属 5 人不应触发超员提醒：${h5.message}`);
+			// 第 6 人：超过 5 人，触发 boss 建部建议
+			const h6 = await rt.hire([{ name: "d6", codename: "甲六", role: "worker", department: "" }]);
+			assert(h6.ok && h6.message.includes("组织建议") && h6.message.includes("dept"), `直属 6 人应提示用 dept 建部：${h6.message}`);
+
+			// 建一级部 eng，L1 部长扩编到直属 6 人 → 触发子部门建议
+			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6"] });
+			const l1Hire = await rt.hire(
+				[{ name: "e1", codename: "乙一", role: "worker", department: "eng" }],
+				{ name: "d1", generation: 1, department: "eng" },
+			);
+			assert(l1Hire.ok && l1Hire.message.includes("组织建议") && l1Hire.message.includes("子部门"), `一级部长直属超 5 人应提示划分子部门：${l1Hire.message}`);
+
+			// 建二级部 cache，L2 部长满 6 人（已达 maxDepartmentDepth=2）不误报划分子部门
+			await rt.createDepartment("cache", "d2", { parent: "eng" });
+			const l2Hire = await rt.hire(
+				[
+					{ name: "c1", codename: "丙一", role: "worker", department: "cache" },
+					{ name: "c2", codename: "丙二", role: "worker", department: "cache" },
+					{ name: "c3", codename: "丙三", role: "worker", department: "cache" },
+					{ name: "c4", codename: "丙四", role: "worker", department: "cache" },
+					{ name: "c5", codename: "丙五", role: "worker", department: "cache" },
+					{ name: "c6", codename: "丙六", role: "worker", department: "cache" },
+				],
+				{ name: "d2", generation: 1, department: "cache" },
+			);
+			assert(l2Hire.ok && !l2Hire.message.includes("组织建议"), `已达最大部门层级的二级部长不应提示再建子部门：${l2Hire.message}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

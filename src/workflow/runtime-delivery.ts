@@ -11,6 +11,7 @@ import { clipText } from "./report.js";
 import {
 	messageFrom,
 	type DelegateEvent,
+	type DeptEvent,
 	type FinishTaskEvent,
 	type MemberIdentity,
 	type PlanEvent,
@@ -787,6 +788,51 @@ export class DeliveryController {
 		}
 		const dropped = this.host.discardWorktree(taskId);
 		await this.replyToManager(actor, dropped.message);
+	}
+
+	async handleMemberDept(actor: MemberIdentity, event: DeptEvent): Promise<void> {
+		const team = this.host.reload();
+		const sender = team.members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const verdict = authorize(team, { from: actor.name, action: "dept" });
+		if (!verdict.ok) {
+			await this.replyToManager(actor, verdict.reason ?? "dept refused");
+			return;
+		}
+		if (event.action === "create") {
+			const deptName = (event.name ?? event.department ?? "").trim();
+			const manager = (event.manager ?? "").trim();
+			if (!deptName || !manager) {
+				await this.replyToManager(actor, "dept create 需要提供子部门名 name 和部长 manager");
+				return;
+			}
+			const result = await this.host.createDepartment(deptName, manager, {
+				parent: sender.department,
+				members: event.members,
+				actor: actor.name,
+			});
+			await this.replyToManager(actor, result.message);
+			return;
+		}
+		if (event.action === "move") {
+			const targetDept = (event.department ?? event.name ?? "").trim();
+			const members = Array.isArray(event.members) ? event.members : [];
+			if (!targetDept || members.length === 0) {
+				await this.replyToManager(actor, "dept move 需要提供目标部门 department 和成员列表 members");
+				return;
+			}
+			const result = await this.host.moveMembers(targetDept, members, { actor: actor.name });
+			await this.replyToManager(actor, result.message);
+			return;
+		}
+		const targetDept = (event.department ?? event.name ?? "").trim();
+		const manager = (event.manager ?? "").trim();
+		if (!targetDept || !manager) {
+			await this.replyToManager(actor, "dept lead 需要提供直属子部门 department 和新部长 manager");
+			return;
+		}
+		const result = await this.host.appointManager(targetDept, manager, { actor: actor.name });
+		await this.replyToManager(actor, result.message);
 	}
 
 	async handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {

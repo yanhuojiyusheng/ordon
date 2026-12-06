@@ -222,6 +222,11 @@ export class RackProcess {
 		if (spawning) await spawning;
 		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"));
 	}
+
+	/** 成员在当前活着的 rack 里是否已有活跃会话（用于非冷启动静默投递）。 */
+	hasMember(member: string): boolean {
+		return this.isUp && this.spawned.has(member);
+	}
 	private listeners: Array<(session: string, event: RackEvent) => void> = [];
 	private crashListeners: Array<(reason: string, members: string[]) => void> = [];
 	private recoverListeners: Array<(member: string) => void> = [];
@@ -1305,6 +1310,11 @@ export class RackPool implements Host {
 		}
 	}
 
+	/** 标记成员角色/部门/提示词已变化，下次空闲或派活前平滑重绑（不打断在途回合）。 */
+	markRoleDirty(member: string): void {
+		this.rolesToRefresh.add(member);
+	}
+
 	/** 角色变更后按原会话文件重绑，失败时下次连接继续尝试。 */
 	async rebindRole(member: string): Promise<void> {
 		await this.changeBinding(member, async () => {
@@ -1363,7 +1373,14 @@ export class RackPool implements Host {
 		}
 	}
 
-	async say(name: string, text: string): Promise<void> {
+	async say(name: string, text: string, options?: { spawn?: boolean }): Promise<void> {
+		if (options?.spawn === false) {
+			const rackName = this.memberRack.get(name);
+			const rack = rackName ? this.racks.get(rackName) : undefined;
+			if (!rack?.hasMember(name)) return;
+			await rack.sendIfUp({ type: "say", name, text }, 15_000);
+			return;
+		}
 		const rack = await this.ensureMember(name);
 		await rack.send({ type: "say", name, text }, 30_000);
 	}

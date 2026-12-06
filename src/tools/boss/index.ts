@@ -4,6 +4,7 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.js";
 import { createBoardTool } from "./board.js";
 import { createCreateTaskTool } from "./create-task.js";
+import { createDeptTool } from "./dept.js";
 import { createFinishTaskTool } from "./finish-task.js";
 import { createFireTool } from "./fire.js";
 import { createGetTaskTool } from "./get-task.js";
@@ -28,6 +29,7 @@ export function registerBossTools(
 	pi.registerTool(createResumeTool(getRuntime));
 	pi.registerTool(createHireTool(getRuntime));
 	pi.registerTool(createFireTool(getRuntime));
+	pi.registerTool(createDeptTool(getRuntime));
 	pi.registerTool(createNoteTool(getRuntime));
 	pi.registerTool(createBoardTool(getRuntime));
 	pi.registerTool(createCreateTaskTool(getRuntime));

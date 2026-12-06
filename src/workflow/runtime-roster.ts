@@ -3,7 +3,8 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { withStateLock } from "../project/lock.js";
 import { assertSafeName, memberSessionFile, reportFile } from "../project/paths.js";
-import { writeMemberPersona } from "../prompts/roles.js";
+import { upOf, writeMemberPersona } from "../prompts/roles.js";
+import { roleLabel } from "../rack/rack-protocol.js";
 import {
 	isEmptyTeam,
 	reconcileApproval,
@@ -14,11 +15,20 @@ import {
 } from "../team/approval.js";
 import { applyHire, authorize, locate } from "../team/authz.js";
 import {
+	ancestorManagersOf,
 	appointManager,
 	checkDepartments,
 	createDepartment as createDepartmentEntry,
+	departmentBy,
+	departmentDepth,
 	departmentLabel,
+	departmentOf,
+	directReportsOf,
+	isSameOrDirectChildDepartment,
 	membersOf,
+	moveInto,
+	moveMemberToDirect,
+	parentOf,
 } from "../team/department.js";
 import { evaluateHire } from "../team/hire.js";
 import {
@@ -95,25 +105,144 @@ export class RosterController {
 		this.host = host;
 	}
 
-	async createDepartment(name: string, manager: string): Promise<{ ok: boolean; message: string; department?: string }> {
+	private formatMemberReportingChain(team: Team, member: Member): string {
+		const ancestors = ancestorManagersOf(team, member);
+		const parts = ancestors.map((item) =>
+			item.manager
+				? `${item.manager.codename}(${item.manager.name})/${item.department}`
+				: `(空缺)/${item.department}`,
+		);
+		parts.push("boss");
+		return parts.join(" → ");
+	}
+
+	/**
+	 * 组织调整后的统一收尾（不额外唤醒 LLM、不打断在途任务）：
+	 * 1. 对闲置成员立即 `rebind`（刷新角色/工具/系统提示词），在跑成员标记待重绑；
+	 * 2. 强制刷新受影响成员的 `[STEWARD ACTIVE]` 注入块；
+	 * 3. 通过静默 `pool.say`（`spawn: false`）往活跃会话追加组织调整通知；
+	 * 4. 向全员推送最新编制上下文快照。
+	 */
+	private async syncRestructuredMembers(
+		names: readonly string[],
+		reasonFor: (member: Member) => string,
+	): Promise<string[]> {
+		const unique = [...new Set(names.filter(Boolean))];
+		const warnings: string[] = [];
+		for (const name of unique) {
+			const member = this.host.team.members[name];
+			if (!member) continue;
+			const running = this.host.tracker.get(name)?.state === "running";
+			if (running) {
+				this.host.wire(member);
+				if (typeof this.host.pool.markRoleDirty === "function") {
+					this.host.pool.markRoleDirty(name);
+				}
+				warnings.push(`（${member.codename} 正在执行任务，身份与工具将在本轮结束后平滑切换）`);
+			} else {
+				const warning = await this.host.rebind(name);
+				if (warning) warnings.push(warning);
+			}
+			await this.host.syncMemberContext(name, true).catch(() => {});
+			const up = upOf(this.host.team, member);
+			const upMember = up !== "boss" ? this.host.team.members[up] : undefined;
+			const upLabel = up === "boss" ? "boss" : upMember ? `${upMember.codename}(${upMember.name})` : up;
+			const chain = this.formatMemberReportingChain(this.host.team, member);
+			const notice = `[steward] 组织调整通知：${reasonFor(member)}。你当前身份：${roleLabel(member.role)}（${member.role}），所属：${departmentLabel(member)}，直属上级：${upLabel}，汇报链：${chain}。你的 [STEWARD ACTIVE] 编制块已同步更新，请继续当前工作，后续协作与汇报按新编制执行。`;
+			if (typeof this.host.pool.say === "function") {
+				await this.host.pool.say(name, notice, { spawn: false }).catch(() => {});
+			}
+		}
+		this.host.broadcastMemberContexts(false);
+		return warnings;
+	}
+
+	async createDepartment(
+		name: string,
+		manager: string,
+		options: { parent?: string; members?: string[]; actor?: string } = {},
+	): Promise<{ ok: boolean; message: string; department?: string }> {
 		this.host.reload();
 		try {
 			const paths = this.host.paths;
+			const actor = options.actor ?? "boss";
+			const maxDepth = this.host.config.maxDepartmentDepth;
 			let deptName = "";
 			let deptManager = "";
+			let deptParent: string | undefined;
+			const movedNames: string[] = [];
 			// 锁内重读最新花名册再建部：不能把意图写进内存后交给 `save()` 走 `mergeTeam` 的陈旧合并
 			// （盘上更新的那份会把刚建好的部门角色/成员盖回去）。
 			this.commitRosterChange((disk) => {
-				const resolvedManager = locate(disk, manager)?.name ?? manager;
-				const dept = createDepartmentEntry(disk, paths, { name, manager: resolvedManager });
+				let effectiveParent = (options.parent ?? "").trim() || undefined;
+				let actorDept = "";
+				if (actor !== "boss") {
+					const verdict = authorize(disk, { from: actor, action: "dept" });
+					if (!verdict.ok) throw new Error(verdict.reason ?? "没有建部门权限");
+					const actorMember = disk.members[actor];
+					actorDept = actorMember ? departmentOf(actorMember) : "";
+					if (!actorDept) throw new Error("未找到你所在的部门，无法建立子部门");
+					if (effectiveParent && effectiveParent !== actorDept) {
+						throw new Error(`主管只能在本部门「${actorDept}」下建立直属子部门（不能指定父部门「${effectiveParent}」）`);
+					}
+					effectiveParent = actorDept;
+				}
+				const resolvedManager = locate(disk, manager);
+				if (!resolvedManager) {
+					throw new Error(`没有成员「${manager}」：建部要先指定一名已在岗的部长`);
+				}
+				if (actor !== "boss") {
+					if (resolvedManager.name === actor) throw new Error("不能将自己任命为子部门部长");
+					if (departmentOf(resolvedManager) !== actorDept || resolvedManager.role === "manager") {
+						throw new Error(`主管只能从「${actorDept}」直属非部长成员中任命子部门部长（${resolvedManager.codename} 不在范围内）`);
+					}
+				}
+				const extraMembers: Member[] = [];
+				const seenExtra = new Set<string>([resolvedManager.name]);
+				for (const raw of options.members ?? []) {
+					const token = raw.trim();
+					if (!token) continue;
+					const m = locate(disk, token);
+					if (!m) throw new Error(`没有成员「${token}」`);
+					if (m.name === "boss" || m.role === "boss") throw new Error("boss 不能调入部门");
+					if (seenExtra.has(m.name)) continue;
+					if (actor !== "boss") {
+						if (m.name === actor) throw new Error("不能将自己调入子部门");
+						if (departmentOf(m) !== actorDept || m.role === "manager") {
+							throw new Error(`主管只能把「${actorDept}」直属非部长成员调入子部门（${m.codename} 不在范围内）`);
+						}
+					}
+					seenExtra.add(m.name);
+					extraMembers.push(m);
+				}
+				const dept = createDepartmentEntry(disk, paths, {
+					name,
+					manager: resolvedManager.name,
+					parent: effectiveParent,
+					maxDepth,
+				});
+				for (const m of extraMembers) {
+					moveInto(disk, dept, m, m.role === "manager" ? "worker" : undefined);
+					movedNames.push(m.name);
+				}
 				deptName = dept.name;
 				deptManager = dept.manager;
+				deptParent = dept.parent;
 			});
-			const warning = await this.host.rebind(deptManager);
+			const affected = [deptManager, ...movedNames];
+			const warnings = await this.syncRestructuredMembers(affected, (member) =>
+				member.name === deptManager
+					? `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长`
+					: `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」`,
+			);
 			this.host.onChange();
+			const parentNote = deptParent ? `（隶属「${deptParent}」）` : "";
+			const movedNote = movedNames.length > 0
+				? `，同步调入 ${movedNames.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、")}`
+				: "";
 			return {
 				ok: true,
-				message: `已建部门「${deptName}」，部长 ${this.host.codenameOf(deptManager)}(${deptManager})。${warning}`,
+				message: `已建部门「${deptName}」${parentNote}，部长 ${this.host.codenameOf(deptManager)}(${deptManager})${movedNote}。${warnings.join("")}`,
 				department: deptName,
 			};
 		} catch (error) {
@@ -121,23 +250,138 @@ export class RosterController {
 		}
 	}
 
-	async appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }> {
+	async moveMembers(
+		department: string,
+		members: string[],
+		options: { actor?: string } = {},
+	): Promise<{ ok: boolean; message: string; moved?: string[] }> {
+		this.host.reload();
+		try {
+			const actor = options.actor ?? "boss";
+			const tokens = members.map((m) => m.trim()).filter(Boolean);
+			if (tokens.length === 0) {
+				return { ok: false, message: "请至少指定一名要调整的成员" };
+			}
+			const rawTarget = department.trim();
+			const toDirect = rawTarget === "" || rawTarget === "direct" || rawTarget === "直属";
+			let targetName = "";
+			const moved: string[] = [];
+			this.commitRosterChange((disk) => {
+				let actorDept = "";
+				if (actor !== "boss") {
+					const verdict = authorize(disk, { from: actor, action: "dept" });
+					if (!verdict.ok) throw new Error(verdict.reason ?? "没有成员调动权限");
+					const actorMember = disk.members[actor];
+					actorDept = actorMember ? departmentOf(actorMember) : "";
+					if (!actorDept) throw new Error("未找到你所在的部门，无法调动成员");
+					if (toDirect) throw new Error("主管不能把成员调离本部门体系（仅 boss 可将成员调为直属）");
+				}
+				const targetDept = toDirect ? undefined : departmentBy(disk, rawTarget);
+				if (!toDirect && !targetDept) {
+					throw new Error(`没有部门「${rawTarget}」`);
+				}
+				if (actor !== "boss" && targetDept && !isSameOrDirectChildDepartment(disk, targetDept.name, actorDept)) {
+					throw new Error(`主管只能在「${actorDept}」与直属子部门之间调动成员（目标「${targetDept.name}」超出范围）`);
+				}
+				targetName = targetDept ? targetDept.name : "";
+				const seen = new Set<string>();
+				const targets: Member[] = [];
+				for (const token of tokens) {
+					const member = locate(disk, token);
+					if (!member) throw new Error(`没有成员「${token}」`);
+					if (member.name === "boss" || member.role === "boss") throw new Error("不能调动 boss");
+					if (seen.has(member.name)) continue;
+					if (actor !== "boss") {
+						if (member.name === actor) throw new Error("不能调动自己");
+						if (member.role === "manager") {
+							throw new Error(`「${member.codename}」是部门部长，换任请使用 dept(action="lead")`);
+						}
+						const curDept = departmentOf(member);
+						if (!curDept || !isSameOrDirectChildDepartment(disk, curDept, actorDept)) {
+							throw new Error(`「${member.codename}」不在「${actorDept}」及直属子部门范围内，不能调动`);
+						}
+					}
+					seen.add(member.name);
+					targets.push(member);
+				}
+				for (const member of targets) {
+					const curDept = departmentOf(member);
+					if (toDirect) {
+						if (!curDept) continue;
+						moveMemberToDirect(disk, member);
+						moved.push(member.name);
+					} else if (targetDept) {
+						if (curDept === targetDept.name) continue;
+						moveInto(disk, targetDept, member, member.role === "manager" ? "worker" : undefined);
+						moved.push(member.name);
+					}
+				}
+			});
+			if (moved.length === 0) {
+				return { ok: true, message: "所选成员已在目标归属中，无需调整。", moved: [] };
+			}
+			const warnings = await this.syncRestructuredMembers(moved, () =>
+				targetName ? `你已调入部门「${targetName}」` : "你已调回直属 boss（无部门）",
+			);
+			this.host.onChange();
+			const who = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、");
+			const dest = targetName ? `部门「${targetName}」` : "直属 boss";
+			return {
+				ok: true,
+				message: `已将 ${who} 调至 ${dest}。${warnings.join("")}`,
+				moved,
+			};
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+	}
+
+	async appointManager(
+		department: string,
+		manager: string,
+		options: { actor?: string } = {},
+	): Promise<{ ok: boolean; message: string }> {
 		this.host.reload();
 		try {
 			const paths = this.host.paths;
+			const actor = options.actor ?? "boss";
 			let deptName = "";
 			let deptManager = "";
 			let previous: string | undefined;
 			// 同建部：换部长也要在锁内基于最新花名册执行，否则新旧角色会被 stale 合并反向盖回。
 			this.commitRosterChange((disk) => {
+				if (actor !== "boss") {
+					const verdict = authorize(disk, { from: actor, action: "dept" });
+					if (!verdict.ok) throw new Error(verdict.reason ?? "没有任免部长权限");
+					const actorMember = disk.members[actor];
+					const actorDept = actorMember ? departmentOf(actorMember) : "";
+					const targetDept = departmentBy(disk, department);
+					if (!targetDept) throw new Error(`没有部门「${department || "(空)"}」`);
+					if (!actorDept || parentOf(disk, targetDept.name) !== actorDept) {
+						throw new Error(`主管只能任免「${actorDept}」直属子部门的部长（「${targetDept.name}」不是你的直属子部门）`);
+					}
+					const cand = locate(disk, manager);
+					if (!cand) throw new Error(`没有成员「${manager}」`);
+					if (cand.name === actor) throw new Error("不能将自己任命为子部门部长");
+					const candDept = departmentOf(cand);
+					if (candDept !== actorDept && candDept !== targetDept.name) {
+						throw new Error(`只能从「${actorDept}」或「${targetDept.name}」现有成员中任命部长（${cand.codename} 不在范围内）`);
+					}
+					if (cand.role === "manager" && candDept !== targetDept.name) {
+						throw new Error(`「${cand.codename}」已是其他部门部长，不能由主管跨部门调任`);
+					}
+				}
 				const resolvedManager = locate(disk, manager)?.name ?? manager;
 				const result = appointManager(disk, paths, department, resolvedManager);
 				deptName = result.dept.name;
 				deptManager = result.dept.manager;
 				previous = result.previous;
 			});
-			const warnings = await Promise.all(
-				[deptManager, previous].filter((name): name is string => Boolean(name)).map((name) => this.host.rebind(name)),
+			const affected = [deptManager, previous].filter((name): name is string => Boolean(name));
+			const warnings = await this.syncRestructuredMembers(affected, (member) =>
+				member.name === deptManager
+					? `你已被任命为部门「${deptName}」部长`
+					: `部门「${deptName}」已换任新部长，你的角色已调整为 ${roleLabel(member.role)}`,
 			);
 			const delivered = warnings[0] ? 0 : await this.deliverHandover(deptName);
 			const summary = this.handoverSummary(deptName, delivered);
@@ -523,6 +767,27 @@ export class RosterController {
 				details: result.members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 			});
 			this.host.broadcastMemberContexts(false);
+			if (result.ok && result.status === "admitted") {
+				const directCount = directReportsOf(this.host.team, actor).length;
+				const maxDepth = this.host.config.maxDepartmentDepth;
+				if (directCount > 5) {
+					if (actor === "boss" && maxDepth >= 1) {
+						result = {
+							...result,
+							message: `${result.message}\n[组织建议] 你当前直属成员已达 ${directCount} 人（>5），建议按职责用 dept({ action: "create", name, manager, members }) 划分部门，再由各部长统筹本部门工作。`,
+						};
+					} else if (actor !== "boss") {
+						const actorMember = this.host.team.members[actor];
+						const actorDept = actorMember ? departmentOf(actorMember) : "";
+						if (actorDept && departmentDepth(this.host.team, actorDept) < maxDepth) {
+							result = {
+								...result,
+								message: `${result.message}\n[组织建议] 你当前直属下属已达 ${directCount} 人（>5），可在「${actorDept}」下用 dept({ action: "create", name, manager, members }) 划分子部门以降低管理跨度。`,
+							};
+						}
+					}
+				}
+			}
 		}
 		this.host.onChange();
 		return result;

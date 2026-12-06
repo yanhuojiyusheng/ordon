@@ -33,6 +33,7 @@ export type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
 export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
+export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
 export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
 export type MemberIdentity = Pick<Member, "name" | "generation">;
@@ -248,6 +249,21 @@ export interface RuntimeHost {
 	// 跨子控制器协作入口（通过 runtime 转发，保持单测对 runtime 方法的 spy 依然生效）。
 	hire(inputs: HireInput[], applicant?: { name: string; generation: number; department: string }): Promise<HireResult>;
 	fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }>;
+	createDepartment(
+		name: string,
+		manager: string,
+		options?: { parent?: string; members?: string[]; actor?: string },
+	): Promise<{ ok: boolean; message: string; department?: string }>;
+	moveMembers(
+		department: string,
+		members: string[],
+		options?: { actor?: string },
+	): Promise<{ ok: boolean; message: string; moved?: string[] }>;
+	appointManager(
+		department: string,
+		manager: string,
+		options?: { actor?: string },
+	): Promise<{ ok: boolean; message: string }>;
 	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
 	updateTask(actor: string, taskId: string, patch: TaskPatchInput): Promise<UpdateTaskResult>;
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
