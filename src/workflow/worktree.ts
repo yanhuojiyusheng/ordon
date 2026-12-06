@@ -1448,10 +1448,35 @@ function markerExists(root: string, name: string): boolean {
 }
 
 /**
+ * 批量 cherry-pick / revert 的 sequencer 队列类型。
+ *
+ * `--no-commit` 批量挑拣冲突时不会写 CHERRY_PICK_HEAD；冲突清空后工作区干净，单条标记和
+ * unmerged 索引都看不出现场，只有 sequencer/todo 还在。首条有效动作决定是 pick 还是 revert。
+ */
+function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
+	const located = git(root, ["rev-parse", "--git-path", "sequencer/todo"]);
+	const todoPath = located.ok ? located.stdout.trim() : "";
+	if (!todoPath) return undefined;
+	let todo: string;
+	try {
+		todo = readFileSync(resolve(root, todoPath), "utf8");
+	} catch {
+		return undefined;
+	}
+	for (const line of todo.split("\n")) {
+		const verb = line.trim().split(/\s+/)[0];
+		if (verb === "pick") return "cherry-pick";
+		if (verb === "revert") return "revert";
+	}
+	return undefined;
+}
+
+/**
  * 主目录是不是停在一次没做完的操作上，以及是哪一种。
  *
  * 标记路径一律交给 `git rev-parse --git-path` 解析：worktree / submodule 场景下
  * `<root>/.git` 是指向别处的**文件**，硬拼 `<root>/.git/MERGE_HEAD` 会永远报「不存在」。
+ * 批量 cherry-pick / revert 的单条标记在 `--no-commit` 阶段可能缺失，补查 sequencer/todo。
  * 一个标记都认不出、索引却仍有 unmerged 条目时，只报「拿不准」，不替用户猜 abort 参数。
  */
 function pendingState(root: string): PendingState | undefined {
@@ -1470,6 +1495,8 @@ function pendingState(root: string): PendingState | undefined {
 	}
 	if (markerExists(root, "CHERRY_PICK_HEAD")) return { kind: "cherry-pick", conflicting };
 	if (markerExists(root, "REVERT_HEAD")) return { kind: "revert", conflicting };
+	const sequencer = sequencerKind(root);
+	if (sequencer) return { kind: sequencer, conflicting };
 	if (conflicting.length) return { kind: "unmerged", conflicting };
 	return undefined;
 }

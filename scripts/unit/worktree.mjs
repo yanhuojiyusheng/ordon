@@ -629,6 +629,108 @@ await check("worktree：revert 现场给 git revert --abort，不落回含糊的
 	}
 });
 
+await check("worktree：批量 cherry-pick --no-commit 清空冲突后仍按 sequencer 拦下", () => {
+	const dir = freshRepo("wt-sequencer-pick");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-seq-pick" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		// 两个都从 main 切出的提交改同一行：批量 --no-commit 在第二笔冲突，且不写 CHERRY_PICK_HEAD。
+		for (const [branch, text] of [["pick-a", "pick-a\n"], ["pick-b", "pick-b\n"]]) {
+			wt.git(dir, ["switch", "-qc", branch], false);
+			writeFileSync(join(dir, "README.md"), text);
+			wt.git(dir, ["commit", "-qam", branch], false);
+			wt.git(dir, ["switch", "-q", "main"], false);
+		}
+		wt.git(dir, ["cherry-pick", "--no-commit", "pick-a", "pick-b"]);
+		const todoPath = join(dir, wt.git(dir, ["rev-parse", "--git-path", "sequencer/todo"]).stdout.trim());
+		assert(wt.git(dir, ["status", "--porcelain"]).stdout.includes("UU README.md"), "前置：应停在 cherry-pick 冲突");
+		assert(!wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "前置：--no-commit 冲突时没有 CHERRY_PICK_HEAD");
+		assert(existsSync(todoPath), "前置：应留下 sequencer/todo");
+		assert(wt.pendingGitState(dir)?.kind === "cherry-pick", "冲突阶段就应按 sequencer 判成 cherry-pick");
+
+		// 恢复冲突文件后工作区干净，但 cherry-pick 仍在进行。
+		wt.git(dir, ["checkout", "HEAD", "--", "README.md"], false);
+		wt.git(dir, ["add", "README.md"], false);
+		assert(wt.dirtyProjectFiles(dir).files.length === 0, "前置：冲突恢复后项目文件应干净");
+		assert(!wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "前置：干净阶段仍没有 CHERRY_PICK_HEAD");
+		assert(existsSync(todoPath), "前置：sequencer/todo 仍在");
+		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `只剩 sequencer 的 cherry-pick 现场也必须拦下：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未完成的 cherry-pick"), `应判成 cherry-pick：${merged.reason}`);
+		assert(merged.reason.includes("git cherry-pick --abort"), `应给 cherry-pick --abort：${merged.reason}`);
+		assert(!merged.reason.includes("git merge --abort"), `不该退化成 merge --abort：${merged.reason}`);
+		assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head && wt.dirtyProjectFiles(dir).files.length === 0, "拦下时主目录不应被改动");
+		wt.git(dir, ["cherry-pick", "--abort"], false);
+		assert(!existsSync(todoPath), "提示的 git cherry-pick --abort 应能清掉 sequencer");
+		const after = wt.mergeWorktree(record);
+		assert(after.ok, `收拾现场后应能正常合并：${JSON.stringify(after)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：批量 revert 只剩 sequencer 时仍判 revert 并给 revert --abort", () => {
+	const dir = freshRepo("wt-sequencer-revert");
+	try {
+		const record = wt.createWorktree({ root: dir, taskId: "t-seq-revert" });
+		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		// 顺序提交 c1/c2 后回到 base 批量回退：第二笔冲突，--no-commit 留下 sequencer。
+		wt.git(dir, ["switch", "-qc", "rev-c1"], false);
+		writeFileSync(join(dir, "README.md"), "rev-c1\n");
+		wt.git(dir, ["commit", "-qam", "rev-c1"], false);
+		wt.git(dir, ["switch", "-qc", "rev-c2"], false);
+		writeFileSync(join(dir, "README.md"), "rev-c2\n");
+		wt.git(dir, ["commit", "-qam", "rev-c2"], false);
+		wt.git(dir, ["switch", "-q", "main"], false);
+		wt.git(dir, ["revert", "--no-commit", "rev-c1", "rev-c2"]);
+		assert(wt.git(dir, ["status", "--porcelain"]).stdout.includes("UU README.md"), "前置：应停在 revert 冲突");
+		wt.git(dir, ["checkout", "HEAD", "--", "README.md"], false);
+		wt.git(dir, ["add", "README.md"], false);
+		// 模拟 sequencer 独立于单条标记的阶段：清掉 REVERT_HEAD 后只看队列。
+		wt.git(dir, ["update-ref", "-d", "REVERT_HEAD"], false);
+		const todoPath = join(dir, wt.git(dir, ["rev-parse", "--git-path", "sequencer/todo"]).stdout.trim());
+		assert(wt.dirtyProjectFiles(dir).files.length === 0, "前置：冲突恢复后项目文件应干净");
+		assert(!wt.git(dir, ["rev-parse", "--verify", "REVERT_HEAD"]).ok, "前置：单条标记已不在");
+		assert(existsSync(todoPath), "前置：sequencer/todo 仍在");
+		assert(wt.pendingGitState(dir)?.kind === "revert", "只剩 sequencer 也应判成 revert");
+		const merged = wt.mergeWorktree(record);
+		assert(!merged.ok, `只剩 sequencer 的 revert 现场也必须拦下：${JSON.stringify(merged)}`);
+		assert(merged.reason.includes("未完成的 revert"), `应判成 revert：${merged.reason}`);
+		assert(merged.reason.includes("git revert --abort"), `应给 git revert --abort：${merged.reason}`);
+		wt.git(dir, ["revert", "--abort"], false);
+		assert(!existsSync(todoPath), "提示的 git revert --abort 应能清掉 sequencer");
+		const after = wt.mergeWorktree(record);
+		assert(after.ok, `收拾现场后应能正常合并：${JSON.stringify(after)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：linked worktree 内的 sequencer 也能识别", () => {
+	const dir = freshRepo("wt-sequencer-linked");
+	let linked;
+	try {
+		linked = wt.createWorktree({ root: dir, taskId: "t-seq-linked" });
+		for (const [branch, text] of [["link-pick-a", "link-a\n"], ["link-pick-b", "link-b\n"]]) {
+			wt.git(linked.path, ["switch", "-qc", branch], false);
+			writeFileSync(join(linked.path, "README.md"), text);
+			wt.git(linked.path, ["commit", "-qam", branch], false);
+			wt.git(linked.path, ["switch", "-q", linked.branch], false);
+		}
+		wt.git(linked.path, ["cherry-pick", "--no-commit", "link-pick-a", "link-pick-b"]);
+		wt.git(linked.path, ["checkout", "HEAD", "--", "README.md"], false);
+		wt.git(linked.path, ["add", "README.md"], false);
+		assert(wt.git(linked.path, ["status", "--porcelain"]).stdout.trim() === "", "前置：linked worktree 工作区应干净");
+		assert(wt.pendingGitState(linked.path)?.kind === "cherry-pick", "应通过 worktree 私有 gitdir 找到 sequencer/todo");
+		wt.git(linked.path, ["cherry-pick", "--abort"], false);
+		assert(wt.pendingGitState(linked.path) === undefined, "abort 后 sequencer 现场应消失");
+	} finally {
+		if (linked) wt.removeWorktree(linked, { force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：本次冲突时如实说明隔离目录已提交 steward 提交", () => {
 	const dir = freshRepo("wt-iso-commit");
 	try {
