@@ -1,9 +1,10 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { ProjectBusyError, withPathLock } from "../project/lock.js";
+import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { normalizeTaskTitle } from "./brief.js";
 import { clipText } from "./report.js";
+import { readTaskLedger } from "./task-store.js";
 import type { TaskLifecycleState } from "./inject.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
 
@@ -283,20 +284,36 @@ function compactTaskHistory(paths: StewardPaths): void {
 	try {
 		const content = readFileSync(paths.taskHistory, "utf8");
 		const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
-		if (lines.length > COMPACT_THRESHOLD_LINES) {
-			const kept: TaskHistoryRecord[] = [];
-			for (const line of lines) {
-				const parsed = parseHistoryLine(line);
-				if (parsed) kept.push(parsed);
-			}
-			const trimmed = kept.slice(-MAX_TASK_HISTORY);
-			const tmp = `${paths.taskHistory}.${process.pid}.tmp`;
-			writeFileSync(tmp, `${trimmed.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
-			renameSync(tmp, paths.taskHistory);
-		}
+		if (lines.length <= COMPACT_THRESHOLD_LINES) return;
+		// 加锁顺序固定为「历史锁 → state 锁」且 state 侧用 `timeoutMs: 0` 非阻塞：
+		// 另一个前台正持有 state 锁做读改写的工单提交时，本轮压缩直接跳过（下次追加再压），
+		// 绝不排队等待，否则会与「state 锁内写账本、锁外追加历史」的路径反向等待成环。
+		// 拿锁后再读账本，保证保护集合基于与写盘同一时刻的已提交账本快照（避免读到落账前的旧快照，
+		// 把刚挂接的活跃父单裁掉）。
+		withStateLock(paths, () => compactTaskHistoryLocked(paths), { timeoutMs: 0 });
 	} catch {
-		// 压缩失败不影响历史记录追加。
+		// state 锁忙（或压缩失败）：本轮跳过压缩，不影响历史记录追加。
 	}
+}
+
+/** 真正执行裁剪（调用方已同时持有任务历史锁与 state 锁）。 */
+function compactTaskHistoryLocked(paths: StewardPaths): void {
+	const content = readFileSync(paths.taskHistory, "utf8");
+	const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
+	if (lines.length <= COMPACT_THRESHOLD_LINES) return;
+	const kept: TaskHistoryRecord[] = [];
+	for (const line of lines) {
+		const parsed = parseHistoryLine(line);
+		if (parsed) kept.push(parsed);
+	}
+	const keepIds = protectedAncestryIds(paths);
+	// 账本不可读时无从判断活跃父链，宁可暂时超过阈值也不裁：等账本恢复后的下一轮再压缩。
+	if (!keepIds) return;
+	const recentFrom = Math.max(0, kept.length - MAX_TASK_HISTORY);
+	const trimmed = kept.filter((row, index) => index >= recentFrom || keepIds.has(row.taskId));
+	const tmp = `${paths.taskHistory}.${process.pid}.tmp`;
+	writeFileSync(tmp, `${trimmed.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
+	renameSync(tmp, paths.taskHistory);
 }
 
 function readHistoryFile(filePath: string): TaskHistoryRecord[] {
@@ -323,4 +340,47 @@ export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory"
 	const currentRows = readHistoryFile(paths.taskHistory);
 	const out = legacyRows.length > 0 ? [...legacyRows, ...currentRows] : currentRows;
 	return out.length > limit ? out.slice(-limit) : out;
+}
+
+/**
+ * 读取历史全量，供需要沿父链回溯的调用点建 id→parent 索引。落盘侧 `appendTaskHistory` 超阈值后会压缩到最近 `MAX_TASK_HISTORY` 条，
+ * 全量读取成本有界；按「最近 N 条」截尾会丢掉早已结单的中间父单，使祖先→孙单的父链在中间断链。
+ */
+export function readTaskHistoryAll(paths: Pick<StewardPaths, "root" | "taskHistory">): TaskHistoryRecord[] {
+	return readTaskHistory(paths, Number.MAX_SAFE_INTEGER);
+}
+
+/**
+ * 落盘压缩时额外保留「活跃任务父链闭包」：活跃账本里每个 `parentTaskId` 沿历史（含旧位置文件）向上回溯到的已结单父单，
+ * 即使落在最近 `MAX_TASK_HISTORY` 条之外也留在盘上，否则跨压缩后父链照样断。
+ *
+ * 锁复用结论：`readTaskLedger` 是无锁纯读（`tasks.json` 由 `writeJsonAtomic` 原子 rename，读到的必是完整快照），
+ * 在任务历史锁内调用不会反向等 `state.sqlite`，两把锁之间不存在环，可安全复用。
+ *
+ * 返回 `undefined` 表示账本不可读：此时无法确定活跃父链，压缩必须保守跳过本轮，否则会把仍被活跃工单引用的
+ * 已结单父单裁掉，恢复账本后结单守卫就查不到孙单（实测 601 行被裁到 500 行、中间父单永久丢失、finish 放跑）。
+ */
+function protectedAncestryIds(paths: StewardPaths): Set<string> | undefined {
+	const keep = new Set<string>();
+	try {
+		// 父链回溯必须读「历史全量」并含旧位置文件（旧版本写在团队根目录的 task-history.jsonl）：
+		// 只读当前 logs 文件时，链「活跃单 → 旧文件里的中间父 → 当前文件里的祖先」会在中间停住，祖先照样被裁。
+		const historyById = new Map<string, TaskHistoryRecord>(readTaskHistoryAll(paths).map((row) => [row.taskId, row]));
+		const ledger = readTaskLedger(paths);
+		const liveIds = new Set(ledger.keys());
+		for (const rec of ledger.values()) {
+			let cursor = rec.parentTaskId?.trim();
+			const seen = new Set<string>();
+			// 活账本里的行自身仍在盘上（tasks.json），无需在历史里保护；只在历史段里向上收集闭包。
+			while (cursor && !seen.has(cursor) && !liveIds.has(cursor)) {
+				seen.add(cursor);
+				keep.add(cursor);
+				cursor = historyById.get(cursor)?.parentTaskId?.trim();
+			}
+		}
+	} catch {
+		// 账本不可读：保守延后压缩（本轮不裁），保住结单守卫对活跃父链的拦截；写历史本身不受影响。
+		return undefined;
+	}
+	return keep;
 }

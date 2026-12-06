@@ -21,7 +21,7 @@ import { buildSharedFact, recordFact } from "./facts.js";
 import { removeHandoverByTaskId } from "./handover.js";
 import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
-import { appendTaskHistory, readTaskHistory } from "./task-history.js";
+import { appendTaskHistory, readTaskHistory, readTaskHistoryAll } from "./task-history.js";
 import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
 	hasVisibleText,
@@ -1468,7 +1468,7 @@ export class TaskController {
 				if (!historyParentById) {
 					historyParentById = new Map();
 					try {
-						for (const h of readTaskHistory(this.host.paths, 500)) {
+						for (const h of readTaskHistoryAll(this.host.paths)) {
 							const p = h.parentTaskId?.trim();
 							if (p) historyParentById.set(h.taskId, p);
 						}

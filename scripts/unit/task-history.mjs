@@ -30,7 +30,7 @@ import {
 	stewardPaths,
 } from "./lib/context.mjs";
 
-const { appendTaskHistory, readTaskHistory } = await load(
+const { appendTaskHistory, readTaskHistory, readTaskHistoryAll } = await load(
 	"workflow/task-history.js",
 );
 const { withStateLock } = await load("project/lock.js");
@@ -902,3 +902,178 @@ await check("结单历史：已有文件缺少尾部换行时自动补分隔再�
 		`缺尾换行追加后两条记录都应完整可读：${JSON.stringify(rows.map((r) => r.taskId))}`,
 	);
 });
+
+await check(
+	"结单历史：账本短时不可读时保守延后裁剪，恢复后仍保住活跃父链",
+	() => {
+		const { paths } = freshProject("task-history-ledger-unreadable");
+		const ledger = {
+			version: 2,
+			tasks: [{ taskId: "live-grandchild", target: "xu", parentTaskId: "t-m2" }],
+		};
+		writeFileSync(paths.tasks, JSON.stringify(ledger), "utf8");
+		appendTaskHistory(paths, record("t-m2", { createdAt: 1, finishedAt: 2 }));
+		// 账本短时不可读：这期间无论追加多少都不得裁剪，否则活跃父链引用的中间父单会被永久删掉
+		writeFileSync(paths.tasks, "{ 无法读取", "utf8");
+		for (let i = 0; i < 600; i += 1) appendTaskHistory(paths, record(`t-fill-${i}`));
+		const rolled = historyLines(paths);
+		assert(
+			rolled.length === 601,
+			`账本不可读时不得裁剪（应保留 601 行，实际 ${rolled.length}）`,
+		);
+		assert(
+			rolled.some((r) => r.taskId === "t-m2"),
+			"不可读期间中间父单必须留在盘上",
+		);
+		// 账本恢复后下一轮追加再压缩：仍被活跃父链引用的 M2 必须留下
+		writeFileSync(paths.tasks, JSON.stringify(ledger), "utf8");
+		appendTaskHistory(paths, record("t-trigger"));
+		const compacted = historyLines(paths);
+		assert(
+			compacted.length === 501,
+			`恢复后应压回最近 500 条加 1 条新记录，实际 ${compacted.length}`,
+		);
+		assert(
+			!compacted.some((r) => r.taskId === "t-fill-0"),
+			"恢复后窗口外的普通历史仍应被裁掉（不能整体不压缩）",
+		);
+		assert(
+			compacted.some((r) => r.taskId === "t-m2"),
+			"恢复后仍被活跃父链引用的中间父单必须留在盘上",
+		);
+		const display = readTaskHistory(paths);
+		assert(
+			display.length === 200 &&
+				!display.some((r) => r.taskId === "t-m2"),
+			"展示窗口仍按最近 200 条，不得被全量读取改变",
+		);
+	},
+);
+
+await check(
+	"结单历史：父链跨旧位置文件（团队根目录 task-history.jsonl）时压缩仍保留活跃祖先",
+	() => {
+		const { paths } = freshProject("task-history-legacy-ancestry");
+		// 旧版本把历史写在团队根目录；升级后新记录写 logs/，两条文件由 readTaskHistory 合并读取。
+		const legacyFile = join(paths.root, "task-history.jsonl");
+		writeFileSync(
+			legacyFile,
+			`${JSON.stringify(record("t-m2", { createdAt: 1, finishedAt: 2, parentTaskId: "t-m1" }))}\n`,
+			"utf8",
+		);
+		writeFileSync(
+			paths.tasks,
+			JSON.stringify({
+				version: 2,
+				tasks: [{ taskId: "live-c", target: "xu", parentTaskId: "t-m2" }],
+			}),
+			"utf8",
+		);
+		const rows = [
+			JSON.stringify(record("t-m1", { createdAt: 3, finishedAt: 4 })),
+			...Array.from({ length: 600 }, (_, i) =>
+				JSON.stringify(record(`fill-${i}`, { createdAt: 100 + i, finishedAt: 100 + i })),
+			),
+		];
+		writeFileSync(paths.taskHistory, `${rows.join("\n")}\n`, "utf8");
+		appendTaskHistory(paths, record("t-trigger")); // 601 行 → 触发压缩
+		const merged = readTaskHistoryAll(paths);
+		const ids = new Set(merged.map((h) => h.taskId));
+		assert(ids.has("t-m2"), "旧位置文件里的中间父单必须仍在");
+		assert(ids.has("t-m1"), "跨旧文件的祖先必须仍被保护（当前实现只看当前文件会把它裁掉）");
+		assert(!ids.has("fill-0"), "窗口外普通历史仍应裁掉");
+		assert(historyLines(paths).length === 501, `当前文件应压回 500 条窗口行加 1 条跨文件保护行，实际 ${historyLines(paths).length}`);
+	},
+);
+
+const RACE_CHILD_SOURCE = `
+const { existsSync } = await import("node:fs");
+const { writeFileSync } = await import("node:fs");
+const { join } = await import("node:path");
+const { pathToFileURL } = await import("node:url");
+const buildDir = process.env.STEWARD_UNIT_BUILD;
+const { appendTaskHistory } = await import(pathToFileURL(join(buildDir, "workflow/task-history.js")).href);
+const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+const paths = stewardPaths(process.env.RACE_DIR);
+const cell = new Int32Array(new SharedArrayBuffer(4));
+while (!existsSync(process.env.RACE_GATE)) Atomics.wait(cell, 0, 0, 1);
+appendTaskHistory(paths, {
+	version: 1,
+	taskId: "child-append",
+	assigner: "chen",
+	assignerLabel: "陈简",
+	target: "xu",
+	targetLabel: "许禾",
+	department: "修复部",
+	text: "跨前台竞态追加",
+	outcome: "done",
+	createdAt: 500,
+	finishedAt: 600,
+	durationMs: 100,
+	closedBy: "chen",
+	closedByLabel: "陈简",
+});
+writeFileSync(process.env.RACE_MARKER, "done");
+`;
+
+await check(
+	"结单历史：另一前台持 state 锁提交期间压缩跳过本轮，不按旧快照裁掉活跃父单",
+	async () => {
+		const { dir, paths } = freshProject("task-history-state-race");
+		const seedRows = [
+			JSON.stringify(record("t-m1", { createdAt: 1, finishedAt: 2 })),
+			...Array.from({ length: 598 }, (_, i) =>
+				JSON.stringify(record(`fill-${i}`, { createdAt: 10 + i, finishedAt: 10 + i })),
+			),
+		];
+		writeFileSync(paths.taskHistory, `${seedRows.join("\n")}\n`, "utf8");
+		appendTaskHistory(paths, record("t-m2", { createdAt: 3, finishedAt: 4, parentTaskId: "t-m1" })); // 600 行，未压缩
+		writeFileSync(
+			paths.tasks,
+			JSON.stringify({ version: 2, tasks: [{ taskId: "live-other", target: "xu" }] }),
+			"utf8",
+		);
+		const gate = join(dir, "race.gate");
+		const marker = join(dir, "race.marker");
+		const child = new Promise((resolve, reject) => {
+			const proc = spawn(process.execPath, ["--input-type=module", "-e", RACE_CHILD_SOURCE], {
+				env: { ...process.env, RACE_DIR: dir, RACE_GATE: gate, RACE_MARKER: marker },
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			let err = "";
+			proc.stderr.on("data", (chunk) => {
+				err += chunk;
+			});
+			proc.on("error", reject);
+			proc.on("close", (code) => {
+				if (code === 0) resolve();
+				else reject(new Error(`子进程退出码 ${code}：${err}`));
+			});
+		});
+		const cell = new Int32Array(new SharedArrayBuffer(4));
+		const waitFor = (predicate, budgetMs) => {
+			const end = Date.now() + budgetMs;
+			while (!predicate() && Date.now() < end) Atomics.wait(cell, 0, 0, 5);
+			return predicate();
+		};
+		// 前台 A：持 state 锁做一次「读改写」提交，提交期间另一个前台触发压缩。
+		withStateLock(paths, () => {
+			writeFileSync(gate, "go");
+			const done = waitFor(() => existsSync(marker), 10_000);
+			assert(done, "子进程未在预算内完成追加与压缩");
+			const ledger = JSON.parse(readFileSync(paths.tasks, "utf8"));
+			ledger.tasks.push({ taskId: "live-c", target: "xu", parentTaskId: "t-m2" });
+			writeFileSync(paths.tasks, JSON.stringify(ledger), "utf8");
+		});
+		await child;
+		const all = readTaskHistoryAll(paths);
+		const ids = new Set(all.map((h) => h.taskId));
+		assert(ids.has("t-m2"), "另一前台压缩时不得裁掉即将被新单挂接的中间父单");
+		assert(ids.has("t-m1"), "父链上的祖先同样不得按旧账本快照被裁");
+		assert(historyLines(paths).length === 601, `本轮应跳过压缩（保持 601 行），实际 ${historyLines(paths).length}`);
+		appendTaskHistory(paths, record("t-trigger")); // 锁释放后的下一轮压缩：C 已在账本里，父链必须留下
+		const after = new Set(readTaskHistoryAll(paths).map((h) => h.taskId));
+		assert(after.has("t-m2") && after.has("t-m1"), "下一轮压缩仍须保留活跃父链");
+		assert(!after.has("fill-0"), "下一轮压缩应正常裁掉窗口外普通历史");
+	},
+);

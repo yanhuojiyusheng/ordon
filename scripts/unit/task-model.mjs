@@ -5683,3 +5683,102 @@ await check("task-model/two-phase-finish：finishTask 先中止回合再删活�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复三类场景下顶层单结单都必须被拦住", async () => {
+	const { appendTaskHistory, readTaskHistory, readTaskHistoryAll } = await load("workflow/task-history.js");
+	const makeTree = async (dir) => {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.runTask = async () => ({ status: "done", text: "结论：子单交付完成" });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		// boss 根 R ← m_rev 顶层单 M1 ← m_fix 中间单 M2（结单进历史）← 活跃孙单 C
+		const root = await rt.createTask("boss", "根任务：守卫验证");
+		const m1 = await rt.createTask("m_rev", "顶层单：审查部收口", "boss");
+		const m2 = await rt.createTask("m_fix", "中间单：修复部实现", "m_rev");
+		await rt.settlePending(3000);
+		const m2Fin = await rt.finishTask("m_rev", m2.taskId, { outcome: "done", summary: "中间单已完成" });
+		assert(m2Fin.ok, `中间单应能正常结单：${m2Fin.message}`);
+		const c = await rt.createTask("w1", "孙单：回归复测", "m_fix", undefined, { parentTaskId: m2.taskId });
+		await rt.settlePending(3000);
+		return { rt, paths, root, m1, m2, c };
+	};
+	const filler = (paths, from, to) => {
+		const now = Date.now();
+		for (let i = from; i < to; i += 1) {
+			appendTaskHistory(paths, {
+				version: 1,
+				taskId: `fill-${i}`,
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w2",
+				targetLabel: "阿青",
+				department: "修复部",
+				text: "历史填充记录",
+				outcome: "done",
+				createdAt: now,
+				finishedAt: now,
+				durationMs: 0,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			});
+		}
+	};
+	const assertBlocked = async (rt, m1, c, scene) => {
+		const fin = await rt.finishTask("boss", m1.taskId, { outcome: "done", summary: "顶层单收口" });
+		assert(!fin.ok && fin.message.includes("未结子工单"), `${scene}：孙单仍在途时顶层单必须被拦住：${JSON.stringify(fin)}`);
+		assert(rt.assignedTasks.has(c.taskId), `${scene}：拦结单后孙单必须仍在活账本里`);
+	};
+	// 场景 1：历史 520 条（未达 600 压缩阈值），中间父单被挤出最近 500 条读取窗口
+	const d1 = mkdtempSync(join(tmpdir(), "steward-guard-window-"));
+	try {
+		const { rt, paths, m1, m2, c } = await makeTree(d1);
+		try {
+			filler(paths, 0, 520);
+			assert(!readTaskHistory(paths, 500).some((h) => h.taskId === m2.taskId), "构造前提：中间单在最近 500 条窗口之外");
+			assert(!readTaskHistory(paths).some((h) => h.taskId === m2.taskId), "构造前提：展示窗口（最近 200 条）也看不到中间单");
+			await assertBlocked(rt, m1, c, "超窗场景");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(d1, { recursive: true, force: true });
+	}
+	// 场景 2：追加越过 600 行触发落盘压缩，仍被活跃父链引用的中间父单必须活下来
+	const d2 = mkdtempSync(join(tmpdir(), "steward-guard-compact-"));
+	try {
+		const { rt, paths, m1, m2, c } = await makeTree(d2);
+		try {
+			filler(paths, 0, 601);
+			assert(!readTaskHistoryAll(paths).some((h) => h.taskId === "fill-0"), "压缩后窗口外普通历史应被裁掉");
+			assert(readTaskHistoryAll(paths).some((h) => h.taskId === m2.taskId), "压缩后中间父单必须留在盘上");
+			await assertBlocked(rt, m1, c, "压缩后场景");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(d2, { recursive: true, force: true });
+	}
+	// 场景 3：账本短时不可读时不得压缩（否则父单被裁 + 恢复后拦不住）；恢复后下一轮压缩仍保留父单
+	const d3 = mkdtempSync(join(tmpdir(), "steward-guard-ledger-"));
+	try {
+		const { rt, paths, m1, m2, c } = await makeTree(d3);
+		try {
+			const original = readFileSync(paths.tasks, "utf8");
+			writeFileSync(paths.tasks, "{ 无法读取", "utf8");
+			filler(paths, 0, 600);
+			assert(readTaskHistoryAll(paths).some((h) => h.taskId === m2.taskId), "账本不可读期间中间父单不得被裁掉");
+			assert(readTaskHistoryAll(paths).some((h) => h.taskId === "fill-0"), "账本不可读期间必须保守跳过裁剪");
+			writeFileSync(paths.tasks, original, "utf8");
+			filler(paths, 600, 601);
+			assert(!readTaskHistoryAll(paths).some((h) => h.taskId === "fill-0"), "账本恢复后应恢复压缩");
+			assert(readTaskHistoryAll(paths).some((h) => h.taskId === m2.taskId), "账本恢复后压缩仍须保留中间父单");
+			await assertBlocked(rt, m1, c, "读失败恢复场景");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(d3, { recursive: true, force: true });
+	}
+});
