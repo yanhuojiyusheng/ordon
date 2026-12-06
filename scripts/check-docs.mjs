@@ -522,6 +522,87 @@ check("结案表：门禁表基线不高于实测条数", () => {
 	assert(e2eCount >= e2eBaseline, `实测 e2e 条数（${e2eCount}）低于门禁表基线（${e2eBaseline}），疑似误删端到端用例`);
 });
 
+// codemode 边界对称 + 子进程池并发上限透传，防止再出现双侧不对称或默认 2 worker 饿死同 rack 成员。
+check("codemode：双侧 exposure:model-only 矩阵对称且 rack 透传 PI_CODEMODE_MAX_WORKERS", () => {
+	const modelOnlyFiles = [
+		"src/tools/wait.ts",
+		"src/tools/boss/hire.ts",
+		"src/tools/boss/fire.ts",
+		"src/tools/boss/dept.ts",
+		"src/tools/boss/worktree.ts",
+		"src/tools/boss/plan.ts",
+		"src/tools/boss/pause.ts",
+		"src/tools/boss/resume.ts",
+		"src/tools/boss/finish-task.ts",
+		"src/tools/boss/rework-task.ts",
+		"src/tools/boss/update-task.ts",
+		"src/tools/boss/talk.ts",
+		"src/tools/member/hire.ts",
+		"src/tools/member/fire.ts",
+		"src/tools/member/dept.ts",
+		"src/tools/member/worktree.ts",
+		"src/tools/member/plan.ts",
+		"src/tools/member/finish-task.ts",
+		"src/tools/member/rework-task.ts",
+		"src/tools/member/update-task.ts",
+		"src/tools/member/talk.ts",
+		"src/tools/member/report.ts",
+	];
+	for (const file of modelOnlyFiles) {
+		assert(read(file).includes('exposure: "model-only"'), `${file} 必须声明 exposure: "model-only"`);
+	}
+	for (const openFile of ["src/tools/boss/get-task.ts", "src/tools/member/get-task.ts"]) {
+		assert(!read(openFile).includes('exposure: "model-only"'), `${openFile} 是纯只读查询工具，应对 codemode 脚本开放`);
+	}
+	const hostSrc = read("src/rack/host.ts");
+	assert(hostSrc.includes("export function rackSpawnEnv("), "src/rack/host.ts 应导出 rackSpawnEnv()");
+	assert(hostSrc.includes("PI_CODEMODE_MAX_WORKERS"), "src/rack/host.ts 应按 rackSize 透传 PI_CODEMODE_MAX_WORKERS");
+});
+
+// 工具契约对称与反误用护栏：rework_task / report.kind / note / wait / boss plan。
+check("工具契约：rework_task 独立、report.kind 必填、note 统一默认追加、wait 与 boss plan 对齐", () => {
+	const bossRules = read("src/prompts/rules/boss.md");
+	const managerRules = read("src/prompts/rules/manager.md");
+	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 规则都要明确用 rework_task 返工");
+	assert(read("src/tools/boss/rework-task.ts").includes('name: "rework_task"'), "boss 侧缺少 rework_task 工具");
+	assert(read("src/tools/member/rework-task.ts").includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
+	const reportSrc = read("src/tools/member/report.ts");
+	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker",\s*"done"\]/.test(reportSrc), "report.ts 的 kind 必须为必填 Type.Enum（不可 Type.Optional）");
+	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts 不允许默认回退 blocker");
+	const bossNote = read("src/tools/boss/note.ts");
+	const memberNote = read("src/tools/member/note.ts");
+	assert(bossNote.includes("target:") && bossNote.includes("text:") && bossNote.includes("mode:"), "boss/note.ts 应统一使用 { target, text, mode } 参数");
+	assert(!/\bcontent:\s*Type\.String/.test(bossNote), "boss/note.ts 不应再保留旧 content 参数");
+	assert(memberNote.includes("target:") && memberNote.includes("text:"), "member/note.ts 应统一使用 { target, text } 参数");
+	const waitSrc = read("src/tools/wait.ts");
+	assert(waitSrc.includes('role === "boss"') && waitSrc.includes('mode="all"'), "wait.ts 要为 boss 与 member 准确说明 tasks 与 mode=\"all\" 关系");
+	const bossPlan = read("src/tools/boss/plan.ts");
+	assert(/\btaskId:\s*Type\.Optional/.test(bossPlan), "boss/plan.ts 应支持可选 taskId 参数");
+});
+
+// 规则字数预算与历史漂移文案回归门禁，防止提示词再次膨胀或引入已废除措辞。
+check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史漂移文案", () => {
+	assert(!read("src/workflow/readonly.ts").includes("计划确认"), "src/workflow/readonly.ts 不应再残留旧「计划确认」文案");
+	assert(!read("src/AGENTS.md").includes("计划确认"), "src/AGENTS.md 不应再残留旧「计划确认」文案");
+	const memberCreateTask = read("src/tools/member/create-task.ts");
+	assert(!memberCreateTask.includes("催办"), "src/tools/member/create-task.ts 不应再包含违背四禁的「催办」文案");
+	assert(!memberCreateTask.includes("其他部门现任部长"), "src/tools/member/create-task.ts 应按树形部门权限表述，不再写「其他部门现任部长」");
+	const workerRules = read("src/prompts/rules/worker.md");
+	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/rules/worker.md 不应写死本仓专属 pnpm 命令");
+	const budgets = [
+		["src/prompts/rules/boss.md", 3600],
+		["src/prompts/rules/manager.md", 2400],
+		["src/prompts/rules/member.md", 1600],
+		["src/prompts/rules/worker.md", 1200],
+		["src/prompts/rules/reviewer.md", 1100],
+		["src/prompts/rules/planner.md", 900],
+	];
+	for (const [file, maxChars] of budgets) {
+		const len = read(file).length;
+		assert(len <= maxChars, `${file} 字数 ${len} 超出 SSOT 预算上限 ${maxChars}`);
+	}
+});
+
 if (verbose || failed > 0) console.log();
 if (failed > 0) {
 	console.log(`check:docs: ${passed} 项通过，${failed} 项失败`);
