@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -154,8 +155,73 @@ await check("门禁：草案期只读命令放行、写命令照拦", async () =
 		"sort -o/tmp/x f",
 		"tree -o out .",
 		"file -C -m magic",
+		// 模块 D 加固：引号/转义绕过、粘连短参、git config 伪装选项与包管理器写标志。
+		"find . '-delete'",
+		"find . \\-delete",
+		"find . \"-exec\" rm {} \\;",
+		"sort -uo out.txt README.md",
+		"sort -ruoout.txt README.md",
+		"fd -Hx rm",
+		"tree -ao out.txt .",
+		"git grep -nO'touch pwned' hi",
+		"git config core.pager 'x # -l'",
+		"git config -l core.pager evil",
+		"git config --get --unset user.name",
+		"git config --edit",
+		"pnpm lint --fix",
+		"pnpm check --write",
+		"pnpm lint -w",
+		"npm test -- -u",
+		"pnpm run lint --fix",
+		"pnpm run run",
 	];
 	for (const command of blocked) assert(!isReadOnlyCommand(command), `该拦：${command}`);
+	// 确认合法的 git config 只读与包管理只读命令仍放行。
+	for (const okCmd of ["git config -l", "git config --list --show-origin", "git config --get-all user.name", "pnpm lint", "pnpm test"]) {
+		assert(isReadOnlyCommand(okCmd), `合法只读命令应放行：${okCmd}`);
+	}
+	// 模块 D 加固：tokenizeReadOnlySegment 词法与 isCoveredByTmpfs 软链规范化、bwrap 优先 bash。
+	const { tokenizeReadOnlySegment, isCoveredByTmpfs, sandboxCommand } = await load("workflow/readonly.js");
+	assert(
+		JSON.stringify(tokenizeReadOnlySegment("git config core.pager 'x # -l'")) ===
+			JSON.stringify(["git", "config", "core.pager", "x # -l"]),
+		"引号内含 # -l 的参数应保持为单个字面量 token",
+	);
+	assert(
+		JSON.stringify(tokenizeReadOnlySegment("find . '-delete'")) === JSON.stringify(["find", ".", "-delete"]),
+		"单引号包裹的开关应还原真实参数",
+	);
+	assert(tokenizeReadOnlySegment("echo 'unclosed") === undefined, "未闭合引号应返回 undefined 保守拒绝");
+	assert(isCoveredByTmpfs("/tmp") && isCoveredByTmpfs("/tmp/sub/dir"), "/tmp 及子目录应判定会被 tmpfs 遮住");
+	assert(!isCoveredByTmpfs("/srv/example-project"), "非 /tmp 目录不应误判被遮住");
+	// 指向 /tmp 的符号链接 cwd 必须经 realpathSync 识别为被 tmpfs 遮住，避免 bwrap --tmpfs /tmp 把 cwd 盖掉。
+	const tmpTarget = mkdtempSync(join(tmpdir(), "steward-sym-target-"));
+	let linkRoot;
+	try {
+		try {
+			linkRoot = mkdtempSync(join("/var/tmp", "steward-sym-host-"));
+		} catch {
+			linkRoot = undefined;
+		}
+		if (linkRoot) {
+			const symDir = join(linkRoot, "to-tmp");
+			symlinkSync(tmpTarget, symDir);
+			assert(isCoveredByTmpfs(symDir), `指向 /tmp 的软链目录必须被识别为 covered：${symDir} -> ${tmpTarget}`);
+			const argv = sandboxCommand("true", symDir);
+			if (argv) {
+				assert(!argv.includes("--tmpfs"), `软链指向 /tmp 时 bwrap 不得挂 --tmpfs /tmp：${argv.join(" ")}`);
+			}
+		}
+		const outsideArgv = sandboxCommand("set -o pipefail && [[ 1 -eq 1 ]]", "/srv/example-project");
+		if (outsideArgv) {
+			const dashIdx = outsideArgv.indexOf("--");
+			const shellBin = dashIdx >= 0 ? outsideArgv[dashIdx + 1] : "";
+			assert(shellBin.endsWith("/bash") || shellBin === "bash", `Linux bwrap 应优先使用 bash 而非 dash/sh：${outsideArgv.join(" ")}`);
+		}
+	} finally {
+		rmSync(tmpTarget, { recursive: true, force: true });
+		if (linkRoot) rmSync(linkRoot, { recursive: true, force: true });
+	}
 	// runtime 上的门（tool_call 钩子用它）：草案期只读放行、写命令仍拦。
 	const dir = mkdtempSync(join(tmpdir(), "steward-ro-"));
 	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });

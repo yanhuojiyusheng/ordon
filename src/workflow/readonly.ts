@@ -1,5 +1,6 @@
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 
 /**
@@ -56,14 +57,26 @@ const GIT_READ_ONLY_SUBCOMMANDS = new Set([
 	"list", "show", "log", "status", "diff", "get", "describe", "ls", "cat-file", "rev-parse",
 ]);
 
-/** `pnpm`/`npm`/`yarn` 里只读的脚本与子命令。 */
+/** `pnpm`/`npm`/`yarn`/`bun` 里只读的脚本与子命令。 */
 const PACKAGE_READ_ONLY = new Set([
 	"test", "unit", "typecheck", "lint", "check", "check:docs", "probe", "e2e", "list", "ls",
-	"outdated", "why", "view", "info", "run", "--version",
+	"outdated", "why", "view", "info", "--version",
 ]);
 
 /** 会被当作「只读」的包管理脚本前缀（`pnpm run check:docs` 之类）。 */
 const PACKAGE_SCRIPT_PREFIX = /^(check|test|unit|lint|typecheck|probe|e2e)([:.].*)?$/;
+
+/** 包管理器只读子命令中会触发写文件/改快照/安装副作用的危险标志。 */
+const PACKAGE_WRITE_FLAGS = /^--(?:fix|fix-type|write|update|update-snapshots|updatesnapshot|autofix|apply|save|save-dev|save-optional|global|unsafe)(?:=|$)/i;
+const PACKAGE_WRITE_SHORT_FLAGS = new Set(["-w", "-u", "-D", "-S", "-g"]);
+
+/** `git config` 允许的只读动作开关（必须在 `--` 之前出现且不能混入写/删开关）。 */
+const GIT_CONFIG_READ_ACTIONS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]);
+const GIT_CONFIG_WRITE_FLAGS = /^--(?:add|unset|unset-all|replace-all|rename-section|remove-section|edit|fixed-value)(?:=|$)/;
+const GIT_CONFIG_SAFE_LIST_FLAGS = new Set([
+	"-l", "--list", "--show-origin", "--show-scope", "--null", "-z",
+	"--includes", "--no-includes", "--global", "--local", "--system", "--worktree", "--name-only",
+]);
 
 /**
  * 引号感知的扫描结果。
@@ -156,93 +169,200 @@ function scanCommands(command: string): CommandScan {
 	};
 }
 
-function firstWord(segment: string): string {
-	const match = /^([A-Za-z0-9_.:+-]+)/.exec(segment.trim());
-	return match ? match[1]!.toLowerCase() : "";
+/**
+ * 引号与反斜杠转义感知的 POSIX 词法切分器，替代脆弱的 `split(/\s+/)`。
+ *
+ * - 单引号内按 POSIX 全部视为字面量直至下一个 `'`；
+ * - 双引号内处理 `\"`、`\\`、`\$`、`` \` `` 转义，其余保留原样；
+ * - 引号外反斜杠转义下一个字符（如 `\-delete` → `-delete`）；
+ * - 引号外处于词首的 `#` 视为注释起点并终止当前段解析；
+ * - 引号未闭合或末尾孤立反斜杠返回 `undefined`（保守拒绝）。
+ */
+export function tokenizeReadOnlySegment(segment: string): string[] | undefined {
+	const tokens: string[] = [];
+	let current = "";
+	let inToken = false;
+	// 0 = 引号外，1 = 单引号内，2 = 双引号内。
+	let quote = 0;
+	for (let i = 0; i < segment.length; i++) {
+		const ch = segment[i]!;
+		const next = segment[i + 1];
+		if (quote === 1) {
+			if (ch === "'") {
+				quote = 0;
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (quote === 2) {
+			if (ch === "\\") {
+				if (next === undefined) return undefined;
+				if (next === '"' || next === "\\" || next === "$" || next === "`") {
+					current += next;
+				} else {
+					current += ch + next;
+				}
+				i++;
+				continue;
+			}
+			if (ch === '"') {
+				quote = 0;
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (inToken) {
+				tokens.push(current);
+				current = "";
+				inToken = false;
+			}
+			continue;
+		}
+		if (ch === "#" && !inToken) {
+			// 引号外且位于词首的 `#` 开启注释，后面内容不会被 shell 执行。
+			break;
+		}
+		if (ch === "'") {
+			quote = 1;
+			inToken = true;
+			continue;
+		}
+		if (ch === '"') {
+			quote = 2;
+			inToken = true;
+			continue;
+		}
+		if (ch === "\\") {
+			if (next === undefined) return undefined;
+			current += next;
+			inToken = true;
+			i++;
+			continue;
+		}
+		current += ch;
+		inToken = true;
+	}
+	if (quote !== 0) return undefined;
+	if (inToken) tokens.push(current);
+	return tokens;
+}
+
+/** 检测单个短选项或粘连短选项中是否含指定字母（如 `sort -uo out.txt` 含 `o`）。 */
+function hasShortFlag(token: string, flagChar: string): boolean {
+	return token.startsWith("-") && !token.startsWith("--") && token.length >= 2 && token.slice(1).includes(flagChar);
 }
 
 /** 单个子命令是否只读（引号外的重定向/命令替换已在 `scanCommands` 里拦过）。 */
 function isReadOnlySegment(segment: string): boolean {
 	const text = segment.trim();
 	if (!text) return true;
-	const words = text.split(/\s+/).filter(Boolean);
-	// 支持 `sudo`/`nohup` 之类的前缀？不支持：带着前缀的命令都不放行。
-	const cmd = firstWord(text);
-	if (!cmd) return false;
+	const words = tokenizeReadOnlySegment(text);
+	if (!words) return false;
+	if (words.length === 0) return true;
+	// 支持 `sudo`/`nohup` 之类的前缀？不支持：带着前缀或路径限定的命令都不放行。
+	const cmd = words[0]!.toLowerCase();
+	if (!cmd || !/^[a-z0-9_.:+-]+$/.test(cmd)) return false;
 	if (WRITE_COMMANDS.has(cmd)) return false;
+	const args = words.slice(1);
 	// `sed` / `awk` 一放行就等于放行任意文件写入与命令执行（`sed w out`、`sed 1e cmd`、
 	// `awk system()`）：审计拿这三条打穿过这个门，所以整个类别一律不放行。
 	if (cmd === "sed" || cmd === "awk") return false;
-	// 这些「查询工具」都有能执行命令或写文件的开关，逐个点名封掉（审计三轮都从这类口子打进来）：
-	// - `find`：`-delete` / `-exec*` / `-ok*` / `-fprint*` / `-fls` / `-fprintf`（后三个是「把结果写进文件」）
-	// - `fd`：`-x` / `-X` / `--exec` / `--exec-batch`
-	// - `rg`：`--pre` / `--pre-glob` / `--hostname-bin`（`--pre` 会执行外部命令）
-	// - `sort`：`-o` / `-oFILE` / `--output=…`（注意 `-oREADME.md` 这种粘连写法）
-	// - `tree`：`-o FILE` / `-R`（`-R` 只写日志，不动仓库，放行）
-	// - `file`：`-C` / `--compile`（写 magic 文件）
-	if (cmd === "find" && words.some((w) => /^-(delete|exec|execdir|execbatch|ok|okdir|fprint|fprintf|fls)/.test(w))) return false;
-	if (cmd === "fd" && words.some((w) => /^-(x|X)$/.test(w) || w.startsWith("--exec"))) return false;
-	if (cmd === "rg" && words.some((w) => w === "--pre" || w.startsWith("--pre=") || w === "--pre-glob" || w === "--hostname-bin")) return false;
-	if (cmd === "sort" && words.some((w) => /^-o/.test(w) || w.startsWith("--output"))) return false;
-	if (cmd === "tree" && words.some((w) => w === "-o" || w.startsWith("-o") || w.startsWith("--output"))) return false;
-	if (cmd === "file" && words.some((w) => w === "-C" || w === "--compile")) return false;
-	// 通用「把输出写进文件」开关：`--output`、`--out`、`--prefix` 之类跨工具都危险。
-	if (words.some((w) => /^--(output|out)$/.test(w) || /^--(output|out)=/.test(w))) return false;
-	if (cmd === "yq" && words.some((w) => w === "-i" || w === "--inplace" || w === "--in-place")) return false;
-	if (words.some((w) => w === "-i" || w === "--in-place" || w === "--inplace")) return false;
+	// 这些「查询工具」都有能执行命令或写文件的开关，逐个点名封掉（所有参数均已去引号/反转义）：
+	// - `find`：`-delete` / `-exec*` / `-ok*` / `-fprint*` / `-fls` / `-fprintf`
+	// - `fd`：`-x` / `-X`（含粘连短参）/ `--exec` / `--exec-batch`
+	// - `rg`：`--pre` / `--pre-glob` / `--hostname-bin`
+	// - `sort`：`-o` / `-uo`（粘连短参）/ `-oFILE` / `--output=…`
+	// - `tree`：`-o` / `-ao` / `--output`
+	// - `file`：`-C` / `--compile`
+	if (cmd === "find" && args.some((w) => /^-(?:delete|exec|execdir|execbatch|ok|okdir|fprint|fprintf|fls)/.test(w))) return false;
+	if (cmd === "fd" && args.some((w) => hasShortFlag(w, "x") || hasShortFlag(w, "X") || w.startsWith("--exec"))) return false;
+	if (cmd === "rg" && args.some((w) => w === "--pre" || w.startsWith("--pre=") || w === "--pre-glob" || w.startsWith("--pre-glob=") || w === "--hostname-bin" || w.startsWith("--hostname-bin="))) return false;
+	if (cmd === "sort" && args.some((w) => hasShortFlag(w, "o") || w === "--output" || w.startsWith("--output="))) return false;
+	if (cmd === "tree" && args.some((w) => hasShortFlag(w, "o") || w === "--output" || w.startsWith("--output="))) return false;
+	if (cmd === "file" && args.some((w) => hasShortFlag(w, "C") || w === "--compile")) return false;
+	// 通用「把输出写进文件」开关：`--output`、`--out` 之类跨工具都危险。
+	if (args.some((w) => /^--(?:output|out)(?:=|$)/.test(w))) return false;
+	if (cmd === "yq" && args.some((w) => hasShortFlag(w, "i") || w === "--inplace" || w === "--in-place")) return false;
+	if (args.some((w) => w === "-i" || w === "--in-place" || w === "--inplace")) return false;
 	// 降级模式也要拦显式启用外部 diff / textconv 的 Git 命令。
-	if (cmd === "git" && words.some((w) => /^--(?:output|ext-diff|textconv)/.test(w.replace(/['"\\]/g, "")))) return false;
+	if (cmd === "git" && args.some((w) => /^--(?:output|ext-diff|textconv)(?:=|$)/.test(w))) return false;
 	// `tsc` 只有 --noEmit 才是纯检查；直接 `tsc` 可能按 tsconfig 的 outDir 写文件。
-	if (cmd === "tsc" && !words.includes("--noEmit")) return false;
+	if (cmd === "tsc" && !args.includes("--noEmit")) return false;
 	// 藏在参数里的「执行外部命令 / 写文件」开关，白名单档也一并挡掉（沙箱档本来就不用管）：
 	// `git grep -O<cmd>` / `git grep --open-files-in-pager`、`less -o` / `--log-file`。
-	if (words.some((w) => /^-O/.test(w) || w.startsWith("--open-files-in-pager") || w.startsWith("--log-file") || w === "--LOG-FILE")) return false;
-	if (cmd === "less" && words.some((w) => /^-[a-zA-Z]*o/.test(w))) return false;
-	if (cmd === "more" && words.some((w) => /^-[a-zA-Z]*o/.test(w))) return false;
+	if (args.some((w) => hasShortFlag(w, "O") || w.startsWith("--open-files-in-pager") || w.startsWith("--log-file") || w === "--LOG-FILE")) return false;
+	if ((cmd === "less" || cmd === "more") && args.some((w) => hasShortFlag(w, "o"))) return false;
 	if (cmd === "git") {
-		const sub = (words[1] ?? "").toLowerCase();
+		const sub = (args[0] ?? "").toLowerCase();
 		if (!GIT_READ_ONLY.has(sub)) return false;
+		const rest = args.slice(1);
 		// `git worktree add|remove|prune` 会动目录：只放行 list/show/…
 		if (sub === "worktree") {
-			const sub2 = (words[2] ?? "list").toLowerCase();
+			const sub2 = (rest[0] ?? "list").toLowerCase();
 			return GIT_READ_ONLY_SUBCOMMANDS.has(sub2);
 		}
 		// `git branch` / `git tag` / `git remote` / `git config` 既能查也能改：
-		// 逐个参数看，只有「纯查询」形态才放行（审计指出 `git branch newbranch`、
-		// `git tag v9`、`git remote add`、`git config user.name x` 都能改仓库）。
+		// 逐个参数看，只有「纯查询」形态才放行。
 		if (sub === "branch") {
-			// `git branch` / `git branch -a` / `git branch --show-current` 只读；
-			// 带任何非选项参数（`git branch newbranch`）就是建分支 → 拦。
-			const rest = words.slice(2);
 			if (rest.some((w) => !w.startsWith("-"))) return false;
 			return rest.every((w) => GIT_BRANCH_READ_ONLY.test(w));
 		}
 		if (sub === "tag") {
-			const rest = words.slice(2);
 			if (rest.some((w) => !w.startsWith("-"))) return false; // 带名字就是要打标签
 			return rest.every((w) => GIT_TAG_READ_ONLY.test(w));
 		}
 		if (sub === "remote") {
-			const rest = words.slice(2);
-			// 只放行 `git remote -v` / `git remote show` / `git remote get-url` / `git remote`。
+			// 只放行 `git remote` / `git remote -v|--verbose` / `git remote show ...` / `git remote get-url ...`。
 			if (rest.length === 0) return true;
 			const first = rest[0] ?? "";
-			return ["-v", "--verbose", "show", "get-url"].includes(first) || first.startsWith("--");
+			return first === "-v" || first === "--verbose" || first === "show" || first === "get-url";
 		}
 		if (sub === "config") {
-			const rest = words.slice(2);
-			// 只放行显式的读：`--get` / `--get-all` / `--list` / `-l`；其余（含 `key value` 写）拦。
-			return rest.some((w) => ["--get", "--get-all", "--get-regexp", "--list", "-l"].includes(w));
+			// 仅在 `--` 之前解析选项位，且禁止混入任何写/编辑/删除选项；
+			// `--list`/`-l` 不允许带位置参数，避免 `git config -l key value` 或 `core.pager 'x # -l'` 绕过。
+			let seenReadAction: string | undefined;
+			let afterDoubleDash = false;
+			const positionals: string[] = [];
+			for (const w of rest) {
+				if (!afterDoubleDash && w === "--") {
+					afterDoubleDash = true;
+					continue;
+				}
+				if (!afterDoubleDash && w.startsWith("-")) {
+					if (GIT_CONFIG_WRITE_FLAGS.test(w) || hasShortFlag(w, "e")) return false;
+					if (GIT_CONFIG_READ_ACTIONS.has(w)) {
+						seenReadAction = w;
+						continue;
+					}
+					if (!GIT_CONFIG_SAFE_LIST_FLAGS.has(w) && !w.startsWith("--type=") && w !== "--bool" && w !== "--int" && w !== "--path" && w !== "--default") {
+						return false;
+					}
+					continue;
+				}
+				positionals.push(w);
+			}
+			if (!seenReadAction) return false;
+			if (seenReadAction === "-l" || seenReadAction === "--list") {
+				return positionals.length === 0;
+			}
+			// `--get` / `--get-all` / `--get-regexp` / `--get-urlmatch` 至少需要 1 个 key，最多 2 个参数（key + value_pattern）。
+			return positionals.length >= 1 && positionals.length <= 2;
 		}
 		return true;
 	}
-	if (cmd === "pnpm" || cmd === "npm" || cmd === "yarn") {
-		const script = (words[1] ?? "").toLowerCase();
-		if (script === "run") {
-			const target = (words[2] ?? "").toLowerCase();
-			return PACKAGE_READ_ONLY.has(target) || PACKAGE_SCRIPT_PREFIX.test(target);
-		}
-		return PACKAGE_READ_ONLY.has(script) || PACKAGE_SCRIPT_PREFIX.test(script);
+	if (cmd === "pnpm" || cmd === "npm" || cmd === "yarn" || cmd === "bun") {
+		const script = (args[0] ?? "").toLowerCase();
+		const isRun = script === "run";
+		const target = (isRun ? args[1] : script) ?? "";
+		const targetLower = target.toLowerCase();
+		if (!targetLower || (!PACKAGE_READ_ONLY.has(targetLower) && !PACKAGE_SCRIPT_PREFIX.test(targetLower))) return false;
+		const restArgs = isRun ? args.slice(2) : args.slice(1);
+		// 拦截 `pnpm lint --fix`、`pnpm check --write`、`npm test -- -u` 等带写副作用标志的调用。
+		if (restArgs.some((w) => PACKAGE_WRITE_FLAGS.test(w) || PACKAGE_WRITE_SHORT_FLAGS.has(w))) return false;
+		return true;
 	}
 	// `node` / `npx` / `env` 都能执行任意东西：不在这张白名单里，一律不放行。
 	if (["node", "npx", "env", "sudo", "xargs", "watch"].includes(cmd)) return false;
@@ -308,13 +428,35 @@ export function sandboxCommand(command: string, cwd?: string): string[] | undefi
 		"--chdir", target,
 		"--die-with-parent",
 		"--",
-		"sh", "-c", command,
+		// 优先使用 bash（避免 Ubuntu/Debian 下 /bin/sh 指向 dash 导致 pipefail / [[ ]] 语法报错），缺失时回退 sh。
+		findOnPath("bash") ?? "sh", "-c", command,
 	];
 }
 
-/** cwd 是否落在会被 `--tmpfs /tmp` 遮住的目录里（含目录本身）。 */
+function canonicalPath(path: string): string {
+	const abs = resolve(path);
+	try {
+		return realpathSync(abs);
+	} catch {
+		return abs;
+	}
+}
+
+/** cwd（含经软链解析后的真实路径）是否落在会被 `--tmpfs /tmp` 遮住的目录里（含目录本身）。 */
+export function isCoveredByTmpfs(target: string): boolean {
+	const targets = new Set([resolve(target), canonicalPath(target)]);
+	const tmpRoots = new Set(["/tmp", canonicalPath("/tmp"), resolve(tmpdir()), canonicalPath(tmpdir())]);
+	for (const candidate of targets) {
+		for (const root of tmpRoots) {
+			const clean = root.replace(/\/+$/, "");
+			if (candidate === clean || candidate.startsWith(`${clean}/`)) return true;
+		}
+	}
+	return false;
+}
+
 function covered(target: string): boolean {
-	return ["/tmp", tmpdir()].some((dir) => target === dir || target.startsWith(`${dir.replace(/\/+$/, "")}/`));
+	return isCoveredByTmpfs(target);
 }
 
 /** 在 PATH 里找一个可执行文件（不引依赖，`which` 也要起进程，没必要）。 */
