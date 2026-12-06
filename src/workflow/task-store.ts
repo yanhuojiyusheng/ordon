@@ -402,6 +402,7 @@ export class TaskStore {
 		options?: TaskStoreMutateOptions,
 	): TaskStoreMutation<T> {
 		// `withStateLock` 的泛型要求回调同步且不可 thenable；这里把锁内结果当 unknown 收窄，再断言回 `T`。
+		// TaskStore.mutate 外层已自带可配置重试循环，单次尝试显式传 timeoutMs: 0 避免重试与 busy_timeout 叠加放大。
 		const committed = withStateLock(this.paths, (): unknown => {
 			let disk: Map<string, UnifiedTaskRecord>;
 			try {
@@ -456,7 +457,7 @@ export class TaskStore {
 			this.syncMemory(disk);
 			this.statKey = this.currentStatKey();
 			return { applied: true, value: result };
-		});
+		}, { timeoutMs: 0 });
 		return committed as TaskStoreMutation<T>;
 	}
 

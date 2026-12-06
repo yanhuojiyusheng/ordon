@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { acquireProjectLock, ProjectBusyError } from "../project/lock.js";
+import { ProjectBusyError } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { readTasks } from "./task-journal.js";
 import type { TaskStore } from "./task-store.js";
 import {
+	acquireWorktreeLock,
 	createWorktree,
 	inspectWorktreeValidity,
 	loadWorktrees,
@@ -97,7 +98,7 @@ export class WorktreeCoordinator {
 		const repo = existing?.root ?? verdict.repo;
 		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
 		const lockFile = worktreeLockFile(repo, taskId, this.paths.teamName);
-		const release = acquireProjectLock(lockFile, "shared");
+		const release = acquireWorktreeLock(lockFile, "shared");
 		try {
 			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
 			if (existing) projectWorktreeNodeModules(repo, existing.path);
@@ -342,7 +343,7 @@ export class WorktreeCoordinator {
 			const lockPath = worktreeLockFile(record.root, record.taskId, this.paths.teamName);
 			let release: (() => void) | undefined;
 			try {
-				release = acquireProjectLock(lockPath, "exclusive");
+				release = acquireWorktreeLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
 				const validity = inspectWorktreeValidity(current);
@@ -430,7 +431,7 @@ export class WorktreeCoordinator {
 		const lockPath = worktreeLockFile(record.root, taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
 		try {
-			release = acquireProjectLock(lockPath, "exclusive");
+			release = acquireWorktreeLock(lockPath, "exclusive");
 			const current = this.worktreeOf(taskId);
 			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
 				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };

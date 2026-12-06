@@ -479,15 +479,33 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
 	}
 	// rack 独立持锁，前台退出后也不会让其他进程清除尚在使用的目录。
-	const checkout = lockFile ? { lockFile, db: new DatabaseSync(lockFile, { timeout: 0 }) } : undefined;
+	// 打开共享锁前先经由同目录永不删除的 `worktree-locks.sqlite` 序列化，避免与前台回收旧锁文件产生 POSIX 双 inode 竞态。
+	let checkout: { lockFile: string; db: DatabaseSync } | undefined;
 	let session: SessionEntry["session"] | undefined;
 	if (existing?.wait) {
 		clearTimeout(existing.wait.timer);
 		delete existing.wait.timer;
 	}
 	try {
-		if (checkout) {
-			checkout.db.exec("BEGIN; SELECT name FROM sqlite_master LIMIT 1");
+		if (lockFile) {
+			mkdirSync(dirname(lockFile), { recursive: true });
+			const registryPath = join(dirname(lockFile), "worktree-locks.sqlite");
+			const registryDb = new DatabaseSync(registryPath);
+			try {
+				registryDb.exec("PRAGMA busy_timeout = 1000");
+				registryDb.exec("BEGIN EXCLUSIVE");
+				const db = new DatabaseSync(lockFile);
+				try {
+					db.exec("PRAGMA busy_timeout = 0");
+					db.exec("BEGIN; SELECT name FROM sqlite_master LIMIT 1");
+					checkout = { lockFile, db };
+				} catch (error) {
+					db.close();
+					throw error;
+				}
+			} finally {
+				registryDb.close();
+			}
 			if (!existsSync(join(cwd, ".git"))) throw new Error(`worktree 不见了：${cwd}`);
 		}
 		const previousSession = existing?.generation === generation ? existing.session : undefined;

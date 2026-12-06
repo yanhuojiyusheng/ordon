@@ -1026,8 +1026,8 @@ export class RosterController {
 	 * `ownsTarget` + `pending` 的同一道代次闸），所以不按 target 名字删、也不看记录里的任何代次字段
 	 * （`AssignedTaskRecord` 没有 generation 写入端，写了也永远不生效）。
 	 */
-	private clearStoppedLedger(stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[], reason = "已停止"): void {
-		if (stopped.size === 0 && assigned.length === 0) return;
+	private clearStoppedLedger(stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[]): UnifiedTaskRecord[] {
+		if (stopped.size === 0 && assigned.length === 0) return [];
 		// 内存登记留到这一步才摘（早段只 abort 信号，任务身份要活到复核结果出来）；仍按 id 精确。
 		this.dropPendingStopped(stopped);
 		// 单一真相源（tasks.json v2）：在同一次状态锁内按完整身份清理旧账本记录及 journal/pending 侧记录。
@@ -1055,50 +1055,53 @@ export class RosterController {
 			const gen = rec.generation ?? this.host.team.members[rec.target]?.generation ?? 1;
 			this.host.usageTracker.cancelTask(rec.target, gen, rec.taskId, this.host.usageOf(rec.target));
 		}
+		return removed;
+	}
 
-		if (!this.host.closing && removed.length > 0) {
-			const now = Date.now();
-			const seen = new Set<string>();
-			for (const rec of removed) {
-				if (seen.has(rec.taskId)) continue;
-				seen.add(rec.taskId);
-				try {
-					const assignerLabel =
-						rec.assigner === "boss"
-							? "boss"
-							: rec.assigner === "user"
-								? "用户"
-								: this.host.team.members[rec.assigner]
-									? this.host.codenameOf(rec.assigner)
-									: rec.assignerLabel || rec.assigner;
-					appendTaskHistory(this.host.paths, {
-						version: 1,
-						taskId: rec.taskId,
-						assigner: rec.assigner,
-						assignerLabel,
-						target: rec.target,
-						targetLabel: this.host.codenameOf(rec.target),
-						department: this.host.team.members[rec.target]?.department ?? rec.assignerDepartment ?? "",
-						...(rec.title ? { title: rec.title } : {}),
-						...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
-						...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
-						text: rec.text,
-						outcome: "stopped",
-						createdAt: rec.createdAt,
-						finishedAt: now,
-						durationMs: Math.max(0, now - rec.createdAt),
-						closedBy: "steward",
-						closedByLabel: "steward",
-						...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
-						...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
-						summary: reason,
-					}, {
-						// 停机/解散时的历史同样要能被用户看见，不能只落在进程 stderr。
-						onUnpersisted: (message) => this.host.onWarning(message),
-					});
-				} catch {
-					// 任务历史落盘失败不阻断停活与清理。
-				}
+	/** 停活/暂离/解散后在主状态锁之外追加任务历史，避免 `task-history.sqlite` 自旋阻塞 `state.sqlite`。 */
+	private flushStoppedTaskHistory(removed: readonly UnifiedTaskRecord[], reason = "已停止"): void {
+		if (this.host.closing || removed.length === 0) return;
+		const now = Date.now();
+		const seen = new Set<string>();
+		for (const rec of removed) {
+			if (seen.has(rec.taskId)) continue;
+			seen.add(rec.taskId);
+			try {
+				const assignerLabel =
+					rec.assigner === "boss"
+						? "boss"
+						: rec.assigner === "user"
+							? "用户"
+							: this.host.team.members[rec.assigner]
+								? this.host.codenameOf(rec.assigner)
+								: rec.assignerLabel || rec.assigner;
+				appendTaskHistory(this.host.paths, {
+					version: 1,
+					taskId: rec.taskId,
+					assigner: rec.assigner,
+					assignerLabel,
+					target: rec.target,
+					targetLabel: this.host.codenameOf(rec.target),
+					department: this.host.team.members[rec.target]?.department ?? rec.assignerDepartment ?? "",
+					...(rec.title ? { title: rec.title } : {}),
+					...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
+					...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
+					text: rec.text,
+					outcome: "stopped",
+					createdAt: rec.createdAt,
+					finishedAt: now,
+					durationMs: Math.max(0, now - rec.createdAt),
+					closedBy: "steward",
+					closedByLabel: "steward",
+					...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
+					...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
+					summary: reason,
+				}, {
+					// 停机/解散时的历史同样要能被用户看见，不能只落在进程 stderr。
+					onUnpersisted: (message) => this.host.onWarning(message),
+				});
+			} catch {
+				// 任务历史落盘失败不阻断停活与清理。
 			}
 		}
 	}
@@ -1228,7 +1231,8 @@ export class RosterController {
 		const who = selected ? selected.member.codename : "全体成员";
 		return this.stopMemberWork(names, (stopped, assigned, targets) => {
 			// `/steward stop` 的既有语义：真停机，成员仍在册，所以删完账本后什么都不用再提交。
-			this.clearStoppedLedger(stopped, assigned, "任务已手动停止");
+			const removed = this.clearStoppedLedger(stopped, assigned);
+			this.flushStoppedTaskHistory(removed, "任务已手动停止");
 			return { ok: true, message: `已停止${who}的工作（取消 ${stopped.size} 条任务）`, targets };
 		})
 			.catch((error: Error) => ({ ok: false, message: error.message }));
@@ -1336,6 +1340,7 @@ export class RosterController {
 		return this.stopMemberWork(unique, (stopped, assigned, targets) => {
 			let fired: Member[] = [];
 			let vacated: Array<{ name: string; manager: string }> = [];
+			let removedStopped: UnifiedTaskRecord[] = [];
 			const cleanup = this.commitRosterChange((disk) => {
 				for (const target of generations) {
 					const live = disk.members[target.name];
@@ -1351,10 +1356,18 @@ export class RosterController {
 				for (const member of fired) addRecall(disk, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
 			}, () => {
 				// 锁内、`saveTeamNow` 之后：花名册已定稿才动账本。删账本不可逆，早一步都可能删掉别人的活。
-				this.clearStoppedLedger(stopped, assigned, "成员暂离，任务停止");
+				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
+			this.flushStoppedTaskHistory(removedStopped, "成员暂离，任务停止");
 			const archived = this.flushArchives(archives);
-			for (const dept of vacated) vacateDepartment(this.host.paths, dept.name, dept.manager);
+			const postCommitWarnings: string[] = [];
+			for (const dept of vacated) {
+				try {
+					vacateDepartment(this.host.paths, dept.name, dept.manager);
+				} catch (error) {
+					postCommitWarnings.push(`交接簿登记「${dept.name}」空缺失败：${(error as Error).message}`);
+				}
+			}
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);
 				this.host.memberSnapshots.delete(member.name);
@@ -1386,8 +1399,9 @@ export class RosterController {
 					`已暂离 ${list}（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
 					`归档：${archived.map((entry) => entry.path).join("、")}`,
 					`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可以召回：${fired.map((member) => `/steward recall ${member.name}`).join("、")}；逾期自动离职。`,
-				// 花名册已落盘、账本清理失败：必须让 boss 看见「人已暂离但活没清干净」，不能静默。
-				...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
+					// 花名册已落盘、账本清理或交接簿登记失败：必须让 boss 看见「人已暂离但善后有告警」，不能谎报失败或跳过内存清理。
+					...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
+					...postCommitWarnings.map((w) => `⚠ ${w}`),
 				].join("\n"),
 			};
 		}).catch((error: Error) => ({ ok: false, message: error.message }));
@@ -1448,6 +1462,7 @@ export class RosterController {
 		return this.stopMemberWork(names, (stopped, assigned, targets) => {
 			let fired: Member[] = [];
 			let manager: string | undefined;
+			let removedStopped: UnifiedTaskRecord[] = [];
 			const cleanup = this.commitRosterChange((disk) => {
 				const current = membersOf(disk, department);
 				if (current.length !== names.length || current.some((member) => !names.includes(member.name))) {
@@ -1465,15 +1480,23 @@ export class RosterController {
 				for (const member of fired) addRecall(disk, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
 				dissolveDepartment(disk, department);
 			}, () => {
-				this.clearStoppedLedger(stopped, assigned, "部门解散，任务停止");
+				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
+			this.flushStoppedTaskHistory(removedStopped, "部门解散，任务停止");
 			const archive = writeDepartmentArchive(
 				this.host.paths,
 				department,
 				this.flushArchives(archives),
 				note || "部门解散，成员整批暂离",
 			);
-			if (manager) vacateDepartment(this.host.paths, department, manager);
+			const postCommitWarnings: string[] = [];
+			if (manager) {
+				try {
+					vacateDepartment(this.host.paths, department, manager);
+				} catch (error) {
+					postCommitWarnings.push(`交接簿登记「${department}」空缺失败：${(error as Error).message}`);
+				}
+			}
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);
 				this.host.memberSnapshots.delete(member.name);
@@ -1506,6 +1529,7 @@ export class RosterController {
 					`归档：${archive}`,
 					`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
 					...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
+					...postCommitWarnings.map((w) => `⚠ ${w}`),
 				].join("\n"),
 				archive,
 			};

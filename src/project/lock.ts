@@ -36,6 +36,11 @@ export function acquireProjectLock(path: string, mode: "shared" | "exclusive", t
 }
 
 const STATE_LOCK_FILE = "state.sqlite";
+/** 固定常驻的 worktree 锁注册表文件（永不删除），用于序列化所有 `worktree-*.sqlite` 的打开与回收，消除 POSIX unlink 双 inode 竞态。 */
+const WORKTREE_LOCK_REGISTRY_FILE = "worktree-locks.sqlite";
+/** `withStateLock` / `withPathLock` 默认短等待（ms）：吞掉跨进程瞬时碰撞，同时保持长持锁负控快速失败。 */
+const STATE_LOCK_TIMEOUT_MS = 500;
+const WORKTREE_REGISTRY_TIMEOUT_MS = 1_000;
 
 /**
  * 按**完整锁路径**判重入：锁文件与业务状态无关，任务历史这类旁路锁也能复用同一套重入表，
@@ -87,8 +92,22 @@ export function withPathLock<T>(
 	paths: Pick<StewardPaths, "locks">,
 	lockFileName: string,
 	run: () => T & NotPromise<T>,
+	options?: { timeoutMs?: number },
 ): T {
-	return lockPathOnce(join(paths.locks, lockFileName), run);
+	return lockPathOnce(join(paths.locks, lockFileName), run, undefined, options?.timeoutMs ?? STATE_LOCK_TIMEOUT_MS);
+}
+
+/**
+ * 固定常驻的 `worktree-locks.sqlite` 互斥锁：保护同目录下所有 `worktree-*.sqlite` 的打开、加锁与回收，
+ * 本身永不删除，从根源消灭 POSIX 下「unlink 旧 inode 与 open 新 inode 并发双持独占锁」的竞态。
+ */
+export function withWorktreeLockRegistry<T>(
+	lockPath: string,
+	run: () => T & NotPromise<T>,
+	options?: { timeoutMs?: number },
+): T {
+	const registryPath = join(dirname(lockPath), WORKTREE_LOCK_REGISTRY_FILE);
+	return lockPathOnce(registryPath, run, undefined, options?.timeoutMs ?? WORKTREE_REGISTRY_TIMEOUT_MS);
 }
 
 /**
@@ -120,6 +139,10 @@ export function tryFileLock<T>(lockFile: string, run: () => T & NotPromise<T>): 
  * 异步回调会让「先读后写」在解完锁之后才继续，事务等于没了。
  * 签名里的 `NotPromise` 让这类写法过不了 `pnpm typecheck`。
  */
-export function withStateLock<T>(paths: Pick<StewardPaths, "locks">, run: () => T & NotPromise<T>): T {
-	return lockPathOnce(join(paths.locks, STATE_LOCK_FILE), run);
+export function withStateLock<T>(
+	paths: Pick<StewardPaths, "locks">,
+	run: () => T & NotPromise<T>,
+	options?: { timeoutMs?: number },
+): T {
+	return lockPathOnce(join(paths.locks, STATE_LOCK_FILE), run, undefined, options?.timeoutMs ?? STATE_LOCK_TIMEOUT_MS);
 }

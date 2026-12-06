@@ -11,7 +11,7 @@ import {
 	stewardRoot,
 	teamStateDirs,
 } from "../project/paths.js";
-import { acquireProjectLock, ProjectBusyError, withStateLock } from "../project/lock.js";
+import { acquireProjectLock, ProjectBusyError, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { clipText } from "./report.js";
 import { shellJoin } from "./readonly.js";
@@ -235,8 +235,16 @@ export function worktreeLockFile(root: string, taskId: string, teamName: string 
 const LOCK_SIDECAR_SUFFIXES = ["", "-journal", "-wal", "-shm"] as const;
 
 /**
- * 在独占持有锁期间清理无主 `worktree-*.sqlite` 锁文件（及 SQLite 伴生文件），再关闭句柄；
- * 若宿主平台禁止删除已打开文件，则先关闭再做一次最佳努力清理。
+ * 经由固定常驻的 `worktree-locks.sqlite` 序列获取单任务 `worktree-*.sqlite` 锁：
+ * 保证打开/加锁与 `removeHeldLockFile` 的 unlink+close 严格互斥，消除 POSIX 双 inode 竞态。
+ */
+export function acquireWorktreeLock(lockPath: string, mode: "shared" | "exclusive" = "exclusive"): () => void {
+	return withWorktreeLockRegistry(lockPath, () => acquireProjectLock(lockPath, mode, 0));
+}
+
+/**
+ * 在固定常驻的 `worktree-locks.sqlite` 序列化保护下，清理已独占持有的无主 `worktree-*.sqlite`（及伴生文件）并关闭句柄：
+ * 其他进程打开该路径前必先获 `worktree-locks.sqlite`，因此在 unlink + release 完成前不可能有新进程打开新 inode。
  */
 export function removeHeldLockFile(lockPath: string, release: () => void): boolean {
 	const tryUnlinkAll = (): boolean => {
@@ -245,25 +253,38 @@ export function removeHeldLockFile(lockPath: string, release: () => void): boole
 		}
 		return !existsSync(lockPath);
 	};
-	let unlinked = false;
-	try {
-		unlinked = tryUnlinkAll();
-	} catch {
-		unlinked = false;
-	}
-	try {
-		release();
-	} catch {
-		// 忽略句柄关闭异常。
-	}
-	if (!unlinked && existsSync(lockPath)) {
+	const unlinkAndClose = (): boolean => {
+		let unlinked = false;
 		try {
-			return tryUnlinkAll();
+			unlinked = tryUnlinkAll();
 		} catch {
-			return false;
+			unlinked = false;
 		}
+		try {
+			release();
+		} catch {
+			// 忽略句柄关闭异常。
+		}
+		if (!unlinked && existsSync(lockPath)) {
+			try {
+				return tryUnlinkAll();
+			} catch {
+				return false;
+			}
+		}
+		return unlinked;
+	};
+	try {
+		return withWorktreeLockRegistry(lockPath, unlinkAndClose);
+	} catch {
+		// 注册表锁异常时只释放旧句柄、绝不裸删锁文件，避免破坏 POSIX 不变量。
+		try {
+			release();
+		} catch {
+			// 忽略句柄关闭异常。
+		}
+		return false;
 	}
-	return unlinked;
 }
 
 function hasCheckoutOrIndexForSlug(root: string, slugName: string, teamName: string = DEFAULT_TEAM): boolean {
@@ -312,7 +333,7 @@ export function pruneStaleWorktreeLocks(
 		const lockPath = join(locksDir, entry);
 		let release: (() => void) | undefined;
 		try {
-			release = acquireProjectLock(lockPath, "exclusive");
+			release = acquireWorktreeLock(lockPath, "exclusive");
 			if (hasCheckoutOrIndexForSlug(root, lockSlug, teamName)) {
 				release();
 				release = undefined;
@@ -910,13 +931,23 @@ export function createWorktree(input: {
 		...(input.department !== undefined ? { department: input.department } : {}),
 		...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
 	};
-	const saved = withStateLock(stewardPaths(repo, teamName), () => {
-		// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
-		// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
-		if (existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
-		writeJsonAtomic(recordFile(path), record);
-		return record;
-	});
+	let saved: WorktreeRecord;
+	try {
+		saved = withStateLock(stewardPaths(repo, teamName), () => {
+			// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
+			// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
+			if (existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
+			writeJsonAtomic(recordFile(path), record);
+			return record;
+		});
+	} catch (error) {
+		// 若写索引失败（如锁忙或磁盘错误）且登记文件未落盘，立即回滚刚建出的 checkout 与分支，
+		// 避免残留半成品目录永久污染该 taskId。
+		if (!existsSync(recordFile(path))) {
+			rollbackFailedWorktreeAdd(repo, branch, path, start);
+		}
+		throw error;
+	}
 	projectWorktreeNodeModules(repo, saved.path);
 	return saved;
 }

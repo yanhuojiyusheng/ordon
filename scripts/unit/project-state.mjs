@@ -1275,3 +1275,97 @@ await check("多团队：team delete --force 只清目标团队的隔离目录�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、createWorktree 索引失败回滚、fire 交接簿异常不丢内存清理", async () => {
+	const { load, freshRepo, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule } = await import("./lib/context.mjs");
+	const { stewardPaths } = await load("project/paths.js");
+	const { acquireWorktreeLock, removeHeldLockFile, createWorktree, worktreeLockFile, git } = await load("workflow/worktree.js");
+	const { spawn } = await import("node:child_process");
+
+	// 1) worktree-locks.sqlite 序列化保护：回收单个 worktree-*.sqlite 后，常驻注册表锁文件保留
+	const dir1 = mkdtempSync(join(tmpdir(), "steward-wt-reg-"));
+	try {
+		const paths = stewardPaths(dir1);
+		const lockPath = worktreeLockFile(dir1, "t-reg-1");
+		const release = acquireWorktreeLock(lockPath, "exclusive");
+		assert(existsSync(join(paths.locks, "worktree-locks.sqlite")), "应创建常驻 worktree-locks.sqlite 注册表锁");
+		assert(removeHeldLockFile(lockPath, release), "受注册表锁保护的 removeHeldLockFile 应回收无主任务锁");
+		assert(!existsSync(lockPath), "目标 worktree-*.sqlite 应已清理");
+		assert(existsSync(join(paths.locks, "worktree-locks.sqlite")), "常驻注册表锁文件本身绝不能被删除");
+	} finally {
+		rmSync(dir1, { recursive: true, force: true });
+	}
+
+	// 2) createWorktree 写索引撞锁失败时自动回滚刚建出的 checkout 与分支（不永久污染 taskId）
+	const dir2 = freshRepo("wt-rollback-busy", true);
+	let holder;
+	try {
+		const paths2 = stewardPaths(dir2);
+		mkdirSync(paths2.locks, { recursive: true });
+		const stateLock = join(paths2.locks, "state.sqlite");
+		holder = spawn(process.execPath, [
+			"-e",
+			`import { DatabaseSync } from "node:sqlite";
+			const db = new DatabaseSync(${JSON.stringify(stateLock)});
+			db.exec("BEGIN EXCLUSIVE");
+			process.stdout.write("LOCKED\\n");
+			setInterval(() => {}, 10000);`,
+		], { stdio: ["ignore", "pipe", "pipe"] });
+		await new Promise((resolve, reject) => {
+			holder.stdout.on("data", (chunk) => { if (String(chunk).includes("LOCKED")) resolve(); });
+			holder.on("error", reject);
+		});
+
+		let createErr;
+		try {
+			createWorktree({ root: dir2, taskId: "t-rollback-1" });
+		} catch (error) {
+			createErr = error;
+		}
+		assert(createErr, "state.sqlite 被占时 createWorktree 应抛错");
+		assert(
+			!git(dir2, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-rollback-1"]).ok,
+			"写索引失败后必须回滚刚建出的孤儿分支",
+		);
+		assert(!existsSync(join(paths2.root, "worktrees", "t-rollback-1")), "写索引失败后必须回滚刚建出的 checkout 目录");
+		holder.kill("SIGKILL");
+		holder = undefined;
+		// 释放锁后同 taskId 应可重新正常创建（未被污染）
+		const rec = createWorktree({ root: dir2, taskId: "t-rollback-1" });
+		assert(existsSync(rec.path), "释放锁后同 taskId 应能正常建 worktree");
+	} finally {
+		holder?.kill("SIGKILL");
+		rmSync(dir2, { recursive: true, force: true });
+	}
+
+	// 3) fire() 在花名册提交后，即使 vacateDepartment 失败也不得谎报失败或跳过内存清理
+	const dir3 = mkdtempSync(join(tmpdir(), "steward-fire-vacate-"));
+	try {
+		const paths3 = stewardPaths(dir3);
+		ensureDirs(paths3);
+		const team = loadTeam(paths3);
+		hireMembers(team, paths3, [
+			{ name: "m1", codename: "周宁", role: "manager", department: "eng" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "eng" },
+		], hireMembers);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths3, team);
+		// 把 handover.json 占成目录，模拟 vacateDepartment 写盘/撞锁异常
+		mkdirSync(join(paths3.root, "handover.json"), { recursive: true });
+
+		const forgotten = [];
+		const rt = new runtimeModule.StewardRuntime({ cwd: dir3, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.forget = (name) => { forgotten.push(name); };
+		try {
+			const res = await rt.fire(["m1"]);
+			assert(res.ok, `花名册已提交后，vacateDepartment 失败不得谎报失败：${res.message}`);
+			assert(res.message.includes("交接簿登记"), `应附带交接簿告警：${res.message}`);
+			assert(forgotten.includes("m1"), "仍必须完成 pool.forget 等内存清理");
+			assert(!loadTeam(paths3).members.m1, "m1 应已从花名册移除");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir3, { recursive: true, force: true });
+	}
+});
