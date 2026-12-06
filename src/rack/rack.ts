@@ -597,6 +597,15 @@ async function openMemberSession(
 		agentDir,
 		// 员工侧开启 codemode 时关闭 models API（防止绕过角色模型分层并节省工具描述 token）。
 		extensionFactories,
+		// 将 Steward 内联扩展排在全部用户全局扩展之前，确保 `before_agent_start` 路径稳定化与
+		// `tool_call` 角色/worktree 门禁先于任何第三方全局扩展生效。
+		extensionsOverride: (result) => ({
+			...result,
+			extensions: [
+				...result.extensions.filter((ext) => ext.path.startsWith("<inline:")),
+				...result.extensions.filter((ext) => !ext.path.startsWith("<inline:")),
+			],
+		}),
 		// 角色的规矩走 append system prompt（不是覆盖）：宿主那套工具说明书还留着，
 		// 我们的角色约束追加在后面。
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt

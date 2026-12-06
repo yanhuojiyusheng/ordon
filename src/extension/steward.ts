@@ -143,11 +143,18 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
  * - 仅在不含 `systemPromptOptions` 的旧宿主/测试桩上回退返回 `{ systemPrompt }`。
  */
 export function applyBossSystemPrompt(
-	event: { systemPrompt?: string; systemPromptOptions?: { sections?: Record<string, string> } },
+	event: { systemPrompt?: string; systemPromptOptions?: { forceSystemPrompt?: string; sections?: Record<string, string> } },
 	extra: string,
 ): { systemPrompt: string } | undefined {
 	const options = event.systemPromptOptions;
 	if (options && typeof options === "object") {
+		// 若前置第三方扩展已返回 `{ systemPrompt }` 置位了 `forceSystemPrompt`，
+		// Pi SDK 会完全忽略 `sections`；此时必须将 `<steward-boss>` 追加到 `forceSystemPrompt`，防止 Boss 硬规则被静默吞掉。
+		if (options.forceSystemPrompt !== undefined) {
+			const next = `${options.forceSystemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`;
+			options.forceSystemPrompt = next;
+			return { systemPrompt: next };
+		}
 		if (!options.sections || typeof options.sections !== "object") {
 			options.sections = {};
 		}

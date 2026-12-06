@@ -11,9 +11,19 @@
  *   3) 一旦工作目录发生切换，`scope` 中的 `cwd=` 立刻变化，触发 `LiveContext` 当轮重锚尾部状态块，保证成员第一时间拿到新路径。
  */
 
+import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 
 import type { FreshBlock } from "../extension/retention.ts";
+
+function canonicalPath(target: string): string {
+	const abs = resolve(target);
+	try {
+		return realpathSync(abs);
+	} catch {
+		return abs;
+	}
+}
 
 export interface MutableMemberSystemPromptOptions {
 	cwd: string;
@@ -26,7 +36,7 @@ export function toRelativeIfInside(filePath: string, baseDir: string): string {
 	const rawFile = filePath.trim();
 	const rawBase = baseDir.trim();
 	if (!rawFile || !rawBase) return filePath;
-	const rel = relative(resolve(rawBase), resolve(rawFile));
+	const rel = relative(canonicalPath(rawBase), canonicalPath(rawFile));
 	if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) return filePath;
 	return rel.replace(/\\/g, "/");
 }
@@ -80,11 +90,33 @@ export function stabilizeMemberSystemPromptOptions(
 		return filePath;
 	};
 	if (Array.isArray(options.contextFiles)) {
+		const isWorktree = Boolean(inferWorktreeProjectRoot(baseDir));
+		const deduped: Array<{ path: string; content: string }> = [];
+		const seenIndex = new Map<string, number>();
 		for (const file of options.contextFiles) {
-			if (typeof file?.path === "string") {
-				file.path = normalizePath(file.path);
+			if (typeof file?.path !== "string") {
+				deduped.push(file);
+				continue;
+			}
+			const relToCwd = baseDir ? toRelativeIfInside(file.path, baseDir) : file.path;
+			let normalized = relToCwd;
+			if (normalized === file.path && rootDir && isWorktree) {
+				// 仅在隔离 worktree 中才把主仓祖先未跟踪指令文件（如未跟踪的 AGENTS.md / AGENTS.override.md）
+				// 归一化到主项目相对路径；普通子目录启动不把父目录 AGENTS.md 强行折叠成与当前子目录同名的路径。
+				const relToRoot = toRelativeIfInside(file.path, rootDir);
+				if (relToRoot !== file.path) normalized = relToRoot;
+			}
+			file.path = normalized;
+			const existingIdx = seenIndex.get(normalized);
+			if (existingIdx !== undefined) {
+				// 同一相对路径同时命中祖先主仓与 worktree 本地文件时，以后者（更近工作树副本）覆盖前者，避免重复与缓存抖动。
+				deduped[existingIdx] = file;
+			} else {
+				seenIndex.set(normalized, deduped.length);
+				deduped.push(file);
 			}
 		}
+		options.contextFiles.splice(0, options.contextFiles.length, ...deduped);
 	}
 	if (Array.isArray(options.skills)) {
 		for (const skill of options.skills) {

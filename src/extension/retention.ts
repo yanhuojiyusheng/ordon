@@ -65,7 +65,9 @@ export interface FreshBlock {
 }
 
 /** 慢变 `lazyScope` 变脏后，未遇免费窗口时主动重锚的默认兜底请求轮数。 */
-export const DEFAULT_LAZY_REANCHOR_TURNS = 12;
+export const DEFAULT_LAZY_REANCHOR_TURNS = 33;
+/** Signal 3（`bili_auto_fold` 滞后观测到 prompt token 骤降）时的较短兜底轮数：既不二次击穿刚建好的折叠缓存，也不失明 32 轮。 */
+export const SIGNAL3_REANCHOR_TURNS = 8;
 /**
  * 缓存 TTL 搭便车阈值（暂时调为 `Infinity` 禁用按时间猜过期）：
  * 实测 Gemini 可保活 10～15 分钟、DeepSeek 可保活 28 分钟以上，按固定短 TTL 猜过期反而会提前打穿活缓存；
@@ -304,12 +306,10 @@ function extractAssistantPromptTokens(message: unknown): number | undefined {
 
 /**
  * 扫描锚点之后新增的消息，判定是否发生了第三方透明压缩：
- * - `"immediate"`：显式 `compress` 等压缩工具结果、`📦 [ACP]` 标记，或观测到 prompt token 骤降且当前锚点已落入较旧历史区间
- *   （`anchorIndex < base.length - 4`，大概率已被 `bili_auto_fold` 折掉）—— 立刻重锚避免模型连续多轮失明；
- * - `"lazy"`：观测到 prompt token 骤降但锚点仍在最近 4 条消息内（未被折掉）—— 标为 `lazyDirty` 避免二次击穿折叠后缓存。
+ * - `"immediate"`：显式 `compress` 等压缩工具结果或 `📦 [ACP]` 标记 —— 当轮本就重建前缀，立刻免费搭便车重锚；
+ * - `"lazy"`：仅事后观测到上一轮 `usage` 的 prompt token 骤降（如 `bili_auto_fold` 滞后 1 轮感知）——
+ *   标为 `dropDirty` 进入搭便车 + `SIGNAL3_REANCHOR_TURNS`（默认 8 轮）短兜底，避免把刚建好的折叠后缓存二次打穿。
  */
-const SIGNAL3_SAFE_TAIL_WINDOW = 4;
-
 function detectExternalCompression(
 	base: readonly unknown[],
 	scanStart: number,
@@ -336,8 +336,7 @@ function detectExternalCompression(
 			}
 		}
 	}
-	if (!sawDrop) return "none";
-	return retained.anchorIndex < base.length - SIGNAL3_SAFE_TAIL_WINDOW ? "immediate" : "lazy";
+	return sawDrop ? "lazy" : "none";
 }
 
 function makeLiveMessage(content: string): LiveMessage {
@@ -444,9 +443,11 @@ export class LiveContext {
 
 		// 兼容第三方透明压缩插件（如 billion-context）：
 		// - Signal 1/2（显式 compress 结果或 [ACP] 标记）：当轮本就重建前缀，立刻免费搭便车重锚；
-		// - Signal 3（事后观测到 prompt token 骤降）：锚点落入较旧折叠区间立刻重锚，在近尾则降级为 lazyDirty。
+		// - Signal 3（事后观测到 prompt token 骤降）：降级为 dropDirty（走搭便车 + 8 轮短兜底），防刚重建的折叠缓存被二次击穿。
 		if (session.retained !== undefined) {
-			const scanStart = Math.max(prevScannedLen, session.retained.anchorIndex);
+			// 若锚点之后的消息被外部裁剪导致 base.length < prevScannedLen，将扫描游标回退到 anchorIndex，防止漏扫后续新标记。
+			const effectivePrevScanned = prevScannedLen > base.length ? session.retained.anchorIndex : prevScannedLen;
+			const scanStart = Math.max(effectivePrevScanned, session.retained.anchorIndex);
 			const compressionSignal = detectExternalCompression(base, scanStart, session.retained);
 			if (compressionSignal === "immediate") {
 				reset();
@@ -459,10 +460,10 @@ export class LiveContext {
 			}
 		}
 
-		// 慢变 lazyScope 搭便车重锚与 12 轮兜底：
+		// 慢变 lazyScope 搭便车重锚与兜底：
 		// - 未变脏时保持原地冻结；
 		// - 变脏后优先等压缩 / TTL 自然过期（免费搭便车）或强一致 scope 变更顺带刷新；
-		// - 若连续 lazyReanchorTurns（默认 12）次请求仍未搭上便车，则主动重锚 1 次。
+		// - 普通 lazyScope 兜底为 lazyReanchorTurns（默认 33 轮）；Signal 3 静默折叠兜底收紧为 min(lazyReanchorTurns, 8)。
 		const nextLazyScope = fresh.lazyScope ?? "";
 		if (session.retained !== undefined) {
 			if (nextLazyScope !== session.retained.lazyScope) {
@@ -483,7 +484,10 @@ export class LiveContext {
 					reset();
 				} else {
 					session.retained.dirtyTurns += 1;
-					if (session.retained.dirtyTurns >= this.lazyReanchorTurns) {
+					const turnLimit = session.retained.dropDirty
+						? Math.min(this.lazyReanchorTurns, SIGNAL3_REANCHOR_TURNS)
+						: this.lazyReanchorTurns;
+					if (session.retained.dirtyTurns >= turnLimit) {
 						reset();
 					}
 				}

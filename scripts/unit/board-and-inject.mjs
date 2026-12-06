@@ -424,7 +424,7 @@ await check("保留：历史被改写（压缩）后重锚", () => {
 	assert(next.at(-1).content === "B2", "历史变了应重锚到尾部");
 });
 
-await check("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP 代理标记 / prompt token 骤降触发重锚，失败与只读工具不误触）", () => {
+await check("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP 代理标记 / prompt token 骤降触发重锚，失败与只读工具不误触）", async () => {
 	const assistantUsage = (id, input, cacheRead = 0, extra = {}) => ({
 		id,
 		role: "assistant",
@@ -512,26 +512,57 @@ await check("保留：兼容第三方透明压缩（billion-context 工具回执
 	const afterDrop3 = liveDrop.apply("k", [...droppedMsgs, msg(6), msg(7)], { state: "D2", scope: "s1", lazyScope: "l1" });
 	assert(afterDrop3.at(-1)?.content === "D2" && liveDrop.didReanchor("k") === true, "到达漂移上限（第 3 轮）后应主动重锚到尾部");
 
-	// 4b) 若 Signal 3 触发时锚定块已落入更早的历史区间（anchorIndex < base.length - 4，大概率已被 bili_auto_fold 折掉），
-	//     必须当轮立即重锚，避免模型连续多轮完全看不到 [STEWARD ACTIVE]。
-	const liveOldDrop = new LiveContext({ lazyReanchorTurns: 12 });
+	// 4b) 即使锚点距尾部已超过 4 条，Signal 3 也不应立刻在折叠后的下一轮二次打穿刚建好的缓存，
+	//     而是走 SIGNAL3_REANCHOR_TURNS（8 轮）短兜底，兼顾不二次击穿与不失明 32 轮。
+	const { SIGNAL3_REANCHOR_TURNS } = await load("extension/retention.js");
+	assert(SIGNAL3_REANCHOR_TURNS === 8, `Signal 3 兜底应为 8 轮，实际 ${SIGNAL3_REANCHOR_TURNS}`);
+	const liveOldDrop = new LiveContext();
 	liveOldDrop.apply("k", [msg(1)], { state: "OLD-1", scope: "s1", lazyScope: "l1" });
 	const longHist = [msg(1), msg(2), msg(3), msg(4), assistantUsage(5, 5_000, 45_000)];
 	assert(liveOldDrop.apply("k", longHist, { state: "OLD-1", scope: "s1", lazyScope: "l1" })[1]?.content === "OLD-1", "建立峰值时锚点仍在索引 1");
-	const foldedHist = [...longHist, assistantUsage(6, 4_000, 12_000)];
-	const afterFoldedDrop = liveOldDrop.apply("k", foldedHist, { state: "OLD-2", scope: "s1", lazyScope: "l1" });
+	let curHist = [...longHist, assistantUsage(6, 4_000, 12_000)];
+	const afterFoldedDrop1 = liveOldDrop.apply("k", curHist, { state: "OLD-2", scope: "s1", lazyScope: "l1" });
 	assert(
-		afterFoldedDrop.at(-1)?.content === "OLD-2" && liveOldDrop.didReanchor("k") === true,
-		"锚点落入较早历史区间（anchorIndex < base.length - 4）且发生 prompt token 骤降时应立刻重锚防失明",
+		afterFoldedDrop1[1]?.content === "OLD-1" && liveOldDrop.didReanchor("k") === false,
+		"Signal 3 当轮不得立即重锚二次击穿刚建好的折叠后缓存",
+	);
+	for (let step = 2; step < SIGNAL3_REANCHOR_TURNS; step++) {
+		curHist = [...curHist, msg(100 + step)];
+		const mid = liveOldDrop.apply("k", curHist, { state: "OLD-2", scope: "s1", lazyScope: "l1" });
+		assert(mid[1]?.content === "OLD-1" && liveOldDrop.didReanchor("k") === false, `Signal 3 第 ${step} 轮仍应保缓存`);
+	}
+	curHist = [...curHist, msg(200)];
+	const afterFoldedDropCap = liveOldDrop.apply("k", curHist, { state: "OLD-2", scope: "s1", lazyScope: "l1" });
+	assert(
+		afterFoldedDropCap.at(-1)?.content === "OLD-2" && liveOldDrop.didReanchor("k") === true,
+		"Signal 3 到达 8 轮短兜底后应主动重锚，避免连续 32 轮失明",
+	);
+
+	// 4c) 若锚点之后的消息被外部裁剪导致 base.length < prevScannedLen，扫描游标必须回退到 anchorIndex，绝不漏扫新压缩标记。
+	const liveTrim = new LiveContext();
+	liveTrim.apply("t", [msg(1), msg(2)], { state: "T1", scope: "s1" });
+	// 扩展到 6 条（prevScannedLen = 6）
+	liveTrim.apply("t", [msg(1), msg(2), msg(3), msg(4), msg(5), msg(6)], { state: "T1", scope: "s1" });
+	// 外部裁剪掉锚点之后的部分消息，再追加带 📦 [ACP] 标记的消息（总长 4 < 6，但 >= anchorIndex=2）
+	const trimmedWithMarker = [
+		msg(1),
+		msg(2),
+		msg(7),
+		{ role: "assistant", content: [{ type: "text", text: "📦 [ACP] Compressed m1-m4 (2k -> 0.3k)" }] },
+	];
+	const afterTrimMarker = liveTrim.apply("t", trimmedWithMarker, { state: "T2", scope: "s1" });
+	assert(
+		afterTrimMarker.at(-1)?.content === "T2" && liveTrim.didReanchor("t") === true,
+		"锚点后段被裁剪导致 base.length < prevScannedLen 时不得跳过新压缩标记扫描",
 	);
 });
 
-await check("保留：双层 scope/lazyScope 搭便车重锚、12 轮兜底、TTL 过期刷新与外部 requestReanchor", async () => {
+await check("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TTL 过期刷新与外部 requestReanchor", async () => {
 	const { DEFAULT_CACHE_TTL_MS, DEFAULT_LAZY_REANCHOR_TURNS, LiveContext: RetentionLiveContext } = await load("extension/retention.js");
-	assert(DEFAULT_LAZY_REANCHOR_TURNS === 12, `默认漂移兜底上限应为 12 轮，实际 ${DEFAULT_LAZY_REANCHOR_TURNS}`);
+	assert(DEFAULT_LAZY_REANCHOR_TURNS === 33, `默认漂移兜底上限应为 33 轮，实际 ${DEFAULT_LAZY_REANCHOR_TURNS}`);
 	assert(DEFAULT_CACHE_TTL_MS === Number.POSITIVE_INFINITY, `默认缓存 TTL 应为 Infinity（暂禁用按时间猜过期），实际 ${DEFAULT_CACHE_TTL_MS}`);
 
-	// 1) lazyScope 变更在漂移上限前原地冻结，第 12 轮（从首次漂移起算）主动重锚一次。
+	// 1) lazyScope 变更在漂移上限前原地冻结，第 33 轮（从首次漂移起算）主动重锚一次。
 	let fakeNow = 1_000_000;
 	const liveCap = new RetentionLiveContext({ now: () => fakeNow });
 	let hist = [msg(1)];
@@ -544,7 +575,7 @@ await check("保留：双层 scope/lazyScope 搭便车重锚、12 轮兜底、TT
 		const out = liveCap.apply("s", hist, { state: "B0", scope: "S1", lazyScope: "L0" });
 		assert(out[1]?.content === "B0" && liveCap.didReanchor("s") === false, "干净回合不应消耗漂移计数");
 	}
-	// 从首次 lazyScope 变化起算：第 1..11 轮全部冻结，第 12 轮主动重锚
+	// 从首次 lazyScope 变化起算：第 1..32 轮全部冻结，第 33 轮主动重锚
 	for (let turn = 1; turn < DEFAULT_LAZY_REANCHOR_TURNS; turn++) {
 		fakeNow += 5_000;
 		hist = [...hist, msg(100 + turn)];
@@ -553,8 +584,8 @@ await check("保留：双层 scope/lazyScope 搭便车重锚、12 轮兜底、TT
 	}
 	fakeNow += 5_000;
 	hist = [...hist, msg(200)];
-	const flushed = liveCap.apply("s", hist, { state: "B-12", scope: "S1", lazyScope: "L1" });
-	assert(flushed.at(-1)?.content === "B-12" && liveCap.didReanchor("s") === true, "首次漂移后满 12 轮应主动重锚到最新尾部");
+	const flushed = liveCap.apply("s", hist, { state: "B-33", scope: "S1", lazyScope: "L1" });
+	assert(flushed.at(-1)?.content === "B-33" && liveCap.didReanchor("s") === true, "首次漂移后满 33 轮应主动重锚到最新尾部");
 	assert(flushed.filter((m) => m.customType === "steward-context").length === 1, "重锚后上下文始终只保留 1 份状态块");
 
 	// 2) 重锚前 lazyScope 改回与已锚定值一致时，自动清除脏标且零重锚。
@@ -746,7 +777,16 @@ await check("缓存优化：Boss 进模式即同步 codemode 且经结构化 sec
 	const sec2 = buildSystemPromptSections(turn2Opts);
 	assert(diffSystemPromptSections(sec1, sec2) === undefined, "Turn 1 → Turn 2 系统提示词分段 diff 必须为 undefined（零击穿）");
 
-	// 3) 旧桩子不含 systemPromptOptions 时仍保持兼容回退。
+	// 3) 若前置第三方扩展已置位 forceSystemPrompt，必须追加到 forceSystemPrompt 避免 Boss 硬规则被 Pi SDK 静默吞掉。
+	const conflictOpts = { ...makeBossOptions(), forceSystemPrompt: "THIRD PARTY FORCED PROMPT" };
+	const conflictRet = applyBossSystemPrompt({ systemPromptOptions: conflictOpts }, "BOSS RULES");
+	assert(
+		conflictRet?.systemPrompt === "THIRD PARTY FORCED PROMPT\n\n<steward-boss>\nBOSS RULES\n</steward-boss>" &&
+			conflictOpts.forceSystemPrompt === conflictRet.systemPrompt,
+		`前置扩展置位 forceSystemPrompt 时不得静默吞掉 Boss 规则：${JSON.stringify(conflictRet)}`,
+	);
+
+	// 4) 旧桩子不含 systemPromptOptions 时仍保持兼容回退。
 	const legacy = applyBossSystemPrompt({ systemPrompt: "BASE" }, "BOSS RULES");
 	assert(legacy?.systemPrompt === "BASE\n\n<steward-boss>\nBOSS RULES\n</steward-boss>", "旧宿主回退形状应保持兼容");
 });
@@ -798,6 +838,34 @@ await check("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGEN
 	assert(wtOpts.contextFiles[0].path === "AGENTS.md", `未跟踪主仓 AGENTS.md 在 worktree 下必须保持相对路径：${wtOpts.contextFiles[0].path}`);
 	assert(wtOpts.contextFiles[1].path === "/home/user/.pi/agent/AGENTS.md", "全局 ~/.pi 路径仍应保持绝对路径");
 	assert(wtOpts.skills[0].filePath === ".pi/skills/demo/SKILL.md", `主仓未跟踪 skill 路径也应保持相对路径：${wtOpts.skills[0].filePath}`);
+
+	// 3b) worktree 同时命中主仓与本地同名 AGENTS.md 时去重保留工作树副本；普通子目录启动不将父仓 AGENTS.md 与本目录同名碰撞。
+	const dupWtOpts = {
+		cwd: "/repo/.pi/steward/worktrees/t-1",
+		contextFiles: [
+			{ path: "/repo/AGENTS.md", content: "ancestor" },
+			{ path: "/repo/.pi/steward/worktrees/t-1/AGENTS.md", content: "worktree-local" },
+		],
+	};
+	stabilizeMemberSystemPromptOptions(dupWtOpts, dupWtOpts.cwd, "/repo");
+	assert(
+		dupWtOpts.contextFiles.length === 1 && dupWtOpts.contextFiles[0].path === "AGENTS.md" && dupWtOpts.contextFiles[0].content === "worktree-local",
+		`worktree 与主仓同名 AGENTS.md 应去重并保留 worktree 本地版本：${JSON.stringify(dupWtOpts.contextFiles)}`,
+	);
+	const subdirOpts = {
+		cwd: "/repo/packages/app",
+		contextFiles: [
+			{ path: "/repo/AGENTS.md", content: "root-rules" },
+			{ path: "/repo/packages/app/AGENTS.md", content: "app-rules" },
+		],
+	};
+	stabilizeMemberSystemPromptOptions(subdirOpts, subdirOpts.cwd, "/repo");
+	assert(
+		subdirOpts.contextFiles.length === 2 &&
+			subdirOpts.contextFiles[0].path === "/repo/AGENTS.md" &&
+			subdirOpts.contextFiles[1].path === "AGENTS.md",
+		`非 worktree 子目录启动不得让父仓与本目录 AGENTS.md 碰撞：${JSON.stringify(subdirOpts.contextFiles)}`,
+	);
 
 	// 4) 前缀比对仅限 0 .. anchorIndex - 1：锚点之后消息的改动不触发无谓重锚；锚点之前消息改动仍触发重锚。
 	const narrow = new RetentionLiveContext();
@@ -926,8 +994,8 @@ await check("缓存：状态块默认尾部锚定，成员实时态与 bossState
 		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "修文档" }],
 	});
 	assert(
-		mFactsChanged.scope === mBase.scope && mFactsChanged.lazyScope !== mBase.lazyScope,
-		"成员 [FACTS] 变化应进入 lazyScope（搭便车 + 12 轮兜底），不再永久缺席",
+		mFactsChanged.scope === mBase.scope && mFactsChanged.lazyScope === mBase.lazyScope,
+		"成员 [FACTS] 变化不应进入 scope 或 lazyScope，避免并行多 worker 任一人完工导致全员集体强制重锚",
 	);
 	assert(!mBase.state.includes("boss: idle") && !mBase.state.includes("t-m1"), `成员 [TEAM] 不应含 boss 实时态或同事工单：\n${mBase.state}`);
 	const mBoardChanged = buildMemberState({

@@ -668,8 +668,8 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 
 	// 成员侧双层 scope：
 	// - 强一致 scope：自身角色/部门、个人交接笔记、全局黑板（[BOARD] 架构纠偏/基线）与自身工单变化时立刻重锚；
-	// - 慢变 lazyScope：同事名单（[TEAM]）、阶段事实（[FACTS]）与上级标题走搭便车 + 12 轮兜底；
-	// - plan 仍不进任一 scope，下次重锚时顺带刷新。
+	// - 慢变 lazyScope：同事名单（[TEAM]）与上级标题走搭便车 + 33 轮兜底；
+	// - [FACTS] 与 plan 不进任一 scope（下次自然重锚/切单时顺带刷新，避免并行多 worker 任一人完工把全员在途缓存集体打穿）。
 	const scope = [
 		member.role,
 		dept,
@@ -679,7 +679,6 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
-		shortHash(facts),
 		tasks.map((t) => t.parentTitle ?? "").join(","),
 	].join("|");
 
