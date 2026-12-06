@@ -297,10 +297,20 @@ function hasCheckoutOrIndexForSlug(root: string, slugName: string, teamName: str
 	return false;
 }
 
+function canonicalDir(dir: string): string {
+	const abs = resolve(dir);
+	try {
+		return realpathSync(abs);
+	} catch {
+		return abs;
+	}
+}
+
 function candidateRoots(dir: string): string[] {
-	const anchor = resolve(dir);
+	const anchor = canonicalDir(dir);
 	const repo = repoRoot(anchor);
-	return repo && repo !== anchor ? [anchor, repo] : [anchor];
+	const canonRepo = repo ? canonicalDir(repo) : undefined;
+	return canonRepo && canonRepo !== anchor ? [anchor, canonRepo] : [anchor];
 }
 
 function candidateStateDirs(dir: string, teamName: string): string[] {
@@ -407,7 +417,7 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 				const { taskId, base, baseCommit, createdAt, owner, department, assigner, branch } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
-				const path = join(state, "worktrees", slug(taskId));
+				const path = canonicalDir(join(state, "worktrees", slug(taskId)));
 				records.set(path, {
 					taskId,
 					root,
@@ -1090,7 +1100,9 @@ export function createWorktree(input: {
 	assigner?: string;
 }): WorktreeRecord {
 	const teamName = input.teamName ?? DEFAULT_TEAM;
-	const anchor = resolve(input.root);
+	// 统一经 realpathSync 规范化（兼容 macOS `/var` -> `/private/var` 等软链目录），
+	// 避免 `repoRoot(record.path) !== record.path` 导致 merge/remove/inspect 报错或重复登记。
+	const anchor = canonicalDir(input.root);
 	const repo = repoRoot(anchor) ?? anchor;
 	const path = worktreePath(anchor, input.taskId, teamName);
 	const branch = worktreeBranch(input.taskId, teamName);
@@ -1303,7 +1315,8 @@ export function mergeWorktree(
 	if (innerPending) {
 		return { ok: false, reason: pendingReason(record.path, innerPending, false, undefined, undefined, "隔离目录") };
 	}
-	if (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch) {
+	const actualRepo = repoRoot(record.path);
+	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
 		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
 	}
 	// --no-ff 会带入分支的历史，即使状态文件后来被删掉。

@@ -4115,3 +4115,57 @@ await check("worktree：node_modules 投影重定向 workspace 内部包、保�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1 回归：子目录启动的 worktree 优先按 .git 指针拦截越界写主仓/兄弟包，且软链根目录 create/load/merge 一致无重复", async () => {
+	const { checkWorktreeToolCall, resolveWorktreeMainRoot } = await load("rack/worktree-guard.js");
+	const dir = freshRepo("wt-subdir-symlink");
+	const symHost = freshRepo("wt-sym-host", false);
+	try {
+		mkdirSync(join(dir, "packages/app"), { recursive: true });
+		mkdirSync(join(dir, "packages/sibling"), { recursive: true });
+		writeFileSync(join(dir, "package.json"), '{"name":"mono"}\n');
+		writeFileSync(join(dir, "packages/app/index.ts"), "export const app = 1;\n");
+		writeFileSync(join(dir, "packages/sibling/index.ts"), "export const sib = 1;\n");
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-q", "-m", "mono"], false);
+
+		// 1) 从子目录 packages/app 建 worktree：resolveWorktreeMainRoot 必须通过 .git 指针识别真实根 dir，而非 packages/app！
+		const appDir = join(dir, "packages/app");
+		const subRec = wt.createWorktree({ root: appDir, taskId: "t-subdir-guard" });
+		try {
+			const resolvedMain = resolveWorktreeMainRoot(subRec.path);
+			assert(resolvedMain === subRec.root, `应通过 .git 指针反推真实仓库根 ${subRec.root}，实际 ${resolvedMain}`);
+			assert(
+				checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, "package.json") } }, subRec.path)?.block === true,
+				"隔离 worktree 必须拦截越界改写主仓根 package.json",
+			);
+			assert(
+				checkWorktreeToolCall({ toolName: "edit", input: { path: join(dir, "packages/sibling/index.ts") } }, subRec.path)?.block === true,
+				"隔离 worktree 必须拦截越界改写兄弟包文件",
+			);
+			assert(
+				checkWorktreeToolCall({ toolName: "write", input: { path: join(subRec.path, "packages/app/index.ts") } }, subRec.path) === undefined,
+				"隔离 worktree 内正常写入应放行",
+			);
+		} finally {
+			wt.removeWorktree(subRec, { force: true });
+		}
+
+		// 2) 通过指向仓库的符号链接路径建 worktree：路径应经 realpathSync 规范化，loadWorktrees 无重复且 mergeWorktree 正常通过。
+		const repoLink = join(symHost, "repo-link");
+		symlinkSync(dir, repoLink);
+		const symRec = wt.createWorktree({ root: repoLink, taskId: "t-sym-root" });
+		try {
+			const loaded = wt.loadWorktrees(repoLink);
+			assert(loaded.length === 1 && loaded[0].taskId === "t-sym-root", `软链根目录 loadWorktrees 不得重复：${JSON.stringify(loaded)}`);
+			writeFileSync(join(symRec.path, "README.md"), "from symlinked root\n");
+			const merged = wt.mergeWorktree(symRec);
+			assert(merged.ok, `软链根目录建出的 worktree 应可正常 merge：${JSON.stringify(merged)}`);
+		} finally {
+			wt.removeWorktree(symRec, { force: true });
+		}
+	} finally {
+		rmSync(symHost, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

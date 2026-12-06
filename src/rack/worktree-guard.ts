@@ -7,8 +7,8 @@
  *    脚本执行前因 `.pnpm-workspace-state-v1.json` 路径不匹配而隐式触发依赖重装。
  */
 
-import { readFileSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 export const WORKTREE_STASH_BLOCK_REASON =
 	"隔离 worktree 内禁止使用 `git stash`：所有并行 worktree 共用同一个仓库级 `.git/refs/stash` 栈，并发 stash/pop 会把他人改动串改到当前目录。" +
@@ -41,29 +41,48 @@ const STEWARD_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?steward(?:\/teams\/[^/
 const GIT_WORKTREE_GITDIR_RE = /^(.*?)\/\.git\/worktrees\/[^/]+(?:\/.*)?$/;
 const TOUCHES_SCRATCH_DIR = /(?:^|[\s"'=:])(?:\/tmp(?:\/|$|\s|["'])|\/var\/tmp(?:\/|$|\s|["'])|\$TMPDIR(?:\/|$|\s|["'])|\$\{TMPDIR\}(?:\/|$|\s|["']))/;
 
-/** 由隔离 worktree 路径（或 `.git` 文件指针）反推主仓库根路径。 */
+function canonicalExistingPath(target: string): string {
+	const abs = resolve(target);
+	try {
+		return realpathSync(abs);
+	} catch {
+		// 目标文件尚未创建时向上解析最近存在的祖先目录，确保符号链接根路径（如 /var -> /private/var）对齐。
+		const parent = dirname(abs);
+		if (parent === abs) return abs;
+		try {
+			return join(realpathSync(parent), abs.slice(parent.length).replace(/^[\\/]+/, ""));
+		} catch {
+			return abs;
+		}
+	}
+}
+
+/** 由 `.git` 文件指针优先反推真实主仓库根路径（兼容子目录启动），不可读时再回退路径正则。 */
 export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 	const trimmed = cwd.trim();
 	if (!trimmed) return undefined;
-	const normCwd = resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
-	const byPath = STEWARD_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
-	if (byPath?.[1]) return byPath[1];
 	try {
 		const gitPointer = join(trimmed, ".git");
-		if (!statSync(gitPointer).isFile()) return undefined;
-		const content = readFileSync(gitPointer, "utf8");
-		const line = content.split(/\r?\n/).find((item) => item.trim().toLowerCase().startsWith("gitdir:"));
-		if (!line) return undefined;
-		const rawGitDir = line.slice(line.indexOf(":") + 1).trim();
-		if (!rawGitDir) return undefined;
-		const absGitDir = (isAbsolute(rawGitDir) ? resolve(rawGitDir) : resolve(trimmed, rawGitDir))
-			.replace(/\\/g, "/")
-			.replace(/\/+$/, "");
-		const byGitDir = GIT_WORKTREE_GITDIR_RE.exec(absGitDir);
-		if (byGitDir?.[1]) return byGitDir[1];
+		if (statSync(gitPointer).isFile()) {
+			const content = readFileSync(gitPointer, "utf8");
+			const line = content.split(/\r?\n/).find((item) => item.trim().toLowerCase().startsWith("gitdir:"));
+			if (line) {
+				const rawGitDir = line.slice(line.indexOf(":") + 1).trim();
+				if (rawGitDir) {
+					const absGitDir = canonicalExistingPath(isAbsolute(rawGitDir) ? rawGitDir : resolve(trimmed, rawGitDir))
+						.replace(/\\/g, "/")
+						.replace(/\/+$/, "");
+					const byGitDir = GIT_WORKTREE_GITDIR_RE.exec(absGitDir);
+					if (byGitDir?.[1]) return byGitDir[1];
+				}
+			}
+		}
 	} catch {
-		return undefined;
+		// 忽略读 `.git` 失败，回退路径正则。
 	}
+	const normCwd = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+	const byPath = STEWARD_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
+	if (byPath?.[1]) return byPath[1];
 	return undefined;
 }
 
@@ -665,21 +684,22 @@ export function isWorktreeOutOfBoundsWritePath(
 	const trimmed = rawPath.trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	if (isSafeScratchDest(normalizedRaw)) return false;
-	const abs = (isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw))
+	// 仅对未展开的 `$TMPDIR` 临时目录表达式直接放行；实际路径（含 `/tmp`）须先判定是否落入当前仓库 `mainRoot`，
+	// 避免项目本身位于 `/tmp/...` 时整条越界写保护被绕过（仓库之外的 `/tmp/...` 会在下方 `mainRoot` 判定中自然放行）。
+	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) return false;
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
-	if (isSafeScratchDest(abs)) return false;
-	const normCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
 	if (abs === normCwd || abs.startsWith(`${normCwd}/`)) return false;
-	const mainRoot = (repoRoot ? resolve(repoRoot) : resolveWorktreeMainRoot(cwd))
+	const mainRoot = (repoRoot ? canonicalExistingPath(repoRoot) : resolveWorktreeMainRoot(cwd))
 		?.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
 	if (!mainRoot) return false;
 	if (abs !== mainRoot && !abs.startsWith(`${mainRoot}/`)) return false;
 	const rel = abs.slice(mainRoot.length + 1);
-	// 仅放行团队共享冻结补丁归档目录（`.pi/steward[/teams/<team>]/patches/**`），主仓源码、状态账本及其他 worktree 一律硬拦。
-	if (/^\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/patches(?:\/|$)/.test(rel)) return false;
+	// 仅放行团队共享冻结补丁归档目录（含子目录启动场景 `<subpkg>/.pi/steward[/teams/<team>]/patches/**`），主仓源码、兄弟包、状态账本及其他 worktree 一律硬拦。
+	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/patches(?:\/|$)/.test(rel)) return false;
 	return true;
 }
 

@@ -628,8 +628,9 @@ export class StewardRuntime {
 
 	private stopScheduling(): void {
 		// 第一行、早于 `stopped/closing` 置位：落盘路径绕过 `queueHandover`（它两个标志都挡），
-		// 后置就会变成白做功。
+		// 且 `flushActiveDurations()` 依赖 `persistMemberActiveMs()`（`closing=true` 后会早退）。
 		this.roster.preserveFollowUps();
+		this.tracker.flushActiveDurations();
 		this.stopped = true;
 		this.closing = true;
 		this.paused = false;
@@ -648,8 +649,6 @@ export class StewardRuntime {
 		// quit 分支当下仍会丢掉它，属后续单范围。
 		this.cancelTasks();
 		this.clearTempCleanupTimers();
-		// 关闭时结算在跑时长，保留成员的运行状态供重启恢复。
-		this.tracker.flushActiveDurations();
 		this.tracker.stop();
 	}
 
@@ -2364,17 +2363,18 @@ export class StewardRuntime {
 		};
 	}
 
-	/** 持久化成员累计活跃时长到 team.json（单调不减，旁路统计非阻塞，不拖慢状态追踪热路径）。 */
+	/** 持久化成员累计活跃时长到 team.json（单调不减 + 校验 generation 防旧代污染同名新代）。 */
 	private persistMemberActiveMs(name: string, totalActiveMs: number): void {
 		if (this.closing || !name || name === "boss") return;
 		if (!Number.isFinite(totalActiveMs) || totalActiveMs <= 0) return;
 		const local = this.team.members[name];
 		if (!local || totalActiveMs <= (local.totalActiveMs ?? 0)) return;
+		const expectedGeneration = local.generation ?? 1;
 		try {
 			const next = withStateLock(this.paths, () => {
 				const team = loadTeam(this.paths);
 				const diskMember = team.members[name];
-				if (!diskMember) return undefined;
+				if (!diskMember || (diskMember.generation ?? 1) !== expectedGeneration) return undefined;
 				const merged = Math.max(diskMember.totalActiveMs ?? 0, totalActiveMs);
 				if (merged === (diskMember.totalActiveMs ?? 0)) return undefined;
 				diskMember.totalActiveMs = merged;

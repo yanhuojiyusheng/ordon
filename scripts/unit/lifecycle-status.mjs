@@ -794,3 +794,42 @@ await check("状态：会话内新入册的空闲成员不进本地表，面板�
 		runtime.stop();
 	}
 });
+
+await check("P1 回归：stop() 关停前真正将运行中成员 totalActiveMs 落盘，且跨代同名成员不会被旧代活跃时长污染", async () => {
+	const { dir, paths } = freshProject("stop-flush-activems");
+	const team0 = loadTeam(paths);
+	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "core" }]);
+	saveTeam(paths, team0);
+
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	// 让 w1 处于运行态并把起始时间拨早 2 秒
+	const st = runtime.tracker.begin("w1", "t-run");
+	st.runStartedAt = Date.now() - 2_000;
+	runtime.stop();
+
+	const afterStop = loadTeam(paths);
+	assert(
+		(afterStop.members.w1?.totalActiveMs ?? 0) >= 1_500,
+		`stop() 应在 closing 置位前结算并落盘 totalActiveMs，实际 ${afterStop.members.w1?.totalActiveMs}`,
+	);
+
+	// 跨代校验：若磁盘上 w1 已被换代为 generation=2（totalActiveMs=0），旧代 generation=1 的延迟持久化不得污染新代。
+	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		const diskTeam = loadTeam(paths);
+		diskTeam.members.w1.generation = 2;
+		diskTeam.members.w1.totalActiveMs = 0;
+		saveTeam(paths, diskTeam);
+		// runtime2 内存里仍是 generation=1：尝试持久化旧代高时长必须被 generation 守卫拦截。
+		const st2 = runtime2.tracker.begin("w1", "t-stale");
+		st2.runStartedAt = Date.now() - 5_000;
+		runtime2.tracker.flushActiveDurations();
+		const diskAfter = loadTeam(paths);
+		assert(
+			(diskAfter.members.w1?.totalActiveMs ?? 0) === 0,
+			`旧代 generation=1 不得污染新代 generation=2 的 totalActiveMs，实际 ${diskAfter.members.w1?.totalActiveMs}`,
+		);
+	} finally {
+		runtime2.stop();
+	}
+});
