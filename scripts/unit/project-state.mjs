@@ -1052,20 +1052,20 @@ await check("多团队：三层配置继承（全局 → 项目 → 团队）与
 	try {
 		writeFileSync(
 			globalFile,
-			JSON.stringify({ rackSize: 3, bossDelivery: "queue", roleModels: { worker: "g-worker", reviewer: "g-rev" } }),
+			JSON.stringify({ rackSize: 3, bossDelivery: "queue", roleModels: { worker: "g-worker", reviewer: "g-rev", planner: "g-plan", manager: "g-manager" }, roleThinking: { worker: "medium", reviewer: "high", manager: "high" } }),
 			"utf8",
 		);
 		const defPaths = stewardPaths(dir, "default");
 		mkdirSync(defPaths.root, { recursive: true });
 		writeFileSync(
 			defPaths.config,
-			JSON.stringify({ bossDelivery: "steer", roleModels: { worker: "p-worker" } }),
+			JSON.stringify({ bossDelivery: "steer", roleModels: { worker: "p-worker", planner: false, manager: "" }, roleThinking: { worker: "medum", manager: null } }),
 			"utf8",
 		);
 		const fastPaths = createTeamDir(dir, "fast");
 		writeFileSync(
 			fastPaths.config,
-			JSON.stringify({ roleModels: { worker: "t-worker" }, maxTeamSize: 12 }),
+			JSON.stringify({ roleModels: { worker: "t-worker", manager: false }, roleThinking: { worker: "bogus", manager: "bogus" }, maxTeamSize: 12 }),
 			"utf8",
 		);
 
@@ -1075,16 +1075,26 @@ await check("多团队：三层配置继承（全局 → 项目 → 团队）与
 			defCfg.rackSize === 3 &&
 				defCfg.bossDelivery === "steer" &&
 				defCfg.roleModels?.worker === "p-worker" &&
-				defCfg.roleModels?.reviewer === "g-rev",
-			`default 团队应合并全局+项目配置：${JSON.stringify(defCfg)}`,
+				defCfg.roleModels?.reviewer === "g-rev" &&
+				defCfg.roleModels?.planner === "g-plan" &&
+				defCfg.roleThinking?.worker === "medium" &&
+				defCfg.roleThinking?.reviewer === "high" &&
+				!defCfg.roleModels?.manager &&
+				!defCfg.roleThinking?.manager,
+			`default 团队应合并全局+项目配置，非法项目值回退全局：${JSON.stringify(defCfg)}`,
 		);
 		assert(
 			fastCfg.rackSize === 3 &&
 				fastCfg.bossDelivery === "steer" &&
 				fastCfg.maxTeamSize === 12 &&
 				fastCfg.roleModels?.worker === "t-worker" &&
-				fastCfg.roleModels?.reviewer === "g-rev",
-			`命名团队应按 全局→项目→团队 三层继承：${JSON.stringify(fastCfg)}`,
+				fastCfg.roleModels?.reviewer === "g-rev" &&
+				fastCfg.roleModels?.planner === "g-plan" &&
+				fastCfg.roleThinking?.worker === "medium" &&
+				fastCfg.roleThinking?.reviewer === "high" &&
+				!fastCfg.roleModels?.manager &&
+				!fastCfg.roleThinking?.manager,
+			`命名团队应按 全局→项目→团队 三层继承，非法团队值回退上级：${JSON.stringify(fastCfg)}`,
 		);
 
 		writeActiveTeam(dir, "default");

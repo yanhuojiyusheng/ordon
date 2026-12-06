@@ -43,7 +43,8 @@ function readRawConfigFile(path: string): Record<string, unknown> | undefined {
 /**
  * 合并用户级全局配置与项目级配置（项目覆盖全局）：
  * - 标量字段按项目优先；
- * - `roleModels` / `roleThinking` 按角色合并；项目侧显式传 `""` 或 `null` 可清除全局对应角色覆盖。
+ * - `roleModels` / `roleThinking` 按角色合并：项目侧显式传 `""` 或 `null` 可清除全局对应角色覆盖；
+ *   类型或枚举非法（如 `false`、无效思考强度）不覆盖，保留上一层已合并的有效值。
  */
 export function mergeRawConfigs(
 	globalRaw: Record<string, unknown> | undefined,
@@ -62,9 +63,10 @@ export function mergeRawConfigs(
 			for (const [role, value] of Object.entries(overMap)) {
 				if (value === null || (typeof value === "string" && !value.trim())) {
 					delete combined[role];
-				} else {
+				} else if (key === "roleModels" ? typeof value === "string" : isThinkingLevel(value)) {
 					combined[role] = value;
 				}
+				// 其它非法类型/枚举不覆盖：保留 combined 里上一层的有效值（没有就保持缺失）。
 			}
 		}
 		merged[key] = combined;

@@ -317,6 +317,42 @@ await check("配置合并：~/.pi/steward/config.json 与项目 config.json 按�
 	assert(roleModelOnly.model === "anthropic/claude-opus-4-5" && roleModelOnly.thinkingLevel === undefined, `仅配角色模型时不强行套用 boss 思考强度：${JSON.stringify(roleModelOnly)}`);
 });
 
+await check("配置合并：项目层非法角色值回退上级有效值，空串/null 仍清除", async () => {
+	const { mkdirSync, writeFileSync } = await import("node:fs");
+	const { dirname, join } = await import("node:path");
+	const { load } = await import("./lib/context.mjs");
+	const { loadConfig } = await load("project/config.js");
+	const { dir, paths } = freshProject("invalid-role-merge");
+
+	const globalFile = join(dir, "fake-home", ".pi", "steward", "config.json");
+	mkdirSync(dirname(globalFile), { recursive: true });
+	writeFileSync(globalFile, JSON.stringify({
+		roleModels: { worker: "provider/worker", reviewer: "provider/reviewer" },
+		roleThinking: { worker: "medium", reviewer: "high" },
+	}));
+
+	// 项目层写非法类型与非法思考强度：不能把用户层两个有效值抹掉。
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(paths.config, JSON.stringify({
+		roleModels: { worker: false },
+		roleThinking: { worker: "medum" },
+	}));
+	const inherited = loadConfig(paths, globalFile);
+	assert(inherited.roleModels?.worker === "provider/worker", `非法 roleModels 应回退用户层有效值：${JSON.stringify(inherited.roleModels)}`);
+	assert(inherited.roleThinking?.worker === "medium", `非法 roleThinking 应回退用户层有效值：${JSON.stringify(inherited.roleThinking)}`);
+	assert(inherited.roleModels?.reviewer === "provider/reviewer" && inherited.roleThinking?.reviewer === "high", "项目未写的角色应继续继承用户层");
+	assert(!inherited.roleModels?.manager && !inherited.roleThinking?.manager, "两层都没写的角色应保持缺失");
+
+	// 空串 / null 仍是显式清除，不能被回退逻辑当成非法值救回来。
+	writeFileSync(paths.config, JSON.stringify({
+		roleModels: { worker: "" },
+		roleThinking: { worker: null },
+	}));
+	const cleared = loadConfig(paths, globalFile);
+	assert(!cleared.roleModels?.worker && !cleared.roleThinking?.worker, `空串/null 应清除角色覆盖：${JSON.stringify(cleared)}`);
+	assert(cleared.roleModels?.reviewer === "provider/reviewer" && cleared.roleThinking?.reviewer === "high", "清除单个角色不应影响其它角色");
+});
+
 // ---- 会话文件名唯一性（工单 t-20261201120839-7f3c8c297501） ----
 // 旧扁平布局 `<name>.<代次>.jsonl` 与成员名共用命名空间：`a` 的第 2 代和成员 `a.2` 的第 1 代
 // 是同一个字符串。归属可证明才读旧文件，证不了就让位到 `sessions/<name>/<代次>.jsonl`；
