@@ -912,6 +912,85 @@ await check("等待语义（Runtime 集成）：默认 wait(any) 有独立在跑
 	}
 });
 
+await check("汇聚屏障范围回归：boss 未 waiting 时显示侧不得因屏障存在而列等待边", async () => {
+	const f = makeRuntime("barrier-display");
+	try {
+		f.openGate("w2");
+		const w2Task = await f.runtime.talk("w2", "独立可完成的任务");
+		f.runtime.armWaitBarrier("boss", { tasks: [w2Task.taskId], mode: "all" });
+		assert(!f.runtime.waitingTargetsMap().has("boss"), "boss 未 waiting 时显示侧不得列出屏障等待边");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+await check("汇聚屏障范围回归：范围外 talk 链不得撑大 wait(all) 成三边假环", async () => {
+	const members = [...MEMBERS, { name: "m2", codename: "阿三", role: "manager", department: "other" }];
+	const f = makeRuntime("barrier-talk-scope", members);
+	try {
+		f.openGate("w2");
+		const w2Task = await f.runtime.talk("w2", "独立可完成的任务");
+		// boss → m1 → m2 → boss 三条 talk 边，均不在 wait(all) 声明的屏障范围内。
+		assert((await f.runtime.sendTalk("boss", "m1", "方案先过一遍")).ok, "boss 应能 talk m1");
+		assert((await f.runtime.sendTalk("m1", "m2", "同步 boss 的口径")).ok, "m1 应能 talk m2");
+		assert((await f.runtime.sendTalk("m2", "boss", "口径已确认")).ok, "m2 应能 talk boss");
+
+		const armed = f.runtime.armWaitBarrier("boss", { tasks: [w2Task.taskId], mode: "all" });
+		assert(
+			armed.armed && armed.tracking.length === 1 && armed.tracking[0] === w2Task.taskId,
+			`屏障只应跟踪 w2：${JSON.stringify(armed)}`,
+		);
+		// 三条 talk 边两端都进入 waiting，旧实现会把它们并入 boss 的等待边拼成 boss→m1→m2→boss 假环。
+		f.bossMsgs.length = 0;
+		f.inserts.length = 0;
+		f.emit("m1", { kind: "waiting", generation: 1 });
+		f.emit("m2", { kind: "waiting", generation: 1 });
+		f.runtime.setBossState("waiting");
+		assert(f.bossMsgs.length === 0, `范围外三条 talk 边不得拼出假环：${JSON.stringify(f.bossMsgs)}`);
+		assert(f.barrier("boss")?.remaining === 1, `假环不得误删屏障：${JSON.stringify(f.barrier("boss"))}`);
+		const waitMap = f.runtime.waitingTargetsMap();
+		assert(
+			JSON.stringify(waitMap.get("boss")) === JSON.stringify(["w2"]),
+			`显示侧与判定侧同口径，boss 只应等屏障目标 w2：${JSON.stringify(waitMap.get("boss"))}`,
+		);
+
+		f.emit("w2", done(w2Task.taskId, "结论：w2 已完工"));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(!f.barrier("boss"), "w2 完工后屏障应释放");
+		assert(
+			f.bossMsgs.length === 1 && f.bossMsgs[0].delivery === "queue" && f.bossMsgs[0].text.includes("w2 已完工"),
+			`w2 完工应按屏障批量交付 boss：${JSON.stringify(f.bossMsgs)}`,
+		);
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+await check("汇聚屏障范围回归：屏障内的真互等仍须唤醒", async () => {
+	const f = makeRuntime("barrier-true-cycle");
+	try {
+		f.openGate("m1");
+		const m1Task = await f.runtime.talk("m1", "统筹方案");
+		const armed = f.runtime.armWaitBarrier("boss", { tasks: [m1Task.taskId], mode: "all" });
+		assert(armed.armed && armed.tracking.length === 1, `屏障应跟踪 m1：${JSON.stringify(armed)}`);
+
+		assert((await f.runtime.sendTalk("m1", "boss", "需要你确认验收口径")).ok, "m1 应能 talk boss");
+		f.bossMsgs.length = 0;
+		f.emit("m1", { kind: "waiting", generation: 1 });
+		f.runtime.setBossState("waiting");
+		assert(
+			f.bossMsgs.length === 1 && f.bossMsgs[0].delivery === "steer" && f.bossMsgs[0].text.includes("死锁告警"),
+			`屏障范围内的真互等必须立刻唤醒 boss：${JSON.stringify(f.bossMsgs)}`,
+		);
+		assert(!f.barrier("boss"), "打破死锁时应释放屏障");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
 await check("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、显式 queue 满 5 条不转 steer、agent_settled 刷缓冲清屏障复位 idle", async () => {
 	const { load, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule, stewardPaths } = await import("./lib/context.mjs");
 	const dir = mkdtempSync(join(tmpdir(), "steward-urgent-queue-"));

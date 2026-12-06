@@ -1981,35 +1981,7 @@ export class StewardRuntime {
 			// 有活跃屏障即 wait(all)（必须等齐全部目标）；无屏障的 waiting 一律按默认 wait(any) 语义，
 			// 任一目标回执即可唤醒，环上只要还有别的可推进路径就不算死锁。
 			modes.set(owner, barrier && barrier.remaining.size > 0 ? "all" : "any");
-			const targets = new Set<string>();
-			if (barrier && barrier.remaining.size > 0) {
-				for (const taskId of barrier.remaining) {
-					const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
-					if (target && (target === "boss" || this.team.members[target])) targets.add(target);
-				}
-			}
-			// 显式 wait(all) 已声明等待范围：只按屏障目标建等待边，未选中的在途工单不得并入死锁判断，
-			// 否则「等待 w2」会被误读成「同时在等 m1」，与 m1 的回话边拼成假环提前打破屏障。
-			if (targets.size === 0) {
-				for (const job of this.pending.values()) {
-					const jobOwner = job.assigner || "boss";
-					if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
-				}
-			}
-			const replyTargets = this.awaitingReplyTargets.get(owner);
-			if (replyTargets) {
-				for (const target of replyTargets) {
-					if (target === "boss" || this.team.members[target]) targets.add(target);
-				}
-			}
-			if (owner === "boss" && targets.size === 0) {
-				for (const st of this.tracker.all()) {
-					if ((st.state === "running" || st.state === "waiting") && this.team.members[st.name]) {
-						targets.add(st.name);
-					}
-				}
-			}
-			edges.set(owner, [...targets]);
+			edges.set(owner, this.waitTargetsOf(owner));
 		}
 
 		const stalls = detectWaitStalls({ waiters, activeNodes, edges, priority, modes });
@@ -3003,47 +2975,44 @@ export class StewardRuntime {
 	/** 计算每个处于 waiting 状态的角色正在等待的目标成员名列表（供可视化视图弱提示与等待连线使用）。 */
 	waitingTargetsMap(): Map<string, string[]> {
 		const out = new Map<string, string[]>();
-		const collectFor = (owner: string): string[] => {
-			const targets = new Set<string>();
-			const barrier = this.waitBarriers.get(owner);
-			if (barrier && barrier.remaining.size > 0) {
-				for (const taskId of barrier.remaining) {
-					const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
-					if (target && this.team.members[target]) targets.add(target);
-				}
-			}
-			if (targets.size === 0) {
-				for (const [, job] of this.pending) {
-					const jobOwner = job.assigner || "boss";
-					if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
-				}
-			}
-			const replyTargets = this.awaitingReplyTargets.get(owner);
-			if (replyTargets) {
-				for (const target of replyTargets) {
-					if (target === "boss" || this.team.members[target]) targets.add(target);
-				}
-			}
-			if (targets.size === 0 && owner === "boss") {
-				for (const st of this.tracker.all()) {
-					if ((st.state === "running" || st.state === "waiting") && this.team.members[st.name]) {
-						targets.add(st.name);
-					}
-				}
-			}
-			return [...targets];
-		};
-
-		if (this.bossLiveState === "waiting" || this.waitBarriers.has("boss")) {
-			const targets = collectFor("boss");
+		if (this.bossLiveState === "waiting") {
+			const targets = this.waitTargetsOf("boss");
 			if (targets.length > 0) out.set("boss", targets);
 		}
 		for (const st of this.tracker.all()) {
-			if (st.state !== "waiting") continue;
-			const targets = collectFor(st.name);
+			if (st.state !== "waiting" || !this.team.members[st.name] || this.stoppingMembers.has(st.name) || this.pausedTarget(st.name)) continue;
+			const targets = this.waitTargetsOf(st.name);
 			if (targets.length > 0) out.set(st.name, targets);
 		}
 		return out;
+	}
+
+	/** 等待检测和视图共用等待目标。显式 wait(all) 有余项时，范围外的工单和对话对象都不参与。 */
+	private waitTargetsOf(owner: string): string[] {
+		const targets = new Set<string>();
+		const barrier = this.waitBarriers.get(owner);
+		if (barrier && barrier.remaining.size > 0) {
+			for (const taskId of barrier.remaining) {
+				const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
+				if (target && (target === "boss" || this.team.members[target])) targets.add(target);
+			}
+			return [...targets];
+		}
+		for (const job of this.pending.values()) {
+			const jobOwner = job.assigner || "boss";
+			if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
+		}
+		for (const target of this.awaitingReplyTargets.get(owner) ?? []) {
+			if (target === "boss" || this.team.members[target]) targets.add(target);
+		}
+		if (owner === "boss" && targets.size === 0) {
+			for (const st of this.tracker.all()) {
+				if ((st.state === "running" || st.state === "waiting") && this.team.members[st.name]) {
+					targets.add(st.name);
+				}
+			}
+		}
+		return [...targets];
 	}
 
 	private emitViz(event: VizEvent): void {
