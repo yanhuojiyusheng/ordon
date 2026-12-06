@@ -144,7 +144,8 @@ export class DeliveryController {
 			// 否则出队的条目彻底丢失（旧实现无条件 return true 正是这个坑）。
 			if (this.host.options.deliverToBoss(payload, "queue") === false) {
 				this.host.restoreReplayedBoss(replayed);
-				if (flushed) for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry);
+				// 回填时必须关闭自动 steer 阈值，否则 bossDelivery="queue" 攒满 >=5 条后第 5 次回填会把前 5 条直接删空丢弃。
+				if (flushed) for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry, { allowSteer: false });
 				return false;
 			}
 			return true;

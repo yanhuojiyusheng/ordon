@@ -1855,7 +1855,10 @@ export class StewardRuntime {
 		}
 		if (this.stopped || this.closing || this.paused) return;
 		const waiters = new Set<string>();
-		if (this.bossLiveState === "waiting") waiters.add("boss");
+		// boss 自身尚有待刷出的缓冲/重放回执时，不属于孤立空等（马上就会被结算唤醒）。
+		if (this.bossLiveState === "waiting" && !this.followUpBatcher.has("boss") && this.replayedBoss.length === 0) {
+			waiters.add("boss");
+		}
 		for (const st of this.tracker.all()) {
 			if (
 				st.state === "waiting" &&

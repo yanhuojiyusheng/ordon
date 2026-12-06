@@ -1297,12 +1297,15 @@ export default function (pi: ExtensionAPI) {
 		ui?.refresh();
 		const bossTiming = viewFeed.onBossSettled();
 		runtime?.persistBossTiming(bossTiming);
-		runtime?.setBossState(bossWait ? "waiting" : "idle");
 		// 不在 agent_settled 无条件 live.clear()：状态块只含慢变结构，跨轮原地冻结保住前缀缓存；
 		// 仅在 scope 变化、告警 reanchor、压缩或切换会话树时才重锚。
+		// 先处理中断 / 待发输入 / 已缓冲回执，确认真正要进入等待态后再切 bossState="waiting"，
+		// 避免先置 waiting 同步触发 checkWaitStalls() 误判 orphan，或 aborted/pending 命中时遗留 waiting 态。
 		if (event.aborted || ctx.hasPendingMessages?.()) {
 			cancelBossWait();
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
+			runtime?.setBossState("idle");
+			if (event.aborted) return;
 		}
 		// boss 运行期间暂存的多条 follow-up 在本轮结算时一次性合并投递（显示格式保持不变）。
 		// reload 带回来的重放条目已并在同一次 `flushFollowUps` 里，这里只有一条投递路径。
@@ -1312,6 +1315,7 @@ export default function (pi: ExtensionAPI) {
 			runtime.setBossState("idle");
 			return;
 		}
+		runtime?.setBossState(bossWait ? "waiting" : "idle");
 		const wait = bossWait;
 		if (!wait || wait.timer) return;
 		wait.timer = setTimeout(() => {

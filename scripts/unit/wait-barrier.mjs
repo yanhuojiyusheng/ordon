@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
 	assert,
 	check,
+	freshProject,
 	hireMembers,
 	load,
 	loadTeam,
@@ -852,6 +853,107 @@ await check("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 s
 			await getTaskTool.execute("gt1", {}, undefined, undefined, ctx);
 			// 直接触发 agent_settled（无 bossWait 时应置 idle，且无报错）
 			await emitHook("agent_settled", { aborted: false });
+		} finally {
+			await emitHook("session_shutdown", { reason: "exit" });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("P0 回归：bossDelivery=queue 攒满 >=5 条后 flushFollowUps 失败回填不丢前 5 条消息", async () => {
+	const { dir } = freshProject("queue-rollback-6");
+	let deliverOk = false;
+	const delivered = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: (text, mode) => {
+			if (!deliverOk) return false;
+			delivered.push({ text, mode });
+			return true;
+		},
+	});
+	try {
+		runtime.config.bossDelivery = "queue";
+		runtime.setBossState("running");
+		// 模拟 bossDelivery="queue" 下运行期连续攒下 6 条回执（超过自动 steer 阈值 5）
+		for (let i = 1; i <= 6; i++) {
+			runtime.deliverReceipt("boss", `回执-${i}`, { from: "w1", taskId: `t-${i}` });
+		}
+		// 前台暂不可达：flushFollowUps 返回 false 并回填，绝不能因第 5 次 enqueue 触发 steer 蒸发前 5 条！
+		assert(runtime.flushFollowUps("boss") === false, "前台不可达时应返回 false");
+		deliverOk = true;
+		assert(runtime.flushFollowUps("boss") === true, "前台恢复后应一次性合并投递全部 6 条");
+		assert(delivered.length === 1, `应合并为 1 条投递，实际 ${delivered.length}`);
+		for (let i = 1; i <= 6; i++) {
+			assert(delivered[0].text.includes(`回执-${i}`), `回填后第 ${i} 条回执不得丢失：${delivered[0].text}`);
+		}
+	} finally {
+		runtime.stop();
+	}
+});
+
+await check("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时不提前置 waiting、不触发虚假 orphan 误唤醒", async () => {
+	const registerSteward = (await load("extension/steward.js")).default;
+	const { dir, paths } = freshProject("settled-waiting-race");
+	try {
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const tools = new Map();
+		const handlers = new Map();
+		const sentMsgs = [];
+		let pendingFlag = false;
+		const pi = {
+			registerCommand: () => {},
+			registerTool: (def) => tools.set(def.name, def),
+			on: (ev, fn) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn);
+				handlers.set(ev, list);
+			},
+			sendMessage: (msg, opts) => sentMsgs.push({ msg, opts }),
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+		};
+		registerSteward(pi);
+		const ctx = {
+			cwd: dir,
+			isIdle: () => !pendingFlag,
+			hasPendingMessages: () => pendingFlag,
+			sessionManager: { getSessionId: () => "sess-settled-race", getBranch: () => [] },
+			ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
+		};
+		const emitHook = async (ev, payload) => {
+			for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+		};
+		try {
+			await emitHook("before_agent_start", { systemPrompt: "" });
+			// 触发 runtime 创建并标记 bossAwaitingReply，再调用 wait 挂上 bossWait
+			await tools.get("get_task").execute("gt", {}, undefined, undefined, ctx);
+			await emitHook("tool_execution_end", { toolName: "talk", isError: false });
+			const waitRes = await tools.get("wait").execute("w1", { seconds: 60 }, undefined, undefined, ctx);
+			assert(!waitRes.isError, `wait 应成功挂起：${JSON.stringify(waitRes)}`);
+
+			// 场景 A：aborted=true 结算时，必须取消 wait 且置 bossState="idle"（不得残留 waiting 导致虚假 orphan 唤醒）
+			await emitHook("agent_settled", { aborted: true });
+			assert(
+				!sentMsgs.some((m) => String(m.msg?.content ?? "").includes("等待结束")),
+				`aborted 结算不得触发虚假等待结束告警：${JSON.stringify(sentMsgs)}`,
+			);
+
+			// 场景 B：hasPendingMessages()=true 时结算，也必须取消 wait 且不留 waiting 态
+			await emitHook("before_agent_start", { systemPrompt: "" });
+			await emitHook("tool_execution_end", { toolName: "talk", isError: false });
+			await tools.get("wait").execute("w2", { seconds: 60 }, undefined, undefined, ctx);
+			pendingFlag = true;
+			await emitHook("agent_settled", { aborted: false });
+			assert(
+				!sentMsgs.some((m) => String(m.msg?.content ?? "").includes("等待结束")),
+				`hasPendingMessages 结算不得触发虚假等待结束告警：${JSON.stringify(sentMsgs)}`,
+			);
 		} finally {
 			await emitHook("session_shutdown", { reason: "exit" });
 		}
