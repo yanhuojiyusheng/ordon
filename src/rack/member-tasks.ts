@@ -1,0 +1,184 @@
+/**
+ * 成员侧 `get_task` 读盘逻辑（由 rack 子进程调用，独立导出以便单测直接验证）。
+ *
+ * 权限边界：
+ * - 自己的未结单任务（`own`）
+ * - 主管自己派出的未结单任务（`delegated`）
+ * - 自己未结单任务的**直属上一级父任务**（严格限向上 1 层只读，含已结单的历史父任务兜底；
+ *   严禁穿透查看祖父任务、兄弟子任务或其他部门任务）。
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { deriveTaskTitle, extractTaskGoal } from "../workflow/brief.ts";
+import { clipText } from "../workflow/report.ts";
+import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
+
+export interface DiskTaskRecord {
+	taskId?: string;
+	target?: string;
+	assigner?: string;
+	assignerLabel?: string;
+	state?: string;
+	title?: string;
+	parentTaskId?: string;
+	rootTaskId?: string;
+	text?: string;
+	taskFile?: string;
+	worktreeBranch?: string;
+	reportPath?: string;
+	plan?: unknown;
+}
+
+interface DiskHistoryParent {
+	taskId: string;
+	target?: string;
+	assigner?: string;
+	assignerLabel?: string;
+	title?: string;
+	text?: string;
+	outcome?: string;
+	summary?: string;
+}
+
+export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
+	const readTasksArray = (path: string): DiskTaskRecord[] | undefined => {
+		try {
+			if (!existsSync(path)) return undefined;
+			const raw = JSON.parse(readFileSync(path, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
+			if ((raw?.version !== 1 && raw?.version !== 2) || !Array.isArray(raw.tasks)) return [];
+			return raw.tasks;
+		} catch {
+			return undefined;
+		}
+	};
+	const primaryPath = join(stewardRoot, "tasks.json");
+	if (existsSync(primaryPath)) return readTasksArray(primaryPath);
+	const legacyPath = join(stewardRoot, "assigned-tasks.json");
+	if (existsSync(legacyPath)) return readTasksArray(legacyPath);
+	return [];
+}
+
+function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
+	const candidates = [join(stewardRoot, "logs", "task-history.jsonl"), join(stewardRoot, "task-history.jsonl")];
+	for (const file of candidates) {
+		if (!existsSync(file)) continue;
+		try {
+			const lines = readFileSync(file, "utf8").split(/\r?\n/);
+			for (let i = lines.length - 1; i >= 0; i -= 1) {
+				const raw = lines[i]?.trim();
+				if (!raw) continue;
+				const parsed = JSON.parse(raw) as Partial<DiskHistoryParent>;
+				if (parsed.taskId === parentId) {
+					return {
+						taskId: parsed.taskId,
+						target: typeof parsed.target === "string" ? parsed.target : undefined,
+						assigner: typeof parsed.assigner === "string" ? parsed.assigner : undefined,
+						assignerLabel: typeof parsed.assignerLabel === "string" ? parsed.assignerLabel : undefined,
+						title: typeof parsed.title === "string" ? parsed.title : undefined,
+						text: typeof parsed.text === "string" ? parsed.text : undefined,
+						outcome: typeof parsed.outcome === "string" ? parsed.outcome : undefined,
+						summary: typeof parsed.summary === "string" ? parsed.summary : undefined,
+					};
+				}
+			}
+		} catch {
+			// 历史日志读取失败不阻断。
+		}
+	}
+	return undefined;
+}
+
+export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
+	const all = loadDiskTaskRecords(stewardRoot);
+	if (!all) return "暂时无法读取任务账本。";
+	const byId = new Map<string, DiskTaskRecord>();
+	for (const r of all) {
+		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
+	}
+	const own = all.filter((r) => r.target === memberName);
+	const delegated = role === "manager" ? all.filter((r) => r.assigner === memberName && r.target !== memberName) : [];
+	const directParentIds = new Set(
+		own
+			.map((r) => (typeof r.parentTaskId === "string" ? r.parentTaskId.trim() : ""))
+			.filter(Boolean),
+	);
+
+	if (taskId) {
+		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
+		if (found) {
+			const wt = found.worktreeBranch ? `\nworktree：${found.worktreeBranch}` : "";
+			const targetLine = found.target !== memberName ? `\n负责人：${found.target}` : "";
+			const titleLine = found.title ? `\n标题：${found.title}` : "";
+			let parentLine = "";
+			if (found.target === memberName && typeof found.parentTaskId === "string" && found.parentTaskId.trim()) {
+				const pid = found.parentTaskId.trim();
+				const pLive = byId.get(pid);
+				const pHist = pLive ? undefined : findParentInHistory(stewardRoot, pid);
+				const pTitle = pLive
+					? deriveTaskTitle(pLive.title, String(pLive.text ?? ""))
+					: pHist
+						? deriveTaskTitle(pHist.title, String(pHist.text ?? ""))
+						: "";
+				parentLine = `\n上级任务：${pid}${pTitle ? ` · ${pTitle}` : ""}`;
+			}
+			const parsedPlan = normalizeStoredPlan(found.plan);
+			const planPart = parsedPlan
+				? (() => {
+						const c = planCounts(parsedPlan);
+						return `\n\n[PLAN ${c.done}/${c.total}]\n${renderPlanTreeLines(parsedPlan).join("\n")}`;
+					})()
+				: "";
+			return `[TASK ${found.taskId}]${titleLine}\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${planPart}`;
+		}
+
+		// 允许按 taskId 只读查看自己未结单任务的直属上一级父任务（严格限 1 层，禁止越级或跨分支）。
+		if (directParentIds.has(taskId)) {
+			const pLive = byId.get(taskId);
+			if (pLive) {
+				const pTitle = deriveTaskTitle(pLive.title, String(pLive.text ?? ""));
+				const fileLine = pLive.taskFile && existsSync(pLive.taskFile) ? `\n任务文件：${pLive.taskFile}` : "";
+				return `[PARENT TASK ${pLive.taskId}]（直属上级任务 · 只读参考）\n标题：${pTitle}\n状态：${pLive.state ?? "active"}\n负责人：${pLive.target ?? "boss"}\n派活人：${pLive.assignerLabel ?? pLive.assigner ?? "boss"}${fileLine}\n\n${pLive.text ?? ""}`;
+			}
+			const pHist = findParentInHistory(stewardRoot, taskId);
+			if (pHist) {
+				const pTitle = deriveTaskTitle(pHist.title, String(pHist.text ?? ""));
+				const summaryPart = pHist.summary ? `\n\n[结单摘要]\n${pHist.summary}` : "";
+				return `[PARENT TASK ${pHist.taskId}]（直属上级任务 · 已结单 ${pHist.outcome ?? "done"}）\n标题：${pTitle}\n负责人：${pHist.target ?? "boss"}\n派活人：${pHist.assignerLabel ?? pHist.assigner ?? "boss"}\n\n${pHist.text ?? ""}${summaryPart}`;
+			}
+		}
+
+		return `找不到你可以查看的未结单任务：${taskId}`;
+	}
+
+	const formatDiskInlinePlan = (raw: unknown): string => {
+		const parsed = normalizeStoredPlan(raw);
+		if (!parsed) return "";
+		const c = planCounts(parsed);
+		return ` [plan ${c.done}/${c.total}${c.current ? ` · ${c.current}` : ""}]`;
+	};
+
+	const sections: string[] = [];
+	if (own.length === 0) {
+		sections.push("[MY TASKS]\n暂时无未结单任务。");
+	} else {
+		const lines = [`[MY TASKS ${own.length}]`];
+		for (const r of own) {
+			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
+			const parentTag = r.parentTaskId ? ` parent=${r.parentTaskId}` : "";
+			const label = r.title ? r.title : clipText(extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim(), 160);
+			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${parentTag}${wt}${formatDiskInlinePlan(r.plan)} · ${label}`);
+		}
+		sections.push(lines.join("\n"));
+	}
+	if (delegated.length > 0) {
+		const lines = [`[DELEGATED TASKS ${delegated.length}]`];
+		for (const r of delegated) {
+			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
+			const label = r.title ? r.title : clipText(extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim(), 140);
+			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt}${formatDiskInlinePlan(r.plan)} · ${label}`);
+		}
+		sections.push(lines.join("\n"));
+	}
+	return sections.join("\n\n");
+}

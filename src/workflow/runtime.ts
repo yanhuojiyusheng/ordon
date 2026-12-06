@@ -26,7 +26,7 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
-import { extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
+import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
@@ -1788,16 +1788,46 @@ export class StewardRuntime {
 		} catch {
 			factsText = "";
 		}
-		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name).map((rec) => ({
-			taskId: rec.taskId,
-			assigner: rec.assigner,
-			assignerLabel: rec.assignerLabel,
-			text: rec.text,
-			state: rec.state,
-			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
-			...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
-			...(rec.plan ? { plan: rec.plan } : {}),
-		}));
+		let historyById: Map<string, { title?: string; text: string }> | undefined;
+		const resolveParentSummary = (parentTaskId: string | undefined): { parentTitle?: string; parentTaskFile?: string } => {
+			if (!parentTaskId) return {};
+			const live = this.assignedTasks.get(parentTaskId);
+			if (live) {
+				const parentTitle = deriveTaskTitle(live.title, live.text);
+				const parentTaskFile = live.taskFile && existsSync(live.taskFile) ? live.taskFile : undefined;
+				return {
+					...(parentTitle ? { parentTitle } : {}),
+					...(parentTaskFile ? { parentTaskFile } : {}),
+				};
+			}
+			if (!historyById) {
+				try {
+					historyById = new Map(readTaskHistory(this.paths).map((h) => [h.taskId, h]));
+				} catch {
+					historyById = new Map();
+				}
+			}
+			const hist = historyById.get(parentTaskId);
+			if (!hist) return {};
+			const parentTitle = deriveTaskTitle(hist.title, hist.text);
+			return parentTitle ? { parentTitle } : {};
+		};
+		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name).map((rec) => {
+			const parentMeta = resolveParentSummary(rec.parentTaskId);
+			return {
+				taskId: rec.taskId,
+				assigner: rec.assigner,
+				assignerLabel: rec.assignerLabel,
+				...(rec.title ? { title: rec.title } : {}),
+				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
+				...parentMeta,
+				text: rec.text,
+				state: rec.state,
+				...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
+				...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
+				...(rec.plan ? { plan: rec.plan } : {}),
+			};
+		});
 		const built = buildMemberState({
 			member,
 			team: this.team,
@@ -2504,6 +2534,7 @@ export class StewardRuntime {
 			taskId: rec.taskId,
 			assigner: rec.assigner,
 			assignerLabel: rec.assignerLabel,
+			...(rec.title ? { title: rec.title } : {}),
 			text: rec.text,
 			state: rec.state,
 			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),

@@ -1329,6 +1329,8 @@ export class TaskController {
 			const rec = this.host.assignedTasks.get(cleanId);
 			if (rec) {
 				const wt = rec.worktreeBranch ? `\nworktree：${rec.worktreeBranch}` : "";
+				const titleLine = rec.title ? `\n标题：${rec.title}` : "";
+				const parentLine = rec.parentTaskId ? `\n上级任务：${rec.parentTaskId}` : "";
 				const planBlock = rec.plan && rec.plan.steps.length > 0
 					? (() => {
 							const counts = planCounts(rec.plan);
@@ -1338,7 +1340,7 @@ export class TaskController {
 					: "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]\n状态：${rec.state}\n负责人：${ownerLabel}\n派活人：${rec.assignerLabel}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\n状态：${rec.state}\n负责人：${ownerLabel}\n派活人：${rec.assignerLabel}${parentLine}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
@@ -1394,9 +1396,8 @@ export class TaskController {
 			if (bossRecords.length > 0) {
 				const bossLines = [`[BOSS TASKS ${bossRecords.length}]`];
 				for (const rec of bossRecords) {
-					const summary = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
-					const short = clipText(summary, 140);
-					bossLines.push(`- ${rec.taskId} [${rec.state}]${formatInlinePlan(rec.plan)} · ${short}`);
+					const summary = rec.title ? rec.title : clipText(extractTaskGoal(rec.text).replace(/\s+/g, " ").trim(), 140);
+					bossLines.push(`- ${rec.taskId} [${rec.state}]${formatInlinePlan(rec.plan)} · ${summary}`);
 				}
 				parts.push(bossLines.join("\n"));
 			}
@@ -1443,9 +1444,9 @@ export class TaskController {
 				const lines = [`[ASSIGNED TASKS ${memberRecords.length}]`];
 				for (const rec of memberRecords) {
 					const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
-					const summary = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
-					const short = clipText(summary, 140);
-					lines.push(`- ${rec.taskId} [${rec.state}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${wt}${formatInlinePlan(rec.plan)} · ${short}`);
+					const parentTag = rec.parentTaskId ? ` parent=${rec.parentTaskId}` : "";
+					const summary = rec.title ? rec.title : clipText(extractTaskGoal(rec.text).replace(/\s+/g, " ").trim(), 140);
+					lines.push(`- ${rec.taskId} [${rec.state}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${parentTag}${wt}${formatInlinePlan(rec.plan)} · ${summary}`);
 				}
 				parts.push(lines.join("\n"));
 			}

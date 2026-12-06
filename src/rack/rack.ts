@@ -29,18 +29,16 @@ import {
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createMemberTools } from "../tools/member/index.ts";
-import { extractTaskGoal } from "../workflow/brief.ts";
-import { clipText } from "../workflow/report.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
-import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { attachMemberCwdBlock, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
+import { loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
 import {
 	checkMemberWait,
 	createPromptGate,
@@ -520,89 +518,6 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		...(session.model ? { model: `${session.model.provider}/${session.model.id}` } : {}),
 		thinkingLevel: session.thinkingLevel,
 	});
-}
-
-interface DiskTaskRecord {
-	taskId?: string;
-	target?: string;
-	assigner?: string;
-	assignerLabel?: string;
-	state?: string;
-	text?: string;
-	worktreeBranch?: string;
-	reportPath?: string;
-}
-
-function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
-	const readTasksArray = (path: string): DiskTaskRecord[] | undefined => {
-		try {
-			if (!existsSync(path)) return undefined;
-			const raw = JSON.parse(readFileSync(path, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
-			if ((raw?.version !== 1 && raw?.version !== 2) || !Array.isArray(raw.tasks)) return [];
-			return raw.tasks;
-		} catch {
-			return undefined;
-		}
-	};
-	const primaryPath = join(stewardRoot, "tasks.json");
-	if (existsSync(primaryPath)) return readTasksArray(primaryPath);
-	const legacyPath = join(stewardRoot, "assigned-tasks.json");
-	if (existsSync(legacyPath)) return readTasksArray(legacyPath);
-	return [];
-}
-
-function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
-	const all = loadDiskTaskRecords(stewardRoot);
-	if (!all) return "暂时无法读取任务账本。";
-	const own = all.filter((r) => r.target === memberName);
-	const delegated = role === "manager" ? all.filter((r) => r.assigner === memberName && r.target !== memberName) : [];
-
-	if (taskId) {
-		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
-		if (!found) return `找不到你可以查看的未结单任务：${taskId}`;
-		const wt = found.worktreeBranch ? `\nworktree：${found.worktreeBranch}` : "";
-		const targetLine = found.target !== memberName ? `\n负责人：${found.target}` : "";
-		const parsedPlan = normalizeStoredPlan((found as Record<string, unknown>).plan);
-		const planPart = parsedPlan
-			? (() => {
-					const c = planCounts(parsedPlan);
-					return `\n\n[PLAN ${c.done}/${c.total}]\n${renderPlanTreeLines(parsedPlan).join("\n")}`;
-				})()
-			: "";
-		return `[TASK ${found.taskId}]\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${wt}\n\n${found.text ?? ""}${planPart}`;
-	}
-
-	const formatDiskInlinePlan = (raw: unknown): string => {
-		const parsed = normalizeStoredPlan(raw);
-		if (!parsed) return "";
-		const c = planCounts(parsed);
-		return ` [plan ${c.done}/${c.total}${c.current ? ` · ${c.current}` : ""}]`;
-	};
-
-	const sections: string[] = [];
-	if (own.length === 0) {
-		sections.push("[MY TASKS]\n暂时无未结单任务。");
-	} else {
-		const lines = [`[MY TASKS ${own.length}]`];
-		for (const r of own) {
-			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
-			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
-			const short = clipText(summary, 160);
-			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${wt}${formatDiskInlinePlan((r as Record<string, unknown>).plan)} · ${short}`);
-		}
-		sections.push(lines.join("\n"));
-	}
-	if (delegated.length > 0) {
-		const lines = [`[DELEGATED TASKS ${delegated.length}]`];
-		for (const r of delegated) {
-			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
-			const summary = extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim();
-			const short = clipText(summary, 140);
-			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt}${formatDiskInlinePlan((r as Record<string, unknown>).plan)} · ${short}`);
-		}
-		sections.push(lines.join("\n"));
-	}
-	return sections.join("\n\n");
 }
 
 async function openMemberSession(

@@ -117,6 +117,14 @@ export interface MemberTaskEntry {
 	assigner: string;
 	assignerLabel: string;
 	state: TaskLifecycleState;
+	/** ≤20 字简短任务标题（选填）。 */
+	title?: string;
+	/** 直属上级任务编号（仅暴露 1 层，防上下文膨胀）。 */
+	parentTaskId?: string;
+	/** 直属上级任务精简标题（≤20 字）。 */
+	parentTitle?: string;
+	/** 直属上级任务正文文件路径（仅超长已落盘时提供，便于成员按需只读）。 */
+	parentTaskFile?: string;
 	text: string;
 	taskFile?: string;
 	worktreeBranch?: string;
@@ -507,7 +515,8 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths
 
 	if (current) {
 		const wt = current.worktreeBranch ? ` worktree=${current.worktreeBranch}` : "";
-		lines.push(`Current: ${current.taskId} [${current.state}] from=${current.assignerLabel}${wt}`);
+		const titlePart = current.title ? ` · ${sanitizeSectionPayload(current.title)}` : "";
+		lines.push(`Current: ${current.taskId} [${current.state}] from=${current.assignerLabel}${wt}${titlePart}`);
 		const body = truncateLines(current.text, MEMBER_TASK_MAX_CHARS);
 		const indented = sanitizeSectionPayload(body.text)
 			.split("\n")
@@ -527,10 +536,16 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths
 				}
 			}
 		}
+		if (current.parentTaskId) {
+			const parentTitle = current.parentTitle ? ` · ${sanitizeSectionPayload(current.parentTitle)}` : "";
+			const parentFile = current.parentTaskFile ? ` 或 read ${current.parentTaskFile}` : "";
+			lines.push(`  上级任务: ${current.parentTaskId}${parentTitle}（详情：get_task({ taskId: "${current.parentTaskId}" })${parentFile}）`);
+		}
 	}
 
 	if (next) {
-		lines.push(`Next: ${next.taskId} [${next.state}] from=${next.assignerLabel} · ${oneLine(extractTaskGoal(next.text), NEXT_TASK_LINE_MAX)}`);
+		const nextSummary = next.title ? sanitizeSectionPayload(next.title) : oneLine(extractTaskGoal(next.text), NEXT_TASK_LINE_MAX);
+		lines.push(`Next: ${next.taskId} [${next.state}] from=${next.assignerLabel} · ${nextSummary}`);
 	}
 
 	if (review.length > 0) {
@@ -657,11 +672,12 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		member.role,
 		dept,
 		shortHash(notes),
-		tasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
+		tasks.map((t) => `${t.taskId}:${t.state}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${shortHash(t.text)}`).join(","),
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
 		shortHash(board),
+		tasks.map((t) => t.parentTitle ?? "").join(","),
 	].join("|");
 
 	return {

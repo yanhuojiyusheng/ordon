@@ -5396,3 +5396,69 @@ await check("task-model/task-tree-and-title：三级任务树自动继承、显�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/member-parent-visibility：成员注入块先己后父只露 1 层标题，get_task 仅可查直属父任务且禁越级/跨兄弟", async () => {
+	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-parent-vis-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.runTask = async () => new Promise(() => {});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		try {
+			const root = await rt.createTask("boss", "顶层战略目标：重构全仓缓存与存储引擎", undefined, undefined, {
+				title: "重构全仓缓存引擎",
+			});
+			const l1 = await rt.createTask("m_fix", "统筹修复部完成缓存淘汰算法与单测验证", "boss", undefined, {
+				title: "缓存淘汰算法统筹",
+			});
+			const l2 = await rt.createTask("w1", "实现分段锁 LRU 淘汰与并发测试", "m_fix", undefined, {
+				title: "实现分段锁LRU淘汰",
+			});
+			const sibling = await rt.createTask("w2", "编写缓存监控指标采集逻辑", "m_fix", undefined, {
+				title: "编写缓存监控指标",
+			});
+
+			// 1) 成员注入块：先展示自己的任务正文，再在下方附 1 行直属上级任务标题；不暴露祖父或兄弟任务
+			const w1Block = rt.memberContextOf("w1", false)?.state ?? "";
+			const ownIdx = w1Block.indexOf("实现分段锁 LRU 淘汰与并发测试");
+			const parentIdx = w1Block.indexOf(`上级任务: ${l1.taskId} · 缓存淘汰算法统筹`);
+			assert(ownIdx > 0 && parentIdx > ownIdx, `成员块应先展示自己的任务再展示上级任务标题：\n${w1Block}`);
+			assert(!w1Block.includes(root.taskId) && !w1Block.includes("顶层战略目标"), `成员块不得泄露祖父根任务：\n${w1Block}`);
+			assert(!w1Block.includes(sibling.taskId) && !w1Block.includes("缓存监控指标"), `成员块不得泄露兄弟任务：\n${w1Block}`);
+
+			// 2) 成员 get_task：列表带 parent=，按 taskId 可读自身与直属父任务（含完整正文），拒读祖父与兄弟任务
+			const overview = readMemberTasksFromDisk(paths.root, "w1", "worker");
+			assert(overview.includes(`parent=${l1.taskId}`) && overview.includes("实现分段锁LRU淘汰"), `成员 get_task 列表应含 parent 与 title：\n${overview}`);
+
+			const ownDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l2.taskId);
+			assert(ownDetail.includes("标题：实现分段锁LRU淘汰") && ownDetail.includes(`上级任务：${l1.taskId} · 缓存淘汰算法统筹`), `自身详情应带标题与上级任务：\n${ownDetail}`);
+
+			const parentDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l1.taskId);
+			assert(
+				parentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && parentDetail.includes("统筹修复部完成缓存淘汰算法与单测验证"),
+				`成员按 taskId 应可只读查看直属父任务全文：\n${parentDetail}`,
+			);
+
+			const grandParentRefused = readMemberTasksFromDisk(paths.root, "w1", "worker", root.taskId);
+			assert(grandParentRefused.includes("找不到你可以查看"), `成员不得越级读取祖父任务：${grandParentRefused}`);
+
+			const siblingRefused = readMemberTasksFromDisk(paths.root, "w1", "worker", sibling.taskId);
+			assert(siblingRefused.includes("找不到你可以查看"), `成员不得读取兄弟子任务：${siblingRefused}`);
+
+			// 3) 即使父任务已结单进入 task-history.jsonl，仍在途的子任务执行人依然能查到直属父任务
+			await rt.finishTask("boss", l1.taskId, { outcome: "done", summary: "统筹阶段已收口" });
+			const closedParentDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l1.taskId);
+			assert(
+				closedParentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && closedParentDetail.includes("已结单 done") && closedParentDetail.includes("统筹阶段已收口"),
+				`父任务结单后成员仍应可查阅直属父任务历史：\n${closedParentDetail}`,
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
