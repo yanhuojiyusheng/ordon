@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import {
 	agentFile,
 	bossBufferFile,
+	bossBufferOwnerFile,
 	DEFAULT_TEAM,
 	legacyLogFile,
 	normalizeTeamName,
@@ -1030,7 +1031,14 @@ export default function (pi: ExtensionAPI) {
 			// 冷重启且没有 PlanEntry 时，若磁盘存在未解除的 pause-state.json 或未投出的 boss-buffer.json，
 			// 仍必须初始化 runtime，确保恢复暂停提示、重放缓冲回执以及响应裸「继续」。
 			const coldPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
-			if (!runtime && (existsSync(pauseStateFile(coldPaths)) || existsSync(bossBufferFile(coldPaths)))) {
+			// 会话归属的停机缓冲（非 reload 退出时按原会话落盘）也要能触发冷启动，否则原会话回来时无人接住。
+			const coldOwnerBuffer = sessionId ? bossBufferOwnerFile(coldPaths, sessionId) : undefined;
+			if (
+				!runtime &&
+				(existsSync(pauseStateFile(coldPaths)) ||
+					existsSync(bossBufferFile(coldPaths)) ||
+					Boolean(coldOwnerBuffer && existsSync(coldOwnerBuffer)))
+			) {
 				ensureRuntime(ctx);
 			}
 		}

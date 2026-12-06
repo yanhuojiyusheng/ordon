@@ -580,6 +580,11 @@ export function bossBufferFile(paths: Pick<StewardPaths, "root">): string {
 	return join(paths.root, "boss-buffer.json");
 }
 
+/** 会话专属的 Boss 待投缓冲文件：非 reload 停机按原会话落盘，只有原会话命中时才重放（同协议，仅归属不同）。 */
+export function bossBufferOwnerFile(paths: Pick<StewardPaths, "root">, sessionId: string): string {
+	return join(paths.root, `boss-buffer.owner-${encodeURIComponent(sessionId).slice(0, 120)}.json`);
+}
+
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** 校验成员/任务名，防止路径穿越。 */

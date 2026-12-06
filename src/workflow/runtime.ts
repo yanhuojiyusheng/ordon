@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -790,7 +790,8 @@ export class StewardRuntime {
 		if (releasedItems.length > 0) {
 			this.restoreBossBuffer(releasedItems);
 			try {
-				this.writeBossBufferLocked(releasedItems);
+				// 暂停/切团队时统一按归属落盘：同团队的新会话启动不投递，只有原会话回来才重放。
+				this.writeBossBufferLocked(this.bossBufferStoreFile(), releasedItems);
 			} catch {
 				// 落盘失败时条目仍在 replayedBoss 内存队列中。
 			}
@@ -1573,10 +1574,9 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 在状态锁保护下将 Boss 待投条目去重追加至 `boss-buffer.json`（每条分配稳定 `persistedId`）。 */
-	private writeBossBufferLocked(items: QueuedFollowUp[]): number {
+	/** 在状态锁保护下将 Boss 待投条目去重追加至指定缓冲文件（每条分配稳定 `persistedId`）。 */
+	private writeBossBufferLocked(file: string, items: QueuedFollowUp[]): number {
 		if (items.length === 0) return 0;
-		const file = bossBufferFile(this.paths);
 		return withStateLock(this.paths, () => {
 			let existing: QueuedFollowUp[] = [];
 			if (existsSync(file)) {
@@ -1607,12 +1607,12 @@ export class StewardRuntime {
 		});
 	}
 
-	/** 切团队或非 reload 停机退出前把尚未投出的 boss 缓冲回执落盘至当前团队目录，避免静默丢失。 */
+	/** 非 reload 停机/切团队时：有稳定 sessionId 就按原会话落盘（同协议，仅归属文件不同），只有原会话命中才重放；临时前台才退回团队公共文件。 */
 	persistBossBuffer(): number {
 		const items = this.takeBossBuffer();
 		if (items.length === 0) return 0;
 		try {
-			this.writeBossBufferLocked(items);
+			this.writeBossBufferLocked(this.bossBufferStoreFile(), items);
 			return items.length;
 		} catch {
 			// 落盘失败时回填内存，不吞掉消息。
@@ -1621,17 +1621,35 @@ export class StewardRuntime {
 		}
 	}
 
+	/** Boss 待投缓冲的落盘目标：有稳定 sessionId 走会话归属文件（只有原会话能重放），无会话才回退团队公共文件（兼容临时前台与历史记录）。 */
+	bossBufferStoreFile(): string {
+		const sessionId = this.options.sessionId;
+		return sessionId ? bossBufferOwnerFile(this.paths, sessionId) : bossBufferFile(this.paths);
+	}
+
 	/**
 	 * 启动/切回团队时加载先前持久化的 boss 待投缓冲。
 	 *
-	 * 刻意不在构造期删除 `boss-buffer.json`：若构造后尚未成功投递即崩溃退出，磁盘缓冲依然完好；
+	 * 公共 `boss-buffer.json` 保持旧语义（任何会话冷启动都可能载入，兼容历史记录）；
+	 * 会话归属 `boss-buffer.owner-<sessionId>.json` 只有原会话构造时才会被读到，错会话读不到。
+	 * 刻意不在构造期删除任何文件：若尚未投递即崩溃退出，磁盘缓冲依然完好；
 	 * 仅在 `flushFollowUps("boss")` 真实投递成功后通过 `acknowledgePersistedBossBuffer` 按 `persistedId` 原子摘除。
 	 */
 	private hydratePersistedBossBuffer(): void {
-		const file = bossBufferFile(this.paths);
-		if (!existsSync(file)) return;
+		const files = [bossBufferFile(this.paths)];
+		const sessionId = this.options.sessionId;
+		if (sessionId) files.push(bossBufferOwnerFile(this.paths, sessionId));
+		for (const file of files) {
+			const loaded = this.readBossBufferFile(file);
+			if (loaded.length > 0) this.restoreBossBuffer(loaded);
+		}
+	}
+
+	/** 读取一份 boss 缓冲文件（缺失/损坏返回空），并把缺 `persistedId` 的旧条目补上后回写。 */
+	private readBossBufferFile(file: string): QueuedFollowUp[] {
+		if (!existsSync(file)) return [];
 		try {
-			const loaded = withStateLock(this.paths, () => {
+			return withStateLock(this.paths, () => {
 				if (!existsSync(file)) return [] as QueuedFollowUp[];
 				const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
 				if (parsed?.version !== 1 || !Array.isArray(parsed.items) || parsed.items.length === 0) {
@@ -1650,20 +1668,27 @@ export class StewardRuntime {
 				}
 				return valid;
 			});
-			if (loaded.length > 0) this.restoreBossBuffer(loaded);
 		} catch {
 			// 缓冲文件损坏不阻断启动。
+			return [];
 		}
 	}
 
-	/** 投递给 Boss 成功后，在状态锁内按 `persistedId` 精准清理 `boss-buffer.json`（保留并发追加的未投条目）。 */
+	/** 投递给 Boss 成功后，在状态锁内按 `persistedId` 精准清理公共文件与本会话归属文件（保留并发追加的未投条目）。 */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void {
 		const ackIds = new Set<string>();
 		for (const item of items) {
 			if (item.persistedId) ackIds.add(item.persistedId);
 		}
 		if (ackIds.size === 0) return;
-		const file = bossBufferFile(this.paths);
+		const files = [bossBufferFile(this.paths)];
+		const sessionId = this.options.sessionId;
+		if (sessionId) files.push(bossBufferOwnerFile(this.paths, sessionId));
+		for (const file of files) this.prunePersistedBossBuffer(file, ackIds);
+	}
+
+	/** 从一份缓冲文件里按 `persistedId` 摘除已投条目；清空则删文件，并发追加的未投条目保留。 */
+	private prunePersistedBossBuffer(file: string, ackIds: ReadonlySet<string>): void {
 		if (!existsSync(file)) return;
 		try {
 			withStateLock(this.paths, () => {
@@ -1675,6 +1700,7 @@ export class StewardRuntime {
 				}
 				const remaining = parsed.items.filter((i) => !(i?.persistedId && ackIds.has(i.persistedId)));
 				if (remaining.length === 0) {
+					// 摘空即删文件：公共文件与归属文件同语义，原会话下次启动不再载入。
 					rmSync(file, { force: true });
 				} else {
 					writeJsonAtomic(file, { version: 1, items: remaining, updatedAt: Date.now() });

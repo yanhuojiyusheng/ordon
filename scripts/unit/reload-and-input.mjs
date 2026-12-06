@@ -285,3 +285,180 @@ await check("P1 回归：冷重启无 PlanEntry 时仍加载 pause-state/boss-bu
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1 回归：shutdown(new)→start 真实序列下旧会话未投回执只回原会话（不投新会话）", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const { StewardRuntime } = runtimeModule;
+	const { bossBufferFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-shutdown-receipt-"));
+	const captured = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map();
+		const sentUser = [];
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: () => {},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sentUser.push(text),
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(pi);
+
+		const planEntries = [
+			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "default", task: "默认团队目标" } },
+		];
+		const makeCtx = (sessionId, entries = []) => ({
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => sessionId,
+				getSessionFile: () => join(dir, `${sessionId}.jsonl`),
+				getEntries: () => entries,
+				getBranch: () => entries,
+			},
+		});
+		const ctxOld = makeCtx("sess-old", planEntries);
+		const ctxNew = makeCtx("sess-new");
+
+		// 1) 旧会话启动，并缓冲一条尚未投出的 boss 回执（关闸后的常规状态）
+		await handlers.get("session_start")({ reason: "startup" }, ctxOld);
+		await new Promise((r) => setTimeout(r, 20));
+		const rtOld = captured.at(-1);
+		assert(rtOld, "旧会话应已创建 runtime");
+		rtOld.followUpBatcher.enqueue("boss", { text: "旧会话未投回执", kind: "receipt", from: "w1", taskId: "t-old-1" });
+		assert(rtOld.followUpBatcher.count("boss") === 1, "回执应进入旧会话缓冲");
+
+		// 2) 真实切换序列：先 shutdown(reason=new)，再 start(新会话)
+		await handlers.get("session_shutdown")({ reason: "new" }, ctxOld);
+		await handlers.get("session_start")({ reason: "new" }, ctxNew);
+		await new Promise((r) => setTimeout(r, 20));
+		assert(!sentUser.some((s) => s.includes("旧会话未投回执")), `新会话不得收到旧会话的回执：${JSON.stringify(sentUser)}`);
+		assert(!existsSync(bossBufferFile(paths)), "非 reload 停机不得把回执写进团队公共 boss-buffer.json（会被新会话冷启动投递）");
+
+		// 3) 原会话回来（resume 同一 sessionId）：正好投一次
+		await handlers.get("session_start")({ reason: "resume" }, ctxOld);
+		await new Promise((r) => setTimeout(r, 30));
+		const hits = sentUser.filter((s) => s.includes("旧会话未投回执")).length;
+		assert(hits === 1, `原会话命中时应恰好投一次，实际 ${hits} 次：${JSON.stringify(sentUser)}`);
+		await new Promise((r) => setTimeout(r, 30));
+		assert(sentUser.filter((s) => s.includes("旧会话未投回执")).length === 1, "投递确认后不得重投");
+
+		await handlers.get("session_shutdown")({ reason: "exit" }, ctxOld);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("P1 回归：pause 屏障回执按会话归属落盘，同团队新会话不投递、原会话（含无 PlanEntry 冷启动）恰好投一次", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const { StewardRuntime } = runtimeModule;
+	const { bossBufferFile, bossBufferOwnerFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-pause-owner-"));
+	const captured = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map();
+		const sentUser = [];
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: () => {},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sentUser.push(text),
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(pi);
+
+		const planEntries = [
+			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "default", task: "默认团队目标" } },
+		];
+		const makeCtx = (sessionId, entries = []) => ({
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => sessionId,
+				getSessionFile: () => join(dir, `${sessionId}.jsonl`),
+				getEntries: () => entries,
+				getBranch: () => entries,
+			},
+		});
+		const ctxOld = makeCtx("sess-pause-old", planEntries);
+		const ctxNew = makeCtx("sess-pause-new", planEntries);
+
+		// 1) 原会话 pauseWork：boss 屏障回执按归属文件落盘，公共文件不产生
+		await handlers.get("session_start")({ reason: "startup" }, ctxOld);
+		await new Promise((r) => setTimeout(r, 20));
+		const rtOld = captured.at(-1);
+		assert(rtOld, "原会话应已创建 runtime");
+		rtOld.pool.abort = async () => {};
+		rtOld.tracker.begin("w1");
+		rtOld.waitBarriers.arm("boss", ["t-b1", "t-b2"]);
+		rtOld.waitBarriers.intercept("boss", { taskId: "t-b1", from: "w1", text: "暂停屏障回执" });
+		const paused = await rtOld.pauseWork("切队暂停");
+		assert(paused.ok, `pauseWork 应成功：${paused.message}`);
+		const ownerPath = bossBufferOwnerFile(paths, "sess-pause-old");
+		assert(existsSync(ownerPath) && readFileSync(ownerPath, "utf8").includes("暂停屏障回执"), "pause 的 boss 屏障回执应落进原会话归属文件");
+		assert(!existsSync(bossBufferFile(paths)), "pause 不得把屏障回执写进团队公共 boss-buffer.json（会被同团队新会话投递）");
+
+		// 2) 同团队 B 启动（有同团队 PlanEntry）：收不到原会话的屏障回执
+		await handlers.get("session_shutdown")({ reason: "new" }, ctxOld);
+		await handlers.get("session_start")({ reason: "startup" }, ctxNew);
+		await new Promise((r) => setTimeout(r, 20));
+		assert(!sentUser.some((s) => s.includes("暂停屏障回执")), `同团队新会话不得收到原会话的屏障回执：${JSON.stringify(sentUser)}`);
+		await handlers.get("session_shutdown")({ reason: "new" }, ctxNew);
+
+		// 3) 原会话重启且磁盘无 PlanEntry：走冷启动分支，恰好投一次且不重投
+		const ctxOldNoPlan = makeCtx("sess-pause-old", []);
+		await handlers.get("session_start")({ reason: "startup" }, ctxOldNoPlan);
+		await new Promise((r) => setTimeout(r, 30));
+		const hits = sentUser.filter((s) => s.includes("暂停屏障回执")).length;
+		assert(hits === 1, `原会话无 PlanEntry 冷启动也应恰好投一次，实际 ${hits} 次：${JSON.stringify(sentUser)}`);
+		await new Promise((r) => setTimeout(r, 30));
+		assert(sentUser.filter((s) => s.includes("暂停屏障回执")).length === 1, "投递确认后不得重投");
+		assert(!existsSync(ownerPath), "投递成功后应清除原会话归属文件");
+
+		await handlers.get("session_shutdown")({ reason: "exit" }, ctxOldNoPlan);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
