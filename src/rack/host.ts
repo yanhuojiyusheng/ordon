@@ -411,6 +411,9 @@ export class RackProcess {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			env: rackSpawnEnv(this.rackSize),
+			// POSIX 下让每个 rack 成为独立进程组组长，强杀僵死 rack 时可按负 PID 回收整个进程树，
+			// 避免 worktree 内卡死的孙子 bash 成为孤儿进程继续占用目录或锁。
+			...(process.platform !== "win32" ? { detached: true } : {}),
 		});
 		this.child = child;
 		this.dead = false;
@@ -883,6 +886,24 @@ export class RackProcess {
 		this.spawned.clear();
 	}
 
+	/** 强杀子进程及其进程组（POSIX 下用负 PID 回收孙子进程，避免 worktree 内孤儿 bash 滞留）。 */
+	private killChildTree(child: ChildProcess | undefined): void {
+		if (!child) return;
+		if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+			try {
+				process.kill(-child.pid, "SIGKILL");
+				return;
+			} catch {
+				// 进程组已退出或平台不支持时回退单进程 SIGKILL。
+			}
+		}
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// 忽略已退出进程的 kill 异常。
+		}
+	}
+
 	/** 主动关闭：之后的退出不再算崩溃，也不会重拉。 */
 	kill(): void {
 		const child = this.child;
@@ -891,35 +912,63 @@ export class RackProcess {
 		this.child = undefined;
 		this.buffer = "";
 		this.failAll(`rack ${this.name} killed`);
-		child?.kill("SIGKILL");
+		this.killChildTree(child);
 	}
 
 	/**
-	 * 记下「这个进程用来以谁的名义报死」。
+	 * 记下「这个进程用来以谁的名义报死」，并立即剥离垂死旧进程状态后强杀进程树。
 	 *
-	 * 内部自杀（crash()）时用得上：SIGKILL 之前没有任何机会上报，
-	 * 于是先把崩溃通知发出去，再让退出流程照常重拉。
+	 * 关键时序不变量：
+	 * - 必须在 `fireCrash(...)` **之前** 同步清空 `this.child`、`this.spawned`、`this.spawning`
+	 *   并拒绝全部在途 RPC（使 `this.isUp === false`）；否则下一 microtask 里同 rack 其余无辜成员
+	 *   触发 `crash: true` 唯一重试时仍看到 `isUp === true && spawned.has(name)`，会把重跑 prompt
+	 *   写进垂死旧进程 stdin 并在几毫秒后全军覆没。
+	 * - 返回的 Promise 在 OS 真正回收旧进程（`exit`/`close` 到达或 2s 安全上限）后 resolve，
+	 *   供 `release-dir` 超时路径等待 SQLite checkout 锁彻底由内核释放后再返回 `{ confirmed: true }`。
 	 */
-	reportCrashBeforeDeath(rackName: string): void {
+	reportCrashBeforeDeath(rackName: string): Promise<void> {
+		const child = this.child;
+		if (!child || this.announced === child) return Promise.resolve();
 		const alive = this.spawnedNames;
-		// 进程已死但 node 还没派发 exit，这里主动补一次崩溃回调，并记下「这一代已经报过」。
-		//
-		// 以前这里写着「exit 处理器会用 pendingRecover 去重」—— 那句话从来没成立过：
-		// `pendingRecover` 只决定重拉后要不要发 recover 事件（`#spawnNow()` 里的
-		// `pendingRecover.delete` 命中 `recoverListeners`），跟崩溃回调无关。于是一次
-		// 外部 kill 会报两次（`killed externally` + `exited`），上层把同一批成员标两次 dead。
-		// 现在去重靠 `announced`：退出处理器认准这个 child 对象。
-		//
-		// 但「认准这一代」还不够：`killRack()` 是可以连着调两次的，第一次之后进程
-		// 还没退出（SIGKILL 到 exit 事件之间），第二次进来会把 `announced` 重新赋成
-		// 同一个 child、再报一次 —— 上层于是收到两条一模一样的崩溃通知（R-02x）。
-		// 同一代进程只认第一次：已经认过就直接返回，退出处理器照样靠它吞掉 `exited`。
-		// 只比 `announced === child`：settle() 会把两者一起清空（进程已退出），
-		// 旧守卫额外要求 `child !== undefined`，清空后再调 killRack 就会补报一次崩溃（R-04）。
-		if (this.announced === this.child) return;
-		this.announced = this.child;
-		this.child?.kill("SIGKILL");
-		this.fireCrash(`rack ${rackName} killed externally`, alive);
+		this.announced = child;
+		this.child = undefined;
+		this.buffer = "";
+		this.dead = true;
+		this.spawned.clear();
+		this.spawning.clear();
+		this.pendingRecover = new Set([...this.pendingRecover, ...alive]);
+		const reason = `rack ${rackName} killed externally`;
+		this.failAll(reason);
+
+		const exited =
+			child.exitCode !== null || child.signalCode !== null
+				? Promise.resolve()
+				: new Promise<void>((resolve) => {
+						let done = false;
+						const finish = () => {
+							if (done) return;
+							done = true;
+							clearTimeout(timer);
+							child.off("exit", finish);
+							child.off("close", finish);
+							resolve();
+						};
+						const timer = setTimeout(finish, 2_000);
+						timer.unref();
+						child.once("exit", finish);
+						child.once("close", finish);
+					});
+
+		this.killChildTree(child);
+		this.fireCrash(reason, alive);
+		if (!this.disposed && !this.environmentFailure) {
+			void exited.then(() => {
+				if (!this.disposed && !this.environmentFailure && !this.isUp && this.respawnTimer === undefined) {
+					this.respawn();
+				}
+			});
+		}
+		return exited;
 	}
 
 	/** 有没有真的拉起过子进程（没拉起就不用发 shutdown）。 */
@@ -939,7 +988,7 @@ export class RackProcess {
 					clearTimeout(deadline);
 					resolve();
 				};
-				const force = setTimeout(() => child.kill("SIGKILL"), 2_000);
+				const force = setTimeout(() => this.killChildTree(child), 2_000);
 				const deadline = setTimeout(() => {
 					child.off("exit", onExit);
 					reject(new Error(`rack ${this.name} 未确认退出`));
@@ -1329,7 +1378,7 @@ export class RackPool implements Host {
 				// `release-dir` 15s 超时说明该 rack 里的后台工具已彻底僵死不响应 abort：
 				// 强杀僵死 rack 以立刻释放 OS checkout 锁，同 rack 其余在跑成员借 crash:true 自动重跑自愈。
 				if (/\btimeout on release-dir\b/i.test(msg)) {
-					rack.reportCrashBeforeDeath(rack.name);
+					await rack.reportCrashBeforeDeath(rack.name);
 					forget();
 					return { confirmed: true };
 				}

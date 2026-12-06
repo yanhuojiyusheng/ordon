@@ -799,11 +799,19 @@ function submitPrompt(entry: SessionEntry, text: string, options: NonNullable<Pa
 	});
 }
 
-/** 经同一预检门控投递 custom message，避免与正在 `_preparePrompt` 的 `prompt` 并发起跑。 */
+/**
+ * 经同一预检门控投递 custom message，避免与正在 `_preparePrompt` 的 `prompt` 并发起跑。
+ *
+ * 注意：Pi SDK 的 `sendCustomMessage(..., { triggerTurn: true })` 仅在 `isStreaming === true` 时
+ * 同步入队即返回；若成员当前处于空闲/waiting 态（`isStreaming === false`），它会 `await _startRun(...)`
+ * 一直阻塞到整轮多步 LLM + 工具调用彻底 `agent_settled`。因此通过 `onDispatched` 回调在
+ * `sendCustomMessage` 同步接手后立刻确认投递，避免外层 RPC 被 900s 卡死或误触发重复交接。
+ */
 function submitCustomMessage(
 	entry: SessionEntry,
 	message: Parameters<SessionEntry["session"]["sendCustomMessage"]>[0],
 	options: Parameters<SessionEntry["session"]["sendCustomMessage"]>[1],
+	onDispatched?: (disposition: "queued" | "started") => void,
 ): Promise<void> {
 	if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
 	if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
@@ -811,9 +819,12 @@ function submitCustomMessage(
 		if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
 		if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
 		if (sessions.get(entry.name) !== entry) return Promise.reject(new Error(`session changed: ${entry.name}`));
+		const streamingNow = entry.session.isStreaming;
+		if (!streamingNow) cancelWait(entry);
 		// `sendCustomMessage` 在同步段内已置 `_isAgentRunActive = true` 或入队，立即释放门控避免阻塞后续 steer/followUp。
 		const delivery = entry.session.sendCustomMessage(message, options);
 		release();
+		onDispatched?.(streamingNow ? "queued" : "started");
 		return delivery;
 	});
 }
@@ -966,14 +977,49 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && (entry.wait || (streaming && entry.inflight.size))) {
-					// 回执和追问留在同一任务内，不占新的用户消息区间；必须等入队确认后再回复，
-					// 失败时经外层 catch 返回 ok:false，确保前台 `.catch(() => toHandover)` 兜底生效、不静默丢消息。
-					await submitCustomMessage(
+					// 回执和追问留在同一任务内，不占新的用户消息区间：
+					// - 若对方正在流式输出（`isStreaming === true`），`sendCustomMessage` 同步入队即刻返回；
+					// - 若对方处于 `entry.wait` 空闲态（`isStreaming === false`），`sendCustomMessage` 会
+					//   `await _startRun()` 阻塞整轮多步 LLM 执行，因此必须在同步接手入队（`onDispatched`）后立刻
+					//   回复 RPC ack，绝不把外层 RPC 阻塞 900s 或在后续轮次失败时误将已消费消息重复写入交接簿；
+					// - 同时用 try/finally 保证任何同步或异步失败在空闲时复位 `entry.busy = false`，绝不永久卡死。
+					let replied = false;
+					const delivery = submitCustomMessage(
 						entry,
 						{ customType: "steward-receipt", content: String(cmd.text ?? ""), display: true },
 						{ triggerTurn: true, deliverAs: streaming ?? "followUp" },
+						(disposition) => {
+							if (replied) return;
+							replied = true;
+							reply(id, true, { disposition });
+						},
 					);
-					reply(id, true, { disposition: wasBusy ? "queued" : "started" });
+					void delivery
+						.then(() => {
+							if (!replied) {
+								replied = true;
+								reply(id, true, { disposition: wasBusy ? "queued" : "started" });
+							}
+						})
+						.catch((error) => {
+							const reason = (error as Error).message;
+							if (!replied) {
+								replied = true;
+								reply(id, false, undefined, reason);
+							} else {
+								send({
+									type: "event",
+									name: entry.name,
+									event: { kind: "log", generation: entry.generation, level: "warning", text: `custom message 后续回合失败：${reason}` },
+								});
+								if (entry.inflight.size > 0) {
+									settleTasks(entry, reason);
+								}
+							}
+						})
+						.finally(() => {
+							if (entry.session.isIdle) entry.busy = false;
+						});
 					return;
 				}
 				// 这条 prompt 什么时候算「跑完」：settled 时统一通知，并带上它自己那段答复。

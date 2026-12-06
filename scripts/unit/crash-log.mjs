@@ -228,10 +228,26 @@ await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局
 			throw new Error("等待 rack 重拉超时");
 		};
 		const dedupeA = [];
-		rack.onCrash((reason) => dedupeA.push(reason));
-		rack.reportCrashBeforeDeath("rack-dup");
+		let stateDuringCrash;
+		rack.onCrash((reason) => {
+			dedupeA.push(reason);
+			if (!stateDuringCrash) {
+				stateDuringCrash = { isUp: rack.isUp, hasChild: Boolean(rack.child), spawnedCount: rack.spawnedNames.length };
+			}
+		});
+		const dyingChild = rack.child;
+		const reaped = rack.reportCrashBeforeDeath("rack-dup");
 		rack.reportCrashBeforeDeath("rack-dup");
 		assert(dedupeA.length === 1, `child 存活期重复报死只应报一次：${JSON.stringify(dedupeA)}`);
+		assert(
+			stateDuringCrash && stateDuringCrash.isUp === false && stateDuringCrash.hasChild === false && stateDuringCrash.spawnedCount === 0,
+			`fireCrash 触发时旧垂死进程必须已被剥离（防同 rack 无辜成员往旧 stdin 写重跑 prompt）：${JSON.stringify(stateDuringCrash)}`,
+		);
+		await reaped;
+		assert(
+			dyingChild.exitCode !== null || dyingChild.signalCode !== null,
+			"reportCrashBeforeDeath 返回的 Promise 应待 OS 回收进程后再 resolve",
+		);
 		const generationA = rack.child;
 		await waitChildChange(generationA);
 		// 同一代进程被杀后 exit 派发：`announced` 认准它，不能再补报第二遍。
