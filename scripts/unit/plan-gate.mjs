@@ -502,7 +502,10 @@ await check("门禁：真钩子端到端 —— 草案期 bash 被改写成沙�
 	const bashResult = await toolCall(bash);
 	assert(!bashResult?.block, `草案期只读 git log 不该被拦：${JSON.stringify(bashResult)}`);
 	if (hasSandbox) {
-		assert(typeof bash.input.command === "string" && /bwrap .*-- sh -c/.test(bash.input.command), `命令应被改写成沙箱版本：${bash.input.command}`);
+		assert(
+			typeof bash.input.command === "string" && /bwrap .*-- (?:[^\s]*\/)?(?:bash|sh) -c/.test(bash.input.command),
+			`命令应被改写成沙箱版本：${bash.input.command}`,
+		);
 		assert(bash.input.command.includes("git log --oneline -1"), "原命令必须完整留在沙箱参数里");
 	} else {
 		assert(bash.input.command === "git log --oneline -1", `无沙箱降级白名单时只读命令应原样放行：${bash.input.command}`);
