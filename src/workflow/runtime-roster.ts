@@ -15,6 +15,7 @@ import {
 } from "../team/approval.js";
 import { applyHire, authorize, locate } from "../team/authz.js";
 import {
+	actingSuperiorOfDepartment,
 	ancestorManagersOf,
 	appointManager,
 	checkDepartments,
@@ -643,9 +644,23 @@ export class RosterController {
 				? `交接入库「${department}」(${saved.id})：${item.from}`
 				: `收件人不可用，交接兜底转给 boss：${item.from}`,
 		});
+		const actingSuperior = department && saved ? actingSuperiorOfDepartment(this.host.team, department) : undefined;
+		const bossHint = actingSuperior === "boss" ? "（空缺期间可调 dept(lead) 补任新部长，或直接代为处理）" : "";
 		this.host.announceToBoss(saved
-			? `${item.text}\n\n[交接] 消息已保存到「${department}」（${saved.id}），将交给现任部长。`
+			? `${item.text}\n\n[交接] 消息已保存到「${department}」（${saved.id}），将交给现任部长${bossHint}。`
 			: `${item.text}\n\n[交接] 收件人当前不可用，这条消息交给你处理。`);
+		if (
+			department &&
+			saved &&
+			actingSuperior &&
+			actingSuperior !== "boss" &&
+			!this.host.stoppingMembers.has(actingSuperior) &&
+			!this.host.pausedTarget(actingSuperior) &&
+			this.host.team.members[actingSuperior]
+		) {
+			const notice = `[空缺部门交接提醒 · 「${department}」] 下属子部门「${department}」当前部长空缺，已收到来自 ${item.from}${item.taskId ? ` (task ${item.taskId})` : ""} 的消息并存入交接簿（${saved.id}）。你作为代理上级可调 dept({ action: "lead", department: "${department}", manager }) 补任新部长，或直接调 get_task / finish_task / rework_task 代为处理。\n${item.text}`;
+			void this.host.pool.insert(actingSuperior, notice).catch(() => {});
+		}
 		if (department && saved) void this.deliverHandover(department);
 	}
 

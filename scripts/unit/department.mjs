@@ -1102,3 +1102,121 @@ await check("换任 dept lead：职务工单原子过户新部长、防新部长
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可代管空缺子部门工单并收交接提醒、补任后自动收回", async () => {
+	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+	const { readHandover } = await load("workflow/handover.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-vacant-proxy-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "l1", codename: "周宁", role: "manager", department: "eng" },
+			{ name: "l2", codename: "陈屿", role: "worker", department: "eng" },
+			{ name: "w_leaf", codename: "林叶", role: "worker", department: "eng" },
+			{ name: "w_cand", codename: "苏禾", role: "worker", department: "eng" },
+		], hireMembers);
+		team.departments = [{ name: "eng", manager: "l1", members: ["l1", "l2", "w_leaf", "w_cand"] }];
+		saveTeam(paths, team);
+
+		const inserts = [];
+		const bossMsgs = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: (text, mode) => bossMsgs.push({ text, mode }),
+			onChange: () => {},
+		});
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async (who, text) => { inserts.push({ who, text }); };
+		try {
+			await rt.createDepartment("cache", "l2", { parent: "eng", members: ["w_leaf"] });
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-orphan-cache", {
+					taskId: "t-orphan-cache",
+					target: "w_leaf",
+					assigner: "l2",
+					assignerLabel: "陈屿",
+					assignerDepartment: "cache",
+					assignerGeneration: 1,
+					text: "空缺前遗留的子部门任务",
+					state: "active",
+					reportPath: join(paths.reports, "t-orphan-cache.md"),
+					createdAt: Date.now() - 1000,
+				});
+				markDirty();
+			});
+			rt.reload();
+
+			// 空缺前：严格逐级隔离
+			let snap = loadTeam(paths);
+			assert(!authorize(snap, { from: "w_leaf", action: "talk", target: "l1" }).ok, "在岗时孙员工不得越级 talk 父部长");
+			assert(!authorize(snap, { from: "l1", action: "talk", target: "w_leaf" }).ok, "在岗时父部长不得越级 talk 孙员工");
+			assert(!authorize(snap, { from: "l1", action: "create_task", target: "w_leaf" }).ok, "在岗时父部长不得越级派活孙员工");
+			assert(!authorize(snap, { from: "l1", action: "finish_task", assigner: "l2", assignerDepartment: "cache" }).ok, "在岗时父部长不得代结子部长工单");
+			assert(!readMemberTasksFromDisk(paths.root, "l1", "manager").includes("t-orphan-cache"), "在岗时父部长 get_task 不含子部门内部单");
+
+			// 制造 cache 部长空缺（将 l2 调回直属 boss）
+			const vac = await rt.moveMembers("", ["l2"]);
+			assert(vac.ok, `制造空缺失败：${vac.message}`);
+			snap = loadTeam(paths);
+
+			// 1) 空缺期穿透：w_leaf <-> l1 互开 talk，l1 可对 w_leaf create_task / note，并可代管 cache 遗留单
+			assert(authorize(snap, { from: "w_leaf", action: "talk", target: "l1" }).ok, "cache 空缺时 w_leaf 应可 talk 代理上级 l1");
+			assert(!authorize(snap, { from: "w_leaf", action: "talk", target: "boss" }).ok, "父部长 l1 在岗时 w_leaf 仍不得直接 talk boss");
+			assert(authorize(snap, { from: "l1", action: "talk", target: "w_leaf" }).ok, "cache 空缺时父部长 l1 应可 talk w_leaf");
+			assert(authorize(snap, { from: "l1", action: "create_task", target: "w_leaf" }).ok, "cache 空缺时父部长 l1 应可临时 create_task 给 w_leaf");
+			assert(authorize(snap, { from: "l1", action: "note", target: "w_leaf" }).ok, "cache 空缺时父部长 l1 应可给 w_leaf 留 note");
+			assert(
+				authorize(snap, { from: "l1", action: "finish_task", assigner: "l2", assignerDepartment: "cache" }).ok,
+				"cache 空缺时父部长 l1 应可代结 cache 遗留工单",
+			);
+			const l1Tasks = readMemberTasksFromDisk(paths.root, "l1", "manager");
+			assert(l1Tasks.includes("t-orphan-cache"), `cache 空缺时父部长 get_task 应可见遗留工单：${l1Tasks}`);
+
+			// 2) 空缺期 w_leaf 交卷 report(done)：进 cache 交接簿 + 同步给父部长 l1 发空缺交接提醒
+			inserts.length = 0;
+			rt.delivery.deliverReport(loadTeam(paths).members.w_leaf, {
+				kind: "report",
+				generation: 1,
+				reportKind: "done",
+				taskId: "t-orphan-cache",
+				text: "已完成遗留任务",
+			});
+			assert(readHandover(paths, "cache").some((h) => h.taskId === "t-orphan-cache"), "报告仍应存入 cache 交接簿");
+			assert(
+				inserts.some((x) => x.who === "l1" && x.text.includes("空缺部门交接提醒") && x.text.includes("t-orphan-cache")),
+				`代理上级 l1 应收到空缺部门交接提醒：${JSON.stringify(inserts)}`,
+			);
+
+			// 父部长 l1 可直接代为 update_task & finish_task 结掉该遗留单
+			const upd = await rt.updateTask("l1", "t-orphan-cache", { verify: "pnpm check" });
+			assert(upd.ok, `代理上级应可 update_task 遗留单：${upd.message}`);
+			const fin = await rt.finishTask("l1", "t-orphan-cache");
+			assert(fin.ok, `代理上级应可 finish_task 遗留单：${fin.message}`);
+
+			// 3) 补任新部长 w_cand 后，空缺结束，代理穿透立即自动收回
+			const fill = await rt.appointManager("cache", "w_cand", { actor: "l1" });
+			assert(fill.ok, `补任失败：${fill.message}`);
+			snap = loadTeam(paths);
+			assert(!authorize(snap, { from: "w_leaf", action: "talk", target: "l1" }).ok, "补任后 w_leaf 不得再越级 talk l1");
+			assert(!authorize(snap, { from: "l1", action: "talk", target: "w_leaf" }).ok, "补任后 l1 不得再越级 talk w_leaf");
+			assert(!authorize(snap, { from: "l1", action: "create_task", target: "w_leaf" }).ok, "补任后 l1 不得再越级派活 w_leaf");
+
+			// 4) 若一级父部 eng 也空缺，二级部长 w_cand 可临时 talk boss；补任 eng 后自动收回
+			await rt.moveMembers("", ["l1"]);
+			snap = loadTeam(paths);
+			assert(authorize(snap, { from: "w_cand", action: "talk", target: "boss" }).ok, "父部 eng 空缺时子部长应可临时 talk boss");
+			await rt.appointManager("eng", "l1");
+			snap = loadTeam(paths);
+			assert(!authorize(snap, { from: "w_cand", action: "talk", target: "boss" }).ok, "父部补任后子部长应恢复禁止直连 talk boss");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

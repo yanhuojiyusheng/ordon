@@ -17,6 +17,8 @@ import type { Member, Role, Team, ThinkingLevel } from "./types.js";
 import { TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import {
+	actingSuperiorOfDepartment,
+	actingSuperiorOfMember,
 	alignDepartments,
 	checkDepartments,
 	departmentBy,
@@ -38,8 +40,10 @@ export interface Request {
 	target?: string;
 	/** hire 时新成员要进的部门（显式给出，便于在提交前就拒绝）。 */
 	department?: string;
-	/** finish_task 时该任务的原派活人（只有原派活人或 boss 可以结单）。 */
+	/** finish_task / update_task / rework_task 时该任务的原派活人（只有原派活人、空缺期代理上级或 boss 可操作）。 */
 	assigner?: string;
+	/** 原派活人所属部门（用于原部长空缺时判定代理上级接管权限）。 */
+	assignerDepartment?: string;
 }
 
 export interface Verdict {
@@ -121,7 +125,9 @@ export function authorize(team: Team, request: Request): Verdict {
 		const rawTarget = request.target?.trim();
 		if (!rawTarget) return { ok: false, reason: "拒绝：没指明对话对象" };
 		if (rawTarget === "boss") {
-			if (!dept || (callerIsManager && !callerParent)) return { ok: true };
+			if (!dept || (callerIsManager && !callerParent) || actingSuperiorOfMember(team, caller) === "boss") {
+				return { ok: true };
+			}
 			if (callerIsManager && callerParent) {
 				return {
 					ok: false,
@@ -137,7 +143,9 @@ export function authorize(team: Team, request: Request): Verdict {
 		if (!target) return { ok: false, reason: `拒绝：没有成员 "${rawTarget}"` };
 		if (target.name === caller.name) return { ok: false, reason: "拒绝：不能给自己发 talk" };
 		if (target.role === "boss") {
-			if (!dept || (callerIsManager && !callerParent)) return { ok: true };
+			if (!dept || (callerIsManager && !callerParent) || actingSuperiorOfMember(team, caller) === "boss") {
+				return { ok: true };
+			}
 			return {
 				ok: false,
 				reason: `拒绝：禁止越级直接 talk boss；请先联系直属上级，重大或紧急情况请用 report`,
@@ -147,10 +155,14 @@ export function authorize(team: Team, request: Request): Verdict {
 		const targetIsManager = isCurrentManager(team, target);
 		if (callerIsManager) {
 			const isDirectSuperior = Boolean(callerParent && targetIsManager && targetDept === callerParent);
+			const isActingUp = actingSuperiorOfMember(team, caller) === target.name;
+			const isActingDown = actingSuperiorOfMember(team, target) === caller.name;
 			if (
 				isDirectReportOfManager(team, dept, target) ||
 				isDirectSuperior ||
-				isSiblingManager(team, dept, target)
+				isSiblingManager(team, dept, target) ||
+				isActingUp ||
+				isActingDown
 			) {
 				return { ok: true };
 			}
@@ -170,8 +182,8 @@ export function authorize(team: Team, request: Request): Verdict {
 				reason: `拒绝：你是 boss 直属成员，只能 talk 给 boss、各一级部门现任部长或其他直属同事，不能直接联系「${targetDept}」成员 ${target.codename}`,
 			};
 		}
-		// 部门内普通成员：仅限本部门同事和本部门部长。
-		if (targetDept === dept) return { ok: true };
+		// 部门内普通成员：本部门同事与本部门部长；若本部门部长空缺，允许临时 talk 代理上级（父部长/boss）。
+		if (targetDept === dept || actingSuperiorOfMember(team, caller) === target.name) return { ok: true };
 		return {
 			ok: false,
 			reason: `拒绝：你是「${dept}」成员，只能 talk 给本部门同事或部长，不能直接联系 ${target.codename}`,
@@ -189,7 +201,12 @@ export function authorize(team: Team, request: Request): Verdict {
 			return { ok: false, reason: `拒绝：${caller.codename} 不是现任部门主管，只有派活人或 boss 可以 ${actionLabel}` };
 		}
 		if (request.assigner && request.assigner !== caller.name) {
-			return { ok: false, reason: `拒绝：该任务由 ${request.assigner} 派出，只有原派活人或 boss 可以 ${actionLabel}` };
+			const actingForVacantDept = Boolean(
+				request.assignerDepartment && actingSuperiorOfDepartment(team, request.assignerDepartment) === caller.name,
+			);
+			if (!actingForVacantDept) {
+				return { ok: false, reason: `拒绝：该任务由 ${request.assigner} 派出，只有原派活人或 boss 可以 ${actionLabel}` };
+			}
 		}
 		return { ok: true };
 	}
@@ -249,16 +266,28 @@ export function authorize(team: Team, request: Request): Verdict {
 	if (request.action === "create_task") {
 		if (target.name === caller.name) return { ok: false, reason: "拒绝：不能给自己 create_task" };
 		if (target.role === "boss") return { ok: false, reason: "拒绝：不能给 boss 创建任务，向上级汇报请用 report" };
-		if (isDirectReportOfManager(team, dept, target) || isSiblingManager(team, dept, target)) return { ok: true };
+		if (
+			isDirectReportOfManager(team, dept, target) ||
+			isSiblingManager(team, dept, target) ||
+			actingSuperiorOfMember(team, target) === caller.name
+		) {
+			return { ok: true };
+		}
 		return {
 			ok: false,
 			reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，部长只能给本部门直属下属（含直接子部门部长）或同级兄弟部长 create_task，严禁跨级或跨分支派活`,
 		};
 	}
 
-	// `note`：部长可给本部门直属下属（含直接子部门部长）或同级兄弟部长留笔记；与上级沟通走 talk/report。
+	// `note`：部长可给本部门直属下属（含直接子部门部长）、同级兄弟部长或空缺下属子部门直属成员留笔记；与上级沟通走 talk/report。
 	if (target.role === "boss") return { ok: false, reason: "拒绝：与 boss 沟通请用 talk 或 report" };
-	if (isDirectReportOfManager(team, dept, target) || isSiblingManager(team, dept, target)) return { ok: true };
+	if (
+		isDirectReportOfManager(team, dept, target) ||
+		isSiblingManager(team, dept, target) ||
+		actingSuperiorOfMember(team, target) === caller.name
+	) {
+		return { ok: true };
+	}
 	return {
 		ok: false,
 		reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，只能给本部门直属下属或同级兄弟部长留笔记`,

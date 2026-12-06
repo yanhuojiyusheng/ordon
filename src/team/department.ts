@@ -262,6 +262,42 @@ export function ancestorManagersOf(
 	});
 }
 
+/**
+ * 若某部门当前**部长空缺**，返回其临时代理上级（沿祖先链最近在岗部长，全空缺或一级部则返回 `"boss"`）；
+ * 若该部门已有在岗有效部长（未空缺），返回 `undefined`（不触发任何代理穿透）。
+ */
+export function actingSuperiorOfDepartment(team: Team, deptName: string): string | undefined {
+	const clean = deptName.trim();
+	if (!clean) return undefined;
+	const dept = departmentBy(team, clean);
+	if (!dept) return undefined;
+	const lead = dept.manager ? team.members[dept.manager] : undefined;
+	if (lead && lead.role === "manager" && departmentOf(lead) === dept.name) return undefined;
+	for (const ancestor of departmentAncestors(team, dept.name)) {
+		const ancestorLead = ancestor.manager ? team.members[ancestor.manager] : undefined;
+		if (ancestorLead && ancestorLead.role === "manager" && departmentOf(ancestorLead) === ancestor.name) {
+			return ancestorLead.name;
+		}
+	}
+	return "boss";
+}
+
+/**
+ * 若某成员的**直属上级岗位当前空缺**，返回其临时代理上级（最近在岗祖先部长或 `"boss"`）；
+ * 若直属上级在岗（或该成员直属 boss），返回 `undefined`。
+ */
+export function actingSuperiorOfMember(team: Team, member: Member): string | undefined {
+	if (member.role === "boss") return undefined;
+	const deptName = departmentOf(member);
+	if (!deptName) return undefined;
+	const dept = departmentBy(team, deptName);
+	if (!dept) return undefined;
+	const isHead = member.role === "manager" && dept.manager === member.name;
+	if (!isHead) return actingSuperiorOfDepartment(team, deptName);
+	const parent = parentOf(team, deptName);
+	return parent ? actingSuperiorOfDepartment(team, parent) : undefined;
+}
+
 /** 返回现任部长的**同父部门兄弟部门现任部长**（树形同级隔离，不含自己，不含跨分支部门部长）。 */
 export function siblingManagersOf(team: Team, member: Member): Member[] {
 	const deptName = departmentOf(member);

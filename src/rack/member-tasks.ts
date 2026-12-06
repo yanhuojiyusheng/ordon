@@ -19,6 +19,7 @@ export interface DiskTaskRecord {
 	target?: string;
 	assigner?: string;
 	assignerLabel?: string;
+	assignerDepartment?: string;
 	state?: string;
 	title?: string;
 	parentTaskId?: string;
@@ -96,8 +97,55 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 	for (const r of all) {
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
 	}
+	const actingVacantDepts = new Set<string>();
+	if (role === "manager") {
+		try {
+			const teamPath = join(stewardRoot, "team.json");
+			if (existsSync(teamPath)) {
+				const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+					departments?: Array<{ name?: string; manager?: string; parent?: string }>;
+					members?: Record<string, { name?: string; role?: string; department?: string }>;
+				};
+				const depts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
+				const members = rawTeam?.members ?? {};
+				const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
+				const activeManagerOf = (deptName: string): string | undefined => {
+					const d = deptMap.get(deptName);
+					if (!d?.manager) return undefined;
+					const lead = members[d.manager];
+					return lead && lead.role === "manager" && (lead.department ?? "").trim() === deptName ? d.manager : undefined;
+				};
+				for (const d of depts) {
+					if (!d.name || activeManagerOf(d.name)) continue;
+					const seen = new Set<string>([d.name]);
+					let cursor = d.parent?.trim();
+					let acting = "boss";
+					while (cursor && !seen.has(cursor) && deptMap.has(cursor)) {
+						seen.add(cursor);
+						const mgr = activeManagerOf(cursor);
+						if (mgr) {
+							acting = mgr;
+							break;
+						}
+						cursor = deptMap.get(cursor)?.parent?.trim();
+					}
+					if (acting === memberName) actingVacantDepts.add(d.name);
+				}
+			}
+		} catch {
+			// team.json 读取失败不阻断基本 get_task。
+		}
+	}
 	const own = all.filter((r) => r.target === memberName);
-	const delegated = role === "manager" ? all.filter((r) => r.assigner === memberName && r.target !== memberName) : [];
+	const delegated =
+		role === "manager"
+			? all.filter(
+					(r) =>
+						r.target !== memberName &&
+						(r.assigner === memberName ||
+							(typeof r.assignerDepartment === "string" && actingVacantDepts.has(r.assignerDepartment))),
+				)
+			: [];
 	const directParentIds = new Set(
 		own
 			.map((r) => (typeof r.parentTaskId === "string" ? r.parentTaskId.trim() : ""))

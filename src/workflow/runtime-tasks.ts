@@ -6,6 +6,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
+import { actingSuperiorOfDepartment } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import {
 	extractTaskGoal,
@@ -618,7 +619,12 @@ export class TaskController {
 			};
 		}
 
-		const verdict = authorize(this.host.team, { from, action: "rework_task", assigner: initialRec.assigner });
+		const verdict = authorize(this.host.team, {
+			from,
+			action: "rework_task",
+			assigner: initialRec.assigner,
+			assignerDepartment: initialRec.assignerDepartment,
+		});
 		if (!verdict.ok) return { ok: false, status: "blocked", message: verdict.reason ?? "rework_task refused" };
 
 		const target = this.host.team.members[initialRec.target];
@@ -1015,7 +1021,10 @@ export class TaskController {
 	 * 「已重激活为 active」；正文里带 taskId 也匹配不上返工候选，会掉进「全部 pending_review」兜底分支去激活**另一条**工单。
 	 */
 	private canReworkRow(from: string, rec: AssignedTaskRecord, explicit: boolean): boolean {
-		return rec.assigner === from || (from === "boss" && explicit);
+		if (rec.assigner === from || (from === "boss" && explicit)) return true;
+		return Boolean(
+			rec.assignerDepartment && actingSuperiorOfDepartment(this.host.team, rec.assignerDepartment) === from,
+		);
 	}
 
 	/**
@@ -1377,7 +1386,8 @@ export class TaskController {
 		}
 		const target = record?.target ?? pendingJob!.target;
 		const assigner = record?.assigner ?? pendingJob?.assigner ?? "boss";
-		const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner });
+		const assignerDepartment = record?.assignerDepartment ?? pendingJob?.assignerDepartment;
+		const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
 
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
@@ -1809,7 +1819,12 @@ export class TaskController {
 		if (!record) {
 			return { ok: false, status: "blocked", message: `找不到未结单的任务 ${cleanId}（可能已结单或编号有误）` };
 		}
-		const verdict = authorize(this.host.team, { from: actor, action: "update_task", assigner: record.assigner });
+		const verdict = authorize(this.host.team, {
+			from: actor,
+			action: "update_task",
+			assigner: record.assigner,
+			assignerDepartment: record.assignerDepartment,
+		});
 		if (!verdict.ok) {
 			return { ok: false, status: "blocked", message: verdict.reason ?? "update_task refused" };
 		}
