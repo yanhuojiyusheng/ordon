@@ -4,8 +4,10 @@ import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
@@ -6564,3 +6566,81 @@ await check(
 		}
 	},
 );
+
+await check(
+	"task-ledger-persist/H-new-报告落盘失败（报告路径被目录占位）不残留 *.tmp，成功路径仍写正式报告",
+	async () => {
+		const fixture = freshProject("ledger-report-tmp");
+		buildTeam(fixture);
+		let release;
+		const gate = new Promise((resolve) => {
+			release = resolve;
+		});
+		let gated = true;
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-report-tmp",
+			deliverToBoss: () => {},
+			onWarning: () => {},
+		});
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.runTask = async () => {
+			if (gated) await gate;
+			return { status: "done", text: "结论：交付完成" };
+		};
+		const reportsDir = dirname(reportFile(fixture.paths, "probe"));
+		const leftovers = () =>
+			readdirSync(reportsDir).filter((name) => name.endsWith(".tmp"));
+		try {
+			// 场景 A：成员交卷发布（settleTaskOutcome）时报告路径被目录占位 → rename 失败
+			const a = await rt.createTask("w1", "交卷发布失败场景");
+			const reportA = reportFile(fixture.paths, a.taskId);
+			rmSync(reportA, { force: true });
+			mkdirSync(reportA, { recursive: true });
+			gated = false;
+			release();
+			await rt.settlePending(3000);
+			assert(existsSync(reportA) && statIsDir(reportA), "前置：报告路径仍应是占位目录");
+			assert(
+				leftovers().length === 0,
+				`交卷发布失败后不得残留 *.tmp：${leftovers().join(", ")}`,
+			);
+			// 场景 B：结单验收报告（finishTask 内 afterWrite）同样清理 tmp
+			const b = await rt.createTask("w2", "结单报告失败场景");
+			await rt.settlePending(3000);
+			const reportB = reportFile(fixture.paths, b.taskId);
+			rmSync(reportB, { force: true });
+			mkdirSync(reportB, { recursive: true });
+			await rt.finishTask("boss", b.taskId, { outcome: "done", summary: "验收通过" });
+			assert(statIsDir(reportB), "前置：结单报告路径仍应是占位目录");
+			assert(
+				leftovers().length === 0,
+				`结单报告落盘失败后不得残留 *.tmp：${leftovers().join(", ")}`,
+			);
+			// 场景 C：成功路径行为不变 —— 正式报告正常写出且无 tmp 残骸
+			const c = await rt.createTask("w2", "成功路径对照");
+			await rt.settlePending(3000);
+			const reportC = reportFile(fixture.paths, c.taskId);
+			const fin = await rt.finishTask("boss", c.taskId, { outcome: "done", summary: "成功路径验收" });
+			assert(fin.ok, `成功路径结单必须成功：${JSON.stringify(fin)}`);
+			assert(
+				readFileSync(reportC, "utf8").includes("成功路径验收"),
+				"成功路径必须写出正式报告且含验收结论",
+			);
+			assert(leftovers().length === 0, "成功路径同样不得残留 *.tmp");
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+/** 路径是否为目录（副作用零：仅 stat）。 */
+function statIsDir(path) {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}

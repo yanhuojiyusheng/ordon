@@ -1690,7 +1690,9 @@ export class TaskController {
 							writeFileSync(tmp, body, "utf8");
 							renameSync(tmp, reportPath);
 						} catch {
-							// 报告落盘失败不阻断结单。
+							// 报告落盘失败不阻断结单；失败路径（报告路径被目录占位/rename 失败）必须清掉半成品 tmp，
+							// 否则重试成功前会在 reports/ 里留一个无主 *.tmp。
+							cleanupReportTmp(reportPath);
 						}
 					}
 					if (target !== "boss" && outcome === "done" && (snap.metricStatus !== "done" || hasUnsettledBucket)) {
@@ -3457,6 +3459,8 @@ export class TaskController {
 					renameSync(tmp, reportPath);
 				} catch (err) {
 					reportError = (err as Error).message;
+					// 发布失败（报告路径被目录占位/rename 失败）同样不能留 *.tmp 残骸。
+					cleanupReportTmp(reportPath);
 				}
 				try {
 					const afterUsage = this.host.usageOf(target);
@@ -3855,5 +3859,14 @@ export class TaskController {
 		// 排成独立回合，由各自那一轮正常结算；它已有的 `stoppingMembers`/`isPaused`/`settledByFinish`/
 		// `reportedDone` 三类跳过条件就是这里需要的全部判据，不要在尾部另写一份。
 		this.requeueSurvivingConcurrentTasks(target);
+	}
+}
+
+/** 清理报告落盘的半成品 tmp（rename 失败或进程内其它发布失败时调用）；删除失败不影响结单/交付语义。 */
+function cleanupReportTmp(reportPath: string): void {
+	try {
+		unlinkSync(`${reportPath}.${process.pid}.tmp`);
+	} catch {
+		// tmp 本就不存在或已被清理：无需处理。
 	}
 }
