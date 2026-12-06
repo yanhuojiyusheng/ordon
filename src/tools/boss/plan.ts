@@ -38,6 +38,11 @@ const parameters = Type.Object({
 			description: `[选填] 仅在调整计划结构或发现关键新事实时用一句话说明原因（≤ ${PLAN_NOTE_MAX_CHARS} 字，禁换行）；常规勾选步骤时留空`,
 		}),
 	),
+	taskId: Type.Optional(
+		Type.String({
+			description: "[选填] 同时持有多条活跃根任务时显式指定目标 taskId；单根任务省略即可",
+		}),
+	),
 	steps: Type.Array(stepSchema, {
 		maxItems: PLAN_MAX_STEPS,
 		description: `[必填] ${PLAN_MIN_STEPS}～${PLAN_MAX_STEPS} 步全量覆盖列表（传 [] 清空）；保留已 done 步骤，琐碎或单步任务严禁调用`,

@@ -13,12 +13,10 @@ const parameters = Type.Object({
 			"要汇报的内容（markdown；done 交卷控制在 300 字内，只按角色模板写结论、改动文件/风险、验证命令与结果、未决假设，禁贴原始日志、完整 diff 或无关统计；progress 用 1-2 句写里程碑）",
 	}),
 	taskId: Type.Optional(Type.String({ description: "关联的任务编号（来自你状态块的 [TASKS]）；填了会精准路由给该任务的派活人（如某部门部长或 boss）" })),
-	kind: Type.Optional(
-		Type.Enum(["progress", "blocker", "done"], {
-			description:
-				"汇报类型：done 表示该 taskId 已完成、提请上级验收并调 finish_task 结单；progress 表示长任务途中的阶段进展；blocker（默认）表示发现的问题、硬阻塞或正式汇总。",
-		}),
-	),
+	kind: Type.Enum(["progress", "blocker", "done"], {
+		description:
+			"[必填] 汇报类型：done 表示该 taskId 已完成、提请上级验收并调 finish_task 结单；progress 表示长任务途中的阶段进展；blocker 表示发现的阻断问题或需上级介入的异常。",
+	}),
 	to: Type.Optional(
 		Type.Enum(["up", "boss"], {
 			description: "默认 up（按 taskId 派活人或直属上级路由）；boss 仅用于审查/规划/直属成员越级，或普通 worker 遇到重大严重问题（需配合 severity=\"critical\" 与 reason）",
@@ -109,7 +107,11 @@ export function createReportTool(
 			const text = String(params.text ?? "").trim();
 			if (!text) return refused("report 的 text 不能为空");
 			const taskId = params.taskId?.trim() || undefined;
-			const reportKind = params.kind === "progress" || params.kind === "done" ? params.kind : "blocker";
+			const rawKind = params.kind;
+			if (rawKind !== "progress" && rawKind !== "blocker" && rawKind !== "done") {
+				return refused('report 必须显式指定 kind（"done" 交卷验收 / "progress" 阶段进展 / "blocker" 问题阻断），不再默认 blocker。');
+			}
+			const reportKind = rawKind;
 			const wantsBoss = params.to === "boss";
 			const severity = params.severity === "critical" ? "critical" : "normal";
 			const reason = params.reason?.trim() || undefined;

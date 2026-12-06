@@ -13,25 +13,32 @@ export interface WaitStartOutcome {
 	tracking?: string[];
 }
 
-const parameters = Type.Object({
-	tasks: Type.Optional(
-		Type.Array(Type.String(), {
-			description:
-				'可选（仅 manager 生效）：限定关注的下属任务 taskId 列表——mode="all" 时等这些任务全齐再唤醒，mode="any" 时只校验它们仍在途；其他角色传入会被忽略（同步门禁与 mode="all" 汇聚都不使用）',
-		}),
-	),
-	mode: Type.Optional(
-		Type.Enum(["any", "all"], {
-			description:
-				"等待策略：any（默认，强烈推荐：任意成员完工、上报阶段进展或告警时立刻唤醒，流水线推进不被慢任务拖死）；all（仅用于极短且必须全齐才能继续的批次，缓冲常规完工回执直到全部结束或 1 小时兜底到期）",
-		}),
-	),
-});
+function makeWaitParameters(role: "boss" | "member") {
+	return Type.Object({
+		tasks: Type.Optional(
+			Type.Array(Type.String(), {
+				description:
+					role === "boss"
+						? '可选：限定关注的在途任务 taskId 列表——仅在显式传 mode="all" 时等待这些任务全齐再唤醒；默认 mode="any" 时仅校验所列任务仍在途'
+						: '可选（仅 manager 生效）：限定关注的下属任务 taskId 列表——仅在显式传 mode="all" 时等这些任务全齐再唤醒；默认 mode="any" 时仅校验它们仍在途；非 manager 角色传入会被忽略',
+			}),
+		),
+		mode: Type.Optional(
+			Type.Enum(["any", "all"], {
+				description:
+					"等待策略：any（默认，推荐：任意成员完工、上报阶段进展或告警立刻唤醒）；all（仅用于极短且必须全齐的批次，缓冲常规完工回执直到全部结束或 1 小时兜底到期）",
+			}),
+		),
+	});
+}
+
+type WaitParameters = ReturnType<typeof makeWaitParameters>;
 
 export function createWaitTool(
 	role: "boss" | "member",
 	startWait: (request: WaitRequest, ctx?: ExtensionContext) => WaitStartOutcome | undefined | void,
-): ToolDefinition<typeof parameters> {
+): ToolDefinition<WaitParameters> {
+	const parameters = makeWaitParameters(role);
 	return {
 		name: "wait",
 		label: "Wait",

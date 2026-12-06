@@ -3,15 +3,15 @@ import { Type } from "typebox";
 import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ description: "成员名" }),
-	text: Type.String({ minLength: 1, description: "笔记内容" }),
+	target: Type.String({ minLength: 1, description: "[必填] 成员名或代号（本部门直属成员、直属子部门部长或同父级兄弟部长）" }),
+	text: Type.String({ minLength: 1, description: "[必填] 交接笔记正文（markdown，带署名追加）" }),
 });
 
 export function createNoteTool(generation: number, emit: EmitMemberEvent) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "note",
 		label: "Note",
-		description: "追加交接笔记给本部门成员或其他在岗部长，对方下次接任务时会看到。",
+		description: "向本部门直属成员、直属子部门部长或同父级兄弟部长追加交接笔记（带署名追加），对方下次接任务时自动可见。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("note");

@@ -2101,6 +2101,32 @@ export class StewardRuntime {
 		return path;
 	}
 
+	/** 追加交接笔记（带署名与时间戳），与 `writeNotes` 共用同一把路径锁，避免并发覆盖。 */
+	appendNotes(name: string, text: string, authorLabel = "boss"): string {
+		this.reload();
+		if (!hasVisibleText(text)) throw new Error("笔记内容不能为空");
+		const resolved = locate(this.team, name)?.name ?? name;
+		assertSafeName(resolved, "member name");
+		const path = notesFile(this.paths, resolved);
+		appendBoundedNote(
+			path,
+			`${text}\n\n—— ${authorLabel} · ${new Date().toISOString()}`,
+			undefined,
+			this.paths.locks,
+		);
+		void this.syncMemberContext(resolved, true).catch(() => {});
+		this.emitViz({
+			kind: "message",
+			from: authorLabel === "boss" ? "boss" : authorLabel,
+			fromLabel: authorLabel,
+			to: resolved,
+			toLabel: this.codenameOf(resolved),
+			messageKind: "note",
+			summary: text,
+		});
+		return path;
+	}
+
 	readNotes(name: string): string | undefined {
 		const path = notesFile(this.paths, name);
 		return existsSync(path) ? readFileSync(path, "utf8") : undefined;

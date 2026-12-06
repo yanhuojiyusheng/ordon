@@ -288,11 +288,11 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 	// 部门普通 worker 越级 report 校验
 	const emitted = [];
 	const workerReport = createReportTool(1, "worker", "修复部", (ev) => { emitted.push(ev); return true; });
-	const refused1 = await workerReport.execute("c1", { text: "小问题", to: "boss" });
+	const refused1 = await workerReport.execute("c1", { text: "小问题", kind: "blocker", to: "boss" });
 	assert(refused1.isError && emitted.length === 0, "普通 worker 不带 critical+reason 越级 report boss 必须被拒");
-	const refused2 = await workerReport.execute("c2", { text: "严重问题", to: "boss", severity: "critical" });
+	const refused2 = await workerReport.execute("c2", { text: "严重问题", kind: "blocker", to: "boss", severity: "critical" });
 	assert(refused2.isError && emitted.length === 0, "缺少 reason 时越级仍必须被拒");
-	const okEsc = await workerReport.execute("c3", { text: "数据损坏风险", to: "boss", severity: "critical", reason: "部长失联且可能丢数据" });
+	const okEsc = await workerReport.execute("c3", { text: "数据损坏风险", kind: "blocker", to: "boss", severity: "critical", reason: "部长失联且可能丢数据" });
 	assert(!okEsc.isError && emitted.length === 1 && emitted[0].escalate === true && emitted[0].severity === "critical", "critical+reason 越级应放行");
 
 	// runtime 投递：放行到 boss 并抄送本部门在岗部长 + boss talk 门禁/信号/错误分态
@@ -5539,6 +5539,84 @@ await check("task-model/rework-task-decoupled：talk 纯净化绝不误激活单
 		assert(!mgrRes.isError && emitted.length === 1 && emitted[0].kind === "rework_task" && emitted[0].taskId === t1.taskId, `部长工具应发出 rework_task 帧：${JSON.stringify(emitted)}`);
 
 		await rt.stopAndWait();
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/contracts-symmetry：note 统一默认追加、wait 双侧描述准确、boss plan 支持多根任务 taskId", async () => {
+	const { createNoteTool: createBossNoteTool } = await load("tools/boss/note.js");
+	const { createNoteTool: createMemberNoteTool } = await load("tools/member/note.js");
+	const { createWaitTool } = await load("tools/wait.js");
+	const { createPlanTool: createBossPlanTool } = await load("tools/boss/plan.js");
+
+	// 1) wait 工具参数描述：Boss 侧不能谎称 tasks「仅 manager 生效」
+	const bossWait = createWaitTool("boss", () => undefined);
+	const memberWait = createWaitTool("member", () => undefined);
+	const bossTasksDesc = bossWait.parameters.properties.tasks.description ?? "";
+	const memberTasksDesc = memberWait.parameters.properties.tasks.description ?? "";
+	assert(!bossTasksDesc.includes("仅 manager 生效") && bossTasksDesc.includes('mode="all"'), `boss wait tasks 描述应准确：${bossTasksDesc}`);
+	assert(memberTasksDesc.includes("仅 manager 生效") && memberTasksDesc.includes('mode="all"'), `member wait tasks 描述应准确：${memberTasksDesc}`);
+
+	// 2) note 工具双侧核心参数统一为 target/text，Boss 默认 append 不覆写、传 replace 才整份覆写
+	const dir = mkdtempSync(join(tmpdir(), "steward-contracts-sym-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.setContext = async () => {};
+		const bossNote = createBossNoteTool(() => rt);
+		const memberNote = createMemberNoteTool(1, () => true);
+		assert("target" in bossNote.parameters.properties && "text" in bossNote.parameters.properties && "mode" in bossNote.parameters.properties, "boss note 参数应为 target/text/mode");
+		assert("target" in memberNote.parameters.properties && "text" in memberNote.parameters.properties, "member note 参数应为 target/text");
+
+		const ctx = { cwd: dir };
+		const n1 = await bossNote.execute("n1", { target: "w1", text: "第一条交接背景" }, undefined, undefined, ctx);
+		const n2 = await bossNote.execute("n2", { target: "w1", text: "第二条补充风险" }, undefined, undefined, ctx);
+		assert(!n1.isError && !n2.isError, `boss note 默认追加应成功：${JSON.stringify([n1, n2])}`);
+		const appended = rt.readNotes("w1") ?? "";
+		assert(appended.includes("第一条交接背景") && appended.includes("第二条补充风险") && appended.includes("—— boss"), `boss note 默认应带署名追加而不覆写：\n${appended}`);
+
+		const n3 = await bossNote.execute("n3", { target: "w1", text: "全新覆写正文", mode: "replace" }, undefined, undefined, ctx);
+		assert(!n3.isError, `boss note replace 应成功：${JSON.stringify(n3)}`);
+		assert(rt.readNotes("w1") === "全新覆写正文", `mode=replace 应整份覆写：${rt.readNotes("w1")}`);
+
+		// 3) boss plan 支持显式 taskId 为多根任务分别维护 plan
+		const bossPlan = createBossPlanTool(() => rt);
+		assert("taskId" in bossPlan.parameters.properties, "boss plan 参数必须包含 taskId");
+		const r1 = await rt.createTask("boss", "根任务 A");
+		const r2 = await rt.createTask("boss", "根任务 B");
+		const p1 = await bossPlan.execute(
+			"p1",
+			{
+				taskId: r1.taskId,
+				steps: [
+					{ title: "完成 A 的第一步", status: "in_progress" },
+					{ title: "完成 A 的第二步", status: "pending" },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		const p2 = await bossPlan.execute(
+			"p2",
+			{
+				taskId: r2.taskId,
+				steps: [
+					{ title: "完成 B 的第一步", status: "done" },
+					{ title: "完成 B 的第二步", status: "in_progress" },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert(!p1.isError && p1.details?.taskId === r1.taskId, `r1 plan 应绑定到 r1：${JSON.stringify(p1)}`);
+		assert(!p2.isError && p2.details?.taskId === r2.taskId, `r2 plan 应绑定到 r2：${JSON.stringify(p2)}`);
+		assert(rt.assignedTasks.get(r1.taskId)?.plan?.steps[0]?.title === "完成 A 的第一步", "r1 的 plan 不应被 r2 覆盖");
+		assert(rt.assignedTasks.get(r2.taskId)?.plan?.steps[1]?.title === "完成 B 的第二步", "r2 应独立持有自己的 plan");
+
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

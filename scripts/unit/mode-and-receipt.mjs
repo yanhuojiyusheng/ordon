@@ -649,8 +649,10 @@ await check("流水线等待与阶段进展：wait 默认 mode=any 不隐式汇�
 	});
 	const pRes = await reportTool.execute("r1", { text: "已定位根因，进入修改", kind: "progress" });
 	assert(pRes.details?.reportKind === "progress" && emitted[0]?.reportKind === "progress", "progress 应透传 reportKind=progress");
-	const bRes = await reportTool.execute("r2", { text: "缺少凭证阻塞" });
-	assert(bRes.details?.reportKind === "blocker" && emitted[1]?.reportKind === "blocker", "未传 kind 时默认为 blocker");
+	const missingKind = await reportTool.execute("r2-missing", { text: "漏传 kind 的交卷" });
+	assert(missingKind.isError === true && emitted.length === 1, `漏传 kind 必须拒绝而非默认 blocker：${JSON.stringify(missingKind)}`);
+	const bRes = await reportTool.execute("r2", { text: "缺少凭证阻塞", kind: "blocker" });
+	assert(bRes.details?.reportKind === "blocker" && emitted[1]?.reportKind === "blocker", "显式传 blocker 应透传 reportKind=blocker");
 
 	const dir = mkdtempSync(join(tmpdir(), "steward-progress-report-"));
 	try {

@@ -150,8 +150,8 @@ await check("越级上报：只有 reviewer / planner 能直达 boss，worker �
 			events.push(event);
 			return true;
 		});
-		await report.execute("call", { text: "结果", to: "boss" });
-		await report.execute("call", { text: "结果" });
+		await report.execute("call", { text: "结果", kind: "blocker", to: "boss" });
+		await report.execute("call", { text: "结果", kind: "blocker" });
 		assert(events[0]?.escalate === (role === "reviewer" || role === "planner"), `${role} 越级权限不符`);
 		assert(events[1]?.escalate === false, `${role} 默认应逐级上报`);
 	}
@@ -161,16 +161,16 @@ await check("越级上报：只有 reviewer / planner 能直达 boss，worker �
 		managerEvents.push(event);
 		return true;
 	});
-	const managerRes = await managerReport.execute("call", { text: "结果", to: "boss" });
+	const managerRes = await managerReport.execute("call", { text: "结果", kind: "blocker", to: "boss" });
 	assert(managerEvents.length === 0, `部长带 to:"boss" 不应落事件，实际 ${JSON.stringify(managerEvents)}`);
 	assert(managerRes.isError === true, `部长带 to:"boss" 应拒绝，实际 ${JSON.stringify(managerRes)}`);
 	assert(/无需传/.test(managerRes.content?.[0]?.text ?? ""), `拒绝文案应指明怎么发，实际 ${JSON.stringify(managerRes.content)}`);
 	const managerText = managerRes.content?.[0]?.text ?? "";
 	// 本分支先 return：文案不能再承诺 severity/reason 路径，否则部长会带 critical 重试还是被拒。
 	assert(!/severity|reason/.test(managerText), `部长拒绝文案不得承诺 severity/reason 路径，实际 ${JSON.stringify(managerText)}`);
-	const managerRetry = await managerReport.execute("call", { text: "结果", to: "boss", severity: "critical", reason: "部长失联" });
+	const managerRetry = await managerReport.execute("call", { text: "结果", kind: "blocker", to: "boss", severity: "critical", reason: "部长失联" });
 	assert(managerRetry.isError === true && managerEvents.length === 0, "带 critical+reason 重试仍应被同一分支拒掉（文案不得误导）");
-	const managerDefault = await managerReport.execute("call", { text: "结果" });
+	const managerDefault = await managerReport.execute("call", { text: "结果", kind: "blocker" });
 	assert(managerEvents.length === 1 && managerEvents[0]?.escalate === false, "部长不带 to 的常规汇报应照常逐级报送");
 	assert(managerDefault.isError !== true, "部长不带 to 的常规汇报不得被拒");
 });
