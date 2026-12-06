@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
@@ -1183,13 +1183,13 @@ export class TaskController {
 		}
 		if (!states.includes(row.state)) return `账本状态是 ${row.state}，本轮已不属于这次调度`;
 		const runStarted = row.run?.started?.at;
-		if (
-			startedAt !== undefined &&
-			runStarted !== undefined &&
-			row.run?.sessionId === this.host.options.sessionId &&
-			runStarted !== startedAt
-		) {
-			return "run 快照已被换成本轮以外的回合";
+		if (startedAt !== undefined) {
+			if (this.host.options.sessionId && row.run?.sessionId && row.run.sessionId !== this.host.options.sessionId) {
+				return `该工单已由另一前台会话（${row.run.sessionId}）接管`;
+			}
+			if (runStarted !== undefined && runStarted !== startedAt) {
+				return "run 快照已被换成本轮以外的回合";
+			}
 		}
 		return undefined;
 	}
@@ -1412,19 +1412,19 @@ export class TaskController {
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
 
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
-		if (outcome === "done") {
-			if (target === "boss" && Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
-				return { ok: false, message: "首批雇佣申请仍在等用户批准，暂不能将根任务结单。" };
+		const checkOpenDescendants = (allOpen: ReadonlyMap<string, AssignedTaskRecord>, liveTarget: string): string | undefined => {
+			if (outcome !== "done") return undefined;
+			if (liveTarget === "boss" && Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
+				return "首批雇佣申请仍在等用户批准，暂不能将根任务结单。";
 			}
-			const allOpen = this.host.assignedTasks;
 			const openBossRoots = [...allOpen.values()].filter((r) => r.target === "boss");
-			const soleBossRoot = target === "boss" && openBossRoots.length === 1;
+			const soleBossRoot = liveTarget === "boss" && openBossRoots.length === 1;
 			const isDescendant = (rec: AssignedTaskRecord): boolean => {
 				if (rec.taskId === cleanId || rec.target === "boss") return false;
 				// 兄弟部长 AB-BA 互派场景（如 A 派单给 B，B 反向给 A 派复测单）：
 				// 落在调用者自己身上的反向子单不得反过来卡死调用者结单，避免无解死锁。
 				if (actor !== "boss" && rec.target === actor) return false;
-				if (target === "boss" && rec.rootTaskId === cleanId) return true;
+				if (liveTarget === "boss" && rec.rootTaskId === cleanId) return true;
 				let cursor = rec.parentTaskId?.trim();
 				const seen = new Set<string>([rec.taskId]);
 				while (cursor && !seen.has(cursor)) {
@@ -1439,25 +1439,20 @@ export class TaskController {
 				return false;
 			};
 			const openDescendants = [...allOpen.values()].filter(isDescendant);
-			if (openDescendants.length > 0) {
-				const describe = (r: AssignedTaskRecord): string => {
-					const m = this.host.team.members[r.target];
-					const dept = m?.department?.trim() || r.assignerDepartment?.trim() || "直属";
-					const owner = r.target === "boss" ? "boss" : this.host.codenameOf(r.target);
-					return `${r.taskId}[${r.state} · ${dept} · ${owner} ← ${r.assignerLabel}]`;
-				};
-				if (target === "boss") {
-					return {
-						ok: false,
-						message: `该根任务名下还有 ${openDescendants.length} 条成员工单未结单（${openDescendants.map(describe).join("、")}），请先验收或取消子工单后再结单根任务（可按 taskId 调 get_task 查看详情或联系对应部门部长收口）。`,
-					};
-				}
-				return {
-					ok: false,
-					message: `任务 ${cleanId} 名下还有 ${openDescendants.length} 条未结子工单（${openDescendants.map(describe).join("、")}），请先验收或取消下级子工单后再将本单结为 done（如需作废请传 outcome: "cancelled"）。`,
-				};
+			if (openDescendants.length === 0) return undefined;
+			const describe = (r: AssignedTaskRecord): string => {
+				const m = this.host.team.members[r.target];
+				const dept = m?.department?.trim() || r.assignerDepartment?.trim() || "直属";
+				const owner = r.target === "boss" ? "boss" : this.host.codenameOf(r.target);
+				return `${r.taskId}[${r.state} · ${dept} · ${owner} ← ${r.assignerLabel}]`;
+			};
+			if (liveTarget === "boss") {
+				return `该根任务名下还有 ${openDescendants.length} 条成员工单未结单（${openDescendants.map(describe).join("、")}），请先验收或取消子工单后再结单根任务（可按 taskId 调 get_task 查看详情或联系对应部门部长收口）。`;
 			}
-		}
+			return `任务 ${cleanId} 名下还有 ${openDescendants.length} 条未结子工单（${openDescendants.map(describe).join("、")}），请先验收或取消下级子工单后再将本单结为 done（如需作废请传 outcome: "cancelled"）。`;
+		};
+		const preCheckBlock = checkOpenDescendants(this.host.assignedTasks, target);
+		if (preCheckBlock) return { ok: false, message: preCheckBlock };
 
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
@@ -1550,14 +1545,40 @@ export class TaskController {
 			? this.host.usageTracker.hasUnsettledBucket(target, metricGen, cleanId)
 			: false;
 
-		// 两阶段终结 · 阶段 2：在单次 `state.sqlite` 独占锁内原子删活行 + 落盘终版报告（renameSync）+ 补记指标，
-		// 消除「先删活账本放锁、再慢写报告/指标」的崩溃蒸发与跨前台竞态覆写窗口。
+		// 两阶段终结 · 阶段 2：在单次 `state.sqlite` 独占锁内复核权限与未结子单后原子删活行 + 落盘终版报告（renameSync）+ 补记指标，
+		// 消除 Phase 1（最多 await 5s）与 Phase 2 之间的 TOCTOU 窗口及崩溃蒸发/覆写竞态。
 		let removedRecord: AssignedTaskRecord | undefined;
+		let rejectedReason: string | undefined;
 		let finalReply = "";
+		const rollbackPhase1Abort = (): void => {
+			if (!pendingJob) return;
+			pendingJob.settledByFinish = false;
+			if (abortedFinishedTurn && this.host.pending.get(cleanId) === pendingJob) {
+				this.host.pending.delete(cleanId);
+				this.host.concurrentTasks.delete(cleanId);
+			}
+		};
 		try {
 			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
 				const live = tasks.get(cleanId);
 				if (!live) return undefined;
+				// 阶段 1→2 锁内二次复核权限与未结子单（防止 5s await 窗口内新派子单或换任导致的 TOCTOU）。
+				const liveTeam = this.host.reload();
+				const liveVerdict = authorize(liveTeam, {
+					from: actor,
+					action: "finish_task",
+					assigner: live.assigner,
+					assignerDepartment: live.assignerDepartment,
+				});
+				if (!liveVerdict.ok) {
+					rejectedReason = liveVerdict.reason ?? "finish_task refused";
+					return undefined;
+				}
+				const liveDescendantBlock = checkOpenDescendants(tasks, live.target);
+				if (liveDescendantBlock) {
+					rejectedReason = liveDescendantBlock;
+					return undefined;
+				}
 				const snap: AssignedTaskRecord = { ...live };
 				tasks.delete(cleanId);
 				markDirty();
@@ -1660,14 +1681,20 @@ export class TaskController {
 			});
 			removedRecord = mutation.applied ? mutation.value : undefined;
 		} catch (error) {
+			rollbackPhase1Abort();
 			return {
 				ok: false,
 				message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
 			};
 		}
+		if (rejectedReason !== undefined) {
+			rollbackPhase1Abort();
+			return { ok: false, message: rejectedReason };
+		}
 		if (!removedRecord) {
 			// 锁内没删到这一行：这张单已被另一个前台结单/取消（或已不在盘上账本里）。一律不做任何
 			// 副作用，并把本地视图同步回盘上真相，让调用方明确知道这次结单没有生效。
+			rollbackPhase1Abort();
 			this.host.reload();
 			return {
 				ok: false,
@@ -3086,20 +3113,19 @@ export class TaskController {
 		let refused: string | undefined;
 		let published = false;
 		let wroteMetricDone = false;
-		// **一次**锁内提交，把「判归属 → 写报告（发布）→ 推终态」全部放在同一把锁里：
-		// 分开做必然留缝 —— 锁外的 `rename` 与锁内的状态推进之间，别的前台完全可以把这一单结单或改派，
-		// 那就会发布一份属于旧回合的报告、再去推别人的行；而锁忙/写坏时回调根本没跑，`refused` 仍是
-		// `undefined`，任何「回调外先判、回调外再发」的写法都会在锁忙时把旧报告发布出去。
+		// 单次 `state.sqlite` 独占锁内先验证归属并原子推进 `tasks.json` 至 `pending_review`，
+		// 待账本提交成功后再在同把锁内的 `afterWrite` 原子落盘报告（`renameSync`）与指标，
+		// 既杜绝跨前台覆写窗口，也避免账本写失败时留下孤立覆写报告。
 		const mutation = this.mutateAssignedTasks(
 			(tasks, markDirty) => {
 				const rec = tasks.get(taskId);
 				// 判据只认**锁内**这一行；只拦返工档（`createTask` 首跑 / `resume` / `recoverQuiesced` 保持老语义）。
 				if (pending.reworkPrompt !== undefined) {
 					refused = this.ownershipOfRow(rec, pending, SETTLE_STATES, ownStarted);
-					if (refused !== undefined) return;
+					if (refused !== undefined) return undefined;
 				}
-				// 与上面同一份判据：打回返工（`sendTalk` 复位 `reportedDone`）或从未交卷都不发布。
-				if (!rec || rec.reportedDone !== true) return;
+				// 与上面同一份判据：打回返工（`reworkTask` 复位 `reportedDone`）或从未交卷都不发布。
+				if (!rec || rec.reportedDone !== true) return undefined;
 				// 正文必须取**锁内**这行的 `lastReportText`：回调外那份可能已被别台改写过。
 				const deliveryText = rec.lastReportText?.trim() || "";
 				const body = renderReport({
@@ -3118,20 +3144,21 @@ export class TaskController {
 					outcome: { status: "done", text: "" },
 					cleanupWarning,
 				});
-				// 发布就在锁内做：写不进盘就什么都不改（不 `markDirty`），保持「未结算」让恢复路径再跑一次。
-				// 注意这里**不能**因为写失败而 `unlink` 已有报告：那是别台那一版，删掉等于破坏别人的结算。
+				// 两阶段提交（同在 `state.sqlite` 独占锁内）：
+				// 1) 先校验目标非目录且暂存 `tmp` 报告文件 —— 若目标占为目录（EISDIR）或 `reports/` 不可写则直接早退不 `markDirty`，保住 `rec.run` 供恢复重结算；
+				// 2) `tasks.json` 原子写盘成功后，在下方 `afterWrite` 内用 `renameSync(tmp, reportPath)` 原子发布终版报告，
+				//    避免账本写盘失败时提前覆写已有报告。
 				try {
+					if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
 					mkdirSync(this.host.paths.reports, { recursive: true });
 					writeFileSync(tmp, body, "utf8");
-					renameSync(tmp, reportPath);
 				} catch {
 					try {
 						unlinkSync(tmp);
 					} catch {}
-					return;
+					return undefined;
 				}
-				published = true;
-				// 发布成功后才推终态：`pending_review`（= 等待派活人决定）并按**本次** `run.started.at` 摘自己的 run 快照。
+				// 暂存成功后才推终态：`pending_review`（= 等待派活人决定）并按**本次** `run.started.at` 摘自己的 run 快照。
 				if (rec.state !== "pending_review") {
 					rec.state = "pending_review";
 					markDirty();
@@ -3153,49 +3180,69 @@ export class TaskController {
 						markDirty();
 					}
 				}
+				return { recSnap: { ...rec } };
 			},
 			// 告警由这里统一发一条：`TaskStore` 的通用「未落盘」告警会让同一故障出现两条。
-			{ onUnpersisted: () => {} },
+			{
+				onUnpersisted: () => {},
+				afterWrite: (res) => {
+					if (!res) return;
+					try {
+						renameSync(tmp, reportPath);
+						published = true;
+					} catch {
+						try {
+							unlinkSync(tmp);
+						} catch {}
+						return;
+					}
+					if (wroteMetricDone) {
+						try {
+							const finishedAt = Date.now();
+							const settled = this.host.usageTracker.consumeIfNonZero(target, metricGen, taskId, this.host.usageOf(target), finishedAt);
+							if (settled) {
+								const metricStart = Math.min(settled.meta.startedAt, finishedAt);
+								appendTaskMetric(this.host.paths, {
+									version: 1,
+									taskId,
+									member: target,
+									codename: this.host.codenameOf(target),
+									role: settled.meta.role,
+									department: settled.meta.department,
+									status: "done",
+									startedAt: metricStart,
+									finishedAt,
+									durationMs: Math.max(0, finishedAt - metricStart),
+									usage: settled.usage,
+									cost: settled.cost,
+									worktree: settled.meta.worktree,
+									retries: 0,
+									...(settled.meta.model ? { model: settled.meta.model } : {}),
+									...(res.recSnap.title ? { title: res.recSnap.title } : {}),
+									...(res.recSnap.parentTaskId ? { parentTaskId: res.recSnap.parentTaskId } : {}),
+									...(res.recSnap.rootTaskId ? { rootTaskId: res.recSnap.rootTaskId } : {}),
+								});
+							}
+						} catch {
+							// 指标落盘失败不阻断交付结算。
+						}
+					}
+				},
+			},
 		);
 		if (!mutation.applied) {
-			// 锁真忙或写坏到 `TaskStore` 放弃：回调可能根本没跑。保持原恢复语义 ——
-			// 报告若已发布（发布后写账本失败）**不回滚、不 unlink**，下次恢复重跑会重写同一份并结算。
+			try {
+				unlinkSync(tmp);
+			} catch {
+				// 清理未发布的暂存文件失败不影响恢复语义。
+			}
 			this.host.onWarning(
 				`任务 ${taskId} 的交付未结算（账本未落盘，reason=${mutation.reason}）${published ? "，报告已发布，待下次恢复重结算" : "，报告未发布"}`,
 			);
 		} else if (refused !== undefined) {
 			this.host.onWarning(`任务 ${taskId} 的交付未结算：${refused}`);
-		} else if (published && wroteMetricDone) {
-			try {
-				const finishedAt = Date.now();
-				const settled = this.host.usageTracker.consumeIfNonZero(target, metricGen, taskId, this.host.usageOf(target), finishedAt);
-				if (settled) {
-					const metricStart = Math.min(settled.meta.startedAt, finishedAt);
-					const ledgerRec = this.host.assignedTasks.get(taskId);
-					appendTaskMetric(this.host.paths, {
-						version: 1,
-						taskId,
-						member: target,
-						codename: this.host.codenameOf(target),
-						role: settled.meta.role,
-						department: settled.meta.department,
-						status: "done",
-						startedAt: metricStart,
-						finishedAt,
-						durationMs: Math.max(0, finishedAt - metricStart),
-						usage: settled.usage,
-						cost: settled.cost,
-						worktree: settled.meta.worktree,
-						retries: 0,
-						...(settled.meta.model ? { model: settled.meta.model } : {}),
-						...(ledgerRec?.title ? { title: ledgerRec.title } : {}),
-						...(ledgerRec?.parentTaskId ? { parentTaskId: ledgerRec.parentTaskId } : {}),
-						...(ledgerRec?.rootTaskId ? { rootTaskId: ledgerRec.rootTaskId } : {}),
-					});
-				}
-			} catch {
-				// 指标落盘失败不阻断交付结算。
-			}
+		} else if (mutation.value && !published) {
+			this.host.onWarning(`任务 ${taskId} 账本已推至待验收，但报告文件发布失败：${reportPath}`);
 		}
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 		// 暂停记录在这里**不摘**：它就是「这条工单在暂停期里等着」的唯一凭据，摘掉会让摘要虚报

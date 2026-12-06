@@ -620,3 +620,57 @@ await check("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧
 		scope.restore();
 	}
 });
+
+await check("P1 回归：异会话跨进程返工触发 ownershipOfRow 拒绝、deliverReport 紧急 blocker 向运行中部长传 steer", async () => {
+	const { StewardRuntime, hireMembers, loadTeam, saveTeam, stewardPaths } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-g3-"));
+	markManagedTempDir(dir);
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "老周", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-old", deliverToBoss: () => {} });
+		const calls = [];
+		try {
+			const refused = rt.tasks.ownershipOfRow(
+				{
+					taskId: "t-x",
+					target: "w1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					text: "x",
+					state: "active",
+					reportPath: join(paths.reports, "t-x.md"),
+					createdAt: 1,
+					run: { sessionId: "sess-new", taskId: "t-x", target: "w1", text: "x", generation: 1, acceptedAt: 1, sender: "boss", started: { at: 200 } },
+				},
+				{ target: "w1", generation: 1, text: "x", sender: "boss", acceptedAt: 1, cancellation: new AbortController() },
+				["active", "pending_review"],
+				100,
+			);
+			assert(refused && refused.includes("sess-new"), `异会话接管后 ownershipOfRow 必须拒绝旧会话覆盖：${refused}`);
+
+			rt.tracker.begin("m1", "t-m1-run");
+			rt.pool.insert = async (who, text, _id, streaming) => {
+				calls.push({ who, text, streaming });
+			};
+			rt.delivery.deliverReport(
+				rt.team.members.w1,
+				{ kind: "report", generation: 1, reportKind: "blocker", text: "数据库迁移阻塞", escalate: false },
+			);
+			assert(
+				calls.some((c) => c.who === "m1" && c.streaming === "steer" && c.text.includes("数据库迁移阻塞")),
+				`向运行中部长发紧急 blocker 汇报必须传 steer：${JSON.stringify(calls)}`,
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

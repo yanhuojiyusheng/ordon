@@ -740,7 +740,11 @@ export class DeliveryController {
 				: undefined;
 			if (intercepted?.action === "buffered") return;
 			const payload = intercepted && intercepted.action === "flush" ? intercepted.text : fullText;
-			void this.host.pool.insert(recipient.name, payload).catch(() => this.host.queueHandover(targetDept, { ...item, text: payload }));
+			// 紧急 blocker / critical 汇报向运行中部长必须以 steer 立即打断，不能压入普通 followUp 缓冲。
+			const deliveryMode = urgent ? "steer" : undefined;
+			void this.host.pool.insert(recipient.name, payload, undefined, deliveryMode).catch(() =>
+				this.host.queueHandover(targetDept, { ...item, text: payload }),
+			);
 			return;
 		}
 		this.host.queueHandover(targetDept, item);
