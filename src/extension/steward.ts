@@ -12,6 +12,7 @@ import {
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
+import { isMcpToolName } from "../rack/rack-protocol.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
@@ -110,8 +111,15 @@ export interface DraftGateDeps {
  */
 export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { block: true; reason: string } | undefined {
 	const name = record.toolName ?? "";
-	if (!SELF_EDIT_TOOLS.has(name)) return undefined;
+	const isMcp = isMcpToolName(name);
+	if (!SELF_EDIT_TOOLS.has(name) && !isMcp) return undefined;
 	if (!deps.blocked) return undefined;
+	if (isMcp) {
+		return {
+			block: true,
+			reason: `${deps.blocked}\n\n（空团队首建期同样禁止直接或通过 codemode 调用外部 MCP 工具 ${name}，请先组建团队。）`,
+		};
+	}
 	const args = toolCallArgs(record);
 	if (SHELL_TOOLS.has(name)) {
 		const command = typeof args?.command === "string" ? args.command : undefined;
@@ -981,7 +989,7 @@ export default function (pi: ExtensionAPI) {
 		// 不给 `as` 留口子：pi 哪天把 `input` 改名，这里直接编译不过（审计抓到过一次）。
 		const record: ToolCallRecord = event;
 		const name = record.toolName ?? "";
-		if (!SELF_EDIT_TOOLS.has(name)) return;
+		if (!SELF_EDIT_TOOLS.has(name) && !isMcpToolName(name)) return;
 		const fileArgs = toolCallArgs(record);
 		const path =
 			typeof fileArgs?.path === "string"
@@ -989,7 +997,7 @@ export default function (pi: ExtensionAPI) {
 				: typeof fileArgs?.file_path === "string"
 					? fileArgs.file_path
 					: undefined;
-		// 空团队首建期：硬拦写文件，只读命令套沙箱放行；返回 block 让模型先调 hire 组建团队。
+		// 空团队首建期：硬拦写文件与外部 MCP 工具，只读命令套沙箱放行；返回 block 让模型先调 hire 组建团队。
 		// 判定逻辑在 `draftToolGate()`（导出给单测，免得钩子本身没人测）。
 		const blocked = runtime?.blockedFromEditing();
 		if (blocked) {
@@ -1003,7 +1011,7 @@ export default function (pi: ExtensionAPI) {
 			return undefined;
 		}
 		// 记录没有已确认计划时发生的零散修改，供 boss 的运行状态使用。
-		if (runtime?.shouldWarnSelfEdit()) runtime.noteSelfEdit(name, path);
+		if (SELF_EDIT_TOOLS.has(name) && runtime?.shouldWarnSelfEdit()) runtime.noteSelfEdit(name, path);
 		return undefined;
 	});
 

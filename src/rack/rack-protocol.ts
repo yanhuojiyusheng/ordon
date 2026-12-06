@@ -337,6 +337,46 @@ export function toolsForRole(role: string | undefined): string[] {
 	return [...ROLE_TOOLS.worker];
 }
 
+/** 识别 Pi 延迟加载的外部 MCP 工具名（`mcp__<server>__<tool>`）。 */
+export function isMcpToolName(name: string): boolean {
+	return /^mcp__/i.test(name);
+}
+
+const READ_ONLY_MEMBER_ROLES = new Set(["reviewer", "planner", "manager"]);
+
+/**
+ * 只读/管理角色（reviewer / planner / manager）的 `tool_call` 工具边界守卫：
+ * - 防止经 `codemode`（deferred 工具透传）绕过 `ROLE_TOOLS` 调用外部 `mcp__*` 或写文件/执行工具；
+ * - `worker` 遵循 Pi 信任风格放行（含外部 MCP 工具）。
+ */
+export function checkReadOnlyRoleToolCall(
+	role: string | undefined,
+	record: { toolName?: string },
+): { block: true; reason: string } | undefined {
+	if (!role || !READ_ONLY_MEMBER_ROLES.has(role)) return undefined;
+	const name = record.toolName ?? "";
+	if (!name) return undefined;
+	if (isMcpToolName(name)) {
+		return {
+			block: true,
+			reason: `角色 ${role} 为只读/管理角色，禁止直接或通过 codemode 调用外部 MCP 工具 ${name}；如需操作外部系统，请委派给 worker 执行。`,
+		};
+	}
+	if (name === "write" || name === "edit") {
+		return {
+			block: true,
+			reason: `角色 ${role} 无权直接调用 ${name} 修改文件；如需改代码，请委派给 worker 执行。`,
+		};
+	}
+	if (role === "planner" && (name === "bash" || name === "powershell")) {
+		return {
+			block: true,
+			reason: `角色 planner 为纯只读规划角色，禁止直接或通过 codemode 调用 ${name}。`,
+		};
+	}
+	return undefined;
+}
+
 export interface InflightPrompt {
 	text: string;
 	from: number;

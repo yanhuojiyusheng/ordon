@@ -197,7 +197,7 @@ await check("空团队首建门禁：自建根单/plan/hire 放行，对成员�
 	const { dir } = freshProject("empty-team-gate");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
 	try {
-		assert(runtime.blockedByDraft() === undefined, "还没接活时不该拦");
+		assert(/团队还是空的|首批/.test(runtime.blockedByDraft() ?? ""), "空团队未立根任务时也应拦改文件与派活，防止跳过 create_task 绕过门禁");
 		runtime.setTask("修 README 的错字");
 		assert(/团队还是空的|首批/.test(runtime.blockedByDraft() ?? ""), "空团队立项后应拦成员派活与 talk");
 		assert(runtime.hireBlock() === undefined, "首批未提交时 hire 必须放行");

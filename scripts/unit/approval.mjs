@@ -189,7 +189,7 @@ await check("审批：别的实例改过审批文件，本实例读盘就能看�
 	writeFileSync(paths.approval, JSON.stringify(file, null, 2));
 	const b = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
 	assert(b.pendingApproval() === undefined, "磁盘已批准，本实例不该还认为有待处理申请");
-	assert(b.firstBatchBlock() === undefined, "批准后不该再拦实施");
+	assert(!/待批申请会自动打开审批框/.test(b.firstBatchBlock() ?? ""), "已批准后不应再提示待批审批框（但花名册仍空时继续要求入册）");
 	// 落盘的申请里没有 department 时，批准走的是「直属 boss」，不能被 general 整批拒掉。
 	const bare = JSON.parse(readFileSync(paths.approval, "utf8"));
 	for (const member of bare.members) delete member.department;
@@ -199,6 +199,7 @@ await check("审批：别的实例改过审批文件，本实例读盘就能看�
 	const approved = await c.approveHire();
 	assert(approved.ok, `缺部门的申请应能批准：${approved.message}`);
 	assert(loadTeam(paths).members.w1.department === "", "缺部门 = 直属 boss");
+	assert(b.firstBatchBlock() === undefined, "另一实例批准入册后，本实例应自动刷新花名册并立即放行");
 	a.stop();
 	b.stop();
 	c.stop();

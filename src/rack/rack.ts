@@ -47,6 +47,7 @@ import { attachMemberCwdBlock, stabilizeMemberSystemPromptOptions, stripSystemCw
 import { loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
 import {
 	checkMemberWait,
+	checkReadOnlyRoleToolCall,
 	createPromptGate,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
@@ -193,6 +194,15 @@ function createMemberContextExtension(name: string, generation: number, sessionC
 				sessionId: ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId,
 			});
 			if (payload) send({ type: "event", name, event: { kind: "turn_trace", generation, trace: payload } });
+		});
+	};
+}
+
+/** 为只读/管理角色挂上 tool_call 边界守卫（拦截经 codemode 绕过 ROLE_TOOLS 的 mcp__* 与写工具）。 */
+function createRoleToolGateExtension(role: string) {
+	return (pi: ExtensionAPI): void => {
+		pi.on("tool_call", (event) => {
+			return checkReadOnlyRoleToolCall(role, event as { toolName?: string });
 		});
 	};
 }
@@ -572,6 +582,7 @@ async function openMemberSession(
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd),
+		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(cwd, hasWorktreeLock),
 		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
 			? [createReadOnlySandboxExtension(role, cwd, true)]

@@ -31,9 +31,11 @@ import {
 await check("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后放行，后续任务零门禁", async () => {
 	const { dir } = freshProject("gate-edit");
 	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {} });
-	// 没接活：不拦（零散问答不该被门禁卡住）。
-	assert(runtime.blockedFromEditing() === undefined, "还没接活时不该拦改文件");
-	assert(runtime.canEditFiles(), "还没接活时可以直接改文件");
+	// 空团队进模式后即使还没建根任务：也必须拦改文件（防 `/steward start` 无参进模式不调 create_task 绕过门禁）；
+	// 零散问答/只读调研走 read/grep/只读 bash 仍不受影响。
+	const emptyBlocked = runtime.blockedFromEditing() ?? "";
+	assert(/团队还是空的|首批/.test(emptyBlocked), `空团队无根任务时也应拦改文件：${emptyBlocked}`);
+	assert(!runtime.canEditFiles(), "空团队未组队时 canEditFiles 必须是 false");
 	runtime.setTask("修 README 的错字");
 	const blocked = runtime.blockedFromEditing() ?? "";
 	assert(/团队还是空的|首批/.test(blocked), `空团队接活后应拦改文件并引导组队：${blocked}`);
@@ -297,6 +299,23 @@ await check("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦�
 	assert(!draftToolGate(free, { blocked: undefined }), "计划确认后不该拦写文件");
 	// 5. 跟改文件无关的工具，草案期也不拦（read / grep / ls 是调研本身）。
 	assert(!draftToolGate({ toolName: "read", input: { path: "a.ts" } }, { blocked }), "读文件不该被拦");
+	// 6. 空团队首建期同样拦外部 MCP 工具（含经 codemode 延迟调用），入册后放行。
+	const mcpBlocked = draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked });
+	assert(mcpBlocked?.block === true && mcpBlocked.reason.includes("mcp__github__create_issue"), `首建期应拦 MCP 工具：${JSON.stringify(mcpBlocked)}`);
+	assert(!draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked: undefined }), "入册后应放行 Boss 调用 MCP 工具");
+	// 7. 成员侧角色门禁：只读/管理角色（reviewer/planner/manager）禁 MCP 与越权写工具；worker 按 Pi 信任风格放行 MCP。
+	const { checkReadOnlyRoleToolCall } = await load("rack/rack-protocol.js");
+	for (const role of ["reviewer", "planner", "manager"]) {
+		const res = checkReadOnlyRoleToolCall(role, { toolName: "mcp__github__push_files" });
+		assert(res?.block === true && res.reason.includes(role), `${role} 应拦 MCP 工具：${JSON.stringify(res)}`);
+		const writeRes = checkReadOnlyRoleToolCall(role, { toolName: "write" });
+		assert(writeRes?.block === true, `${role} 应拦 write`);
+		assert(!checkReadOnlyRoleToolCall(role, { toolName: "read" }), `${role} 应放行 read`);
+	}
+	assert(checkReadOnlyRoleToolCall("planner", { toolName: "bash" })?.block === true, "planner 应拦 bash");
+	assert(!checkReadOnlyRoleToolCall("reviewer", { toolName: "bash" }), "reviewer 的 bash 交由只读沙箱处理，不在此处硬拦");
+	assert(!checkReadOnlyRoleToolCall("worker", { toolName: "mcp__github__push_files" }), "worker 遵循 Pi 信任风格应放行 MCP 工具");
+	assert(!checkReadOnlyRoleToolCall("worker", { toolName: "write" }), "worker 应放行 write");
 	// 老形状 `args` 只作兜底（别把测试桩的口味当协议）。
 	const legacy = { toolName: "bash", args: { command: "git log" } };
 	assert(!draftToolGate(legacy, { blocked, shellGate: () => ({ allow: true, argv: ["bwrap", "--", "sh", "-c", "git log"] }) }), "args 兜底也要能放行");

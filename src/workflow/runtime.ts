@@ -2669,13 +2669,11 @@ export class StewardRuntime {
 	}
 
 	firstBatchBlock(): string | undefined {
+		if (Object.keys(this.team.members).length === 0) this.reload();
 		if (Object.keys(this.team.members).length > 0) return undefined;
 		const request = this.pendingApproval();
 		if (request) return firstBatchNotice();
-		if (this.planState.task || this.assignedTasksOf("boss").length > 0) {
-			return '团队还是空的：请先按需调 create_task({ target: "boss", goal: "..." }) 立项，并调 hire 提交首批雇佣申请，等用户批准入册后再改文件或向成员派活。';
-		}
-		return undefined;
+		return '团队还是空的：请先按需调 create_task({ target: "boss", goal: "..." }) 立项，并调 hire 提交首批雇佣申请，等用户批准入册后再改文件或向成员派活。';
 	}
 
 	blockedFromEditing(): string | undefined {
