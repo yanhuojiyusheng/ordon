@@ -429,15 +429,23 @@ export class RosterController {
 						const actorDept = actorMember ? departmentOf(actorMember) : "";
 						const targetDept = departmentBy(disk, department);
 						if (!targetDept) throw new Error(`没有部门「${department || "(空)"}」`);
-						if (!actorDept || parentOf(disk, targetDept.name) !== actorDept) {
-							throw new Error(`主管只能任免「${actorDept}」直属子部门的部长（「${targetDept.name}」不是你的直属子部门）`);
+						const canAppointTarget = Boolean(
+							actorDept &&
+								(parentOf(disk, targetDept.name) === actorDept || actingSuperiorOfDepartment(disk, targetDept.name) === actor),
+						);
+						if (!canAppointTarget) {
+							throw new Error(`主管只能任免「${actorDept}」直属或空缺代管子部门的部长（「${targetDept.name}」不在你的管辖范围内）`);
 						}
 						const cand = locate(disk, manager);
 						if (!cand) throw new Error(`没有成员「${manager}」`);
 						if (cand.name === actor) throw new Error("不能将自己任命为子部门部长");
 						const candDept = departmentOf(cand);
-						if (candDept !== actorDept && candDept !== targetDept.name) {
-							throw new Error(`只能从「${actorDept}」或「${targetDept.name}」现有成员中任命部长（${cand.codename} 不在范围内）`);
+						const candAllowed =
+							candDept === actorDept ||
+							candDept === targetDept.name ||
+							Boolean(candDept && actingSuperiorOfDepartment(disk, candDept) === actor);
+						if (!candAllowed) {
+							throw new Error(`只能从「${actorDept}」、「${targetDept.name}」或空缺代管子部门现有成员中任命部长（${cand.codename} 不在范围内）`);
 						}
 						if (cand.role === "manager" && candDept !== targetDept.name) {
 							throw new Error(`「${cand.codename}」已是其他部门部长，不能由主管跨部门调任`);

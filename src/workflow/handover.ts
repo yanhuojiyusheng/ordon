@@ -195,6 +195,24 @@ export function acknowledgeHandover(paths: StewardPaths, department: string, id:
 	});
 }
 
+/** 按工单号清理部门交接簿中的陈旧条目（例如代理上级已提前验收结单或取消，避免补任新部长重复收到旧回执）。 */
+export function removeHandoverByTaskId(paths: StewardPaths, department: string, taskId: string): number {
+	const cleanDept = department.trim();
+	const cleanId = taskId.trim();
+	if (!cleanDept || !cleanId) return 0;
+	return withStateLock(paths, () => {
+		const book = loadHandover(paths);
+		if (!Object.hasOwn(book.departments, cleanDept)) return 0;
+		const box = book.departments[cleanDept];
+		if (!box || box.items.length === 0) return 0;
+		const before = box.items.length;
+		box.items = box.items.filter((item) => item.taskId !== cleanId);
+		const removed = before - box.items.length;
+		if (removed > 0) save(paths, book);
+		return removed;
+	});
+}
+
 /** 把一条消息渲染成投给新部长的文本（头行说明它从哪来、为什么晚了）。 */
 export function renderHandover(item: HandoverItem): string {
 	const tag = item.kind === "receipt" ? "回执" : "汇报";

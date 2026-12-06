@@ -44,7 +44,7 @@ import { createMemberTools } from "../tools/member/index.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { attachMemberCwdBlock, projectRootFromStewardRoot, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
-import { loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
+import { actingVacantDeptsOf, loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
 import {
 	checkMemberWait,
 	checkReadOnlyRoleToolCall,
@@ -660,7 +660,16 @@ async function openMemberSession(
 			const entry = requireSession(name);
 			if (entry.stopping) throw new Error(`${name} 正在停活`);
 			const diskTasks = loadDiskTaskRecords(stewardRoot) ?? [];
-			const delegatedTasks = role === "manager" ? diskTasks.filter((r) => r.assigner === name && r.target !== name) : [];
+			const actingDepts = role === "manager" ? actingVacantDeptsOf(stewardRoot, name, role) : new Set<string>();
+			const delegatedTasks =
+				role === "manager"
+					? diskTasks.filter(
+							(r) =>
+								r.target !== name &&
+								(r.assigner === name ||
+									(typeof r.assignerDepartment === "string" && actingDepts.has(r.assignerDepartment))),
+						)
+					: [];
 			const verdict = checkMemberWait({
 				role,
 				awaitingReply: Boolean(entry.awaitingReply),

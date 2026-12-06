@@ -6,7 +6,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
-import { actingSuperiorOfDepartment } from "../team/department.js";
+import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import {
 	extractTaskGoal,
@@ -18,6 +18,7 @@ import {
 	type TaskPatchInput,
 } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
+import { removeHandoverByTaskId } from "./handover.js";
 import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
 import { appendTaskHistory, readTaskHistory } from "./task-history.js";
@@ -1249,13 +1250,24 @@ export class TaskController {
 		const allRecords = [...this.host.assignedTasks.values()];
 		const bossRecords = allRecords.filter((rec) => rec.target === "boss");
 		const visibleBossMemberNames = new Set(bossVisibleMembers(this.host.team).allVisible.map((m) => m.name));
-		// boss 概览仅展示两级可见成员的工单与状态（以及 boss 亲自派出的工单），第三级底层执行细节保持透明；
+		const bossActingMembers = Object.values(this.host.team.members).filter(
+			(m) => m.role !== "boss" && !visibleBossMemberNames.has(m.name) && actingSuperiorOfMember(this.host.team, m) === "boss",
+		);
+		for (const m of bossActingMembers) visibleBossMemberNames.add(m.name);
+		const isBossActingOnTask = (rec: AssignedTaskRecord): boolean => {
+			const assignerDept = rec.assignerDepartment?.trim();
+			if (assignerDept && actingSuperiorOfDepartment(this.host.team, assignerDept) === "boss") return true;
+			const targetDept = this.host.team.members[rec.target]?.department?.trim();
+			if (targetDept && actingSuperiorOfDepartment(this.host.team, targetDept) === "boss") return true;
+			return false;
+		};
+		// boss 概览仅展示两级可见成员的工单与状态（以及 boss 亲自派出或因多级空缺由 boss 代理兜底的工单），第三级底层执行细节保持透明；
 		// 显式按 taskId 查询（上方分支）不受限制，保障 boss 验收合并任意 worktree。
 		const memberRecords = allRecords.filter(
-			(rec) => rec.target !== "boss" && (visibleBossMemberNames.has(rec.target) || rec.assigner === "boss"),
+			(rec) => rec.target !== "boss" && (visibleBossMemberNames.has(rec.target) || rec.assigner === "boss" || isBossActingOnTask(rec)),
 		);
 		const visiblePlanRecords = allRecords.filter(
-			(rec) => rec.target === "boss" || visibleBossMemberNames.has(rec.target) || rec.assigner === "boss",
+			(rec) => rec.target === "boss" || visibleBossMemberNames.has(rec.target) || rec.assigner === "boss" || isBossActingOnTask(rec),
 		);
 		const rawGoal = this.host.planState.task?.trim();
 		const section = options.section ?? "assigned";
@@ -1298,7 +1310,7 @@ export class TaskController {
 				}
 				parts.push(bossLines.join("\n"));
 			}
-			const members = bossVisibleMembers(this.host.team).allVisible;
+			const members = [...bossVisibleMembers(this.host.team).allVisible, ...bossActingMembers];
 			if (members.length > 0) {
 				const byStatus = new Map(this.host.tracker.all().map((s) => [s.name, s]));
 				const pendingByMember = new Map<string, string[]>();
@@ -1419,6 +1431,26 @@ export class TaskController {
 			}
 			const openBossRoots = [...allOpen.values()].filter((r) => r.target === "boss");
 			const soleBossRoot = liveTarget === "boss" && openBossRoots.length === 1;
+			// 中间层工单若已被取消或提前结单（移出 tasks.json 进入 task-history.jsonl），
+			// 仅查 allOpen 会导致父链在中间断裂、放跑仍在途的孙单；按需懒加载历史父链兜住多层任务树。
+			let historyParentById: Map<string, string> | undefined;
+			const lookupParentId = (id: string): string | undefined => {
+				const openParent = allOpen.get(id)?.parentTaskId?.trim();
+				if (openParent) return openParent;
+				if (allOpen.has(id)) return undefined;
+				if (!historyParentById) {
+					historyParentById = new Map();
+					try {
+						for (const h of readTaskHistory(this.host.paths, 500)) {
+							const p = h.parentTaskId?.trim();
+							if (p) historyParentById.set(h.taskId, p);
+						}
+					} catch {
+						// 历史读取失败时退化为仅按活账本判定。
+					}
+				}
+				return historyParentById.get(id);
+			};
 			const isDescendant = (rec: AssignedTaskRecord): boolean => {
 				if (rec.taskId === cleanId || rec.target === "boss") return false;
 				// 兄弟部长 AB-BA 互派场景（如 A 派单给 B，B 反向给 A 派复测单）：
@@ -1430,10 +1462,16 @@ export class TaskController {
 				while (cursor && !seen.has(cursor)) {
 					if (cursor === cleanId) return true;
 					seen.add(cursor);
-					cursor = allOpen.get(cursor)?.parentTaskId?.trim();
+					cursor = lookupParentId(cursor);
 				}
 				// 兼容无 rootTaskId/parentTaskId 的历史旧账本记录：仅在唯一 boss 根任务时兜底拦截非用户直派的旧单。
-				if (soleBossRoot && !rec.rootTaskId && !rec.parentTaskId && rec.assigner !== "user") {
+				// 注意 sayFocused 等用户直派工单落盘时 assigner 为 "boss"、assignerLabel 为 "你"（或 "用户"/"user"），不得误拦。
+				const isUserDirect =
+					rec.assigner === "user" ||
+					rec.assignerLabel === "你" ||
+					rec.assignerLabel === "用户" ||
+					rec.assignerLabel === "user";
+				if (soleBossRoot && !rec.rootTaskId && !rec.parentTaskId && !isUserDirect) {
 					return true;
 				}
 				return false;
@@ -1703,6 +1741,13 @@ export class TaskController {
 		}
 
 		const finalRec = removedRecord;
+		if (finalRec.assignerDepartment) {
+			try {
+				removeHandoverByTaskId(this.host.paths, finalRec.assignerDepartment, cleanId);
+			} catch {
+				// 交接簿陈旧条目清理失败不阻断已生效的结单。
+			}
+		}
 		if (!finalReply) {
 			finalReply = [finalRec.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
 				.filter(Boolean)

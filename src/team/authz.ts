@@ -227,17 +227,24 @@ export function authorize(team: Team, request: Request): Verdict {
 		if (request.department === undefined) {
 			return { ok: false, reason: "拒绝：无法确认该 worktree 的所属部门，为避免误删跨部门隔离目录已拒绝（请联系 boss 处理）" };
 		}
-		if (!isSameOrDirectChildDepartment(team, request.department, dept)) {
+		if (
+			!isSameOrDirectChildDepartment(team, request.department, dept) &&
+			actingSuperiorOfDepartment(team, request.department) !== caller.name
+		) {
 			const where = request.department ? `「${request.department}」` : "boss 直属";
-			return { ok: false, reason: `拒绝：该 worktree 属于${where}，你作为「${dept}」部长只能查看或清理本部门及直属子部门的 worktree` };
+			return { ok: false, reason: `拒绝：该 worktree 属于${where}，你作为「${dept}」部长只能查看或清理本部门及直属或空缺代管子部门的 worktree` };
 		}
 		return { ok: true };
 	}
 
 	if (request.action === "dept") {
 		const targetDept = request.department?.trim();
-		if (targetDept && !isSameOrDirectChildDepartment(team, targetDept, dept)) {
-			return { ok: false, reason: `拒绝：你作为「${dept}」部长只能在「${dept}」及直属子部门内调整组织，无权操作「${targetDept}」` };
+		if (
+			targetDept &&
+			!isSameOrDirectChildDepartment(team, targetDept, dept) &&
+			actingSuperiorOfDepartment(team, targetDept) !== caller.name
+		) {
+			return { ok: false, reason: `拒绝：你作为「${dept}」部长只能在「${dept}」及直属或空缺代管子部门内调整组织，无权操作「${targetDept}」` };
 		}
 		return { ok: true };
 	}

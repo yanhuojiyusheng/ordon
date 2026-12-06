@@ -2,7 +2,7 @@ import { upOf } from "../prompts/roles.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
-import { departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
+import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
 import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
@@ -823,7 +823,9 @@ export class DeliveryController {
 		if (event.action === "list") {
 			const own = this.host.worktreeList().filter((record) => {
 				const wtDept = this.host.resolveWorktreeDepartment(record);
-				return Boolean(wtDept && isSameOrDirectChildDepartment(team, wtDept, dept));
+				return Boolean(
+					wtDept && (isSameOrDirectChildDepartment(team, wtDept, dept) || actingSuperiorOfDepartment(team, wtDept) === actor.name),
+				);
 			});
 			if (own.length === 0) {
 				await this.replyToManager(actor, `你所在的「${dept}」部门及直属子部门当前没有隔离中的 worktree。`);
@@ -843,7 +845,9 @@ export class DeliveryController {
 			const result = this.host.pruneWorktrees({
 				filter: (record) => {
 					const wtDept = this.host.resolveWorktreeDepartment(record);
-					return Boolean(wtDept && isSameOrDirectChildDepartment(team, wtDept, dept));
+					return Boolean(
+						wtDept && (isSameOrDirectChildDepartment(team, wtDept, dept) || actingSuperiorOfDepartment(team, wtDept) === actor.name),
+					);
 				},
 				pruneOrphanBranches: false,
 			});

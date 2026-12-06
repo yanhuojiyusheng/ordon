@@ -90,6 +90,51 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
 	return undefined;
 }
 
+/**
+ * 计算某位在岗部长当前代理兜底的所有空缺子部门（支持多级连环空缺）。
+ * 供子进程侧 `get_task` 与 `wait({ tasks })` 校验复用，避免代理上级拿到工单号却被本地 wait 拒拦。
+ */
+export function actingVacantDeptsOf(stewardRoot: string, memberName: string, role: string): Set<string> {
+	const actingVacantDepts = new Set<string>();
+	if (role !== "manager") return actingVacantDepts;
+	try {
+		const teamPath = join(stewardRoot, "team.json");
+		if (!existsSync(teamPath)) return actingVacantDepts;
+		const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+			departments?: Array<{ name?: string; manager?: string; parent?: string }>;
+			members?: Record<string, { name?: string; role?: string; department?: string }>;
+		};
+		const depts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
+		const members = rawTeam?.members ?? {};
+		const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
+		const activeManagerOf = (deptName: string): string | undefined => {
+			const d = deptMap.get(deptName);
+			if (!d?.manager) return undefined;
+			const lead = members[d.manager];
+			return lead && lead.role === "manager" && (lead.department ?? "").trim() === deptName ? d.manager : undefined;
+		};
+		for (const d of depts) {
+			if (!d.name || activeManagerOf(d.name)) continue;
+			const seen = new Set<string>([d.name]);
+			let cursor = d.parent?.trim();
+			let acting = "boss";
+			while (cursor && !seen.has(cursor) && deptMap.has(cursor)) {
+				seen.add(cursor);
+				const mgr = activeManagerOf(cursor);
+				if (mgr) {
+					acting = mgr;
+					break;
+				}
+				cursor = deptMap.get(cursor)?.parent?.trim();
+			}
+			if (acting === memberName) actingVacantDepts.add(d.name);
+		}
+	} catch {
+		// team.json 读取失败不阻断基本 get_task / wait。
+	}
+	return actingVacantDepts;
+}
+
 export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
 	const all = loadDiskTaskRecords(stewardRoot);
 	if (!all) return "暂时无法读取任务账本。";
@@ -97,45 +142,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 	for (const r of all) {
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
 	}
-	const actingVacantDepts = new Set<string>();
-	if (role === "manager") {
-		try {
-			const teamPath = join(stewardRoot, "team.json");
-			if (existsSync(teamPath)) {
-				const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
-					departments?: Array<{ name?: string; manager?: string; parent?: string }>;
-					members?: Record<string, { name?: string; role?: string; department?: string }>;
-				};
-				const depts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
-				const members = rawTeam?.members ?? {};
-				const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
-				const activeManagerOf = (deptName: string): string | undefined => {
-					const d = deptMap.get(deptName);
-					if (!d?.manager) return undefined;
-					const lead = members[d.manager];
-					return lead && lead.role === "manager" && (lead.department ?? "").trim() === deptName ? d.manager : undefined;
-				};
-				for (const d of depts) {
-					if (!d.name || activeManagerOf(d.name)) continue;
-					const seen = new Set<string>([d.name]);
-					let cursor = d.parent?.trim();
-					let acting = "boss";
-					while (cursor && !seen.has(cursor) && deptMap.has(cursor)) {
-						seen.add(cursor);
-						const mgr = activeManagerOf(cursor);
-						if (mgr) {
-							acting = mgr;
-							break;
-						}
-						cursor = deptMap.get(cursor)?.parent?.trim();
-					}
-					if (acting === memberName) actingVacantDepts.add(d.name);
-				}
-			}
-		} catch {
-			// team.json 读取失败不阻断基本 get_task。
-		}
-	}
+	const actingVacantDepts = actingVacantDeptsOf(stewardRoot, memberName, role);
 	const own = all.filter((r) => r.target === memberName);
 	const delegated =
 		role === "manager"

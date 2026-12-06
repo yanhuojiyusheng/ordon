@@ -1484,3 +1484,172 @@ await check("P1 回归：跨部调任部长重定向回执、换任抽取 follow
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1 回归：中间单取消仍阻断祖父结单、用户直派单不误卡 soleBossRoot、多级空缺穿透与代理结单清交接簿", async () => {
+	const { push: pushHandover, readHandover } = await load("workflow/handover.js");
+	const { actingVacantDeptsOf } = await load("rack/member-tasks.js");
+	const { authorize } = await load("team/authz.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-vacancy-tree-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "l1", codename: "一级帅", role: "manager", department: "d1" },
+			{ name: "w2", codename: "二级员", role: "worker", department: "d2" },
+			{ name: "w3", codename: "三级员", role: "worker", department: "d3" },
+		]);
+		// 构造 3 级部门树：d1(l1在岗) -> d2(空缺) -> d3(空缺)
+		team.departments = [
+			{ name: "d1", manager: "l1", members: ["l1"] },
+			{ name: "d2", parent: "d1", manager: "", members: ["w2"] },
+			{ name: "d3", parent: "d2", manager: "", members: ["w3"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		try {
+			rt.pool.insert = async () => {};
+			rt.pool.say = async () => true;
+			rt.pool.rebind = async () => {};
+			rt.pool.rebindRole = async () => {};
+			rt.pool.setContext = async () => {};
+
+			// 1) 中间单 t-mid 取消进入历史后，仍活跃的孙单 t-grand 必须继续阻断祖父单 t-gp 结为 done
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-gp", {
+					taskId: "t-gp",
+					target: "l1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					rootTaskId: "t-gp",
+					text: "祖父任务",
+					state: "pending_review",
+					reportPath: join(paths.reports, "t-gp.md"),
+					createdAt: Date.now(),
+				});
+				tasks.set("t-mid", {
+					taskId: "t-mid",
+					target: "w2",
+					assigner: "l1",
+					assignerLabel: "一级帅",
+					assignerDepartment: "d1",
+					parentTaskId: "t-gp",
+					rootTaskId: "t-gp",
+					text: "中间任务",
+					state: "active",
+					reportPath: join(paths.reports, "t-mid.md"),
+					createdAt: Date.now(),
+				});
+				tasks.set("t-grand", {
+					taskId: "t-grand",
+					target: "w3",
+					assigner: "w2",
+					assignerLabel: "二级员",
+					assignerDepartment: "d2",
+					parentTaskId: "t-mid",
+					rootTaskId: "t-gp",
+					text: "孙任务",
+					state: "active",
+					reportPath: join(paths.reports, "t-grand.md"),
+					createdAt: Date.now(),
+				});
+				markDirty();
+			});
+			rt.reload();
+			const cancelMid = await rt.finishTask("l1", "t-mid", { outcome: "cancelled" });
+			assert(cancelMid.ok, `取消中间单应成功：${cancelMid.message}`);
+			const gpBlocked = await rt.finishTask("boss", "t-gp", { outcome: "done" });
+			assert(
+				!gpBlocked.ok && gpBlocked.message.includes("t-grand"),
+				`中间单取消后，在途孙单仍应阻断祖父单 done：${gpBlocked.message}`,
+			);
+
+			// 2) 多级空缺：d2 与 d3 均空缺时，l1 是 d2/d3 的代理上级
+			//    - actingVacantDeptsOf 含 d2 与 d3（供 rack wait 校验）
+			//    - authz worktree/dept 放行 l1 操作 d3
+			//    - l1 可通过 appointManager 直接任命 d3 部长
+			const acting = actingVacantDeptsOf(paths.root, "l1", "manager");
+			assert(acting.has("d2") && acting.has("d3"), `l1 应代理空缺 d2/d3：${JSON.stringify([...acting])}`);
+			assert(authorize(loadTeam(paths), { from: "l1", action: "worktree", department: "d3" }).ok, "l1 应有权操作多级空缺 d3 的 worktree");
+			assert(authorize(loadTeam(paths), { from: "l1", action: "dept", department: "d3" }).ok, "l1 应有权操作多级空缺 d3 的 dept");
+
+			// 3) 代理上级提前结清 d2 名下工单 t-grand 后，d2 交接簿中该工单陈旧回执应同步清理
+			pushHandover(paths, "d2", {
+				kind: "receipt",
+				from: "w3",
+				to: "w2",
+				taskId: "t-grand",
+				text: "陈旧回执",
+			});
+			assert(readHandover(paths, "d2").some((h) => h.taskId === "t-grand"), "应先落盘交接簿条目");
+			const finGrand = await rt.finishTask("l1", "t-grand", { outcome: "done" });
+			assert(finGrand.ok, `代理上级 l1 应可结单 d2 派出的 t-grand：${finGrand.message}`);
+			assert(!readHandover(paths, "d2").some((h) => h.taskId === "t-grand"), "结单后应清除 d2 交接簿内该工单陈旧回执");
+			assert((await rt.finishTask("boss", "t-gp", { outcome: "done" })).ok, "孙单结清后祖父单应顺利结单");
+
+			// l1 任命 w3 为 d3 部长（跨空缺 d2）
+			const apptD3 = await rt.appointManager("d3", "w3", { actor: "l1" });
+			assert(apptD3.ok && loadTeam(paths).departments.find((d) => d.name === "d3")?.manager === "w3", `l1 应可跨空缺 d2 任命 d3 部长：${apptD3.message}`);
+
+			// 4) soleBossRoot 场景下，用户直派（assigner="boss", assignerLabel="你", 无 rootTaskId）不得误卡 boss 根单
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-boss-root", {
+					taskId: "t-boss-root",
+					target: "boss",
+					assigner: "user",
+					assignerLabel: "user",
+					rootTaskId: "t-boss-root",
+					text: "唯一 boss 根任务",
+					state: "active",
+					reportPath: join(paths.reports, "t-boss-root.md"),
+					createdAt: Date.now(),
+				});
+				tasks.set("t-user-focus", {
+					taskId: "t-user-focus",
+					target: "l1",
+					assigner: "boss",
+					assignerLabel: "你",
+					text: "用户 focus 直派单",
+					state: "active",
+					reportPath: join(paths.reports, "t-user-focus.md"),
+					createdAt: Date.now(),
+				});
+				markDirty();
+			});
+			rt.reload();
+			const finRoot = await rt.finishTask("boss", "t-boss-root", { outcome: "done" });
+			assert(finRoot.ok, `用户直派单（assignerLabel=你）不应误卡唯一 boss 根任务：${finRoot.message}`);
+
+			// 5) L1+L2 双重空缺时，boss 默认 get_task() 应穿透展示底层空缺部门成员与任务
+			const tVac = loadTeam(paths);
+			tVac.departments.find((d) => d.name === "d1").manager = "";
+			tVac.members.l1.role = "worker";
+			saveTeam(paths, tVac);
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-l2-orphan", {
+					taskId: "t-l2-orphan",
+					target: "w2",
+					assigner: "old_d2_mgr",
+					assignerLabel: "旧二级帅",
+					assignerDepartment: "d2",
+					text: "双空缺遗留工单",
+					state: "pending_review",
+					reportPath: join(paths.reports, "t-l2-orphan.md"),
+					createdAt: Date.now(),
+				});
+				markDirty();
+			});
+			rt.reload();
+			const bossView = rt.getTaskText();
+			assert(
+				bossView.includes("t-l2-orphan") && bossView.includes("二级员"),
+				`L1+L2 双空缺时 boss 默认 get_task() 应可见底层代理工单与成员：${bossView}`,
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
