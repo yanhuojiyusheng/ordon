@@ -801,3 +801,132 @@ await check("成本视图：列表与详情滚到底后继续下滚，反向一�
 		comp.dispose();
 	}
 });
+
+await check("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详情", () => {
+	const baseTs = 1_760_000_000_000;
+	const turn = (ts) => ({
+		version: 1,
+		kind: "turn",
+		ts,
+		agent: { name: "boss", codename: "前台", role: "boss", department: "" },
+		model: { provider: "magpie", id: "grok-code-fast-1" },
+		trigger: { kind: "talk", from: "boss" },
+		action: { stopReason: "toolUse", textChars: 10, thinkingChars: 0, toolCalls: [{ name: "read", argsChars: 10 }] },
+		usage: { input: 10, cacheRead: 10, cacheWrite: 0, output: 10, total: 30, cost: 0.001 },
+		cache: { prevPromptTokens: 20, promptDelta: 0 },
+		compression: { kind: "none" },
+		durationMs: 1000,
+	});
+	const metric = (taskId, title, cost) => ({
+		version: 1,
+		taskId,
+		member: "w1",
+		codename: "阿岩",
+		role: "worker",
+		department: "修复部",
+		status: "done",
+		startedAt: baseTs,
+		finishedAt: baseTs + 1000,
+		durationMs: 1000,
+		usage: { input: 100, output: 100, cacheRead: 0, cacheWrite: 0, total: 200 },
+		cost,
+		worktree: false,
+		retries: 0,
+		title,
+		rootTaskId: "t-root",
+	});
+	const input = {
+		now: baseTs + 2000,
+		boss: { usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 20 }, cost: 0.05 },
+		members: [
+			{ who: "甲(a1)", name: "a1", role: "worker", tokens: 100, cost: 0.3 },
+			{ who: "乙(a2)", name: "a2", role: "worker", tokens: 100, cost: 0.2 },
+			{ who: "丙(a3)", name: "a3", role: "worker", tokens: 100, cost: 0.1 },
+		],
+		metrics: [metric("t-root", "根目标", 0.03), metric("t-c1", "子任务一", 0.02), metric("t-c2", "子任务二", 0.01)],
+		tasks: [
+			{
+				taskId: "t-root",
+				assigner: "user",
+				assignerLabel: "用户",
+				target: "boss",
+				targetLabel: "boss",
+				department: "",
+				state: "active",
+				title: "根目标",
+				rootTaskId: "t-root",
+				text: "",
+				createdAt: baseTs,
+			},
+		],
+		traces: [turn(baseTs + 1), turn(baseTs + 2), turn(baseTs + 3)],
+	};
+	let notifyChange = () => {};
+	const comp = new CostOverlayComponent(
+		{ terminal: { rows: 24 }, requestRender() {} },
+		fakeTheme("dark"),
+		{
+			getCtx: () => undefined,
+			getSnapshotInput: () => input,
+			getViewConfig: () => ({ ascii: false }),
+			subscribe: (onChange) => {
+				notifyChange = onChange;
+				return () => {};
+			},
+		},
+		() => {},
+	);
+	const plainText = () => stripTerminalSequences(comp.render(100).join("\n"));
+	try {
+		// 成员列表：光标停在旧末行后缩短到仍有 2 行，第一次按上必须选到前一行，再 Enter 打开它。
+		comp.handleInput("2");
+		plainText();
+		comp.handleInput("\x1b[6~");
+		plainText();
+		input.members = [input.members[0]];
+		notifyChange();
+		plainText();
+		comp.handleInput("\x1b[A");
+		comp.handleInput("\r");
+		const twoRowDetail = plainText();
+		assert(twoRowDetail.includes("成员详情 · 甲(a1)"), `缩为两行后第一次上键应选中前一行并 Enter 打开：${twoRowDetail.slice(0, 200)}`);
+		comp.handleInput("\x1b");
+
+		// 再缩到 1 行：末尾旧光标也要被钳到唯一合法行，Enter 打开 boss。
+		comp.handleInput("\x1b[6~");
+		plainText();
+		input.members = [];
+		notifyChange();
+		assert(plainText().includes("成员明细与模型分布"), "成员页应已按缩短后的列表重绘");
+		comp.handleInput("\r");
+		const agentDetail = plainText();
+		assert(agentDetail.includes("成员详情 · boss(前台)"), `Enter 应按当前高亮行打开 boss 详情：${agentDetail.slice(0, 200)}`);
+		comp.handleInput("\x1b");
+
+		// 回合列表：光标停在第 3 条后缩短到只剩最新 1 条。
+		comp.handleInput("5");
+		plainText();
+		comp.handleInput("\x1b[6~");
+		plainText();
+		input.traces = [turn(baseTs + 3)];
+		notifyChange();
+		plainText();
+		comp.handleInput("\r");
+		assert(plainText().includes("回合详情"), "回合页缩短列表后 Enter 应打开当前高亮回合");
+		comp.handleInput("\x1b");
+
+		// 目标树：光标停在第 3 行后缩短到只剩根目标。
+		comp.handleInput("6");
+		plainText();
+		comp.handleInput("\x1b[6~");
+		plainText();
+		input.metrics = [metric("t-root", "根目标", 0.03)];
+		notifyChange();
+		plainText();
+		comp.handleInput("\r");
+		const goalDetail = plainText();
+		assert(goalDetail.includes("目标任务详情 · 根目标"), `目标树缩短后 Enter 应打开当前高亮根目标：${goalDetail.slice(0, 200)}`);
+	} finally {
+		comp.dispose();
+	}
+});

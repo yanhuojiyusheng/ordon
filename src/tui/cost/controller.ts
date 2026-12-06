@@ -245,6 +245,8 @@ export class CostOverlayComponent implements Component {
 			const next = buildCostSnapshot(this.bridge.getSnapshotInput());
 			this.snapshot = next;
 			this.sortedAgents = sortCostAgents(next.agents, this.state.sortKey);
+			// 列表缩短后，下一次移动和 Enter 都从当前可见行开始。
+			this.state.cursor = Math.max(0, Math.min(this.state.cursor, this.currentSelectableCount(next) - 1));
 			this.loadError = undefined;
 			this.dirty = false;
 			this.lastRefreshAt = Date.now();
@@ -423,8 +425,7 @@ export class CostOverlayComponent implements Component {
 		this.tui.requestRender();
 	}
 
-	private currentSelectableCount(): number {
-		const snap = this.ensureSnapshot();
+	private currentSelectableCount(snap = this.ensureSnapshot()): number {
 		if (!snap) return 0;
 		if (this.state.tab === "agents") return this.sortedAgents.length;
 		if (this.state.tab === "turns") return snap.recentTurns.length;
