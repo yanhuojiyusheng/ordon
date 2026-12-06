@@ -624,6 +624,13 @@ export class StewardViewComponent implements Component {
 	}
 
 	private handleTasksInput(data: string): void {
+		// 列表被实时清空后 render 已不再绘制详情（仅 listLen>0 才画）：先清掉失效详情态，
+		// 让本次按键继续走列表/页签路径，而不是被不可见的详情弹窗截获。
+		if (this.tasksDetailOpen && this.currentTasksCount() === 0) {
+			this.tasksDetailOpen = false;
+			this.tasksDetailScroll = 0;
+			this.tui.requestRender();
+		}
 		if (this.tasksDetailOpen) {
 			if (matchesKey(data, "up")) {
 				this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - 1);

@@ -2651,3 +2651,40 @@ await check("view/tasks-panel：列表实时缩短后 ↑/PageUp 从可见高亮
 	comp.handleInput("\x1b[5~");
 	assert(comp.tasksCursor === 0 && selected().includes("任务甲正文"), `缩为三行后 PageUp 应从可见末行跳到首行甲：\n${plain()}`);
 });
+
+await check("view/tasks-panel：详情目标被实时清空后不再拦截导航输入", () => {
+	const team = makeTeamFixture(1, 2);
+	let rows = [
+		{ taskId: "t-detail-a", assigner: "boss", assignerLabel: "boss", target: "m1", targetLabel: "承远", department: "前端部", state: "active", text: "任务甲正文", createdAt: 10_000 },
+		{ taskId: "t-detail-b", assigner: "boss", assignerLabel: "boss", target: "m1", targetLabel: "承远", department: "前端部", state: "active", text: "任务乙正文", createdAt: 10_001 },
+	];
+	const source = { ...makeSnapshotSource(team), inFlightTasks: () => rows, taskHistory: () => [] };
+	const comp = new StewardViewComponent(
+		{ terminal: { rows: 32, columns: 110 }, requestRender() {} },
+		fakeTheme("dark"),
+		new ViewFeed(),
+		{ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false }) },
+		[],
+		() => {},
+	);
+	const plain = () => comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+
+	comp.handleInput("k");
+	plain();
+	comp.handleInput("\r");
+	plain();
+	assert(comp.tasksDetailOpen && plain().includes("任务详情"), `列表中仍有任务时详情应正常打开：\n${plain()}`);
+	comp.handleInput("2");
+	assert(comp.tasksTab === "inflight", `详情打开期间数字键应仍由详情态处理：${comp.tasksTab}`);
+
+	// 实时报表把列表清空：渲染不再画详情，键盘不能被不可见详情继续截获。
+	rows = [];
+	plain();
+	assert(comp.tasksDetailOpen && !plain().includes("任务详情"), `列表清空后详情不应再绘制：\n${plain()}`);
+	comp.handleInput("2");
+	assert(comp.tasksTab === "waiting", `详情目标消失后按 2 应切到等待树页签：${comp.tasksTab}`);
+	const waitingPlain = plain();
+	assert(waitingPlain.includes("[2] 等待树 (0)") && !waitingPlain.includes("任务详情"), `清空后按 2 应渲染等待树页签：\n${waitingPlain}`);
+	comp.handleInput("\t");
+	assert(comp.tasksTab === "plans", `详情目标消失后 Tab 应继续切页签：${comp.tasksTab}`);
+});
