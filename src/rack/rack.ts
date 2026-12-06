@@ -43,7 +43,7 @@ process.stdout.write = process.stderr.write.bind(process.stderr) as typeof proce
 import { createMemberTools } from "../tools/member/index.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
-import { attachMemberCwdBlock, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
+import { attachMemberCwdBlock, projectRootFromStewardRoot, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
 import { loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
 import {
 	checkMemberWait,
@@ -130,7 +130,8 @@ function clearTracesOf(name: string): void {
 }
 /** 成员最新动态 `[STEWARD ACTIVE]` 块（由前台推入，不落盘，同 run 内冻结）。 */
 const memberContexts = new Map<string, FreshBlock | null>();
-const memberLive = new LiveContext();
+// 成员池可能配置较大 rackSize（>8）：提高 LRU 上限防止活跃成员互相驱逐导致每轮重锚，停活时由 memberLive.clear(name) 释放。
+const memberLive = new LiveContext({ maxTrackedSessions: 128 });
 let closingSessions: Promise<void> | undefined;
 let inputClosed = false;
 
@@ -147,12 +148,12 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 }
 
 /** 为成员会话挂上与 boss 同源的 `LiveContext`：稳定系统提示词去 `<cwd>`，把真实目录放入尾部动态块（变更即刻重锚）。 */
-function createMemberContextExtension(name: string, generation: number, sessionCwd: string) {
+function createMemberContextExtension(name: string, generation: number, sessionCwd: string, projectRoot?: string) {
 	return (pi: ExtensionAPI): void => {
 		const trace = traceFor(name, generation);
 		pi.on("before_agent_start", (event, ctx) => {
 			if (!memberContexts.get(name)) return;
-			stabilizeMemberSystemPromptOptions(event.systemPromptOptions, ctx?.cwd || sessionCwd);
+			stabilizeMemberSystemPromptOptions(event.systemPromptOptions, ctx?.cwd || sessionCwd, projectRoot);
 		});
 		pi.on("context_with_system", (event, ctx) => {
 			const rawFresh = memberContexts.get(name) ?? null;
@@ -579,9 +580,11 @@ async function openMemberSession(
 	if ("initialContext" in cmd) {
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
+	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
+	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const extensionFactories = [
-		createMemberContextExtension(name, generation, cwd),
+		createMemberContextExtension(name, generation, cwd, projectRoot),
 		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(cwd, hasWorktreeLock),
 		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
@@ -623,7 +626,6 @@ async function openMemberSession(
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";
 	const parentDepartment = typeof cmd.parentDepartment === "string" ? cmd.parentDepartment : "";
-	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
 	const customTools = createMemberTools(
 		tools,
 		generation,

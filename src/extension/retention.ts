@@ -75,10 +75,12 @@ export const DEFAULT_LAZY_REANCHOR_TURNS = 12;
 export const DEFAULT_CACHE_TTL_MS = Number.POSITIVE_INFINITY;
 
 export interface LiveContextOptions {
-	/** 自首次变脏起连续多少次请求未搭上免费窗口时主动重锚（默认 33；传 <= 1 等价立即重锚）。 */
+	/** 自首次变脏起连续多少次请求未搭上免费窗口时主动重锚（默认 12；传 <= 1 等价立即重锚）。 */
 	lazyReanchorTurns?: number;
 	/** 可选：显式指定空闲超过多少毫秒视为缓存 TTL 过期以搭便车（默认 `Infinity` 即禁用；传 <= 0 或 `Infinity` 均禁用）。 */
 	cacheTtlMs?: number;
+	/** 最多同时跟踪多少个 session（LRU 淘汰；默认 `MAX_TRACKED_SESSIONS = 8`，rack 多成员池可调大防互相驱逐）。 */
+	maxTrackedSessions?: number;
 	/** 时间源（默认 `Date.now`，便于单测注入虚拟时钟）。 */
 	now?: () => number;
 }
@@ -104,8 +106,10 @@ interface Retained {
 
 interface SessionRetention {
 	retained: Retained | undefined;
-	/** 上次请求里每条基础消息的样子；任何更早的改写都会让整段作废。 */
+	/** 仅保存 `0 .. anchorIndex - 1` 的前缀消息快照；锚点之后的新增/变更不破坏锚点前缀，不纳入全量比对。 */
 	baseSnapshots: Snapshot[];
+	/** 已扫描过压缩信号的 `base` 长度游标（用于 `detectExternalCompression` 增量扫描）。 */
+	scannedBaseLen: number;
 	/** 本次 apply 是否因前置变化/reanchor/透明压缩/兜底刷新触发了重锚。 */
 	lastReanchored?: boolean;
 	/** 外部指令（如用户手敲 `/steward` 子命令）要求下一次请求立即重锚。 */
@@ -351,6 +355,7 @@ export class LiveContext {
 	private readonly sessions = new Map<string, SessionRetention>();
 	private readonly lazyReanchorTurns: number;
 	private readonly cacheTtlMs: number;
+	private readonly maxTrackedSessions: number;
 	private readonly now: () => number;
 
 	constructor(options: LiveContextOptions = {}) {
@@ -362,6 +367,10 @@ export class LiveContext {
 			options.cacheTtlMs !== undefined && Number.isFinite(options.cacheTtlMs)
 				? Math.max(0, options.cacheTtlMs)
 				: DEFAULT_CACHE_TTL_MS;
+		this.maxTrackedSessions =
+			options.maxTrackedSessions !== undefined && Number.isFinite(options.maxTrackedSessions)
+				? Math.max(1, Math.floor(options.maxTrackedSessions))
+				: MAX_TRACKED_SESSIONS;
 		this.now = options.now ?? Date.now;
 	}
 
@@ -374,9 +383,13 @@ export class LiveContext {
 		}
 		const nowMs = this.now();
 		let session = this.sessions.get(sessionKey);
-		if (!session) {
-			session = { retained: undefined, baseSnapshots: [], lastReanchored: false, pendingReanchor: false };
-			if (this.sessions.size >= MAX_TRACKED_SESSIONS) {
+		if (session) {
+			// 真 LRU：命中后移到 Map 队尾，避免高频活跃成员在满载时被先驱逐。
+			this.sessions.delete(sessionKey);
+			this.sessions.set(sessionKey, session);
+		} else {
+			session = { retained: undefined, baseSnapshots: [], scannedBaseLen: 0, lastReanchored: false, pendingReanchor: false };
+			if (this.sessions.size >= this.maxTrackedSessions) {
 				const oldest = this.sessions.keys().next();
 				if (!oldest.done) this.sessions.delete(oldest.value);
 			}
@@ -387,7 +400,7 @@ export class LiveContext {
 			session!.retained = undefined;
 			session!.baseSnapshots = [];
 		};
-		const prevBaseLen = session.baseSnapshots.length;
+		const prevScannedLen = session.scannedBaseLen;
 
 		// 外部用户命令请求立即刷新（例如 /steward hire/dept/pause）。
 		if (session.pendingReanchor) {
@@ -402,13 +415,18 @@ export class LiveContext {
 		// 系统消息出现/消失会让「头部之后那一格」变位置：重新算格子，不一致就重锚。
 		if (pinned && session.retained !== undefined && session.retained.anchorIndex !== pinnedSlot(base)) reset();
 
-		// 任何比锚点更早的改写（压缩、中间消息被编辑、过滤变化）都会破坏前缀。
-		if (session.baseSnapshots.length > base.length) reset();
-		else {
-			for (let i = 0; i < session.baseSnapshots.length; i++) {
-				if (!unchanged(session.baseSnapshots[i] ?? null, base[i])) {
-					reset();
-					break;
+		// 仅校验 `0 .. anchorIndex - 1` 的历史前缀：锚点之后的消息改写不会破坏锚点前缓存，
+		// 若强行连带重置锚点反而会放大缓存失效范围。
+		if (session.retained !== undefined) {
+			const prefixLen = session.retained.anchorIndex;
+			if (base.length < prefixLen || session.baseSnapshots.length < prefixLen) {
+				reset();
+			} else {
+				for (let i = 0; i < prefixLen; i++) {
+					if (!unchanged(session.baseSnapshots[i] ?? null, base[i])) {
+						reset();
+						break;
+					}
 				}
 			}
 		}
@@ -426,9 +444,9 @@ export class LiveContext {
 
 		// 兼容第三方透明压缩插件（如 billion-context）：
 		// - Signal 1/2（显式 compress 结果或 [ACP] 标记）：当轮本就重建前缀，立刻免费搭便车重锚；
-		// - Signal 3（仅事后观测到 prompt token 骤降，如 bili_auto_fold）：降级为 lazyDirty，避免滞后 1 轮二次打穿缓存。
+		// - Signal 3（事后观测到 prompt token 骤降）：锚点落入较旧折叠区间立刻重锚，在近尾则降级为 lazyDirty。
 		if (session.retained !== undefined) {
-			const scanStart = Math.max(prevBaseLen, session.retained.anchorIndex);
+			const scanStart = Math.max(prevScannedLen, session.retained.anchorIndex);
 			const compressionSignal = detectExternalCompression(base, scanStart, session.retained);
 			if (compressionSignal === "immediate") {
 				reset();
@@ -441,10 +459,10 @@ export class LiveContext {
 			}
 		}
 
-		// 慢变 lazyScope 搭便车重锚与 33 轮兜底：
+		// 慢变 lazyScope 搭便车重锚与 12 轮兜底：
 		// - 未变脏时保持原地冻结；
 		// - 变脏后优先等压缩 / TTL 自然过期（免费搭便车）或强一致 scope 变更顺带刷新；
-		// - 若连续 lazyReanchorTurns（默认 33）次请求仍未搭上便车，则主动重锚 1 次。
+		// - 若连续 lazyReanchorTurns（默认 12）次请求仍未搭上便车，则主动重锚 1 次。
 		const nextLazyScope = fresh.lazyScope ?? "";
 		if (session.retained !== undefined) {
 			if (nextLazyScope !== session.retained.lazyScope) {
@@ -472,13 +490,14 @@ export class LiveContext {
 			}
 		}
 
-		// 在全部 reset() 判据之后补齐快照，确保重锚后下一轮不会重复扫描已触发压缩的旧消息。
-		const snapshots = session.baseSnapshots;
-		for (let i = snapshots.length; i < base.length; i++) snapshots.push(snapshotMessage(base[i]));
-
+		session.scannedBaseLen = base.length;
 		session.lastReanchored = hadRetained && session.retained === undefined;
 		if (session.retained === undefined) {
 			const slot = pinned ? pinnedSlot(base) : base.length;
+			// 仅对锚点之前的前缀建立快照（`0 .. slot - 1`），不为锚点之后的后续轮消息做无谓全量快照。
+			const snapshots: Snapshot[] = [];
+			for (let i = 0; i < slot; i++) snapshots.push(snapshotMessage(base[i]));
+			session.baseSnapshots = snapshots;
 			session.retained = {
 				anchorIndex: slot,
 				anchorSnapshot: slot === 0 ? null : (snapshots[slot - 1] ?? null),

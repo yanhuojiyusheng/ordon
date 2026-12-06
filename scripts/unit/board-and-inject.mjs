@@ -751,6 +751,70 @@ await check("缓存优化：Boss 进模式即同步 codemode 且经结构化 sec
 	assert(legacy?.systemPrompt === "BASE\n\n<steward-boss>\nBOSS RULES\n</steward-boss>", "旧宿主回退形状应保持兼容");
 });
 
+await check("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGENTS.md 路径稳定化、前缀比对仅限 anchorIndex 之前", async () => {
+	const { LiveContext: RetentionLiveContext } = await load("extension/retention.js");
+	const {
+		inferWorktreeProjectRoot,
+		projectRootFromStewardRoot,
+		stabilizeMemberSystemPromptOptions,
+	} = await load("rack/member-cwd.js");
+
+	// 1) 真 LRU：满载时淘汰最久未用会话，保留高频活跃会话的锚点不误重锚。
+	const lru = new RetentionLiveContext({ maxTrackedSessions: 2 });
+	lru.apply("hot", [msg(1)], { state: "HOT-1", scope: "s" });
+	lru.apply("cold", [msg(1)], { state: "COLD-1", scope: "s" });
+	// 再次访问 hot 刷新 LRU 顺位，再引入 new 应淘汰 cold 而非 hot。
+	lru.apply("hot", [msg(1), msg(2)], { state: "HOT-1", scope: "s" });
+	lru.apply("new", [msg(1)], { state: "NEW-1", scope: "s" });
+	const hotOut = lru.apply("hot", [msg(1), msg(2), msg(3)], { state: "HOT-1", scope: "s" });
+	assert(hotOut[1]?.content === "HOT-1" && lru.didReanchor("hot") === false, "高频活跃会话 hot 不得被 LRU 驱逐");
+	const coldOut = lru.apply("cold", [msg(1), msg(2)], { state: "COLD-2", scope: "s" });
+	assert(coldOut.at(-1)?.content === "COLD-2", "被淘汰的 cold 重新进入时冷锚到尾部");
+
+	// 2) 大上限（rackSize > 8 场景）：12 个并发会话互不驱逐。
+	const bigPool = new RetentionLiveContext({ maxTrackedSessions: 128 });
+	for (let i = 0; i < 12; i++) {
+		bigPool.apply(`m${i}`, [msg(1)], { state: `S-${i}`, scope: "s" });
+	}
+	for (let i = 0; i < 12; i++) {
+		const out = bigPool.apply(`m${i}`, [msg(1), msg(2)], { state: `S-${i}`, scope: "s" });
+		assert(out[1]?.content === `S-${i}` && bigPool.didReanchor(`m${i}`) === false, `第 ${i} 个成员不应被驱逐重锚`);
+	}
+
+	// 3) 主仓未跟踪 AGENTS.md 在 worktree 里命中祖先路径时，仍归一化为相对路径 "AGENTS.md"，不击穿系统提示词缓存。
+	assert(projectRootFromStewardRoot("/repo/.pi/steward") === "/repo", "默认团队 stewardRoot 应推导回 /repo");
+	assert(projectRootFromStewardRoot("/repo/.pi/steward/teams/alpha") === "/repo", "命名团队 stewardRoot 应推导回 /repo");
+	assert(inferWorktreeProjectRoot("/repo/.pi/steward/worktrees/t-1") === "/repo", "默认团队 worktree 应反推 /repo");
+	assert(inferWorktreeProjectRoot("/repo/.pi/steward/teams/alpha/worktrees/t-1") === "/repo", "命名团队 worktree 应反推 /repo");
+	const wtOpts = {
+		cwd: "/repo/.pi/steward/worktrees/t-1",
+		contextFiles: [
+			{ path: "/repo/AGENTS.md", content: "# untracked repo rules" },
+			{ path: "/home/user/.pi/agent/AGENTS.md", content: "# global rules" },
+		],
+		skills: [{ filePath: "/repo/.pi/skills/demo/SKILL.md" }],
+	};
+	stabilizeMemberSystemPromptOptions(wtOpts, wtOpts.cwd, "/repo");
+	assert(wtOpts.contextFiles[0].path === "AGENTS.md", `未跟踪主仓 AGENTS.md 在 worktree 下必须保持相对路径：${wtOpts.contextFiles[0].path}`);
+	assert(wtOpts.contextFiles[1].path === "/home/user/.pi/agent/AGENTS.md", "全局 ~/.pi 路径仍应保持绝对路径");
+	assert(wtOpts.skills[0].filePath === ".pi/skills/demo/SKILL.md", `主仓未跟踪 skill 路径也应保持相对路径：${wtOpts.skills[0].filePath}`);
+
+	// 4) 前缀比对仅限 0 .. anchorIndex - 1：锚点之后消息的改动不触发无谓重锚；锚点之前消息改动仍触发重锚。
+	const narrow = new RetentionLiveContext();
+	narrow.apply("n", [msg(1), msg(2)], { state: "A1", scope: "s" });
+	// 锚点落在 index 2；新增 index 2 的 msg(3)
+	const t2 = narrow.apply("n", [msg(1), msg(2), msg(3)], { state: "A1", scope: "s" });
+	assert(t2[2]?.content === "A1" && narrow.didReanchor("n") === false, "首次新增后续消息应冻结在 index 2");
+	// 修改 index 2（锚点之后）的 msg(3) 内容：不得重置锚点！
+	const mutatedAfter = [msg(1), msg(2), { id: 3, role: "user", content: "mutated-after-anchor" }];
+	const t3 = narrow.apply("n", mutatedAfter, { state: "A2", scope: "s" });
+	assert(t3[2]?.content === "A1" && narrow.didReanchor("n") === false, "修改 anchorIndex 之后的消息不应放大重锚范围");
+	// 修改 index 0（锚点之前）的 msg(1) 内容：真正破坏了前缀缓存，必须触发重锚！
+	const mutatedBefore = [{ id: 1, role: "user", content: "mutated-before-anchor" }, msg(2), mutatedAfter[2]];
+	const t4 = narrow.apply("n", mutatedBefore, { state: "A3", scope: "s" });
+	assert(t4.at(-1)?.content === "A3" && narrow.didReanchor("n") === true, "修改 anchorIndex 之前的消息必须触发重锚");
+});
+
 await check("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化不破坏 scope 与跨轮缓存前缀", async () => {
 	const { buildMemberState } = await load("workflow/inject.js");
 	const team = {

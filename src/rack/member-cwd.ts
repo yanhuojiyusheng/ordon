@@ -31,30 +31,65 @@ export function toRelativeIfInside(filePath: string, baseDir: string): string {
 	return rel.replace(/\\/g, "/");
 }
 
+/** 从 steward 状态目录（`.pi/steward[/teams/<name>]` 或 `.steward`）推导主项目根目录。 */
+export function projectRootFromStewardRoot(stewardRoot: string | undefined): string | undefined {
+	const raw = stewardRoot?.trim();
+	if (!raw) return undefined;
+	const normalized = resolve(raw).replace(/\\/g, "/");
+	const match = /^(.*?)\/(?:\.pi\/steward|\.steward)(?:\/|$)/.exec(normalized);
+	if (!match) return undefined;
+	return match[1] || "/";
+}
+
+/** 从 worktree 工作目录（`<root>/.pi/steward/.../worktrees/<id>`）反推主项目根目录。 */
+export function inferWorktreeProjectRoot(cwd: string | undefined): string | undefined {
+	const raw = cwd?.trim();
+	if (!raw) return undefined;
+	const normalized = resolve(raw).replace(/\\/g, "/");
+	const match = /^(.*?)\/(?:\.pi\/steward|\.steward)(?:\/teams\/[^/]+)?\/worktrees\/[^/]+(?:\/|$)/.exec(normalized);
+	if (!match) return undefined;
+	return match[1] || "/";
+}
+
 /**
  * 在 `before_agent_start` 中将系统提示词里随 worktree 变化的路径稳定化：
  * - `options.cwd` 置为固定空串，防止 `diffSystemPromptSections` 在切换目录时向 `.jsonl` 追加 `role: "system"` 补丁；
- * - `contextFiles[].path` 与 `skills[].filePath` 若位于当前 `cwd` 下则转为相对路径（内容仍读当前 worktree 最新版）。
+ * - `contextFiles[].path` 与 `skills[].filePath` 若位于当前 `cwd` 下则转为相对路径；
+ *   若因主仓存在未跟踪 `AGENTS.md` 而在 worktree 中命中了主仓祖先文件，则回退按 `projectRoot` 转为相同相对路径，
+ *   避免主目录（`AGENTS.md`）与 worktree（`/repo/AGENTS.md`）间路径跳变击穿系统提示词缓存。
  */
 export function stabilizeMemberSystemPromptOptions(
 	options: MutableMemberSystemPromptOptions | undefined,
 	fallbackCwd?: string,
+	projectRoot?: string,
 ): void {
 	if (!options) return;
 	const baseDir = (fallbackCwd || options.cwd || "").trim();
+	const rootDir = (projectRoot || inferWorktreeProjectRoot(baseDir) || "").trim();
 	options.cwd = "";
-	if (!baseDir) return;
+	if (!baseDir && !rootDir) return;
+	const normalizePath = (filePath: string): string => {
+		if (baseDir) {
+			const relToCwd = toRelativeIfInside(filePath, baseDir);
+			if (relToCwd !== filePath) return relToCwd;
+		}
+		if (rootDir) {
+			const relToRoot = toRelativeIfInside(filePath, rootDir);
+			if (relToRoot !== filePath) return relToRoot;
+		}
+		return filePath;
+	};
 	if (Array.isArray(options.contextFiles)) {
 		for (const file of options.contextFiles) {
 			if (typeof file?.path === "string") {
-				file.path = toRelativeIfInside(file.path, baseDir);
+				file.path = normalizePath(file.path);
 			}
 		}
 	}
 	if (Array.isArray(options.skills)) {
 		for (const skill of options.skills) {
 			if (typeof skill?.filePath === "string") {
-				skill.filePath = toRelativeIfInside(skill.filePath, baseDir);
+				skill.filePath = normalizePath(skill.filePath);
 			}
 		}
 	}
