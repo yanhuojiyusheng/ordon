@@ -581,3 +581,42 @@ await check("rack-routing：盘中崩溃（crash:true）自动自愈重跑 1 次
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃日志而非静默吞掉", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { rackSpawnEnv } = await load("rack/host.js");
+	const registerSteward = (await load("extension/steward.js")).default;
+
+	// 1) rackSpawnEnv 自动注入 PI_STEWARD_IN_RACK=1，扩展入口据此早退不递归注册
+	const env = rackSpawnEnv(6, {});
+	assert(env.PI_STEWARD_IN_RACK === "1", `rackSpawnEnv 必须注入 PI_STEWARD_IN_RACK=1：${JSON.stringify(env)}`);
+	const prev = process.env.PI_STEWARD_IN_RACK;
+	let registered = 0;
+	process.env.PI_STEWARD_IN_RACK = "1";
+	try {
+		registerSteward({
+			registerCommand: () => { registered += 1; },
+			registerTool: () => { registered += 1; },
+			on: () => { registered += 1; },
+		});
+	} finally {
+		if (prev === undefined) delete process.env.PI_STEWARD_IN_RACK;
+		else process.env.PI_STEWARD_IN_RACK = prev;
+	}
+	assert(registered === 0, `PI_STEWARD_IN_RACK=1 时扩展不得递归注册任何命令/工具/钩子，实际 ${registered}`);
+
+	// 2) RackProcess 收到破损协议帧时必须写入 rack-protocol-corrupt 崩溃日志，不再静默吞掉
+	const scope = crashScope();
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-corrupt-"));
+	markManagedTempDir(dir);
+	const rack = new RackProcess("rack-corrupt", dir);
+	try {
+		rack.handleLine("not-valid-json-from-rogue-extension");
+		const entries = scope.entries("rack-protocol-corrupt");
+		assert(entries.length === 1 && readFileSync(scope.file, "utf8").includes("not-valid-json"), `破损帧应记入崩溃日志：${JSON.stringify(entries)}`);
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+		scope.restore();
+	}
+});

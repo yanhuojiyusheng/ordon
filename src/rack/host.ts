@@ -169,14 +169,15 @@ function typeScriptUnsupportedEvidence(stderr: string, exitCode: number | null |
  */
 export function rackSpawnEnv(rackSize: number, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const existing = baseEnv.PI_CODEMODE_MAX_WORKERS;
-	if (existing !== undefined) {
-		const parsed = Number(existing);
-		if (Number.isInteger(parsed) && parsed > 0) return { ...baseEnv };
-	}
-	const workers = Math.max(2, Math.floor(Number.isFinite(rackSize) ? rackSize : 6));
+	const parsed = existing !== undefined ? Number(existing) : Number.NaN;
+	const workers = Number.isInteger(parsed) && parsed > 0
+		? parsed
+		: Math.max(2, Math.floor(Number.isFinite(rackSize) ? rackSize : 6));
 	return {
 		...baseEnv,
 		PI_CODEMODE_MAX_WORKERS: String(workers),
+		// 防止 rack 子进程加载用户全局扩展时递归再次加载 pi-steward 自身。
+		PI_STEWARD_IN_RACK: "1",
 	};
 }
 
@@ -760,11 +761,24 @@ export class RackProcess {
 		}
 	}
 
+	private corruptFrameLogCount = 0;
+
 	private handleLine(line: string): void {
 		let frame: Record<string, unknown>;
 		try {
 			frame = JSON.parse(line) as Record<string, unknown>;
-		} catch {
+		} catch (error) {
+			if (this.corruptFrameLogCount < 5) {
+				this.corruptFrameLogCount += 1;
+				appendCrashLog({
+					source: "rack-protocol-corrupt",
+					cwd: this.cwd,
+					rack: this.name,
+					members: [...this.assigned],
+					summary: `rack ${this.name} 收到无法解析的协议帧（${(error as Error).message}）`,
+					detail: line.slice(0, 400),
+				});
+			}
 			return;
 		}
 		if (frame.type === "reply") {

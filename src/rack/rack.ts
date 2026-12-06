@@ -34,6 +34,12 @@ import { DatabaseSync } from "node:sqlite";
 
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
+
+// 在任何用户全局扩展加载之前接管 `process.stdout.write`：
+// 私有 `writeProtocolLine` 独占 JSONL 协议通道，其余第三方扩展的 `console.log` / `stdout.write`
+// 统一重定向至 `stderr`，从根源杜绝杂音输出损毁协议帧。
+const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
 import { createMemberTools } from "../tools/member/index.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
@@ -260,7 +266,7 @@ function getSharedModelRuntime(agentDir: string): Promise<ModelRuntime> {
 function send(message: unknown): boolean {
 	if (inputClosed) return false;
 	try {
-		process.stdout.write(`${JSON.stringify(message)}\n`);
+		rawStdoutWrite(`${JSON.stringify(message)}\n`);
 		return true;
 	} catch {
 		return false;
@@ -591,6 +597,7 @@ async function openMemberSession(
 	const modelRuntime = await getSharedModelRuntime(agentDir);
 	let resolvedModel: ReturnType<ModelRuntime["getModels"]>[number] | undefined;
 	let resolvedThinking = explicitThinking;
+	let pendingModelWarning: string | undefined;
 	if (modelSpec) {
 		const resolved = resolveConfiguredModel(
 			modelSpec,
@@ -600,13 +607,7 @@ async function openMemberSession(
 		);
 		resolvedModel = resolved.model;
 		resolvedThinking = resolved.thinkingLevel;
-		if (resolved.warning) {
-			send({
-				type: "event",
-				name,
-				event: { kind: "log", generation, level: "warning", text: `${codename}(${name}) ${resolved.warning}` },
-			});
-		}
+		pendingModelWarning = resolved.warning;
 	}
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";
@@ -702,6 +703,30 @@ async function openMemberSession(
 				send({ type: "event", name, event: { kind: "log", text: `扩展出错（${error.event}）：${error.error}` } });
 			},
 		});
+		// 若配置的 modelSpec 来自扩展注册的自定义 provider，`bindExtensions()` 后 provider 才入册：
+		// 此处再尝试解析一次并切换，仅在二次解析仍未命中时发出告警。
+		if (modelSpec && !resolvedModel) {
+			const retryResolved = resolveConfiguredModel(
+				modelSpec,
+				explicitThinking,
+				modelRuntime.getModels(),
+				(provider) => modelRuntime.hasConfiguredAuth(provider),
+			);
+			if (retryResolved.model) {
+				await session.setModel(retryResolved.model);
+				if (retryResolved.thinkingLevel) session.setThinkingLevel(retryResolved.thinkingLevel);
+				pendingModelWarning = retryResolved.warning;
+			} else if (retryResolved.warning) {
+				pendingModelWarning = retryResolved.warning;
+			}
+		}
+		if (pendingModelWarning) {
+			send({
+				type: "event",
+				name,
+				event: { kind: "log", generation, level: "warning", text: `${codename}(${name}) ${pendingModelWarning}` },
+			});
+		}
 		// 名字进 session_info，供外部观测区分同名成员的代次。
 		session.setSessionName(`${codename}#${generation}`);
 	} catch (error) {
@@ -861,6 +886,19 @@ function closeSessions(): Promise<void> {
 			entry.checkout?.db.close();
 		}
 		sessions.clear();
+		if (cachedModelRuntime) {
+			try {
+				const mr = await cachedModelRuntime.promise;
+				if (typeof mr.settleCredentialWrites === "function") {
+					await Promise.race([
+						mr.settleCredentialWrites(),
+						new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+					]);
+				}
+			} catch {
+				// 凭证刷盘异常不阻断子进程退出。
+			}
+		}
 	});
 	return closingSessions;
 }
@@ -915,14 +953,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && (entry.wait || (streaming && entry.inflight.size))) {
-					// 回执和追问留在同一任务内，不占新的用户消息区间。
-					void submitCustomMessage(
+					// 回执和追问留在同一任务内，不占新的用户消息区间；必须等入队确认后再回复，
+					// 失败时经外层 catch 返回 ok:false，确保前台 `.catch(() => toHandover)` 兜底生效、不静默丢消息。
+					await submitCustomMessage(
 						entry,
 						{ customType: "steward-receipt", content: String(cmd.text ?? ""), display: true },
 						{ triggerTurn: true, deliverAs: streaming ?? "followUp" },
-					).catch((error: Error) => {
-						send({ type: "event", name, event: { kind: "log", generation: entry.generation, text: error.message } });
-					});
+					);
 					reply(id, true, { disposition: wasBusy ? "queued" : "started" });
 					return;
 				}
