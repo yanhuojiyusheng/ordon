@@ -1982,9 +1982,13 @@ export class StewardRuntime {
 					if (target && (target === "boss" || this.team.members[target])) targets.add(target);
 				}
 			}
-			for (const job of this.pending.values()) {
-				const jobOwner = job.assigner || "boss";
-				if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
+			// 显式 wait(all) 已声明等待范围：只按屏障目标建等待边，未选中的在途工单不得并入死锁判断，
+			// 否则「等待 w2」会被误读成「同时在等 m1」，与 m1 的回话边拼成假环提前打破屏障。
+			if (targets.size === 0) {
+				for (const job of this.pending.values()) {
+					const jobOwner = job.assigner || "boss";
+					if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
+				}
 			}
 			const replyTargets = this.awaitingReplyTargets.get(owner);
 			if (replyTargets) {

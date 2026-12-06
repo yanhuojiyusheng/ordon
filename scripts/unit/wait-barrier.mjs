@@ -753,6 +753,67 @@ await check("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对
 	}
 });
 
+await check("汇聚屏障范围回归：未选中的在途工单不得制造 boss 假死锁", async () => {
+	const f = makeRuntime("barrier-scope");
+	try {
+		// boss 同时有派给 m1 的在途工单与派给 w2 的独立任务，但只显式 wait(all) w2。
+		f.openGate("m1");
+		await f.runtime.talk("m1", "统筹方案");
+		f.openGate("w2");
+		const w2Task = await f.runtime.talk("w2", "独立可完成的任务");
+		const armed = f.runtime.armWaitBarrier("boss", { tasks: [w2Task.taskId], mode: "all" });
+		assert(
+			armed.armed && armed.tracking.length === 1 && armed.tracking[0] === w2Task.taskId,
+			`屏障只应跟踪 w2：${JSON.stringify(armed)}`,
+		);
+
+		// m1 向 boss 发 talk 后进 waiting；boss 也 waiting。m1 工单不在屏障范围内，不得与回话边拼成环。
+		await f.runtime.sendTalk("m1", "boss", "需要你拍板接口方向");
+		f.bossMsgs.length = 0;
+		f.emit("m1", { kind: "waiting", generation: 1 });
+		f.runtime.setBossState("waiting");
+		assert(f.bossMsgs.length === 0, `不得因未选工单与 m1 回话边误报死锁：${JSON.stringify(f.bossMsgs)}`);
+		assert(f.barrier("boss")?.remaining === 1, `屏障应仍在途等 w2：${JSON.stringify(f.barrier("boss"))}`);
+
+		// w2 正常完工：仍按屏障范围交付，m1 未结工单不影响本批收口。
+		f.emit("w2", done(w2Task.taskId, "结论：w2 已完工"));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert(!f.barrier("boss"), "w2 完工后屏障应释放");
+		assert(
+			f.bossMsgs.length === 1 && f.bossMsgs[0].delivery === "queue" && f.bossMsgs[0].text.includes("w2 已完工"),
+			`w2 完工应按屏障批量交付 boss：${JSON.stringify(f.bossMsgs)}`,
+		);
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+await check("汇聚屏障范围回归：屏障内真循环等待仍唤醒", async () => {
+	const f = makeRuntime("barrier-cycle");
+	try {
+		f.openGate("m1");
+		const m1Task = await f.runtime.talk("m1", "统筹方案");
+		const armed = f.runtime.armWaitBarrier("boss", { tasks: [m1Task.taskId], mode: "all" });
+		assert(armed.armed && armed.tracking.length === 1, `屏障应跟踪 m1：${JSON.stringify(armed)}`);
+
+		// m1 向 boss 发 talk 后进 waiting；boss wait(all) m1 构成真环，必须立刻打破。
+		const talk = await f.runtime.sendTalk("m1", "boss", "需要你确认验收口径");
+		assert(talk.ok, `前置：m1 应能向 boss 发 talk：${JSON.stringify(talk)}`);
+		f.bossMsgs.length = 0;
+		f.emit("m1", { kind: "waiting", generation: 1 });
+		f.runtime.setBossState("waiting");
+		assert(
+			f.bossMsgs.length === 1 && f.bossMsgs[0].delivery === "steer" && f.bossMsgs[0].text.includes("死锁告警") && f.bossMsgs[0].text.includes("阿管"),
+			`屏障范围内的真互等必须立刻唤醒 boss：${JSON.stringify(f.bossMsgs)}`,
+		);
+		assert(!f.barrier("boss"), "打破死锁时应释放屏障");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
 await check("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、显式 queue 满 5 条不转 steer、agent_settled 刷缓冲清屏障复位 idle", async () => {
 	const { load, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule, stewardPaths } = await import("./lib/context.mjs");
 	const dir = mkdtempSync(join(tmpdir(), "steward-urgent-queue-"));
