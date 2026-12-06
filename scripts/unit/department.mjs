@@ -593,3 +593,89 @@ await check("多级权限与汇报路由：部长硬拦跨级与跨分支、二�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("两级可见与汇报链：boss 与各级部长向下只看两级、底层员工看完整直线上级链且外部门不可见、get_task 同步裁剪", async () => {
+	const deptMod = await load("team/department.js");
+	const { bossVisibleMembers, buildMemberState, buildStewardState } = await load("workflow/inject.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-vis-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "direct1", codename: "小直", role: "worker", department: "" },
+			{ name: "l1a", codename: "林舟", role: "worker", department: "" },
+			{ name: "l1b", codename: "周宁", role: "worker", department: "" },
+			{ name: "l2a1", codename: "陈屿", role: "worker", department: "" },
+			{ name: "l2a2", codename: "唐溪", role: "worker", department: "" },
+			{ name: "l2b1", codename: "顾青", role: "worker", department: "" },
+			{ name: "w_l1", codename: "小陆", role: "worker", department: "" },
+			{ name: "w_leaf1", codename: "阿岩", role: "worker", department: "" },
+			{ name: "w_leaf2", codename: "何明", role: "worker", department: "" },
+			{ name: "w_qa_leaf", codename: "沈砚", role: "worker", department: "" },
+		]);
+		const eng = deptMod.createDepartment(team, paths, { name: "eng", manager: "l1a" });
+		deptMod.createDepartment(team, paths, { name: "qa", manager: "l1b" });
+		deptMod.moveInto(team, eng, team.members.w_l1);
+		const cache = deptMod.createDepartment(team, paths, { name: "cache", manager: "l2a1", parent: "eng" });
+		deptMod.createDepartment(team, paths, { name: "runtime", manager: "l2a2", parent: "eng" });
+		const e2e = deptMod.createDepartment(team, paths, { name: "e2e", manager: "l2b1", parent: "qa" });
+		deptMod.moveInto(team, cache, team.members.w_leaf1);
+		deptMod.moveInto(team, cache, team.members.w_leaf2);
+		deptMod.moveInto(team, e2e, team.members.w_qa_leaf);
+		saveTeam(paths, team);
+
+		// 1) Boss 视角：看到直属（小直 + 林舟/eng + 周宁/qa）与第二级（小陆 + 陈屿/cache + 唐溪/runtime + 顾青/e2e），
+		//    看不到第三级底层员工（阿岩、何明、沈砚）！
+		const bossVis = bossVisibleMembers(team).allVisible.map((m) => m.name).sort();
+		assert(
+			bossVis.join(",") === "direct1,l1a,l1b,l2a1,l2a2,l2b1,w_l1",
+			`boss 可见名单应仅含两级（不含三级底层员工）：${bossVis.join(",")}`,
+		);
+		const bossState = buildStewardState({ team, statuses: [], task: "多级部门验收" });
+		assert(bossState.state.includes("直属（优先派活）") && bossState.state.includes("林舟(manager)/eng"), `boss [TEAM] 应突出直属优先：\n${bossState.state}`);
+		assert(bossState.state.includes("陈屿(manager)/cache") && bossState.state.includes("小陆(worker)"), `boss [TEAM] 应含第二级：\n${bossState.state}`);
+		assert(!bossState.state.includes("阿岩") && !bossState.state.includes("何明") && !bossState.state.includes("沈砚"), `boss [TEAM] 不得暴露第三级底层员工：\n${bossState.state}`);
+
+		// 2) 一级部长（林舟/eng）：看 boss + 本部直属（小陆 + 陈屿/cache + 唐溪/runtime）+ 二级下级（阿岩、何明）+ 兄弟一级部长（周宁/qa）；看不到 qa 下级（顾青、沈砚）
+		const l1State = buildMemberState({ member: team.members.l1a, team, statuses: [], tasks: [], bossState: "idle" }).state;
+		assert(l1State.includes("eng直属（优先派活）") && l1State.includes("陈屿(manager)/cache") && l1State.includes("小陆(worker)"), `一级部长应见直属：\n${l1State}`);
+		assert(l1State.includes("cache下级") && l1State.includes("阿岩(worker)") && l1State.includes("何明(worker)"), `一级部长应见二级子部员工：\n${l1State}`);
+		assert(l1State.includes("周宁(manager)/qa"), `一级部长应见兄弟一级部长：\n${l1State}`);
+		assert(!l1State.includes("顾青") && !l1State.includes("沈砚") && !l1State.includes("小直"), `一级部长不得见外部门子部与直属：\n${l1State}`);
+
+		// 3) 二级部长（陈屿/cache）：汇报链 林舟 → boss + 本子部员工（阿岩、何明）+ 同父兄弟二级部长（唐溪/runtime）；看不到周宁/顾青/沈砚/小陆
+		const l2State = buildMemberState({ member: team.members.l2a1, team, statuses: [], tasks: [], bossState: "idle" }).state;
+		assert(l2State.includes("汇报链: 林舟(manager)/eng → boss"), `二级部长应显示直线上级链：\n${l2State}`);
+		assert(l2State.includes("阿岩(worker)") && l2State.includes("何明(worker)"), `二级部长应见本子部员工：\n${l2State}`);
+		assert(l2State.includes("同级兄弟部长") && l2State.includes("唐溪(manager)/runtime"), `二级部长应见同父兄弟部长：\n${l2State}`);
+		assert(!l2State.includes("顾青") && !l2State.includes("周宁") && !l2State.includes("沈砚"), `二级部长不得跨分支见外部门：\n${l2State}`);
+
+		// 4) 底层员工（阿岩/cache）：汇报链 陈屿/cache → 林舟/eng → boss + 本子部同事（何明）；看不到唐溪/周宁/顾青/小陆/小直
+		const leafState = buildMemberState({ member: team.members.w_leaf1, team, statuses: [], tasks: [], bossState: "idle" }).state;
+		assert(leafState.includes("汇报链: 陈屿(manager)/cache → 林舟(manager)/eng → boss"), `底层员工应见完整直线上级链：\n${leafState}`);
+		assert(leafState.includes("何明(worker)"), `底层员工应见本部门同级同事：\n${leafState}`);
+		assert(
+			!leafState.includes("唐溪") && !leafState.includes("周宁") && !leafState.includes("顾青") && !leafState.includes("小陆") && !leafState.includes("小直"),
+			`底层员工不得见其他部门或跨级非直系成员：\n${leafState}`,
+		);
+
+		// 5) get_task() 概览对 boss 同样按两级裁剪，显式传 taskId 仍可兜底查看底层任务
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.runTask = async () => new Promise(() => {});
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+		try {
+			const leafTask = await rt.createTask("w_leaf1", "底层子任务", "l2a1");
+			const overview = rt.getTaskText();
+			assert(!overview.includes("阿岩") && !overview.includes(leafTask.taskId), `boss get_task() 概览应隐藏三级底层成员工单：\n${overview}`);
+			const explicit = rt.getTaskText({ taskId: leafTask.taskId });
+			assert(explicit.includes(leafTask.taskId) && explicit.includes("底层子任务"), `boss 按 taskId 查询仍可兜底查看底层工单：\n${explicit}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

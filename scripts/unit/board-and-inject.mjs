@@ -266,7 +266,10 @@ await check("注入：有人有任务时只列稳定编制，不含实时工具�
 	const block = built.state;
 	assert(block.startsWith("[STEWARD ACTIVE team=2 tasks=1]"), `头行应只含慢变标记：${block.slice(0, 80)}`);
 	assert(!block.includes("running="), `头行不应带高频 running= 计数：${block}`);
-	assert(block.includes("docs: 老周(manager) · 阿岩(worker)") && !block.includes("阿岩(w1)"), `TEAM 行应按部门稳定列出姓名+角色（部长在前）：${block}`);
+	assert(
+		block.includes("直属（优先派活）: 老周(manager)/docs") && block.includes("docs下级: 阿岩(worker)") && !block.includes("阿岩(w1)"),
+		`TEAM 行应按直属优先 + 两级编制稳定列出姓名+角色：${block}`,
+	);
 	assert(!block.includes("正在 edit") && !block.includes("README.md"), `注入块不该含实时工具名或参数：${block}`);
 	assert(!block.includes("t-1(") && !block.includes("running"), `TEAM 行不应带实时忙闲与任务摘要：${block}`);
 	assert(block.includes("[BOARD]") && !block.includes("<board>"), "纯 [BOARD] 分段，无 XML 套娃");

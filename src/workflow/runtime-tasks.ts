@@ -9,7 +9,7 @@ import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import { extractTaskGoal, findFileOverlaps, mergeTaskBrief, toStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { buildSharedFact, recordFact } from "./facts.js";
-import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
+import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
 import { appendTaskHistory } from "./task-history.js";
 import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
@@ -1341,7 +1341,15 @@ export class TaskController {
 
 		const allRecords = [...this.host.assignedTasks.values()];
 		const bossRecords = allRecords.filter((rec) => rec.target === "boss");
-		const memberRecords = allRecords.filter((rec) => rec.target !== "boss");
+		const visibleBossMemberNames = new Set(bossVisibleMembers(this.host.team).allVisible.map((m) => m.name));
+		// boss 概览仅展示两级可见成员的工单与状态（以及 boss 亲自派出的工单），第三级底层执行细节保持透明；
+		// 显式按 taskId 查询（上方分支）不受限制，保障 boss 验收合并任意 worktree。
+		const memberRecords = allRecords.filter(
+			(rec) => rec.target !== "boss" && (visibleBossMemberNames.has(rec.target) || rec.assigner === "boss"),
+		);
+		const visiblePlanRecords = allRecords.filter(
+			(rec) => rec.target === "boss" || visibleBossMemberNames.has(rec.target) || rec.assigner === "boss",
+		);
 		const rawGoal = this.host.planState.task?.trim();
 		const section = options.section ?? "assigned";
 		const parts: string[] = [];
@@ -1351,7 +1359,7 @@ export class TaskController {
 		}
 
 		if (section === "all" || section === "plan") {
-			const withPlan = allRecords.filter((rec) => rec.plan && rec.plan.steps.length > 0);
+			const withPlan = visiblePlanRecords.filter((rec) => rec.plan && rec.plan.steps.length > 0);
 			if (withPlan.length === 0) {
 				if (rawGoal && bossRecords.length === 0) {
 					parts.push(`[GOAL]\n${rawGoal}\n\n[ACTIVE PLANS]\n当前暂无登记中的执行计划（plan）。`);
@@ -1384,7 +1392,7 @@ export class TaskController {
 				}
 				parts.push(bossLines.join("\n"));
 			}
-			const members = Object.values(this.host.team.members);
+			const members = bossVisibleMembers(this.host.team).allVisible;
 			if (members.length > 0) {
 				const byStatus = new Map(this.host.tracker.all().map((s) => [s.name, s]));
 				const pendingByMember = new Map<string, string[]>();
