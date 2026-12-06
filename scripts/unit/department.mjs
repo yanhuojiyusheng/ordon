@@ -1414,7 +1414,13 @@ await check("P1 回归：跨部调任部长重定向回执、换任抽取 follow
 		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const inserts = [];
 		const rebound = [];
+		const boundUps = [];
 		try {
+			const originalBindRole = rt.pool.bindRole.bind(rt.pool);
+			rt.pool.bindRole = (name, role, prompt, identity) => {
+				boundUps.push({ name, up: identity?.up });
+				originalBindRole(name, role, prompt, identity);
+			};
 			rt.pool.insert = async (who, text) => {
 				inserts.push({ who, text });
 			};
@@ -1477,6 +1483,8 @@ await check("P1 回归：跨部调任部长重定向回执、换任抽取 follow
 				departmentOfVacated(loadHandover(paths), "w_a") === "dept_b",
 				`move 调离部长后应登记 dept_b 空缺：${JSON.stringify(loadHandover(paths).departments.dept_b)}`,
 			);
+			const wbBinding = boundUps.filter((entry) => entry.name === "w_b").at(-1);
+			assert(wbBinding?.up === "boss", `move 调走 dept_b 部长后 w_b 的上级绑定应刷新为 boss，实际 ${JSON.stringify(wbBinding)}`);
 		} finally {
 			rt.stop();
 		}
@@ -1646,6 +1654,225 @@ await check("P1 回归：中间单取消仍阻断祖父结单、用户直派单�
 				bossView.includes("t-l2-orphan") && bossView.includes("二级员"),
 				`L1+L2 双空缺时 boss 默认 get_task() 应可见底层代理工单与成员：${bossView}`,
 			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("部门：建部/换任腾空原部门时，留守成员与直属子部长绑定跟随（含中间空缺）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-vacate-bind-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "原部长", role: "manager", department: "src" },
+			{ name: "w1", codename: "留守一", role: "worker", department: "src" },
+			{ name: "c1", codename: "子部长一", role: "manager", department: "leaf" },
+			{ name: "m2", codename: "调任部长", role: "manager", department: "src2" },
+			{ name: "w2", codename: "留守二", role: "worker", department: "src2" },
+			{ name: "c2", codename: "子部长二", role: "manager", department: "leaf2" },
+			{ name: "w3", codename: "空缺处成员", role: "worker", department: "gap" },
+		]);
+		team.departments = [
+			{ name: "mid", manager: "", members: [] },
+			{ name: "src", parent: "mid", manager: "m1", members: ["m1", "w1", "c1"] },
+			{ name: "leaf", parent: "src", manager: "c1", members: ["c1"] },
+			{ name: "src2", parent: "mid", manager: "m2", members: ["m2", "w2", "c2"] },
+			{ name: "leaf2", parent: "src2", manager: "c2", members: ["c2"] },
+			{ name: "gap", parent: "src", manager: "", members: ["w3"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const boundUps = [];
+		const originalBindRole = rt.pool.bindRole.bind(rt.pool);
+		rt.pool.bindRole = (name, role, prompt, identity) => {
+			boundUps.push({ name, up: identity?.up });
+			originalBindRole(name, role, prompt, identity);
+		};
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		const latestUp = (name) => boundUps.filter((entry) => entry.name === name).at(-1)?.up;
+		try {
+			// 1) boss 建新部，把 src 现任部长 m1 调走：src 的留守 worker 和直属子部长都要改绑 boss。
+			const created = await rt.createDepartment("fresh", "m1");
+			assert(created.ok, `建部应成功：${created.message}`);
+			assert(latestUp("w1") === "boss", `建部调走 src 部长后 w1 的上级绑定应刷新为 boss，实际 ${latestUp("w1")}`);
+			assert(latestUp("c1") === "boss", `建部调走 src 部长后子部长 c1 的上级绑定应刷新为 boss，实际 ${latestUp("c1")}`);
+			assert(latestUp("w3") === "boss", `建部调走 src 部长后空缺子部门 gap 里 w3 的上级绑定应刷新为 boss，实际 ${latestUp("w3")}`);
+
+			// 2) boss 把 src2 现任部长 m2 补任到本就空缺的 mid：src2 留守成员、隔一级的 leaf2 子部长，
+			//    以及 mid 下面经空缺 src 代管的 leaf 子部长 c1，实际直属上级都随空缺填/腾空改变。
+			const beforeAppoint = boundUps.length;
+			const appointed = await rt.appointManager("mid", "m2");
+			assert(appointed.ok, `补任应成功：${appointed.message}`);
+			assert(loadTeam(paths).departments.find((d) => d.name === "mid").manager === "m2", "mid 部长应为 m2");
+			// w2/c2 的直属上级本来就一直是 m2（m2 只是本人换了部门），不应因这次变更重连；见下方 afterAppoint 断言。
+			assert(latestUp("c1") === "m2", `补任填上空缺 mid 后隔级子部长 c1 的上级绑定应刷新为 m2，实际 ${latestUp("c1")}`);
+			assert(latestUp("w3") === "m2", `补任填上空缺 mid 后空缺 src 下 w3 的上级绑定应刷新为 m2，实际 ${latestUp("w3")}`);
+			const afterAppoint = boundUps.slice(beforeAppoint).map((entry) => entry.name);
+			assert(!afterAppoint.includes("w2"), "w2 的直属上级仍为 m2，不应重连");
+			assert(!afterAppoint.includes("c2"), "c2 的直属上级仍为 m2，不应重连");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("部门：解散有成员的父部门时，上挂子部门的部长与普通成员绑定跟随", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dissolve-bind-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "mp", codename: "父部长", role: "manager", department: "p" },
+			{ name: "wp", codename: "父成员", role: "worker", department: "p" },
+			{ name: "mc", codename: "子部长", role: "manager", department: "c" },
+			{ name: "wc", codename: "子成员", role: "worker", department: "c" },
+			{ name: "wv", codename: "空缺子部门成员", role: "worker", department: "v" },
+		]);
+		team.departments = [
+			{ name: "p", manager: "mp", members: ["mp", "wp"] },
+			{ name: "c", parent: "p", manager: "mc", members: ["mc", "wc"] },
+			{ name: "v", parent: "p", manager: "", members: ["wv"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const bound = [];
+		const originalBindRole = rt.pool.bindRole.bind(rt.pool);
+		rt.pool.bindRole = (name, role, prompt, identity) => {
+			bound.push({ name, up: identity?.up, parentDepartment: identity?.parentDepartment });
+			originalBindRole(name, role, prompt, identity);
+		};
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		const latest = (name) => bound.filter((entry) => entry.name === name).at(-1);
+		try {
+			const beforeDissolve = bound.length;
+			const dissolved = await rt.suspendDepartment("p", "父部解散绑定回归");
+			assert(dissolved.ok, `解散应成功：${dissolved.message}`);
+			const after = loadTeam(paths);
+			assert(!after.departments.some((dept) => dept.name === "p"), "父部门 p 应已解散");
+			assert(after.departments.find((dept) => dept.name === "c")?.parent === undefined, "子部门 c 应上挂到一级");
+			assert(after.departments.find((dept) => dept.name === "v")?.parent === undefined, "子部门 v 应上挂到一级");
+
+			// 空缺子部门的普通成员 wv：up 由父部长 mp 变为 boss，parentDepartment 由 p 变为空。
+			assert(latest("wv")?.up === "boss", `解散后 wv 的上级绑定应为 boss，实际 ${JSON.stringify(latest("wv"))}`);
+			assert(latest("wv")?.parentDepartment === "", `解散后 wv 的父级绑定应为空，实际 ${JSON.stringify(latest("wv"))}`);
+			// 有部长的子部门 mc：up 由 mp 变为 boss，parentDepartment 由 p 变为空。
+			assert(latest("mc")?.up === "boss", `解散后子部长 mc 的上级绑定应为 boss，实际 ${JSON.stringify(latest("mc"))}`);
+			assert(latest("mc")?.parentDepartment === "", `解散后子部长 mc 的父级绑定应为空，实际 ${JSON.stringify(latest("mc"))}`);
+			// wc 的直属上级始终是 mc，但父部门由 p 变为一级，也必须刷新 parentDepartment 闭包。
+			const wcRebound = bound.slice(beforeDissolve).filter((entry) => entry.name === "wc").at(-1);
+			assert(wcRebound?.up === "mc", `wc 的上级应保持 mc，实际 ${JSON.stringify(wcRebound)}`);
+			assert(wcRebound?.parentDepartment === "", `wc 的父部门应刷新为空，实际 ${JSON.stringify(wcRebound)}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("部门：解散空父部门仍刷新上挂子部门的 parentDepartment 绑定", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-empty-dissolve-bind-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "mc", codename: "子部长", role: "manager", department: "c" },
+			{ name: "wc", codename: "子成员", role: "worker", department: "c" },
+			{ name: "wv", codename: "空缺子部门成员", role: "worker", department: "v" },
+		]);
+		team.departments = [
+			{ name: "e", manager: "", members: [] },
+			{ name: "c", parent: "e", manager: "mc", members: ["mc", "wc"] },
+			{ name: "v", parent: "e", manager: "", members: ["wv"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const bound = [];
+		const originalBindRole = rt.pool.bindRole.bind(rt.pool);
+		rt.pool.bindRole = (name, role, prompt, identity) => {
+			bound.push({ name, up: identity?.up, parentDepartment: identity?.parentDepartment });
+			originalBindRole(name, role, prompt, identity);
+		};
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		const latest = (name) => bound.filter((entry) => entry.name === name).at(-1);
+		try {
+			const beforeDissolve = bound.length;
+			const dissolved = await rt.suspendDepartment("e");
+			assert(dissolved.ok, `解散空父部门应成功：${dissolved.message}`);
+			const after = loadTeam(paths);
+			assert(!after.departments.some((dept) => dept.name === "e"), "空父部门 e 应已解散");
+			assert(after.departments.find((dept) => dept.name === "c")?.parent === undefined, "子部门 c 应上挂到一级");
+			assert(after.departments.find((dept) => dept.name === "v")?.parent === undefined, "子部门 v 应上挂到一级");
+			for (const name of ["mc", "wc", "wv"]) {
+				const rebound = bound.slice(beforeDissolve).filter((entry) => entry.name === name).at(-1);
+				assert(rebound?.parentDepartment === "", `解散空父部门后 ${name} 的 parentDepartment 应刷新为空，实际 ${JSON.stringify(rebound)}`);
+			}
+			assert(latest("wc")?.up === "mc", `wc 的上级应保持 mc，实际 ${JSON.stringify(latest("wc"))}`);
+			assert(latest("wv")?.up === "boss", `wv 的上级应保持 boss，实际 ${JSON.stringify(latest("wv"))}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("部门：召回原部长后留守成员（含空缺子部门普通成员）绑定跟随", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-recall-bind-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "原部长", role: "manager", department: "d" },
+			{ name: "w1", codename: "留守一", role: "worker", department: "d" },
+			{ name: "w2", codename: "留守二", role: "worker", department: "c" },
+		]);
+		team.departments = [
+			{ name: "d", manager: "m1", members: ["m1", "w1"] },
+			{ name: "c", parent: "d", manager: "", members: ["w2"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const bound = [];
+		const originalBindRole = rt.pool.bindRole.bind(rt.pool);
+		rt.pool.bindRole = (name, role, prompt, identity) => {
+			bound.push({ name, up: identity?.up });
+			originalBindRole(name, role, prompt, identity);
+		};
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		const latestUp = (name) => bound.filter((entry) => entry.name === name).at(-1)?.up;
+		try {
+			const fired = await rt.fire(["m1"]);
+			assert(fired.ok, `fire 应成功：${fired.message}`);
+			assert(latestUp("w1") === "boss", `部长暂离后 w1 应绑 boss，实际 ${latestUp("w1")}`);
+			assert(latestUp("w2") === "boss", `部长暂离后空缺子部门 w2 应绑 boss，实际 ${latestUp("w2")}`);
+
+			const recalled = await rt.recall("m1");
+			assert(recalled.ok, `召回应成功：${recalled.message}`);
+			assert(latestUp("w1") === "m1", `召回原部长后 w1 应改绑 m1，实际 ${latestUp("w1")}`);
+			assert(latestUp("w2") === "m1", `召回原部长后空缺子部门 w2 应改绑 m1，实际 ${latestUp("w2")}`);
 		} finally {
 			rt.stop();
 		}

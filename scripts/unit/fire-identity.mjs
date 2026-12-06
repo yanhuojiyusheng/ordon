@@ -325,3 +325,33 @@ await check("解雇保护：成员名下仍有非己方（如 boss）派出的�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("FIRE 绑定：fire 部长腾空部门后，本部门下属与直属子部长立即重绑到 boss", async () => {
+	const f = makeRuntime("vacated-binding", [
+		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+		{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+		{ name: "c1", codename: "阿子", role: "worker", department: "core" },
+	]);
+	try {
+		const mk = await f.runtime.createDepartment("sub", "c1", { parent: "core" });
+		assert(mk.ok, `建直属子部门应成功：${mk.message}`);
+
+		const boundUps = [];
+		const originalBindRole = f.runtime.pool.bindRole.bind(f.runtime.pool);
+		f.runtime.pool.bindRole = (name, role, prompt, identity) => {
+			boundUps.push({ name, up: identity?.up });
+			originalBindRole(name, role, prompt, identity);
+		};
+		f.runtime.pool.rebindRole = async () => {};
+
+		const out = await f.runtime.fire(["m1"]);
+		assert(out.ok, `fire 部长应成功：${out.message}`);
+		assert(!f.runtime.members().includes("m1"), "部长应已被摘出花名册");
+		for (const name of ["w1", "c1"]) {
+			const binding = boundUps.filter((entry) => entry.name === name).at(-1);
+			assert(binding?.up === "boss", `${name} 的上级绑定应刷新为 boss，实际 ${JSON.stringify(binding)}`);
+		}
+	} finally {
+		dispose(f);
+	}
+});

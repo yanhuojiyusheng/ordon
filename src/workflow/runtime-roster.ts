@@ -75,6 +75,9 @@ import type { UnifiedTaskRecord } from "./task-store.js";
 /** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
 
+/** hire 入册时被新部长改变绑定的留守成员；publishHireResult 同步返回后再异步重绑。 */
+const pendingHireRebinds = new WeakMap<HireResult, string[]>();
+
 /** 本次停活实际解析出的成员身份：`name` + 停活前那一刻的代次。 */
 export interface StoppedTargetIdentity {
 	name: string;
@@ -181,6 +184,53 @@ export class RosterController {
 		}
 	}
 
+	/** 绑定元组：直属上级 + 部门父级；任一变化都意味着静态身份闭包需要刷新。 */
+	private bindingSignature(team: Team, member: Member): string {
+		const parent = member.department ? (parentOf(team, member.department) ?? "") : "";
+		return `${upOf(team, member)}\u0000${parent}`;
+	}
+
+	/** 权威花名册变更前快照：只用于比较绑定元组，避免为身份闭包没变的会话做多余重连。 */
+	private teamBindingMap(team: Team): Map<string, string> {
+		const bindings = new Map<string, string>();
+		for (const member of Object.values(team.members)) bindings.set(member.name, this.bindingSignature(team, member));
+		return bindings;
+	}
+
+	/** 多个部门子树中，绑定元组相比变更前快照发生变化的成员（含空缺子部门里的普通成员）。 */
+	private changedBindingNames(
+		departments: readonly string[],
+		beforeBindings: ReadonlyMap<string, string>,
+		exclude: readonly (string | undefined)[] = [],
+	): string[] {
+		const excluded = new Set(exclude.filter((name): name is string => Boolean(name)));
+		const names = new Set<string>();
+		const seen = new Set<string>();
+		const pending = [...departments];
+		while (pending.length > 0) {
+			const current = pending.pop()!;
+			if (seen.has(current) || !this.host.team.departments.some((entry) => entry.name === current)) continue;
+			seen.add(current);
+			for (const member of membersOf(this.host.team, current)) {
+				if (!excluded.has(member.name)) names.add(member.name);
+			}
+			// 中间部门空缺时，下面各级普通成员也会直接代管到更上层的部长；不能只看现任 child.manager。
+			for (const child of childDepartments(this.host.team, current)) pending.push(child.name);
+		}
+		return [...names].filter((name) => {
+			const member = this.host.team.members[name];
+			return Boolean(member && beforeBindings.get(name) !== this.bindingSignature(this.host.team, member));
+		});
+	}
+
+	/** 解散父部门后，统一按锁内变更前快照刷新上挂子部门里实际绑定变化的成员。 */
+	private async refreshDissolvedChildDepartments(
+		children: readonly string[],
+		beforeBindings: ReadonlyMap<string, string>,
+	): Promise<void> {
+		await this.refreshSubordinateBindings(this.changedBindingNames(children, beforeBindings));
+	}
+
 	/** 抽取卸任/调离部长在 `followUpBatcher` 中尚未投出的本部门缓冲条目转入交接簿，非本部门条目原序放回。 */
 	private drainManagerFollowUpsToHandover(managerName: string, deptName: string): void {
 		const flushed = this.host.followUpBatcher.flush(managerName);
@@ -224,9 +274,12 @@ export class RosterController {
 			let deptManager = "";
 			let deptParent: string | undefined;
 			const movedNames: string[] = [];
+			const vacatedDepartments: Array<{ department: string; manager: string }> = [];
+			let beforeBindings = new Map<string, string>();
 			// 锁内重读最新花名册再建部：不能把意图写进内存后交给 `save()` 走 `mergeTeam` 的陈旧合并
 			// （盘上更新的那份会把刚建好的部门角色/成员盖回去）。
 			this.commitRosterChange((disk) => {
+				beforeBindings = this.teamBindingMap(disk);
 				let effectiveParent = (options.parent ?? "").trim() || undefined;
 				let actorDept = "";
 				if (actor !== "boss") {
@@ -268,6 +321,11 @@ export class RosterController {
 					seenExtra.add(m.name);
 					extraMembers.push(m);
 				}
+				const managerFrom = departmentOf(resolvedManager);
+				const managerOldDept = managerFrom ? departmentBy(disk, managerFrom) : undefined;
+				if (managerOldDept && managerOldDept.manager === resolvedManager.name) {
+					vacatedDepartments.push({ department: managerOldDept.name, manager: resolvedManager.name });
+				}
 				const dept = createDepartmentEntry(disk, paths, {
 					name,
 					manager: resolvedManager.name,
@@ -275,6 +333,11 @@ export class RosterController {
 					maxDepth,
 				});
 				for (const m of extraMembers) {
+					const extraFrom = departmentOf(m);
+					const extraOldDept = extraFrom ? departmentBy(disk, extraFrom) : undefined;
+					if (extraOldDept && extraOldDept.manager === m.name) {
+						vacatedDepartments.push({ department: extraOldDept.name, manager: m.name });
+					}
 					moveInto(disk, dept, m, m.role === "manager" ? "worker" : undefined);
 					movedNames.push(m.name);
 				}
@@ -287,6 +350,13 @@ export class RosterController {
 				member.name === deptManager
 					? `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长`
 					: `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」`,
+			);
+			await this.refreshSubordinateBindings(
+				this.changedBindingNames(
+					vacatedDepartments.map(({ department }) => department),
+					beforeBindings,
+					[deptManager, ...movedNames],
+				),
 			);
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
@@ -321,7 +391,9 @@ export class RosterController {
 			let targetName = "";
 			const moved: string[] = [];
 			const vacatedManagers: Array<{ department: string; manager: string }> = [];
+			let beforeBindings = new Map<string, string>();
 			this.commitRosterChange((disk) => {
+				beforeBindings = this.teamBindingMap(disk);
 				let actorDept = "";
 				if (actor !== "boss") {
 					const verdict = authorize(disk, { from: actor, action: "dept" });
@@ -391,6 +463,9 @@ export class RosterController {
 			const { warnings } = await this.syncRestructuredMembers(moved, () =>
 				targetName ? `你已调入部门「${targetName}」` : "你已调回直属 boss（无部门）",
 			);
+			await this.refreshSubordinateBindings(
+				this.changedBindingNames(vacatedManagers.map(({ department }) => department), beforeBindings, moved),
+			);
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
 			const who = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、");
@@ -418,10 +493,13 @@ export class RosterController {
 			let deptManager = "";
 			let previous: string | undefined;
 			const transferredToNew: string[] = [];
+			const vacatedDepartments: Array<{ department: string; manager: string }> = [];
 			const transferredToSuperior: Array<{ taskId: string; to: string }> = [];
+			let beforeBindings = new Map<string, string>();
 			// 同建部：换部长也要在锁内基于最新花名册执行，否则新旧角色会被 stale 合并反向盖回。
 			const transferErr = this.commitRosterChange(
 				(disk) => {
+					beforeBindings = this.teamBindingMap(disk);
 					if (actor !== "boss") {
 						const verdict = authorize(disk, { from: actor, action: "dept" });
 						if (!verdict.ok) throw new Error(verdict.reason ?? "没有任免部长权限");
@@ -452,6 +530,12 @@ export class RosterController {
 						}
 					}
 					const resolvedManager = locate(disk, manager)?.name ?? manager;
+					const sourceMember = disk.members[resolvedManager];
+					const sourceDept = sourceMember ? departmentOf(sourceMember) : "";
+					const sourceOldDept = sourceDept ? departmentBy(disk, sourceDept) : undefined;
+					if (sourceOldDept && sourceOldDept.manager === resolvedManager && sourceOldDept.name !== department) {
+						vacatedDepartments.push({ department: sourceOldDept.name, manager: resolvedManager });
+					}
 					const result = appointManager(disk, paths, department, resolvedManager);
 					deptName = result.dept.name;
 					deptManager = result.dept.manager;
@@ -471,14 +555,11 @@ export class RosterController {
 					? `你已被任命为部门「${deptName}」部长${transferNoticeForNew}`
 					: `部门「${deptName}」已换任新部长，你的角色已调整为 ${roleLabel(member.role)}`,
 			);
-			const subordinateNames = [
-				...membersOf(this.host.team, deptName)
-					.map((m) => m.name)
-					.filter((n) => n !== deptManager && n !== previous),
-				...childDepartments(this.host.team, deptName)
-					.map((d) => d.manager)
-					.filter((n): n is string => Boolean(n && n !== deptManager && n !== previous)),
-			];
+			const subordinateNames = this.changedBindingNames(
+				[deptName, ...vacatedDepartments.map(({ department }) => department)],
+				beforeBindings,
+				[deptManager, previous],
+			);
 			await this.refreshSubordinateBindings(subordinateNames);
 			if (transferErr) {
 				warnings.push(`（职务工单过户未完全落盘：${transferErr.message}）`);
@@ -962,6 +1043,7 @@ export class RosterController {
 
 	private admit(pending: HireRequestMember[], detail: string, request?: HireRequest): HireResult {
 		const team = structuredClone(this.host.team);
+		const beforeBindings = this.teamBindingMap(team);
 		let added: Member[];
 		try {
 			added = applyHire(team, this.host.paths, pending, hireMembers);
@@ -976,6 +1058,11 @@ export class RosterController {
 			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
 		this.host.team = team;
+		const rebindNames = this.changedBindingNames(
+			team.departments.map((dept) => dept.name),
+			beforeBindings,
+			added.map((member) => member.name),
+		);
 		const hired = added.map(({ name }) => team.members[name]!);
 		if (request) {
 			const approved: HireRequest = { ...request, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
@@ -990,13 +1077,15 @@ export class RosterController {
 			if (persona) writeMemberPersona(this.host.paths, member.name, persona);
 		}
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
-		return {
+		const result: HireResult = {
 			ok: true,
 			status: "admitted",
 			requestId: request?.id,
 			message: `hired ${hired.length}: ${who} → ${departmentLabel({ department: pending[0]?.department ?? "" })} (${detail})`,
 			members: hired,
 		};
+		if (rebindNames.length > 0) pendingHireRebinds.set(result, rebindNames);
+		return result;
 	}
 
 	private publishHireResult(result: HireResult, applicant?: HireApplicant): HireResult {
@@ -1004,6 +1093,14 @@ export class RosterController {
 			this.host.wire(member);
 			this.host.tracker.markAlive(member.name);
 		}
+		const rebindNames = pendingHireRebinds.get(result) ?? [];
+		pendingHireRebinds.delete(result);
+		// 入册必须同步返回：先把留守成员的静态绑定写入 pool，再在后台重连会话。
+		for (const name of rebindNames) {
+			const member = this.host.team.members[name];
+			if (member) this.host.wire(member);
+		}
+		if (rebindNames.length > 0) void this.refreshSubordinateBindings(rebindNames);
 		if (result.members.length > 0) {
 			const actor = applicant?.name ?? "boss";
 			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
@@ -1467,11 +1564,14 @@ export class RosterController {
 			// 只算不写：落盘挪到 finish 回调里（那时花名册已复核通过）。
 			return this.collectArchive(member, "fire", firedAt, deadline);
 		});
-		return this.stopMemberWork(unique, (stopped, assigned, targets) => {
+		let rebindNames: string[] = [];
+		let beforeBindings = new Map<string, string>();
+		const out = await this.stopMemberWork(unique, (stopped, assigned, targets) => {
 			let fired: Member[] = [];
 			let vacated: Array<{ name: string; manager: string }> = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
 			const cleanup = this.commitRosterChange((disk) => {
+				beforeBindings = this.teamBindingMap(disk);
 				for (const target of generations) {
 					const live = disk.members[target.name];
 					if (!live || (live.generation ?? 1) !== target.generation) {
@@ -1498,6 +1598,10 @@ export class RosterController {
 					postCommitWarnings.push(`交接簿登记「${dept.name}」空缺失败：${(error as Error).message}`);
 				}
 			}
+			rebindNames = this.changedBindingNames(
+				vacated.map(({ name }) => name),
+				beforeBindings,
+			);
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);
 				this.host.memberSnapshots.delete(member.name);
@@ -1536,6 +1640,8 @@ export class RosterController {
 				].join("\n"),
 			};
 		}).catch((error: Error) => ({ ok: false, message: error.message }));
+		if (out.ok) await this.refreshSubordinateBindings(rebindNames);
+		return out;
 	}
 
 	recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }> {
@@ -1564,19 +1670,24 @@ export class RosterController {
 			// 外面这份「空着」的判断来自 `reload()` 那一刻的快照。并发窗口里别人可能刚把人塞进这个部门、
 			// 刚建/刚解散它 —— 直接 `save()` 会被 `mergeTeam` 判 stale 后拿盘上版本盖回（部门连同
 			// `dissolvedDep` 记号一起回来），回执照样报成功。所以锁内重读最新花名册再确认一次空着。
+			let beforeBindings = new Map<string, string>();
+			let promotedChildDepartments: string[] = [];
 			try {
 				this.commitRosterChange((disk) => {
+					beforeBindings = this.teamBindingMap(disk);
 					if (!disk.departments.some((entry) => entry.name === department)) {
 						throw new Error(`没有部门「${department}」，花名册刚刚被并发改动，本次解散未执行`);
 					}
 					if (membersOf(disk, department).length !== 0) {
 						throw new Error(`「${department}」的花名册刚刚被并发改动（里面已经有成员），本次解散未执行，请重新确认名单`);
 					}
+					promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 					dissolveDepartment(disk, department);
 				});
 			} catch (error) {
 				return { ok: false, message: (error as Error).message };
 			}
+			await this.refreshDissolvedChildDepartments(promotedChildDepartments, beforeBindings);
 			this.host.onChange();
 			return { ok: true, message: `已解散空部门「${department}」` };
 		}
@@ -1590,12 +1701,14 @@ export class RosterController {
 			// 只算不写：同 fire，落盘在 finish 回调里。
 			return this.collectArchive(member, "suspend", firedAt, deadline);
 		});
-		return this.stopMemberWork(names, (stopped, assigned, targets) => {
+		let beforeBindings = new Map<string, string>();
+		let promotedChildDepartments: string[] = [];
+		const out = await this.stopMemberWork(names, (stopped, assigned, targets) => {
 			let fired: Member[] = [];
 			let manager: string | undefined;
-			let promotedChildManagers: string[] = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
 			const cleanup = this.commitRosterChange((disk) => {
+				beforeBindings = this.teamBindingMap(disk);
 				const current = membersOf(disk, department);
 				if (current.length !== names.length || current.some((member) => !names.includes(member.name))) {
 					throw new Error(`「${department}」的花名册已变化，请重新确认解散名单`);
@@ -1608,9 +1721,7 @@ export class RosterController {
 				}
 				// 同 fire：账本清理在 afterSave 里（锁内、`saveTeamNow` 之后）。
 				manager = disk.departments.find((entry) => entry.name === department)?.manager;
-				promotedChildManagers = childDepartments(disk, department)
-					.map((child) => child.manager)
-					.filter((name): name is string => Boolean(name));
+				promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 				fired = fireMembers(disk, this.host.paths, names);
 				for (const member of fired) addRecall(disk, member, "suspend", { now: firedAt, windowMs: RECALL_WINDOW_MS });
 				dissolveDepartment(disk, department);
@@ -1648,10 +1759,6 @@ export class RosterController {
 				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 				note: `解散「${department}」`,
 			});
-			if (promotedChildManagers.length > 0) {
-				// 父部解散后子部门自动上挂：异步重绑子部长刷新 parentDepartment 闭包与 {{up}} 提示词。
-				void this.refreshSubordinateBindings(promotedChildManagers);
-			}
 			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
 			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
@@ -1673,6 +1780,8 @@ export class RosterController {
 				archive,
 			};
 		}).catch((error: Error) => ({ ok: false, message: error.message }));
+		if (out.ok) await this.refreshDissolvedChildDepartments(promotedChildDepartments, beforeBindings);
+		return out;
 	}
 
 	/**
@@ -1702,6 +1811,7 @@ export class RosterController {
 		const maxTeamSize = this.host.config.maxTeamSize;
 		let failure: string | undefined;
 		const restored: Member[] = [];
+		let beforeBindings = new Map<string, string>();
 		try {
 			this.commitRecall((disk) => {
 				// 逾期清理、预算校验、放回成员、会话文件重算、写盘全在同一把锁内对同一份最新花名册完成：
@@ -1735,6 +1845,7 @@ export class RosterController {
 						}
 					}
 				}
+				beforeBindings = this.teamBindingMap(disk);
 				const ordered = [...wanted].sort((a, b) => Number(b.member.role === "manager") - Number(a.member.role === "manager"));
 				for (const entry of ordered) {
 					restored.push(restoreMember(disk, entry));
@@ -1788,6 +1899,16 @@ export class RosterController {
 			const delivered = await this.deliverHandover(dept.name);
 			const summary = this.handoverSummary(dept.name, delivered);
 			if (summary) hints.push(`「${dept.name}」${summary}`);
+		}
+		if (restored.length > 0) {
+			const recalledDepartments = [...new Set(restored.map((member) => member.department).filter(Boolean))] as string[];
+			await this.refreshSubordinateBindings(
+				this.changedBindingNames(
+					recalledDepartments,
+					beforeBindings,
+					restored.map((member) => member.name),
+				),
+			);
 		}
 		return { ok: true, message: [head, ...hints].join("\n") };
 	}

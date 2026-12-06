@@ -844,3 +844,76 @@ await check("配置降级：项目级错误必须原样抛出、不得降级吞�
 	);
 	assert(projectReads === 1, `不得因降级而重读项目文件：projectReads=${projectReads}`);
 });
+
+const { rmSync } = await import("node:fs");
+
+// hire 的「新部长就地补任空缺部门」：applyHire 会改现有成员的 up，publishHireResult 必须一并刷新。
+const hireBindingProbe = (rt, sink) => {
+	const originalBindRole = rt.pool.bindRole.bind(rt.pool);
+	rt.pool.bindRole = (name, role, prompt, identity) => {
+		sink.push({ name, up: identity?.up, parentDepartment: identity?.parentDepartment });
+		originalBindRole(name, role, prompt, identity);
+	};
+	rt.pool.rebindRole = async () => {};
+	rt.pool.say = async () => {};
+	rt.pool.setContext = async () => {};
+};
+
+const vacantHireFixture = async (tag) => {
+	const { dir, paths, team } = freshProject(tag);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "留守一", role: "worker", department: "d" },
+		{ name: "w2", codename: "空缺处成员", role: "worker", department: "c" },
+	]);
+	team.departments = [
+		{ name: "d", manager: "", members: ["w1"] },
+		{ name: "c", parent: "d", manager: "", members: ["w2"] },
+	];
+	saveTeam(paths, team);
+	return { dir, paths };
+};
+
+await check("hire：免审入册的新部长补任空缺部门后，留守成员与空缺子部门成员绑定跟随", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { dir } = await vacantHireFixture("hire-bind-auto");
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const bound = [];
+	hireBindingProbe(rt, bound);
+	const latest = (name) => bound.filter((entry) => entry.name === name).at(-1);
+	try {
+		const result = await rt.hire([{ name: "m1", codename: "新部长", role: "manager", department: "d" }]);
+		assert(result.ok && result.status === "admitted", `免审应直接入册：${result.message}`);
+		assert(latest("w1")?.up === "m1", `新部长补任后 w1 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w1"))}`);
+		assert(latest("w2")?.up === "m1", `新部长补任后空缺子部门 w2 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w2"))}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("hire：审批入册的新部长补任空缺部门后，同样刷新留守成员与空缺子部门成员", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths } = await vacantHireFixture("hire-bind-approval");
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	// 10 人及以上才受增幅阈值管辖；补 8 名直属工人把门槛做进审批档，再由 growthApprovalThreshold=0 强制审批。
+	const disk = loadTeam(paths);
+	hireMembers(disk, paths, Array.from({ length: 8 }, (_, i) => ({ name: `f${i}`, codename: `填充${i}`, role: "worker", department: "" })));
+	saveTeam(paths, disk);
+	writeFileSync(join(dir, ".pi/steward/config.json"), JSON.stringify({ growthApprovalThreshold: 0 }));
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const bound = [];
+	hireBindingProbe(rt, bound);
+	const latest = (name) => bound.filter((entry) => entry.name === name).at(-1);
+	try {
+		const result = await rt.hire([{ name: "m1", codename: "新部长", role: "manager", department: "d" }]);
+		assert(!result.ok && result.status === "pending", `审批档应进入待批：${result.message}`);
+		const approved = await rt.approveHire(result.requestId);
+		assert(approved.ok && approved.status === "admitted", `批准后应入册：${approved.message}`);
+		assert(latest("w1")?.up === "m1", `审批入册后 w1 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w1"))}`);
+		assert(latest("w2")?.up === "m1", `审批入册后空缺子部门 w2 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w2"))}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
