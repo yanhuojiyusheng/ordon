@@ -532,7 +532,34 @@ function drawDepartments(
 		canvas.drawText(3, layout.busY, pageLabel, palette.style("accent", { bold: true }), pw, false, palette.ascii);
 	}
 
-	// 纵向滚动提示。
+	const cardsTop = layout.deptArea.y + 1;
+	const cardsClipH = Math.max(0, layout.deptArea.h - 1);
+	canvas.withClip(
+		{ x: 1, y: cardsTop, w: Math.max(0, layout.width - 2), h: cardsClipH },
+		() => {
+			for (const card of layout.cards) {
+				if (card.isVacancy) {
+					drawVacancyCard(canvas, card, palette, allDeptNames);
+				} else if (card.member) {
+					drawMemberCard(
+						canvas,
+						card,
+						card.member,
+						snapshot,
+						layout,
+						palette,
+						state,
+						allDeptNames,
+						glowingIds,
+						flashingIds,
+						false,
+					);
+				}
+			}
+		},
+	);
+
+	// 纵向滚动提示画在卡片之后，避免被底部露头的局部卡片盖住。
 	if (layout.maxScrollY > 0) {
 		const scrollTag = ` ${layout.scrollY > 0 ? "↑" : ""}${layout.scrollY < layout.maxScrollY ? "↓" : ""} `;
 		const sw = visibleWidth(scrollTag);
@@ -545,26 +572,6 @@ function drawDepartments(
 			false,
 			palette.ascii,
 		);
-	}
-
-	for (const card of layout.cards) {
-		if (card.isVacancy) {
-			drawVacancyCard(canvas, card, palette, allDeptNames);
-		} else if (card.member) {
-			drawMemberCard(
-				canvas,
-				card,
-				card.member,
-				snapshot,
-				layout,
-				palette,
-				state,
-				allDeptNames,
-				glowingIds,
-				flashingIds,
-				false,
-			);
-		}
 	}
 }
 

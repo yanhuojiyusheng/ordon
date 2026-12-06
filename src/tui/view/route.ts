@@ -229,12 +229,13 @@ export function routeMessage(
 		const startX = portX(from.rect);
 		const endX = portX(to.rect);
 		if (to.rect.y === from.rect.y) {
-			// 同一行左右相邻（双列网格）：从上边框出、经上方空隙、再从上边框进。
-			const gapY = from.rect.y - 1;
-			pushSegment(points, startX, topBorderY(from.rect));
+			// 同一行左右相邻（双列网格）：从上边框出、经上方空隙、再从上边框进；若该行顶部已滚出视口，则沿标题行/总线折返。
+			const portY = Math.max(layout.deptArea.y, topBorderY(from.rect));
+			const gapY = Math.max(busY, portY - 1);
+			pushSegment(points, startX, portY);
 			pushSegment(points, startX, gapY);
 			pushSegment(points, endX, gapY);
-			pushSegment(points, endX, topBorderY(to.rect));
+			pushSegment(points, endX, portY);
 			return { points, entryDir: "down" };
 		}
 		const goingDown = to.rect.y > from.rect.y;
@@ -314,11 +315,12 @@ function computeBusDeparture(layout: ViewLayout, from: NodeAnchor, busY: number)
 		];
 	}
 	const sx = anchorPortX(from);
+	const cardsTop = layout.deptArea.y + 1;
 	const rowY = exitCorridorY(layout, from);
-	// 首行（主管或直属第一行）从上边框直接向上到总线，无需借列间走廊。
-	if ((from.rowIndex ?? 0) === 0 || rowY <= busY) {
+	// 首行（或已滚动到视口最顶部/顶部被裁剪的卡片）直接向上到总线，不横穿标题行也不借列间走廊。
+	if ((from.rowIndex ?? 0) === 0 || from.rect.y <= cardsTop || rowY <= busY) {
 		return [
-			{ x: sx, y: Math.max(busY, topBorderY(from.rect)) },
+			{ x: sx, y: Math.max(layout.deptArea.y, topBorderY(from.rect)) },
 			{ x: sx, y: busY },
 		];
 	}
@@ -358,12 +360,13 @@ function computeBusArrival(
 		};
 	}
 	const tx = anchorPortX(to);
+	const cardsTop = layout.deptArea.y + 1;
 	const entryY = Math.max(busY, to.rect.y - 1);
-	if ((to.rowIndex ?? 0) === 0 || entryY <= busY + 1) {
+	if ((to.rowIndex ?? 0) === 0 || to.rect.y <= cardsTop || entryY <= busY + 1) {
 		return {
 			waypoints: [
 				{ x: tx, y: busY },
-				{ x: tx, y: Math.max(busY, topBorderY(to.rect)) },
+				{ x: tx, y: Math.max(layout.deptArea.y, topBorderY(to.rect)) },
 			],
 			entryDir: "down",
 		};

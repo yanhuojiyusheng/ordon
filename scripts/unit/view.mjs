@@ -2367,3 +2367,122 @@ await check("view/task-and-wait-trees：k 面板四页签（在途任务树 / �
 	const histView = renderTab("history");
 	assert(histView.includes("[在途]") && histView.includes("重构缓存引擎") && histView.includes("编写监控指标采集"), `历史树应以 [在途] 特殊高亮显示尚未结单的父/根任务：\n${histView}`);
 });
+
+await check("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与点击边界保护", () => {
+	// 1) Canvas.withClip 裁剪边界与宽字符截断不越界。
+	const c = new Canvas(16, 6);
+	c.drawText(0, 0, "HEADER-LINE-KEEP", undefined, 16);
+	c.drawText(0, 5, "FOOTER-LINE-KEEP", undefined, 16);
+	c.withClip({ x: 1, y: 1, w: 14, h: 4 }, () => {
+		// 画一个上下均超出裁剪区的框：顶边(y=0)与底边(y=5)绝不能覆盖页眉页脚。
+		c.drawBox(2, 0, 10, 6, undefined, { title: " 标题 ", fill: true });
+		c.drawText(4, 2, "中文内容截断测试", undefined, 12);
+	});
+	const cPlain = c.toLines().map((l) => stripTerminalSequences(l));
+	assert(cPlain[0] === "HEADER-LINE-KEEP", `上裁剪外不得被覆盖：${JSON.stringify(cPlain[0])}`);
+	assert(cPlain[5] === "FOOTER-LINE-KEEP", `下裁剪外不得被覆盖：${JSON.stringify(cPlain[5])}`);
+	assert(cPlain[1].includes("│") && cPlain[4].includes("│"), `裁剪区内应保留卡片左右竖边：\n${cPlain.join("\n")}`);
+	for (const line of cPlain) {
+		assert(visibleWidth(line) === 16, `裁剪后每行显示宽度仍须严格为 16，实际 ${visibleWidth(line)}`);
+	}
+
+	// 2) 模拟 2 个 7 人部门，逐行滚动 scrollY = 0..maxScrollY，验证局部卡片连续可见且不留整块空白。
+	const team = makeTeamFixture(2, 7);
+	delete team.members.d1;
+	team.departments[0].name = "修复部";
+	team.departments[1].name = "审查部";
+	for (const m of Object.values(team.members)) {
+		if (m.department === "前端部") m.department = "修复部";
+		if (m.department === "后端部") m.department = "审查部";
+	}
+	const feed = new ViewFeed();
+	const source = makeSnapshotSource(team);
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.3, bossTokens: 4000, now: 20_000 });
+	const palette = createPalette(fakeTheme("dark"), false);
+
+	const baseLayout = computeLayout(snap, 120, 36, { page: 0, scrollY: 0, timelineMode: "compact" });
+	assert(baseLayout.maxScrollY > 7, `两列 7 人在 120x36 下应可纵向滚动，实际 maxScrollY=${baseLayout.maxScrollY}`);
+	const cardsTop = baseLayout.deptArea.y + 1;
+	const cardsBottom = baseLayout.deptArea.y + baseLayout.deptArea.h;
+
+	// scrollY = 1：首行部长卡(高 7 行)仅顶边滚出 1 行，剩余 6 行必须仍显示在视口顶部，不得整卡消失。
+	const layout1 = computeLayout(snap, 120, 36, { page: 0, scrollY: 1, timelineMode: "compact" });
+	const m1Anchor1 = layout1.anchors.get("m1");
+	assert(m1Anchor1?.visible === true && m1Anchor1.rect.y === cardsTop - 1, `scrollY=1 时部长1 应处于局部可见态：${JSON.stringify(m1Anchor1)}`);
+	assert(layout1.cards.some((card) => card.id === "m1"), "scrollY=1 时部长1 必须保留在渲染卡片列表中");
+
+	const lines1 = renderViewLines(snap, layout1, palette, {
+		now: 20_000,
+		selectedId: undefined,
+		detailId: undefined,
+		detailScroll: 0,
+		showHelp: false,
+		filter: "all",
+		timelineMode: "compact",
+		timelineCursor: 0,
+		arrows: [],
+	}).map((l) => stripTerminalSequences(l));
+	assert(lines1[layout1.deptArea.y].includes("修复部 7人") && lines1[layout1.deptArea.y].includes("审查部 7人"), `部门标题行不得被上滚卡片覆盖：${lines1[layout1.deptArea.y]}`);
+	assert(lines1[cardsTop].includes("│") && lines1[cardsTop].includes("空闲"), `scrollY=1 时 cardsTop 行应直接显示局部卡片内容而非空白：${lines1[cardsTop]}`);
+	assert(lines1[cardsTop + 5].includes("└") && lines1[cardsTop + 5].includes("┘"), `scrollY=1 时 cardsTop+5 行应画出部长卡底边框：${lines1[cardsTop + 5]}`);
+	assert(lines1[cardsBottom].startsWith("├"), `底部局部卡片不得越界覆盖时间线顶边框：${lines1[cardsBottom]}`);
+
+	// scrollY = 6：仅剩底边框 1 行仍可见；scrollY = 7：完全滚出视口并标记 offscreen="up"。
+	const layout6 = computeLayout(snap, 120, 36, { page: 0, scrollY: 6, timelineMode: "compact" });
+	assert(layout6.anchors.get("m1")?.visible === true, "scrollY=6 时部长1 底边 1 行仍应可见");
+	const layout7 = computeLayout(snap, 120, 36, { page: 0, scrollY: 7, timelineMode: "compact" });
+	assert(layout7.anchors.get("m1")?.visible === false && layout7.anchors.get("m1")?.offscreen === "up", "scrollY=7 时部长1 应完全离屏并标记 up");
+
+	// 全程遍历所有 scrollY 位置：行数、列宽、外框、标题行与消息路由均不破损。
+	const anim = new MessageAnimator("on");
+	const msg = feed.pushMessage({ from: "boss", to: "m1", kind: "assign", summary: "派发任务", ts: 20_000 });
+	anim.enqueue(msg, 20_000, 30);
+	const arrows = anim.tick(20_500);
+	for (let sy = 0; sy <= baseLayout.maxScrollY; sy++) {
+		const lay = computeLayout(snap, 120, 36, { page: 0, scrollY: sy, timelineMode: "compact" });
+		const route = routeMessage(lay, "boss", "m1");
+		assert(route && route.points.length >= 2, `scrollY=${sy} 时 boss→m1 路由不应中断`);
+		for (const pt of route.points) {
+			const b = lay.bossCard;
+			const inBoss = pt.x > b.x && pt.x < b.x + b.w - 1 && pt.y > b.y && pt.y < b.y + b.h - 1;
+			assert(!inBoss, `scrollY=${sy} 时路由不得穿入 boss 卡内部：${JSON.stringify(pt)}`);
+		}
+		const rendered = renderViewLines(snap, lay, palette, {
+			now: 20_500,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			arrows,
+		});
+		assert(rendered.length === 36, `scrollY=${sy} 行数必须严格为 36`);
+		for (const line of rendered) {
+			assert(visibleWidth(line) === 120, `scrollY=${sy} 每行显示宽度必须严格为 120`);
+		}
+		const plainHeader = stripTerminalSequences(rendered[lay.deptArea.y]);
+		assert(plainHeader.includes("修复部 7人") && plainHeader.includes("审查部 7人"), `scrollY=${sy} 部门标题行应完整保留：${plainHeader}`);
+	}
+
+	// 3) 鼠标点击命中保护：scrollY=2 时点击部门标题行不得误中已上滚的部长卡，点击可见区内则应命中。
+	const fakeTui = { terminal: { rows: 36 }, requestRender() {} };
+	const bridge = {
+		getSource: () => source,
+		getBossUsage: () => ({ cost: 0.3, tokens: 4000 }),
+		isInMode: () => true,
+		getViewConfig: () => ({ motion: "off", ascii: false }),
+	};
+	feed.prefs.scrollY = 2;
+	feed.prefs.selectedId = undefined;
+	const comp = new StewardViewComponent(fakeTui, fakeTheme("dark"), feed, bridge, [], () => {});
+	comp.render(120);
+	const m1Card = comp.lastLayout.cards.find((card) => card.id === "m1");
+	assert(m1Card && m1Card.rect.y === cardsTop - 2, "组件布局应处于 scrollY=2 局部可见状态");
+	comp.handleMouse({ type: "click", button: "left", x: m1Card.rect.x + 2, y: comp.lastLayout.deptArea.y, clickCount: 1 });
+	assert(feed.prefs.selectedId === undefined, `点击部门标题行不得误中已裁掉的卡片顶部，实际选中 ${feed.prefs.selectedId}`);
+	comp.handleMouse({ type: "click", button: "left", x: m1Card.rect.x + 2, y: cardsTop, clickCount: 1 });
+	assert(feed.prefs.selectedId === "m1", `点击局部卡片可见行应选中 m1，实际 ${feed.prefs.selectedId}`);
+	comp.dispose();
+});

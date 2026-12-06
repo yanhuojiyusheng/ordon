@@ -317,14 +317,17 @@ export function computeLayout(
 			.filter((y) => y >= cardsTop && y < deptArea.y + deptArea.h);
 	}
 
+	const cardsBottom = deptArea.y + deptArea.h;
 	for (const raw of rawCards) {
 		const absY = cardsTop + raw.rect.y - scrollY;
 		const rect: Rect = { ...raw.rect, y: absY };
-		const visible = absY >= cardsTop && absY + rect.h <= deptArea.y + deptArea.h;
+		// 只要卡片与视口 [cardsTop, cardsBottom) 有交集即保留，渲染阶段按视口裁剪实现逐行平滑滚动。
+		const visible = absY + rect.h > cardsTop && absY < cardsBottom;
 		const label = raw.member ? raw.member.codename : `${raw.deptName}收件箱`;
 		if (visible) {
 			cards.push({ ...raw, rect });
 		}
+		const offscreenSide = absY + rect.h <= cardsTop ? "up" : "down";
 		anchors.set(raw.id, {
 			id: raw.id,
 			label,
@@ -334,7 +337,7 @@ export function computeLayout(
 			colIndex: raw.colIndex,
 			isManager: raw.isManager,
 			rowIndex: raw.rowIndex,
-			...(visible ? {} : { offscreen: absY < cardsTop ? "up" : "down" }),
+			...(visible ? {} : { offscreen: offscreenSide }),
 		});
 		// 部门有在任主管时，`dept:<name>` 也锚定到主管卡片，便于交接箭头指向现任主管或空缺箱。
 		if (raw.isManager && raw.deptName) {
@@ -347,7 +350,7 @@ export function computeLayout(
 				colIndex: raw.colIndex,
 				isManager: true,
 				rowIndex: raw.rowIndex,
-				...(visible ? {} : { offscreen: absY < cardsTop ? "up" : "down" }),
+				...(visible ? {} : { offscreen: offscreenSide }),
 			});
 		}
 	}

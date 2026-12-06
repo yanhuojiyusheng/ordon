@@ -46,7 +46,10 @@ interface Stroke {
  */
 class PathPen {
 	private readonly orient = new Map<number, "h" | "v" | "both">();
-	private readonly rects: Rect[];
+	private readonly bossRect: Rect;
+	private readonly cardRects: Rect[];
+	private readonly cardsTop: number;
+	private readonly cardsBottom: number;
 	private readonly canvas: Canvas;
 	private readonly layout: ViewLayout;
 	private readonly ascii: boolean;
@@ -55,19 +58,31 @@ class PathPen {
 		this.canvas = canvas;
 		this.layout = layout;
 		this.ascii = ascii;
-		this.rects = [layout.bossCard, ...layout.cards.map((card) => card.rect)];
+		this.bossRect = layout.bossCard;
+		this.cardRects = layout.cards.map((card) => card.rect);
+		this.cardsTop = layout.deptArea.y + 1;
+		this.cardsBottom = layout.deptArea.y + layout.deptArea.h;
 	}
 
 	insideCard(x: number, y: number): boolean {
-		for (const r of this.rects) {
+		const b = this.bossRect;
+		if (b.w >= 3 && b.h >= 3 && x > b.x && x < b.x + b.w - 1 && y > b.y && y < b.y + b.h - 1) return true;
+		if (y < this.cardsTop || y >= this.cardsBottom) return false;
+		for (const r of this.cardRects) {
 			if (r.w >= 3 && r.h >= 3 && x > r.x && x < r.x + r.w - 1 && y > r.y && y < r.y + r.h - 1) return true;
 		}
 		return false;
 	}
 
-	/** 该格是否落在某张卡片的上 / 下边框（不含四角）。 */
+	/** 该格是否落在某张卡片可见的上 / 下边框（不含四角）。 */
 	borderSide(x: number, y: number): "top" | "bottom" | undefined {
-		for (const r of this.rects) {
+		const b = this.bossRect;
+		if (b.w >= 3 && b.h >= 2 && x > b.x && x < b.x + b.w - 1) {
+			if (y === b.y) return "top";
+			if (y === b.y + b.h - 1) return "bottom";
+		}
+		if (y < this.cardsTop || y >= this.cardsBottom) return undefined;
+		for (const r of this.cardRects) {
 			if (r.w < 3 || r.h < 2 || x <= r.x || x >= r.x + r.w - 1) continue;
 			if (y === r.y) return "top";
 			if (y === r.y + r.h - 1) return "bottom";

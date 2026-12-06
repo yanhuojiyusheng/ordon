@@ -729,6 +729,9 @@ function hitTestCard(layout: ViewLayout, col: number, row: number): string | und
 	const inRect = (r: { x: number; y: number; w: number; h: number }) =>
 		col >= r.x && col < r.x + r.w && row >= r.y && row < r.y + r.h;
 	if (inRect(layout.bossCard)) return "boss";
+	const cardsTop = layout.mode === "list" ? layout.deptArea.y : layout.deptArea.y + 1;
+	const cardsBottom = layout.deptArea.y + layout.deptArea.h;
+	if (row < cardsTop || row >= cardsBottom) return undefined;
 	for (const card of layout.cards) {
 		if (!card.isVacancy && inRect(card.rect)) return card.id;
 	}

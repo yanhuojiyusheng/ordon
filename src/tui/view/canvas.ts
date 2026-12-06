@@ -83,6 +83,10 @@ export class Canvas {
 	readonly height: number;
 	private readonly chars: string[];
 	private readonly styles: Array<CellStyle | undefined>;
+	private clipX0: number;
+	private clipY0: number;
+	private clipX1: number;
+	private clipY1: number;
 
 	constructor(width: number, height: number) {
 		this.width = Math.max(0, Math.floor(width));
@@ -90,6 +94,38 @@ export class Canvas {
 		const total = this.width * this.height;
 		this.chars = new Array<string>(total).fill(" ");
 		this.styles = new Array<CellStyle | undefined>(total).fill(undefined);
+		this.clipX0 = 0;
+		this.clipY0 = 0;
+		this.clipX1 = this.width;
+		this.clipY1 = this.height;
+	}
+
+	/** 在指定裁剪矩形内执行绘制（自动与当前裁剪区求交，并在回调结束后恢复）。 */
+	withClip(rect: { x: number; y: number; w: number; h: number }, fn: () => void): void {
+		const prevX0 = this.clipX0;
+		const prevY0 = this.clipY0;
+		const prevX1 = this.clipX1;
+		const prevY1 = this.clipY1;
+		const nx0 = Math.max(prevX0, Math.floor(rect.x));
+		const ny0 = Math.max(prevY0, Math.floor(rect.y));
+		const nx1 = Math.min(prevX1, Math.floor(rect.x + Math.max(0, rect.w)));
+		const ny1 = Math.min(prevY1, Math.floor(rect.y + Math.max(0, rect.h)));
+		this.clipX0 = nx0;
+		this.clipY0 = ny0;
+		this.clipX1 = Math.max(nx0, nx1);
+		this.clipY1 = Math.max(ny0, ny1);
+		try {
+			fn();
+		} finally {
+			this.clipX0 = prevX0;
+			this.clipY0 = prevY0;
+			this.clipX1 = prevX1;
+			this.clipY1 = prevY1;
+		}
+	}
+
+	private inClip(x: number, y: number): boolean {
+		return x >= this.clipX0 && y >= this.clipY0 && x < this.clipX1 && y < this.clipY1;
 	}
 
 	/** 清空画布。 */
@@ -139,13 +175,13 @@ export class Canvas {
 
 	/** 写入单个字形（自动处理 1 列与 2 列字形）。返回写入占用的列数。 */
 	setCell(x: number, y: number, glyph: string, style?: CellStyle): number {
-		if (!this.inBounds(x, y)) return 0;
+		if (!this.inClip(x, y)) return 0;
 		const clean = sanitizeCellText(glyph);
 		if (!clean) return 0;
 		const w = visibleWidth(clean);
 		if (w <= 0) return 0;
-		if (w === 2 && x + 1 >= this.width) {
-			// 右边缘放不下宽字符：清成空格以免破宽。
+		if (w === 2 && x + 1 >= this.clipX1) {
+			// 右边缘放不下宽字符：清成空格以免破宽或越出裁剪区。
 			this.clearOverlap(x, y);
 			this.chars[this.index(x, y)] = " ";
 			this.styles[this.index(x, y)] = style;
@@ -176,7 +212,7 @@ export class Canvas {
 		ellipsis = false,
 		ascii = false,
 	): number {
-		if (y < 0 || y >= this.height || maxWidth <= 0) return 0;
+		if (y < this.clipY0 || y >= this.clipY1 || maxWidth <= 0) return 0;
 		const clean = sanitizeCellText(text).replace(/\r?\n/g, " ");
 		const limit = Math.min(maxWidth, this.width - Math.max(0, x));
 		if (limit <= 0) return 0;
@@ -198,13 +234,13 @@ export class Canvas {
 		let written = 0;
 		for (const { seg, w } of segments) {
 			if (written + w > budget) break;
-			if (col >= 0 && col + w <= this.width) {
+			if (col >= this.clipX0 && col + w <= this.clipX1) {
 				this.setCell(col, y, seg, style);
 			}
 			col += w;
 			written += w;
 		}
-		if (needEllipsis && col >= 0 && col < this.width) {
+		if (needEllipsis && col >= this.clipX0 && col < this.clipX1) {
 			this.setCell(col, y, ell, style);
 			written += 1;
 		}
@@ -213,10 +249,10 @@ export class Canvas {
 
 	/** 用同一字符填充矩形区域。 */
 	fillRect(x: number, y: number, w: number, h: number, ch = " ", style?: CellStyle): void {
-		const x0 = Math.max(0, Math.floor(x));
-		const y0 = Math.max(0, Math.floor(y));
-		const x1 = Math.min(this.width, Math.floor(x + w));
-		const y1 = Math.min(this.height, Math.floor(y + h));
+		const x0 = Math.max(this.clipX0, Math.floor(x));
+		const y0 = Math.max(this.clipY0, Math.floor(y));
+		const x1 = Math.min(this.clipX1, Math.floor(x + w));
+		const y1 = Math.min(this.clipY1, Math.floor(y + h));
 		for (let row = y0; row < y1; row++) {
 			for (let col = x0; col < x1; col++) {
 				this.setCell(col, row, ch, style);
@@ -225,18 +261,18 @@ export class Canvas {
 	}
 
 	drawHLine(x: number, y: number, len: number, ch: string, style?: CellStyle): void {
-		if (y < 0 || y >= this.height || len <= 0) return;
-		const x0 = Math.max(0, Math.floor(x));
-		const x1 = Math.min(this.width, Math.floor(x + len));
+		if (y < this.clipY0 || y >= this.clipY1 || len <= 0) return;
+		const x0 = Math.max(this.clipX0, Math.floor(x));
+		const x1 = Math.min(this.clipX1, Math.floor(x + len));
 		for (let col = x0; col < x1; col++) {
 			this.setCell(col, y, ch, style);
 		}
 	}
 
 	drawVLine(x: number, y: number, len: number, ch: string, style?: CellStyle): void {
-		if (x < 0 || x >= this.width || len <= 0) return;
-		const y0 = Math.max(0, Math.floor(y));
-		const y1 = Math.min(this.height, Math.floor(y + len));
+		if (x < this.clipX0 || x >= this.clipX1 || len <= 0) return;
+		const y0 = Math.max(this.clipY0, Math.floor(y));
+		const y1 = Math.min(this.clipY1, Math.floor(y + len));
 		for (let row = y0; row < y1; row++) {
 			this.setCell(x, row, ch, style);
 		}
