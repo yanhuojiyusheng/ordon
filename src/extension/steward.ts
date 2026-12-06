@@ -136,6 +136,29 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 	return { block: true, reason: deps.blocked };
 }
 
+/**
+ * 将 Boss 硬规则与人设注入 Pi 1.6 结构化系统提示词：
+ * - 优先写入 `event.systemPromptOptions.sections["steward-boss"]`，避免返回 `{ systemPrompt }`
+ *   触发 `forceSystemPrompt` 将全部结构化 section diff 折叠回 `messages[0]`；
+ * - 仅在不含 `systemPromptOptions` 的旧宿主/测试桩上回退返回 `{ systemPrompt }`。
+ */
+export function applyBossSystemPrompt(
+	event: { systemPrompt?: string; systemPromptOptions?: { sections?: Record<string, string> } },
+	extra: string,
+): { systemPrompt: string } | undefined {
+	const options = event.systemPromptOptions;
+	if (options && typeof options === "object") {
+		if (!options.sections || typeof options.sections !== "object") {
+			options.sections = {};
+		}
+		options.sections["steward-boss"] = extra;
+		return undefined;
+	}
+	return {
+		systemPrompt: `${event.systemPrompt ?? ""}\n\n<steward-boss>\n${extra}\n</steward-boss>`,
+	};
+}
+
 /** `tool_call` 事件里那个可变的参数对象：pi 1.6 起叫 `input`，老桩子可能是 `args`。 */
 export function toolCallArgs(record: ToolCallRecord): Record<string, unknown> | undefined {
 	return record.input ?? record.args;
@@ -707,6 +730,11 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const createStewardUi = (active: StewardRuntime): StewardUI =>
+		new StewardUI(pi, active, () => lastCtx, (inMode) => {
+			syncBossCodemode(inMode && active.config.codemode !== false);
+		});
+
 	/** 停掉当前会话的等待并恢复界面。rack 退出由调用方收尾。 */
 	const detachRuntime = (): StewardRuntime | undefined => {
 		cancelBossWait();
@@ -849,7 +877,7 @@ export default function (pi: ExtensionAPI) {
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		const nextRuntime = ensureRuntime(ctx);
 		if (wasInMode) {
-			ui = new StewardUI(pi, nextRuntime, () => lastCtx);
+			ui = createStewardUi(nextRuntime);
 			ui.attach();
 		}
 		queueMicrotask(() => {
@@ -926,7 +954,7 @@ export default function (pi: ExtensionAPI) {
 			const active = ensureRuntime(ctx);
 			active.restoreBossBranchPlan(handoff.plan);
 			if (handoff.inMode) {
-				ui = new StewardUI(pi, active, () => lastCtx);
+				ui = createStewardUi(active);
 				if (handoff.focus) active.focusOn(handoff.focus);
 				ui.attach();
 			}
@@ -1061,7 +1089,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const runtime = ensureRuntime(ctx);
-			ui ??= new StewardUI(pi, runtime, () => lastCtx);
+			ui ??= createStewardUi(runtime);
 			await runStewardCommand(args, {
 				runtime,
 				ui,
@@ -1118,7 +1146,7 @@ export default function (pi: ExtensionAPI) {
 		cancelBossWait,
 	);
 
-	// 进入 steward 模式后，把 boss 硬规则与人设追加到系统提示里；退出即消失（每次 run 重新拼）。
+	// 进入 steward 模式后，通过 Pi 1.6 结构化 section 注入 boss 硬规则与人设；退出即随 diff 移除。
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
 		bossAwaitingReply = false;
@@ -1128,9 +1156,7 @@ export default function (pi: ExtensionAPI) {
 		if (!activeInMode) return;
 		const paths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const extra = buildBossPrompt(paths);
-		return {
-			systemPrompt: `${event.systemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`,
-		};
+		return applyBossSystemPrompt(event, extra);
 	});
 
 	/**
@@ -1191,7 +1217,7 @@ export default function (pi: ExtensionAPI) {
 					} else {
 						resumedCount = active.resumeTasks();
 					}
-					ui ??= new StewardUI(pi, active, () => lastCtx);
+					ui ??= createStewardUi(active);
 					ui.attach();
 					active.focusOn(undefined);
 					const note = resumedCount ? `\n\n[steward] 已恢复 ${resumedCount} 项暂停的工作。` : "";

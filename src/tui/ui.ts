@@ -121,15 +121,18 @@ export class StewardUI {
 	private readonly pi: ExtensionAPI;
 	private readonly runtime: StewardRuntime;
 	private readonly getCtx: () => ExtensionContext | undefined;
+	private readonly onModeChange?: (inMode: boolean) => void;
 
 	constructor(
 		pi: ExtensionAPI,
 		runtime: StewardRuntime,
 		getCtx: () => ExtensionContext | undefined,
+		onModeChange?: (inMode: boolean) => void,
 	) {
 		this.pi = pi;
 		this.runtime = runtime;
 		this.getCtx = getCtx;
+		this.onModeChange = onModeChange;
 	}
 
 	get inMode(): boolean {
@@ -140,6 +143,7 @@ export class StewardUI {
 	enter(task?: string): void {
 		if (!this.active) {
 			this.active = true;
+			this.onModeChange?.(true);
 			this.apply();
 		}
 		this.refresh();
@@ -206,6 +210,7 @@ export class StewardUI {
 	exit(): void {
 		if (!this.active) return;
 		this.active = false;
+		this.onModeChange?.(false);
 		if (this.renderTimer) clearTimeout(this.renderTimer);
 		this.renderTimer = undefined;
 		const ctx = this.getCtx();
@@ -221,6 +226,7 @@ export class StewardUI {
 	attach(): void {
 		if (!this.active) {
 			this.active = true;
+			this.onModeChange?.(true);
 			this.apply();
 		}
 		this.refresh();

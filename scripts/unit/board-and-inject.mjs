@@ -678,6 +678,65 @@ await check("缓存：成员系统提示词彻底去 <cwd> 并归一化相对路
 	assert(attachMemberCwdBlock(null, wtB) === null, "fresh 为 null 时应返回 null");
 });
 
+await check("缓存优化：Boss 进模式即同步 codemode 且经结构化 section 注入，Turn 1→Turn 2 零前缀击穿", async () => {
+	const { applyBossSystemPrompt } = await load("extension/steward.js");
+	const { StewardUI } = await load("tui/ui.js");
+	const { buildSystemPromptSections, diffSystemPromptSections } = await import(
+		"../../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js"
+	);
+
+	// 1) 进入模式时 onModeChange(true) 必须在 sendUserMessage 之前触发，确保 Turn 1 就已带 codemode。
+	const timeline = [];
+	let activeTools = ["read", "bash", "edit", "write"];
+	const fakePi = {
+		getActiveTools: () => [...activeTools],
+		getAllTools: () => [{ name: "read" }, { name: "bash" }, { name: "edit" }, { name: "write" }, { name: "codemode" }],
+		setActiveTools: (next) => {
+			activeTools = [...next];
+			timeline.push(`setActiveTools:${activeTools.includes("codemode")}`);
+		},
+		sendUserMessage: (text) => {
+			timeline.push(`sendUserMessage:codemode=${activeTools.includes("codemode")}:${text}`);
+		},
+	};
+	const fakeRuntime = { focus: undefined, tracker: { get: () => undefined } };
+	const ui = new StewardUI(fakePi, fakeRuntime, () => undefined, (inMode) => {
+		if (inMode && !activeTools.includes("codemode")) fakePi.setActiveTools([...activeTools, "codemode"]);
+		if (!inMode && activeTools.includes("codemode")) fakePi.setActiveTools(activeTools.filter((n) => n !== "codemode"));
+	});
+	ui.enter("重构鉴权模块");
+	assert(
+		timeline[0] === "setActiveTools:true" && timeline[1]?.startsWith("sendUserMessage:codemode=true:"),
+		`进入模式应在 Turn 1 发消息前就激活 codemode：${JSON.stringify(timeline)}`,
+	);
+	ui.exit();
+	assert(timeline.at(-1) === "setActiveTools:false", "退出模式应同步还原 codemode 激活态");
+
+	// 2) applyBossSystemPrompt 写 Pi 1.6 结构化 sections["steward-boss"] 而非返回 forceSystemPrompt，Turn 1 与 Turn 2 零 diff。
+	const makeBossOptions = () => ({
+		cwd: "/repo",
+		selectedTools: ["read", "bash", "edit", "write", "codemode"],
+		toolSnippets: { read: "read file", codemode: "run batch script" },
+		sections: {},
+	});
+	const turn1Opts = makeBossOptions();
+	const ret1 = applyBossSystemPrompt({ systemPromptOptions: turn1Opts }, "BOSS RULES");
+	assert(ret1 === undefined, "支持 systemPromptOptions 时不得返回 { systemPrompt } 触发 forceSystemPrompt");
+	assert(turn1Opts.sections["steward-boss"] === "BOSS RULES", "应写入 sections['steward-boss']");
+	const sec1 = buildSystemPromptSections(turn1Opts);
+	assert(sec1["steward-boss"] === "<steward-boss>\nBOSS RULES\n</steward-boss>", `Pi 1.6 应将 section 包裹为 <steward-boss>：${sec1["steward-boss"]}`);
+	assert(sec1.tools?.includes("codemode"), "Turn 1 系统提示词已含 codemode 说明");
+
+	const turn2Opts = makeBossOptions();
+	applyBossSystemPrompt({ systemPromptOptions: turn2Opts }, "BOSS RULES");
+	const sec2 = buildSystemPromptSections(turn2Opts);
+	assert(diffSystemPromptSections(sec1, sec2) === undefined, "Turn 1 → Turn 2 系统提示词分段 diff 必须为 undefined（零击穿）");
+
+	// 3) 旧桩子不含 systemPromptOptions 时仍保持兼容回退。
+	const legacy = applyBossSystemPrompt({ systemPrompt: "BASE" }, "BOSS RULES");
+	assert(legacy?.systemPrompt === "BASE\n\n<steward-boss>\nBOSS RULES\n</steward-boss>", "旧宿主回退形状应保持兼容");
+});
+
 await check("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化不破坏 scope 与跨轮缓存前缀", async () => {
 	const { buildMemberState } = await load("workflow/inject.js");
 	const team = {
