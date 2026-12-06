@@ -89,7 +89,7 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 		const paths = stewardPaths(dir);
 		const boss = buildBossPrompt(paths);
 		assert(!/\{\{[^}]+\}\}/.test(boss), "boss 提示词不应包含未展开占位符");
-		for (const keyword of ["update_task", "plan(", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "常驻部门", "/steward dept new"]) {
+		for (const keyword of ["update_task", "plan(", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "常驻部门", 'dept({ action: "create"', "直属（优先派活）"]) {
 			assert(boss.includes(keyword), `boss 提示词应包含关键协作约定：${keyword}`);
 		}
 

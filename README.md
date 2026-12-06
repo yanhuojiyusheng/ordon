@@ -22,7 +22,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
                                  # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
 /steward view                   # 打开终端全屏团队可视化（boss 置顶、部门分栏、实时状态、消息箭头与 k 任务 / p 执行计划面板，Esc/q 退出）
-/steward dept                   # 列部门；dept new <部门> <部长> 建部，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离
+/steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离
 /steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
 /steward hire w1:阿岩 --部门 docs  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（空团队首批与超阈值扩编弹审批）
 /steward fire w1                # 暂离（开除）：停活归档，30 分钟内可 recall 恢复原会话；逾期离职，同名再招是新人（代次+1）
@@ -233,18 +233,20 @@ fire({ names: ["w1", "w2"] })
 
 ### 部门
 
-部门跨任务常驻，只有 boss 能建，且**建部必须带部长**（部长必须是已在岗的成员）：
+部门跨任务常驻，支持**多级树形嵌套**（默认 `maxDepartmentDepth = 2`，即 `boss → 一级部门 → 二级子部门 → 员工` 共 3 级管理层，可在 `config.json` 配置），且**建部必须带部长**（部长必须是已在岗成员）。boss 与未达层级上限的部长均可通过 `dept` 工具调整组织架构，用户也可用 `/steward dept` 命令直接管理：
 
 ```
-/steward dept                          # 列部门 + 直属 boss 的成员
-/steward dept new docs 阿管             # 建部「docs」，阿管任部长（同时升为 manager）
-/steward dept lead docs 阿贰            # 部长离任后补任
+/steward dept                                    # 按完整多级树形列部门 + 直属 boss 成员
+/steward dept new eng 林舟                        # 建一级部门「eng」，林舟任部长（同时升为 manager）
+/steward dept new cache 陈屿 --parent eng         # 在「eng」下建二级子部门「cache」，陈屿任子部长
+/steward dept move cache 阿岩 何明                # 将已有成员调入目标部门（传 direct 调回直属 boss）
+/steward dept lead eng 阿贰                       # 部长离任后补任或换任
 ```
 
-- 部门的成员由部长管理（派活、开除、写笔记都限本部门）；**不在任何部门 = 直属 boss**，
-  部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和规划者。
-- 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/handover.json`，
-  补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
+- **分治阈值与自动通知**：直属人数 < 3 人无需建部，直属超过 5 人时 `hire` 会给出建部/划分子部门建议；调用 `dept` 建部、调人或换帅后，系统自动 `rebind` 受影响成员的角色与工具、刷新 `[STEWARD ACTIVE]` 编制块，并静默写入组织变更通知（不额外唤醒模型、不打断在途任务）。
+- **两级向下可见与树形隔离**：boss 与各级部长在 `[TEAM]` 中均采用统一的向下两级可见模型（第一级为直属成员与直属下级部长，优先派活；第二级为下级部长的直属下属；更深层级对上级透明，boss 仍保留显式 `taskId` 查询与全局兜底权限）。普通成员只见完整直线上级汇报链（如 `二级部长 → 一级部长 → boss`）与同部门同事；部长之间仅同父级兄弟部长可见可协作（跨分支硬隔离）；`/steward view`、`/steward dept` 与 `/steward status` 等人类视图始终展示完整多级树。
+- **不在任何部门 = 直属 boss**，部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和规划者，其 `worktree` 查看/清理范围覆盖本部门与直属子部门（主分支 `merge` 仍归 boss）。
+- 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/handover.json`（二级子部长向上汇报时若父部长空缺，同样落入父部门交接簿），补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
 - 员工提示词首行写明归属（`你是「docs」部门的成员。` / `你是 boss 直属的成员。`）。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
@@ -275,6 +277,7 @@ fire({ names: ["w1", "w2"] })
 | `plan({ note?, steps })` | 全员共用的 2～8 步三态个人执行清单（传 `[]` 清空，多单并行角色可选传 `taskId`；琐碎或 1～2 步任务严禁调用，零弹窗、零重锚保缓存、返回零 Token 常量回执 `"Plan updated"`） |
 | `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
+| `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
 | `create_task({ target, goal, ... })` | 正式立项或派活（`target: "boss"` 自建根任务，或派给成员挂入目标 `[TASKS]`）；`goal` 只写核心目标，`files`（支持 `file:line`）/`context`/`boundaries`/`verify`/`isolate` 按需选填、缺省留空 |
 | `update_task({ taskId, goal?, ... })` | 就地修订未结单任务契约；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree |
 | `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
@@ -348,7 +351,7 @@ Current: t-20261204-01 [active] · 修复 README 里的错字
   handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
   sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl，
                         # 若名字本身与代次同形（如成员 a.2）会让位到 <name>/<代次>.jsonl
-  config.json           # 可选：覆盖 rackSize/maxTeamSize/阈值/超时/bossDelivery/roleModels/roleThinking/codemode/readonlySandbox/view
+  config.json           # 可选：覆盖 rackSize/maxTeamSize/maxDepartmentDepth/阈值/超时/bossDelivery/roleModels/roleThinking/codemode/readonlySandbox/view
 
 .pi/steward-locks/      # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```

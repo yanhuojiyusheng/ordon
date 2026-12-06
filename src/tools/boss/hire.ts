@@ -59,6 +59,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		promptGuidelines: [
 			"先看现有成员：有空闲且角色/领域匹配的成员时优先复用，避免重复招人。",
 			"当缺少对应角色（worker/reviewer/planner）、有 ≥2 条互不重叠的子任务可并行加速但空闲 worker 不足、或跨领域需隔离上下文时，主动调用 hire 补员。",
+			"直属人数 < 3 人无需建部；直属超过 5 人时，优先用 dept 工具把现有直属成员划分进常驻部门并任命部长，避免扁平管理跨度过大。",
 			"已有团队招完少于 10 人免审批直接入册；满 10 人后仅单批 ≥ ceil(当前人数×30%) 才需用户审批（如 10 人时一次招 3 人及以上）。",
 		],
 		parameters,

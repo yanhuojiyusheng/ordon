@@ -358,7 +358,7 @@ check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss�
 		assert(text.includes("直属 boss") || text.includes("boss 直属"), `${label} 要写「直属 boss」这个归属`);
 	}
 	assert(/建部必须带部长|建部要有部长/.test(`${readme}${design}`), "要说明建部必须带部长");
-	assert(boss.includes("/steward dept new"), "boss 硬规则要告诉它怎么建部");
+	assert(boss.includes('dept({ action: "create"'), "boss 硬规则要告诉它怎么用 dept 工具建部");
 	// general 不再是兜底部门：只有当作文档说明「已迁移」时才能出现。
 	const generalUses = [...(`${readme}${design}`).matchAll(/general/g)].length;
 	assert(generalUses > 0, "要说明老数据里的 general 已迁移（否则用户会以为还在用）");
