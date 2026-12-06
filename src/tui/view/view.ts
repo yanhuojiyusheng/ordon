@@ -686,6 +686,8 @@ export class StewardViewComponent implements Component {
 		}
 		const count = this.currentTasksCount();
 		const maxIdx = Math.max(0, count - 1);
+		// 列表实时缩短后光标可能越界：先收敛到可见末行，↑/PageUp 才能从当前高亮行出发而不多耗一次按键。
+		this.tasksCursor = Math.min(this.tasksCursor, maxIdx);
 		if (matchesKey(data, "up")) {
 			this.tasksCursor = Math.max(0, this.tasksCursor - 1);
 			this.tui.requestRender();

@@ -2596,3 +2596,58 @@ await check("view/tasks-width：宽屏历史树与在途树按剩余列宽完整
 	const narrowPlain = narrowRendered.map((l) => stripTerminalSequences(l)).join("\n");
 	assert(/… \(/.test(narrowPlain), `窄屏截断后省略号与元信息括号间仍应保留空格：\n${narrowPlain}`);
 });
+
+await check("view/tasks-panel：列表实时缩短后 ↑/PageUp 从可见高亮行开始导航", () => {
+	const team = makeTeamFixture(1, 2);
+	const titles = ["任务甲正文", "任务乙正文", "任务丙正文", "任务丁正文", "任务戊正文", "任务己正文", "任务庚正文", "任务辛正文", "任务壬正文", "任务癸正文"];
+	const rowsOf = (n) =>
+		Array.from({ length: n }, (_, i) => ({
+			taskId: `t-nav-${i}`,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "m1",
+			targetLabel: "承远",
+			department: "前端部",
+			state: "active",
+			text: titles[i],
+			createdAt: 10_000 + i,
+		}));
+	let rows = rowsOf(3);
+	const source = { ...makeSnapshotSource(team), inFlightTasks: () => rows, taskHistory: () => [] };
+	const comp = new StewardViewComponent(
+		{ terminal: { rows: 32, columns: 110 }, requestRender() {} },
+		fakeTheme("dark"),
+		new ViewFeed(),
+		{ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false }) },
+		[],
+		() => {},
+	);
+	const plain = () => comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+	const selected = () => plain().split("\n").find((l) => l.includes("▸")) ?? "";
+
+	comp.handleInput("k");
+	plain();
+	comp.handleInput("\x1b[B");
+	comp.handleInput("\x1b[B");
+	plain();
+	assert(comp.tasksCursor === 2 && selected().includes("任务丙正文"), `三行时下移到末行应选中丙：\n${plain()}`);
+
+	// 实时缩短到两行：未按键前渲染只钳显示，光标仍是旧值；第一次 ↑ 应从可见末行弹到前一行。
+	rows = rowsOf(2);
+	plain();
+	assert(comp.tasksCursor === 2, `缩短后未按键盘时光标可保留旧值，等待输入前收敛：${comp.tasksCursor}`);
+	comp.handleInput("\x1b[A");
+	assert(comp.tasksCursor === 0 && selected().includes("任务甲正文"), `缩为两行后第一次 ↑ 不应停在末行，应选中甲：\n${plain()}`);
+
+	// 翻页键、PageDown、PageUp 也都从可见高亮行出发：十行末页缩到三行后 PageUp 应回到首行。
+	rows = rowsOf(10);
+	plain();
+	comp.handleInput("\x1b[6~");
+	comp.handleInput("\x1b[6~");
+	plain();
+	assert(comp.tasksCursor === 9 && selected().includes("任务癸正文"), `十行时两次 PageDown 应选中末行癸：${comp.tasksCursor}`);
+	rows = rowsOf(3);
+	plain();
+	comp.handleInput("\x1b[5~");
+	assert(comp.tasksCursor === 0 && selected().includes("任务甲正文"), `缩为三行后 PageUp 应从可见末行跳到首行甲：\n${plain()}`);
+});
