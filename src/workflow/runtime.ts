@@ -232,6 +232,9 @@ export class StewardRuntime {
 					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] 卡死提醒投递失败（${status.name}）:`, (error as Error).message);
 				}
 			},
+			(name, totalActiveMs) => {
+				this.persistMemberActiveMs(name, totalActiveMs);
+			},
 		);
 
 		const host = this.createHostBridge();
@@ -325,6 +328,23 @@ export class StewardRuntime {
 			cancelTasks: (targets) => rt.cancelTasks(targets),
 			quiesceTasks: (taskIds) => rt.tasks.quiesceTasks(taskIds),
 			recoverQuiesced: (taskIds, generations) => rt.tasks.recoverQuiesced(taskIds, generations),
+			dropTaskTracking: (taskId) => {
+				rt.pending.delete(taskId);
+				return rt.concurrentTasks.delete(taskId);
+			},
+			completeConcurrentTask: (taskId) => {
+				if (!rt.concurrentTasks.delete(taskId)) return false;
+				rt.pending.delete(taskId);
+				return true;
+			},
+			rebindPendingAssigner: (taskId, next) => {
+				const pending = rt.pending.get(taskId);
+				if (!pending) return;
+				pending.assigner = next.assigner;
+				pending.sender = next.sender;
+				pending.assignerDepartment = next.assignerDepartment;
+				pending.assignerGeneration = next.assignerGeneration;
+			},
 			reloadAssignedTasks: (force) => rt.tasks.reloadAssignedTasks(force),
 			mutateAssignedTasks: (mutate, opts) => rt.tasks.mutateAssignedTasks(mutate, opts),
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),
@@ -2204,6 +2224,32 @@ export class StewardRuntime {
 			totalActiveMs: this.team.bossActiveMs ?? 0,
 			...(this.team.bossLastEventAt ? { lastEventAt: this.team.bossLastEventAt } : {}),
 		};
+	}
+
+	/** 持久化成员累计活跃时长到 team.json（单调不减，旁路统计非阻塞，不拖慢状态追踪热路径）。 */
+	private persistMemberActiveMs(name: string, totalActiveMs: number): void {
+		if (this.closing || !name || name === "boss") return;
+		if (!Number.isFinite(totalActiveMs) || totalActiveMs <= 0) return;
+		const local = this.team.members[name];
+		if (!local || totalActiveMs <= (local.totalActiveMs ?? 0)) return;
+		try {
+			const next = withStateLock(this.paths, () => {
+				const team = loadTeam(this.paths);
+				const diskMember = team.members[name];
+				if (!diskMember) return undefined;
+				const merged = Math.max(diskMember.totalActiveMs ?? 0, totalActiveMs);
+				if (merged === (diskMember.totalActiveMs ?? 0)) return undefined;
+				diskMember.totalActiveMs = merged;
+				saveTeamNow(this.paths, team);
+				return team;
+			}, { timeoutMs: 0 });
+			if (next) {
+				Object.assign(this.team, next);
+				this.markRosterSaved();
+			}
+		} catch {
+			// 旁路统计落盘失败（含短锁忙）不影响主流程，下一次片段结算会自动追平单调最大值。
+		}
 	}
 
 	/** 持久化前台 boss 累计活跃时长与最近时间戳到 team.json。 */

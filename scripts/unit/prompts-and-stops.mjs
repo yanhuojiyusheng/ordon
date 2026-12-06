@@ -228,7 +228,14 @@ await check("停止：按成员或全员取消在跑和排队的任务，保留�
 	const { dir, paths, team } = freshProject("stop-members");
 	hireMembers(team, paths, [{ name: "w1", codename: "阿岩" }, { name: "w2", codename: "小满" }]);
 	saveTeam(paths, team);
-	const roster = JSON.stringify(loadTeam(paths));
+	const stripTiming = (t) => ({
+		...t,
+		revision: undefined,
+		members: Object.fromEntries(
+			Object.entries(t.members).map(([k, v]) => [k, { ...v, totalActiveMs: undefined }]),
+		),
+	});
+	const roster = JSON.stringify(stripTiming(loadTeam(paths)));
 	const receipts = [];
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => receipts.push(text) });
 	const aborts = [];
@@ -264,7 +271,7 @@ await check("停止：按成员或全员取消在跑和排队的任务，保留�
 		assert((await runtime.settlePending(1000)).abandoned.length === 0, "排队的任务应取消");
 		assert([stopped, queued, other].every((task) => !existsSync(task.reportPath)) && receipts.length === 0, "取消的任务不能发迟到回执");
 		assert(notices.every(({ level }) => level === "info"), "成功停止应给出确认");
-		assert(JSON.stringify(loadTeam(paths)) === roster && runtime.pool.sessionOf("w1") === session, "花名册和会话必须保留");
+		assert(JSON.stringify(stripTiming(loadTeam(paths))) === roster && runtime.pool.sessionOf("w1") === session, "花名册和会话必须保留");
 		newTask = true;
 		const next = await runtime.talk("w1", "再接一单");
 		await runtime.settlePending(1000);

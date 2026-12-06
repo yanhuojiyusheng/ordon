@@ -285,6 +285,15 @@ export interface RuntimeHost {
 	quiesceTasks(taskIds: ReadonlySet<string>): number;
 	/** 复核失败后把同代任务恢复成可继续处理（按停活前的条目引用快照，新代不接管）。 */
 	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): number;
+	/** 收口跨控制器对 pending/concurrentTasks 的写入：按 taskId 清理内存追踪条目。 */
+	dropTaskTracking(taskId: string): boolean;
+	/** 收口并发工单交卷：若 taskId 在 concurrentTasks 中则一并摘除 pending 并返回 true。 */
+	completeConcurrentTask(taskId: string): boolean;
+	/** 换任过户时同步更新内存中在途 pending 条目的派活人元数据。 */
+	rebindPendingAssigner(
+		taskId: string,
+		next: { assigner?: string; sender: string; assignerDepartment?: string; assignerGeneration?: number },
+	): void;
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,

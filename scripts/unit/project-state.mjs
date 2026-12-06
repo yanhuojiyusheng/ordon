@@ -1420,3 +1420,35 @@ await check("子目录启动（cwd ≠ repoRoot）：worktree 与索引锚定 cw
 		rmSync(repo, { recursive: true, force: true });
 	}
 });
+
+await check("StatusTracker.onActiveMs 接线：成员累计活跃时长单调持久化至 team.json 并跨重启保留", async () => {
+	const { load, hireMembers, saveTeam, loadTeam, ensureDirs, runtimeModule } = await import("./lib/context.mjs");
+	const { stewardPaths } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-active-ms-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "小满", role: "worker", department: "" }], hireMembers);
+		saveTeam(paths, team);
+
+		const rt = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		try {
+			rt.tracker.begin("w1", "t-active-1");
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			rt.tracker.finish("w1");
+			const afterFirst = loadTeam(paths).members.w1?.totalActiveMs ?? 0;
+			assert(afterFirst > 0, `第一轮结束后 team.json 应持久化 totalActiveMs > 0，实际 ${afterFirst}`);
+
+			rt.tracker.begin("w1", "t-active-2");
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			rt.tracker.finish("w1");
+			const afterSecond = loadTeam(paths).members.w1?.totalActiveMs ?? 0;
+			assert(afterSecond > afterFirst, `第二轮结束后 totalActiveMs 应单调递增（${afterFirst} → ${afterSecond}）`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

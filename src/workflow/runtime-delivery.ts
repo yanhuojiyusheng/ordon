@@ -533,8 +533,7 @@ export class DeliveryController {
 					},
 					this.host.usageOf(sender.name),
 				);
-				if (this.host.concurrentTasks.delete(doneTaskId)) {
-					this.host.pending.delete(doneTaskId);
+				if (this.host.completeConcurrentTask(doneTaskId)) {
 					if (this.host.options.sessionId) {
 						try {
 							updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== doneTaskId));

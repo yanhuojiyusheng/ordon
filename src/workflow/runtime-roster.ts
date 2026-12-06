@@ -446,7 +446,6 @@ export class RosterController {
 			for (const rec of tasks.values()) {
 				if (rec.assignerDepartment !== deptName) continue;
 				if (rec.assigner === "boss" || rec.assigner === "user" || rec.assigner === newManagerName) continue;
-				const pending = this.host.pending.get(rec.taskId);
 				if (rec.target === newManagerName) {
 					rec.assigner = fallbackAssigner;
 					rec.assignerLabel = fallbackLabel;
@@ -455,12 +454,12 @@ export class RosterController {
 					if (fallbackGen !== undefined) rec.assignerGeneration = fallbackGen;
 					else delete rec.assignerGeneration;
 					if (rec.run) rec.run.sender = fallbackLabel;
-					if (pending) {
-						pending.assigner = fallbackAssigner === "boss" ? undefined : fallbackAssigner;
-						pending.sender = fallbackLabel;
-						pending.assignerDepartment = fallbackDept;
-						pending.assignerGeneration = fallbackGen;
-					}
+					this.host.rebindPendingAssigner(rec.taskId, {
+						assigner: fallbackAssigner === "boss" ? undefined : fallbackAssigner,
+						sender: fallbackLabel,
+						assignerDepartment: fallbackDept,
+						assignerGeneration: fallbackGen,
+					});
 					transferredToSuperior.push({ taskId: rec.taskId, to: fallbackLabel });
 					markDirty();
 					continue;
@@ -469,12 +468,12 @@ export class RosterController {
 				rec.assignerLabel = newMgr.codename;
 				rec.assignerGeneration = newMgrGen;
 				if (rec.run) rec.run.sender = newMgr.codename;
-				if (pending) {
-					pending.assigner = newManagerName;
-					pending.sender = newMgr.codename;
-					pending.assignerDepartment = deptName;
-					pending.assignerGeneration = newMgrGen;
-				}
+				this.host.rebindPendingAssigner(rec.taskId, {
+					assigner: newManagerName,
+					sender: newMgr.codename,
+					assignerDepartment: deptName,
+					assignerGeneration: newMgrGen,
+				});
 				transferredToNew.push(rec.taskId);
 				markDirty();
 			}
@@ -1011,8 +1010,7 @@ export class RosterController {
 	 */
 	private dropPendingStopped(stopped: ReadonlySet<string>): void {
 		for (const taskId of stopped) {
-			this.host.pending.delete(taskId);
-			this.host.concurrentTasks.delete(taskId);
+			this.host.dropTaskTracking(taskId);
 		}
 	}
 
