@@ -69,6 +69,8 @@ export interface InjectInput {
 	pausedMembers?: number;
 	/** 可选的暂停原因。 */
 	pausedReason?: string;
+	/** 非 Boss 主体（如 manager 自主招人/离职/调部）引起的外部组织变更版本号，纳入 Boss 强一致 scope 立即重锚。 */
+	externalRevision?: number;
 }
 
 /** 块 + 它属于哪个 scope（`scope` 变立刻重锚，`lazyScope` 变走搭便车与 33 轮兜底）。 */
@@ -293,13 +295,13 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const bossTasks = input.bossTasks ?? [];
 	const taskText = (input.task ?? "").trim();
 
-	// 强一致 scope：仅空团队首建切换（0 ↔ N）、审批状态切换与卡死告警会立刻重锚；
-	// 收尾终态（finished）与其余由 Boss 自身工具触发的变更一样归入 lazyScope，
-	// 避免 Boss 调完 finish_task 吐最后一句交付总结时击穿整段对话缓存。
+	// 强一致 scope：空团队首建切换（0 ↔ N）、审批状态切换、卡死告警及非 Boss 主体引发的组织变更会立刻重锚；
+	// 收尾终态（finished）与其余由 Boss 自身工具触发的变更归入 lazyScope，保住前缀缓存。
 	const scope = [
 		members.length === 0 ? "empty" : "has-team",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		input.approval ?? "-",
+		`ext=${input.externalRevision ?? 0}`,
 	].join("|");
 
 	if (input.finished && bossTasks.length === 0) {
@@ -665,18 +667,19 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	lines.push(formatMemberTasks(tasks, input.paths));
 
 	// 成员侧双层 scope：
-	// - 强一致 scope：自身角色/部门、个人交接笔记、自身工单（新派活/update_task/结单）变化时立刻重锚；
-	// - 慢变 lazyScope：同事名单（[TEAM]）与全局黑板（[BOARD]）变化走搭便车 + 33 轮兜底，避免 Boss 招人或写黑板把在途成员的缓存集体打穿；
-	// - facts 与 plan 不进任一 scope，下次重锚时顺带刷新。
+	// - 强一致 scope：自身角色/部门、个人交接笔记、全局黑板（[BOARD] 架构纠偏/基线）与自身工单变化时立刻重锚；
+	// - 慢变 lazyScope：同事名单（[TEAM]）、阶段事实（[FACTS]）与上级标题走搭便车 + 12 轮兜底；
+	// - plan 仍不进任一 scope，下次重锚时顺带刷新。
 	const scope = [
 		member.role,
 		dept,
 		shortHash(notes),
+		shortHash(board),
 		tasks.map((t) => `${t.taskId}:${t.state}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${shortHash(t.text)}`).join(","),
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
-		shortHash(board),
+		shortHash(facts),
 		tasks.map((t) => t.parentTitle ?? "").join(","),
 	].join("|");
 

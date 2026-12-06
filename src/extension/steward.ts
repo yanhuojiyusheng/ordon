@@ -1220,6 +1220,7 @@ export default function (pi: ExtensionAPI) {
 					ui ??= createStewardUi(active);
 					ui.attach();
 					active.focusOn(undefined);
+					live.requestReanchor(sessionKey(ctx));
 					const note = resumedCount ? `\n\n[steward] 已恢复 ${resumedCount} 项暂停的工作。` : "";
 					return { action: "transform", text: `${messageFrom("user", event.text)}${note}` };
 				} catch (error) {

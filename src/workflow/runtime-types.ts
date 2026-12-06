@@ -251,6 +251,8 @@ export interface RuntimeHost {
 	memberContextOf(name: string, reanchor?: boolean): MemberContextBlock | null;
 	syncMemberContext(name: string, reanchor?: boolean): Promise<void>;
 	broadcastMemberContexts(reanchor?: boolean): void;
+	/** 标记非 Boss 主体触发了组织变更，推动 Boss 下轮立即重锚状态块（不误伤 Boss 自身工具缓存）。 */
+	markBossExternalStateChange(): void;
 	emitViz(event: VizEvent): void;
 	onChange(): void;
 	onWarning(message: string): void;

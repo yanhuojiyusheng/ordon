@@ -57,6 +57,7 @@ export class PlanState {
 		pausedTasks?: number;
 		pausedMembers?: number;
 		pausedReason?: string;
+		externalRevision?: number;
 	}): StewardState | undefined {
 		const state = buildStewardState({
 			task: this.task,
@@ -70,6 +71,7 @@ export class PlanState {
 			stalls: this.stallNotes,
 			tasks: input.tasks,
 			pendingReview: input.pendingReview,
+			...(input.externalRevision !== undefined ? { externalRevision: input.externalRevision } : {}),
 			...(input.paused
 				? {
 						paused: true,

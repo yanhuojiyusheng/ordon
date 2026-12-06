@@ -163,6 +163,8 @@ export class StewardRuntime {
 	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
 	private mainWriter: Promise<void> | undefined;
 	private mainWriterMember: string | undefined;
+	/** 非 Boss 主体触发的花名册/部门变更计数，纳入 Boss 强一致 scope 防止过期花名册滞后。 */
+	private bossExternalRevision = 0;
 	/** 包含排队及正在收尾的任务，用于等待清理。 */
 	private draining = new Set<Promise<void>>();
 	private taskQueues = new Map<string, Promise<void>>();
@@ -314,6 +316,7 @@ export class StewardRuntime {
 			memberContextOf: (name, reanchor) => rt.memberContextOf(name, reanchor),
 			syncMemberContext: (name, reanchor) => rt.syncMemberContext(name, reanchor),
 			broadcastMemberContexts: (reanchor) => rt.broadcastMemberContexts(reanchor),
+			markBossExternalStateChange: () => { rt.bossExternalRevision += 1; },
 			emitViz: (event) => rt.emitViz(event),
 			onChange: () => { rt.options.onChange?.(); },
 			onWarning: (msg) => { rt.options.onWarning?.(msg); },
@@ -2762,6 +2765,7 @@ export class StewardRuntime {
 			pendingReview,
 			lastRequest: this.lastRequest,
 			revisionCount: this.tracker.revisionCount,
+			externalRevision: this.bossExternalRevision,
 			...(this.paused
 				? {
 					paused: true,

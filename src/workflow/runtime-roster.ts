@@ -236,6 +236,7 @@ export class RosterController {
 					? `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长`
 					: `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」`,
 			);
+			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
 			const parentNote = deptParent ? `（隶属「${deptParent}」）` : "";
 			const movedNote = movedNames.length > 0
@@ -324,6 +325,7 @@ export class RosterController {
 			const warnings = await this.syncRestructuredMembers(moved, () =>
 				targetName ? `你已调入部门「${targetName}」` : "你已调回直属 boss（无部门）",
 			);
+			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
 			const who = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、");
 			const dest = targetName ? `部门「${targetName}」` : "直属 boss";
@@ -409,6 +411,7 @@ export class RosterController {
 					`新部长本人名下 ${transferredToSuperior.length} 条原部门工单已转归上级验收（${transferredToSuperior.map((x) => `${x.taskId}→${x.to}`).join("、")}）。`,
 				);
 			}
+			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
 			return {
 				ok: true,
@@ -884,6 +887,7 @@ export class RosterController {
 				actorLabel,
 				details: result.members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 			});
+			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.broadcastMemberContexts(false);
 			if (result.ok && result.status === "admitted") {
 				const directCount = directReportsOf(this.host.team, actor).length;
@@ -1384,6 +1388,7 @@ export class RosterController {
 			});
 			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
 			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
+			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.broadcastMemberContexts(false);
 			this.host.checkWaitStalls();
 			this.host.onChange();

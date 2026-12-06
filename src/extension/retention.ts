@@ -65,7 +65,7 @@ export interface FreshBlock {
 }
 
 /** 慢变 `lazyScope` 变脏后，未遇免费窗口时主动重锚的默认兜底请求轮数。 */
-export const DEFAULT_LAZY_REANCHOR_TURNS = 33;
+export const DEFAULT_LAZY_REANCHOR_TURNS = 12;
 /**
  * 缓存 TTL 搭便车阈值（暂时调为 `Infinity` 禁用按时间猜过期）：
  * 实测 Gemini 可保活 10～15 分钟、DeepSeek 可保活 28 分钟以上，按固定短 TTL 猜过期反而会提前打穿活缓存；
@@ -300,10 +300,12 @@ function extractAssistantPromptTokens(message: unknown): number | undefined {
 
 /**
  * 扫描锚点之后新增的消息，判定是否发生了第三方透明压缩：
- * - `"immediate"`：显式 `compress` 等压缩工具结果或 `📦 [ACP]` 标记 —— 当轮缓存本已重建，立刻免费搭便车重锚；
- * - `"lazy"`：仅观测到上一轮 `usage` 的 prompt token 骤降（如 `bili_auto_fold` 滞后 1 轮感知）——
- *   标为 `lazyDirty` 进入搭便车/33 轮兜底，避免刚建好的折叠后缓存紧接着被二次打穿。
+ * - `"immediate"`：显式 `compress` 等压缩工具结果、`📦 [ACP]` 标记，或观测到 prompt token 骤降且当前锚点已落入较旧历史区间
+ *   （`anchorIndex < base.length - 4`，大概率已被 `bili_auto_fold` 折掉）—— 立刻重锚避免模型连续多轮失明；
+ * - `"lazy"`：观测到 prompt token 骤降但锚点仍在最近 4 条消息内（未被折掉）—— 标为 `lazyDirty` 避免二次击穿折叠后缓存。
  */
+const SIGNAL3_SAFE_TAIL_WINDOW = 4;
+
 function detectExternalCompression(
 	base: readonly unknown[],
 	scanStart: number,
@@ -330,7 +332,8 @@ function detectExternalCompression(
 			}
 		}
 	}
-	return sawDrop ? "lazy" : "none";
+	if (!sawDrop) return "none";
+	return retained.anchorIndex < base.length - SIGNAL3_SAFE_TAIL_WINDOW ? "immediate" : "lazy";
 }
 
 function makeLiveMessage(content: string): LiveMessage {
