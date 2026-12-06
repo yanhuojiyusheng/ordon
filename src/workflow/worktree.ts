@@ -835,19 +835,25 @@ export function findBrokenNodeModulesSymlinks(
 }
 
 /**
- * 跳过包管理器内部状态文件与虚拟存储，但保留 `.prisma`、`.nuxt`、`.vite`、`.cache` 等
- * 代码生成/构建运行时点号目录。
+ * 判断 `node_modules/` 下的点号条目是否应跳过投影：
+ * - 包管理器虚拟存储与元数据（`.pnpm`、`.yarn`、`.npm`、`.bun`、`.modules.yaml` 等）；
+ * - 可写构建/工具缓存目录（`.cache`、`.vite`、`.turbo`、`.next`、`.nuxt`、`.parcel-cache` 等）：
+ *   绝不能软链回主仓，否则并行 worktree 会互相写坏缓存并污染主仓；让各 worktree 在自身
+ *   真实 `node_modules/` 下按需生成隔离缓存即可。
+ * - 其余生成客户端目录（如 `.prisma`）保留投影以支持免重新生成直接运行测试。
  */
-function isPackageManagerDotEntry(name: string): boolean {
+function isExcludedNodeModulesDotEntry(name: string): boolean {
 	if (!name.startsWith(".")) return false;
-	return /^(?:\.pnpm(?:-|$|\.)|\.modules\.yaml$|\.package-lock\.json$|\.yarn(?:-|$|\.)|\.npm(?:-|$|\.)|\.bun(?:-|$|\.)|\.DS_Store$|\.ignored_)/i.test(name);
+	return /^(?:\.pnpm(?:-|$|\.)|\.modules\.yaml$|\.package-lock\.json$|\.yarn(?:-|$|\.)|\.npm(?:-|$|\.)|\.bun(?:-|$|\.)|\.DS_Store$|\.ignored_|\.(?:cache|vite|turbo|next|nuxt|parcel-cache|svelte-kit|output|astro|webpack|rspack|rollup\.cache|esbuild|vitest|jest|eslintcache|tsbuildinfo|tmp|temp)(?:$|\.))$/i.test(
+		name,
+	);
 }
 
 /**
  * 解析投影条目目标：
  * - 若条目在主仓已断链，返回 `undefined`（单条跳过，不连累整仓投影）；
- * - 若条目真实路径落入主仓源码树（且不在任何 `node_modules` 下），视为 Monorepo `workspace:*` 内部包，
- *   重映射到当前 worktree 对应路径，避免隔离测试静默读取主仓旧源码；
+ * - 若条目真实路径落入主仓根或主仓源码树（且不在任何 `node_modules` 下），视为 Monorepo `workspace:*` 内部包
+ *   （含子包对根包自身的自依赖 `rel === ""`），重映射到当前 worktree 对应路径，避免隔离测试静默读取主仓旧源码；
  * - 其余外部依赖直接指向主仓条目。
  */
 function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal: string): string | undefined {
@@ -855,7 +861,10 @@ function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal
 	try {
 		const targetReal = realpathSync(srcEntry);
 		const rel = relative(repoReal, targetReal);
-		if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+		if (rel === "") {
+			return checkoutReal;
+		}
+		if (!rel.startsWith("..") && !isAbsolute(rel)) {
 			const segments = rel.split(/[\\/]+/);
 			if (!segments.includes("node_modules")) {
 				const wtTarget = join(checkoutReal, rel);
@@ -868,31 +877,69 @@ function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal
 	return srcEntry;
 }
 
-/** 投影 `.bin` 条目：Windows `.cmd`/`.ps1` shim 优先复制以保 `%dp0%` 相对解析，其余走软链并支持 workspace 重定向。 */
+/**
+ * 复制 `.bin` shim 到 worktree 时，重映射其中相对指向主仓 `.pnpm` 虚拟存储的路径：
+ * worktree `node_modules/` 刻意不投影 `.pnpm` 目录，直接复制 pnpm 生成的 `.cmd`/`.ps1`/sh shim
+ * 会导致 `%dp0%\..\.pnpm\...` 或 `$basedir/../.pnpm/...` 指向不存在的 worktree `.pnpm`。
+ * 这里将其改写为主仓 `.pnpm` 路径，同时保留指向普通依赖与 workspace 内部包的相对解析。
+ */
+export function rewriteCopiedBinShim(content: string, srcBinDir: string): string {
+	const resolvePnpmTarget = (relPart: string): string => {
+		const isWinStyle = relPart.includes("\\") || /^[a-zA-Z]:[\\/]/.test(srcBinDir);
+		const normalizedBase = srcBinDir.replace(/\\/g, "/").replace(/\/+$/, "");
+		const parts = normalizedBase.split("/");
+		const relSegments = relPart.replace(/\\/g, "/").split("/").filter(Boolean);
+		for (const seg of relSegments) {
+			if (seg === "..") {
+				if (parts.length > 1) parts.pop();
+			} else if (seg !== ".") {
+				parts.push(seg);
+			}
+		}
+		const joined = parts.join("/");
+		return isWinStyle ? joined.replace(/\//g, "\\") : joined;
+	};
+	return content
+		.replace(
+			/(?:%dp0%|%~dp0)([\\/]?(?:\.\.[\\/])+(?:node_modules[\\/])?\.pnpm)(?=[\\/;"'\s]|$)/gi,
+			(_m, relPart: string) => resolvePnpmTarget(relPart),
+		)
+		.replace(
+			/\$(?:\{)?basedir(?:\})?((?:[\\/]\.\.)+(?:[\\/]node_modules)?[\\/]\.pnpm)(?=[\\/;"'\s]|$)/gi,
+			(_m, relPart: string) => resolvePnpmTarget(relPart),
+		);
+}
+
+function copyBinShim(srcBin: string, resolved: string, dstBin: string): boolean {
+	try {
+		const st = statSync(resolved);
+		if (!st.isFile()) return false;
+		if (st.size <= 128 * 1024) {
+			const buf = readFileSync(resolved);
+			if (!buf.includes(0)) {
+				const rewritten = rewriteCopiedBinShim(buf.toString("utf8"), dirname(srcBin));
+				writeFileSync(dstBin, rewritten, { encoding: "utf8", mode: st.mode });
+				return true;
+			}
+		}
+		copyFileSync(resolved, dstBin);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** 投影 `.bin` 条目：Windows `.cmd`/`.ps1` shim 优先复制并重映射 `.pnpm` 路径，其余走软链并支持 workspace 重定向。 */
 function projectBinEntry(srcBin: string, dstBin: string, binName: string, repoReal: string, checkoutReal: string): boolean {
 	const resolved = resolveProjectedTarget(srcBin, repoReal, checkoutReal);
 	if (!resolved) return false;
 	if (process.platform === "win32" && /\.(?:cmd|ps1|bat)$/i.test(binName)) {
-		try {
-			if (statSync(resolved).isFile()) {
-				copyFileSync(resolved, dstBin);
-				return true;
-			}
-		} catch {
-			// 回退软链。
-		}
+		if (copyBinShim(srcBin, resolved, dstBin)) return true;
 	}
 	if (createSafeSymlink(resolved, dstBin)) return true;
-	// Windows 非开发者模式无法创建文件软链时，对小可执行 shim 退回复制。
+	// Windows 非开发者模式无法创建文件软链时，对小可执行 shim 退回复制（并重映射 .pnpm 路径）。
 	if (process.platform === "win32") {
-		try {
-			if (statSync(resolved).isFile()) {
-				copyFileSync(resolved, dstBin);
-				return true;
-			}
-		} catch {
-			return false;
-		}
+		return copyBinShim(srcBin, resolved, dstBin);
 	}
 	return false;
 }
@@ -947,8 +994,9 @@ function projectSingleNodeModulesDir(
 				continue;
 			}
 			if (name.startsWith(".")) {
-				// 跳过包管理器元数据与虚拟存储；其余真实点号目录（如 `.prisma`、`.nuxt`、`.vite`）按需投影。
-				if (isPackageManagerDotEntry(name)) continue;
+				// 跳过包管理器元数据、虚拟存储与可写构建缓存（.vite/.cache/.turbo/.next/.nuxt 等）；
+				// 其余生成客户端目录（如 `.prisma`）按需投影。
+				if (isExcludedNodeModulesDotEntry(name)) continue;
 				let isDotDir = false;
 				try {
 					isDotDir = statSync(srcEntry).isDirectory();
@@ -1024,11 +1072,11 @@ const WORKSPACE_SCAN_SKIP = new Set([
 	"temp",
 ]);
 
-/** 发现 Monorepo 中自带 `node_modules` 的子包相对目录（最多扫描 2 层且上限 64 个，保持建树极速）。 */
+/** 发现 Monorepo 中自带 `node_modules` 的子包相对目录（支持最多 4 层嵌套如 `packages/scope/pkg`，上限 64 个）。 */
 function discoverWorkspaceNodeModulesRelDirs(repo: string): string[] {
 	const found: string[] = [];
 	const walk = (relDir: string, depth: number): void => {
-		if (found.length >= 64 || depth > 2) return;
+		if (found.length >= 64 || depth > 4) return;
 		const abs = relDir ? join(repo, relDir) : repo;
 		let entries;
 		try {
@@ -1046,7 +1094,7 @@ function discoverWorkspaceNodeModulesRelDirs(repo: string): string[] {
 				found.push(childRel);
 				continue;
 			}
-			if (depth < 2) walk(childRel, depth + 1);
+			if (depth < 4) walk(childRel, depth + 1);
 		}
 	};
 	walk("", 1);
@@ -1054,6 +1102,15 @@ function discoverWorkspaceNodeModulesRelDirs(repo: string): string[] {
 }
 
 export function projectWorktreeNodeModules(repo: string, checkoutPath: string): boolean {
+	// 根仓 `.pnpm/node_modules` 存在悬空软链时，连同全部 workspace 子包一并中止投影，
+	// 避免根仓失败后仍把指向破损根 `.pnpm` 的子包投影进 worktree。
+	const rootSrcNm = join(repo, "node_modules");
+	if (
+		existsSync(rootSrcNm) &&
+		findBrokenNodeModulesSymlinks(rootSrcNm, 1, { includeTopLevel: false, includeBin: false }).total > 0
+	) {
+		return false;
+	}
 	let repoReal: string;
 	let checkoutReal: string;
 	try {
@@ -1064,7 +1121,7 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 		checkoutReal = resolve(checkoutPath);
 	}
 	let projected = projectSingleNodeModulesDir(
-		join(repo, "node_modules"),
+		rootSrcNm,
 		join(checkoutPath, "node_modules"),
 		repoReal,
 		checkoutReal,

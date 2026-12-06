@@ -4209,3 +4209,98 @@ await check("P1 回归：git rebase 冲突（detached HEAD）不得绕过 pendin
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1 回归：node_modules 投影隔离可写点缓存、重映射 Windows .pnpm shim、支持自依赖与 3 层嵌套子包及根 .pnpm 断链全停", () => {
+	// 1) rewriteCopiedBinShim 正确改写 Windows .cmd/.ps1 与 POSIX sh 中的 .pnpm 相对路径，同时保留普通依赖/workspace 相对路径
+	const cmdShim =
+		'@SET "NODE_PATH=%dp0%\\..\\.pnpm\\node_modules"\r\n"%dp0%\\..\\.pnpm\\typescript@5.9.3\\node_modules\\typescript\\bin\\tsc" %*\r\n"%~dp0..\\.pnpm\\vitest\\bin.js"\r\n"%dp0%\\..\\@mono\\core\\cli.js"';
+	const rewrittenCmd = wt.rewriteCopiedBinShim(cmdShim, "C:\\repo\\node_modules\\.bin");
+	assert(
+		rewrittenCmd.includes("C:\\repo\\node_modules\\.pnpm\\node_modules") &&
+			rewrittenCmd.includes("C:\\repo\\node_modules\\.pnpm\\typescript@5.9.3\\node_modules\\typescript\\bin\\tsc") &&
+			rewrittenCmd.includes("C:\\repo\\node_modules\\.pnpm\\vitest\\bin.js"),
+		`Windows .cmd shim 的 .pnpm 路径应重映射到主仓：${rewrittenCmd}`,
+	);
+	assert(
+		rewrittenCmd.includes("%dp0%\\..\\@mono\\core\\cli.js"),
+		`指向普通包/workspace 包的相对路径应保持不变以指向 worktree：${rewrittenCmd}`,
+	);
+
+	const ps1Shim = '& node "$basedir/../../../../node_modules/.pnpm/tsc/bin.js" $args';
+	const rewrittenPs1 = wt.rewriteCopiedBinShim(ps1Shim, "C:\\repo\\packages\\app\\node_modules\\.bin");
+	assert(
+		rewrittenPs1.includes("C:\\repo\\node_modules\\.pnpm/tsc/bin.js") ||
+			rewrittenPs1.includes("C:\\repo\\node_modules\\.pnpm\\tsc/bin.js"),
+		`子包 .ps1 shim 应解析回主仓根 .pnpm：${rewrittenPs1}`,
+	);
+
+	// 2) 可写点缓存（.vite/.cache/.turbo/.next/.nuxt）不得软链回主仓；3 层嵌套子包与根包自依赖（rel === ""）应正确重定向到 worktree
+	const dir = freshRepo("wt-nm-iso-deep");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
+		writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "mono-root", version: "1.0.0" }));
+		writeFileSync(join(dir, "index.js"), "export const rootVer = 'main-root';\n");
+		mkdirSync(join(dir, "packages/scope/pkg"), { recursive: true });
+		writeFileSync(join(dir, "packages/scope/pkg/package.json"), JSON.stringify({ name: "@scope/pkg", version: "1.0.0" }));
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-q", "-m", "deep mono"], false);
+
+		const mainNm = join(dir, "node_modules");
+		const extPkg = join(mainNm, ".pnpm/ext@1.0.0/node_modules/ext");
+		mkdirSync(extPkg, { recursive: true });
+		writeFileSync(join(extPkg, "index.js"), "export const ext = 1;\n");
+		mkdirSync(join(mainNm, ".prisma/client"), { recursive: true });
+		writeFileSync(join(mainNm, ".prisma/client/index.js"), "export const p = 1;\n");
+		for (const cacheDir of [".vite", ".cache", ".turbo", ".next", ".nuxt"]) {
+			mkdirSync(join(mainNm, cacheDir), { recursive: true });
+			writeFileSync(join(mainNm, cacheDir, "stamp.txt"), "main-cache\n");
+		}
+		const linkType = process.platform === "win32" ? "junction" : undefined;
+		symlinkSync(".pnpm/ext@1.0.0/node_modules/ext", join(mainNm, "ext"), linkType);
+
+		// 3 层嵌套子包 packages/scope/pkg：依赖外部包 ext + 自依赖根包 mono-root (rel === "")
+		const deepNm = join(dir, "packages/scope/pkg/node_modules");
+		mkdirSync(deepNm, { recursive: true });
+		symlinkSync("../../../../node_modules/.pnpm/ext@1.0.0/node_modules/ext", join(deepNm, "ext"), linkType);
+		symlinkSync("../../../..", join(deepNm, "mono-root"), linkType);
+		assert(readFileSync(join(deepNm, "mono-root/index.js"), "utf8").includes("main-root"), "前置：子包自依赖指向主仓根");
+
+		const created = wt.createWorktree({ root: dir, taskId: "t-deep-nm", owner: "w1", department: "core" });
+		try {
+			const wtNm = join(created.path, "node_modules");
+			assert(existsSync(join(wtNm, ".prisma/client/index.js")), ".prisma 生成目录应保留投影");
+			for (const cacheDir of [".vite", ".cache", ".turbo", ".next", ".nuxt"]) {
+				assert(!existsSync(join(wtNm, cacheDir)), `可写构建缓存 ${cacheDir} 绝不能软链回主仓`);
+			}
+			const wtDeepNm = join(created.path, "packages/scope/pkg/node_modules");
+			assert(existsSync(join(wtDeepNm, "ext/index.js")), "3 层嵌套子包 packages/scope/pkg 应被发现并投影");
+			writeFileSync(join(created.path, "index.js"), "export const rootVer = 'wt-root';\n");
+			assert(
+				readFileSync(join(wtDeepNm, "mono-root/index.js"), "utf8").includes("wt-root"),
+				"根包自依赖（rel === ''）必须重定向到 worktree 根而非主仓",
+			);
+			assert(
+				readFileSync(join(dir, "index.js"), "utf8").includes("main-root"),
+				"主仓根 index.js 必须不受影响",
+			);
+		} finally {
+			wt.removeWorktree(created, { force: true });
+		}
+
+		// 3) 根仓 .pnpm/node_modules 存在悬空软链时，连同子包一并拒绝投影
+		mkdirSync(join(mainNm, ".pnpm/node_modules"), { recursive: true });
+		symlinkSync("../missing-pkg", join(mainNm, ".pnpm/node_modules/broken-dep"), linkType);
+		const createdBroken = wt.createWorktree({ root: dir, taskId: "t-broken-pnpm", owner: "w1", department: "core" });
+		try {
+			assert(!existsSync(join(createdBroken.path, "node_modules")), "根 .pnpm 断链时不得投影根 node_modules");
+			assert(
+				!existsSync(join(createdBroken.path, "packages/scope/pkg/node_modules")),
+				"根 .pnpm 断链时必须连同子包一并中止投影",
+			);
+		} finally {
+			wt.removeWorktree(createdBroken, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
