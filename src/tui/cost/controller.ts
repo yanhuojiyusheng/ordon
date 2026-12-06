@@ -204,9 +204,11 @@ export class CostOverlayComponent implements Component {
 		this.state.tab = tab;
 		this.state.cursor = 0;
 		this.state.scroll = 0;
+		this.state.scrollLimit = undefined;
 		this.state.detailKind = undefined;
 		this.state.detailId = undefined;
 		this.state.detailScroll = 0;
+		this.state.detailScrollLimit = undefined;
 		this.state.showHelp = false;
 		this.tui.requestRender();
 	}
@@ -369,8 +371,7 @@ export class CostOverlayComponent implements Component {
 		if (event.type === "wheel" && event.wheelDelta) {
 			const delta = event.wheelDelta > 0 ? 1 : -1;
 			if (this.state.detailKind) {
-				this.state.detailScroll = Math.max(0, this.state.detailScroll + delta);
-				this.tui.requestRender();
+				this.scrollDetailBy(delta);
 			} else {
 				this.moveSelection(delta);
 			}
@@ -384,25 +385,42 @@ export class CostOverlayComponent implements Component {
 			this.state.detailKind = undefined;
 			this.state.detailId = undefined;
 			this.state.detailScroll = 0;
+			this.state.detailScrollLimit = undefined;
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "up") || data === "k" || data === "K") {
-			this.state.detailScroll = Math.max(0, this.state.detailScroll - 1);
-			this.tui.requestRender();
+			this.scrollDetailBy(-1);
 		} else if (matchesKey(data, "down") || data === "j" || data === "J") {
-			this.state.detailScroll += 1;
-			this.tui.requestRender();
+			this.scrollDetailBy(1);
 		} else if (matchesKey(data, "pageUp")) {
-			this.state.detailScroll = Math.max(0, this.state.detailScroll - 6);
-			this.tui.requestRender();
+			this.scrollDetailBy(-6);
 		} else if (matchesKey(data, "pageDown")) {
-			this.state.detailScroll += 6;
-			this.tui.requestRender();
+			this.scrollDetailBy(6);
 		} else if (data === "r" || data === "R") {
 			this.dirty = true;
 			this.tui.requestRender();
 		}
+	}
+
+	/**
+	 * 输入侧按最近可见帧给出的上界钳制滚动偏移：合并重绘前连按 PgDn 不会把超出量存进 state，
+	 * 随后第一下反向键就能生效；上界由下一次渲染继续钳并刷新（鼠标与按键共用此路径）。
+	 */
+	private clampScroll(delta: number): number {
+		const limit = this.state.scrollLimit ?? Number.POSITIVE_INFINITY;
+		return Math.max(0, Math.min(limit, this.state.scroll + delta));
+	}
+
+	private scrollPanelBy(delta: number): void {
+		this.state.scroll = this.clampScroll(delta);
+		this.tui.requestRender();
+	}
+
+	private scrollDetailBy(delta: number): void {
+		const limit = this.state.detailScrollLimit ?? Number.POSITIVE_INFINITY;
+		this.state.detailScroll = Math.max(0, Math.min(limit, this.state.detailScroll + delta));
+		this.tui.requestRender();
 	}
 
 	private currentSelectableCount(): number {
@@ -435,8 +453,7 @@ export class CostOverlayComponent implements Component {
 			return;
 		}
 		if (this.state.tab === "tools" || this.state.tab === "cache") {
-			this.state.scroll = Math.max(0, this.state.scroll + delta);
-			this.tui.requestRender();
+			this.scrollPanelBy(delta);
 		}
 	}
 
@@ -453,6 +470,7 @@ export class CostOverlayComponent implements Component {
 			this.state.detailKind = "agent";
 			this.state.detailId = target.name;
 			this.state.detailScroll = 0;
+			this.state.detailScrollLimit = undefined;
 			this.tui.requestRender();
 			return;
 		}
@@ -462,6 +480,7 @@ export class CostOverlayComponent implements Component {
 			this.state.detailKind = "turn";
 			this.state.detailId = turnRecordKey(target);
 			this.state.detailScroll = 0;
+			this.state.detailScrollLimit = undefined;
 			this.tui.requestRender();
 			return;
 		}
@@ -471,6 +490,7 @@ export class CostOverlayComponent implements Component {
 			this.state.detailKind = "goal";
 			this.state.detailId = target.taskId;
 			this.state.detailScroll = 0;
+			this.state.detailScrollLimit = undefined;
 			this.tui.requestRender();
 		}
 	}

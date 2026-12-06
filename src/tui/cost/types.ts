@@ -95,5 +95,9 @@ export interface CostViewState {
 	detailKind?: "agent" | "turn" | "goal";
 	detailId?: string;
 	detailScroll: number;
+	/** 最近一帧渲染给出的最大列表滚动偏移；输入侧据此钳制，渲染仍会钳并刷新此值。 */
+	scrollLimit?: number;
+	/** 最近一帧渲染给出的最大详情滚动偏移（同上，供输入侧钳制）。 */
+	detailScrollLimit?: number;
 	showHelp: boolean;
 }

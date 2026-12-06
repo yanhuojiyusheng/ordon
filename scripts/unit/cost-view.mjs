@@ -689,3 +689,106 @@ await check("成本视图：宽屏下目标树长标题、成员表长模型名�
 		.join("\n");
 	assert(overviewPlain.includes(`[${longModel}]`) || overviewPlain.includes("claude-sonnet-4-5-20250929]"), `overview@150 宽屏模型标签不应被硬截在 20 列：\n${overviewPlain}`);
 });
+
+await check("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp 立刻生效", () => {
+	const baseTs = 1_760_000_000_000;
+	const turnRecord = (ts, toolNames, cost) => ({
+		version: 1,
+		kind: "turn",
+		turnIndex: 1,
+		ts,
+		agent: { name: "w1", codename: "阿岩", role: "worker", department: "修复部" },
+		model: { provider: "magpie", id: "grok-code-fast-1" },
+		trigger: { kind: "talk", from: "boss" },
+		action: {
+			stopReason: "toolUse",
+			textChars: 80,
+			thinkingChars: 0,
+			toolCalls: toolNames.map((name) => ({ name, argsChars: 120 })),
+		},
+		usage: { input: 1000, cacheRead: 2000, cacheWrite: 0, output: 500, total: 3500, cost },
+		cache: { prevPromptTokens: 3000, promptDelta: 0 },
+		compression: { kind: "none" },
+		durationMs: 2000,
+	});
+	// 20 个不同工具（费用递减）撑出超出一屏的工具列表；最新回合带 24 次工具调用撑出可滚动详情。
+	const traces = Array.from({ length: 20 }, (_, i) => turnRecord(baseTs + i, [`tool_${String(i).padStart(2, "0")}`], 0.2 - i * 0.01));
+	traces.push(
+		turnRecord(baseTs + 1000, Array.from({ length: 24 }, (_, i) => `bulk_${String(i).padStart(2, "0")}`), 0.001),
+	);
+	const input = {
+		now: baseTs + 2000,
+		boss: { usage: { input: 10, output: 10, cacheRead: 10, cacheWrite: 0, total: 30 }, cost: 0.001 },
+		members: [],
+		metrics: [],
+		traces,
+	};
+	const comp = new CostOverlayComponent(
+		{ terminal: { rows: 24 }, requestRender() {} },
+		fakeTheme("dark"),
+		{
+			getCtx: () => undefined,
+			getSnapshotInput: () => input,
+			getViewConfig: () => ({ ascii: false }),
+		},
+		() => {},
+	);
+	const plainText = () => stripTerminalSequences(comp.render(100).join("\n"));
+	const firstTool = (text) => {
+		const match = /(?:tool|bulk)_\d\d/.exec(text);
+		assert(match, `工具页应出现工具名：\n${text.slice(0, 200)}`);
+		return match[0];
+	};
+	try {
+		comp.handleInput("3");
+		const topAtStart = firstTool(plainText());
+		assert(topAtStart === "tool_00", `工具列表顶部应为费用最高的 tool_00：${topAtStart}`);
+		// 先滚到渲染确认的底部（这一帧把上限交给输入侧）。
+		for (let i = 0; i < 10; i++) comp.handleInput("\x1b[6~");
+		const topAtBottom = firstTool(plainText());
+		// 关键路径：从已渲染底部起，连续 PageDown 再 PageUp，中间不 render。
+		for (let i = 0; i < 3; i++) comp.handleInput("\x1b[6~");
+		comp.handleInput("\x1b[5~");
+		const topAfterUp = firstTool(plainText());
+		assert(
+			topAfterUp !== topAtBottom,
+			`合并重绘前连按 PgDn 再 PgUp，最后一帧应已上移：仍停在 ${topAfterUp}（底部 ${topAtBottom}）`,
+		);
+
+		// 鼠标滚轮与按键共用同一条钳制路径。
+		for (let i = 0; i < 20; i++) comp.handleMouse({ type: "wheel", wheelDelta: 1 });
+		const wheelBottom = firstTool(plainText());
+		comp.handleMouse({ type: "wheel", wheelDelta: 1 });
+		comp.handleMouse({ type: "wheel", wheelDelta: -1 });
+		const wheelAfterUp = firstTool(plainText());
+		assert(
+			wheelAfterUp !== wheelBottom,
+			`滚轮到底后继续下滚再上滚一格，最后一帧应已上移：仍停在 ${wheelAfterUp}（底部 ${wheelBottom}）`,
+		);
+
+		// 回合详情弹窗同样验证「中间不 render」的反向一步。
+		comp.handleInput("5");
+		plainText();
+		comp.handleInput("\r");
+		const opened = plainText();
+		assert(opened.includes("回合详情"), `turns 按 Enter 应打开回合详情：${opened.slice(0, 200)}`);
+		for (let i = 0; i < 10; i++) comp.handleInput("\x1b[6~");
+		const detailAtBottom = plainText();
+		for (let i = 0; i < 3; i++) comp.handleInput("\x1b[6~");
+		comp.handleInput("\x1b[5~");
+		const detailAfterUp = plainText();
+		assert(detailAfterUp !== detailAtBottom, "详情滚到底后连按 PgDn 再 PgUp，最后一帧应已上移");
+
+		// 空态帧必须把工具/缓存页的输入上限归零，不能沿用上一页残留上限。
+		const palette = createPalette(fakeTheme("dark"), false);
+		const emptySnap = buildCostSnapshot({ members: [], metrics: [], traces: [] });
+		const emptyToolsState = { tab: "tools", sortKey: "cost", cursor: 0, scroll: 9, detailScroll: 0, scrollLimit: 999, showHelp: false };
+		renderCostView(emptySnap, emptyToolsState, 100, 24, palette);
+		assert(emptyToolsState.scrollLimit === 0, `无 trace 的工具页上限应归零：${emptyToolsState.scrollLimit}`);
+		const emptyCacheState = { tab: "cache", sortKey: "cost", cursor: 0, scroll: 9, detailScroll: 0, scrollLimit: 999, showHelp: false };
+		renderCostView(emptySnap, emptyCacheState, 100, 24, palette);
+		assert(emptyCacheState.scrollLimit === 0, `无 miss 的缓存页上限应归零：${emptyCacheState.scrollLimit}`);
+	} finally {
+		comp.dispose();
+	}
+});

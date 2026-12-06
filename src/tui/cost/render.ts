@@ -782,6 +782,7 @@ function renderToolsTab(
 	const w = canvas.width;
 	const { byTool, byEdge, byTrigger } = snapshot.traceSummary;
 	if (!snapshot.hasTraces) {
+		state.scrollLimit = 0;
 		const inner = drawBoxSection(canvas, 0, top, w, bodyH, "工具、沟通拓扑与唤醒来源", palette);
 		canvas.drawText(
 			inner.ix,
@@ -804,6 +805,8 @@ function renderToolsTab(
 
 		const tInner = drawBoxSection(canvas, 0, top, leftW, bodyH, `热门工具输出消耗 (${byTool.length})`, palette, "按费用排序");
 		const startT = Math.max(0, Math.min(state.scroll, Math.max(0, byTool.length - tInner.ih)));
+		state.scroll = startT;
+		state.scrollLimit = Math.max(0, byTool.length - tInner.ih);
 		for (let i = 0; i < tInner.ih && startT + i < byTool.length; i++) {
 			const t = byTool[startT + i]!;
 			const line = `${t.tool}  ${t.calls}次  均out ${fmtTok(t.avgOutputTokens)}  均参 ${fmtTok(t.avgArgsChars)}ch  ${fmtUsd(t.cost)}`;
@@ -864,6 +867,8 @@ function renderToolsTab(
 		});
 	}
 	const start = Math.max(0, Math.min(state.scroll, Math.max(0, lines.length - inner.ih)));
+	state.scroll = start;
+	state.scrollLimit = Math.max(0, lines.length - inner.ih);
 	for (let i = 0; i < inner.ih && start + i < lines.length; i++) {
 		const item = lines[start + i]!;
 		canvas.drawText(inner.ix, inner.iy + i, item.text, item.style, inner.iw, true, palette.ascii);
@@ -919,14 +924,20 @@ function renderCacheTab(
 
 	const lowerY = top + upperH;
 	const lowerH = top + bodyH - lowerY;
-	if (lowerH < 3) return;
+	if (lowerH < 3) {
+		state.scrollLimit = 0;
+		return;
+	}
 	const misses = cacheHealth.topMisses;
 	const mInner = drawBoxSection(canvas, 0, lowerY, w, lowerH, `高代价缓存未命中 / 重写事件 (${misses.length})`, palette);
 	if (misses.length === 0) {
+		state.scrollLimit = 0;
 		canvas.drawText(mInner.ix, mInner.iy, "尚无高代价 Cache Miss / Cache Write 事件", palette.style("dim"), mInner.iw, true, palette.ascii);
 		return;
 	}
 	const start = Math.max(0, Math.min(state.scroll, Math.max(0, misses.length - mInner.ih)));
+	state.scroll = start;
+	state.scrollLimit = Math.max(0, misses.length - mInner.ih);
 	for (let i = 0; i < mInner.ih && start + i < misses.length; i++) {
 		const ev = misses[start + i]!;
 		const ry = mInner.iy + i;
@@ -1225,7 +1236,7 @@ function renderModalLines(
 	lines: readonly string[],
 	scroll: number,
 	palette: ViewPalette,
-): void {
+): { offset: number; max: number } {
 	const mw = Math.max(30, Math.min(canvas.width - 4, 128));
 	const mh = Math.max(8, Math.min(canvas.height - 2, lines.length + 4));
 	const mx = Math.floor((canvas.width - mw) / 2);
@@ -1247,6 +1258,8 @@ function renderModalLines(
 		const text = lines[clamped + i]!;
 		canvas.drawText(mx + 2, my + 1 + i, text, palette.style("text"), innerW, true, palette.ascii);
 	}
+	// 返回钳回的偏移与上限，供调用方回写 state：输入侧按上限钳制，渲染侧不丢副本。
+	return { offset: clamped, max: maxOffset };
 }
 
 export function renderCostView(
@@ -1290,7 +1303,7 @@ export function renderCostView(
 	if (state.detailKind === "agent" && state.detailId) {
 		const target = sortedAgents.find((a) => a.name === state.detailId);
 		if (target) {
-			renderModalLines(
+			const modal = renderModalLines(
 				canvas,
 				`成员详情 · ${formatAgentWho(target)}`,
 				"↑↓ 滚动 · Esc 返回",
@@ -1298,11 +1311,13 @@ export function renderCostView(
 				state.detailScroll,
 				palette,
 			);
+			state.detailScroll = modal.offset;
+			state.detailScrollLimit = modal.max;
 		}
 	} else if (state.detailKind === "turn" && state.detailId) {
 		const target = snapshot.recentTurns.find((r) => turnRecordKey(r) === state.detailId);
 		if (target) {
-			renderModalLines(
+			const modal = renderModalLines(
 				canvas,
 				`回合详情 · ${target.agent.codename}(${target.agent.name})`,
 				"↑↓ 滚动 · Esc 返回",
@@ -1310,11 +1325,13 @@ export function renderCostView(
 				state.detailScroll,
 				palette,
 			);
+			state.detailScroll = modal.offset;
+			state.detailScrollLimit = modal.max;
 		}
 	} else if (state.detailKind === "goal" && state.detailId) {
 		const target = snapshot.goalRows.find((r) => r.taskId === state.detailId);
 		if (target) {
-			renderModalLines(
+			const modal = renderModalLines(
 				canvas,
 				`目标任务详情 · ${target.title}`,
 				"↑↓ 滚动 · Esc 返回",
@@ -1322,6 +1339,8 @@ export function renderCostView(
 				state.detailScroll,
 				palette,
 			);
+			state.detailScroll = modal.offset;
+			state.detailScrollLimit = modal.max;
 		}
 	}
 
