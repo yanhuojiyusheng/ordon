@@ -257,20 +257,34 @@ await check("结构化派活：formatTaskBrief 拼装紧凑键值契约（无 st
 		});
 		const events = [];
 		const [createTaskTool] = createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {});
-		const expectedKeys = "target,goal,files,context,boundaries,verify,isolate";
+		const expectedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate";
 		assert(Object.keys(bossCreate.parameters.properties).join(",") === expectedKeys, `boss create_task 字段应对齐模板：${Object.keys(bossCreate.parameters.properties)}`);
 		assert(Object.keys(createTaskTool.parameters.properties).join(",") === expectedKeys, `manager create_task 字段应对齐模板：${Object.keys(createTaskTool.parameters.properties)}`);
 		assert(bossCreate.parameters.properties.boundaries.type === "array" && createTaskTool.parameters.properties.boundaries.type === "array", "boundaries 应为字符串数组");
 
 		await createTaskTool.execute("c1", {
 			target: "w1",
+			title: "修复接口校验",
 			goal: "修接口",
 			files: ["src/api.ts:1"],
 			context: "已查明入参为 string",
 			boundaries: ["勿改返回值", "不 commit"],
 			verify: "pnpm unit",
 		});
-		assert(events[0]?.goal === "修接口" && events[0]?.files?.[0] === "src/api.ts:1" && events[0]?.boundaries?.length === 2 && events[0]?.verify === "pnpm unit", "manager create_task 应透传结构化字段");
+		assert(
+			events[0]?.title === "修复接口校验" &&
+				events[0]?.goal === "修接口" &&
+				events[0]?.files?.[0] === "src/api.ts:1" &&
+				events[0]?.boundaries?.length === 2 &&
+				events[0]?.verify === "pnpm unit",
+			"manager create_task 应透传结构化字段（含 title）",
+		);
+		await createTaskTool.execute("c2", {
+			target: "w1",
+			goal: "显式父任务透传",
+			parentTaskId: "t-parent-1",
+		});
+		assert(events[1]?.parentTaskId === "t-parent-1", "manager create_task 应透传 parentTaskId");
 
 		const team = loadTeam(stewardPaths(dir));
 		hireMembers(team, stewardPaths(dir), [

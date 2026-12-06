@@ -197,8 +197,8 @@ const HELP_ENTRIES = {
 		summary: "打开终端全屏团队全景视图",
 		usage: ["/steward view"],
 		details: [
-			"展示成员树、实时消息流水、在途/历史任务与三态执行计划。",
-			"视图内常用快捷键：`h` 帮助、`k` 任务面板、`p` 执行计划、`q`/`Esc` 关闭。",
+			"展示完整多级部门树、实时消息流水，以及 `k` 四页签树形面板（1 任务树 / 2 等待树 / 3 计划 / 4 历史树）。",
+			"视图内常用快捷键：`h` 帮助、`k` 任务与等待树、`p` 执行计划、`q`/`Esc` 关闭。",
 		],
 	},
 	plan: {
@@ -220,10 +220,10 @@ const HELP_ENTRIES = {
 			"/steward cost --plain [-d]                    输出纯文本费用汇总（别名 -p / plain）",
 		],
 		details: [
-			"可选初始页签：`overview`(1) 总览、`agents`(2) 成员、`tools`(3) 工具、`cache`(4) 缓存、`turns`(5) 回合流水。",
+			"可选初始页签：`overview`(1) 总览、`agents`(2) 成员、`tools`(3) 工具、`cache`(4) 缓存、`turns`(5) 回合流水、`goals`(6) 目标树归因。",
 			"离线分析日志另可使用终端脚本：`pnpm analyze:tokens -- --team <团队名>`。",
 		],
-		examples: ["/steward cost", "/steward cost cache", "/steward cost --plain --detail"],
+		examples: ["/steward cost", "/steward cost goals", "/steward cost goals --plain", "/steward cost --plain --detail"],
 	},
 	worktree: {
 		group: "观测与隔离",

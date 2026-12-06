@@ -21,7 +21,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward attach                 # 挂上面板，不动当前任务（空的 /steward 也是这个）
                                  # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
-/steward view                   # 打开终端全屏团队可视化（boss 置顶、部门分栏、实时状态、消息箭头与 k 任务 / p 执行计划面板，Esc/q 退出）
+/steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 四页签任务/等待树面板，Esc/q 退出）
 /steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离
 /steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
 /steward hire w1:阿岩 --部门 docs  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（空团队首批与超阈值扩编弹审批）
@@ -31,7 +31,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward stop w1                # 按成员名或代号停止在跑和排队的任务
 /steward stop all               # 停止所有成员的任务，保留成员与会话
 /steward compact w1 [说明]      # 压缩单个空闲成员（或 all）会话上下文并重置共享快照去重缓存
-/steward cost                   # 打开全屏 5 页签成本分析窗口（支持 1-5/Tab 切页、Enter 看详情；加 detail 直达成员页，--plain 输出纯文本）
+/steward cost                   # 打开全屏 6 页签成本分析窗口（1 总览/2 成员/3 工具/4 缓存/5 流水/6 目标树；支持 Tab/1-6 切页、Enter 看详情、goals --plain 输出目标树纯文本）
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear [--force]        # 确认后停止任务并清空团队、会话、报告等状态；加 --force 连同待验收隔离目录一并强制清理
@@ -278,8 +278,8 @@ fire({ names: ["w1", "w2"] })
 | `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
 | `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
-| `create_task({ target, goal, ... })` | 正式立项或派活（`target: "boss"` 自建根任务，或派给成员挂入目标 `[TASKS]`）；`goal` 只写核心目标，`files`（支持 `file:line`）/`context`/`boundaries`/`verify`/`isolate` 按需选填、缺省留空 |
-| `update_task({ taskId, goal?, ... })` | 就地修订未结单任务契约；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree |
+| `create_task({ target, goal, title?, parentTaskId?, ... })` | 正式立项或派活（`target: "boss"` 自建根任务，或派给成员挂入目标 `[TASKS]`）；支持 ≤20 字简短 `title` 与任务树血缘（`parentTaskId` 默认自动挂在当前活跃任务下，成员侧可看到直属上一级任务标题并按需 `get_task` 读详情）；`goal` 只写核心目标，其余字段按需选填 |
+| `update_task({ taskId, title?, goal?, ... })` | 就地修订未结单任务契约与标题；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree |
 | `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单或 Boss 自身根单（常规验收 `summary` 直接留空；归档 `Plan` 到报告）；结单或取消后提示清理失效 worktree |
 | `talk({ target, text, taskId? })` | 向团队成员发送在途纠偏、阻断澄清或打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁礼貌回执；打回 `pending_review` 工单会重激活账本并切回 worktree，优先传 `taskId`） |

@@ -19,7 +19,7 @@
   3. **领域/上下文隔离**：子任务横跨不同子模块，复用旧成员会污染其上下文。
   可用 `fire({ names })` 暂离本部门普通成员，用 `note({ target, text })` 给本部门成员或其他现任部长沉淀交接笔记。
 - **按边界拆小任务**：`planner` 做调研规划，`worker` 实施编码，`reviewer` 独立审查明确产物。并行写任务划清互不重叠的文件边界；共用文件或上下游依赖按顺序安排。
-- **精炼结构化派活**：调 `create_task({ target, goal, files?, context?, boundaries?, verify?, isolate? })`（`target` 填稳定成员名）。`goal` 控制在 1～5 句内，不替执行者写具体代码片段；`files`（入口文件、`file:line` 或 worktree 路径）、`context`（仅对方未知的前置事实）、`boundaries`（短词条列表）、`verify` 全部按需选填，已知或简单任务直接留空，禁止跨字段复读。跨轮交错派写任务传 `isolate: true` 立刻分配独立 worktree；若收到「文件边界重叠」提醒，及时调整顺序或边界。
+- **精炼结构化派活**：调 `create_task({ target, goal, title?, parentTaskId?, files?, context?, boundaries?, verify?, isolate? })`（`target` 填稳定成员名）。建议传 ≤20 字的简短 `title` 便于任务树、等待树与下属查看上级任务；`parentTaskId` 默认自动挂在你当前激活的接单任务下，仅同时并行承接多条上级任务时按需显式指定。`goal` 控制在 1～5 句内，不替执行者写具体代码片段；`files`（入口文件、`file:line` 或 worktree 路径）、`context`（仅对方未知的前置事实）、`boundaries`（短词条列表）、`verify` 全部按需选填，已知或简单任务直接留空，禁止跨字段复读。跨轮交错派写任务传 `isolate: true` 立刻分配独立 worktree；若收到「文件边界重叠」提醒，及时调整顺序或边界。
 
 ## 流水线跟进、及时上报与验收
 
