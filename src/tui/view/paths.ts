@@ -14,7 +14,7 @@ import {
 	routeMessage,
 	THIN_CORNERS,
 } from "./route.js";
-import type { LinkOverlayMode, Rect, ViewLink, ViewMessage } from "./types.js";
+import type { Rect, ViewMessage } from "./types.js";
 
 /** 飞行中彗星尾迹的格数（头部之后用粗线高亮）。 */
 const COMET_CELLS = 5;
@@ -219,60 +219,4 @@ function countBadge(pen: PathPen, layout: ViewLayout, at: GridPoint, count: numb
 	const badge = `×${count}`;
 	const bx = at.x + 2 + badge.length < layout.width - 1 ? at.x + 2 : Math.max(1, at.x - badge.length - 1);
 	pen.text(bx, at.y, badge, style, badge.length);
-}
-
-/** 空格切出的关系连线涉及哪些节点（用于把无关卡片调暗）。 */
-export function linkParticipants(links: readonly ViewLink[]): Set<string> {
-	const ids = new Set<string>();
-	for (const link of links) {
-		ids.add(link.from);
-		ids.add(link.to);
-	}
-	return ids;
-}
-
-/**
- * 空格切出的关系连线：等待关系（淡紫点线，等待方 → 被等的人）或派活关系（部门色实线，派活人 → 执行人）。
- * 起点画成源卡片边框上的 `┴/┬` 接口，终点画成插进目标边框的箭头；选中某人时只高亮与他相关的线。
- */
-export function drawRelationLinks(
-	canvas: Canvas,
-	layout: ViewLayout,
-	palette: ViewPalette,
-	mode: LinkOverlayMode,
-	links: readonly ViewLink[],
-	selectedId: string | undefined,
-	allDeptNames: readonly string[],
-): void {
-	if (mode === "none" || layout.mode === "list" || links.length === 0) return;
-	const pen = new PathPen(canvas, layout, palette.ascii);
-	const ascii = palette.ascii;
-	const stroke: Stroke =
-		mode === "wait"
-			? { h: ascii ? "." : "┄", v: ascii ? ":" : "┆", corners: THIN_CORNERS }
-			: { h: ascii ? "-" : "─", v: ascii ? "|" : "│", corners: THIN_CORNERS };
-	const isRelated = (link: ViewLink) => !selectedId || link.from === selectedId || link.to === selectedId;
-	// 无关的先画，相关的后画以覆盖高亮。
-	const ordered = [...links].sort((a, b) => Number(isRelated(a)) - Number(isRelated(b)));
-	const marks: Array<() => void> = [];
-	for (const link of ordered) {
-		const route = routeMessage(layout, link.from, link.to);
-		if (!route || route.points.length === 0) continue;
-		const related = isRelated(link);
-		const emphasis = { bold: Boolean(selectedId && related), dim: !related };
-		const style: CellStyle =
-			mode === "wait"
-				? palette.style("mdLink", emphasis)
-				: link.department
-					? palette.deptStyle(link.department, allDeptNames, emphasis)
-					: palette.style("accent", emphasis);
-		const pts = route.points;
-		const last = pts.length - 1;
-		for (let i = 0; i < last; i++) pen.stroke(pts, i, stroke, style);
-		marks.push(() => {
-			pen.mark(pts[last]!, palette.icons.arrow[route.entryDir], { ...style, bold: related });
-			drawOffscreenTag(pen, layout, palette, route, style);
-		});
-	}
-	for (const mark of marks) mark();
 }

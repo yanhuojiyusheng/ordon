@@ -467,7 +467,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	assert(bossDetail.includes("cacheR 12k") && bossDetail.includes("cache 67%"), `boss 详情应显示完整 token 与缓存命中率：${bossDetail}`);
 
-	// 等待弱提示与空格三态连线渲染（none / wait / assign）均不溢出画布。
+	// 等待弱提示保留，底栏已移除旧的空格连线叠加层，转由 k 面板四页签树形视图承载。
 	const linkFeed = new ViewFeed();
 	linkFeed.onBossWait(20_000, 10_000);
 	const linkStatuses = new Map([
@@ -482,36 +482,16 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 		]),
 	});
 	const linkSnap = buildViewSnapshot(linkSource, linkFeed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_500 });
-	assert(linkSnap.waitingLinks.some((l) => l.from === "boss" && l.to === "m1"), "等待连线应包含 boss → m1");
-	assert(linkSnap.waitingLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "等待连线应包含 m1 → w1_1");
-	assert(linkSnap.assignLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "派活连线应包含 m1 → w1_1");
+	assert(linkSnap.waitingLinks.some((l) => l.from === "boss" && l.to === "m1"), "等待依赖应包含 boss → m1");
+	assert(linkSnap.waitingLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "等待依赖应包含 m1 → w1_1");
+	assert(linkSnap.assignLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "派活依赖应包含 m1 → w1_1");
 	const linkLayout = computeLayout(linkSnap, 130, 38, { page: 0, scrollY: 0, timelineMode: "compact" });
 	const nonePlain = renderViewLines(linkSnap, linkLayout, palette, {
 		now: 10_500, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
-		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
+		filter: "all", timelineMode: "compact", timelineCursor: 0, arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
-	assert(nonePlain.includes("等 部长1") && nonePlain.includes("等 员工1-1"), "默认空白模式下等待节点应弱提示在等谁");
-	assert(nonePlain.includes("空格 连线:关") && !nonePlain.includes("p 计划(") && !nonePlain.includes("…─╯"), `底栏应显示连线档位（精简掉冗余 p 计划）且不截断：${nonePlain.split("\n").at(-1)}`);
-	for (const [mode, badge] of [["wait", "等待关系"], ["assign", "派活关系"]]) {
-		const rendered = renderViewLines(linkSnap, linkLayout, palette, {
-			now: 10_500, selectedId: "m1", detailId: undefined, detailScroll: 0, showHelp: false,
-			filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: mode, arrows: [],
-		});
-		assert(rendered.length === 38, `${mode} 模式行数不变`);
-		for (const line of rendered) assert(visibleWidth(line) === 130, `${mode} 模式每行宽度严格 130`);
-		const plainLinks = rendered.map((l) => stripTerminalSequences(l));
-		assert(plainLinks[0].includes(badge), `${mode} 模式顶栏应显示 ${badge}`);
-		const busLine = plainLinks[linkLayout.busY];
-		assert(/[◇◈] (等待|派活)关系 \d+ 条/.test(busLine), `${mode} 模式总线标签位应给出图例与条数：${busLine}`);
-		assert(plainLinks.join("\n").includes(mode === "wait" ? "┄" : "─") && /[▼▲]/.test(plainLinks.slice(linkLayout.deptArea.y).join("\n")), `${mode} 模式应画出连线并以箭头插进目标边框`);
-	}
-	// 没有任何关系时图例直说「暂无」，不让人以为按键没反应。
-	const emptyLinkSnap = { ...linkSnap, waitingLinks: [], assignLinks: [] };
-	const emptyBus = stripTerminalSequences(renderViewLines(emptyLinkSnap, linkLayout, palette, {
-		now: 10_500, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
-		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "assign", arrows: [],
-	})[linkLayout.busY]);
-	assert(emptyBus.includes("当前没有在途派活"), `无关系时总线图例应说明暂无：${emptyBus}`);
+	assert(nonePlain.includes("等 部长1") && nonePlain.includes("等 员工1-1"), "默认模式下等待节点应弱提示在等谁");
+	assert(!nonePlain.includes("空格 连线") && !nonePlain.includes("p 计划(") && !nonePlain.includes("…─╯"), `底栏不应再含旧空格连线提示且不截断：${nonePlain.split("\n").at(-1)}`);
 
 	// 性能校验：31 人 + 6 条活跃箭头连续渲染 20 帧，均值应远低于 15ms。
 	const t0 = performance.now();
@@ -589,14 +569,14 @@ await check("view/controller：/steward view 命令入口、快捷键、弹窗�
 		assert(lines.length === 28, "render 应输出终端高度行数");
 		activeComp.handleInput("\t");
 		assert(feed.prefs.selectedId === "boss", "首次 Tab 应选中 boss");
-		// Space 循环切换三态连线模式：none -> wait -> assign -> none。
-		assert(feed.prefs.linkMode === "none", "默认连线模式应为空白 none");
+		// 空格不再触发已删除的连线模式；k 面板 1/2/3/4 切四个树形页签。
 		activeComp.handleInput(" ");
-		assert(feed.prefs.linkMode === "wait", "首次按空格应切换到等待连线 wait");
-		activeComp.handleInput(" ");
-		assert(feed.prefs.linkMode === "assign", "二次按空格应切换到任务下发连线 assign");
-		activeComp.handleInput(" ");
-		assert(feed.prefs.linkMode === "none", "三次按空格应回到默认空白 none");
+		activeComp.handleInput("k");
+		const tasksScreen = activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(tasksScreen.includes("[1] 任务树") && tasksScreen.includes("[2] 等待树") && tasksScreen.includes("[4] 历史树"), `k 面板应含 4 个页签：\n${tasksScreen}`);
+		activeComp.handleInput("2");
+		assert(activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("当前没有处于等待态的角色"), "按 2 应切到等待树页签");
+		activeComp.handleInput("k");
 		// h 键打开帮助浮层（? 不再触发）。
 		activeComp.handleInput("?");
 		assert(!activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("/steward view 快捷键"), "? 不应再打开帮助");
@@ -1189,29 +1169,36 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		comp.handleInput("k");
 		const inflightPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
 		assert(
-			inflightPlain.includes("[1] 在途任务 (2)") &&
+			inflightPlain.includes("[1] 任务树 (2)") &&
 				inflightPlain.includes("boss → 承远") &&
 				inflightPlain.includes("承远 → 小满") &&
 				!inflightPlain.includes("t-run-1") &&
 				!inflightPlain.includes("t-wait-2"),
-			`在途列表应仅展示「派活人 → 执行人」中文名，隐藏任务编号：${inflightPlain}`,
+			`任务树列表应展示「派活人 → 执行人」中文名，隐藏任务编号：${inflightPlain}`,
+		);
+
+		comp.handleInput("\t");
+		const waitEmptyPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
+		assert(
+			waitEmptyPlain.includes("[2] 等待树 (0)") && waitEmptyPlain.includes("当前没有处于等待态的角色"),
+			`Tab 第一次应切到 [2] 等待树页签：\n${waitEmptyPlain}`,
 		);
 
 		comp.handleInput("\t");
 		const plansEmptyPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
 		assert(
-			plansEmptyPlain.includes("[2] 执行计划 (0)") && plansEmptyPlain.includes("当前没有活跃的执行计划"),
-			`Tab 第一次应切到 [2] 执行计划页签：\n${plansEmptyPlain}`,
+			plansEmptyPlain.includes("[3] 计划 (0)") && plansEmptyPlain.includes("当前没有活跃的执行计划"),
+			`Tab 第二次应切到 [3] 计划页签：\n${plansEmptyPlain}`,
 		);
 
 		comp.handleInput("\t");
 		const historyPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
 		assert(
-			historyPlain.includes("[3] 历史任务 (1)") &&
+			historyPlain.includes("[4] 历史树 (1)") &&
 				historyPlain.includes("承远 → 小满") &&
 				!historyPlain.includes("t-hist-9") &&
-				historyPlain.includes("颜色校验全部通过"),
-			`历史列表应展示已持久化历史记录且隐藏任务编号：${historyPlain}`,
+				historyPlain.includes("重构主题配色逻辑"),
+			`历史树应展示已持久化历史记录且隐藏任务编号：${historyPlain}`,
 		);
 
 		comp.handleInput("\r");
@@ -1229,9 +1216,9 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		comp.handleInput("\x1b"); // 任务列表 → 主图
 		assert(!closed, "逐层 Esc 回到主图时不应直接关闭视图");
 		const backPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
-		assert(!backPlain.includes("[1] 在途任务 (2)"), "关闭任务面板后应回到主图");
+		assert(!backPlain.includes("[1] 任务树 (2)"), "关闭任务面板后应回到主图");
 
-		// p 快捷键直达 [2] 执行计划页签，再按 p 收回主图
+		// p 快捷键直达 [3] 计划页签，再按 p 收回主图
 		source.bossActivePlan = () => ({
 			taskId: "t-boss-root",
 			plan: {
@@ -1247,17 +1234,17 @@ await check("view/tasks-panel：k 键任务面板展示在途与历史、切换�
 		comp.handleInput("p");
 		const plansTreePlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
 		assert(
-			plansTreePlain.includes("[2] 执行计划 (1)") &&
+			plansTreePlain.includes("[3] 计划 (1)") &&
 				plansTreePlain.includes("BOSS") &&
 				plansTreePlain.includes("1/3 steps") &&
 				plansTreePlain.includes("✓ 定义协议") &&
 				plansTreePlain.includes("● 接入视图页签") &&
 				plansTreePlain.includes("○ 跑通验收"),
-			`按 p 应直达 [2] 执行计划页签并渲染三态步骤树：\n${plansTreePlain}`,
+			`按 p 应直达 [3] 计划页签并渲染三态步骤树：\n${plansTreePlain}`,
 		);
 		comp.handleInput("p");
 		const closedByP = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
-		assert(!closedByP.includes("[2] 执行计划"), "在执行计划页签再按 p 应回到主图");
+		assert(!closedByP.includes("[3] 计划"), "在执行计划页签再按 p 应回到主图");
 		assert(closedByP.includes("BOSS [1/3]"), `主图 BOSS 卡片标题应显示 [1/3] 进度角标：\n${closedByP}`);
 	} finally {
 		comp.dispose();
@@ -1877,7 +1864,7 @@ await check("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝�
 	};
 	// 每个词组都必须是「键 + 空格 + 完整说明」，白名单即唯一合法全集。
 	const allowed = {
-		main: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "空格 连线:关", "t 时间线", "f 过滤", "r 重放", "h 帮助"],
+		main: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "t 时间线", "f 过滤", "r 重放", "←→ 翻页", "↑↓ 滚动", "h 帮助"],
 		tasks: ["Esc/k 返回主图", "Tab/←→ 切页签", "↑↓ 选择", "Enter 详情", "q 关闭", "h 帮助"],
 		tasksDetail: ["Esc/q 返回列表", "↑↓ 滚动", "h 帮助"],
 		memberDetail: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
@@ -1893,11 +1880,11 @@ await check("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝�
 			27: ["Esc 关闭"],
 			28: ["Esc 关闭", "h 帮助"],
 			30: ["Esc 关闭", "h 帮助"],
-			37: ["Esc 关闭", "空格 连线:关", "h 帮助"],
-			40: ["Esc 关闭", "空格 连线:关", "h 帮助"],
-			49: ["Esc 关闭", "k 任务(1)", "空格 连线:关", "h 帮助"],
-			60: ["Esc 关闭", "Tab 选人", "k 任务(1)", "空格 连线:关", "h 帮助"],
-			73: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "空格 连线:关", "h 帮助"],
+			37: ["Esc 关闭", "k 任务(1)", "h 帮助"],
+			40: ["Esc 关闭", "k 任务(1)", "h 帮助"],
+			49: ["Esc 关闭", "Tab 选人", "k 任务(1)", "h 帮助"],
+			60: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "h 帮助"],
+			73: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "t 时间线", "h 帮助"],
 		},
 		tasks: {
 			20: ["Esc/k 返回主图"],
@@ -1961,11 +1948,10 @@ await check("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝�
 			prev = cur;
 		}
 	}
-	// 宽屏 130 列保持原有提示顺序与键位，交互不变。
+	// 宽屏 130 列保持固定顺序（已移除空格连线）。
 	const wide = bottomGroups("main", 130);
-	// 主图还剩左右翻页/滚动两条按需提示，这里只看稳定出现的固定序列。
-	const fixed = ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "空格 连线:关", "t 时间线", "f 过滤", "r 重放", "h 帮助"];
-	assert(fixed.every((group, i) => wide[i] === group), `宽屏底栏顺序应与原来一致：${wide.join(" | ")}`);
+	const fixed = ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "t 时间线", "f 过滤", "r 重放", "h 帮助"];
+	assert(fixed.every((group, i) => wide[i] === group), `宽屏底栏顺序应一致：${wide.join(" | ")}`);
 });
 
 await check("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，收窄后下一键仍生效，q 与 Esc 一致返回上一层", () => {
@@ -2011,9 +1997,9 @@ await check("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 
 	// 每个页面各自挑一个「一定会有可观察副作用」的键，用来证明按键没被隐形帮助吞掉。
 	const probe = {
 		main: () => {
-			feed.prefs.linkMode = "none";
-			comp.handleInput(" ");
-			return feed.prefs.linkMode === "wait";
+			feed.prefs.filter = "all";
+			comp.handleInput("f");
+			return feed.prefs.filter === "no-system";
 		},
 		tasks: () => {
 			comp.handleInput("\r");
@@ -2034,7 +2020,7 @@ await check("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 
 			comp.handleInput("\x1b");
 			comp.handleInput("\x1b");
 			comp.handleInput("\x1b");
-			feed.prefs.linkMode = "none";
+			feed.prefs.filter = "all";
 			enter[name]();
 			const barText = bar(w);
 			if (w < 28) {
@@ -2049,8 +2035,8 @@ await check("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 
 				comp.handleInput("h");
 				assert(helpShown(28), `${name} w=28 按 h 应打开帮助浮层`);
 				// 浮层打开后任意键只关闭浮层，不触发该键本身。
-				comp.handleInput(" ");
-				assert(!helpShown(28) && feed.prefs.linkMode === "none", `${name} 浮层打开时第一键只关闭浮层`);
+				comp.handleInput("f");
+				assert(!helpShown(28) && feed.prefs.filter === "all", `${name} 浮层打开时第一键只关闭浮层`);
 				assert(probe[name](), `${name} 关闭浮层后的下一键应正常生效`);
 			}
 		}
@@ -2059,14 +2045,14 @@ await check("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 
 	comp.handleInput("\x1b");
 	comp.handleInput("\x1b");
 	comp.handleInput("\x1b");
-	feed.prefs.linkMode = "none";
+	feed.prefs.filter = "all";
 	comp.render(100);
 	comp.handleInput("h");
 	assert(helpShown(100), "宽屏按 h 应打开帮助");
 	comp.render(27);
 	assert(!helpShown(27), "收窄到 27 列后浮层不应再显示");
-	comp.handleInput(" ");
-	assert(feed.prefs.linkMode === "wait", "收窄后留下的隐形帮助不得吞掉下一次按键");
+	comp.handleInput("f");
+	assert(feed.prefs.filter === "no-system", "收窄后留下的隐形帮助不得吞掉下一次按键");
 
 	// 详情页 q 与 Esc 一致：都是「返回上一层」，不是关闭视图。
 	// 主图上的 Esc/q 会关闭视图（closed 会涨），所以只看按 q / Esc 前后的增量。
@@ -2222,4 +2208,162 @@ await check("view：多级树形部门全量展示（不按两级裁剪）、树
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	assert(detailPlain.includes("eng/cache") && detailPlain.includes("上级部门：eng"), `成员详情页应显示父子部门层级：\n${detailPlain}`);
+});
+
+await check("view/task-and-wait-trees：k 面板四页签（在途任务树 / 递归等待树 / 含仍在途父任务的历史交付树 + 祖先面包屑详情）", async () => {
+	const {
+		buildInflightTaskTreeRows,
+		buildWaitingTreeRows,
+		buildHistoryTaskTreeRows,
+	} = await load("tui/view/task-tree.js");
+
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp/task-tree-view",
+		departments: [{ name: "eng", manager: "m1", members: ["m1", "w1", "w2"] }],
+		members: {
+			m1: { name: "m1", codename: "林舟", role: "manager", department: "eng", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "eng", hiredAt: "", sessionFile: "" },
+			w2: { name: "w2", codename: "何明", role: "worker", department: "eng", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const feed = new ViewFeed();
+	feed.onBossWait(60_000, 10_000);
+	const statuses = new Map([
+		["m1", { name: "m1", state: "waiting", lastEventAt: 10_000, runStartedAt: 9_000, taskId: "t-l1" }],
+		["w1", { name: "w1", state: "running", lastEventAt: 10_000, runStartedAt: 9_500, taskId: "t-l2a", currentTool: "edit cache.ts" }],
+	]);
+	const source = {
+		...makeSnapshotSource(team, { statuses }),
+		waitingTargets: () => new Map([["boss", ["m1"]], ["m1", ["w1"]]]),
+		inFlightTasks: () => [
+			{
+				taskId: "t-root",
+				assigner: "user",
+				assignerLabel: "用户",
+				target: "boss",
+				targetLabel: "boss",
+				department: "",
+				state: "active",
+				title: "重构缓存引擎",
+				rootTaskId: "t-root",
+				text: "完成全仓缓存架构升级",
+				createdAt: 1_000,
+			},
+			{
+				taskId: "t-l1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "m1",
+				targetLabel: "林舟",
+				department: "eng",
+				state: "active",
+				title: "缓存层拆分统筹",
+				parentTaskId: "t-root",
+				rootTaskId: "t-root",
+				text: "拆分缓存实现与监控",
+				createdAt: 2_000,
+			},
+			{
+				taskId: "t-l2a",
+				assigner: "m1",
+				assignerLabel: "林舟",
+				target: "w1",
+				targetLabel: "阿岩",
+				department: "eng",
+				state: "active",
+				title: "实现分段锁LRU",
+				parentTaskId: "t-l1",
+				rootTaskId: "t-root",
+				text: "实现分段锁 LRU 淘汰逻辑",
+				createdAt: 3_000,
+			},
+		],
+		taskHistory: () => [
+			{
+				version: 1,
+				taskId: "t-l2b",
+				assigner: "m1",
+				assignerLabel: "林舟",
+				target: "w2",
+				targetLabel: "何明",
+				department: "eng",
+				title: "编写监控指标采集",
+				parentTaskId: "t-l1",
+				rootTaskId: "t-root",
+				text: "编写缓存监控指标",
+				outcome: "done",
+				createdAt: 2_500,
+				finishedAt: 8_000,
+				durationMs: 5_500,
+				closedBy: "m1",
+				closedByLabel: "林舟",
+				summary: "指标采集已完工",
+			},
+		],
+	};
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 12_000 });
+
+	// 1) 在途任务树：t-root -> t-l1 -> t-l2a，带完整祖先链与树形前缀
+	const inflightRows = buildInflightTaskTreeRows(snap);
+	assert(
+		inflightRows.map((r) => `${r.depth}:${r.taskId}`).join(",") === "0:t-root,1:t-l1,2:t-l2a",
+		`在途任务树顺序与深度错误：${inflightRows.map((r) => `${r.depth}:${r.taskId}`).join(",")}`,
+	);
+	assert(
+		inflightRows[2].ancestors.map((a) => a.taskId).join("->") === "t-root->t-l1",
+		`叶子任务应携带完整祖先面包屑：${JSON.stringify(inflightRows[2].ancestors)}`,
+	);
+
+	// 2) 等待树：boss -> 林舟(eng) -> 阿岩(eng)，递归展开且标出 edit 工具
+	const waitRows = buildWaitingTreeRows(snap);
+	assert(
+		waitRows.map((r) => `${r.depth}:${r.nodeId}`).join(",") === "0:boss,1:m1,2:w1",
+		`等待树应递归展开 boss -> m1 -> w1：${waitRows.map((r) => `${r.depth}:${r.nodeId}`).join(",")}`,
+	);
+	assert(waitRows[2].statusNote.includes("edit cache.ts"), `等待树叶子应显示下游实时工具态：${waitRows[2].statusNote}`);
+
+	// 3) 历史树：t-l2b 已结单，但其父任务 t-l1、根任务 t-root 以及同树在途兄弟 t-l2a 均被纳入并标为 live-in-history
+	const histRows = buildHistoryTaskTreeRows(snap);
+	assert(
+		histRows.map((r) => `${r.depth}:${r.taskId}:${r.highlight ?? "closed"}`).join(",") ===
+			"0:t-root:live-in-history,1:t-l1:live-in-history,2:t-l2b:closed,2:t-l2a:live-in-history",
+		`历史树应纳入仍在途的父/根/兄弟任务并做特殊标记：${histRows.map((r) => `${r.depth}:${r.taskId}:${r.highlight ?? "closed"}`).join(",")}`,
+	);
+
+	// 4) 渲染四页签与详情页验证
+	const layout = computeLayout(snap, 130, 32, { page: 0, scrollY: 0, timelineMode: "hidden" });
+	const palette = createPalette(undefined, false);
+	const renderTab = (tasksTab, cursor = 0, detailOpen = false) =>
+		renderViewLines(snap, layout, palette, {
+			now: 12_000,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			tasksOpen: true,
+			tasksTab,
+			tasksCursor: cursor,
+			tasksDetailOpen: detailOpen,
+			tasksDetailScroll: 0,
+			filter: "all",
+			timelineMode: "hidden",
+			timelineCursor: 0,
+			arrows: [],
+		})
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+
+	const inflightView = renderTab("inflight");
+	assert(inflightView.includes("重构缓存引擎") && inflightView.includes("└─ ") && inflightView.includes("实现分段锁LRU"), `在途任务树应画出层级与标题：\n${inflightView}`);
+
+	const detailView = renderTab("inflight", 2, true);
+	assert(detailView.includes("任务来源：重构缓存引擎(t-root) → 缓存层拆分统筹(t-l1) → 实现分段锁LRU(当前)"), `任务详情应展示完整任务来源面包屑：\n${detailView}`);
+
+	const waitView = renderTab("waiting");
+	assert(waitView.includes("boss") && waitView.includes("林舟(eng)") && waitView.includes("阿岩(eng)") && waitView.includes("edit cache.ts"), `等待树页签应完整展示递归阻塞链：\n${waitView}`);
+
+	const histView = renderTab("history");
+	assert(histView.includes("[在途]") && histView.includes("重构缓存引擎") && histView.includes("编写监控指标采集"), `历史树应以 [在途] 特殊高亮显示尚未结单的父/根任务：\n${histView}`);
 });

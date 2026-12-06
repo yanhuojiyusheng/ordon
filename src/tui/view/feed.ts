@@ -8,7 +8,6 @@ import type {
 	BossView,
 	CardBubble,
 	CardTransition,
-	LinkOverlayMode,
 	TimelineMode,
 	ViewFilter,
 	ViewMessage,
@@ -73,7 +72,6 @@ export interface ViewPreferences {
 	timelineMode: TimelineMode;
 	filter: ViewFilter;
 	selectedId: string | undefined;
-	linkMode: LinkOverlayMode;
 	timelineCursor: number;
 }
 
@@ -127,7 +125,6 @@ export class ViewFeed {
 		timelineMode: "compact",
 		filter: "all",
 		selectedId: undefined,
-		linkMode: "none",
 		timelineCursor: 0,
 	};
 

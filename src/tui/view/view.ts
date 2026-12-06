@@ -11,11 +11,12 @@ import { errorScreenLines, summarizeTuiError } from "../fault.js";
 import { MessageAnimator } from "./animator.js";
 import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
-import { filterMessages, nextFilter, nextLinkMode } from "./messages.js";
+import { filterMessages, nextFilter } from "./messages.js";
 import { createPalette, type ViewThemeLike } from "./palette.js";
 import { helpOverlayGeometry, planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
+import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows } from "./task-tree.js";
 import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
 
 const ANIM_FRAME_MS = 50; // ~20fps（有动画或流式输出时）
@@ -337,7 +338,6 @@ export class StewardViewComponent implements Component {
 			filter: this.feed.prefs.filter,
 			timelineMode: this.feed.prefs.timelineMode,
 			timelineCursor: this.feed.prefs.timelineCursor,
-			linkMode: this.feed.prefs.linkMode,
 			arrows,
 			scrollLimits: this.scrollLimits,
 		});
@@ -355,7 +355,7 @@ export class StewardViewComponent implements Component {
 			hasRunningMember ||
 			snapshot.boss.state === "waiting" ||
 			snapshot.recalls.length > 0 ||
-			(this.tasksOpen && (this.tasksTab === "inflight" || this.tasksTab === "plans") && snapshot.tasks.length > 0);
+			(this.tasksOpen && (this.tasksTab === "inflight" || this.tasksTab === "waiting" || this.tasksTab === "plans") && snapshot.tasks.length > 0);
 		if (needsLoop && !this.disposed && !this.timer) {
 			const delay = this.animator.hasActive || arrows.length > 0 || snapshot.boss.state === "running" ? ANIM_FRAME_MS : 250;
 			this.timer = setTimeout(() => {
@@ -550,12 +550,6 @@ export class StewardViewComponent implements Component {
 			}
 			return;
 		}
-
-		if (matchesKey(data, "space") || data === " ") {
-			prefs.linkMode = nextLinkMode(prefs.linkMode);
-			this.tui.requestRender();
-			return;
-		}
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -623,9 +617,10 @@ export class StewardViewComponent implements Component {
 
 	private currentTasksCount(): number {
 		if (!this.lastSnapshot) return 0;
-		if (this.tasksTab === "inflight") return this.lastSnapshot.tasks.length;
+		if (this.tasksTab === "inflight") return buildInflightTaskTreeRows(this.lastSnapshot).length;
+		if (this.tasksTab === "waiting") return buildWaitingTreeRows(this.lastSnapshot).length;
 		if (this.tasksTab === "plans") return planItemsOf(this.lastSnapshot).length;
-		return this.lastSnapshot.taskHistory.length;
+		return buildHistoryTaskTreeRows(this.lastSnapshot).length;
 	}
 
 	private handleTasksInput(data: string): void {
@@ -650,7 +645,7 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 
-		const tabOrder: TasksTab[] = ["inflight", "plans", "history"];
+		const tabOrder: TasksTab[] = ["inflight", "waiting", "plans", "history"];
 		if (matchesKey(data, "tab") || matchesKey(data, "right")) {
 			const idx = tabOrder.indexOf(this.tasksTab);
 			this.tasksTab = tabOrder[(idx + 1) % tabOrder.length]!;
@@ -672,12 +667,18 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 		if (data === "2") {
-			this.tasksTab = "plans";
+			this.tasksTab = "waiting";
 			this.tasksCursor = 0;
 			this.tui.requestRender();
 			return;
 		}
 		if (data === "3") {
+			this.tasksTab = "plans";
+			this.tasksCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (data === "4") {
 			this.tasksTab = "history";
 			this.tasksCursor = 0;
 			this.tui.requestRender();

@@ -80,9 +80,7 @@ export type VizEvent =
 export type ViewFilter = "all" | "no-system" | "work" | "selected";
 export type TimelineMode = "compact" | "expanded" | "hidden";
 export type SizeMode = "wide" | "standard" | "compact" | "list";
-/** 空格切换的连线叠加层模式：空白（默认，等待节点弱提示）→ 等待对象连线 → 任务下发连线。 */
-export type LinkOverlayMode = "none" | "wait" | "assign";
-export type TasksTab = "inflight" | "plans" | "history";
+export type TasksTab = "inflight" | "waiting" | "plans" | "history";
 export type ViewTaskItem = InFlightTaskRecord;
 export type ViewTaskHistoryItem = TaskHistoryRecord;
 

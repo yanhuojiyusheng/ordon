@@ -1,6 +1,6 @@
 import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { roleLabel } from "../../rack/rack-protocol.js";
-import { extractTaskGoal } from "../../workflow/brief.js";
+import { deriveTaskTitle, extractTaskGoal } from "../../workflow/brief.js";
 import { formatCacheRate } from "../../workflow/metrics.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ActiveArrowState } from "./animator.js";
@@ -15,14 +15,19 @@ import {
 	formatShortDuration,
 	formatTokens,
 	isMessageRelated,
-	linkModeLabel,
 	messageKindLabel,
 } from "./messages.js";
 import { renderSparkline, type ViewPalette } from "./palette.js";
-import { drawMessageArrows, drawRelationLinks, linkParticipants } from "./paths.js";
+import { drawMessageArrows } from "./paths.js";
+import {
+	buildHistoryTaskTreeRows,
+	buildInflightTaskTreeRows,
+	buildWaitingTreeRows,
+	type TaskTreeRow,
+	type WaitingTreeRow,
+} from "./task-tree.js";
 import type {
 	CardBubble,
-	LinkOverlayMode,
 	MemberView,
 	Rect,
 	TasksTab,
@@ -48,7 +53,6 @@ export interface RenderState {
 	filter: ViewFilter;
 	timelineMode: TimelineMode;
 	timelineCursor: number;
-	linkMode?: LinkOverlayMode;
 	arrows: readonly ActiveArrowState[];
 	/**
 	 * 渲染期回写的「还能滚多远」上限：详情页画完就写入，调用方据此把
@@ -89,11 +93,6 @@ export function renderViewToCanvas(
 		snapshot = { ...snapshot, bubbles };
 	}
 
-	// 空格关系连线：当前档位的连线与参与者（无关卡片调暗）。
-	const linkMode = state.linkMode ?? "none";
-	const links = linkMode === "wait" ? snapshot.waitingLinks : linkMode === "assign" ? snapshot.assignLinks : [];
-	const participants = linkMode !== "none" && links.length > 0 ? linkParticipants(links) : undefined;
-
 	drawTopBar(canvas, snapshot, layout, palette, state);
 	drawFrame(canvas, layout, palette);
 	drawTopNodes(canvas, snapshot, layout, palette, state, glowingIds, flashingIds);
@@ -107,13 +106,12 @@ export function renderViewToCanvas(
 	} else if (layout.mode === "list") {
 		drawListMode(canvas, snapshot, layout, palette, state, allDeptNames);
 	} else {
-		drawDepartments(canvas, snapshot, layout, palette, state, allDeptNames, glowingIds, flashingIds, participants);
-		drawRelationLinks(canvas, layout, palette, linkMode, links, state.selectedId, allDeptNames);
+		drawDepartments(canvas, snapshot, layout, palette, state, allDeptNames, glowingIds, flashingIds);
 		drawMessageArrows(canvas, layout, palette, state.arrows, state.selectedId, (msg) =>
 			passesFilter(msg, state.filter, state.selectedId),
 		);
 	}
-	drawBusLabel(canvas, layout, palette, mainView ? state : undefined, linkMode, links.length);
+	drawBusLabel(canvas, layout, palette, mainView ? state : undefined);
 
 	if (layout.recallBar) drawRecallBar(canvas, snapshot, layout.recallBar, palette, state.now);
 	if (layout.timelineRect) drawTimeline(canvas, snapshot, layout.timelineRect, palette, state);
@@ -209,17 +207,6 @@ function drawTopBar(
 			? palette.style("accent", { bold: true, inverse: true })
 			: palette.style("success", { bold: true });
 		x += canvas.drawText(x, 0, taskBadge, taskStyle, maxLeftX - x, false, palette.ascii);
-	}
-
-	const linkMode = state.linkMode ?? "none";
-	if (linkMode !== "none" && x + 8 < maxLeftX) {
-		const badge = linkMode === "wait"
-			? (palette.ascii ? " [wait] " : " ◇ 等待关系 ")
-			: (palette.ascii ? " [assign] " : " ◈ 派活关系 ");
-		const badgeStyle = linkMode === "wait"
-			? palette.style("mdLink", { bold: true })
-			: palette.style("accent", { bold: true });
-		canvas.drawText(x, 0, badge, badgeStyle, maxLeftX - x, false, palette.ascii);
 	}
 }
 
@@ -472,26 +459,13 @@ function drawBusLabel(
 	layout: ViewLayout,
 	palette: ViewPalette,
 	state: RenderState | undefined,
-	linkMode: LinkOverlayMode,
-	linkCount: number,
 ): void {
 	if (layout.busY === undefined || layout.width < 30) return;
 	const y = layout.busY;
 	const ascii = palette.ascii;
 	const arrowR = palette.icons.arrow.right;
 	let segs: Array<[string, CellStyle]> = [[" 消息总线 ", palette.style("dim")]];
-	if (state && linkMode !== "none") {
-		const wait = linkMode === "wait";
-		const accent = wait ? palette.style("mdLink", { bold: true }) : palette.style("accent", { bold: true });
-		const name = wait ? "等待关系" : "派活关系";
-		segs =
-			linkCount > 0
-				? [
-						[` ${wait ? (ascii ? "<>" : "◇") : ascii ? "<#>" : "◈"} ${name} ${linkCount} 条 `, accent],
-						[wait ? `等待方 ${ascii ? "..>" : `┄┄${arrowR}`} 被等的人 ` : `派活人 ${ascii ? "-->" : `──${arrowR}`} 执行人 `, palette.style("muted")],
-					]
-				: [[` ${name}：${wait ? "当前没有人在等待" : "当前没有在途派活"} `, { ...accent, bold: false }]];
-	} else if (state) {
+	if (state) {
 		const flying = state.arrows
 			.filter((a) => a.phase !== "afterglow" && passesFilter(a.msg, state.filter, state.selectedId))
 			.sort((a, b) => b.msg.ts - a.msg.ts)[0];
@@ -524,7 +498,6 @@ function drawDepartments(
 	allDeptNames: readonly string[],
 	glowingIds: ReadonlySet<string>,
 	flashingIds: ReadonlySet<string>,
-	participants?: ReadonlySet<string>,
 ): void {
 	if (snapshot.departments.length === 0) {
 		const msg = "还没有成员 · 对 boss 下达任务并批准首批雇佣后即可组建团队";
@@ -589,7 +562,7 @@ function drawDepartments(
 				allDeptNames,
 				glowingIds,
 				flashingIds,
-				Boolean(participants && !participants.has(card.member.name)),
+				false,
 			);
 		}
 	}
@@ -1165,14 +1138,24 @@ function drawTasksPane(
 	if (area.h < 4 || area.w < 16) return;
 
 	const tab: TasksTab = state.tasksTab ?? "inflight";
+	const inflightRows = buildInflightTaskTreeRows(snapshot);
+	const waitingRows = buildWaitingTreeRows(snapshot);
 	const planItems = planItemsOf(snapshot);
-	const list = tab === "inflight" ? snapshot.tasks : tab === "plans" ? planItems : snapshot.taskHistory;
-	const cursor = list.length > 0 ? Math.max(0, Math.min(state.tasksCursor ?? 0, list.length - 1)) : 0;
-	const detailOpen = Boolean(state.tasksDetailOpen) && list.length > 0;
+	const historyRows = buildHistoryTaskTreeRows(snapshot);
+	const listLen =
+		tab === "inflight"
+			? inflightRows.length
+			: tab === "waiting"
+				? waitingRows.length
+				: tab === "plans"
+					? planItems.length
+					: historyRows.length;
+	const cursor = listLen > 0 ? Math.max(0, Math.min(state.tasksCursor ?? 0, listLen - 1)) : 0;
+	const detailOpen = Boolean(state.tasksDetailOpen) && listLen > 0;
 
 	const title = detailOpen
-		? " 任务详情 "
-		: ` 任务追踪 · 在途 ${snapshot.tasks.length} · 计划 ${planItems.length} · 历史 ${snapshot.taskHistory.length} `;
+		? (tab === "waiting" ? " 等待节点详情 " : " 任务详情 ")
+		: ` 任务与等待树 · 在途 ${snapshot.tasks.length} · 等待 ${waitingRows.length} · 计划 ${planItems.length} · 历史 ${snapshot.taskHistory.length} `;
 	const rightTitle = detailOpen ? " Esc 返回列表 " : " k/p/Esc 关闭 ";
 
 	canvas.drawBox(area.x, area.y, area.w, area.h, palette.style("accent", { bold: true }), {
@@ -1194,37 +1177,116 @@ function drawTasksPane(
 	const hLineChar = palette.ascii ? "-" : "─";
 
 	if (detailOpen) {
-		const selected = list[cursor]!;
+		if (tab === "waiting") {
+			const row = waitingRows[cursor]!;
+			const metaLines: string[] = [
+				`节点：${row.label}${row.role ? ` (${roleLabel(row.role)})` : ""} · 状态：${row.statusNote}`,
+				`等待链：${row.chain.join(` ${arrow} `)}`,
+			];
+			const task = row.task;
+			if (task) {
+				const tTitle = deriveTaskTitle(task.title, task.text);
+				metaLines.push(`关联工单：${task.taskId}${tTitle ? ` · ${tTitle}` : ""}（${task.assignerLabel} ${arrow} ${task.targetLabel}）`);
+			}
+			for (const line of metaLines) {
+				if (curY > maxY) break;
+				const st = line.startsWith("等待链：") ? palette.style("accent", { bold: true }) : palette.style("text");
+				canvas.drawText(innerX, curY++, line, st, innerW, true, palette.ascii);
+			}
+			if (task?.plan?.steps.length && curY <= maxY) {
+				const counts = planCounts(task.plan);
+				canvas.drawText(
+					innerX,
+					curY++,
+					`执行计划：${counts.done}/${counts.total} steps${task.plan.note ? ` · ${task.plan.note}` : ""}`,
+					palette.style("accent", { bold: true }),
+					innerW,
+					true,
+					palette.ascii,
+				);
+				for (let i = 0; i < task.plan.steps.length && curY <= maxY; i++) {
+					drawPlanStepRow(canvas, innerX + 1, curY++, Math.max(1, innerW - 1), task.plan.steps[i]!, i === 0, palette);
+				}
+			}
+			if (curY <= maxY) canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
+			const bodyRows = Math.max(0, maxY - curY + 1);
+			if (bodyRows <= 0) return;
+			const bodyLines: string[] = [];
+			if (task) {
+				bodyLines.push(...wrapMultiParagraphs(`任务内容：${task.text.trim() || "（无任务正文）"}`, innerW, palette.ascii));
+				if (task.lastReportText?.trim()) {
+					bodyLines.push(...wrapMultiParagraphs(`最近汇报：${task.lastReportText}`, innerW, palette.ascii));
+				}
+			} else {
+				bodyLines.push("当前节点暂无关联的未结单工单（可能在等待对话回复或阶段汇总）。");
+			}
+			const maxOffset = Math.max(0, bodyLines.length - bodyRows);
+			if (state.scrollLimits) state.scrollLimits.tasksDetail = maxOffset;
+			const scroll = Math.max(0, Math.min(state.tasksDetailScroll ?? 0, maxOffset));
+			const visible = bodyLines.slice(scroll, scroll + bodyRows);
+			for (let i = 0; i < visible.length; i++) {
+				const line = visible[i]!;
+				const isLabel = line.startsWith("任务内容：") || line.startsWith("最近汇报：");
+				canvas.drawText(innerX, curY + i, line, isLabel ? palette.style("accent", { bold: true }) : palette.style("text"), innerW, true, palette.ascii);
+			}
+			return;
+		}
+
+		const treeRow: TaskTreeRow | undefined =
+			tab === "inflight" ? inflightRows[cursor] : tab === "history" ? historyRows[cursor] : undefined;
+		const liveItem: ViewTaskItem | undefined =
+			tab === "plans" ? planItems[cursor] : treeRow?.inflight;
+		const histItem: ViewTaskHistoryItem | undefined = treeRow?.history;
+		const selected = liveItem ?? histItem;
+		if (!selected) return;
+
 		const deptText = selected.department || "直属 boss";
-		const metaLines: string[] = [
+		const taskTitle = treeRow?.title ?? deriveTaskTitle(selected.title, selected.text);
+		const metaLines: string[] = [];
+		if (taskTitle) {
+			metaLines.push(`标题：${taskTitle} (${selected.taskId})`);
+		}
+		metaLines.push(
 			`派活流向：${selected.assignerLabel} (${selected.assigner}) ${arrow} ${selected.targetLabel} (${selected.target}) · 部门：${deptText}`,
-		];
-		if (tab === "inflight" || tab === "plans") {
-			const item = selected as ViewTaskItem;
-			const vis = inFlightStateVisual(item, palette);
-			const elapsed = formatDuration(Math.max(0, state.now - (item.startedAt ?? item.createdAt)));
+		);
+		if (treeRow && treeRow.ancestors.length > 0) {
+			const crumb = [...treeRow.ancestors.map((a) => `${a.title}(${a.taskId})`), `${treeRow.title}(当前)`].join(` ${arrow} `);
+			metaLines.push(`任务来源：${crumb}`);
+		}
+		if (liveItem) {
+			const vis = inFlightStateVisual(liveItem, palette);
+			const elapsed = formatDuration(Math.max(0, state.now - (liveItem.startedAt ?? liveItem.createdAt)));
 			metaLines.push(
-				`状态：${vis.icon} ${vis.label} · 耗时：${elapsed} · 创建：${formatClock(item.createdAt)}${item.reportedDone ? " · 已正式交卷" : ""}`,
+				`状态：${vis.icon} ${vis.label} · 耗时：${elapsed} · 创建：${formatClock(liveItem.createdAt)}${liveItem.reportedDone ? " · 已正式交卷" : ""}`,
 			);
-		} else {
-			const item = selected as ViewTaskHistoryItem;
-			const vis = historyOutcomeVisual(item, palette);
+		} else if (histItem) {
+			const vis = historyOutcomeVisual(histItem, palette);
 			metaLines.push(
-				`结局：${vis.icon} ${vis.label} · 结单人：${item.closedByLabel} · 耗时：${formatDuration(item.durationMs)} · 完成：${formatClock(item.finishedAt)}`,
+				`结局：${vis.icon} ${vis.label} · 结单人：${histItem.closedByLabel} · 耗时：${formatDuration(histItem.durationMs)} · 完成：${formatClock(histItem.finishedAt)}`,
 			);
 		}
-		metaLines.push(`工单：${selected.taskId}${selected.worktreeBranch ? ` · 分支：${selected.worktreeBranch}` : ""}`);
-		if (selected.reportPath) {
-			metaLines.push(`报告：${selected.reportPath}`);
+		if (selected.worktreeBranch || selected.reportPath) {
+			metaLines.push(
+				`${selected.worktreeBranch ? `分支：${selected.worktreeBranch}` : ""}${selected.worktreeBranch && selected.reportPath ? " · " : ""}${selected.reportPath ? `报告：${selected.reportPath}` : ""}`,
+			);
+		}
+		if (treeRow && treeRow.children.length > 0) {
+			const kidsSummary = treeRow.children.map((c) => `${c.title}(${c.targetLabel}/${c.stateLabel})`).join("、");
+			metaLines.push(`子任务 (${treeRow.children.length})：${kidsSummary}`);
 		}
 
 		for (const line of metaLines) {
 			if (curY > maxY) break;
-			const st = line.startsWith("派活流向：") ? palette.style("text", { bold: true }) : palette.style("muted");
+			const st =
+				line.startsWith("标题：") || line.startsWith("任务来源：")
+					? palette.style("accent", { bold: true })
+					: line.startsWith("派活流向：")
+						? palette.style("text", { bold: true })
+						: palette.style("muted");
 			canvas.drawText(innerX, curY++, line, st, innerW, true, palette.ascii);
 		}
-		if ((tab === "inflight" || tab === "plans") && (selected as ViewTaskItem).plan?.steps.length && curY <= maxY) {
-			const itemPlan = (selected as ViewTaskItem).plan!;
+		if (liveItem?.plan?.steps.length && curY <= maxY) {
+			const itemPlan = liveItem.plan;
 			const counts = planCounts(itemPlan);
 			canvas.drawText(
 				innerX,
@@ -1249,16 +1311,11 @@ function drawTasksPane(
 		const bodyLines: string[] = [];
 		const taskText = selected.text.trim() || "（无任务正文）";
 		bodyLines.push(...wrapMultiParagraphs(`任务内容：${taskText}`, innerW, palette.ascii));
-		if (tab === "inflight" || tab === "plans") {
-			const item = selected as ViewTaskItem;
-			if (item.lastReportText?.trim()) {
-				bodyLines.push(...wrapMultiParagraphs(`最近汇报：${item.lastReportText}`, innerW, palette.ascii));
-			}
-		} else {
-			const item = selected as ViewTaskHistoryItem;
-			if (item.summary?.trim()) {
-				bodyLines.push(...wrapMultiParagraphs(`结单摘要：${item.summary}`, innerW, palette.ascii));
-			}
+		if (liveItem?.lastReportText?.trim()) {
+			bodyLines.push(...wrapMultiParagraphs(`最近汇报：${liveItem.lastReportText}`, innerW, palette.ascii));
+		}
+		if (histItem?.summary?.trim()) {
+			bodyLines.push(...wrapMultiParagraphs(`结单摘要：${histItem.summary}`, innerW, palette.ascii));
 		}
 
 		const maxOffset = Math.max(0, bodyLines.length - bodyRows);
@@ -1281,25 +1338,27 @@ function drawTasksPane(
 		return;
 	}
 
-	// Tab 栏：在途任务 / 执行计划 / 历史任务
+	// Tab 栏：1 任务树 / 2 等待树 / 3 计划 / 4 历史树
 	let tabX = innerX;
 	const maxTabX = innerX + innerW;
-	const inflightTab = ` [1] 在途任务 (${snapshot.tasks.length}) `;
-	const plansTab = ` [2] 执行计划 (${planItems.length}) `;
-	const historyTab = ` [3] 历史任务 (${snapshot.taskHistory.length}) `;
+	const tabs: Array<[TasksTab, string]> = [
+		["inflight", ` [1] 任务树 (${snapshot.tasks.length}) `],
+		["waiting", ` [2] 等待树 (${waitingRows.length}) `],
+		["plans", ` [3] 计划 (${planItems.length}) `],
+		["history", ` [4] 历史树 (${snapshot.taskHistory.length}) `],
+	];
 	const tabStyleOf = (target: TasksTab) =>
 		tab === target ? palette.style("accent", { bold: true, inverse: true }) : palette.style("muted");
-	tabX += canvas.drawText(tabX, curY, inflightTab, tabStyleOf("inflight"), Math.max(0, maxTabX - tabX), true, palette.ascii);
-	if (tabX + 1 < maxTabX) {
-		tabX += 1;
-		tabX += canvas.drawText(tabX, curY, plansTab, tabStyleOf("plans"), Math.max(0, maxTabX - tabX), true, palette.ascii);
-	}
-	if (tabX + 1 < maxTabX) {
-		tabX += 1;
-		tabX += canvas.drawText(tabX, curY, historyTab, tabStyleOf("history"), Math.max(0, maxTabX - tabX), true, palette.ascii);
+	for (let i = 0; i < tabs.length; i += 1) {
+		const [tKey, tLabel] = tabs[i]!;
+		if (i > 0) {
+			if (tabX + 1 >= maxTabX) break;
+			tabX += 1;
+		}
+		tabX += canvas.drawText(tabX, curY, tLabel, tabStyleOf(tKey), Math.max(0, maxTabX - tabX), true, palette.ascii);
 	}
 	if (tabX + 16 < maxTabX) {
-		const subHint = "  Tab/←→/123 切换 · ↑↓ 移动 · Enter 详情";
+		const subHint = "  Tab/←→/1-4 切换 · ↑↓ 移动 · Enter 详情";
 		canvas.drawText(tabX, curY, subHint, palette.style("dim"), Math.max(0, maxTabX - tabX), true, palette.ascii);
 	}
 	curY += 1;
@@ -1312,13 +1371,15 @@ function drawTasksPane(
 	const listRows = Math.max(0, maxY - curY + 1);
 	if (listRows <= 0) return;
 
-	if (list.length === 0) {
+	if (listLen === 0) {
 		const emptyMsg =
 			tab === "inflight"
-				? "当前没有在途或待验收任务 · 对 boss 派活后会在此实时展示「派活人 → 执行人」"
-				: tab === "plans"
-					? "当前没有活跃的执行计划 · Boss 或成员对 ≥ 3 步任务调用 plan 后在此实时展示步骤树"
-					: "暂无已结单或停止的历史任务 · 结单/停止后会自动留存在本地 (.pi/steward/logs/task-history.jsonl)";
+				? "当前没有在途或待验收任务 · 对 boss 派活后会在此按父子树形实时展示"
+				: tab === "waiting"
+					? "当前没有处于等待态的角色 · 当 boss 或主管调用 wait 等待下游回执时，在此以树形展示阻塞链"
+					: tab === "plans"
+						? "当前没有活跃的执行计划 · Boss 或成员对 ≥ 3 步任务调用 plan 后在此实时展示步骤树"
+						: "暂无已结单或停止的历史任务 · 结单/停止后会自动按大目标树归档 (.pi/steward/logs/task-history.jsonl)";
 		canvas.drawText(innerX, curY, emptyMsg, palette.style("dim"), innerW, true, palette.ascii);
 		return;
 	}
@@ -1396,7 +1457,7 @@ function drawTasksPane(
 				x += canvas.drawText(x, y, progressStr, palette.style("accent", { bold: true }), Math.max(0, rowMaxX - x), true, palette.ascii);
 				const age = formatShortDuration(Math.max(0, state.now - p.updatedAt));
 				x += canvas.drawText(x, y, `${age}前 `, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
-				const goalSummary = extractTaskGoal(pr.item.text);
+				const goalSummary = pr.item.title || extractTaskGoal(pr.item.text);
 				const noteOrGoal = p.note ? `${p.note} · ${goalSummary}` : goalSummary;
 				if (x < rowMaxX && noteOrGoal) {
 					canvas.drawText(
@@ -1416,9 +1477,9 @@ function drawTasksPane(
 		return;
 	}
 
-	const startIdx = Math.max(0, Math.min(cursor - Math.floor(listRows / 2), Math.max(0, list.length - listRows)));
-	if (list.length > listRows && curY > area.y + 1) {
-		const scrollTag = ` ${startIdx > 0 ? "↑" : ""}${startIdx + listRows < list.length ? "↓" : ""} `;
+	const startIdx = Math.max(0, Math.min(cursor - Math.floor(listRows / 2), Math.max(0, listLen - listRows)));
+	if (listLen > listRows && curY > area.y + 1) {
+		const scrollTag = ` ${startIdx > 0 ? "↑" : ""}${startIdx + listRows < listLen ? "↓" : ""} `;
 		const sw = visibleWidth(scrollTag);
 		if (innerW > sw + 2) {
 			canvas.drawText(innerX + innerW - sw, curY - 1, scrollTag, palette.style("dim"), sw, false, palette.ascii);
@@ -1427,52 +1488,122 @@ function drawTasksPane(
 
 	for (let i = 0; i < listRows; i++) {
 		const idx = startIdx + i;
-		const rowItem = list[idx];
-		if (!rowItem) break;
 		const y = curY + i;
 		const selected = idx === cursor;
 		let x = innerX;
 		const rowMaxX = innerX + innerW;
-
 		const marker = selected ? (palette.ascii ? "> " : "▸ ") : "  ";
+
+		if (tab === "waiting") {
+			const row: WaitingTreeRow | undefined = waitingRows[idx];
+			if (!row) break;
+			x += canvas.drawText(x, y, marker, selected ? palette.style("accent", { bold: true }) : palette.style("dim"), rowMaxX - x, false, palette.ascii);
+			const branch = palette.ascii ? row.branchPrefixAscii : row.branchPrefix;
+			if (branch) {
+				x += canvas.drawText(x, y, branch, palette.style("borderMuted"), rowMaxX - x, false, palette.ascii);
+			}
+			const stVis = palette.stateVisual(row.state);
+			x += canvas.drawText(x, y, `${stVis.icon} `, stVis.style, rowMaxX - x, false, palette.ascii);
+			x += canvas.drawText(
+				x,
+				y,
+				`${row.label} `,
+				palette.style(row.nodeId === "boss" ? "warning" : "text", { bold: true, inverse: selected }),
+				Math.min(26, Math.max(0, rowMaxX - x)),
+				true,
+				palette.ascii,
+			);
+			const statusStyle = row.isWarning ? palette.style("warning", { bold: true }) : palette.style("accent");
+			x += canvas.drawText(x, y, `[${row.statusNote}] `, statusStyle, Math.max(0, rowMaxX - x), true, palette.ascii);
+			if (row.task && x < rowMaxX) {
+				const tTitle = deriveTaskTitle(row.task.title, row.task.text);
+				const elapsed = formatShortDuration(Math.max(0, state.now - (row.task.startedAt ?? row.task.createdAt)));
+				canvas.drawText(
+					x,
+					y,
+					`${tTitle} · ${elapsed}`,
+					selected ? palette.style("text", { bold: true }) : palette.style("muted"),
+					rowMaxX - x,
+					true,
+					palette.ascii,
+				);
+			}
+			continue;
+		}
+
+		const row: TaskTreeRow | undefined = tab === "inflight" ? inflightRows[idx] : historyRows[idx];
+		if (!row) break;
 		x += canvas.drawText(x, y, marker, selected ? palette.style("accent", { bold: true }) : palette.style("dim"), rowMaxX - x, false, palette.ascii);
+		const branch = palette.ascii ? row.branchPrefixAscii : row.branchPrefix;
+		if (branch) {
+			x += canvas.drawText(x, y, branch, palette.style("borderMuted"), rowMaxX - x, false, palette.ascii);
+		}
 
-		if (tab === "inflight") {
-			const item = rowItem as ViewTaskItem;
+		if (row.kind === "inflight" && row.inflight) {
+			const item = row.inflight;
 			const vis = inFlightStateVisual(item, palette);
-			x += canvas.drawText(x, y, `${vis.icon} ${vis.label} `, vis.style, rowMaxX - x, false, palette.ascii);
+			const liveTag = row.highlight === "live-in-history" ? "[在途] " : "";
+			const badgeStyle = row.highlight === "live-in-history"
+				? palette.style("warning", { bold: true })
+				: vis.style;
+			x += canvas.drawText(x, y, `${liveTag}${vis.icon} ${vis.label} `, badgeStyle, rowMaxX - x, false, palette.ascii);
 
-			const routeStr = `${item.assignerLabel} ${arrow} ${item.targetLabel} `;
-			x += canvas.drawText(x, y, routeStr, palette.style("text", { bold: true, inverse: selected }), Math.min(26, Math.max(0, rowMaxX - x)), true, palette.ascii);
+			x += canvas.drawText(
+				x,
+				y,
+				`${row.title} `,
+				selected
+					? palette.style("accent", { bold: true, inverse: true })
+					: row.highlight === "live-in-history"
+						? palette.style("warning", { bold: true })
+						: palette.style("text", { bold: row.depth === 0 }),
+				Math.min(36, Math.max(0, rowMaxX - x)),
+				true,
+				palette.ascii,
+			);
 
+			const ownerStr = row.depth === 0 && item.assigner !== "user"
+				? `${item.assignerLabel} ${arrow} ${item.targetLabel}`
+				: item.targetLabel;
 			const elapsed = formatDuration(Math.max(0, state.now - (item.startedAt ?? item.createdAt)));
 			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
 			const planCountsPart = item.plan?.steps.length
 				? ` [${planCounts(item.plan).done}/${planCounts(item.plan).total}]`
 				: "";
-			const metaPart = ` ${elapsed}${planCountsPart}${wtTag} `;
-			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
-
-			const summaryText = extractTaskGoal(item.text) || item.text.replace(/\s+/g, " ").trim();
-			if (x < rowMaxX && summaryText) {
-				canvas.drawText(x, y, summaryText, selected ? palette.style("text", { bold: true }) : palette.style("muted"), rowMaxX - x, true, palette.ascii);
+			const metaPart = `(${ownerStr} · ${elapsed}${planCountsPart}${wtTag})`;
+			if (x < rowMaxX) {
+				canvas.drawText(x, y, metaPart, palette.style("dim"), rowMaxX - x, true, palette.ascii);
 			}
-		} else {
-			const item = rowItem as ViewTaskHistoryItem;
+		} else if (row.history) {
+			const item = row.history;
 			const vis = historyOutcomeVisual(item, palette);
-			x += canvas.drawText(x, y, `${vis.icon} ${vis.label} `, vis.style, rowMaxX - x, false, palette.ascii);
+			const isGhost = row.highlight === "ghost-closed";
+			const stateStyle = isGhost ? palette.style("dim") : vis.style;
+			const ghostPrefix = isGhost ? "[已结] " : "";
+			x += canvas.drawText(x, y, `${ghostPrefix}${vis.icon} ${vis.label} `, stateStyle, rowMaxX - x, false, palette.ascii);
 
-			const routeStr = `${item.assignerLabel} ${arrow} ${item.targetLabel} `;
-			x += canvas.drawText(x, y, routeStr, palette.style("text", { bold: true, inverse: selected }), Math.min(26, Math.max(0, rowMaxX - x)), true, palette.ascii);
+			x += canvas.drawText(
+				x,
+				y,
+				`${row.title} `,
+				selected
+					? palette.style("accent", { bold: true, inverse: true })
+					: isGhost
+						? palette.style("dim")
+						: palette.style("text", { bold: row.depth === 0 }),
+				Math.min(36, Math.max(0, rowMaxX - x)),
+				true,
+				palette.ascii,
+			);
 
+			const ownerStr = row.depth === 0 && item.assigner !== "user"
+				? `${item.assignerLabel} ${arrow} ${item.targetLabel}`
+				: item.targetLabel;
 			const dur = formatDuration(item.durationMs);
 			const wtTag = item.worktreeBranch ? ` ${palette.icons.worktree}` : "";
-			const metaPart = ` ${dur} ${formatClock(item.finishedAt)}${wtTag} `;
-			x += canvas.drawText(x, y, metaPart, palette.style("dim"), Math.max(0, rowMaxX - x), true, palette.ascii);
-
-			const rawSummary = (item.summary || extractTaskGoal(item.text) || item.text).replace(/\s+/g, " ").trim();
-			if (x < rowMaxX && rawSummary) {
-				canvas.drawText(x, y, rawSummary, selected ? palette.style("text", { bold: true }) : palette.style("muted"), rowMaxX - x, true, palette.ascii);
+			const metaPart = `(${ownerStr} · ${dur} · ${formatClock(item.finishedAt)}${wtTag})`;
+			if (x < rowMaxX) {
+				canvas.drawText(x, y, metaPart, palette.style("dim"), rowMaxX - x, true, palette.ascii);
 			}
 		}
 	}
@@ -1509,20 +1640,20 @@ function drawBottomBar(
 		// 数组顺序即渲染顺序（宽屏下与原有提示顺序一致），优先级只决定谁先让位。
 		hints = [
 			["Esc", "关闭", 0],
-			["Tab", "选人", 4],
-			["Enter", "详情", 5],
-			["k", `任务(${snapshot.tasks.length})`, 3],
-			["空格", `连线:${linkModeLabel(state.linkMode ?? "none")}`, 2],
-			["t", "时间线", 7],
-			["f", "过滤", 7],
-			["r", "重放", 8],
-			...(layout.totalPages > 1 ? ([["←→", "翻页", 6]] as Hint[]) : []),
-			...(layout.maxScrollY > 0 ? ([["↑↓", "滚动", 6]] as Hint[]) : []),
+			["Tab", "选人", 3],
+			["Enter", "详情", 4],
+			["k", `任务(${snapshot.tasks.length})`, 2],
+			["t", "时间线", 5],
+			["f", "过滤", 6],
+			["r", "重放", 7],
+			...(layout.totalPages > 1 ? ([["←→", "翻页", 8]] as Hint[]) : []),
+			...(layout.maxScrollY > 0 ? ([["↑↓", "滚动", 8]] as Hint[]) : []),
 		];
 	}
 	// 只有帮助浮层在当前宽度真能画出来时才广告 `h`：画不出来时整项不显示，
-	// 把位子留给本页能真正生效的 `q` / `↑↓`，也不再展示一个按键后毫无反应的提示。
-	if (helpOverlayGeometry(layout, palette.ascii)) hints.push(["h", "帮助", 1]);
+	// 同时为 `h 帮助` 预留优先级槽位，避免在 27→28 列变宽时 `h 帮助` 突然挤掉原本已显示的次级提示。
+	const helpVisible = helpOverlayGeometry(layout, palette.ascii) !== undefined;
+	if (helpVisible) hints.push(["h", "帮助", 1]);
 
 	const sep = " · ";
 	const cellW = ([key, label]: Hint) => visibleWidth(key) + 1 + visibleWidth(label);
@@ -1540,7 +1671,8 @@ function drawBottomBar(
 		.slice(1)
 		.map((hint, i) => ({ hint, i: i + 1 }))
 		.sort((a, b) => a.hint[2] - b.hint[2] || a.i - b.i);
-	for (const { i } of candidates) {
+	for (const { i, hint } of candidates) {
+		if (!helpVisible && hint[2] > 1) break;
 		if (barW(hints.filter((_, idx) => kept.has(idx) || idx === i)) > capacity) break;
 		kept.add(i);
 	}
@@ -1594,12 +1726,11 @@ function helpRows(): Array<[string, string]> {
 		["↑ / ↓ / PgUp / PgDn", "纵向滚动（展开时间线 / 任务面板时移动选中项）"],
 		["Tab / Shift+Tab", "在 boss 与各成员间切换选中，只高亮与他相关的线"],
 		["Enter", "打开选中者或选中任务的详情页"],
-		["k", "任务面板：在途任务 / 执行计划 / 历史任务"],
+		["k", "任务与等待树：1 任务树 / 2 等待树 / 3 计划 / 4 历史树"],
 		["p", "直达执行计划页签（三态步骤树）"],
 		["t", "时间线档位：2 行 → 半屏 → 隐藏"],
 		["f", "过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中"],
 		["r", "重放最新（或时间线所选）消息的飞行动画"],
-		["空格", "关系连线：关 → 等待关系（谁在等谁）→ 派活关系（谁派给谁）"],
 		["h", "打开 / 关闭本帮助"],
 	];
 }

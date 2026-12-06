@@ -19,11 +19,9 @@ export {
 	formatShortDuration,
 	formatTokens,
 	isMessageRelated,
-	linkModeLabel,
 	MESSAGE_SUMMARY_MAX_COLS,
 	messageKindLabel,
 	nextFilter,
-	nextLinkMode,
 	summarizeMessage,
 } from "./messages.js";
 export {
@@ -37,6 +35,15 @@ export {
 	type ViewThemeLike,
 } from "./palette.js";
 export { helpOverlayGeometry, planItemsOf, renderViewLines, renderViewToCanvas, type RenderState } from "./render.js";
+export {
+	buildHistoryTaskTreeRows,
+	buildInflightTaskTreeRows,
+	buildWaitingTreeRows,
+	type TaskAncestorRef,
+	type TaskChildRef,
+	type TaskTreeRow,
+	type WaitingTreeRow,
+} from "./task-tree.js";
 export {
 	anchorCenter,
 	pathSegmentChar,
@@ -52,7 +59,6 @@ export type {
 	CardBubble,
 	CardTransition,
 	DepartmentView,
-	LinkOverlayMode,
 	MemberView,
 	RecallView,
 	Rect,
