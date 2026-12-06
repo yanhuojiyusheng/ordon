@@ -12,7 +12,6 @@ import {
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
-import { isMcpToolName } from "../rack/rack-protocol.js";
 import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
@@ -83,6 +82,42 @@ const SUBCOMMANDS = new Set([
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 const SELF_EDIT_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
 
+/**
+ * 空团队首建期严格白名单：仅放行只读调研、Steward 团队控制、`codemode`（内部子调用仍会重进 `tool_call`）
+ * 以及上下文管理工具；任何未列明的外部/第三方工具（不论是否以 `mcp__` 命名，如 `apply_patch`、`github_push`）
+ * 在首批成员入册前一律拦截。
+ */
+const FIRST_BATCH_ALLOWED_TOOLS = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"codemode",
+	"create_task",
+	"update_task",
+	"get_task",
+	"finish_task",
+	"rework_task",
+	"plan",
+	"hire",
+	"fire",
+	"dept",
+	"talk",
+	"wait",
+	"pause",
+	"resume",
+	"board",
+	"note",
+	"worktree",
+	"compress",
+	"decompress",
+	"search_context",
+	"acp_status",
+	"acp_cache",
+	"acp_read_original_image",
+	"acp_rule",
+]);
+
 /** `tool_call` 事件里我们用到的最小形状（pi 的输入是 mutable 的，钩子会就地改写命令）。 */
 export interface ToolCallRecord {
 	toolName?: string;
@@ -110,16 +145,9 @@ export interface DraftGateDeps {
  * - 团队已入册（或尚无任务） → 不拦（零散自改由调用方按 `shouldWarnSelfEdit()` 记录）。
  */
 export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { block: true; reason: string } | undefined {
-	const name = record.toolName ?? "";
-	const isMcp = isMcpToolName(name);
-	if (!SELF_EDIT_TOOLS.has(name) && !isMcp) return undefined;
 	if (!deps.blocked) return undefined;
-	if (isMcp) {
-		return {
-			block: true,
-			reason: `${deps.blocked}\n\n（空团队首建期同样禁止直接或通过 codemode 调用外部 MCP 工具 ${name}，请先组建团队。）`,
-		};
-	}
+	const name = record.toolName ?? "";
+	if (FIRST_BATCH_ALLOWED_TOOLS.has(name)) return undefined;
 	const args = toolCallArgs(record);
 	if (SHELL_TOOLS.has(name)) {
 		const command = typeof args?.command === "string" ? args.command : undefined;
@@ -132,8 +160,15 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 			}
 			return undefined;
 		}
+		return { block: true, reason: deps.blocked };
 	}
-	return { block: true, reason: deps.blocked };
+	if (SELF_EDIT_TOOLS.has(name)) {
+		return { block: true, reason: deps.blocked };
+	}
+	return {
+		block: true,
+		reason: `${deps.blocked}\n\n（空团队首建期仅放行只读调研与 Steward 团队控制工具，禁止直接或通过 codemode 调用外部工具 ${name || "(unknown)"}，请先组建团队。）`,
+	};
 }
 
 /**
@@ -1024,15 +1059,7 @@ export default function (pi: ExtensionAPI) {
 		// 不给 `as` 留口子：pi 哪天把 `input` 改名，这里直接编译不过（审计抓到过一次）。
 		const record: ToolCallRecord = event;
 		const name = record.toolName ?? "";
-		if (!SELF_EDIT_TOOLS.has(name) && !isMcpToolName(name)) return;
-		const fileArgs = toolCallArgs(record);
-		const path =
-			typeof fileArgs?.path === "string"
-				? fileArgs.path
-				: typeof fileArgs?.file_path === "string"
-					? fileArgs.file_path
-					: undefined;
-		// 空团队首建期：硬拦写文件与外部 MCP 工具，只读命令套沙箱放行；返回 block 让模型先调 hire 组建团队。
+		// 空团队首建期：采用严格白名单，硬拦写文件与所有非白名单第三方/MCP 工具，只读 shell 套沙箱放行；
 		// 判定逻辑在 `draftToolGate()`（导出给单测，免得钩子本身没人测）。
 		const blocked = runtime?.blockedFromEditing();
 		if (blocked) {
@@ -1045,8 +1072,16 @@ export default function (pi: ExtensionAPI) {
 			if (gate) return gate;
 			return undefined;
 		}
+		if (!SELF_EDIT_TOOLS.has(name)) return undefined;
+		const fileArgs = toolCallArgs(record);
+		const path =
+			typeof fileArgs?.path === "string"
+				? fileArgs.path
+				: typeof fileArgs?.file_path === "string"
+					? fileArgs.file_path
+					: undefined;
 		// 记录没有已确认计划时发生的零散修改，供 boss 的运行状态使用。
-		if (SELF_EDIT_TOOLS.has(name) && runtime?.shouldWarnSelfEdit()) runtime.noteSelfEdit(name, path);
+		if (runtime?.shouldWarnSelfEdit()) runtime.noteSelfEdit(name, path);
 		return undefined;
 	});
 

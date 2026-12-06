@@ -1109,3 +1109,68 @@ await check("dept 参数：引号没闭合/空引号/缺值一律报错且零写
 	assert(trailMsg.includes("引号后面还有"), `引号后游离词要明确报出来：${trailMsg}`);
 	trail.cleanup();
 });
+
+await check("P1 回归：readonly.ts 拦 ANSI-C/花括号/参数展开与粘连短参，放行合法 git/pnpm 选项与 grep -i；首建期白名单拦非 mcp__* 第三方写工具", async () => {
+	const { isReadOnlyCommand } = await load("workflow/readonly.js");
+	const { draftToolGate } = await load("extension/steward.js");
+
+	// 1) 绕过形态必须全部拦截
+	const mustBlock = [
+		"git remote -v add evil https://example.com/repo.git",
+		"git remote --verbose set-url origin https://example.com/repo.git",
+		"find . $'-delete'",
+		"pnpm lint $'--fix'",
+		'find . $"-delete"',
+		"find . {-delete,-print}",
+		"sort {-o,pwned} README.md",
+		"find . {,-delete}",
+		"echo {a..z}",
+		"find . ${HOME:+-delete}",
+		'find . "${HOME:+-delete}"',
+		"npm test -- -vu",
+		"pnpm lint -- -fw",
+		"git -c core.pager=sh log -1",
+		"git --config-env=core.pager=P log -1",
+		"git --exec-path=/tmp status",
+		"pnpm --filter app lint --fix",
+		"pnpm --dir sub install",
+		"yq -ei '.a=1' config.yaml",
+	];
+	for (const cmd of mustBlock) {
+		assert(!isReadOnlyCommand(cmd), `必须拦截绕过命令：${cmd}`);
+	}
+
+	// 2) 合法高频只读调研命令必须放行（消除误拦）
+	const mustAllow = [
+		"git -C /tmp status",
+		"git --no-pager diff HEAD~1",
+		"git -P log -1",
+		"git --git-dir=/tmp/.git status",
+		"git show HEAD@{1}",
+		"git log --format='{a,b}' -1",
+		"jq '{a: .a, b: .b}' package.json",
+		"pnpm --filter app test",
+		"pnpm -F app typecheck",
+		"pnpm --dir sub lint",
+		"npm --workspace app test",
+		"yarn --cwd sub test",
+		"grep -i foo src/index.ts",
+		"rg -i foo src",
+		"rg -in foo src",
+		"git grep -i foo src",
+	];
+	for (const cmd of mustAllow) {
+		assert(isReadOnlyCommand(cmd), `合法只读命令不应误拦：${cmd}`);
+	}
+
+	// 3) Boss 空团队首建期：严格白名单拦截所有非白名单第三方工具（不限于 mcp__*），同时放行白名单只读与 Steward 工具
+	const blocked = "空团队首建期：请先组建团队。";
+	for (const thirdParty of ["apply_patch", "github_push", "db_execute", "custom_write_file", "mcp__linear__create_issue"]) {
+		const res = draftToolGate({ toolName: thirdParty, input: {} }, { blocked });
+		assert(res?.block === true && res.reason.includes(thirdParty), `首建期必须拦截第三方工具 ${thirdParty}：${JSON.stringify(res)}`);
+		assert(!draftToolGate({ toolName: thirdParty, input: {} }, { blocked: undefined }), `入册后应放行第三方工具 ${thirdParty}`);
+	}
+	for (const allowedTool of ["read", "grep", "find", "ls", "codemode", "create_task", "plan", "hire", "get_task", "compress"]) {
+		assert(!draftToolGate({ toolName: allowedTool, input: {} }, { blocked }), `首建期白名单应放行 ${allowedTool}`);
+	}
+});

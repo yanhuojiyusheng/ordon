@@ -68,7 +68,23 @@ const PACKAGE_SCRIPT_PREFIX = /^(check|test|unit|lint|typecheck|probe|e2e)([:.].
 
 /** 包管理器只读子命令中会触发写文件/改快照/安装副作用的危险标志。 */
 const PACKAGE_WRITE_FLAGS = /^--(?:fix|fix-type|write|update|update-snapshots|updatesnapshot|autofix|apply|save|save-dev|save-optional|global|unsafe)(?:=|$)/i;
-const PACKAGE_WRITE_SHORT_FLAGS = new Set(["-w", "-u", "-D", "-S", "-g"]);
+const PACKAGE_WRITE_SHORT_CHARS = ["w", "u", "D", "S", "g"] as const;
+
+/** `git` 子命令之前允许的纯只读全局开关（严格拒绝 `-c`/`--config-env`/`--exec-path` 等可执行/改配置选项）。 */
+const GIT_SAFE_GLOBAL_BOOL_FLAGS = new Set([
+	"-P", "--no-pager", "-p", "--paginate", "--bare",
+	"--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
+	"--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
+]);
+const GIT_SAFE_GLOBAL_VALUE_FLAGS = new Set(["-C", "--git-dir", "--work-tree"]);
+
+/** `pnpm`/`npm`/`yarn`/`bun` 子命令之前允许的只读过滤/目录定位开关。 */
+const PKG_SAFE_GLOBAL_BOOL_FLAGS = new Set([
+	"-s", "--silent", "--if-present", "--no-color", "-r", "--recursive",
+	"--parallel", "--stream", "--workspace-root", "--offline",
+	"--config.verifyDepsBeforeRun=false",
+]);
+const PKG_SAFE_GLOBAL_VALUE_FLAGS = new Set(["-F", "--filter", "-C", "--dir", "--prefix", "--cwd", "--workspace"]);
 
 /** `git config` 允许的只读动作开关（必须在 `--` 之前出现且不能混入写/删开关）。 */
 const GIT_CONFIG_READ_ACTIONS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]);
@@ -110,6 +126,9 @@ function scanCommands(command: string): CommandScan {
 	let subst = false;
 	// 0 = 引号外，1 = 单引号内，2 = 双引号内。
 	let quote = 0;
+	// 追踪引号外花括号展开 `{a,b}` / `{a..z}`：仅当花括号内含未加引号的 `,` 或 `..` 时视作 brace expansion，
+	// 避免误拦 `git show HEAD@{1}`，同时彻底拦截 `find . {-delete,-print}`、`sort {-o,pwned}`。
+	const braceStack: boolean[] = [];
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i]!;
 		const next = command[i + 1];
@@ -127,8 +146,8 @@ function scanCommands(command: string): CommandScan {
 				i++;
 				continue;
 			}
-			// 双引号内 `$(...)` / 反引号是真命令替换（shell 会执行），必须拦。
-			if (ch === "`" || (ch === "$" && next === "(")) subst = true;
+			// 双引号内 `$(...)`、`${...}` 参数展开与反引号都会由 shell 求值，必须拦。
+			if (ch === "`" || (ch === "$" && (next === "(" || next === "{"))) subst = true;
 			current += ch;
 			if (ch === '"') quote = 0;
 			continue;
@@ -150,7 +169,19 @@ function scanCommands(command: string): CommandScan {
 			continue;
 		}
 		if (ch === ">" || ch === "<") redirect = true;
-		if (ch === "`" || (ch === "$" && next === "(")) subst = true;
+		// 引号外拦截命令替换 `$(...)`/反引号、参数展开 `${...}`、ANSI-C 引号 `$'...'` 与本地化引号 `$""`。
+		if (ch === "`" || (ch === "$" && (next === "(" || next === "{" || next === "'" || next === '"'))) subst = true;
+		if (ch === "{") {
+			braceStack.push(false);
+		} else if (ch === "}" && braceStack.length > 0) {
+			const hadExpand = braceStack.pop()!;
+			if (hadExpand) {
+				subst = true;
+				if (braceStack.length > 0) braceStack[braceStack.length - 1] = true;
+			}
+		} else if (braceStack.length > 0 && (ch === "," || (ch === "." && next === "."))) {
+			braceStack[braceStack.length - 1] = true;
+		}
 		if (ch === "|" || ch === "&" || ch === ";" || ch === "\n") {
 			segments.push(current);
 			current = "";
@@ -286,7 +317,9 @@ function isReadOnlySegment(segment: string): boolean {
 	// 通用「把输出写进文件」开关：`--output`、`--out` 之类跨工具都危险。
 	if (args.some((w) => /^--(?:output|out)(?:=|$)/.test(w))) return false;
 	if (cmd === "yq" && args.some((w) => hasShortFlag(w, "i") || w === "--inplace" || w === "--in-place")) return false;
-	if (args.some((w) => w === "-i" || w === "--in-place" || w === "--inplace")) return false;
+	// `--in-place` / `--inplace` 跨工具均属原地写文件，继续全局封禁；
+	// 短开关 `-i` 仅对原地改写工具（`yq`；`sed`/`perl`/`python` 已整类禁用）封禁，避免误拦 `grep -i` / `rg -i` / `git grep -i`。
+	if (args.some((w) => w === "--in-place" || w === "--inplace" || w.startsWith("--in-place=") || w.startsWith("--inplace="))) return false;
 	// 降级模式也要拦显式启用外部 diff / textconv 的 Git 命令。
 	if (cmd === "git" && args.some((w) => /^--(?:output|ext-diff|textconv)(?:=|$)/.test(w))) return false;
 	// `tsc` 只有 --noEmit 才是纯检查；直接 `tsc` 可能按 tsconfig 的 outDir 写文件。
@@ -296,9 +329,28 @@ function isReadOnlySegment(segment: string): boolean {
 	if (args.some((w) => hasShortFlag(w, "O") || w.startsWith("--open-files-in-pager") || w.startsWith("--log-file") || w === "--LOG-FILE")) return false;
 	if ((cmd === "less" || cmd === "more") && args.some((w) => hasShortFlag(w, "o"))) return false;
 	if (cmd === "git") {
-		const sub = (args[0] ?? "").toLowerCase();
+		let idx = 0;
+		while (idx < args.length && args[idx]!.startsWith("-")) {
+			const w = args[idx]!;
+			if (GIT_SAFE_GLOBAL_BOOL_FLAGS.has(w)) {
+				idx++;
+				continue;
+			}
+			if (GIT_SAFE_GLOBAL_VALUE_FLAGS.has(w)) {
+				if (idx + 1 >= args.length) return false;
+				idx += 2;
+				continue;
+			}
+			if (/^--(?:git-dir|work-tree)=.+/.test(w) || (w.startsWith("-C") && w.length > 2)) {
+				idx++;
+				continue;
+			}
+			// `-c` / `--config-env` / `--exec-path` 等未知全局选项一律拒绝。
+			return false;
+		}
+		const sub = (args[idx] ?? "").toLowerCase();
 		if (!GIT_READ_ONLY.has(sub)) return false;
-		const rest = args.slice(1);
+		const rest = args.slice(idx + 1);
 		// `git worktree add|remove|prune` 会动目录：只放行 list/show/…
 		if (sub === "worktree") {
 			const sub2 = (rest[0] ?? "list").toLowerCase();
@@ -315,10 +367,13 @@ function isReadOnlySegment(segment: string): boolean {
 			return rest.every((w) => GIT_TAG_READ_ONLY.test(w));
 		}
 		if (sub === "remote") {
-			// 只放行 `git remote` / `git remote -v|--verbose` / `git remote show ...` / `git remote get-url ...`。
+			// 只放行 `git remote` / `git remote -v|--verbose`（严禁尾随 `add` 等写子命令） / `git remote show ...` / `git remote get-url ...`。
 			if (rest.length === 0) return true;
 			const first = rest[0] ?? "";
-			return first === "-v" || first === "--verbose" || first === "show" || first === "get-url";
+			if (first === "-v" || first === "--verbose") {
+				return rest.every((w) => w === "-v" || w === "--verbose");
+			}
+			return first === "show" || first === "get-url";
 		}
 		if (sub === "config") {
 			// 仅在 `--` 之前解析选项位，且禁止混入任何写/编辑/删除选项；
@@ -354,14 +409,34 @@ function isReadOnlySegment(segment: string): boolean {
 		return true;
 	}
 	if (cmd === "pnpm" || cmd === "npm" || cmd === "yarn" || cmd === "bun") {
-		const script = (args[0] ?? "").toLowerCase();
+		let idx = 0;
+		while (idx < args.length && args[idx]!.startsWith("-")) {
+			const w = args[idx]!;
+			if (PACKAGE_READ_ONLY.has(w.toLowerCase())) break;
+			if (PKG_SAFE_GLOBAL_BOOL_FLAGS.has(w)) {
+				idx++;
+				continue;
+			}
+			if (PKG_SAFE_GLOBAL_VALUE_FLAGS.has(w)) {
+				if (idx + 1 >= args.length) return false;
+				idx += 2;
+				continue;
+			}
+			if (/^--(?:filter|dir|prefix|cwd|workspace)=.+/.test(w)) {
+				idx++;
+				continue;
+			}
+			return false;
+		}
+		const script = (args[idx] ?? "").toLowerCase();
 		const isRun = script === "run";
-		const target = (isRun ? args[1] : script) ?? "";
+		const target = (isRun ? args[idx + 1] : script) ?? "";
 		const targetLower = target.toLowerCase();
 		if (!targetLower || (!PACKAGE_READ_ONLY.has(targetLower) && !PACKAGE_SCRIPT_PREFIX.test(targetLower))) return false;
-		const restArgs = isRun ? args.slice(2) : args.slice(1);
-		// 拦截 `pnpm lint --fix`、`pnpm check --write`、`npm test -- -u` 等带写副作用标志的调用。
-		if (restArgs.some((w) => PACKAGE_WRITE_FLAGS.test(w) || PACKAGE_WRITE_SHORT_FLAGS.has(w))) return false;
+		const restArgs = isRun ? args.slice(idx + 2) : args.slice(idx + 1);
+		// 拦截 `pnpm lint --fix`、`pnpm check --write`、`npm test -- -u`、`npm test -- -vu`（粘连短参）等带写副作用标志的调用。
+		const hasPkgWriteShort = (w: string): boolean => PACKAGE_WRITE_SHORT_CHARS.some((c) => hasShortFlag(w, c));
+		if (restArgs.some((w) => PACKAGE_WRITE_FLAGS.test(w) || hasPkgWriteShort(w))) return false;
 		return true;
 	}
 	// `node` / `npx` / `env` 都能执行任意东西：不在这张白名单里，一律不放行。
