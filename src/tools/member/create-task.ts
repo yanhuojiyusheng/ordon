@@ -40,13 +40,11 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 		name: "create_task",
 		label: "Create Task",
 		description:
-			"正式给本部门成员或其他部门现任部长创建任务（生成 taskId 并同步进对方的 [TASKS] 状态块）。禁止给 boss 或外部门普通成员 create_task。goal 只写本次核心目标或核查点，其余字段按需选填、简单任务留空；对方通过 report(kind=\"done\") 交卷且验收通过后调用 finish_task 结单。",
-		promptSnippet: "给本部门成员或其他部门部长创建精炼任务（goal 必填，其余按需选填），验收后用 finish_task 结单。",
+			"给本部门直属成员、直属子部门部长或同父级兄弟部长创建任务（生成 taskId 写入对方 [TASKS]）。禁派给 boss 或越级外部门普通成员。",
+		promptSnippet: "给本部门成员、直属子部长或兄弟部长创建任务（goal 必填），验收后用 finish_task 结单。",
 		promptGuidelines: [
-			"正式派活一律用 create_task（只允许派给本部门成员或其他部门现任部长）；日常沟通、催办或打回修改请用 talk。",
-			"goal 保持精炼（建议 1～5 句），转派时只提炼本单增量目标，禁止整段复制粘贴上级原文，也不要替执行者写具体代码片段。",
-			"files / context / boundaries / verify 按需选填，已知或简单任务留空，严禁与 goal 或 [BOARD] 重复。",
-			"请求编号表示已提交，前台会发回 taskId 与受理结论；对方 report(kind=\"done\") 提交后，验收通过调用 finish_task 结单，不满意用 talk 打回。",
+			"只写本单增量目标，禁整段照搬上级原文或替执行者写具体代码；非必要字段留空。",
+			"对方 report(kind=\"done\") 交卷后，通过调 finish_task 结单，不通过调 rework_task({ taskId, text }) 打回。",
 		],
 		parameters,
 		async execute(_id, params) {

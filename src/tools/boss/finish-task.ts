@@ -30,10 +30,8 @@ export function createFinishTaskTool(
 			"验收并正式结单一条真实任务（支持成员子工单 t-xxx 与 boss 自己的根任务 t-xxx；结单时自动归档关联 plan 至报告并从 [TASKS] 移除）。",
 		promptSnippet: "验收结单成员工单（t-xxx），或在子工单结清后结单 boss 自身根任务。",
 		promptGuidelines: [
-			"成员通过 report(kind=\"done\") 提交验收且确认无误后，调用 finish_task({ taskId }) 正式结单。",
-			"所有成员子工单均已结单且最终交付验证完成后，调用 finish_task({ taskId }) 结掉 boss 自己的根任务。",
-			"如果成员验收不通过需要继续修改，不要调用 finish_task，直接用 talk（显式传 taskId）告诉成员增量修改点；若需求本身变了请调 update_task。",
-			"finish_task 后若返回提示关联的 worktree 已无效或不再需要，请及时调 worktree({ action: \"drop\", taskId }) 或 worktree({ action: \"prune\" }) 清理。",
+			"子工单验收通过调 finish_task({ taskId })；全部子工单结清且交付验证通过后再结 boss 自身根任务。",
+			"验收不通过勿调 finish_task，改调 rework_task({ taskId, text }) 打回返工；需求变更调 update_task；失效 worktree 及时 drop/prune。",
 		],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {

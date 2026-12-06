@@ -80,11 +80,11 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 	const upLabel = up === "boss" ? "boss" : (team.members[up]?.codename ? `${team.members[up]!.codename}(${up})` : up);
 	const talkScope = member.role === "manager"
 		? parentDept
-			? `你作为「${dept}」（隶属「${parentDept}」）子部门部长，talk 仅限对直属上级 ${upLabel}、本部门直属下属（含直接子部门部长）或同属「${parentDept}」的兄弟部长做在途纠偏、阻断澄清或传 taskId 打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁发「收到/好的」礼貌回执）；正式派活用 create_task（优先派给直属，严禁跨级），验收结单用 finish_task，向上汇报用 report。`
-			: `你作为「${dept}」部长，talk 仅限对 boss、本部门直属下属（含直接子部门部长）或其他一级部门现任部长做在途纠偏、阻断澄清或传 taskId 打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁发「收到/好的」礼貌回执）；正式派活用 create_task（优先派给直属，严禁跨级），验收结单用 finish_task，向上汇报用 report。`
+			? `你作为「${dept}」（隶属「${parentDept}」）子部门部长，talk 仅限对直属上级 ${upLabel}、本部门直属下属（含直接子部门部长）或同属「${parentDept}」的兄弟部长做纯沟通纠偏与事实澄清（限 400 字内，不动工单状态；打回返工用 rework_task，派活用 create_task，结单用 finish_task，汇报用 report）。`
+			: `你作为「${dept}」部长，talk 仅限对 boss、本部门直属下属（含直接子部门部长）或其他一级部门现任部长做纯沟通纠偏与事实澄清（限 400 字内，不动工单状态；打回返工用 rework_task，派活用 create_task，结单用 finish_task，汇报用 report）。`
 		: !dept
-			? "你是 boss 直属成员，talk 仅限对 boss、各一级部门现任部长或其他直属同事做阻断性单点澄清（限 400 字内，禁贴代码/日志、禁发「收到/好的」礼貌回执）；向 boss 汇报进展、阻塞或交卷一律用 report。"
-			: `你是「${dept}」部门成员，talk 仅限对本部门同事及本部门部长做阻断性单点澄清（严禁直接 talk boss，限 400 字内，禁贴代码/日志、禁发「收到/好的」礼貌回执）；向部长汇报进展、阻塞或交卷一律用 report。`;
+			? "你是 boss 直属成员，talk 仅限对 boss、各一级部门现任部长或其他直属同事做阻断性单点澄清（限 400 字内）；向 boss 汇报进展、阻塞或交卷一律用 report。"
+			: `你是「${dept}」部门成员，talk 仅限对本部门同事及本部门部长做阻断性单点澄清（严禁直接 talk boss，限 400 字内）；向部长汇报进展、阻塞或交卷一律用 report。`;
 	const roleRules = member.role !== "boss" && Object.hasOwn(ROLE_RULES, member.role)
 		? `${ROLE_RULES[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
 		: "";

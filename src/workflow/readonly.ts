@@ -270,7 +270,7 @@ export function isReadOnlyCommand(command: string): boolean {
 /**
  * 草案期拦截时给 model 看的原因：告诉它「只读的可以，写不行」，否则它只会一遍遍重试。
  */
-export const READ_ONLY_HINT = "调研用的只读命令（git log / git diff / rg / ls / pnpm typecheck …）照常放行；改文件的命令留到计划确认之后。";
+export const READ_ONLY_HINT = "空团队首建调研期仅放行只读命令（git log / git diff / rg / ls 等）；改文件的命令请先通过 hire 完成首批组队入册后再执行。";
 
 /**
  * 在只读沙箱里跑一条命令（Linux + bubblewrap）。

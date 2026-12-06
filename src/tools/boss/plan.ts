@@ -62,12 +62,10 @@ export function createPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"为当前激活的自身根任务制定或全量更新个人执行清单（2～8 步三态全量覆盖，零弹窗、不重锚状态块保缓存）。琐碎或 1～2 步即可直接完成的工作严禁调用此工具；预计 ≥ 3 步时先通过 create_task({ target: \"boss\", goal: \"...\" }) 立项后再调用。",
-		promptSnippet: "为自身当前根任务制定或全量更新 2～8 步三态执行清单（琐碎/1～2 步任务严禁调用）。",
+			"为自身根任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块；多根任务可传 taskId）。1～2 步或琐碎工作禁调。",
+		promptSnippet: "为自身根任务制定或全量更新 2～8 步三态执行清单（1～2 步禁调）。",
 		promptGuidelines: [
-			"琐碎任务或 1～2 步简单工作严禁调用 plan，禁止用「阅读文件/快速检查」等凑数步骤硬凑清单；预计 ≥ 3 步时先立根任务再建表。",
-			"全量覆盖纪律：每次传入完整列表（保留已 done 项，同时最多 1 项 in_progress），先置 in_progress 再执行完结，勿从 pending 跳到 done 或事后补建已完结空表；仅在重构计划或有关键新发现时填 note。",
-			"调用 plan 后严禁在回复正文中重复默写或打印整张步骤表（界面已实时渲染）；全部子工单完成后调 finish_task 结掉根任务。",
+			"预计 ≥3 步且已立根任务时才调；每次传完整列表（保留已 done 项，同时最多 1 项 in_progress），严禁在正文中复写整张清单。",
 		],
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {

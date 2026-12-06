@@ -83,12 +83,10 @@ export function createMemberPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"为自己当前激活的任务维护个人执行清单（2～8 步三态全量覆盖，零弹窗、不重锚状态块保缓存，实时同步上级视图）。琐碎或 1～2 步即可直接完成的任务严禁调用此工具，预计 ≥ 3 步再建表。",
-		promptSnippet: "为当前激活任务制定或更新 2～8 步三态个人执行清单（琐碎/1～2 步任务严禁调用）。",
+			"为当前激活任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块）。1～2 步或琐碎任务禁调。",
+		promptSnippet: "为当前激活任务制定或更新 2～8 步三态执行清单（1～2 步禁调）。",
 		promptGuidelines: [
-			"琐碎任务或 1～2 步简单工作严禁调用 plan，禁止用「阅读文件/运行检查」等凑数步骤硬凑清单；预计 ≥ 3 步再建表。",
-			"全量覆盖纪律：每次传入完整列表（保留已 done 项，同时最多 1 项 in_progress），先置 in_progress 再执行完结，勿从 pending 跳到 done 或事后补建空表；仅在改计划或有关键新发现时填 note。",
-			"调用 plan 后严禁在回复或汇报正文中重复默写整张步骤表（上级可通过 get_task 与面板实时查看）；完工照常调 report(kind=\"done\") 交卷。",
+			"预计 ≥3 步再调；每次传完整列表（保留已 done 项，同时最多 1 项 in_progress），严禁在回复或汇报中复写整张清单。",
 		],
 		parameters: parameters as typeof multiTaskParameters,
 		async execute(_id, params) {
