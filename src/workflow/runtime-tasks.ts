@@ -21,7 +21,7 @@ import { buildSharedFact, recordFact } from "./facts.js";
 import { removeHandoverByTaskId } from "./handover.js";
 import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
-import { appendTaskHistory, readTaskHistory, readTaskHistoryAll } from "./task-history.js";
+import { appendTaskHistory, readTaskHistoryAll } from "./task-history.js";
 import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
 	hasVisibleText,
@@ -2254,7 +2254,8 @@ export class TaskController {
 			const live = tasks.get(id);
 			if (live) return live;
 			if (!cachedHistory) {
-				cachedHistory = new Map(readTaskHistory(this.host.paths).map((h) => [h.taskId, h]));
+				// 挂接/推导旧父单必须读全量历史：默认 200 条窗口会把合法旧父链误判成「找不到父任务」。
+				cachedHistory = new Map(readTaskHistoryAll(this.host.paths).map((h) => [h.taskId, h]));
 			}
 			return cachedHistory.get(id);
 		};

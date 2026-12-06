@@ -332,22 +332,29 @@ function readHistoryFile(filePath: string): TaskHistoryRecord[] {
 	return out;
 }
 
-/** 读取 `.pi/steward/logs/task-history.jsonl`（兼容合并旧位置 `.pi/steward/task-history.jsonl`，旧 → 新顺序，默认最多返回最近 200 条）。 */
-export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory">, limit = 200): TaskHistoryRecord[] {
-	if (limit <= 0) return [];
+/** 读取两处历史文件的全部行（旧位置在前、当前文件在后，保持旧 → 新顺序）。 */
+function readAllHistoryRows(paths: Pick<StewardPaths, "root" | "taskHistory">): TaskHistoryRecord[] {
 	const legacy = legacyLogFile(paths, "task-history.jsonl");
 	const legacyRows = legacy !== paths.taskHistory ? readHistoryFile(legacy) : [];
 	const currentRows = readHistoryFile(paths.taskHistory);
-	const out = legacyRows.length > 0 ? [...legacyRows, ...currentRows] : currentRows;
+	return legacyRows.length > 0 ? [...legacyRows, ...currentRows] : currentRows;
+}
+
+/** 读取 `.pi/steward/logs/task-history.jsonl`（兼容合并旧位置 `.pi/steward/task-history.jsonl`，旧 → 新顺序，默认最多返回最近 200 条）。 */
+export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory">, limit = 200): TaskHistoryRecord[] {
+	if (limit <= 0) return [];
+	const out = readAllHistoryRows(paths);
 	return out.length > limit ? out.slice(-limit) : out;
 }
 
 /**
- * 读取历史全量，供需要沿父链回溯的调用点建 id→parent 索引。落盘侧 `appendTaskHistory` 超阈值后会压缩到最近 `MAX_TASK_HISTORY` 条，
- * 全量读取成本有界；按「最近 N 条」截尾会丢掉早已结单的中间父单，使祖先→孙单的父链在中间断链。
+ * 读取全部任务历史（不截断）。
+ *
+ * 显式挂接/推导旧父单不能只看最近 200 条：历史一旦超过窗口，仍合法的旧父链会被误报
+ * 「找不到指定的父任务」，`rootTaskId` 也会推成中间单而不是根。
  */
 export function readTaskHistoryAll(paths: Pick<StewardPaths, "root" | "taskHistory">): TaskHistoryRecord[] {
-	return readTaskHistory(paths, Number.MAX_SAFE_INTEGER);
+	return readAllHistoryRows(paths);
 }
 
 /**

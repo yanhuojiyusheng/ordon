@@ -5782,3 +5782,83 @@ await check("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复�
 		rmSync(d3, { recursive: true, force: true });
 	}
 });
+
+await check(
+	"task-model/task-lineage-history-all：>200 条历史时显式挂旧父单成功、root 沿历史链推导、跨人父单仍被拒",
+	async () => {
+		const { appendTaskHistory, readTaskHistory } = await load("workflow/task-history.js");
+		const { readTaskLedger } = await load("workflow/task-store.js");
+		const dir = mkdtempSync(join(tmpdir(), "steward-lineage-all-"));
+		try {
+			const { paths } = buildSampleTeam(dir);
+			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+			rt.pool.runTask = async () => ({ status: "done", text: "交付完成" });
+			rt.pool.insert = async () => "";
+			rt.pool.say = async () => {};
+			rt.pool.setContext = async () => {};
+			const hist = (taskId, target, parentTaskId, rootTaskId, finishedAt) => ({
+				version: 1,
+				taskId,
+				assigner: "boss",
+				assignerLabel: "boss",
+				target,
+				targetLabel: target,
+				department: "修复部",
+				text: "历史正文",
+				outcome: "done",
+				createdAt: finishedAt - 1_000,
+				finishedAt,
+				durationMs: 1_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+				...(parentTaskId ? { parentTaskId } : {}),
+				...(rootTaskId ? { rootTaskId } : {}),
+			});
+			const base = 1_767_000_000_000;
+			// 旧父链：根 ← 中间父单（只带 parentTaskId、不带 rootTaskId，root 必须靠沿历史链走到根）。
+			appendTaskHistory(paths, hist("t-hist-root", "boss", undefined, undefined, base));
+			appendTaskHistory(paths, hist("t-lineage-old-parent", "m_fix", "t-hist-root", undefined, base + 1));
+			// 201 条更新的无关历史：把上面两条挤出 readTaskHistory 的默认 200 条窗口。
+			for (let i = 0; i < 201; i += 1) {
+				appendTaskHistory(paths, hist(`t-lineage-filler-${i}`, "boss", undefined, undefined, base + 10 + i));
+			}
+			// 默认窗口里放一条别人名下的历史父单：归属校验不得因为读全量而放宽。
+			appendTaskHistory(paths, hist("t-lineage-foreign", "w2", "t-hist-root", "t-hist-root", base + 500));
+			assert(
+				readTaskHistory(paths).every((h) => h.taskId !== "t-lineage-old-parent"),
+				"前置：旧父单必须落在 readTaskHistory 默认 200 条窗口之外",
+			);
+			assert(
+				readTaskHistory(paths).some((h) => h.taskId === "t-lineage-foreign"),
+				"前置：跨人父单必须仍在默认窗口内",
+			);
+			try {
+				// 正常入口：m_fix 在 >200 条历史之后显式挂旧父单，root 应沿历史链推导到根。
+				const child = await rt.createTask("w1", "沿历史父链补齐回归", "m_fix", undefined, {
+					parentTaskId: "t-lineage-old-parent",
+				});
+				assert(
+					child.parentTaskId === "t-lineage-old-parent" && child.rootTaskId === "t-hist-root",
+					`显式旧父单必须挂上且 root 推导到根：${JSON.stringify(child)}`,
+				);
+				assert(
+					readTaskLedger(paths).get(child.taskId)?.rootTaskId === "t-hist-root",
+					`账本必须持久化推导出的 rootTaskId：${JSON.stringify(readTaskLedger(paths).get(child.taskId))}`,
+				);
+				// 归属校验保留：挂在别人名下的历史父单仍然被拒（不得为了读到就放宽）。
+				let crossErr = "";
+				try {
+					await rt.createTask("w1", "跨人挂接历史父单", "m_fix", undefined, { parentTaskId: "t-lineage-foreign" });
+				} catch (err) {
+					crossErr = err.message;
+				}
+				assert(crossErr.includes("不属于你名下"), `跨人父单仍必须被拒：${crossErr}`);
+			} finally {
+				await rt.stopAndWait();
+				rt.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
