@@ -4210,6 +4210,23 @@ await check("P1 回归：git rebase 冲突（detached HEAD）不得绕过 pendin
 	}
 });
 
+await check("P1 回归：残留 REBASE_HEAD（无 rebase 目录、工作区干净）不得误判为 rebase 现场", () => {
+	const dir = freshRepo("wt-stale-rebase-head");
+	try {
+		// 干净仓库里直接伪造残留标记，不依赖某个 Git 版本 `rebase --quit` 的清理细节。
+		wt.git(dir, ["update-ref", "REBASE_HEAD", "HEAD"], false);
+		assert(wt.git(dir, ["rev-parse", "--verify", "REBASE_HEAD"]).ok, "前置：应残留 REBASE_HEAD");
+		assert(!existsSync(join(dir, ".git/rebase-merge")) && !existsSync(join(dir, ".git/rebase-apply")), "前置：不应有 rebase-merge/rebase-apply 目录");
+		assert(wt.git(dir, ["status", "--porcelain"]).stdout.trim() === "", "前置：工作区应干净");
+		assert(!wt.git(dir, ["rebase", "--abort"]).ok, "前置：Git 应明确报 no rebase in progress");
+
+		assert(wt.pendingGitState(dir) === undefined, "残留 REBASE_HEAD 不应被判成 rebase 现场");
+		assert(wt.needsIsolation({ root: dir, hasWriter: false }).branch === "main", "干净主目录应识别分支并允许单写落主目录");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("P1 回归：node_modules 投影隔离可写点缓存、重映射 Windows .pnpm shim、支持自依赖与 3 层嵌套子包及根 .pnpm 断链全停", () => {
 	// 1) rewriteCopiedBinShim 正确改写 Windows .cmd/.ps1 与 POSIX sh 中的 .pnpm 相对路径，同时保留普通依赖/workspace 相对路径
 	const cmdShim =

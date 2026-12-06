@@ -1313,7 +1313,7 @@ export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; file
 	return { ok: true, files: found.slice(0, limit), more: Math.max(0, found.length - limit) };
 }
 
-/** 检测目录是否停留在未完成的 Git 操作现场（MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD / unmerged）。 */
+/** 检测目录是否停留在未完成的 Git 操作现场（MERGE_HEAD / rebase-merge / rebase-apply / CHERRY_PICK_HEAD / unmerged）。 */
 export function pendingGitState(root: string): { kind: PendingState["kind"]; reason: string; conflicting: string[] } | undefined {
 	const state = pendingState(root);
 	if (!state) return undefined;
@@ -1457,7 +1457,9 @@ function markerExists(root: string, name: string): boolean {
 function pendingState(root: string): PendingState | undefined {
 	const conflicting = unmergedFiles(root);
 	if (markerExists(root, "MERGE_HEAD")) return { kind: "merge", conflicting };
-	if (markerExists(root, "rebase-merge") || markerExists(root, "REBASE_HEAD")) return { kind: "rebase", conflicting };
+	// `REBASE_HEAD` 会被 `git rebase --quit`/中断残留，不能单独当现场标记；
+	// 真正的 rebase 全程必有 rebase-merge（merge 后端）或 rebase-apply（am 后端）之一。
+	if (markerExists(root, "rebase-merge")) return { kind: "rebase", conflicting };
 	if (markerExists(root, "rebase-apply")) {
 		// `git am` 也用 `rebase-apply` 目录：有 `applying`、无 `rebasing` 的是 am session。
 		// 这种现场执行 `git rebase --abort` 会直接 fatal（现场还挂着），只能 `git am --abort`。
