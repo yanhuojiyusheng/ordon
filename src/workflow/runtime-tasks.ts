@@ -1780,14 +1780,16 @@ export class TaskController {
 			const validity = inspectWorktreeValidity(wt);
 			if (outcome === "cancelled") {
 				worktreeHint = validity.valid
-					? `\n[worktree] 任务已取消，关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有现场（${validity.reason}），确认无需保留请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 清理。`
+					? actor === "boss"
+						? `\n[worktree] 任务已取消，关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有现场（${validity.reason}），确认无需保留请调用 worktree({ action: "drop", taskId: "${cleanId}", force: true }) 强制清理。`
+						: `\n[worktree] 任务已取消，关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有现场（${validity.reason}），确认无需保留请上报 boss 强制丢弃。`
 					: `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）已无效（${validity.reason}），请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 或 worktree({ action: "prune" }) 清理。`;
 			} else if (!validity.valid) {
 				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）已无效（${validity.reason}），请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 或 worktree({ action: "prune" }) 清理。`;
 			} else if (actor === "boss") {
-				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请用 worktree({ action: "show" | "merge" | "drop", taskId: "${cleanId}" }) 处理。`;
+				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请用 worktree({ action: "show" | "merge" | "drop", taskId: "${cleanId}" }) 处理（强制丢弃需传 force: true）。`;
 			} else {
-				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请上报 boss 验收合并；若确认废弃可调用 worktree({ action: "drop", taskId: "${cleanId}" }) 清理。`;
+				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请上报 boss 验收合并或由 boss 强制丢弃。`;
 			}
 		}
 

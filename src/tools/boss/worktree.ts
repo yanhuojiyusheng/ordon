@@ -13,6 +13,11 @@ const parameters = Type.Object({
 		description: "list 查看列表；show 查看 diff；merge 合并回本地基线分支（不主动 push）；drop 丢弃改动并清理；prune 安全清理失效/空/已合并 worktree 及已合入孤儿分支",
 	}),
 	taskId: Type.Optional(Type.String({ description: "目标任务编号 taskId（show / merge / drop 必填）" })),
+	force: Type.Optional(
+		Type.Boolean({
+			description: "仅 drop 可选：设为 true 才允许强制丢弃仍含未提交改动或未合入提交的 worktree（默认 false，安全拦截有效成果）",
+		}),
+	),
 });
 
 export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -24,6 +29,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		promptSnippet: "查看、验收合并、丢弃或安全清理并行任务的临时 git worktree（仅本地合并，不主动 push）。",
 		promptGuidelines: [
 			"隔离 worktree 完工后，先用 worktree({ action: \"show\", taskId }) 审查 diff，再 merge 或 drop。",
+			"drop 默认只允许清理已无效（无未提交改动且无未合入提交）的 worktree；确认要废弃仍有未合入改动的现场时，必须显式传 force: true。",
 			"finish_task 结单或取消后，如果关联的 worktree 已经无效或不再需要，请及时调 worktree({ action: \"drop\", taskId }) 或 worktree({ action: \"prune\" }) 清理。",
 			"merge 只合入本地基线分支，不要主动执行 git push。",
 		],
@@ -84,7 +90,10 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
-			const result = params.action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId);
+			const result =
+				params.action === "merge"
+					? runtime.mergeWorktree(taskId)
+					: runtime.discardWorktree(taskId, { force: params.force === true });
 			return {
 				content: [{ type: "text", text: result.message }],
 				details: { ok: result.ok, action: params.action, taskId },

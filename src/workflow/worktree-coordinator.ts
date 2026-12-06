@@ -251,6 +251,15 @@ export class WorktreeCoordinator {
 		return this.reviewWorktree(
 			taskId,
 			(record) => {
+				if (!options.force) {
+					const validity = inspectWorktreeValidity(record);
+					if (validity.valid) {
+						return {
+							ok: false,
+							message: `拒绝丢弃 ${taskId}：隔离目录仍有未合入有效内容（${validity.reason}）。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${taskId} --force）强制丢弃。`,
+						};
+					}
+				}
 				const cleaned = removeWorktree(record, { ...options, teamName: this.paths.teamName });
 				return cleaned.ok
 					? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch || "无"}）` }

@@ -2212,8 +2212,14 @@ await check("worktree：boss worktree 工具支持 list/show/merge/drop 与草�
 		assert(readFileSync(join(dir, "feature.txt"), "utf8").trim() === "ready to merge", "merge 后改动应合入主目录基线");
 		assert(!existsSync(recMerge.path), "merge 后应清理隔离目录");
 
-		const dropped = await tool.execute("6", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
-		assert(!dropped.isError && dropped.details?.ok === true, `确认后 drop 应成功：${dropped.content[0].text}`);
+		const safeBlockedDrop = await tool.execute("6a", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
+		assert(
+			safeBlockedDrop.isError && safeBlockedDrop.details?.ok === false && existsSync(recDrop.path),
+			`默认 drop 不得误删未提交改动：${safeBlockedDrop.content[0].text}`,
+		);
+
+		const dropped = await tool.execute("6", { action: "drop", taskId: "t-wt-drop", force: true }, undefined, undefined, ctx);
+		assert(!dropped.isError && dropped.details?.ok === true, `确认并传 force: true 后 drop 应成功：${dropped.content[0].text}`);
 		assert(!existsSync(join(dir, "scratch.txt")) && !existsSync(recDrop.path), "drop 后改动与隔离目录均应清除");
 
 		const factsAfter = readFacts(paths);
@@ -2655,9 +2661,11 @@ await check("worktree：识别到被忽略的交付物时保留隔离目录与�
 		assert(readFileSync(join(dir, "README.md"), "utf8") === "隔离里改完\n", "tracked 改动仍应合并回主目录");
 		assert(!existsSync(join(dir, "dist")) && !existsSync(join(dir, "run.log")), "主目录不该凭空出现被忽略文件");
 
-		// 取走之后由用户显式 drop，语义与原来一致。
-		const dropped = runtime.discardWorktree("t-keep");
-		assert(dropped.ok, `显式丢弃应成功：${dropped.message}`);
+		// 取走前不带 force 的 drop 会保护未纳入提交的交付物；确认废弃须传 force: true。
+		const safeBlocked = runtime.discardWorktree("t-keep");
+		assert(!safeBlocked.ok && existsSync(record.path), `不带 force 不得误删保留的交付物现场：${safeBlocked.message}`);
+		const dropped = runtime.discardWorktree("t-keep", { force: true });
+		assert(dropped.ok, `显式强制丢弃应成功：${dropped.message}`);
 		assert(!existsSync(record.path), "丢弃后目录应消失");
 		assert(!wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "丢弃后分支应删除");
 	} finally {
@@ -2689,8 +2697,9 @@ await check("worktree：只有被忽略的交付物、没有 tracked 改动时�
 		assert(readFileSync(join(record.path, "dist/report.txt"), "utf8") === "只交报告\n", "交付物必须仍可读取");
 		assert(!existsSync(join(dir, "dist/report.txt")) && !existsSync(join(dir, "run.log")), "被忽略文件不该出现在主目录");
 
-		const dropped = runtime.discardWorktree("t-keep-only");
-		assert(dropped.ok && !existsSync(record.path), `显式丢弃应成功：${dropped.message}`);
+		assert(!runtime.discardWorktree("t-keep-only").ok && existsSync(record.path), "不带 force 不得误删被忽略交付物现场");
+		const dropped = runtime.discardWorktree("t-keep-only", { force: true });
+		assert(dropped.ok && !existsSync(record.path), `显式强制丢弃应成功：${dropped.message}`);
 	} finally {
 		runtime?.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -3136,8 +3145,18 @@ await check("worktree：manager worktree 工具仅限本部门 list/show/drop/pr
 		const shown = await sendWt("m_core", { action: "show", taskId: "t-core-dirty" });
 		assert(shown.includes("core dirty"), `本部门 show 应返回 diff：${shown}`);
 
-		const dropped = await sendWt("m_core", { action: "drop", taskId: "t-core-dirty" });
-		assert(dropped.includes("已丢弃") && !existsSync(wtCoreDirty.path), `本部门 drop 应清理目标目录：${dropped}`);
+		// 部长无 force 权限：对仍含未提交改动的本部门 worktree 调 drop 必须硬拦并保留现场；对已无效（干净/无未合入提交）的本部门 worktree 可正常 drop。
+		const deniedDirtyDrop = await sendWt("m_core", { action: "drop", taskId: "t-core-dirty" });
+		assert(
+			deniedDirtyDrop.includes("拒绝丢弃") && existsSync(wtCoreDirty.path),
+			`部长 drop 未提交改动的 worktree 必须硬拦防误删：${deniedDirtyDrop}`,
+		);
+		const wtCoreClean = wt.createWorktree({ root: dir, taskId: "t-core-clean", owner: "w_core", department: "core" });
+		const droppedClean = await sendWt("m_core", { action: "drop", taskId: "t-core-clean" });
+		assert(droppedClean.includes("已丢弃") && !existsSync(wtCoreClean.path), `本部门无效 worktree 应允许部长 drop：${droppedClean}`);
+		// Boss 显式 force 才可强制丢弃含未提交改动的 worktree。
+		const bossForced = runtime.discardWorktree("t-core-dirty", { force: true });
+		assert(bossForced.ok && !existsSync(wtCoreDirty.path), `boss 显式 force drop 应成功：${bossForced.message}`);
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -3561,7 +3580,7 @@ await check("worktree：隔离目录内硬拦包管理器写依赖与整目录 n
 		assert(containsWorktreeDepInstallCommand(cmd) === false, `不应误拦合法包管理器命令：${cmd}`);
 	}
 
-	// 3) 把 node_modules 整目录软链进当前工作树必须被硬拦，/tmp 构建目录软链照常放行
+	// 3) 把 node_modules 或 .pnpm 整目录软链进当前工作树或 /tmp 校验目录都必须被硬拦，按单包逐项软链照常放行
 	const blockedSymlinks = [
 		"ln -s /repo/node_modules node_modules",
 		"ln -sfn /repo/node_modules ./node_modules",
@@ -3572,17 +3591,20 @@ await check("worktree：隔离目录内硬拦包管理器写依赖与整目录 n
 		"ln -s -t . /repo/node_modules",
 		"ln -s --target-directory=. /repo/node_modules",
 		"ln -s /repo/node_modules /tmp/../repo/node_modules",
-		"rm -f node_modules && ln -sfn /repo/node_modules node_modules",
-		'bash -c "ln -s /repo/node_modules node_modules"',
-	];
-	for (const cmd of blockedSymlinks) {
-		assert(containsWorktreeNodeModulesSymlinkCommand(cmd) === true, `必须拦截 worktree node_modules 整目录软链：${cmd}`);
-	}
-	const allowedSymlinks = [
 		'ln -sfn "$PWD/node_modules" /tmp/build/node_modules',
 		"ln -s /repo/node_modules /tmp/r21/node_modules",
 		"ln -s -t /tmp/build /repo/node_modules",
 		'ln -s /repo/node_modules "$TMPDIR/build/node_modules"',
+		"ln -s /repo/node_modules/.pnpm /tmp/build/node_modules/.pnpm",
+		"rm -f node_modules && ln -sfn /repo/node_modules node_modules",
+		'bash -c "ln -s /repo/node_modules node_modules"',
+	];
+	for (const cmd of blockedSymlinks) {
+		assert(containsWorktreeNodeModulesSymlinkCommand(cmd) === true, `必须拦截整目录 node_modules/.pnpm 软链：${cmd}`);
+	}
+	const allowedSymlinks = [
+		"ln -s /repo/node_modules/typescript /tmp/build/node_modules/typescript",
+		"ln -s /repo/node_modules/.bin/tsc /tmp/build/node_modules/.bin/tsc",
 		"ln -s src/a.ts src/b.ts",
 		"ln /tmp/a /tmp/b",
 		'echo "ln -s /repo/node_modules node_modules"',
@@ -3768,5 +3790,112 @@ await check("worktree 守卫：write/edit 禁写 node_modules，日常合法命�
 			checkWorktreeToolCall({ toolName: "bash", input: { command: cmd } }, wtCwd, { isolated: true }) === undefined,
 			`合法命令不得误杀：${cmd}`,
 		);
+	}
+});
+
+await check("worktree 守卫：隔离会话硬拦 write/edit 越界写主仓或其他 worktree，放行本目录、/tmp 与共享 patches", async () => {
+	const {
+		checkWorktreeToolCall,
+		WORKTREE_OUTSIDE_WRITE_BLOCK_REASON,
+	} = await load("rack/worktree-guard.js");
+	const wtCwd = "/repo/.pi/steward/teams/1205/worktrees/t-guard-self";
+	for (const toolName of ["write", "edit"]) {
+		// 越界写主仓源码/文档/相对回跳/状态账本/他人 worktree 均须硬拦。
+		for (const badPath of [
+			"/repo/README.md",
+			"/repo/src/rack/host.ts",
+			"../../../../../../README.md",
+			"../../../../../../src/index.ts",
+			"../../../../team.json",
+			"/repo/.pi/steward/teams/1205/team.json",
+			"/repo/.pi/steward/teams/1205/worktrees/t-other/src/a.ts",
+		]) {
+			const res = checkWorktreeToolCall({ toolName, input: { path: badPath } }, wtCwd, { isolated: true });
+			assert(
+				res?.block === true && res.reason === WORKTREE_OUTSIDE_WRITE_BLOCK_REASON,
+				`${toolName} 越界写 ${badPath} 必须拦截：${JSON.stringify(res)}`,
+			);
+		}
+		// 本 worktree 内文件、/tmp 临时文件、以及非 worktrees 的共享 patches 归档放行。
+		for (const okPath of [
+			"src/rack/host.ts",
+			`${wtCwd}/README.md`,
+			"/tmp/my-fix.patch",
+			"/repo/.pi/steward/teams/1205/patches/t-guard-self/fix.diff",
+		]) {
+			const res = checkWorktreeToolCall({ toolName, input: { path: okPath } }, wtCwd, { isolated: true });
+			assert(res === undefined, `${toolName} 合法路径 ${okPath} 不应被误拦：${JSON.stringify(res)}`);
+		}
+		// 非隔离主仓会话照常允许写主仓文件。
+		assert(
+			checkWorktreeToolCall({ toolName, input: { path: "/repo/README.md" } }, "/repo", { isolated: false }) === undefined,
+			`非隔离主仓会话 ${toolName} 写主仓应放行`,
+		);
+	}
+});
+
+await check("依赖断链防护：非隔离会话也拦整目录 node_modules 软链到 /tmp、/tmp pnpm 自动注入防重装、断链自检秒报并拒投影", async () => {
+	const {
+		checkWorktreeToolCall,
+		rewriteWorktreeBashEnv,
+		WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
+	} = await load("rack/worktree-guard.js");
+	const { assertHealthyNodeModules, findBrokenNodeModulesSymlinks: findBrokenInUnit } = await import("./lib/build-cache.mjs");
+
+	// 1) 非隔离会话（如主仓审查员）试图把主仓 node_modules 整目录软链进 /tmp 也必须硬拦。
+	const nonIsoLink = checkWorktreeToolCall(
+		{ toolName: "bash", input: { command: "ln -s /repo/node_modules /tmp/steward-check-123/node_modules" } },
+		"/repo",
+	);
+	assert(
+		nonIsoLink?.block === true && nonIsoLink.reason === WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
+		`非隔离会话整目录软链到 /tmp 也必须硬拦：${JSON.stringify(nonIsoLink)}`,
+	);
+
+	// 2) /tmp 校验脚本调用 pnpm 时，非隔离会话也自动注入 pnpm_config_verify_deps_before_run=false。
+	const tmpPnpm = { toolName: "bash", input: { command: "cd /tmp/steward-check-123 && pnpm typecheck" } };
+	assert(rewriteWorktreeBashEnv(tmpPnpm, "/repo") === true, "/tmp 下调用 pnpm 必须自动注入防隐式重装环境变量");
+	assert(
+		tmpPnpm.input.command.startsWith("export pnpm_config_verify_deps_before_run=false\n"),
+		`注入前缀应正确：${tmpPnpm.input.command}`,
+	);
+
+	// 3) 模拟 .pnpm/node_modules/@types/node 指向已删除的 /tmp 目录：断链自检与投影守卫必须立即识别。
+	const dir = freshRepo("wt-broken-pnpm");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-m", "ignore node_modules"], false);
+		const mainNm = join(dir, "node_modules");
+		const hoistedTypes = join(mainNm, ".pnpm", "node_modules", "@types");
+		mkdirSync(join(mainNm, "typescript"), { recursive: true });
+		writeFileSync(join(mainNm, "typescript", "index.js"), "module.exports = 1;\n");
+		mkdirSync(hoistedTypes, { recursive: true });
+		symlinkSync("/tmp/steward-check-deleted/tree/node_modules/.pnpm/@types+node@26.6.6/node_modules/@types/node", join(hoistedTypes, "node"), "dir");
+
+		const scanWt = wt.findBrokenNodeModulesSymlinks(mainNm, 5);
+		const scanUnit = findBrokenInUnit(mainNm, 5);
+		assert(scanWt.total === 1 && scanWt.samples[0]?.target.includes("/tmp/steward-check-deleted"), `worktree 扫描应检出 .pnpm 断链：${JSON.stringify(scanWt)}`);
+		assert(scanUnit.total === 1 && scanUnit.samples[0]?.target.includes("/tmp/steward-check-deleted"), `unit 扫描应检出 .pnpm 断链：${JSON.stringify(scanUnit)}`);
+
+		let healthError = "";
+		try {
+			assertHealthyNodeModules(mainNm);
+		} catch (error) {
+			healthError = error instanceof Error ? error.message : String(error);
+		}
+		assert(
+			healthError.includes("悬空符号链接") && healthError.includes("pnpm install --frozen-lockfile"),
+			`断链自检应给出清晰环境诊断与修复命令：${healthError}`,
+		);
+
+		const created = wt.createWorktree({ root: dir, taskId: "t-broken-pnpm" });
+		try {
+			assert(!existsSync(join(created.path, "node_modules")), "主仓 .pnpm/node_modules 断链时不得静默投影破损依赖树");
+		} finally {
+			wt.removeWorktree(created, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

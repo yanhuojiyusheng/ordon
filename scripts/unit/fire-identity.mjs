@@ -260,3 +260,68 @@ await check("FIRE 身份④：部门解散也要摘净暂停条目（三源全�
 		dispose(f);
 	}
 });
+
+await check("解雇保护：成员名下仍有非己方（如 boss）派出的未结工单时，部长不得解雇并列出冲突 taskId", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-fire-protect-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "林舟", role: "manager", department: "repair" },
+		{ name: "w1", codename: "阿岩", role: "worker", department: "repair" },
+	]);
+	saveTeam(paths, team);
+
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	let releaseBossTask;
+	const bossTaskStarted = new Promise((resolve) => {
+		runtime.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			resolve();
+			await new Promise((r) => {
+				releaseBossTask = r;
+				signal?.addEventListener("abort", r, { once: true });
+			});
+			return { status: "done", text: "boss 单交卷" };
+		};
+	});
+	runtime.pool.abort = async () => {};
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+	runtime.pool.setContext = async () => {};
+	try {
+		// 1) Boss 派给阿岩一张在途工单（active）：林舟解雇阿岩必须被拒并列出该 taskId，阿岩与工单均保持完好。
+		const bossTask = await runtime.createTask("w1", "修复核心缓存", "boss");
+		await bossTaskStarted;
+		const blockedActive = await runtime.fire(["w1"], "m1");
+		assert(
+			!blockedActive.ok && blockedActive.message.includes(bossTask.taskId) && blockedActive.message.includes("boss"),
+			`active 状态下的 boss 工单必须拦截部长解雇并点名 taskId：${JSON.stringify(blockedActive)}`,
+		);
+		assert(Boolean(loadTeam(paths).members.w1), "解雇被拒后成员仍应在花名册内");
+		assert(runtime.assignedTasksOf("w1").some((t) => t.taskId === bossTask.taskId), "解雇被拒后 boss 工单不得被摘除");
+
+		// 2) 工单交卷进入 pending_review（尚未由 boss 结单）：林舟解雇阿岩仍须被拒，防止产生孤儿单。
+		releaseBossTask?.();
+		await runtime.taskPromises.get(bossTask.taskId);
+		assert(
+			runtime.assignedTasksOf("w1").find((t) => t.taskId === bossTask.taskId)?.state === "pending_review",
+			"前置：工单应进入 pending_review",
+		);
+		const blockedReview = await runtime.fire(["w1"], "m1");
+		assert(
+			!blockedReview.ok && blockedReview.message.includes(bossTask.taskId) && blockedReview.message.includes("pending_review"),
+			`pending_review 状态下的 boss 工单也必须拦截部长解雇：${JSON.stringify(blockedReview)}`,
+		);
+		assert(Boolean(loadTeam(paths).members.w1), "pending_review 被拒后成员仍应在花名册内");
+
+		// 3) Boss 结清该单后，林舟即可正常解雇阿岩。
+		const closed = await runtime.finishTask("boss", bossTask.taskId, { outcome: "done" });
+		assert(closed.ok, `boss 结单应成功：${JSON.stringify(closed)}`);
+		const allowed = await runtime.fire(["w1"], "m1");
+		assert(allowed.ok && !loadTeam(paths).members.w1, `结清非己方工单后部长应可正常解雇：${JSON.stringify(allowed)}`);
+	} finally {
+		releaseBossTask?.();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

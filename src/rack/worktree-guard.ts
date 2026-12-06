@@ -7,7 +7,7 @@
  *    脚本执行前因 `.pnpm-workspace-state-v1.json` 路径不匹配而隐式触发依赖重装。
  */
 
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
 export const WORKTREE_STASH_BLOCK_REASON =
@@ -21,18 +21,51 @@ export const WORKTREE_DEP_INSTALL_BLOCK_REASON =
 	"确需增删依赖或重建 `node_modules` 时，请提交报告由 boss 在主仓库统一处理。";
 
 export const WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON =
-	"隔离 worktree 内禁止将主仓 `node_modules` 整目录软链进当前工作树（如 `ln -s .../node_modules node_modules`）：" +
-	"包管理器会顺着整目录软链改写主仓 `.pnpm` 与依赖软链，worktree 删除后会导致主仓依赖全线悬空断链。" +
-	"steward 创建 worktree 时已自动映射共享软链视图 `node_modules`，直接使用当前目录依赖与命令即可；若需在 `/tmp` 自建构建目录，仅限在 `/tmp` 下建立软链。";
+	"禁止将主仓 `node_modules`（或 `.pnpm`）整目录软链进当前工作树或 `/tmp` 校验目录（如 `ln -s .../node_modules ...`）：" +
+	"包管理器会顺着整目录软链改写主仓 `.pnpm/node_modules` 提升软链，临时目录删除后会导致主仓依赖全线悬空断链。" +
+	"steward 创建 worktree 时已自动映射共享软链视图 `node_modules`，直接使用当前目录即可；若需在 `/tmp` 自建只读校验目录，请按包逐项软链（跳过 `.pnpm` 与 `.pnpm-workspace-state-v1.json`）或通过 `NODE_PATH` 引用。";
 
 export const WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON =
 	"隔离 worktree 内禁止直接写入或编辑 `node_modules` 下的文件：worktree 中的 `node_modules` 条目是指向主仓的共享软链（并非内核只读挂载），写入会穿透污染主仓依赖。" +
 	"只读检查与运行 `./node_modules/.bin/*` 照常可用；如需临时写入测试夹具，请改写到 `/tmp`。";
 
+export const WORKTREE_OUTSIDE_WRITE_BLOCK_REASON =
+	"隔离 worktree 内禁止使用 `write`/`edit` 直接改写主仓库根路径或其他任务 worktree 下的文件：当前任务运行在隔离工作树中，越界写入会污染主目录且使隔离目录丢失改动。" +
+	"请改用相对路径或当前隔离 worktree 目录内的绝对路径写入；临时补丁或测试脚本可写入 `/tmp`。";
+
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
 const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward(?:[\\/]teams[\\/][^\\/]+)?[\\/]worktrees(?:[\\/]|$)/;
+const STEWARD_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/worktrees\/[^/]+(?:\/.*)?$/;
+const GIT_WORKTREE_GITDIR_RE = /^(.*?)\/\.git\/worktrees\/[^/]+(?:\/.*)?$/;
+const TOUCHES_SCRATCH_DIR = /(?:^|[\s"'=:])(?:\/tmp(?:\/|$|\s|["'])|\/var\/tmp(?:\/|$|\s|["'])|\$TMPDIR(?:\/|$|\s|["'])|\$\{TMPDIR\}(?:\/|$|\s|["']))/;
+
+/** 由隔离 worktree 路径（或 `.git` 文件指针）反推主仓库根路径。 */
+export function resolveWorktreeMainRoot(cwd: string): string | undefined {
+	const trimmed = cwd.trim();
+	if (!trimmed) return undefined;
+	const normCwd = resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+	const byPath = STEWARD_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
+	if (byPath?.[1]) return byPath[1];
+	try {
+		const gitPointer = join(trimmed, ".git");
+		if (!statSync(gitPointer).isFile()) return undefined;
+		const content = readFileSync(gitPointer, "utf8");
+		const line = content.split(/\r?\n/).find((item) => item.trim().toLowerCase().startsWith("gitdir:"));
+		if (!line) return undefined;
+		const rawGitDir = line.slice(line.indexOf(":") + 1).trim();
+		if (!rawGitDir) return undefined;
+		const absGitDir = (isAbsolute(rawGitDir) ? resolve(rawGitDir) : resolve(trimmed, rawGitDir))
+			.replace(/\\/g, "/")
+			.replace(/\/+$/, "");
+		const byGitDir = GIT_WORKTREE_GITDIR_RE.exec(absGitDir);
+		if (byGitDir?.[1]) return byGitDir[1];
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
 
 /** 判断目录是否为隔离 git worktree（持有 worktree 锁、位于 steward worktrees 目录、或 `.git` 为文件指针）。 */
 export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false): boolean {
@@ -505,7 +538,12 @@ function tokensInvokePkgInstall(cmd: string, rest: string[]): boolean {
 
 function isNodeModulesPath(rawPath: string): boolean {
 	const cleaned = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
-	return cleaned === "node_modules" || cleaned.endsWith("/node_modules");
+	return (
+		cleaned === "node_modules" ||
+		cleaned.endsWith("/node_modules") ||
+		cleaned === "node_modules/.pnpm" ||
+		cleaned.endsWith("/node_modules/.pnpm")
+	);
 }
 
 function isSafeScratchDest(rawPath: string): boolean {
@@ -562,14 +600,12 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
 	}
 	if (!symbolic || operands.length === 0) return false;
 	if (targetDir !== undefined) {
-		if (isSafeScratchDest(targetDir)) return false;
 		return operands.some((src) => isNodeModulesPath(src));
 	}
 	if (operands.length === 1) {
 		return isNodeModulesPath(operands[0]!);
 	}
 	const dest = operands[operands.length - 1]!;
-	if (isSafeScratchDest(dest)) return false;
 	if (isNodeModulesPath(dest)) return true;
 	const srcs = operands.slice(0, -1);
 	return srcs.some((src) => isNodeModulesPath(src));
@@ -612,16 +648,52 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 }
 
 /**
- * 隔离 worktree 内的 `tool_call` 守卫：
- * - `write` / `edit`：硬拦目标落入隔离 worktree `node_modules/**` 的直写/编辑；
- * - `bash` / `powershell`：硬拦 `git stash`、包管理器安装/改写依赖命令、以及将 `node_modules` 整目录软链进工作树。
+ * 判断隔离 worktree 内的 `write`/`edit` 目标路径是否越界指向主仓库根目录或其他任务 worktree。
  *
- * 非隔离目录（如主仓库）且命令/路径未指向 steward worktree 目录、或其他工具直接放行（返回 `undefined`）。
+ * 放行范围：
+ * - 当前隔离 worktree 目录内（`node_modules/**` 另由 `isWorktreeNodeModulesWritePath` 拦截）；
+ * - `/tmp`、`/var/tmp`、`$TMPDIR` 临时目录；
+ * - 主仓 `.pi/steward/**`（或 `.steward/**`）中非 `worktrees/` 的团队状态目录（如共享 `patches/` 归档）。
+ */
+export function isWorktreeOutOfBoundsWritePath(
+	rawPath: string,
+	cwd: string,
+	isolated = false,
+	repoRoot?: string,
+): boolean {
+	if (!isolated && !isIsolatedWorktreeDir(cwd)) return false;
+	const trimmed = rawPath.trim();
+	if (!trimmed) return false;
+	const normalizedRaw = trimmed.replace(/\\/g, "/");
+	if (isSafeScratchDest(normalizedRaw)) return false;
+	const abs = (isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw))
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "");
+	if (isSafeScratchDest(abs)) return false;
+	const normCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	if (abs === normCwd || abs.startsWith(`${normCwd}/`)) return false;
+	const mainRoot = (repoRoot ? resolve(repoRoot) : resolveWorktreeMainRoot(cwd))
+		?.replace(/\\/g, "/")
+		.replace(/\/+$/, "");
+	if (!mainRoot) return false;
+	if (abs !== mainRoot && !abs.startsWith(`${mainRoot}/`)) return false;
+	const rel = abs.slice(mainRoot.length + 1);
+	// 仅放行团队共享冻结补丁归档目录（`.pi/steward[/teams/<team>]/patches/**`），主仓源码、状态账本及其他 worktree 一律硬拦。
+	if (/^\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/patches(?:\/|$)/.test(rel)) return false;
+	return true;
+}
+
+/**
+ * 隔离 worktree 与依赖安全的 `tool_call` 守卫：
+ * - `write` / `edit`：硬拦目标落入隔离 worktree `node_modules/**`，以及隔离会话内越界改写主仓根路径或其他任务 worktree；
+ * - `bash` / `powershell`：
+ *   - 任意成员会话硬拦整目录软链 `node_modules` / `.pnpm`（含指向 `/tmp` 的整目录软链，防反向改写主仓 `.pnpm`）；
+ *   - 隔离 worktree（或命令显式指向 steward worktree）硬拦 `git stash` 与包管理器安装/改写依赖命令。
  */
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean } = {},
+	options: { isolated?: boolean; repoRoot?: string } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
@@ -637,25 +709,28 @@ export function checkWorktreeToolCall(
 		if (rawPath && isWorktreeNodeModulesWritePath(rawPath, cwd, isolated)) {
 			return { block: true, reason: WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON };
 		}
+		if (rawPath && isWorktreeOutOfBoundsWritePath(rawPath, cwd, isolated, options.repoRoot)) {
+			return { block: true, reason: WORKTREE_OUTSIDE_WRITE_BLOCK_REASON };
+		}
 		return undefined;
 	}
 	if (record.toolName !== "bash" && record.toolName !== "powershell") return undefined;
 	const command = typeof args?.command === "string" ? args.command : undefined;
 	if (!command?.trim()) return undefined;
+	if (options.isolated !== false && containsWorktreeNodeModulesSymlinkCommand(command)) {
+		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
+	}
 	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;
 	if (containsGitStashCommand(command)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
 	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
-	if (containsWorktreeNodeModulesSymlinkCommand(command)) {
-		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
-	}
 	return undefined;
 }
 
 /**
- * 在隔离 worktree 内（或命令显式指向 steward worktree 路径时）为 shell 命令注入
- * `pnpm_config_verify_deps_before_run=false`，防止 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前
- * 自动触发隐式 `install` 破坏依赖目录或在只读沙箱里报锁错误。
+ * 在隔离 worktree 内、命令显式指向 steward worktree 路径、或在 `/tmp` 临时目录中调用 `pnpm` 时，
+ * 为 shell 命令注入 `pnpm_config_verify_deps_before_run=false`，防止 pnpm 12+ 在校验脚本前
+ * 自动触发隐式 `install` 改写主仓 `.pnpm` 软链或在只读沙箱里报锁错误。
  */
 export function rewriteWorktreeBashEnv(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -667,7 +742,8 @@ export function rewriteWorktreeBashEnv(
 	const command = typeof args?.command === "string" ? args.command : undefined;
 	if (!args || !command?.trim()) return false;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
-	if (!isolated && !STEWARD_WORKTREE_PATH.test(command)) return false;
+	const scratchPnpm = TOUCHES_SCRATCH_DIR.test(command) && /\b(?:pnpm|pn)(?:\.(?:exe|cmd))?\b/i.test(command);
+	if (!isolated && !STEWARD_WORKTREE_PATH.test(command) && !scratchPnpm) return false;
 	const prefix = record.toolName === "powershell" ? PWSH_PNPM_ENV_PREFIX : BASH_PNPM_ENV_PREFIX;
 	if (command.startsWith(prefix)) return false;
 	args.command = `${prefix}${command}`;

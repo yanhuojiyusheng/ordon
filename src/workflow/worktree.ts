@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_TEAM,
@@ -708,6 +708,64 @@ function createSafeSymlink(target: string, linkPath: string): boolean {
  * 文件（点开头条目仅保留 `.bin`），并要求 Git 已忽略 `node_modules/`，避免给非 JS 或未忽略仓库
  * 制造脏工作区。
  */
+export interface BrokenSymlinkInfo {
+	path: string;
+	target: string;
+}
+
+/**
+ * 极速抽检 `node_modules` 中的悬空软链：覆盖顶层（含 `@scope/*`）、`.bin/*` 以及
+ * `.pnpm/node_modules/*`（含 `@scope/*`），仅做 `lstat` + `existsSync`，不递归依赖内部文件。
+ */
+export function findBrokenNodeModulesSymlinks(
+	nodeModulesDir: string,
+	limit = 5,
+	options: { includeTopLevel?: boolean } = {},
+): { total: number; samples: BrokenSymlinkInfo[] } {
+	let total = 0;
+	const samples: BrokenSymlinkInfo[] = [];
+	const inspectDir = (dirPath: string, descendScopes: boolean): void => {
+		let entries: string[];
+		try {
+			entries = readdirSync(dirPath);
+		} catch {
+			return;
+		}
+		for (const name of entries) {
+			if (name.startsWith(".")) continue;
+			const full = join(dirPath, name);
+			let stat;
+			try {
+				stat = lstatSync(full);
+			} catch {
+				continue;
+			}
+			if (stat.isSymbolicLink()) {
+				if (!existsSync(full)) {
+					total += 1;
+					if (samples.length < limit) {
+						let target = "?";
+						try {
+							target = readlinkSync(full);
+						} catch {
+							// 忽略无法读取的链接目标。
+						}
+						samples.push({ path: full, target });
+					}
+				}
+				continue;
+			}
+			if (descendScopes && name.startsWith("@") && stat.isDirectory()) {
+				inspectDir(full, false);
+			}
+		}
+	};
+	if (options.includeTopLevel !== false) inspectDir(nodeModulesDir, true);
+	inspectDir(join(nodeModulesDir, ".bin"), false);
+	inspectDir(join(nodeModulesDir, ".pnpm", "node_modules"), true);
+	return { total, samples };
+}
+
 export function projectWorktreeNodeModules(repo: string, checkoutPath: string): boolean {
 	const srcNm = join(repo, "node_modules");
 	const dstNm = join(checkoutPath, "node_modules");
@@ -716,6 +774,8 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 	} catch {
 		return false;
 	}
+	// 主仓 .pnpm/node_modules 或 .bin 存在悬空软链时拒绝静默投影破损依赖树（顶层孤立断链由下方逐条 existsSync 跳过）。
+	if (findBrokenNodeModulesSymlinks(srcNm, 1, { includeTopLevel: false }).total > 0) return false;
 	try {
 		lstatSync(dstNm);
 		// 目标已存在（真实目录或已有软链）：原样保留，绝不覆写。

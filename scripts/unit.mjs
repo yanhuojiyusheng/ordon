@@ -21,7 +21,7 @@ import { fork } from "node:child_process";
 import { readFileSync, readdirSync, rmSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { pruneOldBuildCaches, resolveNodeModulesDir, resolveUnitBuild } from "./unit/lib/build-cache.mjs";
+import { assertHealthyNodeModules, pruneOldBuildCaches, resolveNodeModulesDir, resolveUnitBuild } from "./unit/lib/build-cache.mjs";
 
 const selfPath = fileURLToPath(import.meta.url);
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -219,6 +219,7 @@ if (parsedArgs.verbose) {
 }
 
 const nodeModulesDir = resolveNodeModulesDir(root);
+assertHealthyNodeModules(nodeModulesDir);
 // 报告 M14：构建目录要按运行隔离（或按源码内容指纹内容寻址缓存），绝不再把所有并发运行写进同一个固定目录。
 // --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
 const cacheBaseDir = process.env.PI_UNIT_CACHE_DIR || tmpdir();

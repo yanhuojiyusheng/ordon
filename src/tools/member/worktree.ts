@@ -4,7 +4,7 @@ import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails
 
 const parameters = Type.Object({
 	action: Type.Union([Type.Literal("list"), Type.Literal("show"), Type.Literal("drop"), Type.Literal("prune")], {
-		description: "list 查看本部门隔离列表；show 查看 diff；drop 丢弃并清理本部门无效或废弃 worktree；prune 批量清理本部门无效 worktree（不涉及 merge，主分支合并仍由 boss 负责）",
+		description: "list 查看本部门隔离列表；show 查看 diff；drop 清理本部门已无效（无未提交改动/未合入提交）的 worktree（有效成果会自动拦截，确认废弃须报请 boss 强制丢弃）；prune 批量清理本部门无效 worktree",
 	}),
 	taskId: Type.Optional(Type.String({ description: "目标任务编号 taskId（show / drop 必填）" })),
 });

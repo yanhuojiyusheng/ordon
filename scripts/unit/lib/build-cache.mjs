@@ -56,6 +56,66 @@ export function resolveNodeModulesDir(startRoot) {
 }
 
 /**
+ * 极速抽检 `node_modules` 中的悬空软链（顶层含 `@scope/*`、`.bin/*` 与 `.pnpm/node_modules/*` 含 `@scope/*`）。
+ * 防止临时校验目录清理后留下悬空 `.pnpm` 提升软链，导致 `tsc` 爆出数百条误导性代码错误。
+ */
+export function findBrokenNodeModulesSymlinks(modulesDir, limit = 5) {
+	let total = 0;
+	const samples = [];
+	const inspectDir = (dirPath, descendScopes) => {
+		let entries;
+		try {
+			entries = readdirSync(dirPath);
+		} catch {
+			return;
+		}
+		for (const name of entries) {
+			if (name.startsWith(".")) continue;
+			const full = join(dirPath, name);
+			let stat;
+			try {
+				stat = lstatSync(full);
+			} catch {
+				continue;
+			}
+			if (stat.isSymbolicLink()) {
+				if (!existsSync(full)) {
+					total += 1;
+					if (samples.length < limit) {
+						let target = "?";
+						try {
+							target = readlinkSync(full);
+						} catch {
+							// 忽略无法读取的链接目标。
+						}
+						samples.push({ path: full, target });
+					}
+				}
+				continue;
+			}
+			if (descendScopes && name.startsWith("@") && stat.isDirectory()) {
+				inspectDir(full, false);
+			}
+		}
+	};
+	inspectDir(modulesDir, true);
+	inspectDir(join(modulesDir, ".bin"), false);
+	inspectDir(join(modulesDir, ".pnpm", "node_modules"), true);
+	return { total, samples };
+}
+
+/** 启动前校验依赖目录无悬空软链；发现断链时立即以明确环境诊断失败。 */
+export function assertHealthyNodeModules(modulesDir) {
+	const broken = findBrokenNodeModulesSymlinks(modulesDir, 5);
+	if (broken.total === 0) return;
+	const preview = broken.samples.map((item) => `  - ${item.path} -> ${item.target}`).join("\n");
+	const more = broken.total > broken.samples.length ? `\n  … 另有 ${broken.total - broken.samples.length} 条断链` : "";
+	throw new Error(
+		`环境异常：检测到 ${modulesDir} 存在 ${broken.total} 条悬空符号链接（常见原因：临时目录整目录软链主仓 node_modules 后运行 pnpm 改写了 .pnpm）：\n${preview}${more}\n请先在主仓执行 \`pnpm install --frozen-lockfile\` 修复依赖后再运行测试。`,
+	);
+}
+
+/**
  * 复用一个既有 buildDir 时，node_modules 可能已经是链接、甚至是指向已删目标的悬挂链接。
  * 这里不能用 existsSync 判「有效」：它在目标不可访问（EACCES）时同样返回 false，
  * 所以统一用能拿到错误码的 lstat/stat 判定：

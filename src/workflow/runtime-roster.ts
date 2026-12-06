@@ -891,6 +891,50 @@ export class RosterController {
 			assertSafeName(name, "member name");
 			if (!this.host.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
 		}
+		if (actor !== "boss") {
+			this.host.reloadAssignedTasks(true);
+			const conflicts: string[] = [];
+			for (const name of unique) {
+				const gen = this.host.team.members[name]?.generation ?? 1;
+				const seen = new Set<string>();
+				for (const task of this.host.assignedTasksOf(name)) {
+					if (task.generation !== undefined && task.generation !== gen) continue;
+					const assigner = task.assigner ?? "boss";
+					if (assigner === actor) continue;
+					seen.add(task.taskId);
+					const assignerLabel =
+						assigner === "boss"
+							? "boss"
+							: assigner === "user"
+								? "用户"
+								: this.host.team.members[assigner]
+									? this.host.codenameOf(assigner)
+									: task.assignerLabel || assigner;
+					conflicts.push(`- ${this.host.codenameOf(name)}(${name})：${task.taskId}（状态 ${task.state}，派活人 ${assignerLabel}）`);
+				}
+				for (const task of readTasks(this.host.paths)) {
+					if (task.target !== name || seen.has(task.taskId)) continue;
+					if (task.generation !== undefined && task.generation !== gen) continue;
+					const assigner = task.assigner ?? "boss";
+					if (assigner === actor) continue;
+					const assignerLabel =
+						assigner === "boss"
+							? "boss"
+							: assigner === "user"
+								? "用户"
+								: this.host.team.members[assigner]
+									? this.host.codenameOf(assigner)
+									: assigner;
+					conflicts.push(`- ${this.host.codenameOf(name)}(${name})：${task.taskId}（状态 active，派活人 ${assignerLabel}）`);
+				}
+			}
+			if (conflicts.length > 0) {
+				return {
+					ok: false,
+					message: `拒绝暂离：以下成员名下仍有非你派出的未结工单，不能由你直接解雇：\n${conflicts.join("\n")}\n请等待相关工单结清，或联系对应派活人 / boss 处理。`,
+				};
+			}
+		}
 		const firedAt = Date.now();
 		const deadline = firedAt + RECALL_WINDOW_MS;
 		// 停活是异步的（abort / 收工可能很久），期间花名册可能被人改。先记下这一刻的代次，
