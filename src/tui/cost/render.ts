@@ -946,7 +946,7 @@ function renderCacheTab(
 		const idle = ev.idleMs !== undefined ? ` idle ${(ev.idleMs / 1000).toFixed(0)}s` : "";
 		canvas.drawText(mInner.ix, ry, time, palette.style("dim"), 8, false, palette.ascii);
 		canvas.drawText(mInner.ix + 10, ry, who, palette.style("text"), 16, false, palette.ascii);
-		const tail = `${causeLabel(ev.cause)}  miss ${fmtTok(ev.input)}  cw ${fmtTok(ev.cacheWrite)}${idle}  ${fmtUsd(ev.cost)}  [${formatTriggerKey(ev.triggerKey, lookup)}]`;
+		const tail = `${causeLabel(ev.cause)}  miss ${fmtTok(ev.missedTokens)}  cw ${fmtTok(ev.cacheWrite)}${idle}  ${fmtUsd(ev.cost)}  [${formatTriggerKey(ev.triggerKey, lookup)}]`;
 		canvas.drawText(mInner.ix + 28, ry, tail, palette.style("text"), Math.max(0, mInner.iw - 28), true, palette.ascii);
 	}
 }

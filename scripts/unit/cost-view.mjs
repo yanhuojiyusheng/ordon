@@ -253,6 +253,15 @@ await check("成本视图：renderCostView 五页签/弹窗/空态与多尺寸�
 	const helpLines = renderCostView(snap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: true }, 90, 24, asciiPalette);
 	assert(helpLines.length === 24 && stripTerminalSequences(helpLines.join("\n")).includes("Cost 分析窗口快捷键"), "应渲染帮助弹窗");
 
+	// Cache 页高代价行必须展示实际漏命中量（prevPrompt - cacheRead），而非本轮 input。
+	const missEvent = snap.traceSummary.cacheHealth.topMisses.find((m) => m.agentName === "r1");
+	assert(missEvent && missEvent.missedTokens === 3000 && missEvent.input === 400, `r1 缓存事件应漏命中 3000、input 400：${JSON.stringify(missEvent)}`);
+	const cachePlain = stripTerminalSequences(
+		renderCostView(snap, { tab: "cache", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 140, 40, palette).join("\n"),
+	);
+	assert(/miss 3000\s+cw 500/.test(cachePlain), `Cache 页应展示实际漏命中 3000：${cachePlain}`);
+	assert(!/miss 400\s+cw 500/.test(cachePlain), "Cache 页不应把本轮 input 400 当作漏命中展示");
+
 	const emptySnap = buildCostSnapshot({ members: [], metrics: [], traces: [] });
 	const emptyText = stripTerminalSequences(
 		renderCostView(emptySnap, { tab: "overview", sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false }, 80, 20, palette).join("\n"),

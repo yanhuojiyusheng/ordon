@@ -325,6 +325,10 @@ await check("token-trace：多维聚合准确拆解业务/Bili/压缩成本、�
 	assert(s.cacheHealth.causes.postCompression.count === 1, "postCompression 应为 1");
 	assert(s.cacheHealth.causes.ttlExpired.count === 1, "ttlExpired 应为 1");
 	assert(s.cacheHealth.topMisses.length === 3, `非冷启动 Miss 事件应有 3 条，实际 ${s.cacheHealth.topMisses.length}`);
+	assert(
+		s.cacheHealth.topMisses.map((m) => m.missedTokens).join(",") === "4000,3100,2000" && s.cacheHealth.topMisses[0].input === 1000,
+		`高代价 Miss 应按实际漏命中量降序，且不得用 input 代替：${JSON.stringify(s.cacheHealth.topMisses.map((m) => ({ missed: m.missedTokens, input: m.input })))}`,
+	);
 	// extractRawUsage 兼容性 sanity check
 	assert(extractRawUsage({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5 }).total === 10, "extractRawUsage 应兼容标量 cost");
 });
