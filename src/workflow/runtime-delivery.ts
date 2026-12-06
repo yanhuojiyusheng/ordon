@@ -2,7 +2,7 @@ import { upOf } from "../prompts/roles.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
-import { departmentBy, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
+import { departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
 import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
@@ -407,14 +407,17 @@ export class DeliveryController {
 			}
 		}
 		// 仅当本次投递确为「部门派活工单回执」（taskId 对应工单的 assigner === route 且属该部门）
-		// 且原派活部长已被降职为非部长（例如经 dept move 调离岗位但未 fire）时，
+		// 且原派活部长已不再担任该部门部长（无论被降职为非部长，还是经 dept lead 跨部调任他部部长）时，
 		// 才重定向到该部门现任部长或交接簿，绝不影响发给普通在岗/暂停成员自身的直投消息。
-		if (department && meta.taskId && recipient && recipient.role !== "manager") {
-			const rec = this.host.assignedTasks.get(meta.taskId);
-			const isDemotedTaskAssigner = Boolean(rec && rec.assigner === route && rec.assignerDepartment === department);
-			if (isDemotedTaskAssigner) {
-				const deptRec = departmentBy(team, department);
-				if (deptRec) {
+		if (department && meta.taskId && recipient) {
+			const deptRec = departmentBy(team, department);
+			const stillDeptManager = Boolean(
+				deptRec && deptRec.manager === route && recipient.role === "manager" && departmentOf(recipient) === department,
+			);
+			if (!stillDeptManager && deptRec) {
+				const rec = this.host.assignedTasks.get(meta.taskId);
+				const isFormerDeptAssigner = Boolean(rec && rec.assigner === route && rec.assignerDepartment === department);
+				if (isFormerDeptAssigner) {
 					effectiveRoute = deptRec.manager || "";
 					recipient = effectiveRoute ? team.members[effectiveRoute] : undefined;
 				}

@@ -1281,7 +1281,7 @@ export default function (pi: ExtensionAPI) {
 		viewFeed.onBossToolStart(event.toolName, rawArgs);
 	});
 	pi.on("tool_execution_end", (event) => {
-		if (event.toolName === "talk" && !event.isError) bossAwaitingReply = true;
+		if ((event.toolName === "talk" || event.toolName === "rework_task") && !event.isError) bossAwaitingReply = true;
 		viewFeed.onBossToolEnd();
 		ui?.refresh();
 	});

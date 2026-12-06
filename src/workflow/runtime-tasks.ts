@@ -689,6 +689,8 @@ export class TaskController {
 				fromLabel,
 				Boolean(wt),
 			);
+			// 保留原工单登记的派活部门，防止前部长降职或跨部调任后 newPendingTask 按当前花名册丢掉 assignerDepartment。
+			if (rec.assignerDepartment) reworkPending.assignerDepartment = rec.assignerDepartment;
 			reworkPending.reworkPrompt = reworkMessage;
 			if (wt) reworkPending.reworkWorktree = wt;
 			reworkPending.priorReportKey = reportStatKey(rec.reportPath);

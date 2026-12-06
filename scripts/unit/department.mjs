@@ -1396,3 +1396,91 @@ await check("任务树逐级结单校验：多根任务与用户直派互不卡�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1 回归：跨部调任部长重定向回执、换任抽取 followUpBatcher 并在旧部长 running 时照常回放交接、move 调离部长登记空缺", async () => {
+	const { departmentOfVacated, loadHandover, readHandover } = await load("workflow/handover.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lead-edge-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m_a", codename: "甲部长", role: "manager", department: "dept_a" },
+			{ name: "w_a", codename: "甲员", role: "worker", department: "dept_a" },
+			{ name: "m_b", codename: "乙部长", role: "manager", department: "dept_b" },
+			{ name: "w_b", codename: "乙员", role: "worker", department: "dept_b" },
+		]);
+		saveTeam(paths, team);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const inserts = [];
+		const rebound = [];
+		try {
+			rt.pool.insert = async (who, text) => {
+				inserts.push({ who, text });
+			};
+			rt.pool.say = async () => {};
+			rt.pool.rebind = async (who) => {
+				rebound.push(who);
+			};
+
+			// 1) m_a 仍处于 running 态且在 followUpBatcher 中攒有 dept_a 回执；换任 w_a 为 dept_a 部长后：
+			//    - 旧部长 followUpBatcher 中的 dept_a 回执应被抽取进交接簿并由新部长 w_a 收到（即使旧部长仍在 running！）
+			//    - 本部门剩余下属/成员应被刷新绑定
+			rt.tracker.begin("m_a", "t-ma-running");
+			rt.followUpBatcher.enqueue("m_a", { from: "w_a", taskId: "t-old-a", department: "dept_a", text: "旧缓冲回执" });
+			const swap = await rt.appointManager("dept_a", "w_a");
+			assert(swap.ok, `换任应成功：${swap.message}`);
+			assert(
+				inserts.some((x) => x.who === "w_a" && x.text.includes("旧缓冲回执")),
+				`旧部长 running 不得阻止新部长接收抽出的 followUp 交接回执：${JSON.stringify(inserts)}`,
+			);
+
+			// 2) 若前部长 w_a 又被 dept lead 跨部任命为 dept_b 部长（仍是 manager 角色！），且 dept_a 尚有归其名下的旧回执，
+			//    deliverMemberDirect 必须识别 w_a 已不再是 dept_a 部长，重定向到 dept_a 现任部长或交接簿，而非误投到 dept_b。
+			const moveToB = await rt.appointManager("dept_b", "w_a");
+			assert(moveToB.ok, `跨部任免应成功：${moveToB.message}`);
+			// 造一条旧 dept_a 归属 w_a 的工单，并把 dept_a 部长置空以验证重定向至 dept_a 交接簿。
+			const tBefore = loadTeam(paths);
+			const deptARec = tBefore.departments.find((d) => d.name === "dept_a");
+			if (deptARec) deptARec.manager = "";
+			saveTeam(paths, tBefore);
+			rt.reload();
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set("t-cross-mgr", {
+					taskId: "t-cross-mgr",
+					target: "m_a",
+					assigner: "w_a",
+					assignerLabel: "甲员",
+					assignerDepartment: "dept_a",
+					text: "旧部门任务",
+					state: "pending_review",
+					reportPath: join(paths.reports, "t-cross-mgr.md"),
+					createdAt: Date.now(),
+				});
+				markDirty();
+			});
+			inserts.length = 0;
+			rt.delivery.deliverMemberDirect("w_a", "旧部门完工回执", {
+				from: "m_a",
+				taskId: "t-cross-mgr",
+				department: "dept_a",
+			});
+			assert(!inserts.some((x) => x.who === "w_a"), `跨部调任他部部长后不得误收旧部门回执：${JSON.stringify(inserts)}`);
+			assert(readHandover(paths, "dept_a").some((h) => h.taskId === "t-cross-mgr"), "旧部门回执应转入 dept_a 交接簿");
+
+			// 3) dept move 直接把 dept_b 现任部长 w_a 调离为直属：必须释放 waitBarriers 并登记 dept_b 空缺。
+			rt.armWaitBarrier("w_a", { seconds: 60, mode: "all", tasks: ["t-b-1"] });
+			const movedOut = await rt.moveMembers("", ["w_a"]);
+			assert(movedOut.ok, `调离部长应成功：${movedOut.message}`);
+			assert(!rt.waitBarriers.has("w_a"), "move 调离部长后必须释放其 waitBarrier");
+			assert(
+				departmentOfVacated(loadHandover(paths), "w_a") === "dept_b",
+				`move 调离部长后应登记 dept_b 空缺：${JSON.stringify(loadHandover(paths).departments.dept_b)}`,
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
