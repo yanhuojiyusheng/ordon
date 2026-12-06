@@ -289,7 +289,7 @@ export interface RuntimeHost {
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
 		// `closing` 只能由 host 注入（进程关闭=不落盘也不告警），调用方不得覆盖。
-		options?: Omit<TaskStoreMutateOptions, "closing">,
+		options?: Omit<TaskStoreMutateOptions<T>, "closing">,
 	): TaskStoreMutation<T>;
 	assignedTasksOf(name: string): AssignedTaskRecord[];
 	releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined>;

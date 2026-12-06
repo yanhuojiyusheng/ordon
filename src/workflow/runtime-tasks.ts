@@ -245,6 +245,8 @@ export class TaskController {
 	 * 下一次给同一成员派新单或打回返工时自动附带一次，避免成员只见到 `Command aborted` 而原样重跑死锁命令。
 	 */
 	private lastTimeoutByMember = new Map<string, { taskId: string; generation: number; error: string; detail: string }>();
+	/** 同进程防重入结单集合：两阶段结单（先停回合再删活账本）期间拦住同任务并发二次 finish_task。 */
+	private readonly finishingTasks = new Set<string>();
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
@@ -270,7 +272,7 @@ export class TaskController {
 	 */
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
-		options?: Omit<TaskStoreMutateOptions, "closing">,
+		options?: Omit<TaskStoreMutateOptions<T>, "closing">,
 	): TaskStoreMutation<T> {
 		return this.host.taskStore.mutate(mutate, {
 			...options,
@@ -1379,6 +1381,22 @@ export class TaskController {
 	): Promise<FinishTaskResult> {
 		this.host.reload();
 		const cleanId = taskId.trim();
+		if (this.finishingTasks.has(cleanId)) {
+			return { ok: false, message: `任务 ${cleanId} 正在结单中，请稍候勿重复调用。` };
+		}
+		this.finishingTasks.add(cleanId);
+		try {
+			return await this.finishTaskLocked(actor, cleanId, options);
+		} finally {
+			this.finishingTasks.delete(cleanId);
+		}
+	}
+
+	private async finishTaskLocked(
+		actor: string,
+		cleanId: string,
+		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+	): Promise<FinishTaskResult> {
 		const record = this.host.assignedTasks.get(cleanId);
 		const pendingJob = this.host.pending.get(cleanId);
 		if (!record && !pendingJob) {
@@ -1468,50 +1486,45 @@ export class TaskController {
 			}
 		}
 
-		let removed = false;
-		try {
-			// 结单是账本上的**删除事务**：只有本次在写锁内真的删掉了这一行才算结单成功。
-			// 锁内重读的盘上账本若已无此行（另一个前台抢先结单/取消），`delete` 返回 false、`dirty`
-			// 不置位，本次不能拿 `applied: true` 当成功——否则报告/历史/指标/屏障会重复跑一遍并
-			// 覆盖先到者的成果。"记录不存在"与"报告文件已存在"都不是可靠判据：对方删账本与写报告
-			// 之间本来就有窗口，所以这里不再有任何 "ok=true" 的例外分支。
-			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
-				if (!tasks.delete(cleanId)) return false;
-				markDirty();
-				return true;
-			}, { strict: true });
-			removed = mutation.applied && mutation.value === true;
-		} catch (error) {
-			return {
-				ok: false,
-				message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
-			};
-		}
-		if (!removed) {
-			// 锁内没删到这一行：这张单已被另一个前台结单/取消（或已不在盘上账本里）。一律不做任何
-			// 副作用，并把本地视图同步回盘上真相，让调用方明确知道这次结单没有生效。
-			this.host.reload();
-			return {
-				ok: false,
-				message: `结单失败：任务 ${cleanId} 已被另一个前台结单或取消（盘上账本已无此行），本次未写入报告、历史与指标，请刷新后确认。`,
-			};
-		}
+		const isConcurrent = this.host.concurrentTasks.has(cleanId);
+		const runningThisTask = Boolean(
+			pendingJob &&
+				!isConcurrent &&
+				(this.host.tracker.get(target)?.taskId === cleanId || this.host.worktrees.writers.get(cleanId) === target),
+		);
+		const memberState = this.host.tracker.get(target)?.state;
+		const hasNextQueued = Boolean(pendingJob && [...this.host.pending.values()].some((p) => p !== pendingJob && p.target === target));
+		const needsAbort = Boolean(
+			pendingJob &&
+				(outcome === "cancelled" ||
+					(runningThisTask && (memberState === "waiting" || (this.host.isWriteTask(target) && record?.reportedDone === true && hasNextQueued)))),
+		);
 
-		const wasConcurrent = this.host.concurrentTasks.delete(cleanId);
-		const metricGen = pendingJob?.generation ?? record?.generation ?? this.host.team.members[target]?.generation ?? 1;
-		if (outcome === "cancelled" && target !== "boss") {
-			this.host.usageTracker.cancelTask(target, metricGen, cleanId, this.host.usageOf(target));
-		}
 		let abortedFinishedTurn = false;
-		if (outcome === "cancelled" && pendingJob) {
-			const runningThisTask =
-				!wasConcurrent &&
-				(this.host.tracker.get(target)?.taskId === cleanId || this.host.worktrees.writers.get(cleanId) === target);
+		// 两阶段终结 · 阶段 1：若需中止在跑回合（最多 await 5 秒），必须在删除 tasks.json 活行**之前**完成，
+		// 防止 await 期间崩溃导致工单从活账本蒸发且报告/历史/指标全丢。
+		// 中止前先在状态锁内快检账本可写且该行仍在，避免账本忙/损坏或已被别台结单时误杀在跑回合。
+		if (needsAbort && pendingJob) {
+			let stillPresent = false;
+			try {
+				const probe = this.mutateAssignedTasks((tasks) => tasks.has(cleanId), { strict: true });
+				stillPresent = probe.applied && probe.value === true;
+			} catch (error) {
+				return {
+					ok: false,
+					message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
+				};
+			}
+			if (!stillPresent) {
+				this.host.reload();
+				return {
+					ok: false,
+					message: `结单失败：任务 ${cleanId} 已被另一个前台结单或取消（盘上账本已无此行），本次未写入报告、历史与指标，请刷新后确认。`,
+				};
+			}
 			const taskPromise = this.host.taskPromises.get(cleanId);
-			// `pendingJob` 就是 `this.host.pending.get(cleanId)`（上面按同一 id 取的），abort 只作用到本对象；
-			// 后续清理一律不用它的 `cancellation` 去摘别处的对象（同 id 后来重建的 pending 有自己的 signal）。
+			pendingJob.settledByFinish = true;
 			pendingJob.cancellation.abort();
-			this.host.pending.delete(cleanId);
 			if (runningThisTask) {
 				abortedFinishedTurn = true;
 				await this.host.pool.abort(target).catch(() => {});
@@ -1522,33 +1535,156 @@ export class TaskController {
 					new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
 				]);
 			}
-		} else if (pendingJob) {
-			// 上级在原回合自然结束前已完成验收结单：摘出 pending 并打标，避免原回合收尾覆写已验收报告或补发重复回执。
-			pendingJob.settledByFinish = true;
-			this.host.pending.delete(cleanId);
-			// 若该成员正挂在当前已结单任务的 `wait` 上，或写者已交卷并有排队新单等待出队，主动中止旧回合：
-			// 立即释放旧 worktree 与队头，让排队新单走正规 executeTaskBody 切 worktree 并采集真实 metrics 基线，
-			// 绝不留着僵尸回合继续运行或偷跑后续工单。
-			const runningThisTask =
-				!wasConcurrent &&
-				(this.host.tracker.get(target)?.taskId === cleanId || this.host.worktrees.writers.get(cleanId) === target);
-			const memberState = this.host.tracker.get(target)?.state;
-			const hasNextQueued = [...this.host.pending.values()].some((p) => p !== pendingJob && p.target === target);
-			if (
-				runningThisTask &&
-				(memberState === "waiting" || (this.host.isWriteTask(target) && record?.reportedDone === true && hasNextQueued))
-			) {
-				abortedFinishedTurn = true;
-				const taskPromise = this.host.taskPromises.get(cleanId);
-				pendingJob.cancellation.abort();
-				await this.host.pool.abort(target).catch(() => {});
-				if (taskPromise) {
-					await Promise.race([
-						taskPromise.catch(() => {}),
-						new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
-					]);
-				}
+			if (outcome === "cancelled" && this.host.tracker.get(target)?.taskId === cleanId) {
+				this.host.tracker.finish(target, "cancelled");
 			}
+		}
+
+		const metricGen = pendingJob?.generation ?? record?.generation ?? this.host.team.members[target]?.generation ?? 1;
+		const finishedAt = Date.now();
+		const wt = this.host.worktreeOf(cleanId);
+		const hasUnsettledBucket = target !== "boss" && outcome === "done"
+			? this.host.usageTracker.hasUnsettledBucket(target, metricGen, cleanId)
+			: false;
+
+		// 两阶段终结 · 阶段 2：在单次 `state.sqlite` 独占锁内原子删活行 + 落盘终版报告（renameSync）+ 补记指标，
+		// 消除「先删活账本放锁、再慢写报告/指标」的崩溃蒸发与跨前台竞态覆写窗口。
+		let removedRecord: AssignedTaskRecord | undefined;
+		let finalReply = "";
+		try {
+			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(cleanId);
+				if (!live) return undefined;
+				const snap: AssignedTaskRecord = { ...live };
+				tasks.delete(cleanId);
+				markDirty();
+				return snap;
+			}, {
+				strict: true,
+				afterWrite: (snap) => {
+					if (!snap || this.host.closing) return;
+					const replyStr = [snap.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
+						.filter(Boolean)
+						.join("\n\n");
+					finalReply = replyStr;
+					if (replyStr || !existsSync(reportPath)) {
+						try {
+							mkdirSync(this.host.paths.reports, { recursive: true });
+							const body = renderReport({
+								taskId: cleanId,
+								member: target,
+								task: snap.text ?? pendingJob?.text ?? "",
+								reply: replyStr || (outcome === "cancelled" ? "任务已由上级取消。" : "任务已由上级验收结单。"),
+								delivery: snap.reportedDone === true ? snap.lastReportText?.trim() || undefined : undefined,
+								error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
+								startedAt: snap.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
+								finishedAt,
+								sessionFile: target === "boss" ? "boss" : (this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)),
+								selfEdits: this.host.planState.selfEditCount,
+								planMarkdown: renderPlanMarkdownSection(snap.plan),
+								outcome: {
+									status: outcome === "cancelled" ? "failed" : "done",
+									text: replyStr,
+									...(outcome === "cancelled" ? { error: "cancelled" } : {}),
+								},
+							});
+							const tmp = `${reportPath}.${process.pid}.tmp`;
+							writeFileSync(tmp, body, "utf8");
+							renameSync(tmp, reportPath);
+						} catch {
+							// 报告落盘失败不阻断结单。
+						}
+					}
+					if (target !== "boss" && outcome === "done" && (snap.metricStatus !== "done" || hasUnsettledBucket)) {
+						try {
+							const baseline = pendingJob?.metricBaseline;
+							const member = this.host.team.members[target];
+							const settled = this.host.usageTracker.consumeTask(target, metricGen, cleanId, this.host.usageOf(target), finishedAt);
+							const skipEmptyDuplicate = snap.metricStatus === "done" && settled && settled.usage.total === 0 && settled.cost === 0;
+							if (!skipEmptyDuplicate) {
+								const startedAt =
+									settled?.meta.startedAt ??
+									baseline?.startedAt ??
+									pendingJob?.started?.at ??
+									snap.run?.started?.at ??
+									snap.createdAt ??
+									pendingJob?.acceptedAt ??
+									finishedAt;
+								const role: Role = settled?.meta.role ?? baseline?.memberRole ?? member?.role ?? "worker";
+								const department = settled?.meta.department ?? baseline?.memberDepartment ?? member?.department ?? snap.assignerDepartment ?? "";
+								const model =
+									settled?.meta.model ??
+									baseline?.memberModel ??
+									(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model : undefined);
+								let usage = { ...ZERO_USAGE };
+								let cost = 0;
+								if (snap.metricStatus === undefined || hasUnsettledBucket) {
+									if (settled) {
+										usage = settled.usage;
+										cost = settled.cost;
+									} else if (baseline !== undefined && snap.metricStatus === undefined) {
+										const afterUsage = this.host.usageOf(target);
+										usage = usageDelta(baseline.beforeUsage.usage, afterUsage.usage);
+										cost = Math.max(0, afterUsage.cost - baseline.beforeUsage.cost);
+									}
+								}
+								appendTaskMetric(this.host.paths, {
+									version: 1,
+									taskId: cleanId,
+									member: target,
+									codename,
+									role,
+									department,
+									status: "done",
+									startedAt,
+									finishedAt,
+									durationMs: Math.max(0, finishedAt - startedAt),
+									usage,
+									cost,
+									worktree: settled?.meta.worktree ?? baseline?.worktree ?? Boolean(snap.worktreeBranch || wt),
+									retries: 0,
+									...(model ? { model } : {}),
+									...(snap.title ? { title: snap.title } : {}),
+									...(snap.parentTaskId ? { parentTaskId: snap.parentTaskId } : {}),
+									...(snap.rootTaskId ? { rootTaskId: snap.rootTaskId } : {}),
+								});
+							}
+						} catch {
+							// 指标落盘失败不阻断结单。
+						}
+					}
+				},
+			});
+			removedRecord = mutation.applied ? mutation.value : undefined;
+		} catch (error) {
+			return {
+				ok: false,
+				message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
+			};
+		}
+		if (!removedRecord) {
+			// 锁内没删到这一行：这张单已被另一个前台结单/取消（或已不在盘上账本里）。一律不做任何
+			// 副作用，并把本地视图同步回盘上真相，让调用方明确知道这次结单没有生效。
+			this.host.reload();
+			return {
+				ok: false,
+				message: `结单失败：任务 ${cleanId} 已被另一个前台结单或取消（盘上账本已无此行），本次未写入报告、历史与指标，请刷新后确认。`,
+			};
+		}
+
+		const finalRec = removedRecord;
+		if (!finalReply) {
+			finalReply = [finalRec.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
+				.filter(Boolean)
+				.join("\n\n");
+		}
+		this.host.concurrentTasks.delete(cleanId);
+		if (pendingJob) {
+			pendingJob.settledByFinish = true;
+			if (this.host.pending.get(cleanId) === pendingJob) this.host.pending.delete(cleanId);
+		}
+		if (outcome === "cancelled" && target !== "boss") {
+			this.host.usageTracker.cancelTask(target, metricGen, cleanId, this.host.usageOf(target));
 		}
 		// 显式结单（验收 done / 取消 cancelled）都要结算关注该工单的屏障，同时唤醒处于 mode="any" 等待的派活人：
 		// 屏障登记的是工单号，结单后回执不会再由成员回合送达，只能在这里收口。
@@ -1560,110 +1696,9 @@ export class TaskController {
 			skipOwners: new Set([actor]),
 		});
 
-		const finishedAt = Date.now();
-		const wt = this.host.worktreeOf(cleanId);
-		const finalReply = [record?.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
-			.filter(Boolean)
-			.join("\n\n");
-		if (!this.host.closing && (finalReply || !existsSync(reportPath))) {
-			try {
-				mkdirSync(this.host.paths.reports, { recursive: true });
-				const body = renderReport({
-					taskId: cleanId,
-					member: target,
-					task: record?.text ?? pendingJob?.text ?? "",
-					reply: finalReply || (outcome === "cancelled" ? "任务已由上级取消。" : "任务已由上级验收结单。"),
-					// 取消会把状态写成 `failed`，`renderReport` 那时只认 `delivery`；不传就等于把正式交付正文抹成诊断串。
-					// 但只认账本上的正式交付标志：失败回合留下的 `失败：…` 文案不是交付物，抬进 `## Result` 就是伪造正文。
-					// 判据用标志而不是文案前缀；`finalReply` 也不能用，它带着 `[验收结单 · …]` 验收尾注。
-					delivery: record?.reportedDone === true ? record.lastReportText?.trim() || undefined : undefined,
-					error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
-					startedAt: record?.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
-					finishedAt,
-					sessionFile: target === "boss" ? "boss" : (this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)),
-					selfEdits: this.host.planState.selfEditCount,
-					planMarkdown: renderPlanMarkdownSection(record?.plan),
-					outcome: {
-						status: outcome === "cancelled" ? "failed" : "done",
-						text: finalReply,
-						...(outcome === "cancelled" ? { error: "cancelled" } : {}),
-					},
-				});
-				const tmp = `${reportPath}.${process.pid}.tmp`;
-				writeFileSync(tmp, body, "utf8");
-				renameSync(tmp, reportPath);
-			} catch {
-				// 报告落盘失败不阻断结单。
-			}
-		}
-
-		// 若本工单尚未在 metrics.jsonl 记录为 done（或返工轮次持有未结算桶），在此补记 done 指标；
-		// 并行任务与提前偷跑排队单均从 `usageTracker` 提取真实归账用量，不再写成 0。
-		const hasUnsettledBucket = target !== "boss" && outcome === "done"
-			? this.host.usageTracker.hasUnsettledBucket(target, metricGen, cleanId)
-			: false;
-		if (!this.host.closing && target !== "boss" && outcome === "done" && (record?.metricStatus !== "done" || hasUnsettledBucket)) {
-			try {
-				const baseline = pendingJob?.metricBaseline;
-				const member = this.host.team.members[target];
-				const settled = this.host.usageTracker.consumeTask(target, metricGen, cleanId, this.host.usageOf(target), finishedAt);
-				const skipEmptyDuplicate = record?.metricStatus === "done" && settled && settled.usage.total === 0 && settled.cost === 0;
-				if (!skipEmptyDuplicate) {
-					const startedAt =
-						settled?.meta.startedAt ??
-						baseline?.startedAt ??
-						pendingJob?.started?.at ??
-						record?.run?.started?.at ??
-						record?.createdAt ??
-						pendingJob?.acceptedAt ??
-						finishedAt;
-					const role: Role = settled?.meta.role ?? baseline?.memberRole ?? member?.role ?? "worker";
-					const department = settled?.meta.department ?? baseline?.memberDepartment ?? member?.department ?? record?.assignerDepartment ?? "";
-					const model =
-						settled?.meta.model ??
-						baseline?.memberModel ??
-						(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model : undefined);
-					let usage = { ...ZERO_USAGE };
-					let cost = 0;
-					if (record?.metricStatus === undefined || hasUnsettledBucket) {
-						if (settled) {
-							usage = settled.usage;
-							cost = settled.cost;
-						} else if (baseline !== undefined && record?.metricStatus === undefined) {
-							const afterUsage = this.host.usageOf(target);
-							usage = usageDelta(baseline.beforeUsage.usage, afterUsage.usage);
-							cost = Math.max(0, afterUsage.cost - baseline.beforeUsage.cost);
-						}
-					}
-					appendTaskMetric(this.host.paths, {
-						version: 1,
-						taskId: cleanId,
-						member: target,
-						codename,
-						role,
-						department,
-						status: "done",
-						startedAt,
-						finishedAt,
-						durationMs: Math.max(0, finishedAt - startedAt),
-						usage,
-						cost,
-						worktree: settled?.meta.worktree ?? baseline?.worktree ?? Boolean(record?.worktreeBranch || wt),
-						retries: 0,
-						...(model ? { model } : {}),
-						...(record?.title ? { title: record.title } : {}),
-						...(record?.parentTaskId ? { parentTaskId: record.parentTaskId } : {}),
-						...(record?.rootTaskId ? { rootTaskId: record.rootTaskId } : {}),
-					});
-				}
-			} catch {
-				// 指标落盘失败不阻断结单。
-			}
-		}
-
 		if (!this.host.closing) {
 			try {
-				const createdAt = record?.createdAt ?? pendingJob?.acceptedAt ?? finishedAt;
+				const createdAt = finalRec.createdAt ?? pendingJob?.acceptedAt ?? finishedAt;
 				const assignerLabel =
 					assigner === "boss"
 						? "boss"
@@ -1671,9 +1706,9 @@ export class TaskController {
 							? "用户"
 							: this.host.team.members[assigner]
 								? this.host.codenameOf(assigner)
-								: record?.assignerLabel || assigner;
-				const worktreeBranch = record?.worktreeBranch ?? wt?.branch;
-				const summaryText = options.summary?.trim() || record?.lastReportText?.trim() || undefined;
+								: finalRec.assignerLabel || assigner;
+				const worktreeBranch = finalRec.worktreeBranch ?? wt?.branch;
+				const summaryText = options.summary?.trim() || finalRec.lastReportText?.trim() || undefined;
 				appendTaskHistory(this.host.paths, {
 					version: 1,
 					taskId: cleanId,
@@ -1681,11 +1716,11 @@ export class TaskController {
 					assignerLabel,
 					target,
 					targetLabel: codename,
-					department: this.host.team.members[target]?.department ?? record?.assignerDepartment ?? "",
-					...(record?.title ? { title: record.title } : {}),
-					...(record?.parentTaskId ? { parentTaskId: record.parentTaskId } : {}),
-					...(record?.rootTaskId ? { rootTaskId: record.rootTaskId } : {}),
-					text: record?.text ?? pendingJob?.text ?? "",
+					department: this.host.team.members[target]?.department ?? finalRec.assignerDepartment ?? "",
+					...(finalRec.title ? { title: finalRec.title } : {}),
+					...(finalRec.parentTaskId ? { parentTaskId: finalRec.parentTaskId } : {}),
+					...(finalRec.rootTaskId ? { rootTaskId: finalRec.rootTaskId } : {}),
+					text: finalRec.text ?? pendingJob?.text ?? "",
 					outcome,
 					createdAt,
 					finishedAt,
@@ -1712,10 +1747,10 @@ export class TaskController {
 						taskId: cleanId,
 						member: target,
 						codename,
-						taskText: record?.text ?? pendingJob?.text ?? "",
+						taskText: finalRec.text ?? pendingJob?.text ?? "",
 						reply: finalReply,
 						reportFileName: basename(reportPath),
-						worktreeBranch: record?.worktreeBranch,
+						worktreeBranch: finalRec.worktreeBranch,
 					}),
 				);
 			} catch {
@@ -3211,37 +3246,99 @@ export class TaskController {
 		// 重新登记过后，这里若无条件 delete，就会把别人的 / 快照里正在等恢复的那条摘掉 ——
 		// 那正是「任务恢复快照丢失」的另一半。
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
+		const finishedAt = Date.now();
 		// 纯函数：只算「这条工单该变成什么」，不碰任何外部状态；结果在回调真正作用到可信磁盘态后才可用。
+		// metricStatus 同步随本次 tasks.json 一次写入，不再放锁后二次抢锁回写（消除崩溃双计窗口）。
 		const applyOutcome = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
 			const rec = tasks.get(taskId);
 			// 收尾判定同样在锁内：回合跑完时这一行可能已被另一个前台结单/改派（成员代次也可能变了）。
 			// 零写入 —— 不推 `pending_review`、不写 `lastReportText`、不清别人的 `run`；只摘自己这条 pending，
 			// 由调用方给一条告警。「成功」与「失败」两种终局都走这一条守卫。
 			const refused = this.ownershipOfRow(rec, pending, SETTLE_STATES, startedAt);
-			if (refused !== undefined) return { record: undefined, reported: false, text: reply, refused };
+			if (refused !== undefined) return { record: undefined, reported: false, text: reply, metricStatus: outcome.status, refused };
 			const reported = rec?.reportedDone === true;
 			// 成员已用 report(done) 提交正式交付物时，原回合末尾的礼貌回复不得覆盖交付正文。
 			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : reply;
+			const metricStatus = reported ? "done" as const : outcome.status;
 			if (rec && !error) {
 				rec.state = "pending_review";
 				if (!reported && reply.trim()) rec.lastReportText = reply;
+				if (!this.host.closing) rec.metricStatus = metricStatus;
 				if (rec.run) delete rec.run;
 				markDirty();
 			} else if (rec && error) {
-				// 失败终局同样进 `pending_review`（= 等待派活人决定），这样同 taskId 的 talk 打回能真返工，
+				// 失败终局同样进 `pending_review`（= 等待派活人决定），这样同 taskId 的 rework_task 打回能真返工，
 				// finish_task(cancelled) 也照旧可取消；停在 active 会把失败工单钉死在「在途」。
 				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
 				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
 				if (!reported) rec.lastReportText = timeoutDetail ? `失败：${error}；${timeoutDetail}` : `失败：${error}`;
+				if (!this.host.closing) rec.metricStatus = metricStatus;
 				if (rec.run) delete rec.run;
 				markDirty();
 			}
-			return { record: rec, reported, text: finalText, refused: undefined };
+			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, refused: undefined };
 		};
+		let reportError: string | undefined;
 		// `TaskStore.mutate` 内部已经同步重试过一轮（默认 ~500ms）；这里是同步收尾函数，不再叠加等待。
-		// 告警只留下面那一条带 session 位置的：这里给 `onUnpersisted` 一个空实现，免同一故障双告警。
-		const mutation = this.mutateAssignedTasks(applyOutcome, { onUnpersisted: () => {} });
+		// 报告 `renameSync` 与 `appendTaskMetric` 全部收口在 `afterWrite`（仍在同一把 `state.sqlite` 独占锁内）：
+		// 1) 若 `tasks.json` 落盘失败，afterWrite 不会运行，正式报告保持原字节；
+		// 2) 若落盘成功，锁内立刻 rename 报告，杜绝另一前台在锁缝里抢先返工/结单后被旧进程盲覆写终版报告。
+		const mutation = this.mutateAssignedTasks(applyOutcome, {
+			onUnpersisted: () => {},
+			afterWrite: (res) => {
+				if (this.host.closing || res.refused !== undefined || !res.record) return;
+				const body = renderReport({
+					taskId,
+					member: target,
+					task: text,
+					reply: res.text,
+					// 只认已确证的正式交付正文：`res.text` 在本回合已被换成末段正文，那正是失败的零碎输出。
+					delivery: res.reported ? res.record.lastReportText?.trim() || undefined : undefined,
+					error,
+					startedAt,
+					finishedAt,
+					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
+					selfEdits: this.host.planState.selfEditCount,
+					outcome: res.reported && res.text !== reply ? { ...effectiveOutcome, text: res.text } : effectiveOutcome,
+					cleanupWarning,
+				});
+				try {
+					mkdirSync(this.host.paths.reports, { recursive: true });
+					const tmp = `${reportPath}.${process.pid}.tmp`;
+					writeFileSync(tmp, body, "utf8");
+					renameSync(tmp, reportPath);
+				} catch (err) {
+					reportError = (err as Error).message;
+				}
+				try {
+					const afterUsage = this.host.usageOf(target);
+					const tracked = this.host.usageTracker.consumeTask(target, input.pending.generation, taskId, afterUsage, finishedAt);
+					appendTaskMetric(this.host.paths, {
+						version: 1,
+						taskId,
+						member: target,
+						codename: this.host.codenameOf(target),
+						role: input.memberRole,
+						department: input.memberDepartment,
+						status: res.metricStatus,
+						startedAt,
+						finishedAt,
+						durationMs: Math.max(0, finishedAt - startedAt),
+						usage: tracked ? tracked.usage : usageDelta(input.beforeUsage.usage, afterUsage.usage),
+						cost: tracked ? tracked.cost : Math.max(0, afterUsage.cost - input.beforeUsage.cost),
+						worktree: Boolean(record),
+						retries: input.retries,
+						...(input.memberModel ? { model: input.memberModel } : {}),
+						...(res.record.title ? { title: res.record.title } : {}),
+						...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
+						...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
+					});
+				} catch {
+					// 指标落盘失败不阻断回执投递。
+				}
+			},
+		});
 		if (!mutation.applied) {
 			// 账本这一步没落盘（`reason` = busy/read/write/callback）：本次交付**不结算**。
 			// 正式报告保持原字节、不发 `[reply from …]`、不起 viz、不记 metric/fact、不推进状态、不摘 run ——
@@ -3257,7 +3354,7 @@ export class TaskController {
 			this.host.onChange();
 			return;
 		}
-		const { record: assigned, reported: alreadyReportedDone, text: effectiveReply, refused } = mutation.value;
+		const { record: assigned, reported: alreadyReportedDone, refused } = mutation.value;
 		void this.host.syncMemberContext(target, true).catch(() => {});
 		if (refused !== undefined) {
 			// 锁内判定：这一行已不属于本次回合（被其他前台结单/改派，或成员代次已变）。收尾零写入，
@@ -3280,69 +3377,6 @@ export class TaskController {
 			});
 			this.host.onChange();
 			return;
-		}
-
-		const finishedAt = Date.now();
-		const body = renderReport({
-			taskId,
-			member: target,
-			task: text,
-			reply: effectiveReply,
-			// 只认已确证的正式交付正文：`effectiveReply` 在本回合已被换成末段正文，那正是失败的零碎输出。
-			delivery: alreadyReportedDone ? assigned?.lastReportText?.trim() || undefined : undefined,
-			error,
-			startedAt,
-			finishedAt,
-			sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
-			selfEdits: this.host.planState.selfEditCount,
-			outcome: alreadyReportedDone && effectiveReply !== reply ? { ...effectiveOutcome, text: effectiveReply } : effectiveOutcome,
-			cleanupWarning,
-		});
-		let reportError: string | undefined;
-		if (!this.host.closing) {
-			try {
-				mkdirSync(this.host.paths.reports, { recursive: true });
-				const tmp = `${reportPath}.${process.pid}.tmp`;
-				writeFileSync(tmp, body, "utf8");
-				renameSync(tmp, reportPath);
-			} catch (err) {
-				reportError = (err as Error).message;
-			}
-			try {
-				const afterUsage = this.host.usageOf(target);
-				const tracked = this.host.usageTracker.consumeTask(target, input.pending.generation, taskId, afterUsage, finishedAt);
-				// 成员已通过 report(done) 正式交卷时，不因末尾无输出或被收尾打断而错记为 unknown/failed。
-				const metricStatus = alreadyReportedDone ? "done" : outcome.status;
-				const ledgerRec = this.host.assignedTasks.get(taskId);
-				appendTaskMetric(this.host.paths, {
-					version: 1,
-					taskId,
-					member: target,
-					codename: this.host.codenameOf(target),
-					role: input.memberRole,
-					department: input.memberDepartment,
-					status: metricStatus,
-					startedAt,
-					finishedAt,
-					durationMs: Math.max(0, finishedAt - startedAt),
-					usage: tracked ? tracked.usage : usageDelta(input.beforeUsage.usage, afterUsage.usage),
-					cost: tracked ? tracked.cost : Math.max(0, afterUsage.cost - input.beforeUsage.cost),
-					worktree: Boolean(record),
-					retries: input.retries,
-					...(input.memberModel ? { model: input.memberModel } : {}),
-					...(ledgerRec?.title ? { title: ledgerRec.title } : {}),
-					...(ledgerRec?.parentTaskId ? { parentTaskId: ledgerRec.parentTaskId } : {}),
-					...(ledgerRec?.rootTaskId ? { rootTaskId: ledgerRec.rootTaskId } : {}),
-				});
-				this.mutateAssignedTasks((tasks, markDirty) => {
-					const rec = tasks.get(taskId);
-					if (!rec) return;
-					rec.metricStatus = metricStatus;
-					markDirty();
-				});
-			} catch {
-				// 指标落盘失败不阻断回执投递。
-			}
 		}
 		this.host.onChange();
 

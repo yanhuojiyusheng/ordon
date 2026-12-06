@@ -5625,3 +5625,61 @@ await check("task-model/contracts-symmetry：note 统一默认追加、wait 双�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/two-phase-finish：finishTask 先中止回合再删活账本（await 期间零蒸发、防重入），settleTaskOutcome 单锁原子落报告与 metricStatus", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-two-phase-finish-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		const started = Promise.withResolvers();
+		const allowAbortDone = Promise.withResolvers();
+		let sawLiveRowDuringAbort = false;
+		let reentryRefused = false;
+		rt.pool.runTask = async (_name, _text, _opts, signal) => {
+			started.resolve();
+			await new Promise((resolve) => {
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", resolve, { once: true });
+			});
+			await allowAbortDone.promise;
+			return { status: "failed", text: "", error: "aborted" };
+		};
+		rt.pool.abort = async () => {};
+		try {
+			const created = await rt.createTask("w1", "两阶段取消防蒸发验证", "boss");
+			await started.promise;
+
+			// 发起 cancelled 结单：阶段 1 正在 await taskPromise 期间，tasks.json 必须仍保留活行，且同进程重入被拦
+			const finishing = rt.finishTask("boss", created.taskId, { outcome: "cancelled", summary: "中断测试" });
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			sawLiveRowDuringAbort = readTaskLedger(paths).has(created.taskId);
+			const dup = await rt.finishTask("boss", created.taskId, { outcome: "cancelled" });
+			reentryRefused = !dup.ok && dup.message.includes("正在结单中");
+			allowAbortDone.resolve();
+
+			const done = await finishing;
+			assert(sawLiveRowDuringAbort, "阶段 1 await abort 期间，tasks.json 活行必须仍在（零蒸发窗口）");
+			assert(reentryRefused, "同进程并发二次 finishTask 应被防重入集合拦截");
+			assert(done.ok, `两阶段取消应成功：${done.message}`);
+			assert(!readTaskLedger(paths).has(created.taskId), "阶段 2 提交后活行应从 tasks.json 移除");
+			assert(existsSync(created.reportPath), "阶段 2 同锁内应已落盘终版报告");
+
+			// 验证 settleTaskOutcome 单锁内同时写入 metricStatus 与报告文件
+			rt.pool.runTask = async () => ({ status: "done", text: "结论：单锁原子结算完成" });
+			const t2 = await rt.createTask("w1", "单锁结算验证", "boss");
+			await rt.settlePending(3000);
+			const settledRow = readTaskLedger(paths).get(t2.taskId);
+			assert(settledRow?.state === "pending_review" && settledRow?.metricStatus === "done", `应单锁一次写入 pending_review 与 metricStatus=done：${JSON.stringify(settledRow)}`);
+			assert(existsSync(t2.reportPath) && readFileSync(t2.reportPath, "utf8").includes("单锁原子结算完成"), "报告应在同锁内落盘");
+		} finally {
+			allowAbortDone.resolve();
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -294,7 +294,7 @@ function sleepSync(ms: number): void {
 }
 
 /** `mutate` 的可选参数：关闭关闸、重试预算、告警落点都从这里注入。 */
-export interface TaskStoreMutateOptions {
+export interface TaskStoreMutateOptions<T = unknown> {
 	/** 写盘失败（含读坏、锁忙重试耗尽）直接抛 `TaskLedgerUnpersistedError`。 */
 	strict?: boolean;
 	/** 关闸后有意不再落盘：保持既有语义，不重试、不告警。 */
@@ -303,6 +303,11 @@ export interface TaskStoreMutateOptions {
 	retry?: { attempts?: number; intervalMs?: number };
 	/** 未落盘告警落点（宿主接到 `host.onWarning`）。 */
 	onUnpersisted?: (message: string) => void;
+	/**
+	 * `writeTaskLedger` 成功且仍持有 `state.sqlite` 独占锁时同步执行（如原子 `renameSync` 报告与追加指标），
+	 * 消除锁外盲覆写与跨文件竞态；回调异常不会回滚已落盘的账本，由调用方内部采集处理。
+	 */
+	afterWrite?: (value: T) => void;
 }
 
 /** 构造期依赖：单测可以注入告警回调与更短的重试预算。 */
@@ -360,11 +365,13 @@ export class TaskStore {
 
 	mutate<T>(
 		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T,
-		options?: TaskStoreMutateOptions,
+		options?: TaskStoreMutateOptions<T>,
 	): TaskStoreMutation<T> {
 		if (options?.closing) {
 			// 关闸后有意不落盘（进程正在退出，盘上文件由下次启动重新读）：不重试、不告警。
-			return { applied: true, value: mutate(this.records, () => {}) };
+			const value = mutate(this.records, () => {});
+			options.afterWrite?.(value);
+			return { applied: true, value };
 		}
 		const attempts = Math.max(0, options?.retry?.attempts ?? this.deps.retry?.attempts ?? TASK_LEDGER_RETRY_DEFAULTS.attempts);
 		const intervalMs = Math.max(0, options?.retry?.intervalMs ?? this.deps.retry?.intervalMs ?? TASK_LEDGER_RETRY_DEFAULTS.intervalMs);
@@ -399,7 +406,7 @@ export class TaskStore {
 	/** 拿锁后的一次完整提交：读盘 → 回调一次 → 写盘 → 写成功后才同步内存。 */
 	private commitOnce<T>(
 		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T,
-		options?: TaskStoreMutateOptions,
+		options?: TaskStoreMutateOptions<T>,
 	): TaskStoreMutation<T> {
 		// `withStateLock` 的泛型要求回调同步且不可 thenable；这里把锁内结果当 unknown 收窄，再断言回 `T`。
 		// TaskStore.mutate 外层已自带可配置重试循环，单次尝试显式传 timeoutMs: 0 避免重试与 busy_timeout 叠加放大。
@@ -456,13 +463,20 @@ export class TaskStore {
 			// 只有真写进盘（或本就无需写）才同步内存：内存与磁盘一致只从这里收敛。
 			this.syncMemory(disk);
 			this.statKey = this.currentStatKey();
+			if (options?.afterWrite) {
+				try {
+					options.afterWrite(result);
+				} catch {
+					// afterWrite 属于账本已提交后的同锁伴生落盘，异常由调用方内部采集，不伪造账本未落盘。
+				}
+			}
 			return { applied: true, value: result };
 		}, { timeoutMs: 0 });
 		return committed as TaskStoreMutation<T>;
 	}
 
 	/** 一条未落盘告警：同一文案 5 秒内只打一次，避免刷屏。 */
-	private warn(options: TaskStoreMutateOptions | undefined, message: string): void {
+	private warn(options: Pick<TaskStoreMutateOptions, "onUnpersisted"> | undefined, message: string): void {
 		const onUnpersisted = options?.onUnpersisted ?? this.deps.onUnpersisted;
 		if (!onUnpersisted) return;
 		const now = Date.now();
