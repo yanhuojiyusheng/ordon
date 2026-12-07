@@ -1168,7 +1168,7 @@ export class DeliveryController {
 				};
 			}
 			// 统一走安全入口：预检（下级依赖等）通过后才释放子部门部长的驻留，失败自动重绑。
-			const merged = await this.host.settleWorktree(taskId, "merge", { targetDir: deptWt.path });
+			const merged = await this.host.settleWorktree(taskId, "merge", { targetDir: deptWt.path, requester: actor.name });
 			return { ok: merged.ok, text: merged.message };
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {
