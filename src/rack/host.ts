@@ -895,8 +895,22 @@ export class RackProcess {
 				this.pending.delete(id);
 				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s`));
 			}, timeoutMs);
+			// 写入失败要当场结算：以前只在 Promise executor 里裸调 write，同步抛错留下的
+			// pending 与长计时器要等超时才被回收，异步回调错误则完全丢失，调用方白等到时限。
+			const failWrite = (error: Error) => {
+				// 正常答复先到已删掉 pending 时这里让位：同一 id 只结算一次，不能把已完成的请求再拒一次。
+				if (!this.pending.delete(id)) return;
+				clearTimeout(timer);
+				reject(error);
+			};
 			this.pending.set(id, { resolve, reject, timer });
-			stdin.write(line);
+			try {
+				stdin.write(line, (error?: Error | null) => {
+					if (error) failWrite(error);
+				});
+			} catch (error) {
+				failWrite(error instanceof Error ? error : new Error(String(error)));
+			}
 		});
 	}
 

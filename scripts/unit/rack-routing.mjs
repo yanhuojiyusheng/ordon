@@ -828,3 +828,97 @@ await check("rack-routing：release-dir 被在途成员拒绝时把具体原因�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正常答复与失败只结算一次", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-write-"));
+	markManagedTempDir(dir);
+	const rack = new RackProcess("rack-write", dir);
+	// dispatch 只认 child.stdin，isUp 只读 exitCode/signalCode：用假 child 精确控制写入结局，
+	// 不必拉真进程去赌管道时序。
+	const fakeChild = (write) => ({ exitCode: null, signalCode: null, stdin: { write } });
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const created = [];
+	const cleared = [];
+	globalThis.setTimeout = (fn, ms, ...rest) => {
+		const timer = realSetTimeout(fn, ms, ...rest);
+		created.push(timer);
+		return timer;
+	};
+	globalThis.clearTimeout = (timer) => {
+		cleared.push(timer);
+		return realClearTimeout(timer);
+	};
+	try {
+		// 1) 同步抛错（流已销毁）：write 直接 throw，必须当场以原错误拒绝并撤销登记、清计时器。
+		const syncError = new Error("EPIPE (sync)");
+		created.length = 0;
+		cleared.length = 0;
+		rack.child = fakeChild(() => {
+			throw syncError;
+		});
+		const rejected = await rack.send({ type: "hello" }, 60_000).then(
+			() => null,
+			(error) => error,
+		);
+		assert(rejected === syncError, `同步写入错误必须原样拒绝：实际 ${rejected}`);
+		assert(rack.pending.size === 0, `同步写入失败后不得留下 pending：${rack.pending.size} 项`);
+		assert(
+			created.length > 0 && created.every((timer) => cleared.includes(timer)),
+			`同步写入失败必须清掉超时计时器：created=${created.length} cleared=${cleared.length}`,
+		);
+
+		// 2) 异步写入错误：从 write 回调送达的错误也必须立刻拒绝，不能白等到超时。
+		const asyncError = new Error("EPIPE (async)");
+		let asyncCallback;
+		rack.child = fakeChild((_line, cb) => {
+			asyncCallback = cb;
+		});
+		const writeError = rack.send({ type: "hello" }, 60_000);
+		asyncCallback(asyncError);
+		const asyncRejected = await writeError.then(
+			() => null,
+			(error) => error,
+		);
+		assert(asyncRejected === asyncError, `异步写入错误必须原样拒绝：实际 ${asyncRejected}`);
+		assert(rack.pending.size === 0, `异步写入错误后不得留下 pending：${rack.pending.size} 项`);
+
+		// 3) 正常答复先到：迟到/重复的写失败回调不得把已成功请求再拒一次。
+		let lateCallback;
+		rack.child = fakeChild((_line, cb) => {
+			lateCallback = cb;
+		});
+		const okPending = rack.send({ type: "hello" }, 60_000);
+		const okId = [...rack.pending.keys()][0];
+		rack.handleLine(JSON.stringify({ id: okId, type: "reply", ok: true, data: { pid: 7 } }));
+		assert((await okPending).pid === 7, "正常 reply 帧必须先结算成功");
+		lateCallback(new Error("late EPIPE"));
+		await sleep(10);
+		assert(rack.pending.size === 0, `迟到的写失败回调不得重建 pending：${rack.pending.size} 项`);
+
+		// 4) 并发请求：只清失败的那一项，另一项照常收答复。
+		const callbacks = new Map();
+		rack.child = fakeChild((line, cb) => {
+			callbacks.set(JSON.parse(line).id, cb);
+		});
+		const first = rack.send({ type: "hello" }, 60_000);
+		const second = rack.send({ type: "hello" }, 60_000);
+		const ids = [...rack.pending.keys()];
+		assert(ids.length === 2, `两个在途请求都应在册：${ids.length}`);
+		callbacks.get(ids[0])(new Error("first EPIPE"));
+		const firstError = await first.then(
+			() => null,
+			(error) => error,
+		);
+		assert(firstError?.message === "first EPIPE", `第一项应以自身写入错误拒绝：${firstError?.message}`);
+		assert(rack.pending.size === 1, `并发请求只清失败的那一项：${rack.pending.size} 项`);
+		rack.handleLine(JSON.stringify({ id: ids[1], type: "reply", ok: true, data: { pid: 8 } }));
+		assert((await second).pid === 8, "未失败的另一项应照常结算");
+	} finally {
+		rack.child = undefined;
+		rack.disposed = true;
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
