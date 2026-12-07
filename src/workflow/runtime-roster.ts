@@ -468,6 +468,11 @@ export class RosterController {
 			if (moved.length === 0) {
 				return { ok: true, message: "所选成员已在目标归属中，无需调整。", moved: [] };
 			}
+			// 调动已落盘：把该成员仍在跑（或已交卷待结单）的用量桶迁到新部门。
+			// 桶的 `meta.department` 是任务激活时的快照，不迁移会让结单写进 metrics.jsonl 的消耗记到旧部门。
+			for (const name of moved) {
+				this.host.usageTracker.reassignDepartment(name, this.host.team.members[name]?.department ?? "");
+			}
 			for (const vacated of vacatedManagers) {
 				this.host.handoverWaitBarrier(vacated.manager, vacated.department);
 				this.drainManagerFollowUpsToHandover(vacated.manager, vacated.department);

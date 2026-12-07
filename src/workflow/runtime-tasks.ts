@@ -3873,7 +3873,7 @@ export class TaskController {
 						member: target,
 						codename: this.host.codenameOf(target),
 						role: input.memberRole,
-						department: input.memberDepartment,
+						department: this.host.team.members[target]?.department ?? input.memberDepartment,
 						status: res.metricStatus,
 						startedAt,
 						finishedAt,

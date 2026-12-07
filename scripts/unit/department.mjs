@@ -2283,3 +2283,37 @@ await check("Boss 直属指挥门禁与空缺自动展开：拦截绕过在任�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("用量归集：成员任务执行中调离部门，结单指标不再归到旧部门", async () => {
+	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = await import("./lib/context.mjs");
+	const { dir, paths } = freshProject("usage-dept-move");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "乙一", role: "worker", department: "eng" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.start();
+	try {
+		// 真实时序：任务激活时用量桶按旧部门 eng 快照；执行中成员被调为直属（部门 ""），结单必须按新归属记账。
+		runtime.pool.say = async () => {};
+		runtime.pool.runTask = async () => {
+			const moved = await runtime.moveMembers("", ["w1"]);
+			assert(moved.ok && moved.moved?.includes("w1"), `执行中调动应成功：${JSON.stringify(moved)}`);
+			for (const handler of runtime.pool.eventHandlers) {
+				handler("w1", {
+					kind: "usage",
+					generation: 1,
+					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 },
+					cost: 0.001,
+				});
+			}
+			return { status: "done", text: "完工" };
+		};
+		await runtime.executeTask("t-usage-move", "w1", "测归集", `${paths.reports}/t-usage-move.md`);
+		const rec = runtime.taskMetrics().find((m) => m.taskId === "t-usage-move");
+		assert(rec, `应写入指标：${JSON.stringify(runtime.taskMetrics())}`);
+		assert(rec.department === "", `调为直属后结单指标应归直属（旧部门 eng 的桶必须已迁移）：${JSON.stringify(rec)}`);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
