@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { createServer } from "node:http";
 import {
 	LiveContext,
 	ROLE_TOOLS,
@@ -6591,21 +6591,113 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 	assert(!auto.isError && emitted.length === 2 && emitted[1].taskId === "t-own-1", `未指定且唯一活跃单仍自动绑定：${JSON.stringify(auto)}`);
 });
 /**
- * 真池覆盖只在确实有模型凭据时跑：有 auth.json 内容或任一 *_API_KEY 即视为可用。
- * 缺失时由用例显式 skip（计入汇总的「跳过」），绝不让一个环境依赖把整域拖中止。
+ * 真池覆盖的模型桩：本地 openai-completions 端点 + 隔离的 agentDir（models.json/settings.json）。
+ * 不读真实 auth.json、也不看环境里有哪些 *_API_KEY：成员 rack 子进程只认这个临时目录，
+ * 因此离线或仅有无关凭据的环境不会再假红，且不引入任何外部服务依赖。
  */
-function hasModelCredentials() {
+async function withStubModelAgentDir(fn, inject = {}) {
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	let agentDir;
+	let server;
+	let envApplied = false;
+	const requests = [];
 	try {
-		const authFile = join(getAgentDir(), "auth.json");
-		if (existsSync(authFile)) {
-			const auth = JSON.parse(readFileSync(authFile, "utf8") ?? "{}");
-			if (auth && Object.keys(auth).length > 0) return true;
+		agentDir = mkdtempSync(join(inject.agentDirParent ?? tmpdir(), "steward-stub-agent-"));
+		server = createServer((req, res) => {
+			// 只记次数（不读请求体，更不回显任何凭据），让真 rack 的投递闭环即可。
+			requests.push(req.url ?? "");
+			const frame = (delta, finish) =>
+				`data: ${JSON.stringify({
+					id: "rpc-dedupe-stub",
+					object: "chat.completion.chunk",
+					model: "rpc-dedupe-stub",
+					choices: [{ index: 0, delta, finish_reason: finish }],
+				})}\n\n`;
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			res.end(frame({ role: "assistant", content: "桩已收到" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+		});
+		await new Promise((resolve, reject) => {
+			// 监听失败要保留原始错误并让 finally 清理目录；成功后立即摘掉这个一次性监听，
+			// 不把它变成 server 上常驻的 error 处理器。
+			const onListenError = (error) => {
+				server.off("error", onListenError);
+				reject(error);
+			};
+			server.once("error", onListenError);
+			server.listen(inject.listenPort ?? 0, "127.0.0.1", () => {
+				server.off("error", onListenError);
+				resolve();
+			});
+		});
+		// 可确定的写失败注入（仅测试传入）：在对应写之前抛，验证两处失败都走同一清理路径。
+		if (inject.failWrite === "models") throw new Error("injected stub write failure: models");
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					stub: {
+						baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+						api: "openai-completions",
+						apiKey: "test",
+						models: [{ id: "rpc-dedupe-stub" }],
+					},
+				},
+			}),
+		);
+		if (inject.failWrite === "settings") throw new Error("injected stub write failure: settings");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "rpc-dedupe-stub" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		envApplied = true;
+		return await fn(agentDir, requests);
+	} finally {
+		if (envApplied) {
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 		}
-	} catch {
-		// 读不到/格式不认识就当没有，走 skip；真链路覆盖缺失要显性可见。
+		if (server) {
+			server.closeAllConnections?.();
+			// listen 失败时 server 还没打开，close 的回调会带 ERR_SERVER_NOT_RUNNING；
+			// 用回调形式等它走完，绝不让清理本身抛出而盖住原始失败。
+			await new Promise((resolve) => server.close(() => resolve()));
+		}
+		if (agentDir) rmSync(agentDir, { recursive: true, force: true });
 	}
-	return Object.keys(process.env).some((key) => key.endsWith("_API_KEY") && process.env[key] !== "");
 }
+
+// 资源取得失败也必须退出干净：监听失败、models/settings 两处写失败都要保留原错、
+// 关掉已经打开的 server、删掉临时目录并还原环境；这里用可确定的注入覆盖三条路径。
+await check("task-model/模型桩资源失败：listen 与两处写入失败均退出、无残留、环境还原", async () => {
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	// 本用例独占父目录：只检查自己创建的临时目录，异进程并行的同名前缀不会造成假红/掩盖泄漏。
+	const parentDir = mkdtempSync(join(tmpdir(), "steward-stub-resource-"));
+	const blocker = createServer(() => {});
+	await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+	const occupiedPort = blocker.address().port;
+	const failureOf = async (inject) => {
+		try {
+			await withStubModelAgentDir(async () => {}, { agentDirParent: parentDir, ...inject });
+			return null;
+		} catch (error) {
+			return error;
+		}
+	};
+	try {
+		const listenError = await failureOf({ listenPort: occupiedPort });
+		const modelsError = await failureOf({ failWrite: "models" });
+		const settingsError = await failureOf({ failWrite: "settings" });
+		assert(listenError?.code === "EADDRINUSE", `监听失败必须保留原错：${listenError?.message}`);
+		assert(modelsError?.message.includes("injected stub write failure: models"), `models.json 写失败必须保留原错：${modelsError?.message}`);
+		assert(
+			settingsError?.message.includes("injected stub write failure: settings"),
+			`settings.json 写失败必须保留原错：${settingsError?.message}`,
+		);
+	} finally {
+		await new Promise((resolve) => blocker.close(resolve));
+	}
+	assert(readdirSync(parentDir).length === 0, `失败路径不得在独占父目录里残留临时 agentDir：${readdirSync(parentDir).join(",")}`);
+	assert(process.env.PI_CODING_AGENT_DIR === saved, `失败路径必须还原 PI_CODING_AGENT_DIR：${process.env.PI_CODING_AGENT_DIR}`);
+	rmSync(parentDir, { recursive: true, force: true });
+});
 
 // 超时重试重复投递：rack 成员 RPC 的同一操作在重投后只能落盘/投递一次。三层共用同一入口
 // `handleMemberRpc`：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次；
@@ -6671,49 +6763,58 @@ await check("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不
 	}
 });
 
-// 有模型凭据时再补一遍真池覆盖：假池保证了去重判据，真池保证判据能挂到真实投递上。
-await check("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（需模型凭据）", async () => {
-	if (!hasModelCredentials()) skip("本机没有模型凭据（auth.json 为空且无 *_API_KEY），真池链路覆盖跳过");
-	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
-	const gate = Promise.withResolvers();
-	let gateOpen = false;
-	try {
-		buildSampleTeam(dir);
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} });
-		const inserted = [];
-		const realInsert = runtime.pool.insert.bind(runtime.pool);
-		runtime.pool.insert = (...args) => {
-			inserted.push(args);
-			return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
-		};
-		const flush = async () => {
-			for (let i = 0; i < 8; i += 1) await Promise.resolve();
-		};
+// 真池覆盖：成员 rack 走本地模型桩（隔离 agentDir），不依赖本机真实凭据，也不因无关 *_API_KEY 假红。
+await check("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（本地模型桩）", async () => {
+	await withStubModelAgentDir(async (_agentDir, requests) => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
+		const gate = Promise.withResolvers();
+		let gateOpen = false;
+		let runtime;
+		try {
+			buildSampleTeam(dir);
+			runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} });
+			const inserted = [];
+			const realInsert = runtime.pool.insert.bind(runtime.pool);
+			runtime.pool.insert = (...args) => {
+				inserted.push(args);
+				return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
+			};
+			const flush = async () => {
+				for (let i = 0; i < 8; i += 1) await Promise.resolve();
+			};
 
-		const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
-		const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
-		await flush();
-		const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
-		await flush();
-		assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
-		gateOpen = true;
-		gate.resolve();
-		const [first, second] = await Promise.all([talkFirst, talkSecond]);
-		assert(first.ok && second.ok, `真池两路都应以成功回执放行：${first.text} / ${second.text}`);
-		assert(second.text === first.text, `真池在途合并应回放同一回执：${first.text} / ${second.text}`);
-		assert(inserted.length === 1, `真池同形在途重试只能投递一次：${inserted.length}`);
+			const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
+			const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
+			await flush();
+			const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
+			await flush();
+			assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
+			gateOpen = true;
+			gate.resolve();
+			const [first, second] = await Promise.all([talkFirst, talkSecond]);
+			assert(first.ok && second.ok, `真池两路都应以成功回执放行：${first.text} / ${second.text}`);
+			assert(second.text === first.text, `真池在途合并应回放同一回执：${first.text} / ${second.text}`);
+			assert(inserted.length === 1, `真池同形在途重试只能投递一次：${inserted.length}`);
 
-		const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
-		assert(talkThird.ok, `真池完成后同形新请求应正常执行：${talkThird.text}`);
-		assert(inserted.length === 2, `真池完成后同形新请求必须再次投递：${inserted.length}`);
-		assert(String(inserted[1][1]).includes("换号重试只投递一次"), `真池第二次投递应带原始文本：${String(inserted[1][1])}`);
-		runtime.stopAndWait?.();
-		runtime.stop();
-	} finally {
-		gateOpen = true;
-		gate.resolve();
-		rmSync(dir, { recursive: true, force: true });
-	}
+			const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
+			assert(talkThird.ok, `真池完成后同形新请求应正常执行：${talkThird.text}`);
+			assert(inserted.length === 2, `真池完成后同形新请求必须再次投递：${inserted.length}`);
+			assert(String(inserted[1][1]).includes("换号重试只投递一次"), `真池第二次投递应带原始文本：${String(inserted[1][1])}`);
+			// 桩必须真收到模型请求，才证明覆盖走的是完整 rack 会话，而不是被内层短路。
+			// insert 只保证消息进了 rack 队列，模型回合异步启动，因此有界等一小会再断言。
+			const waitStartedAt = Date.now();
+			while (requests.length === 0 && Date.now() - waitStartedAt < 15_000) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			assert(requests.length > 0, `本地模型桩必须收到真实模型请求：${requests.length}`);
+		} finally {
+			gateOpen = true;
+			gate.resolve();
+			await runtime?.stopAndWait?.();
+			runtime?.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 await check("task-model/delegate-empty-hire：空 hire 数组不得静默退回建单", async () => {

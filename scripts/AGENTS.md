@@ -14,4 +14,5 @@
 
 - **新增单测必登记**：在 `scripts/unit/` 新增测试域文件时，必须同步登记到 [unit.mjs](unit.mjs) 的 `SUITE_WEIGHTS`；所有 `check(...)` 必须真实 `await`，否则末尾全覆盖校验或 `registered === executed` 对账会直接失败。
 - **禁止伪报通过**：受限环境（如缺失 `bwrap`、root 用户或非 POSIX 平台）无法验证的用例必须显式记为 `SKIP`，严禁静默返回 `PASS`。
+- **模型凭据不得猜**：需要真 rack 模型回合的用例优先用本地模型桩（临时 `PI_CODING_AGENT_DIR` + `models.json`/`settings.json` 指向本地 openai-completions 端点），不要把「环境里有任意 `*_API_KEY`」当成所选模型可用；也不得读取或回显真实凭据值。
 - **更新契约同步门禁**：修改 `e2e-tui.py` 断言数、提示词模板、工具 `model-only` 清单或 `AGENTS.md`/`README.md` 关键口径时，须同步维护 [check-docs.mjs](check-docs.mjs) 并确保 `pnpm check` 全绿。
