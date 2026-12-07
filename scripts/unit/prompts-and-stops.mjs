@@ -499,3 +499,19 @@ await check("Persona：rename 失败只清本次独占的 tmp，占位目标与�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("回执摘要：失败回执与长答复都把「详见」后缀算进 600 上限，主文本与后缀仍可读", async () => {
+	const { summarizeReceipt } = await load("workflow/report.js");
+	const reportFileName = "t-report-limit.md";
+	const error = `E${"x".repeat(620)}`;
+	const failure = summarizeReceipt("", error, "t-error-limit", reportFileName, 600);
+	assert(failure.length <= 600, `失败回执不得超过 600，实际 ${failure.length}`);
+	assert(failure.includes("详见") && failure.includes(reportFileName), `失败回执必须保留详见后缀：${failure}`);
+	assert(failure.startsWith(`[task t-error-limit failed] E`), `失败回执必须保留主文本开头：${failure}`);
+
+	const longReply = `结论：${"正文".repeat(305)}`;
+	const long = summarizeReceipt(longReply, undefined, "t-long-limit", reportFileName, 600);
+	assert(long.length <= 600, `长答复回执不得超过 600，实际 ${long.length}`);
+	assert(long.includes("已摘要") && long.includes(reportFileName), `长答复回执必须保留详见后缀：${long}`);
+	assert(long.startsWith("结论：正文"), `长答复回执必须保留主文本开头：${long}`);
+});
