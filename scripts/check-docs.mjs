@@ -497,7 +497,47 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const costAgents = read("src/tui/cost/AGENTS.md");
 	assert(costAgents.includes("中文代号") && costAgents.includes("6 个页签"), "src/tui/cost/AGENTS.md 要说明 6 页签与中文代号显示口径");
 	const viewDoc = read("docs/VIEW.md");
-	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("执行计划") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板、p 执行计划与 timeline.jsonl 持久化");
+	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板、p 计划页签与 timeline.jsonl 持久化");
+});
+
+// 视图文档门禁只核对现有键位表与 README 计划入口：避免全文泛词禁用误伤
+//「派活关系 / 等待关系」等正常表述，也不把文档检查绑到生产代码的具体语法。
+check("view：任务面板四页签键位表与 README 计划入口一致", () => {
+	const viewDoc = read("docs/VIEW.md");
+	const tabs = ["任务树", "等待树", "计划", "历史树"];
+	const rows = viewDoc.split("\n").filter((line) => line.trimStart().startsWith("| `"));
+	const row = (key) => rows.find((line) => line.trimStart().startsWith(`| \`${key}\` |`));
+	const violations = [];
+	const kRow = row("k");
+	if (!kRow) violations.push("缺少 `k` 任务面板行");
+	else
+		for (let i = 0; i < tabs.length; i += 1) {
+			const cell = `\`${i + 1}\` ${tabs[i]}`;
+			if (!kRow.includes(cell)) violations.push(`k 行缺少 ${cell}`);
+		}
+	const allRow = row("1`～`4");
+	if (!allRow) violations.push("缺少 `1`～`4` 页签直达行");
+	else for (const tab of tabs) if (!allRow.includes(tab)) violations.push(`1～4 行缺少 ${tab}`);
+	const arrowsRow = row("←` / `→");
+	if (!arrowsRow) violations.push("缺少 `←` / `→` 行");
+	else {
+		if (!arrowsRow.includes("四页签")) violations.push("←/→ 行未写四页签");
+		for (const tab of tabs) if (!arrowsRow.includes(tab)) violations.push(`←/→ 行缺少 ${tab}`);
+	}
+	const pRow = row("p");
+	if (!pRow || !pRow.includes("[3] 计划")) violations.push("p 行未指向 [3] 计划");
+	if (rows.some((line) => line.trimStart().startsWith("| `空格` |")))
+		violations.push("键位表不得再列已删除的空格关系连线");
+	assert(violations.length === 0, `docs/VIEW.md 键位表与四页签契约不符：${violations.join("；")}`);
+
+	const planLines = readme
+		.split("\n")
+		.filter((line) => line.includes("/steward plan") || (line.includes("/steward view") && line.includes("`p`")));
+	assert(planLines.length > 0, "README 应保留 plan 入口说明");
+	for (const line of planLines) {
+		assert(!line.includes("[2] 执行计划") && !line.includes("「执行计划」页签"), `README 计划入口不能残留旧页签：${line}`);
+		assert(line.includes("[3] 计划"), `README 计划入口应指向 [3] 计划：${line}`);
+	}
 });
 
 // 结案表要被 README 指到，否则没人知道它在。

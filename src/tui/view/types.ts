@@ -209,7 +209,7 @@ export interface ViewSnapshot {
 	transitions: Record<string, CardTransition>;
 	/** 当前处于等待态的节点到被等待目标的依赖连线。 */
 	waitingLinks: ViewLink[];
-	/** 当前未结单任务的派发关系连线（派活人 → 执行人）。 */
+	/** 当前未结单任务的派发关系数据（派活人 → 执行人；主视图当前不叠加绘制）。 */
 	assignLinks: ViewLink[];
 	/** 当前在途与待验收任务明细（按优先级与时间排序）。 */
 	tasks: ViewTaskItem[];
