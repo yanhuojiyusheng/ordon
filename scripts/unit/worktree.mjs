@@ -165,6 +165,7 @@ await check("worktree：零提交与未知状态必须给中性回执，不能�
 		assert(netZero.ok, `净零树 squash 应成功：${JSON.stringify(netZero)}`);
 		assert(netZero.newCommit === false, `净零树不能猜成有新提交：${JSON.stringify(netZero)}`);
 		assert(netZero.commit === mainHead, `净零树回执 HEAD 应未变：${JSON.stringify(netZero)}`);
+		assert(netZero.unmergedCommits === 2, `净零树合并后分支仍应留下 2 个未合入提交：${JSON.stringify(netZero)}`);
 		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "净零树合并不得移动 HEAD");
 		const cleanedNetZero = wt.removeWorktree(netZeroRecord);
 		assert(cleanedNetZero.ok, `清理应成功：${JSON.stringify(cleanedNetZero)}`);
@@ -175,6 +176,7 @@ await check("worktree：零提交与未知状态必须给中性回执，不能�
 		assert(noFf.ok, `已是祖先时 no-ff 应成功：${JSON.stringify(noFf)}`);
 		assert(noFf.newCommit === false, `已是祖先的 no-ff 必须报 newCommit:false：${JSON.stringify(noFf)}`);
 		assert(noFf.commit === mainHead, `回执 HEAD 应保持主分支 HEAD：${JSON.stringify(noFf)}`);
+		assert(noFf.unmergedCommits === 0, `已是祖先时独有提交数应为 0：${JSON.stringify(noFf)}`);
 		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "已祖先时 no-ff 不得移动 HEAD");
 		const cleanedNoFf = wt.removeWorktree(noFfRecord);
 		assert(cleanedNoFf.ok, `清理应成功：${JSON.stringify(cleanedNoFf)}`);
@@ -252,6 +254,87 @@ await check("worktree：零提交与未知状态必须给中性回执，不能�
 		assert(real.message.includes("已合并回 main（"), `真新增提交保留原回执：${real.message}`);
 		assert(!real.message.includes("本次没有创建新提交"), `真提交不能再说没创建：${real.message}`);
 		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() !== mainHead, "真提交应移动 HEAD");
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：零提交 squash 的独有历史从正常 merge 入口留存，空分支/已祖先/未知 OID 照常清理", async () => {
+	const dir = freshRepo("wt-squash-history");
+	let runtime;
+	try {
+		writeFileSync(join(dir, ".gitignore"), "dist/\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-m", "ignore rules"], false);
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
+
+		// 1) 空提交：squash 零暂存差异但仍留独有历史 → 保留现场并解释依据与下一步。
+		const empty = wt.createWorktree({ root: dir, taskId: "t-squash-empty" });
+		wt.git(empty.path, ["commit", "--allow-empty", "-m", "empty work"], false);
+		const emptyReceipt = runtime.mergeWorktree("t-squash-empty");
+		assert(emptyReceipt.ok, `合并本身应成功：${emptyReceipt.message}`);
+		assert(emptyReceipt.message.includes("本次没有创建新提交") && emptyReceipt.message.includes(mainHead), `零提交回执：${emptyReceipt.message}`);
+		assert(emptyReceipt.message.includes("1 个提交不在 main 里"), `必须解释保留依据：${emptyReceipt.message}`);
+		assert(emptyReceipt.message.includes('no-ff') && emptyReceipt.message.includes("force: true"), `必须给出 no-ff/force 两条下一步：${emptyReceipt.message}`);
+		assert(!emptyReceipt.message.includes("已合并回"), `不得把旧 HEAD 当成新提交：${emptyReceipt.message}`);
+		assert(!emptyReceipt.message.includes("worktree 与分支已清理") && existsSync(empty.path), `独有历史必须保留现场：${emptyReceipt.message}`);
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${empty.branch}`]).ok, "保留现场时分支也必须留着");
+		assert(!runtime.discardWorktree("t-squash-empty").ok && existsSync(empty.path), "非 force drop 不得删保留的独有历史");
+
+		// 2) 净零树从正常入口：保留现场；改用 no-ff 后历史真进基线并正常清理。
+		const net = wt.createWorktree({ root: dir, taskId: "t-squash-net" });
+		writeFileSync(join(net.path, "tmp.txt"), "temp\n");
+		wt.git(net.path, ["add", "tmp.txt"], false);
+		wt.git(net.path, ["commit", "-m", "add temp"], false);
+		rmSync(join(net.path, "tmp.txt"));
+		wt.git(net.path, ["add", "-A"], false);
+		wt.git(net.path, ["commit", "-m", "remove temp"], false);
+		assert(wt.git(net.path, ["diff", "--quiet", net.baseCommit, "HEAD"]).ok, "前置：净零树与基线完全一致");
+		const netReceipt = runtime.mergeWorktree("t-squash-net");
+		assert(netReceipt.ok && netReceipt.message.includes("2 个提交不在 main 里"), `净零树必须点名 2 个独有提交：${netReceipt.message}`);
+		assert(existsSync(net.path), "净零树的独有历史不得被静默删掉");
+		const netNoFf = runtime.mergeWorktree("t-squash-net", { strategy: "no-ff" });
+		assert(netNoFf.ok && netNoFf.message.includes("已合并回 main（"), `no-ff 应真实带入历史：${netNoFf.message}`);
+		assert(!existsSync(net.path) && netNoFf.message.includes("worktree 与分支已清理"), "no-ff 合入后正常清理");
+		const history = wt.git(dir, ["log", "--format=%s", `${mainHead}..HEAD`]).stdout;
+		assert(history.includes("add temp") && history.includes("remove temp"), `no-ff 后净零历史必须在基线里：${history}`);
+
+		// 3) 空分支：没有任何独有提交 → 照常清理，不因新保护一律留存。
+		const clean = wt.createWorktree({ root: dir, taskId: "t-squash-empty-branch" });
+		const cleanReceipt = runtime.mergeWorktree("t-squash-empty-branch");
+		assert(cleanReceipt.ok && cleanReceipt.message.includes("worktree 与分支已清理"), `空分支应正常清理：${cleanReceipt.message}`);
+		assert(!existsSync(clean.path), "空分支清理应真的发生");
+
+		// 4) 真实 squash 有新提交 → 按原约定报「已合并回」并清理。
+		const real = wt.createWorktree({ root: dir, taskId: "t-squash-real" });
+		writeFileSync(join(real.path, "README.md"), "真 squash 交付\n");
+		const realReceipt = runtime.mergeWorktree("t-squash-real");
+		assert(realReceipt.ok && realReceipt.message.includes("已合并回 main（"), `真实 squash 保持原回执：${realReceipt.message}`);
+		assert(!existsSync(real.path), "真实 squash 后正常清理");
+
+		// 5) 已先前 squash 集成过、又留着被忽略交付物：取回后重试不假称历史已合，给出 no-ff/force 收尾。
+		const prior = wt.createWorktree({ root: dir, taskId: "t-squash-prior" });
+		writeFileSync(join(prior.path, "README.md"), "第一次 squash\n");
+		wt.git(prior.path, ["add", "README.md"], false);
+		wt.git(prior.path, ["commit", "-m", "prior squash work"], false);
+		mkdirSync(join(prior.path, "dist"), { recursive: true });
+		writeFileSync(join(prior.path, "dist/report.txt"), "交付报告\n");
+		const priorReceipt = runtime.mergeWorktree("t-squash-prior");
+		assert(priorReceipt.ok && priorReceipt.message.includes("已合并回 main（"), `真实 squash 仍应成功：${priorReceipt.message}`);
+		assert(priorReceipt.message.includes("移走需保留的文件后可重试 merge") && priorReceipt.message.includes('no-ff') && priorReceipt.message.includes("force: true"), `保留交付物回执要精确交代收尾：${priorReceipt.message}`);
+		assert(existsSync(prior.path) && !existsSync(join(dir, "dist/report.txt")), "交付物现场应保留");
+		rmSync(join(prior.path, "dist"), { recursive: true, force: true });
+		const priorRetry = runtime.mergeWorktree("t-squash-prior");
+		assert(priorRetry.ok, `重试 merge 应成功：${priorRetry.message}`);
+		assert(priorRetry.message.includes("本次没有创建新提交") && priorRetry.message.includes("不能证明该分支历史已合入"), `重试不得假称历史已合：${priorRetry.message}`);
+		assert(priorRetry.message.includes('no-ff') && priorRetry.message.includes("force: true"), `重试要给可执行收尾：${priorRetry.message}`);
+		assert(existsSync(prior.path), "已先前 squash 的独有历史仍要保留，等显式 no-ff 或 force");
+		const priorNoFf = runtime.mergeWorktree("t-squash-prior", { strategy: "no-ff" });
+		assert(priorNoFf.ok && !existsSync(prior.path) && priorNoFf.message.includes("worktree 与分支已清理"), `no-ff 收尾应成功：${priorNoFf.message}`);
+		const priorHistory = wt.git(dir, ["log", "--format=%s", "HEAD"]).stdout;
+		assert(priorHistory.includes("prior squash work"), "no-ff 后该分支历史必须真实进入基线");
 	} finally {
 		runtime?.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -2928,6 +3011,7 @@ await check("worktree：只有被忽略的交付物、没有 tracked 改动时�
 		assert(receipt.message.includes("dist/report.txt") && receipt.message.includes("run.log"), `回执要点名两份交付物：${receipt.message}`);
 		assert(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`);
 		assert(!receipt.message.includes("worktree 与分支已清理"), `此时不能清理：${receipt.message}`);
+		assert(receipt.message.includes("移走需保留的文件后可重试 merge") && receipt.message.includes('no-ff') && receipt.message.includes("force: true"), `保留现场回执要给出可执行的收尾：${receipt.message}`);
 		assert(readFileSync(join(record.path, "dist/report.txt"), "utf8") === "只交报告\n", "交付物必须仍可读取");
 		assert(!existsSync(join(dir, "dist/report.txt")) && !existsSync(join(dir, "run.log")), "被忽略文件不该出现在主目录");
 
@@ -3115,16 +3199,25 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 	writeFileSync(join(wtCommitted.path, "README.md"), "committed change\n");
 	wt.git(wtCommitted.path, ["add", "README.md"], false);
 	wt.git(wtCommitted.path, ["commit", "-m", "work commit"], false);
-	// 3) 未提交脏改动 worktree → 有效，必须保留
+	// 2b) 只有空提交（树未变）的 worktree → 仍有独有提交，必须保留
+	const wtEmptyCommit = wt.createWorktree({ root: dir, taskId: "t-empty-commit", owner: "w1", department: "core" });
+	wt.git(wtEmptyCommit.path, ["commit", "--allow-empty", "-m", "empty work"], false);
 	const wtDirty = wt.createWorktree({ root: dir, taskId: "t-dirty", owner: "w2", department: "core" });
 	writeFileSync(join(wtDirty.path, "dirty.txt"), "uncommitted\n");
-	// 4) 已合入但目录残留的 worktree → 无效，应被清理
+	// 4) 已合入（no-ff 真实祖先）但目录残留的 worktree → 无效，应被清理
 	const wtMerged = wt.createWorktree({ root: dir, taskId: "t-merged", owner: "w2", department: "core" });
 	writeFileSync(join(wtMerged.path, "merged.txt"), "merged work\n");
 	wt.git(wtMerged.path, ["add", "merged.txt"], false);
 	wt.git(wtMerged.path, ["commit", "-m", "merged work"], false);
-	const mergedRes = wt.mergeWorktree(wtMerged);
+	const mergedRes = wt.mergeWorktree(wtMerged, { strategy: "no-ff" });
 	assert(mergedRes.ok, `前置 merge 应成功：${JSON.stringify(mergedRes)}`);
+	// 4b) squash 集成过、但提交不是基线祖先：没有可证实的提交关系，只能保守保留（不得凭树内容相同判无效）
+	const wtSquashed = wt.createWorktree({ root: dir, taskId: "t-squash-merged", owner: "w1", department: "core" });
+	writeFileSync(join(wtSquashed.path, "squashed.txt"), "squashed work\n");
+	wt.git(wtSquashed.path, ["add", "squashed.txt"], false);
+	wt.git(wtSquashed.path, ["commit", "-m", "squashed work"], false);
+	const squashedRes = wt.mergeWorktree(wtSquashed);
+	assert(squashedRes.ok && squashedRes.newCommit === true, `前置 squash merge 应成功：${JSON.stringify(squashedRes)}`);
 	// 5) 在途任务 worktree → 即使暂无改动也仍在跑，必须保留
 	const wtActive = wt.createWorktree({ root: dir, taskId: "t-inflight", owner: "w1", department: "core" });
 	writeFileSync(
@@ -3145,9 +3238,10 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 			}],
 		}),
 	);
-	// 6) 一条已合入孤儿 steward/* 分支 + 一条未合入孤儿 steward/* 分支
+	// 6) 一条已合入孤儿 steward/* 分支 + 一条未合入孤儿 steward/* 分支 + 一条只有 squash 记录（非祖先）的孤儿分支
 	wt.git(dir, ["branch", "steward/orphan-merged", "HEAD"], false);
 	wt.git(dir, ["branch", "steward/orphan-unmerged", wtCommitted.branch], false);
+	wt.git(dir, ["branch", "steward/orphan-squash", wtSquashed.branch], false);
 	// 7) 隔离目录被异常删除、但未合入提交还在分支上：索引必须保留，分支不得被清
 	const wtGone = wt.createWorktree({ root: dir, taskId: "t-gone", owner: "w2", department: "core" });
 	writeFileSync(join(wtGone.path, "gone.txt"), "unmerged work\n");
@@ -3168,15 +3262,23 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 		assert(wt.inspectWorktreeValidity(wtCommitted).valid === true, "有未合入提交的 worktree 应判有效");
 		assert(wt.inspectWorktreeValidity(wtDirty).valid === true, "有未提交改动的 worktree 应判有效");
 		assert(wt.inspectWorktreeValidity(wtMerged).valid === false, "已合入无残留改动的 worktree 应判无效");
+		// squash 集成后分支提交不是基线祖先：没有可证实的提交关系，只能保守保留；旧记录缺 base 时回退 baseCommit。
+		assert(wt.inspectWorktreeValidity(wtSquashed).valid === true && wt.inspectWorktreeValidity(wtSquashed).reason.includes("未合入"), `squash 集成的分支不得凭树内容相同判无效：${JSON.stringify(wt.inspectWorktreeValidity(wtSquashed))}`);
+		assert(wt.inspectWorktreeValidity({ ...wtSquashed, base: undefined }).valid === true, "旧记录缺基线名时应回退 baseCommit 判据并保留");
+		assert(wt.inspectWorktreeValidity(wtEmptyCommit).valid === true && wt.inspectWorktreeValidity(wtEmptyCommit).reason.includes("1 个未合入"), `空提交也是独有历史：${JSON.stringify(wt.inspectWorktreeValidity(wtEmptyCommit))}`);
+		assert(!runtime.discardWorktree("t-squash-merged").ok && existsSync(wtSquashed.path), "非 force drop 不得删 squash 集成的独有历史");
 
 		const pruned = runtime.pruneWorktrees({ pruneOrphanBranches: true });
 		assert(pruned.ok, `prune 应成功：${pruned.message}`);
 		assert(pruned.prunedIds.includes("t-empty") && pruned.prunedIds.includes("t-merged"), `应清理空与已合入 worktree：${JSON.stringify(pruned)}`);
 		assert(!pruned.prunedIds.includes("t-unmerged") && !pruned.prunedIds.includes("t-dirty") && !pruned.prunedIds.includes("t-inflight"), "有效与在途 worktree 不得被清理");
+		assert(!pruned.prunedIds.includes("t-squash-merged") && existsSync(wtSquashed.path), "prune 不得凭树内容相同删掉 squash 集成的独有历史");
+		assert(!pruned.prunedIds.includes("t-empty-commit") && existsSync(wtEmptyCommit.path), "prune 不得删掉空提交留下的独有历史");
 		assert(!existsSync(wtEmpty.path) && !existsSync(wtMerged.path), "已清理 worktree 目录应消失");
 		assert(existsSync(wtCommitted.path) && existsSync(wtDirty.path) && existsSync(wtActive.path), "被保留的 worktree 目录必须仍在");
 		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-merged"]).ok, "已合入孤儿 steward 分支应被清理");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-unmerged"]).ok, "未合入孤儿 steward 分支绝不能被删");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-squash"]).ok, "只有 squash 记录的孤儿分支不是祖先，不得回收");
 		assert(!pruned.prunedIds.includes("t-gone") && runtime.worktreeOf("t-gone"), "目录丢失但分支未合入的 worktree 索引不得被清理");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtGone.branch}`]).ok, "其未合入临时分支也必须保留");
 		assert(pruned.prunedIds.includes("t-gone-empty") && !runtime.worktreeOf("t-gone-empty"), `目录丢失的空 worktree 应连索引一起清掉：${JSON.stringify(pruned)}`);

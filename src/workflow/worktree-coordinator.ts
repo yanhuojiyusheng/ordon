@@ -743,6 +743,20 @@ export class WorktreeCoordinator {
 					: merged.newCommit === false
 						? `本次没有创建新提交（目标 HEAD ${merged.commit ?? "?"}），不能证明该分支历史已合入 ${record.base}`
 						: `无法确认本次是否创建新提交（目标 HEAD ${merged.commit ?? "未知"}）`;
+				// 零提交合并虽然「成功」，却不代表分支的独有历史进了基线：空提交、净零改动或手工 squash
+				// 都会让 squash 无暂存差异，而 `base..HEAD` 仍留着未合入提交。此时必须保留现场。
+				// no-ff 成功（含已是祖先）独有提交数为 0，会正常清理；OID 读不到的未知态按合入已成功的真实凭据清理。
+				const unmergedCommits = merged.unmergedCommits;
+				const keepsUnmergedHistory = merged.newCommit === false && (unmergedCommits === undefined || unmergedCommits > 0);
+				if (keepsUnmergedHistory) {
+					const basis = unmergedCommits === undefined
+						? "无法确认该分支是否仍有未合入提交（缺可信基线或查询失败），已保守保留"
+						: `该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里（squash 零提交不会带入这些独有历史），已保留`;
+					return {
+						ok: true,
+						message: `${mergeOutcome}。\n${basis}工作树与分支：${record.path}（分支 ${record.branch}）。\n下一步：要保留这段历史可改用 strategy: "no-ff" 合入；确认这些提交可废弃后再 drop 并传 force: true。`,
+					};
+				}
 				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
 				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
 					const detected = merged.ignoredOk === false
@@ -751,7 +765,7 @@ export class WorktreeCoordinator {
 					const listed = (merged.ignored ?? []).map((file) => `- ${file}`).join("\n");
 					return {
 						ok: true,
-						message: `${mergeOutcome}。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
+						message: `${mergeOutcome}。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若此前只做过 squash、该分支仍带未合入提交，重试会继续保留现场：要保历史改用 strategy: "no-ff"，确认可废弃再传 force: true。`,
 					};
 				}
 				const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
