@@ -260,7 +260,11 @@ export interface RuntimeHost {
 	onWarning(message: string): void;
 
 	// 跨子控制器协作入口（通过 runtime 转发，保持单测对 runtime 方法的 spy 依然生效）。
-	hire(inputs: HireInput[], applicant?: { name: string; generation: number; department: string }): Promise<HireResult>;
+	hire(
+		inputs: HireInput[],
+		applicant?: { name: string; generation: number; department: string },
+		options?: { notifyDirectSpan?: boolean },
+	): Promise<HireResult>;
 	fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }>;
 	createDepartment(
 		name: string,

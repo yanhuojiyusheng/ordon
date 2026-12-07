@@ -866,6 +866,125 @@ await check("hire 超员提醒：直属人数超过 5 人时提示建部门/子�
 	}
 });
 
+await check("hire 超 6 名直属下属：以 [from steward] 系统身份向 boss 与未达深度上限的部长投递划分部门提醒", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-hire-span-prompt-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "d1", codename: "甲一", role: "worker", department: "" },
+			{ name: "d2", codename: "甲二", role: "worker", department: "" },
+			{ name: "d3", codename: "甲三", role: "worker", department: "" },
+			{ name: "d4", codename: "甲四", role: "worker", department: "" },
+			{ name: "d5", codename: "甲五", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const bossDeliveries = [];
+		const memberInserts = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: (text, delivery) => {
+				bossDeliveries.push({ text, delivery });
+				return true;
+			},
+			onChange: () => {},
+		});
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async (target, text, _deliveryId, streaming) => {
+			memberInserts.push({ target, text, streaming });
+			return { disposition: "queued" };
+		};
+		try {
+			// 1) 正好 6 名直属：未超过 6 人，不发 [from steward] 系统提示词。
+			rt.setBossState("running");
+			const h6 = await rt.hire([{ name: "d6", codename: "甲六", role: "worker", department: "" }]);
+			assert(h6.ok && bossDeliveries.length === 0 && rt.steerBatcher.count("boss") === 0,
+				`直属 6 人未超过 6 人，不应注入系统建部提醒：${JSON.stringify(bossDeliveries)}`);
+
+			// 2) 第 7 名直属（>6）：boss running 时进入 steerBatcher，turn_end 冲刷为 [from steward] steer 提示词。
+			const h7 = await rt.hire([{ name: "d7", codename: "甲七", role: "worker", department: "" }]);
+			assert(h7.ok && rt.steerBatcher.count("boss") === 1,
+				`直属 7 人应进入 boss steerBatcher 待 turn_end 注入：count=${rt.steerBatcher.count("boss")}`);
+			assert(rt.flushSteers("boss") === true, "turn_end 应冲刷直属超 6 人系统提示词");
+			assert(
+				bossDeliveries.length === 1 &&
+				bossDeliveries[0].delivery === "steer" &&
+				bossDeliveries[0].text.startsWith("[from steward]\n") &&
+				bossDeliveries[0].text.includes("超过 6 人") &&
+				bossDeliveries[0].text.includes("最好将全部成员纳入对应部门") &&
+				bossDeliveries[0].text.includes("如非有必要才保留部分直属下属") &&
+				bossDeliveries[0].text.includes("甲七(d7, worker)"),
+				`boss 系统提示词内容或投递方式不符：${JSON.stringify(bossDeliveries[0])}`,
+			);
+
+			// 3) 显式 notifyDirectSpan: false（模拟手工 /steward hire CLI）不触发自动系统唤醒。
+			bossDeliveries.length = 0;
+			rt.setBossState("idle");
+			const h8Silent = await rt.hire(
+				[{ name: "d8", codename: "甲八", role: "worker", department: "" }],
+				undefined,
+				{ notifyDirectSpan: false },
+			);
+			assert(h8Silent.ok && bossDeliveries.length === 0 && !rt.steerBatcher.has("boss"),
+				`notifyDirectSpan=false 不应主动投递系统提醒：${JSON.stringify(bossDeliveries)}`);
+
+			// 4) 一级部长 eng 直属超过 6 人（7 人）→ 以 [from steward] steer 投递给部长本人提醒划分子部门。
+			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6", "d7"] });
+			memberInserts.length = 0;
+			const l1Hire = await rt.hire(
+				[{ name: "e1", codename: "乙一", role: "worker", department: "eng" }],
+				{ name: "d1", generation: 1, department: "eng" },
+			);
+			assert(l1Hire.ok, `一级部长扩编应成功：${l1Hire.message}`);
+			const l1Prompt = memberInserts.find((m) => m.target === "d1" && m.text.startsWith("[from steward]\n"));
+			assert(
+				l1Prompt &&
+				l1Prompt.streaming === "steer" &&
+				l1Prompt.text.includes("超过 6 人") &&
+				l1Prompt.text.includes("子部门") &&
+				l1Prompt.text.includes("最好将全部成员纳入对应子部门") &&
+				l1Prompt.text.includes("如非有必要才保留部分直属下属"),
+				`一级部长直属超 6 人应收到 [from steward] 子部门提醒：${JSON.stringify(memberInserts)}`,
+			);
+
+			// 5) 二级部长 cache（已达 maxDepartmentDepth=2）直属 7 人不触发子部门提醒。
+			await rt.createDepartment("cache", "d2", { parent: "eng" });
+			memberInserts.length = 0;
+			const l2Hire = await rt.hire(
+				[
+					{ name: "c1", codename: "丙一", role: "worker", department: "cache" },
+					{ name: "c2", codename: "丙二", role: "worker", department: "cache" },
+					{ name: "c3", codename: "丙三", role: "worker", department: "cache" },
+					{ name: "c4", codename: "丙四", role: "worker", department: "cache" },
+					{ name: "c5", codename: "丙五", role: "worker", department: "cache" },
+					{ name: "c6", codename: "丙六", role: "worker", department: "cache" },
+					{ name: "c7", codename: "丙七", role: "worker", department: "cache" },
+				],
+				{ name: "d2", generation: 1, department: "cache" },
+			);
+			assert(l2Hire.ok && !memberInserts.some((m) => m.target === "d2" && m.text.includes("组织跨度提醒")),
+				`触达最大深度的二级部长不应收到划分子部门提醒：${JSON.stringify(memberInserts)}`);
+
+			// 6) 若 boss 全部成员均已划入部门（无未归属直属成员），即使一级部长数 > 6 也不误发提醒。
+			bossDeliveries.length = 0;
+			await rt.moveMembers("eng", ["d8"]);
+			for (let i = 1; i <= 6; i += 1) {
+				await rt.hire([{ name: `m${i}`, codename: `部${i}`, role: "manager", department: `部门${i}` }]);
+			}
+			assert(bossDeliveries.length === 0 && !rt.steerBatcher.has("boss"),
+				`boss 无未划入部门的直属成员时不应误发提醒：${JSON.stringify(bossDeliveries)}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("子部门部长越级 report：要求 critical+reason 才可直达 boss 并抄送父部长，一级部长维持拒传 to=boss", async () => {
 	const { createReportTool } = await load("tools/member/report.js");
 	const emitted = [];

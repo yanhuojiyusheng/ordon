@@ -235,7 +235,11 @@ export interface StewardCommandDeps {
 		hireBlock(): string | undefined;
 		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" }): string;
 		setTask(task: string | undefined): void;
-		hire(inputs: Array<{ name: string; codename?: string; role: Role; department?: string }>): Promise<{ ok: boolean; message: string }>;
+		hire(
+			inputs: Array<{ name: string; codename?: string; role: Role; department?: string }>,
+			applicant?: undefined,
+			options?: { notifyDirectSpan?: boolean },
+		): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
 		stopWork(target: string): Promise<{ ok: boolean; message: string }>;
 		pauseWork?(reason?: string): Promise<PauseResult>;
@@ -438,7 +442,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				ctx.ui.notify(`${(error as Error).message}\n${HIRE_USAGE}`, "warning");
 				return;
 			}
-			const result = await runtime.hire(inputs);
+			const result = await runtime.hire(inputs, undefined, { notifyDirectSpan: false });
 			if (result.ok) deps.onExternalStateChange?.();
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;

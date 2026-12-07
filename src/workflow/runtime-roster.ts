@@ -63,7 +63,7 @@ import {
 	vacate as vacateDepartment,
 	type HandoverItem,
 } from "./handover.js";
-import type { HireInput, HireResult, QueuedTask, RuntimeHost } from "./runtime-types.js";
+import { messageFrom, type HireInput, type HireResult, type QueuedTask, type RuntimeHost } from "./runtime-types.js";
 import {
 	type ArchiveFile,
 	type ArchiveTask,
@@ -81,6 +81,9 @@ import type { WorktreeRecord } from "./worktree.js";
 
 /** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
+
+/** 触发 steward 系统身份主动提醒划分部门的直属下属人数阈值（严格大于该值，即 ≥ 7 人）。 */
+const DIRECT_SPAN_PROMPT_THRESHOLD = 6;
 
 /** hire 入册时被新部长改变绑定的留守成员；publishHireResult 同步返回后再异步重绑。 */
 const pendingHireRebinds = new WeakMap<HireResult, string[]>();
@@ -882,16 +885,20 @@ export class RosterController {
 		if (department && saved) void this.deliverHandover(department);
 	}
 
-	async hire(inputs: HireInput[], applicant?: HireApplicant): Promise<HireResult> {
+	async hire(
+		inputs: HireInput[],
+		applicant?: HireApplicant,
+		options?: { notifyDirectSpan?: boolean },
+	): Promise<HireResult> {
 		let staged: HireResult | HireRequest;
 		try {
 			staged = withStateLock(this.host.paths, () => this.stageHire(inputs, applicant));
 		} catch (error) {
 			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
-		if ("ok" in staged) return this.publishHireResult(staged, applicant);
+		if ("ok" in staged) return this.publishHireResult(staged, applicant, options);
 		this.host.onChange();
-		return (await this.reviewHireApproval(staged.id)) ?? {
+		return (await this.reviewHireApproval(staged.id, options)) ?? {
 			ok: false,
 			status: "pending",
 			requestId: staged.id,
@@ -942,7 +949,10 @@ export class RosterController {
 		return this.raiseRequest(pending, verdict.reason, applicant);
 	}
 
-	async reviewHireApproval(requestId?: string): Promise<HireResult | undefined> {
+	async reviewHireApproval(
+		requestId?: string,
+		options?: { notifyDirectSpan?: boolean },
+	): Promise<HireResult | undefined> {
 		const request = this.pendingApproval();
 		const prompt = this.host.options.requestHireApproval;
 		if (!request || (requestId && request.id !== requestId) || !prompt || this.host.approvalDialog || this.host.closing || this.host.stopped) {
@@ -953,7 +963,7 @@ export class RosterController {
 		try {
 			const decision = await prompt(request, dialog.signal);
 			if (decision === undefined || dialog.signal.aborted || this.host.closing) return undefined;
-			if (decision) return await this.approveHire(request.id);
+			if (decision) return await this.approveHire(request.id, options);
 			const rejected = this.rejectHire("用户拒绝", request.id);
 			return { ...rejected, ok: false, status: rejected.ok ? "rejected" : "error", requestId: request.id, members: [] };
 		} finally {
@@ -996,7 +1006,7 @@ export class RosterController {
 		return this.host.approval?.status === "pending" ? this.host.approval : undefined;
 	}
 
-	async approveHire(requestId?: string): Promise<HireResult> {
+	async approveHire(requestId?: string, options?: { notifyDirectSpan?: boolean }): Promise<HireResult> {
 		let result: HireResult;
 		let applicant: HireApplicant | undefined;
 		try {
@@ -1016,7 +1026,7 @@ export class RosterController {
 		} catch (error) {
 			return { ok: false, status: "error", message: (error as Error).message, members: [] };
 		}
-		return this.publishHireResult(result, applicant);
+		return this.publishHireResult(result, applicant, options);
 	}
 
 	rejectHire(note = "用户拒绝", requestId?: string): { ok: boolean; message: string } {
@@ -1095,7 +1105,11 @@ export class RosterController {
 		return result;
 	}
 
-	private publishHireResult(result: HireResult, applicant?: HireApplicant): HireResult {
+	private publishHireResult(
+		result: HireResult,
+		applicant?: HireApplicant,
+		options?: { notifyDirectSpan?: boolean },
+	): HireResult {
 		for (const member of result.members) {
 			this.host.wire(member);
 			this.host.tracker.markAlive(member.name);
@@ -1141,10 +1155,60 @@ export class RosterController {
 						}
 					}
 				}
+				if (options?.notifyDirectSpan !== false && directCount > DIRECT_SPAN_PROMPT_THRESHOLD) {
+					this.notifyDirectSpanOverflow(actor, directCount, maxDepth);
+				}
 			}
 		}
 		this.host.onChange();
 		return result;
+	}
+
+	/**
+	 * 当某负责人（boss 或尚未触达层级上限的部长）经 hire 后直属下属超过 6 人且存在未划入部门的直属成员时，
+	 * 以 steward 系统身份直接向该模型投递划分部门提醒（最好全部纳入部门，如非必要才保留部分直属下属）。
+	 */
+	private notifyDirectSpanOverflow(actor: string, directCount: number, maxDepth: number): void {
+		if (this.host.stopped || this.host.closing) return;
+		if (actor === "boss") {
+			if (maxDepth < 1) return;
+			const unassignedDirect = membersOf(this.host.team, "");
+			if (unassignedDirect.length === 0) return;
+			const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join("、");
+			const prompt =
+				`[组织跨度提醒] 本次 hire 后你的直属下属已超过 6 人（共 ${directCount} 人，其中未划入部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
+				`请立即考虑将已有成员按常驻职能划分部门（使用 dept({ action: "create", name, manager, members }) 建部并任命部长，或用 dept({ action: "move", ... }) 归并至已有部门，禁用代码模块名作部门名）：` +
+				`最好将全部成员纳入对应部门统一管理，如非有必要才保留部分直属下属。`;
+			this.host.emitViz({
+				kind: "message",
+				from: "system",
+				to: "boss",
+				messageKind: "system",
+				summary: `直属下属超过 6 人（${directCount} 人），提醒划分部门`,
+			});
+			this.host.deliverBossDirect(messageFrom("steward", prompt), true);
+			return;
+		}
+		const actorMember = this.host.team.members[actor];
+		const actorDept = actorMember ? departmentOf(actorMember) : "";
+		if (!actorDept || departmentDepth(this.host.team, actorDept) >= maxDepth) return;
+		if (this.host.stoppingMembers.has(actor) || this.host.pausedTarget(actor)) return;
+		const unassignedDirect = membersOf(this.host.team, actorDept).filter((m) => m.name !== actor);
+		if (unassignedDirect.length === 0) return;
+		const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join("、");
+		const prompt =
+			`[组织跨度提醒] 本次 hire 后你在「${actorDept}」的直属下属已超过 6 人（共 ${directCount} 人，其中未划入子部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
+			`请立即考虑将已有成员按职能划分子部门（使用 dept({ action: "create", name, manager, members }) 建子部门并任命子部长，或用 dept({ action: "move", ... }) 归并至已有子部门）：` +
+			`最好将全部成员纳入对应子部门统一管理，如非有必要才保留部分直属下属。`;
+		this.host.emitViz({
+			kind: "message",
+			from: "system",
+			to: actor,
+			messageKind: "system",
+			department: actorDept,
+			summary: `「${actorDept}」直属下属超过 6 人（${directCount} 人），提醒划分子部门`,
+		});
+		void this.host.pool.insert(actor, messageFrom("steward", prompt), undefined, "steer").catch(() => {});
 	}
 
 	/**

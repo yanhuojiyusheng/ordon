@@ -398,7 +398,7 @@ export class StewardRuntime {
 			onChange: () => { rt.options.onChange?.(); },
 			onWarning: (msg) => { rt.options.onWarning?.(msg); },
 
-			hire: (inputs, applicant) => rt.hire(inputs, applicant),
+			hire: (inputs, applicant, options) => rt.hire(inputs, applicant, options),
 			fire: (names, actor) => rt.fire(names, actor),
 			createDepartment: (name, manager, options) => rt.createDepartment(name, manager, options),
 			moveMembers: (department, members, options) => rt.moveMembers(department, members, options),
@@ -1502,8 +1502,12 @@ export class StewardRuntime {
 		return this.tracker.all().some((status) => status.state === "running" || status.state === "waiting");
 	}
 
-	hire(inputs: HireInput[], applicant?: HireApplicant): Promise<HireResult> {
-		return this.roster.hire(inputs, applicant);
+	hire(
+		inputs: HireInput[],
+		applicant?: HireApplicant,
+		options?: { notifyDirectSpan?: boolean },
+	): Promise<HireResult> {
+		return this.roster.hire(inputs, applicant, options);
 	}
 
 	reviewHireApproval(requestId?: string): Promise<HireResult | undefined> {
