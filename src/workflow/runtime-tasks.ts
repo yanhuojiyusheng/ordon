@@ -2235,20 +2235,24 @@ export class TaskController {
 			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 恢复工作后再修改成员任务。" };
 		}
 
-		// 新工单优先用落盘的结构化契约合并（无损）；旧账本没有 `brief` 才回落到解析正文。
-		const merged = mergeTaskBrief(record.text, patch, record.brief);
-		const { text: nextText, files: nextFiles } = merged;
-		const warnings =
-			record.target !== "boss" && patch.files !== undefined
-				? this.collectFileOverlapWarnings(record.target, nextFiles)
-				: [];
-
+		// 锁内基于最新 `rec.text/rec.brief` 重算：锁外快照可能已被另一进程改写，
+		// 拿旧快照拼正文再盲写会把对方刚写入的 context/files 抹掉（跨进程后写覆盖）。
 		let prevState: TaskLifecycleState = record.state;
+		let nextText = record.text;
+		let nextFiles: string[] = [];
+		let warnings: string[] = [];
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(cleanId);
 				if (!rec) throw new Error(`任务 ${cleanId} 已不存在`);
 				prevState = rec.state;
+				const merged = mergeTaskBrief(rec.text, patch, rec.brief);
+				nextText = merged.text;
+				nextFiles = merged.files;
+				warnings =
+					rec.target !== "boss" && patch.files !== undefined
+						? this.collectFileOverlapWarnings(rec.target, nextFiles)
+						: [];
 				if (patch.title !== undefined) {
 					const nextTitle = normalizeTaskTitle(patch.title);
 					if (nextTitle) rec.title = nextTitle;
@@ -2256,7 +2260,9 @@ export class TaskController {
 				}
 				rec.text = nextText;
 				rec.brief = merged.brief;
-				if (rec.run) {
+				// `patch.files` 未传时正文里的 files 也可能来自对方刚写入的契约，
+				// 这里只同步正文，绝不顺手改写（或删掉）`run.files`。
+				if (rec.run && patch.files !== undefined) {
 					if (nextFiles.length > 0) rec.run.files = nextFiles;
 					else delete rec.run.files;
 				}

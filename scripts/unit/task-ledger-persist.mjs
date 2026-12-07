@@ -15,6 +15,7 @@ import {
 import { dirname, join } from "node:path";
 import {
 	assert,
+	buildDir,
 	check,
 	ensureDirs,
 	freshProject,
@@ -7403,3 +7404,66 @@ await check(
 		}
 	},
 );
+
+await check("task-ledger-persist/update-task-cross-process：锁外合并不得覆盖另一进程已写入的契约字段", async () => {
+	// 真子进程 + 真 SQLite 锁：子进程先拿到 state.sqlite 独占锁并阻塞，父进程在锁外读快照、合并、
+	// 再抢锁；若合并结果来自陈旧快照且锁内盲写，子进程已写的 context/files 会被回写抹掉。
+	const probe = `import { writeFileSync } from "node:fs";\nimport { join } from "node:path";\nimport { pathToFileURL } from "node:url";\nconst [buildDir, root, taskId, mode, readyFile, doneFile] = process.argv.slice(2);\nconst mod = (p) => import(pathToFileURL(join(buildDir, p)).href);\nconst { stewardPaths } = await mod("project/paths.js");\nconst { acquireProjectLock } = await mod("project/lock.js");\nconst { readTaskLedger, writeTaskLedger } = await mod("workflow/task-store.js");\nconst { mergeTaskBrief } = await mod("workflow/brief.js");\nconst paths = stewardPaths(root);\nconst release = acquireProjectLock(join(paths.locks, "state.sqlite"), "exclusive");\ntry {\n\twriteFileSync(readyFile, "ready");\n\tconst until = Date.now() + 150;\n\twhile (Date.now() < until) {}\n\tconst ledger = readTaskLedger(paths);\n\tconst rec = ledger.get(taskId);\n\tif (!rec) { writeFileSync(doneFile, "missing"); process.exitCode = 1; } else {\n\t\tconst patch = mode === "goal" ? { context: "子进程补充的上下文" } : { files: ["src/child-file.ts"] };\n\t\tconst merged = mergeTaskBrief(rec.text, patch, rec.brief);\n\t\trec.text = merged.text;\n\t\trec.brief = merged.brief;\n\t\tif (mode !== "goal" && rec.run) rec.run.files = merged.files;\n\t\twriteTaskLedger(paths, ledger);\n\t\twriteFileSync(doneFile, "done");\n\t}\n} finally { release(); }\n`;
+
+	const untilFile = async (path, timeoutMs = 3000) => {
+		const start = Date.now();
+		while (Date.now() - start < timeoutMs) {
+			if (existsSync(path)) return true;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		return false;
+	};
+
+	const failures = [];
+	for (const mode of ["goal", "title"]) {
+		const fixture = freshProject(`update-cross-${mode}`);
+		buildTeam(fixture);
+		const probePath = join(fixture.dir, "child-writer.mjs");
+		writeFileSync(probePath, probe, "utf8");
+		const rt = new StewardRuntime({ cwd: fixture.dir, sessionId: `sess-update-cross-${mode}`, deliverToBoss: () => {} });
+		rt.pool.insert = async () => "";
+		const task = await rt.createTask("w1", `初始目标 ${mode}\n- context: 父进程待更新`, "m_fix");
+		assert(typeof task.taskId === "string", `应建立成员工单：${JSON.stringify(task)}`);
+		const readyFile = join(fixture.dir, `ready-${mode}`);
+		const doneFile = join(fixture.dir, `done-${mode}`);
+		const child = spawn(process.execPath, [probePath, buildDir, fixture.dir, task.taskId, mode, readyFile, doneFile], {
+			stdio: "ignore",
+		});
+		let failure;
+		try {
+			assert(await untilFile(readyFile), `子进程未拿到真 SQLite 锁（ready 文件缺失）：${mode}`);
+			const res = await rt.updateTask("boss", task.taskId, mode === "goal" ? { goal: "父进程的新目标" } : { title: "父进程的新标题" });
+			assert(res.ok, `父进程 update_task 应成功：${JSON.stringify(res)}`);
+			assert(await untilFile(doneFile), `子进程写入未完成（done 文件缺失）：${mode}`);
+			const row = readTaskLedger(fixture.paths).get(task.taskId);
+			assert(row !== undefined, `账本行应存在：${mode}`);
+			if (mode === "goal") {
+				assert(
+					row.text.includes("父进程的新目标") && row.text.includes("子进程补充的上下文"),
+					`goal-only 更新必须保留子进程先写入的 context：${row.text}`,
+				);
+			} else {
+				assert(row.title === "父进程的新标题", `title 应已更新：${row.title}`);
+				assert(row.brief?.files?.includes("src/child-file.ts"), `title-only 更新必须保留子进程先写入的 files：${JSON.stringify(row.brief)}`);
+				assert(row.run?.files?.includes("src/child-file.ts"), `patch.files 未传时不得改写 run.files：${JSON.stringify(row.run?.files)}`);
+			}
+		} catch (error) {
+			failure = error;
+		} finally {
+			await new Promise((resolve) => {
+				child.once("exit", resolve);
+				child.kill("SIGKILL");
+			});
+			await rt.stopAndWait();
+			rt.stop();
+		}
+		if (failure) failures.push(`${mode}: ${failure.message}`);
+	}
+	// 两种模式都跑完再汇总失败，旧码回归能一次看到 goal-only 与 title-only 是否都丢失了对方写入。
+	assert(failures.length === 0, failures.join("\n"));
+});
