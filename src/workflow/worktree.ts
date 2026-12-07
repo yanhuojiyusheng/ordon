@@ -1272,6 +1272,23 @@ export function createWorktree(input: {
 	return saved;
 }
 
+/**
+ * 审查 diff / 改动清单的起点：取当前基线分支与 HEAD 的 merge-base（等价于 `base...HEAD`）。
+ * 部门主分支 `sync` 拉齐上级后，创建时的 `baseCommit..HEAD` 会把上级合进来的改动也算成本工作树的改动；
+ * merge-base 只留下本工作树自己的提交（含解冲突结果）。基线分支不存在或算不出时回退 `baseCommit`。
+ */
+export function reviewBaseOf(record: WorktreeRecord): string | undefined {
+	if (record.base && existsSync(record.path)) {
+		const ref = `refs/heads/${record.base}`;
+		if (git(record.root, ["show-ref", "--verify", "--quiet", ref]).ok) {
+			const mergeBase = git(record.path, ["merge-base", ref, "HEAD"]);
+			const sha = mergeBase.ok ? mergeBase.stdout.trim() : "";
+			if (sha) return sha;
+		}
+	}
+	return record.baseCommit || undefined;
+}
+
 /** 隔离 checkout 是否有提交或工作区改动。 */
 export function hasChanges(record: WorktreeRecord): boolean {
 	const status = git(record.path, ["status", "--porcelain"]);

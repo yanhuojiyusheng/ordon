@@ -67,6 +67,7 @@ import {
 	diffWorkingTreeSnapshot,
 	inspectWorktreeValidity,
 	listChangedFiles,
+	reviewBaseOf,
 	pendingGitState,
 	snapshotWorkingTree,
 	type WorkingTreeSnapshot,
@@ -3545,7 +3546,7 @@ export class TaskController {
 		if (!this.host.closing && !error && reply.trim()) {
 			try {
 				const touchedFiles = record
-					? listChangedFiles(record.path, record.baseCommit)
+					? listChangedFiles(record.path, reviewBaseOf(record))
 					: input.beforeMainTree
 						? diffWorkingTreeSnapshot(this.host.cwd, input.beforeMainTree)
 						: undefined;

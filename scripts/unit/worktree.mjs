@@ -5069,3 +5069,41 @@ await check("部门基线隔离的脏目录告警：检查部门工作树而非�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree show 审查基线：sync 拉齐上级后 diff 只含本工作树自己的改动", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-review-base");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		try {
+			const deptWt = wt.createWorktree({ root: dir, taskId: wt.departmentWorktreeId("研发部"), kind: "department", department: "研发部" });
+			assert(wt.reviewBaseOf(deptWt) === deptWt.baseCommit, "未 sync 时审查基线应等于创建基线");
+
+			writeFileSync(join(deptWt.path, "dept-own.txt"), "dept\n", "utf8");
+			wt.git(deptWt.path, ["add", "dept-own.txt"]);
+			wt.git(deptWt.path, ["commit", "-q", "-m", "dept own"]);
+			writeFileSync(join(dir, "upstream-only.txt"), "upstream\n", "utf8");
+			wt.git(dir, ["add", "upstream-only.txt"]);
+			wt.git(dir, ["commit", "-q", "-m", "upstream"]);
+			const synced = wt.syncWorktree(deptWt);
+			assert(synced.ok && !synced.alreadyUpToDate, `前置：sync 应拉齐上级：${JSON.stringify(synced)}`);
+			assert(wt.reviewBaseOf(deptWt) !== deptWt.baseCommit, "sync 后审查基线应前移到 merge-base");
+
+			const shown = rt.inspectWorktree(deptWt.taskId);
+			const text = `${shown.message}\n${shown.diff ?? ""}`;
+			assert(shown.ok && text.includes("dept-own.txt"), `show 应包含本部门改动：${text}`);
+			assert(!text.includes("upstream-only.txt"), `show 不应把 sync 进来的上级改动算作本部门改动：${text}`);
+			assert(
+				wt.listChangedFiles(deptWt.path, wt.reviewBaseOf(deptWt)).join(",") === "dept-own.txt",
+				"改动清单同样只应包含本工作树自己的文件",
+			);
+			wt.removeWorktree(deptWt, { force: true });
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

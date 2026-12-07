@@ -25,6 +25,7 @@ import {
 	removeHeldLockFile,
 	removeWorktree,
 	repoRoot,
+	reviewBaseOf,
 	shouldIsolateTask,
 	shouldKeepWorktree,
 	syncWorktree,
@@ -553,7 +554,7 @@ export class WorktreeCoordinator {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
 		if (!existsSync(record.path)) return { ok: false, message: `checkout 已不在 ${record.path}，剩余分支 ${record.branch} 可以单独检查或丢弃。` };
-		const stat = mergeStat(record.path, record.baseCommit);
+		const stat = mergeStat(record.path, reviewBaseOf(record));
 		const tag = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
 		return { ok: true, message: `worktree: ${record.path}${tag}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
 	}
