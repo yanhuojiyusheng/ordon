@@ -14,5 +14,5 @@
 
 - **同步锁严禁异步**：`withStateLock` 通过 `NotPromise<T>` 在类型层禁止传入 `async` 回调，任何 SQLite 事务锁均严禁跨 `await` 持有（`unit.mjs` L4 门禁静态检查）。
 - **固定全局锁序**：同时需要历史锁与状态锁时，必须先持 `task-history.sqlite` 再以 `timeoutMs: 0` 请求 `state.sqlite`，严禁反向加锁引发死锁。
-- **路径与锁空间隔离**：锁文件一律放在状态目录外的 `.pi/steward-locks/`（清理状态时保留）；凡拼接外部输入的成员名、团队名、部门名或任务 ID，必须先经 `assertSafeName` / `normalizeTeamName` / `departmentBoardFile` 校验或编码；清理团队前须检查 `worktreeArtifacts()`，存在未合并隔离目录时拒绝删除。
+- **路径与锁空间隔离**：锁文件一律放在状态目录外的 `.pi/steward-locks/`；`state.sqlite` 与 `worktree-locks.sqlite` 是**常驻注册表**，任何清理都不得删除它们或换 inode（旧进程留在旧 inode 上持锁会双持；同名团队重建必须复用同一把锁）；`deleteTeamState` 完全不碰锁目录（只删团队状态目录与回退 active-team 指针），逐 tree 锁（`worktree-*.sqlite` 及 sqlite 附属文件）一律由既有工作树清理入口在 `withWorktreeLockRegistry` 注册表内回收，禁止绕过注册表直接 `rmSync`。凡拼接外部输入的成员名、团队名、部门名或任务 ID，必须先经 `assertSafeName` / `normalizeTeamName` / `departmentBoardFile` 校验或编码；清理团队前须检查 `worktreeArtifacts()`，存在未合并隔离目录时拒绝删除。
 - **直跑兼容与归属防误删**：`crash-log.ts` 与 `lock.ts` 属于 `rack.ts` 直跑依赖链，相对值导入须保留 `.ts` 后缀；`sweepStaleTempDirs` 不得仅凭目录名前缀删目录，符号链接标记一律拒认。
