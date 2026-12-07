@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import {
 	agentFile,
 	bossBufferFile,
@@ -18,6 +18,7 @@ import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
 import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
+import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { buildCostGoalRows, CostOverlayController, parseCostArgs, renderGoalTreePlain, type CostTab } from "../tui/cost/index.js";
@@ -417,11 +418,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const paths = stewardPaths(ctx.cwd, teamName);
 			mkdirSync(paths.agents, { recursive: true });
 			const file = agentFile(paths, "boss");
-			if (existsSync(file)) {
+			if (!writeTextAtomicIfAbsent(file, `${BOSS_CUSTOM_TEMPLATE}\n`)) {
 				ctx.ui.notify(`已存在 ${file}，没有覆盖`, "warning");
 				return;
 			}
-			writeFileSync(file, `${BOSS_CUSTOM_TEMPLATE}\n`, "utf8");
 			ctx.ui.notify(`写入 ${file}`, "info");
 			return;
 		}

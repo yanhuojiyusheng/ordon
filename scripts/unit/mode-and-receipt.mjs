@@ -3162,6 +3162,70 @@ await check("投递规则：boss 运行期间多人 steer 合并为一条并在 
 	}
 });
 
+await check("init 模板：原子创建、不覆盖自定义、注入失败不留半截且可重试", async () => {
+	const { runStewardCommand } = await load("extension/steward.js");
+	const { writeTextAtomicIfAbsent } = await load("team/team.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-init-atomic-"));
+	try {
+		const paths = stewardPaths(dir);
+		const file = join(paths.agents, "boss.md");
+		const notices = [];
+		const deps = {
+			runtime: { paths: { teamName: "default" } },
+			ui: { enter: () => {}, attach: () => {}, exit: () => {}, refresh: () => {} },
+			ctx: {
+				cwd: dir,
+				ui: { notify: (text, level) => notices.push({ text, level }), confirm: async () => true },
+			},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		};
+
+		await runStewardCommand("init", deps);
+		assert(existsSync(file), `init 应创建 ${file}`);
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "init 成功后不得残留临时文件");
+
+		// 已有自定义模板：绝不覆盖，且后续 init 仍给 warning。
+		writeFileSync(file, "自定义模板\n", "utf8");
+		await runStewardCommand("init", deps);
+		assert(readFileSync(file, "utf8") === "自定义模板\n", "init 必须保留已有自定义模板");
+		assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), `已存在时应告警：${JSON.stringify(notices.at(-1))}`);
+
+		// 独占创建的 EEXIST 路径：后到者不能覆盖先到者。
+		rmSync(file, { force: true });
+		assert(writeTextAtomicIfAbsent(file, "先到\n") === true, "首个独占创建应成功");
+		assert(writeTextAtomicIfAbsent(file, "后到\n") === false, "目标已存在时独占创建必须失败");
+		assert(readFileSync(file, "utf8") === "先到\n", "后到者不得覆盖先到者的模板");
+
+		// 注入临时文件写失败：目标不出现、不残留 tmp；恢复后同一 init 可自然重试。
+		rmSync(file, { force: true });
+		const fsDefault = (await import("node:fs")).default;
+		const { syncBuiltinESMExports } = await import("node:module");
+		const originalWrite = fsDefault.writeFileSync;
+		fsDefault.writeFileSync = (path, ...args) => {
+			if (String(path).endsWith(".tmp")) throw new Error("injected init write failure");
+			return originalWrite(path, ...args);
+		};
+		syncBuiltinESMExports();
+		let threw = false;
+		try {
+			await runStewardCommand("init", deps);
+		} catch {
+			threw = true;
+		} finally {
+			fsDefault.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		assert(threw, "注入写失败时 init 应失败，不能假装成功");
+		assert(!existsSync(file), "写失败不得留下半截 boss.md");
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "写失败后不得残留临时文件");
+		await runStewardCommand("init", deps);
+		assert(existsSync(file) && readFileSync(file, "utf8").length > 0, "故障恢复后 init 应可自然重试");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("steer 合并：steward turn_end 钩子正常回合冲刷、aborted 跳过，rack createSteerQueue 合并与中止清空", async () => {
 	const { createSteerQueue } = await load("rack/rack-protocol.js");
 	const q = createSteerQueue();

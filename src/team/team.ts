@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
@@ -86,6 +87,35 @@ export function writeTempFileKeepingMode(tmp: string, target: string, data: stri
 export function writeTextAtomic(path: string, data: string): void {
 	const tmp = `${path}.${process.pid}.tmp`;
 	replaceFileAtomic(tmp, path, (tmpPath) => writeTempFileKeepingMode(tmpPath, path, data));
+}
+
+/**
+ * 独占创建：目标已存在绝不覆盖（原子 `link` 的 EEXIST 判定，跨进程同时初始化也只赢一个）。
+ * 返回 true 表示本次创建成功；false 表示目标已由别人建好。
+ */
+export function writeTextAtomicIfAbsent(path: string, data: string): boolean {
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.${process.pid}.tmp`;
+	let wroteTmp = false;
+	try {
+		writeTempFileKeepingMode(tmp, path, data);
+		wroteTmp = true;
+		try {
+			linkSync(tmp, path);
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+			throw error;
+		}
+	} finally {
+		if (wroteTmp) {
+			try {
+				rmSync(tmp, { force: true });
+			} catch {
+				// 清理失败不改变「已创建/已存在」的结论。
+			}
+		}
+	}
 }
 
 /** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */
