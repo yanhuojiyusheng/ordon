@@ -864,6 +864,24 @@ await check("metrics 去重：legacy 与 current 的同一轮记录只算一次�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("仓库地图：重写 map.md 走同目录临时文件 + rename，读者不会看到半截", async () => {
+	const { writeRepoSkeleton } = await load("workflow/repo-map.js");
+	const { dir, paths } = freshProject("repo-map-atomic");
+	mkdirSync(join(dir, "src"), { recursive: true });
+	const source = join(dir, "src", "a.ts");
+	writeFileSync(source, "export const a = 1;\n", "utf8");
+	const target = join(paths.root, "map.md");
+	const first = writeRepoSkeleton(paths);
+	assert(first === target && existsSync(target), `仓库地图应写到 ${target}`);
+	const before = statSync(target).ino;
+	writeFileSync(source, "export const a = 2;\n", "utf8");
+	const second = writeRepoSkeleton(paths);
+	assert(second === target, "重写后仍应返回同一路径");
+	assert(statSync(target).ino !== before, "原地 writeFileSync 保持 inode；原子 replace 必须换 inode");
+	assert(!existsSync(`${target}.${process.pid}.tmp`), "成功替换后不得残留临时文件");
+	rmSync(dir, { recursive: true, force: true });
+});
+
 /**
  * 统计「被测代码对某个具体路径」的 `readFileSync` 次数，用来判定「命中缓存时没有真的重读文件」。
  *
