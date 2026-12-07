@@ -6504,3 +6504,65 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 	const auto = await tool.execute("r5", { text: "交卷", kind: "done" });
 	assert(!auto.isError && emitted.length === 2 && emitted[1].taskId === "t-own-1", `未指定且唯一活跃单仍自动绑定：${JSON.stringify(auto)}`);
 });
+// 超时重试重复投递：rack 成员 RPC 的同一操作在重投后只能落盘/投递一次。三层共用同一入口
+// `handleMemberRpc`：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次；
+// 第一次完成后再来的同形调用是真新请求，必须照常执行。
+{
+	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-"));
+	const gate = Promise.withResolvers();
+	let gateOpen = false;
+	try {
+		buildSampleTeam(dir);
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} });
+		const inserted = [];
+		const realInsert = runtime.pool.insert.bind(runtime.pool);
+		runtime.pool.insert = (...args) => {
+			inserted.push(args);
+			return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
+		};
+		const notePath = notesFile(runtime.paths, "w1");
+		const flush = async () => {
+			for (let i = 0; i < 8; i += 1) await Promise.resolve();
+		};
+
+		// A) 同 requestId 的重复 note：第二次必须回放第一次回执，笔记只追加一次（不重复落盘）。
+		const notePayload = { kind: "note", requestId: "note-dup-1", target: "w1", text: "同号重复笔记只能落一次" };
+		const noteFirst = await runtime.handleMemberRpc("m_fix", notePayload);
+		assert(noteFirst.ok, `首条 note 应成功：${noteFirst.text}`);
+		const noteSecond = await runtime.handleMemberRpc("m_fix", { ...notePayload });
+		assert(noteSecond.ok && noteSecond.text === noteFirst.text, `同 requestId 应回放首条回执：${noteSecond.text}`);
+		const noteBody = readFileSync(notePath, "utf8");
+		assert(noteBody.split("同号重复笔记只能落一次").length - 1 === 1, `同 requestId 重投不得重复落盘：${noteBody}`);
+
+		// B) 换号同形 talk：第一次仍挂在投递闸门上时第二路到达，两路都必须拿到同一份成功回执，成员只收到一次。
+		const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
+		const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
+		await flush();
+		const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
+		await flush();
+		assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
+		gateOpen = true;
+		gate.resolve();
+		const [first, second] = await Promise.all([talkFirst, talkSecond]);
+		assert(first.ok && second.ok, `两路都应以成功回执放行：${first.text} / ${second.text}`);
+		assert(second.text === first.text, `在途合并应回放同一回执：${first.text} / ${second.text}`);
+		assert(inserted.length === 1, `同形在途重试只能投递一次：${inserted.length}`);
+
+		// C) 第一次完成之后再来的同形请求是真新请求：必须照常执行，不能被缓存吞掉。
+		const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
+		assert(talkThird.ok, `完成后同形新请求应正常执行：${talkThird.text}`);
+		assert(inserted.length === 2, `完成后同形新请求必须再次投递：${inserted.length}`);
+		assert(String(inserted[1][1]).includes("换号重试只投递一次"), `第二次投递应带原始文本：${String(inserted[1][1])}`);
+
+		// D) 不同代次/失效成员仍走原有校验，不能被去重缓存绕过。
+		const liveGen = runtime.reload().members.m_fix.generation ?? 1;
+		const stale = await runtime.handleMemberRpc("m_fix", { ...notePayload, generation: liveGen + 99 });
+		assert(!stale.ok && stale.text.includes("代次"), `代次不符必须拒绝：${stale.text}`);
+		runtime.stopAndWait?.();
+		runtime.stop();
+	} finally {
+		gateOpen = true;
+		gate.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}

@@ -110,6 +110,31 @@ function fileStatKey(path: string): string {
 export const DEFAULT_STALE_OWNER_BUFFER_MS = 7 * 24 * 60 * 60 * 1000;
 const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
 
+/** 成员 RPC 已完成回执缓存上限：只够覆盖重投窗口，超出按插入顺序淘汰，不落盘。 */
+const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
+
+/**
+ * 成员 RPC 的「同形请求」键：成员 + 除 `requestId` 外的完整载荷（键序归一）。
+ *
+ * `requestId` 每次工具调用都会换新（tools/member/request.ts 的 `nextRequestId`），模型超时后重发同样
+ * 参数时编号不复用，所以只按 requestId 去重挡不住重试；同形键让仍在执行的第一次请求直接吸收第二次。
+ * 只做在途合并、不缓存完成后的同形请求，完成之后再来的同形调用仍按真正的新请求执行。
+ */
+function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
+	const canonical = (value: unknown, depth: number): unknown => {
+		if (depth > 3 || value === null || typeof value !== "object") return value;
+		if (Array.isArray(value)) return value.map((item) => canonical(item, depth + 1));
+		const out: Record<string, unknown> = {};
+		const rec = value as Record<string, unknown>;
+		for (const key of Object.keys(rec).sort()) {
+			if (key === "requestId") continue;
+			out[key] = canonical(rec[key], depth + 1);
+		}
+		return out;
+	};
+	return `${member}\u0000${JSON.stringify(canonical(request, 0))}`;
+}
+
 /**
  * 清扫长期废弃会话遗留的 `boss-buffer.owner-*.json`：
  * - 跳过当前活跃会话自身的归属文件（`keepSessionId`）、公共 `boss-buffer.json` 及非普通文件（目录/软链）；
@@ -221,6 +246,10 @@ export class StewardRuntime {
 	private readonly waitBarriers = new WaitBarrierManager();
 	private readonly awaitingReplyTargets = new Map<string, Set<string>>();
 	private readonly talkDeliveriesInFlight = new Map<string, number>();
+	/** 已完成成员 RPC 回执（`member\u0000requestId` → 同形键位与回执），同编号重投直接回放。 */
+	private readonly memberRpcReplies = new Map<string, { shape: string; reply: MemberRpcReply }>();
+	/** 在途成员 RPC（同形键 → 首轮 Promise），换号重试合并到这一轮，不再重复落盘/投递。 */
+	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
 	private readonly wakingWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly steerBatcher = new SteerBatcher();
@@ -1942,10 +1971,48 @@ export class StewardRuntime {
 			return { ok: false, text: "成员会话已失效或代次已过期" };
 		}
 		const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
+		// 重投去重只做两件事：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次。
+		// 迟到回帧仍交给调用方正常写回，这里不吞回帧、不改代次/权限校验顺序。
+		const requestId = typeof request.requestId === "string" ? request.requestId : "";
+		const shape = memberRpcShapeKey(member, request);
+		const replyKey = `${member}\u0000${requestId}`;
+		if (requestId) {
+			const cached = this.memberRpcReplies.get(replyKey);
+			if (cached && cached.shape === shape) return cached.reply;
+		}
+		const flying = this.memberRpcInFlight.get(shape);
+		if (flying) {
+			const reply = await flying;
+			this.rememberMemberRpcReply(replyKey, shape, reply);
+			return reply;
+		}
+		const pending = this.executeMemberRpc(actor, request);
+		this.memberRpcInFlight.set(shape, pending);
+		try {
+			const reply = await pending;
+			this.rememberMemberRpcReply(replyKey, shape, reply);
+			return reply;
+		} finally {
+			if (this.memberRpcInFlight.get(shape) === pending) this.memberRpcInFlight.delete(shape);
+		}
+	}
+
+	private async executeMemberRpc(actor: MemberIdentity, request: MemberRpcPayload): Promise<MemberRpcReply> {
 		if (request.kind === "note") {
 			return this.executeMemberNote(actor, request);
 		}
 		return this.delivery.handleMemberRpc(actor, request);
+	}
+
+	private rememberMemberRpcReply(replyKey: string, shape: string, reply: MemberRpcReply): void {
+		if (replyKey.endsWith("\u0000")) return;
+		this.memberRpcReplies.delete(replyKey);
+		this.memberRpcReplies.set(replyKey, { shape, reply });
+		while (this.memberRpcReplies.size > MEMBER_RPC_REPLY_CACHE_LIMIT) {
+			const oldest = this.memberRpcReplies.keys().next().value;
+			if (oldest === undefined) break;
+			this.memberRpcReplies.delete(oldest);
+		}
 	}
 
 	private handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
