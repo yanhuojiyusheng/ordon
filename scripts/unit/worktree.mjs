@@ -8,6 +8,7 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -22,6 +23,9 @@ import {
 import {
 	createServer,
 } from "node:http";
+import {
+	tmpdir,
+} from "node:os";
 import {
 	dirname,
 	join,
@@ -130,7 +134,131 @@ await check("worktree：并行写建独立 checkout，合并回分支后清理�
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("worktree：分支已有 Steward 状态的历史时拒绝自动合并", () => {
+await check("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD 当成新提交", async () => {
+	const dir = freshRepo("wt-no-new-commit");
+	let runtime;
+	try {
+		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
+		const mainCount = wt.git(dir, ["rev-list", "--count", "HEAD"]).stdout.trim();
+
+		// 1) 根 squash：隔离分支没有任何改动 → merge --squash 成功但不产生提交，HEAD 不动。
+		const squashRecord = wt.createWorktree({ root: dir, taskId: "t-zero-squash" });
+		const squashed = wt.mergeWorktree(squashRecord);
+		assert(squashed.ok, `空分支 squash 应成功：${JSON.stringify(squashed)}`);
+		assert(squashed.newCommit === false, `无暂存差异的 squash 必须报 newCommit:false：${JSON.stringify(squashed)}`);
+		assert(squashed.commit === mainHead, `回执 HEAD 应是未变化的主分支 HEAD：${JSON.stringify(squashed)}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "零提交合并不得移动 HEAD");
+		assert(wt.git(dir, ["rev-list", "--count", "HEAD"]).stdout.trim() === mainCount, "零提交合并不得新增提交");
+		const cleanedOnce = wt.removeWorktree(squashRecord);
+		assert(cleanedOnce.ok, `清理应成功：${JSON.stringify(cleanedOnce)}`);
+
+		// 2) 净零树：分支确实多了提交，但树与基线完全一致 → squash 无暂存差异，仍没有产生提交。
+		const netZeroRecord = wt.createWorktree({ root: dir, taskId: "t-zero-net" });
+		writeFileSync(join(netZeroRecord.path, "tmp.txt"), "temp\n");
+		wt.git(netZeroRecord.path, ["add", "tmp.txt"], false);
+		wt.git(netZeroRecord.path, ["commit", "-m", "add temp"], false);
+		rmSync(join(netZeroRecord.path, "tmp.txt"));
+		wt.git(netZeroRecord.path, ["add", "-A"], false);
+		wt.git(netZeroRecord.path, ["commit", "-m", "remove temp"], false);
+		assert(wt.git(netZeroRecord.path, ["diff", "--quiet", netZeroRecord.baseCommit, "HEAD"]).ok, "前置：净零树与基线完全一致");
+		const netZero = wt.mergeWorktree(netZeroRecord);
+		assert(netZero.ok, `净零树 squash 应成功：${JSON.stringify(netZero)}`);
+		assert(netZero.newCommit === false, `净零树不能猜成有新提交：${JSON.stringify(netZero)}`);
+		assert(netZero.commit === mainHead, `净零树回执 HEAD 应未变：${JSON.stringify(netZero)}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "净零树合并不得移动 HEAD");
+		const cleanedNetZero = wt.removeWorktree(netZeroRecord);
+		assert(cleanedNetZero.ok, `清理应成功：${JSON.stringify(cleanedNetZero)}`);
+
+		// 3) no-ff：分支已是目标祖先 → merge --no-ff 只报 Already up to date，也不产生提交。
+		const noFfRecord = wt.createWorktree({ root: dir, taskId: "t-zero-noff" });
+		const noFf = wt.mergeWorktree(noFfRecord, { strategy: "no-ff" });
+		assert(noFf.ok, `已是祖先时 no-ff 应成功：${JSON.stringify(noFf)}`);
+		assert(noFf.newCommit === false, `已是祖先的 no-ff 必须报 newCommit:false：${JSON.stringify(noFf)}`);
+		assert(noFf.commit === mainHead, `回执 HEAD 应保持主分支 HEAD：${JSON.stringify(noFf)}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "已祖先时 no-ff 不得移动 HEAD");
+		const cleanedNoFf = wt.removeWorktree(noFfRecord);
+		assert(cleanedNoFf.ok, `清理应成功：${JSON.stringify(cleanedNoFf)}`);
+
+		// 合成 PATH shim：只让指定形态的 `rev-parse` 失败，不干扰真实 merge。
+		const makeGitShim = (mode) => {
+			// 放在仓外：仓内目录会被当成未提交改动而拒绝合并。
+			const shimDir = mkdtempSync(join(tmpdir(), `steward-git-shim-${mode}-`));
+			const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+			const guard = mode === "full" ? '[ "$2" = "HEAD" ]' : '[ "$2" = "--short" ] && [ "$3" = "HEAD" ]';
+			writeFileSync(join(shimDir, "git"), `#!/bin/sh\nif [ "$1" = "rev-parse" ] && ${guard}; then echo "shim: 读不到 HEAD" >&2; exit 128; fi\nexec "${realGit}" "$@"\n`);
+			chmodSync(join(shimDir, "git"), 0o755);
+			const previous = process.env.PATH;
+			process.env.PATH = `${shimDir}:${previous}`;
+			return () => {
+				process.env.PATH = previous;
+				rmSync(shimDir, { recursive: true, force: true });
+			};
+		};
+
+		// 4) 正常入口回执：squash 零提交用中性措辞，带当前 HEAD 与实际清理结果，且不宣称历史已合入。
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		wt.createWorktree({ root: dir, taskId: "t-zero-squash-receipt" });
+		const receipt = runtime.mergeWorktree("t-zero-squash-receipt");
+		assert(receipt.ok, `合并应成功：${receipt.message}`);
+		assert(receipt.message.includes("本次没有创建新提交"), `必须说明没有创建新提交：${receipt.message}`);
+		assert(receipt.message.includes(mainHead), `必须保留当前 HEAD：${receipt.message}`);
+		assert(receipt.message.includes("不能证明该分支历史已合入"), `零提交不得暗示历史已合入：${receipt.message}`);
+		assert(receipt.message.includes("worktree 与分支已清理"), `必须如实给出清理结果：${receipt.message}`);
+		assert(!receipt.message.includes("已合并回"), `零提交不能写成「已合并回（SHA）」：${receipt.message}`);
+		assert(!existsSync(wt.worktreePath(dir, "t-zero-squash-receipt")), "回执说已清理就应真的清掉");
+
+		// 5) 已祖先的 no-ff 走同一套中性回执语义。
+		wt.createWorktree({ root: dir, taskId: "t-zero-noff-receipt" });
+		const noFfReceipt = runtime.mergeWorktree("t-zero-noff-receipt", { strategy: "no-ff" });
+		assert(noFfReceipt.ok, `no-ff 合并应成功：${noFfReceipt.message}`);
+		assert(noFfReceipt.message.includes("本次没有创建新提交") && noFfReceipt.message.includes(mainHead), `no-ff 零提交回执：${noFfReceipt.message}`);
+
+		// 6) no-ff 前后 OID 读不到 → 状态未知，但真实合并与清理照常完成。
+		const unknownRecord = wt.createWorktree({ root: dir, taskId: "t-unknown-head" });
+		writeFileSync(join(unknownRecord.path, "README.md"), "真交付但读不到 HEAD\n");
+		wt.git(unknownRecord.path, ["add", "README.md"], false);
+		wt.git(unknownRecord.path, ["commit", "-m", "real delivery"], false);
+		const restoreFull = makeGitShim("full");
+		let unknownReceipt;
+		try {
+			unknownReceipt = runtime.mergeWorktree("t-unknown-head", { strategy: "no-ff" });
+		} finally {
+			restoreFull();
+		}
+		assert(unknownReceipt.ok, `HEAD 读不到也不能阻断合并：${unknownReceipt.message}`);
+		assert(unknownReceipt.message.includes("无法确认本次是否创建新提交"), `未知状态必须明确：${unknownReceipt.message}`);
+		assert(unknownReceipt.message.includes("worktree 与分支已清理"), `未知状态也要如实给出清理结果：${unknownReceipt.message}`);
+		assert(!existsSync(unknownRecord.path), "未知状态不影响清理");
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() !== mainHead, "真实合并已照常发生");
+
+		// 7) squash 只读展示 HEAD 失败：真假不再依赖它，合并不被阻断。
+		wt.createWorktree({ root: dir, taskId: "t-zero-nohead" });
+		const restoreShort = makeGitShim("short");
+		let shortReceipt;
+		try {
+			shortReceipt = runtime.mergeWorktree("t-zero-nohead");
+		} finally {
+			restoreShort();
+		}
+		assert(shortReceipt.ok, `展示用 HEAD 读不到也不能阻断合并：${shortReceipt.message}`);
+		assert(shortReceipt.message.includes("本次没有创建新提交") && shortReceipt.message.includes("worktree 与分支已清理"), `展示失败仍应正常收尾：${shortReceipt.message}`);
+		assert(!existsSync(wt.worktreePath(dir, "t-zero-nohead")), "展示失败也要完成清理");
+
+		// 8) 真有新提交时保持原回执语义，不能被这次修正误伤。
+		const realRecord = wt.createWorktree({ root: dir, taskId: "t-real-commit" });
+		writeFileSync(join(realRecord.path, "README.md"), "真交付\n");
+		const real = runtime.mergeWorktree("t-real-commit");
+		assert(real.ok, `真实提交合并应成功：${real.message}`);
+		assert(real.message.includes("已合并回 main（"), `真新增提交保留原回执：${real.message}`);
+		assert(!real.message.includes("本次没有创建新提交"), `真提交不能再说没创建：${real.message}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() !== mainHead, "真提交应移动 HEAD");
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：分支有 Steward 状态的历史时拒绝自动合并", () => {
 	const dir = freshRepo("wt-state-history");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-state-history" });
@@ -2791,8 +2919,11 @@ await check("worktree：只有被忽略的交付物、没有 tracked 改动时�
 		writeFileSync(join(record.path, "run.log"), "只有日志\n");
 		assert(wt.git(record.path, ["status", "--porcelain"]).stdout.trim() === "", "测试前提：没有 tracked 改动时 status 为空");
 
+		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
 		const receipt = runtime.mergeWorktree("t-keep-only");
 		assert(receipt.ok, `合并应成功：${receipt.message}`);
+		assert(receipt.message.includes("本次没有创建新提交") && receipt.message.includes(mainHead), `零提交的保留现场回执也要说明 HEAD 未变：${receipt.message}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "零提交保留现场也不得移动 HEAD");
 		assert(existsSync(record.path), `没有任何 tracked 改动也必须保留交付物现场：${receipt.message}`);
 		assert(receipt.message.includes("dist/report.txt") && receipt.message.includes("run.log"), `回执要点名两份交付物：${receipt.message}`);
 		assert(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`);

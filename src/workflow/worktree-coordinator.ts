@@ -718,6 +718,13 @@ export class WorktreeCoordinator {
 						message: `合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
 					};
 				}
+				// 零提交/未知都不得写成「已合并回（SHA）」，否则调用方会把旧 HEAD 当成这次新增的提交。
+				// 中性措辞：只说「本次没有创建新提交」；树内容相同或没有新提交都不能证明该分支历史已合入。
+				const mergeOutcome = merged.newCommit === true
+					? `已合并回 ${record.base}（${merged.commit ?? "?"}）`
+					: merged.newCommit === false
+						? `本次没有创建新提交（目标 HEAD ${merged.commit ?? "?"}），不能证明该分支历史已合入 ${record.base}`
+						: `无法确认本次是否创建新提交（目标 HEAD ${merged.commit ?? "未知"}）`;
 				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
 				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
 					const detected = merged.ignoredOk === false
@@ -726,15 +733,15 @@ export class WorktreeCoordinator {
 					const listed = (merged.ignored ?? []).map((file) => `- ${file}`).join("\n");
 					return {
 						ok: true,
-						message: `已合并回 ${record.base}（${merged.commit ?? "?"}）。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
+						message: `${mergeOutcome}。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
 					};
 				}
 				const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
 				return {
 					ok: cleaned.ok,
 					message: cleaned.ok
-						? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
-						: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
+						? `${mergeOutcome}，worktree 与分支已清理。`
+						: `${mergeOutcome}，但清理没干净：${cleaned.reason ?? "未知"}`,
 				};
 			} finally {
 				releaseTargetGit?.();

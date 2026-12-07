@@ -1441,6 +1441,13 @@ export function mergeWorktree(
 ): {
 	ok: boolean;
 	commit?: string;
+	/**
+	 * 本次成功合并是否真的产出了新提交：
+	 * - squash 由「有没有暂存差异/有没有真的 commit」本地判定，不依赖任何额外读 HEAD；
+	 * - no-ff 只在合并前后都读到可靠完整 OID 时才比较，否则为 `undefined`（状态未知，不影响合并与清理）；
+	 * - `false` 只说明「这次没产生提交」，不能推断该分支历史已合入目标分支。
+	 */
+	newCommit?: boolean;
 	reason?: string;
 	conflicting?: string[];
 	/** 被 `.gitignore` 挡住、没进入合并提交的交付物（不阻断合并，只决定是否保留现场）。 */
@@ -1527,6 +1534,14 @@ export function mergeWorktree(
 			? `steward(${record.department}): 合入「${record.department}」部门成果 (${record.taskId})`
 			: `steward: ${record.taskId}`;
 	const commitMessage = customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg);
+	// squash 的真假完全由本地可见的状态（暂存差异 / commit 退出码）判定；no-ff 才需要前后对比完整 OID。
+	// 读 HEAD 只用于展示与 no-ff 的比较，读不到时绝不阻断合并，也不参与 squash 的真假判断。
+	const preOid = effectiveStrategy === "no-ff"
+		? (() => {
+				const headBefore = git(targetDir, ["rev-parse", "HEAD"]);
+				return headBefore.ok ? headBefore.stdout.trim() : undefined;
+			})()
+		: undefined;
 
 	if (effectiveStrategy === "squash") {
 		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${record.branch}`]);
@@ -1538,12 +1553,26 @@ export function mergeWorktree(
 					rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
 				}
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
-				return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+				return {
+					ok: true,
+					commit: sha.stdout || undefined,
+					newCommit: false,
+					ignored: ignored.files,
+					ignoredMore: ignored.more,
+					ignoredOk: ignored.ok,
+				};
 			}
 			const committed = git(targetDir, ["commit", "-m", commitMessage]);
 			if (committed.ok) {
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
-				return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+				return {
+					ok: true,
+					commit: sha.stdout || undefined,
+					newCommit: true,
+					ignored: ignored.files,
+					ignoredMore: ignored.more,
+					ignoredOk: ignored.ok,
+				};
 			}
 			git(targetDir, ["reset", "--merge"]);
 			return { ok: false, reason: (committed.stderr || committed.stdout || "squash commit failed").trim(), conflicting: [] };
@@ -1563,7 +1592,18 @@ export function mergeWorktree(
 	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, `refs/heads/${record.branch}`]);
 	if (merged.ok) {
 		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
-		return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+		// 只有前后都读到完整 OID 才敢下结论；任一不可读（如仓库状态损坏）就是「状态未知」。
+		const headAfter = git(targetDir, ["rev-parse", "HEAD"]);
+		const afterOid = headAfter.ok ? headAfter.stdout.trim() : undefined;
+		const newCommit = preOid && afterOid ? afterOid !== preOid : undefined;
+		return {
+			ok: true,
+			commit: sha.stdout || undefined,
+			newCommit,
+			ignored: ignored.files,
+			ignoredMore: ignored.more,
+			ignoredOk: ignored.ok,
+		};
 	}
 	// 失败不一定是冲突：脏工作区、hook、权限、Git 配置都会让 merge 退出。
 	// 先按**实际落下的现场**判定，只有真留下 MERGE_HEAD / unmerged 条目才敢说「本次冲突」，
