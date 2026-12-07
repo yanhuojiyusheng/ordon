@@ -67,6 +67,8 @@ async function runWorkerLoop() {
 	const { state, unsettledCheckEntries } = await import("./unit/lib/context.mjs");
 	const envSnapshot = { ...process.env };
 	const keepEnvKeys = new Set(["STEWARD_UNIT_BUILD", "PI_UNIT_VERBOSE", "PI_UNIT_CHECK_TIMEOUT_MS", "PI_UNIT_KEEP_TMP", "PI_STEWARD_DISABLE_TMP_CLEANUP", "PI_UNIT_SELF_FAIL"]);
+	/** worker 当前正在跑的那个域（供 signal 快照用）。 */
+	let activeRun = null;
 
 	const restoreEnv = () => {
 		for (const key of Object.keys(process.env)) {
@@ -85,17 +87,44 @@ async function runWorkerLoop() {
 		if (msg.type === "shutdown") {
 			process.exit(0);
 		}
+		if (msg.type === "snapshot") {
+			// 协调器收到信号/异常收口时来要一份「当前域已结算多少」的快照：
+			// 不主动推进度，只在被问时答一次，正常路径零额外输出。
+			const run = activeRun;
+			process.send({
+				type: "snapshot",
+				token: run?.token,
+				suite: run?.suite,
+				passed: run ? state.passed - run.before.passed : 0,
+				failed: run ? state.failed - run.before.failed : 0,
+				skipped: run ? state.skipped - run.before.skipped : 0,
+			});
+			return;
+		}
 		if (msg.type !== "run") return;
 		const { suite, token } = msg;
 		const before = { passed: state.passed, failed: state.failed, skipped: state.skipped };
 		const beforeUnsettledIds = new Set(unsettledCheckEntries().map((entry) => entry.id));
+		activeRun = { suite, token, before };
 		try {
 			await import(`./unit/${suite}`);
 		} catch (error) {
-			console.error(`FAIL  测试域 ${suite} 顶层异常: ${error instanceof Error ? error.stack || error.message : String(error)}`);
-			process.exit(1);
+			const errorText = error instanceof Error ? error.stack || error.message : String(error);
+			console.error(`FAIL  测试域 ${suite} 顶层异常: ${errorText}`);
+			const stats = {
+				passed: state.passed - before.passed,
+				failed: state.failed - before.failed,
+				skipped: state.skipped - before.skipped,
+				unsettled: unsettledCheckEntries().filter((entry) => !beforeUnsettledIds.has(entry.id)),
+			};
+			activeRun = null;
+			// 先确认 IPC 送达再退出：直接 process.exit 可能把消息丢掉，协调器就统计不到
+			// 这个域抛出前已经结算的 PASS/FAIL/SKIP（旧码正是这样把已完成用例漏计的）。
+			process.send({ type: "aborted", suite, token, ...stats, error: errorText }, () => process.exit(1));
+			return;
 		}
 		restoreEnv();
+		if (activeRun?.suite === suite) activeRun = null;
 		const sentinel = `${SENTINEL_PREFIX}${token}${SENTINEL_SUFFIX}`;
 		process.stdout.write(sentinel);
 		process.stderr.write(sentinel);
@@ -303,25 +332,46 @@ const unsettledFromPool = new Map();
 /**
  * 异常/中断收口用的已结算域记录。正常路径仍然只由 `finishUnitRun` 汇总，
  * 这里只服务于 worker abort、域顶层抛错与信号中断——避免正常/异常两边重复计数。
+ * `phase` 区分「完整结束」与「已开始未结束」；已结算的 PASS/FAIL/SKIP 无论域是否跑完都要计上。
  */
-const completedSuites = new Map();
-let interruptWorkers = () => {};
+const suiteRecords = new Map();
+/** 已派发（worker）或已开始 import（串行）的域，用来区分「已开始未结束」与「未开始」。 */
+const startedSuites = new Set();
+/** 串行路径当前域；信号/异常时用它补记这个域已结算的部分。 */
+let runningSuite = null;
+let interruptWorkers = async () => {};
+/** 异常收口时把已生成但仍压在 resultsBySuite 里的输出放出来；正常路径由结尾统一冲刷。 */
+let flushAbnormalOutputs = () => {};
 let abnormalStarted = false;
 
-/** 统一异常收口：打印已跑域、未跑数与「中断」状态，再按调用方给出的非 0 码退出。 */
+/** 统一异常收口：先取快照，再打印完整结束/已开始未结束/未开始三类域与已结算计数，最后按非 0 码退出。 */
 async function finishAbnormal(status, code) {
 	if (abnormalStarted) return;
 	abnormalStarted = true;
-	interruptWorkers();
-	const done = [...completedSuites.entries()];
-	const passed = done.reduce((sum, [, stats]) => sum + stats.passed, 0);
-	const failed = done.reduce((sum, [, stats]) => sum + stats.failed, 0);
-	const skipped = done.reduce((sum, [, stats]) => sum + stats.skipped, 0);
-	const unrun = selectedSuites.length - done.length;
-	const doneNames = done.map(([suite]) => suite);
+	// 能收到的都先收：并行 worker 在信号到达时回报当前域快照，串行直接用本进程 live state。
+	await interruptWorkers();
+	if (runningSuite && !suiteRecords.has(runningSuite.suite)) {
+		const { suite, before } = runningSuite;
+		suiteRecords.set(suite, {
+			phase: "aborted",
+			passed: state.passed - before.passed,
+			failed: state.failed - before.failed,
+			skipped: state.skipped - before.skipped,
+		});
+	}
+	// 抛出域的原始堆栈/已生成输出不能随 reject 丢掉：先放出来，再打中断汇总。
+	flushAbnormalOutputs();
+	const records = [...suiteRecords.entries()];
+	const doneNames = records.filter(([, stats]) => stats.phase === "done").map(([suite]) => suite);
+	const unfinishedNames = records.filter(([, stats]) => stats.phase !== "done").map(([suite]) => suite);
+	const passed = records.reduce((sum, [, stats]) => sum + stats.passed, 0);
+	const failed = records.reduce((sum, [, stats]) => sum + stats.failed, 0);
+	const skipped = records.reduce((sum, [, stats]) => sum + stats.skipped, 0);
+	const unrun = Math.max(0, selectedSuites.length - startedSuites.size);
+	const listOf = (names) => (names.length ? `（${names.join("、")}）` : "");
 	const lines = [
 		"",
-		`FAIL  测试运行${status}：已跑完 ${done.length} 个域${doneNames.length ? `（${doneNames.join("、")}）` : ""}，未跑 ${unrun} 个域`,
+		`FAIL  测试运行${status}：已跑完 ${doneNames.length} 个域${listOf(doneNames)}，开始未结束 ${unfinishedNames.length} 个域${listOf(unfinishedNames)}，未跑 ${unrun} 个域`,
 		`unit: 中断（${status}）· 已通过 ${passed}，失败 ${failed}，跳过 ${skipped}，未跑 ${unrun} 个域`,
 	];
 	process.exit(await flushStdoutThenExit(lines, code));
@@ -339,9 +389,27 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 	const workerCount = Math.min(workerLimit, queue.length);
 	const resultsBySuite = new Map();
 	const workers = new Set();
+	/** worker → 它当前正在跑的 run（供信号快照定位）。 */
+	const runs = new Map();
+	/** `token -> 快照消息`：信号收口时一次问齐，不推高频进度。 */
+	const snapshotsByToken = new Map();
 	let nextTokenSeq = 0;
 	let shuttingDown = false;
 	let aborted = false;
+	let outputFlushed = false;
+
+	/** 异常时只放一次输出（含 worker 原始堆栈与各域已生成的行），正常路径复用同一入口。 */
+	const flushOutputs = () => {
+		if (outputFlushed) return;
+		outputFlushed = true;
+		for (const suite of targetSuites) {
+			const res = resultsBySuite.get(suite);
+			if (!res) continue;
+			if (res.stdout) process.stdout.write(res.stdout);
+			if (res.stderr) process.stderr.write(res.stderr);
+		}
+	};
+	flushAbnormalOutputs = flushOutputs;
 
 	const killAllWorkers = () => {
 		shuttingDown = true;
@@ -353,20 +421,63 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 			}
 		}
 	};
-	interruptWorkers = killAllWorkers;
+	/** 信号收口：给每个仍在跑的 worker 要一次快照（最多等 300ms），能收到的计数都要计上。 */
+	const collectSnapshots = async () => {
+		const waiting = [];
+		for (const [worker, run] of runs) {
+			if (!run || suiteRecords.has(run.suite)) continue;
+			waiting.push(run.token);
+			try {
+				if (worker.connected) worker.send({ type: "snapshot" });
+			} catch {
+				// 通道已断就当作收不到，下面按 0 记
+			}
+		}
+		const deadline = Date.now() + 300;
+		while (waiting.some((token) => !snapshotsByToken.has(token)) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		for (const [, run] of runs) {
+			if (!run || suiteRecords.has(run.suite)) continue;
+			const snap = snapshotsByToken.get(run.token);
+			const out = run.readOutputs?.() ?? { stdout: "", stderr: "" };
+			resultsBySuite.set(run.suite, {
+				passed: snap?.passed ?? 0,
+				failed: snap?.failed ?? 0,
+				skipped: snap?.skipped ?? 0,
+				stdout: stripSentinels(out.stdout),
+				stderr: stripSentinels(out.stderr),
+			});
+			suiteRecords.set(run.suite, {
+				phase: "aborted",
+				passed: snap?.passed ?? 0,
+				failed: snap?.failed ?? 0,
+				skipped: snap?.skipped ?? 0,
+			});
+		}
+	};
+	/** 快照只问一次：异常与信号可能同时到达，两边都必须等同一份在途计数，不能谁先到谁杀。 */
+	let snapshotsPromise = null;
+	const collectOnce = () => (snapshotsPromise ??= collectSnapshots());
+	interruptWorkers = async () => {
+		shuttingDown = true;
+		await collectOnce();
+		killAllWorkers();
+	};
 
 	try {
 		await new Promise((resolveAll, rejectAll) => {
 			let remaining = targetSuites.length;
 
-			const abortOnWorkerCrash = (suite, stdoutText, stderrText, detail) => {
+			const abortOnWorkerCrash = async (suite, detail, alreadyReported = false) => {
 				if (aborted) return;
 				aborted = true;
-				const cleanStdout = stripSentinels(stdoutText);
-				const cleanStderr = stripSentinels(stderrText);
-				if (cleanStdout) process.stdout.write(cleanStdout);
-				if (cleanStderr) process.stderr.write(cleanStderr);
-				if (!cleanStdout.includes("FAIL  ") && !cleanStderr.includes("FAIL  ")) {
+				// 先收在途域的快照（它们已结算的 PASS/FAIL/SKIP 只在 worker 里），再统一清进程；
+				// 收不到的域仍会在 collectSnapshots 里按 0 记「已开始未结束」，不会退化成未跑。
+				await collectOnce();
+				const res = suite ? resultsBySuite.get(suite) : undefined;
+				const captured = `${res?.stdout ?? ""}${res?.stderr ?? ""}`;
+				if (!alreadyReported && !captured.includes("FAIL  ")) {
 					console.error(`FAIL  测试域 ${suite ?? "(未知)"} 异常终止（${detail}）`);
 				}
 				killAllWorkers();
@@ -411,12 +522,15 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 						token,
 						sentinel: `${SENTINEL_PREFIX}${token}${SENTINEL_SUFFIX}`,
 						doneMsg: null,
+						readOutputs: () => ({ stdout: stdoutBuf, stderr: stderrBuf }),
 					};
+					runs.set(child, current);
+					startedSuites.add(suite);
 					child.send({ type: "run", suite, token });
 				};
 
 				const tryComplete = () => {
-					if (!current || !current.doneMsg) return;
+					if (aborted || !current || !current.doneMsg) return;
 					const outIdx = stdoutBuf.indexOf(current.sentinel);
 					const errIdx = stderrBuf.indexOf(current.sentinel);
 					if (outIdx === -1 || errIdx === -1) return;
@@ -429,7 +543,8 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 					const { suite, passed, failed, skipped, unsettled } = current.doneMsg;
 					for (const entry of unsettled ?? []) unsettledFromPool.set(`${suite}#${entry.id}`, entry.name);
 					resultsBySuite.set(suite, { passed, failed, skipped, stdout: suiteStdout, stderr: suiteStderr });
-					completedSuites.set(suite, { passed, failed, skipped });
+					suiteRecords.set(suite, { phase: "done", passed, failed, skipped });
+					runs.delete(child);
 					current = null;
 					remaining -= 1;
 					if (remaining === 0) {
@@ -461,25 +576,69 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 						dispatchNext();
 						return;
 					}
+					if (msg.type === "snapshot") {
+						if (msg.token) snapshotsByToken.set(msg.token, msg);
+						return;
+					}
+					if (msg.type === "aborted" && current && msg.token === current.token) {
+						current.abortedMsg = msg;
+						return;
+					}
 					if (msg.type === "done" && current && msg.token === current.token) {
 						current.doneMsg = msg;
 						tryComplete();
 					}
 				});
 				child.on("error", (err) => {
-					abortOnWorkerCrash(current?.suite, stdoutBuf, stderrBuf, `spawn error: ${err.message}`);
+					void abortOnWorkerCrash(current?.suite, `spawn error: ${err.message}`);
 				});
 				child.on("close", (code, signal) => {
 					workers.delete(child);
+					runs.delete(child);
 					if (shuttingDown || aborted) return;
+					const abortedMsg = current?.abortedMsg;
+					if (abortedMsg && current) {
+						const suite = abortedMsg.suite ?? current.suite;
+						for (const entry of abortedMsg.unsettled ?? []) unsettledFromPool.set(`${suite}#${entry.id}`, entry.name);
+						resultsBySuite.set(suite, {
+							passed: abortedMsg.passed ?? 0,
+							failed: abortedMsg.failed ?? 0,
+							skipped: abortedMsg.skipped ?? 0,
+							stdout: stripSentinels(stdoutBuf),
+							stderr: stripSentinels(stderrBuf),
+						});
+						suiteRecords.set(suite, {
+							phase: "aborted",
+							passed: abortedMsg.passed ?? 0,
+							failed: abortedMsg.failed ?? 0,
+							skipped: abortedMsg.skipped ?? 0,
+						});
+						stdoutBuf = "";
+						stderrBuf = "";
+						current = null;
+						void abortOnWorkerCrash(suite, `code=${code}, signal=${signal}`, true);
+						return;
+					}
+					if (current) {
+						// 域已开始但还没汇报过任何结算（如被 SIGKILL）：按 0 记「已开始未结束」，
+						// 已生成的部分输出仍挂到 resultsBySuite，统一由异常收口冲刷，不随 reject 丢掉。
+						resultsBySuite.set(current.suite, {
+							passed: 0,
+							failed: 0,
+							skipped: 0,
+							stdout: stripSentinels(stdoutBuf),
+							stderr: stripSentinels(stderrBuf),
+						});
+						suiteRecords.set(current.suite, { phase: "aborted", passed: 0, failed: 0, skipped: 0 });
+					}
 					if (current || code !== 0 || signal) {
-						abortOnWorkerCrash(current?.suite, stdoutBuf, stderrBuf, `code=${code}, signal=${signal}`);
+						void abortOnWorkerCrash(current?.suite, `code=${code}, signal=${signal}`);
 					}
 				});
 			}
 		});
 	} finally {
-		interruptWorkers = () => {};
+		interruptWorkers = async () => {};
 		if (workers.size > 0 && !aborted) {
 			await new Promise((resolve) => {
 				const timer = setTimeout(resolve, 250);
@@ -500,12 +659,11 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 	for (const suite of targetSuites) {
 		const res = resultsBySuite.get(suite);
 		if (!res) continue;
-		if (res.stdout) process.stdout.write(res.stdout);
-		if (res.stderr) process.stderr.write(res.stderr);
 		state.passed += res.passed;
 		state.failed += res.failed;
 		state.skipped += res.skipped;
 	}
+	flushOutputs();
 }
 
 function stripSentinels(text) {
@@ -560,8 +718,12 @@ try {
 	} else {
 		for (const suite of selectedSuites) {
 			const before = { passed: state.passed, failed: state.failed, skipped: state.skipped };
+			startedSuites.add(suite);
+			runningSuite = { suite, before };
 			await import(`./unit/${suite}`);
-			completedSuites.set(suite, {
+			runningSuite = null;
+			suiteRecords.set(suite, {
+				phase: "done",
 				passed: state.passed - before.passed,
 				failed: state.failed - before.failed,
 				skipped: state.skipped - before.skipped,
@@ -570,6 +732,18 @@ try {
 	}
 } catch (error) {
 	runError = error;
+	// 串行域顶层抛错：在本进程里已经结算的 PASS/FAIL/SKIP 还在 state 里，
+	// 必须把这个「已开始未结束」域的部分计数补进收口记录，否则异常汇总会少计。
+	if (runningSuite && !suiteRecords.has(runningSuite.suite)) {
+		const { suite, before } = runningSuite;
+		suiteRecords.set(suite, {
+			phase: "aborted",
+			passed: state.passed - before.passed,
+			failed: state.failed - before.failed,
+			skipped: state.skipped - before.skipped,
+		});
+		runningSuite = null;
+	}
 } finally {
 	process.off("SIGINT", onSignal);
 	process.off("SIGTERM", onSignal);

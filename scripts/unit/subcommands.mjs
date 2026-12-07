@@ -1541,66 +1541,132 @@ await check("unit runner：已启动但未完成的用例不会被算成全量�
 	}
 });
 
-await check("unit runner：异常/中断路径打印已跑域、未跑数与中断状态，正常路径不重复", async () => {
-	const { rmSync } = await import("node:fs");
+await check("unit runner：异常/中断路径准确汇总已结算计数，区分完整/已开始未结束/未开始，正常路径不重复", async () => {
+	const { rmSync, mkdtempSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join: joinPath } = await import("node:path");
 	const { buildDir } = await import("./lib/context.mjs");
-	const header = 'import { check } from "./lib/context.mjs";\n';
+	const header = 'import { check, skip } from "./lib/context.mjs";\n';
 	const passFixture = `${header}${fixtureCheck("夹具：崩溃前通过", "\t// 正常结算")}`;
 	const crashFixture = 'throw new Error("夹具：域内异常（顶层）");\n';
-	const slowFixture = `${header}await new Promise((resolve) => setTimeout(resolve, 3000));\n`;
+	// 域内先结算 PASS×2 + SKIP×1 再抛错：这些计数必须进异常汇总（旧码只累计已完成域，全丢）。
+	const partialCrashFixture = `${header}${fixtureCheck("夹具：崩溃前通过1", "\t// 正常结算")}\n${fixtureCheck("夹具：崩溃前通过2", "\t// 正常结算")}\n${fixtureCheck("夹具：崩溃前跳过", '\tskip("夹具：跳过");')}\nthrow new Error("夹具：结算后域内异常");\n`;
+	// 信号夹具：结算 1 条 PASS 后落里程碑文件再长睡。里程碑落在磁盘上，串行/并行池外都能观测，
+	// 不依赖被协调器缓冲的子进程 stdout 决定 SIGINT 时机。
+	const signalFixture = (marker) => `import { check } from "./lib/context.mjs";\nimport { writeFileSync } from "node:fs";\nimport { join } from "node:path";\n${fixtureCheck(`夹具：${marker} 通过`, "\t// 正常结算")}\nwriteFileSync(join(process.env.FIXTURE_MILESTONE_DIR, "${marker}"), "ok");\nawait new Promise((resolve) => setTimeout(resolve, 5000));\n`;
+	// 并发异常夹具：先结算 PASS×2 + SKIP×1，等另一个域落里程碑（证明它已有 1 条 PASS 且在跑）再顶层抛错。
+	const abortFixture = `import { check, skip } from "./lib/context.mjs";\nimport { existsSync } from "node:fs";\nimport { join } from "node:path";\n${fixtureCheck("夹具：并发异常前通过1", "\t// 正常结算")}\n${fixtureCheck("夹具：并发异常前通过2", "\t// 正常结算")}\n${fixtureCheck("夹具：并发异常前跳过", '\tskip("夹具：跳过");')}\nwhile (!existsSync(join(process.env.FIXTURE_MILESTONE_DIR, "A"))) await new Promise((resolve) => setTimeout(resolve, 10));\nthrow new Error("夹具：并发域内异常（顶层）");\n`;
 	const box = await buildUnsettledSandbox({
 		"fault.mjs": passFixture,
 		"zz-crash.mjs": crashFixture,
-		"zz-slow.mjs": slowFixture,
+		"zz-partial.mjs": partialCrashFixture,
+		"zz-abort.mjs": abortFixture,
+		"zz-slow-a.mjs": signalFixture("A"),
+		"zz-slow-b.mjs": signalFixture("B"),
 	});
+	const milestoneDir = mkdtempSync(joinPath(tmpdir(), "steward-unit-milestone-"));
+	// 并发异常夹具需要独立里程碑，否则 A 标记会提前满足后续 SIGINT 用例，把信号打在启动前。
+	const abortMilestoneDir = mkdtempSync(joinPath(tmpdir(), "steward-unit-abort-milestone-"));
 	try {
-		// 串行域顶层抛错：旧码只有 Node 堆栈和 exit 1，收口汇总一个字都没有。
+		// 串行域顶层抛错（该域未结算过用例）：已跑完 1、开始未结束 1、未跑 0。
 		const serial = await runUnsettledCli(box.proj, ["--serial", "fault", "zz-crash"], buildDir);
 		assert(serial.status === 1, `域内异常应以 1 退出：${serial.out}`);
 		assert(serial.out.includes("FAIL  测试运行域异常"), `异常收口应点名域异常：${serial.out}`);
-		assert(serial.out.includes("已跑完 1 个域（fault.mjs）") && serial.out.includes("未跑 1 个域"), `应汇总已跑域与未跑数：${serial.out}`);
+		assert(
+			serial.out.includes("已跑完 1 个域（fault.mjs）") && serial.out.includes("开始未结束 1 个域（zz-crash.mjs）") && serial.out.includes("未跑 0 个域"),
+			`应区分完整结束/已开始未结束/未开始：${serial.out}`,
+		);
 		assert(serial.out.includes("unit: 中断"), `应打印中断状态：${serial.out}`);
 		assert(serial.out.split("unit: 中断").length - 1 === 1, `正常/异常汇总不得重复：${serial.out}`);
 
-		// 并行池 worker 异常退出：同样要汇总，且只汇总一次。
-		const parallel = await runUnsettledCli(box.proj, ["-j", "2", "fault", "zz-crash"], buildDir);
+		// 串行：抛错域内已结算的 PASS/SKIP 必须计上（旧码这里是 已通过 1 / 跳过 0）。
+		const serialPartial = await runUnsettledCli(box.proj, ["--serial", "fault", "zz-partial"], buildDir);
+		assert(serialPartial.status === 1, `串行域内异常应以 1 退出：${serialPartial.out}`);
+		assert(serialPartial.out.includes("开始未结束 1 个域（zz-partial.mjs）"), `应把抛错域归为已开始未结束：${serialPartial.out}`);
+		assert(
+			serialPartial.out.includes("已通过 3，失败 0，跳过 1，未跑 0 个域"),
+			`串行异常要计上域内已结算的 PASS/SKIP：${serialPartial.out}`,
+		);
+		assert(serialPartial.out.split("unit: 中断").length - 1 === 1, `串行异常汇总不得重复：${serialPartial.out}`);
+
+		// 并行池 worker 异常退出：另一域已在跑且有结算时，先取快照再清进程；抛出域的原始堆栈必须可见。
+		process.env.FIXTURE_MILESTONE_DIR = abortMilestoneDir;
+		const parallel = await runUnsettledCli(box.proj, ["-j", "2", "zz-abort", "zz-slow-a"], buildDir);
+		delete process.env.FIXTURE_MILESTONE_DIR;
 		assert(parallel.status === 1, `worker 异常应以 1 退出：${parallel.out}`);
-		assert(parallel.out.includes("unit: 中断") && parallel.out.includes("未跑"), `worker abort 应汇总中断/未跑：${parallel.out}`);
+		assert(
+			parallel.out.includes("已通过 3，失败 0，跳过 1，未跑 0 个域"),
+			`worker 异常要计上两域已结算的 PASS/SKIP（快照 2+1+1）：${parallel.out}`,
+		);
+		assert(
+			parallel.out.includes("开始未结束 2 个域（zz-abort.mjs、zz-slow-a.mjs）"),
+			`并发的两个域都应归为已开始未结束：${parallel.out}`,
+		);
+		assert(parallel.out.includes("夹具：并发域内异常（顶层）"), `不能丢抛出域的原始顶层堆栈：${parallel.out}`);
+		assert(parallel.out.includes("unit: 中断"), `worker abort 应汇总中断：${parallel.out}`);
 		assert(parallel.out.split("unit: 中断").length - 1 === 1, `worker abort 汇总不得重复：${parallel.out}`);
 
-		// 信号中断必须保留 SIGINT 的 130 退出码，而不是被当成普通失败 1。
+		// 信号中断必须保留 SIGINT 的 130 退出码，且串行/并行都要保留信号到达前已结算的 PASS。
 		if (process.platform !== "win32") {
-			const signal = await runSignalCli(box.proj, "zz-slow", buildDir);
-			assert(signal.code === 130, `SIGINT 应以 130 退出：code=${signal.code} signal=${signal.signal} out=${signal.out}`);
-			assert(signal.out.includes("unit: 中断（收到 SIGINT）"), `SIGINT 应打印中断汇总：${signal.out}`);
-			assert(signal.out.includes("已跑完 0 个域") && signal.out.includes("未跑 1 个域"), `中断应报已跑/未跑：${signal.out}`);
+			const serialSignal = await runSignalCli(box.proj, ["--serial", "zz-slow-a"], buildDir, milestoneDir, ["A"]);
+			assert(serialSignal.code === 130, `SIGINT 应以 130 退出：code=${serialSignal.code} signal=${serialSignal.signal} out=${serialSignal.out}`);
+			assert(serialSignal.out.includes("unit: 中断（收到 SIGINT）"), `SIGINT 应打印中断汇总：${serialSignal.out}`);
+			assert(
+				serialSignal.out.includes("开始未结束 1 个域（zz-slow-a.mjs）") && serialSignal.out.includes("已通过 1，失败 0，跳过 0，未跑 0 个域"),
+				`串行中断要计上信号前已结算的 PASS：${serialSignal.out}`,
+			);
+			assert(serialSignal.out.split("unit: 中断").length - 1 === 1, `SIGINT 汇总不得重复：${serialSignal.out}`);
+
+			const parallelSignal = await runSignalCli(box.proj, ["-j", "2", "zz-slow-a", "zz-slow-b"], buildDir, milestoneDir, ["A", "B"]);
+			assert(parallelSignal.code === 130, `并行池 SIGINT 应以 130 退出：code=${parallelSignal.code} signal=${parallelSignal.signal} out=${parallelSignal.out}`);
+			assert(parallelSignal.out.includes("unit: 中断（收到 SIGINT）"), `并行池 SIGINT 应打印中断汇总：${parallelSignal.out}`);
+			assert(
+				parallelSignal.out.includes("已通过 2，失败 0，跳过 0，未跑 0 个域") && parallelSignal.out.includes("开始未结束 2 个域"),
+				`并行池中断要按 worker 快照计上两域各 1 条 PASS：${parallelSignal.out}`,
+			);
+			assert(parallelSignal.out.split("unit: 中断").length - 1 === 1, `并行池 SIGINT 汇总不得重复：${parallelSignal.out}`);
 		}
 	} finally {
 		rmSync(box.sandbox, { recursive: true, force: true });
+		rmSync(milestoneDir, { recursive: true, force: true });
+		rmSync(abortMilestoneDir, { recursive: true, force: true });
 	}
 });
 
-async function runSignalCli(proj, domain, buildDir) {
+async function runSignalCli(proj, args, buildDir, milestoneDir, markers) {
 	const { spawn } = await import("node:child_process");
+	const { existsSync } = await import("node:fs");
 	const { join } = await import("node:path");
-	const child = spawn(process.execPath, [join(proj, "scripts", "unit.mjs"), "--skip-build", "--serial", domain], {
+	const child = spawn(process.execPath, [join(proj, "scripts", "unit.mjs"), "--skip-build", ...args], {
 		cwd: proj,
-		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_VERBOSE: "" },
+		env: {
+			...process.env,
+			STEWARD_UNIT_BUILD: buildDir,
+			PI_UNIT_VERBOSE: "",
+			FIXTURE_MILESTONE_DIR: milestoneDir,
+		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	let out = "";
 	child.stdout.on("data", (chunk) => { out += chunk; });
 	child.stderr.on("data", (chunk) => { out += chunk; });
-	const timer = setTimeout(() => child.kill("SIGINT"), 1500);
-	const killer = setTimeout(() => child.kill("SIGKILL"), 5000);
+	// 里程碑文件全部出现后才发 SIGINT，避免负载抖动下把信号打在用例结算之前。
+	const deadline = Date.now() + 10_000;
+	const poll = setInterval(() => {
+		if (markers.every((marker) => existsSync(join(milestoneDir, marker)) || Date.now() >= deadline)) {
+			clearInterval(poll);
+			child.kill("SIGINT");
+		}
+	}, 20);
+	const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
 	return await new Promise((resolve) => {
 		child.on("close", (code, signal) => {
-			clearTimeout(timer);
+			clearInterval(poll);
 			clearTimeout(killer);
 			resolve({ code, signal, out });
 		});
 		child.on("error", (error) => {
-			clearTimeout(timer);
+			clearInterval(poll);
 			clearTimeout(killer);
 			resolve({ code: null, signal: null, out: `${out}${error.message}` });
 		});
