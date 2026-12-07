@@ -2297,6 +2297,41 @@ await check("view：流水线主日志缺尾换行时自动补分隔，28 列帮
 	}
 });
 
+await check("view：矮终端帮助浮层截断时给出未显示行数，高窗口不误报", async () => {
+	const feed = new ViewFeed();
+	const snap = buildViewSnapshot(makeSnapshotSource(makeTeamFixture(0, 0)), feed, {
+		inMode: true,
+		bossCost: 0,
+		bossTokens: 0,
+		now: 2000,
+	});
+	const renderHelp = (w, h) => {
+		const layout = computeLayout(snap, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
+		const geo = helpOverlayGeometry(layout, false);
+		const lines = renderViewLines(snap, layout, createPalette(undefined, false), {
+			now: 2000,
+			selectedId: "boss",
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: true,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			linkMode: "none",
+			arrows: [],
+		}).map((l) => stripTerminalSequences(l));
+		return { geo, lines };
+	};
+	const short = renderHelp(28, 12);
+	assert(short.geo, "28×12 下帮助浮层应存在");
+	const lastRow = short.lines[short.geo.y + short.geo.boxH - 2] ?? "";
+	assert(/… 还有 \d+ 行放不下/.test(lastRow), `矮终端最后一行应提示未显示行数：${JSON.stringify(lastRow)}`);
+	assert(short.lines[short.geo.y + short.geo.boxH - 2].includes("│"), "提示行不得覆盖左右边框");
+	const tall = renderHelp(80, 40);
+	assert(tall.geo && !tall.lines.some((l) => l.includes("放不下")), "高窗口放得下全部行时不得写截断提示");
+	assert(tall.lines.some((l) => l.includes("淡点线")), "高窗口应完整画出最后一条图例");
+});
+
 await check("view：多级树形部门全量展示（不按两级裁剪）、树序排列且列头/列表/详情均显示父子层级", async () => {
 	const team = {
 		version: 1,
