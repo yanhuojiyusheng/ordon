@@ -1077,3 +1077,29 @@ await check(
 		assert(!after.has("fill-0"), "下一轮压缩应正常裁掉窗口外普通历史");
 	},
 );
+
+await check("结单历史：压缩原子覆写失败时必须清理半成品 *.tmp，成功路径正常落盘无残留", async () => {
+	const { readdirSync } = await import("node:fs");
+	const { replaceTaskHistoryAtomic } = await load("workflow/task-history.js");
+	const { paths } = freshProject("task-history-compact-tmp");
+	const logsDir = dirname(paths.taskHistory);
+	mkdirSync(logsDir, { recursive: true });
+	// 目标被目录占位 → renameSync 失败，必须清理同目录下创建的 *.tmp
+	mkdirSync(paths.taskHistory, { recursive: true });
+	let failed = false;
+	try {
+		replaceTaskHistoryAtomic(paths.taskHistory, '{"taskId":"t-1"}\n');
+	} catch {
+		failed = true;
+	}
+	assert(failed, "目标被目录占位时 replaceTaskHistoryAtomic 应抛错");
+	const leftoversAfterFail = readdirSync(logsDir).filter((n) => n.endsWith(".tmp"));
+	assert(leftoversAfterFail.length === 0, `rename 失败后不得残留 *.tmp：${leftoversAfterFail.join(", ")}`);
+
+	// 正常文件目标 → 成功覆写且无 *.tmp 残留
+	rmSync(paths.taskHistory, { recursive: true, force: true });
+	replaceTaskHistoryAtomic(paths.taskHistory, '{"taskId":"t-ok"}\n');
+	assert(readFileSync(paths.taskHistory, "utf8") === '{"taskId":"t-ok"}\n', "成功路径应原子写入完整内容");
+	const leftoversAfterOk = readdirSync(logsDir).filter((n) => n.endsWith(".tmp"));
+	assert(leftoversAfterOk.length === 0, `成功路径也不得残留 *.tmp：${leftoversAfterOk.join(", ")}`);
+});

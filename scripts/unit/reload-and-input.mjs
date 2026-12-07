@@ -462,3 +462,74 @@ await check("P1 回归：pause 屏障回执按会话归属落盘，同团队新�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("过期清扫：sweepStaleBossOwnerBuffers 仅清理超期废弃会话归属缓冲，保留当前会话、近期缓冲、公共文件、软链及持锁窗口", async () => {
+	const { mkdirSync, symlinkSync, utimesSync } = await import("node:fs");
+	const { DatabaseSync } = await import("node:sqlite");
+	const { bossBufferFile, bossBufferOwnerFile } = await load("project/paths.js");
+	const { DEFAULT_STALE_OWNER_BUFFER_MS, sweepStaleBossOwnerBuffers } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sweep-owner-buf-"));
+	try {
+		const paths = stewardPaths(dir);
+		mkdirSync(paths.root, { recursive: true });
+		mkdirSync(paths.locks, { recursive: true });
+		const now = Date.now();
+		const oldMs = now - DEFAULT_STALE_OWNER_BUFFER_MS - 60_000;
+		const recentMs = now - 60_000;
+		const oldDate = new Date(oldMs);
+		const recentDate = new Date(recentMs);
+
+		const staleFile = bossBufferOwnerFile(paths, "sess-abandoned");
+		const ownFile = bossBufferOwnerFile(paths, "sess-current");
+		const recentFile = bossBufferOwnerFile(paths, "sess-recent");
+		const freshJsonOldMtime = bossBufferOwnerFile(paths, "sess-fresh-json");
+		const sharedFile = bossBufferFile(paths);
+		const linkTarget = join(dir, "external.json");
+		const linkFile = bossBufferOwnerFile(paths, "sess-symlink");
+
+		writeFileSync(staleFile, JSON.stringify({ version: 1, items: [{ text: "old" }], updatedAt: oldMs }));
+		utimesSync(staleFile, oldDate, oldDate);
+
+		writeFileSync(ownFile, JSON.stringify({ version: 1, items: [{ text: "mine" }], updatedAt: oldMs }));
+		utimesSync(ownFile, oldDate, oldDate);
+
+		writeFileSync(recentFile, JSON.stringify({ version: 1, items: [{ text: "new" }], updatedAt: recentMs }));
+		utimesSync(recentFile, recentDate, recentDate);
+
+		writeFileSync(freshJsonOldMtime, JSON.stringify({ version: 1, items: [{ text: "fresh-json" }], updatedAt: recentMs }));
+		utimesSync(freshJsonOldMtime, oldDate, oldDate);
+
+		writeFileSync(sharedFile, JSON.stringify({ version: 1, items: [{ text: "shared" }], updatedAt: oldMs }));
+		utimesSync(sharedFile, oldDate, oldDate);
+
+		writeFileSync(linkTarget, "keep");
+		symlinkSync(linkTarget, linkFile);
+
+		// 1) state 锁被独立连接占用时非阻塞跳过，不阻塞也不删除
+		const holder = new DatabaseSync(join(paths.locks, "state.sqlite"), { timeout: 0 });
+		holder.exec("BEGIN EXCLUSIVE");
+		let skippedLocked = [];
+		try {
+			skippedLocked = sweepStaleBossOwnerBuffers(paths, { keepSessionId: "sess-current", now });
+		} finally {
+			holder.exec("COMMIT");
+			holder.close();
+		}
+		assert(skippedLocked.length === 0 && existsSync(staleFile), "state 锁忙时应保守跳过清扫");
+
+		// 2) 锁释放后仅清掉超期废弃文件，其余全部保留
+		const removed = sweepStaleBossOwnerBuffers(paths, { keepSessionId: "sess-current", now });
+		assert(
+			removed.length === 1 && removed[0] === staleFile,
+			`应仅清扫废弃会话缓冲：${JSON.stringify(removed)}`,
+		);
+		assert(!existsSync(staleFile), "超期废弃归属缓冲应已删除");
+		assert(existsSync(ownFile), "当前活跃会话自身归属缓冲不得删除");
+		assert(existsSync(recentFile), "7 天内近期会话缓冲不得删除");
+		assert(existsSync(freshJsonOldMtime), "JSON updatedAt 仍在阈值内时不得删除");
+		assert(existsSync(sharedFile), "团队公共 boss-buffer.json 不得被清扫");
+		assert(existsSync(linkTarget), "符号链接及目标文件不得被删除");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

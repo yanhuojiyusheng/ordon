@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
@@ -102,6 +103,80 @@ function fileStatKey(path: string): string {
 	} catch {
 		return "missing";
 	}
+}
+
+/** 会话专属 Boss 缓冲文件（`boss-buffer.owner-*.json`）的过期清扫阈值：7 天无更新视为废弃会话残留。 */
+export const DEFAULT_STALE_OWNER_BUFFER_MS = 7 * 24 * 60 * 60 * 1000;
+const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
+
+/**
+ * 清扫长期废弃会话遗留的 `boss-buffer.owner-*.json`：
+ * - 跳过当前活跃会话自身的归属文件（`keepSessionId`）、公共 `boss-buffer.json` 及非普通文件（目录/软链）；
+ * - 仅当文件 `mtimeMs` 与（若可读）JSON 内 `updatedAt` 均超过 `maxAgeMs` 时，在非阻塞 `state` 锁内二次复核后删除；
+ * - 锁忙或文件系统异常时保守跳过，不影响正常前台运行。
+ */
+export function sweepStaleBossOwnerBuffers(
+	paths: Pick<StewardPaths, "root" | "locks">,
+	options: { keepSessionId?: string; maxAgeMs?: number; now?: number } = {},
+): string[] {
+	if (!existsSync(paths.root)) return [];
+	const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_STALE_OWNER_BUFFER_MS);
+	const now = options.now ?? Date.now();
+	const keepFile = options.keepSessionId ? bossBufferOwnerFile(paths, options.keepSessionId) : undefined;
+	let names: string[];
+	try {
+		names = readdirSync(paths.root);
+	} catch {
+		return [];
+	}
+	const isStaleOwnerBuffer = (file: string): boolean => {
+		let st: ReturnType<typeof lstatSync>;
+		try {
+			st = lstatSync(file);
+		} catch {
+			return false;
+		}
+		if (!st.isFile() || st.isSymbolicLink()) return false;
+		if (now - st.mtimeMs < maxAgeMs) return false;
+		try {
+			const parsed = JSON.parse(readFileSync(file, "utf8")) as { updatedAt?: unknown };
+			if (typeof parsed?.updatedAt === "number" && Number.isFinite(parsed.updatedAt) && now - parsed.updatedAt < maxAgeMs) {
+				return false;
+			}
+		} catch {
+			// 已损坏且 mtime 超过阈值，允许按 mtime 清理。
+		}
+		return true;
+	};
+	const candidates: string[] = [];
+	for (const name of names) {
+		if (!BOSS_OWNER_BUFFER_RE.test(name)) continue;
+		const file = join(paths.root, name);
+		if (keepFile && file === keepFile) continue;
+		if (isStaleOwnerBuffer(file)) candidates.push(file);
+	}
+	if (candidates.length === 0) return [];
+	const removed: string[] = [];
+	try {
+		withStateLock(
+			paths,
+			() => {
+				for (const file of candidates) {
+					if (!isStaleOwnerBuffer(file)) continue;
+					try {
+						rmSync(file, { force: true });
+						removed.push(file);
+					} catch {
+						// 单条删除失败跳过。
+					}
+				}
+			},
+			{ timeoutMs: 0 },
+		);
+	} catch {
+		// state 锁忙时本轮跳过，留待下轮清扫。
+	}
+	return removed;
 }
 
 /**
@@ -612,6 +687,11 @@ export class StewardRuntime {
 				});
 			} catch {
 				// 后台清扫绝不影响正常工作。
+			}
+			try {
+				sweepStaleBossOwnerBuffers(this.paths, { keepSessionId: this.options.sessionId });
+			} catch {
+				// 废弃会话缓冲清扫失败不影响正常工作。
 			}
 		};
 		this.tmpSweepTimer = setTimeout(() => {

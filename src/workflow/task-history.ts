@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
@@ -296,6 +296,22 @@ function compactTaskHistory(paths: StewardPaths): void {
 	}
 }
 
+/** 原子覆写历史文件并在写盘/rename 失败时清理半成品 `.tmp`，避免在 `logs/` 下遗留无主临时文件。 */
+export function replaceTaskHistoryAtomic(targetPath: string, content: string): void {
+	const tmp = `${targetPath}.${process.pid}.tmp`;
+	try {
+		writeFileSync(tmp, content, "utf8");
+		renameSync(tmp, targetPath);
+	} catch (error) {
+		try {
+			unlinkSync(tmp);
+		} catch {
+			// 半成品临时文件可能未落盘或已被清理：无需处理。
+		}
+		throw error;
+	}
+}
+
 /** 真正执行裁剪（调用方已同时持有任务历史锁与 state 锁）。 */
 function compactTaskHistoryLocked(paths: StewardPaths): void {
 	const content = readFileSync(paths.taskHistory, "utf8");
@@ -311,9 +327,7 @@ function compactTaskHistoryLocked(paths: StewardPaths): void {
 	if (!keepIds) return;
 	const recentFrom = Math.max(0, kept.length - MAX_TASK_HISTORY);
 	const trimmed = kept.filter((row, index) => index >= recentFrom || keepIds.has(row.taskId));
-	const tmp = `${paths.taskHistory}.${process.pid}.tmp`;
-	writeFileSync(tmp, `${trimmed.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
-	renameSync(tmp, paths.taskHistory);
+	replaceTaskHistoryAtomic(paths.taskHistory, `${trimmed.map((item) => JSON.stringify(item)).join("\n")}\n`);
 }
 
 /**
