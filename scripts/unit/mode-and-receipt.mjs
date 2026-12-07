@@ -4311,48 +4311,77 @@ await check("rack 结算切片：助手 stopReason=error 透传真实 error（�
 await check("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _startRun 引发 already processing；异常后门控不死锁", async () => {
 	const { createPromptGate } = await load("rack/rack-protocol.js");
 	const gate = createPromptGate();
-	let isStreaming = false;
-	let concurrentStarts = 0;
-	let activeStarts = 0;
+
+	// 全程只用显式阶段同步，不设墙钟计时器：旧用例用 15ms 预检对 40ms 占用窗口，满载调度抖动或
+	// 预检稍慢（>25ms）时第三路会合法地在首轮占用结束后开跑，断言却逼它 queued，于是假红
+	// （曾见 notice:started,6c65ff:queued,628aca:started）。
+	const preparations = Promise.withResolvers(); // 预检里的异步 _preparePrompt，三路都已入队后才放行
+	const releaseWindow = Promise.withResolvers(); // 首轮占用窗口，后两路都判定 queued 后才关
+	const done = new Map();
+	const entered = [];
 	const dispositions = [];
+	let isStreaming = false;
+	let activeStarts = 0;
+	let concurrentStarts = 0;
+	let preflightsInFlight = 0;
 
-	const fakePrompt = (label) => gate.enqueue(async (release) => {
-		// 模拟异步 _preparePrompt（输入钩子 / 鉴权），此时 isStreaming 尚未被本调用置 true。
-		await new Promise((r) => setTimeout(r, 15));
-		if (isStreaming) {
-			dispositions.push(`${label}:queued`);
+	const fakePrompt = (label) => {
+		const finished = Promise.withResolvers();
+		done.set(label, finished);
+		return gate.enqueue(async (release) => {
+			entered.push(label);
+			preflightsInFlight += 1;
+			// 模拟异步 _preparePrompt（输入钩子 / 鉴权），此时 isStreaming 尚未被本调用置 true。
+			await preparations.promise;
+			preflightsInFlight -= 1;
+			if (isStreaming) {
+				// 首轮仍在占用，本路以 queued 放行，不进入 _startRun。
+				dispositions.push(`${label}:queued`);
+				release();
+				finished.resolve();
+				return;
+			}
+			isStreaming = true;
+			activeStarts += 1;
+			if (preflightsInFlight > 0) concurrentStarts += 1;
+			dispositions.push(`${label}:started`);
+			// 进入 _startRun 并同步占住 activeRun 后放开门控，不阻塞整轮 LLM 执行。
 			release();
-			return;
-		}
-		isStreaming = true;
-		activeStarts += 1;
-		if (activeStarts > 1) concurrentStarts += 1;
-		dispositions.push(`${label}:started`);
-		// 进入 _startRun 并同步占住 activeRun 后放开门控，不阻塞整轮 LLM 执行。
-		release();
-		await new Promise((r) => setTimeout(r, 40));
-		activeStarts -= 1;
-		isStreaming = false;
-	});
+			if (label === "notice") await releaseWindow.promise;
+			isStreaming = false;
+			activeStarts -= 1;
+			finished.resolve();
+		});
+	};
 
-	await Promise.all([fakePrompt("notice"), fakePrompt("6c65ff"), fakePrompt("628aca")]);
+	const prompts = [fakePrompt("notice"), fakePrompt("6c65ff"), fakePrompt("628aca")];
+	// 三路同步入队后只 drain 微任务：正确门控下只有首轮能进预检，后两路还挂在 prev 链上。
+	for (let i = 0; i < 4; i += 1) await Promise.resolve();
+	assert(entered.join(",") === "notice", `预检必须串行：后两路不得在首轮预检落地前进入：${entered.join(",")}`);
+	assert(gate.pending.size === 3, `三路都应挂在 pending：${gate.pending.size}`);
+
+	preparations.resolve();
+	await Promise.all([done.get("6c65ff").promise, done.get("628aca").promise]);
 	assert(concurrentStarts === 0, `不得出现并发进入 _startRun：实际 ${concurrentStarts}`);
 	assert(
 		dispositions.join(",") === "notice:started,6c65ff:queued,628aca:queued",
-		`后两条必须在第一条置位 streaming 后以 queued 放行：${dispositions.join(",")}`,
+		`后两条必须在首轮占用期间以 queued 放行：${dispositions.join(",")}`,
 	);
+	assert(activeStarts === 1, `首轮占用期间只允许一条 _startRun 在跑：${activeStarts}`);
+
+	releaseWindow.resolve();
+	await Promise.all(prompts);
 	assert(gate.pending.size === 0, `全部落地后 pending 应清空：${gate.pending.size}`);
 
-	// 异常路径：前一条预检失败不得锁死后续提交。
-	const failed = gate.enqueue(async () => {
-		await new Promise((r) => setTimeout(r, 5));
+	// 异常路径：前一条预检抛错后由门控 finally 放行，后续提交不得锁死。
+	const failing = gate.enqueue(async () => {
 		throw new Error("auth failed");
 	});
 	const next = gate.enqueue(async (release) => {
 		release();
 		return "ok";
 	});
-	const err = await failed.catch((e) => e);
+	const err = await failing.catch((e) => e);
 	assert(err instanceof Error && err.message === "auth failed", `首条应正常透传异常：${err}`);
 	assert((await next) === "ok", "首条预检抛错后后续提交必须正常放行");
 	assert(gate.pending.size === 0, `异常退出后 pending 也必须清空：${gate.pending.size}`);
