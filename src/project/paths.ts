@@ -1,7 +1,7 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { withStateLock } from "./lock.js";
+import { STATE_LOCK_FILE, withStateLock, WORKTREE_LOCK_REGISTRY_FILE } from "./lock.js";
 
 /**
  * steward 状态的根目录。
@@ -419,18 +419,14 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 		}
 		return dirs;
 	});
-	// 锁目录不在团队状态目录里，不清理就会永久残留；同名团队重建会继承旧的 `state.sqlite` / `worktree-locks.sqlite`。
-	// 只在释放后删除：持锁时删掉锁文件，会让新进程在另一个 inode 上拿到并发锁。
+	// 锁目录在团队状态目录之外，但里面的 `state.sqlite` / `worktree-locks.sqlite` 是**常驻注册表**：
+	// 删掉它们会让旧进程留在旧 inode 上持锁、新进程在另一个 inode 上拿到并发锁（同名团队重建尤其致命）。
+	// 所以只清理本团队自己的逐 worktree 锁文件，常驻文件（含其 inode）与锁目录本身原样保留。
 	if (existsSync(paths.locks)) {
-		rmSync(paths.locks, { recursive: true, force: true });
-		removed.push(paths.locks);
-	}
-	// 逐级回收空目录（`.pi/steward-locks/teams` 与 `.pi/steward-locks`），非空（还有其他团队的锁）就保留。
-	for (const dir of [dirname(paths.locks), dirname(dirname(paths.locks))]) {
-		try {
-			rmdirSync(dir);
-		} catch {
-			// 非空或已不存在：保留其他团队的锁目录。
+		for (const entry of readdirSync(paths.locks)) {
+			if (entry === STATE_LOCK_FILE || entry === WORKTREE_LOCK_REGISTRY_FILE) continue;
+			rmSync(join(paths.locks, entry), { recursive: true, force: true });
+			removed.push(join(paths.locks, entry));
 		}
 	}
 	return { removed };
