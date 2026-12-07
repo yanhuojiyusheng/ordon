@@ -49,6 +49,10 @@ export class PlanState {
 		paths?: StatePaths;
 		board: string;
 		bossTasks: MemberTaskEntry[];
+		/** 账本当前读不出来：任务区显式标注，不得当成空闲/零任务。 */
+		tasksReadFault?: boolean;
+		/** 此前成功读过账本：读坏时区分「曾读到空」与冷启动。 */
+		ledgerLoadedOnce?: boolean;
 		tasks: Map<string, string>;
 		pendingReview?: ReadonlyMap<string, readonly string[]>;
 		lastRequest: HireRequest | undefined;
@@ -66,6 +70,8 @@ export class PlanState {
 			...(input.paths ? { paths: input.paths } : {}),
 			board: input.board,
 			bossTasks: input.bossTasks,
+			...(input.tasksReadFault ? { tasksReadFault: true } : {}),
+			...(input.ledgerLoadedOnce ? { ledgerLoadedOnce: true } : {}),
 			selfEdit: this.recentSelfEdit(),
 			finished: this.finished,
 			stalls: this.stallNotes,

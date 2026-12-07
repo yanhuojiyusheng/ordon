@@ -2289,6 +2289,8 @@ export class StewardRuntime {
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
 		const member = this.team.members[name];
 		if (!member) return null;
+		// 账本读坏状态必须每轮从盘上刷新：成员块的任务区也要显式标注「读不到」，修复后立刻退回正常块。
+		this.tasks.reloadAssignedTasks();
 		const dept = departmentOf(member);
 		let board: string;
 		let boardPath: string;
@@ -2373,6 +2375,8 @@ export class StewardRuntime {
 			facts: factsText,
 			tasks,
 			reanchor,
+			tasksReadFault: this.taskStore.readFault !== undefined,
+			ledgerLoadedOnce: this.taskStore.hasLoadedLedger,
 		});
 		return {
 			state: built.state,
@@ -3307,6 +3311,8 @@ export class StewardRuntime {
 
 	stewardState(): StewardState | undefined {
 		this.tasks.reloadAssignedTasks();
+		const tasksReadFault = this.taskStore.readFault !== undefined;
+		const ledgerLoadedOnce = this.taskStore.hasLoadedLedger;
 		const pendingReview = new Map<string, string[]>();
 		for (const rec of this.assignedTasks.values()) {
 			if (rec.target === "boss" || rec.state !== "pending_review") continue;
@@ -3330,6 +3336,8 @@ export class StewardRuntime {
 			paths: this.paths,
 			board: this.readBoard(),
 			bossTasks,
+			tasksReadFault,
+			ledgerLoadedOnce,
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
 			pendingReview,
 			lastRequest: this.lastRequest,

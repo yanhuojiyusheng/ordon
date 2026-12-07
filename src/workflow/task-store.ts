@@ -434,6 +434,11 @@ export class TaskStore {
 		return this.readFaultError;
 	}
 
+	/** 本进程是否至少成功读过一次账本（`statKey` 仅在成功读盘后推进）。读坏时用来区分「旧快照/曾读到空」与真正冷启动，不落盘。 */
+	get hasLoadedLedger(): boolean {
+		return this.statKey !== undefined;
+	}
+
 	private clearReadFault(): void {
 		this.readFaultError = undefined;
 		this.readFaultKey = undefined;
@@ -451,7 +456,8 @@ export class TaskStore {
 
 	reload(force = false): void {
 		const nextKey = this.currentStatKey();
-		if (!force && nextKey === this.statKey) return;
+		// 读坏时缓存命中也要重读：修复方式可能是「删掉坏文件/内容改回旧键」，键相同并不代表已恢复。
+		if (!force && this.readFaultError === undefined && nextKey === this.statKey) return;
 		try {
 			const disk = readTaskLedger(this.paths);
 			this.syncMemory(disk);
