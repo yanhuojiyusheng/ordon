@@ -3051,6 +3051,18 @@ await check(
 				rt.pending.get(withRunId) === withRunPending && withRunPending.reworkPrompt.includes("加断言"),
 				`R2 必须回写内存 pending.reworkPrompt：${withRunPending.reworkPrompt}`,
 			);
+			// 待启动 pending 上的同一段要求被重试再次提交：只保留一份，不重复追加。
+			const r2Retry = await rt.reworkTask("boss", withRunId, `再补一句：${withRunId} 加断言`);
+			assert(r2Retry.ok, `R2 重试必须成功：${JSON.stringify(r2Retry)}`);
+			const r2RetryRow = readTaskLedger(fixture.paths).get(withRunId);
+			assert(
+				withRunPending.reworkPrompt.split(`再补一句：${withRunId} 加断言`).length - 1 === 1,
+				`R2 重试不得把同一段正文追加两遍：${withRunPending.reworkPrompt}`,
+			);
+			assert(
+				r2RetryRow?.run?.reworkPrompt?.split(`再补一句：${withRunId} 加断言`).length - 1 === 1,
+				`R2 重试不得把同一段正文写两遍进 run：${JSON.stringify(r2RetryRow?.run?.reworkPrompt)}`,
+			);
 			// R2b：行里没有 run ⇒ 只翻 state，不造 run、不再排队。
 			const talkR2b = await rt.reworkTask("boss", noRunId, `再补一句：${noRunId} 加断言`);
 			assert(talkR2b.ok, `R2b 追加必须成功：${JSON.stringify(talkR2b)}`);
@@ -4429,6 +4441,18 @@ await check(
 			assert(
 				pendingEntry.reworkPrompt.includes("不许 insert"),
 				`正文必须并进内存 pending（那一轮 compose 才读得到）：${pendingEntry.reworkPrompt}`,
+			);
+			// 窗口内同一段要求被换号/重试再次提交：幂等追加，不得变成两遍。
+			const retry = await rt.reworkTask("boss", taskId, text);
+			assert(retry.ok, `窗口内重试必须成功：${JSON.stringify(retry)}`);
+			const afterRetry = readTaskLedger(fixture.paths).get(taskId);
+			assert(
+				pendingEntry.reworkPrompt.split(text).length - 1 === 1,
+				`窗口内重试不得把同一段正文追加两遍：${pendingEntry.reworkPrompt}`,
+			);
+			assert(
+				afterRetry?.run?.reworkPrompt?.split(text).length - 1 === 1,
+				`窗口内重试不得把同一段正文写两遍进 run：${JSON.stringify(afterRetry?.run?.reworkPrompt)}`,
 			);
 		} finally {
 			await rt.stopAndWait();
