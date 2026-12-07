@@ -5024,3 +5024,48 @@ await check("部门 worker 单路写任务：一律从部门主分支切出隔�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("部门基线隔离的脏目录告警：检查部门工作树而非根主目录", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-dept-dirty-warning");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		const verdict = { isolation: true, repo: dir, reason: "test" };
+		try {
+			const ensured = rt.ensureDepartmentWorktree("研发部");
+			assert(ensured.ok, ensured.message);
+
+			// 1) 根主目录脏、部门工作树干净：任务从部门主分支切出，不应误报根主目录
+			writeFileSync(join(dir, "README.md"), "root wip\n", "utf8");
+			const clean = rt.worktrees.isolateFor("t-dirty-1", "w1", rt.team, verdict, undefined, "m1");
+			assert(clean.isolation && clean.record.parentTaskId === ensured.record.taskId, "应以部门主分支为基线");
+			assert(!clean.warning, `部门工作树干净时不应告警：${clean.warning}`);
+			await rt.worktrees.releaseWorktree("w1");
+			writeFileSync(join(dir, "README.md"), "hello\n", "utf8");
+
+			// 2) 部长在部门工作树里有未提交改动：告警应指向部门工作树
+			writeFileSync(join(ensured.record.path, "mgr-wip.txt"), "wip\n", "utf8");
+			const dirty = rt.worktrees.isolateFor("t-dirty-2", "w1", rt.team, verdict, undefined, "m1");
+			assert(
+				dirty.isolation && dirty.warning?.includes("部门主分支工作树") && dirty.warning.includes("mgr-wip.txt") && !dirty.warning.includes("主目录有未提交改动"),
+				`应告警部门工作树的未提交改动：${dirty.warning}`,
+			);
+			await rt.worktrees.releaseWorktree("w1");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
