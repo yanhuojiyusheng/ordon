@@ -300,6 +300,39 @@ const startedAt = Date.now();
 /** 并行池里回报的「已启动但未结算」用例（跨 worker 累积，供收口对账）。按 `域#id` 去重。 */
 const unsettledFromPool = new Map();
 
+/**
+ * 异常/中断收口用的已结算域记录。正常路径仍然只由 `finishUnitRun` 汇总，
+ * 这里只服务于 worker abort、域顶层抛错与信号中断——避免正常/异常两边重复计数。
+ */
+const completedSuites = new Map();
+let interruptWorkers = () => {};
+let abnormalStarted = false;
+
+/** 统一异常收口：打印已跑域、未跑数与「中断」状态，再按调用方给出的非 0 码退出。 */
+async function finishAbnormal(status, code) {
+	if (abnormalStarted) return;
+	abnormalStarted = true;
+	interruptWorkers();
+	const done = [...completedSuites.entries()];
+	const passed = done.reduce((sum, [, stats]) => sum + stats.passed, 0);
+	const failed = done.reduce((sum, [, stats]) => sum + stats.failed, 0);
+	const skipped = done.reduce((sum, [, stats]) => sum + stats.skipped, 0);
+	const unrun = selectedSuites.length - done.length;
+	const doneNames = done.map(([suite]) => suite);
+	const lines = [
+		"",
+		`FAIL  测试运行${status}：已跑完 ${done.length} 个域${doneNames.length ? `（${doneNames.join("、")}）` : ""}，未跑 ${unrun} 个域`,
+		`unit: 中断（${status}）· 已通过 ${passed}，失败 ${failed}，跳过 ${skipped}，未跑 ${unrun} 个域`,
+	];
+	process.exit(await flushStdoutThenExit(lines, code));
+}
+
+const onSignal = (sig) => {
+	void finishAbnormal(sig === "SIGINT" ? "收到 SIGINT" : "收到 SIGTERM", sig === "SIGINT" ? 130 : 143);
+};
+process.once("SIGINT", onSignal);
+process.once("SIGTERM", onSignal);
+
 /** 多域并行调度：按 LPT（耗时最长优先）喂给常驻 worker 进程池，最终按 selectedSuites 原顺序吐出输出。 */
 async function runSuitesInParallel(targetSuites, workerLimit) {
 	const queue = [...targetSuites].sort((a, b) => (SUITE_WEIGHTS[b] ?? 10) - (SUITE_WEIGHTS[a] ?? 10));
@@ -320,13 +353,7 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 			}
 		}
 	};
-
-	const onSignal = (sig) => {
-		killAllWorkers();
-		process.exit(sig === "SIGINT" ? 130 : 143);
-	};
-	process.once("SIGINT", onSignal);
-	process.once("SIGTERM", onSignal);
+	interruptWorkers = killAllWorkers;
 
 	try {
 		await new Promise((resolveAll, rejectAll) => {
@@ -402,6 +429,7 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 					const { suite, passed, failed, skipped, unsettled } = current.doneMsg;
 					for (const entry of unsettled ?? []) unsettledFromPool.set(`${suite}#${entry.id}`, entry.name);
 					resultsBySuite.set(suite, { passed, failed, skipped, stdout: suiteStdout, stderr: suiteStderr });
+					completedSuites.set(suite, { passed, failed, skipped });
 					current = null;
 					remaining -= 1;
 					if (remaining === 0) {
@@ -450,14 +478,8 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 				});
 			}
 		});
-	} catch (error) {
-		if (error?.message === "worker-aborted") {
-			process.exit(await flushStdoutThenExit([], 1));
-		}
-		throw error;
 	} finally {
-		process.off("SIGINT", onSignal);
-		process.off("SIGTERM", onSignal);
+		interruptWorkers = () => {};
 		if (workers.size > 0 && !aborted) {
 			await new Promise((resolve) => {
 				const timer = setTimeout(resolve, 250);
@@ -531,13 +553,34 @@ function flushStdoutThenExit(lines, code) {
 	});
 }
 
-if (selectedSuites.length > 1 && jobs > 1) {
-	await runSuitesInParallel(selectedSuites, jobs);
-} else {
-	for (const suite of selectedSuites) await import(`./unit/${suite}`);
+let runError;
+try {
+	if (selectedSuites.length > 1 && jobs > 1) {
+		await runSuitesInParallel(selectedSuites, jobs);
+	} else {
+		for (const suite of selectedSuites) {
+			const before = { passed: state.passed, failed: state.failed, skipped: state.skipped };
+			await import(`./unit/${suite}`);
+			completedSuites.set(suite, {
+				passed: state.passed - before.passed,
+				failed: state.failed - before.failed,
+				skipped: state.skipped - before.skipped,
+			});
+		}
+	}
+} catch (error) {
+	runError = error;
+} finally {
+	process.off("SIGINT", onSignal);
+	process.off("SIGTERM", onSignal);
+	if (runError) {
+		const status = runError?.message === "worker-aborted" ? "异常终止" : `域异常：${runError instanceof Error ? runError.message : String(runError)}`;
+		await finishAbnormal(status, 1);
+	}
 }
 
 async function finishUnitRun(targetSuites, includeRunnerChecks) {
+	if (abnormalStarted) return;
 	const { passed, failed, skipped } = state;
 	if (process.env.PI_STEWARD_DISABLE_TMP_CLEANUP !== "1") {
 		pruneOldBuildCaches(cacheBaseDir, buildDir);

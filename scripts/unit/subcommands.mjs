@@ -1541,6 +1541,72 @@ await check("unit runner：已启动但未完成的用例不会被算成全量�
 	}
 });
 
+await check("unit runner：异常/中断路径打印已跑域、未跑数与中断状态，正常路径不重复", async () => {
+	const { rmSync } = await import("node:fs");
+	const { buildDir } = await import("./lib/context.mjs");
+	const header = 'import { check } from "./lib/context.mjs";\n';
+	const passFixture = `${header}${fixtureCheck("夹具：崩溃前通过", "\t// 正常结算")}`;
+	const crashFixture = 'throw new Error("夹具：域内异常（顶层）");\n';
+	const slowFixture = `${header}await new Promise((resolve) => setTimeout(resolve, 3000));\n`;
+	const box = await buildUnsettledSandbox({
+		"fault.mjs": passFixture,
+		"zz-crash.mjs": crashFixture,
+		"zz-slow.mjs": slowFixture,
+	});
+	try {
+		// 串行域顶层抛错：旧码只有 Node 堆栈和 exit 1，收口汇总一个字都没有。
+		const serial = await runUnsettledCli(box.proj, ["--serial", "fault", "zz-crash"], buildDir);
+		assert(serial.status === 1, `域内异常应以 1 退出：${serial.out}`);
+		assert(serial.out.includes("FAIL  测试运行域异常"), `异常收口应点名域异常：${serial.out}`);
+		assert(serial.out.includes("已跑完 1 个域（fault.mjs）") && serial.out.includes("未跑 1 个域"), `应汇总已跑域与未跑数：${serial.out}`);
+		assert(serial.out.includes("unit: 中断"), `应打印中断状态：${serial.out}`);
+		assert(serial.out.split("unit: 中断").length - 1 === 1, `正常/异常汇总不得重复：${serial.out}`);
+
+		// 并行池 worker 异常退出：同样要汇总，且只汇总一次。
+		const parallel = await runUnsettledCli(box.proj, ["-j", "2", "fault", "zz-crash"], buildDir);
+		assert(parallel.status === 1, `worker 异常应以 1 退出：${parallel.out}`);
+		assert(parallel.out.includes("unit: 中断") && parallel.out.includes("未跑"), `worker abort 应汇总中断/未跑：${parallel.out}`);
+		assert(parallel.out.split("unit: 中断").length - 1 === 1, `worker abort 汇总不得重复：${parallel.out}`);
+
+		// 信号中断必须保留 SIGINT 的 130 退出码，而不是被当成普通失败 1。
+		if (process.platform !== "win32") {
+			const signal = await runSignalCli(box.proj, "zz-slow", buildDir);
+			assert(signal.code === 130, `SIGINT 应以 130 退出：code=${signal.code} signal=${signal.signal} out=${signal.out}`);
+			assert(signal.out.includes("unit: 中断（收到 SIGINT）"), `SIGINT 应打印中断汇总：${signal.out}`);
+			assert(signal.out.includes("已跑完 0 个域") && signal.out.includes("未跑 1 个域"), `中断应报已跑/未跑：${signal.out}`);
+		}
+	} finally {
+		rmSync(box.sandbox, { recursive: true, force: true });
+	}
+});
+
+async function runSignalCli(proj, domain, buildDir) {
+	const { spawn } = await import("node:child_process");
+	const { join } = await import("node:path");
+	const child = spawn(process.execPath, [join(proj, "scripts", "unit.mjs"), "--skip-build", "--serial", domain], {
+		cwd: proj,
+		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_VERBOSE: "" },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => { out += chunk; });
+	child.stderr.on("data", (chunk) => { out += chunk; });
+	const timer = setTimeout(() => child.kill("SIGINT"), 1500);
+	const killer = setTimeout(() => child.kill("SIGKILL"), 5000);
+	return await new Promise((resolve) => {
+		child.on("close", (code, signal) => {
+			clearTimeout(timer);
+			clearTimeout(killer);
+			resolve({ code, signal, out });
+		});
+		child.on("error", (error) => {
+			clearTimeout(timer);
+			clearTimeout(killer);
+			resolve({ code: null, signal: null, out: `${out}${error.message}` });
+		});
+	});
+}
+
 await check("命令：/steward dept 支持 --parent 建子部门、move 调人与完整多级树形展示（含 renderRoster 缩进）", async () => {
 	const { handleDeptCommand, renderRoster } = await load("extension/commands.js");
 	const calls = [];
