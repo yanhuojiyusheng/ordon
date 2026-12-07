@@ -1,23 +1,30 @@
 # pi-steward
 
-pi-steward 是一个面向 AI 团队协作的 pi 扩展。用户日常与前台会话中的 boss 交流，也可以手动雇佣成员或直接派活。
+pi-steward 是一个面向多角色、层级化 AI 团队协作的 pi 扩展。用户在前台会话与 boss 交流，也可通过 `/steward` 手动管理团队或直连成员会话。
 
-## 产品方向
+## 核心产品约束
 
-- **`Task` 契约与 `Plan` 自驱解耦**。用户的日常闲聊问答由 boss 直接回复；实质性需求由 boss 先做只读调研（空团队首建期 shell 套只读沙箱或走严格白名单），调用 `create_task({ target: "boss", goal, ... })` 自建根任务（需求演进可调 `update_task` 修订），预计 ≥ 3 步时通过全员通用的 `plan` 工具维护 2～8 步三态清单（琐碎/单步禁调、零弹窗、零 Token 回执、不重锚状态块保缓存）。
-- **必须组建团队**。审批下沉至 `hire` 入口：仅在花名册为空的首批组队（0→N），以及团队满 10 人后单批达到现有规模 30%（向上取整）时弹出无时限雇佣审批；扩编后少于 10 人及复用现有团队全程无感放行。
-- **把控全局与默认委派**。boss 聚焦架构判断、拆活划界、验收把关与合并交付；实质性开发、深度调研和独立审查默认下派给团队成员，仅极简零碎改动或为掌握全局所需的只读调研与验证可由 boss 亲自执行。
-- **同构逐级权责与分层看板**。boss 与部长共享同构的负责人控制模型（boss 仅额外保留对接用户/审批、全局 `pause`/`resume` 与根主分支最终 `merge`）。每级负责人维护本级 `board`（根看板 `board.md` / 部门看板 `boards/<dept>.md`，支持上级只读查看直属下级部门看板），成员仅见「上一级标题大纲（`lazyScope`）+ 本级正文（`scope`）」。主管在本部门招人、暂离和派活，也可与直属子部门部长及同父级兄弟部长协作；正式派活用 `create_task`、修订契约用 `update_task`、个人步骤用 `plan`、验收结单用 `finish_task`（全部下属单结清后再结 boss 自身根单）、打回返工用 `rework_task`、纯沟通与纠偏用 `talk`、进展与交卷用 `report`（`kind` 必填）。任务回执先回给派活人再逐级汇总，审查与规划角色可随时越级汇报（部门内执行者仅极端严重情况可带理由越级）。
-- **嵌套部门主分支与并行隔离**。部门按需懒建本部门主分支与 `worktree`（`worktree init` 或首次隔离写自动切自上级分支），部长切入部门工作树后拥有完整 `write`/`edit` 与本部门 `worktree merge` / `sync` 权（未入部门工作树时硬拦直写 git 根主目录，严禁多部长互踩）；下属并行写任务以所属部门主分支为基线建隔离 `worktree`，经部长验收合入部门主分支、最终由上级逐级合回当前主分支并清理。非 git 仓库或单人修改回退主目录。
-- **提示词合一与按需补充**。每个角色（`boss` / `manager` / `worker` / `reviewer` / `planner`）对应一份统一内置提示词，项目级 `.pi/steward/agents/<boss|role|name>.md` 仅作可选补充追加；全员共享尾部锚定、跨轮原地冻结的 `[STEWARD ACTIVE]` 动态状态块。
+- **`Task` 契约与 `Plan` 自驱解耦**：日常闲聊由 boss 直接回复；实质性需求由 boss 先做只读调研（空团队首建期 shell 套只读沙箱或走严格白名单），调 `create_task({ target: "boss", goal, ... })` 自建根任务（需求演进调 `update_task` 修订）；预计 ≥ 3 步时全员共用 `plan` 维护 2～8 步三态清单（单步禁调、零弹窗、零 Token 回执、不重锚状态块保缓存）。
+- **必须组建团队与按阈值审批**：仅在花名册为空的首批组队（0→N），以及团队满 10 人后单批增员达现有规模 30%（向上取整）时弹出无时限雇佣审批；其余扩编与复用现有团队直接免审入册。
+- **把控全局与默认委派**：boss 聚焦架构判断、拆活划界、验收把关与合并交付；实质性开发、深度调研和独立审查**默认委派**给团队成员，boss 仅亲自动手极简零碎改动或全局只读调研与验证。
+- **同构逐级权责与分层看板**：boss 与部长共享同构的负责人控制模型（boss 额外保留对接用户/审批、全局 `pause`/`resume` 与根主分支最终 `merge`）。每级维护本级 `board`（`board.md` / `boards/<dept>.md`，上级可只读查看直属下级看板），成员仅见「上一级标题大纲（`lazyScope`）+ 本级正文（`scope`）」。正式派活用 `create_task`、修订契约用 `update_task`、个人步骤用 `plan`、验收结单用 `finish_task`（结清全部下属单后再结 boss 根单）、打回返工用 `rework_task`、纯沟通纠偏用 `talk`、进展与交卷用 `report`（`kind` 必填）。回执先回派活人再逐级汇总；审查与规划可随时越级，`worker` 与子部门部长仅 `severity: "critical"` 且附理由时可越级并抄送直属部长。
+- **嵌套部门主分支与并行隔离**：部门按需懒建本部门主分支与 `worktree`（`worktree init` 或首次隔离写自动切自上级分支），部长切入部门工作树后才可执行文件改写与本部门 `worktree merge` / `sync`（git 仓内未切入时硬拦直写根主目录）；下属并行写任务以所属部门主分支为基线建隔离 `worktree`，经部长验收合入部门主分支，再逐级合回主分支并清理。非 git 仓或单人写回退主目录。
+- **提示词合一与尾部单块保缓存**：`boss` / `manager` / `worker` / `reviewer` / `planner` 各自唯一内置模板，`.pi/steward/agents/<boss|role|name>.md` 仅作可选补充追加；全员共享尾部锚定、跨轮原地冻结的 `[STEWARD ACTIVE]` 动态状态块。
 
-## 仓库结构
+## 全局开发规范与门禁
 
-- [src/](src/AGENTS.md) 存放扩展源码，`src/index.ts` 是 pi 加载入口。
-- `scripts/` 存放单测、文档校验、Token 耗散分析、子进程探针和终端端到端测试，命令见 `package.json`。
-- `README.md` 说明安装和使用，`docs/` 保存设计、任务模型、视图与审查结案记录。
-- 插件在用户项目的 `.pi/steward/` 保存人设、团队与任务账本、报告、运行日志（`logs/`）和会话（兼容旧目录 `.steward/`），跨进程锁位于 `.pi/steward-locks/`。
+- **语言与静态规范**：TypeScript 使用 `NodeNext` + `erasableSyntaxOnly`；`biome.json` 强制禁止显式 `any`。
+- **源码直跑红线（Strip-Types）**：`src/rack/rack.ts` 及其直接值导入链会被 Node `--experimental-strip-types` 直跑加载，值导入必须保留 `.ts` 后缀，禁止引入重依赖或非 `.ts` 相对值导入。
+- **锁与脱敏红线**：`withStateLock` 等 SQLite 同步锁**严禁传入 `async` 回调或跨 `await` 持锁**；所有状态文件、日志与时间线落盘必须经 M13 脱敏（严禁写入未脱敏命令或工具参数）。
+- **提交前校验**：改动代码、提示词、工具描述或命令后，必须同步更新相关单测与文档并运行 `pnpm check`（涵盖 `tsc --noEmit`、`biome lint`、`pnpm unit`、`pnpm check:docs`）。
 
-## AGENTS.md 范围
+## 仓库索引
 
-根 `AGENTS.md` 记录项目用途、方向和结构索引。子目录的 `AGENTS.md` 聚焦所在目录的职责、入口和局部约定，避免重复上层内容。
+- [src/](src/AGENTS.md)：扩展源码（`src/index.ts` 为 Pi 加载入口）。
+- [scripts/](scripts/AGENTS.md)：并行单测引擎、文档契约校验、Token 分析脚本、真子进程探针与 tmux 端到端测试。
+- `README.md` 与 `docs/`：安装使用说明、架构设计（`DESIGN.md`）、原语与保缓存模型（`TASK-MODEL.md`）、视图设计（`VIEW.md`）与审结门禁表（`REVIEW-RESOLUTION.md`）。
+- `.pi/steward/`：用户项目运行时目录（花名册、任务账本、分层看板、报告、日志 `logs/` 与会话，兼容旧目录 `.steward/`；跨进程锁位于 `.pi/steward-locks/`）。
+
+## AGENTS.md 编写约定
+
+`AGENTS.md` 面向 AI 开发者，只写**目录导航、开发规范与容易踩坑的硬约束**；不抄源码实现细节或易变常量，不重复上层内容，不写历史演进过程。

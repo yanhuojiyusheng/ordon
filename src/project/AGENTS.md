@@ -1,12 +1,18 @@
 # src/project
 
-统一管理用户项目里 Steward 的文件布局和配置。这里放状态、报告和会话等文件的路径规则，以及配置读取和默认值处理。
+统一管理用户项目内 Steward 的多团队目录布局、跨进程 SQLite 文件锁、三层配置继承、崩溃日志轮转与托管临时目录清理。
 
-## 文件与约定
+## 职责与入口
 
-- [paths.ts](paths.ts) 的 `stewardPaths` 统一派生项目与指定团队的状态路径（默认团队 `default` 沿用 `.pi/steward/`，命名团队隔离在 `.pi/steward/teams/<name>/`，指针文件为 `.pi/steward/active-team`，支持 `PI_STEWARD_TEAM` 覆盖；各团队各自持有独立的 `logs/`、`boards/`（部门看板 `.pi/steward/boards/<dept>.md`，由 `departmentBoardFile` 做可逆防穿越编码）与 `metrics.jsonl`、`task-history.jsonl`、`timeline.jsonl`、`token-trace.jsonl`，同时提供 `legacyLogFile` 兼容读取旧路径），锁放在状态目录之外的 `.pi/steward-locks/`（命名团队在 `.pi/steward-locks/teams/<name>/`），清除状态时保留。`.pi/steward/` 已有花名册或多团队记录时优先使用它，旧目录 `.steward/` 仅在新目录为空骨架时回退。`wipeStewardState` 与 `worktreeArtifacts()` 均按当前团队隔离，不会误删其他团队。
-- 会话路径包含成员代次，首代沿用原文件名。拼接来自输入的成员名或任务 ID 前，用 `assertSafeName` 校验。
-- [lock.ts](lock.ts) 提供跨进程文件锁：`acquireProjectLock` 管 checkout 的共享/独占锁，`withStateLock` 把花名册、审批、交接和未完成任务的读改写串行化，并在同一调用栈里可重入。
-- [config.ts](config.ts) 的 `loadConfig` 与 `loadConfigForHost` 按三层继承合并配置：用户级 `~/.pi/steward/config.json` → 项目级 `.pi/steward/config.json` → 命名团队专属 `.pi/steward/teams/<name>/config.json`（后者优先；全局配置损坏时宿主可降级启动并给出告警，项目/团队配置损坏照常报错）。缺失或不合法字段回退默认值。
-- [crash-log.ts](crash-log.ts) 负责写入全局崩溃日志（默认 `~/.pi/steward/logs/crash.log`，2 MiB 自动轮转 `.1`，支持 `PI_STEWARD_CRASH_LOG` 覆盖/禁用）；运行时依赖只有 `node:*` 内置模块，外加同样 strip-types 安全的 [lock.ts](lock.ts)（轮转短锁）与 [../workflow/report.ts](../workflow/report.ts) 的 `clipText`（首行摘要裁剪），二者都用 `.ts` 后缀导入，便于 `rack.ts` 在 `--experimental-strip-types` 下直跑加载。
-- [tmp-cleanup.ts](tmp-cleanup.ts) 的 `markManagedTempDir` 在创建系统临时目录时写入 `.steward-tmp-owner.json` 归属标记；`sweepStaleTempDirs` 只清理带该标记（标记须为小于 4 KB 的普通文件，符号链接等一律不认）、超过 30 分钟无写入（含嵌套子目录，超出扫描深度仍可能有新内容时保守保留）且无活跃 `.pi/steward-locks/*.sqlite` 锁的目录，带数量与耗时预算保护。`steward-*` / `pi-steward-*` 前缀仅是预筛，不能当归属凭据。
+- [paths.ts](paths.ts)：`stewardPaths(cwd, teamName?)` 派生全部状态路径（默认团队沿用 `.pi/steward/`，命名团队隔离在 `.pi/steward/teams/<name>/`，指针 `.pi/steward/active-team` 支持 `PI_STEWARD_TEAM` 覆盖；部门看板 `boards/<dept>.md` 经 `departmentBoardFile` 可逆编码防穿越；`.pi/steward/` 为空骨架且 `.steward/team.json` 存在时回退旧目录）。提供 `assertSafeName`、`legacyLogFile`、`wipeStewardState` 与 `worktreeArtifacts`。
+- [lock.ts](lock.ts)：基于 `node:sqlite` 的跨进程锁——`withStateLock`（`state.sqlite`，同调用栈可重入）串行化花名册、审批、交接与任务账本读写；`acquireProjectLock` 管 checkout 共享/独占锁；`withWorktreeLockRegistry` 序列化 worktree 锁文件建删防 POSIX inode 竞态；`withPathLock` / `withFileLock` / `tryFileLock` 护单文件与日志轮转。
+- [config.ts](config.ts)：`loadConfig` / `loadConfigForHost` 按「用户全局 `~/.pi/steward/config.json` → 项目级 `.pi/steward/config.json` → 命名团队专属 `config.json`」三层合并配置，缺失或非法字段回退默认值；用户全局坏 JSON 允许宿主降级启动并告警，项目/团队配置损坏必须报错。
+- [crash-log.ts](crash-log.ts)：全局崩溃日志（默认 `~/.pi/steward/logs/crash.log`，2 MiB 自动轮转 `.1`，支持 `PI_STEWARD_CRASH_LOG` 覆盖或禁用）。
+- [tmp-cleanup.ts](tmp-cleanup.ts)：`markManagedTempDir` 写入 `.steward-tmp-owner.json` 归属标记；`sweepStaleTempDirs` 仅清理带合法普通文件标记、超时无写入且无活跃锁的托管临时目录。
+
+## 开发规范与硬约束
+
+- **同步锁严禁异步**：`withStateLock` 通过 `NotPromise<T>` 在类型层禁止传入 `async` 回调，任何 SQLite 事务锁均严禁跨 `await` 持有（`unit.mjs` L4 门禁静态检查）。
+- **固定全局锁序**：同时需要历史锁与状态锁时，必须先持 `task-history.sqlite` 再以 `timeoutMs: 0` 请求 `state.sqlite`，严禁反向加锁引发死锁。
+- **路径与锁空间隔离**：锁文件一律放在状态目录外的 `.pi/steward-locks/`（清理状态时保留）；凡拼接外部输入的成员名、团队名、部门名或任务 ID，必须先经 `assertSafeName` / `normalizeTeamName` / `departmentBoardFile` 校验或编码；清理团队前须检查 `worktreeArtifacts()`，存在未合并隔离目录时拒绝删除。
+- **直跑兼容与归属防误删**：`crash-log.ts` 与 `lock.ts` 属于 `rack.ts` 直跑依赖链，相对值导入须保留 `.ts` 后缀；`sweepStaleTempDirs` 不得仅凭目录名前缀删目录，符号链接标记一律拒认。

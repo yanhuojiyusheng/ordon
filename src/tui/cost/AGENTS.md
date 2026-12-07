@@ -1,11 +1,16 @@
 # src/tui/cost
 
-负责 `/steward cost` 的终端内全屏可视化成本与 Token 追踪分析窗口（只读）：复用 `view/canvas.ts` 与 `view/palette.ts`，按 5 个页签展示团队花费、成员排行、工具与沟通边、缓存命中与压缩税以及回合级明细流水。
+负责 `/steward cost` 的只读全屏成本与 Token 追踪分析窗口：复用 `view/canvas.ts` 与 `view/palette.ts`，按 6 个页签展示团队花费、成员排行、工具与沟通边、缓存与压缩税、回合明细流水及目标树，非交互环境或传 `--plain` 时回退纯文本报表。
 
-## 文件与约定
+## 职责与入口
 
-- [types.ts](types.ts) 定义页签（`overview`/`agents`/`tools`/`cache`/`turns`）、排序键、命令参数解析结果与视图快照类型。
-- [model.ts](model.ts) 实现 `parseCostArgs()`（支持 `--plain`、`detail` 与初始页签定位）、`buildCostSnapshot()`（合并实时会话用量、`metrics.jsonl` 与 `token-trace.jsonl`）及稳定流水键 `turnRecordKey()`。
-- [render.ts](render.ts) 将 5 个页签与详情弹窗绘制到 `Canvas`：各列表与排行仅展示成员中文代号（隐藏英文 ID 与任务编号，按显示列安全截断保对齐），成员与单回合详情弹窗保留完整英文 ID、`taskId` 与触发/工具明细。
-- [controller.ts](controller.ts) 的 `CostOverlayController` 挂载 `ctx.ui.custom` 全屏 overlay（支持 `1`–`5`/`Tab` 切页、`s` 排序、`Enter` 钻取详情、鼠标滚轮与点击），在确认弹窗期间自动 `suspend()` / `resume()`；非交互环境返回 `false` 由命令入口回退纯文本报表。
-- [index.ts](index.ts) 汇总导出控制器、快照构建与渲染辅助函数。
+- [types.ts](types.ts)：定义 6 页签（`overview`/`agents`/`tools`/`cache`/`turns`/`goals`）、排序键、参数解析与快照类型。
+- [model.ts](model.ts)：`parseCostArgs()`、`buildCostSnapshot()`（合并实时用量、`metrics.jsonl` 与 `token-trace.jsonl`，含已离职成员）、目标树归并 `buildCostGoalRows()`、`turnRecordKey()` 与纯文本渲染。
+- [render.ts](render.ts)：在 `Canvas` 绘制 6 个页签、详情弹窗与帮助浮层。
+- [controller.ts](controller.ts)：`CostOverlayController` 挂载全屏 overlay（键盘 `1`–`6`/`Tab`/`s`/`Enter`/`h` 与鼠标滚轮），响应 `dialog.ts` 挂起/恢复；非交互环境返回 `false` 退回纯文本。
+- [index.ts](index.ts)：汇总对外导出。
+
+## 开发规范与硬约束
+
+- **身份展示与 M13 脱敏口径**：主列表与排行仅展示成员**中文代号**（隐藏内部英文 ID 与 `taskId`，按显示列安全截断保对齐）；仅回车打开的详情弹窗保留完整 ID 与 `taskId`，且单回合详情严禁打印未脱敏工具参数或原始 shell 命令。
+- **只读与自愈**：数据读取异常必须交由 `../fault.ts` 兜底渲染并保持脏标等待下帧自愈，绝不向 `pi-tui` 抛异常。

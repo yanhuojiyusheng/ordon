@@ -1,9 +1,15 @@
 # src/tools/member
 
-[index.ts](index.ts) 为 rack 按 `ROLE_TOOLS`、角色与部门归属装配员工工具（含共用 `../wait.ts`）：
+[index.ts](index.ts) 在 `rack` 启动及重绑时按 `ROLE_TOOLS`、角色与部门层级动态装配员工工具（含共用 `../wait.ts`）。
 
-- 全员工具：`plan.ts` 维护本成员激活任务的 2～8 步三态个人执行清单（`worker` 仅暴露 `{ note?, steps }` 极简双参，并行角色额外开放可选 `taskId`；通过 IPC 同步主进程内存与脱敏计数，零重锚保缓存）；`get-task.ts` 读取本成员（及部长名下已派出）未结单任务纯 `goal` 列表与完整正文（对脚本开放）；`talk.ts`（纯沟通/询问，不触发返工状态机）与 `report.ts`（`kind` 必填：`"done" | "progress" | "blocker"`）根据成员角色及部门归属生成差异化工具描述与越级校验，通过回调把事件送到前台处理。
-- 部长专属工具：`board.ts`（读写本部门看板并自动分层同步，传 `department` 可只读查看直属子部门看板）、`create-task.ts`（`{ target, goal, ... }`，限本部门直属成员、直属子部门部长与同父级兄弟部长）、`update-task.ts`（就地修订自己派出的未结单工单）、`finish-task.ts`、`rework-task.ts`（显式打回自己派出的 `pending_review` 或在途工单返工）、`worktree.ts`（按需 `init` 本部门主分支、将本部门/直属子部门分支 `merge` 入本部门主分支、`sync` 拉齐上级基线，以及 `list`/`show`/`drop`/`prune`）、`dept.ts`（未达层级上限时在本部门下建直属子部门、调动非部长成员或任免直属子部长）、`hire.ts`、`fire.ts`、`note.ts`（统一 `{ target, text }` 契约，带署名追加）。
-- [request.ts](request.ts) 生成管理请求编号并构造提交失败的返回值。
+## 职责与入口
 
-Node 可直接加载本目录源码，值导入使用 `.ts` 扩展名。
+- **全员工具**：[plan.ts](plan.ts)（2～8 步三态个人清单；`worker` 仅暴露 `{ note?, steps }`，并行角色开放可选 `taskId`，零重锚常量回执）、[get-task.ts](get-task.ts)（经 `rack.ts` 注入回调只读查看本人及部长派出未结工单）、[talk.ts](talk.ts)（纯沟通/询问，不触发返工）、[report.ts](report.ts)（`kind` 必填 `"done" | "progress" | "blocker"`，按角色/层级动态生成描述与越级校验，`done` 约束 300 字内）。
+- **部长专属工具**：[board.ts](board.ts)（读写本部门看板，传 `department` 只读查看直属子部门看板）、[create-task.ts](create-task.ts)（限本部门直属、直属子部长与同父级兄弟部长）、[update-task.ts](update-task.ts)、[finish-task.ts](finish-task.ts)、[rework-task.ts](rework-task.ts)、[worktree.ts](worktree.ts)（含本部门 `init` / `merge` / `sync` 及 `list`/`show`/`drop`/`prune`）、[dept.ts](dept.ts)（本部门下建子部门、调动非部长与换任子部长）、[hire.ts](hire.ts)、[fire.ts](fire.ts)、[note.ts](note.ts)（仅追加，带署名）。
+- **请求封装**：[request.ts](request.ts) 生成管理请求 `reqId` 与提交失败返回值。
+
+## 开发规范与硬约束
+
+- **源码直跑红线**：本目录所有文件会被 Node `--experimental-strip-types` 下的 `rack.ts` 直接加载，**所有相对值导入必须保留 `.ts` 扩展名**，严禁引入前台运行时或 `TaskStore` 等重依赖。
+- **先受理后鉴权，严禁私自写盘**：`rack` 进程无直接改动花名册、公共账本或他人工作树的权限；所有写/管理工具必须经 `request.ts` 发 JSONL 事件交由前台校验 `generation` 与 `authorize()` 后落盘并回传真实结论。
+- **角色/层级描述一致**：修改 `talk`、`report`、`plan` 等动态描述时，须覆盖根目录、一级部门与多级子部门三类位置，并保持与 `scripts/check-docs.mjs` 断言一致。

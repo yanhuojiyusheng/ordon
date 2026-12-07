@@ -1,0 +1,17 @@
+# scripts
+
+负责 pi-steward 的自动化质量门禁：并行单元测试、源码-文档-提示词契约校验、离线 Token 耗散诊断、真子进程探针与 tmux 端到端测试。
+
+## 职责与入口
+
+- [unit.mjs](unit.mjs) & `unit/`：按源码哈希缓存隔离编译 `src/`，通过常驻 IPC worker 池并行运行 33 个业务域单测（含 `L1`/`L3`/`L4` 静态与动态门禁，并做 `registered === executed` 对账）；对应 `pnpm unit`。
+- [check-docs.mjs](check-docs.mjs)：强校验 `README.md`、`docs/*.md`、`AGENTS.md`、8 份内置提示词字符上限与口径、`ROLE_TOOLS`、双侧 `model-only` 矩阵与 `REVIEW-RESOLUTION.md` 基线；对应 `pnpm check:docs`。
+- [analyze-tokens.mjs](analyze-tokens.mjs)：离线解析 `token-trace.jsonl` 或 `--sessions` 会话日志，输出费用、模型、工具与 Cache Miss 归因报告。
+- 真子进程 Node 探针：`bili-probe.mjs`、`generation-probe.mjs`、`inject-probe.mjs`、`insert-probe.mjs`、`reply-probe.mjs`、`role-probe.mjs`、`terminal-probe.mjs`（命令见 `package.json` 的 `probe:*`）。
+- Python tmux 端到端套件：`probe_screen.py`、`probe-switch.py`、`probe-flicker.py`、`e2e-tui.py`（支持 `--selfcheck` 离线自检）。
+
+## 开发规范与硬约束
+
+- **新增单测必登记**：在 `scripts/unit/` 新增测试域文件时，必须同步登记到 [unit.mjs](unit.mjs) 的 `SUITE_WEIGHTS`；所有 `check(...)` 必须真实 `await`，否则末尾全覆盖校验或 `registered === executed` 对账会直接失败。
+- **禁止伪报通过**：受限环境（如缺失 `bwrap`、root 用户或非 POSIX 平台）无法验证的用例必须显式记为 `SKIP`，严禁静默返回 `PASS`。
+- **更新契约同步门禁**：修改 `e2e-tui.py` 断言数、提示词模板、工具 `model-only` 清单或 `AGENTS.md`/`README.md` 关键口径时，须同步维护 [check-docs.mjs](check-docs.mjs) 并确保 `pnpm check` 全绿。

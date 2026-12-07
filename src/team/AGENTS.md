@@ -1,11 +1,18 @@
 # src/team
 
-负责常驻团队的组成和管理。这里放成员名册、角色、部门、汇报关系、雇佣审批规则，以及 boss 与主管的部门操作权限。
+负责常驻团队的领域数据与组织规则：花名册并发合并、多级树形部门与空缺代管、雇佣审批额度、全链路操作鉴权与 30 分钟暂离召回。
 
-## 文件与约定
+## 职责与入口
 
-- [team.ts](team.ts) 管理花名册、批量增删、分层看板（根看板 `readBoard`/`writeBoard` 与部门看板 `readDepartmentBoard`/`writeDepartmentBoard`/`removeDepartmentBoard`），以及 boss 与成员的跨重载用量水位线和累计活跃时长。`saveTeam` 原子合并写入，已知成员的状态以最新花名册版本为准。
-- [hire.ts](hire.ts) 计算雇佣额度与审批结果（`evaluateHire()` 的三要素：`allowed` / `needsApproval` / `smallQuota`）。[approval.ts](approval.ts) 管首批组队和扩编的申请。`HireRequest` 落盘到 `.pi/steward/approval.json`，待批跨重启且无时限。首批标记以当前花名册复核，批准时保留当时的标记与理由。[authz.ts](authz.ts) 以稳定成员名和现任职务判断管理权限，批准雇佣前复核主管的身份代次和所属部门。
-- [department.ts](department.ts) 管多级树形部门（支持 `parent` 与可配置 `maxDepartmentDepth`，默认 2 级部门 / 含 boss 共 3 级管理层）：`createDepartment()`（建部/子部门必须带在岗部长并校验层级上限）、`appointManager()`（补任）、`moveMemberToDirect()`、`directReportsOf()`、`ancestorManagersOf()`、`siblingManagersOf()`、`departmentTreeOrder()`、`checkDepartments()`、`alignDepartments()`（成员表为唯一真相，重算部门索引、无环父引用并在部门恰好有一个 manager 时推回 `dept.manager`）及 `migrateDirect()`。**空字符串 = 直属 boss**，不存在兜底部门。
-- [team.ts](team.ts) 里的 `addRecall()` / `restoreMember()` / `expireRecalls()` 管暂离和 30 分钟召回窗口。召回沿用原成员会话，同名重聘分配新代次，解散由 `dissolveDepartment()` 留档。
-- [types.ts](types.ts) 定义角色、花名册和成员状态等共享类型（含 `RecallEntry`），以及默认配置。
+- [team.ts](team.ts)：管理花名册读写（`loadTeam` / `saveTeam` / `saveTeamNow` / `mergeTeam`）、身份解析（`locate` / `assertCodename`）、分层看板（根看板 `readBoard`/`writeBoard` 与部门看板 `readDepartmentBoard`/`writeDepartmentBoard`/`removeDepartmentBoard`）、用量水位线与累计活跃时长，以及暂离召回（`addRecall` / `restoreMember` / `expireRecalls` / `dissolveDepartment`）。
+- [department.ts](department.ts)：多级树形常驻部门管理（`DIRECT = ""` 表示直属 boss，受 `maxDepartmentDepth` 限制）：`createDepartment`、`appointManager`、`moveMemberToDirect`、`directReportsOf`、`ancestorManagersOf`、`siblingManagersOf`、`actingSuperiorOfDepartment`、`departmentTreeOrder`、`checkDepartments`、`alignDepartments`（以成员表为唯一真相重算部门索引、消环并在恰好有 1 位在岗 `manager` 时推回 `dept.manager`）及 `migrateDirect`。
+- [hire.ts](hire.ts) & [approval.ts](approval.ts)：`evaluateHire()` 用 `BigInt` 精确计算雇佣额度与审批门槛（`allowed` / `needsApproval` / `smallQuota`）；`approval.ts` 管理 `.pi/steward/approval.json` 持久化（跨重启无时限）、`reconcileApproval()` 对账与 `applyHire()` 入册。
+- [authz.ts](authz.ts)：`authorize()` 按稳定成员名、现任职务与部门树位置统一裁决全部协作与管理权限。
+- [types.ts](types.ts)：定义 `Role`、`Member`、`Department`、`RecallEntry`、`Team`、`StewardConfig` 与 `DEFAULT_CONFIG`。
+
+## 开发规范与硬约束
+
+- **成员表唯一真源**：`team.members` 是归属与职务的唯一真相，修改组织关系后必须经 `alignDepartments()` 同步修正 `dept.manager` 与无环父引用；**空字符串 `""` = 直属 boss**，严禁引入 `general` 等兜底部门。
+- **`saveTeam` vs `saveTeamNow`**：`saveTeam` 执行磁盘优先并集兼容合并；凡**删除/离职/解散/改名**等需要抹除既有条目的变更，必须在单次 `withStateLock` 内重读最新磁盘后调 `saveTeamNow` 落盘，防止旧成员在并发合并时复活。
+- **代次隔离与零原型防污染**：同名重聘必须递增 `generation` 隔离会话文件（召回沿用原代次与会话）；部门/成员字典使用零原型对象防 `__proto__` 污染；中文代号禁止占用保留角色词。
+- **鉴权与审批复核**：任何工具或事件分支不得绕过 `authorize()`；审批落盘与批准入册前必须在 `withStateLock` 内复核当前花名册、额度、重名及申请人代次与部门归属。

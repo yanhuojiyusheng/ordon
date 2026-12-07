@@ -495,7 +495,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	assert(/常驻(?:职能)?部门名/.test(hireTool), "hire 的 department 描述要写常驻职能部门名");
 	assert(!read("src/tools/boss/fire.ts").includes("同名再招可以续上"), "fire 工具描述不能违背 H3 代次隔离");
 	const costAgents = read("src/tui/cost/AGENTS.md");
-	assert(costAgents.includes("中文代号") && costAgents.includes("5 个页签"), "src/tui/cost/AGENTS.md 要说明 5 页签与中文代号显示口径");
+	assert(costAgents.includes("中文代号") && costAgents.includes("6 个页签"), "src/tui/cost/AGENTS.md 要说明 6 页签与中文代号显示口径");
 	const viewDoc = read("docs/VIEW.md");
 	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("执行计划") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板、p 执行计划与 timeline.jsonl 持久化");
 });
