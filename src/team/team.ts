@@ -638,6 +638,8 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
  * 批量雇佣。先把整批跑完校验（重名/代码码冲突），任何一条不合法就整批不落盘——
  * 半批人上了花名册比整批失败更难收拾。
  */
+const RESERVED_ROLE_NAMES = new Set(["boss", "manager", "worker", "reviewer", "planner"]);
+
 export function validateHireMembers(
 	team: Team,
 	paths: StewardPaths,
@@ -647,7 +649,11 @@ export function validateHireMembers(
 	const codes = new Map<string, string>();
 	for (const input of inputs) {
 		const name = assertSafeName(input.name, "member name");
-		if (name === "boss") throw new TeamError("boss 是前台会话的保留名称", paths.team);
+		const lowered = name.toLowerCase();
+		if (lowered === "boss") throw new TeamError("boss 是前台会话的保留名称", paths.team);
+		if (RESERVED_ROLE_NAMES.has(lowered)) {
+			throw new TeamError(`「${name}」是内置角色保留名称，不能用作团队成员 id（请改用稳定成员 id 如 w1/r1）`, paths.team);
+		}
 		if (input.role !== undefined && input.role !== "manager" && !isStaffRole(input.role)) {
 			throw new TeamError(`不能雇佣角色 ${input.role}`, paths.team);
 		}

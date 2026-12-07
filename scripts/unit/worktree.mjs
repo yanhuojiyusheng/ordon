@@ -5488,3 +5488,41 @@ await check("P1/P2 回归：settleAllWorktrees 释放常驻部长、失联部门
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1 回归：项目根自身是 git worktree 时不误判隔离；符号链接仓内写深层不存在子目录不绕过守卫", async () => {
+	const { isIsolatedWorktreeDir, managerNeedsReadOnlyBash, checkWorktreeToolCall, MANAGER_ROOT_WRITE_BLOCK_REASON } = await load("rack/worktree-guard.js");
+	const baseRepo = freshRepo("wt-p1-proj-is-wt");
+	const { dir: linkParent } = freshProject("wt-p1-symlink-parent");
+	const externalWorktree = join(linkParent, "user-worktree");
+	const symlinkRepo = join(linkParent, "repo-link");
+	try {
+		// 1) 用户在普通 git worktree 中启动 pi（项目根 .git 是文件指针）：无 worktreeLock 且 cwd === projectRoot 时不得误判已隔离
+		execFileSync("git", ["worktree", "add", "-b", "user-feat", externalWorktree, "HEAD"], { cwd: baseRepo });
+		assert(!isIsolatedWorktreeDir(externalWorktree, false, externalWorktree), "项目根自身为 git worktree 且未持锁时，不得误判为 steward 隔离目录");
+		assert(managerNeedsReadOnlyBash(externalWorktree, false, externalWorktree), "项目根为 git worktree 时未入部门工作树的 manager 仍须套只读 bash 沙箱");
+		const blockedInWtProj = checkWorktreeToolCall(
+			{ toolName: "write", input: { path: join(externalWorktree, "src.ts") } },
+			externalWorktree,
+			{ isolated: isIsolatedWorktreeDir(externalWorktree, false, externalWorktree), role: "manager" },
+		);
+		assert(blockedInWtProj?.block === true && blockedInWtProj.reason === MANAGER_ROOT_WRITE_BLOCK_REASON, "项目根为 git worktree 时未入部门工作树的 manager 仍须拦根写");
+
+		// 2) 通过符号链接访问仓库并写入 3 层尚不存在的新子目录：canonicalExistingPath 必须逐级上溯祖先解析 realpath，防止前缀失配绕过
+		symlinkSync(baseRepo, symlinkRepo);
+		const deepNewFile = join(symlinkRepo, "newA", "newB", "newC", "evil.ts");
+		const blockedDeep = checkWorktreeToolCall(
+			{ toolName: "write", input: { path: deepNewFile } },
+			baseRepo,
+			{ isolated: false, role: "manager" },
+		);
+		assert(blockedDeep?.block === true && blockedDeep.reason === MANAGER_ROOT_WRITE_BLOCK_REASON, `符号链接根仓写深层新目录必须被拦：${JSON.stringify(blockedDeep)}`);
+	} finally {
+		try {
+			execFileSync("git", ["worktree", "remove", "--force", externalWorktree], { cwd: baseRepo });
+		} catch {
+			// ignore
+		}
+		rmSync(baseRepo, { recursive: true, force: true });
+		rmSync(linkParent, { recursive: true, force: true });
+	}
+});

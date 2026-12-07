@@ -212,9 +212,9 @@ function createRoleToolGateExtension(role: string) {
  * 为只读成员角色（reviewer），以及 git 仓库内尚未驻留部门工作树的 manager，挂上内核级 bash 只读沙箱
  * （bwrap 不可用或配置关闭时保持原样降级）。manager 驻留部门工作树后会话按新目录重建，沙箱自动解除。
  */
-function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolean): boolean {
+function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolean, projectRoot?: string): boolean {
 	if (role === "reviewer") return true;
-	return role === "manager" && managerNeedsReadOnlyBash(cwd, hasWorktreeLock);
+	return role === "manager" && managerNeedsReadOnlyBash(cwd, hasWorktreeLock, projectRoot);
 }
 
 function createReadOnlySandboxExtension(cwd: string, enabled: boolean) {
@@ -239,9 +239,9 @@ function createReadOnlySandboxExtension(cwd: string, enabled: boolean) {
  * - 为隔离 worktree（或显式切入 worktree 目录的命令）注入 `pnpm_config_verify_deps_before_run=false`，
  *   避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前触发隐式安装。
  */
-function createWorktreeGuardExtension(cwd: string, hasWorktreeLock: boolean, role: string) {
+function createWorktreeGuardExtension(cwd: string, hasWorktreeLock: boolean, role: string, projectRoot?: string) {
 	return (pi: ExtensionAPI): void => {
-		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock);
+		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot);
 		pi.on("tool_call", (event) => {
 			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
 			const blocked = checkWorktreeToolCall(record, cwd, isolated ? { isolated: true, role } : { role });
@@ -595,8 +595,8 @@ async function openMemberSession(
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd, projectRoot),
 		createRoleToolGateExtension(role),
-		createWorktreeGuardExtension(cwd, hasWorktreeLock, role),
-		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock)
+		createWorktreeGuardExtension(cwd, hasWorktreeLock, role, projectRoot),
+		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot)
 			? [createReadOnlySandboxExtension(cwd, true)]
 			: []),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),

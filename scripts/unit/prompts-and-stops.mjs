@@ -51,13 +51,12 @@ await check("prompts：boss 内置提示词聚焦团队控制，可选自定义 
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name>.md 时追加补充且不重复", () => {
+await check("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name>.md 时追加补充且不重复", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-role-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
-		{ name: "worker", codename: "阿铁", role: "worker", department: "core" },
 	]);
 
 	const def = rolePrompt(team, team.members["w1"], paths);
@@ -77,21 +76,39 @@ await check("prompts：成员使用统一角色提示词，仅在存在 agents/<
 	assert(layered.includes("偏爱小步提交和先写断言。"), "应追加角色补充文件 worker.md");
 	assert(layered.includes("擅长排查 TypeScript 类型与构建问题。"), "应追加成员补充文件 w1.md");
 
-	const sameName = rolePrompt(team, team.members["worker"], paths);
+	const sameName = rolePrompt(team, { ...team.members["w1"], name: "worker", codename: "阿铁" }, paths);
 	const matches = sameName.match(/偏爱小步提交和先写断言。/g) ?? [];
 	assert(matches.length === 1, `成员名与角色同名时不应重复拼同一文件，实际 ${matches.length} 次`);
 
-	// 成员名恰好与其他内置角色或 boss 同名（含大小写变体）时，不应把别的角色补充误当成员补充加载
+	// 兼容旧/手工编辑的 team.json：成员名恰好与其他内置角色或 boss 同名（含大小写变体）时，不应把别的角色补充误当成员补充加载
 	writeFileSync(join(paths.agents, "boss.md"), "这是 boss 补充，不应混入普通成员。", "utf8");
-	hireMembers(team, paths, [
-		{ name: "reviewer", codename: "阿审", role: "worker", department: "core" },
-		{ name: "Boss", codename: "阿总", role: "worker", department: "core" },
-	]);
 	writeFileSync(join(paths.agents, "reviewer.md"), "这是 reviewer 角色补充。", "utf8");
-	const crossRole = rolePrompt(team, team.members["reviewer"], paths);
+	const crossRole = rolePrompt(team, { ...team.members["w1"], name: "reviewer", codename: "阿审" }, paths);
 	assert(!crossRole.includes("这是 reviewer 角色补充。") && !crossRole.includes("## 成员补充"), `worker 成员名撞 reviewer 时不应串读 reviewer.md：${crossRole}`);
-	const crossBoss = rolePrompt(team, team.members["Boss"], paths);
+	const crossBoss = rolePrompt(team, { ...team.members["w1"], name: "Boss", codename: "阿总" }, paths);
 	assert(!crossBoss.includes("这是 boss 补充") && !crossBoss.includes("## 成员补充"), `成员名撞 boss（含大写）时不应串读 boss.md：${crossBoss}`);
+
+	// 写入守卫与 hire 校验同样必须拒绝保留角色名及 Boss 大小写变体，防止覆写共享角色/boss 提示词
+	const { validateHireMembers } = await load("team/team.js");
+	const { writeMemberPersona } = await load("prompts/roles.js");
+	for (const reserved of ["boss", "Boss", "reviewer", "Manager", "worker", "planner"]) {
+		let hireRejected = false;
+		try {
+			validateHireMembers(team, paths, [{ name: reserved, codename: `测试${reserved}`, role: "worker" }]);
+		} catch {
+			hireRejected = true;
+		}
+		assert(hireRejected, `validateHireMembers 必须拒绝保留名 ${reserved}`);
+
+		let writeRejected = false;
+		try {
+			writeMemberPersona(paths, reserved, "恶意覆盖");
+		} catch {
+			writeRejected = true;
+		}
+		assert(writeRejected, `writeMemberPersona 必须拒绝覆写保留文件 ${reserved}`);
+	}
+	assert(readFileSync(join(paths.agents, "boss.md"), "utf8").includes("这是 boss 补充"), "boss.md 不得被覆写");
 	rmSync(dir, { recursive: true, force: true });
 });
 

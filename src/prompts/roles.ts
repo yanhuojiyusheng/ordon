@@ -46,8 +46,11 @@ export function readAgentPersona(paths: StewardPaths | undefined, name: string):
 	}
 }
 
-/** 将成员专属补充落盘到 `.pi/steward/agents/<name>.md`。 */
+/** 将成员专属补充落盘到 `.pi/steward/agents/<name>.md`（禁止覆写 boss 或内置角色保留文件）。 */
 export function writeMemberPersona(paths: StewardPaths, name: string, persona: string): string {
+	if (RESERVED_ROLE_PROMPT_NAMES.has(name.trim().toLowerCase())) {
+		throw new Error(`拒绝写入保留角色提示词文件：${name}`);
+	}
 	mkdirSync(paths.agents, { recursive: true });
 	const file = agentFile(paths, name);
 	// 同目录临时文件 + rename：读者（每轮提示词拼装）不会读到写了一半的文件。

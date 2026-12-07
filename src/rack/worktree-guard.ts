@@ -50,13 +50,21 @@ function canonicalExistingPath(target: string): string {
 	try {
 		return realpathSync(abs);
 	} catch {
-		// 目标文件尚未创建时向上解析最近存在的祖先目录，确保符号链接根路径（如 /var -> /private/var）对齐。
-		const parent = dirname(abs);
-		if (parent === abs) return abs;
-		try {
-			return join(realpathSync(parent), abs.slice(parent.length).replace(/^[\\/]+/, ""));
-		} catch {
-			return abs;
+		// 目标文件及其多级父目录尚未创建时，逐级向上找到最近存在的祖先目录做 realpathSync，
+		// 再拼回缺失的相对段，防止在符号链接根路径（如 macOS /tmp、/var/folders）下写深层新目录绕过前缀守卫。
+		const missing: string[] = [];
+		let current = abs;
+		while (true) {
+			const parent = dirname(current);
+			if (parent === current) return abs;
+			missing.unshift(current.slice(parent.length).replace(/^[\\/]+/, ""));
+			current = parent;
+			try {
+				const resolvedAncestor = realpathSync(current);
+				return missing.length > 0 ? join(resolvedAncestor, ...missing) : resolvedAncestor;
+			} catch {
+				// 继续向上查找最近存在的祖先目录。
+			}
 		}
 	}
 }
@@ -90,12 +98,17 @@ export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 	return undefined;
 }
 
-/** 判断目录是否为隔离 git worktree（持有 worktree 锁、位于 steward worktrees 目录、或 `.git` 为文件指针）。 */
-export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false): boolean {
+/** 判断目录是否为隔离 git worktree（持有 worktree 锁、位于 steward worktrees 目录、或非项目根的 `.git` 文件指针）。 */
+export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false, projectRoot?: string): boolean {
 	if (hasWorktreeLock) return true;
 	const trimmed = cwd.trim();
 	if (!trimmed) return false;
 	if (STEWARD_WORKTREE_PATH.test(trimmed)) return true;
+	if (projectRoot && projectRoot.trim()) {
+		const normCwd = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+		const normProj = canonicalExistingPath(projectRoot.trim()).replace(/\\/g, "/").replace(/\/+$/, "");
+		if (normCwd === normProj) return false;
+	}
 	try {
 		return statSync(join(trimmed, ".git")).isFile();
 	} catch {
@@ -728,8 +741,8 @@ function findNearestGitRoot(cwd: string): string | undefined {
  * `git merge` 等）绕过守卫改写根主目录或自行合入上级分支；驻留部门工作树后会话按新目录重建，自动解除。
  * 非 git 仓库没有部门主分支可切，部长照常在主目录工作。
  */
-export function managerNeedsReadOnlyBash(cwd: string, hasWorktreeLock = false): boolean {
-	if (isIsolatedWorktreeDir(cwd, hasWorktreeLock)) return false;
+export function managerNeedsReadOnlyBash(cwd: string, hasWorktreeLock = false, projectRoot?: string): boolean {
+	if (isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot)) return false;
 	return findNearestGitRoot(cwd) !== undefined;
 }
 
