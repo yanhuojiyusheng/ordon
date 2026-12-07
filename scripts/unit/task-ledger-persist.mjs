@@ -7524,3 +7524,238 @@ await check(
 		}
 	},
 );
+
+await check(
+	"task-ledger-persist/D15-排队返工轮起跑前交卷：残留 run 必须清、报告必须补落盘、merge/drop 放行、重启不重跑",
+	async () => {
+		const fixture = freshGitProject("ledger-rework-residue");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-rework-residue",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const journal = await load("workflow/task-journal.js");
+		const warnings = [];
+		rt.options.onWarning = (message) => warnings.push(message);
+		const inserts = [];
+		rt.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			return "";
+		};
+		const prompts = [];
+		let runs = 0;
+		const gate = Promise.withResolvers();
+		rt.pool.runTask = async (name, prompt, _timeout, signal) => {
+			runs += 1;
+			prompts.push({ name, prompt });
+			// 第二轮是「B 单」：占住成员与 B 的 worktree，A 的返工只能排队。
+			if (runs === 2) {
+				await Promise.race([
+					gate.promise,
+					new Promise((resolve) => {
+						if (signal?.aborted) return resolve("aborted");
+						signal?.addEventListener("abort", () => resolve("aborted"), { once: true });
+					}),
+				]);
+			}
+			return { status: "done", text: "完成" };
+		};
+		try {
+			const aId = (await rt.createTask("w1", "A 单：首轮", undefined, undefined, { isolate: true })).taskId;
+			await rt.settlePending(8000);
+			const aRow = readTaskLedger(fixture.paths).get(aId);
+			const wtA = rt.worktreeOf(aId);
+			assert(
+				aRow?.state === "pending_review" && wtA && existsSync(wtA.path),
+				`前置：A 首轮必须待验收并保留 worktree：${JSON.stringify({ state: aRow?.state, wtA })}`,
+			);
+			const report1 = readFileSync(reportFile(fixture.paths, aId));
+			await rt.createTask("w1", "B 单：占住成员", undefined, undefined, { isolate: true });
+			for (let i = 0; i < 200 && runs < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+			assert(runs === 2, `前置：B 单必须已在跑（runs=${runs}）`);
+			const rework = await rt.reworkTask("boss", aId, `打回：${aId} 请继续改`);
+			const queued = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				rework.ok && rework.state === "queued" && queued?.state === "queued",
+				`前置：A 的返工必须排在 B 之后（queued）：${JSON.stringify({ rework, state: queued?.state })}`,
+			);
+			assert(
+				typeof queued?.run?.reworkPrompt === "string" && typeof queued.run.priorReportKey === "string",
+				`前置：排队返工的 run 必须带正文与报告基线：${JSON.stringify(queued?.run)}`,
+			);
+			// 真实形态：返工轮还没起跑，成员先把 `done` 登记进账本（活会话先回话）。
+			const member = rt.team.members.w1;
+			rt.delivery.deliverReport(member, {
+				kind: "report",
+				generation: member.generation ?? 1,
+				reportKind: "done",
+				escalate: false,
+				taskId: aId,
+				text: "结论：返工轮的交付正文",
+			});
+			const delivered = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				delivered?.state === "pending_review" && delivered.reportedDone === true && delivered.run !== undefined,
+				`前置：交卷登记必须落成 pending_review+reportedDone 且 run 残留：${JSON.stringify(delivered)}`,
+			);
+			gate.resolve();
+			await rt.settlePending(12000);
+			const healed = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				healed?.state === "pending_review" && healed.reportedDone === true,
+				`待验收态必须保持：${JSON.stringify(healed)}`,
+			);
+			assert(healed?.run === undefined, `交卷后的残留 run 必须清掉：${JSON.stringify(healed?.run)}`);
+			assert(
+				!report1.equals(readFileSync(reportFile(fixture.paths, aId))),
+				"返工轮的交付必须补落盘成新报告（旧码在这里把报告留在返工前那一轮）",
+			);
+			assert(
+				readFileSync(reportFile(fixture.paths, aId), "utf8").includes("返工轮的交付正文"),
+				"新报告正文必须就是这次 report(done) 的交付内容",
+			);
+			assert(
+				!journal.readTasks(fixture.paths).some((task) => task.taskId === aId),
+				`待验收行不得再被当成在途：${JSON.stringify(journal.readTasks(fixture.paths).map((task) => task.taskId))}`,
+			);
+			assert(runs === 2, `返工轮不得因残留凭据再起一轮（runs=${runs}）`);
+			assert(
+				!warnings.some((message) => message.includes(aId)),
+				`整条链路不得告警：${JSON.stringify(warnings)}`,
+			);
+			const merged = rt.mergeWorktree(aId);
+			assert(merged.ok, `已交卷待验收的工单不得挡住 merge：${merged.message}`);
+			assert(aId !== undefined && !existsSync(wtA.path), "merge 成功后 worktree 必须被清理");
+		} finally {
+			gate.resolve();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+		const rt2 = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-rework-residue",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt2);
+		try {
+			assert(rt2.resumeTasks() === 0, "重启后不得把待验收行当在途重跑");
+			assert(rt2.pending.size === 0, `重启后不得挂任何 pending：${JSON.stringify([...rt2.pending.keys()])}`);
+		} finally {
+			await rt2.stopAndWait();
+			rt2.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/D16-旧码遗留的待验收残留行：不挡 merge/drop、不进 readTasks、下次账本写入自愈清 run，且 queued/active 凭据仍受保护",
+	async () => {
+		const fixture = freshGitProject("ledger-residue-heal");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-residue-heal",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const journal = await load("workflow/task-journal.js");
+		try {
+			const aId = (await rt.createTask("w1", "残留行样本", undefined, undefined, { isolate: true })).taskId;
+			await rt.settlePending(8000);
+			const wtA = rt.worktreeOf(aId);
+			assert(wtA && existsSync(wtA.path), `前置：A 必须带真 worktree：${JSON.stringify(wtA)}`);
+			// 合成账本：按真实残留样本的形状写回这一行（报告仍是首轮那份 = priorReportKey 与文件 stat 一致）。
+			const ledger = readTaskLedger(fixture.paths);
+			const row = ledger.get(aId);
+			assert(row !== undefined, "前置：账本上必须有 A 这一行");
+			row.state = "pending_review";
+			row.reportedDone = true;
+			row.run = {
+				sessionId: rt.options.sessionId,
+				sender: "boss",
+				generation: 1,
+				acceptedAt: Date.now(),
+				isolate: true,
+				reworkWorktree: wtA,
+				reworkPrompt: `打回：${aId} 请继续改`,
+				priorReportKey: journal.reportStatKey(reportFile(fixture.paths, aId)),
+			};
+			writeTaskLedger(fixture.paths, ledger);
+			rt.tasks.reloadAssignedTasks();
+			const residue = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				journal.reportStatKey(reportFile(fixture.paths, aId)) === residue?.run?.priorReportKey,
+				`合成前置：priorReportKey 必须与现报告 stat 一致：${JSON.stringify(residue?.run?.priorReportKey)}`,
+			);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, {
+					taskId: aId,
+					reworkPrompt: residue.run.reworkPrompt,
+					reworkWorktree: wtA,
+					priorReportKey: residue.run.priorReportKey,
+					acceptedAt: residue.run.acceptedAt,
+					started: residue.run.started,
+				}) === false,
+				"旧判据把这份残留判成未结算 —— 正是它被当在途的成因",
+			);
+			assert(
+				journal.isDeliveredAwaitingReview(fixture.paths, residue) === true,
+				`待验收判定必须为真：${JSON.stringify({ state: residue?.state, reportedDone: residue?.reportedDone })}`,
+			);
+			assert(
+				!journal.readTasks(fixture.paths).some((task) => task.taskId === aId),
+				`残留行不得进在途清单：${JSON.stringify(journal.readTasks(fixture.paths).map((task) => task.taskId))}`,
+			);
+			const merged = rt.mergeWorktree(aId);
+			assert(merged.ok, `残留行不得挡住 merge：${merged.message}`);
+			assert(!existsSync(wtA.path), "merge 后 worktree 必须被清理");
+
+			// 自愈：下一次账本写入（`updateTasks` 手写 pending 快照那一路）就把残留 run 清掉。
+			journal.updateTasks(fixture.paths, (tasks) => tasks);
+			assert(
+				readTaskLedger(fixture.paths).get(aId)?.run === undefined,
+				`残留 run 必须在下一次账本写入时清掉：${JSON.stringify(readTaskLedger(fixture.paths).get(aId)?.run)}`,
+			);
+
+			// 82e304c 的 queued / active 凭据语义不变：同样有 run，但没交卷 → 照旧拒绝 merge 与 drop。
+			const cId = (await rt.createTask("w1", "凭据保护样本", undefined, undefined, { isolate: true })).taskId;
+			await rt.settlePending(8000);
+			const wtC = rt.worktreeOf(cId);
+			assert(wtC && existsSync(wtC.path), `前置：C 必须带真 worktree：${JSON.stringify(wtC)}`);
+			for (const state of ["queued", "active"]) {
+				const cLedger = readTaskLedger(fixture.paths);
+				const cRow = cLedger.get(cId);
+				assert(cRow !== undefined, "前置：账本上必须有 C 这一行");
+				cRow.state = state;
+				cRow.reportedDone = false;
+				cRow.run = {
+					sessionId: rt.options.sessionId,
+					sender: "boss",
+					generation: 1,
+					acceptedAt: Date.now(),
+					isolate: true,
+					reworkWorktree: wtC,
+					reworkPrompt: `打回：${cId} 请继续改`,
+				};
+				writeTaskLedger(fixture.paths, cLedger);
+				rt.tasks.reloadAssignedTasks();
+				const refusedMerge = rt.mergeWorktree(cId);
+				assert(
+					!refusedMerge.ok && refusedMerge.message.includes("还未完成"),
+					`${state} 行仍有执行凭据，merge 必须拒绝：${refusedMerge.message}`,
+				);
+				const refusedDrop = rt.discardWorktree(cId);
+				assert(
+					!refusedDrop.ok && refusedDrop.message.includes("还未完成"),
+					`${state} 行仍有执行凭据，drop 必须拒绝：${refusedDrop.message}`,
+				);
+			}
+			rt.discardWorktree(cId, { force: true });
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
