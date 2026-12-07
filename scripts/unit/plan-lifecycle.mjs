@@ -545,3 +545,72 @@ await check("真实扩展钩子：create_task → 重载 → update_task 只改 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worker 多活跃 plan：非 git 重激活可达，显式 taskId 提示可执行且归属校验生效", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-worker-plan-probe-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	const entered = Promise.withResolvers();
+	const hold = Promise.withResolvers();
+	let calls = 0;
+	rt.pool.runTask = async () => {
+		calls += 1;
+		if (calls === 1) return { status: "done", text: "done" };
+		entered.resolve();
+		await hold.promise;
+		return { status: "failed", text: "" };
+	};
+	try {
+		const b = await rt.createTask("w1", "任务 B");
+		await rt.settlePending(3000);
+		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === b.taskId)?.state === "pending_review", "B 应待验收");
+		const a = await rt.createTask("w1", "任务 A");
+		await entered.promise;
+		const upd = await rt.updateTask("boss", b.taskId, { goal: "改 B" });
+		assert(upd.ok, `update 应成功：${JSON.stringify(upd)}`);
+		const states = rt.assignedTasksOf("w1").filter((r) => r.taskId === a.taskId || r.taskId === b.taskId).map((r) => r.state);
+		assert(states.filter((state) => state === "active").length === 2, `非 git 重激活应形成两条 active：${states.join(",")}`);
+
+		const { createMemberPlanTool } = await load("tools/member/plan.js");
+		const emitted = [];
+		const tool = createMemberPlanTool(
+			1,
+			() => rt.assignedTasksOf("w1").map((r) => ({ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) })),
+			(event) => {
+				emitted.push(event);
+				return true;
+			},
+			"worker",
+		);
+		assert("taskId" in tool.parameters.properties, "worker 多活跃时 plan 必须暴露可选 taskId");
+
+		const steps = [
+			{ title: "拆解", status: "in_progress" },
+			{ title: "汇总", status: "pending" },
+		];
+		const ambiguous = await tool.execute("p0", { steps });
+		assert(
+			ambiguous.isError && ambiguous.content[0].text.includes(a.taskId) && ambiguous.content[0].text.includes(b.taskId)
+				&& ambiguous.content[0].text.includes("taskId"),
+			`省略 taskId 应拒绝并给出可执行的 taskId 提示：${JSON.stringify(ambiguous)}`,
+		);
+		const chosen = await tool.execute("p1", { taskId: b.taskId, steps });
+		assert(!chosen.isError && emitted.at(-1)?.taskId === b.taskId, `显式 taskId 应写到指定工单：${JSON.stringify(chosen)}`);
+		const foreign = await tool.execute("p2", { taskId: "t-foreign", steps });
+		assert(foreign.isError && foreign.content[0].text.includes("找不到属于你的未结单任务"), `跨归属 taskId 应拒绝：${JSON.stringify(foreign)}`);
+		const foreignRuntime = rt.updatePlan("w1", { taskId: "t-foreign", steps });
+		assert(!foreignRuntime.ok, "运行时入口同样不得为他人任务写 plan");
+		const planB = rt.updatePlan("w1", { taskId: b.taskId, steps });
+		assert(planB.ok && rt.getTaskText({ taskId: b.taskId }).includes("拆解"), "合法 taskId 应写入对应工单");
+		hold.resolve();
+		await rt.stopAndWait();
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

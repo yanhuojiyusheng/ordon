@@ -171,10 +171,9 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 
 	const workerPlanTool = createMemberPlanTool(1, () => [], () => true, "worker");
 	assert(workerPlanTool.exposure === "model-only", "member plan 应标为 model-only");
-	assert(!("taskId" in workerPlanTool.parameters.properties), "串行单任务的 worker plan 不应暴露 taskId");
-	for (const multiRole of ["manager", "reviewer", "planner"]) {
+	for (const multiRole of ["manager", "worker", "reviewer", "planner"]) {
 		const multiPlanTool = createMemberPlanTool(1, () => [], () => true, multiRole);
-		assert("taskId" in multiPlanTool.parameters.properties, `并行角色 ${multiRole} 的 plan 应开放可选 taskId`);
+		assert("taskId" in multiPlanTool.parameters.properties, `多活跃/恢复可达的 ${multiRole} 的 plan 应开放可选 taskId`);
 	}
 
 	// rackSpawnEnv：默认按 rackSize 透传 PI_CODEMODE_MAX_WORKERS，避免同 rack 6 人抢 2 槽饿死，且尊重显式配置。
