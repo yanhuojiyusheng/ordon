@@ -1,14 +1,14 @@
 /** 任务简短标题最大字数（用于任务树、等待树、统计与成员上级提示）。 */
 export const TASK_TITLE_MAX_CHARS = 20;
 
-/** 规范化 ≤20 字的任务简短标题：压平空白并按码点安全截断，空白返回 undefined。 */
+/** 规范化 ≤20 字的任务简短标题：压平空白并按码点安全截断；超长时保留省略号标记，避免调用方与看板读者以为自己传的就是完整标题。空白返回 undefined。 */
 export function normalizeTaskTitle(raw: unknown): string | undefined {
 	if (typeof raw !== "string") return undefined;
 	const clean = raw.replace(/\s+/g, " ").trim();
 	if (!clean) return undefined;
 	const chars = [...clean];
 	if (chars.length <= TASK_TITLE_MAX_CHARS) return clean;
-	return chars.slice(0, TASK_TITLE_MAX_CHARS).join("");
+	return `${chars.slice(0, TASK_TITLE_MAX_CHARS - 1).join("")}…`;
 }
 
 /** 派活时的结构化契约：按需选填、缺省留空，减少跨字段复读与上下文膨胀。 */
@@ -171,7 +171,7 @@ export function extractTaskGoal(taskText: string): string {
 	return splitBriefTail(taskText).goal;
 }
 
-/** 为无显式 `title` 的工单自动派生 ≤20 字标题（优先使用显式 `title`）。 */
+/** 为无显式 `title` 的工单自动派生 ≤20 字标题（优先使用显式 `title`，其超长截断已带省略号）。 */
 export function deriveTaskTitle(title: string | undefined, taskText: string): string {
 	const explicit = normalizeTaskTitle(title);
 	if (explicit) return explicit;
