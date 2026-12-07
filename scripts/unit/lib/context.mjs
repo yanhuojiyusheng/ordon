@@ -2,12 +2,10 @@
 import {
 	existsSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { mock } from "node:test";
 import {
 	tmpdir,
@@ -19,6 +17,7 @@ import {
 	pathToFileURL,
 } from "node:url";
 import { fileURLToPath } from "node:url";
+import { killDescendantTree } from "./process-tree.mjs";
 
 export const root = fileURLToPath(new URL("../../..", import.meta.url));
 export const buildDir = process.env.STEWARD_UNIT_BUILD;
@@ -121,135 +120,16 @@ function formatTimeoutDuration(ms) {
 	return `${ms}ms`;
 }
 
-/**
- * 子进程枚举能力：`proc`（Linux 经 `/proc` 枚举 ppid）、`ps`（其它 POSIX 经 `ps -A -o pid= -o ppid=`）、
- * `none`（win32 无此类枚举手段）。
- *
- * `STEWARD_UNIT_TEST_CHILD_ENUM` 仅供单测夹具注入：用来强制走某一条分支
- * （特别是 `none`），否则「无枚举能力的平台」这条路径在本机永远跑不到，
- * 也就永远发现不了它在硬断言“sleeper 已退出”时必然误红。
- */
-export function childEnumMode() {
-	const forced = process.env.STEWARD_UNIT_TEST_CHILD_ENUM?.trim();
-	if (forced === "none" || forced === "proc" || forced === "ps") return forced;
-	if (forced !== undefined && forced !== "" && forced !== "auto") {
-		throw new Error(`STEWARD_UNIT_TEST_CHILD_ENUM 只支持 auto/proc/ps/none，实际 ${JSON.stringify(forced)}`);
-	}
-	if (process.platform === "linux") return "proc";
-	if (process.platform === "win32") return "none";
-	return "ps";
-}
+/** 子进程枚举与整棵后代收尾的能力实现见 `process-tree.mjs`；这里保留导出以兼容既有夹具。 */
+export { childEnumMode } from "./process-tree.mjs";
 
 /**
  * 超时提前退出前，尽力结束本进程派生出的整棵子进程树（Linux 经 `/proc` 枚举 ppid，
  * 其它 POSIX 经 `ps` 枚举 ppid；无枚举能力时不做），
  * 防止死锁测试留下的子进程继续占着 stdout/stderr 管道拖住外层 `| tail` 等命令。
- *
- * 只杀直接子进程不够：夹具常常用 `sh -c "… &"`、`&` 后台或包装器再派生一层，
- * 中间层被 SIGKILL 后孙辈会被 init 收养，之后就再也没人认领、没有 pid 可杀，
- * 变成跑完单测仍在驻留的孤儿。所以先建父子关系图算整棵后代树，按「由深到浅」杀：
- * 先从叶子杀起，避免父进程先死导致后代关系断链。
  */
 function killChildProcessTree() {
-	const myPid = process.pid;
-	try {
-		const mode = childEnumMode();
-		if (mode === "none") return;
-		const edges = mode === "proc" ? procParentEdges() : psParentEdges();
-		const descendants = descendantsOf(myPid, edges);
-		if (descendants.length === 0) return;
-		// descendantsOf 已按深度升序返回，反过来就得到「由深到浅」。
-		for (const pid of descendants.slice().reverse()) {
-			try {
-				process.kill(pid, "SIGKILL");
-			} catch {
-				// 进程可能刚退出或无权访问，忽略。
-			}
-		}
-	} catch {
-		// 枚举方式非法（如 STEWARD_UNIT_TEST_CHILD_ENUM=bogus）或 `/proc`/`ps` 不可用时跳过；
-		// 本函数在超时退出的收尾路径上，绝不能抛回调用者，否则清理临时目录与 exit(1) 会被跳过。
-	}
-}
-
-/** 后代层级上限：防止枚举数据异常（pid 环、超深链）把收尾路径拖成无界循环。 */
-const MAX_TREE_DEPTH = 64;
-
-/** 按 BFS 展开 `rootPid` 的整棵后代树（不含自身），按深度升序返回；环与超深链在预算内截断。 */
-function descendantsOf(rootPid, edges) {
-	const childrenByParent = new Map();
-	for (const [pid, ppid] of edges) {
-		if (!isKillableChildPid(pid) || !isKillableChildPid(ppid)) continue;
-		if (pid === rootPid || ppid === pid) continue;
-		const bucket = childrenByParent.get(ppid);
-		if (bucket) bucket.push(pid);
-		else childrenByParent.set(ppid, [pid]);
-	}
-	const out = [];
-	const seen = new Set([rootPid]);
-	let frontier = [rootPid];
-	for (let depth = 0; depth < MAX_TREE_DEPTH && frontier.length > 0; depth += 1) {
-		const next = [];
-		for (const parent of frontier) {
-			for (const child of childrenByParent.get(parent) ?? []) {
-				if (seen.has(child)) continue;
-				seen.add(child);
-				out.push(child);
-				next.push(child);
-			}
-		}
-		frontier = next;
-	}
-	return out;
-}
-
-function procParentEdges() {
-	const out = [];
-	for (const entry of readdirSync("/proc")) {
-		if (!/^\d+$/.test(entry)) continue;
-		const pid = Number(entry);
-		try {
-			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-			const afterComm = stat.slice(stat.lastIndexOf(")") + 2);
-			out.push([pid, Number(afterComm.split(" ")[1])]);
-		} catch {
-			// 进程可能刚退出或无权访问，忽略。
-		}
-	}
-	return out;
-}
-
-// `ps` 是外部命令，可能因机器负载、权限或 PATH 异常而卡住：给一个有限预算，
-// 超时由 execFileSync 杀掉子进程并抛 ETIMEDOUT，由 killChildProcessTree 的 catch 跳过清理。
-// 不设预算时 `ps` 挂起会把超时退出路径一起拖住（外层等不到 exit 1）。
-const PS_TIMEOUT_MS = Number(process.env.PI_UNIT_PS_TIMEOUT_MS) > 0 ? Number(process.env.PI_UNIT_PS_TIMEOUT_MS) : 3_000;
-
-/**
- * `ps` 的输出只是文本，pid 必须自己校验：`process.kill` 把 `0` 解释成「本进程所在的整个进程组」、
- * `-1` 解释成「全部可杀进程」，另外小数/超出安全整数范围的值根本不是可寻址 pid。
- * 只收正的安全整数，其余一律丢弃，绝不外传给 `process.kill`。
- */
-function isKillableChildPid(pid) {
-	return Number.isSafeInteger(pid) && pid > 0;
-}
-
-function psParentEdges() {
-	// macOS / BSD 没有 /proc；`ps -A -o pid= -o ppid=` 输出与 Linux 上的 `ps` 兼容（两列空白分隔）。
-	const raw = execFileSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], {
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "ignore"],
-		timeout: PS_TIMEOUT_MS,
-		killSignal: "SIGKILL",
-	});
-	const out = [];
-	for (const line of raw.split("\n")) {
-		const cols = line.trim().split(/\s+/);
-		if (cols.length !== 2) continue;
-		const pid = Number(cols[0]);
-		if (!isKillableChildPid(pid)) continue;
-		out.push([pid, Number(cols[1])]);
-	}
-	return out;
+	killDescendantTree(process.pid);
 }
 
 class CheckTimeoutError extends Error {}

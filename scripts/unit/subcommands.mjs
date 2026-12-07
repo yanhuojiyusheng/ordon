@@ -1757,6 +1757,59 @@ await check("unit runner：异常/中断路径准确汇总已结算计数，区�
 	}
 });
 
+// worker 池里的用例自己 spawn 的子进程，父进程是 worker 而不是 runner。旧 `killAllWorkers`
+// 只 SIGKILL worker：孙进程立刻被 init 收养，既没人认领也没 pid 可杀，还继承着 worker 的
+// stdout/stderr 管道。信号收口必须先按父子关系图收掉 worker 的后代，再杀 worker 本身。
+await check("unit runner：中断收口连 worker 里派生的孙进程一起收掉", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 无 /proc、ps 父子枚举，按 POSIX 校验");
+		return;
+	}
+	const { readFileSync, rmSync, mkdtempSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join: joinPath } = await import("node:path");
+	const { buildDir, childEnumMode } = await import("./lib/context.mjs");
+	if (childEnumMode() === "none") {
+		skip("无子进程枚举能力时收树路径不启用");
+		return;
+	}
+	const spawnFixture = `import { spawn } from "node:child_process";\nimport { writeFileSync } from "node:fs";\nimport { join } from "node:path";\nimport { check } from "./lib/context.mjs";\nawait check("夹具：worker 内派生孙进程", async () => {\n\tconst child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });\n\twriteFileSync(join(process.env.FIXTURE_MILESTONE_DIR, "spawn.pid"), String(child.pid));\n\tawait new Promise((resolve) => setTimeout(resolve, 5000));\n});\n`;
+	const quickFixture = `import { check } from "./lib/context.mjs";\nawait check("夹具：陪跑的快速域", async () => {});\n`;
+	const box = await buildUnsettledSandbox({ "zz-spawn.mjs": spawnFixture, "zz-quick.mjs": quickFixture });
+	const milestoneDir = mkdtempSync(joinPath(tmpdir(), "steward-unit-spawn-milestone-"));
+	let grandchildPid = 0;
+	try {
+		const res = await runSignalCli(box.proj, ["-j", "2", "zz-spawn", "zz-quick"], buildDir, milestoneDir, ["spawn.pid"]);
+		assert(res.code === 130, `并行池 SIGINT 应以 130 退出：code=${res.code} signal=${res.signal} out=${res.out}`);
+		assert(res.out.includes("unit: 中断（收到 SIGINT）"), `应打印中断汇总：${res.out}`);
+		grandchildPid = Number(readFileSync(joinPath(milestoneDir, "spawn.pid"), "utf8").trim());
+		assert(Number.isInteger(grandchildPid) && grandchildPid > 0, `孙进程 pid 应为正整数：${grandchildPid}`);
+		const goneOrZombie = () => {
+			if (!pidAlive(grandchildPid)) return true;
+			try {
+				const stat = readFileSync(`/proc/${grandchildPid}/stat`, "utf8");
+				const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+				return state === "Z" || state === "X";
+			} catch {
+				return true;
+			}
+		};
+		const deadline = Date.now() + 5_000;
+		while (!goneOrZombie() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert(goneOrZombie(), `中断收口应连 worker 派生的孙进程(${grandchildPid})一起收掉`);
+	} finally {
+		if (grandchildPid > 0) {
+			try {
+				process.kill(grandchildPid, "SIGKILL");
+			} catch {
+				// 已经收掉。
+			}
+		}
+		rmSync(box.sandbox, { recursive: true, force: true });
+		rmSync(milestoneDir, { recursive: true, force: true });
+	}
+});
+
 async function runSignalCli(proj, args, buildDir, milestoneDir, markers) {
 	const { spawn } = await import("node:child_process");
 	const { existsSync } = await import("node:fs");
@@ -2052,6 +2105,145 @@ await check("unit runner：外部 STEWARD_UNIT_BUILD 既有快照在中途中断
 		rmSync(external, { recursive: true, force: true });
 	}
 });
+
+// 串行路径没有 worker：域直接在 runner 里 import，用例 spawn 的子进程挂在 runner 名下。
+// 旧实现只收 worker 池（串行时是 no-op），runner 退出后 sh 与 sleep 被 init 收养、继续持住管道。
+await check("unit runner：串行入口收到 SIGINT/SIGTERM 也收掉 runner 自己派生的后代，且不误伤无关进程", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程树与信号语义不同，串行中断按 POSIX 校验");
+		return;
+	}
+	const { childEnumMode } = await import("./lib/process-tree.mjs");
+	if (childEnumMode() === "none") {
+		skip("无子进程枚举能力时收树路径不启用，无法验证后代回收");
+		return;
+	}
+	for (const [args, signal, expectedCode] of [
+		[["--serial"], "SIGINT", 130],
+		[["-j", "1"], "SIGTERM", 143],
+	]) {
+		const res = await runSerialInterrupt(signal, args);
+		const label = `${args.join(" ")} + ${signal}`;
+		assert(!res.exitCodeEarly, `${label}：runner 不得在信号前退出：out=${res.out}`);
+		assert(
+			res.exitCode === expectedCode,
+			`${label}：应以 ${expectedCode} 退出（signal=${res.exitSignal}）：out=${res.out}`,
+		);
+		assert(res.out.includes(`unit: 中断（收到 ${signal}）`), `${label}：必须打印中断汇总：out=${res.out}`);
+		assert(
+			res.out.includes("开始未结束 1 个域（process-tree.mjs）") && res.out.includes("未跑 0 个域"),
+			`${label}：合成域已开始未结束、没有其它域，汇总要如实分类：out=${res.out}`,
+		);
+		assert(!res.out.includes("中断收口未完全回收"), `${label}：收口后不得残留 WARN：out=${res.out}`);
+		assert(res.grandchildGone, `${label}：sh 后台拉起的孙进程(${res.grandchildPid})必须被收掉，不得被 init 收养`);
+		assert(res.shellGone, `${label}：中间层 sh(${res.shellPid})必须被收掉，否则后代失去可追踪的父链`);
+		assert(res.bystanderAlive, `${label}：与 runner 无关的旁观进程必须仍存活（收口不得误杀进程树之外的东西）`);
+	}
+});
+
+/**
+ * 串行真实入口的中断夹具：`--serial` / `-j 1` 时域在 runner 进程内 import，用例的子进程直接挂在 runner 名下。
+ * 合成域 `scripts/unit/process-tree.mjs` 在 `PI_UNIT_SIGNAL_FIXTURE_DIR` 下派生 sh 后台 sleep 并永久挂住，
+ * 落盘 `shell.pid` / `grandchild.pid` / `started` 作为显式握手；握手齐了才发信号，不按时间猜窗口。
+ * 另起一个与本进程（进而与 runner）都无父子关系的旁观进程，证明收口只收 runner 自己那棵树。
+ */
+async function runSerialInterrupt(signal, args) {
+	const { spawn } = await import("node:child_process");
+	const { mkdirSync, mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { buildDir, root } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-serial-"));
+	const fixture = join(dir, "fixture");
+	mkdirSync(fixture, { recursive: true });
+	const bystander = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), ...args, "process-tree"], {
+		cwd: root,
+		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_SIGNAL_FIXTURE_DIR: fixture, PI_UNIT_VERBOSE: "" },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => {
+		out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		out += chunk;
+	});
+	let shellPid = 0;
+	let grandchildPid = 0;
+	let handedOff = false;
+	try {
+		const ready = await Promise.all([
+			waitForFile(join(fixture, "shell.pid"), 15_000),
+			waitForFile(join(fixture, "grandchild.pid"), 15_000),
+			waitForFile(join(fixture, "started"), 15_000),
+		]);
+		handedOff = ready.every(Boolean);
+		assert(handedOff, `合成域未完成握手（shell/grandchild/started），无法确定信号打在「后代已派生」这一刻：out=${out}`);
+		shellPid = Number(readFileSync(join(fixture, "shell.pid"), "utf8").trim());
+		grandchildPid = Number(readFileSync(join(fixture, "grandchild.pid"), "utf8").trim());
+		assert(Number.isSafeInteger(shellPid) && shellPid > 0, `shell.pid 应为正整数：${shellPid}`);
+		assert(Number.isSafeInteger(grandchildPid) && grandchildPid > 0, `grandchild.pid 应为正整数：${grandchildPid}`);
+		const exitedEarly = child.exitCode !== null || child.signalCode !== null;
+		if (!exitedEarly) child.kill(signal);
+		const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+		const result = await new Promise((resolve) => {
+			child.on("close", (exitCode, exitSignal) => resolve({ exitCode, exitSignal }));
+			child.on("error", (error) => resolve({ exitCode: null, exitSignal: null, error }));
+		});
+		clearTimeout(killer);
+		const goneOrZombie = (pid) => {
+			if (!pidAlive(pid)) return true;
+			if (process.platform !== "linux") return false;
+			try {
+				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+				return state === "Z" || state === "X";
+			} catch {
+				return true;
+			}
+		};
+		const deadline = Date.now() + 5_000;
+		while ((!goneOrZombie(shellPid) || !goneOrZombie(grandchildPid)) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		return {
+			...result,
+			out,
+			shellPid,
+			grandchildPid,
+			shellGone: goneOrZombie(shellPid),
+			grandchildGone: goneOrZombie(grandchildPid),
+			bystanderAlive: pidAlive(bystander.pid),
+			exitCodeEarly: exitedEarly,
+			args,
+		};
+	} finally {
+		// 握手失败时合成域还在永久挂住：必须把 runner 一起杀掉，否则失败用例会留下一个挂死的进程。
+		if (child.exitCode === null && child.signalCode === null) {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// 已退出。
+			}
+		}
+		try {
+			bystander.kill("SIGKILL");
+		} catch {
+			// 已退出。
+		}
+		for (const pid of [shellPid, grandchildPid]) {
+			if (pid > 0) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {
+					// 已收掉。
+				}
+			}
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
 
 async function spawnUnitWithGate(options = {}) {
 	const { mkdtempSync } = await import("node:fs");

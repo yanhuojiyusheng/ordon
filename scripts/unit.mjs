@@ -28,6 +28,7 @@ import {
 	resolveNodeModulesDir,
 	resolveUnitBuild,
 } from "./unit/lib/build-cache.mjs";
+import { descendantPids, killDescendantTree } from "./unit/lib/process-tree.mjs";
 
 const selfPath = fileURLToPath(import.meta.url);
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -63,6 +64,7 @@ const SUITE_WEIGHTS = {
 	"roster-concurrency.mjs": 14,
 	"prompts-and-stops.mjs": 14,
 	"reload-and-input.mjs": 13,
+	"process-tree.mjs": 5,
 	"wait-barrier.mjs": 12,
 };
 
@@ -295,6 +297,7 @@ const suites = [
 	"pause-target.mjs",
 	"fire-identity.mjs",
 	"view.mjs",
+	"process-tree.mjs",
 	"fault.mjs",
 	"cost-view.mjs",
 	"task-history.mjs",
@@ -335,14 +338,40 @@ let interruptWorkers = async () => {};
 let flushAbnormalOutputs = () => {};
 let abnormalStarted = false;
 
+/**
+ * 串行路径（单域 / `--serial` / `-j 1`）没有 worker 进程：域直接在 runner 里 import，用例 spawn 的子进程
+ * 挂在 runner 自己名下。只收 worker 池等于什么都没收——runner 一退出，这些子进程被 init 收养、继续跑
+ * （还占着 stdout/stderr 管道拖住外层命令）。这里复用同一父子关系图 helper 收 runner 的整棵后代，
+ * 与并行路径的「先收 worker 后代再杀 worker」保持同一策略；有界轮询后仍活着的作为 WARN 上报，绝不静默放过。
+ * 已收掉的子进程会短暂停在僵尸态等 runner 回收，轮询到自然消失即返回。
+ */
+async function reapRunnerDescendants() {
+	const warnings = [];
+	const deadline = Date.now() + 300;
+	for (;;) {
+		const killed = killDescendantTree(process.pid);
+		if (killed === 0 && descendantPids(process.pid).length === 0) return warnings;
+		if (Date.now() >= deadline) {
+			const remaining = descendantPids(process.pid);
+			if (remaining.length > 0) {
+				warnings.push(`runner 退出前仍有 ${remaining.length} 个后代未收净（${remaining.slice(0, 5).join("、")}）`);
+			}
+			return warnings;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
 /** 统一异常收口：先取快照，再打印完整结束/已开始未结束/未开始三类域与已结算计数，最后按非 0 码退出。 */
 async function finishAbnormal(status, code) {
 	if (abnormalStarted) return;
 	abnormalStarted = true;
 	// 冷构建期没有 worker，但有编译子进程：先组杀并清掉本次独占的临时编译目录，再汇总。
-	const reapWarnings = await abortInflightBuild();
+	const buildWarnings = await abortInflightBuild();
 	// 能收到的都先收：并行 worker 在信号到达时回报当前域快照，串行直接用本进程 live state。
 	await interruptWorkers();
+	// 并行路径的 worker 已连后代一起收掉；串行路径没有任何 worker，只能用这步收 runner 自己名下的子进程。
+	const reapWarnings = [...buildWarnings, ...(await reapRunnerDescendants())];
 	if (runningSuite && !suiteRecords.has(runningSuite.suite)) {
 		const { suite, before } = runningSuite;
 		suiteRecords.set(suite, {
@@ -448,11 +477,18 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 	};
 	flushAbnormalOutputs = flushOutputs;
 
+	/**
+	 * 收掉 worker 池。顺序是关键：先按父子关系图收掉 worker 派生的子进程（用例里 spawn 的那些），
+	 * 再 SIGKILL worker 本身；反过来会先断掉父子关系，后代被 init 收养后既没人认领也没 pid 可杀，
+	 * 还会继续占着 stdout/stderr 管道拖住外层命令。
+	 */
 	const killAllWorkers = () => {
 		shuttingDown = true;
 		for (const worker of workers) {
+			if (worker.exitCode !== null || worker.signalCode !== null) continue;
+			killDescendantTree(worker.pid);
 			try {
-				if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+				worker.kill("SIGKILL");
 			} catch {
 				// 忽略已退出子进程
 			}
