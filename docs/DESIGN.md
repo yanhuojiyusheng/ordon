@@ -55,6 +55,7 @@
 - 冲突：**不自动回滚**，worktree、分支与目标目录里的冲突标记都保留（三路合并识别 `MERGE_HEAD` 提示 `git merge --abort`，根分支 `squash` 合并识别 `.git/SQUASH_MSG` 提示 `git reset --merge`），`conflicting` 列出冲突文件给回执。
 - 入口：boss 的 `worktree` 工具 / `/steward worktree list|show|merge|drop|prune`；部长持有本部门 `worktree`（`init`/`list`/`show`/`merge`/`sync`/`drop`/`prune`）：按需建立本部门主分支并切入部门工作树，验收合入下属/子部门分支到本部门主分支，上级前进冲突时调 `sync` 在部门工作树内自解，严禁越权自合上级或根主分支。
 - 统一任务账本：`.pi/steward/tasks.json`（version=2）通过 `TaskStore` 作为唯一任务真相源统一管理未结单任务与在途运行快照 `run`，并自动兼容迁移旧 `assigned-tasks.json`。
+- 状态目录新旧并存（`.pi/steward` 与旧 `.steward`）：默认团队是否已迁移**只认新位置自己有 `team.json`**——`teams/`、`active-team` 只是项目级局部就绪，不构成迁移证据；新位置没有 `team.json` 而旧目录有花名册时继续读旧目录，花名册、任务账本、任务正文与日志整组不拆开，否则重启会把默认团队读成 0 人、账本也改指新路径；新位置有了自己的 `team.json`（含新旧各一份的冲突数据）才切过去，旧文件原样保留不读不删。命名团队目录新位置优先、旧位置兜底（旧版 `.steward/teams/<name>` 仍可列出、可激活），`active-team` 作为项目级指针写在新位置，但只指向真实存在的团队目录。
 - 回执投递：回给主管的回执走 `pool.insert`（followUp），空闲主管会立刻醒来汇总；`pool.say` 只写不醒，用它会让人误以为回执丢了。
 
 为什么不是「写任务就隔离」：多一份 checkout 有代价（成员看不到主目录的新提交、多一份要清理的目录），单人/串行时它只降低效率。

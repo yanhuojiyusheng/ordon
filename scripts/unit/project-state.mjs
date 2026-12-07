@@ -228,6 +228,71 @@ await check("路径：新目录空壳不遮住旧花名册，已有新花名册�
 	}
 });
 
+await check("路径：半迁移（旧默认团队 + 新命名团队）不吞旧花名册，完整迁移才切新位置", async () => {
+	const pathsMod = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-half-migration-"));
+	try {
+		// 旧布局：默认团队 w1，另有一个旧版命名团队（当时新位置还不存在，只能建在 .steward/teams/）。
+		const legacy = join(dir, ".steward");
+		mkdirSync(legacy);
+		const oldPaths = stewardPaths(dir);
+		assert(oldPaths.root === legacy, `新位置不存在时默认团队应落旧目录：${oldPaths.root}`);
+		const oldTeam = loadTeam(oldPaths);
+		hireMembers(oldTeam, oldPaths, [{ name: "w1", role: "worker" }]);
+		saveTeam(oldPaths, oldTeam);
+		// 旧布局里新建命名团队仍落旧目录（当时新位置还不存在）；新位置出现后新建的落新位置。
+		assert(stewardPaths(dir, "fresh-foo").root === join(legacy, "teams", "fresh-foo"), "纯旧布局新建命名团队应落旧目录");
+		const legacyNamed = stewardPaths(dir, "legacy-foo");
+		assert(legacyNamed.root === join(legacy, "teams", "legacy-foo"), `旧版命名团队应在旧目录：${legacyNamed.root}`);
+		mkdirSync(legacyNamed.root, { recursive: true });
+		const legacyNamedTeam = loadTeam(legacyNamed);
+		hireMembers(legacyNamedTeam, legacyNamed, [{ name: "lf1", role: "worker" }]);
+		saveTeam(legacyNamed, legacyNamedTeam);
+
+		// 新位置局部就绪：部分迁移建出了 .pi/steward/teams/new-foo，默认团队花名册仍只在旧目录。
+		const preferred = join(dir, ".pi/steward");
+		const newNamedRoot = join(preferred, "teams", "new-foo");
+		mkdirSync(newNamedRoot, { recursive: true });
+		const newNamed = stewardPaths(dir, "new-foo");
+		assert(newNamed.root === newNamedRoot, `已存在的命名团队目录应就地使用：${newNamed.root}`);
+		mkdirSync(newNamed.root, { recursive: true });
+		const newNamedTeam = loadTeam(newNamed);
+		hireMembers(newNamedTeam, newNamed, [{ name: "nf1", role: "worker" }]);
+		saveTeam(newNamed, newNamedTeam);
+
+		// 半迁移重启：默认团队仍读旧目录（旧实现把 teams/ 当迁移证据，花名册 1→0、账本也改指新路径）。
+		const half = stewardPaths(dir);
+		assert(half.root === legacy, `半迁移时默认团队应继续读旧目录：${half.root}`);
+		assert(loadTeam(half).members.w1, "半迁移重启不得把默认团队花名册读空");
+		assert(half.team === join(legacy, "team.json") && half.tasks === join(legacy, "tasks.json"), "花名册与账本整组留在旧目录，不拆开");
+		const names = pathsMod.listTeamNames(dir);
+		assert(names.includes("legacy-foo") && names.includes("new-foo"), `新旧命名团队都要列出来：${names.join(",")}`);
+		assert(stewardPaths(dir, "fresh-bar").root === join(preferred, "teams", "fresh-bar"), "半迁移时新建命名团队应落新位置");
+		assert(pathsMod.teamExists(dir, "legacy-foo") && pathsMod.teamExists(dir, "new-foo"), "两处命名团队都应视为存在");
+		assert(stewardPaths(dir, "legacy-foo").root === legacyNamed.root && loadTeam(stewardPaths(dir, "legacy-foo")).members.lf1, "旧版命名团队入口仍可用");
+		assert(pathsMod.activeTeamFile(dir) === join(preferred, "active-team"), "项目指针属于项目级文件，写在新位置");
+
+		// 激活旧版命名团队：指针写在新位置，但指向旧目录的团队时仍然认得。
+		pathsMod.writeActiveTeam(dir, "legacy-foo");
+		assert(pathsMod.readActiveTeam(dir) === "legacy-foo", "active-team 指向旧目录的命名团队应生效");
+		assert(stewardPaths(dir).root === legacyNamed.root, `按指针解析应落到旧目录命名团队：${stewardPaths(dir).root}`);
+		pathsMod.writeActiveTeam(dir, "default");
+
+		// 完整迁移：新位置有了自己的 team.json → 默认团队切新位置，旧数据原样保留。
+		writeFileSync(join(preferred, "team.json"), JSON.stringify(oldTeam));
+		const migrated = stewardPaths(dir);
+		assert(migrated.root === preferred && loadTeam(migrated).members.w1, "完整迁移后应读新位置花名册");
+		assert(existsSync(join(legacy, "team.json")) && loadTeam(oldPaths).members.w1, "旧数据不得被覆盖或删除");
+
+		// 冲突：新旧各有完整花名册时以新位置为准，旧文件仍原样保留。
+		writeFileSync(join(preferred, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
+		assert(stewardPaths(dir, "default").root === preferred, "冲突数据以新位置为准");
+		assert(loadTeam(oldPaths).members.w1, "冲突时旧花名册不被改写");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---- 清除全部设定 ----
 await check("clear：新旧目录都删掉，别留下老 .steward/ 被回退逻辑读回来", () => {
 	const { dir, paths } = freshProject("wipe");
