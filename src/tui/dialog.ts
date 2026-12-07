@@ -55,7 +55,10 @@ export async function hireApprovalDialog(
 	const title = [
 		`雇佣审批 · ${request.id}`,
 		request.reason,
-		...request.members.map((member) => `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${departmentLabel(member)}`),
+		...request.members.map((member) => {
+			const cloneNote = member.cloneFrom ? ` · 克隆自 ${member.cloneFrom}` : "";
+			return `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${departmentLabel(member)}${cloneNote}`;
+		}),
 		"Esc 暂缓 · /steward status 可重新打开",
 	].join("\n");
 	const approve = "同意雇佣";

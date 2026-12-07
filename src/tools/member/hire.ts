@@ -17,6 +17,17 @@ const parameters = Type.Object({
 			persona: Type.Optional(Type.String({ description: "可选：成员专属性格、风格或专长描述" })),
 			model: Type.Optional(Type.String({ description: "可选：该成员专属模型（如 provider/modelId），覆盖角色默认" })),
 			thinkingLevel: Type.Optional(Type.Enum([...THINKING_LEVELS], { description: "可选：该成员专属思考强度" })),
+			cloneFrom: Type.Optional(
+				Type.String({
+					description:
+						'可选：克隆自己（"self"）或本部门/直属下辖子部门在岗成员（name/codename）的只读调研与近期结论（剔除用户消息、思考、注入块与管理/非只读工具历史，超 50k token 自动经 Pi 压缩）',
+				}),
+			),
+			cloneFocus: Type.Optional(
+				Type.String({
+					description: "可选：配合 cloneFrom 使用，超 50k token 触发 Pi 压缩时的聚焦方向提示（≤300 字）",
+				}),
+			),
 		}),
 	),
 });
@@ -32,6 +43,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent) {
 		promptGuidelines: [
 			"优先复用本部门现有空闲且角色匹配的成员，不重复招冗余人手。",
 			"分清角色对口：写代码/改测试配 worker，纯只读排查、复现与独立复核必须配 reviewer，复杂方案设计配 planner；遇明确角色缺口或 ≥2 条独立写线可并行时主动补员。",
+			"免重读克隆（cloneFrom）：当自己或本部门成员刚做完深度调研、需并行裂变执行时，可传 cloneFrom 继承清洗后的只读调研与近期结论；严禁把刚改完代码的 worker 克隆为审查其自身改动的 reviewer。",
 		],
 		parameters,
 		async execute(_id, params) {

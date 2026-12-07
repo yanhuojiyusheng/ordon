@@ -23,6 +23,7 @@ import {
 	createAgentSession,
 	createCodemodeExtension,
 	DefaultResourceLoader,
+	generateSummary,
 	getAgentDir,
 	ModelRuntime,
 	SessionManager,
@@ -41,6 +42,13 @@ import { appendCrashLog } from "../project/crash-log.ts";
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
 import { createMemberTools } from "../tools/member/index.ts";
+import {
+	buildCompactedCloneSeed,
+	CLONE_SUMMARY_INPUT_TOKEN_CAP,
+	finalizeCloneSeedSessionFile,
+	readPendingCloneCompaction,
+	type PendingCloneCompaction,
+} from "../workflow/clone-seed.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { attachMemberCwdBlock, projectRootFromStewardRoot, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
@@ -594,6 +602,110 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 }
 
+/**
+ * 当克隆提取出的知识超过 50k token 时，在成员首次起会话前用其自身模型执行 1 次 Pi 原生压缩
+ * （`generateSummary` 复用 Pi 内置 `SUMMARIZATION_PROMPT`）；失败时降级保留既有的 50k 兜底种子并告警。
+ */
+async function compactPendingCloneSeed(
+	session: SessionEntry["session"],
+	modelRuntime: ModelRuntime,
+	sessionFile: string,
+	cwd: string,
+	pending: PendingCloneCompaction,
+	name: string,
+	generation: number,
+): Promise<boolean> {
+	const model = session.model;
+	if (!model) {
+		finalizeCloneSeedSessionFile(sessionFile, cwd, undefined, pending.meta, {
+			compacted: false,
+			estimatedTokens: pending.estimatedTokens,
+			parentSession: pending.parentSession,
+		});
+		send({
+			type: "event",
+			name,
+			event: { kind: "log", generation, level: "warning", text: "克隆继承超过 50k token 但当前未解析到模型，已降级使用 50k 兜底快照" },
+		});
+		return false;
+	}
+
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), 90_000);
+	timer.unref?.();
+	try {
+		const maxInputTokens = Math.min(
+			CLONE_SUMMARY_INPUT_TOKEN_CAP,
+			Math.max(8_000, Math.floor((model.contextWindow || 200_000) * 0.6)),
+		);
+		const maxChars = maxInputTokens * 4;
+		const boundedInput = pending.compactionInputText.length > maxChars
+			? `${pending.compactionInputText.slice(0, maxChars)}\n...(已按模型窗口上限截断)`
+			: pending.compactionInputText;
+		const authResult = await modelRuntime.getAuth(model, { signal: controller.signal });
+		const requestModel = authResult?.auth.baseUrl ? { ...model, baseUrl: authResult.auth.baseUrl } : model;
+		const cleanHeaders = authResult?.auth.headers
+			? Object.fromEntries(
+				Object.entries(authResult.auth.headers).filter((pair): pair is [string, string] => typeof pair[1] === "string"),
+			)
+			: undefined;
+		const focusNote = pending.meta.cloneFocus?.trim() ? ` 重点聚焦：${pending.meta.cloneFocus.trim()}。` : "";
+		const customInstructions =
+			`请将以上只读代码调研与近期结论压缩为供新克隆成员 ${pending.meta.targetCodename}(${pending.meta.targetName}, ${pending.meta.targetRole}) 继承的知识记忆。` +
+			`保留关键文件路径、行号、接口定义、架构事实、未决约束与核心结论；剔除重复细节，不要包含原成员的身份权限、用户指令或管理命令。${focusNote}`;
+		const summary = await generateSummary(
+			[{ role: "user", content: [{ type: "text", text: boundedInput }], timestamp: Date.now() }],
+			requestModel,
+			16_384,
+			authResult?.auth.apiKey,
+			cleanHeaders,
+			controller.signal,
+			customInstructions,
+			undefined,
+			undefined,
+			session.agent.streamFunction,
+			authResult?.env,
+		);
+		if (!summary.trim()) throw new Error("压缩模型返回空摘要");
+		const finalSeed = buildCompactedCloneSeed(summary, pending.meta, pending.overflowPaths);
+		finalizeCloneSeedSessionFile(sessionFile, cwd, finalSeed, pending.meta, {
+			compacted: true,
+			estimatedTokens: pending.estimatedTokens,
+			parentSession: pending.parentSession,
+		});
+		send({
+			type: "event",
+			name,
+			event: {
+				kind: "log",
+				generation,
+				level: "info",
+				text: `克隆继承知识已由 ${model.provider}/${model.id} 经 Pi 压缩（源约 ${pending.estimatedTokens} tokens）`,
+			},
+		});
+		return true;
+	} catch (error) {
+		finalizeCloneSeedSessionFile(sessionFile, cwd, undefined, pending.meta, {
+			compacted: false,
+			estimatedTokens: pending.estimatedTokens,
+			parentSession: pending.parentSession,
+		});
+		send({
+			type: "event",
+			name,
+			event: {
+				kind: "log",
+				generation,
+				level: "warning",
+				text: `克隆继承知识压缩失败，已降级为 50k 兜底快照：${(error as Error).message}`,
+			},
+		});
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function openMemberSession(
 	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
 ): Promise<SessionEntry["session"]> {
@@ -802,6 +914,17 @@ async function openMemberSession(
 	} catch (error) {
 		session.dispose();
 		throw error;
+	}
+	if (sessionFile && !previousSession) {
+		const pendingClone = readPendingCloneCompaction(sessionFile);
+		if (pendingClone) {
+			const compacted = await compactPendingCloneSeed(session, modelRuntime, sessionFile, cwd, pendingClone, name, generation);
+			if (compacted) {
+				// 压缩后重写了干净的 2 行 JSONL，重新打开一次确保内存与磁盘会话完全一致（仅首次触发一次）。
+				session.dispose();
+				return await openMemberSession(cmd, name, cwd, generation, undefined);
+			}
+		}
 	}
 	if (broken) {
 		// 只改 prompt：别的命令（status / say / abort / dispose）照常工作。

@@ -86,6 +86,10 @@ export interface HireInput {
 	persona?: string;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+	/** 可选：克隆来源（`"boss"` / `"self"` 或已有成员名/代号），严格清洗后继承其只读调研与近期结论。 */
+	cloneFrom?: string;
+	/** 可选：超 50k token 触发 Pi 压缩时的聚焦提示。 */
+	cloneFocus?: string;
 }
 
 export interface HireResult {
@@ -145,6 +149,10 @@ export interface StewardRuntimeOptions {
 	onViz?: (event: VizEvent) => void;
 	/** 非阻断运行时告警（例如成员模型配置回退到默认模型）。 */
 	onWarning?: (message: string) => void;
+	/** 可选：读取前台 Boss 当前会话活跃条目（供 `hire(..., { cloneFrom: "boss" })` 提取只读调研与近期结论）。 */
+	getBossSessionEntries?: () => readonly unknown[];
+	/** 可选：读取前台 Boss 当前会话文件路径（写入克隆会话的 `parentSession` 元数据）。 */
+	getBossSessionFile?: () => string | undefined;
 	/** 前台 boss 当前使用的模型与思考强度：未单独配置模型/思考的成员默认跟随此值。 */
 	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
 }

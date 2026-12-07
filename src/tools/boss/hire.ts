@@ -38,6 +38,17 @@ const parameters = Type.Object({
 					description: "可选：该成员专属思考强度（off/minimal/low/medium/high/xhigh/max），覆盖 config.json 的 roleThinking",
 				}),
 			),
+			cloneFrom: Type.Optional(
+				Type.String({
+					description:
+						'可选：克隆已有会话的只读调研与近期结论（填 "boss" / "self" 或已有成员 name/codename）；新成员可转换角色，彻底剔除用户消息、思考、注入块与管理/非只读工具历史，超 50k token 自动用新成员模型做一次 Pi 压缩',
+				}),
+			),
+			cloneFocus: Type.Optional(
+				Type.String({
+					description: "可选：配合 cloneFrom 使用，超 50k token 触发 Pi 压缩时的聚焦方向提示（≤300 字）",
+				}),
+			),
 		}),
 		{ description: "本批要招的人；整批只弹一次审批" },
 	),
@@ -67,6 +78,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			"先看已有花名册：有空闲且角色匹配的成员优先复用；确有缺口再按任务难度招募。",
 			"按难度定编制：简单单点任务仅用 1～2 名直属；中等并行任务（2～4 条独立写线/需交叉复审）配 2～4 名直属并分清 worker（写）与 reviewer（纯只读审查/复现）；高难全仓多轮任务或直属达 5 人时，按职能建部（如 研发部 / 质量部，严禁用代码模块名）并配 manager 统筹。",
 			"直属达 5 人后停止继续堆直属：要么同批带 manager 直接招入职能部门，要么入册后立即调 dept({ action: \"create\" }) 划部收口。",
+			"免重读克隆（cloneFrom）：当你自己（boss）或某成员刚完成深度代码调研且新成员需要承接同一片上下文时，可传 cloneFrom 继承清洗后的只读调研与近期结论（可跨角色）；严禁将刚改完代码的 worker 克隆为审查其自身改动的 reviewer。",
 		],
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
@@ -85,6 +97,8 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					persona: m.persona,
 					model: m.model,
 					thinkingLevel: m.thinkingLevel,
+					cloneFrom: m.cloneFrom,
+					cloneFocus: m.cloneFocus,
 				})),
 			);
 

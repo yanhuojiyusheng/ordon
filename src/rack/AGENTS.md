@@ -5,7 +5,7 @@
 ## 职责与入口
 
 - [host.ts](host.ts)：`RackPool` 与 `RackProcess` 管理子进程池、请求配对、成员归属、崩溃退避重拉、目录切换（`setMemberDir` / `releaseMemberDir`）、重绑（`rebindRole`）与超时诊断。
-- [rack.ts](rack.ts)：子进程入口，同进程共享 `ModelRuntime`，按 `ROLE_TOOLS` 装配成员工具，按配置启用员工侧 `codemode` 与 Linux `bwrap` 只读 `bash` 沙箱（`reviewer` 及 git 仓内未驻留部门工作树的 `manager`），并在成员运行中暂存多路 `steer`（`pendingSteers`）于 `turn_end`（或兜底 `agent_settled`）合并注入。
+- [rack.ts](rack.ts)：子进程入口，同进程共享 `ModelRuntime`，按 `ROLE_TOOLS` 装配成员工具，按配置启用员工侧 `codemode` 与 Linux `bwrap` 只读 `bash` 沙箱（`reviewer` 及 git 仓内未驻留部门工作树的 `manager`），并在成员运行中暂存多路 `steer`（`pendingSteers`）于 `turn_end`（或兜底 `agent_settled`）合并注入；新克隆成员首次启动检测到 `steward-clone-pending`（>50k token）时用其自身模型调 Pi `generateSummary` 压缩替换种子（失败降级保留 50k 兜底）。
 - [rack-protocol.ts](rack-protocol.ts)：定义前后台 JSONL 协议帧（`hello`/`spawn`/`cwd`/`rebind`/`context`/`prompt`/`handover`/`say`/`abort`/`release-dir`/`compact`/`wait-settled`/`status`/`dispose`/`shutdown` 与各类 `RackEvent`）、`ROLE_TOOLS`、`checkMemberWait`、`checkReadOnlyRoleToolCall`、`createPromptGate`、`createSteerQueue` 与 `sliceInflightAnswers`。
 - [member-tasks.ts](member-tasks.ts)：供 `rack.ts` 注入 `get_task`/`plan`/`wait` 使用的轻量磁盘任务读取与空缺代管部门查询（不引入前台 `TaskStore`）。
 - [model-spec.ts](model-spec.ts)：解析角色级/成员级模型与思考强度（`provider/id`、裸 `id`、`:thinking`），无凭证或无法解析时回退默认模型并告警。

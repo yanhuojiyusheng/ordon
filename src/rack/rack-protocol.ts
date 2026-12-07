@@ -235,7 +235,16 @@ export type RackEvent =
 			boundaries?: string[] | string;
 			verify?: string;
 			isolate?: boolean;
-			hire?: Array<{ name: string; codename?: string; role?: string; persona?: string; model?: string; thinkingLevel?: ThinkingLevel }>;
+			hire?: Array<{
+				name: string;
+				codename?: string;
+				role?: string;
+				persona?: string;
+				model?: string;
+				thinkingLevel?: ThinkingLevel;
+				cloneFrom?: string;
+				cloneFocus?: string;
+			}>;
 			fire?: string[];
 	  }
 	/** manager 给成员留的交接笔记。 */

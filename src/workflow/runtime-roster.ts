@@ -21,6 +21,7 @@ import {
 	checkDepartments,
 	childDepartments,
 	createDepartment as createDepartmentEntry,
+	departmentAncestors,
 	departmentBy,
 	departmentDepth,
 	departmentLabel,
@@ -52,6 +53,12 @@ import {
 	writeDepartmentBoard,
 } from "../team/team.js";
 import { isStaffRole, type Member, type Team } from "../team/types.js";
+import {
+	extractCloneKnowledge,
+	parseSessionJsonlEntries,
+	writeCloneSeedSessionFile,
+	type CloneSeedMeta,
+} from "./clone-seed.js";
 import {
 	acknowledgeHandover,
 	backlog as handoverBacklog,
@@ -907,6 +914,42 @@ export class RosterController {
 		};
 	}
 
+	private resolveCloneSource(rawCloneFrom: string | undefined, applicant?: HireApplicant): string | undefined {
+		const raw = rawCloneFrom?.trim();
+		if (!raw) return undefined;
+		const lower = raw.toLowerCase();
+		if (!applicant) {
+			if (lower === "boss" || lower === "self" || lower === "me") return "boss";
+			const source = locate(this.host.team, raw);
+			if (!source) {
+				throw new Error(`克隆来源「${raw}」不存在或尚未入册（cloneFrom 只能填 "boss" 或当前已在岗成员）`);
+			}
+			return source.name;
+		}
+		if (lower === "self" || lower === "me" || raw === applicant.name) {
+			const selfMember = this.host.team.members[applicant.name];
+			if (!selfMember) throw new Error(`克隆来源「${applicant.name}」不存在或已离岗`);
+			return selfMember.name;
+		}
+		if (lower === "boss") {
+			throw new Error("拒绝：部长只能克隆自己或本部门/直属下辖子部门在岗成员，不能克隆 boss");
+		}
+		const source = locate(this.host.team, raw);
+		if (!source) {
+			throw new Error(`克隆来源「${raw}」不存在或尚未入册`);
+		}
+		const sourceDept = departmentOf(source);
+		const inScope = Boolean(
+			sourceDept &&
+			(sourceDept === applicant.department ||
+				departmentAncestors(this.host.team, sourceDept).some((anc) => anc.name === applicant.department)),
+		);
+		if (!inScope) {
+			throw new Error(`拒绝：部长只能克隆自己或本部门/直属下辖子部门在岗成员（${source.codename} 不在「${applicant.department}」管辖范围内）`);
+		}
+		return source.name;
+	}
+
 	private stageHire(inputs: HireInput[], applicant?: HireApplicant): HireResult | HireRequest {
 		if (this.host.stopped) return { ok: false, status: "error", message: "steward 已关闭", members: [] };
 		this.host.reload();
@@ -914,12 +957,19 @@ export class RosterController {
 		const existing = this.host.pendingHireBlock();
 		if (existing) return { ok: false, status: "error", message: existing, members: [] };
 
-		const pending = inputs.map((input) => ({
-			...input,
-			role: input.role ?? ("worker" as const),
-			department: (input.department ?? "").trim(),
-		}));
+		let pending: HireRequestMember[];
 		try {
+			pending = inputs.map((input) => {
+				const cloneFrom = this.resolveCloneSource(input.cloneFrom, applicant);
+				const cloneFocus = input.cloneFocus?.trim() ? input.cloneFocus.trim().slice(0, 300) : undefined;
+				return {
+					...input,
+					role: input.role ?? ("worker" as const),
+					department: (input.department ?? "").trim(),
+					...(cloneFrom ? { cloneFrom } : { cloneFrom: undefined }),
+					...(cloneFocus ? { cloneFocus } : { cloneFocus: undefined }),
+				};
+			});
 			validateHireMembers(this.host.team, this.host.paths, pending);
 		} catch (error) {
 			return { ok: false, status: "error", message: (error as Error).message, members: [] };
@@ -1089,20 +1139,90 @@ export class RosterController {
 			this.host.lastApproval = { kind: "hire", member: batch.join(", "), batch, requestedAt: request.requestedAt, outcome: "approved", detail };
 		}
 		const personas = new Map(pending.map((p) => [p.name, p.persona?.trim()]));
+		const pendingByName = new Map(pending.map((p) => [p.name, p]));
+		const cloneNotes: string[] = [];
 		for (const member of hired) {
 			const persona = personas.get(member.name);
 			if (persona) writeMemberPersona(this.host.paths, member.name, persona);
+			const reqItem = pendingByName.get(member.name);
+			if (reqItem?.cloneFrom) {
+				const note = this.seedClonedMemberSession(team, member, reqItem.cloneFrom, reqItem.cloneFocus);
+				if (note) cloneNotes.push(note);
+			}
 		}
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
+		const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
 		const result: HireResult = {
 			ok: true,
 			status: "admitted",
 			requestId: request?.id,
-			message: `hired ${hired.length}: ${who} → ${departmentLabel({ department: pending[0]?.department ?? "" })} (${detail})`,
+			message: `hired ${hired.length}: ${who} → ${departmentLabel({ department: pending[0]?.department ?? "" })} (${detail})${cloneSuffix}`,
 			members: hired,
 		};
 		if (rebindNames.length > 0) pendingHireRebinds.set(result, rebindNames);
 		return result;
+	}
+
+	private seedClonedMemberSession(
+		team: Team,
+		member: Member,
+		cloneFrom: string,
+		cloneFocus?: string,
+	): string | undefined {
+		let sourceEntries: readonly unknown[];
+		let parentSession: string | undefined;
+		let meta: CloneSeedMeta;
+		let sourceLabel: string;
+
+		if (cloneFrom === "boss") {
+			sourceEntries = this.host.options.getBossSessionEntries?.() ?? [];
+			parentSession = this.host.options.getBossSessionFile?.();
+			sourceLabel = "boss";
+			meta = {
+				sourceName: "boss",
+				sourceCodename: "boss",
+				sourceRole: "boss",
+				targetName: member.name,
+				targetCodename: member.codename,
+				targetRole: member.role,
+				...(cloneFocus ? { cloneFocus } : {}),
+			};
+		} else {
+			const sourceMember = team.members[cloneFrom];
+			if (!sourceMember) {
+				return `[克隆提示] ${member.codename}(${member.name}) 的克隆源 ${cloneFrom} 已离岗，已按全新空白会话创建。`;
+			}
+			sourceEntries = parseSessionJsonlEntries(sourceMember.sessionFile);
+			parentSession = sourceMember.sessionFile;
+			sourceLabel = `${sourceMember.codename}(${sourceMember.name})`;
+			meta = {
+				sourceName: sourceMember.name,
+				sourceCodename: sourceMember.codename,
+				sourceRole: sourceMember.role,
+				targetName: member.name,
+				targetCodename: member.codename,
+				targetRole: member.role,
+				...(cloneFocus ? { cloneFocus } : {}),
+			};
+		}
+
+		try {
+			const knowledge = extractCloneKnowledge(sourceEntries, meta);
+			if (knowledge.empty) {
+				return `[克隆提示] ${member.codename}(${member.name})：源 ${sourceLabel} 暂无可继承的只读调研记录，已按全新会话创建。`;
+			}
+			writeCloneSeedSessionFile(member.sessionFile, this.host.cwd, parentSession, knowledge, meta);
+			const summaryParts: string[] = [];
+			if (knowledge.readCount > 0) summaryParts.push(`${knowledge.readCount} 条只读记录`);
+			if (knowledge.conclusionCount > 0) summaryParts.push(`${knowledge.conclusionCount} 条近期结论`);
+			if (summaryParts.length === 0) summaryParts.push("上游继承知识");
+			if (knowledge.needsCompaction) {
+				return `[克隆继承] ${member.codename}(${member.name}) 已从 ${sourceLabel} 蒸馏知识（${summaryParts.join(" + ")}，约 ${knowledge.estimatedTokens} tokens > 50k，首次启动时将由其自身模型经 Pi 压缩）。`;
+			}
+			return `[克隆继承] ${member.codename}(${member.name}) 已从 ${sourceLabel} 继承知识（${summaryParts.join(" + ")}，约 ${knowledge.estimatedTokens} tokens）。`;
+		} catch (error) {
+			return `[克隆告警] ${member.codename}(${member.name}) 克隆知识写入失败，已降级为空白会话：${(error as Error).message}`;
+		}
 	}
 
 	private publishHireResult(

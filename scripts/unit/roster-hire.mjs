@@ -917,3 +917,410 @@ await check("hire：审批入册的新部长补任空缺部门后，同样刷新
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工具，保留去重只读结果、失效脏读与近期结论，超 50k 生成待压缩标记", async () => {
+	const {
+		buildCompactedCloneSeed,
+		CLONE_PENDING_COMPACT_TYPE,
+		CLONE_SEED_TYPE,
+		extractCloneKnowledge,
+		finalizeCloneSeedSessionFile,
+		parseSessionJsonlEntries,
+		readPendingCloneCompaction,
+		writeCloneSeedSessionFile,
+	} = await load("workflow/clone-seed.js");
+	const { join } = await import("node:path");
+	const { dir } = freshProject("clone-seed-extract");
+
+	const rawEntries = [
+		{ type: "session", version: 3, id: "sess-boss", timestamp: "2026-12-07T00:00:00Z", cwd: dir },
+		// 死分支（/tree 切走前的废弃读取，不应被继承）
+		{
+			type: "message",
+			id: "dead-1",
+			parentId: null,
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "c-dead", name: "read", arguments: { path: "src/dead-branch.ts" } }],
+			},
+		},
+		{
+			type: "message",
+			id: "dead-2",
+			parentId: "dead-1",
+			message: { role: "toolResult", toolCallId: "c-dead", content: [{ type: "text", text: "DEAD_BRANCH_CONTENT" }], isError: false },
+		},
+		// 活跃分支开始：包含用户消息、各类注入块、特殊工具、bili 工具、thinking、重复读与脏读
+		{
+			type: "message",
+			id: "e1",
+			parentId: null,
+			message: { role: "user", content: "SECRET_USER_PROMPT 请帮我重构成模块 B" },
+		},
+		{
+			type: "custom_message",
+			id: "e2",
+			parentId: "e1",
+			customType: "steward-context",
+			content: "[STEWARD ACTIVE]\n[TEAM]\nSECRET_INJECTED_TEAM\n[/STEWARD ACTIVE]",
+			display: false,
+		},
+		{
+			type: "custom_message",
+			id: "e3",
+			parentId: "e2",
+			customType: "steward-staffing",
+			content: "SECRET_STAFFING_GUIDE",
+			display: false,
+		},
+		{
+			type: "custom",
+			id: "e4",
+			parentId: "e3",
+			customType: "steward-plan",
+			data: { task: "SECRET_BOSS_PLAN" },
+		},
+		{
+			type: "message",
+			id: "e5",
+			parentId: "e4",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "SECRET_THINKING_MONOLOGUE" },
+					{ type: "toolCall", id: "c-hire", name: "hire", arguments: { members: [{ name: "x" }] } },
+					{ type: "toolCall", id: "c-bili", name: "compress", arguments: { range: "1-10" } },
+					{ type: "toolCall", id: "c-bash", name: "bash", arguments: { command: "echo SECRET_BASH" } },
+					{ type: "toolCall", id: "c-read-old", name: "read", arguments: { path: "src/core.ts", offset: 1, limit: 20 } },
+					{ type: "toolCall", id: "c-read-dirty", name: "read", arguments: { path: "src/mutated.ts" } },
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "e6",
+			parentId: "e5",
+			message: { role: "toolResult", toolCallId: "c-hire", content: [{ type: "text", text: "SECRET_HIRE_RESULT" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "e7",
+			parentId: "e6",
+			message: { role: "toolResult", toolCallId: "c-bili", content: [{ type: "text", text: "📦 [ACP] block #99 SECRET_BILI" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "e8",
+			parentId: "e7",
+			message: { role: "toolResult", toolCallId: "c-bash", content: [{ type: "text", text: "SECRET_BASH_OUTPUT" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "e9",
+			parentId: "e8",
+			message: { role: "toolResult", toolCallId: "c-read-old", content: [{ type: "text", text: "OLD_PARTIAL_CORE" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "e10",
+			parentId: "e9",
+			message: { role: "toolResult", toolCallId: "c-read-dirty", content: [{ type: "text", text: "STALE_MUTATED_CONTENT" }], isError: false },
+		},
+		// 后续：修改 src/mutated.ts（应作废旧读）、整文件重读 src/core.ts（应覆盖旧分段读）、grep 成功、输出带注入残留的近期结论
+		{
+			type: "message",
+			id: "e11",
+			parentId: "e10",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "c-edit", name: "edit", arguments: { path: "src/mutated.ts", oldText: "a", newText: "b" } },
+					{ type: "toolCall", id: "c-read-full", name: "read", arguments: { path: "src/core.ts" } },
+					{ type: "toolCall", id: "c-grep", name: "grep", arguments: { pattern: "SteerBatcher", path: "src" } },
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "e12",
+			parentId: "e11",
+			message: { role: "toolResult", toolCallId: "c-edit", content: [{ type: "text", text: "edited ok" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "e13",
+			parentId: "e12",
+			message: { role: "toolResult", toolCallId: "c-read-full", content: [{ type: "text", text: "FULL_LATEST_CORE_CODE" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "e14",
+			parentId: "e13",
+			message: { role: "toolResult", toolCallId: "c-grep", content: [{ type: "text", text: "src/workflow/followup-batch.ts:98" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "e15",
+			parentId: "e14",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "MORE_SECRET_THINKING" },
+					{
+						type: "text",
+						text: "[STEWARD ACTIVE]\nSHOULD_BE_SCRUBBED\n[/STEWARD ACTIVE]\n<system-reminder>DROP_ME</system-reminder>\n📦 [ACP] folded #3\n核心结论：SteerBatcher 与 pendingSteers 负责在 turn_end 边界合并注入。",
+					},
+				],
+			},
+		},
+	];
+
+	const meta = {
+		sourceName: "boss",
+		sourceCodename: "boss",
+		sourceRole: "boss",
+		targetName: "rev1",
+		targetCodename: "阿审",
+		targetRole: "reviewer",
+	};
+	const knowledge = extractCloneKnowledge(rawEntries, meta);
+	assert(!knowledge.empty && !knowledge.needsCompaction, `正常体量应直接内联继承：${JSON.stringify(knowledge)}`);
+	assert(knowledge.readCount === 2, `去重并作废脏读后应剩 2 条只读结果（full core + grep），实际 ${knowledge.readCount}`);
+	assert(knowledge.conclusionCount === 1, `应保留 1 条近期结论，实际 ${knowledge.conclusionCount}`);
+	assert(knowledge.mutatedPaths.includes("src/mutated.ts"), `应标记已修改路径：${JSON.stringify(knowledge.mutatedPaths)}`);
+
+	for (const forbidden of [
+		"DEAD_BRANCH_CONTENT",
+		"SECRET_USER_PROMPT",
+		"SECRET_INJECTED_TEAM",
+		"SECRET_STAFFING_GUIDE",
+		"SECRET_BOSS_PLAN",
+		"SECRET_THINKING_MONOLOGUE",
+		"MORE_SECRET_THINKING",
+		"SECRET_HIRE_RESULT",
+		"SECRET_BILI",
+		"SECRET_BASH_OUTPUT",
+		"OLD_PARTIAL_CORE",
+		"STALE_MUTATED_CONTENT",
+		"SHOULD_BE_SCRUBBED",
+		"DROP_ME",
+		"folded #3",
+	]) {
+		assert(!knowledge.seedText.includes(forbidden), `种子正文中绝不能泄漏「${forbidden}」：${knowledge.seedText}`);
+	}
+	assert(
+		knowledge.seedText.includes("FULL_LATEST_CORE_CODE") &&
+		knowledge.seedText.includes("src/workflow/followup-batch.ts:98") &&
+		knowledge.seedText.includes("核心结论：SteerBatcher 与 pendingSteers 负责在 turn_end 边界合并注入") &&
+		knowledge.seedText.includes("【独立审查要求】"),
+		`种子正文缺少预期保留内容或 reviewer 独立审查声明：${knowledge.seedText}`,
+	);
+
+	// 验证超过 inlineTokenLimit 时触发待压缩标记与最终定稿重写。
+	const bigEntries = [
+		{
+			type: "message",
+			id: "b1",
+			parentId: null,
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/older.ts" } },
+					{ type: "toolCall", id: "r2", name: "read", arguments: { path: "src/newer.ts" } },
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "b2",
+			parentId: "b1",
+			message: { role: "toolResult", toolCallId: "r1", content: [{ type: "text", text: "O".repeat(20_000) }], isError: false },
+		},
+		{
+			type: "message",
+			id: "b3",
+			parentId: "b2",
+			message: { role: "toolResult", toolCallId: "r2", content: [{ type: "text", text: "N".repeat(20_000) }], isError: false },
+		},
+	];
+	const big = extractCloneKnowledge(bigEntries, { ...meta, targetRole: "worker", cloneFocus: "聚焦 newer.ts" }, {
+		inlineTokenLimit: 4_000,
+		summaryInputTokenCap: 7_000,
+	});
+	assert(big.needsCompaction === true && Boolean(big.compactionInputText), "超上限时应标记 needsCompaction 并提供压缩输入");
+	assert(big.overflowPaths.includes("read src/older.ts"), `50k 兜底种子应优先保留 newer 并折叠 older：${JSON.stringify(big.overflowPaths)}`);
+	assert(big.compactionOverflowPaths.includes("read src/older.ts"), `超 120k 入参封顶时也应折叠更早路径：${JSON.stringify(big.compactionOverflowPaths)}`);
+
+	const targetFile = join(dir, "clone-big.jsonl");
+	writeCloneSeedSessionFile(targetFile, dir, undefined, big, { ...meta, targetRole: "worker", cloneFocus: "聚焦 newer.ts" });
+	const pending = readPendingCloneCompaction(targetFile);
+	assert(pending && pending.meta.cloneFocus === "聚焦 newer.ts", `写入后应能读出待压缩标记：${JSON.stringify(pending)}`);
+
+	const compactedSeed = buildCompactedCloneSeed("压缩后摘要：聚焦 newer.ts 的核心接口。", pending.meta, pending.overflowPaths);
+	finalizeCloneSeedSessionFile(targetFile, dir, compactedSeed, pending.meta, { compacted: true, estimatedTokens: pending.estimatedTokens });
+	assert(readPendingCloneCompaction(targetFile) === undefined, "压缩定稿后待压缩标记必须清除");
+	const finalEntries = parseSessionJsonlEntries(targetFile);
+	assert(
+		finalEntries.length === 2 &&
+		finalEntries[0].type === "session" &&
+		finalEntries[1].type === "custom_message" &&
+		finalEntries[1].customType === CLONE_SEED_TYPE &&
+		finalEntries[1].details?.compacted === true &&
+		finalEntries[1].content.includes("压缩后摘要：聚焦 newer.ts 的核心接口") &&
+		!finalEntries.some((e) => e.type === "custom" && e.customType === CLONE_PENDING_COMPACT_TYPE) &&
+		!finalEntries.some((e) => e.type === "message" && e.message?.role === "assistant"),
+		`定稿 JSONL 必须为干净 2 行且零 assistant usage：${JSON.stringify(finalEntries)}`,
+	);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审批落盘与源离岗降级", async () => {
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { StewardRuntime } = runtimeModule;
+	const { CLONE_SEED_TYPE, parseSessionJsonlEntries } = await load("workflow/clone-seed.js");
+	const { loadApproval } = await load("team/approval.js");
+	const { hireApprovalDialog } = await load("tui/dialog.js");
+	const { dir, paths } = freshProject("hire-clone-e2e");
+
+	const bossEntries = [
+		{ type: "message", id: "u1", parentId: null, message: { role: "user", content: "BOSS_PRIVATE_USER_CHAT" } },
+		{
+			type: "message",
+			id: "a1",
+			parentId: "u1",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "t-read", name: "read", arguments: { path: "src/app.ts" } },
+					{ type: "toolCall", id: "t-hire", name: "hire", arguments: { members: [{ name: "x" }] } },
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "r1",
+			parentId: "a1",
+			message: { role: "toolResult", toolCallId: "t-read", content: [{ type: "text", text: "export const APP = 42;" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "r2",
+			parentId: "r1",
+			message: { role: "toolResult", toolCallId: "t-hire", content: [{ type: "text", text: "BOSS_HIRE_ONLY" }], isError: false },
+		},
+		{
+			type: "message",
+			id: "a2",
+			parentId: "r2",
+			message: { role: "assistant", content: [{ type: "text", text: "调研结论：src/app.ts 是应用主入口，导出 APP 常量。" }] },
+		},
+	];
+
+	// 先预置 1 名成员，跳过首批审批方便测试免审路径。
+	const seedTeam = loadTeam(paths);
+	hireMembers(seedTeam, paths, [
+		{ name: "m1", codename: "阿管", role: "manager", department: "研发部" },
+		{ name: "other", codename: "阿外", role: "worker", department: "质量部" },
+	]);
+	saveTeam(paths, seedTeam);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => {},
+		onChange: () => {},
+		getBossSessionEntries: () => bossEntries,
+		getBossSessionFile: () => join(dir, "boss-session.jsonl"),
+	});
+	rt.pool.rebindRole = async () => {};
+	rt.pool.say = async () => true;
+	rt.pool.setContext = async () => {};
+	try {
+		// 1) Boss 从自身克隆为 worker（角色转换 + 剔除用户消息与 hire 工具历史）
+		const fromBoss = await rt.hire([
+			{ name: "w1", codename: "阿一", role: "worker", department: "研发部", cloneFrom: "boss" },
+		]);
+		assert(fromBoss.ok && fromBoss.status === "admitted" && fromBoss.message.includes("克隆继承"),
+			`boss 克隆为 worker 应成功并写入种子：${fromBoss.message}`);
+		const w1Entries = parseSessionJsonlEntries(fromBoss.members[0].sessionFile);
+		assert(
+			w1Entries.length === 2 &&
+			w1Entries[1].customType === CLONE_SEED_TYPE &&
+			w1Entries[1].content.includes("export const APP = 42;") &&
+			w1Entries[1].content.includes("调研结论：src/app.ts 是应用主入口") &&
+			!w1Entries[1].content.includes("BOSS_PRIVATE_USER_CHAT") &&
+			!w1Entries[1].content.includes("BOSS_HIRE_ONLY"),
+			`w1 克隆种子应干净剔除用户消息与 boss 专属工具：${JSON.stringify(w1Entries)}`,
+		);
+
+		// 2) 链式克隆：部长 m1 从本部门成员 w1 克隆 w2（应继承 w1 的种子知识）
+		const chain = await rt.hire(
+			[{ name: "w2", codename: "阿二", role: "worker", department: "研发部", cloneFrom: "阿一" }],
+			{ name: "m1", generation: 1, department: "研发部" },
+		);
+		assert(chain.ok && chain.status === "admitted", `部长克隆本部门成员应成功：${chain.message}`);
+		const w2Entries = parseSessionJsonlEntries(chain.members[0].sessionFile);
+		assert(
+			w2Entries.length === 2 && w2Entries[1].content.includes("export const APP = 42;"),
+			`链式克隆应保留上游只读知识：${JSON.stringify(w2Entries)}`,
+		);
+
+		// 3) 部长越权克隆 boss 或兄弟部门成员必须被拒
+		const badBoss = await rt.hire(
+			[{ name: "w3", codename: "阿三", role: "worker", department: "研发部", cloneFrom: "boss" }],
+			{ name: "m1", generation: 1, department: "研发部" },
+		);
+		assert(!badBoss.ok && badBoss.message.includes("不能克隆 boss"), `部长克隆 boss 必须被拒：${badBoss.message}`);
+		const badSibling = await rt.hire(
+			[{ name: "w4", codename: "阿四", role: "worker", department: "研发部", cloneFrom: "other" }],
+			{ name: "m1", generation: 1, department: "研发部" },
+		);
+		assert(!badSibling.ok && badSibling.message.includes("不在「研发部」管辖范围内"), `部长跨部门克隆必须被拒：${badSibling.message}`);
+
+		// 4) 克隆空白源成员不报错，按全新会话创建并附提示
+		const fromEmpty = await rt.hire([
+			{ name: "w5", codename: "阿五", role: "worker", department: "质量部", cloneFrom: "other" },
+		]);
+		assert(fromEmpty.ok && fromEmpty.message.includes("暂无可继承的只读调研记录"), `空白源应友好提示按新会话创建：${fromEmpty.message}`);
+
+		// 5) 审批流持久化 cloneFrom + 弹窗展示 + 待批期间源离岗优雅降级
+		const disk = loadTeam(paths);
+		hireMembers(disk, paths, Array.from({ length: 6 }, (_, i) => ({ name: `pad${i}`, codename: `补${i}`, role: "worker", department: "" })));
+		saveTeam(paths, disk);
+		writeFileSync(join(dir, ".pi/steward/config.json"), JSON.stringify({ growthApprovalThreshold: 0 }));
+		rt.config.growthApprovalThreshold = 0;
+		const pendingHire = await rt.hire([
+			{ name: "w6", codename: "阿六", role: "worker", department: "研发部", cloneFrom: "w1", cloneFocus: "聚焦 APP 入口" },
+		]);
+		assert(!pendingHire.ok && pendingHire.status === "pending", `超阈值克隆应进入审批：${pendingHire.message}`);
+		const savedReq = loadApproval(paths);
+		assert(
+			savedReq?.members[0]?.cloneFrom === "w1" && savedReq?.members[0]?.cloneFocus === "聚焦 APP 入口",
+			`approval.json 必须持久化 cloneFrom/cloneFocus：${JSON.stringify(savedReq)}`,
+		);
+		let dialogTitle = "";
+		await hireApprovalDialog(
+			{
+				hasUI: true,
+				ui: {
+					select: async (title) => {
+						dialogTitle = title;
+						return undefined;
+					},
+				},
+			},
+			savedReq,
+			new AbortController().signal,
+		);
+		assert(dialogTitle.includes("克隆自 w1"), `审批弹窗应展示克隆来源：${dialogTitle}`);
+
+		// 模拟待批期间源成员 w1 离岗，审批通过后降级空白会话不阻塞入册。
+		await rt.fire(["w1"]);
+		const approved = await rt.approveHire(pendingHire.requestId);
+		assert(approved.ok && approved.status === "admitted" && approved.message.includes("已离岗，已按全新空白会话创建"),
+			`源成员离岗后审批通过应降级为空白会话：${approved.message}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

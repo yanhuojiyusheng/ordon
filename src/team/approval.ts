@@ -17,6 +17,10 @@ export interface HireRequestMember {
 	persona?: string;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+	/** 可选：克隆来源（`"boss"` 或已有成员稳定 `name`），仅继承清洗后的只读调研与近期结论。 */
+	cloneFrom?: string;
+	/** 可选：超 50k token 触发 Pi 压缩时的聚焦方向提示。 */
+	cloneFocus?: string;
 }
 
 export interface HireApplicant {
@@ -68,6 +72,8 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 		...(typeof raw.persona === "string" && raw.persona ? { persona: raw.persona } : {}),
 		...(typeof raw.model === "string" && raw.model.trim() ? { model: raw.model.trim() } : {}),
 		...(isThinkingLevel(raw.thinkingLevel) ? { thinkingLevel: raw.thinkingLevel } : {}),
+		...(typeof raw.cloneFrom === "string" && raw.cloneFrom.trim() ? { cloneFrom: raw.cloneFrom.trim() } : {}),
+		...(typeof raw.cloneFocus === "string" && raw.cloneFocus.trim() ? { cloneFocus: raw.cloneFocus.trim() } : {}),
 	};
 }
 

@@ -869,6 +869,8 @@ export default function (pi: ExtensionAPI) {
 				onWarning: (message) => {
 					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
 				},
+				getBossSessionEntries: () => (lastCtx ?? ctx).sessionManager?.getEntries?.() ?? [],
+				getBossSessionFile: () => (lastCtx ?? ctx).sessionManager?.getSessionFile?.(),
 			});
 			viewFeed.attachTimeline(runtime.paths.timeline, legacyLogFile(runtime.paths, "timeline.jsonl"));
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
