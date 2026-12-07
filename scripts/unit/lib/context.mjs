@@ -21,10 +21,12 @@ import { fileURLToPath } from "node:url";
 
 export const root = fileURLToPath(new URL("../../..", import.meta.url));
 export const buildDir = process.env.STEWARD_UNIT_BUILD;
-// 单测默认屏蔽宿主用户的 ~/.pi/steward/config.json 与全局崩溃日志，避免污染宿主机；
-// 需要测试全局配置合并或崩溃日志的用例显式传路径或覆写环境变量。
+// 单测默认屏蔽宿主用户的 ~/.pi/steward/config.json、全局崩溃日志与 Rack 递归守卫变量，
+// 避免成员在 Rack 内跑单测时扩展入口被 `PI_STEWARD_IN_RACK=1` 静默跳过或污染宿主机；
+// 需要测试对应行为的用例显式传路径或局部覆写环境变量。
 process.env.PI_STEWARD_GLOBAL_CONFIG ??= "";
 process.env.PI_STEWARD_CRASH_LOG ??= "none";
+delete process.env.PI_STEWARD_IN_RACK;
 
 export const load = (file) => import(pathToFileURL(join(buildDir, file)).href);
 export const { hireMembers, fireMembers, loadTeam, saveTeam, ensureDirs, assertCodename, findCodename, writeBoard, readBoard } =

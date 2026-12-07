@@ -28,6 +28,11 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const SENTINEL_PREFIX = "\x1e__STEWARD_SUITE_END_";
 const SENTINEL_SUFFIX = "__\x1e\n";
 
+// Rack 子进程会向成员进程注入 `PI_STEWARD_IN_RACK=1` 防止扩展递归加载；
+// 成员在 worktree / 主仓运行 `pnpm unit` 时若继承该变量，扩展入口会直接早退导致全量钩子单测假红。
+// 统一在单测入口清理；专门验证防递归的用例（如 rack-routing.mjs）会自行局部设值并在 finally 恢复。
+delete process.env.PI_STEWARD_IN_RACK;
+
 // LPT 调度权重（基于实测秒数 × 10）：让耗时最长的功能域先占 worker，压低整体木桶短板。
 const SUITE_WEIGHTS = {
 	"worktree.mjs": 220,
@@ -342,13 +347,15 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 			};
 
 			for (let i = 0; i < workerCount; i += 1) {
+				const workerEnv = {
+					...process.env,
+					STEWARD_UNIT_BUILD: buildDir,
+					PI_STEWARD_DISABLE_TMP_CLEANUP: "1",
+				};
+				delete workerEnv.PI_STEWARD_IN_RACK;
 				const child = fork(selfPath, ["--worker-loop"], {
 					cwd: root,
-					env: {
-						...process.env,
-						STEWARD_UNIT_BUILD: buildDir,
-						PI_STEWARD_DISABLE_TMP_CLEANUP: "1",
-					},
+					env: workerEnv,
 					stdio: ["ignore", "pipe", "pipe", "ipc"],
 				});
 				workers.add(child);

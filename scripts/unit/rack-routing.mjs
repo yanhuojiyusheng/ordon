@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assert, check, markManagedTempDir, skip, hostModule } from "./lib/context.mjs";
+import { assert, check, markManagedTempDir, root, skip, hostModule } from "./lib/context.mjs";
 
 const { RackProcess, rackRuntime, typeScriptEnvironmentHint } = hostModule;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -604,6 +604,30 @@ await check("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧
 		else process.env.PI_STEWARD_IN_RACK = prev;
 	}
 	assert(registered === 0, `PI_STEWARD_IN_RACK=1 时扩展不得递归注册任何命令/工具/钩子，实际 ${registered}`);
+
+	// 1b) 即使外层进程携带 PI_STEWARD_IN_RACK=1（成员在 Rack 内执行 pnpm unit），unit.mjs 串行与并行 worker 均自动清除，不再假红
+	const unitScript = join(root, "scripts/unit.mjs");
+	const pollutedEnv = { ...process.env, PI_STEWARD_IN_RACK: "1", STEWARD_UNIT_BUILD: process.env.STEWARD_UNIT_BUILD ?? "" };
+	const serialRes = spawnSync(process.execPath, [unitScript, "--skip-build", "--serial", "reload-and-input"], {
+		cwd: root,
+		env: pollutedEnv,
+		encoding: "utf8",
+		timeout: 30_000,
+	});
+	assert(
+		serialRes.status === 0 && (serialRes.stdout ?? "").includes("全部通过"),
+		`PI_STEWARD_IN_RACK=1 下串行 unit 应自动清环境并通过：status=${serialRes.status} out=${serialRes.stdout} err=${serialRes.stderr}`,
+	);
+	const parallelRes = spawnSync(process.execPath, [unitScript, "--skip-build", "-j", "2", "reload-and-input", "plan-gate"], {
+		cwd: root,
+		env: pollutedEnv,
+		encoding: "utf8",
+		timeout: 30_000,
+	});
+	assert(
+		parallelRes.status === 0 && (parallelRes.stdout ?? "").includes("2 个域") && !(parallelRes.stdout ?? "").includes("失败"),
+		`PI_STEWARD_IN_RACK=1 下并行 worker unit 应自动清环境并通过：status=${parallelRes.status} out=${parallelRes.stdout} err=${parallelRes.stderr}`,
+	);
 
 	// 2) RackProcess 收到破损协议帧时必须写入 rack-protocol-corrupt 崩溃日志，不再静默吞掉
 	const scope = crashScope();
