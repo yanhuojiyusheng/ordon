@@ -608,37 +608,85 @@ export class WorktreeCoordinator {
 		return { ok: true, message: `worktree: ${record.path}${tag}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
 	}
 
+	/** 查找合并目标对应的受管工作树（合入根仓库时返回 undefined）。 */
+	private targetWorktreeFor(record: WorktreeRecord, targetDir?: string): WorktreeRecord | undefined {
+		const records = this.worktreeList();
+		if (targetDir) {
+			const byDir = records.find((entry) => entry.path === targetDir);
+			if (byDir) return byDir;
+		}
+		if (record.parentTaskId) {
+			const byId = records.find((entry) => entry.taskId === record.parentTaskId);
+			if (byId) return byId;
+		}
+		if (record.parentPath) {
+			return records.find((entry) => entry.path === record.parentPath);
+		}
+		return undefined;
+	}
+
 	mergeWorktree(taskId: string, options: { mainWriter?: string; targetDir?: string } = {}): { ok: boolean; message: string } {
 		const writer = this.mainWriterRefusal(this.worktreeOf(taskId), options);
 		if (writer) return { ok: false, message: writer };
 		return this.reviewWorktree(taskId, "合并", (record) => {
-			const merged = mergeWorktree(record, options.targetDir ? { targetDir: options.targetDir } : {});
-			const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
-			if (!merged.ok) {
-				const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
-				return {
-					ok: false,
-					message: `合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
-				};
+			// 嵌套合并（如子任务/子部门 → 父部门主分支）期间，对目标工作树再加一把 shared 锁：
+			// - 与驻留该目录的部长 shared 锁兼容；
+			// - 与上级/另一进程对目标工作树的 exclusive merge/drop/prune 互斥，防止合到一半目标被删除。
+			const targetRecord = this.targetWorktreeFor(record, options.targetDir);
+			let releaseTarget: (() => void) | undefined;
+			if (targetRecord && targetRecord.taskId !== record.taskId) {
+				const targetLockPath = worktreeLockFile(targetRecord.stateRoot ?? this.cwd, targetRecord.taskId, this.paths.teamName);
+				try {
+					releaseTarget = acquireWorktreeLock(targetLockPath, "shared");
+				} catch (error) {
+					if (error instanceof ProjectBusyError) {
+						return {
+							ok: false,
+							message: `合并目标工作树 ${targetRecord.taskId} 正在被验收合并或清理，稍后再试。`,
+						};
+					}
+					throw error;
+				}
+				const liveTarget = this.worktreeOf(targetRecord.taskId);
+				if (!liveTarget || liveTarget.path !== targetRecord.path) {
+					releaseTarget();
+					return {
+						ok: false,
+						message: `合并目标工作树 ${targetRecord.taskId} 记录已变化或已清理，请刷新后重试。`,
+					};
+				}
 			}
-			// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
-			if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
-				const detected = merged.ignoredOk === false
-					? "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。"
-					: `以下文件在被忽略的路径下，没有进入合并提交（共 ${merged.ignored?.length ?? 0} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
-				const listed = (merged.ignored ?? []).map((file) => `- ${file}`).join("\n");
+			try {
+				const merged = mergeWorktree(record, options.targetDir ? { targetDir: options.targetDir } : {});
+				const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
+				if (!merged.ok) {
+					const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
+					return {
+						ok: false,
+						message: `合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
+					};
+				}
+				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
+				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
+					const detected = merged.ignoredOk === false
+						? "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。"
+						: `以下文件在被忽略的路径下，没有进入合并提交（共 ${merged.ignored?.length ?? 0} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
+					const listed = (merged.ignored ?? []).map((file) => `- ${file}`).join("\n");
+					return {
+						ok: true,
+						message: `已合并回 ${record.base}（${merged.commit ?? "?"}）。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
+					};
+				}
+				const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
 				return {
-					ok: true,
-					message: `已合并回 ${record.base}（${merged.commit ?? "?"}）。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
+					ok: cleaned.ok,
+					message: cleaned.ok
+						? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
+						: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
 				};
+			} finally {
+				releaseTarget?.();
 			}
-			const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
-			return {
-				ok: cleaned.ok,
-				message: cleaned.ok
-					? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
-					: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
-			};
 		});
 	}
 

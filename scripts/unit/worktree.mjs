@@ -5165,3 +5165,54 @@ await check("部门主分支失联恢复：无未合入提交的残留记录自�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("嵌套合并目标加锁：目标工作树正被独占使用时拒绝合入，与驻留部长的共享锁兼容", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-merge-target-lock");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		try {
+			const ensured = rt.ensureDepartmentWorktree("研发部");
+			assert(ensured.ok, ensured.message);
+			const deptWt = ensured.record;
+
+			const iso = rt.worktrees.isolateFor("t-lock-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+			assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, "子任务应以部门主分支为基线");
+			writeFileSync(join(iso.record.path, "locked.txt"), "ok\n", "utf8");
+			await rt.worktrees.releaseWorktree("w1");
+
+			// 1) 目标工作树被另一处独占持锁 → 合并子任务应立刻被拒且不破坏任何现场
+			const deptLock = wt.worktreeLockFile(dir, deptWt.taskId);
+			const releaseExclusive = wt.acquireWorktreeLock(deptLock, "exclusive");
+			try {
+				const busy = rt.mergeWorktree("t-lock-child", { targetDir: deptWt.path });
+				assert(!busy.ok && busy.message.includes("合并目标工作树") && busy.message.includes(deptWt.taskId), `目标独占锁应拦住合入：${busy.message}`);
+				assert(rt.worktreeOf("t-lock-child") && !existsSync(join(deptWt.path, "locked.txt")), "被拒后子任务与部门目录应完好");
+			} finally {
+				releaseExclusive();
+			}
+
+			// 2) 部长以 shared 锁驻留部门工作树时 → 子任务合入加 shared 锁兼容且成功
+			assert(!(await rt.bindMemberWorktree("m1", deptWt)), "m1 应以 shared 锁驻留部门工作树");
+			const ok = rt.mergeWorktree("t-lock-child", { targetDir: deptWt.path });
+			assert(ok.ok && readFileSync(join(deptWt.path, "locked.txt"), "utf8").trim() === "ok", `与驻留部长 shared 锁应兼容：${ok.message}`);
+			assert(!rt.worktreeOf("t-lock-child"), "合入后子任务工作树应已清理");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
