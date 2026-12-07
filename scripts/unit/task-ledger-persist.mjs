@@ -33,6 +33,7 @@ const { ProjectBusyError } = await load("project/lock.js");
 const { readTaskLedger, readTaskLedgerState, writeTaskLedger, TaskLedgerUnpersistedError, TaskStore } =
 	await load("workflow/task-store.js");
 const { reportFile } = await load("project/paths.js");
+const { appendTaskHistory } = await load("workflow/task-history.js");
 
 /**
  * 返工起跑提示的正文判据：早期合并段随提示词带上，最新段由账本 `lastReworkText`（[TASKS]/`get_task`）承载；
@@ -9134,6 +9135,88 @@ await check(
 		assert(!existsSync(paths.assignedTasks), "已迁移行的故意删除不阻挡旧包清理");
 		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
 		assert(!restart.has("t-old"), `同锁链路删掉的行不得被旧包复活：${JSON.stringify([...restart.keys()])}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行不被盖章、旧包保留、行仍可见（名单不扩）",
+	async () => {
+		const journal = await load("workflow/task-journal.js");
+		const fixture = freshProject("legacy-journal-orphan");
+		const paths = fixture.paths;
+		// 旧包有 t-orphan，v2 是空表、没有 legacyMigrated，结单历史也认不出它：没有任何迁移证据。
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-orphan")] }));
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		const packBytes = readFileSync(paths.assignedTasks);
+		// 真实 journal 链（`updateTasks`）：同一把锁内读旧包 → 合并 → 写盘。读侧判出的无凭据名单必须随凭据一起
+		// 交回写侧（`39ebf0b` 透传 `state.legacyUnverified`），否则这里首写就会盖章 + 删包。
+		journal.updateTasks(paths, (tasks) => tasks);
+		const header = ledgerHeader(paths);
+		assert(existsSync(paths.assignedTasks), "无迁移证据的孤儿必须保留旧包（它是唯一的修复依据）");
+		assert(packBytes.equals(readFileSync(paths.assignedTasks)), "保留的旧包字节必须逐字节不变");
+		assert(
+			!(header.legacyMigrated ?? []).includes("t-orphan"),
+			`无凭据孤儿不得进已迁移名单：${JSON.stringify(header.legacyMigrated)}`,
+		);
+		assert(
+			(header.legacyUnverified ?? []).includes("t-orphan"),
+			`无凭据孤儿必须落进 legacyUnverified：${JSON.stringify(header.legacyUnverified)}`,
+		);
+		assert(readTaskLedger(paths).has("t-orphan"), "孤儿行必须照常可见（只补回不隐去）");
+		// 再写一轮：名单不许靠「上一轮自己写进头的 unverified」翻转成已迁移（不扩名单、不再删包）。
+		journal.updateTasks(paths, (tasks) => tasks);
+		const header2 = ledgerHeader(paths);
+		assert(existsSync(paths.assignedTasks), "第二轮同锁写盘后旧包仍必须保留");
+		assert(
+			!(header2.legacyMigrated ?? []).includes("t-orphan"),
+			`第二轮也不得给无凭据孤儿盖章：${JSON.stringify(header2.legacyMigrated)}`,
+		);
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(restart.has("t-orphan"), `重启后孤儿仍须可见：${JSON.stringify([...restart.keys()])}`);
+		assert(existsSync(paths.assignedTasks), "重启读不得清理无凭据孤儿的旧包");
+		// 拿到终结证据（结单历史认出它 + 主表里已按结单删掉这行）后自然转为已迁移：旧包才允许清理。
+		mkdirSync(paths.reports, { recursive: true });
+		appendTaskHistory(paths, {
+			version: 1,
+			taskId: "t-orphan",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "w1",
+			department: "研发部",
+			text: "孤儿单结单",
+			outcome: "done",
+			createdAt: 1000,
+			finishedAt: 1001,
+		});
+		// 结单语义 = 历史留痕 + 从主表移出（走结单/停活那条整行删除路径，`finish_task` 就是它）：
+		// 只写历史不移出的话它仍是「还在跑的无凭据孤儿」，旧包必须继续留着。
+		let credential;
+		const ledger = readTaskLedgerState(paths, { onLegacyRead: (read) => (credential = read) }).tasks;
+		ledger.delete("t-orphan");
+		writeTaskLedger(paths, ledger, {
+			...(credential ? { legacyRead: credential } : {}),
+			legacyMigrated: ledgerHeader(paths).legacyMigrated ?? [],
+			legacyUnverified: ledgerHeader(paths).legacyUnverified ?? [],
+		});
+		assert(ledgerHeader(paths).tasks.every((rec) => rec.taskId !== "t-orphan"), "前缀：结单后主表里不该再有 t-orphan");
+		// 升格发生在**读**侧：主表里已经没有这行、历史又认出「迁入过且已终结」才转成已记账。
+		// 结单那一写本身仍然带着上一轮的 legacyUnverified，所以旧包这时还得留着。
+		assert(existsSync(paths.assignedTasks), "结单那一次写盘还带着旧的 legacyUnverified，旧包应保留到读侧升格");
+		const promoted = readTaskLedgerState(paths, { onLegacyRead: (read) => (credential = read) });
+		assert(!promoted.tasks.has("t-orphan"), `升格后孤儿必须被隐去：${JSON.stringify([...promoted.tasks.keys()])}`);
+		assert(promoted.legacyMigrated.includes("t-orphan"), `升格后必须记进已迁移名单：${JSON.stringify(promoted.legacyMigrated)}`);
+		assert(!promoted.legacyUnverified.includes("t-orphan"), `升格后不得再留在无凭据名单：${JSON.stringify(promoted.legacyUnverified)}`);
+		writeTaskLedger(paths, promoted.tasks, {
+			...(credential ? { legacyRead: credential } : {}),
+			legacyMigrated: promoted.legacyMigrated,
+			legacyUnverified: promoted.legacyUnverified,
+		});
+		assert(!existsSync(paths.assignedTasks), "拿到终结证据后旧包必须被清理");
+		assert(
+			(ledgerHeader(paths).legacyMigrated ?? []).includes("t-orphan"),
+			`拿到终结证据后必须记进已迁移名单：${JSON.stringify(ledgerHeader(paths).legacyMigrated)}`,
+		);
 	},
 );
 
