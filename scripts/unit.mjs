@@ -395,7 +395,12 @@ try {
 	});
 } catch (error) {
 	// 构建被中断时信号收口已在走退出通道，不再把被杀掉的 tsc 当成构建失败二次报告。
-	if (!abnormalStarted) throw error;
+	if (!abnormalStarted) {
+		// 构建准备失败（--skip-build 无缓存、外部快照不可用、tsc 报错）是确定性错误：
+		// 给人一条带操作指引的单行错误，而不是把内部栈直接糊到终端。
+		console.error(`unit: 构建产物不可用：${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
+	}
 	resolvedBuild = null;
 }
 if (resolvedBuild === null) {

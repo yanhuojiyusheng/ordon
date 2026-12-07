@@ -1818,7 +1818,8 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 	const cacheBase = options.cacheBase ?? mkdtempSync(join(tmpdir(), "steward-unit-cold-"));
 	const gate = join(cacheBase, "gate");
 	const readyFile = `${gate}.ready`;
-	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), "plan-draft"], {
+	const domain = options.domain ?? "plan-draft";
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), domain], {
 		cwd: root,
 		env: {
 			...process.env,
@@ -1842,17 +1843,16 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 	child.stderr.on("data", (chunk) => {
 		out += chunk;
 	});
-	// spawn 后立刻只注册一次结算：正常信号退出（exitCode 为 null、signalCode 有值）与「包装进程先自愈
-	// 退出」共用同一 Promise，不再分两条分支、也不猜测 close 是否早于监听器；await 它时 close 已在 stdio
-	// 收尾之后触发，上面的 out 必然收全。
+	// 先监听退出，等待就绪期间提前退出也能拿到完整输出。
 	const settled = new Promise((resolve) => {
 		child.on("close", (exitCode, exitSignal) => resolve({ exitCode, exitSignal }));
 		child.on("error", (error) => resolve({ exitCode: null, exitSignal: null, error }));
 	});
-	// 显式闸门：编译包装进程已落 ready 文件才发信号，确保打在「冷构建正在进行」这一刻。
+	// 冷构建等包装进程落 ready。复用外部快照时没有包装进程，改等用例输出。
 	let wrapperPid = 0;
-	const deadline = Date.now() + 15_000;
-	while (!existsSync(readyFile) && Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+	const deadline = Date.now() + (options.gateWaitMs ?? 15_000);
+	const milestone = () => (options.waitForOut ? out.includes(options.waitForOut) : existsSync(readyFile));
+	while (!milestone() && Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
 	if (existsSync(readyFile)) wrapperPid = Number(readFileSync(readyFile, "utf8").trim());
@@ -1969,21 +1969,84 @@ await check("unit runner：缓存目录自身位于 node_modules 下时，仍按
 	}
 });
 
+// --skip-build 的旧实现落到写死的 /tmp/steward-unit（内容寻址缓存改造后永远是空目录），
+// 于是对着不存在的目录 symlinkSync，把人一大段裸 ENOENT 栈糊到终端。正确语义只有一条：
+// 按源码指纹复用已有构建缓存；找不到就给可执行的操作指引。
+await check("unit runner：--skip-build 复用指纹缓存，无缓存时给操作指引而不是裸 ENOENT", async () => {
+	const { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { CACHE_PREFIX, CACHE_READY_MARKER, computeBuildFingerprint, resolveNodeModulesDir, resolveUnitBuild } = await import(
+		"./lib/build-cache.mjs"
+	);
+	const nodeModulesDir = resolveNodeModulesDir(root);
+	const cacheRoot = mkdtempSync(join(tmpdir(), "steward-unit-skipbuild-"));
+	const fingerprint = computeBuildFingerprint(root, nodeModulesDir);
+	try {
+		let message = "";
+		try {
+			await resolveUnitBuild({ root, nodeModulesDir, skipBuild: true, cacheBaseDir: cacheRoot });
+		} catch (error) {
+			message = error.message;
+		}
+		assert(message.includes("未找到可复用的构建产物"), `无缓存时要点明找不到构建产物：${message}`);
+		assert(message.includes("STEWARD_UNIT_BUILD") && message.includes("--skip-build"), `错误信息要给操作指引：${message}`);
+		assert(readdirSync(cacheRoot).length === 0, `--skip-build 无缓存时不得凭空造目录：${readdirSync(cacheRoot)}`);
+
+		const cacheDir = join(cacheRoot, `${CACHE_PREFIX}${fingerprint}`);
+		mkdirSync(cacheDir, { recursive: true });
+		writeFileSync(join(cacheDir, "index.js"), "export {};\n", "utf8");
+		writeFileSync(join(cacheDir, CACHE_READY_MARKER), JSON.stringify({ version: 1, fingerprint }), "utf8");
+		symlinkSync(nodeModulesDir, join(cacheDir, "node_modules"), "dir");
+		const reused = await resolveUnitBuild({
+			root,
+			nodeModulesDir,
+			skipBuild: true,
+			cacheBaseDir: cacheRoot,
+			compile: () => {
+				throw new Error("--skip-build 命中缓存后不得再编译");
+			},
+		});
+		assert(reused.buildDir === cacheDir && reused.cacheHit && !reused.ephemeral, `应复用指纹命中的缓存目录：${JSON.stringify(reused)}`);
+		assert(existsSync(join(cacheDir, "index.js")), "复用缓存不得删除已有产物");
+	} finally {
+		rmSync(cacheRoot, { recursive: true, force: true });
+	}
+});
+
 await check("unit runner：外部 STEWARD_UNIT_BUILD 既有快照在中途中断时绝不删除", async () => {
 	if (process.platform === "win32") {
 		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
 		return;
 	}
-	const { existsSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+	const { cpSync, existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
 	const { tmpdir } = await import("node:os");
 	const { join } = await import("node:path");
+	const { buildDir } = await import("./lib/context.mjs");
+	const { resolveNodeModulesDir } = await import("./lib/build-cache.mjs");
 	const external = mkdtempSync(join(tmpdir(), "steward-unit-external-"));
+	// 真快照：复用外部构建目录要求目录本身可复用（含 index.js），否则 runner 会明确报错而不是空跑。
+	// node_modules 用链接指向工作区依赖（像标准缓存目录一样），其余产物整份拷过去。
+	for (const entry of readdirSync(buildDir)) {
+		if (entry === "node_modules") continue;
+		cpSync(join(buildDir, entry), join(external, entry), { recursive: true });
+	}
+	symlinkSync(resolveNodeModulesDir(root), join(external, "node_modules"), "dir");
 	writeFileSync(join(external, "keep.txt"), "keep", "utf8");
 	try {
-		const res = await runColdBuildInterrupt("SIGINT", 130, { env: { STEWARD_UNIT_BUILD: external } });
+		// 外部快照只复用不重编，第 1 秒就已在跑用例：闸门不会出现，等待上限压到 500ms。
+		// 外部快照复用不编译，用 verbose 第一条 PASS 当「已在跑用例」的里程碑再发信号。
+		const res = await runColdBuildInterrupt("SIGINT", 130, {
+			env: { STEWARD_UNIT_BUILD: external, PI_UNIT_VERBOSE: "1" },
+			args: ["--verbose"],
+			domain: "authz",
+			waitForOut: "PASS  ",
+			gateWaitMs: 10_000,
+		});
 		assert(res.exitCode === 130, `外部构建目录被中断时也应以 130 退出：code=${res.exitCode} out=${res.out}`);
 		assert(res.out.includes("unit: 中断（收到 SIGINT）"), `必须打印中断汇总：out=${res.out}`);
 		assert(existsSync(join(external, "keep.txt")), `外部构建快照必须原样保留（归属不属于本次进程）：out=${res.out}`);
+		assert(existsSync(join(external, "index.js")), `外部构建快照的编译产物不得被删：out=${res.out}`);
 		assert(!res.wrapperGroupAfter, "编译进程组必须收净");
 	} finally {
 		rmSync(external, { recursive: true, force: true });

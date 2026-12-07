@@ -228,6 +228,24 @@ export function isCacheReady(cacheDir) {
 	}
 }
 
+/**
+ * 校验外部提供的构建目录真的可复用：必须是目录且含编译产物 `index.js`。
+ * 不校验 `node_modules`：链接缺失时由 `ensureNodeModulesLink` 补建，但目录本身不能是空的。
+ * 失败抛出带操作指引的错误，而不是靠后续 `symlinkSync` 撞出一个裸 ENOENT 栈。
+ */
+function assertReusableBuildDir(buildDir, source) {
+	let st;
+	try {
+		st = statSync(buildDir);
+	} catch (error) {
+		throw new Error(`${source} 指向的构建目录不可用（${error.code ?? error.message}）：${buildDir}`);
+	}
+	if (!st.isDirectory()) throw new Error(`${source} 指向的不是目录：${buildDir}`);
+	if (!existsSync(join(buildDir, "index.js"))) {
+		throw new Error(`${source} 指向的目录缺少编译产物 index.js，请先完整跑一次构建：${buildDir}`);
+	}
+}
+
 export function touchCacheDir(cacheDir) {
 	try {
 		const now = new Date();
@@ -471,7 +489,9 @@ export function pruneOldBuildCaches(cacheBaseDir, activeBuildDir, options = {}) 
 
 /**
  * 解析并准备本次单测的编译产物目录：
- * - 显式传 `--skip-build` 或 `STEWARD_UNIT_BUILD` 时沿用既有外部/跳过路径；
+ * - `STEWARD_UNIT_BUILD` 指向的既有快照只复用、不重编（目录归调用方所有，中断时也不删）；
+ * - `--skip-build` 只复用最近一次指纹命中的构建缓存，命中不了就明确报错，绝不在固定路径上
+ *   造一个空目录或悬空软链冒充“构建产物”；
  * - `--no-cache` 时走临时独占目录（调用方在退出时清理）；
  * - 默认按源码内容指纹命中或原子发布共享构建缓存，并发运行互不踩踏。
  */
@@ -488,15 +508,26 @@ export async function resolveUnitBuild(options) {
 		onBeforePublish,
 	} = options;
 
-	if (skipBuild || envBuildDir) {
-		const buildDir = envBuildDir ?? (skipBuild ? join(tmpdir(), "steward-unit") : mkdtempSync(join(tmpdir(), "steward-unit-")));
-		if (!skipBuild) {
-			// 外部指定的构建目录归调用方所有：中断时只杀子进程，不删这份既有快照。
-			await compile(buildDir, root, nodeModulesDir);
-		} else {
-			ensureNodeModulesLink(buildDir, nodeModulesDir);
+	if (envBuildDir) {
+		// 外部指定的构建目录归调用方所有：只校验、不重编，中断时只杀子进程，不删这份既有快照。
+		assertReusableBuildDir(envBuildDir, "STEWARD_UNIT_BUILD");
+		ensureNodeModulesLink(envBuildDir, nodeModulesDir);
+		return { buildDir: envBuildDir, ephemeral: false, cacheHit: false };
+	}
+
+	const fingerprint = computeBuildFingerprint(root, nodeModulesDir);
+	const cacheDir = join(cacheBaseDir, `${CACHE_PREFIX}${fingerprint}`);
+	if (skipBuild) {
+		// 「跳过编译」的唯一合法语义是复用已有产物：按指纹找回上次发布的那份缓存。
+		// 以前这里落到写死的 /tmp/steward-unit，构建缓存改为内容寻址后它永远是空目录，
+		// 于是 ensureNodeModulesLink 对着不存在的目录 symlinkSync，抛出裸 ENOENT 栈。
+		if (isCacheReady(cacheDir)) {
+			touchCacheDir(cacheDir);
+			return { buildDir: cacheDir, ephemeral: false, cacheHit: true, fingerprint };
 		}
-		return { buildDir, ephemeral: false, cacheHit: false };
+		throw new Error(
+			`--skip-build 未找到可复用的构建产物（按源码指纹期望缓存 ${cacheDir}）。请先不带 --skip-build 跑一次以生成缓存，或用 STEWARD_UNIT_BUILD 指向既有构建目录`,
+		);
 	}
 
 	if (noCache) {
@@ -512,8 +543,6 @@ export async function resolveUnitBuild(options) {
 		return { buildDir, ephemeral: true, cacheHit: false };
 	}
 
-	const fingerprint = computeBuildFingerprint(root, nodeModulesDir);
-	const cacheDir = join(cacheBaseDir, `${CACHE_PREFIX}${fingerprint}`);
 	if (isCacheReady(cacheDir)) {
 		touchCacheDir(cacheDir);
 		return { buildDir: cacheDir, ephemeral: false, cacheHit: true, fingerprint };
