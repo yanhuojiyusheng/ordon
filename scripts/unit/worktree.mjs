@@ -3675,6 +3675,81 @@ await check("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/
 	}
 });
 
+await check("worktree：交卷登记已落盘、报告尚未完成发布（run 未清）时，凭据拒绝文案必须可重试而不是「未完成」", async () => {
+	const dir = freshRepo("wt-report-window-claim");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿青", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const store = await load("workflow/task-store.js");
+	const taskId = "t-window-claim";
+	const startedAt = Date.now();
+	mkdirSync(dirname(paths.tasks), { recursive: true });
+	const wtWindow = wt.createWorktree({ root: dir, taskId });
+	// 真实窗口：成员已交卷（账本 `pending_review` + `reportedDone` + `lastReportText`），报告发布收尾（rename + 摘 run）
+	// 还没发生（可能在另一个前台里进行），于是 run 仍在盘上、报告文件也还没出现。
+	writeFileSync(join(wtWindow.path, `${taskId}.txt`), "work\n");
+	wt.git(wtWindow.path, ["add", "-A"], false);
+	wt.git(wtWindow.path, ["commit", "-qm", "work"], false);
+	store.writeTaskLedger(paths, new Map([[
+		taskId,
+		{
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "窗口任务",
+			state: "active",
+			reportPath: join(paths.reports, `${taskId}.md`),
+			createdAt: startedAt,
+			generation: 1,
+			run: { sessionId: "sess-old-front", sender: "boss", generation: 1, acceptedAt: startedAt, started: { at: startedAt } },
+		},
+	]]));
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+	runtime.pool.runTask = async () => ({ status: "done", text: "窗口任务" });
+	runtime.start();
+	try {
+		const member = runtime.team.members.w1;
+		// 1) 交卷登记（真实入口）：runtime-delivery 锁内写 state=pending_review / reportedDone=true / lastReportText，不动 run。
+		runtime.delivery.deliverReport(member, {
+			kind: "report",
+			generation: 1,
+			escalate: false,
+			reportKind: "done",
+			taskId,
+			text: "结论：窗口交付完成",
+		});
+		// 2) 这里故意不调 `settleDeliveredReport`：报告尚未 rename 到盘上，正是「已交卷登记、收尾未完成」的瞬间。
+		const windowRow = store.readTaskLedger(paths).get(taskId);
+		assert(windowRow?.state === "pending_review" && windowRow.reportedDone === true, `前置：账本必须已交卷：${JSON.stringify(windowRow)}`);
+		assert(windowRow?.run !== undefined, "前置：交卷登记不摘 run，发布收尾才摘（窗口里 run 必须还在）");
+		assert(!existsSync(join(paths.reports, `${taskId}.md`)), "前置：报告还没发布到盘上");
+
+		// 凭据闸：这是可重试的短暂窗口，不能回「任务还未完成…请恢复原会话继续任务」让人以为要重跑。
+		const droppedWindow = runtime.discardWorktree(taskId);
+		assert(!droppedWindow.ok, `报告未发布时 drop 仍应拒绝：${droppedWindow.message}`);
+		assert(
+			droppedWindow.message.includes("正在发布") && droppedWindow.message.includes("稍后重试"),
+			`已交卷行的残留 run 必须回可重试文案：${droppedWindow.message}`,
+		);
+		assert(!droppedWindow.message.includes("还未完成"), `可重试窗口不得写成「还未完成」：${droppedWindow.message}`);
+		const mergedWindow = runtime.mergeWorktree(taskId);
+		assert(!mergedWindow.ok, `报告未发布时 merge 仍应拒绝：${mergedWindow.message}`);
+		assert(
+			mergedWindow.message.includes("正在发布") && mergedWindow.message.includes("稍后重试"),
+			`merge 在发布窗口也必须回可重试文案：${mergedWindow.message}`,
+		);
+		assert(existsSync(wtWindow.path), "窗口拒绝不得先拆目录（重试时现场还在）");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：隔离目录被异常删除后仍能 drop/prune 收尾，不被 used by worktree 卡死", () => {
 	const dir = freshRepo("wt-gone-dir");
 	try {
