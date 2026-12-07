@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
 	assert,
+	buildDir,
 	check,
 	ensureDirs,
 	freshProject,
@@ -1147,5 +1148,88 @@ await check("结单历史：首行带 BOM 时该行仍可解析（不改原字�
 	assert(
 		JSON.stringify(after.map((row) => row.taskId)) === JSON.stringify(expected),
 		`压缩后行序必须严格保持：${JSON.stringify(after.map((row) => row.taskId))}`,
+	);
+});
+
+await check("结单历史：3 个进程同时 appendTaskHistory 各 5 条，一行不丢、不出现半行/坏行、末尾换行齐整", async () => {
+	// 覆盖 (c) 的多进程面：追加与阈值压缩都在 `task-history.sqlite` 短锁内，跨进程也不许互相吃掉。
+	const fixture = freshProject("history-cross-process-append");
+	ensureDirs(fixture.paths);
+	mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
+	const probe = `const [buildDir, root, prefix, count] = process.argv.slice(2);
+const { pathToFileURL } = await import("node:url");
+const { join } = await import("node:path");
+const mod = (p) => import(pathToFileURL(join(buildDir, p)).href);
+const { stewardPaths } = await mod("project/paths.js");
+const { appendTaskHistory } = await mod("workflow/task-history.js");
+const paths = stewardPaths(root);
+for (let i = 0; i < Number(count); i += 1) {
+	appendTaskHistory(paths, {
+		version: 1,
+		taskId: prefix + "-" + i,
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "w1",
+		department: "研发部",
+		text: prefix + "-" + i + " 的结单",
+		outcome: "done",
+		// createdAt 是历史行的必需字段（缺了 parseHistoryLine 直接丢行）。
+		createdAt: 1000 + i,
+		finishedAt: 1001 + i,
+	});
+}
+process.exit(0);
+`;
+	const probePath = join(fixture.dir, "child-history.mjs");
+	writeFileSync(probePath, probe, "utf8");
+	const prefixes = ["h1", "h2", "h3"];
+	const count = 5;
+	// exit 监听必须在 spawn 当场挂上：子进程可能在父进程后续动作里就跑完。
+	const children = prefixes.map((prefix) => {
+		const child = spawn(process.execPath, [probePath, buildDir, fixture.dir, prefix, String(count)], { stdio: "ignore" });
+		const exit =
+			child.exitCode !== null
+				? Promise.resolve(child.exitCode)
+				: new Promise((resolve) => {
+						child.once("exit", (code, signal) => resolve(code ?? `signal:${signal}`));
+						child.once("error", (error) => resolve(`error:${error.message}`));
+					});
+		return { child, exit };
+	});
+	const exits = await Promise.race([
+		Promise.all(children.map((entry) => entry.exit)),
+		new Promise((resolve) => setTimeout(() => resolve("timeout"), 40_000)),
+	]);
+	if (exits === "timeout") {
+		for (const entry of children) entry.child.kill("SIGKILL");
+		assert(false, "子进程 40s 内未退出（历史追加锁死锁或子进程泄漏）");
+	}
+	assert(Array.isArray(exits) && exits.every((code) => code === 0), `子进程必须全部成功退出：${JSON.stringify(exits)}`);
+	const raw = readFileSync(fixture.paths.taskHistory, "utf8");
+	assert(raw.endsWith("\n"), "追加后的历史文件必须以换行结尾");
+	const lines = raw.split("\n").filter((line) => line.length > 0);
+	assert(lines.length === count * prefixes.length, `三个进程共 ${count * prefixes.length} 条，实际 ${lines.length} 条（有丢行或半行）`);
+	for (const line of lines) {
+		let row;
+		try {
+			row = JSON.parse(line);
+		} catch {
+			assert(false, `历史文件里出现不可解析的半行/坏行：${line}`);
+		}
+		assert(typeof row.taskId === "string" && row.taskId.length > 0, `每行都必须带 taskId：${line}`);
+	}
+	const ids = lines.map((line) => JSON.parse(line).taskId);
+	for (const prefix of prefixes) {
+		const own = ids.filter((taskId) => taskId.startsWith(`${prefix}-`));
+		assert(own.length === count, `进程 ${prefix} 的 ${count} 条必须一条不丢：${JSON.stringify(own)}`);
+	}
+	assert(new Set(ids).size === ids.length, `不得出现重复行：${JSON.stringify(ids)}`);
+	// 前台读回同口径：同样的 15 条、顺序与文件一致。
+	const all = readTaskHistoryAll(fixture.paths);
+	assert(all.length === count * prefixes.length, `读回条数必须是 ${count * prefixes.length}：${all.length}`);
+	assert(
+		JSON.stringify(all.map((row) => row.taskId)) === JSON.stringify(ids),
+		`读回顺序必须与文件一致：${JSON.stringify(all.map((row) => row.taskId))}`,
 	);
 });
