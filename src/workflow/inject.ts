@@ -668,12 +668,14 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const { member, team, tasks } = input;
 	const dept = (member.department ?? "").trim();
 	const activeCount = tasks.filter((t) => t.state === "active").length;
+	const queuedCount = tasks.filter((t) => t.state === "queued").length;
 	const reviewCount = tasks.filter((t) => t.state === "pending_review").length;
 
 	const headerFlags = [
 		`role=${member.role}`,
 		`dept=${dept || "直属"}`,
 		`tasks=${activeCount}`,
+		...(queuedCount > 0 ? [`queued=${queuedCount}`] : []),
 		...(reviewCount > 0 ? [`review=${reviewCount}`] : []),
 	];
 	const lines: string[] = [`[STEWARD ACTIVE ${headerFlags.join(" ")}]`];

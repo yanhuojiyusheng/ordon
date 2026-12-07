@@ -6644,3 +6644,221 @@ function statIsDir(path) {
 		return false;
 	}
 }
+
+// ---------------------------------------------------------------- D11–D12. 隔离返工排队（成员正在别的 worktree）
+
+/** 铺一个「A 已交卷待验收、成员正被 B 占在 B 的 worktree」的现场；返回 B 的闸门。 */
+async function parkCompletedAAndBusyB(fixture, rt, aId, bId) {
+	const bGate = Promise.withResolvers();
+	const bEntered = Promise.withResolvers();
+	const aEntered = Promise.withResolvers();
+	const runs = [];
+	let runIndex = 0;
+	rt.pool.runTask = async (name, prompt) => {
+		runIndex += 1;
+		const taskId = runIndex === 1 ? aId : runIndex === 2 ? bId : aId;
+		runs.push({
+			index: runIndex,
+			name,
+			prompt,
+			dir: rt.pool.memberDir(name),
+			state: readTaskLedger(fixture.paths).get(taskId)?.state,
+		});
+		if (runIndex === 1) return { status: "done", text: "A 首轮完成" };
+		if (runIndex === 2) {
+			bEntered.resolve();
+			await bGate.promise;
+			return { status: "done", text: "B 完成" };
+		}
+		aEntered.resolve();
+		return { status: "done", text: "A 返工完成" };
+	};
+	const createdA = await rt.insert("w1", "任务 A：首轮正文", { taskId: aId, isolate: true });
+	assert(createdA.taskId === aId, `前置：A 建单成功：${JSON.stringify(createdA)}`);
+	await rt.settlePending(5000);
+	const wtA = rt.worktreeOf(aId);
+	assert(
+		wtA && readTaskLedger(fixture.paths).get(aId)?.state === "pending_review",
+		"前置：A 必须已交卷待验收并保留原 worktree",
+	);
+	const createdB = await rt.insert("w1", "任务 B：占用同一成员", { taskId: bId, isolate: true });
+	assert(createdB.taskId === bId, `前置：B 建单成功：${JSON.stringify(createdB)}`);
+	await bEntered.promise;
+	const wtB = rt.worktreeOf(bId);
+	assert(
+		wtB && rt.pool.memberDir("w1") === wtB.path,
+		`前置：成员必须已在 B 的 worktree 里执行（memberDir=${rt.pool.memberDir("w1")}）`,
+	);
+	return { bGate, aEntered, runs, wtA };
+}
+
+await check(
+	"task-ledger-persist/D11-update_task 打回排队：成员在 B 的 worktree 时 A 只落 queued、回执不谎报 active，B 收尾后 A 才在 A 的 worktree 运行并交卷",
+	async () => {
+		const fixture = freshGitProject("ledger-requeue-update");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-requeue-update",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const aId = "t-20261207140000-requeue-update-a";
+		const bId = "t-20261207140001-requeue-update-b";
+		let bGate;
+		try {
+			const parked = await parkCompletedAAndBusyB(fixture, rt, aId, bId);
+			bGate = parked.bGate;
+			// 真入口 1：待验收单的契约修订会走 rework，成员正忙时只能排队。
+			const updated = await rt.updateTask("boss", aId, { goal: "任务 A：修订后的目标" });
+			assert(updated.ok, `update_task 必须成功：${JSON.stringify(updated)}`);
+			assert(
+				updated.state === "queued",
+				`回执必须按账本真实状态写 queued：${JSON.stringify(updated)}`,
+			);
+			assert(
+				updated.message.includes("queued") && !updated.message.includes("active"),
+				`update_task 不得在成员还在 B 的 worktree 时谎报 active：${updated.message}`,
+			);
+			const rowA = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				rowA?.state === "queued" && rowA?.reportedDone === false,
+				`账本必须落 queued 并清 reportedDone：${JSON.stringify(rowA)}`,
+			);
+			assert(
+				rowA?.run?.reworkWorktree?.path === parked.wtA.path,
+				`排队行必须仍挂原 A 的 worktree：${JSON.stringify(rowA?.run?.reworkWorktree)}`,
+			);
+			assert(
+				rowA?.run?.reworkPrompt?.includes("契约已更新") === true,
+				`返工正文必须随排队行落盘（重启恢复的凭据）：${JSON.stringify(rowA?.run?.reworkPrompt)}`,
+			);
+			assert(
+				rt.pending.get(aId)?.started === undefined,
+				"排队中的 A 不得提前标记 started",
+			);
+			assert(parked.runs.length === 2, `A 排队期间不得起第三个回合：${JSON.stringify(parked.runs.map((r) => r.index))}`);
+			const snapshot = rt.memberContextOf("w1", true);
+			assert(
+				snapshot?.state.includes("queued=1") &&
+					snapshot.state.includes("[TASKS active=1 queued=1]") &&
+					snapshot.state.includes(`${aId} [queued]`),
+				`成员快照必须明确把 A 标成 queued（B 仍 active）：\n${snapshot?.state}`,
+			);
+			assert(
+				snapshot.state.includes("修订后的目标"),
+				"成员快照必须带最新契约正文",
+			);
+			// 排队期间再改一次契约：回执仍必须说 queued。
+			const refined = await rt.updateTask("boss", aId, { context: "补一条排队期的上下文" });
+			assert(refined.ok && refined.state === "queued", `排队期二次修订仍须如实标 queued：${JSON.stringify(refined)}`);
+			assert(!refined.message.includes("active"), `排队期二次修订不得谎报 active：${refined.message}`);
+			assert(
+				readTaskLedger(fixture.paths).get(aId)?.state === "queued",
+				"二次修订不得把排队中的 A 提前写成 active",
+			);
+			assert(
+				readTaskLedger(fixture.paths).get(aId)?.text.includes("补一条排队期的上下文") === true,
+				"排队期的契约修订必须落到账本正文（重启恢复不丢）：" + JSON.stringify(readTaskLedger(fixture.paths).get(aId)?.text),
+			);
+			// B 收尾后 A 才轮到：目录必须是 A 的 worktree，运行起点账本已 active。
+			bGate.resolve();
+			await parked.aEntered.promise;
+			const aRun = parked.runs[2];
+			assert(
+				aRun && aRun.index === 3 && aRun.dir === parked.wtA.path,
+				`A 必须在轮到自己后切回原 worktree 运行：${JSON.stringify(aRun)}`,
+			);
+			assert(aRun.state === "active", `轮到 A 运行时账本才可为 active：${JSON.stringify(aRun.state)}`);
+			assert(
+				aRun.prompt.includes("契约已更新"),
+				`返工正文不得掉：${aRun.prompt}`,
+			);
+			assert(
+				parked.runs.length === 3,
+				`同一任务正文不得误投成额外回合：${JSON.stringify(parked.runs.map((r) => r.index))}`,
+			);
+			await rt.settlePending(5000);
+			const finalA = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				finalA?.state === "pending_review" && finalA?.lastReportText?.includes("A 返工完成") === true,
+				`A 在正确目录跑完必须正常交卷：${JSON.stringify(finalA)}`,
+			);
+		} finally {
+			bGate?.resolve();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/D12-rework_task 排队 + 重启恢复：有 sessionId 的 queued 行在重启后回到原 A 的 worktree 执行，且不误恢复已交卷的 B",
+	async () => {
+		const fixture = freshGitProject("ledger-requeue-restart");
+		buildTeam(fixture);
+		const sessionId = "sess-requeue-restart";
+		const rt = new StewardRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} });
+		stubPool(rt);
+		const aId = "t-20261207140000-requeue-restart-a";
+		const bId = "t-20261207140001-requeue-restart-b";
+		let bGate;
+		let wtA;
+		try {
+			const parked = await parkCompletedAAndBusyB(fixture, rt, aId, bId);
+			bGate = parked.bGate;
+			wtA = parked.wtA;
+			const talk = await rt.reworkTask("boss", aId, "打回：补 A 的重启回归");
+			assert(talk.ok, `rework_task 必须成功：${JSON.stringify(talk)}`);
+			assert(talk.state === "queued", `rework_task 回执必须是 queued：${JSON.stringify(talk)}`);
+			assert(
+				talk.message.includes("排队") && !talk.message.includes("active"),
+				`rework_task 不得谎报 active：${talk.message}`,
+			);
+			const rowA = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				rowA?.state === "queued" && rowA?.run?.reworkPrompt?.includes("重启回归") === true,
+				`排队行必须落 queued 与返工正文：${JSON.stringify(rowA)}`,
+			);
+			assert(parked.runs.length === 2, "排队期间不得起 A 的回合");
+			// 模拟崩溃：A 还在队尾时中断，B 正常收尾后停机；账本保留 queued 行作为恢复凭据。
+			rt.pending.get(aId)?.cancellation.abort();
+			bGate.resolve();
+			await rt.settlePending(5000);
+		} finally {
+			bGate?.resolve();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+		const rt2 = new StewardRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} });
+		stubPool(rt2);
+		const resumedRuns = [];
+		rt2.pool.runTask = async (name, prompt) => {
+			resumedRuns.push({
+				name,
+				prompt,
+				dir: rt2.pool.memberDir(name),
+				state: readTaskLedger(fixture.paths).get(aId)?.state,
+			});
+			return { status: "done", text: "重启后完成" };
+		};
+		try {
+			const resumed = rt2.tasks.resumeTasks();
+			assert(resumed === 1, `有 sessionId 的 queued 行必须恢复且不拖上已交卷的 B：resumed=${resumed}`);
+			await rt2.settlePending(5000);
+			assert(resumedRuns.length === 1, `恢复后只应跑 A 一轮：${resumedRuns.length}`);
+			const run = resumedRuns[0];
+			assert(run.dir === wtA.path, `恢复的 A 必须回到原 worktree：${run.dir} vs ${wtA.path}`);
+			assert(run.state === "active", `恢复运行起点账本才可为 active：${run.state}`);
+			assert(run.prompt.includes("重启回归"), `返工正文不得（跨重启）丢失：${run.prompt}`);
+			const rowA = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				rowA?.state === "pending_review" && rowA?.lastReportText?.includes("重启后完成") === true,
+				`恢复后跑完必须正常交卷：${JSON.stringify(rowA)}`,
+			);
+		} finally {
+			await rt2.stopAndWait();
+			rt2.stop();
+		}
+	},
+);

@@ -777,6 +777,11 @@ export class TaskController {
 					const pending = this.host.pending.get(taskId) as PendingWithDir | undefined;
 					const started = pending?.started !== undefined;
 					const dirReady = pending?.dirReady === true;
+					// 同一成员还有在跑的回合时，隔离返工只能接在队尾：这一格必须落 `queued`，
+					// 否则账本会在成员仍停留在 B 的 worktree 时就宣称 A 已 active（rework/update 入口随之谎报）。
+					// 只认隔离返工（`plan.wt`/`reworkWorktree`）：非隔离走 insert 搭车，没有可还原状态的排队回合。
+					const isolatedQueue = plan.wt !== undefined || pending?.reworkWorktree !== undefined;
+					const queuedBehind = isolatedQueue && !started && this.host.taskQueues.has(target.name);
 					const activeOrphan = rec.state === "active" && isFailedOrphan && !pending;
 					const memberDirInLock = this.host.pool.memberDir(target.name);
 					const delivery = decideDelivery({
@@ -822,7 +827,7 @@ export class TaskController {
 						if (pending && rec.run) {
 							plan.pending = pending;
 							plan.merge = true;
-							rec.state = "active";
+							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
 							rec.run.reworkPrompt = plan.prompt;
@@ -834,13 +839,13 @@ export class TaskController {
 						if (pending) {
 							plan.pending = pending;
 							plan.merge = true;
-							rec.state = "active";
+							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
 							markDirty();
 							return { id: taskId, kind: "R2b", plan, delivery };
 						}
-						rec.state = "active";
+						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.lastReworkText = cleanText;
 						rec.generation = plan.pending.generation;
@@ -849,7 +854,7 @@ export class TaskController {
 						return { id: taskId, kind: "R1", plan, delivery: "schedule" };
 					}
 					if (activeOrphan) {
-						rec.state = "active";
+						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.lastReworkText = cleanText;
 						rec.generation = plan.pending.generation;
@@ -858,6 +863,11 @@ export class TaskController {
 						return { id: taskId, kind: "R1", plan, delivery: "schedule" };
 					}
 					if (rec.state === "active" && plan.wt && memberDirInLock !== plan.wt.path) {
+						// 返工指令要等前一条活收尾才轮到，账本不能提前把它写成 active。
+						if (queuedBehind) {
+							rec.state = "queued";
+							markDirty();
+						}
 						const live = this.host.pending.get(taskId) as PendingWithDir | undefined;
 						if (live) {
 							plan.pending = live;
@@ -1066,12 +1076,16 @@ export class TaskController {
 			taskId,
 			summary: cleanText,
 		});
+		// 回执必须是账本上的真实状态：隔离返工接在别人队尾时是 `queued`，不能对派活人谎报「已 active」。
+		const finalState = authoritative.get(taskId)?.state;
+		const stateNote = finalState === "queued" ? "（已排队，等待该成员当前任务结束后自动切回工作树执行）" : "";
 		return {
 			ok: true,
 			taskId,
 			target: target.name,
 			codename: target.codename,
-			message: `已打回 ${target.codename}(${target.name}) 返工任务 ${taskId}。`,
+			...(finalState ? { state: finalState } : {}),
+			message: `已打回 ${target.codename}(${target.name}) 返工任务 ${taskId}${stateNote}。`,
 		};
 	}
 
@@ -2127,6 +2141,7 @@ export class TaskController {
 		// 待验收单的契约修订必须真把工单打回返工（成员才会看到可执行的 Current）；
 		// `sendTalk` 也会拒（暂停/账本未落盘/会话不可用），那时不能对上级假报「已重激活」。
 		let reactivateError: string | undefined;
+		let reactivatedState: TaskLifecycleState | undefined;
 		if (prevState === "pending_review") {
 			const reactivated = await this.reworkTask(
 				actor,
@@ -2136,6 +2151,8 @@ export class TaskController {
 			if (!reactivated.ok) {
 				reactivateError = reactivated.message ?? "返工未激活";
 				await this.host.syncMemberContext(record.target, true).catch(() => {});
+			} else {
+				reactivatedState = reactivated.state;
 			}
 		} else {
 			await this.host.syncMemberContext(record.target, true).catch(() => {});
@@ -2163,11 +2180,14 @@ export class TaskController {
 			summary: `更新任务：${extractTaskGoal(nextText)}`,
 		});
 		this.host.onChange();
+		// 回执状态一律以账本为准：排队中的 A 只能报 queued，不得因走的是修订入口就谎报 active。
+		const resultState = reactivatedState ?? prevState;
 		return {
 			ok: true,
 			taskId: cleanId,
 			target: record.target,
 			codename,
+			state: resultState,
 			...(prevState === "pending_review" && !reactivateError ? { reactivated: true } : {}),
 			...(warnings.length > 0 ? { warnings } : {}),
 			message:
@@ -2175,7 +2195,9 @@ export class TaskController {
 					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）。`
 					: reactivateError
 						? `已更新 ${codename} 的任务 ${cleanId}，但返工未激活（${reactivateError}）；成员没有按新契约重做，请稍后重试或改派。`
-						: `已更新 ${codename} 的任务 ${cleanId}（状态：已重激活为 active）。`,
+						: reactivatedState === "queued"
+							? `已更新 ${codename} 的任务 ${cleanId}（状态：已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行）。`
+							: `已更新 ${codename} 的任务 ${cleanId}（状态：已重激活为 active）。`,
 		};
 	}
 

@@ -18,6 +18,7 @@ import type { TaskPlanSnapshot } from "./task-plan.js";
 import type { TaskUsageTracker } from "./task-usage.js";
 import type { FollowUpBatcher, QueuedFollowUp, SteerBatcher } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
+import type { TaskLifecycleState } from "./inject.js";
 import type { PlanState } from "./plan-state.js";
 import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
@@ -49,7 +50,7 @@ export type FinishTaskResult =
 	| { ok: false; message: string };
 
 export type UpdateTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; warnings?: string[]; message: string }
+	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; state?: TaskLifecycleState; warnings?: string[]; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export type UpdatePlanResult =
@@ -61,7 +62,7 @@ export type SendTalkResult =
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export type ReworkTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; message: string }
+	| { ok: true; taskId: string; target: string; codename: string; state?: TaskLifecycleState; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export interface PauseResult {
