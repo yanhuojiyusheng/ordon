@@ -96,10 +96,9 @@ export function acquireProjectLock(path: string, mode: "shared" | "exclusive", t
 	return () => db.close();
 }
 
-/** 常驻主状态锁文件名；`deleteTeamState` 不得删除该文件（inode 契约见 `paths.ts` 同名函数注释）。 */
-export const STATE_LOCK_FILE = "state.sqlite";
+const STATE_LOCK_FILE = "state.sqlite";
 /** 固定常驻的 worktree 锁注册表文件（永不删除），用于序列化所有 `worktree-*.sqlite` 的打开与回收，消除 POSIX unlink 双 inode 竞态。 */
-export const WORKTREE_LOCK_REGISTRY_FILE = "worktree-locks.sqlite";
+const WORKTREE_LOCK_REGISTRY_FILE = "worktree-locks.sqlite";
 /** `withStateLock` / `withPathLock` 默认短等待（ms）：吞掉跨进程瞬时碰撞，同时保持长持锁负控快速失败。 */
 const STATE_LOCK_TIMEOUT_MS = 500;
 const WORKTREE_REGISTRY_TIMEOUT_MS = 1_000;
