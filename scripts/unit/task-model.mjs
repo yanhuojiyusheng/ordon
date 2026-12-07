@@ -5342,7 +5342,8 @@ await check("task-model/task-tree-and-title：三级任务树自动继承、显�
 	const { readTaskLedger } = await load("workflow/task-store.js");
 
 	assert(normalizeTaskTitle("  重构缓存模块  ") === "重构缓存模块", "title 应去除首尾空白");
-	assert([...normalizeTaskTitle("一二三四五六七八九十一二三四五六七八九十超长")].length === 20, "超长 title 应按码点截断至 20 字");
+	const clampedTitle = normalizeTaskTitle("一二三四五六七八九十一二三四五六七八九十超长");
+	assert([...clampedTitle].length === 20 && clampedTitle.endsWith("…"), "超长 title 应按码点截断至 20 字并以省略号标记，不能静默腰斩");
 	assert(deriveTaskTitle(undefined, "修好登录态刷新边界问题并补充完整集成回归测试").length <= 20, "缺省 title 应从 goal 自动派生 ≤20 字");
 
 	const dir = mkdtempSync(join(tmpdir(), "steward-task-tree-"));

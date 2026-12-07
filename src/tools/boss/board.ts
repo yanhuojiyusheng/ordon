@@ -24,13 +24,26 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const targetDept = params.department?.trim();
+			if (targetDept && params.content !== undefined) {
+				// 两个参数互斥：department 只用于只读查看。不先拦下会掉进授权层的写部门分支，
+				// 报出「看板应由该部门部长维护」——把参数误用误导读成权限不足。
+				return {
+					content: [
+						{
+							type: "text",
+							text: "拒绝：department 只用于只读查看部门看板，不能同时传 content；写根看板请去掉 department",
+						},
+					],
+					details: { ok: false, department: targetDept },
+					isError: true,
+				};
+			}
 			if (targetDept) {
-				const mode = params.content !== undefined ? "write" : "read";
 				const verdict = authorize(runtime.reload(), {
 					from: "boss",
 					action: "board",
 					department: targetDept,
-					boardMode: mode,
+					boardMode: "read",
 				});
 				if (!verdict.ok) {
 					return {
