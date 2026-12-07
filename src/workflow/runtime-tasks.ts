@@ -53,6 +53,7 @@ import {
 	isTaskReportSettled,
 	lockTaskSession,
 	readTasks,
+	reportSnapshot,
 	reportStatKey,
 	type StoredTask,
 	type TaskStart,
@@ -2950,6 +2951,9 @@ export class TaskController {
 		// 但认领会永久挡住 prune/merge/drop。这里在恢复入口先安全释放孤儿认领；
 		// handoff 里仍在内存中的任务必须保留，只有真正无人接管的 claim-only 行才清。
 		this.releaseOrphanedWorktreeClaims(interrupted);
+		// 报告已先于账本发布、但进程在清 run 前被杀：报告新于本轮起跑，即视为已结算，
+		// 清掉残留 run 并推进 pending_review，避免完成后仍占着 worktree 凭据。
+		this.reconcilePublishedRuns(interrupted);
 		const { sessionId } = this.host.options;
 		if (interrupted ? !interrupted.length : !sessionId || !readTasks(this.host.paths).some((t) => t.sessionId === sessionId)) {
 			return 0;
@@ -3006,6 +3010,52 @@ export class TaskController {
 			});
 		} catch (error) {
 			this.host.onWarning(`清理无主 worktree 认领失败，保留现场供下次恢复：${(error as Error).message}`);
+		}
+	}
+
+	/** 报告已发布但账本还留着旧 run 的崩溃窗口：按「报告新于本轮起跑」补齐 pending_review 并清 run。 */
+	private reconcilePublishedRuns(interrupted?: readonly ReloadTask[]): void {
+		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
+		for (const taskId of this.host.pending.keys()) keep.add(taskId);
+		// 同样先扫候选报告：没有「报告新于起跑」的行就不进锁写账本。
+		const hasPublished = [...readTaskLedger(this.host.paths).values()].some((rec) => {
+			const run = rec.run;
+			if (!run || keep.has(rec.taskId)) return false;
+			const startedAt = run.started?.at;
+			if (startedAt === undefined) return false;
+			const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
+			return snap !== undefined && snap.mtimeMs > startedAt;
+		});
+		if (!hasPublished) return;
+		try {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				let changed = false;
+				for (const rec of tasks.values()) {
+					const run = rec.run;
+					if (!run || keep.has(rec.taskId)) continue;
+					const startedAt = run.started?.at;
+					if (startedAt === undefined) continue;
+					const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
+					if (!snap || snap.mtimeMs <= startedAt) continue;
+					if (run.reworkPrompt || run.reworkWorktree || run.priorReportKey) {
+						if (!isTaskReportSettled(this.host.paths, {
+							taskId: rec.taskId,
+							...(run.reworkPrompt ? { reworkPrompt: run.reworkPrompt } : {}),
+							...(run.reworkWorktree ? { reworkWorktree: run.reworkWorktree } : {}),
+							...(run.priorReportKey ? { priorReportKey: run.priorReportKey } : {}),
+							acceptedAt: run.acceptedAt,
+							...(run.started ? { started: run.started } : {}),
+						})) continue;
+					}
+					rec.state = "pending_review";
+					clearTaskRun(rec);
+					markDirty();
+					changed = true;
+				}
+				return changed;
+			});
+		} catch (error) {
+			this.host.onWarning(`对齐已发布报告失败，保留现场供下次恢复：${(error as Error).message}`);
 		}
 	}
 
@@ -3507,9 +3557,9 @@ export class TaskController {
 		let refused: string | undefined;
 		let published = false;
 		let wroteMetricDone = false;
-		// 单次 `state.sqlite` 独占锁内先验证归属并原子推进 `tasks.json` 至 `pending_review`，
-		// 待账本提交成功后再在同把锁内的 `afterWrite` 原子落盘报告（`renameSync`）与指标，
-		// 既杜绝跨前台覆写窗口，也避免账本写失败时留下孤立覆写报告。
+		// 单次 `state.sqlite` 独占锁内先验证归属并原子发布报告（`renameSync`），再推进
+		// `tasks.json` 至 `pending_review` 并清 `run`；指标仍留在 `afterWrite`。
+		// 这样两步之间被杀也只会留下「报告在、run 未清」，可在下次启动按报告 mtime 自愈。
 		const mutation = this.mutateAssignedTasks(
 			(tasks, markDirty) => {
 				const rec = tasks.get(taskId);
@@ -3538,14 +3588,15 @@ export class TaskController {
 					outcome: { status: "done", text: "" },
 					cleanupWarning,
 				});
-				// 两阶段提交（同在 `state.sqlite` 独占锁内）：
-				// 1) 先校验目标非目录且暂存 `tmp` 报告文件 —— 若目标占为目录（EISDIR）或 `reports/` 不可写则直接早退不 `markDirty`，保住 `rec.run` 供恢复重结算；
-				// 2) `tasks.json` 原子写盘成功后，在下方 `afterWrite` 内用 `renameSync(tmp, reportPath)` 原子发布终版报告，
-				//    避免账本写盘失败时提前覆写已有报告。
+				// 先在锁内原子发布报告，再推进 `pending_review` 并清 `run`：
+				// 若报告落盘失败，账本保持原样（`run` 仍在）供恢复重结算；
+				// 绝不再出现「账本已清 run、报告还没 rename」的丢报告窗口。
 				try {
 					if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
 					mkdirSync(this.host.paths.reports, { recursive: true });
 					writeFileSync(tmp, body, "utf8");
+					renameSync(tmp, reportPath);
+					published = true;
 				} catch {
 					try {
 						unlinkSync(tmp);
@@ -3581,15 +3632,6 @@ export class TaskController {
 				onUnpersisted: () => {},
 				afterWrite: (res) => {
 					if (!res) return;
-					try {
-						renameSync(tmp, reportPath);
-						published = true;
-					} catch {
-						try {
-							unlinkSync(tmp);
-						} catch {}
-						return;
-					}
 					if (wroteMetricDone) {
 						try {
 							const finishedAt = Date.now();
