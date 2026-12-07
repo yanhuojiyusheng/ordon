@@ -490,6 +490,9 @@ export class RackProcess {
 			// 只有「当前这个」进程退出才清理；否则会误伤刚重拉起来的新进程。
 			if (this.child !== child) return;
 			if (this.disposed) return;
+			// 这一代已死，但组内孙进程（rack 拉起的 bash）可能还活着继续写同一 worktree：
+			// 结算时补一次组杀（负 PID），把孤儿一并回收；进程组已空时该调用无副作用。
+			this.killChildTree(child);
 			this.child = undefined;
 			// 上一代可能被 SIGKILL 截断在半行 JSON 上：不清缓冲的话，它在新进程首帧到达时
 			// 会拼成 `{...半行}{...first frame}`，JSON.parse 失败被静默丢弃，新代首帧凭空消失。
