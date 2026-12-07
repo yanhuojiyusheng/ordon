@@ -15,10 +15,29 @@ export class ProjectBusyError extends Error {
  * `timeoutMs` 是 busy timeout：默认 0 = 抢不到当场报 `ProjectBusyError`；
  * 需要「等对方让出锁」的调用方（例如 timeline 追加要等启动压缩的 rename 做完）传正数。
  */
+/** 锁文件/锁目录不可写时的可读错误；其余异常（含锁竞争）保持原样交给上层判定。 */
+function describeLockAccessError(path: string, error: unknown): Error {
+	const code = (error as { code?: string }).code;
+	const errcode = (error as { errcode?: number }).errcode;
+	const filesystemDenied = code === "EACCES" || code === "EPERM" || code === "EROFS" || code === "ENOTDIR";
+	// SQLite 的 14 = SQLITE_CANTOPEN：裸渲染只会给用户一句 `unable to open database file`。
+	const sqliteCantOpen = errcode !== undefined && (errcode & 0xff) === 14;
+	if (filesystemDenied || sqliteCantOpen) {
+		const reason = code ?? `SQLite errcode ${errcode}`;
+		return new Error(`无法打开锁文件 ${path}：锁目录不可写或没有权限（${reason}）。`);
+	}
+	return error instanceof Error ? error : new Error(String(error));
+}
+
 export function acquireProjectLock(path: string, mode: "shared" | "exclusive", timeoutMs = 0): () => void {
 	if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw new RangeError(`busy timeout 必须是非负整数毫秒：${timeoutMs}`);
-	mkdirSync(dirname(path), { recursive: true });
-	const db = new DatabaseSync(path);
+	let db: DatabaseSync;
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+		db = new DatabaseSync(path);
+	} catch (error) {
+		throw describeLockAccessError(path, error);
+	}
 	try {
 		// `new DatabaseSync(path, { timeout })` 是 Node 24 才有的选项，engines 仍声明 >=22.19.0，
 		// Node 22 上直接传会被忽略（拿不到等待），所以统一用 SQLite 自身的 PRAGMA，跨版本语义一致。

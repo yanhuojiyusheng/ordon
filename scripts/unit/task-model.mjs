@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
@@ -6602,6 +6602,47 @@ await check("task-model/delegate-empty-hire：空 hire 数组不得静默退回�
 		assert(replies.some((text) => text.includes("hire")), `单向 delegate 空 hire 应回可读拒绝：${JSON.stringify(replies)}`);
 		await rt.stopAndWait();
 		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/project-lock-unwritable：锁目录不可写时报可读错误", async () => {
+	const { ProjectBusyError, acquireProjectLock } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lock-ro-"));
+	try {
+		// a) 目录已存在但不可写：DatabaseSync 打开失败（旧码抛原始 SQLite 文本）。
+		const locks = join(dir, "locks");
+		mkdirSync(locks, { recursive: true });
+		chmodSync(locks, 0o555);
+		let sqliteError;
+		try {
+			acquireProjectLock(join(locks, "state.sqlite"), "exclusive");
+		} catch (error) {
+			sqliteError = error;
+		} finally {
+			chmodSync(locks, 0o755);
+		}
+		assert(sqliteError instanceof Error, "不可写锁目录必须抛错而不是静默放行");
+		assert(!sqliteError.message.includes("unable to open database file"), `不得向用户抛原始 SQLite 文本：${sqliteError.message}`);
+		assert(sqliteError.message.includes("锁文件") && sqliteError.message.includes("权限"), `应说明锁目录不可写或无权限：${sqliteError.message}`);
+		assert(!(sqliteError instanceof ProjectBusyError), `权限问题不得误报为进程占用：${sqliteError.message}`);
+
+		// b) 目录都建不出来（父目录不可写）：mkdirSync 的 EACCES 同样必须转可读错误。
+		const readonlyParent = join(dir, "readonly-parent");
+		mkdirSync(readonlyParent, { recursive: true });
+		chmodSync(readonlyParent, 0o555);
+		let mkdirError;
+		try {
+			acquireProjectLock(join(readonlyParent, "locks", "state.sqlite"), "exclusive");
+		} catch (error) {
+			mkdirError = error;
+		} finally {
+			chmodSync(readonlyParent, 0o755);
+		}
+		assert(mkdirError instanceof Error, "无法创建锁目录时必须抛错");
+		assert(mkdirError.message.includes("锁文件") && mkdirError.message.includes("权限"), `mkdir 失败同样应给可读错误：${mkdirError.message}`);
+		assert(!mkdirError.message.includes("unable to open database file"), `mkdir 失败不得混入 SQLite 文本：${mkdirError.message}`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
