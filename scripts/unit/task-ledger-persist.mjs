@@ -8091,10 +8091,14 @@ await check(
  * 同一份账本两侧一起读：前台走真 `StewardRuntime`（启动告警 + boss `get_task`），
  * rack 走成员子进程同一入口 `readMemberTasksFromDisk`。返回两侧的可见判定供一致性断言复用。
  */
-async function readLedgerOnBothSides(tag, rawText) {
+async function readLedgerOnBothSides(tag, ledger) {
+	const tasksText = typeof ledger === "string" ? ledger : ledger?.tasksText;
+	const assignedText = typeof ledger === "string" ? undefined : ledger?.assignedText;
 	const fixture = freshProject(tag);
 	buildTeam(fixture);
-	if (rawText !== undefined) writeFileSync(fixture.paths.tasks, rawText, "utf8");
+	// 按**文件角色**铺场景：只主格式（仅 tasks.json）、只旧包（仅 assigned-tasks.json）、两者同存（两份都写）。
+	if (tasksText !== undefined) writeFileSync(fixture.paths.tasks, tasksText, "utf8");
+	if (assignedText !== undefined) writeFileSync(fixture.paths.assignedTasks, assignedText, "utf8");
 	const bytes = ledgerBytes(fixture.paths);
 	const warnings = [];
 	const rt = new StewardRuntime({
@@ -8591,6 +8595,123 @@ await check(
 );
 
 await check(
+	"task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（有效+非法）/ 两者同存 —— 有效单两侧可见、旧包非法行两侧各告警一次",
+	async () => {
+		// ① 只主格式 `tasks.json`：正常账本，两侧都列出，且不得冒出任何旧包诊断。
+		const mainOnly = await readLedgerOnBothSides("roles-main-only", {
+			tasksText: `${JSON.stringify(
+				{ version: 2, tasks: [{ taskId: "t-main", target: "w1", state: "active", text: "主账本工单" }] },
+				null,
+				2,
+			)}\n`,
+		});
+		assert(!mainOnly.rackText.startsWith(mainOnly.prefix), `只主格式 rack 侧不得报坏：${mainOnly.rackText}`);
+		assert(mainOnly.rackText.includes("- t-main [active]"), `rack 侧必须列出主账本工单：${mainOnly.rackText}`);
+		assert(
+			mainOnly.bossRes.content[0].text.includes("t-main"),
+			`前台必须列出主账本工单：${mainOnly.bossRes.content[0].text}`,
+		);
+		assert(
+			mainOnly.warnings.every((message) => !message.includes("assigned-tasks.json")),
+			`只主格式不得出现旧包诊断：${JSON.stringify(mainOnly.warnings)}`,
+		);
+
+		// ② 只旧包：一行有效 + 两行非法。旧包角色 = 容错：有效行可见、非法行入诊断，绝不整包报坏。
+		const legacyOnly = await readLedgerOnBothSides("roles-legacy-only", {
+			assignedText: `${JSON.stringify(
+				{
+					version: 1,
+					tasks: [
+						{ taskId: "t-legacy-ok", target: "w1", state: "active", text: "旧包有效工单" },
+						{ taskId: "t-bad-target", state: "active", text: "旧包缺 target" },
+						{ taskId: "t-bad-state", target: "w1", state: "donee", text: "旧包坏 state" },
+					],
+				},
+				null,
+				2,
+			)}\n`,
+		});
+		assert(
+			!legacyOnly.rackText.startsWith(legacyOnly.prefix),
+			`旧包记录级非法不得整包报坏：${legacyOnly.rackText}`,
+		);
+		assert(
+			legacyOnly.rackText.includes("- t-legacy-ok [active]"),
+			`旧包有效行必须两侧可见（rack）：${legacyOnly.rackText}`,
+		);
+		assert(
+			legacyOnly.rackText.includes("[LEDGER DIAGNOSTICS]") &&
+				legacyOnly.rackText.includes("未能完整合并") &&
+				legacyOnly.rackText.includes("2 条记录非法") &&
+				legacyOnly.rackText.includes("t-bad-target") &&
+				legacyOnly.rackText.includes("t-bad-state"),
+			`rack 侧旧包诊断必须一条点名两条非法行：${legacyOnly.rackText}`,
+		);
+		// 诊断只追加在末尾：有效工单必须排在诊断之前，不被遮住。
+		assert(
+			legacyOnly.rackText.indexOf("- t-legacy-ok") < legacyOnly.rackText.indexOf("[LEDGER DIAGNOSTICS]"),
+			`旧包诊断不得遮住有效工单：${legacyOnly.rackText}`,
+		);
+		assert(legacyOnly.bossRes.isError !== true, `旧包非法行不得让前台 get_task 失败：${JSON.stringify(legacyOnly.bossRes)}`);
+		assert(
+			legacyOnly.bossRes.content[0].text.includes("t-legacy-ok"),
+			`旧包有效行必须两侧可见（前台）：${legacyOnly.bossRes.content[0].text}`,
+		);
+		const legacyFaults = legacyOnly.warnings.filter((message) => message.includes("assigned-tasks.json"));
+		assert(
+			legacyFaults.length === 1 &&
+				legacyFaults[0].includes("未能完整合并") &&
+				legacyFaults[0].includes("t-bad-target") &&
+				legacyFaults[0].includes("t-bad-state"),
+			`前台对旧包非法行必须点名且只告警一次（去重）：${JSON.stringify(legacyOnly.warnings)}`,
+		);
+
+		// ③ 两者同存：主账本 v2 是真相源（不被旧包覆盖），旧包独有的有效行仍补位可见，非法行仍只进诊断。
+		const both = await readLedgerOnBothSides("roles-both", {
+			tasksText: `${JSON.stringify(
+				{
+					version: 2,
+					tasks: [{ taskId: "t-main", target: "w1", state: "active", text: "主账本正文（真相源）" }],
+				},
+				null,
+				2,
+			)}\n`,
+			assignedText: `${JSON.stringify(
+				{
+					version: 1,
+					tasks: [
+						{ taskId: "t-main", target: "w1", state: "active", text: "旧包残留正文" },
+						{ taskId: "t-legacy-only", target: "w1", state: "active", text: "旧包独有工单" },
+						{ taskId: "t-bad-target", state: "active", text: "旧包缺 target" },
+					],
+				},
+				null,
+				2,
+			)}\n`,
+		});
+		assert(!both.rackText.startsWith(both.prefix), `两者同存 rack 侧不得报坏：${both.rackText}`);
+		assert(both.rackText.includes("- t-main [active]"), `两者同存 rack 侧必须列出主账本工单：${both.rackText}`);
+		assert(both.rackText.includes("- t-legacy-only [active]"), `两者同存 rack 侧必须列出旧包独有工单：${both.rackText}`);
+		assert(
+			both.rackText.includes("未能完整合并") && both.rackText.includes("t-bad-target"),
+			`两者同存 rack 侧仍须给旧包非法行诊断：${both.rackText}`,
+		);
+		assert(both.bossRes.isError !== true, `两者同存前台 get_task 不得失败：${JSON.stringify(both.bossRes)}`);
+		assert(
+			both.bossRes.content[0].text.includes("t-main") && both.bossRes.content[0].text.includes("t-legacy-only"),
+			`两者同存前台必须同时列出主账本与旧包独有工单：${both.bossRes.content[0].text}`,
+		);
+		const bothFaults = both.warnings.filter((message) => message.includes("assigned-tasks.json"));
+		assert(
+			bothFaults.length === 1 && bothFaults[0].includes("t-bad-target"),
+			`两者同存前台仍须对旧包非法行告警一次：${JSON.stringify(both.warnings)}`,
+		);
+		// 旧包独有行必须在两侧回执内（v2 真相源的覆盖优先级由 E7/E8 的写盘用例保证，这里只锁读取可见性）。
+		assert(both.rackText.includes("t-legacy-only"), `旧包独有行必须在 rack 回执内：${both.rackText}`);
+	},
+);
+
+await check(
 	"task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空闲、热态标旧快照、曾读空不误报冷启动、修复后退回正常块且 get_task 仍可辨认",
 	async () => {
 		const fixture = freshProject("ledger-corrupt-hint");
@@ -8718,5 +8839,29 @@ await check(
 			await rc.stopAndWait();
 			rc.stop();
 		}
+	},
+);
+
+await check(
+	"task-ledger-persist/F7-主账本坏 + 旧包有效：仍以主账本为准整份报坏（旧包容错不得掩盖主格式损坏）",
+	async () => {
+		const side = await readLedgerOnBothSides("roles-broken-main", {
+			tasksText: `{ "version": 2, "tasks": [ { "taskId": "t-main", "target": "w1", } ] }\n`,
+			assignedText: `${JSON.stringify(
+				{ version: 1, tasks: [{ taskId: "t-legacy-ok", target: "w1", state: "active", text: "旧包有效工单" }] },
+				null,
+				2,
+			)}\n`,
+		});
+		// 主账本坏 JSON → 两侧都必须整份报坏并点名原因；旧包有效行不得把损坏盖成「可用」。
+		assert(
+			side.warnings.some((message) => message.includes("任务账本损坏") && message.includes("JSON 解析失败")),
+			`前台必须报主账本坏 JSON：${JSON.stringify(side.warnings)}`,
+		);
+		assert(side.bossRes.isError === true, `前台 boss get_task 必须标失败：${JSON.stringify(side.bossRes)}`);
+		assert(
+			side.rackText.startsWith(side.prefix) && side.rackText.includes("JSON 解析失败"),
+			`rack 侧必须对主账本坏 JSON 整份报坏：${side.rackText}`,
+		);
 	},
 );
