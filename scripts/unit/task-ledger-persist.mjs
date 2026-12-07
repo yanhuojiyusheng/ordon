@@ -9312,3 +9312,87 @@ await check(
 		await stopSnapshotFront(front5);
 	},
 );
+
+// ---------------------------------------------------------------- G1-G3：v1 主快照 tasks.json 的 state 口径（与 v2 主账本、旧包两种来源分开断言）
+
+/** 按 v1 旧运行快照格式铺现场（无 `assigned-tasks.json`：只考验主快照，不与旧包场景混淆）。 */
+function snapshotV1Ledger(tasks) {
+	return `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`;
+}
+
+await check(
+	"task-ledger-persist/G1-v1 主快照带合法 state（active/queued/pending_review）：两侧必须同口径照旧保留，不得被归一成 active",
+	async () => {
+		const side = await readLedgerOnBothSides("v1-legal-states", {
+			tasksText: snapshotV1Ledger([
+				{ taskId: "t-v1-active", target: "w1", state: "active", text: "在跑" },
+				{ taskId: "t-v1-queued", target: "w1", state: "queued", text: "排队" },
+				{ taskId: "t-v1-review", target: "w1", state: "pending_review", text: "待验收" },
+			]),
+		});
+		assert(!side.rackText.startsWith(side.prefix), `G1 v1 合法 state 不得报坏：${side.rackText}`);
+		assert(side.rackText.includes("- t-v1-queued [queued]"), `G1 rack 必须照旧保留 queued：${side.rackText}`);
+		assert(side.rackText.includes("- t-v1-review [pending_review]"), `G1 rack 必须照旧保留 pending_review：${side.rackText}`);
+		assert(
+			side.warnings.every((message) => !message.includes("tasks.json")),
+			`G1 合法 v1 快照不得有诊断告警：${JSON.stringify(side.warnings)}`,
+		);
+		assert(side.warnings.length === 0, `G1 合法 v1 快照不得有告警：${JSON.stringify(side.warnings)}`);
+		// 前台：v1 快照的 queued / pending_review 必须与 rack 同口径出现（不得被 lift 成 active）。
+		assert(
+			side.bossRes.content[0].text.includes("t-v1-queued") && side.bossRes.content[0].text.includes("[queued]"),
+			`G1 前台必须照旧保留 queued：[${side.bossRes.content[0].text}]`,
+		);
+		assert(
+			side.bossRes.content[0].text.includes("t-v1-review") && side.bossRes.content[0].text.includes("[pending_review]"),
+			`G1 前台必须照旧保留 pending_review：[${side.bossRes.content[0].text}]`,
+		);
+		assert(side.bossRes.isError !== true, `G1 前台不得报坏：${JSON.stringify(side.bossRes)}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/G2-v1 主快照单条 state 非法：按迁移兼容逐行容错（跳过该行 + 一次诊断），不得整份报坏、不得把该行当 active",
+	async () => {
+		const side = await readLedgerOnBothSides("v1-bad-state", {
+			tasksText: snapshotV1Ledger([
+				{ taskId: "t-v1-good", target: "w1", state: "active", text: "好的行" },
+				{ taskId: "t-v1-bad", target: "w1", state: "donee", text: "手改坏状态" },
+				{ taskId: "t-v1-num", target: "w1", state: 3, text: "状态写成数字" },
+			]),
+		});
+		assert(!side.rackText.startsWith(side.prefix), `G2 v1 单条非法 state 不得整份报坏：${side.rackText}`);
+		assert(side.rackText.includes("- t-v1-good [active]"), `G2 rack 必须照常列出合法行：${side.rackText}`);
+		assert(!side.rackText.includes("- t-v1-bad ["), `G2 rack 不得把非法 state 行当 active 列出：${side.rackText}`);
+		assert(!side.rackText.includes("- t-v1-num ["), `G2 rack 不得把非字符串 state 行列出：${side.rackText}`);
+		assert(
+			side.rackText.includes("2 条记录") && side.rackText.includes("t-v1-bad") && side.rackText.includes("t-v1-num"),
+			`G2 rack 诊断必须一条点名两条非法行：${side.rackText}`,
+		);
+		const faults = side.warnings.filter((message) => message.includes("tasks.json"));
+		assert(
+			faults.length === 1 && faults[0].includes("t-v1-bad") && faults[0].includes("t-v1-num"),
+			`G2 前台必须点名两条非法行且只告警一次：${JSON.stringify(side.warnings)}`,
+		);
+		assert(side.bossRes.isError !== true, `G2 前台不得整份报坏：${JSON.stringify(side.bossRes)}`);
+		assert(side.bossRes.content[0].text.includes("t-v1-good"), `G2 前台必须列出合法行：${side.bossRes.content[0].text}`);
+		assert(
+			!side.bossRes.content[0].text.includes("t-v1-bad") && !side.bossRes.content[0].text.includes("t-v1-num"),
+			`G2 前台不得列出非法 state 行：${side.bossRes.content[0].text}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/G3-v1 主快照缺省 state：两侧都归一为 active 且可见",
+	async () => {
+		const side = await readLedgerOnBothSides("v1-missing-state", {
+			tasksText: snapshotV1Ledger([{ taskId: "t-v1-nostate", target: "w1", text: "旧快照没有 state" }]),
+		});
+		assert(!side.rackText.startsWith(side.prefix), `G3 v1 缺省 state 不得报坏：${side.rackText}`);
+		assert(side.rackText.includes("- t-v1-nostate [active]"), `G3 rack 必须归一为 active：${side.rackText}`);
+		assert(side.bossRes.isError !== true, `G3 前台不得报坏：${JSON.stringify(side.bossRes)}`);
+		assert(side.bossRes.content[0].text.includes("t-v1-nostate"), `G3 前台必须列出该行：${side.bossRes.content[0].text}`);
+		assert(side.warnings.length === 0, `G3 缺省 state 属兼容，不得告警：${JSON.stringify(side.warnings)}`);
+	},
+);
