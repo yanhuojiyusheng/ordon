@@ -1798,6 +1798,47 @@ await check(
 	},
 );
 
+await check(
+	"task-ledger-persist/H4-回调漏调 markDirty：内存与盘上仍必须一致，不得把幽灵改动当成功同步",
+	async () => {
+		const { TaskStore } = await load("workflow/task-store.js");
+		const fixture = freshProject("ledger-mutation-forgot-dirty");
+		const paths = stewardPaths(fixture.dir);
+		seedLedger(paths, [
+			{
+				taskId: "t-forgot-dirty",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "种子正文",
+				state: "pending_review",
+				createdAt: 1,
+			},
+		]);
+		const store = new TaskStore(paths, { retry: NO_RETRY });
+		store.load();
+		// 模拟人类失误：改了记录却忘记 markDirty（批量改多行时最容易漏最后一处）。
+		// `applied:true` 一旦是假的，调用方会拿着「已生效」的结论继续往下走。
+		const ghost = store.mutate((tasks) => {
+			const rec = tasks.get("t-forgot-dirty");
+			if (rec) rec.text = "改过的正文";
+			return "changed";
+		});
+		assert(
+			ghost.applied === true,
+			`真的改了记录时必须返回 applied:true：${JSON.stringify(ghost)}`,
+		);
+		assert(
+			readTaskLedger(paths).get("t-forgot-dirty")?.text === "改过的正文",
+			`漏调 markDirty 的改动也必须落盘（否则 applied:true 是幽灵）：盘上 ${JSON.stringify(readTaskLedger(paths).get("t-forgot-dirty")?.text)}`,
+		);
+		assert(
+			store.records.get("t-forgot-dirty")?.text === "改过的正文",
+			`内存不得停在旧值：${JSON.stringify(store.records.get("t-forgot-dirty")?.text)}`,
+		);
+	},
+);
+
 // ---------------------------------------------------------------- F. 只读夹具自检
 
 // ---------------------------------------------------------------- I4. stale done 未登记（四轮 / 五轮改造）

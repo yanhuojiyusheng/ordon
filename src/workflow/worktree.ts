@@ -1594,7 +1594,9 @@ export function mergeWorktree(
 	if (effectiveStrategy === "squash") {
 		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${record.branch}`]);
 		if (squashed.ok) {
-			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet"]).ok;
+			// 只看项目路径：主目录里预暂存的 `.pi/steward/*` 被 dirtyProjectFiles 排除在外，
+			// 若这里按全索引判「有没有暂存」，就会把用户没打算提交的状态文件一并卷进 squash 提交。
+			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]).ok;
 			if (!hasStaged) {
 				const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
 				if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
@@ -1611,7 +1613,7 @@ export function mergeWorktree(
 					ignoredOk: ignored.ok,
 				};
 			}
-			const committed = git(targetDir, ["commit", "-m", commitMessage]);
+			const committed = git(targetDir, ["commit", "--only", "-m", commitMessage, "--", ...PROJECT_PATHS]);
 			if (committed.ok) {
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 				return {

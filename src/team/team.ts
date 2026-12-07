@@ -82,13 +82,13 @@ export function writeTempFileKeepingMode(tmp: string, target: string, data: stri
 	}
 }
 
-/** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */
-export function writeJsonAtomic(path: string, value: unknown): void {
+/** 写文件：先写临时文件再 rename，避免读到半个文件；失败时不把 `*.tmp` 留在目录里。 */
+export function writeTextAtomic(path: string, data: string): void {
 	mkdirSync(dirname(path), { recursive: true });
 	const tmp = `${path}.${process.pid}.tmp`;
 	let wroteTmp = false;
 	try {
-		writeTempFileKeepingMode(tmp, path, `${JSON.stringify(value, null, 2)}\n`);
+		writeTempFileKeepingMode(tmp, path, data);
 		wroteTmp = true;
 		renameSync(tmp, path);
 	} catch (error) {
@@ -105,6 +105,11 @@ export function writeJsonAtomic(path: string, value: unknown): void {
 		}
 		throw error;
 	}
+}
+
+/** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */
+export function writeJsonAtomic(path: string, value: unknown): void {
+	writeTextAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -960,12 +965,9 @@ export function readBoard(paths: StewardPaths): string {
 
 /** 写共享黑板（boss 用）。 */
 export function writeBoard(paths: StewardPaths, content: string): string {
-	mkdirSync(paths.root, { recursive: true });
 	const file = boardFile(paths);
 	// 同目录临时文件 + rename：注入块每轮读黑板，直接截断写会让读者拿到半个文件。
-	const tmp = `${file}.${process.pid}.tmp`;
-	writeTempFileKeepingMode(tmp, file, content);
-	renameSync(tmp, file);
+	writeTextAtomic(file, content);
 	return file;
 }
 
@@ -982,11 +984,8 @@ export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, departm
 
 /** 原子写入部门级看板（对应部门部长用）。 */
 export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string, content: string): string {
-	mkdirSync(paths.boards, { recursive: true });
 	const file = departmentBoardFile(paths, department);
-	const tmp = `${file}.${process.pid}.tmp`;
-	writeTempFileKeepingMode(tmp, file, content);
-	renameSync(tmp, file);
+	writeTextAtomic(file, content);
 	return file;
 }
 
