@@ -5420,3 +5420,71 @@ await check("P1/P2 回归：换任释放旧部长/绑定新部长、升任返工
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1/P2 回归：settleAllWorktrees 释放常驻部长、失联部门目录 init 自解锁且 isolateFor 不回退根仓、并发 git 锁互斥与 detached HEAD 防护", async () => {
+	const wt = await load("workflow/worktree.js");
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-p1-p2-resilience");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "eng" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "eng" },
+		]);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const replies = [];
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		rt.delivery.replyToManager = async (_actor, text) => {
+			replies.push(text);
+		};
+		try {
+			// 1) 建立 eng 主分支并驻留 m1，随后手工删掉目录（模拟外力删除）
+			const dept = rt.ensureDepartmentWorktree("eng");
+			assert(dept.ok, dept.message);
+			await rt.bindMemberWorktree("m1", dept.record);
+			rmSync(dept.record.path, { recursive: true, force: true });
+
+			// 1a) isolateFor 遇失联部门目录（boss 直派）不得静默回退根主分支，必须显式抛错
+			let threwMissing = false;
+			try {
+				rt.worktrees.isolateFor("t-no-fallback", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "boss");
+			} catch (err) {
+				threwMissing = String(err.message).includes("失联");
+			}
+			assert(threwMissing, "部门工作树目录失联时 isolateFor 绝不能静默回退根主分支");
+
+			// 1b) 驻留部长 m1 自己调 worktree init：先释放指向失联路径的自身绑定，再自动重建成功（不自锁 ProjectBusyError）
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-reinit", generation: 1, action: "init" });
+			const rebuilt = rt.departmentWorktreeOf("eng");
+			assert(rebuilt && existsSync(rebuilt.path), `失联目录 init 应释放旧绑定并重建成功：${replies.at(-1)}`);
+
+			// 2) 并发 git 写入锁互斥：当 worktree-git-<slug>.sqlite 被独占持有时，syncWorktree 应报忙并拒绝并发 git merge
+			const gitLock = wt.worktreeGitLockFile(dir, rebuilt.taskId, paths.teamName);
+			const releaseExternalGit = wt.acquireWorktreeLock(gitLock, "exclusive");
+			try {
+				const busySync = rt.syncWorktree(rebuilt.taskId);
+				assert(!busySync.ok && busySync.message.includes("稍后再试"), `并发 git 写锁应拦截同时 sync：${busySync.message}`);
+			} finally {
+				releaseExternalGit();
+			}
+
+			// 3) settleAllWorktrees({ force: true }) 应先释放空闲常驻部长并清掉部门主分支（不报 ProjectBusyError）
+			const settledAll = await rt.settleAllWorktrees({ force: true });
+			assert(settledAll.ok && !rt.departmentWorktreeOf("eng"), `settleAllWorktrees 应释放驻留部长并清空工作树：${settledAll.message}`);
+
+			// 4) detached HEAD 时 requiresDepartmentIsolation 应返回 false（不再跳过 mainWriter 等待）
+			execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: dir });
+			assert(!rt.worktrees.requiresDepartmentIsolation("w1", rt.team, "m1"), "detached HEAD 且无部门工作树时 requiresDepartmentIsolation 必须返回 false");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

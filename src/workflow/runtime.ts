@@ -2525,6 +2525,22 @@ export class StewardRuntime {
 		return { ok: result.ok, dropped: result.dropped, failed: result.failed, message: result.message };
 	}
 
+	async settleAllWorktrees(options?: { force?: boolean }): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string }> {
+		const force = options?.force === true;
+		const result = await this.worktrees.settleAllWorktrees(
+			(taskId) => this.settleWorktree(taskId, "drop", { force }),
+			options,
+		);
+		for (const taskId of result.droppedIds) {
+			try {
+				removeFact(this.paths, taskId);
+			} catch {
+				// ignore
+			}
+		}
+		return { ok: result.ok, dropped: result.dropped, failed: result.failed, message: result.message };
+	}
+
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined {
 		this.reload();
 		this.tasks.reloadAssignedTasks();

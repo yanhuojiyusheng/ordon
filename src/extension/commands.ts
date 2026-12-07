@@ -689,7 +689,9 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		try {
 			if (target === current) {
 				if (force && artifacts.length > 0) {
-					const dropped = runtime.discardAllWorktrees({ force: true });
+					const dropped = runtime.settleAllWorktrees
+						? await runtime.settleAllWorktrees({ force: true })
+						: runtime.discardAllWorktrees({ force: true });
 					if (!dropped.ok) {
 						ctx.ui.notify(`强制清理隔离目录失败：${dropped.message}`, "error");
 						return;
@@ -771,7 +773,9 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			ctx.ui.notify("已取消", "info");
 			return;
 		}
-		const result = runtime.discardAllWorktrees({ force: true });
+		const result = runtime.settleAllWorktrees
+			? await runtime.settleAllWorktrees({ force: true })
+			: runtime.discardAllWorktrees({ force: true });
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}

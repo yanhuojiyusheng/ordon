@@ -277,6 +277,11 @@ export function worktreeLockFile(root: string, taskId: string, teamName: string 
 	return join(stewardPaths(root, teamName).locks, `worktree-${slug(taskId)}.sqlite`);
 }
 
+/** 对应工作树的短生命周期 Git 写入互斥锁（序列化跨进程并发 merge / sync，不与常驻成员的生命周期 shared 锁冲突）。 */
+export function worktreeGitLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
+	return join(stewardPaths(root, teamName).locks, `worktree-git-${slug(taskId)}.sqlite`);
+}
+
 const LOCK_SIDECAR_SUFFIXES = ["", "-journal", "-wal", "-shm"] as const;
 
 /**
@@ -405,7 +410,7 @@ export function pruneStaleWorktreeLocks(
 		if (seenLockDirs.has(locksDir) || !existsSync(locksDir)) continue;
 		seenLockDirs.add(locksDir);
 		for (const entry of readdirSync(locksDir).sort((a, b) => a.localeCompare(b))) {
-			const match = /^worktree-(.+)\.sqlite$/.exec(entry);
+			const match = /^worktree-(?:git-)?(.+)\.sqlite$/.exec(entry);
 			if (!match?.[1]) continue;
 			const lockSlug = match[1];
 			if (liveSlugs.has(lockSlug)) continue;

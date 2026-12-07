@@ -3088,6 +3088,14 @@ export class TaskController {
 					}
 				} else if (verdict.repo) {
 					// 只要是 git 仓库且写任务落入主目录（含 detached HEAD / git rebase 冲突态）：
+					// 0) 即使起跑前以为会走隔离（如 detached HEAD 退回主目录），也必须先等现有主目录写者退出；
+					while (active() && this.host.mainWriter) {
+						await this.host.mainWriter;
+					}
+					if (!active() || this.host.closing) {
+						this.host.worktrees.writers.delete(taskId);
+						return undefined;
+					}
 					// 1) 必须先拦截任何未完成的 merge/rebase/am/cherry-pick/revert 冲突现场；
 					// 2) 登记 mainWriter 互斥位，防止 detached HEAD 或主目录单写与后续合并/写者并发互踩。
 					// （非 git 目录无 worktree 隔离机制，保持直接并行回退主目录，避免多写者死锁。）

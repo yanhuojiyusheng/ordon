@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { upOf } from "../prompts/roles.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy } from "../rack/rack-protocol.js";
@@ -861,6 +862,17 @@ export class DeliveryController {
 		}
 		const dept = sender.department;
 		if (event.action === "init") {
+			const existingDeptWt = this.host.departmentWorktreeOf(dept);
+			if (existingDeptWt && !existsSync(existingDeptWt.path)) {
+				const staleWarn = await this.host.releaseWorktreeHolders(existingDeptWt.taskId);
+				if (staleWarn) {
+					await this.replyToManager(
+						actor,
+						`部门「${dept}」主分支目录已失联，释放旧目录占用失败（若当前会话正在运行请先结束本轮后重试 worktree init）：${staleWarn}`,
+					);
+					return;
+				}
+			}
 			const ensured = this.host.ensureDepartmentWorktree(dept, { owner: actor.name });
 			if (ensured.ok) {
 				const bindWarn = await this.host.bindMemberWorktree(actor.name, ensured.record);

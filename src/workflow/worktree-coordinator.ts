@@ -9,6 +9,7 @@ import type { TaskStore } from "./task-store.js";
 import {
 	acquireWorktreeLock,
 	createWorktree,
+	currentBranch,
 	departmentWorktreeId,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
@@ -29,6 +30,7 @@ import {
 	shouldIsolateTask,
 	shouldKeepWorktree,
 	syncWorktree,
+	worktreeGitLockFile,
 	worktreeLockFile,
 	type WorktreeRecord,
 } from "./worktree.js";
@@ -120,9 +122,16 @@ export class WorktreeCoordinator {
 			if (!existing && ownerDept) {
 				deptBase = this.departmentWorktreeOf(ownerDept);
 				const deptLead = departmentBy(team, ownerDept)?.manager;
-				if (!deptBase && assigner && assigner !== "boss" && assigner === deptLead) {
+				if ((!deptBase || !existsSync(deptBase.path)) && assigner && assigner !== "boss" && assigner === deptLead) {
 					const ensured = this.ensureDepartmentWorktree(ownerDept, team, { owner: deptLead });
-					if (ensured.ok) deptBase = ensured.record;
+					if (!ensured.ok) {
+						throw new Error(ensured.message);
+					}
+					deptBase = ensured.record;
+				} else if (deptBase && !existsSync(deptBase.path)) {
+					throw new Error(
+						`部门「${ownerDept}」主分支工作树目录已失联（${deptBase.path}），拒绝静默回退根主分支切出任务 ${taskId}；请先恢复或清理失联的部门主分支记录。`,
+					);
 				}
 			}
 			const useDeptBase = Boolean(deptBase && existsSync(deptBase.path));
@@ -245,9 +254,11 @@ export class WorktreeCoordinator {
 		const member = team.members[target];
 		if (member?.role !== "worker") return false;
 		const dept = member.department?.trim();
-		if (!dept || !repoRoot(this.cwd)) return false;
+		const repo = dept ? repoRoot(this.cwd) : undefined;
+		if (!dept || !repo) return false;
 		const record = this.departmentWorktreeOf(dept);
-		if (record && existsSync(record.path)) return true;
+		if (record && existsSync(record.path)) return Boolean(currentBranch(record.path));
+		if (!currentBranch(repo)) return false;
 		const lead = departmentBy(team, dept)?.manager;
 		return Boolean(assigner && assigner !== "boss" && assigner === lead);
 	}
@@ -547,10 +558,14 @@ export class WorktreeCoordinator {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `未找到工作树：${taskId}` };
 		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
+		const gitLockPath = worktreeGitLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
+		let releaseGit: (() => void) | undefined;
 		try {
-			// 用 shared 锁与 boss 的 exclusive merge/drop 互斥，同时允许当前运行在部门工作树内的部长发起自身 sync。
+			// 用 shared 锁与 boss 的 exclusive merge/drop 互斥，同时允许当前运行在部门工作树内的部长发起自身 sync；
+			// 再加短生命周期 exclusive git 写锁，防止跨进程同时对该部门工作树执行 merge 与 sync。
 			release = acquireWorktreeLock(lockPath, "shared");
+			releaseGit = acquireWorktreeLock(gitLockPath, "exclusive");
 			const current = this.worktreeOf(taskId);
 			if (!current || current.path !== record.path) {
 				return { ok: false, message: `工作树 ${taskId} 记录已变化，请刷新后重试。` };
@@ -577,10 +592,11 @@ export class WorktreeCoordinator {
 			};
 		} catch (error) {
 			const message = error instanceof ProjectBusyError
-				? `工作树 ${taskId} 正在被验收合并或清理，稍后再试。`
+				? `工作树 ${taskId} 正在被验收合并、同步或清理，稍后再试。`
 				: (error as Error).message;
 			return { ok: false, message };
 		} finally {
+			releaseGit?.();
 			release?.();
 		}
 	}
@@ -657,21 +673,26 @@ export class WorktreeCoordinator {
 			// - 与上级/另一进程对目标工作树的 exclusive merge/drop/prune 互斥，防止合到一半目标被删除。
 			const targetRecord = this.targetWorktreeFor(record, options.targetDir);
 			let releaseTarget: (() => void) | undefined;
+			let releaseTargetGit: (() => void) | undefined;
 			if (targetRecord && targetRecord.taskId !== record.taskId) {
 				const targetLockPath = worktreeLockFile(targetRecord.stateRoot ?? this.cwd, targetRecord.taskId, this.paths.teamName);
+				const targetGitLockPath = worktreeGitLockFile(targetRecord.stateRoot ?? this.cwd, targetRecord.taskId, this.paths.teamName);
 				try {
 					releaseTarget = acquireWorktreeLock(targetLockPath, "shared");
+					releaseTargetGit = acquireWorktreeLock(targetGitLockPath, "exclusive");
 				} catch (error) {
+					releaseTarget?.();
 					if (error instanceof ProjectBusyError) {
 						return {
 							ok: false,
-							message: `合并目标工作树 ${targetRecord.taskId} 正在被验收合并或清理，稍后再试。`,
+							message: `合并目标工作树 ${targetRecord.taskId} 正在被验收合并、同步或清理，稍后再试。`,
 						};
 					}
 					throw error;
 				}
 				const liveTarget = this.worktreeOf(targetRecord.taskId);
 				if (!liveTarget || liveTarget.path !== targetRecord.path) {
+					releaseTargetGit();
 					releaseTarget();
 					return {
 						ok: false,
@@ -708,6 +729,7 @@ export class WorktreeCoordinator {
 						: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
 				};
 			} finally {
+				releaseTargetGit?.();
 				releaseTarget?.();
 			}
 		});
@@ -745,6 +767,51 @@ export class WorktreeCoordinator {
 		const failed: string[] = [];
 		for (const record of records) {
 			const res = this.discardWorktree(record.taskId, options);
+			if (res.ok) droppedIds.push(record.taskId);
+			else failed.push(`${record.taskId}：${res.message}`);
+		}
+		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName) : 0;
+		if (options.force) {
+			pruneStaleWorktreeLocks(this.cwd, {
+				activeTaskIds: new Set(readTasks(this.paths).map((task) => task.taskId)),
+				teamName: this.paths.teamName,
+			});
+		}
+		const dropped = droppedIds.length + pruned;
+		if (failed.length > 0) {
+			return {
+				ok: false,
+				dropped,
+				droppedIds,
+				failed,
+				message: `已丢弃 ${dropped} 项，但仍有 ${failed.length} 项清理失败：\n${failed.join("\n")}`,
+			};
+		}
+		return {
+			ok: true,
+			dropped,
+			droppedIds,
+			failed,
+			message: dropped > 0 ? `已批量丢弃 ${dropped} 项隔离目录/索引及临时分支` : "没有待清理的隔离目录",
+		};
+	}
+
+	/** 异步批量丢弃全部隔离目录（由深到浅，先释放空闲常驻部长绑定再清理，避免部门主分支撞 ProjectBusyError）。 */
+	async settleAllWorktrees(
+		dropOne: (taskId: string) => Promise<{ ok: boolean; message: string }>,
+		options: { force?: boolean } = {},
+	): Promise<{
+		ok: boolean;
+		dropped: number;
+		droppedIds: string[];
+		failed: string[];
+		message: string;
+	}> {
+		const records = deepestFirst(this.worktreeList());
+		const droppedIds: string[] = [];
+		const failed: string[] = [];
+		for (const record of records) {
+			const res = await dropOne(record.taskId);
 			if (res.ok) droppedIds.push(record.taskId);
 			else failed.push(`${record.taskId}：${res.message}`);
 		}
