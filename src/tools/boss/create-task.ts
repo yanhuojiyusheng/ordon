@@ -48,6 +48,7 @@ export function createCreateTaskTool(
 	return {
 		name: "create_task",
 		label: "Create Task",
+		exposure: "model-only",
 		description:
 			"创建任务（生成 taskId 写入 [TASKS]）：实质需求先传 target=\"boss\" 建根任务（闲聊无需建单）；拆子任务传成员名或代号。goal 只写核心目标，其余选填。",
 		promptSnippet: "传 target=\"boss\" 建根任务，或传成员名/代号下派子任务（验收后用 finish_task 结单）。",

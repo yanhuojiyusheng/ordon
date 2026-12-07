@@ -16,6 +16,7 @@ export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 	return {
 		name: "note",
 		label: "Note",
+		exposure: "model-only",
 		description:
 			"向成员的交接笔记 .pi/steward/notes/<name>.md 写入背景或交接要点（默认 mode=\"append\" 带署名追加，传 mode=\"replace\" 可整份覆写），对方下次接任务时自动可见。",
 		parameters,

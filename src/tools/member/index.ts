@@ -23,7 +23,7 @@ export function createMemberTools(
 	emit: EmitMemberEvent,
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
 	readTasks: (taskId?: string) => string = () => "暂时无未结单任务。",
-	listOwnOpenTasks: () => MemberActiveTaskRef[] = () => [],
+	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
 ) {
 	return [
@@ -32,7 +32,7 @@ export function createMemberTools(
 		...(tools.includes("rework_task") ? [createMemberReworkTaskTool(generation, emit)] : []),
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit)] : []),
-		...(tools.includes("plan") ? [createMemberPlanTool(generation, listOwnOpenTasks, emit, role)] : []),
+		...(tools.includes("plan") ? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role)] : []),
 		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit)] : []),
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit)] : []),
@@ -41,6 +41,6 @@ export function createMemberTools(
 		...(tools.includes("note") ? [createNoteTool(generation, emit)] : []),
 		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
-		...(tools.includes("report") ? [createReportTool(generation, role, department, emit, parentDepartment)] : []),
+		...(tools.includes("report") ? [createReportTool(generation, role, department, emit, parentDepartment, listOwnOpenTasks)] : []),
 	];
 }

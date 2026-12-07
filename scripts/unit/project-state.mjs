@@ -129,9 +129,10 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 	registerBossTools({ registerTool: (tool) => bossTools.set(tool.name, tool) }, () => {}, () => {}, () => {});
 	const expectedBossModelOnly = new Set([
 		"wait", "pause", "resume", "hire", "fire", "dept", "worktree",
+		"create_task", "board", "note",
 		"update_task", "rework_task", "finish_task", "plan", "talk",
 	]);
-	const expectedBossOpen = new Set(["get_task", "create_task", "note", "board"]);
+	const expectedBossOpen = new Set(["get_task"]);
 	for (const [name, tool] of bossTools) {
 		if (expectedBossModelOnly.has(name)) {
 			assert(tool.exposure === "model-only", `boss 工具 ${name} 必须标为 model-only`);
@@ -140,6 +141,10 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 			assert(tool.exposure !== "model-only", `boss 工具 ${name} 不应标为 model-only`);
 		}
 	}
+	assert(
+		bossTools.get("get_task").description.includes("tools.getTask"),
+		"boss get_task 描述应说明 codemode 驼峰调用名 tools.getTask",
+	);
 	const bossPlanTool = bossTools.get("plan");
 	assert("taskId" in bossPlanTool.parameters.properties, "boss plan 应开放可选 taskId 以支持多根任务");
 
@@ -147,9 +152,10 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 	const memberTools = new Map(memberToolsList.map((t) => [t.name, t]));
 	const expectedMemberModelOnly = new Set([
 		"wait", "hire", "fire", "dept", "worktree",
+		"create_task", "board", "note",
 		"update_task", "rework_task", "finish_task", "plan", "talk", "report",
 	]);
-	const expectedMemberOpen = new Set(["get_task", "create_task", "note", "board"]);
+	const expectedMemberOpen = new Set(["get_task"]);
 	for (const [name, tool] of memberTools) {
 		if (expectedMemberModelOnly.has(name)) {
 			assert(tool.exposure === "model-only", `member 工具 ${name} 必须标为 model-only`);
@@ -158,6 +164,10 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 			assert(tool.exposure !== "model-only", `member 工具 ${name} 不应标为 model-only`);
 		}
 	}
+	assert(
+		memberTools.get("get_task").description.includes("tools.getTask"),
+		"member get_task 描述应说明 codemode 驼峰调用名 tools.getTask",
+	);
 
 	const workerPlanTool = createMemberPlanTool(1, () => [], () => true, "worker");
 	assert(workerPlanTool.exposure === "model-only", "member plan 应标为 model-only");

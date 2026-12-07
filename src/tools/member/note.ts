@@ -11,6 +11,7 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "note",
 		label: "Note",
+		exposure: "model-only",
 		description: "向本部门直属成员、直属子部门部长或同父级兄弟部长追加交接笔记（带署名追加），对方下次接任务时自动可见。",
 		parameters,
 		async execute(_id, params) {

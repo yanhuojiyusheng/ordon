@@ -5919,3 +5919,57 @@ await check(
 		}
 	},
 );
+
+await check("report(kind=done) 自动绑定单活跃 taskId：单 active 自动补齐进 pending_review，0 条或多条并行未结单明确拒绝", async () => {
+	const { createMemberTools } = await load("tools/member/index.js");
+	const emitted = [];
+	let openTasks = [];
+	const [reportTool] = createMemberTools(
+		["report"],
+		1,
+		"worker",
+		"修复部",
+		(ev) => {
+			emitted.push(ev);
+			return true;
+		},
+		() => {},
+		undefined,
+		() => openTasks,
+	);
+
+	// 1) 0 条未结单任务时省略 taskId 交卷 done 必须拒绝，不发出无主的 done 事件；progress/blocker 仍可无 taskId 发送
+	const zeroDone = await reportTool.execute("r-zero", { kind: "done", text: "没有工单却交卷" });
+	assert(zeroDone.isError === true && emitted.length === 0, `0 条未结单任务省略 taskId 的 done 应拒绝：${JSON.stringify(zeroDone)}`);
+	const zeroProgress = await reportTool.execute("r-prog", { kind: "progress", text: "普通询问的进展说明" });
+	assert(!zeroProgress.isError && emitted.length === 1 && emitted[0].taskId === undefined, "progress 无 taskId 不受影响");
+
+	// 2) 恰好 1 条 active 工单（即使另有 1 条 queued 排队单）时省略 taskId 自动补全该 active taskId
+	openTasks = [
+		{ taskId: "t-sole-active", state: "active" },
+		{ taskId: "t-queued-next", state: "queued" },
+	];
+	const autoBound = await reportTool.execute("r-auto", { kind: "done", text: "结论：已完成修复并通过验证" });
+	assert(
+		!autoBound.isError &&
+			autoBound.details?.taskId === "t-sole-active" &&
+			emitted.at(-1)?.taskId === "t-sole-active",
+		`单 active 工单省略 taskId 时必须自动绑定 t-sole-active：${JSON.stringify({ autoBound, last: emitted.at(-1) })}`,
+	);
+
+	// 3) 同时有 >=2 条并行 active 工单时省略 taskId 必须拒绝并列出候选编号
+	openTasks = [
+		{ taskId: "t-par-1", state: "active" },
+		{ taskId: "t-par-2", state: "active" },
+	];
+	const prevCount = emitted.length;
+	const multiDone = await reportTool.execute("r-multi", { kind: "done", text: "并行交卷漏传 taskId" });
+	const multiText = multiDone.content?.[0]?.text ?? "";
+	assert(
+		multiDone.isError === true &&
+			emitted.length === prevCount &&
+			multiText.includes("t-par-1") &&
+			multiText.includes("t-par-2"),
+		`多条并行 active 工单省略 taskId 应拒绝并列出候选：${JSON.stringify(multiDone)}`,
+	);
+});

@@ -39,6 +39,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "create_task",
 		label: "Create Task",
+		exposure: "model-only",
 		description:
 			"给本部门直属成员、直属子部门部长或同父级兄弟部长创建任务（生成 taskId 写入对方 [TASKS]）。禁派给 boss 或越级外部门普通成员。",
 		promptSnippet: "给本部门成员、直属子部长或兄弟部长创建任务（goal 必填），验收后用 finish_task 结单。",

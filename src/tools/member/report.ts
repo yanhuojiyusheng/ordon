@@ -1,5 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { MemberActiveTaskRef } from "./plan.ts";
 import { refused, type EmitMemberEvent } from "./request.ts";
 
 type ReportDetails =
@@ -12,7 +13,7 @@ const parameters = Type.Object({
 		description:
 			"要汇报的内容（markdown；done 交卷控制在 300 字内，只按角色模板写结论、改动文件/风险、验证命令与结果、未决假设，禁贴原始日志、完整 diff 或无关统计；progress 用 1-2 句写里程碑）",
 	}),
-	taskId: Type.Optional(Type.String({ description: "关联的任务编号（来自你状态块的 [TASKS]）；填了会精准路由给该任务的派活人（如某部门部长或 boss）" })),
+	taskId: Type.Optional(Type.String({ description: "关联的任务编号（来自你状态块的 [TASKS]；名下仅有 1 条活跃工单时 done 交卷会自动绑定，有多条并行工单时必须显式传入）" })),
 	kind: Type.Enum(["progress", "blocker", "done"], {
 		description:
 			"[必填] 汇报类型：done 表示该 taskId 已完成、提请上级验收并调 finish_task 结单；progress 表示长任务途中的阶段进展；blocker 表示发现的阻断问题或需上级介入的异常。",
@@ -97,6 +98,7 @@ export function createReportTool(
 	departmentOrEmit: string | undefined | EmitMemberEvent,
 	maybeEmit?: EmitMemberEvent,
 	parentDepartment?: string,
+	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 ) {
 	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
 	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : maybeEmit!;
@@ -115,12 +117,29 @@ export function createReportTool(
 		async execute(_id, params) {
 			const text = String(params.text ?? "").trim();
 			if (!text) return refused("report 的 text 不能为空");
-			const taskId = params.taskId?.trim() || undefined;
+			let taskId = params.taskId?.trim() || undefined;
 			const rawKind = params.kind;
 			if (rawKind !== "progress" && rawKind !== "blocker" && rawKind !== "done") {
 				return refused('report 必须显式指定 kind（"done" 交卷验收 / "progress" 阶段进展 / "blocker" 问题阻断），不再默认 blocker。');
 			}
 			const reportKind = rawKind;
+			if (reportKind === "done" && !taskId && listOwnOpenTasks) {
+				const allOpen = listOwnOpenTasks().filter((t) => Boolean(t.taskId?.trim()));
+				const active = allOpen.filter((t) => (t.state ?? "active") === "active");
+				const runnable = allOpen.filter((t) => t.state === undefined || t.state === "active" || t.state === "queued");
+				const candidates = active.length > 0 ? active : runnable.length > 0 ? runnable : allOpen;
+				if (candidates.length === 1) {
+					taskId = candidates[0]!.taskId.trim();
+				} else if (candidates.length === 0) {
+					return refused(
+						'你当前没有待交卷的未结单工单，不能省略 taskId 调 report(kind="done")；若仅是回复上级 talk 询问请直接回复或改用 kind="progress"/"blocker"，若是正式工单交卷请显式传 taskId。',
+					);
+				} else {
+					return refused(
+						`你当前有 ${candidates.length} 条未结单任务（${candidates.map((t) => t.taskId).join("、")}），交卷 kind="done" 时必须显式传入 taskId。`,
+					);
+				}
+			}
 			const wantsBoss = params.to === "boss";
 			const severity = params.severity === "critical" ? "critical" : "normal";
 			const reason = params.reason?.trim() || undefined;
