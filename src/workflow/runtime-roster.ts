@@ -42,6 +42,7 @@ import {
 	RECALL_WINDOW_MS,
 	recallsOf,
 	loadTeam,
+	removeDepartmentBoard,
 	restoreMember,
 	reviveDepartment,
 	saveTeam,
@@ -1735,6 +1736,7 @@ export class RosterController {
 				this.flushArchives(archives),
 				note || "部门解散，成员整批暂离",
 			);
+			removeDepartmentBoard(this.host.paths, department);
 			const postCommitWarnings: string[] = [];
 			if (manager) {
 				try {

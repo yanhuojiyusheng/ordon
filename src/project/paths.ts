@@ -93,8 +93,10 @@ export interface StewardPaths {
 	plan: string;
 	/** 未确认的草案正文（`/steward plan` 与审批框的「看全文」都读它）。 */
 	planDraft: string;
-	/** 共享黑板：boss 写目标/约束/进度，成员只读 */
+	/** 根共享黑板：boss 写全局目标/约束/基线 */
 	board: string;
+	/** 部门级共享看板目录（`.pi/steward/boards/<dept>.md`） */
+	boards: string;
 	/** 已完成任务自动共享的紧凑事实（同任务内跨成员只读可见） */
 	facts: string;
 	/** 运行记录日志目录（`.pi/steward/logs/`） */
@@ -247,6 +249,7 @@ export function stewardPaths(root: string, teamName?: string): StewardPaths {
 		plan: join(base, "plan.md"),
 		planDraft: join(base, "plan.draft.md"),
 		board: join(base, "board.md"),
+		boards: join(base, "boards"),
 		facts: join(base, "facts.json"),
 		logs: join(base, "logs"),
 		metrics: join(base, "logs", "metrics.jsonl"),
@@ -568,6 +571,26 @@ export function taskBodyHint(paths: Pick<StewardPaths, "root">, taskId: string):
 /** 角色 prompt 路径。 */
 export function agentFile(paths: StewardPaths, name: string): string {
 	return join(paths.agents, `${name}.md`);
+}
+
+/**
+ * 部门级看板文件路径（`.pi/steward/boards/<dept>.md`）。
+ * 保留中文等可读字符，仅对 `%` 与跨平台非法路径字符做可逆百分号编码，杜绝路径穿越与碰撞。
+ */
+export function departmentBoardFile(paths: Pick<StewardPaths, "boards">, department: string): string {
+	const name = department.trim();
+	if (!name) throw new Error("invalid department name: empty");
+	let encoded = name.replace(/[%/\\:*?"<>|\x00-\x1f]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+	if (encoded === "." || encoded === "..") {
+		encoded = encoded.replace(/\./g, "%2E");
+	} else {
+		if (encoded.startsWith(".")) encoded = `%2E${encoded.slice(1)}`;
+		if (encoded.endsWith(".") || encoded.endsWith(" ")) {
+			const last = encoded.charCodeAt(encoded.length - 1).toString(16).toUpperCase().padStart(2, "0");
+			encoded = `${encoded.slice(0, -1)}%${last}`;
+		}
+	}
+	return join(paths.boards, `${encoded}.md`);
 }
 
 /** 团队暂停态持久化文件路径（`.pi/steward/.../pause-state.json`）。 */

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -12,9 +12,9 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
-import { alignDepartments, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
+import { alignDepartments, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
-import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, saveTeam, saveTeamNow, writeBoard, writeJsonAtomic } from "../team/team.js";
+import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
 	ZERO_COST,
 	ZERO_USAGE,
@@ -2120,7 +2120,29 @@ export class StewardRuntime {
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
 		const member = this.team.members[name];
 		if (!member) return null;
-		const board = this.readBoard();
+		const dept = departmentOf(member);
+		let board: string;
+		let boardPath: string;
+		let parentBoard: string | undefined;
+		let parentBoardLabel: string | undefined;
+		let parentBoardPath: string | undefined;
+		if (!dept) {
+			board = this.readBoard();
+			boardPath = this.paths.board;
+		} else {
+			board = this.readDepartmentBoard(dept);
+			boardPath = departmentBoardFile(this.paths, dept);
+			const parentDept = parentOf(this.team, dept);
+			if (parentDept) {
+				parentBoard = this.readDepartmentBoard(parentDept);
+				parentBoardLabel = `上级「${parentDept}」看板`;
+				parentBoardPath = departmentBoardFile(this.paths, parentDept);
+			} else {
+				parentBoard = this.readBoard();
+				parentBoardLabel = "根看板";
+				parentBoardPath = this.paths.board;
+			}
+		}
 		const notes = this.readNotes(name);
 		let factsText = "";
 		try {
@@ -2175,6 +2197,8 @@ export class StewardRuntime {
 			bossState: this.bossLiveState,
 			paths: this.paths,
 			board,
+			boardPath,
+			...(parentBoard !== undefined ? { parentBoard, parentBoardLabel, parentBoardPath } : {}),
 			notes,
 			facts: factsText,
 			tasks,
@@ -2971,8 +2995,30 @@ export class StewardRuntime {
 
 	writeBoard(content: string): string {
 		const path = writeBoard(this.paths, content);
-		// 全局黑板变更归入成员 lazyScope，推送最新缓冲快照但不强制立刻重锚，避免打断在途成员缓存。
-		this.broadcastMemberContexts(false);
+		// 仅同步受根看板影响的成员（boss 直属成员 + 一级部门成员）；二级及以上子部门不直看根看板。
+		for (const member of Object.values(this.team.members)) {
+			const dept = departmentOf(member);
+			if (!dept || !parentOf(this.team, dept)) {
+				void this.syncMemberContext(member.name, false).catch(() => {});
+			}
+		}
+		this.options.onChange?.();
+		return path;
+	}
+
+	readDepartmentBoard(department: string): string {
+		return readDepartmentBoard(this.paths, department);
+	}
+
+	writeDepartmentBoard(department: string, content: string): string {
+		const path = writeDepartmentBoard(this.paths, department, content);
+		// 仅同步本部门成员（本级正文，scope 生效）与直属子部门成员（上级大纲，lazyScope 搭便车）。
+		for (const member of Object.values(this.team.members)) {
+			const dept = departmentOf(member);
+			if (dept === department || (dept && parentOf(this.team, dept) === department)) {
+				void this.syncMemberContext(member.name, false).catch(() => {});
+			}
+		}
 		this.options.onChange?.();
 		return path;
 	}

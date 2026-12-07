@@ -1745,3 +1745,127 @@ await check("指标：提前 finishTask(done) 补记 done 指标，二次 finish
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("scoped-board：分层看板读写、大纲抽取、二级隔离与缓存作用域（上级缩略走 lazyScope、本级全文走 scope）", async () => {
+	const { departmentBoardFile } = await load("project/paths.js");
+	const { loadTeam, saveTeam, hireMembers, readDepartmentBoard, writeDepartmentBoard, removeDepartmentBoard } = await load("team/team.js");
+	const { summarizeBoardOutline, buildMemberState } = await load("workflow/inject.js");
+
+	// 1) departmentBoardFile 支持中文名且阻止路径穿越、无碰撞
+	const { dir, paths } = freshProject("scoped-board");
+	try {
+		const zhFile = departmentBoardFile(paths, "研发部");
+		assert(zhFile.endsWith("/boards/研发部.md") || zhFile.endsWith("\\boards\\研发部.md"), `中文部门名应保持可读：${zhFile}`);
+		const evilFile = departmentBoardFile(paths, "../evil");
+		assert(evilFile.startsWith(paths.boards) && !evilFile.includes("/../"), `非法字符应百分号转义防穿越：${evilFile}`);
+		assert(departmentBoardFile(paths, "a/b") !== departmentBoardFile(paths, "a_b"), "不同部门名编码不应碰撞");
+
+		// 2) summarizeBoardOutline：优先抽 Markdown 标题并忽略代码块内 `#`，无标题回退前 3 行
+		const withHeadings = [
+			"# 全局目标",
+			"正文第一段（不应出现在大纲）",
+			"```bash",
+			"# 代码块注释不应抽成标题",
+			"```",
+			"## 架构约束",
+			"- 细节条目",
+			"### 交付标准",
+		].join("\n");
+		const outline = summarizeBoardOutline(withHeadings);
+		assert(outline.includes("# 全局目标") && outline.includes("## 架构约束") && outline.includes("### 交付标准"), `应抽取 1-3 级标题：${outline}`);
+		assert(!outline.includes("正文第一段") && !outline.includes("代码块注释"), `不应包含正文或代码块注释：${outline}`);
+
+		const plainOutline = summarizeBoardOutline("第一行要点\n\n第二行要点\n第三行要点\n第四行应截掉");
+		assert(plainOutline.includes("第一行要点") && plainOutline.includes("第三行要点") && !plainOutline.includes("第四行"), `无标题应回退前 3 非空行：${plainOutline}`);
+
+		// 3) 部门级读写与清理
+		assert(readDepartmentBoard(paths, "研发部") === "", "未写入前部门看板应为空");
+		writeDepartmentBoard(paths, "研发部", "## 研发排期\n先修 A 模块");
+		assert(readDepartmentBoard(paths, "研发部").includes("先修 A 模块"), "部门看板应原子落盘可读");
+		removeDepartmentBoard(paths, "研发部");
+		assert(readDepartmentBoard(paths, "研发部") === "", "清理后部门看板应为空");
+
+		// 4) Runtime 分级注入：直属看根全文，L1 看根大纲 + L1 全文，L2 看 L1 大纲 + L2 全文（不直透根看板），空本级看板不回退上级全文
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "d0", codename: "直属小王", role: "worker", department: "" },
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+			{ name: "m2", codename: "何明", role: "manager", department: "前端组" },
+			{ name: "w2", codename: "顾青", role: "worker", department: "前端组" },
+			{ name: "m_qa", codename: "沈砚", role: "manager", department: "质量部" },
+		]);
+		team.departments = [
+			{ name: "研发部", manager: "m1", members: ["m1", "w1"] },
+			{ name: "前端组", parent: "研发部", manager: "m2", members: ["m2", "w2"] },
+			{ name: "质量部", manager: "m_qa", members: ["m_qa"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const synced = [];
+		rt.pool.setContext = async (name, ctx) => {
+			synced.push({ name, ctx });
+		};
+		try {
+			rt.writeBoard("# 根目标\n根正文机密细节A\n## 根红线\n不主动 push");
+			await new Promise((r) => setImmediate(r));
+			// 根看板变更只应同步直属和 L1，不应推送 L2
+			assert(synced.some((s) => s.name === "d0") && synced.some((s) => s.name === "m1") && synced.some((s) => s.name === "w1"), "根看板更新应同步直属与 L1");
+			assert(!synced.some((s) => s.name === "m2" || s.name === "w2"), `根看板更新不应直推 L2：${synced.map((s) => s.name)}`);
+
+			// d0（直属 boss）看根看板全文
+			const d0Ctx = rt.memberContextOf("d0");
+			assert(d0Ctx.state.includes("根正文机密细节A"), `直属成员应看到根看板全文：${d0Ctx.state}`);
+
+			// w1（L1，本级部门看板为空）只看根看板大纲，不回退根看板正文
+			const w1EmptyOwn = rt.memberContextOf("w1");
+			assert(w1EmptyOwn.state.includes("# 根目标") && w1EmptyOwn.state.includes("## 根红线"), `L1 应看到根看板标题大纲：${w1EmptyOwn.state}`);
+			assert(!w1EmptyOwn.state.includes("根正文机密细节A"), `L1 空本级看板不得回退上级正文：${w1EmptyOwn.state}`);
+
+			// 改根看板正文但不改标题：w1 的 scope 与 lazyScope 都保持不变（零缓存失效）
+			rt.writeBoard("# 根目标\n根正文改为细节B\n## 根红线\n依旧不主动 push");
+			const w1AfterRootBodyEdit = rt.memberContextOf("w1");
+			assert(
+				w1AfterRootBodyEdit.scope === w1EmptyOwn.scope && w1AfterRootBodyEdit.lazyScope === w1EmptyOwn.lazyScope,
+				"修改上级看板正文但标题不变时，下级 scope 与 lazyScope 均不应改变",
+			);
+
+			// 改根看板标题：w1 仅 lazyScope 变化，scope 不变
+			rt.writeBoard("# 根目标 v2\n根正文改为细节B\n## 根红线\n依旧不主动 push");
+			const w1AfterRootHeadingEdit = rt.memberContextOf("w1");
+			assert(
+				w1AfterRootHeadingEdit.scope === w1EmptyOwn.scope && w1AfterRootHeadingEdit.lazyScope !== w1EmptyOwn.lazyScope,
+				"修改上级看板标题时，下级应仅改变 lazyScope 而不强制重锚",
+			);
+
+			// 写入研发部看板：仅同步研发部（本级全文，scope 变化）和前端组（上级大纲，lazyScope 变化），不碰质量部和直属
+			synced.length = 0;
+			const w2Before = rt.memberContextOf("w2");
+			rt.writeDepartmentBoard("研发部", "# 研发主线\n研发细节正文\n## 接口契约\n保持兼容");
+			await new Promise((r) => setImmediate(r));
+			assert(synced.some((s) => s.name === "w1") && synced.some((s) => s.name === "w2"), "研发部看板变更应同步研发部及直属子部前端组");
+			assert(!synced.some((s) => s.name === "m_qa" || s.name === "d0"), `研发部看板变更不应推送无关部门：${synced.map((s) => s.name)}`);
+
+			const w1AfterDeptEdit = rt.memberContextOf("w1");
+			assert(w1AfterDeptEdit.scope !== w1AfterRootHeadingEdit.scope, "本部门看板变更应立刻改变本部门成员 scope");
+			assert(w1AfterDeptEdit.state.includes("研发细节正文") && w1AfterDeptEdit.state.includes("# 根目标 v2"), `L1 成员应同时看到根大纲与本部门全文：${w1AfterDeptEdit.state}`);
+
+			// L2 成员只看到 L1（研发部）大纲 + L2（前端组）全文，看不到根看板
+			rt.writeDepartmentBoard("前端组", "前端组本级正文：先做状态栏");
+			const w2After = rt.memberContextOf("w2");
+			assert(w2After.state.includes("# 研发主线") && w2After.state.includes("## 接口契约"), `L2 成员应看到 L1 大纲：${w2After.state}`);
+			assert(!w2After.state.includes("研发细节正文") && !w2After.state.includes("根目标"), `L2 成员不应看到 L1 正文或根看板：${w2After.state}`);
+			assert(w2After.state.includes("前端组本级正文：先做状态栏"), `L2 成员应看到本级看板全文：${w2After.state}`);
+			assert(w2After.scope !== w2Before.scope, "L2 本级看板写入后 scope 应改变");
+
+			// 直接调用 buildMemberState 不传 parentBoard 时保持向后兼容
+			const legacyBuilt = buildMemberState({ member: team.members.w1, team, statuses: [], board: "直接看板", tasks: [] });
+			assert(legacyBuilt.state.includes("直接看板") && !legacyBuilt.state.includes("上级大纲"), "兼容模式不应拼上级大纲");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

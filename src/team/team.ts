@@ -1,6 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { stewardPaths, memberSessionFile, statusFile, boardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
+import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { alignDepartments } from "./department.js";
 import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
@@ -919,4 +919,36 @@ export function writeBoard(paths: StewardPaths, content: string): string {
 	writeTempFileKeepingMode(tmp, file, content);
 	renameSync(tmp, file);
 	return file;
+}
+
+/** 读部门级看板；不存在或部门名为空时返回空串。 */
+export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): string {
+	const name = department.trim();
+	if (!name) return "";
+	try {
+		return readFileSync(departmentBoardFile(paths, name), "utf8");
+	} catch {
+		return "";
+	}
+}
+
+/** 原子写入部门级看板（对应部门部长用）。 */
+export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string, content: string): string {
+	mkdirSync(paths.boards, { recursive: true });
+	const file = departmentBoardFile(paths, department);
+	const tmp = `${file}.${process.pid}.tmp`;
+	writeTempFileKeepingMode(tmp, file, content);
+	renameSync(tmp, file);
+	return file;
+}
+
+/** 清理部门级看板文件（部门解散时调用；不存在时静默忽略）。 */
+export function removeDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): void {
+	const name = department.trim();
+	if (!name) return;
+	try {
+		rmSync(departmentBoardFile(paths, name), { force: true });
+	} catch {
+		// 忽略不存在或并发已清理的场景。
+	}
 }

@@ -31,7 +31,7 @@ import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-p
  * 硬编码默认团队的 `.pi/steward/...` 会让 `read` 读到别的团队的黑板/笔记，或者干脆不存在。
  * 因此指路一律用当前团队派生的路径；调用点拿不到 `paths` 时才回退旧的默认团队文案。
  */
-export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "notes">;
+export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "notes"> & Partial<Pick<StewardPaths, "boards">>;
 
 /** 块里显示的团队快照。 */
 export interface InjectInput {
@@ -103,6 +103,8 @@ export function sanitizeSectionPayload(text: string): string {
 export const GOAL_MAX_CHARS = 300;
 /** 黑板注入上限：超出按行边界截断并指路 `board()` / 当前团队的真实 `board.md`。 */
 export const BOARD_MAX_CHARS = 600;
+/** 上一级看板缩略大纲上限（优先抽 Markdown 标题，无标题回退前 3 行）。 */
+export const PARENT_BOARD_OUTLINE_MAX_CHARS = 160;
 /** 成员状态块里当前任务正文上限：超长时落盘到当前团队的 `tasks/<taskId>.md` 并指路 `get_task`。 */
 export const MEMBER_TASK_MAX_CHARS = 1200;
 /** 成员状态块里个人笔记上限。 */
@@ -139,7 +141,16 @@ export interface MemberInjectInput {
 	team: Team;
 	statuses: MemberStatus[];
 	bossState?: string;
+	/** 本级看板原文（直属 boss 成员为根看板；部门成员/部长为本部门看板）。 */
 	board?: string;
+	/** 本级看板文件路径（超长截断时用于 `read` 指路）。 */
+	boardPath?: string;
+	/** 上一级看板原文（一级部门对应根看板，二级子部门对应一级父部门看板）；注入时仅展示标题大纲。 */
+	parentBoard?: string;
+	/** 上一级看板展示标签（如 `根看板` / `上级「研发部」看板`）。 */
+	parentBoardLabel?: string;
+	/** 上一级看板文件路径（用于按需 `read` 完整内容）。 */
+	parentBoardPath?: string;
 	notes?: string;
 	facts?: string;
 	tasks: readonly MemberTaskEntry[];
@@ -147,6 +158,37 @@ export interface MemberInjectInput {
 	paths?: StatePaths;
 	/** 强制删老块并在最新位置重锚（如刚收到新任务或刚结单）。 */
 	reanchor?: boolean;
+}
+
+/**
+ * 抽取上一级看板的缩略大纲：
+ * - 优先提取 Markdown 标题行（`#` / `##` / `###`，忽略代码块内 `#` 注释）；
+ * - 若无标题，回退前 3 个非空行；
+ * - 最终按行边界截断至 `maxChars`（默认 160 字）。
+ */
+export function summarizeBoardOutline(content: string, maxChars = PARENT_BOARD_OUTLINE_MAX_CHARS): string {
+	const normalized = content.replace(/\r\n/g, "\n").trim();
+	if (!normalized) return "";
+	const rawLines = normalized.split("\n");
+	const headings: string[] = [];
+	const fallback: string[] = [];
+	let inFence = false;
+	for (const line of rawLines) {
+		const trimmed = line.trim();
+		if (/^(?:```|~~~)/.test(trimmed)) {
+			inFence = !inFence;
+			continue;
+		}
+		if (!trimmed) continue;
+		if (fallback.length < 3) fallback.push(trimmed);
+		if (inFence) continue;
+		const match = /^(#{1,3})\s+(.+?)\s*#*$/.exec(trimmed);
+		if (match) headings.push(`${match[1]} ${match[2]}`);
+	}
+	const source = headings.length > 0 ? headings.join("\n") : fallback.join("\n");
+	if (!source) return "";
+	const cut = truncateLines(source, maxChars);
+	return cut.truncated ? `${cut.text}\n…` : cut.text;
 }
 
 /** 一行文本压成一行并限长。 */
@@ -644,12 +686,29 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
 
 	const board = (input.board ?? "").trim();
-	if (board) {
-		const cut = truncateLines(board, BOARD_MAX_CHARS);
-		const hint = cut.truncated
-			? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：read ${boardHintPath(input.paths)}]`
-			: "";
-		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
+	const parentBoardRaw = (input.parentBoard ?? "").trim();
+	const parentOutline = parentBoardRaw ? summarizeBoardOutline(parentBoardRaw) : "";
+	const ownBoardHint = input.boardPath ?? boardHintPath(input.paths);
+	if (parentOutline || board) {
+		const boardParts: string[] = [];
+		if (parentOutline) {
+			const parentLabel = input.parentBoardLabel || "上级看板";
+			const parentHint = input.parentBoardPath ?? boardHintPath(input.paths);
+			boardParts.push(`上级大纲（${parentLabel}，完整内容：read ${parentHint}）：\n${sanitizeSectionPayload(parentOutline)}`);
+		}
+		if (board) {
+			const cut = truncateLines(board, BOARD_MAX_CHARS);
+			const hint = cut.truncated
+				? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：read ${ownBoardHint}]`
+				: "";
+			if (parentOutline) {
+				const ownLabel = dept ? `本级「${dept}」看板` : "本级看板";
+				boardParts.push(`${ownLabel}：\n${sanitizeSectionPayload(cut.text)}${hint}`);
+			} else {
+				boardParts.push(`${sanitizeSectionPayload(cut.text)}${hint}`);
+			}
+		}
+		lines.push(`[BOARD]\n${boardParts.join("\n\n")}`);
 	}
 
 	const notes = (input.notes ?? "").trim();
@@ -667,8 +726,8 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	lines.push(formatMemberTasks(tasks, input.paths));
 
 	// 成员侧双层 scope：
-	// - 强一致 scope：自身角色/部门、个人交接笔记、全局黑板（[BOARD] 架构纠偏/基线）与自身工单变化时立刻重锚；
-	// - 慢变 lazyScope：同事名单（[TEAM]）与上级标题走搭便车 + 33 轮兜底；
+	// - 强一致 scope：自身角色/部门、个人交接笔记、本级看板正文（[BOARD]）与自身工单变化时立刻重锚；
+	// - 慢变 lazyScope：同事名单（[TEAM]）、上级任务标题与上一级看板大纲走搭便车 + 33 轮兜底（改上级正文不动标题零重锚）；
 	// - [FACTS] 与 plan 不进任一 scope（下次自然重锚/切单时顺带刷新，避免并行多 worker 任一人完工把全员在途缓存集体打穿）。
 	const scope = [
 		member.role,
@@ -680,6 +739,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
 		tasks.map((t) => t.parentTitle ?? "").join(","),
+		shortHash(parentOutline),
 	].join("|");
 
 	return {
