@@ -676,7 +676,16 @@ check("工具契约：rework_task 独立、report.kind 必填、note 统一默�
 	const managerRules = read("src/prompts/manager.md");
 	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 规则都要明确用 rework_task 返工");
 	assert(read("src/tools/boss/rework-task.ts").includes('name: "rework_task"'), "boss 侧缺少 rework_task 工具");
-	assert(read("src/tools/member/rework-task.ts").includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
+	const memberReworkDesc = read("src/tools/member/rework-task.ts");
+	assert(memberReworkDesc.includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
+	// 成员与 boss 共用 runtime.reworkTask：两侧描述必须同步声明「空闲立即 active、占用先 queued」。
+	for (const [label, src] of [
+		["boss", read("src/tools/boss/rework-task.ts")],
+		["member", memberReworkDesc],
+	]) {
+		assert(src.includes("queued") && src.includes("active"), `${label} rework_task 描述必须写明空闲 active / 占用 queued 契约`);
+	}
+	assert(read("docs/TASK-MODEL.md").includes("先落 \`queued\` 排队"), "TASK-MODEL 的 rework_task 行必须写明 queued 排队契约");
 	const reportSrc = read("src/tools/member/report.ts");
 	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker",\s*"done"\]/.test(reportSrc), "report.ts 的 kind 必须为必填 Type.Enum（不可 Type.Optional）");
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts 不允许默认回退 blocker");
