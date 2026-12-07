@@ -6,7 +6,9 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import {
 	LiveContext,
 	StewardRuntime,
@@ -65,6 +67,70 @@ await check("黑板：内容非空时包在 <steward-board> 里拼到任务前�
 		assert(readFileSync(jsonPath, "utf8").includes('"a": 3'), "目标文件被删后写入仍应成功");
 		assert((statSync(jsonPath).mode & 0o777) === (0o666 & ~process.umask()), "目标被删后重建应回到 umask 默认权限");
 
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("看板读取：0000／指向非普通文件的软链可见告警；缺失／FIFO／悬挂软链仍空串零告警；board 工具与注入均可见", async () => {
+	if (process.platform === "win32") {
+		skip("mkfifo 与 POSIX 权限语义仅在非 win32 可用");
+		return;
+	}
+	const { dir, paths } = freshProject("board-read-warning");
+	const { readDepartmentBoard } = await load("team/team.js");
+	try {
+		const clearBoard = () => rmSync(paths.board, { force: true, recursive: true });
+		const missingTeam = { version: 1, createdAt: "", root: dir, departments: [], members: {} };
+
+		// 缺失：空串，且状态块不出现不可读告警。
+		clearBoard();
+		assert(readBoard(paths) === "", "看板缺失应返回空串");
+		const missing = buildStewardState({ task: "巡检", team: missingTeam, statuses: [], board: readBoard(paths) });
+		assert(missing && !missing.state.includes("看板存在但不可读"), "看板缺失不得产生不可读告警");
+
+		// 直接 FIFO：读入口仍按空板处理（且不阻塞），不能升级成告警。
+		execFileSync("mkfifo", [paths.board]);
+		assert(readBoard(paths) === "", "直接 FIFO 占位应返回空串且不告警");
+
+		// 悬挂软链：仍按缺失静默处理。
+		clearBoard();
+		symlinkSync(`${paths.board}.missing`, paths.board);
+		assert(readBoard(paths) === "", "悬挂软链应返回空串且不告警");
+
+		// 指向非普通文件的软链：与直接 FIFO 占位区分，必须可见告警。
+		clearBoard();
+		mkdirSync(`${paths.board}.target`, { recursive: true });
+		symlinkSync(`${paths.board}.target`, paths.board);
+		const symlinkWarning = readBoard(paths);
+		assert(symlinkWarning.includes("看板存在但不可读") && symlinkWarning.includes(paths.board), `软链指向目录必须告警且带路径：${symlinkWarning}`);
+
+		// 0000 权限：已存在但读不动，告警必须带 EACCES 与路径，并能穿过 board 工具与状态块注入。
+		if (process.getuid?.() !== 0) {
+			clearBoard();
+			writeFileSync(paths.board, "# 根看板\n", "utf8");
+			chmodSync(paths.board, 0o000);
+			const denied = readBoard(paths);
+			assert(denied.includes("看板存在但不可读") && denied.includes("EACCES") && denied.includes(paths.board), `0000 看板必须告警：${denied}`);
+			const built = buildStewardState({ task: "巡检", team: missingTeam, statuses: [], board: denied });
+			assert(built && built.state.includes(denied), `注入块必须显示不可读告警：${built?.state}`);
+			const { createBoardTool } = await load("tools/boss/board.js");
+			const tool = createBoardTool(() => ({ readBoard: () => readBoard(paths) }));
+			const result = await tool.execute("board-read-denied", {}, undefined, undefined, {});
+			assert(result.content[0].text.includes(denied), `board 工具必须显示不可读告警：${result.content[0].text}`);
+		}
+
+		// 部门看板同口径：直接 FIFO 静默空串，指向非普通文件的软链告警。
+		const deptBoard = `${paths.boards}/docs.md`;
+		mkdirSync(paths.boards, { recursive: true });
+		rmSync(deptBoard, { force: true });
+		execFileSync("mkfifo", [deptBoard]);
+		assert(readDepartmentBoard(paths, "docs") === "", "部门看板 FIFO 应返回空串且不告警");
+		rmSync(deptBoard, { force: true });
+		mkdirSync(`${deptBoard}.target`, { recursive: true });
+		symlinkSync(`${deptBoard}.target`, deptBoard);
+		const deptWarning = readDepartmentBoard(paths, "docs");
+		assert(deptWarning.includes("看板存在但不可读") && deptWarning.includes(deptBoard), `部门看板软链指向目录必须告警：${deptWarning}`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
