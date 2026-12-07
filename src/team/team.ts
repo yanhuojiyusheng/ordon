@@ -665,6 +665,17 @@ export function validateHireMembers(
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
 		if (clash) throw new TeamError(`codename 「${code}」已被 ${clash} 占用，换一个`, paths.team);
+		// 暂离窗口里的人不在 members 里，却随时可能被召回（还回原代号）：同代号新招会让
+		// findCodename/locate 同时命中两人、target 解析到错人。同名的重招不拦（hireMember 会
+		// 顺手摘掉这个人的旧召回条目，等于同一代次槽位换新）。
+		const recalled = liveRecalls(team).find((entry) => entry.name !== name && entry.member.codename === code);
+		if (recalled) {
+			const remainMinutes = Math.max(1, Math.ceil((recalled.deadline - Date.now()) / 60000));
+			throw new TeamError(
+				`codename 「${code}」已被暂离成员 ${recalled.name} 占用（${remainMinutes} 分钟内仍可召回），换一个或等窗口结束`,
+				paths.team,
+			);
+		}
 		names.add(name);
 		codes.set(code, name);
 	}
@@ -738,10 +749,24 @@ export function recallable(team: Team, name: string, now = Date.now()): RecallEn
 	return recallsOf(team, now).find((entry) => entry.name === name);
 }
 
+/** 仍在召回窗口内的暂离记录（只读快照：不清理过期条目，避免校验函数带写副作用）。 */
+function liveRecalls(team: Team, now = Date.now()): RecallEntry[] {
+	return (team.recalls ?? []).filter((entry) => entry.deadline > now);
+}
+
 /** 召回：把成员快照放回花名册并补回部门，然后把它从暂离表摘掉。 */
 export function restoreMember(team: Team, entry: RecallEntry): Member {
 	// 不传路径：这只是「名字已经在花名册上」的语义冲突，TeamError 的第二参可为空。
 	if (team.members[entry.name]) throw new TeamError(`member already active: ${entry.name}`, "");
+	// 召回路径也必须复核代号：新招一侧（validateHireMembers）已经拦同代号，但盘上可能留着
+	// 旧版本造出的「暂离者与在岗者同代号」花名册，直接召回会让两人共存、target 解析到错人。
+	const codenameHolder = findCodename(team, entry.member.codename);
+	if (codenameHolder && codenameHolder !== entry.name) {
+		throw new TeamError(
+			`codename 「${entry.member.codename}」已被在岗成员 ${codenameHolder} 占用，无法召回 ${entry.name}：请先暂离对方或等其离职后再召回`,
+			"",
+		);
+	}
 	const member: Member = { ...entry.member };
 	team.members[member.name] = member;
 	if (team.tombstones) delete team.tombstones[member.name];

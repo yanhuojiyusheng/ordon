@@ -14,6 +14,7 @@ import {
 	runtimeModule,
 	saveTeam,
 	StewardRuntime,
+	teamModule,
 } from "./lib/context.mjs";
 
 // ---- codename 校验 ----
@@ -68,6 +69,37 @@ await check("批量雇佣：重名 codename 整批不落盘", () => {
 	}
 	assert(/已被 a1 占用/.test(threw), `应报 codename 冲突，实际: ${threw || "(无异常)"}`);
 	assert(Object.keys(team.members).length === 0, "整批失败时不该有人落盘");
+});
+
+await check("批量雇佣：暂离窗口内的同代号也算占用（同名重招除外）", () => {
+	const { paths, team } = freshProject("dupc-recall");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }]);
+	const member = team.members.w1;
+	fireMembers(team, paths, ["w1"]);
+	teamModule.addRecall(team, member, "fire");
+	let threw = "";
+	try {
+		hireMembers(team, paths, [{ name: "w2", codename: "阿岩", role: "worker", department: "d" }]);
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/暂离成员 w1/.test(threw), `同代号暂离者应拦住新招，实际: ${threw || "(无异常)"}`);
+	assert(!team.members.w2, "被拒时 w2 不该落盘");
+	assert(Object.keys(team.members).length === 0, "整批拒掉后花名册仍为空");
+	// 同名重招不属于冲突：这个槽位本来就会摘掉旧召回条目、换新代次。
+	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }])[0];
+	assert(rehired.generation === 2, `同名重招应为第 2 代，实际 ${rehired.generation}`);
+	assert(!team.recalls?.some((entry) => entry.name === "w1"), "同名重招后旧召回条目应被摘掉");
+});
+
+await check("批量雇佣：暂离窗口逾期后同代号可再次使用", () => {
+	const { paths, team } = freshProject("dupc-recall-expired");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }]);
+	const member = team.members.w1;
+	fireMembers(team, paths, ["w1"]);
+	teamModule.addRecall(team, member, "fire", { now: Date.now() - 31 * 60 * 1000 });
+	const hired = hireMembers(team, paths, [{ name: "w2", codename: "阿岩", role: "worker", department: "d" }]);
+	assert(hired.length === 1 && team.members.w2.codename === "阿岩", "过期记录不应再挡新招");
 });
 
 await check("批量解雇：3 人一次开掉", () => {
