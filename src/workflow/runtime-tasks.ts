@@ -114,9 +114,9 @@ type ReworkPlan = {
  * | R2 待启动追加 | `pending_review`、pending 存在未启动、行有 run | 只 `run.reworkPrompt = 合并正文` |
  * | R2b 待启动但无 run | 同上但行没有 run | 只 `state=active`/`reportedDone=false`，不造 run |
  * | R3 原轮仍在跑（目录已就绪） | `pending_review`、pending 已启动且 `dirReady` | 只 state/reportedDone，generation/run 不动 |
- * | R4 隔离切目录 | `active` 且成员不在该 worktree 且本轮未就绪 | 未启动的 pending 才对齐 generation/run，活回合的 run 一律不动 |
+ * | R4 隔离切目录 | `active` 且成员不在该 worktree | 无论本轮是否已开跑都写 `lastReworkText`；未启动的 pending 才对齐 generation/run，活回合的 run 一律不动 |
  * | 窗口（任意 kind） | pending 已 `started` 但还没 `dirReady`（见 `PendingWithDir`） | 正文累加进 `pending.reworkPrompt`，并落进 `run.reworkPrompt`（崩溃边界）；判 `defer`，不投递 |
- * | R5 原地追加 | `active` 且已在该跑的位置（或非隔离） | 锁内什么都不写，根本不进 mutate |
+ * | R5 原地追加 | `active` 且已在该跑的位置（或非隔离） | 锁内什么都不写，根本不进 mutate；投递成功后另起单事务以投递前快照为 CAS 基准补写 `lastReworkText`（锁忙/先登记冲突/换轮都不覆盖、不回滚投递，只写进回执附注） |
  * | R6 行没了/归属不符 | 锁内读不到行或 target/assigner 不符 | 不计入成功；全部落这里就 `ok:false` |
  */
 type ReworkKind = "R1" | "R2" | "R2b" | "R3" | "R4" | "R5" | "R6";
@@ -232,6 +232,61 @@ function describeUnpersistedReason(reason: TaskLedgerUnpersistedReason): string 
 			return "任务账本写盘失败";
 		case "callback":
 			return "返工写入撞上了另一个 Steward 进程的锁";
+	}
+}
+
+/**
+ * R5 投递后账本补写的结局。
+ *
+ * `registered`/`unchanged` 是已登记；`conflict` 表示同一工单另一条已接受投递先登记（本条不覆盖）；
+ * `stale` 表示工单已换轮/状态或归属已变；`unpersisted` 表示事务没落盘（锁忙/读坏/写坏）。
+ * 无论哪种，成员都已经收到了正文——调用者必须知道「已送达但哪类补写没登记」。
+ */
+type AcceptedReworkPersist =
+	| { status: "registered" }
+	| { status: "unchanged" }
+	| { status: "conflict"; registered: string }
+	| { status: "stale" }
+	| { status: "unpersisted"; reason: TaskLedgerUnpersistedReason };
+
+/** 这一轮在途回合的稳定身份：复用账本里已有的 run 快照（无 run 时只能靠旧正文 CAS 防陈旧覆盖）。 */
+type ReworkRoundIdentity = string;
+
+/**
+ * 工单的可变归属指纹（投递前快照 → 补写时比对）：换派活人、换部门、换目标或 run 发送人都算归属已变。
+ * 只收账本里实际会变的字段，不引入新字段；JSON 数组只作等值比对，不落盘。
+ */
+function reworkOwnerOf(rec: AssignedTaskRecord): string {
+	return JSON.stringify([
+		rec.target,
+		rec.assigner,
+		rec.assignerDepartment ?? "",
+		rec.assignerGeneration ?? 0,
+		rec.run?.sender ?? "",
+	]);
+}
+
+function reworkRoundIdentityOf(rec: AssignedTaskRecord): ReworkRoundIdentity {
+	const run = rec.run;
+	if (!run) return "no-run";
+	return `${run.sessionId ?? ""}|${run.generation}|${run.acceptedAt}`;
+}
+
+/** R5 补写结局 → 回执附注：投递已成功，但必须让调用方看见哪一类账本补写没登记。 */
+function describeAcceptedReworkPersist(result: AcceptedReworkPersist): string {
+	switch (result.status) {
+		case "registered":
+		case "unchanged":
+			return "";
+		case "conflict": {
+			const registered = result.registered;
+			const preview = registered.length > 60 ? `${registered.slice(0, 60)}…` : registered;
+			return `（正文已送达；但本条账本补写未登记：同一工单另一条已接受返工先登记了最新要求，当前记录以先登记文本「${preview || "（空）"}」为准，请先核对 get_task/[TASKS] 再决定是否重发。）`;
+		}
+		case "stale":
+			return "（正文已送达；但该工单已换轮、状态或归属已变，本条账本补写未登记，请以 get_task/[TASKS] 为准核对后再处理。）";
+		case "unpersisted":
+			return `（正文已送达；但账本补写未登记（${describeUnpersistedReason(result.reason)}），最新返工要求暂未落盘，请先核对 get_task/[TASKS]，勿按同一请求盲目重发。）`;
 	}
 }
 
@@ -622,6 +677,42 @@ export class TaskController {
 	}
 
 	/**
+	 * R5 原地追加投递成功后补持久化最新返工正文（独立单事务，不参与投递闸门）。
+	 *
+	 * 投递已经成功，所以任何一类补写失败都不能回滚、不能重发；返回值必须把「哪类没登记」带回回执。
+	 * CAS 同时校验工单行、同一轮 run 身份与旧正文：并发打回/换轮/结单时放弃写入，并以已登记文本报告冲突，
+	 * 绝不用陈旧正文覆盖别人刚登记的新要求。不引入全局序号，也不跨 await 持锁：没有可靠全序时
+	 * 以「先成功登记」的那条为准。
+	 */
+	private persistAcceptedReworkText(
+		taskId: string,
+		target: string,
+		previous: string | undefined,
+		text: string,
+		round: ReworkRoundIdentity,
+		owner: string | undefined,
+	): AcceptedReworkPersist {
+		const mutation = this.mutateAssignedTasks<AcceptedReworkPersist>(
+			(tasks, markDirty) => {
+				const rec = tasks.get(taskId);
+				if (!rec || rec.target !== target || rec.state !== "active") return { status: "stale" };
+				// 归属必须按「投递前」快照比对：投递等待期部长迁移会改派活人/部门/run 发送人，
+				// 此时仍声称 registered 等于把新归属的登记算到旧派活人头上。
+				if (owner !== undefined && reworkOwnerOf(rec) !== owner) return { status: "stale" };
+				if (reworkRoundIdentityOf(rec) !== round) return { status: "stale" };
+				// 同文也不得事务外早退：等待期别人可能已写进不同正文，必须进事务按旧值 CAS 再判一次。
+				if (rec.lastReworkText === text) return { status: "unchanged" };
+				if (rec.lastReworkText !== previous) return { status: "conflict", registered: rec.lastReworkText ?? "" };
+				rec.lastReworkText = text;
+				markDirty();
+				return { status: "registered" };
+			},
+			{ retry: { attempts: 0, intervalMs: 0 } },
+		);
+		return mutation.applied ? mutation.value : { status: "unpersisted", reason: mutation.reason };
+	}
+
+	/**
 	 * 显式工单打回返工原语：
 	 * 按指定 `taskId` 执行事务性账本激活（R1～R6）、隔离 worktree 重挂与投递调度；
 	 * 彻底与 `sendTalk` 解耦，避免纯对话误触发重跑或靠正文猜测意图。
@@ -873,12 +964,14 @@ export class TaskController {
 							plan.pending = live;
 							if (live.started === undefined) plan.merge = true;
 						}
+						// 无论那一轮是否已经开跑，最新返工要求都要与本次激活写在同一个账本事务里；
+						// 已开跑时只追加正文、不碰 generation/run（活回合的凭据属于它自己）。
+						rec.lastReworkText = cleanText;
+						markDirty();
 						if (!live?.started && sessionId) {
 							rec.generation = plan.pending.generation;
 							rec.run = toRunSnapshot({ ...plan.pending, reworkPrompt: plan.prompt }, sessionId);
-							rec.lastReworkText = cleanText;
 							this.backfillPriorReportKey(rec);
-							markDirty();
 						}
 						return { id: taskId, kind: "R4", plan, delivery };
 					}
@@ -915,6 +1008,10 @@ export class TaskController {
 				message: `任务 ${taskId} 的返工正文未发出：账本读失败（${(error as Error).message}）。`,
 			};
 		}
+		// R5 投递后的补写以「投递前」这一版为 CAS 基准：投递期间另一条已接受返工可能先登记，
+		// 用投递后的新快照去比对会把那次登记当成“旧值”而覆盖掉它（并发丢最新要求）。
+		const persistBase = authoritative.get(taskId);
+		const persistRound = persistBase ? reworkRoundIdentityOf(persistBase) : "no-run";
 
 		const outcome: ReworkOutcome = mutation
 			? mutation.value
@@ -1066,6 +1163,22 @@ export class TaskController {
 			return { ok: false, status: "error", message: [...new Set(misses.reasons)].join("；") };
 		}
 
+		// R5 原地追加根本不进基础事务（锁忙绝不能拦住这一轮 steer，见 ReworkKind 表）：投递成功后
+		// 再单独补一次「只写 lastReworkText」的单事务；失败/冲突/换轮只写进回执附注，绝不回滚已送达
+		// 的正文，也绝不让成员重收一遍。
+		let persistNote = "";
+		if (outcome.kind === "R5" && !outcome.plan.appendOnly) {
+			const persisted = this.persistAcceptedReworkText(
+				taskId,
+				target.name,
+				persistBase?.lastReworkText,
+				cleanText,
+				persistRound,
+				persistBase ? reworkOwnerOf(persistBase) : undefined,
+			);
+			persistNote = describeAcceptedReworkPersist(persisted);
+		}
+
 		this.host.emitViz({
 			kind: "message",
 			from,
@@ -1085,7 +1198,7 @@ export class TaskController {
 			target: target.name,
 			codename: target.codename,
 			...(finalState ? { state: finalState } : {}),
-			message: `已打回 ${target.codename}(${target.name}) 返工任务 ${taskId}${stateNote}。`,
+			message: `已打回 ${target.codename}(${target.name}) 返工任务 ${taskId}${stateNote}。${persistNote}`,
 		};
 	}
 
