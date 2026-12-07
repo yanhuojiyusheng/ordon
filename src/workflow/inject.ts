@@ -501,13 +501,15 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		.join(",");
 	// 其余由 Boss 自身工具触发的编制/黑板/根任务/暂停/收尾终态变化（tool_result 已在上下文尾部）归入 lazyScope，
 	// 走压缩/TTL 免费搭便车 + 33 轮兜底（plan 更新仍不进入任一 scope）。
+	const bossSlots = taskRenderSlots(bossTasks);
 	const lazyScope = [
 		input.paused ? "paused" : "active",
 		input.finished ? "finished" : "open",
 		rosterSig,
-		shortHash(board),
-		bossTasks.length === 0 ? shortHash(taskText) : "",
-		bossTasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
+		renderedSignature(board, BOARD_MAX_CHARS),
+		// [GOAL] 的截断提示只写 `get_task()` 指路、不写字数：纯长度变化块里看不出来。
+		bossTasks.length === 0 ? visibleBodySignature(taskText, GOAL_MAX_CHARS) : "",
+		bossTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, bossSlots)}`).join(","),
 	].join("|");
 
 	return {
@@ -516,6 +518,67 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		lazyScope,
 		...(stalled.length > 0 ? { reanchor: true } : {}),
 	};
+}
+
+/**
+ * 注入指纹口径：只对「真正渲染进块里的那部分」取指纹。
+ *
+ * `scope`/`lazyScope` 一漂移就立即重锚，而块本身只渲染截断后的前若干字（目标 300 / 黑板 600 /
+ * 任务正文 1200 / 笔记 800）。指纹若取未截断全文，截断线之后的改动会让 scope 判定「强一致变更」
+ * 而重锚——可块里一个字都没变（连「共 N 字」提示也不变），纯白丢一次前缀缓存。
+ * 截断后的可见文本 + 截断提示里的总字数才是「块里看得见的东西」，指纹就只跟这两者走。
+ */
+function renderedSignature(text: string, maxChars: number): string {
+	const cut = truncateLines(text, maxChars);
+	return cut.truncated ? `${shortHash(cut.text)}#${cut.totalChars}` : shortHash(cut.text);
+}
+
+/**
+ * 同 `renderedSignature`，但用于「提示只写『已截断』、不写字数」的块（`[GOAL]` / `[NOTES]`）：
+ * 指纹 = 可见截断正文 + 是否被截断这一布尔。跨过截断阈值时提示行会凭空多出一行——那是块里真看得见的变化，
+ * 必须失效；两边都已截断时，截断线之后的总字数变化块里看不出来，一律忽略。
+ */
+function visibleBodySignature(text: string, maxChars: number): string {
+	const cut = truncateLines(text, maxChars);
+	return cut.truncated ? `${shortHash(cut.text)}#truncated` : shortHash(cut.text);
+}
+
+/** 块里根本不渲染任何截断提示（最新返工要求）：只签裁剪后的正文，截断与否都不可见。 */
+function trimmedBodySignature(text: string, maxChars: number): string {
+	return shortHash(truncateLines(text, maxChars).text);
+}
+
+/**
+ * `formatMemberTasks` 的逐条渲染口径：渲染与指纹共用这一处判定，避免「渲染改了、指纹没跟」的漂移。
+ * Current = `active` 里第一条（其后接 `queued`），Next = 第二条，其余条目在块里只剩计数/省略行。
+ */
+function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
+	current: MemberTaskEntry | undefined;
+	next: MemberTaskEntry | undefined;
+} {
+	// 渲染口径 = `[...active, ...queued]` 的前两条：active 全排在前，没有 active 时 queued 补位（q1 → Current、q2 → Next）。
+	const actionable = [...tasks.filter((t) => t.state === "active"), ...tasks.filter((t) => t.state === "queued")];
+	return { current: actionable[0], next: actionable[1] };
+}
+
+/**
+ * 单条工单在块里「真正可见」的字段指纹，与 `formatMemberTasks` 的渲染物一一对应：
+ * - Current 渲染标题、上级任务编号、正文（截断提示带「共 N 字」）与最新返工要求（无任何截断提示）；
+ * - Next 只渲染标题或目标首行（120 字）；
+ * - 其余条目只剩计数/省略行——正文、标题、上级编号与上级标题一个字节都不出现。
+ */
+function renderedTaskSignature(
+	t: MemberTaskEntry,
+	slots: ReturnType<typeof taskRenderSlots>,
+): string {
+	if (t === slots.current) {
+		return `${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${trimmedBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
+	}
+	if (t === slots.next) {
+		const summary = t.title ? t.title : oneLine(extractTaskGoal(t.text), NEXT_TASK_LINE_MAX);
+		return shortHash(sanitizeSectionPayload(summary));
+	}
+	return "";
 }
 
 function shortHash(text: string): string {
@@ -648,7 +711,8 @@ function formatMemberTasks(
 	}
 
 	const actionable = [...active, ...queued];
-	const [current, next, ...restActionable] = actionable;
+	const { current, next } = taskRenderSlots(tasks);
+	const restActionable = actionable.slice(2);
 
 	if (current) {
 		const wt = current.worktreeBranch ? ` worktree=${current.worktreeBranch}` : "";
@@ -832,17 +896,20 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	// - 强一致 scope：自身角色/部门、个人交接笔记、本级看板正文（[BOARD]）与自身工单变化时立刻重锚；
 	// - 慢变 lazyScope：同事名单（[TEAM]）、上级任务标题与上一级看板大纲走搭便车 + 33 轮兜底（改上级正文不动标题零重锚）；
 	// - [FACTS] 与 plan 不进任一 scope（下次自然重锚/切单时顺带刷新，避免并行多 worker 任一人完工把全员在途缓存集体打穿）。
+	const slots = taskRenderSlots(tasks);
 	const scope = [
 		member.role,
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
-		shortHash(notes),
-		shortHash(board),
-		tasks.map((t) => `${t.taskId}:${t.state}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${shortHash(t.text)}:${shortHash(t.lastReworkText ?? "")}`).join(","),
+		// [NOTES] 的截断提示只指路文件、不写字数：纯长度变化不该漂移。
+		visibleBodySignature(notes, MEMBER_NOTES_MAX_CHARS),
+		renderedSignature(board, BOARD_MAX_CHARS),
+		tasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, slots)}`).join(","),
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
-		tasks.map((t) => t.parentTitle ?? "").join(","),
+		// 上级任务标题只对 Current 渲染（"上级任务: … · 标题"），其余条目看不到它。
+		slots.current?.parentTitle ?? "",
 		shortHash(parentOutline),
 	].join("|");
 

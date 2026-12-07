@@ -2126,3 +2126,293 @@ await check("suspend：部门快照 rename 失败只清理本次 tmp，旧目标
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("注入缓存：截断线之后的正文改动不改变块内容，就不该漂移 scope/lazyScope（白丢前缀缓存）", async () => {
+	const { buildMemberState } = await load("workflow/inject.js");
+	// 注入块只渲染截断后的前若干字（黑板 600 / 笔记 800 / 任务正文 1200）。若指纹取未截断全文，
+	// 截断线之后的改动会让 scope 判定「强一致变更」→ LiveContext 立即重锚，可块里一个字都没变。
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "fix", manager: "m1", members: ["w1"] }],
+		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "fix", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "fix", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const statuses = [{ name: "w1", state: "running", lastEventAt: 1, taskId: "t-sub" }];
+
+	// 总长相同、截断线后内容不同：块里可见的前缀与「共 N 字」提示都不变。
+	const withTail = (prefixLen, total, ch) => "a".repeat(prefixLen) + ch.repeat(total - prefixLen);
+	const plain = (text, cut) => text.slice(0, cut);
+
+	// 1) Boss 的 [BOARD]：600 字截断。
+	const boardA = withTail(600, 700, "b");
+	const boardB = withTail(600, 700, "c");
+	assert(plain(boardA, 600) === plain(boardB, 600) && boardA.length === boardB.length, "前置：黑板可见前缀与总长一致");
+	const bossA = buildStewardState({ task: "巡检", team, statuses, board: boardA, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }] });
+	const bossB = buildStewardState({ task: "巡检", team, statuses, board: boardB, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }] });
+	assert(bossA.state === bossB.state, "前置：Boss 块内容应逐字相同");
+	assert(bossA.scope === bossB.scope, "Boss 强一致 scope 不该因黑板截断线后的改动而变");
+	assert(bossA.lazyScope === bossB.lazyScope, `Boss lazyScope 不该因黑板截断线后的改动而变：${bossA.lazyScope} ≠ ${bossB.lazyScope}`);
+
+	// 2) 成员 [BOARD] / [NOTES] / Current 正文：600 / 800 / 1200 字截断。
+	const memberInput = (over = {}) => ({
+		member: team.members.w1,
+		team,
+		tasks: [{ taskId: "t-sub", assigner: "boss", assignerLabel: "boss", text: over.text ?? "改接口", state: "active" }],
+		...over,
+	});
+	const memberA = buildMemberState(memberInput({ board: boardA }));
+	const memberB = buildMemberState(memberInput({ board: boardB }));
+	assert(memberA.state === memberB.state, "前置：成员块内容应逐字相同");
+	assert(memberA.scope === memberB.scope, "成员 scope 不该因黑板截断线后的改动而变");
+	assert(memberA.lazyScope === memberB.lazyScope, "成员 lazyScope 不该因黑板截断线后的改动而变");
+
+	const notesA = withTail(800, 900, "d");
+	const notesB = withTail(800, 900, "e");
+	const notesLeft = buildMemberState(memberInput({ notes: notesA }));
+	const notesRight = buildMemberState(memberInput({ notes: notesB }));
+	assert(notesLeft.state === notesRight.state, "前置：成员笔记块内容应逐字相同");
+	assert(notesLeft.scope === notesRight.scope, "成员 scope 不该因笔记截断线后的改动而变");
+
+	const textA = withTail(1200, 1300, "f");
+	const textB = withTail(1200, 1300, "g");
+	const taskLeft = buildMemberState(memberInput({ text: textA }));
+	const taskRight = buildMemberState(memberInput({ text: textB }));
+	assert(taskLeft.state === taskRight.state, "前置：成员任务正文块内容应逐字相同");
+	assert(taskLeft.scope === taskRight.scope, "成员 scope 不该因任务正文截断线后的改动而变");
+});
+
+await check("注入缓存：指纹只跟「真正渲染进块里」的字段走（Boss [TASKS] 1200 / 成员 Next 120 / 省略条目零渲染）", async () => {
+	const { buildMemberState } = await load("workflow/inject.js");
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "fix", manager: "m1", members: ["w1"] }],
+		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "fix", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "fix", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const statuses = [{ name: "w1", state: "running", lastEventAt: 1, taskId: "t-sub" }];
+	// 同长尾部替换：长度不变、可见前缀不变（截断提示里的「共 N 字」也不变）。
+	const swapTail = (text, at, ch) => text.slice(0, at) + ch.repeat(text.length - at);
+
+	// 1) Boss [TASKS]：正文按 1200 渲染，1252 字的第 1201 字节起同长替换 → 块逐字相同且 lazyScope 不变。
+	const bossTasksTextA = "a".repeat(1200) + "bbb".repeat(17) + "z";
+	const bossTasksTextB = swapTail(bossTasksTextA, 1200, "y");
+	assert(bossTasksTextA.length === bossTasksTextB.length && bossTasksTextA.slice(0, 1200) === bossTasksTextB.slice(0, 1200), "前置：Boss 任务正文可见前缀与总长一致");
+	const bossTask = (text) => ({ taskId: "t-root", assigner: "user", assignerLabel: "用户", text, state: "active" });
+	const bossLeft = buildStewardState({ task: "巡检", team, statuses, bossTasks: [bossTask(bossTasksTextA)] });
+	const bossRight = buildStewardState({ task: "巡检", team, statuses, bossTasks: [bossTask(bossTasksTextB)] });
+	assert(bossLeft.state === bossRight.state, "前置：Boss [TASKS] 块内容应逐字相同");
+	assert(bossLeft.lazyScope === bossRight.lazyScope, `Boss lazyScope 不该因 [TASKS] 截断线后的改动而变：${bossLeft.lazyScope} ≠ ${bossRight.lazyScope}`);
+
+	// 2) 成员 Next：只渲染 title 或目标首行 120 字；queued 正文第 150 字节起同长替换 → 块相同且 scope 不变。
+	const queuedA = "b".repeat(300);
+	const queuedB = swapTail(queuedA, 150, "c");
+	const memberInput = (tasks) => ({ member: team.members.w1, team, tasks });
+	const memberTask = (id, text, state) => ({ taskId: id, assigner: "boss", assignerLabel: "boss", text, state });
+	const nextLeft = buildMemberState(
+		memberInput([memberTask("t-cur", "改接口", "active"), memberTask("t-next", queuedA, "queued")]),
+	);
+	const nextRight = buildMemberState(
+		memberInput([memberTask("t-cur", "改接口", "active"), memberTask("t-next", queuedB, "queued")]),
+	);
+	assert(nextLeft.state === nextRight.state, "前置：成员 Next 行应逐字相同");
+	assert(nextLeft.scope === nextRight.scope, `成员 scope 不该因 Next 未渲染的正文改动而变：${nextLeft.scope} ≠ ${nextRight.scope}`);
+
+	// 3) 省略的第 3 条：块里只剩「N other tasks omitted」计数，正文/标题变动都不该漂移。
+	const omittedLeft = buildMemberState(
+		memberInput([memberTask("t-cur", "改接口", "active"), memberTask("t-next", "补测试", "queued"), memberTask("t-3rd", queuedA, "queued")]),
+	);
+	const omittedRight = buildMemberState(
+		memberInput([memberTask("t-cur", "改接口", "active"), memberTask("t-next", "补测试", "queued"), memberTask("t-3rd", queuedB, "queued")]),
+	);
+	assert(omittedLeft.state === omittedRight.state, "前置：省略条目行应逐字相同");
+	assert(omittedLeft.scope === omittedRight.scope, `成员 scope 不该因被省略条目的正文而变：${omittedLeft.scope} ≠ ${omittedRight.scope}`);
+});
+
+await check("注入缓存：槽位口径 = [...active, ...queued] 前两条（queued-only 与混合顺序）", async () => {
+	const { buildMemberState } = await load("workflow/inject.js");
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "fix", manager: "m1", members: ["w1"] }],
+		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "fix", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "fix", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const statuses = [{ name: "w1", state: "running", lastEventAt: 1, taskId: "q1" }];
+	const swapTail = (text, at, ch) => text.slice(0, at) + ch.repeat(text.length - at);
+	const memberTask = (id, text, state, over = {}) => ({ taskId: id, assigner: "boss", assignerLabel: "boss", text, state, ...over });
+	const memberInput = (tasks) => ({ member: team.members.w1, team, tasks });
+	const bossTask = (id, text, state, over = {}) => ({ taskId: id, assigner: "user", assignerLabel: "用户", text, state, ...over });
+	const bossTasks = (tasks) => buildStewardState({ task: "巡检", team, statuses, bossTasks: tasks });
+
+	// parentTaskId 只有 Current 渲染、Next 不渲染：拿它当「谁占哪个槽」的判别器。
+	const long = "a".repeat(1300);
+
+	// 1) 成员 queued-only [q1, q2]：Current=q1（parentTaskId 入指纹）、Next=q2（只渲染 120 字首行/标题）。
+	const memberQueuedOnly = (mutate) => {
+		const tasks = [memberTask("q1", long, "queued"), memberTask("q2", long, "queued")];
+		mutate(tasks);
+		return buildMemberState(memberInput(tasks));
+	};
+	const q1Parent = memberQueuedOnly((tasks) => {
+		tasks[0].parentTaskId = "t-parent-1";
+	});
+	assert(memberQueuedOnly(() => {}).scope !== q1Parent.scope, "queued-only 时 q1 是 Current：改它的 parentTaskId 必须让 scope 失效");
+	const q2Parent = memberQueuedOnly((tasks) => {
+		tasks[1].parentTaskId = "t-parent-2";
+	});
+	assert(memberQueuedOnly(() => {}).scope === q2Parent.scope, "queued-only 时 q2 是 Next：parentTaskId 不渲染，不该漂移 scope");
+	const q2Title = memberQueuedOnly((tasks) => {
+		tasks[1].title = "换个标题";
+	});
+	assert(memberQueuedOnly(() => {}).scope !== q2Title.scope, "q2 的标题是 Next 的渲染物，改它必须失效");
+	const q1Tail = memberQueuedOnly((tasks) => {
+		tasks[0].text = swapTail(long, 1200, "z");
+	});
+	assert(memberQueuedOnly(() => {}).scope === q1Tail.scope, "q1 作 Current 时正文按 1200 渲染：截断线后改动不漂移");
+
+	// 2) Boss queued-only：同一口径（[TASKS] 与 formatMemberTasks 共用槽位）。
+	const bossQueuedOnly = (mutate) => {
+		const tasks = [bossTask("q1", long, "queued"), bossTask("q2", long, "queued")];
+		mutate(tasks);
+		return bossTasks(tasks);
+	};
+	assert(bossQueuedOnly(() => {}).lazyScope !== bossQueuedOnly((tasks) => {
+		tasks[0].parentTaskId = "t-parent-1";
+	}).lazyScope, "Boss queued-only 时 q1 是 Current：parentTaskId 必须入 lazyScope");
+	assert(bossQueuedOnly(() => {}).lazyScope === bossQueuedOnly((tasks) => {
+		tasks[1].parentTaskId = "t-parent-2";
+	}).lazyScope, "Boss queued-only 时 q2 是 Next：parentTaskId 不该入 lazyScope");
+
+	// 3) 混合顺序 [q0 queued, a1 active, a2 active, q3 queued]：active 全排前，Current=a1、Next=a2、q0/q3 只剩省略计数。
+	const mixed = (mutate) => {
+		const tasks = [
+			bossTask("q0", long, "queued"),
+			bossTask("a1", long, "active"),
+			bossTask("a2", "补测试", "active"),
+			bossTask("q3", long, "queued"),
+		];
+		mutate(tasks);
+		return bossTasks(tasks);
+	};
+	const mixedBase = mixed(() => {});
+	assert(mixedBase.lazyScope !== mixed((tasks) => {
+		tasks[1].parentTaskId = "t-parent-a1";
+	}).lazyScope, "混合顺序：active 排在 queued 前，a1 是 Current");
+	assert(mixedBase.lazyScope === mixed((tasks) => {
+		tasks[2].parentTaskId = "t-parent-a2";
+	}).lazyScope, "混合顺序：a2 是 Next，parentTaskId 不渲染");
+	assert(mixedBase.lazyScope === mixed((tasks) => {
+		tasks[0].text = swapTail(long, 10, "y");
+		tasks[3].title = "改个标题";
+	}).lazyScope, "混合顺序：q0/q3 被省略，正文与标题都不入 lazyScope");
+});
+
+await check("注入缓存：指纹与「实际渲染物」逐项对齐（Next 120 / 省略条目 / 返工与 GOAL/NOTES 无字数提示）", async () => {
+	const { buildMemberState } = await load("workflow/inject.js");
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "fix", manager: "m1", members: ["w1"] }],
+		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "fix", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "fix", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const statuses = [{ name: "w1", state: "running", lastEventAt: 1, taskId: "t-cur" }];
+	const swapTail = (text, at, ch) => text.slice(0, at) + ch.repeat(text.length - at);
+	const samePrefix = (a, b, cut) => a.slice(0, cut) === b.slice(0, cut) && a.length === b.length;
+
+	// 1) Boss Next：120 字目标首行是全部可见内容；第 150 字节起同长替换 → lazyScope 不变。
+	const bossNextA = "q".repeat(300);
+	const bossNextB = swapTail(bossNextA, 150, "r");
+	const bossTasks = (queuedText) => [
+		{ taskId: "t-cur", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" },
+		{ taskId: "t-next", assigner: "user", assignerLabel: "用户", text: queuedText, state: "queued" },
+	];
+	const bossNextLeft = buildStewardState({ task: "巡检", team, statuses, bossTasks: bossTasks(bossNextA) });
+	const bossNextRight = buildStewardState({ task: "巡检", team, statuses, bossTasks: bossTasks(bossNextB) });
+	assert(samePrefix(bossNextA, bossNextB, 120), "前置：Next 可见首行同长同前缀");
+	assert(bossNextLeft.state === bossNextRight.state, "前置：Boss 块内容应逐字相同");
+	assert(bossNextLeft.lazyScope === bossNextRight.lazyScope, `Boss lazyScope 不该因 Next 未渲染的正文改动而变：${bossNextLeft.lazyScope} ≠ ${bossNextRight.lazyScope}`);
+
+	// 2) Boss 省略的第 3 条：块里只剩省略行，正文/标题都不该入 lazyScope。
+	const bossOmitted = (thirdText, thirdTitle) => [
+		{ taskId: "t-cur", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" },
+		{ taskId: "t-next", assigner: "user", assignerLabel: "用户", text: "补测试", state: "queued" },
+		{ taskId: "t-3rd", assigner: "user", assignerLabel: "用户", text: thirdText, state: "queued", ...(thirdTitle ? { title: thirdTitle } : {}) },
+	];
+	const bossOmittedLeft = buildStewardState({ task: "巡检", team, statuses, bossTasks: bossOmitted(bossNextA, "") });
+	const bossOmittedRight = buildStewardState({ task: "巡检", team, statuses, bossTasks: bossOmitted(swapTail(bossNextA, 10, "s"), "改个标题") });
+	assert(bossOmittedLeft.state === bossOmittedRight.state, "前置：省略行应逐字相同");
+	assert(bossOmittedLeft.lazyScope === bossOmittedRight.lazyScope, `Boss lazyScope 不该因被省略条目的正文/标题而变：${bossOmittedLeft.lazyScope} ≠ ${bossOmittedRight.lazyScope}`);
+
+	// 3) 成员被省略条目的 title / parentTaskId / parentTitle：块里都不出现。
+	const memberTask = (id, text, state, over = {}) => ({ taskId: id, assigner: "boss", assignerLabel: "boss", text, state, ...over });
+	const memberInput = (tasks) => ({ member: team.members.w1, team, tasks });
+	const omittedMember = (over) =>
+		memberInput([memberTask("t-cur", "改接口", "active"), memberTask("t-next", "补测试", "queued"), memberTask("t-3rd", "跑迁移", "queued", over)]);
+	const omittedLeft = buildMemberState(omittedMember({}));
+	const omittedRight = buildMemberState(omittedMember({ title: "换个标题", parentTaskId: "t-parent-2", parentTitle: "上级二号" }));
+	assert(omittedLeft.state === omittedRight.state, "前置：成员块内容应逐字相同（省略条目只剩计数）");
+	assert(omittedLeft.scope === omittedRight.scope, `成员 scope 不该因被省略条目的 title/parentTaskId 而变：${omittedLeft.scope} ≠ ${omittedRight.scope}`);
+	assert(omittedLeft.lazyScope === omittedRight.lazyScope, `成员 lazyScope 不该因被省略条目的 parentTitle 而变：${omittedLeft.lazyScope} ≠ ${omittedRight.lazyScope}`);
+
+	// 4) Current 的最新返工要求：块里没有任何截断提示，只签裁剪后的正文——同侧长度变化稳，跨线可见变化仍失效。
+	const reworkState = (text) => buildMemberState(memberInput([memberTask("t-cur", "改接口", "active", { lastReworkText: text })]));
+	const reworkA = "w".repeat(1252);
+	const reworkLeft = reworkState(reworkA);
+	const reworkRight = reworkState(`${reworkA}zzzz`);
+	assert(reworkLeft.state === reworkRight.state, "前置：返工要求块内容应逐字相同（无提示、可见前缀同长）");
+	assert(reworkLeft.scope === reworkRight.scope, `成员 scope 不该因返工要求的总字数变化而变：${reworkLeft.scope} ≠ ${reworkRight.scope}`);
+	// 无提示不等于无变化：`truncateLines` 的截断正文末位换成「…」，跨线时可见文本确实变了，必须失效。
+	const reworkFull = reworkState("w".repeat(1200));
+	const reworkOver = reworkState("w".repeat(1201));
+	assert(reworkFull.state !== reworkOver.state && reworkFull.scope !== reworkOver.scope, "返工正文跨过 1200 截断线：末位换成「…」，可见文本变了，scope 必须失效");
+
+	// 5) 可见截断提示变化仍要失效：Current 正文的「共 N 字」是可见文案。
+	const bodyA = "x".repeat(1252);
+	const bodyB = `${bodyA}yyyy`;
+	const bodyLeft = buildMemberState(memberInput([memberTask("t-cur", bodyA, "active")]));
+	const bodyRight = buildMemberState(memberInput([memberTask("t-cur", bodyB, "active")]));
+	assert(bodyLeft.state !== bodyRight.state && bodyLeft.scope !== bodyRight.scope, "「共 N 字」提示变化必须让 scope 失效");
+
+	// 6) Boss [GOAL]：提示只写「已截断」不写字数——跨线时要失效，同侧已截断时只忽略总字数。
+	const goalState = (text) => buildStewardState({ task: text, team, statuses, bossTasks: [] });
+	const goalA = "g".repeat(302);
+	const goalLeft = goalState(goalA);
+	const goalRight = goalState(`${goalA}hh`);
+	assert(goalLeft.state === goalRight.state, "前置：[GOAL] 截断后可见正文与「已截断」提示应逐字相同");
+	assert(goalLeft.lazyScope === goalRight.lazyScope, `Boss lazyScope 不该因同侧目标总字数变化而变：${goalLeft.lazyScope} ≠ ${goalRight.lazyScope}`);
+	// 行边界跨线：300 字整行不截断，多出一行即被丢弃 → 可见正文逐字相同、只多出「已截断」提示行。
+	const goalUnder = goalState("g".repeat(300));
+	const goalOver = goalState(`${"g".repeat(300)}\nh`);
+	assert(goalOver.state.replace("… [已截断；完整目标：get_task()]\n", "") === goalUnder.state, "前置：跨线只新增「已截断」提示行，可见正文不变");
+	assert(goalUnder.lazyScope !== goalOver.lazyScope, "跨过截断线新增「已截断」提示行，lazyScope 必须失效");
+
+	// 7) 成员 [NOTES]：提示同样只写「已截断」，跨线失效、同侧只忽略总字数。
+	const notesState = (notes) => buildMemberState({ ...memberInput([memberTask("t-cur", "改接口", "active")]), notes });
+	const notesLeft = notesState(undefined);
+	const notesA = "n".repeat(802);
+	const notesOne = notesState(notesA);
+	const notesTwo = notesState(`${notesA}oo`);
+	assert(notesOne.state === notesTwo.state, "前置：笔记可见内容应逐字相同");
+	assert(notesOne.scope === notesTwo.scope, `成员 scope 不该因同侧笔记总字数变化而变：${notesOne.scope} ≠ ${notesTwo.scope}`);
+	const notesUnder = notesState("n".repeat(800));
+	const notesOver = notesState(`${"n".repeat(800)}\nz`);
+	assert(notesOver.state.includes("[已截断") && !notesUnder.state.includes("[已截断"), "前置：跨线只新增「已截断」提示行");
+	assert(notesOver.state.replace(/\n… \[已截断.*/, "") === notesUnder.state, "前置：跨线时笔记可见正文逐字相同");
+	assert(notesUnder.scope !== notesOver.scope, "跨过截断线新增「已截断」提示行，scope 必须失效");
+	assert(notesLeft.scope !== notesOne.scope, "前置：笔记正文本身必须仍在指纹里");
+});
