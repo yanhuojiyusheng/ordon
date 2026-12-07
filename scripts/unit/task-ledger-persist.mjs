@@ -30,7 +30,7 @@ import {
 } from "./lib/context.mjs";
 
 const { ProjectBusyError } = await load("project/lock.js");
-const { readTaskLedger, writeTaskLedger, TaskLedgerUnpersistedError, TaskStore } =
+const { readTaskLedger, readTaskLedgerState, writeTaskLedger, TaskLedgerUnpersistedError, TaskStore } =
 	await load("workflow/task-store.js");
 const { reportFile } = await load("project/paths.js");
 
@@ -8500,5 +8500,173 @@ await check(
 		});
 		assert(!existsSync(paths.assignedTasks), "读清楚过的旧包在有意移除记录后仍应被清理");
 		assert(warnings.length === 0, `合法旧包清理不得告警：${JSON.stringify(warnings)}`);
+	},
+);
+
+// ------------------- M. 旧包复活边界：已迁移的有效单被删后，保留的旧包不得把它复活
+
+/** 读 v2 账本头（含 `legacyMigrated` 已迁移名单）。 */
+function ledgerHeader(paths) {
+	return JSON.parse(readFileSync(paths.tasks, "utf8"));
+}
+
+await check(
+	"task-ledger-persist/M1-复活边界：A 迁入 v2 后被结单移除，重启再读不得从保留旧包复活 A，旧包字节保留",
+	async () => {
+		const fixture = freshProject("legacy-no-resurrect");
+		const paths = fixture.paths;
+		// 旧包：有效单 t-a + 非法行（缺 taskId）——非法行让旧包被保留，A 的残留行才有复活机会。
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a"), { target: "w1", text: "非法行" }] }),
+		);
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		const before = sha256(paths.assignedTasks);
+		const faults = [];
+		const first = readTaskLedger(paths, { onLegacyFault: (m) => faults.push(m) });
+		assert(first.has("t-a"), "前置：A 必须能从旧包迁入");
+		writeTaskLedger(paths, first, { onLegacyFault: (m) => faults.push(m) });
+		assert(existsSync(paths.assignedTasks), "含非法行的旧包必须保留");
+		assert(sha256(paths.assignedTasks) === before, "保留的旧包字节不得被改写");
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-a"), "迁移事实必须落盘进 v2 头");
+		// A 被 finish_task 结单：从 v2 移除（重启模拟）
+		const finished = new Map(first);
+		finished.delete("t-a");
+		writeTaskLedger(paths, finished, { onLegacyFault: (m) => faults.push(m) });
+		assert(!ledgerHeader(paths).tasks.some((rec) => rec.taskId === "t-a"), "前置：结单后 v2 里不该再有 A");
+		const restart = readTaskLedger(paths, { onLegacyFault: (m) => faults.push(m) });
+		assert(!restart.has("t-a"), `已结单的 A 不得被保留旧包复活：${JSON.stringify([...restart.keys()])}`);
+		assert(sha256(paths.assignedTasks) === before, "重启读不得改写保留的旧包");
+	},
+);
+
+await check(
+	"task-ledger-persist/M2-修好旧包后再读：去掉非法行后旧包可正常解析，已结单的 A 仍不复活，随后清理旧包",
+	async () => {
+		const fixture = freshProject("legacy-fixed-pack");
+		const paths = fixture.paths;
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a"), { target: "w1", text: "非法行" }] }),
+		);
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		const first = readTaskLedger(paths);
+		writeTaskLedger(paths, first);
+		const finished = new Map(first);
+		finished.delete("t-a");
+		writeTaskLedger(paths, finished);
+		// 人手工把旧包修好（只剩合法行 t-a），再读：旧包解析成功也不许复活已结单的 A。
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a")] }));
+		const faults = [];
+		const repaired = readTaskLedger(paths, { onLegacyFault: (m) => faults.push(m) });
+		assert(!repaired.has("t-a"), `修好旧包后 A 仍不得复活：${JSON.stringify([...repaired.keys()])}`);
+		assert(faults.length === 0, `修好的旧包不得再告警：${JSON.stringify(faults)}`);
+		writeTaskLedger(paths, repaired, { onLegacyFault: (m) => faults.push(m) });
+		assert(!existsSync(paths.assignedTasks), "解析成功且每条都已迁移的旧包应在写盘后被清理");
+		assert(!ledgerHeader(paths).tasks.some((rec) => rec.taskId === "t-a"), "清理旧包不得把 A 写回 v2");
+	},
+);
+
+await check(
+	"task-ledger-persist/M3-未迁入行仍迁入：旧包里的新增行照常合并，之后被删也不再复活",
+	async () => {
+		const fixture = freshProject("legacy-late-arrival");
+		const paths = fixture.paths;
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a"), { target: "w1", text: "非法行" }] }),
+		);
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		const first = readTaskLedger(paths);
+		writeTaskLedger(paths, first);
+		const finished = new Map(first);
+		finished.delete("t-a");
+		writeTaskLedger(paths, finished);
+		// 后来又多出一条从未迁入的 t-late（旧包同时保留非法行）
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a"), ledgerRecord(paths, "t-late"), { target: "w1" }] }),
+		);
+		const second = readTaskLedger(paths);
+		assert(second.has("t-late"), `从未迁入的行必须照常迁入：${JSON.stringify([...second.keys()])}`);
+		assert(!second.has("t-a"), "已结单的 A 不得借新行一起复活");
+		writeTaskLedger(paths, second);
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-late"), "新迁入行必须记入已迁移名单");
+		const dropped = new Map(second);
+		dropped.delete("t-late");
+		writeTaskLedger(paths, dropped);
+		const restart = readTaskLedger(paths);
+		assert(!restart.has("t-late"), `后迁入又被删的行同样不得复活：${JSON.stringify([...restart.keys()])}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/M4-写侧指纹门禁：读后被改动的旧包不清理、给诊断，v2 仍先落盘",
+	async () => {
+		const fixture = freshProject("legacy-fingerprint");
+		const paths = fixture.paths;
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a")] }));
+		const faults = [];
+		let legacyRead;
+		const read = readTaskLedgerState(paths, {
+			onLegacyFault: (m) => faults.push(m),
+			onLegacyRead: (result) => {
+				legacyRead = result;
+			},
+		});
+		// 读完之后别人又往旧包写了一条：删掉它就会连这条新行一起丢。
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a"), ledgerRecord(paths, "t-other")] }),
+		);
+		const changedBytes = sha256(paths.assignedTasks);
+		writeTaskLedger(paths, read.tasks, {
+			...(legacyRead ? { legacyRead } : {}),
+			onLegacyFault: (m) => faults.push(m),
+		});
+		assert(existsSync(paths.assignedTasks), "读后被改动的旧包不得删除");
+		assert(sha256(paths.assignedTasks) === changedBytes, "保留的旧包字节不得改动");
+		assert(
+			faults.some((m) => m.includes("在本次读取后被改动")),
+			`必须给出「旧包被改动」诊断：${JSON.stringify(faults)}`,
+		);
+		assert(ledgerHeader(paths).tasks.some((rec) => rec.taskId === "t-a"), "v2 必须先落盘（dirty 改动不能因旧包被改而丢）");
+	},
+);
+
+await check(
+	"task-ledger-persist/M5-关闭期第二道门禁：closing 期不得删保留的旧包、不得落盘，重启后已删单不复活",
+	async () => {
+		const fixture = freshProject("legacy-closing");
+		const paths = fixture.paths;
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a"), { target: "w1", text: "非法行" }] }),
+		);
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		const packBytes = sha256(paths.assignedTasks);
+		const store = new TaskStore(paths);
+		store.load();
+		assert(store.records.has("t-a"), "前置：旧包记录已迁入内存");
+		// 关闭期（进程正在退出）的结单只改内存：不落盘，也不许顺手清理旧包。
+		const closing = store.mutate(
+			(tasks, markDirty) => {
+				tasks.delete("t-a");
+				markDirty();
+			},
+			{ closing: true },
+		);
+		assert(closing.applied, "关闭期变更仍按既有语义返回已应用（仅内存）");
+		assert(existsSync(paths.assignedTasks), "关闭期不得删旧包");
+		assert(sha256(paths.assignedTasks) === packBytes, "关闭期不得改写旧包字节");
+		assert(!ledgerHeader(paths).tasks.some((rec) => rec.taskId === "t-a"), "关闭期不得落盘（v2 保持原样，A 只活在旧包里）");
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(restart.has("t-a"), "前置：关闭期没落盘，重启后 A 仍应从旧包迁回（这是「没提交」而不是「复活」）");
+		// 第二次门禁：正常结单落盘后，重启也不得复活。
+		const normal = new Map(restart);
+		normal.delete("t-a");
+		writeTaskLedger(paths, normal);
+		const afterRestart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!afterRestart.has("t-a"), `正常落盘结单后不得复活：${JSON.stringify([...afterRestart.keys()])}`);
 	},
 );
