@@ -1060,6 +1060,70 @@ await check("view/tasks-persistence：在途任务与结单/停止历史跨重�
 	}
 });
 
+await check("view/snapshot-frame：正常入口每帧只加载一次工作树映射且下一帧分支可见", async () => {
+	const { dir, paths } = freshProject("view-snapshot-worktree-once");
+	const team = makeTeamFixture(1, 2);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-view-snapshot-frame", deliverToBoss: () => {} });
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	rt.pool.abort = async () => {};
+	const activeTask = "t-frame-worktree";
+	let loads = 0;
+	let branch = `steward/${activeTask}`;
+	let realWorktreeList;
+	try {
+		rt.reload();
+		// 进入正常视图入口前写入一条在途任务；分支故意不写进账本，强制快照回查工作树映射。
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set(activeTask, {
+				taskId: activeTask,
+				target: "w1_1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "验证帧内工作树快照",
+				state: "active",
+				createdAt: 1,
+			});
+			markDirty();
+		});
+
+		realWorktreeList = rt.worktrees.worktreeList.bind(rt.worktrees);
+		// 只替身索引读取本身：每次真实快照入口应只经过这里一次；下一帧必须能读回新分支。
+		rt.worktrees.worktreeList = () => {
+			loads += 1;
+			return [{ taskId: activeTask, branch }];
+		};
+		const statuses = new Map([["w1_1", { state: "running", taskId: activeTask }]]);
+		const source = {
+			...makeSnapshotSource(team),
+			statuses: () => statuses,
+			worktreeBranches: () => new Map(rt.worktreeList().map((rec) => [rec.taskId, rec.branch])),
+			inFlightTasks: (worktreeBranches) => rt.inFlightTasks(worktreeBranches),
+			pendingTasks: () => new Map(),
+			reload: () => rt.reload(),
+		};
+		const feed = new ViewFeed();
+		const snapshotCtx = { inMode: true, bossCost: 0, bossTokens: 0, now: 1 };
+		const memberOf = (snapshot) => snapshot.departments.flatMap((dept) => dept.members).find((member) => member.name === "w1_1");
+
+		const first = buildViewSnapshot(source, feed, snapshotCtx);
+		assert(loads === 1, `同一帧应只加载一次工作树映射，实际 ${loads} 次`);
+		assert(memberOf(first)?.worktreeBranch === branch, `成员卡应共享帧内工作树分支：${JSON.stringify(memberOf(first))}`);
+		assert(first.tasks.find((task) => task.taskId === activeTask)?.worktreeBranch === branch, `在途任务应共享帧内工作树分支：${JSON.stringify(first.tasks)}`);
+
+		branch = `steward/${activeTask}-next`;
+		loads = 0;
+		const second = buildViewSnapshot(source, feed, { ...snapshotCtx, now: 2 });
+		assert(loads === 1, `下一帧应重新加载一次工作树映射，实际 ${loads} 次`);
+		assert(memberOf(second)?.worktreeBranch === branch, `下一帧成员卡应看到新分支：${JSON.stringify(memberOf(second))}`);
+		assert(second.tasks.find((task) => task.taskId === activeTask)?.worktreeBranch === branch, `下一帧在途任务应看到新分支：${JSON.stringify(second.tasks)}`);
+	} finally {
+		if (realWorktreeList) rt.worktrees.worktreeList = realWorktreeList;
+		await rt.stopAndWait();
+	}
+});
+
 await check("view/tasks-panel：k 键任务面板展示在途与历史、切换标签、详情查看与全尺寸渲染约束", () => {
 	const feed = new ViewFeed();
 	const team = makeTeamFixture(1, 2);

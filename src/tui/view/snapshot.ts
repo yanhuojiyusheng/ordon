@@ -26,7 +26,7 @@ export interface SnapshotSource {
 	recalls(): RecallView[];
 	worktreeBranches(): Map<string, string>;
 	pendingTasks(): Map<string, { target: string; text: string; assigner?: string }>;
-	inFlightTasks?(): ViewTaskItem[];
+	inFlightTasks?(worktreeBranches: ReadonlyMap<string, string>): ViewTaskItem[];
 	taskHistory?(): ViewTaskHistoryItem[];
 	waitingTargets?(): Map<string, string[]>;
 	resolveMemberModel?(member: Member): { model?: string; thinkingLevel?: string };
@@ -54,7 +54,7 @@ export function buildViewSnapshot(
 	const handovers = source.handoverCounts();
 	const worktrees = source.worktreeBranches();
 	const pendingTasks = source.pendingTasks();
-	const rawInFlight = source.inFlightTasks?.();
+	const rawInFlight = source.inFlightTasks?.(worktrees);
 	const planByTarget = new Map<string, TaskPlanSnapshot>();
 	if (rawInFlight) {
 		for (const item of rawInFlight) {

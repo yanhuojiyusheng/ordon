@@ -160,6 +160,7 @@
 | `view.ts` / `index.ts` | 全屏组件、键盘与鼠标处理、定时器、收起与恢复及对外导出 |
 
 - runtime 新增可选回调 `onViz`，在上表的埋点处发出消息，runtime 自身仍不碰 UI。
+- 每帧 `buildViewSnapshot` 只读取一次工作树索引，成员卡与在途任务共用同一份 `taskId → branch` 映射；下一帧重新读取，不跨帧缓存。
 - `steward.ts` 用 `message_update`、`tool_execution_start|end`、`input` 钩子把 boss 的实时数据喂给 feed。
 
 ## 隐私与安全

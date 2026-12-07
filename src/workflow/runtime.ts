@@ -3298,10 +3298,14 @@ export class StewardRuntime {
 		return out;
 	}
 
-	/** 返回当前全部未结单的在途/待验收任务明细（持久化于 `tasks.json`，支持跨重启查看）。 */
-	inFlightTasks(): InFlightTaskRecord[] {
+	/**
+	 * 返回当前全部未结单的在途/待验收任务明细（持久化于 `tasks.json`，支持跨重启查看）。
+	 * 视图构建可传入本帧已读出的工作树分支映射，避免同一帧再次扫描工作树索引；
+	 * 不传时仍自行读取，保留其它调用方的现行为。
+	 */
+	inFlightTasks(worktreeBranches?: ReadonlyMap<string, string>): InFlightTaskRecord[] {
 		this.tasks.reloadAssignedTasks();
-		const worktreeMap = new Map(this.worktreeList().map((rec) => [rec.taskId, rec.branch]));
+		const worktreeMap = worktreeBranches ?? new Map(this.worktreeList().map((rec) => [rec.taskId, rec.branch]));
 		const resolveAssignerLabel = (assigner: string, fallback?: string): string => {
 			if (assigner === "boss") return "boss";
 			if (assigner === "user") return "用户";
