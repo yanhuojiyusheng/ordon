@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
-import { reportFile, type StewardPaths } from "../project/paths.js";
+import { legacyLogFile, reportFile, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js";
 import type { TaskLifecycleState } from "./inject.js";
@@ -236,6 +236,44 @@ function legacyChangedMessage(paths: StewardPaths): string {
 	return `旧任务账本 assigned-tasks.json 在本次读取后被改动，已保留原文件、本次不清理（旧包只在字节指纹仍与读取时一致时删除）：${paths.assignedTasks}`;
 }
 
+/**
+ * 已结单/停止的任务历史（`task-history.jsonl`，兼容旧位置文件）里的 taskId 集合。
+ *
+ * 它是「这一行迁入过且已终结」的独立证据：结单/停止会把行从 v2 删掉并向历史追加一条，旧包却可能还留着它。
+ * 旧版本写的 v2 头没有 `legacyMigrated`，升级首读只能靠这份历史认出已终结的旧行，否则它们会复活。
+ * 证据边界：只在旧包里存在孤儿行（主表没有、也从未迁入）时才读历史；只认**终结态**
+ * `done`/`cancelled`/`stopped`（与 `task-history.ts:isValidOutcome` 同口径），缺 outcome/其他取值的行
+ * 一律不算证据（不能把有效旧单隐去）；坏行跳过。`taskId` 全仓唯一不回收，角色与 target 不参与判定；
+ * 历史按 500 行压缩，被裁掉的极旧结单记录无法凭历史识别 —— 那类行退回「从未迁入」可见，只补回不隐去、不删旧包。
+ */
+function settledTaskIds(paths: StewardPaths): Set<string> {
+	const ids = new Set<string>();
+	const legacy = legacyLogFile(paths, "task-history.jsonl");
+	const files = legacy === paths.taskHistory ? [paths.taskHistory] : [legacy, paths.taskHistory];
+	for (const file of files) {
+		let content: string;
+		try {
+			content = readFileSync(file, "utf8");
+		} catch {
+			// 没有历史文件/读不出来不影响迁移主路径：没有证据就按「从未迁入」处理。
+			continue;
+		}
+		for (const line of content.split("\n")) {
+			if (!line.trim()) continue;
+			try {
+				const row = JSON.parse(line) as { taskId?: unknown; outcome?: unknown };
+				if (!isRecord(row) || typeof row.taskId !== "string" || !row.taskId.trim()) continue;
+				// 只认终结态：普通/非终结历史行不得把有效旧单隐去（与 `task-history.ts` 的 `isValidOutcome` 同口径）。
+				if (row.outcome !== "done" && row.outcome !== "cancelled" && row.outcome !== "stopped") continue;
+				ids.add(row.taskId.trim());
+			} catch {
+				// 坏行跳过：历史整体可用性不靠单行。
+			}
+		}
+	}
+	return ids;
+}
+
 /** 回读盘上 v2 头里的已迁移名单（写盘侧缺省补齐用；读不到/坏账本时返回空，不影响主路径）。 */
 function readMigratedHeader(paths: StewardPaths): string[] {
 	try {
@@ -432,6 +470,16 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 	const legacy = readLegacyAssigned(paths);
 	options.onLegacyRead?.(legacy);
 	if (legacy.status === "parsed") {
+		// 升级首读（旧版本写的 v2 头没有 `legacyMigrated`）：旧包里那些已结单/停止、v2 已删掉的行，
+		// 只能靠结单历史（跨重启留存的独立证据）认出「迁入过且已终结」，不靠它就会在首读复活。
+		// 只在存在孤儿行时才读历史：没有孤儿行就不碰这份文件。
+		const orphans = legacy.records.filter((rec) => !map.has(rec.taskId) && !migrated.has(rec.taskId));
+		if (orphans.length > 0) {
+			const settled = settledTaskIds(paths);
+			for (const rec of orphans) {
+				if (settled.has(rec.taskId)) migrated.add(rec.taskId);
+			}
+		}
 		// 权威边界：v2 表里已经没有这条、但它已经迁入过（`migrated`）—— 那是结单/停活后被有意删掉的，
 		// 保留的旧包不得把它复活；旧包只补从未迁入过的行。已在主表里的照旧交给 mergeLegacyAssigned 按版本规则处理。
 		const pending = legacy.records.filter((rec) => map.has(rec.taskId) || !migrated.has(rec.taskId));

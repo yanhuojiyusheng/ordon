@@ -185,6 +185,41 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 	return { status: "parsed", records, invalid };
 }
 
+/**
+ * 已结单/停止的任务历史（`task-history.jsonl`，兼容旧位置文件）里的 taskId 集合。
+ *
+ * 前台 `settledTaskIds()`（`src/workflow/task-store.ts`）的镜像：rack 子进程走 strip-types 不能值导入重逻辑，
+ * 只能自解析，由 `scripts/unit/task-ledger-persist.mjs` 的两侧断言锁一致。
+ * 证据边界：只认**终结态**（`done`/`cancelled`/`stopped`）；普通/非终结历史行不得把有效旧单隐去；
+ * 历史缺失或读不出 = 没有证据，按「从未迁入」照常补位。taskId 全仓唯一不回收，角色/target 不参与判定。
+ */
+function settledHistoryTaskIds(stewardRoot: string): Set<string> {
+	const ids = new Set<string>();
+	for (const file of [join(stewardRoot, "task-history.jsonl"), join(stewardRoot, "logs", "task-history.jsonl")]) {
+		if (!existsSync(file)) continue;
+		let raw: string;
+		try {
+			raw = readFileSync(file, "utf8");
+		} catch {
+			continue;
+		}
+		for (const line of raw.split(/\r?\n/)) {
+			if (!line.trim()) continue;
+			let row: Record<string, unknown>;
+			try {
+				row = JSON.parse(line) as Record<string, unknown>;
+			} catch {
+				continue;
+			}
+			if (!row || typeof row !== "object") continue;
+			if (row.outcome !== "done" && row.outcome !== "cancelled" && row.outcome !== "stopped") continue;
+			const taskId = typeof row.taskId === "string" ? row.taskId.trim() : "";
+			if (taskId) ids.add(taskId);
+		}
+	}
+	return ids;
+}
+
 function legacyBrokenMessage(path: string, reason: string): string {
 	return `旧任务账本 assigned-tasks.json 读不出来（${reason}），已保留原文件、不参与合并；有效工单仍按主账本照常列出：${path}`;
 }
@@ -220,6 +255,15 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 		diagnostics.push(legacyBrokenMessage(legacyPath, legacy.reason));
 	} else if (legacy.status === "parsed") {
 		const merged = new Map(tasks.map((rec) => [rec.taskId as string, rec]));
+		// 升级首读（旧版本写的 v2 头没有 `legacyMigrated`）：旧包里已结单/停止、v2 已删掉的行，
+		// 靠结单历史认出「迁入过且已终结」，与前台 `readTaskLedgerState` 同口径；只在有孤儿行时才读历史。
+		const orphans = legacy.records.filter((rec) => !merged.has(rec.taskId as string) && !migrated.has(rec.taskId as string));
+		if (orphans.length > 0) {
+			const settled = settledHistoryTaskIds(stewardRoot);
+			for (const rec of orphans) {
+				if (settled.has(rec.taskId as string)) migrated.add(rec.taskId as string);
+			}
+		}
 		for (const rec of legacy.records) {
 			const existing = merged.get(rec.taskId as string);
 			if (!existing) {
