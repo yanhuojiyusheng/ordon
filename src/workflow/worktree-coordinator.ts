@@ -39,6 +39,15 @@ import {
 } from "./worktree.js";
 import { departmentBy, parentOf } from "../team/department.js";
 
+/** 部门主分支懒建的并发等待窗口：`git worktree add` 通常几百毫秒，留足另一个前台把目录与登记落盘。 */
+const DEPARTMENT_CREATE_WAIT_MS = 4_000;
+const DEPARTMENT_CREATE_POLL_MS = 150;
+
+/** 同步小睡：懒建是同步入口，跨进程等待只能阻塞轮询（窗口短、只在失败路径上，不进热路径）。 */
+function sleepMs(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /**
  * 协调并行写任务的隔离 worktree：分配锁、切换目录、预览、合并与丢弃。
  */
@@ -323,9 +332,31 @@ export class WorktreeCoordinator {
 	}
 
 	private dependentsRefusal(taskId: string, verb: string, records?: WorktreeRecord[]): string | undefined {
-		const dependents = this.dependentWorktrees(taskId, records);
-		if (dependents.length === 0) return undefined;
-		return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+		const list = records ?? this.worktreeList();
+		const dependents = this.dependentWorktrees(taskId, list);
+		if (dependents.length > 0) {
+			return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+		}
+		return this.unknownBaselineRefusal(list.find((entry) => entry.taskId === taskId), verb, list);
+	}
+
+	/**
+	 * 索引丢过之后重建的下级记录只剩 taskId 与分支：`base` 与 `parentTaskId` 都没了。它们**可能**仍是该部门分支
+	 * 的下级，只是没有任何字段能证实；而部门分支一旦被删，这些记录就永久失去合并目标（`mergeWorktree` 对缺基线
+	 * 的记录一律拒绝，也不替人猜目标）。所以宁可拒绝，也不拿猜测换一次「看起来成功」的清理。
+	 */
+	private unknownBaselineRefusal(
+		record: WorktreeRecord | undefined,
+		verb: string,
+		records: readonly WorktreeRecord[],
+	): string | undefined {
+		if (!record || !isDepartmentWorktree(record)) return undefined;
+		const stateOf = (entry: WorktreeRecord) => entry.stateRoot ?? this.cwd;
+		const unknowns = records.filter(
+			(entry) => entry.taskId !== record.taskId && entry.base === "" && stateOf(entry) === stateOf(record),
+		);
+		if (unknowns.length === 0) return undefined;
+		return `拒绝${verb} ${record.taskId}：同一状态目录还有 ${unknowns.length} 项工作树缺少基线记录（${unknowns.map((entry) => entry.taskId).join("、")}），无法确认它们是否以下级身份依赖该部门分支；请先恢复 worktree 索引（或逐项核对后单独处理），否则这些下级会永久失去基线分支与合并目标。`;
 	}
 
 	/**
@@ -354,7 +385,12 @@ export class WorktreeCoordinator {
 	private discardValidityRefusal(record: WorktreeRecord): string | undefined {
 		const validity = inspectWorktreeValidity(record);
 		if (!validity.valid) return undefined;
-		return `拒绝丢弃 ${record.taskId}：隔离目录仍有未合入有效内容（${validity.reason}）。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
+		// 「缺少基线记录」是**无法判定**，不是「确有未合入内容」：把它说成后者会让人以为只能 force 硬删。
+		const unknownBaseline = record.base === "" || validity.reason.includes("缺少基线记录") || validity.reason.includes("基线未知");
+		const why = unknownBaseline
+			? `无法确认该目录是否还有未合入内容（${validity.reason}），恢复基线记录后可重新判定`
+			: `隔离目录仍有未合入有效内容（${validity.reason}）`;
+		return `拒绝丢弃 ${record.taskId}：${why}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
 	}
 
 	private mainWriterRefusal(isNested: boolean, options: { mainWriter?: string }): string | undefined {
@@ -521,8 +557,13 @@ export class WorktreeCoordinator {
 			released.push(member);
 		}
 		const result = run();
-		if (result.ok || released.length === 0) return result;
-		return { ...result, message: `${result.message}${await this.rebindHolders(released, taskId, options.shouldRebind)}` };
+		if (released.length === 0) return result;
+		const restoreNote = await this.rebindHolders(released, taskId, options.shouldRebind);
+		// 成功不等于现场已清理：零提交 squash、被忽略的交付物、`strategy: "no-ff"` 保留历史都会留下目录与分支。
+		// 此时把部长静默挪回主目录会让它在根仓直写（manager 守卫生效）时无从下手，回执也必须交代归属。
+		const rebound = released.filter((member) => this.boundWorktrees.has(member));
+		const reboundNote = rebound.length > 0 ? `\n现场保留，驻留成员已重新绑定：${rebound.join("、")}` : "";
+		return { ...result, message: `${result.message}${reboundNote}${restoreNote}` };
 	}
 
 	/** 操作失败后把仍具资格的驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
@@ -560,6 +601,22 @@ export class WorktreeCoordinator {
 		if (!name) return undefined;
 		const id = departmentWorktreeId(name);
 		return this.worktreeList().find((record) => record.taskId === id && (isDepartmentWorktree(record) || record.department === name));
+	}
+
+	/**
+	 * 等并发赢家把部门主分支落到盘上（目录已 checkout、分支与记录一致）。
+	 *
+	 * 只在建树失败后调用：此时记录里还没有就绪的部门树，所以重新读到就绪记录必然是别人的成果，
+	 * 按 `created:false` 幂等返回即可，不必让调用方人工重试。
+	 */
+	private awaitRacedDepartmentWorktree(taskId: string): WorktreeRecord | undefined {
+		const deadline = Date.now() + DEPARTMENT_CREATE_WAIT_MS;
+		for (;;) {
+			const record = this.worktreeOf(taskId);
+			if (record && existsSync(record.path) && (!record.branch || currentBranch(record.path) === record.branch)) return record;
+			if (Date.now() >= deadline) return undefined;
+			sleepMs(DEPARTMENT_CREATE_POLL_MS);
+		}
 	}
 
 	/**
@@ -663,6 +720,17 @@ export class WorktreeCoordinator {
 				message: `已为部门「${name}」建立主分支 ${record.branch}（基线 ${record.base}，目录 ${record.path}）`,
 			};
 		} catch (error) {
+			// 走到这里说明调用前还没有就绪记录：此刻重新读到的就绪部门树必然来自并发赢家（另一个前台/进程正在
+			// `git worktree add`）。部门主分支是幂等资源，落败方不该让派活或 `worktree init` 因一次抢占位失败而整体失败。
+			const raced = this.awaitRacedDepartmentWorktree(deptId);
+			if (raced) {
+				return {
+					ok: true,
+					record: raced,
+					created: false,
+					message: `部门「${name}」主分支已由并发进程建成就绪：${raced.branch}（目录 ${raced.path}）`,
+				};
+			}
 			return { ok: false, message: `建立部门「${name}」主分支失败：${(error as Error).message}` };
 		}
 	}
@@ -925,6 +993,12 @@ export class WorktreeCoordinator {
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
 		for (const record of records) {
+			// 仍有成员驻留（持有共享锁）的目录：批量清理要跳过并说清是谁占着，而不是把它报成一句「正在使用」的忙碌错误。
+			const holders = this.holdersOf(record.path);
+			if (holders.length > 0) {
+				failed.push(`${record.taskId}：仍有成员驻留该工作树（${holders.join("、")}），批量清理已跳过；请先让这些成员离开或用单条 drop 处理。`);
+				continue;
+			}
 			const res = this.discardWorktree(record.taskId, options);
 			if (res.ok) droppedIds.push(record.taskId);
 			else failed.push(`${record.taskId}：${res.message}`);

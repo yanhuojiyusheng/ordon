@@ -454,6 +454,14 @@ export function pruneStaleWorktreeLocks(
 	return removed;
 }
 
+/**
+ * 部门主分支的 taskId 一律由 `departmentWorktreeId` 生成、以 `dept-` 开头（普通任务恒为 `t-<时间戳>-<哈希>`）。
+ * 索引丢失后这是唯一还能确定的身份线索：没有它，部门树会被当成普通任务树，驻留、嵌套目标与下级保护一并失效。
+ */
+function looksLikeDepartmentId(taskId: string): boolean {
+	return taskId.startsWith("dept-");
+}
+
 function recordFile(path: string): string {
 	return join(dirname(dirname(path)), "worktree-index", `${basename(path)}.json`);
 }
@@ -517,7 +525,16 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 		const taskId = basename(path);
 		const branchLine = parts.find((line) => line.startsWith("branch refs/heads/"));
 		const actualBranch = branchLine ? branchLine.slice("branch refs/heads/".length) : "";
-		records.set(path, { taskId, root, stateRoot: stateRootOf(matchedState), path, branch: actualBranch, base: "", createdAt: 0 });
+		records.set(path, {
+			taskId,
+			root,
+			stateRoot: stateRootOf(matchedState),
+			path,
+			branch: actualBranch,
+			base: "",
+			createdAt: 0,
+			...(looksLikeDepartmentId(taskId) ? { kind: "department" as const } : {}),
+		});
 	}
 	// 兜底扫盘：捕获未登记在 git worktree 或索引损坏遗留的孤儿目录，避免 /steward clear 永久卡死且无法处理。
 	for (const state of states) {
@@ -532,7 +549,16 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);
 			const branch = detected && isWorktreeBranch(detected, teamName) ? detected : "";
-			records.set(path, { taskId: entry, root, stateRoot, path, branch, base: "", createdAt: 0 });
+			records.set(path, {
+				taskId: entry,
+				root,
+				stateRoot,
+				path,
+				branch,
+				base: "",
+				createdAt: 0,
+				...(looksLikeDepartmentId(entry) ? { kind: "department" as const } : {}),
+			});
 		}
 	}
 	return [...records.values()];
