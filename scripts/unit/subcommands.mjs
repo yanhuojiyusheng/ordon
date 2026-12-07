@@ -1757,6 +1757,11 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 			PI_UNIT_CACHE_DIR: cacheBase,
 			PI_UNIT_COMPILE_GATE: gate,
 			PI_UNIT_VERBOSE: "",
+			// 夹具自己的就绪/信号预算是 15s+20s，远大于包装进程默认 2.5s 的握手超时：
+			// 机器一抖，父端还停在「ready 之后、信号之前」，包装进程就先握手超时自愈退出，
+			// 于是把「构建期中断」测成「构建失败」，误报成夹具竞态。这里把该夹具的握手预算
+			// 显式抬到全夹具预算之上（生产默认值 2500ms 不变，自清理语义仍由专门用例守着）。
+			PI_UNIT_GATE_TIMEOUT_MS: "60000",
 			...(options.env ?? {}),
 		},
 		stdio: ["ignore", "pipe", "pipe"],
@@ -1768,20 +1773,27 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 	child.stderr.on("data", (chunk) => {
 		out += chunk;
 	});
-	// 显式闸门：编译包装进程已落 ready 文件才发信号，确保打在「冷构建正在进行」这一刻。
-	let wrapperPid = 0;
-	const deadline = Date.now() + 15_000;
-	while (!existsSync(readyFile) && Date.now() < deadline && child.exitCode === null) {
-		await new Promise((resolve) => setTimeout(resolve, 20));
-	}
-	if (existsSync(readyFile)) wrapperPid = Number(readFileSync(readyFile, "utf8").trim());
-	const wrapperGroupBefore = groupAlive(wrapperPid);
-	child.kill(signal);
-	const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
-	const result = await new Promise((resolve) => {
+	// spawn 后立刻只注册一次结算：正常信号退出（exitCode 为 null、signalCode 有值）与「包装进程先自愈
+	// 退出」共用同一 Promise，不再分两条分支、也不猜测 close 是否早于监听器；await 它时 close 已在 stdio
+	// 收尾之后触发，上面的 out 必然收全。
+	const settled = new Promise((resolve) => {
 		child.on("close", (exitCode, exitSignal) => resolve({ exitCode, exitSignal }));
 		child.on("error", (error) => resolve({ exitCode: null, exitSignal: null, error }));
 	});
+	// 显式闸门：编译包装进程已落 ready 文件才发信号，确保打在「冷构建正在进行」这一刻。
+	let wrapperPid = 0;
+	const deadline = Date.now() + 15_000;
+	while (!existsSync(readyFile) && Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	if (existsSync(readyFile)) wrapperPid = Number(readFileSync(readyFile, "utf8").trim());
+	// 包装进程若已先退（典型是握手超时自愈），就不要再假装「被信号打断」：不 kill，直接等同一结算，
+	// 由用例断言它不该早退，并保留完整输出作为真错因。
+	const exitedEarly = child.exitCode !== null || child.signalCode !== null;
+	const wrapperGroupBefore = !exitedEarly && groupAlive(wrapperPid);
+	if (!exitedEarly) child.kill(signal);
+	const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+	const result = await settled;
 	clearTimeout(killer);
 	const leftovers = readdirSync(cacheBase).filter((name) => name.startsWith("steward-unit-build-"));
 	await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1796,7 +1808,7 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 		}
 	}
 	rmSync(cacheBase, { recursive: true, force: true });
-	return { ...result, out, wrapperPid, wrapperGroupBefore, wrapperGroupAfter, wrapperAlive, leftovers, code };
+	return { ...result, out, wrapperPid, wrapperGroupBefore, wrapperGroupAfter, wrapperAlive, leftovers, code, exitedEarly };
 }
 
 await check("unit runner：冷构建期收到 SIGINT/SIGTERM 也走中断汇总，并清掉编译子进程与临时现场", async () => {
@@ -1826,12 +1838,20 @@ await check("unit runner：冷构建期收到 SIGINT/SIGTERM 也走中断汇总�
 			res.out.includes("已通过 0，失败 0，跳过 0，未跑 1 个域"),
 			`${signal}：未结算任何用例前计数应为 0：out=${res.out}`,
 		);
+		assert(
+			!res.exitedEarly,
+			`${signal}：包装进程不得在收到信号前退出（真实原因多半是握手超时，此时不是「构建期中断」）：out=${res.out}`,
+		);
 		assert(res.wrapperGroupBefore, `${signal}：detached 拉起的编译子进程必须就是进程组长（pid=${res.wrapperPid}）：out=${res.out}`);
 		assert(!res.wrapperAlive, `${signal}：编译包装子进程必须被组杀回收（pid=${res.wrapperPid}）：out=${res.out}`);
 		assert(!res.wrapperGroupAfter, `${signal}：整个编译进程组都必须收净（pid=${res.wrapperPid}）：out=${res.out}`);
 		assert(
 			res.leftovers.length === 0,
 			`${signal}：本次独占的临时编译目录必须清掉，实际残留 ${res.leftovers.join(", ")}`,
+		);
+		assert(
+			!res.out.includes("闸门握手超时"),
+			`${signal}：夹具预算必须盖过包装进程握手预算，不得把「构建期中断」误判成「构建失败」：out=${res.out}`,
 		);
 		assert(
 			!res.out.includes("中断收口未完全回收"),
