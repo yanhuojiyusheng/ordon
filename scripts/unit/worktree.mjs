@@ -6972,3 +6972,28 @@ await check("drop-refusal：基线未知时文案不得谎称「仍有未合入�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+await check("dept-settle：零提交 squash 保留现场时不得静默释放驻留部长", async () => {
+	const dir = freshRepo("wt-dept-zero-commit");
+	const fixture = await deptFixture(dir, "dept-zero-commit");
+	const { rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部", rt.team, { owner: "m1" });
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const bound = await rt.worktrees.bindMemberWorktree("m1", deptWt);
+		assert(bound === undefined && rt.worktrees.isBound("m1"), `部长应驻留在部门主分支：${bound}`);
+		// 部门分支与根各留一条内容等价的空提交：squash 无差异 → 不产出新提交 → 现场（目录与分支）必须保留。
+		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "root empty"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "dept empty"], { cwd: deptWt.path });
+		const merged = await rt.worktrees.settleWorktree(deptWt.taskId, "merge", () => rt.mergeWorktree(deptWt.taskId), {
+			isMemberActive: () => false,
+		});
+		assert(merged.ok, `零提交 squash 应保留现场并返回成功：${merged.message}`);
+		assert(existsSync(deptWt.path), `零提交 squash 必须保留工作树目录：${merged.message}`);
+		assert(rt.worktrees.isBound("m1"), `现场仍在时部长必须重新驻留，不得被静默挪回主目录：${merged.message}`);
+		assert(merged.message.includes("重新绑定"), `回执必须交代驻留成员的归属：${merged.message}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

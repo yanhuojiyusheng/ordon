@@ -557,8 +557,13 @@ export class WorktreeCoordinator {
 			released.push(member);
 		}
 		const result = run();
-		if (result.ok || released.length === 0) return result;
-		return { ...result, message: `${result.message}${await this.rebindHolders(released, taskId, options.shouldRebind)}` };
+		if (released.length === 0) return result;
+		const restoreNote = await this.rebindHolders(released, taskId, options.shouldRebind);
+		// 成功不等于现场已清理：零提交 squash、被忽略的交付物、`strategy: "no-ff"` 保留历史都会留下目录与分支。
+		// 此时把部长静默挪回主目录会让它在根仓直写（manager 守卫生效）时无从下手，回执也必须交代归属。
+		const rebound = released.filter((member) => this.boundWorktrees.has(member));
+		const reboundNote = rebound.length > 0 ? `\n现场保留，驻留成员已重新绑定：${rebound.join("、")}` : "";
+		return { ...result, message: `${result.message}${reboundNote}${restoreNote}` };
 	}
 
 	/** 操作失败后把仍具资格的驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
