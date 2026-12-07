@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	LiveContext,
 	ROLE_TOOLS,
@@ -6588,10 +6589,27 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 	const auto = await tool.execute("r5", { text: "交卷", kind: "done" });
 	assert(!auto.isError && emitted.length === 2 && emitted[1].taskId === "t-own-1", `未指定且唯一活跃单仍自动绑定：${JSON.stringify(auto)}`);
 });
+/**
+ * 真池覆盖只在确实有模型凭据时跑：有 auth.json 内容或任一 *_API_KEY 即视为可用。
+ * 缺失时由用例显式 skip（计入汇总的「跳过」），绝不让一个环境依赖把整域拖中止。
+ */
+function hasModelCredentials() {
+	try {
+		const authFile = join(getAgentDir(), "auth.json");
+		if (existsSync(authFile)) {
+			const auth = JSON.parse(readFileSync(authFile, "utf8") ?? "{}");
+			if (auth && Object.keys(auth).length > 0) return true;
+		}
+	} catch {
+		// 读不到/格式不认识就当没有，走 skip；真链路覆盖缺失要显性可见。
+	}
+	return Object.keys(process.env).some((key) => key.endsWith("_API_KEY") && process.env[key] !== "");
+}
+
 // 超时重试重复投递：rack 成员 RPC 的同一操作在重投后只能落盘/投递一次。三层共用同一入口
 // `handleMemberRpc`：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次；
 // 第一次完成后再来的同形调用是真新请求，必须照常执行。
-{
+await check("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模型凭据）", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-"));
 	const gate = Promise.withResolvers();
 	let gateOpen = false;
@@ -6599,10 +6617,11 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 		buildSampleTeam(dir);
 		const runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} });
 		const inserted = [];
-		const realInsert = runtime.pool.insert.bind(runtime.pool);
+		// 只验证 RPC 去重层：用假 insert 卡住投递即可，不 spawn 真成员会话。
+		// 旧码把真池塞进这个顶层块，无模型凭据时整域中止且不打印汇总。
 		runtime.pool.insert = (...args) => {
 			inserted.push(args);
-			return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
+			return gateOpen ? Promise.resolve("") : gate.promise.then(() => "");
 		};
 		const notePath = notesFile(runtime.paths, "w1");
 		const flush = async () => {
@@ -6649,7 +6668,52 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 		gate.resolve();
 		rmSync(dir, { recursive: true, force: true });
 	}
-}
+});
+
+// 有模型凭据时再补一遍真池覆盖：假池保证了去重判据，真池保证判据能挂到真实投递上。
+await check("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（需模型凭据）", async () => {
+	if (!hasModelCredentials()) skip("本机没有模型凭据（auth.json 为空且无 *_API_KEY），真池链路覆盖跳过");
+	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
+	const gate = Promise.withResolvers();
+	let gateOpen = false;
+	try {
+		buildSampleTeam(dir);
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} });
+		const inserted = [];
+		const realInsert = runtime.pool.insert.bind(runtime.pool);
+		runtime.pool.insert = (...args) => {
+			inserted.push(args);
+			return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
+		};
+		const flush = async () => {
+			for (let i = 0; i < 8; i += 1) await Promise.resolve();
+		};
+
+		const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
+		const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
+		await flush();
+		const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
+		await flush();
+		assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
+		gateOpen = true;
+		gate.resolve();
+		const [first, second] = await Promise.all([talkFirst, talkSecond]);
+		assert(first.ok && second.ok, `真池两路都应以成功回执放行：${first.text} / ${second.text}`);
+		assert(second.text === first.text, `真池在途合并应回放同一回执：${first.text} / ${second.text}`);
+		assert(inserted.length === 1, `真池同形在途重试只能投递一次：${inserted.length}`);
+
+		const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
+		assert(talkThird.ok, `真池完成后同形新请求应正常执行：${talkThird.text}`);
+		assert(inserted.length === 2, `真池完成后同形新请求必须再次投递：${inserted.length}`);
+		assert(String(inserted[1][1]).includes("换号重试只投递一次"), `真池第二次投递应带原始文本：${String(inserted[1][1])}`);
+		runtime.stopAndWait?.();
+		runtime.stop();
+	} finally {
+		gateOpen = true;
+		gate.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 await check("task-model/delegate-empty-hire：空 hire 数组不得静默退回建单", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-empty-hire-"));
