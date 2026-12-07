@@ -70,6 +70,31 @@ await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 
 	rmSync(dir, { recursive: true, force: true });
 });
 
+// ───────────────────────── fire 失败回执的错误标记 ─────────────────────────
+// 旧码 `fire({ names: ["不存在"] })` 只回 `details.ok=false`，工具层没有 isError：
+// 模型与界面会把这次失败回执当成成功回执。这里直接钉工具入口（含成功态回归）。
+await check("M7b：fire 失败回执带 isError，成功态不带", async () => {
+	const { createFireTool } = await load("tools/boss/fire.js");
+	let seen;
+	const tool = createFireTool(() => ({
+		async fire(names) {
+			seen = names;
+			return names.includes("nobody")
+				? { ok: false, message: "unknown member: nobody" }
+				: { ok: true, message: "已暂离 w1" };
+		},
+	}));
+	const failed = await tool.execute("fire-fail", { names: ["nobody"] }, undefined, undefined, {});
+	assert(seen.join() === "nobody", `fire 应把 names 原样交给 runtime，实际 ${seen}`);
+	assert(failed.details.ok === false, "失败回执 details.ok 应为 false");
+	assert(failed.isError === true, `失败回执必须带 isError（旧码为 ${failed.isError}）`);
+	assert(failed.content[0].text === "unknown member: nobody", "失败文案不变");
+	const okRes = await tool.execute("fire-ok", { names: ["w1"] }, undefined, undefined, {});
+	assert(okRes.details.ok === true, "成功回执 details.ok 应为 true");
+	assert(!okRes.isError, `成功回执不应带 isError，实际 ${okRes.isError}`);
+	assert(okRes.content[0].text === "已暂离 w1", "成功文案不变");
+});
+
 // ───────────────────────── M12：/steward 的子命令参数 ─────────────────────────
 // 三条都是「解析 / 参数取错」的毛病，所以直接调 runStewardCommand（生产走同一份代码）。
 const makeCmdDeps = (dir) => {
