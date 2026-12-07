@@ -22,7 +22,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
                                  # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
 /steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 四页签任务/等待树面板，Esc/q 退出）
-/steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离
+/steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离（模型侧 dept 工具另支持 dissolve 解散空壳部门）
 /steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
 /steward hire w1:阿岩 --部门 docs  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（空团队首批与超阈值扩编弹审批）
 /steward fire w1                # 暂离（开除）：停活归档，30 分钟内可 recall 恢复原会话；逾期离职，同名再招是新人（代次+1）
@@ -41,7 +41,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
 /steward plan                   # 打开视图「执行计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端输出纯文本）
-/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> / drop <taskId|--all> / prune
+/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <标题>] / drop <taskId|--all> / prune
 /steward team [list|create|use|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；仅用户可切换，对 boss 完全透明）
 /steward logs [行数|clear]      # 查看（或清空）全局崩溃日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
 /steward help [子命令]          # 查看全部专属命令总览或指定子命令用法（也支持 /steward -h、/steward <子命令> -h）
@@ -79,7 +79,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 用 `/steward switch <编号|代号|name>` 选中成员后，输入框里的每一句都直接送给那个人（若成员正在 `wait` 则作为补充信息送入当前任务，否则建单执行），boss 不再经手。输入框边框由 accent 变绿、状态条变成 `steward · 对话对象 阿岩`、输入框上方提示 `▸ 正在和 阿岩 说话 · /steward switch boss 回到 boss`，一眼能看出这句话给谁。编号按当前分组名单排列，人员或部门调整后以最新名单为准。代号重名时报错，请用内部 `name`。纯数字名字用 `/steward switch name:1` 这样的写法。
 
-派活与对话都会带上发送者前缀：boss 用 `[from boss]`（或 `[talk from boss]`），主管用自己的代号如 `[from 阿管]`，用户的输入用 `[from user]`。正式派活用 `create_task`，非阻塞对话或打回修改用 `talk`，成员向上汇报与交卷用 `report`。
+派活与对话都会带上发送者前缀：boss 用 `[from boss]`（或 `[talk from boss]`），主管用自己的代号如 `[from 阿管]`，用户的输入用 `[from user]`。正式派活用 `create_task`，验收打回返工用 `rework_task`，纯沟通纠偏用 `talk`（不动工单状态），成员向上汇报与交卷用 `report`（`kind` 必填）。
 
 ## 等待与恢复
 
@@ -91,18 +91,19 @@ boss 和所有成员在有在途任务或待回复消息时可单独调用 `wait
 
 boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定 + 跨轮原地冻结**（仅在编制/计划/黑板/目标/告警等慢变 scope 变化、压缩或切分支时删老块并在新尾部重锚），既不会每个请求都在历史中段留下一墙重复块，也最大程度保住 GPT/OpenAI 等隐式前缀缓存。
 
-- **boss**：持有 `[GOAL]`、稳定编制 `[TEAM]`（不含实时忙闲、工具名与在途工单）、`[TASKS]`（自身根任务精简游标）、`[BOARD]`、`[NOW]`；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_task()` 拉取。
+- **boss**：持有 `[GOAL]`（未建根单时）、稳定编制 `[TEAM]`（一级直属与在任部长完整列出，在任部长麾下的二级普通员工折叠为 `worker×N · reviewer×M` 角色统计以收敛越级冲动，不含实时忙闲、工具名与在途工单）、`[TASKS]`（自身根任务精简游标）、`[BOARD]`，以及**事件驱动**的 `[NOW]`（仅在空团队、待批/拒批、缺根任务、团队暂停或成员卡死告警时按需出现，常态平稳期自动隐去）；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_task()` 拉取。
 - **成员**：持有分层 `[BOARD]`（直属成员看根看板 `.pi/steward/board.md` 全文；部门成员与部长看「上一级看板标题大纲 + 本级 `.pi/steward/boards/<dept>.md` 正文」，改上级正文不动标题零重锚）、按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、`[NOTES]` / `[FACTS]` 及 `[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）。
 - **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带把未完结 `Plan` 附在 `Current` 任务下方。成员吐字时聚焦日志随之刷新（16ms 节流）。
 
-## 协作四原语与回执怎么回来
+## 协作原语与回执怎么回来
 
-任务派发、结单、日常对话与向上汇报拆为四个正交工具（详见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)）：
+任务派发、修订、返工、结单、纯沟通与向上汇报拆为正交原语（详见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)）；同时成员侧所有管理、看板与工作树工具均通过 `rack ↔ host` 同步请求-响应 RPC（`member_rpc`）在当轮 `tool_result` 直接拿到真实执行结果，无需额外异步消息唤醒：
 
-- **`create_task`（正式派活）**：boss 可派全员，部长可派本部门成员或其他部门现任部长（直属与普通成员无此工具）。新任务写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\n新增任务 <taskId>（详情见下方最新状态块 [TASKS]）`。非写角色（部长 / 审查 / 规划）支持多任务并行激活，消除跨部门 AB-BA 死锁。
-- **`finish_task`（验收结单）**：无论单条还是多条任务统一由派活上级或 boss 调用 `finish_task` 结单（`done` / `cancelled`），落盘报告、从成员 `[TASKS]` 删除该任务并重锚最新状态块。
-- **`talk`（在途纠偏 / 阻断澄清 / 打回返工）**：全员可用但标为 `model-only`（`talk({ target, text, taskId? })`，正文限 400 字内），仅限在途任务的紧急纠偏、阻断性单点澄清或打回返工（对 `pending_review` 工单打回会改写账本回 `active`、重挂隔离 worktree 并入队；查进度请用 `get_task`，共享背景用 `board`/`note`，禁贴代码/日志与「收到/好的」等礼貌回执）。草案期、团队暂停或越权调用统一拦截并返回 `blocked`；支持取消信号透传与投递失败显式报错。权限硬校验：boss 可 talk 任意成员（禁止自发自收）；部长可 talk boss、本部门与其他部长；直属 boss 成员可 talk boss、所有部长与其他直属同事；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
-- **`report`（向上汇报与交卷）**：支持 `kind: "progress" | "blocker" | "done"`，带 `taskId` 时精准路由给派活人。成员做完任务调 `report({ taskId, kind: "done", text })` 提交验收，由派活人确认后调 `finish_task` 结单；未调 `report(done)` 直接结束回合时自动兜底转发并提醒上级结单。
+- **`create_task` / `update_task`（正式派活与契约修订）**：boss 默认只向直属人员（无部门直属成员 + 一级在任 `manager`）派活——部门有在任部长时工具层默认硬拦越级直派（仅部长空缺自动放行，或紧急止损显式传 `overrideManager: true`）；部长可派本部门直属成员、直属子部门部长或同父级兄弟部长（直属与普通成员无此工具）。新任务写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\n新增任务 <taskId>（详情见下方最新状态块 [TASKS]）`。需求演进调 `update_task` 就地修订。非写角色（部长 / 审查 / 规划）支持多任务并行激活，消除跨部门 AB-BA 死锁。
+- **`rework_task`（显式打回返工）**：验收未通过时由派活人或 boss 调用 `rework_task({ taskId, text })`（限 1200 字内），在同一账本事务内将工单重激活回 `active`、把 `[最新返工要求]` 持久化写入成员 `[TASKS]`（防压缩遗忘）、保留成员既有 `plan`、重挂原隔离 `worktree` 并入队续跑。
+- **`finish_task`（验收结单）**：无论单条还是多条任务统一由派活上级或 boss 调用 `finish_task` 结单（`done` / `cancelled`），落盘报告、从成员 `[TASKS]` 删除该任务并重锚最新状态块（结清全部下属子单后再结 boss 根单）。
+- **`talk`（纯沟通纠偏与阻断澄清，不动工单状态）**：全员可用但标为 `model-only`（`talk({ target, text, taskId?, overrideManager? })`，正文限 400 字内），仅限在途纠偏、验收前单点事实核实或阻断澄清——**绝不改动工单状态、不重激活 `pending_review` 也不重挂 `worktree`**（若目标持有 `pending_review` 工单，回执会自动提示打回返工应改调 `rework_task`；查进度用 `get_task`，共享背景用 `board`/`note`，禁贴代码/日志与「收到/好的」等礼貌回执）。空团队首建期、团队暂停或越权调用统一拦截并返回 `blocked`；boss 侧同样受直属指挥门禁保护；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
+- **`report`（向上汇报与交卷，`kind` 必填）**：必填 `kind: "progress" | "blocker" | "done"`（不再隐式回退 `blocker`），带 `taskId` 时精准路由给派活人。成员做完任务调 `report({ taskId?, kind: "done", text })` 交卷（名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入；在隔离 `worktree` 内改完并验通后无需手动 `git commit`，保留干净改动现场直接 `report(done)` 即可），由派活人确认后调 `finish_task` 结单；未调 `report(done)` 直接结束回合时自动兜底转发并提醒上级结单或 `rework_task` 打回。
 
 成员干完活会以 `[reply from 小满] (task …, report …)` 或 `[report/done from 小满] (task …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
 manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 留给
@@ -123,9 +124,9 @@ manager 派的就回到这个 manager 的会话（头行写「汇总后上报 bo
 worker A：.pi/steward/worktrees/<任务 A>/（从当前分支切出）
 worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
   ↓ 两人各自完成后，回执带 [worktree] 路径，boss 可直接调 worktree 工具或手动命令验收
-worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直接审 diff 并本地合并、丢弃或安全清理失效 worktree（不主动 push）
+worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, message? })  # boss 审 diff 并本地合并（根主分支默认 squash 线性单提交）、丢弃或清理失效 worktree（不主动 push）
 /steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
-/steward worktree merge <taskId>    # 合回登记的基线分支，成功后清理隔离现场
+/steward worktree merge <taskId> [--squash|--no-ff] [-m <标题>]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，部门主分支走三路 --no-ff 保基线），成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 /steward worktree prune             # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支，不碰脏/未合入目录
 ```
@@ -142,9 +143,8 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直�
 - 同一成员的任务按顺序执行。等成员退出隔离目录后才能验收合并或丢弃。任务编号和基线随项目保存，重启后仍可查看。
 - 预览和自动验收会跳过 `.pi/steward/`、`.pi/steward-locks/` 和旧 `.steward/`。分支历史里已经提交过这些状态时，合并会暂停并保留工作树。
 - checkout 目录另有一把锁：前台派活时持共享锁，rack 拿到目录后自己再持一份，验收或丢弃要独占。前台被杀但 rack 还在跑时，另一个前台清不掉这个目录。
-- **冲突保留现场**：`merge` 冲突时不 abort，worktree、临时分支与主目录里的冲突标记都留着，
-  `merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。
-- **审查不隔离、部门按需建主分支**：`reviewer` 只读不建隔离目录；`manager` 按需建立本部门主分支与 `worktree`（`worktree init` 或首次派隔离写自动切自上级分支），下属并行任务合入部门主分支、再由上级逐级合回主分支。
+- **冲突保留现场**：`merge` 冲突时不自动回滚，worktree、临时分支与目标目录里的冲突标记都留着（三路合并识别 `MERGE_HEAD` 并提示 `git merge --abort`，根主分支 `squash` 合并识别 `.git/SQUASH_MSG` 并提示 `git reset --merge`），`merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。
+- **两层合并策略（内部三路 `--no-ff` 保基线 + 根主分支默认 `squash` 线性单提交）**：`reviewer` 只读不建隔离目录；`manager` 按需建立本部门主分支与 `worktree`（`worktree init` 或首次派隔离写自动切自上级分支），下属并行任务合入**部门主分支**（及 `worktree sync`）固定走三路 `git merge --no-ff`，确保同部门并行兄弟分支的公共祖先不断裂；最终由 boss 合入**用户根主分支**时默认采用 `strategy: "squash"`，将部门内多次合并与中间快照压缩为 **1 条带语义任务标题的单亲线性提交**（亦可传 `message` 自定义提交信息，或显式传 `strategy: "no-ff"` / `--no-ff` 保留分支拓扑）。
 
 ## 界面
 
@@ -170,13 +170,13 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直�
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `create_task` / `update_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派派活（仅极简改动与全局验证亲自执行）、验收结单、合入并交付 |
+| boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `dept` / `create_task` / `update_task` / `rework_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结单、线性合入并交付 |
 | manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/talk/note/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓），向直属下属与子部长派活验收并向上级汇报 |
 | worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `report(kind="done")` 交卷 |
 | reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | 只读 + 跑测试，**没有写权限**；可随时 `report({ to: "boss" })` 越级 |
 | planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | 纯只读调研与拆解方案；可随时 `report({ to: "boss" })` 越级 |
 
-- **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `plan` / `hire` / `update_task` / `get_task` / `finish_task` / `talk` / `pause` / `resume`（及部长侧 `worktree`）标为 `model-only`，禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
+- **全员 `codemode` 与 `model-only` 边界**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；前后台全部写状态、控制流与管理类工具（`wait` / `plan` / `hire` / `fire` / `dept` / `worktree` / `board` / `note` / `create_task` / `update_task` / `rework_task` / `finish_task` / `talk` / `report` / `pause` / `resume`）统一标为 `exposure: "model-only"`，仅纯只读查询工具 `get_task` 对 `codemode` 脚本开放。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
 - **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
 - `manager` 与 `boss` 能力同构（持有 `write`/`edit`/`bash`/`board`/`worktree`），但受目录与层级双守卫：git 仓库内未切入本部门 `worktree` 时硬拦 `write`/`edit` 根主目录，且 `worktree merge` 严格限定合入本部门主分支（严禁自合上级或根主分支）。
 
@@ -277,20 +277,21 @@ fire({ names: ["w1", "w2"] })
 | `plan({ note?, steps })` | 全员共用的 2～8 步三态个人执行清单（传 `[]` 清空，多单并行角色可选传 `taskId`；琐碎或 1～2 步任务严禁调用，零弹窗、零重锚保缓存、返回零 Token 常量回执 `"Plan updated"`） |
 | `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
-| `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
-| `create_task({ target, goal, title?, parentTaskId?, ... })` | 正式立项或派活（`target: "boss"` 自建根任务，或派给成员挂入目标 `[TASKS]`）；支持 ≤20 字简短 `title` 与任务树血缘（`parentTaskId` 默认自动挂在当前活跃任务下，成员侧可看到直属上一级任务标题并按需 `get_task` 读详情）；`goal` 只写核心目标，其余字段按需选填 |
+| `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长、`dissolve` 安全解散无成员/无子部门/无待交接积压/无未合入工作树的空壳部门；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
+| `create_task({ target, goal, title?, parentTaskId?, overrideManager?, ... })` | 正式立项或向直属梯队派活（`target: "boss"` 自建根任务，或派给直属人员挂入目标 `[TASKS]`；部门有在任部长时默认硬拦越级直派，仅紧急止损显式传 `overrideManager: true`）；支持 ≤20 字简短 `title` 与任务树血缘；`goal` 只写核心目标，其余字段按需选填 |
 | `update_task({ taskId, title?, goal?, ... })` | 就地修订未结单任务契约与标题；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree |
+| `rework_task({ taskId, text, overrideManager? })` | 显式打回未达标工单返工（限 1200 字内）：重激活回 `active`、持久化 `[最新返工要求]` 至对方 `[TASKS]`、保留既有 `plan` 并重挂原隔离 `worktree` |
 | `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单或 Boss 自身根单（常规验收 `summary` 直接留空；归档 `Plan` 到报告）；结单或取消后提示清理失效 worktree |
-| `talk({ target, text, taskId? })` | 向团队成员发送在途纠偏、阻断澄清或打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁礼貌回执；打回 `pending_review` 工单会重激活账本并切回 worktree，优先传 `taskId`） |
-| `worktree({ action, taskId? })` | 查看（`list`/`show`）、本地合并（`merge`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
-| `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
+| `talk({ target, text, taskId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
+| `worktree({ action, taskId?, strategy?, message?, force? })` | 查看（`list`/`show`）、本地合并（`merge`，根主分支默认 `squash` 为单条线性提交，可传 `message` 或 `strategy: "no-ff"`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
+| `note({ target, text, mode? })` | 写交接笔记到 `.pi/steward/notes/<name>.md`（默认 `mode: "append"` 追加，传 `"replace"` 整篇替换） |
 | `board({ content?, department? })` | 读写根看板 `.pi/steward/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
 | `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 1 小时兜底唤醒并附在途进度与步骤快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |
 | `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
 | `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
 
-成员侧另有 `report({ text, taskId?, kind?, to?, severity?, reason? })`（以及全员可用的 `get_task({ taskId? })`）：带 `taskId` 时路由给派活人，不带时报给直属上级；`kind: "done"` 按角色模板精炼（控制在 300 字内）提交任务验收等待上级 `finish_task` 结单，`kind: "progress"` 同步阶段里程碑（非打断投递、空闲立即唤醒），默认 `kind: "blocker"` 高优上报问题或阻塞；`to: "boss"` 对 `reviewer` / `planner` 随时越级，部门内普通 `worker` 仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送部长。
+成员侧另有 `report({ text, kind, taskId?, to?, severity?, reason? })`（`kind` 必填，以及全员可用的 `get_task({ taskId? })`）：带 `taskId` 时路由给派活人，不带时报给直属上级；`kind: "done"` 按角色模板精炼（控制在 300 字内）交卷等待上级 `finish_task` 结单（名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入），`kind: "progress"` 同步阶段里程碑（非打断投递、空闲立即唤醒），`kind: "blocker"` 高优上报问题或阻塞；`to: "boss"` 对 `reviewer` / `planner` 随时越级，部门内普通 `worker` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级。
 
 ## 状态注入（仿 pi-goal-x）
 
@@ -298,19 +299,16 @@ fire({ names: ["w1", "w2"] })
 
 ```
 [STEWARD ACTIVE team=2 tasks=1]
-[GOAL]
-修复 README 里的错字
 [TEAM]
-docs: 阿岩(worker) · 小满(reviewer)
+直属（优先派活）: 老周(manager)/研发部
+研发部下级（由老周统筹）: worker×1
 [TASKS active=1]
-Current: t-20261204-01 [active] · 修复 README 里的错字
+Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 [BOARD]
 # 目标 …
-[NOW]
-优先通过 create_task 将实质性工作委派给团队（优先复用空闲成员，缺角色或可并行加速时主动调 hire 补员），仅极简改动与全局把关可亲自执行，聚焦把控成果、验收合并与交付；查看实时忙闲、在途工单与成员步骤进度调 get_task()，下属结清后调 finish_task 结掉自身根任务。
 ```
 
-有任务且花名册为空时，`[NOW]` 会提示 boss 先只读调研、立根任务并调用 `hire` 提交首批雇佣申请；申请提交后提示「正在等用户批准，现在只做调研」。已有团队时，boss 全程无感复用团队执行或派活。自由文本经 `sanitizeSectionPayload` 防段落逃逸。
+有任务且花名册为空、待批/拒批、尚未建立根任务、团队暂停或出现卡死告警时，尾部会按需追加 `[NOW]` 段提示下一步动作；进入已组队且已建根任务的常态执行期后，`[NOW]` 自动隐去以避免每轮重复说教。同时 `context_with_system` 会在 Token 0 将宿主默认编码助手 `<preamble>` 替换为当前角色专属首段人设（不改写用户显式 `customPrompt`，跨轮 100% 字节一致保缓存）。自由文本经 `sanitizeSectionPayload` 防段落逃逸。
 
 ## 架构
 

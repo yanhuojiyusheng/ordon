@@ -7,8 +7,8 @@
  * 现在所有管理动作都先过 `authorize()`，一处定义、一处测试。
  *
  * 规则（有意保守：拿不准就拒绝）：
- *  - boss / 前台：全权（它本来就是用户的代理）。
- *  - manager：只能对自己部门；招人一律进自己部门；不能开除自己（保留给 boss）。
+ *  - boss / 前台：`authorize()` 层拥有全局兜底权限；但 Boss 模型侧工具（`create_task`/`talk`）额外经 `checkBossDirectCommandGate()` 守卫直属指挥链（部门有在任部长时默认拦截越级直派/直聊，仅部长空缺自动放行或显式 `overrideManager: true` 紧急越级）。
+ *  - manager：只能操作本部门与直属子部门（`dept` 支持建子部、调动非部长成员、换子部长及 `dissolve` 解散空壳直属子部）；招人一律进本部门；不能开除自己。
  *  - worker / reviewer / planner：不能做管理动作。
  *  - 找不到调用者（已被解雇）：一律拒绝，别让幽灵成员继续发号施令。
  */

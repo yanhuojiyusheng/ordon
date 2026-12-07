@@ -7,7 +7,7 @@
 - [team.ts](team.ts)：管理花名册读写（`loadTeam` / `saveTeam` / `saveTeamNow` / `mergeTeam`）、身份解析（`locate` / `assertCodename`）、分层看板（根看板 `readBoard`/`writeBoard` 与部门看板 `readDepartmentBoard`/`writeDepartmentBoard`/`removeDepartmentBoard`）、用量水位线与累计活跃时长，以及暂离召回（`addRecall` / `restoreMember` / `expireRecalls` / `dissolveDepartment`）。
 - [department.ts](department.ts)：多级树形常驻部门管理（`DIRECT = ""` 表示直属 boss，受 `maxDepartmentDepth` 限制）：`createDepartment`、`appointManager`、`moveMemberToDirect`、`directReportsOf`、`ancestorManagersOf`、`siblingManagersOf`、`actingSuperiorOfDepartment`、`departmentTreeOrder`、`checkDepartments`、`alignDepartments`（以成员表为唯一真相重算部门索引、消环并在恰好有 1 位在岗 `manager` 时推回 `dept.manager`）及 `migrateDirect`。
 - [hire.ts](hire.ts) & [approval.ts](approval.ts)：`evaluateHire()` 用 `BigInt` 精确计算雇佣额度与审批门槛（`allowed` / `needsApproval` / `smallQuota`）；`approval.ts` 管理 `.pi/steward/approval.json` 持久化（跨重启无时限）、`reconcileApproval()` 对账与 `applyHire()` 入册。
-- [authz.ts](authz.ts)：`authorize()` 按稳定成员名、现任职务与部门树位置统一裁决全部协作与管理权限。
+- [authz.ts](authz.ts)：`authorize()` 按稳定成员名、现任职务与部门树位置统一裁决全部协作与管理权限；`checkBossDirectCommandGate()` 守卫 Boss 模型侧工具不绕过在任部长越级直派或直聊。
 - [types.ts](types.ts)：定义 `Role`、`Member`、`Department`、`RecallEntry`、`Team`、`StewardConfig` 与 `DEFAULT_CONFIG`。
 
 ## 开发规范与硬约束

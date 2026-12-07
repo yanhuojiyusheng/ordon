@@ -618,6 +618,34 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 	}
 });
 
+// 本轮重构契约门禁：返工持久化、成员同步 RPC、直属指挥门禁、空壳解散、两层合并策略与首段人设对齐。
+check("防漂移：返工持久化、成员同步 RPC、直属门禁、空壳解散、两层 Squash 合并与首段人设对齐一致", () => {
+	const taskModel = read("docs/TASK-MODEL.md");
+	const toolsAgents = read("src/tools/AGENTS.md");
+	const protocol = read("src/rack/rack-protocol.ts");
+	const authz = read("src/team/authz.ts");
+	const roster = read("src/workflow/runtime-roster.ts");
+	const memberCwd = read("src/rack/member-cwd.ts");
+	const worktreeSrc = read("src/workflow/worktree.ts");
+
+	for (const [label, doc] of [["README.md", readme], ["docs/DESIGN.md", design], ["docs/TASK-MODEL.md", taskModel]]) {
+		assert(doc.includes("rework_task"), `${label} 必须说明独立返工工具 rework_task`);
+		assert(doc.includes("member_rpc"), `${label} 必须说明成员工具同步请求-响应通道 member_rpc`);
+		assert(!/对 `pending_review` 工单打回会改写账本|打回 `pending_review` 工单会重激活账本|打回 `pending_review` 工单时在同一账本/.test(doc), `${label} 不能再把打回重激活账本归到 talk 工具上`);
+		assert(!/默认 `kind: "blocker"`/.test(doc), `${label} 不能再写 report 默认 kind: "blocker"（现为必填）`);
+	}
+	assert(readme.includes("squash") && design.includes("squash"), "README 与 DESIGN 应写明根主分支默认 squash 线性单提交策略");
+	assert(readme.includes("dissolve") && design.includes("dissolve"), "README 与 DESIGN 应写明 dept(dissolve) 空壳部门解散能力");
+	assert(!toolsAgents.includes("`create_task`、`board`、`note` 对脚本开放"), "src/tools/AGENTS.md 不得再写 create_task/board/note 对 codemode 脚本开放");
+
+	assert(protocol.includes("REWORK_MAX_CHARS = 1200"), "rack-protocol.ts 应保持 REWORK_MAX_CHARS = 1200");
+	assert(protocol.includes('type: "member_rpc"') && protocol.includes('type: "member_rpc_reply"'), "rack-protocol.ts 应定义 member_rpc / member_rpc_reply 同步协议帧");
+	assert(authz.includes("export function checkBossDirectCommandGate"), "authz.ts 应导出 checkBossDirectCommandGate 直属指挥门禁");
+	assert(roster.includes("dissolveEmptyDepartment("), "runtime-roster.ts 应实现 dissolveEmptyDepartment 空壳部门安全解散");
+	assert(memberCwd.includes("export const ROLE_PREAMBLES") && memberCwd.includes("export function overrideSystemPreambleSections"), "member-cwd.ts 应导出 ROLE_PREAMBLES 与 overrideSystemPreambleSections");
+	assert(worktreeSrc.includes('"--squash"') && worktreeSrc.includes("SQUASH_MSG"), "worktree.ts 应支持 --squash 合并与 SQUASH_MSG 冲突识别");
+});
+
 if (verbose || failed > 0) console.log();
 if (failed > 0) {
 	console.log(`check:docs: ${passed} 项通过，${failed} 项失败`);
