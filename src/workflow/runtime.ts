@@ -2727,9 +2727,18 @@ export class StewardRuntime {
 		return path;
 	}
 
+	/**
+	 * 读取交接笔记（可选上下文）。文件缺失或读盘失败（权限、损坏、被目录占位）都返回 `undefined`：
+	 * 笔记只是可选提示，绝不能因为一次读失败就拖垮状态块生成与派活；下一次刷新重新读，文件修好后自然恢复。
+	 */
 	readNotes(name: string): string | undefined {
 		const path = notesFile(this.paths, name);
-		return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+		if (!existsSync(path)) return undefined;
+		try {
+			return readFileSync(path, "utf8");
+		} catch {
+			return undefined;
+		}
 	}
 
 	// ---- 用量与指标 ----

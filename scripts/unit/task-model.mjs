@@ -6260,3 +6260,52 @@ await check("成员管理工具同步 RPC：当轮返回真实 taskId/看板/dif
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/notes-unreadable：交接笔记不可读不得阻断派活与状态块，修复文件后下一次刷新恢复笔记", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-unreadable-"));
+	try {
+		buildSampleTeam(dir);
+		const paths = stewardPaths(dir);
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-notes-unreadable", deliverToBoss: () => {} });
+		const started = Promise.withResolvers();
+		const hold = Promise.withResolvers();
+		runtime.pool.runTask = async () => {
+			started.resolve();
+			await hold.promise;
+			return { status: "done", text: "笔记坏了也照常完成" };
+		};
+		// 存在但读不出来的笔记（这里用目录占位模拟权限/损坏的读盘失败）：existsSync 为真、readFileSync 必抛。
+		const notePath = notesFile(paths, "w1");
+		mkdirSync(notePath, { recursive: true });
+		try {
+			const task = await runtime.createTask("w1", "笔记不可读也必须照常接活");
+			const ran = await Promise.race([
+				started.promise.then(() => true),
+				new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+			]);
+			assert(ran, `可选交接笔记读盘失败不得阻断正常派活：runTask 未被触发（task=${task.taskId}）`);
+			const ctx = runtime.memberContextOf("w1");
+			assert(ctx.state.includes(task.taskId) && ctx.state.includes("笔记不可读也必须照常接活"), "状态块 [TASKS] 必须照常生成");
+			assert(!ctx.state.includes("[NOTES]"), `笔记读失败时不应伪造笔记段：${ctx.state.slice(0, 200)}`);
+
+			hold.resolve();
+			await runtime.settlePending(3000);
+			const settled = runtime.snapshotReloadTasks().find((item) => item.taskId === task.taskId);
+			assert(!settled, `任务应正常结算退出 pending，而不是卡成失败：${JSON.stringify(settled)}`);
+
+			// 修好文件后，下一次刷新必须能恢复笔记（可选失败只影响本次读，不留粘滞状态）。
+			rmSync(notePath, { recursive: true, force: true });
+			writeFileSync(notePath, "恢复的交接笔记：继续按原计划", "utf8");
+			await runtime.syncMemberContext("w1", true);
+			const recovered = runtime.memberContextOf("w1");
+			assert(recovered.state.includes("[NOTES]") && recovered.state.includes("恢复的交接笔记"), "笔记修好后刷新应恢复 [NOTES] 段");
+		} finally {
+			hold.resolve();
+			await runtime.settlePending(1000).catch(() => {});
+			runtime.stopAndWait?.();
+			runtime.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

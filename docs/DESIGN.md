@@ -172,7 +172,7 @@ Current: t-abc1 [active] from=user
 ## 共享黑板与长驻成员上下文
 
 - `.pi/steward/board.md` 与 `.pi/steward/boards/<dept>.md`：分层共享看板——boss 维护根看板，各部门部长通过 `board` 维护本部门看板（上级可只读查看直属下级部门看板）；`buildMemberState()` 为直属成员注入根看板正文，为部门成员/部长注入「上一级看板标题大纲（经 `summarizeBoardOutline` 抽取，纳入 `lazyScope` 搭便车刷新，改上级正文不动标题零重锚）+ 本级部门看板正文（纳入 `scope` 立即生效，本级空看板不回退上级正文）」。连同个人笔记与共享事实统一承载于 `[STEWARD ACTIVE]` 动态状态块（`[CWD]` / `[TEAM]` / `[BOARD]` / `[NOTES]` / `[FACTS]` / `[TASKS]`），经 `LiveContext` 单块尾部锚定保住前缀缓存。
-- `.pi/steward/notes/<name>.md`：交接笔记通过 `appendBoundedNote()` 写入，超过字符上限（默认 8000 字）时保留最新条目并裁切最早历史，防止多轮积累撑爆成员上下文。
+- `.pi/steward/notes/<name>.md`：交接笔记通过 `appendBoundedNote()` 写入，超过字符上限（默认 8000 字）时保留最新条目并裁切最早历史，防止多轮积累撑爆成员上下文；读取是可选的——文件缺失、不可读（权限/损坏/被目录占位）时状态块只省略 `[NOTES]` 段，绝不阻断派活或状态块生成，修好文件后下一次刷新自动恢复。
 - 状态块内的自由文本经 `sanitizeSectionPayload()` 对行首段落标记统一缩进两格：判据复用 `runtime-types.ts` 的 `INVISIBLE_CHARS` 零宽集合与 Unicode 空白，零宽前缀不再绕过 `[SECTION]` / XML 闭合标签防伪，普通正文、既有缩进与字符原样保留。
 - `.pi/steward/map.md` 与 `facts.json`：代码骨架优先按 `git ls-files` 与广度优先（浅层源码优先于文档）生成并提取 TS/JS/Python/Rust 类与 `impl` 方法行号，在 `mergeWorktree()` 成功后自动刷新；成员完工写共享事实时同步采集 git 实测改动文件 `touchedFiles`（排除 Steward 状态目录）；`summarizeReceipt()` 兼容中英文及 Markdown 粗体要点行。
 
