@@ -6006,6 +6006,69 @@ await check("departmentWorktreeId 边界：含大写防大小写碰撞，git 非
 	}
 });
 
+await check("嵌套合并驻留保护：targetDir 对应部门树有在途驻留部长时 merge 与 drop 同判据拒绝，空闲后正常合入", async () => {
+	const dir = freshRepo("wt-target-resident");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const dirOps = [];
+		rt.pool.setMemberDir = async (member, targetDir) => dirOps.push({ op: "set", member, targetDir });
+		rt.pool.releaseMemberDir = async (member, expectedDir) => {
+			dirOps.push({ op: "release", member, expectedDir });
+			return { confirmed: true };
+		};
+		try {
+			const dept = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(dept.ok, dept.message);
+			const deptWt = dept.record;
+			await rt.bindMemberWorktree("m1", deptWt);
+			const iso = rt.worktrees.isolateFor("t-nested-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+			assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应以部门主分支为基线：${JSON.stringify(iso)}`);
+			writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
+			await rt.worktrees.releaseWorktree("w1");
+
+			// 部长在途（running）且驻留目标部门树：合入 targetDir 必须与 drop 同一驻留判据拒绝
+			rt.tracker.begin("m1", "t-mgr-active");
+			dirOps.length = 0;
+			const blockedMerge = await rt.settleWorktree("t-nested-child", "merge", { targetDir: deptWt.path });
+			assert(
+				!blockedMerge.ok &&
+					blockedMerge.message.includes("驻留成员") &&
+					blockedMerge.message.includes("仍在执行或等待中") &&
+					blockedMerge.message.includes(deptWt.taskId),
+				`在途部长驻留目标部门树时合入应拒绝：${blockedMerge.message}`,
+			);
+			assert(!existsSync(join(deptWt.path, "child.txt")), "被拒的嵌套合并不得就地改写部长驻留目录");
+			const blockedDrop = await rt.settleWorktree(deptWt.taskId, "drop", { force: true });
+			assert(
+				!blockedDrop.ok && blockedDrop.message.includes("驻留成员") && blockedDrop.message.includes("仍在执行或等待中"),
+				`同判据下 drop 部门树同样应拒绝：${blockedDrop.message}`,
+			);
+			assert(dirOps.length === 0, `被拒的 merge/drop 都不得释放驻留部长：${JSON.stringify(dirOps)}`);
+			assert(rt.worktreeOf("t-nested-child") && rt.worktreeOf(deptWt.taskId), "被拒后两棵树都应保留");
+
+			// 部长空闲后正常合入
+			rt.tracker.finish("m1");
+			const merged = await rt.settleWorktree("t-nested-child", "merge", { targetDir: deptWt.path });
+			assert(merged.ok && readFileSync(join(deptWt.path, "child.txt"), "utf8").trim() === "child", `部长空闲后嵌套合并应正常：${merged.message}`);
+			assert(!rt.worktreeOf("t-nested-child"), "合入后子任务工作树应已清理");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("嵌套合入刷新 repo-map：未合并子 worktree 不进骨架，合入部门主分支后按实际目录刷新，合入根再刷新", async () => {
 	const { ensureDirs } = await load("team/team.js");
 	const dir = freshRepo("wt-skeleton-nested");

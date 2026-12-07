@@ -402,6 +402,11 @@ export class WorktreeCoordinator {
 		}
 	}
 
+	/** 驻留成员在途的统一文案：源记录与 targetDir 对应记录共用，保证 merge/drop 判据同源。 */
+	private residentHoldersNote(activeHolders: string[], verb: string): string {
+		return `驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
+	}
+
 	/**
 	 * merge / drop 的只读预检：在释放任何成员目录绑定**之前**拦下注定失败的操作，
 	 * 避免「先把在途成员踢出隔离目录、随后又因任务未完成被拒」这类白付代价的副作用。
@@ -413,25 +418,46 @@ export class WorktreeCoordinator {
 	): string | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
+		let resolved: ReturnType<typeof resolveMergeTarget> | undefined;
+		let targetRecord: WorktreeRecord | undefined;
 		if (action === "merge") {
 			// 策略/目标参数冲突必须在弹确认、release-dir 与其他变更之前就拒绝（与 mergeWorktree 同一判定）。
-			const resolved = resolveMergeTarget(record, {
+			resolved = resolveMergeTarget(record, {
 				...(options.targetDir ? { targetDir: options.targetDir } : {}),
 				...(options.strategy ? { strategy: options.strategy } : {}),
 			});
 			if (!resolved.ok) return resolved.reason;
 			const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 			if (writer) return writer;
+			// 嵌套合并会就地改写 targetDir 目录；目标若是受管部门工作树，必须与 drop 同一驻留判据：
+			// 驻留部长仍在执行/等待时合入会直接踩进其活目录（merge 只持 shared 锁，与驻留兼容），
+			// 所以驻留保护必须同时覆盖「源记录」和「目标记录」，不能只拦删树不拦改写。
+			targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 		}
 		if (action === "merge" || !options.force) {
 			const claim = this.executionClaimRefusal(taskId);
 			if (claim) return claim;
 		}
-		if (isDepartmentWorktree(record) && options.isMemberActive) {
-			const activeHolders = this.holdersOf(record.path).filter((member) => options.isMemberActive!(member));
-			if (activeHolders.length > 0) {
-				const verb = action === "merge" ? "合并" : "丢弃";
-				return `拒绝${verb} ${taskId}：驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
+		if (options.isMemberActive) {
+			const activeHoldersOf = (dir: string): string[] =>
+				this.holdersOf(dir).filter((member) => options.isMemberActive!(member));
+			if (isDepartmentWorktree(record)) {
+				const activeHolders = activeHoldersOf(record.path);
+				if (activeHolders.length > 0) {
+					const verb = action === "merge" ? "合并" : "丢弃";
+					return `拒绝${verb} ${taskId}：${this.residentHoldersNote(activeHolders, verb)}`;
+				}
+			}
+			if (
+				action === "merge" &&
+				targetRecord &&
+				targetRecord.taskId !== record.taskId &&
+				isDepartmentWorktree(targetRecord)
+			) {
+				const activeHolders = activeHoldersOf(targetRecord.path);
+				if (activeHolders.length > 0) {
+					return `拒绝合并 ${taskId}：合并目标 ${targetRecord.taskId}（${targetRecord.path}）${this.residentHoldersNote(activeHolders, "合并")}`;
+				}
 			}
 		}
 		const dependents = this.dependentsRefusal(taskId, action === "merge" ? "合并" : "丢弃");
