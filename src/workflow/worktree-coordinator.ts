@@ -993,6 +993,12 @@ export class WorktreeCoordinator {
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
 		for (const record of records) {
+			// 仍有成员驻留（持有共享锁）的目录：批量清理要跳过并说清是谁占着，而不是把它报成一句「正在使用」的忙碌错误。
+			const holders = this.holdersOf(record.path);
+			if (holders.length > 0) {
+				failed.push(`${record.taskId}：仍有成员驻留该工作树（${holders.join("、")}），批量清理已跳过；请先让这些成员离开或用单条 drop 处理。`);
+				continue;
+			}
 			const res = this.discardWorktree(record.taskId, options);
 			if (res.ok) droppedIds.push(record.taskId);
 			else failed.push(`${record.taskId}：${res.message}`);

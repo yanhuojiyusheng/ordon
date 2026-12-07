@@ -6997,3 +6997,22 @@ await check("dept-settle：零提交 squash 保留现场时不得静默释放驻
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+await check("dept-settle：批量丢弃跳过仍有成员驻留的目录并给出可读文案", async () => {
+	const dir = freshRepo("wt-dept-batch-resident");
+	const fixture = await deptFixture(dir, "dept-batch-resident");
+	const { rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部", rt.team, { owner: "m1" });
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const bound = await rt.worktrees.bindMemberWorktree("m1", deptWt);
+		assert(bound === undefined && rt.worktrees.isBound("m1"), `部长应驻留在部门主分支：${bound}`);
+		const all = rt.discardAllWorktrees();
+		assert(all.ok === false && all.failed.length === 1, `驻留中的目录不得被批量清理：${all.message}`);
+		assert(all.failed[0].includes("驻留") && all.failed[0].includes("m1"), `跳过文案必须点明驻留成员而不是忙碌错误：${all.failed[0]}`);
+		assert(existsSync(deptWt.path) && rt.worktrees.isBound("m1"), "驻留现场与绑定都必须原样保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
