@@ -349,9 +349,15 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 			`超长 talk 必须返回 status=blocked：${JSON.stringify(overlongBlocked)}`,
 		);
 
+		const crossBlocked = await bossTalk.execute("bt-cross", { target: "w1", text: "绕过部长直接问" }, undefined, undefined, dummyCtx);
+		assert(
+			crossBlocked.isError && crossBlocked.details?.status === "blocked" && crossBlocked.content[0].text.includes("老周(m_fix)"),
+			`有在任部长时 Boss 直接 talk 下级成员应被拦截并指路现任部长：${JSON.stringify(crossBlocked)}`,
+		);
+
 		const abortCtrl = new AbortController();
 		runtime.pool.insert = () => new Promise(() => {});
-		const pendingCall = bossTalk.execute("bt4", { target: "w1", text: "等取消" }, abortCtrl.signal, undefined, dummyCtx);
+		const pendingCall = bossTalk.execute("bt4", { target: "m_fix", text: "等取消" }, abortCtrl.signal, undefined, dummyCtx);
 		abortCtrl.abort();
 		const abortedRes = await pendingCall;
 		assert(
@@ -361,7 +367,7 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 
 		vizEvents.length = 0;
 		runtime.pool.insert = async () => { throw new Error("rack pipe broken"); };
-		const errRes = await bossTalk.execute("bt5", { target: "w1", text: "测投递报错" }, undefined, undefined, dummyCtx);
+		const errRes = await bossTalk.execute("bt5", { target: "m_fix", text: "测投递报错" }, undefined, undefined, dummyCtx);
 		assert(
 			errRes.isError && errRes.details?.status === "error" && errRes.content[0].text.includes("rack pipe broken"),
 			`底层投递异常必须返回 status=error 而非静默吞掉：${JSON.stringify(errRes)}`,

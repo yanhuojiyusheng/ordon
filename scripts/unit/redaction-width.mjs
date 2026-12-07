@@ -53,7 +53,7 @@ await check("M13：注入块不泄漏工具参数与实时工具态", () => {
 		name: "w1",
 		codename: "阿岩",
 		role: "worker",
-		department: "docs",
+		department: "",
 		hiredAt: "",
 		sessionFile: "",
 		generation: 1,

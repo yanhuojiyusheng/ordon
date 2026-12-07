@@ -20,6 +20,7 @@ import {
 	actingSuperiorOfDepartment,
 	actingSuperiorOfMember,
 	alignDepartments,
+	ancestorManagersOf,
 	checkDepartments,
 	departmentBy,
 	departmentOf,
@@ -338,6 +339,42 @@ export function authorize(team: Team, request: Request): Verdict {
 		ok: false,
 		reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，只能给本部门直属下属或同级兄弟部长留笔记`,
 	};
+}
+
+/**
+ * Boss 模型工具层（`boss/create-task.ts`、`boss/talk.ts`）的直属指挥门禁：
+ * - 未入部门直属成员、一级部门现任部长、以及上级部长空缺期间由 Boss 临时代理直管的成员直接放行；
+ * - 目标成员上方有在任部长管辖且未显式声明 `overrideManager: true` 时拒绝越级穿透，并指路负责该分支的在任部长；
+ * - 人类前台命令（`/steward switch`）与底层编程接口（`runtime.createTask`）不走此门禁。
+ */
+export function checkBossDirectCommandGate(
+	team: Team,
+	targetRaw: string,
+	action: "create_task" | "talk",
+	overrideManager?: boolean,
+): string | undefined {
+	if (overrideManager === true) return undefined;
+	const clean = targetRaw.trim();
+	if (!clean || clean === "boss") return undefined;
+	const target = locate(team, clean);
+	if (!target || target.role === "boss") return undefined;
+	const deptName = departmentOf(target);
+	if (!deptName) return undefined;
+	const dept = departmentBy(team, deptName);
+	if (!dept) return undefined;
+	const isDeptHead = target.role === "manager" && dept.manager === target.name;
+	if (isDeptHead && !parentOf(team, dept.name)) return undefined;
+	if (actingSuperiorOfMember(team, target) === "boss") return undefined;
+
+	const ancestors = ancestorManagersOf(team, target);
+	const responsible = [...ancestors].reverse().find((item) => Boolean(item.manager));
+	if (!responsible?.manager) return undefined;
+	const lead = responsible.manager;
+	const actionHint =
+		action === "create_task"
+			? `请改向「${responsible.department}」部长 ${lead.codename}(${lead.name}) 派发任务由其统筹拆解`
+			: `请直接联系「${responsible.department}」部长 ${lead.codename}(${lead.name})（查进展请用 get_task()，无需唤醒下属）`;
+	return `拒绝越级${action === "create_task" ? "派活" : "对话"}：${target.codename}(${target.name}) 隶属「${dept.name}」，由在任部长管辖。${actionHint}；仅在部长失联或紧急止损时可显式传 overrideManager: true 越级介入。`;
 }
 
 /** 把一个 hire 请求的部门定下来（缺省 = 发起者的部门）。 */

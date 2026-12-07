@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.js";
+import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
@@ -12,6 +13,11 @@ const parameters = Type.Object({
 		description: `[必填] 短促对话、在途纠偏或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁发「收到/好的」等礼貌回执）`,
 	}),
 	taskId: Type.Optional(Type.String({ description: "[选填] 仅作上下文标注关联的 taskId（纯沟通，不会重激活工单或重挂 worktree；打回返工请用 rework_task）" })),
+	overrideManager: Type.Optional(
+		Type.Boolean({
+			description: "[选填] 紧急越级开关：默认禁止绕过在任部长直接对话部门成员或子部门；仅在部长失联或紧急止损时显式设为 true",
+		}),
+	),
 });
 
 type TalkDetails =
@@ -55,6 +61,17 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					details: { ok: false, status: "blocked" },
 					isError: true,
 				};
+			}
+			const team = typeof runtime.reload === "function" ? runtime.reload() : runtime.team;
+			if (team) {
+				const crossLevelBlocked = checkBossDirectCommandGate(team, params.target, "talk", params.overrideManager);
+				if (crossLevelBlocked) {
+					return {
+						content: [{ type: "text", text: crossLevelBlocked }],
+						details: { ok: false, status: "blocked" },
+						isError: true,
+					};
+				}
 			}
 			try {
 				const result = await runtime.sendTalk("boss", params.target, checked.text, params.taskId, signal);

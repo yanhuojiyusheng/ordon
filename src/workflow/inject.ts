@@ -297,6 +297,53 @@ export function bossVisibleMembers(team: Team): LeaderVisibility {
 	return { direct, secondTier, allVisible };
 }
 
+const ROLE_COUNT_ORDER = ["worker", "reviewer", "planner", "manager"];
+
+function activeDepartmentLead(team: Team, deptName: string): Member | undefined {
+	const dept = departmentBy(team, deptName);
+	if (!dept?.manager) return undefined;
+	const lead = team.members[dept.manager];
+	return lead && lead.role === "manager" && departmentOf(lead) === dept.name ? lead : undefined;
+}
+
+/**
+ * 渲染第二级部门编制行：
+ * - 若该部门有在任部长，将普通成员折叠为角色人数统计（`worker×N · reviewer×M`），子部门仅列子部门名，不暴露个体代号以免诱发上级越级双头指挥；
+ * - 若该部门部长空缺（上级成为临时代理直管人），自动展开具体成员代号以便直接接管。
+ */
+function formatSecondTierDepartmentLine(
+	team: Team,
+	tier: { department: string; members: Member[] },
+	dups: ReadonlySet<string>,
+	selfName?: string,
+): string {
+	const lead = activeDepartmentLead(team, tier.department);
+	if (!lead) {
+		const formatSub = (m: Member): string => {
+			const base = memberLabel(m, m.name, dups, selfName);
+			const dept = departmentOf(m);
+			return dept && dept !== tier.department ? `${base}/${dept}` : base;
+		};
+		return `${tier.department}下级（部长空缺，暂归直管）: ${tier.members.map(formatSub).join(" · ")}`;
+	}
+	const counts = new Map<string, number>();
+	for (const m of tier.members) {
+		if (departmentOf(m) !== tier.department) continue;
+		counts.set(m.role, (counts.get(m.role) ?? 0) + 1);
+	}
+	const orderedRoles = [
+		...ROLE_COUNT_ORDER.filter((r) => counts.has(r)),
+		...[...counts.keys()].filter((r) => !ROLE_COUNT_ORDER.includes(r)).sort(),
+	];
+	const parts: string[] = orderedRoles.map((r) => `${r}×${counts.get(r)}`);
+	const subDepts = childDepartments(team, tier.department).map((c) => c.name);
+	if (subDepts.length > 0) {
+		parts.push(`子部门: ${subDepts.join("、")}`);
+	}
+	const leadName = lead.codename.trim() || lead.name;
+	return `${tier.department}下级（由${leadName}统筹）: ${parts.join(" · ")}`;
+}
+
 /**
  * 渲染 boss 侧的稳定编制表 `[TEAM]`（仅展示向下两级，显式突出「直属优先派活」）。
  *
@@ -319,12 +366,7 @@ function formatBossTeam(team: Team): string {
 		lines.push(`${label}: ${direct.map(formatDirect).join(" · ")}`);
 	}
 	for (const tier of secondTier) {
-		const formatSub = (m: Member): string => {
-			const base = memberLabel(m, m.name, dups);
-			const dept = departmentOf(m);
-			return dept && dept !== tier.department ? `${base}/${dept}` : base;
-		};
-		lines.push(`${tier.department}下级: ${tier.members.map(formatSub).join(" · ")}`);
+		lines.push(formatSecondTierDepartmentLine(team, tier, dups));
 	}
 	return lines.join("\n");
 }
@@ -669,12 +711,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		const label = secondTier.length > 0 ? `${dept}直属（优先派活）` : dept;
 		teamLines.push(`${label}: ${directLineMembers.map(formatDirect).join(" · ")}`);
 		for (const tier of secondTier) {
-			const formatSub = (p: Member): string => {
-				const base = formatPeerInline(p, member.name, dups);
-				const pDept = departmentOf(p);
-				return pDept && pDept !== tier.department ? `${base}/${pDept}` : base;
-			};
-			teamLines.push(`${tier.department}下级: ${tier.members.map(formatSub).join(" · ")}`);
+			teamLines.push(formatSecondTierDepartmentLine(team, tier, dups, member.name));
 		}
 		if (otherManagers.length > 0) {
 			const siblingLabel = parentOf(team, dept) ? "同级兄弟部长" : "其他部长";

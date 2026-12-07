@@ -257,9 +257,10 @@ await check("结构化派活：formatTaskBrief 拼装紧凑键值契约（无 st
 		});
 		const events = [];
 		const [createTaskTool] = createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {});
-		const expectedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate";
-		assert(Object.keys(bossCreate.parameters.properties).join(",") === expectedKeys, `boss create_task 字段应对齐模板：${Object.keys(bossCreate.parameters.properties)}`);
-		assert(Object.keys(createTaskTool.parameters.properties).join(",") === expectedKeys, `manager create_task 字段应对齐模板：${Object.keys(createTaskTool.parameters.properties)}`);
+		const memberExpectedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate";
+		const bossExpectedKeys = `${memberExpectedKeys},overrideManager`;
+		assert(Object.keys(bossCreate.parameters.properties).join(",") === bossExpectedKeys, `boss create_task 字段应对齐模板：${Object.keys(bossCreate.parameters.properties)}`);
+		assert(Object.keys(createTaskTool.parameters.properties).join(",") === memberExpectedKeys, `manager create_task 字段应对齐模板：${Object.keys(createTaskTool.parameters.properties)}`);
 		assert(bossCreate.parameters.properties.boundaries.type === "array" && createTaskTool.parameters.properties.boundaries.type === "array", "boundaries 应为字符串数组");
 
 		await createTaskTool.execute("c1", {

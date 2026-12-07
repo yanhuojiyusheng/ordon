@@ -635,13 +635,21 @@ await check("两级可见与汇报链：boss 与各级部长向下只看两级�
 		);
 		const bossState = buildStewardState({ team, statuses: [], task: "多级部门验收" });
 		assert(bossState.state.includes("直属（优先派活）") && bossState.state.includes("林舟(manager)/eng"), `boss [TEAM] 应突出直属优先：\n${bossState.state}`);
-		assert(bossState.state.includes("陈屿(manager)/cache") && bossState.state.includes("小陆(worker)"), `boss [TEAM] 应含第二级：\n${bossState.state}`);
+		assert(
+			bossState.state.includes("eng下级（由林舟统筹）: worker×1 · 子部门: cache、runtime") &&
+				!bossState.state.includes("小陆") &&
+				!bossState.state.includes("陈屿"),
+			`boss [TEAM] 在部长在任时应将二级折叠为角色编制与子部门概览，不暴露二级成员代号：\n${bossState.state}`,
+		);
 		assert(!bossState.state.includes("阿岩") && !bossState.state.includes("何明") && !bossState.state.includes("沈砚"), `boss [TEAM] 不得暴露第三级底层员工：\n${bossState.state}`);
 
-		// 2) 一级部长（林舟/eng）：看 boss + 本部直属（小陆 + 陈屿/cache + 唐溪/runtime）+ 二级下级（阿岩、何明）+ 兄弟一级部长（周宁/qa）；看不到 qa 下级（顾青、沈砚）
+		// 2) 一级部长（林舟/eng）：看 boss + 本部直属（小陆 + 陈屿/cache + 唐溪/runtime）+ 二级子部折叠编制（cache下级: worker×2）+ 兄弟一级部长（周宁/qa）；看不到 qa 下级（顾青、沈砚）
 		const l1State = buildMemberState({ member: team.members.l1a, team, statuses: [], tasks: [], bossState: "idle" }).state;
 		assert(l1State.includes("eng直属（优先派活）") && l1State.includes("陈屿(manager)/cache") && l1State.includes("小陆(worker)"), `一级部长应见直属：\n${l1State}`);
-		assert(l1State.includes("cache下级") && l1State.includes("阿岩(worker)") && l1State.includes("何明(worker)"), `一级部长应见二级子部员工：\n${l1State}`);
+		assert(
+			l1State.includes("cache下级（由陈屿统筹）: worker×2") && !l1State.includes("阿岩") && !l1State.includes("何明"),
+			`一级部长在子部长在任时应见二级子部角色编制统计而不暴露个体代号：\n${l1State}`,
+		);
 		assert(l1State.includes("周宁(manager)/qa"), `一级部长应见兄弟一级部长：\n${l1State}`);
 		assert(!l1State.includes("顾青") && !l1State.includes("沈砚") && !l1State.includes("小直"), `一级部长不得见外部门子部与直属：\n${l1State}`);
 
@@ -2174,6 +2182,96 @@ await check("dept(dissolve)：仅允许解散无成员、无子部门、无积�
 			assert(!rt.team.departments.some((d) => d.name === "前端组"), "花名册应已移除前端组");
 			assert(rt.readDepartmentBoard("前端组") === "", "已解散部门的看板应同步清理");
 			assert(Boolean(loadTeam(paths).dissolvedDep?.["前端组"]), "team.json 应记录 dissolvedDep 防并发复活");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("Boss 直属指挥门禁与空缺自动展开：拦截绕过在任部长越级 create_task/talk，支持 overrideManager 与部长空缺自动接管", async () => {
+	const { createCreateTaskTool } = await load("tools/boss/create-task.js");
+	const { createTalkTool: createBossTalkTool } = await load("tools/boss/talk.js");
+	const { buildStewardState } = await load("workflow/inject.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-direct-gate-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "direct1", codename: "小直", role: "worker", department: "" },
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "小陆", role: "worker", department: "研发部" },
+			{ name: "m2", codename: "陈屿", role: "manager", department: "缓存组" },
+			{ name: "w2", codename: "阿岩", role: "worker", department: "缓存组" },
+		]);
+		team.departments = [
+			{ name: "研发部", manager: "m1", members: ["m1", "w1"] },
+			{ name: "缓存组", parent: "研发部", manager: "m2", members: ["m2", "w2"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.runTask = async () => ({ status: "done", text: "ok" });
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		try {
+			const bossCreate = createCreateTaskTool(() => rt);
+			const bossTalk = createBossTalkTool(() => rt);
+			const ctx = { cwd: dir };
+
+			// 1) 直属成员与一级在任部长正常放行
+			const rootRes = await bossCreate.execute("c-root", { target: "boss", goal: "统筹架构修复" }, undefined, undefined, ctx);
+			assert(!rootRes.isError, `建根任务应放行：${JSON.stringify(rootRes)}`);
+			const dRes = await bossCreate.execute("c-direct", { target: "小直", goal: "查一行配置" }, undefined, undefined, ctx);
+			assert(!dRes.isError && dRes.details?.status === "accepted", `派给无部门直属成员应放行：${JSON.stringify(dRes)}`);
+			const m1Res = await bossCreate.execute("c-m1", { target: "林舟", goal: "负责研发部改造" }, undefined, undefined, ctx);
+			assert(!m1Res.isError && m1Res.details?.status === "accepted", `派给一级在任部长应放行：${JSON.stringify(m1Res)}`);
+
+			// 2) 绕过一级在任部长林舟直接派给研发部员工小陆或二级子部长陈屿 → 默认硬拦并指路林舟(m1)
+			const blockW1 = await bossCreate.execute("c-w1", { target: "小陆", goal: "越级派活" }, undefined, undefined, ctx);
+			assert(
+				blockW1.isError && blockW1.details?.status === "blocked" && blockW1.content[0].text.includes("林舟(m1)"),
+				`绕过在任部长派单给部门员工必须拦截并指路林舟(m1)：${JSON.stringify(blockW1)}`,
+			);
+			const blockM2 = await bossCreate.execute("c-m2", { target: "陈屿", goal: "越级派子部" }, undefined, undefined, ctx);
+			assert(
+				blockM2.isError && blockM2.details?.status === "blocked" && blockM2.content[0].text.includes("林舟(m1)"),
+				`绕过一级在任部长派单给二级子部长必须拦截并指路林舟(m1)：${JSON.stringify(blockM2)}`,
+			);
+			const blockTalkW1 = await bossTalk.execute("t-w1", { target: "小陆", text: "越级对话" }, undefined, undefined, ctx);
+			assert(
+				blockTalkW1.isError && blockTalkW1.details?.status === "blocked" && blockTalkW1.content[0].text.includes("林舟(m1)"),
+				`绕过在任部长直接 talk 部门员工必须拦截：${JSON.stringify(blockTalkW1)}`,
+			);
+
+			// 3) 显式声明 overrideManager: true 时允许紧急越级介入
+			const overrideOk = await bossTalk.execute("t-override", { target: "小陆", text: "紧急止损通知", overrideManager: true }, undefined, undefined, ctx);
+			assert(!overrideOk.isError && overrideOk.details?.status === "sent", `显式 overrideManager:true 应放行紧急越级：${JSON.stringify(overrideOk)}`);
+
+			// 4) 一级部长林舟调离导致「研发部」部长空缺后：[TEAM] 自动展开研发部成员，且 Boss 可免 override 直管小陆与陈屿，但仍不可越过在任陈屿直管阿岩
+			await rt.settlePending(3000);
+			await rt.moveMembers("", ["m1"]);
+			const vacantState = buildStewardState({ team: rt.reload(), statuses: [], task: "空缺接管" }).state;
+			assert(
+				vacantState.includes("研发部下级（部长空缺，暂归直管）") &&
+					vacantState.includes("小陆(worker)") &&
+					vacantState.includes("陈屿(manager)/缓存组") &&
+					!vacantState.includes("阿岩"),
+				`部长空缺时 [TEAM] 应自动展开空缺部门成员、但仍折叠有在任子部长的缓存组员工：\n${vacantState}`,
+			);
+			const actingW1 = await bossCreate.execute("c-vac-w1", { target: "小陆", goal: "空缺期直管派单" }, undefined, undefined, ctx);
+			const actingM2 = await bossCreate.execute("c-vac-m2", { target: "陈屿", goal: "空缺期直管子部长" }, undefined, undefined, ctx);
+			assert(!actingW1.isError && !actingM2.isError, "一级部长空缺期间 Boss 应自动接管其直属员工与二级子部长");
+
+			const stillBlockedLeaf = await bossCreate.execute("c-vac-w2", { target: "阿岩", goal: "越过陈屿派单" }, undefined, undefined, ctx);
+			assert(
+				stillBlockedLeaf.isError && stillBlockedLeaf.content[0].text.includes("陈屿(m2)"),
+				`二级子部长陈屿仍在任时，Boss 仍不得越过陈屿直派阿岩：${JSON.stringify(stillBlockedLeaf)}`,
+			);
+			await rt.settlePending(3000);
 		} finally {
 			rt.stop();
 		}

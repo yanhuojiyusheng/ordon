@@ -1,6 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 
 const SELF_TARGETS = new Set(["boss", "self", "me"]);
@@ -38,6 +39,11 @@ const parameters = Type.Object({
 	isolate: Type.Optional(
 		Type.Boolean({ description: "[选填] 并行写隔离（设为 true 时显式强制分配独立 git worktree）" }),
 	),
+	overrideManager: Type.Optional(
+		Type.Boolean({
+			description: "[选填] 紧急越级开关：默认禁止绕过在任部长直接向部门成员或子部门派单；仅在部长失联或紧急止损时显式设为 true",
+		}),
+	),
 });
 
 type CreateTaskDetails = ({ status: "accepted"; codename: string } & TalkResult) | { status: "blocked" | "error"; ok: false };
@@ -64,6 +70,17 @@ export function createCreateTaskTool(
 				const blocked = runtime.blockedByDraft?.() ?? runtime.firstBatchBlock?.();
 				if (blocked) {
 					return { content: [{ type: "text", text: blocked }], details: { ok: false, status: "blocked" }, isError: true };
+				}
+				const team = typeof runtime.reload === "function" ? runtime.reload() : runtime.team;
+				if (team) {
+					const crossLevelBlocked = checkBossDirectCommandGate(team, params.target, "create_task", params.overrideManager);
+					if (crossLevelBlocked) {
+						return {
+							content: [{ type: "text", text: crossLevelBlocked }],
+							details: { ok: false, status: "blocked" },
+							isError: true,
+						};
+					}
 				}
 			}
 			try {
