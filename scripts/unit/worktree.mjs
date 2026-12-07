@@ -4749,3 +4749,88 @@ await check("嵌套 worktree 下级依赖：父工作树仍是下级合并目标
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("worktree 安全收尾入口：预检先于释放驻留成员、在途任务不被踢出、仅部门主分支释放部长、合并失败自动重绑", async () => {
+	const { createWorktreeTool } = await load("tools/boss/worktree.js");
+	const { ensureDirs } = await load("team/team.js");
+	const { updateTasks } = await load("workflow/task-journal.js");
+	const dir = freshRepo("wt-settle-guard");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const dirOps = [];
+		rt.pool.setMemberDir = async (member, targetDir) => {
+			dirOps.push({ op: "set", member, targetDir });
+		};
+		rt.pool.releaseMemberDir = async (member, expectedDir) => {
+			dirOps.push({ op: "release", member, expectedDir });
+			return { confirmed: true };
+		};
+		const replies = [];
+		rt.delivery.replyToManager = async (actor, text) => {
+			replies.push({ actor: actor.name, text });
+		};
+		const bossTool = createWorktreeTool(() => rt);
+		const boss = (params) => bossTool.execute("boss-wt", params, undefined, undefined, {});
+		try {
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-init", generation: 1, action: "init" });
+			const deptWt = rt.departmentWorktreeOf("研发部");
+			assert(deptWt && rt.worktrees.isBound("m1"), `init 后 m1 应驻留部门工作树：${replies.at(-1)?.text}`);
+
+			// 1) 在途任务：boss 误调 merge / drop 必须在预检阶段被拒，绝不先把 worker 踢出隔离目录
+			const iso = rt.worktrees.isolateFor("t-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+			assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应以部门主分支为基线：${JSON.stringify(iso)}`);
+			writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
+			updateTasks(paths, () => [{ sessionId: "s", taskId: "t-child", target: "w1", text: "写子功能", sender: "m1", generation: 1, acceptedAt: Date.now() }]);
+			dirOps.length = 0;
+			const inflight = await boss({ action: "merge", taskId: "t-child" });
+			assert(inflight.isError && inflight.content[0].text.includes("还未完成"), `在途任务应被拒：${inflight.content[0].text}`);
+			const inflightDrop = await boss({ action: "drop", taskId: "t-child" });
+			assert(inflightDrop.isError, "drop 在途任务应被拒");
+			assert(dirOps.length === 0 && rt.worktrees.isBound("w1"), `被拒前不得释放在途 worker 的目录：${JSON.stringify(dirOps)}`);
+			updateTasks(paths, () => []);
+			await rt.worktrees.releaseWorktree("w1");
+
+			// 2) 下级依赖导致注定失败：在释放部长之前就拒绝
+			dirOps.length = 0;
+			const mergeDept = await boss({ action: "merge", taskId: deptWt.taskId });
+			assert(mergeDept.isError && mergeDept.content[0].text.includes("下级工作树"), `应因下级依赖拒绝合并：${mergeDept.content[0].text}`);
+			assert(!dirOps.some((d) => d.op === "release") && rt.worktrees.isBound("m1"), `预检失败不得释放部长：${JSON.stringify(dirOps)}`);
+
+			// 3) 部长把下级合入部门主分支后依赖解除
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-merge-child", generation: 1, action: "merge", taskId: "t-child" });
+			assert(replies.at(-1)?.text.includes("已合并回") && !rt.worktreeOf("t-child"), `部长应把下级合入部门主分支：${replies.at(-1)?.text}`);
+
+			// 4) 合并失败（根主目录有未提交改动）：已释放的部长应自动重绑回部门工作树
+			writeFileSync(join(dir, "README.md"), "dirty\n", "utf8");
+			dirOps.length = 0;
+			const failedMerge = await boss({ action: "merge", taskId: deptWt.taskId });
+			assert(failedMerge.isError && failedMerge.content[0].text.includes("未提交"), `根目录脏时合并应失败：${failedMerge.content[0].text}`);
+			assert(
+				dirOps.some((d) => d.op === "release" && d.member === "m1") &&
+					dirOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === deptWt.path) &&
+					rt.worktrees.isBound("m1"),
+				`合并失败后应把部长重绑回部门工作树：${JSON.stringify(dirOps)}`,
+			);
+
+			// 5) 清理后合入成功：部门主分支清理、部长不再驻留
+			writeFileSync(join(dir, "README.md"), "hello\n", "utf8");
+			const finalMerge = await boss({ action: "merge", taskId: deptWt.taskId });
+			assert(!finalMerge.isError && readFileSync(join(dir, "child.txt"), "utf8").trim() === "child", `清理后应逐级合入根主分支：${finalMerge.content[0].text}`);
+			assert(!rt.departmentWorktreeOf("研发部") && !rt.worktrees.isBound("m1"), "合入成功后部门主分支应清理、部长不再驻留");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

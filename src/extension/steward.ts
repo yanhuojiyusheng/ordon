@@ -266,6 +266,7 @@ export interface StewardCommandDeps {
 		mergeWorktree(taskId: string): { ok: boolean; message: string };
 		discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string };
 		releaseWorktreeHolders?(taskId: string): Promise<string | undefined>;
+		settleWorktree?(taskId: string, action: "merge" | "drop", options?: { force?: boolean; targetDir?: string }): Promise<{ ok: boolean; message: string }>;
 		discardAllWorktrees(options?: { force?: boolean }): { ok: boolean; dropped: number; failed: string[]; message: string };
 		pruneWorktrees?(options?: { pruneOrphanBranches?: boolean }): {
 			ok: boolean;

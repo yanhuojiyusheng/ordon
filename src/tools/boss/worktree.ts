@@ -94,19 +94,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
-			const releaseWarn = await runtime.releaseWorktreeHolders?.(taskId);
-			if (releaseWarn) {
-				return {
-					content: [{ type: "text", text: releaseWarn }],
-					details: { ok: false, action: params.action, taskId },
-					isError: true,
-				};
-			}
-
-			const result =
-				params.action === "merge"
-					? runtime.mergeWorktree(taskId)
-					: runtime.discardWorktree(taskId, { force: params.force === true });
+			// 统一走安全入口：先预检（在途/下级依赖/有效内容），只对部门主分支释放驻留部长，失败自动重绑。
+			const result = await runtime.settleWorktree(taskId, params.action, { force: params.force === true });
 			return {
 				content: [{ type: "text", text: result.message }],
 				details: { ok: result.ok, action: params.action, taskId },

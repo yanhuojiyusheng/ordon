@@ -435,6 +435,7 @@ export class StewardRuntime {
 			releaseWorktree: (member, options) => rt.releaseWorktree(member, options),
 			bindMemberWorktree: (member, record) => rt.bindMemberWorktree(member, record),
 			releaseWorktreeHolders: (taskId) => rt.releaseWorktreeHolders(taskId),
+			settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
 			departmentWorktreeOf: (department) => rt.departmentWorktreeOf(department),
@@ -2393,6 +2394,29 @@ export class StewardRuntime {
 
 	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
 		return this.worktrees.releaseWorktreeHolders(taskId);
+	}
+
+	/**
+	 * merge / drop 的统一安全入口（boss 工具、`/steward worktree` 与部长工具共用）：
+	 * 先做只读预检，再仅对部门主分支工作树释放驻留部长，失败时自动重绑。
+	 */
+	async settleWorktree(
+		taskId: string,
+		action: "merge" | "drop",
+		options: { force?: boolean; targetDir?: string } = {},
+	): Promise<{ ok: boolean; message: string }> {
+		const targetDir = action === "merge" ? options.targetDir : undefined;
+		const force = action === "drop" && options.force === true;
+		return this.worktrees.settleWorktree(
+			taskId,
+			action,
+			() => (action === "merge" ? this.mergeWorktree(taskId, targetDir ? { targetDir } : undefined) : this.discardWorktree(taskId, { force })),
+			{
+				...(force ? { force } : {}),
+				...(targetDir ? { targetDir } : {}),
+				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
+			},
+		);
 	}
 
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {

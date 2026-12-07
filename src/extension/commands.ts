@@ -788,12 +788,10 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			ctx.ui.notify("已取消", "info");
 			return;
 		}
-		const releaseWarn = await runtime.releaseWorktreeHolders?.(taskId);
-		if (releaseWarn) {
-			ctx.ui.notify(releaseWarn, "warning");
-			return;
-		}
-		const result = action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId, { force });
+		// 有安全入口时统一走它（预检通过后才释放部门主分支的驻留部长，失败自动重绑）；旧桩退回同步实现。
+		const result = runtime.settleWorktree
+			? await runtime.settleWorktree(taskId, action, { force })
+			: action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId, { force });
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}

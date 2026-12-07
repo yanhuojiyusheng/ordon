@@ -230,19 +230,20 @@ export class WorktreeCoordinator {
 	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
-		const holders: string[] = [];
-		for (const [member, bound] of this.boundWorktrees) {
-			if (bound.dir === record.path) holders.push(member);
-		}
-		for (const member of holders) {
+		for (const member of this.holdersOf(record.path)) {
 			const warn = await this.releaseWorktree(member);
 			if (warn) return warn;
 		}
 		return undefined;
 	}
 
-	worktreeList(): WorktreeRecord[] {
-		return loadWorktrees(this.cwd, this.paths.teamName);
+	/** 当前绑定（驻留）在指定目录上的成员。 */
+	private holdersOf(dir: string): string[] {
+		const holders: string[] = [];
+		for (const [member, bound] of this.boundWorktrees) {
+			if (bound.dir === dir) holders.push(member);
+		}
+		return holders;
 	}
 
 	/**
@@ -261,6 +262,98 @@ export class WorktreeCoordinator {
 		const dependents = this.dependentWorktrees(taskId, records);
 		if (dependents.length === 0) return undefined;
 		return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+	}
+
+	private inFlightRefusal(taskId: string): string | undefined {
+		return readTasks(this.paths).some((task) => task.taskId === taskId)
+			? `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。`
+			: undefined;
+	}
+
+	private discardValidityRefusal(record: WorktreeRecord): string | undefined {
+		const validity = inspectWorktreeValidity(record);
+		if (!validity.valid) return undefined;
+		return `拒绝丢弃 ${record.taskId}：隔离目录仍有未合入有效内容（${validity.reason}）。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
+	}
+
+	private mainWriterRefusal(record: WorktreeRecord | undefined, options: { mainWriter?: string; targetDir?: string }): string | undefined {
+		const mergesIntoRoot = !options.targetDir && !record?.parentPath;
+		if (!mergesIntoRoot || !options.mainWriter) return undefined;
+		return `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`;
+	}
+
+	/**
+	 * merge / drop 的只读预检：在释放任何成员目录绑定**之前**拦下注定失败的操作，
+	 * 避免「先把在途成员踢出隔离目录、随后又因任务未完成被拒」这类白付代价的副作用。
+	 */
+	precheckSettle(
+		taskId: string,
+		action: "merge" | "drop",
+		options: { force?: boolean; mainWriter?: string; targetDir?: string } = {},
+	): string | undefined {
+		const record = this.worktreeOf(taskId);
+		if (!record) return undefined;
+		if (action === "merge") {
+			const writer = this.mainWriterRefusal(record, options);
+			if (writer) return writer;
+		}
+		if (action === "merge" || !options.force) {
+			const inFlight = this.inFlightRefusal(taskId);
+			if (inFlight) return inFlight;
+		}
+		const dependents = this.dependentsRefusal(taskId, action === "merge" ? "合并" : "丢弃");
+		if (dependents) return dependents;
+		if (action === "drop" && !options.force) return this.discardValidityRefusal(record);
+		return undefined;
+	}
+
+	/**
+	 * 安全执行 merge / drop：
+	 * 1. 先做只读预检（在途任务、下级依赖、有效内容、主目录写者），不通过则不产生任何副作用；
+	 * 2. 仅对**部门主分支工作树**释放驻留成员（部长）的目录绑定，任务隔离目录绝不在此踢人；
+	 * 3. 操作失败且工作树仍在时，把刚释放的驻留成员重新绑定回去，不让部长白白丢失部门目录。
+	 */
+	async settleWorktree(
+		taskId: string,
+		action: "merge" | "drop",
+		run: () => { ok: boolean; message: string },
+		options: { force?: boolean; mainWriter?: string; targetDir?: string } = {},
+	): Promise<{ ok: boolean; message: string }> {
+		const refusal = this.precheckSettle(taskId, action, options);
+		if (refusal) return { ok: false, message: refusal };
+		const record = this.worktreeOf(taskId);
+		const holders = record && isDepartmentWorktree(record) ? this.holdersOf(record.path) : [];
+		const released: string[] = [];
+		for (const member of holders) {
+			const warn = await this.releaseWorktree(member);
+			if (warn) {
+				const restoreNote = record ? await this.rebindHolders(released, taskId) : "";
+				return { ok: false, message: `${action === "merge" ? "合并" : "清理"}前释放工作树占用失败：${warn}${restoreNote}` };
+			}
+			released.push(member);
+		}
+		const result = run();
+		if (result.ok || released.length === 0) return result;
+		return { ...result, message: `${result.message}${await this.rebindHolders(released, taskId)}` };
+	}
+
+	/** 操作失败后把驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
+	private async rebindHolders(members: string[], taskId: string): Promise<string> {
+		if (members.length === 0) return "";
+		const record = this.worktreeOf(taskId);
+		if (!record || !existsSync(record.path)) return "";
+		const warnings: string[] = [];
+		for (const member of members) {
+			const warn = await this.bindMemberWorktree(member, record);
+			if (warn) warnings.push(`${member}：${warn}`);
+		}
+		return warnings.length > 0
+			? `\n[提示] 未能把驻留成员恢复到 ${record.path}，需其重新调 worktree({ action: "init" })：\n${warnings.join("\n")}`
+			: "";
+	}
+
+	worktreeList(): WorktreeRecord[] {
+		return loadWorktrees(this.cwd, this.paths.teamName);
 	}
 
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
@@ -421,14 +514,8 @@ export class WorktreeCoordinator {
 	}
 
 	mergeWorktree(taskId: string, options: { mainWriter?: string; targetDir?: string } = {}): { ok: boolean; message: string } {
-		const existing = this.worktreeOf(taskId);
-		const mergesIntoRoot = !options.targetDir && !existing?.parentPath;
-		if (mergesIntoRoot && options.mainWriter) {
-			return {
-				ok: false,
-				message: `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`,
-			};
-		}
+		const writer = this.mainWriterRefusal(this.worktreeOf(taskId), options);
+		if (writer) return { ok: false, message: writer };
 		return this.reviewWorktree(taskId, "合并", (record) => {
 			const merged = mergeWorktree(record, options.targetDir ? { targetDir: options.targetDir } : {});
 			const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
@@ -466,13 +553,8 @@ export class WorktreeCoordinator {
 			"丢弃",
 			(record) => {
 				if (!options.force) {
-					const validity = inspectWorktreeValidity(record);
-					if (validity.valid) {
-						return {
-							ok: false,
-							message: `拒绝丢弃 ${taskId}：隔离目录仍有未合入有效内容（${validity.reason}）。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${taskId} --force）强制丢弃。`,
-						};
-					}
+					const refusal = this.discardValidityRefusal(record);
+					if (refusal) return { ok: false, message: refusal };
 				}
 				const cleaned = removeWorktree(record, { ...options, teamName: this.paths.teamName });
 				return cleaned.ok
@@ -657,8 +739,9 @@ export class WorktreeCoordinator {
 			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
 				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
 			}
-			if (!options.force && readTasks(this.paths).some((task) => task.taskId === taskId)) {
-				return { ok: false, message: `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。` };
+			if (!options.force) {
+				const inFlight = this.inFlightRefusal(taskId);
+				if (inFlight) return { ok: false, message: inFlight };
 			}
 			// 无论是否 force，都不允许留下失去基线与合并目标的孤儿下级。
 			const dependents = this.dependentsRefusal(taskId, verb);

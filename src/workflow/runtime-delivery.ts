@@ -975,25 +975,12 @@ export class DeliveryController {
 				);
 				return;
 			}
-			if (isDepartmentWorktree(record)) {
-				const releaseWarn = await this.host.releaseWorktreeHolders(taskId);
-				if (releaseWarn) {
-					await this.replyToManager(actor, `合并前释放子部门工作树占用失败：${releaseWarn}`);
-					return;
-				}
-			}
-			const merged = this.host.mergeWorktree(taskId, { targetDir: deptWt.path });
+			// 统一走安全入口：预检（下级依赖等）通过后才释放子部门部长的驻留，失败自动重绑。
+			const merged = await this.host.settleWorktree(taskId, "merge", { targetDir: deptWt.path });
 			await this.replyToManager(actor, merged.message);
 			return;
 		}
-		if (isDepartmentWorktree(record)) {
-			const releaseWarn = await this.host.releaseWorktreeHolders(taskId);
-			if (releaseWarn) {
-				await this.replyToManager(actor, `清理前释放工作树占用失败：${releaseWarn}`);
-				return;
-			}
-		}
-		const dropped = this.host.discardWorktree(taskId);
+		const dropped = await this.host.settleWorktree(taskId, "drop");
 		await this.replyToManager(actor, dropped.message);
 	}
 
