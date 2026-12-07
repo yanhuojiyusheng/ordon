@@ -9029,6 +9029,24 @@ await check(
 		const normal = new TaskStore(paths, { onReadFault: () => {} });
 		normal.load();
 		assert(normal.records.has("t-a"), "前置：重启后 A 必须从旧包迁回内存");
+		// 结单流程先写任务历史、再写账本：历史里的终结行才是「A 迁入过」的证据。
+		mkdirSync(dirname(paths.taskHistory), { recursive: true });
+		writeFileSync(
+			paths.taskHistory,
+			`${JSON.stringify({
+				version: 1,
+				taskId: "t-a",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "w1",
+				department: "研发部",
+				text: "结单",
+				outcome: "done",
+				finishedAt: 1000,
+			})}\n`,
+			"utf8",
+		);
 		normal.mutate((tasks, markDirty) => {
 			tasks.delete("t-a");
 			markDirty();
@@ -9178,11 +9196,7 @@ await check(
 		const first = readTaskLedger(paths, { onLegacyFault: () => {} });
 		assert(first.has("t-alive"), `从未迁入的行必须照常迁入：${JSON.stringify([...first.keys()])}`);
 		assert(!first.has("t-done"), `已结单的旧行首读不得复活：${JSON.stringify([...first.keys()])}`);
-		// 落盘后重启：名单已带上 t-done，旧包再留着也不复活。
-		writeTaskLedger(paths, first);
-		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
-		assert(!restart.has("t-done") && restart.has("t-alive"), `重启后口径必须一致：${JSON.stringify([...restart.keys()])}`);
-		// 带读凭据的正常写盘（扩展侧同锁读改写）应能把升级遗留的旧包正常清理掉。
+		// 写入后重启：t-done 有终结证据（名单里），t-alive 是无凭据孤儿（可见但不盖章）。
 		const store = new TaskStore(paths, { onReadFault: () => {} });
 		store.load();
 		store.mutate((tasks, markDirty) => {
@@ -9190,8 +9204,121 @@ await check(
 			if (rec) rec.title = "写侧改动";
 			markDirty();
 		});
-		assert(!existsSync(paths.assignedTasks), "带凭据的正常写盘应清理升级遗留的旧包（每条都已迁移）");
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!restart.has("t-done") && restart.has("t-alive"), `重启后口径必须一致：${JSON.stringify([...restart.keys()])}`);
 		assert(ledgerHeader(paths).legacyMigrated?.includes("t-done"), "升级首读认出的已终结行必须记进名单");
+		assert(existsSync(paths.assignedTasks), "没有迁移证据的孤儿行不得触发删包（旧包是唯一修复依据）");
+		assert(!ledgerHeader(paths).legacyMigrated?.includes("t-alive"), "无凭据孤儿不得被写进已迁移名单");
+		assert(ledgerHeader(paths).legacyUnverified?.includes("t-alive"), "无凭据孤儿必须记进无凭据名单（跨重启保持）");
+	},
+);
+
+/** 铺 500 行「已被压缩裁剪」的结单历史：`t-pruned` 那条已被裁掉，没有任何终结证据。 */
+function prunedHistoryRows(count, settledIds = []) {
+	const rows = Array.from({ length: count }, (_, index) => ({
+		version: 1,
+		taskId: `t-h${index}`,
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "w1",
+		department: "研发部",
+		text: `历史行 ${index}`,
+		outcome: "done",
+		finishedAt: 1000 + index,
+	}));
+	for (const taskId of settledIds) {
+		rows.push({
+			version: 1,
+			taskId,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "w1",
+			department: "研发部",
+			text: "已结单",
+			outcome: "done",
+			finishedAt: 9000,
+		});
+	}
+	return `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
+}
+
+await check(
+	"task-ledger-persist/M10-无凭据孤儿不写 migrated、不删包：v2 头无 legacyMigrated + 旧包 t-pruned + 500 行历史已裁掉它，首读→自身写盘后旧包字节不变、名单不扩、多次写不删，rack 侧可见且不落盘",
+	async () => {
+		const fixture = freshProject("legacy-unverified-orphan");
+		const paths = fixture.paths;
+		const prunedId = "t-pruned";
+		writeFileSync(paths.tasks, snapshotV2Ledger([]), "utf8");
+		writeFileSync(paths.assignedTasks, snapshotLegacyPackage([ledgerRecord(paths, prunedId)]), "utf8");
+		writeFileSync(paths.taskHistory, prunedHistoryRows(500), "utf8");
+		const packHash = () => createHash("sha256").update(readFileSync(paths.assignedTasks)).digest("hex");
+		const before = packHash();
+		const faults = [];
+		// 首读：孤儿照常可见（P3 保持现状），但不得进已迁移名单。
+		const read1 = readTaskLedgerState(paths, { onLegacyFault: () => {} });
+		assert(read1.tasks.has(prunedId), `无凭据孤儿必须照常可见：${JSON.stringify([...read1.tasks.keys()])}`);
+		assert(
+			!read1.legacyMigrated.includes(prunedId),
+			`无凭据孤儿不得进已迁移名单：${JSON.stringify(read1.legacyMigrated)}`,
+		);
+		// 首读→自身写盘（TaskStore 同锁读改写）：旧包字节原样保留、名单不扩写该 id，多次写都不删。
+		const store = new TaskStore(paths, { onReadFault: (message) => faults.push(message) });
+		store.load();
+		for (const round of [1, 2]) {
+			const mutation = store.mutate((tasks, markDirty) => {
+				const rec = tasks.get(prunedId);
+				if (rec) rec.title = `第 ${round} 次写`;
+				markDirty();
+			});
+			assert(mutation.applied === true, `第 ${round} 次写盘必须成功：${JSON.stringify(mutation)}`);
+			assert(existsSync(paths.assignedTasks), `第 ${round} 次写盘后旧包必须保留（没有迁移证据就不得删包）`);
+			assert(packHash() === before, `第 ${round} 次写盘后旧包字节必须逐字节不变`);
+			assert(
+				!ledgerHeader(paths).legacyMigrated?.includes(prunedId),
+				`第 ${round} 次写盘后名单不得扩写无凭据孤儿：${JSON.stringify(ledgerHeader(paths).legacyMigrated)}`,
+			);
+		}
+		assert(
+			readTaskLedger(paths, { onLegacyFault: () => {} }).has(prunedId),
+			"多次写盘后孤儿仍须可见（不得在首次写盘后失去修复依据）",
+		);
+		assert(
+			faults.some((message) => message.includes("没有迁移证据") && message.includes(prunedId)),
+			`必须给出「没有迁移证据」诊断：${JSON.stringify(faults)}`,
+		);
+		// rack 侧（只读消费）：同口径可见，且不得落盘/删包。
+		const { readDiskTaskLedger } = await load("rack/member-tasks.js");
+		const rack = readDiskTaskLedger(paths.root);
+		assert(
+			rack.ok === true && rack.tasks.some((rec) => rec.taskId === prunedId),
+			`rack 侧也必须看到无凭据孤儿：${JSON.stringify(rack)}`,
+		);
+		assert(existsSync(paths.assignedTasks) && packHash() === before, "rack 只读消费不得落盘/删包");
+	},
+);
+
+await check(
+	"task-ledger-persist/M11-有终结证据时照常删包且不复活：历史里有 t-done 的终结行，首读隐去该行，同锁写盘后旧包清理、重启不复活",
+	async () => {
+		const fixture = freshProject("legacy-verified-orphan");
+		const paths = fixture.paths;
+		writeFileSync(paths.tasks, snapshotV2Ledger([]), "utf8");
+		writeFileSync(paths.assignedTasks, snapshotLegacyPackage([ledgerRecord(paths, "t-done")]), "utf8");
+		writeFileSync(paths.taskHistory, prunedHistoryRows(500, ["t-done"]), "utf8");
+		const first = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!first.has("t-done"), `有终结证据的旧行首读不得复活：${JSON.stringify([...first.keys()])}`);
+		const store = new TaskStore(paths, { onReadFault: () => {} });
+		store.load();
+		store.mutate((tasks, markDirty) => {
+			tasks.set("t-new", { ...ledgerRecord(paths, "t-new"), title: "同锁新单" });
+			markDirty();
+		});
+		assert(!existsSync(paths.assignedTasks), "有终结证据时旧包必须照常清理");
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-done"), "终结证据必须记进已迁移名单");
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!restart.has("t-done"), `重启后不得复活：${JSON.stringify([...restart.keys()])}`);
 	},
 );
 
@@ -9341,11 +9468,14 @@ await check(
 		assert(mutation.applied === true, `态④ 写侧必须落盘成功：${JSON.stringify(mutation)}`);
 		const written = JSON.parse(readFileSync(fixture.paths.tasks, "utf8"));
 		assert(
-			Array.isArray(written.legacyMigrated) &&
-				written.legacyMigrated.includes(deletedId) &&
-				written.legacyMigrated.includes(newId),
-			`写侧必须把已迁移名单（含已删的 t-del 与新迁入的 t-new）落进 v2 头：${JSON.stringify(written.legacyMigrated)}`,
+			Array.isArray(written.legacyMigrated) && written.legacyMigrated.includes(deletedId),
+			`写侧必须把有证据的已删单 t-del 落进名单（t-new 没有迁移证据不得盖章）：${JSON.stringify(written.legacyMigrated)}`,
 		);
+		assert(
+			Array.isArray(written.legacyUnverified) && written.legacyUnverified.includes(newId),
+			`没有迁移证据的 t-new 必须记进无凭据名单：${JSON.stringify(written.legacyUnverified)}`,
+		);
+		assert(!written.legacyMigrated?.includes(newId), `无凭据孤儿不得进已迁移名单：${JSON.stringify(written.legacyMigrated)}`);
 		await stopSnapshotFront(front4);
 
 		// 手工把旧包放回（模拟「旧包没清掉/被恢复」）：已迁移名单里的 t-del 仍不得复活。
@@ -9526,8 +9656,15 @@ await check(
 			if (rec) rec.title = "写后复读";
 			markDirty();
 		});
-		assert(!existsSync(fixture.paths.assignedTasks), "完整迁移后的写盘应清理旧包");
+		assert(
+			existsSync(fixture.paths.assignedTasks),
+			"旧包里还有没有迁移证据的合法旧行（t-legit/t-nocreated）时，旧包必须保留（唯一修复依据）",
+		);
 		assert(ledgerHeader(fixture.paths).legacyMigrated?.includes(closedId), "写盘后已终结旧行必须记进已迁移名单");
+		assert(
+			ledgerHeader(fixture.paths).legacyUnverified?.includes(legitId),
+			`无迁移证据的 t-legit 必须记进无凭据名单：${JSON.stringify(ledgerHeader(fixture.paths).legacyUnverified)}`,
+		);
 		await assertBothSides("sess-headless-2", "写后");
 	},
 );
