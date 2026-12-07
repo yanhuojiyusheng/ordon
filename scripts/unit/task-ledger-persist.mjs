@@ -9322,6 +9322,58 @@ await check(
 	},
 );
 
+await check(
+	"task-ledger-persist/M12-混合旧包诊断不丢类别：非法行 + 无凭据孤儿同存时，写侧同一条诊断必须同时点名「记录非法」与「没有迁移证据」及旧包路径，旧包字节不变、名单不扩、孤儿两侧仍可见",
+	async () => {
+		const fixture = freshProject("legacy-mixed-diag");
+		const paths = fixture.paths;
+		const orphanId = "t-orphan";
+		const badId = "t-bad";
+		writeFileSync(paths.tasks, snapshotV2Ledger([]), "utf8");
+		// 混合旧包：1 条合法但无迁移证据的孤儿 + 1 条缺 target 的非法行。
+		writeFileSync(
+			paths.assignedTasks,
+			snapshotLegacyPackage([ledgerRecord(paths, orphanId), { taskId: badId, state: "active", text: "缺 target 的非法行" }]),
+			"utf8",
+		);
+		writeFileSync(paths.taskHistory, prunedHistoryRows(500), "utf8");
+		const packHash = () => createHash("sha256").update(readFileSync(paths.assignedTasks)).digest("hex");
+		const before = packHash();
+		const faults = [];
+		const store = new TaskStore(paths, { onReadFault: (message) => faults.push(message) });
+		store.load();
+		assert(store.records.has(orphanId), `无凭据孤儿必须照常可见：${JSON.stringify([...store.records.keys()])}`);
+		store.mutate((tasks, markDirty) => {
+			const rec = tasks.get(orphanId);
+			if (rec) rec.title = "混合包写盘";
+			markDirty();
+		});
+		const legacyFaults = faults.filter((message) => message.includes("assigned-tasks.json"));
+		assert(legacyFaults.length === 1, `混合旧包只该给一条诊断（两类问题并进同一条）：${JSON.stringify(faults)}`);
+		for (const fragment of ["未能完整合并", "记录非法", badId, "没有迁移证据", orphanId, paths.assignedTasks]) {
+			assert(legacyFaults[0].includes(fragment), `混合包诊断必须点名「${fragment}」：${legacyFaults[0]}`);
+		}
+		assert(existsSync(paths.assignedTasks) && packHash() === before, "混合旧包写盘后旧包字节必须逐字节不变");
+		assert(
+			!ledgerHeader(paths).legacyMigrated?.includes(orphanId),
+			`混合旧包写盘后名单不得扩写无凭据孤儿：${JSON.stringify(ledgerHeader(paths).legacyMigrated)}`,
+		);
+		assert(
+			ledgerHeader(paths).legacyUnverified?.includes(orphanId),
+			`混合旧包写盘后孤儿必须进无凭据名单：${JSON.stringify(ledgerHeader(paths).legacyUnverified)}`,
+		);
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(restart.has(orphanId), `重启后孤儿仍须可见：${JSON.stringify([...restart.keys()])}`);
+		const { readDiskTaskLedger } = await load("rack/member-tasks.js");
+		const rack = readDiskTaskLedger(paths.root);
+		assert(
+			rack.ok === true && rack.tasks.some((rec) => rec.taskId === orphanId),
+			`rack 侧也必须看到孤儿：${JSON.stringify(rack)}`,
+		);
+		assert(existsSync(paths.assignedTasks) && packHash() === before, "rack 只读消费不得落盘/删包");
+	},
+);
+
 // ---------------------------------------------------------------- F8：旧包权威边界（v2 头 legacyMigrated）：同一快照两侧同时断言
 
 /** 按 v2 账本格式铺现场（`legacyMigrated` 缺省为不写）。 */
