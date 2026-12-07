@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	cpSync,
@@ -237,12 +237,147 @@ export function touchCacheDir(cacheDir) {
 	}
 }
 
-export function compileIntoDir(targetDir, projectRoot, modulesDir) {
-	execFileSync(
-		join(modulesDir, ".bin", tscBin),
-		["--noEmit", "false", "--outDir", targetDir, "--declaration", "false", "--sourceMap", "false"],
-		{ cwd: projectRoot, stdio: "inherit" },
-	);
+/**
+ * 中断收口要收拾的两类现场：
+ * - `inflightCompile`：正在跑的编译子进程（POSIX 下 detached 建组，组长 pid 就是它的 pid）；
+ * - `inflightStage`：本次进程独占、尚未发布的临时编译目录（`owned` 显式记录归属，
+ *   不靠路径字符串猜：缓存目录自己在 `node_modules` 下的真实场景也必须清干净，
+ *   而外部 `STEWARD_UNIT_BUILD` 与共享缓存一律保留）。
+ */
+let inflightCompile;
+let inflightStage;
+
+/**
+ * 显式子进程闸门（仅测试用）：把真实编译包进一层等待进程，收到测试放行文件前一直活着，
+ * 让「编译子进程仍在跑」这一刻可被确定命中，不靠 sleep 猜窗口。
+ */
+const COMPILE_GATE_WRAPPER = [
+	'const fs = require("node:fs");',
+	'const { spawn } = require("node:child_process");',
+	'const ready = process.env.PI_UNIT_GATE_READY;',
+	'const go = process.env.PI_UNIT_GATE_GO;',
+	'const cmd = JSON.parse(process.env.PI_UNIT_GATE_CMD);',
+	'fs.writeFileSync(ready, String(process.pid), "utf8");',
+	"const timer = setInterval(() => {",
+	'\tif (!fs.existsSync(go)) return;',
+	"\tclearInterval(timer);",
+	'\tconst child = spawn(cmd.bin, cmd.args, { stdio: "inherit" });',
+	'\tchild.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));',
+	'\tchild.on("error", () => process.exit(1));',
+	"}, 25);",
+].join("\n");
+
+/** 子进程 pid 是否真的是一个进程组的组长（负 PID 组杀的前提）；组长已退但组内还有活口时也返回 true。 */
+function groupAlive(pid) {
+	if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 按进程组收掉编译子进程：先确认子进程就是组长再发负 PID 信号，
+ * 避免把宿主的进程组一起打掉；组不可用时回退为收掉子进程本身，并把「未完全回收」报给调用方。
+ */
+function killProcessGroup(child) {
+	if (!child) return true;
+	if (process.platform === "win32") {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// 已退出。
+		}
+		return true;
+	}
+	const leader = groupAlive(child.pid);
+	if (leader) {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {
+			// 信号到达前组已退出。
+		}
+		return true;
+	}
+	try {
+		child.kill("SIGKILL");
+	} catch {
+		// 已退出。
+	}
+	return child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForExit(child, timeoutMs = 2_000) {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve(false), timeoutMs);
+		child.once("exit", () => {
+			clearTimeout(timer);
+			resolve(true);
+		});
+	});
+}
+
+/**
+ * 中断收口：先杀编译子进程组，再清掉仅属于本次进程的临时编译目录。
+ * 返回未能确认回收的告警（调用方把它们并进中断汇总）；共享缓存与外部 `STEWARD_UNIT_BUILD`
+ * 只杀子进程、不删目录。
+ */
+export async function abortInflightBuild() {
+	const warnings = [];
+	const inflight = inflightCompile;
+	inflightCompile = undefined;
+	if (inflight) {
+		const { child } = inflight;
+		const killedByGroup = killProcessGroup(child);
+		const exited = await waitForExit(child);
+		const leftoverGroup = process.platform !== "win32" && groupAlive(child.pid);
+		if (!exited || leftoverGroup || (!killedByGroup && process.platform !== "win32")) {
+			warnings.push(`编译子进程未能确认回收（pid=${child.pid ?? "unknown"}）：中断收口可能遗留孤儿`);
+		}
+	}
+	const stage = inflightStage;
+	inflightStage = undefined;
+	if (stage?.owned) {
+		try {
+			rmSync(stage.dir, { recursive: true, force: true });
+		} catch {
+			warnings.push(`临时编译目录未能清理：${stage.dir}`);
+		}
+	}
+	return warnings;
+}
+
+export async function compileIntoDir(targetDir, projectRoot, modulesDir) {
+	const bin = join(modulesDir, ".bin", tscBin);
+	const args = ["--noEmit", "false", "--outDir", targetDir, "--declaration", "false", "--sourceMap", "false"];
+	const gate = process.env.PI_UNIT_COMPILE_GATE;
+	// POSIX 下统一 detached 建组（子进程即组长），中断收口才能一次收掉它拉起的 tsc / 包装进程。
+	const detached = process.platform !== "win32";
+	const child = gate
+		? spawn(process.execPath, ["-e", COMPILE_GATE_WRAPPER], {
+				cwd: projectRoot,
+				stdio: "inherit",
+				detached,
+				env: {
+					...process.env,
+					PI_UNIT_GATE_READY: `${gate}.ready`,
+					PI_UNIT_GATE_GO: `${gate}.go`,
+					PI_UNIT_GATE_CMD: JSON.stringify({ bin, args }),
+				},
+			})
+		: spawn(bin, args, { cwd: projectRoot, stdio: "inherit", detached });
+	// 建组失败时 pid 不是组长，收口改走单进程信号，并在汇总里报「未完全回收」。
+	const groupLeader = detached ? groupAlive(child.pid) : true;
+	inflightCompile = { child, groupLeader };
+	const exit = await new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", (code, signal) => resolve({ code, signal }));
+	});
+	inflightCompile = undefined;
+	if (exit.code !== 0) throw new Error(`tsc 编译失败（exit ${exit.code ?? exit.signal}）`);
 	const promptsSrc = join(projectRoot, "src/prompts");
 	const promptsDst = join(targetDir, "prompts");
 	for (const name of readdirSync(promptsSrc)) {
@@ -325,7 +460,8 @@ export async function resolveUnitBuild(options) {
 	if (skipBuild || envBuildDir) {
 		const buildDir = envBuildDir ?? (skipBuild ? join(tmpdir(), "steward-unit") : mkdtempSync(join(tmpdir(), "steward-unit-")));
 		if (!skipBuild) {
-			compile(buildDir, root, nodeModulesDir);
+			// 外部指定的构建目录归调用方所有：中断时只杀子进程，不删这份既有快照。
+			await compile(buildDir, root, nodeModulesDir);
 		} else {
 			ensureNodeModulesLink(buildDir, nodeModulesDir);
 		}
@@ -335,7 +471,13 @@ export async function resolveUnitBuild(options) {
 	if (noCache) {
 		const buildDir = mkdtempSync(join(tmpdir(), "steward-unit-"));
 		await markTempDir(buildDir);
-		compile(buildDir, root, nodeModulesDir);
+		// 本次进程独占这份临时产物：中断收口可以整份删掉。
+		inflightStage = { dir: buildDir, owned: true };
+		try {
+			await compile(buildDir, root, nodeModulesDir);
+		} finally {
+			inflightStage = undefined;
+		}
 		return { buildDir, ephemeral: true, cacheHit: false };
 	}
 
@@ -350,7 +492,12 @@ export async function resolveUnitBuild(options) {
 	let cleanupStage = true;
 	try {
 		await markTempDir(stageDir);
-		compile(stageDir, root, nodeModulesDir);
+		inflightStage = { dir: stageDir, owned: true };
+		try {
+			await compile(stageDir, root, nodeModulesDir);
+		} finally {
+			inflightStage = undefined;
+		}
 		writeFileSync(
 			join(stageDir, CACHE_READY_MARKER),
 			`${JSON.stringify({ version: 1, fingerprint, createdAt: new Date().toISOString() })}\n`,

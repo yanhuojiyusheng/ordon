@@ -21,11 +21,21 @@ import { fork } from "node:child_process";
 import { readFileSync, readdirSync, rmSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { assertHealthyNodeModules, pruneOldBuildCaches, resolveNodeModulesDir, resolveUnitBuild } from "./unit/lib/build-cache.mjs";
+import {
+	abortInflightBuild,
+	assertHealthyNodeModules,
+	pruneOldBuildCaches,
+	resolveNodeModulesDir,
+	resolveUnitBuild,
+} from "./unit/lib/build-cache.mjs";
 
 const selfPath = fileURLToPath(import.meta.url);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const SENTINEL_PREFIX = "\x1e__STEWARD_SUITE_END_";
+
+/** 收口写出最多等这么久让 stdout 把字节交给内核（读者卡死时不无限拖延退出）。 */
+const flushGraceMs = () =>
+	Number(process.env.PI_UNIT_FLUSH_GRACE_MS) > 0 ? Number(process.env.PI_UNIT_FLUSH_GRACE_MS) : 5_000;
 const SENTINEL_SUFFIX = "__\x1e\n";
 
 // Rack 子进程会向成员进程注入 `PI_STEWARD_IN_RACK=1` 防止扩展递归加载；
@@ -254,26 +264,6 @@ if (parsedArgs.verbose) {
 
 const nodeModulesDir = resolveNodeModulesDir(root);
 assertHealthyNodeModules(nodeModulesDir);
-// 报告 M14：构建目录要按运行隔离（或按源码内容指纹内容寻址缓存），绝不再把所有并发运行写进同一个固定目录。
-// --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
-const cacheBaseDir = process.env.PI_UNIT_CACHE_DIR || tmpdir();
-const resolvedBuild = await resolveUnitBuild({
-	root,
-	nodeModulesDir,
-	skipBuild,
-	noCache,
-	envBuildDir: process.env.STEWARD_UNIT_BUILD,
-	cacheBaseDir,
-});
-const buildDir = resolvedBuild.buildDir;
-if (resolvedBuild.ephemeral) {
-	process.once("exit", () => {
-		rmSync(buildDir, { recursive: true, force: true });
-	});
-}
-
-process.env.STEWARD_UNIT_BUILD = buildDir;
-
 // 按原有顺序运行各功能域。
 const suites = [
 	"roster-hire.mjs",
@@ -321,10 +311,11 @@ if (unknownFilters.length > 0) {
 	process.exit(1);
 }
 const selectedSuites = requestedSuites.length > 0 ? suites.filter((s) => requestedSuites.includes(s)) : suites;
-const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose, unsettledCheckEntries } =
-	await import("./unit/lib/context.mjs");
-const probeCheck = check;
-const startedAt = Date.now();
+/**
+ * 中断汇总（含冷构建期）用的已结算计数。context.mjs 依赖 STEWARD_UNIT_BUILD，
+ * 只能等构建完成后再加载，所以这里先落一个占位对象，成功后原地换成 `state` 同一引用。
+ */
+let counters = { passed: 0, failed: 0, skipped: 0 };
 
 /** 并行池里回报的「已启动但未结算」用例（跨 worker 累积，供收口对账）。按 `域#id` 去重。 */
 const unsettledFromPool = new Map();
@@ -348,15 +339,17 @@ let abnormalStarted = false;
 async function finishAbnormal(status, code) {
 	if (abnormalStarted) return;
 	abnormalStarted = true;
+	// 冷构建期没有 worker，但有编译子进程：先组杀并清掉本次独占的临时编译目录，再汇总。
+	const reapWarnings = await abortInflightBuild();
 	// 能收到的都先收：并行 worker 在信号到达时回报当前域快照，串行直接用本进程 live state。
 	await interruptWorkers();
 	if (runningSuite && !suiteRecords.has(runningSuite.suite)) {
 		const { suite, before } = runningSuite;
 		suiteRecords.set(suite, {
 			phase: "aborted",
-			passed: state.passed - before.passed,
-			failed: state.failed - before.failed,
-			skipped: state.skipped - before.skipped,
+			passed: counters.passed - before.passed,
+			failed: counters.failed - before.failed,
+			skipped: counters.skipped - before.skipped,
 		});
 	}
 	// 抛出域的原始堆栈/已生成输出不能随 reject 丢掉：先放出来，再打中断汇总。
@@ -371,6 +364,7 @@ async function finishAbnormal(status, code) {
 	const listOf = (names) => (names.length ? `（${names.join("、")}）` : "");
 	const lines = [
 		"",
+		...reapWarnings.map((warning) => `WARN  中断收口未完全回收：${warning}`),
 		`FAIL  测试运行${status}：已跑完 ${doneNames.length} 个域${listOf(doneNames)}，开始未结束 ${unfinishedNames.length} 个域${listOf(unfinishedNames)}，未跑 ${unrun} 个域`,
 		`unit: 中断（${status}）· 已通过 ${passed}，失败 ${failed}，跳过 ${skipped}，未跑 ${unrun} 个域`,
 	];
@@ -380,9 +374,47 @@ async function finishAbnormal(status, code) {
 const onSignal = (sig) => {
 	void finishAbnormal(sig === "SIGINT" ? "收到 SIGINT" : "收到 SIGTERM", sig === "SIGINT" ? 130 : 143);
 };
-process.once("SIGINT", onSignal);
-process.once("SIGTERM", onSignal);
+// 用常驻监听而不是 once：once 在首次触发后立刻摘掉监听，libuv 随即恢复信号的默认处置；
+// 收口里任何一次真正让出事件循环的 await（组杀编译子进程、冲刷诊断）都可能被随后送达的信号
+// 直接杀掉进程，汇总一个字都出不来。幂等由 finishAbnormal 内的 abnormalStarted 保证。
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
 
+// 报告 M14：构建目录要按运行隔离（或按源码内容指纹内容寻址缓存），绝不再把所有并发运行写进同一个固定目录。
+// --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
+const cacheBaseDir = process.env.PI_UNIT_CACHE_DIR || tmpdir();
+let resolvedBuild;
+try {
+	resolvedBuild = await resolveUnitBuild({
+		root,
+		nodeModulesDir,
+		skipBuild,
+		noCache,
+		envBuildDir: process.env.STEWARD_UNIT_BUILD,
+		cacheBaseDir,
+	});
+} catch (error) {
+	// 构建被中断时信号收口已在走退出通道，不再把被杀掉的 tsc 当成构建失败二次报告。
+	if (!abnormalStarted) throw error;
+	resolvedBuild = null;
+}
+if (resolvedBuild === null) {
+	await new Promise(() => {});
+}
+const buildDir = resolvedBuild.buildDir;
+if (resolvedBuild.ephemeral) {
+	process.once("exit", () => {
+		rmSync(buildDir, { recursive: true, force: true });
+	});
+}
+
+process.env.STEWARD_UNIT_BUILD = buildDir;
+
+const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose, unsettledCheckEntries } =
+	await import("./unit/lib/context.mjs");
+const probeCheck = check;
+const startedAt = Date.now();
+counters = state;
 /** 多域并行调度：按 LPT（耗时最长优先）喂给常驻 worker 进程池，最终按 selectedSuites 原顺序吐出输出。 */
 async function runSuitesInParallel(targetSuites, workerLimit) {
 	const queue = [...targetSuites].sort((a, b) => (SUITE_WEIGHTS[b] ?? 10) - (SUITE_WEIGHTS[a] ?? 10));
@@ -670,9 +702,6 @@ function stripSentinels(text) {
 	return text.replace(/\x1e__STEWARD_SUITE_END_[^\x1e]*__\x1e\n?/g, "");
 }
 
-/** 收口写出最多等这么久让 stdout 把字节交给内核（读者卡死时不无限拖延退出）。 */
-const FLUSH_GRACE_MS = Number(process.env.PI_UNIT_FLUSH_GRACE_MS) > 0 ? Number(process.env.PI_UNIT_FLUSH_GRACE_MS) : 5_000;
-
 /**
  * 收口诊断走 `process.stdout` 的有序写出并等它真正落盘，不走 `console.log`、也不用 `writeSync`。
  *
@@ -685,7 +714,7 @@ const FLUSH_GRACE_MS = Number(process.env.PI_UNIT_FLUSH_GRACE_MS) > 0 ? Number(p
  *
  * 异步 stream 写入会把内容排进 libuv 队列（天然接在前面的输出之后，顺序不乱），
  * 等 write 回调触发才说明这份字节已被内核接收，此时退出才不截断；
- * 读者始终不消费时最多等 {@link FLUSH_GRACE_MS} 就放行，避免被挂起的用例或卡死的管道拖住进程。
+ * 读者始终不消费时最多等 PI_UNIT_FLUSH_GRACE_MS（默认 5s）就放行，避免被挂起的用例或卡死的管道拖住进程。
  */
 function flushStdoutThenExit(lines, code) {
 	if (lines.length === 0) return Promise.resolve(code);
@@ -702,7 +731,7 @@ function flushStdoutThenExit(lines, code) {
 		// 读端已关闭（EPIPE）、写回调报错、读者卡死都只影响这份诊断，绝不改退出码。
 		// 监听器不摘：EPIPE 可能先由 write 回调报告、再以 'error' 事件重发一次，摘早了就变成未捕获异常。
 		process.stdout.on("error", finish);
-		timer = setTimeout(finish, FLUSH_GRACE_MS);
+		timer = setTimeout(finish, flushGraceMs());
 		try {
 			process.stdout.write(text, finish);
 		} catch {

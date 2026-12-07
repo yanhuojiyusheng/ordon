@@ -1728,6 +1728,159 @@ async function runSignalCli(proj, args, buildDir, milestoneDir, markers) {
 	});
 }
 
+function groupAlive(pid) {
+	if (Number.isInteger(pid) && pid > 0) {
+		try {
+			process.kill(-pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+async function runColdBuildInterrupt(signal, code, options = {}) {
+	const { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } = await import("node:fs");
+	const { spawn } = await import("node:child_process");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { root } = await import("./lib/context.mjs");
+	const cacheBase = options.cacheBase ?? mkdtempSync(join(tmpdir(), "steward-unit-cold-"));
+	const gate = join(cacheBase, "gate");
+	const readyFile = `${gate}.ready`;
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", "plan-draft"], {
+		cwd: root,
+		env: {
+			...process.env,
+			STEWARD_UNIT_BUILD: "",
+			PI_UNIT_CACHE_DIR: cacheBase,
+			PI_UNIT_COMPILE_GATE: gate,
+			PI_UNIT_VERBOSE: "",
+			...(options.env ?? {}),
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => {
+		out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		out += chunk;
+	});
+	// 显式闸门：编译包装进程已落 ready 文件才发信号，确保打在「冷构建正在进行」这一刻。
+	let wrapperPid = 0;
+	const deadline = Date.now() + 15_000;
+	while (!existsSync(readyFile) && Date.now() < deadline && child.exitCode === null) {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	if (existsSync(readyFile)) wrapperPid = Number(readFileSync(readyFile, "utf8").trim());
+	const wrapperGroupBefore = groupAlive(wrapperPid);
+	child.kill(signal);
+	const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+	const result = await new Promise((resolve) => {
+		child.on("close", (exitCode, exitSignal) => resolve({ exitCode, exitSignal }));
+		child.on("error", (error) => resolve({ exitCode: null, exitSignal: null, error }));
+	});
+	clearTimeout(killer);
+	const leftovers = readdirSync(cacheBase).filter((name) => name.startsWith("steward-unit-build-"));
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	const wrapperGroupAfter = groupAlive(wrapperPid);
+	let wrapperAlive = false;
+	if (wrapperPid > 0) {
+		try {
+			process.kill(wrapperPid, 0);
+			wrapperAlive = true;
+		} catch {
+			wrapperAlive = false;
+		}
+	}
+	rmSync(cacheBase, { recursive: true, force: true });
+	return { ...result, out, wrapperPid, wrapperGroupBefore, wrapperGroupAfter, wrapperAlive, leftovers, code };
+}
+
+await check("unit runner：冷构建期收到 SIGINT/SIGTERM 也走中断汇总，并清掉编译子进程与临时现场", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	for (const [signal, expectedCode] of [
+		["SIGINT", 130],
+		["SIGTERM", 143],
+	]) {
+		const res = await runColdBuildInterrupt(signal, expectedCode);
+		assert(res.wrapperPid > 0, `${signal}：应先命中冷构建闸门（READY 文件）才发信号：out=${res.out}`);
+		assert(
+			res.exitCode === expectedCode,
+			`${signal}：应以 ${expectedCode} 退出：code=${res.exitCode} signal=${res.exitSignal} out=${res.out}`,
+		);
+		assert(
+			res.out.includes(`unit: 中断（收到 ${signal}）`),
+			`${signal}：冷构建期也必须打印中断汇总：out=${res.out}`,
+		);
+		assert(
+			res.out.includes("已跑完 0 个域") && res.out.includes("未跑 1 个域"),
+			`${signal}：冷构建期尚未启动任何域，汇总要按已跑完 0/未跑 1 分类：out=${res.out}`,
+		);
+		assert(
+			res.out.includes("已通过 0，失败 0，跳过 0，未跑 1 个域"),
+			`${signal}：未结算任何用例前计数应为 0：out=${res.out}`,
+		);
+		assert(res.wrapperGroupBefore, `${signal}：detached 拉起的编译子进程必须就是进程组长（pid=${res.wrapperPid}）：out=${res.out}`);
+		assert(!res.wrapperAlive, `${signal}：编译包装子进程必须被组杀回收（pid=${res.wrapperPid}）：out=${res.out}`);
+		assert(!res.wrapperGroupAfter, `${signal}：整个编译进程组都必须收净（pid=${res.wrapperPid}）：out=${res.out}`);
+		assert(
+			res.leftovers.length === 0,
+			`${signal}：本次独占的临时编译目录必须清掉，实际残留 ${res.leftovers.join(", ")}`,
+		);
+	}
+});
+
+await check("unit runner：缓存目录自身位于 node_modules 下时，仍按归属清掉独占的临时编译目录", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	const { mkdirSync, mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const parent = mkdtempSync(join(tmpdir(), "steward-node-modules-parent-"));
+	// 反证：路径里带 node_modules 不能被当成「共享缓存」放过，归属必须来自显式独占标记。
+	const cacheBase = join(parent, "node_modules", "cache");
+	mkdirSync(cacheBase, { recursive: true });
+	try {
+		const res = await runColdBuildInterrupt("SIGINT", 130, { cacheBase });
+		assert(res.exitCode === 130, `缓存目录在 node_modules 下也应以 130 退出：code=${res.exitCode} out=${res.out}`);
+		assert(res.out.includes("unit: 中断（收到 SIGINT）"), `必须打印中断汇总：out=${res.out}`);
+		assert(res.leftovers.length === 0, `独占的临时编译目录必须清掉，实际残留 ${res.leftovers.join(", ")}`);
+		assert(!res.wrapperGroupAfter, "编译进程组必须收净");
+		assert(!res.out.includes("中断收口未完全回收"), `本路径不应出现回收告警：out=${res.out}`);
+	} finally {
+		rmSync(parent, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：外部 STEWARD_UNIT_BUILD 既有快照在中途中断时绝不删除", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	const { existsSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const external = mkdtempSync(join(tmpdir(), "steward-unit-external-"));
+	writeFileSync(join(external, "keep.txt"), "keep", "utf8");
+	try {
+		const res = await runColdBuildInterrupt("SIGINT", 130, { env: { STEWARD_UNIT_BUILD: external } });
+		assert(res.exitCode === 130, `外部构建目录被中断时也应以 130 退出：code=${res.exitCode} out=${res.out}`);
+		assert(res.out.includes("unit: 中断（收到 SIGINT）"), `必须打印中断汇总：out=${res.out}`);
+		assert(existsSync(join(external, "keep.txt")), `外部构建快照必须原样保留（归属不属于本次进程）：out=${res.out}`);
+		assert(!res.wrapperGroupAfter, "编译进程组必须收净");
+	} finally {
+		rmSync(external, { recursive: true, force: true });
+	}
+});
+
 await check("命令：/steward dept 支持 --parent 建子部门、move 调人与完整多级树形展示（含 renderRoster 缩进）", async () => {
 	const { handleDeptCommand, renderRoster } = await load("extension/commands.js");
 	const calls = [];
