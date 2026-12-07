@@ -80,6 +80,8 @@ export function createUpdateTaskTool(
 					taskId: result.taskId,
 					target: result.target,
 					codename: result.codename,
+					...(result.state ? { state: result.state } : {}),
+					...(result.stateReloadFailed ? { stateReloadFailed: true } : {}),
 					...(result.warnings ? { warnings: result.warnings } : {}),
 				},
 			};

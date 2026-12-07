@@ -902,6 +902,8 @@ export class DeliveryController {
 							taskId: result.taskId,
 							target: result.target,
 							codename: result.codename,
+							...(result.state ? { state: result.state } : {}),
+							...(result.stateReloadFailed ? { stateReloadFailed: true } : {}),
 							...(result.reactivated ? { reactivated: true } : {}),
 						},
 					}

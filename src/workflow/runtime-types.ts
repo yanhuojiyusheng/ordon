@@ -50,7 +50,7 @@ export type FinishTaskResult =
 	| { ok: false; message: string };
 
 export type UpdateTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; state?: TaskLifecycleState; warnings?: string[]; message: string }
+	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; state?: TaskLifecycleState; stateReloadFailed?: true; warnings?: string[]; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export type UpdatePlanResult =

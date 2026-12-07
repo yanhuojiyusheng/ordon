@@ -2329,6 +2329,7 @@ export class TaskController {
 		let reactivateError: string | undefined;
 		let reworkConfirmed = false;
 		let reworkUnconfirmed = false;
+		let reloadError: string | undefined;
 		let settledState: TaskLifecycleState | undefined;
 		if (prevState === "pending_review") {
 			// 返工正文/状态可能已经落账，而 reworkTask 还卡在无确认的同步/唤醒上；边界只短期观察，
@@ -2344,8 +2345,10 @@ export class TaskController {
 				try {
 					this.reloadAssignedTasks();
 					settledState = this.host.assignedTasks.get(cleanId)?.state;
-				} catch {
-					// 账本读失败不影响已保存的契约：按未确认回报，交给 get_task 核对。
+				} catch (error) {
+					// 账本读失败不影响已保存的契约：按未确认回报，但必须显式标记「重读失败」——
+					// 只留一个缺席的 `state` 会让调用方把它误读成「状态正常」。
+					reloadError = error instanceof Error ? error.message : String(error);
 				}
 				if (observation.result.ok && (settledState === "active" || settledState === "queued")) {
 					reworkConfirmed = true;
@@ -2397,6 +2400,7 @@ export class TaskController {
 			target: record.target,
 			codename,
 			state: prevState === "pending_review" ? settledState : prevState,
+			...(reloadError ? { stateReloadFailed: true as const } : {}),
 			...(reworkConfirmed ? { reactivated: true } : {}),
 			...(warnings.length > 0 ? { warnings } : {}),
 			message:
@@ -2405,7 +2409,9 @@ export class TaskController {
 					: reworkConfirmed
 						? `已更新 ${codename} 的任务 ${cleanId}（状态：${confirmedState === "queued" ? "已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行" : "已重激活为 active"}）；契约已保存到任务账本，返工已确认。`
 						: reworkUnconfirmed
-							? `已更新 ${codename} 的任务 ${cleanId}，契约已保存，返工结果未确认，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
+							? reloadError
+								? `已更新 ${codename} 的任务 ${cleanId}，契约已保存，但账本重读失败（${reloadError}），当前状态未知，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
+								: `已更新 ${codename} 的任务 ${cleanId}，契约已保存，返工结果未确认，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
 							: `已更新 ${codename} 的任务 ${cleanId}，契约已保存到任务账本，但返工未激活（${reactivateError}）；如需继续，请核对原因后调用 rework_task 或改派，无需重复调用 update_task。`,
 		};
 	}
