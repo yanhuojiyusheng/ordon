@@ -307,6 +307,8 @@ export interface RuntimeHost {
 	assignedTasksOf(name: string): AssignedTaskRecord[];
 	releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined>;
 	bindMemberWorktree(member: string, record: WorktreeRecord): Promise<string | undefined>;
+	ensureHomeWorktree(member: string): Promise<{ bound: boolean; warning?: string }>;
+	homeWorktreeOf(member: string): WorktreeRecord | undefined;
 	releaseWorktreeHolders(taskId: string): Promise<string | undefined>;
 	settleWorktree(taskId: string, action: "merge" | "drop", options?: { force?: boolean; targetDir?: string }): Promise<{ ok: boolean; message: string }>;
 	worktreeList(): WorktreeRecord[];

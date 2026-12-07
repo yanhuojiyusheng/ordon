@@ -226,6 +226,30 @@ export class WorktreeCoordinator {
 		}
 	}
 
+	/**
+	 * 部门部长的常驻工作目录：成员是某部门的现任部长、且该部门已有部门主分支工作树时返回该记录。
+	 * 部长不跑任务隔离目录，它的「家」就是本部门主分支工作树。
+	 */
+	homeWorktreeOf(member: string, team: Team): WorktreeRecord | undefined {
+		const current = team.members[member];
+		if (!current || current.role !== "manager") return undefined;
+		const dept = current.department?.trim();
+		if (!dept || departmentBy(team, dept)?.manager !== member) return undefined;
+		const record = this.departmentWorktreeOf(dept);
+		return record && existsSync(record.path) ? record : undefined;
+	}
+
+	/**
+	 * 让部长驻留其常驻部门工作树（幂等，已驻留同一目录时不做任何切换）。
+	 * 没有常驻目录时返回 `{ bound: false }` 且不动现有绑定，由调用方按原逻辑处理。
+	 */
+	async ensureHomeBinding(member: string, team: Team): Promise<{ bound: boolean; warning?: string }> {
+		const home = this.homeWorktreeOf(member, team);
+		if (!home) return { bound: false };
+		const warning = await this.bindMemberWorktree(member, home);
+		return warning ? { bound: false, warning } : { bound: true };
+	}
+
 	/** 合并或清理工作树前，先释放当前仍驻留在该目录上的成员绑定（如部门部长），避免自锁 ProjectBusyError。 */
 	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
 		const record = this.worktreeOf(taskId);

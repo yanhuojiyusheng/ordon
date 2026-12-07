@@ -3026,7 +3026,13 @@ export class TaskController {
 		if (!active() || this.host.closing) {
 			return undefined;
 		}
-		if (this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
+		// 部长的常驻目录是本部门主分支工作树：已有时起跑前驻留进去（不再像任务隔离那样复位回主目录）；
+		// 其余成员（或尚无部门主分支的部长）照旧在起跑前确认上一个 checkout 已放手。
+		// 先同步判定有无常驻目录：没有时不引入额外 await，起跑时序与原先完全一致。
+		const home = this.host.homeWorktreeOf(target);
+		const homeWarning = home ? await this.host.bindMemberWorktree(target, home) : undefined;
+		if (homeWarning) this.host.onWarning(`${target} 未能驻留部门工作树：${homeWarning}`);
+		if ((!home || homeWarning) && this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
 		while (active() && this.host.isWriteTask(target) && !pending.isolate && !pending.reworkWorktree && this.host.mainWriter) {
 			await this.host.mainWriter;
 		}

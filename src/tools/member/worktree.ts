@@ -52,8 +52,11 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 				return refused("前台没接住这条 worktree 请求（连接已断），等它回来再试。");
 			}
 			const targetLabel = taskId ?? action;
+			const initNote = action === "init"
+				? "目录切换要等你结束本轮后才生效：请先结束本轮，收到「已切入部门工作树」回执后再改文件；之后每次接活都会自动驻留部门工作树，无需再 init。"
+				: "结果会发回你的会话。";
 			return {
-				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：worktree ${action}${taskId ? ` (${taskId})` : ""}。结果会发回你的会话。` }],
+				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：worktree ${action}${taskId ? ` (${taskId})` : ""}。${initNote}` }],
 				details: { status: "submitted", requestId, target: targetLabel },
 			};
 		},

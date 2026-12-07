@@ -4893,3 +4893,76 @@ await check("manager bash 只读沙箱：git 仓内未驻留部门工作树时�
 		rmSync(nonGitDir, { recursive: true, force: true });
 	}
 });
+
+await check("部长常驻部门工作树：派活起跑前自动驻留、连续派活不再被复位回根主目录、重启后自动恢复；非部长不受影响", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-mgr-home");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const stubPool = (rt, dirOps) => {
+			rt.pool.setMemberDir = async (member, targetDir) => {
+				dirOps.push({ op: "set", member, targetDir });
+			};
+			rt.pool.releaseMemberDir = async (member, expectedDir) => {
+				dirOps.push({ op: "release", member, expectedDir });
+				return { confirmed: true };
+			};
+			rt.pool.runTask = async () => ({ status: "done", text: "已梳理" });
+		};
+
+		const dirOps = [];
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		stubPool(rt, dirOps);
+		let homePath;
+		try {
+			assert((await rt.ensureHomeWorktree("m1")).bound === false, "部门尚无主分支时部长没有常驻目录");
+			const ensured = rt.ensureDepartmentWorktree("研发部");
+			assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+			homePath = ensured.record.path;
+			assert((await rt.ensureHomeWorktree("w1")).bound === false && !rt.worktrees.isBound("w1"), "非部长不应被驻留进部门工作树");
+
+			// 1) 未驻留（模拟重启/暂停后）时派活：起跑前自动驻留部门工作树
+			await rt.talk("m1", "梳理部门计划");
+			await rt.settlePending();
+			assert(
+				dirOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === homePath) && rt.worktrees.isBound("m1"),
+				`派活起跑前应把部长驻留进部门工作树：${JSON.stringify(dirOps)}`,
+			);
+
+			// 2) 连续派活：不再复位回根主目录
+			dirOps.length = 0;
+			await rt.talk("m1", "继续推进");
+			await rt.settlePending();
+			assert(!dirOps.some((d) => d.op === "release" && d.member === "m1") && rt.worktrees.isBound("m1"), `连续派活不得把部长复位回根主目录：${JSON.stringify(dirOps)}`);
+		} finally {
+			await rt.stopAndWait();
+		}
+
+		// 3) 重启：新前台 start() 时自动恢复部长驻留
+		const restartOps = [];
+		const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		stubPool(restarted, restartOps);
+		try {
+			restarted.start();
+			for (let i = 0; i < 20 && !restarted.worktrees.isBound("m1"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+			assert(
+				restarted.worktrees.isBound("m1") && restartOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === homePath),
+				`重启后应自动恢复部长驻留：${JSON.stringify(restartOps)}`,
+			);
+			assert(!restarted.worktrees.isBound("w1"), "重启不应驻留非部长");
+		} finally {
+			await restarted.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

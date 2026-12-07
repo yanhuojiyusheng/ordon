@@ -434,6 +434,8 @@ export class StewardRuntime {
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),
 			releaseWorktree: (member, options) => rt.releaseWorktree(member, options),
 			bindMemberWorktree: (member, record) => rt.bindMemberWorktree(member, record),
+			ensureHomeWorktree: (member) => rt.ensureHomeWorktree(member),
+			homeWorktreeOf: (member) => rt.worktrees.homeWorktreeOf(member, rt.team),
 			releaseWorktreeHolders: (taskId) => rt.releaseWorktreeHolders(taskId),
 			settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options),
 			worktreeList: () => rt.worktreeList(),
@@ -480,6 +482,11 @@ export class StewardRuntime {
 		for (const member of Object.values(this.team.members)) {
 			this.wire(member);
 			this.refreshMemberPlanStatus(member.name);
+		}
+		// 重启后绑定只在内存里会丢：已有部门主分支的现任部长自动驻留回去（未拉起的会话只登记目录，启动时生效）。
+		for (const member of Object.values(this.team.members)) {
+			if (member.role !== "manager") continue;
+			void this.ensureHomeWorktree(member.name).catch(() => {});
 		}
 		this.pool.onMemberEvent((member, event) => {
 			if (this.stopped) return;
@@ -2390,6 +2397,11 @@ export class StewardRuntime {
 
 	async bindMemberWorktree(member: string, record: WorktreeRecord): Promise<string | undefined> {
 		return this.worktrees.bindMemberWorktree(member, record);
+	}
+
+	/** 让部长驻留其常驻部门工作树（幂等）；非部长或部门尚无部门主分支时返回 `{ bound: false }`。 */
+	async ensureHomeWorktree(member: string): Promise<{ bound: boolean; warning?: string }> {
+		return this.worktrees.ensureHomeBinding(member, this.team);
 	}
 
 	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
