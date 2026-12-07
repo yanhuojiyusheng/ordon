@@ -6192,8 +6192,8 @@ await check("update_task 推送无确认/insert 永不完成：及时回已保�
 		assert(Date.now() - bossStarted < 2000, "boss 入口也不得等待永不完成的 insert");
 		const bossText = bossRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 		assert(
-			!bossRes.isError && bossRes.details?.status === "updated" && bossText.includes("尽力而为") && bossText.includes("无需重复调用 update_task"),
-			`boss 入口应返回尽力而为回执：${bossText}`,
+			!bossRes.isError && bossRes.details?.status === "updated" && bossRes.details?.state === "active" && bossText.includes("尽力而为") && bossText.includes("无需重复调用 update_task"),
+			`boss 入口应返回尽力而为回执并透出真实 state：${bossText}`,
 		);
 		assert(rt.getTaskText({ taskId: task.taskId }).includes("boss 入口未确认后的目标"), "账本正文必须已更新");
 
@@ -6304,10 +6304,78 @@ await check("pending_review 成员 update_task：返工拒绝/永不返回/正�
 			!timely.res.isError && timely.res.details?.status === "completed" && timely.res.details?.reactivated === true
 				&& (confirmedRec?.state === "active" || confirmedRec?.state === "queued")
 				&& textOf(timely.res).includes("返工已确认")
-				&& textOf(timely.res).includes(`状态：${confirmedRec?.state}`),
+				&& textOf(timely.res).includes(confirmedRec?.state === "queued" ? "已重新排队为 queued" : "已重激活为 active"),
 			`正常及时返工应返回真实 active/queued 与已确认：${JSON.stringify({ res: timely.res, state: confirmedRec?.state })}`,
 		);
 		assert(rt.getTaskText({ taskId: task.taskId }).includes("已确认 后的新契约"), "正常返工时账本正文必须已更新");
+		// 3b) 确认态为 queued（成员还有回合在跑，返工接在队尾）：回执必须带「已重新排队…自动切回」后缀，不能只报状态值；active 态不得误带该后缀。
+		assert(!textOf(timely.res).includes("自动切回"), `active 起跑回执不得带排队后缀：${textOf(timely.res)}`);
+		const queuedReentry = await (async () => {
+			// 重新造待验收前置，再合成 queued 终态：只有 pending_review 入口才会走返工观察分支。
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(task.taskId);
+				if (rec) {
+					rec.state = "pending_review";
+					rec.lastReworkText = undefined;
+					markDirty();
+				}
+			});
+			rt.tasks.reworkTask = async () => {
+				// 只合成账本终态：返工已落盘为 queued，后续 reload 才能读到。
+				rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(task.taskId);
+					if (rec) {
+							rec.state = "queued";
+							rec.lastReworkText = "排队返工：修复死锁";
+							markDirty();
+						}
+				});
+				return { ok: true, taskId: task.taskId, target: "w1", codename: "阿砚", message: "排队返工已落账" };
+			};
+			return runMemberUpdate("排队");
+		})();
+		assert(
+			!queuedReentry.res.isError && queuedReentry.res.details?.status === "completed" && queuedReentry.res.details?.reactivated === true
+				&& queuedReentry.res.details?.state === "queued"
+				&& recOf()?.state === "queued"
+				&& textOf(queuedReentry.res).includes("状态：已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行")
+				&& textOf(queuedReentry.res).includes("返工已确认"),
+			`queued 确认回执必须带自动切回后缀：${JSON.stringify({ res: queuedReentry.res, state: recOf()?.state })}`,
+		);
+
+		// 4) 返工已落盘、但账本重读失败：回执必须显式标记 stateReloadFailed，不能只留一个缺席的 state 让人误读成「状态正常」。
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(task.taskId);
+			if (rec) {
+				rec.state = "pending_review";
+				rec.lastReworkText = undefined;
+				markDirty();
+			}
+		});
+		const originalReload = rt.tasks.reloadAssignedTasks.bind(rt.tasks);
+		rt.tasks.reworkTask = async () => ({ ok: true, taskId: task.taskId, target: "w1", codename: "阿岩", message: "返工已落账" });
+		let reloadCalls = 0;
+		rt.tasks.reloadAssignedTasks = () => {
+			// 直调 updateTask 的入口链会先来两次「成功」重读（host.reload + 入口 reload），只让返工后的终态重读失败。
+			if (reloadCalls++ < 2) {
+				originalReload();
+				return;
+			}
+			throw new Error("测试重读失败：账本暂时不可读");
+		};
+		try {
+			const reloadFailed = await rt.updateTask("m_fix", task.taskId, { goal: "重读失败 后的新契约" });
+			assert(
+				reloadFailed.ok && reloadFailed.stateReloadFailed === true && reloadFailed.state === undefined
+					&& reloadFailed.message.includes("账本重读失败")
+					&& reloadFailed.message.includes("当前状态未知")
+					&& !reloadFailed.message.includes("返工已确认"),
+				`重读失败必须与正常未确认可区分：${JSON.stringify(reloadFailed)}`,
+			);
+		} finally {
+			rt.tasks.reloadAssignedTasks = originalReload;
+		}
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("重读失败 后的新契约"), "重读失败时账本正文仍必须已更新");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
