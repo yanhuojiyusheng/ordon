@@ -203,6 +203,44 @@ export class WorktreeCoordinator {
 			: `成员目录未能复位：${reason}。隔离目录仍受保护，待成员离开后再验收。`;
 	}
 
+	/** 将成员会话（如部门部长）绑定到指定工作树目录并持有共享锁，切入后即可在部门主分支内自由读写。 */
+	async bindMemberWorktree(member: string, record: WorktreeRecord): Promise<string | undefined> {
+		const current = this.boundWorktrees.get(member);
+		if (current?.dir === record.path) return undefined;
+		if (current) {
+			const warn = await this.releaseWorktree(member);
+			if (warn) return warn;
+		}
+		const lockFile = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
+		let release: (() => void) | undefined;
+		try {
+			release = acquireWorktreeLock(lockFile, "shared");
+			this.boundWorktrees.set(member, { release, dir: record.path });
+			await this.pool.setMemberDir(member, record.path, lockFile);
+			return undefined;
+		} catch (error) {
+			const bound = this.boundWorktrees.get(member);
+			if (bound?.release === release) this.boundWorktrees.delete(member);
+			release?.();
+			return `切换工作树目录失败（${record.path}）：${(error as Error).message}`;
+		}
+	}
+
+	/** 合并或清理工作树前，先释放当前仍驻留在该目录上的成员绑定（如部门部长），避免自锁 ProjectBusyError。 */
+	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
+		const record = this.worktreeOf(taskId);
+		if (!record) return undefined;
+		const holders: string[] = [];
+		for (const [member, bound] of this.boundWorktrees) {
+			if (bound.dir === record.path) holders.push(member);
+		}
+		for (const member of holders) {
+			const warn = await this.releaseWorktree(member);
+			if (warn) return warn;
+		}
+		return undefined;
+	}
+
 	worktreeList(): WorktreeRecord[] {
 		return loadWorktrees(this.cwd, this.paths.teamName);
 	}

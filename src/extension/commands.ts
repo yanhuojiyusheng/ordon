@@ -788,6 +788,11 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			ctx.ui.notify("已取消", "info");
 			return;
 		}
+		const releaseWarn = await runtime.releaseWorktreeHolders?.(taskId);
+		if (releaseWarn) {
+			ctx.ui.notify(releaseWarn, "warning");
+			return;
+		}
 		const result = action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId, { force });
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;

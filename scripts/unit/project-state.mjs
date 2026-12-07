@@ -149,7 +149,7 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 		"wait", "hire", "fire", "dept", "worktree",
 		"update_task", "rework_task", "finish_task", "plan", "talk", "report",
 	]);
-	const expectedMemberOpen = new Set(["get_task", "create_task", "note"]);
+	const expectedMemberOpen = new Set(["get_task", "create_task", "note", "board"]);
 	for (const [name, tool] of memberTools) {
 		if (expectedMemberModelOnly.has(name)) {
 			assert(tool.exposure === "model-only", `member 工具 ${name} 必须标为 model-only`);
@@ -235,7 +235,7 @@ await check("clear：新旧目录都删掉，别留下老 .steward/ 被回退逻
 	assert(existsSync(join(dir, ".pi")), ".pi 目录被误删");
 });
 
-await check("只读沙箱：reviewer / manager 默认启用 bwrap 改写 bash，禁用或无沙箱时安全降级且不破坏配置", async () => {
+await check("只读沙箱：reviewer 默认启用 bwrap 改写 bash，禁用或无沙箱时安全降级且不破坏配置", async () => {
 	const { load } = await import("./lib/context.mjs");
 	const { DEFAULT_CONFIG } = await load("team/types.js");
 	const { pickConfig } = await load("project/config.js");

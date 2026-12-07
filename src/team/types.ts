@@ -268,7 +268,7 @@ export interface StewardConfig {
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel>>;
 	/** 是否为 boss 与全体成员启用 Pi 的 codemode 批量脚本工具（默认 true，设为 false 可关闭）。 */
 	codemode: boolean;
-	/** 是否为只读角色（reviewer / manager）的 bash 启用 Linux bubblewrap 只读沙箱（默认 true；不可用时退回角色约定）。 */
+	/** 是否为只读角色（reviewer）的 bash 启用 Linux bubblewrap 只读沙箱（默认 true；不可用时退回角色约定）。 */
 	readonlySandbox: boolean;
 	/** 可视化视图 `/steward view` 的可选配置。 */
 	view?: {

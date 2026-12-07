@@ -94,6 +94,15 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
+			const releaseWarn = await runtime.releaseWorktreeHolders?.(taskId);
+			if (releaseWarn) {
+				return {
+					content: [{ type: "text", text: releaseWarn }],
+					details: { ok: false, action: params.action, taskId },
+					isError: true,
+				};
+			}
+
 			const result =
 				params.action === "merge"
 					? runtime.mergeWorktree(taskId)

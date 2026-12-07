@@ -208,10 +208,10 @@ function createRoleToolGateExtension(role: string) {
 	};
 }
 
-/** 为只读成员角色（reviewer / manager）挂上内核级 bash 只读沙箱（bwrap 不可用或配置关闭时保持原样降级）。 */
+/** 为只读成员角色（reviewer）挂上内核级 bash 只读沙箱（bwrap 不可用或配置关闭时保持原样降级）。 */
 function createReadOnlySandboxExtension(role: string, cwd: string, enabled: boolean) {
 	return (pi: ExtensionAPI): void => {
-		if (!enabled || (role !== "reviewer" && role !== "manager")) return;
+		if (!enabled || role !== "reviewer") return;
 		pi.on("tool_call", (event) => {
 			rewriteReadOnlyBashToolCall(
 				event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -226,16 +226,17 @@ function createReadOnlySandboxExtension(role: string, cwd: string, enabled: bool
 /**
  * 隔离 worktree 内的工具守卫：
  * - 硬拦 `git stash`、包管理器安装/改写依赖命令、将 `node_modules` 整目录软链进当前工作树，
- *   以及 `write`/`edit` 直写隔离 worktree 的 `node_modules/**`（条目为指向主仓的共享软链，写入会穿透污染主仓）；
+ *   以及 `write`/`edit` 直写隔离 worktree 的 `node_modules/**`（条目为指向主仓的共享软链，写入会穿透污染主仓）
+ *   和未切入部门工作树的 `manager` 直接改写 git 根仓主目录；
  * - 为隔离 worktree（或显式切入 worktree 目录的命令）注入 `pnpm_config_verify_deps_before_run=false`，
  *   避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前触发隐式安装。
  */
-function createWorktreeGuardExtension(cwd: string, hasWorktreeLock: boolean) {
+function createWorktreeGuardExtension(cwd: string, hasWorktreeLock: boolean, role: string) {
 	return (pi: ExtensionAPI): void => {
 		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock);
 		pi.on("tool_call", (event) => {
 			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
-			const blocked = checkWorktreeToolCall(record, cwd, isolated ? { isolated: true } : {});
+			const blocked = checkWorktreeToolCall(record, cwd, isolated ? { isolated: true, role } : { role });
 			if (blocked) return blocked;
 			rewriteWorktreeBashEnv(record, cwd, { isolated });
 			return undefined;
@@ -586,8 +587,8 @@ async function openMemberSession(
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd, projectRoot),
 		createRoleToolGateExtension(role),
-		createWorktreeGuardExtension(cwd, hasWorktreeLock),
-		...(enableReadonlySandbox && (role === "reviewer" || role === "manager")
+		createWorktreeGuardExtension(cwd, hasWorktreeLock, role),
+		...(enableReadonlySandbox && role === "reviewer"
 			? [createReadOnlySandboxExtension(role, cwd, true)]
 			: []),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),

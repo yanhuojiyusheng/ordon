@@ -323,7 +323,7 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
+	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
 	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
 	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"],
 	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
@@ -345,12 +345,12 @@ export function isMcpToolName(name: string): boolean {
 	return /^mcp__/i.test(name);
 }
 
-const READ_ONLY_MEMBER_ROLES = new Set(["reviewer", "planner", "manager"]);
+const READ_ONLY_MEMBER_ROLES = new Set(["reviewer", "planner"]);
 
 /**
- * 只读/管理角色（reviewer / planner / manager）的 `tool_call` 工具边界守卫：
+ * 只读角色（reviewer / planner）的 `tool_call` 工具边界守卫：
  * - 防止经 `codemode`（deferred 工具透传）绕过 `ROLE_TOOLS` 调用外部 `mcp__*` 或写文件/执行工具；
- * - `worker` 遵循 Pi 信任风格放行（含外部 MCP 工具）。
+ * - `manager` 与 `worker` 遵循 Pi 信任风格放行（`manager` 的根主目录防踩踏由 `worktree-guard.ts` 按目录守卫）。
  */
 export function checkReadOnlyRoleToolCall(
 	role: string | undefined,

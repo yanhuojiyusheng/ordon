@@ -862,6 +862,12 @@ export class DeliveryController {
 		const dept = sender.department;
 		if (event.action === "init") {
 			const ensured = this.host.ensureDepartmentWorktree(dept, { owner: actor.name });
+			if (ensured.ok) {
+				const bindWarn = await this.host.bindMemberWorktree(actor.name, ensured.record);
+				const note = bindWarn ? `\n[提示] ${bindWarn}` : "\n已将你的会话目录切入本部门工作树，可在部门主分支内直接操作。";
+				await this.replyToManager(actor, `${ensured.message}${note}`);
+				return;
+			}
 			await this.replyToManager(actor, ensured.message);
 			return;
 		}
@@ -969,9 +975,23 @@ export class DeliveryController {
 				);
 				return;
 			}
+			if (isDepartmentWorktree(record)) {
+				const releaseWarn = await this.host.releaseWorktreeHolders(taskId);
+				if (releaseWarn) {
+					await this.replyToManager(actor, `合并前释放子部门工作树占用失败：${releaseWarn}`);
+					return;
+				}
+			}
 			const merged = this.host.mergeWorktree(taskId, { targetDir: deptWt.path });
 			await this.replyToManager(actor, merged.message);
 			return;
+		}
+		if (isDepartmentWorktree(record)) {
+			const releaseWarn = await this.host.releaseWorktreeHolders(taskId);
+			if (releaseWarn) {
+				await this.replyToManager(actor, `清理前释放工作树占用失败：${releaseWarn}`);
+				return;
+			}
 		}
 		const dropped = this.host.discardWorktree(taskId);
 		await this.replyToManager(actor, dropped.message);

@@ -4583,7 +4583,9 @@ await check("nested-worktree 协调与部长工具：init/懒建部门主分支�
 			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-sync", generation: 1, action: "sync" });
 			assert(replies.at(-1)?.text.includes("已将上级基线") && readFileSync(join(l1Wt.path, "root-base.txt"), "utf8").trim() === "upstream", `m1 sync 应拉齐根主分支更新：${replies.at(-1)?.text}`);
 
-			// 6) boss 终验合并研发部主分支进根主分支并自动清理
+			// 6) boss 终验合并研发部主分支进根主分支并自动清理（先释放驻留部长的目录占用）
+			const releaseWarn = await rt.releaseWorktreeHolders(l1Wt.taskId);
+			assert(!releaseWarn, `释放研发部主分支占用应成功：${releaseWarn}`);
 			const finalMerge = rt.mergeWorktree(l1Wt.taskId);
 			assert(finalMerge.ok, `boss 应成功合并研发部主分支：${finalMerge.message}`);
 			assert(readFileSync(join(dir, "ui.txt"), "utf8").trim() === "ui done", "最终产物应合入根主分支");
@@ -4593,5 +4595,90 @@ await check("nested-worktree 协调与部长工具：init/懒建部门主分支�
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("manager 写权限与目录守卫：拥有 write/edit，未入部门 worktree 时硬拦改写 git 根仓，切入部门 worktree 与非 git 仓放行", async () => {
+	const { ROLE_TOOLS } = await load("rack/rack-protocol.js");
+	const { checkWorktreeToolCall, MANAGER_ROOT_WRITE_BLOCK_REASON } = await load("rack/worktree-guard.js");
+	const { createWorktreeTool } = await load("tools/boss/worktree.js");
+	const { ensureDirs } = await load("team/team.js");
+
+	assert(ROLE_TOOLS.manager.includes("write") && ROLE_TOOLS.manager.includes("edit"), "manager 应拥有 write 与 edit 工具");
+
+	const dir = freshRepo("wt-mgr-write-guard");
+	const { dir: nonGitDir } = freshProject("steward-nongit-mgr");
+	try {
+		// 1) 未切入隔离 worktree 时，manager 写 git 根仓文件被硬拦；写 /tmp 或非 git 仓放行
+		const blockedRoot = checkWorktreeToolCall(
+			{ toolName: "write", input: { path: join(dir, "README.md") } },
+			dir,
+			{ isolated: false, role: "manager" },
+		);
+		assert(blockedRoot?.block === true && blockedRoot.reason === MANAGER_ROOT_WRITE_BLOCK_REASON, `git 根仓应拦 manager 直接 write：${JSON.stringify(blockedRoot)}`);
+
+		const okOutside = checkWorktreeToolCall(
+			{ toolName: "write", input: { path: join(nonGitDir, "mgr-scratch.txt") } },
+			dir,
+			{ isolated: false, role: "manager" },
+		);
+		assert(!okOutside, "写仓库外临时目录不应被拦");
+
+		const okNonGit = checkWorktreeToolCall(
+			{ toolName: "edit", input: { path: join(nonGitDir, "notes.txt") } },
+			nonGitDir,
+			{ isolated: false, role: "manager" },
+		);
+		assert(!okNonGit, "非 git 仓库应允许 manager 直接 edit");
+
+		// 2) 建立研发部主分支并切入后，manager 绑定部门工作树、可自由 write 部门工作树内文件但仍禁越界写根仓；boss merge 自动先释放部长占用
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "林舟", role: "manager", department: "研发部" }]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const dirOps = [];
+		rt.pool.setMemberDir = async (member, targetDir) => {
+			dirOps.push({ op: "set", member, targetDir });
+		};
+		rt.pool.releaseMemberDir = async (member, expectedDir) => {
+			dirOps.push({ op: "release", member, expectedDir });
+			return { confirmed: true };
+		};
+		rt.delivery.replyToManager = async () => {};
+		try {
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-init", generation: 1, action: "init" });
+			const deptWt = rt.departmentWorktreeOf("研发部");
+			assert(deptWt && dirOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === deptWt.path), `init 后应将 m1 绑定进部门工作树：${JSON.stringify(dirOps)}`);
+
+			const okInDept = checkWorktreeToolCall(
+				{ toolName: "write", input: { path: join(deptWt.path, "hotfix.txt") } },
+				deptWt.path,
+				{ isolated: true, role: "manager" },
+			);
+			assert(!okInDept, "切入部门工作树后应允许 manager 直接 write 部门内文件");
+
+			const blockedEscape = checkWorktreeToolCall(
+				{ toolName: "write", input: { path: join(dir, "README.md") } },
+				deptWt.path,
+				{ isolated: true, role: "manager" },
+			);
+			assert(blockedEscape?.block === true, "切入部门工作树后仍必须拦截越界写根主目录");
+
+			writeFileSync(join(deptWt.path, "hotfix.txt"), "mgr fix\n", "utf8");
+			const bossWtTool = createWorktreeTool(() => rt);
+			const merged = await bossWtTool.execute("boss-merge", { action: "merge", taskId: deptWt.taskId }, undefined, undefined, {});
+			assert(!merged.isError, `boss 合并部门主分支前应先释放部长绑定并成功合入：${merged.content[0].text}`);
+			assert(dirOps.some((d) => d.op === "release" && d.member === "m1" && d.expectedDir === deptWt.path), "boss 合并前应释放 m1 目录占用");
+			assert(readFileSync(join(dir, "hotfix.txt"), "utf8").trim() === "mgr fix", "部门工作树改动应进入根主分支");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(nonGitDir, { recursive: true, force: true });
 	}
 });

@@ -369,9 +369,9 @@ await check("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦�
 	const mcpBlocked = draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked });
 	assert(mcpBlocked?.block === true && mcpBlocked.reason.includes("mcp__github__create_issue"), `首建期应拦 MCP 工具：${JSON.stringify(mcpBlocked)}`);
 	assert(!draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked: undefined }), "入册后应放行 Boss 调用 MCP 工具");
-	// 7. 成员侧角色门禁：只读/管理角色（reviewer/planner/manager）禁 MCP 与越权写工具；worker 按 Pi 信任风格放行 MCP。
+	// 7. 成员侧角色门禁：只读角色（reviewer/planner）禁 MCP 与越权写工具；manager 与 worker 按 Pi 信任风格放行（manager 根主目录防踩踏由 worktree-guard 按目录守卫）。
 	const { checkReadOnlyRoleToolCall } = await load("rack/rack-protocol.js");
-	for (const role of ["reviewer", "planner", "manager"]) {
+	for (const role of ["reviewer", "planner"]) {
 		const res = checkReadOnlyRoleToolCall(role, { toolName: "mcp__github__push_files" });
 		assert(res?.block === true && res.reason.includes(role), `${role} 应拦 MCP 工具：${JSON.stringify(res)}`);
 		const writeRes = checkReadOnlyRoleToolCall(role, { toolName: "write" });
@@ -380,8 +380,11 @@ await check("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦�
 	}
 	assert(checkReadOnlyRoleToolCall("planner", { toolName: "bash" })?.block === true, "planner 应拦 bash");
 	assert(!checkReadOnlyRoleToolCall("reviewer", { toolName: "bash" }), "reviewer 的 bash 交由只读沙箱处理，不在此处硬拦");
-	assert(!checkReadOnlyRoleToolCall("worker", { toolName: "mcp__github__push_files" }), "worker 遵循 Pi 信任风格应放行 MCP 工具");
-	assert(!checkReadOnlyRoleToolCall("worker", { toolName: "write" }), "worker 应放行 write");
+	for (const role of ["worker", "manager"]) {
+		assert(!checkReadOnlyRoleToolCall(role, { toolName: "mcp__github__push_files" }), `${role} 遵循 Pi 信任风格应放行 MCP 工具`);
+		assert(!checkReadOnlyRoleToolCall(role, { toolName: "write" }), `${role} 应放行 write`);
+		assert(!checkReadOnlyRoleToolCall(role, { toolName: "edit" }), `${role} 应放行 edit`);
+	}
 	// 老形状 `args` 只作兜底（别把测试桩的口味当协议）。
 	const legacy = { toolName: "bash", args: { command: "git log" } };
 	assert(!draftToolGate(legacy, { blocked, shellGate: () => ({ allow: true, argv: ["bwrap", "--", "sh", "-c", "git log"] }) }), "args 兜底也要能放行");

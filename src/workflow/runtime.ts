@@ -433,6 +433,8 @@ export class StewardRuntime {
 			mutateAssignedTasks: (mutate, opts) => rt.tasks.mutateAssignedTasks(mutate, opts),
 			assignedTasksOf: (name) => rt.assignedTasksOf(name),
 			releaseWorktree: (member, options) => rt.releaseWorktree(member, options),
+			bindMemberWorktree: (member, record) => rt.bindMemberWorktree(member, record),
+			releaseWorktreeHolders: (taskId) => rt.releaseWorktreeHolders(taskId),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
 			departmentWorktreeOf: (department) => rt.departmentWorktreeOf(department),
@@ -2383,6 +2385,14 @@ export class StewardRuntime {
 
 	private async releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined> {
 		return this.worktrees.releaseWorktree(member, options);
+	}
+
+	async bindMemberWorktree(member: string, record: WorktreeRecord): Promise<string | undefined> {
+		return this.worktrees.bindMemberWorktree(member, record);
+	}
+
+	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
+		return this.worktrees.releaseWorktreeHolders(taskId);
 	}
 
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {

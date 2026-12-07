@@ -148,15 +148,19 @@ check("L2：engines.node 不低于 22.19.0", () => {
 });
 
 // H1 的对应面：文档承诺要与代码里的工具表对上，否则读者会被骗。
-check("H1：文档里的 reviewer/manager 工具表与 ROLE_TOOLS 一致（都含 bash、都不含 write/edit）", () => {
+check("H1：文档里的角色工具表与 ROLE_TOOLS 一致（reviewer 只读含 bash，manager 同构含 write/edit/board/worktree 且带根仓守卫）", () => {
 	const protocol = read("src/rack/rack-protocol.ts");
-	for (const role of ["manager", "reviewer"]) {
-		const line = protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
-		assert(line.includes('"bash"'), `ROLE_TOOLS.${role} 里没有 bash（文档说保留 bash 跑测试）`);
-		assert(!line.includes('"write"') && !line.includes('"edit"'), `ROLE_TOOLS.${role} 竟然给了 write/edit`);
+	const guard = read("src/rack/worktree-guard.ts");
+	const roleLine = (role) => protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
+	assert(roleLine("reviewer").includes('"bash"'), "ROLE_TOOLS.reviewer 里没有 bash（文档说保留 bash 跑测试）");
+	assert(!roleLine("reviewer").includes('"write"') && !roleLine("reviewer").includes('"edit"'), "ROLE_TOOLS.reviewer 不应包含 write/edit");
+	assert(!roleLine("planner").includes('"write"') && !roleLine("planner").includes('"edit"') && !roleLine("planner").includes('"bash"'), "ROLE_TOOLS.planner 应为纯只读规划角色");
+	for (const tool of ['"write"', '"edit"', '"bash"', '"board"', '"worktree"']) {
+		assert(roleLine("manager").includes(tool), `ROLE_TOOLS.manager 应包含 ${tool}`);
 	}
+	assert(guard.includes("MANAGER_ROOT_WRITE_BLOCK_REASON"), "worktree-guard.ts 必须守卫未入部门 worktree 的 manager 禁踩 git 根主目录");
 	for (const role of ["manager", "worker", "reviewer", "planner"]) {
-		const line = protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
+		const line = roleLine(role);
 		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} 应当包含 get_task`);
 		assert(line.includes('"plan"'), `ROLE_TOOLS.${role} 应当包含 plan`);
 		for (const [label, doc] of [["README", readme], ["DESIGN", design]]) {
@@ -532,7 +536,6 @@ check("codemode：双侧 exposure:model-only 矩阵对称且 rack 透传 PI_CODE
 		"src/tools/boss/hire.ts",
 		"src/tools/boss/fire.ts",
 		"src/tools/boss/dept.ts",
-		"src/tools/boss/board.ts",
 		"src/tools/boss/worktree.ts",
 		"src/tools/boss/plan.ts",
 		"src/tools/boss/pause.ts",
@@ -544,7 +547,6 @@ check("codemode：双侧 exposure:model-only 矩阵对称且 rack 透传 PI_CODE
 		"src/tools/member/hire.ts",
 		"src/tools/member/fire.ts",
 		"src/tools/member/dept.ts",
-		"src/tools/member/board.ts",
 		"src/tools/member/worktree.ts",
 		"src/tools/member/plan.ts",
 		"src/tools/member/finish-task.ts",

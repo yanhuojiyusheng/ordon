@@ -16,7 +16,6 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 	return {
 		name: "board",
 		label: "Board",
-		exposure: "model-only",
 		description:
 			"分层共享看板工具：留空 department 时读写根看板 .pi/steward/board.md（直属成员看全文，一级部门看标题大纲；建议用 Markdown 标题组织）。传 department 时只读查看直属一级部门看板。不传 content 返回当前看板；传 content 写入根看板（传空串会清空）。",
 		promptSnippet: "读写根看板（分层同步直属与一级部门），或传 department 只读查看直属部门看板。",

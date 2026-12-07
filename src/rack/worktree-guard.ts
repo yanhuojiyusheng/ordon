@@ -33,6 +33,10 @@ export const WORKTREE_OUTSIDE_WRITE_BLOCK_REASON =
 	"隔离 worktree 内禁止使用 `write`/`edit` 直接改写主仓库根路径或其他任务 worktree 下的文件：当前任务运行在隔离工作树中，越界写入会污染主目录且使隔离目录丢失改动。" +
 	"请改用相对路径或当前隔离 worktree 目录内的绝对路径写入；临时补丁或测试脚本可写入 `/tmp`。";
 
+export const MANAGER_ROOT_WRITE_BLOCK_REASON =
+	"部门部长尚未切入本部门主分支隔离 worktree，禁止直接 `write`/`edit` 根仓库主目录（防止多部长并发互踩）：" +
+	"如需动手修改文件，请先调用 `worktree({ action: \"init\" })` 建立本部门主分支并切入部门 worktree，或将修改委派给 `worker`。";
+
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
@@ -703,9 +707,41 @@ export function isWorktreeOutOfBoundsWritePath(
 	return true;
 }
 
+function findNearestGitRoot(cwd: string): string | undefined {
+	let current = canonicalExistingPath(cwd);
+	while (true) {
+		try {
+			statSync(join(current, ".git"));
+			return current;
+		} catch {
+			// continue walking upward
+		}
+		const parent = dirname(current);
+		if (parent === current) return undefined;
+		current = parent;
+	}
+}
+
+/** 判断未切入隔离 worktree 的 manager 是否正尝试直接改写 git 根仓库内的文件。 */
+export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
+	const normalizedRaw = rawPath.trim();
+	if (!normalizedRaw) return false;
+	const gitRoot = repoRoot ? canonicalExistingPath(repoRoot) : findNearestGitRoot(cwd);
+	if (!gitRoot) return false;
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "");
+	const normRoot = gitRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+	if (abs !== normRoot && !abs.startsWith(`${normRoot}/`)) return false;
+	const rel = abs.slice(normRoot.length + 1);
+	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/patches(?:\/|$)/.test(rel)) return false;
+	return true;
+}
+
 /**
  * 隔离 worktree 与依赖安全的 `tool_call` 守卫：
- * - `write` / `edit`：硬拦目标落入隔离 worktree `node_modules/**`，以及隔离会话内越界改写主仓根路径或其他任务 worktree；
+ * - `write` / `edit`：硬拦目标落入隔离 worktree `node_modules/**`、隔离会话内越界改写主仓根路径或其他任务 worktree，
+ *   以及 git 仓库中尚未切入部门 worktree 的 `manager` 直接改写根主目录；
  * - `bash` / `powershell`：
  *   - 任意成员会话硬拦整目录软链 `node_modules` / `.pnpm`（含指向 `/tmp` 的整目录软链，防反向改写主仓 `.pnpm`）；
  *   - 隔离 worktree（或命令显式指向 steward worktree）硬拦 `git stash` 与包管理器安装/改写依赖命令。
@@ -713,7 +749,7 @@ export function isWorktreeOutOfBoundsWritePath(
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean; repoRoot?: string } = {},
+	options: { isolated?: boolean; repoRoot?: string; role?: string } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
@@ -731,6 +767,9 @@ export function checkWorktreeToolCall(
 		}
 		if (rawPath && isWorktreeOutOfBoundsWritePath(rawPath, cwd, isolated, options.repoRoot)) {
 			return { block: true, reason: WORKTREE_OUTSIDE_WRITE_BLOCK_REASON };
+		}
+		if (options.role === "manager" && !isolated && rawPath && isManagerRootRepoWritePath(rawPath, cwd, options.repoRoot)) {
+			return { block: true, reason: MANAGER_ROOT_WRITE_BLOCK_REASON };
 		}
 		return undefined;
 	}
