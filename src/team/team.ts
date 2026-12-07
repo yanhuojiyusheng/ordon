@@ -127,10 +127,10 @@ export function writeTempFileKeepingMode(tmp: string, target: string, data: stri
 	}
 	const mode = stats.mode & 0o777;
 	writeFileSync(tmp, data, { encoding: "utf8", mode });
-	// mode 选项会被 umask 削减：再 chmod 一次才能逐位沿用原权限。
-	// 权限位只是副产物，写盘本身已经成功：chmod 失败（权限不足等）不得把落盘整体拖成失败。
+	// mode 选项会被 umask 削减：只有临时文件实际权限还没对齐时才 chmod，正常入口不产生
+	// 无谓的 ctime/ACL mask 变动。权限位只是副产物，chmod 失败不得把落盘整体拖成失败。
 	try {
-		chmodSync(tmp, mode);
+		if ((statSync(tmp).mode & 0o777) !== mode) chmodSync(tmp, mode);
 	} catch {
 		// 降级为「沿用不了原权限」，由上层继续 rename。
 	}

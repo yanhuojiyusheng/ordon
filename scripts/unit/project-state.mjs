@@ -5,10 +5,12 @@ import {
 import {
 	appendFileSync,
 	chmodSync,
+	closeSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	readlinkSync,
@@ -1814,6 +1816,56 @@ await check("paths：active-team 指针 rename 失败只清理本次 tmp，旧�
 	}
 });
 
+// POSIX 默认 ACL 会让 O_EXCL 实际 mode 变成 0640（other::---）；不能用 umask 重算成 0644，
+// 否则写阶段和发布后都会把 other 读权放大。setfacl 缺失时直接用 libacl 设置默认 ACL。
+await check("atomic-file：POSIX 默认 ACL 的缺失目标以 inode 实际 mode 为准，不放大 other 读权", async () => {
+	if (process.platform !== "linux") skip("POSIX ACL 仅在 Linux 覆盖");
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-acl-"));
+	try {
+		const aclScript = [
+			"import ctypes, sys",
+			'lib = ctypes.CDLL("libacl.so.1")',
+			"lib.acl_from_text.restype = ctypes.c_void_p",
+			"lib.acl_from_text.argtypes = [ctypes.c_char_p]",
+			"lib.acl_set_file.restype = ctypes.c_int",
+			"lib.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]",
+			"lib.acl_free.argtypes = [ctypes.c_void_p]",
+			'acl = lib.acl_from_text(b"u::rwx,g::r-x,o::---")',
+			"if lib.acl_set_file(sys.argv[1].encode(), 0x4000, acl) != 0:",
+			"    raise SystemExit(1)",
+			"lib.acl_free(acl)",
+		].join("\n");
+		try {
+			execFileSync("python3", ["-c", aclScript, dir], { stdio: "ignore" });
+		} catch {
+			skip("找不到 python3/libacl，无法构造 POSIX 默认 ACL");
+		}
+		// 旧 O_EXCL 在同一默认 ACL 下的实际权限就是 0640，而不是 umask 022 的 0644。
+		const probe = join(dir, "acl-probe");
+		closeSync(openSync(probe, "wx"));
+		assert((statSync(probe).mode & 0o777) === 0o640, `O_EXCL 实际权限应为 ACL 0640：${(statSync(probe).mode & 0o777).toString(8)}`);
+		rmSync(probe, { force: true });
+
+		const target = join(dir, "acl-target.json");
+		const tmp = join(dir, "acl-target.json.tmp");
+		const seen = [];
+		replaceFileAtomic(tmp, target, (tmpPath) => {
+			seen.push(statSync(tmpPath).mode & 0o777);
+			writeFileSync(tmpPath, "ACL 正文", "utf8");
+		});
+		assert(seen[0] !== undefined, "回调应拿到 owned tmp");
+		assert((seen[0] & 0o007) === 0, `写阶段临时文件不得扩大 other 读权：${seen[0]?.toString(8)}`);
+		assert((statSync(target).mode & 0o777) === 0o640, `发布后应保持 ACL 实际 0640，实际 ${(statSync(target).mode & 0o777).toString(8)}`);
+		assert((statSync(target).mode & 0o007) === 0, "发布后不得扩大 other 读权");
+		assert(readFileSync(target, "utf8") === "ACL 正文", "ACL 目标内容应完整写入");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("atomic-file：预存同名 tmp 哨兵不被动，写盘改走本次独占创建的临时名", async () => {
 	const { load } = await import("./lib/context.mjs");
 	const { replaceFileAtomic } = await load("project/atomic-file.js");
@@ -1884,6 +1936,42 @@ await check("atomic-file：目标 mode 私有时写入途中也不宽于目标�
 		assert(seen.join(",") === "384,384", `写入前/后临时文件都不得宽于 0o600，实际 ${seen.map((m) => m.toString(8)).join(",")}`);
 		assert((statSync(secret).mode & 0o777) === 0o600, `私有目标最终 mode 必须仍是 0o600，实际 ${(statSync(secret).mode & 0o777).toString(8)}`);
 		assert(readFileSync(secret, "utf8") === "敏感正文", "内容应完整写入");
+
+		// 历史兼容：已有 0400 目标在普通写入口仍应成功并原样保权限；临时文件只多出 owner 写位，
+		// 不能把 group/other 的读写位放大。
+		const readonly = join(dir, "readonly.json");
+		writeFileSync(readonly, "旧只读", { mode: 0o400 });
+		chmodSync(readonly, 0o400);
+		const readonlySeen = [];
+		replaceFileAtomic(`${readonly}.${process.pid}.tmp`, readonly, (tmpPath) => {
+			readonlySeen.push(statSync(tmpPath).mode & 0o777);
+			writeFileSync(tmpPath, "新只读", "utf8");
+		});
+		assert((readonlySeen[0] & 0o077) === 0, `写入途中临时文件不得放大 group/other 权限：${readonlySeen[0].toString(8)}`);
+		assert((statSync(readonly).mode & 0o777) === 0o400, `0400 目标最终 mode 必须原样保留，实际 ${(statSync(readonly).mode & 0o777).toString(8)}`);
+		assert(readFileSync(readonly, "utf8") === "新只读", "0400 目标内容应完整写入");
+
+		// 生产普通写入口 writeTextAtomic 也必须能覆盖 0400 文件并保权限，而不是只有裸 helper 能过。
+		const { writeTextAtomic } = await load("team/team.js");
+		const writeEntry = join(dir, "write-entry.md");
+		writeFileSync(writeEntry, "旧入口正文", { mode: 0o400 });
+		chmodSync(writeEntry, 0o400);
+		writeTextAtomic(writeEntry, "新入口正文");
+		assert((statSync(writeEntry).mode & 0o777) === 0o400, `writeTextAtomic 0400 目标 mode 必须原样保留，实际 ${(statSync(writeEntry).mode & 0o777).toString(8)}`);
+		assert(readFileSync(writeEntry, "utf8") === "新入口正文", "writeTextAtomic 0400 目标内容应完整写入");
+
+		// 新目标在「合法但去掉 owner 写位」的 umask 下也必须先写成功，再发布预期权限。
+		const noOwnerWrite = join(dir, "no-owner-write.json");
+		const savedUmask = process.umask(0o222);
+		try {
+			replaceFileAtomic(`${noOwnerWrite}.${process.pid}.tmp`, noOwnerWrite, (tmpPath) => {
+				writeFileSync(tmpPath, "无 owner 写位也能写", "utf8");
+			});
+		} finally {
+			process.umask(savedUmask);
+		}
+		assert((statSync(noOwnerWrite).mode & 0o777) === 0o444, `无 owner 写位 umask 应发布 0444，实际 ${(statSync(noOwnerWrite).mode & 0o777).toString(8)}`);
+		assert(readFileSync(noOwnerWrite, "utf8") === "无 owner 写位也能写", "内容应完整写入");
 
 		// 普通入口：目标不存在时沿用旧 umask 语义（不强行写死 0o600/0o644）。
 		const plain = join(dir, "plain.json");

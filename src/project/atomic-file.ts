@@ -1,4 +1,4 @@
-import { closeSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
@@ -30,17 +30,25 @@ function createOwnedTemp(tmp: string, mode?: number): string {
  * - 清理依据：临时路径由本次 `O_EXCL` 创建（或随机私有名）拥有，失败时只删这一份，不碰别人的文件；
  *   回调里已经写完 tmp、又在补读/追加/钩子处抛错，同样会清掉，别让 `*.tmp` 越积越脏。
  * - 目标换成目录、权限不足、跨设备等 rename 失败：原错误原样抛出，旧目标内容不动。
- * - 权限：目标已存在时直接按它的 mode 建临时文件（私有正文在 chmod 之前也不会以更宽的 umask
- *   权限躺在盘上），目标不存在则沿用旧的 umask 语义；`writeTempFileKeepingMode` 之后仍会按同样
- *   的 mode chmod 一次兜底。
+ * - 权限：目标已存在时沿用它的 mode；目标不存在时以本次 `O_EXCL` 创建出来的 inode 实际 mode
+ *   为权威（父目录的 POSIX 默认 ACL 可能让它不是简单的 umask 结果，例如 other::--- 得到 0640）。
+ *   只有写阶段实际缺 owner 写位时才临时补 `0o200`，写完立刻恢复权威 mode 再 rename；原本 owner
+ *   可写的正常路径不做任何 chmod，避免无谓改动 ACL mask。group/other 读写位不放大。
  */
 export function replaceFileAtomic(tmp: string, target: string, write: (ownedTmp: string) => void): void {
 	mkdirSync(dirname(target), { recursive: true });
-	// 一次 stat 取 mode（不存在时返回 undefined，不抛错）：写入过程中的临时文件不得比目标更宽。
 	const existing = statSync(target, { throwIfNoEntry: false });
+	// 已有目标用它的 mode；缺失目标不传 mode，让内核 O_EXCL 按 umask/默认 ACL 生成实际 mode。
 	const owned = createOwnedTemp(tmp, existing ? existing.mode & 0o777 : undefined);
 	try {
+		const currentMode = statSync(owned).mode & 0o777;
+		// 缺失目标以 O_EXCL inode 实际 mode 为最终权威；已有目标仍回到原 target mode。
+		const finalMode = existing ? existing.mode & 0o777 : currentMode;
+		const writeMode = finalMode | 0o200;
+		if (currentMode !== writeMode) chmodSync(owned, writeMode);
 		write(owned);
+		// 只有写阶段临时补过位才恢复；正常可写入口不产生额外 chmod/ACL mask 变动。
+		if (writeMode !== finalMode) chmodSync(owned, finalMode);
 		renameSync(owned, target);
 	} catch (error) {
 		try {
