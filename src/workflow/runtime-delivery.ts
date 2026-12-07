@@ -1218,6 +1218,11 @@ export class DeliveryController {
 		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
 		}
+		// `hire: []` 是显式的空雇佣请求，不是「没传 hire」：旧实现按 length 判空后落到建单分支，
+		// 会把一次空 hire + task 静默建成任务。这里在语义分派前拒绝，RPC 与单向事件两条入口一致。
+		if (event.hire !== undefined && event.hire.length === 0) {
+			return { ok: false, text: "拒绝：hire 不能是空数组；请至少指定一名成员，或去掉 hire 改用 target + task 建任务。" };
+		}
 		if (event.hire?.length) {
 			const department = manager.department;
 			const result = await this.host.hire(

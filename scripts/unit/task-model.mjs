@@ -6566,3 +6566,43 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+await check("task-model/delegate-empty-hire：空 hire 数组不得静默退回建单", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-empty-hire-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-empty-hire", deliverToBoss: () => {} });
+		const replies = [];
+		rt.pool.insert = async (_name, message) => {
+			replies.push(String(message?.text ?? message ?? ""));
+			return "";
+		};
+		const before = rt.assignedTasksOf("w1").length;
+
+		// 旧码红证：hire 空数组 + target + task 沿 `event.hire?.length` 判空落到建单分支，静默建单。
+		const rpcReply = await rt.handleMemberRpc("m_fix", {
+			kind: "delegate",
+			requestId: "hire-empty-rpc",
+			generation: 1,
+			hire: [],
+			target: "w1",
+			task: "顺带修一处",
+		});
+		assert(!rpcReply.ok && rpcReply.text.includes("hire"), `空 hire 的成员 RPC 必须拒绝并点明 hire：${JSON.stringify(rpcReply)}`);
+		assert(rt.assignedTasksOf("w1").length === before, `空 hire 不得静默建单：${before} -> ${rt.assignedTasksOf("w1").length}`);
+
+		await rt.handleDelegate({ name: "m_fix", generation: 1 }, {
+			kind: "delegate",
+			requestId: "hire-empty-event",
+			hire: [],
+			target: "w1",
+			task: "顺带修一处",
+		});
+		assert(rt.assignedTasksOf("w1").length === before, `单向 delegate 空 hire 同样不得建单：${before} -> ${rt.assignedTasksOf("w1").length}`);
+		assert(replies.some((text) => text.includes("hire")), `单向 delegate 空 hire 应回可读拒绝：${JSON.stringify(replies)}`);
+		await rt.stopAndWait();
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
