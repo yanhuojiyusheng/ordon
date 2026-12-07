@@ -11,6 +11,7 @@
  * 断言失败 = 文档与代码不一致，直接退出码 1（可接进 CI 或收尾门禁）。
  */
 
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -757,6 +758,56 @@ check("仓库地图：文档必须写状态根 `<paths.root>/map.md`，不得再
 	for (const file of ["README.md", "docs/DESIGN.md", "src/prompts/planner.md"]) {
 		assert(read(file).includes("<paths.root>/map.md"), `${file} 要写明仓库地图在状态根：<paths.root>/map.md`);
 	}
+});
+
+// 仓库级冲突标记扫描：手工解冲突时残留的 `<<<<<<< ` / `=======` / `>>>>>>> ` 能进提交，
+// 而 tsc/biome/unit 都不看这些，只有人眼 grep 能发现（本轮 README.md 与 docs/DESIGN.md 就漏过）。
+// 所以把「被跟踪的文档/源码/脚本」当契约扫：行首命中即失败并报 file:line。
+// 测试夹具里合法引用的标记串不扫（scripts/unit/** 排除）；行内引用、8 位下划线/箭头不算。
+const conflictMarkerHits = (file, text) => {
+	const hits = [];
+	for (const [index, raw] of text.split("\n").entries()) {
+		const line = raw.trimEnd();
+		if (line.startsWith("<<<<<<< ") || line === "=======" || line.startsWith(">>>>>>> ")) {
+			hits.push(`${file}:${index + 1}`);
+		}
+	}
+	return hits;
+};
+const conflictScanTargets = () => {
+	let listed;
+	try {
+		listed = execFileSync("git", ["ls-files", "-z", "--", "README.md", "docs", "src", "scripts", "AGENTS.md"], {
+			cwd: root,
+			encoding: "utf8",
+		});
+	} catch (error) {
+		throw new Error(`无法列出被跟踪文件（需在 git 仓库内运行）：${error.message}`);
+	}
+	return listed
+		.split("\0")
+		.filter(Boolean)
+		.filter((file) => !file.startsWith("scripts/unit/"));
+};
+
+check("仓库：被跟踪的文档/源码/脚本不得残留 Git 冲突标记", () => {
+	const targets = conflictScanTargets();
+	assert(
+			targets.includes("README.md") && targets.some((file) => file.startsWith("docs/")) && targets.some((file) => file.startsWith("src/")) && targets.some((file) => file.startsWith("scripts/")),
+		`冲突标记扫描范围缺项：${targets.length} 个文件`,
+	);
+	const hits = targets.flatMap((file) => conflictMarkerHits(file, read(file)));
+	assert(hits.length === 0, `发现 Git 冲突标记残留（合并未收尾）：${hits.join("、")}`);
+
+	// 自测：注入的三行必须逐一报出；行内引用与 8 位下划线/箭头不得误报。
+	const injected = ["<".repeat(7) + " HEAD", "=".repeat(7), ">".repeat(7) + " branch"].join("\n");
+	const injectedHits = conflictMarkerHits("<自测注入>", injected);
+	assert(
+		injectedHits.length === 3 && injectedHits[1] === "<自测注入>:2",
+		`自测注入必须被逐行报出：${JSON.stringify(injectedHits)}`,
+	);
+	const legal = ["正文 <<<<<<< 只是引用", "=".repeat(8), "<".repeat(8) + " 更长"].join("\n");
+	assert(conflictMarkerHits("<合法样例>", legal).length === 0, "行内引用、8 位下划线/箭头不得误报");
 });
 
 if (verbose || failed > 0) console.log();
