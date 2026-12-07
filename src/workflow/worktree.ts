@@ -1757,6 +1757,10 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 				return { ok: false, reason: removed.stderr || "worktree remove 失败" };
 			}
 		}
+	} else {
+		// 目录已被手工删除但 `.git/worktrees/<name>` 登记可能仍在：即使分支已被删也要清掉这条失联登记，
+		// 否则后续同名 rebuild 时 `git worktree add` 会因登记冲突失败。只针对当前 path，不动无关登记。
+		git(record.root, ["worktree", "remove", "--force", record.path]);
 	}
 	// 只删隔离临时分支（默认团队 `steward/`、命名团队 `steward-team/<team>/`），绝不误删用户的主干或特性分支。
 	if (record.branch && isWorktreeBranch(record.branch, options.teamName)) {

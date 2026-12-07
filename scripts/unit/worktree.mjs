@@ -5107,3 +5107,61 @@ await check("worktree show 审查基线：sync 拉齐上级后 diff 只含本工
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("部门主分支失联恢复：无未合入提交的残留记录自动清理重建，有未合入提交或下级依赖时安全拒绝", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-dept-stale-recover");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		try {
+			// 1) 空部门主分支目录被删但索引还在 → ensureDepartmentWorktree 应自动清理失联记录并重建，不再卡死
+			const first = rt.ensureDepartmentWorktree("研发部");
+			assert(first.ok && first.created, `首次建立应成功：${first.message}`);
+			rmSync(first.record.path, { recursive: true, force: true });
+			assert(!existsSync(first.record.path) && rt.departmentWorktreeOf("研发部"), "前置：目录已删但索引仍在");
+
+			const rebuilt = rt.ensureDepartmentWorktree("研发部");
+			assert(rebuilt.ok && rebuilt.created && existsSync(rebuilt.record.path), `失联空记录应自动清理并重建：${rebuilt.message}`);
+
+			// 2) 分支上已有未合入提交而目录被删 → 绝不静默删分支，必须安全拒绝并保留分支
+			writeFileSync(join(rebuilt.record.path, "precious.txt"), "keep\n", "utf8");
+			wt.git(rebuilt.record.path, ["add", "precious.txt"]);
+			wt.git(rebuilt.record.path, ["commit", "-q", "-m", "precious dept work"]);
+			rmSync(rebuilt.record.path, { recursive: true, force: true });
+
+			const refusedCommit = rt.ensureDepartmentWorktree("研发部");
+			assert(!refusedCommit.ok && refusedCommit.message.includes("拒绝覆盖重建"), `有未合入提交时应拒绝覆盖：${refusedCommit.message}`);
+			assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${rebuilt.record.branch}`]).ok, "未合入分支不得被删除");
+
+			// 强制 drop 清理后应可再次建立
+			const dropped = rt.discardWorktree(rebuilt.record.taskId, { force: true });
+			assert(dropped.ok, `强制清理失联记录应成功：${dropped.message}`);
+			const third = rt.ensureDepartmentWorktree("研发部");
+			assert(third.ok && third.created && existsSync(third.record.path), `强制清理后应可重新建立：${third.message}`);
+
+			// 3) 仍有下级任务工作树依赖且部门目录被删 → 拒绝直接重建
+			const child = rt.worktrees.isolateFor("t-dep-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+			assert(child.isolation && child.record.parentTaskId === third.record.taskId, "前置：子任务应挂在部门主分支下");
+			await rt.worktrees.releaseWorktree("w1");
+			rmSync(third.record.path, { recursive: true, force: true });
+			const refusedDep = rt.ensureDepartmentWorktree("研发部");
+			assert(!refusedDep.ok && refusedDep.message.includes("下级工作树") && refusedDep.message.includes("t-dep-child"), `有下级依赖时应拒绝重建：${refusedDep.message}`);
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

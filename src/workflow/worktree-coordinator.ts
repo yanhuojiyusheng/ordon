@@ -429,13 +429,62 @@ export class WorktreeCoordinator {
 		const repo = repoRoot(this.cwd);
 		if (!repo) return { ok: false, message: "当前目录不是 git 仓库，无需建立部门主分支。" };
 		const existing = this.departmentWorktreeOf(name);
-		if (existing && existsSync(existing.path)) {
-			return {
-				ok: true,
-				record: existing,
-				created: false,
-				message: `部门「${name}」主分支已就绪：${existing.branch}（基线 ${existing.base || "未知"}，目录 ${existing.path}）`,
-			};
+		if (existing) {
+			if (existsSync(existing.path)) {
+				return {
+					ok: true,
+					record: existing,
+					created: false,
+					message: `部门「${name}」主分支已就绪：${existing.branch}（基线 ${existing.base || "未知"}，目录 ${existing.path}）`,
+				};
+			}
+			// 索引仍在但工作树目录已失联：在独占锁内复核状态——
+			// 1) 若仍有下级依赖或分支仍保留未合入提交，绝不静默删掉现场，明确提示核对或清理；
+			// 2) 若确认已失效（无未合入提交且无下级依赖），自动清理失联登记与空分支后重建，避免永久卡死。
+			const lockPath = worktreeLockFile(existing.stateRoot ?? this.cwd, existing.taskId, this.paths.teamName);
+			let release: (() => void) | undefined;
+			try {
+				release = acquireWorktreeLock(lockPath, "exclusive");
+				const current = this.departmentWorktreeOf(name);
+				if (current && existsSync(current.path)) {
+					return {
+						ok: true,
+						record: current,
+						created: false,
+						message: `部门「${name}」主分支已就绪：${current.branch}（基线 ${current.base || "未知"}，目录 ${current.path}）`,
+					};
+				}
+				if (current) {
+					const dependents = this.dependentWorktrees(current.taskId);
+					if (dependents.length > 0) {
+						return {
+							ok: false,
+							message: `部门「${name}」主分支目录已不存在（${current.path}），但仍有 ${dependents.length} 个下级工作树以它为基线（${dependents.map((entry) => entry.taskId).join("、")}），无法直接重建；请先处理这些下级工作树后再重建或清理。`,
+						};
+					}
+					const validity = inspectWorktreeValidity(current);
+					if (validity.valid) {
+						return {
+							ok: false,
+							message: `部门「${name}」主分支目录已不存在（${current.path}），但分支 ${current.branch || "(无分支)"} 仍保留有效状态（${validity.reason}），为防止丢失改动已拒绝覆盖重建；请先核对分支后手动恢复，或确认废弃后执行 worktree drop ${current.taskId} --force。`,
+						};
+					}
+					const cleaned = removeWorktree(current, { force: true, teamName: this.paths.teamName });
+					if (!cleaned.ok) {
+						return {
+							ok: false,
+							message: `部门「${name}」主分支目录已不存在（${current.path}），且清理失联记录失败：${cleaned.reason ?? "未知原因"}`,
+						};
+					}
+				}
+			} catch (error) {
+				const reason = error instanceof ProjectBusyError
+					? `部门「${name}」主分支工作树 ${existing.taskId} 正在被使用或清理，稍后再试。`
+					: (error as Error).message;
+				return { ok: false, message: reason };
+			} finally {
+				release?.();
+			}
 		}
 		const parentDept = parentOf(team, name);
 		let parentRecord: WorktreeRecord | undefined;
