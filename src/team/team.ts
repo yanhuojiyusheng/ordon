@@ -1,8 +1,7 @@
-import { chmodSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
-import { replaceFileAtomic } from "../project/atomic-file.js";
+import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
 import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
@@ -147,28 +146,7 @@ export function writeTextAtomic(path: string, data: string): void {
  * 返回 true 表示本次创建成功；false 表示目标已由别人建好。
  */
 export function writeTextAtomicIfAbsent(path: string, data: string): boolean {
-	mkdirSync(dirname(path), { recursive: true });
-	const tmp = `${path}.${process.pid}.tmp`;
-	let wroteTmp = false;
-	try {
-		writeTempFileKeepingMode(tmp, path, data);
-		wroteTmp = true;
-		try {
-			linkSync(tmp, path);
-			return true;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-			throw error;
-		}
-	} finally {
-		if (wroteTmp) {
-			try {
-				rmSync(tmp, { force: true });
-			} catch {
-				// 清理失败不改变「已创建/已存在」的结论。
-			}
-		}
-	}
+	return writeFileAtomicIfAbsent(path, (_ownedTmp, fd) => writeFileSync(fd, data, "utf8"));
 }
 
 /** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */

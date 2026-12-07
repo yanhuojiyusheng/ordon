@@ -1,10 +1,12 @@
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -15,6 +17,7 @@ import {
 } from "node:path";
 import {
 	assert,
+	buildDir,
 	check,
 	fireMembers,
 	hireMembers,
@@ -3191,11 +3194,52 @@ await check("init 模板：原子创建、不覆盖自定义、注入失败不�
 		assert(readFileSync(file, "utf8") === "自定义模板\n", "init 必须保留已有自定义模板");
 		assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), `已存在时应告警：${JSON.stringify(notices.at(-1))}`);
 
+		// 已存在且 0400：先只读 stat 直接回报已存在，不能继承 0400 的 tmp 再写 EACCES。
+		chmodSync(file, 0o400);
+		await runStewardCommand("init", deps);
+		assert(readFileSync(file, "utf8") === "自定义模板\n", "0400 模板必须原样保留");
+		assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), "0400 已存在时应告警且不尝试写");
+		chmodSync(file, 0o600);
+
+		// 只读目录里已有模板：连 mkdir/临时文件都不应尝试。
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			chmodSync(paths.agents, 0o500);
+			try {
+				await runStewardCommand("init", deps);
+				assert(readFileSync(file, "utf8") === "自定义模板\n", "只读目录中的模板必须原样保留");
+			} finally {
+				chmodSync(paths.agents, 0o700);
+			}
+		}
+
 		// 独占创建的 EEXIST 路径：后到者不能覆盖先到者。
 		rmSync(file, { force: true });
 		assert(writeTextAtomicIfAbsent(file, "先到\n") === true, "首个独占创建应成功");
 		assert(writeTextAtomicIfAbsent(file, "后到\n") === false, "目标已存在时独占创建必须失败");
 		assert(readFileSync(file, "utf8") === "先到\n", "后到者不得覆盖先到者的模板");
+
+		// 新模板仍按 umask 建，不得偷用任何旧目标的权限。
+		const oldUmask = process.umask(0o077);
+		try {
+			rmSync(file, { force: true });
+			await runStewardCommand("init", deps);
+			assert((statSync(file).mode & 0o777) === 0o600, `新模板应遵循 umask 077：${(statSync(file).mode & 0o777).toString(8)}`);
+		} finally {
+			process.umask(oldUmask);
+		}
+
+		// 同目录已有的同名普通 tmp 是别人的残片：本次创建改用私有随机 tmp，成功/失败都不能删它。
+		rmSync(file, { force: true });
+		const staleTmp = `${file}.${process.pid}.tmp`;
+		writeFileSync(staleTmp, "旧残片\n", "utf8");
+		assert(writeTextAtomicIfAbsent(file, "新模板\n") === true, "旧 tmp 残片不应阻止独占创建");
+		assert(readFileSync(staleTmp, "utf8") === "旧残片\n", "不得接管或清理同名旧普通 tmp");
+		assert(
+			readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length === 1,
+			"本次私有 tmp 应清理，目录里只留下旧残片",
+		);
+		rmSync(file, { force: true });
+		rmSync(staleTmp, { force: true });
 
 		// 注入临时文件写失败：目标不出现、不残留 tmp；恢复后同一 init 可自然重试。
 		rmSync(file, { force: true });
@@ -3203,7 +3247,7 @@ await check("init 模板：原子创建、不覆盖自定义、注入失败不�
 		const { syncBuiltinESMExports } = await import("node:module");
 		const originalWrite = fsDefault.writeFileSync;
 		fsDefault.writeFileSync = (path, ...args) => {
-			if (String(path).endsWith(".tmp")) throw new Error("injected init write failure");
+			if (typeof path === "number" || String(path).endsWith(".tmp")) throw new Error("injected init write failure");
 			return originalWrite(path, ...args);
 		};
 		syncBuiltinESMExports();
@@ -3219,8 +3263,91 @@ await check("init 模板：原子创建、不覆盖自定义、注入失败不�
 		assert(threw, "注入写失败时 init 应失败，不能假装成功");
 		assert(!existsSync(file), "写失败不得留下半截 boss.md");
 		assert(!existsSync(`${file}.${process.pid}.tmp`), "写失败后不得残留临时文件");
+
+		// 部分写入后再抛：旧实现 wroteTmp 尚未置位，会把半截 tmp 留在盘上。
+		fsDefault.writeFileSync = (path, ...args) => {
+			if (typeof path === "number" || String(path).endsWith(".tmp")) {
+				originalWrite(path, "半截模板", "utf8");
+				throw new Error("injected init partial write failure");
+			}
+			return originalWrite(path, ...args);
+		};
+		syncBuiltinESMExports();
+		let partialThrew = false;
+		try {
+			await runStewardCommand("init", deps);
+		} catch {
+			partialThrew = true;
+		} finally {
+			fsDefault.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		assert(partialThrew, "部分写失败时 init 应失败");
+		assert(!existsSync(file), "部分写失败不得留下半截 boss.md");
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "部分写失败后不得残留临时文件");
+		assert(
+			readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length === 0,
+			"部分写失败后目录不得残留任何本次 tmp",
+		);
+
+		// umask 0222 下缺失目标 O_EXCL 得到 0444；必须用已打开的 fd 写入，不能按路径重开 EACCES。
+		rmSync(file, { force: true });
+		const oldInitUmask = process.umask(0o222);
+		try {
+			await runStewardCommand("init", deps);
+			assert(existsSync(file) && readFileSync(file, "utf8").length > 0, "umask 0222 下 init 应正常发布模板");
+			assert((statSync(file).mode & 0o777) === 0o444, `umask 0222 新模板应保持 0444：${(statSync(file).mode & 0o777).toString(8)}`);
+			assert(readdirSync(paths.agents).every((name) => !name.endsWith(".tmp")), "umask 0222 成功后不得残留 tmp");
+		} finally {
+			process.umask(oldInitUmask);
+			if (existsSync(file)) chmodSync(file, 0o600);
+		}
 		await runStewardCommand("init", deps);
 		assert(existsSync(file) && readFileSync(file, "utf8").length > 0, "故障恢复后 init 应可自然重试");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 真并发（两个独立 Node 进程同时起跑）只能有一个 link 成功；后到者必须保留先到者内容。
+await check("init 并发：同目标独占创建只成功一个，内容不混写", async () => {
+	const { spawn } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const dir = mkdtempSync(join(tmpdir(), "steward-init-race-"));
+	try {
+		const target = join(dir, "boss.md");
+		const moduleUrl = pathToFileURL(join(buildDir, "team/team.js")).href;
+		const script = `import { writeTextAtomicIfAbsent } from ${JSON.stringify(moduleUrl)};
+const target = process.env.STEWARD_TEST_TARGET;
+const start = Number(process.env.STEWARD_TEST_START);
+while (Date.now() < start) {}
+const ok = writeTextAtomicIfAbsent(target, process.env.STEWARD_TEST_DATA);
+if (ok && process.platform !== "win32") {
+	const { chmodSync } = await import("node:fs");
+	chmodSync(target, 0o400);
+}
+process.stdout.write(ok ? "true" : "false");`;
+		const start = Date.now() + 800;
+		const runChild = (data) =>
+			new Promise((resolve, reject) => {
+				const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+					env: { ...process.env, STEWARD_TEST_TARGET: target, STEWARD_TEST_START: String(start), STEWARD_TEST_DATA: data },
+				});
+				let out = "";
+				let err = "";
+				child.stdout.on("data", (chunk) => { out += chunk; });
+				child.stderr.on("data", (chunk) => { err += chunk; });
+				child.on("error", reject);
+				child.on("close", (code) => {
+					if (code === 0) resolve(out.trim());
+					else reject(new Error(`并发子进程退出 ${code}：${err}`));
+				});
+			});
+		const results = await Promise.all([runChild("先到者\n"), runChild("后到者\n")]);
+		assert(results.filter((item) => item === "true").length === 1, `并发创建只能成功一个：${results}`);
+		assert(results.includes("false"), `后到者应返回 false：${results}`);
+		const finalText = readFileSync(target, "utf8");
+		assert(finalText === "先到者\n" || finalText === "后到者\n", `目标不得混写：${JSON.stringify(finalText)}`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

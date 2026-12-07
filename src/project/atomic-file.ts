@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
@@ -11,16 +11,62 @@ import { dirname } from "node:path";
  * 常见文件系统（ext4/xfs/apfs/ntfs/windows）都保证 O_EXCL 语义；老旧网络文件系统（如 NFSv2）
  * 可能让 O_EXCL 退化成普通创建，那种部署下并发同名写会退化为「后到者覆盖」。
  */
-function createOwnedTemp(tmp: string, mode?: number): string {
+function createOwnedTempFd(tmp: string, mode?: number): { path: string; fd: number } {
 	try {
-		closeSync(openSync(tmp, "wx", mode));
-		return tmp;
+		return { path: tmp, fd: openSync(tmp, "wx", mode) };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		if (!lstatSync(tmp).isFile()) throw error;
 		const privateTmp = `${tmp}.${randomBytes(4).toString("hex")}`;
-		closeSync(openSync(privateTmp, "wx", mode));
-		return privateTmp;
+		return { path: privateTmp, fd: openSync(privateTmp, "wx", mode) };
+	}
+}
+
+function createOwnedTemp(tmp: string, mode?: number): string {
+	const owned = createOwnedTempFd(tmp, mode);
+	closeSync(owned.fd);
+	return owned.path;
+}
+
+/**
+ * 独占创建目标文件：只在目标不存在时发布；返回 false 表示目标已存在（绝不覆盖）。
+ *
+ * 临时文件与 `replaceFileAtomic` 共用 `createOwnedTemp` 的归属判定：本次独占创建/随机私有名
+ * 才是自己的 tmp，失败时只删这一份；同目录里别人留下的同名普通 tmp 原样保留。目标已存在时
+ * 用只读 stat 直接返回 false，不建目录/不建 tmp；存在检查后并发发布的目标由 `link` 的 EEXIST
+ * 兜底，本次 tmp 仍用默认 umask，不继承并发胜者权限，写入回调抛错也不会碰目标。
+ */
+export function writeFileAtomicIfAbsent(target: string, write: (ownedTmp: string, fd: number) => void): boolean {
+	// 先只读 stat 目标：已存在就直接返回 false，不建目录/不建 tmp。
+	// 否则 0400 的已有模板会被 createOwnedTemp 继承成不可写 tmp，第二次 open 写入报 EACCES；
+	// 只读目录里已有模板也会因为后续 mkdir/写 tmp 而误报失败。存在检查之后目标才被别人发布时，
+	// 本次 tmp 仍用默认 umask（不继承并发胜者权限），最终由 link 的 EEXIST 返回 false。
+	if (statSync(target, { throwIfNoEntry: false })) return false;
+	mkdirSync(dirname(target), { recursive: true });
+	const owned = createOwnedTempFd(`${target}.${process.pid}.tmp`);
+	// 独占创建返回的 fd 自带宽写权限，不受 umask/ACL 的 0444 等最终 mode 限制；
+	// 用它写完后关闭，再 link 发布。回调抛错时 close + 只删本次 owned tmp。
+	try {
+		write(owned.path, owned.fd);
+		closeSync(owned.fd);
+		try {
+			linkSync(owned.path, target);
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+			throw error;
+		}
+	} finally {
+		try {
+			closeSync(owned.fd);
+		} catch {
+			// 已关闭或关闭失败都继续走 tmp 清理。
+		}
+		try {
+			rmSync(owned.path, { force: true });
+		} catch {
+			// 清理只删本次 owned tmp；失败不改变目标是否已创建的结论。
+		}
 	}
 }
 

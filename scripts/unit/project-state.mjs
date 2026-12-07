@@ -1866,6 +1866,46 @@ await check("atomic-file：POSIX 默认 ACL 的缺失目标以 inode 实际 mode
 	}
 });
 
+await check("atomic-file：默认 ACL 去 owner 写位的缺失目标仍能独占发布 0440", async () => {
+	if (process.platform !== "linux") skip("POSIX ACL 仅在 Linux 覆盖");
+	const { load } = await import("./lib/context.mjs");
+	const { writeFileAtomicIfAbsent } = await load("project/atomic-file.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-absent-acl-"));
+	try {
+		const aclScript = [
+			"import ctypes, sys",
+			'lib = ctypes.CDLL("libacl.so.1")',
+			"lib.acl_from_text.restype = ctypes.c_void_p",
+			"lib.acl_from_text.argtypes = [ctypes.c_char_p]",
+			"lib.acl_set_file.restype = ctypes.c_int",
+			"lib.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]",
+			"lib.acl_free.argtypes = [ctypes.c_void_p]",
+			'acl = lib.acl_from_text(b"u::r-x,g::r-x,o::---")',
+			"if lib.acl_set_file(sys.argv[1].encode(), 0x4000, acl) != 0:",
+			"    raise SystemExit(1)",
+			"lib.acl_free(acl)",
+		].join("\n");
+		try {
+			execFileSync("python3", ["-c", aclScript, dir], { stdio: "ignore" });
+		} catch {
+			skip("找不到 python3/libacl，无法构造 POSIX 默认 ACL");
+		}
+		const target = join(dir, "absent.json");
+		let seenFd = false;
+		const ok = writeFileAtomicIfAbsent(target, (_tmp, fd) => {
+			seenFd = typeof fd === "number";
+			writeFileSync(fd, "ACL 0440 正文", "utf8");
+		});
+		assert(ok, "缺失目标应独占发布成功");
+		assert(seenFd, "写入应使用 O_EXCL 打开的 fd，不能按路径重开");
+		assert((statSync(target).mode & 0o777) === 0o440, `ACL 缺失目标应保持 0440，实际 ${(statSync(target).mode & 0o777).toString(8)}`);
+		assert(readFileSync(target, "utf8") === "ACL 0440 正文", "ACL 缺失目标内容应完整");
+		assert(readdirSync(dir).every((name) => name === "absent.json"), `不得残留本次 tmp：${JSON.stringify(readdirSync(dir))}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 await check("atomic-file：预存同名 tmp 哨兵不被动，写盘改走本次独占创建的临时名", async () => {
 	const { load } = await import("./lib/context.mjs");
 	const { replaceFileAtomic } = await load("project/atomic-file.js");
