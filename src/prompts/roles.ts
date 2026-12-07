@@ -5,22 +5,14 @@ import type { Member, Role, Team } from "../team/types.js";
 import { ancestorManagersOf, departmentOf, parentOf } from "../team/department.js";
 import { readPromptTemplate } from "./template.js";
 
-const MEMBER_RULES = readPromptTemplate("./rules/member.md");
-const ROLE_RULES: Record<Exclude<Role, "boss">, string> = {
-	worker: readPromptTemplate("./rules/worker.md"),
-	reviewer: readPromptTemplate("./rules/reviewer.md"),
-	planner: readPromptTemplate("./rules/planner.md"),
-	manager: readPromptTemplate("./rules/manager.md"),
-};
+const MEMBER_BASE = readPromptTemplate("./member.md");
 
-/**
- * 各角色的默认性格与工作风格；可在用户项目 `.pi/steward/agents/<role>.md` 中覆盖。
- */
-export const DEFAULT_ROLE_PERSONAS: Record<Exclude<Role, "boss">, string> = {
-	worker: readPromptTemplate("./personas/worker.md"),
-	reviewer: readPromptTemplate("./personas/reviewer.md"),
-	planner: readPromptTemplate("./personas/planner.md"),
-	manager: readPromptTemplate("./personas/manager.md"),
+/** 各角色的内置提示词（职责边界、协作约定与工作风格合一）。 */
+export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {
+	worker: readPromptTemplate("./worker.md"),
+	reviewer: readPromptTemplate("./reviewer.md"),
+	planner: readPromptTemplate("./planner.md"),
+	manager: readPromptTemplate("./manager.md"),
 };
 
 /**
@@ -46,16 +38,16 @@ export function readAgentPersona(paths: StewardPaths | undefined, name: string):
 		const content = readFileSync(agentFile(paths, name), "utf8").trim();
 		return content || undefined;
 	} catch {
-		// 目录、权限不足或并发重写都会让读取抛错；提示词拼装是每轮热路径，退回默认人设即可。
+		// 目录、权限不足或并发重写都会让读取抛错；提示词拼装是每轮热路径，忽略补充文件即可。
 		return undefined;
 	}
 }
 
-/** 将成员专属人设落盘到 `.pi/steward/agents/<name>.md`。 */
+/** 将成员专属补充落盘到 `.pi/steward/agents/<name>.md`。 */
 export function writeMemberPersona(paths: StewardPaths, name: string, persona: string): string {
 	mkdirSync(paths.agents, { recursive: true });
 	const file = agentFile(paths, name);
-	// 同目录临时文件 + rename：读者（每轮提示词拼装）不会读到写了一半的人设。
+	// 同目录临时文件 + rename：读者（每轮提示词拼装）不会读到写了一半的文件。
 	const tmp = `${file}.${process.pid}.tmp`;
 	writeTempFileKeepingMode(tmp, file, `${persona.trim()}\n`);
 	renameSync(tmp, file);
@@ -64,9 +56,8 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
 
 /**
  * 拼装成员系统提示（追加到宿主 system prompt 后面，不覆盖）：
- * 1. 硬规则层：身份、汇报链、角色工具边界、说话方式硬要求（不可被文件覆盖）；
- * 2. 角色性格层：优先读 `.pi/steward/agents/<role>.md`，否则回退默认角色性格；
- * 3. 成员人设层：若 `.pi/steward/agents/<name>.md` 存在且与角色文件不同，继续叠加。
+ * 1. 内置角色提示词：成员共用纪律 + 对应角色完整提示词（不可被文件覆盖）；
+ * 2. 可选项目补充：若 `.pi/steward/agents/<role>.md` 或 `.pi/steward/agents/<name>.md` 存在则按需追加（同名只加载一次）。
  */
 export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): string {
 	const dept = departmentOf(member);
@@ -85,8 +76,8 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 		: !dept
 			? "你是 boss 直属成员，talk 仅限对 boss、各一级部门现任部长或其他直属同事做阻断性单点澄清（限 400 字内）；向 boss 汇报进展、阻塞或交卷一律用 report。"
 			: `你是「${dept}」部门成员，talk 仅限对本部门同事及本部门部长做阻断性单点澄清（严禁直接 talk boss，限 400 字内）；向部长汇报进展、阻塞或交卷一律用 report。`;
-	const roleRules = member.role !== "boss" && Object.hasOwn(ROLE_RULES, member.role)
-		? `${ROLE_RULES[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
+	const roleSection = member.role !== "boss" && Object.hasOwn(ROLE_PROMPTS, member.role)
+		? `${ROLE_PROMPTS[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
 		: "";
 	const values = {
 		name: member.name,
@@ -97,23 +88,25 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 		identity,
 		up,
 		talkScope,
-		roleRules,
+		rolePrompt: roleSection,
 	};
-	const rules = MEMBER_RULES.replace(
-		/\{\{(name|codename|role|department|where|identity|up|talkScope|roleRules)\}\}/g,
+	const base = MEMBER_BASE.replace(
+		/\{\{(name|codename|role|department|where|identity|up|talkScope|rolePrompt)\}\}/g,
 		(_match, key: keyof typeof values) => values[key],
 	);
-	const lines = [rules];
+	const lines = [base];
 
 	if (member.role !== "boss") {
-		const rolePersona = readAgentPersona(paths, member.role) ?? DEFAULT_ROLE_PERSONAS[member.role];
-		lines.push("", "## 角色性格与风格", "", rolePersona);
+		const roleExtra = readAgentPersona(paths, member.role);
+		if (roleExtra) {
+			lines.push("", "## 角色补充", "", roleExtra);
+		}
 	}
 
 	if (member.name !== member.role) {
-		const memberPersona = readAgentPersona(paths, member.name);
-		if (memberPersona) {
-			lines.push("", "## 成员人设", "", memberPersona);
+		const memberExtra = readAgentPersona(paths, member.name);
+		if (memberExtra) {
+			lines.push("", "## 成员补充", "", memberExtra);
 		}
 	}
 

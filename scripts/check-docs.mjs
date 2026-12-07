@@ -92,9 +92,9 @@ check("H1：docs/DESIGN.md 同样写明只读是约定", () => {
 // 让审查者跨调用在 /tmp 建夹具，下一条命令就 ENOENT。
 check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、不跨调用保留、cwd 在 /tmp 下也只读", () => {
 	const texts = [
-		["src/prompts/rules/reviewer.md", read("src/prompts/rules/reviewer.md")],
-		["src/prompts/rules/manager.md", read("src/prompts/rules/manager.md")],
-		["src/prompts/rules/boss.md", read("src/prompts/rules/boss.md")],
+		["src/prompts/reviewer.md", read("src/prompts/reviewer.md")],
+		["src/prompts/manager.md", read("src/prompts/manager.md")],
+		["src/prompts/boss.md", read("src/prompts/boss.md")],
 		["docs/DESIGN.md", read("docs/DESIGN.md")],
 		["README.md", readme],
 	];
@@ -206,7 +206,7 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(/shellGate\(command: string \| undefined, sandbox = sandboxAvailable\(this\.cwd\)\)/.test(runtimeSrc), "shellGate 签名要对得上");
 	assert(!/if \(isReadOnlyCommand\(command\)\) return \{ allow: true \};\n\t\tif \(!sandbox\)/.test(runtimeSrc), "shellGate 不能把白名单当快速通道（白名单只在无沙箱时降级）");
 	// 注入块示例与默认委派口径：README 与 DESIGN 都不能再写成 <team>/<next> 或旧 XML/talk 门禁。
-	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md", "src/prompts/rules/boss.md"]) {
+	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md", "src/prompts/boss.md"]) {
 		assert(read(file).includes("默认委派"), `${file} 要统一写清「默认委派」原则`);
 	}
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
@@ -352,7 +352,7 @@ check("结案表：21 项齐全，且点名的断言都真实存在", () => {
 check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss」", () => {
 	const readme = read("README.md");
 	const design = read("docs/DESIGN.md");
-	const boss = read("src/prompts/rules/boss.md");
+	const boss = read("src/prompts/boss.md");
 	for (const [label, text] of [["README", readme], ["DESIGN", design]]) {
 		assert(text.includes("/steward dept"), `${label} 要写 /steward dept 的用法`);
 		assert(text.includes("直属 boss") || text.includes("boss 直属"), `${label} 要写「直属 boss」这个归属`);
@@ -469,8 +469,8 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 		assert(text.includes(`最多 ${rows} 行`), `${label} 的计划框行数要与 MAX_PANEL_ROWS 一致`);
 		assert(text.includes("计划框") && text.includes("/steward status"), `${label} 要说明面板挂 boss 计划框、完整名单去 /steward status`);
 	}
-	const bossRules = read("src/prompts/rules/boss.md");
-	const managerRules = read("src/prompts/rules/manager.md");
+	const bossRules = read("src/prompts/boss.md");
+	const managerRules = read("src/prompts/manager.md");
 	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(bossRules.includes("常驻部门"), "boss 提示词要写部门是常驻部门");
 	assert(bossRules.includes("写明目标 `taskId`") && managerRules.includes("写明目标 `taskId`"), "boss 与 manager 提示词要提醒隔离多任务返工写明 taskId");
@@ -561,8 +561,8 @@ check("codemode：双侧 exposure:model-only 矩阵对称且 rack 透传 PI_CODE
 
 // 工具契约对称与反误用护栏：rework_task / report.kind / note / wait / boss plan。
 check("工具契约：rework_task 独立、report.kind 必填、note 统一默认追加、wait 与 boss plan 对齐", () => {
-	const bossRules = read("src/prompts/rules/boss.md");
-	const managerRules = read("src/prompts/rules/manager.md");
+	const bossRules = read("src/prompts/boss.md");
+	const managerRules = read("src/prompts/manager.md");
 	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 规则都要明确用 rework_task 返工");
 	assert(read("src/tools/boss/rework-task.ts").includes('name: "rework_task"'), "boss 侧缺少 rework_task 工具");
 	assert(read("src/tools/member/rework-task.ts").includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
@@ -587,15 +587,15 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 	const memberCreateTask = read("src/tools/member/create-task.ts");
 	assert(!memberCreateTask.includes("催办"), "src/tools/member/create-task.ts 不应再包含违背四禁的「催办」文案");
 	assert(!memberCreateTask.includes("其他部门现任部长"), "src/tools/member/create-task.ts 应按树形部门权限表述，不再写「其他部门现任部长」");
-	const workerRules = read("src/prompts/rules/worker.md");
-	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/rules/worker.md 不应写死本仓专属 pnpm 命令");
+	const workerRules = read("src/prompts/worker.md");
+	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/worker.md 不应写死本仓专属 pnpm 命令");
 	const budgets = [
-		["src/prompts/rules/boss.md", 3600],
-		["src/prompts/rules/manager.md", 2400],
-		["src/prompts/rules/member.md", 1600],
-		["src/prompts/rules/worker.md", 1200],
-		["src/prompts/rules/reviewer.md", 1100],
-		["src/prompts/rules/planner.md", 900],
+		["src/prompts/boss.md", 3600],
+		["src/prompts/manager.md", 2400],
+		["src/prompts/member.md", 1600],
+		["src/prompts/worker.md", 1200],
+		["src/prompts/reviewer.md", 1100],
+		["src/prompts/planner.md", 900],
 	];
 	for (const [file, maxChars] of budgets) {
 		const len = read(file).length;

@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -21,8 +21,10 @@ execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDi
 	cwd: root,
 	stdio: "inherit",
 });
-for (const dir of ["rules", "personas"]) {
-	cpSync(join(root, "src/prompts", dir), join(buildDir, "prompts", dir), { recursive: true });
+for (const name of readdirSync(join(root, "src/prompts"))) {
+	if (name.endsWith(".md") && name !== "AGENTS.md") {
+		cpSync(join(root, "src/prompts", name), join(buildDir, "prompts", name));
+	}
 }
 
 const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);

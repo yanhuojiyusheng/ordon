@@ -243,8 +243,12 @@ export function compileIntoDir(targetDir, projectRoot, modulesDir) {
 		["--noEmit", "false", "--outDir", targetDir, "--declaration", "false", "--sourceMap", "false"],
 		{ cwd: projectRoot, stdio: "inherit" },
 	);
-	for (const dir of ["rules", "personas"]) {
-		cpSync(join(projectRoot, "src/prompts", dir), join(targetDir, "prompts", dir), { recursive: true });
+	const promptsSrc = join(projectRoot, "src/prompts");
+	const promptsDst = join(targetDir, "prompts");
+	for (const name of readdirSync(promptsSrc)) {
+		if (name.endsWith(".md") && name !== "AGENTS.md") {
+			cpSync(join(promptsSrc, name), join(promptsDst, name));
+		}
 	}
 	ensureNodeModulesLink(targetDir, modulesDir);
 }

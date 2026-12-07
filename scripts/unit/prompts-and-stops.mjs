@@ -15,9 +15,8 @@ import {
 	join,
 } from "node:path";
 import {
-	BOSS_RULES,
-	DEFAULT_BOSS_PERSONA,
-	DEFAULT_ROLE_PERSONAS,
+	BOSS_PROMPT,
+	ROLE_PROMPTS,
 	StewardRuntime,
 	assert,
 	buildBossPrompt,
@@ -34,24 +33,23 @@ import {
 	stewardPaths,
 } from "./lib/context.mjs";
 
-// ---------------------------------------------------------------- prompts：硬规则与性格分层
-await check("prompts：boss 硬规则与自定义 boss.md 人设分层叠加", () => {
+// ---------------------------------------------------------------- prompts：统一角色提示词与可选项目补充
+await check("prompts：boss 内置提示词合一，可选自定义 boss.md 仅作补充追加且不覆盖内置规则", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-boss-"));
 	const paths = stewardPaths(dir);
 	const baseline = buildBossPrompt(paths);
+	assert(baseline === BOSS_PROMPT, "无自定义 boss.md 时应直接返回统一内置 BOSS_PROMPT，不再额外拼默认性格段");
 	assert(baseline.includes("create_task") && baseline.includes("update_task") && baseline.includes("plan("), "默认 boss 提示应包含硬规则");
-	assert(baseline.includes(DEFAULT_BOSS_PERSONA), "无 boss.md 时应使用默认 boss 性格");
 
 	mkdirSync(paths.agents, { recursive: true });
 	writeFileSync(join(paths.agents, "boss.md"), "说话像老船长，简短果断。", "utf8");
 	const custom = buildBossPrompt(paths);
-	assert(custom.startsWith(BOSS_RULES), "自定义 boss.md 不能覆盖掉硬规则");
-	assert(custom.includes("说话像老船长，简短果断。"), "自定义 boss.md 应生效");
-	assert(!custom.includes(DEFAULT_BOSS_PERSONA), "自定义 boss.md 应替换默认性格层");
+	assert(custom.startsWith(BOSS_PROMPT), "自定义 boss.md 不能覆盖掉内置提示词");
+	assert(custom.includes("说话像老船长，简短果断。"), "自定义 boss.md 应作为补充生效");
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加且不重复", () => {
+await check("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name>.md 时追加补充且不重复", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-role-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
@@ -63,18 +61,19 @@ await check("prompts：成员按硬规则 -> 角色人设 -> 成员人设叠加�
 	const def = rolePrompt(team, team.members["w1"], paths);
 	const departmentLine = "你是「core」部门的成员。\n";
 	assert(def.startsWith(departmentLine), "成员提示词第一行应写明所属部门");
-	assert(def.includes("## 说话方式（硬要求）"), "应包含硬规则");
-	assert(def.includes(DEFAULT_ROLE_PERSONAS.worker), "无角色文件时应带默认角色性格");
+	assert(def.includes("## 说话方式（硬要求）"), "应包含成员共用纪律");
+	assert(def.includes(ROLE_PROMPTS.worker), "应包含统一的 worker 角色提示词");
+	assert(!def.includes("## 角色补充") && !def.includes("## 成员补充"), "无自定义文件时不应拼空补充段落");
 
 	mkdirSync(paths.agents, { recursive: true });
 	writeFileSync(join(paths.agents, "worker.md"), "偏爱小步提交和先写断言。", "utf8");
 	writeFileSync(join(paths.agents, "w1.md"), "擅长排查 TypeScript 类型与构建问题。", "utf8");
 
 	const layered = rolePrompt(team, team.members["w1"], paths);
-	assert(layered.startsWith(departmentLine), "自定义人设应排在部门身份之后");
-	assert(layered.includes("偏爱小步提交和先写断言。"), "应加载角色覆盖文件 worker.md");
-	assert(layered.includes("擅长排查 TypeScript 类型与构建问题。"), "应叠加成员专属文件 w1.md");
-	assert(!layered.includes(DEFAULT_ROLE_PERSONAS.worker), "worker.md 应替换默认 worker 性格");
+	assert(layered.startsWith(departmentLine), "自定义补充应排在部门身份之后");
+	assert(layered.includes(ROLE_PROMPTS.worker), "自定义角色补充不应覆盖内置角色提示词");
+	assert(layered.includes("偏爱小步提交和先写断言。"), "应追加角色补充文件 worker.md");
+	assert(layered.includes("擅长排查 TypeScript 类型与构建问题。"), "应追加成员补充文件 w1.md");
 
 	const sameName = rolePrompt(team, team.members["worker"], paths);
 	const matches = sameName.match(/偏爱小步提交和先写断言。/g) ?? [];
@@ -161,15 +160,15 @@ await check("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写�
 	assert(readFileSync(file, "utf8") === "再改一次的人设\n", "收紧权限后人设仍应能写回");
 	assert((statSync(file).mode & 0o777) === 0o600, `已存在的 0o600 人设写入后必须仍为 0o600，实际 ${(statSync(file).mode & 0o777).toString(8)}`);
 
-	// 人设文件变成目录/读取失败时必须回退默认，不能把每轮的提示词拼装整体打断。
+	// 补充文件变成目录/读取失败时必须优雅忽略并回退内置提示词，不能把每轮的提示词拼装整体打断。
 	const unreadableTeam = loadTeam(runtime.paths);
 	rmSync(file);
 	mkdirSync(file);
 	mkdirSync(join(runtime.paths.agents, "reviewer.md"));
 	mkdirSync(join(runtime.paths.agents, "boss.md"));
-	assert(buildBossPrompt(runtime.paths).includes(DEFAULT_BOSS_PERSONA), "boss.md 读取失败时应回退默认性格");
+	assert(buildBossPrompt(runtime.paths) === BOSS_PROMPT, "boss.md 读取失败时应回退内置 boss 提示词");
 	const fallback = rolePrompt(unreadableTeam, unreadableTeam.members["r1"], runtime.paths);
-	assert(fallback.includes(DEFAULT_ROLE_PERSONAS.reviewer), "角色/成员人设读取失败时应回退默认角色性格");
+	assert(fallback.includes(ROLE_PROMPTS.reviewer) && !fallback.includes("## 角色补充"), "角色/成员补充文件读取失败时应回退内置角色提示词");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

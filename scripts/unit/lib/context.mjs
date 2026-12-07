@@ -81,8 +81,8 @@ export const {
 export const { runStewardCommand } = await load("index.js");
 export const { upOf: upOfLike } = runtimeModule;
 export const { departmentBy: departmentByLike } = await load("team/department.js");
-export const { buildBossPrompt, BOSS_RULES, DEFAULT_BOSS_PERSONA } = await load("prompts/boss.js");
-export const { rolePrompt, DEFAULT_ROLE_PERSONAS } = await load("prompts/roles.js");
+export const { buildBossPrompt, BOSS_PROMPT, BOSS_CUSTOM_TEMPLATE } = await load("prompts/boss.js");
+export const { rolePrompt, ROLE_PROMPTS } = await load("prompts/roles.js");
 
 export const state = { failed: 0, passed: 0, skipped: 0 };
 /**

@@ -15,7 +15,7 @@ import {
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
-import { buildBossPrompt, DEFAULT_BOSS_PERSONA } from "../prompts/boss.js";
+import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
@@ -388,7 +388,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				ctx.ui.notify(`已存在 ${file}，没有覆盖`, "warning");
 				return;
 			}
-			writeFileSync(file, `${DEFAULT_BOSS_PERSONA}\n`, "utf8");
+			writeFileSync(file, `${BOSS_CUSTOM_TEMPLATE}\n`, "utf8");
 			ctx.ui.notify(`写入 ${file}`, "info");
 			return;
 		}
