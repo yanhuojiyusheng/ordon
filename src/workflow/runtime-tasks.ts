@@ -2317,12 +2317,18 @@ export class TaskController {
 			const candidates = [...tasks.values()].filter(
 				(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
 			);
-			candidates.sort((a, b) => {
-				const rankA = a.state === "active" ? 0 : 1;
-				const rankB = b.state === "active" ? 0 : 1;
-				return rankA - rankB || b.createdAt - a.createdAt;
-			});
-			parentId = candidates[0]?.taskId;
+			// 活跃优先于排队；只有唯一候选才允许静默挂载。多个候选无法判断真实意图，
+			// 必须让调用方显式指定 parentTaskId，避免“静默选最新”把子单挂到错误父单。
+			const activeCandidates = candidates.filter((rec) => rec.state === "active");
+			const queuedCandidates = candidates.filter((rec) => rec.state === "queued");
+			const pool = activeCandidates.length > 0 ? activeCandidates : queuedCandidates;
+			if (pool.length > 1) {
+				const stateLabel = activeCandidates.length > 0 ? "活跃" : "排队";
+				throw new Error(
+					`发现多个${stateLabel}父任务（${pool.map((rec) => rec.taskId).join("、")}），必须显式指定 parentTaskId 才能挂接子任务。`,
+				);
+			}
+			parentId = pool[0]?.taskId;
 		}
 
 		if (!parentId) return { rootTaskId: taskId };

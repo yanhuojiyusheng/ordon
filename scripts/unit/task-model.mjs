@@ -5415,6 +5415,90 @@ await check("task-model/task-tree-and-title：三级任务树自动继承、显�
 	}
 });
 
+await check("task-model/parent-default-ambiguity：多活跃父单必须显式指定，排队候选同样拒绝歧义且失败无副作用", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-parent-ambiguity-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		// 让父单保持 active，避免 runTask 立刻完成把第一条父单推进 pending_review。
+		rt.pool.runTask = async () => new Promise(() => {});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		try {
+			// 1) boss 入口：两条活跃根单并存时，省略 parentTaskId 必须拒绝而不是静默挂到最新一条。
+			const rootA = await rt.createTask("boss", "根目标 A");
+			const rootB = await rt.createTask("boss", "根目标 B");
+			const ledgerBeforeBoss = [...readTaskLedger(paths).keys()].sort().join("|");
+			const pendingBeforeBoss = rt.pending.size;
+			const worktreesBeforeBoss = rt.worktreeList().length;
+			let bossErr = "";
+			try {
+				await rt.createTask("w1", "歧义子单", "boss");
+			} catch (error) {
+				bossErr = error.message;
+			}
+			assert(/多个活跃父任务/.test(bossErr), `boss 多活跃根单应拒绝歧义，实际：${JSON.stringify(bossErr)}`);
+			assert(bossErr.includes(rootA.taskId) && bossErr.includes(rootB.taskId), `歧义报错应列出两个候选：${bossErr}`);
+			assert([...readTaskLedger(paths).keys()].sort().join("|") === ledgerBeforeBoss, "歧义拒绝不得写任务账本");
+			assert(rt.pending.size === pendingBeforeBoss, "歧义拒绝不得留下 pending 回合");
+			assert(rt.worktreeList().length === worktreesBeforeBoss, "歧义拒绝不得分配 worktree");
+
+			// 2) manager 入口：名下两条活跃父单并存时同样拒绝；显式指定后父链与下游结单门禁仍按指定父单生效。
+			const root = await rt.createTask("boss", "根目标 C");
+			const parentA = await rt.createTask("m_fix", "父单 A", "boss", undefined, { parentTaskId: root.taskId });
+			const parentB = await rt.createTask("m_fix", "父单 B", "boss", undefined, { parentTaskId: root.taskId });
+			const managerLedger = readTaskLedger(paths);
+			assert(
+				parentA.parentTaskId === root.taskId && parentB.parentTaskId === root.taskId &&
+					managerLedger.get(parentA.taskId)?.state === "active" && managerLedger.get(parentB.taskId)?.state === "active",
+				`应稳定构造两条活跃 manager 父单：${JSON.stringify({ parentA, parentB, stateA: managerLedger.get(parentA.taskId)?.state, stateB: managerLedger.get(parentB.taskId)?.state })}`,
+			);
+			const ledgerBeforeManager = [...readTaskLedger(paths).keys()].sort().join("|");
+			const pendingBeforeManager = rt.pending.size;
+			const worktreesBeforeManager = rt.worktreeList().length;
+			let managerErr = "";
+			try {
+				await rt.createTask("w1", "歧义子单", "m_fix");
+			} catch (error) {
+				managerErr = error.message;
+			}
+			assert(/多个活跃父任务/.test(managerErr), `manager 多活跃父单应拒绝歧义，实际：${JSON.stringify(managerErr)}`);
+			assert(managerErr.includes(parentA.taskId) && managerErr.includes(parentB.taskId), `歧义报错应列出两个候选：${managerErr}`);
+			assert([...readTaskLedger(paths).keys()].sort().join("|") === ledgerBeforeManager && rt.pending.size === pendingBeforeManager, "manager 歧义拒绝不得写账本或 pending");
+			assert(rt.worktreeList().length === worktreesBeforeManager, "manager 歧义拒绝不得分配 worktree");
+
+			const child = await rt.createTask("w1", "显式挂到父单 A", "m_fix", undefined, { parentTaskId: parentA.taskId });
+			assert(child.parentTaskId === parentA.taskId && child.rootTaskId === root.taskId, `显式父链应保持：${JSON.stringify(child)}`);
+			const blockedFinish = await rt.finishTask("boss", parentA.taskId, { outcome: "done" });
+			assert(!blockedFinish.ok && blockedFinish.message.includes(child.taskId), `指定父单仍须被未结子单卡住结单：${blockedFinish.message}`);
+
+			// 3) resolver 语义：活跃优先于排队；唯一候选自动挂载；无活跃时唯一排队回退；多个排队同样拒绝。
+			const row = (taskId, state, createdAt, target = "m_fix") => ({ taskId, target, state, createdAt, rootTaskId: taskId });
+			const lineage = (tasks, explicitParentId) => rt.tasks.resolveTaskLineage("child", "m_fix", false, explicitParentId, tasks);
+			assert(lineage(new Map()).rootTaskId === "child", "无候选时应把自身作为根单");
+			assert(lineage(new Map([["q1", row("q1", "queued", 1)]])).parentTaskId === "q1", "唯一排队父单应自动回退挂载");
+			assert(lineage(new Map([["a1", row("a1", "active", 1)], ["q1", row("q1", "queued", 2)]])).parentTaskId === "a1", "活跃父单应优先于更新的排队父单");
+			assert(lineage(new Map([["a1", row("a1", "active", 1)], ["a2", row("a2", "active", 2)]]), "a1").parentTaskId === "a1", "显式指定应越过活跃歧义按旧父链挂接");
+			await assertRejects(
+				async () => lineage(new Map([["a1", row("a1", "active", 1)], ["a2", row("a2", "active", 2)]])),
+				/多个活跃父任务/,
+				"两个活跃候选不得静默选最新（含旧父链模式）",
+			);
+			await assertRejects(
+				async () => lineage(new Map([["q1", row("q1", "queued", 1)], ["q2", row("q2", "queued", 2)]])),
+				/多个排队父任务/,
+				"没有活跃父单时多个排队候选也不得静默选最新",
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("task-model/member-parent-visibility：成员注入块先己后父只露 1 层标题，get_task 仅可查直属父任务且禁越级/跨兄弟", async () => {
 	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-parent-vis-"));
