@@ -128,7 +128,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 /steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
 /steward worktree merge <taskId> [--squash|--no-ff] [-m <标题>]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，嵌套部门主分支默认三路 --no-ff 保基线且拒绝 --squash），成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
-/steward worktree prune             # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支，不碰脏/未合入目录
+/steward worktree prune             # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史都保留）
 ```
 
 - **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并刷新 `.pi/steward/map.md` 代码骨架，新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `notes/<name>.md`（默认上限 8000 字，自动裁切最早条目）与 `facts.json` 统一进入成员的 `[STEWARD ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
@@ -141,6 +141,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 - **不静默覆盖**：手工建 worktree 时主目录有未提交改动就直接拒绝（不会替你 stash 或覆盖）；并行派活时允许主目录已有改动，每个 worktree 从 HEAD 切出，那些改动不会被带走。
 - **跨进程一致**：花名册、审批和交接的读写包在 `.pi/steward-locks/` 的状态锁里（`node:sqlite` 文件锁，进程退出由系统释放）。两个前台同时运行也不会互相覆盖审批终态或漏掉名字。清除状态时锁文件保留。
 - 同一成员的任务按顺序执行。等成员退出隔离目录后才能验收合并或丢弃。任务编号和基线随项目保存，重启后仍可查看。
+- **squash 验收后的收尾**：根主分支默认 squash，隔离分支的提交不是主分支祖先；自动清理（prune 与不带 force 的 drop）不会因为树内容相同就删掉这段独有历史。默认 squash 没有产生新提交（空提交、净零改动或此前已手工 squash）而分支仍有未合入提交时，merge 本身报成功但会保留工作树与分支，并提示改用 `strategy: "no-ff"` 保历史、确认废弃再 `drop` 并传 `force: true`；空分支与已是祖先的分支照常清理。交付物保留现场后移走文件可重试 merge，重试是否清理取决于那次合并结果（基线或分支状态变化后不保证成功）——文件相同不等于历史已合并。
 - 预览和自动验收会跳过 `.pi/steward/`、`.pi/steward-locks/` 和旧 `.steward/`。分支历史里已经提交过这些状态时，合并会暂停并保留工作树。
 - checkout 目录另有一把锁：前台派活时持共享锁，rack 拿到目录后自己再持一份，验收或丢弃要独占。前台被杀但 rack 还在跑时，另一个前台清不掉这个目录。
 - **冲突保留现场**：`merge` 冲突时不自动回滚，worktree、临时分支与目标目录里的冲突标记都留着（三路合并识别 `MERGE_HEAD` 并提示 `git merge --abort`，根主分支 `squash` 合并识别 `.git/SQUASH_MSG` 并提示 `git reset --merge`），`merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。

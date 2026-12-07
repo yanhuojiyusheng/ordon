@@ -1485,6 +1485,13 @@ export function mergeWorktree(
 	 * - `false` 只说明「这次没产生提交」，不能推断该分支历史已合入目标分支。
 	 */
 	newCommit?: boolean;
+	/**
+	 * 合并成功后隔离分支相对基线仍独有的提交数（`base..HEAD`）：
+	 * - `0`：该分支历史已在基线里（正常 no-ff、已是祖先、空分支）；
+	 * - `> 0`：还有独有提交——squash 不改变分支祖先关系，所以「零提交 squash」与「真实 squash」都会大于 0；
+	 * - `undefined`：缺可信基线或查询失败（未证实，调用方按保守处理）。
+	 */
+	unmergedCommits?: number;
 	reason?: string;
 	conflicting?: string[];
 	/** 被 `.gitignore` 挡住、没进入合并提交的交付物（不阻断合并，只决定是否保留现场）。 */
@@ -1580,6 +1587,9 @@ export function mergeWorktree(
 				return headBefore.ok ? headBefore.stdout.trim() : undefined;
 			})()
 		: undefined;
+	// 合并后隔离分支相对基线仍独有的提交数：给调用方区分「分支本来就是空的/已合入」与「还有空提交/净零改动这类独有历史」。
+	// squash 不会让分支提交成为基线祖先，因此必须在合并之后重新查，不能复用合并前的值。
+	const unmergedCommits = (): number | undefined => countAheadCommits(record.path, record, "HEAD");
 
 	if (effectiveStrategy === "squash") {
 		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${record.branch}`]);
@@ -1595,6 +1605,7 @@ export function mergeWorktree(
 					ok: true,
 					commit: sha.stdout || undefined,
 					newCommit: false,
+					unmergedCommits: unmergedCommits(),
 					ignored: ignored.files,
 					ignoredMore: ignored.more,
 					ignoredOk: ignored.ok,
@@ -1607,6 +1618,7 @@ export function mergeWorktree(
 					ok: true,
 					commit: sha.stdout || undefined,
 					newCommit: true,
+					unmergedCommits: unmergedCommits(),
 					ignored: ignored.files,
 					ignoredMore: ignored.more,
 					ignoredOk: ignored.ok,
@@ -1638,6 +1650,7 @@ export function mergeWorktree(
 			ok: true,
 			commit: sha.stdout || undefined,
 			newCommit,
+			unmergedCommits: unmergedCommits(),
 			ignored: ignored.files,
 			ignoredMore: ignored.more,
 			ignoredOk: ignored.ok,
@@ -2107,14 +2120,9 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		return { valid: true, reason: "存在未提交改动", exists: true, dirty: true, aheadCommits: ahead };
 	}
 	if (ahead > 0) {
-		const baseRef = record.base ? `refs/heads/${record.base}` : "";
-		const squashSynced =
-			Boolean(baseRef) &&
-			git(record.root, ["show-ref", "--verify", "--quiet", baseRef]).ok &&
-			git(record.path, ["diff", "--quiet", baseRef, "HEAD", "--", ...PROJECT_PATHS]).ok;
-		if (!squashSynced) {
-			return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
-		}
+		// `countAheadCommits` 已用 `base..HEAD` 证明这段历史不在基线里：直接保留，不再额外查祖先或 diff 树内容。
+		// 空提交、先加后删的净零改动与手工 squash 都可能让树完全一致而提交从未进入基线，越查越容易“证明”错事。
+		return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
 	}
 	const ignored = ignoredArtifacts(record.path);
 	if (shouldKeepWorktree(ignored)) {
