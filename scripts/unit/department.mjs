@@ -2071,7 +2071,11 @@ await check("scoped-board 工具与权限：部长读写本部门看板、上级
 			assert(!bossReadL1.isError && bossReadL1.content[0].text.includes("按期交付"), `boss 应能只读查看直属一级部门看板：${bossReadL1.content[0].text}`);
 
 			const bossWriteL1 = await bossBoardTool.execute("boss-w1", { department: "研发部", content: "越权覆盖" }, undefined, undefined, {});
-			assert(bossWriteL1.isError && bossWriteL1.content[0].text.includes("拒绝"), "boss 不应直接改写部门看板");
+			assert(bossWriteL1.isError, "boss 不应直接改写部门看板");
+			assert(
+				bossWriteL1.content[0].text.includes("不能同时传 content"),
+				`同时传 department 与 content 应直接报参数互斥，而不是「看板应由该部门部长维护」这种权限文案：${bossWriteL1.content[0].text}`,
+			);
 
 			const bossReadL2 = await bossBoardTool.execute("boss-r2", { department: "前端组" }, undefined, undefined, {});
 			assert(bossReadL2.isError && bossReadL2.content[0].text.includes("子部门"), `boss 不应越级查看在任二级子部门看板：${bossReadL2.content[0].text}`);
