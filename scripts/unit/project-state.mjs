@@ -1,11 +1,17 @@
 import {
+	execFileSync,
+	spawnSync,
+} from "node:child_process";
+import {
 	appendFileSync,
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -1909,24 +1915,25 @@ await check("ensureDirs：并发前台先写好黑板时，初始化空看板不
 	try {
 		const paths = stewardPaths(dir);
 		const board = boardFile(paths);
-		// 明确闸门：第二个前台先走生产写看板路径完整写入，再把第一个前台「读到还不存在」的检查钉死，
-		// 复现「先判定不存在、随后裸写空串」的竞态窗口。
+		// 明确闸门：第二个前台先走生产写看板路径完整写入，再把第一个前台的「三态判定」钉成「缺失」，
+		// 复现「先判缺失、`wx` 随后撞 EEXIST」的竞态窗口。钉的是初始化真正依赖的 lstat 判据，
+		// 而不是 existsSync——后者已不再是创建路径上的检查。
 		writeBoard(paths, "# 另一前台写好的黑板\n");
-		const originalExistsSync = fsDefault.existsSync;
+		const originalLstatSync = fsDefault.lstatSync;
 		let gated = 0;
-		fsDefault.existsSync = (target, ...rest) => {
-			if (String(target) === board) {
+		fsDefault.lstatSync = (target, ...rest) => {
+			if (String(target) === board && gated === 0) {
 				gated += 1;
-				return false;
+				return undefined;
 			}
-			return originalExistsSync(target, ...rest);
+			return originalLstatSync(target, ...rest);
 		};
 		syncBuiltinESMExports();
 		let warnings;
 		try {
 			warnings = ensureDirs(paths);
 		} finally {
-			fsDefault.existsSync = originalExistsSync;
+			fsDefault.lstatSync = originalLstatSync;
 			syncBuiltinESMExports();
 		}
 		assert(
@@ -1948,7 +1955,7 @@ await check("ensureDirs：并发前台先写好黑板时，初始化空看板不
 			chmodSync(paths.root, 0o700);
 		}
 		assert(readFileSync(board, "utf8") === "# 另一前台写好的黑板\n", "免写快路径不得改动已有看板");
-		assert(gated === 1, `空看板创建前应恰好命中一次存在检查，实际 ${gated}；看板路径 ${board}`);
+		assert(gated === 1, `空看板创建前应恰好命中一次三态判定，实际 ${gated}；看板路径 ${board}`);
 
 		// 原始初始化语义保留：全新状态目录仍建出空看板。
 		assert(ensureDirs(stewardPaths(fresh)).length === 0, "全新目录初始化不应有告警");
@@ -1957,5 +1964,148 @@ await check("ensureDirs：并发前台先写好黑板时，初始化空看板不
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(fresh, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：看板路径被目录占用时报明确路径与原因，不删除也不覆写", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-dir-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = paths.board;
+		mkdirSync(join(dir, ".pi/steward/board.md"), { recursive: true });
+		// 目录占位时 `existsSync` 判「已存在」，旧实现直接跳过创建，启动零告警、后续读写 EISDIR。
+		assert(existsSync(board), "目录占位时 existsSync 仍应为 true（旧实现因此静默跳过）");
+		const warnings = ensureDirs(paths);
+		assert(warnings.length === 1, `目录占位必须且只报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(board), `告警须带「共享黑板不可用」与真实路径：${warnings[0]}`);
+		assert(warnings[0].includes("目录"), `告警须说明是被目录占用：${warnings[0]}`);
+		assert(lstatSync(board).isDirectory(), "初始化不得删除或覆写占用路径的目录");
+		assert(readdirSync(board).length === 0, "占用目录内容不得被改动");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：看板路径是悬挂链接（POSIX）时报明确原因且不删不改链接", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-dangling-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = paths.board;
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		const missingTarget = join(dir, "no-such-board-target.md");
+		symlinkSync(missingTarget, board);
+		// POSIX 语义：悬挂链接本身存在（lstat 可见），但跟随链接的 existsSync/stat 报不存在——
+		// 旧实现在这里认为「没看板」，`wx` 撞 EEXIST 后被当作正常重复启动静默吞掉。
+		assert(lstatSync(board).isSymbolicLink(), "悬挂链接本身必须存在");
+		assert(!existsSync(board), "悬挂链接的 existsSync 应为 false（跟随目标失败）");
+		const warnings = ensureDirs(paths);
+		assert(warnings.length === 1, `悬挂链接必须且只报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(board), `告警须带路径：${warnings[0]}`);
+		assert(warnings[0].includes("悬挂") && warnings[0].includes("不存在"), `告警须说明是悬挂链接：${warnings[0]}`);
+		assert(lstatSync(board).isSymbolicLink(), "悬挂链接不得被删除或改写");
+		assert(readlinkSync(board) === missingTarget, `链接指向不得被改动：${readlinkSync(board)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：看板是指向普通文件的有效旧链接时保持兼容（免写零告警）", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-link-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = paths.board;
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		const real = join(dir, "real-board.md");
+		writeFileSync(real, "# 旧黑板\n", "utf8");
+		symlinkSync(real, board);
+		assert(ensureDirs(paths).length === 0, "指向普通文件的有效链接属正常已有看板，不得告警");
+		assert(lstatSync(board).isSymbolicLink(), "有效链接不得被替换成普通文件");
+		assert(readFileSync(real, "utf8") === "# 旧黑板\n", "有效链接目标内容不得被改动");
+		assert(readBoard(paths) === "# 旧黑板\n", "有效链接的看板正文必须可读回");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：三态判定之后坏占位才抢进来时，EEXIST 复判仍报明确原因", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { ensureDirs } = await load("team/team.js");
+	const { stewardPaths, boardFile } = await load("project/paths.js");
+	const fsDefault = (await import("node:fs")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-race-bad-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = boardFile(paths);
+		// 竞态：第一次判型看到「缺失」，随后目录占位在 `wx` 之前抢进同一路径（命中 EEXIST）。
+		const originalLstatSync = fsDefault.lstatSync;
+		let gated = 0;
+		fsDefault.lstatSync = (target, ...rest) => {
+			if (String(target) === board && gated === 0) {
+				gated += 1;
+				rmSync(board, { force: true });
+				mkdirSync(board, { recursive: true });
+				return undefined;
+			}
+			return originalLstatSync(target, ...rest);
+		};
+		syncBuiltinESMExports();
+		let warnings;
+		try {
+			warnings = ensureDirs(paths);
+		} finally {
+			fsDefault.lstatSync = originalLstatSync;
+			syncBuiltinESMExports();
+		}
+		assert(gated === 1, `竞态闸门应恰好命中一次判型，实际 ${gated}`);
+		assert(warnings.length === 1, `EEXIST 复判发现的坏占位必须报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(board) && warnings[0].includes("目录"), `告警须带路径与占用原因：${warnings[0]}`);
+		assert(lstatSync(board).isDirectory(), "复判只报不修：抢进来的目录不得被删除或覆写");
+	} finally {
+		fsDefault.lstatSync = (await import("node:fs")).default.lstatSync;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("readBoard／readDepartmentBoard：FIFO 占位在真实读入口不阻塞，初始化只告警不改占位", () => {
+	if (process.platform === "win32") {
+		skip("mkfifo 仅在 POSIX 可用");
+		return;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-fifo-"));
+	try {
+		const paths = stewardPaths(dir);
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		rmSync(paths.board, { force: true });
+		execFileSync("mkfifo", [paths.board]);
+		assert(lstatSync(paths.board).isFIFO(), "fixture 应为 FIFO 占位");
+		mkdirSync(paths.boards, { recursive: true });
+		const deptBoard = join(paths.boards, "docs.md");
+		execFileSync("mkfifo", [deptBoard]);
+		// 真子进程 + kill timeout：旧实现 readFileSync(FIFO) 会同步阻塞到有写端出现，把整个回合挂死。
+		const probe = join(dir, "read-probe.mjs");
+		writeFileSync(
+			probe,
+			`import { readBoard, readDepartmentBoard } from ${JSON.stringify(join(buildDir, "team/team.js"))};\n` +
+				`import { stewardPaths } from ${JSON.stringify(join(buildDir, "project/paths.js"))};\n` +
+				`const paths = stewardPaths(${JSON.stringify(dir)});\n` +
+				`process.stdout.write(JSON.stringify({ board: readBoard(paths), dept: readDepartmentBoard(paths, "docs") }));\n`,
+			"utf8",
+		);
+		const child = spawnSync(process.execPath, [probe], { timeout: 5000, killSignal: "SIGKILL", encoding: "utf8" });
+		assert(
+			child.error === undefined && child.status === 0,
+			`FIFO 上读看板不得阻塞被 kill：${child.error?.message ?? `status ${child.status}`} / ${child.stderr}`,
+		);
+		const out = JSON.parse(child.stdout);
+		assert(out.board === "", `根看板被 FIFO 占用时应返回空串，实际 ${JSON.stringify(out.board)}`);
+		assert(out.dept === "", `部门看板被 FIFO 占用时应返回空串，实际 ${JSON.stringify(out.dept)}`);
+		// 初始化：只报带路径与原因（特殊文件）的降级，FIFO 占位原样保留。
+		const warnings = ensureDirs(paths);
+		assert(warnings.length === 1, `FIFO 占位必须且只报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(paths.board) && warnings[0].includes("特殊文件"), `告警须带路径与原因：${warnings[0]}`);
+		assert(lstatSync(paths.board).isFIFO(), "初始化不得删除或改写 FIFO 占位");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
@@ -14,6 +14,40 @@ export class TeamError extends Error {
 		super(`${message} (${path})`);
 		this.name = "TeamError";
 		this.path = path;
+	}
+}
+
+/** 共享黑板路径的三态：缺失 / 可用的普通文件（含指向普通文件的旧软链）/ 异常占位。 */
+type BoardPathState = { kind: "missing" } | { kind: "file" } | { kind: "abnormal"; reason: string };
+
+/**
+ * 共享黑板路径的体检：一次 `lstat` 给出「缺失 / 有效 / 异常」三态判定。
+ *
+ * 判断依据就是初始化那条 `wx` 创建所依赖的口径，不能先 `existsSync` 再判型：两次检查之间出现坏占位
+ * （目录/悬挂链接/管道）时，`existsSync=true` 会把异常当成「已有看板」静默放过。除普通文件外一律只报不修：
+ * 删掉或覆写用户放在这个路径上的目录、链接不是初始化该做的事。
+ */
+function inspectBoardPath(file: string): BoardPathState {
+	try {
+		const entry = lstatSync(file, { throwIfNoEntry: false });
+		if (!entry) return { kind: "missing" };
+		if (entry.isSymbolicLink()) {
+			// 旧黑板可能是软链：能落到普通文件就算正常看板；悬挂/指向非普通文件的链接点名告警，不删不改。
+			const target = statSync(file, { throwIfNoEntry: false });
+			if (!target) {
+				return { kind: "abnormal", reason: "共享黑板是指向不存在目标的悬挂符号链接，不会自动删除或改写，请手工修复链接或目标文件" };
+			}
+			return target.isFile() ? { kind: "file" } : { kind: "abnormal", reason: "共享黑板的符号链接指向的不是普通文件" };
+		}
+		if (entry.isFile()) return { kind: "file" };
+		return {
+			kind: "abnormal",
+			reason: entry.isDirectory()
+				? "共享黑板路径被目录占用，不是普通文件（不会自动删除该目录）"
+				: "共享黑板路径被特殊文件（管道/设备/套接字等）占用，不是普通文件",
+		};
+	} catch (error) {
+		return { kind: "abnormal", reason: `无法检查共享黑板路径（${(error as Error).message}）` };
 	}
 }
 
@@ -50,12 +84,26 @@ export function ensureDirs(paths: StewardPaths): string[] {
 	// 存在检查只是「已有看板免写」的快路径，不是正确性凭据：另一个前台完全可能在我们读到
 	// 「还不存在」之后、落盘之前就写好黑板，裸 `w` 会把它的内容清空。空文件没有半写可见问题，
 	// 所以用 `wx` 独占创建即可——后到者撞 EEXIST 直接让路，属正常重复启动，不产生告警。
-	if (!existsSync(boardFile(paths))) {
+	// 判型只看一次 `lstat` 的三态结果（不再叠 `existsSync`，否则两次检查之间出现的坏占位会被漏掉）；
+	// 异常占位只报不修，异常内容 / 路径 / 原因都在告警里写清楚。
+	const board = boardFile(paths);
+	const state = inspectBoardPath(board);
+	if (state.kind === "abnormal") {
+		warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${state.reason}）`);
+	} else if (state.kind === "missing") {
 		try {
-			writeFileSync(boardFile(paths), "", { flag: "wx" });
+			writeFileSync(board, "", { flag: "wx" });
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-				warnings.push(`共享黑板不可用：${boardFile(paths)}（受影响功能已降级：${(error as Error).message}）`);
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST") {
+				// 检查之后别人刚好占了路径：按同一判据复判——普通文件让路（正常重复启动，零告警）；
+				// 目录/悬挂链接/管道等异常占位必须报出来。
+				const raced = inspectBoardPath(board);
+				if (raced.kind === "abnormal") {
+					warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${raced.reason}）`);
+				}
+			} else {
+				warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${(error as Error).message}）`);
 			}
 		}
 	}
@@ -970,13 +1018,30 @@ export function teamAt(root: string): { paths: StewardPaths; team: Team } {
 	return { paths, team: loadTeam(paths) };
 }
 
-/** 读共享黑板；不存在时返回空串。 */
-export function readBoard(paths: StewardPaths): string {
+/**
+ * 读普通文件正文；路径被目录/特殊文件（FIFO、设备、套接字）占用时返回 `undefined`。
+ *
+ * 不能直接 `readFileSync(path)`：FIFO 上没有写端时会同步阻塞到有写端出现（看板每轮都读，能把整个回合挂死），
+ * 目录则招 EISDIR 被 catch 吞成空串。改为自己打开：POSIX 用带 `O_NONBLOCK` 的只读 open 拿 fd（FIFO 也立即返回），
+ * 再 `fstat` 实际打开的描述符判普通文件——判型与读取看的是同一个 inode，不给「检查后被换掉」留窗口；
+ * Windows 无 FIFO 且 `O_NONBLOCK` 不适用，直接普通打开。
+ */
+function readTextIfRegularFile(file: string): string | undefined {
+	let fd: number | undefined;
 	try {
-		return readFileSync(boardFile(paths), "utf8");
+		fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		if (!fstatSync(fd).isFile()) return undefined;
+		return readFileSync(fd, "utf8");
 	} catch {
-		return "";
+		return undefined;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
 	}
+}
+
+/** 读共享黑板；不存在或路径被非普通文件占用时返回空串。 */
+export function readBoard(paths: StewardPaths): string {
+	return readTextIfRegularFile(boardFile(paths)) ?? "";
 }
 
 /** 写共享黑板（boss 用）。 */
@@ -987,15 +1052,11 @@ export function writeBoard(paths: StewardPaths, content: string): string {
 	return file;
 }
 
-/** 读部门级看板；不存在或部门名为空时返回空串。 */
+/** 读部门级看板；不存在、部门名为空或路径被非普通文件占用时返回空串。 */
 export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): string {
 	const name = department.trim();
 	if (!name) return "";
-	try {
-		return readFileSync(departmentBoardFile(paths, name), "utf8");
-	} catch {
-		return "";
-	}
+	return readTextIfRegularFile(departmentBoardFile(paths, name)) ?? "";
 }
 
 /** 原子写入部门级看板（对应部门部长用）。 */

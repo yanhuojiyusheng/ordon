@@ -1,6 +1,8 @@
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
+	mkdirSync,
 	readFileSync,
 	readdirSync,
 	rmSync,
@@ -942,5 +944,27 @@ await check("startup-dirs：status/reports 被普通文件占用时构造期通�
 		assert(throwing.members().length === 0, "回调抛错时团队读取仍须可用");
 	} finally {
 		throwing.stop();
+	}
+});
+
+await check("startup-dirs：根看板被目录占用时构造期报明确路径与原因，启动照旧可用", () => {
+	const { dir, paths } = freshProject("startup-board-dir-");
+	// 先把初始化建好的空看板换成目录占位，模拟用户/别的东西把路径占错。
+	rmSync(paths.board, { force: true });
+	mkdirSync(paths.board, { recursive: true });
+	const warned = [];
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => warned.push(message) });
+	try {
+		assert(warned.length === 1, `看板被目录占用必须报一条降级：${JSON.stringify(warned)}`);
+		assert(
+			warned[0].includes("共享黑板不可用") && warned[0].includes(paths.board) && warned[0].includes("目录"),
+			`告警须同时带「共享黑板不可用」、真实路径与占用原因：${warned[0]}`,
+		);
+		// 只降级：目录被占不影响启动与团队读取，占用目录本身也不得被清理。
+		assert(rt.paths.root === paths.root, "看板降级时构造仍须完成");
+		assert(rt.members().length === 0, "看板降级时团队读取仍须可用");
+		assert(lstatSync(paths.board).isDirectory(), "初始化不得删除或覆写占用看板路径的目录");
+	} finally {
+		rt.stop();
 	}
 });
