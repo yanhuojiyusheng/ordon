@@ -309,10 +309,17 @@ function legacyBrokenMessage(paths: StewardPaths, reason: string): string {
 	return `旧任务账本 assigned-tasks.json 读不出来（${reason}），已保留原文件、不参与合并；主账本 tasks.json 照常加载：${paths.assignedTasks}`;
 }
 
-function legacyUnmergedMessage(paths: StewardPaths, invalid: readonly string[], unmerged: readonly string[]): string {
+function legacyUnmergedMessage(
+	paths: StewardPaths,
+	invalid: readonly string[],
+	unmerged: readonly string[],
+	unproven: readonly string[] = [],
+): string {
 	const parts: string[] = [];
 	if (invalid.length > 0) parts.push(`${invalid.length} 条记录非法（${invalid.join("；")}）`);
 	if (unmerged.length > 0) parts.push(`${unmerged.length} 条记录未进入主账本（${unmerged.join("、")}）`);
+	// 非法行与无凭据孤儿经常同存于同一份旧包：两类问题必须并进同一条诊断，别让「没有迁移证据」被非法行分支吞掉。
+	if (unproven.length > 0) parts.push(`${unproven.length} 条记录没有迁移证据（${unproven.join("、")}）：已补回可见但未记入已迁移名单`);
 	return `旧任务账本 assigned-tasks.json 未能完整合并（${parts.join("；")}），已保留原文件待人工确认：${paths.assignedTasks}`;
 }
 
@@ -538,7 +545,12 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 			if (unverified.has(rec.taskId)) continue;
 			migrated.add(rec.taskId);
 		}
-		if (legacy.invalid.length > 0) options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, []));
+		if (legacy.invalid.length > 0) {
+			// 混合旧包（非法行 + 无凭据孤儿）只报一条诊断，但两类问题都得点名：
+			// 否则用户看到「记录非法」就修，修好再读才发现「已丢失修复依据/未盖章」的孤儿，白跑一轮。
+			const unproven = legacy.records.map((rec) => rec.taskId).filter((taskId) => unverified.has(taskId));
+			options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, [], unproven));
+		}
 	} else if (legacy.status === "broken") {
 		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
 	}
@@ -605,12 +617,13 @@ export function writeTaskLedger(
 		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
 		return;
 	}
+	// 无凭据孤儿不被证明迁入：旧包字节是它们唯一的修复依据，一律保留（名单不盖章、头不扩写）。
+	// 与非法行同时先算出来，两类问题一起并进同一条诊断（否则非法行分支 return 会把「没有迁移证据」吞掉）。
+	const unproven = legacy.records.map((rec) => rec.taskId).filter((taskId) => unverified.has(taskId));
 	if (legacy.invalid.length > 0) {
-		options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, []));
+		options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, [], unproven));
 		return;
 	}
-	// 无凭据孤儿不被证明迁入：旧包字节是它们唯一的修复依据，一律保留（名单不盖章、头不扩写）。
-	const unproven = legacy.records.map((rec) => rec.taskId).filter((taskId) => unverified.has(taskId));
 	if (unproven.length > 0) {
 		options.onLegacyFault?.(legacyUnverifiedMessage(paths, unproven));
 		return;
