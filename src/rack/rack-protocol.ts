@@ -456,7 +456,9 @@ function userTurnText(message: Record<string, unknown>): string {
  *   `user` 消息，则跳到对应那条 `user` 轮，避免张冠李戴；
  * - 若该任务区间内最后一条 `assistant` 消息以 `stopReason === "error"` 结束（例如上游流中断
  *   `upstream_stream_interrupted`），透传 `errorMessage`（或兜底文案）为 `error`，避免被伪装成
- *   `status: "unknown"` / `(无正文输出)`。
+ *   `status: "unknown"` / `(无正文输出)`；
+ * - 非空正文找不到原文一致的 `user` 轮（会话被压缩重建、模板展开改写正文、投递被清队等）时，
+ *   不借用邻近未跟踪区间的答复，回空正文并保持游标，后续正文匹配的任务仍能准确对齐。
  */
 export function sliceInflightAnswers(
 	messages: ReadonlyArray<Record<string, unknown>>,
@@ -467,12 +469,23 @@ export function sliceInflightAnswers(
 	const out: SlicedPromptAnswer[] = [];
 	for (const [id, job] of jobs) {
 		while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
-		if (job.text && cursor < messages.length && userTurnText(messages[cursor]!) !== job.text) {
-			for (let probe = cursor + 1; probe < messages.length; probe += 1) {
-				if (isUserTurn(messages[probe]!) && userTurnText(messages[probe]!) === job.text) {
-					cursor = probe;
-					break;
+		if (job.text) {
+			let matched = cursor < messages.length && userTurnText(messages[cursor]!) === job.text;
+			if (!matched) {
+				for (let probe = cursor + 1; probe < messages.length; probe += 1) {
+					if (isUserTurn(messages[probe]!) && userTurnText(messages[probe]!) === job.text) {
+						cursor = probe;
+						matched = true;
+						break;
+					}
 				}
+			}
+			if (!matched) {
+				// 已追踪的任务在会话里找不到它自己那条 user 轮（压缩重建历史、模板展开改写正文、
+				// 投递被清队等）：绝不能把旁边未跟踪通知的答复当成它的结果（张冠李戴），
+				// 如实回空；cursor 原地不动，后续真正匹配的任务仍能准确对齐。
+				out.push({ id, text: "" });
+				continue;
 			}
 		}
 		const start = cursor + 1;

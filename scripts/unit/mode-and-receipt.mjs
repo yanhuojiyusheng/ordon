@@ -4312,6 +4312,42 @@ await check("rack 结算切片：助手 stopReason=error 透传真实 error（�
 	];
 	const [r4] = sliceInflightAnswers(interleavedMessages, [["p4", { text: "[task from boss] 执行 6c65ff", from: 0 }]]);
 	assert(r4?.error === undefined && r4?.text === "6c65ff 已完成", `应跳过未跟踪通知并切出目标任务答复：${JSON.stringify(r4)}`);
+
+	// 5) 已追踪但会话里没有对应 user 轮（压缩重建历史/模板展开改写正文/投递前被清队）：
+	//    不得把旁边未跟踪通知的答复当成该任务的结果；cursor 不前进，后续仍能准确对齐。
+	const unmatchedMessages = [
+		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+		{ role: "user", content: [{ type: "text", text: "[task from boss] 执行 bbbb" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "bbbb 已完成" }] },
+	];
+	const [lost, kept] = sliceInflightAnswers(unmatchedMessages, [
+		["lost", { text: "[task from boss] 执行 aaaa", from: 0 }],
+		["kept", { text: "[task from boss] 执行 bbbb", from: 2 }],
+	]);
+	assert(lost?.text === "" && lost?.error === undefined, `未匹配的任务不得借用他人答复：${JSON.stringify(lost)}`);
+	assert(kept?.error === undefined && kept?.text === "bbbb 已完成", `未匹配之后的任务仍需准确归属：${JSON.stringify(kept)}`);
+
+	// 6) 正式空文本 sentinel（wait-settled 登记的任务）没有可匹配正文，维持既有区间语义。
+	const sentinelMessages = [
+		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+	];
+	const [s1] = sliceInflightAnswers(sentinelMessages, [["wait1", { text: "", from: 0 }]]);
+	assert(s1?.error === undefined && s1?.text === "收到旧任务结单通知", `空文本 sentinel 不应按未匹配处理：${JSON.stringify(s1)}`);
+
+	// 7) 相同文本的连续任务：各自切各自的区间，不能因为文本相同就串段。
+	const repeatedMessages = [
+		{ role: "user", content: [{ type: "text", text: "复跑" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第一次结果" }] },
+		{ role: "user", content: [{ type: "text", text: "复跑" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第二次结果" }] },
+	];
+	const [k1, k2] = sliceInflightAnswers(repeatedMessages, [
+		["k1", { text: "复跑", from: 0 }],
+		["k2", { text: "复跑", from: 2 }],
+	]);
+	assert(k1?.text === "第一次结果" && k2?.text === "第二次结果", `相同文本的连续任务应各自归位：${JSON.stringify([k1, k2])}`);
 });
 
 await check("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _startRun 引发 already processing；异常后门控不死锁", async () => {
