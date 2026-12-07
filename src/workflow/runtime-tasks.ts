@@ -3922,7 +3922,11 @@ export class TaskController {
 				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
 				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
-				if (!reported) rec.lastReportText = timeoutDetail ? `失败：${error}；${timeoutDetail}` : `失败：${error}`;
+				// 失败正文也会写进账本（tasks.json）永久落盘：上游 reason 可能带着未脱敏 headline，幂等再盖一遍。
+				if (!reported)
+					rec.lastReportText = timeoutDetail
+						? `失败：${redactCommandSecrets(error)}；${timeoutDetail}`
+						: `失败：${redactCommandSecrets(error)}`;
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);
 				markDirty();

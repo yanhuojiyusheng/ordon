@@ -318,7 +318,9 @@ export function renderReport(input: {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
 	// `## Result` 只放正文：正式交付过正文的失败保留交付物，诊断挪进既有 `## Warnings` 段；
 	// 纯失败（没交过正文）保持旧的 `error:` 单段形态，超时失败附一行脱敏现场。
-	const failedBody = input.outcome.error ?? input.error ?? "unknown failure";
+	// 失败结算的报错原样属于「宿主侧口传」：`failAll(reason)` 里可能夹着未脱敏的 stderr headline，
+	// 这里再盖一遍（幂等）：报告是永久落盘面，凭据值必须换掉，真实错误原因与栈帧不动。
+	const failedBody = redactCommandSecrets(input.outcome.error ?? input.error ?? "unknown failure");
 	const timeoutDetail = input.outcome.status === "failed" && input.outcome.timeoutContext
 		? formatTimeoutDiagnostic(input.outcome.timeoutContext)
 		: undefined;

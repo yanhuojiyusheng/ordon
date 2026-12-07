@@ -968,3 +968,17 @@ await check("startup-dirs：根看板被目录占用时构造期报明确路径�
 		rt.stop();
 	}
 });
+
+await check("M13：失败回合 reportMd 的 error 段落盘前必须脱敏（幂等），真实原因与栈保留", () => {
+	const { renderReport } = runtimeModule;
+	const bearer = "ghp_abcdefghij1234567890";
+	const err = `upstream failed: Authorization: Bearer ${bearer}\n    at fetchUpstream (/srv/app/x.ts:12)`;
+	const base = { taskId: "t-redact", member: "w1", task: "调上游", startedAt: 1_000, finishedAt: 2_000, sessionFile: "/tmp/x.jsonl", selfEdits: 0 };
+	const md = renderReport({ ...base, reply: "", error: err, outcome: { status: "failed", text: "", error: err } });
+	assert(!md.includes(bearer), `报告 error 段不得带原文凭据：${md}`);
+	assert(md.includes("[REDACTED]"), `凭据位置应留脱敏标记：${md}`);
+	assert(md.includes("upstream failed") && md.includes("at fetchUpstream (/srv/app/x.ts:12)"), `真实原因与栈必须原样保留：${md}`);
+	// 幂等：已脱敏文本再过一遍不得二次变形。
+	const twice = renderReport({ ...base, reply: "", error: md.match(/error: .*$/m)?.[0] ?? err, outcome: { status: "failed", text: "", error: md.match(/error: .*$/m)?.[0] ?? err } });
+	assert(twice.includes("[REDACTED]") && !twice.includes("[[REDACTED]]"), `二次脱敏应保持原样：${twice}`);
+});

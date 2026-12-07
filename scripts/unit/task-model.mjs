@@ -13,6 +13,7 @@ import {
 	buildDir,
 	check,
 	ensureDirs,
+	freshProject,
 	handoverModule,
 	hireMembers,
 	hostModule,
@@ -525,6 +526,29 @@ await check("task-model/fallback：成员未调 report(done) 结束回合时自�
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/redact：失败回合的 lastReportText 落盘前必须脱敏（幂等），真实原因保留", async () => {
+	const { dir } = freshProject("tm-fail-redact");
+	buildSampleTeam(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const bearer = "ghp_abcdefghij1234567890";
+	// 失败结局的 error 从宿主侧一路流向账本：这里直接把未脱敏报错喂给执行管道，验证落盘兜底。
+	rt.pool.runTask = async () => ({ status: "failed", text: "", error: `上游 401: Authorization: Bearer ${bearer}` });
+	rt.pool.insert = async () => "";
+	try {
+		const task = await rt.createTask("w1", "调上游失败");
+		await rt.settlePending(3000);
+		const { readTaskLedger } = await load("workflow/task-store.js");
+		const row = readTaskLedger(stewardPaths(dir)).get(task.taskId);
+		const last = row?.lastReportText ?? "";
+		assert(last.includes("[REDACTED]"), `失败正文应留脱敏标记：${last}`);
+		assert(!last.includes(bearer), `失败正文不得带原文凭据：${last}`);
+		assert(last.includes("上游 401"), `真实错误原因必须保留：${last}`);
+		assert(row?.state === "pending_review", `失败终局仍应进 pending_review：${row?.state}`);
+	} finally {
+		rt.stop();
 	}
 });
 
