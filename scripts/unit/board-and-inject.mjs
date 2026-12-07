@@ -1279,6 +1279,50 @@ await check("指标：纯文本成本视图在只有历史任务指标时仍展�
 	assert(detailText.includes("最近任务") && detailText.includes("t-orphan") && detailText.includes("350 tok"), `detail 应输出任务明细与 token：${detailText}`);
 });
 
+await check("指标：合计包含已离队成员的历史任务成本", async () => {
+	const { renderCostReport } = await load("workflow/metrics.js");
+	const base = {
+		version: 1,
+		member: "w1",
+		codename: "阿岩",
+		role: "worker",
+		department: "docs",
+		status: "done",
+		startedAt: 1000,
+		finishedAt: 3000,
+		durationMs: 2000,
+		usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 },
+		cost: 0.015,
+		worktree: false,
+		retries: 0,
+	};
+	const departed = {
+		...base,
+		version: 1,
+		taskId: "t-departed",
+		member: "w9",
+		codename: "阿九",
+		department: "",
+		usage: { input: 100, output: 50, cacheRead: 200, cacheWrite: 0, total: 350 },
+		cost: 0.01,
+	};
+	const lines = renderCostReport({
+		boss: { usage: { input: 500, output: 200, cacheRead: 1500, cacheWrite: 0, total: 2200 }, cost: 0.03 },
+		members: [{
+			who: "阿岩(w1)",
+			name: "w1",
+			role: "worker",
+			tokens: 1100,
+			cost: 0.015,
+			usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 },
+		}],
+		metrics: [{ ...base, taskId: "t-current" }, departed],
+		detail: true,
+	});
+	const total = lines.find((line) => line.includes("合计")) ?? "";
+	assert(total.includes("3650 tok") && total.includes("$0.0550"), `合计应包含离队成员历史成本：${JSON.stringify(lines)}`);
+});
+
 await check("用量：前台多会话交替同步只补各自增量，回访旧会话与重载不重复累计", async () => {
 	const { StewardRuntime, freshProject } = await import("./lib/context.mjs");
 	const { readFileSync, writeFileSync, rmSync } = await import("node:fs");

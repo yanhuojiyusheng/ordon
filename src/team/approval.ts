@@ -137,10 +137,9 @@ export function reconcileApproval(paths: StewardPaths, config: StewardConfig): H
 				const member = team.members[entry.name];
 				if (!member) return false;
 				if (request.version === 1) return member.hireRequestId === request.id;
-				// 旧版本用原名单与该批入职时间对账。
-				return member.codename === (entry.codename?.trim() || entry.name)
-					&& member.role === entry.role && member.department === entry.department
-					&& Date.parse(member.hiredAt) >= request.requestedAt;
+				// 旧版本没有批次 ID；姓名 + 入职时间是与本批的唯一稳定证据。
+				// codename/role/部门在入册后本来就可能调整，不能再拿它们判「没入册」而永久卡住申请。
+				return Date.parse(member.hiredAt) >= request.requestedAt;
 			});
 			if (admitted) {
 				// 恢复批准时按这批入册前的名单复核，排除本批成员。
