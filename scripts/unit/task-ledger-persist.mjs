@@ -7582,10 +7582,13 @@ await check("task-ledger-persist/update-task-cross-process：锁外合并不得�
 		} catch (error) {
 			failure = error;
 		} finally {
-			await new Promise((resolve) => {
-				child.once("exit", resolve);
-				child.kill("SIGKILL");
-			});
+			// 子进程可能早就退出了：先看 exitCode/signalCode，否则事后挂的 exit 监听永远等不到（用例超时）。
+			if (child.exitCode === null && child.signalCode === null) {
+				await new Promise((resolve) => {
+					child.once("exit", resolve);
+					child.kill("SIGKILL");
+				});
+			}
 			await rt.stopAndWait();
 			rt.stop();
 		}
@@ -9816,5 +9819,103 @@ await check(
 			await stopSnapshotFront(front);
 		}
 		assert(existsSync(fixture.paths.assignedTasks), "盲区路径不得删除旧包");
+	},
+);
+
+await check(
+	"task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.mutate 插入 8 行、父进程同时读改自己的行，盘上三条前缀全在、无覆盖写、无复活",
+	async () => {
+		const fixture = freshProject("cross-process-mutate");
+		buildTeam(fixture);
+		const paths = fixture.paths;
+		const baseId = "t-base";
+		const store = new TaskStore(paths);
+		store.mutate((tasks, markDirty) => {
+			tasks.set(baseId, {
+				taskId: baseId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "父进程的基线工单",
+				state: "active",
+				createdAt: 1000,
+			});
+			markDirty();
+		});
+		const probe = `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [buildDir, root, prefix, count, doneFile] = process.argv.slice(2);
+const mod = (p) => import(pathToFileURL(join(buildDir, p)).href);
+const { stewardPaths } = await mod("project/paths.js");
+const { TaskStore } = await mod("workflow/task-store.js");
+const store = new TaskStore(stewardPaths(root));
+store.load();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+for (let i = 0; i < Number(count); i += 1) {
+	const id = prefix + "-" + i;
+	let applied = false;
+	// 每次只抢一次锁（timeoutMs: 0），失败就随机退避再抢：同步等锁在多方争抢时会活锁，卡死整条用例。
+	for (let attempt = 0; attempt < 400 && !applied; attempt += 1) {
+		const res = store.mutate((tasks, markDirty) => {
+			tasks.set(id, { taskId: id, target: "w1", assigner: "boss", assignerLabel: "boss", text: id + " 的活", state: "active", createdAt: 1000 + i });
+			markDirty();
+		}, { retry: { attempts: 1, intervalMs: 0 } });
+		if (res.applied === true) applied = true;
+		else await sleep(1 + Math.floor(Math.random() * 4));
+	}
+	if (!applied) {
+		writeFileSync(doneFile, "unapplied");
+		process.exit(3);
+	}
+}
+writeFileSync(doneFile, "done");
+process.exit(0);
+`;
+		const probePath = join(fixture.dir, "child-mutate.mjs");
+		writeFileSync(probePath, probe, "utf8");
+		const prefixes = ["p1", "p2", "p3"];
+		const count = 8;
+		const doneFiles = prefixes.map((prefix) => join(fixture.dir, `done-${prefix}`));
+		// exit 必须在 spawn 当场就挂上：子进程可能在前面的父进程轮次里就跑完，事后再 listen 会永远等不到。
+		const children = prefixes.map((prefix, index) => {
+			const child = spawn(process.execPath, [probePath, buildDir, fixture.dir, prefix, String(count), doneFiles[index]], {
+				stdio: "ignore",
+			});
+			const exit =
+				child.exitCode !== null
+					? Promise.resolve(child.exitCode)
+					: new Promise((resolve) => {
+							child.once("exit", (code, signal) => resolve(code ?? `signal:${signal}`));
+							child.once("error", (error) => resolve(`error:${error.message}`));
+						});
+			return { child, exit };
+		});
+		// 父进程在同窗口里反复读改写自己那一行：每次都必须基于锁内最新盘面，不能覆盖子进程刚插入的行。
+		for (let round = 0; round < 12; round += 1) {
+			store.mutate((tasks, markDirty) => {
+				const rec = tasks.get(baseId);
+				if (rec) rec.title = `父进程第 ${round} 轮`;
+				markDirty();
+			});
+			await new Promise((resolve) => setTimeout(resolve, 3));
+		}
+		// 子进程必须在上限内退出：拿不到锁就重试，卡死会把整个域拖到用例超时。
+		const exits = await Promise.race([
+			Promise.all(children.map((entry) => entry.exit)),
+			new Promise((resolve) => setTimeout(() => resolve("timeout"), 40_000)),
+		]);
+		if (exits === "timeout") {
+			for (const entry of children) entry.child.kill("SIGKILL");
+			assert(false, "子进程 40s 内未退出（锁重试卡死或子进程泄漏）");
+		}
+		assert(exits.every((code) => code === 0), `子进程必须全部成功退出：${JSON.stringify(exits)}`);
+		const final = readTaskLedger(paths);
+		for (const prefix of prefixes) {
+			const rows = [...final.keys()].filter((taskId) => taskId.startsWith(`${prefix}-`));
+			assert(rows.length === count, `子进程 ${prefix} 的 ${count} 行必须一行不丢：${JSON.stringify(rows)}`);
+		}
+		assert(final.has(baseId), "父进程那一行不得被子进程覆盖掉");
+		assert(final.size === count * prefixes.length + 1, `盘上只能有 ${count * prefixes.length + 1} 行：${final.size}`);
 	},
 );
