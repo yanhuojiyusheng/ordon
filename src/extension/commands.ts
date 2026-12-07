@@ -748,26 +748,45 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 	let taskId: string | undefined;
 	let strategy: "squash" | "no-ff" | undefined;
 	let message: string | undefined;
+	const setStrategy = (next: "squash" | "no-ff"): string | undefined => {
+		// 两个旗标同时出现时以前是「后写的静默胜出」：用户以为拿到了三路合并，实际可能被压成单条。
+		if (strategy && strategy !== next) return "--squash 与 --no-ff 只能二选一，不能同时指定（请去掉一个）";
+		strategy = next;
+		return undefined;
+	};
+	// 旗标token（含 `--message=` 形式）：`-m` 后面跟着它们说明提交说明缺失，不能被当成消息文本。
+	const isOptionToken = (value: string): boolean =>
+		value === "--squash" || value === "--no-ff" || value === "-m" || value === "--message" || value.startsWith("--message=");
 	for (let i = 0; i < args.length; i += 1) {
 		const token = args[i]!;
 		if (token === "--squash") {
-			strategy = "squash";
+			const conflict = setStrategy("squash");
+			if (conflict) return { error: conflict };
 			continue;
 		}
 		if (token === "--no-ff") {
-			strategy = "no-ff";
+			const conflict = setStrategy("no-ff");
+			if (conflict) return { error: conflict };
 			continue;
 		}
 		if (token === "-m" || token === "--message") {
-			const msgTokens: string[] = [];
-			while (i + 1 < args.length && args[i + 1] !== "--squash" && args[i + 1] !== "--no-ff") {
-				i += 1;
-				msgTokens.push(args[i]!);
+			// `-m` 只吃紧跟的一个参数（含被引号括起来的多词消息）：以前它一路吞到下一个旗标，
+			// 把 `-m msg t-xxx` 的 taskId 也吞成了提交说明，任务编号随之丢失。
+			const first = args[i + 1];
+			if (first === undefined || isOptionToken(first)) {
+				return { error: "-m / --message 需要提供提交说明（多词消息请用引号括起来）" };
 			}
-			const joined = stripMatchingQuotes(msgTokens.join(" "));
-			if (!joined) {
-				return { error: "-m / --message 需要提供非空提交说明" };
+			let raw = args[++i]!;
+			const quote = raw.startsWith('"') ? '"' : raw.startsWith("'") ? "'" : undefined;
+			if (quote) {
+				while (!(raw.length >= 2 && raw.endsWith(quote))) {
+					const piece = args[i + 1];
+					if (piece === undefined || isOptionToken(piece)) return { error: `-m / --message 的引号未闭合：${raw}` };
+					raw += ` ${args[++i]!}`;
+				}
 			}
+			const joined = stripMatchingQuotes(raw);
+			if (!joined) return { error: "-m / --message 需要提供非空提交说明" };
 			message = joined;
 			continue;
 		}
@@ -780,9 +799,10 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 		if (token.startsWith("-")) {
 			return { error: `不认识的合并选项：${token}（支持 --squash、--no-ff、-m <提交说明>）` };
 		}
-		if (!taskId) {
-			taskId = token;
+		if (taskId) {
+			return { error: `merge 一次只能处理一个任务编号（收到 ${taskId} 与 ${token}）：多词提交说明请用引号括起来（-m "..."）` };
 		}
+		taskId = token;
 	}
 	return {
 		...(taskId ? { taskId } : {}),
@@ -879,7 +899,12 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		return;
 	}
 	if (!taskId) {
-		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune", "warning");
+		ctx.ui.notify(
+			action === "merge"
+				? '用法：/steward worktree merge <taskId> [--squash|--no-ff] [-m "提交说明"]（只写 -m 说明时仍需任务编号）'
+				: "用法：/steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
+			"warning",
+		);
 		return;
 	}
 	if (action === "show") {

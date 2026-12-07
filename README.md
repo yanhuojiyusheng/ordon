@@ -126,7 +126,7 @@ worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
   ↓ 两人各自完成后，回执带 [worktree] 路径，boss 可直接调 worktree 工具或手动命令验收
 worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, message? })  # boss 审 diff 并本地合并（根主分支默认 squash 线性单提交，嵌套部门主分支默认 no-ff 且拒绝 squash）、丢弃或清理失效 worktree（不主动 push）
 /steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
-/steward worktree merge <taskId> [--squash|--no-ff] [-m <标题>]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，嵌套部门主分支默认三路 --no-ff 保基线且拒绝 --squash），成功后清理隔离现场
+/steward worktree merge <taskId> [--squash|--no-ff] [-m "<标题>"]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，嵌套部门主分支默认三路 --no-ff 保基线且拒绝 --squash），多词说明需加引号、双策略旗标互斥，成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 /steward worktree prune             # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史都保留）
 ```

@@ -1636,6 +1636,85 @@ await check("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，s
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () => {
+	const { parseWorktreeMergeArgs } = await load("extension/commands.js");
+	// 旧码 `-m` 一路吞到下一个旗标：`-m msg t-xxx` 的 taskId 被吞进提交说明，合并目标丢失。
+	const before = parseWorktreeMergeArgs(["-m", "msg", "t-123"]);
+	assert(before.taskId === "t-123", `-m 后面的任务编号必须归位 taskId，实际 ${JSON.stringify(before)}`);
+	assert(before.message === "msg", `-m 只吃紧跟的一个词，实际 ${JSON.stringify(before)}`);
+	const quoted = parseWorktreeMergeArgs(["-m", '"fix lock"', "t-123"]);
+	assert(quoted.taskId === "t-123" && quoted.message === "fix lock", `引号多词消息后仍要认出 taskId：${JSON.stringify(quoted)}`);
+	const reordered = parseWorktreeMergeArgs(["t-123", "--no-ff", "-m", '"fix(lock): 修复锁重入"']);
+	assert(reordered.taskId === "t-123" && reordered.strategy === "no-ff" && reordered.message === "fix(lock): 修复锁重入", `taskId 在前/引号消息应保持解析：${JSON.stringify(reordered)}`);
+	const missingMsg = parseWorktreeMergeArgs(["-m", "--squash", "t-123"]);
+	assert(missingMsg.error?.includes("需要提供提交说明"), `-m 紧邻旗标应报缺消息：${JSON.stringify(missingMsg)}`);
+	const extra = parseWorktreeMergeArgs(["-m", "msg", "t-123", "extra"]);
+	assert(extra.error?.includes("只能处理一个任务编号"), `多余裸词不能静默丢弃：${JSON.stringify(extra)}`);
+	const unclosed = parseWorktreeMergeArgs(["-m", '"fix', "--squash", "t-123"]);
+	assert(unclosed.error?.includes("引号未闭合"), `未闭合引号不能被当成消息吞掉旗标：${JSON.stringify(unclosed)}`);
+
+	// 端到端：`merge -m msg t-xxx` 必须进入确认并把 taskId 传给 settle，而不是只回用法。
+	const notices = [];
+	const confirms = [];
+	const settles = [];
+	const deps = {
+		ctx: {
+			cwd: root,
+			ui: {
+				notify: (msg, level) => notices.push({ msg, level }),
+				confirm: async (title, body) => {
+					confirms.push({ title, body });
+					return true;
+				},
+			},
+		},
+		runtime: {
+			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+			settleWorktree: async (taskId, action, options) => {
+				settles.push({ taskId, action, options });
+				return { ok: true, message: "ok" };
+			},
+		},
+	};
+	await runStewardCommand('worktree merge -m "fix lock" t-123', deps);
+	assert(confirms.length === 1 && settles.length === 1, `-m 在前仍应进入确认与合并：${JSON.stringify({ notices, confirms, settles })}`);
+	assert(settles[0].taskId === "t-123" && settles[0].options?.message === "fix lock", `taskId 与消息都要传到运行时：${JSON.stringify(settles[0])}`);
+});
+
+await check("命令：worktree merge 双策略旗标冲突给出可读拒绝而不是静默选择", async () => {
+	const { parseWorktreeMergeArgs } = await load("extension/commands.js");
+	// 旧码后写的静默胜出（用户以为拿到三路合并，实际可能被压成单条），新码整条拒绝。
+	for (const order of [["--squash", "--no-ff"], ["--no-ff", "--squash"]]) {
+		const conflict = parseWorktreeMergeArgs(["t-123", ...order]);
+		assert(conflict.error?.includes("二选一") && !conflict.strategy, `${order.join("/")} 应拒绝：${JSON.stringify(conflict)}`);
+	}
+	const notices = [];
+	const confirms = [];
+	const settles = [];
+	const deps = {
+		ctx: {
+			cwd: root,
+			ui: {
+				notify: (msg, level) => notices.push({ msg, level }),
+				confirm: async (title, body) => {
+					confirms.push({ title, body });
+					return true;
+				},
+			},
+		},
+		runtime: {
+			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+			settleWorktree: async (taskId, action, options) => {
+				settles.push({ taskId, action, options });
+				return { ok: true, message: "ok" };
+			},
+		},
+	};
+	await runStewardCommand("worktree merge t-123 --squash --no-ff", deps);
+	assert(confirms.length === 0 && settles.length === 0, `双旗标冲突不得弹确认或合并：${JSON.stringify({ confirms, settles })}`);
+	assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("二选一"), `双旗标应给可读拒绝：${JSON.stringify(notices.at(-1))}`);
+});
+
 await check("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认文案区分根/嵌套默认策略", async () => {
 	const notices = [];
 	const confirms = [];
