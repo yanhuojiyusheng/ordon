@@ -2946,6 +2946,10 @@ export class TaskController {
 	}
 
 	resumeTasks(interrupted?: readonly ReloadTask[]): number {
+		// 崩溃恢复：只写过 `worktreeClaim`、没有 `run` 的行没有可重投的 session 快照，
+		// 但认领会永久挡住 prune/merge/drop。这里在恢复入口先安全释放孤儿认领；
+		// handoff 里仍在内存中的任务必须保留，只有真正无人接管的 claim-only 行才清。
+		this.releaseOrphanedWorktreeClaims(interrupted);
 		const { sessionId } = this.host.options;
 		if (interrupted ? !interrupted.length : !sessionId || !readTasks(this.host.paths).some((t) => t.sessionId === sessionId)) {
 			return 0;
@@ -2981,6 +2985,28 @@ export class TaskController {
 			resumed += this.resumeOne(taskId, resumingPending, reportFile(this.host.paths, taskId));
 		}
 		return resumed;
+	}
+
+	/** 释放没有 `run` 的孤儿 `worktreeClaim`；仍在 handoff/pending 里的任务必须保留。 */
+	private releaseOrphanedWorktreeClaims(interrupted?: readonly ReloadTask[]): void {
+		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
+		for (const taskId of this.host.pending.keys()) keep.add(taskId);
+		// 先无锁扫一遍：没有候选时不写账本，避免恢复入口凭空多出一次写盘失败告警。
+		if (![...readTaskLedger(this.host.paths).values()].some((rec) => rec.worktreeClaim && !rec.run && !keep.has(rec.taskId))) return;
+		try {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				let changed = false;
+				for (const rec of tasks.values()) {
+					if (!rec.worktreeClaim || rec.run || keep.has(rec.taskId)) continue;
+					clearTaskRun(rec);
+					markDirty();
+					changed = true;
+				}
+				return changed;
+			});
+		} catch (error) {
+			this.host.onWarning(`清理无主 worktree 认领失败，保留现场供下次恢复：${(error as Error).message}`);
+		}
 	}
 
 	/** 恢复一条中断的工单：返回是否真的排上了回合（写盘失败/已撤回一律计为未恢复）。 */
