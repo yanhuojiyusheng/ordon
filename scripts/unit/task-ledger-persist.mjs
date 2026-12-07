@@ -7403,3 +7403,100 @@ await check(
 		}
 	},
 );
+
+// ---------------------------------------------------------------- F. 管理侧回执：写盘成功后才发，失败不静默
+
+await check(
+	"task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已保存」，insert 抛错不静默吞、告警并落部门交接簿，成功后回执才携带新契约",
+	async () => {
+		const fixture = freshProject("ledger-reply-order");
+		buildTeam(fixture);
+		const taskId = "t-20261207150000-reply-order";
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "m_fix",
+				assignerLabel: "m_fix",
+				text: "原任务：保持回执顺序",
+				state: "active",
+				reportPath: reportFile(fixture.paths, taskId),
+				createdAt: 1,
+			},
+		]);
+		const warnings = [];
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-reply-order",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		stubPool(rt);
+		const inserts = [];
+		let goalAtInsert;
+		rt.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			goalAtInsert = rt.assignedTasks.get(taskId)?.text;
+			return "";
+		};
+		try {
+			const manager = rt.team.members.m_fix;
+			const actor = { name: "m_fix", generation: manager.generation ?? 1 };
+			const event = (goal) => ({
+				kind: "update_task",
+				generation: actor.generation,
+				taskId,
+				goal,
+			});
+			// 旧实现先发成功回执、后写盘（或写盘失败也只吞掉）；这里让账本真写坏，回执不得声称已保存。
+			const repair = breakLedgerWrite(fixture.paths);
+			await rt.delivery.handleMemberUpdateTask(actor, event("写盘失败的新目标"));
+			assert(inserts.length === 1, `写盘失败仍应回一条失败回执，实际 ${inserts.length}`);
+			assert(
+				inserts[0].text.includes("修改任务失败") && !inserts[0].text.includes("已保存到任务账本"),
+				`写盘失败的回执必须说失败、不能说已保存：${inserts[0].text}`,
+			);
+			assert(
+				readTaskLedger(fixture.paths).get(taskId)?.text.includes("原任务：保持回执顺序"),
+				"写盘失败时账本正文不得被改",
+			);
+			repair();
+			inserts.length = 0;
+			goalAtInsert = undefined;
+			await rt.delivery.handleMemberUpdateTask(actor, event("写盘成功的新目标"));
+			assert(
+				readTaskLedger(fixture.paths).get(taskId)?.text.includes("写盘成功的新目标"),
+				"成功路径必须先把新契约写进账本",
+			);
+			const receipt = inserts.find((item) => item.text.includes("契约已保存到任务账本"));
+			assert(receipt, `成功回执必须发出：${JSON.stringify(inserts)}`);
+			assert(
+				goalAtInsert?.includes("写盘成功的新目标"),
+				`回执发送时账本必须已是新契约（写盘后发）：${goalAtInsert}`,
+			);
+			// 插入失败：旧实现 `.catch(() => {})` 会吞掉且无落盘；现在必须告警并转部门交接簿。
+			const { readHandover } = await load("workflow/handover.js");
+			rt.pool.insert = async () => {
+				throw new Error("rack 已断开");
+			};
+			await rt.delivery.replyToManager(actor, "回执：任务已保存");
+			assert(
+				warnings.some((message) => message.includes("回执投递失败") && message.includes("rack 已断开")),
+				`insert 抛错必须留下可诊断告警：${JSON.stringify(warnings)}`,
+			);
+			const handover = readHandover(fixture.paths, "修复部");
+			assert(
+				handover.some(
+					(item) =>
+						item.kind === "receipt" &&
+						item.to === "m_fix" &&
+						item.text.includes("回执：任务已保存"),
+				),
+				`insert 失败的回执必须落部门交接簿：${JSON.stringify(handover)}`,
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);

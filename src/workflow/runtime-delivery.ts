@@ -1332,7 +1332,38 @@ export class DeliveryController {
 
 	async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
 		const member = this.host.reload().members[actor.name];
-		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation || this.host.pausedTarget(actor.name)) return;
-		await this.host.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
+		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation) return;
+		const payload = messageFrom("steward", text);
+		// 暂停中的成员不直投（会把它从暂停态唤醒）；但不能像旧实现那样直接 return 丢掉回执：
+		// 先落部门交接簿，恢复后由 replayHandovers 原样回放。
+		if (this.host.pausedTarget(member.name)) {
+			const saved = this.persistManagerReceipt(member, payload, true);
+			if (!saved) {
+				this.host.onWarning(`回执投递失败（${member.codename}）：成员处于暂停态且无部门交接簿可兜底，回执未落盘`);
+			}
+			return;
+		}
+		try {
+			await this.host.pool.insert(member.name, payload);
+		} catch (error) {
+			// `pool.insert` 失败不能静默吞掉：回执正文与错误原因都留痕，并尝试转交接簿，
+			// 让进程重启后仍能由 replayHandovers 送到收件人。
+			const saved = this.persistManagerReceipt(member, payload, false);
+			this.host.onWarning(
+				`回执投递失败（${member.codename}）：${(error as Error).message}${saved ? "；已保存到部门交接簿，重启后回放" : "；无部门交接簿可兜底，回执未落盘"}`,
+			);
+		}
+	}
+
+	/** 把管理侧回执落到部门交接簿；返回是否真的找到可落盘的部门。 */
+	private persistManagerReceipt(member: Member, payload: string, silent: boolean): boolean {
+		const department = member.department;
+		if (!department) return false;
+		this.host.queueHandover(
+			department,
+			{ kind: "receipt", from: "steward", to: member.name, text: payload },
+			{ silent },
+		);
+		return true;
 	}
 }
