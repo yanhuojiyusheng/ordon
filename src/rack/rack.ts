@@ -65,7 +65,12 @@ import {
 	stabilizeMemberSystemPromptOptions,
 	stripSystemCwdSections,
 } from "./member-cwd.ts";
-import { actingVacantDeptsOf, loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
+import {
+	actingVacantDeptsOf,
+	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
+	readDiskTaskLedger,
+	readMemberTasksFromDisk,
+} from "./member-tasks.ts";
 import {
 	checkMemberWait,
 	checkReadOnlyRoleToolCall,
@@ -892,7 +897,15 @@ async function openMemberSession(
 		(request) => {
 			const entry = requireSession(name);
 			if (entry.stopping) throw new Error(`${name} 正在停活`);
-			const diskTasks = loadDiskTaskRecords(stewardRoot) ?? [];
+			// 账本读不出来就不放行 wait：待等子单存不存在根本不可核，静默按空表会让成员漏等、上级误以为没人。
+			const disk = readDiskTaskLedger(stewardRoot);
+			if (!disk.ok) {
+				return {
+					skipped: true,
+					reason: `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${disk.reason}）：${disk.path}，待等子单无法核对，请修复账本后重试。`,
+				};
+			}
+			const diskTasks = disk.tasks;
 			const actingDepts = role === "manager" ? actingVacantDeptsOf(stewardRoot, name, role) : new Set<string>();
 			const delegatedTasks =
 				role === "manager"
@@ -932,12 +945,21 @@ async function openMemberSession(
 			return undefined;
 		},
 		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
-		() =>
-			(loadDiskTaskRecords(stewardRoot) ?? []).flatMap((r) =>
+		() => {
+			// `plan` 绑单与 `report(done)` 自动绑单都靠这份清单：账本读不出来就不静默回空表，
+			// 直接抛可辨认错误，避免「绑到了错单」或「以为没活可干」。
+			const disk = readDiskTaskLedger(stewardRoot);
+			if (!disk.ok) {
+				throw new Error(
+					`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${disk.reason}）：${disk.path}，无法核对可更新工单，请修复账本后重试。`,
+				);
+			}
+			return disk.tasks.flatMap((r) =>
 				r.target === name && typeof r.taskId === "string" && r.taskId
 					? [{ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) }]
 					: [],
-			),
+			);
+		},
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),
 	);

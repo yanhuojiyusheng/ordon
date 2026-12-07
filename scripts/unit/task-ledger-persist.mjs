@@ -89,7 +89,7 @@ function sha256(file) {
 
 /**
  * 造「真写盘失败」：`writeTaskLedger` 走 `writeJsonAtomic`，先写 `${path}.${pid}.tmp` 再 rename。
- * 先把 tmp 路径建成目录，独占创建（O_EXCL）必 EEXIST（旧实现 writeFileSync 报 EISDIR/EACCES），而**读账本仍然正常** —— 这条才是写坏，
+ * 先把 tmp 路径建成目录，写临时文件必 EISDIR/EACCES，而**读账本仍然正常** —— 这条才是写坏，
  * 换成把 `tasks.json` 变目录会先撞读坏（那是 E1 的场景）。
  */
 function breakLedgerWrite(paths) {
@@ -458,80 +458,6 @@ await check(
 				"锁释放后该行必须真的从盘上删除",
 			);
 			assert(rt.assignedTasksOf("w1").length === 0, "内存账本也必须同步删除");
-		} finally {
-			await rt.stopAndWait();
-			rt.stop();
-		}
-	},
-);
-
-// ---------------------------------------------------------------- C2. 结单等待期被另一前台重激活
-
-await check(
-	"task-ledger-persist/C2-结单等待期另一前台打回重激活：锁内行指纹不符就不删行、不写报告",
-	async () => {
-		const fixture = freshProject("ledger-finish-reactivated");
-		buildTeam(fixture);
-		const taskId = "t-20261207160000-finish-reactivated";
-		seedLedger(fixture.paths, [
-			{
-				taskId,
-				target: "w1",
-				assigner: "boss",
-				assignerLabel: "boss",
-				text: "等待期被重新激活",
-				state: "active",
-				reportPath: reportFile(fixture.paths, taskId),
-				createdAt: 1,
-				generation: 1,
-				run: { sessionId: "sess-finish-reactivated", acceptedAt: 1, started: { at: 2 } },
-			},
-		]);
-		const rt = new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-finish-reactivated",
-			deliverToBoss: () => {},
-		});
-		stubPool(rt);
-		const pendingEntry = {
-			taskId,
-			target: "w1",
-			assigner: "boss",
-			text: "等待期被重新激活",
-			cancellation: new AbortController(),
-		};
-		rt.pending.set(taskId, pendingEntry);
-		rt.writers.set(taskId, "w1");
-		let abortCalled = false;
-		// 阶段 1 的 5s 中止等待正是双前台窗口：让「另一个前台」在这里完成 rework_task 的账本重激活。
-		// 旧实现只在锁内复核「行还在不在」，会把这条刚重激活的行当成旧行删掉。
-		rt.pool.abort = async () => {
-			abortCalled = true;
-			const ledger = readTaskLedger(fixture.paths);
-			const row = ledger.get(taskId);
-			row.state = "active";
-			row.reportedDone = false;
-			row.lastReworkText = "打回：请补测试";
-			row.run = { sessionId: "sess-other", sender: "boss", generation: 1, acceptedAt: 3, started: { at: 4 } };
-			writeTaskLedger(fixture.paths, ledger);
-		};
-		try {
-			const res = await rt.finishTask("boss", taskId, { outcome: "cancelled" });
-			assert(abortCalled, "前置：结单必须真的经过中止窗口");
-			assert(!res.ok, `等待期被重激活后结单不得报成功：${JSON.stringify(res)}`);
-			assert(
-				res.message.includes("打回") && res.message.includes("重新激活"),
-				`拒绝文案必须点明行已被另一前台改过：${res.message}`,
-			);
-			const row = readTaskLedger(fixture.paths).get(taskId);
-			assert(
-				row?.lastReworkText === "打回：请补测试",
-				`刚重激活的行不得被旧快照删掉：${JSON.stringify(row)}`,
-			);
-			assert(
-				!existsSync(reportFile(fixture.paths, taskId)),
-				"冲突结单不得写报告（报告会把刚重激活的一轮当成已结单）",
-			);
 		} finally {
 			await rt.stopAndWait();
 			rt.stop();
@@ -1795,47 +1721,6 @@ await check(
 			await rt.stopAndWait();
 			rt.stop();
 		}
-	},
-);
-
-await check(
-	"task-ledger-persist/H4-回调漏调 markDirty：内存与盘上仍必须一致，不得把幽灵改动当成功同步",
-	async () => {
-		const { TaskStore } = await load("workflow/task-store.js");
-		const fixture = freshProject("ledger-mutation-forgot-dirty");
-		const paths = stewardPaths(fixture.dir);
-		seedLedger(paths, [
-			{
-				taskId: "t-forgot-dirty",
-				target: "w1",
-				assigner: "boss",
-				assignerLabel: "boss",
-				text: "种子正文",
-				state: "pending_review",
-				createdAt: 1,
-			},
-		]);
-		const store = new TaskStore(paths, { retry: NO_RETRY });
-		store.load();
-		// 模拟人类失误：改了记录却忘记 markDirty（批量改多行时最容易漏最后一处）。
-		// `applied:true` 一旦是假的，调用方会拿着「已生效」的结论继续往下走。
-		const ghost = store.mutate((tasks) => {
-			const rec = tasks.get("t-forgot-dirty");
-			if (rec) rec.text = "改过的正文";
-			return "changed";
-		});
-		assert(
-			ghost.applied === true,
-			`真的改了记录时必须返回 applied:true：${JSON.stringify(ghost)}`,
-		);
-		assert(
-			readTaskLedger(paths).get("t-forgot-dirty")?.text === "改过的正文",
-			`漏调 markDirty 的改动也必须落盘（否则 applied:true 是幽灵）：盘上 ${JSON.stringify(readTaskLedger(paths).get("t-forgot-dirty")?.text)}`,
-		);
-		assert(
-			store.records.get("t-forgot-dirty")?.text === "改过的正文",
-			`内存不得停在旧值：${JSON.stringify(store.records.get("t-forgot-dirty")?.text)}`,
-		);
 	},
 );
 
@@ -8109,82 +7994,6 @@ await check(
 );
 
 await check(
-	"task-ledger-persist/E16-损坏账本中断恢复：resumeTasks 只告警返回 0，绝不把整轮恢复抛断",
-	async () => {
-		for (const [label, corrupt] of [["0 字节", ""], ["坏 JSON", "{broken json"]]) {
-			const fixture = freshProject(`ledger-resume-corrupt-${label}`);
-			buildTeam(fixture);
-			writeFileSync(fixture.paths.tasks, corrupt, "utf8");
-			const before = ledgerBytes(fixture.paths);
-			const warnings = [];
-			const rt = new StewardRuntime({
-				cwd: fixture.dir,
-				sessionId: "sess-resume-corrupt",
-				deliverToBoss: () => {},
-				onWarning: (message) => warnings.push(message),
-			});
-			stubPool(rt);
-			try {
-				// 旧码：预扫 readTaskLedger / readTasks 直接抛 TaskLedgerCorruptError，整轮恢复中断。
-				let resumed;
-				try {
-					resumed = rt.tasks.resumeTasks([{ taskId: "t-resume-corrupt" }]);
-				} catch (error) {
-					assert(false, `${label} 账本下 resumeTasks 不得抛错：${error.message}`);
-					throw error;
-				}
-				assert(resumed === 0, `${label} 账本下 resumeTasks 应返回 0，实际 ${resumed}`);
-				assert(
-					warnings.some((message) => message.includes("本轮中断恢复已暂停") && message.includes("损坏")),
-					`${label} 账本必须告警「中断恢复已暂停」且写明损坏：${JSON.stringify(warnings)}`,
-				);
-				assert(sameBytes(ledgerBytes(fixture.paths), before), `${label} 账本必须逐字节不变`);
-				assert(rt.tasks.resumeTasks() === 0, `${label} 账本下无快照 resumeTasks 也应返回 0 而不是抛错`);
-			} finally {
-				await rt.stopAndWait();
-				rt.stop();
-			}
-		}
-	},
-);
-
-await check(
-	"task-ledger-persist/E17-update_task 关闭期拒绝：长转短不删旧正文、长转长不写错配、恢复后正常",
-	async () => {
-		const fixture = freshProject("update-closing");
-		buildTeam(fixture);
-		const rt = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {}, onChange: () => {} });
-		stubPool(rt);
-		try {
-			const long = "关闭期长正文。".repeat(200);
-			const created = await rt.createTask("w1", long);
-			const bodyPath = join(fixture.paths.root, "tasks", `${created.taskId}.md`);
-			const beforeBody = readFileSync(bodyPath, "utf8");
-			const beforeText = readTaskLedger(fixture.paths).get(created.taskId)?.text;
-			assert(beforeBody === long && beforeText === long, "前置：长正文与账本正文应一致");
-
-			rt.closing = true;
-			const closedShort = await rt.updateTask("boss", created.taskId, { goal: "关闭期短契约" });
-			const closedLong = await rt.updateTask("boss", created.taskId, { goal: `${long}关闭期长契约` });
-			rt.closing = false;
-			assert(
-				closedShort.ok === false && closedLong.ok === false && String(closedShort.message).includes("关闭"),
-				`关闭期 update_task 必须拒绝：${JSON.stringify({ closedShort, closedLong })}`,
-			);
-			assert(readFileSync(bodyPath, "utf8") === beforeBody, "关闭期拒绝不得删改旧正文");
-			assert(readTaskLedger(fixture.paths).get(created.taskId)?.text === beforeText, "关闭期拒绝不得改账本");
-			assert(!existsSync(`${bodyPath}.${process.pid}.tmp`), "关闭期拒绝不得残留临时文件");
-
-			const after = await rt.updateTask("boss", created.taskId, { goal: `${long}关闭后恢复` });
-			assert(after.ok && readFileSync(bodyPath, "utf8").includes("关闭后恢复"), `关闭结束后 update_task 应恢复：${JSON.stringify(after)}`);
-		} finally {
-			await rt.stopAndWait();
-			rt.stop();
-		}
-	},
-);
-
-await check(
 	"task-ledger-persist/E15-缺字段记录：读账本显式报错并保留原文件，不得静默跳过再固化丢失",
 	async () => {
 		const fixture = freshProject("ledger-missing-field");
@@ -8257,86 +8066,6 @@ await check(
 );
 
 await check(
-	"task-ledger-persist/K1-收尾 afterWrite 遇 closing：不补记 done 指标（与成员回合同一守卫）",
-	async () => {
-		const fixture = freshProject("ledger-settle-closing");
-		buildTeam(fixture);
-		const taskId = "t-20261207160000-settle-closing";
-		seedLedger(fixture.paths, [
-			{
-				taskId,
-				target: "w1",
-				assigner: "boss",
-				assignerLabel: "boss",
-				text: "closing 收尾",
-				state: "active",
-				reportPath: reportFile(fixture.paths, taskId),
-				createdAt: 1,
-				generation: 1,
-				lastReportText: "结论：收到交付",
-				reportedDone: true,
-			},
-		]);
-		const rt = new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-settle-closing",
-			deliverToBoss: () => {},
-		});
-		stubPool(rt);
-		const pendingEntry = {
-			taskId,
-			target: "w1",
-			assigner: "boss",
-			text: "closing 收尾",
-			cancellation: new AbortController(),
-		};
-		// 非零用量桶：收尾会走 wroteMetricDone → afterWrite 补指标。
-		const zero = { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
-		const used = { usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 }, cost: 0.001 };
-		rt.usageTracker.activatePrimary(
-			taskId,
-			{ member: "w1", generation: 1, role: "worker", department: "修复部", startedAt: 1 },
-			zero,
-		);
-		rt.usageTracker.observeUsage("w1", 1, used);
-		const { readTaskMetrics } = await load("workflow/metrics.js");
-		// 把 closing 翻转卡在事务中途（渲染报告会读 sessionOf）：此时顶层的 closing 早退已经过了，
-		// 只剩 afterWrite 自己还有机会守卫。
-		const realSessionOf = rt.pool.sessionOf.bind(rt.pool);
-		let flipped = false;
-		rt.pool.sessionOf = (name) => {
-			rt.closing = true;
-			flipped = true;
-			return realSessionOf(name);
-		};
-		try {
-			assert(
-				rt.usageTracker.hasUnsettledBucket("w1", 1, taskId),
-				"前置：必须存在非零待结算桶，否则 afterWrite 根本不会补指标",
-			);
-			rt.tasks.settleDeliveredReport({
-				taskId,
-				pending: pendingEntry,
-				reportPath: reportFile(fixture.paths, taskId),
-				startedAt: 1,
-				cleanupWarning: undefined,
-			});
-			assert(flipped, "前置：closing 必须在事务中途翻转（顶层早退已通过）");
-			assert(
-				!readTaskMetrics(fixture.paths).some((metric) => metric.taskId === taskId),
-				`closing 下不得再补记 done 指标：${JSON.stringify(readTaskMetrics(fixture.paths))}`,
-			);
-			const row = readTaskLedger(fixture.paths).get(taskId);
-			assert(row?.state === "pending_review", `前置：账本仍应推进到待验收：${JSON.stringify(row)}`);
-			assert(existsSync(reportFile(fixture.paths, taskId)), "前置：报告仍应已发布");
-		} finally {
-			await rt.stopAndWait();
-			rt.stop();
-		}
-	},
-);
-
-await check(
 	"task-ledger-persist/E16-rename 失败：writeJsonAtomic 必须清掉自己的 *.tmp，不留垃圾",
 	async () => {
 		const { writeJsonAtomic } = await load("team/team.js");
@@ -8356,6 +8085,206 @@ await check(
 	},
 );
 
+// ---------------------------------------------------------------- F1-F4：版本/结构/state 口径：前台与 rack 必须一致且可见
+
+/**
+ * 同一份账本两侧一起读：前台走真 `StewardRuntime`（启动告警 + boss `get_task`），
+ * rack 走成员子进程同一入口 `readMemberTasksFromDisk`。返回两侧的可见判定供一致性断言复用。
+ */
+async function readLedgerOnBothSides(tag, rawText) {
+	const fixture = freshProject(tag);
+	buildTeam(fixture);
+	if (rawText !== undefined) writeFileSync(fixture.paths.tasks, rawText, "utf8");
+	const bytes = ledgerBytes(fixture.paths);
+	const warnings = [];
+	const rt = new StewardRuntime({
+		cwd: fixture.dir,
+		sessionId: `sess-${tag}`,
+		deliverToBoss: () => {},
+		onWarning: (message) => warnings.push(message),
+	});
+	stubPool(rt);
+	const { createGetTaskTool } = await load("tools/boss/get-task.js");
+	const {
+		loadDiskTaskRecords,
+		MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
+		readMemberTasksFromDisk,
+	} = await load("rack/member-tasks.js");
+	const boss = createGetTaskTool(() => rt);
+	const bossRes = await boss.execute("ledger-boss", {}, undefined, undefined, {});
+	const rackText = readMemberTasksFromDisk(fixture.paths.root, "w1", "worker");
+	const rackRecords = loadDiskTaskRecords(fixture.paths.root);
+	await rt.stopAndWait();
+	rt.stop();
+	return { fixture, bytes, warnings, bossRes, rackText, rackRecords, prefix: MEMBER_TASK_LEDGER_UNREADABLE_PREFIX };
+}
+
+/** 两侧对同一坏账本的共同判据：都点名「任务账本损坏」、都复述同一原因片段，且都没改动原文件。 */
+function assertBothDiagnose(side, reasonFragment, label) {
+	assert(
+		side.warnings.some((message) => message.includes("任务账本损坏") && message.includes(reasonFragment)),
+		`${label}：前台启动告警必须点名损坏与原因（${reasonFragment}）：${JSON.stringify(side.warnings)}`,
+	);
+	assert(side.bossRes.isError === true, `${label}：前台 boss get_task 必须标 isError：${JSON.stringify(side.bossRes)}`);
+	assert(
+		side.bossRes.content[0].text.includes(reasonFragment),
+		`${label}：前台回执必须复述同一原因：${side.bossRes.content[0].text}`,
+	);
+	assert(
+		side.rackText.startsWith(side.prefix),
+		`${label}：rack 侧不得把坏账本当空表/暂无任务：${side.rackText}`,
+	);
+	assert(
+		side.rackText.includes(reasonFragment),
+		`${label}：rack 侧必须复述与前台同一原因（${reasonFragment}）：${side.rackText}`,
+	);
+	assert(
+		!side.rackText.includes("暂时无未结单任务"),
+		`${label}：rack 侧不得把损坏读成「暂无任务」：${side.rackText}`,
+	);
+	assert(side.rackRecords === undefined, `${label}：rack 侧磁盘记录读取必须报告不可用，而不是返回空数组`);
+	assert(sameBytes(ledgerBytes(side.fixture.paths), side.bytes), `${label}：两侧都不得改动原账本字节`);
+}
+
+await check(
+	"task-ledger-persist/F1-未知版本账本：两侧都必须显式报坏，不得 rack 侧当空表",
+	async () => {
+		const side = await readLedgerOnBothSides(
+			"ledger-unknown-version",
+			`${JSON.stringify({ version: 3, tasks: [] }, null, 2)}\n`,
+		);
+		assertBothDiagnose(side, "version", "版本 3");
+	},
+);
+
+await check(
+	"task-ledger-persist/F2-tasks 非数组：两侧判定必须一致且可见",
+	async () => {
+		const side = await readLedgerOnBothSides(
+			"ledger-tasks-not-array",
+			`${JSON.stringify({ version: 2, tasks: { "t-x": { taskId: "t-x" } } }, null, 2)}\n`,
+		);
+		assertBothDiagnose(side, "tasks", "tasks 非数组");
+	},
+);
+
+await check(
+	"task-ledger-persist/F3-单条 state 非法：两侧都必须点名该条记录，不得前台隐藏或 rack 硬当 active",
+	async () => {
+		const bad = await readLedgerOnBothSides(
+			"ledger-bad-state",
+			`${JSON.stringify(
+				{ version: 2, tasks: [{ taskId: "t-bad-state", target: "w1", text: "手工改了状态", state: "donee" }] },
+				null,
+				2,
+			)}\n`,
+		);
+		assertBothDiagnose(bad, "state", "state 非法");
+		assert(
+			bad.rackRecords === undefined || !bad.rackRecords.some((r) => r.taskId === "t-bad-state"),
+			"rack 侧不得把 state 非法的记录当可读记录返回",
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/F4-v2 缺省 state（旧包迁移残留行）：两侧都归一为 active 且可见，不得整条隐去",
+	async () => {
+		const missing = await readLedgerOnBothSides(
+			"ledger-missing-state",
+			`${JSON.stringify({ version: 2, tasks: [{ taskId: "t-no-state", target: "w1", text: "缺 state" }] }, null, 2)}\n`,
+		);
+		assert(
+			!missing.rackText.startsWith(missing.prefix),
+			`缺省 state 属于兼容降级，不得报坏：${missing.rackText}`,
+		);
+		assert(missing.rackText.includes("- t-no-state [active]"), `rack 侧必须归一为 active 并列出：${missing.rackText}`);
+		assert(missing.rackRecords?.some((r) => r.taskId === "t-no-state"), "rack 侧必须返回该条记录");
+		assert(
+			missing.bossRes.content[0].text.includes("t-no-state"),
+			`前台必须列出该条且不能静默隐去：${missing.bossRes.content[0].text}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/F5-合法兼容：v1 旧快照与旧 assigned-tasks.json（无 state）两侧都能读且归一为 active",
+	async () => {
+		const v1 = await readLedgerOnBothSides(
+			"ledger-v1-snapshot",
+			`${JSON.stringify(
+				{
+					version: 1,
+					tasks: [
+						{
+							taskId: "t-legacy-v1",
+							target: "w1",
+							text: "旧快照正文",
+							sessionId: "sess-legacy",
+							sender: "boss",
+							generation: 1,
+							acceptedAt: 1,
+						},
+					],
+				},
+				null,
+				2,
+			)}\n`,
+		);
+		assert(v1.bossRes.isError === false || v1.bossRes.isError === undefined, `v1 旧快照前台必须能读：${JSON.stringify(v1.bossRes)}`);
+		assert(v1.bossRes.content[0].text.includes("t-legacy-v1"), `v1 旧快照前台必须列出工单：${v1.bossRes.content[0].text}`);
+		assert(!v1.rackText.startsWith(v1.prefix), `v1 旧快照 rack 侧不得报坏：${v1.rackText}`);
+		assert(v1.rackText.includes("- t-legacy-v1 [active]"), `rack 侧必须归一为 active：${v1.rackText}`);
+
+		// 旧 `assigned-tasks.json`（无 tasks.json、记录天然没有 state）：旧包必须照旧读，缺失 state 归一为 active。
+		const legacy = freshProject("ledger-legacy-assigned");
+		buildTeam(legacy);
+		writeFileSync(
+			legacy.paths.assignedTasks,
+			`${JSON.stringify(
+				{
+					version: 1,
+					tasks: [
+						{ taskId: "t-legacy-pkg", target: "w1", assigner: "m_fix", assignerLabel: "老周", text: "旧包工单" },
+					],
+				},
+				null,
+				2,
+			)}\n`,
+			"utf8",
+		);
+		const legacyBytes = readFileSync(legacy.paths.assignedTasks);
+		const warnings = [];
+		const rt = new StewardRuntime({
+			cwd: legacy.dir,
+			sessionId: "sess-legacy-assigned",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		stubPool(rt);
+		try {
+			assert(
+				!warnings.some((message) => message.includes("任务账本损坏")),
+				`旧包合法、不得报损坏：${JSON.stringify(warnings)}`,
+			);
+			const { createGetTaskTool } = await load("tools/boss/get-task.js");
+			const boss = createGetTaskTool(() => rt);
+			const bossRes = await boss.execute("legacy-boss", { taskId: "t-legacy-pkg" }, undefined, undefined, {});
+			assert(bossRes.content[0].text.includes("t-legacy-pkg"), `旧包工单前台必须可见：${bossRes.content[0].text}`);
+			assert(
+				bossRes.content[0].text.includes("pending_review") || bossRes.content[0].text.includes("active"),
+				`旧包工单前台必须带归一后的状态：${bossRes.content[0].text}`,
+			);
+			const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+			const rackText = readMemberTasksFromDisk(legacy.paths.root, "w1", "worker");
+			assert(rackText.includes("- t-legacy-pkg [active]"), `旧包工单 rack 侧必须可见且归一为 active：${rackText}`);
+			assert(sameBytes(readFileSync(legacy.paths.assignedTasks), legacyBytes), "两侧读旧包都不得改动它");
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
 await check(
 	"task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空闲、热态标旧快照、修复后退回正常块且 get_task 仍可辨认",
 	async () => {

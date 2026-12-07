@@ -75,6 +75,15 @@ export interface WorktreeClaim {
 
 type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;
 
+/**
+ * 账本合法状态：与 `inject.ts` 的 `TaskLifecycleState` 同一集合。
+ *
+ * `src/rack/member-tasks.ts` 的读盘校验带同一份字面量：rack 子进程钩 `--experimental-strip-types`，
+ * 只能值导入带 `.ts` 后缀的模块，导不了这里的常量，故两处各置一份，由
+ * `scripts/unit/task-ledger-persist.mjs` 的 F 系列用例锁住「同一坏账本两侧判定一致」。
+ */
+export const TASK_LEDGER_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -134,17 +143,25 @@ function mergeLegacyAssigned(
 	tasks: Map<string, UnifiedTaskRecord>,
 	legacyTasks: readonly LegacyAssignedRecord[],
 	tasksVersion: 0 | 1 | 2,
+	path: string,
 ): void {
 	for (const rec of legacyTasks) {
+		// 旧包（v1 `assigned-tasks.json`、旧 `tasks.json` 快照）天然没有 `state`：归一成 `active` 才不会被
+		// 状态块与列表当成非法状态而整条隐去。已带 state 但值不在合法集合里属于真损坏，显式报错。
+		const state = rec.state === undefined ? "active" : rec.state;
+		if (!TASK_LEDGER_STATES.includes(state)) {
+			throw new TaskLedgerCorruptError(path, `旧账本记录（taskId=${rec.taskId}）state 非法：${String(state)}`);
+		}
 		const existing = tasks.get(rec.taskId);
 		if (!existing) {
-			tasks.set(rec.taskId, { ...rec });
+			tasks.set(rec.taskId, { ...rec, state });
 			continue;
 		}
 		// v2 的 tasks.json 已经是统一真相源，不让残留的旧 assigned-tasks.json 覆盖更新的状态。
 		if (tasksVersion === 2) continue;
 		tasks.set(rec.taskId, {
 			...rec,
+			state,
 			...(existing.generation !== undefined ? { generation: existing.generation } : {}),
 			...(existing.run ? { run: existing.run } : {}),
 		});
@@ -200,7 +217,17 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
 					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
 				}
-				const rec = { ...(entry as unknown as UnifiedTaskRecord) };
+				// state 是调度/列表/结单的硬依据：显式写了非法值（手改、旧版本残留）会让这条任务在所有视图里同时
+				// 「消失」却又不能被 finish_task 结束，变成永久僵尸 —— 与缺 taskId/target 同口径整份报错。
+				// 旧包（v1 assigned-tasks.json）迁移过来的行天然没有 state，属兼容缺省字段，归一成 active。
+				const state = entry.state === undefined ? "active" : entry.state;
+				if (typeof state !== "string" || !state.trim() || !TASK_LEDGER_STATES.includes(state as TaskLifecycleState)) {
+					throw new TaskLedgerCorruptError(
+						paths.tasks,
+						`第 ${index + 1} 条记录（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}（合法值：${TASK_LEDGER_STATES.join("/")}）`,
+					);
+				}
+				const rec = { ...(entry as unknown as UnifiedTaskRecord), state: state as TaskLifecycleState };
 				// 手工改过或旧版本残留的畸形 brief 不带进内存：`update_task` 会用它覆盖正文。
 				if (entry.brief !== undefined) {
 					const brief = toStoredBrief(entry.brief);
@@ -261,7 +288,7 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 					(entry): entry is LegacyAssignedRecord =>
 						Boolean(entry && typeof entry.taskId === "string" && typeof entry.target === "string"),
 				);
-				mergeLegacyAssigned(map, valid, tasksVersion);
+				mergeLegacyAssigned(map, valid, tasksVersion, paths.assignedTasks);
 			}
 		} catch {
 			// 旧账本损坏时不阻断主任务表。
