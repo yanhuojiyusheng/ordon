@@ -290,6 +290,16 @@ export class TaskUsageTracker {
 		}
 	}
 
+	/** 成员调部门后原地改挂未结算用量桶的归属部门：meta 是激活时快照，不迁移会在结单时把消耗记到旧部门。 */
+	reassignDepartment(member: string, department: string): void {
+		for (const state of this.members.values()) {
+			if (state.member !== member) continue;
+			for (const bucket of [...state.active.values(), ...state.reported.values()]) {
+				bucket.meta = { ...bucket.meta, department };
+			}
+		}
+	}
+
 	/** 判断工单是否仍持有待结算（或已提前交卷待记账）的用量桶。 */
 	hasUnsettledBucket(member: string, generation: number, taskId: string): boolean {
 		const state = this.members.get(memberKey(member, generation));

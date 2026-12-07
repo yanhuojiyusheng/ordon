@@ -1092,6 +1092,8 @@ await check("多团队：目录、独立日志、锁与 clear/delete 严格隔�
 		// 删除当前激活的 beta 应移除目录并将 active-team 回退到 default。
 		deleteTeamState(dir, "beta");
 		assert(!existsSync(betaPaths.root), "deleteTeamState 应彻底移除 beta 目录");
+		assert(!existsSync(betaPaths.locks), "deleteTeamState 必须回收 beta 的锁目录（否则同名团队重建会继承旧 state.sqlite / worktree-locks.sqlite）");
+		assert(existsSync(alphaPaths.locks), "删除 beta 不得回收其他团队的锁目录");
 		assert(readActiveTeam(dir) === "default", "删除当前激活团队后 active-team 应回退 default");
 
 		// 禁止删除 default 与非法团队名。

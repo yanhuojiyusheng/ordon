@@ -320,7 +320,7 @@ export function buildRepoSkeleton(
 	return lines.join("\n");
 }
 
-/** 将全局仓库骨架写入 `.pi/steward/map.md`，失败静默降级返回 undefined。 */
+/** 将全局仓库骨架写入状态根 `map.md`（默认团队 `.pi/steward/`，命名团队 `teams/<name>/`），失败静默降级返回 undefined。 */
 export function writeRepoSkeleton(paths: StewardPaths): string | undefined {
 	try {
 		const skeleton = buildRepoSkeleton(paths.projectRoot);
