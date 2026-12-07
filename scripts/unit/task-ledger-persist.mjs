@@ -8084,3 +8084,220 @@ await check(
 		assert(!existsSync(tmp), `rename 失败后不得残留临时文件：${tmp}`);
 	},
 );
+
+// ------------------------------- L. 旧包 assigned-tasks.json 损坏：读侧告警不阻断、写侧不删
+
+/** 统一账本（v2）里的一条最小合法记录。 */
+function ledgerRecord(paths, taskId, target = "w1") {
+	return {
+		taskId,
+		target,
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: `${taskId} 的活`,
+		state: "active",
+		reportPath: reportFile(paths, taskId),
+		createdAt: 1000,
+	};
+}
+
+/** 旧包「解析不出结构」三类：0 字节 / 坏 JSON / version 错（记录级非法见 L2）。 */
+await check(
+	"task-ledger-persist/L1-旧包0 字节：主账本照常加载、旧包字节分毫不动、诊断点名原因与路径",
+	async () => {
+		const fixture = freshProject("legacy-zero");
+		const paths = fixture.paths;
+		seedLedger(paths, [ledgerRecord(paths, "t-main")]);
+		writeFileSync(paths.assignedTasks, "");
+		const before = sha256(paths.assignedTasks);
+		const faults = [];
+		const map = readTaskLedger(paths, { onLegacyFault: (message) => faults.push(message) });
+		assert(map.has("t-main"), `主账本必须照常加载：${JSON.stringify([...map.keys()])}`);
+		assert(map.size === 1, `坏旧包不得凭空多出记录：${JSON.stringify([...map.keys()])}`);
+		assert(sha256(paths.assignedTasks) === before, "坏旧包字节不得被改写");
+		assert(
+			faults.length === 1 && faults[0].includes("0 字节") && faults[0].includes(paths.assignedTasks),
+			`诊断必须点名「0 字节」与旧包路径：${JSON.stringify(faults)}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/L1-旧包JSON 解析失败：主账本照常加载、旧包字节分毫不动、诊断点名原因与路径",
+	async () => {
+		const fixture = freshProject("legacy-badjson");
+		const paths = fixture.paths;
+		seedLedger(paths, [ledgerRecord(paths, "t-main")]);
+		writeFileSync(paths.assignedTasks, '{ "version": 1, "tasks": [');
+		const before = sha256(paths.assignedTasks);
+		const faults = [];
+		const map = readTaskLedger(paths, { onLegacyFault: (message) => faults.push(message) });
+		assert(map.has("t-main"), `主账本必须照常加载：${JSON.stringify([...map.keys()])}`);
+		assert(map.size === 1, `坏旧包不得凭空多出记录：${JSON.stringify([...map.keys()])}`);
+		assert(sha256(paths.assignedTasks) === before, "坏旧包字节不得被改写");
+		assert(
+			faults.length === 1 && faults[0].includes("JSON 解析失败") && faults[0].includes(paths.assignedTasks),
+			`诊断必须点名「JSON 解析失败」与旧包路径：${JSON.stringify(faults)}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/L1-旧包version 不是 1：主账本照常加载、旧包字节分毫不动、诊断点名原因与路径",
+	async () => {
+		const fixture = freshProject("legacy-badversion");
+		const paths = fixture.paths;
+		seedLedger(paths, [ledgerRecord(paths, "t-main")]);
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 2, tasks: [] }));
+		const before = sha256(paths.assignedTasks);
+		const faults = [];
+		const map = readTaskLedger(paths, { onLegacyFault: (message) => faults.push(message) });
+		assert(map.has("t-main"), `主账本必须照常加载：${JSON.stringify([...map.keys()])}`);
+		assert(map.size === 1, `坏旧包不得凭空多出记录：${JSON.stringify([...map.keys()])}`);
+		assert(sha256(paths.assignedTasks) === before, "坏旧包字节不得被改写");
+		assert(
+			faults.length === 1 && faults[0].includes("version 不是 1") && faults[0].includes(paths.assignedTasks),
+			`诊断必须点名「version 不是 1」与旧包路径：${JSON.stringify(faults)}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/L2-旧包记录非法（缺 taskId/target）：合法记录照常合并、诊断点名第几条，旧包字节保留",
+	async () => {
+		const fixture = freshProject("legacy-bad-records");
+		const paths = fixture.paths;
+		seedLedger(paths, [ledgerRecord(paths, "t-main")]);
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({
+				version: 1,
+				tasks: [ledgerRecord(paths, "t-ok"), { target: "w1", text: "没有 taskId" }, { taskId: "t-no-target" }],
+			}),
+		);
+		const before = sha256(paths.assignedTasks);
+		const faults = [];
+		const map = readTaskLedger(paths, { onLegacyFault: (message) => faults.push(message) });
+		assert(map.has("t-main") && map.has("t-ok"), `主账本与合法旧记录都要在：${JSON.stringify([...map.keys()])}`);
+		assert(map.get("t-ok")?.state === "active", "合并来的旧记录必须照常进主表");
+		assert(sha256(paths.assignedTasks) === before, "记录非法不等于整包可删，字节必须保留");
+		assert(
+			faults.length === 1 && faults[0].includes("第 2 条记录缺少 taskId") && faults[0].includes("第 3 条记录（taskId=t-no-target）缺少 target"),
+			`诊断必须点名第几条缺什么：${JSON.stringify(faults)}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/L3-写侧：坏旧包不得被 rmSync 删掉（字节保留 + 告警），主账本照常落盘",
+	async () => {
+		const fixture = freshProject("legacy-write-broken");
+		const paths = fixture.paths;
+		writeFileSync(paths.assignedTasks, '{ "version": 1, "tasks": [');
+		const before = sha256(paths.assignedTasks);
+		const faults = [];
+		writeTaskLedger(paths, new Map([["t-main", ledgerRecord(paths, "t-main")]]), {
+			onLegacyFault: (message) => faults.push(message),
+		});
+		assert(existsSync(paths.assignedTasks), "读不出来的旧包绝不能删：删掉就等于用户旧工单永久消失");
+		assert(sha256(paths.assignedTasks) === before, "坏旧包字节必须原样保留");
+		assert(faults.length === 1 && faults[0].includes("JSON 解析失败"), `写侧也必须给诊断：${JSON.stringify(faults)}`);
+		const parsed = JSON.parse(readFileSync(paths.tasks, "utf8"));
+		assert(parsed.version === 2 && parsed.tasks.some((rec) => rec.taskId === "t-main"), "主账本必须照常写成 v2");
+	},
+);
+
+await check(
+	"task-ledger-persist/L4-写侧：合法旧包但有记录没进本次主表时不得删（不完整合并）",
+	async () => {
+		const fixture = freshProject("legacy-write-unmerged");
+		const paths = fixture.paths;
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-legacy")] }));
+		const before = sha256(paths.assignedTasks);
+		const faults = [];
+		writeTaskLedger(paths, new Map([["t-main", ledgerRecord(paths, "t-main")]]), {
+			onLegacyFault: (message) => faults.push(message),
+		});
+		assert(existsSync(paths.assignedTasks), "旧包记录没进主表就删 = 丢活，必须保留");
+		assert(sha256(paths.assignedTasks) === before, "保留的旧包字节不得改动");
+		assert(
+			faults.length === 1 && faults[0].includes("未进入主账本") && faults[0].includes("t-legacy"),
+			`诊断必须点名没合并进去的记录：${JSON.stringify(faults)}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/L5-合法旧包：照常合并进主表、无告警，并在写盘后清理旧文件",
+	async () => {
+		const fixture = freshProject("legacy-write-ok");
+		const paths = fixture.paths;
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-old")] }),
+		);
+		const faults = [];
+		const map = readTaskLedger(paths, { onLegacyFault: (message) => faults.push(message) });
+		assert(map.has("t-old"), `合法旧包必须合并：${JSON.stringify([...map.keys()])}`);
+		assert(faults.length === 0, `合法旧包不得告警：${JSON.stringify(faults)}`);
+		writeTaskLedger(paths, map, { onLegacyFault: (message) => faults.push(message) });
+		assert(!existsSync(paths.assignedTasks), "解析成功且完整合并后必须清理旧文件");
+		assert(faults.length === 0, `清理旧文件不得产生告警：${JSON.stringify(faults)}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/L6-v2 记录缺省字段（无 text/title/brief）是合法格式：只 normalize 不报错也不告警",
+	async () => {
+		const fixture = freshProject("ledger-v2-defaults");
+		const paths = fixture.paths;
+		const minimal = ledgerRecord(paths, "t-min");
+		delete minimal.text;
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [minimal] }));
+		const faults = [];
+		const map = readTaskLedger(paths, { onLegacyFault: (message) => faults.push(message) });
+		assert(map.get("t-min")?.text === "", `缺 text 必须收口成空串：${JSON.stringify(map.get("t-min")?.text)}`);
+		assert(faults.length === 0, `缺省字段不是损坏：${JSON.stringify(faults)}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/L7-TaskStore：坏旧包告警只报一次、不改写字节，且不把主账本判成「读不出来」",
+	async () => {
+		const fixture = freshProject("legacy-store-warn");
+		const paths = fixture.paths;
+		seedLedger(paths, [ledgerRecord(paths, "t-keep")]);
+		writeFileSync(paths.assignedTasks, '{ "version": 1, "tasks": [');
+		const before = sha256(paths.assignedTasks);
+		const warnings = [];
+		const store = new TaskStore(paths, { onReadFault: (message) => warnings.push(message) });
+		store.load();
+		store.reload(true);
+		store.reload(true);
+		assert(store.readFault === undefined, "旧包坏不是「整本账读不出来」：readFault 必须为空");
+		assert(store.records.has("t-keep"), "主账本记录必须照常进内存");
+		assert(warnings.length === 1, `同一份坏旧包只告警一次：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("assigned-tasks.json") && warnings[0].includes(paths.assignedTasks), `告警必须点名旧包：${warnings[0]}`);
+		assert(sha256(paths.assignedTasks) === before, "告警路径同样不得改写旧包字节");
+	},
+);
+
+await check(
+	"task-ledger-persist/L8-读后有意移除（停活/结单）：map 里不再有该旧记录时仍按已合并清理旧包，且不告警",
+	async () => {
+		const fixture = freshProject("legacy-after-read");
+		const paths = fixture.paths;
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-old")] }));
+		const warnings = [];
+		const store = new TaskStore(paths, { onReadFault: (message) => warnings.push(message) });
+		store.load();
+		assert(store.records.has("t-old"), `前置：旧包记录必须已合并进内存：${JSON.stringify([...store.records.keys()])}`);
+		// 同一次读里拿到的记录被回调有意删除（等价于停活/结单后的整表写回）。
+		store.mutate((tasks, markDirty) => {
+			tasks.delete("t-old");
+			markDirty();
+		});
+		assert(!existsSync(paths.assignedTasks), "读清楚过的旧包在有意移除记录后仍应被清理");
+		assert(warnings.length === 0, `合法旧包清理不得告警：${JSON.stringify(warnings)}`);
+	},
+);
