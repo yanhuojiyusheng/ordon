@@ -308,6 +308,13 @@ export interface RuntimeHost {
 	releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
+	departmentWorktreeOf(department: string): WorktreeRecord | undefined;
+	ensureDepartmentWorktree(
+		department: string,
+		options?: { owner?: string; assigner?: string },
+	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string };
+	mergeWorktree(taskId: string, options?: { targetDir?: string }): { ok: boolean; message: string };
+	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };

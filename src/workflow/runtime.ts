@@ -435,6 +435,10 @@ export class StewardRuntime {
 			releaseWorktree: (member, options) => rt.releaseWorktree(member, options),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
+			departmentWorktreeOf: (department) => rt.departmentWorktreeOf(department),
+			ensureDepartmentWorktree: (department, options) => rt.ensureDepartmentWorktree(department, options),
+			mergeWorktree: (taskId, options) => rt.mergeWorktree(taskId, options),
+			syncWorktree: (taskId, options) => rt.syncWorktree(taskId, options),
 			readDepartmentBoard: (department) => rt.readDepartmentBoard(department),
 			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
 			inspectWorktree: (taskId) => rt.inspectWorktree(taskId),
@@ -2362,6 +2366,21 @@ export class StewardRuntime {
 		return this.worktrees.worktreeOf(taskId);
 	}
 
+	departmentWorktreeOf(department: string): WorktreeRecord | undefined {
+		return this.worktrees.departmentWorktreeOf(department);
+	}
+
+	ensureDepartmentWorktree(
+		department: string,
+		options?: { owner?: string; assigner?: string },
+	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string } {
+		return this.worktrees.ensureDepartmentWorktree(department, this.team, options);
+	}
+
+	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string } {
+		return this.worktrees.syncWorktree(taskId, options);
+	}
+
 	private async releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined> {
 		return this.worktrees.releaseWorktree(member, options);
 	}
@@ -2370,18 +2389,23 @@ export class StewardRuntime {
 		return this.worktrees.inspectWorktree(taskId);
 	}
 
-	mergeWorktree(taskId: string): { ok: boolean; message: string } {
-		const result = this.worktrees.mergeWorktree(taskId, { mainWriter: this.mainWriterMember });
+	mergeWorktree(taskId: string, options?: { targetDir?: string }): { ok: boolean; message: string } {
+		const result = this.worktrees.mergeWorktree(taskId, {
+			mainWriter: this.mainWriterMember,
+			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
+		});
 		if (result.ok) {
 			try {
 				markFactMerged(this.paths, taskId);
 			} catch {
 				// ignore
 			}
-			try {
-				writeRepoSkeleton(this.paths);
-			} catch {
-				// ignore
+			if (!options?.targetDir) {
+				try {
+					writeRepoSkeleton(this.paths);
+				} catch {
+					// ignore
+				}
 			}
 		}
 		return result;

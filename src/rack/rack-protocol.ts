@@ -240,8 +240,8 @@ export type RackEvent =
 	  }
 	/** manager 给成员留的交接笔记。 */
 	| { kind: "note"; requestId: string; generation: number; target: string; text: string }
-	/** manager 查看或清理本部门隔离 worktree（严禁 merge）。 */
-	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "drop" | "prune"; taskId?: string }
+	/** manager 管理本部门主分支与直属隔离 worktree（含按需建部门分支、合入本部门主分支、拉齐上级基线及查看/清理）。 */
+	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "init" | "merge" | "sync" | "drop" | "prune"; taskId?: string }
 	/** manager 读写本部门看板，或只读查看直属子部门看板。 */
 	| { kind: "board"; requestId: string; generation: number; content?: string; department?: string }
 	/** manager 在自身权限范围内调整本部门与直属子部门（建子部门、调动成员、任免子部门部长）。 */

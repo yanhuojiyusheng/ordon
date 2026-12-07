@@ -26,8 +26,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		label: "Worktree",
 		exposure: "model-only",
 		description:
-			"受控管理并行写任务的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（绝不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
-		promptSnippet: "查看、验收合并、丢弃或安全清理并行任务的临时 git worktree（仅本地合并，不主动 push）。",
+			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（绝不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
+		promptSnippet: "查看、验收合并、丢弃或安全清理并行任务与部门主分支的临时 git worktree（仅本地合并，不主动 push）。",
 		promptGuidelines: [
 			"隔离 worktree 完工先 show 审 diff 再 merge（仅本地合并，不主动 push）或 drop；强制废弃未合入现场需传 force: true。",
 			"结单/取消后失效的 worktree 及时 drop 或 prune 清理。",
@@ -40,7 +40,12 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				const text =
 					records.length === 0
 						? "没有隔离中的 worktree 任务。"
-						: records.map((r) => `${r.taskId}  ${r.branch}  基线 ${r.base || "未知"}  ${r.path}`).join("\n");
+						: records
+								.map((r) => {
+									const tag = r.kind === "department" && r.department ? ` [部门主分支:${r.department}]` : "";
+									return `${r.taskId}${tag}  ${r.branch}  基线 ${r.base || "未知"}  ${r.path}`;
+								})
+								.join("\n");
 				return { content: [{ type: "text", text }], details: { ok: true, action: "list", records } };
 			}
 

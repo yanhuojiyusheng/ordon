@@ -26,7 +26,7 @@ import {
 import { planCounts } from "./task-plan.js";
 import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
-import { inspectWorktreeValidity } from "./worktree.js";
+import { inspectWorktreeValidity, isDepartmentWorktree } from "./worktree.js";
 
 /** 交付登记的锁内结果：只有 `registered` 才是「锁内确属发件人且已写盘」。 */
 // 登记成功的返回值只带路由需要的字段：锁内那份记录的路由信息（派活人/部门），不搬整行。
@@ -860,6 +860,31 @@ export class DeliveryController {
 			return;
 		}
 		const dept = sender.department;
+		if (event.action === "init") {
+			const ensured = this.host.ensureDepartmentWorktree(dept, { owner: actor.name });
+			await this.replyToManager(actor, ensured.message);
+			return;
+		}
+		if (event.action === "sync") {
+			const targetId = event.taskId?.trim();
+			const deptWt = targetId ? this.host.worktreeOf(targetId) : this.host.departmentWorktreeOf(dept);
+			if (!deptWt) {
+				await this.replyToManager(
+					actor,
+					targetId
+						? `未找到工作树 ${targetId}`
+						: `「${dept}」部门尚未建立部门主分支，无需 sync（如需改代码请先调 worktree({ action: "init" })）。`,
+				);
+				return;
+			}
+			if (!isDepartmentWorktree(deptWt) || deptWt.department !== dept) {
+				await this.replyToManager(actor, `拒绝：worktree sync 只能同步你所在的「${dept}」部门主分支。`);
+				return;
+			}
+			const synced = this.host.syncWorktree(deptWt.taskId);
+			await this.replyToManager(actor, synced.message);
+			return;
+		}
 		if (event.action === "list") {
 			const own = this.host.worktreeList().filter((record) => {
 				const wtDept = this.host.resolveWorktreeDepartment(record);
@@ -875,8 +900,9 @@ export class DeliveryController {
 				const validity = inspectWorktreeValidity(r);
 				const tag = validity.valid ? `[有效：${validity.reason}]` : `[无效：${validity.reason}]`;
 				const wtDept = this.host.resolveWorktreeDepartment(r);
+				const kindTag = isDepartmentWorktree(r) ? " [部门主分支]" : "";
 				const deptTag = wtDept && wtDept !== dept ? ` [${wtDept}]` : "";
-				return `${r.taskId}${deptTag}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${tag}  ${r.path}`;
+				return `${r.taskId}${kindTag}${deptTag}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${tag}  ${r.path}`;
 			});
 			await this.replyToManager(actor, `「${dept}」部门隔离 worktree（共 ${own.length} 项）：\n${lines.join("\n")}`);
 			return;
@@ -918,6 +944,33 @@ export class DeliveryController {
 			const inspected = this.host.inspectWorktree(taskId);
 			const text = inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
 			await this.replyToManager(actor, text);
+			return;
+		}
+		if (event.action === "merge") {
+			if (isDepartmentWorktree(record) && record.department === dept) {
+				await this.replyToManager(
+					actor,
+					`拒绝：不能自行将本部门主分支 ${record.branch} 合入上级主分支；请保留现场并调 report(kind="done") 交由上级验收合并。`,
+				);
+				return;
+			}
+			const deptWt = this.host.departmentWorktreeOf(dept);
+			if (!deptWt) {
+				await this.replyToManager(
+					actor,
+					`拒绝：「${dept}」部门尚未建立部门主分支，无法在部门内合并 ${taskId}（若该任务基线为根主分支请交由上级合并）。`,
+				);
+				return;
+			}
+			if (record.base !== deptWt.branch) {
+				await this.replyToManager(
+					actor,
+					`拒绝：${taskId} 的基线为 ${record.base || "未知"}，并非「${dept}」部门主分支 ${deptWt.branch}；为防止越权合并上级主分支已拒绝，请交由对应基线负责人合并。`,
+				);
+				return;
+			}
+			const merged = this.host.mergeWorktree(taskId, { targetDir: deptWt.path });
+			await this.replyToManager(actor, merged.message);
 			return;
 		}
 		const dropped = this.host.discardWorktree(taskId);

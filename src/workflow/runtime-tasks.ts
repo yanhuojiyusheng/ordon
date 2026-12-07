@@ -3562,7 +3562,9 @@ export class TaskController {
 		const routeNote = route === "boss" ? "" : `, 回执给你 ${this.host.codenameOf(route)}：汇总后上报 boss`;
 		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote})`;
 		const isolationNote = record
-			? `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，基线 ${record.base}），等 boss 验收后用 worktree 工具（taskId: "${taskId}"）或 /steward worktree merge ${taskId} 合并`
+			? record.parentPath
+				? `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，部门基线 ${record.base}），验收后用 worktree({ action: "merge", taskId: "${taskId}" }) 合入部门主分支`
+				: `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，基线 ${record.base}），等 boss 验收后用 worktree 工具（taskId: "${taskId}"）或 /steward worktree merge ${taskId} 合并`
 			: isolation.reason
 				? `\n\n[worktree] ${isolation.reason}`
 				: "";

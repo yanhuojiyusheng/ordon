@@ -9,9 +9,11 @@ import type { TaskStore } from "./task-store.js";
 import {
 	acquireWorktreeLock,
 	createWorktree,
+	departmentWorktreeId,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
 	inspectWorktreeValidity,
+	isDepartmentWorktree,
 	loadWorktrees,
 	mergeStat,
 	mergeWorktree,
@@ -22,11 +24,14 @@ import {
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
 	removeWorktree,
+	repoRoot,
 	shouldIsolateTask,
 	shouldKeepWorktree,
+	syncWorktree,
 	worktreeLockFile,
 	type WorktreeRecord,
 } from "./worktree.js";
+import { departmentBy, parentOf } from "../team/department.js";
 
 /**
  * 协调并行写任务的隔离 worktree：分配锁、切换目录、预览、合并与丢弃。
@@ -120,6 +125,16 @@ export class WorktreeCoordinator {
 			}
 			const warning = warnings.length > 0 ? warnings.join("\n") : undefined;
 			const ownerDept = team.members[target]?.department ?? "";
+			let deptBase: WorktreeRecord | undefined;
+			if (!existing && ownerDept) {
+				deptBase = this.departmentWorktreeOf(ownerDept);
+				const deptLead = departmentBy(team, ownerDept)?.manager;
+				if (!deptBase && assigner && assigner !== "boss" && assigner === deptLead) {
+					const ensured = this.ensureDepartmentWorktree(ownerDept, team, { owner: deptLead });
+					if (ensured.ok) deptBase = ensured.record;
+				}
+			}
+			const useDeptBase = Boolean(deptBase && existsSync(deptBase.path));
 			const record =
 				existing ??
 				createWorktree({
@@ -130,6 +145,7 @@ export class WorktreeCoordinator {
 					owner: target,
 					department: ownerDept,
 					...(assigner ? { assigner } : {}),
+					...(useDeptBase && deptBase ? { baseDir: deptBase.path, parentTaskId: deptBase.taskId } : {}),
 				});
 			this.boundWorktrees.set(target, { release, dir: record.path });
 			return {
@@ -195,6 +211,113 @@ export class WorktreeCoordinator {
 		return this.worktreeList().find((record) => record.taskId === taskId);
 	}
 
+	/** 查找指定部门当前活跃的部门主分支工作树（无则返回 undefined）。 */
+	departmentWorktreeOf(department: string): WorktreeRecord | undefined {
+		const name = department.trim();
+		if (!name) return undefined;
+		const id = departmentWorktreeId(name);
+		return this.worktreeList().find((record) => record.taskId === id && (isDepartmentWorktree(record) || record.department === name));
+	}
+
+	/**
+	 * 按需懒创建部门主分支与部门 worktree（幂等）：
+	 * - 一级部门从根仓当前分支切出；
+	 * - 二级及以上子部门先确保父部门主分支就绪，再从父部门主分支切出，构成严格嵌套分支树。
+	 */
+	ensureDepartmentWorktree(
+		department: string,
+		team: Team,
+		options: { owner?: string; assigner?: string } = {},
+	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string } {
+		const name = department.trim();
+		if (!name) return { ok: false, message: "部门名不能为空，无法建立部门主分支。" };
+		const repo = repoRoot(this.cwd);
+		if (!repo) return { ok: false, message: "当前目录不是 git 仓库，无需建立部门主分支。" };
+		const existing = this.departmentWorktreeOf(name);
+		if (existing && existsSync(existing.path)) {
+			return {
+				ok: true,
+				record: existing,
+				created: false,
+				message: `部门「${name}」主分支已就绪：${existing.branch}（基线 ${existing.base || "未知"}，目录 ${existing.path}）`,
+			};
+		}
+		const parentDept = parentOf(team, name);
+		let parentRecord: WorktreeRecord | undefined;
+		if (parentDept) {
+			const ensuredParent = this.ensureDepartmentWorktree(parentDept, team);
+			if (!ensuredParent.ok) return ensuredParent;
+			parentRecord = ensuredParent.record;
+		}
+		const deptId = departmentWorktreeId(name);
+		const owner = options.owner ?? departmentBy(team, name)?.manager;
+		const assigner = options.assigner ?? (parentDept ? departmentBy(team, parentDept)?.manager : "boss");
+		try {
+			const record = createWorktree({
+				root: this.cwd,
+				taskId: deptId,
+				teamName: this.paths.teamName,
+				allowDirty: true,
+				kind: "department",
+				department: name,
+				...(owner ? { owner } : {}),
+				...(assigner ? { assigner } : {}),
+				...(parentRecord ? { baseDir: parentRecord.path, parentTaskId: parentRecord.taskId } : {}),
+			});
+			return {
+				ok: true,
+				record,
+				created: true,
+				message: `已为部门「${name}」建立主分支 ${record.branch}（基线 ${record.base}，目录 ${record.path}）`,
+			};
+		} catch (error) {
+			return { ok: false, message: `建立部门「${name}」主分支失败：${(error as Error).message}` };
+		}
+	}
+
+	/** 拉齐上级基线分支最新提交到目标工作树（常用于部门主分支自解上级前进冲突）。 */
+	syncWorktree(taskId: string, options: { fromBranch?: string } = {}): { ok: boolean; alreadyUpToDate?: boolean; message: string } {
+		const record = this.worktreeOf(taskId);
+		if (!record) return { ok: false, message: `未找到工作树：${taskId}` };
+		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
+		let release: (() => void) | undefined;
+		try {
+			// 用 shared 锁与 boss 的 exclusive merge/drop 互斥，同时允许当前运行在部门工作树内的部长发起自身 sync。
+			release = acquireWorktreeLock(lockPath, "shared");
+			const current = this.worktreeOf(taskId);
+			if (!current || current.path !== record.path) {
+				return { ok: false, message: `工作树 ${taskId} 记录已变化，请刷新后重试。` };
+			}
+			const synced = syncWorktree(current, options);
+			if (!synced.ok) {
+				const conflicts = synced.conflicting?.length ? `\n冲突文件：\n${synced.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
+				return {
+					ok: false,
+					message: `同步上级基线 ${synced.fromBranch ?? current.base} 失败，现场保留在 ${current.path}：\n${synced.reason ?? "未知原因"}${conflicts}`,
+				};
+			}
+			if (synced.alreadyUpToDate) {
+				return {
+					ok: true,
+					alreadyUpToDate: true,
+					message: `${current.branch} 已包含上级基线 ${synced.fromBranch} 的全部最新提交（${synced.commit ?? "HEAD"}），无需同步。`,
+				};
+			}
+			return {
+				ok: true,
+				alreadyUpToDate: false,
+				message: `已将上级基线 ${synced.fromBranch} 最新提交同步至 ${current.branch}（${synced.commit ?? "?"}，目录 ${current.path}）。`,
+			};
+		} catch (error) {
+			const message = error instanceof ProjectBusyError
+				? `工作树 ${taskId} 正在被验收合并或清理，稍后再试。`
+				: (error as Error).message;
+			return { ok: false, message };
+		} finally {
+			release?.();
+		}
+	}
+
 	/**
 	 * 推导一条隔离 worktree 所属的部门（空串 `""` 表示直属 boss；`undefined` 表示无法确定归属）。
 	 * 对部长权限做保守拒绝：仅在明确归属本部门时放行，无法确定时一律拒绝误删。
@@ -237,23 +360,27 @@ export class WorktreeCoordinator {
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
 		if (!existsSync(record.path)) return { ok: false, message: `checkout 已不在 ${record.path}，剩余分支 ${record.branch} 可以单独检查或丢弃。` };
 		const stat = mergeStat(record.path, record.baseCommit);
-		return { ok: true, message: `worktree: ${record.path}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
+		const tag = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
+		return { ok: true, message: `worktree: ${record.path}${tag}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
 	}
 
-	mergeWorktree(taskId: string, options: { mainWriter?: string } = {}): { ok: boolean; message: string } {
-		if (options.mainWriter) {
+	mergeWorktree(taskId: string, options: { mainWriter?: string; targetDir?: string } = {}): { ok: boolean; message: string } {
+		const existing = this.worktreeOf(taskId);
+		const mergesIntoRoot = !options.targetDir && !existing?.parentPath;
+		if (mergesIntoRoot && options.mainWriter) {
 			return {
 				ok: false,
 				message: `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`,
 			};
 		}
 		return this.reviewWorktree(taskId, (record) => {
-			const merged = mergeWorktree(record);
+			const merged = mergeWorktree(record, options.targetDir ? { targetDir: options.targetDir } : {});
+			const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
 			if (!merged.ok) {
 				const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
 				return {
 					ok: false,
-					message: `合并失败，现场保留在 ${record.root}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
+					message: `合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
 				};
 			}
 			// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。

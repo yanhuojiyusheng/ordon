@@ -3159,12 +3159,12 @@ await check("worktree：finish_task 结单或取消后提示失效/未合入 wor
 	}
 });
 
-await check("worktree：manager worktree 工具仅限本部门 list/show/drop/prune，严禁跨部门、直属、未知归属或 merge", async () => {
+await check("worktree：manager worktree 工具支持本部门 init/merge/sync/list/show/drop/prune，严禁跨部门、直属、未知归属或越权合入根主分支", async () => {
 	const { ROLE_TOOLS, toolsForRole } = await load("rack/rack-protocol.js");
 	const { authorize } = await load("team/authz.js");
 	const { createMemberWorktreeTool } = await load("tools/member/worktree.js");
 
-	// 1) 工具列表与参数 schema 守卫：只有 manager 有 worktree，且工具 schema 不允许 merge。
+	// 1) 工具列表与参数 schema 守卫：只有 manager 有 worktree，支持 init/merge/sync/list/show/drop/prune。
 	assert(toolsForRole("manager").includes("worktree"), "manager 应拥有 worktree 工具");
 	for (const role of ["worker", "reviewer", "planner"]) {
 		assert(!ROLE_TOOLS[role].includes("worktree"), `${role} 不应拥有 worktree 工具`);
@@ -3175,10 +3175,15 @@ await check("worktree：manager worktree 工具仅限本部门 list/show/drop/pr
 		return true;
 	});
 	const schemaText = JSON.stringify(tool.parameters);
-	assert(!schemaText.includes('"merge"'), `manager worktree 工具 schema 严禁包含 merge：${schemaText}`);
-	assert(tool.promptGuidelines?.some((g) => g.includes("finish_task") && g.includes("drop")), "工具提示词应写明 finish_task 后清理无效 worktree");
+	for (const action of ["list", "show", "init", "merge", "sync", "drop", "prune"]) {
+		assert(schemaText.includes(`"${action}"`), `manager worktree 工具 schema 应包含 ${action}：${schemaText}`);
+	}
+	const guideText = (tool.promptGuidelines ?? []).join("\n");
+	assert(guideText.includes("drop") && guideText.includes("merge") && guideText.includes("sync"), "工具提示词应写明 merge、sync 与禁止误删有效 worktree");
 	const badShow = await tool.execute("wt-1", { action: "show" });
 	assert(badShow.isError === true, "show 缺 taskId 时应拒绝");
+	const badMerge = await tool.execute("wt-1b", { action: "merge" });
+	assert(badMerge.isError === true, "merge 缺 taskId 时应拒绝");
 	const okPrune = await tool.execute("wt-2", { action: "prune" });
 	assert(!okPrune.isError && emitted.at(-1)?.kind === "worktree" && emitted.at(-1)?.action === "prune", "prune 应发出 worktree 事件");
 
@@ -4505,6 +4510,87 @@ await check("nested-worktree：部门主分支懒建、嵌套子任务 merge 进
 		assert(readFileSync(join(dir, "dept-feature.txt"), "utf8").trim() === "from worker", "部门产物应进入根主分支");
 		assert(readFileSync(join(dir, "shared.txt"), "utf8").trim() === "resolved line", "部门解冲突结果应进入根主分支");
 		wt.removeWorktree(deptRec);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 merge 仅限本部门主分支、拒绝自合上级、sync 与 boss 终合", async () => {
+	const { createMemberTools } = await load("tools/member/index.js");
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-coord-nested");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+			{ name: "m2", codename: "何明", role: "manager", department: "前端组" },
+			{ name: "w2", codename: "顾青", role: "worker", department: "前端组" },
+		]);
+		team.departments = [
+			{ name: "研发部", manager: "m1", members: ["m1", "w1"] },
+			{ name: "前端组", parent: "研发部", manager: "m2", members: ["m2", "w2"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const replies = [];
+		rt.delivery.replyToManager = async (actor, text) => {
+			replies.push({ actor: actor.name, text });
+		};
+		try {
+			// 1) 部长通过成员工具发起 init 建立研发部主分支
+			const emitted = [];
+			const [m1WtTool] = createMemberTools(["worktree"], 1, "manager", "研发部", (ev) => {
+				emitted.push(ev);
+				return true;
+			}, () => {});
+			const initCall = await m1WtTool.execute("wt-init", { action: "init" });
+			assert(!initCall.isError && emitted.length === 1 && emitted[0].action === "init", "init 应提交 worktree init 事件");
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, emitted[0]);
+			const l1Wt = rt.departmentWorktreeOf("研发部");
+			assert(l1Wt && existsSync(l1Wt.path), `init 后应建立研发部主分支工作树：${replies.at(-1)?.text}`);
+
+			// 2) 二级子部门（前端组）init 会以父部门（研发部）主分支为基线
+			await rt.delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-l2-init", generation: 1, action: "init" });
+			const l2Wt = rt.departmentWorktreeOf("前端组");
+			assert(l2Wt && l2Wt.base === l1Wt.branch && l2Wt.parentPath === l1Wt.path, `二级部门主分支应以一级部门主分支为基线：${JSON.stringify(l2Wt)}`);
+
+			// 3) 前端组派隔离任务给 w2 → 自动以「前端组」主分支为基线
+			const isoW2 = rt.worktrees.isolateFor("t-w2-ui", "w2", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m2");
+			assert(isoW2.isolation && isoW2.record.base === l2Wt.branch && isoW2.record.parentPath === l2Wt.path, `w2 隔离任务应自动切自前端组主分支：${JSON.stringify(isoW2)}`);
+			writeFileSync(join(isoW2.record.path, "ui.txt"), "ui done\n", "utf8");
+			rt.worktrees.releaseAllLocks();
+
+			// 4) 前端组部长 m2 merge w2 到前端组主分支成功；m2 尝试自合前端组主分支被硬拒
+			await rt.delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-merge", generation: 1, action: "merge", taskId: "t-w2-ui" });
+			assert(replies.at(-1)?.text.includes("已合并回") && readFileSync(join(l2Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m2 应将 w2 合入前端组主分支：${replies.at(-1)?.text}`);
+			assert(!existsSync(join(l1Wt.path, "ui.txt")) && !existsSync(join(dir, "ui.txt")), "未逐级上报合并前，上级与根仓不受影响");
+
+			await rt.delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-self", generation: 1, action: "merge", taskId: l2Wt.taskId });
+			assert(replies.at(-1)?.text.includes("拒绝") && replies.at(-1)?.text.includes("report"), `部长严禁自行合入本部门主分支：${replies.at(-1)?.text}`);
+
+			// 5) 研发部部长 m1 把前端组主分支合入研发部主分支，并拉齐根仓更新
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-merge-l2", generation: 1, action: "merge", taskId: l2Wt.taskId });
+			assert(replies.at(-1)?.text.includes("已合并回") && readFileSync(join(l1Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m1 应将前端组合入研发部主分支：${replies.at(-1)?.text}`);
+			assert(!rt.departmentWorktreeOf("前端组"), "前端组合并进研发部后应自动清理");
+
+			writeFileSync(join(dir, "root-base.txt"), "upstream\n", "utf8");
+			execFileSync("git", ["add", "root-base.txt"], { cwd: dir });
+			execFileSync("git", ["commit", "-m", "upstream"], { cwd: dir });
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-sync", generation: 1, action: "sync" });
+			assert(replies.at(-1)?.text.includes("已将上级基线") && readFileSync(join(l1Wt.path, "root-base.txt"), "utf8").trim() === "upstream", `m1 sync 应拉齐根主分支更新：${replies.at(-1)?.text}`);
+
+			// 6) boss 终验合并研发部主分支进根主分支并自动清理
+			const finalMerge = rt.mergeWorktree(l1Wt.taskId);
+			assert(finalMerge.ok, `boss 应成功合并研发部主分支：${finalMerge.message}`);
+			assert(readFileSync(join(dir, "ui.txt"), "utf8").trim() === "ui done", "最终产物应合入根主分支");
+			assert(!rt.departmentWorktreeOf("研发部"), "研发部主分支合入根主分支后应自动清理");
+		} finally {
+			rt.stop();
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
