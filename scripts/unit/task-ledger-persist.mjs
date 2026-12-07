@@ -7471,3 +7471,74 @@ await check(
 	},
 );
 
+await check(
+	"task-ledger-persist/E15-缺字段记录：读账本显式报错并保留原文件，不得静默跳过再固化丢失",
+	async () => {
+		const fixture = freshProject("ledger-missing-field");
+		buildTeam(fixture);
+		const keep = {
+			taskId: "t-keep-fields",
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "正常记录",
+			state: "active",
+			reportPath: reportFile(fixture.paths, "t-keep-fields"),
+			createdAt: 1,
+		};
+		const handEdited = { taskId: "t-hand-edited", text: "手工残行：target 被删", state: "active" };
+		writeFileSync(
+			fixture.paths.tasks,
+			`${JSON.stringify({ version: 2, tasks: [keep, handEdited] }, null, 2)}\n`,
+			"utf8",
+		);
+		const bytes = ledgerBytes(fixture.paths);
+		let readError;
+		try {
+			readTaskLedger(fixture.paths);
+		} catch (error) {
+			readError = error;
+		}
+		assert(
+			readError !== undefined,
+			"缺 target 的手工记录必须让读账本显式失败，而不是静默跳过",
+		);
+		assert(
+			readError.message.includes("t-hand-edited") && readError.message.includes("target"),
+			`报错必须点名是哪条记录缺什么：${readError?.message}`,
+		);
+		assert(sameBytes(ledgerBytes(fixture.paths), bytes), "读错不得改动原账本字节");
+		const warnings = [];
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-missing-field",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		stubPool(rt);
+		try {
+			assert(
+				warnings.some((message) => message.includes("t-hand-edited")),
+				`启动告警必须点名残行：${JSON.stringify(warnings)}`,
+			);
+			let createError;
+			try {
+				await rt.createTask("w1", "缺字段账本上的新单");
+			} catch (error) {
+				createError = error;
+			}
+			assert(createError !== undefined, "缺字段账本上建单不得假装成功");
+			assert(
+				sameBytes(ledgerBytes(fixture.paths), bytes),
+				"建单失败后原账本（含残行）必须逐字节保留",
+			);
+			assert(
+				readFileSync(fixture.paths.tasks, "utf8").includes("t-hand-edited"),
+				"手工残行必须留在原文件里，等用户修复",
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);

@@ -187,8 +187,19 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 		}
 		tasksVersion = rawTasks.version;
 		if (rawTasks.version === 2) {
-			for (const entry of rawTasks.tasks) {
-				if (!isRecord(entry) || typeof entry.taskId !== "string" || typeof entry.target !== "string") continue;
+			for (const [index, entry] of rawTasks.tasks.entries()) {
+				// 缺字段不能 `continue`：内存少一条，下次写盘就把它从盘上永久抹掉。宁可整份读失败，
+				// 也要让用户看到「第几条坏了、原文件没动」，由人手工修复后再继续。
+				if (!isRecord(entry)) {
+					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录不是对象`);
+				}
+				const taskId = typeof entry.taskId === "string" ? entry.taskId.trim() : "";
+				if (!taskId) {
+					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录缺少 taskId`);
+				}
+				if (typeof entry.target !== "string" || !entry.target.trim()) {
+					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
+				}
 				const rec = { ...(entry as unknown as UnifiedTaskRecord) };
 				// 手工改过或旧版本残留的畸形 brief 不带进内存：`update_task` 会用它覆盖正文。
 				if (entry.brief !== undefined) {
@@ -222,8 +233,17 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 				map.set(rec.taskId, rec);
 			}
 		} else {
-			for (const entry of rawTasks.tasks) {
-				if (!isRecord(entry) || typeof entry.taskId !== "string" || typeof entry.target !== "string") continue;
+			for (const [index, entry] of rawTasks.tasks.entries()) {
+				if (!isRecord(entry)) {
+					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录不是对象`);
+				}
+				const taskId = typeof entry.taskId === "string" ? entry.taskId.trim() : "";
+				if (!taskId) {
+					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录缺少 taskId`);
+				}
+				if (typeof entry.target !== "string" || !entry.target.trim()) {
+					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
+				}
 				const lifted = liftLegacyJournal(paths, entry as unknown as StoredTask);
 				map.set(lifted.taskId, lifted);
 			}
