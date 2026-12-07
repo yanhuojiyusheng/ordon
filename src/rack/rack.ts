@@ -1459,7 +1459,9 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					memberLive.clear(name);
 				});
 				if (busyReason) {
-					reply(id, false, { error: busyReason });
+					// 失败原因必须走 reply 的 `error` 字段：宿主按 `frame.error` 还原拒绝原因，
+					// 塞进 `data.error` 只会被统一折叠成「rack error」，上层就丢了具体原因。
+					reply(id, false, undefined, busyReason);
 					return;
 				}
 				reply(id, true, { detached: true });

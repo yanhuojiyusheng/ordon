@@ -5,6 +5,7 @@
 // 也永远不生效（每次 send 重 spawn 一次）。这里把三种结局都钉住：
 // 拉不起来、拉起来后被 SIGKILL、主动 shutdown。
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -758,6 +759,72 @@ await check("rack-routing：RackProcess 双向处理 member_rpc 帧并通过 std
 		);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：release-dir 被在途成员拒绝时把具体原因回传宿主，并保留会话与目录登记", async () => {
+	// 缺陷现场：rack 以前把拒绝原因塞进 `data.error`，宿主只读 `frame.error`，
+	// 于是「成员仍有在途任务」被折叠成 `rack error`，上层复位提示与报告全丢了原因。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-release-busy-"));
+	markManagedTempDir(dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	// 模型请求故意不回包：成员会一直 busy，release-dir 必须拒绝且不能碰会话与目录。
+	const server = createServer(async (request, response) => {
+		for await (const _chunk of request) {
+			// 读完请求后保持连接不回响应。
+		}
+		void response;
+	});
+	const workdir = join(dir, "wt-1");
+	mkdirSync(workdir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [{ id: "hang", reasoning: false }],
+				},
+			},
+		}));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/hang", thinkingLevel: "low" });
+		await pool.setMemberDir("w1", workdir);
+		const rack = await pool.ensureMember("w1");
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "busy-1" }, 10_000);
+		assert(ack.queued === true, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`);
+		// 直接看 rack 回的失败帧：原因必须在协议 `error` 字段，而不是 `data.error`。
+		let frameError;
+		try {
+			await rack.send({ type: "release-dir", name: "w1" }, 10_000);
+		} catch (error) {
+			frameError = error.message;
+		}
+		assert(
+			frameError?.includes("拒绝释放目录") && frameError?.includes("在途任务"),
+			`release-dir 失败帧必须带具体原因：${JSON.stringify(frameError)}`,
+		);
+		const rel = await pool.releaseMemberDir("w1", workdir);
+		assert(
+			rel && rel.confirmed === false && /拒绝释放目录/.test(rel.reason ?? ""),
+			`拒绝原因必须原样到达宿主：${JSON.stringify(rel)}`,
+		);
+		assert(rack.spawnedNames.includes("w1") && rack.dirOf("w1") === workdir, "拒绝后必须保留成员会话与目录登记");
+	} finally {
+		await pool.abort("w1").catch(() => undefined);
+		pool.shutdown();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
