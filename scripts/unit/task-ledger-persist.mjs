@@ -465,6 +465,80 @@ await check(
 	},
 );
 
+// ---------------------------------------------------------------- C2. 结单等待期被另一前台重激活
+
+await check(
+	"task-ledger-persist/C2-结单等待期另一前台打回重激活：锁内行指纹不符就不删行、不写报告",
+	async () => {
+		const fixture = freshProject("ledger-finish-reactivated");
+		buildTeam(fixture);
+		const taskId = "t-20261207160000-finish-reactivated";
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "等待期被重新激活",
+				state: "active",
+				reportPath: reportFile(fixture.paths, taskId),
+				createdAt: 1,
+				generation: 1,
+				run: { sessionId: "sess-finish-reactivated", acceptedAt: 1, started: { at: 2 } },
+			},
+		]);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-finish-reactivated",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const pendingEntry = {
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			text: "等待期被重新激活",
+			cancellation: new AbortController(),
+		};
+		rt.pending.set(taskId, pendingEntry);
+		rt.writers.set(taskId, "w1");
+		let abortCalled = false;
+		// 阶段 1 的 5s 中止等待正是双前台窗口：让「另一个前台」在这里完成 rework_task 的账本重激活。
+		// 旧实现只在锁内复核「行还在不在」，会把这条刚重激活的行当成旧行删掉。
+		rt.pool.abort = async () => {
+			abortCalled = true;
+			const ledger = readTaskLedger(fixture.paths);
+			const row = ledger.get(taskId);
+			row.state = "active";
+			row.reportedDone = false;
+			row.lastReworkText = "打回：请补测试";
+			row.run = { sessionId: "sess-other", sender: "boss", generation: 1, acceptedAt: 3, started: { at: 4 } };
+			writeTaskLedger(fixture.paths, ledger);
+		};
+		try {
+			const res = await rt.finishTask("boss", taskId, { outcome: "cancelled" });
+			assert(abortCalled, "前置：结单必须真的经过中止窗口");
+			assert(!res.ok, `等待期被重激活后结单不得报成功：${JSON.stringify(res)}`);
+			assert(
+				res.message.includes("打回") && res.message.includes("重新激活"),
+				`拒绝文案必须点明行已被另一前台改过：${res.message}`,
+			);
+			const row = readTaskLedger(fixture.paths).get(taskId);
+			assert(
+				row?.lastReworkText === "打回：请补测试",
+				`刚重激活的行不得被旧快照删掉：${JSON.stringify(row)}`,
+			);
+			assert(
+				!existsSync(reportFile(fixture.paths, taskId)),
+				"冲突结单不得写报告（报告会把刚重激活的一轮当成已结单）",
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
 // ---------------------------------------------------------------- D. 真实入口：返工 / 回执 / 花名册
 
 await check(

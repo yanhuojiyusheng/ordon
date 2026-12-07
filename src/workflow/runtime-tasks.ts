@@ -330,6 +330,21 @@ function reworkRoundIdentityOf(rec: AssignedTaskRecord): ReworkRoundIdentity {
 	return `${run.sessionId ?? ""}|${run.generation}|${run.acceptedAt}`;
 }
 
+/**
+ * 结单阶段 1 快照 → 阶段 2 锁内复核用的行指纹（只收会随另一前台动作变化的字段）：
+ * 另一前台 `rework_task` 刚把这行重激活（state/run/返工正文变）或成员在该窗口又交了一版报告时，
+ * 本前台的删除依据已过期；指纹不等即放弃结单，绝不用旧快照删掉别人刚重激活的行。
+ */
+function finishRowFingerprint(rec: AssignedTaskRecord): string {
+	return JSON.stringify([
+		rec.state ?? "",
+		rec.reportedDone === true,
+		rec.run ? `${rec.run.sessionId ?? ""}|${rec.run.generation}|${rec.run.acceptedAt}|${rec.run.started?.at ?? ""}` : "no-run",
+		rec.lastReportText ?? "",
+		rec.lastReworkText ?? "",
+	]);
+}
+
 /** R5 补写结局 → 回执附注：投递已成功，但必须让调用方看见哪一类账本补写没登记。 */
 function describeAcceptedReworkPersist(result: AcceptedReworkPersist): string {
 	switch (result.status) {
@@ -1780,6 +1795,10 @@ export class TaskController {
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
+		// 阶段 1 快照：Phase 2 锁内复核必须确认「这行还是启动结单时那一行」。
+		// 5s 中止窗口里另一前台可能已 `rework_task` 重激活（state/run/返工正文变）或收到新报告；
+		// 只查行在不在会把刚重激活的行当成旧行删掉（双前台 A 结单 / B 打回丢返工）。
+		const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
 
 		// 跨前台取消保护：若工单正在另一个仍在线的前台会话运行，当前前台无法发 abort 中止对方回合，直接拒绝而非假报取消成功。
 		if (outcome === "cancelled" && !pendingJob) {
@@ -1885,6 +1904,12 @@ export class TaskController {
 			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
 				const live = tasks.get(cleanId);
 				if (!live) return undefined;
+				// 阶段 1→2 行身份复核：等待期被另一前台打回重激活/换轮/改写交付正文或返工正文时，
+				// 本前台的删除依据已失效（参照 persistAcceptedReworkText 的「锁内按快照比对」写法）。
+				if (finishSnapshot !== undefined && finishRowFingerprint(live) !== finishSnapshot) {
+					rejectedReason = `结单复核冲突：任务 ${cleanId} 在结单等待期已被另一个前台打回/重新激活或收到新报告（state、run 轮次或正文已变），本次结单未写入报告、历史与指标，请刷新后重新确认。`;
+					return undefined;
+				}
 				// 阶段 1→2 锁内二次复核权限与未结子单（防止 5s await 窗口内新派子单或换任导致的 TOCTOU）。
 				const liveTeam = this.host.reload();
 				const liveVerdict = authorize(liveTeam, {
