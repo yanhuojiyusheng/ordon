@@ -9,6 +9,7 @@ import {
 	runStewardCommand,
 	saveTeam,
 	StewardRuntime,
+	useMockTimers,
 	visibleWidth,
 } from "./lib/context.mjs";
 
@@ -363,6 +364,88 @@ await check("成本视图：快照读取抛错时键盘/滚轮与 render 均兜�
 		assert(!recovered.includes("读取用量数据失败"), "修复后 dirty 必须保留重试机会，下一帧应自动恢复");
 	} finally {
 		comp.dispose();
+	}
+});
+
+await check("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自动恢复、关闭即撤定时器", () => {
+	const clock = useMockTimers();
+	let broken = true;
+	let failedReads = 0;
+	let frames = 0;
+	let lastText = "";
+	let comp;
+	comp = new CostOverlayComponent(
+		{
+			terminal: { rows: 24 },
+			requestRender() {
+				frames += 1;
+				lastText = stripTerminalSequences(comp.render(100).join("\n"));
+			},
+		},
+		fakeTheme("dark"),
+		{
+			getCtx: () => undefined,
+			getSnapshotInput: () => {
+				if (broken) {
+					failedReads += 1;
+					throw new Error("loadCostReport failed: cost.json 读取失败");
+				}
+				return makeRichSnapshotInput();
+			},
+			getViewConfig: () => ({ ascii: true }),
+		},
+		() => {},
+	);
+	try {
+		// 1. 冷启动失败：可读错误行 + 只挂一个 500ms 重试（不是同步递归渲染）。
+		const errText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(errText.includes("读取用量数据失败"), `初始失败应出错误画面：${errText.slice(0, 120)}`);
+		assert(frames === 0 && failedReads === 1, `首次失败只应读盘一次、不递归渲染：frames=${frames} reads=${failedReads}`);
+		assert(clock.scheduled.length === 1 && clock.scheduled[0].ms === 500, `首次重试应在 500ms：${JSON.stringify(clock.scheduled)}`);
+
+		// 2. 持续故障：间隔精确按 500 → 1000 → 2000 → 2000 翻倍限频，500ms 前不得重试。
+		clock.tick(499);
+		assert(frames === 0, `500ms 前不得重试，实际已渲染 ${frames} 次`);
+		clock.tick(1);
+		assert(frames === 1 && failedReads === 2 && lastText.includes("读取用量数据失败"), "500ms 应重试一次并保持错误画面");
+		assert(clock.scheduled[1]?.ms === 1000, `第二次重试应拉长到 1000ms：${JSON.stringify(clock.scheduled)}`);
+		clock.tick(1000);
+		assert(frames === 2 && failedReads === 3, `1000ms 后应再次重试：frames=${frames}`);
+		assert(clock.scheduled[2]?.ms === 2000, `第三次重试应拉长到 2000ms：${JSON.stringify(clock.scheduled)}`);
+		clock.tick(2000);
+		assert(frames === 3 && failedReads === 4, `2000ms 后应再次重试：frames=${frames}`);
+		clock.tick(2000);
+		assert(frames === 4 && failedReads === 5, `持续故障恒定 2000ms 上限：frames=${frames}`);
+		assert(clock.scheduled[3]?.ms === 2000 && clock.scheduled[4]?.ms === 2000, `上限后间隔应恒为 2000ms：${JSON.stringify(clock.scheduled)}`);
+
+		// 3. 数据恢复：不按任何键、不发任何事件，下一次重试把画面自动带回正常视图。
+		broken = false;
+		clock.tick(2000);
+		assert(frames === 5, `恢复后应再重试一帧：frames=${frames}`);
+		assert(!lastText.includes("读取用量数据失败") && lastText.includes("阿岩"), `自动恢复后应渲染正常画面：${lastText.slice(0, 200)}`);
+
+		// 4. 恢复后再次失败：间隔从 500ms 重新起算，而不是沿用 2000ms。
+		broken = true;
+		comp.handleInput("r");
+		const refailText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(refailText.includes("读取用量数据失败"), "恢复后再次失败应重新出错误画面");
+		const framesAfterRefail = frames;
+		assert(clock.scheduled.at(-1).ms === 500, `再次失败应从 500ms 起算：${JSON.stringify(clock.scheduled)}`);
+		clock.tick(499);
+		assert(frames === framesAfterRefail, `再次失败后 500ms 前不得重试：frames=${frames}`);
+		clock.tick(1);
+		assert(frames === framesAfterRefail + 1 && clock.scheduled.at(-1).ms === 1000, `500ms 重试后下一间应为 1000ms：frames=${frames}`);
+
+		// 5. 错误态定时器仍挂着就 dispose：应清掉该句柄，推进时钟不再新帧。
+		const pending = clock.scheduled.at(-1).handle;
+		const framesBeforeDispose = frames;
+		comp.dispose();
+		assert(clock.cleared.includes(pending), "dispose 应清掉挂着的错误重试定时器");
+		clock.tick(5000);
+		assert(frames === framesBeforeDispose, `dispose 后推进时钟不应再渲染：${frames - framesBeforeDispose} 次`);
+	} finally {
+		comp.dispose();
+		clock.restore();
 	}
 });
 

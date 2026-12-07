@@ -8,6 +8,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { mock } from "node:test";
 import {
 	tmpdir,
 } from "node:os";
@@ -305,6 +306,45 @@ export const check = async (name, fn, options) => {
 
 export const assert = (cond, message) => {
 	if (!cond) throw new Error(message);
+};
+
+/**
+ * 用 Node 模拟时钟接管该用例内的全局 timer 与 `Date.now()`，返回可精确推进的假时钟。
+ *
+ * 仓库测试里需要断言定时器节奏时统一走这里，避免用真实 `sleep` 赌墙钟抖动：
+ * - `scheduled` 记录每次 `setTimeout`（毫秒数与句柄），用于断言重试间隔；
+ * - `cleared` 记录每次 `clearTimeout`，用于断言关闭/ dispose 整撤销；
+ * - `tick(ms)` 精确推进，`Date.now()` 同步前进，嵌套定时器按到期时间依次触发。
+ *
+ * 用例必须在 finally 调 `restore()`：把被替换的全局全部还原并关闭模拟时钟。
+ */
+export const useMockTimers = ({ now = 1000 } = {}) => {
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	mock.timers.enable({ apis: ["setTimeout", "Date"], now });
+	const mockedSetTimeout = globalThis.setTimeout;
+	const mockedClearTimeout = globalThis.clearTimeout;
+	const scheduled = [];
+	const cleared = [];
+	globalThis.setTimeout = (fn, ms, ...rest) => {
+		const handle = mockedSetTimeout(fn, ms, ...rest);
+		scheduled.push({ handle, ms });
+		return handle;
+	};
+	globalThis.clearTimeout = (handle) => {
+		cleared.push(handle);
+		return mockedClearTimeout(handle);
+	};
+	return {
+		scheduled,
+		cleared,
+		tick: (ms) => mock.timers.tick(ms),
+		restore() {
+			globalThis.setTimeout = realSetTimeout;
+			globalThis.clearTimeout = realClearTimeout;
+			mock.timers.reset();
+		},
+	};
 };
 
 const createdTempDirs = new Set();

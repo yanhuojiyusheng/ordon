@@ -21,6 +21,8 @@ import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } fr
 
 const ANIM_FRAME_MS = 50; // ~20fps（有动画或流式输出时）
 const IDLE_THROTTLE_MS = 100; // ~10fps（静止时事件触发刷新上限）
+const ERROR_RETRY_INITIAL_MS = 500; // 读盘失败后的首次自动重试间隔
+const ERROR_RETRY_MAX_MS = 2000; // 持续故障时的重试间隔上限（限频，避免空转读盘）
 
 export interface ViewHostBridge {
 	getCtx(): ExtensionContext | undefined;
@@ -175,6 +177,8 @@ export class StewardViewComponent implements Component {
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private disposed = false;
 	private lastRenderAt = 0;
+	/** 错误画面自动重试的当前间隔：失败一次翻倍，成功渲染后复位。 */
+	private errorRetryDelay = ERROR_RETRY_INITIAL_MS;
 
 	private detailId: string | undefined;
 	private detailScroll = 0;
@@ -258,6 +262,23 @@ export class StewardViewComponent implements Component {
 
 	invalidate(): void {}
 
+	/**
+	 * 错误画面的限频自动重试：失败一次把间隔翻倍（上限 ERROR_RETRY_MAX_MS），成功渲染时复位。
+	 *
+	 * 已有定时器在场（动画循环等）时不重复挂：它接下来还会触发一次渲染，届时再评估。
+	 * 定时器与 `dispose()` 共用 `timer` 句柄，关闭视图即被清除。
+	 */
+	private scheduleErrorRetry(): void {
+		if (this.disposed || this.timer) return;
+		const delay = this.errorRetryDelay;
+		this.errorRetryDelay = Math.min(ERROR_RETRY_MAX_MS, this.errorRetryDelay * 2);
+		this.timer = setTimeout(() => {
+			this.timer = undefined;
+			if (!this.disposed) this.tui.requestRender();
+		}, delay);
+		this.timer.unref?.();
+	}
+
 	private scheduleRender(urgent: boolean): void {
 		if (this.disposed || this.timer) return;
 		const now = Date.now();
@@ -305,6 +326,8 @@ export class StewardViewComponent implements Component {
 		} catch (error) {
 			this.lastLayout = undefined;
 			this.lastSnapshot = undefined;
+			// 失败后没有事件可等：挂一个限频重试，数据修好后无需按键即自动恢复正常画面。
+			this.scheduleErrorRetry();
 			return errorScreenLines(
 				width,
 				height,
@@ -312,6 +335,8 @@ export class StewardViewComponent implements Component {
 				`原因: ${summarizeTuiError(error, Math.max(20, width - 10))}`,
 			);
 		}
+		// 读盘已恢复：错误重试间隔复位，避免下次偶发失败直接跳到上限。
+		this.errorRetryDelay = ERROR_RETRY_INITIAL_MS;
 		// 回写被边界钳制过的页码与滚动位置。
 		this.feed.prefs.page = layout.page;
 		this.feed.prefs.scrollY = layout.scrollY;
