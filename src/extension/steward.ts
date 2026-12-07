@@ -597,11 +597,20 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		}
 		case "fire": {
+			// 未知开关不能静默丢弃：`fire --force` 会让人以为「强制离职」已生效，实际只做了普通暂离。
+			const flags = rest.filter((tok) => tok.startsWith("--"));
+			if (flags.length > 0) {
+				ctx.ui.notify(
+					`fire 不支持开关 ${flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+					"warning",
+				);
+				return;
+			}
 			if (!rest[0]) {
 				ctx.ui.notify("用法：/steward fire <name> [name ...]", "warning");
 				return;
 			}
-			const result = await runtime.fire(rest.filter((r) => !r.startsWith("--")));
+			const result = await runtime.fire(rest);
 			if (result.ok) deps.onExternalStateChange?.();
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;

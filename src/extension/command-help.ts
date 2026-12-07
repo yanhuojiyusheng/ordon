@@ -104,6 +104,7 @@ const HELP_ENTRIES = {
 		details: [
 			"停止目标成员当前工作并将其现场归档，移出在岗花名册。",
 			"30 分钟内可用 `/steward recall <name>` 原样召回；超时自动归档离职。",
+			"不接受任何开关（如 `--force`）：写了未知开关会当场拒绝且零副作用，不会静默当成普通暂离。",
 		],
 		examples: ["/steward fire w1", "/steward fire w1 w2"],
 	},

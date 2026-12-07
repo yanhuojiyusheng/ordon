@@ -70,6 +70,33 @@ await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 
 	rmSync(dir, { recursive: true, force: true });
 });
 
+// ───────────────────────── fire：未知开关必须当场拒绝 ─────────────────────────
+// 旧码 `rest.filter((r) => !r.startsWith("--"))` 把任何开关静默吃掉：`fire --force w1`
+// 会当成普通暂离直接执行，用户以为「强制离职」已经生效——最坏的是丢人丢得莫名其妙。
+await check("M7c：/steward fire 未知开关当场拒绝且零副作用", async () => {
+	const notes = [];
+	const fired = [];
+	const deps = {
+		runtime: {
+			fire: async (names) => {
+				fired.push(names);
+				return { ok: true, message: "fired" };
+			},
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, ui: { notify: (text, level) => notes.push({ text, level }) } },
+	};
+	await runStewardCommand("fire --force w1", deps);
+	assert(fired.length === 0, `未知开关必须在调 runtime.fire 之前拦下，实际调用了 ${JSON.stringify(fired)}`);
+	assert(
+		notes.length === 1 && notes[0].level === "warning" && notes[0].text.includes("--force") && notes[0].text.includes("用法"),
+		`应提示不支持该开关并给出用法：${JSON.stringify(notes)}`,
+	);
+	// 正常路径不受影响：多目标照旧整批交给 runtime。
+	await runStewardCommand("fire w1 w2", deps);
+	assert(fired.length === 1 && fired[0].length === 2 && fired[0][0] === "w1" && fired[0][1] === "w2", `正常 fire 应原样传两个目标：${JSON.stringify(fired)}`);
+});
+
 // ───────────────────────── fire 失败回执的错误标记 ─────────────────────────
 // 旧码 `fire({ names: ["不存在"] })` 只回 `details.ok=false`，工具层没有 isError：
 // 模型与界面会把这次失败回执当成成功回执。这里直接钉工具入口（含成功态回归）。
