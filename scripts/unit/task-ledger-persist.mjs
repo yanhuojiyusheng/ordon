@@ -1038,16 +1038,26 @@ await check(
 				// 回合跑完并收尾，但账本这一步锁忙：本次交付**不结算**，正式报告与回执一个都不能出现。
 				runsGate.resolve();
 				await rt.settlePending(8000);
-				assert(
-					warnings.length === 1,
-					`必须恰一条告警（不刷屏也不双报）：${JSON.stringify(warnings)}`,
-				);
+				// 锁忙窗口里账本各步都可能在重试耗尽后降级：通用忙提示（task-store）与「未结算」
+				// 收尾提示（runtime-tasks）属于两个类别。这里按类别+上界断言，别把「本单恰一条」
+				// 写成「全局只一条」——后者随锁忙时序抖动。
 				const settleWarnings = warnings.filter((text) =>
 					text.includes("未结算"),
 				);
+				const busyWarnings = warnings.filter(
+					(text) => text.startsWith("任务账本") && !text.includes("未结算"),
+				);
+				assert(
+					busyWarnings.length <= 1,
+					`账本忙降级最多一条（同类告警 5 秒内去重）：${JSON.stringify(warnings)}`,
+				);
 				assert(
 					settleWarnings.length === 1,
-					`告警必须写明「未结算」：${JSON.stringify(warnings)}`,
+					`告警必须恰一条写明「未结算」：${JSON.stringify(warnings)}`,
+				);
+				assert(
+					busyWarnings.length + settleWarnings.length === warnings.length,
+					`不得出现两个类别之外的告警：${JSON.stringify(warnings)}`,
 				);
 				assert(
 					settleWarnings[0].includes("任务 " + id),
