@@ -5,7 +5,7 @@ import { reportFile, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { readTasks } from "./task-journal.js";
-import type { TaskStore } from "./task-store.js";
+import { readTaskLedger, type TaskStore } from "./task-store.js";
 import {
 	acquireWorktreeLock,
 	createWorktree,
@@ -328,10 +328,17 @@ export class WorktreeCoordinator {
 		return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
 	}
 
-	private inFlightRefusal(taskId: string): string | undefined {
-		return readTasks(this.paths).some((task) => task.taskId === taskId)
-			? `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。`
-			: undefined;
+	/**
+	 * 执行凭据：账本行上仍挂着未结算的执行快照 `run`（在途/排队/返工登记），或无 sessionId 返工登记
+	 * 写下的目录认领 `worktreeClaim`。两者是同一凭据的两种落点，由 `clearTaskRun` 在交卷/失败/停止/
+	 * 结单/恢复清理时同时清除。prune / merge / drop 三个入口共用这一个判据：旧 `active` 行若已无凭据
+	 * （如旧版本的失败单），就不得再挡住验收与清理。
+	 */
+	private executionClaimRefusal(taskId: string): string | undefined {
+		const row = readTaskLedger(this.paths).get(taskId);
+		if (!row?.run && !row?.worktreeClaim) return undefined;
+		const where = row.run?.reworkWorktree?.path ?? row.run?.started?.worktree?.path ?? row.worktreeClaim?.path;
+		return `任务 ${taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`;
 	}
 
 	private discardValidityRefusal(record: WorktreeRecord): string | undefined {
@@ -345,6 +352,44 @@ export class WorktreeCoordinator {
 		// 旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍属根目标，不得误当嵌套部门而跳过主目录写者互斥。
 		if (isNested || !options.mainWriter) return undefined;
 		return `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`;
+	}
+
+	/**
+	 * 返工/恢复复用**既有隔离目录**的登记守卫：短同步区间内先取该目录共享锁，复查索引与目录仍在，
+	 * 再执行 `run`（账本登记）并立即释放；不得跨 `await` 持锁。
+	 *
+	 * 与 `pruneWorktrees` 的目录独占锁构成真正的互斥：
+	 * - 先登记：登记在共享锁内落盘，prune 拿到独占锁后重读账本 → 保留；
+	 * - 先清理：prune 已删目录并释放独占锁，这里复查发现索引/目录失联 → 明确拒绝，`run` 不执行
+	 *   （因此没有账本写入、没有返工消息）；
+	 * - 目录被合并/丢弃/验收独占时同样当场拒绝，不排队等待。
+	 */
+	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string } {
+		const lockPath = worktreeLockFile(expected.stateRoot ?? this.cwd, taskId, this.paths.teamName);
+		let release: () => void;
+		try {
+			release = acquireWorktreeLock(lockPath, "shared");
+		} catch (error) {
+			if (error instanceof ProjectBusyError) {
+				return {
+					ok: false,
+					reason: `原任务的隔离目录正在被合并、丢弃或验收占用（${expected.path}），本轮返工未登记、未发出。请等该操作结束或稍后重试。`,
+				};
+			}
+			throw error;
+		}
+		try {
+			const current = this.worktreeOf(taskId);
+			if (!current || current.path !== expected.path || current.createdAt !== expected.createdAt || !existsSync(expected.path)) {
+				return {
+					ok: false,
+					reason: `原任务的 worktree 已不存在或已被替换（${expected.path}），本轮返工未登记、未发出。请重新派活，或先恢复该隔离目录。`,
+				};
+			}
+			return { ok: true, value: run() };
+		} finally {
+			release();
+		}
 	}
 
 	/**
@@ -369,8 +414,8 @@ export class WorktreeCoordinator {
 			if (writer) return writer;
 		}
 		if (action === "merge" || !options.force) {
-			const inFlight = this.inFlightRefusal(taskId);
-			if (inFlight) return inFlight;
+			const claim = this.executionClaimRefusal(taskId);
+			if (claim) return claim;
 		}
 		if (isDepartmentWorktree(record) && options.isMemberActive) {
 			const activeHolders = this.holdersOf(record.path).filter((member) => options.isMemberActive!(member));
@@ -923,6 +968,15 @@ export class WorktreeCoordinator {
 				release = acquireWorktreeLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
+				// 快照是拿锁前读的：另一进程可能在「快照」与「独占锁」之间把这条 worktree 重新登记为
+				// 返工/恢复的必需目录（如 pending_review 打回 active 并挂上原 reworkWorktree）。
+				// 必须在独占锁内重读台账，否则会拿旧快照把刚复用的目录清掉，随后 isolateFor 报「原任务的 worktree 已不存在」。
+				const claim = this.executionClaimRefusal(current.taskId);
+				if (claim) {
+					inFlightIds.add(current.taskId);
+					kept.push({ taskId: current.taskId, reason: "任务仍在执行中" });
+					continue;
+				}
 				const dependents = this.dependentWorktrees(current.taskId);
 				if (dependents.length > 0) {
 					kept.push({ taskId: current.taskId, reason: `仍有下级工作树依赖（${dependents.map((entry) => entry.taskId).join("、")}）` });
@@ -1020,8 +1074,8 @@ export class WorktreeCoordinator {
 				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
 			}
 			if (!options.force) {
-				const inFlight = this.inFlightRefusal(taskId);
-				if (inFlight) return { ok: false, message: inFlight };
+				const claim = this.executionClaimRefusal(taskId);
+				if (claim) return { ok: false, message: claim };
 			}
 			// 无论是否 force，都不允许留下失去基线与合并目标的孤儿下级。
 			const dependents = this.dependentsRefusal(taskId, verb);

@@ -49,6 +49,7 @@ import {
 } from "./task-plan.js";
 import type { BufferedReceipt } from "./wait-barrier.js";
 import {
+	clearTaskRun,
 	isTaskReportSettled,
 	lockTaskSession,
 	readTasks,
@@ -881,14 +882,17 @@ export class TaskController {
 		if (signal?.aborted) {
 			return { ok: false, status: "blocked", message: "rework_task 已取消。" };
 		}
+		const sessionLockedHere = Boolean(sessionId && needsLedgerWrite && !this.host.releaseTaskSession);
 		if (sessionId && needsLedgerWrite) {
 			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
 		}
 
 		// 一次锁内判定 + 持久化：激活返工所需的 `active`/`reportedDone`/`generation`/`run`（含 `priorReportKey`）
 		// 必须与「这条返工要跑什么」写在同一个账本事务里，落盘成功之后才发消息、才挂内存队列。
-		const mutation = needsLedgerWrite
-			? this.mutateAssignedTasks((tasks, markDirty): ReworkOutcome => {
+		// 复用既有隔离目录的登记必须在目录共享锁内完成（见 `withReusedWorktree`）：否则 prune 的独占锁
+		// 清理能落在「账本快照之后、本次登记落盘之前」，用旧快照把刚复用的目录删掉。
+		const writeMutation = () =>
+			this.mutateAssignedTasks((tasks, markDirty): ReworkOutcome => {
 					const rec = tasks.get(taskId);
 					if (!rec) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "missing" };
@@ -896,6 +900,12 @@ export class TaskController {
 					if (rec.target !== target.name || !this.canReworkRow(from, rec, true)) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "mismatch" };
 					}
+					// 执行凭据：无 sessionId 的返工登记写不出 `run`（`toStoredTask` 只读 sessionId 行），
+					// 用账本上的目录认领代替，让 prune / merge / drop 看见这份活仍占着原隔离目录。
+					// 清理条件与 `run` 完全一致：交卷/失败/停止/结单/恢复清理时由 `clearTaskRun` 删除；
+					// 有 sessionId 的登记仍以 `run` 为凭据，不写认领。
+					if (sessionId) delete rec.worktreeClaim;
+					else if (plan.wt && !rec.run) rec.worktreeClaim = { path: plan.wt.path, createdAt: plan.wt.createdAt };
 					const pending = this.host.pending.get(taskId) as PendingWithDir | undefined;
 					const started = pending?.started !== undefined;
 					const dirReady = pending?.dirReady === true;
@@ -1019,8 +1029,24 @@ export class TaskController {
 						return { id: taskId, kind: "R5", plan, delivery };
 					}
 					return { id: taskId, kind: "R5", plan, delivery };
-				})
-			: undefined;
+				});
+
+		let mutation: TaskStoreMutation<ReworkOutcome> | undefined;
+		if (needsLedgerWrite) {
+			if (plan.wt) {
+				const guarded = this.host.withReusedWorktree(taskId, plan.wt, writeMutation);
+				if (!guarded.ok) {
+					if (sessionLockedHere) {
+						this.host.releaseTaskSession?.();
+						this.host.releaseTaskSession = undefined;
+					}
+					return { ok: false, status: "blocked", message: guarded.reason };
+				}
+				mutation = guarded.value;
+			} else {
+				mutation = writeMutation();
+			}
+		}
 
 		if (mutation && !mutation.applied) {
 			return {
@@ -2808,7 +2834,7 @@ export class TaskController {
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const row = tasks.get(taskId);
 					if (row?.run) {
-						delete row.run;
+						clearTaskRun(row);
 						markDirty();
 					}
 				});
@@ -2839,7 +2865,7 @@ export class TaskController {
 					this.mutateAssignedTasks((tasks, markDirty) => {
 						const row = tasks.get(taskId);
 						if (row?.run) {
-							delete row.run;
+							clearTaskRun(row);
 							markDirty();
 						}
 					});
@@ -2932,7 +2958,7 @@ export class TaskController {
 					if (row.state !== "pending_review" && !row.reportedDone && !row.lastReportText) {
 						tasks.delete(id);
 					} else {
-						delete row.run;
+						clearTaskRun(row);
 					}
 					markDirty();
 				}
@@ -3063,7 +3089,7 @@ export class TaskController {
 					if (!rec) return;
 					if (rec.reportedDone || rec.state === "pending_review") {
 						if (rec.run) {
-							delete rec.run;
+							clearTaskRun(rec);
 							markDirty();
 						}
 					} else {
@@ -3507,7 +3533,7 @@ export class TaskController {
 				) {
 					const live = this.host.pending.get(taskId);
 					if (live === undefined || live.started?.at === ownStarted) {
-						delete rec.run;
+						clearTaskRun(rec);
 						markDirty();
 					}
 				}
@@ -3661,7 +3687,7 @@ export class TaskController {
 				rec.state = "pending_review";
 				if (!reported && reply.trim()) rec.lastReportText = reply;
 				if (!this.host.closing) rec.metricStatus = metricStatus;
-				if (rec.run) delete rec.run;
+				clearTaskRun(rec);
 				markDirty();
 			} else if (rec && error) {
 				// 失败终局同样进 `pending_review`（= 等待派活人决定），这样同 taskId 的 rework_task 打回能真返工，
@@ -3671,7 +3697,7 @@ export class TaskController {
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
 				if (!reported) rec.lastReportText = timeoutDetail ? `失败：${error}；${timeoutDetail}` : `失败：${error}`;
 				if (!this.host.closing) rec.metricStatus = metricStatus;
-				if (rec.run) delete rec.run;
+				clearTaskRun(rec);
 				markDirty();
 			}
 			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, refused: undefined };

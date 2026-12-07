@@ -59,6 +59,18 @@ export interface UnifiedTaskRecord {
 	plan?: TaskPlanSnapshot;
 	/** 在途执行快照；回合落盘结算后清除，任务仍保留至 `finish_task` 结单。 */
 	run?: TaskRunSnapshot;
+	/**
+	 * 无 sessionId 返工登记的目录认领（执行凭据）：这类登记写不出 `run`（`toStoredTask` 只读 sessionId 行），
+	 * 但这份活仍需要原隔离目录。清理条件：与 `run` 完全同生命周期 —— 交卷/失败/停止/结单/恢复清理时
+	 * 由 `clearTaskRun` 一并删除；成员会话接跑写入 `run` 时也随之删除（此后由 `run` 充当凭据）。
+	 */
+	worktreeClaim?: WorktreeClaim;
+}
+
+/** 返工登记对原隔离目录的认领（路径 + 建树时间戳，用来拒绝已被替换的目录）。 */
+export interface WorktreeClaim {
+	path: string;
+	createdAt: number;
 }
 
 type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;

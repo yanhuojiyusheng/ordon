@@ -136,6 +136,25 @@ export function readTasks(paths: StewardPaths): StoredTask[] {
 	return out;
 }
 
+/**
+ * 清掉一份在途执行凭据（`run` 快照 + 无 sessionId 返工登记留下的 `worktreeClaim`）。
+ *
+ * 两者是同一凭据的两种落点，必须同时清除：否则旧 active 行会凭残留凭据永久挡住
+ * prune / merge / drop（僵尸保护）。交卷、失败、停止、恢复清理、结单都走这里。
+ */
+export function clearTaskRun(rec: Pick<UnifiedTaskRecord, "run" | "worktreeClaim">): boolean {
+	let changed = false;
+	if (rec.run !== undefined) {
+		delete rec.run;
+		changed = true;
+	}
+	if (rec.worktreeClaim !== undefined) {
+		delete rec.worktreeClaim;
+		changed = true;
+	}
+	return changed;
+}
+
 export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {
 	withStateLock(paths, () => {
 		const ledger = readTaskLedger(paths);
@@ -155,7 +174,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 			if (rec.state !== "pending_review" && !rec.reportedDone && !rec.lastReportText) {
 				ledger.delete(taskId);
 			} else {
-				delete rec.run;
+				clearTaskRun(rec);
 			}
 		}
 
@@ -176,6 +195,8 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 			if (existing) {
 				existing.generation = task.generation;
 				existing.run = run;
+				// 成员会话接跑后 `run` 就是凭据本体，不再留着无 sessionId 时的目录认领。
+				delete existing.worktreeClaim;
 			} else {
 				ledger.set(task.taskId, {
 					taskId: task.taskId,

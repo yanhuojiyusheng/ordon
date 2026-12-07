@@ -344,6 +344,7 @@ export interface RuntimeHost {
 	): Promise<{ ok: boolean; message: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
+	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string };
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined;
 	ensureDepartmentWorktree(
 		department: string,

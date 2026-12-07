@@ -39,6 +39,7 @@ import {
 	assert,
 	buildDir,
 	check,
+	ensureDirs,
 	freshProject,
 	freshRepo,
 	handoverModule,
@@ -3287,6 +3288,308 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 		assert(registered.includes(userCheckout), "公开 prune 不得清掉用户挪走的普通工作树登记");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-side"]).ok, "用户工作树分支不得被牵连");
 	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sessionId）：先登记保留，先清理/独占明确拒绝且无账本副作用", async () => {
+	const dir = freshRepo("wt-prune-rework-race");
+	const paths = stewardPaths(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const store = await load("workflow/task-store.js");
+	const ledgerRow = (taskId, state, claim) => ({
+		taskId,
+		target: "w1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "重新登记的返工",
+		state,
+		...(claim ? { worktreeClaim: { path: claim.path, createdAt: claim.createdAt } } : {}),
+		reportPath: join(paths.reports, `${taskId}.md`),
+		createdAt: Date.now(),
+	});
+	let child;
+	try {
+		mkdirSync(dirname(paths.tasks), { recursive: true });
+		const wtRace = wt.createWorktree({ root: dir, taskId: "t-race-rework" });
+		const wtGone = wt.createWorktree({ root: dir, taskId: "t-race-gone" });
+
+		// 先登记：prune 入口已读完任务快照，filter 回调里才把返工登记落盘（同一 runtime、无 sessionId：
+		// 账本只有 state=active，没有 journal 的 run 快照——只查 readTasks 的实现会漏掉并误删目录）。
+		let registerSideEffects = 0;
+		const pruned = runtime.pruneWorktrees({
+			pruneOrphanBranches: true,
+			filter: (record) => {
+				if (record.taskId !== "t-race-rework") return true;
+				const guarded = runtime.withReusedWorktree("t-race-rework", wtRace, () => {
+					registerSideEffects += 1;
+					store.writeTaskLedger(paths, new Map([["t-race-rework", ledgerRow("t-race-rework", "active", wtRace)]]));
+					return "registered";
+				});
+				assert(guarded.ok === true, `先登记必须成功：${JSON.stringify(guarded)}`);
+				return true;
+			},
+		});
+		assert(registerSideEffects === 1, "登记回调必须恰好执行一次");
+		assert(pruned.ok, `prune 不该失败：${pruned.message}`);
+		assert(!pruned.prunedIds.includes("t-race-rework"), `快照后登记的返工目录不得被清理：${JSON.stringify(pruned)}`);
+		assert(existsSync(wtRace.path), "返工目录必须原样保留，否则后续 isolateFor 会报原 worktree 不存在");
+		assert(
+			pruned.kept.some((item) => item.taskId === "t-race-rework" && item.reason === "任务仍在执行中"),
+			`独占锁内应重读账本并保留：${JSON.stringify(pruned.kept)}`,
+		);
+
+		// 先清理：普通 prune 已把空目录清掉并释放独占锁，晚到的返工登记复查发现索引/目录失联 → 明确拒绝，
+		// 登记回调不得执行（无账本写入、无返工消息）。
+		assert(pruned.prunedIds.includes("t-race-gone"), `无登记的空目录应先被清理：${JSON.stringify(pruned)}`);
+		assert(!existsSync(wtGone.path), "先清理阶段目录应已消失");
+		const registerAfterClean = runtime.withReusedWorktree("t-race-gone", wtGone, () => {
+			registerSideEffects += 100;
+			store.writeTaskLedger(paths, new Map([["t-race-gone", ledgerRow("t-race-gone", "active", wtGone)]]));
+			return "registered";
+		});
+		assert(registerAfterClean.ok === false, `目录已清理后登记必须拒绝：${JSON.stringify(registerAfterClean)}`);
+		assert(registerAfterClean.reason.includes("已不存在或已被替换"), `拒绝文案须说明目录失联：${registerAfterClean.reason}`);
+		assert(registerSideEffects === 1, "拒绝时登记回调不得执行（无账本/通知副作用）");
+		assert(!store.readTaskLedger(paths).has("t-race-gone"), "拒绝时不得写账本");
+
+		// 独占（验收/合并）中的目录：共享锁当场被拒（ProjectBusyError），同样零副作用。
+		const wtBusy = wt.createWorktree({ root: dir, taskId: "t-race-busy" });
+		const busyLock = wt.worktreeLockFile(dir, "t-race-busy");
+		const busySignal = join(dir, "busy-signal");
+		const busyAck = join(dir, "busy-ack");
+		const busyScript = `import { existsSync, writeFileSync } from "node:fs"; import { pathToFileURL } from "node:url"; const lockMod = await import(pathToFileURL(${JSON.stringify(join(buildDir, "project/lock.js"))}).href); const [lock, signal, ack] = process.argv.slice(1); const release = lockMod.acquireProjectLock(lock, "exclusive", 0); writeFileSync(signal, "held"); while (!existsSync(ack)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); release();`;
+		child = spawn(process.execPath, ["--input-type=module", "-e", busyScript, busyLock, busySignal, busyAck], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const closed = new Promise((resolve) => child.on("close", resolve));
+		await waitForChildFile(busySignal, child, { label: "worktree 独占锁持有者" });
+		const prunedBusy = runtime.pruneWorktrees();
+		assert(existsSync(wtBusy.path), "持锁中的 worktree 必须保留");
+		assert(
+			prunedBusy.kept.some((item) => item.taskId === "t-race-busy" && item.reason === "隔离目录正在使用或验收中"),
+			`持锁目录应报告占用保留：${JSON.stringify(prunedBusy.kept)}`,
+		);
+		const registerBusy = runtime.withReusedWorktree("t-race-busy", wtBusy, () => {
+			registerSideEffects += 1000;
+			return "registered";
+		});
+		assert(registerBusy.ok === false, `独占中的目录登记必须拒绝：${JSON.stringify(registerBusy)}`);
+		assert(registerBusy.reason.includes("正在被合并、丢弃或验收占用"), `拒绝文案须说明占用：${registerBusy.reason}`);
+		assert(registerSideEffects === 1, "独占拒绝时不得执行登记回调");
+		writeFileSync(busyAck, "release");
+		await closed;
+		child = undefined;
+	} finally {
+		if (child?.exitCode === null) child.kill();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prune；queued 不误保护、旧 active 僵尸可验收、清空凭据后正常收尾", async () => {
+	const dir = freshRepo("wt-execution-claim");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿青", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+	runtime.pool.runTask = async () => ({ status: "done", text: "返工完成" });
+	runtime.start();
+	const store = await load("workflow/task-store.js");
+	const journal = await load("workflow/task-journal.js");
+	let child;
+	try {
+		mkdirSync(dirname(paths.tasks), { recursive: true });
+		const row = (taskId, extra = {}) => ({
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "执行凭据探针",
+			state: "active",
+			reportPath: join(paths.reports, `${taskId}.md`),
+			createdAt: Date.now(),
+			...extra,
+		});
+		const writeRows = (...rows) => store.writeTaskLedger(paths, new Map(rows.map((entry) => [entry.taskId, entry])));
+		const readRow = (taskId) => store.readTaskLedger(paths).get(taskId);
+		const seedCommit = (record) => {
+			// 前面的 merge 会把种子文件合进主分支，后面的工作树从 HEAD 建 → 每次用与任务同名的独立文件。
+			writeFileSync(join(record.path, `${record.taskId}.txt`), "work\n");
+			const added = wt.git(record.path, ["add", "-A"]);
+			const committed = wt.git(record.path, ["commit", "-qm", "work"]);
+			assert(added.ok && committed.ok, `种子提交失败：${JSON.stringify({ added, committed, path: record.path })}`);
+		};
+
+		// 1) 无 sessionId 返工登记只有 worktreeClaim（无 run）：merge / drop / prune 三入口同一凭据拒绝。
+		const wtClaim = wt.createWorktree({ root: dir, taskId: "t-claim-nosession" });
+		seedCommit(wtClaim);
+		writeRows(row("t-claim-nosession", { worktreeClaim: { path: wtClaim.path, createdAt: wtClaim.createdAt } }));
+		const merged = runtime.mergeWorktree("t-claim-nosession");
+		assert(!merged.ok && merged.message.includes("还未完成"), `有认领凭据时 merge 必须拒绝：${merged.message}`);
+		assert(merged.message.includes(wtClaim.path), `拒绝文案须指明仍在认领的目录：${merged.message}`);
+		const dropped = runtime.discardWorktree("t-claim-nosession");
+		assert(!dropped.ok && dropped.message.includes("还未完成"), `有认领凭据时 drop 必须拒绝：${dropped.message}`);
+		const prunedClaim = runtime.pruneWorktrees();
+		assert(
+			!prunedClaim.prunedIds.includes("t-claim-nosession") && existsSync(wtClaim.path),
+			`认领中的目录 prune 必须保留：${JSON.stringify(prunedClaim)}`,
+		);
+		assert(
+			prunedClaim.kept.some((item) => item.taskId === "t-claim-nosession" && item.reason === "任务仍在执行中"),
+			`认领凭据应报任务仍在执行：${JSON.stringify(prunedClaim.kept)}`,
+		);
+
+		// 交卷/停止：凭据与 run 同生命周期（clearTaskRun），清掉后目录可正常验收。
+		const claimRec = readRow("t-claim-nosession");
+		assert(journal.clearTaskRun(claimRec) === true, "清理应同时摘掉目录认领");
+		claimRec.state = "pending_review";
+		writeRows(claimRec);
+		const mergedAfterClear = runtime.mergeWorktree("t-claim-nosession");
+		assert(mergedAfterClear.ok, `凭据清除后 merge 应放行：${mergedAfterClear.message}`);
+		assert(!existsSync(wtClaim.path), "merge 成功后目录应被收尾");
+
+		// 1b) 真入口：无 sessionId 的 rework_task 必须写出目录认领（而不是只翻 active、无凭据）。
+		const wtReal = wt.createWorktree({ root: dir, taskId: "t-claim-real" });
+		seedCommit(wtReal);
+		writeRows(row("t-claim-real", { state: "pending_review", reportPath: join(paths.reports, "t-claim-real.md") }));
+		writeFileSync(join(paths.reports, "t-claim-real.md"), "- status: done\n- member: w1\n");
+		const reworked = await runtime.reworkTask("boss", "t-claim-real", "继续改：补写证据");
+		assert(reworked.ok, `无 sessionId 的返工应能真登记：${JSON.stringify(reworked)}`);
+		const realRec = readRow("t-claim-real");
+		assert(realRec?.state === "active" && realRec.run === undefined, `无 sessionId 返工不得留下 run 快照：${JSON.stringify(realRec?.run)}`);
+		assert(
+			realRec?.worktreeClaim?.path === wtReal.path && realRec.worktreeClaim.createdAt === wtReal.createdAt,
+			`无 sessionId 返工必须写出目录认领：${JSON.stringify(realRec?.worktreeClaim)}`,
+		);
+		const mergedReal = runtime.mergeWorktree("t-claim-real");
+		assert(!mergedReal.ok && mergedReal.message.includes("还未完成"), `真入口登记的认领必须挡住 merge：${mergedReal.message}`);
+		const prunedReal = runtime.pruneWorktrees();
+		assert(
+			!prunedReal.prunedIds.includes("t-claim-real") && existsSync(wtReal.path),
+			`真入口登记的认领必须挡住 prune：${JSON.stringify(prunedReal)}`,
+		);
+		const realCleared = readRow("t-claim-real");
+		journal.clearTaskRun(realCleared);
+		realCleared.state = "pending_review";
+		writeRows(realCleared);
+		const droppedReal = runtime.discardWorktree("t-claim-real", { force: true });
+		assert(droppedReal.ok, `凭据清掉后显式 force 丢弃应放行：${droppedReal.message}`);
+		assert(!existsSync(wtReal.path), "drop 成功后目录应消失");
+
+		// 2) 82e304c 的 queued 行（run.reworkWorktree）：不能因旧判据只看 state 而误放过，也不能永久挡清理。
+		const wtQueued = wt.createWorktree({ root: dir, taskId: "t-claim-queued" });
+		seedCommit(wtQueued);
+		writeRows(
+			row("t-claim-queued", {
+				state: "queued",
+				run: { sessionId: "s-queued", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkWorktree: wtQueued },
+			}),
+		);
+		const mergedQueued = runtime.mergeWorktree("t-claim-queued");
+		assert(!mergedQueued.ok && mergedQueued.message.includes("还未完成"), `排队返工目录不得被合并：${mergedQueued.message}`);
+		const droppedQueued = runtime.discardWorktree("t-claim-queued");
+		assert(!droppedQueued.ok && droppedQueued.message.includes("还未完成"), `排队返工目录不得被丢弃：${droppedQueued.message}`);
+		const prunedQueued = runtime.pruneWorktrees();
+		assert(
+			!prunedQueued.prunedIds.includes("t-claim-queued") && existsSync(wtQueued.path),
+			`queued 的返工目录 prune 必须保留：${JSON.stringify(prunedQueued)}`,
+		);
+		const queuedRec = readRow("t-claim-queued");
+		journal.clearTaskRun(queuedRec);
+		queuedRec.state = "pending_review";
+		writeRows(queuedRec);
+		const prunedQueuedAfter = runtime.pruneWorktrees();
+		assert(
+			prunedQueuedAfter.prunedIds.includes("t-claim-queued") ||
+				prunedQueuedAfter.kept.find((item) => item.taskId === "t-claim-queued")?.reason.includes("未合入") === true,
+			`凭据清掉后 queued 不得再报「任务仍在执行中」（否则就是永久僵尸保护）：${JSON.stringify(prunedQueuedAfter)}`,
+		);
+		assert(
+			!prunedQueuedAfter.kept.some((item) => item.taskId === "t-claim-queued" && item.reason === "任务仍在执行中"),
+			`凭据清掉后不得再用凭据理由保留：${JSON.stringify(prunedQueuedAfter.kept)}`,
+		);
+		const droppedQueuedAfter = runtime.discardWorktree("t-claim-queued", { force: true });
+		assert(droppedQueuedAfter.ok && !existsSync(wtQueued.path), `凭据清掉后显式 force 丢弃应放行：${droppedQueuedAfter.message}`);
+
+		// 3) 旧 active 僵尸（报告 failed、无 run / 无认领）：可以直接验收，不再被 state===active 永久挡住。
+		const wtZombieMerge = wt.createWorktree({ root: dir, taskId: "t-claim-zombie-merge" });
+		seedCommit(wtZombieMerge);
+		writeRows(row("t-claim-zombie-merge"));
+		writeFileSync(join(paths.reports, "t-claim-zombie-merge.md"), "- status: failed\n- member: w1\n");
+		const mergedZombie = runtime.mergeWorktree("t-claim-zombie-merge");
+		assert(mergedZombie.ok, `旧 active 无凭据的失败单必须可正常合并验收：${mergedZombie.message}`);
+		const wtZombie = wt.createWorktree({ root: dir, taskId: "t-claim-zombie" });
+		writeRows(row("t-claim-zombie"));
+		writeFileSync(join(paths.reports, "t-claim-zombie.md"), "- status: failed\n- member: w1\n");
+		const prunedZombie = runtime.pruneWorktrees();
+		assert(
+			prunedZombie.prunedIds.includes("t-claim-zombie") && !existsSync(wtZombie.path),
+			`旧 active 无凭据的僵尸目录应被清理：${JSON.stringify(prunedZombie)}`,
+		);
+
+		// 4) 在途（R5：成员已在同一目录执行，run.started.worktree）：merge / drop 拒绝；交卷后目录可清理。
+		const wtRunning = wt.createWorktree({ root: dir, taskId: "t-claim-running" });
+		writeRows(
+			row("t-claim-running", {
+				state: "active",
+				run: {
+					sessionId: "s-running",
+					sender: "boss",
+					generation: 1,
+					acceptedAt: Date.now(),
+					started: { at: Date.now(), worktree: { path: wtRunning.path, createdAt: wtRunning.createdAt } },
+				},
+			}),
+		);
+		const mergedRunning = runtime.mergeWorktree("t-claim-running");
+		assert(!mergedRunning.ok && mergedRunning.message.includes("还未完成"), `在途目录不得被合并：${mergedRunning.message}`);
+		const droppedRunning = runtime.discardWorktree("t-claim-running");
+		assert(!droppedRunning.ok && droppedRunning.message.includes("还未完成"), `在途目录不得被丢弃：${droppedRunning.message}`);
+		const prunedRunning = runtime.pruneWorktrees();
+		assert(
+			!prunedRunning.prunedIds.includes("t-claim-running") && existsSync(wtRunning.path),
+			`在途目录 prune 必须保留：${JSON.stringify(prunedRunning)}`,
+		);
+		const runningRec = readRow("t-claim-running");
+		journal.clearTaskRun(runningRec);
+		runningRec.state = "pending_review";
+		writeRows(runningRec);
+		const prunedRunningAfter = runtime.pruneWorktrees();
+		assert(
+			!prunedRunningAfter.kept.some((item) => item.taskId === "t-claim-running" && item.reason === "任务仍在执行中"),
+			`失败/交卷后凭据清掉，不得再以凭据理由永久保留：${JSON.stringify(prunedRunningAfter.kept)}`,
+		);
+		const droppedRunningAfter = existsSync(wtRunning.path)
+			? runtime.discardWorktree("t-claim-running", { force: true })
+			: { ok: prunedRunningAfter.prunedIds.includes("t-claim-running"), message: "prune 已收尾" };
+		assert(droppedRunningAfter.ok && !existsSync(wtRunning.path), `凭据清掉后显式 force 丢弃应放行：${droppedRunningAfter.message}`);
+
+		// 5) 验收占用（prune/合并的独占锁持在别的进程）：merge / drop 的文案必须点明占用，不能伪装成凭据拒绝。
+		wt.createWorktree({ root: dir, taskId: "t-claim-busy" });
+		const busyLock = wt.worktreeLockFile(dir, "t-claim-busy");
+		const busySignal = join(dir, "claim-busy-signal");
+		const busyAck = join(dir, "claim-busy-ack");
+		const busyScript = `import { existsSync, writeFileSync } from "node:fs"; import { pathToFileURL } from "node:url"; const lockMod = await import(pathToFileURL(${JSON.stringify(join(buildDir, "project/lock.js"))}).href); const [lock, signal, ack] = process.argv.slice(1); const release = lockMod.acquireProjectLock(lock, "exclusive", 0); writeFileSync(signal, "held"); while (!existsSync(ack)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); release();`;
+		child = spawn(process.execPath, ["--input-type=module", "-e", busyScript, busyLock, busySignal, busyAck], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const closed = new Promise((resolve) => child.on("close", resolve));
+		await waitForChildFile(busySignal, child, { label: "验收占用锁持有者" });
+		const mergedBusy = runtime.mergeWorktree("t-claim-busy");
+		assert(!mergedBusy.ok && mergedBusy.message.includes("正在使用或验收"), `占用时 merge 文案须点明占用：${mergedBusy.message}`);
+		const droppedBusy = runtime.discardWorktree("t-claim-busy");
+		assert(!droppedBusy.ok && droppedBusy.message.includes("正在使用或验收"), `占用时 drop 文案须点明占用：${droppedBusy.message}`);
+		writeFileSync(busyAck, "release");
+		await closed;
+		child = undefined;
+	} finally {
+		if (child?.exitCode === null) child.kill();
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -476,6 +476,7 @@ export class StewardRuntime {
 			settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
+			withReusedWorktree: <T>(taskId: string, expected: WorktreeRecord, run: () => T) => rt.withReusedWorktree(taskId, expected, run),
 			departmentWorktreeOf: (department) => rt.departmentWorktreeOf(department),
 			ensureDepartmentWorktree: (department, options) => rt.ensureDepartmentWorktree(department, options),
 			mergeWorktree: (taskId, options) => rt.mergeWorktree(taskId, options),
@@ -2509,6 +2510,10 @@ export class StewardRuntime {
 
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
 		return this.worktrees.worktreeOf(taskId);
+	}
+
+	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string } {
+		return this.worktrees.withReusedWorktree(taskId, expected, run);
 	}
 
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined {
