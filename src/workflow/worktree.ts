@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -76,6 +77,12 @@ export interface WorktreeRecord {
 	department?: string;
 	/** 派活人（`boss` 或成员 name）。 */
 	assigner?: string;
+	/** 工作树类型：`"department"` 为部门主分支工作树，`"task"`（或缺省）为任务隔离工作树。 */
+	kind?: "task" | "department";
+	/** 嵌套集成目标目录（如父部门工作树路径）；缺省表示直接合入根仓库 `root`。 */
+	parentPath?: string;
+	/** 嵌套父工作树标识（如父部门主分支的 `dept-*` id）。 */
+	parentTaskId?: string;
 }
 
 export interface WorktreeValidity {
@@ -198,6 +205,28 @@ export function needsIsolation(input: {
 function slug(taskId: string): string {
 	const cleaned = taskId.replace(/[^A-Za-z0-9._-]/g, "-");
 	return cleaned.replace(/^[-.]+/, "").slice(0, 64) || "task";
+}
+
+const ASCII_DEPT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+/**
+ * 为部门主分支工作树生成稳定、无碰撞、纯 ASCII 的 taskId（同时用作目录名、分支后缀与锁名）。
+ * 纯 ASCII 短部门名保持可读（如 `dept-eng`）；中文或特殊字符部门名走 SHA-256 截断哈希（`dept-u-<12hex>`），
+ * 杜绝 `slug()` 将不同中文部门名折叠成同一名字。
+ */
+export function departmentWorktreeId(department: string): string {
+	const name = department.trim();
+	if (!name) throw new Error("部门名不能为空，无法生成部门主分支标识");
+	if (ASCII_DEPT_ID_RE.test(name) && !name.startsWith("u-")) {
+		return `dept-${name}`;
+	}
+	const hash = createHash("sha256").update(name, "utf8").digest("hex").slice(0, 12);
+	return `dept-u-${hash}`;
+}
+
+/** 判断一条 worktree 记录是否为部门主分支工作树。 */
+export function isDepartmentWorktree(record: Pick<WorktreeRecord, "kind">): boolean {
+	return record.kind === "department";
 }
 
 /** 任务 worktree 放在对应团队的 Steward 状态目录。 */
@@ -414,7 +443,7 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 		for (const file of readdirSync(index)) {
 			try {
 				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
-				const { taskId, base, baseCommit, createdAt, owner, department, assigner, branch } = stored;
+				const { taskId, base, baseCommit, createdAt, owner, department, assigner, branch, kind, parentPath, parentTaskId } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
 				const path = canonicalDir(join(state, "worktrees", slug(taskId)));
@@ -430,6 +459,9 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 					...(typeof owner === "string" ? { owner } : {}),
 					...(typeof department === "string" ? { department } : {}),
 					...(typeof assigner === "string" ? { assigner } : {}),
+					...(kind === "task" || kind === "department" ? { kind } : {}),
+					...(typeof parentPath === "string" && parentPath ? { parentPath: canonicalDir(parentPath) } : {}),
+					...(typeof parentTaskId === "string" && parentTaskId ? { parentTaskId } : {}),
 				});
 			} catch {
 				// 旧 checkout 或索引损坏时仍可用 Git 的路径与分支找回现场，不猜合并目标。
@@ -1150,31 +1182,41 @@ export function createWorktree(input: {
 	taskId: string;
 	/** 所属团队名（默认 `"default"`，用于隔离 worktree 目录与分支命名）。 */
 	teamName?: string;
-	/** 并行派活时允许主目录保留已有改动，隔离 checkout 从 HEAD 建立。 */
+	/** 并行派活时允许基线目录保留已有改动，隔离 checkout 从基线 HEAD 建立。 */
 	allowDirty?: boolean;
 	owner?: string;
 	department?: string;
 	assigner?: string;
+	/** 工作树类型（`"department"` 表示部门主分支工作树，默认 `"task"`）。 */
+	kind?: "task" | "department";
+	/** 可选基线工作树目录（如父部门工作树）：从该目录当前分支与 HEAD 切出，并记为 `parentPath`。 */
+	baseDir?: string;
+	/** 可选父工作树标识（如父部门主分支 `dept-*`）。 */
+	parentTaskId?: string;
 }): WorktreeRecord {
 	const teamName = input.teamName ?? DEFAULT_TEAM;
 	// 统一经 realpathSync 规范化（兼容 macOS `/var` -> `/private/var` 等软链目录），
 	// 避免 `repoRoot(record.path) !== record.path` 导致 merge/remove/inspect 报错或重复登记。
 	const anchor = canonicalDir(input.root);
 	const repo = repoRoot(anchor) ?? anchor;
+	const baseTarget = input.baseDir ? canonicalDir(input.baseDir) : repo;
+	if (!existsSync(baseTarget)) throw new Error(`基线工作树目录不存在：${baseTarget}`);
+	const isNestedBase = canonicalDir(baseTarget) !== canonicalDir(repo);
 	const path = worktreePath(anchor, input.taskId, teamName);
 	const branch = worktreeBranch(input.taskId, teamName);
 	// `git worktree add` 要 checkout 整份仓库，慢起来没上限：这些 git 子进程（含建目录）全放在 lock 外。
 	// 持有 state 锁期间跑 git，另一个前台会话的结单会在 acquireProjectLock(timeout:0) 上立刻抛
 	// ProjectBusyError，用户看到的就是「无法写入任务账本…请稍后重试」且窗口无上限。
 	// 锁内只保留占用复核与登记落盘，两者都是微秒级的本地读写。
-	const base = currentBranch(repo);
+	const base = currentBranch(baseTarget);
 	if (!base) throw new Error("detached HEAD：没有分支可作基线，无法隔离");
-	if (!input.allowDirty && isDirty(repo)) {
-		throw new Error("主目录有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）");
+	if (!input.allowDirty && isDirty(baseTarget)) {
+		const where = isNestedBase ? "上级部门工作树" : "主目录";
+		throw new Error(`${where}有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）`);
 	}
 	// 明显的重复先快速失败，省掉一次 checkout；抢占并发仍由锁内二次复核兜底。
 	if (existsSync(path) || existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
-	const start = git(repo, ["rev-parse", "--verify", "HEAD"], false).stdout;
+	const start = git(baseTarget, ["rev-parse", "--verify", "HEAD"], false).stdout;
 	mkdirSync(dirname(path), { recursive: true });
 	if (!claimWorktree(path)) throw new Error(`已有待验收 worktree：${path}（占位文件：${path}.claim）`);
 	let added: ReturnType<typeof git>;
@@ -1205,6 +1247,9 @@ export function createWorktree(input: {
 		...(input.owner !== undefined ? { owner: input.owner } : {}),
 		...(input.department !== undefined ? { department: input.department } : {}),
 		...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
+		...(input.kind !== undefined ? { kind: input.kind } : {}),
+		...(isNestedBase ? { parentPath: baseTarget } : {}),
+		...(input.parentTaskId !== undefined ? { parentTaskId: input.parentTaskId } : {}),
 	};
 	let saved: WorktreeRecord;
 	try {
@@ -1322,7 +1367,12 @@ export function pendingGitState(root: string): { kind: PendingState["kind"]; rea
 
 export function mergeWorktree(
 	record: WorktreeRecord,
-	options: { /** 默认 false：主目录存在未提交项目改动时先拒绝合并，避免破坏主目录工作区或污染改动归因。 */ allowDirtyMain?: boolean } = {},
+	options: {
+		/** 默认 false：目标目录存在未提交项目改动时先拒绝合并，避免破坏工作区或污染改动归因。 */
+		allowDirtyMain?: boolean;
+		/** 可选合并目标目录（缺省优先使用 `record.parentPath`，否则回退根仓库 `record.root`）。 */
+		targetDir?: string;
+	} = {},
 ): {
 	ok: boolean;
 	commit?: string;
@@ -1336,23 +1386,33 @@ export function mergeWorktree(
 	ignoredOk?: boolean;
 } {
 	if (!record.base) return { ok: false, reason: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。" };
-	// 主目录停在一次没做完的操作上时，任何 git merge 都只会回一句含糊的
+	const targetDir = options.targetDir
+		? canonicalDir(options.targetDir)
+		: record.parentPath
+			? canonicalDir(record.parentPath)
+			: record.root;
+	const isNestedTarget = canonicalDir(targetDir) !== canonicalDir(record.root);
+	const targetLabel = isNestedTarget ? "上级部门工作树" : "主目录";
+	if (!existsSync(targetDir)) {
+		return { ok: false, reason: `${targetLabel}不存在（${targetDir}），无法合并回 ${record.base}。` };
+	}
+	// 目标目录停在一次没做完的操作上时，任何 git merge 都只会回一句含糊的
 	// "Merging is not possible because you have unmerged files."，用户分不清是自己哪一步做错了。
-	// 这一步必须排在分支校验之前：rebase 现场里主目录是 detached HEAD，先报「切回 main」
+	// 这一步必须排在分支校验之前：rebase 现场里目标目录是 detached HEAD，先报「切回 main」
 	// 会把人引去 `git switch main`，把 rebase 现场连根拔掉。也排在下面 `git add`/`commit` 之前，
 	// 否则 abort 后第二次调用会撞上「隔离目录已被提交过」之类的连带失败。
-	const pending = pendingState(record.root);
+	const pending = pendingState(targetDir);
 	if (pending) {
-		return { ok: false, reason: pendingReason(record.root, pending, false), conflicting: pending.conflicting };
+		return { ok: false, reason: pendingReason(targetDir, pending, false, undefined, undefined, targetLabel), conflicting: pending.conflicting };
 	}
-	const active = currentBranch(record.root);
+	const active = currentBranch(targetDir);
 	if (active !== record.base) {
-		return { ok: false, reason: `基线是 ${record.base}，主目录当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。` };
+		return { ok: false, reason: `基线是 ${record.base}，${targetLabel}当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。` };
 	}
 	if (!options.allowDirtyMain) {
-		const dirty = dirtyProjectFiles(record.root);
+		const dirty = dirtyProjectFiles(targetDir);
 		if (!dirty.ok) {
-			return { ok: false, reason: "读不到主目录工作区状态，为避免破坏未提交改动已中止合并。" };
+			return { ok: false, reason: `读不到${targetLabel}工作区状态，为避免破坏未提交改动已中止合并。` };
 		}
 		if (dirty.files.length > 0) {
 			const total = dirty.files.length + dirty.more;
@@ -1360,14 +1420,14 @@ export function mergeWorktree(
 			const extra = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
 			return {
 				ok: false,
-				reason: `主目录存在未提交的改动（共 ${total} 个文件），为避免破坏主目录工作区或污染改动归因，已拒绝合并。请先在主目录提交、暂存或清理后再重试：\n${listed}${extra}`,
+				reason: `${targetLabel}存在未提交的改动（共 ${total} 个文件），为避免破坏工作区或污染改动归因，已拒绝合并。请先在${targetLabel}提交、暂存或清理后再重试：\n${listed}${extra}`,
 			};
 		}
 	}
 	if (!existsSync(record.path)) return { ok: false, reason: `worktree 不见了：${record.path}` };
 	// 隔离目录自己也可能停在一次没做完的 Git 操作上（成员在 worktree 里 merge/rebase 时退出）。
 	// 这时 `git add -A` 会把冲突标记当成「已解决」暂存，`commit --only` 再失败，之后每次重试都卡在同一处；
-	// 先认出现场并拒绝，隔离目录与主目录都不动。这一步要排在分支校验之前：rebase 现场里 HEAD 本来就是 detached。
+	// 先认出现场并拒绝，隔离目录与目标目录都不动。这一步要排在分支校验之前：rebase 现场里 HEAD 本来就是 detached。
 	const innerPending = pendingState(record.path);
 	if (innerPending) {
 		return { ok: false, reason: pendingReason(record.path, innerPending, false, undefined, undefined, "隔离目录") };
@@ -1393,25 +1453,104 @@ export function mergeWorktree(
 		if (!committed.ok) return { ok: false, reason: `提交失败：${committed.stderr || committed.stdout}` };
 		committedNow = true;
 	}
-	if (currentBranch(record.root) !== record.base) return { ok: false, reason: `主目录已切换分支，请回到 ${record.base} 再合并。` };
-	const merged = git(record.root, ["merge", "--no-ff", "-m", `steward: merge ${record.taskId}`, `refs/heads/${record.branch}`]);
+	if (currentBranch(targetDir) !== record.base) return { ok: false, reason: `${targetLabel}已切换分支，请回到 ${record.base} 再合并。` };
+	const merged = git(targetDir, ["merge", "--no-ff", "-m", `steward: merge ${record.taskId}`, `refs/heads/${record.branch}`]);
 	if (merged.ok) {
-		const sha = git(record.root, ["rev-parse", "--short", "HEAD"]);
+		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 		return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
 	}
 	// 失败不一定是冲突：脏工作区、hook、权限、Git 配置都会让 merge 退出。
 	// 先按**实际落下的现场**判定，只有真留下 MERGE_HEAD / unmerged 条目才敢说「本次冲突」，
 	// 其余情形原样透传 git 的原始输出（自造文案会把用户引到错误的方向）。
-	const after = pendingState(record.root);
+	const after = pendingState(targetDir);
 	if (after) {
 		const detail = (merged.stderr || merged.stdout || "merge failed").trim();
 		return {
 			ok: false,
-			reason: pendingReason(record.root, after, true, detail, { taskId: record.taskId, committed: committedNow }),
+			reason: pendingReason(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, targetLabel),
 			conflicting: after.conflicting,
 		};
 	}
 	return { ok: false, reason: (merged.stderr || merged.stdout || "merge failed").trim(), conflicting: [] };
+}
+
+/**
+ * 将上级基线分支最新提交合入当前隔离/部门工作树（`worktree sync`）：
+ * - 上级分支已是当前分支祖先时直接返回 `alreadyUpToDate: true`；
+ * - 发生冲突时不 abort，将冲突现场保留在 `record.path` 供负责人在本部门工作树内自解。
+ */
+export function syncWorktree(
+	record: WorktreeRecord,
+	options: { fromBranch?: string; allowDirty?: boolean } = {},
+): {
+	ok: boolean;
+	alreadyUpToDate?: boolean;
+	commit?: string;
+	fromBranch?: string;
+	reason?: string;
+	conflicting?: string[];
+} {
+	const fromBranch = (options.fromBranch ?? record.base).trim();
+	if (!fromBranch) return { ok: false, reason: "缺少上级基线分支名，无法执行 sync。" };
+	if (!existsSync(record.path)) return { ok: false, reason: `worktree 不见了：${record.path}` };
+	const innerPending = pendingState(record.path);
+	if (innerPending) {
+		return {
+			ok: false,
+			fromBranch,
+			reason: pendingReason(record.path, innerPending, false, undefined, undefined, "当前工作树"),
+			conflicting: innerPending.conflicting,
+		};
+	}
+	const actualRepo = repoRoot(record.path);
+	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
+		return { ok: false, fromBranch, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
+	}
+	if (!git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${fromBranch}`]).ok) {
+		return { ok: false, fromBranch, reason: `上级基线分支不存在：${fromBranch}` };
+	}
+	if (!options.allowDirty) {
+		const dirty = dirtyProjectFiles(record.path);
+		if (!dirty.ok) {
+			return { ok: false, fromBranch, reason: "读不到当前工作树状态，为避免覆盖未提交改动已中止 sync。" };
+		}
+		if (dirty.files.length > 0) {
+			const total = dirty.files.length + dirty.more;
+			const listed = dirty.files.map((file) => `- ${file}`).join("\n");
+			const extra = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
+			return {
+				ok: false,
+				fromBranch,
+				reason: `当前工作树存在未提交改动（共 ${total} 个文件），请先提交或清理后再执行 sync：\n${listed}${extra}`,
+			};
+		}
+	}
+	if (git(record.path, ["merge-base", "--is-ancestor", `refs/heads/${fromBranch}`, "HEAD"]).ok) {
+		const sha = git(record.path, ["rev-parse", "--short", "HEAD"]);
+		return { ok: true, alreadyUpToDate: true, fromBranch, commit: sha.stdout || undefined };
+	}
+	const synced = git(record.path, [
+		"merge",
+		"--no-edit",
+		"-m",
+		`steward: sync ${record.taskId} from ${fromBranch}`,
+		`refs/heads/${fromBranch}`,
+	]);
+	if (synced.ok) {
+		const sha = git(record.path, ["rev-parse", "--short", "HEAD"]);
+		return { ok: true, alreadyUpToDate: false, fromBranch, commit: sha.stdout || undefined };
+	}
+	const after = pendingState(record.path);
+	if (after) {
+		const detail = (synced.stderr || synced.stdout || "sync failed").trim();
+		return {
+			ok: false,
+			fromBranch,
+			reason: pendingReason(record.path, after, true, detail, undefined, "当前工作树"),
+			conflicting: after.conflicting,
+		};
+	}
+	return { ok: false, fromBranch, reason: (synced.stderr || synced.stdout || "sync failed").trim(), conflicting: [] };
 }
 
 /**

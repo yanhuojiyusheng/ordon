@@ -4423,3 +4423,89 @@ await check("P1 回归：node_modules 投影隔离可写点缓存、重映射 Wi
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主分支、syncWorktree 拉齐上级基线与冲突保留", async () => {
+	const wt = await load("workflow/worktree.js");
+	assert(wt.departmentWorktreeId("eng") === "dept-eng", "ASCII 短部门名应生成可读 dept-eng");
+	assert(wt.departmentWorktreeId("研发部") !== wt.departmentWorktreeId("质量部"), "不同中文部门名不得发生 slug 碰撞");
+	assert(/^dept-u-[a-f0-9]{12}$/.test(wt.departmentWorktreeId("研发部")), `中文部门名应生成纯 ASCII 哈希 ID：${wt.departmentWorktreeId("研发部")}`);
+
+	const dir = freshRepo("wt-nested");
+	try {
+		// 1) 从根主分支切出部门主分支工作树
+		const deptId = wt.departmentWorktreeId("研发部");
+		const deptRec = wt.createWorktree({
+			root: dir,
+			taskId: deptId,
+			kind: "department",
+			department: "研发部",
+			owner: "m1",
+			assigner: "boss",
+		});
+		assert(wt.isDepartmentWorktree(deptRec) && !deptRec.parentPath, "一级部门主分支应记录 kind=department 且直属根仓");
+
+		// 2) 从部门主分支切出下属 worker 任务工作树（记录 parentPath & parentTaskId）
+		const childRec = wt.createWorktree({
+			root: dir,
+			baseDir: deptRec.path,
+			parentTaskId: deptId,
+			taskId: "t-worker-1",
+			department: "研发部",
+			owner: "w1",
+			assigner: "m1",
+		});
+		assert(childRec.base === deptRec.branch && childRec.parentPath === deptRec.path && childRec.parentTaskId === deptId, `子任务工作树应以部门主分支为基线：${JSON.stringify(childRec)}`);
+
+		// 落盘索引 reload 后仍保留 kind / parentPath / parentTaskId
+		const reloaded = wt.loadWorktrees(dir);
+		const loadedDept = reloaded.find((r) => r.taskId === deptId);
+		const loadedChild = reloaded.find((r) => r.taskId === "t-worker-1");
+		assert(loadedDept?.kind === "department" && loadedChild?.parentPath === deptRec.path && loadedChild?.parentTaskId === deptId, "loadWorktrees 应完整恢复嵌套字段");
+
+		// 3) worker 改文件并由部长 merge 进部门主分支（根主分支此时完全不受影响！）
+		writeFileSync(join(childRec.path, "dept-feature.txt"), "from worker\n", "utf8");
+		const mergedChild = wt.mergeWorktree(childRec);
+		assert(mergedChild.ok, `子任务应成功合并进部门主分支：${mergedChild.reason}`);
+		assert(readFileSync(join(deptRec.path, "dept-feature.txt"), "utf8").trim() === "from worker", "改动应落在部门工作树");
+		assert(!existsSync(join(dir, "dept-feature.txt")), "未合入根主分支前，主目录不得被改动");
+		wt.removeWorktree(childRec);
+
+		// 4) 根主分支同步前进（无冲突文件）→ syncWorktree 拉齐上级基线
+		writeFileSync(join(dir, "root-update.txt"), "root v2\n", "utf8");
+		execFileSync("git", ["add", "root-update.txt"], { cwd: dir });
+		execFileSync("git", ["commit", "-m", "root update"], { cwd: dir });
+
+		const synced = wt.syncWorktree(deptRec);
+		assert(synced.ok && synced.alreadyUpToDate === false, `syncWorktree 应拉齐上级提交：${JSON.stringify(synced)}`);
+		assert(readFileSync(join(deptRec.path, "root-update.txt"), "utf8").trim() === "root v2", "部门工作树应拿到上级最新提交");
+		const syncedAgain = wt.syncWorktree(deptRec);
+		assert(syncedAgain.ok && syncedAgain.alreadyUpToDate === true, "再次 sync 应直接报告 alreadyUpToDate");
+
+		// 5) 上级与部门改同一行制造冲突 → syncWorktree 不 abort 且保留冲突现场在部门工作树内
+		writeFileSync(join(deptRec.path, "shared.txt"), "dept line\n", "utf8");
+		execFileSync("git", ["add", "shared.txt"], { cwd: deptRec.path });
+		execFileSync("git", ["commit", "-m", "dept shared"], { cwd: deptRec.path });
+
+		writeFileSync(join(dir, "shared.txt"), "root line\n", "utf8");
+		execFileSync("git", ["add", "shared.txt"], { cwd: dir });
+		execFileSync("git", ["commit", "-m", "root shared"], { cwd: dir });
+
+		const conflictSync = wt.syncWorktree(deptRec);
+		assert(!conflictSync.ok && conflictSync.conflicting?.includes("shared.txt"), `冲突时应保留现场并列出冲突文件：${JSON.stringify(conflictSync)}`);
+		assert(wt.pendingGitState(deptRec.path)?.kind === "merge", "部门工作树应保留 MERGE_HEAD 供部长自解");
+		assert(!wt.pendingGitState(dir), "根主目录必须保持干净");
+
+		// 部长在部门工作树内解冲突提交，随后 boss 将部门主分支合入根主分支并清理
+		writeFileSync(join(deptRec.path, "shared.txt"), "resolved line\n", "utf8");
+		execFileSync("git", ["add", "shared.txt"], { cwd: deptRec.path });
+		execFileSync("git", ["commit", "--no-edit"], { cwd: deptRec.path });
+
+		const mergedDept = wt.mergeWorktree(deptRec);
+		assert(mergedDept.ok, `解冲突后部门主分支应顺利合入根主分支：${mergedDept.reason}`);
+		assert(readFileSync(join(dir, "dept-feature.txt"), "utf8").trim() === "from worker", "部门产物应进入根主分支");
+		assert(readFileSync(join(dir, "shared.txt"), "utf8").trim() === "resolved line", "部门解冲突结果应进入根主分支");
+		wt.removeWorktree(deptRec);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
