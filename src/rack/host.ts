@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync, type Stats } from "node:fs";
+import { join, resolve } from "node:path";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
 import type { ThinkingLevel } from "./model-spec.js";
@@ -1110,6 +1110,81 @@ const ACTIVITY_EVENTS = new Set([
 ]);
 
 /**
+ * 读一个小型元数据文件；只接受普通文件，且判型与读取共用同一个非阻塞 fd。
+ *
+ * 不能直接 `readFileSync(path)`：`<worktree>/.git` 被 FIFO 占位时读起来会阻塞到有写端为止（前台整轮卡死），
+ * 而「先 `existsSync` 再读」又给并发删除/替换留了窗口（如 team.ts 看板读取算法一致）。
+ * 返回 `undefined` 一律表示「不可当普通文件读」，由调用方按失效处理。
+ */
+function readRegularFile(path: string): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		if (!fstatSync(fd).isFile()) return undefined;
+		return readFileSync(fd, "utf8");
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/**
+ * 目录里的 git 元数据是否真的可用（只看文件系统，不拉 git 子进程）：
+ * - `.git` 是目录（含合法软链到目录）：元数据目录就是 `join(cwd, ".git")` 本身；
+ * - `.git` 是 gitfile（含软链到 gitfile）：`gitdir:` 目标必须是存在的目录；
+ * - 链接工作树（gitfile 的 gitdir 带 `commondir`）：私有 `HEAD` 在 gitdir 里，`objects/`、`refs/` 在公共目录里，
+ *   两处合起来判活，但不额外要求公共目录带 `HEAD`（否则会误拒少见的合法布局）；
+ * - 没有 `commondir` 的 gitdir 按 Git 语义当独立仓库：必须自带 `HEAD` + `objects/` + `refs/`。
+ *
+ * 为什么不能只 `existsSync(.git)`：worktree 被 `git worktree prune`/父仓被删后，目录与指针文件都还在，
+ * 但 git 已拒绝一切操作——这种现场再派活，成员会写进一封永远合不进去的目录，验收时才暴露。
+ */
+function gitWorktreeIntact(cwd: string): boolean {
+	const gitDir = resolveGitDir(cwd);
+	if (!gitDir) return false;
+	if (!existsSync(join(gitDir, "HEAD"))) return false;
+	const common = readRegularFile(join(gitDir, "commondir"));
+	// 独立的 gitdir（无 `commondir`）按 Git 语义就是仓库根，必须自带三件套；linked worktree 删掉
+	// `commondir` 后 gitdir 里没有 `objects/`，自然失效——不看「读不到当正常」。
+	if (common === undefined) return isRepoLayout(gitDir);
+	const target = common.trim();
+	// 空 `commondir` 是损坏的元数据（Git 也读不出根），不是「无此项」。
+	if (!target) return false;
+	const commonDir = resolve(gitDir, target);
+	return existsSync(join(commonDir, "objects")) && existsSync(join(commonDir, "refs"));
+}
+
+/**
+ * 解析 `.git` 指向的元数据目录；`undefined` = 不可用（缺失、坏链、FIFO/设备、链环、指针内容不合法）。
+ *
+ * 只做一次 `statSync` 让内核跟链（`statSync` 跟链、`lstatSync` 不跟），并 catch 一切错误：
+ * 软链成环抛 `ELOOP`、悬挂链抛 `ENOENT`，都按失效处理，不把异常漏给派活路径。
+ */
+function resolveGitDir(cwd: string): string | undefined {
+	const entry = join(cwd, ".git");
+	let stats: Stats | undefined;
+	try {
+		stats = statSync(entry, { throwIfNoEntry: false }) ?? undefined;
+	} catch {
+		return undefined;
+	}
+	if (!stats) return undefined;
+	if (stats.isDirectory()) return entry;
+	if (!stats.isFile()) return undefined;
+	const pointer = /^gitdir:\s*(.+)$/i.exec((readRegularFile(entry) ?? "").trim());
+	const target = pointer?.[1]?.trim();
+	if (!target) return undefined;
+	const gitDir = resolve(cwd, target);
+	return existsSync(gitDir) ? gitDir : undefined;
+}
+
+/** Git 仓库目录的最小结构（`is_git_directory()` 三件套）：`HEAD` + `objects/` + `refs/`，不解析引用本身。 */
+function isRepoLayout(dir: string): boolean {
+	return existsSync(join(dir, "HEAD")) && existsSync(join(dir, "objects")) && existsSync(join(dir, "refs"));
+}
+
+/**
  * rack 池：成员一律按名寻址，池负责决定它落在哪个进程、进程挂了怎么重拉。
  *
  * 重拉是惰性的——下一次 `prompt()` 发现进程不在就重新 spawn，并重放 spawn 命令。
@@ -1429,7 +1504,7 @@ export class RackPool implements Host {
 				this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 不可用，但旧会话释放失败：${(error as Error).message}`);
 				throw error;
 			}
-			const why = existsSync(stale) ? "已不是可用的 git worktree" : "已不存在";
+			const why = existsSync(stale) ? "存在但 git worktree 元数据已失效" : "已不存在";
 			const message = `成员 ${member} 的隔离目录 ${stale} ${why}：拒绝回落到项目主目录 ${this.options.cwd} 启动会话（避免误写根主分支），请重建 worktree 后重新 setMemberDir 再派活`;
 			this.options.onWarning?.(message);
 			throw new Error(message);
@@ -1524,7 +1599,7 @@ export class RackPool implements Host {
 	private dirUsable(dir: MemberDirectory): boolean {
 		if (!existsSync(dir.cwd)) return false;
 		if (!dir.worktreeLock || dir.cwd === this.options.cwd) return true;
-		return existsSync(join(dir.cwd, ".git"));
+		return gitWorktreeIntact(dir.cwd);
 	}
 
 

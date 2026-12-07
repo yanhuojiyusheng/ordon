@@ -6,7 +6,7 @@
 // 拉不起来、拉起来后被 SIGKILL、主动 shutdown。
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -1465,7 +1465,7 @@ await check("rack-routing：成员登记目录失联必须显式告警并拒绝�
 		const fakeLock = makeLock("wt-not-git.lock");
 		await pool.setMemberDir("w1", fakeWt, fakeLock);
 		const notGit = await pool.ensureMember("w1").catch((error) => error);
-		assert(notGit instanceof Error && notGit.message.includes("已不是可用的 git worktree"), `非 git 目录必须拒绝：${notGit}`);
+		assert(notGit instanceof Error && notGit.message.includes("git worktree 元数据已失效"), `非 git 目录必须拒绝：${notGit}`);
 		// 4. 重建 worktree 后重新登记即恢复，痕迹只在隔离目录里。
 		const wt = join(dir, "wt-rebuilt");
 		assert(git("worktree", "add", "-q", "-b", "steward/stale-rebuilt", wt).status === 0, "重建 worktree 要成功");
@@ -1475,6 +1475,205 @@ await check("rack-routing：成员登记目录失联必须显式告警并拒绝�
 		assert(typeof reply === "string", `重建后派活必须恢复：${reply instanceof Error ? reply.message : reply}`);
 		assert(existsSync(join(wt, "who.txt")), "本次写入必须落在新建的 worktree 里");
 		assert(!existsSync(join(dir, "who.txt")), "根主目录里仍不能出现成员写的文件");
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		await pool.abort("w1").catch(() => undefined);
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
+await check("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝派活（不写无法合入的现场）", async () => {
+	// 缺陷现场：`git worktree prune` / 父仓 `.git/worktrees/<name>` 被删后，worktree 目录与它的 `.git`
+	// 指针文件都还在，`existsSync(.git)` 为真 → 池照旧放行，成员把改动写进一个 git 已完全不认的目录，
+	// 直到 merge 才报「不是 git 仓库」。修复后按指针 → gitdir → commondir 三段判活，失效即 fail-closed。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-git-meta-"));
+	markManagedTempDir(dir);
+	const git = (...args) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
+	assert(git("init", "-q", "-b", "main").status === 0, "临时仓要能初始化");
+	assert(git("commit", "-q", "--allow-empty", "-m", "init").status === 0, "临时仓要有一个提交");
+	const wt = join(dir, "wt-meta");
+	assert(git("worktree", "add", "-q", "-b", "steward/meta", wt).status === 0, "worktree 要能建出来");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+		const content = messages.at(-1)?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+		const writing = text.includes("在目录里写");
+		const delta = writing
+			? { tool_calls: [{ index: 0, id: "meta-cwd", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "printf meta > who.txt" }) } }] }
+			: { content: "写入完成" };
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "meta-probe", object: "chat.completion.chunk", model: "meta-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, writing ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+	});
+	const warnings = [];
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const lockFile = join(dir, "wt-meta.lock");
+	new DatabaseSync(lockFile).close();
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions"), onWarning: (message) => warnings.push(message) });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "meta-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "meta-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/meta-probe", thinkingLevel: "low" });
+		// 1. 良好 worktree 必须照常放行（不误拒）。
+		await pool.setMemberDir("w1", wt, lockFile);
+		const ok = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof ok === "string", `良好 worktree 必须照常派活：${ok instanceof Error ? ok.message : ok}`);
+		assert(existsSync(join(wt, "who.txt")), "写入必须落在 worktree 里");
+		rmSync(join(wt, "who.txt"), { force: true });
+		// 2. 先只删 `commondir`：linked worktree 的 gitdir 建模上依赖它，删后 git 自己也不认这个目录。
+		const gitDir = spawnSync("git", ["rev-parse", "--git-dir"], { cwd: wt, encoding: "utf8" }).stdout.trim();
+		assert(gitDir.includes(".git/worktrees/"), `要能定位到 worktree 的 gitdir：${gitDir}`);
+		const commonFile = join(gitDir, "commondir");
+		const commonText = readFileSync(commonFile, "utf8");
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status === 0, "删 commondir 前 git 必须认这个 worktree");
+		rmSync(commonFile, { force: true });
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status !== 0, "删 commondir 后 git 自己必须拒绝该目录（实据）");
+		const noCommon = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(noCommon instanceof Error && noCommon.message.includes("git worktree 元数据已失效"), `commondir 失效必须拒绝：${noCommon}`);
+		assert(!existsSync(join(wt, "who.txt")), "commondir 失效时不得写入");
+		// 恢复 commondir 后无需重新登记即可放行（每次派活都重新校验）。
+		writeFileSync(commonFile, commonText);
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status === 0, "写回 commondir 后 git 必须重新认识该 worktree");
+		const healed = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof healed === "string", `写回 commondir 后必须放行：${healed instanceof Error ? healed.message : healed}`);
+		rmSync(join(wt, "who.txt"), { force: true });
+		// 3. `.git` 指针被 FIFO 占位：必须立即判失效，不能把前台阻塞在读上（原 existsSync 不阻塞，这是回归防线）。
+		const pointerFile = join(wt, ".git");
+		const pointerText = readFileSync(pointerFile, "utf8");
+		rmSync(pointerFile, { force: true });
+		const fifo = spawnSync("mkfifo", [pointerFile], { encoding: "utf8" });
+		if (fifo.status === 0) {
+			const started = Date.now();
+			const fifoRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+			const elapsed = Date.now() - started;
+			assert(fifoRefused instanceof Error && fifoRefused.message.includes("git worktree 元数据已失效"), `FIFO 占位必须拒绝：${fifoRefused}`);
+			assert(elapsed < 5_000, `FIFO 占位不得把派活阻塞住（耗时 ${elapsed}ms）`);
+			assert(!existsSync(join(wt, "who.txt")), "FIFO 占位时不得写入");
+			rmSync(pointerFile, { force: true });
+		}
+		writeFileSync(pointerFile, pointerText);
+		// 4. 整份 gitdir 被删（目录与 `.git` 指针文件都留着）——上一轮回归的原现场。
+		rmSync(gitDir, { recursive: true, force: true });
+		assert(existsSync(join(wt, ".git")), "`.git` 指针文件必须还在（这才是真正的缺陷现场）");
+		rmSync(join(wt, "who.txt"), { force: true });
+		// 3. 派活必须被拒绝，并点名元数据失效。
+		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(refused instanceof Error, `元数据失效时派活必须失败：${refused}`);
+		assert(refused.message.includes("拒绝回落到项目主目录"), `拒绝理由要点名安全语义：${refused.message}`);
+		assert(refused.message.includes("git worktree 元数据已失效"), `拒绝理由要点到元数据失效：${refused.message}`);
+		assert(warnings.some((message) => message.includes("git worktree 元数据已失效")), `必须显式告警：${warnings.join(" | ")}`);
+		assert(!existsSync(join(wt, "who.txt")), "元数据失效的目录里不能再有成员写入");
+		// 4. 登记保留：同一条派活继续拒绝（不是一次性偶发），恢复靠重新登记。
+		const again = await pool.ensureMember("w1").catch((error) => error);
+		assert(again instanceof Error && again.message.includes("git worktree 元数据已失效"), `登记未更新前必须持续拒绝：${again}`);
+		// 5. 重建并重新登记后恢复。
+		git("worktree", "prune");
+		const wt2 = join(dir, "wt-meta-2");
+		assert(git("worktree", "add", "-q", "-b", "steward/meta-2", wt2).status === 0, "重建 worktree 要成功");
+		const lock2 = join(dir, "wt-meta-2.lock");
+		new DatabaseSync(lock2).close();
+		await pool.setMemberDir("w1", wt2, lock2);
+		const recovered = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof recovered === "string", `重新登记后必须恢复：${recovered instanceof Error ? recovered.message : recovered}`);
+		assert(existsSync(join(wt2, "who.txt")), "恢复后写入必须落在新 worktree 里");
+		// 6. 合法软链：`.git` 软链到 gitfile / 仓库目录时 Git 照常工作（rc=0），门禁必须跟随，不能误拒。
+		const soft = join(dir, "wt-soft");
+		assert(git("worktree", "add", "-q", "-b", "steward/soft", soft).status === 0, "软链用例 worktree 要能建出来");
+		const softLock = join(dir, "wt-soft.lock");
+		new DatabaseSync(softLock).close();
+		const softPointer = readFileSync(join(soft, ".git"), "utf8");
+		const softLink = join(dir, "wt-soft.gitfile");
+		writeFileSync(softLink, softPointer);
+		rmSync(join(soft, ".git"), { force: true });
+		symlinkSync(softLink, join(soft, ".git"));
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: soft, encoding: "utf8" }).status === 0, "软链到 gitfile 时 Git 自己必须认（rc=0）");
+		await pool.setMemberDir("w1", soft, softLock);
+		const viaLink = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof viaLink === "string", `合法 gitfile 软链必须放行：${viaLink instanceof Error ? viaLink.message : viaLink}`);
+		assert(existsSync(join(soft, "who.txt")), "软链 worktree 里必须能写入");
+		// 坏链（悬垂）必须拒绝，并以 Git rc=128 为实据。
+		rmSync(join(soft, ".git"), { force: true });
+		symlinkSync(join(dir, "does-not-exist"), join(soft, ".git"));
+		// Git 会向上找父仓：临时仓本身是仓库，必须用 ceiling 拦住向上回退才看得到「悬垂链=不可用」。
+		const ceiling = { cwd: soft, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir } };
+		assert(spawnSync("git", ["status", "--porcelain"], ceiling).status !== 0, "悬垂软链时 Git 必须拒绝（实据）");
+		const dangling = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(dangling instanceof Error && dangling.message.includes("git worktree 元数据已失效"), `悬垂软链必须拒绝：${dangling}`);
+		// 7. 未出生分支（HEAD 指向尚不存在的引用）是合法 live 仓库：不能因为「引用不存在」被误拒。
+		const unborn = join(dir, "wt-unborn");
+		assert(git("worktree", "add", "-q", "-b", "steward/unborn-base", unborn).status === 0, "未出生分支 worktree 要能建出来");
+		assert(spawnSync("git", ["symbolic-ref", "HEAD", "refs/heads/brand-new"], { cwd: unborn, encoding: "utf8" }).status === 0, "要把 HEAD 指到未出生分支");
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: unborn, encoding: "utf8" }).status === 0, "未出生分支下 Git status 必须 rc=0（实据）");
+		const unbornLock = join(dir, "wt-unborn.lock");
+		new DatabaseSync(unbornLock).close();
+		await pool.setMemberDir("w1", unborn, unbornLock);
+		const unbornOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof unbornOk === "string", `未出生分支必须放行：${unbornOk instanceof Error ? unbornOk.message : unbornOk}`);
+		// 8. HEAD+objects 但缺 refs/ 的「半截 gitdir」：结构判据必须与 Git 一致地拒绝（实据 rc=128）。
+		const half = join(dir, "wt-half");
+		mkdirSync(half, { recursive: true });
+		const halfGitDir = join(dir, "half-gitdir");
+		mkdirSync(halfGitDir, { recursive: true });
+		writeFileSync(join(halfGitDir, "HEAD"), "ref: refs/heads/main\n");
+		mkdirSync(join(halfGitDir, "objects"), { recursive: true });
+		writeFileSync(join(half, ".git"), `gitdir: ${halfGitDir}\n`);
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: half, encoding: "utf8" }).status !== 0, "半截 gitdir 下 Git 必须报 not a git repository（实据）");
+		const halfLock = join(dir, "wt-half.lock");
+		new DatabaseSync(halfLock).close();
+		await pool.setMemberDir("w1", half, halfLock);
+		const halfRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(halfRefused instanceof Error && halfRefused.message.includes("git worktree 元数据已失效"), `半截 gitdir 必须拒绝：${halfRefused}`);
+		assert(!existsSync(join(half, "who.txt")), "半截 gitdir 里不得写入");
+		// 9. 无文件污染的 `git init`（指针目录入口）：`.git` 是目录时元数据目录就是它本身，必须照常放行。
+		const fresh = join(dir, "wt-fresh");
+		assert(git("init", "-q", "-b", "main", fresh).status === 0 && !existsSync(join(fresh, ".git", "refs", "heads", "main")),
+			"fresh 仓必须还没出生任何分支");
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: fresh, encoding: "utf8" }).status === 0, "空 git init 目录 Git 必须认（实据）");
+		const freshLock = join(dir, "wt-fresh.lock");
+		new DatabaseSync(freshLock).close();
+		await pool.setMemberDir("w1", fresh, freshLock);
+		const freshOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof freshOk === "string", `空 git init 目录必须放行：${freshOk instanceof Error ? freshOk.message : freshOk}`);
+		assert(existsSync(join(fresh, "who.txt")), "写入必须落在该目录");
+		// 10. `.git` 软链到另一个仓库的元数据目录：Git rc=0，门禁必须跟随放行。
+		const metaRepo = join(dir, "meta-repo");
+		assert(git("init", "-q", "-b", "main", metaRepo).status === 0, "目标仓要能初始化");
+		const linkDir = join(dir, "wt-linkdir");
+		mkdirSync(linkDir, { recursive: true });
+		symlinkSync(join(metaRepo, ".git"), join(linkDir, ".git"));
+		const ceilingOf = (target) => ({ cwd: target, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir } });
+		assert(spawnSync("git", ["status", "--porcelain"], ceilingOf(linkDir)).status === 0, "软链到元数据目录时 Git 必须认（实据）");
+		const linkLock = join(dir, "wt-linkdir.lock");
+		new DatabaseSync(linkLock).close();
+		await pool.setMemberDir("w1", linkDir, linkLock);
+		const linkOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof linkOk === "string", `软链目录必须放行：${linkOk instanceof Error ? linkOk.message : linkOk}`);
+		// 11. 软链成环（ELOOP）：拒绝且不抛未捕获异常、不阻塞。
+		const loopDir = join(dir, "wt-loop");
+		mkdirSync(loopDir, { recursive: true });
+		symlinkSync(join(loopDir, ".git"), join(loopDir, ".git"));
+		const loopLock = join(dir, "wt-loop.lock");
+		new DatabaseSync(loopLock).close();
+		// 换目录本身就可能先被 rack 侧 fail-closed 拦下（`worktree 不见了`），错误必须可见而不是抛穿宿主。
+		const loopSet = await pool.setMemberDir("w1", loopDir, loopLock).then(() => undefined, (error) => error);
+		const loopRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		const loopMessage = `${loopSet instanceof Error ? loopSet.message : ""}${loopRefused instanceof Error ? loopRefused.message : ""}`;
+		assert(loopMessage.includes("worktree 不见了") || loopMessage.includes("git worktree 元数据已失效"), `链环必须可见地拒绝：${loopMessage || "没有任何错误"}`);
+		assert(!existsSync(join(loopDir, "who.txt")), "链环目录里不得写入");
 	} finally {
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
