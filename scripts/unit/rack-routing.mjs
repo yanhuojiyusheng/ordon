@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { assert, check, load, markManagedTempDir, root, skip, hostModule } from "./lib/context.mjs";
 
@@ -1391,5 +1392,96 @@ await check("rack-routing：RPC 超时计时器 unref，不再替派活守住进
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：成员登记目录失联必须显式告警并拒绝在根主目录起会话，重建 worktree 后自动恢复", async () => {
+	// 缺陷现场：`ensureBoundMember` 见登记目录不存在就把它从 Map 删掉，`memberDirOf` 回落 `options.cwd`，
+	// 成员于是悄悄在**根主目录**起会话——下一次 write/bash 直接改到根主分支，前台只看到一句「已回落」。
+	// 修复后：保留登记、告警点名失联目录与根主目录、抛出拒绝；重新 `setMemberDir` 到新 worktree 即恢复。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-stale-dir-"));
+	markManagedTempDir(dir);
+	// 真 git 仓：成员在根主目录写入会留下可检测的脏文件，并且「非 git 目录」分支也要能用真实仓库对照。
+	const git = (...args) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
+	assert(git("init", "-q", "-b", "main").status === 0, "临时仓要能初始化");
+	assert(git("commit", "-q", "--allow-empty", "-m", "init").status === 0, "临时仓要有一个提交");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const stale = join(dir, "wt-stale");
+	mkdirSync(stale, { recursive: true });
+	// 模型只回一个 bash 写文件调用：真的落到哪儿一眼能看出来。
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+		const content = messages.at(-1)?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+		const writing = text.includes("在目录里写");
+		const delta = writing
+			? { tool_calls: [{ index: 0, id: "stale-cwd", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "printf stale > who.txt" }) } }] }
+			: { content: "写入完成" };
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "stale-probe", object: "chat.completion.chunk", model: "stale-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, writing ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+	});
+	const warnings = [];
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions"), onWarning: (message) => warnings.push(message) });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "stale-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "stale-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/stale-probe", thinkingLevel: "low" });
+		// rack 把 worktreeLock 当 SQLite 打开（共享 checkout 释放探针），这里必须是真库文件。
+		const makeLock = (name) => {
+			const file = join(dir, name);
+			new DatabaseSync(file).close();
+			return file;
+		};
+		const lockFile = makeLock("wt-stale.lock");
+		await pool.setMemberDir("w1", stale, lockFile);
+		rmSync(stale, { recursive: true, force: true });
+		// 1. 派活必须失败并点名：不能悄悄落到根主目录。
+		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(refused instanceof Error, `目录失联时派活必须失败：${refused}`);
+		assert(refused.message.includes("拒绝回落到项目主目录"), `拒绝理由要点名安全语义：${refused.message}`);
+		assert(refused.message.includes(stale), `拒绝理由要点到失联目录：${refused.message}`);
+		assert(refused.message.includes(dir), `拒绝理由要点到项目主目录：${refused.message}`);
+		// 告警必须真的走到宿主（RackPool 不注入 onWarning 时才是静默的）。
+		assert(warnings.some((message) => message.includes(stale) && message.includes("拒绝")), `必须显式告警：${warnings.join(" | ")}`);
+		assert(!existsSync(join(dir, "who.txt")), "根主目录里不能出现成员写的文件");
+		assert(git("status", "--porcelain", "--untracked-files=no").stdout.trim() === "", "根主目录必须保持干净（已跟踪文件没有被误写）");
+		// 2. 同一条派活在登记未更新前仍拒绝（不是一次性偶发）。
+		const stillRefused = await pool.ensureMember("w1").catch((error) => error);
+		assert(stillRefused instanceof Error && stillRefused.message.includes("拒绝回落到项目主目录"), `登记未更新前必须持续拒绝：${stillRefused}`);
+		// 3. 存在但不是 git worktree 的登记目录同样拒绝（否则写进一个游离目录，同样丢改动）。
+		const fakeWt = join(dir, "wt-not-git");
+		mkdirSync(fakeWt, { recursive: true });
+		const fakeLock = makeLock("wt-not-git.lock");
+		await pool.setMemberDir("w1", fakeWt, fakeLock);
+		const notGit = await pool.ensureMember("w1").catch((error) => error);
+		assert(notGit instanceof Error && notGit.message.includes("已不是可用的 git worktree"), `非 git 目录必须拒绝：${notGit}`);
+		// 4. 重建 worktree 后重新登记即恢复，痕迹只在隔离目录里。
+		const wt = join(dir, "wt-rebuilt");
+		assert(git("worktree", "add", "-q", "-b", "steward/stale-rebuilt", wt).status === 0, "重建 worktree 要成功");
+		const rebuiltLock = makeLock("wt-rebuilt.lock");
+		await pool.setMemberDir("w1", wt, rebuiltLock);
+		const reply = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof reply === "string", `重建后派活必须恢复：${reply instanceof Error ? reply.message : reply}`);
+		assert(existsSync(join(wt, "who.txt")), "本次写入必须落在新建的 worktree 里");
+		assert(!existsSync(join(dir, "who.txt")), "根主目录里仍不能出现成员写的文件");
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		await pool.abort("w1").catch(() => undefined);
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 	}
 });

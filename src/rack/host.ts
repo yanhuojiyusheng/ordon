@@ -1417,16 +1417,22 @@ export class RackPool implements Host {
 			this.rolesToRefresh.delete(member);
 		}
 		const dir = this.memberDirs.get(member);
-		if (dir && !existsSync(dir.cwd)) {
+		// 登记目录失联（被删 / 被换成非 git 仓库）时必须 fail-closed：旧行为是把它从登记里删掉、让 `memberDirOf`
+		// 回落 `options.cwd`，成员于是在**根主目录（root 主分支）**里起会话，下一次 bash/write 就直接改到根主分支
+		// 而不报错；调用方（worktree-coordinator / runtime-tasks）只会在下次派活前重新 `setMemberDir`，所以这里
+		// 保留登记、显式告警并拒绝兜底启动，等新目录登记进来后自然恢复。
+		if (dir && !this.dirUsable(dir)) {
 			const stale = dir.cwd;
 			try {
 				await rack.releaseDir(member);
 			} catch (error) {
-				this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 已不存在，但旧会话释放失败：${(error as Error).message}`);
+				this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 不可用，但旧会话释放失败：${(error as Error).message}`);
 				throw error;
 			}
-			this.memberDirs.delete(member);
-			this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 已不存在，已释放旧会话并回落到项目主目录 ${this.options.cwd}`);
+			const why = existsSync(stale) ? "已不是可用的 git worktree" : "已不存在";
+			const message = `成员 ${member} 的隔离目录 ${stale} ${why}：拒绝回落到项目主目录 ${this.options.cwd} 启动会话（避免误写根主分支），请重建 worktree 后重新 setMemberDir 再派活`;
+			this.options.onWarning?.(message);
+			throw new Error(message);
 		}
 		const liveDir = this.memberDirs.get(member);
 		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, liveDir?.cwd, liveDir?.worktreeLock);
@@ -1513,6 +1519,14 @@ export class RackPool implements Host {
 	memberDirOf(member: string): string {
 		return this.memberDir(member) ?? this.options.cwd;
 	}
+
+	/** 登记目录还能不能拿来起会话：主目录等价于「未登记」直接放行；登记了 worktreeLock 的必须是真实 git worktree。 */
+	private dirUsable(dir: MemberDirectory): boolean {
+		if (!existsSync(dir.cwd)) return false;
+		if (!dir.worktreeLock || dir.cwd === this.options.cwd) return true;
+		return existsSync(join(dir.cwd, ".git"));
+	}
+
 
 	/** 成员当前被指到哪个工作目录（缺省就是项目主目录）。 */
 	memberDir(member: string): string | undefined {
