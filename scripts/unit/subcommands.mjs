@@ -1749,7 +1749,7 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 	const cacheBase = options.cacheBase ?? mkdtempSync(join(tmpdir(), "steward-unit-cold-"));
 	const gate = join(cacheBase, "gate");
 	const readyFile = `${gate}.ready`;
-	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", "plan-draft"], {
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), "plan-draft"], {
 		cwd: root,
 		env: {
 			...process.env,
@@ -1833,6 +1833,26 @@ await check("unit runner：冷构建期收到 SIGINT/SIGTERM 也走中断汇总�
 			res.leftovers.length === 0,
 			`${signal}：本次独占的临时编译目录必须清掉，实际残留 ${res.leftovers.join(", ")}`,
 		);
+		assert(
+			!res.out.includes("中断收口未完全回收"),
+			`${signal}：正常组杀可能短暂误报，但有界退避轮询后不得再出现在汇总里：out=${res.out}`,
+		);
+	}
+});
+
+await check("unit runner：--no-cache 冷编译期中断同样无回收误报，现场收净", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	for (const signal of ["SIGINT", "SIGTERM"]) {
+		const res = await runColdBuildInterrupt(signal, signal === "SIGINT" ? 130 : 143, { args: ["--no-cache"] });
+		assert(res.wrapperPid > 0, `${signal}/--no-cache：应先命中闸门才发信号：out=${res.out}`);
+		assert(res.exitCode === (signal === "SIGINT" ? 130 : 143), `${signal}/--no-cache：退出码不符：${res.exitCode}`);
+		assert(res.out.includes("unit: 中断（收到 " + signal + "）"), `${signal}/--no-cache：必须打印中断汇总：out=${res.out}`);
+		assert(!res.out.includes("中断收口未完全回收"), `${signal}/--no-cache：不得出现回收误报：out=${res.out}`);
+		assert(!res.wrapperGroupAfter && !res.wrapperAlive, `${signal}/--no-cache：编译进程与进程组必须收净`);
+		assert(res.leftovers.length === 0, `${signal}/--no-cache：独占临时目录必须清掉，残留 ${res.leftovers.join(", ")}`);
 	}
 });
 
@@ -1878,6 +1898,169 @@ await check("unit runner：外部 STEWARD_UNIT_BUILD 既有快照在中途中断
 		assert(!res.wrapperGroupAfter, "编译进程组必须收净");
 	} finally {
 		rmSync(external, { recursive: true, force: true });
+	}
+});
+
+async function spawnUnitWithGate(options = {}) {
+	const { mkdtempSync } = await import("node:fs");
+	const { spawn } = await import("node:child_process");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { root } = await import("./lib/context.mjs");
+	const cacheBase = mkdtempSync(join(tmpdir(), "steward-unit-gate-"));
+	const gate = join(cacheBase, "gate");
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), "plan-draft"], {
+		cwd: root,
+		env: {
+			...process.env,
+			STEWARD_UNIT_BUILD: "",
+			PI_UNIT_CACHE_DIR: cacheBase,
+			PI_UNIT_COMPILE_GATE: gate,
+			PI_UNIT_VERBOSE: "",
+			...(options.env ?? {}),
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => {
+		out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		out += chunk;
+	});
+	const closed = new Promise((resolve) => {
+		child.on("close", (code, signal) => resolve({ code, signal }));
+		child.on("error", (error) => resolve({ code: null, signal: null, error }));
+	});
+	return { child, closed, gate, cacheBase, out: () => out };
+}
+
+async function waitForFile(file, timeoutMs) {
+	const { existsSync } = await import("node:fs");
+	const deadline = Date.now() + timeoutMs;
+	while (!existsSync(file) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+	return existsSync(file);
+}
+
+function pidAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+await check("unit runner：闸门被弃置（runner 被硬杀）时包装进程随父自愈退出，不留孤儿", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，闸门自愈按 POSIX 校验");
+		return;
+	}
+	const { readFileSync, rmSync } = await import("node:fs");
+	const g = await spawnUnitWithGate();
+	try {
+		assert(await waitForFile(`${g.gate}.ready`, 15_000), `应先落 ready 文件：out=${g.out()}`);
+		const wrapperPid = Number(readFileSync(`${g.gate}.ready`, "utf8").trim());
+		assert(pidAlive(wrapperPid), `包装进程应在等握手（pid=${wrapperPid}）`);
+		// 模拟 runner 被硬杀：SIGKILL 给不了清理机会，包装进程必须靠父死检测自愈。
+		g.child.kill("SIGKILL");
+		await g.closed;
+		const deadline = Date.now() + 4_000;
+		while (pidAlive(wrapperPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+		assert(!pidAlive(wrapperPid), `包装进程应在父进程死后自愈退出（pid=${wrapperPid}）`);
+		assert(!groupAlive(wrapperPid), `包装进程组必须收净（pid=${wrapperPid}）`);
+	} finally {
+		rmSync(g.cacheBase, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：闸门迟迟收不到 go 时按握手超时自愈，空产物不会被当成编译成功", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，闸门自愈按 POSIX 校验");
+		return;
+	}
+	const { rmSync } = await import("node:fs");
+	const g = await spawnUnitWithGate({ env: { PI_UNIT_GATE_TIMEOUT_MS: "600" } });
+	try {
+		assert(await waitForFile(`${g.gate}.ready`, 15_000), `应先落 ready 文件：out=${g.out()}`);
+		// 故意不写 go：等握手超时发生，runner 必须明确失败而不是发布空产物。
+		const { code } = await g.closed;
+		assert(code !== 0, `握手超时必须让构建失败而不是继续：code=${code} out=${g.out()}`);
+		assert(g.out().includes("闸门握手超时"), `应打印握手超时诊断：out=${g.out()}`);
+		assert(!g.out().includes("项全部通过"), `握手超时不得进入用例执行：out=${g.out()}`);
+	} finally {
+		rmSync(g.cacheBase, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：闸门正常握手的冷编译不受自愈影响", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，闸门自愈按 POSIX 校验");
+		return;
+	}
+	const { rmSync, writeFileSync } = await import("node:fs");
+	const g = await spawnUnitWithGate({ env: { PI_UNIT_GATE_TIMEOUT_MS: "600" } });
+	try {
+		assert(await waitForFile(`${g.gate}.ready`, 15_000), `应先落 ready 文件：out=${g.out()}`);
+		writeFileSync(`${g.gate}.go`, "", "utf8");
+		const { code } = await g.closed;
+		assert(code === 0, `正常握手必须完整编译并跑完：code=${code} out=${g.out()}`);
+		assert(g.out().includes("项全部通过"), `应正常结算用例：out=${g.out()}`);
+		assert(!g.out().includes("闸门握手超时"), `正常握手不应自愈退出：out=${g.out()}`);
+	} finally {
+		rmSync(g.cacheBase, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：人造真残留（信号投递失败）仍报 WARN，不被退避轮询吞掉", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，残留告警按 POSIX 校验");
+		return;
+	}
+	const { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { root } = await import("./lib/context.mjs");
+	const { compileIntoDir, abortInflightBuild } = await import("./lib/build-cache.mjs");
+	const sandbox = mkdtempSync(join(tmpdir(), "steward-residual-"));
+	const modules = join(sandbox, "node_modules");
+	mkdirSync(join(modules, ".bin"), { recursive: true });
+	writeFileSync(join(modules, ".bin", "tsc"), "#!/bin/sh\nexec sleep 30\n", "utf8");
+	chmodSync(join(modules, ".bin", "tsc"), 0o755);
+	const targetDir = join(sandbox, "build");
+	mkdirSync(targetDir, { recursive: true });
+	const build = compileIntoDir(targetDir, root, modules).catch((error) => error);
+	let pid = 0;
+	const originalKill = process.kill;
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		// 模拟信号投递失败（EPERM 一类）：组杀与单进程杀都打不进去，child 不会退出。
+		process.kill = (target, signal) => {
+			if (signal === "SIGKILL" || signal === 0) {
+				const error = new Error("EPERM: simulated");
+				error.code = "EPERM";
+				throw error;
+			}
+			return originalKill.call(process, target, signal);
+		};
+		const warnings = await abortInflightBuild();
+		assert(
+			warnings.some((line) => line.includes("编译子进程未能确认回收")),
+			`真残留必须报警：warnings=${JSON.stringify(warnings)}`,
+		);
+		pid = Number((warnings.join(" ").match(/pid=(\d+)/) ?? [])[1]);
+	} finally {
+		process.kill = originalKill;
+		if (pid > 0) {
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				// 已退出
+			}
+		}
+		await build;
+		rmSync(sandbox, { recursive: true, force: true });
 	}
 });
 

@@ -257,13 +257,30 @@ const COMPILE_GATE_WRAPPER = [
 	'const ready = process.env.PI_UNIT_GATE_READY;',
 	'const go = process.env.PI_UNIT_GATE_GO;',
 	'const cmd = JSON.parse(process.env.PI_UNIT_GATE_CMD);',
+	"const parentPid = process.ppid;",
+	'const handshakeMs = Number(process.env.PI_UNIT_GATE_TIMEOUT_MS || 2500);',
+	"const startedAt = Date.now();",
 	'fs.writeFileSync(ready, String(process.pid), "utf8");',
+	"let spawned = null;",
 	"const timer = setInterval(() => {",
-	'\tif (!fs.existsSync(go)) return;',
-	"\tclearInterval(timer);",
-	'\tconst child = spawn(cmd.bin, cmd.args, { stdio: "inherit" });',
-	'\tchild.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));',
-	'\tchild.on("error", () => process.exit(1));',
+	"\t// 闸门被弃置：父进程（单测 runner）被杀或已退出时变成孤儿进程，必须自愈退出，",
+	"\t// 并把已经拉起的编译子进程一起带走，别让对方长期驻留继续写构建目录。",
+	"\tif (process.ppid !== parentPid) {",
+	"\t\tclearInterval(timer);",
+	'\t\ttry { spawned?.kill("SIGKILL"); } catch {}',
+	"\t\tprocess.exit(0);",
+	"\t}",
+	"\t// 闸门被弃置的另一种形态：runner 还活着（被挂起或调度停滞）但握手迟迟不到，同样要自愈退出；",
+	"\t// 以非 0 退出码收场，避免空产物被当成编译成功发布。",
+	"\tif (!spawned && Date.now() - startedAt > handshakeMs) {",
+	"\t\tclearInterval(timer);",
+	'\t\tprocess.stderr.write("闸门握手超时（" + handshakeMs + "ms 内未收到 go），自适应退出\\n");',
+	"\t\tprocess.exit(2);",
+	"\t}",
+	'\tif (spawned || !fs.existsSync(go)) return;',
+	'\tspawned = spawn(cmd.bin, cmd.args, { stdio: "inherit" });',
+	'\tspawned.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));',
+	'\tspawned.on("error", () => process.exit(1));',
 	"}, 25);",
 ].join("\n");
 
@@ -309,6 +326,20 @@ function killProcessGroup(child) {
 	return child.exitCode !== null || child.signalCode !== null;
 }
 
+/**
+ * 组杀之后组内成员（尤其孙进程）不会瞬时消失：退出信号与「退组」之间还有调度窗口。
+ * 这里按 25ms 退避、总时长 ≤300ms 有界轮询，等组真正散掉再判定，避免把正常回收误报成孤儿。
+ */
+async function waitForGroupGone(pid, timeoutMs = 300) {
+	if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return true;
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!groupAlive(pid)) return true;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	return !groupAlive(pid);
+}
+
 function waitForExit(child, timeoutMs = 2_000) {
 	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
 	return new Promise((resolve) => {
@@ -333,8 +364,8 @@ export async function abortInflightBuild() {
 		const { child } = inflight;
 		const killedByGroup = killProcessGroup(child);
 		const exited = await waitForExit(child);
-		const leftoverGroup = process.platform !== "win32" && groupAlive(child.pid);
-		if (!exited || leftoverGroup || (!killedByGroup && process.platform !== "win32")) {
+		const groupGone = process.platform === "win32" ? true : await waitForGroupGone(child.pid);
+		if (!exited || !groupGone || (!killedByGroup && process.platform !== "win32")) {
 			warnings.push(`编译子进程未能确认回收（pid=${child.pid ?? "unknown"}）：中断收口可能遗留孤儿`);
 		}
 	}
