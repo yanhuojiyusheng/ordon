@@ -308,7 +308,15 @@ export class StewardRuntime {
 		this.config = loaded.config;
 		this.configNotice = loaded.globalError;
 		this.defaultModel = options.defaultModel;
-		ensureDirs(this.paths);
+		// 目录降级（status/reports 被占成普通文件等）不是致命错误：按条交给前台告警，
+		// 否则启动看起来正常、功能却静默缺席。回调自己抛错也要逐条隔离，绝不能挡住构造。
+		for (const warning of ensureDirs(this.paths)) {
+			try {
+				this.options.onWarning?.(warning);
+			} catch {
+				// 告警回调坏了只丢这条提示，启动继续。
+			}
+		}
 		this.team = loadTeam(this.paths);
 		if (migrateDirect(this.team)) alignDepartments(this.team);
 		this.teamStatKey = fileStatKey(this.paths.team);

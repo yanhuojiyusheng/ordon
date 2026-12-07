@@ -4,6 +4,7 @@ import {
 	readFileSync,
 	readdirSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	join,
@@ -897,3 +898,49 @@ async function closingFinishBody(outcome) {
 
 await check("closing-finish：closing 期 done 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("done"));
 await check("closing-finish：closing 期 cancelled 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("cancelled"));
+
+// ---------------------------------------------------------------- 启动目录降级
+await check("startup-dirs：status/reports 被普通文件占用时构造期通过 onWarning 报路径与原因，正常目录不告警", () => {
+	const { dir, paths } = freshProject("startup-dirs-");
+	const normal = [];
+	const clean = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => normal.push(message) });
+	try {
+		assert(normal.length === 0, `正常目录不得在构造期告警：${JSON.stringify(normal)}`);
+	} finally {
+		clean.stop();
+	}
+	// 合成坏环境：把 status / reports 目录换成普通文件，模拟单项初始化失败。
+	for (const subdir of [paths.status, paths.reports]) {
+		rmSync(subdir, { recursive: true, force: true });
+		writeFileSync(subdir, "occupied", "utf8");
+	}
+	const degraded = [];
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => degraded.push(message) });
+	try {
+		assert(degraded.length >= 2, `两条目录降级都必须上报：${JSON.stringify(degraded)}`);
+		assert(
+			degraded.some((message) => message.includes("成员状态目录不可用") && message.includes(paths.status)),
+			`状态目录告警必须带路径：${JSON.stringify(degraded)}`,
+		);
+		assert(
+			degraded.some((message) => message.includes("任务报告目录不可用") && message.includes(paths.reports)),
+			`报告目录告警必须带路径：${JSON.stringify(degraded)}`,
+		);
+	} finally {
+		rt.stop();
+	}
+	// 回调自己抛错只丢提示，不得让整个构造失败（否则一条坏回调就能把 steward 挡在门外）。
+	const throwing = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => {},
+		onWarning: () => {
+			throw new Error("warning callback exploded");
+		},
+	});
+	try {
+		assert(throwing.paths.root === paths.root, "回调抛错时构造仍须完成");
+		assert(throwing.members().length === 0, "回调抛错时团队读取仍须可用");
+	} finally {
+		throwing.stop();
+	}
+});
