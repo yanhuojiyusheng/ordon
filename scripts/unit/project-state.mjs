@@ -1205,11 +1205,11 @@ await check("多团队：目录、独立日志、锁与 clear/delete 严格隔�
 		assert(existsSync(alphaPaths.root) && !existsSync(alphaPaths.tokenTrace), "clear alpha 应清空其日志并保留空团队目录");
 		assert(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clear alpha 不得影响 beta");
 
-		// 删除当前激活的 beta 应移除目录并将 active-team 回退到 default。
+		// 删除当前激活的 beta 应移除目录并将 active-team 回退到 default；saveTeam 落下的常驻锁必须留下。
 		deleteTeamState(dir, "beta");
 		assert(!existsSync(betaPaths.root), "deleteTeamState 应彻底移除 beta 目录");
-		assert(!existsSync(betaPaths.locks), "deleteTeamState 必须回收 beta 的锁目录（否则同名团队重建会继承旧 state.sqlite / worktree-locks.sqlite）");
-		assert(existsSync(alphaPaths.locks), "删除 beta 不得回收其他团队的锁目录");
+		assert(existsSync(join(betaPaths.locks, "state.sqlite")), "常驻 state.sqlite 不得随团队删除被删（同名重建会换 inode 并发双持锁）");
+		assert(existsSync(join(alphaPaths.locks, "state.sqlite")), "删除 beta 不得回收其他团队的锁文件");
 		assert(readActiveTeam(dir) === "default", "删除当前激活团队后 active-team 应回退 default");
 
 		// 禁止删除 default 与非法团队名。
@@ -1227,6 +1227,52 @@ await check("多团队：目录、独立日志、锁与 clear/delete 严格隔�
 			rejectedBad = true;
 		}
 		assert(rejectedBad, "必须拒绝路径穿越团队名");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("多团队：deleteTeamState 保留常驻锁文件与其 inode（只清逐 worktree 锁）", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { createTeamDir, deleteTeamState, readActiveTeam, writeActiveTeam } = await load("project/paths.js");
+	const { withStateLock, withWorktreeLockRegistry } = await load("project/lock.js");
+	const { ensureDirs } = await load("team/team.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-team-locks-"));
+	try {
+		const alphaPaths = createTeamDir(dir, "alpha");
+		const betaPaths = createTeamDir(dir, "beta");
+		ensureDirs(alphaPaths);
+		ensureDirs(betaPaths);
+		const inodeOf = (path) => statSync(path).ino;
+
+		// 真实持一次锁，让常驻 state.sqlite / worktree-locks.sqlite 落盘（不是凭空建的空目录）。
+		withStateLock(alphaPaths, () => {});
+		withStateLock(betaPaths, () => {});
+		const stateLock = join(betaPaths.locks, "state.sqlite");
+		const registry = join(betaPaths.locks, "worktree-locks.sqlite");
+		const perWorktree = join(betaPaths.locks, "worktree-demo.sqlite");
+		withWorktreeLockRegistry(perWorktree, () => {});
+		writeFileSync(perWorktree, "", "utf8");
+		const stateInode = inodeOf(stateLock);
+		const registryInode = inodeOf(registry);
+		const alphaStateInode = inodeOf(join(alphaPaths.locks, "state.sqlite"));
+
+		writeActiveTeam(dir, "beta");
+		deleteTeamState(dir, "beta");
+		assert(!existsSync(betaPaths.root), "deleteTeamState 必须移除团队状态目录");
+		assert(existsSync(stateLock) && inodeOf(stateLock) === stateInode, `常驻 state.sqlite 不得被删或换 inode（旧：${stateInode}，现：${existsSync(stateLock) ? inodeOf(stateLock) : "缺失"}）`);
+		assert(existsSync(registry) && inodeOf(registry) === registryInode, `常驻 worktree-locks.sqlite 不得被删或换 inode（旧：${registryInode}，现：${existsSync(registry) ? inodeOf(registry) : "缺失"}）`);
+		assert(!existsSync(perWorktree), "逐 worktree 锁文件应随团队删除清理");
+		assert(inodeOf(join(alphaPaths.locks, "state.sqlite")) === alphaStateInode, "其他团队的常驻锁文件不得受影响");
+		assert(readActiveTeam(dir) === "default", "删除当前激活团队后 active-team 应回退 default");
+
+		// 同名团队重建：目录新、常驻锁仍是同一文件（同 inode），持锁照常，不会出现双 inode 并发。
+		const betaAgain = createTeamDir(dir, "beta");
+		assert(betaAgain.locks === betaPaths.locks, "同名重建必须回到同一锁目录");
+		assert(inodeOf(stateLock) === stateInode && existsSync(registry), "同名重建必须复用同一常驻锁文件（inode 不变）");
+		withStateLock(betaAgain, () => {});
+		withWorktreeLockRegistry(perWorktree, () => {});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
