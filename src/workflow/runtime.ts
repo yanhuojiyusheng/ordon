@@ -349,7 +349,11 @@ export class StewardRuntime {
 		);
 
 		const host = this.createHostBridge();
-		this.taskStore = new TaskStore(this.paths);
+		this.taskStore = new TaskStore(this.paths, {
+			// 启动时账本已存在但读不出来（0 字节/坏 JSON/缺字段）必须立刻告警，
+			// 不能静默当成空账本等第一次写盘才暴露。
+			onReadFault: (message) => this.options.onWarning?.(message),
+		});
 		this.assignedTasks = this.taskStore.records;
 		this.roster = new RosterController(host);
 		this.delivery = new DeliveryController(host);

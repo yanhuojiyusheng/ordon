@@ -143,10 +143,21 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
  * 只有纯文本「找不到你可以查看的未结单任务」而没有错误标记时，模型会把查不到当成成功返回。
  */
 export const MEMBER_TASK_NOT_FOUND_PREFIX = "找不到你可以查看的未结单任务：";
+/**
+ * 成员侧账本文件存在但读不出来（0 字节/坏 JSON）时回执的前缀。
+ *
+ * 工具入口（`src/tools/member/get-task.ts`）据此标 `isError`：读坏不能当成「暂无任务」，
+ * 否则成员会把账本损坏误认为上游没给自己派活。
+ */
+export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "任务账本损坏";
 
 export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
 	const all = loadDiskTaskRecords(stewardRoot);
-	if (!all) return "暂时无法读取任务账本。";
+	if (!all) {
+		// `loadDiskTaskRecords` 返回 undefined = 文件存在但解析失败（0 字节/坏 JSON），
+		// 与「文件不存在 ⇒ 空数组」严格分开：这里必须让调用方看见损坏，而不是暂无任务。
+		return `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（文件存在但解析失败或为 0 字节）：${join(stewardRoot, "tasks.json")}，原文件未被改动，请修复后重试。`;
+	}
 	const byId = new Map<string, DiskTaskRecord>();
 	for (const r of all) {
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);

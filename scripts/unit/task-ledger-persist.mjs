@@ -7822,3 +7822,162 @@ await check(
 		}
 	},
 );
+
+// ---------------------------------------------------------------- E11-E13：账本损坏必须可见、缺字段不得静默丢、临时文件要清理
+
+await check(
+	"task-ledger-persist/E14-0 字节账本：启动告警 + 两侧 get_task 回执 isError，绝不当成空账本",
+	async () => {
+		const fixture = freshProject("ledger-zero-byte");
+		buildTeam(fixture);
+		// 现场：文件存在但 0 字节（JSON.parse("") 失败）；旧码 reload 吞掉读错 → 内存空账本、零告警。
+		writeFileSync(fixture.paths.tasks, "", "utf8");
+		const before = ledgerBytes(fixture.paths);
+		const warnings = [];
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-zero-byte",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		stubPool(rt);
+		try {
+			assert(
+				warnings.some(
+					(message) => message.includes("任务账本损坏") && message.includes("0 字节"),
+				),
+				`0 字节账本必须在启动时告警，且写明 0 字节：${JSON.stringify(warnings)}`,
+			);
+			assert(
+				sameBytes(ledgerBytes(fixture.paths), before),
+				"0 字节账本必须逐字节不变（不得被内存空账本重写）",
+			);
+			const { createGetTaskTool } = await load("tools/boss/get-task.js");
+			const { createMemberGetTaskTool } = await load("tools/member/get-task.js");
+			const { TASK_LEDGER_UNREADABLE_PREFIX } = await load("workflow/runtime-tasks.js");
+			const { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, readMemberTasksFromDisk } =
+				await load("rack/member-tasks.js");
+			const boss = createGetTaskTool(() => rt);
+			const bossRes = await boss.execute("zero-boss", { taskId: "t-missing" }, undefined, undefined, {});
+			assert(bossRes.isError === true, `boss 侧损坏账本必须标 isError：${JSON.stringify(bossRes)}`);
+			assert(
+				bossRes.content[0].text.startsWith(TASK_LEDGER_UNREADABLE_PREFIX),
+				`boss 侧必须回可辨认的读坏文案：${bossRes.content[0].text}`,
+			);
+			assert(
+				!bossRes.content[0].text.includes("找不到任务"),
+				`损坏账本不得被当成「找不到任务」：${bossRes.content[0].text}`,
+			);
+			assert(bossRes.details.ok === false, "boss 侧损坏回执 details.ok 必须为 false");
+			const member = createMemberGetTaskTool((taskId) =>
+				readMemberTasksFromDisk(fixture.paths.root, "w1", "worker", taskId),
+			);
+			const memberRes = await member.execute("zero-member", {});
+			assert(memberRes.isError === true, `成员侧损坏账本必须标 isError：${JSON.stringify(memberRes)}`);
+			assert(
+				memberRes.content[0].text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX),
+				`成员侧必须回可辨认的读坏文案：${memberRes.content[0].text}`,
+			);
+			// 直连 store：读坏后不能返回「空账本成功」的快照语义。
+			const directStore = new TaskStore(stewardPaths(fixture.dir), { retry: NO_RETRY });
+			directStore.load();
+			assert(directStore.readFault !== undefined, "直连 store 必须记录读坏故障，而不是静默空账本");
+			assert(directStore.records.size === 0, "前置：损坏账本不得凭空造出工单");
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/E15-缺字段记录：读账本显式报错并保留原文件，不得静默跳过再固化丢失",
+	async () => {
+		const fixture = freshProject("ledger-missing-field");
+		buildTeam(fixture);
+		const keep = {
+			taskId: "t-keep-fields",
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "正常记录",
+			state: "active",
+			reportPath: reportFile(fixture.paths, "t-keep-fields"),
+			createdAt: 1,
+		};
+		const handEdited = { taskId: "t-hand-edited", text: "手工残行：target 被删", state: "active" };
+		writeFileSync(
+			fixture.paths.tasks,
+			`${JSON.stringify({ version: 2, tasks: [keep, handEdited] }, null, 2)}\n`,
+			"utf8",
+		);
+		const bytes = ledgerBytes(fixture.paths);
+		let readError;
+		try {
+			readTaskLedger(fixture.paths);
+		} catch (error) {
+			readError = error;
+		}
+		assert(
+			readError !== undefined,
+			"缺 target 的手工记录必须让读账本显式失败，而不是静默跳过",
+		);
+		assert(
+			readError.message.includes("t-hand-edited") && readError.message.includes("target"),
+			`报错必须点名是哪条记录缺什么：${readError?.message}`,
+		);
+		assert(sameBytes(ledgerBytes(fixture.paths), bytes), "读错不得改动原账本字节");
+		const warnings = [];
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-missing-field",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		stubPool(rt);
+		try {
+			assert(
+				warnings.some((message) => message.includes("t-hand-edited")),
+				`启动告警必须点名残行：${JSON.stringify(warnings)}`,
+			);
+			let createError;
+			try {
+				await rt.createTask("w1", "缺字段账本上的新单");
+			} catch (error) {
+				createError = error;
+			}
+			assert(createError !== undefined, "缺字段账本上建单不得假装成功");
+			assert(
+				sameBytes(ledgerBytes(fixture.paths), bytes),
+				"建单失败后原账本（含残行）必须逐字节保留",
+			);
+			assert(
+				readFileSync(fixture.paths.tasks, "utf8").includes("t-hand-edited"),
+				"手工残行必须留在原文件里，等用户修复",
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/E16-rename 失败：writeJsonAtomic 必须清掉自己的 *.tmp，不留垃圾",
+	async () => {
+		const { writeJsonAtomic } = await load("team/team.js");
+		const created = freshProject("json-atomic-tmp");
+		// 目标是个目录：临时文件能写出来，rename 一定失败（EISDIR/ENOTDIR）。
+		const target = join(created.paths.root, "atomic-target-is-a-dir");
+		mkdirSync(target, { recursive: true });
+		const tmp = `${target}.${process.pid}.tmp`;
+		let error;
+		try {
+			writeJsonAtomic(target, { version: 2, tasks: [] });
+		} catch (caught) {
+			error = caught;
+		}
+		assert(error !== undefined, "目标是目录时 writeJsonAtomic 必须失败");
+		assert(!existsSync(tmp), `rename 失败后不得残留临时文件：${tmp}`);
+	},
+);
