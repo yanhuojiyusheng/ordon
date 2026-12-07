@@ -1,10 +1,18 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentFile, DEFAULT_TEAM, projectStewardRoot, type StewardPaths } from "../project/paths.js";
+import { departmentOf, membersOf } from "../team/department.js";
+import type { Team } from "../team/types.js";
 import { readPromptTemplate } from "./template.js";
 
-/** boss 的内置系统提示词（规则、工作流与风格合一，始终由代码注入）。 */
+/** boss 的内置系统提示词（聚焦团队控制与交付把关，始终由代码注入）。 */
 export const BOSS_PROMPT = readPromptTemplate("./boss.md");
+
+/** 空团队收到 `/steward <任务>` 时按需注入的招募与建制指引。 */
+export const STAFFING_EMPTY_PROMPT = readPromptTemplate("./staffing-empty.md");
+
+/** 已有团队收到 `/steward <任务>` 时按需注入的编制评估指引模板。 */
+export const STAFFING_EXISTING_TEMPLATE = readPromptTemplate("./staffing-existing.md");
 
 /** `/steward init` 写入 `.pi/steward/agents/boss.md` 的项目自定义补充模板。 */
 export const BOSS_CUSTOM_TEMPLATE = [
@@ -35,11 +43,45 @@ function readBossCustomPrompt(paths?: StewardPaths): string | undefined {
 }
 
 /**
- * 拼装 boss 的最终系统提示：内置提示词始终保留；若存在 `.pi/steward/agents/boss.md` 则追加其补充说明。
+ * 拼装 boss 的最终系统提示：内置控制提示词始终保留；若存在 `.pi/steward/agents/boss.md` 则追加其补充说明。
  */
 export function buildBossPrompt(paths?: StewardPaths): string {
 	const custom = readBossCustomPrompt(paths);
 	return custom ? `${BOSS_PROMPT}\n\n## 项目补充说明\n\n${custom}` : BOSS_PROMPT;
+}
+
+/**
+ * 按当前花名册生成 `/steward <任务>` 单次下发的团队建制指引：
+ * - 花名册为空：注入按任务难度三档招募与按职能建部的完整指引；
+ * - 已有成员：概括现有直属/部门编制，引导 boss 评估新增需求是否需复用、补员或建部。
+ */
+export function buildTaskStaffingPrompt(team: Team): string {
+	const members = Object.values(team.members);
+	if (members.length === 0) return STAFFING_EMPTY_PROMPT;
+
+	const directMembers = members.filter((m) => !departmentOf(m));
+	const roleCounts = new Map<string, number>();
+	for (const m of members) {
+		roleCounts.set(m.role, (roleCounts.get(m.role) ?? 0) + 1);
+	}
+	const roleBreakdown = [...roleCounts.entries()]
+		.map(([role, count]) => `${role} ${count}`)
+		.join("、");
+
+	let summary: string;
+	if (team.departments.length === 0) {
+		summary = `当前团队已有 ${members.length} 名直属成员（${roleBreakdown}），尚未建立部门`;
+	} else {
+		const deptBriefs = team.departments.map((d) => {
+			const count = membersOf(team, d.name).length;
+			const mgr = d.manager ? team.members[d.manager] : undefined;
+			const mgrLabel = mgr ? `部长 ${mgr.codename}` : "部长空缺";
+			return `${d.name} ${count}人/${mgrLabel}`;
+		});
+		summary = `当前团队已有 ${members.length} 名成员（${roleBreakdown}；直属 ${directMembers.length} 人，常驻部门 ${team.departments.length} 个：${deptBriefs.join("、")}）`;
+	}
+
+	return STAFFING_EXISTING_TEMPLATE.replace("{{rosterSummary}}", () => summary);
 }
 
 /** 默认完整 boss 提示词（未配置 `.pi/steward/agents/boss.md` 时的基线）。 */

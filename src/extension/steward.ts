@@ -15,7 +15,7 @@ import {
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
-import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt } from "../prompts/boss.js";
+import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
@@ -294,6 +294,8 @@ export interface StewardCommandDeps {
 	writePlanEntry?(entry: PlanEntry): void;
 	/** 用户通过 `/steward` 子命令直接改写外部状态时通知 Boss 下轮立即重锚。 */
 	onExternalStateChange?(): void;
+	/** 用户经 `/steward <任务>` 或 `/steward start <任务>` 显式下发任务时，排定下轮单次注入团队招募/编制评估指引。 */
+	queueTaskStaffing?(): void;
 	/** 返回当前会话激活的团队名（默认 `"default"`）。 */
 	currentTeam?(): string;
 	/** 仅由用户命令触发的热切换团队（对 Boss 完全透明，自动暂停原团队运行中任务并重锚动态状态块）。 */
@@ -367,6 +369,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			runtime.setTask(task);
 			deps.writePlanEntry?.({ task });
 			deps.onExternalStateChange?.();
+			deps.queueTaskStaffing?.();
 			ui.enter(task);
 			return;
 		}
@@ -376,6 +379,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			runtime.setTask(task);
 			deps.writePlanEntry?.({ task });
 			deps.onExternalStateChange?.();
+			if (task) deps.queueTaskStaffing?.();
 			ui.enter(task);
 			return;
 		}
@@ -629,6 +633,8 @@ export default function (pi: ExtensionAPI) {
 	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
 	/** boss 本轮是否发出了尚未收回的 talk（允许同轮紧接 wait，避免成员尚未上报 agent_start 的竞态）。 */
 	let bossAwaitingReply = false;
+	/** 用户刚通过 `/steward <任务>` 或 `/steward start <任务>` 下发任务，待下轮 `before_agent_start` 单次注入建制指引。 */
+	let pendingTaskStaffing = false;
 	let activatedBossCodemode = false;
 	const viewFeed = new ViewFeed();
 	let viewController: StewardViewController | undefined;
@@ -783,6 +789,7 @@ export default function (pi: ExtensionAPI) {
 	/** 停掉当前会话的等待并恢复界面。rack 退出由调用方收尾。 */
 	const detachRuntime = (): StewardRuntime | undefined => {
 		cancelBossWait();
+		pendingTaskStaffing = false;
 		syncBossCodemode(false);
 		viewController?.close();
 		unregisterDialogGuard?.();
@@ -1173,6 +1180,9 @@ export default function (pi: ExtensionAPI) {
 				},
 				writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
 				onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
+				queueTaskStaffing: () => {
+					pendingTaskStaffing = true;
+				},
 				currentTeam: () => resolveSessionTeam(ctx.cwd),
 				switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
 			});
@@ -1210,7 +1220,8 @@ export default function (pi: ExtensionAPI) {
 		cancelBossWait,
 	);
 
-	// 进入 steward 模式后，通过 Pi 1.6 结构化 section 注入 boss 硬规则与人设；退出即随 diff 移除。
+	// 进入 steward 模式后，通过 Pi 1.6 结构化 section 注入 boss 控制提示词；退出即随 diff 移除。
+	// 若用户刚通过 `/steward <任务>` 显式下发任务，则在当轮以隐藏 custom 消息单次注入招募/编制评估指引（不扰动系统提示词缓存）。
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
 		bossAwaitingReply = false;
@@ -1220,7 +1231,23 @@ export default function (pi: ExtensionAPI) {
 		if (!activeInMode) return;
 		const paths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const extra = buildBossPrompt(paths);
-		return applyBossSystemPrompt(event, extra);
+		const promptResult = applyBossSystemPrompt(event, extra);
+		const isUserTurn = !("messageType" in event) || event.messageType === "user";
+		const userPrompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
+		const isExplicitUserMessage = isUserTurn && (!userPrompt || userPrompt.startsWith("[from user]\n"));
+		if (pendingTaskStaffing && isExplicitUserMessage && runtime) {
+			pendingTaskStaffing = false;
+			const staffing = buildTaskStaffingPrompt(runtime.reload());
+			return {
+				...(promptResult ?? {}),
+				message: {
+					customType: "steward-staffing",
+					content: staffing,
+					display: false,
+				},
+			};
+		}
+		return promptResult;
 	});
 
 	/**

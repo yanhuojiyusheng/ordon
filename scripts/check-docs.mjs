@@ -206,9 +206,10 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(/shellGate\(command: string \| undefined, sandbox = sandboxAvailable\(this\.cwd\)\)/.test(runtimeSrc), "shellGate 签名要对得上");
 	assert(!/if \(isReadOnlyCommand\(command\)\) return \{ allow: true \};\n\t\tif \(!sandbox\)/.test(runtimeSrc), "shellGate 不能把白名单当快速通道（白名单只在无沙箱时降级）");
 	// 注入块示例与默认委派口径：README 与 DESIGN 都不能再写成 <team>/<next> 或旧 XML/talk 门禁。
-	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md", "src/prompts/boss.md"]) {
+	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md"]) {
 		assert(read(file).includes("默认委派"), `${file} 要统一写清「默认委派」原则`);
 	}
+	assert(/默认委派|交给下属完成/.test(read("src/prompts/boss.md")), "src/prompts/boss.md 要写清把执行工作交给下属/默认委派原则");
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		const text = read(file);
 		for (const rule of ["必须组建团队", "boss 可以亲自执行"]) {
@@ -353,12 +354,13 @@ check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss�
 	const readme = read("README.md");
 	const design = read("docs/DESIGN.md");
 	const boss = read("src/prompts/boss.md");
+	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
 	for (const [label, text] of [["README", readme], ["DESIGN", design]]) {
 		assert(text.includes("/steward dept"), `${label} 要写 /steward dept 的用法`);
 		assert(text.includes("直属 boss") || text.includes("boss 直属"), `${label} 要写「直属 boss」这个归属`);
 	}
 	assert(/建部必须带部长|建部要有部长/.test(`${readme}${design}`), "要说明建部必须带部长");
-	assert(boss.includes('dept({ action: "create"'), "boss 硬规则要告诉它怎么用 dept 工具建部");
+	assert(`${boss}\n${bossStaffing}`.includes('dept({ action: "create"'), "boss 控制提示词或建制指引要告诉它怎么用 dept 工具建部");
 	// general 不再是兜底部门：只有当作文档说明「已迁移」时才能出现。
 	const generalUses = [...(`${readme}${design}`).matchAll(/general/g)].length;
 	assert(generalUses > 0, "要说明老数据里的 general 已迁移（否则用户会以为还在用）");
@@ -470,11 +472,12 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 		assert(text.includes("计划框") && text.includes("/steward status"), `${label} 要说明面板挂 boss 计划框、完整名单去 /steward status`);
 	}
 	const bossRules = read("src/prompts/boss.md");
+	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
 	const managerRules = read("src/prompts/manager.md");
 	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
-	assert(bossRules.includes("常驻部门"), "boss 提示词要写部门是常驻部门");
-	assert(bossRules.includes("写明目标 `taskId`") && managerRules.includes("写明目标 `taskId`"), "boss 与 manager 提示词要提醒隔离多任务返工写明 taskId");
-	assert(bossRules.includes("create_task({ target, goal,") && managerRules.includes("create_task({ target, goal,"), "boss 与 manager 提示词的 create_task 参数应统一为 goal");
+	assert(`${bossRules}\n${bossStaffing}`.includes("常驻部门"), "boss 提示词或建制指引要写部门是常驻部门");
+	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 提示词要明确返工用 rework_task");
+	assert(bossRules.includes("create_task") && managerRules.includes("create_task"), "boss 与 manager 提示词要明确使用 create_task 派活");
 	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts 不应再自动注入 steward-map");
 	const bossTalk = read("src/tools/boss/talk.ts");
 	const memberTalk = read("src/tools/member/talk.ts");
@@ -485,7 +488,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	assert(read("src/tools/member/report.ts").includes("300 字内"), "member report 应约束 done 交卷精炼长度");
 	const hireTool = read("src/tools/boss/hire.ts");
 	assert(!/分组名，按任务内容起/.test(hireTool), "hire 工具描述不该再把部门说成分组名");
-	assert(/常驻部门名/.test(hireTool), "hire 的 department 描述要写常驻部门");
+	assert(/常驻(?:职能)?部门名/.test(hireTool), "hire 的 department 描述要写常驻职能部门名");
 	assert(!read("src/tools/boss/fire.ts").includes("同名再招可以续上"), "fire 工具描述不能违背 H3 代次隔离");
 	const costAgents = read("src/tui/cost/AGENTS.md");
 	assert(costAgents.includes("中文代号") && costAgents.includes("5 个页签"), "src/tui/cost/AGENTS.md 要说明 5 页签与中文代号显示口径");
@@ -591,6 +594,8 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/worker.md 不应写死本仓专属 pnpm 命令");
 	const budgets = [
 		["src/prompts/boss.md", 3600],
+		["src/prompts/staffing-empty.md", 1200],
+		["src/prompts/staffing-existing.md", 1200],
 		["src/prompts/manager.md", 2400],
 		["src/prompts/member.md", 1600],
 		["src/prompts/worker.md", 1200],

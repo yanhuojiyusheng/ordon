@@ -8,7 +8,12 @@ const parameters = Type.Object({
 		Type.Object({
 			name: Type.String({ description: "稳定 id" }),
 			codename: Type.Optional(Type.String({ description: "人名，不能是岗位名" })),
-			role: Type.Optional(Type.Enum(["worker", "reviewer", "planner"], { description: "默认 worker" })),
+			role: Type.Optional(
+				Type.Enum(["worker", "reviewer", "planner"], {
+					description:
+						"默认 worker。写代码与改测试用 worker；纯只读审查、复现与独立复核必须用 reviewer（避免触发写门禁与空隔离目录）；复杂方案设计用 planner",
+				}),
+			),
 			persona: Type.Optional(Type.String({ description: "可选：成员专属性格、风格或专长描述" })),
 			model: Type.Optional(Type.String({ description: "可选：该成员专属模型（如 provider/modelId），覆盖角色默认" })),
 			thinkingLevel: Type.Optional(Type.Enum([...THINKING_LEVELS], { description: "可选：该成员专属思考强度" })),
@@ -26,7 +31,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent) {
 		promptSnippet: "为本部门批量招人（10 人以下免审直接入册；满 10 人单批达 30% 向上取整才需审批）。",
 		promptGuidelines: [
 			"优先复用本部门现有空闲且角色匹配的成员，不重复招冗余人手。",
-			"遇到角色缺口（缺 worker/reviewer/planner）、可并行拆分的写任务但空闲 worker 不足、或跨子模块需隔离上下文时，主动调用 hire 补员，不要强行串行塞给同 1 个人。",
+			"分清角色对口：写代码/改测试配 worker，纯只读排查、复现与独立复核必须配 reviewer，复杂方案设计配 planner；遇明确角色缺口或 ≥2 条独立写线可并行时主动补员。",
 		],
 		parameters,
 		async execute(_id, params) {

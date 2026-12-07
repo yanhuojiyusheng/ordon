@@ -17,9 +17,11 @@ import {
 import {
 	BOSS_PROMPT,
 	ROLE_PROMPTS,
+	STAFFING_EMPTY_PROMPT,
 	StewardRuntime,
 	assert,
 	buildBossPrompt,
+	buildTaskStaffingPrompt,
 	check,
 	freshProject,
 	hireApproved,
@@ -34,12 +36,12 @@ import {
 } from "./lib/context.mjs";
 
 // ---------------------------------------------------------------- prompts：统一角色提示词与可选项目补充
-await check("prompts：boss 内置提示词合一，可选自定义 boss.md 仅作补充追加且不覆盖内置规则", () => {
+await check("prompts：boss 内置提示词聚焦团队控制，可选自定义 boss.md 仅作补充追加且不覆盖内置规则", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-boss-"));
 	const paths = stewardPaths(dir);
 	const baseline = buildBossPrompt(paths);
 	assert(baseline === BOSS_PROMPT, "无自定义 boss.md 时应直接返回统一内置 BOSS_PROMPT，不再额外拼默认性格段");
-	assert(baseline.includes("create_task") && baseline.includes("update_task") && baseline.includes("plan("), "默认 boss 提示应包含硬规则");
+	assert(baseline.includes("create_task") && baseline.includes("update_task") && baseline.includes("`plan`"), "默认 boss 提示应包含核心控制原语");
 
 	mkdirSync(paths.agents, { recursive: true });
 	writeFileSync(join(paths.agents, "boss.md"), "说话像老船长，简短果断。", "utf8");
@@ -88,8 +90,16 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 		const paths = stewardPaths(dir);
 		const boss = buildBossPrompt(paths);
 		assert(!/\{\{[^}]+\}\}/.test(boss), "boss 提示词不应包含未展开占位符");
-		for (const keyword of ["update_task", "plan(", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "常驻部门", 'dept({ action: "create"', "直属（优先派活）"]) {
-			assert(boss.includes(keyword), `boss 提示词应包含关键协作约定：${keyword}`);
+		for (const keyword of ["create_task", "update_task", "`plan`", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "rework_task", "finish_task"]) {
+			assert(boss.includes(keyword), `boss 控制提示词应包含关键协作约定：${keyword}`);
+		}
+
+		// 空团队与已有团队的按需建制指引无残留占位符且含关键建制规范
+		const emptyTeam = loadTeam(paths);
+		const emptyStaffing = buildTaskStaffingPrompt(emptyTeam);
+		assert(emptyStaffing === STAFFING_EMPTY_PROMPT && !/\{\{[^}]+\}\}/.test(emptyStaffing), "空团队建制指引不应有未展开占位符");
+		for (const keyword of ["简单任务", "中等任务", "高难任务", "常驻部门", 'dept({ action: "create"', "hire"]) {
+			assert(emptyStaffing.includes(keyword), `空团队招募指引应包含：${keyword}`);
 		}
 
 		const team = loadTeam(paths);
@@ -99,6 +109,9 @@ await check("prompts：全角色与 boss 模板无残留占位符，关键交付
 			{ name: "r1", codename: "林清", role: "reviewer", department: "core" },
 			{ name: "p1", codename: "知微", role: "planner", department: "core" },
 		]);
+		const existingStaffing = buildTaskStaffingPrompt(team);
+		assert(!/\{\{[^}]+\}\}/.test(existingStaffing), "已有团队建制评估指引不应有未展开占位符");
+		assert(existingStaffing.includes("已有 4 名成员") && existingStaffing.includes("优先复用空闲成员"), `已有团队建制指引应含现状与复用评估：${existingStaffing}`);
 		for (const name of ["m1", "w1", "r1", "p1"]) {
 			const prompt = rolePrompt(team, team.members[name], paths);
 			assert(!/\{\{[^}]+\}\}/.test(prompt), `${name} 提示词不应包含未展开占位符`);
@@ -292,6 +305,110 @@ await check("停止：按成员或全员取消在跑和排队的任务，保留�
 		await pool.shutdownAndWait();
 	} finally {
 		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("prompts：/steward 下发任务时按花名册单次隐藏注入建制指引（空团队招募 / 已有团队评估 / 回执不误消费）", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-staffing-hook-"));
+	const paths = stewardPaths(dir);
+	const handlers = new Map();
+	const commands = new Map();
+	const sentUser = [];
+	const pi = {
+		on: (name, fn) => handlers.set(name, fn),
+		registerCommand: (name, def) => commands.set(name, def),
+		registerTool: () => {},
+		appendEntry: () => {},
+		sendMessage: () => {},
+		sendUserMessage: (text) => sentUser.push(text),
+		setActiveTools: () => {},
+		getActiveTools: () => [],
+	};
+	install(pi);
+	const ctx = {
+		cwd: dir,
+		hasUI: false,
+		ui: {
+			notify: () => {},
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			setEditorComponent: () => {},
+			setTitle: () => {},
+		},
+		sessionManager: {
+			getSessionId: () => "sess-staffing",
+			getEntries: () => [],
+			getBranch: () => [],
+		},
+	};
+	try {
+		await handlers.get("session_start")({ reason: "startup" }, ctx);
+		const beforeStart = handlers.get("before_agent_start");
+
+		// 1) /steward start 无任务：不触发建制指引
+		await commands.get("steward").handler("start", ctx);
+		const idleEv = { messageType: "user", prompt: "[from user]\n随便聊聊", systemPromptOptions: { sections: {} } };
+		const idleRes = await beforeStart(idleEv, ctx);
+		assert(!idleRes?.message, `无任务的 /steward start 不应注入建制指引：${JSON.stringify(idleRes)}`);
+		assert(idleEv.systemPromptOptions.sections["steward-boss"] === BOSS_PROMPT, "系统提示词 section 应仅注入控制提示词");
+
+		// 2) 空团队 + /steward <任务>：用户消息保持干净，before_agent_start 单次注入空团队招募指引
+		sentUser.length = 0;
+		await commands.get("steward").handler("修一个复杂竞态", ctx);
+		assert(sentUser.at(-1) === "[from user]\n修一个复杂竞态", `用户消息气泡不应混入建制指引：${sentUser.at(-1)}`);
+
+		// 中途收到成员回执（非 [from user]）不得误消费 pendingTaskStaffing
+		const receiptEv = { messageType: "user", prompt: "[reply from 阿岩]\n已完成", systemPromptOptions: { sections: {} } };
+		const receiptRes = await beforeStart(receiptEv, ctx);
+		assert(!receiptRes?.message, "成员回执不得误消费或收到建制指引");
+
+		const turn1Ev = { messageType: "user", prompt: "[from user]\n修一个复杂竞态", systemPromptOptions: { sections: {} } };
+		const turn1Res = await beforeStart(turn1Ev, ctx);
+		assert(
+			turn1Res?.message?.customType === "steward-staffing" &&
+				turn1Res.message.display === false &&
+				turn1Res.message.content.includes("当前花名册为空") &&
+				turn1Res.message.content.includes("简单任务") &&
+				turn1Res.message.content.includes("高难任务"),
+			`空团队首轮应隐藏注入三档招募指引：${JSON.stringify(turn1Res)}`,
+		);
+		assert(turn1Res.systemPrompt === undefined, "不应强制覆盖 systemPrompt 以保住前缀缓存");
+
+		// 下一轮不再重复注入（one-shot）
+		const turn2Res = await beforeStart(
+			{ messageType: "user", prompt: "[from user]\n补充一句", systemPromptOptions: { sections: {} } },
+			ctx,
+		);
+		assert(!turn2Res?.message, "建制指引应仅在下发任务的当轮单次注入，后续轮次不重复");
+
+		// 3) 已有团队 + /steward <新任务>：切换为已有团队编制评估指引（含当前人数与部门摘要）
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		await commands.get("steward").handler("新增导出功能", ctx);
+		const existingRes = await beforeStart(
+			{ messageType: "user", prompt: "[from user]\n新增导出功能", systemPromptOptions: { sections: {} } },
+			ctx,
+		);
+		assert(
+			existingRes?.message?.customType === "steward-staffing" &&
+				existingRes.message.display === false &&
+				existingRes.message.content.includes("已有 2 名成员") &&
+				existingRes.message.content.includes("研发部") &&
+				existingRes.message.content.includes("优先复用空闲成员"),
+			`已有团队下发新任务应注入编制评估指引：${JSON.stringify(existingRes)}`,
+		);
+
+		await handlers.get("session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

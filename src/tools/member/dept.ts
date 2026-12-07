@@ -6,7 +6,11 @@ const parameters = Type.Object({
 	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead")], {
 		description: "create 在本部门下建立直属子部门（从本部门直属非部长成员中任命子部长，可顺带调入同级成员）；move 在本部门与直属子部门之间调动非部长成员；lead 更换/补任直属子部门部长",
 	}),
-	name: Type.Optional(Type.String({ description: "新建直属子部门名称（create 必填，≤24 字符）" })),
+	name: Type.Optional(
+		Type.String({
+			description: "新建直属子部门名称（create 必填，≤24 字符）。用职能名（如「前端组」「质量组」），严禁用代码目录或技术名词",
+		}),
+	),
 	department: Type.Optional(Type.String({ description: "目标部门名称（move / lead 必填，限本部门或直属子部门）" })),
 	manager: Type.Optional(Type.String({ description: "子部门部长成员名或代号（create / lead 必填）" })),
 	members: Type.Optional(
@@ -25,7 +29,7 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent) 
 			"部门主管专用的子部门组织调整工具：在本部门下建直属子部门（create，受最大层级上限约束）、在本部门与直属子部门间调动成员（move）、任免直属子部门部长（lead）。调整后自动刷新受影响成员的编制与汇报链并静默通知。",
 		promptSnippet: "在本部门下建直属子部门、调动成员或任免直属子部门部长。",
 		promptGuidelines: [
-			"仅限本部门直属下属超过 5 人（或业务拆分需要）且当前未达最大部门层级时，用 dept({ action: \"create\", name, manager, members }) 划分子部门。",
+			"仅限本部门直属下属超过 5 人（或出现独立职能线）且当前未达最大部门层级时，用 dept({ action: \"create\", name, manager, members }) 按职能划分子部门（禁用代码模块名）。",
 			"主管只能操作本部门与直属子部门范围内的非部长成员，不能跨部门或越级调动。",
 		],
 		parameters,
