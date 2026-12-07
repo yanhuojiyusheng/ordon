@@ -8140,6 +8140,86 @@ await check(
 );
 
 await check(
+	"task-ledger-persist/K1-收尾 afterWrite 遇 closing：不补记 done 指标（与成员回合同一守卫）",
+	async () => {
+		const fixture = freshProject("ledger-settle-closing");
+		buildTeam(fixture);
+		const taskId = "t-20261207160000-settle-closing";
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "closing 收尾",
+				state: "active",
+				reportPath: reportFile(fixture.paths, taskId),
+				createdAt: 1,
+				generation: 1,
+				lastReportText: "结论：收到交付",
+				reportedDone: true,
+			},
+		]);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-settle-closing",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const pendingEntry = {
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			text: "closing 收尾",
+			cancellation: new AbortController(),
+		};
+		// 非零用量桶：收尾会走 wroteMetricDone → afterWrite 补指标。
+		const zero = { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
+		const used = { usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 }, cost: 0.001 };
+		rt.usageTracker.activatePrimary(
+			taskId,
+			{ member: "w1", generation: 1, role: "worker", department: "修复部", startedAt: 1 },
+			zero,
+		);
+		rt.usageTracker.observeUsage("w1", 1, used);
+		const { readTaskMetrics } = await load("workflow/metrics.js");
+		// 把 closing 翻转卡在事务中途（渲染报告会读 sessionOf）：此时顶层的 closing 早退已经过了，
+		// 只剩 afterWrite 自己还有机会守卫。
+		const realSessionOf = rt.pool.sessionOf.bind(rt.pool);
+		let flipped = false;
+		rt.pool.sessionOf = (name) => {
+			rt.closing = true;
+			flipped = true;
+			return realSessionOf(name);
+		};
+		try {
+			assert(
+				rt.usageTracker.hasUnsettledBucket("w1", 1, taskId),
+				"前置：必须存在非零待结算桶，否则 afterWrite 根本不会补指标",
+			);
+			rt.tasks.settleDeliveredReport({
+				taskId,
+				pending: pendingEntry,
+				reportPath: reportFile(fixture.paths, taskId),
+				startedAt: 1,
+				cleanupWarning: undefined,
+			});
+			assert(flipped, "前置：closing 必须在事务中途翻转（顶层早退已通过）");
+			assert(
+				!readTaskMetrics(fixture.paths).some((metric) => metric.taskId === taskId),
+				`closing 下不得再补记 done 指标：${JSON.stringify(readTaskMetrics(fixture.paths))}`,
+			);
+			const row = readTaskLedger(fixture.paths).get(taskId);
+			assert(row?.state === "pending_review", `前置：账本仍应推进到待验收：${JSON.stringify(row)}`);
+			assert(existsSync(reportFile(fixture.paths, taskId)), "前置：报告仍应已发布");
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
 	"task-ledger-persist/E16-rename 失败：writeJsonAtomic 必须清掉自己的 *.tmp，不留垃圾",
 	async () => {
 		const { writeJsonAtomic } = await load("team/team.js");

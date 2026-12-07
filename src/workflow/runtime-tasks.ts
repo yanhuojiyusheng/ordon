@@ -3706,6 +3706,9 @@ export class TaskController {
 				onUnpersisted: () => {},
 				afterWrite: (res) => {
 					if (!res) return;
+					// 与成员回合收尾（:3841）同一守卫：进程已在 closing，链路会整体停掉，
+					// 这里补记指标只会和重启后的自愈重结算叠加成重复 done。
+					if (this.host.closing) return;
 					if (wroteMetricDone) {
 						try {
 							const finishedAt = Date.now();
