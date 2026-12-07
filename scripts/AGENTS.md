@@ -5,7 +5,7 @@
 ## 职责与入口
 
 - [unit.mjs](unit.mjs) & `unit/`：按源码哈希缓存隔离编译 `src/`，通过常驻 IPC worker 池并行运行 33 个业务域单测（含 `L1`/`L3`/`L4` 静态与动态门禁，并做 `registered === executed` 对账）；对应 `pnpm unit`。
-- [check-docs.mjs](check-docs.mjs)：强校验 `README.md`、`docs/*.md`、`AGENTS.md`、8 份内置提示词字符上限与口径、`ROLE_TOOLS`、双侧 `model-only` 矩阵与 `REVIEW-RESOLUTION.md` 基线；对应 `pnpm check:docs`。
+- [check-docs.mjs](check-docs.mjs)：强校验 `README.md`、`docs/*.md`、`AGENTS.md`、8 份内置提示词字符上限与口径、`ROLE_TOOLS`、双侧 `model-only` 矩阵与 `REVIEW-RESOLUTION.md` 基线；另扫描全部 Git 已跟踪文件（含 `.github/workflows`、配置与 `scripts/unit` 夹具）残留的未解冲突标记，按块判定并跳过二进制；对应 `pnpm check:docs`。
 - [analyze-tokens.mjs](analyze-tokens.mjs)：离线解析 `token-trace.jsonl` 或 `--sessions` 会话日志，输出费用、模型、工具与 Cache Miss 归因报告。
 - 真子进程 Node 探针：`bili-probe.mjs`、`generation-probe.mjs`、`inject-probe.mjs`、`insert-probe.mjs`、`reply-probe.mjs`、`role-probe.mjs`、`terminal-probe.mjs`（命令见 `package.json` 的 `probe:*`）。
 - Python tmux 端到端套件：`probe_screen.py`、`probe-switch.py`、`probe-flicker.py`、`e2e-tui.py`（支持 `--selfcheck` 离线自检）。
