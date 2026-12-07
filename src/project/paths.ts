@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { withStateLock } from "./lock.js";
@@ -405,20 +405,35 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 export function deleteTeamState(root: string, teamName: string): { removed: string[] } {
 	const resolved = assertNamedTeam(teamName);
 	const paths = stewardPaths(root, resolved);
-	return withStateLock(paths, () => {
+	const removed = withStateLock(paths, () => {
 		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`团队「${resolved}」存在待处理的 worktree，请先验收或丢弃：\n${worktrees.join("\n")}`);
-		const removed: string[] = [];
+		const dirs: string[] = [];
 		for (const dir of teamStateDirs(root, resolved)) {
 			if (!existsSync(dir)) continue;
 			rmSync(dir, { recursive: true, force: true });
-			removed.push(dir);
+			dirs.push(dir);
 		}
 		if (readActiveTeam(root) === resolved) {
 			writeActiveTeam(root, DEFAULT_TEAM);
 		}
-		return { removed };
+		return dirs;
 	});
+	// 锁目录不在团队状态目录里，不清理就会永久残留；同名团队重建会继承旧的 `state.sqlite` / `worktree-locks.sqlite`。
+	// 只在释放后删除：持锁时删掉锁文件，会让新进程在另一个 inode 上拿到并发锁。
+	if (existsSync(paths.locks)) {
+		rmSync(paths.locks, { recursive: true, force: true });
+		removed.push(paths.locks);
+	}
+	// 逐级回收空目录（`.pi/steward-locks/teams` 与 `.pi/steward-locks`），非空（还有其他团队的锁）就保留。
+	for (const dir of [dirname(paths.locks), dirname(dirname(paths.locks))]) {
+		try {
+			rmdirSync(dir);
+		} catch {
+			// 非空或已不存在：保留其他团队的锁目录。
+		}
+	}
+	return { removed };
 }
 
 /** 共享黑板路径（与 `StewardPaths.board` 同一个值，方便单独引入）。 */
