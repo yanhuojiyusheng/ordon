@@ -2984,6 +2984,18 @@ export class TaskController {
 	}
 
 	resumeTasks(interrupted?: readonly ReloadTask[]): number {
+		// 账本损坏时整轮崩溃恢复都必须降级成「跳过 + 告警」：724249e 起读坏会抛
+		// TaskLedgerCorruptError，若直接冒到 reload/resume 主链，连后面的 boss 缓冲回放
+		// 一起断掉。fail-closed 口径不变：账本原样不动，读坏由 get_task/状态块继续报错。
+		try {
+			return this.resumeTasksInner(interrupted);
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，本轮中断恢复已暂停并保留现场：${(error as Error).message}`);
+			return 0;
+		}
+	}
+
+	private resumeTasksInner(interrupted?: readonly ReloadTask[]): number {
 		// 崩溃恢复：只写过 `worktreeClaim`、没有 `run` 的行没有可重投的 session 快照，
 		// 但认领会永久挡住 prune/merge/drop。这里在恢复入口先安全释放孤儿认领；
 		// handoff 里仍在内存中的任务必须保留，只有真正无人接管的 claim-only 行才清。
@@ -3033,7 +3045,17 @@ export class TaskController {
 		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
 		for (const taskId of this.host.pending.keys()) keep.add(taskId);
 		// 先无锁扫一遍：没有候选时不写账本，避免恢复入口凭空多出一次写盘失败告警。
-		if (![...readTaskLedger(this.host.paths).values()].some((rec) => rec.worktreeClaim && !rec.run && !keep.has(rec.taskId))) return;
+		// 读坏时只跳过这一步（后面还有账本读，顶层 resumeTasks 会统一收口告警）。
+		let hasCandidate = false;
+		try {
+			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(
+				(rec) => rec.worktreeClaim && !rec.run && !keep.has(rec.taskId),
+			);
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，跳过无主 worktree 认领清理：${(error as Error).message}`);
+			return;
+		}
+		if (!hasCandidate) return;
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				let changed = false;
@@ -3055,14 +3077,20 @@ export class TaskController {
 		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
 		for (const taskId of this.host.pending.keys()) keep.add(taskId);
 		// 同样先扫候选报告：没有「报告新于起跑」的行就不进锁写账本。
-		const hasPublished = [...readTaskLedger(this.host.paths).values()].some((rec) => {
-			const run = rec.run;
-			if (!run || keep.has(rec.taskId)) return false;
-			const startedAt = run.started?.at;
-			if (startedAt === undefined) return false;
-			const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
-			return snap !== undefined && snap.mtimeMs > startedAt;
-		});
+		let hasPublished = false;
+		try {
+			hasPublished = [...readTaskLedger(this.host.paths).values()].some((rec) => {
+				const run = rec.run;
+				if (!run || keep.has(rec.taskId)) return false;
+				const startedAt = run.started?.at;
+				if (startedAt === undefined) return false;
+				const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
+				return snap !== undefined && snap.mtimeMs > startedAt;
+			});
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，跳过已发布报告对齐：${(error as Error).message}`);
+			return;
+		}
 		if (!hasPublished) return;
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
