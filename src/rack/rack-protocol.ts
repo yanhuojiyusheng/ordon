@@ -242,6 +242,8 @@ export type RackEvent =
 	| { kind: "note"; requestId: string; generation: number; target: string; text: string }
 	/** manager 查看或清理本部门隔离 worktree（严禁 merge）。 */
 	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "drop" | "prune"; taskId?: string }
+	/** manager 读写本部门看板，或只读查看直属子部门看板。 */
+	| { kind: "board"; requestId: string; generation: number; content?: string; department?: string }
 	/** manager 在自身权限范围内调整本部门与直属子部门（建子部门、调动成员、任免子部门部长）。 */
 	| {
 			kind: "dept";
@@ -290,6 +292,7 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"finish_task",
 	"delegate",
 	"note",
+	"board",
 	"worktree",
 	"dept",
 	"plan",
@@ -320,7 +323,7 @@ export type RackFrame =
  * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
+	manager: ["read", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
 	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
 	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"],
 	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],

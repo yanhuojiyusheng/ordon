@@ -34,6 +34,7 @@ export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
 export type ReworkTaskEvent = Extract<RackEvent, { kind: "rework_task" }>;
 export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
+export type BoardEvent = Extract<RackEvent, { kind: "board" }>;
 export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
 export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
@@ -307,6 +308,8 @@ export interface RuntimeHost {
 	releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
+	readDepartmentBoard(department: string): string;
+	writeDepartmentBoard(department: string, content: string): string;
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
 	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string };
 	pruneWorktrees(options?: { filter?: (record: WorktreeRecord) => boolean; pruneOrphanBranches?: boolean }): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;

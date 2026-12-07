@@ -435,6 +435,8 @@ export class StewardRuntime {
 			releaseWorktree: (member, options) => rt.releaseWorktree(member, options),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
+			readDepartmentBoard: (department) => rt.readDepartmentBoard(department),
+			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
 			inspectWorktree: (taskId) => rt.inspectWorktree(taskId),
 			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
 			pruneWorktrees: (options) => rt.pruneWorktrees(options),
@@ -484,6 +486,7 @@ export class StewardRuntime {
 				event.kind === "finish_task" ||
 				event.kind === "update_task" ||
 				event.kind === "plan" ||
+				event.kind === "board" ||
 				event.kind === "worktree" ||
 				event.kind === "dept" ||
 				event.kind === "wait_timeout" ||
@@ -504,6 +507,8 @@ export class StewardRuntime {
 					void this.delivery.handleMemberUpdateTask(actor, event);
 				} else if (event.kind === "plan") {
 					this.delivery.handleMemberPlan(actor, event);
+				} else if (event.kind === "board") {
+					void this.delivery.handleMemberBoard(actor, event);
 				} else if (event.kind === "worktree") {
 					void this.delivery.handleMemberWorktree(actor, event);
 				} else if (event.kind === "dept") {

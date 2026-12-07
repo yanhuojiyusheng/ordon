@@ -1,20 +1,50 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { authorize } from "../../team/authz.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	content: Type.Optional(Type.String({ description: "要写入的 markdown；不传则返回当前黑板" })),
+	content: Type.Optional(Type.String({ description: "要写入根看板的 markdown；不传则返回当前看板" })),
+	department: Type.Optional(
+		Type.String({
+			description: "可选：仅用于只读查看直属一级部门（或空缺代管子部门）看板；传 department 时不得同时传 content",
+		}),
+	),
 });
 
 export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
 	return {
 		name: "board",
 		label: "Board",
+		exposure: "model-only",
 		description:
-			"共享黑板 .pi/steward/board.md：写精炼的当前目标、纪律约束与最新基线（不堆历史流水账）。更新后会自动同步进全体成员最新的 [STEWARD ACTIVE] 状态块 [BOARD]（超长按行截断）。不传 content 时返回当前黑板全文；传 content 就写入（传空串会清空黑板）。",
+			"分层共享看板工具：留空 department 时读写根看板 .pi/steward/board.md（直属成员看全文，一级部门看标题大纲；建议用 Markdown 标题组织）。传 department 时只读查看直属一级部门看板。不传 content 返回当前看板；传 content 写入根看板（传空串会清空）。",
+		promptSnippet: "读写根看板（分层同步直属与一级部门），或传 department 只读查看直属部门看板。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			const targetDept = params.department?.trim();
+			if (targetDept) {
+				const mode = params.content !== undefined ? "write" : "read";
+				const verdict = authorize(runtime.reload(), {
+					from: "boss",
+					action: "board",
+					department: targetDept,
+					boardMode: mode,
+				});
+				if (!verdict.ok) {
+					return {
+						content: [{ type: "text", text: verdict.reason ?? "board refused" }],
+						details: { ok: false, department: targetDept },
+						isError: true,
+					};
+				}
+				const text = runtime.readDepartmentBoard(targetDept);
+				return {
+					content: [{ type: "text", text: text.trim() ? text : `(「${targetDept}」部门看板为空)` }],
+					details: { ok: true, department: targetDept, length: text.length },
+				};
+			}
 			if (params.content === undefined) {
 				const text = runtime.readBoard();
 				return {

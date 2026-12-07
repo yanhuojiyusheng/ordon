@@ -1,4 +1,5 @@
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
+import { createMemberBoardTool } from "./board.ts";
 import { createMemberCreateTaskTool } from "./create-task.ts";
 import { createMemberDeptTool } from "./dept.ts";
 import { createMemberFinishTaskTool } from "./finish-task.ts";
@@ -32,6 +33,7 @@ export function createMemberTools(
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit)] : []),
 		...(tools.includes("plan") ? [createMemberPlanTool(generation, listOwnOpenTasks, emit, role)] : []),
+		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit)] : []),
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit)] : []),

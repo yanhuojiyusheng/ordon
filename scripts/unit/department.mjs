@@ -1880,3 +1880,78 @@ await check("部门：召回原部长后留守成员（含空缺子部门普通�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("scoped-board 工具与权限：部长读写本部门看板、上级只读查看直属子部门看板、越权与跨部写被拒", async () => {
+	const { ROLE_TOOLS } = await load("rack/rack-protocol.js");
+	const { createBoardTool } = await load("tools/boss/board.js");
+	const { createMemberTools } = await load("tools/member/index.js");
+	assert(ROLE_TOOLS.manager.includes("board"), "manager 应拥有 board 工具");
+	for (const role of ["worker", "reviewer", "planner"]) {
+		assert(!ROLE_TOOLS[role].includes("board"), `${role} 不应拥有 board 工具`);
+	}
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-tool-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+			{ name: "m2", codename: "何明", role: "manager", department: "前端组" },
+			{ name: "m_qa", codename: "沈砚", role: "manager", department: "质量部" },
+		]);
+		team.departments = [
+			{ name: "研发部", manager: "m1", members: ["m1", "w1"] },
+			{ name: "前端组", parent: "研发部", manager: "m2", members: ["m2"] },
+			{ name: "质量部", manager: "m_qa", members: ["m_qa"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		const replies = [];
+		rt.delivery.replyToManager = async (actor, text) => {
+			replies.push({ actor: actor.name, text });
+		};
+		try {
+			// 1) 成员工具前端拦截跨部写，合法读写发出 board 事件
+			const emitted = [];
+			const [m1BoardTool] = createMemberTools(["board"], 1, "manager", "研发部", (ev) => {
+				emitted.push(ev);
+				return true;
+			}, () => {});
+			const badWrite = await m1BoardTool.execute("b-bad", { department: "前端组", content: "越权篡改" });
+			assert(badWrite.isError && emitted.length === 0, "部长传其他部门同时写 content 应在工具层直接拒绝");
+
+			const okWrite = await m1BoardTool.execute("b-1", { content: "# 研发目标\n按期交付" });
+			assert(!okWrite.isError && emitted.length === 1 && emitted[0].kind === "board", "部长写本部门看板应产出 board 事件");
+			await rt.delivery.handleMemberBoard({ name: "m1", generation: 1 }, emitted[0]);
+			assert(rt.readDepartmentBoard("研发部").includes("按期交付"), "handleMemberBoard 应落盘本部门看板");
+			assert(replies.at(-1)?.text.includes("已更新「研发部」部门看板"), `应回复写入成功：${replies.at(-1)?.text}`);
+
+			// 2) L2 部长写自己子部门看板，L1 父部长可只读查看，兄弟部长（质量部）无权查看
+			await rt.delivery.handleMemberBoard({ name: "m2", generation: 1 }, { kind: "board", requestId: "r-m2", generation: 1, content: "# 前端排期\nUI 组件" });
+			await rt.delivery.handleMemberBoard({ name: "m1", generation: 1 }, { kind: "board", requestId: "r-read-child", generation: 1, department: "前端组" });
+			assert(replies.at(-1)?.text.includes("UI 组件"), `父部长应能只读查看直属子部门看板：${replies.at(-1)?.text}`);
+
+			await rt.delivery.handleMemberBoard({ name: "m_qa", generation: 1 }, { kind: "board", requestId: "r-qa-read", generation: 1, department: "研发部" });
+			assert(replies.at(-1)?.text.includes("拒绝"), `兄弟部长不应查看外部门看板：${replies.at(-1)?.text}`);
+
+			// 3) Boss 可只读查看一级部门看板，拒绝写部门看板，拒绝越级查看非空缺二级子部门看板
+			const bossBoardTool = createBoardTool(() => rt);
+			const bossReadL1 = await bossBoardTool.execute("boss-r1", { department: "研发部" }, undefined, undefined, {});
+			assert(!bossReadL1.isError && bossReadL1.content[0].text.includes("按期交付"), `boss 应能只读查看直属一级部门看板：${bossReadL1.content[0].text}`);
+
+			const bossWriteL1 = await bossBoardTool.execute("boss-w1", { department: "研发部", content: "越权覆盖" }, undefined, undefined, {});
+			assert(bossWriteL1.isError && bossWriteL1.content[0].text.includes("拒绝"), "boss 不应直接改写部门看板");
+
+			const bossReadL2 = await bossBoardTool.execute("boss-r2", { department: "前端组" }, undefined, undefined, {});
+			assert(bossReadL2.isError && bossReadL2.content[0].text.includes("子部门"), `boss 不应越级查看在任二级子部门看板：${bossReadL2.content[0].text}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

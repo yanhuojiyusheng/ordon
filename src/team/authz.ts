@@ -29,8 +29,8 @@ import {
 	parentOf,
 } from "./department.js";
 
-/** 动作种类：管理类（hire/fire/note/dept/create_task/update_task/rework_task/finish_task/worktree）与对话类（talk）统一走授权。 */
-export type Action = "hire" | "fire" | "note" | "dept" | "create_task" | "update_task" | "rework_task" | "finish_task" | "worktree" | "talk";
+/** 动作种类：管理类（hire/fire/note/board/dept/create_task/update_task/rework_task/finish_task/worktree）与对话类（talk）统一走授权。 */
+export type Action = "hire" | "fire" | "note" | "board" | "dept" | "create_task" | "update_task" | "rework_task" | "finish_task" | "worktree" | "talk";
 
 export interface Request {
 	/** 发起者的成员名（前台发起时用 `"boss"`）。 */
@@ -38,8 +38,10 @@ export interface Request {
 	action: Action;
 	/** 被作用的对象：hire 时是新成员要进的部门，其余是目标成员名或 `"boss"`。 */
 	target?: string;
-	/** hire 时新成员要进的部门（显式给出，便于在提交前就拒绝）。 */
+	/** hire / worktree / dept / board 时目标部门名。 */
 	department?: string;
+	/** board 动作的读写模式（默认 `"read"`）。 */
+	boardMode?: "read" | "write";
 	/** finish_task / update_task / rework_task 时该任务的原派活人（只有原派活人、空缺期代理上级或 boss 可操作）。 */
 	assigner?: string;
 	/** 原派活人所属部门（用于原部长空缺时判定代理上级接管权限）。 */
@@ -111,6 +113,19 @@ export function authorize(team: Team, request: Request): Verdict {
 	if (from === "boss") {
 		if (request.action === "talk" && request.target?.trim() === "boss") {
 			return { ok: false, reason: "拒绝：不能给自己发 talk" };
+		}
+		if (request.action === "board" && request.department?.trim()) {
+			const targetDept = request.department.trim();
+			if (request.boardMode === "write") {
+				return { ok: false, reason: `拒绝：部门「${targetDept}」的看板应由该部门部长维护，boss 仅维护根看板并只读查看直属部门看板` };
+			}
+			const deptRec = departmentBy(team, targetDept);
+			if (!deptRec) {
+				return { ok: false, reason: `拒绝：部门「${targetDept}」不存在` };
+			}
+			if (parentOf(team, deptRec.name) && actingSuperiorOfDepartment(team, deptRec.name) !== "boss") {
+				return { ok: false, reason: `拒绝：「${deptRec.name}」是子部门，boss 只读查看直属一级部门（或空缺代管子部门）看板` };
+			}
 		}
 		return { ok: true };
 	}
@@ -245,6 +260,30 @@ export function authorize(team: Team, request: Request): Verdict {
 			actingSuperiorOfDepartment(team, targetDept) !== caller.name
 		) {
 			return { ok: false, reason: `拒绝：你作为「${dept}」部长只能在「${dept}」及直属或空缺代管子部门内调整组织，无权操作「${targetDept}」` };
+		}
+		return { ok: true };
+	}
+
+	if (request.action === "board") {
+		const targetDept = (request.department ?? dept).trim();
+		if (!targetDept) {
+			return { ok: false, reason: "拒绝：部长无权改写根看板，请留空 department 读写本部门看板" };
+		}
+		if (request.boardMode === "write") {
+			if (targetDept !== dept) {
+				return { ok: false, reason: `拒绝：你作为「${dept}」部长只能修改本部门看板，不能改写「${targetDept}」的看板` };
+			}
+			return { ok: true };
+		}
+		const deptRec = departmentBy(team, targetDept);
+		if (!deptRec) {
+			return { ok: false, reason: `拒绝：部门「${targetDept}」不存在` };
+		}
+		if (
+			!isSameOrDirectChildDepartment(team, deptRec.name, dept) &&
+			actingSuperiorOfDepartment(team, deptRec.name) !== caller.name
+		) {
+			return { ok: false, reason: `拒绝：你作为「${dept}」部长只能查看本部门及直属或空缺代管子部门看板，无权查看「${deptRec.name}」` };
 		}
 		return { ok: true };
 	}

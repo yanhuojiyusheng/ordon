@@ -10,6 +10,7 @@ import { formatDuration } from "./metrics.js";
 import { clipText } from "./report.js";
 import {
 	messageFrom,
+	type BoardEvent,
 	type DelegateEvent,
 	type DeptEvent,
 	type FinishTaskEvent,
@@ -818,6 +819,31 @@ export class DeliveryController {
 		if (!result.ok) {
 			void this.replyToManager(actor, `plan 同步未生效：${result.message}`);
 		}
+	}
+
+	async handleMemberBoard(actor: MemberIdentity, event: BoardEvent): Promise<void> {
+		const team = this.host.reload();
+		const sender = team.members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		const targetDept = event.department?.trim() || departmentOf(sender);
+		const isWrite = event.content !== undefined;
+		const verdict = authorize(team, {
+			from: actor.name,
+			action: "board",
+			department: targetDept,
+			boardMode: isWrite ? "write" : "read",
+		});
+		if (!verdict.ok) {
+			await this.replyToManager(actor, verdict.reason ?? "board refused");
+			return;
+		}
+		if (isWrite) {
+			const path = this.host.writeDepartmentBoard(targetDept, event.content ?? "");
+			await this.replyToManager(actor, `已更新「${targetDept}」部门看板（${path}），已同步本部门及直属子部门成员。`);
+			return;
+		}
+		const text = this.host.readDepartmentBoard(targetDept);
+		await this.replyToManager(actor, text.trim() ? `「${targetDept}」部门看板：\n${text}` : `(「${targetDept}」部门看板为空)`);
 	}
 
 	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {
