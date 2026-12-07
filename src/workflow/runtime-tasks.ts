@@ -1714,6 +1714,16 @@ export class TaskController {
 		const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
 
+		// 关闸（进程退出中）：TaskStore 的 closing 分支只改内存不落盘，若照常走两阶段结单，
+		// 对外会回「已结单/已持久化」，而盘上任务仍在、重开后会复活，报告/历史也会与账本撕开。
+		// 退出期不结单：磁盘原样不动，如实回一个「未落盘」的非成功回执，重启后任务仍在、重新结单即可。
+		if (this.host.closing) {
+			return {
+				ok: false,
+				message: `结单未执行：steward 正在退出，本次不会写入任务账本（磁盘保持原样，报告/历史也未落盘）；重启后任务仍在，请在重启后重新结单。`,
+			};
+		}
+
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
 		const checkOpenDescendants = (allOpen: ReadonlyMap<string, AssignedTaskRecord>, liveTarget: string): string | undefined => {
 			if (outcome !== "done") return undefined;
@@ -1900,6 +1910,15 @@ export class TaskController {
 				this.host.concurrentTasks.delete(cleanId);
 			}
 		};
+		// 阶段 1 的 await 窗口（最多 5s）里可能刚好进入退出窗口：此时再改账本只会命中 TaskStore
+		// 的 closing 内存分支，外部却拿到成功。先回滚阶段 1 的中止标记，再如实回「退出期未落盘」。
+		if (this.host.closing) {
+			rollbackPhase1Abort();
+			return {
+				ok: false,
+				message: `结单未执行：steward 正在退出，本次不会写入任务账本（磁盘保持原样，报告/历史也未落盘）；重启后任务仍在，请在重启后重新结单。`,
+			};
+		}
 		try {
 			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
 				const live = tasks.get(cleanId);
