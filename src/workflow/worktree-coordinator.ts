@@ -343,6 +343,11 @@ export class WorktreeCoordinator {
 		if (isDeliveredAwaitingReview(this.paths, row)) return undefined;
 		if (!row.run && !row.worktreeClaim) return undefined;
 		const where = row.run?.reworkWorktree?.path ?? row.run?.started?.worktree?.path ?? row.worktreeClaim?.path;
+		// 交卷登记已落盘（待验收 / reportedDone）但 run 还在：`settleDeliveredReport` 的收尾（重命名报告、摘 run）
+		// 可能在另一个前台或刚要发生。这不是「仍在执行」，而是随时会结束的发布窗口，文案必须可重试。
+		if (row.reportedDone === true || row.state === "pending_review") {
+			return `任务 ${taskId} 的交付报告正在发布${where ? `（执行凭据仍占用 ${where}）` : ""}，该窗口通常瞬间结束。请稍后重试验收/清理；若持续存在，先用 worktree show 与任务状态核对报告与交卷是否已落盘。`;
+		}
 		return `任务 ${taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`;
 	}
 
