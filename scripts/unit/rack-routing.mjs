@@ -1043,3 +1043,148 @@ await check("rack-routing：成员 RPC 等待超时必须回 status:unknown + re
 	// 审批中沿用既有回执语义：details.requestId 是审批编号（reply.details 覆盖 fallback），不改它。
 	assert(pendingReply.details?.requestId === "appr-1", "审批中保持既有审批编号语义");
 });
+
+await check("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误判在途（release-dir 可放行）", async () => {
+	// 缺陷现场：`abortMember` 只在 await 之后才 `entry.busy = false`，abort 自身抛错（管道断、
+	// 会话已释放）就跳过复位，重连后向该成员投递会被当成「仍有在途任务」永远排队。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-abort-broken-"));
+	markManagedTempDir(dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	// 模型请求故意不回包：成员在派活后处于 busy，只有 abort 才能把它摘下来。
+	const server = createServer(async (request, response) => {
+		for await (const _chunk of request) {
+			// 读完请求后保持连接不回响应。
+		}
+		void response;
+	});
+	const workdir = join(dir, "wt-1");
+	mkdirSync(workdir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedAbortHook = process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [{ id: "hang", reasoning: false }],
+				},
+			},
+		}));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		// 注入 abort 失败：必须早于 ensureMember（子进程继承 spawn 时的环境）。
+		process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = "1";
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/hang", thinkingLevel: "low" });
+		await pool.setMemberDir("w1", workdir);
+		const rack = await pool.ensureMember("w1");
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "abort-broken-1" }, 10_000);
+		assert(ack.queued === true, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`);
+
+		let abortError;
+		try {
+			await rack.send({ type: "abort", name: "w1" }, 10_000);
+		} catch (error) {
+			abortError = error.message;
+		}
+		assert(abortError?.includes("模拟 abort 失败"), `abort 抛错必须原样回到宿主：${abortError}`);
+
+		// busy 必须已复位：否则 release-dir 会以「成员 w1 仍有在途任务或等待态」拒绝。
+		const rel = await pool.releaseMemberDir("w1", workdir);
+		assert(rel?.confirmed === true, `abort 失败后 busy 必须已复位、release-dir 应放行：${JSON.stringify(rel)}`);
+	} finally {
+		// 先撤掉 abort 故障钩子再收尾：否则 finally 里这次 abort 也会抛错，子进程来不及退出。
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedAbortHook === undefined) delete process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
+		else process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = savedAbortHook;
+		await pool.abort("w1").catch(() => undefined);
+		// 必须等子进程真的退出再删临时目录：`shutdown()` 只是发起关闭，子进程还在写文件时
+		// `rmSync` 会偶发 ENOTEMPTY（本用例曾因此间歇性红）。
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
+
+// P3：会话入口 RPC 不再共用 900s 默认时限，超时回执要说清入口与当前上限；RPC 超时计时器不得挂住进程退出。
+/** 假子进程：只读 stdin、永不回帧，收到 `shutdown` 字样才退。 */
+const silentEntry = "process.stdin.setEncoding('utf8');\nprocess.stdin.on('data', (chunk) => { if (chunk.includes('shutdown')) process.exit(0); });\nprocess.stdin.resume();\n";
+
+async function silentRack(label) {
+	const dir = mkdtempSync(join(tmpdir(), `steward-${label}-`));
+	markManagedTempDir(dir);
+	const driver = join(dir, "entry-stub.mjs");
+	writeFileSync(driver, silentEntry);
+	const rack = new RackProcess(`rack-${label}`, dir, true, undefined, true, { execPath: process.execPath, entry: driver });
+	return { rack, dir };
+}
+
+await check("rack-routing：setDir/updateBinding/spawn 各自收紧时限，超时回执带入口名与当前上限", async () => {
+	const { rack, dir } = await silentRack("entry-timeouts");
+	const seen = [];
+	const realSend = rack.send.bind(rack);
+	// 只劫持投递参数，不真发帧：三个入口的时限与 label 都定死在 `send` 的入参上。
+	rack.send = (cmd, timeoutMs, timeoutLabel) => {
+		seen.push({ type: cmd.type, timeoutMs, timeoutLabel });
+		return Promise.resolve({});
+	};
+	try {
+		await rack.spawnMember("m-entry");
+		await rack.setDir("m-entry", join(dir, "wt"));
+		await rack.updateBinding("m-entry");
+		const pick = (type) => seen.find((entry) => entry.type === type);
+		const spawn = pick("spawn");
+		const cwd = pick("cwd");
+		const rebind = pick("rebind");
+		assert(spawn, "spawn 帧必须发出去");
+		assert(spawn.timeoutLabel === "spawnMember(spawn)", `spawn 超时回执要能认出入口：${spawn.timeoutLabel}`);
+		assert(typeof spawn.timeoutMs === "number" && spawn.timeoutMs <= 60_000, `spawn 时限要收紧到 ≤60s：${spawn.timeoutMs}`);
+		assert(cwd.timeoutLabel === "setDir(cwd)", `cwd 超时回执要能认出入口：${cwd.timeoutLabel}`);
+		assert(typeof cwd.timeoutMs === "number" && cwd.timeoutMs <= 30_000, `setDir 时限要收紧到 ≤30s：${cwd.timeoutMs}`);
+		assert(rebind.timeoutLabel === "updateBinding(rebind)", `rebind 超时回执要能认出入口：${rebind.timeoutLabel}`);
+		assert(typeof rebind.timeoutMs === "number" && rebind.timeoutMs <= 15_000, `updateBinding 时限要收紧到 ≤15s：${rebind.timeoutMs}`);
+	} finally {
+		rack.send = realSend;
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：sendPrompt 投递超时回执点名 sendPrompt(prompt) 并写明当前上限", async () => {
+	const { rack, dir } = await silentRack("prompt-timeout");
+	try {
+		const error = await rack.send({ type: "hello" }, 1200, "sendPrompt(prompt)").catch((err) => err);
+		assert(error instanceof Error, `假子进程不回帧时必须超时：${error}`);
+		assert(error.message.includes("timeout on sendPrompt(prompt)"), `回执要点名入口：${error.message}`);
+		assert(error.message.includes("(limit 1200ms)"), `回执要写明当前上限：${error.message}`);
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：RPC 超时计时器 unref，不再替派活守住进程退出", async () => {
+	const { rack, dir } = await silentRack("timer-unref");
+	try {
+		// 900s 派活：旧码这个计时器是 ref 的，进程要退也得被它拖住。
+		const send = rack.send({ type: "hello" }, 900_000, "sendPrompt(prompt)");
+		// 先把可能的拒绝挂上处理器：shutdown → failAll 会同步拒掉它，不接会变成 unhandled rejection。
+		const settled = send.catch(() => undefined);
+		const pending = [...rack.pending.values()].at(-1);
+		assert(pending, "send 必须挂起一个 pending");
+		assert(pending.timer.hasRef?.() === false, "RPC 超时计时器必须 unref，否则没人回帧的派活会把前台进程拖到超时");
+		await rack.shutdown();
+		await settled;
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -1166,6 +1166,9 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	entry.inflight.clear();
 	const { session } = entry;
 	try {
+		// 调试钩子：`PI_STEWARD_DEBUG_ABORT_BROKEN=1` 时让 abort 立刻抛错，用来验证
+		// 「abort 失败也必须复位 busy」这条路径（scripts/unit/rack-routing.mjs 用）。
+		if (process.env.PI_STEWARD_DEBUG_ABORT_BROKEN === "1") throw new Error(`模拟 abort 失败：${entry.name}`);
 		session.clearQueue();
 		const aborting = session.abort();
 		if (entry.promptGate.pending.size === 0) {
@@ -1178,8 +1181,10 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 			});
 			await Promise.all([aborting, abortPreflights]);
 		}
-		entry.busy = false;
 	} finally {
+		// abort 抛错（管道断开、会话已释放）时也必须复位在途标记：此时本轮已不可能再结束，
+		// 留着 busy 会让重连后的每一次投递都被当成「仍在途」而排队，永远等不到结单。
+		entry.busy = false;
 		entry.stopping = false;
 		for (const id of cancelledIds) {
 			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation, id, error: "任务已停止" } });

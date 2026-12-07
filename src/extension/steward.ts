@@ -1446,6 +1446,8 @@ export default function (pi: ExtensionAPI) {
 			trace.sessionId = ctx?.sessionManager?.getSessionId?.();
 			emitBossTrace(ctx, trace);
 		}
+		// 写盘已生效后再刷骨架；`tool_call` 阶段写盘尚未发生，不能在那里刷。
+		if (ui?.inMode && !event.isError && (event.toolName === "write" || event.toolName === "edit")) runtime?.refreshRepoMap();
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		bossAwaitingReply = false;
