@@ -72,6 +72,11 @@ export interface UnifiedTaskRecord {
 export interface WorktreeClaim {
 	path: string;
 	createdAt: number;
+	/**
+	 * 认领者进程 pid（可选；旧账本没有这个字段）：跨前台/跨进程的恢复清理靠它判活。
+	 * 缺失时按旧语义当孤儿清理；读盘对未知字段原样透传，不动读写通路。
+	 */
+	ownerPid?: number;
 }
 
 type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;

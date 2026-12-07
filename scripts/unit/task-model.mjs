@@ -7412,3 +7412,59 @@ await check("report：笔记原子写 rename 失败只清理本次 tmp，旧笔�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/claim：跨进程 worktreeClaim 以 owner pid 判活——活进程保留、死进程与旧记录可清", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const { dir, paths } = freshProject("claim-liveness");
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	// 死进程：能打印 pid 后正常退出，pid 已释放（ESRCH）。
+	const dead = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
+	const deadPid = Number(String(dead.stdout).trim());
+	assert(Number.isInteger(deadPid) && deadPid > 0, `应取到已退出子进程的 pid：${JSON.stringify(dead.stdout)}`);
+	// 活进程：父进程持有 stdin 管道不放，子进程 `process.stdin.resume()` 就一直活着（不靠墙钟，慢机器也不到点退出）。
+	const alive = spawn(process.execPath, ["-e", "process.stdin.resume();"], { stdio: ["pipe", "ignore", "ignore"] });
+	try {
+		assert(Number.isInteger(alive.pid) && alive.pid > 0, "应取到活子进程 pid");
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const base = { target: "w1", assigner: "m_fix", text: "claim fixture", state: "active" };
+			const claim = (path, ownerPid) => ({ path, createdAt: Date.now(), ...(ownerPid ? { ownerPid } : {}) });
+			tasks.set("t-claim-dead", { ...base, taskId: "t-claim-dead", worktreeClaim: claim("/claim/dead", deadPid) });
+			tasks.set("t-claim-alive", { ...base, taskId: "t-claim-alive", worktreeClaim: claim("/claim/alive", alive.pid) });
+			tasks.set("t-claim-legacy", { ...base, taskId: "t-claim-legacy", worktreeClaim: claim("/claim/legacy") });
+			tasks.set("t-claim-self", { ...base, taskId: "t-claim-self", worktreeClaim: claim("/claim/self", process.pid) });
+			markDirty();
+			return true;
+		});
+
+		rt.resumeTasks();
+
+		const ledger = readTaskLedger(paths);
+		assert(!ledger.get("t-claim-dead")?.worktreeClaim, `拥有者已退出的 claim 必须被清理：${JSON.stringify(ledger.get("t-claim-dead"))}`);
+		assert(ledger.get("t-claim-alive")?.worktreeClaim?.path === "/claim/alive", `活进程的 claim 严禁误清：${JSON.stringify(ledger.get("t-claim-alive"))}`);
+		assert(!ledger.get("t-claim-legacy")?.worktreeClaim, `无 owner 字段的旧记录按旧语义清理：${JSON.stringify(ledger.get("t-claim-legacy"))}`);
+		assert(ledger.get("t-claim-self")?.worktreeClaim?.path === "/claim/self", `本进程自己的 claim 必须保留：${JSON.stringify(ledger.get("t-claim-self"))}`);
+		assert(ledger.get("t-claim-dead")?.state === "active" && ledger.get("t-claim-alive")?.state === "active", "清理只动 claim，不得改任务状态");
+		// 兼容：`ownerPid` 必须随账本落盘往返（读盘对未知字段原样透传，不另改读写通路）。
+		const raw = readFileSync(paths.tasks, "utf8");
+		assert(JSON.parse(raw).tasks.some((t) => t.taskId === "t-claim-alive" && t.worktreeClaim?.ownerPid === alive.pid), `ownerPid 应原样落盘：${raw.slice(0, 200)}`);
+		const rtAgain = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rtAgain.resumeTasks();
+		assert(
+			readTaskLedger(paths).get("t-claim-alive")?.worktreeClaim?.ownerPid === alive.pid,
+			"重新起进程再扫一轮，活进程的 claim 仍必须留着",
+		);
+		// 死进程的目录被释放后必须能重新认领（新登记带新 owner pid，不再被下一轮恢复清理误删）。
+		rtAgain.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get("t-claim-dead");
+			assert(rec !== undefined, "清理只该删 claim，不得删任务行");
+			rec.worktreeClaim = { path: "/claim/dead", createdAt: Date.now(), ownerPid: process.pid };
+			markDirty();
+			return true;
+		});
+		rtAgain.resumeTasks();
+		assert(readTaskLedger(paths).get("t-claim-dead")?.worktreeClaim?.path === "/claim/dead", "释放后的目录必须可被重新认领且不被清掉");
+	} finally {
+		alive.stdin?.destroy();
+		alive.kill("SIGKILL");
+	}
+});

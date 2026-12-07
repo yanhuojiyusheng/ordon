@@ -65,6 +65,7 @@ import {
 	type TaskLedgerUnpersistedReason,
 	type TaskStoreMutateOptions,
 	type TaskStoreMutation,
+	type WorktreeClaim,
 } from "./task-store.js";
 import {
 	diffWorkingTreeSnapshot,
@@ -361,6 +362,25 @@ function describeAcceptedReworkPersist(result: AcceptedReworkPersist): string {
 			return "（正文已送达；但该工单已换轮、状态或归属已变，本条账本补写未登记，请以 get_task/[TASKS] 为准核对后再处理。）";
 		case "unpersisted":
 			return `（正文已送达；但账本补写未登记（${describeUnpersistedReason(result.reason)}），最新返工要求暂未落盘，请先核对 get_task/[TASKS]，勿按同一请求盲目重发。）`;
+	}
+}
+
+/**
+ * claim 认领者的存活判定。
+ *
+ * `ownerPid` 是本进程、或 `kill(pid, 0)` 仍能命中（含 `EPERM`）的进程 → 视为活着，其 claim 严禁误清；
+ * 只有 `ESRCH`（查无此进程）才算确定退出。旧记录没有 `ownerPid`，无判活依据，沿用旧语义（当孤儿清理）；
+ * 其它探测错误一律保守按「活着」处理（宁可在账本多留一份认领，也不抢走活进程的隔离目录）。
+ */
+function claimOwnerAlive(claim: WorktreeClaim | undefined): boolean {
+	const pid = claim?.ownerPid;
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+	if (pid === process.pid) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 }
 
@@ -947,7 +967,9 @@ export class TaskController {
 					// 清理条件与 `run` 完全一致：交卷/失败/停止/结单/恢复清理时由 `clearTaskRun` 删除；
 					// 有 sessionId 的登记仍以 `run` 为凭据，不写认领。
 					if (sessionId) delete rec.worktreeClaim;
-					else if (plan.wt && !rec.run) rec.worktreeClaim = { path: plan.wt.path, createdAt: plan.wt.createdAt };
+					// 认领带 owner pid：跨前台/跨进程的恢复清理靠它判活，见 `releaseOrphanedWorktreeClaims`。
+					else if (plan.wt && !rec.run)
+						rec.worktreeClaim = { path: plan.wt.path, createdAt: plan.wt.createdAt, ownerPid: process.pid };
 					const pending = this.host.pending.get(taskId) as PendingWithDir | undefined;
 					const started = pending?.started !== undefined;
 					const dirReady = pending?.dirReady === true;
@@ -3108,17 +3130,20 @@ export class TaskController {
 		return resumed;
 	}
 
-	/** 释放没有 `run` 的孤儿 `worktreeClaim`；仍在 handoff/pending 里的任务必须保留。 */
+	/**
+	 * 释放没有 `run`、且认领者已经不在的孤儿 `worktreeClaim`；仍在 handoff/pending 里的、
+	 * 以及认领者（`ownerPid`）仍活着的任务必须保留。
+	 */
 	private releaseOrphanedWorktreeClaims(interrupted?: readonly ReloadTask[]): void {
 		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
 		for (const taskId of this.host.pending.keys()) keep.add(taskId);
+		const orphaned = (rec: { taskId: string; run?: unknown; worktreeClaim?: WorktreeClaim }): boolean =>
+			Boolean(rec.worktreeClaim) && !rec.run && !keep.has(rec.taskId) && !claimOwnerAlive(rec.worktreeClaim);
 		// 先无锁扫一遍：没有候选时不写账本，避免恢复入口凭空多出一次写盘失败告警。
 		// 读坏时只跳过这一步（后面还有账本读，顶层 resumeTasks 会统一收口告警）。
 		let hasCandidate = false;
 		try {
-			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(
-				(rec) => rec.worktreeClaim && !rec.run && !keep.has(rec.taskId),
-			);
+			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(orphaned);
 		} catch (error) {
 			this.host.onWarning(`任务账本不可读，跳过无主 worktree 认领清理：${(error as Error).message}`);
 			return;
@@ -3128,7 +3153,7 @@ export class TaskController {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				let changed = false;
 				for (const rec of tasks.values()) {
-					if (!rec.worktreeClaim || rec.run || keep.has(rec.taskId)) continue;
+					if (!orphaned(rec)) continue;
 					clearTaskRun(rec);
 					markDirty();
 					changed = true;
