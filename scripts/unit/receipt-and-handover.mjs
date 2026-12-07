@@ -1,5 +1,8 @@
 import {
+	existsSync,
+	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -732,6 +735,194 @@ await check("reload：账本损坏时中断恢复只告警，boss 缓冲回放�
 		}
 		StewardRuntime.prototype.start = originalStart;
 		delete globalThis.__piStewardReload;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- headless：坏账本告警不依赖 UI
+await check("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示一次，缓冲仍回放一次", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const extension = await load("extension/steward.js");
+	const registerSteward = extension.default;
+	const { logRuntimeWarning } = extension;
+	const { clearCrashLog } = await load("project/crash-log.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-headless-warn-"));
+	const paths = stewardPaths(dir);
+	const crashFile = join(dir, "crash", "crash.log");
+	// 单测默认把全局崩溃日志设为 none（见 lib/context.mjs）：这里显式指到临时目录，走生产同一条环境配置。
+	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
+	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	ensureDirs(paths);
+	const started = [];
+	const originalStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const ctxFor = (sessionId, hasUI, notices) => ({
+		cwd: dir,
+		hasUI,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	// 崩溃日志按 `===== <ts> [source]` 分块：只取本任务写的 runtime-warning 块，并解析出团队上下文。
+	const warningBlocks = (file = crashFile) => {
+		if (!existsSync(file)) return [];
+		return readFileSync(file, "utf8")
+			.split(/^===== /m)
+			.filter((block) => block.includes("[runtime-warning]"))
+			.map((block) => ({
+				raw: `===== ${block}`,
+				cwd: /^cwd: (.*)$/m.exec(block)?.[1] ?? "",
+				summary: /^summary: (.*)$/m.exec(block)?.[1] ?? "",
+			}));
+	};
+	const microtaskBoundary = async () => {
+		for (let round = 0; round < 3; round += 1) await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		// ---- 阶段 1：有 UI 的前台只 toast 一次，正文必须同时已经落盘 ----
+		const uiNotices = [];
+		const sent = [];
+		const { handlers: h1, pi: pi1 } = makePi(sent);
+		registerSteward(pi1);
+		await h1.get("session_start")({ reason: "startup" }, ctxFor("sess-headless-warn", true, uiNotices));
+		await h1.get("cmd:steward")("status", ctxFor("sess-headless-warn", true, uiNotices));
+		const rt1 = started.at(-1);
+		assert(rt1, "应能拿到扩展内部的运行时实例");
+		rt1.followUpBatcher.enqueue("boss", { text: "回放恰好一次" });
+		await h1.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
+		writeFileSync(paths.tasks, "", "utf8");
+		uiNotices.length = 0;
+		const { handlers: h2, pi: pi2 } = makePi(sent);
+		registerSteward(pi2);
+		await h2.get("session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
+		await microtaskBoundary();
+		assert(sent.length === 1, `坏账本不得阻断回放，实际投出 ${sent.length} 条`);
+		const uiLedger = uiNotices.filter((notice) => notice.text.includes("任务账本"));
+		const loggedLedger = warningBlocks().filter((block) => block.summary.includes("任务账本"));
+		assert(uiLedger.length > 0, `坏账本必须先向 UI 告警：${JSON.stringify(uiNotices)}`);
+		assert(
+			loggedLedger.length === uiLedger.length,
+			`每条 UI 告警恰好落盘一次、日志不得反过来增加 toast：ui=${uiLedger.length}, log=${loggedLedger.length}`,
+		);
+		assert(
+			uiLedger.length === new Set(uiLedger.map((notice) => notice.text)).size,
+			`UI 不得重复弹同一告警：${JSON.stringify(uiNotices)}`,
+		);
+		assert(
+			loggedLedger.some((block) => block.summary.includes("中断恢复已跳过") || block.summary.includes("暂按无待恢复任务处理")),
+			`恢复入口的降级必须可在 logs 定位：${JSON.stringify(warningBlocks())}`,
+		);
+		assert(
+			loggedLedger.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")),
+			`告警必须带项目和团队上下文：${JSON.stringify(warningBlocks())}`,
+		);
+
+		// ---- 阶段 2：同一恢复入口换成 headless 前台，只靠落盘可定位 ----
+		started.at(-1).followUpBatcher.enqueue("boss", { text: "headless 回放恰好一次" });
+		await h2.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
+		sent.length = 0;
+		const headlessNotices = [];
+		const beforeHeadless = warningBlocks().length;
+		const { handlers: h3, pi: pi3 } = makePi(sent);
+		registerSteward(pi3);
+		await h3.get("session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", false, headlessNotices));
+		await microtaskBoundary();
+		assert(sent.length === 1, `headless 下缓冲仍必须恰好回放一次，实际 ${sent.length} 条`);
+		assert(headlessNotices.length === 0, `headless 不得尝试 toast：${JSON.stringify(headlessNotices)}`);
+		const headlessBlocks = warningBlocks().slice(beforeHeadless);
+		assert(
+			headlessBlocks.some((block) => block.summary.includes("任务账本")),
+			`headless 的恢复告警必须能从 logs 读到：${JSON.stringify(warningBlocks())}`,
+		);
+		assert(
+			headlessBlocks.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")),
+			`headless 告警也必须可定位到项目与团队：${JSON.stringify(headlessBlocks)}`,
+		);
+
+		// ---- 阶段 3：扭转到崩溃日志的既有轮转/清理，并验证脱敏与失败隔离 ----
+		// 令牌在运行时拼接：源码里不存完整形态，避免测试桩自身成为泄漏点。
+		const secret = ["sk", "abcdefgh", "12345678"].join("-");
+		const rotating = join(dir, "rotating", "crash.log");
+		const padding = "x".repeat(400);
+		// 小阈值合成环境：第二条必须把第一条轮转到 `.1`（appendCrashLog 自带 2 MiB 轮转同一实现）。
+		logRuntimeWarning(paths, `轮转甲 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
+		logRuntimeWarning(paths, `轮转乙 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
+		assert(existsSync(`${rotating}.1`), "超过 maxBytes 必须轮转出 .1，避免日志无界增长");
+		for (const file of [rotating, `${rotating}.1`]) {
+			const text = readFileSync(file, "utf8");
+			assert(!text.includes(secret), `${file} 不得落盘原始令牌`);
+			assert(text.includes("[REDACTED]"), `${file} 必须保留脱敏标记`);
+		}
+		// ---- 边界回归：脱敏必须先于限长，截断点落在凭据中间也不能漏前缀 ----
+		const boundary = join(dir, "boundary", "crash.log");
+		// summary 900：让截断边正好落在 URL 密码中段（clip-first 会留下 `https://user:s3`）。
+		logRuntimeWarning(paths, `${"A".repeat(860)} https://user:s3cr3tpass@host/x`, {
+			path: boundary,
+			maxBytes: 64 * 1024 * 1024,
+		});
+		// detail 8000：让截断边落在 `token=` 赋值的中段（clip-first 会留下裸值片段）。
+		logRuntimeWarning(paths, "边界 detail 脱敏", {
+			path: boundary,
+			maxBytes: 64 * 1024 * 1024,
+			detail: `${"B".repeat(7980)} token=s3cr3tvalue1234567890 and more padding here`,
+		});
+		const boundaryText = readFileSync(boundary, "utf8");
+		// 截断点落在凭据中段：只有「先脱敏」时，截出来的才是 [REDACTED] 的前缀而不是裸凭据。
+		assert(
+			boundaryText.includes("https://[REDACTED]@hos") && !boundaryText.includes("https://user:"),
+			`URL 凭据截断处必须已替换成 [REDACTED]：${boundaryText.match(/https:\/\/[^…]*/) ?? "(无)"}`,
+		);
+		assert(
+			boundaryText.includes("token=[REDACTED] ") && !boundaryText.includes("token=s3cr3tvalue1234567890"),
+			`token= 赋值截断处必须已替换成 [REDACTED]：${boundaryText.match(/token=[^ ]*/) ?? "(无)"}`,
+		);
+
+		// 失败隔离：禁用（none）与路径不可写都只返回 undefined，绝不抛错。
+		process.env.PI_STEWARD_CRASH_LOG = "none";
+		assert(logRuntimeWarning(paths, `禁用配置 ${secret}`) === undefined, "PI_STEWARD_CRASH_LOG=none 时必须静默跳过");
+		process.env.PI_STEWARD_CRASH_LOG = crashFile;
+		const blocked = join(dir, "blocked");
+		mkdirSync(blocked, { recursive: true });
+		// 把 path 指向目录：appendFileSync 必败（EISDIR），走既有异常隔离返回 undefined。
+		assert(logRuntimeWarning(paths, "不可写路径", { path: blocked }) === undefined, "日志落盘失败必须静默隔离");
+		// 既有清理：/steward logs clear 同款 clearCrashLog 能清掉主文件与轮转备份。
+		assert(clearCrashLog(crashFile) !== undefined, "既有清理入口应能清空崩溃日志");
+		assert(!existsSync(crashFile), "清理后主日志必须消失");
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		delete globalThis.__piStewardReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

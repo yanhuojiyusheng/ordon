@@ -10,11 +10,12 @@ import {
 	pauseStateFile,
 	resolveTeamName,
 	stewardPaths,
+	type StewardPaths,
 	teamExists,
 	writeActiveTeam,
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
-import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
+import { appendCrashLog, clearCrashLog, formatErrorDetail, readCrashLogTail } from "../project/crash-log.js";
 import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
@@ -26,6 +27,7 @@ import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab } f
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
 import { shellJoin } from "../workflow/readonly.js";
+import { clipText, redactCommandSecrets } from "../workflow/report.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import type { QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
@@ -53,6 +55,39 @@ import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 
 export const VERSION = "0.5.0";
+
+/**
+ * 运行期告警落盘：复用全局崩溃日志的 `appendCrashLog`（自带 2 MiB 轮转、短锁互斥与异常隔离，
+ * 由 `/steward logs` 查看/清理，`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭）。
+ * 每条带项目目录与团队名，summary/detail/异常栈全部先过 M13 脱敏；
+ * 写盘失败只丢本条日志（返回 undefined，不抛），绝不打断恢复、回放与会话关闭。
+ */
+export function logRuntimeWarning(
+	paths: Pick<StewardPaths, "projectRoot" | "teamName">,
+	message: string,
+	extra: { detail?: string; error?: unknown; path?: string; maxBytes?: number } = {},
+): string | undefined {
+	// 先脱敏再限长折行：先 clip 会把 URL 凭据截在 `@` 前、把 quoted 值截成裸片段，
+	// 脱敏正则再也认不出来，反而把凭据前缀留在日志里。
+	const detailParts: string[] = [];
+	if (extra.detail) detailParts.push(clipText(redactCommandSecrets(extra.detail), 8000));
+	if (extra.error !== undefined) detailParts.push(redactCommandSecrets(formatErrorDetail(extra.error)));
+	return appendCrashLog(
+		{
+			source: "runtime-warning",
+			cwd: paths.projectRoot,
+			summary: clipText(
+				redactCommandSecrets(`[team:${paths.teamName}] ${message}`).replace(/\s+/g, " ").trim(),
+				900,
+			),
+			...(detailParts.length > 0 ? { detail: detailParts.join("\n\n") } : {}),
+		},
+		{
+			...(extra.path ? { path: extra.path } : {}),
+			...(extra.maxBytes !== undefined ? { maxBytes: extra.maxBytes } : {}),
+		},
+	);
+}
 
 /** `/steward` 的子命令白名单：首词命中才当子命令，否则整串当任务。 */
 const SUBCOMMANDS = new Set([
@@ -875,6 +910,8 @@ export default function (pi: ExtensionAPI) {
 		if (!runtime) {
 			const teamName = resolveSessionTeam(ctx.cwd);
 			runtimeSessionId = savedSessionId(ctx);
+			// 构造期就可能发告警（账本读坏等）：路径必须提前备好，不能等 runtime 赋值。
+			const warnPaths = stewardPaths(ctx.cwd, teamName);
 			runtime = new StewardRuntime({
 				cwd: ctx.cwd,
 				teamName,
@@ -901,6 +938,7 @@ export default function (pi: ExtensionAPI) {
 					viewFeed.ingestVizEvent(event, (id) => runtime?.codenameOf(id) ?? id);
 				},
 				onWarning: (message) => {
+					logRuntimeWarning(warnPaths, message);
 					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
 				},
 				getBossSessionEntries: () => (lastCtx ?? ctx).sessionManager?.getEntries?.() ?? [],
@@ -910,13 +948,13 @@ export default function (pi: ExtensionAPI) {
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			viewFeed.hydrateBossTiming(runtime.bossTiming());
 			runtime.start();
-			// 全局配置坏了不该让扩展起不来：降级后只告知一次（不进回合循环，也不写盘）。
+			// 全局配置读失败时继续启动，记录一次降级告警。
 			const configNotice = runtime.configNotice;
 			if (configNotice) {
-				ctx.ui.notify(
-					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`,
-					"warning",
-				);
+				const notice =
+					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`;
+				logRuntimeWarning(runtime.paths, notice);
+				if (ctx.hasUI) ctx.ui.notify(notice, "warning");
 			}
 		}
 		return runtime;
@@ -1060,7 +1098,9 @@ export default function (pi: ExtensionAPI) {
 				try {
 					active.resumeTasks(handoff.tasks);
 				} catch (error) {
-					if (ctx.hasUI) ctx.ui.notify(`任务账本不可读，中断恢复已跳过：${(error as Error).message}`, "warning");
+					const notice = `任务账本不可读，中断恢复已跳过：${(error as Error).message}`;
+					logRuntimeWarning(active.paths, notice);
+					if (ctx.hasUI) ctx.ui.notify(notice, "warning");
 				}
 			}
 			// 回灌必须在 resumeTasks 之后：先恢复任务才决定要不要再补回执，否则回执可能在任务真正恢复前就投给 boss。
@@ -1193,7 +1233,8 @@ export default function (pi: ExtensionAPI) {
 		try {
 			await previous?.stopAndWait();
 		} catch {
-			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload。
+			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload；但不能静默失声。
+			if (previous) logRuntimeWarning(previous.paths, "停机 4s 未确认退出：会话关闭与 reload 继续，只影响进程回收。");
 		}
 	});
 
