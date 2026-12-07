@@ -59,6 +59,10 @@ export class WorktreeCoordinator {
 		return this.boundWorktrees.has(member);
 	}
 
+	boundDirOf(member: string): string | undefined {
+		return this.boundWorktrees.get(member)?.dir;
+	}
+
 	releaseAllLocks(): void {
 		for (const bound of this.boundWorktrees.values()) bound.release();
 		this.boundWorktrees.clear();
@@ -370,7 +374,13 @@ export class WorktreeCoordinator {
 		taskId: string,
 		action: "merge" | "drop",
 		run: () => { ok: boolean; message: string },
-		options: { force?: boolean; mainWriter?: string; targetDir?: string; isMemberActive?: (member: string) => boolean } = {},
+		options: {
+			force?: boolean;
+			mainWriter?: string;
+			targetDir?: string;
+			isMemberActive?: (member: string) => boolean;
+			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
+		} = {},
 	): Promise<{ ok: boolean; message: string }> {
 		const refusal = this.precheckSettle(taskId, action, options);
 		if (refusal) return { ok: false, message: refusal };
@@ -380,23 +390,29 @@ export class WorktreeCoordinator {
 		for (const member of holders) {
 			const warn = await this.releaseWorktree(member);
 			if (warn) {
-				const restoreNote = record ? await this.rebindHolders(released, taskId) : "";
+				const restoreNote = record ? await this.rebindHolders(released, taskId, options.shouldRebind) : "";
 				return { ok: false, message: `${action === "merge" ? "合并" : "清理"}前释放工作树占用失败：${warn}${restoreNote}` };
 			}
 			released.push(member);
 		}
 		const result = run();
 		if (result.ok || released.length === 0) return result;
-		return { ...result, message: `${result.message}${await this.rebindHolders(released, taskId)}` };
+		return { ...result, message: `${result.message}${await this.rebindHolders(released, taskId, options.shouldRebind)}` };
 	}
 
-	/** 操作失败后把驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
-	private async rebindHolders(members: string[], taskId: string): Promise<string> {
+	/** 操作失败后把仍具资格的驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
+	private async rebindHolders(
+		members: string[],
+		taskId: string,
+		shouldRebind?: (member: string, record: WorktreeRecord) => boolean,
+	): Promise<string> {
 		if (members.length === 0) return "";
 		const record = this.worktreeOf(taskId);
 		if (!record || !existsSync(record.path)) return "";
 		const warnings: string[] = [];
 		for (const member of members) {
+			if (this.boundWorktrees.has(member)) continue;
+			if (shouldRebind && !shouldRebind(member, record)) continue;
 			const warn = await this.bindMemberWorktree(member, record);
 			if (warn) warnings.push(`${member}：${warn}`);
 		}

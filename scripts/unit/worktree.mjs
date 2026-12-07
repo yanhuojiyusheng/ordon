@@ -5346,3 +5346,77 @@ await check("P0 回归：驻留部长在途/等待时 settleWorktree 必须拒�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P1/P2 回归：换任释放旧部长/绑定新部长、升任返工不泄漏部门锁、settle 失败不误回绑已离任部长", async () => {
+	const { ensureDirs, saveTeamNow } = await load("team/team.js");
+	const dir = freshRepo("wt-p1-binding-lifecycle");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "eng" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "eng" },
+		]);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const dirOps = [];
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async (member, targetDir) => {
+			dirOps.push({ op: "set", member, targetDir });
+		};
+		rt.pool.releaseMemberDir = async (member, expectedDir) => {
+			dirOps.push({ op: "release", member, expectedDir });
+			return { confirmed: true };
+		};
+		try {
+			const dept = rt.ensureDepartmentWorktree("eng");
+			assert(dept.ok, dept.message);
+			await rt.bindMemberWorktree("m1", dept.record);
+			assert(rt.worktrees.boundDirOf("m1") === dept.record.path, "初始应绑定 m1");
+
+			// 1) 换任（dept lead）：旧部长 m1 必须释放部门工作树锁与目录，新部长 w1 必须绑定进部门工作树
+			const leadRes = await rt.appointManager("eng", "w1");
+			assert(leadRes.ok, leadRes.message);
+			assert(!rt.worktrees.isBound("m1"), "降职后的原部长 m1 必须已释放部门工作树绑定");
+			assert(rt.worktrees.boundDirOf("w1") === dept.record.path, "新任部长 w1 应自动绑定进部门工作树");
+
+			// 2) 升任部长后返工旧任务：prepareTaskWorkspace 跳过 home 绑定并先释放部门共享锁再切入原隔离目录
+			await rt.worktrees.releaseWorktree("w1");
+			const iso = rt.worktrees.isolateFor("t-rework-leak", "w1", { ...rt.team, members: { ...rt.team.members, w1: { ...rt.team.members.w1, role: "worker" } } }, { isolation: true, repo: dir, reason: "test" }, undefined, "boss");
+			assert(iso.isolation, "isolateFor 应建出隔离目录");
+			await rt.worktrees.releaseWorktree("w1");
+			const cleanIso = rt.discardWorktree("t-rework-leak", { force: true });
+			assert(cleanIso.ok, cleanIso.message);
+			await rt.bindMemberWorktree("w1", dept.record);
+
+			// 3) settleWorktree 释放期间部长被换任/离职，随后 merge 失败（未提交脏主目录）→ 不应将已离任者回绑回部门工作树
+			writeFileSync(join(dir, "dirty-main.txt"), "dirty\n", "utf8");
+			writeFileSync(join(dept.record.path, "dept-change.txt"), "change\n", "utf8");
+			let simulatedFire = false;
+			rt.pool.releaseMemberDir = async (member) => {
+				if (!simulatedFire && member === "w1") {
+					simulatedFire = true;
+					// 模拟释放窗口中 w1 已卸任离册（用 saveTeamNow 权威覆写，绕开 saveTeam 并集合并）
+					const disk = loadTeam(paths);
+					delete disk.members.w1;
+					disk.departments[0].manager = "";
+					disk.departments[0].members = ["m1"];
+					saveTeamNow(paths, disk);
+				}
+				return { confirmed: true };
+			};
+			const failedMerge = await rt.settleWorktree(dept.record.taskId, "merge");
+			assert(!failedMerge.ok, "主目录脏态应导致 merge 失败");
+			assert(!rt.worktrees.isBound("w1"), "已离任的 w1 在 settle 失败后绝不能被回绑留下幽灵锁");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

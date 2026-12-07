@@ -436,6 +436,7 @@ export class StewardRuntime {
 			bindMemberWorktree: (member, record) => rt.bindMemberWorktree(member, record),
 			ensureHomeWorktree: (member) => rt.ensureHomeWorktree(member),
 			homeWorktreeOf: (member) => rt.worktrees.homeWorktreeOf(member, rt.team),
+			reconcileHomeBinding: (member) => rt.reconcileHomeBinding(member),
 			requiresDepartmentIsolation: (target, assigner) => rt.worktrees.requiresDepartmentIsolation(target, rt.team, assigner),
 			releaseWorktreeHolders: (taskId) => rt.releaseWorktreeHolders(taskId),
 			settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options),
@@ -1073,6 +1074,7 @@ export class StewardRuntime {
 					this.retryMembers.delete(name);
 					continue;
 				}
+				await this.reconcileHomeBinding(name);
 				this.tracker.begin(name, undefined, { resuming: true });
 				await this.pool.insert(name, wakePrompt);
 				// 唤醒本身也可能发生在换代窗口里：旧 `insert` 成功返回不代表当前这代被唤醒过。
@@ -1375,13 +1377,14 @@ export class StewardRuntime {
 		if (ctx) void this.pool.setContext(member.name, ctx).catch(() => {});
 	}
 
-	/** 职务变更后重建成员会话并刷新其动态状态块。 */
+	/** 职务变更后重建成员会话、对账部门常驻目录并刷新其动态状态块。 */
 	private async rebind(name: string): Promise<string> {
 		const member = this.team.members[name];
 		if (!member) return "";
 		this.wire(member);
 		try {
 			await this.pool.rebindRole(name);
+			await this.reconcileHomeBinding(name);
 			this.broadcastMemberContexts(false);
 			return "";
 		} catch (error) {
@@ -2405,6 +2408,27 @@ export class StewardRuntime {
 		return this.worktrees.ensureHomeBinding(member, this.team);
 	}
 
+	/** 按当前最新花名册对账成员的部门常驻工作树绑定：应驻留则绑定，卸任/调离则释放旧部门锁与目录。 */
+	async reconcileHomeBinding(member: string): Promise<string | undefined> {
+		try {
+			this.reload();
+		} catch {
+			// 读盘失败沿用内存快照
+		}
+		const isActiveTaskWriter = [...this.worktrees.writers.values()].includes(member);
+		const home = this.worktrees.homeWorktreeOf(member, this.team);
+		const currentDir = this.worktrees.boundDirOf(member);
+		if (home) {
+			if (currentDir === home.path || isActiveTaskWriter) return undefined;
+			return this.worktrees.bindMemberWorktree(member, home);
+		}
+		if (currentDir && !isActiveTaskWriter) {
+			const isDeptDir = this.worktrees.worktreeList().some((wt) => wt.kind === "department" && wt.path === currentDir);
+			if (isDeptDir) return this.worktrees.releaseWorktree(member);
+		}
+		return undefined;
+	}
+
 	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
 		return this.worktrees.releaseWorktreeHolders(taskId);
 	}
@@ -2437,6 +2461,14 @@ export class StewardRuntime {
 				...(targetDir ? { targetDir } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 				isMemberActive,
+				shouldRebind: (member, record) => {
+					try {
+						this.reload();
+					} catch {
+						// ignore
+					}
+					return this.worktrees.homeWorktreeOf(member, this.team)?.path === record.path;
+				},
 			},
 		);
 	}

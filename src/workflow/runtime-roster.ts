@@ -1948,6 +1948,7 @@ export class RosterController {
 			if (member.role !== "manager" || !member.department) continue;
 			const dept = this.host.team.departments.find((d) => d.name === member.department);
 			if (!dept || dept.manager !== member.name) continue;
+			await this.host.reconcileHomeBinding(member.name);
 			const delivered = await this.deliverHandover(dept.name);
 			const summary = this.handoverSummary(dept.name, delivered);
 			if (summary) hints.push(`「${dept.name}」${summary}`);
