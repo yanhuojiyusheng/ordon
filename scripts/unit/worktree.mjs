@@ -6832,3 +6832,187 @@ await check("分层合并策略：runtime 入口按 canonical 目标判定——
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+/** 记一份「团队 + 部门」最小现场，供本轮新增的幂等/驻留/恢复用例复用。 */
+async function deptFixture(dir, tag) {
+	const { ensureDirs } = await load("team/team.js");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+		{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+	]);
+	team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+	return { paths, team, rt, tag };
+}
+
+const deptIndexFile = (paths, wt, taskId = wt.departmentWorktreeId("研发部")) => join(paths.root, "worktree-index", `${taskId}.json`);
+
+await check("dept-lazy-create：索引丢失（等同并发落败现场）时已就绪的部门主分支必须按 created:false 幂等返回", async () => {
+	const dir = freshRepo("wt-dept-idempotent");
+	const fixture = await deptFixture(dir, "dept-idempotent");
+	const { paths, rt } = fixture;
+	try {
+		const first = rt.ensureDepartmentWorktree("研发部");
+		assert(first.ok && first.created === true, `首次懒建应成功：${first.message}`);
+		const indexFile = deptIndexFile(paths, wt);
+		assert(existsSync(indexFile), `部门主分支索引应落盘：${indexFile}`);
+		// 索引丢失 = 并发落败方最常看到的现场（赢家还没把登记写盘 / 索引被清理）；部门树是幂等资源，不能报失败。
+		rmSync(indexFile, { force: true });
+		const again = rt.ensureDepartmentWorktree("研发部");
+		assert(again.ok === true, `索引丢失后再次懒建必须幂等成功，不得报「已有待验收 worktree」：${again.message}`);
+		assert(again.created === false, `已存在的部门主分支不得重复创建：${JSON.stringify(again)}`);
+		assert(again.record?.path === first.record.path && existsSync(again.record.path), `必须复用原部门工作树：${again.record?.path}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dept-lazy-create：并发懒建落败方按就绪返回（两个前台同时 ensure 都 ok）", async () => {
+	const dir = freshRepo("wt-dept-concurrent");
+	const fixture = await deptFixture(dir, "dept-concurrent");
+	const { rt } = fixture;
+	try {
+		const script = `import { StewardRuntime } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/runtime.js")).href)}; const [dir, tag] = process.argv.slice(1); const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }); rt.pool.setMemberDir = async () => {}; rt.pool.releaseMemberDir = async () => ({ confirmed: true }); try { const r = rt.ensureDepartmentWorktree("研发部"); process.stdout.write(JSON.stringify({ ok: r.ok, created: r.created, path: r.record?.path, message: r.message })); } catch (error) { process.stdout.write(JSON.stringify({ ok: false, message: error.message })); }`;
+		const run = () =>
+			new Promise((resolve, reject) => {
+				const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, "x"], { stdio: ["ignore", "pipe", "pipe"] });
+				let out = "";
+				child.stdout.on("data", (chunk) => {
+					out += chunk;
+				});
+				child.on("error", reject);
+				child.on("close", () => {
+					try {
+						resolve(JSON.parse(out.trim()));
+					} catch {
+						reject(new Error(`子进程输出不是 JSON：${out}`));
+					}
+				});
+			});
+		const results = await Promise.all([run(), run()]);
+		assert(results.every((result) => result.ok === true), `两个前台同时懒建部门主分支都应成功（幂等）：${JSON.stringify(results)}`);
+		assert(results.filter((result) => result.created === true).length <= 1, `最多一个进程报告新建：${JSON.stringify(results)}`);
+		assert(results.every((result) => result.path === results[0].path), `两个进程必须指向同一部门工作树：${JSON.stringify(results)}`);
+		const listed = rt.worktreeList().filter((record) => record.taskId === wt.departmentWorktreeId("研发部"));
+		assert(listed.length === 1, `部门主分支只应有一条记录：${listed.map((record) => record.taskId).join(",")}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("adopt：索引丢失后仍须恢复部门身份（kind=department），不得退化成普通任务树", async () => {
+	const dir = freshRepo("wt-adopt-kind");
+	const fixture = await deptFixture(dir, "adopt-kind");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptId = ensured.record.taskId;
+		rmSync(deptIndexFile(paths, wt, deptId), { force: true });
+		const loaded = wt.loadWorktrees(dir).find((record) => record.taskId === deptId);
+		assert(loaded !== undefined, "索引丢失后仍应靠 git/扫盘找回部门工作树");
+		assert(wt.isDepartmentWorktree(loaded), `索引丢失后不得丢掉部门身份：${JSON.stringify(loaded)}`);
+		assert(rt.departmentWorktreeOf("研发部")?.path === ensured.record.path, "部门树查找必须仍能命中（否则派活会重复建树）");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dependents-guard：索引丢失的下级（基线未知）存在时，部门主分支不得被丢弃", async () => {
+	const dir = freshRepo("wt-dept-unknown-child");
+	const fixture = await deptFixture(dir, "unknown-child");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const iso = rt.worktrees.isolateFor("t-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+		assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应挂在部门主分支下：${JSON.stringify(iso)}`);
+		writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
+		execFileSync("git", ["add", "child.txt"], { cwd: iso.record.path });
+		execFileSync("git", ["commit", "-q", "-m", "child work"], { cwd: iso.record.path });
+		await rt.worktrees.releaseWorktree("w1");
+		// 索引丢失：下级记录剩下的信息无法证明「它碰巧不是该部门的下级」。
+		rmSync(join(paths.root, "worktree-index", "t-child.json"), { force: true });
+		assert(rt.worktrees.dependentWorktrees(deptWt.taskId).length === 0, "索引丢失后依赖关系本就不可见（这是缺陷的成因）");
+		const dropped = rt.discardWorktree(deptWt.taskId);
+		assert(dropped.ok === false, `基线未知的下级仍在时，部门主分支绝不能被丢弃：${dropped.message}`);
+		assert(dropped.message.includes("基线") && dropped.message.includes("t-child"), `拒绝文案必须点名基线未知的下级：${dropped.message}`);
+		assert(existsSync(deptWt.path) && rt.worktreeOf("t-child"), "父子现场都应原样保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("drop-refusal：基线未知时文案不得谎称「仍有未合入有效内容」", async () => {
+	const dir = freshRepo("wt-drop-unknown-baseline");
+	const fixture = await deptFixture(dir, "drop-unknown-baseline");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		writeFileSync(join(deptWt.path, "mgr.txt"), "mgr\n", "utf8");
+		execFileSync("git", ["add", "mgr.txt"], { cwd: deptWt.path });
+		execFileSync("git", ["commit", "-q", "-m", "mgr work"], { cwd: deptWt.path });
+		rmSync(deptIndexFile(paths, wt, deptWt.taskId), { force: true });
+		const dropped = rt.discardWorktree(deptWt.taskId);
+		assert(dropped.ok === false, `缺基线记录时必须拒绝丢弃：${dropped.message}`);
+		assert(dropped.message.includes("缺少基线记录"), `拒绝文案必须点明缺基线：${dropped.message}`);
+		assert(!dropped.message.includes("仍有未合入有效内容"), `不得把「无法判定」说成「有未合入内容」：${dropped.message}`);
+		assert(existsSync(deptWt.path), "被拒时现场必须保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dept-settle：零提交 squash 保留现场时不得静默释放驻留部长", async () => {
+	const dir = freshRepo("wt-dept-zero-commit");
+	const fixture = await deptFixture(dir, "dept-zero-commit");
+	const { rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部", rt.team, { owner: "m1" });
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const bound = await rt.worktrees.bindMemberWorktree("m1", deptWt);
+		assert(bound === undefined && rt.worktrees.isBound("m1"), `部长应驻留在部门主分支：${bound}`);
+		// 部门分支与根各留一条内容等价的空提交：squash 无差异 → 不产出新提交 → 现场（目录与分支）必须保留。
+		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "root empty"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "dept empty"], { cwd: deptWt.path });
+		const merged = await rt.worktrees.settleWorktree(deptWt.taskId, "merge", () => rt.mergeWorktree(deptWt.taskId), {
+			isMemberActive: () => false,
+		});
+		assert(merged.ok, `零提交 squash 应保留现场并返回成功：${merged.message}`);
+		assert(existsSync(deptWt.path), `零提交 squash 必须保留工作树目录：${merged.message}`);
+		assert(rt.worktrees.isBound("m1"), `现场仍在时部长必须重新驻留，不得被静默挪回主目录：${merged.message}`);
+		assert(merged.message.includes("重新绑定"), `回执必须交代驻留成员的归属：${merged.message}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dept-settle：批量丢弃跳过仍有成员驻留的目录并给出可读文案", async () => {
+	const dir = freshRepo("wt-dept-batch-resident");
+	const fixture = await deptFixture(dir, "dept-batch-resident");
+	const { rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部", rt.team, { owner: "m1" });
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const bound = await rt.worktrees.bindMemberWorktree("m1", deptWt);
+		assert(bound === undefined && rt.worktrees.isBound("m1"), `部长应驻留在部门主分支：${bound}`);
+		const all = rt.discardAllWorktrees();
+		assert(all.ok === false && all.failed.length === 1, `驻留中的目录不得被批量清理：${all.message}`);
+		assert(all.failed[0].includes("驻留") && all.failed[0].includes("m1"), `跳过文案必须点明驻留成员而不是忙碌错误：${all.failed[0]}`);
+		assert(existsSync(deptWt.path) && rt.worktrees.isBound("m1"), "驻留现场与绑定都必须原样保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
