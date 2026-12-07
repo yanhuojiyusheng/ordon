@@ -3531,12 +3531,15 @@ export class TaskController {
 				}
 				if (
 					this.host.options.sessionId &&
-					ownStarted !== undefined &&
 					rec.run?.sessionId === this.host.options.sessionId &&
-					rec.run.started?.at === ownStarted
+					// 排队中（`ownStarted` 还没写）的返工轮也要清：交卷已登记、这一轮不再跑，
+					// 残留 run 只会把这条已可验收的工单钉成「在途」。
+					(ownStarted === undefined || rec.run.started?.at === ownStarted)
 				) {
 					const live = this.host.pending.get(taskId);
-					if (live === undefined || live.started?.at === ownStarted) {
+					// 多一个 `live === pending`：`ownStarted` 还没写时，同名工单上可能已经挂了一条**新一轮**登记，
+					// 不能拿「两边都没 started」把它认成自己。
+					if (live === pending || live === undefined || live.started?.at === ownStarted) {
 						clearTaskRun(rec);
 						markDirty();
 					}
@@ -3912,7 +3915,14 @@ export class TaskController {
 			if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 			return;
 		}
-		if (!pending.reworkPrompt && !pending.resuming && this.host.assignedTasks.get(taskId)?.reportedDone === true) {
+		const assignedBeforeStart = this.host.assignedTasks.get(taskId);
+		// 交卷已登记（`pending_review` + `reportedDone`）而这一轮还没起跑：再跑一遍就是重跑，且这一轮的
+		// 收尾也永远不会发生 —— 起跑的 `ownershipOfRow(..., START_STATES)` 只认 active/queued，必然拒绝。
+		// 返工档同样走这条短路（原先只短路首跑/恢复）：只补「报告落盘 + 清 run + 摘自己这条 pending」。
+		const deliveredBeforeStart =
+			assignedBeforeStart?.reportedDone === true &&
+			(pending.reworkPrompt === undefined || assignedBeforeStart.state === "pending_review");
+		if (!pending.resuming && deliveredBeforeStart) {
 			// 该排队新单在出队前已被成员提前 report(done) 交卷：补写报告并释放队列槽，
 			// 不再覆写回 active 空转或写入 0-token 假指标。
 			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt: pending.acceptedAt, cleanupWarning: undefined });
