@@ -1091,6 +1091,12 @@ await check("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优�
 		assert(merged.ok, `合并应成功：${merged.message}`);
 		const mapContent = readFileSync(join(paths.root, "map.md"), "utf8");
 		assert(mapContent.includes("added.ts") && mapContent.includes("newlyMerged"), `合并后应刷新 map.md：${mapContent}`);
+
+		// 4. boss 直改（不经合并/契约变更）后 map 必须重刷；旧实现只在 setTask/根合入时刷。
+		writeFileSync(join(dir, "src/boss-direct.ts"), "export function bossDirect() {}\n", "utf8");
+		runtime.noteSelfEdit("write", join(dir, "src/boss-direct.ts"));
+		const directMap = readFileSync(join(paths.root, "map.md"), "utf8");
+		assert(directMap.includes("bossDirect"), `boss 直改后应刷新 map.md：${directMap}`);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
