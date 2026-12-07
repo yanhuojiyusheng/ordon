@@ -253,12 +253,12 @@ export type RackEvent =
 	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "init" | "merge" | "sync" | "drop" | "prune"; taskId?: string }
 	/** manager 读写本部门看板，或只读查看直属子部门看板。 */
 	| { kind: "board"; requestId: string; generation: number; content?: string; department?: string }
-	/** manager 在自身权限范围内调整本部门与直属子部门（建子部门、调动成员、任免子部门部长）。 */
+	/** manager 在自身权限范围内调整本部门与直属子部门（建子部门、调动成员、任免子部门部长、解散空壳子部门）。 */
 	| {
 			kind: "dept";
 			requestId: string;
 			generation: number;
-			action: "create" | "move" | "lead";
+			action: "create" | "move" | "lead" | "dissolve";
 			name?: string;
 			department?: string;
 			manager?: string;

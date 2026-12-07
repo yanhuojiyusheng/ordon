@@ -84,7 +84,7 @@ import {
 import { appendTaskHistory } from "./task-history.js";
 import { readTasks, type PendingTask } from "./task-journal.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
-import type { WorktreeRecord } from "./worktree.js";
+import { inspectWorktreeValidity, type WorktreeRecord } from "./worktree.js";
 
 /** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
@@ -1867,6 +1867,140 @@ export class RosterController {
 			? `；仍有 ${dependents.length} 个下级工作树以它为基线（${dependents.map((entry) => entry.taskId).join("、")}），需先合入或丢弃这些下级`
 			: "";
 		return `「${department}」的部门主分支工作树 ${record.taskId}（分支 ${record.branch}，目录 ${record.path}）已原样保留，解散不会自动合并或删除${dependentNote}；请由 boss 用 worktree show 核对后 merge 或 drop。`;
+	}
+
+	/**
+	 * 仅解散「空壳部门」（供模型 `dept({ action: "dissolve" })` 安全收拢历史空部门）：
+	 * 必须同时满足 ① 0 名在岗成员、② 0 个子部门、③ handover.json 无积压消息、
+	 * ④ 若存在部门主分支 worktree 则无下级依赖且无未合入改动（空部门工作树自动清理）。
+	 */
+	async dissolveEmptyDepartment(
+		rawDepartment: string,
+		options: { actor?: string } = {},
+	): Promise<{ ok: boolean; message: string; department?: string }> {
+		this.host.reload();
+		const wanted = rawDepartment.trim();
+		if (!wanted) {
+			return { ok: false, message: "dept dissolve 需要提供目标部门名 department" };
+		}
+		const actor = options.actor ?? "boss";
+		const snapDept = departmentBy(this.host.team, wanted);
+		if (!snapDept) {
+			return { ok: false, message: `没有部门「${wanted}」` };
+		}
+		const department = snapDept.name;
+		if (actor !== "boss") {
+			const verdict = authorize(this.host.team, { from: actor, action: "dept", department });
+			if (!verdict.ok) {
+				return { ok: false, message: verdict.reason ?? "没有部门解散权限" };
+			}
+			const actorMember = this.host.team.members[actor];
+			const actorDept = actorMember ? departmentOf(actorMember) : "";
+			if (!actorDept || department === actorDept) {
+				return { ok: false, message: `拒绝解散：不能解散你自己所在的部门「${department}」` };
+			}
+		}
+
+		const snapMembers = membersOf(this.host.team, department);
+		if (snapMembers.length > 0) {
+			const who = snapMembers.map((m) => `${m.codename}(${m.name})`).join("、");
+			return {
+				ok: false,
+				message: `拒绝解散：部门「${department}」当前仍有 ${snapMembers.length} 名在岗成员（${who}）。dept dissolve 仅允许解散空壳部门；请先用 dept({ action: "move", ... }) 将成员调出（或用 fire 暂离），如需连人整部门暂离请由用户执行 /steward dept suspend ${department}。`,
+			};
+		}
+		const snapChildren = childDepartments(this.host.team, department);
+		if (snapChildren.length > 0) {
+			return {
+				ok: false,
+				message: `拒绝解散：部门「${department}」下仍有 ${snapChildren.length} 个下属子部门（${snapChildren.map((c) => c.name).join("、")}），请先解散或处理下属子部门。`,
+			};
+		}
+		let snapBacklogCount = 0;
+		try {
+			snapBacklogCount = readHandover(this.host.paths, department).length;
+		} catch (error) {
+			return { ok: false, message: `拒绝解散：无法读取「${department}」的交接簿（${(error as Error).message}）` };
+		}
+		if (snapBacklogCount > 0) {
+			return {
+				ok: false,
+				message: `拒绝解散：部门「${department}」在 handover.json 中仍有 ${snapBacklogCount} 条未投递交接消息，请先用 dept({ action: "lead", department: "${department}", manager }) 补任部长处理后再解散。`,
+			};
+		}
+
+		let cleanedWorktreeId: string | undefined;
+		const deptWt = this.host.departmentWorktreeOf(department);
+		if (deptWt) {
+			const dependents = this.host.worktreeList().filter(
+				(entry) => entry.taskId !== deptWt.taskId && (entry.parentTaskId === deptWt.taskId || entry.parentPath === deptWt.path),
+			);
+			if (dependents.length > 0) {
+				return {
+					ok: false,
+					message: `拒绝解散：部门「${department}」主分支工作树 ${deptWt.taskId} 仍有 ${dependents.length} 个下级工作树依赖（${dependents.map((d) => d.taskId).join("、")}），请先合入或丢弃下级工作树。`,
+				};
+			}
+			const validity = inspectWorktreeValidity(deptWt);
+			if (validity.valid) {
+				return {
+					ok: false,
+					message: `拒绝解散：部门「${department}」主分支工作树 ${deptWt.taskId}（${deptWt.branch}）仍有未合入内容（${validity.reason}）。请先用 worktree show 核对并执行 worktree merge 或 drop 后再解散。`,
+				};
+			}
+			const dropped = await this.host.settleWorktree(deptWt.taskId, "drop");
+			if (!dropped.ok) {
+				return {
+					ok: false,
+					message: `拒绝解散：自动清理空部门工作树 ${deptWt.taskId} 失败：${dropped.message}`,
+				};
+			}
+			cleanedWorktreeId = deptWt.taskId;
+		}
+
+		try {
+			this.commitRosterChange((disk) => {
+				const target = departmentBy(disk, department);
+				if (!target) {
+					throw new Error(`没有部门「${department}」`);
+				}
+				if (actor !== "boss") {
+					const verdict = authorize(disk, { from: actor, action: "dept", department: target.name });
+					if (!verdict.ok) throw new Error(verdict.reason ?? "没有部门解散权限");
+					const actorMember = disk.members[actor];
+					const actorDept = actorMember ? departmentOf(actorMember) : "";
+					if (!actorDept || target.name === actorDept) {
+						throw new Error(`拒绝解散：不能解散你自己所在的部门「${target.name}」`);
+					}
+				}
+				const liveMembers = membersOf(disk, target.name);
+				if (liveMembers.length > 0) {
+					throw new Error(`拒绝解散：部门「${target.name}」刚刚调入在岗成员（${liveMembers.map((m) => m.codename).join("、")}），已中止解散`);
+				}
+				const liveChildren = childDepartments(disk, target.name);
+				if (liveChildren.length > 0) {
+					throw new Error(`拒绝解散：部门「${target.name}」下仍有子部门（${liveChildren.map((c) => c.name).join("、")}）`);
+				}
+				if (readHandover(this.host.paths, target.name).length > 0) {
+					throw new Error(`拒绝解散：部门「${target.name}」存在未投递交接消息，请先补任部长处理`);
+				}
+				dissolveDepartment(disk, target.name);
+			});
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+
+		removeDepartmentBoard(this.host.paths, department);
+		removeDepartmentBoardSnapshot(this.host.paths, department);
+		if (actor !== "boss") this.host.markBossExternalStateChange();
+		this.host.broadcastMemberContexts(false);
+		this.host.onChange();
+		const wtSuffix = cleanedWorktreeId ? `（并已自动清理空部门工作树 ${cleanedWorktreeId}）` : "";
+		return {
+			ok: true,
+			department,
+			message: `已解散空部门「${department}」${wtSuffix}。`,
+		};
 	}
 
 	async suspendDepartment(department: string, note = ""): Promise<{

@@ -289,6 +289,10 @@ export interface RuntimeHost {
 		manager: string,
 		options?: { actor?: string },
 	): Promise<{ ok: boolean; message: string }>;
+	dissolveEmptyDepartment(
+		department: string,
+		options?: { actor?: string },
+	): Promise<{ ok: boolean; message: string; department?: string }>;
 	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
 	updateTask(actor: string, taskId: string, patch: TaskPatchInput): Promise<UpdateTaskResult>;
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;

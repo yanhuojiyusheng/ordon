@@ -403,6 +403,7 @@ export class StewardRuntime {
 			createDepartment: (name, manager, options) => rt.createDepartment(name, manager, options),
 			moveMembers: (department, members, options) => rt.moveMembers(department, members, options),
 			appointManager: (department, manager, options) => rt.appointManager(department, manager, options),
+			dissolveEmptyDepartment: (department, options) => rt.dissolveEmptyDepartment(department, options),
 			createTask: (target, text, assigner, source, brief) => rt.createTask(target, text, assigner, source, brief),
 			updateTask: (actor, taskId, patch) => rt.updateTask(actor, taskId, patch),
 			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
@@ -1466,6 +1467,13 @@ export class StewardRuntime {
 		options?: { actor?: string },
 	): Promise<{ ok: boolean; message: string }> {
 		return this.roster.appointManager(department, manager, options);
+	}
+
+	dissolveEmptyDepartment(
+		department: string,
+		options?: { actor?: string },
+	): Promise<{ ok: boolean; message: string; department?: string }> {
+		return this.roster.dissolveEmptyDepartment(department, options);
 	}
 
 	handoverBacklog(): Array<{ department: string; count: number; vacated: string[] }> {

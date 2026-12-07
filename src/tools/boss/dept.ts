@@ -4,9 +4,9 @@ import { parentOf } from "../../team/department.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead")], {
+	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
 		description:
-			"create 建部门或子部门（任命已有成员为部长，建议同时通过 members 批量划入成员）；move 将成员调入目标部门（或调回直属 boss）；lead 更换或补任部门部长",
+			"create 建部门或子部门（任命已有成员为部长，建议同时通过 members 批量划入成员）；move 将成员调入目标部门（或调回直属 boss）；lead 更换或补任部门部长；dissolve 安全解散无在岗成员、无子部门、无未合入改动的空壳部门",
 	}),
 	name: Type.Optional(
 		Type.String({
@@ -16,7 +16,7 @@ const parameters = Type.Object({
 	),
 	department: Type.Optional(
 		Type.String({
-			description: '目标部门名称（move / lead 必填；move 传入空串、\"direct\" 或 \"直属\" 可将成员调回直属 boss）',
+			description: '目标部门名称（move / lead / dissolve 必填；move 传入空串、\"direct\" 或 \"直属\" 可将成员调回直属 boss）',
 		}),
 	),
 	parent: Type.Optional(
@@ -40,7 +40,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Dept",
 		exposure: "model-only",
 		description:
-			"组织架构调整工具：按职能建部门/子部门（create）、调配成员归属（move）、更换或补任部长（lead）。调整后自动重绑受影响成员的角色与编制块，不打断在途任务。",
+			"组织架构调整工具：按职能建部门/子部门（create）、调配成员归属（move）、更换或补任部长（lead）、解散空壳部门（dissolve）。调整后自动重绑受影响成员的角色与编制块，不打断在途任务。",
 		promptSnippet: "按职能建部门/子部门、划归成员或任命部长（自动刷新编制）。",
 		promptGuidelines: [
 			'1～2 人小任务不建部；直属达 5 人或出现并行职能线（如研发 + 独立验收）时，主动调 dept({ action: "create", name, manager, members }) 按职能建部（如研发部/质量部，禁用代码模块名），并将同职能直属成员一并划入；调回直属传 department: ""。',
@@ -101,6 +101,23 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				return {
 					content: [{ type: "text", text: result.message }],
 					details: { ok: result.ok, action: "move", moved: result.moved },
+					isError: !result.ok,
+				};
+			}
+
+			if (params.action === "dissolve") {
+				const targetDept = (params.department ?? params.name ?? "").trim();
+				if (!targetDept) {
+					return {
+						content: [{ type: "text", text: "dept dissolve 需要提供要解散的空壳部门名 department。" }],
+						details: { ok: false, action: "dissolve" },
+						isError: true,
+					};
+				}
+				const result = await runtime.dissolveEmptyDepartment(targetDept);
+				return {
+					content: [{ type: "text", text: result.message }],
+					details: { ok: result.ok, action: "dissolve", department: result.department ?? targetDept },
 					isError: !result.ok,
 				};
 			}

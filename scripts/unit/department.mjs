@@ -2074,3 +2074,110 @@ await check("scoped-board 工具与权限：部长读写本部门看板、上级
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接且无未合入改动的空壳部门（空部门工作树自动清理）", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const { existsSync } = await import("node:fs");
+	const { createDeptTool } = await load("tools/boss/dept.js");
+	const { createMemberTools } = await load("tools/member/index.js");
+	const { push: pushHandover, acknowledgeHandover } = await load("workflow/handover.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-dissolve-"));
+	try {
+		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		writeFileSync(join(dir, "README.md"), "init\n", "utf8");
+		execFileSync("git", ["add", "-A"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "m2", codename: "何明", role: "manager", department: "前端组" },
+			{ name: "m_qa", codename: "沈砚", role: "manager", department: "质量部" },
+		]);
+		team.departments = [
+			{ name: "研发部", manager: "m1", members: ["m1"] },
+			{ name: "前端组", parent: "研发部", manager: "m2", members: ["m2"] },
+			{ name: "质量部", manager: "m_qa", members: ["m_qa"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		const replies = [];
+		rt.delivery.replyToManager = async (actor, text) => {
+			replies.push({ actor: actor.name, text });
+		};
+		try {
+			const bossDeptTool = createDeptTool(() => rt);
+
+			// 1) 仍有在岗成员时拒绝解散并提示 dept move 或 /steward dept suspend
+			const hasMember = await bossDeptTool.execute("d-1", { action: "dissolve", department: "质量部" }, undefined, undefined, {});
+			assert(
+				hasMember.isError && hasMember.content[0].text.includes("在岗成员") && hasMember.content[0].text.includes("dept suspend"),
+				`有在岗成员时必须拒绝解散：${hasMember.content[0].text}`,
+			);
+
+			// 2) 将 m2 调回父部门使「前端组」变空，但父部门「研发部」（把 m1 也临时调直属后）仍有子部门时仍拒绝解散父部门
+			await rt.moveMembers("研发部", ["m2"]);
+			await rt.moveMembers("", ["m1", "m2"]);
+			const hasChild = await bossDeptTool.execute("d-2", { action: "dissolve", department: "研发部" }, undefined, undefined, {});
+			assert(
+				hasChild.isError && hasChild.content[0].text.includes("子部门"),
+				`仍有下属子部门时必须拒绝解散：${hasChild.content[0].text}`,
+			);
+			// 把 m1 放回研发部任部长，验证部长解散直属空子部门
+			await rt.moveMembers("研发部", ["m1"]);
+			await rt.appointManager("研发部", "m1");
+
+			// 3) handover.json 有积压交接消息时拒绝解散
+			const savedHo = pushHandover(paths, "前端组", { kind: "report", from: "w_old", to: "m2", text: "遗留报告" });
+			const hasHandover = await bossDeptTool.execute("d-3", { action: "dissolve", department: "前端组" }, undefined, undefined, {});
+			assert(
+				hasHandover.isError && hasHandover.content[0].text.includes("未投递交接消息"),
+				`存在积压交接消息时必须拒绝解散：${hasHandover.content[0].text}`,
+			);
+			acknowledgeHandover(paths, "前端组", savedHo.id);
+
+			// 4) 关联部门主分支 worktree 有未提交改动时拒绝解散；清理干净后由父部长用 dept(dissolve) 成功解散并自动删空部门 worktree
+			const ensured = rt.ensureDepartmentWorktree("前端组", { owner: "m1" });
+			assert(ensured.ok && existsSync(ensured.record.path), "应能建立前端组部门工作树");
+			writeFileSync(join(ensured.record.path, "dirty.txt"), "unmerged\n", "utf8");
+			const dirtyWt = await bossDeptTool.execute("d-4", { action: "dissolve", department: "前端组" }, undefined, undefined, {});
+			assert(
+				dirtyWt.isError && dirtyWt.content[0].text.includes("未合入内容"),
+				`部门工作树有未合入改动时必须拒绝解散：${dirtyWt.content[0].text}`,
+			);
+			rmSync(join(ensured.record.path, "dirty.txt"), { force: true });
+
+			// 兄弟部长无权解散研发部下的前端组；研发部部长 m1 可解散空直属子部门前端组
+			const emitted = [];
+			const [qaDeptTool] = createMemberTools(["dept"], 1, "manager", "质量部", (ev) => { emitted.push(ev); return true; }, () => {});
+			await qaDeptTool.execute("m-bad", { action: "dissolve", department: "前端组" });
+			await rt.delivery.handleMemberDept({ name: "m_qa", generation: 1 }, emitted.at(-1));
+			assert(replies.at(-1)?.text.includes("无权操作"), `兄弟部长解散他人子部门必须被拒：${replies.at(-1)?.text}`);
+
+			rt.writeDepartmentBoard("前端组", "# 历史看板");
+			const [m1DeptTool] = createMemberTools(["dept"], 1, "manager", "研发部", (ev) => { emitted.push(ev); return true; }, () => {});
+			await m1DeptTool.execute("m-ok", { action: "dissolve", department: "前端组" });
+			await rt.delivery.handleMemberDept({ name: "m1", generation: 1 }, emitted.at(-1));
+			assert(
+				replies.at(-1)?.text.includes("已解散空部门「前端组」") && replies.at(-1)?.text.includes("已自动清理空部门工作树"),
+				`父部长应能解散空直属子部门并自动清理空部门工作树：${replies.at(-1)?.text}`,
+			);
+			assert(!existsSync(ensured.record.path), "空部门工作树目录应已自动删除");
+			assert(!rt.team.departments.some((d) => d.name === "前端组"), "花名册应已移除前端组");
+			assert(rt.readDepartmentBoard("前端组") === "", "已解散部门的看板应同步清理");
+			assert(Boolean(loadTeam(paths).dissolvedDep?.["前端组"]), "team.json 应记录 dissolvedDep 防并发复活");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

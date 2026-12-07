@@ -1068,6 +1068,16 @@ export class DeliveryController {
 			await this.replyToManager(actor, result.message);
 			return;
 		}
+		if (event.action === "dissolve") {
+			const targetDept = (event.department ?? event.name ?? "").trim();
+			if (!targetDept) {
+				await this.replyToManager(actor, "dept dissolve 需要提供要解散的直属空子部门名 department");
+				return;
+			}
+			const result = await this.host.dissolveEmptyDepartment(targetDept, { actor: actor.name });
+			await this.replyToManager(actor, result.message);
+			return;
+		}
 		const targetDept = (event.department ?? event.name ?? "").trim();
 		const manager = (event.manager ?? "").trim();
 		if (!targetDept || !manager) {
