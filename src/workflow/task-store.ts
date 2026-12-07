@@ -139,6 +139,96 @@ function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRe
 	};
 }
 
+/**
+ * 旧包 `assigned-tasks.json`（`{version:1,tasks:[{taskId,target,…}]}`）的读取结果。
+ *
+ * 「无此文件」与「文件在但读不出来」必须分开：前者是正常首次运行，后者是用户数据还留在盘上但没法解析，
+ * 一旦当成空包处理，下一次写盘就会把这份旧包直接删掉（不可恢复）。
+ */
+export type LegacyAssignedRead =
+	| { status: "absent" }
+	| { status: "parsed"; records: LegacyAssignedRecord[]; invalid: string[] }
+	| { status: "broken"; reason: string };
+
+/** 读取/写入账本时可选的诊断与迁移凭据落点（告警走后缀的 `host.onWarning`）。 */
+export interface LegacyLedgerFaultSink {
+	onLegacyFault?: (message: string) => void;
+	/**
+	 * 本次读取对旧包的解析结果（即 `readLegacyAssigned` 的返回值）。
+	 *
+	 * 读改写链路（`TaskStore.commitOnce`）靠它把「这张 map 确实来自一次成功的旧包合并」传给随后的
+	 * `writeTaskLedger`：此时 map 里缺席的旧记录是被**有意移除**的（停活/结单），可按已合并清理旧包；
+	 * 没有该凭据的无读写盘仍要求每条旧记录都在主表里，避免把从没合并过的旧包删掉。
+	 */
+	onLegacyRead?: (read: LegacyAssignedRead) => void;
+}
+
+/** `writeTaskLedger` 的选项：带上本次写入 map 的读取凭据（见 `LegacyLedgerFaultSink.onLegacyRead`）。 */
+export interface TaskLedgerWriteOptions extends LegacyLedgerFaultSink {
+	legacyRead?: LegacyAssignedRead;
+}
+
+/**
+ * 只读解析旧包，不做任何迁移或删除。
+ *
+ * 记录级非法（缺 `taskId`/`target`）不算整包损坏：主账本照常加载，非法条目记进 `invalid` 供诊断；
+ * 只有「解析不出结构」（0 字节、坏 JSON、顶层不是对象、version 不是 1、`tasks` 不是数组）才是 `broken`。
+ */
+export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
+	if (!existsSync(paths.assignedTasks)) return { status: "absent" };
+	let raw: string;
+	try {
+		raw = readFileSync(paths.assignedTasks, "utf8");
+	} catch (error) {
+		return { status: "broken", reason: `文件读取失败：${(error as Error).message}` };
+	}
+	if (raw.trim().length === 0) return { status: "broken", reason: "文件存在但是 0 字节，没有可解析的内容" };
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		return { status: "broken", reason: `JSON 解析失败：${(error as Error).message}` };
+	}
+	if (!isRecord(parsed)) return { status: "broken", reason: "顶层不是对象" };
+	if (parsed.version !== 1) return { status: "broken", reason: `version 不是 1（读到 ${String(parsed.version)}）` };
+	if (!Array.isArray(parsed.tasks)) return { status: "broken", reason: "tasks 不是数组" };
+	const records: LegacyAssignedRecord[] = [];
+	const invalid: string[] = [];
+	for (const [index, entry] of parsed.tasks.entries()) {
+		if (!isRecord(entry)) {
+			invalid.push(`第 ${index + 1} 条记录不是对象`);
+			continue;
+		}
+		const taskId = typeof entry.taskId === "string" ? entry.taskId.trim() : "";
+		if (!taskId) {
+			invalid.push(`第 ${index + 1} 条记录缺少 taskId`);
+			continue;
+		}
+		if (typeof entry.target !== "string" || !entry.target.trim()) {
+			invalid.push(`第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
+			continue;
+		}
+		// 旧包天然允许缺 `state`（迁移时归一 active）；显式写坏了属于该条非法，记进 invalid 而非整包报错。
+		if (entry.state !== undefined && !TASK_LEDGER_STATES.includes(entry.state as TaskLifecycleState)) {
+			invalid.push(`第 ${index + 1} 条记录（taskId=${taskId}）state 非法：${String(entry.state)}`);
+			continue;
+		}
+		records.push({ ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() });
+	}
+	return { status: "parsed", records, invalid };
+}
+
+function legacyBrokenMessage(paths: StewardPaths, reason: string): string {
+	return `旧任务账本 assigned-tasks.json 读不出来（${reason}），已保留原文件、不参与合并；主账本 tasks.json 照常加载：${paths.assignedTasks}`;
+}
+
+function legacyUnmergedMessage(paths: StewardPaths, invalid: readonly string[], unmerged: readonly string[]): string {
+	const parts: string[] = [];
+	if (invalid.length > 0) parts.push(`${invalid.length} 条记录非法（${invalid.join("；")}）`);
+	if (unmerged.length > 0) parts.push(`${unmerged.length} 条记录未进入主账本（${unmerged.join("、")}）`);
+	return `旧任务账本 assigned-tasks.json 未能完整合并（${parts.join("；")}），已保留原文件待人工确认：${paths.assignedTasks}`;
+}
+
 function mergeLegacyAssigned(
 	tasks: Map<string, UnifiedTaskRecord>,
 	legacyTasks: readonly LegacyAssignedRecord[],
@@ -171,9 +261,10 @@ function mergeLegacyAssigned(
 /**
  * 读取统一任务账本：
  * - 支持 `tasks.json` v2（统一格式）与 v1（旧运行快照）；
- * - 若存在旧 `assigned-tasks.json`，自动合并迁移并在下次写盘时移除旧文件。
+ * - 若存在旧 `assigned-tasks.json`，自动合并迁移；**只有**真正写盘成功且旧包每条记录都进了主表时才由
+ *   `writeTaskLedger` 清理旧文件（读坏时保留字节 + 诊断，见 `readLegacyAssigned`）。
  */
-export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskRecord> {
+export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): Map<string, UnifiedTaskRecord> {
 	const map = new Map<string, UnifiedTaskRecord>();
 	let tasksVersion: 0 | 1 | 2 = 0;
 
@@ -277,22 +368,14 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 		}
 	}
 
-	if (existsSync(paths.assignedTasks)) {
-		try {
-			const rawAssigned = JSON.parse(readFileSync(paths.assignedTasks, "utf8")) as {
-				version?: number;
-				tasks?: LegacyAssignedRecord[];
-			};
-			if (rawAssigned?.version === 1 && Array.isArray(rawAssigned.tasks)) {
-				const valid = rawAssigned.tasks.filter(
-					(entry): entry is LegacyAssignedRecord =>
-						Boolean(entry && typeof entry.taskId === "string" && typeof entry.target === "string"),
-				);
-				mergeLegacyAssigned(map, valid, tasksVersion, paths.assignedTasks);
-			}
-		} catch {
-			// 旧账本损坏时不阻断主任务表。
-		}
+	// 旧包读坏/记录非法不能阻断主账本：照常返回已解析的部分，并给出可读诊断（同一份坏文件只报一次由调用方去重）。
+	const legacy = readLegacyAssigned(paths);
+	options.onLegacyRead?.(legacy);
+	if (legacy.status === "parsed") {
+		mergeLegacyAssigned(map, legacy.records, tasksVersion, paths.assignedTasks);
+		if (legacy.invalid.length > 0) options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, []));
+	} else if (legacy.status === "broken") {
+		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
 	}
 
 	// 正文取自 `task.text`，`currentTask`/`get_task`/TUI 摘要都会拿它跑 `extractTaskGoal`（字符串切分）。
@@ -305,18 +388,46 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 	return map;
 }
 
-/** 将统一任务账本原子写入 `tasks.json`（v2），并清理已迁移的旧 `assigned-tasks.json`。 */
-export function writeTaskLedger(paths: StewardPaths, tasks: ReadonlyMap<string, UnifiedTaskRecord>): void {
+/**
+ * 将统一任务账本原子写入 `tasks.json`（v2），并在**确认旧包已被成功解析且完整合并**后清理旧 `assigned-tasks.json`。
+ *
+ * 删除是不可恢复的：读坏、version 不符、记录非法时一律保留字节并上报诊断 ——
+ * 「解析失败 ⇒ 当成空包删掉」会让用户的旧工单在无人知晓的情况下永久消失。
+ * 「完整合并」的判定：有本次读的凭据（`options.legacyRead`，即这张 map 就是那次读旧包读出来的）时，
+ * 把旧包合并进去后又在 map 里缺席的记录只可能是被有意移除（停活/结单），可以直接清理；
+ * 没凭据（调用方自备 map）则要求每条旧记录都在主表里，否则保留旧包。
+ */
+export function writeTaskLedger(
+	paths: StewardPaths,
+	tasks: ReadonlyMap<string, UnifiedTaskRecord>,
+	options: TaskLedgerWriteOptions = {},
+): void {
 	writeJsonAtomic(paths.tasks, {
 		version: 2,
 		tasks: [...tasks.values()],
 	});
-	if (existsSync(paths.assignedTasks)) {
-		try {
-			rmSync(paths.assignedTasks, { force: true });
-		} catch {
-			// 旧文件清理失败不影响新账本一致性。
+	const legacy = options.legacyRead ?? readLegacyAssigned(paths);
+	if (legacy.status === "absent") return;
+	if (legacy.status === "broken") {
+		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
+		return;
+	}
+	if (legacy.invalid.length > 0) {
+		options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, []));
+		return;
+	}
+	if (!options.legacyRead) {
+		// 没有读凭据 = 这张 map 不是这次读旧包读出来的：任何一条旧记录不在主表里就说明没合并过，删了就是丢活。
+		const unmerged = legacy.records.map((rec) => rec.taskId).filter((taskId) => !tasks.has(taskId));
+		if (unmerged.length > 0) {
+			options.onLegacyFault?.(legacyUnmergedMessage(paths, [], unmerged));
+			return;
 		}
+	}
+	try {
+		rmSync(paths.assignedTasks, { force: true });
+	} catch {
+		// 旧文件清理失败不影响新账本一致性。
 	}
 }
 
@@ -440,6 +551,8 @@ export class TaskStore {
 	private readFaultError: Error | undefined;
 	/** 已经上报过读坏的 `statKey`：同一份坏文件反复 reload 只告警一次。 */
 	private readFaultKey: string | undefined;
+	/** 旧包（`assigned-tasks.json`）告警去重：同一份坏/未合并旧包反复读只报一次，内容变了再报。 */
+	private legacyFaultKey: string | undefined;
 	/** 同一条未落盘告警 5 秒内只报一次，避免一次锁忙把 20 多处调用点刷成告警风暴。 */
 	private lastWarning: { message: string; at: number } | undefined;
 
@@ -486,12 +599,25 @@ export class TaskStore {
 		);
 	}
 
+	/**
+	 * 旧包 `assigned-tasks.json` 读坏/未完整合并的告警：只与旧包自己的 statKey 去重。
+	 *
+	 * 与 `onReadFault` 共用宿主告警通道，但**不**写入 `readFaultError`：主账本本身仍然可读，
+	 * 拿它当「整本账读不出来」会让 GET_TASK / 状态块误报故障快照。
+	 */
+	private reportLegacyFault(message: string): void {
+		const key = reportStatKey(this.paths.assignedTasks);
+		if (this.legacyFaultKey === key) return;
+		this.legacyFaultKey = key;
+		this.deps.onReadFault?.(message);
+	}
+
 	reload(force = false): void {
 		const nextKey = this.currentStatKey();
 		// 读坏时缓存命中也要重读：修复方式可能是「删掉坏文件/内容改回旧键」，键相同并不代表已恢复。
 		if (!force && this.readFaultError === undefined && nextKey === this.statKey) return;
 		try {
-			const disk = readTaskLedger(this.paths);
+			const disk = readTaskLedger(this.paths, { onLegacyFault: (message) => this.reportLegacyFault(message) });
 			this.syncMemory(disk);
 			this.statKey = nextKey;
 			this.clearReadFault();
@@ -552,8 +678,14 @@ export class TaskStore {
 		// TaskStore.mutate 外层已自带可配置重试循环，单次尝试显式传 timeoutMs: 0 避免重试与 busy_timeout 叠加放大。
 		const committed = withStateLock(this.paths, (): unknown => {
 			let disk: Map<string, UnifiedTaskRecord>;
+			let legacyRead: LegacyAssignedRead | undefined;
 			try {
-				disk = readTaskLedger(this.paths);
+				disk = readTaskLedger(this.paths, {
+					onLegacyFault: (message) => this.reportLegacyFault(message),
+					onLegacyRead: (read) => {
+						legacyRead = read;
+					},
+				});
 				// 本次读成功：无论之前报过什么读坏，都视为账本已恢复。
 				this.clearReadFault();
 			} catch (error) {
@@ -598,7 +730,10 @@ export class TaskStore {
 			if (!dirty && JSON.stringify([...disk.entries()]) !== before) dirty = true;
 			if (dirty) {
 				try {
-					writeTaskLedger(this.paths, disk);
+					writeTaskLedger(this.paths, disk, {
+						onLegacyFault: (message) => this.reportLegacyFault(message),
+						...(legacyRead ? { legacyRead } : {}),
+					});
 				} catch (error) {
 					try {
 						options?.onFailure?.(error);
