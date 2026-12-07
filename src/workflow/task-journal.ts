@@ -252,6 +252,10 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 		writeTaskLedger(paths, ledger, {
 			...(legacyRead ? { legacyRead } : {}),
 			legacyMigrated: state.legacyMigrated,
+			// 无凭据孤儿（旧包有、主表没有、结单历史也认不出）读过就得原样交回写盘：漏传会让写侧按
+			// 「回读 v2 头」拿到空名单，再配上本次 `legacyRead` 凭据就把它们盖章成 `legacyMigrated`、
+			// 顺带删掉旧包（孤儿唯一的修复依据跟着没）—— 这一步不可逆。
+			...(state.legacyUnverified.length > 0 ? { legacyUnverified: state.legacyUnverified } : {}),
 		});
 	});
 }
