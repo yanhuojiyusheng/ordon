@@ -2437,6 +2437,8 @@ export class StewardRuntime {
 	}
 
 	mergeWorktree(taskId: string, options?: { targetDir?: string }): { ok: boolean; message: string } {
+		const record = this.worktrees.worktreeOf(taskId);
+		const mergesIntoRoot = !options?.targetDir && !record?.parentPath;
 		const result = this.worktrees.mergeWorktree(taskId, {
 			mainWriter: this.mainWriterMember,
 			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
@@ -2447,7 +2449,7 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
-			if (!options?.targetDir) {
+			if (mergesIntoRoot) {
 				try {
 					writeRepoSkeleton(this.paths);
 				} catch {
