@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
@@ -147,8 +148,8 @@ function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRe
  */
 export type LegacyAssignedRead =
 	| { status: "absent" }
-	| { status: "parsed"; records: LegacyAssignedRecord[]; invalid: string[] }
-	| { status: "broken"; reason: string };
+	| { status: "parsed"; records: LegacyAssignedRecord[]; invalid: string[]; fingerprint: string }
+	| { status: "broken"; reason: string; fingerprint: string };
 
 /** 读取/写入账本时可选的诊断与迁移凭据落点（告警走后缀的 `host.onWarning`）。 */
 export interface LegacyLedgerFaultSink {
@@ -166,6 +167,8 @@ export interface LegacyLedgerFaultSink {
 /** `writeTaskLedger` 的选项：带上本次写入 map 的读取凭据（见 `LegacyLedgerFaultSink.onLegacyRead`）。 */
 export interface TaskLedgerWriteOptions extends LegacyLedgerFaultSink {
 	legacyRead?: LegacyAssignedRead;
+	/** 本次读账本读到的已迁移名单。缺省时写盘前回读 v2 头补齐，不会把已迁移证据写丢。 */
+	legacyMigrated?: readonly string[];
 }
 
 /**
@@ -176,22 +179,26 @@ export interface TaskLedgerWriteOptions extends LegacyLedgerFaultSink {
  */
 export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 	if (!existsSync(paths.assignedTasks)) return { status: "absent" };
-	let raw: string;
+	let bytes: Buffer;
 	try {
-		raw = readFileSync(paths.assignedTasks, "utf8");
+		bytes = readFileSync(paths.assignedTasks);
 	} catch (error) {
-		return { status: "broken", reason: `文件读取失败：${(error as Error).message}` };
+		return { status: "broken", reason: `文件读取失败：${(error as Error).message}`, fingerprint: "" };
 	}
-	if (raw.trim().length === 0) return { status: "broken", reason: "文件存在但是 0 字节，没有可解析的内容" };
+	const raw = bytes.toString("utf8");
+	// 指纹一律取「本次真读到的字节」：写侧删旧包前要靠它确认盘上还是同一份文件。
+	// 必须是字节级（不是解码后的字符串）：换个非法 UTF-8 字节序列可能解出同一个字符串，字符串指纹会让门禁失效。
+	const fingerprint = createHash("sha256").update(bytes).digest("hex");
+	if (raw.trim().length === 0) return { status: "broken", reason: "文件存在但是 0 字节，没有可解析的内容", fingerprint };
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);
 	} catch (error) {
-		return { status: "broken", reason: `JSON 解析失败：${(error as Error).message}` };
+		return { status: "broken", reason: `JSON 解析失败：${(error as Error).message}`, fingerprint };
 	}
-	if (!isRecord(parsed)) return { status: "broken", reason: "顶层不是对象" };
-	if (parsed.version !== 1) return { status: "broken", reason: `version 不是 1（读到 ${String(parsed.version)}）` };
-	if (!Array.isArray(parsed.tasks)) return { status: "broken", reason: "tasks 不是数组" };
+	if (!isRecord(parsed)) return { status: "broken", reason: "顶层不是对象", fingerprint };
+	if (parsed.version !== 1) return { status: "broken", reason: `version 不是 1（读到 ${String(parsed.version)}）`, fingerprint };
+	if (!Array.isArray(parsed.tasks)) return { status: "broken", reason: "tasks 不是数组", fingerprint };
 	const records: LegacyAssignedRecord[] = [];
 	const invalid: string[] = [];
 	for (const [index, entry] of parsed.tasks.entries()) {
@@ -215,7 +222,24 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 		}
 		records.push({ ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() });
 	}
-	return { status: "parsed", records, invalid };
+	return { status: "parsed", records, invalid, fingerprint };
+}
+
+function legacyChangedMessage(paths: StewardPaths): string {
+	return `旧任务账本 assigned-tasks.json 在本次读取后被改动，已保留原文件、本次不清理（旧包只在字节指纹仍与读取时一致时删除）：${paths.assignedTasks}`;
+}
+
+/** 回读盘上 v2 头里的已迁移名单（写盘侧缺省补齐用；读不到/坏账本时返回空，不影响主路径）。 */
+function readMigratedHeader(paths: StewardPaths): string[] {
+	try {
+		const raw = JSON.parse(readFileSync(paths.tasks, "utf8")) as { legacyMigrated?: unknown };
+		if (!isRecord(raw) || !Array.isArray(raw.legacyMigrated)) return [];
+		return raw.legacyMigrated
+			.filter((taskId): taskId is string => typeof taskId === "string" && taskId.trim().length > 0)
+			.map((taskId) => taskId.trim());
+	} catch {
+		return [];
+	}
 }
 
 function legacyBrokenMessage(paths: StewardPaths, reason: string): string {
@@ -261,14 +285,22 @@ function mergeLegacyAssigned(
 /**
  * 读取统一任务账本：
  * - 支持 `tasks.json` v2（统一格式）与 v1（旧运行快照）；
- * - 若存在旧 `assigned-tasks.json`，自动合并迁移；**只有**真正写盘成功且旧包每条记录都进了主表时才由
- *   `writeTaskLedger` 清理旧文件（读坏时保留字节 + 诊断，见 `readLegacyAssigned`）。
+ * - 若存在旧 `assigned-tasks.json`，**只补「从未迁入过」的行**（以 v2 头 `legacyMigrated` 为准）；
+ *   只有真正写盘成功且旧包每条记录都已迁移时才由 `writeTaskLedger` 清理旧文件（读坏时保留字节 + 诊断）。
  */
-export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): Map<string, UnifiedTaskRecord> {
+export interface TaskLedgerRead {
+	tasks: Map<string, UnifiedTaskRecord>;
+	/** 已记录「迁入过」的旧包编号（旧包只补这份名单之外的行）。 */
+	legacyMigrated: string[];
+}
+
+export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): TaskLedgerRead {
 	const map = new Map<string, UnifiedTaskRecord>();
+	// 已迁移事实：迁入过、之后又被结单/停活删掉的单，不能因为旧包里还留着就复活。
+	const migrated = new Set<string>();
 	let tasksVersion: 0 | 1 | 2 = 0;
 
-	let rawTasks: { version?: number; tasks?: unknown[] } | undefined;
+	let rawTasks: { version?: number; tasks?: unknown[]; legacyMigrated?: unknown[] } | undefined;
 	let rawText: string | undefined;
 	try {
 		rawText = readFileSync(paths.tasks, "utf8");
@@ -283,7 +315,7 @@ export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSi
 			throw new TaskLedgerCorruptError(paths.tasks, "文件存在但是 0 字节，没有可解析的内容");
 		}
 		try {
-			rawTasks = JSON.parse(rawText) as { version?: number; tasks?: unknown[] };
+			rawTasks = JSON.parse(rawText) as { version?: number; tasks?: unknown[]; legacyMigrated?: unknown[] };
 		} catch (error) {
 			throw new TaskLedgerCorruptError(paths.tasks, `JSON 解析失败：${(error as Error).message}`);
 		}
@@ -294,6 +326,11 @@ export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSi
 			throw new TaskLedgerCorruptError(paths.tasks, "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）");
 		}
 		tasksVersion = rawTasks.version;
+		if (rawTasks.version === 2 && Array.isArray(rawTasks.legacyMigrated)) {
+			for (const taskId of rawTasks.legacyMigrated) {
+				if (typeof taskId === "string" && taskId.trim()) migrated.add(taskId.trim());
+			}
+		}
 		if (rawTasks.version === 2) {
 			for (const [index, entry] of rawTasks.tasks.entries()) {
 				// 缺字段不能 `continue`：内存少一条，下次写盘就把它从盘上永久抹掉。宁可整份读失败，
@@ -372,7 +409,12 @@ export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSi
 	const legacy = readLegacyAssigned(paths);
 	options.onLegacyRead?.(legacy);
 	if (legacy.status === "parsed") {
-		mergeLegacyAssigned(map, legacy.records, tasksVersion, paths.assignedTasks);
+		// 权威边界：v2 表里已经没有这条、但它已经迁入过（`migrated`）—— 那是结单/停活后被有意删掉的，
+		// 保留的旧包不得把它复活；旧包只补从未迁入过的行。已在主表里的照旧交给 mergeLegacyAssigned 按版本规则处理。
+		const pending = legacy.records.filter((rec) => map.has(rec.taskId) || !migrated.has(rec.taskId));
+		mergeLegacyAssigned(map, pending, tasksVersion, paths.assignedTasks);
+		// 本次看到的可解析旧行都算「已记账」：合并进去的和被 v2 真相源覆盖的都不会再迁移第二次。
+		for (const rec of legacy.records) migrated.add(rec.taskId);
 		if (legacy.invalid.length > 0) options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, []));
 	} else if (legacy.status === "broken") {
 		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
@@ -385,28 +427,48 @@ export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSi
 		map.set(taskId, { ...rec, text: normalizeLedgerText(rec.text) });
 	}
 
-	return map;
+	return { tasks: map, legacyMigrated: [...migrated] };
+}
+
+/** 只要任务表的调用方入口（旧包已迁移名单由写盘侧按需回读/透传，见 `TaskLedgerWriteOptions.legacyMigrated`）。 */
+export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): Map<string, UnifiedTaskRecord> {
+	return readTaskLedgerState(paths, options).tasks;
 }
 
 /**
- * 将统一任务账本原子写入 `tasks.json`（v2），并在**确认旧包已被成功解析且完整合并**后清理旧 `assigned-tasks.json`。
+ * 将统一任务账本原子写入 `tasks.json`（v2，含已迁移名单），并在**确认旧包已被成功解析且每条都已迁移**后
+ * 清理旧 `assigned-tasks.json`。
  *
  * 删除是不可恢复的：读坏、version 不符、记录非法时一律保留字节并上报诊断 ——
  * 「解析失败 ⇒ 当成空包删掉」会让用户的旧工单在无人知晓的情况下永久消失。
  * 「完整合并」的判定：有本次读的凭据（`options.legacyRead`，即这张 map 就是那次读旧包读出来的）时，
  * 把旧包合并进去后又在 map 里缺席的记录只可能是被有意移除（停活/结单），可以直接清理；
  * 没凭据（调用方自备 map）则要求每条旧记录都在主表里，否则保留旧包。
+ * 删之前还会核对旧包字节指纹是否仍是读取时那一份：读后被别人改过的旧包一律保留。
  */
 export function writeTaskLedger(
 	paths: StewardPaths,
 	tasks: ReadonlyMap<string, UnifiedTaskRecord>,
 	options: TaskLedgerWriteOptions = {},
 ): void {
+	const legacy = options.legacyRead ?? readLegacyAssigned(paths);
+	// 已迁移名单是持久证据：缺省时回读盘上 v2 头补齐，任何调用方都不会把它写丢（丢了就会让结单的单复活）。
+	const priorMigrated = new Set(options.legacyMigrated ?? readMigratedHeader(paths));
+	const evidence = new Set(priorMigrated);
+	if (legacy.status === "parsed") {
+		// 标记是「迁入过」的持久证据，只认两种来源：本次读凭据（这张 map 就是那次读旧包读出来的），
+		// 或该行确实已经在主表里（已合并/已在 v2）。否则首写就会给从未合并的行盖上「已迁移」章，
+		// 下一次两侧读取把它隐去、再写一次就删掉原包（丢活）。
+		for (const rec of legacy.records) {
+			if (options.legacyRead || tasks.has(rec.taskId)) evidence.add(rec.taskId);
+		}
+	}
+	// 读不出来的旧包宁可让清单保持原样，也不能写伪造证据。
 	writeJsonAtomic(paths.tasks, {
 		version: 2,
 		tasks: [...tasks.values()],
+		...(evidence.size > 0 ? { legacyMigrated: [...evidence].sort() } : {}),
 	});
-	const legacy = options.legacyRead ?? readLegacyAssigned(paths);
 	if (legacy.status === "absent") return;
 	if (legacy.status === "broken") {
 		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
@@ -418,11 +480,25 @@ export function writeTaskLedger(
 	}
 	if (!options.legacyRead) {
 		// 没有读凭据 = 这张 map 不是这次读旧包读出来的：任何一条旧记录不在主表里就说明没合并过，删了就是丢活。
-		const unmerged = legacy.records.map((rec) => rec.taskId).filter((taskId) => !tasks.has(taskId));
+		// 已迁入过（名单里）的旧行不在主表里只可能是被有意删掉的；从未迁入过的行缺席才是「没合并」。
+		const unmerged = legacy.records
+			.map((rec) => rec.taskId)
+			.filter((taskId) => !tasks.has(taskId) && !priorMigrated.has(taskId));
 		if (unmerged.length > 0) {
 			options.onLegacyFault?.(legacyUnmergedMessage(paths, [], unmerged));
 			return;
 		}
+	}
+	// 第二道门禁：旧包字节必须仍是读取时那一份。读后被追加/替换/删空的旧包一律保留（v2 已先落盘，不丢本次改动）。
+	let fingerprint: string;
+	try {
+		fingerprint = createHash("sha256").update(readFileSync(paths.assignedTasks)).digest("hex");
+	} catch {
+		return;
+	}
+	if (fingerprint !== legacy.fingerprint) {
+		options.onLegacyFault?.(legacyChangedMessage(paths));
+		return;
 	}
 	try {
 		rmSync(paths.assignedTasks, { force: true });
@@ -679,13 +755,16 @@ export class TaskStore {
 		const committed = withStateLock(this.paths, (): unknown => {
 			let disk: Map<string, UnifiedTaskRecord>;
 			let legacyRead: LegacyAssignedRead | undefined;
+			let legacyMigrated: string[] | undefined;
 			try {
-				disk = readTaskLedger(this.paths, {
+				const ledger = readTaskLedgerState(this.paths, {
 					onLegacyFault: (message) => this.reportLegacyFault(message),
 					onLegacyRead: (read) => {
 						legacyRead = read;
 					},
 				});
+				disk = ledger.tasks;
+				legacyMigrated = ledger.legacyMigrated;
 				// 本次读成功：无论之前报过什么读坏，都视为账本已恢复。
 				this.clearReadFault();
 			} catch (error) {
@@ -733,6 +812,7 @@ export class TaskStore {
 					writeTaskLedger(this.paths, disk, {
 						onLegacyFault: (message) => this.reportLegacyFault(message),
 						...(legacyRead ? { legacyRead } : {}),
+						...(legacyMigrated ? { legacyMigrated } : {}),
 					});
 				} catch (error) {
 					try {

@@ -58,7 +58,9 @@ const DISK_LEDGER_STATES: readonly string[] = ["active", "queued", "pending_revi
  * - 主账本 `tasks.json` 严格：坏 JSON / 未知版本 / `tasks` 非数组 / 单条记录缺 `taskId`·`target` / `state` 值非法
  *   → `ok:false`（整份报坏，调用方必须显式呈现，绝不当空表；丢一条会让下一次写盘把它永久抹掉）。
  * - 旧包 `assigned-tasks.json` 容错（与前台 `readLegacyAssigned` 同一口径）：解析不出结构只记一条
- *   「读不出来」诊断、记录级非法只记一条「未能完整合并」诊断，**有效行照旧合并**，诊断绝不遮住有效工单。
+ *   「读不出来」诊断、记录级非法只记一条「未能完整合并」诊断，**有效行照旧合并**，诊断绝不遮住有效工单；
+ *   但合并受 v2 头 `legacyMigrated` 权威边界约束 —— 已迁入过、随后被结单/停活从主表删掉的行，旧包再留着
+ *   也不得复活（与前台 `readTaskLedgerState` 的 `migrated` 过滤同一口径），旧包只补「从未迁入」的行。
  *
  * `diagnostics` 非空时必须随回执一起呈现（前台走 `onLegacyFault` 告警，rack 侧走 `get_task` 回执末段）。
  */
@@ -72,7 +74,9 @@ type LegacyDiskRead =
 	| { status: "broken"; reason: string };
 
 /** 主账本严格读。`version: 1` 是旧运行快照（天然没有 state），照旧读并归一成 `active`。 */
-function readStrictTaskLedger(path: string): { ok: true; version: 1 | 2; tasks: DiskTaskRecord[] } | { ok: false; reason: string; path: string } {
+function readStrictTaskLedger(path: string):
+	| { ok: true; version: 1 | 2; tasks: DiskTaskRecord[]; migrated: string[] }
+	| { ok: false; reason: string; path: string } {
 	let rawText: string;
 	try {
 		rawText = readFileSync(path, "utf8");
@@ -94,6 +98,15 @@ function readStrictTaskLedger(path: string): { ok: true; version: 1 | 2; tasks: 
 		return { ok: false, path, reason: "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）" };
 	}
 	const version = envelope.version as 1 | 2;
+	// v2 头 `legacyMigrated` = 「这些旧包编号迁入过」的持久证据：主表里没有它们只可能是结单/停活删掉的，
+	// 旧包不得再补位（否则前台 finish 掉的任务会在 rack 侧复活）。头里写了垃圾只忽略，不报坏主账本。
+	const migrated: string[] = [];
+	const rawMigrated = (envelope as { legacyMigrated?: unknown }).legacyMigrated;
+	if (version === 2 && Array.isArray(rawMigrated)) {
+		for (const taskId of rawMigrated) {
+			if (typeof taskId === "string" && taskId.trim()) migrated.push(taskId.trim());
+		}
+	}
 	const tasks: DiskTaskRecord[] = [];
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
 		const where = `第 ${index + 1} 条记录`;
@@ -117,7 +130,7 @@ function readStrictTaskLedger(path: string): { ok: true; version: 1 | 2; tasks: 
 		}
 		tasks.push({ ...rec, state });
 	}
-	return { ok: true, version, tasks };
+	return { ok: true, version, tasks, migrated };
 }
 
 /** 旧包容错读：结构坏（0 字节/坏 JSON/顶层不对/version 不是 1/tasks 非数组）与记录级非法分开记。 */
@@ -182,11 +195,13 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 	const legacyPath = join(stewardRoot, "assigned-tasks.json");
 	let tasks: DiskTaskRecord[] = [];
 	let version: 0 | 1 | 2 = 0;
+	const migrated = new Set<string>();
 	if (existsSync(primaryPath)) {
 		const primary = readStrictTaskLedger(primaryPath);
 		if (!primary.ok) return { ok: false, path: primary.path, reason: primary.reason };
 		tasks = primary.tasks;
 		version = primary.version;
+		for (const taskId of primary.migrated) migrated.add(taskId);
 	}
 	const diagnostics: string[] = [];
 	const legacy = readLegacyTaskLedger(legacyPath);
@@ -198,6 +213,8 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 		for (const rec of legacy.records) {
 			const existing = merged.get(rec.taskId as string);
 			if (!existing) {
+				// 权威边界：主表没有、但 v2 头记着「迁入过」→ 那是结单/停活后有意删掉的，保留的旧包不得复活。
+				if (migrated.has(rec.taskId as string)) continue;
 				merged.set(rec.taskId as string, rec);
 				continue;
 			}
