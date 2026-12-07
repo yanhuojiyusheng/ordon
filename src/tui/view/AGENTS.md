@@ -15,3 +15,4 @@
 - **脱敏与画布隔离**：`timeline.jsonl` 与 `ViewFeed` 严禁写入未脱敏命令或工具参数；所有绘制必须通过 `Canvas` 裁剪输出，禁止直写裸 ANSI 破坏 alt-screen。
 - **身份与时序口径**：主视图与列表仅展示成员中文代号并隐藏 `taskId`（详情页与任务面板保留完整 ID 与 `taskId`）；飞信未进入抵达阶段前必须抑制目标卡片弹气泡，保证路径与气泡时序一致。
 - **异常兜底**：快照构建或渲染异常必须由 `../fault.ts` 兜底，不得崩溃宿主终端。
+- **打开失败回执边界**：`StewardViewController.open()` 只返回布尔，不自行 `notify`；显式 `/steward view`（`notifyReport`，无 UI 落 stderr）、`plan`（warning + 文本回退）、reload 恢复（旧 warning）三处各提示一次，禁重复。

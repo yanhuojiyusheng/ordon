@@ -3162,6 +3162,70 @@ await check("投递规则：boss 运行期间多人 steer 合并为一条并在 
 	}
 });
 
+await check("init 模板：原子创建、不覆盖自定义、注入失败不留半截且可重试", async () => {
+	const { runStewardCommand } = await load("extension/steward.js");
+	const { writeTextAtomicIfAbsent } = await load("team/team.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-init-atomic-"));
+	try {
+		const paths = stewardPaths(dir);
+		const file = join(paths.agents, "boss.md");
+		const notices = [];
+		const deps = {
+			runtime: { paths: { teamName: "default" } },
+			ui: { enter: () => {}, attach: () => {}, exit: () => {}, refresh: () => {} },
+			ctx: {
+				cwd: dir,
+				ui: { notify: (text, level) => notices.push({ text, level }), confirm: async () => true },
+			},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		};
+
+		await runStewardCommand("init", deps);
+		assert(existsSync(file), `init 应创建 ${file}`);
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "init 成功后不得残留临时文件");
+
+		// 已有自定义模板：绝不覆盖，且后续 init 仍给 warning。
+		writeFileSync(file, "自定义模板\n", "utf8");
+		await runStewardCommand("init", deps);
+		assert(readFileSync(file, "utf8") === "自定义模板\n", "init 必须保留已有自定义模板");
+		assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), `已存在时应告警：${JSON.stringify(notices.at(-1))}`);
+
+		// 独占创建的 EEXIST 路径：后到者不能覆盖先到者。
+		rmSync(file, { force: true });
+		assert(writeTextAtomicIfAbsent(file, "先到\n") === true, "首个独占创建应成功");
+		assert(writeTextAtomicIfAbsent(file, "后到\n") === false, "目标已存在时独占创建必须失败");
+		assert(readFileSync(file, "utf8") === "先到\n", "后到者不得覆盖先到者的模板");
+
+		// 注入临时文件写失败：目标不出现、不残留 tmp；恢复后同一 init 可自然重试。
+		rmSync(file, { force: true });
+		const fsDefault = (await import("node:fs")).default;
+		const { syncBuiltinESMExports } = await import("node:module");
+		const originalWrite = fsDefault.writeFileSync;
+		fsDefault.writeFileSync = (path, ...args) => {
+			if (String(path).endsWith(".tmp")) throw new Error("injected init write failure");
+			return originalWrite(path, ...args);
+		};
+		syncBuiltinESMExports();
+		let threw = false;
+		try {
+			await runStewardCommand("init", deps);
+		} catch {
+			threw = true;
+		} finally {
+			fsDefault.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		assert(threw, "注入写失败时 init 应失败，不能假装成功");
+		assert(!existsSync(file), "写失败不得留下半截 boss.md");
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "写失败后不得残留临时文件");
+		await runStewardCommand("init", deps);
+		assert(existsSync(file) && readFileSync(file, "utf8").length > 0, "故障恢复后 init 应可自然重试");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("steer 合并：steward turn_end 钩子正常回合冲刷、aborted 跳过，rack createSteerQueue 合并与中止清空", async () => {
 	const { createSteerQueue } = await load("rack/rack-protocol.js");
 	const q = createSteerQueue();
@@ -4312,6 +4376,42 @@ await check("rack 结算切片：助手 stopReason=error 透传真实 error（�
 	];
 	const [r4] = sliceInflightAnswers(interleavedMessages, [["p4", { text: "[task from boss] 执行 6c65ff", from: 0 }]]);
 	assert(r4?.error === undefined && r4?.text === "6c65ff 已完成", `应跳过未跟踪通知并切出目标任务答复：${JSON.stringify(r4)}`);
+
+	// 5) 已追踪但会话里没有对应 user 轮（压缩重建历史/模板展开改写正文/投递前被清队）：
+	//    不得把旁边未跟踪通知的答复当成该任务的结果；cursor 不前进，后续仍能准确对齐。
+	const unmatchedMessages = [
+		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+		{ role: "user", content: [{ type: "text", text: "[task from boss] 执行 bbbb" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "bbbb 已完成" }] },
+	];
+	const [lost, kept] = sliceInflightAnswers(unmatchedMessages, [
+		["lost", { text: "[task from boss] 执行 aaaa", from: 0 }],
+		["kept", { text: "[task from boss] 执行 bbbb", from: 2 }],
+	]);
+	assert(lost?.text === "" && lost?.error === undefined, `未匹配的任务不得借用他人答复：${JSON.stringify(lost)}`);
+	assert(kept?.error === undefined && kept?.text === "bbbb 已完成", `未匹配之后的任务仍需准确归属：${JSON.stringify(kept)}`);
+
+	// 6) 正式空文本 sentinel（wait-settled 登记的任务）没有可匹配正文，维持既有区间语义。
+	const sentinelMessages = [
+		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+	];
+	const [s1] = sliceInflightAnswers(sentinelMessages, [["wait1", { text: "", from: 0 }]]);
+	assert(s1?.error === undefined && s1?.text === "收到旧任务结单通知", `空文本 sentinel 不应按未匹配处理：${JSON.stringify(s1)}`);
+
+	// 7) 相同文本的连续任务：各自切各自的区间，不能因为文本相同就串段。
+	const repeatedMessages = [
+		{ role: "user", content: [{ type: "text", text: "复跑" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第一次结果" }] },
+		{ role: "user", content: [{ type: "text", text: "复跑" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第二次结果" }] },
+	];
+	const [k1, k2] = sliceInflightAnswers(repeatedMessages, [
+		["k1", { text: "复跑", from: 0 }],
+		["k2", { text: "复跑", from: 2 }],
+	]);
+	assert(k1?.text === "第一次结果" && k2?.text === "第二次结果", `相同文本的连续任务应各自归位：${JSON.stringify([k1, k2])}`);
 });
 
 await check("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _startRun 引发 already processing；异常后门控不死锁", async () => {

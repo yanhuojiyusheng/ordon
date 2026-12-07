@@ -253,6 +253,8 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			"崩溃日志位于用户主目录 `~/.pi/steward/logs/crash.log`，不受项目内 `/steward clear` 影响。",
+			"运行期告警（headless 无 UI 时的启动/恢复/关闭降级）写在同文件 `[runtime-warning]` 块：块内 `cwd:` 是项目目录、`summary:` 以 `[team:<名称>]` 开头，可跨团队直接定位。",
+			"`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭；超过 2 MiB 自动轮转 `.1`，`/steward logs clear` 一并清空。",
 			"各团队运行指标与 Token 日志独立保存在 `.pi/steward[/teams/<名称>]/logs/`。",
 		],
 	},

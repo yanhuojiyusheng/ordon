@@ -72,6 +72,10 @@ export interface InjectInput {
 	pausedReason?: string;
 	/** 非 Boss 主体（如 manager 自主招人/离职/调部）引起的外部组织变更版本号，纳入 Boss 强一致 scope 立即重锚。 */
 	externalRevision?: number;
+	/** 任务账本当前读不出来（`TaskStore.readFault`）：任务区必须显式标注，不得当成空闲/零任务。 */
+	tasksReadFault?: boolean;
+	/** 本进程此前成功读过账本（`TaskStore.hasLoadedLedger`）：读坏且内存为空时用它区分「曾读到空」与冷启动。 */
+	ledgerLoadedOnce?: boolean;
 }
 
 /** 块 + 它属于哪个 scope（`scope` 变立刻重锚，`lazyScope` 变走搭便车与 33 轮兜底）。 */
@@ -168,6 +172,10 @@ export interface MemberInjectInput {
 	paths?: StatePaths;
 	/** 强制删老块并在最新位置重锚（如刚收到新任务或刚结单）。 */
 	reanchor?: boolean;
+	/** 任务账本当前读不出来：任务区必须显式标注，不得当成空闲/零任务。 */
+	tasksReadFault?: boolean;
+	/** 本进程此前成功读过账本：读坏且内存为空时用它区分「曾读到空」与冷启动。 */
+	ledgerLoadedOnce?: boolean;
 }
 
 /**
@@ -389,16 +397,22 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const bossTasks = input.bossTasks ?? [];
 	const taskText = (input.task ?? "").trim();
 
+	const tasksFault = input.tasksReadFault === true;
+	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
+	const staleSnapshot = tasksFault && bossTasks.length > 0;
+
 	// 强一致 scope：空团队首建切换（0 ↔ N）、审批状态切换、卡死告警及非 Boss 主体引发的组织变更会立刻重锚；
 	// 收尾终态（finished）与其余由 Boss 自身工具触发的变更归入 lazyScope，保住前缀缓存。
+	// 账本读坏同样进 scope：告警必须立刻出现在这一轮，不能等 lazy 兜底（修好后也会立刻退回正常块）。
 	const scope = [
 		members.length === 0 ? "empty" : "has-team",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
+		tasksFault ? "ledger:corrupt" : "ledger:ok",
 		input.approval ?? "-",
 		`ext=${input.externalRevision ?? 0}`,
 	].join("|");
 
-	if (input.finished && bossTasks.length === 0) {
+	if (!tasksFault && input.finished && bossTasks.length === 0) {
 		return {
 			state: "[STEWARD WRAPPING UP]\n当前根任务已结单收尾。只有用户提出新需求时再建立新任务。",
 			scope,
@@ -407,6 +421,15 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	}
 
 	const next: string[] = [];
+	if (tasksFault) {
+		next.unshift(
+			staleSnapshot
+				? "任务账本损坏、当前读不到最新任务：下方任务区是上一次成功读取的旧快照（可能已过期）。修复账本前不得据此判定空闲、零任务或已结单；修复后用 get_task 核对。"
+				: ledgerLoadedOnce
+					? "任务账本损坏、当前无法确认任务列表：上一次成功读取时账本还是空的，但这之后可能有新任务。修复账本前不得据此判定空闲、零任务或已结单；修复后用 get_task 核对。"
+					: "任务账本损坏、无法读取任务列表：当前不宣称空闲或零任务；请先修复任务账本（任务目录下的 tasks.json），再用 get_task 核对。",
+		);
+	}
 	if (members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
@@ -419,7 +442,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 				"团队当前为空（直接改文件与向成员派活已拦截，bash 走只读沙箱）：有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），再调 hire 发起首批雇佣申请等用户批准入册。",
 			);
 		}
-	} else if (bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
+	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
 		next.push(
 			"团队已就绪但尚未建立根任务：闲聊直接回复；有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（需求变化用 update_task），再通过 create_task 委派直属梯队执行，全部子单验收结清后调 finish_task 结单。",
 		);
@@ -439,7 +462,8 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const activeBossCount = bossTasks.filter((t) => t.state === "active").length;
 	const flags = [
 		`team=${members.length}`,
-		...(activeBossCount > 0 ? [`tasks=${activeBossCount}`] : []),
+		...(tasksFault ? [] : activeBossCount > 0 ? [`tasks=${activeBossCount}`] : []),
+		...(tasksFault ? ["ledger=corrupt"] : []),
 		...(input.paused ? ["paused=yes"] : []),
 	];
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
@@ -454,8 +478,10 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		lines.push(`[TEAM]\n${formatBossTeam(team)}`);
 	}
 
-	if (bossTasks.length > 0) {
-		lines.push(formatMemberTasks(bossTasks, input.paths));
+	if (bossTasks.length > 0 || tasksFault) {
+		lines.push(
+			formatMemberTasks(bossTasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
+		);
 	}
 
 	const board = (input.board ?? "").trim();
@@ -521,11 +547,12 @@ function taskBodyHintPath(
 	paths: StatePaths | undefined,
 	taskId: string,
 	recorded?: string,
+	expected?: string,
 ): string | undefined {
 	// 拿不到 `paths` 的纯文案调用点保留旧行为（账本原值）；有 `paths` 时只认本团队实际存在的正文，
 	// 缺失一律不给 read 指路（`get_task` 仍然可用，绝不把 read 引到别的团队的同 ID 正文）。
 	if (!paths) return recorded;
-	return taskBodyHint(paths, taskId);
+	return taskBodyHint(paths, taskId, expected);
 }
 
 /** 兼容旧调用点：只要块文本。 */
@@ -587,20 +614,38 @@ function formatPeerInline(m: Member, selfName: string, dups: ReadonlySet<string>
 	return memberLabel(m, m.name, dups, selfName);
 }
 
-function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths): string {
-	if (tasks.length === 0) {
+function formatMemberTasks(
+	tasks: readonly MemberTaskEntry[],
+	paths?: StatePaths,
+	ledger: { fault?: boolean; stale?: boolean; loadedOnce?: boolean } = {},
+): string {
+	const fault = ledger.fault === true;
+	const stale = fault && ledger.stale === true;
+	const loadedOnce = fault && ledger.loadedOnce === true;
+	if (tasks.length === 0 && !fault) {
 		return "[TASKS]\n暂时无任务，可保持空闲（idle）。";
 	}
 	const active = tasks.filter((t) => t.state === "active");
 	const queued = tasks.filter((t) => t.state === "queued");
 	const review = tasks.filter((t) => t.state === "pending_review");
 
+	// 故障时任务计数不可靠（可能只是没读到），一律省略 0 计数，只保留 ledger 标注。
 	const headerFlags = [
-		`active=${active.length}`,
-		...(queued.length > 0 ? [`queued=${queued.length}`] : []),
-		...(review.length > 0 ? [`review=${review.length}`] : []),
+		...(fault ? ["ledger=corrupt"] : [`active=${active.length}`]),
+		...(fault ? [] : queued.length > 0 ? [`queued=${queued.length}`] : []),
+		...(fault ? [] : review.length > 0 ? [`review=${review.length}`] : []),
 	];
 	const lines = [`[TASKS ${headerFlags.join(" ")}]`];
+	if (fault) {
+		lines.push(
+			stale
+				? "任务账本损坏，当前读不到最新任务：以下为上一次成功读取的旧快照（可能已过期），勿据此宣称空闲、零任务或已结单；修复账本后用 get_task 核对。"
+				: loadedOnce
+					? "任务账本损坏，当前无法确认任务列表：上一次成功读取时尚无任务，但这之后可能有新任务，勿据此宣称空闲、零任务或已结单；修复账本后用 get_task 核对。"
+					: "任务账本损坏，无法读取任何任务：不宣称空闲或零任务；请先修复任务账本，再用 get_task 核对。",
+		);
+		if (!stale) return lines.join("\n");
+	}
 
 	const actionable = [...active, ...queued];
 	const [current, next, ...restActionable] = actionable;
@@ -616,7 +661,7 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths
 			.join("\n");
 		lines.push(indented);
 		if (body.truncated) {
-			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile);
+			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile, current.text);
 			const fileHint = bodyPath ? ` 或 read ${bodyPath}` : "";
 			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
 		}
@@ -667,6 +712,9 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths
 export function buildMemberState(input: MemberInjectInput): StewardState {
 	const { member, team, tasks } = input;
 	const dept = (member.department ?? "").trim();
+	const tasksFault = input.tasksReadFault === true;
+	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
+	const staleSnapshot = tasksFault && tasks.length > 0;
 	const activeCount = tasks.filter((t) => t.state === "active").length;
 	const queuedCount = tasks.filter((t) => t.state === "queued").length;
 	const reviewCount = tasks.filter((t) => t.state === "pending_review").length;
@@ -674,7 +722,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const headerFlags = [
 		`role=${member.role}`,
 		`dept=${dept || "直属"}`,
-		`tasks=${activeCount}`,
+		...(tasksFault ? ["ledger=corrupt"] : [`tasks=${activeCount}`]),
 		...(queuedCount > 0 ? [`queued=${queuedCount}`] : []),
 		...(reviewCount > 0 ? [`review=${reviewCount}`] : []),
 	];
@@ -776,7 +824,9 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		lines.push(`[FACTS]\n${sanitizeSectionPayload(facts)}`);
 	}
 
-	lines.push(formatMemberTasks(tasks, input.paths));
+	lines.push(
+			formatMemberTasks(tasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
+	);
 
 	// 成员侧双层 scope：
 	// - 强一致 scope：自身角色/部门、个人交接笔记、本级看板正文（[BOARD]）与自身工单变化时立刻重锚；
@@ -785,6 +835,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const scope = [
 		member.role,
 		dept,
+		tasksFault ? "ledger:corrupt" : "ledger:ok",
 		shortHash(notes),
 		shortHash(board),
 		tasks.map((t) => `${t.taskId}:${t.state}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${shortHash(t.text)}:${shortHash(t.lastReworkText ?? "")}`).join(","),

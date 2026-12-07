@@ -726,6 +726,11 @@ export interface TaskStoreMutateOptions<T = unknown> {
 	 * 消除锁外盲覆写与跨文件竞态；回调异常不会回滚已落盘的账本，由调用方内部采集处理。
 	 */
 	afterWrite?: (value: T) => void;
+	/**
+	 * 回滚回调/写盘失败时仍在 `state.sqlite` 独占锁内执行（用于撤销本次回调已经落地的伴生文件），
+	 * 绝不能在释放锁后补偿，否则会覆盖别人的后写。
+	 */
+	onFailure?: (error: unknown) => void;
 }
 
 /** 构造期依赖：单测可以注入告警回调与更短的重试预算。 */
@@ -789,6 +794,11 @@ export class TaskStore {
 		return this.readFaultError;
 	}
 
+	/** 本进程是否至少成功读过一次账本（`statKey` 仅在成功读盘后推进）。读坏时用来区分「旧快照/曾读到空」与真正冷启动，不落盘。 */
+	get hasLoadedLedger(): boolean {
+		return this.statKey !== undefined;
+	}
+
 	private clearReadFault(): void {
 		this.readFaultError = undefined;
 		this.readFaultKey = undefined;
@@ -830,7 +840,8 @@ export class TaskStore {
 
 	reload(force = false): void {
 		const nextKey = this.currentStatKey();
-		if (!force && nextKey === this.statKey) return;
+		// 读坏时缓存命中也要重读：修复方式可能是「删掉坏文件/内容改回旧键」，键相同并不代表已恢复。
+		if (!force && this.readFaultError === undefined && nextKey === this.statKey) return;
 		try {
 			const disk = readTaskLedger(this.paths, {
 				onLegacyFault: (message) => this.reportLegacyFault(message),
@@ -922,6 +933,11 @@ export class TaskStore {
 				);
 			}
 			let dirty = false;
+			// 回调可能改了记录却漏调 markDirty（71 处调用点全靠人工纪律，批量改多行时最易漏）。
+			// 漏调时旧实现照样 syncMemory(disk) 并返回 applied:true：内存停在盘上旧值、盘上没写，
+			// 调用方却拿着「已生效」继续跑。所以 `dirty` 只能当「疑似需要写」的提速提示，
+			// 不是「是否落盘」的语义开关——回调前后快照一变就照常写盘。
+			const before = JSON.stringify([...disk.entries()]);
 			let result: T;
 			try {
 				result = mutate(disk, () => {
@@ -930,6 +946,11 @@ export class TaskStore {
 			} catch (error) {
 				// 回调**只能执行一次**：从回调里冒出来的锁忙绝不能被外层循环当成「没拿到锁」而
 				// sleep 后重跑回调（那会让回调带着半截变更再执行一次）。统一归成不可重试的 callback 失败。
+				try {
+					options?.onFailure?.(error);
+				} catch {
+					// 补偿是尽力而为，保留原始回调错误。
+				}
 				if (error instanceof ProjectBusyError) {
 					throw new TaskLedgerUnpersistedError(
 						"callback",
@@ -941,6 +962,7 @@ export class TaskStore {
 				// 业务失败，两种模式都原样上抛 —— 包装成持久化失败会被降级路径吞成静默。
 				throw error;
 			}
+			if (!dirty && JSON.stringify([...disk.entries()]) !== before) dirty = true;
 			if (dirty) {
 				try {
 					writeTaskLedger(this.paths, disk, {
@@ -950,6 +972,11 @@ export class TaskStore {
 						...(legacyUnverified ? { legacyUnverified } : {}),
 					});
 				} catch (error) {
+					try {
+						options?.onFailure?.(error);
+					} catch {
+						// 补偿是尽力而为，保留原始写盘错误。
+					}
 					if (options?.strict) {
 						throw new TaskLedgerUnpersistedError(
 							"write",

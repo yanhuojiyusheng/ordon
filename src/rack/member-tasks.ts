@@ -460,7 +460,18 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 			const pLive = byId.get(taskId);
 			if (pLive) {
 				const pTitle = deriveTaskTitle(pLive.title, String(pLive.text ?? ""));
-				const fileLine = pLive.taskFile && existsSync(pLive.taskFile) ? `\n任务文件：${pLive.taskFile}` : "";
+				// 直属父任务指路必须按当前团队目录派生，且正文与账本逐字节一致才提示。
+				// 不读 `pLive.taskFile`：旧账本可能记着默认团队/绝对路径，跨队 read 会把成员引到错的契约。
+				const pText = String(pLive.text ?? "");
+				const pBody = join(stewardRoot, "tasks", `${pLive.taskId}.md`);
+				let fileLine = "";
+				if (existsSync(pBody)) {
+					try {
+						if (readFileSync(pBody, "utf8") === pText) fileLine = `\n任务文件：${pBody}`;
+					} catch {
+						// 读不到正文文件时只保留 get_task 指路。
+					}
+				}
 				return withDiagnostics(
 					`[PARENT TASK ${pLive.taskId}]（直属上级任务 · 只读参考）\n标题：${pTitle}\n状态：${pLive.state ?? "active"}\n负责人：${pLive.target ?? "boss"}\n派活人：${pLive.assignerLabel ?? pLive.assigner ?? "boss"}${fileLine}\n\n${pLive.text ?? ""}`,
 				);

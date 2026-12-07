@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
@@ -6,6 +6,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
+import { writeTextAtomic } from "../team/team.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import {
@@ -328,6 +329,21 @@ function reworkRoundIdentityOf(rec: AssignedTaskRecord): ReworkRoundIdentity {
 	const run = rec.run;
 	if (!run) return "no-run";
 	return `${run.sessionId ?? ""}|${run.generation}|${run.acceptedAt}`;
+}
+
+/**
+ * 结单阶段 1 快照 → 阶段 2 锁内复核用的行指纹（只收会随另一前台动作变化的字段）：
+ * 另一前台 `rework_task` 刚把这行重激活（state/run/返工正文变）或成员在该窗口又交了一版报告时，
+ * 本前台的删除依据已过期；指纹不等即放弃结单，绝不用旧快照删掉别人刚重激活的行。
+ */
+function finishRowFingerprint(rec: AssignedTaskRecord): string {
+	return JSON.stringify([
+		rec.state ?? "",
+		rec.reportedDone === true,
+		rec.run ? `${rec.run.sessionId ?? ""}|${rec.run.generation}|${rec.run.acceptedAt}|${rec.run.started?.at ?? ""}` : "no-run",
+		rec.lastReportText ?? "",
+		rec.lastReworkText ?? "",
+	]);
 }
 
 /** R5 补写结局 → 回执附注：投递已成功，但必须让调用方看见哪一类账本补写没登记。 */
@@ -1790,6 +1806,10 @@ export class TaskController {
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
+		// 阶段 1 快照：Phase 2 锁内复核必须确认「这行还是启动结单时那一行」。
+		// 5s 中止窗口里另一前台可能已 `rework_task` 重激活（state/run/返工正文变）或收到新报告；
+		// 只查行在不在会把刚重激活的行当成旧行删掉（双前台 A 结单 / B 打回丢返工）。
+		const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
 
 		// 跨前台取消保护：若工单正在另一个仍在线的前台会话运行，当前前台无法发 abort 中止对方回合，直接拒绝而非假报取消成功。
 		if (outcome === "cancelled" && !pendingJob) {
@@ -1904,6 +1924,12 @@ export class TaskController {
 			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
 				const live = tasks.get(cleanId);
 				if (!live) return undefined;
+				// 阶段 1→2 行身份复核：等待期被另一前台打回重激活/换轮/改写交付正文或返工正文时，
+				// 本前台的删除依据已失效（参照 persistAcceptedReworkText 的「锁内按快照比对」写法）。
+				if (finishSnapshot !== undefined && finishRowFingerprint(live) !== finishSnapshot) {
+					rejectedReason = `结单复核冲突：任务 ${cleanId} 在结单等待期已被另一个前台打回/重新激活或收到新报告（state、run 轮次或正文已变），本次结单未写入报告、历史与指标，请刷新后重新确认。`;
+					return undefined;
+				}
 				// 阶段 1→2 锁内二次复核权限与未结子单（防止 5s await 窗口内新派子单或换任导致的 TOCTOU）。
 				const liveTeam = this.host.reload();
 				const liveVerdict = authorize(liveTeam, {
@@ -2245,6 +2271,11 @@ export class TaskController {
 		taskIdRaw: string,
 		patch: TaskPatchInput,
 	): Promise<UpdateTaskResult> {
+		if (this.host.closing) {
+			// 关闭期是「只收尾、不落新账」：绝不能走 TaskStore.mutate(closing) 的回调+afterWrite，
+			// 否则长转短会删掉旧账本仍在引用的正文，长转长会写出账本未提交的错配正文却假报成功。
+			return { ok: false, status: "blocked", message: "团队正在关闭，update_task 已拒绝（关闭期不落新账本）。" };
+		}
 		this.host.reload();
 		const cleanId = taskIdRaw.trim();
 		if (!cleanId) return { ok: false, status: "blocked", message: "update_task 的 taskId 不能为空" };
@@ -2286,6 +2317,17 @@ export class TaskController {
 		let nextText = record.text;
 		let nextFiles: string[] = [];
 		let warnings: string[] = [];
+		let bodyRollback: { path: string; previous: string | undefined } | undefined;
+		let oldBodyPath: string | undefined;
+		const restoreBody = (): void => {
+			if (!bodyRollback) return;
+			try {
+				if (bodyRollback.previous === undefined) rmSync(bodyRollback.path, { force: true });
+				else writeTextAtomic(bodyRollback.path, bodyRollback.previous);
+			} catch (error) {
+				this.host.onWarning(`更新任务正文失败，且回滚旧正文失败：${(error as Error).message}`);
+			}
+		};
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(cleanId);
@@ -2313,24 +2355,31 @@ export class TaskController {
 				}
 				const taskFilePath = taskBodyFile(this.host.paths, cleanId);
 				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
-					try {
-						mkdirSync(dirname(taskFilePath), { recursive: true });
-						writeFileSync(taskFilePath, nextText, "utf8");
-						// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
-						rec.taskFile = taskFilePath;
-					} catch {
-						// 落盘失败不阻断修改。
-					}
+					// 账本是权威：先把旧正文留在内存，再原子替换正文并记 rollback，账本写失败时
+					// 在同一把锁内恢复，读者不会看到「新正文 + 旧账本」。
+					const previous = existsSync(taskFilePath) ? readFileSync(taskFilePath, "utf8") : undefined;
+					writeTextAtomic(taskFilePath, nextText);
+					bodyRollback = { path: taskFilePath, previous };
+					// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
+					rec.taskFile = taskFilePath;
 				} else if (rec.taskFile) {
 					delete rec.taskFile;
-					try {
-						unlinkSync(taskFilePath);
-					} catch {
-						// ignore
-					}
+					// 旧正文等账本真正落盘后再删；账本失败时旧账本仍要能指向旧正文。
+					oldBodyPath = taskFilePath;
 				}
 				markDirty();
-			}, { strict: true });
+			}, {
+				strict: true,
+				onFailure: restoreBody,
+				afterWrite: () => {
+					if (!oldBodyPath) return;
+					try {
+						unlinkSync(oldBodyPath);
+					} catch (error) {
+						this.host.onWarning(`任务正文已改短，但旧正文清理失败：${(error as Error).message}`);
+					}
+				},
+			});
 		} catch (error) {
 			return { ok: false, status: "error", message: `修改任务失败：${(error as Error).message}` };
 		}
@@ -3003,6 +3052,18 @@ export class TaskController {
 	}
 
 	resumeTasks(interrupted?: readonly ReloadTask[]): number {
+		// 账本损坏时整轮崩溃恢复都必须降级成「跳过 + 告警」：724249e 起读坏会抛
+		// TaskLedgerCorruptError，若直接冒到 reload/resume 主链，连后面的 boss 缓冲回放
+		// 一起断掉。fail-closed 口径不变：账本原样不动，读坏由 get_task/状态块继续报错。
+		try {
+			return this.resumeTasksInner(interrupted);
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，本轮中断恢复已暂停并保留现场：${(error as Error).message}`);
+			return 0;
+		}
+	}
+
+	private resumeTasksInner(interrupted?: readonly ReloadTask[]): number {
 		// 崩溃恢复：只写过 `worktreeClaim`、没有 `run` 的行没有可重投的 session 快照，
 		// 但认领会永久挡住 prune/merge/drop。这里在恢复入口先安全释放孤儿认领；
 		// handoff 里仍在内存中的任务必须保留，只有真正无人接管的 claim-only 行才清。
@@ -3052,7 +3113,17 @@ export class TaskController {
 		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
 		for (const taskId of this.host.pending.keys()) keep.add(taskId);
 		// 先无锁扫一遍：没有候选时不写账本，避免恢复入口凭空多出一次写盘失败告警。
-		if (![...readTaskLedger(this.host.paths).values()].some((rec) => rec.worktreeClaim && !rec.run && !keep.has(rec.taskId))) return;
+		// 读坏时只跳过这一步（后面还有账本读，顶层 resumeTasks 会统一收口告警）。
+		let hasCandidate = false;
+		try {
+			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(
+				(rec) => rec.worktreeClaim && !rec.run && !keep.has(rec.taskId),
+			);
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，跳过无主 worktree 认领清理：${(error as Error).message}`);
+			return;
+		}
+		if (!hasCandidate) return;
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				let changed = false;
@@ -3074,14 +3145,20 @@ export class TaskController {
 		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
 		for (const taskId of this.host.pending.keys()) keep.add(taskId);
 		// 同样先扫候选报告：没有「报告新于起跑」的行就不进锁写账本。
-		const hasPublished = [...readTaskLedger(this.host.paths).values()].some((rec) => {
-			const run = rec.run;
-			if (!run || keep.has(rec.taskId)) return false;
-			const startedAt = run.started?.at;
-			if (startedAt === undefined) return false;
-			const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
-			return snap !== undefined && snap.mtimeMs > startedAt;
-		});
+		let hasPublished = false;
+		try {
+			hasPublished = [...readTaskLedger(this.host.paths).values()].some((rec) => {
+				const run = rec.run;
+				if (!run || keep.has(rec.taskId)) return false;
+				const startedAt = run.started?.at;
+				if (startedAt === undefined) return false;
+				const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
+				return snap !== undefined && snap.mtimeMs > startedAt;
+			});
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，跳过已发布报告对齐：${(error as Error).message}`);
+			return;
+		}
 		if (!hasPublished) return;
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
@@ -3700,6 +3777,9 @@ export class TaskController {
 				onUnpersisted: () => {},
 				afterWrite: (res) => {
 					if (!res) return;
+					// 与成员回合收尾（:3841）同一守卫：进程已在 closing，链路会整体停掉，
+					// 这里补记指标只会和重启后的自愈重结算叠加成重复 done。
+					if (this.host.closing) return;
 					if (wroteMetricDone) {
 						try {
 							const finishedAt = Date.now();

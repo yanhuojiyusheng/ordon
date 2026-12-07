@@ -8506,6 +8506,93 @@ await check(
 		assert(warnings.length === 0, `合法旧包清理不得告警：${JSON.stringify(warnings)}`);
 	},
 );
+await check(
+	"task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空闲、热态标旧快照、修复后退回正常块且 get_task 仍可辨认",
+	async () => {
+		const fixture = freshProject("ledger-corrupt-hint");
+		buildTeam(fixture);
+		const bossId = "t-boss-root";
+		const memberId = "t-w1-live";
+		seedLedger(fixture.paths, [
+			{
+				taskId: bossId,
+				target: "boss",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "根任务：清点仓库",
+				state: "active",
+				reportPath: reportFile(fixture.paths, bossId),
+				createdAt: 1,
+			},
+			{
+				taskId: memberId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "成员工单：核对账本",
+				state: "active",
+				reportPath: reportFile(fixture.paths, memberId),
+				createdAt: 2,
+			},
+		]);
+		const rt = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-corrupt-hot", deliverToBoss: () => {} });
+		stubPool(rt);
+		let cold;
+		try {
+			// 热态基线：正常读取分支不变。
+			const before = rt.stewardState();
+			assert(before?.state.includes(`[TASKS`), "正常态应带任务区");
+			assert(!before.state.includes("账本损坏") && !before.state.includes("ledger=corrupt"), "正常态不得出现损坏标注");
+			assert(rt.memberContextOf("w1")?.state.includes("成员工单：核对账本"), "正常态成员块应带工单");
+			// 热态损坏：内存里还留上一次成功快照 → 标旧快照，不得宣称空闲/零任务。
+			writeFileSync(fixture.paths.tasks, "");
+			const hot = rt.stewardState();
+			assert(hot?.state.includes("ledger=corrupt"), `热态 header 必须标注：${hot?.state.split("\n")[0]}`);
+			assert(hot.state.includes("任务账本损坏") && hot.state.includes("旧快照"), "热态必须说明是旧快照");
+			assert(!hot.state.includes("暂时无任务"), "热态不得冒充空闲");
+			const hotMember = rt.memberContextOf("w1");
+			assert(hotMember?.state.includes("ledger=corrupt"), "成员块 header 必须标注");
+			assert(hotMember.state.includes("旧快照") && !hotMember.state.includes("暂时无任务"), "成员块热态必须标旧快照");
+			assert(rt.getTaskText({ taskId: bossId }).includes("任务账本损坏"), "get_task 仍须明确区分损坏");
+			// 修复账本：提示立刻清掉，退回正常块（缓存锚定随 scope 变化自然重锚）。
+			seedLedger(fixture.paths, [
+				{
+					taskId: bossId, target: "boss", assigner: "boss", assignerLabel: "boss",
+					text: "根任务：清点仓库", state: "active",
+					reportPath: reportFile(fixture.paths, bossId), createdAt: 1,
+				},
+				{
+					taskId: memberId, target: "w1", assigner: "boss", assignerLabel: "boss",
+					text: "成员工单：核对账本", state: "active",
+					reportPath: reportFile(fixture.paths, memberId), createdAt: 2,
+				},
+			]);
+			const repaired = rt.stewardState();
+			assert(!repaired?.state.includes("账本损坏") && !repaired.state.includes("ledger=corrupt"), "修复后必须清提示");
+			assert(!rt.memberContextOf("w1")?.state.includes("ledger=corrupt"), "修复后成员块必须清提示");
+			assert(!rt.getTaskText({ taskId: bossId }).includes("任务账本损坏"), "修复后 get_task 回到正常正文");
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+		// 冷态（另一进程、无任何成功快照）：不得宣称空闲或零任务。
+		writeFileSync(fixture.paths.tasks, "");
+		cold = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-corrupt-cold", deliverToBoss: () => {} });
+		stubPool(cold);
+		try {
+			const state = cold.stewardState();
+			assert(state?.state.includes("ledger=corrupt"), "冷态 header 必须标注");
+			assert(state.state.includes("任务账本损坏") && state.state.includes("不宣称空闲或零任务"), "冷态必须明确不可读");
+			assert(!state.state.includes("暂时无任务"), "冷态不得冒充空闲");
+			const member = cold.memberContextOf("w1");
+			assert(member?.state.includes("ledger=corrupt") && member.state.includes("无法读取任何任务"), "冷态成员块必须明确不可读");
+			assert(!member.state.includes("暂时无任务"), "冷态成员块不得冒充空闲");
+		} finally {
+			await cold.stopAndWait();
+			cold.stop();
+		}
+	},
+);
 
 await check(
 	"task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（有效+非法）/ 两者同存 —— 有效单两侧可见、旧包非法行两侧各告警一次",
@@ -8621,6 +8708,137 @@ await check(
 		);
 		// 旧包独有行必须在两侧回执内（v2 真相源的覆盖优先级由 E7/E8 的写盘用例保证，这里只锁读取可见性）。
 		assert(both.rackText.includes("t-legacy-only"), `旧包独有行必须在 rack 回执内：${both.rackText}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空闲、热态标旧快照、曾读空不误报冷启动、修复后退回正常块且 get_task 仍可辨认",
+	async () => {
+		const fixture = freshProject("ledger-corrupt-hint");
+		buildTeam(fixture);
+		const bossId = "t-boss-root";
+		const memberId = "t-w1-live";
+		const seedTwo = () =>
+			seedLedger(fixture.paths, [
+				{
+					taskId: bossId,
+					target: "boss",
+					assigner: "boss",
+					assignerLabel: "boss",
+					text: "根任务：清点仓库",
+					state: "active",
+					reportPath: reportFile(fixture.paths, bossId),
+					createdAt: 1,
+				},
+				{
+					taskId: memberId,
+					target: "w1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					text: "成员工单：核对账本",
+					state: "active",
+					reportPath: reportFile(fixture.paths, memberId),
+					createdAt: 2,
+				},
+			]);
+		seedTwo();
+		const rb = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-corrupt-hot", deliverToBoss: () => {} });
+		stubPool(rb);
+		try {
+			const before = rb.stewardState();
+			assert(before?.state.includes("[TASKS"), "正常态应带任务区");
+			assert(!before.state.includes("账本损坏") && !before.state.includes("ledger=corrupt"), "正常态不得出现损坏标注");
+			assert(rb.memberContextOf("w1")?.state.includes("成员工单：核对账本"), "正常态成员块应带工单");
+			writeFileSync(fixture.paths.tasks, "");
+			const hot = rb.stewardState();
+			assert(hot?.state.includes("ledger=corrupt"), `热态 header 必须标注：${hot?.state.split("\n")[0]}`);
+			assert(hot.state.includes("任务账本损坏") && hot.state.includes("旧快照"), "热态必须说明是旧快照");
+			assert(!hot.state.includes("暂时无任务"), "热态不得冒充空闲");
+			assert(!/\[STEWARD ACTIVE[^\]]*\btasks=\d/.test(hot.state), "故障态 boss header 不得给不可靠的任务计数");
+			const hotMember = rb.memberContextOf("w1");
+			assert(hotMember?.state.includes("ledger=corrupt"), "成员块 header 必须标注");
+			assert(!/\[TASKS[^\]]*\bactive=\d/.test(hotMember.state), "故障态成员 header 不得给不可靠的计数");
+			assert(hotMember.state.includes("旧快照") && !hotMember.state.includes("暂时无任务"), "成员块热态必须标旧快照");
+			let pushed;
+			rb.pool.setContext = async (name, ctx) => {
+				pushed = { name, ctx };
+			};
+			await rb.syncMemberContext("w1");
+			assert(pushed?.name === "w1" && pushed.ctx?.state.includes("ledger=corrupt"), "rack setContext 必须拿到标注块");
+			assert(rb.getTaskText({ taskId: bossId }).includes("任务账本损坏"), "get_task 仍须明确区分损坏");
+			const again = rb.stewardState();
+			assert(again?.scope === hot.scope, "连续故障 scope 必须稳定");
+			assert(again.state === hot.state, "连续故障 state 必须稳定");
+			assert(readFileSync(fixture.paths.tasks).length === 0, "展示损坏不得改动账本原文件");
+			// 正常 finish 后：根单已结清、账本只剩成员工单 → 收尾块；随后读坏不得被收尾早退遮蔽。
+			seedLedger(fixture.paths, [
+				{
+					taskId: memberId,
+					target: "w1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					text: "成员工单：核对账本",
+					state: "active",
+					reportPath: reportFile(fixture.paths, memberId),
+					createdAt: 2,
+				},
+			]);
+			rb.finish();
+			assert(rb.stewardState()?.state.includes("WRAPPING UP"), "前置：正常 finish 后应进入收尾块");
+			writeFileSync(fixture.paths.tasks, "");
+			const finishedFault = rb.stewardState();
+			assert(finishedFault?.state.includes("ledger=corrupt"), "finish 后读坏也必须标注");
+			assert(finishedFault.state.includes("任务账本损坏") && !finishedFault.state.includes("WRAPPING UP"), "收尾早退不得遮蔽损坏告警");
+			assert(finishedFault.state.includes("上一次成功读取时账本还是空的") || finishedFault.state.includes("旧快照"), "收尾后读坏需给出明确旧态提示");
+			seedTwo();
+			const repaired = rb.stewardState();
+			assert(!repaired?.state.includes("账本损坏") && !repaired.state.includes("ledger=corrupt"), "修复后必须清提示");
+			assert(!rb.memberContextOf("w1")?.state.includes("ledger=corrupt"), "修复后成员块必须清提示");
+			assert(!rb.getTaskText({ taskId: bossId }).includes("任务账本损坏"), "修复后 get_task 回到正常正文");
+		} finally {
+			await rb.stopAndWait();
+			rb.stop();
+		}
+		const emptyFixture = freshProject("ledger-corrupt-hot-empty");
+		buildTeam(emptyFixture);
+		const re = new StewardRuntime({ cwd: emptyFixture.dir, sessionId: "sess-corrupt-hot-empty", deliverToBoss: () => {} });
+		stubPool(re);
+		try {
+			const baseline = re.stewardState();
+			assert(baseline !== undefined, "前置：空账本应能正常出块");
+			writeFileSync(emptyFixture.paths.tasks, "");
+			const hotEmpty = re.stewardState();
+			assert(hotEmpty?.state.includes("ledger=corrupt"), "曾读空/热态也必须标注");
+			assert(hotEmpty.state.includes("上一次成功读取时账本还是空的") && !hotEmpty.state.includes("无法读取任务列表"), "曾读空不得误报冷启动");
+			assert(!hotEmpty.state.includes("暂时无任务"), "曾读空不得冒充空闲");
+			assert(!/\[STEWARD ACTIVE[^\]]*\btasks=\d/.test(hotEmpty.state), "曾读空 boss header 不得给 0 计数");
+			const hotEmptyMember = re.memberContextOf("w1");
+			assert(hotEmptyMember?.state.includes("上一次成功读取时尚无任务"), "成员块曾读空不得误报冷启动");
+			assert(!/\[TASKS[^\]]*\bactive=\d/.test(hotEmptyMember.state), "成员块曾读空不得给 0 计数");
+			rmSync(emptyFixture.paths.tasks, { force: true });
+			assert(!re.stewardState()?.state.includes("账本损坏"), "修复后 boss 块清提示");
+			assert(re.memberContextOf("w1")?.state.includes("暂时无任务"), "修复后成员块恢复空闲提示");
+		} finally {
+			await re.stopAndWait();
+			re.stop();
+		}
+		const coldFixture = freshProject("ledger-corrupt-cold");
+		buildTeam(coldFixture);
+		writeFileSync(coldFixture.paths.tasks, "");
+		const rc = new StewardRuntime({ cwd: coldFixture.dir, sessionId: "sess-corrupt-cold", deliverToBoss: () => {} });
+		stubPool(rc);
+		try {
+			const state = rc.stewardState();
+			assert(state?.state.includes("ledger=corrupt"), "冷态 header 必须标注");
+			assert(state.state.includes("任务账本损坏") && state.state.includes("不宣称空闲或零任务"), "冷态必须明确不可读");
+			assert(!state.state.includes("暂时无任务"), "冷态不得冒充空闲");
+			const member = rc.memberContextOf("w1");
+			assert(member?.state.includes("ledger=corrupt") && member.state.includes("无法读取任何任务"), "冷态成员块必须明确不可读");
+			assert(!member.state.includes("暂时无任务"), "冷态成员块不得冒充空闲");
+		} finally {
+			await rc.stopAndWait();
+			rc.stop();
+		}
 	},
 );
 

@@ -533,3 +533,65 @@ await check("过期清扫：sweepStaleBossOwnerBuffers 仅清理超期废弃会�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("reload：handoff 恢复视图被宿主拒绝时保留旧提醒且只一条 warning", async () => {
+	const { default: install } = await load("extension/steward.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-reload-view-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map();
+		const notifies = [];
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: () => {},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(pi);
+
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			mode: "rpc", // 有通知能力但无全屏 custom：open() 必须返回 false
+			ui: {
+				notify: (msg, level) => notifies.push({ msg, level }),
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-reload-view",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		};
+		globalThis.__piStewardReload = {
+			cwd: dir,
+			sessionId: "sess-reload-view",
+			tasks: [],
+			inMode: true,
+			viewOpen: true,
+			plan: { teamName: "default", task: "reload 目标" },
+		};
+		try {
+			await handlers.get("session_start")({ reason: "reload" }, ctx);
+		} finally {
+			delete globalThis.__piStewardReload;
+		}
+		const warns = notifies.filter((n) => n.level === "warning" && n.msg.includes("可视化视图需要交互终端"));
+		assert(warns.length === 1, `reload 恢复视图被拒必须恰好提醒一次：${JSON.stringify(notifies)}`);
+		await handlers.get("session_shutdown")?.({ reason: "exit" }, ctx);
+	} finally {
+		delete globalThis.__piStewardReload;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

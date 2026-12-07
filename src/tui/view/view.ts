@@ -67,7 +67,7 @@ export class StewardViewController {
 	open(ctxOverride?: ExtensionContext, initialTab?: TasksTab): boolean {
 		const ctx = ctxOverride ?? this.bridge.getCtx();
 		if (!ctx || !ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
-			ctx?.ui.notify("可视化视图需要交互终端（去掉 -p）", "warning");
+			// 只表达「没打开」；是否提示交给调用方（/steward view 用 notifyReport 保证 print 也有回执）。
 			return false;
 		}
 		if (this.active) {

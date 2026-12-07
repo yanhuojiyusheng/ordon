@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertSafeName, type StewardPaths } from "../project/paths.js";
+import { replaceFileAtomic } from "../project/atomic-file.js";
 import type { Member } from "../team/types.js";
 import { clipText } from "./report.js";
 
@@ -80,8 +81,9 @@ export function saveDepartmentBoardSnapshot(
 	mkdirSync(paths.archive, { recursive: true });
 	const file = departmentBoardSnapshotFile(paths, department);
 	const tmp = `${file}.${process.pid}.tmp`;
-	writeFileSync(tmp, JSON.stringify({ department: department.trim(), content, deadline }), "utf8");
-	renameSync(tmp, file);
+	replaceFileAtomic(tmp, file, (tmpPath) => {
+		writeFileSync(tmpPath, JSON.stringify({ department: department.trim(), content, deadline }), "utf8");
+	});
 	return file;
 }
 

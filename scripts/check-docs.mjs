@@ -12,8 +12,9 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 import { fileURLToPath } from "node:url";
 
@@ -675,7 +676,16 @@ check("工具契约：rework_task 独立、report.kind 必填、note 统一默�
 	const managerRules = read("src/prompts/manager.md");
 	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 规则都要明确用 rework_task 返工");
 	assert(read("src/tools/boss/rework-task.ts").includes('name: "rework_task"'), "boss 侧缺少 rework_task 工具");
-	assert(read("src/tools/member/rework-task.ts").includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
+	const memberReworkDesc = read("src/tools/member/rework-task.ts");
+	assert(memberReworkDesc.includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
+	// 成员与 boss 共用 runtime.reworkTask：两侧描述必须同步声明「空闲立即 active、占用先 queued」。
+	for (const [label, src] of [
+		["boss", read("src/tools/boss/rework-task.ts")],
+		["member", memberReworkDesc],
+	]) {
+		assert(src.includes("queued") && src.includes("active"), `${label} rework_task 描述必须写明空闲 active / 占用 queued 契约`);
+	}
+	assert(read("docs/TASK-MODEL.md").includes("先落 \`queued\` 排队"), "TASK-MODEL 的 rework_task 行必须写明 queued 排队契约");
 	const reportSrc = read("src/tools/member/report.ts");
 	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker",\s*"done"\]/.test(reportSrc), "report.ts 的 kind 必须为必填 Type.Enum（不可 Type.Optional）");
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts 不允许默认回退 blocker");
@@ -761,53 +771,223 @@ check("仓库地图：文档必须写状态根 `<paths.root>/map.md`，不得再
 });
 
 // 仓库级冲突标记扫描：手工解冲突时残留的 `<<<<<<< ` / `=======` / `>>>>>>> ` 能进提交，
-// 而 tsc/biome/unit 都不看这些，只有人眼 grep 能发现（本轮 README.md 与 docs/DESIGN.md 就漏过）。
-// 所以把「被跟踪的文档/源码/脚本」当契约扫：行首命中即失败并报 file:line。
-// 测试夹具里合法引用的标记串不扫（scripts/unit/** 排除）；行内引用、8 位下划线/箭头不算。
+// 而 tsc/biome/unit 都不看这些，只有人眼 grep 能发现（此前 README.md 与 docs/DESIGN.md 就漏过）。
+// 扫描范围是**全部 Git 已跟踪文件**（含 `.github/workflows`、配置与 `scripts/unit` 夹具），
+// 不再按目录排除——真实冲突落在单测夹具里同样是坏提交。
+// 判定口径（务必如实）：列首 7 位 `<<<<<<< ` 起标记与 7 位 `>>>>>>> ` 收标记**各自独立上报**（孤立残留同样要拦）；
+// 只有 7 位 `=======` 分隔行按「块」判定——仅当已在起标记之后才报（块外的 `=======` 可能是 setext 下划线或横幅）。
+// 行内引用（正文中间出现）、8 位及以上标记串都不算冲突。
 const conflictMarkerHits = (file, text) => {
 	const hits = [];
+	let open = false;
 	for (const [index, raw] of text.split("\n").entries()) {
-		const line = raw.trimEnd();
-		if (line.startsWith("<<<<<<< ") || line === "=======" || line.startsWith(">>>>>>> ")) {
+		const line = raw.replace(/\r$/, "").trimEnd();
+		if (line.startsWith("<<<<<<< ")) {
+			open = true;
+			hits.push(`${file}:${index + 1}`);
+		} else if (open && line === "=".repeat(7)) {
+			// 分隔行只在块内算冲突：块外可能是 setext 下划线或横幅。
+			hits.push(`${file}:${index + 1}`);
+		} else if (line.startsWith(">>>>>>> ")) {
+			open = false;
 			hits.push(`${file}:${index + 1}`);
 		}
 	}
 	return hits;
 };
-const conflictScanTargets = () => {
+
+// 前台进程可能带着 GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE 等变量（如 Rack 里的成员会话），
+// 不清掉的话 `git ls-files` 会去看别的仓。门禁只认 cwd 的那个仓：git 调用一律用净化后的环境。
+const GIT_ENV_KEYS = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_PREFIX",
+];
+const sanitizedGitEnv = () => {
+	const env = { ...process.env };
+	for (const key of GIT_ENV_KEYS) delete env[key];
+	return env;
+};
+
+const conflictScanTargets = (repoRoot = root) => {
 	let listed;
 	try {
-		listed = execFileSync("git", ["ls-files", "-z", "--", "README.md", "docs", "src", "scripts", "AGENTS.md"], {
-			cwd: root,
+		listed = execFileSync("git", ["ls-files", "-z"], {
+			cwd: repoRoot,
 			encoding: "utf8",
+			env: sanitizedGitEnv(),
 		});
 	} catch (error) {
 		throw new Error(`无法列出被跟踪文件（需在 git 仓库内运行）：${error.message}`);
 	}
-	return listed
-		.split("\0")
-		.filter(Boolean)
-		.filter((file) => !file.startsWith("scripts/unit/"));
+	return listed.split("\0").filter(Boolean);
 };
 
-check("仓库：被跟踪的文档/源码/脚本不得残留 Git 冲突标记", () => {
+// 读被跟踪文件的文本；非普通文件（符号链接、目录/子模块 gitlink）不跟读，二进制（含 NUL）不拆行。
+const readTrackedText = (repoRoot, file) => {
+	const abs = join(repoRoot, file);
+	let stat;
+	try {
+		stat = lstatSync(abs);
+	} catch {
+		// gitlink（子模块路径在工作树里常常根本不存在）等：没有可扫内容，跳过而不是报错。
+		return undefined;
+	}
+	if (!stat.isFile()) return undefined;
+	let buffer;
+	try {
+		buffer = readFileSync(abs);
+	} catch (error) {
+		throw new Error(`无法读取被跟踪文件 ${file}：${error.message}`);
+	}
+	if (buffer.includes(0)) return undefined;
+	return buffer.toString("utf8");
+};
+
+const scanConflictMarkers = (repoRoot = root) =>
+	conflictScanTargets(repoRoot).flatMap((file) => {
+		const text = readTrackedText(repoRoot, file);
+		return text === undefined ? [] : conflictMarkerHits(file, text);
+	});
+
+check("仓库：全部 Git 已跟踪文件不得残留未解决冲突标记（含 workflow/配置/scripts·unit，二进制安全）", () => {
 	const targets = conflictScanTargets();
 	assert(
-			targets.includes("README.md") && targets.some((file) => file.startsWith("docs/")) && targets.some((file) => file.startsWith("src/")) && targets.some((file) => file.startsWith("scripts/")),
-		`冲突标记扫描范围缺项：${targets.length} 个文件`,
+		["README.md", "package.json", "biome.json"].every((file) => targets.includes(file)) &&
+			targets.some((file) => file.startsWith(".github/workflows/")) &&
+			targets.some((file) => file.startsWith("scripts/unit/")),
+		`冲突标记扫描范围缺项（必须覆盖 workflow/配置/单测夹具）：${targets.length} 个文件`,
 	);
-	const hits = targets.flatMap((file) => conflictMarkerHits(file, read(file)));
+	const hits = scanConflictMarkers();
 	assert(hits.length === 0, `发现 Git 冲突标记残留（合并未收尾）：${hits.join("、")}`);
+});
 
-	// 自测：注入的三行必须逐一报出；行内引用与 8 位下划线/箭头不得误报。
-	const injected = ["<".repeat(7) + " HEAD", "=".repeat(7), ">".repeat(7) + " branch"].join("\n");
-	const injectedHits = conflictMarkerHits("<自测注入>", injected);
-	assert(
-		injectedHits.length === 3 && injectedHits[1] === "<自测注入>:2",
-		`自测注入必须被逐行报出：${JSON.stringify(injectedHits)}`,
-	);
-	const legal = ["正文 <<<<<<< 只是引用", "=".repeat(8), "<".repeat(8) + " 更长"].join("\n");
-	assert(conflictMarkerHits("<合法样例>", legal).length === 0, "行内引用、8 位下划线/箭头不得误报");
+// 合成 Git 仓自测：真实仓里没有冲突，所以用临时仓把「命中」「不误报」「不扫未跟踪」一次钉住。
+// 注意标记串一律用 repeat 拼接，不能在本文件里写出列首字面量（本文件自己也在扫描范围内）。
+// fixture 的 git 操作只碰临时仓的 index（init/add/update-index），不 commit：不依赖用户 hook、签名或身份配置。
+check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/unit，setext·行内·8 位·非普通文件与未跟踪不误报）", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-conflict-selftest-"));
+	try {
+		const write = (file, lines) => {
+			const abs = join(dir, file);
+			mkdirSync(dirname(abs), { recursive: true });
+			writeFileSync(abs, lines.join("\n"));
+		};
+		const git = (...args) =>
+			execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe", env: sanitizedGitEnv() });
+		const mark = (char) => char.repeat(7);
+		const block = (label) => [
+			`${mark("<")} ${label}`,
+			"冲突内容",
+			mark("="),
+			`${mark(">")} other`,
+		];
+		const conflictedFiles = [
+			".github/workflows/ci.yml",
+			"package.json",
+			"scripts/unit/fixture.mjs",
+		];
+		for (const file of conflictedFiles) write(file, block("HEAD"));
+		// 合法字面量：setext 下划线、行内引用、8 位标记串。
+		write("docs/guide.md", [
+			"标题",
+			mark("="),
+			"正文",
+			`正文 ${mark("<")} 只是引用`,
+			"=".repeat(8),
+			`${"<".repeat(8)} 更长`,
+		]);
+		// 二进制：含 NUL 字节，跳过后解析不崩、也不假报。
+		write("assets/blob.bin", ["\u0000" + mark("<") + " HEAD", "\u0000" + mark(">") + " other"]);
+		// 未跟踪：同样带冲突块，但没进索引，不在扫描范围内。
+		write("untracked.md", block("HEAD"));
+		git("init", "-q");
+		git("add", ...conflictedFiles, "docs/guide.md", "assets/blob.bin");
+		// 非普通文件：符号链接（指向仓内合法文件，跟读就会假报）与子模块 gitlink（工作树里没有实体目录）：
+		// 两者都必须在扫描时跳过而不是崩或误报。
+		const symlinkFiles = [];
+		if (process.platform !== "win32") {
+			symlinkSync("scripts/unit/fixture.mjs", join(dir, "link.md"));
+			git("add", "link.md");
+			symlinkFiles.push("link.md");
+		}
+		git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},vendor/sub`);
+
+		// 判据自测（必须如实）：起/收标记行首即报，只有 `=======` 分隔限块内。
+		assert(
+			conflictMarkerHits("<孤立起>", [`${mark("<")} HEAD`, "正文"].join("\n")).length === 1,
+			"孤立起标记（无分隔/无收）必须命中",
+		);
+		assert(
+			conflictMarkerHits("<孤立收>", ["正文", `${mark(">")} other`].join("\n")).length === 1,
+			"孤立收标记必须命中",
+		);
+		assert(
+			conflictMarkerHits("<孤立分隔>", ["标题", mark("="), "正文"].join("\n")).length === 0,
+			"块外的 `=======`（setext）不得误报",
+		);
+		assert(
+			conflictMarkerHits("<完整块>", block("HEAD").join("\n")).length === 3,
+			"完整冲突块必须给出行号 3 条（起·隔·收）",
+		);
+
+		// 前台环境变量隔离：伪造 GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE 指向真实仓，
+		// 扫描必须仍只看临时仓（否则 `git ls-files` 会把真仓 197 个文件当扫描对象）。
+		const savedEnv = {};
+		try {
+			for (const [key, value] of Object.entries({
+				GIT_DIR: join(root, ".git"),
+				GIT_WORK_TREE: root,
+				GIT_INDEX_FILE: join(root, ".git", "index"),
+			})) {
+				savedEnv[key] = process.env[key];
+				process.env[key] = value;
+			}
+			const targets = conflictScanTargets(dir);
+			assert(
+				conflictedFiles.every((file) => targets.includes(file)),
+				`自测前置：三处冲突文件必须在索引里：${targets.join(",")}`,
+			);
+			assert(!targets.includes("README.md"), `伪造 GIT_DIR 时不得扫到真实仓：${targets.join(",")}`);
+			assert(!targets.includes("untracked.md"), "未跟踪文件不得进扫描范围");
+			assert(
+				(targets.includes("vendor/sub") && (symlinkFiles.length === 0 || targets.includes("link.md"))),
+				`自测前置：非普通文件必须已进索引：${targets.join(",")}`,
+			);
+			const hits = scanConflictMarkers(dir);
+			const hitFiles = [...new Set(hits.map((hit) => hit.slice(0, hit.lastIndexOf(":"))))].sort();
+			assert(
+				JSON.stringify(hitFiles) === JSON.stringify([...conflictedFiles].sort()),
+				`自测：必须且只命中 workflow/config/unit 三处：${JSON.stringify(hitFiles)}`,
+			);
+			assert(
+				hits.length === conflictedFiles.length * 3,
+				`自测：每处冲突块要给出行号 3 条（起·隔·收）：${JSON.stringify(hits)}`,
+			);
+			assert(
+				!hits.some(
+					(hit) =>
+						hit.startsWith("docs/guide.md") ||
+						hit.startsWith("assets/") ||
+						hit.startsWith("untracked") ||
+						hit.startsWith("vendor/") ||
+						symlinkFiles.some((file) => hit.startsWith(file)),
+				),
+				`自测：setext/行内/8 位/二进制/非普通文件/未跟踪不得误报：${JSON.stringify(hits)}`,
+			);
+		} finally {
+			for (const [key, value] of Object.entries(savedEnv)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 if (verbose || failed > 0) console.log();

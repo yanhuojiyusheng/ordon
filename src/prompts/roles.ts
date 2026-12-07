@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, renameSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { replaceFileAtomic } from "../project/atomic-file.js";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
 import type { Member, Role, Team } from "../team/types.js";
@@ -51,12 +52,11 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
 	if (RESERVED_ROLE_PROMPT_NAMES.has(name.trim().toLowerCase())) {
 		throw new Error(`拒绝写入保留角色提示词文件：${name}`);
 	}
-	mkdirSync(paths.agents, { recursive: true });
 	const file = agentFile(paths, name);
 	// 同目录临时文件 + rename：读者（每轮提示词拼装）不会读到写了一半的文件。
+	// 临时文件由 helper 独占创建并拥有，rename 失败时只清掉本次这份；沿用旧文件权限。
 	const tmp = `${file}.${process.pid}.tmp`;
-	writeTempFileKeepingMode(tmp, file, `${persona.trim()}\n`);
-	renameSync(tmp, file);
+	replaceFileAtomic(tmp, file, (tmpPath) => writeTempFileKeepingMode(tmpPath, file, `${persona.trim()}\n`));
 	return file;
 }
 

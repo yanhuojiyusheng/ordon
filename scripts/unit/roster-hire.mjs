@@ -1356,3 +1356,33 @@ await check("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文件与原始错误都保留", async () => {
+	const { join } = await import("node:path");
+	const { mkdirSync, readdirSync, rmSync, statSync } = await import("node:fs");
+	const { writeCloneSeedSessionFile } = await load("workflow/clone-seed.js");
+	const { dir } = freshProject("clone-seed-atomic-tmp");
+	const knowledge = { empty: false, seedText: "克隆种子正文", readCount: 2, conclusionCount: 1, estimatedTokens: 8 };
+	const meta = { sourceName: "w1", sourceRole: "worker", targetRole: "worker" };
+	try {
+		const file = join(dir, "clone-seed.jsonl");
+		writeCloneSeedSessionFile(file, dir, undefined, knowledge, meta);
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			writeCloneSeedSessionFile(file, dir, undefined, knowledge, meta);
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写会话文件必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(dir).some((name) => name.endsWith(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(dir))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -1,5 +1,6 @@
 import {
 	chmodSync,
+	mkdirSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
@@ -84,6 +85,42 @@ await check("黑板：chmod 失败不能让已成功的写入变失败（需非 
 		writeTempFileKeepingMode(devTmp, paths.board, "ignored");
 		assert(readBoard(paths) === "旧黑板\n", "chmod 失败不该改动目标黑板");
 		rmSync(devTmp, { force: true });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 写失败（rename 被目录占位、权限不足等）不能把 `*.tmp` 留在目录里：
+// 每重试一次就多一份，且全仓没有任何清扫点。主黑板与部门看板必须同口径。
+await check("黑板：写盘失败（rename 失败）不残留 *.tmp", async () => {
+	const { writeDepartmentBoard } = await load("team/team.js");
+	const { dir, paths } = freshProject("board-tmp-cleanup");
+	const fails = (fn, message) => {
+		let threw = false;
+		try {
+			fn();
+		} catch {
+			threw = true;
+		}
+		assert(threw, message);
+	};
+	try {
+		// 目标位置先占成目录：临时文件能写成功，但 rename 文件换目录必失败。
+		rmSync(paths.board, { force: true });
+		mkdirSync(paths.board, { recursive: true });
+		fails(() => writeBoard(paths, "永远写不进去\n"), "主黑板目标被目录占住时写入必须失败");
+		assert(
+			readdirSync(paths.root).every((name) => !name.endsWith(".tmp")),
+			`主黑板 rename 失败不得残留临时文件：${JSON.stringify(readdirSync(paths.root))}`,
+		);
+		const deptFile = `${paths.boards}/qa.md`;
+		rmSync(deptFile, { force: true });
+		mkdirSync(deptFile, { recursive: true });
+		fails(() => writeDepartmentBoard(paths, "qa", "永远写不进去\n"), "部门看板目标被目录占住时写入必须失败");
+		assert(
+			readdirSync(paths.boards).every((name) => !name.endsWith(".tmp")),
+			`部门看板 rename 失败不得残留临时文件：${JSON.stringify(readdirSync(paths.boards))}`,
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -1992,6 +2029,33 @@ await check("部门看板解散与召回：有成员解散存档并随整部门�
 		} finally {
 			rt.stop();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("suspend：部门快照 rename 失败只清理本次 tmp，旧目标与原始错误都保留", async () => {
+	const { saveDepartmentBoardSnapshot, departmentBoardSnapshotFile } = await load("workflow/suspend.js");
+	const { dir, paths } = freshProject("suspend-snapshot-tmp");
+	try {
+		// 先正常写一份拿到真实路径，再把目标换成目录：rename 文件→目录必失败，故障可重复。
+		const file = saveDepartmentBoardSnapshot(paths, "qa", "旧快照", 1000);
+		assert(readFileSync(file, "utf8").includes("旧快照"), "前置：快照应已落盘");
+		assert(file === departmentBoardSnapshotFile(paths, "qa"), "前置：落盘路径应是登记的归档路径");
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			saveDepartmentBoardSnapshot(paths, "qa", "新快照", 2000);
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写入必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(paths.archive).some((name) => name.endsWith(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(paths.archive))}`,
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -308,7 +308,15 @@ export class StewardRuntime {
 		this.config = loaded.config;
 		this.configNotice = loaded.globalError;
 		this.defaultModel = options.defaultModel;
-		ensureDirs(this.paths);
+		// 目录降级（status/reports 被占成普通文件等）不是致命错误：按条交给前台告警，
+		// 否则启动看起来正常、功能却静默缺席。回调自己抛错也要逐条隔离，绝不能挡住构造。
+		for (const warning of ensureDirs(this.paths)) {
+			try {
+				this.options.onWarning?.(warning);
+			} catch {
+				// 告警回调坏了只丢这条提示，启动继续。
+			}
+		}
 		this.team = loadTeam(this.paths);
 		if (migrateDirect(this.team)) alignDepartments(this.team);
 		this.teamStatKey = fileStatKey(this.paths.team);
@@ -2289,6 +2297,8 @@ export class StewardRuntime {
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
 		const member = this.team.members[name];
 		if (!member) return null;
+		// 账本读坏状态必须每轮从盘上刷新：成员块的任务区也要显式标注「读不到」，修复后立刻退回正常块。
+		this.tasks.reloadAssignedTasks();
 		const dept = departmentOf(member);
 		let board: string;
 		let boardPath: string;
@@ -2325,7 +2335,7 @@ export class StewardRuntime {
 			const live = this.assignedTasks.get(parentTaskId);
 			if (live) {
 				const parentTitle = deriveTaskTitle(live.title, live.text);
-				const parentTaskFile = live.taskFile && existsSync(live.taskFile) ? live.taskFile : undefined;
+				const parentTaskFile = taskBodyHint(this.paths, live.taskId, live.text);
 				return {
 					...(parentTitle ? { parentTitle } : {}),
 					...(parentTaskFile ? { parentTaskFile } : {}),
@@ -2373,6 +2383,8 @@ export class StewardRuntime {
 			facts: factsText,
 			tasks,
 			reanchor,
+			tasksReadFault: this.taskStore.readFault !== undefined,
+			ledgerLoadedOnce: this.taskStore.hasLoadedLedger,
 		});
 		return {
 			state: built.state,
@@ -2492,9 +2504,16 @@ export class StewardRuntime {
 	private resumableDiskTasks(): ReloadTask[] {
 		const { sessionId } = this.options;
 		if (!sessionId) return [];
-		return readTasks(this.paths).filter(
-			(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
-		);
+		// 账本损坏时按「没有待恢复任务」降级：状态提示与 `/steward resume` 都不该被一条
+		// 坏 JSON 抛断，账本本身仍原样不动，读坏继续由 get_task/状态块显式报错。
+		try {
+			return readTasks(this.paths).filter(
+				(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
+			);
+		} catch (error) {
+			this.options.onWarning?.(`任务账本不可读，暂按无待恢复任务处理：${(error as Error).message}`);
+			return [];
+		}
 	}
 
 	snapshotReloadTasks(): ReloadTask[] {
@@ -2591,7 +2610,7 @@ export class StewardRuntime {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
+		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string } = {},
 	): Promise<{ ok: boolean; message: string }> {
 		const targetDir = action === "merge" ? options.targetDir : undefined;
 		const strategy = action === "merge" ? options.strategy : undefined;
@@ -2621,6 +2640,7 @@ export class StewardRuntime {
 				...(targetDir ? { targetDir } : {}),
 				...(strategy ? { strategy } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
+				...(options.requester ? { requester: options.requester } : {}),
 				isMemberActive,
 				shouldRebind: (member, record) => {
 					try {
@@ -3299,6 +3319,8 @@ export class StewardRuntime {
 
 	stewardState(): StewardState | undefined {
 		this.tasks.reloadAssignedTasks();
+		const tasksReadFault = this.taskStore.readFault !== undefined;
+		const ledgerLoadedOnce = this.taskStore.hasLoadedLedger;
 		const pendingReview = new Map<string, string[]>();
 		for (const rec of this.assignedTasks.values()) {
 			if (rec.target === "boss" || rec.state !== "pending_review") continue;
@@ -3322,6 +3344,8 @@ export class StewardRuntime {
 			paths: this.paths,
 			board: this.readBoard(),
 			bossTasks,
+			tasksReadFault,
+			ledgerLoadedOnce,
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
 			pendingReview,
 			lastRequest: this.lastRequest,

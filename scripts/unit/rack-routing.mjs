@@ -1114,6 +1114,133 @@ await check("rack-routing：abort 抛错必须先复位 busy，失败后重连�
 });
 
 
+await check("rack-routing：忙成员剩的回合 >60s 时交接不报假失败、落盘恰一次；真卡死仍按 900s 报错", async () => {
+	// 缺陷现场：`receiveHandover` 先 `waitForIdle()` 再写盘才回 ack，宿主却只给 60s；成员忙且剩 >60s
+	// 时交接被误判超时，随后消息照常落盘，交接簿以为没送到而重复投递。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-handover-budget-"));
+	markManagedTempDir(dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const sessionFile = join(dir, "sessions", "w1.jsonl");
+	const markerCount = (deliveryId) => {
+		if (!existsSync(sessionFile)) return 0;
+		return (readFileSync(sessionFile, "utf8").match(new RegExp(`\\[steward-handover ${deliveryId}\\]`, "g")) ?? []).length;
+	};
+	// 模型桩：默认闸住不回，`release()` 后才结束回合，用虚拟时钟把它当作「剩 >60s 的慢回合」。
+	let holding = true;
+	let waiters = [];
+	const requests = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		const content = body.messages.at(-1)?.content;
+		requests.push(typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n"));
+		if (holding) await new Promise((resolve) => waiters.push(resolve));
+		const frame = (data, finishReason) => `data: ${JSON.stringify({ id: "handover-probe", object: "chat.completion.chunk", model: "handover-probe", choices: [{ index: 0, delta: data, finish_reason: finishReason }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", content: "回合完成" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+	});
+	const release = () => {
+		holding = false;
+		const queued = waiters;
+		waiters = [];
+		for (const fn of queued) fn();
+	};
+	const workdir = join(dir, "wt-1");
+	mkdirSync(workdir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: { stub: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "gated", reasoning: false }] } },
+		}));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", sessionFile);
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/gated", thinkingLevel: "low" });
+		await pool.setMemberDir("w1", workdir);
+		const rack = await pool.ensureMember("w1");
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "handover-slow-1" }, 10_000);
+		assert(ack.queued === true, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`);
+		assert(await until(() => requests.length === 1, 10_000), "模型桩必须已收到首个回合请求（成员处于 busy）");
+		// 可控时钟：只记录 RPC 计时器；虚拟推进 61 秒即等价于「剩的回合 >60s 还没结束」。
+		const timers = [];
+		globalThis.setTimeout = (fn, ms, ...args) => {
+			const timer = { fn, ms, args, cleared: false, unref: () => timer, hasRef: () => false, _idleTimeout: ms };
+			timers.push(timer);
+			return timer;
+		};
+		globalThis.clearTimeout = (timer) => {
+			if (timer && typeof timer === "object") timer.cleared = true;
+			else realClearTimeout(timer);
+		};
+		const tick = () => new Promise((resolve) => setImmediate(resolve));
+		const advance = (ms) => {
+			for (const timer of timers) {
+				if (timer.cleared || timer.ms > ms) continue;
+				timer.cleared = true;
+				timer.fn(...timer.args);
+			}
+		};
+		const waitForHandoverTimer = async () => {
+			for (let i = 0; i < 200; i += 1) {
+				const entry = [...rack.pending.values()].find((pending) => (pending.timer?.ms ?? pending.timer?._idleTimeout) === 900_000);
+				if (entry) return entry;
+				await tick();
+			}
+			return undefined;
+		};
+
+		let outcome;
+		const first = pool.insert("w1", "交接正文一", "slow-d1");
+		first.then(() => { outcome = "resolved"; }, (error) => { outcome = `rejected:${error.message}`; });
+		assert(await waitForHandoverTimer(), "交接必须挂上单列的写盘预算计时器");
+		advance(61_000);
+		await tick();
+		assert(outcome === undefined, `忙成员剩的回合 >60s 时交接不得报假失败：${outcome}`);
+		release();
+		assert((await first) === "", "交接写完盘后 ack 应正常返回");
+		assert(outcome === "resolved", "交接 ack 必须正常结算");
+		assert(markerCount("slow-d1") === 1, `慢回合交接必须恰好落盘一次，实际 ${markerCount("slow-d1")} 条`);
+
+		// <60s 空闲路径照常：成员已空闲，交接应很快落盘且仍恰一次。
+		assert((await pool.insert("w1", "交接正文二", "slow-d2")) === "", "空闲交接应正常回执");
+		assert(markerCount("slow-d2") === 1, `空闲交接必须恰好落盘一次，实际 ${markerCount("slow-d2")} 条`);
+
+		// 真卡死：再闸住一个回合，虚拟跑满 900s 后交接必须按时报错且回执点名入口与上限。
+		holding = true;
+		const before = requests.length;
+		const ack2 = await rack.send({ type: "prompt", name: "w1", text: "长任务二", promptId: "handover-slow-2" }, 10_000);
+		assert(ack2.queued === true, `第二次派活也应立刻回执：${JSON.stringify(ack2)}`);
+		for (let i = 0; i < 200 && requests.length === before; i += 1) await tick();
+		assert(requests.length > before, "第二次回合必须已打到模型桩");
+		const stuck = pool.insert("w1", "交接正文三", "slow-d3");
+		stuck.catch(() => undefined);
+		assert(await waitForHandoverTimer(), "卡死交接也必须挂上写盘预算计时器");
+		advance(900_000);
+		const stuckError = await stuck.catch((error) => error);
+		assert(stuckError instanceof Error, `真卡死时交接必须按时超时：${stuckError}`);
+		assert(stuckError.message.includes("timeout on sendPrompt(handover)"), `超时回执要点名入口：${stuckError.message}`);
+		assert(stuckError.message.includes("after 900s"), `超时回执要写明当前上限：${stuckError.message}`);
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		release();
+		await pool.abort("w1").catch(() => undefined);
+		// 必须等子进程真的退出再删临时目录（`shutdown()` 只是发起关闭）。
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
 // P3：会话入口 RPC 不再共用 900s 默认时限，超时回执要说清入口与当前上限；RPC 超时计时器不得挂住进程退出。
 /** 假子进程：只读 stdin、永不回帧，收到 `shutdown` 字样才退。 */
 const silentEntry = "process.stdin.setEncoding('utf8');\nprocess.stdin.on('data', (chunk) => { if (chunk.includes('shutdown')) process.exit(0); });\nprocess.stdin.resume();\n";
@@ -1158,14 +1285,92 @@ await check("rack-routing：setDir/updateBinding/spawn 各自收紧时限，超�
 	}
 });
 
-await check("rack-routing：sendPrompt 投递超时回执点名 sendPrompt(prompt) 并写明当前上限", async () => {
+await check("rack-routing：sendPrompt 投递超时回执点名入口并写明当前上限", async () => {
 	const { rack, dir } = await silentRack("prompt-timeout");
 	try {
-		const error = await rack.send({ type: "hello" }, 1200, "sendPrompt(prompt)").catch((err) => err);
+		const error = await rack.send({ type: "hello" }, 1200, "sendPrompt(prompt result)").catch((err) => err);
 		assert(error instanceof Error, `假子进程不回帧时必须超时：${error}`);
-		assert(error.message.includes("timeout on sendPrompt(prompt)"), `回执要点名入口：${error.message}`);
+		assert(error.message.includes("timeout on sendPrompt(prompt result)"), `回执要点名入口：${error.message}`);
 		assert(error.message.includes("(limit 1200ms)"), `回执要写明当前上限：${error.message}`);
 	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：普通 prompt 保留结果预算，insert 仍短预算，交接等写盘凭证单列长预算", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-budget-"));
+	markManagedTempDir(dir);
+	const { RackPool } = hostModule;
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+	const seen = [];
+	// 只截投递参数，不真发帧：三条入口的时限与 label 都定死在 send 入参上。
+	pool.ensureMember = async () => ({
+		send: (cmd, timeoutMs, timeoutLabel) => {
+			seen.push({ type: cmd.type, timeoutMs, timeoutLabel });
+			return Promise.resolve({ text: `${cmd.type}-ok` });
+		},
+	});
+	try {
+		assert((await pool.prompt("m", "等结果")) === "prompt-ok", "普通 prompt 应取回整轮正文");
+		assert((await pool.insert("m", "插队", undefined)) === "prompt-ok", "insert 应取回投递确认回执");
+		assert((await pool.insert("m", "交接", "d1")) === "handover-ok", "交接应取回 ack");
+		const result = seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(prompt result)");
+		assert(result, `普通 prompt 必须带结果预算 label：${JSON.stringify(seen)}`);
+		assert(result.timeoutMs === 900_000, `普通 prompt 结果预算必须保留 900s：${result.timeoutMs}`);
+		const insert = seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(insert)");
+		assert(insert, `insert 必须带投递确认 label：${JSON.stringify(seen)}`);
+		assert(insert.timeoutMs === 60_000, `insert 投递确认必须仍是 60s：${insert.timeoutMs}`);
+		const handover = seen.find((entry) => entry.type === "handover");
+		assert(handover?.timeoutLabel === "sendPrompt(handover)", `交接必须带写盘凭证 label：${JSON.stringify(handover)}`);
+		// 交接 ack 要等成员空闲后真正落盘，忙成员剩的回合可能 >60s：60s 会把合法交接误判成假失败。
+		assert(handover.timeoutMs === 900_000, `交接写盘预算必须与 insertAndWait/settled 的 900s 同量级：${handover.timeoutMs}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：普通 prompt 虚拟跑过 90 秒仍取到整轮结果", async () => {
+	const { rack, dir } = await silentRack("prompt-long-turn");
+	const { RackPool } = hostModule;
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+	pool.ensureMember = async () => rack;
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const timers = [];
+	try {
+		// 可控时钟：只记录 RPC 计时器，不随真实时间推进；用“距上次调用过了 90s”的虚拟额度验预算。
+		globalThis.setTimeout = (fn, ms, ...args) => {
+			const timer = { fn, ms, args, cleared: false, unref: () => timer, hasRef: () => false, _idleTimeout: ms };
+			timers.push(timer);
+			return timer;
+		};
+		globalThis.clearTimeout = (timer) => {
+			if (timer && typeof timer === "object") timer.cleared = true;
+			else realClearTimeout(timer);
+		};
+		const promise = pool.prompt("m", "长回合");
+		// 红证（旧码 60s 预算）时这条会拒；先接住，免得 shutdown 时冒成 unhandled rejection 掩盖断言。
+		promise.catch(() => undefined);
+		// ensure() 在 send 的微任务里才拉起子进程：先让投递真正挂上 RPC，再查计时器。
+		for (let tick = 0; tick < 20 && rack.pending.size === 0; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+		const prompt = [...rack.pending.entries()].find(([, pending]) => pending.timer?.ms === 900_000 || pending.timer?._idleTimeout === 900_000);
+		assert(prompt, `普通 prompt 必须挂起 900s 结果计时器：${JSON.stringify([...rack.pending.values()].map((p) => p.timer?.ms ?? p.timer?._idleTimeout))}`);
+		assert((prompt[1].timer.ms ?? prompt[1].timer._idleTimeout) > 90_000, "普通 prompt 不能被 60s 投递预算盯上：虚拟 90 秒内不得到期");
+		// 虚拟时钟不随真实时间走：让计时器记录的时间额度跑过 90 秒再补一帧答复。
+		const elapsedVirtual = 90_000;
+		for (const timer of timers) {
+			if (timer.cleared || timer.ms > elapsedVirtual) continue;
+			// 只结算本轮 prompt 的计时器；同一次 send 里的 spawn RPC 计时器不动，避免把 spawn 提前判超时。
+			if (timer.ms !== (prompt[1].timer.ms ?? prompt[1].timer._idleTimeout)) continue;
+			timer.fn(...timer.args);
+		}
+		assert(rack.pending.has(prompt[0]), "虚拟跑过 90 秒后普通 prompt 的 RPC 不能被判超时");
+		rack.handleLine(JSON.stringify({ type: "reply", id: prompt[0], ok: true, data: { text: "迟到但有效" } }));
+		assert((await promise) === "迟到但有效", `长回合结果应原样取回：${await promise}`);
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}

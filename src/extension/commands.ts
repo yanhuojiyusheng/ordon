@@ -944,6 +944,10 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		}
 		// 有安全入口时统一走它（预检通过后才释放部门主分支的驻留部长，失败自动重绑）；旧桩退回同步实现。
 		const mergeOpts = {
+			// CLI 是前台操作者，没有可用成员身份：`runtime.focus` 只是界面焦点，既可能是任意成员、也可能
+			// 被切走，拿它当 requester 等于让任何人借焦点拿到「部长自合并」豁免。此处不传 requester，
+			// 目标部门树的驻留判据按失败关闭处理；只有 runtime-delivery 的 member RPC（已验证代次、
+			// 且成员会话同步等待回执）才可传本人身份豁免。
 			...(strategy ? { strategy } : {}),
 			...(message ? { message } : {}),
 		};

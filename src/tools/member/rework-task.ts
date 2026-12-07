@@ -18,7 +18,7 @@ export function createMemberReworkTaskTool(generation: number, emit: EmitMemberE
 		label: "Rework Task",
 		exposure: "model-only",
 		description:
-			`显式打回你自己派出的任务返工：将待验收工单重新激活为 active、持久化最新返工要求至对方 [TASKS]、重挂原隔离 worktree 并入队执行（限 ${REWORK_MAX_CHARS} 字内）。若仅需在验收前核实事实而不重跑，请用 talk；若需求契约变化请用 update_task。`,
+			`显式打回你自己派出的任务返工：将待验收工单重新激活、持久化最新返工要求至对方 [TASKS]、重挂原隔离 worktree 并入队执行（限 ${REWORK_MAX_CHARS} 字内）。对方空闲时立即重激活为 active；同一成员已有回合在跑时先落 queued 排队，轮到并切回原 worktree 后才执行。若仅需在验收前核实事实而不重跑，请用 talk；若需求契约变化请用 update_task。`,
 		promptSnippet: `打回你派出的 taskId 返工并重挂原 worktree（限 ${REWORK_MAX_CHARS} 字，持久化进对方 [TASKS]）。`,
 		parameters,
 		async execute(_id, params) {

@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { createServer } from "node:http";
 import {
 	LiveContext,
 	ROLE_TOOLS,
@@ -2767,7 +2767,7 @@ await check("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（ren
 			return { status: "done", text: "完成" };
 		};
 		rt.start();
-		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY），
+		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY/EEXIST），
 		// 而 mutateAssignedTasks 默认会吞掉这种异常并保留内存态 —— 必须靠 strict 才能 reject 到调用方。
 		const ledgerBackup = existsSync(paths.tasks) ? readFileSync(paths.tasks, "utf8") : undefined;
 		rmSync(paths.tasks, { force: true });
@@ -3101,8 +3101,9 @@ await check("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不
 });
 
 /**
- * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让 `writeFileSync` 报真 `EISDIR`。
- * （别用 chmod：`writeFileSync` + `renameSync` 会绕过权限位。）
+ * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让独占创建（`O_EXCL`）报真 `EEXIST`
+ * （旧实现的 `writeFileSync` 报 `EISDIR`）。
+ * （别用 chmod：`renameSync` 会绕过权限位。）
  */
 function injectLedgerWriteFailure(paths) {
 	const tmp = `${paths.tasks}.${process.pid}.tmp`;
@@ -3111,7 +3112,7 @@ function injectLedgerWriteFailure(paths) {
 }
 
 await check(
-	"task-model/resume-ledger-fails：真 EISDIR 时恢复不得执行、不得删快照、计数如实为 0；修好故障后重试成功且每条只跑一次",
+	"task-model/resume-ledger-fails：真写盘失败时恢复不得执行、不得删快照、计数如实为 0；修好故障后重试成功且每条只跑一次",
 	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "steward-resume-ledger-"));
 		const hold = Promise.withResolvers();
@@ -3322,7 +3323,7 @@ await check(
 			try {
 				await assertRejects(
 					() => rt.executeTask(taskId, "w1", "改 E", reportFile(paths, taskId)),
-					/EISDIR/,
+					/EEXIST|EISDIR/,
 					"账本写不进盘时 executeTask 必须 reject 真因",
 				);
 			} finally {
@@ -5197,6 +5198,8 @@ await check("task-model/rework-early-finish-metrics：首轮已记 metricStatus=
 });
 
 await check("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都指向本团队真实文件，默认与旧账本兼容", async () => {
+	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+	const { readTaskLedger, writeTaskLedger } = await load("workflow/task-store.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-statepaths-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
@@ -5314,12 +5317,130 @@ await check("task-model/state-paths：命名团队的黑板/笔记/超长正文�
 		const shortPath = taskBodyFile(namedPaths, shortRes.taskId);
 		assert(!existsSync(shortPath), "短工单不应落盘正文文件");
 		assert(!rt.assignedTasksOf("w1").find((item) => item.taskId === shortRes.taskId)?.taskFile, "短工单账本不应有 taskFile");
+		const beforeUpdateIno = statSync(writePath).ino;
 		const updated = await rt.updateTask("boss", created.taskId, { goal: `${long}补一句` });
 		assert(updated.ok, `update_task 应成功：${JSON.stringify(updated)}`);
 		assert(readFileSync(writePath, "utf8").includes("补一句"), "更新后长正文应写回同一团队目录");
+		assert(statSync(writePath).ino !== beforeUpdateIno, "更新正文必须原子替换（换 inode），不能原地半写");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "更新成功后不得残留临时文件");
 		const updatedRec = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId);
 		assert(updatedRec?.taskFile === writePath, `更新长正文后账本应仍是本团队绝对路径，实际 ${updatedRec?.taskFile}`);
 		assert(isAbsolute(updatedRec.taskFile), `账本正文路径必须是绝对路径：${updatedRec.taskFile}`);
+
+		// 注入 rename 失败：旧正文逐字节不变，修改返回失败，且可重试；不能账本成功而文件还是旧文。
+		const atomicBody = readFileSync(writePath, "utf8");
+		const fsDefault = (await import("node:fs")).default;
+		const { syncBuiltinESMExports } = await import("node:module");
+		const originalRename = fsDefault.renameSync;
+		let injected = false;
+		fsDefault.renameSync = (from, to) => {
+			if (String(to) === writePath) {
+				injected = true;
+				throw new Error("injected taskFile rename failure");
+			}
+			return originalRename(from, to);
+		};
+		syncBuiltinESMExports();
+		let failed;
+		try {
+			failed = await rt.updateTask("boss", created.taskId, { goal: `${long}失败注入` });
+		} finally {
+			fsDefault.renameSync = originalRename;
+			syncBuiltinESMExports();
+		}
+		assert(injected && failed.ok === false, `taskFile 原子替换失败必须让 update_task 失败：${JSON.stringify(failed)}`);
+		assert(readFileSync(writePath, "utf8") === atomicBody, "原子替换失败必须保留旧正文逐字节不变");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "原子替换失败后不得残留临时文件");
+		const retried = await rt.updateTask("boss", created.taskId, { goal: `${long}重试成功` });
+		assert(retried.ok && readFileSync(writePath, "utf8").includes("重试成功"), "故障恢复后更新应可重试");
+
+		// 账本提交失败：正文与账本必须一起留在旧版本，回执不得成功；补偿仍在同一把锁内。
+		const breakLedger = () => {
+			const tmp = `${rt.paths.tasks}.${process.pid}.tmp`;
+			rmSync(tmp, { recursive: true, force: true });
+			mkdirSync(tmp, { recursive: true });
+			return () => rmSync(tmp, { recursive: true, force: true });
+		};
+		const oldBody = readFileSync(writePath, "utf8");
+		const oldText = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.text;
+		const repairLong = breakLedger();
+		const failedLong = await rt.updateTask("boss", created.taskId, { goal: `${long}账本失败长` });
+		repairLong();
+		assert(failedLong.ok === false, `账本写失败必须让 update_task 失败：${JSON.stringify(failedLong)}`);
+		assert(readFileSync(writePath, "utf8") === oldBody, "长→长账本失败必须恢复旧正文逐字节不变");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.text === oldText, "长→长账本失败必须保留旧账本正文");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "长→长账本失败后不得残留正文临时文件");
+
+		// 长→短：账本失败时旧账本仍引用旧正文，文件不能被提前 unlink；成功后旧文件清理。
+		const repairShort = breakLedger();
+		const failedShort = await rt.updateTask("boss", created.taskId, { goal: "短契约" });
+		repairShort();
+		assert(failedShort.ok === false, `长→短账本写失败必须失败：${JSON.stringify(failedShort)}`);
+		assert(readFileSync(writePath, "utf8") === oldBody, "长→短账本失败必须保留旧正文文件");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.taskFile === writePath, "长→短账本失败时旧账本必须仍指向旧正文");
+		const shortOk = await rt.updateTask("boss", created.taskId, { goal: "短契约" });
+		assert(shortOk.ok, `长→短成功路径应通过：${JSON.stringify(shortOk)}`);
+		assert(!rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.taskFile, "长→短成功后账本应删除 taskFile");
+		assert(!existsSync(writePath), "长→短成功后旧正文文件应清理");
+
+		// 原本无外置正文 → 长：账本失败不得留下偷跑的正文，成功后才可见。
+		const plain = await rt.createTask("w1", "短任务");
+		const plainPath = taskBodyFile(rt.paths, plain.taskId);
+		assert(!existsSync(plainPath), "前置：短任务不应有外置正文");
+		const repairPlain = breakLedger();
+		const failedPlainLong = await rt.updateTask("boss", plain.taskId, { goal: `${long}无正文账本失败` });
+		repairPlain();
+		assert(failedPlainLong.ok === false, `无正文→长账本写失败必须失败：${JSON.stringify(failedPlainLong)}`);
+		assert(!existsSync(plainPath), "无正文→长账本失败不得留下新正文");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === plain.taskId)?.text === "短任务", "无正文→长账本失败必须保留短账本正文");
+		const plainLongOk = await rt.updateTask("boss", plain.taskId, { goal: `${long}无正文成功` });
+		assert(plainLongOk.ok && existsSync(plainPath), "无正文→长账本成功后正文应可见");
+
+		// 账本是权威：正文文件被留成旧/错版本时，read 指路回退 get_task，不让成员按错文件取契约。
+		const ledgerContract = rt.assignedTasksOf("w1").find((item) => item.taskId === plain.taskId)?.text;
+		writeFileSync(plainPath, "过期正文\n", "utf8");
+		assert(taskBodyHint(rt.paths, plain.taskId, ledgerContract) === undefined, "正文与账本不一致时必须撤销 read 指路");
+
+		// 直属父任务指路：前台与 rack 共用同一契约——本团队派生路径且正文与账本一致；
+		// 旧账本里跨团队的 taskFile 值一律不信。
+		const parent = await rt.createTask("w1", long, undefined, undefined, { title: "父任务指路" });
+		await rt.createTask("m_fix", "子任务", undefined, undefined, {
+			title: "子任务",
+			parentTaskId: parent.taskId,
+		});
+		const parentPath = taskBodyFile(rt.paths, parent.taskId);
+		const parentText = rt.assignedTasksOf("w1").find((item) => item.taskId === parent.taskId)?.text;
+		assert(existsSync(parentPath) && readFileSync(parentPath, "utf8") === parentText, "前置：父任务长正文应存在且与账本一致");
+		const parentState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(parentState.includes(`read ${parentPath}`), `前台父任务指路应指向本团队正文：${parentState.slice(0, 500)}`);
+		const rackParent = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(rackParent.includes(`任务文件：${parentPath}`), `rack 父任务指路应指向本团队正文：${rackParent.slice(0, 500)}`);
+
+		// 把账本 taskFile 改成默认团队的同 ID 正文（内容故意正确），再让本团队正文错配；
+		// 前台与 rack 都必须忽略旧值、且不提示错配文件。
+		const wrongParentPath = taskBodyFile(paths, parent.taskId);
+		mkdirSync(join(paths.root, "tasks"), { recursive: true });
+		writeFileSync(wrongParentPath, parentText, "utf8");
+		const parentLedger = readTaskLedger(rt.paths);
+		const parentRow = parentLedger.get(parent.taskId);
+		if (parentRow) parentRow.taskFile = wrongParentPath;
+		writeTaskLedger(rt.paths, parentLedger);
+		rt.tasks.reloadAssignedTasks(true);
+		writeFileSync(parentPath, "过期父正文\n", "utf8");
+		const mismatchState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(!mismatchState.includes(`read ${parentPath}`) && !mismatchState.includes(`read ${wrongParentPath}`),
+			`前台父正文错配时不得给任何 read 指路：${mismatchState.slice(0, 500)}`);
+		const mismatchRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(!mismatchRack.includes("任务文件："), `rack 父正文错配时不得给任务文件指路：${mismatchRack.slice(0, 500)}`);
+
+		// 恢复正常正文后，两端都只认本团队派生路径，不认账本里默认团队的旧 taskFile。
+		writeFileSync(parentPath, parentText, "utf8");
+		const restoredState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(restoredState.includes(`read ${parentPath}`) && !restoredState.includes(`read ${wrongParentPath}`),
+			`恢复后前台应指回本团队正文：${restoredState.slice(0, 500)}`);
+		const restoredRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(restoredRack.includes(`任务文件：${parentPath}`) && !restoredRack.includes(wrongParentPath),
+			`恢复后 rack 应指回本团队正文：${restoredRack.slice(0, 500)}`);
 
 		// 5) 旧 `.steward/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
 		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));
@@ -6590,21 +6711,113 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 	assert(!auto.isError && emitted.length === 2 && emitted[1].taskId === "t-own-1", `未指定且唯一活跃单仍自动绑定：${JSON.stringify(auto)}`);
 });
 /**
- * 真池覆盖只在确实有模型凭据时跑：有 auth.json 内容或任一 *_API_KEY 即视为可用。
- * 缺失时由用例显式 skip（计入汇总的「跳过」），绝不让一个环境依赖把整域拖中止。
+ * 真池覆盖的模型桩：本地 openai-completions 端点 + 隔离的 agentDir（models.json/settings.json）。
+ * 不读真实 auth.json、也不看环境里有哪些 *_API_KEY：成员 rack 子进程只认这个临时目录，
+ * 因此离线或仅有无关凭据的环境不会再假红，且不引入任何外部服务依赖。
  */
-function hasModelCredentials() {
+async function withStubModelAgentDir(fn, inject = {}) {
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	let agentDir;
+	let server;
+	let envApplied = false;
+	const requests = [];
 	try {
-		const authFile = join(getAgentDir(), "auth.json");
-		if (existsSync(authFile)) {
-			const auth = JSON.parse(readFileSync(authFile, "utf8") ?? "{}");
-			if (auth && Object.keys(auth).length > 0) return true;
+		agentDir = mkdtempSync(join(inject.agentDirParent ?? tmpdir(), "steward-stub-agent-"));
+		server = createServer((req, res) => {
+			// 只记次数（不读请求体，更不回显任何凭据），让真 rack 的投递闭环即可。
+			requests.push(req.url ?? "");
+			const frame = (delta, finish) =>
+				`data: ${JSON.stringify({
+					id: "rpc-dedupe-stub",
+					object: "chat.completion.chunk",
+					model: "rpc-dedupe-stub",
+					choices: [{ index: 0, delta, finish_reason: finish }],
+				})}\n\n`;
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			res.end(frame({ role: "assistant", content: "桩已收到" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+		});
+		await new Promise((resolve, reject) => {
+			// 监听失败要保留原始错误并让 finally 清理目录；成功后立即摘掉这个一次性监听，
+			// 不把它变成 server 上常驻的 error 处理器。
+			const onListenError = (error) => {
+				server.off("error", onListenError);
+				reject(error);
+			};
+			server.once("error", onListenError);
+			server.listen(inject.listenPort ?? 0, "127.0.0.1", () => {
+				server.off("error", onListenError);
+				resolve();
+			});
+		});
+		// 可确定的写失败注入（仅测试传入）：在对应写之前抛，验证两处失败都走同一清理路径。
+		if (inject.failWrite === "models") throw new Error("injected stub write failure: models");
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					stub: {
+						baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+						api: "openai-completions",
+						apiKey: "test",
+						models: [{ id: "rpc-dedupe-stub" }],
+					},
+				},
+			}),
+		);
+		if (inject.failWrite === "settings") throw new Error("injected stub write failure: settings");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "rpc-dedupe-stub" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		envApplied = true;
+		return await fn(agentDir, requests);
+	} finally {
+		if (envApplied) {
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 		}
-	} catch {
-		// 读不到/格式不认识就当没有，走 skip；真链路覆盖缺失要显性可见。
+		if (server) {
+			server.closeAllConnections?.();
+			// listen 失败时 server 还没打开，close 的回调会带 ERR_SERVER_NOT_RUNNING；
+			// 用回调形式等它走完，绝不让清理本身抛出而盖住原始失败。
+			await new Promise((resolve) => server.close(() => resolve()));
+		}
+		if (agentDir) rmSync(agentDir, { recursive: true, force: true });
 	}
-	return Object.keys(process.env).some((key) => key.endsWith("_API_KEY") && process.env[key] !== "");
 }
+
+// 资源取得失败也必须退出干净：监听失败、models/settings 两处写失败都要保留原错、
+// 关掉已经打开的 server、删掉临时目录并还原环境；这里用可确定的注入覆盖三条路径。
+await check("task-model/模型桩资源失败：listen 与两处写入失败均退出、无残留、环境还原", async () => {
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	// 本用例独占父目录：只检查自己创建的临时目录，异进程并行的同名前缀不会造成假红/掩盖泄漏。
+	const parentDir = mkdtempSync(join(tmpdir(), "steward-stub-resource-"));
+	const blocker = createServer(() => {});
+	await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+	const occupiedPort = blocker.address().port;
+	const failureOf = async (inject) => {
+		try {
+			await withStubModelAgentDir(async () => {}, { agentDirParent: parentDir, ...inject });
+			return null;
+		} catch (error) {
+			return error;
+		}
+	};
+	try {
+		const listenError = await failureOf({ listenPort: occupiedPort });
+		const modelsError = await failureOf({ failWrite: "models" });
+		const settingsError = await failureOf({ failWrite: "settings" });
+		assert(listenError?.code === "EADDRINUSE", `监听失败必须保留原错：${listenError?.message}`);
+		assert(modelsError?.message.includes("injected stub write failure: models"), `models.json 写失败必须保留原错：${modelsError?.message}`);
+		assert(
+			settingsError?.message.includes("injected stub write failure: settings"),
+			`settings.json 写失败必须保留原错：${settingsError?.message}`,
+		);
+	} finally {
+		await new Promise((resolve) => blocker.close(resolve));
+	}
+	assert(readdirSync(parentDir).length === 0, `失败路径不得在独占父目录里残留临时 agentDir：${readdirSync(parentDir).join(",")}`);
+	assert(process.env.PI_CODING_AGENT_DIR === saved, `失败路径必须还原 PI_CODING_AGENT_DIR：${process.env.PI_CODING_AGENT_DIR}`);
+	rmSync(parentDir, { recursive: true, force: true });
+});
 
 // 超时重试重复投递：rack 成员 RPC 的同一操作在重投后只能落盘/投递一次。三层共用同一入口
 // `handleMemberRpc`：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次；
@@ -6670,49 +6883,58 @@ await check("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不
 	}
 });
 
-// 有模型凭据时再补一遍真池覆盖：假池保证了去重判据，真池保证判据能挂到真实投递上。
-await check("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（需模型凭据）", async () => {
-	if (!hasModelCredentials()) skip("本机没有模型凭据（auth.json 为空且无 *_API_KEY），真池链路覆盖跳过");
-	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
-	const gate = Promise.withResolvers();
-	let gateOpen = false;
-	try {
-		buildSampleTeam(dir);
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} });
-		const inserted = [];
-		const realInsert = runtime.pool.insert.bind(runtime.pool);
-		runtime.pool.insert = (...args) => {
-			inserted.push(args);
-			return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
-		};
-		const flush = async () => {
-			for (let i = 0; i < 8; i += 1) await Promise.resolve();
-		};
+// 真池覆盖：成员 rack 走本地模型桩（隔离 agentDir），不依赖本机真实凭据，也不因无关 *_API_KEY 假红。
+await check("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（本地模型桩）", async () => {
+	await withStubModelAgentDir(async (_agentDir, requests) => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
+		const gate = Promise.withResolvers();
+		let gateOpen = false;
+		let runtime;
+		try {
+			buildSampleTeam(dir);
+			runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} });
+			const inserted = [];
+			const realInsert = runtime.pool.insert.bind(runtime.pool);
+			runtime.pool.insert = (...args) => {
+				inserted.push(args);
+				return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
+			};
+			const flush = async () => {
+				for (let i = 0; i < 8; i += 1) await Promise.resolve();
+			};
 
-		const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
-		const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
-		await flush();
-		const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
-		await flush();
-		assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
-		gateOpen = true;
-		gate.resolve();
-		const [first, second] = await Promise.all([talkFirst, talkSecond]);
-		assert(first.ok && second.ok, `真池两路都应以成功回执放行：${first.text} / ${second.text}`);
-		assert(second.text === first.text, `真池在途合并应回放同一回执：${first.text} / ${second.text}`);
-		assert(inserted.length === 1, `真池同形在途重试只能投递一次：${inserted.length}`);
+			const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
+			const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
+			await flush();
+			const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
+			await flush();
+			assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
+			gateOpen = true;
+			gate.resolve();
+			const [first, second] = await Promise.all([talkFirst, talkSecond]);
+			assert(first.ok && second.ok, `真池两路都应以成功回执放行：${first.text} / ${second.text}`);
+			assert(second.text === first.text, `真池在途合并应回放同一回执：${first.text} / ${second.text}`);
+			assert(inserted.length === 1, `真池同形在途重试只能投递一次：${inserted.length}`);
 
-		const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
-		assert(talkThird.ok, `真池完成后同形新请求应正常执行：${talkThird.text}`);
-		assert(inserted.length === 2, `真池完成后同形新请求必须再次投递：${inserted.length}`);
-		assert(String(inserted[1][1]).includes("换号重试只投递一次"), `真池第二次投递应带原始文本：${String(inserted[1][1])}`);
-		runtime.stopAndWait?.();
-		runtime.stop();
-	} finally {
-		gateOpen = true;
-		gate.resolve();
-		rmSync(dir, { recursive: true, force: true });
-	}
+			const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
+			assert(talkThird.ok, `真池完成后同形新请求应正常执行：${talkThird.text}`);
+			assert(inserted.length === 2, `真池完成后同形新请求必须再次投递：${inserted.length}`);
+			assert(String(inserted[1][1]).includes("换号重试只投递一次"), `真池第二次投递应带原始文本：${String(inserted[1][1])}`);
+			// 桩必须真收到模型请求，才证明覆盖走的是完整 rack 会话，而不是被内层短路。
+			// insert 只保证消息进了 rack 队列，模型回合异步启动，因此有界等一小会再断言。
+			const waitStartedAt = Date.now();
+			while (requests.length === 0 && Date.now() - waitStartedAt < 15_000) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			assert(requests.length > 0, `本地模型桩必须收到真实模型请求：${requests.length}`);
+		} finally {
+			gateOpen = true;
+			gate.resolve();
+			await runtime?.stopAndWait?.();
+			runtime?.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 await check("task-model/delegate-empty-hire：空 hire 数组不得静默退回建单", async () => {
@@ -6930,5 +7152,31 @@ await check("task-model/fire-keeps-reported-usage：report(done) 登记后未结
 		assertDoneMetric(rt, taskId, "fire");
 	} finally {
 		await dispose();
+	}
+});
+
+await check("report：笔记原子写 rename 失败只清理本次 tmp，旧笔记与原始错误都保留", async () => {
+	const { writeNoteFile } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-note-atomic-tmp-"));
+	try {
+		const file = notesFile(stewardPaths(dir), "w1");
+		writeNoteFile(file, "旧笔记");
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			writeNoteFile(file, "新笔记");
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写笔记必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(join(stewardPaths(dir).notes)).some((name) => name.endsWith(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(join(stewardPaths(dir).notes)))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

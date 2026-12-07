@@ -348,6 +348,26 @@ await check("worktree：零提交 squash 的独有历史从正常 merge 入口�
 		assert(priorNoFf.ok && !existsSync(prior.path) && priorNoFf.message.includes("worktree 与分支已清理"), `no-ff 收尾应成功：${priorNoFf.message}`);
 		const priorHistory = wt.git(dir, ["log", "--format=%s", "HEAD"]).stdout;
 		assert(priorHistory.includes("prior squash work"), "no-ff 后该分支历史必须真实进入基线");
+
+		// 6) 主分支预暂存了 `.pi/steward/*`（dirtyProjectFiles 把它们排除在「脏」之外）：
+		// squash 提交必须只收项目路径，不能把用户还没打算提交的状态文件一并卷进去。
+		const stagedState = wt.createWorktree({ root: dir, taskId: "t-squash-staged-state" });
+		writeFileSync(join(stagedState.path, "NOTES.md"), "带预暂存状态文件的 squash\n");
+		// 建完 worktree 再暂存：手工 createWorktree 会拒绝主目录脏（状态文件也不例外），
+		// 但合并前置的 dirtyProjectFiles 把 `.pi/steward/*` 排除在外——这就是缺陷的入口。
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		writeFileSync(join(dir, ".pi/steward/board.md"), "staged-only\n");
+		wt.git(dir, ["add", ".pi/steward/board.md"], false);
+		const stagedReceipt = runtime.mergeWorktree("t-squash-staged-state");
+		assert(stagedReceipt.ok, `合并本身应成功：${stagedReceipt.message}`);
+		assert(stagedReceipt.message.includes("已合并回 main（"), `真实 squash 应报新提交：${stagedReceipt.message}`);
+		const commitFiles = wt.git(dir, ["show", "--name-only", "--format=", "HEAD"]).stdout;
+		assert(commitFiles.includes("NOTES.md"), `squash 必须收进项目改动：${commitFiles}`);
+		assert(!commitFiles.includes(".pi/steward/board.md"), `squash 提交不得混入预暂存的状态文件：${commitFiles}`);
+		assert(
+			wt.git(dir, ["diff", "--cached", "--name-only"]).stdout.includes(".pi/steward/board.md"),
+			"状态文件应仍是用户自己的 staged 改动，不被 squash 提交偷走",
+		);
 	} finally {
 		runtime?.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -6000,6 +6020,127 @@ await check("departmentWorktreeId 边界：含大写防大小写碰撞，git 非
 			assert(/^dept-u-[a-f0-9]{12}$/.test(id), `${bad} 应走哈希防非法分支或前缀碰撞，实际：${id}`);
 			const branch = wt.worktreeBranch(id);
 			assert(wt.git(dir, ["check-ref-format", "--branch", branch]).ok, `生成的分支名必须合法：${branch}`);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("嵌套合并驻留保护：部长本人 RPC 自合并放行，他人驻留与 CLI focus 不获豁免，drop 判据不变", async () => {
+	const dir = freshRepo("wt-target-resident");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const dirOps = [];
+		rt.pool.setMemberDir = async (member, targetDir) => dirOps.push({ op: "set", member, targetDir });
+		rt.pool.releaseMemberDir = async (member, expectedDir) => {
+			dirOps.push({ op: "release", member, expectedDir });
+			return { confirmed: true };
+		};
+		try {
+			const dept = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(dept.ok, dept.message);
+			const deptWt = dept.record;
+			await rt.bindMemberWorktree("m1", deptWt);
+			rt.tracker.begin("m1", "t-mgr-active");
+			const makeChild = async (taskId, file) => {
+				const iso = rt.worktrees.isolateFor(taskId, "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+				assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应以部门主分支为基线：${JSON.stringify(iso)}`);
+				writeFileSync(join(iso.record.path, file), `${file}\n`, "utf8");
+				await rt.worktrees.releaseWorktree("w1");
+			};
+
+			// 1) 部长在途且驻留目标部门树，但发起人就是它本人（已验证 RPC）→ 自合并必须放行
+			await makeChild("t-nested-child", "child.txt");
+			dirOps.length = 0;
+			const selfMerge = await rt.settleWorktree("t-nested-child", "merge", { targetDir: deptWt.path, requester: "m1" });
+			assert(selfMerge.ok && readFileSync(join(deptWt.path, "child.txt"), "utf8").trim() === "child.txt", `部长在途自合并应成功：${selfMerge.message}`);
+			assert(!rt.worktreeOf("t-nested-child"), "自合并后子任务工作树应已清理");
+
+			// 1b) 真实入口：部长在途时经 member_rpc 合入下属分支，delivery 带已验证代次与本人口令
+			await makeChild("t-nested-child3", "child3.txt");
+			const replies = [];
+			rt.delivery.replyToManager = async (_actor, text) => replies.push(text);
+			await rt.delivery.handleMemberWorktree(
+				{ name: "m1", generation: 1 },
+				{ kind: "worktree", requestId: "r-self-merge", generation: 1, action: "merge", taskId: "t-nested-child3" },
+			);
+			assert(
+				replies.at(-1)?.includes("已合并回") && readFileSync(join(deptWt.path, "child3.txt"), "utf8").trim() === "child3.txt",
+				`部长在途经 delivery 自合并应成功：${replies.at(-1)}`,
+			);
+
+			// 2) CLI 前台入口：界面 focus 不得充当发起人身份（旧码把 focus 当 requester 会放过自合并）
+			await makeChild("t-nested-child2", "child2.txt");
+			const { handleWorktreeCommand } = await load("extension/commands.js");
+			const cliNotices = [];
+			const cliDeps = (focus) => ({
+				ctx: {
+					cwd: dir,
+					ui: {
+						notify: (msg, level) => cliNotices.push({ msg, level }),
+						confirm: async () => true,
+					},
+				},
+				runtime: {
+					focus,
+					worktreeList: () => rt.worktreeList(),
+					settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options ?? {}),
+					inspectWorktree: (taskId) => rt.inspectWorktree(taskId),
+				},
+			});
+			dirOps.length = 0;
+			for (const focus of ["m1", "w1"]) {
+				cliNotices.length = 0;
+				await handleWorktreeCommand(["merge", "t-nested-child2"], cliDeps(focus));
+				assert(
+					cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("拒绝合并"),
+					`CLI focus=${focus} 不得绕过驻留保护：${JSON.stringify(cliNotices.at(-1))}`,
+				);
+			}
+			assert(!existsSync(join(deptWt.path, "child2.txt")), "CLI 被拒后目标部门树不得被改写");
+			assert(dirOps.length === 0, `CLI 被拒后不得释放任何驻留成员：${JSON.stringify(dirOps)}`);
+
+			// 3) 另有他人在途驻留同一目标部门树 → 发起人与驻留者不同，仍必须拒绝且不就地改写
+			await rt.bindMemberWorktree("w1", deptWt);
+			rt.tracker.begin("w1", "t-w1-active");
+			dirOps.length = 0;
+			const blockedMerge = await rt.settleWorktree("t-nested-child2", "merge", { targetDir: deptWt.path, requester: "m1" });
+			assert(
+				!blockedMerge.ok &&
+					blockedMerge.message.includes("合并目标") &&
+					blockedMerge.message.includes(deptWt.taskId) &&
+					blockedMerge.message.includes("w1") &&
+					blockedMerge.message.includes("仍在执行或等待中"),
+				`他人驻留时合入应拒绝并点名驻留者：${blockedMerge.message}`,
+			);
+			assert(!existsSync(join(deptWt.path, "child2.txt")), "被拒的嵌套合并不得就地改写他人驻留目录");
+			assert(dirOps.length === 0, `被拒合并不得释放任何驻留成员：${JSON.stringify(dirOps)}`);
+
+			// 4) 源记录侧维持原判据：drop 目标部门树（驻留成员在途）仍拒绝，不因 requester 放宽
+			const blockedDrop = await rt.settleWorktree(deptWt.taskId, "drop", { force: true, requester: "m1" });
+			assert(
+				!blockedDrop.ok && blockedDrop.message.includes("驻留成员") && blockedDrop.message.includes("仍在执行或等待中"),
+				`drop 的驻留判据不得被 requester 放宽：${blockedDrop.message}`,
+			);
+			cliNotices.length = 0;
+			await handleWorktreeCommand(["drop", deptWt.taskId, "--force"], cliDeps("m1"));
+			assert(
+				cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("驻留成员"),
+				`CLI 自身 drop 仍受原驻留约束：${JSON.stringify(cliNotices.at(-1))}`,
+			);
+			assert(rt.worktreeOf("t-nested-child2") && rt.worktreeOf(deptWt.taskId), "被拒后两棵树都应保留");
+		} finally {
+			await rt.stopAndWait();
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

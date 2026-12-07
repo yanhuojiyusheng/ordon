@@ -402,6 +402,11 @@ export class WorktreeCoordinator {
 		}
 	}
 
+	/** 驻留成员在途的统一文案：源记录与 targetDir 对应记录共用，保证 merge/drop 判据同源。 */
+	private residentHoldersNote(activeHolders: string[], verb: string): string {
+		return `驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
+	}
+
 	/**
 	 * merge / drop 的只读预检：在释放任何成员目录绑定**之前**拦下注定失败的操作，
 	 * 避免「先把在途成员踢出隔离目录、随后又因任务未完成被拒」这类白付代价的副作用。
@@ -409,29 +414,70 @@ export class WorktreeCoordinator {
 	precheckSettle(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; isMemberActive?: (member: string) => boolean } = {},
+		options: {
+			force?: boolean;
+			mainWriter?: string;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
+			isMemberActive?: (member: string) => boolean;
+			/**
+			 * 本次操作发起人的**已验证成员身份**，且仅限于「该成员会话同步等待回执」的入口
+			 * （`runtime-delivery` 的 member RPC：已核对花名册代次）。
+			 *
+			 * 目标部门树的驻留判据需要区分「发起人自合并」与「他人驻留」：部长在自己的回合里
+			 * 合入下属分支时 `isMemberActive(部长)` 必为真，若不做区分，部门主流程会被自己的
+			 * 在途态挡住。发起人确实是该目录的驻留者时，本次合并由它同步发起、它自己的会话正
+			 * 阻塞等待回执，不存在与其并发写入该目录的另一个自己，因此放行；其余驻留者仍拒绝。
+			 *
+			 * **CLI / boss 工具不得传**：前台没有可验证的成员身份，`focus` 之类的界面状态不是
+			 * actor，拿它填 requester 会让人借焦点冒充驻留部长；省略即失败关闭。
+			 */
+			requester?: string;
+		} = {},
 	): string | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
+		let resolved: ReturnType<typeof resolveMergeTarget> | undefined;
+		let targetRecord: WorktreeRecord | undefined;
 		if (action === "merge") {
 			// 策略/目标参数冲突必须在弹确认、release-dir 与其他变更之前就拒绝（与 mergeWorktree 同一判定）。
-			const resolved = resolveMergeTarget(record, {
+			resolved = resolveMergeTarget(record, {
 				...(options.targetDir ? { targetDir: options.targetDir } : {}),
 				...(options.strategy ? { strategy: options.strategy } : {}),
 			});
 			if (!resolved.ok) return resolved.reason;
 			const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 			if (writer) return writer;
+			// 嵌套合并会就地改写 targetDir 目录；目标若是受管部门工作树，必须与 drop 同一驻留判据：
+			// 驻留部长仍在执行/等待时合入会直接踩进其活目录（merge 只持 shared 锁，与驻留兼容），
+			// 所以驻留保护必须同时覆盖「源记录」和「目标记录」，不能只拦删树不拦改写。
+			targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 		}
 		if (action === "merge" || !options.force) {
 			const claim = this.executionClaimRefusal(taskId);
 			if (claim) return claim;
 		}
-		if (isDepartmentWorktree(record) && options.isMemberActive) {
-			const activeHolders = this.holdersOf(record.path).filter((member) => options.isMemberActive!(member));
-			if (activeHolders.length > 0) {
-				const verb = action === "merge" ? "合并" : "丢弃";
-				return `拒绝${verb} ${taskId}：驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
+		if (options.isMemberActive) {
+			const activeHoldersOf = (dir: string): string[] =>
+				this.holdersOf(dir).filter((member) => options.isMemberActive!(member));
+			if (isDepartmentWorktree(record)) {
+				const activeHolders = activeHoldersOf(record.path);
+				if (activeHolders.length > 0) {
+					const verb = action === "merge" ? "合并" : "丢弃";
+					return `拒绝${verb} ${taskId}：${this.residentHoldersNote(activeHolders, verb)}`;
+				}
+			}
+			if (
+				action === "merge" &&
+				targetRecord &&
+				targetRecord.taskId !== record.taskId &&
+				isDepartmentWorktree(targetRecord)
+			) {
+				// 发起人自身不是「他人驻留」：部长自合并由其同步发起且正等待回执，不会与自己并发写目录。
+				const otherHolders = activeHoldersOf(targetRecord.path).filter((member) => member !== options.requester);
+				if (otherHolders.length > 0) {
+					return `拒绝合并 ${taskId}：合并目标 ${targetRecord.taskId}（${targetRecord.path}）${this.residentHoldersNote(otherHolders, "合并")}`;
+				}
 			}
 		}
 		const dependents = this.dependentsRefusal(taskId, action === "merge" ? "合并" : "丢弃");
@@ -456,6 +502,8 @@ export class WorktreeCoordinator {
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
+			/** 操作发起人（见 `precheckSettle`）：仅用于豁免「发起人本人驻留」的目标树，不放宽他人驻留。 */
+			requester?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
 	): Promise<{ ok: boolean; message: string }> {

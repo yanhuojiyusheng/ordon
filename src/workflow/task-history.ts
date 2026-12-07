@@ -1,6 +1,7 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
+import { replaceFileAtomic } from "../project/atomic-file.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { normalizeTaskTitle } from "./brief.js";
 import { clipText } from "./report.js";
@@ -279,12 +280,32 @@ function fileEndsWithNewline(filePath: string): boolean {
 	}
 }
 
+/** 数历史文件的换行字节数（读到该上限即提前停）：压缩判定不能把整本历史解码切分。 */
+function countHistoryNewlines(filePath: string): number {
+	const fd = openSync(filePath, "r");
+	try {
+		const chunk = Buffer.allocUnsafe(64 * 1024);
+		let count = 0;
+		for (;;) {
+			const read = readSync(fd, chunk, 0, chunk.length, null);
+			if (read <= 0) return count;
+			for (let i = 0; i < read; i += 1) if (chunk[i] === 0x0a) count += 1;
+			if (count > COMPACT_THRESHOLD_LINES) return count;
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /** 超过阈值时把文件压缩到最近 `MAX_TASK_HISTORY` 条（需在调用方持有的任务历史锁内执行）。 */
 function compactTaskHistory(paths: StewardPaths): void {
 	try {
-		const content = readFileSync(paths.taskHistory, "utf8");
-		const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
-		if (lines.length <= COMPACT_THRESHOLD_LINES) return;
+		// 追加路径每次都在锁内调用本函数，所以压缩判定必须是 O(行数) 的字节扫描，不能整本 UTF-8 解码 +
+		// 切分成字符串数组：历史最多 ~3MB，旧写法单次持锁 p50 就 ~9ms，四个进程同时结单时这把短锁几乎
+		// 一直被占着，后来的追加会在 500ms 重试预算里整轮落空（被放弃的结单历史）。
+		// 换行数是非空行数的上界（空行会高估）；真正的阈值判定仍在 `compactTaskHistoryLocked()` 里按原文
+		// 精确复核，两者不一致只多触发一次锁内复核，压缩语义不变。
+		if (countHistoryNewlines(paths.taskHistory) <= COMPACT_THRESHOLD_LINES) return;
 		// 加锁顺序固定为「历史锁 → state 锁」且 state 侧用 `timeoutMs: 0` 非阻塞：
 		// 另一个前台正持有 state 锁做读改写的工单提交时，本轮压缩直接跳过（下次追加再压），
 		// 绝不排队等待，否则会与「state 锁内写账本、锁外追加历史」的路径反向等待成环。
@@ -298,18 +319,9 @@ function compactTaskHistory(paths: StewardPaths): void {
 
 /** 原子覆写历史文件并在写盘/rename 失败时清理半成品 `.tmp`，避免在 `logs/` 下遗留无主临时文件。 */
 export function replaceTaskHistoryAtomic(targetPath: string, content: string): void {
-	const tmp = `${targetPath}.${process.pid}.tmp`;
-	try {
-		writeFileSync(tmp, content, "utf8");
-		renameSync(tmp, targetPath);
-	} catch (error) {
-		try {
-			unlinkSync(tmp);
-		} catch {
-			// 半成品临时文件可能未落盘或已被清理：无需处理。
-		}
-		throw error;
-	}
+	replaceFileAtomic(`${targetPath}.${process.pid}.tmp`, targetPath, (tmpPath) => {
+		writeFileSync(tmpPath, content, "utf8");
+	});
 }
 
 /** 真正执行裁剪（调用方已同时持有任务历史锁与 state 锁）。 */
