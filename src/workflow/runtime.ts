@@ -76,7 +76,7 @@ import {
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { TaskStore } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type WaitMode, type WaitRequest } from "./wait-barrier.js";
-import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
+import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
@@ -2532,6 +2532,7 @@ export class StewardRuntime {
 			{
 				...(force ? { force } : {}),
 				...(targetDir ? { targetDir } : {}),
+				...(strategy ? { strategy } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 				isMemberActive,
 				shouldRebind: (member, record) => {
@@ -2585,7 +2586,15 @@ export class StewardRuntime {
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
 	): { ok: boolean; message: string } {
 		const record = this.worktrees.worktreeOf(taskId);
-		const mergesIntoRoot = !options?.targetDir && !record?.parentPath;
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		// 目标判定必须与实际合并同源：旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍是根目标，
+		// 默认提交名与 map.md 刷新不得被跳过；嵌套 squash 也在任何 git/目录变更前就拒绝。
+		const resolved = resolveMergeTarget(record, {
+			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
+			...(options?.strategy ? { strategy: options.strategy } : {}),
+		});
+		if (!resolved.ok) return { ok: false, message: resolved.reason };
+		const mergesIntoRoot = !resolved.plan.isNested;
 		const resolvedMessage =
 			options?.message?.trim() || (mergesIntoRoot ? this.defaultMergeCommitMessage(taskId, record) : undefined);
 		const result = this.worktrees.mergeWorktree(taskId, {

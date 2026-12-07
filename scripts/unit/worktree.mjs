@@ -5822,3 +5822,277 @@ await check("分层合并策略：内部部门主分支走三路 no-ff 保基线
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("分层合并策略：嵌套部门目标显式 squash 必须在任何 Git 变更前被拒绝并保住工作树现场", async () => {
+	const dir = freshRepo("wt-nested-squash-refusal");
+	try {
+		const paths = stewardPaths(dir);
+		const { ensureDirs } = await load("team/team.js");
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		try {
+			const deptEnsured = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(deptEnsured.ok, `应能创建研发部主分支：${deptEnsured.message}`);
+			const deptWt = deptEnsured.record;
+			const subWt = wt.createWorktree({
+				root: dir,
+				taskId: "t-sub-squash",
+				owner: "w1",
+				department: "研发部",
+				baseDir: deptWt.path,
+				parentTaskId: deptWt.taskId,
+			});
+			writeFileSync(join(subWt.path, "mod-x.ts"), "export const x = 1;\n", "utf8");
+			const subHeadBefore = wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const deptHeadBefore = wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+
+			const res = await rt.settleWorktree("t-sub-squash", "merge", { targetDir: deptWt.path, strategy: "squash" });
+			assert(!res.ok, `嵌套部门目标不支持 squash，应拒绝而不是静默降级：${res.message}`);
+			assert(
+				res.message.includes("no-ff") && res.message.includes("未改动"),
+				`拒绝信息应说明固定走 no-ff 且现场未改动：${res.message}`,
+			);
+			const subHeadAfter = wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const deptHeadAfter = wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			assert(subHeadAfter === subHeadBefore, `拒绝前不得快照提交隔离目录：${subHeadBefore} -> ${subHeadAfter}`);
+			assert(deptHeadAfter === deptHeadBefore, `拒绝时不得改动部门主分支 HEAD：${deptHeadBefore} -> ${deptHeadAfter}`);
+			assert(
+				wt.git(subWt.path, ["status", "--porcelain"]).stdout.includes("mod-x.ts"),
+				"拒绝后隔离目录的未提交改动必须原样保留",
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("分层合并策略：两级部门闲置驻留时显式 squash 在预检即拒绝，release/重绑均 0，且显式 no-ff 与根默认 squash 语义保持", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const { createWorktreeTool } = await load("tools/boss/worktree.js");
+	const dir = freshRepo("wt-nested-precheck-idle");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "e" },
+			{ name: "m2", codename: "周舟", role: "manager", department: "c" },
+		]);
+		team.departments = [
+			{ name: "e", manager: "m1", members: ["m1"] },
+			{ name: "c", parent: "e", manager: "m2", members: ["m2"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const released = [];
+		const bound = [];
+		rt.pool.setContext = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.rebindRole = async () => {};
+		rt.pool.setMemberDir = async (member, targetDir) => {
+			bound.push({ member, targetDir });
+		};
+		rt.pool.releaseMemberDir = async (member) => {
+			released.push(member);
+			return { confirmed: true };
+		};
+		try {
+			const child = rt.ensureDepartmentWorktree("c");
+			assert(child.ok, `子部门主分支应连同父部门懒建：${child.message}`);
+			const parent = rt.departmentWorktreeOf("e");
+			assert(parent && child.record.parentTaskId === parent.taskId, "子部门主分支应挂在父部门主分支下");
+			await rt.bindMemberWorktree("m1", parent);
+			await rt.bindMemberWorktree("m2", child.record);
+			assert(
+				rt.tracker.get("m1")?.state !== "running" && rt.tracker.get("m2")?.state !== "running",
+				"前置：两级部长应处于闲置驻留（无在途任务）",
+			);
+			released.length = 0;
+			bound.length = 0;
+
+			writeFileSync(join(child.record.path, "child.txt"), "child\n", "utf8");
+			const childHeadBefore = wt.git(child.record.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const bossTool = createWorktreeTool(() => rt);
+			const rejected = await bossTool.execute(
+				"b-nested-squash-idle",
+				{ action: "merge", taskId: child.record.taskId, strategy: "squash" },
+				undefined,
+				undefined,
+				{ cwd: dir },
+			);
+			assert(
+				rejected.isError && rejected.content[0].text.includes("no-ff") && rejected.content[0].text.includes("未改动"),
+				`嵌套 squash 应在只读预检拒绝：${rejected.content[0].text}`,
+			);
+			assert(
+				released.length === 0 && bound.length === 0,
+				`拒绝时 release-dir 与重绑都必须为 0：${JSON.stringify({ released, bound })}`,
+			);
+			assert(
+				existsSync(child.record.path) && rt.worktrees.boundDirOf("m2") === child.record.path,
+				"拒绝后子部门目录与闲置驻留必须原样保留",
+			);
+			assert(wt.git(child.record.path, ["rev-parse", "HEAD"]).stdout.trim() === childHeadBefore, "拒绝前不得产生快照提交");
+
+			// 显式 no-ff 仍照常合入父部门主分支（嵌套固定三路合并）
+			const merged = await bossTool.execute(
+				"b-nested-noff-idle",
+				{ action: "merge", taskId: child.record.taskId, strategy: "no-ff" },
+				undefined,
+				undefined,
+				{ cwd: dir },
+			);
+			assert(!merged.isError, `显式 no-ff 合入上级部门应成功：${merged.content[0].text}`);
+			const parentParents = wt.git(parent.path, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(
+				parentParents.length === 3 && readFileSync(join(parent.path, "child.txt"), "utf8").trim() === "child",
+				`嵌套显式 no-ff 应产出双亲提交并落地产物：${parentParents.join(",")}`,
+			);
+
+			// 根主分支默认仍为 squash 线性单提交
+			const rootBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			const rootMerged = await bossTool.execute("b-root-default-squash", { action: "merge", taskId: parent.taskId }, undefined, undefined, { cwd: dir });
+			assert(!rootMerged.isError, `根默认 squash 应成功：${rootMerged.content[0].text}`);
+			const rootParents = wt.git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(
+				rootParents.length === 2 && rootParents[1] === rootBefore,
+				`根默认 squash 必须保留单亲线性提交：${rootParents.join(",")}`,
+			);
+			assert(readFileSync(join(dir, "child.txt"), "utf8").trim() === "child", "子部门产物应随父部门合入根主分支");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("分层合并策略：runtime 入口按 canonical 目标判定——root 别名补默认提交名/map 刷新、主目录写者互斥、显式 target 生效、无效策略零写入", async () => {
+	const dir = freshRepo("wt-runtime-merge-target");
+	let rt;
+	try {
+		const paths = stewardPaths(dir);
+		const { ensureDirs } = await load("team/team.js");
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+		// map.md 骨架需要仓库里有可收集的源文件。
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n", "utf8");
+		wt.git(dir, ["add", "-A"]);
+		wt.git(dir, ["commit", "-q", "-m", "seed"]);
+
+		rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		const patchParentPath = (taskId, parentPath) => {
+			const indexFile = join(paths.root, "worktree-index", `${taskId}.json`);
+			const raw = JSON.parse(readFileSync(indexFile, "utf8"));
+			writeFileSync(indexFile, JSON.stringify({ ...raw, parentPath }, null, 2), "utf8");
+		};
+		try {
+			// 1) 旧记录 parentPath 写成根别名：canonical 后仍属根目标 → 默认 squash、默认提交名、map.md 刷新都要走到。
+			const aliasWt = wt.createWorktree({ root: dir, taskId: "t-alias-root" });
+			patchParentPath("t-alias-root", `${dir}//`);
+			// 任务标题让 runtime 的默认提交名可被区分（底层兜底只会写 `steward: <taskId>`）。
+			const history = await load("workflow/task-history.js");
+			const at = Date.now();
+			history.appendTaskHistory(paths, {
+				version: 1,
+				taskId: "t-alias-root",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "阿岩",
+				department: "研发部",
+				title: "feat: 别名根合并",
+				text: "feat: 别名根合并",
+				outcome: "done",
+				createdAt: at,
+				finishedAt: at,
+				durationMs: 0,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			});
+			writeFileSync(join(aliasWt.path, "alias-change.ts"), "export const alias = 1;\n", "utf8");
+			const rootHeadBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			const mergedRoot = rt.mergeWorktree("t-alias-root");
+			assert(mergedRoot.ok, `根别名应能正常合并：${mergedRoot.message}`);
+			const parents = wt.git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(parents.length === 2, `根别名默认策略必须是 squash 单亲提交：${parents.join(" ")}`);
+			assert(
+				wt.git(dir, ["log", "-1", "--pretty=%s"]).stdout.trim() === "feat: 别名根合并 (t-alias-root)",
+				`根别名合并必须走 runtime 默认提交名（任务标题），不得因 parentPath 非空而跳过：${wt.git(dir, ["log", "-1", "--pretty=%s"]).stdout.trim()}`,
+			);
+			assert(existsSync(join(paths.root, "map.md")), "根目标合并成功后必须刷新 map.md");
+			assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim() !== rootHeadBefore, "根主分支应前进");
+
+			// 2) 同一 canonical 判定用于主目录写者互斥：根别名不得被当成嵌套而放过并发合并。
+			const mutexWt = wt.createWorktree({ root: dir, taskId: "t-alias-mutex" });
+			patchParentPath("t-alias-mutex", `${dir}//`);
+			writeFileSync(join(mutexWt.path, "mutex-change.ts"), "export const mutex = 1;\n", "utf8");
+			const mutexHeadBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			rt.mainWriterMember = "w1";
+			const refused = rt.mergeWorktree("t-alias-mutex");
+			assert(!refused.ok && refused.message.includes("禁止并发合并"), `根别名应受主目录写者互斥约束：${refused.message}`);
+			assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim() === mutexHeadBefore, "被拒时根主分支不得前进");
+			assert(existsSync(mutexWt.path), "被拒时隔离目录必须保留");
+			rt.mainWriterMember = undefined;
+
+			// 3) 真嵌套 + 无效策略：runtime 入口在任何 git/目录变更前拒绝，零写入。
+			const deptEnsured = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(deptEnsured.ok, `应能创建部门主分支：${deptEnsured.message}`);
+			const deptWt = deptEnsured.record;
+			const subWt = wt.createWorktree({
+				root: dir,
+				taskId: "t-sub-explicit",
+				owner: "w1",
+				department: "研发部",
+				baseDir: deptWt.path,
+				parentTaskId: deptWt.taskId,
+			});
+			writeFileSync(join(subWt.path, "sub-change.ts"), "export const sub = 1;\n", "utf8");
+			const subHeadBefore = wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const deptHeadBefore = wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const invalidStrategy = rt.mergeWorktree("t-sub-explicit", { strategy: "squash" });
+			assert(!invalidStrategy.ok && invalidStrategy.message.includes("no-ff"), `嵌套 squash 应在入口即拒绝：${invalidStrategy.message}`);
+			assert(wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim() === subHeadBefore, "无效策略不得快照提交隔离目录");
+			assert(wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim() === deptHeadBefore, "无效策略不得改动部门主分支");
+
+			// 4) 显式 target 生效：合并进传入的部门目录（三路 no-ff），根主分支不动。
+			const rootBeforeExplicit = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			const explicitMerge = rt.mergeWorktree("t-sub-explicit", { targetDir: deptWt.path });
+			assert(explicitMerge.ok, `显式 target 应合入部门主分支：${explicitMerge.message}`);
+			const deptParents = wt.git(deptWt.path, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(deptParents.length === 3, `真嵌套必须三路 no-ff 保基线：${deptParents.join(" ")}`);
+			assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim() === rootBeforeExplicit, "显式 target 合并不得改动根主分支");
+
+			// 5) 无记录直接明说没有隔离 checkout，不再走旧分类兜底。
+			const missing = rt.mergeWorktree("t-no-such-worktree");
+			assert(!missing.ok && missing.message.includes("没有隔离 checkout"), `无记录应明确报错：${missing.message}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rt?.stop?.();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

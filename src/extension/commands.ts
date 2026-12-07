@@ -18,7 +18,7 @@ import type { Role } from "../team/types.js";
 import { withDialogGuard } from "../tui/dialog.js";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
-import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, removeWorktree } from "../workflow/worktree.js";
+import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
 import type { StewardCommandDeps } from "./steward.js";
 
 /** `/steward hire` 的参数用法：**唯一一份**，命令入口与参数报错共用（不要在 steward.ts 再写一遍）。 */
@@ -891,9 +891,26 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const force = action === "drop" && (dropParsed?.force ?? false);
 		const strategy = mergeParsed?.strategy;
 		const message = mergeParsed?.message;
+		// 嵌套目标（合入部门主分支）固定走三路 --no-ff；在确认与任何 Git/目录变更前就拦住不适用的 squash。
+		// 与实际 merge、boss 工具预检共用 resolveMergeTarget 的 canonical 判定，兼容旧记录 parentPath 指向根别名。
+		const mergeRecord = action === "merge" ? runtime.worktreeList().find((record) => record.taskId === taskId) : undefined;
+		const targetPlan = mergeRecord ? resolveMergeTarget(mergeRecord, strategy ? { strategy } : {}) : undefined;
+		if (targetPlan && !targetPlan.ok) {
+			ctx.ui.notify(targetPlan.reason, "warning");
+			return;
+		}
+		const nestedTarget = targetPlan?.ok === true && targetPlan.plan.isNested;
 		const verb =
 			action === "merge"
-				? `合并回登记的基线分支${strategy === "no-ff" ? "（--no-ff 保留分支合并提交）" : "（默认 squash 线性单提交）"}`
+				? `合并回登记的基线分支${
+					strategy === "no-ff"
+						? "（--no-ff 保留分支合并提交）"
+						: strategy === "squash"
+							? "（--squash 压缩为单条线性提交）"
+							: nestedTarget
+								? "（嵌套部门目标默认 --no-ff 三路合并保基线）"
+								: "（根主分支默认 squash 线性单提交）"
+				}`
 				: "丢弃（改动不要了）";
 		const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
 		if (!ok) {

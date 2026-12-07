@@ -124,9 +124,9 @@ manager 派的就回到这个 manager 的会话（头行写「汇总后上报 bo
 worker A：.pi/steward/worktrees/<任务 A>/（从当前分支切出）
 worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
   ↓ 两人各自完成后，回执带 [worktree] 路径，boss 可直接调 worktree 工具或手动命令验收
-worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, message? })  # boss 审 diff 并本地合并（根主分支默认 squash 线性单提交）、丢弃或清理失效 worktree（不主动 push）
+worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, message? })  # boss 审 diff 并本地合并（根主分支默认 squash 线性单提交，嵌套部门主分支默认 no-ff 且拒绝 squash）、丢弃或清理失效 worktree（不主动 push）
 /steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
-/steward worktree merge <taskId> [--squash|--no-ff] [-m <标题>]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，部门主分支走三路 --no-ff 保基线），成功后清理隔离现场
+/steward worktree merge <taskId> [--squash|--no-ff] [-m <标题>]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，嵌套部门主分支默认三路 --no-ff 保基线且拒绝 --squash），成功后清理隔离现场
 /steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
 /steward worktree prune             # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支，不碰脏/未合入目录
 ```
@@ -144,7 +144,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 - 预览和自动验收会跳过 `.pi/steward/`、`.pi/steward-locks/` 和旧 `.steward/`。分支历史里已经提交过这些状态时，合并会暂停并保留工作树。
 - checkout 目录另有一把锁：前台派活时持共享锁，rack 拿到目录后自己再持一份，验收或丢弃要独占。前台被杀但 rack 还在跑时，另一个前台清不掉这个目录。
 - **冲突保留现场**：`merge` 冲突时不自动回滚，worktree、临时分支与目标目录里的冲突标记都留着（三路合并识别 `MERGE_HEAD` 并提示 `git merge --abort`，根主分支 `squash` 合并识别 `.git/SQUASH_MSG` 并提示 `git reset --merge`），`merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。
-- **两层合并策略（内部三路 `--no-ff` 保基线 + 根主分支默认 `squash` 线性单提交）**：`reviewer` 只读不建隔离目录；`manager` 按需建立本部门主分支与 `worktree`（`worktree init` 或首次派隔离写自动切自上级分支），下属并行任务合入**部门主分支**（及 `worktree sync`）固定走三路 `git merge --no-ff`，确保同部门并行兄弟分支的公共祖先不断裂；最终由 boss 合入**用户根主分支**时默认采用 `strategy: "squash"`，将部门内多次合并与中间快照压缩为 **1 条带语义任务标题的单亲线性提交**（亦可传 `message` 自定义提交信息，或显式传 `strategy: "no-ff"` / `--no-ff` 保留分支拓扑）。
+- **两层合并策略（内部三路 `--no-ff` 保基线 + 根主分支默认 `squash` 线性单提交）**：`reviewer` 只读不建隔离目录；`manager` 按需建立本部门主分支与 `worktree`（`worktree init` 或首次派隔离写自动切自上级分支），下属并行任务合入**部门主分支**（及 `worktree sync`）固定走三路 `git merge --no-ff`，确保同部门并行兄弟分支的公共祖先不断裂；最终由 boss 合入**用户根主分支**时默认采用 `strategy: "squash"`，将部门内多次合并与中间快照压缩为 **1 条带语义任务标题的单亲线性提交**（亦可传 `message` 自定义提交信息，或显式传 `strategy: "no-ff"` / `--no-ff` 保留分支拓扑）。对嵌套部门目标显式传 `squash` 会在任何 Git/目录变更前拒绝并保留现场，不静默降级；目标与策略统一由 `resolveMergeTarget` 按 canonical 路径判定（旧记录 `parentPath` 指向根别名仍按根目标），CLI、boss 工具预检与实际 merge 同源，且预检先于弹确认与释放驻留目录。
 
 ## 界面
 
@@ -284,7 +284,7 @@ fire({ names: ["w1", "w2"] })
 | `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单或 Boss 自身根单（常规验收 `summary` 直接留空；归档 `Plan` 到报告）；结单或取消后提示清理失效 worktree |
 | `talk({ target, text, taskId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
-| `worktree({ action, taskId?, strategy?, message?, force? })` | 查看（`list`/`show`）、本地合并（`merge`，根主分支默认 `squash` 为单条线性提交，可传 `message` 或 `strategy: "no-ff"`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
+| `worktree({ action, taskId?, strategy?, message?, force? })` | 查看（`list`/`show`）、本地合并（`merge`，根主分支默认 `squash` 为单条线性提交，嵌套部门主分支默认 `no-ff` 且拒绝 `squash`，可传 `message`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
 | `note({ target, text, mode? })` | 写交接笔记到 `.pi/steward/notes/<name>.md`（默认 `mode: "append"` 追加，传 `"replace"` 整篇替换） |
 | `board({ content?, department? })` | 读写根看板 `.pi/steward/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
 | `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 1 小时兜底唤醒并附在途进度与步骤快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |

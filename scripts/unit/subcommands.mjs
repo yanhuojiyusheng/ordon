@@ -5,6 +5,7 @@ import {
 	readFileSync,
 	chmodSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -1570,4 +1571,81 @@ await check("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，s
 	}
 	assert(exits.length === 0, `报表命令不应调用 process.exit：${JSON.stringify(exits)}`);
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认文案区分根/嵌套默认策略", async () => {
+	const notices = [];
+	const confirms = [];
+	const settles = [];
+	// 旧记录可能把 parentPath 写成根目录的别名（重复分隔符 / 软链接）：必须与实际 merge 同源按 canonical 目标判定为根，
+	// 不得因 parentPath 非空就误当嵌套部门而拒绝合法的 --squash。
+	const aliasDir = mkdtempSync(join(tmpdir(), "st-root-alias-"));
+	const aliasPath = join(aliasDir, "repo");
+	symlinkSync(root, aliasPath);
+	const records = [
+		{ taskId: "t-sub", branch: "steward/t-sub", base: "steward/dept", path: join(tmpdir(), "wt-sub"), root, parentPath: join(tmpdir(), "dept") },
+		{ taskId: "t-root", branch: "steward/t-root", base: "main", path: join(tmpdir(), "wt-root"), root },
+		{ taskId: "t-root-alias", branch: "steward/t-root-alias", base: "main", path: join(tmpdir(), "wt-root-alias"), root, parentPath: `${root}//` },
+		{ taskId: "t-root-symlink", branch: "steward/t-root-symlink", base: "main", path: join(tmpdir(), "wt-root-symlink"), root, parentPath: aliasPath },
+	];
+	const deps = {
+		ctx: {
+			cwd: root,
+			ui: {
+				notify: (msg, level) => notices.push({ msg, level }),
+				confirm: async (title, body) => {
+					confirms.push({ title, body });
+					return true;
+				},
+			},
+		},
+		runtime: {
+			worktreeList: () => records,
+			settleWorktree: async (taskId, action, options) => {
+				settles.push({ taskId, action, options });
+				return { ok: true, message: "ok" };
+			},
+			mergeWorktree: () => ({ ok: true, message: "ok" }),
+		},
+	};
+
+	// 1) 嵌套部门目标 + 显式 --squash：必须在确认与任何合并动作之前就清楚拒绝。
+	await runStewardCommand("worktree merge t-sub --squash", deps);
+	assert(confirms.length === 0 && settles.length === 0, `嵌套 squash 不应弹确认或进入合并：${JSON.stringify({ confirms, settles })}`);
+	assert(
+		notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("未改动"),
+		`嵌套 squash 应给出清楚反馈并说明现场未改动：${JSON.stringify(notices.at(-1))}`,
+	);
+
+	// 2) 嵌套目标默认按三路 no-ff，确认文案不得再写成「默认 squash」。
+	await runStewardCommand("worktree merge t-sub", deps);
+	assert(confirms.length === 1 && settles.length === 1, `嵌套默认合并应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`);
+	assert(
+		confirms[0].body.includes("--no-ff") && !confirms[0].body.includes("默认 squash"),
+		`嵌套默认确认文案应写明 no-ff 而非 squash：${confirms[0].body}`,
+	);
+	assert(settles[0].options?.strategy === undefined && settles[0].options?.force === false, `未显式传策略时不应臆造 strategy：${JSON.stringify(settles[0].options)}`);
+
+	// 3) 根主分支默认仍为 squash 线性单提交。
+	await runStewardCommand("worktree merge t-root", deps);
+	assert(confirms.length === 2 && settles.length === 2, "根默认合并应正常进入确认与合并");
+	assert(confirms[1].body.includes("默认 squash"), `根默认确认文案应保留 squash：${confirms[1].body}`);
+
+	// 4) 根目标显式 --squash 仍然允许并标注为显式压缩。
+	await runStewardCommand("worktree merge t-root --squash", deps);
+	assert(confirms.length === 3 && settles.length === 3, "根显式 squash 应正常进入确认与合并");
+	assert(confirms[2].body.includes("--squash"), `根显式 squash 确认文案应标注用户选择：${confirms[2].body}`);
+	assert(settles[2].options?.strategy === "squash", `根显式 squash 应把 strategy 传到运行时：${JSON.stringify(settles[2].options)}`);
+
+	// 5) 旧记录 parentPath 为根别名（重复分隔符）：仍是根目标，--squash 必须放行。
+	await runStewardCommand("worktree merge t-root-alias --squash", deps);
+	assert(confirms.length === 4 && settles.length === 4, `根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`);
+	assert(confirms[3].body.includes("--squash"), `根别名确认文案应标注显式压缩：${confirms[3].body}`);
+	assert(settles[3].options?.strategy === "squash", `根别名 --squash 应传 strategy 且不按嵌套拒绝：${JSON.stringify(settles[3].options)}`);
+
+	// 6) 旧记录 parentPath 为软链接指向根：canonical 后同源，同样必须放行。
+	await runStewardCommand("worktree merge t-root-symlink --squash", deps);
+	assert(confirms.length === 5 && settles.length === 5, `软链接根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`);
+	assert(settles[4].options?.strategy === "squash", `软链接根别名 --squash 应传 strategy：${JSON.stringify(settles[4].options)}`);
+	rmSync(aliasDir, { recursive: true, force: true });
 });

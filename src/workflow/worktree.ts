@@ -1422,6 +1422,41 @@ export function pendingGitState(root: string): { kind: PendingState["kind"]; rea
 
 export type WorktreeMergeStrategy = "squash" | "no-ff";
 
+export interface MergeTargetPlan {
+	/** 规范化（真实路径）后的合并目标目录 */
+	targetDir: string;
+	/** 目标是否与登记根目录不同源（嵌套部门主分支） */
+	isNested: boolean;
+	/** 经策略约束后的实际生效策略 */
+	strategy: WorktreeMergeStrategy;
+}
+
+/**
+ * merge 目标与策略的唯一同源判定：实际合并、boss 工具/运行时预检、CLI 预检都必须走这里，
+ * 避免入口各自读 `parentPath` 或裸比较路径而得出不同结论（尤其是旧记录 parentPath 指向根别名）。
+ * 目标目录一律先 canonicalDir（消重复分隔符/软链接）再与 canonical root 比较。
+ */
+export function resolveMergeTarget(
+	record: WorktreeRecord,
+	options: { targetDir?: string; strategy?: WorktreeMergeStrategy } = {},
+): { ok: true; plan: MergeTargetPlan } | { ok: false; reason: string } {
+	const targetDir = options.targetDir
+		? canonicalDir(options.targetDir)
+		: record.parentPath
+			? canonicalDir(record.parentPath)
+			: canonicalDir(record.root);
+	const isNested = canonicalDir(targetDir) !== canonicalDir(record.root);
+	// 嵌套部门目标固定走三路 --no-ff 保基线；显式 squash 无法满足要求，必须在任何 git add/commit/merge
+	// 或目录清理之前就返回，避免「用户以为压平了、实际被静默改成 no-ff」且隔离目录已被快照提交。
+	if (isNested && options.strategy === "squash") {
+		return {
+			ok: false,
+			reason: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
+		};
+	}
+	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };
+}
+
 export function mergeWorktree(
 	record: WorktreeRecord,
 	options: {
@@ -1432,7 +1467,9 @@ export function mergeWorktree(
 		/**
 		 * 合并策略：
 		 * - 嵌套部门目标（`isNestedTarget === true`）固定使用 `"no-ff"` 三路合并，保护在途下属工作树与 `sync` 的公共祖先基线；
+		 *   显式传 `"squash"` 会在任何 Git/目录变更前被拒绝并保留现场，不会静默降级；
 		 * - 根主分支目标（`isNestedTarget === false`）默认使用 `"squash"` 生成 1 条干净的单亲线性提交（也可显式传 `"no-ff"`）。
+		 * 判定统一由 {@link resolveMergeTarget} 给出，与实际预检同源。
 		 */
 		strategy?: WorktreeMergeStrategy;
 		/** 可选提交信息（未传时按工作树类型与 `taskId` 自动生成）。 */
@@ -1458,12 +1495,13 @@ export function mergeWorktree(
 	ignoredOk?: boolean;
 } {
 	if (!record.base) return { ok: false, reason: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。" };
-	const targetDir = options.targetDir
-		? canonicalDir(options.targetDir)
-		: record.parentPath
-			? canonicalDir(record.parentPath)
-			: record.root;
-	const isNestedTarget = canonicalDir(targetDir) !== canonicalDir(record.root);
+	const resolved = resolveMergeTarget(record, {
+		...(options.targetDir ? { targetDir: options.targetDir } : {}),
+		...(options.strategy ? { strategy: options.strategy } : {}),
+	});
+	if (!resolved.ok) return { ok: false, reason: resolved.reason };
+	const targetDir = resolved.plan.targetDir;
+	const isNestedTarget = resolved.plan.isNested;
 	const targetLabel = isNestedTarget ? "上级部门工作树" : "主目录";
 	if (!existsSync(targetDir)) {
 		return { ok: false, reason: `${targetLabel}不存在（${targetDir}），无法合并回 ${record.base}。` };
@@ -1526,7 +1564,7 @@ export function mergeWorktree(
 		committedNow = true;
 	}
 	if (currentBranch(targetDir) !== record.base) return { ok: false, reason: `${targetLabel}已切换分支，请回到 ${record.base} 再合并。` };
-	const effectiveStrategy: WorktreeMergeStrategy = isNestedTarget ? "no-ff" : (options.strategy ?? "squash");
+	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;
 	const customMsg = options.message?.trim();
 	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
 	const defaultSquashMsg =

@@ -231,13 +231,14 @@ const HELP_ENTRIES = {
 		usage: [
 			"/steward worktree [list]                列出当前团队全部隔离目录与分支",
 			"/steward worktree show <taskId>         预览该任务的提交、暂存、未暂存与未跟踪 diff",
-			"/steward worktree merge <taskId> [--squash|--no-ff] [-m <说明>]  合回基线分支（根分支默认 squash 线性单提交）并清理",
+			"/steward worktree merge <taskId> [--squash|--no-ff] [-m <说明>]  合回基线分支（根分支默认 squash 线性单提交；嵌套部门分支默认 --no-ff 保基线且不支持 --squash）并清理",
 			"/steward worktree drop [--force] <taskId>  丢弃改动并删除隔离目录与分支（一次仅一个编号，--force 可前置或后置）",
 			"/steward worktree drop --all            批量强制丢弃当前团队全部隔离目录",
 			"/steward worktree prune                 安全清理无效/已合并 worktree 与孤儿分支",
 		],
 		details: [
 			"合并冲突时不会静默 abort，会保留现场与冲突文件供人工处理。",
+			"嵌套部门目标固定走 `--no-ff` 三路合并；显式 `--squash` 会在任何 Git 变更前拒绝并保留现场。",
 			"多团队模式下仅操作当前激活团队自己的 worktree 与分支，互不干扰。",
 		],
 	},

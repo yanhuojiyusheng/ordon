@@ -26,12 +26,14 @@ import {
 	removeHeldLockFile,
 	removeWorktree,
 	repoRoot,
+	resolveMergeTarget,
 	reviewBaseOf,
 	shouldIsolateTask,
 	shouldKeepWorktree,
 	syncWorktree,
 	worktreeGitLockFile,
 	worktreeLockFile,
+	type MergeTargetPlan,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
 } from "./worktree.js";
@@ -338,9 +340,10 @@ export class WorktreeCoordinator {
 		return `拒绝丢弃 ${record.taskId}：隔离目录仍有未合入有效内容（${validity.reason}）。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
 	}
 
-	private mainWriterRefusal(record: WorktreeRecord | undefined, options: { mainWriter?: string; targetDir?: string }): string | undefined {
-		const mergesIntoRoot = !options.targetDir && !record?.parentPath;
-		if (!mergesIntoRoot || !options.mainWriter) return undefined;
+	private mainWriterRefusal(isNested: boolean, options: { mainWriter?: string }): string | undefined {
+		// 是否合入根主分支必须用与实际 merge 同源的 canonical target 判定：
+		// 旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍属根目标，不得误当嵌套部门而跳过主目录写者互斥。
+		if (isNested || !options.mainWriter) return undefined;
 		return `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`;
 	}
 
@@ -351,12 +354,18 @@ export class WorktreeCoordinator {
 	precheckSettle(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; mainWriter?: string; targetDir?: string; isMemberActive?: (member: string) => boolean } = {},
+		options: { force?: boolean; mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; isMemberActive?: (member: string) => boolean } = {},
 	): string | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
 		if (action === "merge") {
-			const writer = this.mainWriterRefusal(record, options);
+			// 策略/目标参数冲突必须在弹确认、release-dir 与其他变更之前就拒绝（与 mergeWorktree 同一判定）。
+			const resolved = resolveMergeTarget(record, {
+				...(options.targetDir ? { targetDir: options.targetDir } : {}),
+				...(options.strategy ? { strategy: options.strategy } : {}),
+			});
+			if (!resolved.ok) return resolved.reason;
+			const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 			if (writer) return writer;
 		}
 		if (action === "merge" || !options.force) {
@@ -390,6 +399,7 @@ export class WorktreeCoordinator {
 			force?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
@@ -649,18 +659,18 @@ export class WorktreeCoordinator {
 	}
 
 	/** 查找合并目标对应的受管工作树（合入根仓库时返回 undefined）。 */
-	private targetWorktreeFor(record: WorktreeRecord, targetDir?: string): WorktreeRecord | undefined {
+	private targetWorktreeFor(record: WorktreeRecord, plan: MergeTargetPlan, explicitTarget: boolean): WorktreeRecord | undefined {
+		// 只锁实际生效的规范目标：根目标（含 parentPath 指向根别名）没有受管工作树可锁。
+		if (!plan.isNested) return undefined;
 		const records = this.worktreeList();
-		if (targetDir) {
-			const byDir = records.find((entry) => entry.path === targetDir);
-			if (byDir) return byDir;
-		}
+		// 记录 path 建树时已 canonicalDir 规范化，这里直接与规范化目标比较，避免二次 realpath 抖动。
+		const byDir = records.find((entry) => entry.path === plan.targetDir);
+		if (byDir) return byDir;
+		// 显式覆盖了合并目标时，不得回落到原父任务/父目录：那会把不相干的目录锁住（甚至锁在错误的 git 锁上）。
+		if (explicitTarget) return undefined;
 		if (record.parentTaskId) {
 			const byId = records.find((entry) => entry.taskId === record.parentTaskId);
 			if (byId) return byId;
-		}
-		if (record.parentPath) {
-			return records.find((entry) => entry.path === record.parentPath);
 		}
 		return undefined;
 	}
@@ -669,13 +679,21 @@ export class WorktreeCoordinator {
 		taskId: string,
 		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
 	): { ok: boolean; message: string } {
-		const writer = this.mainWriterRefusal(this.worktreeOf(taskId), options);
+		const record = this.worktreeOf(taskId);
+		// 无记录时直接明说没有隔离 checkout，不再用「有无 targetDir/parentPath」的旧分类兜底判目标。
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		const resolved = resolveMergeTarget(record, {
+			...(options.targetDir ? { targetDir: options.targetDir } : {}),
+			...(options.strategy ? { strategy: options.strategy } : {}),
+		});
+		if (!resolved.ok) return { ok: false, message: resolved.reason };
+		const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 		if (writer) return { ok: false, message: writer };
 		return this.reviewWorktree(taskId, "合并", (record) => {
 			// 嵌套合并（如子任务/子部门 → 父部门主分支）期间，对目标工作树再加一把 shared 锁：
 			// - 与驻留该目录的部长 shared 锁兼容；
 			// - 与上级/另一进程对目标工作树的 exclusive merge/drop/prune 互斥，防止合到一半目标被删除。
-			const targetRecord = this.targetWorktreeFor(record, options.targetDir);
+			const targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 			let releaseTarget: (() => void) | undefined;
 			let releaseTargetGit: (() => void) | undefined;
 			if (targetRecord && targetRecord.taskId !== record.taskId) {
@@ -710,7 +728,7 @@ export class WorktreeCoordinator {
 					...(options.strategy ? { strategy: options.strategy } : {}),
 					...(options.message ? { message: options.message } : {}),
 				});
-				const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
+				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {
 					const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
 					return {
