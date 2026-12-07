@@ -862,24 +862,51 @@ export default function (pi: ExtensionAPI) {
 			syncBossCodemode(inMode && active.config.codemode !== false);
 		});
 
-	/** 停掉当前会话的等待并恢复界面。rack 退出由调用方收尾。 */
+	/** 释放旧实例引用并恢复界面。旧实例停机由调用方在 detach 返回后收尾（含其失败诊断）。 */
 	const detachRuntime = (): StewardRuntime | undefined => {
+		const previous = runtime;
+		const previousSessionId = runtimeSessionId;
+		const previousCwd = previous?.cwd;
 		cancelBossWait();
 		pendingTaskStaffing = false;
 		syncBossCodemode(false);
-		viewController?.close();
-		unregisterDialogGuard?.();
-		unregisterDialogGuard = undefined;
+		const previousView = viewController;
+		const previousCost = costController;
+		const previousUi = ui;
+		// 先释放引用再拆界面：界面清理抛错时后续交接绝不能命中旧实例（否则会错绑身份、跳过停机）。
 		viewController = undefined;
-		costController?.close();
-		unregisterCostDialogGuard?.();
-		unregisterCostDialogGuard = undefined;
 		costController = undefined;
-		const previous = runtime;
-		ui?.exit();
+		ui = undefined;
 		runtime = undefined;
 		runtimeSessionId = undefined;
-		ui = undefined;
+		unregisterDialogGuard?.();
+		unregisterDialogGuard = undefined;
+		unregisterCostDialogGuard?.();
+		unregisterCostDialogGuard = undefined;
+		// 本函数只做两步：释放引用、拆界面。界面拆除失败只影响显示，留一条独立诊断后照常返回
+		// previous；停机由调用方接着做（成功与否由调用方的诊断决定），绝不能在这里预告。
+		const uiFailures: unknown[] = [];
+		try {
+			previousView?.close();
+		} catch (error) {
+			uiFailures.push(error);
+		}
+		try {
+			previousCost?.close();
+		} catch (error) {
+			uiFailures.push(error);
+		}
+		try {
+			previousUi?.exit();
+		} catch (error) {
+			uiFailures.push(error);
+		}
+		if (uiFailures.length > 0 && previous) {
+			logRuntimeWarning(previous.paths, "旧运行实例界面清理失败，已释放旧实例引用。", {
+				detail: `旧会话：${previousSessionId ?? "(未记录)"}；旧目录：${previousCwd ?? "(未记录)"}`,
+				error: uiFailures[0],
+			});
+		}
 		return previous;
 	};
 	const resetAll = (): void => {
@@ -1061,7 +1088,8 @@ export default function (pi: ExtensionAPI) {
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
 			// 摘实例会把 runtimeSessionId/cwd 清空：上下文与旧实例都必须先快照。
-			// detach 本身（UI 清理）也可能抛，必须留在原保护域里，否则一次清理异常就会打断后续 handoff 恢复。
+			// detachRuntime 已把界面清理异常收口成独立诊断（不再外抛）；这里 catch 的是旧实例
+			// `stopAndWait()` 拒绝（rack 未确认退出），两类失败各自留报告、互不吞并。
 			const staleSessionId = runtimeSessionId;
 			const staleCwd = runtime.cwd;
 			const stale = runtime;
@@ -1069,7 +1097,7 @@ export default function (pi: ExtensionAPI) {
 				detachRuntime();
 				await stale?.stopAndWait();
 			} catch (error) {
-				// 摘离界面或停止实例失败时记录具体原因，继续处理会话交接。
+				// 摘离界面已由 detachRuntime 单独收口；这里只剩停机未确认退出。
 				if (stale) {
 					logRuntimeWarning(stale.paths, "切换会话或目录时清理旧运行实例失败，已继续会话交接。", {
 						detail: `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`,

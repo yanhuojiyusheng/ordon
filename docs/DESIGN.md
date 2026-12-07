@@ -165,6 +165,16 @@ Current: t-abc1 [active] from=user
 - **窄窗口**（60 列以下）聚焦日志折叠、状态条隐去任务名，只留对话对象与计数。
 - **编辑器**：用主题边框色区分 boss 和成员，聚焦成员时输入框上方显示 `▸ 正在和 <代号> 说话 · /steward switch boss 回到 boss`；空闲且输入为空时按 `Esc` 卸载面板并还原编辑器，后台任务继续运行。
 
+### 会话/目录交接：先释放引用，再拆界面，最后停机
+
+`detachRuntime()` 只做两步：先把 `runtime` / `runtimeSessionId` / `ui` / 视图与成本控制器快照后置空，
+再逐段 `try/catch` 拆界面（`viewController.close()`、`costController.close()`、`ui.exit()`）。
+释放引用必须先于界面拆除——宿主 UI API 抛错时若引用还在，后续交接的 `ensureRuntime()` 会命中旧实例（错绑身份且跳过一次停机）。
+界面清理失败只写一条独立诊断（`旧运行实例界面清理失败，已释放旧实例引用。`，附旧会话/旧目录与首个真实错误），异常不外抛，调用点流程照常继续。
+旧实例停机由调用点随后自己做（`session_start` / 切团队 / `session_shutdown` → `stopAndWait()`），调用点分别记录其停机失败；
+两类报告分开、互不吞并，且界面那条只陈述已观察到的清理失败与当时动作，**不预告停机结果**。
+`StewardUI.exit()` 同理：先断 `previousEditor` / `editor` / `tui` 引用，再逐个尝试宿主 API，最后抛出首个真实错误，避免宿主抛错后残留半拆编辑器。
+
 ## 命令
 
 - `/steward <任意文字>` 在首词未命中子命令时进入模式并发起新任务。

@@ -1031,19 +1031,26 @@ await check("stopAndWait：会话切换/切团队/关闭的停机失败必须留
 		assert(closeBlock.includes("关闭原因：shutdown") && closeBlock.includes("会话：sess-stop-b"),
 			`关闭告警必须带原因与会话：${closeBlock}`);
 
-		// ---- 3b) detach 本身抛错（UI 清理异常）：必须留在保护域内，后续恢复不被截断 ----
+		// ---- 3b) detach 本身抛错（UI 清理异常）：必须留在保护域内，且旧实例仍要停机、后续恢复不被截断 ----
 		// 测试桩的 ctx.ui 没有 setEditorComponent：attach 后 detachRuntime 的 ui.exit 必抛。
 		rejectStop = false;
 		await h.get("cmd:steward")("attach", ctxFor("sess-stop-b"));
 		const beforeDetachThrow = warningBlocks().length;
 		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-e"));
-		const detachThrowBlock = warningBlocks().slice(beforeDetachThrow).find((block) =>
-			block.includes("切换会话或目录时清理旧运行实例失败"),
-		);
-		assert(detachThrowBlock, `detach 清理异常必须留告警：${JSON.stringify(warningBlocks().slice(beforeDetachThrow))}`);
+		const detachBlocks = warningBlocks().slice(beforeDetachThrow);
+		const detachThrowBlock = detachBlocks.find((block) => block.includes("旧运行实例界面清理失败"));
+		assert(detachThrowBlock, `detach 清理异常必须留告警：${JSON.stringify(detachBlocks)}`);
 		assert(
 			detachThrowBlock.includes("setEditorComponent") || detachThrowBlock.includes("is not a function"),
 			`detach 异常必须带真实错误：${detachThrowBlock}`,
+		);
+		assert(
+			detachThrowBlock.includes("旧会话：sess-stop-b") && detachThrowBlock.includes("旧目录："),
+			`界面清理告警必须带旧会话/旧目录：${detachThrowBlock}`,
+		);
+		assert(
+			!detachBlocks.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")),
+			`停机本身成功时不得误报停机失败：${JSON.stringify(detachBlocks)}`,
 		);
 		notices.length = 0;
 		await h.get("cmd:steward")("status", ctxFor("sess-stop-e"));
@@ -1060,6 +1067,132 @@ await check("stopAndWait：会话切换/切团队/关闭的停机失败必须留
 		assert(warningBlocks().length === beforeNormal, `正常启停不得新增停机告警：${JSON.stringify(warningBlocks().slice(beforeNormal))}`);
 	} finally {
 		rejectStop = false;
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		StewardRuntime.prototype.stopAndWait = originalStopAndWait;
+		delete globalThis.__piStewardReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
+// ---------------------------------------------------------------- detach 异常：界面清理抛错不能留下旧实例
+await check("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，交接后绑定新会话身份", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const extension = await load("extension/steward.js");
+	const registerSteward = extension.default;
+	const dir = mkdtempSync(join(tmpdir(), "steward-detach-ui-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	saveTeam(paths, loadTeam(paths));
+	const crashFile = join(dir, "crash", "crash.log");
+	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
+	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	const originalStart = StewardRuntime.prototype.start;
+	const originalStopAndWait = StewardRuntime.prototype.stopAndWait;
+	const started = [];
+	const stopped = [];
+	let stopStub = "off";
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	StewardRuntime.prototype.stopAndWait = function patched(...args) {
+		if (stopStub !== "off") {
+			stopped.push(this);
+			return stopStub === "reject" ? Promise.reject(new Error("rack 未确认退出")) : Promise.resolve();
+		}
+		return originalStopAndWait.apply(this, args);
+	};
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const notices = [];
+	// 测试桩故意不带 setEditorComponent：attach 能进模式，ui.exit 还原编辑器时必抛。
+	const ctxFor = (sessionId) => ({
+		reason: "startup",
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	const warningBlocks = () => {
+		if (!existsSync(crashFile)) return [];
+		return readFileSync(crashFile, "utf8")
+			.split(/^===== /m)
+			.filter((block) => block.includes("[runtime-warning]"));
+	};
+	try {
+		const sent = [];
+		const { handlers: h, pi } = makePi(sent);
+		registerSteward(pi);
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-ui-old"));
+		await h.get("cmd:steward")("attach", ctxFor("sess-ui-old"));
+		const old = started.at(-1);
+		assert(old, "前置：attach 应先启动旧实例");
+		stopStub = "resolve";
+		const before = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-ui-new"));
+		const blocks = warningBlocks().slice(before);
+		assert(stopped.length === 1 && stopped[0] === old, `界面清理抛错后旧实例必须恰停一次：${stopped.length} 次`);
+		const uiBlock = blocks.find((block) => block.includes("界面清理失败"));
+		assert(uiBlock, `界面清理异常必须单独留诊断：${JSON.stringify(blocks)}`);
+		assert(
+			uiBlock.includes("setEditorComponent") || uiBlock.includes("is not a function"),
+			`界面诊断必须带真实错误：${uiBlock}`,
+		);
+		assert(
+			!blocks.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")),
+			`停机成功时不得报停机失败：${JSON.stringify(blocks)}`,
+		);
+		// 交接后必须绑新身份：旧实例不得被 ensureRuntime 复用。
+		await h.get("cmd:steward")("status", ctxFor("sess-ui-new"));
+		assert(started.at(-1) !== old, "旧实例被复用：交接后仍命中旧 runtime");
+		assert(started.at(-1).options.sessionId === "sess-ui-new", `新实例必须绑新会话：${started.at(-1).options.sessionId}`);
+		assert(stopped.length === 1, `交接后不得再停旧实例：${stopped.length} 次`);
+
+		// 双失败：界面清理抛错 + stopAndWait 拒绝。两类诊断必须各一条，界面日志不得预告停机结果。
+		await h.get("cmd:steward")("attach", ctxFor("sess-ui-new"));
+		const old2 = started.at(-1);
+		stopStub = "reject";
+		const beforeDouble = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-ui-new2"));
+		const doubleBlocks = warningBlocks().slice(beforeDouble);
+		const uiOnly = doubleBlocks.find((block) => block.includes("旧运行实例界面清理失败"));
+		const stopOnly = doubleBlocks.find((block) => block.includes("切换会话或目录时清理旧运行实例失败"));
+		assert(uiOnly && stopOnly, `双失败必须两类诊断各一条：${JSON.stringify(doubleBlocks)}`);
+		assert(!uiOnly.includes("停机"), `界面日志不得预告停机结果：${uiOnly}`);
+		assert(
+			stopOnly.includes("旧会话：sess-ui-new") && stopOnly.includes("新会话：sess-ui-new2"),
+			`停机失败诊断必须带新旧会话：${stopOnly}`,
+		);
+		assert(stopped.length === 2 && stopped.at(-1) === old2, `双失败下旧实例仍须恰停一次：${stopped.length} 次`);
+		await h.get("cmd:steward")("status", ctxFor("sess-ui-new2"));
+		assert(started.at(-1).options.sessionId === "sess-ui-new2", `双失败后交接仍须绑新会话：${started.at(-1)?.options.sessionId}`);
+	} finally {
+		stopStub = "off";
 		for (const rt of started) {
 			try {
 				rt.stop();

@@ -214,12 +214,30 @@ export class StewardUI {
 		if (this.renderTimer) clearTimeout(this.renderTimer);
 		this.renderTimer = undefined;
 		const ctx = this.getCtx();
-		ctx?.ui.setWidget(PANEL_KEY, undefined);
-		ctx?.ui.setEditorComponent(this.previousEditor);
+		const previousEditor = this.previousEditor;
+		const tui = this.tui;
+		// 先断内部引用：宿主 UI API 抛错时也不能留下半拆的编辑器/渲染器（下次 attach 会带着旧组件）。
 		this.previousEditor = undefined;
 		this.editor = undefined;
-		this.tui?.requestRender();
 		this.tui = undefined;
+		const failures: unknown[] = [];
+		try {
+			ctx?.ui.setWidget(PANEL_KEY, undefined);
+		} catch (error) {
+			failures.push(error);
+		}
+		try {
+			ctx?.ui.setEditorComponent(previousEditor);
+		} catch (error) {
+			failures.push(error);
+		}
+		try {
+			tui?.requestRender();
+		} catch (error) {
+			failures.push(error);
+		}
+		// 诊断由调用方（detachRuntime）收口：这里仍抛出首个真实错误，保持既有可观测性。
+		if (failures.length > 0) throw failures[0];
 	}
 
 	/** 重新挂上面板（退出后 `/steward attach`，或 `--set-mode`）。 */
