@@ -227,6 +227,23 @@ export class WorktreeCoordinator {
 	}
 
 	/**
+	 * 部门 worker 的写任务是否必须以部门主分支为基线隔离（不论有无其他并行写者）：
+	 * - 所属部门已有部门主分支工作树；或
+	 * - 派活人就是该部门现任部长（由 `isolateFor` 懒建部门主分支）。
+	 * 仅 git 仓库生效；boss 直属 worker 不受影响，仍走「单写直接在主目录」的快路径。
+	 */
+	requiresDepartmentIsolation(target: string, team: Team, assigner?: string): boolean {
+		const member = team.members[target];
+		if (member?.role !== "worker") return false;
+		const dept = member.department?.trim();
+		if (!dept || !repoRoot(this.cwd)) return false;
+		const record = this.departmentWorktreeOf(dept);
+		if (record && existsSync(record.path)) return true;
+		const lead = departmentBy(team, dept)?.manager;
+		return Boolean(assigner && assigner !== "boss" && assigner === lead);
+	}
+
+	/**
 	 * 部门部长的常驻工作目录：成员是某部门的现任部长、且该部门已有部门主分支工作树时返回该记录。
 	 * 部长不跑任务隔离目录，它的「家」就是本部门主分支工作树。
 	 */

@@ -3033,7 +3033,10 @@ export class TaskController {
 		const homeWarning = home ? await this.host.bindMemberWorktree(target, home) : undefined;
 		if (homeWarning) this.host.onWarning(`${target} 未能驻留部门工作树：${homeWarning}`);
 		if ((!home || homeWarning) && this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
-		while (active() && this.host.isWriteTask(target) && !pending.isolate && !pending.reworkWorktree && this.host.mainWriter) {
+		// 部门 worker 的写任务一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支：
+		// 否则「只有一个写者」时会直接写根主目录、绕过部门主分支与部长验收。它不落主目录，也就不必等主目录写者。
+		const departmentIsolate = this.host.isWriteTask(target) && this.host.requiresDepartmentIsolation(target, pending.assigner ?? "boss");
+		while (active() && this.host.isWriteTask(target) && !pending.isolate && !pending.reworkWorktree && !departmentIsolate && this.host.mainWriter) {
 			await this.host.mainWriter;
 		}
 		this.host.reload();
@@ -3074,7 +3077,7 @@ export class TaskController {
 		let releaseMainWriter: (() => void) | undefined;
 		try {
 			if (this.host.isWriteTask(target) || existing) {
-				const verdict = this.host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree));
+				const verdict = this.host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree || departmentIsolate));
 				this.host.worktrees.writers.set(taskId, target);
 				if (existing || (!prior && verdict.isolation)) {
 					isolation = this.host.isolateFor(taskId, target, verdict, existing, pending.assigner ?? "boss");

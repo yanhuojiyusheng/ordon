@@ -436,6 +436,7 @@ export class StewardRuntime {
 			bindMemberWorktree: (member, record) => rt.bindMemberWorktree(member, record),
 			ensureHomeWorktree: (member) => rt.ensureHomeWorktree(member),
 			homeWorktreeOf: (member) => rt.worktrees.homeWorktreeOf(member, rt.team),
+			requiresDepartmentIsolation: (target, assigner) => rt.worktrees.requiresDepartmentIsolation(target, rt.team, assigner),
 			releaseWorktreeHolders: (taskId) => rt.releaseWorktreeHolders(taskId),
 			settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options),
 			worktreeList: () => rt.worktreeList(),

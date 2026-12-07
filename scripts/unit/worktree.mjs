@@ -4966,3 +4966,61 @@ await check("部长常驻部门工作树：派活起跑前自动驻留、连续�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("部门 worker 单路写任务：一律从部门主分支切出隔离 worktree（部长派活时懒建），boss 直属单写仍走主目录", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-dept-solo-writer");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+			{ name: "d1", codename: "小王", role: "worker", department: "" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runDirs = [];
+		rt.pool.setMemberDir = async (member, targetDir) => {
+			runDirs.push({ member, targetDir });
+		};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		rt.pool.runTask = async (name) => {
+			if (name === "w1") {
+				const bound = runDirs.filter((d) => d.member === "w1").at(-1)?.targetDir;
+				if (bound) writeFileSync(join(bound, "feature.txt"), "w1\n", "utf8");
+			}
+			return { status: "done", text: "已完成修改" };
+		};
+		try {
+			assert(rt.worktrees.requiresDepartmentIsolation("w1", rt.team, "m1") === true, "部长派给本部门 worker 的写任务应强制部门隔离");
+			assert(rt.worktrees.requiresDepartmentIsolation("w1", rt.team, "boss") === false, "部门尚无主分支且非部长派活时不强制");
+			assert(rt.worktrees.requiresDepartmentIsolation("d1", rt.team, "boss") === false, "boss 直属 worker 不受影响");
+
+			// 1) 部长给本部门唯一的 worker 派写任务（没有其他写者、未传 isolate）
+			const deptTask = await rt.createTask("w1", "实现部门功能", "m1");
+			await rt.settlePending();
+			const deptWt = rt.departmentWorktreeOf("研发部");
+			const taskWt = rt.worktreeOf(deptTask.taskId);
+			assert(deptWt && taskWt, `应懒建部门主分支并为任务建隔离 worktree：${JSON.stringify({ deptWt, taskWt })}`);
+			assert(taskWt.parentTaskId === deptWt.taskId && taskWt.base === deptWt.branch, `任务 worktree 应以部门主分支为基线：${JSON.stringify(taskWt)}`);
+			assert(runDirs.some((d) => d.member === "w1" && d.targetDir === taskWt.path), `worker 应在任务 worktree 里执行：${JSON.stringify(runDirs)}`);
+			assert(!existsSync(join(dir, "feature.txt")), "部门 worker 的改动不得落到根主目录");
+
+			// 2) 部门主分支已存在时，即使派活人是 boss，部门 worker 的写任务也以部门主分支为基线
+			assert(rt.worktrees.requiresDepartmentIsolation("w1", rt.team, "boss") === true, "部门已有主分支时一律强制部门隔离");
+
+			// 3) boss 直属 worker 单路写任务：仍走主目录快路径
+			const directTask = await rt.createTask("d1", "改直属文档", "boss");
+			await rt.settlePending();
+			assert(!rt.worktreeOf(directTask.taskId), "boss 直属单写不应建隔离 worktree");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
