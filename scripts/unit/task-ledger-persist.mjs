@@ -465,6 +465,80 @@ await check(
 	},
 );
 
+// ---------------------------------------------------------------- C2. 结单等待期被另一前台重激活
+
+await check(
+	"task-ledger-persist/C2-结单等待期另一前台打回重激活：锁内行指纹不符就不删行、不写报告",
+	async () => {
+		const fixture = freshProject("ledger-finish-reactivated");
+		buildTeam(fixture);
+		const taskId = "t-20261207160000-finish-reactivated";
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "等待期被重新激活",
+				state: "active",
+				reportPath: reportFile(fixture.paths, taskId),
+				createdAt: 1,
+				generation: 1,
+				run: { sessionId: "sess-finish-reactivated", acceptedAt: 1, started: { at: 2 } },
+			},
+		]);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-finish-reactivated",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const pendingEntry = {
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			text: "等待期被重新激活",
+			cancellation: new AbortController(),
+		};
+		rt.pending.set(taskId, pendingEntry);
+		rt.writers.set(taskId, "w1");
+		let abortCalled = false;
+		// 阶段 1 的 5s 中止等待正是双前台窗口：让「另一个前台」在这里完成 rework_task 的账本重激活。
+		// 旧实现只在锁内复核「行还在不在」，会把这条刚重激活的行当成旧行删掉。
+		rt.pool.abort = async () => {
+			abortCalled = true;
+			const ledger = readTaskLedger(fixture.paths);
+			const row = ledger.get(taskId);
+			row.state = "active";
+			row.reportedDone = false;
+			row.lastReworkText = "打回：请补测试";
+			row.run = { sessionId: "sess-other", sender: "boss", generation: 1, acceptedAt: 3, started: { at: 4 } };
+			writeTaskLedger(fixture.paths, ledger);
+		};
+		try {
+			const res = await rt.finishTask("boss", taskId, { outcome: "cancelled" });
+			assert(abortCalled, "前置：结单必须真的经过中止窗口");
+			assert(!res.ok, `等待期被重激活后结单不得报成功：${JSON.stringify(res)}`);
+			assert(
+				res.message.includes("打回") && res.message.includes("重新激活"),
+				`拒绝文案必须点明行已被另一前台改过：${res.message}`,
+			);
+			const row = readTaskLedger(fixture.paths).get(taskId);
+			assert(
+				row?.lastReworkText === "打回：请补测试",
+				`刚重激活的行不得被旧快照删掉：${JSON.stringify(row)}`,
+			);
+			assert(
+				!existsSync(reportFile(fixture.paths, taskId)),
+				"冲突结单不得写报告（报告会把刚重激活的一轮当成已结单）",
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
 // ---------------------------------------------------------------- D. 真实入口：返工 / 回执 / 花名册
 
 await check(
@@ -8098,6 +8172,86 @@ await check(
 				readFileSync(fixture.paths.tasks, "utf8").includes("t-hand-edited"),
 				"手工残行必须留在原文件里，等用户修复",
 			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/K1-收尾 afterWrite 遇 closing：不补记 done 指标（与成员回合同一守卫）",
+	async () => {
+		const fixture = freshProject("ledger-settle-closing");
+		buildTeam(fixture);
+		const taskId = "t-20261207160000-settle-closing";
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "closing 收尾",
+				state: "active",
+				reportPath: reportFile(fixture.paths, taskId),
+				createdAt: 1,
+				generation: 1,
+				lastReportText: "结论：收到交付",
+				reportedDone: true,
+			},
+		]);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-settle-closing",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const pendingEntry = {
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			text: "closing 收尾",
+			cancellation: new AbortController(),
+		};
+		// 非零用量桶：收尾会走 wroteMetricDone → afterWrite 补指标。
+		const zero = { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
+		const used = { usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 }, cost: 0.001 };
+		rt.usageTracker.activatePrimary(
+			taskId,
+			{ member: "w1", generation: 1, role: "worker", department: "修复部", startedAt: 1 },
+			zero,
+		);
+		rt.usageTracker.observeUsage("w1", 1, used);
+		const { readTaskMetrics } = await load("workflow/metrics.js");
+		// 把 closing 翻转卡在事务中途（渲染报告会读 sessionOf）：此时顶层的 closing 早退已经过了，
+		// 只剩 afterWrite 自己还有机会守卫。
+		const realSessionOf = rt.pool.sessionOf.bind(rt.pool);
+		let flipped = false;
+		rt.pool.sessionOf = (name) => {
+			rt.closing = true;
+			flipped = true;
+			return realSessionOf(name);
+		};
+		try {
+			assert(
+				rt.usageTracker.hasUnsettledBucket("w1", 1, taskId),
+				"前置：必须存在非零待结算桶，否则 afterWrite 根本不会补指标",
+			);
+			rt.tasks.settleDeliveredReport({
+				taskId,
+				pending: pendingEntry,
+				reportPath: reportFile(fixture.paths, taskId),
+				startedAt: 1,
+				cleanupWarning: undefined,
+			});
+			assert(flipped, "前置：closing 必须在事务中途翻转（顶层早退已通过）");
+			assert(
+				!readTaskMetrics(fixture.paths).some((metric) => metric.taskId === taskId),
+				`closing 下不得再补记 done 指标：${JSON.stringify(readTaskMetrics(fixture.paths))}`,
+			);
+			const row = readTaskLedger(fixture.paths).get(taskId);
+			assert(row?.state === "pending_review", `前置：账本仍应推进到待验收：${JSON.stringify(row)}`);
+			assert(existsSync(reportFile(fixture.paths, taskId)), "前置：报告仍应已发布");
 		} finally {
 			await rt.stopAndWait();
 			rt.stop();
