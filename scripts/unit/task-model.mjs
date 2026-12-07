@@ -1223,8 +1223,11 @@ await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个�
 		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state === "pending_review", "显式返工 t1 时 t2 应保持 pending_review");
 		await rt.settlePending(3000);
 		assert(
-			observed.length === 4 && observed[3].memberDir === wt1.path && observed[3].prompt.includes(`(task ${t1.taskId})`),
-			`显式 taskId 返工必须切入 wt1 并在消息头附带 taskId：${JSON.stringify(observed[3])}`,
+			observed.length === 4 &&
+				observed[3].memberDir === wt1.path &&
+				observed[3].prompt.includes(t1.taskId) &&
+				observed[3].prompt.includes("get_task"),
+			`显式 taskId 返工必须切入 wt1，起跑提示须带 taskId 与 get_task 指引：${JSON.stringify(observed[3])}`,
 		);
 		assert(existsSync(join(wt1.path, "round4.txt")) && !existsSync(join(wt2.path, "round4.txt")), "显式返工改动必须只落在 wt1");
 		rt.stop();
@@ -1723,7 +1726,15 @@ await check("task-model/r2-4-normal-rework-recovery：普通（非隔离）工�
 		assert(resumed === 1, `重启应恢复 1 条普通返工任务，实际 ${resumed}`);
 		await rt2.settlePending(2000);
 
-		assert(prompts.length === 1 && prompts[0].includes("请把初稿改成终稿"), `恢复返工应携带原返工指令：${JSON.stringify(prompts)}`);
+		assert(
+			prompts.length === 1 && prompts[0].includes("get_task") && !prompts[0].includes("请把初稿改成终稿"),
+			`恢复返工起跑提示必须指向最新契约、不再重贴旧指令：${JSON.stringify(prompts)}`,
+		);
+		assert(
+			rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.lastReworkText?.includes("请把初稿改成终稿") === true ||
+				readFileSync(t1.reportPath, "utf8").includes("终稿"),
+			"原返工指令必须仍在账本（[TASKS]/get_task 可读）",
+		);
 		const reportFinal = readFileSync(t1.reportPath, "utf8");
 		assert(reportFinal.includes("普通任务返工终稿正文"), `返工完成后报告应更新为终稿：\n${reportFinal}`);
 		assert(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "恢复完成后应回到 pending_review");
@@ -5622,7 +5633,10 @@ await check("task-model/rework-task-decoupled：talk 纯净化绝不误激活单
 		assert(!rwRes.isError && rwRes.details?.status === "reworked", `rework_task 应成功打回：${JSON.stringify(rwRes)}`);
 		await rt.settlePending(3000);
 		assert(runs === 2 && observedDirs[1]?.dir === wt.path, `rework_task 必须切回原 worktree 执行：${JSON.stringify(observedDirs)}`);
-		assert(observedDirs[1]?.prompt.includes("[rework from boss]"), `返工消息头应使用 [rework from boss]：${observedDirs[1]?.prompt}`);
+		assert(
+			observedDirs[1]?.prompt.includes("get_task") && !observedDirs[1]?.prompt.includes("补齐空数组边界单测"),
+			`起跑提示必须指向最新契约、不重贴旧返工正文：${observedDirs[1]?.prompt}`,
+		);
 
 		// 3) Manager 侧工具发出 rework_task 事件帧
 		const emitted = [];
