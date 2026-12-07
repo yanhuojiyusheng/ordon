@@ -141,17 +141,25 @@ export function childEnumMode() {
 }
 
 /**
- * 超时提前退出前，尽力结束本进程直接派生、仍未退出的子进程（Linux 经 `/proc` 枚举 ppid，
+ * 超时提前退出前，尽力结束本进程派生出的整棵子进程树（Linux 经 `/proc` 枚举 ppid，
  * 其它 POSIX 经 `ps` 枚举 ppid；无枚举能力时不做），
  * 防止死锁测试留下的子进程继续占着 stdout/stderr 管道拖住外层 `| tail` 等命令。
+ *
+ * 只杀直接子进程不够：夹具常常用 `sh -c "… &"`、`&` 后台或包装器再派生一层，
+ * 中间层被 SIGKILL 后孙辈会被 init 收养，之后就再也没人认领、没有 pid 可杀，
+ * 变成跑完单测仍在驻留的孤儿。所以先建父子关系图算整棵后代树，按「由深到浅」杀：
+ * 先从叶子杀起，避免父进程先死导致后代关系断链。
  */
-function killDirectChildren() {
+function killChildProcessTree() {
 	const myPid = process.pid;
 	try {
 		const mode = childEnumMode();
 		if (mode === "none") return;
-		const pids = mode === "proc" ? directChildrenViaProc(myPid) : directChildrenViaPs(myPid);
-		for (const pid of pids) {
+		const edges = mode === "proc" ? procParentEdges() : psParentEdges();
+		const descendants = descendantsOf(myPid, edges);
+		if (descendants.length === 0) return;
+		// descendantsOf 已按深度升序返回，反过来就得到「由深到浅」。
+		for (const pid of descendants.slice().reverse()) {
 			try {
 				process.kill(pid, "SIGKILL");
 			} catch {
@@ -164,16 +172,46 @@ function killDirectChildren() {
 	}
 }
 
-function directChildrenViaProc(myPid) {
+/** 后代层级上限：防止枚举数据异常（pid 环、超深链）把收尾路径拖成无界循环。 */
+const MAX_TREE_DEPTH = 64;
+
+/** 按 BFS 展开 `rootPid` 的整棵后代树（不含自身），按深度升序返回；环与超深链在预算内截断。 */
+function descendantsOf(rootPid, edges) {
+	const childrenByParent = new Map();
+	for (const [pid, ppid] of edges) {
+		if (!isKillableChildPid(pid) || !isKillableChildPid(ppid)) continue;
+		if (pid === rootPid || ppid === pid) continue;
+		const bucket = childrenByParent.get(ppid);
+		if (bucket) bucket.push(pid);
+		else childrenByParent.set(ppid, [pid]);
+	}
+	const out = [];
+	const seen = new Set([rootPid]);
+	let frontier = [rootPid];
+	for (let depth = 0; depth < MAX_TREE_DEPTH && frontier.length > 0; depth += 1) {
+		const next = [];
+		for (const parent of frontier) {
+			for (const child of childrenByParent.get(parent) ?? []) {
+				if (seen.has(child)) continue;
+				seen.add(child);
+				out.push(child);
+				next.push(child);
+			}
+		}
+		frontier = next;
+	}
+	return out;
+}
+
+function procParentEdges() {
 	const out = [];
 	for (const entry of readdirSync("/proc")) {
 		if (!/^\d+$/.test(entry)) continue;
 		const pid = Number(entry);
-		if (pid === myPid) continue;
 		try {
 			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
 			const afterComm = stat.slice(stat.lastIndexOf(")") + 2);
-			if (Number(afterComm.split(" ")[1]) === myPid) out.push(pid);
+			out.push([pid, Number(afterComm.split(" ")[1])]);
 		} catch {
 			// 进程可能刚退出或无权访问，忽略。
 		}
@@ -182,7 +220,7 @@ function directChildrenViaProc(myPid) {
 }
 
 // `ps` 是外部命令，可能因机器负载、权限或 PATH 异常而卡住：给一个有限预算，
-// 超时由 execFileSync 杀掉子进程并抛 ETIMEDOUT，由 killDirectChildren 的 catch 跳过清理。
+// 超时由 execFileSync 杀掉子进程并抛 ETIMEDOUT，由 killChildProcessTree 的 catch 跳过清理。
 // 不设预算时 `ps` 挂起会把超时退出路径一起拖住（外层等不到 exit 1）。
 const PS_TIMEOUT_MS = Number(process.env.PI_UNIT_PS_TIMEOUT_MS) > 0 ? Number(process.env.PI_UNIT_PS_TIMEOUT_MS) : 3_000;
 
@@ -195,7 +233,7 @@ function isKillableChildPid(pid) {
 	return Number.isSafeInteger(pid) && pid > 0;
 }
 
-function directChildrenViaPs(myPid) {
+function psParentEdges() {
 	// macOS / BSD 没有 /proc；`ps -A -o pid= -o ppid=` 输出与 Linux 上的 `ps` 兼容（两列空白分隔）。
 	const raw = execFileSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], {
 		encoding: "utf8",
@@ -208,8 +246,8 @@ function directChildrenViaPs(myPid) {
 		const cols = line.trim().split(/\s+/);
 		if (cols.length !== 2) continue;
 		const pid = Number(cols[0]);
-		if (!isKillableChildPid(pid) || pid === myPid) continue;
-		if (Number(cols[1]) === myPid) out.push(pid);
+		if (!isKillableChildPid(pid)) continue;
+		out.push([pid, Number(cols[1])]);
 	}
 	return out;
 }
@@ -242,7 +280,7 @@ export const skip = (reason) => {
  * 设置 PI_UNIT_VERBOSE=1（或传 --verbose / -v）恢复逐条实时输出。
  *
  * 单条超时保护：默认 60s（可用 `PI_UNIT_CHECK_TIMEOUT_MS` 或 `options.timeoutMs` 覆盖，`0` 关闭）；
- * 超时后立即吐出缓冲日志与失败原因、清理临时目录并终止残留直接子进程后以退出码 1 提前结束，
+ * 超时后立即吐出缓冲日志与失败原因、清理临时目录并终止残留子进程树后以退出码 1 提前结束，
  * 避免无界轮询或子进程死锁把整轮单测拖死。
  */
 export const check = async (name, fn, options) => {
@@ -292,7 +330,7 @@ export const check = async (name, fn, options) => {
 		outerLog(`FAIL  ${name}: ${error.message}`);
 		if (error instanceof CheckTimeoutError && exitOnTimeout) {
 			if (!verbose) console.log = outerLog;
-			killDirectChildren();
+			killChildProcessTree();
 			cleanupCreatedTempDirs();
 			outerLog(`unit: 因单条用例超时提前终止（已通过 ${state.passed}，跳过 ${state.skipped}，失败 ${state.failed}）`);
 			process.exit(1);

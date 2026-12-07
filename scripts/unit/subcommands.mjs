@@ -949,6 +949,75 @@ console.log("不应继续执行到后续用例");
 	}
 });
 
+// 旧实现只枚举 ppid === 本进程的直接子进程：夹具用 `sh -c "… &"` 再派生一层时，中间层被
+// SIGKILL 后孙进程被 init 收养，之后再也没有 pid 可杀，跑完单测仍驻留。这条用例把孙进程
+// pid 落盘，等 runner 超时退出后按有界轮询确认它真的被收掉。
+await check("unit runner：单条 check 超时也会收掉 sh 后台拉起的孙进程", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 无 /proc、ps 父子枚举与 POSIX 后台作业语义，收树按 POSIX 校验");
+		return;
+	}
+	const { spawnSync } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const { buildDir, childEnumMode } = await import("./lib/context.mjs");
+	if (childEnumMode() === "none") {
+		skip("无子进程枚举能力时收树路径不启用，孙进程无从定位");
+		return;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-grandchild-"));
+	const pidFile = join(dir, "grandchild.pid");
+	const contextUrl = pathToFileURL(join(root, "scripts/unit/lib/context.mjs")).href;
+	const script = `
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const { check: runCheck } = await import(${JSON.stringify(contextUrl)});
+await runCheck("模拟后台孙进程死锁", async () => {
+	// 孙进程（sleep）的父进程是 sh，不是 runner：只有按父子关系图收整棵树才够得着它。
+	spawn("sh", ["-c", \`sleep 60 & echo $! > ${"$"}{${JSON.stringify(pidFile)}}; wait\`], { stdio: "inherit" });
+	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+}, { timeoutMs: ${WATCHDOG_TIMEOUT_MS} });
+`;
+	let text = "";
+	try {
+		const env = { ...process.env, STEWARD_UNIT_BUILD: buildDir };
+		delete env.PI_UNIT_VERBOSE;
+		delete env.PI_UNIT_CHECK_TIMEOUT_MS;
+		const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		text = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+		assert(res.status === 1 && !res.error, `超时应以退出码 1 结束：status=${res.status} err=${res.error?.message} out=${text}`);
+		assert(text.includes("因单条用例超时提前终止"), `必须走超时收口路径：${text}`);
+		assert(await waitForFile(pidFile, 5_000), `孙进程 pid 未落盘，无法验证回收：${text}`);
+		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert(Number.isInteger(grandchildPid) && grandchildPid > 0, `pid 文件应为正整数，实际 ${JSON.stringify(readFileSync(pidFile, "utf8"))}`);
+		const goneOrZombie = () => {
+			if (!pidAlive(grandchildPid)) return true;
+			try {
+				const stat = readFileSync(`/proc/${grandchildPid}/stat`, "utf8");
+				const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+				return state === "Z" || state === "X";
+			} catch {
+				return true;
+			}
+		};
+		const deadline = Date.now() + 5_000;
+		while (!goneOrZombie() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert(goneOrZombie(), `超时收口应连孙进程(${grandchildPid})一起收掉，不得留孤儿`);
+	} finally {
+		try {
+			const pid = Number(readFileSync(pidFile, "utf8").trim());
+			if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+		} catch {
+			// 已经收掉或未写出 pid 文件。
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // 收口①：非法枚举值只该“跳过清理”，绝不能把异常抛回调用者——收尾路径上的异常会盖掉
 // `cleanupCreatedTempDirs()` 与 `process.exit(1)`（旧版表现：缺“提前终止”行，且对外吐出栈帧）。
 await check("unit runner：非法 STEWARD_UNIT_TEST_CHILD_ENUM 时超时退出仍清理临时目录并 exit(1)", async () => {
