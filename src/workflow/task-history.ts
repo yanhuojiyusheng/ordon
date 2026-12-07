@@ -85,9 +85,12 @@ function isValidOutcome(value: unknown): value is TaskHistoryOutcome {
 }
 
 function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
-	if (!line.trim()) return undefined;
+	// 行首 BOM（写文件的人用的编辑器留下的）会让这一行整条解析失败：展示、压缩、父链回溯都会静默当它不存在。
+	// 只剥行首那一个 BOM 字符，正文与其余行一个字节都不改。
+	const text = line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
+	if (!text.trim()) return undefined;
 	try {
-		const raw = JSON.parse(line) as Partial<TaskHistoryRecord>;
+		const raw = JSON.parse(text) as Partial<TaskHistoryRecord>;
 		if (!raw || typeof raw !== "object") return undefined;
 		if (
 			typeof raw.taskId !== "string" ||

@@ -1105,3 +1105,47 @@ await check("结单历史：压缩原子覆写失败时必须清理半成品 *.t
 	const leftoversAfterOk = readdirSync(logsDir).filter((n) => n.endsWith(".tmp"));
 	assert(leftoversAfterOk.length === 0, `成功路径也不得残留 *.tmp：${leftoversAfterOk.join(", ")}`);
 });
+
+await check("结单历史：首行带 BOM 时该行仍可解析（不改原字节），压缩重写后行序与首行内容不丢", () => {
+	// 只剥解析用的首个 BOM 字符：低于压缩阈值时文件字节一个字都不动，越过阈值后压缩也保留这一行。
+	const below = freshProject("history-bom-below");
+	ensureDirs(below.paths);
+	mkdirSync(dirname(below.paths.taskHistory), { recursive: true });
+	writeFileSync(
+		below.paths.taskHistory,
+		`\uFEFF${JSON.stringify(record("t-bom-first"))}\n${JSON.stringify(record("t-bom-second"))}\n`,
+		"utf8",
+	);
+	const beforeBytes = readFileSync(below.paths.taskHistory, "utf8");
+	assert(beforeBytes.startsWith("\uFEFF"), "前置：文件首字符必须是 BOM");
+	const readBelow = readTaskHistoryAll(below.paths);
+	assert(readBelow.length === 2, `首行带 BOM 时两行都必须读得出：${JSON.stringify(readBelow.map((row) => row.taskId))}`);
+	assert(readBelow[0].taskId === "t-bom-first", `首行不得因为 BOM 被丢掉：${JSON.stringify(readBelow)}`);
+	appendTaskHistory(below.paths, record("t-bom-third"));
+	assert(readFileSync(below.paths.taskHistory, "utf8").startsWith("\uFEFF"), "未触发压缩时不得改写文件字节（BOM 原样留着）");
+	assert(readTaskHistoryAll(below.paths).length === 3, "追加后三行都要读得出");
+
+	// 越过 600 行阈值：压缩重写只保留最近 500 条，BOM 首行若被当成坏行就会永久消失。
+	const above = freshProject("history-bom-compact");
+	ensureDirs(above.paths);
+	mkdirSync(dirname(above.paths.taskHistory), { recursive: true });
+	const rows = [record("t-bom-head")];
+	for (let i = 0; i < 599; i += 1) rows.push(record(`t-bom-h${i}`));
+	writeFileSync(above.paths.taskHistory, `\uFEFF${rows.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
+	const allAbove = readTaskHistoryAll(above.paths);
+	assert(allAbove.length === 600, `压缩前 600 行都要读得出（含 BOM 首行）：${allAbove.length}`);
+	assert(allAbove[0].taskId === "t-bom-head", `BOM 首行必须排在最前：${allAbove[0].taskId}`);
+	appendTaskHistory(above.paths, record("t-bom-new"));
+	const after = readTaskHistoryAll(above.paths);
+	assert(after.length === 500, `压缩后应保留最近 500 条：${after.length}`);
+	assert(after[after.length - 1].taskId === "t-bom-new", `最新一条必须在末尾：${after[after.length - 1].taskId}`);
+	// 601 行保留最后 500 条：索引 101 起 → t-bom-h100，顺序逐行保持。
+	assert(after[0].taskId === "t-bom-h100", `压缩后首行应是 t-bom-h100：${after[0].taskId}`);
+	const expected = ["t-bom-h100"];
+	for (let i = 101; i < 599; i += 1) expected.push(`t-bom-h${i}`);
+	expected.push("t-bom-new");
+	assert(
+		JSON.stringify(after.map((row) => row.taskId)) === JSON.stringify(expected),
+		`压缩后行序必须严格保持：${JSON.stringify(after.map((row) => row.taskId))}`,
+	);
+});

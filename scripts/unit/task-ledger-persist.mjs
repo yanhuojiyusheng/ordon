@@ -9378,6 +9378,64 @@ await check(
 	},
 );
 
+await check(
+	"task-ledger-persist/M13-首行 BOM 的结单历史仍是终结证据：已结单行不复活、无凭据孤儿照常可见、旧包保留，前台与 rack 同口径",
+	async () => {
+		const fixture = freshProject("legacy-bom-history");
+		const paths = fixture.paths;
+		writeFileSync(paths.tasks, snapshotV2Ledger([]), "utf8");
+		writeFileSync(paths.assignedTasks, snapshotLegacyPackage([ledgerRecord(paths, "t-done"), ledgerRecord(paths, "t-live")]), "utf8");
+		// 唯一那条终结证据就是文件首行，且首行带 BOM（外部编辑器留下的）：旧实现 JSON.parse 整行失败 → 证据丢失 → t-done 复活。
+		const doneRow = JSON.stringify({
+			version: 1,
+			taskId: "t-done",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "w1",
+			department: "研发部",
+			text: "已结单的历史行",
+			outcome: "done",
+			finishedAt: 1000,
+		});
+		mkdirSync(dirname(paths.taskHistory), { recursive: true });
+		writeFileSync(paths.taskHistory, `\uFEFF${doneRow}\n`, "utf8");
+		const historyBytes = readFileSync(paths.taskHistory);
+		const packBytes = readFileSync(paths.assignedTasks);
+		const first = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!first.has("t-done"), `带 BOM 的首行终结证据必须生效（t-done 不得复活）：${JSON.stringify([...first.keys()])}`);
+		assert(first.has("t-live"), `没有终结证据的孤儿必须照常可见：${JSON.stringify([...first.keys()])}`);
+		// rack 镜像同口径：不能因为首行 BOM 就把已结单的旧行显示回来。
+		const { readDiskTaskLedger } = await load("rack/member-tasks.js");
+		const rack = readDiskTaskLedger(paths.root);
+		assert(rack.ok === true, `rack 读取必须成功：${JSON.stringify(rack)}`);
+		assert(
+			!rack.tasks.some((rec) => rec.taskId === "t-done"),
+			`rack 侧同样不得复活 t-done：${JSON.stringify(rack.tasks.map((rec) => rec.taskId))}`,
+		);
+		assert(
+			rack.tasks.some((rec) => rec.taskId === "t-live"),
+			`rack 侧必须看到无终结证据的 t-live：${JSON.stringify(rack.tasks.map((rec) => rec.taskId))}`,
+		);
+		// 写盘：t-done 记进已迁移名单；t-live 无证据 → 旧包整份保留且字节不变。
+		const store = new TaskStore(paths, { onReadFault: () => {} });
+		store.load();
+		store.mutate((tasks, markDirty) => {
+			const rec = tasks.get("t-live");
+			if (rec) rec.title = "BOM 场景写盘";
+			markDirty();
+		});
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-done"), `t-done 必须记进已迁移名单：${JSON.stringify(ledgerHeader(paths))}`);
+		assert(ledgerHeader(paths).legacyUnverified?.includes("t-live"), `t-live 无证据必须进无凭据名单：${JSON.stringify(ledgerHeader(paths))}`);
+		assert(existsSync(paths.assignedTasks), "还有无凭据孤儿时旧包必须保留");
+		assert(packBytes.equals(readFileSync(paths.assignedTasks)), "保留的旧包字节必须逐字节不变");
+		assert(historyBytes.equals(readFileSync(paths.taskHistory)), "只读路径不得改写结单历史一个字节");
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!restart.has("t-done"), `重启后 t-done 仍不得复活：${JSON.stringify([...restart.keys()])}`);
+		assert(restart.has("t-live"), `重启后 t-live 仍须可见：${JSON.stringify([...restart.keys()])}`);
+	},
+);
+
 // ---------------------------------------------------------------- F8：旧包权威边界（v2 头 legacyMigrated）：同一快照两侧同时断言
 
 /** 按 v2 账本格式铺现场（`legacyMigrated` 缺省为不写）。 */
