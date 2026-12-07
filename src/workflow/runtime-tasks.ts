@@ -2271,6 +2271,11 @@ export class TaskController {
 		taskIdRaw: string,
 		patch: TaskPatchInput,
 	): Promise<UpdateTaskResult> {
+		if (this.host.closing) {
+			// 关闭期是「只收尾、不落新账」：绝不能走 TaskStore.mutate(closing) 的回调+afterWrite，
+			// 否则长转短会删掉旧账本仍在引用的正文，长转长会写出账本未提交的错配正文却假报成功。
+			return { ok: false, status: "blocked", message: "团队正在关闭，update_task 已拒绝（关闭期不落新账本）。" };
+		}
 		this.host.reload();
 		const cleanId = taskIdRaw.trim();
 		if (!cleanId) return { ok: false, status: "blocked", message: "update_task 的 taskId 不能为空" };

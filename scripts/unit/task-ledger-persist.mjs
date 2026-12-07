@@ -8149,6 +8149,42 @@ await check(
 );
 
 await check(
+	"task-ledger-persist/E17-update_task 关闭期拒绝：长转短不删旧正文、长转长不写错配、恢复后正常",
+	async () => {
+		const fixture = freshProject("update-closing");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {}, onChange: () => {} });
+		stubPool(rt);
+		try {
+			const long = "关闭期长正文。".repeat(200);
+			const created = await rt.createTask("w1", long);
+			const bodyPath = join(fixture.paths.root, "tasks", `${created.taskId}.md`);
+			const beforeBody = readFileSync(bodyPath, "utf8");
+			const beforeText = readTaskLedger(fixture.paths).get(created.taskId)?.text;
+			assert(beforeBody === long && beforeText === long, "前置：长正文与账本正文应一致");
+
+			rt.closing = true;
+			const closedShort = await rt.updateTask("boss", created.taskId, { goal: "关闭期短契约" });
+			const closedLong = await rt.updateTask("boss", created.taskId, { goal: `${long}关闭期长契约` });
+			rt.closing = false;
+			assert(
+				closedShort.ok === false && closedLong.ok === false && String(closedShort.message).includes("关闭"),
+				`关闭期 update_task 必须拒绝：${JSON.stringify({ closedShort, closedLong })}`,
+			);
+			assert(readFileSync(bodyPath, "utf8") === beforeBody, "关闭期拒绝不得删改旧正文");
+			assert(readTaskLedger(fixture.paths).get(created.taskId)?.text === beforeText, "关闭期拒绝不得改账本");
+			assert(!existsSync(`${bodyPath}.${process.pid}.tmp`), "关闭期拒绝不得残留临时文件");
+
+			const after = await rt.updateTask("boss", created.taskId, { goal: `${long}关闭后恢复` });
+			assert(after.ok && readFileSync(bodyPath, "utf8").includes("关闭后恢复"), `关闭结束后 update_task 应恢复：${JSON.stringify(after)}`);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
 	"task-ledger-persist/E15-缺字段记录：读账本显式报错并保留原文件，不得静默跳过再固化丢失",
 	async () => {
 		const fixture = freshProject("ledger-missing-field");
