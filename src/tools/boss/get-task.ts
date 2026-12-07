@@ -1,6 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { TASK_NOT_FOUND_PREFIX } from "../../workflow/runtime-tasks.js";
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -26,16 +27,22 @@ export function createGetTaskTool(getRuntime: (ctx: ExtensionContext) => Steward
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			const taskId = params.taskId?.trim();
 			const text = runtime.getTaskText({
 				taskId: params.taskId,
 				section: params.section,
 			});
+			// 显式 taskId 未命中只回一句「找不到任务：…」：必须标 isError，
+			// 否则模型会把查不到当成成功（与 finish_task/worktree/dept 的失败态对齐）。
+			const missing = Boolean(taskId) && text.startsWith(TASK_NOT_FOUND_PREFIX);
 			return {
 				content: [{ type: "text", text }],
 				details: {
+					ok: !missing,
 					...(params.taskId ? { taskId: params.taskId } : {}),
 					section: params.section ?? "assigned",
 				},
+				...(missing ? { isError: true } : {}),
 			};
 		},
 	};

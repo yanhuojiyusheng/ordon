@@ -242,6 +242,13 @@ class OwnershipRefused extends Error {
 
 /** 调度起跑窗口允许的行状态：write 任务排队时是 `queued`，其余是 `active`。 */
 const START_STATES: readonly TaskLifecycleState[] = ["active", "queued"];
+/**
+ * `getTaskText` 显式 taskId 未命中时回执的唯一前缀。
+ *
+ * 工具入口（`src/tools/boss/get-task.ts`）据此把回执标为失败态（`isError`）：
+ * 只有纯文本「找不到任务」而没有错误标记时，模型会把查不到当成成功返回。
+ */
+export const TASK_NOT_FOUND_PREFIX = "找不到任务：";
 /** 收尾窗口允许的行状态：成员已 `report(done)` 会把行翻成 `pending_review`，那也是本次回合的合法终态。 */
 const SETTLE_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
 
@@ -1487,7 +1494,7 @@ export class TaskController {
 			if (pending) {
 				return `[TASK ${cleanId}]\n状态：active\n负责人：${this.host.codenameOf(pending.target)}\n派活人：${pending.sender}\n\n${pending.text}`;
 			}
-			return `找不到任务：${cleanId}`;
+			return `${TASK_NOT_FOUND_PREFIX}${cleanId}`;
 		}
 
 		const allRecords = [...this.host.assignedTasks.values()];

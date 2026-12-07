@@ -136,6 +136,14 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 	return actingVacantDepts;
 }
 
+/**
+ * 成员侧 `get_task` 显式 taskId 未命中时回执的唯一前缀。
+ *
+ * 工具入口（`src/tools/member/get-task.ts`）据此把回执标为失败态（`isError`）：
+ * 只有纯文本「找不到你可以查看的未结单任务」而没有错误标记时，模型会把查不到当成成功返回。
+ */
+export const MEMBER_TASK_NOT_FOUND_PREFIX = "找不到你可以查看的未结单任务：";
+
 export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
 	const all = loadDiskTaskRecords(stewardRoot);
 	if (!all) return "暂时无法读取任务账本。";
@@ -208,7 +216,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 			}
 		}
 
-		return `找不到你可以查看的未结单任务：${taskId}`;
+		return `${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`;
 	}
 
 	const formatDiskInlinePlan = (raw: unknown): string => {

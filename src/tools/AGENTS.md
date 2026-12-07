@@ -11,4 +11,5 @@
 ## 开发规范与硬约束
 
 - **`exposure: "model-only"` 双侧对称**：除纯只读查询工具 `get_task` 对 `codemode` 脚本开放外，前后台其余全部写状态、控制流与管理工具（`wait`、`plan`、`hire`、`fire`、`dept`、`worktree`、`board`、`note`、`create_task`、`update_task`、`finish_task`、`rework_task`、`talk`、`report`、`pause`、`resume`）必须在 `boss/`、`member/`、`wait.ts` 中对称标为 `exposure: "model-only"`，禁止在 `codemode` 脚本内嵌套调用（受 `scripts/check-docs.mjs` 强校验）。
+- **失败回执必须带 `isError`**：`get_task` 显式 `taskId` 查不到（含成员越权/不存在）时，必须与 `finish_task` / `worktree` / `dept` 对齐返回 `isError: true` 与 `details.ok: false`，严禁只回一句纯文本让模型把失败当成功；命中与列表态保持成功。
 - **双侧参数与语义同构**：`boss/` 与 `member/` 中同名原语的参数契约、长度护栏（`TALK_MAX_CHARS`、`REWORK_MAX_CHARS`、`PLAN_MIN_STEPS..PLAN_MAX_STEPS`）与状态机边界（`talk` 不触发返工、`rework_task` 持久化 `lastReworkText` 且不重置 `plan`）必须保持严格一致；规则细则由 `src/prompts/*.md` 单一事实源承载，工具定义避免堆砌重复 `promptGuidelines`。

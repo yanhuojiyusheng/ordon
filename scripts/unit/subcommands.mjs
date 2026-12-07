@@ -95,6 +95,44 @@ await check("M7b：fire 失败回执带 isError，成功态不带", async () => 
 	assert(okRes.content[0].text === "已暂离 w1", "成功文案不变");
 });
 
+// ───────────────────────── get_task 未命中的错误标记 ─────────────────────────
+// 旧码传不存在/他人 taskId 只回「找不到任务：…」/「找不到你可以查看的未结单任务：…」，没有 isError：
+// 模型会把失败当成功。两侧只读入口都必须在未命中时标失败态，命中与列表态保持成功。
+await check("M7c：get_task 未命中带 isError，命中与列表态不带", async () => {
+	const { createGetTaskTool } = await load("tools/boss/get-task.js");
+	const { createMemberGetTaskTool } = await load("tools/member/get-task.js");
+	// 前缀取生产端导出的同一常量，文案漂移时用例与工具同步失效，而不是静默漏判。
+	const { TASK_NOT_FOUND_PREFIX } = await load("workflow/runtime-tasks.js");
+	const { MEMBER_TASK_NOT_FOUND_PREFIX } = await load("rack/member-tasks.js");
+	const bossMiss = `${TASK_NOT_FOUND_PREFIX}t-missing`;
+	const memberMiss = `${MEMBER_TASK_NOT_FOUND_PREFIX}t-missing`;
+	const boss = createGetTaskTool(() => ({
+		getTaskText: (options = {}) =>
+			options.taskId === "t-live" ? "[TASK t-live]\n状态：active" : bossMiss,
+	}));
+	const member = createMemberGetTaskTool((taskId) =>
+		taskId === undefined
+			? "[MY TASKS]\n暂时无未结单任务。"
+			: taskId === "t-live"
+				? "[TASK t-live]\n状态：queued"
+				: memberMiss,
+	);
+	const bossMissing = await boss.execute("boss-miss", { taskId: "t-missing" }, undefined, undefined, {});
+	assert(bossMissing.isError === true, `boss 未命中必须带 isError（旧码为 ${bossMissing.isError}）`);
+	assert(bossMissing.details.ok === false, "boss 未命中 details.ok 应为 false");
+	assert(bossMissing.content[0].text === bossMiss, "boss 失败文案不变");
+	const bossHit = await boss.execute("boss-hit", { taskId: "t-live" }, undefined, undefined, {});
+	assert(!bossHit.isError && bossHit.details.ok === true, `boss 命中应为成功，实际 isError=${bossHit.isError}`);
+	const memberMissing = await member.execute("member-miss", { taskId: "t-missing" });
+	assert(memberMissing.isError === true, `成员未命中必须带 isError（旧码为 ${memberMissing.isError}）`);
+	assert(memberMissing.details.ok === false, "成员未命中 details.ok 应为 false");
+	assert(memberMissing.content[0].text === memberMiss, "成员失败文案不变");
+	const memberHit = await member.execute("member-hit", { taskId: "t-live" });
+	assert(!memberHit.isError && memberHit.details.ok === true, `成员命中应为成功，实际 isError=${memberHit.isError}`);
+	const memberList = await member.execute("member-list", {});
+	assert(!memberList.isError, `不传 taskId 的列表态不应带 isError，实际 ${memberList.isError}`);
+});
+
 // ───────────────────────── M12：/steward 的子命令参数 ─────────────────────────
 // 三条都是「解析 / 参数取错」的毛病，所以直接调 runStewardCommand（生产走同一份代码）。
 const makeCmdDeps = (dir) => {
