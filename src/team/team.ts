@@ -86,8 +86,25 @@ export function writeTempFileKeepingMode(tmp: string, target: string, data: stri
 export function writeJsonAtomic(path: string, value: unknown): void {
 	mkdirSync(dirname(path), { recursive: true });
 	const tmp = `${path}.${process.pid}.tmp`;
-	writeTempFileKeepingMode(tmp, path, `${JSON.stringify(value, null, 2)}\n`);
-	renameSync(tmp, path);
+	let wroteTmp = false;
+	try {
+		writeTempFileKeepingMode(tmp, path, `${JSON.stringify(value, null, 2)}\n`);
+		wroteTmp = true;
+		renameSync(tmp, path);
+	} catch (error) {
+		// rename 失败（目标被换成目录、权限不足、跨设备）时，不要把写了一半的临时文件
+		// 留在目录里：否则每次重试都多一份 `*.tmp`，且全仓没有任何清扫点。
+		// 只清理「本次确实写成功」的 tmp：写失败时该路径不是我们的文件（可能是别人占位/权限故障），
+		// 越权删除会把故障原因一起抹掉。清理失败也原样抛出写盘错误，不伪装成清理失败。
+		if (wroteTmp) {
+			try {
+				rmSync(tmp, { force: true });
+			} catch {
+				// 清理是尽力而为，保留原始写盘错误。
+			}
+		}
+		throw error;
+	}
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

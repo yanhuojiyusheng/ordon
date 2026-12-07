@@ -7542,3 +7542,23 @@ await check(
 		}
 	},
 );
+
+await check(
+	"task-ledger-persist/E16-rename 失败：writeJsonAtomic 必须清掉自己的 *.tmp，不留垃圾",
+	async () => {
+		const { writeJsonAtomic } = await load("team/team.js");
+		const created = freshProject("json-atomic-tmp");
+		// 目标是个目录：临时文件能写出来，rename 一定失败（EISDIR/ENOTDIR）。
+		const target = join(created.paths.root, "atomic-target-is-a-dir");
+		mkdirSync(target, { recursive: true });
+		const tmp = `${target}.${process.pid}.tmp`;
+		let error;
+		try {
+			writeJsonAtomic(target, { version: 2, tasks: [] });
+		} catch (caught) {
+			error = caught;
+		}
+		assert(error !== undefined, "目标是目录时 writeJsonAtomic 必须失败");
+		assert(!existsSync(tmp), `rename 失败后不得残留临时文件：${tmp}`);
+	},
+);
