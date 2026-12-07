@@ -356,6 +356,13 @@ function isKeySummaryLine(rawLine: string): boolean {
 	return KEY_ZH_RE.test(stripped) || KEY_EN_RE.test(stripped);
 }
 
+/** 在总上限内拼出「主文本 + 固定后缀」：后缀先占预算，主文本不再把回执顶出 limit。 */
+function withReceiptSuffix(text: string, suffix: string, limit: number): string {
+	const budget = limit - suffix.length;
+	if (budget < 1) return clipText(`${text}${suffix}`, limit, "");
+	return `${clipText(text, budget, "").trimEnd()}${suffix}`;
+}
+
 /**
  * 抽取紧凑的回执摘要：短答复或失败报错直接返回；长答复优先抽取结构化要点（兼容中英文与 Markdown 粗体），
  * 超出上限时截断并指向 `reports/<taskId>.md`，避免长输出撑爆上级上下文。
@@ -371,7 +378,7 @@ export function summarizeReceipt(
 	if (error) {
 		const base = `[task ${taskId} failed] ${error.trim()}`;
 		const raw = timeoutDetail ? `${base}\n${timeoutDetail}` : base;
-		return raw.length <= limit ? raw : `${clipText(raw, limit)}（详见 ${reportFileName}）`;
+		return raw.length <= limit ? raw : withReceiptSuffix(raw, `（详见 ${reportFileName}）`, limit);
 	}
 	const trimmed = reply.trim();
 	if (!trimmed) return `(无正文输出，详见 ${reportFileName})`;
@@ -381,7 +388,7 @@ export function summarizeReceipt(
 	const picked = lines.filter((line) => isKeySummaryLine(line));
 	const source = picked.length >= 2 ? picked.join("\n") : trimmed;
 	if (source.length <= limit) {
-		return `${source}\n…（完整正文见 ${reportFileName}）`;
+		return withReceiptSuffix(source, `\n…（完整正文见 ${reportFileName}）`, limit);
 	}
-	return `${clipText(source, limit, "").trimEnd()}\n…（已摘要，完整正文见 ${reportFileName}）`;
+	return withReceiptSuffix(source, `\n…（已摘要，完整正文见 ${reportFileName}）`, limit);
 }

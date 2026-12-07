@@ -997,29 +997,59 @@ export function teamAt(root: string): { paths: StewardPaths; team: Team } {
 }
 
 /**
- * 读普通文件正文；路径被目录/特殊文件（FIFO、设备、套接字）占用时返回 `undefined`。
+ * 读看板正文；路径被普通读取可接受的特殊文件占用时返回空串，已存在但读不出来时返回可见告警。
  *
  * 不能直接 `readFileSync(path)`：FIFO 上没有写端时会同步阻塞到有写端出现（看板每轮都读，能把整个回合挂死），
  * 目录则招 EISDIR 被 catch 吞成空串。改为自己打开：POSIX 用带 `O_NONBLOCK` 的只读 open 拿 fd（FIFO 也立即返回），
  * 再 `fstat` 实际打开的描述符判普通文件——判型与读取看的是同一个 inode，不给「检查后被换掉」留窗口；
  * Windows 无 FIFO 且 `O_NONBLOCK` 不适用，直接普通打开。
+ *
+ * 读盘失败不能一律静默成空板：路径缺失/FIFO 占位/悬挂软链是既有占位，仍按空板处理且不告警；
+ * 但 `lstat/open/read` 遇上 EACCES/EPERM/EIO 等「已存在却读不动」的错，必须把原因和路径附回正文，
+ * 让 board 工具与状态块注入都能看见，而不是让用户以为看板是空的。
  */
-function readTextIfRegularFile(file: string): string | undefined {
+type BoardReadResult = { text: string; warning?: string };
+
+function unreadableBoard(file: string, reason: string): BoardReadResult {
+	return { text: "", warning: `看板存在但不可读（${reason}）：${file}` };
+}
+
+function readTextIfRegularFile(file: string): BoardReadResult {
 	let fd: number | undefined;
 	try {
+		const entry = lstatSync(file, { throwIfNoEntry: false });
+		if (!entry) return { text: "" };
+		if (entry.isSymbolicLink()) {
+			// 普通文件软链照常读；悬挂软链仍静默当缺失；指向非普通文件的软链要区别于直接 FIFO 占位，必须告警。
+			const target = statSync(file, { throwIfNoEntry: false });
+			if (!target) return { text: "" };
+			if (!target.isFile()) return unreadableBoard(file, "非普通文件");
+		} else if (entry.isFIFO()) {
+			// 直接 FIFO 占位是读入口的正常空板语义（例如等待写端），不能把它升级成告警。
+			return { text: "" };
+		} else if (!entry.isFile()) {
+			return unreadableBoard(file, "非普通文件");
+		}
 		fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-		if (!fstatSync(fd).isFile()) return undefined;
-		return readFileSync(fd, "utf8");
-	} catch {
-		return undefined;
+		if (!fstatSync(fd).isFile()) return unreadableBoard(file, "非普通文件");
+		return { text: readFileSync(fd, "utf8") };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// 判型后目标被删（含悬挂软链目标消失）仍按缺失处理；其余 IO 错误不得再伪装成空板。
+		if (code === "ENOENT") return { text: "" };
+		return unreadableBoard(file, code ?? (error as Error).message);
 	} finally {
 		if (fd !== undefined) closeSync(fd);
 	}
 }
 
-/** 读共享黑板；不存在或路径被非普通文件占用时返回空串。 */
+function renderBoardRead(result: BoardReadResult): string {
+	return result.warning ? result.warning : result.text;
+}
+
+/** 读共享黑板；不存在或路径被 FIFO/悬挂软链占用时返回空串。 */
 export function readBoard(paths: StewardPaths): string {
-	return readTextIfRegularFile(boardFile(paths)) ?? "";
+	return renderBoardRead(readTextIfRegularFile(boardFile(paths)));
 }
 
 /** 写共享黑板（boss 用）。 */
@@ -1030,11 +1060,11 @@ export function writeBoard(paths: StewardPaths, content: string): string {
 	return file;
 }
 
-/** 读部门级看板；不存在、部门名为空或路径被非普通文件占用时返回空串。 */
+/** 读部门级看板；不存在、部门名为空或路径被 FIFO/悬挂软链占用时返回空串。 */
 export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): string {
 	const name = department.trim();
 	if (!name) return "";
-	return readTextIfRegularFile(departmentBoardFile(paths, name)) ?? "";
+	return renderBoardRead(readTextIfRegularFile(departmentBoardFile(paths, name)));
 }
 
 /** 原子写入部门级看板（对应部门部长用）。 */

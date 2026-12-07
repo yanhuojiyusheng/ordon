@@ -263,6 +263,9 @@ function settledTaskIds(paths: StewardPaths): Set<string> {
 			// 没有历史文件/读不出来不影响迁移主路径：没有证据就按「从未迁入」处理。
 			continue;
 		}
+		// 首行 BOM（外部编辑器/Windows 工具留下）会让 JSON.parse 整行失败：唯一那条终结证据就这么丢了，
+		// 已结单孤儿随即复活。只剥文件首个字符，其余行一个字节都不许改。
+		if (content.charCodeAt(0) === 0xfeff) content = content.slice(1);
 		for (const line of content.split("\n")) {
 			if (!line.trim()) continue;
 			try {

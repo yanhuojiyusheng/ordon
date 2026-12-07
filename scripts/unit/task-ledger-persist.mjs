@@ -33,6 +33,7 @@ const { ProjectBusyError } = await load("project/lock.js");
 const { readTaskLedger, readTaskLedgerState, writeTaskLedger, TaskLedgerUnpersistedError, TaskStore } =
 	await load("workflow/task-store.js");
 const { reportFile } = await load("project/paths.js");
+const { appendTaskHistory } = await load("workflow/task-history.js");
 
 /**
  * 返工起跑提示的正文判据：早期合并段随提示词带上，最新段由账本 `lastReworkText`（[TASKS]/`get_task`）承载；
@@ -7582,10 +7583,13 @@ await check("task-ledger-persist/update-task-cross-process：锁外合并不得�
 		} catch (error) {
 			failure = error;
 		} finally {
-			await new Promise((resolve) => {
-				child.once("exit", resolve);
-				child.kill("SIGKILL");
-			});
+			// 子进程可能早就退出了：先看 exitCode/signalCode，否则事后挂的 exit 监听永远等不到（用例超时）。
+			if (child.exitCode === null && child.signalCode === null) {
+				await new Promise((resolve) => {
+					child.once("exit", resolve);
+					child.kill("SIGKILL");
+				});
+			}
 			await rt.stopAndWait();
 			rt.stop();
 		}
@@ -9101,13 +9105,17 @@ await check(
 		const journal = await load("workflow/task-journal.js");
 		const fixture = freshProject("legacy-journal-chain");
 		const paths = fixture.paths;
-		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-old")] }));
-		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		// 迁移证据来自主表本身：这一行写盘前就已经在 v2 里（旧包只是残留副本），同锁完整合并后必清理。
+		// 无迁移证据的孤儿（v2 里没有、也没有终结历史）不在本条覆盖内 —— 那条是 M7b 的口径（旧包必须保留）。
+		const oldRow = ledgerRecord(paths, "t-old");
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [oldRow] }));
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [oldRow] }));
 		// 真实 journal 链（`updateTasks`）：同一把锁内读旧包 → 合并 → 写盘。凭据必须随之交上去，
 		// 否则「完整合并」永远清不掉旧包。
 		journal.updateTasks(paths, (tasks) => tasks);
 		assert(!existsSync(paths.assignedTasks), "完整合并（同锁读改写）后旧包必须被清理");
-		assert(readTaskLedger(paths).has("t-old"), "合并进来的旧行必须落进 v2");
+		assert(readTaskLedger(paths).has("t-old"), "已在主表的旧行写盘后必须仍在 v2");
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-old"), `已在主表的旧行必须记进已迁移名单：${JSON.stringify(ledgerHeader(paths))}`);
 		// 停活/结单式整行删除：旧包又被手工放回（含同一条），本锁内读后写删行 —— 不得被旧包复活。
 		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-old")] }));
 		writeFileSync(
@@ -9127,6 +9135,88 @@ await check(
 		assert(!existsSync(paths.assignedTasks), "已迁移行的故意删除不阻挡旧包清理");
 		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
 		assert(!restart.has("t-old"), `同锁链路删掉的行不得被旧包复活：${JSON.stringify([...restart.keys()])}`);
+	},
+);
+
+await check(
+	"task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行不被盖章、旧包保留、行仍可见（名单不扩）",
+	async () => {
+		const journal = await load("workflow/task-journal.js");
+		const fixture = freshProject("legacy-journal-orphan");
+		const paths = fixture.paths;
+		// 旧包有 t-orphan，v2 是空表、没有 legacyMigrated，结单历史也认不出它：没有任何迁移证据。
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-orphan")] }));
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		const packBytes = readFileSync(paths.assignedTasks);
+		// 真实 journal 链（`updateTasks`）：同一把锁内读旧包 → 合并 → 写盘。读侧判出的无凭据名单必须随凭据一起
+		// 交回写侧（`39ebf0b` 透传 `state.legacyUnverified`），否则这里首写就会盖章 + 删包。
+		journal.updateTasks(paths, (tasks) => tasks);
+		const header = ledgerHeader(paths);
+		assert(existsSync(paths.assignedTasks), "无迁移证据的孤儿必须保留旧包（它是唯一的修复依据）");
+		assert(packBytes.equals(readFileSync(paths.assignedTasks)), "保留的旧包字节必须逐字节不变");
+		assert(
+			!(header.legacyMigrated ?? []).includes("t-orphan"),
+			`无凭据孤儿不得进已迁移名单：${JSON.stringify(header.legacyMigrated)}`,
+		);
+		assert(
+			(header.legacyUnverified ?? []).includes("t-orphan"),
+			`无凭据孤儿必须落进 legacyUnverified：${JSON.stringify(header.legacyUnverified)}`,
+		);
+		assert(readTaskLedger(paths).has("t-orphan"), "孤儿行必须照常可见（只补回不隐去）");
+		// 再写一轮：名单不许靠「上一轮自己写进头的 unverified」翻转成已迁移（不扩名单、不再删包）。
+		journal.updateTasks(paths, (tasks) => tasks);
+		const header2 = ledgerHeader(paths);
+		assert(existsSync(paths.assignedTasks), "第二轮同锁写盘后旧包仍必须保留");
+		assert(
+			!(header2.legacyMigrated ?? []).includes("t-orphan"),
+			`第二轮也不得给无凭据孤儿盖章：${JSON.stringify(header2.legacyMigrated)}`,
+		);
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(restart.has("t-orphan"), `重启后孤儿仍须可见：${JSON.stringify([...restart.keys()])}`);
+		assert(existsSync(paths.assignedTasks), "重启读不得清理无凭据孤儿的旧包");
+		// 拿到终结证据（结单历史认出它 + 主表里已按结单删掉这行）后自然转为已迁移：旧包才允许清理。
+		mkdirSync(paths.reports, { recursive: true });
+		appendTaskHistory(paths, {
+			version: 1,
+			taskId: "t-orphan",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "w1",
+			department: "研发部",
+			text: "孤儿单结单",
+			outcome: "done",
+			createdAt: 1000,
+			finishedAt: 1001,
+		});
+		// 结单语义 = 历史留痕 + 从主表移出（走结单/停活那条整行删除路径，`finish_task` 就是它）：
+		// 只写历史不移出的话它仍是「还在跑的无凭据孤儿」，旧包必须继续留着。
+		let credential;
+		const ledger = readTaskLedgerState(paths, { onLegacyRead: (read) => (credential = read) }).tasks;
+		ledger.delete("t-orphan");
+		writeTaskLedger(paths, ledger, {
+			...(credential ? { legacyRead: credential } : {}),
+			legacyMigrated: ledgerHeader(paths).legacyMigrated ?? [],
+			legacyUnverified: ledgerHeader(paths).legacyUnverified ?? [],
+		});
+		assert(ledgerHeader(paths).tasks.every((rec) => rec.taskId !== "t-orphan"), "前缀：结单后主表里不该再有 t-orphan");
+		// 升格发生在**读**侧：主表里已经没有这行、历史又认出「迁入过且已终结」才转成已记账。
+		// 结单那一写本身仍然带着上一轮的 legacyUnverified，所以旧包这时还得留着。
+		assert(existsSync(paths.assignedTasks), "结单那一次写盘还带着旧的 legacyUnverified，旧包应保留到读侧升格");
+		const promoted = readTaskLedgerState(paths, { onLegacyRead: (read) => (credential = read) });
+		assert(!promoted.tasks.has("t-orphan"), `升格后孤儿必须被隐去：${JSON.stringify([...promoted.tasks.keys()])}`);
+		assert(promoted.legacyMigrated.includes("t-orphan"), `升格后必须记进已迁移名单：${JSON.stringify(promoted.legacyMigrated)}`);
+		assert(!promoted.legacyUnverified.includes("t-orphan"), `升格后不得再留在无凭据名单：${JSON.stringify(promoted.legacyUnverified)}`);
+		writeTaskLedger(paths, promoted.tasks, {
+			...(credential ? { legacyRead: credential } : {}),
+			legacyMigrated: promoted.legacyMigrated,
+			legacyUnverified: promoted.legacyUnverified,
+		});
+		assert(!existsSync(paths.assignedTasks), "拿到终结证据后旧包必须被清理");
+		assert(
+			(ledgerHeader(paths).legacyMigrated ?? []).includes("t-orphan"),
+			`拿到终结证据后必须记进已迁移名单：${JSON.stringify(ledgerHeader(paths).legacyMigrated)}`,
+		);
 	},
 );
 
@@ -9371,6 +9461,64 @@ await check(
 			`rack 侧也必须看到孤儿：${JSON.stringify(rack)}`,
 		);
 		assert(existsSync(paths.assignedTasks) && packHash() === before, "rack 只读消费不得落盘/删包");
+	},
+);
+
+await check(
+	"task-ledger-persist/M13-首行 BOM 的结单历史仍是终结证据：已结单行不复活、无凭据孤儿照常可见、旧包保留，前台与 rack 同口径",
+	async () => {
+		const fixture = freshProject("legacy-bom-history");
+		const paths = fixture.paths;
+		writeFileSync(paths.tasks, snapshotV2Ledger([]), "utf8");
+		writeFileSync(paths.assignedTasks, snapshotLegacyPackage([ledgerRecord(paths, "t-done"), ledgerRecord(paths, "t-live")]), "utf8");
+		// 唯一那条终结证据就是文件首行，且首行带 BOM（外部编辑器留下的）：旧实现 JSON.parse 整行失败 → 证据丢失 → t-done 复活。
+		const doneRow = JSON.stringify({
+			version: 1,
+			taskId: "t-done",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "w1",
+			department: "研发部",
+			text: "已结单的历史行",
+			outcome: "done",
+			finishedAt: 1000,
+		});
+		mkdirSync(dirname(paths.taskHistory), { recursive: true });
+		writeFileSync(paths.taskHistory, `\uFEFF${doneRow}\n`, "utf8");
+		const historyBytes = readFileSync(paths.taskHistory);
+		const packBytes = readFileSync(paths.assignedTasks);
+		const first = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!first.has("t-done"), `带 BOM 的首行终结证据必须生效（t-done 不得复活）：${JSON.stringify([...first.keys()])}`);
+		assert(first.has("t-live"), `没有终结证据的孤儿必须照常可见：${JSON.stringify([...first.keys()])}`);
+		// rack 镜像同口径：不能因为首行 BOM 就把已结单的旧行显示回来。
+		const { readDiskTaskLedger } = await load("rack/member-tasks.js");
+		const rack = readDiskTaskLedger(paths.root);
+		assert(rack.ok === true, `rack 读取必须成功：${JSON.stringify(rack)}`);
+		assert(
+			!rack.tasks.some((rec) => rec.taskId === "t-done"),
+			`rack 侧同样不得复活 t-done：${JSON.stringify(rack.tasks.map((rec) => rec.taskId))}`,
+		);
+		assert(
+			rack.tasks.some((rec) => rec.taskId === "t-live"),
+			`rack 侧必须看到无终结证据的 t-live：${JSON.stringify(rack.tasks.map((rec) => rec.taskId))}`,
+		);
+		// 写盘：t-done 记进已迁移名单；t-live 无证据 → 旧包整份保留且字节不变。
+		const store = new TaskStore(paths, { onReadFault: () => {} });
+		store.load();
+		store.mutate((tasks, markDirty) => {
+			const rec = tasks.get("t-live");
+			if (rec) rec.title = "BOM 场景写盘";
+			markDirty();
+		});
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-done"), `t-done 必须记进已迁移名单：${JSON.stringify(ledgerHeader(paths))}`);
+		assert(ledgerHeader(paths).legacyUnverified?.includes("t-live"), `t-live 无证据必须进无凭据名单：${JSON.stringify(ledgerHeader(paths))}`);
+		assert(existsSync(paths.assignedTasks), "还有无凭据孤儿时旧包必须保留");
+		assert(packBytes.equals(readFileSync(paths.assignedTasks)), "保留的旧包字节必须逐字节不变");
+		assert(historyBytes.equals(readFileSync(paths.taskHistory)), "只读路径不得改写结单历史一个字节");
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!restart.has("t-done"), `重启后 t-done 仍不得复活：${JSON.stringify([...restart.keys()])}`);
+		assert(restart.has("t-live"), `重启后 t-live 仍须可见：${JSON.stringify([...restart.keys()])}`);
 	},
 );
 
@@ -9754,5 +9902,103 @@ await check(
 			await stopSnapshotFront(front);
 		}
 		assert(existsSync(fixture.paths.assignedTasks), "盲区路径不得删除旧包");
+	},
+);
+
+await check(
+	"task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.mutate 插入 8 行、父进程同时读改自己的行，盘上三条前缀全在、无覆盖写、无复活",
+	async () => {
+		const fixture = freshProject("cross-process-mutate");
+		buildTeam(fixture);
+		const paths = fixture.paths;
+		const baseId = "t-base";
+		const store = new TaskStore(paths);
+		store.mutate((tasks, markDirty) => {
+			tasks.set(baseId, {
+				taskId: baseId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "父进程的基线工单",
+				state: "active",
+				createdAt: 1000,
+			});
+			markDirty();
+		});
+		const probe = `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [buildDir, root, prefix, count, doneFile] = process.argv.slice(2);
+const mod = (p) => import(pathToFileURL(join(buildDir, p)).href);
+const { stewardPaths } = await mod("project/paths.js");
+const { TaskStore } = await mod("workflow/task-store.js");
+const store = new TaskStore(stewardPaths(root));
+store.load();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+for (let i = 0; i < Number(count); i += 1) {
+	const id = prefix + "-" + i;
+	let applied = false;
+	// 每次只抢一次锁（timeoutMs: 0），失败就随机退避再抢：同步等锁在多方争抢时会活锁，卡死整条用例。
+	for (let attempt = 0; attempt < 400 && !applied; attempt += 1) {
+		const res = store.mutate((tasks, markDirty) => {
+			tasks.set(id, { taskId: id, target: "w1", assigner: "boss", assignerLabel: "boss", text: id + " 的活", state: "active", createdAt: 1000 + i });
+			markDirty();
+		}, { retry: { attempts: 1, intervalMs: 0 } });
+		if (res.applied === true) applied = true;
+		else await sleep(1 + Math.floor(Math.random() * 4));
+	}
+	if (!applied) {
+		writeFileSync(doneFile, "unapplied");
+		process.exit(3);
+	}
+}
+writeFileSync(doneFile, "done");
+process.exit(0);
+`;
+		const probePath = join(fixture.dir, "child-mutate.mjs");
+		writeFileSync(probePath, probe, "utf8");
+		const prefixes = ["p1", "p2", "p3"];
+		const count = 8;
+		const doneFiles = prefixes.map((prefix) => join(fixture.dir, `done-${prefix}`));
+		// exit 必须在 spawn 当场就挂上：子进程可能在前面的父进程轮次里就跑完，事后再 listen 会永远等不到。
+		const children = prefixes.map((prefix, index) => {
+			const child = spawn(process.execPath, [probePath, buildDir, fixture.dir, prefix, String(count), doneFiles[index]], {
+				stdio: "ignore",
+			});
+			const exit =
+				child.exitCode !== null
+					? Promise.resolve(child.exitCode)
+					: new Promise((resolve) => {
+							child.once("exit", (code, signal) => resolve(code ?? `signal:${signal}`));
+							child.once("error", (error) => resolve(`error:${error.message}`));
+						});
+			return { child, exit };
+		});
+		// 父进程在同窗口里反复读改写自己那一行：每次都必须基于锁内最新盘面，不能覆盖子进程刚插入的行。
+		for (let round = 0; round < 12; round += 1) {
+			store.mutate((tasks, markDirty) => {
+				const rec = tasks.get(baseId);
+				if (rec) rec.title = `父进程第 ${round} 轮`;
+				markDirty();
+			});
+			await new Promise((resolve) => setTimeout(resolve, 3));
+		}
+		// 子进程必须在上限内退出：拿不到锁就重试，卡死会把整个域拖到用例超时。
+		const exits = await Promise.race([
+			Promise.all(children.map((entry) => entry.exit)),
+			new Promise((resolve) => setTimeout(() => resolve("timeout"), 40_000)),
+		]);
+		if (exits === "timeout") {
+			for (const entry of children) entry.child.kill("SIGKILL");
+			assert(false, "子进程 40s 内未退出（锁重试卡死或子进程泄漏）");
+		}
+		assert(exits.every((code) => code === 0), `子进程必须全部成功退出：${JSON.stringify(exits)}`);
+		const final = readTaskLedger(paths);
+		for (const prefix of prefixes) {
+			const rows = [...final.keys()].filter((taskId) => taskId.startsWith(`${prefix}-`));
+			assert(rows.length === count, `子进程 ${prefix} 的 ${count} 行必须一行不丢：${JSON.stringify(rows)}`);
+		}
+		assert(final.has(baseId), "父进程那一行不得被子进程覆盖掉");
+		assert(final.size === count * prefixes.length + 1, `盘上只能有 ${count * prefixes.length + 1} 行：${final.size}`);
 	},
 );

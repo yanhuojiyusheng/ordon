@@ -1,14 +1,16 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { createServer } from "node:http";
+import { pathToFileURL } from "node:url";
 import {
 	LiveContext,
 	ROLE_TOOLS,
 	StewardRuntime,
 	assert,
 	authorize,
+	buildDir,
 	check,
 	ensureDirs,
 	handoverModule,
@@ -18,6 +20,7 @@ import {
 	load,
 	loadTeam,
 	root,
+	waitForChildFile,
 	saveTeam,
 	skip,
 	stewardPaths,
@@ -7153,6 +7156,211 @@ await check("task-model/fire-keeps-reported-usage：report(done) 登记后未结
 	} finally {
 		await dispose();
 	}
+});
+
+await check("journal：两个前台进程并发 updateTasks 追加不同工单，一条都不能丢（读改写都在同一把锁内）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-journal-concurrent-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const children = ["a", "b"].map((prefix) =>
+		spawn(process.execPath, [
+			"--input-type=module",
+			"-e",
+			`
+		const [journalModule, pathsModule, cwd, prefix, count] = process.argv.slice(1);
+		const { updateTasks } = await import(journalModule);
+		const { stewardPaths } = await import(pathsModule);
+		const paths = stewardPaths(cwd);
+		for (let i = 0; i < Number(count); i += 1) {
+			updateTasks(paths, (tasks) => [...tasks, {
+					taskId: prefix + "-" + i,
+				target: "w1",
+				text: prefix + " " + i,
+				sessionId: "sess-" + prefix,
+				sender: "阿岩",
+				generation: 1,
+				acceptedAt: 1000 + i,
+			}]);
+		}
+		`,
+			pathToFileURL(join(buildDir, "workflow/task-journal.js")).href,
+			pathToFileURL(join(buildDir, "project/paths.js")).href,
+			dir,
+			prefix,
+			"8",
+		], { stdio: ["ignore", "ignore", "inherit"] },
+		),
+	);
+	try {
+		const exits = children.map((child) => new Promise((resolve) => child.once("exit", (code) => resolve(code))));
+		const codes = await Promise.all(exits);
+		assert(codes.every((code) => code === 0), `并发追加子进程必须全部成功：${JSON.stringify(codes)}`);
+		const { readTaskLedger } = await load("workflow/task-store.js");
+		const ledger = readTaskLedger(paths);
+		const ids = new Set([...ledger.keys()]);
+		const expected = ["a", "b"].flatMap((prefix) => Array.from({ length: 8 }, (_, i) => `${prefix}-${i}`));
+		const missing = expected.filter((id) => !ids.has(id));
+		assert(missing.length === 0, `并发读改写丢了 ${missing.length} 条工单（旧快照覆盖写）：${JSON.stringify(missing)}`);
+		assert(ledger.size === expected.length, `账本条数应为 ${expected.length}，实际 ${ledger.size}`);
+		assert(!readdirSync(dirname(paths.tasks)).some((name) => name.endsWith(".tmp")), "成功落盘不得残留半写 tmp");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("journal：落盘 rename 前被 SIGKILL，账本保持上一版可读、锁不粘死、重放幂等", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-journal-crash-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const { updateTasks } = await load("workflow/task-journal.js");
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	try {
+		updateTasks(paths, (tasks) => [...tasks, {
+			...{
+				taskId: "pre-1",
+				target: "w1",
+				text: "pre",
+				sessionId: "sess-pre",
+				sender: "阿岩",
+				generation: 1,
+				acceptedAt: 1000,
+			},
+		}]);
+		const before = readFileSync(paths.tasks, "utf8");
+		const ready = join(dir, "crash-ready");
+		const release = join(dir, "crash-release");
+		const child = spawn(process.execPath, [
+			"--input-type=module",
+			"-e",
+			`
+		import fs from "node:fs";
+		import { basename } from "node:path";
+		import { syncBuiltinESMExports } from "node:module";
+		const [journalModule, pathsModule, cwd, ready, release] = process.argv.slice(1);
+		let armed = true;
+		const rename = fs.renameSync;
+		fs.renameSync = (source, target) => {
+			if (armed && basename(target) === "tasks.json") {
+				armed = false;
+				fs.writeFileSync(ready, "ready");
+				const pause = new Int32Array(new SharedArrayBuffer(4));
+				const deadline = Date.now() + 15_000;
+				while (!fs.existsSync(release) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 10);
+				if (!fs.existsSync(release)) throw new Error("crash 探针等待超时");
+			}
+			rename(source, target);
+		};
+		syncBuiltinESMExports();
+		const { updateTasks } = await import(journalModule);
+		const { stewardPaths } = await import(pathsModule);
+		updateTasks(stewardPaths(cwd), (tasks) => [...tasks, {
+			taskId: "crash-row",
+			target: "w1",
+			text: "crash",
+			sessionId: "sess-crash",
+			sender: "阿岩",
+			generation: 1,
+			acceptedAt: 1001,
+		}]);
+		`,
+			pathToFileURL(join(buildDir, "workflow/task-journal.js")).href,
+			pathToFileURL(join(buildDir, "project/paths.js")).href,
+			dir,
+			ready,
+			release,
+		], { stdio: ["ignore", "ignore", "inherit"] });
+		const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve(signal ?? code)));
+		await waitForChildFile(ready, child);
+		// 在 rename 落地前杀掉进程：模拟崩溃在「已写 tmp、未发布」这一刻。
+		child.kill("SIGKILL");
+		assert(await exited === "SIGKILL", "崩溃探针应被 SIGKILL 终止");
+		assert(readFileSync(paths.tasks, "utf8") === before, "崩溃不得改变已提交的账本字节");
+		const ledger = readTaskLedger(paths);
+		assert(ledger.has("pre-1") && ledger.size === 1, `崩溃后账本应保持上一版可读（pre-1 单条），实际 ${[...ledger.keys()]}`);
+		assert(!ledger.has("crash-row"), "未发布的写入不得出现在账本里");
+		// 崩溃后锁必须已释放（sqlite 句柄随进程退出关闭），且回放同一份快照幂等。
+		const replay = () => updateTasks(paths, (tasks) => tasks.map((task) => ({ ...task })));
+		replay();
+		const once = readFileSync(paths.tasks, "utf8");
+		replay();
+		assert(readFileSync(paths.tasks, "utf8") === once, "journal 重放必须幂等（两次回放字节一致）");
+		assert(readTaskLedger(paths).size === 1, "重放不得凭空长出工单");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("journal：updateTasks 透传 legacyUnverified（无凭据孤儿不盖章、旧包不删，与 TaskStore 同口径）", async () => {
+	const { readTaskLedgerState } = await load("workflow/task-store.js");
+	const { updateTasks } = await load("workflow/task-journal.js");
+	const { TaskStore } = await load("workflow/task-store.js");
+	// 混合旧包 fixture：v2 账本已存在（哪怕只有一条）+ 旧包里的孤儿行（没在 v2、结单历史也认不出）。
+	// 这种行的迁移证据只能靠“不是无凭据”来证明，任何一次写盘都不许把它当已迁移。
+	const makeFixture = (label) => {
+		const dir = mkdtempSync(join(tmpdir(), `steward-journal-unverified-${label}-`));
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		writeFileSync(paths.tasks, `${JSON.stringify({
+			version: 2,
+			tasks: [{ taskId: "live-1", target: "w1", text: "live", state: "active", assigner: "boss", createdAt: 1000 }],
+		}, null, 2)}\n`);
+		writeFileSync(paths.assignedTasks, `${JSON.stringify({
+			version: 1,
+			tasks: [{ taskId: "orphan-1", target: "w1", text: "orphan" }],
+		}, null, 2)}\n`);
+		return { dir, paths };
+	};
+	const readHeader = (paths) => JSON.parse(readFileSync(paths.tasks, "utf8"));
+	const assertUnproven = (paths, label) => {
+		const header = readHeader(paths);
+		assert(
+			(header.legacyUnverified ?? []).includes("orphan-1"),
+			`${label}：无凭据孤儿必须持久在 legacyUnverified（旧实现会变形）：${JSON.stringify({ legacyMigrated: header.legacyMigrated, legacyUnverified: header.legacyUnverified })}`,
+		);
+		assert(
+			!(header.legacyMigrated ?? []).includes("orphan-1"),
+			`${label}：无凭据孤儿不得被盖章 legacyMigrated（盖章后下次写盘会删旧包、丢修复依据）`,
+		);
+		assert(existsSync(paths.assignedTasks), `${label}：旧包必须保留（至少为了孤儿行）`);
+	};
+	const journalFixture = makeFixture("journal");
+	try {
+			const baseline = readTaskLedgerState(journalFixture.paths);
+			assert(baseline.legacyUnverified.includes("orphan-1"), "前置：本次读应把 orphan-1 判为无凭据孤儿");
+			updateTasks(journalFixture.paths, (tasks) => tasks.map((task) => ({ ...task })));
+			assertUnproven(journalFixture.paths, "journal updateTasks");
+			const reread = readTaskLedgerState(journalFixture.paths);
+			assert(reread.legacyUnverified.includes("orphan-1"), "journal updateTasks：重读仍是无凭据孤儿");
+			assert(reread.tasks.has("orphan-1") && reread.tasks.has("live-1"), "journal updateTasks：孤儿仍可见、活行不丢");
+		} finally {
+			rmSync(journalFixture.dir, { recursive: true, force: true });
+		}
+		// 同 fixture 走 TaskStore（小奚侧已传 legacyUnverified）：两路必须给出同一份头/同一条旧包去留。
+		const storeFixture = makeFixture("store");
+		try {
+			const store = new TaskStore(storeFixture.paths);
+			const added = store.mutate((tasks) => {
+				tasks.set("extra-1", { taskId: "extra-1", target: "w1", text: "extra", state: "active", assigner: "boss", createdAt: 1001 });
+			}, { retry: { attempts: 0, intervalMs: 0 } });
+			assert(added.applied, `前置：TaskStore 写盘应成功：${added.reason ?? ""}`);
+			assertUnproven(storeFixture.paths, "TaskStore");
+		} finally {
+			rmSync(storeFixture.dir, { recursive: true, force: true });
+		}
+});
+
+await check("lock：全仓 withStateLock 调用点不传 async 回调（跨 await 持锁）", async () => {
+	const offenders = [];
+	for (const file of readdirSync(join(root, "src"), { recursive: true })) {
+		if (!String(file).endsWith(".ts")) continue;
+		const text = readFileSync(join(root, "src", String(file)), "utf8");
+		// 只认「锁调用后紧跟的实参里出现 async」：正常回调 `() => {...}`、带 await 的同步块都不会命中。
+		const pattern = /with(?:StateLock|PathLock|FileLock)\([^;]{0,200}?async\s*(?:\(|function|\w+\s*=>)/g;
+		for (const match of text.matchAll(pattern)) {
+			offenders.push(`${file}: ${match[0].split("\n")[0].trim().slice(0, 80)}`);
+		}
+	}
+	assert(offenders.length === 0, `锁回调不得是 async（finally 会在首个 await 处提前解锁）：${JSON.stringify(offenders)}`);
 });
 
 await check("report：笔记原子写 rename 失败只清理本次 tmp，旧笔记与原始错误都保留", async () => {
