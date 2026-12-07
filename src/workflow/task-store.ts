@@ -155,6 +155,13 @@ export type LegacyAssignedRead =
 export interface LegacyLedgerFaultSink {
 	onLegacyFault?: (message: string) => void;
 	/**
+	 * v1 旧运行快照 `tasks.json` 里的记录级非法 state：按迁移兼容逐行跳过，只给一条诊断。
+	 *
+	 * 与 `onLegacyFault` 分开：去重键不同（主账本 vs 旧包），同一事件不会互相吞掉告警；
+	 * 也不许把这份诊断当成「整本账读不出来」（主账本其余行仍然可读）。
+	 */
+	onSnapshotFault?: (message: string) => void;
+	/**
 	 * 本次读取对旧包的解析结果（即 `readLegacyAssigned` 的返回值）。
 	 *
 	 * 读改写链路（`TaskStore.commitOnce`）靠它把「这张 map 确实来自一次成功的旧包合并」传给随后的
@@ -249,6 +256,10 @@ function legacyUnmergedMessage(paths: StewardPaths, invalid: readonly string[], 
 	if (invalid.length > 0) parts.push(`${invalid.length} 条记录非法（${invalid.join("；")}）`);
 	if (unmerged.length > 0) parts.push(`${unmerged.length} 条记录未进入主账本（${unmerged.join("、")}）`);
 	return `旧任务账本 assigned-tasks.json 未能完整合并（${parts.join("；")}），已保留原文件待人工确认：${paths.assignedTasks}`;
+}
+
+function snapshotUnmergedMessage(paths: StewardPaths, invalid: readonly string[]): string {
+	return `旧快照 tasks.json（v1）有 ${invalid.length} 条记录的 state 非法（${invalid.join("；")}），按迁移兼容跳过这些行、其余照常加载；按 v2 落盘时不再包含它们：${paths.tasks}`;
 }
 
 function mergeLegacyAssigned(
@@ -386,6 +397,10 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				map.set(rec.taskId, rec);
 			}
 		} else {
+			// v1 是引入统一账本之前的旧运行快照：契约上记录可以没有 `state`（缺省归一 `active`），
+			// 显式写了合法 state 的（迁移期手写/旧工具写入）照旧保留；写了非法值属手改/迁移残留，
+			// 按迁移兼容逐行跳过 + 一条诊断，不整份报坏（v2 主账本仍严格，见上一分支）。
+			const snapshotInvalid: string[] = [];
 			for (const [index, entry] of rawTasks.tasks.entries()) {
 				if (!isRecord(entry)) {
 					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录不是对象`);
@@ -397,9 +412,17 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
 					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
 				}
+				const state = entry.state === undefined ? "active" : entry.state;
+				if (typeof state !== "string" || !state.trim() || !TASK_LEDGER_STATES.includes(state as TaskLifecycleState)) {
+					snapshotInvalid.push(
+						`第 ${index + 1} 条记录（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}`,
+					);
+					continue;
+				}
 				const lifted = liftLegacyJournal(paths, entry as unknown as StoredTask);
-				map.set(lifted.taskId, lifted);
+				map.set(lifted.taskId, { ...lifted, state: state as TaskLifecycleState });
 			}
+			if (snapshotInvalid.length > 0) options.onSnapshotFault?.(snapshotUnmergedMessage(paths, snapshotInvalid));
 		}
 	}
 
@@ -618,6 +641,8 @@ export class TaskStore {
 	private readFaultKey: string | undefined;
 	/** 旧包（`assigned-tasks.json`）告警去重：同一份坏/未合并旧包反复读只报一次，内容变了再报。 */
 	private legacyFaultKey: string | undefined;
+	/** v1 旧快照记录级非法 state 的告警去重：同一份 `tasks.json` 反复读只报一次，内容变了再报。 */
+	private snapshotFaultKey: string | undefined;
 	/** 同一条未落盘告警 5 秒内只报一次，避免一次锁忙把 20 多处调用点刷成告警风暴。 */
 	private lastWarning: { message: string; at: number } | undefined;
 
@@ -672,11 +697,25 @@ export class TaskStore {
 		this.deps.onReadFault?.(message);
 	}
 
+	/**
+	 * v1 旧快照里被迁移兼容跳过的行：只与 `tasks.json` 自己的 statKey 去重，且不写 `readFaultError`
+	 * （其余行照常可读，拿它当「整本账读不出来」会让 GET_TASK / 状态块误报故障快照）。
+	 */
+	private reportSnapshotFault(message: string): void {
+		const key = reportStatKey(this.paths.tasks);
+		if (this.snapshotFaultKey === key) return;
+		this.snapshotFaultKey = key;
+		this.deps.onReadFault?.(message);
+	}
+
 	reload(force = false): void {
 		const nextKey = this.currentStatKey();
 		if (!force && nextKey === this.statKey) return;
 		try {
-			const disk = readTaskLedger(this.paths, { onLegacyFault: (message) => this.reportLegacyFault(message) });
+			const disk = readTaskLedger(this.paths, {
+				onLegacyFault: (message) => this.reportLegacyFault(message),
+				onSnapshotFault: (message) => this.reportSnapshotFault(message),
+			});
 			this.syncMemory(disk);
 			this.statKey = nextKey;
 			this.clearReadFault();
@@ -742,6 +781,7 @@ export class TaskStore {
 			try {
 				const ledger = readTaskLedgerState(this.paths, {
 					onLegacyFault: (message) => this.reportLegacyFault(message),
+					onSnapshotFault: (message) => this.reportSnapshotFault(message),
 					onLegacyRead: (read) => {
 						legacyRead = read;
 					},
