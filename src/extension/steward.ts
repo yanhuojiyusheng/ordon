@@ -15,6 +15,7 @@ import {
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
 import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
+import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
@@ -1289,9 +1290,13 @@ export default function (pi: ExtensionAPI) {
 			bossTrace.onContext(event.messages, false);
 			return;
 		}
+		const baseMessages = overrideSystemPreambleSections(
+			event.messages as Array<Record<string, unknown>>,
+			ROLE_PREAMBLES.boss,
+		) as typeof event.messages;
 		const fresh = runtime.stewardState() ?? null;
-		const messages = live.apply(key, event.messages, fresh);
-		bossTrace.onContext(event.messages, live.didReanchor(key));
+		const messages = live.apply(key, baseMessages, fresh);
+		bossTrace.onContext(baseMessages, live.didReanchor(key));
 		return { messages };
 	});
 

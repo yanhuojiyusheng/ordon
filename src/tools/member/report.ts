@@ -38,7 +38,6 @@ const parameters = Type.Object({
 function reportDocsFor(role: string | undefined, department: string | undefined, parentDepartment?: string): {
 	description: string;
 	promptSnippet: string;
-	promptGuidelines: string[];
 } {
 	const dept = (department ?? "").trim();
 	const parentDept = (parentDepartment ?? "").trim();
@@ -47,48 +46,33 @@ function reportDocsFor(role: string | undefined, department: string | undefined,
 			return {
 				description:
 					`向「${parentDept}」部长或任务派活人汇报进展/问题/交卷（带 taskId 路由给派活人，不带则报父部长；kind 必填）。仅在父部长失联或重大严重风险时，才可传 to="boss" + severity="critical" + reason 越级上报（抄送父部长）。`,
-				promptSnippet: `向「${parentDept}」部长或派活人汇报进展/问题/交卷(done)；极端情况可 critical+reason 越级报 boss。`,
-				promptGuidelines: [
-					"完成 taskId 调 report({ taskId, kind: \"done\", text }) 交卷（300 字内提炼结论，禁粘贴下属全文）；里程碑用 kind: \"progress\"；仅父部长失联或重大风险才 critical+reason 越级报 boss。",
-				],
+				promptSnippet: `向「${parentDept}」部长或派活人汇报进展/阻塞/交卷(done)。`,
 			};
 		}
 		return {
 			description:
 				"向上级或派活人汇报进展/问题/交卷（带 taskId 路由给派活人，不带则直报 boss；kind 必填）。",
-			promptSnippet: "向任务派活人或 boss 汇报进展(progress)、问题(blocker)或交卷验收(done)。",
-			promptGuidelines: [
-				"完成 taskId 调 report({ taskId, kind: \"done\", text }) 交卷（300 字内提炼结论，禁粘贴下属全文）；里程碑用 kind: \"progress\"。",
-			],
+			promptSnippet: "向派活人或 boss 汇报进展(progress)、阻塞(blocker)或交卷(done)。",
 		};
 	}
 	if (!dept) {
 		return {
 			description:
 				"向 boss 汇报进展(progress)、问题(blocker)或交卷验收(done + taskId)；kind 必填。",
-			promptSnippet: "向 boss 汇报阶段进展(progress)、问题(blocker)或交卷验收(done)。",
-			promptGuidelines: [
-				"完成 taskId 调 report({ taskId, kind: \"done\", text }) 交卷（按模板 300 字内，禁贴原始日志）；里程碑用 kind: \"progress\"。",
-			],
+			promptSnippet: "向 boss 汇报进展(progress)、阻塞(blocker)或交卷(done)。",
 		};
 	}
 	if (role === "reviewer" || role === "planner") {
 		return {
 			description:
 				`向「${dept}」部长或派活人汇报进展/问题/交卷（kind 必填）；重大阻断或架构风险可传 to="boss" 越级。`,
-			promptSnippet: `向「${dept}」部长汇报进展/问题/交卷(done)，重大风险可传 to="boss" 越级上报。`,
-			promptGuidelines: [
-				"完成 taskId 调 report({ taskId, kind: \"done\", text }) 按模板交卷（禁贴原始日志）；重大风险可传 to=\"boss\"。",
-			],
+			promptSnippet: `向「${dept}」部长汇报进展/阻塞/交卷(done)，重大风险可 to="boss" 越级。`,
 		};
 	}
 	return {
 		description:
 			`向「${dept}」部长汇报进展/问题/交卷（kind 必填）；仅极端严重情况可传 to="boss" + severity="critical" + reason 越级（抄送部长）。`,
-		promptSnippet: `向「${dept}」部长汇报进展/问题/交卷(done)；仅极端严重情况可 critical+reason 越级报 boss。`,
-		promptGuidelines: [
-			"完成 taskId 调 report({ taskId, kind: \"done\", text }) 按模板交卷（300 字内，禁贴原始日志）；普通问题报部长，仅极端风险才 critical+reason 越级。",
-		],
+		promptSnippet: `向「${dept}」部长汇报进展/阻塞/交卷(done)。`,
 	};
 }
 
@@ -112,7 +96,6 @@ export function createReportTool(
 		exposure: "model-only",
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
-		promptGuidelines: docs.promptGuidelines,
 		parameters,
 		async execute(_id, params) {
 			const text = String(params.text ?? "").trim();

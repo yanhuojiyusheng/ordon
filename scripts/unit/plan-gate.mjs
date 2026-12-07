@@ -904,7 +904,10 @@ await check("已有团队：boss 自建根任务后零弹窗执行，不再触�
 		],
 	});
 	const state = runtime.stewardState()?.state ?? "";
-	assert(state.includes("team=1 tasks=1") && state.includes("委派给团队"), `已组队且有根单时应提示执行与委派：${state}`);
+	assert(
+		state.includes("team=1 tasks=1") && state.includes("[TASKS active=1]") && !state.includes("[NOW]"),
+		`已组队且有根单常态下应呈现干净状态块且不再重复注入 [NOW]：${state}`,
+	);
 	assert(!state.includes("首次雇佣审批"), `已有团队无需重复雇佣：${state}`);
 	assert(!runtime.shouldWarnSelfEdit(), "已立根任务后自干不该再亮 selfEdit 警示");
 	await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });

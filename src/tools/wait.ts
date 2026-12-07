@@ -46,11 +46,7 @@ export function createWaitTool(
 		description: role === "boss"
 			? "单独调用。挂起当前轮，默认 mode=\"any\"（任意任务返回/告警/用户消息立即唤醒）；仅极短且必须全齐的批次显式传 mode=\"all\"。内置 1 小时兜底唤醒。"
 			: "单独调用。挂起当前轮并保留当前任务，默认 mode=\"any\"（任意下属返回或收到回复即唤醒）；仅极短且必须全齐的批次显式传 mode=\"all\"。内置 1 小时兜底唤醒。",
-		promptSnippet: "暂停当前轮，默认任意任务返回或收到消息即立刻唤醒（内置 1 小时兜底唤醒）。",
-		promptGuidelines: [
-			"单独调用；仅在确有在途任务或待回消息时使用，刚 report(done) 或无在途事项时勿调。",
-			"多任务并行默认直接 wait()（mode: \"any\"）；仅极短且必须全齐的批次才显式传 mode: \"all\"。",
-		],
+		promptSnippet: "挂起当前轮等待在途任务返回或消息唤醒（默认 mode=\"any\"，内置 1 小时兜底）。",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();

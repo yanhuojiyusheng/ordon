@@ -23,11 +23,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		description:
 			"验收并正式结单一条你派出的任务（单条与多条任务统一走它）。结单后会落盘报告、从对方状态块 [TASKS] 删除该任务并重锚最新状态块。",
-		promptSnippet: "验收通过或作废你自己派出的 taskId，从对方状态块中移除该任务。",
-		promptGuidelines: [
-			"下属或同级部长 report(kind=\"done\") 且核对无误后调 finish_task({ taskId }) 结单；验收不通过改调 rework_task({ taskId, text }) 打回。",
-			"结单后若提示关联 worktree 已无效，及时调 worktree({ action: \"drop\", taskId }) 或 prune 清理。",
-		],
+		promptSnippet: "验收结单或取消你本人派出的 taskId。",
 		parameters,
 		async execute(_id, params) {
 			const taskId = String(params.taskId ?? "").trim();

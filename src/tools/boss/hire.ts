@@ -73,13 +73,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		description:
 			"批量招募团队成员。按任务难度与缺口配置人力，优先复用已有空闲匹配成员。空团队首批需审批；已有团队招完少于 10 人直接免审入册；满 10 人后单批达现有规模 30%（向上取整）才需审批；超过硬上限会被拒绝。",
-		promptSnippet: "按任务难度批量招募团队成员（空团队首批及满 10 人后 ≥30% 扩编需审批，其余免审）。",
-		promptGuidelines: [
-			"先看已有花名册：有空闲且角色匹配的成员优先复用；确有缺口再按任务难度招募。",
-			"按难度定编制：简单单点任务仅用 1～2 名直属；中等并行任务（2～4 条独立写线/需交叉复审）配 2～4 名直属并分清 worker（写）与 reviewer（纯只读审查/复现）；高难全仓多轮任务或直属达 5 人时，按职能建部（如 研发部 / 质量部，严禁用代码模块名）并配 manager 统筹。",
-			"直属达 5 人后停止继续堆直属：要么同批带 manager 直接招入职能部门，要么入册后立即调 dept({ action: \"create\" }) 划部收口。",
-			"免重读克隆（cloneFrom）：当你自己（boss）或某成员刚完成深度代码调研且新成员需要承接同一片上下文时，可传 cloneFrom 继承清洗后的只读调研与近期结论（可跨角色）；严禁将刚改完代码的 worker 克隆为审查其自身改动的 reviewer。",
-		],
+		promptSnippet: "按任务难度与缺口批量招募团队成员（支持 cloneFrom 免重读克隆）。",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();

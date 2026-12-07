@@ -41,10 +41,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		description:
 			"组织架构调整工具：按职能建部门/子部门（create）、调配成员归属（move）、更换或补任部长（lead）、解散空壳部门（dissolve）。调整后自动重绑受影响成员的角色与编制块，不打断在途任务。",
-		promptSnippet: "按职能建部门/子部门、划归成员或任命部长（自动刷新编制）。",
-		promptGuidelines: [
-			'1～2 人小任务不建部；直属达 5 人或出现并行职能线（如研发 + 独立验收）时，主动调 dept({ action: "create", name, manager, members }) 按职能建部（如研发部/质量部，禁用代码模块名），并将同职能直属成员一并划入；调回直属传 department: ""。',
-		],
+		promptSnippet: "按职能建部、调动成员、更换部长或解散空壳部门（create/move/lead/dissolve）。",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();

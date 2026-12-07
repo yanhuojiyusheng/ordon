@@ -27,11 +27,7 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 		exposure: "model-only",
 		description:
 			"部门主管专用的子部门组织调整工具：在本部门下建直属子部门（create，受最大层级上限约束）、在本部门与直属子部门间调动成员（move）、任免直属子部门部长（lead）、解散空壳直属子部门（dissolve）。调整后自动刷新受影响成员的编制与汇报链并静默通知。",
-		promptSnippet: "在本部门下建直属子部门、调动成员或任免直属子部门部长。",
-		promptGuidelines: [
-			"仅限本部门直属下属超过 5 人（或出现独立职能线）且当前未达最大部门层级时，用 dept({ action: \"create\", name, manager, members }) 按职能划分子部门（禁用代码模块名）。",
-			"主管只能操作本部门与直属子部门范围内的非部长成员，不能跨部门或越级调动。",
-		],
+		promptSnippet: "建直属子部门、调动成员、任免子部长或解散空壳子部门（create/move/lead/dissolve）。",
 		parameters,
 		async execute(_id, params) {
 			const action = params.action;

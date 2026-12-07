@@ -84,10 +84,7 @@ export function createMemberPlanTool(
 		exposure: "model-only",
 		description:
 			"为当前激活任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块）。1～2 步或琐碎任务禁调。",
-		promptSnippet: "为当前激活任务制定或更新 2～8 步三态执行清单（1～2 步禁调）。",
-		promptGuidelines: [
-			"预计 ≥3 步再调；每次传完整列表（保留已 done 项，同时最多 1 项 in_progress），严禁在回复或汇报中复写整张清单。",
-		],
+		promptSnippet: "为当前激活任务维护 2～8 步三态清单（1～2 步禁调，不重锚状态块）。",
 		parameters: parameters as typeof multiTaskParameters,
 		async execute(_id, params) {
 			const checked = validatePlanInput(params);

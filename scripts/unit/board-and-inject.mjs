@@ -151,7 +151,19 @@ await check("注入：已有团队全程无草案锁，未建根任务与已建�
 		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }],
 	});
 	assert(withRoot.state.startsWith("[STEWARD ACTIVE team=3 tasks=1]"), `已建根任务时带 tasks=1：\n${withRoot.state}`);
-	assert(withRoot.state.includes("[TASKS active=1]\nCurrent: t-root") && withRoot.state.includes("update_task"), `已建根任务应包含 [TASKS] 与 update_task 指引：\n${withRoot.state}`);
+	assert(
+		withRoot.state.includes("[TASKS active=1]\nCurrent: t-root") && !withRoot.state.includes("[NOW]"),
+		`常态已建根任务且无异常告警时只保留客观状态段，不每轮重复注入 [NOW] 说教：\n${withRoot.state}`,
+	);
+	const pausedWithRoot = buildStewardState({
+		task: "巡检",
+		team,
+		statuses,
+		tasks,
+		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }],
+		paused: true,
+	});
+	assert(pausedWithRoot.state.includes("[NOW]") && pausedWithRoot.state.includes("已暂停"), `暂停等异常事件时应按需注入 [NOW]：\n${pausedWithRoot.state}`);
 });
 
 await check("注入：零重锚红线 —— plan 更新不改变 Boss 与成员的 scope，重锚时顺带附在 Current 下方", async () => {
@@ -791,6 +803,22 @@ await check("缓存优化：Boss 进模式即同步 codemode 且经结构化 sec
 	// 4) 旧桩子不含 systemPromptOptions 时仍保持兼容回退。
 	const legacy = applyBossSystemPrompt({ systemPrompt: "BASE" }, "BOSS RULES");
 	assert(legacy?.systemPrompt === "BASE\n\n<steward-boss>\nBOSS RULES\n</steward-boss>", "旧宿主回退形状应保持兼容");
+
+	// 5) Token 0 首段 <preamble> 角色对齐：覆盖宿主默认 coding assistant 人设，不修改原消息、不覆盖用户 customPrompt、不污染中段差量补丁。
+	const { overrideSystemPreambleSections, ROLE_PREAMBLES } = await load("rack/member-cwd.js");
+	for (const role of ["boss", "manager", "worker", "reviewer", "planner"]) {
+		const rawSystem = { role: "system", content: "", sections: buildSystemPromptSections(makeBossOptions()), timestamp: 1 };
+		const midPatch = { role: "system", content: "", sections: { tools: "<tools>\n- read\n</tools>" }, timestamp: 2 };
+		const replaced = overrideSystemPreambleSections([rawSystem, msg(1), midPatch], ROLE_PREAMBLES[role]);
+		assert(replaced[0].sections.preamble === ROLE_PREAMBLES[role], `${role} 首段 preamble 应对齐角色定位`);
+		assert(rawSystem.sections.preamble.startsWith("You are a coding assistant"), "不得原地修改原 system 消息对象");
+		assert(!("preamble" in replaced[2].sections), "不得向中段差量 system patch 注入额外 preamble 键");
+	}
+	const customSystem = { role: "system", content: "", sections: { preamble: "Custom user persona" }, timestamp: 1 };
+	assert(
+		overrideSystemPreambleSections([customSystem], ROLE_PREAMBLES.boss)[0] === customSystem,
+		"用户显式设置 customPrompt 时不应被覆盖",
+	);
 });
 
 await check("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGENTS.md 路径稳定化、前缀比对仅限 anchorIndex 之前", async () => {

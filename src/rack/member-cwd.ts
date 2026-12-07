@@ -145,6 +145,47 @@ export function stripSystemCwdSections<T extends Record<string, unknown>>(messag
 	return changed ? out : messages;
 }
 
+/** Pi 默认首段人设前缀：仅当 `sections.preamble` 为宿主默认编码助手人设时才替换为角色专属人设（不覆盖用户显式 customPrompt）。 */
+export const DEFAULT_PI_PREAMBLE_PREFIX = "You are a coding assistant running inside pi";
+
+/** 各角色在 Token 0 处的专属 `<preamble>` 首段身份定位（消除默认「动手改代码助手」与管理/只读角色的顶层冲突）。 */
+export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" | "planner", string> = {
+	boss: "You are the team boss in pi-steward, a hierarchical multi-agent harness inside pi. Coordinate architecture, delegate execution and verification through your direct team, and guard final delivery quality.",
+	manager:
+		"You are a department manager in pi-steward, a hierarchical multi-agent harness inside pi. Decompose goals, orchestrate your department's staff and branch, and deliver verified outcomes upstream.",
+	worker:
+		"You are an implementation engineer in pi-steward, a coding agent harness inside pi. Inspect assigned entry files, make minimal clean changes within task boundaries, verify them, and report results upstream.",
+	reviewer:
+		"You are an independent read-only code reviewer in pi-steward. Inspect files, run read-only verification commands, and report evidence-backed findings without modifying project files.",
+	planner:
+		"You are a read-only technical planner in pi-steward. Inspect real code paths and design actionable, low-coupling execution plans without modifying files.",
+};
+
+/**
+ * 在 `context_with_system` 中将 `role: "system"` 消息的默认 `sections.preamble` 替换为角色专属首段人设：
+ * - 不触碰用户显式配置的 `customPrompt`，也不向缺少 `preamble` 的中段系统补丁注入额外键；
+ * - 不原地修改原始消息对象，跨轮次输出 100% 字节一致以保持系统提示词前缀缓存稳定。
+ */
+export function overrideSystemPreambleSections<T extends Record<string, unknown>>(
+	messages: T[],
+	preamble: string | undefined,
+): T[] {
+	if (!preamble) return messages;
+	let changed = false;
+	const out = messages.map((msg) => {
+		if (msg?.role !== "system") return msg;
+		const sections = msg.sections;
+		if (!sections || typeof sections !== "object" || Array.isArray(sections)) return msg;
+		const current = (sections as Record<string, unknown>).preamble;
+		if (typeof current !== "string" || !current.startsWith(DEFAULT_PI_PREAMBLE_PREFIX) || current === preamble) {
+			return msg;
+		}
+		changed = true;
+		return { ...msg, sections: { ...(sections as Record<string, unknown>), preamble } };
+	});
+	return changed ? out : messages;
+}
+
 function normalizeDisplayCwd(cwd: string | undefined): string {
 	if (!cwd) return "";
 	return cwd.replace(/[\r\n]+/g, " ").trim().replace(/\\/g, "/");

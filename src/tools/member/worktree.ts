@@ -30,9 +30,7 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 			"本部门主分支与隔离 git worktree 管理工具：按需建本部门主分支（init），查看 diff（show），将本部门下属/子部门分支合入本部门主分支（merge），拉齐上级基线自解冲突（sync），以及清理无效隔离目录（drop / prune）。严禁将本部门主分支自行合入上级主分支，最终合入由上级验收执行。",
 		promptSnippet: "管理本部门主分支与下属隔离 worktree（init/list/show/merge/sync/drop/prune）。",
 		promptGuidelines: [
-			"承接需改动代码任务或准备亲自动手微调前，调 worktree({ action: \"init\" }) 建立本部门主分支工作树；纯审查/调研任务无需建分支。",
-			"验收下属或直属子部门隔离分支达标后，调 worktree({ action: \"merge\", taskId }) 合入本部门主分支并清理；上级主分支前进导致冲突时调 worktree({ action: \"sync\" }) 在部门工作树内自解。",
-			"严禁 drop 含未合入有效改动的隔离目录；本部门主分支完成后保留现场，调 report(kind=\"done\") 交由上级验收合并。",
+			"验收达标用 merge 合入本部门主分支，基线冲突用 sync 拉齐上级分支；严禁对未合入有效改动执行 drop。",
 		],
 		parameters,
 		async execute(_id, params) {

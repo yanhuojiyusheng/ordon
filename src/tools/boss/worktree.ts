@@ -37,11 +37,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		description:
 			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（根主分支默认 squash 为单条干净线性提交，不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
-		promptSnippet: "查看、验收合并、丢弃或安全清理并行任务与部门主分支的临时 git worktree（仅本地合并，不主动 push）。",
-		promptGuidelines: [
-			"隔离 worktree 完工先 show 审 diff 再 merge（仅本地合并，不主动 push）或 drop；强制废弃未合入现场需传 force: true。",
-			"结单/取消后失效的 worktree 及时 drop 或 prune 清理。",
-		],
+		promptSnippet: "查看、合并（默认 squash 线性单提交）、丢弃或清理隔离 git worktree。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

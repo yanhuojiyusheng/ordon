@@ -42,11 +42,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		description:
 			"给本部门直属成员、直属子部门部长或同父级兄弟部长创建任务（生成 taskId 写入对方 [TASKS]）。禁派给 boss 或越级外部门普通成员。",
-		promptSnippet: "给本部门成员、直属子部长或兄弟部长创建任务（goal 必填），验收后用 finish_task 结单。",
-		promptGuidelines: [
-			"只写本单增量目标，禁整段照搬上级原文或替执行者写具体代码；非必要字段留空。",
-			"对方 report(kind=\"done\") 交卷后，通过调 finish_task 结单，不通过调 rework_task({ taskId, text }) 打回。",
-		],
+		promptSnippet: "向本部门直属成员、直属子部长或兄弟部长下派任务契约。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("create_task");

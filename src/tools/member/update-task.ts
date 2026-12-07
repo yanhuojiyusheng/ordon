@@ -44,11 +44,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		description:
 			"局部修改由你本人派出的未结单任务契约（同步更新对方状态块 [TASKS]，若原处于 pending_review 会自动重激活回 active 并重挂原 worktree）。只传需要改的字段。",
-		promptSnippet: "局部修改你派出的未结单任务（goal / files / boundaries / verify）。",
-		promptGuidelines: [
-			"仅当任务目标、边界或验收条件发生实质变更时使用 update_task，确保下属压缩重锚后 [TASKS] 保持最新契约。",
-			"至少提供一项要更新的字段，未传字段保留原值。",
-		],
+		promptSnippet: "局部修订你派出的未结单任务契约字段。",
 		parameters,
 		async execute(_id, params) {
 			const cleanId = params.taskId.trim();

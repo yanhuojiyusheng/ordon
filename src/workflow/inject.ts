@@ -402,22 +402,18 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	if (members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
-				`首批雇佣申请已提交，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准前仅做只读调研或用 plan 梳理步骤，不要直接改文件、不要给成员派活、也不要提前结单根任务。`,
+				`首批雇佣申请已发起，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准前仅做只读调研或用 plan 梳理步骤，不要直接改文件、不要给成员派活、也不要提前结单根任务。`,
 			);
 		} else if (input.approval === "rejected") {
-			next.push("首批雇佣申请被用户拒了，团队仍为空。请与用户确认原因并调整名单后重新调用 hire，不要绕过审批直接改文件。");
+			next.push("首批雇佣申请未获用户批准，团队仍为空。请与用户确认原因并调整名单后重新调用 hire，不要绕过审批直接改文件。");
 		} else if (taskText || bossTasks.length > 0) {
 			next.push(
-				"团队当前为空（直接改文件与向成员派活已拦截，bash 走只读沙箱）：有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），再调 hire 提交首批雇佣申请等用户批准入册。",
+				"团队当前为空（直接改文件与向成员派活已拦截，bash 走只读沙箱）：有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），再调 hire 发起首批雇佣申请等用户批准入册。",
 			);
 		}
-	} else if (bossTasks.length > 0) {
+	} else if (bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
 		next.push(
-			"优先通过 create_task 将实质性工作委派给团队（优先复用空闲成员，缺角色或可并行加速时主动调 hire 补员；需求调整用 update_task），预计 ≥3 步用 plan 维护步骤；查看全员实时忙闲与在途工单调 get_task()，子工单全部结清后调 finish_task 结掉自己的根任务。",
-		);
-	} else if (taskText || (input.tasks?.size ?? 0) > 0) {
-		next.push(
-			"若有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），优先通过 create_task 委派给团队执行（需求变化用 update_task），全部子工单验收结清后调 finish_task 结单。",
+			"团队已就绪但尚未建立根任务：闲聊直接回复；有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（需求变化用 update_task），再通过 create_task 委派直属梯队执行，全部子单验收结清后调 finish_task 结单。",
 		);
 	}
 	for (const stall of stalled) next.push(stall);

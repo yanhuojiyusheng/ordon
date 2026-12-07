@@ -31,11 +31,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		description:
 			`向团队成员发送纯沟通消息（在途纠偏、验收前事实核实或阻断性单点澄清，限 ${TALK_MAX_CHARS} 字内；绝不改动工单状态、不重激活 pending_review 也不重挂 worktree）。打回返工请调 rework_task，查实时进展调 get_task，新派工单调 create_task。`,
-		promptSnippet: `向成员发送纯沟通/纠偏/事实询问（限 ${TALK_MAX_CHARS} 字，不动工单状态；打回返工请用 rework_task）。`,
-		promptGuidelines: [
-			"纯沟通工具：仅用于纠偏、事实核实或阻断澄清；禁催进度（用 get_task）、禁广播背景（用 board/note）、禁贴代码块与原始日志、禁发礼貌回执。",
-			"验收不通过需成员重做时请显式调用 rework_task({ taskId, text })，不要靠 talk 打回。",
-		],
+		promptSnippet: `向直属人员发送纯沟通纠偏或事实核实（限 ${TALK_MAX_CHARS} 字，不动工单状态）。`,
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {

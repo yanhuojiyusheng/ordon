@@ -16,39 +16,26 @@ const parameters = Type.Object({
 function talkDocsFor(role: string | undefined, department: string | undefined): {
 	description: string;
 	promptSnippet: string;
-	promptGuidelines: string[];
 } {
 	const dept = (department ?? "").trim();
 	if (role === "manager") {
 		return {
 			description:
 				`纯沟通工具：用于在途纠偏、验收前事实核实或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；不动工单状态也不重挂 worktree）。可联系上级（boss 或父部门部长）、本部门直属成员、直属子部门部长及同父级兄弟部长。打回返工请调 rework_task，正式派活调 create_task，查进度调 get_task，向上汇报调 report。`,
-			promptSnippet: `向授权范围内同事/下属/上级发送纯沟通澄清（限 ${TALK_MAX_CHARS} 字，不动工单状态；打回返工用 rework_task）。`,
-			promptGuidelines: [
-				"纯沟通工具：禁催进度（用 get_task）、禁同步长背景（用 note）、禁贴代码块与原始日志、禁发礼貌回执。",
-				"打回下属返工请显式调用 rework_task({ taskId, text })；向上级汇报进展/阻塞/交卷一律用 report。",
-			],
+			promptSnippet: `向授权范围内上级/下属/兄弟部长发送短促纯沟通（限 ${TALK_MAX_CHARS} 字，不动工单状态）。`,
 		};
 	}
 	if (!dept) {
 		return {
 			description:
 				`仅限遇到跨角色阻断性单点疑问时做极简澄清（限 ${TALK_MAX_CHARS} 字内；每次 talk 都会唤醒对方消耗整轮上下文）。你是 boss 直属成员，可以 talk 给：boss、所有部门的现任部长、以及其他直属 boss 的同事；禁止直接 talk 部门内的普通成员。汇报进展、阻塞或交卷一律用 report。`,
-			promptSnippet: `遇到阻断疑问时向 boss、各部门部长或直属同事发送极简澄清（限 ${TALK_MAX_CHARS} 字，禁闲聊与礼貌回执）。`,
-			promptGuidelines: [
-				"非必要不调用：向 boss 汇报进展、阻塞或提交验收一律用 report；严禁发「收到/好的」等礼貌回执，严禁贴代码片段与原始日志。",
-				"你是 boss 直属成员：仅限阻断澄清时联系 boss、各部门现任部长和其他直属同事。",
-			],
+			promptSnippet: `阻断澄清时向 boss、各部门部长或直属同事发送短促沟通（限 ${TALK_MAX_CHARS} 字）。`,
 		};
 	}
 	return {
 		description:
 			`仅限本部门协作出现阻断性单点疑问时做极简澄清（限 ${TALK_MAX_CHARS} 字内；每次 talk 都会唤醒对方消耗整轮上下文）。你是「${dept}」部门成员，只能 talk 给本部门同事和本部门部长，严禁直接 talk boss（也不可 talk 外部门人员）。向上级汇报进展、问题或交卷一律用 report。`,
-		promptSnippet: `遇到阻断疑问时向「${dept}」本部门同事或部长发送极简澄清（严禁 talk boss，限 ${TALK_MAX_CHARS} 字）。`,
-		promptGuidelines: [
-			`只允许在阻断澄清时 talk 给「${dept}」本部门成员和本部门部长；严禁直接 talk boss。`,
-			"向部长汇报进展、阻塞或提交验收一律用 report；严禁发「收到/好的」等礼貌回执，严禁贴代码片段与原始日志。",
-		],
+		promptSnippet: `阻断澄清时向「${dept}」本部门同事或部长发送短促沟通（严禁 talk boss，限 ${TALK_MAX_CHARS} 字）。`,
 	};
 }
 
@@ -69,7 +56,6 @@ export function createTalkTool(
 		exposure: "model-only",
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
-		promptGuidelines: docs.promptGuidelines,
 		parameters,
 		async execute(_id, params) {
 			const target = String(params.target ?? "").trim();

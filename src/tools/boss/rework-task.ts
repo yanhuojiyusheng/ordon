@@ -26,10 +26,7 @@ export function createReworkTaskTool(
 		exposure: "model-only",
 		description:
 			`显式打回指定任务返工：将待验收工单重新激活为 active、持久化最新返工要求至对方 [TASKS]、重挂原隔离 worktree 并入队执行（限 ${REWORK_MAX_CHARS} 字内）。仅用于验收打回返工；若只是询问事实或提醒一句（不想重跑工单），请用 talk；若需求契约本身变更，请用 update_task。`,
-		promptSnippet: `显式打回指定 taskId 返工（重激活账本并重挂原 worktree，限 ${REWORK_MAX_CHARS} 字）。`,
-		promptGuidelines: [
-			"验收不通过需成员继续修改时调用 rework_task({ taskId, text })；若只是在验收前核实事实不想重跑，请用 talk。",
-		],
+		promptSnippet: `打回指定 taskId 返工并重挂原 worktree（限 ${REWORK_MAX_CHARS} 字，持久化进对方 [TASKS]）。`,
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {

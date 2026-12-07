@@ -63,10 +63,7 @@ export function createPlanTool(
 		exposure: "model-only",
 		description:
 			"为自身根任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块；多根任务可传 taskId）。1～2 步或琐碎工作禁调。",
-		promptSnippet: "为自身根任务制定或全量更新 2～8 步三态执行清单（1～2 步禁调）。",
-		promptGuidelines: [
-			"预计 ≥3 步且已立根任务时才调；每次传完整列表（保留已 done 项，同时最多 1 项 in_progress），严禁在正文中复写整张清单。",
-		],
+		promptSnippet: "为自身根任务维护 2～8 步三态清单（1～2 步禁调，不重锚状态块）。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

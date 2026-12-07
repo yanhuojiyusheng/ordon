@@ -51,11 +51,7 @@ export function createUpdateTaskTool(
 		exposure: "model-only",
 		description:
 			"根据用户新需求或推进情况局部修改未结单的任务契约（支持修改 boss 自己的根任务，或调整派给下属的 active / queued / pending_review 工单并自动同步最新 [TASKS] 状态块）。只传需要变更的字段，未传字段保持不变。",
-		promptSnippet: "按需局部更新自身根任务或下属未结单任务的 goal / files / boundaries / verify。",
-		promptGuidelines: [
-			"用户在对话中补充或调整需求时，调用 update_task 更新根任务及受影响的下属工单，确保后续压缩重锚后 [TASKS] 仍保持最新契约。",
-			"修改处于 pending_review 的成员工单会自动将其重激活回 active 并重挂原隔离 worktree。",
-		],
+		promptSnippet: "局部修订自身根任务或直属未结单任务的契约字段。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

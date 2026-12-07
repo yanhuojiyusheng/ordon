@@ -39,12 +39,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 		exposure: "model-only",
 		description:
 			"给本部门批量招人（仅限本部门 worker/reviewer/planner）。优先复用本部门已有空闲成员；遇角色缺口、独立子任务可并行加速但空闲 worker 不足、或跨子模块需隔离上下文时，应主动补员。全队招完少于 10 人免审直接入册；满 10 人后单批达到全队 30%（向上取整，如 10 人时一次招 3 人及以上）才需审批。",
-		promptSnippet: "为本部门批量招人（10 人以下免审直接入册；满 10 人单批达 30% 向上取整才需审批）。",
-		promptGuidelines: [
-			"优先复用本部门现有空闲且角色匹配的成员，不重复招冗余人手。",
-			"分清角色对口：写代码/改测试配 worker，纯只读排查、复现与独立复核必须配 reviewer，复杂方案设计配 planner；遇明确角色缺口或 ≥2 条独立写线可并行时主动补员。",
-			"免重读克隆（cloneFrom）：当自己或本部门成员刚做完深度调研、需并行裂变执行时，可传 cloneFrom 继承清洗后的只读调研与近期结论；严禁把刚改完代码的 worker 克隆为审查其自身改动的 reviewer。",
-		],
+		promptSnippet: "为本部门按缺口批量招人（支持 cloneFrom 免重读克隆）。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("hire");

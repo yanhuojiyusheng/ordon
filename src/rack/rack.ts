@@ -57,7 +57,14 @@ import {
 } from "../workflow/clone-seed.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
-import { attachMemberCwdBlock, projectRootFromStewardRoot, stabilizeMemberSystemPromptOptions, stripSystemCwdSections } from "./member-cwd.ts";
+import {
+	attachMemberCwdBlock,
+	overrideSystemPreambleSections,
+	projectRootFromStewardRoot,
+	ROLE_PREAMBLES,
+	stabilizeMemberSystemPromptOptions,
+	stripSystemCwdSections,
+} from "./member-cwd.ts";
 import { actingVacantDeptsOf, loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
 import {
 	checkMemberWait,
@@ -221,19 +228,32 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 	};
 }
 
-/** 为成员会话挂上与 boss 同源的 `LiveContext`：稳定系统提示词去 `<cwd>`，把真实目录放入尾部动态块（变更即刻重锚）。 */
-function createMemberContextExtension(name: string, generation: number, sessionCwd: string, projectRoot?: string) {
+/** 为成员会话挂上与 boss 同源的 `LiveContext`：对齐角色首段人设、稳定系统提示词去 `<cwd>`，把真实目录放入尾部动态块（变更即刻重锚）。 */
+function createMemberContextExtension(
+	name: string,
+	generation: number,
+	sessionCwd: string,
+	projectRoot?: string,
+	role?: string,
+) {
 	return (pi: ExtensionAPI): void => {
 		const trace = traceFor(name, generation);
+		const rolePreamble = role && Object.hasOwn(ROLE_PREAMBLES, role)
+			? ROLE_PREAMBLES[role as keyof typeof ROLE_PREAMBLES]
+			: undefined;
 		pi.on("before_agent_start", (event, ctx) => {
 			if (!memberContexts.get(name)) return;
 			stabilizeMemberSystemPromptOptions(event.systemPromptOptions, ctx?.cwd || sessionCwd, projectRoot);
 		});
 		pi.on("context_with_system", (event, ctx) => {
 			const rawFresh = memberContexts.get(name) ?? null;
-			const baseMessages = rawFresh
-				? stripSystemCwdSections(event.messages as Array<Record<string, unknown>>)
-				: (event.messages as Array<Record<string, unknown>>);
+			let baseMessages = event.messages as Array<Record<string, unknown>>;
+			if (rawFresh) {
+				baseMessages = stripSystemCwdSections(baseMessages);
+			}
+			if (rolePreamble) {
+				baseMessages = overrideSystemPreambleSections(baseMessages, rolePreamble);
+			}
 			const fresh = attachMemberCwdBlock(rawFresh, ctx?.cwd || sessionCwd);
 			const messages = memberLive.apply(name, baseMessages, fresh);
 			trace.onContext(baseMessages, memberLive.didReanchor(name));
@@ -796,7 +816,7 @@ async function openMemberSession(
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const extensionFactories = [
-		createMemberContextExtension(name, generation, cwd, projectRoot),
+		createMemberContextExtension(name, generation, cwd, projectRoot, role),
 		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(cwd, hasWorktreeLock, role, projectRoot),
 		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot)

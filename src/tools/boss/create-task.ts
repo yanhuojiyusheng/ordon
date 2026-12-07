@@ -57,11 +57,7 @@ export function createCreateTaskTool(
 		exposure: "model-only",
 		description:
 			"创建任务（生成 taskId 写入 [TASKS]）：实质需求先传 target=\"boss\" 建根任务（闲聊无需建单）；拆子任务传成员名或代号。goal 只写核心目标，其余选填。",
-		promptSnippet: "传 target=\"boss\" 建根任务，或传成员名/代号下派子任务（验收后用 finish_task 结单）。",
-		promptGuidelines: [
-			"实质需求先 create_task({ target: \"boss\", goal }) 立根单；需求变更调 update_task；goal 精炼不替执行者写代码。",
-			"成员 report(kind=\"done\") 后，通过调 finish_task，不通过调 rework_task({ taskId, text }) 打回；子单结清后再结根单。",
-		],
+		promptSnippet: "自建根任务（target=\"boss\"）或向直属梯队下派任务契约。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

@@ -28,11 +28,7 @@ export function createMemberBoardTool(
 		exposure: "model-only",
 		description:
 			`${deptLabel}看板工具：维护本部门的拆解目标、接口约定与禁区（不堆历史流水账）。写入后自动同步给本部门成员（本级全文，立即生效）与直属子部门（标题大纲，保缓存）。不传 content 返回当前看板；传 department 可只读查看直属子部门看板。`,
-		promptSnippet: "读写本部门看板（自动分层同步本部门与直属子部门），或只读查看直属子部门看板。",
-		promptGuidelines: [
-			"看板写精炼的本部门目标、接口约定与禁区，用 Markdown 标题组织，方便下级子部门抽取标题大纲。",
-			"只能写本部门看板；传 department 仅用于只读查看直属子部门看板。",
-		],
+		promptSnippet: "读写本部门看板，或只读查看直属子部门看板。",
 		parameters,
 		async execute(_id, params) {
 			const targetDept = params.department?.trim();
