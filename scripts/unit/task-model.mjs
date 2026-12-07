@@ -6784,3 +6784,87 @@ await check("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+/**
+ * 建一个「report(done) 已登记、回合还没收尾」的现场：runTask 卡在闸门上，成员交卷后
+ * 记账桶在 `reported` 里，而 `settleDeliveredReport` 永远不会先跑（只有放闸才会跑，
+ * 且那时账本已被停活清掉、只能早退）。用来钉死 fire/stop 不得把这一轮用量静默丢掉。
+ */
+async function makeReportedDoneHold(tag) {
+	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	const { paths } = buildSampleTeam(dir);
+	const rt = new StewardRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {}, onWarning: () => {} });
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	let usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	let cost = 0;
+	rt.pool.abort = async () => {};
+	rt.pool.setContext = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	rt.usageOf = () => ({ usage: { ...usage }, cost });
+	rt.pool.runTask = async () => {
+		// 本轮真实用量：只有交卷后才可能有增量，停活前的桶里必须已经记着它。
+		usage = { input: 900, output: 300, cacheRead: 2100, cacheWrite: 0, total: 3300 };
+		cost = 0.042;
+		entered.resolve();
+		await release.promise;
+		return { status: "failed", text: "", error: "cancelled" };
+	};
+	const task = await rt.createTask("w1", "完工后不结单就被停活的工单");
+	await entered.promise;
+	rt.delivery.deliverReport(loadTeam(paths).members.w1, {
+		kind: "report",
+		generation: 1,
+		reportKind: "done",
+		taskId: task.taskId,
+		text: "已完工，等待验收",
+	});
+	assert(rt.assignedTasks.get(task.taskId)?.reportedDone === true, "前置：report(done) 必须已登记到账本");
+	return {
+		dir,
+		paths,
+		rt,
+		taskId: task.taskId,
+		async dispose() {
+			release.resolve();
+			await rt.settlePending(500).catch(() => {});
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		},
+	};
+}
+
+function assertDoneMetric(runtime, taskId, label) {
+	const metrics = runtime.taskMetrics();
+	const metric = metrics.find((rec) => rec.taskId === taskId);
+	assert(metric, `${label}：report(done) 已登记的那一轮用量不得因停活丢 metrics（${JSON.stringify(metrics)}）`);
+	assert(metric.status === "done", `${label}：已交卷轮必须按 done 落指标，实际 ${metric.status}`);
+	assert(metric.usage.total === 3300 && Math.abs(metric.cost - 0.042) < 1e-9, `${label}：用量与费用必须原样记入，实际 ${JSON.stringify(metric)}`);
+}
+
+await check("task-model/stop-keeps-reported-usage：report(done) 登记后未结单就被 stop，该轮用量必须落 metrics", async () => {
+	const { rt, taskId, dispose } = await makeReportedDoneHold("stop-reported-usage");
+	try {
+		const stop = await rt.stopWork("w1");
+		assert(stop.ok, `stop 应成功：${stop.message}`);
+		assert(!rt.assignedTasks.has(taskId), "前置：stop 必须清掉这条已登记但未结单的工单");
+		assertDoneMetric(rt, taskId, "stop");
+		} finally {
+		await dispose();
+	}
+});
+
+await check("task-model/fire-keeps-reported-usage：report(done) 登记后未结单就被 fire，该轮用量必须落 metrics", async () => {
+	const { rt, taskId, dispose } = await makeReportedDoneHold("fire-reported-usage");
+	try {
+		const fired = await rt.fire(["w1"], "boss");
+		assert(fired.ok, `fire 应成功：${fired.message}`);
+		assert(!rt.assignedTasks.has(taskId), "前置：fire 必须清掉这条已登记但未结单的工单");
+		assertDoneMetric(rt, taskId, "fire");
+	} finally {
+		await dispose();
+	}
+});
