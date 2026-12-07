@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
@@ -6566,3 +6566,84 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+await check("task-model/delegate-empty-hire：空 hire 数组不得静默退回建单", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-empty-hire-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-empty-hire", deliverToBoss: () => {} });
+		const replies = [];
+		rt.pool.insert = async (_name, message) => {
+			replies.push(String(message?.text ?? message ?? ""));
+			return "";
+		};
+		const before = rt.assignedTasksOf("w1").length;
+
+		// 旧码红证：hire 空数组 + target + task 沿 `event.hire?.length` 判空落到建单分支，静默建单。
+		const rpcReply = await rt.handleMemberRpc("m_fix", {
+			kind: "delegate",
+			requestId: "hire-empty-rpc",
+			generation: 1,
+			hire: [],
+			target: "w1",
+			task: "顺带修一处",
+		});
+		assert(!rpcReply.ok && rpcReply.text.includes("hire"), `空 hire 的成员 RPC 必须拒绝并点明 hire：${JSON.stringify(rpcReply)}`);
+		assert(rt.assignedTasksOf("w1").length === before, `空 hire 不得静默建单：${before} -> ${rt.assignedTasksOf("w1").length}`);
+
+		await rt.handleDelegate({ name: "m_fix", generation: 1 }, {
+			kind: "delegate",
+			requestId: "hire-empty-event",
+			hire: [],
+			target: "w1",
+			task: "顺带修一处",
+		});
+		assert(rt.assignedTasksOf("w1").length === before, `单向 delegate 空 hire 同样不得建单：${before} -> ${rt.assignedTasksOf("w1").length}`);
+		assert(replies.some((text) => text.includes("hire")), `单向 delegate 空 hire 应回可读拒绝：${JSON.stringify(replies)}`);
+		await rt.stopAndWait();
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/project-lock-unwritable：锁目录不可写时报可读错误", async () => {
+	const { ProjectBusyError, acquireProjectLock } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lock-ro-"));
+	try {
+		// a) 目录已存在但不可写：DatabaseSync 打开失败（旧码抛原始 SQLite 文本）。
+		const locks = join(dir, "locks");
+		mkdirSync(locks, { recursive: true });
+		chmodSync(locks, 0o555);
+		let sqliteError;
+		try {
+			acquireProjectLock(join(locks, "state.sqlite"), "exclusive");
+		} catch (error) {
+			sqliteError = error;
+		} finally {
+			chmodSync(locks, 0o755);
+		}
+		assert(sqliteError instanceof Error, "不可写锁目录必须抛错而不是静默放行");
+		assert(!sqliteError.message.includes("unable to open database file"), `不得向用户抛原始 SQLite 文本：${sqliteError.message}`);
+		assert(sqliteError.message.includes("锁文件") && sqliteError.message.includes("权限"), `应说明锁目录不可写或无权限：${sqliteError.message}`);
+		assert(!(sqliteError instanceof ProjectBusyError), `权限问题不得误报为进程占用：${sqliteError.message}`);
+
+		// b) 目录都建不出来（父目录不可写）：mkdirSync 的 EACCES 同样必须转可读错误。
+		const readonlyParent = join(dir, "readonly-parent");
+		mkdirSync(readonlyParent, { recursive: true });
+		chmodSync(readonlyParent, 0o555);
+		let mkdirError;
+		try {
+			acquireProjectLock(join(readonlyParent, "locks", "state.sqlite"), "exclusive");
+		} catch (error) {
+			mkdirError = error;
+		} finally {
+			chmodSync(readonlyParent, 0o755);
+		}
+		assert(mkdirError instanceof Error, "无法创建锁目录时必须抛错");
+		assert(mkdirError.message.includes("锁文件") && mkdirError.message.includes("权限"), `mkdir 失败同样应给可读错误：${mkdirError.message}`);
+		assert(!mkdirError.message.includes("unable to open database file"), `mkdir 失败不得混入 SQLite 文本：${mkdirError.message}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
