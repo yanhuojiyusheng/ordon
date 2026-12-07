@@ -515,3 +515,41 @@ await check("回执摘要：失败回执与长答复都把「详见」后缀算�
 	assert(long.includes("已摘要") && long.includes(reportFileName), `长答复回执必须保留详见后缀：${long}`);
 	assert(long.startsWith("结论：正文"), `长答复回执必须保留主文本开头：${long}`);
 });
+
+await check("M13：`--password/--api-key` 这类空格取值的命令行参数也要脱敏，不得原样进超时诊断", () => {
+	// 超时诊断（toolSummary）最终会写进报告与回执：M13 只认 `KEY=value` 赋值式，
+	// 空格传值的长选项（`deploy --password <明文>`）会整串原样落盘。
+	const command = "deploy --password hunter2plain --api-key AKIA1234567890 --region cn-north-1";
+	const summary = hostModule.describeToolForTimeout("bash", { command }).toolSummary;
+	assert(!summary.includes("hunter2plain"), `超时摘要不得含 --password 的明文：${summary}`);
+	assert(!summary.includes("AKIA1234567890"), `超时摘要不得含 --api-key 的明文：${summary}`);
+	assert(summary.includes("deploy") && summary.includes("--password"), `参数名与命令头要保留可读性：${summary}`);
+
+	const redacted = hostModule.redactCommandSecrets(command);
+	assert(!redacted.includes("hunter2plain") && !redacted.includes("AKIA1234567890"), `redactCommandSecrets 应遮蔽空格取值：${redacted}`);
+	assert(redacted.includes("--region cn-north-1"), `非敏感选项不该被误伤：${redacted}`);
+});
+
+await check("M13：相邻 flag 不得被前一个无值敏感选项吞掉，值型空格/等号/引号与幂等一并对齐", () => {
+	// `--no-auth --api-key <值>`：`--no-auth` 自身带 AUTH 关键词但没有值，合成一条正则时它会把
+	// `--api-key` 当成自己的值吞掉，真正的密钥反而原样留在摘要里。
+	const secret = "AKIAZXCVBNM12345678";
+	const command = `deploy --no-auth --api-key ${secret} --region cn-north-1`;
+	const redacted = hostModule.redactCommandSecrets(command);
+	assert(!redacted.includes(secret), `相邻 flag 之后的 --api-key 值必须脱敏：${redacted}`);
+	assert(redacted.includes("--no-auth"), `无值的敏感选项名本身原样保留：${redacted}`);
+	assert(redacted.includes("--region cn-north-1"), `非敏感选项不该被误伤：${redacted}`);
+	const summary = hostModule.describeToolForTimeout("bash", { command }).toolSummary;
+	assert(!summary.includes(secret), `超时摘要同样不得含相邻 flag 后的明文：${summary}`);
+	// 值型：等号 / 双引号 / 单引号 都要盖，且不得二次变形（幂等）。
+	const eq = hostModule.redactCommandSecrets(`--password=${secret}`);
+	const quoted = hostModule.redactCommandSecrets(`--token "${secret}"`);
+	const single = hostModule.redactCommandSecrets(`--secret-key '${secret}'`);
+	assert(!eq.includes(secret) && !quoted.includes(secret) && !single.includes(secret), `等号/引号形取值都要脱敏：${eq} | ${quoted} | ${single}`);
+	for (const once of [eq, quoted, single, redacted]) {
+		assert(hostModule.redactCommandSecrets(once) === once, `二次脱敏必须幂等：${once}`);
+	}
+	// 无值尾部 flag 与普通散文不误伤。
+	assert(hostModule.redactCommandSecrets("deploy --api-key") === "deploy --api-key", "没有取值的敏感选项保持原样");
+	assert(hostModule.redactCommandSecrets("token 说明见文档") === "token 说明见文档", "散文里的 token 不是命令行参数");
+});

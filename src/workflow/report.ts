@@ -53,6 +53,18 @@ const WORKTREE_PNPM_ENV_PREFIX_RE = /^(?:export pnpm_config_verify_deps_before_r
 const SECRET_ASSIGN_RE =
 	/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;|&]+)/gi;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+/**
+ * 取值的敏感长选项：拆成「等号形」与「空格形」两条。
+ *
+ * 合成一条（`(?:=|\s+)` 后接任意非空 token）会被「无值敏感选项」吃掉下一个 flag：
+ * `deploy --no-auth --api-key <密钥>` 里 `--no-auth` 把 `--api-key` 当成自己的值吞掉，
+ * 替换后密钥反而原样留下。空格形因此额外要求「下一个 token 不是 flag」；等号形不受此限
+ * （`--password=-x` 仍是值）。前导 `-` 是必要条件，散文里的「token 说明」不误伤；
+ * `--region cn-north-1` 这类非敏感选项名不命中关键词，原样保留。
+ */
+const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
+const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
+const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)\\s+(?:"[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
 const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,})\b/g;
 const URL_CRED_RE = /(\bhttps?:\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
 
@@ -60,6 +72,8 @@ const URL_CRED_RE = /(\bhttps?:\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
 export function redactCommandSecrets(text: string): string {
 	return text
 		.replace(SECRET_ASSIGN_RE, "$1[REDACTED]")
+		.replace(FLAG_SECRET_EQ_RE, "$1$2=[REDACTED]")
+		.replace(FLAG_SECRET_SPACE_RE, "$1$2=[REDACTED]")
 		.replace(BEARER_RE, "$1 [REDACTED]")
 		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
 		.replace(URL_CRED_RE, "$1[REDACTED]@");
