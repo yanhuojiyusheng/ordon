@@ -50,7 +50,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
 
-无界面运行时，启动和恢复告警也会写入全局崩溃日志的 `[runtime-warning]` 条目，可按项目目录和团队名定位。用 `PI_STEWARD_CRASH_LOG` 指定路径，设为 `none` 可关闭写入。
+无界面运行时，启动、恢复和停机告警也会写入全局崩溃日志的 `[runtime-warning]` 条目，可按项目目录和团队名定位。用 `PI_STEWARD_CRASH_LOG` 指定路径，设为 `none` 可关闭写入。
 
 ## `Task` 契约与 `Plan` 自驱解耦
 

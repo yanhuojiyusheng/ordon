@@ -998,8 +998,14 @@ export default function (pi: ExtensionAPI) {
 		const previous = detachRuntime();
 		try {
 			await previous?.stopAndWait();
-		} catch {
-			// 停机超时不阻断切团队。
+		} catch (error) {
+			// 停机超时不阻断切团队，但要留一条带上下文的告警，便于事后定位卡在哪个旧实例。
+			if (previous) {
+				logRuntimeWarning(previous.paths, `旧运行实例停机失败，已继续切换团队「${normalized}」。`, {
+					detail: `切换前团队：${prevTeam}；目标团队：${normalized}`,
+					error,
+				});
+			}
 		}
 		viewFeed.clearHistory();
 		activeTeamName = normalized;
@@ -1054,10 +1060,22 @@ export default function (pi: ExtensionAPI) {
 		bossTraceSessionKey = traceSessKey;
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
+			// 摘实例会把 runtimeSessionId/cwd 清空：上下文与旧实例都必须先快照。
+			// detach 本身（UI 清理）也可能抛，必须留在原保护域里，否则一次清理异常就会打断后续 handoff 恢复。
+			const staleSessionId = runtimeSessionId;
+			const staleCwd = runtime.cwd;
+			const stale = runtime;
 			try {
-				await detachRuntime()?.stopAndWait();
-			} catch {
-				// 停机 4s 未确认退出会 reject：不能因此中断后续 handoff 回灌（在途任务快照与 boss 缓冲）。
+				detachRuntime();
+				await stale?.stopAndWait();
+			} catch (error) {
+				// 摘离界面或停止实例失败时记录具体原因，继续处理会话交接。
+				if (stale) {
+					logRuntimeWarning(stale.paths, "切换会话或目录时清理旧运行实例失败，已继续会话交接。", {
+						detail: `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`,
+						error,
+					});
+				}
 			}
 		}
 		if (activeTeamCwd && activeTeamCwd !== ctx.cwd) {
@@ -1232,9 +1250,14 @@ export default function (pi: ExtensionAPI) {
 		if (handoff) reloadState.__piStewardReload = handoff;
 		try {
 			await previous?.stopAndWait();
-		} catch {
+		} catch (error) {
 			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload；但不能静默失声。
-			if (previous) logRuntimeWarning(previous.paths, "停机 4s 未确认退出：会话关闭与 reload 继续，只影响进程回收。");
+			if (previous) {
+				logRuntimeWarning(previous.paths, "运行实例停机失败，会话关闭与 reload 继续。", {
+					detail: `关闭原因：${event?.reason ?? "unknown"}；会话：${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(未记录)"}`,
+					error,
+				});
+			}
 		}
 	});
 

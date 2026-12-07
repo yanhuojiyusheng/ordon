@@ -927,6 +927,156 @@ await check("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 
 	}
 });
 
+// ---------------------------------------------------------------- stopAndWait：停机失败的告警缺口
+await check("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告警并继续收尾，正常启停不刷日志", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { createTeamDir, teamExists } = await load("project/paths.js");
+	const extension = await load("extension/steward.js");
+	const registerSteward = extension.default;
+	const dir = mkdtempSync(join(tmpdir(), "steward-stop-warn-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	saveTeam(paths, loadTeam(paths));
+	const crashFile = join(dir, "crash", "crash.log");
+	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
+	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	// 令牌在运行时拼接：源码里不存完整形态，避免测试桩自身成为泄漏点。
+	const leak = ["sk", "deadbeef", "cafe"].join("-");
+	const originalStart = StewardRuntime.prototype.start;
+	const originalStopAndWait = StewardRuntime.prototype.stopAndWait;
+	const started = [];
+	let rejectStop = false;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	StewardRuntime.prototype.stopAndWait = function patched(...args) {
+		if (rejectStop) return Promise.reject(new Error(`rack 4s 未确认退出，残留 token=${leak}`));
+		return originalStopAndWait.apply(this, args);
+	};
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const notices = [];
+	const ctxFor = (sessionId, reason = "startup") => ({
+		reason,
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	const warningBlocks = () => {
+		if (!existsSync(crashFile)) return [];
+		return readFileSync(crashFile, "utf8")
+			.split(/^===== /m)
+			.filter((block) => block.includes("[runtime-warning]"));
+	};
+	try {
+		const sent = [];
+		const { handlers: h, pi } = makePi(sent);
+		registerSteward(pi);
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-a"));
+		await h.get("cmd:steward")("status", ctxFor("sess-stop-a"));
+		assert(started.at(-1), "前置：应先启动实例");
+
+		// ---- 1) session_start 摘旧实例（同 cwd 换 session）停机失败：继续恢复链路 ----
+		rejectStop = true;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-b"));
+		const afterDetach = warningBlocks();
+		assert(
+			afterDetach.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")),
+			`会话切换停机失败必须留告警：${JSON.stringify(afterDetach)}`,
+		);
+		const detachBlock = afterDetach.find((block) => block.includes("切换会话或目录时清理旧运行实例失败"));
+		assert(detachBlock?.includes("旧会话：sess-stop-a") && detachBlock?.includes("新会话：sess-stop-b"),
+			`告警必须带会话上下文：${detachBlock}`);
+		assert(detachBlock?.includes("[REDACTED]") && !detachBlock?.includes(leak),
+			`停机失败告警必须走 M13 脱敏：${detachBlock}`);
+
+		// ---- 2) 切团队停机失败：切队照常完成 ----
+		createTeamDir(dir, "beta");
+		assert(teamExists(dir, "beta"), "前置：命名团队必须已建好");
+		await h.get("cmd:steward")("status", ctxFor("sess-stop-b"));
+		notices.length = 0;
+		await h.get("cmd:steward")("team use beta", ctxFor("sess-stop-b"));
+		assert(
+			notices.some((notice) => notice.text.includes("已切换到团队「beta」")),
+			`停机失败不得阻断切团队：${JSON.stringify(notices)}`,
+		);
+		const switchBlock = warningBlocks().find((block) => block.includes("已继续切换团队「beta」"));
+		assert(switchBlock, `切团队停机失败必须留告警：${JSON.stringify(warningBlocks())}`);
+		assert(switchBlock.includes("切换前团队：default") && switchBlock.includes("目标团队：beta"),
+			`切团队告警必须带前后团队：${switchBlock}`);
+
+		// ---- 3) 会话关闭停机失败：关闭与 reload 快照照常完成 ----
+		rejectStop = true;
+		const beforeClose = warningBlocks().length;
+		await h.get("session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-b"));
+		const closeBlock = warningBlocks().slice(beforeClose).find((block) => block.includes("会话关闭与 reload 继续"));
+		assert(closeBlock, `关闭期停机失败必须留告警：${JSON.stringify(warningBlocks().slice(beforeClose))}`);
+		assert(closeBlock.includes("关闭原因：shutdown") && closeBlock.includes("会话：sess-stop-b"),
+			`关闭告警必须带原因与会话：${closeBlock}`);
+
+		// ---- 3b) detach 本身抛错（UI 清理异常）：必须留在保护域内，后续恢复不被截断 ----
+		// 测试桩的 ctx.ui 没有 setEditorComponent：attach 后 detachRuntime 的 ui.exit 必抛。
+		rejectStop = false;
+		await h.get("cmd:steward")("attach", ctxFor("sess-stop-b"));
+		const beforeDetachThrow = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-e"));
+		const detachThrowBlock = warningBlocks().slice(beforeDetachThrow).find((block) =>
+			block.includes("切换会话或目录时清理旧运行实例失败"),
+		);
+		assert(detachThrowBlock, `detach 清理异常必须留告警：${JSON.stringify(warningBlocks().slice(beforeDetachThrow))}`);
+		assert(
+			detachThrowBlock.includes("setEditorComponent") || detachThrowBlock.includes("is not a function"),
+			`detach 异常必须带真实错误：${detachThrowBlock}`,
+		);
+		notices.length = 0;
+		await h.get("cmd:steward")("status", ctxFor("sess-stop-e"));
+		assert(
+			notices.some((notice) => notice.text.includes("团队为空") || notice.text.includes("成员在线") || notice.text.includes("steward")),
+			`detach 抛错后恢复链路必须还能继续：${JSON.stringify(notices)}`,
+		);
+
+		// ---- 4) 正常重复启停：不得平白刷告警（只有真实失败才落盘）----
+		rejectStop = false;
+		const beforeNormal = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-c"));
+		await h.get("session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-c"));
+		assert(warningBlocks().length === beforeNormal, `正常启停不得新增停机告警：${JSON.stringify(warningBlocks().slice(beforeNormal))}`);
+	} finally {
+		rejectStop = false;
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		StewardRuntime.prototype.stopAndWait = originalStopAndWait;
+		delete globalThis.__piStewardReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
 // ---------------------------------------------------------------- boss 直投失败：三处都不能吞掉回执
 await check("deliverBossDirect：前台投递失败时三处都必须把回执留在缓冲里，恢复后按原序合成一次投出", async () => {
 	const { StewardRuntime } = runtimeModule;
