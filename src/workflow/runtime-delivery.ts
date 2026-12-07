@@ -29,6 +29,18 @@ import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import { inspectWorktreeValidity, isDepartmentWorktree } from "./worktree.js";
 
+/** 回执实际去向：`delivered`=已交会话或已入缓冲，`handover`=收件人不可投递、已落部门交接簿，`unroutable`=连交接簿都写不进。 */
+export type ReceiptDelivery = "delivered" | "handover" | "unroutable";
+
+interface ReceiptMeta {
+	from?: string;
+	taskId?: string;
+	department?: string;
+	generation?: number;
+	urgent?: boolean;
+	settlesTask?: boolean;
+}
+
 /** 交付登记的锁内结果：只有 `registered` 才是「锁内确属发件人且已写盘」。 */
 // 登记成功的返回值只带路由需要的字段：锁内那份记录的路由信息（派活人/部门），不搬整行。
 type DoneRegistration = { registered: false } | { registered: true; record: { assigner: string; assignerDepartment?: string } };
@@ -137,14 +149,19 @@ export class DeliveryController {
 		if (isRunning) {
 			const outcome = this.host.followUpBatcher.enqueue(owner, item);
 			if (outcome.action === "steer") {
-				void this.host.pool.insert(owner, outcome.text, undefined, "steer").catch(() => toHandover(outcome.items));
+				void this.host.pool.insert(owner, outcome.text, undefined, "steer").catch(() => {
+					// `steer` 载荷可能已落地（reject 不保证未送达），再入交接簿就是重启后的重复回放。只留告警。
+					this.noteUndelivered("部长 follow-up", owner, item.taskId);
+				});
 			}
 			return;
 		}
 		const existing = this.host.followUpBatcher.flush(owner);
-		const items = existing ? [...existing.items, item] : [item];
 		const payload = existing ? `${existing.text}\n\n---\n\n${item.text}` : item.text;
-		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => toHandover(items));
+		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => {
+			// 同上：只留一条可诊断告警，不写重复交接。
+			this.noteUndelivered("部长 follow-up", owner, item.taskId);
+		});
 	}
 
 	flushSteers(owner: string): boolean {
@@ -382,6 +399,20 @@ export class DeliveryController {
 		}
 	}
 
+	/**
+	 * 投递 promise 抛错后的唯一处置：只留一条可诊断告警，**不再往交接簿补一份同文**。
+	 *
+	 * `pool.insert` 的 reject 不保证「没落地」（会话可能已收到、只是回执超时/管道断开）。旧实现
+	 * `insert(...).catch(() => queueHandover(...))` 在这种情况下会让同一条回执在交接簿里再躺一份，
+	 * 部长补任/重启回放时就成了同一条消息的第二次投递。落地与否无法从 reject 区分，所以这里既不
+	 * 谎报「已送达」，也不制造重复：只留一条指名收件人与工单的告警，以会话内实际消息与账本为准。
+	 */
+	private noteUndelivered(what: string, route: string, taskId?: string): void {
+		this.host.onWarning(
+			`${what}未确认送达 ${route}${taskId ? `（task ${taskId}）` : ""}：insert 抛错（可能已落地也可能未送达），未重复写入交接簿。`,
+		);
+	}
+
 	notifyStuck(status: MemberStatus): void {
 		if (this.host.closing || this.host.stopped || this.host.stoppingMembers.has(status.name)) return;
 		const member = this.host.reload().members[status.name];
@@ -391,16 +422,9 @@ export class DeliveryController {
 		const taskLabel = status.taskId ? `（任务 ${status.taskId}）` : "";
 		const text = `成员 ${member.codename} 可能卡住了${taskLabel}：${status.note ?? "长时间没有进展"}。请检查任务是否仍在执行。`;
 		if (route === "boss") this.host.planState.pushStall(text);
-		this.host.emitViz({
-			kind: "message",
-			from: "system",
-			to: route,
-			toLabel: route === "boss" ? "boss" : this.host.codenameOf(route),
-			messageKind: "system",
-			taskId: status.taskId,
-			summary: text,
-		});
-		this.deliverReceipt(route, messageFrom("steward", text), {
+		// 先投递（或先落交接簿）再 emit：部长的在岗/可投递性就是这次投递的依赖，检查必须发生在宣告
+		// 「回执已出」之前；投递抛错只留一条可诊断告警（`noteUndelivered`），不再补一份同文交接。
+		const delivered = this.routeReceipt(route, messageFrom("steward", text), {
 			from: "steward",
 			taskId: status.taskId,
 			department: task?.assignerDepartment,
@@ -408,13 +432,36 @@ export class DeliveryController {
 			urgent: true,
 			settlesTask: false,
 		});
+		const routeNote =
+			delivered === "handover"
+				? `（${route} 当前不可投递，已存入交接簿）`
+				: delivered === "unroutable"
+					? "（回执无处可投，未写入交接簿）"
+					: "";
+		this.host.emitViz({
+			kind: "message",
+			from: "system",
+			to: route,
+			toLabel: route === "boss" ? "boss" : this.host.codenameOf(route),
+			messageKind: "system",
+			taskId: status.taskId,
+			summary: `${text}${routeNote}`,
+		});
 	}
 
 	deliverReceipt(
 		route: string,
 		text: string,
-		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean; settlesTask?: boolean } = {},
+		meta: ReceiptMeta = {},
 	): void {
+		this.routeReceipt(route, text, meta);
+	}
+
+	/**
+	 * 回执的实际去向：`delivered`=已交给会话或已进缓冲，`handover`=收件人不可投递、已落部门交接簿，
+	 * `unroutable`=连交接簿都写不进（只留告警）。调用方据此再 emit，回执文案才不谎报「已出」。
+	 */
+	private routeReceipt(route: string, text: string, meta: ReceiptMeta = {}): ReceiptDelivery {
 		const urgent = meta.urgent === true;
 		const intercepted = this.host.waitBarriers.intercept(route, {
 			taskId: meta.taskId,
@@ -424,21 +471,21 @@ export class DeliveryController {
 			urgent,
 			settlesTask: meta.settlesTask,
 		});
-		if (intercepted.action === "buffered") return;
+		if (intercepted.action === "buffered") return "delivered";
 		const payload = intercepted.action === "flush" ? intercepted.text : text;
 		const isUrgent = intercepted.action === "flush" ? intercepted.urgent : urgent;
 		if (route === "boss") {
 			this.deliverBossDirect(payload, isUrgent);
-			return;
+			return "delivered";
 		}
-		this.deliverMemberDirect(route, payload, { ...meta, urgent: isUrgent });
+		return this.deliverMemberDirect(route, payload, { ...meta, urgent: isUrgent });
 	}
 
 	deliverMemberDirect(
 		route: string,
 		text: string,
-		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
-	): void {
+		meta: ReceiptMeta = {},
+	): ReceiptDelivery {
 		const team = this.host.reload();
 		let effectiveRoute = route;
 		let recipient = team.members[effectiveRoute];
@@ -494,17 +541,10 @@ export class DeliveryController {
 							]
 						: [{ ...item, department }];
 					void this.host.pool.insert(effectiveRoute, payload, undefined, "steer").catch(() => {
-						for (const fb of fallbackItems) {
-							this.host.queueHandover(fb.department, {
-								kind: fb.kind,
-								from: fb.from,
-								to: fb.to,
-								taskId: fb.taskId,
-								text: fb.text,
-							});
-						}
+						// 同一段聚合载荷已经可能落地：再往交接簿排一遍就是重启后的第二次投递。只留一条告警。
+						this.noteUndelivered(fallbackItems.length > 1 ? "聚合回执" : "回执", effectiveRoute, meta.taskId);
 					});
-					return;
+					return "delivered";
 				}
 				this.deliverSuperiorFollowUp(effectiveRoute, {
 					text,
@@ -513,14 +553,15 @@ export class DeliveryController {
 					taskId: meta.taskId,
 					department,
 				});
-				return;
+				return "delivered";
 			}
 			void this.host.pool
 				.insert(effectiveRoute, text, undefined, meta.urgent === true ? "steer" : "followUp")
-				.catch(() => this.host.queueHandover(department, item));
-			return;
+				.catch(() => this.noteUndelivered("回执", effectiveRoute, meta.taskId));
+			return "delivered";
 		}
 		this.host.queueHandover(department, item);
+		return department ? "handover" : "unroutable";
 	}
 
 	deliverReport(sender: Member, event: ReportEvent): void {
@@ -1337,7 +1378,38 @@ export class DeliveryController {
 
 	async replyToManager(actor: MemberIdentity, text: string): Promise<void> {
 		const member = this.host.reload().members[actor.name];
-		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation || this.host.pausedTarget(actor.name)) return;
-		await this.host.pool.insert(member.name, messageFrom("steward", text)).catch(() => {});
+		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation) return;
+		const payload = messageFrom("steward", text);
+		// 暂停中的成员不直投（会把它从暂停态唤醒）；但不能像旧实现那样直接 return 丢掉回执：
+		// 先落部门交接簿，恢复后由 replayHandovers 原样回放。
+		if (this.host.pausedTarget(member.name)) {
+			const saved = this.persistManagerReceipt(member, payload, true);
+			if (!saved) {
+				this.host.onWarning(`回执投递失败（${member.codename}）：成员处于暂停态且无部门交接簿可兜底，回执未落盘`);
+			}
+			return;
+		}
+		try {
+			await this.host.pool.insert(member.name, payload);
+		} catch (error) {
+			// `pool.insert` 失败不能静默吞掉：回执正文与错误原因都留痕，并尝试转交接簿，
+			// 让进程重启后仍能由 replayHandovers 送到收件人。
+			const saved = this.persistManagerReceipt(member, payload, false);
+			this.host.onWarning(
+				`回执投递失败（${member.codename}）：${(error as Error).message}${saved ? "；已保存到部门交接簿，重启后回放" : "；无部门交接簿可兜底，回执未落盘"}`,
+			);
+		}
+	}
+
+	/** 把管理侧回执落到部门交接簿；返回是否真的找到可落盘的部门。 */
+	private persistManagerReceipt(member: Member, payload: string, silent: boolean): boolean {
+		const department = member.department;
+		if (!department) return false;
+		this.host.queueHandover(
+			department,
+			{ kind: "receipt", from: "steward", to: member.name, text: payload },
+			{ silent },
+		);
+		return true;
 	}
 }

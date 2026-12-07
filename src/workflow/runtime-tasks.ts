@@ -3440,7 +3440,16 @@ export class TaskController {
 			const resumeNote = pending.reworkWorktree
 				? `（注：上次返工因会话中断未完成，请先核对当前 worktree 已有改动再继续完成任务 ${taskId}。）`
 				: `（注：上次返工因会话中断未完成，请先核对已有改动再继续完成任务 ${taskId}。）`;
-			const parts = [pending.reworkPrompt, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
+			// 起跑提示指向最新契约，不重贴排队时暂存的旧正文：最新一段返工正文已由 `reworkTask` 落进
+			// `lastReworkText`（[TASKS] 的「最新返工要求」/`get_task` 可读），开跑那一刻以账本为准；
+			// 更早的合并段账本只保留最后一段，仍随提示词带上，避免窗口期正文被静默吞掉。
+			const latest = this.host.assignedTasks.get(taskId)?.lastReworkText?.trim();
+			const segments = pending.reworkPrompt.split("\n\n");
+			// 只有确认末段就是账本里的最新返工正文才省掉它；对不上（契约又被改过）时宁可整段带上，不静默丢正文。
+			const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
+			const supplemental = keep.join("\n\n").trim();
+			const trigger = `继续任务 ${taskId} 的返工：返工要求以最新契约为准（见下方最新状态块 [TASKS]，需要全文时调用 get_task({ taskId: "${taskId}" }) 读取最新返工要求）。`;
+			const parts = [messageFrom(pending.sender, trigger), supplemental || undefined, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
 			return {
 				prompt: parts.join("\n\n"),
 				nextSnapshot: { generation },
@@ -3544,12 +3553,15 @@ export class TaskController {
 				}
 				if (
 					this.host.options.sessionId &&
-					ownStarted !== undefined &&
 					rec.run?.sessionId === this.host.options.sessionId &&
-					rec.run.started?.at === ownStarted
+					// 排队中（`ownStarted` 还没写）的返工轮也要清：交卷已登记、这一轮不再跑，
+					// 残留 run 只会把这条已可验收的工单钉成「在途」。
+					(ownStarted === undefined || rec.run.started?.at === ownStarted)
 				) {
 					const live = this.host.pending.get(taskId);
-					if (live === undefined || live.started?.at === ownStarted) {
+					// 多一个 `live === pending`：`ownStarted` 还没写时，同名工单上可能已经挂了一条**新一轮**登记，
+					// 不能拿「两边都没 started」把它认成自己。
+					if (live === pending || live === undefined || live.started?.at === ownStarted) {
 						clearTaskRun(rec);
 						markDirty();
 					}
@@ -3925,7 +3937,14 @@ export class TaskController {
 			if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 			return;
 		}
-		if (!pending.reworkPrompt && !pending.resuming && this.host.assignedTasks.get(taskId)?.reportedDone === true) {
+		const assignedBeforeStart = this.host.assignedTasks.get(taskId);
+		// 交卷已登记（`pending_review` + `reportedDone`）而这一轮还没起跑：再跑一遍就是重跑，且这一轮的
+		// 收尾也永远不会发生 —— 起跑的 `ownershipOfRow(..., START_STATES)` 只认 active/queued，必然拒绝。
+		// 返工档同样走这条短路（原先只短路首跑/恢复）：只补「报告落盘 + 清 run + 摘自己这条 pending」。
+		const deliveredBeforeStart =
+			assignedBeforeStart?.reportedDone === true &&
+			(pending.reworkPrompt === undefined || assignedBeforeStart.state === "pending_review");
+		if (!pending.resuming && deliveredBeforeStart) {
 			// 该排队新单在出队前已被成员提前 report(done) 交卷：补写报告并释放队列槽，
 			// 不再覆写回 active 空转或写入 0-token 假指标。
 			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt: pending.acceptedAt, cleanupWarning: undefined });

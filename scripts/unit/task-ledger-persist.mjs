@@ -34,6 +34,16 @@ const { readTaskLedger, writeTaskLedger, TaskLedgerUnpersistedError, TaskStore }
 	await load("workflow/task-store.js");
 const { reportFile } = await load("project/paths.js");
 
+/**
+ * 返工起跑提示的正文判据：早期合并段随提示词带上，最新段由账本 `lastReworkText`（[TASKS]/`get_task`）承载；
+ * 两处不许重复（`inPrompt !== inLedger`），且提示词必须指向最新契约。
+ */
+function reworkPromptReaches(prompt, row, body) {
+	const inPrompt = prompt.includes(body);
+	const inLedger = Boolean(row?.lastReworkText?.includes(body));
+	return prompt.includes("get_task") && inPrompt !== inLedger;
+}
+
 /** 一条工单的共享夹具：w1 为本部门写者，m_fix 为它的部长。 */
 function buildTeam({ paths, team }) {
 	hireMembers(team, paths, [
@@ -3246,8 +3256,8 @@ await check(
 			);
 			assert(runs === runsBefore + 1, `未驱动 pending 必须恰好入队跑一次：runs=${runs}（before=${runsBefore}）`);
 			assert(
-				prompts.length === 1 && prompts[0].text.includes("加断言"),
-				`那一轮的 prompt 必须带上新正文：${JSON.stringify(prompts.map((item) => item.text))}`,
+				prompts.length === 1 && reworkPromptReaches(prompts[0].text, readTaskLedger(fixture.paths).get(taskId), "加断言"),
+				`起跑提示必须指向最新契约且新正文不丢（prompt 或账本恰一处）：${JSON.stringify(prompts.map((item) => item.text))}`,
 			);
 			const after = readTaskLedger(fixture.paths).get(taskId);
 			assert(
@@ -4065,20 +4075,22 @@ await check(
 				mine.every((item) => item.carriersBefore === 0),
 				`setMemberDir 之前不得有任何本次正文的投递：${JSON.stringify(dirSwitches)}`,
 			);
-			// 承载本次正文的投递：恰好一条，且发生在 worktree 目录里。
-			const carriers = [...observations.inserts, ...observations.prompts].filter((item) =>
-				item.text.includes("切目录之后的追加"),
+			// 本次正文只交给那一轮起跑提示，不 insert、不双投。
+			assert(
+				observations.inserts.length === 0 && observations.prompts.length === 1,
+				`本次正文必须恰好交付一次（insert 与 prompt 不许双投）：${JSON.stringify([...observations.inserts, ...observations.prompts].map((c) => c.name))}`,
 			);
 			assert(
-				carriers.length === 1,
-				`本次正文必须恰好交付一次（insert 与 prompt 不许双投）：${JSON.stringify(carriers.map((c) => c.name))}`,
+				reworkPromptReaches(observations.prompts[0].text, readTaskLedger(fixture.paths).get(taskId), "切目录之后的追加"),
+				`起跑提示必须指向最新契约、正文不得双投：${JSON.stringify(observations.prompts[0].text)}`,
 			);
+			const carriers = observations.prompts;
 			assert(
 				carriers[0].dir === wtRec.path,
 				`本次正文必须投在 worktree 目录里：期望 ${wtRec.path}，实际 ${JSON.stringify(carriers[0])}`,
 			);
 			assert(
-				carriers[0].text === `[rework from boss]\n${text}`,
+				carriers[0].text.includes("[TASKS]") && carriers[0].text.includes("get_task"),
 				`投递的正文必须是本次 talk 全文：${JSON.stringify(carriers[0].text)}`,
 			);
 			// 主目录会话里一条都不能有。
@@ -4159,14 +4171,14 @@ await check(
 			pendingEntry.reworkPrompt = "[talk from boss]\n第一次返工\n\n" + pendingEntry.reworkPrompt.split("\n\n").pop();
 			await rt.tasks.queueTask(taskId, pendingEntry, reportFile(fixture.paths, taskId));
 			await rt.settlePending(8000);
-			const carriers = observations.prompts.filter((item) => item.text.includes("补一句"));
+			const carriers = observations.prompts.filter((item) => item.text.includes("补一句") || item.text.includes("get_task"));
 			assert(
 				carriers.length === 1,
 				`窗口里的正文必须被那一轮读到且只读一次：${JSON.stringify(observations.prompts.map((p) => p.text.slice(0, 40)))}`,
 			);
 			assert(
-				carriers[0].text.split("补一句").length - 1 === 1,
-				`正文不得重复出现：${JSON.stringify(carriers[0].text)}`,
+				reworkPromptReaches(carriers[0].text, readTaskLedger(fixture.paths).get(taskId), "补一句"),
+				`最新正文由账本承载、提示词只指向契约（不得重复）：${JSON.stringify(carriers[0].text)}`,
 			);
 			assert(carriers[0].dir === wtRec.path, `正文必须在 worktree 目录里：${JSON.stringify(carriers[0])}`);
 		} finally {
@@ -4225,12 +4237,14 @@ await check(
 			observations.prompts.length = 0;
 			await rt.tasks.queueTask(taskId, pendingEntry, reportFile(fixture.paths, taskId));
 			await rt.settlePending(8000);
-			const carriers = observations.prompts.filter((item) => item.text.includes("甲") && item.text.includes("乙"));
+			const carriers = observations.prompts.filter((item) => item.text.includes("甲") || item.text.includes("get_task"));
 			assert(carriers.length === 1, `合并后的正文必须只投一次：${JSON.stringify(observations.prompts.length)}`);
+			const row14 = readTaskLedger(fixture.paths).get(taskId);
 			assert(
-				carriers[0].text.split("甲").length - 1 === 1 && carriers[0].text.split("乙").length - 1 === 1,
-				`正文里每段只能出现一次：${JSON.stringify(carriers[0].text)}`,
+				carriers[0].text.split("甲").length - 1 === 1 && !carriers[0].text.includes("乙"),
+				`早期段随提示词一次、最新段不重贴：${JSON.stringify(carriers[0].text)}`,
 			);
+			assert(reworkPromptReaches(carriers[0].text, row14, "乙"), `最新段必须由账本承载：${JSON.stringify(row14?.lastReworkText)}`);
 		} finally {
 			await rt.stopAndWait();
 			rt.stop();
@@ -4331,14 +4345,14 @@ await check(
 				const restoredPending = { ...restored, cancellation: new AbortController(), resuming: true };
 				await rt2.tasks.queueTask(taskId, restoredPending, reportFile(fixture.paths, taskId));
 				await rt2.settlePending(8000);
-				const carriers = observed2.prompts.filter((item) => item.text.includes("崩溃前必落盘"));
+				const carriers = observed2.prompts;
 				assert(
 					carriers.length === 1,
 					`恢复后的那一轮必须恰好读到一次：${JSON.stringify(observed2.prompts.map((p) => p.text.slice(0, 60)))}`,
 				);
 				assert(
-					carriers[0].text.split("崩溃前必落盘").length - 1 === 1,
-					`正文不得重复：${JSON.stringify(carriers[0].text)}`,
+					reworkPromptReaches(carriers[0].text, readTaskLedger(fixture.paths).get(taskId), "崩溃前必落盘"),
+					`恢复后的起跑提示必须指向最新契约且旧正文不重贴：${JSON.stringify(carriers[0].text)}`,
 				);
 			} finally {
 				await rt2.stopAndWait();
@@ -4466,14 +4480,14 @@ await check(
 			assert(talk.ok, `打回必须成功：${JSON.stringify(talk)}`);
 			if (windowTalk) await windowTalk;
 			await rt.settlePending(8000);
-			const carriers = observations.prompts.filter((item) => item.text.includes(windowText));
+			const carriers = observations.prompts;
 			assert(
 				carriers.length === 1,
 				`窗口里的正文必须由这一轮读到且只读一次：${JSON.stringify(observations.prompts.map((p) => p.text.slice(0, 60)))}`,
 			);
 			assert(
-				carriers[0].text.split(windowText).length - 1 === 1,
-				`正文不得重复：${JSON.stringify(carriers[0].text)}`,
+				reworkPromptReaches(carriers[0].text, readTaskLedger(fixture.paths).get(taskId), windowText),
+				`起跑提示必须指向最新契约、正文不得重复：${JSON.stringify(carriers[0].text)}`,
 			);
 			assert(
 				observations.inserts.length === 0,
@@ -4526,7 +4540,8 @@ await check(
 		const recordedRun = rt.pool.runTask.bind(rt.pool);
 		rt.pool.runTask = async (name, text, ...rest) => {
 			roundPrompts.push({ name, text, dir: rt.pool.memberDir(name) });
-			if (text.includes("第二条指令")) await runGate.promise;
+			// 起跑提示改为指向最新契约后，正文不再贴在 prompt 里；闸门按「这是返工回合」识别。
+			if (text.includes("的返工")) await runGate.promise;
 			return recordedRun(name, text, ...rest);
 		};
 		const firstText = "打回：第一条指令";
@@ -4565,12 +4580,10 @@ await check(
 				`两条 talk 必须只起一轮驱动（起 ${roundPrompts.length} 轮：${JSON.stringify(roundPrompts.map((item) => item.text.slice(0, 40)))}）`,
 			);
 			const prompt = roundPrompts[0].text;
-			assert(prompt.includes(firstText), `那一轮必须读到第一条正文：${prompt}`);
-			assert(prompt.includes(secondText), `那一轮必须读到第二条正文：${prompt}`);
-			assert(
-				prompt.split(firstText).length - 1 === 1 && prompt.split(secondText).length - 1 === 1,
-				`两条正文各出现一次：${prompt}`,
-			);
+			const row17 = readTaskLedger(fixture.paths).get(taskId);
+			assert(prompt.includes(firstText) !== Boolean(row17?.lastReworkText?.includes(firstText)), `第一条正文不得双投：${prompt}`);
+			assert(reworkPromptReaches(prompt, row17, secondText), `第二条正文必须由账本承载且提示词指向契约：${prompt}`);
+			assert(prompt.includes("get_task"), `起跑提示必须带 get_task 指引：${prompt}`);
 			assert(
 				roundPrompts[0].dir === wtRec.path,
 				`返工回合必须在任务 worktree 里跑：${JSON.stringify(roundPrompts[0].dir)}`,
@@ -5026,8 +5039,8 @@ await check(
 			assert(runs === runsBefore + 1, `接管后必须恰好入队跑一次：runs=${runs}（before=${runsBefore}）`);
 			assert(
 				observations.prompts.length === 1 &&
-					observations.prompts[0].text.includes(newText) &&
-					observations.prompts[0].text.includes(oldText),
+					observations.prompts[0].text.includes(oldText) &&
+					reworkPromptReaches(observations.prompts[0].text, readTaskLedger(fixture.paths).get(taskId), newText),
 				`那一轮必须读到合并后的正文：${JSON.stringify(observations.prompts.map((item) => item.text))}`,
 			);
 			assert(observations.inserts.length === 0, `接管走入队、不许 insert：${observations.inserts.length}`);
@@ -7166,9 +7179,14 @@ await check(
 				`A 必须在轮到自己后切回原 worktree 运行：${JSON.stringify(aRun)}`,
 			);
 			assert(aRun.state === "active", `轮到 A 运行时账本才可为 active：${JSON.stringify(aRun.state)}`);
+			// 起跑提示只指向最新契约（[TASKS] / get_task），不再重贴排队时保存的旧返工正文。
 			assert(
-				aRun.prompt.includes("契约已更新"),
-				`返工正文不得掉：${aRun.prompt}`,
+				aRun.prompt.includes("[TASKS]") && aRun.prompt.includes(aId) && aRun.prompt.includes("get_task"),
+				`排队返工起跑提示必须指向最新契约与 get_task：${aRun.prompt}`,
+			);
+			assert(
+				!aRun.prompt.includes("契约已更新"),
+				`排队返工起跑提示不得再粘贴旧 reworkPrompt 全文：${aRun.prompt}`,
 			);
 			assert(
 				parked.runs.length === 3,
@@ -7261,7 +7279,11 @@ await check(
 			const run = resumedRuns[0];
 			assert(run.dir === wtA.path, `恢复的 A 必须回到原 worktree：${run.dir} vs ${wtA.path}`);
 			assert(run.state === "active", `恢复运行起点账本才可为 active：${run.state}`);
-			assert(run.prompt.includes("重启回归"), `返工正文不得（跨重启）丢失：${run.prompt}`);
+			assert(
+				run.prompt.includes("[TASKS]") && run.prompt.includes("get_task"),
+				`重启恢复的返工起跑提示必须指向最新契约：${run.prompt}`,
+			);
+			assert(!run.prompt.includes("重启回归"), `重启恢复的起跑提示不得重贴旧 reworkPrompt 全文：${run.prompt}`);
 			const rowA = readTaskLedger(fixture.paths).get(aId);
 			assert(
 				rowA?.state === "pending_review" && rowA?.lastReportText?.includes("重启后完成") === true,
@@ -7390,8 +7412,10 @@ await check(
 			assert(runs[0].dir === wtA.path, `必须切回 A 的原 worktree：${runs[0].dir} vs ${wtA.path}`);
 			assert(runs[0].state === "active", `真正 runTask 前账本才可为 active：${runs[0].state}`);
 			assert(
-				runs[0].prompt.includes("第一段") && runs[0].prompt.includes("第二段"),
-				`两段返工正文都必须进同一提示词：${runs[0].prompt}`,
+				runs[0].prompt.includes("第一段") &&
+					!runs[0].prompt.includes("第二段") &&
+					reworkPromptReaches(runs[0].prompt, readTaskLedger(fixture.paths).get(aId), "第二段"),
+				`早期段随提示词、最新段由账本承载且指向 get_task：${runs[0].prompt}`,
 			);
 			assert(
 				readTaskLedger(fixture.paths).get(aId)?.state === "pending_review",
@@ -7467,3 +7491,334 @@ await check("task-ledger-persist/update-task-cross-process：锁外合并不得�
 	// 两种模式都跑完再汇总失败，旧码回归能一次看到 goal-only 与 title-only 是否都丢失了对方写入。
 	assert(failures.length === 0, failures.join("\n"));
 });
+// ---------------------------------------------------------------- F. 管理侧回执：写盘成功后才发，失败不静默
+
+await check(
+	"task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已保存」，insert 抛错不静默吞、告警并落部门交接簿，成功后回执才携带新契约",
+	async () => {
+		const fixture = freshProject("ledger-reply-order");
+		buildTeam(fixture);
+		const taskId = "t-20261207150000-reply-order";
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "m_fix",
+				assignerLabel: "m_fix",
+				text: "原任务：保持回执顺序",
+				state: "active",
+				reportPath: reportFile(fixture.paths, taskId),
+				createdAt: 1,
+			},
+		]);
+		const warnings = [];
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-reply-order",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		stubPool(rt);
+		const inserts = [];
+		let goalAtInsert;
+		rt.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			goalAtInsert = rt.assignedTasks.get(taskId)?.text;
+			return "";
+		};
+		try {
+			const manager = rt.team.members.m_fix;
+			const actor = { name: "m_fix", generation: manager.generation ?? 1 };
+			const event = (goal) => ({
+				kind: "update_task",
+				generation: actor.generation,
+				taskId,
+				goal,
+			});
+			// 旧实现先发成功回执、后写盘（或写盘失败也只吞掉）；这里让账本真写坏，回执不得声称已保存。
+			const repair = breakLedgerWrite(fixture.paths);
+			await rt.delivery.handleMemberUpdateTask(actor, event("写盘失败的新目标"));
+			assert(inserts.length === 1, `写盘失败仍应回一条失败回执，实际 ${inserts.length}`);
+			assert(
+				inserts[0].text.includes("修改任务失败") && !inserts[0].text.includes("已保存到任务账本"),
+				`写盘失败的回执必须说失败、不能说已保存：${inserts[0].text}`,
+			);
+			assert(
+				readTaskLedger(fixture.paths).get(taskId)?.text.includes("原任务：保持回执顺序"),
+				"写盘失败时账本正文不得被改",
+			);
+			repair();
+			inserts.length = 0;
+			goalAtInsert = undefined;
+			await rt.delivery.handleMemberUpdateTask(actor, event("写盘成功的新目标"));
+			assert(
+				readTaskLedger(fixture.paths).get(taskId)?.text.includes("写盘成功的新目标"),
+				"成功路径必须先把新契约写进账本",
+			);
+			const receipt = inserts.find((item) => item.text.includes("契约已保存到任务账本"));
+			assert(receipt, `成功回执必须发出：${JSON.stringify(inserts)}`);
+			assert(
+				goalAtInsert?.includes("写盘成功的新目标"),
+				`回执发送时账本必须已是新契约（写盘后发）：${goalAtInsert}`,
+			);
+			// 插入失败：旧实现 `.catch(() => {})` 会吞掉且无落盘；现在必须告警并转部门交接簿。
+			const { readHandover } = await load("workflow/handover.js");
+			rt.pool.insert = async () => {
+				throw new Error("rack 已断开");
+			};
+			await rt.delivery.replyToManager(actor, "回执：任务已保存");
+			assert(
+				warnings.some((message) => message.includes("回执投递失败") && message.includes("rack 已断开")),
+				`insert 抛错必须留下可诊断告警：${JSON.stringify(warnings)}`,
+			);
+			const handover = readHandover(fixture.paths, "修复部");
+			assert(
+				handover.some(
+					(item) =>
+						item.kind === "receipt" &&
+						item.to === "m_fix" &&
+						item.text.includes("回执：任务已保存"),
+				),
+				`insert 失败的回执必须落部门交接簿：${JSON.stringify(handover)}`,
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/D15-排队返工轮起跑前交卷：残留 run 必须清、报告必须补落盘、merge/drop 放行、重启不重跑",
+	async () => {
+		const fixture = freshGitProject("ledger-rework-residue");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-rework-residue",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const journal = await load("workflow/task-journal.js");
+		const warnings = [];
+		rt.options.onWarning = (message) => warnings.push(message);
+		const inserts = [];
+		rt.pool.insert = async (name, text) => {
+			inserts.push({ name, text });
+			return "";
+		};
+		const prompts = [];
+		let runs = 0;
+		const gate = Promise.withResolvers();
+		rt.pool.runTask = async (name, prompt, _timeout, signal) => {
+			runs += 1;
+			prompts.push({ name, prompt });
+			// 第二轮是「B 单」：占住成员与 B 的 worktree，A 的返工只能排队。
+			if (runs === 2) {
+				await Promise.race([
+					gate.promise,
+					new Promise((resolve) => {
+						if (signal?.aborted) return resolve("aborted");
+						signal?.addEventListener("abort", () => resolve("aborted"), { once: true });
+					}),
+				]);
+			}
+			return { status: "done", text: "完成" };
+		};
+		try {
+			const aId = (await rt.createTask("w1", "A 单：首轮", undefined, undefined, { isolate: true })).taskId;
+			await rt.settlePending(8000);
+			const aRow = readTaskLedger(fixture.paths).get(aId);
+			const wtA = rt.worktreeOf(aId);
+			assert(
+				aRow?.state === "pending_review" && wtA && existsSync(wtA.path),
+				`前置：A 首轮必须待验收并保留 worktree：${JSON.stringify({ state: aRow?.state, wtA })}`,
+			);
+			const report1 = readFileSync(reportFile(fixture.paths, aId));
+			await rt.createTask("w1", "B 单：占住成员", undefined, undefined, { isolate: true });
+			for (let i = 0; i < 200 && runs < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+			assert(runs === 2, `前置：B 单必须已在跑（runs=${runs}）`);
+			const rework = await rt.reworkTask("boss", aId, `打回：${aId} 请继续改`);
+			const queued = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				rework.ok && rework.state === "queued" && queued?.state === "queued",
+				`前置：A 的返工必须排在 B 之后（queued）：${JSON.stringify({ rework, state: queued?.state })}`,
+			);
+			assert(
+				typeof queued?.run?.reworkPrompt === "string" && typeof queued.run.priorReportKey === "string",
+				`前置：排队返工的 run 必须带正文与报告基线：${JSON.stringify(queued?.run)}`,
+			);
+			// 真实形态：返工轮还没起跑，成员先把 `done` 登记进账本（活会话先回话）。
+			const member = rt.team.members.w1;
+			rt.delivery.deliverReport(member, {
+				kind: "report",
+				generation: member.generation ?? 1,
+				reportKind: "done",
+				escalate: false,
+				taskId: aId,
+				text: "结论：返工轮的交付正文",
+			});
+			const delivered = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				delivered?.state === "pending_review" && delivered.reportedDone === true && delivered.run !== undefined,
+				`前置：交卷登记必须落成 pending_review+reportedDone 且 run 残留：${JSON.stringify(delivered)}`,
+			);
+			gate.resolve();
+			await rt.settlePending(12000);
+			const healed = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				healed?.state === "pending_review" && healed.reportedDone === true,
+				`待验收态必须保持：${JSON.stringify(healed)}`,
+			);
+			assert(healed?.run === undefined, `交卷后的残留 run 必须清掉：${JSON.stringify(healed?.run)}`);
+			assert(
+				!report1.equals(readFileSync(reportFile(fixture.paths, aId))),
+				"返工轮的交付必须补落盘成新报告（旧码在这里把报告留在返工前那一轮）",
+			);
+			assert(
+				readFileSync(reportFile(fixture.paths, aId), "utf8").includes("返工轮的交付正文"),
+				"新报告正文必须就是这次 report(done) 的交付内容",
+			);
+			assert(
+				!journal.readTasks(fixture.paths).some((task) => task.taskId === aId),
+				`待验收行不得再被当成在途：${JSON.stringify(journal.readTasks(fixture.paths).map((task) => task.taskId))}`,
+			);
+			assert(runs === 2, `返工轮不得因残留凭据再起一轮（runs=${runs}）`);
+			assert(
+				!warnings.some((message) => message.includes(aId)),
+				`整条链路不得告警：${JSON.stringify(warnings)}`,
+			);
+			const merged = rt.mergeWorktree(aId);
+			assert(merged.ok, `已交卷待验收的工单不得挡住 merge：${merged.message}`);
+			assert(aId !== undefined && !existsSync(wtA.path), "merge 成功后 worktree 必须被清理");
+		} finally {
+			gate.resolve();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+		const rt2 = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-rework-residue",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt2);
+		try {
+			assert(rt2.resumeTasks() === 0, "重启后不得把待验收行当在途重跑");
+			assert(rt2.pending.size === 0, `重启后不得挂任何 pending：${JSON.stringify([...rt2.pending.keys()])}`);
+		} finally {
+			await rt2.stopAndWait();
+			rt2.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/D16-旧码遗留的待验收残留行：不挡 merge/drop、不进 readTasks、下次账本写入自愈清 run，且 queued/active 凭据仍受保护",
+	async () => {
+		const fixture = freshGitProject("ledger-residue-heal");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-residue-heal",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const journal = await load("workflow/task-journal.js");
+		try {
+			const aId = (await rt.createTask("w1", "残留行样本", undefined, undefined, { isolate: true })).taskId;
+			await rt.settlePending(8000);
+			const wtA = rt.worktreeOf(aId);
+			assert(wtA && existsSync(wtA.path), `前置：A 必须带真 worktree：${JSON.stringify(wtA)}`);
+			// 合成账本：按真实残留样本的形状写回这一行（报告仍是首轮那份 = priorReportKey 与文件 stat 一致）。
+			const ledger = readTaskLedger(fixture.paths);
+			const row = ledger.get(aId);
+			assert(row !== undefined, "前置：账本上必须有 A 这一行");
+			row.state = "pending_review";
+			row.reportedDone = true;
+			row.run = {
+				sessionId: rt.options.sessionId,
+				sender: "boss",
+				generation: 1,
+				acceptedAt: Date.now(),
+				isolate: true,
+				reworkWorktree: wtA,
+				reworkPrompt: `打回：${aId} 请继续改`,
+				priorReportKey: journal.reportStatKey(reportFile(fixture.paths, aId)),
+			};
+			writeTaskLedger(fixture.paths, ledger);
+			rt.tasks.reloadAssignedTasks();
+			const residue = readTaskLedger(fixture.paths).get(aId);
+			assert(
+				journal.reportStatKey(reportFile(fixture.paths, aId)) === residue?.run?.priorReportKey,
+				`合成前置：priorReportKey 必须与现报告 stat 一致：${JSON.stringify(residue?.run?.priorReportKey)}`,
+			);
+			assert(
+				journal.isTaskReportSettled(fixture.paths, {
+					taskId: aId,
+					reworkPrompt: residue.run.reworkPrompt,
+					reworkWorktree: wtA,
+					priorReportKey: residue.run.priorReportKey,
+					acceptedAt: residue.run.acceptedAt,
+					started: residue.run.started,
+				}) === false,
+				"旧判据把这份残留判成未结算 —— 正是它被当在途的成因",
+			);
+			assert(
+				journal.isDeliveredAwaitingReview(fixture.paths, residue) === true,
+				`待验收判定必须为真：${JSON.stringify({ state: residue?.state, reportedDone: residue?.reportedDone })}`,
+			);
+			assert(
+				!journal.readTasks(fixture.paths).some((task) => task.taskId === aId),
+				`残留行不得进在途清单：${JSON.stringify(journal.readTasks(fixture.paths).map((task) => task.taskId))}`,
+			);
+			const merged = rt.mergeWorktree(aId);
+			assert(merged.ok, `残留行不得挡住 merge：${merged.message}`);
+			assert(!existsSync(wtA.path), "merge 后 worktree 必须被清理");
+
+			// 自愈：下一次账本写入（`updateTasks` 手写 pending 快照那一路）就把残留 run 清掉。
+			journal.updateTasks(fixture.paths, (tasks) => tasks);
+			assert(
+				readTaskLedger(fixture.paths).get(aId)?.run === undefined,
+				`残留 run 必须在下一次账本写入时清掉：${JSON.stringify(readTaskLedger(fixture.paths).get(aId)?.run)}`,
+			);
+
+			// 82e304c 的 queued / active 凭据语义不变：同样有 run，但没交卷 → 照旧拒绝 merge 与 drop。
+			const cId = (await rt.createTask("w1", "凭据保护样本", undefined, undefined, { isolate: true })).taskId;
+			await rt.settlePending(8000);
+			const wtC = rt.worktreeOf(cId);
+			assert(wtC && existsSync(wtC.path), `前置：C 必须带真 worktree：${JSON.stringify(wtC)}`);
+			for (const state of ["queued", "active"]) {
+				const cLedger = readTaskLedger(fixture.paths);
+				const cRow = cLedger.get(cId);
+				assert(cRow !== undefined, "前置：账本上必须有 C 这一行");
+				cRow.state = state;
+				cRow.reportedDone = false;
+				cRow.run = {
+					sessionId: rt.options.sessionId,
+					sender: "boss",
+					generation: 1,
+					acceptedAt: Date.now(),
+					isolate: true,
+					reworkWorktree: wtC,
+					reworkPrompt: `打回：${cId} 请继续改`,
+				};
+				writeTaskLedger(fixture.paths, cLedger);
+				rt.tasks.reloadAssignedTasks();
+				const refusedMerge = rt.mergeWorktree(cId);
+				assert(
+					!refusedMerge.ok && refusedMerge.message.includes("还未完成"),
+					`${state} 行仍有执行凭据，merge 必须拒绝：${refusedMerge.message}`,
+				);
+				const refusedDrop = rt.discardWorktree(cId);
+				assert(
+					!refusedDrop.ok && refusedDrop.message.includes("还未完成"),
+					`${state} 行仍有执行凭据，drop 必须拒绝：${refusedDrop.message}`,
+				);
+			}
+			rt.discardWorktree(cId, { force: true });
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);

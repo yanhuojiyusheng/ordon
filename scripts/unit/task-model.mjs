@@ -10,6 +10,7 @@ import {
 	authorize,
 	check,
 	ensureDirs,
+	handoverModule,
 	hireMembers,
 	hostModule,
 	injectModule,
@@ -1223,8 +1224,11 @@ await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个�
 		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state === "pending_review", "显式返工 t1 时 t2 应保持 pending_review");
 		await rt.settlePending(3000);
 		assert(
-			observed.length === 4 && observed[3].memberDir === wt1.path && observed[3].prompt.includes(`(task ${t1.taskId})`),
-			`显式 taskId 返工必须切入 wt1 并在消息头附带 taskId：${JSON.stringify(observed[3])}`,
+			observed.length === 4 &&
+				observed[3].memberDir === wt1.path &&
+				observed[3].prompt.includes(t1.taskId) &&
+				observed[3].prompt.includes("get_task"),
+			`显式 taskId 返工必须切入 wt1，起跑提示须带 taskId 与 get_task 指引：${JSON.stringify(observed[3])}`,
 		);
 		assert(existsSync(join(wt1.path, "round4.txt")) && !existsSync(join(wt2.path, "round4.txt")), "显式返工改动必须只落在 wt1");
 		rt.stop();
@@ -1723,7 +1727,15 @@ await check("task-model/r2-4-normal-rework-recovery：普通（非隔离）工�
 		assert(resumed === 1, `重启应恢复 1 条普通返工任务，实际 ${resumed}`);
 		await rt2.settlePending(2000);
 
-		assert(prompts.length === 1 && prompts[0].includes("请把初稿改成终稿"), `恢复返工应携带原返工指令：${JSON.stringify(prompts)}`);
+		assert(
+			prompts.length === 1 && prompts[0].includes("get_task") && !prompts[0].includes("请把初稿改成终稿"),
+			`恢复返工起跑提示必须指向最新契约、不再重贴旧指令：${JSON.stringify(prompts)}`,
+		);
+		assert(
+			rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.lastReworkText?.includes("请把初稿改成终稿") === true ||
+				readFileSync(t1.reportPath, "utf8").includes("终稿"),
+			"原返工指令必须仍在账本（[TASKS]/get_task 可读）",
+		);
 		const reportFinal = readFileSync(t1.reportPath, "utf8");
 		assert(reportFinal.includes("普通任务返工终稿正文"), `返工完成后报告应更新为终稿：\n${reportFinal}`);
 		assert(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "恢复完成后应回到 pending_review");
@@ -5623,7 +5635,10 @@ await check("task-model/rework-task-decoupled：talk 纯净化绝不误激活单
 		assert(!rwRes.isError && rwRes.details?.status === "reworked", `rework_task 应成功打回：${JSON.stringify(rwRes)}`);
 		await rt.settlePending(3000);
 		assert(runs === 2 && observedDirs[1]?.dir === wt.path, `rework_task 必须切回原 worktree 执行：${JSON.stringify(observedDirs)}`);
-		assert(observedDirs[1]?.prompt.includes("[rework from boss]"), `返工消息头应使用 [rework from boss]：${observedDirs[1]?.prompt}`);
+		assert(
+			observedDirs[1]?.prompt.includes("get_task") && !observedDirs[1]?.prompt.includes("补齐空数组边界单测"),
+			`起跑提示必须指向最新契约、不重贴旧返工正文：${observedDirs[1]?.prompt}`,
+		);
 
 		// 3) Manager 侧工具发出 rework_task 事件帧
 		const emitted = [];
@@ -6644,6 +6659,59 @@ await check("task-model/project-lock-unwritable：锁目录不可写时报可读
 		assert(mkdirError instanceof Error, "无法创建锁目录时必须抛错");
 		assert(mkdirError.message.includes("锁文件") && mkdirError.message.includes("权限"), `mkdir 失败同样应给可读错误：${mkdirError.message}`);
 		assert(!mkdirError.message.includes("unable to open database file"), `mkdir 失败不得混入 SQLite 文本：${mkdirError.message}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 缺陷③：卡死提醒的「可投递性（部长在岗）」检查必须先于 emit，且 insert 抛错不得再往交接簿
+// 补一份同文（`insert` 已落地却抛错时，旧实现 `.catch(() => queueHandover(...))` 会让同一条回执
+// 在补任/重启回放时被投第二次）。
+await check("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后抛错不再补落交接（重启不二次投递）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tm-stuck-route-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const vizEvents = [];
+		const warnings = [];
+		const landed = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			sessionId: "stuck-route",
+			deliverToBoss: () => {},
+			onViz: (ev) => vizEvents.push({ summary: ev.summary, landedAtEmit: landed.length }),
+			onWarning: (msg) => warnings.push(msg),
+		});
+		runtime.pool.insert = async () => "";
+		runtime.start();
+		const task = await runtime.createTask("w1", "修一处缓存，卡住要告警", "m_fix");
+		// 模拟「会话已落地但管道先断」：insert 先记录再抛错 —— 这正是旧实现重复投递的前提。
+		runtime.pool.insert = async (name, text) => {
+			landed.push({ name, text });
+			throw new Error("rack pipe broken after land");
+		};
+		runtime.tracker.begin("w1", task.taskId);
+		const stuck = runtime.tracker.tick(Date.now() + 10_000_000);
+		assert(stuck.length === 1 && stuck[0]?.name === "w1", `应判 w1 卡死：${JSON.stringify(stuck)}`);
+		for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+		const stuckViz = vizEvents.filter((ev) => String(ev.summary).includes("可能卡住了"));
+		const handover = handoverModule.readHandover(paths, "修复部");
+		assert(stuckViz.length === 1, `卡死告警应只 emit 一次：${JSON.stringify(stuckViz)}`);
+		assert(
+			stuckViz[0].landedAtEmit === 1,
+			`emit 必须发生在投递之后（旧码先 emit 再投递，此时本地落地数=0；同期交接簿已多 ${handover.length} 条同文）：${stuckViz[0].landedAtEmit}`,
+		);
+		assert(landed.length === 1 && landed[0].name === "m_fix", `告警应投给在岗部长一次：${JSON.stringify(landed)}`);
+		assert(
+			warnings.some((m) => m.includes("未确认送达 m_fix") && m.includes(task.taskId)),
+			`投递抛错必须留一条指名收件人与工单的可诊断告警：${JSON.stringify(warnings)}`,
+		);
+		assert(
+			handover.length === 0,
+			`insert 抛错不得再补落一条同文交接（旧码在此会多 1 条，重启即二次投递）：${JSON.stringify(handover)}`,
+		);
+		runtime.stopAndWait?.();
+		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

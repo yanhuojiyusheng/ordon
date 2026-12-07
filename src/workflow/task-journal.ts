@@ -103,6 +103,26 @@ export function isTaskReportSettled(
 	return true;
 }
 
+/**
+ * 已交卷待验收：成员已用 `report(done)` 登记交付（账本行被翻成 `pending_review`）。
+ *
+ * 这种行上的 `run` / `worktreeClaim` 只能是**未回收的残留凭据**：交付登记与收尾是两步，任何一步被跳过
+ * （返工轮尚未起跑就交卷、收尾被归属判定拒绝等）都会把它留在行上。它绝不能再当「在途」用 —— 否则
+ * merge/drop/prune 被「任务 X 还未完成」永久拒绝，重启还会被 `resumeTasks` 当成未结算中断整轮重跑。
+ *
+ * 为什么看「报告文件在盘上」而不看它新旧：`isTaskReportSettled` 回答的是「收尾报告是否**本轮**落盘」，
+ * 报告没刷新的返工轮残留恰好永远为假，而待验收的人已能凭 `lastReportText` 决定返工还是结单。
+ * 但「根本没有报告文件」是另一回事 —— 那是收尾被中断（写失败/abort 还没补写），必须留在在途里让
+ * `resumeTasks` 补一轮写报告，不能当成已交付。
+ */
+export function isDeliveredAwaitingReview(
+	paths: StewardPaths,
+	rec: Pick<UnifiedTaskRecord, "state" | "reportedDone" | "taskId" | "reportPath">,
+): boolean {
+	if (rec.state !== "pending_review" || rec.reportedDone !== true) return false;
+	return reportSnapshot(rec.reportPath ?? reportFile(paths, rec.taskId)) !== undefined;
+}
+
 function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
 	const run = rec.run;
 	if (!run?.sessionId) return undefined;
@@ -131,7 +151,7 @@ export function readTasks(paths: StewardPaths): StoredTask[] {
 	const out: StoredTask[] = [];
 	for (const rec of ledger.values()) {
 		const stored = toStoredTask(rec);
-		if (stored && !isTaskReportSettled(paths, stored)) out.push(stored);
+		if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, stored)) out.push(stored);
 	}
 	return out;
 }
@@ -161,7 +181,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 		const current: StoredTask[] = [];
 		for (const rec of ledger.values()) {
 			const stored = toStoredTask(rec);
-			if (stored && !isTaskReportSettled(paths, stored)) current.push(stored);
+			if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, stored)) current.push(stored);
 		}
 		const next = update(current);
 		const nextMap = new Map(next.map((task) => [task.taskId, task]));

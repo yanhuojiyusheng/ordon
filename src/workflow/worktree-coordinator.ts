@@ -4,7 +4,7 @@ import { ProjectBusyError } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
-import { readTasks } from "./task-journal.js";
+import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
 import {
 	acquireWorktreeLock,
@@ -333,10 +333,15 @@ export class WorktreeCoordinator {
 	 * 写下的目录认领 `worktreeClaim`。两者是同一凭据的两种落点，由 `clearTaskRun` 在交卷/失败/停止/
 	 * 结单/恢复清理时同时清除。prune / merge / drop 三个入口共用这一个判据：旧 `active` 行若已无凭据
 	 * （如旧版本的失败单），就不得再挡住验收与清理。
+	 *
+	 * 已交卷待验收（`pending_review` 且 `reportedDone`）的行不算凭据：交付登记与收尾是两步，任一步被
+	 * 跳过都会留下残留 `run`（如返工轮尚未起跑就收到 `report(done)`），它一旦被当凭据就会永久拒绝验收。
 	 */
 	private executionClaimRefusal(taskId: string): string | undefined {
 		const row = readTaskLedger(this.paths).get(taskId);
-		if (!row?.run && !row?.worktreeClaim) return undefined;
+		if (!row) return undefined;
+		if (isDeliveredAwaitingReview(this.paths, row)) return undefined;
+		if (!row.run && !row.worktreeClaim) return undefined;
 		const where = row.run?.reworkWorktree?.path ?? row.run?.started?.worktree?.path ?? row.worktreeClaim?.path;
 		return `任务 ${taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`;
 	}
