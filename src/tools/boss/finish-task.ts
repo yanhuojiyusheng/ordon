@@ -11,7 +11,11 @@ const parameters = Type.Object({
 			description: "结单状态：done（默认，验收通过/根任务完成）或 cancelled（取消作废该工单）",
 		}),
 	),
-	summary: Type.Optional(Type.String({ description: "[选填] 一句话结单备注；常规验收直接留空（勿重复粘贴成员报告）" })),
+	summary: Type.Optional(
+		Type.String({
+			description: "[选填] 仅在 outcome=\"cancelled\" 时说明取消原因；常规 done 验收自动归档成员报告，请留空",
+		}),
+	),
 });
 
 type FinishTaskDetails =

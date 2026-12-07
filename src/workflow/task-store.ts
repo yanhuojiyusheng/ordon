@@ -47,6 +47,8 @@ export interface UnifiedTaskRecord {
 	worktreeBranch?: string;
 	reportPath: string;
 	lastReportText?: string;
+	/** 最近一次 rework_task 打回返工的要求正文（持久化于账本，随 [TASKS] Current 注入防压缩失忆）。 */
+	lastReworkText?: string;
 	reportedDone?: boolean;
 	createdAt: number;
 	/** 执行者入册代次（避免跨文件 join）。 */
@@ -171,6 +173,11 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 					rec.rootTaskId = entry.rootTaskId.trim();
 				} else {
 					delete rec.rootTaskId;
+				}
+				if (typeof entry.lastReworkText === "string" && entry.lastReworkText.trim()) {
+					rec.lastReworkText = entry.lastReworkText.trim();
+				} else {
+					delete rec.lastReworkText;
 				}
 				map.set(rec.taskId, rec);
 			}

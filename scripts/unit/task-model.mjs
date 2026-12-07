@@ -5973,3 +5973,66 @@ await check("report(kind=done) 自动绑定单活跃 taskId：单 active 自动�
 		`多条并行 active 工单省略 taskId 应拒绝并列出候选：${JSON.stringify(multiDone)}`,
 	);
 });
+
+await check("rework_task 扩容至 1200 字并持久化 [最新返工要求] 至状态块与 get_task，且 talk 对 pending_review 下属附加 rework_task 提醒", async () => {
+	const { REWORK_MAX_CHARS, TALK_MAX_CHARS, validateReworkText } = await load("rack/rack-protocol.js");
+	const { createReworkTaskTool } = await load("tools/boss/rework-task.js");
+	const { createMemberReworkTaskTool } = await load("tools/member/rework-task.js");
+	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+
+	assert(REWORK_MAX_CHARS === 1200 && TALK_MAX_CHARS === 400, `REWORK_MAX_CHARS 应为 1200、TALK_MAX_CHARS 保持 400：${REWORK_MAX_CHARS}/${TALK_MAX_CHARS}`);
+	const midText = `请修复空数组与并发锁边界：${"详".repeat(650)}`;
+	assert(validateReworkText(midText).ok === true, "600+ 字返工要求必须放行");
+	assert(validateReworkText("超".repeat(1201)).ok === false, "超过 1200 字返工要求必须拦截");
+
+	const dir = initGitRepo("steward-rework-persist-");
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-rework-persist", deliverToBoss: () => {} });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		rt.pool.runTask = async () => ({ status: "done", text: "首轮交卷完成" });
+		try {
+			const t1 = await rt.createTask("w1", "实现缓存层修复", undefined, undefined, { isolate: true });
+			await rt.settlePending(3000);
+			assert(rt.assignedTasksOf("w1")[0]?.state === "pending_review", "前置：工单已进 pending_review");
+
+			// 1) 上级向仅持有 pending_review 工单的下属发 talk（无论带不带 taskId）：不阻断事实询问，但醒目提醒改代码须调 rework_task
+			const talkNoId = await rt.sendTalk("boss", "w1", "确认一下你是否覆盖了空指针分支？");
+			assert(
+				talkNoId.ok && talkNoId.message.includes("rework_task") && talkNoId.message.includes(t1.taskId),
+				`上级向 pending_review 下属发 talk 必须附带 rework_task 提醒：${talkNoId.message}`,
+			);
+
+			// 2) Boss / Member 工具均放行 >400 字且 <=1200 字返工指令，并将 lastReworkText 持久化进账本、[TASKS] Current 与双侧 get_task
+			const emitted = [];
+			const mgrRework = createMemberReworkTaskTool(1, (ev) => { emitted.push(ev); return true; });
+			const mgrOk = await mgrRework.execute("m-rw", { taskId: t1.taskId, text: midText });
+			assert(!mgrOk.isError && emitted.length === 1, `部长 rework_task 应放行 650+ 字指令：${JSON.stringify(mgrOk)}`);
+
+			const bossRework = createReworkTaskTool(() => rt);
+			const rwRes = await bossRework.execute("b-rw", { taskId: t1.taskId, text: midText }, undefined, undefined, { cwd: dir });
+			assert(!rwRes.isError && rwRes.details?.status === "reworked", `Boss rework_task 应成功接受 650+ 字指令：${JSON.stringify(rwRes)}`);
+
+			const stored = rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId);
+			assert(stored?.lastReworkText === midText, `tasks.json 必须持久化 lastReworkText：${JSON.stringify(stored)}`);
+
+			const memberCtx = rt.memberContextOf("w1");
+			assert(
+				memberCtx?.state.includes("[最新返工要求]") && memberCtx.state.includes("请修复空数组与并发锁边界"),
+				`成员状态块 [TASKS] Current 必须持久化注入 [最新返工要求] 防压缩失忆：${memberCtx?.state}`,
+			);
+			const bossTaskView = rt.getTaskText({ taskId: t1.taskId });
+			const memberDiskView = readMemberTasksFromDisk(rt.paths.root, "w1", "worker", t1.taskId);
+			assert(bossTaskView.includes("[最新返工要求]") && memberDiskView.includes("[最新返工要求]"), "双侧 get_task 详情均应展示 [最新返工要求]");
+
+			await rt.settlePending(3000);
+			await rt.stopAndWait();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

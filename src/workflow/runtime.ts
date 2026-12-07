@@ -2237,6 +2237,7 @@ export class StewardRuntime {
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
 				...parentMeta,
 				text: rec.text,
+				...(rec.lastReworkText ? { lastReworkText: rec.lastReworkText } : {}),
 				state: rec.state,
 				...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
 				...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),

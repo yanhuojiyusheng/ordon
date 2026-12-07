@@ -130,6 +130,8 @@ export interface MemberTaskEntry {
 	/** 直属上级任务正文文件路径（仅超长已落盘时提供，便于成员按需只读）。 */
 	parentTaskFile?: string;
 	text: string;
+	/** 最近一次 rework_task 打回返工要求（紧跟 Current 任务正文展示，防会话压缩后失忆）。 */
+	lastReworkText?: string;
 	taskFile?: string;
 	worktreeBranch?: string;
 	/** 个人执行计划快照（不参与 scope 计算，仅在重锚时顺带注入未完结步骤）。 */
@@ -572,6 +574,14 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths
 			const fileHint = bodyPath ? ` 或 read ${bodyPath}` : "";
 			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
 		}
+		if (current.lastReworkText) {
+			const rw = truncateLines(current.lastReworkText, MEMBER_TASK_MAX_CHARS);
+			const rwIndented = sanitizeSectionPayload(rw.text)
+				.split("\n")
+				.map((line) => `  ${line}`)
+				.join("\n");
+			lines.push(`  [最新返工要求]\n${rwIndented}`);
+		}
 		if (current.plan && current.plan.steps.length > 0) {
 			const counts = planCounts(current.plan);
 			if (counts.done < counts.total) {
@@ -734,7 +744,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		dept,
 		shortHash(notes),
 		shortHash(board),
-		tasks.map((t) => `${t.taskId}:${t.state}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${shortHash(t.text)}`).join(","),
+		tasks.map((t) => `${t.taskId}:${t.state}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${shortHash(t.text)}:${shortHash(t.lastReworkText ?? "")}`).join(","),
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),

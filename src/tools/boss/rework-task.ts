@@ -1,15 +1,15 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.js";
+import { REWORK_MAX_CHARS, validateReworkText } from "../../rack/rack-protocol.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[必填] 要打回返工的任务编号（t-xxx）" }),
 	text: Type.String({
 		minLength: 1,
-		maxLength: TALK_MAX_CHARS,
-		description: `[必填] 本轮增量修改要求或验收未通过的具体缺口（限 ${TALK_MAX_CHARS} 字内；禁贴完整日志/代码块）`,
+		maxLength: REWORK_MAX_CHARS,
+		description: `[必填] 本轮增量修改要求或验收未通过的具体缺口（限 ${REWORK_MAX_CHARS} 字内，写清问题点、file:line 与回归判据；禁贴完整原始日志）`,
 	}),
 });
 
@@ -25,8 +25,8 @@ export function createReworkTaskTool(
 		label: "Rework Task",
 		exposure: "model-only",
 		description:
-			`显式打回指定任务返工：将待验收工单重新激活为 active、重挂原隔离 worktree 并入队执行（限 ${TALK_MAX_CHARS} 字内）。仅用于验收打回返工；若只是询问事实或提醒一句（不想重跑工单），请用 talk；若需求契约本身变更，请用 update_task。`,
-		promptSnippet: `显式打回指定 taskId 返工（重激活账本并重挂原 worktree，限 ${TALK_MAX_CHARS} 字）。`,
+			`显式打回指定任务返工：将待验收工单重新激活为 active、持久化最新返工要求至对方 [TASKS]、重挂原隔离 worktree 并入队执行（限 ${REWORK_MAX_CHARS} 字内）。仅用于验收打回返工；若只是询问事实或提醒一句（不想重跑工单），请用 talk；若需求契约本身变更，请用 update_task。`,
+		promptSnippet: `显式打回指定 taskId 返工（重激活账本并重挂原 worktree，限 ${REWORK_MAX_CHARS} 字）。`,
 		promptGuidelines: [
 			"验收不通过需成员继续修改时调用 rework_task({ taskId, text })；若只是在验收前核实事实不想重跑，请用 talk。",
 		],
@@ -48,7 +48,7 @@ export function createReworkTaskTool(
 					isError: true,
 				};
 			}
-			const checked = validateTalkText(params.text);
+			const checked = validateReworkText(params.text);
 			if (!checked.ok) {
 				return {
 					content: [{ type: "text", text: checked.message }],

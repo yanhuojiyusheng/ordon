@@ -580,7 +580,26 @@ export function validateTalkText(raw: unknown): { ok: true; text: string } | { o
 	if (clean.length > TALK_MAX_CHARS) {
 		return {
 			ok: false,
-			message: `talk 内容过长（${clean.length}/${TALK_MAX_CHARS} 字）：talk 仅限在途纠偏、阻断澄清或返工要点，严禁粘贴代码片段或原始日志；长背景请写 board / note 或仅传 file:line。`,
+			message: `talk 内容过长（${clean.length}/${TALK_MAX_CHARS} 字）：talk 仅限在途纠偏或阻断澄清，严禁粘贴代码片段或原始日志；打回返工请用 rework_task，长背景请写 board / note 或仅传 file:line。`,
+		};
+	}
+	return { ok: true, text: clean };
+}
+
+/** `rework_task` 单条打回返工要求最大字符数（按 `trim()` 后计）。 */
+export const REWORK_MAX_CHARS = 1200;
+
+/** 校验 `rework_task` 正文：允许写清完整复现条件、file:line 与回归要求，仍拒绝空串/纯零宽字符与超长原始日志粘贴。 */
+export function validateReworkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {
+	const text = typeof raw === "string" ? raw : String(raw ?? "");
+	if (text.replace(TALK_INVISIBLE, "").trim().length === 0) {
+		return { ok: false, message: "rework_task 内容不能为空" };
+	}
+	const clean = text.trim();
+	if (clean.length > REWORK_MAX_CHARS) {
+		return {
+			ok: false,
+			message: `rework_task 内容过长（${clean.length}/${REWORK_MAX_CHARS} 字）：请聚焦本次验收缺口、file:line 与回归判据，禁贴完整原始日志或大段代码；超长补充请写 note / board。`,
 		};
 	}
 	return { ok: true, text: clean };

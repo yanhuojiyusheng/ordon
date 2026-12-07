@@ -3,7 +3,7 @@ import { basename, dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
-import { validateTalkText } from "../rack/rack-protocol.js";
+import { validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
@@ -522,8 +522,8 @@ export class TaskController {
 			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再向成员发消息。" };
 		}
 
+		this.reloadAssignedTasks();
 		if (explicitTaskId) {
-			this.reloadAssignedTasks();
 			const recordById = this.host.assignedTasks.get(explicitTaskId);
 			if (recordById && recordById.target !== target.name) {
 				return {
@@ -537,6 +537,23 @@ export class TaskController {
 		const talkTaskHeader = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
 		const talkMessage = `[talk from ${fromLabel}]${talkTaskHeader}\n${cleanText}`;
 		const superior = isSuperiorOf(this.host.team, from, target);
+		const pendingReviewIds: string[] = [];
+		if (superior) {
+			if (explicitTaskId) {
+				const linked = this.host.assignedTasks.get(explicitTaskId);
+				if (linked && linked.target === target.name && linked.state === "pending_review") {
+					pendingReviewIds.push(linked.taskId);
+				}
+			} else {
+				const targetTasks = this.assignedTasksOf(target.name);
+				const hasActiveOrQueued = targetTasks.some((r) => r.state === "active" || r.state === "queued");
+				if (!hasActiveOrQueued) {
+					for (const r of targetTasks) {
+						if (r.state === "pending_review") pendingReviewIds.push(r.taskId);
+					}
+				}
+			}
+		}
 		const talkStreaming: "steer" | "followUp" = superior ? "steer" : "followUp";
 
 		if (!superior && target.role === "manager") {
@@ -576,11 +593,15 @@ export class TaskController {
 			...(explicitTaskId ? { taskId: explicitTaskId } : {}),
 			summary: cleanText,
 		});
+		const pendingReviewNotice =
+			pendingReviewIds.length > 0
+				? `\n[注意] ${target.codename} 当前工单（${pendingReviewIds.join("、")}）处于待验收态（pending_review，已脱离隔离 worktree）；talk 仅作事实询问且不会重挂工作树或重激活工单，若需修改代码或补测请务必调用 rework_task({ taskId: "${pendingReviewIds[0]}", text })。`
+				: "";
 		return {
 			ok: true,
 			target: target.name,
 			codename: target.codename,
-			message: `已发送对话给 ${target.codename}(${target.name})。`,
+			message: `已发送对话给 ${target.codename}(${target.name})。${pendingReviewNotice}`,
 		};
 	}
 
@@ -615,7 +636,7 @@ export class TaskController {
 		this.host.reload();
 		const taskId = taskIdRaw.trim();
 		if (!taskId) return { ok: false, status: "blocked", message: "rework_task 的 taskId 不能为空。" };
-		const checkedText = validateTalkText(text);
+		const checkedText = validateReworkText(text);
 		if (!checkedText.ok) return { ok: false, status: "blocked", message: checkedText.message };
 		const cleanText = checkedText.text;
 
@@ -772,6 +793,7 @@ export class TaskController {
 						plan.appendOnly = true;
 						plan.prompt = pending?.reworkPrompt ? `${pending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage;
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
+						rec.lastReworkText = cleanText;
 						this.backfillPriorReportKey(rec);
 						markDirty();
 						return { id: taskId, kind: "R5", plan, delivery: "defer" };
@@ -780,6 +802,7 @@ export class TaskController {
 						if (pending && started && dirReady) {
 							rec.state = "active";
 							rec.reportedDone = false;
+							rec.lastReworkText = cleanText;
 							markDirty();
 							return { id: taskId, kind: "R3", plan, delivery };
 						}
@@ -790,6 +813,7 @@ export class TaskController {
 							plan.prompt = pending.reworkPrompt ? `${pending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage;
 							rec.state = "active";
 							rec.reportedDone = false;
+							rec.lastReworkText = cleanText;
 							if (rec.run) rec.run.reworkPrompt = plan.prompt;
 							this.backfillPriorReportKey(rec);
 							markDirty();
@@ -800,6 +824,7 @@ export class TaskController {
 							plan.merge = true;
 							rec.state = "active";
 							rec.reportedDone = false;
+							rec.lastReworkText = cleanText;
 							rec.run.reworkPrompt = plan.prompt;
 							if (!rec.run.reworkWorktree && pending.reworkWorktree) rec.run.reworkWorktree = pending.reworkWorktree;
 							this.backfillPriorReportKey(rec);
@@ -811,11 +836,13 @@ export class TaskController {
 							plan.merge = true;
 							rec.state = "active";
 							rec.reportedDone = false;
+							rec.lastReworkText = cleanText;
 							markDirty();
 							return { id: taskId, kind: "R2b", plan, delivery };
 						}
 						rec.state = "active";
 						rec.reportedDone = false;
+						rec.lastReworkText = cleanText;
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 						markDirty();
@@ -824,6 +851,7 @@ export class TaskController {
 					if (activeOrphan) {
 						rec.state = "active";
 						rec.reportedDone = false;
+						rec.lastReworkText = cleanText;
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 						markDirty();
@@ -838,6 +866,7 @@ export class TaskController {
 						if (!live?.started && sessionId) {
 							rec.generation = plan.pending.generation;
 							rec.run = toRunSnapshot({ ...plan.pending, reworkPrompt: plan.prompt }, sessionId);
+							rec.lastReworkText = cleanText;
 							this.backfillPriorReportKey(rec);
 							markDirty();
 						}
@@ -849,6 +878,7 @@ export class TaskController {
 							plan.pending = live;
 							plan.merge = true;
 							rec.run.reworkPrompt = plan.prompt;
+							rec.lastReworkText = cleanText;
 							this.backfillPriorReportKey(rec);
 							markDirty();
 						}
@@ -1264,9 +1294,10 @@ export class TaskController {
 							return `\n\n[PLAN ${counts.done}/${counts.total} · ${age}前更新]\n${renderPlanTreeLines(rec.plan).join("\n")}`;
 						})()
 					: "";
+				const reworkBlock = rec.lastReworkText ? `\n\n[最新返工要求]\n${rec.lastReworkText}` : "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\n状态：${rec.state}\n负责人：${ownerLabel}\n派活人：${rec.assignerLabel}${parentLine}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\n状态：${rec.state}\n负责人：${ownerLabel}\n派活人：${rec.assignerLabel}${parentLine}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${reworkBlock}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {

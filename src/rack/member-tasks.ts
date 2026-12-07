@@ -25,6 +25,7 @@ export interface DiskTaskRecord {
 	parentTaskId?: string;
 	rootTaskId?: string;
 	text?: string;
+	lastReworkText?: string;
 	taskFile?: string;
 	worktreeBranch?: string;
 	reportPath?: string;
@@ -177,6 +178,10 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 						: "";
 				parentLine = `\n上级任务：${pid}${pTitle ? ` · ${pTitle}` : ""}`;
 			}
+			const reworkPart =
+				typeof found.lastReworkText === "string" && found.lastReworkText.trim()
+					? `\n\n[最新返工要求]\n${found.lastReworkText.trim()}`
+					: "";
 			const parsedPlan = normalizeStoredPlan(found.plan);
 			const planPart = parsedPlan
 				? (() => {
@@ -184,7 +189,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 						return `\n\n[PLAN ${c.done}/${c.total}]\n${renderPlanTreeLines(parsedPlan).join("\n")}`;
 					})()
 				: "";
-			return `[TASK ${found.taskId}]${titleLine}\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${planPart}`;
+			return `[TASK ${found.taskId}]${titleLine}\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${planPart}`;
 		}
 
 		// 允许按 taskId 只读查看自己未结单任务的直属上一级父任务（严格限 1 层，禁止越级或跨分支）。
