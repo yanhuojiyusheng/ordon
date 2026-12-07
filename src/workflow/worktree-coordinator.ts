@@ -793,24 +793,33 @@ export class WorktreeCoordinator {
 				// no-ff 成功（含已是祖先）独有提交数为 0，会正常清理；OID 读不到的未知态按合入已成功的真实凭据清理。
 				const unmergedCommits = merged.unmergedCommits;
 				const keepsUnmergedHistory = merged.newCommit === false && (unmergedCommits === undefined || unmergedCommits > 0);
+				// 被忽略交付物的统一回执口径：检测失败也要如实声明清单不完整，不能替用户断定「没有」。
+				const ignoredDelivery = (): string => {
+					const files = merged.ignored ?? [];
+					if (merged.ignoredOk === false) return "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。";
+					const listed = files.map((file) => `- ${file}`).join("\n");
+					const head = `以下文件在被忽略的路径下，没有进入合并提交（共 ${files.length} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
+					return `${head}${listed ? `\n${listed}` : ""}`;
+				};
 				if (keepsUnmergedHistory) {
 					const basis = unmergedCommits === undefined
 						? "无法确认该分支是否仍有未合入提交（缺可信基线或查询失败），已保守保留"
 						: `该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里（squash 零提交不会带入这些独有历史），已保留`;
+					// 保留现场同时也会挡住交付物取回：必须点名被忽略文件，否则 force drop 会连成果一起删。
+					const hasIgnored = shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] });
+					const delivery = hasIgnored
+						? `\n${ignoredDelivery()}\n这些交付物没有进入任何提交，drop 传 force: true 会连同它们一起删除；要取回请先从隔离目录移走。`
+						: "";
 					return {
 						ok: true,
-						message: `${mergeOutcome}。\n${basis}工作树与分支：${record.path}（分支 ${record.branch}）。\n下一步：要保留这段历史可改用 strategy: "no-ff" 合入；确认这些提交可废弃后再 drop 并传 force: true。`,
+						message: `${mergeOutcome}。\n${basis}工作树与分支：${record.path}（分支 ${record.branch}）。${delivery}\n下一步：要保留这段历史可改用 strategy: "no-ff" 合入；确认这些提交可废弃后再 drop 并传 force: true。`,
 					};
 				}
 				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
 				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
-					const detected = merged.ignoredOk === false
-						? "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。"
-						: `以下文件在被忽略的路径下，没有进入合并提交（共 ${merged.ignored?.length ?? 0} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
-					const listed = (merged.ignored ?? []).map((file) => `- ${file}`).join("\n");
 					return {
 						ok: true,
-						message: `${mergeOutcome}。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若此前只做过 squash、该分支仍带未合入提交，重试会继续保留现场：要保历史改用 strategy: "no-ff"，确认可废弃再传 force: true。`,
+						message: `${mergeOutcome}。\n${ignoredDelivery()}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若此前只做过 squash、该分支仍带未合入提交，重试会继续保留现场：要保历史改用 strategy: "no-ff"，确认可废弃再传 force: true。`,
 					};
 				}
 				const cleaned = removeWorktree(record, { teamName: this.paths.teamName });

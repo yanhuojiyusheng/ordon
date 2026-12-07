@@ -284,6 +284,18 @@ await check("worktree：零提交 squash 的独有历史从正常 merge 入口�
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${empty.branch}`]).ok, "保留现场时分支也必须留着");
 		assert(!runtime.discardWorktree("t-squash-empty").ok && existsSync(empty.path), "非 force drop 不得删保留的独有历史");
 
+		// 1b) 独有历史 + 被忽略交付物：保留现场的回执必须点名交付物，并说清 force drop 会一并删除。
+		const both = wt.createWorktree({ root: dir, taskId: "t-squash-empty-delivery" });
+		wt.git(both.path, ["commit", "--allow-empty", "-m", "empty work"], false);
+		mkdirSync(join(both.path, "dist"), { recursive: true });
+		writeFileSync(join(both.path, "dist/report.txt"), "交付报告\n");
+		const bothReceipt = runtime.mergeWorktree("t-squash-empty-delivery");
+		assert(bothReceipt.ok, `合并本身应成功：${bothReceipt.message}`);
+		assert(bothReceipt.message.includes("1 个提交不在 main 里"), `仍要解释保留依据：${bothReceipt.message}`);
+		assert(bothReceipt.message.includes("dist/report.txt"), `保留独有历史的回执必须点名被忽略交付物：${bothReceipt.message}`);
+		assert(bothReceipt.message.includes('force: true') && bothReceipt.message.includes("一起删除"), `必须提示 force drop 会删掉未纳入提交的交付物：${bothReceipt.message}`);
+		assert(existsSync(both.path) && !existsSync(join(dir, "dist/report.txt")), "独有历史与交付物现场都要保留");
+
 		// 2) 净零树从正常入口：保留现场；改用 no-ff 后历史真进基线并正常清理。
 		const net = wt.createWorktree({ root: dir, taskId: "t-squash-net" });
 		writeFileSync(join(net.path, "tmp.txt"), "temp\n");
