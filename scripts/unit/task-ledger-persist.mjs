@@ -6960,6 +6960,75 @@ await check(
 );
 
 await check(
+	"task-ledger-persist/H2-交卷先发布报告再清 run：账本写失败时保留 run，重启按新报告自愈",
+	async () => {
+		const fixture = freshProject("ledger-report-reconcile");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-report-reconcile",
+			deliverToBoss: () => {},
+			onWarning: () => {},
+		});
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		let abort;
+		const entered = Promise.withResolvers();
+		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			entered.resolve();
+			return new Promise((resolve) => {
+				abort = () => resolve({ status: "failed", text: "aborted" });
+				signal?.addEventListener("abort", abort, { once: true });
+			});
+		};
+		try {
+			const task = await rt.createTask("w1", "报告发布窗口");
+			await entered.promise;
+			const pending = rt.pending.get(task.taskId);
+			assert(pending?.started, `前置：任务必须有在途 run：${JSON.stringify(pending?.started)}`);
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(task.taskId);
+				assert(rec, "前置：账本里必须有任务");
+				rec.reportedDone = true;
+				rec.lastReportText = "DELIVERY";
+				markDirty();
+				return true;
+			});
+			const reportPath = reportFile(fixture.paths, task.taskId);
+			rmSync(reportPath, { force: true });
+			const restore = breakLedgerWrite(fixture.paths);
+			try {
+				// 模拟崩溃窗口：报告先 rename 成功，随后账本写盘失败（run 未清）。
+				rt.tasks.settleDeliveredReport({
+					taskId: task.taskId,
+					pending,
+					reportPath,
+					startedAt: pending.started.at,
+					cleanupWarning: undefined,
+				});
+			} finally {
+				restore();
+			}
+			assert(existsSync(reportPath), "报告必须先于清 run 发布");
+			const still = readTaskLedger(fixture.paths).get(task.taskId);
+			assert(still?.run, "账本写失败时必须保留 run，不能提前清空");
+
+			// 重启：报告 mtime 新于本轮起跑，必须补齐 pending_review 并清掉残留 run。
+			const resumed = rt.resumeTasks();
+			assert(resumed === 0, `已发布报告不应被误重投：${resumed}`);
+			const healed = readTaskLedger(fixture.paths).get(task.taskId);
+			assert(healed?.state === "pending_review", `重启后必须自愈为 pending_review：${healed?.state}`);
+			assert(!healed.run, `重启后必须清掉残留 run：${JSON.stringify(healed.run)}`);
+		} finally {
+			abort?.();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
 	"task-ledger-persist/H-new-报告落盘失败（报告路径被目录占位）不残留 *.tmp，成功路径仍写正式报告",
 	async () => {
 		const fixture = freshProject("ledger-report-tmp");

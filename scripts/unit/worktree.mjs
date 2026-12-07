@@ -3546,6 +3546,24 @@ await check("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/
 		assert(mergedAfterClear.ok, `凭据清除后 merge 应放行：${mergedAfterClear.message}`);
 		assert(!existsSync(wtClaim.path), "merge 成功后目录应被收尾");
 
+		// 1c) 崩溃恢复：只有 worktreeClaim、没有 run 的 queued 行，重启时没有可重投的 session 快照；
+		// 必须在 resumeTasks 里安全释放孤儿认领，否则目录会被永久挡住。
+		const wtOrphanClaim = wt.createWorktree({ root: dir, taskId: "t-claim-orphan" });
+		seedCommit(wtOrphanClaim);
+		writeRows(
+			row("t-claim-orphan", {
+				state: "queued",
+				worktreeClaim: { path: wtOrphanClaim.path, createdAt: wtOrphanClaim.createdAt },
+			}),
+		);
+		const resumedOrphan = runtime.resumeTasks();
+		assert(resumedOrphan === 0, `无 session 的 claim-only 行不应被误重投：${resumedOrphan}`);
+		const orphanRec = readRow("t-claim-orphan");
+		assert(orphanRec?.worktreeClaim === undefined, `重启后必须释放无主 worktreeClaim：${JSON.stringify(orphanRec?.worktreeClaim)}`);
+		const mergedOrphan = runtime.mergeWorktree("t-claim-orphan");
+		assert(mergedOrphan.ok, `释放无主认领后 merge 必须放行：${mergedOrphan.message}`);
+		assert(!existsSync(wtOrphanClaim.path), "merge 成功后孤儿目录应被收尾");
+
 		// 1b) 真入口：无 sessionId 的 rework_task 必须写出目录认领（而不是只翻 active、无凭据）。
 		const wtReal = wt.createWorktree({ root: dir, taskId: "t-claim-real" });
 		seedCommit(wtReal);
