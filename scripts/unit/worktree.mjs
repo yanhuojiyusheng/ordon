@@ -3404,8 +3404,13 @@ await check("worktree：隔离目录内硬拦 git stash（含链式/选项/子 s
 			assert(isIsolatedWorktreeDir(created.path) === true, "真实 git worktree 必须被识别为隔离目录");
 			const blockedBash = checkWorktreeToolCall({ toolName: "bash", input: { command: "git stash pop" } }, created.path);
 			assert(
-				blockedBash?.block === true && blockedBash.reason === WORKTREE_STASH_BLOCK_REASON && blockedBash.reason.includes("git archive HEAD"),
-				`隔离 worktree 内 bash 运行 git stash 必须被硬拦并给出替代方案：${JSON.stringify(blockedBash)}`,
+				blockedBash?.block === true &&
+					blockedBash.reason === WORKTREE_STASH_BLOCK_REASON &&
+					blockedBash.reason.includes("git archive HEAD") &&
+					blockedBash.reason.includes("mktemp -d") &&
+					!blockedBash.reason.includes("/tmp/baseline") &&
+					!blockedBash.reason.includes("/tmp/my.patch"),
+				`隔离 worktree 内 bash 运行 git stash 必须被硬拦并给出不撞名的安全替代方案：${JSON.stringify(blockedBash)}`,
 			);
 			const blockedPs = checkWorktreeToolCall({ toolName: "powershell", args: { command: "git.exe stash" } }, created.path);
 			assert(blockedPs?.block === true, "隔离 worktree 内 powershell 运行 git.exe stash 也应被拦截");

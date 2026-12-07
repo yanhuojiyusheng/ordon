@@ -12,8 +12,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 
 export const WORKTREE_STASH_BLOCK_REASON =
 	"隔离 worktree 内禁止使用 `git stash`：所有并行 worktree 共用同一个仓库级 `.git/refs/stash` 栈，并发 stash/pop 会把他人改动串改到当前目录。" +
-	"安全替代：① 验证旧版 HEAD 红灯请用 `git archive HEAD | tar -x -C /tmp/baseline` 导出到 `/tmp` 独立目录测试；" +
-	"② 临时保存/恢复当前改动请用独占补丁文件 `git diff > /tmp/my.patch` 与 `git apply /tmp/my.patch`。";
+	"安全替代：① 验证旧版 HEAD 红灯请在单条命令内用 `tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && git archive HEAD | tar -x -C \"$tmp\"` 导出到独立临时目录测试；" +
+	"② 跨步骤临时保存/恢复当前改动请写到当前隔离 worktree 内的独占未跟踪补丁文件（测试完删除），避免固定 `/tmp` 路径在多成员并发下撞名或跨沙箱命令丢失。";
 
 export const WORKTREE_DEP_INSTALL_BLOCK_REASON =
 	"隔离 worktree 内禁止执行包管理器安装/改写依赖命令（如 `pnpm install`/`pnpm add`/`npm install`/`yarn add`/`bun install` 等）：" +
@@ -27,11 +27,11 @@ export const WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON =
 
 export const WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON =
 	"隔离 worktree 内禁止直接写入或编辑 `node_modules` 下的文件：worktree 中的 `node_modules` 条目是指向主仓的共享软链（并非内核只读挂载），写入会穿透污染主仓依赖。" +
-	"只读检查与运行 `./node_modules/.bin/*` 照常可用；如需临时写入测试夹具，请改写到 `/tmp`。";
+	"只读检查与运行 `./node_modules/.bin/*` 照常可用；如需临时测试夹具，请写在当前隔离 worktree 内的临时目录（交卷前清理）或在单条命令内用 `mktemp -d` 创建独立目录。";
 
 export const WORKTREE_OUTSIDE_WRITE_BLOCK_REASON =
 	"隔离 worktree 内禁止使用 `write`/`edit` 直接改写主仓库根路径或其他任务 worktree 下的文件：当前任务运行在隔离工作树中，越界写入会污染主目录且使隔离目录丢失改动。" +
-	"请改用相对路径或当前隔离 worktree 目录内的绝对路径写入；临时补丁或测试脚本可写入 `/tmp`。";
+	"请改用相对路径或当前隔离 worktree 目录内的绝对路径写入（临时补丁或测试夹具也优先放在当前隔离目录并在交卷前清理，避免多人共享固定 `/tmp` 文件名互踩）。";
 
 export const MANAGER_ROOT_WRITE_BLOCK_REASON =
 	"部门部长尚未切入本部门主分支隔离 worktree，禁止直接 `write`/`edit` 根仓库主目录（防止多部长并发互踩）：" +

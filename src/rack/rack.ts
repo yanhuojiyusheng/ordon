@@ -41,6 +41,12 @@ import { appendCrashLog } from "../project/crash-log.ts";
 // 统一重定向至 `stderr`，从根源杜绝杂音输出损毁协议帧。
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
+// 将父进程传入的防递归环境变量转为进程内全局标记后立即从 process.env 删除：
+// 既保证 rack 进程内 DefaultResourceLoader 扫描全局扩展时跳过 pi-steward 自身，
+// 又避免员工通过 bash 派生的测试/构建子进程继承 PI_STEWARD_IN_RACK=1 而静默跳过扩展入口。
+const rackProcessState = globalThis as typeof globalThis & { __piStewardInRack?: boolean };
+rackProcessState.__piStewardInRack = true;
+delete process.env.PI_STEWARD_IN_RACK;
 import { createMemberTools } from "../tools/member/index.ts";
 import {
 	buildCompactedCloneSeed,
@@ -1177,7 +1183,11 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 		if (closingSessions && type !== "shutdown") throw new Error("rack 正在退出");
 		switch (type) {
 			case "hello":
-				reply(id, true, { pid: process.pid, sessions: [...sessions.keys()] });
+				reply(id, true, {
+					pid: process.pid,
+					sessions: [...sessions.keys()],
+					envClean: process.env.PI_STEWARD_IN_RACK === undefined,
+				});
 				return;
 			case "spawn":
 			case "cwd":

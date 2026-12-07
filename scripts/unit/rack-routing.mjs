@@ -605,6 +605,24 @@ await check("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧
 	}
 	assert(registered === 0, `PI_STEWARD_IN_RACK=1 时扩展不得递归注册任何命令/工具/钩子，实际 ${registered}`);
 
+	// 1a) rack 启动把 PI_STEWARD_IN_RACK 转为 globalThis.__piStewardInRack 后立即清掉 process.env，
+	//     既继续拦截同进程递归加载，又避免员工 bash 子进程继承污染变量
+	const prevFlag = globalThis.__piStewardInRack;
+	globalThis.__piStewardInRack = true;
+	delete process.env.PI_STEWARD_IN_RACK;
+	try {
+		registerSteward({
+			registerCommand: () => { registered += 1; },
+			registerTool: () => { registered += 1; },
+			on: () => { registered += 1; },
+		});
+	} finally {
+		if (prevFlag === undefined) delete globalThis.__piStewardInRack;
+		else globalThis.__piStewardInRack = prevFlag;
+		if (prev !== undefined) process.env.PI_STEWARD_IN_RACK = prev;
+	}
+	assert(registered === 0, `__piStewardInRack=true（且 process.env 已净化）时扩展仍不得递归注册，实际 ${registered}`);
+
 	// 1b) 即使外层进程携带 PI_STEWARD_IN_RACK=1（成员在 Rack 内执行 pnpm unit），unit.mjs 串行与并行 worker 均自动清除，不再假红
 	const unitScript = join(root, "scripts/unit.mjs");
 	const pollutedEnv = { ...process.env, PI_STEWARD_IN_RACK: "1", STEWARD_UNIT_BUILD: process.env.STEWARD_UNIT_BUILD ?? "" };
@@ -635,6 +653,8 @@ await check("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧
 	markManagedTempDir(dir);
 	const rack = new RackProcess("rack-corrupt", dir);
 	try {
+		const hello = await rack.send({ type: "hello" }, 8000);
+		assert(hello.envClean === true, `真实 rack 子进程启动后必须立即从 process.env 清除 PI_STEWARD_IN_RACK：${JSON.stringify(hello)}`);
 		rack.handleLine("not-valid-json-from-rogue-extension");
 		const entries = scope.entries("rack-protocol-corrupt");
 		assert(entries.length === 1 && readFileSync(scope.file, "utf8").includes("not-valid-json"), `破损帧应记入崩溃日志：${JSON.stringify(entries)}`);

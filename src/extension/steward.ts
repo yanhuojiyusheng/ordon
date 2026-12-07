@@ -614,9 +614,11 @@ const reloadState = globalThis as typeof globalThis & {
 	};
 };
 
+const inRackState = globalThis as typeof globalThis & { __piStewardInRack?: boolean };
+
 export default function (pi: ExtensionAPI) {
 	// rack 子进程加载用户全局扩展时跳过 pi-steward 自身，防止递归嵌套加载。
-	if (process.env.PI_STEWARD_IN_RACK === "1") return;
+	if (inRackState.__piStewardInRack === true || process.env.PI_STEWARD_IN_RACK === "1") return;
 	let runtime: StewardRuntime | undefined;
 	let runtimeSessionId: string | undefined;
 	/** 当前会话绑定的团队名（支持同项目多终端各自跑不同团队，仅由用户命令切换）。 */
