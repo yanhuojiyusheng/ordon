@@ -501,6 +501,21 @@ export function renderCostReport(input: {
 		lines.push(`${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}  ${cache}${model}`);
 	}
 
+	// 已离队成员不在当前花名册行里，但 byRole 仍会按历史任务列出他们的成本；
+	// 把这类成员的任务用量补进合计，避免同一报表里「合计」漏掉已离队成员。
+	const knownMembers = new Set(input.members.map((row) => row.name).filter((name): name is string => Boolean(name)));
+	if (input.boss) knownMembers.add("boss");
+	if (lines.length > 0) {
+		const seen = new Set<string>();
+		for (const record of input.metrics) {
+			if (knownMembers.has(record.member)) continue;
+			const key = metricRecordKey(record);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			addToTotal(record.usage, record.usage.total, record.cost);
+		}
+	}
+
 	// 即使没有 boss / 成员行，只要历史任务指标可用，也要输出统计而不是直接返回空。
 	const summary = summarizeTaskMetrics(input.metrics);
 	if (lines.length === 0 && summary.totalTasks === 0) return [];
