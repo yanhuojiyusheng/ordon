@@ -76,7 +76,7 @@ import {
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { TaskStore } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type WaitMode, type WaitRequest } from "./wait-barrier.js";
-import type { WorktreeRecord } from "./worktree.js";
+import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
@@ -2504,9 +2504,11 @@ export class StewardRuntime {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; targetDir?: string } = {},
+		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
 	): Promise<{ ok: boolean; message: string }> {
 		const targetDir = action === "merge" ? options.targetDir : undefined;
+		const strategy = action === "merge" ? options.strategy : undefined;
+		const message = action === "merge" ? options.message : undefined;
 		const force = action === "drop" && options.force === true;
 		const isMemberActive = (member: string): boolean => {
 			const st = this.tracker.get(member)?.state;
@@ -2519,7 +2521,14 @@ export class StewardRuntime {
 		return this.worktrees.settleWorktree(
 			taskId,
 			action,
-			() => (action === "merge" ? this.mergeWorktree(taskId, targetDir ? { targetDir } : undefined) : this.discardWorktree(taskId, { force })),
+			() =>
+				action === "merge"
+					? this.mergeWorktree(taskId, {
+							...(targetDir ? { targetDir } : {}),
+							...(strategy ? { strategy } : {}),
+							...(message ? { message } : {}),
+						})
+					: this.discardWorktree(taskId, { force }),
 			{
 				...(force ? { force } : {}),
 				...(targetDir ? { targetDir } : {}),
@@ -2541,12 +2550,49 @@ export class StewardRuntime {
 		return this.worktrees.inspectWorktree(taskId);
 	}
 
-	mergeWorktree(taskId: string, options?: { targetDir?: string }): { ok: boolean; message: string } {
+	private defaultMergeCommitMessage(taskId: string, record: WorktreeRecord | undefined): string | undefined {
+		if (record?.kind === "department" && record.department) {
+			return `steward(${record.department}): 合入「${record.department}」部门成果 (${taskId})`;
+		}
+		this.tasks.reloadAssignedTasks();
+		const live = this.assignedTasks.get(taskId);
+		if (live) {
+			const title = deriveTaskTitle(live.title, live.text);
+			if (title) {
+				return /^(?:feat|fix|refactor|docs|test|chore|perf|ci|build)\b/i.test(title)
+					? `${title} (${taskId})`
+					: `steward: ${title} (${taskId})`;
+			}
+		}
+		try {
+			const hist = readTaskHistory(this.paths).find((item) => item.taskId === taskId);
+			if (hist) {
+				const title = deriveTaskTitle(hist.title, hist.text);
+				if (title) {
+					return /^(?:feat|fix|refactor|docs|test|chore|perf|ci|build)\b/i.test(title)
+						? `${title} (${taskId})`
+						: `steward: ${title} (${taskId})`;
+				}
+			}
+		} catch {
+			// 历史读取失败时回退底层默认提交信息。
+		}
+		return undefined;
+	}
+
+	mergeWorktree(
+		taskId: string,
+		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
+	): { ok: boolean; message: string } {
 		const record = this.worktrees.worktreeOf(taskId);
 		const mergesIntoRoot = !options?.targetDir && !record?.parentPath;
+		const resolvedMessage =
+			options?.message?.trim() || (mergesIntoRoot ? this.defaultMergeCommitMessage(taskId, record) : undefined);
 		const result = this.worktrees.mergeWorktree(taskId, {
 			mainWriter: this.mainWriterMember,
 			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
+			...(options?.strategy ? { strategy: options.strategy } : {}),
+			...(resolvedMessage ? { message: resolvedMessage } : {}),
 		});
 		if (result.ok) {
 			try {

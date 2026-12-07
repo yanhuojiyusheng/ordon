@@ -729,9 +729,77 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 	ctx.ui.notify(TEAM_USAGE, "warning");
 }
 
+function stripMatchingQuotes(value: string): string {
+	if (
+		value.length >= 2 &&
+		((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+	) {
+		return value.slice(1, -1).trim();
+	}
+	return value.trim();
+}
+
+export function parseWorktreeMergeArgs(args: readonly string[]): {
+	taskId?: string;
+	strategy?: "squash" | "no-ff";
+	message?: string;
+	error?: string;
+} {
+	let taskId: string | undefined;
+	let strategy: "squash" | "no-ff" | undefined;
+	let message: string | undefined;
+	for (let i = 0; i < args.length; i += 1) {
+		const token = args[i]!;
+		if (token === "--squash") {
+			strategy = "squash";
+			continue;
+		}
+		if (token === "--no-ff") {
+			strategy = "no-ff";
+			continue;
+		}
+		if (token === "-m" || token === "--message") {
+			const msgTokens: string[] = [];
+			while (i + 1 < args.length && args[i + 1] !== "--squash" && args[i + 1] !== "--no-ff") {
+				i += 1;
+				msgTokens.push(args[i]!);
+			}
+			const joined = stripMatchingQuotes(msgTokens.join(" "));
+			if (!joined) {
+				return { error: "-m / --message 需要提供非空提交说明" };
+			}
+			message = joined;
+			continue;
+		}
+		if (token.startsWith("--message=")) {
+			const val = stripMatchingQuotes(token.slice("--message=".length));
+			if (!val) return { error: "--message= 需要提供非空提交说明" };
+			message = val;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return { error: `不认识的合并选项：${token}（支持 --squash、--no-ff、-m <提交说明>）` };
+		}
+		if (!taskId) {
+			taskId = token;
+		}
+	}
+	return {
+		...(taskId ? { taskId } : {}),
+		...(strategy ? { strategy } : {}),
+		...(message ? { message } : {}),
+	};
+}
+
 export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
-	const [action, taskId] = rest;
+	const action = rest[0];
+	const mergeParsed = action === "merge" ? parseWorktreeMergeArgs(rest.slice(1)) : undefined;
+	if (mergeParsed?.error) {
+		ctx.ui.notify(mergeParsed.error, "warning");
+		return;
+	}
+	const taskId = action === "merge" ? mergeParsed?.taskId : rest[1];
 	if (!action || action === "list") {
 		const records = runtime.worktreeList();
 		ctx.ui.notify(
@@ -786,16 +854,25 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 	}
 	if (action === "merge" || action === "drop") {
 		const force = action === "drop" && rest.includes("--force");
-		const verb = action === "merge" ? "合并回登记的基线分支" : "丢弃（改动不要了）";
+		const strategy = mergeParsed?.strategy;
+		const message = mergeParsed?.message;
+		const verb =
+			action === "merge"
+				? `合并回登记的基线分支${strategy === "no-ff" ? "（--no-ff 保留分支合并提交）" : "（默认 squash 线性单提交）"}`
+				: "丢弃（改动不要了）";
 		const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
 		if (!ok) {
 			ctx.ui.notify("已取消", "info");
 			return;
 		}
 		// 有安全入口时统一走它（预检通过后才释放部门主分支的驻留部长，失败自动重绑）；旧桩退回同步实现。
+		const mergeOpts = {
+			...(strategy ? { strategy } : {}),
+			...(message ? { message } : {}),
+		};
 		const result = runtime.settleWorktree
-			? await runtime.settleWorktree(taskId, action, { force })
-			: action === "merge" ? runtime.mergeWorktree(taskId) : runtime.discardWorktree(taskId, { force });
+			? await runtime.settleWorktree(taskId, action, { force, ...(action === "merge" ? mergeOpts : {}) })
+			: action === "merge" ? runtime.mergeWorktree(taskId, mergeOpts) : runtime.discardWorktree(taskId, { force });
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}

@@ -13,6 +13,16 @@ const parameters = Type.Object({
 		description: "list 查看列表；show 查看 diff；merge 合并回本地基线分支（不主动 push）；drop 丢弃改动并清理；prune 安全清理失效/空/已合并 worktree 及已合入孤儿分支",
 	}),
 	taskId: Type.Optional(Type.String({ description: "目标任务编号 taskId（show / merge / drop 必填）" })),
+	strategy: Type.Optional(
+		Type.Enum(["squash", "no-ff"], {
+			description: "仅 merge 可选：合入根主分支默认 squash（压缩为 1 条干净单亲线性提交）；需保留分支拓扑时显式传 no-ff",
+		}),
+	),
+	message: Type.Optional(
+		Type.String({
+			description: "仅 merge 可选：自定义根主分支合入提交信息（如 \"fix(lock): ...\"；省略时自动取任务 title）",
+		}),
+	),
 	force: Type.Optional(
 		Type.Boolean({
 			description: "仅 drop 可选：设为 true 才允许强制丢弃仍含未提交改动或未合入提交的 worktree（默认 false，安全拦截有效成果）",
@@ -26,7 +36,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		label: "Worktree",
 		exposure: "model-only",
 		description:
-			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（绝不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
+			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（根主分支默认 squash 为单条干净线性提交，不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
 		promptSnippet: "查看、验收合并、丢弃或安全清理并行任务与部门主分支的临时 git worktree（仅本地合并，不主动 push）。",
 		promptGuidelines: [
 			"隔离 worktree 完工先 show 审 diff 再 merge（仅本地合并，不主动 push）或 drop；强制废弃未合入现场需传 force: true。",
@@ -95,7 +105,11 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			}
 
 			// 统一走安全入口：先预检（在途/下级依赖/有效内容），只对部门主分支释放驻留部长，失败自动重绑。
-			const result = await runtime.settleWorktree(taskId, params.action, { force: params.force === true });
+			const result = await runtime.settleWorktree(taskId, params.action, {
+				force: params.force === true,
+				...(params.action === "merge" && params.strategy ? { strategy: params.strategy } : {}),
+				...(params.action === "merge" && params.message?.trim() ? { message: params.message.trim() } : {}),
+			});
 			return {
 				content: [{ type: "text", text: result.message }],
 				details: { ok: result.ok, action: params.action, taskId },

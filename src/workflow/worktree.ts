@@ -1401,6 +1401,8 @@ export function pendingGitState(root: string): { kind: PendingState["kind"]; rea
 	return { kind: state.kind, reason: pendingReason(root, state, false), conflicting: state.conflicting };
 }
 
+export type WorktreeMergeStrategy = "squash" | "no-ff";
+
 export function mergeWorktree(
 	record: WorktreeRecord,
 	options: {
@@ -1408,6 +1410,14 @@ export function mergeWorktree(
 		allowDirtyMain?: boolean;
 		/** 可选合并目标目录（缺省优先使用 `record.parentPath`，否则回退根仓库 `record.root`）。 */
 		targetDir?: string;
+		/**
+		 * 合并策略：
+		 * - 嵌套部门目标（`isNestedTarget === true`）固定使用 `"no-ff"` 三路合并，保护在途下属工作树与 `sync` 的公共祖先基线；
+		 * - 根主分支目标（`isNestedTarget === false`）默认使用 `"squash"` 生成 1 条干净的单亲线性提交（也可显式传 `"no-ff"`）。
+		 */
+		strategy?: WorktreeMergeStrategy;
+		/** 可选提交信息（未传时按工作树类型与 `taskId` 自动生成）。 */
+		message?: string;
 	} = {},
 ): {
 	ok: boolean;
@@ -1490,7 +1500,48 @@ export function mergeWorktree(
 		committedNow = true;
 	}
 	if (currentBranch(targetDir) !== record.base) return { ok: false, reason: `${targetLabel}已切换分支，请回到 ${record.base} 再合并。` };
-	const merged = git(targetDir, ["merge", "--no-ff", "-m", `steward: merge ${record.taskId}`, `refs/heads/${record.branch}`]);
+	const effectiveStrategy: WorktreeMergeStrategy = isNestedTarget ? "no-ff" : (options.strategy ?? "squash");
+	const customMsg = options.message?.trim();
+	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
+	const defaultSquashMsg =
+		record.kind === "department" && record.department
+			? `steward(${record.department}): 合入「${record.department}」部门成果 (${record.taskId})`
+			: `steward: ${record.taskId}`;
+	const commitMessage = customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg);
+
+	if (effectiveStrategy === "squash") {
+		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${record.branch}`]);
+		if (squashed.ok) {
+			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet"]).ok;
+			if (!hasStaged) {
+				const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
+				if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
+					rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
+				}
+				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+				return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+			}
+			const committed = git(targetDir, ["commit", "-m", commitMessage]);
+			if (committed.ok) {
+				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+				return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+			}
+			git(targetDir, ["reset", "--merge"]);
+			return { ok: false, reason: (committed.stderr || committed.stdout || "squash commit failed").trim(), conflicting: [] };
+		}
+		const after = pendingState(targetDir);
+		if (after) {
+			const detail = (squashed.stderr || squashed.stdout || "merge failed").trim();
+			return {
+				ok: false,
+				reason: pendingReason(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, targetLabel),
+				conflicting: after.conflicting,
+			};
+		}
+		return { ok: false, reason: (squashed.stderr || squashed.stdout || "merge failed").trim(), conflicting: [] };
+	}
+
+	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, `refs/heads/${record.branch}`]);
 	if (merged.ok) {
 		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 		return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
@@ -1607,6 +1658,7 @@ function unmergedFiles(root: string): string[] {
  */
 type PendingState =
 	| { kind: "merge"; conflicting: string[] }
+	| { kind: "squash"; conflicting: string[] }
 	| { kind: "rebase"; conflicting: string[] }
 	| { kind: "am"; conflicting: string[] }
 	| { kind: "cherry-pick"; conflicting: string[] }
@@ -1657,6 +1709,7 @@ function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
 function pendingState(root: string): PendingState | undefined {
 	const conflicting = unmergedFiles(root);
 	if (markerExists(root, "MERGE_HEAD")) return { kind: "merge", conflicting };
+	if (markerExists(root, "SQUASH_MSG") && conflicting.length > 0) return { kind: "squash", conflicting };
 	// `REBASE_HEAD` 会被 `git rebase --quit`/中断残留，不能单独当现场标记；
 	// 真正的 rebase 全程必有 rebase-merge（merge 后端）或 rebase-apply（am 后端）之一。
 	if (markerExists(root, "rebase-merge")) return { kind: "rebase", conflicting };
@@ -1678,6 +1731,7 @@ function pendingState(root: string): PendingState | undefined {
 
 const PENDING_LABEL: Record<PendingState["kind"], string> = {
 	merge: "有未完成的合并（上次合并冲突留下的现场）",
+	squash: "有未完成的压缩合并（上次 squash 合并冲突留下的现场）",
 	rebase: "有未完成的 rebase（上次 rebase 未完成）",
 	am: "有未完成的 git am（上次打补丁冲突留下的现场）",
 	"cherry-pick": "有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
@@ -1688,6 +1742,7 @@ const PENDING_LABEL: Record<PendingState["kind"], string> = {
 /** 每种现场对应的收尾命令；`unmerged` 认不出来源，故意不给命令。 */
 const ABORT_COMMAND: Record<Exclude<PendingState["kind"], "unmerged">, string> = {
 	merge: "git merge --abort",
+	squash: "git reset --merge",
 	rebase: "git rebase --abort",
 	am: "git am --abort",
 	"cherry-pick": "git cherry-pick --abort",
@@ -1719,7 +1774,12 @@ function pendingReason(
 	where = "主目录",
 ): string {
 	const files = state.conflicting.length ? `\n冲突文件：\n${state.conflicting.map((file) => `- ${file}`).join("\n")}` : "";
-	const marked = state.kind === "merge" ? `（${where} ${root} 停在 MERGE_HEAD）` : `（${where} ${root}）`;
+	const marked =
+		state.kind === "merge"
+			? `（${where} ${root} 停在 MERGE_HEAD）`
+			: state.kind === "squash"
+				? `（${where} ${root} 停在 SQUASH_MSG）`
+				: `（${where} ${root}）`;
 	if (producedNow) {
 		// 有现场但没有冲突文件（比如 pre-merge-commit hook 拦下）：还不能断言是内容冲突。
 		const headline = state.conflicting.length ? `本次合并产生冲突，已保留现场${marked}` : `合并未完成，Git 已留下现场${marked}`;
@@ -1950,7 +2010,14 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		return { valid: true, reason: "存在未提交改动", exists: true, dirty: true, aheadCommits: ahead };
 	}
 	if (ahead > 0) {
-		return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
+		const baseRef = record.base ? `refs/heads/${record.base}` : "";
+		const squashSynced =
+			Boolean(baseRef) &&
+			git(record.root, ["show-ref", "--verify", "--quiet", baseRef]).ok &&
+			git(record.path, ["diff", "--quiet", baseRef, "HEAD", "--", ...PROJECT_PATHS]).ok;
+		if (!squashSynced) {
+			return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
+		}
 	}
 	const ignored = ignoredArtifacts(record.path);
 	if (shouldKeepWorktree(ignored)) {

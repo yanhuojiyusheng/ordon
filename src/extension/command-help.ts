@@ -231,7 +231,7 @@ const HELP_ENTRIES = {
 		usage: [
 			"/steward worktree [list]                列出当前团队全部隔离目录与分支",
 			"/steward worktree show <taskId>         预览该任务的提交、暂存、未暂存与未跟踪 diff",
-			"/steward worktree merge <taskId>        合回基线分支并清理 worktree 与临时分支",
+			"/steward worktree merge <taskId> [--squash|--no-ff] [-m <说明>]  合回基线分支（根分支默认 squash 线性单提交）并清理",
 			"/steward worktree drop <taskId> [--force]  丢弃改动并删除隔离目录与分支",
 			"/steward worktree drop --all            批量强制丢弃当前团队全部隔离目录",
 			"/steward worktree prune                 安全清理无效/已合并 worktree 与孤儿分支",

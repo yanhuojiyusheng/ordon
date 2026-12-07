@@ -354,7 +354,7 @@ await check("worktree：冲突时保留现场并上报，不静默丢弃", () =>
 	assert(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "主目录应留着冲突现场");
 	// 本次冲突与「主目录本来就有未完成合并」必须能区分开。
 	assert(merged.reason.includes("本次合并产生冲突"), `本次冲突要带前缀说明：${merged.reason}`);
-	assert(/git merge --abort/.test(merged.reason), `本次冲突要给出 abort 建议：${merged.reason}`);
+	assert(/git reset --merge/.test(merged.reason), `根分支默认 squash 冲突应给出 git reset --merge 建议：${merged.reason}`);
 	assert(merged.reason.includes("README.md"), `本次冲突要列出冲突文件：${merged.reason}`);
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -5529,5 +5529,119 @@ await check("P1 回归：项目根自身是 git worktree 时不误判隔离；�
 		}
 		rmSync(baseRepo, { recursive: true, force: true });
 		rmSync(linkParent, { recursive: true, force: true });
+	}
+});
+
+await check("分层合并策略：内部部门主分支走三路 no-ff 保基线，根主分支默认 squash 线性单提交（支持自定义 message、--no-ff 与 SQUASH_MSG 冲突识别）", async () => {
+	const wt = await load("workflow/worktree.js");
+	const { createWorktreeTool } = await load("tools/boss/worktree.js");
+	const { parseWorktreeMergeArgs } = await load("extension/commands.js");
+	const { ensureDirs } = await load("team/team.js");
+
+	// 1) /steward worktree merge CLI 参数解析
+	const parsedCli = parseWorktreeMergeArgs(["t-100", "--no-ff", "-m", '"fix(lock): 修复锁重入"']);
+	assert(
+		parsedCli.taskId === "t-100" && parsedCli.strategy === "no-ff" && parsedCli.message === "fix(lock): 修复锁重入",
+		`CLI 合并参数解析不符：${JSON.stringify(parsedCli)}`,
+	);
+
+	const dir = freshRepo("wt-two-tier-merge");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+			{ name: "w2", codename: "阿青", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1", "w2"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		try {
+			const deptEnsured = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(deptEnsured.ok, `应能创建研发部主分支：${deptEnsured.message}`);
+			const deptWt = deptEnsured.record;
+
+			// 2) 两名下属从部门主分支并行切出：w1 提交 2 次合入部门主分支（必须固定走三路 --no-ff，保留双亲祖先），w2 随后合入不丢失公共祖先
+			const w1Wt = wt.createWorktree({ root: dir, taskId: "t-sub-1", owner: "w1", department: "研发部", baseDir: deptWt.path, parentTaskId: deptWt.taskId });
+			const w2Wt = wt.createWorktree({ root: dir, taskId: "t-sub-2", owner: "w2", department: "研发部", baseDir: deptWt.path, parentTaskId: deptWt.taskId });
+			writeFileSync(join(w1Wt.path, "mod-a.ts"), "export const a = 1;\n", "utf8");
+			wt.git(w1Wt.path, ["add", "mod-a.ts"], false);
+			wt.git(w1Wt.path, ["commit", "-qm", "wip 1"], false);
+			writeFileSync(join(w1Wt.path, "mod-a.ts"), "export const a = 2;\n", "utf8"); // 保留未提交改动，交由合并自动快照无需手敲 commit
+
+			const mSub1 = await rt.settleWorktree("t-sub-1", "merge", { targetDir: deptWt.path });
+			assert(mSub1.ok, `下属分支合入部门主分支应成功：${mSub1.message}`);
+			const deptParents = wt.git(deptWt.path, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(deptParents.length === 3, `合入部门主分支必须走 --no-ff 三路合并（HEAD 应有 2 个父提交）：${deptParents.join(",")}`);
+
+			writeFileSync(join(w2Wt.path, "mod-b.ts"), "export const b = 10;\n", "utf8");
+			const mSub2 = await rt.settleWorktree("t-sub-2", "merge", { targetDir: deptWt.path });
+			assert(mSub2.ok, `兄弟分支合入同一部门主分支应无基线断裂：${mSub2.message}`);
+
+			// 3) Boss 将部门主分支合入用户根主分支：默认走 squash，把部门内多次 merge/wip 压缩为 1 条干净的单亲线性提交，支持自定义 message
+			const rootBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			const bossWtTool = createWorktreeTool(() => rt);
+			const bossMerged = await bossWtTool.execute(
+				"b-merge-dept",
+				{ action: "merge", taskId: deptWt.taskId, message: "feat(core): 交付模块 A 与模块 B" },
+				undefined,
+				undefined,
+				{ cwd: dir },
+			);
+			assert(!bossMerged.isError, `Boss squash 合入根主分支应成功：${JSON.stringify(bossMerged)}`);
+			const rootParents = wt.git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(
+				rootParents.length === 2 && rootParents[1] === rootBefore,
+				`根主分支默认 squash 必须仅产出 1 条单亲线性提交（父提交直指合并前 HEAD）：${rootParents.join(",")}`,
+			);
+			const rootSubject = wt.git(dir, ["log", "-1", "--format=%s"]).stdout.trim();
+			assert(rootSubject === "feat(core): 交付模块 A 与模块 B", `应使用语义化提交信息：${rootSubject}`);
+			assert(
+				readFileSync(join(dir, "mod-a.ts"), "utf8").includes("a = 2") &&
+					readFileSync(join(dir, "mod-b.ts"), "utf8").includes("b = 10"),
+				"两份子任务产物均应完整落地根主分支",
+			);
+
+			// 4) 根主分支显式指定 strategy: "no-ff" 时保留三路合并提交；冲突时分别准确识别 SQUASH_MSG (git reset --merge) 与 MERGE_HEAD (git merge --abort)
+			const noFfWt = wt.createWorktree({ root: dir, taskId: "t-explicit-noff" });
+			writeFileSync(join(noFfWt.path, "noff.txt"), "keep branch topology\n", "utf8");
+			const noFfRes = await bossWtTool.execute(
+				"b-merge-noff",
+				{ action: "merge", taskId: "t-explicit-noff", strategy: "no-ff" },
+				undefined,
+				undefined,
+				{ cwd: dir },
+			);
+			assert(!noFfRes.isError, `显式 strategy=no-ff 应成功：${JSON.stringify(noFfRes)}`);
+			const noFfParents = wt.git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(noFfParents.length === 3, `显式 strategy=no-ff 应产出双亲合并提交：${noFfParents.join(",")}`);
+
+			// 5) Squash 冲突现场识别与按提示 git reset --merge 恢复后可继续操作
+			const conflictWt = wt.createWorktree({ root: dir, taskId: "t-squash-conflict" });
+			writeFileSync(join(conflictWt.path, "README.md"), "branch side\n", "utf8");
+			writeFileSync(join(dir, "README.md"), "root side\n", "utf8");
+			wt.git(dir, ["commit", "-qam", "root edit"], false);
+			const conflictRes = wt.mergeWorktree(conflictWt);
+			assert(
+				!conflictRes.ok &&
+					conflictRes.reason.includes("SQUASH_MSG") &&
+					conflictRes.reason.includes("git reset --merge") &&
+					!conflictRes.reason.includes("git merge --abort"),
+				`squash 冲突应识别 SQUASH_MSG 并提示 git reset --merge（不得误导 git merge --abort）：${conflictRes.reason}`,
+			);
+			assert(wt.pendingGitState(dir)?.kind === "squash", `pendingGitState 应识别 squash 冲突现场：${JSON.stringify(wt.pendingGitState(dir))}`);
+			wt.git(dir, ["reset", "--merge"], false);
+			assert(wt.pendingGitState(dir) === undefined, "执行提示的 git reset --merge 后主目录应恢复干净");
+			wt.removeWorktree(conflictWt, { force: true });
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

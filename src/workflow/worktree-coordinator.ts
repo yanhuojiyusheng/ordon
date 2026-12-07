@@ -32,6 +32,7 @@ import {
 	syncWorktree,
 	worktreeGitLockFile,
 	worktreeLockFile,
+	type WorktreeMergeStrategy,
 	type WorktreeRecord,
 } from "./worktree.js";
 import { departmentBy, parentOf } from "../team/department.js";
@@ -664,7 +665,10 @@ export class WorktreeCoordinator {
 		return undefined;
 	}
 
-	mergeWorktree(taskId: string, options: { mainWriter?: string; targetDir?: string } = {}): { ok: boolean; message: string } {
+	mergeWorktree(
+		taskId: string,
+		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
+	): { ok: boolean; message: string } {
 		const writer = this.mainWriterRefusal(this.worktreeOf(taskId), options);
 		if (writer) return { ok: false, message: writer };
 		return this.reviewWorktree(taskId, "合并", (record) => {
@@ -701,7 +705,11 @@ export class WorktreeCoordinator {
 				}
 			}
 			try {
-				const merged = mergeWorktree(record, options.targetDir ? { targetDir: options.targetDir } : {});
+				const merged = mergeWorktree(record, {
+					...(options.targetDir ? { targetDir: options.targetDir } : {}),
+					...(options.strategy ? { strategy: options.strategy } : {}),
+					...(options.message ? { message: options.message } : {}),
+				});
 				const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
 				if (!merged.ok) {
 					const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";

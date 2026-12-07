@@ -267,10 +267,14 @@ export interface StewardCommandDeps {
 		taskHistory?(): import("../workflow/task-history.js").TaskHistoryRecord[];
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
 		inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
-		mergeWorktree(taskId: string): { ok: boolean; message: string };
+		mergeWorktree(taskId: string, options?: { strategy?: "squash" | "no-ff"; message?: string }): { ok: boolean; message: string };
 		discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string };
 		releaseWorktreeHolders?(taskId: string): Promise<string | undefined>;
-		settleWorktree?(taskId: string, action: "merge" | "drop", options?: { force?: boolean; targetDir?: string }): Promise<{ ok: boolean; message: string }>;
+		settleWorktree?(
+			taskId: string,
+			action: "merge" | "drop",
+			options?: { force?: boolean; targetDir?: string; strategy?: "squash" | "no-ff"; message?: string },
+		): Promise<{ ok: boolean; message: string }>;
 		settleAllWorktrees?(options?: { force?: boolean }): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string }>;
 		discardAllWorktrees(options?: { force?: boolean }): { ok: boolean; dropped: number; failed: string[]; message: string };
 		pruneWorktrees?(options?: { pruneOrphanBranches?: boolean }): {

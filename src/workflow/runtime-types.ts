@@ -24,7 +24,7 @@ import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
 import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
 import type { WaitBarrierManager } from "./wait-barrier.js";
-import type { WorktreeRecord } from "./worktree.js";
+import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type ReportEvent = Extract<RackEvent, { kind: "report" }>;
@@ -330,7 +330,11 @@ export interface RuntimeHost {
 	reconcileHomeBinding(member: string): Promise<string | undefined>;
 	requiresDepartmentIsolation(target: string, assigner?: string): boolean;
 	releaseWorktreeHolders(taskId: string): Promise<string | undefined>;
-	settleWorktree(taskId: string, action: "merge" | "drop", options?: { force?: boolean; targetDir?: string }): Promise<{ ok: boolean; message: string }>;
+	settleWorktree(
+		taskId: string,
+		action: "merge" | "drop",
+		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
+	): Promise<{ ok: boolean; message: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined;
@@ -338,7 +342,10 @@ export interface RuntimeHost {
 		department: string,
 		options?: { owner?: string; assigner?: string },
 	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string };
-	mergeWorktree(taskId: string, options?: { targetDir?: string }): { ok: boolean; message: string };
+	mergeWorktree(
+		taskId: string,
+		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
+	): { ok: boolean; message: string };
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
