@@ -7,6 +7,9 @@ import { readPromptTemplate } from "./template.js";
 
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
+/** `.pi/steward/agents/<name>.md` 中归角色/boss 占用的保留文件名，不能被成员补充层跨角色误读。 */
+const RESERVED_ROLE_PROMPT_NAMES = new Set(["boss", "manager", "worker", "reviewer", "planner"]);
+
 /** 各角色的内置提示词（职责边界、协作约定与工作风格合一）。 */
 export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {
 	worker: readPromptTemplate("./worker.md"),
@@ -103,7 +106,7 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 		}
 	}
 
-	if (member.name !== member.role) {
+	if (!RESERVED_ROLE_PROMPT_NAMES.has(member.name.trim().toLowerCase())) {
 		const memberExtra = readAgentPersona(paths, member.name);
 		if (memberExtra) {
 			lines.push("", "## 成员补充", "", memberExtra);

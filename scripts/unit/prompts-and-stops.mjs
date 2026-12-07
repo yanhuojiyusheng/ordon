@@ -80,6 +80,18 @@ await check("prompts：成员使用统一角色提示词，仅在存在 agents/<
 	const sameName = rolePrompt(team, team.members["worker"], paths);
 	const matches = sameName.match(/偏爱小步提交和先写断言。/g) ?? [];
 	assert(matches.length === 1, `成员名与角色同名时不应重复拼同一文件，实际 ${matches.length} 次`);
+
+	// 成员名恰好与其他内置角色或 boss 同名（含大小写变体）时，不应把别的角色补充误当成员补充加载
+	writeFileSync(join(paths.agents, "boss.md"), "这是 boss 补充，不应混入普通成员。", "utf8");
+	hireMembers(team, paths, [
+		{ name: "reviewer", codename: "阿审", role: "worker", department: "core" },
+		{ name: "Boss", codename: "阿总", role: "worker", department: "core" },
+	]);
+	writeFileSync(join(paths.agents, "reviewer.md"), "这是 reviewer 角色补充。", "utf8");
+	const crossRole = rolePrompt(team, team.members["reviewer"], paths);
+	assert(!crossRole.includes("这是 reviewer 角色补充。") && !crossRole.includes("## 成员补充"), `worker 成员名撞 reviewer 时不应串读 reviewer.md：${crossRole}`);
+	const crossBoss = rolePrompt(team, team.members["Boss"], paths);
+	assert(!crossBoss.includes("这是 boss 补充") && !crossBoss.includes("## 成员补充"), `成员名撞 boss（含大写）时不应串读 boss.md：${crossBoss}`);
 	rmSync(dir, { recursive: true, force: true });
 });
 
