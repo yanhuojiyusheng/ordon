@@ -24,7 +24,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 四页签任务/等待树面板，Esc/q 退出）
 /steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离（模型侧 dept 工具另支持 dissolve 解散空壳部门）
 /steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
-/steward hire w1:阿岩 --部门 docs  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（空团队首批与超阈值扩编弹审批）
+/steward hire w1:阿岩 --部门 研发部  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（空团队首批与超阈值扩编弹审批）
 /steward fire w1                # 暂离（开除）：停活归档，30 分钟内可 recall 恢复原会话；逾期离职，同名再招是新人（代次+1）
 /steward pause [原因]           # 暂停全部工作中的成员并保存任务、账本与 worktree 状态，空闲成员保持 idle
 /steward resume                 # 恢复暂停的工作：清除旧状态块并重新注入最新状态块唤醒原工作成员，idle 保持 idle
@@ -162,7 +162,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
   把屏幕包成粗框，页脚就看不见了。聊天区一行不改（逐条消息加竖线会破坏 markdown）。
 - 面板贴在输入框上方，**最下面恒为一行状态条**：对话对象、团队人数和运行数，宽度充足时也显示任务名；有成员卡住或失联时右侧显示 `⚠ N 异常`；右端提示随状态联动（boss 忙时显示 `esc 中断`，空闲时显示 `esc 退出`）。
 - boss 有执行计划时，状态条上方挂出计划框（最多 9 行）：`╭─ boss 计划 · k/N · 备注` 标题，下面每步一行 `│ ✓ 已完成 / ● 进行中 / ○ 待办`；没有计划时面板只剩状态条一行。成员名单不再常驻面板，完整名单（含编号与内部 `name`）用 `/steward status`，团队全景用 `/steward view`。
-- 切到某个成员（`/steward switch <name>`）时状态条的对话对象跟着变，上方挂出聚焦块：聚焦头（`╭─ ● 阿岩 · worker/docs · running`）、他的三态步骤（如有）和实时日志：固定 8 行、内容往上滚，
+- 切到某个成员（`/steward switch <name>`）时状态条的对话对象跟着变，上方挂出聚焦块：聚焦头（`╭─ ● 阿岩 · worker/研发部 · running`）、他的三态步骤（如有）和实时日志：固定 8 行、内容往上滚，
   保留原始换行、缩进、标点和最近的工具详情，正在写的那一行用 `▸` 标出来。
 - 窄窗口（60 列以下）只留状态条，任务名先让位，对话对象和计数始终保留。
 - 在输入框按 `Esc`：boss 正在运行时先中断当前轮，输入框有字时先清空输入，真空闲时退出模式（后台任务继续运行）。
@@ -221,8 +221,8 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 
 ```jsonc
 hire({ members: [
-  { name: "w1", codename: "阿岩", role: "worker",   department: "docs" },
-  { name: "w2", codename: "小满", role: "reviewer", department: "docs" }
+  { name: "w1", codename: "阿岩", role: "worker",   department: "研发部" },
+  { name: "w2", codename: "小满", role: "reviewer", department: "研发部" }
 ]})
 fire({ names: ["w1", "w2"] })
 ```
@@ -238,17 +238,18 @@ fire({ names: ["w1", "w2"] })
 
 ```
 /steward dept                                    # 按完整多级树形列部门 + 直属 boss 成员
-/steward dept new eng 林舟                        # 建一级部门「eng」，林舟任部长（同时升为 manager）
-/steward dept new cache 陈屿 --parent eng         # 在「eng」下建二级子部门「cache」，陈屿任子部长
-/steward dept move cache 阿岩 何明                # 将已有成员调入目标部门（传 direct 调回直属 boss）
-/steward dept lead eng 阿贰                       # 部长离任后补任或换任
+/steward dept new 研发部 林舟                        # 建一级部门「研发部」，林舟任部长（同时升为 manager）
+/steward dept new 平台组 陈屿 --parent 研发部         # 在「研发部」下建二级子部门「平台组」，陈屿任子部长
+/steward dept move 平台组 阿岩 何明                # 将已有成员调入目标部门（传 direct 调回直属 boss）
+/steward dept lead 研发部 阿贰                       # 部长离任后补任或换任
 ```
 
+- **部门名用职能名**（如 `研发部` / `质量部` / `前端部`），禁止技术名词或代码目录（如 `core` / `cache` / `runtime`）；帮助与本文示例都按此写。
 - **分治阈值与自动通知**：直属人数 < 3 人无需建部，直属超过 5 人时 `hire` 会给出建部/划分子部门建议；调用 `dept` 建部、调人或换帅后，系统自动 `rebind` 受影响成员的角色与工具、刷新 `[STEWARD ACTIVE]` 编制块，并静默写入组织变更通知（不额外唤醒模型、不打断在途任务）。
 - **两级向下可见与树形隔离**：boss 与各级部长在 `[TEAM]` 中均采用统一的向下两级可见模型（第一级为直属成员与直属下级部长，优先派活；第二级为下级部长的直属下属；更深层级对上级透明，boss 仍保留显式 `taskId` 查询与全局兜底权限）。普通成员只见完整直线上级汇报链（如 `二级部长 → 一级部长 → boss`）与同部门同事；部长之间仅同父级兄弟部长可见可协作（跨分支硬隔离）；`/steward view`、`/steward dept` 与 `/steward status` 等人类视图始终展示完整多级树。
 - **不在任何部门 = 直属 boss**，部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和规划者，其 `worktree` 查看/清理范围覆盖本部门与直属子部门（主分支 `merge` 仍归 boss）。
 - 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/handover.json`（二级子部长向上汇报时若父部长空缺，同样落入父部门交接簿），补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
-- 员工提示词首行写明归属（`你是「docs」部门的成员。` / `你是 boss 直属的成员。`）。
+- 员工提示词首行写明归属（`你是「研发部」部门的成员。` / `你是 boss 直属的成员。`）。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
 ### 暂离、解散与召回
@@ -257,10 +258,10 @@ fire({ names: ["w1", "w2"] })
 
 ```
 /steward fire 阿岩              # 暂离一个人；返回归档文件路径
-/steward dept suspend docs      # 整个部门暂离；返回 dept-docs-<时间>.md
+/steward dept suspend 研发部    # 整个部门暂离；返回 dept-<hash>-<时间>.md
 /steward recall                 # 看还有谁在召回窗口里（剩几分钟）
 /steward recall 阿岩            # 召回一个人（恢复原 role/部门/代号/会话文件）
-/steward recall --dept docs     # 整个部门召回
+/steward recall --dept 研发部   # 整个部门召回
 ```
 
 - 归档写在 `.pi/steward/archive/`：每个成员一份，列出**停下时手上的活**（running / 排队 / 已出报告 + 报告摘要）、

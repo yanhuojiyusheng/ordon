@@ -371,6 +371,62 @@ check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss�
 	assert(/迁移|迁成|不再/.test(`${readme}${design}`), "general 要出现在「已迁移」的语境里");
 });
 
+// 命名约束：部门是常驻编制，示例必须用职能名。旧帮助曾示范「core / eng / cache / AI Infra」，
+// 把人教成按代码目录建部；这里把「示例里的部门名」当契约钉住：取 /steward 帮助与 README 的
+// --部门/--dept 参数、dept new|move|lead|suspend 位置和 dept 详情里的引号示例，
+// 要求含中文职能词且不含技术名词/代码目录词。
+check("部门：帮助与 README 的部门名示例全是职能名（禁技术名词/代码目录）", () => {
+	const banned = [
+		"core",
+		"eng",
+		"cache",
+		"docs",
+		"src",
+		"runtime",
+		"infra",
+		"运行时",
+		"工作树",
+		"代码",
+		"仓库",
+		"缓存",
+		"文档",
+		"引擎",
+		"框架",
+		"源码",
+	];
+	const value = `("[^"]*"|'[^']*'|<[^>]*>|[^\\s"'<>[\\]]+)`;
+	const flagValue = new RegExp(`(?:--部门|--dept)[=\\s]+${value}`, "g");
+	const deptValue = new RegExp(`dept\\s+(?:new|move|lead|suspend)\\s+${value}`, "g");
+	const detailValue = /例如\s+`"([^"]+)"`/g;
+	const samples = [];
+	for (const [file, text] of [
+		["src/extension/command-help.ts", read("src/extension/command-help.ts")],
+		["README.md", readme],
+	]) {
+		for (const [index, line] of text.replace(/\\"/g, '"').split("\n").entries()) {
+			const where = `${file}:${index + 1}`;
+			for (const pattern of [flagValue, deptValue]) {
+				pattern.lastIndex = 0;
+				for (const match of line.matchAll(pattern)) samples.push({ where, name: match[1] });
+			}
+			detailValue.lastIndex = 0;
+			for (const match of line.matchAll(detailValue)) samples.push({ where, name: match[1] });
+		}
+	}
+	assert(samples.length >= 6, `部门名示例太少（${samples.length}），检查可能没覆盖到帮助/README 示例`);
+	for (const { where, name } of samples) {
+		const dept = name.replace(/^["']|[ "']$/g, "");
+		// usage 里的 <部门名> / <部门名|direct> 是占位符，不是示例名。
+		if (/<|>|\|/.test(name)) continue;
+		assert(
+			/[\u4e00-\u9fa5]/.test(dept),
+			`${where} 的部门名示例「${dept}」不是职能名：请用 研发部/质量部/前端部 这类中文职能名，禁止技术名词或代码目录`,
+		);
+		const hit = banned.find((word) => dept.toLowerCase().includes(word));
+		assert(!hit, `${where} 的部门名示例「${dept}」含技术名词/代码目录词「${hit}」，要改成职能名`);
+	}
+});
+
 // 部门模块的符号必须真实存在（防止有人把实现删了、文档还写着）。
 check("部门：department.ts 的入口函数都在", () => {
 	const src = read("src/team/department.ts");

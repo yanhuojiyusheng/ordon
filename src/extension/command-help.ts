@@ -95,7 +95,7 @@ const HELP_ENTRIES = {
 			"`--部门` 必须写在所有成员参数之后（也支持 `--dept`）；省略时成员直属 boss。",
 			"空团队首次组队，或满 10 人后单批达现有规模 30% 时触发无时限雇佣审批；其余扩编直接入册。",
 		],
-		examples: ["/steward hire w1:阿岩 w2:小满 --部门 core", '/steward hire r1:老陈 --部门 "AI Infra"'],
+		examples: ["/steward hire w1:阿岩 w2:小满 --部门 研发部", '/steward hire r1:老陈 --部门 "AI 平台部"'],
 	},
 	fire: {
 		group: "团队与部门",
@@ -119,14 +119,14 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			"支持多级嵌套部门（默认最多 2 级部门，即含 boss 共 3 级管理层，可在 config.json 通过 maxDepartmentDepth 调整）。",
-			"带空格的部门名必须用双引号包裹，例如 `\"AI Infra\"`。",
+			"带空格的部门名必须用双引号包裹，例如 `\"AI 平台部\"`。",
 			"调整部门后会自动刷新受影响成员的身份与编制块并静默通知；部长空缺期间的回执与汇报会自动写入交接簿，补任后按序交付。",
 		],
 		examples: [
-			"/steward dept new eng w1",
-			"/steward dept new cache w2 --parent eng",
-			"/steward dept move cache w3 w4",
-			'/steward dept suspend "AI Infra" 阶段任务已结案',
+			"/steward dept new 研发部 w1",
+			"/steward dept new 平台组 w2 --parent 研发部",
+			"/steward dept move 平台组 w3 w4",
+			'/steward dept suspend "AI 平台部" 阶段任务已结案',
 		],
 	},
 	recall: {
@@ -140,7 +140,7 @@ const HELP_ENTRIES = {
 		details: [
 			"召回仅受在岗硬上限约束，免重新审批；单独召回时若原部门未恢复则暂归直属 boss。",
 		],
-		examples: ["/steward recall", "/steward recall w1", '/steward recall --dept "AI Infra"'],
+		examples: ["/steward recall", "/steward recall w1", '/steward recall --dept "AI 平台部"'],
 	},
 	pause: {
 		group: "任务与控制",
