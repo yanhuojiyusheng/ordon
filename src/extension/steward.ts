@@ -1055,8 +1055,13 @@ export default function (pi: ExtensionAPI) {
 				ui.attach();
 			}
 			// 若 reload 前团队处于显式暂停态（pause-state.json 已恢复），绝不擅自自动续跑任务。
+			// 账本损坏时恢复只能降级：告警后继续回灌 boss 缓冲，别让一条坏账本把整轮 reload 打断。
 			if (!active.isPaused) {
-				active.resumeTasks(handoff.tasks);
+				try {
+					active.resumeTasks(handoff.tasks);
+				} catch (error) {
+					if (ctx.hasUI) ctx.ui.notify(`任务账本不可读，中断恢复已跳过：${(error as Error).message}`, "warning");
+				}
 			}
 			// 回灌必须在 resumeTasks 之后：先恢复任务才决定要不要再补回执，否则回执可能在任务真正恢复前就投给 boss。
 			active.restoreBossBuffer(handoff.bossBuffer ?? []);

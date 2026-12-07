@@ -2492,9 +2492,16 @@ export class StewardRuntime {
 	private resumableDiskTasks(): ReloadTask[] {
 		const { sessionId } = this.options;
 		if (!sessionId) return [];
-		return readTasks(this.paths).filter(
-			(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
-		);
+		// 账本损坏时按「没有待恢复任务」降级：状态提示与 `/steward resume` 都不该被一条
+		// 坏 JSON 抛断，账本本身仍原样不动，读坏继续由 get_task/状态块显式报错。
+		try {
+			return readTasks(this.paths).filter(
+				(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
+			);
+		} catch (error) {
+			this.options.onWarning?.(`任务账本不可读，暂按无待恢复任务处理：${(error as Error).message}`);
+			return [];
+		}
 	}
 
 	snapshotReloadTasks(): ReloadTask[] {

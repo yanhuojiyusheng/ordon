@@ -1,6 +1,7 @@
 import {
 	mkdtempSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	tmpdir,
@@ -641,6 +642,96 @@ await check("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只�
 			StewardRuntime.prototype.start = originalStart;
 		}
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 损坏账本：reload 恢复只降级，不阻断缓冲回放
+await check("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完成", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const registerSteward = (await load("extension/steward.js")).default;
+	const { mergeFollowUpTexts } = await load("workflow/followup-batch.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-reload-corrupt-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	ensureDirs(paths);
+	const notices = [];
+	const started = [];
+	const originalStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	const ctxFor = (sessionId) => ({
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const microtaskBoundary = async () => {
+		for (let round = 0; round < 3; round += 1) await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		const sent = [];
+		const { handlers: h1, pi: pi1 } = makePi(sent);
+		registerSteward(pi1);
+		await h1.get("session_start")({ reason: "startup" }, ctxFor("sess-corrupt-reload"));
+		await h1.get("cmd:steward")("status", ctxFor("sess-corrupt-reload"));
+		const rt1 = started.at(-1);
+		assert(rt1, "应能拿到扩展内部的运行时实例");
+		rt1.followUpBatcher.enqueue("boss", { text: "待投回执：账本坏了也要到达" });
+		await h1.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
+		const handoff = globalThis.__piStewardReload;
+		assert(
+			handoff && handoff.sessionId === "sess-corrupt-reload" && handoff.bossBuffer?.length === 1,
+			`reload handoff 应带本会话与 1 条 boss 缓冲：${JSON.stringify(handoff)}`,
+		);
+		// 崩溃窗口：账本被写坏成 0 字节，旧码在 resumeTasks 里抛错 → 后面的缓冲回放整段断掉。
+		writeFileSync(paths.tasks, "", "utf8");
+		notices.length = 0;
+		const { handlers: h2, pi: pi2 } = makePi(sent);
+		registerSteward(pi2);
+		await h2.get("session_start")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
+		await microtaskBoundary();
+		assert(sent.length === 1, `坏账本不得阻断 boss 缓冲回放，实际收到 ${sent.length} 条：${JSON.stringify(sent)}`);
+		assert(
+			sent[0] === mergeFollowUpTexts([{ text: "待投回执：账本坏了也要到达" }]),
+			`回放正文必须原样：${JSON.stringify(sent[0])}`,
+		);
+		assert(
+			notices.some((notice) => notice.level === "warning" && notice.text.includes("账本") && notice.text.includes("不可读")),
+			`坏账本必须向用户告警恢复已降级：${JSON.stringify(notices)}`,
+		);
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		delete globalThis.__piStewardReload;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

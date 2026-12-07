@@ -7994,6 +7994,46 @@ await check(
 );
 
 await check(
+	"task-ledger-persist/E16-损坏账本中断恢复：resumeTasks 只告警返回 0，绝不把整轮恢复抛断",
+	async () => {
+		for (const [label, corrupt] of [["0 字节", ""], ["坏 JSON", "{broken json"]]) {
+			const fixture = freshProject(`ledger-resume-corrupt-${label}`);
+			buildTeam(fixture);
+			writeFileSync(fixture.paths.tasks, corrupt, "utf8");
+			const before = ledgerBytes(fixture.paths);
+			const warnings = [];
+			const rt = new StewardRuntime({
+				cwd: fixture.dir,
+				sessionId: "sess-resume-corrupt",
+				deliverToBoss: () => {},
+				onWarning: (message) => warnings.push(message),
+			});
+			stubPool(rt);
+			try {
+				// 旧码：预扫 readTaskLedger / readTasks 直接抛 TaskLedgerCorruptError，整轮恢复中断。
+				let resumed;
+				try {
+					resumed = rt.tasks.resumeTasks([{ taskId: "t-resume-corrupt" }]);
+				} catch (error) {
+					assert(false, `${label} 账本下 resumeTasks 不得抛错：${error.message}`);
+					throw error;
+				}
+				assert(resumed === 0, `${label} 账本下 resumeTasks 应返回 0，实际 ${resumed}`);
+				assert(
+					warnings.some((message) => message.includes("本轮中断恢复已暂停") && message.includes("损坏")),
+					`${label} 账本必须告警「中断恢复已暂停」且写明损坏：${JSON.stringify(warnings)}`,
+				);
+				assert(sameBytes(ledgerBytes(fixture.paths), before), `${label} 账本必须逐字节不变`);
+				assert(rt.tasks.resumeTasks() === 0, `${label} 账本下无快照 resumeTasks 也应返回 0 而不是抛错`);
+			} finally {
+				await rt.stopAndWait();
+				rt.stop();
+			}
+		}
+	},
+);
+
+await check(
 	"task-ledger-persist/E15-缺字段记录：读账本显式报错并保留原文件，不得静默跳过再固化丢失",
 	async () => {
 		const fixture = freshProject("ledger-missing-field");
