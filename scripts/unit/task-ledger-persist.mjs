@@ -9101,13 +9101,17 @@ await check(
 		const journal = await load("workflow/task-journal.js");
 		const fixture = freshProject("legacy-journal-chain");
 		const paths = fixture.paths;
-		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-old")] }));
-		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		// 迁移证据来自主表本身：这一行写盘前就已经在 v2 里（旧包只是残留副本），同锁完整合并后必清理。
+		// 无迁移证据的孤儿（v2 里没有、也没有终结历史）不在本条覆盖内 —— 那条是 M7b 的口径（旧包必须保留）。
+		const oldRow = ledgerRecord(paths, "t-old");
+		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [oldRow] }));
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [oldRow] }));
 		// 真实 journal 链（`updateTasks`）：同一把锁内读旧包 → 合并 → 写盘。凭据必须随之交上去，
 		// 否则「完整合并」永远清不掉旧包。
 		journal.updateTasks(paths, (tasks) => tasks);
 		assert(!existsSync(paths.assignedTasks), "完整合并（同锁读改写）后旧包必须被清理");
-		assert(readTaskLedger(paths).has("t-old"), "合并进来的旧行必须落进 v2");
+		assert(readTaskLedger(paths).has("t-old"), "已在主表的旧行写盘后必须仍在 v2");
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-old"), `已在主表的旧行必须记进已迁移名单：${JSON.stringify(ledgerHeader(paths))}`);
 		// 停活/结单式整行删除：旧包又被手工放回（含同一条），本锁内读后写删行 —— 不得被旧包复活。
 		writeFileSync(paths.assignedTasks, JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-old")] }));
 		writeFileSync(
