@@ -441,3 +441,26 @@ await check("prompts：/steward 下发任务时按花名册单次隐藏注入建
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("状态块：段落标记缩进统一识别 Unicode 空白与既有零宽集合，普通正文、断行与字符逐字保持", async () => {
+	const { sanitizeSectionPayload } = await load("workflow/inject.js");
+	// 行首非可见空白后的段落标记一律缩进两格；既有零宽字符必须原样保留，不做清洗。
+	const invisibleHeads = [" ", "\t", "\u00a0", "\u3000", "\ufeff", "\u200b", "\u200c", "\u200d", "\u2060"];
+	for (const ch of invisibleHeads) {
+		const input = `${ch}[body]\n${ch}</note>\n普通正文`;
+		assert(
+			sanitizeSectionPayload(input) === `  ${ch}[body]\n  ${ch}</note>\n普通正文`,
+			`行首 ${JSON.stringify(ch)} 后的段落标记应统一缩进两格且字符逐字保留：${JSON.stringify(sanitizeSectionPayload(input))}`,
+		);
+	}
+
+	const mixed = "第一段\r\n第二段\n  [body]\n\t</note>\n第三段 \u200b 正文";
+	assert(
+		sanitizeSectionPayload(mixed) === "第一段\n第二段\n    [body]\n  \t</note>\n第三段 \u200b 正文",
+		`CRLF 归一、既有缩进保留与断行行为应稳定：${JSON.stringify(sanitizeSectionPayload(mixed))}`,
+	);
+	const inline = "保留行内 [inline] 与 </x> 标记，不因缩进而破坏正文";
+	assert(sanitizeSectionPayload(inline) === inline, `行内标记不得被缩进：${JSON.stringify(sanitizeSectionPayload(inline))}`);
+	const zeroWidthBody = "夹杂\u200b零宽的普通正文";
+	assert(sanitizeSectionPayload(zeroWidthBody) === zeroWidthBody, "正文中的零宽字符必须逐字节保留");
+});

@@ -178,8 +178,14 @@ export function replyRoute(pending: PendingTask | undefined, team: Team): "boss"
 	return assigner;
 }
 
+/**
+ * 零宽字符集合（正则字符类源码，不含方括号）：判空与状态块行首防伪共用同一口径，
+ * 避免「判空认零宽、行首格式化不认」的字符集漂移。
+ */
+export const INVISIBLE_CHARS = "\\u200b\\u200c\\u200d\\u2060";
+
 /** 零宽集合：U+200B 零宽空格、U+200C 零宽非连接符、U+200D 零宽连接符、U+2060 词连接符（BOM 已被 trim 剥掉）。 */
-const INVISIBLE = /[\u200b\u200c\u200d\u2060]/gu;
+const INVISIBLE = new RegExp(`[${INVISIBLE_CHARS}]`, "gu");
 
 /**
  * 正文里有没有可见字符。

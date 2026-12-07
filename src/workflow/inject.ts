@@ -21,6 +21,7 @@ import {
 } from "../team/department.js";
 import type { Member, MemberStatus, Team } from "../team/types.js";
 import { extractTaskGoal } from "./brief.js";
+import { INVISIBLE_CHARS } from "./runtime-types.js";
 import { clipText } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 
@@ -88,6 +89,13 @@ export function escapePromptPayload(text: string): string {
 }
 
 /**
+ * 行首「非可见空白 + 段落标记」判据：Unicode 空白（`\s`，含 NBSP / BOM / 全角空格）与
+ * `runtime-types.ts` 的零宽集合共用同一字符集口径；命中后缩进两格，防止自由文本伪造顶层
+ * `[SECTION]` / XML 闭合分段。
+ */
+const SECTION_HEAD_RE = new RegExp(`^[\\s${INVISIBLE_CHARS}]*(?:\\[|<\\/[A-Za-z])`);
+
+/**
  * 纯 `[SECTION]` 载荷防逃逸：把行首以 `[` 开头或 XML 闭合标签行缩进，
  * 防止自由文本伪造顶层 `[NOW]` / `[TASKS]` / `[TEAM]` 分段，同时保留代码里的 `<T>` / `a > b`。
  */
@@ -95,7 +103,7 @@ export function sanitizeSectionPayload(text: string): string {
 	return text
 		.replace(/\r\n/g, "\n")
 		.split("\n")
-		.map((line) => (/^\s*(?:\[|<\/[A-Za-z])/.test(line) ? `  ${line}` : line))
+		.map((line) => (SECTION_HEAD_RE.test(line) ? `  ${line}` : line))
 		.join("\n");
 }
 
