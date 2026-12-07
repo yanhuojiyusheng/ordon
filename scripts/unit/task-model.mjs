@@ -6288,10 +6288,43 @@ await check("pending_review 成员 update_task：返工拒绝/永不返回/正�
 			!timely.res.isError && timely.res.details?.status === "completed" && timely.res.details?.reactivated === true
 				&& (confirmedRec?.state === "active" || confirmedRec?.state === "queued")
 				&& textOf(timely.res).includes("返工已确认")
-				&& textOf(timely.res).includes(`状态：${confirmedRec?.state}`),
+				&& textOf(timely.res).includes(confirmedRec?.state === "queued" ? "已重新排队为 queued" : "已重激活为 active"),
 			`正常及时返工应返回真实 active/queued 与已确认：${JSON.stringify({ res: timely.res, state: confirmedRec?.state })}`,
 		);
 		assert(rt.getTaskText({ taskId: task.taskId }).includes("已确认 后的新契约"), "正常返工时账本正文必须已更新");
+		// 3b) 确认态为 queued（成员还有回合在跑，返工接在队尾）：回执必须带「已重新排队…自动切回」后缀，不能只报状态值；active 态不得误带该后缀。
+		assert(!textOf(timely.res).includes("自动切回"), `active 起跑回执不得带排队后缀：${textOf(timely.res)}`);
+		const queuedReentry = await (async () => {
+			// 重新造待验收前置，再合成 queued 终态：只有 pending_review 入口才会走返工观察分支。
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(task.taskId);
+				if (rec) {
+					rec.state = "pending_review";
+					rec.lastReworkText = undefined;
+					markDirty();
+				}
+			});
+			rt.tasks.reworkTask = async () => {
+				// 只合成账本终态：返工已落盘为 queued，后续 reload 才能读到。
+				rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(task.taskId);
+					if (rec) {
+							rec.state = "queued";
+							rec.lastReworkText = "排队返工：修复死锁";
+							markDirty();
+						}
+				});
+				return { ok: true, taskId: task.taskId, target: "w1", codename: "阿砚", message: "排队返工已落账" };
+			};
+			return runMemberUpdate("排队");
+		})();
+		assert(
+			!queuedReentry.res.isError && queuedReentry.res.details?.status === "completed" && queuedReentry.res.details?.reactivated === true
+				&& recOf()?.state === "queued"
+				&& textOf(queuedReentry.res).includes("状态：已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行")
+				&& textOf(queuedReentry.res).includes("返工已确认"),
+			`queued 确认回执必须带自动切回后缀：${JSON.stringify({ res: queuedReentry.res, state: recOf()?.state })}`,
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

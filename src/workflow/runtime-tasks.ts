@@ -2403,7 +2403,7 @@ export class TaskController {
 				prevState !== "pending_review"
 					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）；契约已保存到任务账本，${syncNote}，无需重复调用 update_task。`
 					: reworkConfirmed
-						? `已更新 ${codename} 的任务 ${cleanId}（状态：${confirmedState}）；契约已保存到任务账本，返工已确认。`
+						? `已更新 ${codename} 的任务 ${cleanId}（状态：${confirmedState === "queued" ? "已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行" : "已重激活为 active"}）；契约已保存到任务账本，返工已确认。`
 						: reworkUnconfirmed
 							? `已更新 ${codename} 的任务 ${cleanId}，契约已保存，返工结果未确认，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
 							: `已更新 ${codename} 的任务 ${cleanId}，契约已保存到任务账本，但返工未激活（${reactivateError}）；如需继续，请核对原因后调用 rework_task 或改派，无需重复调用 update_task。`,
