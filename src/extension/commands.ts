@@ -791,6 +791,36 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 	};
 }
 
+export function parseWorktreeDropArgs(args: readonly string[]): {
+	taskId?: string;
+	all?: boolean;
+	force: boolean;
+	error?: string;
+} {
+	let taskId: string | undefined;
+	let all = false;
+	let force = false;
+	for (const token of args) {
+		if (token === "--force") {
+			force = true;
+			continue;
+		}
+		if (token === "--all" || token === "all") {
+			all = true;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return { force, all, error: `用法：drop [--force] <taskId> 或 drop --all；不认识的丢弃选项：${token}` };
+		}
+		if (taskId) {
+			return { force, all, error: `用法：drop 一次只能丢弃一个任务编号（收到 ${taskId} 与 ${token}）；批量请用 drop --all` };
+		}
+		taskId = token;
+	}
+	if (all && taskId) return { force, all, error: `用法：--all 不能与任务编号 ${taskId} 同时使用` };
+	return { taskId, all, force };
+}
+
 export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const action = rest[0];
@@ -799,7 +829,12 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(mergeParsed.error, "warning");
 		return;
 	}
-	const taskId = action === "merge" ? mergeParsed?.taskId : rest[1];
+	const dropParsed = action === "drop" ? parseWorktreeDropArgs(rest.slice(1)) : undefined;
+	if (dropParsed?.error) {
+		ctx.ui.notify(dropParsed.error, "warning");
+		return;
+	}
+	const taskId = action === "merge" ? mergeParsed?.taskId : action === "drop" ? dropParsed?.taskId : rest[1];
 	if (!action || action === "list") {
 		const records = runtime.worktreeList();
 		ctx.ui.notify(
@@ -823,11 +858,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}
-	if (!taskId) {
-		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId> | drop --all | prune", "warning");
-		return;
-	}
-	if (action === "drop" && (taskId === "--all" || taskId === "all")) {
+	if (action === "drop" && dropParsed?.all) {
 		const teamName = deps.currentTeam?.() ?? runtime.paths.teamName;
 		const records = runtime.worktreeList();
 		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
@@ -847,13 +878,17 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}
+	if (!taskId) {
+		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune", "warning");
+		return;
+	}
 	if (action === "show") {
 		const result = runtime.inspectWorktree(taskId);
 		ctx.ui.notify(result.diff ? `${result.message}\n\n${result.diff}` : result.message, result.ok ? "info" : "error");
 		return;
 	}
 	if (action === "merge" || action === "drop") {
-		const force = action === "drop" && rest.includes("--force");
+		const force = action === "drop" && (dropParsed?.force ?? false);
 		const strategy = mergeParsed?.strategy;
 		const message = mergeParsed?.message;
 		const verb =

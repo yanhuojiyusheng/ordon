@@ -403,6 +403,107 @@ await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失
 	}
 });
 
+await check("/steward worktree drop 的 --force 前置或后置解析成同一任务，批量与无编号路径保持", async () => {
+	const makeDeps = () => {
+		const dropped = [];
+		const discardedAll = [];
+		const confirms = [];
+		const notes = [];
+		const deps = {
+			runtime: {
+				members: () => [],
+				lines: () => [],
+				costReport: () => [],
+				focus: undefined,
+				focusOn: () => ({ ok: true, who: "boss" }),
+				config: { bossDelivery: "auto" },
+				paths: stewardPaths(root),
+				blockedByDraft: () => undefined,
+				getTaskText: () => "当前没有活跃的执行计划。",
+				setTask: () => {},
+				hire: async () => ({ ok: true, message: "" }),
+				fire: async () => ({ ok: true, message: "" }),
+				worktreeList: () => [{ taskId: "t-batch", branch: "steward/t-batch", base: "main", path: "/tmp/t-batch" }],
+				inspectWorktree: () => ({ ok: false, message: "" }),
+				mergeWorktree: () => ({ ok: false, message: "" }),
+				discardWorktree: (taskId, opts) => {
+					dropped.push({ taskId, opts });
+					return { ok: true, message: `已丢弃 ${taskId}` };
+				},
+				discardAllWorktrees: () => {
+					discardedAll.push(true);
+					return { ok: true, dropped: 1, droppedIds: ["t-batch"], failed: [], message: "已批量丢弃" };
+				},
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: {
+				cwd: root,
+				ui: {
+					notify: (text, level) => notes.push({ text, level }),
+					confirm: async (title, body) => {
+						confirms.push({ title, body });
+						return true;
+					},
+				},
+			},
+			currentTeam: () => "default",
+			setTask: () => {},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		};
+		return { deps, dropped, discardedAll, confirms, notes };
+	};
+
+	for (const c of [
+		{ cmd: "worktree drop --force t-synth1", id: "t-synth1", force: true },
+		{ cmd: "worktree drop t-synth2 --force", id: "t-synth2", force: true },
+		{ cmd: "worktree drop t-synth3", id: "t-synth3", force: false },
+	]) {
+		const { deps, dropped, confirms } = makeDeps();
+		await runStewardCommand(c.cmd, deps);
+		assert(
+			dropped.length === 1 && dropped[0].taskId === c.id && dropped[0].opts.force === c.force,
+			`${c.cmd} 应只丢弃任务 ${c.id}（force=${c.force}）：${JSON.stringify(dropped)}`,
+		);
+		assert(confirms.length === 1 && confirms[0].body.includes(c.id), `${c.cmd} 确认文案应指向真实任务编号：${JSON.stringify(confirms)}`);
+	}
+
+	// 破坏性命令只接受一个目标：多目标、未知开关、--all 混目标都必须零副作用并回用法。
+	for (const cmd of [
+		"worktree drop t-synth4 t-synth5",
+		"worktree drop --force t-synth4 t-synth5",
+		"worktree drop t-synth4 --bogus",
+		"worktree drop --bogus t-synth4",
+		"worktree drop --all t-synth4",
+		"worktree drop t-synth4 --all",
+	]) {
+		const invalid = makeDeps();
+		await runStewardCommand(cmd, invalid.deps);
+		assert(
+			invalid.dropped.length === 0 && invalid.discardedAll.length === 0 && invalid.confirms.length === 0,
+			`${cmd} 不得产生任何丢弃/确认动作：${JSON.stringify({ dropped: invalid.dropped, all: invalid.discardedAll, confirms: invalid.confirms })}`,
+		);
+		assert(invalid.notes.some((n) => n.text.includes("用法")), `${cmd} 应明确回用法：${JSON.stringify(invalid.notes)}`);
+	}
+
+	// 批量入口保持：drop --all 与旧别名 drop all 都走全量确认与批量丢弃，不误入单任务分支。
+	for (const cmd of ["worktree drop --all", "worktree drop all"]) {
+		const batch = makeDeps();
+		await runStewardCommand(cmd, batch.deps);
+		assert(batch.dropped.length === 0 && batch.discardedAll.length === 1, `${cmd} 应走批量丢弃：${JSON.stringify({ dropped: batch.dropped, all: batch.discardedAll })}`);
+		assert(batch.confirms.length === 1 && batch.confirms[0].body.includes("全部"), `${cmd} 应保留批量确认门槛：${JSON.stringify(batch.confirms)}`);
+	}
+
+	// 无编号：不确认、不丢弃，只回用法。
+	const missing = makeDeps();
+	await runStewardCommand("worktree drop --force", missing.deps);
+	assert(
+		missing.dropped.length === 0 && missing.discardedAll.length === 0 && missing.confirms.length === 0,
+		`无编号的 drop 不得产生任何丢弃动作：${JSON.stringify({ dropped: missing.dropped, all: missing.discardedAll, confirms: missing.confirms })}`,
+	);
+	assert(missing.notes.some((n) => n.text.includes("用法")), `无编号的 drop 应回用法：${JSON.stringify(missing.notes)}`);
+});
+
 await check("unit runner：支持按功能域筛选并准确对账条数，未知域直接失败", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { buildDir } = await import("./lib/context.mjs");
