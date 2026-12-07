@@ -1027,15 +1027,18 @@ await check("rack-routing：abort 抛错必须先复位 busy，失败后重连�
 		const rel = await pool.releaseMemberDir("w1", workdir);
 		assert(rel?.confirmed === true, `abort 失败后 busy 必须已复位、release-dir 应放行：${JSON.stringify(rel)}`);
 	} finally {
-		await pool.abort("w1").catch(() => undefined);
-		pool.shutdown();
+		// 先撤掉 abort 故障钩子再收尾：否则 finally 里这次 abort 也会抛错，子进程来不及退出。
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 		if (savedAbortHook === undefined) delete process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
 		else process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = savedAbortHook;
+		await pool.abort("w1").catch(() => undefined);
+		// 必须等子进程真的退出再删临时目录：`shutdown()` 只是发起关闭，子进程还在写文件时
+		// `rmSync` 会偶发 ENOTEMPTY（本用例曾因此间歇性红）。
+		await pool.shutdownAndWait().catch(() => undefined);
 		server.closeAllConnections();
 		await new Promise((resolve) => server.close(resolve));
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 	}
 });
 
