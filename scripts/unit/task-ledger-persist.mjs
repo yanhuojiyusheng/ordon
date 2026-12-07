@@ -8084,3 +8084,204 @@ await check(
 		assert(!existsSync(tmp), `rename 失败后不得残留临时文件：${tmp}`);
 	},
 );
+
+// ---------------------------------------------------------------- F1-F4：版本/结构/state 口径：前台与 rack 必须一致且可见
+
+/**
+ * 同一份账本两侧一起读：前台走真 `StewardRuntime`（启动告警 + boss `get_task`），
+ * rack 走成员子进程同一入口 `readMemberTasksFromDisk`。返回两侧的可见判定供一致性断言复用。
+ */
+async function readLedgerOnBothSides(tag, rawText) {
+	const fixture = freshProject(tag);
+	buildTeam(fixture);
+	if (rawText !== undefined) writeFileSync(fixture.paths.tasks, rawText, "utf8");
+	const bytes = ledgerBytes(fixture.paths);
+	const warnings = [];
+	const rt = new StewardRuntime({
+		cwd: fixture.dir,
+		sessionId: `sess-${tag}`,
+		deliverToBoss: () => {},
+		onWarning: (message) => warnings.push(message),
+	});
+	stubPool(rt);
+	const { createGetTaskTool } = await load("tools/boss/get-task.js");
+	const {
+		loadDiskTaskRecords,
+		MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
+		readMemberTasksFromDisk,
+	} = await load("rack/member-tasks.js");
+	const boss = createGetTaskTool(() => rt);
+	const bossRes = await boss.execute("ledger-boss", {}, undefined, undefined, {});
+	const rackText = readMemberTasksFromDisk(fixture.paths.root, "w1", "worker");
+	const rackRecords = loadDiskTaskRecords(fixture.paths.root);
+	await rt.stopAndWait();
+	rt.stop();
+	return { fixture, bytes, warnings, bossRes, rackText, rackRecords, prefix: MEMBER_TASK_LEDGER_UNREADABLE_PREFIX };
+}
+
+/** 两侧对同一坏账本的共同判据：都点名「任务账本损坏」、都复述同一原因片段，且都没改动原文件。 */
+function assertBothDiagnose(side, reasonFragment, label) {
+	assert(
+		side.warnings.some((message) => message.includes("任务账本损坏") && message.includes(reasonFragment)),
+		`${label}：前台启动告警必须点名损坏与原因（${reasonFragment}）：${JSON.stringify(side.warnings)}`,
+	);
+	assert(side.bossRes.isError === true, `${label}：前台 boss get_task 必须标 isError：${JSON.stringify(side.bossRes)}`);
+	assert(
+		side.bossRes.content[0].text.includes(reasonFragment),
+		`${label}：前台回执必须复述同一原因：${side.bossRes.content[0].text}`,
+	);
+	assert(
+		side.rackText.startsWith(side.prefix),
+		`${label}：rack 侧不得把坏账本当空表/暂无任务：${side.rackText}`,
+	);
+	assert(
+		side.rackText.includes(reasonFragment),
+		`${label}：rack 侧必须复述与前台同一原因（${reasonFragment}）：${side.rackText}`,
+	);
+	assert(
+		!side.rackText.includes("暂时无未结单任务"),
+		`${label}：rack 侧不得把损坏读成「暂无任务」：${side.rackText}`,
+	);
+	assert(side.rackRecords === undefined, `${label}：rack 侧磁盘记录读取必须报告不可用，而不是返回空数组`);
+	assert(sameBytes(ledgerBytes(side.fixture.paths), side.bytes), `${label}：两侧都不得改动原账本字节`);
+}
+
+await check(
+	"task-ledger-persist/F1-未知版本账本：两侧都必须显式报坏，不得 rack 侧当空表",
+	async () => {
+		const side = await readLedgerOnBothSides(
+			"ledger-unknown-version",
+			`${JSON.stringify({ version: 3, tasks: [] }, null, 2)}\n`,
+		);
+		assertBothDiagnose(side, "version", "版本 3");
+	},
+);
+
+await check(
+	"task-ledger-persist/F2-tasks 非数组：两侧判定必须一致且可见",
+	async () => {
+		const side = await readLedgerOnBothSides(
+			"ledger-tasks-not-array",
+			`${JSON.stringify({ version: 2, tasks: { "t-x": { taskId: "t-x" } } }, null, 2)}\n`,
+		);
+		assertBothDiagnose(side, "tasks", "tasks 非数组");
+	},
+);
+
+await check(
+	"task-ledger-persist/F3-单条 state 非法：两侧都必须点名该条记录，不得前台隐藏或 rack 硬当 active",
+	async () => {
+		const bad = await readLedgerOnBothSides(
+			"ledger-bad-state",
+			`${JSON.stringify(
+				{ version: 2, tasks: [{ taskId: "t-bad-state", target: "w1", text: "手工改了状态", state: "donee" }] },
+				null,
+				2,
+			)}\n`,
+		);
+		assertBothDiagnose(bad, "state", "state 非法");
+		assert(
+			bad.rackRecords === undefined || !bad.rackRecords.some((r) => r.taskId === "t-bad-state"),
+			"rack 侧不得把 state 非法的记录当可读记录返回",
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/F4-v2 缺省 state（旧包迁移残留行）：两侧都归一为 active 且可见，不得整条隐去",
+	async () => {
+		const missing = await readLedgerOnBothSides(
+			"ledger-missing-state",
+			`${JSON.stringify({ version: 2, tasks: [{ taskId: "t-no-state", target: "w1", text: "缺 state" }] }, null, 2)}\n`,
+		);
+		assert(
+			!missing.rackText.startsWith(missing.prefix),
+			`缺省 state 属于兼容降级，不得报坏：${missing.rackText}`,
+		);
+		assert(missing.rackText.includes("- t-no-state [active]"), `rack 侧必须归一为 active 并列出：${missing.rackText}`);
+		assert(missing.rackRecords?.some((r) => r.taskId === "t-no-state"), "rack 侧必须返回该条记录");
+		assert(
+			missing.bossRes.content[0].text.includes("t-no-state"),
+			`前台必须列出该条且不能静默隐去：${missing.bossRes.content[0].text}`,
+		);
+	},
+);
+
+await check(
+	"task-ledger-persist/F5-合法兼容：v1 旧快照与旧 assigned-tasks.json（无 state）两侧都能读且归一为 active",
+	async () => {
+		const v1 = await readLedgerOnBothSides(
+			"ledger-v1-snapshot",
+			`${JSON.stringify(
+				{
+					version: 1,
+					tasks: [
+						{
+							taskId: "t-legacy-v1",
+							target: "w1",
+							text: "旧快照正文",
+							sessionId: "sess-legacy",
+							sender: "boss",
+							generation: 1,
+							acceptedAt: 1,
+						},
+					],
+				},
+				null,
+				2,
+			)}\n`,
+		);
+		assert(v1.bossRes.isError === false || v1.bossRes.isError === undefined, `v1 旧快照前台必须能读：${JSON.stringify(v1.bossRes)}`);
+		assert(v1.bossRes.content[0].text.includes("t-legacy-v1"), `v1 旧快照前台必须列出工单：${v1.bossRes.content[0].text}`);
+		assert(!v1.rackText.startsWith(v1.prefix), `v1 旧快照 rack 侧不得报坏：${v1.rackText}`);
+		assert(v1.rackText.includes("- t-legacy-v1 [active]"), `rack 侧必须归一为 active：${v1.rackText}`);
+
+		// 旧 `assigned-tasks.json`（无 tasks.json、记录天然没有 state）：旧包必须照旧读，缺失 state 归一为 active。
+		const legacy = freshProject("ledger-legacy-assigned");
+		buildTeam(legacy);
+		writeFileSync(
+			legacy.paths.assignedTasks,
+			`${JSON.stringify(
+				{
+					version: 1,
+					tasks: [
+						{ taskId: "t-legacy-pkg", target: "w1", assigner: "m_fix", assignerLabel: "老周", text: "旧包工单" },
+					],
+				},
+				null,
+				2,
+			)}\n`,
+			"utf8",
+		);
+		const legacyBytes = readFileSync(legacy.paths.assignedTasks);
+		const warnings = [];
+		const rt = new StewardRuntime({
+			cwd: legacy.dir,
+			sessionId: "sess-legacy-assigned",
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		});
+		stubPool(rt);
+		try {
+			assert(
+				!warnings.some((message) => message.includes("任务账本损坏")),
+				`旧包合法、不得报损坏：${JSON.stringify(warnings)}`,
+			);
+			const { createGetTaskTool } = await load("tools/boss/get-task.js");
+			const boss = createGetTaskTool(() => rt);
+			const bossRes = await boss.execute("legacy-boss", { taskId: "t-legacy-pkg" }, undefined, undefined, {});
+			assert(bossRes.content[0].text.includes("t-legacy-pkg"), `旧包工单前台必须可见：${bossRes.content[0].text}`);
+			assert(
+				bossRes.content[0].text.includes("pending_review") || bossRes.content[0].text.includes("active"),
+				`旧包工单前台必须带归一后的状态：${bossRes.content[0].text}`,
+			);
+			const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+			const rackText = readMemberTasksFromDisk(legacy.paths.root, "w1", "worker");
+			assert(rackText.includes("- t-legacy-pkg [active]"), `旧包工单 rack 侧必须可见且归一为 active：${rackText}`);
+			assert(sameBytes(readFileSync(legacy.paths.assignedTasks), legacyBytes), "两侧读旧包都不得改动它");
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);

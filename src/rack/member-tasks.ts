@@ -43,22 +43,88 @@ interface DiskHistoryParent {
 	summary?: string;
 }
 
-export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
-	const readTasksArray = (path: string): DiskTaskRecord[] | undefined => {
-		try {
-			if (!existsSync(path)) return undefined;
-			const raw = JSON.parse(readFileSync(path, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
-			if ((raw?.version !== 1 && raw?.version !== 2) || !Array.isArray(raw.tasks)) return [];
-			return raw.tasks;
-		} catch {
-			return undefined;
-		}
-	};
+/**
+ * 账本合法状态：与 `src/workflow/task-store.ts` 的 `TASK_LEDGER_STATES` 同一集合。
+ *
+ * rack 子进程钩 `--experimental-strip-types`，只能值导入带 `.ts` 后缀的模块，`task-store.ts` 的值导入
+ * 全带 `.js` 后缀，导不进来；两处各置一份字面量，由 `scripts/unit/task-ledger-persist.mjs` 的 F 系列用例
+ * 锁住「同一账本两侧判定一致」。
+ */
+const DISK_LEDGER_STATES: readonly string[] = ["active", "queued", "pending_review"];
+
+/**
+ * 账本读取结果：`ok:false` 是「文件存在却读不出来」（真损坏），调用方必须显式呈现原因，**绝不得当空表**。
+ * 与前台 `task-store.ts` 的 `TaskLedgerCorruptError` 同一口径：坏 JSON / 未知版本 / tasks 非数组 /
+ * 单条记录缺 taskId、target、或 state 值非法 → 报坏；合法 v1 旧包与缺省 state 照旧读并归一成 `active`。
+ */
+export type DiskLedgerRead =
+	| { ok: true; tasks: DiskTaskRecord[] }
+	| { ok: false; reason: string; path: string };
+
+/** 读盘校验失败：整个账本不可信，不能只丢那一条（丢一条会让下一次写盘把它永久抹掉）。 */
+function ledgerCorrupt(path: string, reason: string): DiskLedgerRead {
+	return { ok: false, path, reason };
+}
+
+export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 	const primaryPath = join(stewardRoot, "tasks.json");
-	if (existsSync(primaryPath)) return readTasksArray(primaryPath);
 	const legacyPath = join(stewardRoot, "assigned-tasks.json");
-	if (existsSync(legacyPath)) return readTasksArray(legacyPath);
-	return [];
+	const path = existsSync(primaryPath) ? primaryPath : existsSync(legacyPath) ? legacyPath : undefined;
+	if (!path) return { ok: true, tasks: [] };
+	let rawText: string;
+	try {
+		rawText = readFileSync(path, "utf8");
+	} catch (error) {
+		return ledgerCorrupt(path, `文件读取失败：${(error as Error).message}`);
+	}
+	if (rawText.trim().length === 0) return ledgerCorrupt(path, "文件存在但是 0 字节，没有可解析的内容");
+	let raw: unknown;
+	try {
+		raw = JSON.parse(rawText);
+	} catch (error) {
+		return ledgerCorrupt(path, `JSON 解析失败：${(error as Error).message}`);
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		return ledgerCorrupt(path, "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）");
+	}
+	const envelope = raw as { version?: unknown; tasks?: unknown };
+	const version = envelope.version;
+	if ((version !== 1 && version !== 2) || !Array.isArray(envelope.tasks)) {
+		return ledgerCorrupt(path, "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）");
+	}
+	const tasks: DiskTaskRecord[] = [];
+	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
+		const where = `第 ${index + 1} 条记录`;
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return ledgerCorrupt(path, `${where}不是对象`);
+		const rec = entry as DiskTaskRecord;
+		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		if (!taskId) return ledgerCorrupt(path, `${where}缺少 taskId`);
+		if (typeof rec.target !== "string" || !rec.target.trim()) {
+			return ledgerCorrupt(path, `${where}（taskId=${taskId}）缺少 target`);
+		}
+		// 旧包（v1 `assigned-tasks.json`、旧 `tasks.json` 快照迁移后写回的行）天然没有 state：归一成 `active`，
+		// 否则状态块与列表会把它当非法状态整条隐去。显式写了非法值才是真损坏。
+		const state = rec.state === undefined ? "active" : rec.state;
+		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
+			return ledgerCorrupt(
+				path,
+				`${where}（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}（合法值：${DISK_LEDGER_STATES.join("/")}）`,
+			);
+		}
+		tasks.push({ ...rec, state });
+	}
+	return { ok: true, tasks };
+}
+
+/**
+ * 兼容旧调用方的薄包装：`undefined` = 文件存在但读不出来（真损坏）。
+ *
+ * 新代码请直接用 [`readDiskTaskLedger`] 取原因：这里的 `undefined` 会丢掉「哪坏了」，
+ * 调用方很容易顺手写成 `?? []` 又把损坏当空表。
+ */
+export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
+	const read = readDiskTaskLedger(stewardRoot);
+	return read.ok ? read.tasks : undefined;
 }
 
 function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
@@ -152,12 +218,13 @@ export const MEMBER_TASK_NOT_FOUND_PREFIX = "找不到你可以查看的未结�
 export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "任务账本损坏";
 
 export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
-	const all = loadDiskTaskRecords(stewardRoot);
-	if (!all) {
-		// `loadDiskTaskRecords` 返回 undefined = 文件存在但解析失败（0 字节/坏 JSON），
-		// 与「文件不存在 ⇒ 空数组」严格分开：这里必须让调用方看见损坏，而不是暂无任务。
-		return `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（文件存在但解析失败或为 0 字节）：${join(stewardRoot, "tasks.json")}，原文件未被改动，请修复后重试。`;
+	const read = readDiskTaskLedger(stewardRoot);
+	if (!read.ok) {
+		// 与前台 `TaskLedgerCorruptError` 同一判定与同一原因文案：坏 JSON / 未知版本 / tasks 非数组 /
+		// 缺 taskId·target / state 非法都不能读成「暂无任务」，否则成员会把账本损坏当成上游没派活。
+		return `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${read.reason}）：${read.path}，原文件未被改动，请修复后重试。`;
 	}
+	const all = read.tasks;
 	const byId = new Map<string, DiskTaskRecord>();
 	for (const r of all) {
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
