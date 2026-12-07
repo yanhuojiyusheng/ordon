@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { upOf } from "../prompts/roles.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
-import { waitBarrierOwnedBy } from "../rack/rack-protocol.js";
+import { waitBarrierOwnedBy, type MemberRpcPayload, type MemberRpcReply } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
@@ -796,35 +796,92 @@ export class DeliveryController {
 		this.host.queueHandover(targetDept, item);
 	}
 
-	async handleMemberTalk(actor: MemberIdentity, event: TalkEvent): Promise<void> {
+	private async executeMemberTalk(
+		actor: MemberIdentity,
+		event: TalkEvent,
+	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		const result = await this.host.sendTalk(actor.name, event.target, event.text, event.taskId);
-		if (!result.ok) {
-			await this.replyToManager(actor, result.message);
+		return {
+			ok: result.ok,
+			text: result.message,
+			...(result.ok ? { details: { target: result.target, codename: result.codename } } : {}),
+		};
+	}
+
+	async handleMemberTalk(actor: MemberIdentity, event: TalkEvent): Promise<void> {
+		const out = await this.executeMemberTalk(actor, event);
+		if (!out.stale && !out.ok) {
+			await this.replyToManager(actor, out.text);
 		}
 	}
 
-	async handleMemberReworkTask(actor: MemberIdentity, event: ReworkTaskEvent): Promise<void> {
+	private async executeMemberReworkTask(
+		actor: MemberIdentity,
+		event: ReworkTaskEvent,
+	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		const result = await this.host.reworkTask(actor.name, event.taskId, event.text);
-		await this.replyToManager(actor, result.message);
+		return {
+			ok: result.ok,
+			text: result.message,
+			...(result.ok ? { details: { taskId: result.taskId, target: result.target, codename: result.codename } } : {}),
+		};
 	}
 
-	async handleMemberFinishTask(actor: MemberIdentity, event: FinishTaskEvent): Promise<void> {
+	async handleMemberReworkTask(actor: MemberIdentity, event: ReworkTaskEvent): Promise<void> {
+		const out = await this.executeMemberReworkTask(actor, event);
+		if (!out.stale) await this.replyToManager(actor, out.text);
+	}
+
+	private async executeMemberFinishTask(
+		actor: MemberIdentity,
+		event: FinishTaskEvent,
+	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		const result = await this.host.finishTask(actor.name, event.taskId, {
 			outcome: event.outcome,
 			summary: event.summary,
 		});
-		await this.replyToManager(actor, result.message);
+		return {
+			ok: result.ok,
+			text: result.message,
+			...(result.ok
+				? {
+						details: {
+							taskId: result.taskId,
+							target: result.target,
+							codename: result.codename,
+							outcome: result.outcome,
+							...(result.reportPath ? { reportPath: result.reportPath } : {}),
+						},
+					}
+				: {}),
+		};
 	}
 
-	async handleMemberUpdateTask(actor: MemberIdentity, event: UpdateTaskEvent): Promise<void> {
+	async handleMemberFinishTask(actor: MemberIdentity, event: FinishTaskEvent): Promise<void> {
+		const out = await this.executeMemberFinishTask(actor, event);
+		if (!out.stale) await this.replyToManager(actor, out.text);
+	}
+
+	private async executeMemberUpdateTask(
+		actor: MemberIdentity,
+		event: UpdateTaskEvent,
+	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		const result = await this.host.updateTask(actor.name, event.taskId, {
 			...(event.title !== undefined ? { title: event.title } : {}),
 			...(event.goal !== undefined ? { goal: event.goal } : {}),
@@ -836,7 +893,25 @@ export class DeliveryController {
 		const warnBlock = result.ok && result.warnings?.length
 			? `\n[注意 · 文件边界重叠]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
-		await this.replyToManager(actor, `${result.message}${warnBlock}`);
+		return {
+			ok: result.ok,
+			text: `${result.message}${warnBlock}`,
+			...(result.ok
+				? {
+						details: {
+							taskId: result.taskId,
+							target: result.target,
+							codename: result.codename,
+							...(result.reactivated ? { reactivated: true } : {}),
+						},
+					}
+				: {}),
+		};
+	}
+
+	async handleMemberUpdateTask(actor: MemberIdentity, event: UpdateTaskEvent): Promise<void> {
+		const out = await this.executeMemberUpdateTask(actor, event);
+		if (!out.stale) await this.replyToManager(actor, out.text);
 	}
 
 	handleMemberPlan(actor: MemberIdentity, event: PlanEvent): void {
@@ -852,10 +927,15 @@ export class DeliveryController {
 		}
 	}
 
-	async handleMemberBoard(actor: MemberIdentity, event: BoardEvent): Promise<void> {
+	private executeMemberBoard(
+		actor: MemberIdentity,
+		event: BoardEvent,
+	): MemberRpcReply & { stale?: boolean } {
 		const team = this.host.reload();
 		const sender = team.members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		const targetDept = event.department?.trim() || departmentOf(sender);
 		const isWrite = event.content !== undefined;
 		const verdict = authorize(team, {
@@ -865,30 +945,46 @@ export class DeliveryController {
 			boardMode: isWrite ? "write" : "read",
 		});
 		if (!verdict.ok) {
-			await this.replyToManager(actor, verdict.reason ?? "board refused");
-			return;
+			return { ok: false, text: verdict.reason ?? "board refused" };
 		}
 		if (isWrite) {
 			const path = this.host.writeDepartmentBoard(targetDept, event.content ?? "");
-			await this.replyToManager(actor, `已更新「${targetDept}」部门看板（${path}），已同步本部门及直属子部门成员。`);
-			return;
+			return {
+				ok: true,
+				text: `已更新「${targetDept}」部门看板（${path}），已同步本部门及直属子部门成员。`,
+				details: { department: targetDept, path },
+			};
 		}
 		const text = this.host.readDepartmentBoard(targetDept);
-		await this.replyToManager(actor, text.trim() ? `「${targetDept}」部门看板：\n${text}` : `(「${targetDept}」部门看板为空)`);
+		return {
+			ok: true,
+			text: text.trim() ? `「${targetDept}」部门看板：\n${text}` : `(「${targetDept}」部门看板为空)`,
+			details: { department: targetDept, length: text.length },
+		};
 	}
 
-	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {
+	async handleMemberBoard(actor: MemberIdentity, event: BoardEvent): Promise<void> {
+		const out = this.executeMemberBoard(actor, event);
+		if (!out.stale) await this.replyToManager(actor, out.text);
+	}
+
+	private async executeMemberWorktree(
+		actor: MemberIdentity,
+		event: WorktreeEvent,
+		options?: { fromRpc?: boolean },
+	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const team = this.host.reload();
 		const sender = team.members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		const baseVerdict = authorize(team, {
 			from: actor.name,
 			action: "worktree",
 			department: sender.department || undefined,
 		});
 		if (!baseVerdict.ok) {
-			await this.replyToManager(actor, baseVerdict.reason ?? "worktree refused");
-			return;
+			return { ok: false, text: baseVerdict.reason ?? "worktree refused" };
 		}
 		const dept = sender.department;
 		if (event.action === "init") {
@@ -896,42 +992,59 @@ export class DeliveryController {
 			if (existingDeptWt && !existsSync(existingDeptWt.path)) {
 				const staleWarn = await this.host.releaseWorktreeHolders(existingDeptWt.taskId);
 				if (staleWarn) {
-					await this.replyToManager(
-						actor,
-						`部门「${dept}」主分支目录已失联，释放旧目录占用失败（若当前会话正在运行请先结束本轮后重试 worktree init）：${staleWarn}`,
-					);
-					return;
+					return {
+						ok: false,
+						text: `部门「${dept}」主分支目录已失联，释放旧目录占用失败（若当前会话正在运行请先结束本轮后重试 worktree init）：${staleWarn}`,
+					};
 				}
 			}
 			const ensured = this.host.ensureDepartmentWorktree(dept, { owner: actor.name });
-			if (ensured.ok) {
-				const bindWarn = await this.host.bindMemberWorktree(actor.name, ensured.record);
-				const note = bindWarn ? `\n[提示] ${bindWarn}` : "\n已将你的会话目录切入本部门工作树，可在部门主分支内直接操作。";
-				await this.replyToManager(actor, `${ensured.message}${note}`);
-				return;
+			if (!ensured.ok) return { ok: false, text: ensured.message };
+			if (options?.fromRpc) {
+				const alreadyBound = this.host.pool.memberDir(actor.name) === ensured.record.path;
+				if (!alreadyBound) {
+					setImmediate(() => {
+						if (this.host.stopped || this.host.closing) return;
+						void this.host.bindMemberWorktree(actor.name, ensured.record);
+					});
+				}
+				const note = alreadyBound
+					? "\n当前会话已驻留在本部门工作树中，可直接在部门主分支内操作。"
+					: "\n部门主分支已就绪（同轮可立即向本部门 worker 派发隔离写单；你自身会话的写目录将在本轮结束后自动切入部门工作树）。";
+				return {
+					ok: true,
+					text: `${ensured.message}${note}`,
+					details: {
+						taskId: ensured.record.taskId,
+						branch: ensured.record.branch,
+						path: ensured.record.path,
+					},
+				};
 			}
-			await this.replyToManager(actor, ensured.message);
-			return;
+			const bindWarn = await this.host.bindMemberWorktree(actor.name, ensured.record);
+			const note = bindWarn ? `\n[提示] ${bindWarn}` : "\n已将你的会话目录切入本部门工作树，可在部门主分支内直接操作。";
+			return {
+				ok: true,
+				text: `${ensured.message}${note}`,
+				details: { taskId: ensured.record.taskId, branch: ensured.record.branch, path: ensured.record.path },
+			};
 		}
 		if (event.action === "sync") {
 			const targetId = event.taskId?.trim();
 			const deptWt = targetId ? this.host.worktreeOf(targetId) : this.host.departmentWorktreeOf(dept);
 			if (!deptWt) {
-				await this.replyToManager(
-					actor,
-					targetId
+				return {
+					ok: false,
+					text: targetId
 						? `未找到工作树 ${targetId}`
 						: `「${dept}」部门尚未建立部门主分支，无需 sync（如需改代码请先调 worktree({ action: "init" })）。`,
-				);
-				return;
+				};
 			}
 			if (!isDepartmentWorktree(deptWt) || deptWt.department !== dept) {
-				await this.replyToManager(actor, `拒绝：worktree sync 只能同步你所在的「${dept}」部门主分支。`);
-				return;
+				return { ok: false, text: `拒绝：worktree sync 只能同步你所在的「${dept}」部门主分支。` };
 			}
 			const synced = this.host.syncWorktree(deptWt.taskId);
-			await this.replyToManager(actor, synced.message);
-			return;
+			return { ok: synced.ok, text: synced.message };
 		}
 		if (event.action === "list") {
 			const own = this.host.worktreeList().filter((record) => {
@@ -941,8 +1054,7 @@ export class DeliveryController {
 				);
 			});
 			if (own.length === 0) {
-				await this.replyToManager(actor, `你所在的「${dept}」部门及直属子部门当前没有隔离中的 worktree。`);
-				return;
+				return { ok: true, text: `你所在的「${dept}」部门及直属子部门当前没有隔离中的 worktree。`, details: { count: 0 } };
 			}
 			const lines = own.map((r) => {
 				const validity = inspectWorktreeValidity(r);
@@ -952,8 +1064,11 @@ export class DeliveryController {
 				const deptTag = wtDept && wtDept !== dept ? ` [${wtDept}]` : "";
 				return `${r.taskId}${kindTag}${deptTag}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${tag}  ${r.path}`;
 			});
-			await this.replyToManager(actor, `「${dept}」部门隔离 worktree（共 ${own.length} 项）：\n${lines.join("\n")}`);
-			return;
+			return {
+				ok: true,
+				text: `「${dept}」部门隔离 worktree（共 ${own.length} 项）：\n${lines.join("\n")}`,
+				details: { count: own.length },
+			};
 		}
 		if (event.action === "prune") {
 			const result = this.host.pruneWorktrees({
@@ -965,18 +1080,15 @@ export class DeliveryController {
 				},
 				pruneOrphanBranches: false,
 			});
-			await this.replyToManager(actor, result.message);
-			return;
+			return { ok: result.ok, text: result.message };
 		}
 		const taskId = event.taskId?.trim();
 		if (!taskId) {
-			await this.replyToManager(actor, `worktree ${event.action} 需要传入 taskId`);
-			return;
+			return { ok: false, text: `worktree ${event.action} 需要传入 taskId` };
 		}
 		const record = this.host.worktreeList().find((r) => r.taskId === taskId);
 		if (!record) {
-			await this.replyToManager(actor, `任务 ${taskId} 没有隔离 checkout`);
-			return;
+			return { ok: false, text: `任务 ${taskId} 没有隔离 checkout` };
 		}
 		const wtDept = this.host.resolveWorktreeDepartment(record);
 		const targetVerdict = authorize(team, {
@@ -985,148 +1097,163 @@ export class DeliveryController {
 			department: wtDept,
 		});
 		if (!targetVerdict.ok) {
-			await this.replyToManager(actor, targetVerdict.reason ?? "worktree refused");
-			return;
+			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 		}
 		if (event.action === "show") {
 			const inspected = this.host.inspectWorktree(taskId);
 			const text = inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
-			await this.replyToManager(actor, text);
-			return;
+			return { ok: inspected.ok, text };
 		}
 		if (event.action === "merge") {
 			if (isDepartmentWorktree(record) && record.department === dept) {
-				await this.replyToManager(
-					actor,
-					`拒绝：不能自行将本部门主分支 ${record.branch} 合入上级主分支；请保留现场并调 report(kind="done") 交由上级验收合并。`,
-				);
-				return;
+				return {
+					ok: false,
+					text: `拒绝：不能自行将本部门主分支 ${record.branch} 合入上级主分支；请保留现场并调 report(kind="done") 交由上级验收合并。`,
+				};
 			}
 			const deptWt = this.host.departmentWorktreeOf(dept);
 			if (!deptWt) {
-				await this.replyToManager(
-					actor,
-					`拒绝：「${dept}」部门尚未建立部门主分支，无法在部门内合并 ${taskId}（若该任务基线为根主分支请交由上级合并）。`,
-				);
-				return;
+				return {
+					ok: false,
+					text: `拒绝：「${dept}」部门尚未建立部门主分支，无法在部门内合并 ${taskId}（若该任务基线为根主分支请交由上级合并）。`,
+				};
 			}
 			if (record.base !== deptWt.branch) {
-				await this.replyToManager(
-					actor,
-					`拒绝：${taskId} 的基线为 ${record.base || "未知"}，并非「${dept}」部门主分支 ${deptWt.branch}；为防止越权合并上级主分支已拒绝，请交由对应基线负责人合并。`,
-				);
-				return;
+				return {
+					ok: false,
+					text: `拒绝：${taskId} 的基线为 ${record.base || "未知"}，并非「${dept}」部门主分支 ${deptWt.branch}；为防止越权合并上级主分支已拒绝，请交由对应基线负责人合并。`,
+				};
 			}
 			// 统一走安全入口：预检（下级依赖等）通过后才释放子部门部长的驻留，失败自动重绑。
 			const merged = await this.host.settleWorktree(taskId, "merge", { targetDir: deptWt.path });
-			await this.replyToManager(actor, merged.message);
-			return;
+			return { ok: merged.ok, text: merged.message };
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {
-			await this.replyToManager(
-				actor,
-				`拒绝：不能在自身会话运行期间自行丢弃本部门主分支工作树 ${record.taskId}；如需清理请结束本部门任务并交由上级验收合并或 drop。`,
-			);
-			return;
+			return {
+				ok: false,
+				text: `拒绝：不能在自身会话运行期间自行丢弃本部门主分支工作树 ${record.taskId}；如需清理请结束本部门任务并交由上级验收合并或 drop。`,
+			};
 		}
 		const dropped = await this.host.settleWorktree(taskId, "drop");
-		await this.replyToManager(actor, dropped.message);
+		return { ok: dropped.ok, text: dropped.message };
 	}
 
-	async handleMemberDept(actor: MemberIdentity, event: DeptEvent): Promise<void> {
+	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {
+		const out = await this.executeMemberWorktree(actor, event);
+		if (!out.stale) await this.replyToManager(actor, out.text);
+	}
+
+	private async executeMemberDept(
+		actor: MemberIdentity,
+		event: DeptEvent,
+	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const team = this.host.reload();
 		const sender = team.members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		const verdict = authorize(team, { from: actor.name, action: "dept" });
 		if (!verdict.ok) {
-			await this.replyToManager(actor, verdict.reason ?? "dept refused");
-			return;
+			return { ok: false, text: verdict.reason ?? "dept refused" };
 		}
 		if (event.action === "create") {
 			const deptName = (event.name ?? event.department ?? "").trim();
 			const manager = (event.manager ?? "").trim();
 			if (!deptName || !manager) {
-				await this.replyToManager(actor, "dept create 需要提供子部门名 name 和部长 manager");
-				return;
+				return { ok: false, text: "dept create 需要提供子部门名 name 和部长 manager" };
 			}
 			const result = await this.host.createDepartment(deptName, manager, {
 				parent: sender.department,
 				members: event.members,
 				actor: actor.name,
 			});
-			await this.replyToManager(actor, result.message);
-			return;
+			return { ok: result.ok, text: result.message, ...(result.department ? { details: { department: result.department } } : {}) };
 		}
 		if (event.action === "move") {
 			const targetDept = (event.department ?? event.name ?? "").trim();
 			const members = Array.isArray(event.members) ? event.members : [];
 			if (!targetDept || members.length === 0) {
-				await this.replyToManager(actor, "dept move 需要提供目标部门 department 和成员列表 members");
-				return;
+				return { ok: false, text: "dept move 需要提供目标部门 department 和成员列表 members" };
 			}
 			const result = await this.host.moveMembers(targetDept, members, { actor: actor.name });
-			await this.replyToManager(actor, result.message);
-			return;
+			return { ok: result.ok, text: result.message, ...(result.moved ? { details: { moved: result.moved } } : {}) };
 		}
 		if (event.action === "dissolve") {
 			const targetDept = (event.department ?? event.name ?? "").trim();
 			if (!targetDept) {
-				await this.replyToManager(actor, "dept dissolve 需要提供要解散的直属空子部门名 department");
-				return;
+				return { ok: false, text: "dept dissolve 需要提供要解散的直属空子部门名 department" };
 			}
 			const result = await this.host.dissolveEmptyDepartment(targetDept, { actor: actor.name });
-			await this.replyToManager(actor, result.message);
-			return;
+			return { ok: result.ok, text: result.message, ...(result.department ? { details: { department: result.department } } : {}) };
 		}
 		const targetDept = (event.department ?? event.name ?? "").trim();
 		const manager = (event.manager ?? "").trim();
 		if (!targetDept || !manager) {
-			await this.replyToManager(actor, "dept lead 需要提供直属子部门 department 和新部长 manager");
-			return;
+			return { ok: false, text: "dept lead 需要提供直属子部门 department 和新部长 manager" };
 		}
 		const result = await this.host.appointManager(targetDept, manager, { actor: actor.name });
-		await this.replyToManager(actor, result.message);
+		return { ok: result.ok, text: result.message, details: { department: targetDept } };
+	}
+
+	async handleMemberDept(actor: MemberIdentity, event: DeptEvent): Promise<void> {
+		const out = await this.executeMemberDept(actor, event);
+		if (!out.stale) await this.replyToManager(actor, out.text);
 	}
 
 	async handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
 		try {
-			await this.runDelegate(actor, event);
+			const out = await this.executeDelegate(actor, event);
+			if (!out.stale) await this.replyToManager(actor, out.text);
 		} catch (error) {
 			await this.replyToManager(actor, `请求未完成：${(error as Error).message}`);
 		}
 	}
 
-	private async runDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
+	private async executeDelegate(
+		actor: MemberIdentity,
+		event: DelegateEvent,
+		options?: { fromRpc?: boolean },
+	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const manager = this.host.team.members[actor.name];
-		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) return;
+		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+		}
 		if (event.hire?.length) {
 			const department = manager.department;
 			const result = await this.host.hire(
 				event.hire.map((member) => ({ ...member, role: (member.role as Role | undefined) ?? "worker", department })),
 				{ ...actor, department },
+				options?.fromRpc ? { nonBlockingApproval: true } : undefined,
 			);
-			await this.replyToManager(actor, result.message);
-			return;
+			if (result.status === "pending") {
+				return {
+					ok: false,
+					text: result.message,
+					details: { status: "pending", ...(result.requestId ? { approvalId: result.requestId } : {}) },
+				};
+			}
+			return {
+				ok: result.ok,
+				text: result.message,
+				...(result.ok ? { details: { members: result.members.map((m) => m.name), count: result.members.length } } : {}),
+			};
 		}
 		if (event.fire?.length) {
 			const targets = event.fire.map((name) => locate(this.host.team, name));
 			for (const name of event.fire) {
 				const verdict = authorize(this.host.team, { from: actor.name, action: "fire", target: name });
 				if (!verdict.ok) {
-					await this.replyToManager(actor, verdict.reason ?? "fire refused");
-					return;
+					return { ok: false, text: verdict.reason ?? "fire refused" };
 				}
 			}
 			const result = await this.host.fire(targets.map((target) => target!.name), actor.name);
-			await this.replyToManager(actor, result.message);
-			return;
+			return { ok: result.ok, text: result.message };
 		}
 
 		const verdict = authorize(this.host.team, { from: actor.name, action: "create_task", target: event.target });
 		const target = verdict.ok ? locate(this.host.team, event.target) : undefined;
 		if (!target) {
-			await this.replyToManager(actor, verdict.reason ?? "create_task refused");
-			return;
+			return { ok: false, text: verdict.reason ?? "create_task refused" };
 		}
 		const brief = event.title || event.parentTaskId || event.files || event.context || event.boundaries || event.verify || event.isolate
 			? {
@@ -1146,7 +1273,61 @@ export class DeliveryController {
 		const loopHint = reverseTask
 			? `\n提示：你名下正有 ${target.codename} 派出的任务 ${reverseTask.taskId}；若本次是为了向对方交卷，下次直接调 report({ taskId: "${reverseTask.taskId}", kind: "done", text }) 即可。`
 			: "";
-		await this.replyToManager(actor, `已为 ${target.codename} 创建任务（task ${result.taskId}）；对方提交验收后请调用 finish_task 结单。${warn}${loopHint}`);
+		return {
+			ok: true,
+			text: `已为 ${target.codename} 创建任务（task ${result.taskId}）；对方提交验收后请调用 finish_task 结单。${warn}${loopHint}`,
+			details: {
+				taskId: result.taskId,
+				target: result.target,
+				codename: target.codename,
+				reportPath: result.reportPath,
+				...(result.warnings?.length ? { warnings: result.warnings } : {}),
+			},
+		};
+	}
+
+	async handleMemberRpc(
+		actor: MemberIdentity,
+		request: Exclude<MemberRpcPayload, { kind: "note" }>,
+	): Promise<MemberRpcReply> {
+		try {
+			switch (request.kind) {
+				case "talk": {
+					const { stale: _s, ...reply } = await this.executeMemberTalk(actor, request);
+					return reply;
+				}
+				case "rework_task": {
+					const { stale: _s, ...reply } = await this.executeMemberReworkTask(actor, request);
+					return reply;
+				}
+				case "finish_task": {
+					const { stale: _s, ...reply } = await this.executeMemberFinishTask(actor, request);
+					return reply;
+				}
+				case "update_task": {
+					const { stale: _s, ...reply } = await this.executeMemberUpdateTask(actor, request);
+					return reply;
+				}
+				case "board": {
+					const { stale: _s, ...reply } = this.executeMemberBoard(actor, request);
+					return reply;
+				}
+				case "worktree": {
+					const { stale: _s, ...reply } = await this.executeMemberWorktree(actor, request, { fromRpc: true });
+					return reply;
+				}
+				case "dept": {
+					const { stale: _s, ...reply } = await this.executeMemberDept(actor, request);
+					return reply;
+				}
+				case "delegate": {
+					const { stale: _s, ...reply } = await this.executeDelegate(actor, request, { fromRpc: true });
+					return reply;
+				}
+			}
+		} catch (error) {
+			return { ok: false, text: `请求未完成：${(error as Error).message}` };
+		}
 	}
 
 	async replyToManager(actor: MemberIdentity, text: string): Promise<void> {

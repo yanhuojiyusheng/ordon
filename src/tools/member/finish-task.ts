@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	taskId: Type.String({ description: "要验收结单的任务编号（仅限你自己 create_task 派出的任务）" }),
@@ -16,7 +16,7 @@ const parameters = Type.Object({
 	),
 });
 
-export function createMemberFinishTaskTool(generation: number, emit: EmitMemberEvent) {
+export function createMemberFinishTaskTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "finish_task",
 		label: "Finish Task",
@@ -34,20 +34,23 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 			if (!taskId) return refused("finish_task 的 taskId 不能为空");
 			const requestId = nextRequestId("finish_task");
 			const outcome = params.outcome === "cancelled" ? "cancelled" : "done";
-			if (!emit({
-				kind: "finish_task",
-				requestId,
-				generation,
-				taskId,
-				outcome,
-				...(params.summary?.trim() ? { summary: params.summary.trim() } : {}),
-			})) {
-				return refused("前台没接住这条 finish_task（连接已断），等它回来再试。");
-			}
-			return {
-				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：结单任务 ${taskId}（${outcome}）。结果会发回你的会话。` }],
-				details: { status: "submitted", requestId, target: taskId },
-			};
+			return dispatchMemberRequest(
+				{
+					kind: "finish_task",
+					requestId,
+					generation,
+					taskId,
+					outcome,
+					...(params.summary?.trim() ? { summary: params.summary.trim() } : {}),
+				},
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条 finish_task（连接已断），等它回来再试。",
+					submittedText: `已提交给前台（请求 ${requestId}）：结单任务 ${taskId}（${outcome}）。结果会发回你的会话。`,
+					submittedDetails: { target: taskId },
+				},
+			);
 		},
 	});
 }

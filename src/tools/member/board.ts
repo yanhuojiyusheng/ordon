@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	content: Type.Optional(
@@ -15,7 +15,12 @@ const parameters = Type.Object({
 	),
 });
 
-export function createMemberBoardTool(generation: number, department: string | undefined, emit: EmitMemberEvent) {
+export function createMemberBoardTool(
+	generation: number,
+	department: string | undefined,
+	emit: EmitMemberEvent,
+	callHost?: CallHostRpc,
+) {
 	const deptLabel = department ? `「${department}」部门` : "本部门";
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "board",
@@ -35,23 +40,24 @@ export function createMemberBoardTool(generation: number, department: string | u
 				return refused(`只能修改${deptLabel}看板，不能改写「${targetDept}」的看板；传 department 仅用于只读查看直属子部门看板。`);
 			}
 			const requestId = nextRequestId("board");
-			if (
-				!emit({
+			const actionLabel = params.content !== undefined ? "写入" : "读取";
+			const scopeLabel = targetDept || department || "本部门";
+			return dispatchMemberRequest(
+				{
 					kind: "board",
 					requestId,
 					generation,
 					...(params.content !== undefined ? { content: params.content } : {}),
 					...(targetDept ? { department: targetDept } : {}),
-				})
-			) {
-				return refused("前台没接住这条 board 请求（连接已断），等它回来再试。");
-			}
-			const actionLabel = params.content !== undefined ? "写入" : "读取";
-			const scopeLabel = targetDept || department || "本部门";
-			return {
-				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：${actionLabel}「${scopeLabel}」看板。结果会发回你的会话。` }],
-				details: { status: "submitted", requestId, target: scopeLabel },
-			};
+				},
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条 board 请求（连接已断），等它回来再试。",
+					submittedText: `已提交给前台（请求 ${requestId}）：${actionLabel}「${scopeLabel}」看板。结果会发回你的会话。`,
+					submittedDetails: { target: scopeLabel },
+				},
+			);
 		},
 	});
 }

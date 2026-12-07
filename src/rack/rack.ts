@@ -67,6 +67,8 @@ import {
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
 	type MemberContextBlock,
+	type MemberRpcPayload,
+	type MemberRpcReply,
 	resolveStewardRoot,
 	sliceInflightAnswers,
 	type SlicedPromptAnswer,
@@ -153,6 +155,59 @@ const memberContexts = new Map<string, FreshBlock | null>();
 const memberLive = new LiveContext({ maxTrackedSessions: 128 });
 let closingSessions: Promise<void> | undefined;
 let inputClosed = false;
+
+interface PendingHostRpc {
+	name: string;
+	generation: number;
+	resolve: (reply: MemberRpcReply) => void;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+const MEMBER_RPC_TIMEOUT_MS = 30_000;
+const pendingHostRpcs = new Map<string, PendingHostRpc>();
+let hostRpcSeq = 0;
+
+function cancelPendingHostRpcs(filter?: (item: PendingHostRpc) => boolean, reason = "前台连接已关闭或会话已中止"): void {
+	for (const [rpcId, item] of pendingHostRpcs) {
+		if (filter && !filter(item)) continue;
+		clearTimeout(item.timer);
+		pendingHostRpcs.delete(rpcId);
+		item.resolve({ ok: false, text: reason });
+	}
+}
+
+function callHostRpc(name: string, generation: number, request: MemberRpcPayload): Promise<MemberRpcReply> {
+	if (inputClosed || closingSessions) {
+		return Promise.resolve({ ok: false, text: "前台连接已断开，请求未执行。" });
+	}
+	const rpcId = `mrpc-${++hostRpcSeq}`;
+	return new Promise<MemberRpcReply>((resolve) => {
+		const timer = setTimeout(() => {
+			pendingHostRpcs.delete(rpcId);
+			resolve({ ok: false, text: `等待前台响应超时（>${Math.round(MEMBER_RPC_TIMEOUT_MS / 1000)}s），请稍后核对状态再试。` });
+		}, MEMBER_RPC_TIMEOUT_MS);
+		pendingHostRpcs.set(rpcId, { name, generation, resolve, timer });
+		if (!send({ type: "member_rpc", rpcId, name, request })) {
+			clearTimeout(timer);
+			pendingHostRpcs.delete(rpcId);
+			resolve({ ok: false, text: "前台没接住这条请求（连接已断），等它回来再试。" });
+		}
+	}).then((reply) => {
+		const entry = sessions.get(name);
+		if (entry && entry.generation === generation) {
+			if (
+				(reply.ok &&
+					(request.kind === "talk" ||
+						request.kind === "rework_task" ||
+						(request.kind === "delegate" && Boolean(request.task)))) ||
+				reply.details?.status === "pending"
+			) {
+				entry.awaitingReply = true;
+			}
+		}
+		return reply;
+	});
+}
 
 function normalizeContextBlock(raw: unknown): FreshBlock | null {
 	if (!raw || typeof raw !== "object") return null;
@@ -863,6 +918,7 @@ async function openMemberSession(
 					: [],
 			),
 		parentDepartment,
+		(request) => callHostRpc(name, generation, request),
 	);
 
 	const { session } = await createAgentSession({
@@ -1082,6 +1138,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	entry.stopVersion = (entry.stopVersion ?? 0) + 1;
 	const wasWaiting = Boolean(entry.wait);
 	cancelWait(entry);
+	cancelPendingHostRpcs((item) => item.name === entry.name, "会话已中止");
 	entry.pendingSteers.clear();
 	entry.drainingSteer = false;
 	const cancelledIds = [...entry.inflight.keys()];
@@ -1152,6 +1209,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 
 function closeSessions(): Promise<void> {
 	closingSessions ??= Promise.resolve().then(async () => {
+		cancelPendingHostRpcs(undefined, "rack 正在退出");
 		await Promise.allSettled([...sessions.values()].map((entry) => entry.stopping ? entry.session.abort() : abortMember(entry)));
 		await Promise.allSettled(sessionChanges.values());
 		for (const entry of sessions.values()) {
@@ -1180,6 +1238,22 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 	const id = typeof cmd.id === "string" ? cmd.id : undefined;
 	const type = String(cmd.type ?? "");
 	try {
+		if (type === "member_rpc_reply") {
+			const rpcId = typeof cmd.rpcId === "string" ? cmd.rpcId : "";
+			const pending = rpcId ? pendingHostRpcs.get(rpcId) : undefined;
+			if (pending) {
+				clearTimeout(pending.timer);
+				pendingHostRpcs.delete(rpcId);
+				pending.resolve({
+					ok: cmd.ok === true,
+					text: typeof cmd.text === "string" ? cmd.text : "",
+					...(cmd.details && typeof cmd.details === "object"
+						? { details: cmd.details as Record<string, unknown> }
+						: {}),
+				});
+			}
+			return;
+		}
 		if (closingSessions && type !== "shutdown") throw new Error("rack 正在退出");
 		switch (type) {
 			case "hello":
@@ -1514,5 +1588,6 @@ process.on("unhandledRejection", (reason) => {
 
 process.stdin.on("end", () => {
 	inputClosed = true;
+	cancelPendingHostRpcs(undefined, "前台输入管道已关闭");
 	void closeSessions().then(() => process.exit(0), () => process.exit(1));
 });

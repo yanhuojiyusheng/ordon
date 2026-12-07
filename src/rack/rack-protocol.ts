@@ -172,7 +172,9 @@ export type RackCommand =
 	| { id: string; type: "compact"; name: string; instructions?: string }
 	| { id: string; type: "status"; name: string }
 	| { id: string; type: "dispose"; name: string }
-	| { id: string; type: "shutdown" };
+	| { id: string; type: "shutdown" }
+	/** 前台对成员同步 RPC 请求的单向响应帧（无外层 command id）。 */
+	| { type: "member_rpc_reply"; rpcId: string; ok: boolean; text: string; details?: Record<string, unknown> };
 
 /** rack 回给前台的应答。 */
 export interface RackReply {
@@ -315,10 +317,24 @@ export function isRackEvent(value: unknown): value is RackEvent {
 	return typeof kind === "string" && RACK_EVENT_KINDS.has(kind);
 }
 
+/** 成员侧支持同步请求-响应 RPC 的管理工具载荷联合。 */
+export type MemberRpcPayload = Extract<
+	RackEvent,
+	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" }
+>;
+
+/** 前台同步执行成员 RPC 后的返回载荷。 */
+export interface MemberRpcReply {
+	ok: boolean;
+	text: string;
+	details?: Record<string, unknown>;
+}
+
 /** rack 推送的帧。 */
 export type RackFrame =
 	| RackReply
 	| { type: "event"; name: string; event: RackEvent }
+	| { type: "member_rpc"; rpcId: string; name: string; request: MemberRpcPayload }
 	| { type: "fatal"; error: string };
 
 /**

@@ -1,13 +1,13 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	target: Type.String({ minLength: 1, description: "[必填] 成员名或代号（本部门直属成员、直属子部门部长或同父级兄弟部长）" }),
 	text: Type.String({ minLength: 1, description: "[必填] 交接笔记正文（markdown，带署名追加）" }),
 });
 
-export function createNoteTool(generation: number, emit: EmitMemberEvent) {
+export function createNoteTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "note",
 		label: "Note",
@@ -16,13 +16,16 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent) {
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("note");
-			if (!emit({ kind: "note", requestId, generation, target: params.target, text: params.text })) {
-				return refused("前台没接住这条笔记（连接已断），等它回来再试。");
-			}
-			return {
-				content: [{ type: "text" as const, text: `笔记请求已提交（请求 ${requestId}）。前台会把处理结果发回你的会话。` }],
-				details: { status: "submitted", requestId, target: params.target },
-			};
+			return dispatchMemberRequest(
+				{ kind: "note", requestId, generation, target: params.target, text: params.text },
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条笔记（连接已断），等它回来再试。",
+					submittedText: `笔记请求已提交（请求 ${requestId}）。前台会把处理结果发回你的会话。`,
+					submittedDetails: { target: params.target },
+				},
+			);
 		},
 	});
 }

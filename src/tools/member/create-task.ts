@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	target: Type.String({ description: "[必填] 接收人（name 或 codename）：仅限本部门直属成员、直属子部门部长或同父级兄弟部长" }),
@@ -35,7 +35,7 @@ const parameters = Type.Object({
 	),
 });
 
-export function createMemberCreateTaskTool(generation: number, emit: EmitMemberEvent) {
+export function createMemberCreateTaskTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "create_task",
 		label: "Create Task",
@@ -50,27 +50,30 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("create_task");
-			if (!emit({
-				kind: "delegate",
-				requestId,
-				generation,
-				target: params.target,
-				task: params.goal,
-				goal: params.goal,
-				...(params.title !== undefined ? { title: params.title } : {}),
-				...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
-				...(params.files ? { files: params.files } : {}),
-				...(params.context ? { context: params.context } : {}),
-				...(params.boundaries ? { boundaries: params.boundaries } : {}),
-				...(params.verify ? { verify: params.verify } : {}),
-				...(params.isolate ? { isolate: true } : {}),
-			})) {
-				return refused("前台没接住这条 create_task（连接已断），等它回来再试。");
-			}
-			return {
-				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：为 ${params.target} 创建任务。受理结果与 taskId 会发回你的会话。` }],
-				details: { status: "submitted", requestId, target: params.target },
-			};
+			return dispatchMemberRequest(
+				{
+					kind: "delegate",
+					requestId,
+					generation,
+					target: params.target,
+					task: params.goal,
+					goal: params.goal,
+					...(params.title !== undefined ? { title: params.title } : {}),
+					...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
+					...(params.files ? { files: params.files } : {}),
+					...(params.context ? { context: params.context } : {}),
+					...(params.boundaries ? { boundaries: params.boundaries } : {}),
+					...(params.verify ? { verify: params.verify } : {}),
+					...(params.isolate ? { isolate: true } : {}),
+				},
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条 create_task（连接已断），等它回来再试。",
+					submittedText: `已提交给前台（请求 ${requestId}）：为 ${params.target} 创建任务。受理结果与 taskId 会发回你的会话。`,
+					submittedDetails: { target: params.target },
+				},
+			);
 		},
 	});
 }

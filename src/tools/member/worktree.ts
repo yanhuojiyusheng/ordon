@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	action: Type.Union(
@@ -21,7 +21,7 @@ const parameters = Type.Object({
 	taskId: Type.Optional(Type.String({ description: "目标任务或子部门主分支编号 taskId（show / merge / drop 必填；init / sync 留空作用于本部门主分支）" })),
 });
 
-export function createMemberWorktreeTool(generation: number, emit: EmitMemberEvent) {
+export function createMemberWorktreeTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "worktree",
 		label: "Worktree",
@@ -42,23 +42,26 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 				return refused(`worktree ${action} 需要传入 taskId（可先用 action: "list" 查看本部门列表）`);
 			}
 			const requestId = nextRequestId("worktree");
-			if (!emit({
-				kind: "worktree",
-				requestId,
-				generation,
-				action,
-				...(taskId ? { taskId } : {}),
-			})) {
-				return refused("前台没接住这条 worktree 请求（连接已断），等它回来再试。");
-			}
 			const targetLabel = taskId ?? action;
 			const initNote = action === "init"
 				? "目录切换要等你结束本轮后才生效：请先结束本轮，收到「已切入部门工作树」回执后再改文件；之后每次接活都会自动驻留部门工作树，无需再 init。"
 				: "结果会发回你的会话。";
-			return {
-				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：worktree ${action}${taskId ? ` (${taskId})` : ""}。${initNote}` }],
-				details: { status: "submitted", requestId, target: targetLabel },
-			};
+			return dispatchMemberRequest(
+				{
+					kind: "worktree",
+					requestId,
+					generation,
+					action,
+					...(taskId ? { taskId } : {}),
+				},
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条 worktree 请求（连接已断），等它回来再试。",
+					submittedText: `已提交给前台（请求 ${requestId}）：worktree ${action}${taskId ? ` (${taskId})` : ""}。${initNote}`,
+					submittedDetails: { target: targetLabel },
+				},
+			);
 		},
 	});
 }

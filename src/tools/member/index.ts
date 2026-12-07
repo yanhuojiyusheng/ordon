@@ -9,7 +9,7 @@ import { createHireTool } from "./hire.ts";
 import { createNoteTool } from "./note.ts";
 import { createMemberPlanTool, type MemberActiveTaskRef } from "./plan.ts";
 import { createReportTool } from "./report.ts";
-import type { EmitMemberEvent } from "./request.ts";
+import type { CallHostRpc, EmitMemberEvent } from "./request.ts";
 import { createMemberReworkTaskTool } from "./rework-task.ts";
 import { createTalkTool } from "./talk.ts";
 import { createMemberUpdateTaskTool } from "./update-task.ts";
@@ -25,21 +25,22 @@ export function createMemberTools(
 	readTasks: (taskId?: string) => string = () => "暂时无未结单任务。",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
+	callHost?: CallHostRpc,
 ) {
 	return [
-		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit)] : []),
-		...(tools.includes("update_task") ? [createMemberUpdateTaskTool(generation, emit)] : []),
-		...(tools.includes("rework_task") ? [createMemberReworkTaskTool(generation, emit)] : []),
+		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit, callHost)] : []),
+		...(tools.includes("update_task") ? [createMemberUpdateTaskTool(generation, emit, callHost)] : []),
+		...(tools.includes("rework_task") ? [createMemberReworkTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
-		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit)] : []),
+		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("plan") ? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role)] : []),
-		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit)] : []),
-		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit)] : []),
-		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit)] : []),
-		...(tools.includes("hire") ? [createHireTool(generation, emit)] : []),
-		...(tools.includes("fire") ? [createFireTool(generation, emit)] : []),
-		...(tools.includes("note") ? [createNoteTool(generation, emit)] : []),
-		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit)] : []),
+		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit, callHost)] : []),
+		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit, callHost)] : []),
+		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit, callHost)] : []),
+		...(tools.includes("hire") ? [createHireTool(generation, emit, callHost)] : []),
+		...(tools.includes("fire") ? [createFireTool(generation, emit, callHost)] : []),
+		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),
+		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit, callHost)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
 		...(tools.includes("report") ? [createReportTool(generation, role, department, emit, parentDepartment, listOwnOpenTasks)] : []),
 	];

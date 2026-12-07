@@ -1,7 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.ts";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	target: Type.String({ minLength: 1, description: "[必填] 接收人（name、codename，或在允许时填 \"boss\"）" }),
@@ -56,10 +56,12 @@ export function createTalkTool(
 	generation: number,
 	role: string | undefined,
 	departmentOrEmit: string | undefined | EmitMemberEvent,
-	maybeEmit?: EmitMemberEvent,
+	maybeEmit?: EmitMemberEvent | CallHostRpc,
+	maybeCallHost?: CallHostRpc,
 ) {
 	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
-	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : maybeEmit!;
+	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : (maybeEmit as EmitMemberEvent);
+	const callHost = typeof departmentOrEmit === "function" ? (maybeEmit as CallHostRpc | undefined) : maybeCallHost;
 	const docs = talkDocsFor(role, department);
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "talk",
@@ -77,20 +79,23 @@ export function createTalkTool(
 			const text = checked.text;
 			const taskId = params.taskId?.trim() || undefined;
 			const requestId = nextRequestId("talk");
-			if (!emit({
-				kind: "talk",
-				requestId,
-				generation,
-				target,
-				text,
-				...(taskId ? { taskId } : {}),
-			})) {
-				return refused("前台没接住这条 talk（连接已断），等它回来再试。");
-			}
-			return {
-				content: [{ type: "text", text: `已提交消息给 ${target}（请求 ${requestId}）。` }],
-				details: { status: "submitted", requestId, target },
-			};
+			return dispatchMemberRequest(
+				{
+					kind: "talk",
+					requestId,
+					generation,
+					target,
+					text,
+					...(taskId ? { taskId } : {}),
+				},
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条 talk（连接已断），等它回来再试。",
+					submittedText: `已提交消息给 ${target}（请求 ${requestId}）。`,
+					submittedDetails: { target },
+				},
+			);
 		},
 	});
 }

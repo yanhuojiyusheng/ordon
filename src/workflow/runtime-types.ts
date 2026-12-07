@@ -36,6 +36,7 @@ export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
 export type BoardEvent = Extract<RackEvent, { kind: "board" }>;
 export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
+export type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
 export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
 export type MemberIdentity = Pick<Member, "name" | "generation">;
@@ -271,7 +272,7 @@ export interface RuntimeHost {
 	hire(
 		inputs: HireInput[],
 		applicant?: { name: string; generation: number; department: string },
-		options?: { notifyDirectSpan?: boolean },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
 	): Promise<HireResult>;
 	fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }>;
 	createDepartment(
@@ -385,4 +386,6 @@ export interface RuntimeHost {
 	markTalkDeliveryInFlight(target: string, active: boolean): void;
 	/** 检查当前等待图中的死锁环与孤立空等，并即时唤醒打破；`justWoken` 里的节点刚被唤醒，跳过防重发。 */
 	checkWaitStalls(justWoken?: ReadonlySet<string>): void;
+	/** 向部门部长会话投递单条系统回执（用于异步审批拍板或兼容旧单向事件路径）。 */
+	replyToManager(actor: MemberIdentity, text: string): Promise<void>;
 }

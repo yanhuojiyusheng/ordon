@@ -895,7 +895,7 @@ export class RosterController {
 	async hire(
 		inputs: HireInput[],
 		applicant?: HireApplicant,
-		options?: { notifyDirectSpan?: boolean },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
 	): Promise<HireResult> {
 		let staged: HireResult | HireRequest;
 		try {
@@ -905,13 +905,24 @@ export class RosterController {
 		}
 		if ("ok" in staged) return this.publishHireResult(staged, applicant, options);
 		this.host.onChange();
-		return (await this.reviewHireApproval(staged.id, options)) ?? {
+		const pendingResult: HireResult = {
 			ok: false,
 			status: "pending",
 			requestId: staged.id,
-			message: `雇佣申请已提交，等用户批准。申请保存在 ${this.host.paths.approval}，可用 /steward status 重新打开审批框。`,
+			message: `雇佣申请已提交，等用户批准（申请 ID ${staged.id}）。申请保存在 ${this.host.paths.approval}，可用 /steward status 重新打开审批框；用户拍板后结果会发回你的会话。`,
 			members: [],
 		};
+		if (options?.nonBlockingApproval) {
+			void this.reviewHireApproval(staged.id, options)
+				.then((decided) => {
+					if (decided && applicant) {
+						void this.host.replyToManager(applicant, decided.message);
+					}
+				})
+				.catch(() => {});
+			return pendingResult;
+		}
+		return (await this.reviewHireApproval(staged.id, options)) ?? pendingResult;
 	}
 
 	private resolveCloneSource(rawCloneFrom: string | undefined, applicant?: HireApplicant): string | undefined {

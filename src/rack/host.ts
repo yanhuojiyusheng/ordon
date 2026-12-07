@@ -4,7 +4,13 @@ import { join } from "node:path";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
 import type { ThinkingLevel } from "./model-spec.js";
-import { isRackEvent, type MemberContextBlock, type RackEvent } from "./rack-protocol.js";
+import {
+	isRackEvent,
+	type MemberContextBlock,
+	type MemberRpcPayload,
+	type MemberRpcReply,
+	type RackEvent,
+} from "./rack-protocol.js";
 
 export { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets };
 
@@ -331,6 +337,32 @@ export class RackProcess {
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
 		this.listeners.push(listener);
+	}
+
+	private rpcHandler?: (session: string, request: MemberRpcPayload) => Promise<MemberRpcReply>;
+
+	/** 注册成员侧同步 RPC 处理器（rack → host → rack 双向配对）。 */
+	onMemberRpc(handler: (session: string, request: MemberRpcPayload) => Promise<MemberRpcReply>): void {
+		this.rpcHandler = handler;
+	}
+
+	replyMemberRpc(rpcId: string, reply: MemberRpcReply): boolean {
+		const stdin = this.child?.stdin;
+		if (!this.isUp || !stdin) return false;
+		try {
+			stdin.write(
+				`${JSON.stringify({
+					type: "member_rpc_reply",
+					rpcId,
+					ok: reply.ok,
+					text: reply.text,
+					...(reply.details ? { details: reply.details } : {}),
+				})}\n`,
+			);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	/** 订阅「成员重新上线」（重拉后重放 spawn 成功）。 */
@@ -801,6 +833,25 @@ export class RackProcess {
 			for (const listener of this.listeners) listener(session, frame.event);
 			return;
 		}
+		if (frame.type === "member_rpc") {
+			const rpcId = typeof frame.rpcId === "string" ? frame.rpcId : "";
+			const session = String(frame.name ?? "");
+			if (!rpcId || !session || !isRackEvent(frame.request)) return;
+			const request = frame.request as MemberRpcPayload;
+			const handler = this.rpcHandler;
+			if (!handler) {
+				this.replyMemberRpc(rpcId, { ok: false, text: "前台尚未注册成员 RPC 处理器" });
+				return;
+			}
+			void handler(session, request)
+				.then((reply) => {
+					this.replyMemberRpc(rpcId, reply);
+				})
+				.catch((error) => {
+					this.replyMemberRpc(rpcId, { ok: false, text: `请求执行异常：${(error as Error).message}` });
+				});
+			return;
+		}
 		if (frame.type === "fatal") {
 			this.failAll(String(frame.error));
 		}
@@ -1182,6 +1233,13 @@ export class RackPool implements Host {
 		this.eventHandlers.push(handler);
 	}
 
+	private memberRpcHandler?: (member: string, request: MemberRpcPayload) => Promise<MemberRpcReply>;
+
+	/** 注册成员侧同步管理/工作树/看板 RPC 处理器。 */
+	onMemberRpc(handler: (member: string, request: MemberRpcPayload) => Promise<MemberRpcReply>): void {
+		this.memberRpcHandler = handler;
+	}
+
 	/** 订阅成员恢复（重拉后重新 spawn 成功）。 */
 	onMemberRecovered(handler: (member: string) => void): void {
 		this.recoverHandlers.push(handler);
@@ -1220,6 +1278,14 @@ export class RackPool implements Host {
 			this.options.readonlySandbox ?? true,
 			{ rackSize: this.options.rackSize },
 		);
+		rack.onMemberRpc((session, request) => {
+			for (const waiter of this.promptWaiters.values()) {
+				if (waiter.rack === name && waiter.member === session) waiter.touch();
+			}
+			return this.memberRpcHandler
+				? this.memberRpcHandler(session, request)
+				: Promise.resolve({ ok: false, text: "前台尚未注册成员 RPC 处理器" });
+		});
 		rack.onEvent((session, event) => {
 			if (event.kind === "agent_start") {
 				this.memberToolState.delete(session);

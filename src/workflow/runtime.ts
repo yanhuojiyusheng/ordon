@@ -9,7 +9,7 @@ import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
-import { waitSkippedNotice, type MemberContextBlock } from "../rack/rack-protocol.js";
+import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
 import { alignDepartments, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
@@ -53,6 +53,7 @@ import {
 	type HireInput,
 	type HireResult,
 	type MemberIdentity,
+	type NoteEvent,
 	type PauseResult,
 	type QueuedTask,
 	type ReloadTask,
@@ -326,6 +327,7 @@ export class StewardRuntime {
 		this.tasks.loadAssignedTasks();
 		this.loadPauseState();
 		this.hydratePersistedBossBuffer();
+		this.pool.onMemberRpc((member, request) => this.handleMemberRpc(member, request));
 	}
 
 	private createHostBridge(): RuntimeHost {
@@ -473,6 +475,7 @@ export class StewardRuntime {
 			noteAwaitingReply: (from, target) => rt.noteAwaitingReply(from, target),
 			markTalkDeliveryInFlight: (target, active) => rt.markTalkDeliveryInFlight(target, active),
 			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
+			replyToManager: (actor, text) => rt.delivery.replyToManager(actor, text),
 		};
 	}
 
@@ -559,39 +562,8 @@ export class StewardRuntime {
 				} else if (event.kind === "delegate") {
 					void this.handleDelegate(actor, event);
 				} else {
-					const verdict = authorize(this.team, { from: actor.name, action: "note", target: event.target });
-					const target = verdict.ok ? locate(this.team, event.target) : undefined;
-					let result = verdict.reason ?? "note refused";
-					if (target && typeof event.text !== "string") {
-						result = "笔记内容必须是字符串";
-					} else if (target && !hasVisibleText(event.text)) {
-						// 纯空白或只剩零宽字符的笔记落盘后只会剩一行署名，等于白记一条却回执「已记下」；
-						// 判据与文案同 writeNotes()。
-						result = "笔记内容不能为空";
-					} else if (target) {
-						try {
-							// 与 writeNotes 共用 notesLockName 那把路径锁：成员 note 事件和 boss 整份覆盖不会互相吃掉。
-							appendBoundedNote(
-								notesFile(this.paths, target.name),
-								`${event.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
-								undefined,
-								this.paths.locks,
-							);
-							this.emitViz({
-								kind: "message",
-								from: sender.name,
-								fromLabel: sender.codename,
-								to: target.name,
-								toLabel: target.codename,
-								messageKind: "note",
-								summary: event.text,
-							});
-							result = `笔记已记下，会随下一次给 ${target.name} 的活带过去。`;
-						} catch (error) {
-							result = `笔记无法保存：${(error as Error).message}`;
-						}
-					}
-					void this.delivery.replyToManager(actor, result);
+					const out = this.executeMemberNote(actor, event);
+					void this.delivery.replyToManager(actor, out.text);
 				}
 				return;
 			}
@@ -1513,7 +1485,7 @@ export class StewardRuntime {
 	hire(
 		inputs: HireInput[],
 		applicant?: HireApplicant,
-		options?: { notifyDirectSpan?: boolean },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
 	): Promise<HireResult> {
 		return this.roster.hire(inputs, applicant, options);
 	}
@@ -1913,6 +1885,67 @@ export class StewardRuntime {
 		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
 	): void {
 		this.delivery.deliverReceipt(route, text, meta);
+	}
+
+	private executeMemberNote(actor: MemberIdentity, event: NoteEvent): MemberRpcReply {
+		const sender = this.reload().members[actor.name];
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "成员会话已失效或代次已过期" };
+		}
+		const verdict = authorize(this.team, { from: actor.name, action: "note", target: event.target });
+		const target = verdict.ok ? locate(this.team, event.target) : undefined;
+		if (!target) {
+			return { ok: false, text: verdict.reason ?? "note refused" };
+		}
+		if (typeof event.text !== "string") {
+			return { ok: false, text: "笔记内容必须是字符串" };
+		}
+		if (!hasVisibleText(event.text)) {
+			// 纯空白或只剩零宽字符的笔记落盘后只会剩一行署名，等于白记一条却回执「已记下」；
+			// 判据与文案同 writeNotes()。
+			return { ok: false, text: "笔记内容不能为空" };
+		}
+		try {
+			// 与 writeNotes 共用 notesLockName 那把路径锁：成员 note 事件和 boss 整份覆盖不会互相吃掉。
+			const path = notesFile(this.paths, target.name);
+			appendBoundedNote(
+				path,
+				`${event.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
+				undefined,
+				this.paths.locks,
+			);
+			this.emitViz({
+				kind: "message",
+				from: sender.name,
+				fromLabel: sender.codename,
+				to: target.name,
+				toLabel: target.codename,
+				messageKind: "note",
+				summary: event.text,
+			});
+			return {
+				ok: true,
+				text: `笔记已记下，会随下一次给 ${target.name} 的活带过去。`,
+				details: { target: target.name, path },
+			};
+		} catch (error) {
+			return { ok: false, text: `笔记无法保存：${(error as Error).message}` };
+		}
+	}
+
+	async handleMemberRpc(member: string, request: MemberRpcPayload): Promise<MemberRpcReply> {
+		if (this.stopped || this.closing) {
+			return { ok: false, text: "steward 已关闭" };
+		}
+		const sender = this.reload().members[member];
+		if (!sender || (request.generation !== undefined && request.generation !== (sender.generation ?? 1))) {
+			return { ok: false, text: "成员会话已失效或代次已过期" };
+		}
+		const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
+		if (request.kind === "note") {
+			return this.executeMemberNote(actor, request);
+		}
+		return this.delivery.handleMemberRpc(actor, request);
 	}
 
 	private handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {

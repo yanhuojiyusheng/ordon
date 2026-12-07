@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
@@ -20,7 +20,7 @@ const parameters = Type.Object({
 	),
 });
 
-export function createMemberDeptTool(generation: number, emit: EmitMemberEvent) {
+export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "dept",
 		label: "Dept",
@@ -52,23 +52,26 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent) 
 				return refused("dept dissolve 需要传入要解散的直属空子部门名 department");
 			}
 			const requestId = nextRequestId("dept");
-			if (!emit({
-				kind: "dept",
-				requestId,
-				generation,
-				action,
-				...(name ? { name } : {}),
-				...(department ? { department } : {}),
-				...(manager ? { manager } : {}),
-				...(members?.length ? { members } : {}),
-			})) {
-				return refused("前台没接住这条 dept 请求（连接已断），等它回来再试。");
-			}
 			const targetLabel = name || department || action;
-			return {
-				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：dept ${action} (${targetLabel})。结果会发回你的会话。` }],
-				details: { status: "submitted", requestId, target: targetLabel },
-			};
+			return dispatchMemberRequest(
+				{
+					kind: "dept",
+					requestId,
+					generation,
+					action,
+					...(name ? { name } : {}),
+					...(department ? { department } : {}),
+					...(manager ? { manager } : {}),
+					...(members?.length ? { members } : {}),
+				},
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条 dept 请求（连接已断），等它回来再试。",
+					submittedText: `已提交给前台（请求 ${requestId}）：dept ${action} (${targetLabel})。结果会发回你的会话。`,
+					submittedDetails: { target: targetLabel },
+				},
+			);
 		},
 	});
 }

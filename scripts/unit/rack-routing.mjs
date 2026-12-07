@@ -718,3 +718,46 @@ await check("P1 回归：异会话跨进程返工触发 ownershipOfRow 拒绝、
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("rack-routing：RackProcess 双向处理 member_rpc 帧并通过 stdin 回写 member_rpc_reply", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-mrpc-"));
+	markManagedTempDir(dir);
+	const rack = new RackProcess("rack-mrpc", dir);
+	try {
+		await rack.send({ type: "hello" }, 8000);
+		const written = [];
+		const origWrite = rack.child.stdin.write.bind(rack.child.stdin);
+		rack.child.stdin.write = (chunk, ...rest) => {
+			written.push(String(chunk));
+			return origWrite(chunk, ...rest);
+		};
+		rack.onMemberRpc(async (session, request) => ({
+			ok: true,
+			text: `handled:${session}:${request.kind}`,
+			details: { taskId: "t-rpc-ok" },
+		}));
+		rack.handleLine(
+			JSON.stringify({
+				type: "member_rpc",
+				rpcId: "mrpc-42",
+				name: "m1",
+				request: { kind: "board", requestId: "board-1", generation: 1 },
+			}),
+		);
+		assert(
+			await until(() => written.some((line) => line.includes('"member_rpc_reply"')), 2000),
+			`RackProcess 应向子进程 stdin 回写 member_rpc_reply：${JSON.stringify(written)}`,
+		);
+		const replyFrame = JSON.parse(written.find((line) => line.includes('"member_rpc_reply"')).trim());
+		assert(
+			replyFrame.rpcId === "mrpc-42" &&
+				replyFrame.ok === true &&
+				replyFrame.text === "handled:m1:board" &&
+				replyFrame.details?.taskId === "t-rpc-ok",
+			`回写帧内容必须完整匹配：${JSON.stringify(replyFrame)}`,
+		);
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

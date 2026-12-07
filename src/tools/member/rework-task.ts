@@ -1,7 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { REWORK_MAX_CHARS, validateReworkText } from "../../rack/rack-protocol.ts";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[必填] 要打回返工的任务编号（仅限你自己派出的任务）" }),
@@ -12,7 +12,7 @@ const parameters = Type.Object({
 	}),
 });
 
-export function createMemberReworkTaskTool(generation: number, emit: EmitMemberEvent) {
+export function createMemberReworkTaskTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "rework_task",
 		label: "Rework Task",
@@ -30,13 +30,16 @@ export function createMemberReworkTaskTool(generation: number, emit: EmitMemberE
 			const checked = validateReworkText(params.text);
 			if (!checked.ok) return refused(checked.message);
 			const requestId = nextRequestId("rework_task");
-			if (!emit({ kind: "rework_task", requestId, generation, taskId, text: checked.text })) {
-				return refused("前台没接住这条 rework_task（连接已断），等它回来再试。");
-			}
-			return {
-				content: [{ type: "text", text: `已提交给前台（请求 ${requestId}）：打回任务 ${taskId} 返工。结果会发回你的会话。` }],
-				details: { status: "submitted", requestId, target: taskId },
-			};
+			return dispatchMemberRequest(
+				{ kind: "rework_task", requestId, generation, taskId, text: checked.text },
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条 rework_task（连接已断），等它回来再试。",
+					submittedText: `已提交给前台（请求 ${requestId}）：打回任务 ${taskId} 返工。结果会发回你的会话。`,
+					submittedDetails: { target: taskId },
+				},
+			);
 		},
 	});
 }

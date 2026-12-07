@@ -6042,3 +6042,137 @@ await check("rework_task 扩容至 1200 字并持久化 [最新返工要求] 至
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("成员管理工具同步 RPC：当轮返回真实 taskId/看板/diff/报错且零 [from steward] 唤醒，worktree init 与超阈值 hire 不死锁", async () => {
+	const { createMemberTools } = await load("tools/member/index.js");
+	const { toolsForRole } = await load("rack/rack-protocol.js");
+
+	const dir = initGitRepo("steward-member-sync-rpc-");
+	try {
+		buildSampleTeam(dir);
+		let resolveDialog;
+		const rt = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-member-sync-rpc",
+			deliverToBoss: () => {},
+			requestHireApproval: () =>
+				new Promise((resolve) => {
+					resolveDialog = resolve;
+				}),
+		});
+		const stewardWakeups = [];
+		rt.pool.insert = async (name, text) => {
+			if (text.startsWith("[from steward]")) stewardWakeups.push({ name, text });
+			return "";
+		};
+		rt.pool.say = async () => {};
+		rt.pool.abort = async () => {};
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.runTask = async () => ({ status: "done", text: "执行完毕" });
+		try {
+			const emittedFallback = [];
+			const toolList = createMemberTools(
+				toolsForRole("manager"),
+				1,
+				"manager",
+				"修复部",
+				(ev) => {
+					emittedFallback.push(ev);
+					return true;
+				},
+				() => {},
+				undefined,
+				() => [],
+				"",
+				(req) => rt.handleMemberRpc("m_fix", req),
+			);
+			const toolByName = new Map(toolList.map((t) => [t.name, t]));
+
+			// 1) board 写与读在当轮 tool_result 直接拿到真实看板正文，不落旧单向事件、不发 [from steward] 唤醒
+			const bWrite = await toolByName.get("board").execute("rpc-b1", { content: "# 修复部公约\n保持最小改动" });
+			assert(!bWrite.isError && bWrite.details?.status === "completed", `board 写入应同步完成：${JSON.stringify(bWrite)}`);
+			const bRead = await toolByName.get("board").execute("rpc-b2", {});
+			assert(
+				!bRead.isError && bRead.content[0].text.includes("保持最小改动"),
+				`board 读取应当轮直接返回看板内容：${JSON.stringify(bRead)}`,
+			);
+
+			// 2) worktree init 在运行中回合内同步建好部门分支并返回路径，不因等待自身 waitForIdle 死锁
+			const wtInit = await toolByName.get("worktree").execute("rpc-wt1", { action: "init" });
+			assert(
+				!wtInit.isError && wtInit.details?.status === "completed" && typeof wtInit.details?.branch === "string",
+				`worktree init 应同步返回新建部门主分支信息：${JSON.stringify(wtInit)}`,
+			);
+
+			// 3) 免审 hire 当轮毫秒级同步入册，紧接同轮 create_task 即可派活并直接拿到真实 taskId
+			const hireRes = await toolByName.get("hire").execute("rpc-h1", {
+				members: [{ name: "r_sync", codename: "阿核", role: "reviewer" }],
+			});
+			assert(!hireRes.isError && hireRes.details?.status === "completed" && rt.team.members.r_sync, `免审 hire 应当轮入册：${JSON.stringify(hireRes)}`);
+
+			const noteRes = await toolByName.get("note").execute("rpc-n1", { target: "r_sync", text: "关注锁边界" });
+			assert(!noteRes.isError && noteRes.details?.status === "completed", `note 应同步落盘：${JSON.stringify(noteRes)}`);
+
+			const createRes = await toolByName.get("create_task").execute("rpc-c1", {
+				target: "r_sync",
+				goal: "核查状态锁边界",
+			});
+			const createdTaskId = createRes.details?.taskId;
+			assert(
+				!createRes.isError && typeof createdTaskId === "string" && createdTaskId.startsWith("t-"),
+				`create_task 必须在当轮 tool_result 同步返回真实 taskId：${JSON.stringify(createRes)}`,
+			);
+			await rt.settlePending(3000);
+
+			// 4) 越权操作当轮直接返回 isError: true；合法 update_task / rework_task / finish_task / fire 全程零 [from steward] 唤醒
+			const badCreate = await toolByName.get("create_task").execute("rpc-c-bad", { target: "boss", goal: "反向派单" });
+			assert(badCreate.isError === true && badCreate.content[0].text.includes("拒绝"), `越权派单应当轮直接报错：${JSON.stringify(badCreate)}`);
+
+			const updRes = await toolByName.get("update_task").execute("rpc-u1", { taskId: createdTaskId, verify: "补充锁检查" });
+			assert(!updRes.isError && updRes.details?.status === "completed", `update_task 应同步返回：${JSON.stringify(updRes)}`);
+			await rt.settlePending(3000);
+
+			const finishRes = await toolByName.get("finish_task").execute("rpc-f1", { taskId: createdTaskId });
+			assert(!finishRes.isError && finishRes.details?.status === "completed", `finish_task 应同步结单：${JSON.stringify(finishRes)}`);
+
+			const fireRes = await toolByName.get("fire").execute("rpc-fire1", { names: ["r_sync"] });
+			assert(!fireRes.isError && !rt.team.members.r_sync, `fire 应同步暂离成员：${JSON.stringify(fireRes)}`);
+			assert(emittedFallback.length === 0, `注入 callHost 时不得再走旧单向 emit：${emittedFallback.length}`);
+			assert(stewardWakeups.length === 0, `同步 RPC 不得向部长会话注入冗余 [from steward] 唤醒：${JSON.stringify(stewardWakeups)}`);
+
+			// 5) 满 10 人且单批 >=30% 触发人工审批的 hire：立即返回 status="pending" 不卡死工具调用，用户拍板后再异步通知部长
+			// buildSampleTeam 已有 7 人：先免审补 2 人至 9 人（<10 人免审），再单批招 3 人（9+3=12>=10 且 3>=ceil(9*0.3)=3）触发人工审批
+			await rt.hire([
+				{ name: "extra1", codename: "甲一", role: "worker", department: "修复部" },
+				{ name: "extra2", codename: "甲二", role: "worker", department: "修复部" },
+			]);
+			assert(Object.keys(rt.team.members).length === 9, `前置：团队已达 9 人（实际 ${Object.keys(rt.team.members).length}）`);
+			const bigHire = await toolByName.get("hire").execute("rpc-h-big", {
+				members: [
+					{ name: "b1", codename: "乙一", role: "worker" },
+					{ name: "b2", codename: "乙二", role: "worker" },
+					{ name: "b3", codename: "乙三", role: "worker" },
+				],
+			});
+			assert(
+				!bigHire.isError && bigHire.details?.status === "pending" && typeof resolveDialog === "function",
+				`超阈值 hire 应立即返回 pending 而不阻塞等待弹窗：${JSON.stringify(bigHire)}`,
+			);
+			resolveDialog(true);
+			for (let i = 0; i < 30 && !rt.team.members.b1; i += 1) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			assert(
+				Boolean(rt.team.members.b1) && stewardWakeups.some((w) => w.name === "m_fix" && w.text.includes("乙一")),
+				`用户批准后应完成入册并向申请部长投递拍板通知：${JSON.stringify(stewardWakeups)}`,
+			);
+
+			await rt.stopAndWait();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -1,12 +1,12 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { nextRequestId, refused, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	names: Type.Array(Type.String(), { description: "要暂离（开除）的本部门普通成员名" }),
 });
 
-export function createFireTool(generation: number, emit: EmitMemberEvent) {
+export function createFireTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "fire",
 		label: "Fire",
@@ -15,13 +15,16 @@ export function createFireTool(generation: number, emit: EmitMemberEvent) {
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("fire");
-			if (!emit({ kind: "delegate", requestId, generation, target: "", task: "", fire: params.names })) {
-				return refused("前台没接住这条开除请求（连接已断），等它回来再试。");
-			}
-			return {
-				content: [{ type: "text" as const, text: `开除请求已上交给前台：${params.names.join("、")}（请求 ${requestId}）。处理结果会发回你的会话。` }],
-				details: { status: "submitted", requestId, names: params.names },
-			};
+			return dispatchMemberRequest(
+				{ kind: "delegate", requestId, generation, target: "", task: "", fire: params.names },
+				emit,
+				callHost,
+				{
+					disconnectedText: "前台没接住这条开除请求（连接已断），等它回来再试。",
+					submittedText: `开除请求已上交给前台：${params.names.join("、")}（请求 ${requestId}）。处理结果会发回你的会话。`,
+					submittedDetails: { names: params.names },
+				},
+			);
 		},
 	});
 }
