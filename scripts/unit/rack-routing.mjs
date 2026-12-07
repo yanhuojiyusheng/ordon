@@ -972,3 +972,69 @@ await check("rack-routing：成员 RPC 等待超时必须回 status:unknown + re
 	// 审批中沿用既有回执语义：details.requestId 是审批编号（reply.details 覆盖 fallback），不改它。
 	assert(pendingReply.details?.requestId === "appr-1", "审批中保持既有审批编号语义");
 });
+
+await check("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误判在途（release-dir 可放行）", async () => {
+	// 缺陷现场：`abortMember` 只在 await 之后才 `entry.busy = false`，abort 自身抛错（管道断、
+	// 会话已释放）就跳过复位，重连后向该成员投递会被当成「仍有在途任务」永远排队。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-abort-broken-"));
+	markManagedTempDir(dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	// 模型请求故意不回包：成员在派活后处于 busy，只有 abort 才能把它摘下来。
+	const server = createServer(async (request, response) => {
+		for await (const _chunk of request) {
+			// 读完请求后保持连接不回响应。
+		}
+		void response;
+	});
+	const workdir = join(dir, "wt-1");
+	mkdirSync(workdir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedAbortHook = process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [{ id: "hang", reasoning: false }],
+				},
+			},
+		}));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		// 注入 abort 失败：必须早于 ensureMember（子进程继承 spawn 时的环境）。
+		process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = "1";
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/hang", thinkingLevel: "low" });
+		await pool.setMemberDir("w1", workdir);
+		const rack = await pool.ensureMember("w1");
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "abort-broken-1" }, 10_000);
+		assert(ack.queued === true, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`);
+
+		let abortError;
+		try {
+			await rack.send({ type: "abort", name: "w1" }, 10_000);
+		} catch (error) {
+			abortError = error.message;
+		}
+		assert(abortError?.includes("模拟 abort 失败"), `abort 抛错必须原样回到宿主：${abortError}`);
+
+		// busy 必须已复位：否则 release-dir 会以「成员 w1 仍有在途任务或等待态」拒绝。
+		const rel = await pool.releaseMemberDir("w1", workdir);
+		assert(rel?.confirmed === true, `abort 失败后 busy 必须已复位、release-dir 应放行：${JSON.stringify(rel)}`);
+	} finally {
+		await pool.abort("w1").catch(() => undefined);
+		pool.shutdown();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedAbortHook === undefined) delete process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
+		else process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = savedAbortHook;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
