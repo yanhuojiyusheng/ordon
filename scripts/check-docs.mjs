@@ -239,7 +239,7 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(design.includes("pool.insert"), "DESIGN 要写清主管回执走 pool.insert（followUp 唤醒）");
 	// 并行写：隔离目录必须真的换到成员会话上（审计抓到过只改宿主 Map）。
 	const hostSrc = read("src/rack/host.ts");
-	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\)\)/.test(hostSrc), "host 要等 rack 确认 cwd 帧");
+	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\), [^)]*\)/.test(hostSrc), "host 要等 rack 确认 cwd 帧");
 	assert(/setMemberDir\(member: string, dir: string \| undefined, worktreeLock\?: string\): Promise<void>/.test(hostSrc), "setMemberDir 要返回 promise，并把 checkout 锁一并交给 rack");
 	assert(/await this\.(?:host\.)?pool\.setMemberDir\(target, isolation\.record\.path, isolation\.lockFile\)/.test(runtimeSrc), "隔离派活前要等目录换完并带上 checkout 锁");
 	assert(hostSrc.includes("worktreeLock") && read("src/rack/rack.ts").includes("cmd.worktreeLock"), "rack 要自己持着 checkout 锁，前台退出也不放开");
