@@ -3,7 +3,13 @@ import { lstatSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, reportFile, type StewardPaths } from "../project/paths.js";
-import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "./task-store.js";
+import {
+	readTaskLedger,
+	readTaskLedgerState,
+	writeTaskLedger,
+	type LegacyAssignedRead,
+	type UnifiedTaskRecord,
+} from "./task-store.js";
 import type { WorktreeRecord } from "./worktree.js";
 
 /** 任务正文和派活时的汇报关系。 */
@@ -177,7 +183,15 @@ export function clearTaskRun(rec: Pick<UnifiedTaskRecord, "run" | "worktreeClaim
 
 export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {
 	withStateLock(paths, () => {
-		const ledger = readTaskLedger(paths);
+		// 同一把锁内读后写：把本次读旧包的凭据与已迁移名单一起交给写盘，
+		// 完整合并后才能正常清理旧包，已删的行也不会被贴上新标记。
+		let legacyRead: LegacyAssignedRead | undefined;
+		const state = readTaskLedgerState(paths, {
+			onLegacyRead: (read) => {
+				legacyRead = read;
+			},
+		});
+		const ledger = state.tasks;
 		const current: StoredTask[] = [];
 		for (const rec of ledger.values()) {
 			const stored = toStoredTask(rec);
@@ -235,7 +249,10 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 			}
 		}
 
-		writeTaskLedger(paths, ledger);
+		writeTaskLedger(paths, ledger, {
+			...(legacyRead ? { legacyRead } : {}),
+			legacyMigrated: state.legacyMigrated,
+		});
 	});
 }
 

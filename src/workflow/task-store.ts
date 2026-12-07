@@ -186,14 +186,16 @@ export interface TaskLedgerWriteOptions extends LegacyLedgerFaultSink {
  */
 export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 	if (!existsSync(paths.assignedTasks)) return { status: "absent" };
-	let raw: string;
+	let bytes: Buffer;
 	try {
-		raw = readFileSync(paths.assignedTasks, "utf8");
+		bytes = readFileSync(paths.assignedTasks);
 	} catch (error) {
 		return { status: "broken", reason: `文件读取失败：${(error as Error).message}`, fingerprint: "" };
 	}
+	const raw = bytes.toString("utf8");
 	// 指纹一律取「本次真读到的字节」：写侧删旧包前要靠它确认盘上还是同一份文件。
-	const fingerprint = createHash("sha256").update(raw).digest("hex");
+	// 必须是字节级（不是解码后的字符串）：换个非法 UTF-8 字节序列可能解出同一个字符串，字符串指纹会让门禁失效。
+	const fingerprint = createHash("sha256").update(bytes).digest("hex");
 	if (raw.trim().length === 0) return { status: "broken", reason: "文件存在但是 0 字节，没有可解析的内容", fingerprint };
 	let parsed: unknown;
 	try {
@@ -477,8 +479,12 @@ export function writeTaskLedger(
 	const priorMigrated = new Set(options.legacyMigrated ?? readMigratedHeader(paths));
 	const evidence = new Set(priorMigrated);
 	if (legacy.status === "parsed") {
-		// 本次看到的可解析旧行都已记账（合并进去的 / 被 v2 真相源覆盖的 / 早已迁入过的）。
-		for (const rec of legacy.records) evidence.add(rec.taskId);
+		// 标记是「迁入过」的持久证据，只认两种来源：本次读凭据（这张 map 就是那次读旧包读出来的），
+		// 或该行确实已经在主表里（已合并/已在 v2）。否则首写就会给从未合并的行盖上「已迁移」章，
+		// 下一次两侧读取把它隐去、再写一次就删掉原包（丢活）。
+		for (const rec of legacy.records) {
+			if (options.legacyRead || tasks.has(rec.taskId)) evidence.add(rec.taskId);
+		}
 	}
 	// 读不出来的旧包宁可让清单保持原样，也不能写伪造证据。
 	writeJsonAtomic(paths.tasks, {
@@ -509,7 +515,7 @@ export function writeTaskLedger(
 	// 第二道门禁：旧包字节必须仍是读取时那一份。读后被追加/替换/删空的旧包一律保留（v2 已先落盘，不丢本次改动）。
 	let fingerprint: string;
 	try {
-		fingerprint = createHash("sha256").update(readFileSync(paths.assignedTasks, "utf8")).digest("hex");
+		fingerprint = createHash("sha256").update(readFileSync(paths.assignedTasks)).digest("hex");
 	} catch {
 		return;
 	}
