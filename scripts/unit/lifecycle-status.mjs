@@ -2,6 +2,7 @@ import {
 	chmodSync,
 	existsSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 } from "node:fs";
 import {
@@ -833,3 +834,66 @@ await check("P1 回归：stop() 关停前真正将运行中成员 totalActiveMs 
 		runtime2.stop();
 	}
 });
+
+// closing 期结单（验收 done / 取消 cancelled）不得对外回「已结单/已持久化」：
+// TaskStore 的 closing 分支只改内存不落盘，若照常返回成功，重启后任务复活、报告/历史与账本撕开。
+async function closingFinishBody(outcome) {
+	{
+		const { dir, paths } = freshProject(`closing-finish-${outcome}`);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" }]);
+		saveTeam(paths, team);
+		const buildRuntime = () => {
+			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+			rt.pool.insert = async () => "";
+			rt.pool.say = async () => {};
+			// 派活永不落定：工单停在 pending/active，可直接走 finish_task。
+			rt.pool.runTask = async () => await new Promise(() => {});
+			rt.start();
+			return rt;
+		};
+		const ledgerRows = () => {
+			try {
+				const data = JSON.parse(readFileSync(paths.tasks, "utf8"));
+				return (data.tasks ?? []).map((row) => row.taskId);
+			} catch {
+				return [];
+			}
+		};
+		const reports = () => {
+			try {
+				return readdirSync(paths.reports).sort();
+			} catch {
+				return [];
+			}
+		};
+		const rt = buildRuntime();
+		try {
+			const task = await rt.createTask("w1", "改钩子防抖");
+			assert(ledgerRows().includes(task.taskId), `建单后盘上必须有活行：${JSON.stringify(ledgerRows())}`);
+			const beforeReports = reports();
+			// 进入退出窗口（等价 stop() 置位）：此后任何状态都不该再落盘。
+			rt.closing = true;
+			const result = await rt.finishTask("boss", task.taskId, { outcome, summary: "退出窗口结单" });
+			console.log(`[closing-finish ${outcome}] ok=${result.ok} ledger=${JSON.stringify(ledgerRows())} report=${existsSync(task.reportPath)} reports=${JSON.stringify(reports())}`);
+			assert(!result.ok, `closing 期结单不得对外回成功（账本没落盘）：${JSON.stringify(result)}`);
+			assert(result.message.includes("退出") || result.message.includes("未落盘"), `回执要明说退出期未落盘：${result.message}`);
+			assert(ledgerRows().includes(task.taskId), `closing 期结单不得改变盘上账本：${JSON.stringify(ledgerRows())}`);
+			assert(!existsSync(task.reportPath), `closing 期结单不得落盘终版报告：${task.reportPath}`);
+			assert(JSON.stringify(reports()) === JSON.stringify(beforeReports), `closing 期结单不得在报告目录留残留：${JSON.stringify(beforeReports)} → ${JSON.stringify(reports())}`);
+			// 重启等价：新 runtime 读到同一账本，任务仍在（不得假结单蒸发）。
+			const rt2 = buildRuntime();
+			try {
+				assert(rt2.assignedTasks.get(task.taskId), `重启后任务必须仍在：${JSON.stringify([...rt2.assignedTasks.keys()])}`);
+			} finally {
+				rt2.stop();
+			}
+		} finally {
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+}
+
+await check("closing-finish：closing 期 done 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("done"));
+await check("closing-finish：closing 期 cancelled 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("cancelled"));
