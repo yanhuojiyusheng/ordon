@@ -229,6 +229,17 @@ function decideDelivery(input: DeliveryInput): ReworkDelivery {
 function inStartupWindow(pending: PendingWithDir | undefined): boolean {
 	return pending?.started !== undefined && pending.dirReady !== true;
 }
+
+/**
+ * 追加返工正文到 `reworkPrompt`：同一段要求在启动窗口内被换号/重试再次提交时保持幂等。
+ * `reworkMessage` 是「[rework from x] (task id)\n正文」，重复提交的整段完全相同；
+ * 已含本段就不再追加，否则那一轮开跑时会读到同一段要求两遍。
+ */
+function appendReworkPrompt(existing: string | undefined, message: string): string {
+	if (!existing) return message;
+	return existing.includes(message) ? existing : `${existing}\n\n${message}`;
+}
+
 /** 起跑/收尾时锁内发现这一行已不属于本次调度：抛给上层做统一静默收尾（不写报告、不投递、不推状态）。 */
 class OwnershipRefused extends Error {
 	readonly reason: string;
@@ -844,7 +855,7 @@ export class TaskController {
 			if (existingPending && mergeable) {
 				return {
 					pending: existingPending,
-					prompt: existingPending.reworkPrompt ? `${existingPending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage,
+					prompt: appendReworkPrompt(existingPending.reworkPrompt, reworkMessage),
 					...(wt ? { wt } : {}),
 					merge: true,
 					appendOnly: false,
@@ -935,7 +946,7 @@ export class TaskController {
 						plan.pending = pending as PendingWithDir;
 						plan.merge = true;
 						plan.appendOnly = true;
-						plan.prompt = pending?.reworkPrompt ? `${pending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage;
+						plan.prompt = appendReworkPrompt(pending?.reworkPrompt, reworkMessage);
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
 						rec.lastReworkText = cleanText;
 						this.backfillPriorReportKey(rec);
@@ -954,7 +965,7 @@ export class TaskController {
 							plan.pending = pending;
 							plan.merge = true;
 							plan.appendOnly = true;
-							plan.prompt = pending.reworkPrompt ? `${pending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage;
+							plan.prompt = appendReworkPrompt(pending.reworkPrompt, reworkMessage);
 							rec.state = "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
