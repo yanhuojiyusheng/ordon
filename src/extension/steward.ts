@@ -291,6 +291,8 @@ export interface StewardCommandDeps {
 	ui: { enter(task?: string): void; attach(): void; exit(): void; refresh(): void };
 	ctx: {
 		cwd: string;
+		/** TUI/RPC 为 true；print（`-p`）与 JSON 模式为 false，此时 `ui.notify` 是 no-op。 */
+		hasUI?: boolean;
 		ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> };
 		sessionManager?: { getEntries?: () => readonly unknown[]; getSessionFile?: () => string | undefined; getSessionId?: () => string };
 	};
@@ -348,6 +350,21 @@ export function resolveCommandHelp(raw: string): { text: string; level: "info" |
 		return { text: formatSubcommandHelp(sub) ?? formatAllCommandsHelp(), level: "info" };
 	}
 	return undefined;
+}
+
+/**
+ * 报表类命令（`plan` / `cost`）的统一出口：TUI/RPC 走 `ui.notify`（RPC 会转成 JSON 协议通知）；
+ * print（`-p`）与 JSON 模式 `hasUI === false`、`notify` 是 no-op，报表正文必须显式写 stderr。
+ * Pi 在非交互模式已把扩展 stdout 重定向到 stderr（`core/output-guard.ts` 的 takeOverStdout），
+ * 这里显式用 stderr 而不是 stdout：即使宿主没接管也绝不污染 JSON 事件流（stdout 只归宿主/机器读流）。
+ */
+function notifyReport(
+	ctx: StewardCommandDeps["ctx"],
+	text: string,
+	level: "info" | "warning" | "error" = "info",
+): void {
+	ctx.ui.notify(text, level);
+	if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
 }
 
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
@@ -473,7 +490,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const text = runtime.getTaskText?.({ section: "plan" }) ?? "当前没有活跃的执行计划。";
-			ctx.ui.notify(text, "info");
+			notifyReport(ctx, text, "info");
 			return;
 		}
 		case "switch":
@@ -494,7 +511,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			if (parsed.tab === "goals") {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
 				const goalLines = renderGoalTreePlain(goalRows);
-				ctx.ui.notify(
+				notifyReport(
+					ctx,
 					goalLines.length > 0 ? goalLines.join("\n") : "暂无可按目标树统计的任务记录",
 					"info",
 				);
@@ -507,10 +525,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				if (goalLines.length > 0) lines.push("", ...goalLines);
 			}
 			if (lines.length === 0) {
-				ctx.ui.notify("还没有人干过活：团队为空或成员没有跑过任务", "info");
+				notifyReport(ctx, "还没有人干过活：团队为空或成员没有跑过任务", "info");
 				return;
 			}
-			ctx.ui.notify(lines.join("\n"), "info");
+			notifyReport(ctx, lines.join("\n"), "info");
 			return;
 		}
 		case "logs": {

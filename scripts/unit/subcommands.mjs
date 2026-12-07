@@ -1519,3 +1519,55 @@ await check("命令：/steward dept 支持 --parent 建子部门、move 调人�
 		`renderRoster 应按完整树序缩进并保留连续编号：\n${rendered}`,
 	);
 });
+
+// ───────── M13：非交互（print/JSON）纯文本报表输出 ─────────
+// Pi 在 print（`-p`）与 JSON 模式下 `hasUI === false`，`ui.notify` 是 no-op（真实宿主的 noOpUIContext），
+// 报表正文必须走 stderr；stdout 只归宿主事件流。TUI/RPC 仍只走 notify，不写 stderr。
+await check("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，stdout 零污染", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-m13-"));
+	const { deps } = makeCmdDeps(dir);
+	deps.runtime.costReport = () => [
+		{ who: "阿岩", tokens: 1200, cost: 0.25, usage: { input: 600, output: 600, cacheRead: 0, cacheWrite: 0, total: 1200 } },
+	];
+	const stderr = [];
+	const stdout = [];
+	const exits = [];
+	const notify = [];
+	const original = { err: process.stderr.write, out: process.stdout.write, exit: process.exit, notify: deps.ctx.ui.notify };
+	process.stderr.write = (chunk) => { stderr.push(String(chunk)); return true; };
+	process.stdout.write = (chunk) => { stdout.push(String(chunk)); return true; };
+	process.exit = (code) => { exits.push(code); throw new Error(`报表命令不应直接退出进程（code=${code}）`); };
+	try {
+		// print / JSON：真宿主 noOpUI + hasUI=false，notify 收不到东西
+		deps.ctx.hasUI = false;
+		deps.ctx.ui.notify = () => {};
+		await runStewardCommand("plan", deps);
+		await runStewardCommand("plan --plain", deps);
+		await runStewardCommand("cost", deps);
+		await runStewardCommand("cost --plain", deps);
+		await runStewardCommand("cost detail --plain", deps);
+		await runStewardCommand("cost goals", deps);
+		assert(
+			stderr.join("").includes("当前没有活跃的执行计划。") && stderr.join("").includes("阿岩"),
+			`无 UI 时 plan/cost 必须把正文写 stderr：${stderr.join("")}`,
+		);
+		assert(stderr.join("").includes("暂无可按目标树统计的任务记录"), `cost goals 也要写 stderr：${stderr.join("")}`);
+		assert(stdout.length === 0, `print/JSON 下扩展不得写 stdout（会污染事件流）：${stdout.join("")}`);
+
+		// TUI / RPC：hasUI=true，只走 notify，碰都不碰 stderr
+		const stderrBefore = stderr.length;
+		deps.ctx.hasUI = true;
+		deps.ctx.ui.notify = (text) => notify.push(text);
+		await runStewardCommand("plan", deps);
+		await runStewardCommand("cost --plain", deps);
+		assert(notify.length === 2 && notify[0].includes("执行计划") && notify[1].includes("阿岩"), `TUI/RPC 必须保留 notify：${JSON.stringify(notify)}`);
+		assert(stderr.length === stderrBefore, `TUI/RPC 不得额外写 stderr：${stderr.slice(stderrBefore).join("")}`);
+	} finally {
+		process.stderr.write = original.err;
+		process.stdout.write = original.out;
+		process.exit = original.exit;
+		deps.ctx.ui.notify = original.notify;
+	}
+	assert(exits.length === 0, `报表命令不应调用 process.exit：${JSON.stringify(exits)}`);
+	rmSync(dir, { recursive: true, force: true });
+});
