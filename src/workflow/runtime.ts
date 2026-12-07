@@ -2420,6 +2420,14 @@ export class StewardRuntime {
 	): Promise<{ ok: boolean; message: string }> {
 		const targetDir = action === "merge" ? options.targetDir : undefined;
 		const force = action === "drop" && options.force === true;
+		const isMemberActive = (member: string): boolean => {
+			const st = this.tracker.get(member)?.state;
+			if (st === "running" || st === "waiting" || st === "stuck") return true;
+			for (const job of this.pending.values()) {
+				if (job.target === member) return true;
+			}
+			return readTasks(this.paths).some((t) => t.target === member);
+		};
 		return this.worktrees.settleWorktree(
 			taskId,
 			action,
@@ -2428,6 +2436,7 @@ export class StewardRuntime {
 				...(force ? { force } : {}),
 				...(targetDir ? { targetDir } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
+				isMemberActive,
 			},
 		);
 	}

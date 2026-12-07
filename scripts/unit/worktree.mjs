@@ -5276,3 +5276,73 @@ await check("嵌套合入不误重写根仓代码骨架：未传 targetDir 但�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("P0 回归：驻留部长在途/等待时 settleWorktree 必须拒放且禁自 drop；含 .claim 部门名走哈希且 prune 不误删活目录", async () => {
+	const wt = await load("workflow/worktree.js");
+	const { ensureDirs } = await load("team/team.js");
+
+	// 1) 含 .claim 的小写 ASCII 部门名必须走哈希 ID，避免被 pruneStaleWorktreeArtifacts 当占位残骸误删
+	const claimDeptId = wt.departmentWorktreeId("jwt.claim");
+	assert(/^dept-u-[a-f0-9]{12}$/.test(claimDeptId), `含 .claim 的部门名必须走哈希 ID：${claimDeptId}`);
+
+	const dir = freshRepo("wt-p0-active-claim");
+	try {
+		// 即使手工构造了名称含 .claim 子串（但不以 .claim 结尾）的活目录，pruneStaleWorktreeArtifacts 也不得误删
+		const liveSubDir = join(stewardPaths(dir).root, "worktrees", "dept-jwt.claim-live");
+		mkdirSync(liveSubDir, { recursive: true });
+		writeFileSync(join(liveSubDir, "keep.txt"), "important\n", "utf8");
+		wt.pruneStaleWorktreeArtifacts(dir);
+		assert(existsSync(join(liveSubDir, "keep.txt")), "含 .claim 子串但非占位残骸后缀的目录绝不能被 pruneStaleWorktreeArtifacts 误删");
+		rmSync(liveSubDir, { recursive: true, force: true });
+
+		// 2) 部长在途（running/waiting）驻留部门主分支时，settleWorktree(merge/drop) 必须预检拒绝且不调 releaseMemberDir；部长自 drop 也必须拒绝
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "林舟", role: "manager", department: "eng" }]);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		let releaseCalls = 0;
+		const replies = [];
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {
+			releaseCalls += 1;
+			return { confirmed: true };
+		};
+		rt.delivery.replyToManager = async (_actor, text) => {
+			replies.push(text);
+		};
+		try {
+			const dept = rt.ensureDepartmentWorktree("eng");
+			assert(dept.ok, dept.message);
+			await rt.bindMemberWorktree("m1", dept.record);
+
+			// running 状态：merge/drop 均应拒绝且 0 次调用 releaseMemberDir
+			rt.tracker.begin("m1", "t-mgr-active");
+			const blockedMerge = await rt.settleWorktree(dept.record.taskId, "merge");
+			assert(!blockedMerge.ok && blockedMerge.message.includes("仍在执行或等待中") && releaseCalls === 0, `running 部长驻留时 merge 应拒绝且不踢人：${blockedMerge.message}`);
+			const blockedDrop = await rt.settleWorktree(dept.record.taskId, "drop", { force: true });
+			assert(!blockedDrop.ok && blockedDrop.message.includes("仍在执行或等待中") && releaseCalls === 0, `running 部长驻留时 drop --force 应拒绝且不踢人：${blockedDrop.message}`);
+
+			// waiting 状态：同样应拒绝且不踢人
+			rt.tracker.observe("m1", { kind: "waiting" });
+			const blockedWait = await rt.settleWorktree(dept.record.taskId, "merge");
+			assert(!blockedWait.ok && blockedWait.message.includes("仍在执行或等待中") && releaseCalls === 0, `waiting 部长驻留时 merge 应拒绝且不踢人：${blockedWait.message}`);
+
+			// 部长自己发 drop 本部门主分支：拒绝
+			await rt.delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-self-drop", generation: 1, action: "drop", taskId: dept.record.taskId });
+			assert(replies.at(-1)?.includes("拒绝") && releaseCalls === 0, `部长不得自行 drop 本部门主分支：${replies.at(-1)}`);
+
+			// 部长空闲（idle）后：settleWorktree 才正常释放并清理
+			rt.tracker.finish("m1");
+			const okDrop = await rt.settleWorktree(dept.record.taskId, "drop");
+			assert(okDrop.ok && releaseCalls === 1, `部长空闲后应正常释放并 drop：${okDrop.message} calls=${releaseCalls}`);
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

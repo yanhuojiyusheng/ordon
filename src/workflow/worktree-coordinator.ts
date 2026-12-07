@@ -335,7 +335,7 @@ export class WorktreeCoordinator {
 	precheckSettle(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; mainWriter?: string; targetDir?: string } = {},
+		options: { force?: boolean; mainWriter?: string; targetDir?: string; isMemberActive?: (member: string) => boolean } = {},
 	): string | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
@@ -347,6 +347,13 @@ export class WorktreeCoordinator {
 			const inFlight = this.inFlightRefusal(taskId);
 			if (inFlight) return inFlight;
 		}
+		if (isDepartmentWorktree(record) && options.isMemberActive) {
+			const activeHolders = this.holdersOf(record.path).filter((member) => options.isMemberActive!(member));
+			if (activeHolders.length > 0) {
+				const verb = action === "merge" ? "合并" : "丢弃";
+				return `拒绝${verb} ${taskId}：驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
+			}
+		}
 		const dependents = this.dependentsRefusal(taskId, action === "merge" ? "合并" : "丢弃");
 		if (dependents) return dependents;
 		if (action === "drop" && !options.force) return this.discardValidityRefusal(record);
@@ -355,7 +362,7 @@ export class WorktreeCoordinator {
 
 	/**
 	 * 安全执行 merge / drop：
-	 * 1. 先做只读预检（在途任务、下级依赖、有效内容、主目录写者），不通过则不产生任何副作用；
+	 * 1. 先做只读预检（在途任务、活跃驻留部长、下级依赖、有效内容、主目录写者），不通过则不产生任何副作用；
 	 * 2. 仅对**部门主分支工作树**释放驻留成员（部长）的目录绑定，任务隔离目录绝不在此踢人；
 	 * 3. 操作失败且工作树仍在时，把刚释放的驻留成员重新绑定回去，不让部长白白丢失部门目录。
 	 */
@@ -363,7 +370,7 @@ export class WorktreeCoordinator {
 		taskId: string,
 		action: "merge" | "drop",
 		run: () => { ok: boolean; message: string },
-		options: { force?: boolean; mainWriter?: string; targetDir?: string } = {},
+		options: { force?: boolean; mainWriter?: string; targetDir?: string; isMemberActive?: (member: string) => boolean } = {},
 	): Promise<{ ok: boolean; message: string }> {
 		const refusal = this.precheckSettle(taskId, action, options);
 		if (refusal) return { ok: false, message: refusal };

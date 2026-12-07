@@ -208,12 +208,18 @@ function slug(taskId: string): string {
 }
 
 const ASCII_DEPT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const CLAIM_ARTIFACT_RE = /\.claim(?:\.(?:stale|pruned)\.[^/\\]+)?$/;
+
+/** 严格匹配 `createWorktree` 产生的 `.claim` / `.claim.stale.*` / `.claim.pruned.*` 占位文件，避免误伤含 `.claim` 子串的真实工作树目录。 */
+function isClaimArtifactName(entry: string): boolean {
+	return CLAIM_ARTIFACT_RE.test(entry);
+}
 
 /**
  * 为部门主分支工作树生成稳定、无碰撞、纯 ASCII 且合法的 git 分支 taskId（同时用作目录名、分支后缀与锁名）。
  * 纯小写 ASCII 短部门名保持可读（如 `dept-eng`）；含大写（防 macOS/Windows 大小写不敏感文件系统碰撞）、
- * 非 ASCII、特殊字符或 git 禁用的分支名形态（`..`、末尾 `.`、`.lock` 后缀）统一走 SHA-256 截断哈希（`dept-u-<12hex>`），
- * 杜绝 `slug()` 折叠碰撞或 `git worktree add -b` 因非法分支名失败。
+ * 非 ASCII、特殊字符、`.claim` 占位子串或 git 禁用的分支名形态（`..`、末尾 `.`、`.lock` 后缀）统一走 SHA-256 截断哈希（`dept-u-<12hex>`），
+ * 杜绝 `slug()` 折叠碰撞、`pruneStaleWorktreeArtifacts` 误伤或 `git worktree add -b` 因非法分支名失败。
  */
 export function departmentWorktreeId(department: string): string {
 	const name = department.trim();
@@ -222,6 +228,7 @@ export function departmentWorktreeId(department: string): string {
 		ASCII_DEPT_ID_RE.test(name) &&
 		!name.startsWith("u-") &&
 		!name.includes("..") &&
+		!name.includes(".claim") &&
 		!name.endsWith(".") &&
 		!name.endsWith(".lock")
 	) {
@@ -494,9 +501,9 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 		if (!existsSync(worktreesDir)) continue;
 		const stateRoot = stateRootOf(state);
 		for (const entry of readdirSync(worktreesDir)) {
-			// `.claim` 及其夺权残骸（`.claim.stale.<pid>`）是建树期间的临时件，不是目录也不是记录：
+			// `.claim` 及其夺权残骸（`.claim.stale.<pid>` / `.claim.pruned.<pid>`）是建树期间的临时件，不是目录也不是记录：
 			// 当孤儿目录收录会变成 taskId `t-x.claim` 的幽灵记录。
-			if (entry.includes(".claim")) continue;
+			if (isClaimArtifactName(entry)) continue;
 			const path = join(worktreesDir, entry);
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);
@@ -1810,7 +1817,7 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 		const worktreesDir = join(state, "worktrees");
 		if (existsSync(worktreesDir)) {
 			for (const entry of readdirSync(worktreesDir)) {
-				const claim = entry.includes(".claim");
+				const claim = isClaimArtifactName(entry);
 				// git 仓库下的 checkout 目录归下面的 worktree 登记逻辑管，这里只回收占位残骸。
 				if (isGit && !claim) continue;
 				const target = join(worktreesDir, entry);

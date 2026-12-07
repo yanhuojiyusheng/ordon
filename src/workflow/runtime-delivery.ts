@@ -980,6 +980,13 @@ export class DeliveryController {
 			await this.replyToManager(actor, merged.message);
 			return;
 		}
+		if (isDepartmentWorktree(record) && record.department === dept) {
+			await this.replyToManager(
+				actor,
+				`拒绝：不能在自身会话运行期间自行丢弃本部门主分支工作树 ${record.taskId}；如需清理请结束本部门任务并交由上级验收合并或 drop。`,
+			);
+			return;
+		}
 		const dropped = await this.host.settleWorktree(taskId, "drop");
 		await this.replyToManager(actor, dropped.message);
 	}

@@ -1101,11 +1101,20 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			}
 			case "release-dir": {
 				const name = String(cmd.name);
+				let busyReason: string | undefined;
 				await changeSession(name, async () => {
 					const entry = sessions.get(name);
 					if (!entry) return;
+					if (entry.busy || entry.wait || entry.inflight.size > 0) {
+						busyReason = `成员 ${name} 仍有在途任务或等待态，拒绝释放目录`;
+						return;
+					}
 					await entry.session.waitForIdle();
 					if (sessions.get(name) !== entry) return;
+					if (entry.busy || entry.wait || entry.inflight.size > 0) {
+						busyReason = `成员 ${name} 仍有在途任务或等待态，拒绝释放目录`;
+						return;
+					}
 					cancelWait(entry);
 					entry.session.dispose();
 					entry.checkout?.db.close();
@@ -1113,6 +1122,10 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					memberContexts.delete(name);
 					memberLive.clear(name);
 				});
+				if (busyReason) {
+					reply(id, false, { error: busyReason });
+					return;
+				}
 				reply(id, true, { detached: true });
 				return;
 			}
