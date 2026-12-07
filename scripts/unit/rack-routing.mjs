@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assert, check, markManagedTempDir, root, skip, hostModule } from "./lib/context.mjs";
+import { assert, check, load, markManagedTempDir, root, skip, hostModule } from "./lib/context.mjs";
 
 const { RackProcess, rackRuntime, typeScriptEnvironmentHint } = hostModule;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -921,4 +921,54 @@ await check("rack-routing：stdin 写入失败立即撤销 pending 并清计时�
 		globalThis.clearTimeout = realClearTimeout;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+await check("rack-routing：成员 RPC 等待超时必须回 status:unknown + requestId，区别于明确拒绝与发送前失败", async () => {
+	const proto = await load("rack/rack-protocol.js");
+	const { dispatchMemberRequest } = await load("tools/member/request.js");
+	// 超时回执的形状由协议侧统一生产：宿主 30 秒后仍可能继续执行或已落盘，绝不能塌成普通 error。
+	assert(typeof proto.memberRpcTimeoutReply === "function", "协议侧必须导出 memberRpcTimeoutReply");
+	const timeoutReply = proto.memberRpcTimeoutReply(30_000, "board-timeout-1");
+	assert(timeoutReply.ok === false, `超时回执必须是失败态：${JSON.stringify(timeoutReply)}`);
+	assert(timeoutReply.details?.status === "unknown", `超时必须带 status:unknown：${JSON.stringify(timeoutReply)}`);
+	assert(timeoutReply.details?.timeoutMs === 30_000, `超时回执必须保留时限：${JSON.stringify(timeoutReply)}`);
+	assert(
+		timeoutReply.text.includes("结果未知") && timeoutReply.text.includes("宿主可能") && timeoutReply.text.includes("board-timeout-1"),
+		`超时正文必须讲清结果未知、宿主可能仍在执行，并带上原请求编号：${timeoutReply.text}`,
+	);
+	const fallback = {
+		disconnectedText: "前台没接住这条请求（连接已断），等它回来再试。",
+		submittedText: "已提交。",
+		submittedDetails: {},
+	};
+	const emit = () => false;
+	const request = { kind: "board", requestId: "board-timeout-1", generation: 1 };
+	const timedOut = await dispatchMemberRequest(request, emit, async () => timeoutReply, fallback);
+	assert(timedOut.isError === true, "超时仍是错误回执（不能假装成功）");
+	assert(timedOut.details?.status === "unknown", `tool result 必须保留结果未知语义：${JSON.stringify(timedOut.details)}`);
+	assert(timedOut.details?.requestId === "board-timeout-1", "tool result 必须保留请求编号");
+	assert(
+		timedOut.content[0].text.includes("结果未知") &&
+			timedOut.content[0].text.includes("重试") &&
+			timedOut.content[0].text.includes("board-timeout-1"),
+		`超时正文必须提醒先核对状态、勿盲目重试，且模型可见正文也要带上请求编号：${timedOut.content[0].text}`,
+	);
+
+	// 明确拒绝与发送前失败保持普通 error 回执，避免与超时引起的结果未知混淆。
+	const refusedReply = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "无权限执行该操作" }), fallback);
+	assert(refusedReply.details?.status === "error" && refusedReply.isError === true, "明确拒绝保持 status:error");
+	assert(refusedReply.details?.requestId === "board-timeout-1", "明确拒绝保留请求编号");
+	const unsent = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "前台连接已断开，请求未执行。" }), fallback);
+	assert(unsent.details?.status === "error" && unsent.isError === true, "发送前失败保持 status:error");
+
+	// 审批中仍是 pending 成功态（不改后续审批回执语义）。
+	const pendingReply = await dispatchMemberRequest(
+		request,
+		emit,
+		async () => ({ ok: false, text: "已提交审批", details: { status: "pending", requestId: "appr-1" } }),
+		fallback,
+	);
+	assert(pendingReply.details?.status === "pending" && pendingReply.details?.ok === true, "审批中保持 pending 成功态");
+	// 审批中沿用既有回执语义：details.requestId 是审批编号（reply.details 覆盖 fallback），不改它。
+	assert(pendingReply.details?.requestId === "appr-1", "审批中保持既有审批编号语义");
 });

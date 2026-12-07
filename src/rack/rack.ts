@@ -71,6 +71,7 @@ import {
 	checkReadOnlyRoleToolCall,
 	createPromptGate,
 	createSteerQueue,
+	memberRpcTimeoutReply,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
 	type MemberContextBlock,
@@ -191,7 +192,7 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 	return new Promise<MemberRpcReply>((resolve) => {
 		const timer = setTimeout(() => {
 			pendingHostRpcs.delete(rpcId);
-			resolve({ ok: false, text: `等待前台响应超时（>${Math.round(MEMBER_RPC_TIMEOUT_MS / 1000)}s），请稍后核对状态再试。` });
+			resolve(memberRpcTimeoutReply(MEMBER_RPC_TIMEOUT_MS, request.requestId));
 		}, MEMBER_RPC_TIMEOUT_MS);
 		pendingHostRpcs.set(rpcId, { name, generation, resolve, timer });
 		if (!send({ type: "member_rpc", rpcId, name, request })) {

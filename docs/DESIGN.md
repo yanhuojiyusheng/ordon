@@ -18,7 +18,7 @@
 
 规则：
 - **全员 `codemode` 与 `model-only` 边界**：默认通过 `config.codemode = true` 为前台 boss（模式内自动激活、退出恢复）及 rack 内全部员工会话注册 `createCodemodeExtension({ models: false })` 并开放 `codemode` 工具，让调研与多文件读取可在单轮 QuickJS 沙箱脚本内完成而不把中间大输出塞进模型历史；前后台全部写状态、控制流与管理工具（`wait`、`plan`、`hire`、`fire`、`dept`、`worktree`、`board`、`note`、`create_task`、`update_task`、`rework_task`、`finish_task`、`talk`、`report`、`pause`、`resume`）对称标为 `exposure: "model-only"`，仅纯只读 `get_task` 对 `codemode` 脚本开放。可在全局或项目 `config.json` 设 `"codemode": false` 关闭。
-- **成员工具同步请求-响应 RPC（`member_rpc`）与首段人设对齐**：`rack` 成员侧的管理、看板、任务与工作树写工具统一经 JSONL `member_rpc` 请求-响应通道等待宿主同步校验落盘，在当轮 `tool_result` 直接返回真实成功/拒绝信息（零异步 `[from steward]` 回执打断；仅超阈值雇佣弹窗在 `pending` 态立即返回并在用户审批后异步唤醒）。同时 `context_with_system` 在 Token 0 将宿主默认编码助手 `sections.preamble` 对齐为各角色（`boss` / `manager` / `worker` / `reviewer` / `planner`）专属人设，消除顶层身份冲突并保持跨轮字节级缓存稳定。
+- **成员工具同步请求-响应 RPC（`member_rpc`）与首段人设对齐**：`rack` 成员侧的管理、看板、任务与工作树写工具统一经 JSONL `member_rpc` 请求-响应通道等待宿主同步校验落盘，在当轮 `tool_result` 直接返回真实成功/拒绝信息（零异步 `[from steward]` 回执打断；仅超阈值雇佣弹窗在 `pending` 态立即返回并在用户审批后异步唤醒；等待超 30 秒时 rack 只删除本地等待项、宿主可能仍在执行或已落盘，此时 tool result 以 `status: "unknown"` + 详情与正文都带原请求编号回执并在正文提示先核对状态、勿直接重试，明确拒绝与发送前失败仍是 `status: "error"`）。同时 `context_with_system` 在 Token 0 将宿主默认编码助手 `sections.preamble` 对齐为各角色（`boss` / `manager` / `worker` / `reviewer` / `planner`）专属人设，消除顶层身份冲突并保持跨轮字节级缓存稳定。
 - **回执逐级回**：谁派的活，回执先回给谁（`replyRoute()` 按 `PendingTask.assigner` 算）——
   boss 派的回到 `[reply from X]` 对话；manager 派的回到该主管会话（`pool.insert`，followUp：主管空闲时当场醒来汇总），由它汇总后上报。
   主管离任后，原主管派出的任务回执归原部门交接。没有部门可交接时，回执回到 boss。

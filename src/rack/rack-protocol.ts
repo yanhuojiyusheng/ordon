@@ -323,11 +323,28 @@ export type MemberRpcPayload = Extract<
 	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" }
 >;
 
-/** 前台同步执行成员 RPC 后的返回载荷。 */
+/** 前台同步执行成员 RPC 后的返回载荷。
+ *
+ * `ok:false` 时 `details.status` 区分失败语义：`pending` 为审批中（宿主已受理）；`unknown` 为等待超时、
+ * 宿主可能仍在执行或已落盘（结果未知，不能当成明确拒绝直接重试）；缺省为明确拒绝或发送前失败。
+ */
 export interface MemberRpcReply {
 	ok: boolean;
 	text: string;
-	details?: Record<string, unknown>;
+	details?: Record<string, unknown> & { status?: "pending" | "unknown" };
+}
+
+/** 成员 RPC 等待超时的统一回执：只删本地等待项，宿主仍可能继续执行或已落盘，语义必须是「结果未知」。
+ * 正文带上原请求编号（模型可见的 `content` 也要能关联请求），与 `details` 一致；时限口径保持 30s。
+ */
+export function memberRpcTimeoutReply(timeoutMs: number, requestId?: string): MemberRpcReply {
+	const seconds = Math.round(timeoutMs / 1000);
+	const request = requestId ? `，请求 ${requestId}` : "";
+	return {
+		ok: false,
+		text: `等待前台响应超时（>${seconds}s${request}），宿主可能仍在执行或已落盘（结果未知），请先核对状态，勿直接重试。`,
+		details: { status: "unknown", timeoutMs },
+	};
 }
 
 /** rack 推送的帧。 */
