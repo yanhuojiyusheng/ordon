@@ -35,7 +35,7 @@ boss 与所有成员共用 `LiveContext`（[retention.ts](../src/extension/reten
       | 角色 | `scope`（强一致：立刻重锚） | `lazyScope`（弱一致：搭便车 + 33 轮兜底） | 永不触发重锚（顺带渲染） |
       | --- | --- | --- | --- |
       | **Boss** | 空团队首建切换（`empty ↔ has-team`）、卡死告警（`stall`）、雇佣审批态（`approval`），以及用户外部 `/steward` 命令变更（经 `live.requestReanchor()`） | Boss 自身工具可感知的慢变字段：暂停态（`paused`）、结单收尾态（`finished`）、已有团队后的编制变更（`roster`）、`board.md`、任务标题与自身根单（`bossTasks`） | `plan`、`facts`、成员实时忙闲 |
-      | **非 boss 成员** | 自身工作目录（`[CWD]`，切 worktree 立刻重锚）、自身角色/部门（`role`/`dept`）、个人交接笔记（`notes`）、自身任务表（`tasks`：派活、`update_task`、状态变更、`finish_task`） | 同事列表（`[TEAM]`）与全局黑板（`[BOARD]`）——改黑板/招新人广播不再强推 `reanchor`，等下一次派活或便车窗口同步 | `plan`、`facts`、同事与 boss 实时态 |
+      | **非 boss 成员** | 自身工作目录（`[CWD]`，切 worktree 立刻重锚）、自身角色/部门（`role`/`dept`）、个人交接笔记（`notes`）、本级看板正文（`board`）、自身任务表（`tasks`：派活、`update_task`、状态变更、`finish_task`） | 同事列表（`[TEAM]`）、上级任务标题与上一级看板标题大纲（`parentOutline`，改上级正文不动标题零重锚） | `plan`、`facts`、同事与 boss 实时态 |
 
     - **搭便车窗口（`lazyDirty` 时零成本顺带刷新）**：一旦出现显式 `compress` 工具回执（Signal 1）、`📦 [ACP]` 压缩标记（Signal 2）、Pi 原生 `session_compact` / 切分支 `session_tree`、任意强一致 `scope` 变更、显式 `reanchor: true` / `requestReanchor()`，立刻借势重锚并清零漂移计数。*（注：`DEFAULT_CACHE_TTL_MS` 暂时设为 `Infinity` 禁用按时间猜过期，避免提前打穿 Gemini 10～15m / DeepSeek 28m+ 的真实活缓存，统一由压缩便车与 33 轮兜底接管。）*
     - **33 轮漂移兜底（`DEFAULT_LAZY_REANCHOR_TURNS = 33`）**：从**首次出现 `lazyScope` 漂移的回合**开始计请求次数（`dirtyTurns`）；若连续 33 次 LLM 请求都未搭上任何便车窗口，第 33 轮主动重锚一次，确保长对话不滞留过期状态块。若重锚前 `lazyScope` 改回与已锚定值一致（且非折叠脏标），自动清除脏标、零重锚。

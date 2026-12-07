@@ -92,7 +92,7 @@ boss 和所有成员在有在途任务或待回复消息时可单独调用 `wait
 boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定 + 跨轮原地冻结**（仅在编制/计划/黑板/目标/告警等慢变 scope 变化、压缩或切分支时删老块并在新尾部重锚），既不会每个请求都在历史中段留下一墙重复块，也最大程度保住 GPT/OpenAI 等隐式前缀缓存。
 
 - **boss**：持有 `[GOAL]`、稳定编制 `[TEAM]`（不含实时忙闲、工具名与在途工单）、`[TASKS]`（自身根任务精简游标）、`[BOARD]`、`[NOW]`；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_task()` 拉取。
-- **成员**：持有 `[BOARD]`（自动读取最新 `.pi/steward/board.md`，派活无需重复传 board）、按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态，普通成员只见 boss 与本部门；部长见 boss、本部门与其他部门现任部长；直属 boss 成员见 boss、其他直属同事与所有部门现任部长）、`[NOTES]` / `[FACTS]` 及 `[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）。
+- **成员**：持有分层 `[BOARD]`（直属成员看根看板 `.pi/steward/board.md` 全文；部门成员与部长看「上一级看板标题大纲 + 本级 `.pi/steward/boards/<dept>.md` 正文」，改上级正文不动标题零重锚）、按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、`[NOTES]` / `[FACTS]` 及 `[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）。
 - **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带把未完结 `Plan` 附在 `Current` 任务下方。成员吐字时聚焦日志随之刷新（16ms 节流）。
 
 ## 协作四原语与回执怎么回来
@@ -144,7 +144,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直�
 - checkout 目录另有一把锁：前台派活时持共享锁，rack 拿到目录后自己再持一份，验收或丢弃要独占。前台被杀但 rack 还在跑时，另一个前台清不掉这个目录。
 - **冲突保留现场**：`merge` 冲突时不 abort，worktree、临时分支与主目录里的冲突标记都留着，
   `merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。
-- **审查不隔离**：reviewer 只读、manager 没有 `write/edit`，给它们开 checkout 只是多一堆要清的目录。
+- **审查不隔离、部门按需建主分支**：`reviewer` 只读不建隔离目录；`manager` 按需建立本部门主分支与 `worktree`（`worktree init` 或首次派隔离写自动切自上级分支），下属并行任务合入部门主分支、再由上级逐级合回主分支。
 
 ## 界面
 
@@ -171,27 +171,27 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直�
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
 | boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `create_task` / `update_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派派活（仅极简改动与全局验证亲自执行）、验收结单、合入并交付 |
-| manager（部长） | read/grep/find/ls/bash/codemode + hire/fire/create_task/update_task/get_task/finish_task/plan/worktree/talk/note/report/wait（**没有 write/edit**） | 管理本部门；可给本部门或其他部长 `create_task` / `update_task` / `finish_task`；可用 `worktree` 查看/清理本部门隔离目录（无 `merge`）；可与 boss、本部门及其他部长 `talk` |
+| manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/talk/note/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓），向直属下属与子部长派活验收并向上级汇报 |
 | worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `report(kind="done")` 交卷 |
 | reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | 只读 + 跑测试，**没有写权限**；可随时 `report({ to: "boss" })` 越级 |
 | planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | 纯只读调研与拆解方案；可随时 `report({ to: "boss" })` 越级 |
 
 - **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `plan` / `hire` / `update_task` / `get_task` / `finish_task` / `talk` / `pause` / `resume`（及部长侧 `worktree`）标为 `model-only`，禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
-- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 与 `manager` 的 `bash` 默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
-- manager 保留 `bash` 是为了跑测试/看仓库（和 reviewer 同理），但**没有 write/edit**——真要改文件只能派给 worker；`manager` 另持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`），主分支 `merge` 仍专属于 boss。
+- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 的 `bash` 默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
+- `manager` 与 `boss` 能力同构（持有 `write`/`edit`/`bash`/`board`/`worktree`），但受目录与层级双守卫：git 仓库内未切入本部门 `worktree` 时硬拦 `write`/`edit` 根主目录，且 `worktree merge` 严格限定合入本部门主分支（严禁自合上级或根主分支）。
 
 ### 只读是约定，不是沙箱（已接受的风险）
 
 员工会话从 Pi 的扩展配置加载 Bili（`billion-context`）后，可使用 `compress`、`decompress`、`search_context` 等已注册的上下文工具。未加载 Bili 时沿用角色工具表。通过 rack 协议显式指定的工具清单优先。
 
-`reviewer` 与 `manager` 的工具白名单里**有 `bash`**，虽在 Linux + `bwrap` 可用环境下默认开启了 `readonlySandbox` 内核只读挂载兜底，但在非 Linux、未装 `bwrap` / 禁用 user namespace 或设 `"readonlySandbox": false` 时，`bash` 仍能跑 `printf >> file`、`git checkout`、`rm`——在这些降级场景下「只读」仍是**角色约定**（工具表 + prompt），**不是文件系统层面的强制**。任何能让它们跑起命令的提示词注入，都可能让它们改到文件。
+`reviewer` 的工具白名单里**有 `bash`**，虽在 Linux + `bwrap` 可用环境下默认开启了 `readonlySandbox` 内核只读挂载兜底，但在非 Linux、未装 `bwrap` / 禁用 user namespace 或设 `"readonlySandbox": false` 时，`bash` 仍能跑 `printf >> file`、`git checkout`、`rm`——在这些降级场景下「只读」仍是**角色约定**（工具表 + prompt），**不是文件系统层面的强制**。任何能让它跑起命令的提示词注入，都可能让它改到文件。
 
 我们**故意**保留 `bash`：审查需要跑测试、看 git 历史、读构建产物，去掉它审查就只剩看代码。接受这个风险的后果与建议：
 
 - 后果一：守规矩的 reviewer 不会改文件；不守规矩的（被注入、被自己的好胜心驱使）能改。
 - 后果二：多个成员同时跑在**同一个工作目录**里，误改会直接影响别人和你的仓库。
 - 建议：跑不可信的活（外部仓库、陌生 prompt）时放进容器/一次性 clone；重要分支先提交再派活，出事能用 `git diff` 看清并回滚。
-- 想收紧时改 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS`（reviewer/manager 去掉 `bash`）——代价是审查只能读、不能跑测试。
+- 想收紧时改 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS`（`reviewer` 去掉 `bash`）——代价是审查只能读、不能跑测试。
 - `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
 - 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`，重招的第 2 代起是 `<name>.<代次>.jsonl`，与成员名同形时让位到 `sessions/<name>/<代次>.jsonl`）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
@@ -285,7 +285,7 @@ fire({ names: ["w1", "w2"] })
 | `talk({ target, text, taskId? })` | 向团队成员发送在途纠偏、阻断澄清或打回返工（限 400 字内，禁催进度、禁贴代码/日志、禁礼貌回执；打回 `pending_review` 工单会重激活账本并切回 worktree，优先传 `taskId`） |
 | `worktree({ action, taskId? })` | 查看（`list`/`show`）、本地合并（`merge`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
 | `note({ name, content })` | 写交接笔记到 `.pi/steward/notes/<name>.md` |
-| `board({ content? })` | 读写共享黑板 `.pi/steward/board.md`（不传就读） |
+| `board({ content?, department? })` | 读写根看板 `.pi/steward/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
 | `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 1 小时兜底唤醒并附在途进度与步骤快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |
 | `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
 | `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
@@ -330,7 +330,8 @@ Current: t-20261204-01 [active] · 修复 README 里的错字
 ```
 .pi/steward/
   agents/               # boss.md、角色覆盖 <role>.md 与成员专属人设 <name>.md（可改）
-  board.md              # 共享黑板：boss 写，全员通过状态块 [BOARD] 读取
+  board.md              # 根共享看板：boss 写，直属看全文、一级部门看标题大纲
+  boards/<dept>.md      # 部门级共享看板：对应部长写，本部门看全文、直属子部门看标题大纲
   facts.json            # 同任务内已完成事实与改动文件共享缓存
   map.md                # 自动生成的仓库目录与关键符号骨架
   team.json             # 花名册、部门索引和累计用量，revision 与 tombstones 记录状态转换

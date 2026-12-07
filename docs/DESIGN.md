@@ -11,7 +11,7 @@
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
 | boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `create_task` / `update_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：自建根任务、只读调研、组建团队、默认委派分工（极简改动与全局验证亲自执行）、验收结单、合入并交付 |
-| manager（部长） | read/grep/find/ls/bash/codemode + create_task/update_task/get_task/finish_task/plan/worktree/talk/hire/fire/note/report/wait（**无 write/edit**） | 部门负责人：收活拆派本部门或跨部联系其他部长、验收结单、清理本部门无效 worktree 并向上汇报 |
+| manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/talk/note/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支与工作树、拆派本部门及子部门、合入本部门分支（`merge`/`sync`）并向上级汇报（未入部门 worktree 时硬拦直写 git 根仓） |
 | worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/report/wait | 干活；部门内只可 `talk` 本部门同事与部长（禁止 `talk` boss），做完走 `report(kind="done")` |
 | reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | 只读 + 跑测试，**不能改文件**；可选审查，必说明理由，可越级 `report` 给 boss |
 | planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | 只读出计划；**可越级上报**给 boss（绕过 manager） |
@@ -23,7 +23,7 @@
   主管离任后，原主管派出的任务回执归原部门交接。没有部门可交接时，回执回到 boss。
 - rack 根据 Pi 加载后的扩展清单识别 `billion-context`，在角色工具表上额外放行该扩展已注册的上下文工具。协议显式指定的工具清单优先。
 - **角色与成员级模型/思考强度分层**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 合并（项目优先，`roleModels` / `roleThinking` 按角色合并并支持 `""` / `null` 清除全局覆盖），`hire` 与 `team.json` 支持单人 `model` / `thinkingLevel` 覆盖（支持 `provider/id`、裸 `id` 与尾部 `:thinking` 后缀）。未单独配置模型的成员默认跟随前台 boss 当前模型与思考强度，并在 `model_select` / `thinking_level_select` 切换后于下次派活前平滑重绑；rack 经 `ModelRuntime` 校验模型与凭证，未命中或无凭证时回退 Pi 默认模型并发出 warning 日志事件，不阻断任务执行。
-- **只读是约定，不是沙箱（已接受风险）**：reviewer / manager 的白名单里有 `bash`，Linux + `bwrap` 可用环境默认通过 `config.readonlySandbox = true` 对只读成员的 `bash` 套 `--ro-bind / / --tmpfs /tmp` 内核只读挂载；但这层挂载**不是「`/tmp` 常驻可写」**：`--tmpfs /tmp` 只有**单条命令生命周期**（`sandboxCommand()` 一条命令一组参数），写进 tmpfs 的内容命令结束即丢弃，**不跨下一次 bash 调用保留**；而 cwd 本身落在 `/tmp`（或 `TMPDIR`）下时 `covered()` 会跳过 `--tmpfs /tmp`（否则会把 cwd 一起遮住），此时整个 `/tmp` 随 `--ro-bind / /` 一起只读——所以「在 `/tmp` 建夹具、下一条命令再读」在沙箱里必然 ENOENT，夹具要在同一条命令里建好用完。另外在非 Linux、未安装 `bwrap`、禁用 user namespace 或显式设 `"readonlySandbox": false` 时退回角色约定，不构成跨平台强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
+- **只读是约定，不是沙箱（已接受风险）**：`reviewer` 的白名单里有 `bash`，Linux + `bwrap` 可用环境默认通过 `config.readonlySandbox = true` 对只读成员的 `bash` 套 `--ro-bind / / --tmpfs /tmp` 内核只读挂载；但这层挂载**不是「`/tmp` 常驻可写」**：`--tmpfs /tmp` 只有**单条命令生命周期**（`sandboxCommand()` 一条命令一组参数），写进 tmpfs 的内容命令结束即丢弃，**不跨下一次 bash 调用保留**；而 cwd 本身落在 `/tmp`（或 `TMPDIR`）下时 `covered()` 会跳过 `--tmpfs /tmp`（否则会把 cwd 一起遮住），此时整个 `/tmp` 随 `--ro-bind / /` 一起只读——所以「在 `/tmp` 建夹具、下一条命令再读」在沙箱里必然 ENOENT，夹具要在同一条命令里建好用完。另外在非 Linux、未安装 `bwrap`、禁用 user namespace 或显式设 `"readonlySandbox": false` 时退回角色约定，不构成跨平台强制隔离。审查需要跑测试，所以这个口子故意留着；跑不可信代码时用一次性 clone / 容器，重要分支先提交再用 `git diff` 兜底。
 - 协作原语与成员动态状态块见 [`docs/TASK-MODEL.md`](TASK-MODEL.md)：`create_task` 正式派活（含 Boss 自建根单）、`update_task` 修订未结单任务契约、`plan` 全员 2～8 步三态自驱清单（传 `[]` 清空）、`finish_task` 统一验收结单、`talk` 非阻塞纠偏与返工、`report` 向上汇报与交卷（`kind: "progress" | "blocker" | "done"`）。越级上报（`report({ to: "boss", text, kind? })`）默认给 reviewer / planner（`canEscalate`）；部门内普通 worker 仅在 `severity: "critical"` 且附非空 `reason` 时允许越级上报并抄送本部门部长。`kind: "progress"` 以 `[progress from <codename>] (… · 仍在执行中)` 非打断投递（上级空闲/等待时立即唤醒，不打断正在进行的回合），默认 `kind: "blocker"` 走高优打断。所有成员与 boss 统一共用 `LiveContext` 单块双层 `scope` / `lazyScope` 尾部重锚机制承载最新 `[BOARD]` / `[TEAM]` / `[TASKS]`：强一致字段（如成员自身任务/笔记、Boss 首建/告警/审批/外部 CLI 变更）立刻重锚，弱一致字段（如 Boss 自身工具变更、成员 `[TEAM]`/`[BOARD]` 广播）走压缩/TTL 搭便车 + 33 轮漂移上限兜底（`plan` 更新绝不触发重锚，仅在既有重锚发生时顺带渲染于 `Current` 下方）。
 - 审查是**选审**：boss 派活时决定要不要 reviewer，不要就在报告里写一句"没审，因为…"。
 
@@ -52,7 +52,7 @@
 - 任务编号、路径、基线分支及提交保存在 `worktree-index/`，启动后按 Git 工作树恢复。旧记录缺少可信基线时仍可查看。`clear` 会保留尚待验收的工作树。
 - checkout 锁分两层：前台派活持共享锁，rack 拿到目录后再持一份，`merge`/`drop` 要独占。前台退出不影响 rack 持有的锁，另一个实例也不能动正在使用的目录。隔离 worktree 内同时挂载 `worktree-guard`（`src/rack/worktree-guard.ts`），在 `tool_call` 硬拦 `git stash`（防多 worktree 共享 `.git/refs/stash` 栈并发串改他人目录）、包管理器安装/改写依赖命令与整目录 `ln -s ... node_modules`，并自动注入 `pnpm_config_verify_deps_before_run=false` 防止 pnpm 12+ 在 `pnpm check`/`pnpm unit` 前隐式重装破坏主仓软链。
 - 冲突：**不 abort**，worktree、分支与主目录里的冲突标记都保留，`conflicting` 列出冲突文件给回执。
-- 入口：boss 的 `worktree` 工具 / `/steward worktree list|show|merge|drop|prune`；部长持有仅限本部门的 `worktree`（`list`/`show`/`drop`/`prune`，严禁跨部门与 `merge`），并在 `finish_task` 后按提示清理失效 worktree。
+- 入口：boss 的 `worktree` 工具 / `/steward worktree list|show|merge|drop|prune`；部长持有本部门 `worktree`（`init`/`list`/`show`/`merge`/`sync`/`drop`/`prune`）：按需建立本部门主分支并切入部门工作树，验收合入下属/子部门分支到本部门主分支，上级前进冲突时调 `sync` 在部门工作树内自解，严禁越权自合上级或根主分支。
 - 统一任务账本：`.pi/steward/tasks.json`（version=2）通过 `TaskStore` 作为唯一任务真相源统一管理未结单任务与在途运行快照 `run`，并自动兼容迁移旧 `assigned-tasks.json`。
 - 回执投递：回给主管的回执走 `pool.insert`（followUp），空闲主管会立刻醒来汇总；`pool.say` 只写不醒，用它会让人误以为回执丢了。
 
@@ -173,7 +173,7 @@ Current: t-abc1 [active · from user]
 
 ## 共享黑板与长驻成员上下文
 
-- `.pi/steward/board.md`：boss 写目标 / 约束 / 进度，成员只读；连同个人笔记与共享事实统一由 `buildMemberState()` 注入成员的 `[STEWARD ACTIVE]` 动态状态块（`[CWD]` / `[TEAM]` / `[BOARD]` / `[NOTES]` / `[FACTS]` / `[TASKS]`），经 `LiveContext` 单块尾部锚定并采用统一的双层 `scope` / `lazyScope` 搭便车重锚策略：成员顶部系统提示词移除 `<cwd>` 并将项目内 `AGENTS.md`/技能路径归一为相对路径，真实工作目录由尾部 `[CWD]` 承载并归入强一致 `scope`（切换 worktree 立刻重锚尾部块而不击穿系统提示词与旧锚点前缓存）；成员自身任务/笔记/角色部门变动同样立刻重锚，同事列表与全局黑板变动标脏后随压缩、下次强一致重锚或 33 轮漂移兜底刷新（不再按固定时间猜缓存 TTL 过期，也不再向派活正文重复拼接 `<steward-*>` XML 标签，也不再因改黑板/招新人广播打断在途工具链缓存；`/steward compact`、显式压缩或切分支后自动重锚）。
+- `.pi/steward/board.md` 与 `.pi/steward/boards/<dept>.md`：分层共享看板——boss 维护根看板，各部门部长通过 `board` 维护本部门看板（上级可只读查看直属下级部门看板）；`buildMemberState()` 为直属成员注入根看板正文，为部门成员/部长注入「上一级看板标题大纲（经 `summarizeBoardOutline` 抽取，纳入 `lazyScope` 搭便车刷新，改上级正文不动标题零重锚）+ 本级部门看板正文（纳入 `scope` 立即生效，本级空看板不回退上级正文）」。连同个人笔记与共享事实统一承载于 `[STEWARD ACTIVE]` 动态状态块（`[CWD]` / `[TEAM]` / `[BOARD]` / `[NOTES]` / `[FACTS]` / `[TASKS]`），经 `LiveContext` 单块尾部锚定保住前缀缓存。
 - `.pi/steward/notes/<name>.md`：交接笔记通过 `appendBoundedNote()` 写入，超过字符上限（默认 8000 字）时保留最新条目并裁切最早历史，防止多轮积累撑爆成员上下文。
 - `.pi/steward/map.md` 与 `facts.json`：代码骨架优先按 `git ls-files` 与广度优先（浅层源码优先于文档）生成并提取 TS/JS/Python/Rust 类与 `impl` 方法行号，在 `mergeWorktree()` 成功后自动刷新；成员完工写共享事实时同步采集 git 实测改动文件 `touchedFiles`（排除 Steward 状态目录）；`summarizeReceipt()` 兼容中英文及 Markdown 粗体要点行。
 
