@@ -79,6 +79,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * 账本文件**存在但读不出来**（0 字节、坏 JSON、版本/条目缺必需字段）时抛出。
+ *
+ * 必须与「文件不存在 ⇒ 空账本」严格区分：后者是正常首次运行，前者是用户数据损坏，
+ * 静默当成空账本会让成员状态块、`get_task` 与下一次写盘把全部工单一起抹掉。
+ */
+export class TaskLedgerCorruptError extends Error {
+	readonly path: string;
+
+	constructor(path: string, reason: string) {
+		super(`任务账本损坏，无法读取任务记录（${reason}）：${path}`);
+		this.name = "TaskLedgerCorruptError";
+		this.path = path;
+	}
+}
+
 /** 账本里 `text` 可能是缺失/非字符串（旧版本写入、外部工具或手改过）：统一在读取边界收口成字符串。 */
 function normalizeLedgerText(text: unknown): string {
 	if (typeof text === "string") return text;
@@ -145,17 +161,29 @@ export function readTaskLedger(paths: StewardPaths): Map<string, UnifiedTaskReco
 	let tasksVersion: 0 | 1 | 2 = 0;
 
 	let rawTasks: { version?: number; tasks?: unknown[] } | undefined;
+	let rawText: string | undefined;
 	try {
-		rawTasks = JSON.parse(readFileSync(paths.tasks, "utf8")) as { version?: number; tasks?: unknown[] };
+		rawText = readFileSync(paths.tasks, "utf8");
 	} catch (error) {
+		// 只有「文件不存在」才是合法的空账本；其余读失败（权限、EISDIR…）都是用户数据坏掉。
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			throw new Error(`无法读取任务记录：${paths.tasks}`);
+			throw new TaskLedgerCorruptError(paths.tasks, `文件读取失败：${(error as Error).message}`);
+		}
+	}
+	if (rawText !== undefined) {
+		if (rawText.trim().length === 0) {
+			throw new TaskLedgerCorruptError(paths.tasks, "文件存在但是 0 字节，没有可解析的内容");
+		}
+		try {
+			rawTasks = JSON.parse(rawText) as { version?: number; tasks?: unknown[] };
+		} catch (error) {
+			throw new TaskLedgerCorruptError(paths.tasks, `JSON 解析失败：${(error as Error).message}`);
 		}
 	}
 
 	if (rawTasks !== undefined) {
 		if (!isRecord(rawTasks) || (rawTasks.version !== 1 && rawTasks.version !== 2) || !Array.isArray(rawTasks.tasks)) {
-			throw new Error(`无法读取任务记录：${paths.tasks}`);
+			throw new TaskLedgerCorruptError(paths.tasks, "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）");
 		}
 		tasksVersion = rawTasks.version;
 		if (rawTasks.version === 2) {
@@ -332,6 +360,13 @@ export interface TaskStoreMutateOptions<T = unknown> {
 /** 构造期依赖：单测可以注入告警回调与更短的重试预算。 */
 export interface TaskStoreDeps {
 	onUnpersisted?: (message: string) => void;
+	/**
+	 * 账本文件存在但读不出来（损坏/0 字节/缺字段）时上报一次。
+	 *
+	 * 与 `onUnpersisted` 分开：读坏不是「本次变更没落盘」，而是「现有盘上数据不可信」，
+	 * 启动时就必须让用户看见，不能等到第一次写盘才暴露。
+	 */
+	onReadFault?: (message: string) => void;
 	retry?: { attempts?: number; intervalMs?: number };
 }
 
@@ -349,6 +384,10 @@ export class TaskStore {
 	private readonly paths: StewardPaths;
 	private readonly deps: TaskStoreDeps;
 	private statKey: string | undefined;
+	/** 最近一次读盘失败的原因；成功读到后清空。`getTaskText` 等入口据此回可见错误而不是空账本。 */
+	private readFaultError: Error | undefined;
+	/** 已经上报过读坏的 `statKey`：同一份坏文件反复 reload 只告警一次。 */
+	private readFaultKey: string | undefined;
 	/** 同一条未落盘告警 5 秒内只报一次，避免一次锁忙把 20 多处调用点刷成告警风暴。 */
 	private lastWarning: { message: string; at: number } | undefined;
 
@@ -370,6 +409,26 @@ export class TaskStore {
 		this.reload(true);
 	}
 
+	/** 当前盘上账本是否处于「存在但读不出来」状态（undefined = 正常或尚无账本）。 */
+	get readFault(): Error | undefined {
+		return this.readFaultError;
+	}
+
+	private clearReadFault(): void {
+		this.readFaultError = undefined;
+		this.readFaultKey = undefined;
+	}
+
+	private reportReadFault(error: Error, statKey: string): void {
+		this.readFaultError = error;
+		// 同一份坏文件（statKey 不变）只报一次；修好或再坏一次（内容变化）会重新上报。
+		if (this.readFaultKey === statKey) return;
+		this.readFaultKey = statKey;
+		this.deps.onReadFault?.(
+			`任务账本读取失败，当前展示的是上一次成功读到的内存快照（原文件未被改动）：${error.message}`,
+		);
+	}
+
 	reload(force = false): void {
 		const nextKey = this.currentStatKey();
 		if (!force && nextKey === this.statKey) return;
@@ -377,9 +436,12 @@ export class TaskStore {
 			const disk = readTaskLedger(this.paths);
 			this.syncMemory(disk);
 			this.statKey = nextKey;
-		} catch {
-			// 读盘暂时失败时保留当前内存态，不静默清空；也不推进 statKey，
+			this.clearReadFault();
+		} catch (error) {
+			// 读盘失败时保留当前内存态（不静默清空），但绝不把它当「没有任务」：
+			// 记录故障并上报，让启动告警 / get_task 回执都能看见；也不推进 statKey，
 			// 否则同一文件状态下的后续普通 reload 会被缓存命中跳过、永远读不到恢复后的账本。
+			this.reportReadFault(error instanceof Error ? error : new Error(String(error)), nextKey);
 		}
 	}
 
@@ -434,6 +496,8 @@ export class TaskStore {
 			let disk: Map<string, UnifiedTaskRecord>;
 			try {
 				disk = readTaskLedger(this.paths);
+				// 本次读成功：无论之前报过什么读坏，都视为账本已恢复。
+				this.clearReadFault();
 			} catch (error) {
 				// fail-closed：绝不拿本进程内存当基底整份覆盖。那会把另一个前台刚写的工单
 				// （含 pending_review 与 lastReportText）连同回滚路线一起静默抹掉。

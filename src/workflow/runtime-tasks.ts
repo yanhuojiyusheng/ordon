@@ -249,6 +249,13 @@ const START_STATES: readonly TaskLifecycleState[] = ["active", "queued"];
  * 只有纯文本「找不到任务」而没有错误标记时，模型会把查不到当成成功返回。
  */
 export const TASK_NOT_FOUND_PREFIX = "找不到任务：";
+/**
+ * 账本文件存在但读不出来时 `getTaskText` 回执的前缀。
+ *
+ * 工具入口（`src/tools/boss/get-task.ts`）据此标 `isError`：读坏绝不能伪装成
+ * 「没有任务」或「找不到任务」，否则模型会以为账本是空的。
+ */
+export const TASK_LEDGER_UNREADABLE_PREFIX = "任务账本损坏";
 /** 收尾窗口允许的行状态：成员已 `report(done)` 会把行翻成 `pending_review`，那也是本次回合的合法终态。 */
 const SETTLE_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
 
@@ -1459,6 +1466,13 @@ export class TaskController {
 
 	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
 		this.host.reload();
+		// 读坏 ≠ 空账本：先回一条可辨认的读错，而不是在空/旧内存快照上回答「找不到任务」。
+		const ledgerFault = this.host.taskStore.readFault;
+		if (ledgerFault) {
+			return ledgerFault.message.startsWith(TASK_LEDGER_UNREADABLE_PREFIX)
+				? ledgerFault.message
+				: `${TASK_LEDGER_UNREADABLE_PREFIX}：${ledgerFault.message}`;
+		}
 		const now = Date.now();
 		const formatInlinePlan = (plan: TaskPlanSnapshot | undefined): string => {
 			if (!plan || plan.steps.length === 0) return "";
