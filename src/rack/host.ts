@@ -1085,7 +1085,18 @@ const RELEASE_DIR_TIMEOUT_MS = 15_000;
 const SPAWN_TIMEOUT_MS = 60_000;
 const SET_DIR_TIMEOUT_MS = 30_000;
 const UPDATE_BINDING_TIMEOUT_MS = 15_000;
+/**
+ * `prompt()` 等的是整轮结果（普通 prompt 不带 streaming/promptId，rack 要等 submitPrompt 跑完才回正文），
+ * 因此沿用 900s 的模型结果预算；只有插入这类「投递确认」才收短。混用时长回合会被 60s 误杀（generation-probe 就走这个入口）。
+ */
+const PROMPT_RESULT_TIMEOUT_MS = 900_000;
 const PROMPT_DELIVERY_TIMEOUT_MS = 60_000;
+/**
+ * 交接 ack 不是纯投递确认：`receiveHandover` 要等成员空闲、把交接消息真正写进会话 JSONL 才回执
+ * （交接簿靠这条凭证去重，提前 ack 会在进程崩溃时丢消息）。所以交接的单列预算与 `insertAndWait`/`settled`
+ * 的 15 分钟默认等待同量级；忙且剩的回合超过这个上限本身已被别处的 900s 收口。
+ */
+const HANDOVER_TIMEOUT_MS = 900_000;
 
 /** 成员还在持续推进工作的事件：每次收到都会刷新无活动超时计时器。 */
 const ACTIVITY_EVENTS = new Set([
@@ -1629,10 +1640,14 @@ export class RackPool implements Host {
 		}
 		const rack = await this.ensureMember(name, permit.signal);
 		permit.signal.throwIfAborted();
+		// 三类契约不能混用：交接要等写盘凭证（长等待，900s 与 insertAndWait/settled 默认同量级）；
+		// insert 只等投递确认（60s 短预算）；普通 prompt 只有整轮跑完才回正文，必须保留模型结果预算。
+		const delivery = Boolean(streaming);
+		const timeoutMs = deliveryId ? HANDOVER_TIMEOUT_MS : delivery ? PROMPT_DELIVERY_TIMEOUT_MS : PROMPT_RESULT_TIMEOUT_MS;
+		const label = deliveryId ? "sendPrompt(handover)" : streaming ? "sendPrompt(insert)" : "sendPrompt(prompt result)";
 		const data = await rack.send(deliveryId
 			? { type: "handover", name, text, deliveryId }
-			: { type: "prompt", name, text, streaming }, PROMPT_DELIVERY_TIMEOUT_MS,
-			deliveryId ? "sendPrompt(handover)" : "sendPrompt(prompt)");
+			: { type: "prompt", name, text, streaming }, timeoutMs, label);
 		return String(data.text ?? "");
 	}
 
