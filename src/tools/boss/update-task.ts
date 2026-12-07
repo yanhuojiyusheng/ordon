@@ -50,7 +50,7 @@ export function createUpdateTaskTool(
 		label: "Update Task",
 		exposure: "model-only",
 		description:
-			"根据用户新需求或推进情况局部修改未结单的任务契约（支持修改 boss 自己的根任务，或调整派给下属的 active / queued / pending_review 工单并自动同步最新 [TASKS] 状态块）。只传需要变更的字段，未传字段保持不变。",
+			"根据用户新需求或推进情况局部修改未结单的任务契约（支持修改 boss 自己的根任务，或调整派给下属的 active / queued / pending_review 工单）。契约先写入任务账本；最新 [TASKS] 状态块同步仅为尽力而为，未确认送达时下一轮/重连或 get_task 仍可读到。pending_review 返工只短时观察，未确认时回执以账本为准，勿重复触发返工。只传需要变更的字段，未传字段保持不变。",
 		promptSnippet: "局部修订自身根任务或直属未结单任务的契约字段。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {

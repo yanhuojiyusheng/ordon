@@ -6127,6 +6127,176 @@ await check("rework_task 扩容至 1200 字并持久化 [最新返工要求] 至
 	}
 });
 
+await check("update_task 推送无确认/insert 永不完成：及时回已保存与尽力而为，唤醒指向账本，恢复后下一轮可读", async () => {
+	const { createUpdateTaskTool } = await load("tools/boss/update-task.js");
+	const { createMemberUpdateTaskTool } = await load("tools/member/update-task.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-update-delivery-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-update-delivery", deliverToBoss: () => {} });
+		const originalSync = rt.syncMemberContext;
+		// 合成一个 active 成员工单：insert 先置空，避免真的起回合。
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const task = await rt.createTask("阿岩", "初始契约", "m_fix");
+		assert(typeof task.taskId === "string", `应建立成员工单：${JSON.stringify(task)}`);
+
+		// 1) 正常成员入口：状态块推送永不回执，活动回合 insert 也永不完成；不得等 30s / 完整空闲回合。
+		rt.syncMemberContext = () => new Promise(() => {});
+		rt.pool.insert = () => new Promise(() => {});
+		const emitted = [];
+		const memberTool = createMemberUpdateTaskTool(
+			1,
+			(event) => {
+				emitted.push(event);
+				return true;
+			},
+			(request) => rt.handleMemberRpc("m_fix", request),
+		);
+		const started = Date.now();
+		const memberRes = await memberTool.execute("u-hang", { taskId: task.taskId, goal: "推送未确认后的目标" });
+		const elapsed = Date.now() - started;
+		assert(elapsed < 2000, `推送无确认+insert 永不完成时也必须及时返回，实际 ${elapsed}ms`);
+		const memberText = memberRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+		assert(
+			!memberRes.isError && memberRes.details?.status === "completed"
+				&& memberText.includes("契约已保存到任务账本")
+				&& memberText.includes("尽力而为")
+				&& memberText.includes(`get_task({ taskId: "${task.taskId}" })`)
+				&& memberText.includes("无需重复调用 update_task"),
+			`成员入口应返回已保存但同步未确认：${JSON.stringify(memberRes)}`,
+		);
+		assert(emitted.length === 0, `走同步 RPC 时不得回退单向事件：${JSON.stringify(emitted)}`);
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("推送未确认后的目标"), "账本正文必须已更新");
+
+		// 2) boss 入口同样不被挂起的 insert 拖住。
+		const bossTool = createUpdateTaskTool(() => rt);
+		const bossStarted = Date.now();
+		const bossRes = await bossTool.execute("u-boss-hang", { taskId: task.taskId, goal: "boss 入口未确认后的目标" }, undefined, undefined, { cwd: dir });
+		assert(Date.now() - bossStarted < 2000, "boss 入口也不得等待永不完成的 insert");
+		const bossText = bossRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+		assert(
+			!bossRes.isError && bossRes.details?.status === "updated" && bossText.includes("尽力而为") && bossText.includes("无需重复调用 update_task"),
+			`boss 入口应返回尽力而为回执：${bossText}`,
+		);
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("boss 入口未确认后的目标"), "账本正文必须已更新");
+
+		// 3) 恢复：不再挂起后，下一次同步能重建出账本里的最新契约。
+		rt.syncMemberContext = originalSync;
+		rt.pool.insert = async () => "";
+		await rt.syncMemberContext("w1", true);
+		assert(rt.memberContextOf("w1").state.includes("boss 入口未确认后的目标"), "恢复后下一轮拉取应读到最新契约");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("pending_review 成员 update_task：返工拒绝/永不返回/正常及时均以已保存契约返回 updated，未确认不得硬判或诱导重试", async () => {
+	const { createMemberUpdateTaskTool } = await load("tools/member/update-task.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-update-pending-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-update-pending", deliverToBoss: () => {} });
+		// 合成 pending_review：首轮正常交卷，后续不改口。
+		rt.pool.runTask = async () => ({ status: "done", text: "首轮完成，等待验收" });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		rt.syncMemberContext = async () => {};
+		const task = await rt.createTask("w1", "待验收的初始契约", "m_fix");
+		await rt.settlePending(2000);
+		const pendingRec = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
+		assert(pendingRec?.state === "pending_review", `前置：任务应进入 pending_review：${JSON.stringify(pendingRec)}`);
+
+		const originalRework = rt.tasks.reworkTask;
+		const runMemberUpdate = async (suffix) => {
+			const tool = createMemberUpdateTaskTool(1, () => true, (request) => rt.handleMemberRpc("m_fix", request));
+			const started = Date.now();
+			const res = await tool.execute(`u-${suffix}`, { taskId: task.taskId, goal: `${suffix} 后的新契约` });
+			return { res, elapsed: Date.now() - started };
+		};
+		const recOf = () => rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
+		const textOf = (res) => res.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+
+		// 1) reworkTask 抛错（契约/返工状态已落盘后才异常）：不得让 RPC 把整个更新报失败。
+		rt.tasks.reworkTask = async () => {
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(task.taskId);
+				if (rec) {
+					rec.state = "active";
+					rec.lastReworkText = "测试异常：同步抛错";
+					markDirty();
+				}
+			});
+			throw new Error("测试异常：同步抛错");
+		};
+		const thrown = await runMemberUpdate("异常拒绝");
+		assert(
+			!thrown.res.isError && thrown.res.details?.status === "completed" && thrown.res.details?.reactivated === undefined
+				&& textOf(thrown.res).includes("契约已保存，返工结果未确认")
+				&& textOf(thrown.res).includes(`get_task({ taskId: "${task.taskId}" })`)
+				&& !textOf(thrown.res).includes("返工已确认")
+				&& !textOf(thrown.res).includes("重试"),
+			`返工抛错应返回 updated 且只报未确认：${JSON.stringify(thrown.res)}`,
+		);
+		assert(recOf()?.state === "active", "返工抛错后账本已落盘的状态不应被回滚");
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("异常拒绝 后的新契约"), "返工抛错时账本正文必须已更新");
+		// 为后续场景恢复待验收前置（抛错模拟本身已经落盘 active）。
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(task.taskId);
+			if (rec) {
+				rec.state = "pending_review";
+				rec.lastReworkText = undefined;
+				markDirty();
+			}
+		});
+
+		// 1b) 明确拒绝（及时返回 ok:false）：账本仍 pending_review，契约已保存；不得报成更新失败。
+		rt.tasks.reworkTask = async () => ({ ok: false, status: "blocked", message: "测试拒绝：归属已改派" });
+		const rejected = await runMemberUpdate("明确拒绝");
+		assert(
+			!rejected.res.isError && rejected.res.details?.status === "completed" && rejected.res.details?.reactivated === undefined
+				&& textOf(rejected.res).includes("契约已保存到任务账本") && textOf(rejected.res).includes("返工未激活") && textOf(rejected.res).includes("测试拒绝：归属已改派")
+				&& !textOf(rejected.res).includes("返工结果未确认"),
+			`明确拒绝应返回 updated 且保留原因：${JSON.stringify(rejected.res)}`,
+		);
+		assert(recOf()?.state === "pending_review", "明确拒绝后账本仍应 pending_review");
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("明确拒绝 后的新契约"), "明确拒绝时账本正文必须已更新");
+
+		// 2) reworkTask 永不返回：边界只短等，不耗尽 RPC；不得硬判成功/失败，也不得诱导重试。
+		rt.tasks.reworkTask = () => new Promise(() => {});
+		const hung = await runMemberUpdate("未确认");
+		assert(hung.elapsed < 2500, `reworkTask 永不返回时必须短等返回，实际 ${hung.elapsed}ms`);
+		assert(
+			!hung.res.isError && hung.res.details?.status === "completed"
+				&& textOf(hung.res).includes("契约已保存，返工结果未确认")
+				&& textOf(hung.res).includes(`get_task({ taskId: "${task.taskId}" })`)
+				&& textOf(hung.res).includes("勿重复触发 rework_task")
+				&& !textOf(hung.res).includes("重试")
+				&& !textOf(hung.res).includes("返工已确认"),
+			`未确认返工应返回 updated 且不诱导重试：${JSON.stringify(hung.res)}`,
+		);
+		assert(recOf()?.state === "pending_review", "未确认时不得擅自改账本状态");
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("未确认 后的新契约"), "未确认时账本正文必须已更新");
+
+		// 3) 正常及时：真实 reworkTask 成功，回报真实状态与已确认。
+		rt.tasks.reworkTask = originalRework;
+		rt.pool.runTask = () => new Promise(() => {});
+		const timely = await runMemberUpdate("已确认");
+		const confirmedRec = recOf();
+		assert(
+			!timely.res.isError && timely.res.details?.status === "completed" && timely.res.details?.reactivated === true
+				&& (confirmedRec?.state === "active" || confirmedRec?.state === "queued")
+				&& textOf(timely.res).includes("返工已确认")
+				&& textOf(timely.res).includes(`状态：${confirmedRec?.state}`),
+			`正常及时返工应返回真实 active/queued 与已确认：${JSON.stringify({ res: timely.res, state: confirmedRec?.state })}`,
+		);
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("已确认 后的新契约"), "正常返工时账本正文必须已更新");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("成员管理工具同步 RPC：当轮返回真实 taskId/看板/diff/报错且零 [from steward] 唤醒，worktree init 与超阈值 hire 不死锁", async () => {
 	const { createMemberTools } = await load("tools/member/index.js");
 	const { toolsForRole } = await load("rack/rack-protocol.js");

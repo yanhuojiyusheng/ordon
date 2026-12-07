@@ -136,6 +136,37 @@ type ReworkDelivery = "schedule" | "join" | "defer";
 /** `sendTalk` 一次投递里「没送到」的汇总：理由文案 + 涉及的 taskId。 */
 type DeliveryMisses = { reasons: string[]; ids: Set<string>; ledger: Map<string, AssignedTaskRecord> };
 
+const REWORK_OBSERVE_TIMEOUT_MS = 1_000;
+
+/**
+ * update_task 对待验收工单的返工只做**边界观察**：返工正文/状态已落账本后，reworkTask 还可能卡在 [TASKS]
+ * 推送或活动回合 insert（无确认回执，甚至永不返回）。这里只短期等它给出正常结论：
+ * - 超时/拒绝只结束等待，不取消、不二次触发，也不会留下未处理的 rejection；
+ * - 调用方按「契约已保存、返工结果未确认」回报，绝不把已落盘的契约判成整体失败。
+ */
+type ReworkObservation =
+	| { status: "settled"; result: ReworkTaskResult }
+	| { status: "unconfirmed" };
+
+function observeRework(promise: Promise<ReworkTaskResult>, timeoutMs = REWORK_OBSERVE_TIMEOUT_MS): Promise<ReworkObservation> {
+	return new Promise((resolve) => {
+		let finished = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const finish = (observation: ReworkObservation) => {
+			if (finished) return;
+			finished = true;
+			if (timer) clearTimeout(timer);
+			resolve(observation);
+		};
+		timer = setTimeout(() => finish({ status: "unconfirmed" }), timeoutMs);
+		timer.unref?.();
+		promise.then(
+			(result) => finish({ status: "settled", result }),
+			() => finish({ status: "unconfirmed" }),
+		);
+	});
+}
+
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
 	if (signal.aborted) {
@@ -2246,42 +2277,70 @@ export class TaskController {
 				taskId: cleanId,
 				target: "boss",
 				codename: "boss",
-				message: `已更新根任务 ${cleanId}（已同步至最新 [TASKS]）。`,
+				message: `已更新根任务 ${cleanId}（契约已保存到任务账本，下一轮 [TASKS] 会刷新）。`,
 			};
 		}
 
 		const codename = this.host.codenameOf(record.target);
 		// 待验收单的契约修订必须真把工单打回返工（成员才会看到可执行的 Current）；
 		// `sendTalk` 也会拒（暂停/账本未落盘/会话不可用），那时不能对上级假报「已重激活」。
+		// 契约已经落账本；[TASKS] 热推送与活动回合唤醒都只是尽力而为：
+		// setContext 在没有 rack 时直接返回、吞掉 push 错误，insert 也可能等完整个空闲回合（默认 900s）。
+		// 这里只后台发起，不让更新回执等它们，也不把「无人确认」说成「已同步」。
 		let reactivateError: string | undefined;
-		let reactivatedState: TaskLifecycleState | undefined;
+		let reworkConfirmed = false;
+		let reworkUnconfirmed = false;
+		let settledState: TaskLifecycleState | undefined;
 		if (prevState === "pending_review") {
-			const reactivated = await this.reworkTask(
-				actor,
-				cleanId,
-				`任务 ${cleanId} 契约已更新，请按最新状态块 [TASKS] 完成调整后重新提交验收。`,
+			// 返工正文/状态可能已经落账，而 reworkTask 还卡在无确认的同步/唤醒上；边界只短期观察，
+			// 超时或异常不能被当成「整个更新失败」，也不能据此再触发一次返工。
+			const observation = await observeRework(
+				this.reworkTask(
+					actor,
+					cleanId,
+					`任务 ${cleanId} 契约已更新，请按最新状态块 [TASKS] 完成调整后重新提交验收。`,
+				),
 			);
-			if (!reactivated.ok) {
-				reactivateError = reactivated.message ?? "返工未激活";
-				await this.host.syncMemberContext(record.target, true).catch(() => {});
+			if (observation.status === "settled") {
+				try {
+					this.reloadAssignedTasks();
+					settledState = this.host.assignedTasks.get(cleanId)?.state;
+				} catch {
+					// 账本读失败不影响已保存的契约：按未确认回报，交给 get_task 核对。
+				}
+				if (observation.result.ok && (settledState === "active" || settledState === "queued")) {
+					reworkConfirmed = true;
+				} else if (!observation.result.ok && settledState === "pending_review") {
+					// 账本仍停在 pending_review：这是明确拒绝，不是投递异常。
+					reactivateError = observation.result.message ?? "返工未激活";
+					void this.host.syncMemberContext(record.target, true).catch(() => {});
+				} else {
+					// reworkTask 已报错但账本已变成 active/queued，或成功却未见状态：不硬判成功/失败。
+					reworkUnconfirmed = true;
+				}
 			} else {
-				reactivatedState = reactivated.state;
+				reworkUnconfirmed = true;
 			}
 		} else {
-			await this.host.syncMemberContext(record.target, true).catch(() => {});
+			void this.host.syncMemberContext(record.target, true).catch(() => {});
 			if (prevState === "active") {
 				const targetMember = this.host.team.members[record.target];
 				const streaming = targetMember && isSuperiorOf(this.host.team, actor, targetMember) ? "steer" : "followUp";
+				// 状态块是否已推到活动会话无从确认（也没有确认回执），唤醒必须指向账本而不是未经确认的 [TASKS]。
 				void this.host.pool
 					.insert(
 						record.target,
-						`[from ${actorLabel}]\n任务 ${cleanId} 契约已更新（见下方最新状态块 [TASKS]），请按新契约推进。`,
+						`[from ${actorLabel}]\n任务 ${cleanId} 契约已在账本更新，请调用 get_task({ taskId: "${cleanId}" }) 核对最新正文后按新契约推进。`,
 						undefined,
 						streaming,
 					)
 					.catch(() => {});
 			}
 		}
+		const syncNote = prevState === "active"
+			? `[TASKS] 即时同步与活动回合唤醒均为尽力而为，未确认送达时成员下一轮/重连或 get_task({ taskId: "${cleanId}" }) 会读到最新契约`
+			: `[TASKS] 即时同步为尽力而为，未确认送达时成员下一轮/重连或 get_task({ taskId: "${cleanId}" }) 会读到最新契约`;
+		const confirmedState = settledState === "queued" ? "queued" : "active";
 		this.host.emitViz({
 			kind: "message",
 			from: actor,
@@ -2293,24 +2352,22 @@ export class TaskController {
 			summary: `更新任务：${extractTaskGoal(nextText)}`,
 		});
 		this.host.onChange();
-		// 回执状态一律以账本为准：排队中的 A 只能报 queued，不得因走的是修订入口就谎报 active。
-		const resultState = reactivatedState ?? prevState;
 		return {
 			ok: true,
 			taskId: cleanId,
 			target: record.target,
 			codename,
-			state: resultState,
-			...(prevState === "pending_review" && !reactivateError ? { reactivated: true } : {}),
+			state: prevState === "pending_review" ? settledState : prevState,
+			...(reworkConfirmed ? { reactivated: true } : {}),
 			...(warnings.length > 0 ? { warnings } : {}),
 			message:
 				prevState !== "pending_review"
-					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）。`
-					: reactivateError
-						? `已更新 ${codename} 的任务 ${cleanId}，但返工未激活（${reactivateError}）；成员没有按新契约重做，请稍后重试或改派。`
-						: reactivatedState === "queued"
-							? `已更新 ${codename} 的任务 ${cleanId}（状态：已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行）。`
-							: `已更新 ${codename} 的任务 ${cleanId}（状态：已重激活为 active）。`,
+					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）；契约已保存到任务账本，${syncNote}，无需重复调用 update_task。`
+					: reworkConfirmed
+						? `已更新 ${codename} 的任务 ${cleanId}（状态：${confirmedState}）；契约已保存到任务账本，返工已确认。`
+						: reworkUnconfirmed
+							? `已更新 ${codename} 的任务 ${cleanId}，契约已保存，返工结果未确认，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
+							: `已更新 ${codename} 的任务 ${cleanId}，契约已保存到任务账本，但返工未激活（${reactivateError}）；如需继续，请核对原因后调用 rework_task 或改派，无需重复调用 update_task。`,
 		};
 	}
 
