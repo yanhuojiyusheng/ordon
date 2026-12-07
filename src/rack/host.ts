@@ -231,7 +231,7 @@ export class RackProcess {
 		if (spawning) await spawning;
 		const want = { cwd: dir ?? this.cwd, worktreeLock };
 		if (this.spawned.has(member)) {
-			await this.send(this.spawnFrame(member, "cwd", want));
+			await this.send(this.spawnFrame(member, "cwd", want), SET_DIR_TIMEOUT_MS, "setDir(cwd)");
 		}
 		if (dir) this.dirs.set(member, want);
 		else this.dirs.delete(member);
@@ -251,7 +251,7 @@ export class RackProcess {
 	async updateBinding(member: string): Promise<void> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
-		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"));
+		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"), UPDATE_BINDING_TIMEOUT_MS, "updateBinding(rebind)");
 	}
 
 	/** 成员在当前活着的 rack 里是否已有活跃会话（用于非冷启动静默投递）。 */
@@ -678,7 +678,7 @@ export class RackProcess {
 	/** 真正发 spawn 帧的那一半（与「等旧会话丢弃」解耦，避免 promise 自环）。 */
 	#spawnNow(name: string): Promise<void> {
 		if (this.spawned.has(name)) return Promise.resolve();
-		const task = this.send(this.spawnFrame(name, "spawn"))
+		const task = this.send(this.spawnFrame(name, "spawn"), SPAWN_TIMEOUT_MS, "spawnMember(spawn)")
 			.then(() => {
 				this.spawned.add(name);
 				if (!this.pendingRecover.delete(name)) return;
@@ -874,29 +874,33 @@ export class RackProcess {
 	}
 
 	/** 会话管理和既有 RPC 调用沿用默认时限，跟踪式任务显式传入其时限。 */
-	send(cmd: Record<string, unknown>, timeoutMs = 900_000): Promise<Record<string, unknown>> {
+	send(cmd: Record<string, unknown>, timeoutMs = 900_000, timeoutLabel?: string): Promise<Record<string, unknown>> {
 		// 启动失败要变成 rejected promise：`send(...).catch()` 的调用方不少，同步抛出会绕过它们。
 		try {
 			this.ensure();
 		} catch (error) {
 			return Promise.reject(error);
 		}
-		return this.dispatch(cmd, timeoutMs);
+		return this.dispatch(cmd, timeoutMs, timeoutLabel);
 	}
 
-	private dispatch(cmd: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
+	private dispatch(cmd: Record<string, unknown>, timeoutMs: number, timeoutLabel?: string): Promise<Record<string, unknown>> {
 		const child = this.child;
 		const stdin = child?.stdin;
 		if (!child || !stdin) return Promise.reject(new Error(`rack ${this.name} is not running`));
 		const id = `c${++this.seq}`;
 		const line = `${JSON.stringify({ id, ...cmd })}\n`;
-		const label = cmd.type === "prompt" && cmd.promptId ? "prompt delivery"
-			: cmd.type === "wait-settled" ? "wait-settled registration" : String(cmd.type);
+		// label 优先用调用方给的入口名（超时回执要能看出是哪一步超的），否则按 cmd.type 兜底。
+		const label = timeoutLabel ?? (cmd.type === "prompt" && cmd.promptId ? "prompt delivery"
+			: cmd.type === "wait-settled" ? "wait-settled registration" : String(cmd.type));
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s`));
+				// 回执写明入口与当前上限：只看「after 15s」分不清是哪个入口被拖住。
+				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s (limit ${timeoutMs}ms)`));
 			}, timeoutMs);
+			// 长时限的定时器不能自己撑着进程不退出：派活停在没人回帧的 RPC 上时，前台退出要能立刻退。
+			timer.unref?.();
 			// 写入失败要当场结算：以前只在 Promise executor 里裸调 write，同步抛错留下的
 			// pending 与长计时器要等超时才被回收，异步回调错误则完全丢失，调用方白等到时限。
 			const failWrite = (error: Error) => {
@@ -1071,6 +1075,14 @@ export class RackProcess {
 type PromptSettlement = { text?: string; error?: string; crash?: boolean; timedOut?: boolean; timeoutKind?: "idle" | "max" };
 /** `release-dir` RPC 短超时（ms）：避免卡死工具未响应 `abort` 时按 900s 默认 RPC 超时锁死队列与 worktree 锁。 */
 const RELEASE_DIR_TIMEOUT_MS = 15_000;
+/**
+ * 会话生命周期 RPC 的入口时限（ms）。900s 默认值只留给真正要长等的活；下面几个入口
+ * 只等「投递/重建/重绑」确认，快慢差的是会话冷启，不该让一个死子进程把前台挂 15 分钟。
+ */
+const SPAWN_TIMEOUT_MS = 60_000;
+const SET_DIR_TIMEOUT_MS = 30_000;
+const UPDATE_BINDING_TIMEOUT_MS = 15_000;
+const PROMPT_DELIVERY_TIMEOUT_MS = 60_000;
 
 /** 成员还在持续推进工作的事件：每次收到都会刷新无活动超时计时器。 */
 const ACTIVITY_EVENTS = new Set([
@@ -1616,7 +1628,8 @@ export class RackPool implements Host {
 		permit.signal.throwIfAborted();
 		const data = await rack.send(deliveryId
 			? { type: "handover", name, text, deliveryId }
-			: { type: "prompt", name, text, streaming });
+			: { type: "prompt", name, text, streaming }, PROMPT_DELIVERY_TIMEOUT_MS,
+			deliveryId ? "sendPrompt(handover)" : "sendPrompt(prompt)");
 		return String(data.text ?? "");
 	}
 
