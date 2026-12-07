@@ -5216,3 +5216,20 @@ await check("嵌套合并目标加锁：目标工作树正被独占使用时拒�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("departmentWorktreeId 边界：含大写防大小写碰撞，git 非法分支形态（.lock / .. / 尾点）走哈希且全部通过 git check-ref-format", () => {
+	const dir = freshRepo("wt-dept-id-edge");
+	try {
+		assert(wt.departmentWorktreeId("eng") === "dept-eng", "纯小写安全 ASCII 名保持可读");
+		const upper = wt.departmentWorktreeId("Eng");
+		assert(/^dept-u-[a-f0-9]{12}$/.test(upper) && upper.toLowerCase() !== wt.departmentWorktreeId("eng").toLowerCase(), `大小写不同部门名不得在大小写不敏感文件系统碰撞：${upper}`);
+		for (const bad of ["ops.lock", "a..b", "eng.", "u-1234567890ab"]) {
+			const id = wt.departmentWorktreeId(bad);
+			assert(/^dept-u-[a-f0-9]{12}$/.test(id), `${bad} 应走哈希防非法分支或前缀碰撞，实际：${id}`);
+			const branch = wt.worktreeBranch(id);
+			assert(wt.git(dir, ["check-ref-format", "--branch", branch]).ok, `生成的分支名必须合法：${branch}`);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

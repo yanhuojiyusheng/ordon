@@ -207,17 +207,24 @@ function slug(taskId: string): string {
 	return cleaned.replace(/^[-.]+/, "").slice(0, 64) || "task";
 }
 
-const ASCII_DEPT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const ASCII_DEPT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
 /**
- * 为部门主分支工作树生成稳定、无碰撞、纯 ASCII 的 taskId（同时用作目录名、分支后缀与锁名）。
- * 纯 ASCII 短部门名保持可读（如 `dept-eng`）；中文或特殊字符部门名走 SHA-256 截断哈希（`dept-u-<12hex>`），
- * 杜绝 `slug()` 将不同中文部门名折叠成同一名字。
+ * 为部门主分支工作树生成稳定、无碰撞、纯 ASCII 且合法的 git 分支 taskId（同时用作目录名、分支后缀与锁名）。
+ * 纯小写 ASCII 短部门名保持可读（如 `dept-eng`）；含大写（防 macOS/Windows 大小写不敏感文件系统碰撞）、
+ * 非 ASCII、特殊字符或 git 禁用的分支名形态（`..`、末尾 `.`、`.lock` 后缀）统一走 SHA-256 截断哈希（`dept-u-<12hex>`），
+ * 杜绝 `slug()` 折叠碰撞或 `git worktree add -b` 因非法分支名失败。
  */
 export function departmentWorktreeId(department: string): string {
 	const name = department.trim();
 	if (!name) throw new Error("部门名不能为空，无法生成部门主分支标识");
-	if (ASCII_DEPT_ID_RE.test(name) && !name.startsWith("u-")) {
+	if (
+		ASCII_DEPT_ID_RE.test(name) &&
+		!name.startsWith("u-") &&
+		!name.includes("..") &&
+		!name.endsWith(".") &&
+		!name.endsWith(".lock")
+	) {
 		return `dept-${name}`;
 	}
 	const hash = createHash("sha256").update(name, "utf8").digest("hex").slice(0, 12);
