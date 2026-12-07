@@ -42,12 +42,14 @@ import {
 	RECALL_WINDOW_MS,
 	recallsOf,
 	loadTeam,
+	readDepartmentBoard,
 	removeDepartmentBoard,
 	restoreMember,
 	reviveDepartment,
 	saveTeam,
 	saveTeamNow,
 	validateHireMembers,
+	writeDepartmentBoard,
 } from "../team/team.js";
 import { isStaffRole, type Member, type Team } from "../team/types.js";
 import {
@@ -66,6 +68,9 @@ import {
 	type ArchiveFile,
 	type ArchiveTask,
 	readReportDigest,
+	removeDepartmentBoardSnapshot,
+	saveDepartmentBoardSnapshot,
+	takeDepartmentBoardSnapshot,
 	writeArchive,
 	writeDepartmentArchive,
 } from "./suspend.js";
@@ -1713,6 +1718,8 @@ export class RosterController {
 				return { ok: false, message: (error as Error).message };
 			}
 			await this.refreshDissolvedChildDepartments(promotedChildDepartments, beforeBindings);
+			removeDepartmentBoard(this.host.paths, department);
+			removeDepartmentBoardSnapshot(this.host.paths, department);
 			this.host.onChange();
 			const worktreeNotice = this.dissolvedWorktreeNotice(department);
 			return { ok: true, message: `已解散空部门「${department}」${worktreeNotice ? `\n⚠ ${worktreeNotice}` : ""}` };
@@ -1755,12 +1762,19 @@ export class RosterController {
 				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
 			this.flushStoppedTaskHistory(removedStopped, "部门解散，任务停止");
+			const boardContent = readDepartmentBoard(this.host.paths, department);
 			const archive = writeDepartmentArchive(
 				this.host.paths,
 				department,
 				this.flushArchives(archives),
 				note || "部门解散，成员整批暂离",
+				{ board: boardContent },
 			);
+			if (boardContent.trim()) {
+				saveDepartmentBoardSnapshot(this.host.paths, department, boardContent, deadline);
+			} else {
+				removeDepartmentBoardSnapshot(this.host.paths, department);
+			}
 			removeDepartmentBoard(this.host.paths, department);
 			const postCommitWarnings: string[] = [];
 			const worktreeNotice = this.dissolvedWorktreeNotice(department);
@@ -1840,6 +1854,8 @@ export class RosterController {
 		const maxTeamSize = this.host.config.maxTeamSize;
 		let failure: string | undefined;
 		const restored: Member[] = [];
+		const revivedDepartments: string[] = [];
+		const recallStartedAt = Date.now();
 		let beforeBindings = new Map<string, string>();
 		try {
 			this.commitRecall((disk) => {
@@ -1871,6 +1887,7 @@ export class RosterController {
 						reviveDepartment(disk, name);
 						if (!disk.departments.some((dept) => dept.name === name)) {
 							disk.departments.push({ name, manager: "", members: [] });
+							revivedDepartments.push(name);
 						}
 					}
 				}
@@ -1892,6 +1909,12 @@ export class RosterController {
 			return { ok: false, message: (error as Error).message };
 		}
 		if (failure) return { ok: false, message: failure };
+		// 整部门召回且该部门刚被恢复时，从暂离快照恢复原部门看板（在 wire / broadcastMemberContexts 之前，让成员立刻看到）。
+		for (const name of revivedDepartments) {
+			if (readDepartmentBoard(paths, name).trim()) continue;
+			const snapshot = takeDepartmentBoardSnapshot(paths, name, recallStartedAt);
+			if (snapshot !== undefined) writeDepartmentBoard(paths, name, snapshot);
+		}
 		for (const member of restored) {
 			this.host.wire(member);
 			this.host.tracker.markAlive(member.name);

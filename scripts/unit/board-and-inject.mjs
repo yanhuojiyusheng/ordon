@@ -1869,3 +1869,56 @@ await check("scoped-board：分层看板读写、大纲抽取、二级隔离与�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("部门看板解散与召回：有成员解散存档并随整部门召回恢复，空部门解散同样清理且不留给新建同名部门", async () => {
+	const { loadTeam, saveTeam, hireMembers, readDepartmentBoard, writeDepartmentBoard } = await load("team/team.js");
+	const { saveDepartmentBoardSnapshot, takeDepartmentBoardSnapshot } = await load("workflow/suspend.js");
+	const { dir, paths } = freshProject("dept-board-dissolve-recall");
+	try {
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [
+			{ name: "研发部", manager: "m1", members: ["m1", "w1"] },
+			{ name: "空部门", manager: "", members: [] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.abort = async () => {};
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		try {
+			// 1) 空部门解散也必须清理部门看板，不能遗留给后续新建的同名部门
+			writeDepartmentBoard(paths, "空部门", "# 旧空部门看板\n旧内容");
+			const emptyRes = await rt.suspendDepartment("空部门");
+			assert(emptyRes.ok, `解散空部门应成功：${emptyRes.message}`);
+			assert(readDepartmentBoard(paths, "空部门") === "", "解散空部门后活跃看板应已清理");
+
+			// 2) 有成员部门解散：看板写入归档、清活跃文件，整部门召回后自动恢复且成员立即可见
+			const boardText = "# 研发排期\n先收口分形看板与嵌套工作树";
+			writeDepartmentBoard(paths, "研发部", boardText);
+			const dissolved = await rt.suspendDepartment("研发部", "暂离测试");
+			assert(dissolved.ok && dissolved.archive, `解散研发部应成功并产出归档：${dissolved.message}`);
+			assert(readFileSync(dissolved.archive, "utf8").includes("先收口分形看板与嵌套工作树"), "部门解散归档应包含部门看板快照");
+			assert(readDepartmentBoard(paths, "研发部") === "", "解散后活跃部门看板应清理，新建同名部门不会误继承");
+
+			const recalled = await rt.recall("研发部", { department: true });
+			assert(recalled.ok, `窗口内整部门召回应成功：${recalled.message}`);
+			assert(readDepartmentBoard(paths, "研发部") === boardText, `整部门召回后应恢复原部门看板，实际：${readDepartmentBoard(paths, "研发部")}`);
+			assert(rt.memberContextOf("w1")?.state.includes("先收口分形看板与嵌套工作树"), "召回后成员上下文应立即可见恢复后的部门看板");
+
+			// 3) 过期快照不能恢复且应被清理
+			const now = Date.now();
+			saveDepartmentBoardSnapshot(paths, "过期部", "旧内容", now - 1000);
+			assert(takeDepartmentBoardSnapshot(paths, "过期部", now) === undefined, "超过召回截止时间的看板快照不应恢复");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

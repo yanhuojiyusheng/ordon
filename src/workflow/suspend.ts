@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertSafeName, type StewardPaths } from "../project/paths.js";
 import type { Member } from "../team/types.js";
@@ -62,6 +62,72 @@ export function departmentArchiveFile(paths: StewardPaths, department: string, f
 	const label = department.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
 	const key = createHash("sha256").update(department).digest("hex").slice(0, 16);
 	return join(paths.archive, `dept-${label ? `${label}-` : ""}${key}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
+}
+
+/** 供召回窗口内恢复部门看板用的临时快照文件（位于 archive 目录，不混入活跃 boards/）。 */
+export function departmentBoardSnapshotFile(paths: Pick<StewardPaths, "archive">, department: string): string {
+	const key = createHash("sha256").update(department.trim(), "utf8").digest("hex").slice(0, 16);
+	return join(paths.archive, `dept-board-${key}.json`);
+}
+
+/** 保存解散部门的看板快照（与成员暂离共享同一个召回截止时间 deadline）。 */
+export function saveDepartmentBoardSnapshot(
+	paths: Pick<StewardPaths, "archive">,
+	department: string,
+	content: string,
+	deadline: number,
+): string {
+	mkdirSync(paths.archive, { recursive: true });
+	const file = departmentBoardSnapshotFile(paths, department);
+	const tmp = `${file}.${process.pid}.tmp`;
+	writeFileSync(tmp, JSON.stringify({ department: department.trim(), content, deadline }), "utf8");
+	renameSync(tmp, file);
+	return file;
+}
+
+/**
+ * 取出并消费召回窗口内的部门看板快照：
+ * 无论是否过期都会删除快照文件；仅当未过期且部门名匹配时返回原看板正文。
+ */
+export function takeDepartmentBoardSnapshot(
+	paths: Pick<StewardPaths, "archive">,
+	department: string,
+	now = Date.now(),
+): string | undefined {
+	const name = department.trim();
+	if (!name) return undefined;
+	const file = departmentBoardSnapshotFile(paths, name);
+	let raw: string;
+	try {
+		raw = readFileSync(file, "utf8");
+	} catch {
+		return undefined;
+	}
+	try {
+		rmSync(file, { force: true });
+	} catch {
+		// 忽略并发清理
+	}
+	try {
+		const parsed = JSON.parse(raw) as { department?: unknown; content?: unknown; deadline?: unknown };
+		if (parsed.department !== name || typeof parsed.content !== "string" || typeof parsed.deadline !== "number") {
+			return undefined;
+		}
+		return parsed.deadline >= now ? parsed.content : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 清理已不再需要的部门看板暂离快照（空部门解散或无看板内容时调用）。 */
+export function removeDepartmentBoardSnapshot(paths: Pick<StewardPaths, "archive">, department: string): void {
+	const name = department.trim();
+	if (!name) return;
+	try {
+		rmSync(departmentBoardSnapshotFile(paths, name), { force: true });
+	} catch {
+		// 忽略不存在或并发已清理的场景。
+	}
 }
 
 /**
@@ -133,6 +199,7 @@ export function writeDepartmentArchive(
 	department: string,
 	entries: Array<{ file: ArchiveFile; path: string }>,
 	reason: string,
+	options?: { board?: string },
 ): string {
 	mkdirSync(paths.archive, { recursive: true });
 	const now = entries[0]?.file.firedAt ?? Date.now();
@@ -144,6 +211,10 @@ export function writeDepartmentArchive(
 	lines.push("", "## 成员归档", "");
 	for (const entry of entries) {
 		lines.push(`- ${entry.file.codename}（${entry.file.name}）→ ${entry.path}`);
+	}
+	const board = options?.board?.trim();
+	if (board) {
+		lines.push("", "## 部门看板快照", "", board);
 	}
 	lines.push("");
 	lines.push(`> 整部门召回：\`/steward recall --dept ${department}\``);
