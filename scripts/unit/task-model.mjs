@@ -6479,3 +6479,28 @@ await check("task-model/notes-unreadable：交接笔记不可读不得阻断派�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/report-task-id：显式无效或他人工单编号不得被误接收", async () => {
+	const { createReportTool } = await load("tools/member/report.js");
+	const emitted = [];
+	const own = () => [{ taskId: "t-own-1", state: "active" }];
+	const tool = createReportTool(1, "worker", "修复部", (ev) => { emitted.push(ev); return true; }, undefined, own);
+	const replyOf = (result) => result.content?.map((c) => c.text ?? "").join("") ?? "";
+
+	// 正常入口旧码红证：显式他人工单编号曾被当成本单交卷投递（回执「已提交任务 t-other-9 验收报告」）。
+	const foreign = await tool.execute("r1", { text: "交卷", kind: "done", taskId: "t-other-9" });
+	assert(foreign.isError && emitted.length === 0, `他人工单编号必须拒绝且不投递：${JSON.stringify(foreign)}`);
+	assert(replyOf(foreign).includes("t-other-9") && replyOf(foreign).includes("t-own-1"), `拒绝反馈须点明错误编号与可汇报工单：${replyOf(foreign)}`);
+
+	const missing = await tool.execute("r2", { text: "交卷", kind: "done", taskId: "t-missing" });
+	assert(missing.isError && emitted.length === 0, `不存在编号必须拒绝：${JSON.stringify(missing)}`);
+
+	const badProgress = await tool.execute("r3", { text: "进展", kind: "progress", taskId: "t-other-9" });
+	assert(badProgress.isError && emitted.length === 0, `progress 同样不得借用他人编号投递：${JSON.stringify(badProgress)}`);
+
+	const good = await tool.execute("r4", { text: "交卷", kind: "done", taskId: "t-own-1" });
+	assert(!good.isError && emitted.length === 1 && emitted[0].taskId === "t-own-1", `本人未结单编号必须照常受理：${JSON.stringify(good)}`);
+
+	const auto = await tool.execute("r5", { text: "交卷", kind: "done" });
+	assert(!auto.isError && emitted.length === 2 && emitted[1].taskId === "t-own-1", `未指定且唯一活跃单仍自动绑定：${JSON.stringify(auto)}`);
+});

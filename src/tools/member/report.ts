@@ -123,6 +123,16 @@ export function createReportTool(
 					);
 				}
 			}
+			// 显式 taskId 是路由与结算声明：只认账本里确实派给自己的未结单工单。
+			// 编号写错/属于他人时必须当场拒绝并给出可汇报编号，绝不回退到自动绑定或借该编号投递。
+			if (taskId && listOwnOpenTasks) {
+				const ownIds = listOwnOpenTasks().map((t) => t.taskId.trim()).filter(Boolean);
+				if (!ownIds.includes(taskId)) {
+					return refused(
+						`拒绝汇报：任务 ${taskId} 不在你名下的未结单任务里（编号不存在、已结单或属于他人）。你当前可汇报的工单：${ownIds.length > 0 ? ownIds.join("、") : "无"}；请核对 [TASKS] 后传正确 taskId${ownIds.length === 1 ? "（仅此一条活跃工单时也可省略 taskId 自动绑定）" : ""}。`,
+					);
+				}
+			}
 			const wantsBoss = params.to === "boss";
 			const severity = params.severity === "critical" ? "critical" : "normal";
 			const reason = params.reason?.trim() || undefined;
