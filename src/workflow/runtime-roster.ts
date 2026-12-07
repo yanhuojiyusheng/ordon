@@ -72,6 +72,7 @@ import {
 import { appendTaskHistory } from "./task-history.js";
 import { readTasks, type PendingTask } from "./task-journal.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
+import type { WorktreeRecord } from "./worktree.js";
 
 /** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
@@ -1656,6 +1657,29 @@ export class RosterController {
 		}));
 	}
 
+	/**
+	 * 解散部门不会自动合并或删除部门主分支工作树（其中可能有未合入成果）。
+	 * 若该部门仍有部门主分支，返回一句提示：保留现场的位置、以它为基线的下级工作树，以及应由 boss 收尾。
+	 */
+	private dissolvedWorktreeNotice(department: string): string | undefined {
+		let record: WorktreeRecord | undefined;
+		let dependents: WorktreeRecord[] = [];
+		try {
+			record = this.host.departmentWorktreeOf(department);
+			if (!record) return undefined;
+			const target = record;
+			dependents = this.host.worktreeList().filter(
+				(entry) => entry.taskId !== target.taskId && (entry.parentTaskId === target.taskId || entry.parentPath === target.path),
+			);
+		} catch {
+			return undefined;
+		}
+		const dependentNote = dependents.length > 0
+			? `；仍有 ${dependents.length} 个下级工作树以它为基线（${dependents.map((entry) => entry.taskId).join("、")}），需先合入或丢弃这些下级`
+			: "";
+		return `「${department}」的部门主分支工作树 ${record.taskId}（分支 ${record.branch}，目录 ${record.path}）已原样保留，解散不会自动合并或删除${dependentNote}；请由 boss 用 worktree show 核对后 merge 或 drop。`;
+	}
+
 	async suspendDepartment(department: string, note = ""): Promise<{
 		ok: boolean;
 		message: string;
@@ -1690,7 +1714,8 @@ export class RosterController {
 			}
 			await this.refreshDissolvedChildDepartments(promotedChildDepartments, beforeBindings);
 			this.host.onChange();
-			return { ok: true, message: `已解散空部门「${department}」` };
+			const worktreeNotice = this.dissolvedWorktreeNotice(department);
+			return { ok: true, message: `已解散空部门「${department}」${worktreeNotice ? `\n⚠ ${worktreeNotice}` : ""}` };
 		}
 		const firedAt = Date.now();
 		const deadline = firedAt + RECALL_WINDOW_MS;
@@ -1738,6 +1763,8 @@ export class RosterController {
 			);
 			removeDepartmentBoard(this.host.paths, department);
 			const postCommitWarnings: string[] = [];
+			const worktreeNotice = this.dissolvedWorktreeNotice(department);
+			if (worktreeNotice) postCommitWarnings.push(worktreeNotice);
 			if (manager) {
 				try {
 					vacateDepartment(this.host.paths, department, manager);

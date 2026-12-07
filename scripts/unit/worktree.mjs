@@ -4834,3 +4834,43 @@ await check("worktree 安全收尾入口：预检先于释放驻留成员、在�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("嵌套 worktree：解散仍有部门主分支的部门时保留现场并提示下级依赖与收尾方式", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-dissolve-notice");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "mc", codename: "子部长", role: "manager", department: "c" },
+			{ name: "wc", codename: "子成员", role: "worker", department: "c" },
+		]);
+		team.departments = [
+			{ name: "e", manager: "", members: [] },
+			{ name: "c", parent: "e", manager: "mc", members: ["mc", "wc"] },
+		];
+		saveTeam(paths, team);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.rebindRole = async () => {};
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		try {
+			const child = rt.ensureDepartmentWorktree("c");
+			assert(child.ok, `子部门主分支应连同父部门一起懒建：${child.message}`);
+			const parent = rt.departmentWorktreeOf("e");
+			assert(parent && child.record.parentTaskId === parent.taskId, "子部门主分支应挂在父部门主分支下");
+			const dissolved = await rt.suspendDepartment("e");
+			assert(dissolved.ok, `解散空父部门应成功：${dissolved.message}`);
+			assert(
+				dissolved.message.includes("部门主分支工作树") && dissolved.message.includes(parent.taskId) && dissolved.message.includes(child.record.taskId),
+				`解散提示应说明保留的部门主分支与下级依赖：${dissolved.message}`,
+			);
+			assert(existsSync(parent.path) && rt.worktreeOf(child.record.taskId), "解散不得自动删除部门主分支现场");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
