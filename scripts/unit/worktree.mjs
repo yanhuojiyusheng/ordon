@@ -2921,6 +2921,52 @@ await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward
 	}
 });
 
+await check("worktree：loadWorktrees 单次调用只探测一次 Git 根与一次 worktree 列表", () => {
+	const dir = freshRepo("wt-git-probe");
+	const paths = stewardPaths(dir);
+	try {
+		const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+		const baseCommit = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const index = join(paths.root, "worktree-index");
+		mkdirSync(index, { recursive: true });
+		for (let i = 0; i < 20; i += 1) {
+			const taskId = `t-git-probe-${i}`;
+			writeFileSync(join(index, `${taskId}.json`), JSON.stringify({ taskId, base: "main", baseCommit, createdAt: 0 }));
+		}
+		const binDir = join(dir, ".git-probe-bin");
+		const logPath = join(dir, ".git-probe.log");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(join(binDir, "git"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GIT_PROBE_LOG\"\nexec \"$GIT_PROBE_REAL\" \"$@\"\n");
+		chmodSync(join(binDir, "git"), 0o755);
+		writeFileSync(logPath, "");
+		const previousPath = process.env.PATH;
+		const previousLog = process.env.GIT_PROBE_LOG;
+		const previousReal = process.env.GIT_PROBE_REAL;
+		process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+		process.env.GIT_PROBE_LOG = logPath;
+		process.env.GIT_PROBE_REAL = realGit;
+		try {
+			const records = wt.loadWorktrees(dir);
+			const commands = readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
+			const rootProbes = commands.filter((line) => line === "rev-parse --show-toplevel").length;
+			const listProbes = commands.filter((line) => line === "worktree list --porcelain -z").length;
+			assert(rootProbes === 1, `20 个索引也应只探测 1 次 Git 根，实际 ${rootProbes}：${commands.join(" | ")}`);
+			assert(listProbes === 1, `单次 loadWorktrees 应只枚举 1 次 worktree，实际 ${listProbes}：${commands.join(" | ")}`);
+			assert(records.length === 20, `应恢复全部 20 条索引：${records.length}`);
+			assert(records.every((record) => record.stateRoot === dir), `索引应归属实际仓库根：${JSON.stringify({ actual: records[0]?.stateRoot, expected: dir })}`);
+		} finally {
+			if (previousPath === undefined) delete process.env.PATH;
+			else process.env.PATH = previousPath;
+			if (previousLog === undefined) delete process.env.GIT_PROBE_LOG;
+			else process.env.GIT_PROBE_LOG = previousLog;
+			if (previousReal === undefined) delete process.env.GIT_PROBE_REAL;
+			else process.env.GIT_PROBE_REAL = previousReal;
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：prune 安全清理无效/已合并/缺失目录与已合入孤儿分支，保留未提交、未合入与在途目录", async () => {
 	const dir = freshRepo("wt-prune");
 	const paths = stewardPaths(dir);

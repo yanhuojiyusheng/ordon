@@ -354,11 +354,26 @@ function canonicalDir(dir: string): string {
 	}
 }
 
-function candidateRoots(dir: string): string[] {
+type RootSnapshot = {
+	/** 仓库 toplevel 的 canonical 路径；非 Git 仓库时 undefined。 */
+	root?: string;
+	/** cwd canonical 路径，以及与之不同的仓库 toplevel（存在时）。 */
+	roots: string[];
+};
+
+/**
+ * 一次解析出 cwd 与仓库根：`repoRoot` 是子进程，同一次查询链里只应跑一次。
+ * 不做跨调用缓存：cwd 随时可能被移动或重建，跨调用记忆会读到过期根。
+ */
+function rootSnapshot(dir: string): RootSnapshot {
 	const anchor = canonicalDir(dir);
 	const repo = repoRoot(anchor);
 	const canonRepo = repo ? canonicalDir(repo) : undefined;
-	return canonRepo && canonRepo !== anchor ? [anchor, canonRepo] : [anchor];
+	return { root: canonRepo, roots: canonRepo && canonRepo !== anchor ? [anchor, canonRepo] : [anchor] };
+}
+
+function candidateRoots(dir: string): string[] {
+	return rootSnapshot(dir).roots;
 }
 
 function candidateStateDirs(dir: string, teamName: string): string[] {
@@ -445,16 +460,20 @@ function recordFile(path: string): string {
 
 /** 从落盘索引恢复验收入口，兼容没有基线记录的旧 Git worktree。 */
 export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): WorktreeRecord[] {
-	const root = repoRoot(dir);
+	const snapshot = rootSnapshot(dir);
+	const root = snapshot.root;
 	if (!root) return [];
 	const records = new Map<string, WorktreeRecord>();
-	const states = candidateStateDirs(dir, teamName);
-	const stateRootOf = (stateDir: string): string => {
-		for (const r of candidateRoots(dir)) {
-			if (teamStateDirs(r, teamName).includes(stateDir)) return r;
+	const states: string[] = [];
+	const stateRoots = new Map<string, string>();
+	for (const r of snapshot.roots) {
+		for (const state of teamStateDirs(r, teamName)) {
+			if (stateRoots.has(state)) continue;
+			stateRoots.set(state, r);
+			states.push(state);
 		}
-		return root;
-	};
+	}
+	const stateRootOf = (stateDir: string): string => stateRoots.get(stateDir) ?? root;
 	for (const state of states) {
 		const index = join(state, "worktree-index");
 		if (!existsSync(index)) continue;
