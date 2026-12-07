@@ -10,6 +10,7 @@ import {
 	authorize,
 	check,
 	ensureDirs,
+	handoverModule,
 	hireMembers,
 	hostModule,
 	injectModule,
@@ -6566,3 +6567,56 @@ await check("task-model/report-task-id：显式无效或他人工单编号不得
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+// 缺陷③：卡死提醒的「可投递性（部长在岗）」检查必须先于 emit，且 insert 抛错不得再往交接簿
+// 补一份同文（`insert` 已落地却抛错时，旧实现 `.catch(() => queueHandover(...))` 会让同一条回执
+// 在补任/重启回放时被投第二次）。
+await check("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后抛错不再补落交接（重启不二次投递）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tm-stuck-route-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const vizEvents = [];
+		const warnings = [];
+		const landed = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			sessionId: "stuck-route",
+			deliverToBoss: () => {},
+			onViz: (ev) => vizEvents.push({ summary: ev.summary, landedAtEmit: landed.length }),
+			onWarning: (msg) => warnings.push(msg),
+		});
+		runtime.pool.insert = async () => "";
+		runtime.start();
+		const task = await runtime.createTask("w1", "修一处缓存，卡住要告警", "m_fix");
+		// 模拟「会话已落地但管道先断」：insert 先记录再抛错 —— 这正是旧实现重复投递的前提。
+		runtime.pool.insert = async (name, text) => {
+			landed.push({ name, text });
+			throw new Error("rack pipe broken after land");
+		};
+		runtime.tracker.begin("w1", task.taskId);
+		const stuck = runtime.tracker.tick(Date.now() + 10_000_000);
+		assert(stuck.length === 1 && stuck[0]?.name === "w1", `应判 w1 卡死：${JSON.stringify(stuck)}`);
+		for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+		const stuckViz = vizEvents.filter((ev) => String(ev.summary).includes("可能卡住了"));
+		const handover = handoverModule.readHandover(paths, "修复部");
+		assert(stuckViz.length === 1, `卡死告警应只 emit 一次：${JSON.stringify(stuckViz)}`);
+		assert(
+			stuckViz[0].landedAtEmit === 1,
+			`emit 必须发生在投递之后（旧码先 emit 再投递，此时本地落地数=0；同期交接簿已多 ${handover.length} 条同文）：${stuckViz[0].landedAtEmit}`,
+		);
+		assert(landed.length === 1 && landed[0].name === "m_fix", `告警应投给在岗部长一次：${JSON.stringify(landed)}`);
+		assert(
+			warnings.some((m) => m.includes("未确认送达 m_fix") && m.includes(task.taskId)),
+			`投递抛错必须留一条指名收件人与工单的可诊断告警：${JSON.stringify(warnings)}`,
+		);
+		assert(
+			handover.length === 0,
+			`insert 抛错不得再补落一条同文交接（旧码在此会多 1 条，重启即二次投递）：${JSON.stringify(handover)}`,
+		);
+		runtime.stopAndWait?.();
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
