@@ -81,6 +81,7 @@ import {
 	writeArchive,
 	writeDepartmentArchive,
 } from "./suspend.js";
+import { appendTaskMetric } from "./metrics.js";
 import { appendTaskHistory } from "./task-history.js";
 import { readTasks, type PendingTask } from "./task-journal.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
@@ -1482,9 +1483,58 @@ export class RosterController {
 			if (seenCancelledIds.has(rec.taskId)) continue;
 			seenCancelledIds.add(rec.taskId);
 			const gen = rec.generation ?? this.host.team.members[rec.target]?.generation ?? 1;
+			// 先按 done 结算已交卷桶，再删桶：账本行马上要没了，这一轮用量只有此刻还能落 metrics。
+			this.settleReportedMetricOnStop(rec);
 			this.host.usageTracker.cancelTask(rec.target, gen, rec.taskId, this.host.usageOf(rec.target));
 		}
 		return removed;
+	}
+
+	/**
+	 * 停活/解雇清账前把「report(done) 已登记、还没 finish」的那一轮用量按 done 落 metrics。
+	 *
+	 * 这批工单的账本行在 `clearStoppedLedger` 里被删除后，`finish_task` 与 `settleDeliveredReport`
+	 * 都不可能再结算它（前者无行可结，后者以 `reportedDone` 行存在为门）；只删桶不落指标，
+	 * 这一轮用量和它的 done 语义就一起永久丢失。只结算 `reported` 桶，仍在 `active` 的活不按 done 记账。
+	 */
+	private settleReportedMetricOnStop(rec: UnifiedTaskRecord): void {
+		if (rec.reportedDone !== true || rec.target === "boss") return;
+		const member = this.host.team.members[rec.target];
+		const gen = rec.generation ?? member?.generation ?? 1;
+		let settled: ReturnType<RuntimeHost["usageTracker"]["consumeReportedTask"]>;
+		try {
+			settled = this.host.usageTracker.consumeReportedTask(rec.target, gen, rec.taskId);
+		} catch {
+			// 记账器内部异常不得阻断停活/解雇，桶已留在内存等待后续清理。
+			return;
+		}
+		if (!settled || (settled.usage.total <= 0 && settled.cost <= 0)) return;
+		const finishedAt = Date.now();
+		const startedAt = Math.min(settled.meta.startedAt, finishedAt);
+		try {
+			appendTaskMetric(this.host.paths, {
+				version: 1,
+				taskId: rec.taskId,
+				member: rec.target,
+				codename: this.host.codenameOf(rec.target),
+				role: settled.meta.role,
+				department: settled.meta.department,
+				status: "done",
+				startedAt,
+				finishedAt,
+				durationMs: Math.max(0, finishedAt - startedAt),
+				usage: settled.usage,
+				cost: settled.cost,
+				worktree: settled.meta.worktree,
+				retries: 0,
+				...(settled.meta.model ? { model: settled.meta.model } : {}),
+				...(rec.title ? { title: rec.title } : {}),
+				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
+				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
+			});
+		} catch {
+			// 指标落盘失败不阻断停活/解雇：账本清理与花名册提交还要继续。
+		}
 	}
 
 	/** 停活/暂离/解散后在主状态锁之外追加任务历史，避免 `task-history.sqlite` 自旋阻塞 `state.sqlite`。 */
