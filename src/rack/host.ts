@@ -84,6 +84,8 @@ export interface HostOptions {
 	codemode?: boolean;
 	/** 是否为 reviewer（及 git 仓内尚未驻留部门工作树的 manager）的 bash 启用只读沙箱（默认 true）。 */
 	readonlySandbox?: boolean;
+	/** 非致命状态异常提示（如成员旧隔离目录已失效并被回落），由宿主转给前台。 */
+	onWarning?: (message: string) => void;
 }
 
 interface Pending {
@@ -1389,7 +1391,19 @@ export class RackPool implements Host {
 			this.rolesToRefresh.delete(member);
 		}
 		const dir = this.memberDirs.get(member);
-		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, dir?.cwd, dir?.worktreeLock);
+		if (dir && !existsSync(dir.cwd)) {
+			const stale = dir.cwd;
+			try {
+				await rack.releaseDir(member);
+			} catch (error) {
+				this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 已不存在，但旧会话释放失败：${(error as Error).message}`);
+				throw error;
+			}
+			this.memberDirs.delete(member);
+			this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 已不存在，已释放旧会话并回落到项目主目录 ${this.options.cwd}`);
+		}
+		const liveDir = this.memberDirs.get(member);
+		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, liveDir?.cwd, liveDir?.worktreeLock);
 		await rack.spawnMember(member);
 		return rack;
 	}

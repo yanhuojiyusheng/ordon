@@ -2462,6 +2462,86 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 	}
 });
 
+await check("worktree：真实 rack 删除隔离目录后再派活，旧 cwd 自愈回主目录", async () => {
+	const dir = freshRepo("wt-stale-dir");
+	const wt = join(dir, "wt-stale-one");
+	mkdirSync(wt, { recursive: true });
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const sessionsDir = join(dir, "sessions");
+	mkdirSync(sessionsDir, { recursive: true });
+	const toolResults = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+		const last = messages.at(-1);
+		const content = last?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join("\n");
+		if (last?.role === "tool") toolResults.push(text);
+		let delta;
+		let finish = "stop";
+		if (last?.role === "user" && text === "write in worktree") {
+			delta = { tool_calls: [{ index: 0, id: "stale-wt", type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > who.txt" }),
+			} }] };
+			finish = "tool_calls";
+		} else if (last?.role === "user" && text === "write after delete") {
+			delta = { tool_calls: [{ index: 0, id: "stale-main", type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: "pwd > fallback.txt" }),
+			} }] };
+			finish = "tool_calls";
+		} else {
+			delta = { content: "写入完成" };
+		}
+		const frame = (data, finishReason) => `data: ${JSON.stringify({ id: "stale-dir-probe", object: "chat.completion.chunk", model: "stale-dir-probe", choices: [{ index: 0, delta: data, finish_reason: finishReason }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, finish) + "data: [DONE]\n\n");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const warnings = [];
+	const toolErrors = [];
+	const pool = new hostModule.RackPool({
+		cwd: dir,
+		rackSize: 1,
+		sessionsDir,
+		onWarning: (message) => warnings.push(message),
+	});
+	pool.onMemberEvent((_name, event) => {
+		if (event.kind === "tool_end" && event.isError) toolErrors.push(event.tool);
+	});
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "stale-dir-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "stale-dir-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(sessionsDir, "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { model: "stub/stale-dir-probe" });
+		await pool.setMemberDir("w1", wt);
+		const first = await pool.runTask("w1", "write in worktree", 20_000);
+		assert(first.status === "done" && existsSync(join(wt, "who.txt")), `前置：首轮必须真在隔离目录写成功：${JSON.stringify(first)}`);
+		rmSync(wt, { recursive: true, force: true });
+		const second = await pool.runTask("w1", "write after delete", 20_000);
+		assert(second.status === "done", `删除目录后派活应正常完成：${JSON.stringify(second)}`);
+		assert(toolErrors.length === 0, `删除目录后下一次工具调用不得再报 cwd 失效：${toolResults.join("\n---\n")}`);
+		assert(existsSync(join(dir, "fallback.txt")), `未回落到主目录执行：${toolResults.join("\n---\n")}`);
+		assert(readFileSync(join(dir, "fallback.txt"), "utf8").trim() === dir, "主目录里的 pwd 必须真是项目根");
+		assert(
+			warnings.some((message) => message.includes(wt) && message.includes("回落到项目主目录")),
+			`失效目录必须明确提示已回落：${JSON.stringify(warnings)}`,
+		);
+	} finally {
+		await pool.shutdownAndWait();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：/steward worktree 子命令能被解析（list/show/merge/drop）", async () => {
 	const { parseStewardCommand } = await load("extension/steward.js");
 	assert(parseStewardCommand("worktree").sub === "worktree", "worktree 应识为子命令");
