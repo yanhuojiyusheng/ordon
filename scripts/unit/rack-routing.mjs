@@ -158,6 +158,77 @@ await check("rack-routing：正常启动后被 SIGKILL 仍只报一次崩溃并�
 	}
 });
 
+await check("rack-routing：rack 非正常退出后组杀回收孙进程，孤儿不再继续写 worktree", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 没有 POSIX 进程组语义，测不了负 PID 组杀");
+		return;
+	}
+	const scope = crashScope();
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-orphan-"));
+	markManagedTempDir(dir);
+	const heartbeat = join(dir, "grandchild.hb");
+	const leaderClaim = join(dir, "leader.claim");
+	const entry = join(dir, "probe-rack.mjs");
+	// 探针：第一代 leader 拉起孙进程每 100ms 往 heartbeat 追字节（模拟 worktree 内的孤儿 bash）；
+	// 重拉后的新 leader 看到 claim 已存在就不再拉孙进程，免得污染心跳计数。
+	writeFileSync(
+		entry,
+		[
+			'import { spawn } from "node:child_process";',
+			'import { appendFileSync, writeFileSync } from "node:fs";',
+			`const heartbeat = ${JSON.stringify(heartbeat)};`,
+			`const heartbeatPid = ${JSON.stringify(`${heartbeat}.pid`)};`,
+			`const claim = ${JSON.stringify(leaderClaim)};`,
+			"let first = false;",
+			'try { writeFileSync(claim, "1", { flag: "wx" }); first = true; } catch { first = false; }',
+			"if (first) {",
+			"\tconst code = `const fs = require(\"node:fs\"); fs.writeFileSync(${JSON.stringify(heartbeatPid)}, String(process.pid)); setInterval(() => fs.appendFileSync(${JSON.stringify(heartbeat)}, \"x\"), 100); setInterval(() => {}, 1000);`;",
+			'\tspawn(process.execPath, ["-e", code], { stdio: "ignore" });',
+			"}",
+			'process.stdin.resume();',
+			'process.stdin.on("data", () => {});',
+			"setInterval(() => {}, 1000);",
+		].join("\n"),
+	);
+	const rack = new RackProcess("rack-orphan", dir, true, undefined, true, { entry });
+	const crashes = [];
+	rack.onCrash((reason) => crashes.push(reason));
+	try {
+		void rack.send({ type: "hello" }, 500).catch(() => undefined);
+		assert(await until(() => rack.isUp, 8000), "探针 rack 应当能拉起");
+		const pidFile = `${heartbeat}.pid`;
+		assert(await until(() => existsSync(pidFile) && existsSync(heartbeat), 8000), "孙进程应当写出 pid 与心跳");
+		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert(Number.isInteger(grandchildPid) && grandchildPid > 0, `孙进程 pid 非法：${grandchildPid}`);
+		await sleep(300);
+		// 只杀 leader（不碰进程组）：旧实现 settle 不组杀，孙进程会继续写同一个 worktree。
+		rack.child.kill("SIGKILL");
+		assert(await until(() => crashes.length > 0, 8000), "leader 应当先退出并结算一次");
+		const before = readFileSync(heartbeat, "utf8").length;
+		await sleep(800);
+		const after = existsSync(heartbeat) ? readFileSync(heartbeat, "utf8").length : 0;
+		let alive = true;
+		try {
+			process.kill(grandchildPid, 0);
+		} catch {
+			alive = false;
+		}
+		assert(after === before && !alive, `结算时组杀应回收孙进程且止写：before=${before} after=${after} alive=${alive}`);
+	} finally {
+		const pidFile = `${heartbeat}.pid`;
+		if (existsSync(pidFile)) {
+			try {
+				process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL");
+			} catch {
+				// 已被组杀回收。
+			}
+		}
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+		scope.restore();
+	}
+});
+
 await check("rack-routing：进程已在跑时收到的 error 不冒充 spawn 失败，随后的 exit 日志保持干净", async () => {
 	const scope = crashScope();
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-live-error-"));
