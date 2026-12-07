@@ -1897,3 +1897,65 @@ await check("atomic-file：目标 mode 私有时写入途中也不宽于目标�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("ensureDirs：并发前台先写好黑板时，初始化空看板不得清空已写内容", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { ensureDirs, writeBoard } = await load("team/team.js");
+	const { stewardPaths, boardFile } = await load("project/paths.js");
+	const fsDefault = (await import("node:fs")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-race-"));
+	const fresh = mkdtempSync(join(tmpdir(), "steward-board-fresh-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = boardFile(paths);
+		// 明确闸门：第二个前台先走生产写看板路径完整写入，再把第一个前台「读到还不存在」的检查钉死，
+		// 复现「先判定不存在、随后裸写空串」的竞态窗口。
+		writeBoard(paths, "# 另一前台写好的黑板\n");
+		const originalExistsSync = fsDefault.existsSync;
+		let gated = 0;
+		fsDefault.existsSync = (target, ...rest) => {
+			if (String(target) === board) {
+				gated += 1;
+				return false;
+			}
+			return originalExistsSync(target, ...rest);
+		};
+		syncBuiltinESMExports();
+		let warnings;
+		try {
+			warnings = ensureDirs(paths);
+		} finally {
+			fsDefault.existsSync = originalExistsSync;
+			syncBuiltinESMExports();
+		}
+		assert(
+			readFileSync(board, "utf8") === "# 另一前台写好的黑板\n",
+			`并发写入的黑板内容必须原样保留：${JSON.stringify(readFileSync(board, "utf8"))}`,
+		);
+		// 后到者撞 EEXIST 属正常重复启动：不得产生告警，也不留临时文件。
+		assert(warnings.length === 0, `看板已被别人建好时不得产生告警：${JSON.stringify(warnings)}`);
+		assert(
+			!readdirSync(paths.root).some((name) => name.includes(".tmp")),
+			`独占创建失败让路时不得残留临时文件：${JSON.stringify(readdirSync(paths.root))}`,
+		);
+
+		// 已有看板 + 目录可读不可写：正常重复启动只走免写快路径，不得因「试图原子重写」冒出虚假告警。
+		chmodSync(paths.root, 0o500);
+		try {
+			assert(ensureDirs(paths).length === 0, "看板已存在且目录不可写时不得产生告警");
+		} finally {
+			chmodSync(paths.root, 0o700);
+		}
+		assert(readFileSync(board, "utf8") === "# 另一前台写好的黑板\n", "免写快路径不得改动已有看板");
+		assert(gated === 1, `空看板创建前应恰好命中一次存在检查，实际 ${gated}；看板路径 ${board}`);
+
+		// 原始初始化语义保留：全新状态目录仍建出空看板。
+		assert(ensureDirs(stewardPaths(fresh)).length === 0, "全新目录初始化不应有告警");
+		assert(existsSync(boardFile(stewardPaths(fresh))), "全新目录初始化必须建出黑板");
+		assert(readFileSync(boardFile(stewardPaths(fresh)), "utf8") === "", "全新看板内容应为空串");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(fresh, { recursive: true, force: true });
+	}
+});

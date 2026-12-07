@@ -47,11 +47,16 @@ export function ensureDirs(paths: StewardPaths): string[] {
 		}
 	}
 	// 共享黑板：空文件即可，boss 第一次写时再填内容。
+	// 存在检查只是「已有看板免写」的快路径，不是正确性凭据：另一个前台完全可能在我们读到
+	// 「还不存在」之后、落盘之前就写好黑板，裸 `w` 会把它的内容清空。空文件没有半写可见问题，
+	// 所以用 `wx` 独占创建即可——后到者撞 EEXIST 直接让路，属正常重复启动，不产生告警。
 	if (!existsSync(boardFile(paths))) {
 		try {
-			writeFileSync(boardFile(paths), "", "utf8");
+			writeFileSync(boardFile(paths), "", { flag: "wx" });
 		} catch (error) {
-			warnings.push(`共享黑板不可用：${boardFile(paths)}（受影响功能已降级：${(error as Error).message}）`);
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+				warnings.push(`共享黑板不可用：${boardFile(paths)}（受影响功能已降级：${(error as Error).message}）`);
+			}
 		}
 	}
 	return warnings;
