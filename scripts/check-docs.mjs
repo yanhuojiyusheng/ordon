@@ -742,6 +742,23 @@ check("防漂移：返工持久化、成员同步 RPC、直属门禁、空壳解
 	assert(worktreeSrc.includes('"--squash"') && worktreeSrc.includes("SQUASH_MSG"), "worktree.ts 应支持 --squash 合并与 SQUASH_MSG 冲突识别");
 });
 
+// 仓库地图实际写在状态根 `paths.root/map.md`（默认团队 `.pi/steward/`，命名团队 `teams/<name>/`）：
+// 写死 `.pi/steward/map.md` 会让 planner/成员在命名团队里找错文件，这里钉住口径。
+check("仓库地图：文档必须写状态根 `<paths.root>/map.md`，不得再写死 `.pi/steward/map.md`", () => {
+	const promptFiles = readdirSync(join(root, "src/prompts"), { withFileTypes: true })
+		.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+		.map((entry) => `src/prompts/${entry.name}`);
+	for (const file of ["README.md", "docs/DESIGN.md", ...promptFiles]) {
+		assert(
+			!read(file).includes("`.pi/steward/map.md`"),
+			`${file} 仍把仓库地图写死为 \`.pi/steward/map.md\`（实际在状态根 paths.root 下，命名团队在 teams/<name>/）`,
+		);
+	}
+	for (const file of ["README.md", "docs/DESIGN.md", "src/prompts/planner.md"]) {
+		assert(read(file).includes("<paths.root>/map.md"), `${file} 要写明仓库地图在状态根：<paths.root>/map.md`);
+	}
+});
+
 if (verbose || failed > 0) console.log();
 if (failed > 0) {
 	console.log(`check:docs: ${passed} 项通过，${failed} 项失败`);

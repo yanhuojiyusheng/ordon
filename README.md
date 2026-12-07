@@ -131,7 +131,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 /steward worktree prune             # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史都保留）
 ```
 
-- **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并刷新 `.pi/steward/map.md` 代码骨架，新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `notes/<name>.md`（默认上限 8000 字，自动裁切最早条目）与 `facts.json` 统一进入成员的 `[STEWARD ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
+- **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并刷新状态根地图 `<paths.root>/map.md` 代码骨架，新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `notes/<name>.md`（默认上限 8000 字，自动裁切最早条目）与 `facts.json` 统一进入成员的 `[STEWARD ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
 
 - **主目录已有写任务时排队，支持显式 `isolate: true` 并行**：单个写任务已经在主目录开工，后来未传 `isolate` 的写任务等它收工再按当时的并行情况选择工作目录；跨轮或跨部门交错派活时，可在 `create_task` 中显式传 `isolate: true` 直接为该写任务分配独立 git worktree，无需等待主目录写者。派活传入 `files` 且与其他成员在途写任务存在文件或父子目录重叠时，系统会在 `create_task` 返回中附带非阻断的边界重叠预警。部门内 `worker` 的写任务不走主目录：所属部门已有部门主分支（或由本部门部长派活时懒建）就一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支。
 - **惰性退出隔离会话**：隔离任务完成后，成员通过 `release-dir` 立即释放 worktree 会话与 checkout 锁（方便立刻验收/合并），不再在主目录急切重建空转会话；下次派活再按目标目录惰性启动，同 rack 内共享 `ModelRuntime` 减少冷启开销。
