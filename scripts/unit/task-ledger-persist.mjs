@@ -9148,6 +9148,53 @@ await check(
 	},
 );
 
+await check(
+	"task-ledger-persist/M9-升级首读不复活：旧版本写的 v2 头没有 legacyMigrated 时，结单历史里的旧行首读不得复活",
+	async () => {
+		const fixture = freshProject("legacy-upgrade-first-read");
+		const paths = fixture.paths;
+		// 旧版本留下的现场：v2 头没有 legacyMigrated，保留的旧包里既有已结单的 t-done、也有从未迁入的 t-alive。
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
+		writeFileSync(
+			paths.assignedTasks,
+			JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-done"), ledgerRecord(paths, "t-alive")] }),
+		);
+		// 结单历史是独立证据：t-done 迁入过并已终结（v2 头缺名单时只能靠它识别）。
+		writeFileSync(
+			paths.taskHistory,
+			`${JSON.stringify({
+				version: 1,
+				taskId: "t-done",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "w1",
+				department: "研发部",
+				text: "旧包已完成单",
+				outcome: "done",
+				finishedAt: 1000,
+			})}\n`,
+		);
+		const first = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(first.has("t-alive"), `从未迁入的行必须照常迁入：${JSON.stringify([...first.keys()])}`);
+		assert(!first.has("t-done"), `已结单的旧行首读不得复活：${JSON.stringify([...first.keys()])}`);
+		// 落盘后重启：名单已带上 t-done，旧包再留着也不复活。
+		writeTaskLedger(paths, first);
+		const restart = readTaskLedger(paths, { onLegacyFault: () => {} });
+		assert(!restart.has("t-done") && restart.has("t-alive"), `重启后口径必须一致：${JSON.stringify([...restart.keys()])}`);
+		// 带读凭据的正常写盘（扩展侧同锁读改写）应能把升级遗留的旧包正常清理掉。
+		const store = new TaskStore(paths, { onReadFault: () => {} });
+		store.load();
+		store.mutate((tasks, markDirty) => {
+			const rec = tasks.get("t-alive");
+			if (rec) rec.title = "写侧改动";
+			markDirty();
+		});
+		assert(!existsSync(paths.assignedTasks), "带凭据的正常写盘应清理升级遗留的旧包（每条都已迁移）");
+		assert(ledgerHeader(paths).legacyMigrated?.includes("t-done"), "升级首读认出的已终结行必须记进名单");
+	},
+);
+
 // ---------------------------------------------------------------- F8：旧包权威边界（v2 头 legacyMigrated）：同一快照两侧同时断言
 
 /** 按 v2 账本格式铺现场（`legacyMigrated` 缺省为不写）。 */
@@ -9394,5 +9441,129 @@ await check(
 		assert(side.bossRes.isError !== true, `G3 前台不得报坏：${JSON.stringify(side.bossRes)}`);
 		assert(side.bossRes.content[0].text.includes("t-v1-nostate"), `G3 前台必须列出该行：${side.bossRes.content[0].text}`);
 		assert(side.warnings.length === 0, `G3 缺省 state 属兼容，不得告警：${JSON.stringify(side.warnings)}`);
+	},
+);
+
+// ---------------------------------------------------------------- F9/F9b：复核 P2（前台 `settledTaskIds` + rack 镜像）的两侧断言
+
+// 复核 P2（归属小奚 `settledTaskIds` 读侧防复活，本用例另加 rack 镜像与写后复读）：与实现方 M9 用例相互独立的断言。
+// 基线 3933738 上本用例红（两侧都把 `t-closed` 列回来）；P2（1ab6111 + rack 镜像）上全绿。
+await check(
+	"task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时，结单/停活历史里的旧包残留首读不得复活，合法行照常迁入、主账本权威，写盘后再读两侧口径一致（前台+rack）",
+	async () => {
+		const fixture = freshProject("legacy-headless");
+		buildTeam(fixture);
+		const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+		const rackView = () => readMemberTasksFromDisk(fixture.paths.root, "w1", "worker");
+		// 旧版正常路径的合成现场：主账本 v2 写成功、旧包清理失败被吞、历史已记结单/停活，且 v2 头**没有** legacyMigrated。
+		const closedId = "t-closed";
+		const stoppedId = "t-stopped";
+		const liveId = "t-live";
+		const legitId = "t-legit";
+		const noCreatedId = "t-nocreated";
+		const closedAt = 1_712_000_000_000;
+		const stoppedAt = 1_713_000_000_000;
+		const liveAt = 1_711_000_000_000;
+		const legitAt = 1_714_000_000_000;
+
+		writeFileSync(
+			fixture.paths.tasks,
+			snapshotV2Ledger([{ taskId: liveId, target: "w1", state: "active", text: "在活工单", createdAt: liveAt }]),
+			"utf8",
+		);
+		writeFileSync(
+			fixture.paths.assignedTasks,
+			snapshotLegacyPackage([
+				{ taskId: closedId, target: "w1", state: "active", text: "已结单工单的旧包残留", createdAt: closedAt },
+				{ taskId: stoppedId, target: "w1", state: "active", text: "已停活工单的旧包残留", createdAt: stoppedAt },
+				{ taskId: liveId, target: "w1", state: "active", text: "旧包副本", createdAt: liveAt },
+				{ taskId: legitId, target: "w1", state: "active", text: "从未迁入过的合法新行", createdAt: legitAt },
+				{ taskId: noCreatedId, target: "w1", state: "active", text: "缺 createdAt 的戳" },
+			]),
+			"utf8",
+		);
+		// 历史：`t-closed`（done）、`t-stopped`（stopped）、`t-live` 的旧 done（主账本仍权威），
+		// 外加 `t-legit` 的 `outcome:"active"` 与 `t-nocreated` 的缺 outcome 行（非终结/畸形，不算证据）。
+		mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
+		const historyLine = (rec) =>
+			`${JSON.stringify({ version: 1, assigner: "boss", assignerLabel: "boss", target: "w1", targetLabel: "阿岩", department: "修复部", text: "", durationMs: 1, closedBy: "boss", closedByLabel: "boss", ...rec })}\n`;
+		writeFileSync(
+			fixture.paths.taskHistory,
+			historyLine({ taskId: closedId, outcome: "done", createdAt: closedAt, finishedAt: closedAt + 60_000 }) +
+				historyLine({ taskId: stoppedId, outcome: "stopped", createdAt: stoppedAt, finishedAt: stoppedAt + 60_000 }) +
+				historyLine({ taskId: liveId, outcome: "done", createdAt: liveAt, finishedAt: liveAt + 60_000 }) +
+				// 非终结/畸形历史行（`t-legit` outcome:"active"、`t-nocreated` 缺 outcome）不得把有效旧单隐去。
+				historyLine({ taskId: legitId, outcome: "active", createdAt: legitAt, finishedAt: legitAt + 60_000 }) +
+				historyLine({ taskId: noCreatedId }),
+			"utf8",
+		);
+
+		const assertBothSides = async (sessionId, label) => {
+			const front = await openSnapshotFront(fixture.dir, sessionId);
+			try {
+				for (const id of [closedId, stoppedId]) {
+					assert(!front.text.includes(id), `${label}前台不得复活历史已结单/停活的 ${id}：${front.text}`);
+					assert(!rackView().includes(id), `${label}rack 不得复活历史已结单/停活的 ${id}：${rackView()}`);
+				}
+				for (const id of [liveId, legitId, noCreatedId]) {
+					assert(front.text.includes(id), `${label}前台不得隐藏合法行 ${id}：${front.text}`);
+					assert(rackView().includes(id), `${label}rack 不得隐藏合法行 ${id}：${rackView()}`);
+				}
+			} finally {
+				await stopSnapshotFront(front);
+			}
+		};
+
+		// (c) 首次读取、尚未发生任何前台写盘：两侧都不得复活。
+		await assertBothSides("sess-headless-1", "首读");
+		// 读侧只解释不删包：旧包字节必须原样留着，留给写侧一次性清理。
+		assert(existsSync(fixture.paths.assignedTasks), "首读不得删除保留的旧包");
+		// (c) 同一快照做一次前台写盘（带读凭据）后再读：两侧仍不复活、未迁入新行仍照常迁入并被记为已迁移。
+		const store = new TaskStore(fixture.paths);
+		store.load();
+		store.mutate((tasks, markDirty) => {
+			const rec = tasks.get(liveId);
+			if (rec) rec.title = "写后复读";
+			markDirty();
+		});
+		assert(!existsSync(fixture.paths.assignedTasks), "完整迁移后的写盘应清理旧包");
+		assert(ledgerHeader(fixture.paths).legacyMigrated?.includes(closedId), "写盘后已终结旧行必须记进已迁移名单");
+		await assertBothSides("sess-headless-2", "写后");
+	},
+);
+
+// 500 行压缩盲区：结单记录已被历史压缩裁掉时，读侧再无可识别证据 —— 行为只能是「退回从未迁入、可见」，
+// 既不隐去也不删旧包（丢活比多列一条严重）。P2 的注释与实现都按这一口径，本用例把它锁成契约。
+await check(
+	"task-ledger-persist/F9b-复核 P2 500 行压缩盲区：结单记录被压缩裁掉后两侧都退回可见，不隐去也不删旧包",
+	async () => {
+		const fixture = freshProject("legacy-trimmed");
+		buildTeam(fixture);
+		const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+		const trimmedId = "t-trimmed";
+		writeFileSync(fixture.paths.tasks, snapshotV2Ledger([]), "utf8");
+		writeFileSync(
+			fixture.paths.assignedTasks,
+			snapshotLegacyPackage([{ taskId: trimmedId, target: "w1", state: "active", text: "历史被裁掉的已结单残留", createdAt: 1_710_000_000_000 }]),
+			"utf8",
+		);
+		// 历史只剩 600 条无关行：`t-trimmed` 的结单记录早被 `MAX_TASK_HISTORY` 压缩裁掉。
+		mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
+		const fillers = [];
+		for (let i = 0; i < 600; i += 1) {
+			fillers.push(
+				`${JSON.stringify({ version: 1, taskId: `t-filler-${i}`, assigner: "boss", assignerLabel: "boss", target: "w1", targetLabel: "阿岩", department: "修复部", text: "", outcome: "done", createdAt: i, finishedAt: i + 1, durationMs: 1, closedBy: "boss", closedByLabel: "boss" })}\n`,
+			);
+		}
+		writeFileSync(fixture.paths.taskHistory, fillers.join(""), "utf8");
+
+		const front = await openSnapshotFront(fixture.dir, "sess-headless-2");
+		try {
+			assert(front.text.includes(trimmedId), `无证据时前台必须退回可见：${front.text}`);
+			assert(readMemberTasksFromDisk(fixture.paths.root, "w1", "worker").includes(trimmedId), "无证据时 rack 必须退回可见");
+		} finally {
+			await stopSnapshotFront(front);
+		}
+		assert(existsSync(fixture.paths.assignedTasks), "盲区路径不得删除旧包");
 	},
 );
