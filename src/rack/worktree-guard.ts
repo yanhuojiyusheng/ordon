@@ -722,6 +722,17 @@ function findNearestGitRoot(cwd: string): string | undefined {
 	}
 }
 
+/**
+ * 尚未驻留部门工作树（或其他隔离 worktree）的 `manager` 是否需要只读 `bash` 沙箱：
+ * 仅 git 仓库内生效，与 `write`/`edit` 的根主目录守卫对齐，防止经 `bash`（`sed -i`、`git commit`、
+ * `git merge` 等）绕过守卫改写根主目录或自行合入上级分支；驻留部门工作树后会话按新目录重建，自动解除。
+ * 非 git 仓库没有部门主分支可切，部长照常在主目录工作。
+ */
+export function managerNeedsReadOnlyBash(cwd: string, hasWorktreeLock = false): boolean {
+	if (isIsolatedWorktreeDir(cwd, hasWorktreeLock)) return false;
+	return findNearestGitRoot(cwd) !== undefined;
+}
+
 /** 判断未切入隔离 worktree 的 manager 是否正尝试直接改写 git 根仓库内的文件。 */
 export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
 	const normalizedRaw = rawPath.trim();

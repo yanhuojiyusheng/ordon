@@ -177,7 +177,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId? })  # boss 直�
 | planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | 纯只读调研与拆解方案；可随时 `report({ to: "boss" })` 越级 |
 
 - **全员 `codemode`**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；`wait` / `plan` / `hire` / `update_task` / `get_task` / `finish_task` / `talk` / `pause` / `resume`（及部长侧 `worktree`）标为 `model-only`，禁止脚本嵌套调用。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
-- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 的 `bash` 默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
+- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
 - `manager` 与 `boss` 能力同构（持有 `write`/`edit`/`bash`/`board`/`worktree`），但受目录与层级双守卫：git 仓库内未切入本部门 `worktree` 时硬拦 `write`/`edit` 根主目录，且 `worktree merge` 严格限定合入本部门主分支（严禁自合上级或根主分支）。
 
 ### 只读是约定，不是沙箱（已接受的风险）

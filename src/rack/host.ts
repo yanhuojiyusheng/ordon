@@ -76,7 +76,7 @@ export interface HostOptions {
 	stewardRoot?: string;
 	/** 是否为成员会话注册并激活 codemode 工具（默认 true）。 */
 	codemode?: boolean;
-	/** 是否为 reviewer 的 bash 启用只读沙箱（默认 true）。 */
+	/** 是否为 reviewer（及 git 仓内尚未驻留部门工作树的 manager）的 bash 启用只读沙箱（默认 true）。 */
 	readonlySandbox?: boolean;
 }
 

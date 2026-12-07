@@ -4874,3 +4874,22 @@ await check("嵌套 worktree：解散仍有部门主分支的部门时保留现�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("manager bash 只读沙箱：git 仓内未驻留部门工作树时启用，驻留部门工作树或非 git 仓时解除", async () => {
+	const { managerNeedsReadOnlyBash } = await load("rack/worktree-guard.js");
+	const dir = freshRepo("wt-mgr-bash-sandbox");
+	const { dir: nonGitDir } = freshProject("steward-nongit-mgr-bash");
+	try {
+		assert(managerNeedsReadOnlyBash(dir) === true, "git 根主目录里的 manager 应启用只读 bash");
+		mkdirSync(join(dir, "sub"), { recursive: true });
+		assert(managerNeedsReadOnlyBash(join(dir, "sub")) === true, "git 仓子目录同样应启用只读 bash");
+		assert(managerNeedsReadOnlyBash(dir, true) === false, "持有部门工作树锁（已驻留）时应解除只读");
+		const deptWt = wt.createWorktree({ root: dir, taskId: wt.departmentWorktreeId("研发部"), kind: "department", department: "研发部" });
+		assert(managerNeedsReadOnlyBash(deptWt.path) === false, "cwd 位于部门工作树时应解除只读");
+		assert(managerNeedsReadOnlyBash(nonGitDir) === false, "非 git 仓库没有部门主分支可切，不应启用只读");
+		wt.removeWorktree(deptWt);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(nonGitDir, { recursive: true, force: true });
+	}
+});

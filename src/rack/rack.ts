@@ -58,7 +58,7 @@ import {
 	waitBarrierTasks,
 } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
-import { checkWorktreeToolCall, isIsolatedWorktreeDir, rewriteWorktreeBashEnv } from "./worktree-guard.ts";
+import { checkWorktreeToolCall, isIsolatedWorktreeDir, managerNeedsReadOnlyBash, rewriteWorktreeBashEnv } from "./worktree-guard.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -208,10 +208,18 @@ function createRoleToolGateExtension(role: string) {
 	};
 }
 
-/** 为只读成员角色（reviewer）挂上内核级 bash 只读沙箱（bwrap 不可用或配置关闭时保持原样降级）。 */
-function createReadOnlySandboxExtension(role: string, cwd: string, enabled: boolean) {
+/**
+ * 为只读成员角色（reviewer），以及 git 仓库内尚未驻留部门工作树的 manager，挂上内核级 bash 只读沙箱
+ * （bwrap 不可用或配置关闭时保持原样降级）。manager 驻留部门工作树后会话按新目录重建，沙箱自动解除。
+ */
+function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolean): boolean {
+	if (role === "reviewer") return true;
+	return role === "manager" && managerNeedsReadOnlyBash(cwd, hasWorktreeLock);
+}
+
+function createReadOnlySandboxExtension(cwd: string, enabled: boolean) {
 	return (pi: ExtensionAPI): void => {
-		if (!enabled || role !== "reviewer") return;
+		if (!enabled) return;
 		pi.on("tool_call", (event) => {
 			rewriteReadOnlyBashToolCall(
 				event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -588,8 +596,8 @@ async function openMemberSession(
 		createMemberContextExtension(name, generation, cwd, projectRoot),
 		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(cwd, hasWorktreeLock, role),
-		...(enableReadonlySandbox && role === "reviewer"
-			? [createReadOnlySandboxExtension(role, cwd, true)]
+		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock)
+			? [createReadOnlySandboxExtension(cwd, true)]
 			: []),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];

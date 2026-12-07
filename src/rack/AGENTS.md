@@ -4,7 +4,7 @@
 
 ## 文件与约定
 
-- [host.ts](host.ts) 的 `RackPool` 管理子进程、请求和成员会话归属。[rack.ts](rack.ts) 在子进程中运行成员 `AgentSession`（同进程共享 `ModelRuntime`，为只读角色 `reviewer` 按配置启用 Linux `bwrap` 只读 `bash` 沙箱，并按配置启用员工侧 `codemode`），回传事件。
+- [host.ts](host.ts) 的 `RackPool` 管理子进程、请求和成员会话归属。[rack.ts](rack.ts) 在子进程中运行成员 `AgentSession`（同进程共享 `ModelRuntime`，为只读角色 `reviewer` 及 git 仓内尚未驻留部门工作树的 `manager` 按配置启用 Linux `bwrap` 只读 `bash` 沙箱，并按配置启用员工侧 `codemode`），回传事件。
 - 会话重绑等成员空闲后复用原会话；隔离任务收尾通过 `release-dir` 立即释放 worktree 会话与锁，下次派活惰性冷启。交接带持久化消息 ID，rack 确认写入并对重试去重。停活撤销在跑、排队和正在准备的输入，保留成员会话。
 - `wait` 结束模型轮，保留待回执的派活。回执、交接及用户追问送入原任务会话，到期只唤醒一次。等待期间暂停派活的执行超时计时，非等待期间按活跃事件自动续期超时，rack 退出时取消等待。
 - [rack-protocol.ts](rack-protocol.ts) 定义前台与 rack 共用的 JSONL 协议、`checkMemberWait` 和 `ROLE_TOOLS`。员工工具由 [tools/member/](../tools/member/AGENTS.md) 提供。
