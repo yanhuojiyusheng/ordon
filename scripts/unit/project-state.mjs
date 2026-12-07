@@ -1034,6 +1034,86 @@ await check("锁等待：跨进程持锁期间 busy timeout 必须等待并在�
 	}
 });
 
+await check("锁不可用：ENOENT/EEXIST/ENOTDIR 与只读目录(SQLITE_CANTOPEN) 都必须映射成可读文案，不吐原始 syscall/SQLite 文本", async () => {
+	const { acquireProjectLock, LockUnavailableError, ProjectBusyError } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lock-unavailable-"));
+	const readOnlyDir = join(dir, "readonly");
+	const grab = (lockPath) => {
+		try {
+			acquireProjectLock(lockPath, "exclusive");
+			return undefined;
+		} catch (error) {
+			return error;
+		}
+	};
+	const expect = (error, code, lockPath) => {
+		assert(error instanceof LockUnavailableError, `${code} 必须抛 LockUnavailableError，实际：${error}`);
+		assert(!(error instanceof ProjectBusyError), `${code} 不能被误报成「另一个进程正在使用」`);
+		assert(error.message.includes(code), `必须点名 ${code}：${error.message}`);
+		assert(error.message.includes(lockPath), `必须点名锁路径：${error.message}`);
+		assert(!/mkdir '|file already exists|unable to open database file/i.test(error.message), `不得把原始 syscall/SQLite 文本当错误信息：${error.message}`);
+	};
+	try {
+		// ENOENT：锁目录是悬空符号链接（目标已被删除），建目录阶段就失败。
+		const dangling = join(dir, "dangling");
+		symlinkSync(join(dir, "gone-target"), dangling);
+		const danglingLock = join(dangling, "state.sqlite");
+		expect(grab(danglingLock), "ENOENT", danglingLock);
+
+		// EEXIST：锁目录的父级已被普通文件占位（递归 mkdir 直接读到 EEXIST）。
+		const blocker = join(dir, "blocker");
+		writeFileSync(blocker, "not a dir\n");
+		const occupiedLock = join(blocker, "state.sqlite");
+		expect(grab(occupiedLock), "EEXIST", occupiedLock);
+
+		// ENOTDIR：中间某级父目录不是目录。
+		const notDirLock = join(blocker, "sub", "state.sqlite");
+		expect(grab(notDirLock), "ENOTDIR", notDirLock);
+
+		// SQLITE_CANTOPEN(14)：锁目录存在但不可写（0555），打开锁文件时 SQLite 只报裸文本。
+		mkdirSync(readOnlyDir, { recursive: true });
+		chmodSync(readOnlyDir, 0o555);
+		const unopenableLock = join(readOnlyDir, "state.sqlite");
+		const cantOpen = grab(unopenableLock);
+		assert(cantOpen instanceof LockUnavailableError, `不可写锁目录必须抛 LockUnavailableError，实际：${cantOpen}`);
+		assert(cantOpen.message.includes("SQLITE_CANTOPEN"), `应点名 SQLITE_CANTOPEN：${cantOpen.message}`);
+		assert(cantOpen.message.includes(unopenableLock), `必须点名锁路径：${cantOpen.message}`);
+		assert(
+			!/unable to open database file/i.test(cantOpen.message),
+			`不得把裸 SQLite 文本当错误信息：${cantOpen.message}`,
+		);
+	} finally {
+		if (existsSync(readOnlyDir)) chmodSync(readOnlyDir, 0o755);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("锁不可用：SQLITE_READONLY(errcode 8) 与未知错误码的映射边界（合成错误码）", async () => {
+	const { describeLockUnavailable, LockUnavailableError } = await load("project/lock.js");
+	const lockFile = "/x/state.sqlite";
+	// 合成 SQLite 在只读锁文件/只读挂载上写进 journal 时的真实错误对象（Node sqlite 的 code/errcode 形状）。
+	const readonlyError = Object.assign(new Error("attempt to write a readonly database"), {
+		code: "ERR_SQLITE_ERROR",
+		errcode: 8,
+	});
+	assert(
+		readonlyError.message === "attempt to write a readonly database",
+		"前置：合成错误必须就是 SQLite 的裸文本（旧码会把它原样交给用户）",
+	);
+	const mapped = describeLockUnavailable(lockFile, readonlyError);
+	assert(mapped instanceof LockUnavailableError, `SQLITE_READONLY 必须映射成 LockUnavailableError，实际：${mapped}`);
+	assert(mapped.message.includes("SQLITE_READONLY") && mapped.message.includes(lockFile), `必须点名 SQLITE_READONLY 与锁路径：${mapped.message}`);
+	assert(
+		!/attempt to write a readonly database/i.test(mapped.message),
+		`不得把裸 SQLite 文本当错误信息：${mapped.message}`,
+	);
+	// 认不出的错误原样放过：未知故障不掩盖，抢锁失败（errcode 5/6 = SQLITE_BUSY/LOCKED）绝不能算「锁不可用」。
+	assert(describeLockUnavailable(lockFile, { code: "EWEIRD" }) === undefined, "未知 code 必须返回 undefined");
+	assert(describeLockUnavailable(lockFile, { errcode: 5 }) === undefined, "errcode 5 是抢锁失败，不能算锁不可用");
+	assert(describeLockUnavailable(lockFile, { errcode: 6 }) === undefined, "errcode 6 是抢锁失败，不能算锁不可用");
+	assert(describeLockUnavailable(lockFile, {} ) === undefined, "无 code/errcode 必须原样放过");
+});
+
 await check("多团队：目录、独立日志、锁与 clear/delete 严格隔离", async () => {
 	const { load } = await import("./lib/context.mjs");
 	const {
