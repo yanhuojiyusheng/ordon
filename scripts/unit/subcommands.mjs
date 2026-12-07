@@ -1808,6 +1808,36 @@ await check("命令：worktree merge 双策略旗标冲突给出可读拒绝而�
 	assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("二选一"), `双旗标应给可读拒绝：${JSON.stringify(notices.at(-1))}`);
 });
 
+await check("命令：worktree merge 不把界面 focus 当发起人身份（CLI 无自合并豁免）", async () => {
+	for (const focus of ["m1", "w1", undefined]) {
+		const notices = [];
+		const settles = [];
+		const deps = {
+			ctx: {
+				cwd: root,
+				ui: {
+					notify: (msg, level) => notices.push({ msg, level }),
+					confirm: async () => true,
+				},
+			},
+			runtime: {
+				focus,
+				worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+				settleWorktree: async (taskId, action, options) => {
+					settles.push({ taskId, action, options });
+					return { ok: true, message: "ok" };
+				},
+			},
+		};
+		await runStewardCommand("worktree merge t-123", deps);
+		assert(settles.length === 1 && settles[0].action === "merge", `focus=${focus} 时 merge 应正常进入运行时：${JSON.stringify(settles)}`);
+		assert(
+			settles[0].options?.requester === undefined,
+			`CLI 不得把界面 focus 当 requester（否则任意成员可借焦点冒充驻留部长）：focus=${focus} → ${JSON.stringify(settles[0].options)}`,
+		);
+	}
+});
+
 await check("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认文案区分根/嵌套默认策略", async () => {
 	const notices = [];
 	const confirms = [];

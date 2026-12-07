@@ -421,12 +421,16 @@ export class WorktreeCoordinator {
 			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
 			/**
-			 * 本次操作发起人（命令入口传当前 actor，member_rpc 传该成员）。
+			 * 本次操作发起人的**已验证成员身份**，且仅限于「该成员会话同步等待回执」的入口
+			 * （`runtime-delivery` 的 member RPC：已核对花名册代次）。
 			 *
 			 * 目标部门树的驻留判据需要区分「发起人自合并」与「他人驻留」：部长在自己的回合里
 			 * 合入下属分支时 `isMemberActive(部长)` 必为真，若不做区分，部门主流程会被自己的
 			 * 在途态挡住。发起人确实是该目录的驻留者时，本次合并由它同步发起、它自己的会话正
 			 * 阻塞等待回执，不存在与其并发写入该目录的另一个自己，因此放行；其余驻留者仍拒绝。
+			 *
+			 * **CLI / boss 工具不得传**：前台没有可验证的成员身份，`focus` 之类的界面状态不是
+			 * actor，拿它填 requester 会让人借焦点冒充驻留部长；省略即失败关闭。
 			 */
 			requester?: string;
 		} = {},
