@@ -203,7 +203,9 @@ function settledHistoryTaskIds(stewardRoot: string): Set<string> {
 		} catch {
 			continue;
 		}
-		for (const line of raw.split(/\r?\n/)) {
+		// 与前台 `settledTaskIds` 同口径：文件首个字符是 BOM 就剥掉，否则首行那条终结证据会被 JSON.parse 丢光。
+		const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+		for (const line of text.split(/\r?\n/)) {
 			if (!line.trim()) continue;
 			let row: Record<string, unknown>;
 			try {
