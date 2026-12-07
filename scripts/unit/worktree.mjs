@@ -4682,3 +4682,70 @@ await check("manager 写权限与目录守卫：拥有 write/edit，未入部门
 		rmSync(nonGitDir, { recursive: true, force: true });
 	}
 });
+
+await check("嵌套 worktree 下级依赖：父工作树仍是下级合并目标时拒绝 merge/drop（含 force）与 prune，批量丢弃由深到浅", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const dir = freshRepo("wt-dependents-guard");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		try {
+			const ensured = rt.ensureDepartmentWorktree("研发部");
+			assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+			const deptWt = ensured.record;
+			const iso = rt.worktrees.isolateFor("t-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+			assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应以部门主分支为基线：${JSON.stringify(iso)}`);
+			writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
+			await rt.worktrees.releaseWorktree("w1");
+			assert(
+				rt.worktrees.dependentWorktrees(deptWt.taskId).map((entry) => entry.taskId).join(",") === "t-child",
+				"dependentWorktrees 应识别以部门主分支为合并目标的下级",
+			);
+
+			// 1) 有下级时：merge 与 force drop 都必须拒绝，父子现场原样保留
+			const merged = rt.mergeWorktree(deptWt.taskId);
+			assert(!merged.ok && merged.message.includes("下级工作树") && merged.message.includes("t-child"), `应因下级依赖拒绝合并：${merged.message}`);
+			const dropped = rt.discardWorktree(deptWt.taskId, { force: true });
+			assert(!dropped.ok && dropped.message.includes("下级工作树"), `force drop 也不得留下孤儿下级：${dropped.message}`);
+			assert(existsSync(deptWt.path) && rt.worktreeOf("t-child"), "父子工作树都应原样保留");
+
+			// 2) prune：空的部门主分支（无提交）也不能因下级依赖被清理
+			const pruned = rt.pruneWorktrees({ pruneOrphanBranches: true });
+			assert(
+				rt.departmentWorktreeOf("研发部") && pruned.kept.some((k) => k.taskId === deptWt.taskId && k.reason.includes("下级")),
+				`有下级依赖的部门主分支应被保留：${pruned.message}`,
+			);
+
+			// 3) 下级合入部门主分支后依赖解除，部门主分支即可逐级合入根主分支
+			const childMerged = rt.mergeWorktree("t-child");
+			assert(childMerged.ok && !rt.worktreeOf("t-child"), `下级应合入部门主分支：${childMerged.message}`);
+			const deptMerged = rt.mergeWorktree(deptWt.taskId);
+			assert(deptMerged.ok && readFileSync(join(dir, "child.txt"), "utf8").trim() === "child", `部门主分支应合入根主分支：${deptMerged.message}`);
+
+			// 4) 批量强制丢弃：由深到浅，父工作树不会被「仍有下级」拦住
+			const again = rt.ensureDepartmentWorktree("研发部");
+			assert(again.ok, `应能重建部门主分支：${again.message}`);
+			const iso2 = rt.worktrees.isolateFor("t-child-2", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+			assert(iso2.isolation && iso2.record.parentTaskId === again.record.taskId, "第二个子任务应挂在新部门主分支下");
+			await rt.worktrees.releaseWorktree("w1");
+			const all = rt.discardAllWorktrees({ force: true });
+			assert(all.ok && all.failed.length === 0, `批量丢弃应全部成功：${all.message}`);
+			assert(rt.worktreeList().length === 0, "批量丢弃后不应残留工作树");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -245,6 +245,24 @@ export class WorktreeCoordinator {
 		return loadWorktrees(this.cwd, this.paths.teamName);
 	}
 
+	/**
+	 * 以指定工作树为集成目标（`parentTaskId` / `parentPath`）的下级工作树：子部门主分支或下属任务隔离目录。
+	 * 父工作树一旦被合并清理或丢弃，这些下级会同时失去基线分支与合并目标，因此必须先收尾下级。
+	 */
+	dependentWorktrees(taskId: string, records: WorktreeRecord[] = this.worktreeList()): WorktreeRecord[] {
+		const record = records.find((entry) => entry.taskId === taskId);
+		if (!record) return [];
+		return records.filter(
+			(entry) => entry.taskId !== taskId && (entry.parentTaskId === taskId || (entry.parentPath !== undefined && entry.parentPath === record.path)),
+		);
+	}
+
+	private dependentsRefusal(taskId: string, verb: string, records?: WorktreeRecord[]): string | undefined {
+		const dependents = this.dependentWorktrees(taskId, records);
+		if (dependents.length === 0) return undefined;
+		return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+	}
+
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
 		return this.worktreeList().find((record) => record.taskId === taskId);
 	}
@@ -411,7 +429,7 @@ export class WorktreeCoordinator {
 				message: `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`,
 			};
 		}
-		return this.reviewWorktree(taskId, (record) => {
+		return this.reviewWorktree(taskId, "合并", (record) => {
 			const merged = mergeWorktree(record, options.targetDir ? { targetDir: options.targetDir } : {});
 			const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
 			if (!merged.ok) {
@@ -445,6 +463,7 @@ export class WorktreeCoordinator {
 	discardWorktree(taskId: string, options: { force?: boolean } = {}): { ok: boolean; message: string } {
 		return this.reviewWorktree(
 			taskId,
+			"丢弃",
 			(record) => {
 				if (!options.force) {
 					const validity = inspectWorktreeValidity(record);
@@ -472,7 +491,8 @@ export class WorktreeCoordinator {
 		failed: string[];
 		message: string;
 	} {
-		const records = this.worktreeList();
+		// 由深到浅：先丢下级，父工作树才不会被「仍有下级依赖」拦住。
+		const records = deepestFirst(this.worktreeList());
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
 		for (const record of records) {
@@ -522,7 +542,8 @@ export class WorktreeCoordinator {
 		message: string;
 	} {
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
-		const records = this.worktreeList();
+		// 由深到浅：下级先被清理后，空的父工作树才能在同一轮里被安全回收。
+		const records = deepestFirst(this.worktreeList());
 		const prunedIds: string[] = [];
 		let prunedLocks: string[] = [];
 		const kept: Array<{ taskId: string; reason: string }> = [];
@@ -540,6 +561,11 @@ export class WorktreeCoordinator {
 				release = acquireWorktreeLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
+				const dependents = this.dependentWorktrees(current.taskId);
+				if (dependents.length > 0) {
+					kept.push({ taskId: current.taskId, reason: `仍有下级工作树依赖（${dependents.map((entry) => entry.taskId).join("、")}）` });
+					continue;
+				}
 				const validity = inspectWorktreeValidity(current);
 				if (validity.valid) {
 					kept.push({ taskId: current.taskId, reason: validity.reason });
@@ -617,6 +643,7 @@ export class WorktreeCoordinator {
 
 	private reviewWorktree(
 		taskId: string,
+		verb: string,
 		review: (record: WorktreeRecord) => { ok: boolean; message: string },
 		options: { force?: boolean } = {},
 	): { ok: boolean; message: string } {
@@ -633,6 +660,9 @@ export class WorktreeCoordinator {
 			if (!options.force && readTasks(this.paths).some((task) => task.taskId === taskId)) {
 				return { ok: false, message: `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。` };
 			}
+			// 无论是否 force，都不允许留下失去基线与合并目标的孤儿下级。
+			const dependents = this.dependentsRefusal(taskId, verb);
+			if (dependents) return { ok: false, message: dependents };
 			const result = review(current);
 			if (
 				result.ok &&
@@ -652,4 +682,29 @@ export class WorktreeCoordinator {
 			release?.();
 		}
 	}
+}
+
+/** 按嵌套深度由深到浅排序（下级在前），供批量丢弃/清理先收尾下级、再处理父工作树。 */
+function deepestFirst(records: WorktreeRecord[]): WorktreeRecord[] {
+	const byId = new Map(records.map((record) => [record.taskId, record]));
+	const byPath = new Map(records.map((record) => [record.path, record]));
+	const depthOf = (record: WorktreeRecord): number => {
+		let depth = 0;
+		const seen = new Set<string>([record.taskId]);
+		let current: WorktreeRecord | undefined = record;
+		while (current) {
+			const parent: WorktreeRecord | undefined =
+				(current.parentTaskId ? byId.get(current.parentTaskId) : undefined) ??
+				(current.parentPath ? byPath.get(current.parentPath) : undefined);
+			if (!parent || seen.has(parent.taskId)) break;
+			seen.add(parent.taskId);
+			depth++;
+			current = parent;
+		}
+		return depth;
+	};
+	return records
+		.map((record, index) => ({ record, index, depth: depthOf(record) }))
+		.sort((a, b) => b.depth - a.depth || a.index - b.index)
+		.map((entry) => entry.record);
 }
