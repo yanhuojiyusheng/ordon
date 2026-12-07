@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { withPathLock } from "../project/lock.ts";
+import { replaceFileAtomic } from "../project/atomic-file.ts";
 import type { TaskOutcome, TimeoutDiagnostic } from "../rack/host.ts";
 
 /** 生成唯一的任务 ID。 */
@@ -188,8 +189,9 @@ export function notesLockName(filePath: string): string {
 export function writeNoteFile(filePath: string, content: string): void {
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
+	replaceFileAtomic(tmp, filePath, (tmpPath) => {
+		writeFileSync(tmpPath, content, "utf8");
+	});
 }
 
 /**

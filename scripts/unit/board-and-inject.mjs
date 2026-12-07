@@ -2033,3 +2033,30 @@ await check("部门看板解散与召回：有成员解散存档并随整部门�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("suspend：部门快照 rename 失败只清理本次 tmp，旧目标与原始错误都保留", async () => {
+	const { saveDepartmentBoardSnapshot, departmentBoardSnapshotFile } = await load("workflow/suspend.js");
+	const { dir, paths } = freshProject("suspend-snapshot-tmp");
+	try {
+		// 先正常写一份拿到真实路径，再把目标换成目录：rename 文件→目录必失败，故障可重复。
+		const file = saveDepartmentBoardSnapshot(paths, "qa", "旧快照", 1000);
+		assert(readFileSync(file, "utf8").includes("旧快照"), "前置：快照应已落盘");
+		assert(file === departmentBoardSnapshotFile(paths, "qa"), "前置：落盘路径应是登记的归档路径");
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			saveDepartmentBoardSnapshot(paths, "qa", "新快照", 2000);
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写入必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(paths.archive).some((name) => name.endsWith(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(paths.archive))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

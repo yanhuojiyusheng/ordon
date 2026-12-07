@@ -89,7 +89,7 @@ function sha256(file) {
 
 /**
  * 造「真写盘失败」：`writeTaskLedger` 走 `writeJsonAtomic`，先写 `${path}.${pid}.tmp` 再 rename。
- * 先把 tmp 路径建成目录，写临时文件必 EISDIR/EACCES，而**读账本仍然正常** —— 这条才是写坏，
+ * 先把 tmp 路径建成目录，独占创建（O_EXCL）必 EEXIST（旧实现 writeFileSync 报 EISDIR/EACCES），而**读账本仍然正常** —— 这条才是写坏，
  * 换成把 `tasks.json` 变目录会先撞读坏（那是 E1 的场景）。
  */
 function breakLedgerWrite(paths) {

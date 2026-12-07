@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
+import { replaceFileAtomic } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
 import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
@@ -84,27 +84,8 @@ export function writeTempFileKeepingMode(tmp: string, target: string, data: stri
 
 /** 写文件：先写临时文件再 rename，避免读到半个文件；失败时不把 `*.tmp` 留在目录里。 */
 export function writeTextAtomic(path: string, data: string): void {
-	mkdirSync(dirname(path), { recursive: true });
 	const tmp = `${path}.${process.pid}.tmp`;
-	let wroteTmp = false;
-	try {
-		writeTempFileKeepingMode(tmp, path, data);
-		wroteTmp = true;
-		renameSync(tmp, path);
-	} catch (error) {
-		// rename 失败（目标被换成目录、权限不足、跨设备）时，不要把写了一半的临时文件
-		// 留在目录里：否则每次重试都多一份 `*.tmp`，且全仓没有任何清扫点。
-		// 只清理「本次确实写成功」的 tmp：写失败时该路径不是我们的文件（可能是别人占位/权限故障），
-		// 越权删除会把故障原因一起抹掉。清理失败也原样抛出写盘错误，不伪装成清理失败。
-		if (wroteTmp) {
-			try {
-				rmSync(tmp, { force: true });
-			} catch {
-				// 清理是尽力而为，保留原始写盘错误。
-			}
-		}
-		throw error;
-	}
+	replaceFileAtomic(tmp, path, (tmpPath) => writeTempFileKeepingMode(tmpPath, path, data));
 }
 
 /** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */

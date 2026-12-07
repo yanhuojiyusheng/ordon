@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { replaceFileAtomic } from "./atomic-file.js";
 import { withStateLock } from "./lock.js";
 
 /**
@@ -185,10 +186,10 @@ export function readActiveTeam(root: string): string {
 export function writeActiveTeam(root: string, teamName: string): string {
 	const normalized = normalizeTeamName(teamName);
 	const file = activeTeamFile(root);
-	mkdirSync(dirname(file), { recursive: true });
 	const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
-	writeFileSync(tmp, `${normalized}\n`, "utf8");
-	renameSync(tmp, file);
+	replaceFileAtomic(tmp, file, (tmpPath) => {
+		writeFileSync(tmpPath, `${normalized}\n`, "utf8");
+	});
 	return normalized;
 }
 

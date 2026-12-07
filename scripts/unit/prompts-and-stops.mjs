@@ -3,6 +3,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -463,4 +464,38 @@ await check("状态块：段落标记缩进统一识别 Unicode 空白与既有�
 	assert(sanitizeSectionPayload(inline) === inline, `行内标记不得被缩进：${JSON.stringify(sanitizeSectionPayload(inline))}`);
 	const zeroWidthBody = "夹杂\u200b零宽的普通正文";
 	assert(sanitizeSectionPayload(zeroWidthBody) === zeroWidthBody, "正文中的零宽字符必须逐字节保留");
+});
+
+await check("Persona：rename 失败只清本次独占的 tmp，占位目标与临时哨兵都原样保留", async () => {
+	const { join } = await import("node:path");
+	const { tmpdir } = await import("node:os");
+	const { stewardPaths } = await load("project/paths.js");
+	const { writeMemberPersona } = await load("prompts/roles.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-persona-atomic-"));
+	try {
+		const paths = stewardPaths(dir);
+		mkdirSync(paths.agents, { recursive: true });
+		const file = join(paths.agents, "w1.md");
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		mkdirSync(file, { recursive: true });
+		writeFileSync(join(file, "keep.txt"), "占位目录里的旧内容");
+		const sentinel = `${file}.${process.pid}.tmp`;
+		writeFileSync(sentinel, "预存哨兵");
+		let failed;
+		try {
+			writeMemberPersona(paths, "w1", "新人设");
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时人设写入必须失败");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(readFileSync(join(file, "keep.txt"), "utf8") === "占位目录里的旧内容", "旧目标内容必须原样保留");
+		assert(readFileSync(sentinel, "utf8") === "预存哨兵", "预存同名 tmp 不是本次创建，必须原样保留");
+		assert(
+			readdirSync(paths.agents).every((name) => name === "w1.md" || name === `w1.md.${process.pid}.tmp`),
+			`rename 失败不得残留本次 tmp：${JSON.stringify(readdirSync(paths.agents))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

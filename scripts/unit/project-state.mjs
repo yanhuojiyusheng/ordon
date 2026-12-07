@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
@@ -1775,6 +1776,123 @@ await check("Pause 持久化 + 释放 waitBarriers、PlanEntry 按 teamName 隔�
 		} finally {
 			rt2.stop();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("paths：active-team 指针 rename 失败只清理本次 tmp，旧指针与原始错误都保留", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { writeActiveTeam, activeTeamFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-active-team-tmp-"));
+	try {
+		writeActiveTeam(dir, "alpha");
+		const file = activeTeamFile(dir);
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			writeActiveTeam(dir, "beta");
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写指针必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(join(dir, ".pi/steward")).some((name) => name.includes(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(join(dir, ".pi/steward")))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("atomic-file：预存同名 tmp 哨兵不被动，写盘改走本次独占创建的临时名", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-owned-"));
+	try {
+		const target = join(dir, "ledger.json");
+		const tmp = join(dir, "ledger.json.tmp");
+		// 上一条崩溃留下的同名 tmp（或并发写抢先占用）：不是本次创建的，绝不能被接管或删除。
+		writeFileSync(tmp, "预存哨兵");
+		replaceFileAtomic(tmp, target, (ownedTmp) => writeFileSync(ownedTmp, "新内容"));
+		assert(readFileSync(target, "utf8") === "新内容", "写盘结果应落到目标文件");
+		assert(readFileSync(tmp, "utf8") === "预存哨兵", "预存哨兵不是本次创建，必须原样保留");
+		assert(
+			readdirSync(dir).every((name) => name === "ledger.json" || name === "ledger.json.tmp"),
+			`写入后不得留下本次临时文件：${JSON.stringify(readdirSync(dir))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("atomic-file：临时文件写好之后回调抛错也要清掉本次 tmp，原始错误原样抛出", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-throw-"));
+	try {
+		const target = join(dir, "ledger.json");
+		const tmp = join(dir, "ledger.json.tmp");
+		writeFileSync(target, "旧内容");
+		const boom = new Error("补读失败");
+		let failed;
+		try {
+			replaceFileAtomic(tmp, target, (ownedTmp) => {
+				writeFileSync(ownedTmp, "半成品");
+				throw boom;
+			});
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed === boom, "必须原样抛回回调错误，不能伪装成清理失败");
+		assert(readFileSync(target, "utf8") === "旧内容", "写失败不得动旧目标");
+		assert(
+			!readdirSync(dir).some((name) => name !== "ledger.json"),
+			`tmp 已写出后抛错也必须清掉本次临时文件：${JSON.stringify(readdirSync(dir))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目标时沿用旧 umask 语义", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const { writeActiveTeam, activeTeamFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-mode-"));
+	const umaskMode = 0o666 & ~process.umask();
+	try {
+		// 保权限入口（team.ts writeTextAtomic 走同一条 helper）：目标 0o600，临时文件从创建起就是 0o600。
+		const secret = join(dir, "secret.json");
+		writeFileSync(secret, "旧内容", { mode: 0o600 });
+		chmodSync(secret, 0o600);
+		const seen = [];
+		replaceFileAtomic(`${secret}.${process.pid}.tmp`, secret, (tmpPath) => {
+			seen.push(statSync(tmpPath).mode & 0o777);
+			writeFileSync(tmpPath, "敏感正文", "utf8");
+			seen.push(statSync(tmpPath).mode & 0o777);
+		});
+		assert(seen.join(",") === "384,384", `写入前/后临时文件都不得宽于 0o600，实际 ${seen.map((m) => m.toString(8)).join(",")}`);
+		assert((statSync(secret).mode & 0o777) === 0o600, `私有目标最终 mode 必须仍是 0o600，实际 ${(statSync(secret).mode & 0o777).toString(8)}`);
+		assert(readFileSync(secret, "utf8") === "敏感正文", "内容应完整写入");
+
+		// 普通入口：目标不存在时沿用旧 umask 语义（不强行写死 0o600/0o644）。
+		const plain = join(dir, "plain.json");
+		replaceFileAtomic(`${plain}.${process.pid}.tmp`, plain, (tmpPath) => {
+			writeFileSync(tmpPath, "普通正文", "utf8");
+			seen.push(statSync(tmpPath).mode & 0o777);
+		});
+		assert(seen[2] === umaskMode, `无目标时临时文件应跟随 umask（期望 ${umaskMode.toString(8)}，实际 ${seen[2].toString(8)}）`);
+		assert((statSync(plain).mode & 0o777) === umaskMode, `无目标时最终 mode 应跟随 umask，实际 ${(statSync(plain).mode & 0o777).toString(8)}`);
+
+		// 指针入口（plain）：旧目标 mode 被沿用，至少不会因原子写被放宽。
+		writeActiveTeam(dir, "alpha");
+		chmodSync(activeTeamFile(dir), 0o600);
+		writeActiveTeam(dir, "beta");
+		assert((statSync(activeTeamFile(dir)).mode & 0o777) === 0o600, "active-team 指针写回后不得被放宽权限");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

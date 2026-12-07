@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
 	DEFAULT_CONFIG,
@@ -1803,6 +1803,58 @@ await check("view/timeline-compact：压缩读盘之后、rename 之前到达的
 	assert(ids[0] === "m-101" && ids.at(-1) === "m-602", `应保留 m-101~m-602，实际 ${ids[0]}~${ids.at(-1)}`);
 	assert(ids.includes("m-601") && ids.includes("m-602"), `窗口内追加的 m-601/m-602 不得被 rename 吃掉：${ids.slice(-4)}`);
 	assert(!existsSync(`${paths.timeline}.tmp.${process.pid}`), "压缩临时文件应已被 rename 消费");
+});
+
+await check("view/timeline-compact：rename 失败只清理本次 tmp，原目标不动且不阻塞启动", () => {
+	const { paths } = freshProject("view-timeline-compact-rename-fail");
+	const line = (i) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
+	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
+	const feed = new ViewFeed();
+	let hooked = 0;
+	// 注入点在 rename 前一瞬：把目标换成目录，制造可重复的 rename 失败。
+	feed.compactRenameHook = () => {
+		hooked += 1;
+		rmSync(paths.timeline);
+		mkdirSync(paths.timeline, { recursive: true });
+	};
+	try {
+		feed.attachTimeline(paths.timeline);
+	} finally {
+		feed.compactRenameHook = undefined;
+	}
+	assert(hooked === 1, `压缩应恰好经注入点一次，实际 ${hooked}`);
+	assert(statSync(paths.timeline).isDirectory(), "写失败不得动原目标");
+	assert(
+		!readdirSync(dirname(paths.timeline)).some((name) => name.includes(".tmp")),
+		`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(dirname(paths.timeline)))}`,
+	);
+	assert(feed.messages.length === 500, `压缩失败不得阻塞启动（应仍载入最近 500 条）：${feed.messages.length}`);
+});
+
+await check("view/timeline-compact：tmp 写好之后补读/追加抛错也要清掉本次 tmp，原错误不外泄", () => {
+	const { paths } = freshProject("view-timeline-compact-throw");
+	const line = (i) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
+	const seed = Array.from({ length: 502 }, (_, i) => line(i)).join("\n");
+	writeFileSync(paths.timeline, `${seed}\n`, "utf8");
+	const feed = new ViewFeed();
+	let hooked = 0;
+	feed.compactDrainHook = () => {
+		hooked += 1;
+		// tmp 已经写成功，此刻补读/追加/钩子抛错：旧 helper 认为「没创建」，tmp 会残留。
+		throw new Error("补读失败");
+	};
+	try {
+		feed.attachTimeline(paths.timeline);
+	} finally {
+		feed.compactDrainHook = undefined;
+	}
+	assert(hooked === 1, `压缩应恰好走到补读钩子一次，实际 ${hooked}`);
+	assert(
+		!readdirSync(dirname(paths.timeline)).some((name) => name.includes(".tmp")),
+		`tmp 已写出后再抛错也不得残留：${JSON.stringify(readdirSync(dirname(paths.timeline)))}`,
+	);
+	assert(readFileSync(paths.timeline, "utf8") === `${seed}\n`, "压缩失败不得改写原时间线");
+	assert(feed.messages.length === 500, `压缩失败不得阻塞启动（应仍载入最近 500 条）：${feed.messages.length}`);
 });
 
 await check("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁，窗口内到达的行一条不丢（R-29）", async () => {

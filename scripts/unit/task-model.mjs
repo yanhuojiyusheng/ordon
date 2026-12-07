@@ -2767,7 +2767,7 @@ await check("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（ren
 			return { status: "done", text: "完成" };
 		};
 		rt.start();
-		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY），
+		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY/EEXIST），
 		// 而 mutateAssignedTasks 默认会吞掉这种异常并保留内存态 —— 必须靠 strict 才能 reject 到调用方。
 		const ledgerBackup = existsSync(paths.tasks) ? readFileSync(paths.tasks, "utf8") : undefined;
 		rmSync(paths.tasks, { force: true });
@@ -3101,8 +3101,9 @@ await check("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不
 });
 
 /**
- * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让 `writeFileSync` 报真 `EISDIR`。
- * （别用 chmod：`writeFileSync` + `renameSync` 会绕过权限位。）
+ * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让独占创建（`O_EXCL`）报真 `EEXIST`
+ * （旧实现的 `writeFileSync` 报 `EISDIR`）。
+ * （别用 chmod：`renameSync` 会绕过权限位。）
  */
 function injectLedgerWriteFailure(paths) {
 	const tmp = `${paths.tasks}.${process.pid}.tmp`;
@@ -3111,7 +3112,7 @@ function injectLedgerWriteFailure(paths) {
 }
 
 await check(
-	"task-model/resume-ledger-fails：真 EISDIR 时恢复不得执行、不得删快照、计数如实为 0；修好故障后重试成功且每条只跑一次",
+	"task-model/resume-ledger-fails：真写盘失败时恢复不得执行、不得删快照、计数如实为 0；修好故障后重试成功且每条只跑一次",
 	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "steward-resume-ledger-"));
 		const hold = Promise.withResolvers();
@@ -3322,7 +3323,7 @@ await check(
 			try {
 				await assertRejects(
 					() => rt.executeTask(taskId, "w1", "改 E", reportFile(paths, taskId)),
-					/EISDIR/,
+					/EEXIST|EISDIR/,
 					"账本写不进盘时 executeTask 必须 reject 真因",
 				);
 			} finally {
@@ -6930,5 +6931,31 @@ await check("task-model/fire-keeps-reported-usage：report(done) 登记后未结
 		assertDoneMetric(rt, taskId, "fire");
 	} finally {
 		await dispose();
+	}
+});
+
+await check("report：笔记原子写 rename 失败只清理本次 tmp，旧笔记与原始错误都保留", async () => {
+	const { writeNoteFile } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-note-atomic-tmp-"));
+	try {
+		const file = notesFile(stewardPaths(dir), "w1");
+		writeNoteFile(file, "旧笔记");
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			writeNoteFile(file, "新笔记");
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写笔记必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(join(stewardPaths(dir).notes)).some((name) => name.endsWith(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(join(stewardPaths(dir).notes)))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

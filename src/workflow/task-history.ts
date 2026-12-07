@@ -1,6 +1,7 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
+import { replaceFileAtomic } from "../project/atomic-file.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { normalizeTaskTitle } from "./brief.js";
 import { clipText } from "./report.js";
@@ -298,18 +299,9 @@ function compactTaskHistory(paths: StewardPaths): void {
 
 /** 原子覆写历史文件并在写盘/rename 失败时清理半成品 `.tmp`，避免在 `logs/` 下遗留无主临时文件。 */
 export function replaceTaskHistoryAtomic(targetPath: string, content: string): void {
-	const tmp = `${targetPath}.${process.pid}.tmp`;
-	try {
-		writeFileSync(tmp, content, "utf8");
-		renameSync(tmp, targetPath);
-	} catch (error) {
-		try {
-			unlinkSync(tmp);
-		} catch {
-			// 半成品临时文件可能未落盘或已被清理：无需处理。
-		}
-		throw error;
-	}
+	replaceFileAtomic(`${targetPath}.${process.pid}.tmp`, targetPath, (tmpPath) => {
+		writeFileSync(tmpPath, content, "utf8");
+	});
 }
 
 /** 真正执行裁剪（调用方已同时持有任务历史锁与 state 锁）。 */
