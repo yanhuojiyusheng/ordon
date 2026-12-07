@@ -12,6 +12,7 @@
 | 风格 | 深色指挥室风，颜色全部取 pi 主题，部门色按主题明暗生成 |
 | 系统消息 | 默认显示，使用专用系统配色（`customMessageLabel`、斜体、`┈` 线、`⚙` 头），可按 `f` 过滤 |
 | 与弹窗共存 | 雇佣审批弹窗打开前视图自动收起，弹窗关闭后自动恢复 |
+| 打开失败 | 显式 `/steward view` 用 `notifyReport` 回执（无 UI 落 stderr）；`plan` 保留一条 warning + 纯文本回退；reload 恢复被拒保留旧 warning；每次仅一条 |
 
 ## 屏幕布局
 

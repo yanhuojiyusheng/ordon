@@ -388,6 +388,9 @@ export function resolveCommandHelp(raw: string): { text: string; level: "info" |
 	return undefined;
 }
 
+/** 视图无法打开时的统一旧文案：由三个真实调用口按各自边界决定是否/如何提示。 */
+const VIEW_UNAVAILABLE_MESSAGE = "可视化视图需要交互终端（去掉 -p）";
+
 /**
  * 报表类命令（`plan` / `cost`）的统一出口：TUI/RPC 走 `ui.notify`（RPC 会转成 JSON 协议通知）；
  * print（`-p`）与 JSON 模式 `hasUI === false`、`notify` 是 no-op，报表正文必须显式写 stderr。
@@ -521,9 +524,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		case "plan": {
 			const wantPlain = restText === "--plain" || restText === "plain";
-			if (!wantPlain && deps.openView?.("plans") === true) {
+			const opened = wantPlain ? undefined : deps.openView?.("plans");
+			if (opened === true) {
 				return;
 			}
+			// 保留原有提示边界：视图拒绝时只在有通知能力处补一条 warning，print 仍只落计划正文。
+			if (opened === false) ctx.ui.notify(VIEW_UNAVAILABLE_MESSAGE, "warning");
 			const text = runtime.getTaskText?.({ section: "plan" }) ?? "当前没有活跃的执行计划。";
 			notifyReport(ctx, text, "info");
 			return;
@@ -652,10 +658,13 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "view": {
 			if (!deps.openView) {
-				ctx.ui.notify("当前环境不支持可视化视图", "warning");
+				notifyReport(ctx, "当前环境不支持可视化视图", "warning");
 				return;
 			}
-			deps.openView();
+			// print/无 UI 宿主的 notify 是 no-op，失败回执必须走 notifyReport 落 stderr；成功则不多提示。
+			if (deps.openView() === false) {
+				notifyReport(ctx, VIEW_UNAVAILABLE_MESSAGE, "warning");
+			}
 			return;
 		}
 		case "team": {
@@ -1165,7 +1174,8 @@ export default function (pi: ExtensionAPI) {
 				viewFeed.hydrateBossTiming(handoff.bossTiming);
 			}
 			if (handoff.viewOpen && ctx.hasUI) {
-				ensureView().open(ctx);
+				// reload 恢复旧提醒：仍用 notify（不在 print 落 stderr），失败时每次仅一条 warning。
+				if (ensureView().open(ctx) === false) ctx.ui.notify(VIEW_UNAVAILABLE_MESSAGE, "warning");
 			}
 		} else {
 			restoreSessionPlan(ctx);

@@ -756,6 +756,61 @@ await check("专属命令帮助：/steward -h 与全部子命令 -h/--help 输�
 	}
 });
 
+await check("view：打开失败必须有可见回执（有通知能力走 notify、无 UI 走 stderr），成功不多提示", async () => {
+	const notes = [];
+	const base = {
+		runtime: { members: () => [] },
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		resetAll() {},
+		reviewPendingHire: async () => {},
+	};
+	const runView = async (hasUI, openView) => {
+		notes.length = 0;
+		await runStewardCommand("view", {
+			...base,
+			ctx: { cwd: tmpdir(), hasUI, ui: { notify: (text, level) => notes.push({ text, level }), confirm: async () => true } },
+			openView,
+		});
+		return notes;
+	};
+
+	const okNotes = await runView(true, () => true);
+	assert(okNotes.length === 0, `成功打开视图不应有任何额外提示：${JSON.stringify(okNotes)}`);
+
+	const rpcNotes = await runView(true, () => false);
+	assert(
+		rpcNotes.length === 1 && rpcNotes[0].level === "warning" && rpcNotes[0].text.includes("可视化视图需要交互终端"),
+		`有通知能力但宿主拒绝打开时，命令必须给出 warning 回执：${JSON.stringify(rpcNotes)}`,
+	);
+
+	const stderr = [];
+	const originalWrite = process.stderr.write;
+	process.stderr.write = (chunk) => {
+		stderr.push(String(chunk));
+		return true;
+	};
+	try {
+		const noUiNotes = await runView(false, () => false);
+		assert(noUiNotes.length === 1, `无 UI 时 notify 仍应被调用一次（真实宿主为 no-op）：${JSON.stringify(noUiNotes)}`);
+	} finally {
+		process.stderr.write = originalWrite;
+	}
+	assert(stderr.join("").includes("可视化视图需要交互终端"), `print/无 UI 模式下必须把失败写到 stderr：${JSON.stringify(stderr)}`);
+
+	// plan 的原有提示边界：视图拒绝时保留一条 warning + 文本回退（共 2 条，不重复）。
+	notes.length = 0;
+	await runStewardCommand("plan", {
+		...base,
+		runtime: { ...base.runtime, getTaskText: () => "任务计划正文" },
+		ctx: { cwd: tmpdir(), hasUI: true, ui: { notify: (text, level) => notes.push({ text, level }), confirm: async () => true } },
+		openView: () => false,
+	});
+	assert(
+		notes.length === 2 && notes[0].level === "warning" && notes[0].text.includes("可视化视图需要交互终端") && notes[1].level === "info" && notes[1].text.includes("任务计划正文"),
+		`plan 打开失败应保留一条 warning 并回退计划正文：${JSON.stringify(notes)}`,
+	);
+});
+
 // 复现「模块加载吃掉 5s+ 仍须通过」：`STEWARD_UNIT_TEST_CHILD_START_DELAY_MS=6500 node scripts/unit.mjs subcommands`。
 // 复现「无子进程枚举能力的平台（win32）」：`STEWARD_UNIT_TEST_CHILD_ENUM=none node scripts/unit.mjs subcommands`。
 // 复现「调度慢」：`STEWARD_UNIT_TEST_CHILD_FN_DELAY_MS=2000 node scripts/unit.mjs subcommands`
