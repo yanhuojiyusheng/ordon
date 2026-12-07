@@ -348,6 +348,26 @@ await check("worktree：零提交 squash 的独有历史从正常 merge 入口�
 		assert(priorNoFf.ok && !existsSync(prior.path) && priorNoFf.message.includes("worktree 与分支已清理"), `no-ff 收尾应成功：${priorNoFf.message}`);
 		const priorHistory = wt.git(dir, ["log", "--format=%s", "HEAD"]).stdout;
 		assert(priorHistory.includes("prior squash work"), "no-ff 后该分支历史必须真实进入基线");
+
+		// 6) 主分支预暂存了 `.pi/steward/*`（dirtyProjectFiles 把它们排除在「脏」之外）：
+		// squash 提交必须只收项目路径，不能把用户还没打算提交的状态文件一并卷进去。
+		const stagedState = wt.createWorktree({ root: dir, taskId: "t-squash-staged-state" });
+		writeFileSync(join(stagedState.path, "NOTES.md"), "带预暂存状态文件的 squash\n");
+		// 建完 worktree 再暂存：手工 createWorktree 会拒绝主目录脏（状态文件也不例外），
+		// 但合并前置的 dirtyProjectFiles 把 `.pi/steward/*` 排除在外——这就是缺陷的入口。
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		writeFileSync(join(dir, ".pi/steward/board.md"), "staged-only\n");
+		wt.git(dir, ["add", ".pi/steward/board.md"], false);
+		const stagedReceipt = runtime.mergeWorktree("t-squash-staged-state");
+		assert(stagedReceipt.ok, `合并本身应成功：${stagedReceipt.message}`);
+		assert(stagedReceipt.message.includes("已合并回 main（"), `真实 squash 应报新提交：${stagedReceipt.message}`);
+		const commitFiles = wt.git(dir, ["show", "--name-only", "--format=", "HEAD"]).stdout;
+		assert(commitFiles.includes("NOTES.md"), `squash 必须收进项目改动：${commitFiles}`);
+		assert(!commitFiles.includes(".pi/steward/board.md"), `squash 提交不得混入预暂存的状态文件：${commitFiles}`);
+		assert(
+			wt.git(dir, ["diff", "--cached", "--name-only"]).stdout.includes(".pi/steward/board.md"),
+			"状态文件应仍是用户自己的 staged 改动，不被 squash 提交偷走",
+		);
 	} finally {
 		runtime?.stop();
 		rmSync(dir, { recursive: true, force: true });
