@@ -944,6 +944,9 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		}
 		// 有安全入口时统一走它（预检通过后才释放部门主分支的驻留部长，失败自动重绑）；旧桩退回同步实现。
 		const mergeOpts = {
+			// 命令入口没有独立的 actor：`focus` 是命令发起时操作者所在的会话，未切换则默认 boss。
+			// 仅用于目标树「发起人本人驻留」豁免；boss 不会驻留部门树，等价于不豁免。
+			requester: runtime.focus ?? "boss",
 			...(strategy ? { strategy } : {}),
 			...(message ? { message } : {}),
 		};

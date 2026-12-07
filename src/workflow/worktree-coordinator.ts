@@ -414,7 +414,22 @@ export class WorktreeCoordinator {
 	precheckSettle(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; isMemberActive?: (member: string) => boolean } = {},
+		options: {
+			force?: boolean;
+			mainWriter?: string;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
+			isMemberActive?: (member: string) => boolean;
+			/**
+			 * 本次操作发起人（命令入口传当前 actor，member_rpc 传该成员）。
+			 *
+			 * 目标部门树的驻留判据需要区分「发起人自合并」与「他人驻留」：部长在自己的回合里
+			 * 合入下属分支时 `isMemberActive(部长)` 必为真，若不做区分，部门主流程会被自己的
+			 * 在途态挡住。发起人确实是该目录的驻留者时，本次合并由它同步发起、它自己的会话正
+			 * 阻塞等待回执，不存在与其并发写入该目录的另一个自己，因此放行；其余驻留者仍拒绝。
+			 */
+			requester?: string;
+		} = {},
 	): string | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
@@ -454,9 +469,10 @@ export class WorktreeCoordinator {
 				targetRecord.taskId !== record.taskId &&
 				isDepartmentWorktree(targetRecord)
 			) {
-				const activeHolders = activeHoldersOf(targetRecord.path);
-				if (activeHolders.length > 0) {
-					return `拒绝合并 ${taskId}：合并目标 ${targetRecord.taskId}（${targetRecord.path}）${this.residentHoldersNote(activeHolders, "合并")}`;
+				// 发起人自身不是「他人驻留」：部长自合并由其同步发起且正等待回执，不会与自己并发写目录。
+				const otherHolders = activeHoldersOf(targetRecord.path).filter((member) => member !== options.requester);
+				if (otherHolders.length > 0) {
+					return `拒绝合并 ${taskId}：合并目标 ${targetRecord.taskId}（${targetRecord.path}）${this.residentHoldersNote(otherHolders, "合并")}`;
 				}
 			}
 		}
@@ -482,6 +498,8 @@ export class WorktreeCoordinator {
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
+			/** 操作发起人（见 `precheckSettle`）：仅用于豁免「发起人本人驻留」的目标树，不放宽他人驻留。 */
+			requester?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
 	): Promise<{ ok: boolean; message: string }> {

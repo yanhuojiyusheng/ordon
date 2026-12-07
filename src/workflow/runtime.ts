@@ -2598,7 +2598,7 @@ export class StewardRuntime {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
+		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string } = {},
 	): Promise<{ ok: boolean; message: string }> {
 		const targetDir = action === "merge" ? options.targetDir : undefined;
 		const strategy = action === "merge" ? options.strategy : undefined;
@@ -2628,6 +2628,7 @@ export class StewardRuntime {
 				...(targetDir ? { targetDir } : {}),
 				...(strategy ? { strategy } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
+				...(options.requester ? { requester: options.requester } : {}),
 				isMemberActive,
 				shouldRebind: (member, record) => {
 					try {
