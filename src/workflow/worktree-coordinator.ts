@@ -39,6 +39,15 @@ import {
 } from "./worktree.js";
 import { departmentBy, parentOf } from "../team/department.js";
 
+/** 部门主分支懒建的并发等待窗口：`git worktree add` 通常几百毫秒，留足另一个前台把目录与登记落盘。 */
+const DEPARTMENT_CREATE_WAIT_MS = 4_000;
+const DEPARTMENT_CREATE_POLL_MS = 150;
+
+/** 同步小睡：懒建是同步入口，跨进程等待只能阻塞轮询（窗口短、只在失败路径上，不进热路径）。 */
+function sleepMs(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /**
  * 协调并行写任务的隔离 worktree：分配锁、切换目录、预览、合并与丢弃。
  */
@@ -563,6 +572,22 @@ export class WorktreeCoordinator {
 	}
 
 	/**
+	 * 等并发赢家把部门主分支落到盘上（目录已 checkout、分支与记录一致）。
+	 *
+	 * 只在建树失败后调用：此时记录里还没有就绪的部门树，所以重新读到就绪记录必然是别人的成果，
+	 * 按 `created:false` 幂等返回即可，不必让调用方人工重试。
+	 */
+	private awaitRacedDepartmentWorktree(taskId: string): WorktreeRecord | undefined {
+		const deadline = Date.now() + DEPARTMENT_CREATE_WAIT_MS;
+		for (;;) {
+			const record = this.worktreeOf(taskId);
+			if (record && existsSync(record.path) && (!record.branch || currentBranch(record.path) === record.branch)) return record;
+			if (Date.now() >= deadline) return undefined;
+			sleepMs(DEPARTMENT_CREATE_POLL_MS);
+		}
+	}
+
+	/**
 	 * 按需懒创建部门主分支与部门 worktree（幂等）：
 	 * - 一级部门从根仓当前分支切出；
 	 * - 二级及以上子部门先确保父部门主分支就绪，再从父部门主分支切出，构成严格嵌套分支树。
@@ -663,6 +688,17 @@ export class WorktreeCoordinator {
 				message: `已为部门「${name}」建立主分支 ${record.branch}（基线 ${record.base}，目录 ${record.path}）`,
 			};
 		} catch (error) {
+			// 走到这里说明调用前还没有就绪记录：此刻重新读到的就绪部门树必然来自并发赢家（另一个前台/进程正在
+			// `git worktree add`）。部门主分支是幂等资源，落败方不该让派活或 `worktree init` 因一次抢占位失败而整体失败。
+			const raced = this.awaitRacedDepartmentWorktree(deptId);
+			if (raced) {
+				return {
+					ok: true,
+					record: raced,
+					created: false,
+					message: `部门「${name}」主分支已由并发进程建成就绪：${raced.branch}（目录 ${raced.path}）`,
+				};
+			}
 			return { ok: false, message: `建立部门「${name}」主分支失败：${(error as Error).message}` };
 		}
 	}

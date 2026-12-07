@@ -6832,3 +6832,77 @@ await check("分层合并策略：runtime 入口按 canonical 目标判定——
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+/** 记一份「团队 + 部门」最小现场，供本轮新增的幂等/驻留/恢复用例复用。 */
+async function deptFixture(dir, tag) {
+	const { ensureDirs } = await load("team/team.js");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+		{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+	]);
+	team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+	return { paths, team, rt, tag };
+}
+
+const deptIndexFile = (paths, wt, taskId = wt.departmentWorktreeId("研发部")) => join(paths.root, "worktree-index", `${taskId}.json`);
+
+await check("dept-lazy-create：索引丢失（等同并发落败现场）时已就绪的部门主分支必须按 created:false 幂等返回", async () => {
+	const dir = freshRepo("wt-dept-idempotent");
+	const fixture = await deptFixture(dir, "dept-idempotent");
+	const { paths, rt } = fixture;
+	try {
+		const first = rt.ensureDepartmentWorktree("研发部");
+		assert(first.ok && first.created === true, `首次懒建应成功：${first.message}`);
+		const indexFile = deptIndexFile(paths, wt);
+		assert(existsSync(indexFile), `部门主分支索引应落盘：${indexFile}`);
+		// 索引丢失 = 并发落败方最常看到的现场（赢家还没把登记写盘 / 索引被清理）；部门树是幂等资源，不能报失败。
+		rmSync(indexFile, { force: true });
+		const again = rt.ensureDepartmentWorktree("研发部");
+		assert(again.ok === true, `索引丢失后再次懒建必须幂等成功，不得报「已有待验收 worktree」：${again.message}`);
+		assert(again.created === false, `已存在的部门主分支不得重复创建：${JSON.stringify(again)}`);
+		assert(again.record?.path === first.record.path && existsSync(again.record.path), `必须复用原部门工作树：${again.record?.path}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dept-lazy-create：并发懒建落败方按就绪返回（两个前台同时 ensure 都 ok）", async () => {
+	const dir = freshRepo("wt-dept-concurrent");
+	const fixture = await deptFixture(dir, "dept-concurrent");
+	const { rt } = fixture;
+	try {
+		const script = `import { StewardRuntime } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/runtime.js")).href)}; const [dir, tag] = process.argv.slice(1); const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }); rt.pool.setMemberDir = async () => {}; rt.pool.releaseMemberDir = async () => ({ confirmed: true }); try { const r = rt.ensureDepartmentWorktree("研发部"); process.stdout.write(JSON.stringify({ ok: r.ok, created: r.created, path: r.record?.path, message: r.message })); } catch (error) { process.stdout.write(JSON.stringify({ ok: false, message: error.message })); }`;
+		const run = () =>
+			new Promise((resolve, reject) => {
+				const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, "x"], { stdio: ["ignore", "pipe", "pipe"] });
+				let out = "";
+				child.stdout.on("data", (chunk) => {
+					out += chunk;
+				});
+				child.on("error", reject);
+				child.on("close", () => {
+					try {
+						resolve(JSON.parse(out.trim()));
+					} catch {
+						reject(new Error(`子进程输出不是 JSON：${out}`));
+					}
+				});
+			});
+		const results = await Promise.all([run(), run()]);
+		assert(results.every((result) => result.ok === true), `两个前台同时懒建部门主分支都应成功（幂等）：${JSON.stringify(results)}`);
+		assert(results.filter((result) => result.created === true).length <= 1, `最多一个进程报告新建：${JSON.stringify(results)}`);
+		assert(results.every((result) => result.path === results[0].path), `两个进程必须指向同一部门工作树：${JSON.stringify(results)}`);
+		const listed = rt.worktreeList().filter((record) => record.taskId === wt.departmentWorktreeId("研发部"));
+		assert(listed.length === 1, `部门主分支只应有一条记录：${listed.map((record) => record.taskId).join(",")}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
