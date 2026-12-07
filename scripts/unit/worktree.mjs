@@ -6906,3 +6906,69 @@ await check("dept-lazy-create：并发懒建落败方按就绪返回（两个前
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+await check("adopt：索引丢失后仍须恢复部门身份（kind=department），不得退化成普通任务树", async () => {
+	const dir = freshRepo("wt-adopt-kind");
+	const fixture = await deptFixture(dir, "adopt-kind");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptId = ensured.record.taskId;
+		rmSync(deptIndexFile(paths, wt, deptId), { force: true });
+		const loaded = wt.loadWorktrees(dir).find((record) => record.taskId === deptId);
+		assert(loaded !== undefined, "索引丢失后仍应靠 git/扫盘找回部门工作树");
+		assert(wt.isDepartmentWorktree(loaded), `索引丢失后不得丢掉部门身份：${JSON.stringify(loaded)}`);
+		assert(rt.departmentWorktreeOf("研发部")?.path === ensured.record.path, "部门树查找必须仍能命中（否则派活会重复建树）");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dependents-guard：索引丢失的下级（基线未知）存在时，部门主分支不得被丢弃", async () => {
+	const dir = freshRepo("wt-dept-unknown-child");
+	const fixture = await deptFixture(dir, "unknown-child");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const iso = rt.worktrees.isolateFor("t-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+		assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应挂在部门主分支下：${JSON.stringify(iso)}`);
+		writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
+		execFileSync("git", ["add", "child.txt"], { cwd: iso.record.path });
+		execFileSync("git", ["commit", "-q", "-m", "child work"], { cwd: iso.record.path });
+		await rt.worktrees.releaseWorktree("w1");
+		// 索引丢失：下级记录剩下的信息无法证明「它碰巧不是该部门的下级」。
+		rmSync(join(paths.root, "worktree-index", "t-child.json"), { force: true });
+		assert(rt.worktrees.dependentWorktrees(deptWt.taskId).length === 0, "索引丢失后依赖关系本就不可见（这是缺陷的成因）");
+		const dropped = rt.discardWorktree(deptWt.taskId);
+		assert(dropped.ok === false, `基线未知的下级仍在时，部门主分支绝不能被丢弃：${dropped.message}`);
+		assert(dropped.message.includes("基线") && dropped.message.includes("t-child"), `拒绝文案必须点名基线未知的下级：${dropped.message}`);
+		assert(existsSync(deptWt.path) && rt.worktreeOf("t-child"), "父子现场都应原样保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("drop-refusal：基线未知时文案不得谎称「仍有未合入有效内容」", async () => {
+	const dir = freshRepo("wt-drop-unknown-baseline");
+	const fixture = await deptFixture(dir, "drop-unknown-baseline");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		writeFileSync(join(deptWt.path, "mgr.txt"), "mgr\n", "utf8");
+		execFileSync("git", ["add", "mgr.txt"], { cwd: deptWt.path });
+		execFileSync("git", ["commit", "-q", "-m", "mgr work"], { cwd: deptWt.path });
+		rmSync(deptIndexFile(paths, wt, deptWt.taskId), { force: true });
+		const dropped = rt.discardWorktree(deptWt.taskId);
+		assert(dropped.ok === false, `缺基线记录时必须拒绝丢弃：${dropped.message}`);
+		assert(dropped.message.includes("缺少基线记录"), `拒绝文案必须点明缺基线：${dropped.message}`);
+		assert(!dropped.message.includes("仍有未合入有效内容"), `不得把「无法判定」说成「有未合入内容」：${dropped.message}`);
+		assert(existsSync(deptWt.path), "被拒时现场必须保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

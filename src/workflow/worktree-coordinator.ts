@@ -332,9 +332,31 @@ export class WorktreeCoordinator {
 	}
 
 	private dependentsRefusal(taskId: string, verb: string, records?: WorktreeRecord[]): string | undefined {
-		const dependents = this.dependentWorktrees(taskId, records);
-		if (dependents.length === 0) return undefined;
-		return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+		const list = records ?? this.worktreeList();
+		const dependents = this.dependentWorktrees(taskId, list);
+		if (dependents.length > 0) {
+			return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+		}
+		return this.unknownBaselineRefusal(list.find((entry) => entry.taskId === taskId), verb, list);
+	}
+
+	/**
+	 * 索引丢过之后重建的下级记录只剩 taskId 与分支：`base` 与 `parentTaskId` 都没了。它们**可能**仍是该部门分支
+	 * 的下级，只是没有任何字段能证实；而部门分支一旦被删，这些记录就永久失去合并目标（`mergeWorktree` 对缺基线
+	 * 的记录一律拒绝，也不替人猜目标）。所以宁可拒绝，也不拿猜测换一次「看起来成功」的清理。
+	 */
+	private unknownBaselineRefusal(
+		record: WorktreeRecord | undefined,
+		verb: string,
+		records: readonly WorktreeRecord[],
+	): string | undefined {
+		if (!record || !isDepartmentWorktree(record)) return undefined;
+		const stateOf = (entry: WorktreeRecord) => entry.stateRoot ?? this.cwd;
+		const unknowns = records.filter(
+			(entry) => entry.taskId !== record.taskId && entry.base === "" && stateOf(entry) === stateOf(record),
+		);
+		if (unknowns.length === 0) return undefined;
+		return `拒绝${verb} ${record.taskId}：同一状态目录还有 ${unknowns.length} 项工作树缺少基线记录（${unknowns.map((entry) => entry.taskId).join("、")}），无法确认它们是否以下级身份依赖该部门分支；请先恢复 worktree 索引（或逐项核对后单独处理），否则这些下级会永久失去基线分支与合并目标。`;
 	}
 
 	/**
@@ -363,7 +385,12 @@ export class WorktreeCoordinator {
 	private discardValidityRefusal(record: WorktreeRecord): string | undefined {
 		const validity = inspectWorktreeValidity(record);
 		if (!validity.valid) return undefined;
-		return `拒绝丢弃 ${record.taskId}：隔离目录仍有未合入有效内容（${validity.reason}）。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
+		// 「缺少基线记录」是**无法判定**，不是「确有未合入内容」：把它说成后者会让人以为只能 force 硬删。
+		const unknownBaseline = record.base === "" || validity.reason.includes("缺少基线记录") || validity.reason.includes("基线未知");
+		const why = unknownBaseline
+			? `无法确认该目录是否还有未合入内容（${validity.reason}），恢复基线记录后可重新判定`
+			: `隔离目录仍有未合入有效内容（${validity.reason}）`;
+		return `拒绝丢弃 ${record.taskId}：${why}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
 	}
 
 	private mainWriterRefusal(isNested: boolean, options: { mainWriter?: string }): string | undefined {
