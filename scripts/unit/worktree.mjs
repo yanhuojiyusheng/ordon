@@ -2494,7 +2494,7 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 	}
 });
 
-await check("worktree：真实 rack 删除隔离目录后再派活，旧 cwd 自愈回主目录", async () => {
+await check("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目录并在重绑后恢复", async () => {
 	const dir = freshRepo("wt-stale-dir");
 	const wt = join(dir, "wt-stale-one");
 	mkdirSync(wt, { recursive: true });
@@ -2513,14 +2513,20 @@ await check("worktree：真实 rack 删除隔离目录后再派活，旧 cwd 自
 		if (last?.role === "tool") toolResults.push(text);
 		let delta;
 		let finish = "stop";
-		if (last?.role === "user" && text === "write in worktree") {
+		if (last?.role === "user" && text.includes("write in worktree")) {
 			delta = { tool_calls: [{ index: 0, id: "stale-wt", type: "function", function: {
-				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > who.txt" }),
+				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > sentinel.txt" }),
 			} }] };
 			finish = "tool_calls";
-		} else if (last?.role === "user" && text === "write after delete") {
-			delta = { tool_calls: [{ index: 0, id: "stale-main", type: "function", function: {
-				name: "bash", arguments: JSON.stringify({ command: "pwd > fallback.txt" }),
+		} else if (last?.role === "user" && text.includes("write after delete")) {
+			// 与首次派活同一个 sentinel 写入刺激：若失效后仍回落主目录起会话，这里就会在根目录落下 sentinel.txt。
+			delta = { tool_calls: [{ index: 0, id: "stale-after-delete", type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > sentinel.txt" }),
+			} }] };
+			finish = "tool_calls";
+		} else if (last?.role === "user" && text.includes("write after rebind")) {
+			delta = { tool_calls: [{ index: 0, id: "rebind-wt", type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > sentinel.txt" }),
 			} }] };
 			finish = "tool_calls";
 		} else {
@@ -2553,17 +2559,33 @@ await check("worktree：真实 rack 删除隔离目录后再派活，旧 cwd 自
 		pool.bindRole("w1", "worker", undefined, { model: "stub/stale-dir-probe" });
 		await pool.setMemberDir("w1", wt);
 		const first = await pool.runTask("w1", "write in worktree", 20_000);
-		assert(first.status === "done" && existsSync(join(wt, "who.txt")), `前置：首轮必须真在隔离目录写成功：${JSON.stringify(first)}`);
+		assert(first.status === "done" && readFileSync(join(wt, "sentinel.txt"), "utf8").trim() === "wt", `前置：首轮必须真在隔离目录写成功：${JSON.stringify(first)}`);
 		rmSync(wt, { recursive: true, force: true });
-		const second = await pool.runTask("w1", "write after delete", 20_000);
-		assert(second.status === "done", `删除目录后派活应正常完成：${JSON.stringify(second)}`);
-		assert(toolErrors.length === 0, `删除目录后下一次工具调用不得再报 cwd 失效：${toolResults.join("\n---\n")}`);
-		assert(existsSync(join(dir, "fallback.txt")), `未回落到主目录执行：${toolResults.join("\n---\n")}`);
-		assert(readFileSync(join(dir, "fallback.txt"), "utf8").trim() === dir, "主目录里的 pwd 必须真是项目根");
+		// 登记目录被删后不得再起会话：不拦就会落回根主目录（root 主分支）直接改代码，验收时才暴露。
+		let refusal;
+		try {
+			refusal = await pool.runTask("w1", "write after delete", 20_000);
+		} catch (error) {
+			refusal = error;
+		}
+		// 拒绝意味着第二条提示根本没进 rack：同一 sentinel 的写入刺激不会落到根目录。旧回落若回归，这里先是根目录多出 sentinel.txt。
+		assert(!existsSync(join(dir, "sentinel.txt")), `失效目录后不得回落到主目录执行：${toolResults.join("\n---\n")}`);
+		assert(refusal instanceof Error, `删除目录后派活必须被拒绝：${JSON.stringify(refusal)}`);
+		assert(refusal.message.includes(wt) && refusal.message.includes("拒绝回落"), `拒绝原因必须点名失效目录：${refusal.message}`);
+		assert(toolErrors.length === 0, `失联目录不得先跑起会话再报 cwd 失效：${toolResults.join("\n---\n")}`);
+		// 拒绝发生在派活前：整轮只应有首轮那一次工具执行，不得再跑任何工具。
+		assert(toolResults.length === 1, `失联目录后不得再执行任何工具：${toolResults.join("\n---\n")}`);
 		assert(
-			warnings.some((message) => message.includes(wt) && message.includes("回落到项目主目录")),
-			`失效目录必须明确提示已回落：${JSON.stringify(warnings)}`,
+			warnings.some((message) => message.includes(wt) && message.includes("拒绝回落到项目主目录")),
+			`失效目录必须明确告警：${JSON.stringify(warnings)}`,
 		);
+		// 重建并重新登记同一路径后必须恢复正常派活（不靠回落到主目录）。
+		mkdirSync(wt, { recursive: true });
+		await pool.setMemberDir("w1", wt);
+		const reborn = await pool.runTask("w1", "write after rebind", 20_000);
+		assert(reborn.status === "done", `重绑后派活应正常完成：${JSON.stringify(reborn)}`);
+		assert(readFileSync(join(wt, "sentinel.txt"), "utf8").trim() === "wt", `重绑后必须写回隔离目录：${existsSync(join(wt, "sentinel.txt"))}`);
+		assert(!existsSync(join(dir, "sentinel.txt")), `重绑后写入也只能落在隔离目录：${toolResults.join("\n---\n")}`);
 	} finally {
 		await pool.shutdownAndWait();
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
