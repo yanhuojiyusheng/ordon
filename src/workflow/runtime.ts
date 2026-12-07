@@ -2087,7 +2087,17 @@ export class StewardRuntime {
 		taskId: string,
 		patch: TaskPatchInput,
 	): Promise<UpdateTaskResult> {
-		return this.tasks.updateTask(actor, taskId, patch);
+		return this.tasks.updateTask(actor, taskId, patch).then((result) => {
+			// boss 契约变更可能夹带直接写盘：成功后按最新工作树刷新骨架。
+			if (result.ok && actor === "boss") {
+				try {
+					writeRepoSkeleton(this.paths);
+				} catch {
+					// ignore
+				}
+			}
+			return result;
+		});
 	}
 
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
@@ -2686,12 +2696,12 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
-			if (mergesIntoRoot) {
-				try {
-					writeRepoSkeleton(this.paths);
-				} catch {
-					// ignore
-				}
+			// 合并目标可能是根仓，也可能是嵌套部门工作树：按实际合入目录刷新地图，
+			// 避免只刷根仓时部门主分支的新文件永远进不了规划师骨架。
+			try {
+				writeRepoSkeleton(this.paths, resolved.plan.targetDir);
+			} catch {
+				// ignore
 			}
 		}
 		return result;
@@ -3116,6 +3126,17 @@ export class StewardRuntime {
 
 	noteSelfEdit(tool: string, path?: string): void {
 		this.planState.noteSelfEdit(tool, path);
+		// boss 直接写盘不经过任务契约变更；立刻重刷骨架，避免 map 停在上一份快照。
+		this.refreshRepoMap();
+	}
+
+	/** 按当前项目根重刷仓库骨架；供 boss 直写后的 tool_result 钩子与测试调用。 */
+	refreshRepoMap(): void {
+		try {
+			writeRepoSkeleton(this.paths);
+		} catch {
+			// ignore
+		}
 	}
 
 	recentSelfEdit(): { tool: string; path?: string } | undefined {

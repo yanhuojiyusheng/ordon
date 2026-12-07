@@ -6006,7 +6006,7 @@ await check("departmentWorktreeId 边界：含大写防大小写碰撞，git 非
 	}
 });
 
-await check("嵌套合入不误重写根仓代码骨架：未传 targetDir 但记录带 parentPath 时跳过 writeRepoSkeleton，合入根主分支才刷新", async () => {
+await check("嵌套合入刷新 repo-map：未合并子 worktree 不进骨架，合入部门主分支后按实际目录刷新，合入根再刷新", async () => {
 	const { ensureDirs } = await load("team/team.js");
 	const dir = freshRepo("wt-skeleton-nested");
 	try {
@@ -6031,11 +6031,16 @@ await check("嵌套合入不误重写根仓代码骨架：未传 targetDir 但�
 			writeFileSync(join(iso.record.path, "mod.ts"), "export function nestedOnly() { return 1; }\n", "utf8");
 			await rt.worktrees.releaseWorktree("w1");
 
-			// 1) 未显式传 targetDir 合并带 parentPath 的子任务 → 实际合入部门工作树，根仓未变，不应生成 map.md
+			// 1) 未显式传 targetDir 合并带 parentPath 的子任务 → 实际合入部门工作树：
+			// 未合并 worktree 不扫描，但合入后必须按实际部门目录刷新地图。
 			const mapFile = join(paths.root, "map.md");
+			assert(!existsSync(mapFile), "未合并 worktree 不应提前写入根骨架");
 			const nestedMerge = rt.mergeWorktree("t-skel-child");
 			assert(nestedMerge.ok, nestedMerge.message);
-			assert(!existsSync(mapFile), "合并带 parentPath 的嵌套记录时根目录未变，不应重写 map.md");
+			assert(
+				existsSync(mapFile) && readFileSync(mapFile, "utf8").includes("nestedOnly"),
+				"嵌套合入部门主分支后应按部门工作树刷新 map.md",
+			);
 
 			// 2) 合入根主分支 → 根目录变更，应刷新 map.md
 			const rootMerge = rt.mergeWorktree(dept.record.taskId);
