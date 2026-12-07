@@ -73,9 +73,9 @@ type LegacyDiskRead =
 	| { status: "parsed"; records: DiskTaskRecord[]; invalid: string[] }
 	| { status: "broken"; reason: string };
 
-/** 主账本严格读。`version: 1` 是旧运行快照（天然没有 state），照旧读并归一成 `active`。 */
+/** 主账本读。`version: 1` 旧运行快照的记录级非法 state 进 `diagnostics`；`version: 2` 一条非法就整份报坏。 */
 function readStrictTaskLedger(path: string):
-	| { ok: true; version: 1 | 2; tasks: DiskTaskRecord[]; migrated: string[] }
+	| { ok: true; version: 1 | 2; tasks: DiskTaskRecord[]; migrated: string[]; diagnostics: string[] }
 	| { ok: false; reason: string; path: string } {
 	let rawText: string;
 	try {
@@ -108,6 +108,7 @@ function readStrictTaskLedger(path: string):
 		}
 	}
 	const tasks: DiskTaskRecord[] = [];
+	const snapshotInvalid: string[] = [];
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
 		const where = `第 ${index + 1} 条记录`;
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
@@ -120,17 +121,19 @@ function readStrictTaskLedger(path: string):
 			return { ok: false, path, reason: `${where}（taskId=${taskId}）缺少 target` };
 		}
 		// 旧快照与旧包迁移残留行天然没有 state：归一成 `active`，否则状态块与列表会把它整条隐去。
+		// v1 写了非法值属手改/迁移残留：按迁移兼容只跳该行 + 一条诊断（与前台 v1 分支同口径）；
+		// v2 是唯一真相源，一条非法就整份报坏 —— 丢一行会让下一次写盘把它永久抹掉。
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
-			return {
-				ok: false,
-				path,
-				reason: `${where}（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}（合法值：${DISK_LEDGER_STATES.join("/")}）`,
-			};
+			const detail = `${where}（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}`;
+			if (version === 2) return { ok: false, path, reason: `${detail}（合法值：${DISK_LEDGER_STATES.join("/")}）` };
+			snapshotInvalid.push(detail);
+			continue;
 		}
 		tasks.push({ ...rec, state });
 	}
-	return { ok: true, version, tasks, migrated };
+	const diagnostics = snapshotInvalid.length > 0 ? [snapshotUnmergedMessage(path, snapshotInvalid)] : [];
+	return { ok: true, version, tasks, migrated, diagnostics };
 }
 
 /** 旧包容错读：结构坏（0 字节/坏 JSON/顶层不对/version 不是 1/tasks 非数组）与记录级非法分开记。 */
@@ -190,20 +193,27 @@ function legacyUnmergedMessage(path: string, invalid: readonly string[]): string
 	return `旧任务账本 assigned-tasks.json 未能完整合并（${invalid.length} 条记录非法（${invalid.join("；")}），有效记录已并入主账本），已保留原文件待人工确认：${path}`;
 }
 
+/** v1 旧快照被迁移兼容跳过的行（与前台 `task-store.ts` 的 `snapshotUnmergedMessage` 同句）。 */
+function snapshotUnmergedMessage(path: string, invalid: readonly string[]): string {
+	return `旧快照 tasks.json（v1）有 ${invalid.length} 条记录的 state 非法（${invalid.join("；")}），按迁移兼容跳过这些行、其余照常加载；按 v2 落盘时不再包含它们：${path}`;
+}
+
 export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 	const primaryPath = join(stewardRoot, "tasks.json");
 	const legacyPath = join(stewardRoot, "assigned-tasks.json");
 	let tasks: DiskTaskRecord[] = [];
 	let version: 0 | 1 | 2 = 0;
 	const migrated = new Set<string>();
+	const primaryDiagnostics: string[] = [];
 	if (existsSync(primaryPath)) {
 		const primary = readStrictTaskLedger(primaryPath);
 		if (!primary.ok) return { ok: false, path: primary.path, reason: primary.reason };
 		tasks = primary.tasks;
 		version = primary.version;
 		for (const taskId of primary.migrated) migrated.add(taskId);
+		primaryDiagnostics.push(...primary.diagnostics);
 	}
-	const diagnostics: string[] = [];
+	const diagnostics: string[] = [...primaryDiagnostics];
 	const legacy = readLegacyTaskLedger(legacyPath);
 	if (legacy.status === "broken") {
 		// 旧包结构坏：只诊断不报坏 —— 主账本有效工单要照常可见（与前台 `legacyBrokenMessage` 同一条路）。
