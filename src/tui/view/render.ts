@@ -1792,7 +1792,11 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		undefined,
 		...legend.map(([key, text]): [string, string, CellStyle] => [key, text, palette.style("success", { bold: true })]),
 	];
-	for (let i = 0; i < Math.min(lines.length, boxH - 2); i++) {
+	// 矮终端放不下全部快捷键时，最后一行要明说还有多少行没显示：默默截断会让人以为已经看全。
+	const innerRows = boxH - 2;
+	const overflow = lines.length - innerRows;
+	const visible = overflow > 0 ? innerRows - 1 : innerRows;
+	for (let i = 0; i < Math.min(lines.length, visible); i++) {
 		const line = lines[i];
 		if (!line) continue;
 		const [key, text, keyStyle] = line;
@@ -1802,6 +1806,10 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		if (remainW > 0) {
 			canvas.drawText(textStart, y + 1 + i, text, palette.style("text"), remainW, true, palette.ascii);
 		}
+	}
+	if (overflow > 0) {
+		const hidden = lines.length - visible;
+		canvas.drawText(x + 2, y + boxH - 2, `… 还有 ${hidden} 行放不下`, palette.style("muted"), innerW, true, palette.ascii);
 	}
 }
 
