@@ -254,6 +254,17 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 	return records;
 }
 
+/** 同一轮指标的完整指纹：旧/现文件各存一份时字段逐项相同，用于去重；返工轮次 start/finish 不同，不会被误合并。 */
+function metricRecordKey(r: TaskMetricRecord): string {
+	return [
+		r.taskId, r.member, r.codename, r.role, r.department, r.status,
+		r.startedAt, r.finishedAt, r.durationMs,
+		r.usage.input, r.usage.output, r.usage.cacheRead, r.usage.cacheWrite, r.usage.total,
+		r.cost, r.retries ? 1 : 0, r.worktree ? 1 : 0,
+		r.model ?? "", r.title ?? "", r.parentTaskId ?? "", r.rootTaskId ?? "",
+	].join("\0");
+}
+
 /** 读取已记录的任务指标（自动合并旧位置 `.pi/steward/metrics.jsonl`）；文件不存在返回空，单行 JSON 损坏跳过，非 ENOENT 读错误抛出。 */
 export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): TaskMetricRecord[] {
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
@@ -263,7 +274,15 @@ export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): 
 	// 合并口径与顺序不变（legacy 在前，仅当 legacy 有记录时拼接），逐条 push 避开实参上限。
 	const merged = legacyRecords.length > 0 ? [legacyRecords, currentRecords] : [currentRecords];
 	const out: TaskMetricRecord[] = [];
-	for (const records of merged) for (const r of records) out.push(cloneMetricRecord(r));
+	const seen = new Set<string>();
+	for (const records of merged) {
+		for (const r of records) {
+			const key = metricRecordKey(r);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			out.push(cloneMetricRecord(r));
+		}
+	}
 	return out;
 }
 
@@ -305,7 +324,12 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		cost: number;
 	}
 	const aggregated = new Map<string, AggregatedTask>();
+	const seen = new Set<string>();
 	for (const r of records) {
+		// 直接调用方（测试/未来调用点）也可能把同一轮重复传入；汇总层再做一次精确去重。
+		const key = metricRecordKey(r);
+		if (seen.has(key)) continue;
+		seen.add(key);
 		const prev = aggregated.get(r.taskId);
 		if (!prev) {
 			aggregated.set(r.taskId, {
