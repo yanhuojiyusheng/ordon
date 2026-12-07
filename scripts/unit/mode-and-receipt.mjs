@@ -3008,10 +3008,12 @@ await check("投递规则：boss 运行期间多条 follow-up 保留原格式合
 		runtime.announceToBoss("[reply from 阿一] (task t-1)\n第三条完工", false);
 		assert(delivered.length === 0, `boss running 且不足 5 条时不应立即投递，实际 ${delivered.length}`);
 
-		// 紧急消息仍按原有规则立即 steer，不破坏缓冲。
+		// 紧急消息在 boss running 期间同样进入 steer 合并缓冲，在 turn_end（flushSteers）一次性注入，不破坏 follow-up 缓冲。
 		runtime.announceToBoss("[reply from 阿一] (上报给 boss)\n紧急阻塞", true);
+		assert(delivered.length === 0, `boss running 期间 steer 应先暂存待 turn_end 合并，实际 ${delivered.length}`);
+		assert(runtime.flushSteers("boss") === true, "turn_end 应刷出暂存的 steer");
 		assert(delivered.length === 1 && delivered[0].delivery === "steer" && delivered[0].text.includes("紧急阻塞"),
-			`紧急消息应仍走 steer：${JSON.stringify(delivered)}`);
+			`紧急消息在 turn_end 应走 steer：${JSON.stringify(delivered)}`);
 
 		runtime.setBossState("idle");
 		assert(runtime.flushFollowUps("boss") === true, "应刷出已暂存的 3 条 follow-up");
@@ -3026,7 +3028,7 @@ await check("投递规则：boss 运行期间多条 follow-up 保留原格式合
 			`3 条 follow-up 应保留原显示格式并用分隔符合并：${merged3}`,
 		);
 
-		// 2) boss running 期间累积达到 5 条（含 5 条）：立刻合并并以 steer 直接注入。
+		// 2) boss running 期间累积达到 5 条（含 5 条）：立刻升级入 steer 缓冲，并在 turn_end 一次性合并注入。
 		delivered.length = 0;
 		runtime.setBossState("running");
 		for (let i = 1; i <= 4; i += 1) {
@@ -3034,15 +3036,194 @@ await check("投递规则：boss 运行期间多条 follow-up 保留原格式合
 		}
 		assert(delivered.length === 0, `4 条时应继续缓冲，实际 ${delivered.length}`);
 		await runtime.sendTalk("m1", "boss", "第 5 条");
-		assert(delivered.length === 1 && delivered[0].delivery === "steer", `达到 5 条时应立刻合并并 steer 注入：${JSON.stringify(delivered)}`);
+		assert(delivered.length === 0 && runtime.steerBatcher.count("boss") === 5,
+			`达到 5 条时应升级进入 steer 缓冲待 turn_end 合并注入：delivered=${delivered.length}, steerCount=${runtime.steerBatcher.count("boss")}`);
+		assert(runtime.flushSteers("boss") === true, "turn_end 应刷出升级为 steer 的 5 条消息");
+		assert(delivered.length === 1 && delivered[0].delivery === "steer", `达到 5 条时在 turn_end 应合并为 1 条 steer 注入：${JSON.stringify(delivered)}`);
 		assert(
 			delivered[0].text.split("\n\n---\n\n").length === 5 &&
 			delivered[0].text.includes("第 1 条") &&
 			delivered[0].text.includes("第 5 条"),
 			`steer 注入内容应包含全部 5 条原格式消息：${delivered[0].text}`,
 		);
-		assert(runtime.flushFollowUps("boss") === false, "达到 5 条立即注入后缓冲应已清空");
+		assert(runtime.flushFollowUps("boss") === false, "达到 5 条注入后两路缓冲均应已清空");
 		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("投递规则：boss 运行期间多人 steer 合并为一条并在 turn_end 注入，支持与阈值升级同批合并、reload 保留与 agent_settled 兜底", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-steer-batch-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		let deliverOk = true;
+		const delivered = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text, delivery) => {
+				delivered.push({ text, delivery });
+				return deliverOk;
+			},
+		});
+		runtime.start();
+
+		// 1) boss idle 时 steer 仍零延迟立即投递。
+		runtime.setBossState("idle");
+		runtime.announceToBoss("[blocker from 阿一]\n空闲态急报", true);
+		assert(
+			delivered.length === 1 && delivered[0].delivery === "steer" && delivered[0].text.includes("空闲态急报"),
+			`idle 态 steer 应立即投递：${JSON.stringify(delivered)}`,
+		);
+
+		// 2) boss running 期间多人并发发送 steer：暂存并在 turn_end 合并为 1 条，保留各自展示格式。
+		delivered.length = 0;
+		runtime.setBossState("running");
+		runtime.announceToBoss("[blocker from 阿一]\n构建失败", true);
+		runtime.announceToBoss("[reply from 阿二] (task t-2)\n测试通过", true);
+		runtime.announceToBoss("[reply from 阿管] (上报给 boss)\n需要拍板接口", true);
+		assert(delivered.length === 0, `running 期间多路 steer 应先暂存：${delivered.length}`);
+		assert(runtime.steerBatcher.count("boss") === 3, `应暂存 3 条 steer，实际 ${runtime.steerBatcher.count("boss")}`);
+		assert(runtime.flushSteers("boss") === true, "turn_end 应刷出 3 条合并 steer");
+		assert(delivered.length === 1 && delivered[0].delivery === "steer", `应仅投递 1 条 steer：${JSON.stringify(delivered)}`);
+		const mergedSteer = delivered[0].text;
+		assert(
+			mergedSteer.split("\n\n---\n\n").length === 3 &&
+			mergedSteer.includes("[blocker from 阿一]\n构建失败") &&
+			mergedSteer.includes("[reply from 阿二] (task t-2)\n测试通过") &&
+			mergedSteer.includes("[reply from 阿管] (上报给 boss)\n需要拍板接口"),
+			`3 人 steer 应按到达顺序保留原格式合并：${mergedSteer}`,
+		);
+		assert(runtime.flushSteers("boss") === false, "刷出后 steer 缓冲应已清空");
+
+		// 3) 同回合内既有紧急 steer 又有满 5 条 follow-up 升级：全部合并为 1 条 steer。
+		delivered.length = 0;
+		runtime.announceToBoss("[blocker from 阿一]\n先到急报", true);
+		for (let i = 1; i <= 5; i += 1) {
+			await runtime.sendTalk("m1", "boss", `常规消息 ${i}`);
+		}
+		assert(delivered.length === 0 && runtime.steerBatcher.count("boss") === 6,
+			`急报 + 5 条升级应共聚 6 条 steer：${runtime.steerBatcher.count("boss")}`);
+		assert(runtime.flushSteers("boss") === true, "turn_end 应一次刷出 6 条合并 steer");
+		assert(
+			delivered.length === 1 &&
+			delivered[0].delivery === "steer" &&
+			delivered[0].text.split("\n\n---\n\n").length === 6 &&
+			delivered[0].text.includes("先到急报") &&
+			delivered[0].text.includes("常规消息 5"),
+			`6 条消息应合并为 1 条 steer：${JSON.stringify(delivered)}`,
+		);
+
+		// 4) reload/停机前 takeBossBuffer 必须带走未刷出的 steer 缓冲，避免丢失。
+		runtime.announceToBoss("[blocker from 阿二]\n重载前急报", true);
+		const taken = runtime.takeBossBuffer();
+		assert(
+			taken.length === 1 && taken[0].text.includes("重载前急报") && !runtime.steerBatcher.has("boss"),
+			`takeBossBuffer 必须取出未刷出的 steer：${JSON.stringify(taken)}`,
+		);
+
+		// 5) 未赶上 turn_end 的 steer 在 agent_settled（flushFollowUps）兜底合并送达，投递失败按原序回填不丢件。
+		delivered.length = 0;
+		runtime.announceToBoss("[blocker from 阿一]\n错过 turn_end 的急报", true);
+		runtime.announceToBoss("[reply from 阿二]\n常规回执", false);
+		deliverOk = false;
+		assert(runtime.flushFollowUps("boss") === false, "前台不可达时 flushFollowUps 应返回 false");
+		assert(
+			runtime.steerBatcher.count("boss") === 1 && runtime.followUpBatcher.count("boss") === 1,
+			`失败后 steer 与 followUp 均应原样回填：steer=${runtime.steerBatcher.count("boss")}, fu=${runtime.followUpBatcher.count("boss")}`,
+		);
+		deliverOk = true;
+		assert(runtime.flushFollowUps("boss") === true, "恢复可达后应一次合并送达");
+		assert(
+			delivered.at(-1).delivery === "steer" &&
+			delivered.at(-1).text.split("\n\n---\n\n").length === 2 &&
+			delivered.at(-1).text.includes("错过 turn_end 的急报") &&
+			delivered.at(-1).text.includes("常规回执"),
+			`兜底合并应含 steer 与 followUp 且走 steer：${JSON.stringify(delivered.at(-1))}`,
+		);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("steer 合并：steward turn_end 钩子正常回合冲刷、aborted 跳过，rack createSteerQueue 合并与中止清空", async () => {
+	const { createSteerQueue } = await load("rack/rack-protocol.js");
+	const q = createSteerQueue();
+	assert(q.size === 0 && q.drain() === undefined, "空队列 drain 应返回 undefined");
+	q.push("[talk from boss]\n先改接口");
+	q.push("[talk from 阿管]\n顺便补单测");
+	q.push("[blocker from 阿一]\n发现回归");
+	assert(q.size === 3, `应累计 3 条，实际 ${q.size}`);
+	const merged = q.drain();
+	assert(
+		merged === "[talk from boss]\n先改接口\n\n---\n\n[talk from 阿管]\n顺便补单测\n\n---\n\n[blocker from 阿一]\n发现回归" &&
+		q.size === 0,
+		`drain 应按到达顺序以分隔符合并并清空：${merged}`,
+	);
+	q.push("将被中止清理");
+	q.clear();
+	assert(q.size === 0 && q.drain() === undefined, "clear 后应清空");
+
+	// 验证 steward 扩展的 turn_end 钩子行为（正常回合冲刷，aborted 跳过）。
+	const dir = mkdtempSync(join(tmpdir(), "steward-turn-end-steer-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		saveTeam(paths, team);
+
+		const registerSteward = (await load("extension/steward.js")).default;
+		const handlers = new Map();
+		const tools = new Map();
+		const userMsgs = [];
+		const pi = {
+			registerCommand: () => {},
+			registerTool: (def) => tools.set(def.name, def),
+			on: (ev, fn) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn);
+				handlers.set(ev, list);
+			},
+			sendMessage: () => {},
+			sendUserMessage: (text, opts) => userMsgs.push({ text, opts }),
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+		};
+		registerSteward(pi);
+		const ctx = {
+			cwd: dir,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			sessionManager: { getSessionId: () => "sess-turn-end-steer", getBranch: () => [] },
+			ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
+		};
+		const emitHook = async (ev, payload) => {
+			for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+		};
+		try {
+			await emitHook("before_agent_start", { systemPrompt: "" });
+			// 触发 runtime 初始化并进入 running 态。
+			await tools.get("get_task").execute("gt1", {}, undefined, undefined, ctx);
+			await emitHook("turn_start", { type: "turn_start", turnIndex: 0, timestamp: Date.now() });
+			// 模拟两路紧急 steer 在回合进行中到达：通过 runtime 间接注入不方便，改验证 turn_end 钩子已注册且 aborted 不抛错。
+			assert((handlers.get("turn_end")?.length ?? 0) >= 1, "steward 必须注册 turn_end 钩子以冲刷 steer 缓冲");
+			await emitHook("turn_end", { type: "turn_end", outcome: "aborted", message: { stopReason: "aborted" } });
+			assert(userMsgs.length === 0, "aborted turn_end 不得触发投递");
+			await emitHook("turn_end", { type: "turn_end", outcome: "completed", message: { stopReason: "stop" } });
+			assert(userMsgs.length === 0, "无缓冲 steer 时 turn_end 不应误投递");
+		} finally {
+			await emitHook("session_shutdown", { reason: "exit" });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

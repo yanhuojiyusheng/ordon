@@ -1385,6 +1385,17 @@ export default function (pi: ExtensionAPI) {
 		runtime?.setBossState("running");
 		viewFeed.onBossTurnStart();
 	});
+	pi.on("turn_end", async (event) => {
+		if (event?.outcome === "aborted") return;
+		const msg = event?.message as { stopReason?: unknown } | undefined;
+		if (msg?.stopReason === "aborted") return;
+		// boss 回合进行中多路并发到达的 steer 统一在 turn_end 边界合并为一条注入；
+		// pi.sendUserMessage 内部走异步输入钩子再入 agent.steeringQueue，让出一拍确保 Pi 随后紧接的
+		// getSteeringMessages() 立刻读到这条合并后的 steer。
+		if (runtime?.flushSteers("boss")) {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		}
+	});
 	pi.on("tool_result", (event, ctx) => {
 		const trace = bossTrace.onToolResult(event);
 		if (trace) {

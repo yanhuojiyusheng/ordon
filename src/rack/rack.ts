@@ -49,6 +49,7 @@ import {
 	checkMemberWait,
 	checkReadOnlyRoleToolCall,
 	createPromptGate,
+	createSteerQueue,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
 	type MemberContextBlock,
@@ -90,6 +91,10 @@ interface SessionEntry {
 	stopping?: boolean;
 	stopVersion?: number;
 	promptGate: ReturnType<typeof createPromptGate>;
+	/** 成员运行中暂存的多路 steer 文本，在 turn_end 边界合并为一条一次性注入。 */
+	pendingSteers: ReturnType<typeof createSteerQueue>;
+	/** `agent_settled` 钩子已排入兜底 steer 续跑，阻止本次 `forwardEvent` 提前结单或发 settled。 */
+	drainingSteer?: boolean;
 	/**
 	 * 还没回执的派活：promptId → 它的原文与投递时的消息下标。
 	 *
@@ -179,6 +184,24 @@ function createMemberContextExtension(name: string, generation: number, sessionC
 				payload.sessionId = ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId;
 				send({ type: "event", name, event: { kind: "turn_trace", generation, trace: payload } });
 			}
+		});
+		pi.on("turn_end", (event) => {
+			if (event?.outcome === "aborted") return;
+			const msg = event?.message as { stopReason?: unknown } | undefined;
+			if (msg?.stopReason === "aborted") return;
+			const entry = sessions.get(name);
+			if (!entry || entry.generation !== generation) return;
+			flushPendingSteers(entry, "turn_end");
+		});
+		pi.on("agent_settled", (event) => {
+			const entry = sessions.get(name);
+			if (!entry || entry.generation !== generation) return;
+			if (event?.aborted) {
+				entry.pendingSteers.clear();
+				entry.drainingSteer = false;
+				return;
+			}
+			flushPendingSteers(entry, "settled");
 		});
 		// 不在 agent_settled 无条件 clear：状态块只含慢变结构与本成员任务，跨轮原地冻结保住前缀缓存；
 		// 接新单/结单/写笔记/改黑板通过 reanchor 或 scope 变化触发重锚，压缩或切分支仍清理。
@@ -456,6 +479,12 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 			}
 			// agent_end 可能还有排队消息；只有最终 settled 才决定挂起还是交付。
 			if (kind === "agent_settled") {
+				if (entry.drainingSteer) {
+					// `agent_settled` 扩展钩子已将兜底 steer 排入 Pi `_deferredSettledActions`，
+					// 紧接着会自动续跑下一轮，此处跳过结单与 idle 切换。
+					entry.drainingSteer = false;
+					return;
+				}
 				entry.busy = false;
 				if (record.aborted) cancelWait(entry);
 				if (entry.wait) {
@@ -545,6 +574,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		const entry: SessionEntry = {
 			name, session, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
 			trace,
+			pendingSteers: previousSession && existing ? existing.pendingSteers : createSteerQueue(),
 			inflight: previousSession && existing ? existing.inflight : new Map(),
 			wait: previousSession ? existing?.wait : undefined,
 		};
@@ -856,12 +886,75 @@ function submitCustomMessage(
 	});
 }
 
+/**
+ * 冲刷成员暂存的多路 steer：
+ * - `turn_end`：成员仍在流式态，`sendCustomMessage(..., { deliverAs: "steer" })` 同步写入 `agent.steeringQueue`，
+ *   紧随其后的 Pi `getSteeringMessages()` 立刻消费这一条合并消息；
+ * - `settled`：steer 恰好落在 `turn_end` 到 `agent_settled` 的极窄异步窗口里，借助 Pi `_deferredSettledActions`
+ *   续跑下一轮，并通过 `drainingSteer` 阻止本轮 `forwardEvent` 提前结单；
+ * - `idle`：前序 `prompt` 在预检阶段失败未进入 `agent_start` 时兜底接力，避免已入队的 steer 滞留。
+ */
+function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" | "idle"): boolean {
+	if (closingSessions || entry.stopping || sessions.get(entry.name) !== entry) return false;
+	const merged = entry.pendingSteers.drain();
+	if (merged === undefined) return false;
+	const message = { customType: "steward-receipt", content: merged, display: true };
+	const options = { triggerTurn: true, deliverAs: "steer" as const };
+	if (phase === "turn_end") {
+		void entry.session.sendCustomMessage(message, options).catch((error) => {
+			const reason = (error as Error).message;
+			send({
+				type: "event",
+				name: entry.name,
+				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer 合并投递失败：${reason}` },
+			});
+		});
+		return true;
+	}
+	if (phase === "settled") {
+		entry.drainingSteer = true;
+		entry.busy = true;
+		cancelWait(entry);
+		void entry.session.sendCustomMessage(message, options).catch((error) => {
+			const reason = (error as Error).message;
+			entry.drainingSteer = false;
+			if (entry.session.isIdle) entry.busy = false;
+			send({
+				type: "event",
+				name: entry.name,
+				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer 兜底续跑失败：${reason}` },
+			});
+			if (entry.inflight.size > 0) settleTasks(entry, reason);
+		});
+		return true;
+	}
+	entry.busy = true;
+	void submitCustomMessage(entry, message, options)
+		.catch((error) => {
+			const reason = (error as Error).message;
+			send({
+				type: "event",
+				name: entry.name,
+				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer 空闲兜底投递失败：${reason}` },
+			});
+			if (entry.inflight.size > 0) settleTasks(entry, reason);
+		})
+		.finally(() => {
+			if (entry.session.isIdle) {
+				if (!flushPendingSteers(entry, "idle")) entry.busy = false;
+			}
+		});
+	return true;
+}
+
 async function abortMember(entry: SessionEntry): Promise<void> {
 	if (entry.stopping) throw new Error(`${entry.name} 正在停活`);
 	entry.stopping = true;
 	entry.stopVersion = (entry.stopVersion ?? 0) + 1;
 	const wasWaiting = Boolean(entry.wait);
 	cancelWait(entry);
+	entry.pendingSteers.clear();
+	entry.drainingSteer = false;
 	const cancelledIds = [...entry.inflight.keys()];
 	entry.inflight.clear();
 	const { session } = entry;
@@ -1003,6 +1096,18 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				entry.busy = true;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
+				if (!promptId && streaming === "steer" && (entry.session.isStreaming || wasBusy)) {
+					// 成员正在执行当前回合时暂存多路 steer，在 turn_end 边界一次性合并注入，
+					// 避免多条 steer 逐条拆成多轮打断，且不引入额外延迟。
+					entry.pendingSteers.push(String(cmd.text ?? ""));
+					reply(id, true, { disposition: "queued" });
+					return;
+				}
+				let text = String(cmd.text ?? "");
+				if (!promptId && streaming === "steer" && entry.pendingSteers.size > 0) {
+					const prior = entry.pendingSteers.drain();
+					if (prior) text = `${prior}\n\n---\n\n${text}`;
+				}
 				if (!promptId && (entry.wait || (streaming && entry.inflight.size))) {
 					// 回执和追问留在同一任务内，不占新的用户消息区间：
 					// - 若对方正在流式输出（`isStreaming === true`），`sendCustomMessage` 同步入队即刻返回；
@@ -1013,7 +1118,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					let replied = false;
 					const delivery = submitCustomMessage(
 						entry,
-						{ customType: "steward-receipt", content: String(cmd.text ?? ""), display: true },
+						{ customType: "steward-receipt", content: text, display: true },
 						{ triggerTurn: true, deliverAs: streaming ?? "followUp" },
 						(disposition) => {
 							if (replied) return;
@@ -1045,7 +1150,9 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 							}
 						})
 						.finally(() => {
-							if (entry.session.isIdle) entry.busy = false;
+							if (entry.session.isIdle) {
+								if (!flushPendingSteers(entry, "idle")) entry.busy = false;
+							}
 						});
 					return;
 				}
@@ -1054,7 +1161,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				// 前台会提前醒来读到上一轮的文本（insert-probe 就是这么暴露出来的）。
 				if (promptId) {
 					entry.inflight.set(promptId, {
-						text: String(cmd.text ?? ""),
+						text,
 						from: entry.session.messages.length,
 					});
 					// 立刻回执：跟踪式派活由 settled 收口，不能等 prompt() 返回再回。
@@ -1065,7 +1172,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					let accepted = false;
 					try {
 						let handled = false;
-						await submitPrompt(entry, String(cmd.text ?? ""), {
+						await submitPrompt(entry, text, {
 							streamingBehavior: streaming,
 							preflightResult: (disposition) => {
 								handled = disposition === "handled";
@@ -1088,7 +1195,9 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 							});
 						} else if (!accepted) reply(id, false, undefined, (error as Error).message);
 					} finally {
-						if (entry.session.isIdle) entry.busy = false;
+						if (entry.session.isIdle) {
+							if (!flushPendingSteers(entry, "idle")) entry.busy = false;
+						}
 					}
 				})();
 				return;
@@ -1105,13 +1214,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				await changeSession(name, async () => {
 					const entry = sessions.get(name);
 					if (!entry) return;
-					if (entry.busy || entry.wait || entry.inflight.size > 0) {
+					if (entry.busy || entry.wait || entry.inflight.size > 0 || entry.pendingSteers.size > 0) {
 						busyReason = `成员 ${name} 仍有在途任务或等待态，拒绝释放目录`;
 						return;
 					}
 					await entry.session.waitForIdle();
 					if (sessions.get(name) !== entry) return;
-					if (entry.busy || entry.wait || entry.inflight.size > 0) {
+					if (entry.busy || entry.wait || entry.inflight.size > 0 || entry.pendingSteers.size > 0) {
 						busyReason = `成员 ${name} 仍有在途任务或等待态，拒绝释放目录`;
 						return;
 					}
@@ -1160,7 +1269,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				// 只登记，不投递：前台用它等「当前这一轮跑完」。
 				const entry = requireSession(String(cmd.name));
 				const promptId = String(cmd.promptId ?? "");
-				if (!entry.busy && !entry.wait) {
+				if (!entry.busy && !entry.wait && entry.pendingSteers.size === 0) {
 					// 已经空了：立刻认账。
 					if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId } });
 					reply(id, true, { settled: true });

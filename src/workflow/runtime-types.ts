@@ -16,7 +16,7 @@ import type { VizEvent } from "../tui/view/types.js";
 import type { TaskBrief, TaskPatchInput } from "./brief.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
 import type { TaskUsageTracker } from "./task-usage.js";
-import type { FollowUpBatcher, QueuedFollowUp } from "./followup-batch.js";
+import type { FollowUpBatcher, QueuedFollowUp, SteerBatcher } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
 import type { PlanState } from "./plan-state.js";
 import type { SnapshotMemory } from "./report.js";
@@ -199,6 +199,7 @@ export interface RuntimeHost {
 	readonly planState: PlanState;
 	readonly waitBarriers: WaitBarrierManager;
 	readonly followUpBatcher: FollowUpBatcher;
+	readonly steerBatcher: SteerBatcher;
 	readonly usageTracker: TaskUsageTracker;
 	readonly options: StewardRuntimeOptions;
 
@@ -358,6 +359,7 @@ export interface RuntimeHost {
 		item: QueuedFollowUp,
 	): void;
 	flushFollowUps(owner: string): boolean;
+	flushSteers(owner: string): boolean;
 	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void;
 	deliverHandover(department: string): Promise<number>;
 	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">, options?: { silent?: boolean }): void;

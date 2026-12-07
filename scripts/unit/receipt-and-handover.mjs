@@ -695,7 +695,7 @@ await check("deliverBossDirect：前台投递失败时三处都必须把回执�
 		assert(sent.at(-1).text === "急件一" && sent.at(-1).delivery === "queue", `降级条目应走 queue 投原文：${JSON.stringify(sent.at(-1))}`);
 		assert(runtime.followUpBatcher.count("boss") === 0, "降级条目投出后缓冲应清空");
 
-		// C-2) boss 在跑 + 连发到阈值：`enqueue` 交出的整段投不出去，必须整段回填。
+		// C-2) boss 在跑 + 连发到阈值：`enqueue` 交出的整段转入 steerBatcher，turn_end 刷出时投不出去必须整段回填。
 		runtime.config.bossDelivery = "auto";
 		runtime.setBossState("running");
 		dead.value = true;
@@ -704,8 +704,12 @@ await check("deliverBossDirect：前台投递失败时三处都必须把回执�
 		assert(runtime.followUpBatcher.count("boss") === 4, `未到阈值应照常缓冲，实际 ${runtime.followUpBatcher.count("boss")}`);
 		const mergedFive = mergeFollowUpTexts(five.map((text) => ({ text })));
 		runtime.delivery.deliverBossDirect(five.at(-1), false);
-		assert(sent.at(-1).text === mergedFive && sent.at(-1).delivery === "steer", `第 5 条应触发一次 steer 投递：${JSON.stringify(sent.at(-1))}`);
-		assert(runtime.followUpBatcher.count("boss") === 1, `steer 失败后必须整段回填一条，实际 ${runtime.followUpBatcher.count("boss")}`);
+		assert(runtime.followUpBatcher.count("boss") === 0 && runtime.steerBatcher.count("boss") === 5,
+			`第 5 条应整段转入 steerBatcher 待 turn_end 合并注入：fu=${runtime.followUpBatcher.count("boss")}, steer=${runtime.steerBatcher.count("boss")}`);
+		assert(runtime.flushSteers("boss") === false, "前台不可达时 flushSteers 应返回 false");
+		assert(sent.at(-1).text === mergedFive && sent.at(-1).delivery === "steer", `turn_end 应尝试一次 steer 投递：${JSON.stringify(sent.at(-1))}`);
+		assert(runtime.followUpBatcher.count("boss") === 1 && runtime.steerBatcher.count("boss") === 0,
+			`steer 失败后必须整段回填一条至 followUpBatcher：fu=${runtime.followUpBatcher.count("boss")}, steer=${runtime.steerBatcher.count("boss")}`);
 		dead.value = false;
 		runtime.setBossState("idle");
 		assert(runtime.flushFollowUps("boss") === true, "恢复可达后应投出");

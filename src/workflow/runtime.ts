@@ -30,7 +30,7 @@ import {
 import type { VizEvent } from "../tui/view/types.js";
 import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
-import { FollowUpBatcher, type QueuedFollowUp } from "./followup-batch.js";
+import { FollowUpBatcher, SteerBatcher, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
@@ -222,6 +222,7 @@ export class StewardRuntime {
 	private readonly talkDeliveriesInFlight = new Map<string, number>();
 	private readonly wakingWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
+	private readonly steerBatcher = new SteerBatcher();
 	private readonly usageTracker = new TaskUsageTracker();
 	/**
 	 * reload 带回来、还没投出的 boss follow-up。
@@ -339,6 +340,7 @@ export class StewardRuntime {
 			get planState() { return rt.planState; },
 			get waitBarriers() { return rt.waitBarriers; },
 			get followUpBatcher() { return rt.followUpBatcher; },
+			get steerBatcher() { return rt.steerBatcher; },
 			get usageTracker() { return rt.usageTracker; },
 			get options() { return rt.options; },
 			get pending() { return rt.pending; },
@@ -463,6 +465,7 @@ export class StewardRuntime {
 			deliverMemberDirect: (route, text, meta) => rt.delivery.deliverMemberDirect(route, text, meta),
 			deliverSuperiorFollowUp: (owner, item) => rt.delivery.deliverSuperiorFollowUp(owner, item),
 			flushFollowUps: (owner) => rt.flushFollowUps(owner),
+			flushSteers: (owner) => rt.flushSteers(owner),
 			handoverWaitBarrier: (owner, dept, options) => rt.delivery.handoverWaitBarrier(owner, dept, options),
 			deliverHandover: (dept) => rt.roster.deliverHandover(dept),
 			queueHandover: (dept, item, options) => rt.roster.queueHandover(dept, item, options),
@@ -746,6 +749,7 @@ export class StewardRuntime {
 		this.talkDeliveriesInFlight.clear();
 		this.wakingWaiters.clear();
 		this.followUpBatcher.clear();
+		this.steerBatcher.clear();
 		// 重放队列**不清**：常规队列有 `preserveFollowUps()` 转交接簿，它没有等价物，
 		// 必须在清空之前先由 `session_shutdown` 的 `takeBossBuffer()` 带走（reload 分支）。
 		// quit 分支当下仍会丢掉它，属后续单范围。
@@ -1618,6 +1622,10 @@ export class StewardRuntime {
 		return this.delivery.flushFollowUps(owner);
 	}
 
+	flushSteers(owner: string): boolean {
+		return this.delivery.flushSteers(owner);
+	}
+
 	/** 原子持久化当前团队的暂停态（跨 /reload 与重启保持暂停与 talk-only 成员名单），全程持状态锁防并发覆盖。 */
 	private persistPauseState(): void {
 		const file = pauseStateFile(this.paths);
@@ -1831,7 +1839,12 @@ export class StewardRuntime {
 	takeBossBuffer(): QueuedFollowUp[] {
 		const replayed = this.replayedBoss;
 		this.replayedBoss = [];
-		return [...replayed, ...this.drainBossBarrierBuffer(), ...this.followUpBatcher.take("boss")];
+		return [
+			...replayed,
+			...this.drainBossBarrierBuffer(),
+			...this.steerBatcher.take("boss"),
+			...this.followUpBatcher.take("boss"),
+		];
 	}
 
 	/** 把 reload handoff 或持久化缓冲带回的条目放进重放队列（按 `persistedId` 去重、顺序不变），等会话重建后的那一次投递。 */
@@ -2071,7 +2084,12 @@ export class StewardRuntime {
 		if (this.stopped || this.closing || this.paused) return;
 		const waiters = new Set<string>();
 		// boss 自身尚有待刷出的缓冲/重放回执时，不属于孤立空等（马上就会被结算唤醒）。
-		if (this.bossLiveState === "waiting" && !this.followUpBatcher.has("boss") && this.replayedBoss.length === 0) {
+		if (
+			this.bossLiveState === "waiting" &&
+			!this.steerBatcher.has("boss") &&
+			!this.followUpBatcher.has("boss") &&
+			this.replayedBoss.length === 0
+		) {
 			waiters.add("boss");
 		}
 		for (const st of this.tracker.all()) {

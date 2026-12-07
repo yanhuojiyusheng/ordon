@@ -6,8 +6,8 @@
 
 - [host.ts](host.ts) 的 `RackPool` 管理子进程、请求和成员会话归属。[rack.ts](rack.ts) 在子进程中运行成员 `AgentSession`（同进程共享 `ModelRuntime`，为只读角色 `reviewer` 及 git 仓内尚未驻留部门工作树的 `manager` 按配置启用 Linux `bwrap` 只读 `bash` 沙箱，并按配置启用员工侧 `codemode`），回传事件。
 - 会话重绑等成员空闲后复用原会话；隔离任务收尾通过 `release-dir` 立即释放 worktree 会话与锁，下次派活惰性冷启。交接带持久化消息 ID，rack 确认写入并对重试去重。停活撤销在跑、排队和正在准备的输入，保留成员会话。
-- `wait` 结束模型轮，保留待回执的派活。回执、交接及用户追问送入原任务会话，到期只唤醒一次。等待期间暂停派活的执行超时计时，非等待期间按活跃事件自动续期超时，rack 退出时取消等待。
-- [rack-protocol.ts](rack-protocol.ts) 定义前台与 rack 共用的 JSONL 协议、`checkMemberWait` 和 `ROLE_TOOLS`。员工工具由 [tools/member/](../tools/member/AGENTS.md) 提供。
+- `wait` 结束模型轮，保留待回执的派活。回执、交接及用户追问送入原任务会话，到期只唤醒一次。等待期间暂停派活的执行超时计时，非等待期间按活跃事件自动续期超时，rack 退出时取消等待。成员运行中收到的多路 `steer` 暂存于 `pendingSteers`，在 `turn_end` 边界（或兜底 `agent_settled`）以 `\n\n---\n\n` 合并为一条一次性注入。
+- [rack-protocol.ts](rack-protocol.ts) 定义前台与 rack 共用的 JSONL 协议、`createPromptGate`、`createSteerQueue`、`checkMemberWait` 和 `ROLE_TOOLS`。员工工具由 [tools/member/](../tools/member/AGENTS.md) 提供。
 - [model-spec.ts](model-spec.ts) 解析角色级与成员级模型及思考强度配置（支持 `provider/id`、裸 `id` 与 `:thinking` 后缀，无法解析或无凭证时回退默认模型并告警）。
 - [member-cwd.ts](member-cwd.ts) 将成员会话的易变 worktree 路径从顶部系统提示词剥离（`before_agent_start` 稳定 `cwd` 并将目录内 `AGENTS.md`/本地 `skills` 路径归一为相对路径，`context_with_system` 剔除 `sections.cwd`），把真实 `ctx.cwd` 注入尾部 `[STEWARD ACTIVE]` 的 `[CWD]` 段并纳入强一致 `scope`（切换目录立刻重锚尾部块，保住顶部系统提示词与旧锚点前缓存）。
 - [worktree-guard.ts](worktree-guard.ts) 在隔离 git worktree 内（及显式指向 steward worktree 路径的命令中）通过 `tool_call` 硬拦 `bash`/`powershell` 中的 `git stash`、包管理器依赖安装/改写命令、将 `node_modules` 整目录软链进当前工作树的 `ln -s`，硬拦越界改写主仓/他单 worktree 与 `node_modules/**`，并在 git 仓库中硬拦尚未切入部门 worktree 的 `manager` 直接 `write`/`edit` 根主目录（须先调 `worktree init` 切入部门主分支；非 git 仓放行），同时自动注入 `pnpm_config_verify_deps_before_run=false`。

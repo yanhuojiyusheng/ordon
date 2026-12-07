@@ -66,8 +66,16 @@ export class DeliveryController {
 			? (urgent ? "steer" : "queue")
 			: this.host.config.bossDelivery;
 		if (mode === "steer") {
+			if (this.host.bossState === "running") {
+				// boss 正在执行当前回合时暂存多路 steer，在 turn_end 边界一次性合并注入，
+				// 避免多条 steer 逐条拆成多轮打断，且不引入额外延迟。
+				this.host.steerBatcher.enqueue("boss", { text });
+				return;
+			}
+			const existing = this.host.steerBatcher.flush("boss");
+			const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
 			// 配置成 steer 的这条投不出去也不能吞掉：降级留在缓冲里，等下一次 flush 走 queue。
-			if (this.host.options.deliverToBoss(text, "steer") === false) this.requeueBossPayload(text);
+			if (this.host.options.deliverToBoss(payload, "steer") === false) this.requeueBossPayload(payload);
 			return;
 		}
 		if (this.host.bossState === "running") {
@@ -78,15 +86,21 @@ export class DeliveryController {
 				{ allowSteer: this.host.config.bossDelivery === "auto" },
 			);
 			if (outcome.action === "steer") {
-				// `enqueue` 已经把队列整段交出（这批条目此刻已不在缓冲里）：投递失败必须整段回填，
-				// 否则这 5 条连同下文的后续消息一起静默丢失。
-				if (this.host.options.deliverToBoss(outcome.text, "steer") === false) this.requeueBossPayload(outcome.text);
+				// 满 5 条升级为 steer 后同样进入 steerBatcher，与本轮其它 steer 合并并在 turn_end 一次性注入。
+				for (const entry of outcome.items) {
+					this.host.steerBatcher.enqueue("boss", entry);
+				}
 			}
 			return;
 		}
-		const existing = this.host.followUpBatcher.flush("boss");
-		// 手写拼接与 `mergeFollowUpTexts` 同一分隔符；`existing.text` 本身可能已是多次合并的结果。
-		const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
+		const existingSteer = this.host.steerBatcher.flush("boss");
+		const existingFollowUp = this.host.followUpBatcher.flush("boss");
+		const parts: string[] = [];
+		if (existingSteer) parts.push(existingSteer.text);
+		if (existingFollowUp) parts.push(existingFollowUp.text);
+		parts.push(text);
+		// 手写拼接与 `mergeFollowUpTexts` 同一分隔符；`existing*.text` 本身可能已是多次合并的结果。
+		const payload = parts.join("\n\n---\n\n");
 		// 回填的是合成后的整段，而不是 `existing.items`：boss 侧只消费正文，拆开反而会打乱顺序、
 		// 让本次 `text` 单独的归属丢失。回填后缓冲里只有这一条，再 `flush` 时
 		// `mergeFollowUpTexts([{ text: payload }])` 对单元素就是原文 —— 不会叠出第二个 `---`。
@@ -133,20 +147,36 @@ export class DeliveryController {
 		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => toHandover(items));
 	}
 
+	flushSteers(owner: string): boolean {
+		if (owner !== "boss") return false;
+		const flushed = this.host.steerBatcher.flush("boss");
+		if (!flushed) return false;
+		if (this.host.options.deliverToBoss(flushed.text, "steer") === false) {
+			// 投递失败降级回填到 followUpBatcher（单条合成载荷），确保不丢失且不会反复触发 steer 抖动。
+			this.requeueBossPayload(flushed.text);
+			return false;
+		}
+		this.host.acknowledgePersistedBossBuffer(flushed.items);
+		return true;
+	}
+
 	flushFollowUps(owner: string): boolean {
 		if (owner === "boss") {
-			// boss 侧有两个来源：reload 带回来的重放队列（先）与常规缓冲（后）。
-			// 两者必须合成**一次**交付：常规队列的合并契约（`\n\n---\n\n` 拼接、一次投递）
-			// 对重放条目同样成立，拆成多条投递会把一次合并变成一个消息洪流。
+			// boss 侧有三个来源：reload 带回来的重放队列（先）、未能赶上 turn_end 的 steer 缓冲（中）与常规 follow-up 缓冲（后）。
+			// 三者必须合成**一次**交付：常规队列的合并契约（`\n\n---\n\n` 拼接、一次投递）
+			// 对重放与兜底 steer 条目同样成立，拆成多条投递会把一次合并变成一个消息洪流。
 			const replayed = this.host.takeReplayedBoss();
+			const steers = this.host.steerBatcher.flush("boss");
 			const flushed = this.host.followUpBatcher.flush("boss");
-			if (replayed.length === 0 && !flushed) return false;
-			const deliveredItems = [...replayed, ...(flushed?.items ?? [])];
+			if (replayed.length === 0 && !steers && !flushed) return false;
+			const deliveredItems = [...replayed, ...(steers?.items ?? []), ...(flushed?.items ?? [])];
 			const payload = mergeFollowUpTexts(deliveredItems);
-			// `deliverToBoss` 明确返回 false 才说明前台已不可达：此时两条来源都要按原序回填，
+			const delivery: BossDelivery = steers ? "steer" : "queue";
+			// `deliverToBoss` 明确返回 false 才说明前台已不可达：此时各来源都要按原序回填，
 			// 否则出队的条目彻底丢失（旧实现无条件 return true 正是这个坑）。
-			if (this.host.options.deliverToBoss(payload, "queue") === false) {
+			if (this.host.options.deliverToBoss(payload, delivery) === false) {
 				this.host.restoreReplayedBoss(replayed);
+				if (steers) for (const entry of steers.items) this.host.steerBatcher.enqueue("boss", entry);
 				// 回填时必须关闭自动 steer 阈值，否则 bossDelivery="queue" 攒满 >=5 条后第 5 次回填会把前 5 条直接删空丢弃。
 				if (flushed) for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry, { allowSteer: false });
 				return false;

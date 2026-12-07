@@ -500,6 +500,35 @@ export function createPromptGate(): {
 	};
 }
 
+/**
+ * 成员侧 `steer` 合并队列：当成员正在执行当前回合时暂存多路并发到达的 `steer` 文本，
+ * 在 `turn_end`（或兜底 `agent_settled` / 空闲收尾）按到达顺序以 `\n\n---\n\n` 合并为一条注入。
+ */
+export function createSteerQueue(): {
+	readonly size: number;
+	push: (text: string) => number;
+	drain: () => string | undefined;
+	clear: () => void;
+} {
+	const items: string[] = [];
+	return {
+		get size() {
+			return items.length;
+		},
+		push(text: string): number {
+			items.push(text);
+			return items.length;
+		},
+		drain(): string | undefined {
+			if (items.length === 0) return undefined;
+			return items.splice(0).join("\n\n---\n\n");
+		},
+		clear(): void {
+			items.length = 0;
+		},
+	};
+}
+
 /** 角色的人话说明，报错与面板用。 */
 export function roleLabel(role: string): string {
 	switch (role) {
