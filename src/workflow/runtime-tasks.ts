@@ -3214,12 +3214,16 @@ export class TaskController {
 				: assigner === "boss"
 					? "boss"
 					: this.host.codenameOf(assigner);
-			// strict：这一行是「已开工」的唯一盘上凭据，必须真写进 `tasks.json` 统一账本。
+			// strict：这一行是重启恢复的唯一盘上凭据，必须真写进 `tasks.json` 统一账本。
 			try {
+				const isolatedRework = pending.reworkPrompt !== undefined && pending.reworkWorktree !== undefined;
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const existing = tasks.get(taskId);
 					if (existing) {
-						if (existing.state === "queued" && !previous) {
+						// 隔离返工在恢复时也要等真正切目录；此前保持 queued，避免重启后先亮 active。
+						if (isolatedRework && pending.resuming && existing.state === "active") {
+							existing.state = "queued";
+						} else if (existing.state === "queued" && !previous && !isolatedRework) {
 							existing.state = "active";
 						}
 						markDirty();
@@ -3889,6 +3893,18 @@ export class TaskController {
 		}
 	}
 
+	/** 起跑前发现账本归属已变：告警、摘掉本条占位并通知等待者，绝不补写结果。 */
+	private abandonScheduledRun(taskId: string, pending: QueuedTask, reason: string): void {
+		const target = pending.target;
+		this.host.onWarning(`任务 ${taskId} 本轮未执行：${reason}`);
+		this.releaseQueueSlot(taskId, pending);
+		this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+			kind: "cancelled",
+			reason,
+		});
+		this.host.onChange();
+	}
+
 	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
 		const { target, cancellation } = pending;
 		const active = () => !this.host.stopped && !cancellation.signal.aborted && this.host.pending.get(taskId) === pending;
@@ -3971,30 +3987,15 @@ export class TaskController {
 			// 提示词必须在**目录就绪之后**才组合：窗口里（`prepareTaskWorkspace` 已置 `started`、还没切目录）
 			// 并进 `pending.reworkPrompt` 的正文，要由这一次组合读进提示词 —— 恰好一次、在正确的目录上。
 			// `composeTaskPrompt` 只读 pending/member，与目录无关，挪到这里是安全的。
-			// 执行期窗口的权威校验（第一处，赶在下面这次 mutate 之前）：从登记到这一刻要跨好几个 await
-			// （`prepareTaskWorkspace`），期间另一个前台完全可能把这一单结单或改派。这次 mutate 会把行写成
-			// `active`，若行已被改派给别人，那就是「把别台刚写下的行强行改回活」—— 所以先校验再写。
+			// 执行期窗口的权威校验（第一处，赶在下面 `syncMemberContext`/`setMemberDir` 之前）：从登记到这一刻要跨好几个 await
+			// （`prepareTaskWorkspace`），期间另一个前台完全可能把这一单结单或改派。这里只做**只读**预检；
+			// 真正写 active 移到目录切换完成之后，避免隔离返工在 worktree 尚未切过去时提前变 active。
 			// 只拦「返工」这一档：`createTask` 首跑、`resume`/`recoverQuiesced` 恢复与普通任务保持老兼容
 			// （返工标记取 `reworkPrompt`：返工一定带正文，首跑与恢复的 pending 不带）。
-			// 写入位也带归属判定：行已被别台改派/结单时绝不能把它写回 `active`（那等于把别人的结果强行改回活）。
-			let refusedState: string | undefined;
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				const assigned = tasks.get(taskId);
-				refusedState = this.ownershipOfRow(assigned, pending, SETTLE_STATES);
-				if (refusedState !== undefined || !assigned) return;
-				assigned.state = "active";
-				if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
-				markDirty();
-			});
-			if (refusedState !== undefined) {
+			const earlyRefusal = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
+			if (earlyRefusal !== undefined) {
 				if (!active()) return;
-				this.host.onWarning(`任务 ${taskId} 本轮未执行：${refusedState}`);
-				this.releaseQueueSlot(taskId, pending);
-				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
-					kind: "cancelled",
-					reason: refusedState,
-				});
-				this.host.onChange();
+				this.abandonScheduledRun(taskId, pending, earlyRefusal);
 				return;
 			}
 			await this.host.syncMemberContext(target, true);
@@ -4021,14 +4022,29 @@ export class TaskController {
 			const beforeRun = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 			if (beforeRun) {
 				if (!active()) return;
-				this.host.onWarning(`任务 ${taskId} 本轮未执行：${beforeRun}`);
-				this.releaseQueueSlot(taskId, pending);
-				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
-					kind: "cancelled",
-					reason: beforeRun,
-				});
-				this.host.onChange();
+				this.abandonScheduledRun(taskId, pending, beforeRun);
 				return;
+			}
+			// 目录已切换、提示词已定稿，才把账本从 queued 翻到 active；这是真实投递前最后一次锁内归属核对，
+			// 也是「工作树就绪前保持 queued」的落点。归属/状态不对就不写、不投递。
+			// 非返工已完成 active 写入时不重复写盘；仍为 queued 的（排在别人的队尾）必须在此翻成 active。
+			const needsActivation =
+				pending.reworkPrompt !== undefined || this.host.assignedTasks.get(taskId)?.state === "queued";
+			if (needsActivation) {
+				let activateRefusal: string | undefined;
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const assigned = tasks.get(taskId);
+					activateRefusal = this.ownershipOfRow(assigned, pending, START_STATES);
+					if (activateRefusal !== undefined || !assigned) return;
+					assigned.state = "active";
+					if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
+					markDirty();
+				});
+				if (activateRefusal !== undefined) {
+					if (!active()) return;
+					this.abandonScheduledRun(taskId, pending, activateRefusal);
+					return;
+				}
 			}
 			if (consumedTimeout && this.lastTimeoutByMember.get(target) === consumedTimeout) {
 				this.lastTimeoutByMember.delete(target);

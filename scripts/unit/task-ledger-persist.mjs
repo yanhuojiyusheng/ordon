@@ -7084,9 +7084,21 @@ await check(
 		const aId = "t-20261207140000-requeue-update-a";
 		const bId = "t-20261207140001-requeue-update-b";
 		let bGate;
+		let wtA;
+		const dirChecks = [];
+		const realSetMemberDir = rt.pool.setMemberDir.bind(rt.pool);
+		// 卡在真正切目录这一格：旧码会把账本先写 active，修复后必须仍是 queued。
+		rt.pool.setMemberDir = async (...args) => {
+			if (wtA && args[1] === wtA.path) {
+				const row = readTaskLedger(fixture.paths).get(aId);
+				dirChecks.push({ state: row?.state, dirReady: rt.pending.get(aId)?.dirReady === true });
+			}
+			await realSetMemberDir(...args);
+		};
 		try {
 			const parked = await parkCompletedAAndBusyB(fixture, rt, aId, bId);
 			bGate = parked.bGate;
+			wtA = parked.wtA;
 			// 真入口 1：待验收单的契约修订会走 rework，成员正忙时只能排队。
 			const updated = await rt.updateTask("boss", aId, { goal: "任务 A：修订后的目标" });
 			assert(updated.ok, `update_task 必须成功：${JSON.stringify(updated)}`);
@@ -7142,6 +7154,11 @@ await check(
 			// B 收尾后 A 才轮到：目录必须是 A 的 worktree，运行起点账本已 active。
 			bGate.resolve();
 			await parked.aEntered.promise;
+			assert(dirChecks.length >= 1, `A 起跑必须真的走到 setMemberDir：${JSON.stringify(dirChecks)}`);
+			assert(
+				dirChecks.every((item) => item.state === "queued" && item.dirReady === false),
+				`切目录完成前账本必须仍是 queued、dirReady 为 false：${JSON.stringify(dirChecks)}`,
+			);
 			const aRun = parked.runs[2];
 			assert(
 				aRun && aRun.index === 3 && aRun.dir === parked.wtA.path,
@@ -7211,6 +7228,16 @@ await check(
 		const rt2 = new StewardRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} });
 		stubPool(rt2);
 		const resumedRuns = [];
+		const dirChecks = [];
+		const realSetMemberDir = rt2.pool.setMemberDir.bind(rt2.pool);
+		// 恢复入口也必须在真正切目录前保持 queued；旧码会在 queueTask 里提前写 active。
+		rt2.pool.setMemberDir = async (...args) => {
+			if (args[1] === wtA.path) {
+				const row = readTaskLedger(fixture.paths).get(aId);
+				dirChecks.push({ state: row?.state, dirReady: rt2.pending.get(aId)?.dirReady === true });
+			}
+			await realSetMemberDir(...args);
+		};
 		rt2.pool.runTask = async (name, prompt) => {
 			resumedRuns.push({
 				name,
@@ -7225,6 +7252,11 @@ await check(
 			assert(resumed === 1, `有 sessionId 的 queued 行必须恢复且不拖上已交卷的 B：resumed=${resumed}`);
 			await rt2.settlePending(5000);
 			assert(resumedRuns.length === 1, `恢复后只应跑 A 一轮：${resumedRuns.length}`);
+			assert(dirChecks.length >= 1, `恢复的 A 必须真的走到 setMemberDir：${JSON.stringify(dirChecks)}`);
+			assert(
+				dirChecks.every((item) => item.state === "queued" && item.dirReady === false),
+				`恢复切目录完成前账本必须仍是 queued、dirReady 为 false：${JSON.stringify(dirChecks)}`,
+			);
 			const run = resumedRuns[0];
 			assert(run.dir === wtA.path, `恢复的 A 必须回到原 worktree：${run.dir} vs ${wtA.path}`);
 			assert(run.state === "active", `恢复运行起点账本才可为 active：${run.state}`);
@@ -7237,6 +7269,137 @@ await check(
 		} finally {
 			await rt2.stopAndWait();
 			rt2.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/D13-隔离返工启动切目录失败：切目录前账本仍 queued，失败不写 active 也不投递",
+	async () => {
+		const fixture = freshGitProject("ledger-requeue-start-fail");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-requeue-start-fail",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const aId = "t-20261207140000-requeue-start-fail-a";
+		const bId = "t-20261207140001-requeue-start-fail-b";
+		let bGate;
+		let failedAt;
+		try {
+			const parked = await parkCompletedAAndBusyB(fixture, rt, aId, bId);
+			bGate = parked.bGate;
+			const talk = await rt.reworkTask("boss", aId, "打回：启动失败闸门");
+			assert(talk.ok && talk.state === "queued", `前置：A 必须先排队：${JSON.stringify(talk)}`);
+			const realSetMemberDir = rt.pool.setMemberDir.bind(rt.pool);
+			rt.pool.setMemberDir = async (...args) => {
+				if (args[1] === parked.wtA.path) {
+					const row = readTaskLedger(fixture.paths).get(aId);
+					failedAt = { state: row?.state, dirReady: rt.pending.get(aId)?.dirReady === true };
+					throw new Error("D13 故意切目录失败");
+				}
+				await realSetMemberDir(...args);
+			};
+			bGate.resolve();
+			await rt.settlePending(5000);
+			assert(failedAt !== undefined, "A 起跑必须真的走到 setMemberDir");
+			assert(
+				failedAt.state === "queued" && failedAt.dirReady === false,
+				`切目录失败时账本不得已写 active：${JSON.stringify(failedAt)}`,
+			);
+			assert(parked.runs.length === 2, `切目录失败不得调用 runTask：${JSON.stringify(parked.runs.map((r) => r.index))}`);
+		} finally {
+			bGate?.resolve();
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	},
+);
+
+await check(
+	"task-ledger-persist/D14-自己的队尾：连发第二次返工只并入本轮排队正文，账本保持 queued 直到切目录，不丢第二段",
+	async () => {
+		const fixture = freshGitProject("ledger-own-tail");
+		buildTeam(fixture);
+		const rt = new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-own-tail",
+			deliverToBoss: () => {},
+		});
+		stubPool(rt);
+		const aId = "t-20261207140000-own-tail-a";
+		const runs = [];
+		const runDone = Promise.withResolvers();
+		let releaseGate;
+		rt.pool.runTask = async (name, prompt) => {
+			runs.push({
+				name,
+				prompt,
+				dir: rt.pool.memberDir(name),
+				state: readTaskLedger(fixture.paths).get(aId)?.state,
+			});
+			runDone.resolve();
+			return { status: "done", text: "D14 完成" };
+		};
+		try {
+			const created = await rt.insert("w1", "任务 A：首轮正文", { taskId: aId, isolate: true });
+			assert(created.taskId === aId, `前置：A 建单成功：${JSON.stringify(created)}`);
+			await rt.settlePending(5000);
+			runs.length = 0;
+			const wtA = rt.worktreeOf(aId);
+			assert(
+				wtA && readTaskLedger(fixture.paths).get(aId)?.state === "pending_review",
+				"前置：A 必须已交卷待验收并保留原 worktree",
+			);
+			// 卡在真正 executeTaskBody 之前：此时 queueTask 已把 A 挂成该成员自己的队尾，但 started 还是 undefined。
+			const entered = Promise.withResolvers();
+			const release = Promise.withResolvers();
+			releaseGate = release;
+			const realExecute = rt.tasks.executeTaskBody.bind(rt.tasks);
+			rt.tasks.executeTaskBody = async (...args) => {
+				entered.resolve();
+				await release.promise;
+				return realExecute(...args);
+			};
+			const first = await rt.reworkTask("boss", aId, "打回：第一段");
+			assert(first.ok && first.state === "active", `前置：首次返工应 active：${JSON.stringify(first)}`);
+			await entered.promise;
+			assert(rt.pending.get(aId)?.started === undefined, "前置：第一段返工必须还没真正起跑");
+			assert(
+				rt.taskQueues.get("w1") === rt.taskPromises.get(aId),
+				"前置：该成员的队尾必须就是这张 A 自己的任务（自己的队尾）",
+			);
+			const second = await rt.reworkTask("boss", aId, "打回：第二段");
+			assert(second.ok, `第二次返工必须成功：${JSON.stringify(second)}`);
+			assert(
+				second.state === "queued" && readTaskLedger(fixture.paths).get(aId)?.state === "queued",
+				`自己的队尾未起跑时必须保持 queued，不能提前 active：${JSON.stringify(second)}`,
+			);
+			assert(
+				readTaskLedger(fixture.paths).get(aId)?.run?.reworkPrompt?.includes("第二段") === true,
+				`第二段必须并入同一 pending 的落盘正文：${JSON.stringify(readTaskLedger(fixture.paths).get(aId)?.run?.reworkPrompt)}`,
+			);
+			assert(runs.length === 0, `排队期不得起任何回合：${runs.length}`);
+			release.resolve();
+			await runDone.promise;
+			await rt.settlePending(5000);
+			assert(runs.length === 1, `自己的队尾只能触发一轮而不是额外一轮：${runs.length}`);
+			assert(runs[0].dir === wtA.path, `必须切回 A 的原 worktree：${runs[0].dir} vs ${wtA.path}`);
+			assert(runs[0].state === "active", `真正 runTask 前账本才可为 active：${runs[0].state}`);
+			assert(
+				runs[0].prompt.includes("第一段") && runs[0].prompt.includes("第二段"),
+				`两段返工正文都必须进同一提示词：${runs[0].prompt}`,
+			);
+			assert(
+				readTaskLedger(fixture.paths).get(aId)?.state === "pending_review",
+				"D14 跑完必须正常交卷",
+			);
+		} finally {
+			releaseGate?.resolve();
+			await rt.stopAndWait();
+			rt.stop();
 		}
 	},
 );
