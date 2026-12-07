@@ -5198,6 +5198,8 @@ await check("task-model/rework-early-finish-metrics：首轮已记 metricStatus=
 });
 
 await check("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都指向本团队真实文件，默认与旧账本兼容", async () => {
+	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+	const { readTaskLedger, writeTaskLedger } = await load("workflow/task-store.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-statepaths-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
@@ -5315,12 +5317,130 @@ await check("task-model/state-paths：命名团队的黑板/笔记/超长正文�
 		const shortPath = taskBodyFile(namedPaths, shortRes.taskId);
 		assert(!existsSync(shortPath), "短工单不应落盘正文文件");
 		assert(!rt.assignedTasksOf("w1").find((item) => item.taskId === shortRes.taskId)?.taskFile, "短工单账本不应有 taskFile");
+		const beforeUpdateIno = statSync(writePath).ino;
 		const updated = await rt.updateTask("boss", created.taskId, { goal: `${long}补一句` });
 		assert(updated.ok, `update_task 应成功：${JSON.stringify(updated)}`);
 		assert(readFileSync(writePath, "utf8").includes("补一句"), "更新后长正文应写回同一团队目录");
+		assert(statSync(writePath).ino !== beforeUpdateIno, "更新正文必须原子替换（换 inode），不能原地半写");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "更新成功后不得残留临时文件");
 		const updatedRec = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId);
 		assert(updatedRec?.taskFile === writePath, `更新长正文后账本应仍是本团队绝对路径，实际 ${updatedRec?.taskFile}`);
 		assert(isAbsolute(updatedRec.taskFile), `账本正文路径必须是绝对路径：${updatedRec.taskFile}`);
+
+		// 注入 rename 失败：旧正文逐字节不变，修改返回失败，且可重试；不能账本成功而文件还是旧文。
+		const atomicBody = readFileSync(writePath, "utf8");
+		const fsDefault = (await import("node:fs")).default;
+		const { syncBuiltinESMExports } = await import("node:module");
+		const originalRename = fsDefault.renameSync;
+		let injected = false;
+		fsDefault.renameSync = (from, to) => {
+			if (String(to) === writePath) {
+				injected = true;
+				throw new Error("injected taskFile rename failure");
+			}
+			return originalRename(from, to);
+		};
+		syncBuiltinESMExports();
+		let failed;
+		try {
+			failed = await rt.updateTask("boss", created.taskId, { goal: `${long}失败注入` });
+		} finally {
+			fsDefault.renameSync = originalRename;
+			syncBuiltinESMExports();
+		}
+		assert(injected && failed.ok === false, `taskFile 原子替换失败必须让 update_task 失败：${JSON.stringify(failed)}`);
+		assert(readFileSync(writePath, "utf8") === atomicBody, "原子替换失败必须保留旧正文逐字节不变");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "原子替换失败后不得残留临时文件");
+		const retried = await rt.updateTask("boss", created.taskId, { goal: `${long}重试成功` });
+		assert(retried.ok && readFileSync(writePath, "utf8").includes("重试成功"), "故障恢复后更新应可重试");
+
+		// 账本提交失败：正文与账本必须一起留在旧版本，回执不得成功；补偿仍在同一把锁内。
+		const breakLedger = () => {
+			const tmp = `${rt.paths.tasks}.${process.pid}.tmp`;
+			rmSync(tmp, { recursive: true, force: true });
+			mkdirSync(tmp, { recursive: true });
+			return () => rmSync(tmp, { recursive: true, force: true });
+		};
+		const oldBody = readFileSync(writePath, "utf8");
+		const oldText = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.text;
+		const repairLong = breakLedger();
+		const failedLong = await rt.updateTask("boss", created.taskId, { goal: `${long}账本失败长` });
+		repairLong();
+		assert(failedLong.ok === false, `账本写失败必须让 update_task 失败：${JSON.stringify(failedLong)}`);
+		assert(readFileSync(writePath, "utf8") === oldBody, "长→长账本失败必须恢复旧正文逐字节不变");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.text === oldText, "长→长账本失败必须保留旧账本正文");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "长→长账本失败后不得残留正文临时文件");
+
+		// 长→短：账本失败时旧账本仍引用旧正文，文件不能被提前 unlink；成功后旧文件清理。
+		const repairShort = breakLedger();
+		const failedShort = await rt.updateTask("boss", created.taskId, { goal: "短契约" });
+		repairShort();
+		assert(failedShort.ok === false, `长→短账本写失败必须失败：${JSON.stringify(failedShort)}`);
+		assert(readFileSync(writePath, "utf8") === oldBody, "长→短账本失败必须保留旧正文文件");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.taskFile === writePath, "长→短账本失败时旧账本必须仍指向旧正文");
+		const shortOk = await rt.updateTask("boss", created.taskId, { goal: "短契约" });
+		assert(shortOk.ok, `长→短成功路径应通过：${JSON.stringify(shortOk)}`);
+		assert(!rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.taskFile, "长→短成功后账本应删除 taskFile");
+		assert(!existsSync(writePath), "长→短成功后旧正文文件应清理");
+
+		// 原本无外置正文 → 长：账本失败不得留下偷跑的正文，成功后才可见。
+		const plain = await rt.createTask("w1", "短任务");
+		const plainPath = taskBodyFile(rt.paths, plain.taskId);
+		assert(!existsSync(plainPath), "前置：短任务不应有外置正文");
+		const repairPlain = breakLedger();
+		const failedPlainLong = await rt.updateTask("boss", plain.taskId, { goal: `${long}无正文账本失败` });
+		repairPlain();
+		assert(failedPlainLong.ok === false, `无正文→长账本写失败必须失败：${JSON.stringify(failedPlainLong)}`);
+		assert(!existsSync(plainPath), "无正文→长账本失败不得留下新正文");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === plain.taskId)?.text === "短任务", "无正文→长账本失败必须保留短账本正文");
+		const plainLongOk = await rt.updateTask("boss", plain.taskId, { goal: `${long}无正文成功` });
+		assert(plainLongOk.ok && existsSync(plainPath), "无正文→长账本成功后正文应可见");
+
+		// 账本是权威：正文文件被留成旧/错版本时，read 指路回退 get_task，不让成员按错文件取契约。
+		const ledgerContract = rt.assignedTasksOf("w1").find((item) => item.taskId === plain.taskId)?.text;
+		writeFileSync(plainPath, "过期正文\n", "utf8");
+		assert(taskBodyHint(rt.paths, plain.taskId, ledgerContract) === undefined, "正文与账本不一致时必须撤销 read 指路");
+
+		// 直属父任务指路：前台与 rack 共用同一契约——本团队派生路径且正文与账本一致；
+		// 旧账本里跨团队的 taskFile 值一律不信。
+		const parent = await rt.createTask("w1", long, undefined, undefined, { title: "父任务指路" });
+		await rt.createTask("m_fix", "子任务", undefined, undefined, {
+			title: "子任务",
+			parentTaskId: parent.taskId,
+		});
+		const parentPath = taskBodyFile(rt.paths, parent.taskId);
+		const parentText = rt.assignedTasksOf("w1").find((item) => item.taskId === parent.taskId)?.text;
+		assert(existsSync(parentPath) && readFileSync(parentPath, "utf8") === parentText, "前置：父任务长正文应存在且与账本一致");
+		const parentState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(parentState.includes(`read ${parentPath}`), `前台父任务指路应指向本团队正文：${parentState.slice(0, 500)}`);
+		const rackParent = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(rackParent.includes(`任务文件：${parentPath}`), `rack 父任务指路应指向本团队正文：${rackParent.slice(0, 500)}`);
+
+		// 把账本 taskFile 改成默认团队的同 ID 正文（内容故意正确），再让本团队正文错配；
+		// 前台与 rack 都必须忽略旧值、且不提示错配文件。
+		const wrongParentPath = taskBodyFile(paths, parent.taskId);
+		mkdirSync(join(paths.root, "tasks"), { recursive: true });
+		writeFileSync(wrongParentPath, parentText, "utf8");
+		const parentLedger = readTaskLedger(rt.paths);
+		const parentRow = parentLedger.get(parent.taskId);
+		if (parentRow) parentRow.taskFile = wrongParentPath;
+		writeTaskLedger(rt.paths, parentLedger);
+		rt.tasks.reloadAssignedTasks(true);
+		writeFileSync(parentPath, "过期父正文\n", "utf8");
+		const mismatchState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(!mismatchState.includes(`read ${parentPath}`) && !mismatchState.includes(`read ${wrongParentPath}`),
+			`前台父正文错配时不得给任何 read 指路：${mismatchState.slice(0, 500)}`);
+		const mismatchRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(!mismatchRack.includes("任务文件："), `rack 父正文错配时不得给任务文件指路：${mismatchRack.slice(0, 500)}`);
+
+		// 恢复正常正文后，两端都只认本团队派生路径，不认账本里默认团队的旧 taskFile。
+		writeFileSync(parentPath, parentText, "utf8");
+		const restoredState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(restoredState.includes(`read ${parentPath}`) && !restoredState.includes(`read ${wrongParentPath}`),
+			`恢复后前台应指回本团队正文：${restoredState.slice(0, 500)}`);
+		const restoredRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(restoredRack.includes(`任务文件：${parentPath}`) && !restoredRack.includes(wrongParentPath),
+			`恢复后 rack 应指回本团队正文：${restoredRack.slice(0, 500)}`);
 
 		// 5) 旧 `.steward/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
 		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));

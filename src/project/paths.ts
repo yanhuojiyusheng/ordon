@@ -600,9 +600,21 @@ export function taskBodyFile(paths: Pick<StewardPaths, "root">, taskId: string):
  * 团队里会指向另一个团队的同序号正文，把 `read` 引到错的正文比不给指路更危险。
  * 旧布局不需要靠账本原值救：`stewardPaths` 已按 `.steward`/`.pi/steward` 与团队名派生。
  */
-export function taskBodyHint(paths: Pick<StewardPaths, "root">, taskId: string): string | undefined {
+export function taskBodyHint(
+	paths: Pick<StewardPaths, "root">,
+	taskId: string,
+	expected?: string,
+): string | undefined {
 	const derived = taskBodyFile(paths, taskId);
-	return existsSync(derived) ? derived : undefined;
+	if (!existsSync(derived)) return undefined;
+	if (expected === undefined) return derived;
+	// 账本是契约权威：正文文件必须与账本逐字节一致才值得指路。
+	// 崩溃/失败补偿把文件留在旧版本时，read 指路必须回退到 get_task，不能让成员读错契约。
+	try {
+		return readFileSync(derived, "utf8") === expected ? derived : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** 角色 prompt 路径。 */

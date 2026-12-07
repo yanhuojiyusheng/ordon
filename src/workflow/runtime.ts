@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -2327,7 +2327,7 @@ export class StewardRuntime {
 			const live = this.assignedTasks.get(parentTaskId);
 			if (live) {
 				const parentTitle = deriveTaskTitle(live.title, live.text);
-				const parentTaskFile = live.taskFile && existsSync(live.taskFile) ? live.taskFile : undefined;
+				const parentTaskFile = taskBodyHint(this.paths, live.taskId, live.text);
 				return {
 					...(parentTitle ? { parentTitle } : {}),
 					...(parentTaskFile ? { parentTaskFile } : {}),

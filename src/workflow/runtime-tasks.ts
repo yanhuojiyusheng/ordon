@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
@@ -6,6 +6,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
+import { writeTextAtomic } from "../team/team.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import {
@@ -2311,6 +2312,17 @@ export class TaskController {
 		let nextText = record.text;
 		let nextFiles: string[] = [];
 		let warnings: string[] = [];
+		let bodyRollback: { path: string; previous: string | undefined } | undefined;
+		let oldBodyPath: string | undefined;
+		const restoreBody = (): void => {
+			if (!bodyRollback) return;
+			try {
+				if (bodyRollback.previous === undefined) rmSync(bodyRollback.path, { force: true });
+				else writeTextAtomic(bodyRollback.path, bodyRollback.previous);
+			} catch (error) {
+				this.host.onWarning(`更新任务正文失败，且回滚旧正文失败：${(error as Error).message}`);
+			}
+		};
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(cleanId);
@@ -2338,24 +2350,31 @@ export class TaskController {
 				}
 				const taskFilePath = taskBodyFile(this.host.paths, cleanId);
 				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
-					try {
-						mkdirSync(dirname(taskFilePath), { recursive: true });
-						writeFileSync(taskFilePath, nextText, "utf8");
-						// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
-						rec.taskFile = taskFilePath;
-					} catch {
-						// 落盘失败不阻断修改。
-					}
+					// 账本是权威：先把旧正文留在内存，再原子替换正文并记 rollback，账本写失败时
+					// 在同一把锁内恢复，读者不会看到「新正文 + 旧账本」。
+					const previous = existsSync(taskFilePath) ? readFileSync(taskFilePath, "utf8") : undefined;
+					writeTextAtomic(taskFilePath, nextText);
+					bodyRollback = { path: taskFilePath, previous };
+					// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
+					rec.taskFile = taskFilePath;
 				} else if (rec.taskFile) {
 					delete rec.taskFile;
-					try {
-						unlinkSync(taskFilePath);
-					} catch {
-						// ignore
-					}
+					// 旧正文等账本真正落盘后再删；账本失败时旧账本仍要能指向旧正文。
+					oldBodyPath = taskFilePath;
 				}
 				markDirty();
-			}, { strict: true });
+			}, {
+				strict: true,
+				onFailure: restoreBody,
+				afterWrite: () => {
+					if (!oldBodyPath) return;
+					try {
+						unlinkSync(oldBodyPath);
+					} catch (error) {
+						this.host.onWarning(`任务正文已改短，但旧正文清理失败：${(error as Error).message}`);
+					}
+				},
+			});
 		} catch (error) {
 			return { ok: false, status: "error", message: `修改任务失败：${(error as Error).message}` };
 		}

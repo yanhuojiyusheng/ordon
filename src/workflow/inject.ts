@@ -547,11 +547,12 @@ function taskBodyHintPath(
 	paths: StatePaths | undefined,
 	taskId: string,
 	recorded?: string,
+	expected?: string,
 ): string | undefined {
 	// 拿不到 `paths` 的纯文案调用点保留旧行为（账本原值）；有 `paths` 时只认本团队实际存在的正文，
 	// 缺失一律不给 read 指路（`get_task` 仍然可用，绝不把 read 引到别的团队的同 ID 正文）。
 	if (!paths) return recorded;
-	return taskBodyHint(paths, taskId);
+	return taskBodyHint(paths, taskId, expected);
 }
 
 /** 兼容旧调用点：只要块文本。 */
@@ -660,7 +661,7 @@ function formatMemberTasks(
 			.join("\n");
 		lines.push(indented);
 		if (body.truncated) {
-			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile);
+			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile, current.text);
 			const fileHint = bodyPath ? ` 或 read ${bodyPath}` : "";
 			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
 		}

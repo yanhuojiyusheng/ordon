@@ -375,6 +375,11 @@ export interface TaskStoreMutateOptions<T = unknown> {
 	 * 消除锁外盲覆写与跨文件竞态；回调异常不会回滚已落盘的账本，由调用方内部采集处理。
 	 */
 	afterWrite?: (value: T) => void;
+	/**
+	 * 回滚回调/写盘失败时仍在 `state.sqlite` 独占锁内执行（用于撤销本次回调已经落地的伴生文件），
+	 * 绝不能在释放锁后补偿，否则会覆盖别人的后写。
+	 */
+	onFailure?: (error: unknown) => void;
 }
 
 /** 构造期依赖：单测可以注入告警回调与更短的重试预算。 */
@@ -547,6 +552,11 @@ export class TaskStore {
 			} catch (error) {
 				// 回调**只能执行一次**：从回调里冒出来的锁忙绝不能被外层循环当成「没拿到锁」而
 				// sleep 后重跑回调（那会让回调带着半截变更再执行一次）。统一归成不可重试的 callback 失败。
+				try {
+					options?.onFailure?.(error);
+				} catch {
+					// 补偿是尽力而为，保留原始回调错误。
+				}
 				if (error instanceof ProjectBusyError) {
 					throw new TaskLedgerUnpersistedError(
 						"callback",
@@ -563,6 +573,11 @@ export class TaskStore {
 				try {
 					writeTaskLedger(this.paths, disk);
 				} catch (error) {
+					try {
+						options?.onFailure?.(error);
+					} catch {
+						// 补偿是尽力而为，保留原始写盘错误。
+					}
 					if (options?.strict) {
 						throw new TaskLedgerUnpersistedError(
 							"write",
