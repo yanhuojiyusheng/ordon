@@ -528,6 +528,11 @@ export class TaskStore {
 				);
 			}
 			let dirty = false;
+			// 回调可能改了记录却漏调 markDirty（71 处调用点全靠人工纪律，批量改多行时最易漏）。
+			// 漏调时旧实现照样 syncMemory(disk) 并返回 applied:true：内存停在盘上旧值、盘上没写，
+			// 调用方却拿着「已生效」继续跑。所以 `dirty` 只能当「疑似需要写」的提速提示，
+			// 不是「是否落盘」的语义开关——回调前后快照一变就照常写盘。
+			const before = JSON.stringify([...disk.entries()]);
 			let result: T;
 			try {
 				result = mutate(disk, () => {
@@ -547,6 +552,7 @@ export class TaskStore {
 				// 业务失败，两种模式都原样上抛 —— 包装成持久化失败会被降级路径吞成静默。
 				throw error;
 			}
+			if (!dirty && JSON.stringify([...disk.entries()]) !== before) dirty = true;
 			if (dirty) {
 				try {
 					writeTaskLedger(this.paths, disk);
