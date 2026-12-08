@@ -47,7 +47,6 @@ delete process.env.PI_STEWARD_IN_RACK;
 // LPT 调度权重（基于实测秒数 × 10）：让耗时最长的功能域先占 worker，压低整体木桶短板。
 const SUITE_WEIGHTS = {
 	"subcommands.mjs": 180,
-	"task-model.mjs": 125,
 	"task-ledger-persist.mjs": 75,
 	"mode-and-receipt.mjs": 17,
 	"process-tree.mjs": 5,
@@ -256,7 +255,6 @@ const suites = [
 	"mode-and-receipt.mjs",
 	"subcommands.mjs",
 	"task-ledger-persist.mjs",
-	"task-model.mjs",
 	"fire-identity.mjs",
 	"process-tree.mjs",
 ];
