@@ -1296,9 +1296,9 @@ async function buildPipeSandbox(domains) {
 	}
 	const runnerPath = join(proj, "scripts", "unit.mjs");
 	const runnerSrc = readFileSync(runnerPath, "utf8");
-	const anchor = '\t"token-trace.mjs",\n];';
+	const anchor = '\t"process-tree.mjs",\n];';
 	assert(runnerSrc.includes(anchor), "域清单锚点变了，注入域无法登记");
-	writeFileSync(runnerPath, runnerSrc.replace(anchor, `\t"token-trace.mjs",\n${extra}];`), "utf8");
+	writeFileSync(runnerPath, runnerSrc.replace(anchor, `\t"process-tree.mjs",\n${extra}];`), "utf8");
 	return { sandbox, proj };
 }
 
@@ -1576,9 +1576,9 @@ async function buildUnsettledSandbox(injections) {
 	if (extraDomains) {
 		const runnerPath = join(proj, "scripts", "unit.mjs");
 		const runnerSrc = readFileSync(runnerPath, "utf8");
-		const anchor = '\t"token-trace.mjs",\n];';
+		const anchor = '\t"process-tree.mjs",\n];';
 		assert(runnerSrc.includes(anchor), "域清单锚点变了，新增域无法登记");
-		writeFileSync(runnerPath, runnerSrc.replace(anchor, `\t"token-trace.mjs",\n${extraDomains}];`), "utf8");
+		writeFileSync(runnerPath, runnerSrc.replace(anchor, `\t"process-tree.mjs",\n${extraDomains}];`), "utf8");
 	}
 	return { sandbox, proj };
 }

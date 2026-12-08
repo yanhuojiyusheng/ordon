@@ -56,7 +56,6 @@ const SUITE_WEIGHTS = {
 	"project-state.mjs": 33,
 	"plan-gate.mjs": 22,
 	"crash-log.mjs": 19,
-	"token-trace.mjs": 19,
 	"mode-and-receipt.mjs": 17,
 	"reload-and-input.mjs": 13,
 	"process-tree.mjs": 5,
@@ -281,7 +280,6 @@ const suites = [
 	"fire-identity.mjs",
 	"view.mjs",
 	"process-tree.mjs",
-	"token-trace.mjs",
 ];
 const domainFiles = readdirSync(new URL("./unit/", import.meta.url)).filter((name) => name.endsWith(".mjs"));
 if (domainFiles.length !== suites.length || domainFiles.some((name) => !suites.includes(name))) {
