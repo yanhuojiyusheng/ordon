@@ -128,6 +128,12 @@ export function waitBarrierOwnedBy(owner: string, task: { assigner?: string } | 
 }
 
 /** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
+export interface RoleDistillSpec {
+	fromRole: string;
+	toRole: string;
+	inlineTokenLimit?: number;
+}
+
 export interface MemberContextBlock {
 	state: string;
 	scope: string;
@@ -161,6 +167,7 @@ export type RackCommand =
 			codemode?: boolean;
 			readonlySandbox?: boolean;
 			initialContext?: MemberContextBlock | null;
+			roleDistill?: RoleDistillSpec;
 	  }
 	/** 更新成员的动态 `[STEWARD ACTIVE]` 状态块（不落盘，由 rack 侧 LiveContext 注入）。 */
 	| { id: string; type: "context"; name: string; context: MemberContextBlock | null }

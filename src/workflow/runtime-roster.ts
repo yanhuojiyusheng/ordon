@@ -4,7 +4,7 @@ import { basename } from "node:path";
 import { withStateLock } from "../project/lock.js";
 import { assertSafeName, memberSessionFile, reportFile } from "../project/paths.js";
 import { upOf, writeMemberPersona } from "../prompts/roles.js";
-import { roleLabel } from "../rack/rack-protocol.js";
+import { roleLabel, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import {
 	isEmptyTeam,
 	reconcileApproval,
@@ -149,6 +149,7 @@ export class RosterController {
 	private async syncRestructuredMembers(
 		names: readonly string[],
 		reasonFor: (member: Member) => string,
+		beforeRoles?: ReadonlyMap<string, string>,
 	): Promise<{ warnings: string[]; rebindFailed: Set<string> }> {
 		const unique = [...new Set(names.filter(Boolean))];
 		const warnings: string[] = [];
@@ -156,15 +157,28 @@ export class RosterController {
 		for (const name of unique) {
 			const member = this.host.team.members[name];
 			if (!member) continue;
+			const prevRole = beforeRoles?.get(name);
+			const roleDistill: RoleDistillSpec | undefined =
+				prevRole && prevRole !== member.role
+					? {
+							fromRole: prevRole,
+							toRole: member.role,
+							inlineTokenLimit: this.host.config.cloneInlineTokenLimit,
+						}
+					: undefined;
 			const running = this.host.tracker.get(name)?.state === "running";
 			if (running) {
 				this.host.wire(member);
 				if (typeof this.host.pool.markRoleDirty === "function") {
-					this.host.pool.markRoleDirty(name);
+					this.host.pool.markRoleDirty(name, roleDistill);
 				}
-				warnings.push(`（${member.codename} 正在执行任务，身份与工具将在本轮结束后平滑切换）`);
+				warnings.push(
+					roleDistill
+						? `（${member.codename} 正在执行任务，身份、工具与历史记忆蒸馏将在本轮结束后平滑切换）`
+						: `（${member.codename} 正在执行任务，身份与工具将在本轮结束后平滑切换）`,
+				);
 			} else {
-				const warning = await this.host.rebind(name);
+				const warning = await this.host.rebind(name, roleDistill);
 				if (warning) {
 					warnings.push(warning);
 					rebindFailed.add(name);
@@ -206,6 +220,13 @@ export class RosterController {
 	private bindingSignature(team: Team, member: Member): string {
 		const parent = member.department ? (parentOf(team, member.department) ?? "") : "";
 		return `${upOf(team, member)}\u0000${parent}`;
+	}
+
+	/** 权威花名册变更前角色快照：用于识别跨角色切换并触发克隆式历史蒸馏。 */
+	private teamRoleMap(team: Team): Map<string, string> {
+		const roles = new Map<string, string>();
+		for (const member of Object.values(team.members)) roles.set(member.name, member.role);
+		return roles;
 	}
 
 	/** 权威花名册变更前快照：只用于比较绑定元组，避免为身份闭包没变的会话做多余重连。 */
@@ -300,11 +321,13 @@ export class RosterController {
 				previousAssigner: string;
 			}> = [];
 			let beforeBindings = new Map<string, string>();
+			let beforeRoles = new Map<string, string>();
 			// 锁内重读最新花名册再建部：不能把意图写进内存后交给 `save()` 走 `mergeTeam` 的陈旧合并
 			// （盘上更新的那份会把刚建好的部门角色/成员盖回去）。
 			const transferErr = this.commitRosterChange(
 				(disk) => {
 					beforeBindings = this.teamBindingMap(disk);
+					beforeRoles = this.teamRoleMap(disk);
 					let effectiveParent = (options.parent ?? "").trim() || undefined;
 					let actorDept = "";
 					if (actor !== "boss") {
@@ -401,17 +424,21 @@ export class RosterController {
 			}
 			const transferNoticeForNew = this.formatTransferredNoticeForManager(transferredToNew);
 			const newMgrCodename = this.host.codenameOf(deptManager);
-			const { warnings, rebindFailed } = await this.syncRestructuredMembers(affected, (member) => {
-				if (member.name === deptManager) {
-					return `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长${transferNoticeForNew}`;
-				}
-				const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
-				const memberTaskNote =
-					memberTasks.length > 0
-						? `，你在途工单 ${memberTasks.join("、")} 已移交新部长 ${newMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
-						: "";
-				return `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」${memberTaskNote}`;
-			});
+			const { warnings, rebindFailed } = await this.syncRestructuredMembers(
+				affected,
+				(member) => {
+					if (member.name === deptManager) {
+						return `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长${transferNoticeForNew}`;
+					}
+					const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
+					const memberTaskNote =
+						memberTasks.length > 0
+							? `，你在途工单 ${memberTasks.join("、")} 已移交新部长 ${newMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
+							: "";
+					return `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」${memberTaskNote}`;
+				},
+				beforeRoles,
+			);
 			await this.refreshSubordinateBindings(
 				this.changedBindingNames(
 					vacatedDepartments.map(({ department }) => department),
@@ -470,9 +497,11 @@ export class RosterController {
 				previousAssigner: string;
 			}> = [];
 			let beforeBindings = new Map<string, string>();
+			let beforeRoles = new Map<string, string>();
 			const transferErr = this.commitRosterChange(
 				(disk) => {
 					beforeBindings = this.teamBindingMap(disk);
+					beforeRoles = this.teamRoleMap(disk);
 					let actorDept = "";
 					if (actor !== "boss") {
 						const verdict = authorize(disk, { from: actor, action: "dept" });
@@ -564,15 +593,19 @@ export class RosterController {
 				}
 			}
 			const targetMgrCodename = targetManager ? this.host.codenameOf(targetManager) : "";
-			const { warnings } = await this.syncRestructuredMembers(moved, (member) => {
-				if (!targetName) return "你已调回直属 boss（无部门）";
-				const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
-				const memberTaskNote =
-					memberTasks.length > 0 && targetMgrCodename
-						? `，你在途工单 ${memberTasks.join("、")} 已移交部长 ${targetMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
-						: "";
-				return `你已调入部门「${targetName}」${memberTaskNote}`;
-			});
+			const { warnings } = await this.syncRestructuredMembers(
+				moved,
+				(member) => {
+					if (!targetName) return "你已调回直属 boss（无部门）";
+					const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
+					const memberTaskNote =
+						memberTasks.length > 0 && targetMgrCodename
+							? `，你在途工单 ${memberTasks.join("、")} 已移交部长 ${targetMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
+							: "";
+					return `你已调入部门「${targetName}」${memberTaskNote}`;
+				},
+				beforeRoles,
+			);
 			if (transferredToNew.length > 0 && targetName && targetManager) {
 				await this.host.syncMemberContext(targetManager, true).catch(() => {});
 				const mgrNotice = `[steward] 组织调整通知：成员已调入部门「${targetName}」${this.formatTransferredNoticeForManager(transferredToNew)}。`;
@@ -623,10 +656,12 @@ export class RosterController {
 			const vacatedDepartments: Array<{ department: string; manager: string }> = [];
 			const transferredToSuperior: Array<{ taskId: string; to: string }> = [];
 			let beforeBindings = new Map<string, string>();
+			let beforeRoles = new Map<string, string>();
 			// 同建部：换部长也要在锁内基于最新花名册执行，否则新旧角色会被 stale 合并反向盖回。
 			const transferErr = this.commitRosterChange(
 				(disk) => {
 					beforeBindings = this.teamBindingMap(disk);
+					beforeRoles = this.teamRoleMap(disk);
 					if (actor !== "boss") {
 						const verdict = authorize(disk, { from: actor, action: "dept" });
 						if (!verdict.ok) throw new Error(verdict.reason ?? "没有任免部长权限");
@@ -677,10 +712,13 @@ export class RosterController {
 				transferredToNew.length > 0
 					? `，并已接管本部门 ${transferredToNew.length} 条未结单工单（${transferredToNew.join("、")}），可通过 get_task 查看并负责后续验收/返工/结单`
 					: "";
-			const { warnings, rebindFailed } = await this.syncRestructuredMembers(affected, (member) =>
-				member.name === deptManager
-					? `你已被任命为部门「${deptName}」部长${transferNoticeForNew}`
-					: `部门「${deptName}」已换任新部长，你的角色已调整为 ${roleLabel(member.role)}`,
+			const { warnings, rebindFailed } = await this.syncRestructuredMembers(
+				affected,
+				(member) =>
+					member.name === deptManager
+						? `你已被任命为部门「${deptName}」部长${transferNoticeForNew}`
+						: `部门「${deptName}」已换任新部长，你的角色已调整为 ${roleLabel(member.role)}`,
+				beforeRoles,
 			);
 			const subordinateNames = this.changedBindingNames(
 				[deptName, ...vacatedDepartments.map(({ department }) => department)],
@@ -1481,7 +1519,9 @@ export class RosterController {
 		}
 
 		try {
-			const knowledge = extractCloneKnowledge(sourceEntries, meta);
+			const knowledge = extractCloneKnowledge(sourceEntries, meta, {
+				inlineTokenLimit: this.host.config.cloneInlineTokenLimit,
+			});
 			if (knowledge.empty) {
 				return `[克隆提示] ${member.codename}(${member.name})：源 ${sourceLabel} 暂无可继承的只读调研记录，已按全新会话创建。`;
 			}

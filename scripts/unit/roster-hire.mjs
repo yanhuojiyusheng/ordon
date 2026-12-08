@@ -1386,3 +1386,369 @@ await check("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("cloneInlineTokenLimit：默认 50000、支持 config.json 配置与非法值回退", async () => {
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { loadConfig } = await load("project/config.js");
+	const { DEFAULT_CONFIG } = await load("team/types.js");
+	const { dir, paths } = freshProject("clone-inline-limit-config");
+	try {
+		assert(DEFAULT_CONFIG.cloneInlineTokenLimit === 50_000, `默认阈值应为 50000，实际 ${DEFAULT_CONFIG.cloneInlineTokenLimit}`);
+		assert(loadConfig(paths).cloneInlineTokenLimit === 50_000, "未配置时应沿用默认 50000");
+
+		writeFileSync(paths.config, JSON.stringify({ cloneInlineTokenLimit: 12_000 }));
+		assert(loadConfig(paths).cloneInlineTokenLimit === 12_000, `合法配置应生效：${loadConfig(paths).cloneInlineTokenLimit}`);
+
+		writeFileSync(paths.config, JSON.stringify({ cloneInlineTokenLimit: 500 }));
+		assert(loadConfig(paths).cloneInlineTokenLimit === 50_000, "低于最小下限 1000 应回退默认 50000");
+
+		writeFileSync(paths.config, JSON.stringify({ cloneInlineTokenLimit: "bad" }));
+		assert(loadConfig(paths).cloneInlineTokenLimit === 50_000, "非数字配置应回退默认 50000");
+		void join;
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同时 100% 保留历史计费且支持超阈值压缩与零知识重置", async () => {
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+	const {
+		CLONE_SEED_TYPE,
+		ROLE_RESET_TYPE,
+		buildCompactedCloneSeed,
+		distillRoleSwitchSessionFile,
+		finalizeCloneSeedSessionFile,
+		parseSessionJsonlEntries,
+		readPendingCloneCompaction,
+	} = await load("workflow/clone-seed.js");
+	const { dir } = freshProject("role-switch-distill");
+
+	const sumUsage = (entries) => {
+		let input = 0;
+		let output = 0;
+		let cacheRead = 0;
+		let cost = 0;
+		for (const e of entries) {
+			if (e?.type === "message" && e.message?.role === "assistant" && e.message.usage) {
+				input += Number(e.message.usage.input ?? 0);
+				output += Number(e.message.usage.output ?? 0);
+				cacheRead += Number(e.message.usage.cacheRead ?? 0);
+				cost += Number(e.message.usage.cost?.total ?? 0);
+			}
+		}
+		return { input, output, cacheRead, cost };
+	};
+
+	try {
+		// 1) 含对话 + 只读调研 + bash/edit + 计费条目的会话：蒸馏后上下文只剩 1 条干净种子，历史计费 100% 保留
+		const file1 = join(dir, "w1.jsonl");
+		const header = { type: "session", version: 3, id: "sess-w1", timestamp: "2026-12-08T00:00:00.000Z", cwd: dir };
+		const entries1 = [
+			header,
+			{
+				type: "message",
+				id: "u1",
+				parentId: null,
+				timestamp: "2026-12-08T00:00:01.000Z",
+				message: { role: "user", content: "[from boss] SECRET_OLD_USER_PROMPT\n[STEWARD ACTIVE]\nold injected block", timestamp: 1 },
+			},
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: "2026-12-08T00:00:02.000Z",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "PRIVATE_THINKING_SHOULD_VANISH" },
+						{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: "src/core.ts" } },
+						{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "rm -rf /tmp/x" } },
+					],
+					usage: { input: 1200, output: 300, cacheRead: 8000, cacheWrite: 0, totalTokens: 9500, cost: { input: 0.01, output: 0.02, cacheRead: 0.005, cacheWrite: 0, total: 0.035 } },
+					timestamp: 2,
+				},
+			},
+			{
+				type: "message",
+				id: "tr1",
+				parentId: "a1",
+				timestamp: "2026-12-08T00:00:03.000Z",
+				message: { role: "toolResult", toolCallId: "tc-read", toolName: "read", content: [{ type: "text", text: "export function coreInit() { return 42; }" }], isError: false, timestamp: 3 },
+			},
+			{
+				type: "message",
+				id: "tr2",
+				parentId: "tr1",
+				timestamp: "2026-12-08T00:00:04.000Z",
+				message: { role: "toolResult", toolCallId: "tc-bash", toolName: "bash", content: [{ type: "text", text: "BASH_OUTPUT_MUST_NOT_LEAK" }], isError: false, timestamp: 4 },
+			},
+			{
+				type: "message",
+				id: "a2",
+				parentId: "tr2",
+				timestamp: "2026-12-08T00:00:05.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "架构结论：src/core.ts 负责核心初始化并返回 42。" }],
+					usage: { input: 500, output: 150, cacheRead: 9000, cacheWrite: 0, totalTokens: 9650, cost: { input: 0.004, output: 0.01, cacheRead: 0.006, cacheWrite: 0, total: 0.02 } },
+					timestamp: 5,
+				},
+			},
+		];
+		writeFileSync(file1, `${entries1.map((e) => JSON.stringify(e)).join("\n")}\n`);
+		const beforeBilling1 = sumUsage(parseSessionJsonlEntries(file1));
+
+		const k1 = distillRoleSwitchSessionFile(file1, {
+			sourceName: "w1",
+			sourceCodename: "阿岩",
+			sourceRole: "worker",
+			targetName: "w1",
+			targetCodename: "阿岩",
+			targetRole: "manager",
+		});
+		assert(k1 && !k1.empty && !k1.needsCompaction, `普通量级角色切换应产出直通种子：${JSON.stringify(k1)}`);
+
+		const mgr1 = SessionManager.open(file1, dir, dir);
+		const ctx1 = mgr1.buildSessionContext();
+		assert(ctx1.messages.length === 1, `活跃分支应仅含 1 条蒸馏种子消息，实际 ${ctx1.messages.length} 条`);
+		const seedMsg = ctx1.messages[0];
+		const seedText = typeof seedMsg.content === "string" ? seedMsg.content : JSON.stringify(seedMsg.content);
+		assert(
+			seedMsg.role === "custom" &&
+			seedMsg.customType === CLONE_SEED_TYPE &&
+			seedText.includes("角色切换认知快照") &&
+			seedText.includes("coreInit") &&
+			seedText.includes("src/core.ts 负责核心初始化") &&
+			!seedText.includes("SECRET_OLD_USER_PROMPT") &&
+			!seedText.includes("PRIVATE_THINKING_SHOULD_VANISH") &&
+			!seedText.includes("BASH_OUTPUT_MUST_NOT_LEAK") &&
+			!seedText.includes("[STEWARD ACTIVE]"),
+			`蒸馏种子内容不合规：${seedText}`,
+		);
+		const afterBilling1 = sumUsage(mgr1.getEntries());
+		assert(
+			afterBilling1.input === beforeBilling1.input &&
+			afterBilling1.output === beforeBilling1.output &&
+			afterBilling1.cacheRead === beforeBilling1.cacheRead &&
+			Math.abs(afterBilling1.cost - beforeBilling1.cost) < 1e-9,
+			`历史计费必须 100% 保留：before=${JSON.stringify(beforeBilling1)} after=${JSON.stringify(afterBilling1)}`,
+		);
+
+		// 1b) 链式二次切换（manager -> worker）：必须沿用上次蒸馏种子内的核心认知，不被头部文本误伤截断，且历史计费仍 100% 保留
+		const k1b = distillRoleSwitchSessionFile(file1, {
+			sourceName: "w1",
+			sourceCodename: "阿岩",
+			sourceRole: "manager",
+			targetName: "w1",
+			targetCodename: "阿岩",
+			targetRole: "worker",
+		});
+		assert(k1b && !k1b.empty, "链式二次角色切换不应丢失既有蒸馏认知");
+		const mgr1b = SessionManager.open(file1, dir, dir);
+		const ctx1b = mgr1b.buildSessionContext();
+		assert(
+			ctx1b.messages.length === 1 &&
+			String(ctx1b.messages[0].content).includes("coreInit") &&
+			String(ctx1b.messages[0].content).includes("manager → worker"),
+			`链式二次切换应保留上游核心认知：${String(ctx1b.messages[0]?.content)}`,
+		);
+		const afterBilling1b = sumUsage(mgr1b.getEntries());
+		assert(
+			afterBilling1b.input === beforeBilling1.input &&
+			Math.abs(afterBilling1b.cost - beforeBilling1.cost) < 1e-9,
+			"链式二次切换后历史计费仍须 100% 保留",
+		);
+
+		// 2) 零只读调研/结论的纯闲聊会话：蒸馏后活跃上下文彻底清空（0 条消息），历史计费依然 100% 保留
+		const file2 = join(dir, "w2.jsonl");
+		const entries2 = [
+			{ type: "session", version: 3, id: "sess-w2", timestamp: "2026-12-08T00:00:00.000Z", cwd: dir },
+			{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: "随便聊聊", timestamp: 1 } },
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: "2026-12-08T00:00:02.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "好的" }],
+					usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 250, cost: { input: 0.002, output: 0.003, cacheRead: 0, cacheWrite: 0, total: 0.005 } },
+					timestamp: 2,
+				},
+			},
+		];
+		writeFileSync(file2, `${entries2.map((e) => JSON.stringify(e)).join("\n")}\n`);
+		const k2 = distillRoleSwitchSessionFile(file2, {
+			sourceName: "w2",
+			sourceCodename: "阿二",
+			sourceRole: "worker",
+			targetName: "w2",
+			targetCodename: "阿二",
+			targetRole: "manager",
+		});
+		assert(k2 && k2.empty, "无有效只读调研/结论时应返回 empty");
+		const raw2 = parseSessionJsonlEntries(file2);
+		assert(raw2.at(-1)?.customType === ROLE_RESET_TYPE && raw2.at(-1)?.parentId === null, "零知识重置应追加 parentId:null 的 role-reset 条目");
+		const mgr2 = SessionManager.open(file2, dir, dir);
+		assert(mgr2.buildSessionContext().messages.length === 0, `零知识重置后活跃分支应为 0 条消息，实际 ${mgr2.buildSessionContext().messages.length}`);
+		const billing2 = sumUsage(mgr2.getEntries());
+		assert(billing2.input === 200 && billing2.output === 50 && Math.abs(billing2.cost - 0.005) < 1e-9, `零知识重置必须保留历史计费：${JSON.stringify(billing2)}`);
+
+		// 3) 超自定义阈值：生成 preserveHistory=true 的 pending 标记，定稿后只追加新根、不丢计费、清除 pending
+		const file3 = join(dir, "w3.jsonl");
+		const bigBody = "export const BIG = '" + "x".repeat(6000) + "';";
+		const entries3 = [
+			{ type: "session", version: 3, id: "sess-w3", timestamp: "2026-12-08T00:00:00.000Z", cwd: dir },
+			{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: "读大文件", timestamp: 1 } },
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: "2026-12-08T00:00:02.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "tc-big", name: "read", arguments: { path: "src/big.ts" } }],
+					usage: { input: 3000, output: 100, cacheRead: 1000, cacheWrite: 0, totalTokens: 4100, cost: { input: 0.03, output: 0.01, cacheRead: 0.001, cacheWrite: 0, total: 0.041 } },
+					timestamp: 2,
+				},
+			},
+			{
+				type: "message",
+				id: "tr1",
+				parentId: "a1",
+				timestamp: "2026-12-08T00:00:03.000Z",
+				message: { role: "toolResult", toolCallId: "tc-big", toolName: "read", content: [{ type: "text", text: bigBody }], isError: false, timestamp: 3 },
+			},
+		];
+		writeFileSync(file3, `${entries3.map((e) => JSON.stringify(e)).join("\n")}\n`);
+		const k3 = distillRoleSwitchSessionFile(
+			file3,
+			{ sourceName: "w3", sourceCodename: "阿三", sourceRole: "manager", targetName: "w3", targetCodename: "阿三", targetRole: "worker" },
+			{ inlineTokenLimit: 1_000 },
+		);
+		assert(k3 && k3.needsCompaction, "超过自定义阈值 1000 应触发 needsCompaction");
+		const pending = readPendingCloneCompaction(file3);
+		assert(
+			pending && pending.preserveHistory === true && pending.meta.mode === "role_switch",
+			`旧分支含历史消息时，新根分支上的待压缩标记必须可被读出：${JSON.stringify(pending)}`,
+		);
+		const compactedSeed = buildCompactedCloneSeed("压缩结论：src/big.ts 定义了 BIG 常量。", pending.meta, pending.overflowPaths);
+		finalizeCloneSeedSessionFile(file3, dir, compactedSeed, pending.meta, {
+			compacted: true,
+			estimatedTokens: pending.estimatedTokens,
+			preserveHistory: pending.preserveHistory,
+		});
+		assert(readPendingCloneCompaction(file3) === undefined, "定稿后 pending 标记应从新活跃分支消失");
+		const mgr3 = SessionManager.open(file3, dir, dir);
+		const ctx3 = mgr3.buildSessionContext();
+		assert(ctx3.messages.length === 1 && String(ctx3.messages[0].content).includes("压缩结论：src/big.ts"), "定稿后活跃分支应仅含压缩后种子");
+		const billing3 = sumUsage(mgr3.getEntries());
+		assert(billing3.input === 3000 && Math.abs(billing3.cost - 0.041) < 1e-9, `定稿压缩后历史计费仍须 100% 保留：${JSON.stringify(billing3)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏原会话，同角色调动不蒸馏，运行中延后挂 pendingRoleDistill", async () => {
+	const { writeFileSync } = await import("node:fs");
+	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+	const { StewardRuntime } = runtimeModule;
+	const { CLONE_SEED_TYPE } = await load("workflow/clone-seed.js");
+	const { dir, paths } = freshProject("dept-role-switch-distill");
+
+	const writeMemberHistory = (sessionFile, idPrefix, oldUserText, readPath, readBody, costTotal) => {
+		const lines = [
+			{ type: "session", version: 3, id: `sess-${idPrefix}`, timestamp: "2026-12-08T00:00:00.000Z", cwd: dir },
+			{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: oldUserText, timestamp: 1 } },
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: "2026-12-08T00:00:02.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: readPath } }],
+					usage: { input: 1000, output: 200, cacheRead: 500, cacheWrite: 0, totalTokens: 1700, cost: { input: costTotal, output: 0, cacheRead: 0, cacheWrite: 0, total: costTotal } },
+					timestamp: 2,
+				},
+			},
+			{
+				type: "message",
+				id: "tr1",
+				parentId: "a1",
+				timestamp: "2026-12-08T00:00:03.000Z",
+				message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [{ type: "text", text: readBody }], isError: false, timestamp: 3 },
+			},
+		];
+		writeFileSync(sessionFile, `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+	};
+
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "林舟", role: "worker", department: "" },
+		{ name: "w2", codename: "阿岩", role: "worker", department: "" },
+		{ name: "w3", codename: "陈屿", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	writeMemberHistory(team.members.w1.sessionFile, "w1", "OLD_W1_CHAT", "src/w1.ts", "export const W1 = 1;", 0.05);
+	writeMemberHistory(team.members.w2.sessionFile, "w2", "OLD_W2_CHAT", "src/w2.ts", "export const W2 = 2;", 0.06);
+	writeMemberHistory(team.members.w3.sessionFile, "w3", "OLD_W3_CHAT", "src/w3.ts", "export const W3 = 3;", 0.07);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rebindCalls = [];
+	const dirtyCalls = [];
+	rt.pool.rebindRole = async (name, distill) => {
+		rebindCalls.push({ name, distill });
+		return false;
+	};
+	const origMarkDirty = rt.pool.markRoleDirty.bind(rt.pool);
+	rt.pool.markRoleDirty = (name, distill) => {
+		dirtyCalls.push({ name, distill });
+		origMarkDirty(name, distill);
+	};
+	rt.pool.say = async () => true;
+	rt.pool.setContext = async () => {};
+	try {
+		// 1) 建部：w1(worker -> manager) 应蒸馏；同批调入的 w2(worker -> worker) 不蒸馏
+		const created = await rt.createDepartment("研发部", "w1", { members: ["w2"] });
+		assert(created.ok, `建部应成功：${created.message}`);
+		const w1Call = rebindCalls.find((c) => c.name === "w1");
+		const w2Call = rebindCalls.find((c) => c.name === "w2");
+		assert(w1Call?.distill?.fromRole === "worker" && w1Call?.distill?.toRole === "manager", `w1 应带跨角色蒸馏参数：${JSON.stringify(w1Call)}`);
+		assert(w2Call && w2Call.distill === undefined, `同角色调动的 w2 不应触发蒸馏：${JSON.stringify(w2Call)}`);
+
+		const w1Mgr = SessionManager.open(team.members.w1.sessionFile, dir, dir);
+		assert(
+			w1Mgr.buildSessionContext().messages.length === 1 &&
+			w1Mgr.buildSessionContext().messages[0].customType === CLONE_SEED_TYPE &&
+			String(w1Mgr.buildSessionContext().messages[0].content).includes("export const W1 = 1;") &&
+			!String(w1Mgr.buildSessionContext().messages[0].content).includes("OLD_W1_CHAT"),
+			"w1 升任部长后活跃上下文应已蒸馏为干净种子",
+		);
+		assert(
+			w1Mgr.getEntries().some((e) => e.type === "message" && e.message?.usage?.cost?.total === 0.05),
+			"w1 升任部长后历史计费条目必须完整保留",
+		);
+		const w2Mgr = SessionManager.open(team.members.w2.sessionFile, dir, dir);
+		assert(w2Mgr.buildSessionContext().messages.length === 3, `同角色 w2 不应被清空对话，实际 ${w2Mgr.buildSessionContext().messages.length}`);
+
+		// 2) 换帅：假设 w3 正在 running，w1(manager -> worker) 空闲
+		// w1 应立刻蒸馏（manager -> worker）；running 中的 w3 不打断回合，而是经 markRoleDirty 登记待蒸馏
+		rt.tracker.observe("w3", { kind: "agent_start" });
+		const appointed = await rt.appointManager("研发部", "w3");
+		assert(appointed.ok, `换帅应成功：${appointed.message}`);
+		const w1Demote = rebindCalls.filter((c) => c.name === "w1").at(-1);
+		assert(w1Demote?.distill?.fromRole === "manager" && w1Demote?.distill?.toRole === "worker", `卸任部长 w1 应触发 manager->worker 蒸馏：${JSON.stringify(w1Demote)}`);
+		const w3Dirty = dirtyCalls.find((c) => c.name === "w3");
+		assert(w3Dirty?.distill?.fromRole === "worker" && w3Dirty?.distill?.toRole === "manager", `运行中成员 w3 应通过 markRoleDirty 延迟蒸馏：${JSON.stringify(w3Dirty)}`);
+		// w3 运行中尚未切分支，原会话保持原样不打断
+		const w3Mgr = SessionManager.open(team.members.w3.sessionFile, dir, dir);
+		assert(w3Mgr.buildSessionContext().messages.length === 3, "运行中成员不应在回合中途改写会话文件");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -150,6 +150,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 				: base.bossDelivery,
 		codemode: typeof raw.codemode === "boolean" ? raw.codemode : base.codemode,
 		readonlySandbox: typeof raw.readonlySandbox === "boolean" ? raw.readonlySandbox : base.readonlySandbox,
+		cloneInlineTokenLimit: pickNumber("cloneInlineTokenLimit", 1_000, true),
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 		...(view ? { view } : {}),

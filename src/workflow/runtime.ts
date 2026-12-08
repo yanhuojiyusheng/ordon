@@ -9,7 +9,7 @@ import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
-import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply } from "../rack/rack-protocol.js";
+import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
 import { alignDepartments, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
@@ -29,6 +29,7 @@ import {
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
 import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
+import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
@@ -431,7 +432,7 @@ export class StewardRuntime {
 			save: () => rt.save(),
 			markRosterSaved: () => rt.markRosterSaved(),
 			wire: (member) => rt.wire(member),
-			rebind: (name) => rt.rebind(name),
+			rebind: (name, roleDistill) => rt.rebind(name, roleDistill),
 			assertOpen: (target) => rt.assertOpen(target),
 			codenameOf: (name) => rt.codenameOf(name),
 			usageOf: (name) => rt.usageOf(name),
@@ -1423,13 +1424,29 @@ export class StewardRuntime {
 		if (ctx) void this.pool.setContext(member.name, ctx).catch(() => {});
 	}
 
-	/** 职务变更后重建成员会话、对账部门常驻目录并刷新其动态状态块。 */
-	private async rebind(name: string): Promise<string> {
+	/** 职务变更后重建成员会话、执行跨角色历史蒸馏（保留全量计费）、对账部门常驻目录并刷新其动态状态块。 */
+	private async rebind(name: string, roleDistill?: RoleDistillSpec): Promise<string> {
 		const member = this.team.members[name];
 		if (!member) return "";
 		this.wire(member);
 		try {
-			await this.pool.rebindRole(name);
+			const reboundLive = await this.pool.rebindRole(name, roleDistill);
+			if (roleDistill && roleDistill.fromRole !== roleDistill.toRole && !reboundLive && member.sessionFile) {
+				distillRoleSwitchSessionFile(
+					member.sessionFile,
+					{
+						sourceName: member.name,
+						sourceCodename: member.codename,
+						sourceRole: roleDistill.fromRole,
+						targetName: member.name,
+						targetCodename: member.codename,
+						targetRole: roleDistill.toRole,
+						mode: "role_switch",
+					},
+					{ inlineTokenLimit: roleDistill.inlineTokenLimit ?? this.config.cloneInlineTokenLimit },
+				);
+				this.pool.clearPendingRoleDistill?.(name);
+			}
 			await this.reconcileHomeBinding(name);
 			this.broadcastMemberContexts(false);
 			return "";

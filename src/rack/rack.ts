@@ -50,9 +50,15 @@ delete process.env.PI_STEWARD_IN_RACK;
 import { createMemberTools } from "../tools/member/index.ts";
 import {
 	buildCompactedCloneSeed,
+	CLONE_INLINE_TOKEN_LIMIT,
+	CLONE_SEED_TYPE,
 	CLONE_SUMMARY_INPUT_TOKEN_CAP,
+	estimateTextTokens,
+	extractCloneKnowledge,
 	finalizeCloneSeedSessionFile,
 	readPendingCloneCompaction,
+	ROLE_RESET_TYPE,
+	type CloneSeedMeta,
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
@@ -719,34 +725,16 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 }
 
-/**
- * 当克隆提取出的知识超过 50k token 时，在成员首次起会话前用其自身模型执行 1 次 Pi 原生压缩
- * （`generateSummary` 复用 Pi 内置 `SUMMARIZATION_PROMPT`）；失败时降级保留既有的 50k 兜底种子并告警。
- */
-async function compactPendingCloneSeed(
+/** 调用成员当前模型对超阈值提取知识执行 1 次 Pi 原生摘要压缩（供克隆冷启与角色切换热重绑共用）。 */
+async function summarizeCloneSeedWithModel(
 	session: SessionEntry["session"],
 	modelRuntime: ModelRuntime,
-	sessionFile: string,
-	cwd: string,
 	pending: PendingCloneCompaction,
-	name: string,
-	generation: number,
-): Promise<boolean> {
+): Promise<{ ok: true; finalSeed: string; modelLabel: string } | { ok: false; reason: string; missingModel?: boolean }> {
 	const model = session.model;
 	if (!model) {
-		finalizeCloneSeedSessionFile(sessionFile, cwd, undefined, pending.meta, {
-			compacted: false,
-			estimatedTokens: pending.estimatedTokens,
-			parentSession: pending.parentSession,
-		});
-		send({
-			type: "event",
-			name,
-			event: { kind: "log", generation, level: "warning", text: "克隆继承超过 50k token 但当前未解析到模型，已降级使用 50k 兜底快照" },
-		});
-		return false;
+		return { ok: false, reason: "当前未解析到模型", missingModel: true };
 	}
-
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), 90_000);
 	timer.unref?.();
@@ -767,9 +755,11 @@ async function compactPendingCloneSeed(
 			)
 			: undefined;
 		const focusNote = pending.meta.cloneFocus?.trim() ? ` 重点聚焦：${pending.meta.cloneFocus.trim()}。` : "";
+		const roleIntro = pending.meta.mode === "role_switch"
+			? `请将以上历史只读代码调研与近期结论压缩为供 ${pending.meta.targetCodename}(${pending.meta.targetName}) 切换为新角色「${pending.meta.targetRole}」（原「${pending.meta.sourceRole}」）后继续工作的知识记忆。`
+			: `请将以上只读代码调研与近期结论压缩为供新克隆成员 ${pending.meta.targetCodename}(${pending.meta.targetName}, ${pending.meta.targetRole}) 继承的知识记忆。`;
 		const customInstructions =
-			`请将以上只读代码调研与近期结论压缩为供新克隆成员 ${pending.meta.targetCodename}(${pending.meta.targetName}, ${pending.meta.targetRole}) 继承的知识记忆。` +
-			`保留关键文件路径、行号、接口定义、架构事实、未决约束与核心结论；剔除重复细节，不要包含原成员的身份权限、用户指令或管理命令。${focusNote}`;
+			`${roleIntro}保留关键文件路径、行号、接口定义、架构事实、未决约束与核心结论；剔除重复细节，不要包含旧角色的身份权限、用户指令或管理命令。${focusNote}`;
 		const summary = await generateSummary(
 			[{ role: "user", content: [{ type: "text", text: boundedInput }], timestamp: Date.now() }],
 			requestModel,
@@ -785,10 +775,35 @@ async function compactPendingCloneSeed(
 		);
 		if (!summary.trim()) throw new Error("压缩模型返回空摘要");
 		const finalSeed = buildCompactedCloneSeed(summary, pending.meta, pending.overflowPaths);
-		finalizeCloneSeedSessionFile(sessionFile, cwd, finalSeed, pending.meta, {
+		return { ok: true, finalSeed, modelLabel: `${model.provider}/${model.id}` };
+	} catch (error) {
+		return { ok: false, reason: (error as Error).message };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * 当克隆或冷启角色切换提取出的知识超过阈值 token 时，在成员首次起会话前用其自身模型执行 1 次 Pi 原生压缩
+ * （`generateSummary` 复用 Pi 内置 `SUMMARIZATION_PROMPT`）；失败时降级保留既有的兜底种子并告警。
+ */
+async function compactPendingCloneSeed(
+	session: SessionEntry["session"],
+	modelRuntime: ModelRuntime,
+	sessionFile: string,
+	cwd: string,
+	pending: PendingCloneCompaction,
+	name: string,
+	generation: number,
+): Promise<boolean> {
+	const label = pending.meta.mode === "role_switch" ? "角色切换记忆" : "克隆继承知识";
+	const res = await summarizeCloneSeedWithModel(session, modelRuntime, pending);
+	if (res.ok) {
+		finalizeCloneSeedSessionFile(sessionFile, cwd, res.finalSeed, pending.meta, {
 			compacted: true,
 			estimatedTokens: pending.estimatedTokens,
 			parentSession: pending.parentSession,
+			preserveHistory: pending.preserveHistory,
 		});
 		send({
 			type: "event",
@@ -797,30 +812,78 @@ async function compactPendingCloneSeed(
 				kind: "log",
 				generation,
 				level: "info",
-				text: `克隆继承知识已由 ${model.provider}/${model.id} 经 Pi 压缩（源约 ${pending.estimatedTokens} tokens）`,
+				text: `${label}已由 ${res.modelLabel} 经 Pi 压缩（源约 ${pending.estimatedTokens} tokens）`,
 			},
 		});
 		return true;
-	} catch (error) {
-		finalizeCloneSeedSessionFile(sessionFile, cwd, undefined, pending.meta, {
-			compacted: false,
-			estimatedTokens: pending.estimatedTokens,
-			parentSession: pending.parentSession,
+	}
+	finalizeCloneSeedSessionFile(sessionFile, cwd, undefined, pending.meta, {
+		compacted: false,
+		estimatedTokens: pending.estimatedTokens,
+		parentSession: pending.parentSession,
+		preserveHistory: pending.preserveHistory,
+	});
+	send({
+		type: "event",
+		name,
+		event: {
+			kind: "log",
+			generation,
+			level: "warning",
+			text: res.missingModel
+				? `${label}超过阈值但当前未解析到模型，已降级使用兜底快照`
+				: `${label}压缩失败，已降级使用兜底快照：${res.reason}`,
+		},
+	});
+	return false;
+}
+
+/** 活会话原地跨角色切换且蒸馏知识超阈值时，在原 SessionManager 末尾追加压缩后的新根分支（保留全部历史计费）。 */
+async function compactRoleSwitchSeedInManager(
+	session: SessionEntry["session"],
+	manager: SessionManager,
+	modelRuntime: ModelRuntime,
+	pending: PendingCloneCompaction,
+	name: string,
+	generation: number,
+): Promise<void> {
+	const res = await summarizeCloneSeedWithModel(session, modelRuntime, pending);
+	if (res.ok) {
+		manager.resetLeaf();
+		manager.appendCustomMessageEntry(CLONE_SEED_TYPE, res.finalSeed, true, {
+			roleSwitch: true,
+			clonedFrom: pending.meta.sourceName,
+			sourceRole: pending.meta.sourceRole,
+			targetRole: pending.meta.targetRole,
+			estimatedTokens: estimateTextTokens(res.finalSeed),
+			sourceEstimatedTokens: pending.estimatedTokens,
+			compacted: true,
 		});
+		session.agent.state.messages = manager.buildSessionContext().messages;
 		send({
 			type: "event",
 			name,
 			event: {
 				kind: "log",
 				generation,
-				level: "warning",
-				text: `克隆继承知识压缩失败，已降级为 50k 兜底快照：${(error as Error).message}`,
+				level: "info",
+				text: `角色切换记忆已由 ${res.modelLabel} 经 Pi 压缩（源约 ${pending.estimatedTokens} tokens）`,
 			},
 		});
-		return false;
-	} finally {
-		clearTimeout(timer);
+		return;
 	}
+	send({
+		type: "event",
+		name,
+		event: {
+			kind: "log",
+			generation,
+			level: "warning",
+			text: res.missingModel
+				? "角色切换记忆超过阈值但当前未解析到模型，已降级使用兜底快照"
+				: `角色切换记忆压缩失败，已降级使用兜底快照：${res.reason}`,
+		},
+	});
 }
 
 async function openMemberSession(
@@ -841,6 +904,59 @@ async function openMemberSession(
 	const manager = previousSession && previousSession.sessionFile === sessionFile
 		? previousSession.sessionManager
 		: sessionFile ? SessionManager.open(sessionFile, sessionDir, cwd) : SessionManager.inMemory(cwd);
+
+	// 跨角色切换历史蒸馏：在原 SessionManager 上另起无父节点（parentId: null）的干净根分支，
+	// 剔除全部旧对话与执行类工具历史，同时完整保留历史 usage/cost 条目不破坏计费水位线。
+	let inlineRoleCompaction: PendingCloneCompaction | undefined;
+	const rawDistill = cmd.roleDistill && typeof cmd.roleDistill === "object"
+		? (cmd.roleDistill as { fromRole?: unknown; toRole?: unknown; inlineTokenLimit?: unknown })
+		: undefined;
+	const distillFromRole = typeof rawDistill?.fromRole === "string" ? rawDistill.fromRole.trim() : "";
+	const distillToRole = typeof rawDistill?.toRole === "string" ? rawDistill.toRole.trim() : "";
+	if (distillFromRole && distillToRole && distillFromRole !== distillToRole) {
+		const priorEntries = manager.getEntries();
+		if (priorEntries.length > 0) {
+			const inlineLimit =
+				typeof rawDistill?.inlineTokenLimit === "number" && Number.isFinite(rawDistill.inlineTokenLimit) && rawDistill.inlineTokenLimit >= 1_000
+					? Math.floor(rawDistill.inlineTokenLimit)
+					: CLONE_INLINE_TOKEN_LIMIT;
+			const roleMeta: CloneSeedMeta = {
+				sourceName: name,
+				sourceCodename: codename,
+				sourceRole: distillFromRole,
+				targetName: name,
+				targetCodename: codename,
+				targetRole: distillToRole,
+				mode: "role_switch",
+			};
+			const knowledge = extractCloneKnowledge(priorEntries, roleMeta, { inlineTokenLimit: inlineLimit });
+			manager.resetLeaf();
+			if (knowledge.empty || !knowledge.seedText) {
+				manager.appendCustomEntry(ROLE_RESET_TYPE, { fromRole: distillFromRole, toRole: distillToRole });
+			} else {
+				manager.appendCustomMessageEntry(CLONE_SEED_TYPE, knowledge.seedText, true, {
+					roleSwitch: true,
+					clonedFrom: name,
+					sourceRole: distillFromRole,
+					targetRole: distillToRole,
+					readCount: knowledge.readCount,
+					conclusionCount: knowledge.conclusionCount,
+					estimatedTokens: knowledge.estimatedTokens,
+					compacted: false,
+				});
+				if (knowledge.needsCompaction && knowledge.compactionInputText) {
+					inlineRoleCompaction = {
+						meta: roleMeta,
+						estimatedTokens: knowledge.estimatedTokens,
+						compactionInputText: knowledge.compactionInputText,
+						overflowPaths: knowledge.compactionOverflowPaths,
+						preserveHistory: true,
+					};
+				}
+			}
+			memberLive.clear(name);
+		}
+	}
 
 	const enableCodemode = cmd.codemode !== false;
 	const enableReadonlySandbox = cmd.readonlySandbox !== false;
@@ -1050,14 +1166,16 @@ async function openMemberSession(
 		session.dispose();
 		throw error;
 	}
-	if (sessionFile && !previousSession) {
+	if (inlineRoleCompaction) {
+		await compactRoleSwitchSeedInManager(session, manager, modelRuntime, inlineRoleCompaction, name, generation);
+	} else if (sessionFile && !previousSession) {
 		const pendingClone = readPendingCloneCompaction(sessionFile);
 		if (pendingClone) {
 			const compacted = await compactPendingCloneSeed(session, modelRuntime, sessionFile, cwd, pendingClone, name, generation);
 			if (compacted) {
-				// 压缩后重写了干净的 2 行 JSONL，重新打开一次确保内存与磁盘会话完全一致（仅首次触发一次）。
+				// 压缩后写入了干净的最终种子，重新打开一次确保内存与磁盘会话完全一致（仅首次触发一次）。
 				session.dispose();
-				return await openMemberSession(cmd, name, cwd, generation, undefined);
+				return await openMemberSession({ ...cmd, roleDistill: undefined }, name, cwd, generation, undefined);
 			}
 		}
 	}

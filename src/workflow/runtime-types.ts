@@ -1,6 +1,6 @@
 import type { StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
-import type { MemberContextBlock, RackEvent } from "../rack/rack-protocol.js";
+import type { MemberContextBlock, RackEvent, RoleDistillSpec } from "../rack/rack-protocol.js";
 import type { HireRequest } from "../team/approval.js";
 import type { ApprovalRecord } from "../team/hire.js";
 import type {
@@ -285,7 +285,7 @@ export interface RuntimeHost {
 	/** 花名册刚由 `saveTeamNow()` 写定：只刷新 stat 缓存，下一次 reload 不重复解析。 */
 	markRosterSaved(): void;
 	wire(member: Member): void;
-	rebind(name: string): Promise<string>;
+	rebind(name: string, roleDistill?: RoleDistillSpec): Promise<string>;
 	assertOpen(target: string): void;
 	codenameOf(name: string): string;
 	usageOf(name: string): { usage: MemberUsage; cost: number };

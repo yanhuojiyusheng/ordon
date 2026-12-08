@@ -270,6 +270,8 @@ export interface StewardConfig {
 	codemode: boolean;
 	/** 是否为只读角色（reviewer）的 bash 启用 Linux bubblewrap 只读沙箱（默认 true；不可用时退回角色约定）。 */
 	readonlySandbox: boolean;
+	/** 克隆雇佣（cloneFrom）与角色切换历史蒸馏的直接内联 token 上限（默认 50000；超出后走 Pi 压缩摘要）。 */
+	cloneInlineTokenLimit: number;
 	/** 可视化视图 `/steward view` 的可选配置。 */
 	view?: {
 		/** 动效开关：`off` 时箭头不飞行，直接整条出现 1 秒后消失。 */
@@ -294,4 +296,5 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	bossDelivery: "auto",
 	codemode: true,
 	readonlySandbox: true,
+	cloneInlineTokenLimit: 50_000,
 };

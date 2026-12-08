@@ -21,9 +21,11 @@ import { replaceFileAtomic } from "../project/atomic-file.ts";
 
 /** 写入新员工 JSONL 的继承知识种子消息类型。 */
 export const CLONE_SEED_TYPE = "steward-clone-seed";
-/** 超 50k token 时附在种子后的待压缩标记（`rack.ts` 首次 spawn 消费后清除）。 */
+/** 角色切换时无提取知识可继承时，在原 JSONL 末尾另起干净根分支的空重置标记（保留全部旧计费条目）。 */
+export const ROLE_RESET_TYPE = "steward-role-reset";
+/** 超阈值 token 时附在种子后的待压缩标记（`rack.ts` 首次 spawn 消费后清除）。 */
 export const CLONE_PENDING_COMPACT_TYPE = "steward-clone-pending";
-/** 无需模型压缩、直接内联继承的 token 上限（与 Pi `chars / 4` 口径对齐）。 */
+/** 无需模型压缩、直接内联继承的默认 token 上限（与 Pi `chars / 4` 口径对齐，可通过 config.cloneInlineTokenLimit 覆盖）。 */
 export const CLONE_INLINE_TOKEN_LIMIT = 50_000;
 /** 触发 Pi 压缩前对超长历史（如长 bili 会话）的入参封顶 token 数（按最新优先截取）。 */
 export const CLONE_SUMMARY_INPUT_TOKEN_CAP = 120_000;
@@ -43,6 +45,8 @@ export interface CloneSeedMeta {
 	targetCodename: string;
 	targetRole: string;
 	cloneFocus?: string;
+	/** `"clone"`（默认，新雇克隆）或 `"role_switch"`（在岗成员跨角色切换）。 */
+	mode?: "clone" | "role_switch";
 }
 
 export interface CloneReadRecord {
@@ -76,6 +80,8 @@ export interface PendingCloneCompaction {
 	estimatedTokens: number;
 	compactionInputText: string;
 	overflowPaths: string[];
+	/** 角色切换原地蒸馏时为 true：完成压缩后采用仅追加新根分支，完整保留历史计费条目不覆写文件。 */
+	preserveHistory?: boolean;
 }
 
 /** 与 Pi `estimateTokens` 一致的保守估算（`Math.ceil(chars / 4)`）。 */
@@ -263,6 +269,7 @@ function stripExistingSeedHeader(raw: string): string {
 		if (
 			line === "" ||
 			line.startsWith("[steward 继承认知快照") ||
+			line.startsWith("[steward 角色切换认知快照") ||
 			line.startsWith("说明：") ||
 			line.startsWith("【独立审查要求】")
 		) {
@@ -275,15 +282,23 @@ function stripExistingSeedHeader(raw: string): string {
 }
 
 function buildSeedHeader(meta: CloneSeedMeta, compacted: boolean): string {
-	const sourceTag = meta.sourceName === "boss"
-		? "boss"
-		: `${meta.sourceCodename}(${meta.sourceName}, ${meta.sourceRole})`;
-	const targetTag = `${meta.targetCodename}(${meta.targetName}, ${meta.targetRole})`;
 	const modeNote = compacted ? "经 Pi 压缩后的继承认知快照" : "严格筛选的只读调研事实与近期结论";
-	const lines = [
-		`[steward 继承认知快照 · 来源：${sourceTag} → 新成员：${targetTag}]`,
-		`说明：以下仅是从源会话提取的${modeNote}，供免重读参考；已剔除全部用户消息、思考过程、系统注入块及非只读/管理类工具历史。你不继承源成员的身份、权限、旧任务或未合并修改，当前工作区一切以实际文件为准。`,
-	];
+	const lines: string[] = [];
+	if (meta.mode === "role_switch") {
+		lines.push(
+			`[steward 角色切换认知快照 · ${meta.targetCodename}(${meta.targetName})：${meta.sourceRole} → ${meta.targetRole}]`,
+			`说明：以下仅是从你切换角色前的历史会话提取的${modeNote}，供免重读参考；已清空全部旧角色对话、思考过程、系统注入块及非只读/管理类工具历史。请严格按当前新角色（${meta.targetRole}）职责与最新动态状态块工作，当前工作区一切以实际文件为准。`,
+		);
+	} else {
+		const sourceTag = meta.sourceName === "boss"
+			? "boss"
+			: `${meta.sourceCodename}(${meta.sourceName}, ${meta.sourceRole})`;
+		const targetTag = `${meta.targetCodename}(${meta.targetName}, ${meta.targetRole})`;
+		lines.push(
+			`[steward 继承认知快照 · 来源：${sourceTag} → 新成员：${targetTag}]`,
+			`说明：以下仅是从源会话提取的${modeNote}，供免重读参考；已剔除全部用户消息、思考过程、系统注入块及非只读/管理类工具历史。你不继承源成员的身份、权限、旧任务或未合并修改，当前工作区一切以实际文件为准。`,
+		);
+	}
 	if (meta.targetRole === "reviewer") {
 		lines.push("【独立审查要求】你是独立审查者，不得轻信源成员的任何结论或判断，所有改动与结论必须亲自核实。");
 	}
@@ -659,18 +674,100 @@ export function writeCloneSeedSessionFile(
 	atomicWriteLines(targetSessionFile, lines);
 }
 
-/** 读取新克隆会话中尚未执行的超 50k 压缩标记（仅在尚未开始真实对话前有效）。 */
+/**
+ * 在已有会话 JSONL 末尾以「新根分支（`parentId: null`）」追加角色切换蒸馏结果（严格只追加、不删旧行）：
+ * - 模型活跃上下文切换到新根分支，彻底剔除旧角色全部对话、思考、注入块与执行类工具历史；
+ * - 历史 `usage` / `assistant` 条目 100% 保留在旧分支里，`getSessionStats()` 与计费水位线保持单调递增零断层。
+ */
+export function distillRoleSwitchSessionFile(
+	sessionFile: string,
+	meta: CloneSeedMeta,
+	options?: { inlineTokenLimit?: number; summaryInputTokenCap?: number },
+): ExtractedCloneKnowledge | undefined {
+	if (!sessionFile || !existsSync(sessionFile)) return undefined;
+	const raw = readFileSync(sessionFile, "utf8");
+	const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
+	const entries = parseSessionJsonlEntries(sessionFile);
+	const nonHeaders = entries.filter((entry) => asRecord(entry)?.type !== "session");
+	if (nonHeaders.length === 0) return undefined;
+
+	const roleMeta: CloneSeedMeta = { ...meta, mode: "role_switch" };
+	const knowledge = extractCloneKnowledge(entries, roleMeta, options);
+	const now = new Date().toISOString();
+	const appended: string[] = [];
+
+	if (knowledge.empty || !knowledge.seedText) {
+		const resetEntry = {
+			type: "custom",
+			id: shortEntryId(),
+			parentId: null,
+			timestamp: now,
+			customType: ROLE_RESET_TYPE,
+			data: {
+				fromRole: roleMeta.sourceRole,
+				toRole: roleMeta.targetRole,
+			},
+		};
+		appended.push(JSON.stringify(resetEntry));
+	} else {
+		const seedId = shortEntryId();
+		const seedEntry = {
+			type: "custom_message",
+			id: seedId,
+			parentId: null,
+			timestamp: now,
+			customType: CLONE_SEED_TYPE,
+			content: knowledge.seedText,
+			display: true,
+			details: {
+				roleSwitch: true,
+				clonedFrom: roleMeta.sourceName,
+				sourceRole: roleMeta.sourceRole,
+				targetRole: roleMeta.targetRole,
+				readCount: knowledge.readCount,
+				conclusionCount: knowledge.conclusionCount,
+				estimatedTokens: knowledge.estimatedTokens,
+				compacted: false,
+			},
+		};
+		appended.push(JSON.stringify(seedEntry));
+		if (knowledge.needsCompaction && knowledge.compactionInputText) {
+			const pendingEntry = {
+				type: "custom",
+				id: shortEntryId(),
+				parentId: seedId,
+				timestamp: now,
+				customType: CLONE_PENDING_COMPACT_TYPE,
+				data: {
+					meta: roleMeta,
+					estimatedTokens: knowledge.estimatedTokens,
+					compactionInputText: knowledge.compactionInputText,
+					overflowPaths: knowledge.compactionOverflowPaths,
+					preserveHistory: true,
+				},
+			};
+			appended.push(JSON.stringify(pendingEntry));
+		}
+	}
+
+	atomicWriteLines(sessionFile, [...existingLines, ...appended]);
+	return knowledge;
+}
+
+/** 读取新克隆或角色切换会话中尚未执行的超阈值压缩标记（仅在当前活跃分支尚未开始真实对话前有效）。 */
 export function readPendingCloneCompaction(sessionFile: string | undefined): PendingCloneCompaction | undefined {
 	if (!sessionFile || !existsSync(sessionFile)) return undefined;
 	const entries = parseSessionJsonlEntries(sessionFile);
 	if (entries.length === 0) return undefined;
-	// 若已有真实消息记录（已开跑过），不再覆盖会话文件。
-	for (const raw of entries) {
+	const activeBranch = resolveActiveBranchEntries(entries);
+	if (activeBranch.length === 0) return undefined;
+	// 仅检查当前活跃分支：角色切换后的旧分支必然含历史 message，不影响新根分支上的待压缩标记。
+	for (const raw of activeBranch) {
 		const rec = asRecord(raw);
 		if (rec?.type === "message") return undefined;
 	}
-	for (let i = entries.length - 1; i >= 0; i -= 1) {
-		const rec = asRecord(entries[i]);
+	for (let i = activeBranch.length - 1; i >= 0; i -= 1) {
+		const rec = asRecord(activeBranch[i]);
 		if (rec?.type !== "custom" || rec.customType !== CLONE_PENDING_COMPACT_TYPE) continue;
 		const data = asRecord(rec.data);
 		const meta = asRecord(data?.meta);
@@ -685,32 +782,65 @@ export function readPendingCloneCompaction(sessionFile: string | undefined): Pen
 				targetCodename: String(meta.targetCodename ?? ""),
 				targetRole: String(meta.targetRole ?? ""),
 				...(typeof meta.cloneFocus === "string" && meta.cloneFocus ? { cloneFocus: meta.cloneFocus } : {}),
+				...(meta.mode === "role_switch" ? { mode: "role_switch" } : {}),
 			},
 			...(typeof data?.parentSession === "string" && data.parentSession ? { parentSession: data.parentSession } : {}),
 			estimatedTokens: typeof data?.estimatedTokens === "number" ? data.estimatedTokens : estimateTextTokens(compactionInputText),
 			compactionInputText,
 			overflowPaths: Array.isArray(data?.overflowPaths) ? data.overflowPaths.map(String) : [],
+			...(data?.preserveHistory === true ? { preserveHistory: true } : {}),
 		};
 	}
 	return undefined;
 }
 
 /**
- * 完成（或降级取消）超 50k 克隆压缩：重写为干净的 2 行 Pi v3 JSONL（去除 `steward-clone-pending` 标记），
- * 保留原 session UUID 与 `parentSession`。
+ * 完成（或降级取消）超阈值克隆/角色切换压缩：
+ * - 普通克隆（`preserveHistory !== true`）：重写为干净的 2 行 Pi v3 JSONL（去除 pending 标记），保留原 session UUID 与 `parentSession`；
+ * - 角色切换（`preserveHistory === true`）：在原文件末尾追加新的无父节点（`parentId: null`）最终种子根，
+ *   使活跃分支跳过 pending 标记且 100% 保留全部历史计费条目。
  */
 export function finalizeCloneSeedSessionFile(
 	sessionFile: string,
 	cwd: string,
 	seedText: string | undefined,
 	meta: CloneSeedMeta,
-	options: { compacted: boolean; estimatedTokens: number; parentSession?: string },
+	options: { compacted: boolean; estimatedTokens: number; parentSession?: string; preserveHistory?: boolean },
 ): void {
 	const existing = parseSessionJsonlEntries(sessionFile);
-	const oldHeader = existing.map(asRecord).find((rec) => rec?.type === "session");
-	const oldSeed = existing.map(asRecord).find((rec) => rec?.type === "custom_message" && rec.customType === CLONE_SEED_TYPE);
+	const activeBranch = resolveActiveBranchEntries(existing);
+	const oldSeed =
+		activeBranch.map(asRecord).find((rec) => rec?.type === "custom_message" && rec.customType === CLONE_SEED_TYPE) ??
+		existing.map(asRecord).find((rec) => rec?.type === "custom_message" && rec.customType === CLONE_SEED_TYPE);
 	const finalContent = seedText ?? (oldSeed ? contentToPlainText(oldSeed.content) : "");
 	const now = new Date().toISOString();
+
+	if (options.preserveHistory) {
+		const raw = existsSync(sessionFile) ? readFileSync(sessionFile, "utf8") : "";
+		const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
+		const seedEntry = {
+			type: "custom_message",
+			id: shortEntryId(),
+			parentId: null,
+			timestamp: now,
+			customType: CLONE_SEED_TYPE,
+			content: finalContent,
+			display: true,
+			details: {
+				roleSwitch: true,
+				clonedFrom: meta.sourceName,
+				sourceRole: meta.sourceRole,
+				targetRole: meta.targetRole,
+				estimatedTokens: estimateTextTokens(finalContent),
+				sourceEstimatedTokens: options.estimatedTokens,
+				compacted: options.compacted,
+			},
+		};
+		atomicWriteLines(sessionFile, [...existingLines, JSON.stringify(seedEntry)]);
+		return;
+	}
+
+	const oldHeader = existing.map(asRecord).find((rec) => rec?.type === "session");
 	const header = {
 		type: "session",
 		version: 3,

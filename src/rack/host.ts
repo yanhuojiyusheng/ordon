@@ -10,6 +10,7 @@ import {
 	type MemberRpcPayload,
 	type MemberRpcReply,
 	type RackEvent,
+	type RoleDistillSpec,
 } from "./rack-protocol.js";
 
 export { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets };
@@ -224,6 +225,13 @@ export class RackProcess {
 	private assigned = new Set<string>();
 	/** 成员 → 正在被丢弃的旧会话（`spawnMember()` 先等它）。 */
 	private dropping = new Map<string, Promise<void>>();
+	/** 成员 → 下次冷 spawn 时顺带执行的跨角色历史蒸馏请求。 */
+	private pendingDistill = new Map<string, RoleDistillSpec>();
+
+	setPendingRoleDistill(member: string, distill: RoleDistillSpec | undefined): void {
+		if (distill) this.pendingDistill.set(member, distill);
+		else this.pendingDistill.delete(member);
+	}
 
 	/** 已启动的会话需要确认重建成功，后续重拉才沿用新目录。 */
 	async setDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
@@ -248,10 +256,14 @@ export class RackProcess {
 		this.dirs.delete(member);
 	}
 
-	async updateBinding(member: string): Promise<void> {
+	async updateBinding(member: string, roleDistill?: RoleDistillSpec): Promise<boolean> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
-		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"), UPDATE_BINDING_TIMEOUT_MS, "updateBinding(rebind)");
+		if (!this.spawned.has(member)) return false;
+		const timeoutMs = roleDistill ? Math.max(UPDATE_BINDING_TIMEOUT_MS, 105_000) : UPDATE_BINDING_TIMEOUT_MS;
+		await this.send(this.spawnFrame(member, "rebind", undefined, roleDistill), timeoutMs, "updateBinding(rebind)");
+		this.pendingDistill.delete(member);
+		return true;
 	}
 
 	/** 成员在当前活着的 rack 里是否已有活跃会话（用于非冷启动静默投递）。 */
@@ -653,7 +665,12 @@ export class RackProcess {
 		return this.#spawnNow(name);
 	}
 
-	private spawnFrame(name: string, type: "spawn" | "cwd" | "rebind", dir = this.dirs.get(name)): Record<string, unknown> {
+	private spawnFrame(
+		name: string,
+		type: "spawn" | "cwd" | "rebind",
+		dir = this.dirs.get(name),
+		roleDistill?: RoleDistillSpec,
+	): Record<string, unknown> {
 		const model = this.models.get(name);
 		const thinkingLevel = this.thinkingLevels.get(name);
 		return {
@@ -675,15 +692,19 @@ export class RackProcess {
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(this.contexts.has(name) ? { initialContext: this.contexts.get(name) ?? null } : {}),
+			...(roleDistill ? { roleDistill } : {}),
 		};
 	}
 
 	/** 真正发 spawn 帧的那一半（与「等旧会话丢弃」解耦，避免 promise 自环）。 */
 	#spawnNow(name: string): Promise<void> {
 		if (this.spawned.has(name)) return Promise.resolve();
-		const task = this.send(this.spawnFrame(name, "spawn"), SPAWN_TIMEOUT_MS, "spawnMember(spawn)")
+		const distill = this.pendingDistill.get(name);
+		const timeoutMs = distill ? Math.max(SPAWN_TIMEOUT_MS, 105_000) : SPAWN_TIMEOUT_MS;
+		const task = this.send(this.spawnFrame(name, "spawn", undefined, distill), timeoutMs, "spawnMember(spawn)")
 			.then(() => {
 				this.spawned.add(name);
+				if (distill) this.pendingDistill.delete(name);
 				if (!this.pendingRecover.delete(name)) return;
 				for (const listener of this.recoverListeners) listener(name);
 			})
@@ -1207,6 +1228,7 @@ export class RackPool implements Host {
 	private bindingChanges = new Map<string, Promise<unknown>>();
 	private promptPermits = new Map<string, AbortController>();
 	private rolesToRefresh = new Set<string>();
+	private pendingRoleDistill = new Map<string, RoleDistillSpec>();
 	private closed = false;
 	private shutdownPromise: Promise<void> | undefined;
 	/**
@@ -1488,8 +1510,17 @@ export class RackPool implements Host {
 			void rack.pushContext(member, this.memberContexts.get(member) ?? null).catch(() => {});
 		}
 		if (this.rolesToRefresh.has(member)) {
-			await rack.updateBinding(member);
+			const distill = this.pendingRoleDistill.get(member);
+			const rebound = await rack.updateBinding(member, distill);
 			this.rolesToRefresh.delete(member);
+			if (rebound) {
+				this.pendingRoleDistill.delete(member);
+				rack.setPendingRoleDistill(member, undefined);
+			} else if (distill) {
+				rack.setPendingRoleDistill(member, distill);
+			}
+		} else if (this.pendingRoleDistill.has(member)) {
+			rack.setPendingRoleDistill(member, this.pendingRoleDistill.get(member));
 		}
 		const dir = this.memberDirs.get(member);
 		// 登记目录失联（被删 / 被换成非 git 仓库）时必须 fail-closed：旧行为是把它从登记里删掉、让 `memberDirOf`
@@ -1512,6 +1543,10 @@ export class RackPool implements Host {
 		const liveDir = this.memberDirs.get(member);
 		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, liveDir?.cwd, liveDir?.worktreeLock);
 		await rack.spawnMember(member);
+		if (this.pendingRoleDistill.has(member)) {
+			this.pendingRoleDistill.delete(member);
+			rack.setPendingRoleDistill(member, undefined);
+		}
 		return rack;
 	}
 
@@ -1641,17 +1676,46 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 标记成员角色/部门/提示词已变化，下次空闲或派活前平滑重绑（不打断在途回合）。 */
-	markRoleDirty(member: string): void {
-		this.rolesToRefresh.add(member);
+	/** 成员当前在活 rack 里是否已有活跃会话。 */
+	hasLiveSession(member: string): boolean {
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		return Boolean(rack?.hasMember(member));
 	}
 
-	/** 角色变更后按原会话文件重绑，失败时下次连接继续尝试。 */
-	async rebindRole(member: string): Promise<void> {
+	/** 标记成员角色/部门/提示词已变化，下次空闲或派活前平滑重绑（不打断在途回合）；跨角色变更时登记待蒸馏历史。 */
+	markRoleDirty(member: string, roleDistill?: RoleDistillSpec): void {
+		this.rolesToRefresh.add(member);
+		if (roleDistill) {
+			const existing = this.pendingRoleDistill.get(member);
+			const fromRole = existing?.fromRole ?? roleDistill.fromRole;
+			if (fromRole === roleDistill.toRole) {
+				this.pendingRoleDistill.delete(member);
+			} else {
+				this.pendingRoleDistill.set(member, { ...roleDistill, fromRole });
+			}
+		}
+	}
+
+	/** 清除成员待蒸馏标记（例如冷会话已在磁盘原地蒸馏完成时）。 */
+	clearPendingRoleDistill(member: string): void {
+		this.pendingRoleDistill.delete(member);
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		rack?.setPendingRoleDistill(member, undefined);
+	}
+
+	/** 角色变更后按原会话文件重绑（含活跃/冷启会话内历史蒸馏）；返回 true 表示已由真实 rack 接管完成。 */
+	async rebindRole(member: string, roleDistill?: RoleDistillSpec): Promise<boolean> {
 		await this.changeBinding(member, async () => {
-			this.rolesToRefresh.add(member);
+			if (roleDistill) {
+				this.markRoleDirty(member, roleDistill);
+			} else {
+				this.rolesToRefresh.add(member);
+			}
 			await this.ensureBoundMember(member);
 		});
+		return true;
 	}
 
 	/** 绑定成员的 session 文件（成员被 hire 时就知道自己的文件路径）。 */
@@ -1971,7 +2035,9 @@ export class RackPool implements Host {
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
+		rack?.setPendingRoleDistill(member, undefined);
 		this.rolesToRefresh.delete(member);
+		this.pendingRoleDistill.delete(member);
 		this.promptPermits.delete(member);
 		this.memberSession.delete(member);
 		this.memberRole.delete(member);
@@ -2010,6 +2076,7 @@ export class RackPool implements Host {
 				this.memberContexts.clear();
 				this.memberToolState.clear();
 				this.rolesToRefresh.clear();
+				this.pendingRoleDistill.clear();
 				this.generations.clear();
 			})
 			.finally(() => { this.shutdownPromise = undefined; });
