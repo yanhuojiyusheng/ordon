@@ -5285,14 +5285,14 @@ await check("task-model/state-paths：命名团队的黑板/笔记/超长正文�
 		assert(readFileSync(notesFile(namedPaths, "w1"), "utf8") === notes, "笔记指路文件应可读且是完整内容");
 		assert(readFileSync(bodyPath, "utf8") === longGoal, "正文指路文件应可读且是完整内容");
 
-		// 2) 默认团队：路径仍落在 `.pi/steward/`（绝对路径前缀正确、内容可读）。
+		// 2) 默认团队：路径统一落在 `.pi/steward/teams/default/`（绝对路径前缀正确、内容可读）。
 		ensureDirs(paths);
 		writeBoard(paths, board);
 		writeFileSync(notesFile(paths, "w1"), notes, "utf8");
 		const defBody = taskBodyFile(paths, "t-def-long");
 		mkdirSync(join(paths.root, "tasks"), { recursive: true });
 		writeFileSync(defBody, longGoal, "utf8");
-		assert(defBody.startsWith(paths.root) && defBody.includes(".pi/steward/tasks/"), `默认团队正文路径应在 .pi/steward/tasks 下：${defBody}`);
+		assert(defBody.startsWith(paths.root) && defBody.includes(".pi/steward/teams/default/tasks/"), `默认团队正文路径应在 .pi/steward/teams/default/tasks 下：${defBody}`);
 		const defState = buildMemberState({
 			member: team.members.w1,
 			team,
@@ -5477,14 +5477,14 @@ await check("task-model/state-paths：命名团队的黑板/笔记/超长正文�
 		assert(restoredRack.includes(`任务文件：${parentPath}`) && !restoredRack.includes(wrongParentPath),
 			`恢复后 rack 应指回本团队正文：${restoredRack.slice(0, 500)}`);
 
-		// 5) 旧 `.steward/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
+		// 5) 旧 `.steward/teams/default/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
 		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));
 		try {
-			mkdirSync(join(legacyRoot, ".steward"), { recursive: true });
-			writeFileSync(join(legacyRoot, ".steward", "team.json"), JSON.stringify({ version: 1, members: {} }), "utf8");
+			mkdirSync(join(legacyRoot, ".steward/teams/default"), { recursive: true });
+			writeFileSync(join(legacyRoot, ".steward/teams/default/team.json"), JSON.stringify({ version: 1, members: {} }), "utf8");
 			const legacyPaths = stewardPaths(legacyRoot, "default");
-			assert(legacyPaths.root === join(legacyRoot, ".steward"), `旧布局应继续落在 .steward：${legacyPaths.root}`);
-			assert(legacyPaths.board === join(legacyRoot, ".steward", "board.md"), `旧布局黑板路径应在 .steward 下：${legacyPaths.board}`);
+			assert(legacyPaths.root === join(legacyRoot, ".steward/teams/default"), `旧布局应继续落在 .steward/teams/default：${legacyPaths.root}`);
+			assert(legacyPaths.board === join(legacyRoot, ".steward/teams/default", "board.md"), `旧布局黑板路径应在 .steward/teams/default 下：${legacyPaths.board}`);
 			const legacyHint = buildMemberState({
 				member: team.members.w1,
 				team,

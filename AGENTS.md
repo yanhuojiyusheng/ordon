@@ -23,7 +23,7 @@ pi-steward 是一个面向多角色、层级化 AI 团队协作的 pi 扩展。�
 - [src/](src/AGENTS.md)：扩展源码（`src/index.ts` 为 Pi 加载入口）。
 - [scripts/](scripts/AGENTS.md)：并行单测引擎、文档契约校验、Token 分析脚本、真子进程探针与 tmux 端到端测试。
 - `README.md` 与 `docs/`：安装使用说明、架构设计（`DESIGN.md`）、原语与保缓存模型（`TASK-MODEL.md`）、视图设计（`VIEW.md`）与审结门禁表（`REVIEW-RESOLUTION.md`）。
-- `.pi/steward/`：用户项目运行时目录（花名册、任务账本、分层看板、报告、日志 `logs/` 与会话，兼容旧目录 `.steward/`；跨进程锁位于 `.pi/steward-locks/`）。
+- `.pi/steward/`：用户项目运行时目录（项目共享 `config.json` 与 `active-team` 在根下，各团队状态统一隔离在 `teams/<name>/`，默认团队在 `teams/default/`；跨进程锁统一位于 `.pi/steward-locks/teams/<name>/`）。
 
 ## AGENTS.md 编写约定
 

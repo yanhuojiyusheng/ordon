@@ -332,35 +332,38 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 
 ```
 .pi/steward/
-  agents/               # boss.md、角色覆盖 <role>.md 与成员专属人设 <name>.md（可改）
-  board.md              # 根共享看板：boss 写，直属看全文、一级部门看标题大纲
-  boards/<dept>.md      # 部门级共享看板：对应部长写，本部门看全文、直属子部门看标题大纲
-  facts.json            # 同任务内已完成事实与改动文件共享缓存
-  map.md                # 自动生成的仓库目录与关键符号骨架
-  team.json             # 花名册、部门索引和累计用量，revision 与 tombstones 记录状态转换
-  approval.json         # 待批雇佣申请及其终态
-  worktrees/            # 并行写任务的临时 git worktree 目录
-  worktree-index/       # 待验收工作树的任务编号、归属部门、基线分支和提交
-  tasks.json            # 统一任务真相源（version=2：未结单任务、状态、交付正文与在途运行快照，自动兼容迁移旧 assigned-tasks.json）
-  tasks/<task-id>.md    # 超长任务完整正文落盘（供 get_task 按需读取）
-  archive/              # 暂离成员与解散部门的现场归档
-  status/<name>.json    # 每成员脱敏状态（仅保留工具名）
-  reports/<task-id>.md  # 每任务报告（含「boss 亲自动手: N 次」）
-  logs/
-    metrics.jsonl       # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
-    task-history.jsonl  # 已结单/停止任务历史账本
-    timeline.jsonl      # /steward view 协作消息流水线记录
-    token-trace.jsonl   # 回合级 Token 消耗追踪（每轮 API 往返一条）
-  notes/<name>.md       # 交接笔记（自动控长保留最新条目）
-  handover.json         # 部长空缺期间攒下的汇报与回执，补任后按序交付
-  sessions/<name>.jsonl # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl，
-                        # 若名字本身与代次同形（如成员 a.2）会让位到 <name>/<代次>.jsonl
-  config.json           # 可选：覆盖 rackSize/maxTeamSize/maxDepartmentDepth/cloneInlineTokenLimit/memberCompaction/阈值/超时/bossDelivery/roleModels/roleThinking/codemode/readonlySandbox/view
+  config.json                     # 可选：项目级共享配置（全局 → 项目 → 团队 三层继承）
+  active-team                     # 当前激活团队指针（默认 default）
+  teams/<name>/                   # 所有团队统一存放于此（未取名的默认团队即 teams/default/）
+    agents/                       # boss.md、角色覆盖 <role>.md 与成员专属人设 <name>.md（可改）
+    board.md                      # 根共享看板：boss 写，直属看全文、一级部门看标题大纲
+    boards/<dept>.md              # 部门级共享看板：对应部长写，本部门看全文、直属子部门看标题大纲
+    facts.json                    # 同任务内已完成事实与改动文件共享缓存
+    map.md                        # 自动生成的仓库目录与关键符号骨架（<paths.root>/map.md）
+    team.json                     # 花名册、部门索引和累计用量，revision 与 tombstones 记录状态转换
+    approval.json                 # 待批雇佣申请及其终态
+    worktrees/                    # 并行写任务的临时 git worktree 目录
+    worktree-index/               # 待验收工作树的任务编号、归属部门、基线分支和提交
+    tasks.json                    # 统一任务真相源（version=2：未结单任务、状态、交付正文与在途运行快照）
+    tasks/<task-id>.md            # 超长任务完整正文落盘（供 get_task 按需读取）
+    archive/                      # 暂离成员与解散部门的现场归档
+    status/<name>.json            # 每成员脱敏状态（仅保留工具名）
+    reports/<task-id>.md          # 每任务报告（含「boss 亲自动手: N 次」）
+    logs/
+      metrics.jsonl               # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
+      task-history.jsonl          # 已结单/停止任务历史账本
+      timeline.jsonl              # /steward view 协作消息流水线记录
+      token-trace.jsonl           # 回合级 Token 消耗追踪（每轮 API 往返一条）
+    notes/<name>.md               # 交接笔记（自动控长保留最新条目）
+    handover.json                 # 部长空缺期间攒下的汇报与回执，补任后按序交付
+    sessions/<name>.jsonl         # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl，
+                                  # 若名字本身与代次同形（如成员 a.2）会让位到 <name>/<代次>.jsonl
+    config.json                   # 可选：当前团队专属配置覆盖（覆盖 rackSize/maxTeamSize/maxDepartmentDepth/cloneInlineTokenLimit/memberCompaction/阈值/超时/bossDelivery/roleModels/roleThinking/codemode/readonlySandbox/view）
 
-.pi/steward-locks/      # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
+.pi/steward-locks/teams/<name>/   # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```
 
-一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：默认团队 `default` 沿用 `.pi/steward/`，命名团队隔离在 `.pi/steward/teams/<name>/`（各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理当前激活团队，绝不误删其他团队数据与日志。
+一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理当前激活团队，绝不误删项目级配置或其他团队数据与日志。
 
 两轮审查的处理结果及对应验证见 [结案表](docs/REVIEW-RESOLUTION.md)。`pnpm check:docs` 校验编号和断言引用。
 

@@ -95,11 +95,11 @@ def read_json(path: str, default):
 
 
 def read_approval(cwd: str) -> dict:
-    return read_json(os.path.join(cwd, ".pi/steward/approval.json"), {})
+    return read_json(os.path.join(cwd, ".pi/steward/teams/default/approval.json"), {})
 
 
 def read_members(cwd: str) -> dict:
-    team = read_json(os.path.join(cwd, ".pi/steward/team.json"), {})
+    team = read_json(os.path.join(cwd, ".pi/steward/teams/default/team.json"), {})
     return team.get("members", {}) if isinstance(team, dict) else {}
 
 

@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
-	hasDedicatedTeamConfig,
 	loadConfigForHost,
 	patchConfigFile,
 	resolveConfigScopePath,
@@ -12,7 +11,7 @@ import {
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -1434,7 +1433,7 @@ export class StewardRuntime {
 		dirtyMembers: number;
 		codemodeChanged: boolean;
 	} {
-		const scope: ConfigScope = options?.scope ?? (hasDedicatedTeamConfig(this.paths) ? "team" : "project");
+		const scope: ConfigScope = options?.scope ?? (this.paths.teamName !== DEFAULT_TEAM ? "team" : "project");
 		const targetPath = resolveConfigScopePath(this.paths, scope, options?.globalConfigPath);
 		const prevCodemode = this.config.codemode;
 		const prevSandbox = this.config.readonlySandbox;

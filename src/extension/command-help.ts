@@ -255,7 +255,7 @@ const HELP_ENTRIES = {
 			"崩溃日志位于用户主目录 `~/.pi/steward/logs/crash.log`，不受项目内 `/steward clear` 影响。",
 			"运行期告警（headless 无 UI 时的启动/恢复/关闭降级）写在同文件 `[runtime-warning]` 块：块内 `cwd:` 是项目目录、`summary:` 以 `[team:<名称>]` 开头，可跨团队直接定位。",
 			"`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭；超过 2 MiB 自动轮转 `.1`，`/steward logs clear` 一并清空。",
-			"各团队运行指标与 Token 日志独立保存在 `.pi/steward[/teams/<名称>]/logs/`。",
+			"各团队运行指标与 Token 日志独立保存在 `.pi/steward/teams/<名称>/logs/`（默认团队在 `teams/default/logs/`）。",
 		],
 	},
 	team: {
@@ -268,7 +268,7 @@ const HELP_ENTRIES = {
 			"/steward team delete <名称> [--force] 删除命名团队（别名 rm；不可删 default）",
 		],
 		details: [
-			"默认团队 `default` 沿用 `.pi/steward/`，命名团队保存在 `.pi/steward/teams/<名称>/`，各自独立记录 `logs/`。",
+			"所有团队统一保存在 `.pi/steward/teams/<名称>/`（未取名的默认团队在 `.pi/steward/teams/default/`），各自独立记录 `logs/`。",
 			"配置按「全局 → 项目 → 团队」三层继承；多终端可用 `PI_STEWARD_TEAM=<名称>` 各自绑定不同团队。",
 			"仅用户可操作切换，不暴露给 boss 工具与提示词。",
 		],

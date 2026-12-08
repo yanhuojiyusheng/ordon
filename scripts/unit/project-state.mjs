@@ -216,35 +216,48 @@ await check("黑板：ensureDirs 建出空的 board.md，写入可读回", () =>
 });
 
 // ---- 状态目录兼容 ----
-await check("路径：新目录空壳不遮住旧花名册，已有新花名册优先", () => {
+await check("路径：默认团队统一落入 teams/default，不回退旧平铺目录；新旧 .steward/teams/default 并存时新位置优先", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-legacy-roster-"));
 	try {
-		const legacy = join(dir, ".steward");
-		mkdirSync(legacy);
-		const oldPaths = stewardPaths(dir);
-		const oldTeam = loadTeam(oldPaths);
-		hireMembers(oldTeam, oldPaths, [{ name: "w1", role: "worker" }]);
-		saveTeam(oldPaths, oldTeam);
-		const preferred = join(dir, ".pi/steward");
-		mkdirSync(preferred, { recursive: true });
+		// 旧平铺 .pi/steward/team.json 与 .steward/team.json 都不再被默认团队回退读取
+		mkdirSync(join(dir, ".steward"), { recursive: true });
+		writeFileSync(join(dir, ".steward", "team.json"), JSON.stringify({ members: { flatOld: { name: "flatOld", role: "worker" } } }));
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		writeFileSync(join(dir, ".pi/steward", "team.json"), JSON.stringify({ members: { flatNew: { name: "flatNew", role: "worker" } } }));
+		const defaultPaths = stewardPaths(dir);
+		assert(defaultPaths.root === join(dir, ".pi/steward/teams/default"), `默认团队必须落入 teams/default：${defaultPaths.root}`);
+		assert(!loadTeam(defaultPaths).members.flatOld && !loadTeam(defaultPaths).members.flatNew, "不得回退读取旧平铺 team.json");
+
+		// 新旧 .steward/teams/default 并存时，新位置空壳不遮住旧 teams/default 花名册，新位置有 team.json 后优先
+		const legacyDef = join(dir, ".steward/teams/default");
+		mkdirSync(legacyDef, { recursive: true });
+		const legacyPaths = stewardPaths(dir);
+		assert(legacyPaths.root === legacyDef, `旧 .steward/teams/default 存在时应读旧位置：${legacyPaths.root}`);
+		const oldTeam = loadTeam(legacyPaths);
+		hireMembers(oldTeam, legacyPaths, [{ name: "w1", role: "worker" }]);
+		saveTeam(legacyPaths, oldTeam);
+
+		const preferredDef = join(dir, ".pi/steward/teams/default");
+		mkdirSync(preferredDef, { recursive: true });
 		const resumed = stewardPaths(dir);
-		assert(resumed.root === legacy && loadTeam(resumed).members.w1, "只有空壳时仍应读到旧花名册");
-		writeFileSync(join(preferred, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
-		assert(stewardPaths(dir).root === preferred, "已有新花名册时使用新位置，即使团队为空");
+		assert(resumed.root === legacyDef && loadTeam(resumed).members.w1, "新位置 teams/default 只有空壳时仍应读到旧花名册");
+		writeFileSync(join(preferredDef, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
+		assert(stewardPaths(dir).root === preferredDef, "新位置 teams/default 已有花名册时使用新位置，即使团队为空");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-await check("路径：半迁移（旧默认团队 + 新命名团队）不吞旧花名册，完整迁移才切新位置", async () => {
+await check("路径：半迁移（旧 teams/default + 新命名团队）不吞旧花名册，完整迁移才切新位置", async () => {
 	const pathsMod = await load("project/paths.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-half-migration-"));
 	try {
-		// 旧布局：默认团队 w1，另有一个旧版命名团队（当时新位置还不存在，只能建在 .steward/teams/）。
+		// 旧布局：默认团队 w1 在 .steward/teams/default，另有一个旧版命名团队在 .steward/teams/legacy-foo。
 		const legacy = join(dir, ".steward");
-		mkdirSync(legacy);
+		const legacyDef = join(legacy, "teams", "default");
+		mkdirSync(legacyDef, { recursive: true });
 		const oldPaths = stewardPaths(dir);
-		assert(oldPaths.root === legacy, `新位置不存在时默认团队应落旧目录：${oldPaths.root}`);
+		assert(oldPaths.root === legacyDef, `新位置不存在时默认团队应落旧 teams/default：${oldPaths.root}`);
 		const oldTeam = loadTeam(oldPaths);
 		hireMembers(oldTeam, oldPaths, [{ name: "w1", role: "worker" }]);
 		saveTeam(oldPaths, oldTeam);
@@ -259,6 +272,7 @@ await check("路径：半迁移（旧默认团队 + 新命名团队）不吞旧�
 
 		// 新位置局部就绪：部分迁移建出了 .pi/steward/teams/new-foo，默认团队花名册仍只在旧目录。
 		const preferred = join(dir, ".pi/steward");
+		const preferredDef = join(preferred, "teams", "default");
 		const newNamedRoot = join(preferred, "teams", "new-foo");
 		mkdirSync(newNamedRoot, { recursive: true });
 		const newNamed = stewardPaths(dir, "new-foo");
@@ -268,11 +282,11 @@ await check("路径：半迁移（旧默认团队 + 新命名团队）不吞旧�
 		hireMembers(newNamedTeam, newNamed, [{ name: "nf1", role: "worker" }]);
 		saveTeam(newNamed, newNamedTeam);
 
-		// 半迁移重启：默认团队仍读旧目录（旧实现把 teams/ 当迁移证据，花名册 1→0、账本也改指新路径）。
+		// 半迁移重启：默认团队仍读旧 teams/default，整组不拆开。
 		const half = stewardPaths(dir);
-		assert(half.root === legacy, `半迁移时默认团队应继续读旧目录：${half.root}`);
+		assert(half.root === legacyDef, `半迁移时默认团队应继续读旧 teams/default：${half.root}`);
 		assert(loadTeam(half).members.w1, "半迁移重启不得把默认团队花名册读空");
-		assert(half.team === join(legacy, "team.json") && half.tasks === join(legacy, "tasks.json"), "花名册与账本整组留在旧目录，不拆开");
+		assert(half.team === join(legacyDef, "team.json") && half.tasks === join(legacyDef, "tasks.json"), "花名册与账本整组留在旧目录，不拆开");
 		const names = pathsMod.listTeamNames(dir);
 		assert(names.includes("legacy-foo") && names.includes("new-foo"), `新旧命名团队都要列出来：${names.join(",")}`);
 		assert(stewardPaths(dir, "fresh-bar").root === join(preferred, "teams", "fresh-bar"), "半迁移时新建命名团队应落新位置");
@@ -286,15 +300,16 @@ await check("路径：半迁移（旧默认团队 + 新命名团队）不吞旧�
 		assert(stewardPaths(dir).root === legacyNamed.root, `按指针解析应落到旧目录命名团队：${stewardPaths(dir).root}`);
 		pathsMod.writeActiveTeam(dir, "default");
 
-		// 完整迁移：新位置有了自己的 team.json → 默认团队切新位置，旧数据原样保留。
-		writeFileSync(join(preferred, "team.json"), JSON.stringify(oldTeam));
+		// 完整迁移：新位置 teams/default 有了自己的 team.json → 默认团队切新位置，旧数据原样保留。
+		mkdirSync(preferredDef, { recursive: true });
+		writeFileSync(join(preferredDef, "team.json"), JSON.stringify(oldTeam));
 		const migrated = stewardPaths(dir);
-		assert(migrated.root === preferred && loadTeam(migrated).members.w1, "完整迁移后应读新位置花名册");
-		assert(existsSync(join(legacy, "team.json")) && loadTeam(oldPaths).members.w1, "旧数据不得被覆盖或删除");
+		assert(migrated.root === preferredDef && loadTeam(migrated).members.w1, "完整迁移后应读新位置花名册");
+		assert(existsSync(join(legacyDef, "team.json")) && loadTeam(oldPaths).members.w1, "旧数据不得被覆盖或删除");
 
 		// 冲突：新旧各有完整花名册时以新位置为准，旧文件仍原样保留。
-		writeFileSync(join(preferred, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
-		assert(stewardPaths(dir, "default").root === preferred, "冲突数据以新位置为准");
+		writeFileSync(join(preferredDef, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
+		assert(stewardPaths(dir, "default").root === preferredDef, "冲突数据以新位置为准");
 		assert(loadTeam(oldPaths).members.w1, "冲突时旧花名册不被改写");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -302,16 +317,18 @@ await check("路径：半迁移（旧默认团队 + 新命名团队）不吞旧�
 });
 
 // ---- 清除全部设定 ----
-await check("clear：新旧目录都删掉，别留下老 .steward/ 被回退逻辑读回来", () => {
+await check("clear：新旧 teams/default 目录都删掉，保留项目级 config.json 与其他命名团队", () => {
 	const { dir, paths } = freshProject("wipe");
-	// 造点内容，确认不是只删空目录。
+	// 造点内容，确认不是只删空目录；同时放入项目共享配置，clear 不得误删项目共享配置。
+	writeFileSync(paths.projectConfig, JSON.stringify({ maxTeamSize: 20 }));
 	writeFileSync(join(paths.root, "team.json"), JSON.stringify({ members: { w1: {} } }));
-	mkdirSync(join(dir, ".steward"), { recursive: true });
-	writeFileSync(join(dir, ".steward", "team.json"), "{}");
+	mkdirSync(join(dir, ".steward/teams/default"), { recursive: true });
+	writeFileSync(join(dir, ".steward/teams/default/team.json"), "{}");
 	const { removed } = wipeStewardState(dir);
 	assert(removed.length === 2, `应删两个位置，实际 ${removed.join(",")}`);
-	assert(!existsSync(paths.root), ".pi/steward 还在");
-	assert(!existsSync(join(dir, ".steward")), ".steward 还在");
+	assert(!existsSync(paths.root), ".pi/steward/teams/default 还在");
+	assert(!existsSync(join(dir, ".steward/teams/default")), ".steward/teams/default 还在");
+	assert(existsSync(paths.projectConfig), "clear 默认团队不得误删项目级 .pi/steward/config.json");
 	// 幂等：再删一次不报错、返回空。
 	assert(wipeStewardState(dir).removed.length === 0, "第二次应该没东西可删");
 	// 不许伤到代码/别的插件状态。
@@ -1311,9 +1328,9 @@ await check("多团队：三层配置继承（全局 → 项目 → 团队）与
 			"utf8",
 		);
 		const defPaths = stewardPaths(dir, "default");
-		mkdirSync(defPaths.root, { recursive: true });
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
 		writeFileSync(
-			defPaths.config,
+			defPaths.projectConfig,
 			JSON.stringify({ bossDelivery: "steer", roleModels: { worker: "p-worker", planner: false, manager: "" }, roleThinking: { worker: "medum", manager: null } }),
 			"utf8",
 		);
@@ -2100,7 +2117,7 @@ await check("ensureDirs：看板路径被目录占用时报明确路径与原因
 	try {
 		const paths = stewardPaths(dir);
 		const board = paths.board;
-		mkdirSync(join(dir, ".pi/steward/board.md"), { recursive: true });
+		mkdirSync(board, { recursive: true });
 		// 目录占位时 `existsSync` 判「已存在」，旧实现直接跳过创建，启动零告警、后续读写 EISDIR。
 		assert(existsSync(board), "目录占位时 existsSync 仍应为 true（旧实现因此静默跳过）");
 		const warnings = ensureDirs(paths);
@@ -2119,7 +2136,7 @@ await check("ensureDirs：看板路径是悬挂链接（POSIX）时报明确原�
 	try {
 		const paths = stewardPaths(dir);
 		const board = paths.board;
-		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		mkdirSync(paths.root, { recursive: true });
 		const missingTarget = join(dir, "no-such-board-target.md");
 		symlinkSync(missingTarget, board);
 		// POSIX 语义：悬挂链接本身存在（lstat 可见），但跟随链接的 existsSync/stat 报不存在——
@@ -2142,7 +2159,7 @@ await check("ensureDirs：看板是指向普通文件的有效旧链接时保持
 	try {
 		const paths = stewardPaths(dir);
 		const board = paths.board;
-		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		mkdirSync(paths.root, { recursive: true });
 		const real = join(dir, "real-board.md");
 		writeFileSync(real, "# 旧黑板\n", "utf8");
 		symlinkSync(real, board);
@@ -2203,7 +2220,7 @@ await check("readBoard／readDepartmentBoard：FIFO 占位在真实读入口不�
 	const dir = mkdtempSync(join(tmpdir(), "steward-board-fifo-"));
 	try {
 		const paths = stewardPaths(dir);
-		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		mkdirSync(paths.root, { recursive: true });
 		rmSync(paths.board, { force: true });
 		execFileSync("mkfifo", [paths.board]);
 		assert(lstatSync(paths.board).isFIFO(), "fixture 应为 FIFO 占位");

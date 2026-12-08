@@ -145,7 +145,7 @@ def capture(screen: str, check: bool = True) -> bool:
 
 def read_approval(cwd: str) -> dict:
     try:
-        with open(os.path.join(cwd, ".pi/steward/approval.json"), encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/steward/teams/default/approval.json"), encoding="utf-8") as fh:
             return json.load(fh)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
@@ -416,9 +416,9 @@ def extract_task_goal(task_text: str) -> str:
 
 
 def read_tasks(cwd: str) -> list[dict]:
-    """读 `.pi/steward/tasks.json`（v1/v2 都含 `taskId`/`target`/`text`）；不在就是空表。"""
+    """读 `.pi/steward/teams/default/tasks.json`（v1/v2 都含 `taskId`/`target`/`text`）；不在就是空表。"""
     try:
-        with open(os.path.join(cwd, ".pi/steward/tasks.json"), encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, json.JSONDecodeError):
         return []
@@ -637,10 +637,10 @@ def read_members(cwd: str) -> dict[str, dict]:
 
 
 def read_timeline(cwd: str) -> list[dict]:
-    """读 `.pi/steward/logs/timeline.jsonl`（兼容旧 `.pi/steward/timeline.jsonl`），拿派活的绝对时刻。"""
+    """读 `.pi/steward/teams/default/logs/timeline.jsonl`，拿派活的绝对时刻。"""
     for path in (
-        os.path.join(cwd, ".pi/steward/logs", "timeline.jsonl"),
-        os.path.join(cwd, ".pi/steward", "timeline.jsonl"),
+        os.path.join(cwd, ".pi/steward/teams/default/logs", "timeline.jsonl"),
+        os.path.join(cwd, ".pi/steward/teams/default", "timeline.jsonl"),
     ):
         if not os.path.exists(path):
             continue
@@ -923,7 +923,7 @@ def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[st
     task_id = assignment["taskId"]
 
     status_done = False
-    report = os.path.join(cwd, ".pi/steward/reports", f"{task_id}.md")
+    report = os.path.join(cwd, ".pi/steward/teams/default/reports", f"{task_id}.md")
     try:
         with open(report, encoding="utf-8") as fh:
             status_done = re.search(r"^- status: done$", fh.read(), re.MULTILINE) is not None
@@ -1180,7 +1180,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     task_id, done, delivered = first_task_result(cwd, entries)
     status_line = ""
     try:
-        with open(os.path.join(cwd, ".pi/steward/reports", f"{task_id}.md"), encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/steward/teams/default/reports", f"{task_id}.md"), encoding="utf-8") as fh:
             status_line = next((line.strip() for line in fh if line.startswith("- status:")), "")
     except (FileNotFoundError, OSError):
         status_line = ""
@@ -1265,7 +1265,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     routed = bool(notice and notice in said)
     if not routed and member:
         # 通知可能在两次抓屏之间消失，按派活原文和报告所属成员对账。
-        for report in (Path(cwd) / ".pi/steward/reports").glob("*.md"):
+        for report in (Path(cwd) / ".pi/steward/teams/default/reports").glob("*.md"):
             body, _, _ = report.read_text(encoding="utf-8").partition("\n## Result\n")
             if f"\n- member: {member}\n" in body and f"\n## Task\n\n{SWITCH_TASK}\n" in body:
                 routed = True
@@ -1366,8 +1366,8 @@ def selfcheck() -> int:
 
         # 2) 任务名取 boss 根任务（active 那条）的 goal，剥掉 files/context/… 尾巴；v1 账本同样可读。
         proj = os.path.join(work, "proj")
-        os.makedirs(os.path.join(proj, ".pi/steward"))
-        with open(os.path.join(proj, ".pi/steward/tasks.json"), "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.join(proj, ".pi/steward/teams/default"))
+        with open(os.path.join(proj, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
             json.dump(
                 {
                     "version": 2,
@@ -1390,7 +1390,7 @@ def selfcheck() -> int:
             boss_task_title(proj) == "修复 README 里的错字" and boss_root_titles(proj)[0] == "修复 README 里的错字",
             repr(boss_root_titles(proj)),
         )
-        with open(os.path.join(proj, ".pi/steward/tasks.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(proj, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
             json.dump({"tasks": [{"taskId": "t-v1", "target": "boss", "text": "v1 任务\n", "state": "active"}]}, fh)
         expect("v1 账本也能读出根任务", boss_task_title(proj) == "v1 任务", repr(boss_task_title(proj)))
 
@@ -1502,8 +1502,8 @@ def retention_checks(expect, work: str) -> None:
         os.makedirs(os.path.join(cwd, "pi-session-fixture"), exist_ok=True)
         with open(os.path.join(cwd, "pi-session-fixture", "session.jsonl"), "w", encoding="utf-8") as fh:
             fh.write("private session\n")
-        os.makedirs(os.path.join(cwd, ".pi/steward"), exist_ok=True)
-        with open(os.path.join(cwd, ".pi/steward/team.json"), "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.join(cwd, ".pi/steward/teams/default"), exist_ok=True)
+        with open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
             fh.write("{}\n")
         return {"screen_path": screen}
 
@@ -2080,8 +2080,8 @@ def driver_layer_checks(expect, work: str) -> None:
             '    for a in "$@"; do last="$a"; done\n'
             '    if [ "$last" = "Enter" ] && [ "${FAKE_IGNORE_ENTER:-0}" != "1" ]; then\n'
             '      cwd=$(cat "$state/cwd-path")\n'
-            "      sed -i 's/\"pending\"/\"approved\"/' \"$cwd/.pi/steward/approval.json\"\n"
-            "      printf '%s' '{\"members\":{\"小满\":{\"name\":\"小满\",\"codename\":\"小满\",\"role\":\"worker\",\"status\":\"idle\",\"hireRequestId\":\"hire-test\"}}}' > \"$cwd/.pi/steward/team.json\"\n"
+            "      sed -i 's/\"pending\"/\"approved\"/' \"$cwd/.pi/steward/teams/default/approval.json\"\n"
+            "      printf '%s' '{\"members\":{\"小满\":{\"name\":\"小满\",\"codename\":\"小满\",\"role\":\"worker\",\"status\":\"idle\",\"hireRequestId\":\"hire-test\"}}}' > \"$cwd/.pi/steward/teams/default/team.json\"\n"
             "    fi ;;\n"
             "  has-session) ;;\n"
             "esac\n"
@@ -2090,14 +2090,14 @@ def driver_layer_checks(expect, work: str) -> None:
     os.chmod(fake_tmux, 0o755)
 
     def reset() -> None:
-        os.makedirs(os.path.join(cwd, ".pi/steward"), exist_ok=True)
+        os.makedirs(os.path.join(cwd, ".pi/steward/teams/default"), exist_ok=True)
         with open(os.path.join(state, "cwd-path"), "w", encoding="utf-8") as fh:
             fh.write(cwd)
-        with open(os.path.join(cwd, ".pi/steward/approval.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/steward/teams/default/approval.json"), "w", encoding="utf-8") as fh:
             fh.write('{"id":"hire-test","status":"pending","members":[{"name":"小满"}]}')
-        with open(os.path.join(cwd, ".pi/steward/team.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
             fh.write('{"members":{}}')
-        with open(os.path.join(cwd, ".pi/steward/tasks.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
             fh.write('{"version":2,"tasks":[{"taskId":"t-root","target":"boss","text":"修错字\\n","state":"active"}]}')
 
     def run(ignore_enter: bool) -> tuple[dict, str]:
@@ -2122,7 +2122,7 @@ def driver_layer_checks(expect, work: str) -> None:
 
     snap, log = run(ignore_enter=False)
     approval = json.loads(snap.get("approval_saved", "{}"))
-    members = json.loads(open(os.path.join(cwd, ".pi/steward/team.json"), encoding="utf-8").read())["members"]
+    members = json.loads(open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), encoding="utf-8").read())["members"]
     expect(
         "驱动层：命中审批框后真发 Enter 并转入册终态",
         "approval" in snap

@@ -1,6 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import {
-	hasDedicatedTeamConfig,
 	resolveConfigScopePath,
 	type ConfigPatch,
 	type ConfigScope,
@@ -526,9 +525,9 @@ function fullConfigOf(partial: StewardCommandDeps["runtime"]["config"]): Steward
 
 export async function handleSettingsCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
-	const dedicatedTeam = hasDedicatedTeamConfig(runtime.paths);
-	const availableScopes: ConfigScope[] = dedicatedTeam ? ["team", "project", "global"] : ["project", "global"];
-	const defaultScope: ConfigScope = dedicatedTeam ? "team" : "project";
+	const isNamedTeam = (runtime.paths.teamName ?? DEFAULT_TEAM) !== DEFAULT_TEAM;
+	const availableScopes: ConfigScope[] = isNamedTeam ? ["team", "project", "global"] : ["project", "team", "global"];
+	const defaultScope: ConfigScope = isNamedTeam ? "team" : "project";
 
 	const applyHotPatch = (patch: ConfigPatch, scope: ConfigScope, label?: string): { ok: boolean; message: string } => {
 		if (typeof runtime.updateConfig !== "function") {
@@ -567,12 +566,7 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 			} else if (token === "--project" || token === "-p") {
 				scope = "project";
 			} else if (token === "--team" || token === "-t") {
-				if (!dedicatedTeam) {
-					ctx.ui.notify("当前处于默认团队（default），--team 等价于项目配置 .pi/steward/config.json", "info");
-					scope = "project";
-				} else {
-					scope = "team";
-				}
+				scope = "team";
 			} else {
 				positional.push(token);
 			}

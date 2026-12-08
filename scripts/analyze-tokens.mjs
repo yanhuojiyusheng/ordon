@@ -3,7 +3,7 @@
  * pi-steward 回合级 Token 消耗分析脚本（纯 Node ESM，零构建依赖）。
  *
  * 用法：
- *   pnpm analyze:tokens                                  # 分析当前团队 .pi/steward[/teams/<name>]/logs/token-trace.jsonl(.1)
+ *   pnpm analyze:tokens                                  # 分析当前团队 .pi/steward/teams/<name>/logs/token-trace.jsonl(.1)（默认 teams/default）
  *   pnpm analyze:tokens -- --team <name>                 # 指定命名团队（默认读 PI_STEWARD_TEAM / active-team / default）
  *   pnpm analyze:tokens -- --cwd /path/to/repo           # 指定项目目录
  *   pnpm analyze:tokens -- --file /path/to/trace.jsonl   # 指定追踪文件（自动合并同名 .1 轮转文件）
@@ -357,12 +357,12 @@ function resolveTeamRoot(cwd, teamOpt, env = process.env) {
 	const next = join(cwd, ".pi", "steward");
 	const legacy = join(cwd, ".steward");
 	const hasNext =
-		existsSync(join(next, "team.json")) || existsSync(join(next, "teams")) || existsSync(join(next, "active-team"));
+		existsSync(join(next, "teams")) || existsSync(join(next, "active-team")) || existsSync(join(next, "config.json"));
 	const projectBase = !existsSync(next)
 		? existsSync(legacy)
 			? legacy
 			: next
-		: !hasNext && existsSync(join(legacy, "team.json"))
+		: !hasNext && existsSync(join(legacy, "teams"))
 			? legacy
 			: next;
 	let team = (teamOpt ?? env.PI_STEWARD_TEAM ?? "").trim();
@@ -379,7 +379,12 @@ function resolveTeamRoot(cwd, teamOpt, env = process.env) {
 			}
 		}
 	}
-	return !team || team === "default" ? projectBase : join(projectBase, "teams", team);
+	const resolved = team || "default";
+	const nextDir = join(next, "teams", resolved);
+	const legacyDir = join(legacy, "teams", resolved);
+	if (existsSync(join(nextDir, "team.json")) || existsSync(nextDir)) return nextDir;
+	if (existsSync(legacyDir)) return legacyDir;
+	return join(projectBase, "teams", resolved);
 }
 
 function resolveDefaultTraceFile(cwd, teamOpt, env = process.env) {

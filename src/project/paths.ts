@@ -14,9 +14,9 @@ export const STEWARD_DIR = ".pi/steward";
 /** 兼容旧位置：老项目里已经有 `.steward/`，读的时候先看新位置、再看老位置。 */
 export const LEGACY_STEWARD_DIR = ".steward";
 export const STEWARD_LOCK_DIR = ".pi/steward-locks";
-/** 默认团队名（沿用项目根 `.pi/steward/`，老项目零迁移）。 */
+/** 默认团队名（未取名时统一存放在 `.pi/steward/teams/default/`）。 */
 export const DEFAULT_TEAM = "default";
-/** 命名团队根目录名（`.pi/steward/teams/<name>/`）。 */
+/** 团队根目录名（所有团队统一存放在 `.pi/steward/teams/<name>/`，默认团队为 `teams/default/`）。 */
 export const TEAMS_DIR = "teams";
 /** 项目默认激活团队指针文件名（`.pi/steward/active-team`）。 */
 export const ACTIVE_TEAM_FILE = "active-team";
@@ -64,11 +64,11 @@ export function globalConfigPath(): string | undefined {
 export interface StewardPaths {
 	/** 项目目录，供花名册记录项目根。 */
 	projectRoot: string;
-	/** 当前团队名（默认 `"default"`，命名团队对应 `.pi/steward/teams/<name>/`）。 */
+	/** 当前团队名（默认 `"default"`，对应 `.pi/steward/teams/<name>/`）。 */
 	teamName: string;
-	/** 状态目录根（默认团队在 `.pi/steward`，命名团队在 `.pi/steward/teams/<name>`）。 */
+	/** 状态目录根（所有团队统一在 `.pi/steward/teams/<name>`，默认团队在 `.pi/steward/teams/default`）。 */
 	root: string;
-	/** 跨进程锁文件，清除状态时保留（命名团队按子目录隔离）。 */
+	/** 跨进程锁文件，清除状态时保留（所有团队统一按 `.pi/steward-locks/teams/<name>` 隔离）。 */
 	locks: string;
 	/** 项目共享配置文件（`.pi/steward/config.json`，供三层配置继承）。 */
 	projectConfig: string;
@@ -117,50 +117,46 @@ export interface StewardPaths {
 }
 
 /**
- * 项目级 steward 根目录（不含具体团队子目录），承载 `teams/`、`active-team`、项目配置这些**项目级**文件。
- * 新位置优先；新目录尚无项目级记录（`teams/`、`active-team`、默认团队花名册）而旧目录有花名册时，继续读旧目录。
- *
- * 注意：默认团队自己的状态根不看这里，见 [`defaultTeamRoot`]。
+ * 项目级 steward 根目录（不含具体团队子目录），承载 `teams/`、`active-team`、项目配置 `config.json` 这些**项目级**文件。
+ * 新位置 `.pi/steward` 优先；新位置尚无项目级状态而旧位置 `.steward/teams/` 已存在时，继续读旧目录。
  */
 export function projectStewardRoot(root: string): string {
 	const next = join(root, STEWARD_DIR);
 	const legacy = join(root, LEGACY_STEWARD_DIR);
 	if (!existsSync(next)) return existsSync(legacy) ? legacy : next;
 	const hasNextState =
-		existsSync(join(next, "team.json")) ||
 		existsSync(join(next, TEAMS_DIR)) ||
-		existsSync(join(next, ACTIVE_TEAM_FILE));
-	return !hasNextState && existsSync(join(legacy, "team.json")) ? legacy : next;
+		existsSync(join(next, ACTIVE_TEAM_FILE)) ||
+		existsSync(join(next, "config.json"));
+	return !hasNextState && existsSync(join(legacy, TEAMS_DIR)) ? legacy : next;
 }
 
 /**
- * 默认团队 `default` 的状态目录根（花名册、任务账本、日志等整组在这里，不拆开）。
- *
- * 判断“默认团队已迁到新位置”只认新位置**自己有** `team.json`：`teams/`、`active-team` 只是项目级
- * 局部就绪（比如先建了命名团队），旧 `.steward/team.json` 仍有花名册时要继续读旧目录，
- * 否则重启会把默认团队读成空团队、账本也整组改指新路径。
- * 新位置有花名册时一律以新位置为准（新旧各一份视为已完成迁移），旧文件原样保留不读不删。
+ * 查找指定团队（含 `default`）已存在的团队状态目录：新位置 `.pi/steward/teams/<name>` 优先，旧位置 `.steward/teams/<name>` 兜底。
+ * 若新位置 `teams/default` 仅为空壳（无 `team.json`）且旧位置 `teams/default/team.json` 存在，优先读旧位置。
+ */
+function existingTeamDir(root: string, teamName: string): string | undefined {
+	const nextDir = join(root, STEWARD_DIR, TEAMS_DIR, teamName);
+	const legacyDir = join(root, LEGACY_STEWARD_DIR, TEAMS_DIR, teamName);
+	if (teamName === DEFAULT_TEAM) {
+		if (existsSync(join(nextDir, "team.json"))) return nextDir;
+		if (existsSync(join(legacyDir, "team.json"))) return legacyDir;
+	}
+	if (existsSync(nextDir)) return nextDir;
+	if (existsSync(legacyDir)) return legacyDir;
+	return undefined;
+}
+
+/**
+ * 默认团队 `default` 的状态目录根：统一落在 `.pi/steward/teams/default`（不再平铺在 `.pi/steward/` 根下）。
  */
 export function defaultTeamRoot(root: string): string {
-	const next = join(root, STEWARD_DIR);
-	const legacy = join(root, LEGACY_STEWARD_DIR);
-	if (!existsSync(next)) return existsSync(legacy) ? legacy : next;
-	if (existsSync(join(next, "team.json"))) return next;
-	return existsSync(join(legacy, "team.json")) ? legacy : next;
+	return existingTeamDir(root, DEFAULT_TEAM) ?? join(projectStewardRoot(root), TEAMS_DIR, DEFAULT_TEAM);
 }
 
-/**
- * 命名团队目录：新位置优先，新位置没有再看旧位置。
- *
- * 旧版命名团队建在 `.steward/teams/<name>`（当时新位置还不存在）；新位置后来局部出现时，
- * 这些团队不能凭空消失。两处同名时以新位置为准，旧数据不读不删。
- */
+/** 命名团队已存在目录查找（新位置优先、旧位置兜底）。 */
 function namedTeamDir(root: string, teamName: string): string | undefined {
-	for (const base of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
-		const dir = join(base, TEAMS_DIR, teamName);
-		if (existsSync(dir)) return dir;
-	}
-	return undefined;
+	return existingTeamDir(root, teamName);
 }
 
 /** 项目默认激活团队指针文件路径（`.pi/steward/active-team`）。 */
@@ -247,24 +243,19 @@ export function createTeamDir(root: string, teamName: string): StewardPaths {
 }
 
 /**
- * 当前团队的状态目录根。
- * 默认团队见 [`defaultTeamRoot`]（以新位置自己的 `team.json` 为迁移证据）；命名团队目录新位置优先、旧位置兜底。
+ * 当前团队的状态目录根（所有团队统一在 `.pi/steward/teams/<name>`，默认团队为 `.pi/steward/teams/default`）。
  */
 export function stewardRoot(root: string, teamName?: string): string {
 	const resolved = resolveTeamName(root, teamName);
-	if (resolved === DEFAULT_TEAM) return defaultTeamRoot(root);
-	return namedTeamDir(root, resolved) ?? join(projectStewardRoot(root), TEAMS_DIR, resolved);
+	return existingTeamDir(root, resolved) ?? join(projectStewardRoot(root), TEAMS_DIR, resolved);
 }
 
 /** 由项目根目录（及可选团队名）推导出状态目录的完整布局。 */
 export function stewardPaths(root: string, teamName?: string): StewardPaths {
 	const resolved = resolveTeamName(root, teamName);
 	const projectBase = projectStewardRoot(root);
-	const base = resolved === DEFAULT_TEAM ? defaultTeamRoot(root) : (namedTeamDir(root, resolved) ?? join(projectBase, TEAMS_DIR, resolved));
-	const locks =
-		resolved === DEFAULT_TEAM
-			? join(root, STEWARD_LOCK_DIR)
-			: join(root, STEWARD_LOCK_DIR, TEAMS_DIR, resolved);
+	const base = existingTeamDir(root, resolved) ?? join(projectBase, TEAMS_DIR, resolved);
+	const locks = join(root, STEWARD_LOCK_DIR, TEAMS_DIR, resolved);
 	return {
 		projectRoot: root,
 		teamName: resolved,
@@ -298,9 +289,6 @@ export function stewardPaths(root: string, teamName?: string): StewardPaths {
 /** 返回指定团队对应的新旧状态根目录列表（供 worktree 扫描与清理复用）。 */
 export function teamStateDirs(root: string, teamName?: string): string[] {
 	const resolved = resolveTeamName(root, teamName);
-	if (resolved === DEFAULT_TEAM) {
-		return [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)];
-	}
 	return [join(root, STEWARD_DIR, TEAMS_DIR, resolved), join(root, LEGACY_STEWARD_DIR, TEAMS_DIR, resolved)];
 }
 
@@ -343,22 +331,11 @@ export function worktreeArtifacts(root: string, teamName?: string): string[] {
 	return artifacts;
 }
 
-function hasOtherNamedTeams(dir: string): boolean {
-	const teamsDir = join(dir, TEAMS_DIR);
-	if (!existsSync(teamsDir)) return false;
-	try {
-		return readdirSync(teamsDir).length > 0;
-	} catch {
-		return false;
-	}
-}
-
 /**
- * 清空指定团队（默认当前团队）的 steward 状态与日志，绝不误删其他团队数据。
+ * 清空指定团队（默认当前团队）的 steward 状态与日志，绝不误删项目级配置或其他团队数据。
  *
  * - 默认团队 `default`：
- *   - 若无其他命名团队：沿用原有行为，删除整个 `.pi/steward/`（及 `.steward/`）；
- *   - 若存在其他命名团队：仅清理根目录内属于 `default` 的文件/子目录，保留 `teams/` 与 `active-team`。
+ *   - 清理 `.pi/steward/teams/default/`（及旧 `.steward/teams/default/`），保留项目级 `config.json`、`active-team` 与其他命名团队；
  * - 命名团队 `<name>`：
  *   - 清空 `.pi/steward/teams/<name>/` 内全部文件与日志（保留空团队目录以便继续使用）。
  */
@@ -369,34 +346,16 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`存在待处理的 worktree，请先验收或丢弃：\n${worktrees.join("\n")}`);
 		const removed: string[] = [];
-		if (resolved !== DEFAULT_TEAM) {
-			for (const dir of teamStateDirs(root, resolved)) {
-				if (!existsSync(dir)) continue;
-				if (dir === paths.root) {
-					for (const entry of readdirSync(dir)) {
-						rmSync(join(dir, entry), { recursive: true, force: true });
-					}
-				} else {
-					rmSync(dir, { recursive: true, force: true });
-				}
-				removed.push(dir);
-			}
-			return { removed };
-		}
-		for (const dir of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+		for (const dir of teamStateDirs(root, resolved)) {
 			if (!existsSync(dir)) continue;
-			if (hasOtherNamedTeams(dir)) {
-				let cleanedAny = false;
+			if (resolved !== DEFAULT_TEAM && dir === paths.root) {
 				for (const entry of readdirSync(dir)) {
-					if (entry === TEAMS_DIR || entry === ACTIVE_TEAM_FILE) continue;
 					rmSync(join(dir, entry), { recursive: true, force: true });
-					cleanedAny = true;
 				}
-				if (cleanedAny) removed.push(dir);
 			} else {
 				rmSync(dir, { recursive: true, force: true });
-				removed.push(dir);
 			}
+			removed.push(dir);
 		}
 		return { removed };
 	});

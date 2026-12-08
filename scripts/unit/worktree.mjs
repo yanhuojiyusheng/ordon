@@ -1372,7 +1372,7 @@ await check("worktree：超龄占位按 /proc 复核 PID 复用，真长期持�
 
 await check("worktree：prune 遇 EACCES 占位跳过、目录残骸照常回收，都不中断整轮（R-24）", async () => {
 	const dir = freshRepo("wt-prune-unreadable");
-	const worktrees = join(dir, ".pi/steward/worktrees");
+	const worktrees = join(dir, ".pi/steward/teams/default/worktrees");
 	const denied = join(worktrees, "t-denied.claim");
 	try {
 		mkdirSync(worktrees, { recursive: true });

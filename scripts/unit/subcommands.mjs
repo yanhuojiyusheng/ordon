@@ -2755,7 +2755,7 @@ await check("/steward settings：支持运行时原地热生效、CLI 快速读�
 			);
 			assert(r1.dirtyMembers === 1 && dirtyMarked.includes("w1"), `压缩配置变更应标脏在岗成员：${JSON.stringify({ r1, dirtyMarked })}`);
 			assert(poolUpdates.at(-1)?.memberCompaction?.bili === false, "RackPool 应实时同步最新 memberCompaction");
-			const diskCfg = JSON.parse(readFileSync(paths.config, "utf8"));
+			const diskCfg = JSON.parse(readFileSync(paths.projectConfig, "utf8"));
 			assert(diskCfg.memberCompaction.bili === false && diskCfg.memberCompaction.maxTokens === null, `项目 config.json 应落盘 null 哨兵清除全局值：${JSON.stringify(diskCfg)}`);
 
 			// 2) 通过 runStewardCommand 执行 `/steward setting set ...` 与 `--plain`

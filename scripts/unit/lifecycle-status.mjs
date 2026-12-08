@@ -469,7 +469,7 @@ await check("超时现场：abort 前抓拍卡住的工具与脱敏命令，失�
 				receipt1.includes("超时现场：卡在 bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"),
 			`失败回执必须带上超时现场：${receipt1}`,
 		);
-		const report1 = readFileSync(join(dir, ".pi/steward/reports", `${t1.taskId}.md`), "utf8");
+		const report1 = readFileSync(join(runtime.paths.reports, `${t1.taskId}.md`), "utf8");
 		assert(
 			report1.includes("error: no settle (idle 900s)") &&
 				report1.includes("超时现场：卡在 bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"),

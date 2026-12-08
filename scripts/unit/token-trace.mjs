@@ -788,7 +788,7 @@ await check(
 	async () => {
 		const { dir, paths } = freshProject("trace-rotate-race");
 		rmSync(dir, { recursive: true, force: true });
-		mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+		mkdirSync(paths.logs, { recursive: true });
 		const seed = [1, 2, 3].map((ts) => JSON.stringify(traceRecord(ts))).join("\n");
 		writeFileSync(paths.tokenTrace, `${seed}\n`, "utf8");
 		assert(statSync(paths.tokenTrace).size >= TRACE_MAX_BYTES, "前置：种子文件须已超过轮转阈值");
@@ -828,7 +828,7 @@ await check(
 	async () => {
 		const { dir, paths } = freshProject("trace-read-race");
 		rmSync(dir, { recursive: true, force: true });
-		mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+		mkdirSync(paths.logs, { recursive: true });
 		// 合法快照只有轮转前 [1,2,3] 与轮转后 [2,3,4]；拼接会得到缺记录的 [1,4]。
 		writeFileSync(`${paths.tokenTrace}.1`, `${JSON.stringify(traceRecord(1))}\n`, "utf8");
 		writeFileSync(

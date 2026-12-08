@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentFile, DEFAULT_TEAM, projectStewardRoot, type StewardPaths } from "../project/paths.js";
+import { agentFile, projectStewardRoot, type StewardPaths } from "../project/paths.js";
 import { departmentOf, membersOf } from "../team/department.js";
 import type { Team } from "../team/types.js";
 import { readPromptTemplate } from "./template.js";
@@ -36,7 +36,7 @@ function readBossCustomPrompt(paths?: StewardPaths): string | undefined {
 	if (!paths) return undefined;
 	const teamCustom = readCustomPromptFile(agentFile(paths, "boss"));
 	if (teamCustom) return teamCustom;
-	if (paths.teamName && paths.teamName !== DEFAULT_TEAM && paths.projectRoot) {
+	if (paths.projectRoot) {
 		return readCustomPromptFile(join(projectStewardRoot(paths.projectRoot), "agents", "boss.md"));
 	}
 	return undefined;
