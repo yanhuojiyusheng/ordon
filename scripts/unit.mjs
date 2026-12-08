@@ -41,7 +41,7 @@ const SENTINEL_SUFFIX = "__\x1e\n";
 
 // Rack 子进程会向成员进程注入 `PI_STEWARD_IN_RACK=1` 防止扩展递归加载；
 // 成员在 worktree / 主仓运行 `pnpm unit` 时若继承该变量，扩展入口会直接早退导致全量钩子单测假红。
-// 统一在单测入口清理；专门验证防递归的用例（如 rack-routing.mjs）会自行局部设值并在 finally 恢复。
+// 统一在单测入口清理；专门验证防递归的用例会自行局部设值并在 finally 恢复。
 delete process.env.PI_STEWARD_IN_RACK;
 
 // LPT 调度权重（基于实测秒数 × 10）：让耗时最长的功能域先占 worker，压低整体木桶短板。
@@ -50,7 +50,6 @@ const SUITE_WEIGHTS = {
 	"subcommands.mjs": 180,
 	"task-model.mjs": 125,
 	"task-ledger-persist.mjs": 75,
-	"rack-routing.mjs": 63,
 	"view.mjs": 41,
 	"receipt-and-handover.mjs": 35,
 	"project-state.mjs": 33,
@@ -275,7 +274,6 @@ const suites = [
 	"task-ledger-persist.mjs",
 	"task-model.mjs",
 	"crash-log.mjs",
-	"rack-routing.mjs",
 	"fire-identity.mjs",
 	"view.mjs",
 	"process-tree.mjs",
