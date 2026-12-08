@@ -26,7 +26,7 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 		label: "Dept",
 		exposure: "model-only",
 		description:
-			"部门主管专用的子部门组织调整工具：在本部门下建直属子部门（create，受最大层级上限约束）、在本部门与直属子部门间调动成员（move）、任免直属子部门部长（lead）、解散空壳直属子部门（dissolve）。调整后自动刷新受影响成员的编制与汇报链并静默通知。",
+			"部门主管专用的子部门组织调整工具：在本部门下建直属子部门（create，受最大层级上限约束）、在本部门与直属子部门间调动成员（move）、任免直属子部门部长（lead）、解散空壳直属子部门（dissolve）。调整后自动刷新受影响成员的编制与汇报链并静默通知；建子部门或调入子部门时，你派给调入成员的未结单工单会自动移交子部长收口。",
 		promptSnippet: "建直属子部门、调动成员、任免子部长或解散空壳子部门（create/move/lead/dissolve）。",
 		parameters,
 		async execute(_id, params) {

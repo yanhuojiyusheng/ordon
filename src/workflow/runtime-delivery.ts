@@ -1092,9 +1092,15 @@ export class DeliveryController {
 		if (event.action === "list") {
 			const own = this.host.worktreeList().filter((record) => {
 				const wtDept = this.host.resolveWorktreeDepartment(record);
-				return Boolean(
-					wtDept && (isSameOrDirectChildDepartment(team, wtDept, dept) || actingSuperiorOfDepartment(team, wtDept) === actor.name),
-				);
+				if (wtDept && (isSameOrDirectChildDepartment(team, wtDept, dept) || actingSuperiorOfDepartment(team, wtDept) === actor.name)) {
+					return true;
+				}
+				// 建部/调动移交到本部长名下的历史任务 worktree（原基线在根仓或父部门）：允许在 list 中可见并只读 show。
+				if (!isDepartmentWorktree(record)) {
+					const taskRec = this.host.assignedTasks.get(record.taskId);
+					if (taskRec && taskRec.assigner === actor.name) return true;
+				}
+				return false;
 			});
 			if (own.length === 0) {
 				return { ok: true, text: `你所在的「${dept}」部门及直属子部门当前没有隔离中的 worktree。`, details: { count: 0 } };
@@ -1139,7 +1145,11 @@ export class DeliveryController {
 			action: "worktree",
 			department: wtDept,
 		});
-		if (!targetVerdict.ok) {
+		const transferredAssignedTask = Boolean(
+			!isDepartmentWorktree(record) && this.host.assignedTasks.get(record.taskId)?.assigner === actor.name,
+		);
+		// 对移交到本部长验收的历史工单工作树：放行只读 show（便于验收 diff），并让 merge 走下方基线校验给出明确提示；drop 仍严守部门边界。
+		if (!targetVerdict.ok && !(transferredAssignedTask && (event.action === "show" || event.action === "merge"))) {
 			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 		}
 		if (event.action === "show") {

@@ -40,7 +40,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Dept",
 		exposure: "model-only",
 		description:
-			"组织架构调整工具：按职能建部门/子部门（create）、调配成员归属（move）、更换或补任部长（lead）、解散空壳部门（dissolve）。调整后自动重绑受影响成员的角色与编制块，不打断在途任务。",
+			"组织架构调整工具：按职能建部门/子部门（create）、调配成员归属（move）、更换或补任部长（lead）、解散空壳部门（dissolve）。调整后自动重绑受影响成员的角色与编制块，不打断在途任务；建部或调入有部长部门时，你派给调入成员的未结单工单会自动移交该部长收口。",
 		promptSnippet: "按职能建部、调动成员、更换部长或解散空壳部门（create/move/lead/dissolve）。",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {

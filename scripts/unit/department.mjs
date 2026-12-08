@@ -2402,3 +2402,283 @@ await check("部门解散：部门看板不可读时不得将告警文本存入�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("建部与调入工单过户：Boss/部长建部与 move 均自动移交调入成员未结单工单给目标部长收口", async () => {
+	const { readHandover, loadHandover } = await load("workflow/handover.js");
+	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+	const { dir, paths } = freshProject("dept-create-transfer-tasks");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "阿诚", role: "worker" },
+		{ name: "w1", codename: "阿宁", role: "worker" },
+		{ name: "w2", codename: "阿澄", role: "worker" },
+		{ name: "m2", codename: "阿明", role: "worker" },
+		{ name: "w3", codename: "阿飞", role: "worker" },
+		{ name: "q1", codename: "阿岚", role: "worker" },
+		{ name: "w4", codename: "阿光", role: "worker" },
+	]);
+	saveTeam(paths, team);
+
+	const bossDeliveries = [];
+	const notices = new Map();
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => bossDeliveries.push(text) });
+	rt.start();
+	const recordSay = async (name, text) => {
+		const list = notices.get(name) ?? [];
+		list.push(text);
+		notices.set(name, list);
+	};
+	rt.pool.say = recordSay;
+	rt.pool.insert = async (name, text) => {
+		await recordSay(name, text);
+		return "";
+	};
+	rt.pool.setContext = async () => {};
+	rt.pool.rebind = async () => {};
+	try {
+		// 1) 预置多条未结单工单：
+		//    - t-m1-own: boss -> m1 (新部长本人名下工单，绝不过户给自己)
+		//    - t-w1-act: boss -> w1 (active，含内存 pending + waitBarrier + 用量桶，应过户给 m1)
+		//    - t-w2-rev: boss -> w2 (pending_review，应过户给 m1 并带待验收提示)
+		//    - t-w1-usr: user -> w1 (/steward focus 用户直派，不得劫持)
+		//    - t-w4-move: boss -> w4 (稍后测试两步 create + move 过户给 q1)
+		const now = Date.now();
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-m1-own", {
+				taskId: "t-m1-own",
+				target: "m1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "m1 自己的任务",
+				state: "active",
+				reportPath: `${paths.reports}/t-m1-own.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-w1-act", {
+				taskId: "t-w1-act",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "w1 进行中的任务",
+				state: "active",
+				reportPath: `${paths.reports}/t-w1-act.md`,
+				createdAt: now,
+				generation: 1,
+				run: { sender: "boss", generation: 1, acceptedAt: now },
+			});
+			tasks.set("t-w2-rev", {
+				taskId: "t-w2-rev",
+				target: "w2",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "w2 待验收的任务",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-w2-rev.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-w1-usr", {
+				taskId: "t-w1-usr",
+				target: "w1",
+				assigner: "user",
+				assignerLabel: "你",
+				text: "用户直派任务",
+				state: "active",
+				reportPath: `${paths.reports}/t-w1-usr.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-w4-move", {
+				taskId: "t-w4-move",
+				target: "w4",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "w4 待两步移交的任务",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-w4-move.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			markDirty();
+		}, { strict: true });
+		rt.pending.set("t-w1-act", {
+			taskId: "t-w1-act",
+			target: "w1",
+			text: "w1 进行中的任务",
+			reportPath: `${paths.reports}/t-w1-act.md`,
+			assigner: "boss",
+			sender: "boss",
+			generation: 1,
+			acceptedAt: now,
+			cancellation: new AbortController(),
+		});
+		// 模拟 Boss 正挂着等待 t-w1-act 的汇聚屏障，以及 w1/m1 在途用量桶
+		rt.waitBarriers.arm("boss", ["t-w1-act"]);
+		const zeroSnap = { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
+		rt.usageTracker.activatePrimary("t-m1-own", { member: "m1", generation: 1, role: "worker", department: "", worktree: false, startedAt: now }, zeroSnap);
+		rt.usageTracker.activatePrimary("t-w1-act", { member: "w1", generation: 1, role: "worker", department: "", worktree: false, startedAt: now }, zeroSnap);
+
+		const created = await rt.createDepartment("研发部", "m1", { members: ["w1", "w2", "m2", "w3"] });
+		assert(created.ok, `Boss 建部应成功：${created.message}`);
+		assert(
+			created.message.includes("t-w1-act") && created.message.includes("t-w2-rev"),
+			`建部回执应列出移交工单：${created.message}`,
+		);
+		assert(!created.message.includes("t-m1-own") && !created.message.includes("t-w1-usr"), `不应误移交部长自单或用户直派单：${created.message}`);
+
+		// 核对账本与内存 pending
+		assert(rt.assignedTasks.get("t-m1-own")?.assigner === "boss", "新部长本人名下旧单仍由 boss 验收");
+		assert(rt.assignedTasks.get("t-w1-usr")?.assigner === "user", "用户直派工单不被劫持");
+		assert(
+			rt.assignedTasks.get("t-w1-act")?.assigner === "m1" && rt.assignedTasks.get("t-w1-act")?.assignerDepartment === "研发部",
+			`t-w1-act 应过户给 m1/研发部：${JSON.stringify(rt.assignedTasks.get("t-w1-act"))}`,
+		);
+		assert(
+			rt.assignedTasks.get("t-w1-act")?.run?.sender === "阿诚",
+			`t-w1-act run.sender 应同步为新部长代号：${JSON.stringify(rt.assignedTasks.get("t-w1-act")?.run)}`,
+		);
+		assert(
+			rt.pending.get("t-w1-act")?.assigner === "m1" && rt.pending.get("t-w1-act")?.assignerDepartment === "研发部",
+			`内存 pending 应同步重绑到 m1/研发部：${JSON.stringify(rt.pending.get("t-w1-act"))}`,
+		);
+		assert(
+			rt.assignedTasks.get("t-w2-rev")?.assigner === "m1" && rt.assignedTasks.get("t-w2-rev")?.assignerDepartment === "研发部",
+			`t-w2-rev 应过户给 m1/研发部`,
+		);
+		assert(!rt.waitBarriers.has("boss"), "t-w1-act 移交后，boss 等待该单的屏障应自动结算不再死等");
+
+		// 核对用量桶部门迁移（Bug A）
+		const settledM1 = rt.usageTracker.consumeTask("m1", 1, "t-m1-own", zeroSnap);
+		const settledW1 = rt.usageTracker.consumeTask("w1", 1, "t-w1-act", zeroSnap);
+		assert(settledM1?.meta.department === "研发部", `新部长用量桶应迁移到研发部：${JSON.stringify(settledM1)}`);
+		assert(settledW1?.meta.department === "研发部", `调入成员用量桶应迁移到研发部：${JSON.stringify(settledW1)}`);
+
+		// 核对通知文案：m1 收到移交工单（含待验收标记），w1 收到汇报对象变更通知
+		const m1Notices = (notices.get("m1") ?? []).join("\n");
+		const w1Notices = (notices.get("w1") ?? []).join("\n");
+		assert(
+			m1Notices.includes("t-w1-act") && m1Notices.includes("t-w2-rev(待验收)"),
+			`新部长通知应列出接管的工单与待验收状态：${m1Notices}`,
+		);
+		assert(w1Notices.includes("t-w1-act") && w1Notices.includes("阿诚"), `调入成员通知应提示原工单改向新部长汇报：${w1Notices}`);
+
+		// 核对新部长 m1 可查看并结单已移交工单，且 w1 交卷回执路由到 m1 而非 boss
+		const m1View = readMemberTasksFromDisk(paths.root, "m1", "manager", "t-w2-rev");
+		assert(m1View.includes("[TASK t-w2-rev]") && m1View.includes("负责人：w2"), `新部长应能 get_task 查看移交单：${m1View}`);
+		const finishByNewMgr = await rt.finishTask("m1", "t-w2-rev", { outcome: "done", summary: "新部长验收通过" });
+		assert(finishByNewMgr.ok, `新部长应可直接 finish_task 结单移交单：${finishByNewMgr.message}`);
+
+		const bossCountBeforeReport = bossDeliveries.length;
+		const m1NoticeBeforeReport = (notices.get("m1") ?? []).length;
+		rt.delivery.deliverReport(rt.team.members.w1, { kind: "done", taskId: "t-w1-act", text: "w1 完工交卷" });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert(bossDeliveries.length === bossCountBeforeReport, `移交后 w1 交卷不应再回给 boss：${JSON.stringify(bossDeliveries)}`);
+		const m1AfterReport = (notices.get("m1") ?? []).slice(m1NoticeBeforeReport).join("\n");
+		assert(m1AfterReport.includes("t-w1-act") && m1AfterReport.includes("w1 完工交卷"), `w1 交卷应路由给新部长 m1：${m1AfterReport}`);
+
+		// 2) 一级部长 m1 建子部门「前端组」（部长 m2，调入 w3），m1 派给 w3 的工单应过户给 m2，m2 自己的工单仍归 m1
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-m2-own", {
+				taskId: "t-m2-own",
+				target: "m2",
+				assigner: "m1",
+				assignerLabel: "阿诚",
+				assignerDepartment: "研发部",
+				assignerGeneration: 1,
+				text: "m2 自己的一级部门任务",
+				state: "active",
+				reportPath: `${paths.reports}/t-m2-own.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-w3-sub", {
+				taskId: "t-w3-sub",
+				target: "w3",
+				assigner: "m1",
+				assignerLabel: "阿诚",
+				assignerDepartment: "研发部",
+				assignerGeneration: 1,
+				text: "w3 一级部门任务",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-w3-sub.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			markDirty();
+		}, { strict: true });
+
+		const subCreated = await rt.createDepartment("前端组", "m2", { parent: "研发部", members: ["w3"], actor: "m1" });
+		assert(subCreated.ok, `一级部长建子部门应成功：${subCreated.message}`);
+		assert(rt.assignedTasks.get("t-m2-own")?.assigner === "m1", "子部长本人名下旧单仍由一级部长验收");
+		assert(
+			rt.assignedTasks.get("t-w3-sub")?.assigner === "m2" && rt.assignedTasks.get("t-w3-sub")?.assignerDepartment === "前端组",
+			`w3 工单应过户给子部长 m2/前端组：${JSON.stringify(rt.assignedTasks.get("t-w3-sub"))}`,
+		);
+		const finishBySubMgr = await rt.finishTask("m2", "t-w3-sub", { outcome: "done", summary: "子部长验收通过" });
+		assert(finishBySubMgr.ok, `子部长应可直接结单移交单：${finishBySubMgr.message}`);
+
+		// 3) 两步建部（先 create 无 members，再 move）也应将 Boss 派给 w4 的工单过户给 q1
+		const qaCreated = await rt.createDepartment("质量部", "q1");
+		assert(qaCreated.ok, `建质量部应成功：${qaCreated.message}`);
+		const q1NoticeBeforeMove = (notices.get("q1") ?? []).length;
+		const movedW4 = await rt.moveMembers("质量部", ["w4"]);
+		assert(movedW4.ok && movedW4.message.includes("t-w4-move"), `move 调入后应移交工单给目标部长：${movedW4.message}`);
+		assert(
+			rt.assignedTasks.get("t-w4-move")?.assigner === "q1" && rt.assignedTasks.get("t-w4-move")?.assignerDepartment === "质量部",
+			`t-w4-move 应过户给 q1/质量部`,
+		);
+		const q1MoveNotice = (notices.get("q1") ?? []).slice(q1NoticeBeforeMove).join("\n");
+		assert(q1MoveNotice.includes("t-w4-move(待验收)"), `目标部长 q1 应收到移交工单通知：${q1MoveNotice}`);
+		assert((await rt.finishTask("q1", "t-w4-move", { outcome: "done" })).ok, "q1 应能结单 t-w4-move");
+
+		// 4) 抽走原部门部长建新部（Bug B）：旧部门交接簿应登记空缺且排空旧部门缓冲；随原部长同迁下属的原单更新 assignerDepartment
+		rt.followUpBatcher.enqueue("q1", {
+			kind: "receipt",
+			from: "qa-legacy",
+			department: "质量部",
+			taskId: "t-qa-leftover",
+			text: "质量部旧回执",
+		});
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-q1-follow", {
+				taskId: "t-q1-follow",
+				target: "w4",
+				assigner: "q1",
+				assignerLabel: "阿岚",
+				assignerDepartment: "质量部",
+				assignerGeneration: 1,
+				text: "随 q1 一并迁入新部的工单",
+				state: "active",
+				reportPath: `${paths.reports}/t-q1-follow.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			markDirty();
+		}, { strict: true });
+
+		const migrated = await rt.createDepartment("平台质量部", "q1", { members: ["w4"] });
+		assert(migrated.ok, `抽走原部长建新部应成功：${migrated.message}`);
+		assert(
+			rt.assignedTasks.get("t-q1-follow")?.assignerDepartment === "平台质量部",
+			`随原部长同迁下属的原单 assignerDepartment 应同步更新为新部门：${JSON.stringify(rt.assignedTasks.get("t-q1-follow"))}`,
+		);
+		const qaHandover = readHandover(paths, "质量部");
+		assert(
+			qaHandover.some((item) => item.taskId === "t-qa-leftover"),
+			`抽走原部长建新部时，旧部门未投出的缓冲回执应落入旧部门交接簿：${JSON.stringify(qaHandover)}`,
+		);
+		const book = loadHandover(paths);
+		assert(
+			typeof book.departments?.["质量部"]?.vacated?.q1 === "number",
+			`抽走原部长建新部时，旧部门应在交接簿登记空缺：${JSON.stringify(book.departments?.["质量部"])}`,
+		);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

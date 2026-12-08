@@ -206,7 +206,7 @@ export class WaitBarrierManager {
 	 */
 	settle(
 		taskIds: ReadonlySet<string>,
-		kind: "done" | "cancelled",
+		kind: "done" | "cancelled" | "transferred",
 	): Array<{ owner: string; text: string; collected: BufferedReceipt[] }> {
 		const released: Array<{ owner: string; text: string; collected: BufferedReceipt[] }> = [];
 		for (const [owner, entry] of this.barriers) {
@@ -220,7 +220,12 @@ export class WaitBarrierManager {
 				entry.collected.push({
 					taskId: id,
 					from: "steward",
-					text: kind === "done" ? `[steward] 任务 ${id} 已验收结单。` : `[steward] 任务 ${id} 已停止/取消。`,
+					text:
+						kind === "done"
+							? `[steward] 任务 ${id} 已验收结单。`
+							: kind === "transferred"
+								? `[steward] 任务 ${id} 已随组织调整移交新部长收口。`
+								: `[steward] 任务 ${id} 已停止/取消。`,
 				});
 			}
 			if (!touched || entry.remaining.size > 0) continue;

@@ -293,98 +293,151 @@ export class RosterController {
 			let deptParent: string | undefined;
 			const movedNames: string[] = [];
 			const vacatedDepartments: Array<{ department: string; manager: string }> = [];
+			const transferredToNew: Array<{
+				taskId: string;
+				target: string;
+				state: UnifiedTaskRecord["state"];
+				previousAssigner: string;
+			}> = [];
 			let beforeBindings = new Map<string, string>();
 			// 锁内重读最新花名册再建部：不能把意图写进内存后交给 `save()` 走 `mergeTeam` 的陈旧合并
 			// （盘上更新的那份会把刚建好的部门角色/成员盖回去）。
-			this.commitRosterChange((disk) => {
-				beforeBindings = this.teamBindingMap(disk);
-				let effectiveParent = (options.parent ?? "").trim() || undefined;
-				let actorDept = "";
-				if (actor !== "boss") {
-					const verdict = authorize(disk, { from: actor, action: "dept" });
-					if (!verdict.ok) throw new Error(verdict.reason ?? "没有建部门权限");
-					const actorMember = disk.members[actor];
-					actorDept = actorMember ? departmentOf(actorMember) : "";
-					if (!actorDept) throw new Error("未找到你所在的部门，无法建立子部门");
-					if (effectiveParent && effectiveParent !== actorDept) {
-						throw new Error(`主管只能在本部门「${actorDept}」下建立直属子部门（不能指定父部门「${effectiveParent}」）`);
-					}
-					effectiveParent = actorDept;
-				}
-				const resolvedManager = locate(disk, manager);
-				if (!resolvedManager) {
-					throw new Error(`没有成员「${manager}」：建部要先指定一名已在岗的部长`);
-				}
-				if (actor !== "boss") {
-					if (resolvedManager.name === actor) throw new Error("不能将自己任命为子部门部长");
-					if (departmentOf(resolvedManager) !== actorDept || resolvedManager.role === "manager") {
-						throw new Error(`主管只能从「${actorDept}」直属非部长成员中任命子部门部长（${resolvedManager.codename} 不在范围内）`);
-					}
-				}
-				const extraMembers: Member[] = [];
-				const seenExtra = new Set<string>([resolvedManager.name]);
-				for (const raw of options.members ?? []) {
-					const token = raw.trim();
-					if (!token) continue;
-					const m = locate(disk, token);
-					if (!m) throw new Error(`没有成员「${token}」`);
-					if (m.name === "boss" || m.role === "boss") throw new Error("boss 不能调入部门");
-					if (seenExtra.has(m.name)) continue;
+			const transferErr = this.commitRosterChange(
+				(disk) => {
+					beforeBindings = this.teamBindingMap(disk);
+					let effectiveParent = (options.parent ?? "").trim() || undefined;
+					let actorDept = "";
 					if (actor !== "boss") {
-						if (m.name === actor) throw new Error("不能将自己调入子部门");
-						if (departmentOf(m) !== actorDept || m.role === "manager") {
-							throw new Error(`主管只能把「${actorDept}」直属非部长成员调入子部门（${m.codename} 不在范围内）`);
+						const verdict = authorize(disk, { from: actor, action: "dept" });
+						if (!verdict.ok) throw new Error(verdict.reason ?? "没有建部门权限");
+						const actorMember = disk.members[actor];
+						actorDept = actorMember ? departmentOf(actorMember) : "";
+						if (!actorDept) throw new Error("未找到你所在的部门，无法建立子部门");
+						if (effectiveParent && effectiveParent !== actorDept) {
+							throw new Error(`主管只能在本部门「${actorDept}」下建立直属子部门（不能指定父部门「${effectiveParent}」）`);
+						}
+						effectiveParent = actorDept;
+					}
+					const resolvedManager = locate(disk, manager);
+					if (!resolvedManager) {
+						throw new Error(`没有成员「${manager}」：建部要先指定一名已在岗的部长`);
+					}
+					if (actor !== "boss") {
+						if (resolvedManager.name === actor) throw new Error("不能将自己任命为子部门部长");
+						if (departmentOf(resolvedManager) !== actorDept || resolvedManager.role === "manager") {
+							throw new Error(`主管只能从「${actorDept}」直属非部长成员中任命子部门部长（${resolvedManager.codename} 不在范围内）`);
 						}
 					}
-					seenExtra.add(m.name);
-					extraMembers.push(m);
-				}
-				const managerFrom = departmentOf(resolvedManager);
-				const managerOldDept = managerFrom ? departmentBy(disk, managerFrom) : undefined;
-				if (managerOldDept && managerOldDept.manager === resolvedManager.name) {
-					vacatedDepartments.push({ department: managerOldDept.name, manager: resolvedManager.name });
-				}
-				const dept = createDepartmentEntry(disk, paths, {
-					name,
-					manager: resolvedManager.name,
-					parent: effectiveParent,
-					maxDepth,
-				});
-				for (const m of extraMembers) {
-					const extraFrom = departmentOf(m);
-					const extraOldDept = extraFrom ? departmentBy(disk, extraFrom) : undefined;
-					if (extraOldDept && extraOldDept.manager === m.name) {
-						vacatedDepartments.push({ department: extraOldDept.name, manager: m.name });
+					const extraMembers: Member[] = [];
+					const seenExtra = new Set<string>([resolvedManager.name]);
+					for (const raw of options.members ?? []) {
+						const token = raw.trim();
+						if (!token) continue;
+						const m = locate(disk, token);
+						if (!m) throw new Error(`没有成员「${token}」`);
+						if (m.name === "boss" || m.role === "boss") throw new Error("boss 不能调入部门");
+						if (seenExtra.has(m.name)) continue;
+						if (actor !== "boss") {
+							if (m.name === actor) throw new Error("不能将自己调入子部门");
+							if (departmentOf(m) !== actorDept || m.role === "manager") {
+								throw new Error(`主管只能把「${actorDept}」直属非部长成员调入子部门（${m.codename} 不在范围内）`);
+							}
+						}
+						seenExtra.add(m.name);
+						extraMembers.push(m);
 					}
-					moveInto(disk, dept, m, m.role === "manager" ? "worker" : undefined);
-					movedNames.push(m.name);
-				}
-				deptName = dept.name;
-				deptManager = dept.manager;
-				deptParent = dept.parent;
-			});
-			const affected = [deptManager, ...movedNames];
-			const { warnings } = await this.syncRestructuredMembers(affected, (member) =>
-				member.name === deptManager
-					? `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长`
-					: `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」`,
+					const managerFrom = departmentOf(resolvedManager);
+					const managerOldDept = managerFrom ? departmentBy(disk, managerFrom) : undefined;
+					if (managerOldDept && managerOldDept.manager === resolvedManager.name) {
+						vacatedDepartments.push({ department: managerOldDept.name, manager: resolvedManager.name });
+					}
+					const dept = createDepartmentEntry(disk, paths, {
+						name,
+						manager: resolvedManager.name,
+						parent: effectiveParent,
+						maxDepth,
+					});
+					for (const m of extraMembers) {
+						const extraFrom = departmentOf(m);
+						const extraOldDept = extraFrom ? departmentBy(disk, extraFrom) : undefined;
+						if (extraOldDept && extraOldDept.manager === m.name) {
+							vacatedDepartments.push({ department: extraOldDept.name, manager: m.name });
+						}
+						moveInto(disk, dept, m, m.role === "manager" ? "worker" : undefined);
+						movedNames.push(m.name);
+					}
+					deptName = dept.name;
+					deptManager = dept.manager;
+					deptParent = dept.parent;
+				},
+				(disk) => {
+					const vacatedManagerSet = new Set(vacatedDepartments.map(({ manager: m }) => m));
+					this.transferIncomingMemberTasks(
+						disk,
+						deptName,
+						deptManager,
+						movedNames,
+						actor,
+						vacatedManagerSet,
+						transferredToNew,
+					);
+				},
 			);
+			const affected = [deptManager, ...movedNames];
+			// 建部已落盘：把新部长与调入成员仍在跑（或已交卷待结单）的用量桶迁到新部门，避免 metrics.jsonl 记到旧归属。
+			for (const affectedName of affected) {
+				this.host.usageTracker.reassignDepartment(affectedName, this.host.team.members[affectedName]?.department ?? "");
+			}
+			// 移交工单对应的旧派活人缓冲回执转入新部门交接簿，并结算旧等待屏障，避免屏障空等已转交工单。
+			const drainedTransferred = this.drainTransferredFollowUpsAndBarriers(deptName, transferredToNew, actor);
+			for (const vacated of vacatedDepartments) {
+				this.host.handoverWaitBarrier(vacated.manager, vacated.department);
+				this.drainManagerFollowUpsToHandover(vacated.manager, vacated.department);
+				try {
+					vacateDepartment(this.host.paths, vacated.department, vacated.manager);
+				} catch {
+					// 交接簿空缺登记失败不阻断已生效的建部操作。
+				}
+			}
+			const transferNoticeForNew = this.formatTransferredNoticeForManager(transferredToNew);
+			const newMgrCodename = this.host.codenameOf(deptManager);
+			const { warnings, rebindFailed } = await this.syncRestructuredMembers(affected, (member) => {
+				if (member.name === deptManager) {
+					return `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长${transferNoticeForNew}`;
+				}
+				const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
+				const memberTaskNote =
+					memberTasks.length > 0
+						? `，你在途工单 ${memberTasks.join("、")} 已移交新部长 ${newMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
+						: "";
+				return `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」${memberTaskNote}`;
+			});
 			await this.refreshSubordinateBindings(
 				this.changedBindingNames(
 					vacatedDepartments.map(({ department }) => department),
 					beforeBindings,
-					[deptManager, ...movedNames],
+					affected,
 				),
 			);
+			if (transferErr) {
+				warnings.push(`（建部工单过户未完全落盘：${transferErr.message}）`);
+			}
+			if (drainedTransferred > 0 && !rebindFailed.has(deptManager)) {
+				await this.deliverHandover(deptName);
+			}
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
 			const parentNote = deptParent ? `（隶属「${deptParent}」）` : "";
 			const movedNote = movedNames.length > 0
 				? `，同步调入 ${movedNames.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、")}`
 				: "";
+			const transferNote =
+				transferredToNew.length > 0
+					? `已将 ${transferredToNew.length} 条未结单工单移交给新部长收口（${transferredToNew.map((t) => t.taskId).join("、")}）。`
+					: "";
 			return {
 				ok: true,
-				message: `已建部门「${deptName}」${parentNote}，部长 ${this.host.codenameOf(deptManager)}(${deptManager})${movedNote}。${warnings.join("")}`,
+				message: `已建部门「${deptName}」${parentNote}，部长 ${newMgrCodename}(${deptManager})${movedNote}。${transferNote}${warnings.join("")}`,
 				department: deptName,
 			};
 		} catch (error) {
@@ -407,65 +460,89 @@ export class RosterController {
 			const rawTarget = department.trim();
 			const toDirect = rawTarget === "" || rawTarget === "direct" || rawTarget === "直属";
 			let targetName = "";
+			let targetManager = "";
 			const moved: string[] = [];
 			const vacatedManagers: Array<{ department: string; manager: string }> = [];
+			const transferredToNew: Array<{
+				taskId: string;
+				target: string;
+				state: UnifiedTaskRecord["state"];
+				previousAssigner: string;
+			}> = [];
 			let beforeBindings = new Map<string, string>();
-			this.commitRosterChange((disk) => {
-				beforeBindings = this.teamBindingMap(disk);
-				let actorDept = "";
-				if (actor !== "boss") {
-					const verdict = authorize(disk, { from: actor, action: "dept" });
-					if (!verdict.ok) throw new Error(verdict.reason ?? "没有成员调动权限");
-					const actorMember = disk.members[actor];
-					actorDept = actorMember ? departmentOf(actorMember) : "";
-					if (!actorDept) throw new Error("未找到你所在的部门，无法调动成员");
-					if (toDirect) throw new Error("主管不能把成员调离本部门体系（仅 boss 可将成员调为直属）");
-				}
-				const targetDept = toDirect ? undefined : departmentBy(disk, rawTarget);
-				if (!toDirect && !targetDept) {
-					throw new Error(`没有部门「${rawTarget}」`);
-				}
-				if (actor !== "boss" && targetDept && !isSameOrDirectChildDepartment(disk, targetDept.name, actorDept)) {
-					throw new Error(`主管只能在「${actorDept}」与直属子部门之间调动成员（目标「${targetDept.name}」超出范围）`);
-				}
-				targetName = targetDept ? targetDept.name : "";
-				const seen = new Set<string>();
-				const targets: Member[] = [];
-				for (const token of tokens) {
-					const member = locate(disk, token);
-					if (!member) throw new Error(`没有成员「${token}」`);
-					if (member.name === "boss" || member.role === "boss") throw new Error("不能调动 boss");
-					if (seen.has(member.name)) continue;
+			const transferErr = this.commitRosterChange(
+				(disk) => {
+					beforeBindings = this.teamBindingMap(disk);
+					let actorDept = "";
 					if (actor !== "boss") {
-						if (member.name === actor) throw new Error("不能调动自己");
-						if (member.role === "manager") {
-							throw new Error(`「${member.codename}」是部门部长，换任请使用 dept(action="lead")`);
+						const verdict = authorize(disk, { from: actor, action: "dept" });
+						if (!verdict.ok) throw new Error(verdict.reason ?? "没有成员调动权限");
+						const actorMember = disk.members[actor];
+						actorDept = actorMember ? departmentOf(actorMember) : "";
+						if (!actorDept) throw new Error("未找到你所在的部门，无法调动成员");
+						if (toDirect) throw new Error("主管不能把成员调离本部门体系（仅 boss 可将成员调为直属）");
+					}
+					const targetDept = toDirect ? undefined : departmentBy(disk, rawTarget);
+					if (!toDirect && !targetDept) {
+						throw new Error(`没有部门「${rawTarget}」`);
+					}
+					if (actor !== "boss" && targetDept && !isSameOrDirectChildDepartment(disk, targetDept.name, actorDept)) {
+						throw new Error(`主管只能在「${actorDept}」与直属子部门之间调动成员（目标「${targetDept.name}」超出范围）`);
+					}
+					targetName = targetDept ? targetDept.name : "";
+					const seen = new Set<string>();
+					const targets: Member[] = [];
+					for (const token of tokens) {
+						const member = locate(disk, token);
+						if (!member) throw new Error(`没有成员「${token}」`);
+						if (member.name === "boss" || member.role === "boss") throw new Error("不能调动 boss");
+						if (seen.has(member.name)) continue;
+						if (actor !== "boss") {
+							if (member.name === actor) throw new Error("不能调动自己");
+							if (member.role === "manager") {
+								throw new Error(`「${member.codename}」是部门部长，换任请使用 dept(action="lead")`);
+							}
+							const curDept = departmentOf(member);
+							if (!curDept || !isSameOrDirectChildDepartment(disk, curDept, actorDept)) {
+								throw new Error(`「${member.codename}」不在「${actorDept}」及直属子部门范围内，不能调动`);
+							}
 						}
+						seen.add(member.name);
+						targets.push(member);
+					}
+					for (const member of targets) {
 						const curDept = departmentOf(member);
-						if (!curDept || !isSameOrDirectChildDepartment(disk, curDept, actorDept)) {
-							throw new Error(`「${member.codename}」不在「${actorDept}」及直属子部门范围内，不能调动`);
+						const prevDeptRec = curDept ? departmentBy(disk, curDept) : undefined;
+						const wasDeptHead = Boolean(prevDeptRec && prevDeptRec.manager === member.name);
+						if (toDirect) {
+							if (!curDept) continue;
+							moveMemberToDirect(disk, member);
+							if (wasDeptHead) vacatedManagers.push({ department: curDept, manager: member.name });
+							moved.push(member.name);
+						} else if (targetDept) {
+							if (curDept === targetDept.name) continue;
+							moveInto(disk, targetDept, member, member.role === "manager" ? "worker" : undefined);
+							if (wasDeptHead) vacatedManagers.push({ department: curDept, manager: member.name });
+							moved.push(member.name);
 						}
 					}
-					seen.add(member.name);
-					targets.push(member);
-				}
-				for (const member of targets) {
-					const curDept = departmentOf(member);
-					const prevDeptRec = curDept ? departmentBy(disk, curDept) : undefined;
-					const wasDeptHead = Boolean(prevDeptRec && prevDeptRec.manager === member.name);
-					if (toDirect) {
-						if (!curDept) continue;
-						moveMemberToDirect(disk, member);
-						if (wasDeptHead) vacatedManagers.push({ department: curDept, manager: member.name });
-						moved.push(member.name);
-					} else if (targetDept) {
-						if (curDept === targetDept.name) continue;
-						moveInto(disk, targetDept, member, member.role === "manager" ? "worker" : undefined);
-						if (wasDeptHead) vacatedManagers.push({ department: curDept, manager: member.name });
-						moved.push(member.name);
+					targetManager = targetDept?.manager ?? "";
+				},
+				(disk) => {
+					if (!toDirect && targetName && targetManager && moved.length > 0) {
+						const vacatedManagerSet = new Set(vacatedManagers.map(({ manager: m }) => m));
+						this.transferIncomingMemberTasks(
+							disk,
+							targetName,
+							targetManager,
+							moved,
+							actor,
+							vacatedManagerSet,
+							transferredToNew,
+						);
 					}
-				}
-			});
+				},
+			);
 			if (moved.length === 0) {
 				return { ok: true, message: "所选成员已在目标归属中，无需调整。", moved: [] };
 			}
@@ -474,6 +551,9 @@ export class RosterController {
 			for (const name of moved) {
 				this.host.usageTracker.reassignDepartment(name, this.host.team.members[name]?.department ?? "");
 			}
+			const drainedTransferred = targetName
+				? this.drainTransferredFollowUpsAndBarriers(targetName, transferredToNew, actor)
+				: 0;
 			for (const vacated of vacatedManagers) {
 				this.host.handoverWaitBarrier(vacated.manager, vacated.department);
 				this.drainManagerFollowUpsToHandover(vacated.manager, vacated.department);
@@ -483,9 +563,29 @@ export class RosterController {
 					// 交接簿空缺登记失败不阻断已生效的人员调动。
 				}
 			}
-			const { warnings } = await this.syncRestructuredMembers(moved, () =>
-				targetName ? `你已调入部门「${targetName}」` : "你已调回直属 boss（无部门）",
-			);
+			const targetMgrCodename = targetManager ? this.host.codenameOf(targetManager) : "";
+			const { warnings } = await this.syncRestructuredMembers(moved, (member) => {
+				if (!targetName) return "你已调回直属 boss（无部门）";
+				const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
+				const memberTaskNote =
+					memberTasks.length > 0 && targetMgrCodename
+						? `，你在途工单 ${memberTasks.join("、")} 已移交部长 ${targetMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
+						: "";
+				return `你已调入部门「${targetName}」${memberTaskNote}`;
+			});
+			if (transferredToNew.length > 0 && targetName && targetManager) {
+				await this.host.syncMemberContext(targetManager, true).catch(() => {});
+				const mgrNotice = `[steward] 组织调整通知：成员已调入部门「${targetName}」${this.formatTransferredNoticeForManager(transferredToNew)}。`;
+				if (typeof this.host.pool.say === "function") {
+					await this.host.pool.say(targetManager, mgrNotice, { spawn: false }).catch(() => {});
+				}
+				if (drainedTransferred > 0) {
+					await this.deliverHandover(targetName);
+				}
+			}
+			if (transferErr) {
+				warnings.push(`（调动工单过户未完全落盘：${transferErr.message}）`);
+			}
 			await this.refreshSubordinateBindings(
 				this.changedBindingNames(vacatedManagers.map(({ department }) => department), beforeBindings, moved),
 			);
@@ -493,9 +593,13 @@ export class RosterController {
 			this.host.onChange();
 			const who = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、");
 			const dest = targetName ? `部门「${targetName}」` : "直属 boss";
+			const transferNote =
+				transferredToNew.length > 0
+					? `已将 ${transferredToNew.length} 条未结单工单移交给部长收口（${transferredToNew.map((t) => t.taskId).join("、")}）。`
+					: "";
 			return {
 				ok: true,
-				message: `已将 ${who} 调至 ${dest}。${warnings.join("")}`,
+				message: `已将 ${who} 调至 ${dest}。${transferNote}${warnings.join("")}`,
 				moved,
 			};
 		} catch (error) {
@@ -712,6 +816,159 @@ export class RosterController {
 			}
 			this.drainManagerFollowUpsToHandover(previousManager, deptName);
 		}
+	}
+
+	/**
+	 * 建部或调入成员到有在任部长的部门后，把由本次操作发起人（或同批卸任的原部门部长）派给新入部成员的
+	 * 未结单工单直接过户给目标部门部长收口：
+	 * - 新部长本人名下工单绝不过户给自己（保持原上级验收）；
+	 * - 用户直派（`/steward focus`）工单保持原样，不劫持；
+	 * - 原本就由目标部长派出的工单同步更新 `assignerDepartment`，防止汇报路由误判为旧部门前任。
+	 */
+	private transferIncomingMemberTasks(
+		disk: Team,
+		deptName: string,
+		targetManagerName: string,
+		movedNames: readonly string[],
+		actor: string,
+		vacatedManagers: ReadonlySet<string>,
+		transferredToNew: Array<{
+			taskId: string;
+			target: string;
+			state: UnifiedTaskRecord["state"];
+			previousAssigner: string;
+		}>,
+	): void {
+		if (!deptName || !targetManagerName || movedNames.length === 0) return;
+		const newMgr = disk.members[targetManagerName];
+		if (!newMgr || newMgr.role !== "manager" || departmentOf(newMgr) !== deptName) return;
+		const newMgrGen = newMgr.generation ?? 1;
+		const movedSet = new Set(movedNames);
+
+		this.host.mutateAssignedTasks((tasks, markDirty) => {
+			for (const rec of tasks.values()) {
+				if (!movedSet.has(rec.target) || rec.target === targetManagerName) continue;
+				const isUserDirect =
+					rec.assigner === "user" ||
+					rec.assignerLabel === "你" ||
+					rec.assignerLabel === "用户" ||
+					rec.assignerLabel === "user";
+				if (isUserDirect) continue;
+				if (rec.assigner === targetManagerName) {
+					const changed =
+						rec.assignerDepartment !== deptName ||
+						rec.assignerLabel !== newMgr.codename ||
+						rec.assignerGeneration !== newMgrGen ||
+						(rec.run !== undefined && rec.run.sender !== newMgr.codename);
+					if (changed) {
+						rec.assignerLabel = newMgr.codename;
+						rec.assignerDepartment = deptName;
+						rec.assignerGeneration = newMgrGen;
+						if (rec.run) rec.run.sender = newMgr.codename;
+						this.host.rebindPendingAssigner(rec.taskId, {
+							assigner: targetManagerName,
+							sender: newMgr.codename,
+							assignerDepartment: deptName,
+							assignerGeneration: newMgrGen,
+						});
+						markDirty();
+					}
+					continue;
+				}
+				if (rec.assigner !== actor && !vacatedManagers.has(rec.assigner)) continue;
+				const previousAssigner = rec.assigner;
+				rec.assigner = targetManagerName;
+				rec.assignerLabel = newMgr.codename;
+				rec.assignerDepartment = deptName;
+				rec.assignerGeneration = newMgrGen;
+				if (rec.run) rec.run.sender = newMgr.codename;
+				this.host.rebindPendingAssigner(rec.taskId, {
+					assigner: targetManagerName,
+					sender: newMgr.codename,
+					assignerDepartment: deptName,
+					assignerGeneration: newMgrGen,
+				});
+				transferredToNew.push({
+					taskId: rec.taskId,
+					target: rec.target,
+					state: rec.state,
+					previousAssigner,
+				});
+				markDirty();
+			}
+		}, { strict: true });
+	}
+
+	/**
+	 * 建部/调动把未结单工单移交给目标部门部长后：
+	 * 1. 将旧派活人 `followUpBatcher` 中尚未投出的、对应已移交工单的缓冲回执转入目标部门交接簿；
+	 * 2. 结算旧派活人 `waitBarriers` 中关注这批已移交工单的条目，避免旧屏障永远空等不再回流给自己的回执。
+	 */
+	private drainTransferredFollowUpsAndBarriers(
+		deptName: string,
+		transferred: ReadonlyArray<{ taskId: string; previousAssigner: string }>,
+		skipWakeOwner?: string,
+	): number {
+		if (transferred.length === 0) return 0;
+		const transferredIds = new Set(transferred.map((item) => item.taskId));
+		const previousOwners = new Set(transferred.map((item) => item.previousAssigner));
+		let drained = 0;
+		for (const owner of previousOwners) {
+			const flushed = this.host.followUpBatcher.flush(owner);
+			if (!flushed) continue;
+			const keep: typeof flushed.items = [];
+			for (const entry of flushed.items) {
+				if (entry.taskId && transferredIds.has(entry.taskId)) {
+					try {
+						pushHandover(this.host.paths, deptName, {
+							kind: entry.kind ?? "receipt",
+							from: entry.from ?? "?",
+							to: owner,
+							taskId: entry.taskId,
+							text: entry.text,
+						});
+						drained += 1;
+					} catch {
+						keep.push(entry);
+					}
+				} else {
+					keep.push(entry);
+				}
+			}
+			for (const item of keep) {
+				this.host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
+			}
+		}
+		for (const entry of this.host.waitBarriers.settle(transferredIds, "transferred")) {
+			if (skipWakeOwner && entry.owner === skipWakeOwner) {
+				const isWaiting =
+					entry.owner === "boss"
+						? this.host.bossState === "waiting"
+						: this.host.tracker.get(entry.owner)?.state === "waiting";
+				if (!isWaiting) continue;
+			}
+			if (entry.owner === "boss") {
+				this.host.announceToBoss(entry.text, false);
+			} else {
+				const dept = this.host.team.members[entry.owner]?.department;
+				this.host.deliverMemberDirect(entry.owner, entry.text, { department: dept });
+			}
+		}
+		return drained;
+	}
+
+	/** 格式化给目标部长的移交工单说明（含待验收标记与建部前已开启隔离工作树的提示）。 */
+	private formatTransferredNoticeForManager(
+		transferred: ReadonlyArray<{ taskId: string; state: UnifiedTaskRecord["state"] }>,
+	): string {
+		if (transferred.length === 0) return "";
+		const items = transferred.map((item) => (item.state === "pending_review" ? `${item.taskId}(待验收)` : item.taskId));
+		const wtTasks = transferred.filter((item) => Boolean(this.host.worktreeOf(item.taskId))).map((item) => item.taskId);
+		const wtHint =
+			wtTasks.length > 0
+				? `（其中 ${wtTasks.join("、")} 为调入前已开启隔离的工作树，可调 worktree show 查看并负责验收/返工/结单，最终合并仍由原基线负责人处理）`
+				: "";
+		return `，并已接管调入成员的 ${transferred.length} 条未结单工单（${items.join("、")}），可通过 get_task 查看并负责后续验收/返工/结单${wtHint}`;
 	}
 
 	private handoverSummary(department: string, delivered: number): string {
