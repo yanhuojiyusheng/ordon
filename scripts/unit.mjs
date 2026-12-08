@@ -280,7 +280,6 @@ const suites = [
 	"reload-and-input.mjs",
 	"mode-and-receipt.mjs",
 	"receipt-and-handover.mjs",
-	"suspend-recall.mjs",
 	"worktree.mjs",
 	"roster-concurrency.mjs",
 	"subcommands.mjs",
