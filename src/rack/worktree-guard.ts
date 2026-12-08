@@ -139,10 +139,28 @@ const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
 ]);
 
 /** 常见透传包装命令（不改变后续被执行命令本身）。 */
-const TRANSPARENT_WRAPPERS = new Set(["env", "command", "builtin", "time", "nice", "nohup", "timeout"]);
+// `exec` 也是纯透传：POSIX `exec [-cl] [-a name] [command [arg...]]` 只是用命令替换当前 shell 进程，
+// 后续 `git stash pop`/`pnpm install` 照旧真的被执行，漏了它等于给出 `exec git stash pop` 这类一行绕过。
+const TRANSPARENT_WRAPPERS = new Set(["env", "command", "builtin", "time", "nice", "nohup", "timeout", "exec"]);
 
-/** 透传包装命令中会消费下一个独立参数的短/长选项。 */
-const WRAPPER_OPTS_WITH_VALUE = new Set(["-u", "--unset", "-C", "--chdir", "-n", "-s", "--signal", "-k", "--kill-after"]);
+/**
+ * 透传包装命令中会消费下一个独立参数的短/长选项。
+ *
+ * 按包装命令分别维护，不用一张共享表：各命令的短选项语义互不相同（`exec -a name` 取值，
+ * `nice -n`/`timeout -s` 也各有取值项），共享表会把 `-a` 误当成其它包装命令的取值项，
+ * 从而吞掉真正的命令名（`time -a git stash` 会被错读成执行 `stash`）。
+ */
+const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
+	env: new Set(["-u", "--unset", "-C", "--chdir"]),
+	command: new Set<string>(),
+	builtin: new Set<string>(),
+	time: new Set<string>(),
+	nice: new Set(["-n"]),
+	nohup: new Set<string>(),
+	timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
+	// `exec -a name` 消费下一个参数作为 argv[0]；`-c`/`-l`/`--` 只开关行为，不消费参数。
+	exec: new Set(["-a"]),
+};
 
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "pwsh", "powershell", "powershell.exe"]);
 
@@ -483,7 +501,7 @@ function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } 
 					break;
 				}
 				if (opt.startsWith("-")) {
-					idx += WRAPPER_OPTS_WITH_VALUE.has(opt) ? 2 : 1;
+					idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
 					continue;
 				}
 				if (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(opt)) {
