@@ -1570,7 +1570,8 @@ async function buildUnsettledSandbox(injections) {
 	let extraDomains = "";
 	for (const [domain, source] of Object.entries(injections)) {
 		writeFileSync(join(proj, "scripts", "unit", domain), source, "utf8");
-		if (domain !== "fault.mjs") extraDomains += `\t"${domain}",\n`;
+		// fault.mjs 已迁入 Vitest 并从副本域清单移除，注入的每个域都必须登记。
+		extraDomains += `\t"${domain}",\n`;
 	}
 	if (extraDomains) {
 		const runnerPath = join(proj, "scripts", "unit.mjs");

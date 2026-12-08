@@ -1,0 +1,74 @@
+import { describe, expect, it } from "vitest";
+import { errorScreenLines, summarizeTuiError } from "../../src/tui/fault.ts";
+import { clipDisplay, displayWidth } from "../../src/workflow/status.ts";
+
+/** 造一个带多行堆栈的 Error，模拟真实读取失败的 `error.stack`。 */
+const stackedError = () => {
+	const err = new Error("loadHandover failed: /repo/.pi/steward/teams/1205/handover.json 解析失败");
+	err.stack = [
+		`${err.name}: ${err.message}`,
+		"    at loadHandover (/repo/src/team/handover.ts:42:11)",
+		"    at StewardViewComponent.render (/repo/src/tui/view/view.ts:298:9)",
+		"    at Timeout._onTimeout (/repo/node_modules/@earendil-works/pi-tui/dist/index.js:1:1)",
+	].join("\n");
+	return err;
+};
+
+describe("fault：错误摘要与错误屏", () => {
+	it("fault：多行堆栈只留首行 message，不带 at 帧", () => {
+		const text = summarizeTuiError(stackedError());
+		expect(text, `应为 name: message 单行，实际 ${text}`).toBe(`Error: ${stackedError().message}`);
+		expect(!/\n/.test(text) && !text.includes("at loadHandover"), `堆栈不得混进摘要：${text}`).toBeTruthy();
+		// 保留原始 message（含绝对路径）供排障，不做脱敏。
+		expect(text.includes("/repo/.pi/steward/teams/1205/handover.json"), `应保留原始 message：${text}`).toBeTruthy();
+		// 摘要本身必须是可直接写进单元格的安全文本。
+		expect(!text.includes("\u001b") && !text.includes("\t"), `摘要不得含控制字符：${text}`).toBeTruthy();
+	});
+
+	it("fault：纯字符串取原串，多行字符串同样只留首行", () => {
+		expect(summarizeTuiError("磁盘已满"), "纯字符串应原样返回").toBe("磁盘已满");
+		const multi = "readState failed\n    at readState (/repo/src/team/state.ts:12:5)\n    at /repo/src/tui/view/view.ts:1:1";
+		expect(summarizeTuiError(multi), `纯字符串也应只留首行：${summarizeTuiError(multi)}`).toBe("readState failed");
+	});
+
+	it("fault：undefined / null / 对象与非空字符串不走 JSON.stringify，出固定兜底文案", () => {
+		for (const value of [undefined, null, {}, { code: "EACCES" }, 42, true, Symbol("boom"), () => {}]) {
+			const text = summarizeTuiError(value);
+			expect(text, `${String(value)} 应落到固定兜底文案，实际 ${text}`).toBe("未知错误");
+		}
+		// 空字符串 / 只有堆栈帧的字符串同样走兜底，不能返回空串（否则错误屏只剩标题）。
+		expect(summarizeTuiError(""), "空字符串应落到兜底文案").toBe("未知错误");
+		expect(summarizeTuiError("   \n\t  "), "纯空白应落到兜底文案").toBe("未知错误");
+		expect(summarizeTuiError(new Error("")), "Error 保留 name: message 形态").toBe("Error:");
+	});
+
+	it("fault：超宽 message 用宽感知裁剪并带省略号，落在给定列宽内", () => {
+		const long = `读取失败：${"x".repeat(400)}`;
+		const clipped = summarizeTuiError(long, 40);
+		expect(clipped.endsWith("…"), `超宽摘要应以省略号结尾：${clipped.slice(-8)}`).toBe(true);
+		expect(displayWidth(clipped), `裁剪后不得超过 40 列，实际 ${displayWidth(clipped)}`).toBeLessThanOrEqual(40);
+		expect(clipDisplay(long, 40), "应与 clipDisplay 结果一致（复用既有宽感知裁剪）").toBe(clipped);
+		// 窄终端下不补 ANSI reset 之类的转义，保证可直接写单元格。
+		expect(clipped.includes("\u001b"), "裁剪结果不得含 ANSI 序列").toBe(false);
+		// 未超宽时原样保留，不无脑加省略号。
+		expect(summarizeTuiError("boom", 40), "未超宽不应被裁剪").toBe("boom");
+		// 宽字符（CJK）也要按显示列裁，不能按码点裁。
+		const cjk = "错".repeat(60);
+		const cjkClipped = summarizeTuiError(cjk, 20);
+		expect(displayWidth(cjkClipped) <= 20 && cjkClipped.endsWith("…"), `宽字符裁剪应按显示列：${displayWidth(cjkClipped)}`).toBe(true);
+	});
+
+	it("fault：错误屏按终端尺寸铺满，标题/原因居中且不越界", () => {
+		const lines = errorScreenLines(80, 24, "steward 视图读取团队数据失败 · 按 Esc 关闭", "原因: boom");
+		expect(lines.length, `行数应等于终端高度，实际 ${lines.length}`).toBe(24);
+		expect(lines.every((line) => displayWidth(line) <= 80), "每行不得超过终端宽度").toBe(true);
+		const text = lines.join("\n");
+		expect(text.includes("steward 视图读取团队数据失败") && text.includes("原因: boom"), "标题与原因都应可见").toBe(true);
+		// 退化输入不抛：0/负宽高、超宽标题、带控制字符的原因。
+		const degenerate = errorScreenLines(0, 0, "标题", "原\t因\u0007");
+		expect(degenerate.length, "宽高为 0 时至少保留 1 行").toBe(1);
+		const wide = errorScreenLines(10, 3, "很长的标题很长的标题很长的标题", undefined);
+		expect(wide.length === 3 && wide.every((line) => displayWidth(line) <= 10), "超宽标题应被裁到列宽内").toBe(true);
+		expect(wide.some((line) => line.includes("…")), "超宽标题应带省略号").toBe(true);
+	});
+});

@@ -296,7 +296,6 @@ const suites = [
 	"fire-identity.mjs",
 	"view.mjs",
 	"process-tree.mjs",
-	"fault.mjs",
 	"cost-view.mjs",
 	"task-history.mjs",
 	"token-trace.mjs",
