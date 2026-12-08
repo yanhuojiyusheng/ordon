@@ -172,6 +172,28 @@ await check("view/messages：摘要脱敏截断、过滤与格式化", () => {
 	const s = summarizeMessage("\x1b[32m# 标题\n\n  详情内容\t很多空格\x1b[0m", 12);
 	assert(!s.includes("\x1b") && !s.includes("\n") && visibleWidth(s) <= 12, "摘要需去 ANSI/换行并按列截断");
 
+	// 技术标识符（下划线、通配符、比较符、联合竖线、双星 glob、双下划线）不得被 Markdown 清洗误删，
+	// 同时真实 Markdown 标题/引用/粗斜体/代码围栏/表格分隔行仍须剥干净。
+	const techInput = [
+		"## **结论**：`update_task` 与 update_task 修复 worktree-*.sqlite",
+		"> 当 ahead>0 且键为 sessionId|generation 时检查 src/**/*.ts 与 scripts/**/*.mjs",
+		"| 字段 | 规则 |",
+		"| --- | --- |",
+		"| `__init__` | _重点_ 与 *说明* |",
+	].join("\n");
+	const techOut = summarizeMessage(techInput, 300);
+	for (const token of ["update_task", "worktree-*.sqlite", "ahead>0", "sessionId|generation", "src/**/*.ts", "scripts/**/*.mjs", "__init__"]) {
+		assert(techOut.includes(token), `技术标识符 ${token} 不得被清洗误伤：${techOut}`);
+	}
+	assert(
+		techOut.includes("结论：") && techOut.includes("重点 与 说明") && !techOut.includes("##") && !techOut.includes("**结论**") && !techOut.includes("---"),
+		`真实 Markdown 装饰应正常剥离：${techOut}`,
+	);
+	assert(
+		summarizeMessage("**`update_task`** 处理 `worktree-*.sqlite`", 120) === "update_task 处理 worktree-*.sqlite",
+		`粗体包裹行内代码也应剥离外层星号并保留标识符：${summarizeMessage("**`update_task`** 处理 `worktree-*.sqlite`", 120)}`,
+	);
+
 	const msgs = [
 		{ id: "1", ts: 1, from: "boss", fromLabel: "boss", to: "w1", toLabel: "小王", kind: "assign", summary: "派活" },
 		{ id: "2", ts: 2, from: "system", fromLabel: "⚙", to: "boss", toLabel: "boss", kind: "system", summary: "到期" },
@@ -399,7 +421,7 @@ await check("view/render：四档尺寸、详情页、帮助浮层渲染宽/高�
 	assert(
 		activeBubbleLines.includes("来自 ") &&
 			activeBubbleLines.includes("消息 d1→boss") &&
-			activeBubbleLines.includes("消息 w11→m1") &&
+			activeBubbleLines.includes("消息 w1_1→m1") &&
 			!activeBubbleLines.includes("T-12"),
 		"气泡期内目标卡应整卡展示收到的消息且不显示任务编号",
 	);

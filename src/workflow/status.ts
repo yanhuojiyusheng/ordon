@@ -314,11 +314,46 @@ export function redactStatus(status: MemberStatus): MemberStatus {
 	return { ...rest, ...(safe ? { note: safe } : {}) };
 }
 
-/** 预览只保留单行文本。每段边界的空白在追加时合并。 */
+const MARKDOWN_CODE_FENCE_LINE_RE = /^[ \t]*```[^\n]*$/gm;
+const MARKDOWN_INLINE_CODE_RE = /`([^`\n]+)`/g;
+const MARKDOWN_TABLE_DIVIDER_RE = /^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/gm;
+const MARKDOWN_TABLE_OUTER_PIPES_RE = /^[ \t]*\|(.*)\|[ \t]*$/gm;
+const MARKDOWN_HEADING_RE = /^[ \t]*#{1,6}[ \t]+/gm;
+const MARKDOWN_BLOCKQUOTE_RE = /^[ \t]*(?:>[ \t]+)+/gm;
+const MARKDOWN_EMPTY_BLOCKQUOTE_RE = /^[ \t]*>+$/gm;
+const MARKDOWN_STAR_BULLET_RE = /^[ \t]*\*[ \t]+/gm;
+const MARKDOWN_BOLD_STAR_RE = /(?<![/\\])\*\*([^\s*/](?:[^*\n]*?[^\s*/])?)\*\*(?![/\\])/g;
+const MARKDOWN_BOLD_UNDER_RE =
+	/(?<![A-Za-z0-9_])__(?![A-Za-z0-9_]+__(?![A-Za-z0-9_]))([^\s_](?:[^_\n]*?[^\s_])?)__(?![A-Za-z0-9_])/g;
+const MARKDOWN_ITALIC_STAR_RE = /(?<![A-Za-z0-9_./\\-])\*([^\s*/](?:[^*\n]*?[^\s*/])?)\*(?![A-Za-z0-9_./\\-])/g;
+const MARKDOWN_ITALIC_UNDER_RE = /(?<![A-Za-z0-9_])_([^\s_](?:[^_\n]*?[^\s_])?)_(?![A-Za-z0-9_])/g;
+const CODE_SPAN_PLACEHOLDER_RE = /\u0000(\d+)\u0000/g;
+
+/** 预览只保留单行文本：按 Markdown 语法边界剥离装饰符号，避免误伤技术标识符里的 `_`、`*`、`>`、`|`、`#`。 */
 export function flattenPreview(text: string): string {
-	return replaceControlCharacters(stripTerminalSequences(text))
-		.replace(/[`*_#>|]/g, "")
-		.replace(/\s+/g, " ");
+	// 先保留换行以识别行首 Markdown 语法（标题、引用、围栏、表格），同时清掉 NUL 避免与占位符冲突。
+	const normalized = stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(/\u0000/g, " ");
+	const codeSpans: string[] = [];
+	const withPlaceholders = normalized
+		.replace(MARKDOWN_CODE_FENCE_LINE_RE, "")
+		.replace(MARKDOWN_INLINE_CODE_RE, (_match, inner: string) => {
+			const idx = codeSpans.push(inner) - 1;
+			return `\u0000${idx}\u0000`;
+		});
+	const stripped = withPlaceholders
+		.replace(MARKDOWN_TABLE_DIVIDER_RE, "")
+		.replace(MARKDOWN_TABLE_OUTER_PIPES_RE, "$1")
+		.replace(MARKDOWN_HEADING_RE, "")
+		.replace(MARKDOWN_BLOCKQUOTE_RE, "")
+		.replace(MARKDOWN_EMPTY_BLOCKQUOTE_RE, "")
+		.replace(MARKDOWN_STAR_BULLET_RE, "")
+		.replace(MARKDOWN_BOLD_STAR_RE, "$1")
+		.replace(MARKDOWN_BOLD_UNDER_RE, "$1")
+		.replace(MARKDOWN_ITALIC_STAR_RE, "$1")
+		.replace(MARKDOWN_ITALIC_UNDER_RE, "$1")
+		.replace(/`/g, "")
+		.replace(CODE_SPAN_PLACEHOLDER_RE, (_match, idx: string) => codeSpans[Number(idx)] ?? "");
+	return replaceControlCharacters(stripped).replace(/\s+/g, " ");
 }
 
 function appendPreview(status: MemberStatus, delta: string): void {
