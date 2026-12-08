@@ -495,7 +495,10 @@ export class StewardViewComponent implements Component {
 
 		if (matchesKey(data, "up")) {
 			if (prefs.timelineMode === "expanded") {
-				prefs.timelineCursor = Math.max(0, prefs.timelineCursor - 1);
+				// 消息列表实时缩短后游标可能越界：先收进边界再自减，首按 ↑ 就要真正上移。
+				const maxIdx = Math.max(0, this.filteredMessages().length - 1);
+				const cur = Math.min(maxIdx, prefs.timelineCursor);
+				prefs.timelineCursor = Math.max(0, cur - 1);
 			} else {
 				prefs.scrollY = Math.max(0, prefs.scrollY - 1);
 			}
@@ -580,6 +583,10 @@ export class StewardViewComponent implements Component {
 
 		if (data === "r" || data === "R") {
 			const list = this.filteredMessages().slice().reverse();
+			if (prefs.timelineMode === "expanded") {
+				// 与渲染高亮一致地把越界游标收进边界，否则 `list[cursor]` 为 undefined，重放静默失效。
+				prefs.timelineCursor = Math.max(0, Math.min(prefs.timelineCursor, Math.max(0, list.length - 1)));
+			}
 			const target = prefs.timelineMode === "expanded" ? list[prefs.timelineCursor] : list[0];
 			if (target) {
 				const now = Date.now();
