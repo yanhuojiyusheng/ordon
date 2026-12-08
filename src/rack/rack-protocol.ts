@@ -220,7 +220,7 @@ export type RackEvent =
 	/** 上级显式打回返工（重激活待验收工单并重挂原 worktree）。 */
 	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
 	/** 上级验收并结单（删除目标 `[TASKS]` 中的该任务并写报告）。 */
-	| { kind: "finish_task"; requestId: string; generation: number; taskId: string; outcome?: "done" | "cancelled"; summary?: string }
+	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; outcome?: "done" | "cancelled"; summary?: string }
 	/** manager 的派活（create_task）或招裁请求（target 为空表示 hire/fire 请求）。 */
 	| {
 			kind: "delegate";

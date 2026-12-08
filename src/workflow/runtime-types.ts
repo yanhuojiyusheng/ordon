@@ -49,6 +49,24 @@ export type FinishTaskResult =
 	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
 	| { ok: false; message: string };
 
+export interface BatchFinishTaskItem {
+	taskId: string;
+	ok: boolean;
+	target?: string;
+	codename?: string;
+	reportPath?: string;
+	message: string;
+}
+
+export interface BatchFinishTaskResult {
+	ok: boolean;
+	outcome: "done" | "cancelled";
+	results: BatchFinishTaskItem[];
+	succeeded: number;
+	failed: number;
+	message: string;
+}
+
 export type UpdateTaskResult =
 	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; state?: TaskLifecycleState; stateReloadFailed?: true; warnings?: string[]; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
@@ -326,6 +344,11 @@ export interface RuntimeHost {
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
 	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult>;
 	finishTask(actor: string, taskId: string, opts?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
+	finishTasks(
+		actor: string,
+		taskIds: readonly string[],
+		opts?: { outcome?: "done" | "cancelled"; summary?: string },
+	): Promise<BatchFinishTaskResult>;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;
 	/** 只掐结果通道（abort 信号 + 取消通知），按 taskId 精确，不摘 pending。 */

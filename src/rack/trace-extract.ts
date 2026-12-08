@@ -273,6 +273,9 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 						const taskId = shortMetaString(argsObj.taskId);
 						if (taskId && (name === "report" || name === "finish_task" || name === "rework_task" || name === "talk")) {
 							entry.taskId = taskId;
+						} else if (name === "finish_task" && Array.isArray(argsObj.taskIds)) {
+							const ids = argsObj.taskIds.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
+							if (ids.length > 0) entry.taskId = shortMetaString(ids.join(","));
 						}
 						if (name === "report") {
 							const reportKind = shortMetaString(argsObj.kind, 24);

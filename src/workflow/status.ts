@@ -133,10 +133,13 @@ export function describeTool(tool: string, args: unknown): string {
 			break;
 		}
 		case "finish_task": {
-			const taskId = pick("taskId");
+			const single = pick("taskId");
+			const batch = pickArray("taskIds").filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
+			const ids = [...new Set([...(single ? [single] : []), ...batch])];
+			const taskLabel = ids.length > 0 ? ids.join("、") : undefined;
 			const outcome = a.outcome === "cancelled" ? "取消" : a.outcome === "done" ? "结单" : undefined;
 			const summary = pick("summary");
-			detail = [taskId, outcome, summary].filter(Boolean).join(" ") || undefined;
+			detail = [taskLabel, outcome, summary].filter(Boolean).join(" ") || undefined;
 			break;
 		}
 		case "hire": {

@@ -889,24 +889,51 @@ export class DeliveryController {
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
 		}
-		const result = await this.host.finishTask(actor.name, event.taskId, {
+		const ids: string[] = [];
+		const seen = new Set<string>();
+		for (const raw of [...(event.taskId ? [event.taskId] : []), ...(event.taskIds ?? [])]) {
+			const clean = String(raw ?? "").trim();
+			if (!clean || seen.has(clean)) continue;
+			seen.add(clean);
+			ids.push(clean);
+		}
+		if (ids.length === 0) {
+			return { ok: false, text: "finish_task 需要提供 taskId 或非空的 taskIds 列表" };
+		}
+		if (ids.length === 1) {
+			const result = await this.host.finishTask(actor.name, ids[0]!, {
+				outcome: event.outcome,
+				summary: event.summary,
+			});
+			return {
+				ok: result.ok,
+				text: result.message,
+				...(result.ok
+					? {
+							details: {
+								taskId: result.taskId,
+								target: result.target,
+								codename: result.codename,
+								outcome: result.outcome,
+								...(result.reportPath ? { reportPath: result.reportPath } : {}),
+							},
+						}
+					: {}),
+			};
+		}
+		const batch = await this.host.finishTasks(actor.name, ids, {
 			outcome: event.outcome,
 			summary: event.summary,
 		});
 		return {
-			ok: result.ok,
-			text: result.message,
-			...(result.ok
-				? {
-						details: {
-							taskId: result.taskId,
-							target: result.target,
-							codename: result.codename,
-							outcome: result.outcome,
-							...(result.reportPath ? { reportPath: result.reportPath } : {}),
-						},
-					}
-				: {}),
+			ok: batch.ok,
+			text: batch.message,
+			details: {
+				taskIds: ids,
+				outcome: batch.outcome,
+				succeeded: batch.succeeded,
+				failed: batch.failed,
+			},
 		};
 	}
 

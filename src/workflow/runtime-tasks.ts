@@ -29,6 +29,8 @@ import {
 	isRuntimeInstanceActive,
 	messageFrom,
 	type AssignedTaskRecord,
+	type BatchFinishTaskItem,
+	type BatchFinishTaskResult,
 	type FinishTaskResult,
 	type QueuedTask,
 	type ReloadTask,
@@ -1818,6 +1820,132 @@ export class TaskController {
 		} finally {
 			this.finishingTasks.delete(cleanId);
 		}
+	}
+
+	/**
+	 * 批量结单多条任务：按「子单优先于父单 / 成员单优先于 boss 根单」拓扑排序后逐条调用 `finishTask`，
+	 * 允许模型在单次调用里把多条子单连同父单/根单一次收口；单条失败不阻断其余任务，逐项回报成败。
+	 */
+	async finishTasks(
+		actor: string,
+		taskIds: readonly string[],
+		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+	): Promise<BatchFinishTaskResult> {
+		const outcome: "done" | "cancelled" = options.outcome === "cancelled" ? "cancelled" : "done";
+		const unique: string[] = [];
+		const seen = new Set<string>();
+		for (const raw of taskIds) {
+			const clean = String(raw ?? "").trim();
+			if (!clean || seen.has(clean)) continue;
+			seen.add(clean);
+			unique.push(clean);
+		}
+		if (unique.length === 0) {
+			return {
+				ok: false,
+				outcome,
+				results: [],
+				succeeded: 0,
+				failed: 0,
+				message: "finish_task 需要提供至少一个有效的 taskId。",
+			};
+		}
+
+		this.host.reload();
+		const ordered = this.orderBatchFinishIds(unique);
+		const results: BatchFinishTaskItem[] = [];
+		let succeeded = 0;
+		let failed = 0;
+		for (const id of ordered) {
+			const res = await this.finishTask(actor, id, options);
+			if (res.ok) {
+				succeeded += 1;
+				results.push({
+					taskId: res.taskId,
+					ok: true,
+					target: res.target,
+					codename: res.codename,
+					...(res.reportPath ? { reportPath: res.reportPath } : {}),
+					message: res.message,
+				});
+			} else {
+				failed += 1;
+				results.push({
+					taskId: id,
+					ok: false,
+					message: res.message,
+				});
+			}
+		}
+
+		const actionLabel = outcome === "cancelled" ? "取消" : "验收结单";
+		const header =
+			failed === 0
+				? `已批量${actionLabel} ${succeeded} 项任务：`
+				: succeeded > 0
+					? `批量${actionLabel}部分完成（成功 ${succeeded} / 失败 ${failed}）：`
+					: `批量${actionLabel}失败（共 ${failed} 项）：`;
+		const lines = results.map((item) => {
+			const mark = failed === 0 ? "-" : item.ok ? "✓" : "✗";
+			const who = item.codename ? `（${item.codename}）` : "";
+			return `${mark} ${item.taskId}${who}：${item.message}`;
+		});
+		return {
+			ok: failed === 0,
+			outcome,
+			results,
+			succeeded,
+			failed,
+			message: `${header}\n${lines.join("\n")}`,
+		};
+	}
+
+	/** 批量结单拓扑排序：子任务先于父任务/根任务、非 boss 成员任务先于 boss 根任务，同层保持调用顺序。 */
+	private orderBatchFinishIds(ids: readonly string[]): string[] {
+		if (ids.length <= 1) return [...ids];
+		const idSet = new Set(ids);
+		const indexOf = new Map(ids.map((id, idx) => [id, idx]));
+		const dependents = new Map<string, Set<string>>();
+		const inDegree = new Map<string, number>();
+		for (const id of ids) {
+			dependents.set(id, new Set());
+			inDegree.set(id, 0);
+		}
+		const addEdge = (before: string, after: string): void => {
+			if (before === after || !idSet.has(before) || !idSet.has(after)) return;
+			const next = dependents.get(before)!;
+			if (next.has(after)) return;
+			next.add(after);
+			inDegree.set(after, (inDegree.get(after) ?? 0) + 1);
+		};
+		const bossRoots = ids.filter((id) => this.host.assignedTasks.get(id)?.target === "boss");
+		for (const id of ids) {
+			const rec = this.host.assignedTasks.get(id);
+			if (!rec) continue;
+			if (rec.parentTaskId) addEdge(id, rec.parentTaskId);
+			if (rec.rootTaskId) addEdge(id, rec.rootTaskId);
+			if (rec.target !== "boss") {
+				for (const rootId of bossRoots) addEdge(id, rootId);
+			}
+		}
+		const ready = ids.filter((id) => (inDegree.get(id) ?? 0) === 0);
+		const ordered: string[] = [];
+		const emitted = new Set<string>();
+		while (ready.length > 0) {
+			ready.sort((a, b) => (indexOf.get(a) ?? 0) - (indexOf.get(b) ?? 0));
+			const current = ready.shift()!;
+			ordered.push(current);
+			emitted.add(current);
+			for (const next of dependents.get(current) ?? []) {
+				const rem = (inDegree.get(next) ?? 1) - 1;
+				inDegree.set(next, rem);
+				if (rem === 0) ready.push(next);
+			}
+		}
+		for (const id of ids) {
+			if (!emitted.has(id)) ordered.push(id);
+		}
+		return ordered;
 	}
 
 	private async finishTaskLocked(

@@ -52,6 +52,7 @@ import {
 	unregisterRuntimeInstance,
 	type AssignedTaskRecord,
 	type DelegateEvent,
+	type BatchFinishTaskResult,
 	type FinishTaskResult,
 	type HireInput,
 	type HireResult,
@@ -84,6 +85,7 @@ import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
 	AssignedTaskRecord,
+	BatchFinishTaskResult,
 	FinishTaskResult,
 	HireInput,
 	HireResult,
@@ -461,6 +463,7 @@ export class StewardRuntime {
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
 			reworkTask: (from, taskId, text, signal) => rt.reworkTask(from, taskId, text, signal),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
+			finishTasks: (actor, taskIds, opts) => rt.finishTasks(actor, taskIds, opts),
 			pendingApproval: () => rt.pendingApproval(),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
 			quiesceTasks: (taskIds) => rt.tasks.quiesceTasks(taskIds),
@@ -2121,6 +2124,14 @@ export class StewardRuntime {
 		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
 	): Promise<FinishTaskResult> {
 		return this.tasks.finishTask(actor, taskId, options);
+	}
+
+	finishTasks(
+		actor: string,
+		taskIds: readonly string[],
+		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+	): Promise<BatchFinishTaskResult> {
+		return this.tasks.finishTasks(actor, taskIds, options);
 	}
 
 	updateTask(

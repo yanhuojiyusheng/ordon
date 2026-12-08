@@ -7866,3 +7866,188 @@ await check("task-model/pause-resume-parallel-metrics：非写角色 4 条并行
 		}
 	}
 });
+
+await check("task-model/batch-finish-task：Boss 与部长 finish_task 支持 taskIds 一次批量结单（子单先于父/根单、部分失败逐项回报、RPC 与状态格式化）", async () => {
+	const { createFinishTaskTool } = await load("tools/boss/finish-task.js");
+	const { createMemberFinishTaskTool } = await load("tools/member/finish-task.js");
+	const { describeTool } = await load("workflow/status.js");
+	const { dir, paths } = freshProject("batch-finish-task");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "阿诚", role: "manager", department: "研发部" },
+		{ name: "w1", codename: "阿宁", role: "worker", department: "研发部" },
+		{ name: "w2", codename: "阿澄", role: "worker", department: "研发部" },
+	]);
+	team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1", "w2"] }];
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	rt.start();
+	rt.pool.setContext = async () => {};
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	try {
+		const now = Date.now();
+		// 1) Boss 一次批量结单：故意把根任务 t-root 排在最前且重复传 t-sub1，应自动拓扑排序先结子单再结根单
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-root", {
+				taskId: "t-root",
+				target: "boss",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "总目标根任务",
+				state: "active",
+				reportPath: `${paths.reports}/t-root.md`,
+				createdAt: now,
+			});
+			tasks.set("t-sub1", {
+				taskId: "t-sub1",
+				target: "m1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				parentTaskId: "t-root",
+				rootTaskId: "t-root",
+				text: "子任务 1",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-sub1.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-sub2", {
+				taskId: "t-sub2",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				parentTaskId: "t-root",
+				rootTaskId: "t-root",
+				text: "子任务 2",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-sub2.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			markDirty();
+		}, { strict: true });
+
+		const clearedPlans = [];
+		const bossTool = createFinishTaskTool(() => rt, (entry) => clearedPlans.push(entry));
+		const batchRes = await bossTool.execute(
+			"call-batch-1",
+			{ taskIds: ["t-root", "t-sub1", "t-sub2", "t-sub1"] },
+			undefined,
+			undefined,
+			{},
+		);
+		assert(!batchRes.isError, `乱序传入 [根单, 子单1, 子单2] 应一次批量结清：${batchRes.content[0]?.text}`);
+		assert(batchRes.details?.status === "batch" && batchRes.details.succeeded === 3 && batchRes.details.failed === 0, `回执明细应记 3 成功 0 失败：${JSON.stringify(batchRes.details)}`);
+		assert(rt.assignedTasks.size === 0, `批量结单后账本应清空，实际剩余：${[...rt.assignedTasks.keys()].join(",")}`);
+		assert(clearedPlans.some((entry) => entry.taskId === "t-root" && entry.bossPlan === null), `批量结清含根单时应写入 bossPlan=null 快照：${JSON.stringify(clearedPlans)}`);
+
+		// 2) 部分失败不阻断：1 条待验收成功 + 1 条尚有未结子单的父任务拒 done + 1 条不存在
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-ok", {
+				taskId: "t-ok",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "可结单",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-ok.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-parent-blocked", {
+				taskId: "t-parent-blocked",
+				target: "m1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "还有未结子单的父任务",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-parent-blocked.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-open-child", {
+				taskId: "t-open-child",
+				target: "w2",
+				assigner: "m1",
+				assignerLabel: "阿诚",
+				assignerDepartment: "研发部",
+				parentTaskId: "t-parent-blocked",
+				text: "未在本次批次里的在途子单",
+				state: "active",
+				reportPath: `${paths.reports}/t-open-child.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			markDirty();
+		}, { strict: true });
+		const partialRes = await bossTool.execute(
+			"call-batch-2",
+			{ taskIds: ["t-ok", "t-parent-blocked", "t-ghost"] },
+			undefined,
+			undefined,
+			{},
+		);
+		assert(partialRes.isError === true, `部分失败应标 isError=true 提醒模型：${JSON.stringify(partialRes)}`);
+		assert(partialRes.details?.status === "batch" && partialRes.details.succeeded === 1 && partialRes.details.failed === 2, `应精确统计 1 成功 2 失败：${JSON.stringify(partialRes.details)}`);
+		assert(!rt.assignedTasks.has("t-ok") && rt.assignedTasks.has("t-parent-blocked"), "成功的 t-ok 应已移除，失败的 t-parent-blocked 应保留");
+
+		// 3) 部长侧 finish_task 经 member_rpc 一次批量结清多条下属工单
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-m1", {
+				taskId: "t-m1",
+				target: "w1",
+				assigner: "m1",
+				assignerLabel: "阿诚",
+				assignerDepartment: "研发部",
+				assignerGeneration: 1,
+				text: "研发任务 A",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-m1.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-m2", {
+				taskId: "t-m2",
+				target: "w2",
+				assigner: "m1",
+				assignerLabel: "阿诚",
+				assignerDepartment: "研发部",
+				assignerGeneration: 1,
+				text: "研发任务 B",
+				state: "pending_review",
+				reportedDone: true,
+				reportPath: `${paths.reports}/t-m2.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			markDirty();
+		}, { strict: true });
+
+		const memberTool = createMemberFinishTaskTool(
+			1,
+			() => true,
+			async (event) => rt.delivery.handleMemberRpc({ name: "m1", generation: 1 }, event),
+		);
+		const emptyRefusal = await memberTool.execute("m-empty", {});
+		assert(emptyRefusal.isError === true, "空 taskId/taskIds 应拒绝");
+
+		const mgrBatch = await memberTool.execute("m-batch", { taskIds: ["t-m1", "t-m2"] });
+		assert(!mgrBatch.isError, `部长经 member_rpc 批量结单应成功：${mgrBatch.content[0]?.text}`);
+		assert(!rt.assignedTasks.has("t-m1") && !rt.assignedTasks.has("t-m2"), "部长批量结单后两条下属工单均应移除");
+
+		// 4) 状态格式化兼容 taskIds
+		const detail = describeTool("finish_task", { taskIds: ["t-m1", "t-m2"], outcome: "done" });
+		assert(detail === "finish_task t-m1、t-m2 结单", `describeTool 应展示批量任务号：${detail}`);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
