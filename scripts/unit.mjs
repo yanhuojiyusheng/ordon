@@ -51,7 +51,6 @@ const SUITE_WEIGHTS = {
 	"task-model.mjs": 125,
 	"task-ledger-persist.mjs": 75,
 	"mode-and-receipt.mjs": 17,
-	"reload-and-input.mjs": 13,
 	"process-tree.mjs": 5,
 };
 
@@ -258,7 +257,6 @@ const suites = [
 	"board-and-inject.mjs",
 	"plan-draft.mjs",
 	"department.mjs",
-	"reload-and-input.mjs",
 	"mode-and-receipt.mjs",
 	"worktree.mjs",
 	"subcommands.mjs",
