@@ -28,7 +28,16 @@ const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
  */
 // 正向匹配用："分支里是否含 Steward 状态提交" 的历史守卫也会查嵌套路径（mergeWorktree）。
 const STATE_PATHSPECS = [...STATE_PATHS.map((path) => `:(top,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,glob)**/${path}/**`)];
-const PROJECT_PATHS = [".", ...STATE_PATHS.map((path) => `:(top,exclude,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,exclude,glob)**/${path}/**`)];
+// 合并时参与提交的项目路径：全部路径 + 排除 Steward 状态目录。
+// 排除项不能用 `:(top,exclude,literal)`：literal 会把顶层状态目录当成「用户显式点名」的路径，
+// 而它通常正被 `.gitignore` 忽略（本仓就忽略了 `.pi/`），于是 `git add -A -- . ...` 直接报
+// `The following paths are ignored by one of your .gitignore files: .pi`，整次 merge 失败。
+// 改用 exclude + glob 的目录级与内容级两条路径：通配前缀同时覆盖顶层与任意深度的同名目录，
+// 且不会触发「显式点名忽略路径」的报错；`.pi/other` 这类非状态内容照旧可提交。
+const PROJECT_PATHS = [
+	".",
+	...STATE_PATHS.flatMap((path) => [`:(top,exclude,glob)**/${path}`, `:(top,exclude,glob)**/${path}/**`]),
+];
 /** 依赖目录里的东西每条 worktree 都有，列进回执只会把真正的交付物淹掉。 */
 const DEPENDENCY_PATHSPECS = [":(top,exclude,literal)node_modules", ":(top,exclude,glob)**/node_modules/**"];
 /** 回执里最多点名几个被忽略的交付物，其余只报条数。 */
