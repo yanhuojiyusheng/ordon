@@ -376,7 +376,7 @@ pnpm check          # 类型检查、lint、单测、文档断言（默认精简
 pnpm check:verbose  # 同 pnpm check，展开全部通过明细（等价于 PI_UNIT_VERBOSE=1 pnpm check）
 pnpm typecheck      # tsc --noEmit
 pnpm lint           # Biome 检查 src/ 和 scripts/ 中的 TypeScript 和 JavaScript
-pnpm unit           # 单测与本地 rack 集成检查（支持按域筛选与明细：pnpm unit worktree --verbose）
+pnpm unit           # 整套 Vitest 单测（= vitest run；可传测试文件或 -t 关键字筛选，明细看 PI_UNIT_VERBOSE=1）
 pnpm check:docs     # 文档断言（传 --verbose / -v 展开全部通过明细）
 pnpm analyze:tokens # 分析 .pi/steward/logs/token-trace.jsonl（可传 --sessions / --file / --json）
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
@@ -389,7 +389,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-单测按功能域放在 [`scripts/unit/`](scripts/unit/)，由 `scripts/unit.mjs` 按清单执行（也可传 `node scripts/unit.mjs <suite...>` 只跑指定功能域，如 `pnpm unit worktree`）。新增功能域时也要更新 runner 清单。`pnpm unit` 默认开启源码指纹构建缓存（相同 `src/` / 配置直接复用已编产物，可用 `--no-cache` 或 `PI_UNIT_NO_CACHE=1` 关闭）与多域进程池并行（可用 `-j <N>` / `--jobs <N>` / `PI_UNIT_JOBS` 调并发，或 `--serial` 强制串行）。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整输出缓冲日志与失败明细），排查明细时可加 `--verbose` / `-v` 或设置 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`）。每条用例都被 `await`，异步失败照样计入失败。构建目录按运行隔离（缓存目录按内容指纹原子发布），runner 会核对「源码注册了几条 vs 实际跑了几条」。`PI_UNIT_SELF_FAIL=1 pnpm unit` 可验证失败能传递为非零退出码。需要模型响应的单测使用本地夹具。
+单测全部在 [`test/`](test/) 下按功能域写成 `*.test.ts`（Vitest 4），`pnpm unit` 即 `vitest run`：默认整套跑，也可只跑指定文件（`pnpm unit test/workflow/task-model-tree.test.ts`）或用 `-t <关键字>` 按标题筛选。Vitest 用 `pool: "forks"` 的 fork 进程隔离——SQLite 文件锁、`process.chdir`、spawn 与信号竞态在独立进程池里最稳。异步失败不会被吞掉：未 `await` 的拒绝会让该文件连同整套 `pnpm unit` 一起红，不存在「跑完了但其实没断言」的静默通过。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整展开），排查明细时设 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`，同一开关也会把 Vitest 切到 verbose reporter 并关掉 `silent`）。需要模型响应的单测一律使用本地夹具（临时 `PI_CODING_AGENT_DIR` + 本地 openai-completions 端点），不依赖真实凭据与环境里的任意 `*_API_KEY`。
 
 [CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
 

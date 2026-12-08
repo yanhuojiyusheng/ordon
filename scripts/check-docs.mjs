@@ -27,10 +27,7 @@ const readRuntimeBundle = () => [
 	"src/workflow/runtime-delivery.ts",
 	"src/workflow/runtime-tasks.ts",
 ].map(read).join("\n");
-const unitScripts = ["scripts/unit.mjs", ...readdirSync(join(root, "scripts/unit"), { withFileTypes: true })
-	.filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
-	.map((entry) => `scripts/unit/${entry.name}`)];
-// 迁移期双轨：`test/**/*.test.ts` 也要纳入文档断言与条数对账，直到旧 runner 退役。
+// 单轨：旧 runner（`scripts/unit.mjs` + `scripts/unit/`）已在 Phase 4 退役，用例全部在 `test/**/*.test.ts`。
 const listTestFiles = (dir, prefix = "test") =>
 	readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
 		const rel = `${prefix}/${entry.name}`;
@@ -39,15 +36,15 @@ const listTestFiles = (dir, prefix = "test") =>
 	});
 const testScripts = listTestFiles("test");
 /**
- * 迁移期旧域退出清单：迁到 `test/` 的域必须删掉旧 `.mjs`（否则双份用例与旧 runner 继续跑），
- * 且新文件逐条保留原用例名，防止迁移时悄悄丢用例或改名。
+ * 旧域退出清单：迁到 `test/` 的域必须删掉旧 `.mjs`，且新文件逐条保留原用例名，
+ * 防止迁移时悄悄丢用例或改名。
  *
- * 注意：本清单**仅作 Phase 0 样例守卫**——只覆盖骨架期已迁的那一个域，防止多路并行迁移时
- * 样例被误删/误改名；Phase 1+ 各域由各子单自行校验全量条数，勿向这里堆全量清单（会撞冲突）。
+ * 注意：本清单只留一条 Phase 0 样例守卫（`authz`，6 条），证明「用例名逐条保留、条数对得上」这条口径
+ * 没被后人放松；旧 runner 路径已删由下面的「必须不存在」断言统一兜住，全量条数由 `test/` 下的 Vitest 用例
+ * 与门禁表基线对账，勿向这里堆全量清单（会撞冲突）。
  */
 const migratedDomains = [
 	{
-		legacy: "scripts/unit/authz.mjs",
 		file: "test/team/authz.test.ts",
 		cases: [
 			"H2：主管不能解雇别的部门的人（越权被拒）",
@@ -307,15 +304,19 @@ check("M12：README 写清 attach、delivery、switch 的行为", () => {
 	assert(index.includes("const want = restText.trim();"), "delivery 必须用解析后的 restText，而不是原串某个字符");
 });
 
-// M14：测试基建的口径也要写进文档，否则下次有人再「加用例忘了 await」没人知道。
-check("M14：README 写清 unit 的异步/对账口径", () => {
-	for (const word of ["异步失败照样计入失败", "源码注册了几条 vs 实际跑了几条", "PI_UNIT_SELF_FAIL=1", "构建目录按运行隔离"]) {
+// M14：测试基建的口径也要写进文档，否则下次有人再「加用例忘了 await / 忘了隔离」没人知道。
+// 双轨期这条钉的是旧 runner 的 context.mjs；单轨后改钉 Vitest 配置与 README 写法。
+check("M14：README 写清 Vitest 单测的隔离与失败口径", () => {
+	for (const word of ["异步失败不会被吞掉", "fork 进程隔离", "PI_UNIT_VERBOSE=1", "本地夹具"]) {
 		assert(readme.includes(word), `README 要提到「${word}」`);
 	}
-	const unit = read("scripts/unit.mjs");
-	assert(read("scripts/unit/lib/context.mjs").includes("await fn();"), "check 必须 await 用例");
-	assert(unit.includes("const registered ="), "必须有条数对账");
-	assert(!/join\(tmpdir\(\), "steward-unit"\)\s*;/.test(unit), "构建目录不能再按固定名写死");
+	const vitestConfig = read("vitest.config.ts");
+	assert(/pool:\s*"forks"/.test(vitestConfig), "vitest.config.ts 必须用 forks 进程池（文件锁/信号竞态要靠进程隔离）");
+	assert(vitestConfig.includes("PI_UNIT_VERBOSE"), "vitest.config.ts 要认 PI_UNIT_VERBOSE（verbose reporter + silent: false）");
+	assert(
+		!existsSync(join(root, "scripts/unit.mjs")) && !existsSync(join(root, "scripts/unit")),
+		"旧 runner 必须已退役",
+	);
 });
 
 // M14：审批的「小额度 / 无时限 / 硬上限」在文档里必须写全，且与代码同源。
@@ -362,7 +363,7 @@ check("结案表：21 项齐全，且点名的断言都真实存在", () => {
 	for (const id of ids) {
 		assert(new RegExp(`^\\| ${id} \\|`, "m").test(table), `结案表缺少 ${id} 这一行`);
 	}
-	const scripts = [...unitScripts, ...testScripts, "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
+	const scripts = [...testScripts, "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
 		.map((f) => {
 			try {
 				return read(f);
@@ -637,7 +638,6 @@ check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 // 并逐条核对原用例名仍在，防止迁移时丢用例或改名。
 check("迁移：已迁域退出旧 runner，且用例名逐条保留", () => {
 	for (const domain of migratedDomains) {
-		assert(!existsSync(join(root, domain.legacy)), `已迁域旧文件仍在：${domain.legacy}`);
 		assert(existsSync(join(root, domain.file)), `已迁域新文件缺失：${domain.file}`);
 		const text = read(domain.file);
 		// 计数要认 `it(...)` 与 `it.skipIf(...)(...)` / `it.each(...)(...)` 等变体，一律算一条注册。
@@ -651,13 +651,11 @@ check("迁移：已迁域退出旧 runner，且用例名逐条保留", () => {
 });
 
 // 收尾门禁表只校验「实测条数 >= 文档基线」，避免并行 worktree 新增单测时反复在同一行撞冲突；
-// 真正的用例漏跑/忘 await 由 scripts/unit.mjs 内部的 executed === registered 动态对账守住。
+// 真正的用例漏跑/漏注册由 Vitest 自身执行报告（`pnpm unit` 的 passed/failed 汇总）守住。
 check("结案表：门禁表基线不高于实测条数", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
-	// 双轨期：旧 runner 的 `await check(` 与 Vitest 的 `it(` 一起计入实测条数。
-	const unitCount =
-		unitScripts.flatMap((file) => read(file).match(/^await check\(/gm) ?? []).length +
-		testScripts.flatMap((file) => read(file).match(/^\s*it(?:\.\w+[^(\n]*)?\s*\(/gm) ?? []).length;
+	// 单轨：实测条数只数 `test/**/*.test.ts` 里的 `it(...)` 注册。
+	const unitCount = testScripts.flatMap((file) => read(file).match(/^\s*it(?:\.\w+[^(\n]*)?\s*\(/gm) ?? []).length;
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
 	const latestIdx = table.lastIndexOf("## 本轮收尾门禁");
@@ -821,7 +819,7 @@ check("仓库地图：文档必须写状态根 `<paths.root>/map.md`，不得再
 
 // 仓库级冲突标记扫描：手工解冲突时残留的 `<<<<<<< ` / `=======` / `>>>>>>> ` 能进提交，
 // 而 tsc/biome/unit 都不看这些，只有人眼 grep 能发现（此前 README.md 与 docs/DESIGN.md 就漏过）。
-// 扫描范围是**全部 Git 已跟踪文件**（含 `.github/workflows`、配置与 `scripts/unit` 夹具），
+// 扫描范围是**全部 Git 已跟踪文件**（含 `.github/workflows`、配置与 `test/` 夹具），
 // 不再按目录排除——真实冲突落在单测夹具里同样是坏提交。
 // 判定口径（务必如实）：列首 7 位 `<<<<<<< ` 起标记与 7 位 `>>>>>>> ` 收标记**各自独立上报**（孤立残留同样要拦）；
 // 只有 7 位 `=======` 分隔行按「块」判定——仅当已在起标记之后才报（块外的 `=======` 可能是 setext 下划线或横幅）。
@@ -903,12 +901,12 @@ const scanConflictMarkers = (repoRoot = root) =>
 		return text === undefined ? [] : conflictMarkerHits(file, text);
 	});
 
-check("仓库：全部 Git 已跟踪文件不得残留未解决冲突标记（含 workflow/配置/scripts·unit，二进制安全）", () => {
+check("仓库：全部 Git 已跟踪文件不得残留未解决冲突标记（含 workflow/配置/test 夹具，二进制安全）", () => {
 	const targets = conflictScanTargets();
 	assert(
 		["README.md", "package.json", "biome.json"].every((file) => targets.includes(file)) &&
 			targets.some((file) => file.startsWith(".github/workflows/")) &&
-			targets.some((file) => file.startsWith("scripts/unit/")),
+			targets.some((file) => file.startsWith("test/helpers/")),
 		`冲突标记扫描范围缺项（必须覆盖 workflow/配置/单测夹具）：${targets.length} 个文件`,
 	);
 	const hits = scanConflictMarkers();
@@ -918,7 +916,7 @@ check("仓库：全部 Git 已跟踪文件不得残留未解决冲突标记（�
 // 合成 Git 仓自测：真实仓里没有冲突，所以用临时仓把「命中」「不误报」「不扫未跟踪」一次钉住。
 // 注意标记串一律用 repeat 拼接，不能在本文件里写出列首字面量（本文件自己也在扫描范围内）。
 // fixture 的 git 操作只碰临时仓的 index（init/add/update-index），不 commit：不依赖用户 hook、签名或身份配置。
-check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/unit，setext·行内·8 位·非普通文件与未跟踪不误报）", () => {
+check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/test 夹具，setext·行内·8 位·非普通文件与未跟踪不误报）", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-conflict-selftest-"));
 	try {
 		const write = (file, lines) => {
@@ -938,7 +936,7 @@ check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/
 		const conflictedFiles = [
 			".github/workflows/ci.yml",
 			"package.json",
-			"scripts/unit/fixture.mjs",
+			"test/helpers/fixture.ts",
 		];
 		for (const file of conflictedFiles) write(file, block("HEAD"));
 		// 合法字面量：setext 下划线、行内引用、8 位标记串。
@@ -960,7 +958,7 @@ check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/
 		// 两者都必须在扫描时跳过而不是崩或误报。
 		const symlinkFiles = [];
 		if (process.platform !== "win32") {
-			symlinkSync("scripts/unit/fixture.mjs", join(dir, "link.md"));
+			symlinkSync("test/helpers/fixture.ts", join(dir, "link.md"));
 			git("add", "link.md");
 			symlinkFiles.push("link.md");
 		}
@@ -1011,7 +1009,7 @@ check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/
 			const hitFiles = [...new Set(hits.map((hit) => hit.slice(0, hit.lastIndexOf(":"))))].sort();
 			assert(
 				JSON.stringify(hitFiles) === JSON.stringify([...conflictedFiles].sort()),
-				`自测：必须且只命中 workflow/config/unit 三处：${JSON.stringify(hitFiles)}`,
+				`自测：必须且只命中 workflow/config/test 三处：${JSON.stringify(hitFiles)}`,
 			);
 			assert(
 				hits.length === conflictedFiles.length * 3,

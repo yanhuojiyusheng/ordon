@@ -5,6 +5,7 @@ import { defineConfig, type Plugin } from "vitest/config";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const srcDir = resolve(root, "src");
+const verbose = process.env.PI_UNIT_VERBOSE === "1";
 
 /**
  * `src/` 内部按 NodeNext 约定写相对 `.js` 后缀（`rack.ts` 直跑链路还必须带 `.ts`）；
@@ -46,7 +47,8 @@ export default defineConfig({
 		},
 		unstubEnvs: true,
 		restoreMocks: true,
-		reporters: process.env.GITHUB_ACTIONS ? ["dot", "github-actions"] : ["dot"],
-		silent: "passed-only",
+		// PI_UNIT_VERBOSE=1：`pnpm check:verbose` 用同一开关同时展开单测与 check:docs 的逐条明细。
+		reporters: [verbose ? "verbose" : "dot", ...(process.env.GITHUB_ACTIONS ? ["github-actions"] : [])],
+		silent: verbose ? false : "passed-only",
 	},
 });

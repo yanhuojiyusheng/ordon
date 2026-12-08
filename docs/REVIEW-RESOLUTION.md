@@ -25,7 +25,7 @@
 | M11 | 已修：管理工具首回执只报「已提交」，处理结论自动发回发起人；笔记随活投递 | `pnpm unit` → `M11：被拒的派活只回「已提交」…`、`M11：被拒的派活结论里不出现「已派给」`、`M11：笔记真的随下一次任务带进去` | 回执改回「已派给」/ 笔记不拼 prompt → 红 |
 | M12 | 已修：attach 不改标题；delivery 用解析后的模式；switch 认代号、重名报错 | `pnpm unit` → `M12：/steward attach 不动任务标题`、`M12：/steward delivery 用解析后的模式`、`M12：/steward switch 认代号；代号重名时报错而不是猜人`；`scripts/check-docs.mjs` → `M12：README 写清 attach、delivery、switch 的行为` | 四种退化各红一次 |
 | M13 | 已修：落盘只留工具名（`currentToolName`），注入块不含实时工具与参数，参数仅内存 | `pnpm unit` → `M13：status json 里不留命令原文，只留工具名`、`M13：注入块不泄漏工具参数与实时工具态`；`scripts/check-docs.mjs` → `M13：README 说明落盘脱敏` | 不剥 `currentTool` / 注入回退 → 红 |
-| M14 | 已修：`check` 真正 await；构建目录按运行隔离；跑完对账注册数 vs 执行数 | `pnpm unit` → `M14：异步用例里的断言失败会被计入失败`、`文档口径：审批阈值的三要素与 README 描述一致`；`scripts/check-docs.mjs` → `M14：README 写清 unit 的异步/对账口径`、`M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一致` | 去掉 await → 故意抛错用例变 PASS；条数差 1 → 红 |
+| M14 | 已修（单轨 Vitest）：异步失败不被吞；`forks` 进程隔离；旧 runner 退役且门禁表基线不高于实测条数 | `pnpm unit` → `M14：异步用例里的断言失败会被计入失败`、`文档口径：审批阈值的三要素与 README 描述一致`；`scripts/check-docs.mjs` → `M14：README 写清 Vitest 单测的隔离与失败口径`、`M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一致` | 不 `await` → 故意抛错用例变红；`pool` 改回线程池 → 门禁红；门禁表基线高于实测条数 → 红 |
 | L1 | 已修：README / package.json / `VERSION` 三处一致；e2e 条数与脚本对账 | `scripts/check-docs.mjs` → `L1：README 版本号与 package.json / src/extension/steward.ts 一致`、`L1：README 写的 e2e 条数与脚本一致` | 写 v0.4.0 / 写 16 项 → 红 |
 | L2 | 已修：`engines.node >= 22.19.0` | `scripts/check-docs.mjs` → `L2：engines.node 不低于 22.19.0` | 改回 `>=22` → 红 |
 
@@ -99,7 +99,7 @@
 | 命令或场景 | 结果 |
 | --- | --- |
 | `pnpm typecheck` | 通过 |
-| `pnpm unit` | ≥ 566 项全部通过（正常环境；实时条数以 `pnpm unit` 输出为准） |
+| `pnpm unit` | ≥ 954 项全部通过（正常环境；实时条数以 `pnpm unit` 输出为准） |
 | `pnpm check:docs` | ≥ 23 项全部通过（实时条数以 `pnpm check:docs` 输出为准） |
 | `pnpm e2e --budget 340` | ≥ 29 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 项通过 |
