@@ -9,7 +9,6 @@ const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[必填] 要打回返工的任务编号（t-xxx）" }),
 	text: Type.String({
 		minLength: 1,
-		maxLength: REWORK_MAX_CHARS,
 		description: `[必填] 本轮增量修改要求或验收未通过的具体缺口（限 ${REWORK_MAX_CHARS} 字内，写清问题点、file:line 与回归判据；禁贴完整原始日志）`,
 	}),
 });

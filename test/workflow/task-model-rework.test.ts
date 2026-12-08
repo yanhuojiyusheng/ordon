@@ -4,11 +4,14 @@ import { stewardPaths, notesFile, } from "../../src/project/paths.ts";
 import * as __load4 from "../../src/rack/member-tasks.ts";
 import * as __load1 from "../../src/rack/rack-protocol.ts";
 import * as __load2 from "../../src/tools/boss/rework-task.ts";
+import { createTalkTool as createBossTalkTool } from "../../src/tools/boss/talk.ts";
 import * as __load5 from "../../src/tools/boss/update-task.ts";
 import * as __load0 from "../../src/tools/member/index.ts";
 import * as __load7 from "../../src/tools/member/report.ts";
 import * as __load3 from "../../src/tools/member/rework-task.ts";
+import { createTalkTool as createMemberTalkTool } from "../../src/tools/member/talk.ts";
 import * as __load6 from "../../src/tools/member/update-task.ts";
+import { hireApproved } from "../helpers/team-factory.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import type { ReportEvent } from "../../src/workflow/runtime-types.ts";
@@ -65,16 +68,16 @@ it("report(kind=done) 自动绑定单活跃 taskId：单 active 自动补齐进 
 			multiText.includes("t-par-2"), `多条并行 active 工单省略 taskId 应拒绝并列出候选：${JSON.stringify(multiDone)}`).toBeTruthy();
 });
 
-it("rework_task 扩容至 1200 字并持久化 [最新返工要求] 至状态块与 get_task，且 talk 对 pending_review 下属附加 rework_task 提醒", async () => {
+it("rework_task 扩容至 2400 字（去掉 Schema maxLength 走友好中文报错）并持久化 [最新返工要求] 至状态块与 get_task，且 talk 对 pending_review 下属附加 rework_task 提醒", async () => {
 	const { REWORK_MAX_CHARS, TALK_MAX_CHARS, validateReworkText } = __load1;
 	const { createReworkTaskTool } = __load2;
 	const { createMemberReworkTaskTool } = __load3;
 	const { readMemberTasksFromDisk } = __load4;
 
-	expect(REWORK_MAX_CHARS === 1200 && TALK_MAX_CHARS === 400, `REWORK_MAX_CHARS 应为 1200、TALK_MAX_CHARS 保持 400：${REWORK_MAX_CHARS}/${TALK_MAX_CHARS}`).toBeTruthy();
-	const midText = `请修复空数组与并发锁边界：${"详".repeat(650)}`;
-	expect(validateReworkText(midText).ok, "600+ 字返工要求必须放行").toBe(true);
-	expect(validateReworkText("超".repeat(1201)).ok, "超过 1200 字返工要求必须拦截").toBe(false);
+	expect(REWORK_MAX_CHARS === 2400 && TALK_MAX_CHARS === 400, `REWORK_MAX_CHARS 应为 2400、TALK_MAX_CHARS 保持 400：${REWORK_MAX_CHARS}/${TALK_MAX_CHARS}`).toBeTruthy();
+	const midText = `请修复空数组与并发锁边界：${"详".repeat(1650)}`;
+	expect(validateReworkText(midText).ok, "1650+ 字返工要求必须放行").toBe(true);
+	expect(validateReworkText("超".repeat(2401)).ok, "超过 2400 字返工要求必须拦截").toBe(false);
 
 	const dir = initGitRepo("steward-rework-persist-");
 	try {
@@ -93,24 +96,45 @@ it("rework_task 扩容至 1200 字并持久化 [最新返工要求] 至状态块
 			const talkNoId = await rt.sendTalk("boss", "w1", "确认一下你是否覆盖了空指针分支？");
 			expect(talkNoId.ok && talkNoId.message.includes("rework_task") && talkNoId.message.includes(t1.taskId), `上级向 pending_review 下属发 talk 必须附带 rework_task 提醒：${talkNoId.message}`).toBeTruthy();
 
-			// 2) Boss / Member 工具均放行 >400 字且 <=1200 字返工指令，并将 lastReworkText 持久化进账本、[TASKS] Current 与双侧 get_task
+			// 2) talk 与 rework_task 工具 Schema 不再写死 maxLength，超长时由 execute() 返回精确字数与中文引导
 			const emitted: ReportEvent[] = [];
 			const mgrRework = createMemberReworkTaskTool(1, (ev: RackEvent) => { emitted.push(ev as ReportEvent); return true; });
-			const mgrOk = await callTool(mgrRework, "m-rw", { taskId: t1.taskId, text: midText });
-			expect(!mgrOk.isError && emitted.length === 1, `部长 rework_task 应放行 650+ 字指令：${JSON.stringify(mgrOk)}`).toBeTruthy();
-
 			const bossRework = createReworkTaskTool(() => rt as unknown as StewardRuntime);
+			const bossTalk = createBossTalkTool(() => rt as unknown as StewardRuntime);
+			const memberTalk = createMemberTalkTool(1, "worker", "core", () => true);
+			expect((mgrRework.parameters.properties.text as { maxLength?: number }).maxLength).toBeUndefined();
+			expect((bossRework.parameters.properties.text as { maxLength?: number }).maxLength).toBeUndefined();
+			expect((bossTalk.parameters.properties.text as { maxLength?: number }).maxLength).toBeUndefined();
+			expect((memberTalk.parameters.properties.text as { maxLength?: number }).maxLength).toBeUndefined();
+
+			const overRework = await callTool(mgrRework, "m-rw-over", { taskId: t1.taskId, text: "超".repeat(2405) });
+			expect(overRework.isError).toBe(true);
+			expect(textOf(overRework)).toContain("2405/2400 字");
+			const overTalk = await callTool(memberTalk, "m-talk-over", { target: "boss", text: "长".repeat(412) });
+			expect(overTalk.isError).toBe(true);
+			expect(textOf(overTalk)).toContain("412/400 字");
+
+			// 3) Boss / Member 工具均放行 1650+ 字且 <=2400 字返工指令，并将 lastReworkText 持久化进账本；
+			//    [TASKS] Current 内联截断至 1200 字并指向 get_task，双侧 get_task 均展示全文。
+			const mgrOk = await callTool(mgrRework, "m-rw", { taskId: t1.taskId, text: midText });
+			expect(!mgrOk.isError && emitted.length === 1, `部长 rework_task 应放行 1650+ 字指令：${JSON.stringify(mgrOk)}`).toBeTruthy();
+
 			const rwRes = await callTool(bossRework, "b-rw", { taskId: t1.taskId, text: midText });
-			expect(!rwRes.isError && rwRes.details?.status === "reworked", `Boss rework_task 应成功接受 650+ 字指令：${JSON.stringify(rwRes)}`).toBeTruthy();
+			expect(!rwRes.isError && rwRes.details?.status === "reworked", `Boss rework_task 应成功接受 1650+ 字指令：${JSON.stringify(rwRes)}`).toBeTruthy();
 
 			const stored = rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId);
 			expect(stored?.lastReworkText, `tasks.json 必须持久化 lastReworkText：${JSON.stringify(stored)}`).toBe(midText);
 
 			const memberCtx = rt.memberContextOf("w1")!;
-			expect(memberCtx?.state.includes("[最新返工要求]") && memberCtx.state.includes("请修复空数组与并发锁边界"), `成员状态块 [TASKS] Current 必须持久化注入 [最新返工要求] 防压缩失忆：${memberCtx?.state}`).toBeTruthy();
+			expect(
+				memberCtx?.state.includes("[最新返工要求]") &&
+					memberCtx.state.includes("请修复空数组与并发锁边界") &&
+					memberCtx.state.includes(`… [已截断；完整返工要求：get_task({ taskId: "${t1.taskId}" })]`),
+				`成员状态块 [TASKS] Current 应持久化注入 [最新返工要求]，超 1200 字时附 get_task 指路：${memberCtx?.state}`,
+			).toBeTruthy();
 			const bossTaskView = rt.getTaskText({ taskId: t1.taskId });
 			const memberDiskView = readMemberTasksFromDisk(rt.paths.root, "w1", "worker", t1.taskId);
-			expect(bossTaskView.includes("[最新返工要求]") && memberDiskView.includes("[最新返工要求]"), "双侧 get_task 详情均应展示 [最新返工要求]").toBeTruthy();
+			expect(bossTaskView.includes(midText) && memberDiskView.includes(midText), "双侧 get_task 详情均应展示完整 1650+ 字 [最新返工要求]").toBeTruthy();
 
 			await rt.settlePending(3000);
 			await rt.stopAndWait();
@@ -529,4 +553,60 @@ it("task-model/report-task-id：显式无效或他人工单编号不得被误接
 
 	const auto = await callTool(tool, "r5", { text: "交卷", kind: "done" });
 	expect(!auto.isError && emitted.length === 2 && emitted[1]!.taskId === "t-own-1", `未指定且唯一活跃单仍自动绑定：${JSON.stringify(auto)}`).toBeTruthy();
+});
+
+it("talk 带 taskId 校验：放行发信人自身任务与接收人派出的任务，仍拦截无关第三人工单并提示可省略 taskId", async () => {
+	const dir = initGitRepo("steward-talk-taskid-");
+	try {
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-talk-taskid", deliverToBoss: () => {} });
+		const rt = rtOf(runtime);
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		rt.pool.runTask = async () => ({ status: "done", text: "完成" });
+		try {
+			await hireApproved(runtime, [
+				{ name: "an", codename: "小安", role: "manager", department: "平台组" },
+				{ name: "zhou", codename: "阿舟", role: "worker", department: "平台组" },
+				{ name: "lu", codename: "小陆", role: "worker", department: "平台组" },
+				{ name: "chen", codename: "老陈", role: "reviewer", department: "平台组" },
+			]);
+			const deptTask = await runtime.createTask("an", "平台组总单");
+			const zhouTask = await runtime.createTask("zhou", "阿舟任务", "an", undefined, { readOnly: true });
+			const luTask = await runtime.createTask("lu", "小陆任务", "an", undefined, { readOnly: true });
+			const chenTask = await runtime.createTask("chen", "老陈复审单", "an");
+			await runtime.settlePending(3000);
+
+			// 1) 下属带着自己的 taskId 向部长发 talk（复现阿舟 -> 小安）必须放行
+			const subToMgrOwn = await runtime.sendTalk("zhou", "an", "确认一下边界条件", zhouTask.taskId);
+			expect(subToMgrOwn.ok, `下属带自己 taskId 问部长必须放行：${subToMgrOwn.message}`).toBe(true);
+
+			// 2) 下属向部长询问部长派出的兄弟单上下文（recordById.assigner === target）也放行
+			const subToMgrSibling = await runtime.sendTalk("zhou", "an", "小陆那单接口定了没", luTask.taskId);
+			expect(subToMgrSibling.ok, `下属向派活部长询问同组工单应放行：${subToMgrSibling.message}`).toBe(true);
+
+			// 3) 同级（reviewer -> worker）带着自己的复审 taskId 核实事实必须放行
+			const peerOwn = await runtime.sendTalk("chen", "zhou", "复审时核对一下该分支逻辑", chenTask.taskId);
+			expect(peerOwn.ok, `同级带发信人自己 taskId 沟通应放行：${peerOwn.message}`).toBe(true);
+
+			// 4) 部长带着本部门父任务 taskId 找下属对齐必须放行
+			const mgrParent = await runtime.sendTalk("an", "zhou", "对齐下主单上下文", deptTask.taskId);
+			expect(mgrParent.ok, `部长带自己父任务 taskId 沟通应放行：${mgrParent.message}`).toBe(true);
+
+			// 5) 部长给阿舟发消息却错填小陆的 taskId：仍必须拦截并提示可省略 taskId
+			const wrongSub = await runtime.sendTalk("an", "zhou", "把测试补一下", luTask.taskId);
+			expect(wrongSub.ok).toBe(false);
+			expect(wrongSub.message).toContain("与本次对话双方无关");
+			expect(wrongSub.message).toContain("省略 taskId");
+
+			// 6) 同级阿舟找老陈却填了无关第三方小陆的 taskId：仍必须拦截
+			const wrongPeer = await runtime.sendTalk("zhou", "chen", "顺便看一眼", luTask.taskId);
+			expect(wrongPeer.ok).toBe(false);
+			expect(wrongPeer.message).toContain("与本次对话双方无关");
+		} finally {
+			runtime.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

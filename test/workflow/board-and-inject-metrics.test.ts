@@ -1071,17 +1071,21 @@ it("注入缓存：指纹与「实际渲染物」逐项对齐（Next 120 / 省�
 	expect(omittedLeft.scope, `成员 scope 不该因被省略条目的 title/parentTaskId 而变：${omittedLeft.scope} ≠ ${omittedRight.scope}`).toBe(omittedRight.scope);
 	expect(omittedLeft.lazyScope, `成员 lazyScope 不该因被省略条目的 parentTitle 而变：${omittedLeft.lazyScope} ≠ ${omittedRight.lazyScope}`).toBe(omittedRight.lazyScope);
 
-	// 4) Current 的最新返工要求：块里没有任何截断提示，只签裁剪后的正文——同侧长度变化稳，跨线可见变化仍失效。
+	// 4) Current 的最新返工要求：截断提示只写「已截断」+ get_task 指路、不写总字数——同侧长度变化稳，跨线可见变化仍失效。
 	const reworkState = (text: string) => buildMemberState(memberInput([memberTask("t-cur", "改接口", "active", { lastReworkText: text })]));
 	const reworkA = "w".repeat(1252);
 	const reworkLeft = reworkState(reworkA);
 	const reworkRight = reworkState(`${reworkA}zzzz`);
-	expect(reworkLeft.state, "前置：返工要求块内容应逐字相同（无提示、可见前缀同长）").toBe(reworkRight.state);
+	expect(reworkLeft.state, "前置：返工要求块内容应逐字相同（无字数提示、可见前缀同长）").toBe(reworkRight.state);
 	expect(reworkLeft.scope, `成员 scope 不该因返工要求的总字数变化而变：${reworkLeft.scope} ≠ ${reworkRight.scope}`).toBe(reworkRight.scope);
-	// 无提示不等于无变化：`truncateLines` 的截断正文末位换成「…」，跨线时可见文本确实变了，必须失效。
+	// 跨过 1200 截断线时末位换成「…」且新增截断提示行，可见文本变了，scope 必须失效。
 	const reworkFull = reworkState("w".repeat(1200));
 	const reworkOver = reworkState("w".repeat(1201));
-	expect(reworkFull.state !== reworkOver.state && reworkFull.scope !== reworkOver.scope, "返工正文跨过 1200 截断线：末位换成「…」，可见文本变了，scope 必须失效").toBeTruthy();
+	expect(reworkFull.state !== reworkOver.state && reworkFull.scope !== reworkOver.scope, "返工正文跨过 1200 截断线：末位换成「…」且多出截断提示，scope 必须失效").toBeTruthy();
+	// 行边界跨线：1200 字整行不截断，多出一行即丢弃并新增提示行，scope 也必须失效。
+	const reworkLineUnder = reworkState("w".repeat(1200));
+	const reworkLineOver = reworkState(`${"w".repeat(1200)}\nh`);
+	expect(reworkLineUnder.scope, "行边界跨过 1200 截断线新增提示行，scope 必须失效").not.toBe(reworkLineOver.scope);
 
 	// 5) 可见截断提示变化仍要失效：Current 正文的「共 N 字」是可见文案。
 	const bodyA = "x".repeat(1252);

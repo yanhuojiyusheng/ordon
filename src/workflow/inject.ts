@@ -540,18 +540,13 @@ function renderedSignature(text: string, maxChars: number): string {
 }
 
 /**
- * 同 `renderedSignature`，但用于「提示只写『已截断』、不写字数」的块（`[GOAL]` / `[NOTES]`）：
+ * 同 `renderedSignature`，但用于「提示只写『已截断』、不写字数」的块（`[GOAL]` / `[NOTES]` / `[最新返工要求]`）：
  * 指纹 = 可见截断正文 + 是否被截断这一布尔。跨过截断阈值时提示行会凭空多出一行——那是块里真看得见的变化，
  * 必须失效；两边都已截断时，截断线之后的总字数变化块里看不出来，一律忽略。
  */
 function visibleBodySignature(text: string, maxChars: number): string {
 	const cut = truncateLines(text, maxChars);
 	return cut.truncated ? `${shortHash(cut.text)}#truncated` : shortHash(cut.text);
-}
-
-/** 块里根本不渲染任何截断提示（最新返工要求）：只签裁剪后的正文，截断与否都不可见。 */
-function trimmedBodySignature(text: string, maxChars: number): string {
-	return shortHash(truncateLines(text, maxChars).text);
 }
 
 /**
@@ -569,7 +564,7 @@ function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
 
 /**
  * 单条工单在块里「真正可见」的字段指纹，与 `formatMemberTasks` 的渲染物一一对应：
- * - Current 渲染标题、上级任务编号、正文（截断提示带「共 N 字」）与最新返工要求（无任何截断提示）；
+ * - Current 渲染标题、上级任务编号、正文（截断提示带「共 N 字」）与最新返工要求（截断提示不带字数，仅写「已截断」+ `get_task` 指路）；
  * - Next 只渲染标题或目标首行（120 字）；
  * - 其余条目只剩计数/省略行——正文、标题、上级编号与上级标题一个字节都不出现。
  */
@@ -578,7 +573,7 @@ function renderedTaskSignature(
 	slots: ReturnType<typeof taskRenderSlots>,
 ): string {
 	if (t === slots.current) {
-		return `${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${trimmedBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
+		return `${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${visibleBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
 	}
 	if (t === slots.next) {
 		const summary = t.title ? t.title : oneLine(extractTaskGoal(t.text), NEXT_TASK_LINE_MAX);
@@ -757,6 +752,9 @@ function formatMemberTasks(
 				.map((line) => `  ${line}`)
 				.join("\n");
 			lines.push(`  [最新返工要求]\n${rwIndented}`);
+			if (rw.truncated) {
+				lines.push(`  … [已截断；完整返工要求：get_task({ taskId: "${current.taskId}" })]`);
+			}
 		}
 		if (current.plan && current.plan.steps.length > 0) {
 			const counts = planCounts(current.plan);

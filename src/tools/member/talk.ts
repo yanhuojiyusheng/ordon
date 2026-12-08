@@ -7,10 +7,13 @@ const parameters = Type.Object({
 	target: Type.String({ minLength: 1, description: "[必填] 接收人（name、codename，或在允许时填 \"boss\"）" }),
 	text: Type.String({
 		minLength: 1,
-		maxLength: TALK_MAX_CHARS,
 		description: `[必填] 短促对话、在途纠偏或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁发「收到/好的」等礼貌回执）`,
 	}),
-	taskId: Type.Optional(Type.String({ description: "[选填] 仅作上下文标注关联的 taskId（纯沟通，不会重激活工单或重挂 worktree；打回返工请用 rework_task）" })),
+	taskId: Type.Optional(
+		Type.String({
+			description: "[选填] 仅作上下文标注关联的 taskId（关联己方或对方任务，通用沟通可省略；纯沟通不会重激活工单或重挂 worktree，打回返工请用 rework_task）",
+		}),
+	),
 });
 
 function talkDocsFor(role: string | undefined, department: string | undefined): {

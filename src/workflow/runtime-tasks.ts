@@ -740,11 +740,16 @@ export class TaskController {
 		this.reloadAssignedTasks();
 		if (explicitTaskId) {
 			const recordById = this.host.assignedTasks.get(explicitTaskId);
-			if (recordById && recordById.target !== target.name) {
+			const taskRelatedToTalk =
+				!recordById ||
+				recordById.target === target.name ||
+				recordById.target === from ||
+				recordById.assigner === target.name;
+			if (!taskRelatedToTalk) {
 				return {
 					ok: false,
 					status: "blocked",
-					message: `任务 ${explicitTaskId} 的负责人是 ${this.host.codenameOf(recordById.target)}(${recordById.target})，不是 ${target.codename}(${target.name})，消息未发出。`,
+					message: `任务 ${explicitTaskId} 的负责人是 ${this.host.codenameOf(recordById.target)}(${recordById.target})，与本次对话双方无关，消息未发出；若只是通用沟通请省略 taskId。`,
 				};
 			}
 		}

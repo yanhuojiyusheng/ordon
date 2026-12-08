@@ -9,10 +9,13 @@ const parameters = Type.Object({
 	target: Type.String({ minLength: 1, description: "[必填] 接收人（团队成员的 name 或 codename；不可填 \"boss\"）" }),
 	text: Type.String({
 		minLength: 1,
-		maxLength: TALK_MAX_CHARS,
 		description: `[必填] 短促对话、在途纠偏或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁发「收到/好的」等礼貌回执）`,
 	}),
-	taskId: Type.Optional(Type.String({ description: "[选填] 仅作上下文标注关联的 taskId（纯沟通，不会重激活工单或重挂 worktree；打回返工请用 rework_task）" })),
+	taskId: Type.Optional(
+		Type.String({
+			description: "[选填] 仅作上下文标注关联的 taskId（关联己方或对方任务，通用沟通可省略；纯沟通不会重激活工单或重挂 worktree，打回返工请用 rework_task）",
+		}),
+	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
 			description: "[选填] 紧急越级开关：默认禁止绕过在任部长直接对话部门成员或子部门；仅在部长失联或紧急止损时显式设为 true",

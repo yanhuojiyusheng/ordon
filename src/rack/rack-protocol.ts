@@ -657,7 +657,7 @@ export function validateTalkText(raw: unknown): { ok: true; text: string } | { o
 }
 
 /** `rework_task` 单条打回返工要求最大字符数（按 `trim()` 后计）。 */
-export const REWORK_MAX_CHARS = 1200;
+export const REWORK_MAX_CHARS = 2400;
 
 /** 校验 `rework_task` 正文：允许写清完整复现条件、file:line 与回归要求，仍拒绝空串/纯零宽字符与超长原始日志粘贴。 */
 export function validateReworkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {

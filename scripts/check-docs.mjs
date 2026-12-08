@@ -792,7 +792,7 @@ check("防漂移：返工持久化、成员同步 RPC、直属门禁、空壳解
 	assert(readme.includes("dissolve") && design.includes("dissolve"), "README 与 DESIGN 应写明 dept(dissolve) 空壳部门解散能力");
 	assert(!toolsAgents.includes("`create_task`、`board`、`note` 对脚本开放"), "src/tools/AGENTS.md 不得再写 create_task/board/note 对 codemode 脚本开放");
 
-	assert(protocol.includes("REWORK_MAX_CHARS = 1200"), "rack-protocol.ts 应保持 REWORK_MAX_CHARS = 1200");
+	assert(protocol.includes("REWORK_MAX_CHARS = 2400"), "rack-protocol.ts 应保持 REWORK_MAX_CHARS = 2400");
 	assert(protocol.includes('type: "member_rpc"') && protocol.includes('type: "member_rpc_reply"'), "rack-protocol.ts 应定义 member_rpc / member_rpc_reply 同步协议帧");
 	assert(authz.includes("export function checkBossDirectCommandGate"), "authz.ts 应导出 checkBossDirectCommandGate 直属指挥门禁");
 	assert(roster.includes("dissolveEmptyDepartment("), "runtime-roster.ts 应实现 dissolveEmptyDepartment 空壳部门安全解散");
