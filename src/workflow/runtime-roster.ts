@@ -1824,7 +1824,7 @@ export class RosterController {
 				status: "done",
 				startedAt,
 				finishedAt,
-				durationMs: Math.max(0, finishedAt - startedAt),
+				durationMs: settled.durationMs ?? Math.max(0, finishedAt - startedAt),
 				usage: settled.usage,
 				cost: settled.cost,
 				worktree: settled.meta.worktree,

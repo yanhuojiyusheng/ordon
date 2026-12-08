@@ -2281,7 +2281,7 @@ export class TaskController {
 									status: "done",
 									startedAt,
 									finishedAt,
-									durationMs: Math.max(0, finishedAt - startedAt),
+									durationMs: settled?.durationMs ?? Math.max(0, finishedAt - startedAt),
 									usage,
 									cost,
 									worktree: settled?.meta.worktree ?? baseline?.worktree ?? Boolean(snap.worktreeBranch || wt),
@@ -4139,7 +4139,7 @@ export class TaskController {
 									status: "done",
 									startedAt: metricStart,
 									finishedAt,
-									durationMs: Math.max(0, finishedAt - metricStart),
+									durationMs: settled.durationMs ?? Math.max(0, finishedAt - metricStart),
 									usage: settled.usage,
 									cost: settled.cost,
 									worktree: settled.meta.worktree,
@@ -4315,6 +4315,7 @@ export class TaskController {
 				try {
 					const afterUsage = this.host.usageOf(target);
 					const tracked = this.host.usageTracker.consumeTask(target, input.pending.generation, taskId, afterUsage, finishedAt);
+					const metricStart = tracked ? Math.min(tracked.meta.startedAt, finishedAt) : startedAt;
 					appendTaskMetric(this.host.paths, {
 						version: 1,
 						taskId,
@@ -4323,9 +4324,9 @@ export class TaskController {
 						role: input.memberRole,
 						department: this.host.team.members[target]?.department ?? input.memberDepartment,
 						status: res.metricStatus,
-						startedAt,
+						startedAt: metricStart,
 						finishedAt,
-						durationMs: Math.max(0, finishedAt - startedAt),
+						durationMs: tracked?.durationMs ?? Math.max(0, finishedAt - metricStart),
 						usage: tracked ? tracked.usage : usageDelta(input.beforeUsage.usage, afterUsage.usage),
 						cost: tracked ? tracked.cost : Math.max(0, afterUsage.cost - input.beforeUsage.cost),
 						worktree: Boolean(record),
@@ -4548,6 +4549,7 @@ export class TaskController {
 				memberModel,
 				worktree: isolation.isolation,
 			};
+			const activatedAt = Date.now();
 			this.host.usageTracker.activatePrimary(
 				taskId,
 				{
@@ -4560,10 +4562,10 @@ export class TaskController {
 					startedAt,
 				},
 				beforeUsage,
-				startedAt,
+				activatedAt,
 			);
 			if (!this.host.isWriteTask(target)) {
-				this.ensureActiveUsageBuckets(target, pending.generation, beforeUsage, { now: startedAt });
+				this.ensureActiveUsageBuckets(target, pending.generation, beforeUsage, { now: activatedAt });
 			}
 
 			// 提示词必须在**目录就绪之后**才组合：窗口里（`prepareTaskWorkspace` 已置 `started`、还没切目录）

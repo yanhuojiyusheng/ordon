@@ -43,7 +43,7 @@ import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inj
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
-import { TaskUsageTracker } from "./task-usage.js";
+import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { writeRepoSkeleton } from "./repo-map.js";
@@ -383,6 +383,7 @@ export class StewardRuntime {
 		this.tasks = new TaskController(host);
 		this.tasks.loadAssignedTasks();
 		this.loadPauseState();
+		this.rehydrateUsageFromTokenTrace();
 		this.hydratePersistedBossBuffer();
 		this.pool.onMemberRpc((member, request) => this.handleMemberRpc(member, request));
 		registerRuntimeInstance(this.instanceId);
@@ -1855,6 +1856,87 @@ export class StewardRuntime {
 			}
 		} catch {
 			// 损坏的暂停态文件不影响正常启动。
+		}
+	}
+
+	/**
+	 * 非优雅崩溃重启（SIGKILL / OOM / WSL 重启，无 `pause.json` 快照）后，从落盘的 `token-trace.jsonl`
+	 * 回填仍未结单工单的崩溃前 Token/Cost 消耗与真实活跃耗时，避免重启后续跑只记重拉后增量、同时剔除停机空窗。
+	 *
+	 * - 已有桶（如刚从 `pause.json` 恢复）跳过，绝不双计；
+	 * - 按 `metrics.jsonl` 中同 `(member, taskId)` 最近一次落盘的 `finishedAt` 截断，返工新轮不会重复回填旧轮；
+	 * - 未交卷工单落入 `suspended` 桶（待续跑并入 `active` 或直接结单时结算），已交卷工单落入 `reported` 桶。
+	 */
+	private rehydrateUsageFromTokenTrace(): void {
+		if (this.assignedTasks.size === 0) return;
+		const candidates: Array<{
+			rec: AssignedTaskRecord;
+			member: Member;
+			generation: number;
+		}> = [];
+		for (const rec of this.assignedTasks.values()) {
+			if (rec.target === "boss") continue;
+			const member = this.team.members[rec.target];
+			if (!member) continue;
+			const generation = member.generation ?? 1;
+			if (rec.generation !== undefined && rec.generation !== generation) continue;
+			if (this.usageTracker.hasUnsettledBucket(rec.target, generation, rec.taskId)) continue;
+			candidates.push({ rec, member, generation });
+		}
+		if (candidates.length === 0) return;
+
+		let traces: TokenTraceRecord[];
+		try {
+			traces = readTokenTrace(this.paths);
+		} catch {
+			return;
+		}
+		if (traces.length === 0) return;
+
+		const lastSettledByTask = new Map<string, number>();
+		try {
+			for (const m of readTaskMetrics(this.paths)) {
+				const key = `${m.member}\0${m.taskId}`;
+				const prev = lastSettledByTask.get(key);
+				if (prev === undefined || m.finishedAt > prev) {
+					lastSettledByTask.set(key, m.finishedAt);
+				}
+			}
+		} catch {
+			// 读旧指标失败时保守继续，仅靠 createdAt 下界过滤。
+		}
+
+		for (const { rec, member, generation } of candidates) {
+			const lastSettled = lastSettledByTask.get(`${rec.target}\0${rec.taskId}`);
+			// 若 metrics.jsonl 已有同任务早期轮次落盘（含返工前或已写 done），只回填严格晚于 lastSettled 的增量 trace。
+			const rehydrated = aggregatePreCrashTraceUsage(traces, {
+				member: rec.target,
+				generation,
+				taskId: rec.taskId,
+				...(lastSettled !== undefined ? { afterTs: lastSettled } : {}),
+				...(rec.createdAt !== undefined ? { createdAt: rec.createdAt } : {}),
+			});
+			if (!rehydrated) continue;
+			const startedAt = rec.run?.started?.at ?? rec.createdAt ?? rehydrated.startedAt;
+			const model = resolveMemberModelConfig(member, this.config, this.defaultModel).model;
+			this.usageTracker.seedRehydratedTask(
+				rec.taskId,
+				{
+					member: rec.target,
+					generation,
+					role: member.role,
+					department: member.department ?? "",
+					...(model ? { model } : {}),
+					worktree: Boolean(rec.worktreeBranch || this.worktreeOf(rec.taskId)),
+					startedAt,
+				},
+				{ usage: rehydrated.usage, cost: rehydrated.cost },
+				this.usageOf(rec.target),
+				{
+					priorDurationMs: rehydrated.activeDurationMs,
+					reportedDone: rec.reportedDone === true,
+				},
+			);
 		}
 	}
 
