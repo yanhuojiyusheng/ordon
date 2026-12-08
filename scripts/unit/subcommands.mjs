@@ -29,6 +29,7 @@ import {
 	skip,
 	stewardPaths,
 } from "./lib/context.mjs";
+import { isProcessAlive, isProcessGroupAlive } from "./lib/process-tree.mjs";
 
 // ---------------------------------------------------------------- M7：批量解雇零副作用
 await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 报错）", async () => {
@@ -1851,15 +1852,7 @@ async function runSignalCli(proj, args, buildDir, milestoneDir, markers) {
 }
 
 function groupAlive(pid) {
-	if (Number.isInteger(pid) && pid > 0) {
-		try {
-			process.kill(-pid, 0);
-			return true;
-		} catch {
-			return false;
-		}
-	}
-	return false;
+	return isProcessGroupAlive(pid);
 }
 
 async function runColdBuildInterrupt(signal, code, options = {}) {
@@ -1920,15 +1913,7 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 	const leftovers = readdirSync(cacheBase).filter((name) => name.startsWith("steward-unit-build-"));
 	await new Promise((resolve) => setTimeout(resolve, 300));
 	const wrapperGroupAfter = groupAlive(wrapperPid);
-	let wrapperAlive = false;
-	if (wrapperPid > 0) {
-		try {
-			process.kill(wrapperPid, 0);
-			wrapperAlive = true;
-		} catch {
-			wrapperAlive = false;
-		}
-	}
+	const wrapperAlive = isProcessAlive(wrapperPid);
 	rmSync(cacheBase, { recursive: true, force: true });
 	return { ...result, out, wrapperPid, wrapperGroupBefore, wrapperGroupAfter, wrapperAlive, leftovers, code, exitedEarly };
 }
@@ -2287,13 +2272,7 @@ async function waitForFile(file, timeoutMs) {
 }
 
 function pidAlive(pid) {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
+	return isProcessAlive(pid);
 }
 
 await check("unit runner：闸门被弃置（runner 被硬杀）时包装进程随父自愈退出，不留孤儿", async () => {

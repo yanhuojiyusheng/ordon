@@ -1060,11 +1060,16 @@ export function writeBoard(paths: StewardPaths, content: string): string {
 	return file;
 }
 
+/** 读部门级看板（带结构化异常告警，供解散快照/召回区分真实正文与不可读告警）。 */
+export function readDepartmentBoardResult(paths: Pick<StewardPaths, "boards">, department: string): BoardReadResult {
+	const name = department.trim();
+	if (!name) return { text: "" };
+	return readTextIfRegularFile(departmentBoardFile(paths, name));
+}
+
 /** 读部门级看板；不存在、部门名为空或路径被 FIFO/悬挂软链占用时返回空串。 */
 export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): string {
-	const name = department.trim();
-	if (!name) return "";
-	return renderBoardRead(readTextIfRegularFile(departmentBoardFile(paths, name)));
+	return renderBoardRead(readDepartmentBoardResult(paths, department));
 }
 
 /** 原子写入部门级看板（对应部门部长用）。 */

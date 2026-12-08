@@ -2317,3 +2317,35 @@ await check("用量归集：成员任务执行中调离部门，结单指标不�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("部门解散：部门看板不可读时不得将告警文本存入召回快照，且保留原占位文件", async () => {
+	const { existsSync, mkdirSync } = await import("node:fs");
+	const { departmentBoardFile } = await load("project/paths.js");
+	const { takeDepartmentBoardSnapshot } = await load("workflow/suspend.js");
+	const { dir, paths } = freshProject("dept-dissolve-unreadable-board");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "甲一", role: "manager", department: "eng" },
+		{ name: "w1", codename: "乙一", role: "worker", department: "eng" },
+	]);
+	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
+	saveTeam(paths, team);
+	const boardPath = departmentBoardFile(paths, "eng");
+	mkdirSync(boardPath, { recursive: true });
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+	try {
+		const res = await rt.suspendDepartment("eng", "测试不可读看板解散");
+		assert(res.ok, `解散应成功：${JSON.stringify(res)}`);
+		assert(res.message.includes("不可读"), `解散回执应显式告警看板不可读：${res.message}`);
+		assert(existsSync(boardPath), "不可读占位路径不得在解散时被静默删除");
+		const snapshot = takeDepartmentBoardSnapshot(paths, "eng", Date.now());
+		assert(snapshot === undefined, `不可读告警文本不得被保存为部门看板召回快照：${JSON.stringify(snapshot)}`);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

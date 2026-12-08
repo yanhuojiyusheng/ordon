@@ -43,7 +43,7 @@ import {
 	RECALL_WINDOW_MS,
 	recallsOf,
 	loadTeam,
-	readDepartmentBoard,
+	readDepartmentBoardResult,
 	removeDepartmentBoard,
 	restoreMember,
 	reviveDepartment,
@@ -2146,21 +2146,27 @@ export class RosterController {
 				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
 			this.flushStoppedTaskHistory(removedStopped, "部门解散，任务停止");
-			const boardContent = readDepartmentBoard(this.host.paths, department);
+			const boardRead = readDepartmentBoardResult(this.host.paths, department);
+			const boardContent = boardRead.warning ? "" : boardRead.text;
 			const archive = writeDepartmentArchive(
 				this.host.paths,
 				department,
 				this.flushArchives(archives),
 				note || "部门解散，成员整批暂离",
-				{ board: boardContent },
+				{ board: boardRead.warning ?? boardContent },
 			);
 			if (boardContent.trim()) {
 				saveDepartmentBoardSnapshot(this.host.paths, department, boardContent, deadline);
 			} else {
 				removeDepartmentBoardSnapshot(this.host.paths, department);
 			}
-			removeDepartmentBoard(this.host.paths, department);
 			const postCommitWarnings: string[] = [];
+			if (boardRead.warning) {
+				// 看板不可读（权限拒绝/异常占位）时绝不把告警文本存成召回快照，也不误删原文件以便手工恢复。
+				postCommitWarnings.push(boardRead.warning);
+			} else {
+				removeDepartmentBoard(this.host.paths, department);
+			}
 			const worktreeNotice = this.dissolvedWorktreeNotice(department);
 			if (worktreeNotice) postCommitWarnings.push(worktreeNotice);
 			if (manager) {
@@ -2295,7 +2301,8 @@ export class RosterController {
 		if (failure) return { ok: false, message: failure };
 		// 整部门召回且该部门刚被恢复时，从暂离快照恢复原部门看板（在 wire / broadcastMemberContexts 之前，让成员立刻看到）。
 		for (const name of revivedDepartments) {
-			if (readDepartmentBoard(paths, name).trim()) continue;
+			const existingBoard = readDepartmentBoardResult(paths, name);
+			if (existingBoard.warning || existingBoard.text.trim()) continue;
 			const snapshot = takeDepartmentBoardSnapshot(paths, name, recallStartedAt);
 			if (snapshot !== undefined) writeDepartmentBoard(paths, name, snapshot);
 		}

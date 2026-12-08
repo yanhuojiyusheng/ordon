@@ -50,7 +50,7 @@ if (fixtureDir) {
 	// 合成域：只派生「sh 后台 sleep」这一层孙进程 + 直系 sh，落盘 pid 与就绪标记后永久挂住。
 	// runner 收到信号退出时必须把它们一起收掉；否则它们会被 init 收养并继续持住输出管道。
 	mkdirSync(fixtureDir, { recursive: true });
-	const shell = spawn("sh", ["-c", `sleep 60 & echo $! > ${join(fixtureDir, "grandchild.pid")}; wait`], {
+	const shell = spawn("sh", ["-c", 'sleep 60 & echo $! > "$1"; wait', "--", join(fixtureDir, "grandchild.pid")], {
 		stdio: "ignore",
 	});
 	writeFileSync(join(fixtureDir, "shell.pid"), String(shell.pid), "utf8");
@@ -67,7 +67,7 @@ await check("process-tree helper：按父子图找齐直接子进程与孙进程
 	}
 	const dir = mkdtempSync(join(tmpdir(), "steward-pt-"));
 	const pidFile = join(dir, "grandchild.pid");
-	const shell = spawn("sh", ["-c", `sleep 5 & echo $! > ${pidFile}; wait`], { stdio: "ignore" });
+	const shell = spawn("sh", ["-c", 'sleep 5 & echo $! > "$1"; wait', "--", pidFile], { stdio: "ignore" });
 	try {
 		assert(await waitForFile(pidFile, 5_000), `孙进程 pid 未落盘，无法验证后代枚举：${pidFile}`);
 		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
@@ -94,4 +94,16 @@ await check("process-tree helper：按父子图找齐直接子进程与孙进程
 		}
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+await check("process-tree helper：ps 模式下不把自己拉起的已退出 ps 进程当成残留后代", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 无 ps 子进程枚举模式");
+		return;
+	}
+	const descendants = descendantPids(process.pid, { mode: "ps" });
+	assert(
+		descendants.length === 0,
+		`无后台子进程时 ps 模式应返回空数组，不得把刚退出的 ps 自身记为后代：${descendants.join(",")}`,
+	);
 });

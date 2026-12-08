@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { isProcessGroupAlive } from "./process-tree.mjs";
 
 export const CACHE_PREFIX = "steward-unit-cache-";
 export const CACHE_READY_MARKER = ".steward-unit-ready.json";
@@ -304,13 +305,7 @@ const COMPILE_GATE_WRAPPER = [
 
 /** 子进程 pid 是否真的是一个进程组的组长（负 PID 组杀的前提）；组长已退但组内还有活口时也返回 true。 */
 function groupAlive(pid) {
-	if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(-pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
+	return isProcessGroupAlive(pid);
 }
 
 /**

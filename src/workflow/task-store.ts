@@ -77,6 +77,11 @@ export interface WorktreeClaim {
 	 * 缺失时按旧语义当孤儿清理；读盘对未知字段原样透传，不动读写通路。
 	 */
 	ownerPid?: number;
+	/**
+	 * 认领者运行时实例 ID（可选）：区分同进程内的多个 `StewardRuntime` 实例（如 `/new`、切团队、
+	 * `stop()` 后重启新实例），避免同进程实例停机后遗留的 claim 因 `ownerPid === process.pid` 永不释放。
+	 */
+	ownerInstanceId?: string;
 }
 
 type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;

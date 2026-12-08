@@ -199,6 +199,21 @@ export function hasVisibleText(text: string): boolean {
 	return text.replace(INVISIBLE, "").trim().length > 0;
 }
 
+/** 当前进程内仍活跃的 StewardRuntime 实例集合，供同进程 `worktreeClaim` 判活区分已停机实例。 */
+const activeRuntimeInstances = new Set<string>();
+
+export function registerRuntimeInstance(instanceId: string): void {
+	activeRuntimeInstances.add(instanceId);
+}
+
+export function unregisterRuntimeInstance(instanceId: string): void {
+	activeRuntimeInstances.delete(instanceId);
+}
+
+export function isRuntimeInstanceActive(instanceId: string): boolean {
+	return activeRuntimeInstances.has(instanceId);
+}
+
 
 /**
  * 运行时子控制器（Roster / Delivery / Tasks）与 `StewardRuntime` 主壳共享的受控上下文。
@@ -206,6 +221,7 @@ export function hasVisibleText(text: string): boolean {
  * 保持单一真相：所有可变状态仍驻留在 `StewardRuntime` 实例上，通过强类型宿主接口读写。
  */
 export interface RuntimeHost {
+	readonly instanceId: string;
 	readonly cwd: string;
 	readonly paths: StewardPaths;
 	readonly config: StewardConfig;

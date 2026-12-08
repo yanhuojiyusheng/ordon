@@ -45,8 +45,11 @@ import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.j
 import { TaskController } from "./runtime-tasks.js";
 import {
 	hasVisibleText,
+	isRuntimeInstanceActive,
 	messageFrom,
+	registerRuntimeInstance,
 	replyRoute,
+	unregisterRuntimeInstance,
 	type AssignedTaskRecord,
 	type DelegateEvent,
 	type FinishTaskResult,
@@ -94,7 +97,7 @@ export type {
 	UpdateTaskResult,
 } from "./runtime-types.js";
 export type { PendingTask } from "./task-journal.js";
-export { messageFrom, replyRoute };
+export { isRuntimeInstanceActive, messageFrom, replyRoute };
 
 /** 取文件的轻量元数据签名（inode + mtime + size）；writeJsonAtomic 每次换新 inode，跨进程即时感知变更。 */
 function fileStatKey(path: string): string {
@@ -215,6 +218,7 @@ export function sweepStaleBossOwnerBuffers(
 export class StewardRuntime {
 	readonly paths: StewardPaths;
 	/** 这个运行时绑定的项目根：换目录要重建，否则会写进上一个项目的团队。 */
+	readonly instanceId = randomUUID();
 	readonly cwd: string;
 	readonly config: StewardConfig;
 	/** 全局配置读取失败的记录；只在启动时算一次，不进回合循环。 */
@@ -370,11 +374,13 @@ export class StewardRuntime {
 		this.loadPauseState();
 		this.hydratePersistedBossBuffer();
 		this.pool.onMemberRpc((member, request) => this.handleMemberRpc(member, request));
+		registerRuntimeInstance(this.instanceId);
 	}
 
 	private createHostBridge(): RuntimeHost {
 		const rt = this;
 		return {
+			get instanceId() { return rt.instanceId; },
 			get cwd() { return rt.cwd; },
 			get paths() { return rt.paths; },
 			get config() { return rt.config; },
@@ -749,7 +755,10 @@ export class StewardRuntime {
 
 	private stopScheduling(): void {
 		// 第一行、早于 `stopped/closing` 置位：落盘路径绕过 `queueHandover`（它两个标志都挡），
-		// 且 `flushActiveDurations()` 依赖 `persistMemberActiveMs()`（`closing=true` 后会早退）。
+		// 且 `flushActiveDurations()` 依赖 `persistMemberActiveMs()`（`closing=true` 后会早退）；
+		// 同时先释放本实例未暂停的 worktreeClaim，避免同进程切会话/停机后长期锁死隔离目录。
+		unregisterRuntimeInstance(this.instanceId);
+		if (!this.paused) this.tasks.releaseOwnWorktreeClaims();
 		this.roster.preserveFollowUps();
 		this.tracker.flushActiveDurations();
 		this.stopped = true;

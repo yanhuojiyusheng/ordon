@@ -787,8 +787,8 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		`role=${member.role}`,
 		`dept=${dept || "直属"}`,
 		...(tasksFault ? ["ledger=corrupt"] : [`tasks=${activeCount}`]),
-		...(queuedCount > 0 ? [`queued=${queuedCount}`] : []),
-		...(reviewCount > 0 ? [`review=${reviewCount}`] : []),
+		...(!tasksFault && queuedCount > 0 ? [`queued=${queuedCount}`] : []),
+		...(!tasksFault && reviewCount > 0 ? [`review=${reviewCount}`] : []),
 	];
 	const lines: string[] = [`[STEWARD ACTIVE ${headerFlags.join(" ")}]`];
 

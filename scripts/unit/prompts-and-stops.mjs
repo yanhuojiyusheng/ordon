@@ -552,4 +552,60 @@ await check("M13：相邻 flag 不得被前一个无值敏感选项吞掉，值�
 	// 无值尾部 flag 与普通散文不误伤。
 	assert(hostModule.redactCommandSecrets("deploy --api-key") === "deploy --api-key", "没有取值的敏感选项保持原样");
 	assert(hostModule.redactCommandSecrets("token 说明见文档") === "token 说明见文档", "散文里的 token 不是命令行参数");
+	// 多行日志：无值敏感选项后的换行不得跨行吞掉下一行报错头；同行 Tab 分隔值仍须脱敏。
+	const multiline = "deploy --no-auth\nError: connection refused\nNext: retry";
+	assert(hostModule.redactCommandSecrets(multiline) === multiline, `换行不得被 --no-auth 跨行吞并：${hostModule.redactCommandSecrets(multiline)}`);
+	const tabSecret = hostModule.redactCommandSecrets(`deploy --api-key\t${secret}`);
+	assert(!tabSecret.includes(secret), `同行 Tab 分隔的敏感参数值仍应脱敏：${tabSecret}`);
+});
+
+await check("M13：任务失败结算的回执、tracker 与 timeline.jsonl 一律脱敏，不得泄露命令行密钥", async () => {
+	const { summarizeReceipt } = await load("workflow/report.js");
+	const secret = "sk-stewardleaktest987654321";
+	const rawErr = `curl --token ${secret} --password=plainpass99 failed`;
+	const summary = summarizeReceipt("", rawErr, "t-m13-receipt", "t-m13-receipt.md");
+	assert(!summary.includes(secret) && !summary.includes("plainpass99"), `summarizeReceipt 不得泄露失败原因中的密钥：${summary}`);
+
+	const { dir, paths } = freshProject("m13-settle-viz");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "乙一", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const receipts = [];
+	const vizEvents = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-m13-settle",
+		deliverToBoss: (text) => receipts.push(text),
+		onViz: (event) => vizEvents.push(event),
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+	rt.pool.runTask = async () => ({ status: "failed", text: "", error: rawErr });
+	try {
+		const created = await rt.createTask("w1", "触发失败脱敏测试");
+		await rt.settlePending(5_000);
+		assert(receipts.length > 0, "应向 boss 投递失败回执");
+		const joinedReceipts = receipts.join("\n");
+		assert(
+			!joinedReceipts.includes(secret) && !joinedReceipts.includes("plainpass99"),
+			`失败回执不得泄露密钥：${joinedReceipts}`,
+		);
+		const receiptViz = vizEvents.filter((event) => event.kind === "message" && event.messageKind === "receipt" && event.taskId === created.taskId);
+		assert(receiptViz.length > 0, `onViz 应收到本次失败回执事件（将写入 timeline.jsonl）：${JSON.stringify(vizEvents)}`);
+		const serializedViz = JSON.stringify(receiptViz);
+		assert(
+			!serializedViz.includes(secret) && !serializedViz.includes("plainpass99"),
+			`timeline.jsonl 落盘事件不得泄露未脱敏密钥：${serializedViz}`,
+		);
+		const statusNote = rt.tracker.get("w1")?.note ?? "";
+		assert(
+			!statusNote.includes(secret) && !statusNote.includes("plainpass99"),
+			`tracker 状态备注不得泄露密钥：${statusNote}`,
+		);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

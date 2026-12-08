@@ -6853,9 +6853,10 @@ await check("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不
 	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-"));
 	const gate = Promise.withResolvers();
 	let gateOpen = false;
+	let runtime;
 	try {
 		buildSampleTeam(dir);
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} });
+		runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} });
 		const inserted = [];
 		// 只验证 RPC 去重层：用假 insert 卡住投递即可，不 spawn 真成员会话。
 		// 旧码把真池塞进这个顶层块，无模型凭据时整域中止且不打印汇总。
@@ -6901,11 +6902,11 @@ await check("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不
 		const liveGen = runtime.reload().members.m_fix.generation ?? 1;
 		const stale = await runtime.handleMemberRpc("m_fix", { ...notePayload, generation: liveGen + 99 });
 		assert(!stale.ok && stale.text.includes("代次"), `代次不符必须拒绝：${stale.text}`);
-		runtime.stopAndWait?.();
-		runtime.stop();
 	} finally {
 		gateOpen = true;
 		gate.resolve();
+		await runtime?.stopAndWait?.();
+		runtime?.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -7466,5 +7467,121 @@ await check("task-model/claim：跨进程 worktreeClaim 以 owner pid 判活—�
 	} finally {
 		alive.stdin?.destroy();
 		alive.kill("SIGKILL");
+	}
+});
+
+await check("task-model/claim-instance：同进程多实例按 ownerInstanceId 判活——停机主动释放，失活实例可清，活实例保留", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const { dir, paths } = freshProject("claim-instance-liveness");
+	const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		rt1.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-claim-rt1", {
+				taskId: "t-claim-rt1",
+				target: "w1",
+				assigner: "boss",
+				text: "同进程实例认领",
+				state: "active",
+				worktreeClaim: {
+					path: "/claim/rt1",
+					createdAt: Date.now(),
+					ownerPid: process.pid,
+					ownerInstanceId: rt1.instanceId,
+				},
+			});
+			tasks.set("t-claim-dead-inst", {
+				taskId: "t-claim-dead-inst",
+				target: "w1",
+				assigner: "boss",
+				text: "已注销实例残留认领",
+				state: "active",
+				worktreeClaim: {
+					path: "/claim/dead-inst",
+					createdAt: Date.now(),
+					ownerPid: process.pid,
+					ownerInstanceId: "stopped-instance-id",
+				},
+			});
+			markDirty();
+			return true;
+		});
+
+		// rt1 仍在运行时，rt2 的恢复不得误清 rt1 的认领，但必须清掉已注销实例的残留认领。
+		rt2.resumeTasks();
+		const during = readTaskLedger(paths);
+		assert(
+			during.get("t-claim-rt1")?.worktreeClaim?.ownerInstanceId === rt1.instanceId,
+			`同进程活实例的认领必须保留：${JSON.stringify(during.get("t-claim-rt1"))}`,
+		);
+		assert(
+			!during.get("t-claim-dead-inst")?.worktreeClaim,
+			`同进程已停机实例的残留认领必须清理：${JSON.stringify(during.get("t-claim-dead-inst"))}`,
+		);
+
+		// rt1 非暂停停机后，必须主动释放自己无 run 的认领。
+		rt1.stop();
+		const afterStop = readTaskLedger(paths);
+		assert(
+			!afterStop.get("t-claim-rt1")?.worktreeClaim,
+			`实例非暂停停机时必须主动释放本实例 worktreeClaim：${JSON.stringify(afterStop.get("t-claim-rt1"))}`,
+		);
+	} finally {
+		await rt2.stopAndWait();
+		rt2.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/idle-isolated-branch：空闲成员首次隔离任务也必须持久化 worktreeBranch 并在开跑前刷新状态块", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-idle-isolated-branch-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-idle-wt", deliverToBoss: () => {} });
+		const seenContexts = [];
+		let branchAtRunTime;
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.setContext = async (_name, ctx) => {
+			if (ctx?.state) seenContexts.push(ctx.state);
+		};
+		rt.worktrees.isolationVerdict = () => ({ isolation: true, repo: dir, reason: "" });
+		rt.worktrees.isolateFor = (taskId) => ({
+			isolation: true,
+			record: {
+				taskId,
+				path: join(dir, ".fake-wt"),
+				branch: `steward/${taskId}`,
+				base: "main",
+				createdAt: Date.now(),
+			},
+			lockFile: join(dir, ".fake-wt.lock"),
+		});
+		rt.pool.runTask = async () => {
+			const ledger = readTaskLedger(rt.paths);
+			branchAtRunTime = [...ledger.values()][0]?.worktreeBranch;
+			return { status: "done", text: "ok" };
+		};
+		try {
+			const created = await rt.createTask("w1", "空闲成员隔离写任务", undefined, undefined, { isolate: true });
+			await rt.settlePending(5_000);
+			assert(
+				branchAtRunTime === `steward/${created.taskId}`,
+				`空闲成员首次隔离任务在开跑前必须已落盘 worktreeBranch：实际 ${JSON.stringify(branchAtRunTime)}`,
+			);
+			const savedBranch = readTaskLedger(rt.paths).get(created.taskId)?.worktreeBranch;
+			assert(savedBranch === `steward/${created.taskId}`, `落盘账本应保留 worktreeBranch：${JSON.stringify(savedBranch)}`);
+			assert(
+				seenContexts.some((text) => text.includes(`steward/${created.taskId}`)),
+				`开跑前推送的状态块应包含最新 worktree 分支：${JSON.stringify(seenContexts)}`,
+			);
+		} finally {
+			await rt.stopAndWait();
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

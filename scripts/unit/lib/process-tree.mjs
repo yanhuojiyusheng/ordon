@@ -11,7 +11,7 @@
  * （还会继承 stdout/stderr 管道，把外层 `| tail` 拖住）。
  */
 
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 
 /**
@@ -42,6 +42,64 @@ function isKillablePid(pid) {
 	return Number.isSafeInteger(pid) && pid > 0;
 }
 
+/** Linux 下 `/proc/<pid>/stat` 为 `Z`/`X`（僵尸/已死）时 `kill(pid, 0)` 仍成功，按已退出判定。 */
+function isLinuxZombie(pid) {
+	if (process.platform !== "linux") return false;
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const rparen = stat.lastIndexOf(")");
+		if (rparen === -1) return false;
+		const state = stat.slice(rparen + 2, rparen + 3);
+		return state === "Z" || state === "X";
+	} catch {
+		return false;
+	}
+}
+
+/** 进程是否仍存活（`kill(pid, 0)` 命中且非 Linux 僵尸态）。 */
+export function isProcessAlive(pid) {
+	if (!isKillablePid(pid)) return false;
+	try {
+		process.kill(pid, 0);
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+	return !isLinuxZombie(pid);
+}
+
+/** Linux 下检查进程组是否仍有非僵尸成员：全员成僵尸等 PID 1 回收时 `kill(-pgid, 0)` 仍会返回成功。 */
+function linuxGroupHasLiveMember(pgid) {
+	try {
+		for (const entry of readdirSync("/proc")) {
+			if (!/^\d+$/.test(entry)) continue;
+			try {
+				const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+				const rparen = stat.lastIndexOf(")");
+				if (rparen === -1) continue;
+				const fields = stat.slice(rparen + 2).split(" ");
+				if (fields[0] === "Z" || fields[0] === "X") continue;
+				if (Number(fields[2]) === pgid) return true;
+			} catch {
+				// 进程可能刚退出或无权访问，忽略。
+			}
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+/** 进程组是否仍有存活成员（Linux 排除仅剩僵尸态的组）。 */
+export function isProcessGroupAlive(pgid) {
+	if (process.platform === "win32" || !isKillablePid(pgid)) return false;
+	try {
+		process.kill(-pgid, 0);
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+	return process.platform === "linux" ? linuxGroupHasLiveMember(pgid) : true;
+}
+
 function procParentEdges() {
 	const out = [];
 	for (const entry of readdirSync("/proc")) {
@@ -49,8 +107,11 @@ function procParentEdges() {
 		const pid = Number(entry);
 		try {
 			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-			const afterComm = stat.slice(stat.lastIndexOf(")") + 2);
-			out.push([pid, Number(afterComm.split(" ")[1])]);
+			const rparen = stat.lastIndexOf(")");
+			if (rparen === -1) continue;
+			const fields = stat.slice(rparen + 2).split(" ");
+			if (fields[0] === "Z" || fields[0] === "X") continue;
+			out.push([pid, Number(fields[1])]);
 		} catch {
 			// 进程可能刚退出或无权访问，忽略。
 		}
@@ -64,19 +125,26 @@ function procParentEdges() {
 const PS_TIMEOUT_MS = Number(process.env.PI_UNIT_PS_TIMEOUT_MS) > 0 ? Number(process.env.PI_UNIT_PS_TIMEOUT_MS) : 3_000;
 
 function psParentEdges() {
-	// macOS / BSD 没有 /proc；`ps -A -o pid= -o ppid=` 输出与 Linux 上的 `ps` 兼容（两列空白分隔）。
-	const raw = execFileSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], {
+	// macOS / BSD 没有 /proc；`ps -A -o pid= -o ppid= -o stat=` 在 Linux/macOS/BSD 均可用。
+	// 用 `spawnSync` 拿到本次拉起的 `ps` 自身 pid：枚举 `process.pid` 的后代时必须把它剔除，
+	// 否则 `ps` 会把自己记进快照、让调用方误以为还有残留子进程。兼容只有两列（pid ppid）的测试桩输出。
+	const res = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "stat="], {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "ignore"],
 		timeout: PS_TIMEOUT_MS,
 		killSignal: "SIGKILL",
 	});
+	if (res.error) throw res.error;
+	if (res.status !== 0) throw new Error(`ps exited with status ${res.status ?? res.signal}`);
+	const selfPsPid = res.pid;
 	const out = [];
-	for (const line of raw.split("\n")) {
+	for (const line of (res.stdout ?? "").split("\n")) {
 		const cols = line.trim().split(/\s+/);
-		if (cols.length !== 2) continue;
+		if (cols.length < 2) continue;
 		const pid = Number(cols[0]);
-		if (!isKillablePid(pid)) continue;
+		const stat = cols[2] ?? "";
+		if (!isKillablePid(pid) || pid === selfPsPid) continue;
+		if (stat.startsWith("Z") || stat.startsWith("X")) continue;
 		out.push([pid, Number(cols[1])]);
 	}
 	return out;

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { assert, check, load, markManagedTempDir, root, skip, hostModule } from "./lib/context.mjs";
+import { isProcessAlive } from "./lib/process-tree.mjs";
 
 const { RackProcess, rackRuntime, typeScriptEnvironmentHint } = hostModule;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -208,12 +209,7 @@ await check("rack-routing：rack 非正常退出后组杀回收孙进程，孤�
 		const before = readFileSync(heartbeat, "utf8").length;
 		await sleep(800);
 		const after = existsSync(heartbeat) ? readFileSync(heartbeat, "utf8").length : 0;
-		let alive = true;
-		try {
-			process.kill(grandchildPid, 0);
-		} catch {
-			alive = false;
-		}
+		const alive = isProcessAlive(grandchildPid);
 		assert(after === before && !alive, `结算时组杀应回收孙进程且止写：before=${before} after=${after} alive=${alive}`);
 	} finally {
 		const pidFile = `${heartbeat}.pid`;
