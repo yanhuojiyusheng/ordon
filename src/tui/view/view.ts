@@ -513,14 +513,29 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 		if (matchesKey(data, "pageUp")) {
-			const step = Math.max(3, Math.floor((this.lastLayout?.deptArea.h ?? 10) / 2));
-			prefs.scrollY = Math.max(0, prefs.scrollY - step);
+			if (prefs.timelineMode === "expanded") {
+				// 展开态时间线由 `timelineCursor` 定位（滚动偏移在展开态被 layout 钳成 0），翻页必须移动游标。
+				const maxIdx = Math.max(0, this.filteredMessages().length - 1);
+				const step = Math.max(3, Math.floor(((this.lastLayout?.timelineRect?.h ?? 10) - 1) / 2));
+				// 先收进边界再减步长：列表缩短导致游标越界时，首按 PgUp 必须真正上翻而不是停在末条。
+				const cur = Math.min(maxIdx, prefs.timelineCursor);
+				prefs.timelineCursor = Math.max(0, cur - step);
+			} else {
+				const step = Math.max(3, Math.floor((this.lastLayout?.deptArea.h ?? 10) / 2));
+				prefs.scrollY = Math.max(0, prefs.scrollY - step);
+			}
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "pageDown")) {
-			const step = Math.max(3, Math.floor((this.lastLayout?.deptArea.h ?? 10) / 2));
-			prefs.scrollY = Math.min(this.lastLayout?.maxScrollY ?? 0, prefs.scrollY + step);
+			if (prefs.timelineMode === "expanded") {
+				const maxIdx = Math.max(0, this.filteredMessages().length - 1);
+				const step = Math.max(3, Math.floor(((this.lastLayout?.timelineRect?.h ?? 10) - 1) / 2));
+				prefs.timelineCursor = Math.max(0, Math.min(maxIdx, prefs.timelineCursor + step));
+			} else {
+				const step = Math.max(3, Math.floor((this.lastLayout?.deptArea.h ?? 10) / 2));
+				prefs.scrollY = Math.min(this.lastLayout?.maxScrollY ?? 0, prefs.scrollY + step);
+			}
 			this.tui.requestRender();
 			return;
 		}
