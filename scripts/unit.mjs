@@ -50,7 +50,6 @@ const SUITE_WEIGHTS = {
 	"subcommands.mjs": 180,
 	"task-model.mjs": 125,
 	"task-ledger-persist.mjs": 75,
-	"view.mjs": 41,
 	"receipt-and-handover.mjs": 35,
 	"project-state.mjs": 33,
 	"plan-gate.mjs": 22,
@@ -272,7 +271,6 @@ const suites = [
 	"task-ledger-persist.mjs",
 	"task-model.mjs",
 	"fire-identity.mjs",
-	"view.mjs",
 	"process-tree.mjs",
 ];
 const domainFiles = readdirSync(new URL("./unit/", import.meta.url)).filter((name) => name.endsWith(".mjs"));
