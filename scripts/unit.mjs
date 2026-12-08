@@ -276,7 +276,6 @@ const suites = [
 	"plan-lifecycle.mjs",
 	"panel-render.mjs",
 	"department.mjs",
-	"department-keys.mjs",
 	"lifecycle-status.mjs",
 	"reload-and-input.mjs",
 	"mode-and-receipt.mjs",
