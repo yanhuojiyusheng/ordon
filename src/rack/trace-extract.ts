@@ -9,6 +9,7 @@
  */
 
 import { clipText } from "../workflow/report.ts";
+import { reconcileUsageCost, type ModelCostRegistry } from "./model-cost.ts";
 
 export type TokenTraceKind = "turn" | "tool_usage" | "compaction" | "branch_summary" | "side_usage";
 
@@ -95,6 +96,7 @@ export interface TurnTracePayload {
 	model?: {
 		provider?: string;
 		id?: string;
+		requestedId?: string;
 		thinkingLevel?: string;
 	};
 	trigger: TokenTraceTrigger;
@@ -133,10 +135,6 @@ const SAFE_META_TOOLS = new Set(["talk", "create_task", "rework_task", "note", "
 const PROMPT_DROP_MIN_PEAK = 8_000;
 const PROMPT_DROP_MIN_DELTA = 4_000;
 const PROMPT_DROP_RATIO = 0.8;
-
-function nonNeg(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
-}
 
 function optNonNeg(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
@@ -190,51 +188,17 @@ function shortMetaString(value: unknown, maxLen = 64): string | undefined {
 	return clipText(trimmed, maxLen);
 }
 
-/** 从 pi-ai `Usage` 或兼容结构中提取精确用量与分项费用。 */
-export function extractRawUsage(raw: unknown): TokenTraceUsage {
-	const u = asRecord(raw);
-	if (!u) {
-		return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, cost: 0 };
-	}
-	const input = nonNeg(u.input);
-	const cacheRead = nonNeg(u.cacheRead);
-	const cacheWrite = nonNeg(u.cacheWrite);
-	const cacheWrite1h = optNonNeg(u.cacheWrite1h);
-	const output = nonNeg(u.output);
-	const reasoning = optNonNeg(u.reasoning);
-	const total = nonNeg(u.totalTokens) || nonNeg(u.total) || input + output + cacheRead + cacheWrite;
-
-	let cost = 0;
-	let costBreakdown: TokenTraceUsage["costBreakdown"];
-	const costField = u.cost;
-	if (typeof costField === "number") {
-		cost = nonNeg(costField);
-	} else {
-		const cb = asRecord(costField);
-		if (cb) {
-			const ci = nonNeg(cb.input);
-			const co = nonNeg(cb.output);
-			const cr = nonNeg(cb.cacheRead);
-			const cw = nonNeg(cb.cacheWrite);
-			const ct = optNonNeg(cb.total);
-			cost = ct ?? ci + co + cr + cw;
-			if (ci > 0 || co > 0 || cr > 0 || cw > 0) {
-				costBreakdown = { input: ci, output: co, cacheRead: cr, cacheWrite: cw };
-			}
-		}
-	}
-
-	return {
-		input,
-		cacheRead,
-		cacheWrite,
-		...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
-		output,
-		...(reasoning !== undefined ? { reasoning } : {}),
-		total,
-		cost,
-		...(costBreakdown ? { costBreakdown } : {}),
-	};
+/** 从 pi-ai `Usage` 或兼容结构中提取精确用量与分项费用；传入活注册表时按真实执行模型单价对账。 */
+export function extractRawUsage(
+	raw: unknown,
+	pricing?: {
+		provider?: string;
+		requestedModel?: string;
+		responseModel?: string;
+		registry?: ModelCostRegistry;
+	},
+): TokenTraceUsage {
+	return reconcileUsageCost(raw, pricing);
 }
 
 /** 提取单次 assistant 响应的脱敏动作结构（正文/思考字数 + 工具调用元数据）。 */
@@ -577,7 +541,7 @@ export class SessionTraceTracker {
 
 	onAssistantMessageEnd(
 		message: unknown,
-		opts: { sessionId?: string; thinkingLevel?: string; now?: number } = {},
+		opts: { sessionId?: string; thinkingLevel?: string; now?: number; modelRegistry?: ModelCostRegistry } = {},
 	): TurnTracePayload | undefined {
 		const rec = asRecord(message);
 		if (!rec || rec.role !== "assistant") return undefined;
@@ -585,7 +549,15 @@ export class SessionTraceTracker {
 		if (action.stopReason === "pending") return undefined;
 
 		const now = opts.now ?? Date.now();
-		const usage = extractRawUsage(rec.usage);
+		const provider = typeof rec.provider === "string" && rec.provider ? rec.provider : undefined;
+		const requestedModel = typeof rec.model === "string" && rec.model ? rec.model : undefined;
+		const responseModel = typeof rec.responseModel === "string" && rec.responseModel ? rec.responseModel : undefined;
+		const usage = extractRawUsage(rec.usage, {
+			provider,
+			requestedModel,
+			responseModel,
+			registry: opts.modelRegistry,
+		});
 		const durationMs = this.turnStartAt !== undefined ? Math.max(0, now - this.turnStartAt) : 0;
 		const ttftMs =
 			this.turnStartAt !== undefined && this.firstDeltaAt !== undefined
@@ -612,18 +584,13 @@ export class SessionTraceTracker {
 		this.pendingPostFold = false;
 		this.lastBiliOutcome = undefined;
 
-		const provider = typeof rec.provider === "string" && rec.provider ? rec.provider : undefined;
-		const modelIdRaw =
-			typeof rec.responseModel === "string" && rec.responseModel
-				? rec.responseModel
-				: typeof rec.model === "string" && rec.model
-					? rec.model
-					: undefined;
+		const modelIdRaw = responseModel ?? requestedModel;
 		const model =
 			provider || modelIdRaw || opts.thinkingLevel
 				? {
 						...(provider ? { provider } : {}),
 						...(modelIdRaw ? { id: modelIdRaw } : {}),
+						...(requestedModel && responseModel && responseModel !== requestedModel ? { requestedId: requestedModel } : {}),
 						...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
 					}
 				: undefined;
@@ -721,7 +688,7 @@ export class SessionTraceTracker {
 
 	drainNewUsageEntries(
 		entries: readonly unknown[] | undefined,
-		opts: { sessionId?: string; now?: number } = {},
+		opts: { sessionId?: string; now?: number; modelRegistry?: ModelCostRegistry } = {},
 	): TurnTracePayload[] {
 		if (!Array.isArray(entries) || entries.length === 0) return [];
 		const out: TurnTracePayload[] = [];
@@ -731,10 +698,14 @@ export class SessionTraceTracker {
 			const key = typeof entry.id === "string" && entry.id ? entry.id : `idx:${i}:${String(entry.timestamp ?? "")}`;
 			if (this.seenEntryIds.has(key)) continue;
 			this.seenEntryIds.add(key);
-			const usage = extractRawUsage(entry.usage);
-			if (usage.total <= 0 && usage.cost <= 0) continue;
 			const provider = typeof entry.provider === "string" && entry.provider ? entry.provider : undefined;
 			const modelId = typeof entry.model === "string" && entry.model ? entry.model : undefined;
+			const usage = extractRawUsage(entry.usage, {
+				provider,
+				requestedModel: modelId,
+				registry: opts.modelRegistry,
+			});
+			if (usage.total <= 0 && usage.cost <= 0) continue;
 			const kindName = typeof entry.kind === "string" && entry.kind ? entry.kind : "side";
 			out.push({
 				kind: "side_usage",

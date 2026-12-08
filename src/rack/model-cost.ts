@@ -1,0 +1,361 @@
+/**
+ * 模型单价表解析与费用对账器（纯 TS，零外部运行时依赖，strip-types 安全）。
+ *
+ * 背景：
+ * 1. OpenAI-compatible 网关/分组虚拟模型（如 `magpie/group/sol`）在服务端动态路由或降级到其他具体模型
+ *    （如 `responseModel = "opendesign/deepseek-v4.1-flash-eco"`）时，上游 `openai-completions` 流解析器
+ *    只拿到请求时的 `model` 对象，按请求模型的单价表调用 `calculateCost`，导致账面费用与真实执行模型偏差
+ *    10~30 倍以上；
+ * 2. 若会话内模型热切或动态刷新 `models.json` 期间上游复用了旧 `Model` 对象引用，同样会出现按旧单价表计费。
+ *
+ * 本模块在 `totalFromProvider !== true` 时，从当前活 `ModelRegistry` / `ModelRuntime` 动态查找真实执行模型
+ * （优先 `responseModel`，其次 `model`）的最新单价表并按与 Pi 完全一致的分层计费公式重算 `cost` 与分项费用；
+ * 当供应商已返回权威计费（`totalFromProvider === true`）或注册表中找不到有效单价表时，原样保留既有费用。
+ */
+
+export interface ModelCostTier {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	inputTokensAbove: number;
+}
+
+export interface ModelCostRates {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	tiers?: readonly ModelCostTier[];
+}
+
+export interface FallbackModelSpec {
+	provider?: string;
+	model?: string;
+	cost?: ModelCostRates;
+}
+
+export interface ModelLikeForCost {
+	provider: string;
+	id: string;
+	cost?: ModelCostRates;
+	compat?: unknown;
+}
+
+/** 兼容 Pi 前台 `ModelRegistry`（`find`/`getAll`）与 Rack `ModelRuntime`（`getModel`/`getModels`）。 */
+export interface ModelCostRegistry {
+	find?(provider: string, modelId: string): ModelLikeForCost | undefined;
+	getModel?(provider: string, modelId: string): ModelLikeForCost | undefined;
+	getAll?(): readonly ModelLikeForCost[];
+	getModels?(providerId?: string): readonly ModelLikeForCost[];
+}
+
+export interface ReconciledCostBreakdown {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+export interface ReconciledUsage {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cacheWrite1h?: number;
+	output: number;
+	reasoning?: number;
+	total: number;
+	cost: number;
+	costBreakdown?: ReconciledCostBreakdown;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function nonNeg(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function optNonNeg(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function cleanStr(value: unknown): string {
+	return typeof value === "string" ? value.trim() : "";
+}
+
+function hasPositiveCost(cost: ModelCostRates | undefined): cost is ModelCostRates {
+	if (!cost) return false;
+	if (nonNeg(cost.input) > 0 || nonNeg(cost.output) > 0 || nonNeg(cost.cacheRead) > 0 || nonNeg(cost.cacheWrite) > 0) {
+		return true;
+	}
+	if (Array.isArray(cost.tiers)) {
+		return cost.tiers.some(
+			(tier) =>
+				nonNeg(tier.input) > 0 ||
+				nonNeg(tier.output) > 0 ||
+				nonNeg(tier.cacheRead) > 0 ||
+				nonNeg(tier.cacheWrite) > 0,
+		);
+	}
+	return false;
+}
+
+function ratesSignature(cost: ModelCostRates): string {
+	return `${nonNeg(cost.input)}|${nonNeg(cost.output)}|${nonNeg(cost.cacheRead)}|${nonNeg(cost.cacheWrite)}`;
+}
+
+function findInRegistry(registry: ModelCostRegistry, provider: string, modelId: string): ModelLikeForCost | undefined {
+	if (!provider || !modelId) return undefined;
+	try {
+		return registry.find?.(provider, modelId) ?? registry.getModel?.(provider, modelId);
+	} catch {
+		return undefined;
+	}
+}
+
+function allFromRegistry(registry: ModelCostRegistry): readonly ModelLikeForCost[] {
+	try {
+		const list = registry.getAll?.() ?? registry.getModels?.();
+		return Array.isArray(list) ? list : [];
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * 从当前活注册表中解析真实执行模型的单价表（始终实时查询，不缓存会话初始模型）：
+ * 1. 若发生路由/降级（`responseModel !== requestedModel`），先查请求模型的 `compat.allowedFallbackModels`；
+ * 2. 查 `registry.find(provider, effectiveModel)` 精确匹配；
+ * 3. 若 `effectiveModel` 带上游前缀（如 `opendesign/deepseek-v4.1-flash-eco`），依次尝试
+ *    `(upstream, bare)` 与 `(provider, bare)`；
+ * 4. 路由/降级场景下若仍未命中，扫描注册表中同 `id` / `bare` 且价格一致的无歧义条目。
+ */
+export function resolveModelCostRates(
+	registry: ModelCostRegistry | undefined,
+	input: { provider?: string; requestedModel?: string; responseModel?: string },
+): ModelCostRates | undefined {
+	if (!registry) return undefined;
+	const provider = cleanStr(input.provider);
+	const requested = cleanStr(input.requestedModel);
+	const response = cleanStr(input.responseModel);
+	const effective = response || requested;
+	if (!effective) return undefined;
+	const isRouted = Boolean(response && response !== requested);
+
+	const slash = effective.indexOf("/");
+	const upstream = slash > 0 ? effective.slice(0, slash) : "";
+	const bare = slash > 0 && slash < effective.length - 1 ? effective.slice(slash + 1) : "";
+
+	if (isRouted && provider && requested) {
+		const reqModel = findInRegistry(registry, provider, requested);
+		const compatRec = asRecord(reqModel?.compat);
+		const fallbacks = Array.isArray(compatRec?.allowedFallbackModels)
+			? (compatRec.allowedFallbackModels as readonly FallbackModelSpec[])
+			: undefined;
+		if (fallbacks) {
+			const matched =
+				fallbacks.find(
+					(entry) => entry.model === response && (!entry.provider || entry.provider === provider) && hasPositiveCost(entry.cost),
+				) ??
+				(upstream && bare
+					? fallbacks.find(
+							(entry) => entry.provider === upstream && entry.model === bare && hasPositiveCost(entry.cost),
+						)
+					: undefined);
+			if (matched?.cost) return matched.cost;
+		}
+	}
+
+	if (provider) {
+		const exact = findInRegistry(registry, provider, effective);
+		if (exact && hasPositiveCost(exact.cost)) return exact.cost;
+	}
+
+	if (upstream && bare) {
+		const viaUpstream = findInRegistry(registry, upstream, bare);
+		if (viaUpstream && hasPositiveCost(viaUpstream.cost)) return viaUpstream.cost;
+		if (provider) {
+			const viaBareSameProvider = findInRegistry(registry, provider, bare);
+			if (viaBareSameProvider && hasPositiveCost(viaBareSameProvider.cost)) return viaBareSameProvider.cost;
+		}
+	}
+
+	if (!isRouted) return undefined;
+
+	const all = allFromRegistry(registry);
+	if (all.length === 0) return undefined;
+	const suffix = bare ? `/${bare}` : "";
+	const candidates = all.filter((m) => {
+		if (!hasPositiveCost(m.cost)) return false;
+		if (m.id === effective) return true;
+		if (bare && (m.id === bare || m.id.endsWith(suffix))) return true;
+		return false;
+	});
+	if (candidates.length === 0) return undefined;
+	const sameProvider = provider ? candidates.filter((m) => m.provider === provider) : [];
+	const pool = sameProvider.length > 0 ? sameProvider : candidates;
+	const firstCost = pool[0]?.cost;
+	if (!firstCost) return undefined;
+	const sig = ratesSignature(firstCost);
+	return pool.every((m) => m.cost && ratesSignature(m.cost) === sig) ? firstCost : undefined;
+}
+
+/** 与 Pi `calculateCost` 同源的分层计费公式（支持 `tiers` 与 1h 长缓存写入 2x 倍率）。 */
+export function calculateCostFromRates(
+	ratesSpec: ModelCostRates,
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number },
+): { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } {
+	const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+	let rates: { input: number; output: number; cacheRead: number; cacheWrite: number } = ratesSpec;
+	let matchedThreshold = -1;
+	for (const tier of ratesSpec.tiers ?? []) {
+		if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+			rates = tier;
+			matchedThreshold = tier.inputTokensAbove;
+		}
+	}
+	const longWrite = Math.min(usage.cacheWrite, nonNeg(usage.cacheWrite1h));
+	const shortWrite = Math.max(0, usage.cacheWrite - longWrite);
+	const input = (nonNeg(rates.input) / 1e6) * usage.input;
+	const output = (nonNeg(rates.output) / 1e6) * usage.output;
+	const cacheRead = (nonNeg(rates.cacheRead) / 1e6) * usage.cacheRead;
+	const cacheWrite = (nonNeg(rates.cacheWrite) * shortWrite + nonNeg(rates.input) * 2 * longWrite) / 1e6;
+	const total = input + output + cacheRead + cacheWrite;
+	return { input, output, cacheRead, cacheWrite, total };
+}
+
+/**
+ * 从原始 usage 中提取 token 与费用；若传入活 `registry` 且非供应商权威计费（`totalFromProvider !== true`），
+ * 按真实执行模型（`responseModel ?? model`）的最新单价表重算费用。
+ */
+export function reconcileUsageCost(
+	rawUsage: unknown,
+	context?: {
+		provider?: string;
+		requestedModel?: string;
+		responseModel?: string;
+		registry?: ModelCostRegistry;
+	},
+): ReconciledUsage {
+	const u = asRecord(rawUsage);
+	if (!u) {
+		return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, cost: 0 };
+	}
+	const input = nonNeg(u.input);
+	const cacheRead = nonNeg(u.cacheRead);
+	const cacheWrite = nonNeg(u.cacheWrite);
+	const cacheWrite1h = optNonNeg(u.cacheWrite1h);
+	const output = nonNeg(u.output);
+	const reasoning = optNonNeg(u.reasoning);
+	const total = nonNeg(u.totalTokens) || nonNeg(u.total) || input + output + cacheRead + cacheWrite;
+
+	let cost = 0;
+	let costBreakdown: ReconciledCostBreakdown | undefined;
+	let totalFromProvider = false;
+	const costField = u.cost;
+	if (typeof costField === "number") {
+		cost = nonNeg(costField);
+	} else {
+		const cb = asRecord(costField);
+		if (cb) {
+			totalFromProvider = cb.totalFromProvider === true;
+			const ci = nonNeg(cb.input);
+			const co = nonNeg(cb.output);
+			const cr = nonNeg(cb.cacheRead);
+			const cw = nonNeg(cb.cacheWrite);
+			const ct = optNonNeg(cb.total);
+			cost = ct ?? ci + co + cr + cw;
+			if (ci > 0 || co > 0 || cr > 0 || cw > 0) {
+				costBreakdown = { input: ci, output: co, cacheRead: cr, cacheWrite: cw };
+			}
+		}
+	}
+
+	if (!totalFromProvider && context?.registry && (input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0)) {
+		const rates = resolveModelCostRates(context.registry, {
+			provider: context.provider,
+			requestedModel: context.requestedModel,
+			responseModel: context.responseModel,
+		});
+		if (rates) {
+			const calc = calculateCostFromRates(rates, { input, output, cacheRead, cacheWrite, cacheWrite1h });
+			cost = calc.total;
+			costBreakdown =
+				calc.input > 0 || calc.output > 0 || calc.cacheRead > 0 || calc.cacheWrite > 0
+					? {
+							input: calc.input,
+							output: calc.output,
+							cacheRead: calc.cacheRead,
+							cacheWrite: calc.cacheWrite,
+						}
+					: undefined;
+		}
+	}
+
+	return {
+		input,
+		cacheRead,
+		cacheWrite,
+		...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
+		output,
+		...(reasoning !== undefined ? { reasoning } : {}),
+		total,
+		cost,
+		...(costBreakdown ? { costBreakdown } : {}),
+	};
+}
+
+/**
+ * 汇总一份 Pi 会话条目的全量 Token 与对账后费用（供前台 Boss 与 Rack 成员共用）。
+ * 对每条 `assistant` 消息与带 `provider`/`model` 的 `usage` 条目均按活单价表对账。
+ */
+export function summarizeSessionUsage(
+	entries: readonly unknown[] | undefined,
+	registry?: ModelCostRegistry,
+): { usage: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number }; cost: number } | undefined {
+	if (!Array.isArray(entries) || entries.length === 0) return undefined;
+	const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	let cost = 0;
+
+	const add = (
+		rawUsage: unknown,
+		ctx?: { provider?: string; requestedModel?: string; responseModel?: string },
+	): void => {
+		if (!rawUsage || typeof rawUsage !== "object") return;
+		const parsed = reconcileUsageCost(rawUsage, registry && ctx ? { ...ctx, registry } : undefined);
+		usage.input += parsed.input;
+		usage.output += parsed.output;
+		usage.cacheRead += parsed.cacheRead;
+		usage.cacheWrite += parsed.cacheWrite;
+		usage.total += parsed.total;
+		cost += parsed.cost;
+	};
+
+	for (const raw of entries) {
+		const entry = asRecord(raw);
+		if (!entry) continue;
+		if (entry.type === "usage") {
+			add(entry.usage, {
+				provider: cleanStr(entry.provider) || undefined,
+				requestedModel: cleanStr(entry.model) || undefined,
+			});
+		} else if (entry.type === "branch_summary" || entry.type === "compaction") {
+			add(entry.usage);
+		} else if (entry.type === "message") {
+			const msg = asRecord(entry.message);
+			if (!msg) continue;
+			if (msg.role === "assistant") {
+				add(msg.usage, {
+					provider: cleanStr(msg.provider) || undefined,
+					requestedModel: cleanStr(msg.model) || undefined,
+					responseModel: cleanStr(msg.responseModel) || undefined,
+				});
+			} else if (msg.role === "toolResult" && msg.usage) {
+				add(msg.usage);
+			}
+		}
+	}
+	return usage.total > 0 || cost > 0 ? { usage, cost } : undefined;
+}

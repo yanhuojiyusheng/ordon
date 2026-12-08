@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
+import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cost.js";
 import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 
 /** 单条已结算任务的观测指标，按行追加写入 `.pi/steward/logs/metrics.jsonl`。 */
@@ -418,49 +419,16 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	};
 }
 
-function addRawUsage(target: { usage: MemberUsage; cost: number }, raw: unknown): void {
-	if (!raw || typeof raw !== "object") return;
-	const u = raw as Record<string, unknown>;
-	const input = num(u.input);
-	const output = num(u.output);
-	const cacheRead = num(u.cacheRead);
-	const cacheWrite = num(u.cacheWrite);
-	const total = num(u.totalTokens) || num(u.total) || input + output + cacheRead + cacheWrite;
-	target.usage.input += input;
-	target.usage.output += output;
-	target.usage.cacheRead += cacheRead;
-	target.usage.cacheWrite += cacheWrite;
-	target.usage.total += total;
-	const costField = u.cost;
-	if (typeof costField === "number") {
-		target.cost += num(costField);
-	} else if (costField && typeof costField === "object") {
-		target.cost += num((costField as Record<string, unknown>).total);
-	}
-}
-
 /**
  * 从前台 Pi 会话的 `sessionManager.getEntries()` 汇总 boss 自身用量与费用。
- * 口径与 pi-coding-agent 的 `AgentSession.getSessionStats()` 保持一致。
+ * 口径与 pi-coding-agent 的 `AgentSession.getSessionStats()` 保持一致；传入活 `modelRegistry` 时，
+ * 对非供应商权威计费条目按真实执行模型（`responseModel ?? model`）的最新单价表对账。
  */
-export function extractSessionUsage(entries: readonly unknown[] | undefined): { usage: MemberUsage; cost: number } | undefined {
-	if (!Array.isArray(entries) || entries.length === 0) return undefined;
-	const acc = { usage: { ...ZERO_USAGE }, cost: 0 };
-	for (const raw of entries) {
-		if (!raw || typeof raw !== "object") continue;
-		const entry = raw as Record<string, unknown>;
-		if (entry.type === "usage" || entry.type === "branch_summary" || entry.type === "compaction") {
-			addRawUsage(acc, entry.usage);
-			continue;
-		}
-		if (entry.type === "message" && entry.message && typeof entry.message === "object") {
-			const msg = entry.message as Record<string, unknown>;
-			if (msg.role === "assistant" || msg.role === "toolResult") {
-				addRawUsage(acc, msg.usage);
-			}
-		}
-	}
-	return acc.usage.total > 0 || acc.cost > 0 ? acc : undefined;
+export function extractSessionUsage(
+	entries: readonly unknown[] | undefined,
+	modelRegistry?: ModelCostRegistry,
+): { usage: MemberUsage; cost: number } | undefined {
+	return summarizeSessionUsage(entries, modelRegistry);
 }
 
 /** 渲染 `/steward cost` 与 `/steward cost detail` 的可读报表（首列保持 `名称 tokens tok` 以兼容 E2E）。 */

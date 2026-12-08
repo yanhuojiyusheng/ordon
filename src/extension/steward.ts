@@ -331,6 +331,7 @@ export interface StewardCommandDeps {
 		hasUI?: boolean;
 		ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> };
 		sessionManager?: { getEntries?: () => readonly unknown[]; getSessionFile?: () => string | undefined; getSessionId?: () => string };
+		modelRegistry?: import("../rack/model-cost.js").ModelCostRegistry;
 	};
 	resetAll(): void;
 	reviewPendingHire(): Promise<void>;
@@ -543,7 +544,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const rows = runtime.costReport();
-			const rawBoss = extractSessionUsage(ctx.sessionManager?.getEntries?.());
+			const rawBoss = extractSessionUsage(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry);
 			const sid = liveSessionId(ctx);
 			const boss = runtime.syncBossUsage ? runtime.syncBossUsage(sid, rawBoss) : rawBoss;
 			const metrics = runtime.taskMetrics?.() ?? [];
@@ -787,7 +788,7 @@ export default function (pi: ExtensionAPI) {
 
 	const resolveBossUsage = (ctxOverride?: ExtensionContext) => {
 		const target = ctxOverride ?? lastCtx;
-		const raw = extractSessionUsage(target?.sessionManager?.getEntries?.());
+		const raw = extractSessionUsage(target?.sessionManager?.getEntries?.(), target?.modelRegistry);
 		// 缺 ID 时只回退展示：拿上一次的 runtimeSessionId 冒充当前会话，会把别的会话的用量记到它名下。
 		const sid = liveSessionId(target);
 		return runtime ? runtime.syncBossUsage(sid, raw) : raw;
@@ -1638,15 +1639,19 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", (event, ctx) => {
 		if (event.message.role === "assistant") {
 			lastCtx = ctx;
-			const raw = extractSessionUsage(ctx.sessionManager?.getEntries?.());
+			const raw = extractSessionUsage(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry);
 			const sid = liveSessionId(ctx);
 			runtime?.syncBossUsage(sid, raw);
 			const trace = bossTrace.onAssistantMessageEnd(event.message, {
 				sessionId: sid,
 				thinkingLevel: bossModelOf(ctx).thinkingLevel,
+				modelRegistry: ctx.modelRegistry,
 			});
 			if (trace) emitBossTrace(ctx, trace);
-			for (const side of bossTrace.drainNewUsageEntries(ctx?.sessionManager?.getEntries?.(), { sessionId: sid })) {
+			for (const side of bossTrace.drainNewUsageEntries(ctx?.sessionManager?.getEntries?.(), {
+				sessionId: sid,
+				modelRegistry: ctx.modelRegistry,
+			})) {
 				emitBossTrace(ctx, side);
 			}
 			viewFeed.poke();

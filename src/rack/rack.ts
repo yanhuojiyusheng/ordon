@@ -57,6 +57,7 @@ import {
 } from "../workflow/clone-seed.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
+import { summarizeSessionUsage } from "./model-cost.ts";
 import {
 	attachMemberCwdBlock,
 	overrideSystemPreambleSections,
@@ -113,6 +114,7 @@ function toolsForRole(
 interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
+	modelRuntime: ModelRuntime;
 	busy: boolean;
 	/** 本轮是否发出了待回复的协作动作（talk / report(blocker) / create_task）；report(done) 或新 run 开始时清空。 */
 	awaitingReply?: boolean;
@@ -143,6 +145,18 @@ interface SessionEntry {
 }
 
 const sessions = new Map<string, SessionEntry>();
+
+function reconciledUsageOf(entry: SessionEntry): {
+	tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+	cost: number;
+} {
+	const reconciled = summarizeSessionUsage(entry.session.sessionManager.getEntries(), entry.modelRuntime);
+	if (reconciled) {
+		return { tokens: reconciled.usage, cost: reconciled.cost };
+	}
+	const stats = entry.session.getSessionStats();
+	return { tokens: stats.tokens, cost: stats.cost };
+}
 /** 按 `(name, generation)` 复用回合追踪器，跨 worktree 目录切换保留 idleMs 与前轮基线。 */
 const memberTraces = new Map<string, SessionTraceTracker>();
 
@@ -514,12 +528,16 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 			const trace = entry.trace.onAssistantMessageEnd(record.message, {
 				sessionId: sid,
 				thinkingLevel: entry.session.thinkingLevel,
+				modelRegistry: entry.modelRuntime,
 			});
 			if (trace) {
 				send({ type: "event", name, event: stamp({ kind: "turn_trace", trace }) });
 			}
 			try {
-				const sideEntries = entry.trace.drainNewUsageEntries(entry.session.sessionManager.getEntries(), { sessionId: sid });
+				const sideEntries = entry.trace.drainNewUsageEntries(entry.session.sessionManager.getEntries(), {
+					sessionId: sid,
+					modelRegistry: entry.modelRuntime,
+				});
 				for (const side of sideEntries) {
 					send({ type: "event", name, event: stamp({ kind: "turn_trace", trace: side }) });
 				}
@@ -527,7 +545,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 				// 旁路条目提取失败不影响主流程。
 			}
 			try {
-				const stats = entry.session.getSessionStats();
+				const stats = reconciledUsageOf(entry);
 				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
 			} catch {
 				// 拿不到统计不影响主流程。
@@ -567,7 +585,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		if (entry) {
 			// 先上报累计用量，再发 settled 终态：确保前台计算本次任务增量时已吸收本轮用量。
 			try {
-				const stats = entry.session.getSessionStats();
+				const stats = reconciledUsageOf(entry);
 				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
 			} catch {
 				// 拿不到统计不影响主流程。
@@ -659,7 +677,8 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 			if (!existsSync(join(cwd, ".git"))) throw new Error(`worktree 不见了：${cwd}`);
 		}
 		const previousSession = existing?.generation === generation ? existing.session : undefined;
-		session = await openMemberSession(cmd, name, cwd, generation, previousSession);
+		const opened = await openMemberSession(cmd, name, cwd, generation, previousSession);
+		session = opened.session;
 		if (closingSessions) throw new Error("rack 正在退出");
 		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
 		existing?.session.dispose();
@@ -667,7 +686,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		const trace = traceFor(name, generation);
 		trace.seedSeenUsageEntries(session.sessionManager.getEntries());
 		const entry: SessionEntry = {
-			name, session, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
+			name, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
 			trace,
 			pendingSteers: previousSession && existing ? existing.pendingSteers : createSteerQueue(),
 			inflight: previousSession && existing ? existing.inflight : new Map(),
@@ -795,7 +814,7 @@ async function compactPendingCloneSeed(
 
 async function openMemberSession(
 	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
-): Promise<SessionEntry["session"]> {
+): Promise<{ session: SessionEntry["session"]; modelRuntime: ModelRuntime }> {
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
 	const role = typeof cmd.role === "string" ? cmd.role : "worker";
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
@@ -1042,7 +1061,7 @@ async function openMemberSession(
 		// 事件带代次：前台据此把旧会话的尾部事件挡在新成员之外（报告 H3）。
 		forwardEvent(name, event, generation);
 	});
-	return session;
+	return { session, modelRuntime };
 }
 
 const sessionChanges = new Map<string, Promise<void>>();
@@ -1541,7 +1560,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			}
 			case "status": {
 				const entry = requireSession(String(cmd.name));
-				const stats = entry.session.getSessionStats();
+				const stats = reconciledUsageOf(entry);
 				reply(id, true, {
 					name: entry.name,
 					busy: entry.busy,

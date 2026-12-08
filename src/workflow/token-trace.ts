@@ -481,6 +481,7 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 			? {
 					...(typeof rawModel.provider === "string" && rawModel.provider ? { provider: rawModel.provider } : {}),
 					...(typeof rawModel.id === "string" && rawModel.id ? { id: rawModel.id } : {}),
+					...(typeof rawModel.requestedId === "string" && rawModel.requestedId ? { requestedId: rawModel.requestedId } : {}),
 					...(typeof rawModel.thinkingLevel === "string" && rawModel.thinkingLevel
 						? { thinkingLevel: rawModel.thinkingLevel }
 						: {}),

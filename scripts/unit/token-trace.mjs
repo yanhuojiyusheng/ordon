@@ -1193,3 +1193,169 @@ await check("token-trace：单代 15 万条合法记录读取不抛（避免展�
 	// 聚合也要在大规模记录上跑通（summarize 逐条遍历，不展开）。
 	assert(summarizeTokenTrace(hot).totals.turns === ROWS, "大规模记录聚合条数必须正确");
 });
+
+await check("model-cost：路由回落与模型热切时按真实执行模型最新单价表对账，不再沿用旧表虚高计费", async () => {
+	const { extractSessionUsage } = await load("workflow/metrics.js");
+	const { reconcileUsageCost, resolveModelCostRates } = await load("rack/model-cost.js");
+	const { SessionTraceTracker } = await load("rack/trace-extract.js");
+
+	const models = [
+		{
+			provider: "magpie",
+			id: "group/sol",
+			cost: { input: 2.0, output: 10.0, cacheRead: 0.1, cacheWrite: 0 },
+		},
+		{
+			provider: "magpie",
+			id: "codex/gpt-6.2-sol",
+			cost: { input: 2.0, output: 10.0, cacheRead: 0.1, cacheWrite: 0 },
+		},
+		{
+			provider: "magpie",
+			id: "opendesign/deepseek-v4.1-flash-eco",
+			cost: { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 },
+		},
+		{
+			provider: "magpie",
+			id: "deepseek-v4.1-flash",
+			cost: { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 },
+		},
+		{
+			provider: "anthropic",
+			id: "claude-tiered",
+			cost: {
+				input: 3.0,
+				output: 15.0,
+				cacheRead: 0.3,
+				cacheWrite: 3.75,
+				tiers: [{ inputTokensAbove: 200_000, input: 6.0, output: 22.5, cacheRead: 0.6, cacheWrite: 7.5 }],
+			},
+		},
+	];
+	// 模拟前台 ModelRegistry（find + getAll）
+	const registry = {
+		find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
+		getAll: () => models,
+	};
+	// 模拟 Rack ModelRuntime（getModel + getModels）
+	const runtimeRegistry = {
+		getModel: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
+		getModels: () => models,
+	};
+
+	// 1) 复现 turn 1072 & 1086：上游按 group/sol（2.0/10.0/0.1）算出了 $0.1795 / $0.1596，
+	//    但真实 responseModel 是 opendesign/deepseek-v4.1-flash-eco（0.15/0.6/0.003），应重算为 ~$0.0133 / ~$0.0118。
+	const tracker = new SessionTraceTracker();
+	const msg1072 = {
+		role: "assistant",
+		provider: "magpie",
+		model: "group/sol",
+		responseModel: "opendesign/deepseek-v4.1-flash-eco",
+		stopReason: "toolUse",
+		content: [],
+		usage: {
+			input: 86619,
+			output: 397,
+			cacheRead: 22528,
+			cacheWrite: 0,
+			totalTokens: 109544,
+			cost: { input: 0.173238, output: 0.00397, cacheRead: 0.0022528, cacheWrite: 0, total: 0.1794608, totalFromProvider: false },
+		},
+	};
+	const msg1086 = {
+		role: "assistant",
+		provider: "magpie",
+		model: "group/sol",
+		responseModel: "opendesign/deepseek-v4.1-flash-eco",
+		stopReason: "toolUse",
+		content: [],
+		usage: {
+			input: 77766,
+			output: 164,
+			cacheRead: 24576,
+			cacheWrite: 0,
+			totalTokens: 102506,
+			cost: { input: 0.155532, output: 0.00164, cacheRead: 0.0024576, cacheWrite: 0, total: 0.1596296, totalFromProvider: false },
+		},
+	};
+	const t1072 = tracker.onAssistantMessageEnd(msg1072, { sessionId: "s-boss", thinkingLevel: "max", modelRegistry: registry });
+	const t1086 = tracker.onAssistantMessageEnd(msg1086, { sessionId: "s-boss", thinkingLevel: "max", modelRegistry: registry });
+	assert(
+		t1072 && Math.abs(t1072.usage.cost - 0.013298634) < 1e-8,
+		`turn 1072 应对账为 $0.0133 而不是旧表 $0.1795：${JSON.stringify(t1072?.usage)}`,
+	);
+	assert(
+		t1072.model?.id === "opendesign/deepseek-v4.1-flash-eco" && t1072.model?.requestedId === "group/sol",
+		`trace 应记录真实模型 id 与请求模型 requestedId：${JSON.stringify(t1072.model)}`,
+	);
+	assert(
+		t1086 && Math.abs(t1086.usage.cost - 0.011837028) < 1e-8,
+		`turn 1086 应对账为 $0.0118 而不是旧表 $0.1596：${JSON.stringify(t1086?.usage)}`,
+	);
+
+	// 2) 上游前缀剥离匹配：responseModel = "workbuddy/deepseek-v4.1-flash" 命中同 provider 下的裸 id "deepseek-v4.1-flash"
+	const prefixRates = resolveModelCostRates(runtimeRegistry, {
+		provider: "magpie",
+		requestedModel: "group/sol",
+		responseModel: "workbuddy/deepseek-v4.1-flash",
+	});
+	assert(prefixRates && prefixRates.input === 0.15 && prefixRates.cacheRead === 0.003, `前缀剥离应命中裸模型单价：${JSON.stringify(prefixRates)}`);
+
+	// 3) 会话热切模型（无 responseModel，message.model 已切为新模型但旧费用仍按旧表算）也应按活注册表重算
+	const hotSwitched = reconcileUsageCost(
+		{
+			input: 100_000,
+			output: 1_000,
+			cacheRead: 0,
+			cacheWrite: 0,
+			cost: { input: 0.2, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.21, totalFromProvider: false },
+		},
+		{ provider: "magpie", requestedModel: "opendesign/deepseek-v4.1-flash-eco", registry },
+	);
+	assert(
+		Math.abs(hotSwitched.cost - 0.0156) < 1e-8,
+		`热切模型后应按新模型单价重算为 $0.0156：${JSON.stringify(hotSwitched)}`,
+	);
+
+	// 4) 供应商权威计费（totalFromProvider: true）绝不覆盖
+	const providerBilled = reconcileUsageCost(
+		{
+			input: 100_000,
+			output: 1_000,
+			cacheRead: 0,
+			cacheWrite: 0,
+			cost: { input: 0.05, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.07, totalFromProvider: true },
+		},
+		{ provider: "magpie", requestedModel: "group/sol", responseModel: "opendesign/deepseek-v4.1-flash-eco", registry },
+	);
+	assert(Math.abs(providerBilled.cost - 0.07) < 1e-9, `供应商权威计费不得被覆盖：${JSON.stringify(providerBilled)}`);
+
+	// 5) 分层计费（tiers）与 1h 长缓存写入 2x 倍率与 Pi calculateCost 同源
+	const tiered = reconcileUsageCost(
+		{
+			input: 100_000,
+			output: 1_000,
+			cacheRead: 150_000,
+			cacheWrite: 10_000,
+			cacheWrite1h: 4_000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, totalFromProvider: false },
+		},
+		{ provider: "anthropic", requestedModel: "claude-tiered", registry },
+	);
+	// inputTokens = 260k > 200k 命中第二档 (6, 22.5, 0.6, 7.5)；shortWrite=6k@7.5, longWrite=4k@(6*2=12)
+	const expectedTiered = (100_000 * 6 + 1_000 * 22.5 + 150_000 * 0.6 + 6_000 * 7.5 + 4_000 * 12) / 1e6;
+	assert(Math.abs(tiered.cost - expectedTiered) < 1e-9, `分层与 1h 长缓存计费应精确匹配：${tiered.cost} vs ${expectedTiered}`);
+
+	// 6) extractSessionUsage（Boss /steward cost 与 TUI 统计）汇总时同样对账，不再把 185 轮放大 13~33 倍
+	const sessionEntries = [
+		{ type: "message", message: msg1072 },
+		{ type: "message", message: msg1086 },
+	];
+	const rawSum = extractSessionUsage(sessionEntries);
+	const reconciledSum = extractSessionUsage(sessionEntries, registry);
+	assert(rawSum && Math.abs(rawSum.cost - (0.1794608 + 0.1596296)) < 1e-7, "不传 registry 时向后兼容保留原始账面值");
+	assert(
+		reconciledSum && Math.abs(reconciledSum.cost - (0.013298634 + 0.011837028)) < 1e-7,
+		`传入 registry 后会话总费用应对账为 ~$0.0251：${JSON.stringify(reconciledSum)}`,
+	);
+});
