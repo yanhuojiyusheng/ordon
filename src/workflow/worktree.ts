@@ -1963,7 +1963,17 @@ function deleteWorktreeBranch(root: string, branch: string, checkoutPath: string
 /** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
 export function removeWorktree(record: WorktreeRecord, options: { force?: boolean; teamName?: string } = {}): { ok: boolean; reason?: string } {
 	const force = options.force === true;
-	if (!force && record.branch && existsSync(record.path) && (repoRoot(record.path) !== record.path || currentBranch(record.path) !== record.branch)) {
+	// 归一化后再比：软链接工作区、macOS 的 /var→/private/var 等情形下 raw 字符串相等并不代表指向不同的仓库，
+	// 裸比会把正常 worktree 误报成「实际分支与记录不符」而拒删。与 mergeWorktree/dropWorktree 同一判据。
+	// 先取 realpath（目录还在时才解析得到软链的真实落点），后面删目录后仍要用它推导任务索引文件。
+	const canonicalPath = canonicalDir(record.path);
+	const actualRepo = repoRoot(record.path);
+	if (
+		!force &&
+		record.branch &&
+		existsSync(record.path) &&
+		(!actualRepo || canonicalDir(actualRepo) !== canonicalPath || currentBranch(record.path) !== record.branch)
+	) {
 		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
 	}
 	if (existsSync(record.path)) {
@@ -1971,7 +1981,12 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 		if (!removed.ok && existsSync(record.path)) {
 			const registered = git(record.root, ["worktree", "list", "--porcelain", "-z"]).stdout
 				.split("\0\0")
-				.some((entry) => entry.split("\0")[0] === `worktree ${record.path}`);
+				.some((entry) => {
+					const line = entry.split("\0")[0] ?? "";
+					if (!line.startsWith("worktree ")) return false;
+					// git 记的登记路径可能是原始写法（软链入口、分节符差异），一律归一化后再比。
+					return canonicalDir(line.slice("worktree ".length)) === canonicalDir(record.path);
+				});
 			if (!registered || force) {
 				try {
 					rmSync(record.path, { recursive: true, force: true });
@@ -1995,7 +2010,11 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 		if (!deleted.ok) return { ok: false, reason: deleted.reason ?? "分支删除失败" };
 	}
 	try {
-		rmSync(recordFile(record.path), { force: true });
+		// `recordFile` 由记录路径的目录层级推导（`<state>/worktrees/<slug>` → `<state>/worktree-index/<slug>.json`）：
+		// 记录里带软链成分时推导到的是另一处，因此把 realpath 也兜一遍，保证登记一定被清掉。
+		for (const candidate of new Set([record.path, canonicalPath])) {
+			rmSync(recordFile(candidate), { force: true });
+		}
 		return { ok: true };
 	} catch (error) {
 		return { ok: false, reason: (error as Error).message };
@@ -2141,7 +2160,10 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		return { valid: false, reason: "隔离目录已不存在且无未合入提交", exists: false, dirty: false, aheadCommits: 0 };
 	}
 
-	if (repoRoot(record.path) !== record.path || (record.branch && currentBranch(record.path) !== record.branch)) {
+	// 同上：repoRoot(record.path) 与 record.path 必须归一化后比较，否则软链/大小写/分隔符差异会被误判为不符，
+	// 进而把仍有交付物的隔离目录当作「永不清理」残留（inspect 判 valid: true）。
+	const actualRepo = repoRoot(record.path);
+	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || (record.branch && currentBranch(record.path) !== record.branch)) {
 		return { valid: true, reason: "目录分支与记录不符，请人工核对后处理", exists: true, dirty: false, aheadCommits: 0 };
 	}
 
