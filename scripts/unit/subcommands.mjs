@@ -1231,30 +1231,30 @@ await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序
 
 	const parallelCompact = execFileSync(
 		process.execPath,
-		[join(root, "scripts/unit.mjs"), "--skip-build", "-j", "2", "fire-identity", "department"],
+		[join(root, "scripts/unit.mjs"), "--skip-build", "-j", "2", "process-tree", "fire-identity"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
 	const compactMatch = /2 个域 · (\d+) 项全部通过/.exec(parallelCompact);
 	const expectedTotal = Number(compactMatch?.[1] ?? 0);
-	assert(expectedTotal >= 19, `并行两域应对账通过：${parallelCompact}`);
+	assert(expectedTotal >= 8, `并行两域应对账通过：${parallelCompact}`);
 	assert(!parallelCompact.includes("PASS  "), `并行默认精简模式不应输出 PASS 明细：${parallelCompact}`);
 
 	const parallelVerbose = execFileSync(
 		process.execPath,
-		[join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "--jobs=2", "department", "fire-identity"],
+		[join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "--jobs=2", "process-tree", "fire-identity"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
 	assert(parallelVerbose.includes(`2 个域 · ${expectedTotal} 项全部通过`), `并行 verbose 应对账通过：${parallelVerbose}`);
 	const passLines = parallelVerbose.split("\n").filter((line) => line.startsWith("PASS  "));
 	assert(passLines.length === expectedTotal, `并行 verbose 应完整打印 ${expectedTotal} 条 PASS，实际 ${passLines.length}`);
-	// suites 清单中 department 排在 fire-identity 之前，即便命令行倒序传入且并发执行，输出仍按原清单顺序聚合。
-	const deptIdx = parallelVerbose.indexOf("部门：");
+	// suites 清单中 fire-identity 排在 process-tree 之前，即便命令行倒序传入且并发执行，输出仍按原清单顺序聚合。
 	const fireIdx = parallelVerbose.indexOf("FIRE 身份①：");
-	assert(deptIdx >= 0 && fireIdx > deptIdx, `并行输出应按清单确定性排序（dept=${deptIdx}, fire-identity=${fireIdx}）`);
+	const procIdx = parallelVerbose.indexOf("process-tree helper：");
+	assert(fireIdx >= 0 && procIdx > fireIdx, `并行输出应按清单确定性排序（fire-identity=${fireIdx}, process-tree=${procIdx}）`);
 
 	const serialOut = execFileSync(
 		process.execPath,
-		[join(root, "scripts/unit.mjs"), "--skip-build", "--serial", "fire-identity", "department"],
+		[join(root, "scripts/unit.mjs"), "--skip-build", "--serial", "process-tree", "fire-identity"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
 	assert(serialOut.includes(`2 个域 · ${expectedTotal} 项全部通过`), `--serial 应对账通过：${serialOut}`);
