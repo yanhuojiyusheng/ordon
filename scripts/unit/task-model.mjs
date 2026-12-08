@@ -7622,3 +7622,247 @@ await check("task-model/idle-isolated-branch：空闲成员首次隔离任务也
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单跨 pause/resume 与重启后用量守恒、全员非零且不重跑已交卷单", async () => {
+	const { readTaskMetrics } = await load("workflow/metrics.js");
+	const makeUsage = (total) => ({
+		input: Math.floor(total * 0.2),
+		output: Math.floor(total * 0.1),
+		cacheRead: total - Math.floor(total * 0.2) - Math.floor(total * 0.1),
+		cacheWrite: 0,
+		total,
+	});
+	const setupReviewerProject = (prefix) => {
+		const { dir, paths } = freshProject(prefix);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "alan", codename: "阿岚", role: "reviewer", department: "" }]);
+		saveTeam(paths, team);
+		return { dir, paths };
+	};
+
+	// 场景 1：同进程内 4 条并行复审单在 pause 前产生 100k 用量，resume 后再产生 300k 并在恢复回合内全部 report(done) + finish_task。
+	{
+		const { dir, paths } = setupReviewerProject("pause-resume-4-same-proc");
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-same", deliverToBoss: () => {} });
+		let runCalls = 0;
+		const t1Entered = Promise.withResolvers();
+		const holdFirst = Promise.withResolvers();
+		const resumedEntered = Promise.withResolvers();
+		const allowResumedExit = Promise.withResolvers();
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.abort = async () => {
+			holdFirst.resolve();
+		};
+		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			runCalls += 1;
+			if (runCalls === 1) {
+				t1Entered.resolve();
+				await holdFirst.promise;
+				if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+				return { status: "done", text: "first" };
+			}
+			resumedEntered.resolve();
+			await allowResumedExit.promise;
+			return { status: "done", text: "resumed turn done" };
+		};
+		rt.start();
+		const emit = rt.pool.eventHandlers[0];
+		try {
+			const t1 = await rt.createTask("alan", "复审单 fe9ec8");
+			await t1Entered.promise;
+			const t2 = await rt.createTask("alan", "复审单 76a2fe");
+			const t3 = await rt.createTask("alan", "复审单 d8c059");
+			const t4 = await rt.createTask("alan", "复审单 f329a1");
+			const ids = [t1.taskId, t2.taskId, t3.taskId, t4.taskId];
+
+			// 暂停前 4 条同时活跃，消耗 100k / $0.20。
+			emit("alan", { kind: "usage", generation: 1, usage: makeUsage(100_000), cost: 0.2 });
+
+			const paused = await rt.pauseWork("临时暂停");
+			assert(paused.ok && paused.pausedTasks === 4, `应暂停全部 4 条复审单：${JSON.stringify(paused)}`);
+
+			const resumed = await rt.resumeWork();
+			assert(resumed.ok && resumed.resumedTasks === 4, `应恢复全部 4 条复审单：${JSON.stringify(resumed)}`);
+			await resumedEntered.promise;
+
+			// 恢复后在队首回合内累计消耗到 400k / $0.80（新增 300k / $0.60），4 条陆续交卷。
+			emit("alan", { kind: "usage", generation: 1, usage: makeUsage(400_000), cost: 0.8 });
+			for (const id of ids) {
+				emit("alan", { kind: "report", generation: 1, taskId: id, reportKind: "done", escalate: false, text: `复审完成 ${id}` });
+				await new Promise((r) => setImmediate(r));
+			}
+			allowResumedExit.resolve();
+			await rt.settlePending(5_000);
+
+			for (const id of ids) {
+				const fin = await rt.finishTask("boss", id, { outcome: "done", summary: "验收通过" });
+				assert(fin.ok, `结单应成功：${id} -> ${JSON.stringify(fin)}`);
+			}
+
+			assert(runCalls === 2, `已提前交卷的队尾恢复单不得再次触发 LLM 重跑：runCalls=${runCalls}`);
+			const metrics = readTaskMetrics(paths).filter((m) => ids.includes(m.taskId));
+			assert(metrics.length === 4, `4 条复审单应各写恰 1 条指标记录：${JSON.stringify(metrics)}`);
+			for (const id of ids) {
+				const rec = metrics.find((m) => m.taskId === id);
+				assert(rec && rec.usage.total > 0 && rec.cost > 0, `任务 ${id} 不得出现 0 用量/0 费用：${JSON.stringify(rec)}`);
+			}
+			const totalTokens = metrics.reduce((acc, m) => acc + m.usage.total, 0);
+			const totalCost = metrics.reduce((acc, m) => acc + m.cost, 0);
+			assert(totalTokens === 400_000, `4 条复审单总 token 应守恒等于 400000，实际 ${totalTokens}`);
+			assert(Math.abs(totalCost - 0.8) < 1e-6, `4 条复审单总费用应守恒等于 0.8，实际 ${totalCost}`);
+		} finally {
+			holdFirst.resolve();
+			allowResumedExit.resolve();
+			await rt.stopAndWait();
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	// 场景 2：pause 期间发生 /reload 或重启（新 StewardRuntime 实例）——pause.json 必须无损恢复暂停前分摊桶并继续分摊恢复后消耗。
+	{
+		const { dir, paths } = setupReviewerProject("pause-resume-4-reload");
+		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} });
+		const t1Entered = Promise.withResolvers();
+		const holdFirst = Promise.withResolvers();
+		rt1.pool.setContext = async () => {};
+		rt1.pool.insert = async () => "";
+		rt1.pool.say = async () => {};
+		rt1.pool.abort = async () => {
+			holdFirst.resolve();
+		};
+		rt1.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			t1Entered.resolve();
+			await holdFirst.promise;
+			if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+			return { status: "done", text: "first" };
+		};
+		rt1.start();
+		const emit1 = rt1.pool.eventHandlers[0];
+		let ids = [];
+		try {
+			const t1 = await rt1.createTask("alan", "跨重载复审 1");
+			await t1Entered.promise;
+			const t2 = await rt1.createTask("alan", "跨重载复审 2");
+			const t3 = await rt1.createTask("alan", "跨重载复审 3");
+			const t4 = await rt1.createTask("alan", "跨重载复审 4");
+			ids = [t1.taskId, t2.taskId, t3.taskId, t4.taskId];
+			emit1("alan", { kind: "usage", generation: 1, usage: makeUsage(200_000), cost: 0.4 });
+			const paused = await rt1.pauseWork("重启前暂停");
+			assert(paused.ok && paused.pausedTasks === 4, `重启前应暂停 4 条任务：${JSON.stringify(paused)}`);
+		} finally {
+			holdFirst.resolve();
+			await rt1.stopAndWait();
+			rt1.stop();
+		}
+
+		// 重建全新 Runtime 模拟 /reload 或重启。
+		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} });
+		const resumedEntered = Promise.withResolvers();
+		const allowResumedExit = Promise.withResolvers();
+		rt2.pool.setContext = async () => {};
+		rt2.pool.insert = async () => "";
+		rt2.pool.say = async () => {};
+		rt2.pool.runTask = async () => {
+			resumedEntered.resolve();
+			await allowResumedExit.promise;
+			return { status: "done", text: "reloaded resume done" };
+		};
+		rt2.start();
+		const emit2 = rt2.pool.eventHandlers[0];
+		try {
+			const resumed = await rt2.resumeWork();
+			assert(resumed.ok && resumed.resumedTasks === 4, `重启后应恢复 4 条任务：${JSON.stringify(resumed)}`);
+			await resumedEntered.promise;
+			// 重启后新增 200k / $0.40（累计 400k / $0.80）。
+			emit2("alan", { kind: "usage", generation: 1, usage: makeUsage(400_000), cost: 0.8 });
+			for (const id of ids) {
+				emit2("alan", { kind: "report", generation: 1, taskId: id, reportKind: "done", escalate: false, text: `跨重载复审完成 ${id}` });
+				await new Promise((r) => setImmediate(r));
+			}
+			allowResumedExit.resolve();
+			await rt2.settlePending(5_000);
+			for (const id of ids) {
+				const fin = await rt2.finishTask("boss", id, { outcome: "done", summary: "验收通过" });
+				assert(fin.ok, `重启后结单应成功：${id}`);
+			}
+			const metrics = readTaskMetrics(paths).filter((m) => ids.includes(m.taskId));
+			assert(metrics.length === 4, `重启恢复后 4 条复审单应各写恰 1 条指标：${JSON.stringify(metrics)}`);
+			for (const id of ids) {
+				const rec = metrics.find((m) => m.taskId === id);
+				assert(rec && rec.usage.total === 100_000 && Math.abs(rec.cost - 0.2) < 1e-6, `任务 ${id} 应保留暂停前+恢复后完整分摊（100k / 0.2）：${JSON.stringify(rec)}`);
+			}
+		} finally {
+			allowResumedExit.resolve();
+			await rt2.stopAndWait();
+			rt2.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	// 场景 3：全新进程无 pause.json，账本已有 4 条 active 复审单；此时单条新派/重激活任务启动或仅靠 usage 事件唤醒，
+	//         4 条兄弟复审单同样必须进入分摊集，不得被单条重激活任务独吞而全记 0。
+	{
+		const { dir, paths } = setupReviewerProject("pause-resume-4-sibling-reactivate");
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-sibling", deliverToBoss: () => {} });
+		const ids = ["t-rev-fe9ec8", "t-rev-76a2fe", "t-rev-d8c059", "t-rev-f329a1"];
+		const runEntered = Promise.withResolvers();
+		const allowExit = Promise.withResolvers();
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.runTask = async () => {
+			runEntered.resolve();
+			await allowExit.promise;
+			return { status: "done", text: "done" };
+		};
+		rt.start();
+		const emit = rt.pool.eventHandlers[0];
+		try {
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				for (const id of ids) {
+					tasks.set(id, {
+						taskId: id,
+						target: "alan",
+						assigner: "boss",
+						assignerLabel: "boss",
+						text: `存量活跃复审 ${id}`,
+						state: "active",
+						reportPath: join(paths.reports, `${id}.md`),
+						createdAt: Date.now() - 600_000,
+						generation: 1,
+					});
+				}
+				markDirty();
+			});
+			// 第 5 条新派任务进入 executeTaskBody：必须同时把 4 条存量 active 复审单纳入分摊集。
+			const t5 = await rt.createTask("alan", "第 5 条触发任务");
+			await runEntered.promise;
+			emit("alan", { kind: "usage", generation: 1, usage: makeUsage(500_000), cost: 1.0 });
+			for (const id of ids) {
+				emit("alan", { kind: "report", generation: 1, taskId: id, reportKind: "done", escalate: false, text: `复审结论 ${id}` });
+				await new Promise((r) => setImmediate(r));
+			}
+			allowExit.resolve();
+			await rt.settlePending(5_000);
+			for (const id of [...ids, t5.taskId]) {
+				const fin = await rt.finishTask("boss", id, { outcome: "done", summary: "验收" });
+				assert(fin.ok, `结单应成功：${id}`);
+			}
+			const metrics = readTaskMetrics(paths);
+			for (const id of ids) {
+				const rec = metrics.find((m) => m.taskId === id);
+				assert(rec && rec.usage.total === 100_000 && Math.abs(rec.cost - 0.2) < 1e-6, `存量活跃复审单 ${id} 不得被单条重激活任务独吞而记 0：${JSON.stringify(rec)}`);
+			}
+			const m5 = metrics.find((m) => m.taskId === t5.taskId);
+			assert(m5 && m5.usage.total === 100_000, `第 5 条任务应拿到自身 1/5 份额：${JSON.stringify(m5)}`);
+		} finally {
+			allowExit.resolve();
+			await rt.stopAndWait();
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});

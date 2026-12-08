@@ -932,6 +932,11 @@ export class StewardRuntime {
 				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department, { silent: true });
 			}
 		}
+		// 暂停前先把各工作成员截至此刻的累计用量刷入活跃分摊桶，随 pause.json 持久化以跨越 /reload 或重启。
+		for (const name of workingMembers) {
+			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
+			this.usageTracker.syncMember(name, gen, this.usageOf(name));
+		}
 		this.persistPauseState();
 
 		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
@@ -951,6 +956,14 @@ export class StewardRuntime {
 			...talkOnlyMembers.map((name) => this.pool.abort(name)),
 		]);
 		await Promise.allSettled([...taskTargets].map((name) => this.pool.abort(name)));
+		// abort 过程可能产生最后一笔尾段用量或触发已交卷单的 settleDeliveredReport；同步后再更新 pause.json 快照。
+		for (const name of workingMembers) {
+			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
+			this.usageTracker.syncMember(name, gen, this.usageOf(name));
+		}
+		if (this.paused && !this.stopped && !this.closing) {
+			this.persistPauseState();
+		}
 		await Promise.allSettled(
 			[...workingMembers]
 				.filter((name) => this.worktrees.isBound(name))
@@ -1104,6 +1117,7 @@ export class StewardRuntime {
 					continue;
 				}
 				await this.reconcileHomeBinding(name);
+				this.tasks.ensureActiveUsageBuckets(name, gen, this.usageOf(name));
 				this.tracker.begin(name, undefined, { resuming: true });
 				await this.pool.insert(name, wakePrompt);
 				// 唤醒本身也可能发生在换代窗口里：旧 `insert` 成功返回不代表当前这代被唤醒过。
@@ -1671,12 +1685,14 @@ export class StewardRuntime {
 					rmSync(file, { force: true });
 					return;
 				}
+				const usageSnapshot = this.usageTracker.exportSnapshot();
 				writeJsonAtomic(file, {
 					version: 1,
 					paused: this.paused,
 					...(this.pausedReason ? { reason: this.pausedReason } : {}),
 					tasks: this.pausedTasks,
 					talkMembers: this.pausedTalkMembers,
+					...(usageSnapshot.members.length > 0 ? { usageSnapshot } : {}),
 					updatedAt: Date.now(),
 				});
 			});
@@ -1696,6 +1712,7 @@ export class StewardRuntime {
 				reason?: unknown;
 				tasks?: unknown;
 				talkMembers?: unknown;
+				usageSnapshot?: unknown;
 			};
 			if (raw?.version !== 1) return;
 			const tasks = Array.isArray(raw.tasks)
@@ -1710,6 +1727,13 @@ export class StewardRuntime {
 			const talkMembers = Array.isArray(raw.talkMembers)
 				? raw.talkMembers.filter((n): n is string => typeof n === "string" && Boolean(this.team.members[n]))
 				: [];
+			if (raw.usageSnapshot !== undefined) {
+				this.usageTracker.importSnapshot(raw.usageSnapshot, (taskId) => {
+					if (this.taskStore.readFault !== undefined) return true;
+					const rec = this.assignedTasks.get(taskId);
+					return Boolean(rec && rec.metricStatus !== "done");
+				});
+			}
 			if (raw.paused === true || tasks.length > 0 || talkMembers.length > 0) {
 				this.paused = raw.paused === true;
 				this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
@@ -2890,6 +2914,7 @@ export class StewardRuntime {
 		if (incoming.total <= 0 && incomingCost <= 0) return;
 
 		let updated = false;
+		let prevSnapshot: { usage: MemberUsage; cost: number } | undefined;
 		const next = withStateLock(this.paths, () => {
 			const team = loadTeam(this.paths);
 			const entry = team.members[member];
@@ -2904,6 +2929,7 @@ export class StewardRuntime {
 			const costDelta = Math.max(0, incomingCost - watermark.cost);
 			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
 
+			prevSnapshot = { usage: prevTotal, cost: prevCost };
 			entry.usage = StewardRuntime.sumUsage(prevTotal, delta);
 			entry.cost = prevCost + costDelta;
 			entry.usageWatermark = { usage: incoming, cost: incomingCost };
@@ -2917,14 +2943,16 @@ export class StewardRuntime {
 			this.markRosterSaved();
 			const activeEntry = next.members[member];
 			if (activeEntry) {
-				this.usageTracker.observeUsage(
-					member,
-					activeEntry.generation ?? 1,
-					{
-						usage: normalizeUsage(activeEntry.usage),
-						cost: activeEntry.cost ?? ZERO_COST,
-					},
-				);
+				const activeGen = activeEntry.generation ?? 1;
+				const currentSnapshot = {
+					usage: normalizeUsage(activeEntry.usage),
+					cost: activeEntry.cost ?? ZERO_COST,
+				};
+				// 兜底：经崩溃恢复/直聊/非标准唤醒产生首笔用量时，若记账器尚无活跃桶但账本存在活跃工单，先按本轮前水位线补建分摊桶。
+				if (prevSnapshot) {
+					this.tasks.ensureActiveUsageBuckets(member, activeGen, prevSnapshot, { onlyIfEmpty: true });
+				}
+				this.usageTracker.observeUsage(member, activeGen, currentSnapshot);
 			}
 			this.options.onChange?.();
 		}

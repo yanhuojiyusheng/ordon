@@ -68,6 +68,7 @@ import {
 	type TaskStoreMutation,
 	type WorktreeClaim,
 } from "./task-store.js";
+import type { TaskMetricMeta, UsageSnapshot } from "./task-usage.js";
 import {
 	diffWorkingTreeSnapshot,
 	inspectWorktreeValidity,
@@ -428,6 +429,47 @@ export class TaskController {
 
 	loadAssignedTasks(): void {
 		this.host.taskStore.load();
+	}
+
+	/**
+	 * 把成员当前账本里仍处于活跃执行态（`state === "active"` 且未 `reportedDone`）的同代工单补齐到
+	 * `usageTracker.active` 分摊集，防止 pause/resume、重载或单条返工重激活后，其余并行活跃单被漏记成 0。
+	 *
+	 * - 非写角色（manager/reviewer/planner）：同回合并行可见所有活跃单，始终补齐全部缺失的活跃兄弟单；
+	 * - 写角色（worker）：串行执行，仅在当前尚无任何活跃桶（如崩溃/暂停后经 talkOnly 或首条用量唤醒）时补齐。
+	 */
+	ensureActiveUsageBuckets(
+		memberName: string,
+		generation: number,
+		current: UsageSnapshot,
+		options?: { now?: number; onlyIfEmpty?: boolean },
+	): void {
+		const member = this.host.team.members[memberName];
+		if (!member || (member.generation ?? 1) !== generation) return;
+		const hasActive = this.host.usageTracker.hasActiveBuckets(memberName, generation);
+		if (hasActive && (options?.onlyIfEmpty || this.host.isWriteTask(memberName))) return;
+		const now = options?.now ?? Date.now();
+		const model = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model;
+		const entries: Array<{ taskId: string; meta: TaskMetricMeta }> = [];
+		for (const rec of this.host.assignedTasks.values()) {
+			if (rec.target !== memberName) continue;
+			if (rec.state !== "active" || rec.reportedDone === true) continue;
+			if (rec.generation !== undefined && rec.generation !== generation) continue;
+			entries.push({
+				taskId: rec.taskId,
+				meta: {
+					member: memberName,
+					generation,
+					role: member.role,
+					department: member.department ?? "",
+					...(model ? { model } : {}),
+					worktree: Boolean(rec.worktreeBranch || this.host.worktreeOf(rec.taskId)),
+					startedAt: rec.run?.started?.at ?? rec.createdAt ?? now,
+				},
+			});
+		}
+		if (entries.length === 0) return;
+		this.host.usageTracker.ensureConcurrentActive(memberName, generation, entries, current, now);
 	}
 
 	reloadAssignedTasks(force = false): void {
@@ -1243,6 +1285,7 @@ export class TaskController {
 						if (inserted && this.host.taskQueues.has(target.name)) {
 							this.host.concurrentTasks.add(outcome.id);
 							const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel).model;
+							const usageNow = this.host.usageOf(target.name);
 							this.host.usageTracker.activateConcurrent(
 								outcome.id,
 								{
@@ -1254,8 +1297,11 @@ export class TaskController {
 									worktree: false,
 									startedAt: Date.now(),
 								},
-								this.host.usageOf(target.name),
+								usageNow,
 							);
+							if (!this.host.isWriteTask(target.name)) {
+								this.ensureActiveUsageBuckets(target.name, outcome.plan.pending.generation, usageNow);
+							}
 						} else {
 							const failed = this.startRework(outcome.id, outcome.plan, outcome.plan.reportPath);
 							if (failed) return { ok: false, status: "error", message: failed };
@@ -1293,6 +1339,7 @@ export class TaskController {
 					this.mayDeliver(outcome, { sent: true }, misses);
 					if ((outcome.kind === "R3" || outcome.kind === "R4") && !misses.ids.has(outcome.id)) {
 						const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel).model;
+						const usageNow = this.host.usageOf(target.name);
 						this.host.usageTracker.reopenTask(
 							outcome.id,
 							{
@@ -1304,8 +1351,11 @@ export class TaskController {
 								worktree: Boolean(outcome.plan.wt),
 								startedAt: outcome.plan.pending.metricBaseline?.startedAt ?? Date.now(),
 							},
-							this.host.usageOf(target.name),
+							usageNow,
 						);
+						if (!this.host.isWriteTask(target.name)) {
+							this.ensureActiveUsageBuckets(target.name, outcome.plan.pending.generation, usageNow);
+						}
 					}
 				}
 			}
@@ -3174,10 +3224,25 @@ export class TaskController {
 				}
 			});
 		}
+		// 非写角色恢复多条并发活跃单时，先一次性同步全部活跃分摊桶，避免队尾单在队首回合内交卷时因尚未出队被记 0。
+		const activatedTargets = new Set<string>();
 		let resumed = 0;
 		for (const { taskId, ...task } of pending) {
 			if (invalid.has(taskId)) continue;
-			const resumingPending: QueuedTask = { ...task, cancellation: new AbortController(), resuming: true };
+			if (!this.host.isWriteTask(task.target)) {
+				const key = `${task.target}\0${task.generation}`;
+				if (!activatedTargets.has(key)) {
+					activatedTargets.add(key);
+					this.ensureActiveUsageBuckets(task.target, task.generation, this.host.usageOf(task.target));
+				}
+			}
+			const alreadyReportedAtResume = this.host.assignedTasks.get(taskId)?.reportedDone === true;
+			const resumingPending: QueuedTask = {
+				...task,
+				cancellation: new AbortController(),
+				resuming: true,
+				...(!alreadyReportedAtResume ? { resumedBeforeDelivery: true } : {}),
+			};
 			// 先同步登记再排回合：登记失败（账本 / tasks.json 写不进盘）只会少恢复这一条，
 			// 快照与 pending 都不会留下已 abort 的僵尸，下一次 `resumeTasks` 能再拾起它。
 			// 写盘故障在这里不能虚报成功，也不能把 n 条的错误混成一个计数。
@@ -4265,9 +4330,9 @@ export class TaskController {
 		const deliveredBeforeStart =
 			assignedBeforeStart?.reportedDone === true &&
 			(pending.reworkPrompt === undefined || assignedBeforeStart.state === "pending_review");
-		if (!pending.resuming && deliveredBeforeStart) {
-			// 该排队新单在出队前已被成员提前 report(done) 交卷：补写报告并释放队列槽，
-			// 不再覆写回 active 空转或写入 0-token 假指标。
+		if ((!pending.resuming || pending.resumedBeforeDelivery) && deliveredBeforeStart) {
+			// 该排队单（含 pause/resume 恢复后排在队尾的并发单）在出队前已被成员提前 report(done) 交卷：
+			// 补写报告、结算非零用量桶并释放队列槽，不再覆写回 active 重跑或写入 0-token 假指标。
 			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt: pending.acceptedAt, cleanupWarning: undefined });
 			this.releaseQueueSlot(taskId, pending);
 			this.host.onChange();
@@ -4336,6 +4401,9 @@ export class TaskController {
 				beforeUsage,
 				startedAt,
 			);
+			if (!this.host.isWriteTask(target)) {
+				this.ensureActiveUsageBuckets(target, pending.generation, beforeUsage, { now: startedAt });
+			}
 
 			// 提示词必须在**目录就绪之后**才组合：窗口里（`prepareTaskWorkspace` 已置 `started`、还没切目录）
 			// 并进 `pending.reworkPrompt` 的正文，要由这一次组合读进提示词 —— 恰好一次、在正确的目录上。

@@ -119,6 +119,8 @@ export type QueuedTask = PendingTask &
 	Pick<StoredTask, "sender" | "generation" | "acceptedAt" | "started" | "reworkPrompt" | "reworkWorktree" | "priorReportKey"> & {
 	cancellation: AbortController;
 	resuming?: boolean;
+	/** 恢复入队那一刻尚未 `reportedDone`：排队期间若在队首回合内提前交卷，出队时走 `settleDeliveredReport` 而不是重跑。 */
+	resumedBeforeDelivery?: boolean;
 	/** 上级已在原回合结束前调用 finish_task(done) 结单，收尾时不得覆写报告或补发回执。 */
 	settledByFinish?: boolean;
 	/** 本次执行的指标基线，仅存内存，供提前 finish_task(done) 时补记 metrics。 */
