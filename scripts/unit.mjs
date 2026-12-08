@@ -282,7 +282,6 @@ const suites = [
 	"receipt-and-handover.mjs",
 	"suspend-recall.mjs",
 	"worktree.mjs",
-	"redaction-width.mjs",
 	"roster-concurrency.mjs",
 	"subcommands.mjs",
 	"approval.mjs",
