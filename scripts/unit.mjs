@@ -253,9 +253,9 @@ if (parsedArgs.help) {
 
 示例:
   pnpm unit                          # 默认精简模式 + 构建缓存 + 并行跑全量单测
-  pnpm unit worktree authz           # 只跑指定功能域
-  pnpm unit -- --serial authz        # 串行跑指定功能域
-  pnpm unit -- --verbose authz       # 展开指定功能域的完整通过明细`);
+  pnpm unit fire-identity           # 只跑指定功能域
+  pnpm unit -- --serial fire-identity  # 串行跑指定功能域
+  pnpm unit -- --verbose fire-identity # 展开指定功能域的完整通过明细`);
 	process.exit(0);
 }
 
@@ -275,7 +275,6 @@ const suites = [
 	"plan-gate.mjs",
 	"plan-lifecycle.mjs",
 	"panel-render.mjs",
-	"authz.mjs",
 	"department.mjs",
 	"department-keys.mjs",
 	"lifecycle-status.mjs",

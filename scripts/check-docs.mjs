@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -30,6 +30,35 @@ const readRuntimeBundle = () => [
 const unitScripts = ["scripts/unit.mjs", ...readdirSync(join(root, "scripts/unit"), { withFileTypes: true })
 	.filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
 	.map((entry) => `scripts/unit/${entry.name}`)];
+// 迁移期双轨：`test/**/*.test.ts` 也要纳入文档断言与条数对账，直到旧 runner 退役。
+const listTestFiles = (dir, prefix = "test") =>
+	readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+		const rel = `${prefix}/${entry.name}`;
+		if (entry.isDirectory()) return listTestFiles(`${dir}/${entry.name}`, rel);
+		return entry.isFile() && entry.name.endsWith(".test.ts") ? [rel] : [];
+	});
+const testScripts = listTestFiles("test");
+/**
+ * 迁移期旧域退出清单：迁到 `test/` 的域必须删掉旧 `.mjs`（否则双份用例与旧 runner 继续跑），
+ * 且新文件逐条保留原用例名，防止迁移时悄悄丢用例或改名。
+ *
+ * 注意：本清单**仅作 Phase 0 样例守卫**——只覆盖骨架期已迁的那一个域，防止多路并行迁移时
+ * 样例被误删/误改名；Phase 1+ 各域由各子单自行校验全量条数，勿向这里堆全量清单（会撞冲突）。
+ */
+const migratedDomains = [
+	{
+		legacy: "scripts/unit/authz.mjs",
+		file: "test/team/authz.test.ts",
+		cases: [
+			"H2：主管不能解雇别的部门的人（越权被拒）",
+			"H2：主管不能给越权部门的人写交接笔记",
+			"H2：主管往别的部门招人被拒，往自己部门招人放行",
+			"H2：worker 没有管理权限，被解雇的发起者一律被拒",
+			"H2：主管不能开除自己或别的主管",
+			"授权：只接受现任主管的普通成员招聘，批准前复核申请人",
+		],
+	},
+];
 
 const cliArgs = process.argv.slice(2);
 if (cliArgs.includes("-h") || cliArgs.includes("--help")) {
@@ -333,7 +362,7 @@ check("结案表：21 项齐全，且点名的断言都真实存在", () => {
 	for (const id of ids) {
 		assert(new RegExp(`^\\| ${id} \\|`, "m").test(table), `结案表缺少 ${id} 这一行`);
 	}
-	const scripts = [...unitScripts, "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
+	const scripts = [...unitScripts, ...testScripts, "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
 		.map((f) => {
 			try {
 				return read(f);
@@ -604,11 +633,31 @@ check("结案表：README 指到 docs/REVIEW-RESOLUTION.md", () => {
 	assert(readme.includes("pnpm check:docs"), "要说明这张表由 check:docs 校验");
 });
 
+// 迁移期双轨：旧域迁入 `test/` 后必须删除旧 `.mjs`（旧 runner 按目录自动发现，删即退出），
+// 并逐条核对原用例名仍在，防止迁移时丢用例或改名。
+check("迁移：已迁域退出旧 runner，且用例名逐条保留", () => {
+	for (const domain of migratedDomains) {
+		assert(!existsSync(join(root, domain.legacy)), `已迁域旧文件仍在：${domain.legacy}`);
+		assert(existsSync(join(root, domain.file)), `已迁域新文件缺失：${domain.file}`);
+		const text = read(domain.file);
+		// 计数要认 `it(...)` 与 `it.skipIf(...)(...)` / `it.each(...)(...)` 等变体，一律算一条注册。
+		const registered = (text.match(/^\s*it(?:\.\w+[^(\n]*)?\s*\(/gm) ?? []).length;
+		assert(
+			registered === domain.cases.length,
+			`${domain.file} 用例数（${registered}）与迁移清单（${domain.cases.length}）不符`,
+		);
+		for (const name of domain.cases) assert(text.includes(`it("${name}"`), `${domain.file} 缺少原用例：${name}`);
+	}
+});
+
 // 收尾门禁表只校验「实测条数 >= 文档基线」，避免并行 worktree 新增单测时反复在同一行撞冲突；
 // 真正的用例漏跑/忘 await 由 scripts/unit.mjs 内部的 executed === registered 动态对账守住。
 check("结案表：门禁表基线不高于实测条数", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
-	const unitCount = unitScripts.flatMap((file) => read(file).match(/^await check\(/gm) ?? []).length;
+	// 双轨期：旧 runner 的 `await check(` 与 Vitest 的 `it(` 一起计入实测条数。
+	const unitCount =
+		unitScripts.flatMap((file) => read(file).match(/^await check\(/gm) ?? []).length +
+		testScripts.flatMap((file) => read(file).match(/^\s*it(?:\.\w+[^(\n]*)?\s*\(/gm) ?? []).length;
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
 	const latestIdx = table.lastIndexOf("## 本轮收尾门禁");

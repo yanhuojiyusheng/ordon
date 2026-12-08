@@ -601,20 +601,20 @@ await check("unit runner：支持按功能域筛选并准确对账条数，未�
 	const { buildDir } = await import("./lib/context.mjs");
 	const compactEnv = { ...process.env, STEWARD_UNIT_BUILD: buildDir };
 	delete compactEnv.PI_UNIT_VERBOSE;
-	const filtered = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "authz"], {
+	const filtered = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "fire-identity"], {
 		cwd: root,
 		env: compactEnv,
 		encoding: "utf8",
 	});
-	assert(filtered.includes("6 项全部通过"), `单域过滤 authz 应只跑 6 条并对账通过：${filtered}`);
+	assert(filtered.includes("6 项全部通过"), `单域过滤 fire-identity 应只跑 6 条并对账通过：${filtered}`);
 	assert(!filtered.includes("PASS  "), `默认精简模式不应打印逐条 PASS 行：${filtered}`);
-	const verbose = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "authz"], {
+	const verbose = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "fire-identity"], {
 		cwd: root,
 		env: compactEnv,
 		encoding: "utf8",
 	});
 	assert(verbose.includes("PASS  ") && verbose.includes("6 项全部通过"), `--verbose 应展开逐条 PASS 行并对账通过：${verbose}`);
-	const shortVerbose = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "--", "-v", "authz"], {
+	const shortVerbose = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "--", "-v", "fire-identity"], {
 		cwd: root,
 		env: compactEnv,
 		encoding: "utf8",
@@ -1231,7 +1231,7 @@ await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序
 
 	const parallelCompact = execFileSync(
 		process.execPath,
-		[join(root, "scripts/unit.mjs"), "--skip-build", "-j", "2", "authz", "department"],
+		[join(root, "scripts/unit.mjs"), "--skip-build", "-j", "2", "fire-identity", "department"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
 	const compactMatch = /2 个域 · (\d+) 项全部通过/.exec(parallelCompact);
@@ -1241,25 +1241,25 @@ await check("unit runner：多域并行（-j 2）与 --serial 按原清单顺序
 
 	const parallelVerbose = execFileSync(
 		process.execPath,
-		[join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "--jobs=2", "department", "authz"],
+		[join(root, "scripts/unit.mjs"), "--skip-build", "--verbose", "--jobs=2", "department", "fire-identity"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
 	assert(parallelVerbose.includes(`2 个域 · ${expectedTotal} 项全部通过`), `并行 verbose 应对账通过：${parallelVerbose}`);
 	const passLines = parallelVerbose.split("\n").filter((line) => line.startsWith("PASS  "));
 	assert(passLines.length === expectedTotal, `并行 verbose 应完整打印 ${expectedTotal} 条 PASS，实际 ${passLines.length}`);
-	// suites 清单中 authz 排在 department 之前，即便命令行倒序传入且并发执行，输出仍按原清单顺序聚合。
-	const authzIdx = parallelVerbose.indexOf("H2：主管不能解雇别的部门的人");
+	// suites 清单中 department 排在 fire-identity 之前，即便命令行倒序传入且并发执行，输出仍按原清单顺序聚合。
 	const deptIdx = parallelVerbose.indexOf("部门：");
-	assert(authzIdx >= 0 && deptIdx > authzIdx, `并行输出应按清单确定性排序（authz=${authzIdx}, dept=${deptIdx}）`);
+	const fireIdx = parallelVerbose.indexOf("FIRE 身份①：");
+	assert(deptIdx >= 0 && fireIdx > deptIdx, `并行输出应按清单确定性排序（dept=${deptIdx}, fire-identity=${fireIdx}）`);
 
 	const serialOut = execFileSync(
 		process.execPath,
-		[join(root, "scripts/unit.mjs"), "--skip-build", "--serial", "authz", "department"],
+		[join(root, "scripts/unit.mjs"), "--skip-build", "--serial", "fire-identity", "department"],
 		{ cwd: root, env: baseEnv, encoding: "utf8" },
 	);
 	assert(serialOut.includes(`2 个域 · ${expectedTotal} 项全部通过`), `--serial 应对账通过：${serialOut}`);
 
-	const badJobs = spawnSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "-j", "0", "authz"], {
+	const badJobs = spawnSync(process.execPath, [join(root, "scripts/unit.mjs"), "--skip-build", "-j", "0", "fire-identity"], {
 		cwd: root,
 		env: baseEnv,
 		encoding: "utf8",
@@ -1505,7 +1505,7 @@ await check("unit runner：源码指纹构建缓存可跨运行零编译复用�
 		const pruned = pruneOldBuildCaches(cacheRoot, third.buildDir, { keepRecent: 1, minAgeMs: 10 * 60 * 1000 });
 		assert(pruned.includes(first.buildDir) && !existsSync(first.buildDir) && existsSync(third.buildDir), `应清理超龄旧缓存并保留活跃缓存：${JSON.stringify(pruned)}`);
 
-		// 6) 真实 CLI 端到端热缓存复用：以当前 buildDir 预置同指纹缓存目录，不传 --skip-build 直接跑 authz 零 tsc 命中。
+		// 6) 真实 CLI 端到端热缓存复用：以当前 buildDir 预置同指纹缓存目录，不传 --skip-build 直接跑 fire-identity 零 tsc 命中。
 		const realModules = resolveNodeModulesDir(root);
 		const realFp = computeBuildFingerprint(root, realModules);
 		const prebuiltCache = join(cliCacheRoot, `${CACHE_PREFIX}${realFp}`);
@@ -1524,7 +1524,7 @@ await check("unit runner：源码指纹构建缓存可跨运行零编译复用�
 		delete cliEnv.STEWARD_UNIT_BUILD;
 		delete cliEnv.PI_UNIT_VERBOSE;
 		delete cliEnv.PI_UNIT_NO_CACHE;
-		const cliOut = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "authz"], {
+		const cliOut = execFileSync(process.execPath, [join(root, "scripts/unit.mjs"), "fire-identity"], {
 			cwd: root,
 			env: cliEnv,
 			encoding: "utf8",
@@ -2077,7 +2077,7 @@ await check("unit runner：外部 STEWARD_UNIT_BUILD 既有快照在中途中断
 		const res = await runColdBuildInterrupt("SIGINT", 130, {
 			env: { STEWARD_UNIT_BUILD: external, PI_UNIT_VERBOSE: "1" },
 			args: ["--verbose"],
-			domain: "authz",
+			domain: "fire-identity",
 			waitForOut: "PASS  ",
 			gateWaitMs: 10_000,
 		});
