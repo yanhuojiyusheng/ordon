@@ -1865,7 +1865,7 @@ async function runColdBuildInterrupt(signal, code, options = {}) {
 	const cacheBase = options.cacheBase ?? mkdtempSync(join(tmpdir(), "steward-unit-cold-"));
 	const gate = join(cacheBase, "gate");
 	const readyFile = `${gate}.ready`;
-	const domain = options.domain ?? "plan-draft";
+	const domain = options.domain ?? "fire-identity";
 	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), domain], {
 		cwd: root,
 		env: {
@@ -2239,7 +2239,7 @@ async function spawnUnitWithGate(options = {}) {
 	const { root } = await import("./lib/context.mjs");
 	const cacheBase = mkdtempSync(join(tmpdir(), "steward-unit-gate-"));
 	const gate = join(cacheBase, "gate");
-	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), "plan-draft"], {
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), "fire-identity"], {
 		cwd: root,
 		env: {
 			...process.env,

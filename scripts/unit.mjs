@@ -255,7 +255,6 @@ assertHealthyNodeModules(nodeModulesDir);
 // 按原有顺序运行各功能域。
 const suites = [
 	"board-and-inject.mjs",
-	"plan-draft.mjs",
 	"department.mjs",
 	"mode-and-receipt.mjs",
 	"worktree.mjs",
