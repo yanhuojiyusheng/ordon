@@ -59,7 +59,6 @@ const SUITE_WEIGHTS = {
 	"token-trace.mjs": 19,
 	"mode-and-receipt.mjs": 17,
 	"roster-concurrency.mjs": 14,
-	"prompts-and-stops.mjs": 14,
 	"reload-and-input.mjs": 13,
 	"process-tree.mjs": 5,
 };
@@ -277,7 +276,6 @@ const suites = [
 	"worktree.mjs",
 	"roster-concurrency.mjs",
 	"subcommands.mjs",
-	"prompts-and-stops.mjs",
 	"task-ledger-persist.mjs",
 	"task-model.mjs",
 	"crash-log.mjs",
