@@ -6,6 +6,7 @@ import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets }
 import type { ThinkingLevel } from "./model-spec.js";
 import {
 	isRackEvent,
+	type MemberCompactionSpec,
 	type MemberContextBlock,
 	type MemberRpcPayload,
 	type MemberRpcReply,
@@ -85,6 +86,8 @@ export interface HostOptions {
 	codemode?: boolean;
 	/** 是否为 reviewer（及 git 仓内尚未驻留部门工作树的 manager）的 bash 启用只读沙箱（默认 true）。 */
 	readonlySandbox?: boolean;
+	/** 员工会话上下文压缩配置（是否引入 billion-context 与 Pi 原生压缩上限）。 */
+	memberCompaction?: MemberCompactionSpec;
 	/** 非致命状态异常提示（如成员旧隔离目录已失效并被回落），由宿主转给前台。 */
 	onWarning?: (message: string) => void;
 }
@@ -325,6 +328,8 @@ export class RackProcess {
 	private readonly stewardRoot: string | undefined;
 	/** 本 rack 设计的并发成员容量，用于按比例透传 `PI_CODEMODE_MAX_WORKERS`。 */
 	private readonly rackSize: number;
+	/** 员工会话上下文压缩配置。 */
+	private readonly memberCompaction: MemberCompactionSpec | undefined;
 
 	/**
 	 * `options.execPath` 覆盖子进程用的 Node 二进制，只给单测对照用（真实运行永远是 process.execPath）：
@@ -337,7 +342,7 @@ export class RackProcess {
 		codemode = true,
 		stewardRoot?: string,
 		readonlySandbox = true,
-		options: { execPath?: string; entry?: string; rackSize?: number } = {},
+		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
@@ -347,6 +352,7 @@ export class RackProcess {
 		this.execPath = options.execPath ?? process.execPath;
 		this.entryOverride = options.entry;
 		this.rackSize = options.rackSize ?? 6;
+		this.memberCompaction = options.memberCompaction;
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -688,6 +694,7 @@ export class RackProcess {
 			generation: this.generations.get(name) ?? 1,
 			codemode: this.codemode,
 			readonlySandbox: this.readonlySandbox,
+			...(this.memberCompaction ? { memberCompaction: this.memberCompaction } : {}),
 			...(this.stewardRoot ? { stewardRoot: this.stewardRoot } : {}),
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
@@ -1415,7 +1422,7 @@ export class RackPool implements Host {
 			this.options.codemode ?? true,
 			this.options.stewardRoot,
 			this.options.readonlySandbox ?? true,
-			{ rackSize: this.options.rackSize },
+			{ rackSize: this.options.rackSize, memberCompaction: this.options.memberCompaction },
 		);
 		rack.onMemberRpc((session, request) => {
 			for (const waiter of this.promptWaiters.values()) {

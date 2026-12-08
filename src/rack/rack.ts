@@ -27,6 +27,7 @@ import {
 	getAgentDir,
 	ModelRuntime,
 	SessionManager,
+	SettingsManager,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
@@ -87,8 +88,12 @@ import {
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
 	type MemberContextBlock,
+	computeCompactionReserveTokens,
+	isBiliExtension,
+	type MemberCompactionSpec,
 	type MemberRpcPayload,
 	type MemberRpcReply,
+	normalizeMemberCompaction,
 	resolveStewardRoot,
 	sliceInflightAnswers,
 	type SlicedPromptAnswer,
@@ -107,14 +112,58 @@ function toolsForRole(
 	explicit: unknown,
 	loader: DefaultResourceLoader,
 	enableCodemode: boolean,
+	enableBili: boolean,
 ): string[] {
 	if (Array.isArray(explicit)) return explicit.map(String);
 	const base = defaultToolsForRole(role);
 	const tools = enableCodemode ? base : base.filter((tool) => tool !== "codemode");
-	const hasBili = loader.getExtensions().extensions.some(({ resolvedPath }) =>
-		/(?:^|[\\/])billion-context(?:[\\/]|\.[cm]?[jt]s$|$)/i.test(resolvedPath),
-	);
+	const hasBili = enableBili && loader.getExtensions().extensions.some((ext) => isBiliExtension(ext));
 	return hasBili ? [...tools, ...BILI_TOOLS] : tools;
+}
+
+/**
+ * 为成员会话构造带上下文压缩上限的 `SettingsManager` 代理：
+ * - 不修改用户磁盘上的 `~/.pi/agent/settings.json`；
+ * - 按当前活跃模型的 `contextWindow` 动态换算 `reserveTokens`，切模型时自动跟随新窗口；
+ * - 其余全部方法原样委托给原始 `SettingsManager`。
+ */
+function createMemberSettingsManager(
+	cwd: string,
+	agentDir: string,
+	compaction: MemberCompactionSpec,
+): SettingsManager {
+	const base = SettingsManager.create(cwd, agentDir);
+	const hasRatio = typeof compaction.triggerRatio === "number" && compaction.triggerRatio > 0 && compaction.triggerRatio < 1;
+	const hasCap = typeof compaction.maxTokens === "number" && compaction.maxTokens > 0;
+	if (!hasRatio && !hasCap) return base;
+	type CompactionModelArg = Parameters<SettingsManager["getCompactionSettings"]>[0] & { contextWindow?: number };
+	return new Proxy(base, {
+		get(target, prop) {
+			if (prop === "getCompactionReserveTokens") {
+				return (model?: CompactionModelArg) => {
+					const baseReserve = target.getCompactionReserveTokens(model);
+					const keepRecent = target.getCompactionKeepRecentTokens(model);
+					return computeCompactionReserveTokens(model?.contextWindow, baseReserve, keepRecent, compaction);
+				};
+			}
+			if (prop === "getCompactionSettings") {
+				return (model?: CompactionModelArg) => {
+					const current = target.getCompactionSettings(model);
+					return {
+						...current,
+						reserveTokens: computeCompactionReserveTokens(
+							model?.contextWindow,
+							current.reserveTokens,
+							current.keepRecentTokens,
+							compaction,
+						),
+					};
+				};
+			}
+			const value: unknown = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
 }
 
 interface SessionEntry {
@@ -146,6 +195,7 @@ interface SessionEntry {
 	modelSpec?: string;
 	thinkingSpec?: string;
 	readonlySandbox?: boolean;
+	compactionKey?: string;
 	checkout?: { lockFile: string; db: DatabaseSync };
 	trace: SessionTraceTracker;
 }
@@ -640,6 +690,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const thinkingSpec = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
 	const readonlySandbox = cmd.readonlySandbox !== false;
+	const compactionKey = JSON.stringify(normalizeMemberCompaction(cmd.memberCompaction));
 	const existing = sessions.get(name);
 	if (existing) {
 		if (
@@ -649,6 +700,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 			existing.modelSpec === modelSpec &&
 			existing.thinkingSpec === thinkingSpec &&
 			existing.readonlySandbox === readonlySandbox &&
+			existing.compactionKey === compactionKey &&
 			cmd.type !== "rebind"
 		) {
 			reply(String(cmd.id), true, {
@@ -703,7 +755,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		const trace = traceFor(name, generation);
 		trace.seedSeenUsageEntries(session.sessionManager.getEntries());
 		const entry: SessionEntry = {
-			name, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, checkout,
+			name, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, compactionKey, checkout,
 			trace,
 			pendingSteers: previousSession && existing ? existing.pendingSteers : createSteerQueue(),
 			inflight: previousSession && existing ? existing.inflight : new Map(),
@@ -960,7 +1012,9 @@ async function openMemberSession(
 
 	const enableCodemode = cmd.codemode !== false;
 	const enableReadonlySandbox = cmd.readonlySandbox !== false;
+	const memberCompaction = normalizeMemberCompaction(cmd.memberCompaction);
 	const agentDir = getAgentDir();
+	const settingsManager = createMemberSettingsManager(cwd, agentDir, memberCompaction);
 	if ("initialContext" in cmd) {
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
@@ -979,17 +1033,23 @@ async function openMemberSession(
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
+		settingsManager,
 		// 员工侧开启 codemode 时关闭 models API（防止绕过角色模型分层并节省工具描述 token）。
 		extensionFactories,
 		// 将 Steward 内联扩展排在全部用户全局扩展之前，确保 `before_agent_start` 路径稳定化与
-		// `tool_call` 角色/worktree 门禁先于任何第三方全局扩展生效。
-		extensionsOverride: (result) => ({
-			...result,
-			extensions: [
-				...result.extensions.filter((ext) => ext.path.startsWith("<inline:")),
-				...result.extensions.filter((ext) => !ext.path.startsWith("<inline:")),
-			],
-		}),
+		// `tool_call` 角色/worktree 门禁先于任何第三方全局扩展生效；若配置禁用员工侧 bili，则彻底过滤该扩展。
+		extensionsOverride: (result) => {
+			const allowed = memberCompaction.bili
+				? result.extensions
+				: result.extensions.filter((ext) => !isBiliExtension(ext));
+			return {
+				...result,
+				extensions: [
+					...allowed.filter((ext) => ext.path.startsWith("<inline:")),
+					...allowed.filter((ext) => !ext.path.startsWith("<inline:")),
+				],
+			};
+		},
 		// 角色的规矩走 append system prompt（不是覆盖）：宿主那套工具说明书还留着，
 		// 我们的角色约束追加在后面。
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt
@@ -997,7 +1057,7 @@ async function openMemberSession(
 			: {}),
 	});
 	await loader.reload();
-	const tools = toolsForRole(role, cmd.tools, loader, enableCodemode);
+	const tools = toolsForRole(role, cmd.tools, loader, enableCodemode, memberCompaction.bili);
 
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const explicitThinking = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
@@ -1113,6 +1173,7 @@ async function openMemberSession(
 	const { session } = await createAgentSession({
 		cwd,
 		agentDir,
+		settingsManager,
 		sessionManager: manager,
 		resourceLoader: loader,
 		...(modelRuntime ? { modelRuntime } : {}),

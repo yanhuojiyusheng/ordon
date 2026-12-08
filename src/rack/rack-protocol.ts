@@ -127,12 +127,21 @@ export function waitBarrierOwnedBy(owner: string, task: { assigner?: string } | 
 	return owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
 }
 
-/** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
+/** 成员会话上下文压缩下发规格（控制是否加载 billion-context 扩展与 Pi 原生压缩上限）。 */
+export interface MemberCompactionSpec {
+	bili?: boolean;
+	triggerRatio?: number;
+	maxTokens?: number;
+}
+
+/** 跨角色切换时的历史蒸馏指令（在原会话上另起无父根分支并完整保留历史计费条目）。 */
 export interface RoleDistillSpec {
 	fromRole: string;
 	toRole: string;
 	inlineTokenLimit?: number;
 }
+
+/** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
 
 export interface MemberContextBlock {
 	state: string;
@@ -166,6 +175,7 @@ export type RackCommand =
 			thinkingLevel?: ThinkingLevel;
 			codemode?: boolean;
 			readonlySandbox?: boolean;
+			memberCompaction?: MemberCompactionSpec;
 			initialContext?: MemberContextBlock | null;
 			roleDistill?: RoleDistillSpec;
 	  }
@@ -658,4 +668,75 @@ export function validateReworkText(raw: unknown): { ok: true; text: string } | {
 		};
 	}
 	return { ok: true, text: clean };
+}
+
+const BILI_EXTENSION_RE = /(?:^|[\\/])billion-context(?:[\\/]|\.[cm]?[jt]s$|$)/i;
+
+/** 识别用户已安装的 `billion-context`（bili）扩展（路径匹配或特征工具集匹配，兼容重命名/软链安装）。 */
+export function isBiliExtension(ext: { path?: string; resolvedPath?: string; tools?: ReadonlyMap<string, unknown> }): boolean {
+	if (typeof ext.resolvedPath === "string" && BILI_EXTENSION_RE.test(ext.resolvedPath)) return true;
+	if (typeof ext.path === "string" && BILI_EXTENSION_RE.test(ext.path)) return true;
+	if (ext.tools) {
+		if (ext.tools.has("acp_status") || ext.tools.has("acp_cache")) return true;
+		if (ext.tools.has("compress") && ext.tools.has("search_context")) return true;
+	}
+	return false;
+}
+
+/**
+ * 归一化成员压缩配置（协议层容错解析，默认值与 `DEFAULT_CONFIG.memberCompaction` 一致）。
+ */
+export function normalizeMemberCompaction(raw: unknown): { bili: boolean; triggerRatio: number; maxTokens?: number } {
+	const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
+	const bili = typeof rec?.bili === "boolean" ? rec.bili : true;
+	let triggerRatio = 0.7;
+	if (typeof rec?.triggerRatio === "number" && Number.isFinite(rec.triggerRatio)) {
+		if (rec.triggerRatio === 0 || (rec.triggerRatio >= 0.1 && rec.triggerRatio <= 0.99)) {
+			triggerRatio = rec.triggerRatio;
+		}
+	}
+	let maxTokens: number | undefined;
+	if (typeof rec?.maxTokens === "number" && Number.isFinite(rec.maxTokens) && rec.maxTokens >= 10_000) {
+		maxTokens = Math.floor(rec.maxTokens);
+	}
+	return {
+		bili,
+		triggerRatio,
+		...(maxTokens !== undefined ? { maxTokens } : {}),
+	};
+}
+
+/**
+ * 计算 Pi 原生自动压缩生效的 `reserveTokens`。
+ *
+ * Pi 原生触发条件为 `contextTokens > contextWindow - reserveTokens`。
+ * 本函数综合 `triggerRatio`（如 0.7 → 70% 上下文窗口）与可选 `maxTokens`，取更紧的触发上限，
+ * 同时尊重用户已在 Pi `settings.json` 配得更紧的 `baseReserveTokens`，并用 `keepRecentTokens + 4000`
+ * 托底防止压缩后立刻再次越线死循环。
+ */
+export function computeCompactionReserveTokens(
+	contextWindow: number | undefined,
+	baseReserveTokens: number,
+	keepRecentTokens: number,
+	compaction?: MemberCompactionSpec,
+): number {
+	const baseReserve = Number.isFinite(baseReserveTokens) && baseReserveTokens >= 0 ? Math.floor(baseReserveTokens) : 16_384;
+	if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+		return baseReserve;
+	}
+	const windowTokens = Math.floor(contextWindow);
+	const baseTrigger = Math.max(0, windowTokens - baseReserve);
+	let limit = baseTrigger;
+	const ratio = compaction?.triggerRatio;
+	if (typeof ratio === "number" && Number.isFinite(ratio) && ratio > 0 && ratio < 1) {
+		limit = Math.min(limit, Math.floor(windowTokens * ratio));
+	}
+	const maxTokens = compaction?.maxTokens;
+	if (typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0) {
+		limit = Math.min(limit, Math.floor(maxTokens));
+	}
+	const keepRecent = Number.isFinite(keepRecentTokens) && keepRecentTokens >= 0 ? Math.floor(keepRecentTokens) : 20_000;
+	const minSafeTrigger = Math.min(baseTrigger, keepRecent + 4_000);
+	const effectiveTrigger = Math.max(minSafeTrigger, limit);
+	return Math.max(baseReserve, windowTokens - effectiveTrigger);
 }

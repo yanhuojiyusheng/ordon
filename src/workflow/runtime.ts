@@ -336,6 +336,7 @@ export class StewardRuntime {
 			stewardRoot: this.paths.root,
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
+			memberCompaction: this.config.memberCompaction,
 			onWarning: (message) => this.options.onWarning?.(message),
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);

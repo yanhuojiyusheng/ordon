@@ -77,6 +77,34 @@ export function mergeRawConfigs(
 			...(isRecord(projectRaw.view) ? projectRaw.view : {}),
 		};
 	}
+	if (isRecord(globalRaw.memberCompaction) || isRecord(projectRaw.memberCompaction)) {
+		const baseMc = isRecord(globalRaw.memberCompaction) ? globalRaw.memberCompaction : {};
+		const overMc = isRecord(projectRaw.memberCompaction) ? projectRaw.memberCompaction : {};
+		const combinedMc: Record<string, unknown> = { ...baseMc };
+		for (const [field, value] of Object.entries(overMc)) {
+			if (field === "maxTokens" && (value === null || value === 0)) {
+				combinedMc.maxTokens = null;
+			} else if (field === "bili" && typeof value === "boolean") {
+				combinedMc.bili = value;
+			} else if (
+				field === "triggerRatio" &&
+				typeof value === "number" &&
+				Number.isFinite(value) &&
+				(value === 0 || (value >= 0.1 && value <= 0.99))
+			) {
+				combinedMc.triggerRatio = value;
+			} else if (
+				field === "maxTokens" &&
+				typeof value === "number" &&
+				Number.isFinite(value) &&
+				value >= 10_000
+			) {
+				combinedMc.maxTokens = Math.floor(value);
+			}
+			// 其它非法类型/越界值不覆盖：保留上一层有效值。
+		}
+		merged.memberCompaction = combinedMc;
+	}
 	return merged;
 }
 
@@ -131,9 +159,34 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		return Object.keys(out).length > 0 ? out : undefined;
 	};
 
+	const pickMemberCompaction = (): StewardConfig["memberCompaction"] => {
+		const rawMc = isRecord(raw.memberCompaction) ? raw.memberCompaction : undefined;
+		const fallback = base.memberCompaction ?? DEFAULT_CONFIG.memberCompaction;
+		if (!rawMc) return { ...fallback };
+		const bili = typeof rawMc.bili === "boolean" ? rawMc.bili : fallback.bili;
+		let triggerRatio = fallback.triggerRatio;
+		if (typeof rawMc.triggerRatio === "number" && Number.isFinite(rawMc.triggerRatio)) {
+			if (rawMc.triggerRatio === 0 || (rawMc.triggerRatio >= 0.1 && rawMc.triggerRatio <= 0.99)) {
+				triggerRatio = rawMc.triggerRatio;
+			}
+		}
+		let maxTokens = fallback.maxTokens;
+		if (rawMc.maxTokens === null || rawMc.maxTokens === 0) {
+			maxTokens = undefined;
+		} else if (typeof rawMc.maxTokens === "number" && Number.isFinite(rawMc.maxTokens) && rawMc.maxTokens >= 10_000) {
+			maxTokens = Math.floor(rawMc.maxTokens);
+		}
+		return {
+			bili,
+			triggerRatio,
+			...(maxTokens !== undefined ? { maxTokens } : {}),
+		};
+	};
+
 	const roleModels = pickRoleModels();
 	const roleThinking = pickRoleThinking();
 	const view = pickView();
+	const memberCompaction = pickMemberCompaction();
 
 	return {
 		rackSize: pickNumber("rackSize", 1, true),
@@ -151,6 +204,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		codemode: typeof raw.codemode === "boolean" ? raw.codemode : base.codemode,
 		readonlySandbox: typeof raw.readonlySandbox === "boolean" ? raw.readonlySandbox : base.readonlySandbox,
 		cloneInlineTokenLimit: pickNumber("cloneInlineTokenLimit", 1_000, true),
+		memberCompaction,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 		...(view ? { view } : {}),

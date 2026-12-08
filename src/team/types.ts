@@ -272,6 +272,8 @@ export interface StewardConfig {
 	readonlySandbox: boolean;
 	/** 克隆雇佣（cloneFrom）与角色切换历史蒸馏的直接内联 token 上限（默认 50000；超出后走 Pi 压缩摘要）。 */
 	cloneInlineTokenLimit: number;
+	/** 员工会话上下文压缩配置（是否引入用户已安装的 billion-context 扩展及 Pi 原生压缩触发上限）。 */
+	memberCompaction: MemberCompactionConfig;
 	/** 可视化视图 `/steward view` 的可选配置。 */
 	view?: {
 		/** 动效开关：`off` 时箭头不飞行，直接整条出现 1 秒后消失。 */
@@ -279,6 +281,24 @@ export interface StewardConfig {
 		/** 强制纯 ASCII 符号，兼容字体不全的终端。 */
 		ascii?: boolean;
 	};
+}
+
+/** 员工会话的上下文压缩策略（不影响前台 boss）。 */
+export interface MemberCompactionConfig {
+	/**
+	 * 员工会话是否引入用户已安装的 `billion-context`（bili）扩展。
+	 * - `true`（默认）：用户已安装时自动引入，未安装则不引入；
+	 * - `false`：即使宿主已安装 `billion-context`，员工会话也排除该扩展及其工具，由 Pi 原生压缩接管。
+	 */
+	bili: boolean;
+	/**
+	 * Pi 原生自动压缩触发比例上限（`0.1`～`0.99`，默认 `0.7` 即 70% 上下文窗口触发压缩；设为 `0` 表示关闭比例上限、完全沿用 Pi 默认配置）。
+	 */
+	triggerRatio: number;
+	/**
+	 * 可选的 Pi 原生自动压缩绝对 token 上限（如 `140000` 可防止 1M 窗口模型 70% 仍高达 700k；未设或 `0` 表示仅按比例与 Pi 默认配置触发）。
+	 */
+	maxTokens?: number;
 }
 
 /** 回执投递方式。 */
@@ -297,4 +317,8 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	codemode: true,
 	readonlySandbox: true,
 	cloneInlineTokenLimit: 50_000,
+	memberCompaction: {
+		bili: true,
+		triggerRatio: 0.7,
+	},
 };

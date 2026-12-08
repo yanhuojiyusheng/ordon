@@ -1752,3 +1752,96 @@ await check("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三层合并、关闭 bili、绝对上限与 Pi shouldCompact 联动", async () => {
+	const { mkdirSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { loadConfig, loadConfigForHost, pickConfig } = await load("project/config.js");
+	const { DEFAULT_CONFIG } = await load("team/types.js");
+	const {
+		computeCompactionReserveTokens,
+		isBiliExtension,
+		normalizeMemberCompaction,
+	} = await load("rack/rack-protocol.js");
+	const { shouldCompact } = await import("@earendil-works/pi-coding-agent");
+	const { dir, paths } = freshProject("member-compaction-config");
+	const globalDir = join(dir, "fake-global-steward");
+	mkdirSync(globalDir, { recursive: true });
+	const globalConfigFile = join(globalDir, "config.json");
+
+	try {
+		// 1) 默认值检查
+		assert(
+			DEFAULT_CONFIG.memberCompaction.bili === true &&
+			DEFAULT_CONFIG.memberCompaction.triggerRatio === 0.7 &&
+			DEFAULT_CONFIG.memberCompaction.maxTokens === undefined,
+			`默认 memberCompaction 应为 { bili: true, triggerRatio: 0.7 }：${JSON.stringify(DEFAULT_CONFIG.memberCompaction)}`,
+		);
+		const defLoaded = loadConfig(paths);
+		assert(defLoaded.memberCompaction.bili === true && defLoaded.memberCompaction.triggerRatio === 0.7, "未配置时应沿用默认值");
+
+		// 2) 全局 + 项目深度合并 & 非法值回退 & null/0 清除 maxTokens
+		writeFileSync(globalConfigFile, JSON.stringify({
+			memberCompaction: { bili: false, triggerRatio: 0.65, maxTokens: 140_000 },
+		}));
+		writeFileSync(paths.config, JSON.stringify({
+			memberCompaction: { triggerRatio: 0.8, maxTokens: 0 },
+		}));
+		const merged = loadConfigForHost(paths, globalConfigFile).config;
+		assert(
+			merged.memberCompaction.bili === false &&
+			merged.memberCompaction.triggerRatio === 0.8 &&
+			merged.memberCompaction.maxTokens === undefined,
+			`合并结果应保留全局 bili=false、采用项目 triggerRatio=0.8 并清除 maxTokens：${JSON.stringify(merged.memberCompaction)}`,
+		);
+
+		// 校验 loadConfigForHost 对项目层非法值的容错（不覆盖上一层有效值）
+		writeFileSync(paths.config, JSON.stringify({
+			memberCompaction: { bili: "nope", triggerRatio: 1.5, maxTokens: 500 },
+		}));
+		const loadedHost = loadConfigForHost(paths, globalConfigFile);
+		assert(
+			loadedHost.config.memberCompaction.bili === false &&
+			loadedHost.config.memberCompaction.triggerRatio === 0.65 &&
+			loadedHost.config.memberCompaction.maxTokens === 140_000,
+			`非法覆盖不得破坏全局有效配置：${JSON.stringify(loadedHost.config.memberCompaction)}`,
+		);
+
+		// triggerRatio=0 显式关闭比例上限
+		const disabled = pickConfig({ memberCompaction: { triggerRatio: 0 } }, paths.config);
+		assert(disabled.memberCompaction.triggerRatio === 0, "triggerRatio=0 应合法关闭比例上限");
+		assert(normalizeMemberCompaction(undefined).triggerRatio === 0.7 && normalizeMemberCompaction(undefined).bili === true, "协议层默认归一化应一致");
+
+		// 3) computeCompactionReserveTokens 与 Pi 原生 shouldCompact 精确对齐
+		// 200k 窗口 + 70% → 触发点 140k → reserveTokens = 60k
+		const r200 = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0.7 });
+		assert(r200 === 60_000, `200k 窗口 70% 应换算 reserveTokens=60000，实际 ${r200}`);
+		assert(!shouldCompact(140_000, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "140k 临界点尚不触发");
+		assert(shouldCompact(140_001, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "超过 140k 应立刻触发 Pi 原生压缩");
+
+		// 1M 窗口 + 70% + maxTokens=140k → 取更紧的 140k 上限（reserveTokens = 860k）
+		const r1mCap = computeCompactionReserveTokens(1_000_000, 16_384, 20_000, { triggerRatio: 0.7, maxTokens: 140_000 });
+		assert(r1mCap === 860_000, `1M 窗口叠加 maxTokens=140k 应换算 reserveTokens=860000，实际 ${r1mCap}`);
+		assert(shouldCompact(140_001, 1_000_000, { enabled: true, reserveTokens: r1mCap, keepRecentTokens: 20_000 }), "1M 窗口超 maxTokens 应触发压缩");
+
+		// 用户在 Pi settings.json 已配得更紧（如 reserveTokens=80k → 120k 触发）时，不得放松
+		const rTight = computeCompactionReserveTokens(200_000, 80_000, 20_000, { triggerRatio: 0.7 });
+		assert(rTight === 80_000, `不得放松用户更紧的 Pi reserveTokens，实际 ${rTight}`);
+
+		// triggerRatio=0 且无 maxTokens 时完全沿用 Pi 原 reserveTokens
+		const rOff = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0 });
+		assert(rOff === 16_384, `关闭比例上限时应原样返回 baseReserveTokens，实际 ${rOff}`);
+
+		// 极小 maxTokens 低于 keepRecentTokens + 4000 时安全托底，防止压缩死循环
+		const rFloor = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0.7, maxTokens: 10_000 });
+		assert(rFloor === 176_000, `应按 keepRecentTokens+4000=24000 托底防死循环（reserve=176000），实际 ${rFloor}`);
+
+		// 4) isBiliExtension 识别（路径匹配、特征工具匹配、普通扩展不误伤）
+		assert(isBiliExtension({ resolvedPath: "/home/u/.pi/agent/extensions/billion-context/index.ts" }), "标准目录名应命中 bili");
+		assert(isBiliExtension({ resolvedPath: "/custom/my-ctx.js", tools: new Map([["compress", {}], ["search_context", {}]]) }), "特征工具组合应命中 bili");
+		assert(isBiliExtension({ resolvedPath: "/custom/acp.js", tools: new Map([["acp_status", {}]]) }), "acp_status 应命中 bili");
+		assert(!isBiliExtension({ resolvedPath: "/home/u/.pi/agent/extensions/other/index.ts", tools: new Map([["read", {}]]) }), "普通扩展不得误判为 bili");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
