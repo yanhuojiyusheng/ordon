@@ -328,15 +328,24 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	}
 
 	const departments: Department[] = [];
+	const seenDepartments = new Set<string>();
 	raw.departments.forEach((value, index) => {
 		if (!isRecord(value) || typeof value.name !== "string" || !value.name.trim()) {
 			warnings.push(`花名册里第 ${index + 1} 个部门不可用，已跳过：缺少 name`);
 			return;
 		}
+		// 归一化：成员侧的 departmentOf() 会 trim，部门名若不 trim 会让 departmentBy()
+		// 的全等匹配失配（部长清空、成员挂空部门、上报直落 boss）。
+		const name = value.name.trim();
+		if (seenDepartments.has(name)) {
+			warnings.push(`花名册里第 ${index + 1} 个部门「${name}」重复，已保留先出现的同名片`);
+			return;
+		}
+		seenDepartments.add(name);
 		// manager / members 由 alignDepartments() 按成员表重算，这里只保证形状对。
 		const parent = typeof value.parent === "string" && value.parent.trim() ? value.parent.trim() : undefined;
 		departments.push({
-			name: value.name,
+			name,
 			manager: typeof value.manager === "string" ? value.manager : "",
 			members: Array.isArray(value.members) ? value.members.filter((item): item is string => typeof item === "string") : [],
 			...(parent ? { parent } : {}),

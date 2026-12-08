@@ -1,0 +1,69 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { alignDepartments, departmentBy, departmentOf, membersOf, parentOf } from "../../src/team/department.js";
+import { ensureDirs, loadTeam } from "../../src/team/team.js";
+import { stewardPaths } from "../../src/project/paths.js";
+
+/**
+ * 部门名归一化：`departmentOf()` 会 trim 成员侧的 department，
+ * 部门名若原样留空格，`departmentBy()` 的全等匹配就会失配
+ * （部长被 alignDepartments 清空、成员挂空部门、上报直落 boss）。
+ */
+const dirs: string[] = [];
+afterEach(() => {
+	while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
+});
+
+function rawTeamFile(raw: unknown) {
+	const dir = mkdtempSync(join(tmpdir(), "steward-dept-name-"));
+	dirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	writeFileSync(paths.team, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
+	return paths;
+}
+
+const member = (name: string, role: "manager" | "worker", department: string) => ({
+	name,
+	codename: name === "lead" ? "头儿" : name,
+	role,
+	department,
+});
+
+it("带首尾空格的部门名经 trim 后仍能匹配部长、成员与父部门", () => {
+	const paths = rawTeamFile({
+		members: {
+			lead: member("lead", "manager", "  研发部  "),
+			w1: member("w1", "worker", " 研发部 "),
+		},
+		departments: [{ name: "  研发部  ", parent: " 平台 " }, { name: " 平台 " }],
+	});
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	alignDepartments(team);
+
+	expect(warnings).toEqual([]);
+	expect(team.departments.map((dept) => dept.name)).toEqual(["研发部", "平台"]);
+	expect(departmentBy(team, "研发部")?.manager).toBe("lead");
+	expect(parentOf(team, "研发部")).toBe("平台");
+	const w1 = team.members.w1;
+	expect(w1 ? departmentOf(w1) : undefined).toBe("研发部");
+	expect(membersOf(team, "研发部").map((item) => item.name)).toEqual(["lead", "w1"]);
+	expect(membersOf(team, " 研发部 ")).toEqual([]);
+});
+
+it("trim 后同名的重复部门只保留先出现项并给出 warning", () => {
+	const paths = rawTeamFile({
+		members: { lead: member("lead", "manager", "研发部") },
+		departments: [{ name: "研发部" }, { name: " 研发部 " }],
+	});
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	alignDepartments(team);
+
+	expect(team.departments.map((dept) => dept.name)).toEqual(["研发部"]);
+	expect(warnings.some((text) => text.includes("重复"))).toBe(true);
+	expect(departmentBy(team, "研发部")?.manager).toBe("lead");
+});
