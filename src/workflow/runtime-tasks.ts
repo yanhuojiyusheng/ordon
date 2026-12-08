@@ -1547,7 +1547,9 @@ export class TaskController {
 			this.host.concurrentTasks.delete(taskId);
 			plan.pending.cancellation.abort();
 		}
-		if (plan.wt && !this.host.options.sessionId) {
+		// 仅当本实例对该 taskId 已无任何在途/排队 pending 时才释放无 sessionId 认领，
+		// 避免 R5 join 失败或并发落败方误清同实例另一条活回合的 worktreeClaim。
+		if (plan.wt && !this.host.options.sessionId && !this.host.pending.has(taskId)) {
 			try {
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const rec = tasks.get(taskId);
@@ -3965,7 +3967,8 @@ export class TaskController {
 		cleanupWarning: string | undefined;
 		retries: number;
 	}): void {
-		const { taskId, pending, reportPath, startedAt, isolation, outcome, cleanupWarning } = input;
+		const { taskId, pending, reportPath, startedAt, isolation, outcome } = input;
+		const cleanupWarning = input.cleanupWarning ? redactCommandSecrets(input.cleanupWarning) : undefined;
 		const { target, text, assigner } = pending;
 		const route = assigner ?? "boss";
 		const record = isolation.isolation ? isolation.record : undefined;
@@ -4348,12 +4351,40 @@ export class TaskController {
 				this.abandonScheduledRun(taskId, pending, earlyRefusal);
 				return;
 			}
-			await this.host.syncMemberContext(target, true);
 			if (isolation.isolation) await this.host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			else if (this.host.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.host.cwd);
+			if (!active()) {
+				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
+				return;
+			}
+			// 目录已切换后再把账本从 queued 翻到 active，并补齐隔离任务的 `worktreeBranch`；
+			// 放在 `syncMemberContext` 与 `dirReady = true` 之前，确保单次推送即带最新 active/worktree，
+			// 且 `dirReady = true` / `beforeRun` 到 `pool.runTask` 之间保持完全同步、无额外 await 窗口。
+			const currentAssigned = this.host.assignedTasks.get(taskId);
+			const needsWorktreeBranch =
+				isolation.isolation && currentAssigned?.worktreeBranch !== isolation.record.branch;
+			const needsActivation =
+				pending.reworkPrompt !== undefined || currentAssigned?.state === "queued" || needsWorktreeBranch;
+			if (needsActivation) {
+				let activateRefusal: string | undefined;
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const assigned = tasks.get(taskId);
+					activateRefusal = this.ownershipOfRow(assigned, pending, START_STATES);
+					if (activateRefusal !== undefined || !assigned) return;
+					assigned.state = "active";
+					if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
+					markDirty();
+				});
+				if (activateRefusal !== undefined) {
+					if (!active()) return;
+					this.abandonScheduledRun(taskId, pending, activateRefusal);
+					return;
+				}
+			}
+			await this.host.syncMemberContext(target, true);
 			// 目录/上下文都就绪了：从这一刻起，`sendTalk` 的 `started` 才能判成 `join`（正文可以 steer 进这一轮）。
 			(pending as PendingWithDir).dirReady = true;
-			// 执行期窗口的权威校验（第二处，`syncMemberContext`/`setMemberDir` 之后、组合提示词之前）：
+			// 执行期窗口的权威校验（第二处，`setMemberDir`/`syncMemberContext` 之后、组合提示词之前）：
 			// 这两次 await 才是真正的窗口 —— 卡在这里时另一个前台完全可能把行结单或改派。`sendTalk` 的 gate
 			// 管不到（这个回合是 `queueTask` 早就注册好的），所以只认盘上的行：归属/派活人/状态对不上就不跑，
 			// 绝不把旧正文送给已被改派走的成员。读盘失败同样 fail closed（宁可不跑）。
@@ -4367,49 +4398,13 @@ export class TaskController {
 				? "steer"
 				: "followUp";
 			// 第三处（也是最后一处）权威读：每次**真实投递**前各读一次（这里 + 下面首轮异常后的重试）。
-			// 它与前面那次「副作用前预读」隔着 `syncMemberContext`/`setMemberDir`，正是沈岚复现的执行期窗口；
+			// 它与前面那次「副作用前预读」隔着 `setMemberDir`/`syncMemberContext`，正是沈岚复现的执行期窗口；
 			// 只拦返工档（`reworkPrompt` 存在的才算返工），`createTask` 首跑 / `resume` / `recoverQuiesced` 保持老兼容。
 			const beforeRun = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 			if (beforeRun) {
 				if (!active()) return;
 				this.abandonScheduledRun(taskId, pending, beforeRun);
 				return;
-			}
-			// 目录已切换、提示词已定稿，才把账本从 queued 翻到 active，并补齐隔离任务的 `worktreeBranch`；
-			// 这是真实投递前最后一次锁内归属核对，也是「工作树就绪前保持 queued」的落点。归属/状态不对就不写、不投递。
-			const currentAssigned = this.host.assignedTasks.get(taskId);
-			const needsWorktreeBranch =
-				isolation.isolation && currentAssigned?.worktreeBranch !== isolation.record.branch;
-			const needsActivation =
-				pending.reworkPrompt !== undefined || currentAssigned?.state === "queued" || needsWorktreeBranch;
-			if (needsActivation) {
-				let activateRefusal: string | undefined;
-				let activatedChanged = false;
-				this.mutateAssignedTasks((tasks, markDirty) => {
-					const assigned = tasks.get(taskId);
-					activateRefusal = this.ownershipOfRow(assigned, pending, START_STATES);
-					if (activateRefusal !== undefined || !assigned) return;
-					const prevState = assigned.state;
-					const prevBranch = assigned.worktreeBranch;
-					assigned.state = "active";
-					if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
-					if (assigned.state !== prevState || assigned.worktreeBranch !== prevBranch) {
-						activatedChanged = true;
-					}
-					markDirty();
-				});
-				if (activateRefusal !== undefined) {
-					if (!active()) return;
-					this.abandonScheduledRun(taskId, pending, activateRefusal);
-					return;
-				}
-				if (activatedChanged) {
-					await this.host.syncMemberContext(target, true);
-					if (!active()) {
-						if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
-						return;
-					}
-				}
 			}
 			if (consumedTimeout && this.lastTimeoutByMember.get(target) === consumedTimeout) {
 				this.lastTimeoutByMember.delete(target);

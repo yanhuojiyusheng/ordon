@@ -7526,7 +7526,41 @@ await check("task-model/claim-instance：同进程多实例按 ownerInstanceId �
 			!afterStop.get("t-claim-rt1")?.worktreeClaim,
 			`实例非暂停停机时必须主动释放本实例 worktreeClaim：${JSON.stringify(afterStop.get("t-claim-rt1"))}`,
 		);
+
+		// 并发落败/join 失败调用 releaseAbandonedPending 时，若同实例仍有活 pending 占着该 taskId，不得误清其 worktreeClaim。
+		rt2.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-claim-rt2-live", {
+				taskId: "t-claim-rt2-live",
+				target: "w1",
+				assigner: "boss",
+				text: "活回合认领",
+				state: "active",
+				worktreeClaim: {
+					path: "/claim/rt2-live",
+					createdAt: Date.now(),
+					ownerPid: process.pid,
+					ownerInstanceId: rt2.instanceId,
+				},
+			});
+			markDirty();
+			return true;
+		});
+		const livePending = { target: "w1", assigner: "boss", text: "live", cancellation: new AbortController() };
+		const loserPending = { target: "w1", assigner: "boss", text: "loser", cancellation: new AbortController() };
+		rt2.pending.set("t-claim-rt2-live", livePending);
+		rt2.tasks.releaseAbandonedPending("t-claim-rt2-live", {
+			pending: loserPending,
+			merge: false,
+			wt: { path: "/claim/rt2-live", createdAt: Date.now() },
+		});
+		assert(
+			readTaskLedger(paths).get("t-claim-rt2-live")?.worktreeClaim?.ownerInstanceId === rt2.instanceId,
+			"并发落败或 join 失败的 releaseAbandonedPending 不得误清同实例另一条活 pending 的 worktreeClaim",
+		);
+		rt2.pending.delete("t-claim-rt2-live");
 	} finally {
+		await rt1.stopAndWait();
+		rt1.stop();
 		await rt2.stopAndWait();
 		rt2.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -7541,11 +7575,12 @@ await check("task-model/idle-isolated-branch：空闲成员首次隔离任务也
 		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-idle-wt", deliverToBoss: () => {} });
 		const seenContexts = [];
 		let branchAtRunTime;
+		let contextsBeforeRun = [];
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
 		rt.pool.setMemberDir = async () => {};
-		rt.pool.setContext = async (_name, ctx) => {
-			if (ctx?.state) seenContexts.push(ctx.state);
+		rt.pool.setContext = async (name, ctx) => {
+			if (name === "w1" && ctx?.state) seenContexts.push(ctx.state);
 		};
 		rt.worktrees.isolationVerdict = () => ({ isolation: true, repo: dir, reason: "" });
 		rt.worktrees.isolateFor = (taskId) => ({
@@ -7562,6 +7597,7 @@ await check("task-model/idle-isolated-branch：空闲成员首次隔离任务也
 		rt.pool.runTask = async () => {
 			const ledger = readTaskLedger(rt.paths);
 			branchAtRunTime = [...ledger.values()][0]?.worktreeBranch;
+			contextsBeforeRun = [...seenContexts];
 			return { status: "done", text: "ok" };
 		};
 		try {
@@ -7573,9 +7609,10 @@ await check("task-model/idle-isolated-branch：空闲成员首次隔离任务也
 			);
 			const savedBranch = readTaskLedger(rt.paths).get(created.taskId)?.worktreeBranch;
 			assert(savedBranch === `steward/${created.taskId}`, `落盘账本应保留 worktreeBranch：${JSON.stringify(savedBranch)}`);
+			const lastBeforeRun = contextsBeforeRun.at(-1) ?? "";
 			assert(
-				seenContexts.some((text) => text.includes(`steward/${created.taskId}`)),
-				`开跑前推送的状态块应包含最新 worktree 分支：${JSON.stringify(seenContexts)}`,
+				lastBeforeRun.includes(`steward/${created.taskId}`) && lastBeforeRun.includes("tasks=1"),
+				`开跑前最后一次推送的状态块必须已包含最新 worktree 分支与 active 态：${JSON.stringify(contextsBeforeRun)}`,
 			);
 		} finally {
 			await rt.stopAndWait();

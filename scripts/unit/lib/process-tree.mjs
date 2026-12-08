@@ -15,7 +15,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 
 /**
- * 子进程枚举能力：`proc`（Linux 经 `/proc` 枚举 ppid）、`ps`（其它 POSIX 经 `ps -A -o pid= -o ppid=`）、
+ * 子进程枚举能力：`proc`（Linux 经 `/proc` 枚举 ppid）、`ps`（其它 POSIX 经 `ps -A -o pid= -o ppid= -o stat=`）、
  * `none`（win32 无此类枚举手段）。
  *
  * `STEWARD_UNIT_TEST_CHILD_ENUM` 仅供单测夹具注入：用来强制走某一条分支
@@ -42,8 +42,8 @@ function isKillablePid(pid) {
 	return Number.isSafeInteger(pid) && pid > 0;
 }
 
-/** Linux 下 `/proc/<pid>/stat` 为 `Z`/`X`（僵尸/已死）时 `kill(pid, 0)` 仍成功，按已退出判定。 */
-function isLinuxZombie(pid) {
+/** Linux 下 `/proc/<pid>/stat` 为 `Z`/`X`（僵尸/已死）或已消失（ENOENT）时按已退出判定。 */
+function isLinuxDeadOrZombie(pid) {
 	if (process.platform !== "linux") return false;
 	try {
 		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -51,8 +51,8 @@ function isLinuxZombie(pid) {
 		if (rparen === -1) return false;
 		const state = stat.slice(rparen + 2, rparen + 3);
 		return state === "Z" || state === "X";
-	} catch {
-		return false;
+	} catch (error) {
+		return error?.code === "ENOENT";
 	}
 }
 
@@ -64,7 +64,7 @@ export function isProcessAlive(pid) {
 	} catch (error) {
 		return error?.code === "EPERM";
 	}
-	return !isLinuxZombie(pid);
+	return !isLinuxDeadOrZombie(pid);
 }
 
 /** Linux 下检查进程组是否仍有非僵尸成员：全员成僵尸等 PID 1 回收时 `kill(-pgid, 0)` 仍会返回成功。 */
@@ -120,7 +120,7 @@ function procParentEdges() {
 }
 
 // `ps` 是外部命令，可能因机器负载、权限或 PATH 异常而卡住：给一个有限预算，
-// 超时由 execFileSync 杀掉子进程并抛 ETIMEDOUT，由调用方的 catch 跳过清理。
+// 超时由 spawnSync 杀掉子进程并返回 ETIMEDOUT，由调用方的 catch 跳过清理。
 // 不设预算时 `ps` 挂起会把超时退出路径一起拖住（外层等不到 exit 1）。
 const PS_TIMEOUT_MS = Number(process.env.PI_UNIT_PS_TIMEOUT_MS) > 0 ? Number(process.env.PI_UNIT_PS_TIMEOUT_MS) : 3_000;
 

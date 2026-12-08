@@ -49,8 +49,9 @@ export function writeFileAtomicIfAbsent(target: string, write: (ownedTmp: string
 	// 用它写完后关闭，再 link 发布。回调抛错时仅关闭仍打开的 fd + 只删本次 owned tmp，绝不二次关闭 fd。
 	try {
 		write(owned.path, openFd);
-		closeSync(openFd);
+		const fdToClose = openFd;
 		openFd = undefined;
+		closeSync(fdToClose);
 		try {
 			linkSync(owned.path, target);
 			return true;
@@ -95,18 +96,18 @@ export function replaceFileAtomic(tmp: string, target: string, write: (ownedTmp:
 		// 缺失目标以 O_EXCL inode 实际 mode 为最终权威；已有目标仍回到原 target mode。
 		const finalMode = existing ? existing.mode & 0o777 : currentMode;
 		const writeMode = finalMode | 0o200;
-		let chmodApplied = false;
+		let chmodFailed = false;
 		if (currentMode !== writeMode) {
 			try {
 				chmodSync(owned, writeMode);
-				chmodApplied = true;
 			} catch {
+				chmodFailed = true;
 				// FUSE/CIFS 等不支持或拒绝 POSIX chmod 时不提前中止，交由后续写入判定实际可写性。
 			}
 		}
 		write(owned);
-		// 只有写阶段临时补过位才恢复；不支持 chmod 的文件系统忽略恢复失败，保留本次原子落盘。
-		if (chmodApplied && writeMode !== finalMode) {
+		// 需要恢复只读 finalMode 时执行恢复；不支持 chmod 的文件系统忽略恢复失败，保留本次原子落盘。
+		if (!chmodFailed && writeMode !== finalMode) {
 			try {
 				chmodSync(owned, finalMode);
 			} catch {

@@ -96,14 +96,31 @@ await check("process-tree helper：按父子图找齐直接子进程与孙进程
 	}
 });
 
-await check("process-tree helper：ps 模式下不把自己拉起的已退出 ps 进程当成残留后代", async () => {
+await check("process-tree helper：ps 模式下能枚举活子进程且不把自己拉起的已退出 ps 当成残留后代", async () => {
 	if (process.platform === "win32") {
 		skip("Windows 无 ps 子进程枚举模式");
 		return;
 	}
-	const descendants = descendantPids(process.pid, { mode: "ps" });
+	const empty = descendantPids(process.pid, { mode: "ps" });
 	assert(
-		descendants.length === 0,
-		`无后台子进程时 ps 模式应返回空数组，不得把刚退出的 ps 自身记为后代：${descendants.join(",")}`,
+		empty.length === 0,
+		`无后台子进程时 ps 模式应返回空数组，不得把刚退出的 ps 自身记为后代：${empty.join(",")}`,
 	);
+	// 正向验证：真拉起一个活子进程，证明 ps 命令真实成功返回了子进程且剔除了自身 pid（避免 ps 报错返回空数组形成假绿）。
+	const child = spawn("sleep", ["5"], { stdio: "ignore" });
+	try {
+		assert(Number.isSafeInteger(child.pid) && child.pid > 0, "应拉起活子进程");
+		const found = descendantPids(process.pid, { mode: "ps" });
+		assert(
+			found.length === 1 && found[0] === child.pid,
+			`ps 模式应精确返回唯一活子进程 [${child.pid}]（不含 ps 自身），实际 [${found.join(",")}]`,
+		);
+	} finally {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// 已退出。
+		}
+		await waitGone(child.pid, 3_000);
+	}
 });
