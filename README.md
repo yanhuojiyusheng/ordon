@@ -372,10 +372,10 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm check          # 类型检查、lint、单测、文档断言（默认精简输出，失败时完整展开）
+pnpm check          # 类型检查、lint、单测、文档断言、strip-types 直跑校验（默认精简输出，失败时完整展开）
 pnpm check:verbose  # 同 pnpm check，展开全部通过明细（等价于 PI_UNIT_VERBOSE=1 pnpm check）
-pnpm typecheck      # tsc --noEmit
-pnpm lint           # Biome 检查 src/ 和 scripts/ 中的 TypeScript 和 JavaScript
+pnpm typecheck      # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
+pnpm lint           # Biome 检查 src/、test/ 和 scripts/ 中的 TypeScript 和 JavaScript
 pnpm unit           # 整套 Vitest 单测（= vitest run；可传测试文件或 -t 关键字筛选，明细看 PI_UNIT_VERBOSE=1）
 pnpm check:docs     # 文档断言（传 --verbose / -v 展开全部通过明细）
 pnpm analyze:tokens # 分析 .pi/steward/logs/token-trace.jsonl（可传 --sessions / --file / --json）
