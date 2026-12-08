@@ -651,7 +651,10 @@ function renderAgentsTab(
 		canvas.drawText(inner.ix, inner.iy, "还没有人干过活：团队为空或尚未产生 Token 记录", palette.style("dim"), inner.iw, true, palette.ascii);
 	} else if (inner.ih >= 2) {
 		const hdrY = inner.iy;
-		const wide = inner.iw >= 96;
+		// wide 档要求「费用」列至少剩 8 列（`$0.4200` 需 7 列）：费用列起点在 `inner.ix + 97 + wideDelta`，
+		// 故门槛必须 ≥ 105；96～104 一律落 mid 档完整显示金额（此前 ≥96 会让费用列整列消失或被截成 `$0…`）。
+		const WIDE_MIN_INNER_W = 105;
+		const wide = inner.iw >= WIDE_MIN_INNER_W;
 		const mid = inner.iw >= 70;
 		// 宽屏富余宽度优先分配给「模型」列，避免 140+ 列时模型名仍被硬截在 18 列而费用列大片留白。
 		const wideModelW = wide ? 18 + Math.max(0, Math.min(28, inner.iw - 106)) : 18;
