@@ -626,6 +626,19 @@ export class StewardViewComponent implements Component {
 				this.tui.requestRender();
 				return { handled: true };
 			}
+			if (this.tasksOpen) {
+				// 任务弹窗独占 `deptArea`：弹窗内点击一律吞掉不穿透到底层卡片，避免暗写 `detailId`；
+				// 弹窗外（顶/底栏）点击等价于关弹窗，同样不穿透。
+				const area = this.lastLayout.deptArea;
+				const inPane = event.x >= area.x && event.x < area.x + area.w && event.y >= area.y && event.y < area.y + area.h;
+				if (!inPane) {
+					this.tasksOpen = false;
+					this.tasksDetailOpen = false;
+					this.tasksDetailScroll = 0;
+				}
+				this.tui.requestRender();
+				return { handled: true };
+			}
 			const hit = hitTestCard(this.lastLayout, event.x, event.y);
 			if (hit) {
 				this.feed.prefs.selectedId = hit;
