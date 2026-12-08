@@ -638,7 +638,7 @@ export class DeliveryController {
 				const pendingJob = this.host.pending.get(doneTaskId);
 				const taskRec = this.host.assignedTasks.get(doneTaskId) ?? linkedTask;
 				const senderGen = pendingJob?.generation ?? taskRec?.generation ?? sender.generation ?? 1;
-				const fallbackModel = resolveMemberModelConfig(sender, this.host.config, this.host.defaultModel).model;
+				const fallbackModel = resolveMemberModelConfig(sender, this.host.config, this.host.defaultModel, this.host.team).model;
 				this.host.usageTracker.markReportedDone(
 					sender.name,
 					senderGen,

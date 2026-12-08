@@ -161,6 +161,14 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 3).smallQuota, "11 人时一次招 3 人（< ceil(11×30%)=4）应直接免审入册").toBeTruthy();
 	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 4).needsApproval, "11 人时一次招 4 人（≥ ceil(11×30%)=4）应触发审批").toBeTruthy();
 
+	// 可配置 hireApprovalMinSize：将审批起始人数调整为 6 或 15 时按新阈值判定
+	const min6 = { ...DEFAULT_CONFIG, hireApprovalMinSize: 6 };
+	expect(evaluateHire(mk(3), min6, 2).smallQuota, "阈值设为 6 时，3->5 (<6) 仍免审").toBe(true);
+	expect(evaluateHire(mk(3), min6, 3).needsApproval, "阈值设为 6 时，3->6 (>=6 且 batch=3 >= ceil(3*0.3)=1) 应触发审批").toBe(true);
+	const min15 = { ...DEFAULT_CONFIG, hireApprovalMinSize: 15 };
+	expect(evaluateHire(mk(10), min15, 4).smallQuota, "阈值设为 15 时，10->14 (<15) 免审直接入册").toBe(true);
+	expect(evaluateHire(mk(10), min15, 5).needsApproval, "阈值设为 15 时，10->15 (>=15 且 batch=5 >= ceil(10*0.3)=3) 应触发审批").toBe(true);
+
 	// ---- 阈值判定的十进制精确性 ----
 	// 旧实现 `toPrecision(12)` 把 3.000000000001 抹成 3，门槛少算 1 人。
 	const tiny = 0.3000000000001;

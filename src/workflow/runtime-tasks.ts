@@ -451,7 +451,7 @@ export class TaskController {
 		const hasActive = this.host.usageTracker.hasActiveBuckets(memberName, generation);
 		if (hasActive && (options?.onlyIfEmpty || this.host.isWriteTask(memberName))) return;
 		const now = options?.now ?? Date.now();
-		const model = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model;
+		const model = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel, this.host.team).model;
 		const entries: Array<{ taskId: string; meta: TaskMetricMeta }> = [];
 		for (const rec of this.host.assignedTasks.values()) {
 			if (rec.target !== memberName) continue;
@@ -1293,7 +1293,7 @@ export class TaskController {
 					} else if (this.mayDeliver(outcome, { sent: inserted, owner: true }, misses)) {
 						if (inserted && this.host.taskQueues.has(target.name)) {
 							this.host.concurrentTasks.add(outcome.id);
-							const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel).model;
+							const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel, this.host.team).model;
 							const usageNow = this.host.usageOf(target.name);
 							this.host.usageTracker.activateConcurrent(
 								outcome.id,
@@ -1347,7 +1347,7 @@ export class TaskController {
 				} else {
 					this.mayDeliver(outcome, { sent: true }, misses);
 					if ((outcome.kind === "R3" || outcome.kind === "R4") && !misses.ids.has(outcome.id)) {
-						const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel).model;
+						const model = resolveMemberModelConfig(target, this.host.config, this.host.defaultModel, this.host.team).model;
 						const usageNow = this.host.usageOf(target.name);
 						this.host.usageTracker.reopenTask(
 							outcome.id,
@@ -2265,7 +2265,7 @@ export class TaskController {
 								const model =
 									settled?.meta.model ??
 									baseline?.memberModel ??
-									(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model : undefined);
+									(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel, this.host.team).model : undefined);
 								let usage = { ...ZERO_USAGE };
 								let cost = 0;
 								if (snap.metricStatus === undefined || hasUnsettledBucket) {
@@ -3291,7 +3291,7 @@ export class TaskController {
 			if (inserted && this.host.taskQueues.has(target)) {
 				this.host.concurrentTasks.add(taskId);
 				const targetMember = this.host.team.members[target];
-				const model = targetMember ? resolveMemberModelConfig(targetMember, this.host.config, this.host.defaultModel).model : undefined;
+				const model = targetMember ? resolveMemberModelConfig(targetMember, this.host.config, this.host.defaultModel, this.host.team).model : undefined;
 				this.host.usageTracker.activateConcurrent(
 					taskId,
 					{
@@ -4579,7 +4579,7 @@ export class TaskController {
 			releaseMainWriter = prepared.releaseMainWriter;
 			memberRole = member.role;
 			memberDepartment = member.department;
-			memberModel = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel).model;
+			memberModel = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel, this.host.team).model;
 			beforeUsage = this.host.usageOf(target);
 			pending.metricBaseline = {
 				startedAt,

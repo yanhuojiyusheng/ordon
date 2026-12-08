@@ -1410,7 +1410,7 @@ export class StewardRuntime {
 		this.defaultModel = next;
 		for (const member of Object.values(this.team.members)) {
 			if (member.role === "boss") continue;
-			if (!member.model && !this.config.roleModels?.[member.role]) this.wire(member);
+			if (!member.model) this.wire(member);
 		}
 	}
 
@@ -1439,6 +1439,8 @@ export class StewardRuntime {
 		const prevCompactionKey = JSON.stringify(this.config.memberCompaction);
 		const prevRoleModelsKey = JSON.stringify(this.config.roleModels ?? {});
 		const prevRoleThinkingKey = JSON.stringify(this.config.roleThinking ?? {});
+		const prevManagerModelsKey = JSON.stringify(this.config.managerModels ?? {});
+		const prevManagerThinkingKey = JSON.stringify(this.config.managerThinking ?? {});
 
 		patchConfigFile(targetPath, patch, { clearWithNull: scope !== "global" });
 		const loaded = loadConfigForHost(this.paths, options?.globalConfigPath);
@@ -1450,6 +1452,10 @@ export class StewardRuntime {
 		else delete this.config.roleModels;
 		if (next.roleThinking) this.config.roleThinking = { ...next.roleThinking };
 		else delete this.config.roleThinking;
+		if (next.managerModels) this.config.managerModels = { ...next.managerModels };
+		else delete this.config.managerModels;
+		if (next.managerThinking) this.config.managerThinking = { ...next.managerThinking };
+		else delete this.config.managerThinking;
 		if (next.view) this.config.view = { ...next.view };
 		else delete this.config.view;
 
@@ -1467,7 +1473,9 @@ export class StewardRuntime {
 			JSON.stringify(this.config.memberCompaction) !== prevCompactionKey;
 		const roleBindingChanged =
 			JSON.stringify(this.config.roleModels ?? {}) !== prevRoleModelsKey ||
-			JSON.stringify(this.config.roleThinking ?? {}) !== prevRoleThinkingKey;
+			JSON.stringify(this.config.roleThinking ?? {}) !== prevRoleThinkingKey ||
+			JSON.stringify(this.config.managerModels ?? {}) !== prevManagerModelsKey ||
+			JSON.stringify(this.config.managerThinking ?? {}) !== prevManagerThinkingKey;
 
 		let dirtyMembers = 0;
 		const members = Object.values(this.team.members);
@@ -1496,7 +1504,7 @@ export class StewardRuntime {
 
 	/** 把成员的角色、提示词、代次与 session 文件一起绑到 pool。 */
 	private wire(member: Member): void {
-		const resolved = resolveMemberModelConfig(member, this.config, this.defaultModel);
+		const resolved = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
 		this.pool.bindGeneration(member.name, member.generation ?? 1);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
@@ -1911,7 +1919,7 @@ export class StewardRuntime {
 			});
 			if (!rehydrated) continue;
 			const startedAt = rec.run?.started?.at ?? rec.createdAt ?? rehydrated.startedAt;
-			const model = resolveMemberModelConfig(member, this.config, this.defaultModel).model;
+			const model = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team).model;
 			this.usageTracker.seedRehydratedTask(
 				rec.taskId,
 				{
@@ -3128,9 +3136,9 @@ export class StewardRuntime {
 
 	// ---- 用量与指标 ----
 
-	/** 解析成员当前实际生效的模型与思考强度（成员专属 → 角色分层 → boss 当前默认）。 */
+	/** 解析成员当前实际生效的模型与思考强度（成员专属 → 角色/部长层级 → boss 当前默认）。 */
 	resolvedModelOf(member: Member): { model?: string; thinkingLevel?: ThinkingLevel } {
-		return resolveMemberModelConfig(member, this.config, this.defaultModel);
+		return resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
 	}
 
 	/** 累加两份 token 用量。 */
@@ -3363,7 +3371,7 @@ export class StewardRuntime {
 		return Object.values(this.team.members)
 			.map((member) => {
 				const { usage, cost } = this.usageOf(member.name);
-				const model = resolveMemberModelConfig(member, this.config, this.defaultModel).model;
+				const model = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team).model;
 				return {
 					who: `${member.codename}(${member.name})`,
 					name: member.name,

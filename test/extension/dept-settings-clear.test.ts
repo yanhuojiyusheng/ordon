@@ -166,13 +166,35 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			await runStewardCommand("settings set roleThinking.reviewer high", deps as unknown as CommandDeps);
 			expect(rt.config.roleThinking?.reviewer, "roleThinking.reviewer 应热更新").toBe("high");
 
+			await runStewardCommand("settings set hireApprovalMinSize 15", deps as unknown as CommandDeps);
+			expect(rt.config.hireApprovalMinSize, "hireApprovalMinSize 应热更新为 15").toBe(15);
+
+			await runStewardCommand("settings set managerModels.1 anthropic/claude-opus-4-6", deps as unknown as CommandDeps);
+			await runStewardCommand("settings set managerModels.2 openai/gpt-5.3-codex", deps as unknown as CommandDeps);
+			await runStewardCommand("settings set managerThinking.2 medium", deps as unknown as CommandDeps);
+			expect(rt.config.managerModels?.["1"]).toBe("anthropic/claude-opus-4-6");
+			expect(rt.config.managerModels?.["2"]).toBe("openai/gpt-5.3-codex");
+			expect(rt.config.managerThinking?.["2"]).toBe("medium");
+
+			await runStewardCommand("settings set managerModels.2 clear", deps as unknown as CommandDeps);
+			expect(rt.config.managerModels?.["2"], "managerModels.2 clear 应清除二级部长覆盖").toBe(undefined);
+
 			await runStewardCommand("settings set unknownKey foo", deps as unknown as CommandDeps);
-			expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("未知配置项"), "非法键名应温和告警").toBeTruthy();
+			expect(
+				notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("Unknown setting"),
+				`默认英文模式下非法键名应英文告警：${notices.at(-1)?.msg}`,
+			).toBeTruthy();
 
 			await runStewardCommand("settings --plain", deps as unknown as CommandDeps);
-			expect(notices.at(-1)?.msg.includes("memberCompaction.bili") && notices.at(-1)?.msg.includes("cloneInlineTokenLimit"), "plain 摘要应列出关键配置项").toBeTruthy();
+			expect(
+				notices.at(-1)?.msg.includes("Steward Active Settings") &&
+					notices.at(-1)?.msg.includes("hireApprovalMinSize") &&
+					notices.at(-1)?.msg.includes("memberCompaction.bili") &&
+					notices.at(-1)?.msg.includes("cloneInlineTokenLimit"),
+				`默认英文 plain 摘要应列出关键配置项：${notices.at(-1)?.msg}`,
+			).toBeTruthy();
 
-			// 3) 交互式 StewardSettingsComponent：渲染、↓ 移动、Enter 实时热切换与 Esc 关闭
+			// 3) 交互式 StewardSettingsComponent：默认英文、切换中文保留全部中文文案、←/→ 调数、Enter 纯数字输入与分层部长子菜单
 			let closed = false;
 			const comp = new StewardSettingsComponent(
 				{
@@ -180,24 +202,80 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 					getAvailableScopes: () => ["project", "global"],
 					getInitialScope: () => "project",
 					describeScope: (s: string) => s,
-					getAvailableModels: () => [{ provider: "openai", id: "gpt-5-mini" }],
+					getAvailableModels: () => [
+						{ provider: "openai", id: "gpt-5-mini" },
+						{ provider: "anthropic", id: "claude-opus-4-6" },
+					],
 					applyPatch: (patch: Record<string, unknown>, scope: "project" | "global") => {
 						const res = rt.updateConfig(patch, { scope });
-						return { ok: true, message: `热生效(${res.scope})`, config: rt.config };
+						return { ok: true, message: `applied(${res.scope})`, config: rt.config };
 					},
 				},
 				undefined,
 				() => { closed = true; },
 			);
 			const initialScreen = comp.render(100).join("\n");
-			expect(initialScreen.includes("Steward 设置") &&
-				initialScreen.includes("员工启用 Bili 扩展") &&
-				initialScreen.includes("员工原生压缩触发比例"), `设置面板应渲染核心选项：${initialScreen}`).toBeTruthy();
-			// 第 0 项是 scope，按 ↓ 移到第 1 项「员工启用 Bili 扩展」（当前 false），按 Enter 切回 true
+			expect(
+				initialScreen.includes("Steward Settings") &&
+					initialScreen.includes("Project Language") &&
+					initialScreen.includes("Member Bili Extension") &&
+					initialScreen.includes("Member Compaction Trigger Ratio (%)"),
+				`默认设置面板应为英文：${initialScreen}`,
+			).toBeTruthy();
+
+			// 第 0 项 scope，↓ 到第 1 项 language（当前 en），按 → 切到 zh：界面实时切为保留的中文文案
+			comp.handleInput("\x1b[B");
+			comp.handleInput("\x1b[C");
+			expect(rt.config.language, "language 应热切换为 zh").toBe("zh");
+			const zhScreen = comp.render(100).join("\n");
+			expect(
+				zhScreen.includes("Steward 设置") &&
+					zhScreen.includes("项目主体语言") &&
+					zhScreen.includes("员工启用 Bili 扩展") &&
+					zhScreen.includes("员工原生压缩触发比例"),
+				`切至 zh 后应完整呈现中文文案：${zhScreen}`,
+			).toBeTruthy();
+
+			// 再 ↓ 到第 2 项「员工启用 Bili 扩展」（当前 false），按 Enter 切回 true
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\r");
 			expect(rt.config.memberCompaction.bili, "交互面板 Enter 切换 bili 应立刻热生效").toBe(true);
-			expect(comp.render(100).join("\n").includes("✓ 热生效(project)"), "底部状态行应展示热生效反馈").toBeTruthy();
+			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "底部状态行应展示热生效反馈").toBeTruthy();
+
+			// 切回英文，通过搜索定位到 Hire Approval Min Team Size（当前 15），先清空搜索再测 ←/→ 步进与 Enter 纯数字输入
+			// 直接按 ↓ 导航到 hireApprovalMinSize（从 index 2 移到 index 13，共 11 次 ↓）
+			for (let i = 0; i < 11; i += 1) comp.handleInput("\x1b[B");
+			expect(comp.render(100).join("\n").includes("扩编审批起始人数"), "光标应落在扩编审批起始人数项").toBeTruthy();
+			// 按 → 步进 +1（15 -> 16），按 ← 步进 -1（16 -> 15）
+			comp.handleInput("\x1b[C");
+			expect(rt.config.hireApprovalMinSize, "右方向键应步进 +1").toBe(16);
+			comp.handleInput("\x1b[D");
+			expect(rt.config.hireApprovalMinSize, "左方向键应步进 -1").toBe(15);
+
+			// 按 Enter 打开纯数字输入框：输入非数字字母/符号必须被静默过滤，只接受数字 0-9
+			comp.handleInput("\r");
+			const numScreen = comp.render(100).join("\n");
+			expect(numScreen.includes("仅限输入数字 0–9"), `Enter 应弹出纯数字输入框：${numScreen}`).toBeTruthy();
+			comp.handleInput("\x15"); // Ctrl+U 清空当前 "15"
+			comp.handleInput("a");
+			comp.handleInput("-");
+			comp.handleInput("2");
+			comp.handleInput("x");
+			comp.handleInput("4");
+			comp.handleInput(".");
+			comp.handleInput("\r");
+			expect(rt.config.hireApprovalMinSize, "纯数字输入应过滤非数字字符并提交 24").toBe(24);
+
+			// 向上移到「角色与分级部长模型」（index 13 -> index 9，4 次 ↑），按 Enter 打开多级部长子菜单
+			for (let i = 0; i < 4; i += 1) comp.handleInput("\x1b[A");
+			comp.handleInput("\r");
+			const roleSubScreen = comp.render(100).join("\n");
+			expect(
+				roleSubScreen.includes("一级部长 (L1)") && roleSubScreen.includes("2 级部长 (L2)") && roleSubScreen.includes("继承 L1 部长"),
+				`多级部长模型子菜单应展示 L1 / L2 部长与继承提示：${roleSubScreen}`,
+			).toBeTruthy();
+			comp.handleInput("\x1b"); // 退出子菜单
+
 			// 按 Esc 关闭面板
 			comp.handleInput("\x1b");
 			expect(closed, "Esc 应触发关闭回调").toBe(true);

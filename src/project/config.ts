@@ -1,10 +1,19 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { DEFAULT_CONFIG, isThinkingLevel, type BossDelivery, type MemberRole, type StewardConfig, type ThinkingLevel } from "../team/types.js";
+import {
+	DEFAULT_CONFIG,
+	isThinkingLevel,
+	type BossDelivery,
+	type MemberRole,
+	type StewardConfig,
+	type StewardLanguage,
+	type ThinkingLevel,
+} from "../team/types.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { globalConfigPath, type StewardPaths } from "./paths.js";
 
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
+const MANAGER_LEVEL_RE = /^[1-9]\d*$/;
 
 /** 配置读取失败时抛出，消息里带上出问题的路径，方便定位。 */
 export class ConfigError extends Error {
@@ -55,17 +64,20 @@ export function mergeRawConfigs(
 	if (!projectRaw) return globalRaw;
 
 	const merged: Record<string, unknown> = { ...globalRaw, ...projectRaw };
-	for (const key of ["roleModels", "roleThinking"] as const) {
+	for (const key of ["roleModels", "roleThinking", "managerModels", "managerThinking"] as const) {
 		const baseMap = isRecord(globalRaw[key]) ? globalRaw[key] : undefined;
 		const overMap = isRecord(projectRaw[key]) ? projectRaw[key] : undefined;
 		if (!baseMap && !overMap) continue;
+		const isModelMap = key === "roleModels" || key === "managerModels";
+		const isLevelMap = key === "managerModels" || key === "managerThinking";
 		const combined: Record<string, unknown> = { ...(baseMap ?? {}) };
 		if (overMap) {
-			for (const [role, value] of Object.entries(overMap)) {
+			for (const [entryKey, value] of Object.entries(overMap)) {
+				if (isLevelMap && !MANAGER_LEVEL_RE.test(entryKey)) continue;
 				if (value === null || (typeof value === "string" && !value.trim())) {
-					delete combined[role];
-				} else if (key === "roleModels" ? typeof value === "string" : isThinkingLevel(value)) {
-					combined[role] = value;
+					delete combined[entryKey];
+				} else if (isModelMap ? typeof value === "string" : isThinkingLevel(value)) {
+					combined[entryKey] = value;
 				}
 				// 其它非法类型/枚举不覆盖：保留 combined 里上一层的有效值（没有就保持缺失）。
 			}
@@ -151,6 +163,26 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		return Object.keys(out).length > 0 ? out : undefined;
 	};
 
+	const pickManagerModels = (): Record<string, string> | undefined => {
+		if (!isRecord(raw.managerModels)) return base.managerModels ? { ...base.managerModels } : undefined;
+		const out: Record<string, string> = {};
+		for (const [level, value] of Object.entries(raw.managerModels)) {
+			if (!MANAGER_LEVEL_RE.test(level)) continue;
+			if (typeof value === "string" && value.trim()) out[level] = value.trim();
+		}
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
+	const pickManagerThinking = (): Record<string, ThinkingLevel> | undefined => {
+		if (!isRecord(raw.managerThinking)) return base.managerThinking ? { ...base.managerThinking } : undefined;
+		const out: Record<string, ThinkingLevel> = {};
+		for (const [level, value] of Object.entries(raw.managerThinking)) {
+			if (!MANAGER_LEVEL_RE.test(level)) continue;
+			if (isThinkingLevel(value)) out[level] = value;
+		}
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
 	const pickView = (): StewardConfig["view"] => {
 		const rawView = isRecord(raw.view) ? raw.view : undefined;
 		if (!rawView) return base.view ? { ...base.view } : undefined;
@@ -186,13 +218,17 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 
 	const roleModels = pickRoleModels();
 	const roleThinking = pickRoleThinking();
+	const managerModels = pickManagerModels();
+	const managerThinking = pickManagerThinking();
 	const view = pickView();
 	const memberCompaction = pickMemberCompaction();
 
 	return {
+		language: raw.language === "zh" || raw.language === "en" ? raw.language : base.language,
 		rackSize: pickNumber("rackSize", 1, true),
 		maxTeamSize: pickNumber("maxTeamSize", 1, true),
 		maxDepartmentDepth: pickNumber("maxDepartmentDepth", 1, true),
+		hireApprovalMinSize: pickNumber("hireApprovalMinSize", 1, true),
 		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
 		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
@@ -208,6 +244,8 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		memberCompaction,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
+		...(managerModels ? { managerModels } : {}),
+		...(managerThinking ? { managerThinking } : {}),
 		...(view ? { view } : {}),
 	};
 }
@@ -301,6 +339,7 @@ export type ConfigScope = "project" | "global" | "team";
 
 /** 面向 `/steward settings` 与热更新的局部配置补丁（`null` 表示显式清除覆盖）。 */
 export interface ConfigPatch {
+	language?: StewardLanguage;
 	bossDelivery?: BossDelivery;
 	codemode?: boolean;
 	readonlySandbox?: boolean;
@@ -308,6 +347,7 @@ export interface ConfigPatch {
 	rackSize?: number;
 	maxTeamSize?: number;
 	maxDepartmentDepth?: number;
+	hireApprovalMinSize?: number;
 	growthApprovalThreshold?: number;
 	stallTimeoutMs?: number;
 	taskTimeoutMs?: number;
@@ -323,6 +363,8 @@ export interface ConfigPatch {
 	};
 	roleModels?: Partial<Record<MemberRole, string | null>>;
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel | null>>;
+	managerModels?: Record<string, string | null>;
+	managerThinking?: Record<string, ThinkingLevel | null>;
 }
 
 /** 当前团队是否独立于默认项目配置（命名团队时才展示/启用 `team` 写入层）。 */
@@ -364,6 +406,7 @@ export function patchConfigFile(
 	const clearWithNull = options?.clearWithNull === true;
 
 	const scalarKeys = [
+		"language",
 		"bossDelivery",
 		"codemode",
 		"readonlySandbox",
@@ -371,6 +414,7 @@ export function patchConfigFile(
 		"rackSize",
 		"maxTeamSize",
 		"maxDepartmentDepth",
+		"hireApprovalMinSize",
 		"growthApprovalThreshold",
 		"stallTimeoutMs",
 		"taskTimeoutMs",
@@ -412,6 +456,23 @@ export function patchConfigFile(
 				else delete prevMap[role];
 			} else if (typeof value === "string") {
 				prevMap[role] = value;
+			}
+		}
+		if (Object.keys(prevMap).length === 0) delete next[mapKey];
+		else next[mapKey] = prevMap;
+	}
+
+	for (const mapKey of ["managerModels", "managerThinking"] as const) {
+		const mapPatch = patch[mapKey];
+		if (!mapPatch) continue;
+		const prevMap = isRecord(existing[mapKey]) ? { ...existing[mapKey] } : {};
+		for (const [level, value] of Object.entries(mapPatch)) {
+			if (!MANAGER_LEVEL_RE.test(level)) continue;
+			if (value === null || value === "") {
+				if (clearWithNull) prevMap[level] = null;
+				else delete prevMap[level];
+			} else if (typeof value === "string") {
+				prevMap[level] = value;
 			}
 		}
 		if (Object.keys(prevMap).length === 0) delete next[mapKey];

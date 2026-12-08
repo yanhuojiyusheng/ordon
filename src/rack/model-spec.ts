@@ -104,19 +104,113 @@ export function resolveConfiguredModel<T extends ModelLike>(
 	};
 }
 
+/** 模型层级继承所需的最小团队结构（不依赖 `team/types`，保持 `rack` 直跑链纯函数化）。 */
+export interface ModelResolutionTeamLike {
+	departments: readonly { name: string; manager: string; parent?: string }[];
+	members: Readonly<
+		Record<
+			string,
+			{ name: string; role: string; department: string; model?: string; thinkingLevel?: ThinkingLevel }
+		>
+	>;
+}
+
+/** 从指定部门沿 `parent` 向上构建 `[L1, L2, ..., current]` 链（含环保护）。 */
+function departmentChainOf(
+	department: string | undefined,
+	team: ModelResolutionTeamLike | undefined,
+): Array<{ name: string; manager: string; parent?: string }> {
+	const clean = department?.trim();
+	if (!clean || !team) return [];
+	const byName = new Map(team.departments.map((d) => [d.name, d] as const));
+	const reversed: Array<{ name: string; manager: string; parent?: string }> = [];
+	const seen = new Set<string>();
+	let cursor: string | undefined = clean;
+	while (cursor && !seen.has(cursor)) {
+		seen.add(cursor);
+		const dept = byName.get(cursor);
+		if (!dept) break;
+		reversed.push(dept);
+		cursor = dept.parent?.trim() || undefined;
+	}
+	return reversed.reverse();
+}
+
 /**
- * 按「成员单人覆盖 > 角色配置（项目覆盖全局）> boss 当前模型 > Pi 默认」计算应传给 rack 的配置。
+ * 按「成员单人覆盖 > 本级/角色配置（部长按部门深度 L1..Ln 逐级继承直属上级）> boss 当前模型 > Pi 默认」计算应传给 rack 的配置。
  *
- * 思考强度同样遵循单人 > 角色配置；仅当成员未单独指定模型（即跟随 boss 模型）时，
- * 才在未配思考强度的情况下顺带继承 boss 当前思考强度，避免覆盖 `roleModels` 里的 `:thinking` 后缀。
+ * 部长层级继承规则：
+ * - L1 部长：`member.model` > `managerModels["1"]` > 兼容旧 `roleModels.manager` > `boss`
+ * - L2+ 部长：`member.model` > `managerModels[d]` > 上级在任部长单人覆盖 > `managerModels[d-1]` > … > L1 > `boss`
+ * - 思考强度沿同链继承；仅当全链均未配置模型（跟随 boss）且未配置思考强度时才继承 boss 当前思考强度，避免覆盖 `:thinking` 后缀。
  */
 export function resolveMemberModelConfig(
-	member: { role: string; model?: string; thinkingLevel?: ThinkingLevel },
-	config: { roleModels?: Partial<Record<string, string>>; roleThinking?: Partial<Record<string, ThinkingLevel>> },
+	member: { name?: string; role: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel },
+	config: {
+		roleModels?: Partial<Record<string, string>>;
+		roleThinking?: Partial<Record<string, ThinkingLevel>>;
+		managerModels?: Readonly<Record<string, string>>;
+		managerThinking?: Readonly<Record<string, ThinkingLevel>>;
+	},
 	bossDefault?: { model?: string; thinkingLevel?: ThinkingLevel },
+	team?: ModelResolutionTeamLike,
 ): { model?: string; thinkingLevel?: ThinkingLevel } {
-	const configuredModel = member.model?.trim() || config.roleModels?.[member.role]?.trim() || undefined;
 	const bossModel = bossDefault?.model?.trim() || undefined;
+	if (member.role === "manager") {
+		const chain = departmentChainOf(member.department, team);
+		const depth = chain.length > 0 ? chain.length : 1;
+		const levelModel = (level: number): string | undefined =>
+			config.managerModels?.[String(level)]?.trim() ||
+			(level === 1 ? config.roleModels?.manager?.trim() : undefined) ||
+			undefined;
+		const levelThinking = (level: number): ThinkingLevel | undefined =>
+			config.managerThinking?.[String(level)] ?? (level === 1 ? config.roleThinking?.manager : undefined);
+
+		let configuredModel = member.model?.trim() || levelModel(depth);
+		if (!configuredModel) {
+			for (let idx = chain.length - 2; idx >= 0; idx -= 1) {
+				const anc = chain[idx];
+				if (!anc) continue;
+				const sup = anc.manager ? team?.members[anc.manager] : undefined;
+				if (sup && sup.department === anc.name && sup.name !== member.name && sup.model?.trim()) {
+					configuredModel = sup.model.trim();
+					break;
+				}
+				const ancLevelModel = levelModel(idx + 1);
+				if (ancLevelModel) {
+					configuredModel = ancLevelModel;
+					break;
+				}
+			}
+		}
+
+		let configuredThinking = member.thinkingLevel ?? levelThinking(depth);
+		if (!configuredThinking) {
+			for (let idx = chain.length - 2; idx >= 0; idx -= 1) {
+				const anc = chain[idx];
+				if (!anc) continue;
+				const sup = anc.manager ? team?.members[anc.manager] : undefined;
+				if (sup && sup.department === anc.name && sup.name !== member.name && sup.thinkingLevel) {
+					configuredThinking = sup.thinkingLevel;
+					break;
+				}
+				const ancLevelThinking = levelThinking(idx + 1);
+				if (ancLevelThinking) {
+					configuredThinking = ancLevelThinking;
+					break;
+				}
+			}
+		}
+
+		const model = configuredModel ?? bossModel;
+		const thinkingLevel = configuredThinking ?? (!configuredModel ? bossDefault?.thinkingLevel : undefined);
+		return {
+			...(model ? { model } : {}),
+			...(thinkingLevel ? { thinkingLevel } : {}),
+		};
+	}
+
+	const configuredModel = member.model?.trim() || config.roleModels?.[member.role]?.trim() || undefined;
 	const model = configuredModel ?? bossModel;
 	const configuredThinking = member.thinkingLevel ?? config.roleThinking?.[member.role];
 	const thinkingLevel = configuredThinking ?? (!configuredModel ? bossDefault?.thinkingLevel : undefined);

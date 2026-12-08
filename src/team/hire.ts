@@ -93,8 +93,13 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		return { allowed: true, needsApproval: true, smallQuota: false, reason: `batch ${batch}: first hire: team is empty` };
 	}
 
-	if (next < HIRE_APPROVAL_MIN_SIZE) {
-		return { allowed: true, needsApproval: false, smallQuota: true, reason: `small team: ${current}→${next} (< ${HIRE_APPROVAL_MIN_SIZE})` };
+	const approvalMinSize =
+		typeof config.hireApprovalMinSize === "number" && Number.isFinite(config.hireApprovalMinSize) && config.hireApprovalMinSize >= 1
+			? Math.floor(config.hireApprovalMinSize)
+			: HIRE_APPROVAL_MIN_SIZE;
+
+	if (next < approvalMinSize) {
+		return { allowed: true, needsApproval: false, smallQuota: true, reason: `small team: ${current}→${next} (< ${approvalMinSize})` };
 	}
 
 	const growth = batch / current;

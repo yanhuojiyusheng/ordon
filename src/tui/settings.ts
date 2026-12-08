@@ -1,8 +1,9 @@
 /**
  * `/steward settings`（别名 `setting`）交互式配置面板与 CLI 快速读写辅助。
  *
- * 视觉与交互完全对齐 Pi 原生 `/settings`（`SettingsList` + 模糊搜索 + 子菜单 + 顶底动态边框），
- * 每项修改即时原子落盘并触发运行时热生效（不打断在途任务、无需重启会话）。
+ * - 默认英文界面（`language: "en"`），内置 `language` 切换项并完整保留中文文案（`"zh"`），切换即时热生效；
+ * - 所有数值项支持 `←`/`→` 方向键直接步进调整，按 `Enter` 弹出纯数字输入框（仅接受 `0-9`）；
+ * - 按部门嵌套深度（`1..maxDepartmentDepth`）支持逐级配置部长模型与思考强度，未配层级默认继承直属上级。
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -11,48 +12,41 @@ import {
 	Container,
 	fuzzyFilter,
 	getKeybindings,
+	getSelectPageIndex,
 	Input,
+	Key,
+	matchesKey,
 	type SelectItem,
 	SelectList,
 	type SelectListTheme,
 	type SettingItem,
-	SettingsList,
 	type SettingsListTheme,
 	Spacer,
 	Text,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { ConfigPatch, ConfigScope } from "../project/config.js";
+import { THINKING_LEVELS } from "../rack/model-spec.js";
 import {
 	isThinkingLevel,
 	type BossDelivery,
 	type MemberRole,
 	type StewardConfig,
+	type StewardLanguage,
 	type ThinkingLevel,
 } from "../team/types.js";
 import { withDialogGuard } from "./dialog.js";
 
 const ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
-const ROLE_LABELS: Record<MemberRole, string> = {
-	manager: "部长 (manager)",
-	worker: "执行者 (worker)",
-	reviewer: "审查者 (reviewer)",
-	planner: "规划者 (planner)",
-};
-
-const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
-const FOLLOW_BOSS_LABEL = "跟随 boss";
+const NON_MANAGER_ROLES: readonly Exclude<MemberRole, "manager">[] = ["worker", "reviewer", "planner"];
 const CLEAR_VALUE = "__clear__";
-
-const RATIO_PRESETS = [0.5, 0.6, 0.7, 0.8, 0.9, 0] as const;
-const MAX_TOKENS_PRESETS = [0, 80_000, 100_000, 120_000, 140_000, 160_000, 200_000, 300_000] as const;
-const CLONE_LIMIT_PRESETS = [20_000, 30_000, 50_000, 80_000, 100_000, 150_000] as const;
-const TEAM_SIZE_PRESETS = [10, 15, 20, 30, 50, 100] as const;
-const DEPT_DEPTH_PRESETS = [1, 2, 3, 4] as const;
-const GROWTH_PRESETS = [0, 0.2, 0.3, 0.5, 1] as const;
-const RACK_SIZE_PRESETS = [2, 4, 6, 8, 12] as const;
-const STALL_TIMEOUT_PRESETS = [60_000, 120_000, 180_000, 300_000, 600_000] as const;
-const TASK_TIMEOUT_PRESETS = [0, 5 * 60_000, 10 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
-const MAX_DURATION_PRESETS = [0, 15 * 60_000, 30 * 60_000, 60 * 60_000, 120 * 60_000, 240 * 60_000] as const;
+const LEVEL_KEY_RE = /^[1-9]\d*$/;
+const BRACKETED_PASTE_START = "\x1b[200~";
+const BRACKETED_PASTE_END = "\x1b[201~";
 
 export interface SettingsThemeLike {
 	fg?(color: string, text: string): string;
@@ -74,9 +68,65 @@ export interface StewardSettingsBridge {
 	getConfig(): StewardConfig;
 	getAvailableScopes(): readonly ConfigScope[];
 	getInitialScope(): ConfigScope;
-	describeScope(scope: ConfigScope): string;
+	describeScope(scope: ConfigScope, lang?: StewardLanguage): string;
 	getAvailableModels(): readonly AvailableModelOption[];
 	applyPatch(patch: ConfigPatch, scope: ConfigScope): SettingsApplyResult;
+}
+
+interface BilingualText {
+	en: string;
+	zh: string;
+}
+
+function t(lang: StewardLanguage, text: BilingualText): string {
+	return lang === "zh" ? text.zh : text.en;
+}
+
+const ROLE_LABELS: Record<MemberRole, BilingualText> = {
+	manager: { en: "Manager", zh: "部长 (manager)" },
+	worker: { en: "Worker", zh: "执行者 (worker)" },
+	reviewer: { en: "Reviewer", zh: "审查者 (reviewer)" },
+	planner: { en: "Planner", zh: "规划者 (planner)" },
+};
+
+function languageDisplayLabel(lang: StewardLanguage): string {
+	return lang === "zh" ? "zh (中文)" : "en (English)";
+}
+
+function parseLanguageDisplay(label: string): StewardLanguage {
+	return label.trim().toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+
+function followBossLabel(lang: StewardLanguage): string {
+	return lang === "zh" ? "跟随 boss" : "Follow Boss";
+}
+
+function followLeaderLabel(level: number, lang: StewardLanguage): string {
+	if (level <= 1) return followBossLabel(lang);
+	return lang === "zh" ? `继承 L${level - 1} 部长` : `Follow L${level - 1}`;
+}
+
+function managerLevelLabel(level: number, totalDepth: number, lang: StewardLanguage): string {
+	if (lang === "zh") {
+		if (totalDepth <= 1) return "部长 (manager)";
+		return level === 1 ? "一级部长 (L1)" : `${level} 级部长 (L${level})`;
+	}
+	if (totalDepth <= 1) return "Manager (L1)";
+	return level === 1 ? "Manager L1 (Dept Lead)" : `Manager L${level} (Sub-dept Lead)`;
+}
+
+export function scopeShortLabel(scope: ConfigScope, lang: StewardLanguage): string {
+	if (lang === "zh") {
+		return scope === "global" ? "全局" : scope === "team" ? "当前团队" : "项目";
+	}
+	return scope === "global" ? "Global" : scope === "team" ? "Team" : "Project";
+}
+
+function scopeDisplayLabel(scope: ConfigScope, lang: StewardLanguage): string {
+	if (lang === "zh") {
+		return scope === "global" ? "全局 (~/.pi/steward)" : scope === "team" ? "当前团队" : "项目 (.pi/steward)";
+	}
+	return scope === "global" ? "Global (~/.pi/steward)" : scope === "team" ? "Current Team" : "Project (.pi/steward)";
 }
 
 function paint(theme: SettingsThemeLike | undefined, color: string, text: string, bold = false): string {
@@ -126,15 +176,20 @@ class BorderLine implements Component {
 	}
 }
 
-function formatRatio(ratio: number): string {
-	return ratio <= 0 ? "关闭 (Pi 默认)" : `${Math.round(ratio * 100)}%`;
+function offPiDefaultLabel(lang: StewardLanguage): string {
+	return lang === "zh" ? "关闭 (Pi 默认)" : "Off (Pi default)";
 }
 
-function parseRatioLabel(label: string): number {
-	if (label.startsWith("关闭")) return 0;
-	const match = /^(\d+(?:\.\d+)?)%$/.exec(label.trim());
-	if (!match) return 0.7;
-	return Number(match[1]) / 100;
+function unlimitedLabel(lang: StewardLanguage): string {
+	return lang === "zh" ? "不限" : "Unlimited";
+}
+
+function offLabel(lang: StewardLanguage): string {
+	return lang === "zh" ? "关闭" : "Off";
+}
+
+function formatRatio(ratio: number, lang: StewardLanguage): string {
+	return ratio <= 0 ? offPiDefaultLabel(lang) : `${Math.round(ratio * 100)}%`;
 }
 
 function formatTokenCount(tokens: number | undefined, zeroLabel: string): string {
@@ -145,21 +200,18 @@ function formatTokenCount(tokens: number | undefined, zeroLabel: string): string
 
 function parseTokenLabel(label: string): number {
 	const trimmed = label.trim().toLowerCase();
-	if (trimmed === "不限" || trimmed === "关闭" || trimmed === "none" || trimmed === "off" || trimmed === "0") return 0;
+	if (trimmed === "不限" || trimmed === "关闭" || trimmed === "unlimited" || trimmed === "none" || trimmed === "off" || trimmed === "0") {
+		return 0;
+	}
 	const kMatch = /^(\d+(?:\.\d+)?)k$/.exec(trimmed);
 	if (kMatch) return Math.round(Number(kMatch[1]) * 1_000);
 	const num = Number(trimmed);
 	return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
 }
 
-function formatGrowthRatio(ratio: number): string {
-	if (ratio <= 0) return "0% (全审)";
+function formatGrowthRatio(ratio: number, lang: StewardLanguage): string {
+	if (ratio <= 0) return lang === "zh" ? "0% (全审)" : "0% (Always)";
 	return `${Math.round(ratio * 100)}%`;
-}
-
-function parseGrowthLabel(label: string): number {
-	const match = /^(\d+(?:\.\d+)?)%/.exec(label.trim());
-	return match ? Number(match[1]) / 100 : 0.3;
 }
 
 function formatDurationMs(ms: number, zeroLabel: string): string {
@@ -171,7 +223,9 @@ function formatDurationMs(ms: number, zeroLabel: string): string {
 
 function parseDurationLabel(label: string): number {
 	const trimmed = label.trim().toLowerCase();
-	if (trimmed === "关闭" || trimmed === "不限" || trimmed === "off" || trimmed === "none" || trimmed === "0") return 0;
+	if (trimmed === "关闭" || trimmed === "不限" || trimmed === "unlimited" || trimmed === "off" || trimmed === "none" || trimmed === "0") {
+		return 0;
+	}
 	const mMatch = /^(\d+(?:\.\d+)?)m$/.exec(trimmed);
 	if (mMatch) return Math.round(Number(mMatch[1]) * 60_000);
 	const sMatch = /^(\d+(?:\.\d+)?)s$/.exec(trimmed);
@@ -182,20 +236,708 @@ function parseDurationLabel(label: string): number {
 	return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
 }
 
-function withCurrentOption(presets: readonly string[], current: string): string[] {
-	return presets.includes(current) ? [...presets] : [current, ...presets];
+/** 读取指定部门层级的显式部长模型（L1 兼容旧 `roleModels.manager`）。 */
+function configuredManagerModelForLevel(cfg: StewardConfig, level: number): string | undefined {
+	const explicit = cfg.managerModels?.[String(level)]?.trim();
+	if (explicit) return explicit;
+	if (level === 1) return cfg.roleModels?.manager?.trim() || undefined;
+	return undefined;
 }
 
-function scopeDisplayLabel(scope: ConfigScope): string {
-	return scope === "global" ? "全局 (~/.pi/steward)" : scope === "team" ? "当前团队" : "项目 (.pi/steward)";
+/** 读取指定部门层级的显式部长思考强度（L1 兼容旧 `roleThinking.manager`）。 */
+function configuredManagerThinkingForLevel(cfg: StewardConfig, level: number): ThinkingLevel | undefined {
+	const explicit = cfg.managerThinking?.[String(level)];
+	if (explicit) return explicit;
+	if (level === 1) return cfg.roleThinking?.manager;
+	return undefined;
 }
 
-function summarizeRoleMap(map: Partial<Record<MemberRole, string>> | undefined): string {
-	if (!map) return "全部跟随 boss";
-	const entries = ROLES.filter((role) => Boolean(map[role]));
-	if (entries.length === 0) return "全部跟随 boss";
-	if (entries.length <= 2) return entries.map((r) => `${r}=${map[r]}`).join(", ");
-	return `已配 ${entries.length} 个角色`;
+function summarizeModelOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
+	const pairs: string[] = [];
+	const depth = Math.max(1, cfg.maxDepartmentDepth);
+	const seenLevels = new Set<number>();
+	for (let level = 1; level <= depth; level += 1) {
+		const spec = configuredManagerModelForLevel(cfg, level);
+		if (spec) {
+			pairs.push(`L${level}=${spec}`);
+			seenLevels.add(level);
+		}
+	}
+	for (const [k, v] of Object.entries(cfg.managerModels ?? {})) {
+		const level = Number(k);
+		if (LEVEL_KEY_RE.test(k) && v && !seenLevels.has(level)) {
+			pairs.push(`L${level}=${v}`);
+		}
+	}
+	for (const role of NON_MANAGER_ROLES) {
+		const spec = cfg.roleModels?.[role];
+		if (spec) pairs.push(`${role}=${spec}`);
+	}
+	if (pairs.length === 0) return lang === "zh" ? "全部默认继承" : "All follow leader/Boss";
+	if (pairs.length <= 2) return pairs.join(", ");
+	return lang === "zh" ? `已配 ${pairs.length} 项` : `${pairs.length} configured`;
+}
+
+function summarizeThinkingOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
+	const pairs: string[] = [];
+	const depth = Math.max(1, cfg.maxDepartmentDepth);
+	const seenLevels = new Set<number>();
+	for (let level = 1; level <= depth; level += 1) {
+		const lv = configuredManagerThinkingForLevel(cfg, level);
+		if (lv) {
+			pairs.push(`L${level}=${lv}`);
+			seenLevels.add(level);
+		}
+	}
+	for (const [k, v] of Object.entries(cfg.managerThinking ?? {})) {
+		const level = Number(k);
+		if (LEVEL_KEY_RE.test(k) && v && !seenLevels.has(level)) {
+			pairs.push(`L${level}=${v}`);
+		}
+	}
+	for (const role of NON_MANAGER_ROLES) {
+		const lv = cfg.roleThinking?.[role];
+		if (lv) pairs.push(`${role}=${lv}`);
+	}
+	if (pairs.length === 0) return lang === "zh" ? "全部默认继承" : "All follow leader/Boss";
+	if (pairs.length <= 2) return pairs.join(", ");
+	return lang === "zh" ? `已配 ${pairs.length} 项` : `${pairs.length} configured`;
+}
+
+interface NumericSettingSpec {
+	id: string;
+	title: BilingualText;
+	description: BilingualText;
+	min: number;
+	max: number;
+	step: number;
+	allowZeroOff?: boolean;
+	zeroHint?: BilingualText;
+	unitName: BilingualText;
+	getDisplayInt: (cfg: StewardConfig) => number;
+	formatDisplay: (cfg: StewardConfig, lang: StewardLanguage) => string;
+	toPatch: (intVal: number) => ConfigPatch;
+}
+
+const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
+	{
+		id: "memberCompaction.triggerRatio",
+		title: { en: "Member Compaction Trigger Ratio (%)", zh: "员工原生压缩触发比例 (%)" },
+		description: {
+			en: "Auto-compaction threshold as % of model context window (default 70%; 0 = Off / Pi default)",
+			zh: "Pi 原生自动压缩触发上限（占当前模型上下文窗口百分比；默认 70%，0 = 关闭并沿用 Pi 默认）",
+		},
+		min: 10,
+		max: 99,
+		step: 5,
+		allowZeroOff: true,
+		zeroHint: { en: "0 = Off (Pi default)", zh: "0 = 关闭 (Pi 默认)" },
+		unitName: { en: "%", zh: "%" },
+		getDisplayInt: (cfg) => (cfg.memberCompaction.triggerRatio <= 0 ? 0 : Math.round(cfg.memberCompaction.triggerRatio * 100)),
+		formatDisplay: (cfg, lang) => formatRatio(cfg.memberCompaction.triggerRatio, lang),
+		toPatch: (n) => ({ memberCompaction: { triggerRatio: n === 0 ? 0 : n / 100 } }),
+	},
+	{
+		id: "memberCompaction.maxTokens",
+		title: { en: "Member Compaction Max Tokens (k)", zh: "员工原生压缩 Token 硬顶 (k)" },
+		description: {
+			en: "Optional absolute token ceiling in thousands (k) for large-window models; tighter of ratio & ceiling applies (0 = Unlimited)",
+			zh: "可选的绝对 token 上限（单位 k，适合 1M 大窗口模型防 70% 过高；与比例上限取更紧者，0 = 不限）",
+		},
+		min: 10,
+		max: 2_000,
+		step: 10,
+		allowZeroOff: true,
+		zeroHint: { en: "0 = Unlimited", zh: "0 = 不限" },
+		unitName: { en: "k tokens", zh: "k tokens" },
+		getDisplayInt: (cfg) => (cfg.memberCompaction.maxTokens ? Math.max(10, Math.round(cfg.memberCompaction.maxTokens / 1_000)) : 0),
+		formatDisplay: (cfg, lang) => formatTokenCount(cfg.memberCompaction.maxTokens, unlimitedLabel(lang)),
+		toPatch: (n) => ({ memberCompaction: { maxTokens: n === 0 ? null : n * 1_000 } }),
+	},
+	{
+		id: "cloneInlineTokenLimit",
+		title: { en: "Clone / Role-Switch Distill Limit (k)", zh: "克隆/换角蒸馏阈值 (k)" },
+		description: {
+			en: "Inline token limit in thousands (k) before cloneFrom / role-switch knowledge is summarized via Pi",
+			zh: "cloneFrom 与跨角色切换提取知识的直通 token 上限（单位 k），超出后自动经 Pi 摘要压缩",
+		},
+		min: 1,
+		max: 1_000,
+		step: 10,
+		unitName: { en: "k tokens", zh: "k tokens" },
+		getDisplayInt: (cfg) => Math.max(1, Math.round(cfg.cloneInlineTokenLimit / 1_000)),
+		formatDisplay: (cfg) => formatTokenCount(cfg.cloneInlineTokenLimit, "50k"),
+		toPatch: (n) => ({ cloneInlineTokenLimit: n * 1_000 }),
+	},
+	{
+		id: "maxTeamSize",
+		title: { en: "Max Team Size", zh: "团队人数硬上限" },
+		description: {
+			en: "Hard cap on active team members; hire requests exceeding this cap are rejected outright",
+			zh: "团队在岗总人数上限，超限的 hire 申请会整批拒绝",
+		},
+		min: 1,
+		max: 500,
+		step: 5,
+		unitName: { en: "members", zh: "人" },
+		getDisplayInt: (cfg) => cfg.maxTeamSize,
+		formatDisplay: (cfg) => String(cfg.maxTeamSize),
+		toPatch: (n) => ({ maxTeamSize: n }),
+	},
+	{
+		id: "maxDepartmentDepth",
+		title: { en: "Max Department Depth", zh: "最大嵌套部门层级" },
+		description: {
+			en: "Allowed department nesting depth (default 2: Boss → L1 Dept → L2 Sub-dept → Staff, i.e. 3 tiers with 2 manager levels)",
+			zh: "允许的部门嵌套深度（默认 2：boss → 一级部门 → 二级子部门 → 员工，共 3 层架构、2 级部长）",
+		},
+		min: 1,
+		max: 6,
+		step: 1,
+		unitName: { en: "levels", zh: "级" },
+		getDisplayInt: (cfg) => cfg.maxDepartmentDepth,
+		formatDisplay: (cfg) => String(cfg.maxDepartmentDepth),
+		toPatch: (n) => ({ maxDepartmentDepth: n }),
+	},
+	{
+		id: "hireApprovalMinSize",
+		title: { en: "Hire Approval Min Team Size", zh: "扩编审批起始人数" },
+		description: {
+			en: "Minimum resulting team size where expansion batches require growth approval (default 10; smaller teams auto-approve after first batch)",
+			zh: "已有团队扩编后达到该人数起启用增幅审批（默认 10；低于该人数时直接免审入册，首个空团队建队仍必审）",
+		},
+		min: 1,
+		max: 500,
+		step: 1,
+		unitName: { en: "members", zh: "人" },
+		getDisplayInt: (cfg) => cfg.hireApprovalMinSize,
+		formatDisplay: (cfg) => String(cfg.hireApprovalMinSize),
+		toPatch: (n) => ({ hireApprovalMinSize: n }),
+	},
+	{
+		id: "growthApprovalThreshold",
+		title: { en: "Expansion Approval Ratio (%)", zh: "扩编审批增幅比例 (%)" },
+		description: {
+			en: "Once team reaches approval min size, a batch ≥ ceil(current × ratio) triggers approval (0% = approve every expansion)",
+			zh: "团队达到审批起始人数后，单批增员达现有规模该比例（向上取整）时弹出雇佣审批；0% 表示每次都审",
+		},
+		min: 0,
+		max: 100,
+		step: 5,
+		unitName: { en: "%", zh: "%" },
+		getDisplayInt: (cfg) => Math.round(cfg.growthApprovalThreshold * 100),
+		formatDisplay: (cfg, lang) => formatGrowthRatio(cfg.growthApprovalThreshold, lang),
+		toPatch: (n) => ({ growthApprovalThreshold: n / 100 }),
+	},
+	{
+		id: "rackSize",
+		title: { en: "Rack Process Capacity", zh: "单 Rack 进程容量" },
+		description: {
+			en: "Max member sessions hosted per rack child process (new assignments apply immediately)",
+			zh: "每个 rack 子进程托管的最大成员会话数（新分配成员立即按新容量生效）",
+		},
+		min: 1,
+		max: 32,
+		step: 1,
+		unitName: { en: "sessions", zh: "会话" },
+		getDisplayInt: (cfg) => cfg.rackSize,
+		formatDisplay: (cfg) => String(cfg.rackSize),
+		toPatch: (n) => ({ rackSize: n }),
+	},
+	{
+		id: "stallTimeoutMs",
+		title: { en: "Stall Alert Silence Timeout (s)", zh: "卡死告警静默超时 (s)" },
+		description: {
+			en: "Mark a member stuck and wake their superior after this many seconds with no active tool or events",
+			zh: "成员无活跃工具且连续静默超过该秒数标记为 stuck 并唤醒上级",
+		},
+		min: 1,
+		max: 3_600,
+		step: 30,
+		unitName: { en: "seconds", zh: "秒" },
+		getDisplayInt: (cfg) => Math.max(1, Math.round(cfg.stallTimeoutMs / 1_000)),
+		formatDisplay: (cfg) => formatDurationMs(cfg.stallTimeoutMs, "120s"),
+		toPatch: (n) => ({ stallTimeoutMs: n * 1_000 }),
+	},
+	{
+		id: "taskTimeoutMs",
+		title: { en: "Task Inactivity Timeout (m)", zh: "任务无活动续期超时 (m)" },
+		description: {
+			en: "Abort and fail a task after this many minutes with zero new events (0 = Off)",
+			zh: "连续无任何新事件超过该分钟数自动中止任务并结算失败（0 = 关闭）",
+		},
+		min: 0,
+		max: 480,
+		step: 5,
+		unitName: { en: "minutes", zh: "分钟" },
+		getDisplayInt: (cfg) => (cfg.taskTimeoutMs <= 0 ? 0 : Math.max(1, Math.round(cfg.taskTimeoutMs / 60_000))),
+		formatDisplay: (cfg, lang) => formatDurationMs(cfg.taskTimeoutMs, offLabel(lang)),
+		toPatch: (n) => ({ taskTimeoutMs: n * 60_000 }),
+	},
+	{
+		id: "maxTaskDurationMs",
+		title: { en: "Max Active Task Duration (m)", zh: "单任务总时长硬上限 (m)" },
+		description: {
+			en: "Hard cap on cumulative active execution minutes per task (paused during wait; 0 = Unlimited)",
+			zh: "单任务累计活跃执行时间硬上限（分钟；waiting 暂停计时，0 = 不限）",
+		},
+		min: 0,
+		max: 1_440,
+		step: 15,
+		unitName: { en: "minutes", zh: "分钟" },
+		getDisplayInt: (cfg) => (cfg.maxTaskDurationMs <= 0 ? 0 : Math.max(1, Math.round(cfg.maxTaskDurationMs / 60_000))),
+		formatDisplay: (cfg, lang) => formatDurationMs(cfg.maxTaskDurationMs, unlimitedLabel(lang)),
+		toPatch: (n) => ({ maxTaskDurationMs: n * 60_000 }),
+	},
+];
+
+const NUMERIC_SPEC_BY_ID = new Map<string, NumericSettingSpec>(NUMERIC_SPECS.map((s) => [s.id, s] as const));
+
+function stepNumericValue(spec: NumericSettingSpec, current: number, delta: -1 | 1): number {
+	if (spec.allowZeroOff) {
+		if (delta > 0) {
+			if (current === 0) return spec.min;
+			return Math.min(spec.max, current + spec.step);
+		}
+		if (current <= 0) return 0;
+		if (current <= spec.min) return 0;
+		return Math.max(spec.min, current - spec.step);
+	}
+	return Math.max(spec.min, Math.min(spec.max, current + delta * spec.step));
+}
+
+function isNumericControlKey(data: string): boolean {
+	return (
+		data === "\x7f" ||
+		data === "\b" ||
+		data === "\x1b[D" ||
+		data === "\x1b[C" ||
+		data === "\x1b[3~" ||
+		data === "\x1b[H" ||
+		data === "\x1b[F" ||
+		matchesKey(data, Key.left) ||
+		matchesKey(data, Key.right) ||
+		matchesKey(data, Key.home) ||
+		matchesKey(data, Key.end) ||
+		matchesKey(data, Key.backspace) ||
+		matchesKey(data, Key.delete) ||
+		matchesKey(data, Key.ctrl("a")) ||
+		matchesKey(data, Key.ctrl("e")) ||
+		matchesKey(data, Key.ctrl("u")) ||
+		matchesKey(data, Key.ctrl("k")) ||
+		matchesKey(data, Key.ctrl("w"))
+	);
+}
+
+/** 纯数字输入子菜单：仅允许输入 0-9（支持退格与光标移动），回车校验范围并落盘。 */
+class NumericInputSubmenu extends Container {
+	private readonly input: Input;
+	private readonly errorText: Text;
+	private readonly spec: NumericSettingSpec;
+	private readonly lang: StewardLanguage;
+	private readonly theme: SettingsThemeLike | undefined;
+	private readonly onCommit: (value: number) => void;
+	private readonly onCancel: () => void;
+
+	constructor(
+		spec: NumericSettingSpec,
+		currentInt: number,
+		lang: StewardLanguage,
+		theme: SettingsThemeLike | undefined,
+		onCommit: (value: number) => void,
+		onCancel: () => void,
+	) {
+		super();
+		this.spec = spec;
+		this.lang = lang;
+		this.theme = theme;
+		this.onCommit = onCommit;
+		this.onCancel = onCancel;
+
+		const rangeLabel = spec.allowZeroOff
+			? lang === "zh"
+				? `范围：${spec.zeroHint?.zh ?? "0 = 关闭"} 或 ${spec.min}～${spec.max}（单位：${spec.unitName.zh}）`
+				: `Range: ${spec.zeroHint?.en ?? "0 = Off"} or ${spec.min}–${spec.max} (${spec.unitName.en})`
+			: lang === "zh"
+				? `范围：${spec.min}～${spec.max}（单位：${spec.unitName.zh}）`
+				: `Range: ${spec.min}–${spec.max} (${spec.unitName.en})`;
+
+		this.addChild(new Text(paint(theme, "accent", t(lang, spec.title), true), 0, 0));
+		this.addChild(new Text(paint(theme, "muted", t(lang, spec.description)), 0, 0));
+		this.addChild(new Text(paint(theme, "dim", rangeLabel), 0, 0));
+		this.addChild(new Spacer(1));
+
+		this.input = new Input();
+		for (const ch of String(Math.max(0, Math.floor(currentInt)))) {
+			this.input.handleInput(ch);
+		}
+		this.input.onSubmit = () => this.tryCommit();
+		this.addChild(this.input);
+
+		this.errorText = new Text("", 0, 0);
+		this.addChild(this.errorText);
+		this.addChild(
+			new Text(
+				paint(
+					theme,
+					"dim",
+					lang === "zh"
+						? "  仅限输入数字 0–9 · ←/→ 移动光标 · Enter 确认 · Esc 返回"
+						: "  Digits 0–9 only · ←/→ cursor · Enter confirm · Esc back",
+				),
+				0,
+				0,
+			),
+		);
+	}
+
+	private tryCommit(): void {
+		const raw = this.input.getValue().trim();
+		if (!raw || !/^\d+$/.test(raw)) {
+			this.errorText.setText(
+				paint(this.theme, "error", this.lang === "zh" ? "  请输入有效数字" : "  Please enter a valid number"),
+			);
+			return;
+		}
+		const num = Number.parseInt(raw, 10);
+		const valid = (this.spec.allowZeroOff && num === 0) || (num >= this.spec.min && num <= this.spec.max);
+		if (!valid) {
+			const msg = this.spec.allowZeroOff
+				? this.lang === "zh"
+					? `  数值超出范围：须为 0 或 ${this.spec.min}～${this.spec.max}`
+					: `  Out of range: must be 0 or ${this.spec.min}–${this.spec.max}`
+				: this.lang === "zh"
+					? `  数值超出范围：须在 ${this.spec.min}～${this.spec.max} 之间`
+					: `  Out of range: must be between ${this.spec.min} and ${this.spec.max}`;
+			this.errorText.setText(paint(this.theme, "error", msg));
+			return;
+		}
+		this.errorText.setText("");
+		this.onCommit(num);
+	}
+
+	handleInput(data: string): void {
+		const kb = getKeybindings();
+		if (data === "\r" || data === "\n" || kb.matches(data, "tui.select.confirm")) {
+			this.tryCommit();
+			return;
+		}
+		if (data === "\x1b" || kb.matches(data, "tui.select.cancel")) {
+			this.onCancel();
+			return;
+		}
+		if (isNumericControlKey(data)) {
+			this.input.handleInput(data);
+			return;
+		}
+		// 处理括号粘贴：剥离非数字字符，仅保留 0-9。
+		let payload = data;
+		if (payload.startsWith(BRACKETED_PASTE_START)) payload = payload.slice(BRACKETED_PASTE_START.length);
+		if (payload.endsWith(BRACKETED_PASTE_END)) payload = payload.slice(0, -BRACKETED_PASTE_END.length);
+		const digitsOnly = payload.replace(/\D+/g, "");
+		if (!digitsOnly) return;
+		this.errorText.setText("");
+		for (const ch of digitsOnly) {
+			this.input.handleInput(ch);
+		}
+	}
+}
+
+interface InteractiveSettingsListOptions {
+	enableSearch?: boolean;
+	hintText: () => string;
+	emptyLabel?: () => string;
+	noMatchLabel?: () => string;
+	onAdjust?: (id: string, delta: -1 | 1) => boolean;
+}
+
+/**
+ * 增强版 Pi 风格设置列表：在原生 `SettingsList` 视觉与交互基础上增加：
+ * - `←`/`→` 方向键直接步进数值或双向循环枚举值（搜索框为空时）；
+ * - 双语提示栏与动态整表刷新（切换语言时原地保留焦点）。
+ */
+class InteractiveSettingsList implements Component {
+	readonly capturesViewportInput = true;
+	private items: SettingItem[];
+	private filteredItems: SettingItem[];
+	private readonly maxVisible: number;
+	private readonly theme: SettingsListTheme;
+	private readonly onChange: (id: string, newValue: string) => void;
+	private readonly onCancel: () => void;
+	private readonly options: InteractiveSettingsListOptions;
+	private readonly searchEnabled: boolean;
+	private readonly searchInput?: Input;
+	private selectedIndex = 0;
+	private mousePressedIndex: number | undefined;
+	private submenuComponent: Component | null = null;
+	private submenuItemIndex: number | null = null;
+
+	constructor(
+		items: SettingItem[],
+		maxVisible: number,
+		theme: SettingsListTheme,
+		onChange: (id: string, newValue: string) => void,
+		onCancel: () => void,
+		options: InteractiveSettingsListOptions,
+	) {
+		this.items = items;
+		this.filteredItems = items;
+		this.maxVisible = maxVisible;
+		this.theme = theme;
+		this.onChange = onChange;
+		this.onCancel = onCancel;
+		this.options = options;
+		this.searchEnabled = options.enableSearch === true;
+		if (this.searchEnabled) {
+			this.searchInput = new Input();
+		}
+	}
+
+	updateValue(id: string, newValue: string): void {
+		const item = this.items.find((i) => i.id === id);
+		if (item) item.currentValue = newValue;
+	}
+
+	selectItem(id: string): void {
+		const display = this.getDisplayItems();
+		const idx = display.findIndex((i) => i.id === id);
+		if (idx !== -1) this.selectedIndex = idx;
+	}
+
+	replaceItems(nextItems: SettingItem[], preserveId?: string): void {
+		const activeId = preserveId ?? this.getDisplayItems()[this.selectedIndex]?.id;
+		this.items = nextItems;
+		const query = this.searchInput?.getValue() ?? "";
+		this.filteredItems = query
+			? fuzzyFilter(this.items, query, (item) => `${item.label} ${item.id} ${item.description ?? ""}`)
+			: this.items;
+		if (activeId) {
+			const nextIdx = this.filteredItems.findIndex((i) => i.id === activeId);
+			this.selectedIndex = nextIdx !== -1 ? nextIdx : Math.min(this.selectedIndex, Math.max(0, this.filteredItems.length - 1));
+		} else {
+			this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredItems.length - 1));
+		}
+	}
+
+	invalidate(): void {
+		this.submenuComponent?.invalidate();
+	}
+
+	render(width: number): string[] {
+		if (this.submenuComponent) {
+			return [...this.submenuComponent.render(width)];
+		}
+		return this.renderMainList(width);
+	}
+
+	private renderMainList(width: number): string[] {
+		const lines: string[] = [];
+		if (this.searchEnabled && this.searchInput) {
+			lines.push(...this.searchInput.render(width));
+			lines.push("");
+		}
+		if (this.items.length === 0) {
+			lines.push(this.theme.hint(this.options.emptyLabel?.() ?? "  No settings available"));
+			if (this.searchEnabled) this.addHintLine(lines, width);
+			return lines;
+		}
+		const displayItems = this.getDisplayItems();
+		if (displayItems.length === 0) {
+			lines.push(truncateToWidth(this.theme.hint(this.options.noMatchLabel?.() ?? "  No matching settings"), width));
+			this.addHintLine(lines, width);
+			return lines;
+		}
+
+		const { startIndex, endIndex } = this.getVisibleRange(displayItems);
+		const maxLabelWidth = Math.min(36, Math.max(...this.items.map((item) => visibleWidth(item.label))));
+
+		for (let i = startIndex; i < endIndex; i += 1) {
+			const item = displayItems[i];
+			if (!item) continue;
+			const isSelected = i === this.selectedIndex;
+			const prefix = isSelected ? this.theme.cursor : "  ";
+			const prefixWidth = visibleWidth(prefix);
+			const labelPadded = item.label + " ".repeat(Math.max(0, maxLabelWidth - visibleWidth(item.label)));
+			const labelText = this.theme.label(labelPadded, isSelected);
+			const separator = "  ";
+			const usedWidth = prefixWidth + maxLabelWidth + visibleWidth(separator);
+			const valueMaxWidth = Math.max(4, width - usedWidth - 2);
+			const valueText = this.theme.value(truncateToWidth(item.currentValue, valueMaxWidth, ""), isSelected);
+			lines.push(truncateToWidth(prefix + labelText + separator + valueText, width));
+		}
+
+		if (startIndex > 0 || endIndex < displayItems.length) {
+			const scrollText = `  (${this.selectedIndex + 1}/${displayItems.length})`;
+			lines.push(this.theme.hint(truncateToWidth(scrollText, width - 2, "")));
+		}
+
+		const selectedItem = displayItems[this.selectedIndex];
+		if (selectedItem?.description) {
+			lines.push("");
+			const wrappedDesc = wrapTextWithAnsi(selectedItem.description, Math.max(10, width - 4));
+			for (const line of wrappedDesc) {
+				lines.push(this.theme.description(`  ${line}`));
+			}
+		}
+
+		this.addHintLine(lines, width);
+		return lines;
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.submenuComponent) {
+			const result = this.submenuComponent.handleMouse?.(event);
+			return result ? { ...result, focus: true } : undefined;
+		}
+		if (this.searchEnabled && this.searchInput) {
+			if (event.y === 0) {
+				const result = this.searchInput.handleMouse?.(event);
+				return result ? { ...result, focus: true } : undefined;
+			}
+			if (event.y === 1) return undefined;
+		}
+		const displayItems = this.getDisplayItems();
+		if (displayItems.length === 0) return undefined;
+		if (event.type === "wheel" && event.wheelDelta) {
+			const delta = event.wheelDelta < 0 ? -1 : 1;
+			const prev = this.selectedIndex;
+			this.selectedIndex = Math.max(0, Math.min(displayItems.length - 1, this.selectedIndex + delta));
+			return { handled: true, render: this.selectedIndex !== prev };
+		}
+		if (event.button !== "left" || (event.type !== "press" && event.type !== "click")) return undefined;
+		const rowOffset = this.searchEnabled ? 2 : 0;
+		const { startIndex, endIndex } = this.getVisibleRange(displayItems);
+		const itemIndex = startIndex + event.y - rowOffset;
+		if (itemIndex < startIndex || itemIndex >= endIndex) return undefined;
+		if (event.type === "press") {
+			this.mousePressedIndex = itemIndex;
+			this.selectedIndex = itemIndex;
+			return { handled: true, focus: true };
+		}
+		if (event.type === "click") {
+			this.selectedIndex = this.mousePressedIndex ?? itemIndex;
+			this.mousePressedIndex = undefined;
+			this.activateItem();
+			return { handled: true };
+		}
+		return undefined;
+	}
+
+	handleInput(data: string): void {
+		if (this.submenuComponent) {
+			this.submenuComponent.handleInput?.(data);
+			return;
+		}
+		const kb = getKeybindings();
+		const displayItems = this.getDisplayItems();
+		const searchEmpty = !this.searchEnabled || (this.searchInput?.getValue().length ?? 0) === 0;
+		const pageIndex = getSelectPageIndex(kb, data, this.selectedIndex, displayItems.length, this.maxVisible);
+
+		if (kb.matches(data, "tui.select.up")) {
+			if (displayItems.length === 0) return;
+			this.selectedIndex = this.selectedIndex === 0 ? displayItems.length - 1 : this.selectedIndex - 1;
+			return;
+		}
+		if (kb.matches(data, "tui.select.down")) {
+			if (displayItems.length === 0) return;
+			this.selectedIndex = this.selectedIndex === displayItems.length - 1 ? 0 : this.selectedIndex + 1;
+			return;
+		}
+		if (pageIndex !== undefined) {
+			if (displayItems.length === 0) return;
+			this.selectedIndex = pageIndex;
+			return;
+		}
+		if (searchEmpty && (data === "\x1b[D" || matchesKey(data, Key.left))) {
+			this.adjustSelected(-1);
+			return;
+		}
+		if (searchEmpty && (data === "\x1b[C" || matchesKey(data, Key.right))) {
+			this.adjustSelected(1);
+			return;
+		}
+		if (kb.matches(data, "tui.select.confirm") || (data === " " && searchEmpty)) {
+			this.activateItem();
+			return;
+		}
+		if (kb.matches(data, "tui.select.cancel")) {
+			this.onCancel();
+			return;
+		}
+		if (this.searchEnabled && this.searchInput) {
+			const prev = this.searchInput.getValue();
+			this.searchInput.handleInput(data);
+			const next = this.searchInput.getValue();
+			if (next !== prev) this.applyFilter(next);
+		}
+	}
+
+	private adjustSelected(delta: -1 | 1): void {
+		const item = this.getDisplayItems()[this.selectedIndex];
+		if (!item) return;
+		if (this.options.onAdjust?.(item.id, delta)) return;
+		if (item.values && item.values.length > 0) {
+			const idx = item.values.indexOf(item.currentValue);
+			const base = idx === -1 ? 0 : idx;
+			const nextIdx = (base + delta + item.values.length) % item.values.length;
+			const nextVal = item.values[nextIdx];
+			if (nextVal !== undefined) {
+				item.currentValue = nextVal;
+				this.onChange(item.id, nextVal);
+			}
+		}
+	}
+
+	private getDisplayItems(): SettingItem[] {
+		return this.searchEnabled ? this.filteredItems : this.items;
+	}
+
+	private getVisibleRange(displayItems: readonly SettingItem[]): { startIndex: number; endIndex: number } {
+		const startIndex = Math.max(
+			0,
+			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), displayItems.length - this.maxVisible),
+		);
+		return { startIndex, endIndex: Math.min(startIndex + this.maxVisible, displayItems.length) };
+	}
+
+	private activateItem(): void {
+		const item = this.getDisplayItems()[this.selectedIndex];
+		if (!item) return;
+		if (item.submenu) {
+			this.submenuItemIndex = this.selectedIndex;
+			this.submenuComponent = item.submenu(item.currentValue, (selectedValue?: string) => {
+				if (selectedValue !== undefined) {
+					item.currentValue = selectedValue;
+					this.onChange(item.id, selectedValue);
+				}
+				this.submenuComponent = null;
+				if (this.submenuItemIndex !== null) {
+					this.selectedIndex = this.submenuItemIndex;
+					this.submenuItemIndex = null;
+				}
+			});
+		} else if (item.values && item.values.length > 0) {
+			const idx = item.values.indexOf(item.currentValue);
+			const nextIdx = (idx + 1) % item.values.length;
+			const nextVal = item.values[nextIdx];
+			if (nextVal !== undefined) {
+				item.currentValue = nextVal;
+				this.onChange(item.id, nextVal);
+			}
+		}
+	}
+
+	private applyFilter(query: string): void {
+		this.filteredItems = query
+			? fuzzyFilter(this.items, query, (item) => `${item.label} ${item.id} ${item.description ?? ""}`)
+			: this.items;
+		this.selectedIndex = 0;
+	}
+
+	private addHintLine(lines: string[], width: number): void {
+		lines.push("");
+		lines.push(truncateToWidth(this.theme.hint(this.options.hintText()), width));
+	}
 }
 
 /** 单级模糊搜索选择子菜单（仿 Pi `SelectSubmenu`）。 */
@@ -213,6 +955,7 @@ class SearchableSelectSubmenu extends Container {
 		description: string,
 		options: SelectItem[],
 		currentValue: string,
+		lang: StewardLanguage,
 		theme: SettingsThemeLike | undefined,
 		onSelect: (value: string) => void,
 		onCancel: () => void,
@@ -240,7 +983,19 @@ class SearchableSelectSubmenu extends Container {
 		this.addChild(this.selectList);
 
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(paint(theme, "dim", "  直接输入搜索 · ↑↓ 移动 · Enter 选择 · Esc 返回"), 0, 0));
+		this.addChild(
+			new Text(
+				paint(
+					theme,
+					"dim",
+					lang === "zh"
+						? "  直接输入搜索 · ↑↓ 移动 · Enter 选择 · Esc 返回"
+						: "  Type to search · ↑↓ navigate · Enter select · Esc back",
+				),
+				0,
+				0,
+			),
+		);
 	}
 
 	private buildList(options: SelectItem[], preselect: string): SelectList {
@@ -284,72 +1039,150 @@ class SearchableSelectSubmenu extends Container {
 	}
 }
 
-/** 角色模型配置子菜单：先选角色，再模糊搜索可用模型或清除覆盖。 */
+/** 角色与分层部长模型配置子菜单：按 `1..maxDepartmentDepth` 展示各级部长 + worker/reviewer/planner。 */
 class RoleModelsSubmenu extends Container {
-	private readonly list: SettingsList;
+	private readonly list: InteractiveSettingsList;
 
 	constructor(
 		getConfig: () => StewardConfig,
 		availableModels: readonly AvailableModelOption[],
+		lang: StewardLanguage,
 		theme: SettingsThemeLike | undefined,
-		onSelectRoleModel: (role: MemberRole, modelSpec: string | null) => void,
+		onSelectRoleModel: (role: Exclude<MemberRole, "manager">, modelSpec: string | null) => void,
+		onSelectManagerLevelModel: (level: number, modelSpec: string | null) => void,
 		onDone: () => void,
 	) {
 		super();
-		const items: SettingItem[] = ROLES.map((role) => {
-			const current = getConfig().roleModels?.[role] ?? FOLLOW_BOSS_LABEL;
-			return {
-				id: role,
-				label: ROLE_LABELS[role],
-				description: `设置 ${role} 默认模型（清除后跟随前台 boss 当前模型）`,
+		const cfg = getConfig();
+		const depth = Math.max(1, cfg.maxDepartmentDepth);
+
+		const buildModelOptions = (cur: string, inheritLabel: string): SelectItem[] => {
+			const options: SelectItem[] = [
+				{
+					value: CLEAR_VALUE,
+					label: `${cur === inheritLabel ? "✓ " : "  "}${inheritLabel}${lang === "zh" ? "（清除覆盖）" : " (Clear override)"}`,
+					description:
+						lang === "zh" ? "移除本层模型覆盖，改由默认继承链决定" : "Clear override and inherit from superior / Boss",
+				},
+			];
+			const seen = new Set<string>();
+			for (const model of availableModels) {
+				const spec = `${model.provider}/${model.id}`;
+				if (seen.has(spec)) continue;
+				seen.add(spec);
+				options.push({
+					value: spec,
+					label: `${cur === spec ? "✓ " : "  "}${model.id}`,
+					description: model.provider,
+				});
+			}
+			if (cur !== inheritLabel && !seen.has(cur)) {
+				options.splice(1, 0, {
+					value: cur,
+					label: `✓ ${cur}`,
+					description: lang === "zh" ? "当前已配置" : "Currently configured",
+				});
+			}
+			return options;
+		};
+
+		const items: SettingItem[] = [];
+		for (let level = 1; level <= depth; level += 1) {
+			const inherit = followLeaderLabel(level, lang);
+			const current = configuredManagerModelForLevel(cfg, level) ?? inherit;
+			const label = managerLevelLabel(level, depth, lang);
+			items.push({
+				id: `manager:${level}`,
+				label,
+				description:
+					level === 1
+						? lang === "zh"
+							? "一级部门部长默认模型（未配置时跟随前台 boss 模型）"
+							: "Default model for L1 department managers (inherits Boss when unset)"
+						: lang === "zh"
+							? `${level} 级子部门部长默认模型（未配置时默认继承其直属上级 L${level - 1} 部长模型）`
+							: `Default model for L${level} sub-department managers (inherits their direct leader / L${level - 1} when unset)`,
 				currentValue: current,
-				submenu: (cur, done) => {
-					const options: SelectItem[] = [
-						{
-							value: CLEAR_VALUE,
-							label: `${cur === FOLLOW_BOSS_LABEL ? "✓ " : "  "}${FOLLOW_BOSS_LABEL}（清除覆盖）`,
-							description: "移除本层角色模型覆盖，跟随前台 boss 模型",
+				submenu: (cur, done) =>
+					new SearchableSelectSubmenu(
+						lang === "zh" ? `${label} 默认模型` : `${label} Model`,
+						lang === "zh"
+							? "选择该层级部长默认模型（立刻保存并热生效）"
+							: "Choose default model for this manager tier (saved & applied immediately)",
+						buildModelOptions(cur, inherit),
+						cur === inherit ? CLEAR_VALUE : cur,
+						lang,
+						theme,
+						(selected) => {
+							const nextSpec = selected === CLEAR_VALUE ? null : selected;
+							onSelectManagerLevelModel(level, nextSpec);
+							const updated = configuredManagerModelForLevel(getConfig(), level) ?? inherit;
+							done(updated);
 						},
-					];
-					const seen = new Set<string>();
-					for (const model of availableModels) {
-						const spec = `${model.provider}/${model.id}`;
-						if (seen.has(spec)) continue;
-						seen.add(spec);
-						options.push({
-							value: spec,
-							label: `${cur === spec ? "✓ " : "  "}${model.id}`,
-							description: model.provider,
-						});
-					}
-					if (cur !== FOLLOW_BOSS_LABEL && !seen.has(cur)) {
-						options.splice(1, 0, {
-							value: cur,
-							label: `✓ ${cur}`,
-							description: "当前已配置",
-						});
-					}
-					return new SearchableSelectSubmenu(
-						`${ROLE_LABELS[role]} 默认模型`,
-						"选择该角色新派活与重绑时使用的默认模型（立刻保存并热生效）",
-						options,
-						cur === FOLLOW_BOSS_LABEL ? CLEAR_VALUE : cur,
+						() => done(),
+					),
+			});
+		}
+
+		const bossInherit = followBossLabel(lang);
+		for (const role of NON_MANAGER_ROLES) {
+			const current = cfg.roleModels?.[role] ?? bossInherit;
+			const label = t(lang, ROLE_LABELS[role]);
+			items.push({
+				id: role,
+				label,
+				description:
+					lang === "zh"
+						? `设置 ${role} 默认模型（清除后跟随前台 boss 当前模型）`
+						: `Default model for ${role} role (inherits Boss model when unset)`,
+				currentValue: current,
+				submenu: (cur, done) =>
+					new SearchableSelectSubmenu(
+						lang === "zh" ? `${label} 默认模型` : `${label} Model`,
+						lang === "zh"
+							? "选择该角色新派活与重绑时使用的默认模型（立刻保存并热生效）"
+							: "Choose default model for this role (saved & applied immediately)",
+						buildModelOptions(cur, bossInherit),
+						cur === bossInherit ? CLEAR_VALUE : cur,
+						lang,
 						theme,
 						(selected) => {
 							const nextSpec = selected === CLEAR_VALUE ? null : selected;
 							onSelectRoleModel(role, nextSpec);
-							const updated = getConfig().roleModels?.[role] ?? FOLLOW_BOSS_LABEL;
+							const updated = getConfig().roleModels?.[role] ?? bossInherit;
 							done(updated);
 						},
 						() => done(),
-					);
-				},
-			};
-		});
+					),
+			});
+		}
 
-		this.addChild(new Text(paint(theme, "accent", "按角色默认模型（roleModels）", true), 0, 0));
+		this.addChild(
+			new Text(
+				paint(
+					theme,
+					"accent",
+					lang === "zh" ? "角色与分级部长默认模型（managerModels / roleModels）" : "Role & Manager-Tier Models",
+					true,
+				),
+				0,
+				0,
+			),
+		);
 		this.addChild(new Spacer(1));
-		this.list = new SettingsList(items, items.length, buildSettingsListTheme(theme), () => {}, onDone);
+		this.list = new InteractiveSettingsList(
+			items,
+			Math.min(items.length, 10),
+			buildSettingsListTheme(theme),
+			() => {},
+			onDone,
+			{
+				hintText: () =>
+					lang === "zh"
+						? "  ↑↓ 移动 · Enter 选择模型 · Esc 返回"
+						: "  ↑↓ navigate · Enter choose model · Esc back",
+			},
+		);
 		this.addChild(this.list);
 	}
 
@@ -358,40 +1191,96 @@ class RoleModelsSubmenu extends Container {
 	}
 }
 
-/** 角色思考强度子菜单：4 个角色行内循环切换思考强度。 */
+/** 角色与分级部长思考强度子菜单：支持 `←`/`→` 与 `Enter` 循环切换。 */
 class RoleThinkingSubmenu extends Container {
-	private readonly list: SettingsList;
+	private readonly list: InteractiveSettingsList;
 
 	constructor(
 		getConfig: () => StewardConfig,
+		lang: StewardLanguage,
 		theme: SettingsThemeLike | undefined,
-		onSelectRoleThinking: (role: MemberRole, level: ThinkingLevel | null) => void,
+		onSelectRoleThinking: (role: Exclude<MemberRole, "manager">, level: ThinkingLevel | null) => void,
+		onSelectManagerLevelThinking: (level: number, thinking: ThinkingLevel | null) => void,
 		onDone: () => void,
 	) {
 		super();
-		const values = [FOLLOW_BOSS_LABEL, ...THINKING_LEVELS];
-		const items: SettingItem[] = ROLES.map((role) => ({
-			id: role,
-			label: ROLE_LABELS[role],
-			description: `设置 ${role} 默认思考强度（“${FOLLOW_BOSS_LABEL}”表示清除覆盖）`,
-			currentValue: getConfig().roleThinking?.[role] ?? FOLLOW_BOSS_LABEL,
-			values,
-		}));
+		const cfg = getConfig();
+		const depth = Math.max(1, cfg.maxDepartmentDepth);
+		const items: SettingItem[] = [];
 
-		this.addChild(new Text(paint(theme, "accent", "按角色默认思考强度（roleThinking）", true), 0, 0));
+		for (let level = 1; level <= depth; level += 1) {
+			const inherit = followLeaderLabel(level, lang);
+			const label = managerLevelLabel(level, depth, lang);
+			items.push({
+				id: `manager:${level}`,
+				label,
+				description:
+					level === 1
+						? lang === "zh"
+							? `一级部长默认思考强度（“${inherit}”表示清除覆盖）`
+							: `Default thinking level for L1 managers ("${inherit}" clears override)`
+						: lang === "zh"
+							? `${level} 级部长默认思考强度（“${inherit}”表示继承直属上级）`
+							: `Default thinking level for L${level} managers ("${inherit}" inherits direct leader)`,
+				currentValue: configuredManagerThinkingForLevel(cfg, level) ?? inherit,
+				values: [inherit, ...THINKING_LEVELS],
+			});
+		}
+
+		const bossInherit = followBossLabel(lang);
+		for (const role of NON_MANAGER_ROLES) {
+			items.push({
+				id: role,
+				label: t(lang, ROLE_LABELS[role]),
+				description:
+					lang === "zh"
+						? `设置 ${role} 默认思考强度（“${bossInherit}”表示清除覆盖）`
+						: `Default thinking level for ${role} ("${bossInherit}" clears override)`,
+				currentValue: cfg.roleThinking?.[role] ?? bossInherit,
+				values: [bossInherit, ...THINKING_LEVELS],
+			});
+		}
+
+		this.addChild(
+			new Text(
+				paint(
+					theme,
+					"accent",
+					lang === "zh" ? "角色与分级部长思考强度（managerThinking / roleThinking）" : "Role & Manager-Tier Thinking",
+					true,
+				),
+				0,
+				0,
+			),
+		);
 		this.addChild(new Spacer(1));
-		this.list = new SettingsList(
+		this.list = new InteractiveSettingsList(
 			items,
-			items.length,
+			Math.min(items.length, 10),
 			buildSettingsListTheme(theme),
 			(id, newValue) => {
-				const role = id as MemberRole;
-				const nextLevel = newValue === FOLLOW_BOSS_LABEL ? null : (newValue as ThinkingLevel);
+				if (id.startsWith("manager:")) {
+					const level = Number(id.slice("manager:".length));
+					const inherit = followLeaderLabel(level, lang);
+					const nextLevel = newValue === inherit ? null : (newValue as ThinkingLevel);
+					onSelectManagerLevelThinking(level, nextLevel);
+					const updated = configuredManagerThinkingForLevel(getConfig(), level) ?? inherit;
+					this.list.updateValue(id, updated);
+					return;
+				}
+				const role = id as Exclude<MemberRole, "manager">;
+				const nextLevel = newValue === bossInherit ? null : (newValue as ThinkingLevel);
 				onSelectRoleThinking(role, nextLevel);
-				const updated = getConfig().roleThinking?.[role] ?? FOLLOW_BOSS_LABEL;
+				const updated = getConfig().roleThinking?.[role] ?? bossInherit;
 				this.list.updateValue(id, updated);
 			},
 			onDone,
+			{
+				hintText: () =>
+					lang === "zh"
+						? "  ↑↓ 移动 · ←/→ 或 Enter 切换强度 · Esc 返回"
+						: "  ↑↓ navigate · ←/→ or Enter cycle · Esc back",
+			},
 		);
 		this.addChild(this.list);
 	}
@@ -402,16 +1291,17 @@ class RoleThinkingSubmenu extends Container {
 }
 
 /**
- * `/steward settings` 主面板组件（Pi 原生 `SettingsList` 风格，支持搜索、子菜单与热生效反馈）。
+ * `/steward settings` 主面板组件（Pi 原生风格，支持双语切换、搜索、←/→ 调数、Enter 纯数字输入与多级部长模型子菜单）。
  */
 export class StewardSettingsComponent extends Container {
 	private readonly bridge: StewardSettingsBridge;
 	private readonly theme: SettingsThemeLike | undefined;
-	private readonly settingsList: SettingsList;
+	private readonly settingsList: InteractiveSettingsList;
 	private readonly headerText: Text;
 	private readonly statusText: Text;
 	private scope: ConfigScope;
 	private readonly scopes: readonly ConfigScope[];
+	private lang: StewardLanguage;
 
 	constructor(
 		bridge: StewardSettingsBridge,
@@ -423,33 +1313,53 @@ export class StewardSettingsComponent extends Container {
 		this.theme = theme;
 		this.scopes = bridge.getAvailableScopes();
 		this.scope = bridge.getInitialScope();
+		this.lang = bridge.getConfig().language ?? "en";
 
 		this.addChild(new BorderLine(theme));
 		this.headerText = new Text(this.renderHeader(), 0, 0);
 		this.addChild(this.headerText);
 		this.addChild(new Spacer(1));
 
-		const items = this.buildItems();
-		this.settingsList = new SettingsList(
-			items,
+		this.settingsList = new InteractiveSettingsList(
+			this.buildItems(),
 			12,
 			buildSettingsListTheme(theme),
 			(id, newValue) => this.handleSettingChange(id, newValue),
 			onClose,
-			{ enableSearch: true },
+			{
+				enableSearch: true,
+				hintText: () =>
+					this.lang === "zh"
+						? "  输入搜索 · ←/→ 调数值/切换 · Enter 数字输入/子菜单 · Esc 关闭"
+						: "  Type to search · ←/→ adjust/cycle · Enter edit/submenu · Esc close",
+				emptyLabel: () => (this.lang === "zh" ? "  暂无可配置项" : "  No settings available"),
+				noMatchLabel: () => (this.lang === "zh" ? "  未找到匹配配置项" : "  No matching settings"),
+				onAdjust: (id, delta) => this.handleNumericStep(id, delta),
+			},
 		);
 		this.addChild(this.settingsList);
 
 		this.addChild(new Spacer(1));
-		this.statusText = new Text(paint(theme, "dim", "  所有修改即时保存并热生效（运行中成员不打断，下次派活自动生效）"), 0, 0);
+		this.statusText = new Text(this.renderDefaultStatus(), 0, 0);
 		this.addChild(this.statusText);
 		this.addChild(new BorderLine(theme));
 	}
 
 	private renderHeader(): string {
-		const title = paint(this.theme, "accent", "Steward 设置", true);
-		const target = paint(this.theme, "muted", `写入目标：${this.bridge.describeScope(this.scope)}`);
+		const title = paint(this.theme, "accent", this.lang === "zh" ? "Steward 设置" : "Steward Settings", true);
+		const prefix = this.lang === "zh" ? "写入目标：" : "Target: ";
+		const target = paint(this.theme, "muted", `${prefix}${this.bridge.describeScope(this.scope, this.lang)}`);
 		return `  ${title}  ·  ${target}`;
+	}
+
+	private renderDefaultStatus(): string {
+		return paint(
+			this.theme,
+			"dim",
+			this.lang === "zh"
+				? "  所有修改即时保存并热生效（运行中成员不打断，下次派活自动生效）"
+				: "  Changes save & hot-apply immediately (active tasks uninterrupted; synced on next turn)",
+		);
 	}
 
 	private setStatus(ok: boolean, text: string): void {
@@ -458,170 +1368,192 @@ export class StewardSettingsComponent extends Container {
 		this.statusText.setText(paint(this.theme, color, `  ${icon} ${text}`));
 	}
 
-	private applyAndSync(patch: ConfigPatch): void {
+	private applyAndSync(patch: ConfigPatch, preserveId?: string): void {
+		const prevLang = this.lang;
 		const result = this.bridge.applyPatch(patch, this.scope);
+		const nextLang = this.bridge.getConfig().language ?? "en";
+		this.lang = nextLang;
+		if (nextLang !== prevLang) {
+			this.headerText.setText(this.renderHeader());
+			this.settingsList.replaceItems(this.buildItems(), preserveId ?? "language");
+		} else {
+			this.syncAllValues();
+		}
 		this.setStatus(result.ok, result.message);
-		this.syncAllValues();
+	}
+
+	private handleNumericStep(id: string, delta: -1 | 1): boolean {
+		const spec = NUMERIC_SPEC_BY_ID.get(id);
+		if (!spec) return false;
+		const cfg = this.bridge.getConfig();
+		const current = spec.getDisplayInt(cfg);
+		const next = stepNumericValue(spec, current, delta);
+		if (next === current) return true;
+		this.applyAndSync(spec.toPatch(next), id);
+		return true;
+	}
+
+	private buildNumericItem(spec: NumericSettingSpec, cfg: StewardConfig): SettingItem {
+		return {
+			id: spec.id,
+			label: t(this.lang, spec.title),
+			description: t(this.lang, spec.description),
+			currentValue: spec.formatDisplay(cfg, this.lang),
+			submenu: (_cur, done) =>
+				new NumericInputSubmenu(
+					spec,
+					spec.getDisplayInt(this.bridge.getConfig()),
+					this.lang,
+					this.theme,
+					(num) => {
+						this.applyAndSync(spec.toPatch(num), spec.id);
+						done(spec.formatDisplay(this.bridge.getConfig(), this.lang));
+					},
+					() => done(),
+				),
+		};
 	}
 
 	private buildItems(): SettingItem[] {
 		const cfg = this.bridge.getConfig();
-		const scopeValues = this.scopes.map(scopeDisplayLabel);
-		const ratioCur = formatRatio(cfg.memberCompaction.triggerRatio);
-		const maxTokCur = formatTokenCount(cfg.memberCompaction.maxTokens, "不限");
-		const cloneCur = formatTokenCount(cfg.cloneInlineTokenLimit, "50k");
-		const teamSizeCur = String(cfg.maxTeamSize);
-		const depthCur = String(cfg.maxDepartmentDepth);
-		const growthCur = formatGrowthRatio(cfg.growthApprovalThreshold);
-		const rackSizeCur = String(cfg.rackSize);
-		const stallCur = formatDurationMs(cfg.stallTimeoutMs, "120s");
-		const taskTimeoutCur = formatDurationMs(cfg.taskTimeoutMs, "关闭");
-		const maxDurCur = formatDurationMs(cfg.maxTaskDurationMs, "不限");
+		const lang = this.lang;
+		const scopeValues = this.scopes.map((s) => scopeDisplayLabel(s, lang));
+		const numeric = (id: string): SettingItem => this.buildNumericItem(NUMERIC_SPEC_BY_ID.get(id)!, cfg);
 
 		return [
 			{
 				id: "scope",
-				label: "配置保存层级",
-				description: "决定本次修改写入哪个 config.json（读取始终按 全局 → 项目 → 团队 三层合并）",
-				currentValue: scopeDisplayLabel(this.scope),
+				label: lang === "zh" ? "配置保存层级" : "Config Save Scope",
+				description:
+					lang === "zh"
+						? "决定本次修改写入哪个 config.json（读取始终按 全局 → 项目 → 团队 三层合并）"
+						: "Choose which config.json receives edits (reads always merge Global → Project → Team)",
+				currentValue: scopeDisplayLabel(this.scope, lang),
 				values: scopeValues,
 			},
 			{
+				id: "language",
+				label: lang === "zh" ? "项目主体语言" : "Project Language",
+				description:
+					lang === "zh"
+						? "切换项目主体语言（en 默认英文 / zh 中文，设置面板与 CLI 即时切换）"
+						: "Switch project primary language (en = English default, zh = Chinese; applies live)",
+				currentValue: languageDisplayLabel(cfg.language),
+				values: [languageDisplayLabel("en"), languageDisplayLabel("zh")],
+			},
+			{
 				id: "memberCompaction.bili",
-				label: "员工启用 Bili 扩展",
-				description: "true：用户已安装 billion-context 时自动引入；false：仅 Boss 保留，员工改由 Pi 原生压缩接管",
+				label: lang === "zh" ? "员工启用 Bili 扩展" : "Member Bili Extension",
+				description:
+					lang === "zh"
+						? "true：用户已安装 billion-context 时自动引入；false：仅 Boss 保留，员工改由 Pi 原生压缩接管"
+						: "true: load installed billion-context for members; false: Boss only, members use native Pi compaction",
 				currentValue: cfg.memberCompaction.bili ? "true" : "false",
 				values: ["true", "false"],
 			},
-			{
-				id: "memberCompaction.triggerRatio",
-				label: "员工原生压缩触发比例",
-				description: "Pi 原生自动压缩触发上限（占当前模型上下文窗口比例；默认 70%，关闭则完全沿用 Pi 默认设置）",
-				currentValue: ratioCur,
-				values: withCurrentOption(RATIO_PRESETS.map(formatRatio), ratioCur),
-			},
-			{
-				id: "memberCompaction.maxTokens",
-				label: "员工原生压缩 Token 硬顶",
-				description: "可选的绝对 token 上限（适合 1M 大窗口模型防 70% 过高；与比例上限取更紧者）",
-				currentValue: maxTokCur,
-				values: withCurrentOption(MAX_TOKENS_PRESETS.map((v) => formatTokenCount(v, "不限")), maxTokCur),
-			},
-			{
-				id: "cloneInlineTokenLimit",
-				label: "克隆/换角蒸馏阈值",
-				description: "cloneFrom 与跨角色切换提取知识的直通 token 上限，超出后自动经 Pi 摘要压缩",
-				currentValue: cloneCur,
-				values: withCurrentOption(CLONE_LIMIT_PRESETS.map((v) => formatTokenCount(v, "50k")), cloneCur),
-			},
+			numeric("memberCompaction.triggerRatio"),
+			numeric("memberCompaction.maxTokens"),
+			numeric("cloneInlineTokenLimit"),
 			{
 				id: "bossDelivery",
-				label: "Boss 回执投递方式",
-				description: "auto：正常完工排队、失败/阻塞立刻插入；steer：全部立刻插入；queue：全部等本轮结束再给",
+				label: lang === "zh" ? "Boss 回执投递方式" : "Boss Receipt Delivery",
+				description:
+					lang === "zh"
+						? "auto：正常完工排队、失败/阻塞立刻插入；steer：全部立刻插入；queue：全部等本轮结束再给"
+						: "auto: queue completions, steer failures/blockers; steer: interrupt immediately; queue: wait for turn end",
 				currentValue: cfg.bossDelivery,
 				values: ["auto", "steer", "queue"],
 			},
 			{
 				id: "codemode",
-				label: "全员 Codemode 沙箱",
-				description: "为前台 Boss 与全体员工开启 Pi codemode 沙箱脚本工具（Boss 当场热开关，员工下次派活同步）",
+				label: lang === "zh" ? "全员 Codemode 沙箱" : "Codemode Sandbox",
+				description:
+					lang === "zh"
+						? "为前台 Boss 与全体员工开启 Pi codemode 沙箱脚本工具（Boss 当场热开关，员工下次派活同步）"
+						: "Enable Pi codemode sandbox script tool for Boss and all members (hot-toggled for Boss)",
 				currentValue: cfg.codemode ? "true" : "false",
 				values: ["true", "false"],
 			},
 			{
 				id: "readonlySandbox",
-				label: "只读角色 bwrap 沙箱",
-				description: "Linux + bwrap 可用时对 reviewer 等只读角色的 bash 套内核只读挂载",
+				label: lang === "zh" ? "只读角色 bwrap 沙箱" : "Read-Only bwrap Sandbox",
+				description:
+					lang === "zh"
+						? "Linux + bwrap 可用时对 reviewer 等只读角色的 bash 套内核只读挂载"
+						: "Mount repository read-only via Linux bubblewrap for reviewer / read-only tasks when available",
 				currentValue: cfg.readonlySandbox ? "true" : "false",
 				values: ["true", "false"],
 			},
 			{
 				id: "roleModels",
-				label: "按角色默认模型",
-				description: "为 manager / worker / reviewer / planner 单独指定默认模型（支持搜索与清除覆盖）",
-				currentValue: summarizeRoleMap(cfg.roleModels),
+				label: lang === "zh" ? "角色与分级部长模型" : "Role & Manager Models",
+				description:
+					lang === "zh"
+						? "按部门层级单独配置各级部长模型（默认继承直属上级）及 worker / reviewer / planner 默认模型"
+						: "Configure per-level Manager models (L1..Ln inherit direct leader) and Worker / Reviewer / Planner models",
+				currentValue: summarizeModelOverrides(cfg, lang),
 				submenu: (_cur, done) =>
 					new RoleModelsSubmenu(
 						() => this.bridge.getConfig(),
 						this.bridge.getAvailableModels(),
+						this.lang,
 						this.theme,
 						(role, spec) => this.applyAndSync({ roleModels: { [role]: spec } }),
-						() => done(summarizeRoleMap(this.bridge.getConfig().roleModels)),
+						(level, spec) =>
+							this.applyAndSync({
+								managerModels: { [String(level)]: spec },
+								...(level === 1 && spec === null ? { roleModels: { manager: null } } : {}),
+							}),
+						() => done(summarizeModelOverrides(this.bridge.getConfig(), this.lang)),
 					),
 			},
 			{
 				id: "roleThinking",
-				label: "按角色思考强度",
-				description: "为 manager / worker / reviewer / planner 单独指定默认思考强度",
-				currentValue: summarizeRoleMap(cfg.roleThinking),
+				label: lang === "zh" ? "角色与分级部长思考强度" : "Role & Manager Thinking",
+				description:
+					lang === "zh"
+						? "按部门层级单独配置各级部长思考强度（默认继承直属上级）及 worker / reviewer / planner 思考强度"
+						: "Configure per-level Manager thinking (L1..Ln inherit direct leader) and Worker / Reviewer / Planner thinking",
+				currentValue: summarizeThinkingOverrides(cfg, lang),
 				submenu: (_cur, done) =>
 					new RoleThinkingSubmenu(
 						() => this.bridge.getConfig(),
+						this.lang,
 						this.theme,
 						(role, level) => this.applyAndSync({ roleThinking: { [role]: level } }),
-						() => done(summarizeRoleMap(this.bridge.getConfig().roleThinking)),
+						(level, thinking) =>
+							this.applyAndSync({
+								managerThinking: { [String(level)]: thinking },
+								...(level === 1 && thinking === null ? { roleThinking: { manager: null } } : {}),
+							}),
+						() => done(summarizeThinkingOverrides(this.bridge.getConfig(), this.lang)),
 					),
 			},
-			{
-				id: "maxTeamSize",
-				label: "团队人数硬上限",
-				description: "团队在岗总人数上限，超限的 hire 申请会整批拒绝",
-				currentValue: teamSizeCur,
-				values: withCurrentOption(TEAM_SIZE_PRESETS.map(String), teamSizeCur),
-			},
-			{
-				id: "maxDepartmentDepth",
-				label: "最大嵌套部门层级",
-				description: "允许的部门嵌套深度（默认 2：boss → 一级部门 → 二级子部门 → 员工）",
-				currentValue: depthCur,
-				values: withCurrentOption(DEPT_DEPTH_PRESETS.map(String), depthCur),
-			},
-			{
-				id: "growthApprovalThreshold",
-				label: "满 10 人扩编审批比例",
-				description: "团队满 10 人后单批增员达现有规模该比例（向上取整）时弹出雇佣审批；0% 表示每次都审",
-				currentValue: growthCur,
-				values: withCurrentOption(GROWTH_PRESETS.map(formatGrowthRatio), growthCur),
-			},
-			{
-				id: "rackSize",
-				label: "单 Rack 进程容量",
-				description: "每个 rack 子进程托管的最大成员会话数（新分配成员立即按新容量生效）",
-				currentValue: rackSizeCur,
-				values: withCurrentOption(RACK_SIZE_PRESETS.map(String), rackSizeCur),
-			},
-			{
-				id: "stallTimeoutMs",
-				label: "卡死告警静默超时",
-				description: "成员无活跃工具且连续静默超过该时长标记为 stuck 并唤醒上级",
-				currentValue: stallCur,
-				values: withCurrentOption(STALL_TIMEOUT_PRESETS.map((v) => formatDurationMs(v, "120s")), stallCur),
-			},
-			{
-				id: "taskTimeoutMs",
-				label: "任务无活动续期超时",
-				description: "连续无任何新事件超过该时长自动中止任务并结算失败（关闭=不限）",
-				currentValue: taskTimeoutCur,
-				values: withCurrentOption(TASK_TIMEOUT_PRESETS.map((v) => formatDurationMs(v, "关闭")), taskTimeoutCur),
-			},
-			{
-				id: "maxTaskDurationMs",
-				label: "单任务总时长硬上限",
-				description: "单任务累计活跃执行时间硬上限（waiting 暂停计时；不限=0）",
-				currentValue: maxDurCur,
-				values: withCurrentOption(MAX_DURATION_PRESETS.map((v) => formatDurationMs(v, "不限")), maxDurCur),
-			},
+			numeric("maxTeamSize"),
+			numeric("maxDepartmentDepth"),
+			numeric("hireApprovalMinSize"),
+			numeric("growthApprovalThreshold"),
+			numeric("rackSize"),
+			numeric("stallTimeoutMs"),
+			numeric("taskTimeoutMs"),
+			numeric("maxTaskDurationMs"),
 			{
 				id: "view.motion",
-				label: "视图消息飞行动画",
-				description: "/steward view 消息箭头飞行动画（off 时直接出现 1 秒后消失）",
+				label: lang === "zh" ? "视图消息飞行动画" : "View Message Animation",
+				description:
+					lang === "zh"
+						? "/steward view 消息箭头飞行动画（off 时直接出现 1 秒后消失）"
+						: "Animated message arrows in /steward view (off shows static arrow for 1s)",
 				currentValue: cfg.view?.motion ?? "on",
 				values: ["on", "off"],
 			},
 			{
 				id: "view.ascii",
-				label: "视图纯 ASCII 模式",
-				description: "/steward view 强制使用纯 ASCII 符号（兼容字体不全终端）",
+				label: lang === "zh" ? "视图纯 ASCII 模式" : "View Pure ASCII Mode",
+				description:
+					lang === "zh"
+						? "/steward view 强制使用纯 ASCII 符号（兼容字体不全终端）"
+						: "Force pure ASCII glyphs in /steward view for terminals without Unicode box-drawing fonts",
 				currentValue: cfg.view?.ascii ? "true" : "false",
 				values: ["false", "true"],
 			},
@@ -630,23 +1562,18 @@ export class StewardSettingsComponent extends Container {
 
 	private syncAllValues(): void {
 		const cfg = this.bridge.getConfig();
-		this.settingsList.updateValue("scope", scopeDisplayLabel(this.scope));
+		const lang = this.lang;
+		this.settingsList.updateValue("scope", scopeDisplayLabel(this.scope, lang));
+		this.settingsList.updateValue("language", languageDisplayLabel(cfg.language));
 		this.settingsList.updateValue("memberCompaction.bili", cfg.memberCompaction.bili ? "true" : "false");
-		this.settingsList.updateValue("memberCompaction.triggerRatio", formatRatio(cfg.memberCompaction.triggerRatio));
-		this.settingsList.updateValue("memberCompaction.maxTokens", formatTokenCount(cfg.memberCompaction.maxTokens, "不限"));
-		this.settingsList.updateValue("cloneInlineTokenLimit", formatTokenCount(cfg.cloneInlineTokenLimit, "50k"));
 		this.settingsList.updateValue("bossDelivery", cfg.bossDelivery);
 		this.settingsList.updateValue("codemode", cfg.codemode ? "true" : "false");
 		this.settingsList.updateValue("readonlySandbox", cfg.readonlySandbox ? "true" : "false");
-		this.settingsList.updateValue("roleModels", summarizeRoleMap(cfg.roleModels));
-		this.settingsList.updateValue("roleThinking", summarizeRoleMap(cfg.roleThinking));
-		this.settingsList.updateValue("maxTeamSize", String(cfg.maxTeamSize));
-		this.settingsList.updateValue("maxDepartmentDepth", String(cfg.maxDepartmentDepth));
-		this.settingsList.updateValue("growthApprovalThreshold", formatGrowthRatio(cfg.growthApprovalThreshold));
-		this.settingsList.updateValue("rackSize", String(cfg.rackSize));
-		this.settingsList.updateValue("stallTimeoutMs", formatDurationMs(cfg.stallTimeoutMs, "120s"));
-		this.settingsList.updateValue("taskTimeoutMs", formatDurationMs(cfg.taskTimeoutMs, "关闭"));
-		this.settingsList.updateValue("maxTaskDurationMs", formatDurationMs(cfg.maxTaskDurationMs, "不限"));
+		this.settingsList.updateValue("roleModels", summarizeModelOverrides(cfg, lang));
+		this.settingsList.updateValue("roleThinking", summarizeThinkingOverrides(cfg, lang));
+		for (const spec of NUMERIC_SPECS) {
+			this.settingsList.updateValue(spec.id, spec.formatDisplay(cfg, lang));
+		}
 		this.settingsList.updateValue("view.motion", cfg.view?.motion ?? "on");
 		this.settingsList.updateValue("view.ascii", cfg.view?.ascii ? "true" : "false");
 	}
@@ -654,30 +1581,25 @@ export class StewardSettingsComponent extends Container {
 	private handleSettingChange(id: string, newValue: string): void {
 		switch (id) {
 			case "scope": {
-				const matched = this.scopes.find((s) => scopeDisplayLabel(s) === newValue);
+				const matched = this.scopes.find((s) => scopeDisplayLabel(s, this.lang) === newValue);
 				if (matched) {
 					this.scope = matched;
 					this.headerText.setText(this.renderHeader());
-					this.setStatus(true, `保存层级切换为：${this.bridge.describeScope(this.scope)}`);
+					this.setStatus(
+						true,
+						this.lang === "zh"
+							? `保存层级切换为：${this.bridge.describeScope(this.scope, this.lang)}`
+							: `Save scope switched to: ${this.bridge.describeScope(this.scope, this.lang)}`,
+					);
 				}
 				return;
 			}
+			case "language":
+				this.applyAndSync({ language: parseLanguageDisplay(newValue) }, "language");
+				return;
 			case "memberCompaction.bili":
 				this.applyAndSync({ memberCompaction: { bili: newValue === "true" } });
 				return;
-			case "memberCompaction.triggerRatio":
-				this.applyAndSync({ memberCompaction: { triggerRatio: parseRatioLabel(newValue) } });
-				return;
-			case "memberCompaction.maxTokens": {
-				const parsed = parseTokenLabel(newValue);
-				this.applyAndSync({ memberCompaction: { maxTokens: parsed > 0 ? parsed : null } });
-				return;
-			}
-			case "cloneInlineTokenLimit": {
-				const parsed = parseTokenLabel(newValue);
-				if (parsed >= 1_000) this.applyAndSync({ cloneInlineTokenLimit: parsed });
-				return;
-			}
 			case "bossDelivery":
 				this.applyAndSync({ bossDelivery: newValue as BossDelivery });
 				return;
@@ -687,27 +1609,6 @@ export class StewardSettingsComponent extends Container {
 			case "readonlySandbox":
 				this.applyAndSync({ readonlySandbox: newValue === "true" });
 				return;
-			case "maxTeamSize":
-				this.applyAndSync({ maxTeamSize: Number.parseInt(newValue, 10) });
-				return;
-			case "maxDepartmentDepth":
-				this.applyAndSync({ maxDepartmentDepth: Number.parseInt(newValue, 10) });
-				return;
-			case "growthApprovalThreshold":
-				this.applyAndSync({ growthApprovalThreshold: parseGrowthLabel(newValue) });
-				return;
-			case "rackSize":
-				this.applyAndSync({ rackSize: Number.parseInt(newValue, 10) });
-				return;
-			case "stallTimeoutMs":
-				this.applyAndSync({ stallTimeoutMs: parseDurationLabel(newValue) });
-				return;
-			case "taskTimeoutMs":
-				this.applyAndSync({ taskTimeoutMs: parseDurationLabel(newValue) });
-				return;
-			case "maxTaskDurationMs":
-				this.applyAndSync({ maxTaskDurationMs: parseDurationLabel(newValue) });
-				return;
 			case "view.motion":
 				this.applyAndSync({ view: { motion: newValue === "off" ? "off" : "on" } });
 				return;
@@ -715,10 +1616,6 @@ export class StewardSettingsComponent extends Container {
 				this.applyAndSync({ view: { ascii: newValue === "true" } });
 				return;
 		}
-	}
-
-	getSettingsList(): SettingsList {
-		return this.settingsList;
 	}
 
 	handleInput(data: string): void {
@@ -764,30 +1661,61 @@ function parseBoolArg(raw: string): boolean | undefined {
 export function parseSettingCliAssignment(
 	keyRaw: string,
 	valueRaw: string,
+	lang: StewardLanguage = "en",
 ): { ok: true; patch: ConfigPatch; display: string } | { ok: false; message: string } {
 	const key = keyRaw.trim();
 	const val = valueRaw.trim();
 	if (!key || !val) {
-		return { ok: false, message: "用法：/steward settings set <key> <value> [--global|--project|--team]" };
+		return {
+			ok: false,
+			message:
+				lang === "zh"
+					? "用法：/steward settings set <key> <value> [--global|--project|--team]"
+					: "Usage: /steward settings set <key> <value> [--global|--project|--team]",
+		};
 	}
 
 	switch (key) {
+		case "language":
+		case "lang": {
+			const lower = val.toLowerCase();
+			if (lower === "en" || lower === "english") {
+				return { ok: true, patch: { language: "en" }, display: "language = en" };
+			}
+			if (lower === "zh" || lower === "zh-cn" || lower === "cn" || lower === "chinese" || lower === "中文") {
+				return { ok: true, patch: { language: "zh" }, display: "language = zh" };
+			}
+			return {
+				ok: false,
+				message: lang === "zh" ? "language 仅支持 en | zh" : "language must be en | zh",
+			};
+		}
 		case "bossDelivery": {
 			if (val !== "auto" && val !== "steer" && val !== "queue") {
-				return { ok: false, message: "bossDelivery 仅支持 auto | steer | queue" };
+				return {
+					ok: false,
+					message: lang === "zh" ? "bossDelivery 仅支持 auto | steer | queue" : "bossDelivery must be auto | steer | queue",
+				};
 			}
 			return { ok: true, patch: { bossDelivery: val }, display: `bossDelivery = ${val}` };
 		}
 		case "codemode":
 		case "readonlySandbox": {
 			const b = parseBoolArg(val);
-			if (b === undefined) return { ok: false, message: `${key} 仅支持 true | false` };
+			if (b === undefined) {
+				return { ok: false, message: lang === "zh" ? `${key} 仅支持 true | false` : `${key} must be true | false` };
+			}
 			return { ok: true, patch: { [key]: b }, display: `${key} = ${b}` };
 		}
 		case "memberCompaction.bili":
 		case "bili": {
 			const b = parseBoolArg(val);
-			if (b === undefined) return { ok: false, message: "memberCompaction.bili 仅支持 true | false" };
+			if (b === undefined) {
+				return {
+					ok: false,
+					message: lang === "zh" ? "memberCompaction.bili 仅支持 true | false" : "memberCompaction.bili must be true | false",
+				};
+			}
 			return { ok: true, patch: { memberCompaction: { bili: b } }, display: `memberCompaction.bili = ${b}` };
 		}
 		case "memberCompaction.triggerRatio":
@@ -802,34 +1730,56 @@ export function parseSettingCliAssignment(
 				num = Number(lower);
 			}
 			if (!Number.isFinite(num) || (num !== 0 && (num < 0.1 || num > 0.99))) {
-				return { ok: false, message: "memberCompaction.triggerRatio 必须为 0（关闭）或 0.1～0.99（也可写如 70%）" };
+				return {
+					ok: false,
+					message:
+						lang === "zh"
+							? "memberCompaction.triggerRatio 必须为 0（关闭）或 0.1～0.99（也可写如 70%）"
+							: "memberCompaction.triggerRatio must be 0 (off) or 0.1–0.99 (e.g. 70%)",
+				};
 			}
 			return {
 				ok: true,
 				patch: { memberCompaction: { triggerRatio: num } },
-				display: `memberCompaction.triggerRatio = ${formatRatio(num)}`,
+				display: `memberCompaction.triggerRatio = ${formatRatio(num, lang)}`,
 			};
 		}
 		case "memberCompaction.maxTokens":
 		case "maxTokens": {
 			const lower = val.toLowerCase();
 			if (lower === "0" || lower === "off" || lower === "none" || lower === "null" || lower === "clear") {
-				return { ok: true, patch: { memberCompaction: { maxTokens: null } }, display: "memberCompaction.maxTokens = 不限" };
+				return {
+					ok: true,
+					patch: { memberCompaction: { maxTokens: null } },
+					display: `memberCompaction.maxTokens = ${unlimitedLabel(lang)}`,
+				};
 			}
 			const parsed = parseTokenLabel(val);
 			if (parsed < 10_000) {
-				return { ok: false, message: "memberCompaction.maxTokens 必须 ≥ 10000（支持 140k 写法），或传 0/clear 清除" };
+				return {
+					ok: false,
+					message:
+						lang === "zh"
+							? "memberCompaction.maxTokens 必须 ≥ 10000（支持 140k 写法），或传 0/clear 清除"
+							: "memberCompaction.maxTokens must be >= 10000 (supports e.g. 140k), or 0/clear to unset",
+				};
 			}
 			return {
 				ok: true,
 				patch: { memberCompaction: { maxTokens: parsed } },
-				display: `memberCompaction.maxTokens = ${formatTokenCount(parsed, "不限")}`,
+				display: `memberCompaction.maxTokens = ${formatTokenCount(parsed, unlimitedLabel(lang))}`,
 			};
 		}
 		case "cloneInlineTokenLimit": {
 			const parsed = parseTokenLabel(val);
 			if (parsed < 1_000) {
-				return { ok: false, message: "cloneInlineTokenLimit 必须 ≥ 1000（支持 50k 写法）" };
+				return {
+					ok: false,
+					message:
+						lang === "zh"
+							? "cloneInlineTokenLimit 必须 ≥ 1000（支持 50k 写法）"
+							: "cloneInlineTokenLimit must be >= 1000 (supports e.g. 50k)",
+				};
 			}
 			return {
 				ok: true,
@@ -839,10 +1789,14 @@ export function parseSettingCliAssignment(
 		}
 		case "rackSize":
 		case "maxTeamSize":
-		case "maxDepartmentDepth": {
+		case "maxDepartmentDepth":
+		case "hireApprovalMinSize": {
 			const num = Number(val);
 			if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1) {
-				return { ok: false, message: `${key} 必须为 ≥ 1 的整数` };
+				return {
+					ok: false,
+					message: lang === "zh" ? `${key} 必须为 ≥ 1 的整数` : `${key} must be an integer >= 1`,
+				};
 			}
 			return { ok: true, patch: { [key]: num }, display: `${key} = ${num}` };
 		}
@@ -850,86 +1804,229 @@ export function parseSettingCliAssignment(
 			const lower = val.toLowerCase();
 			const num = lower.endsWith("%") ? Number(lower.slice(0, -1)) / 100 : Number(lower);
 			if (!Number.isFinite(num) || num < 0) {
-				return { ok: false, message: "growthApprovalThreshold 必须为 ≥ 0 的数字或百分比（如 0.3 / 30%）" };
+				return {
+					ok: false,
+					message:
+						lang === "zh"
+							? "growthApprovalThreshold 必须为 ≥ 0 的数字或百分比（如 0.3 / 30%）"
+							: "growthApprovalThreshold must be a number or percentage >= 0 (e.g. 0.3 / 30%)",
+				};
 			}
-			return { ok: true, patch: { growthApprovalThreshold: num }, display: `growthApprovalThreshold = ${formatGrowthRatio(num)}` };
+			return {
+				ok: true,
+				patch: { growthApprovalThreshold: num },
+				display: `growthApprovalThreshold = ${formatGrowthRatio(num, lang)}`,
+			};
 		}
 		case "stallTimeoutMs": {
 			const ms = parseDurationLabel(val);
-			if (ms < 1) return { ok: false, message: "stallTimeoutMs 必须 ≥ 1（支持 120s / 2m 写法）" };
+			if (ms < 1) {
+				return {
+					ok: false,
+					message:
+						lang === "zh" ? "stallTimeoutMs 必须 ≥ 1（支持 120s / 2m 写法）" : "stallTimeoutMs must be >= 1 (e.g. 120s / 2m)",
+				};
+			}
 			return { ok: true, patch: { stallTimeoutMs: ms }, display: `stallTimeoutMs = ${formatDurationMs(ms, "120s")}` };
 		}
 		case "taskTimeoutMs":
 		case "maxTaskDurationMs": {
 			const ms = parseDurationLabel(val);
-			if (!Number.isFinite(ms) || ms < 0) return { ok: false, message: `${key} 必须 ≥ 0（支持 15m / 900s / 0 写法）` };
+			if (!Number.isFinite(ms) || ms < 0) {
+				return {
+					ok: false,
+					message:
+						lang === "zh"
+							? `${key} 必须 ≥ 0（支持 15m / 900s / 0 写法）`
+							: `${key} must be >= 0 (supports e.g. 15m / 900s / 0)`,
+				};
+			}
 			return { ok: true, patch: { [key]: ms }, display: `${key} = ${formatDurationMs(ms, "0")}` };
 		}
 		case "view.motion": {
-			if (val !== "on" && val !== "off") return { ok: false, message: "view.motion 仅支持 on | off" };
+			if (val !== "on" && val !== "off") {
+				return { ok: false, message: lang === "zh" ? "view.motion 仅支持 on | off" : "view.motion must be on | off" };
+			}
 			return { ok: true, patch: { view: { motion: val } }, display: `view.motion = ${val}` };
 		}
 		case "view.ascii": {
 			const b = parseBoolArg(val);
-			if (b === undefined) return { ok: false, message: "view.ascii 仅支持 true | false" };
+			if (b === undefined) {
+				return { ok: false, message: lang === "zh" ? "view.ascii 仅支持 true | false" : "view.ascii must be true | false" };
+			}
 			return { ok: true, patch: { view: { ascii: b } }, display: `view.ascii = ${b}` };
 		}
 		default: {
+			if (key.startsWith("managerModels.")) {
+				const levelStr = key.slice("managerModels.".length);
+				if (!LEVEL_KEY_RE.test(levelStr)) {
+					return {
+						ok: false,
+						message:
+							lang === "zh"
+								? `非法部长层级「${levelStr}」，须为正整数（如 managerModels.1 / managerModels.2）`
+								: `Invalid manager level "${levelStr}" (must be a positive integer like managerModels.1 / managerModels.2)`,
+					};
+				}
+				const level = Number(levelStr);
+				const lower = val.toLowerCase();
+				if (lower === "clear" || lower === "none" || lower === "null" || lower === "boss" || lower === "inherit") {
+					return {
+						ok: true,
+						patch: {
+							managerModels: { [levelStr]: null },
+							...(level === 1 ? { roleModels: { manager: null } } : {}),
+						},
+						display: `managerModels.${levelStr} = ${followLeaderLabel(level, lang)}`,
+					};
+				}
+				return {
+					ok: true,
+					patch: { managerModels: { [levelStr]: val } },
+					display: `managerModels.${levelStr} = ${val}`,
+				};
+			}
+			if (key.startsWith("managerThinking.")) {
+				const levelStr = key.slice("managerThinking.".length);
+				if (!LEVEL_KEY_RE.test(levelStr)) {
+					return {
+						ok: false,
+						message:
+							lang === "zh"
+								? `非法部长层级「${levelStr}」，须为正整数（如 managerThinking.1 / managerThinking.2）`
+								: `Invalid manager level "${levelStr}" (must be a positive integer like managerThinking.1 / managerThinking.2)`,
+					};
+				}
+				const level = Number(levelStr);
+				const lower = val.toLowerCase();
+				if (lower === "clear" || lower === "none" || lower === "null" || lower === "boss" || lower === "inherit") {
+					return {
+						ok: true,
+						patch: {
+							managerThinking: { [levelStr]: null },
+							...(level === 1 ? { roleThinking: { manager: null } } : {}),
+						},
+						display: `managerThinking.${levelStr} = ${followLeaderLabel(level, lang)}`,
+					};
+				}
+				if (!isThinkingLevel(lower)) {
+					return {
+						ok: false,
+						message:
+							lang === "zh"
+								? `非法思考强度「${val}」，仅支持 ${THINKING_LEVELS.join(" / ")} 或 clear`
+								: `Invalid thinking level "${val}". Supported: ${THINKING_LEVELS.join(" / ")} or clear`,
+					};
+				}
+				return {
+					ok: true,
+					patch: { managerThinking: { [levelStr]: lower } },
+					display: `managerThinking.${levelStr} = ${lower}`,
+				};
+			}
 			if (key.startsWith("roleModels.")) {
 				const role = key.slice("roleModels.".length) as MemberRole;
 				if (!ROLES.includes(role)) {
-					return { ok: false, message: `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}` };
+					return {
+						ok: false,
+						message:
+							lang === "zh"
+								? `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}`
+								: `Unknown role "${role}". Supported: ${ROLES.join(" / ")}`,
+					};
 				}
 				const lower = val.toLowerCase();
-				if (lower === "clear" || lower === "none" || lower === "null" || lower === "boss") {
-					return { ok: true, patch: { roleModels: { [role]: null } }, display: `roleModels.${role} = ${FOLLOW_BOSS_LABEL}` };
+				if (lower === "clear" || lower === "none" || lower === "null" || lower === "boss" || lower === "inherit") {
+					return {
+						ok: true,
+						patch: {
+							roleModels: { [role]: null },
+							...(role === "manager" ? { managerModels: { "1": null } } : {}),
+						},
+						display: `roleModels.${role} = ${followBossLabel(lang)}`,
+					};
 				}
 				return { ok: true, patch: { roleModels: { [role]: val } }, display: `roleModels.${role} = ${val}` };
 			}
 			if (key.startsWith("roleThinking.")) {
 				const role = key.slice("roleThinking.".length) as MemberRole;
 				if (!ROLES.includes(role)) {
-					return { ok: false, message: `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}` };
+					return {
+						ok: false,
+						message:
+							lang === "zh"
+								? `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}`
+								: `Unknown role "${role}". Supported: ${ROLES.join(" / ")}`,
+					};
 				}
 				const lower = val.toLowerCase();
-				if (lower === "clear" || lower === "none" || lower === "null" || lower === "boss") {
-					return { ok: true, patch: { roleThinking: { [role]: null } }, display: `roleThinking.${role} = ${FOLLOW_BOSS_LABEL}` };
+				if (lower === "clear" || lower === "none" || lower === "null" || lower === "boss" || lower === "inherit") {
+					return {
+						ok: true,
+						patch: {
+							roleThinking: { [role]: null },
+							...(role === "manager" ? { managerThinking: { "1": null } } : {}),
+						},
+						display: `roleThinking.${role} = ${followBossLabel(lang)}`,
+					};
 				}
 				if (!isThinkingLevel(lower)) {
-					return { ok: false, message: `非法思考强度「${val}」，仅支持 ${THINKING_LEVELS.join(" / ")} 或 clear` };
+					return {
+						ok: false,
+						message:
+							lang === "zh"
+								? `非法思考强度「${val}」，仅支持 ${THINKING_LEVELS.join(" / ")} 或 clear`
+								: `Invalid thinking level "${val}". Supported: ${THINKING_LEVELS.join(" / ")} or clear`,
+					};
 				}
 				return { ok: true, patch: { roleThinking: { [role]: lower } }, display: `roleThinking.${role} = ${lower}` };
 			}
+			const supportedList =
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / view.motion / view.ascii";
 			return {
 				ok: false,
-				message: `未知配置项「${key}」。支持：memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / roleThinking.<role> / maxTeamSize / maxDepartmentDepth / growthApprovalThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / view.motion / view.ascii`,
+				message:
+					lang === "zh"
+						? `未知配置项「${key}」。支持：${supportedList}`
+						: `Unknown setting "${key}". Supported: ${supportedList}`,
 			};
 		}
 	}
 }
 
-/** 格式化当前生效配置摘要（供非交互模式或 `/steward settings --plain` 输出）。 */
+/** 格式化当前生效配置摘要（供非交互模式或 `/steward settings --plain` 输出，按 `cfg.language` 呈现）。 */
 export function formatSettingsSummary(cfg: StewardConfig, configPath: string): string {
+	const lang = cfg.language ?? "en";
+	const header =
+		lang === "zh"
+			? `Steward 当前生效配置（默认写入：${configPath}）`
+			: `Steward Active Settings (default write target: ${configPath})`;
+	const footer =
+		lang === "zh"
+			? "快捷修改：/steward settings set <key> <value> [--global|--project|--team]"
+			: "Quick set: /steward settings set <key> <value> [--global|--project|--team]";
 	return [
-		`Steward 当前生效配置（默认写入：${configPath}）`,
+		header,
+		`  language                        ${languageDisplayLabel(lang)}`,
 		`  memberCompaction.bili           ${cfg.memberCompaction.bili}`,
-		`  memberCompaction.triggerRatio   ${formatRatio(cfg.memberCompaction.triggerRatio)}`,
-		`  memberCompaction.maxTokens      ${formatTokenCount(cfg.memberCompaction.maxTokens, "不限")}`,
+		`  memberCompaction.triggerRatio   ${formatRatio(cfg.memberCompaction.triggerRatio, lang)}`,
+		`  memberCompaction.maxTokens      ${formatTokenCount(cfg.memberCompaction.maxTokens, unlimitedLabel(lang))}`,
 		`  cloneInlineTokenLimit           ${formatTokenCount(cfg.cloneInlineTokenLimit, "50k")}`,
 		`  bossDelivery                    ${cfg.bossDelivery}`,
 		`  codemode                        ${cfg.codemode}`,
 		`  readonlySandbox                 ${cfg.readonlySandbox}`,
-		`  roleModels                      ${summarizeRoleMap(cfg.roleModels)}`,
-		`  roleThinking                    ${summarizeRoleMap(cfg.roleThinking)}`,
+		`  roleModels / managerModels      ${summarizeModelOverrides(cfg, lang)}`,
+		`  roleThinking / managerThinking  ${summarizeThinkingOverrides(cfg, lang)}`,
 		`  maxTeamSize                     ${cfg.maxTeamSize}`,
 		`  maxDepartmentDepth              ${cfg.maxDepartmentDepth}`,
-		`  growthApprovalThreshold         ${formatGrowthRatio(cfg.growthApprovalThreshold)}`,
+		`  hireApprovalMinSize             ${cfg.hireApprovalMinSize}`,
+		`  growthApprovalThreshold         ${formatGrowthRatio(cfg.growthApprovalThreshold, lang)}`,
 		`  rackSize                        ${cfg.rackSize}`,
 		`  stallTimeoutMs                  ${formatDurationMs(cfg.stallTimeoutMs, "120s")}`,
-		`  taskTimeoutMs                   ${formatDurationMs(cfg.taskTimeoutMs, "关闭")}`,
-		`  maxTaskDurationMs               ${formatDurationMs(cfg.maxTaskDurationMs, "不限")}`,
+		`  taskTimeoutMs                   ${formatDurationMs(cfg.taskTimeoutMs, offLabel(lang))}`,
+		`  maxTaskDurationMs               ${formatDurationMs(cfg.maxTaskDurationMs, unlimitedLabel(lang))}`,
 		`  view.motion                     ${cfg.view?.motion ?? "on"}`,
 		`  view.ascii                      ${cfg.view?.ascii ? "true" : "false"}`,
-		"快捷修改：/steward settings set <key> <value> [--global|--project|--team]",
+		footer,
 	].join("\n");
 }

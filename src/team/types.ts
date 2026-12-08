@@ -229,15 +229,19 @@ export function maxUsage(a: MemberUsage | undefined, b: MemberUsage | undefined)
 }
 
 export interface StewardConfig {
+	/** Project primary language for Steward UI/settings (`"en"` default, `"zh"` supported). */
+	language: StewardLanguage;
 	/** Sessions hosted per rack process. */
 	rackSize: number;
 	/** Hard cap on total team size. */
 	maxTeamSize: number;
 	/** Maximum nested department depth (default 2: boss -> L1 dept -> L2 sub-dept -> staff, 3 management tiers). */
 	maxDepartmentDepth: number;
-	/** Fractional growth requiring approval when the resulting team has at least 10 members (ceil(current * ratio)). */
+	/** Minimum resulting team size at which expansion batches are subject to growth approval (default 10; < threshold auto-approved). */
+	hireApprovalMinSize: number;
+	/** Fractional growth requiring approval when the resulting team reaches hireApprovalMinSize (ceil(current * ratio)). */
 	growthApprovalThreshold: number;
-	/** Legacy compatibility field retained for config parsing; expansion approval at >=10 members follows growthApprovalThreshold. */
+	/** Legacy compatibility field retained for config parsing; expansion approval follows hireApprovalMinSize + growthApprovalThreshold. */
 	absoluteApprovalThreshold: number;
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;
@@ -266,6 +270,10 @@ export interface StewardConfig {
 	roleModels?: Partial<Record<MemberRole, string>>;
 	/** 按角色配置的默认思考强度（如 `{ worker: "low", planner: "high" }`）。 */
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel>>;
+	/** 按部门层级（`"1"` = 一级部长、`"2"` = 二级部长…）单独配置的默认模型；未配层级默认继承直属上级模型。 */
+	managerModels?: Record<string, string>;
+	/** 按部门层级（`"1"` = 一级部长、`"2"` = 二级部长…）单独配置的默认思考强度；未配层级默认继承直属上级。 */
+	managerThinking?: Record<string, ThinkingLevel>;
 	/** 是否为 boss 与全体成员启用 Pi 的 codemode 批量脚本工具（默认 true，设为 false 可关闭）。 */
 	codemode: boolean;
 	/** 是否为只读角色（reviewer）的 bash 启用 Linux bubblewrap 只读沙箱（默认 true；不可用时退回角色约定）。 */
@@ -301,13 +309,18 @@ export interface MemberCompactionConfig {
 	maxTokens?: number;
 }
 
+/** 主体语言选项（默认 `"en"`，保留完整中文 `"zh"` 切换）。 */
+export type StewardLanguage = "en" | "zh";
+
 /** 回执投递方式。 */
 export type BossDelivery = "auto" | "steer" | "queue";
 
 export const DEFAULT_CONFIG: StewardConfig = {
+	language: "en",
 	rackSize: 6,
 	maxTeamSize: 30,
 	maxDepartmentDepth: 2,
+	hireApprovalMinSize: 10,
 	growthApprovalThreshold: 0.3,
 	absoluteApprovalThreshold: 9,
 	stallTimeoutMs: 120_000,

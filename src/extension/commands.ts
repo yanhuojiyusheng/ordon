@@ -27,6 +27,7 @@ import {
 	formatSettingsSummary,
 	openStewardSettingsDialog,
 	parseSettingCliAssignment,
+	scopeShortLabel,
 	type AvailableModelOption,
 	type StewardSettingsBridge,
 } from "../tui/settings.js";
@@ -506,14 +507,11 @@ function collectAvailableModels(ctx: StewardCommandDeps["ctx"]): AvailableModelO
 	return out;
 }
 
-function scopeShortName(scope: ConfigScope): string {
-	return scope === "global" ? "全局" : scope === "team" ? "当前团队" : "项目";
-}
-
 function fullConfigOf(partial: StewardCommandDeps["runtime"]["config"]): StewardConfig {
 	return {
 		...DEFAULT_CONFIG,
 		...partial,
+		language: partial.language === "zh" || partial.language === "en" ? partial.language : DEFAULT_CONFIG.language,
 		bossDelivery:
 			partial.bossDelivery === "steer" || partial.bossDelivery === "queue" || partial.bossDelivery === "auto"
 				? partial.bossDelivery
@@ -530,23 +528,46 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 	const isNamedTeam = (runtime.paths.teamName ?? DEFAULT_TEAM) !== DEFAULT_TEAM;
 	const availableScopes: ConfigScope[] = isNamedTeam ? ["team", "project", "global"] : ["project", "team", "global"];
 	const defaultScope: ConfigScope = isNamedTeam ? "team" : "project";
+	const currentLang = () => fullConfigOf(runtime.config).language;
 
 	const applyHotPatch = (patch: ConfigPatch, scope: ConfigScope, label?: string): { ok: boolean; message: string } => {
 		if (typeof runtime.updateConfig !== "function") {
-			return { ok: false, message: "当前运行时不支持热更新配置" };
+			const lang = currentLang();
+			return {
+				ok: false,
+				message: lang === "zh" ? "当前运行时不支持热更新配置" : "Runtime does not support hot config updates",
+			};
 		}
 		try {
 			const res = runtime.updateConfig(patch, { scope });
+			const lang = res.config.language ?? currentLang();
 			deps.onConfigUpdated?.({ codemodeChanged: res.codemodeChanged });
-			const memberNote = res.dirtyMembers > 0 ? ` · ${res.dirtyMembers} 名在岗成员将在下次派活平滑同步` : "";
-			const bossNote = res.codemodeChanged ? " · Boss codemode 已即时热切换" : "";
-			const prefix = label ? `${label}` : "配置已更新";
+			const scopeName = scopeShortLabel(res.scope, lang);
+			if (lang === "zh") {
+				const memberNote = res.dirtyMembers > 0 ? ` · ${res.dirtyMembers} 名在岗成员将在下次派活平滑同步` : "";
+				const bossNote = res.codemodeChanged ? " · Boss codemode 已即时热切换" : "";
+				const prefix = label ? `${label}` : "配置已更新";
+				return {
+					ok: true,
+					message: `已保存并热生效（${scopeName}）：${prefix}${memberNote}${bossNote}`,
+				};
+			}
+			const memberNote = res.dirtyMembers > 0 ? ` · ${res.dirtyMembers} member(s) will sync on next turn` : "";
+			const bossNote = res.codemodeChanged ? " · Boss codemode toggled live" : "";
+			const prefix = label ? `${label}` : "Settings updated";
 			return {
 				ok: true,
-				message: `已保存并热生效（${scopeShortName(res.scope)}）：${prefix}${memberNote}${bossNote}`,
+				message: `Saved & hot-applied (${scopeName}): ${prefix}${memberNote}${bossNote}`,
 			};
 		} catch (error) {
-			return { ok: false, message: `保存配置失败：${(error as Error).message}` };
+			const lang = currentLang();
+			return {
+				ok: false,
+				message:
+					lang === "zh"
+						? `保存配置失败：${(error as Error).message}`
+						: `Failed to save settings: ${(error as Error).message}`,
+			};
 		}
 	};
 
@@ -574,7 +595,7 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 			}
 		}
 		const [keyRaw = "", ...valParts] = positional;
-		const parsed = parseSettingCliAssignment(keyRaw, valParts.join(" "));
+		const parsed = parseSettingCliAssignment(keyRaw, valParts.join(" "), currentLang());
 		if (!parsed.ok) {
 			ctx.ui.notify(parsed.message, "warning");
 			return;
@@ -585,8 +606,11 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 	}
 
 	if (rest.length > 0) {
+		const lang = currentLang();
 		ctx.ui.notify(
-			"用法：/steward settings（交互面板）| /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]",
+			lang === "zh"
+				? "用法：/steward settings（交互面板）| /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]"
+				: "Usage: /steward settings (interactive) | /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]",
 			"warning",
 		);
 		return;
@@ -596,11 +620,13 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 		getConfig: () => fullConfigOf(runtime.config),
 		getAvailableScopes: () => availableScopes,
 		getInitialScope: () => defaultScope,
-		describeScope: (scope) => {
+		describeScope: (scope, lang) => {
+			const effectiveLang = lang ?? currentLang();
+			const shortName = scopeShortLabel(scope, effectiveLang);
 			try {
-				return `${scopeShortName(scope)} (${resolveConfigScopePath(runtime.paths, scope)})`;
+				return `${shortName} (${resolveConfigScopePath(runtime.paths, scope)})`;
 			} catch {
-				return scopeShortName(scope);
+				return shortName;
 			}
 		},
 		getAvailableModels: () => collectAvailableModels(ctx),
