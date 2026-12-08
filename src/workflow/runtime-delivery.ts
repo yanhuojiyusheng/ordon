@@ -669,7 +669,9 @@ export class DeliveryController {
 						}
 					}
 				}
-				void this.host.syncMemberContext(sender.name, true).catch(() => {});
+				// 交卷进入 pending_review 属于成员自身发起的纯任务收敛，不强制重锚：
+				// 成员上下文尾部已有本轮 report(done) 工具结果，强重锚会在收尾轮次或紧接的 wait/board 击穿 50k~96k 前缀缓存。
+				void this.host.syncMemberContext(sender.name, false).catch(() => {});
 			}
 		}
 		// done：成功登记只认锁内那份快照（可能来自 reload 之后重建、assigner 已换的行）。

@@ -2448,7 +2448,9 @@ export class TaskController {
 
 		const remainingForTarget = this.assignedTasksOf(target);
 		this.host.refreshMemberPlanStatus(target);
-		await this.host.syncMemberContext(target, true);
+		// 仅取消作废（cancelled）需要立刻强重锚打断旧目标；常规验收结单（done）属于纯收敛，
+		// 走不强重锚同步，避免在成员刚交卷收尾的最后一轮击穿 50k~96k 前缀缓存。
+		await this.host.syncMemberContext(target, outcome === "cancelled");
 		this.host.broadcastMemberContexts(false);
 
 		this.host.emitViz({
@@ -2470,11 +2472,10 @@ export class TaskController {
 		const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
 		const notice = `[steward] 任务 ${cleanId} 已由 ${actorLabel} ${actionLabel}${summaryNote}。${remainingForTarget.length === 0 ? "当前已无剩余任务，可保持空闲。" : `当前仍有 ${remainingForTarget.length} 项在途任务（见最新状态块 [TASKS]）。`}`;
 		if (this.host.team.members[target] && !this.host.stoppingMembers.has(target)) {
-			// 若刚中止了 `cleanId` 的旧回合（可能刚由 `requeueSurvivingConcurrentTasks` 排起下一单），
-			// 或成员正在收尾刚结掉的 `cleanId` 且剩余任务全在队列里等待出队，一律走 `pool.say` 只记历史不唤醒，
-			// 避免与新出队任务的 `pool.runTask` 抢跑开新回合或把成员唤醒在已结单任务的僵尸回合里；
-			// 仅在运行中且无上述竞态风险，或正在等待另一条已激活任务时才用 `pool.insert`。
+			// 常规验收结单（done）一律走静默 `pool.say` 只记历史不唤醒：成员已交卷，无需再拉起一轮空跑去回复“知道了”，
+			// 也不会打断正在并发执行的下一条任务；仅取消作废（cancelled）且成员仍在运行/等待其它活跃任务时才 `pool.insert` 叫停纠偏。
 			const shouldWake =
+				outcome === "cancelled" &&
 				!abortedFinishedTurn &&
 				!hasQueuedOnlyOnFinishedTurn &&
 				(memberStatus === "running" || (memberStatus === "waiting" && !runningFinishedTask && hasActiveRemaining));

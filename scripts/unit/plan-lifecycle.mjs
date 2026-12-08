@@ -614,3 +614,147 @@ await check("worker 多活跃 plan：非 git 重激活可达，显式 taskId 提
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错回执，且 finish_task(done) 不强制重锚、不 pool.insert 额外唤醒", async () => {
+	const { createMemberTools } = await load("tools/member/index.js");
+	const { dir, paths } = freshProject("post-report-plan-and-finish-done");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "r1", codename: "小满", role: "reviewer", department: "" }]);
+	saveTeam(paths, team);
+
+	// 1) 工具层：report(done) 回执明确提示无需再调 plan；即使惯性补调全 done plan（无论 pending_review 还是已被 finish_task 结单）
+	//    也返回温和无错幂等回执，而外部/未知 taskId 仍严格拒绝。
+	let openTasks = [{ taskId: "t-rev-1", state: "active" }];
+	const emitted = [];
+	const tools = createMemberTools(
+		["report", "plan"],
+		1,
+		"reviewer",
+		"",
+		(ev) => {
+			emitted.push(ev);
+			return true;
+		},
+		() => undefined,
+		() => "",
+		() => openTasks,
+	);
+	const reportTool = tools.find((t) => t.name === "report");
+	const planTool = tools.find((t) => t.name === "plan");
+	assert(reportTool && planTool, "reviewer 应同时拥有 report 与 plan 工具");
+
+	const rptRes = await reportTool.execute("r-1", { kind: "done", taskId: "t-rev-1", text: "结论：可验收" });
+	assert(!rptRes.isError && rptRes.content[0].text.includes("无需再调 plan"), `report(done) 回执应提醒无需再调 plan：${rptRes.content[0]?.text}`);
+
+	// 场景 A：刚交卷进入 pending_review，模型补调全 done plan → 温和无错
+	openTasks = [{ taskId: "t-rev-1", state: "pending_review" }];
+	const planPending = await planTool.execute("p-1", {
+		taskId: "t-rev-1",
+		steps: [
+			{ title: "核查源码", status: "done" },
+			{ title: "提交报告", status: "done" },
+		],
+	});
+	assert(!planPending.isError && planPending.content[0].text === "Plan already archived on report(done)", `pending_review 后补勾全 done 应温和无错：${JSON.stringify(planPending)}`);
+
+	// 场景 B：主管已秒调 finish_task(done) 移出账本，模型省略 taskId 补调全 done plan → 温和无错
+	openTasks = [];
+	const planClosed = await planTool.execute("p-2", {
+		steps: [
+			{ title: "核查源码", status: "done" },
+			{ title: "提交报告", status: "done" },
+		],
+	});
+	assert(!planClosed.isError && planClosed.content[0].text === "Plan already archived on report(done)", `已结单后省略 taskId 补勾全 done 应温和无错：${JSON.stringify(planClosed)}`);
+
+	// 场景 C：未知/他人工单 taskId 仍严格拒绝（不破坏跨归属安全边界）
+	const planForeign = await planTool.execute("p-3", {
+		taskId: "t-other-999",
+		steps: [
+			{ title: "核查源码", status: "done" },
+			{ title: "提交报告", status: "done" },
+		],
+	});
+	assert(planForeign.isError === true, `非本人刚交卷的未知 taskId 仍必须拒绝：${JSON.stringify(planForeign)}`);
+
+	// 2) 运行时层：report(done) 与 finish_task(done) 同步上下文时 reanchor=false，且 finish_task(done) 走静默 pool.say 不再用 pool.insert 唤醒成员
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	rt.start();
+	const contextCalls = [];
+	const insertCalls = [];
+	const sayCalls = [];
+	rt.pool.setContext = async (name, ctx) => {
+		contextCalls.push({ name, reanchor: ctx?.reanchor === true, scope: ctx?.scope });
+	};
+	rt.pool.insert = async (name, text) => {
+		insertCalls.push({ name, text });
+		return "";
+	};
+	rt.pool.say = async (name, text) => {
+		sayCalls.push({ name, text });
+	};
+	try {
+		const now = Date.now();
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-done-1", {
+				taskId: "t-done-1",
+				target: "r1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "复审任务 1",
+				state: "active",
+				reportPath: `${paths.reports}/t-done-1.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			tasks.set("t-cancel-1", {
+				taskId: "t-cancel-1",
+				target: "r1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "待取消任务",
+				state: "active",
+				reportPath: `${paths.reports}/t-cancel-1.md`,
+				createdAt: now,
+				generation: 1,
+			});
+			markDirty();
+		}, { strict: true });
+		rt.tracker.begin("r1", "t-done-1");
+
+		// 交卷 t-done-1：syncMemberContext 不应带 reanchor=true
+		contextCalls.length = 0;
+		rt.delivery.deliverReport(rt.team.members.r1, { kind: "report", reportKind: "done", escalate: false, taskId: "t-done-1", text: "结论：可验收" });
+		await new Promise((r) => setTimeout(r, 20));
+		const reportCtx = contextCalls.filter((c) => c.name === "r1");
+		assert(reportCtx.length > 0 && reportCtx.every((c) => !c.reanchor), `report(done) 不得强制 reanchor：${JSON.stringify(reportCtx)}`);
+
+		// 主管秒调 finish_task(done)（此时 r1 仍在 running）：不强重锚，且走 pool.say 不走 pool.insert
+		contextCalls.length = 0;
+		insertCalls.length = 0;
+		sayCalls.length = 0;
+		const finDone = await rt.finishTask("boss", "t-done-1", { outcome: "done" });
+		assert(finDone.ok, `finish_task(done) 应成功：${finDone.message}`);
+		assert(
+			contextCalls.filter((c) => c.name === "r1").every((c) => !c.reanchor),
+			`finish_task(done) 不得强制 reanchor：${JSON.stringify(contextCalls)}`,
+		);
+		assert(insertCalls.length === 0, `finish_task(done) 不得用 pool.insert 唤醒成员多跑一轮：${JSON.stringify(insertCalls)}`);
+		assert(sayCalls.some((c) => c.name === "r1" && c.text.includes("t-done-1")), `finish_task(done) 应走静默 pool.say：${JSON.stringify(sayCalls)}`);
+
+		// 对照：finish_task(cancelled) 仍需强重锚 + 通知运行中成员停活
+		contextCalls.length = 0;
+		insertCalls.length = 0;
+		const finCancel = await rt.finishTask("boss", "t-cancel-1", { outcome: "cancelled", summary: "需求作废" });
+		assert(finCancel.ok, `finish_task(cancelled) 应成功：${finCancel.message}`);
+		assert(
+			contextCalls.some((c) => c.name === "r1" && c.reanchor === true),
+			`finish_task(cancelled) 必须带 reanchor=true：${JSON.stringify(contextCalls)}`,
+		);
+		assert(insertCalls.some((c) => c.name === "r1" && c.text.includes("t-cancel-1")), `finish_task(cancelled) 应唤醒运行中成员：${JSON.stringify(insertCalls)}`);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

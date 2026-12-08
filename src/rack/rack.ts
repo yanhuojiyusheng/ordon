@@ -240,10 +240,19 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 	if (!raw || typeof raw !== "object") return null;
 	const rec = raw as Partial<MemberContextBlock>;
 	if (typeof rec.state !== "string" || typeof rec.scope !== "string") return null;
+	let taskScopeEntries: Record<string, string> | undefined;
+	if (rec.taskScopeEntries && typeof rec.taskScopeEntries === "object" && !Array.isArray(rec.taskScopeEntries)) {
+		taskScopeEntries = {};
+		for (const [k, v] of Object.entries(rec.taskScopeEntries)) {
+			if (typeof v === "string") taskScopeEntries[k] = v;
+		}
+	}
 	return {
 		state: rec.state,
 		scope: rec.scope,
 		...(typeof rec.lazyScope === "string" ? { lazyScope: rec.lazyScope } : {}),
+		...(typeof rec.taskScopeBase === "string" ? { taskScopeBase: rec.taskScopeBase } : {}),
+		...(taskScopeEntries !== undefined ? { taskScopeEntries } : {}),
 		...(rec.reanchor === true ? { reanchor: true } : {}),
 	};
 }
@@ -277,12 +286,14 @@ function createMemberContextExtension(
 			const fresh = attachMemberCwdBlock(rawFresh, ctx?.cwd || sessionCwd);
 			const messages = memberLive.apply(name, baseMessages, fresh);
 			trace.onContext(baseMessages, memberLive.didReanchor(name));
-			// reanchor 是一次性信号：首次消费后立刻复位，同时保留 lazyScope 避免下轮误判变脏。
+			// reanchor 是一次性信号：首次消费后立刻复位，同时保留 lazyScope 与任务纯收敛元数据避免下轮误判变脏。
 			if (rawFresh?.reanchor) {
 				memberContexts.set(name, {
 					state: rawFresh.state,
 					scope: rawFresh.scope,
 					...(rawFresh.lazyScope !== undefined ? { lazyScope: rawFresh.lazyScope } : {}),
+					...(rawFresh.taskScopeBase !== undefined ? { taskScopeBase: rawFresh.taskScopeBase } : {}),
+					...(rawFresh.taskScopeEntries !== undefined ? { taskScopeEntries: rawFresh.taskScopeEntries } : {}),
 				});
 			}
 			return { messages: messages as typeof event.messages };
@@ -1352,7 +1363,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			}
 			case "context": {
 				const name = String(cmd.name);
-				memberContexts.set(name, normalizeContextBlock(cmd.context));
+				const prev = memberContexts.get(name);
+				const next = normalizeContextBlock(cmd.context);
+				// 尚未消费的一次性 reanchor 信号不得被随后到达的广播（reanchor: false）静默冲掉。
+				if (prev?.reanchor && next && !next.reanchor) {
+					next.reanchor = true;
+				}
+				memberContexts.set(name, next);
 				reply(id, true);
 				return;
 			}

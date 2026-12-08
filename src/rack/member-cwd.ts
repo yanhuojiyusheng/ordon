@@ -211,6 +211,8 @@ export function attachMemberCwdBlock(fresh: FreshBlock | null, cwd: string | und
 		state,
 		scope: `${fresh.scope}|cwd=${normalizedCwd}`,
 		...(fresh.lazyScope !== undefined ? { lazyScope: fresh.lazyScope } : {}),
+		...(fresh.taskScopeBase !== undefined ? { taskScopeBase: `${fresh.taskScopeBase}|cwd=${normalizedCwd}` } : {}),
+		...(fresh.taskScopeEntries !== undefined ? { taskScopeEntries: fresh.taskScopeEntries } : {}),
 		...(fresh.reanchor ? { reanchor: true } : {}),
 	};
 }

@@ -63,6 +63,7 @@ const MULTI_TASK_ROLES = new Set(["manager", "worker", "reviewer", "planner"]);
 
 type MemberPlanDetails =
 	| { status: "updated"; taskId: string; note?: string; steps: PlanStep[] }
+	| { status: "archived"; taskId?: string; steps: PlanStep[] }
 	| { status: "error"; ok: false };
 
 export interface MemberActiveTaskRef {
@@ -75,6 +76,7 @@ export function createMemberPlanTool(
 	listOwnOpenTasks: () => MemberActiveTaskRef[],
 	emit: EmitMemberEvent,
 	role?: string,
+	wasRecentlyReportedDone?: (taskId?: string) => boolean,
 ) {
 	const allowMultiTask = role !== undefined && MULTI_TASK_ROLES.has(role);
 	const parameters = allowMultiTask ? multiTaskParameters : singleTaskParameters;
@@ -83,26 +85,48 @@ export function createMemberPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"为当前激活任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块）。1～2 步或琐碎任务禁调。",
-		promptSnippet: "为当前激活任务维护 2～8 步三态清单（1～2 步禁调，不重锚状态块）。",
+			"为当前激活任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块）。1～2 步或琐碎任务禁调；请在 report(done) 交卷之前更新完成，交卷后无需再调 plan。",
+		promptSnippet: "为当前激活任务维护 2～8 步三态清单（1～2 步禁调，交卷前更新，不重锚状态块）。",
 		parameters: parameters as typeof multiTaskParameters,
 		async execute(_id, params) {
 			const checked = validatePlanInput(params);
 			if (!checked.ok) return refused(checked.message);
 
-			const ownOpen = listOwnOpenTasks().filter(
+			const allOwn = listOwnOpenTasks();
+			const ownOpen = allOwn.filter(
 				(t) => t.state === undefined || t.state === "active" || t.state === "queued",
 			);
+			const isClosingPlan = checked.steps.length === 0 || checked.steps.every((s) => s.status === "done");
 			let targetTaskId = checked.taskId;
 			if (targetTaskId) {
 				const found = ownOpen.find((t) => t.taskId === targetTaskId);
 				if (!found) {
+					// 成员在 report(done) 之后习惯性补勾全部 done 或清空计划：
+					// 仅当该 taskId 确属本人待验收单或本会话刚交卷过，返回温和幂等无错回执，避免 isError 刺激多余恢复轮次。
+					const isOwnReportedDone =
+						allOwn.some((t) => t.taskId === targetTaskId && t.state === "pending_review") ||
+						wasRecentlyReportedDone?.(targetTaskId) === true;
+					if (isClosingPlan && isOwnReportedDone) {
+						return {
+							content: [{ type: "text", text: "Plan already archived on report(done)" }],
+							details: { status: "archived", taskId: targetTaskId, steps: checked.steps },
+						};
+					}
 					return refused(`找不到属于你的未结单任务 ${targetTaskId}`);
 				}
 			} else {
 				const active = ownOpen.filter((t) => (t.state ?? "active") === "active");
 				const candidates = active.length > 0 ? active : ownOpen;
 				if (candidates.length === 0) {
+					const hasOwnReportedDone =
+						allOwn.some((t) => t.state === "pending_review") ||
+						wasRecentlyReportedDone?.() === true;
+					if (isClosingPlan && hasOwnReportedDone) {
+						return {
+							content: [{ type: "text", text: "Plan already archived on report(done)" }],
+							details: { status: "archived", steps: checked.steps },
+						};
+					}
 					return refused("你当前没有激活的任务，无需调用 plan。");
 				}
 				if (candidates.length > 1) {

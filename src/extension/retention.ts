@@ -48,6 +48,14 @@ export interface FreshBlock {
 	 */
 	lazyScope?: string;
 	/**
+	 * 成员侧非任务强一致前缀（role/dept/ledger/notes/board/cwd）与当前可执行任务契约表：
+	 * 当 `scope` 变化仅来自任务纯粹收敛（如 `report(done)` / `finish_task(done)` 移除部分或全部活跃单，
+	 * 且 `taskScopeBase` 不变、剩余活跃任务契约未变、调用方未要求 `reanchor: true`）时，原地保缓存降级为 `lazyDirty`，
+	 * 避免收尾轮次或连续交卷时击穿 50k~96k 前缀缓存；新派活、改契约、返工、取消或 `cwd`/看板/笔记变化仍立刻重锚。
+	 */
+	taskScopeBase?: string;
+	taskScopeEntries?: Readonly<Record<string, string>>;
+	/**
 	 * 块里带了一次性提醒（必须让模型「这一轮」就看到）。块在一个 run 内是冻结的，
 	 * 所以这种提醒不能靠改文本，只能重锚一次。
 	 */
@@ -94,7 +102,9 @@ interface Retained {
 	state: string;
 	scope: string;
 	lazyScope: string;
-	/** 是否存在尚未刷新的慢变变更（`lazyScope` 漂移或静默 `PROMPT_DROP` 降级标记）。 */
+	taskScopeBase?: string;
+	taskScopeEntries?: Readonly<Record<string, string>>;
+	/** 是否存在尚未刷新的慢变变更（`lazyScope` 漂移、纯收敛任务变化或静默 `PROMPT_DROP` 降级标记）。 */
 	lazyDirty: boolean;
 	/** 静默 `PROMPT_DROP` 导致的脏标记（不随 `lazyScope` 回到原值而自动清除）。 */
 	dropDirty: boolean;
@@ -406,8 +416,29 @@ export class LiveContext {
 			session.pendingReanchor = false;
 			reset();
 		}
-		// 强一致 scope 变化：立即作废并重锚。
-		if (session.retained !== undefined && session.retained.scope !== fresh.scope) reset();
+		// 强一致 scope 变化：立即作废并重锚；
+		// 例外：成员侧纯任务收敛（`report(done)` / `finish_task(done)` 仅移除已完成任务，非任务基线与剩余活跃任务契约完全未变，
+		// 且调用方未显式要求 `reanchor: true`）时原地保缓存并标 `lazyDirty`，待下次新派活/压缩/兜底时再刷新。
+		if (session.retained !== undefined && session.retained.scope !== fresh.scope) {
+			const isPureTaskDrain =
+				fresh.reanchor !== true &&
+				session.retained.taskScopeBase !== undefined &&
+				fresh.taskScopeBase !== undefined &&
+				session.retained.taskScopeBase === fresh.taskScopeBase &&
+				session.retained.taskScopeEntries !== undefined &&
+				fresh.taskScopeEntries !== undefined &&
+				Object.entries(fresh.taskScopeEntries).every(
+					([id, sig]) => session.retained!.taskScopeEntries![id] === sig,
+				);
+			if (isPureTaskDrain) {
+				if (!session.retained.lazyDirty) {
+					session.retained.lazyDirty = true;
+					session.retained.dirtyTurns = 0;
+				}
+			} else {
+				reset();
+			}
+		}
 		// 历史为空时锚定的块会在真实历史到来后卡在最前面，先重置一次让它落到尾部。
 		// 钉在头部的块本来就在最前面，不适用。
 		if (!pinned && session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
@@ -471,7 +502,7 @@ export class LiveContext {
 					session.retained.lazyDirty = true;
 					session.retained.dirtyTurns = 0;
 				}
-			} else if (session.retained.lazyDirty && !session.retained.dropDirty) {
+			} else if (session.retained.lazyDirty && !session.retained.dropDirty && session.retained.scope === fresh.scope) {
 				// 慢变状态又回到了冻结块一致的值（例如 pause 后迅速 resume），无需重锚。
 				session.retained.lazyDirty = false;
 				session.retained.dirtyTurns = 0;
@@ -508,6 +539,8 @@ export class LiveContext {
 				state: fresh.state,
 				scope: fresh.scope,
 				lazyScope: nextLazyScope,
+				...(fresh.taskScopeBase !== undefined ? { taskScopeBase: fresh.taskScopeBase } : {}),
+				...(fresh.taskScopeEntries !== undefined ? { taskScopeEntries: { ...fresh.taskScopeEntries } } : {}),
 				lazyDirty: false,
 				dropDirty: false,
 				dirtyTurns: 0,

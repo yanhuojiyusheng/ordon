@@ -132,6 +132,8 @@ export interface MemberContextBlock {
 	state: string;
 	scope: string;
 	lazyScope?: string;
+	taskScopeBase?: string;
+	taskScopeEntries?: Record<string, string>;
 	reanchor?: boolean;
 }
 

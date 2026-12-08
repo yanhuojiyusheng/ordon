@@ -83,6 +83,7 @@ export function createReportTool(
 	maybeEmit?: EmitMemberEvent,
 	parentDepartment?: string,
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
+	onReportedDone?: (taskId: string) => void,
 ) {
 	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
 	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : maybeEmit!;
@@ -179,9 +180,13 @@ export function createReportTool(
 				return refused("前台没接住这条汇报（连接已断），等它回来再试。");
 			}
 
+			if (reportKind === "done" && taskId) {
+				onReportedDone?.(taskId);
+			}
+
 			const replyText =
 				reportKind === "done"
-					? `已提交任务${taskId ? ` ${taskId}` : ""} 验收报告，等待上级确认后调用 finish_task 结单。`
+					? `已提交任务${taskId ? ` ${taskId}` : ""} 验收报告，等待上级确认后调用 finish_task 结单（关联计划已自动归档，无需再调 plan；若无其他在途任务请直接结束本轮）。`
 					: reportKind === "progress"
 						? (escalate ? "已同步越级阶段进展，可继续推进剩余工作。" : "已向上级同步阶段进展，可继续推进剩余工作。")
 						: (escalate ? "已提交越级上报给 boss。" : "已提交上报。");

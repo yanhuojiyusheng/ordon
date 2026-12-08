@@ -27,13 +27,28 @@ export function createMemberTools(
 	parentDepartment?: string,
 	callHost?: CallHostRpc,
 ) {
+	const recentReportedDone = new Set<string>();
+	const recordReportedDone = (taskId: string): void => {
+		const clean = taskId.trim();
+		if (!clean) return;
+		recentReportedDone.delete(clean);
+		recentReportedDone.add(clean);
+		if (recentReportedDone.size > 32) {
+			const oldest = recentReportedDone.values().next().value;
+			if (oldest) recentReportedDone.delete(oldest);
+		}
+	};
+	const wasRecentlyReportedDone = (taskId?: string): boolean =>
+		taskId ? recentReportedDone.has(taskId.trim()) : recentReportedDone.size > 0;
 	return [
 		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("update_task") ? [createMemberUpdateTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("rework_task") ? [createMemberReworkTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit, callHost)] : []),
-		...(tools.includes("plan") ? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role)] : []),
+		...(tools.includes("plan")
+			? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role, wasRecentlyReportedDone)]
+			: []),
 		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit, callHost)] : []),
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit, callHost)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit, callHost)] : []),
@@ -42,6 +57,8 @@ export function createMemberTools(
 		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),
 		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit, callHost)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
-		...(tools.includes("report") ? [createReportTool(generation, role, department, emit, parentDepartment, listOwnOpenTasks)] : []),
+		...(tools.includes("report")
+			? [createReportTool(generation, role, department, emit, parentDepartment, listOwnOpenTasks, recordReportedDone)]
+			: []),
 	];
 }

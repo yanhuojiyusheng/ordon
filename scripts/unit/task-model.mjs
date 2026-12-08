@@ -400,9 +400,13 @@ await check("task-model/lifecycle：审查部↔修复部跨部协作、并行�
 			if (name === "m_fix") await holdFix.promise;
 			return { status: "done", text: "回合结束" };
 		};
+		const said = [];
 		runtime.pool.insert = async (name, text) => {
 			inserted.push({ name, text });
 			return "";
+		};
+		runtime.pool.say = async (name, text) => {
+			said.push({ name, text });
 		};
 		runtime.start();
 		const handler = runtime.pool.eventHandlers[0];
@@ -489,8 +493,12 @@ await check("task-model/lifecycle：审查部↔修复部跨部协作、并行�
 			`老周结单后状态块应切回 idle：${runtime.memberContextOf("m_fix").state}`,
 		);
 		assert(
-			inserted.some((m) => m.name === "m_fix" && m.text.includes(`任务 ${t2Id}`) && m.text.includes("验收结单")),
-			`老周应收到结单通知：${JSON.stringify(inserted)}`,
+			said.some((m) => m.name === "m_fix" && m.text.includes(`任务 ${t2Id}`) && m.text.includes("验收结单")),
+			`老周应收到静默结单通知（pool.say 不唤醒空跑）：${JSON.stringify(said)}`,
+		);
+		assert(
+			!inserted.some((m) => m.name === "m_fix" && m.text.includes(`任务 ${t2Id}`) && m.text.includes("验收结单")),
+			`done 结单通知不得通过 pool.insert 唤醒成员：${JSON.stringify(inserted)}`,
 		);
 
 		// 清理在途 mock 任务

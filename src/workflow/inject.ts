@@ -83,6 +83,8 @@ export interface StewardState {
 	state: string;
 	scope: string;
 	lazyScope?: string;
+	taskScopeBase?: string;
+	taskScopeEntries?: Record<string, string>;
 	reanchor?: boolean;
 	pinned?: boolean;
 }
@@ -915,31 +917,52 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 			formatMemberTasks(tasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
 	);
 
-	// 成员侧双层 scope：
-	// - 强一致 scope：自身角色/部门、个人交接笔记、本级看板正文（[BOARD]）与自身工单变化时立刻重锚；
-	// - 慢变 lazyScope：同事名单（[TEAM]）、上级任务标题与上一级看板大纲走搭便车 + 33 轮兜底（改上级正文不动标题零重锚）；
+	// 成员侧双层 scope + 纯收敛保缓存元数据：
+	// - 强一致 scope：自身角色/部门、个人交接笔记、本级看板正文（[BOARD]）与可执行工单（active/queued）变化进入 scope；
+	// - 慢变 lazyScope：同事名单（[TEAM]）、上级任务标题、上一级看板大纲与 pending_review 待验收单号走搭便车 + 33 轮兜底；
+	// - taskScopeBase / taskScopeEntries：仅记录非任务基线与 active/queued 工单的槽位无关契约指纹，
+	//   供 LiveContext 识别「report(done) / finish_task(done) 纯收敛（无新单/无改契约/无取消）」，原地保缓存不炸前缀；
 	// - [FACTS] 与 plan 不进任一 scope（下次自然重锚/切单时顺带刷新，避免并行多 worker 任一人完工把全员在途缓存集体打穿）。
 	const slots = taskRenderSlots(tasks);
-	const scope = [
+	const actionableTasks = tasks.filter((t) => t.state === "active" || t.state === "queued");
+	const reviewTasks = tasks.filter((t) => t.state === "pending_review");
+	const taskScopeBase = [
 		member.role,
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
 		// [NOTES] 的截断提示只指路文件、不写字数：纯长度变化不该漂移。
 		visibleBodySignature(notes, MEMBER_NOTES_MAX_CHARS),
 		renderedSignature(board, BOARD_MAX_CHARS),
-		tasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, slots)}`).join(","),
+	].join("|");
+	const taskScopeEntries: Record<string, string> = {};
+	for (const t of actionableTasks) {
+		taskScopeEntries[t.taskId] = [
+			t.state,
+			shortHash(t.text),
+			shortHash(t.lastReworkText ?? ""),
+			t.worktreeBranch ?? "",
+			t.title ?? "",
+			t.parentTaskId ?? "",
+		].join(":");
+	}
+	const scope = [
+		taskScopeBase,
+		actionableTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, slots)}`).join(","),
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
 		// 上级任务标题只对 Current 渲染（"上级任务: … · 标题"），其余条目看不到它。
 		slots.current?.parentTitle ?? "",
 		shortHash(parentOutline),
+		reviewTasks.map((t) => t.taskId).join(","),
 	].join("|");
 
 	return {
 		state: lines.join("\n"),
 		scope,
 		lazyScope,
+		taskScopeBase,
+		taskScopeEntries,
 		...(input.reanchor ? { reanchor: true } : {}),
 	};
 }

@@ -2416,3 +2416,81 @@ await check("注入缓存：指纹与「实际渲染物」逐项对齐（Next 12
 	assert(notesUnder.scope !== notesOver.scope, "跨过截断线新增「已截断」提示行，scope 必须失效");
 	assert(notesLeft.scope !== notesOne.scope, "前置：笔记正文本身必须仍在指纹里");
 });
+
+await check("缓存：成员 report(done) 与 finish_task(done) 纯任务收敛原地保缓存不重锚；新单/改契约/返工/取消/切目录立刻重锚", async () => {
+	const { buildMemberState } = await load("workflow/inject.js");
+	const { LiveContext } = await load("extension/retention.js");
+	const { attachMemberCwdBlock } = await load("rack/member-cwd.js");
+
+	const team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp/proj",
+		departments: [{ name: "质量部", manager: "m1", members: ["m1", "r1"] }],
+		members: {
+			m1: { name: "m1", codename: "阿岚", role: "manager", department: "质量部", hiredAt: "", sessionFile: "" },
+			r1: { name: "r1", codename: "小满", role: "reviewer", department: "质量部", hiredAt: "", sessionFile: "" },
+		},
+	};
+	const mkTask = (taskId, state, text = `复审 ${taskId}`, extra = {}) => ({
+		taskId,
+		assigner: "m1",
+		assignerLabel: "阿岚",
+		state,
+		text,
+		...extra,
+	});
+	const block = (tasks, opts = {}) =>
+		attachMemberCwdBlock(
+			buildMemberState({
+				member: team.members.r1,
+				team,
+				board: "质量基线",
+				tasks,
+				...(opts.reanchor ? { reanchor: true } : {}),
+			}),
+			opts.cwd ?? "/tmp/proj",
+		);
+
+	const live = new LiveContext();
+	const baseMsgs = [{ role: "user", content: "开始复审" }];
+	// 1) 首轮锚定 3 条并行复审单
+	live.apply("r1", baseMsgs, block([mkTask("t1", "active"), mkTask("t2", "active"), mkTask("t3", "active")]));
+	const afterReport1 = [...baseMsgs, { role: "assistant", content: "report done t1" }];
+	// 2) 连续交卷 t1 -> t2 -> t3 及主管秒结单：纯任务收敛不得重锚击穿缓存
+	live.apply("r1", afterReport1, block([mkTask("t1", "pending_review"), mkTask("t2", "active"), mkTask("t3", "active")]));
+	assert(!live.didReanchor("r1"), "多单并行交卷 t1（进入 pending_review）不得触发重锚");
+
+	const afterFinish1 = [...afterReport1, { role: "assistant", content: "continue t2" }];
+	live.apply("r1", afterFinish1, block([mkTask("t2", "active"), mkTask("t3", "active")]));
+	assert(!live.didReanchor("r1"), "主管 finish_task(done) 移除已交卷 t1 不得触发重锚");
+
+	const afterReportAll = [...afterFinish1, { role: "assistant", content: "report done t2 & t3" }];
+	live.apply("r1", afterReportAll, block([mkTask("t2", "pending_review"), mkTask("t3", "pending_review")]));
+	assert(!live.didReanchor("r1"), "全部活跃单交卷收敛为空不得在收尾轮触发重锚");
+
+	const afterFinishAll = [...afterReportAll, { role: "assistant", content: "closing sentence" }];
+	live.apply("r1", afterFinishAll, block([]));
+	assert(!live.didReanchor("r1"), "全部结单转空闲（无 reanchor）不得在收尾轮触发重锚");
+
+	// 3) 派新任务 t4：新增 taskId 不在原集合，必须立刻重锚
+	const afterNewTask = [...afterFinishAll, { role: "user", content: "新任务 t4" }];
+	live.apply("r1", afterNewTask, block([mkTask("t4", "active")]));
+	assert(live.didReanchor("r1"), "新派任务 t4 必须立刻重锚");
+
+	// 4) 修订契约 / 返工：契约指纹变化，必须立刻重锚
+	const afterRework = [...afterNewTask, { role: "user", content: "返工 t4" }];
+	live.apply("r1", afterRework, block([mkTask("t4", "active", "复审 t4", { lastReworkText: "补查边界" })]));
+	assert(live.didReanchor("r1"), "rework 写入 lastReworkText 必须立刻重锚");
+
+	// 5) 取消作废（reanchor: true）：即使任务收敛为空也必须立刻重锚
+	const afterCancel = [...afterRework, { role: "user", content: "取消 t4" }];
+	live.apply("r1", afterCancel, block([], { reanchor: true }));
+	assert(live.didReanchor("r1"), "finish_task(cancelled) 带 reanchor:true 必须立刻重锚");
+
+	// 6) 切换工作目录（worktree）：cwd 变化进 taskScopeBase，必须立刻重锚
+	live.apply("r1", afterCancel, block([mkTask("t5", "active")], { cwd: "/tmp/proj" }));
+	const afterCwd = [...afterCancel, { role: "assistant", content: "working" }];
+	live.apply("r1", afterCwd, block([mkTask("t5", "active")], { cwd: "/tmp/proj-wt" }));
+	assert(live.didReanchor("r1"), "切换工作目录必须立刻重锚");
+});
