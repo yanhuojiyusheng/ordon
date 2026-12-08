@@ -91,7 +91,7 @@ type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;
  *
  * `src/rack/member-tasks.ts` 的读盘校验带同一份字面量：rack 子进程钩 `--experimental-strip-types`，
  * 只能值导入带 `.ts` 后缀的模块，导不了这里的常量，故两处各置一份，由
- * `scripts/unit/task-ledger-persist.mjs` 的 F 系列用例锁住「同一坏账本两侧判定一致」。
+ * `test/workflow/task-store-format-and-recovery.test.ts` / `task-store-legacy-package.test.ts` / `task-store-v1-snapshot-settle.test.ts` 的 F 系列用例锁住「同一坏账本两侧判定一致」。
  */
 export const TASK_LEDGER_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
 

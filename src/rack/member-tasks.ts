@@ -47,7 +47,7 @@ interface DiskHistoryParent {
  * 账本合法状态：与 `src/workflow/task-store.ts` 的 `TASK_LEDGER_STATES` 同一集合。
  *
  * rack 子进程钩 `--experimental-strip-types`，只能值导入带 `.ts` 后缀的模块，`task-store.ts` 的值导入
- * 全带 `.js` 后缀，导不进来；两处各置一份字面量，由 `scripts/unit/task-ledger-persist.mjs` 的 F 系列用例
+ * 全带 `.js` 后缀，导不进来；两处各置一份字面量，由 `test/workflow/task-store-format-and-recovery.test.ts` / `task-store-legacy-package.test.ts` 的 F 系列用例
  * 锁住「同一账本两侧判定一致」。
  */
 const DISK_LEDGER_STATES: readonly string[] = ["active", "queued", "pending_review"];
@@ -189,7 +189,7 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
  * 已结单/停止的任务历史（`task-history.jsonl`，兼容旧位置文件）里的 taskId 集合。
  *
  * 前台 `settledTaskIds()`（`src/workflow/task-store.ts`）的镜像：rack 子进程走 strip-types 不能值导入重逻辑，
- * 只能自解析，由 `scripts/unit/task-ledger-persist.mjs` 的两侧断言锁一致。
+ * 只能自解析，由 `test/workflow/task-store-v1-snapshot-settle.test.ts` 的两侧断言锁一致。
  * 证据边界：只认**终结态**（`done`/`cancelled`/`stopped`）；普通/非终结历史行不得把有效旧单隐去；
  * 历史缺失或读不出 = 没有证据，按「从未迁入」照常补位。taskId 全仓唯一不回收，角色/target 不参与判定。
  */

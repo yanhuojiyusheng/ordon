@@ -196,7 +196,7 @@ Esc 暂缓 · /steward status 可重新打开
   拒绝雇佣
 """
 
-# 与 scripts/unit/panel-render.mjs 断言一致的真实渲染形状：成员视图，窗口内保留
+# 与 test/tui/panel-render.test.ts 断言一致的真实渲染形状：成员视图，窗口内保留
 # 缩进、代码块和 `▸` 实时行。用于验证解析器能吃下产品实际输出，而不只是夹具。
 REAL_FRAME = "\n".join(
     [

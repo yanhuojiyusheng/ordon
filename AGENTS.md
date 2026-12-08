@@ -16,8 +16,8 @@ pi-steward 是一个面向多角色、层级化 AI 团队协作的 pi 扩展。�
 - **语言与静态规范**：TypeScript 使用 `NodeNext` + `erasableSyntaxOnly`；`biome.json` 强制禁止显式 `any`。
 - **源码直跑红线（Strip-Types）**：`src/rack/rack.ts` 及其直接值导入链会被 Node `--experimental-strip-types` 直跑加载，值导入必须保留 `.ts` 后缀，禁止引入重依赖或非 `.ts` 相对值导入。
 - **锁与脱敏红线**：`withStateLock` 等 SQLite 同步锁**严禁传入 `async` 回调或跨 `await` 持锁**；所有状态文件、日志与时间线落盘必须经 M13 脱敏（严禁写入未脱敏命令或工具参数）。
-- **提交前校验**：改动代码、提示词、工具描述或命令后，必须同步更新相关单测与文档并运行 `pnpm check`（双轨期涵盖 `tsc --noEmit`、`tsc -p tsconfig.test.json --noEmit`、`biome lint src test scripts`、`vitest run`、`pnpm unit`、`pnpm check:docs`、`pnpm check:strip-types`）。
-- **测试双轨与新用例入口（迁移期）**：新功能与新缺陷回归**一律写在 `test/**/*.test.ts`**（真正的 `it`/`expect`，静态 `import` `src/` 源码，共享夹具放 `test/helpers/`），禁止再向 `scripts/unit/*.mjs` 新增用例；旧域迁入 `test/` 时须删旧 `.mjs` **并同步从 `scripts/unit.mjs` 的 `suites` 清单移除该域**（runner 对清单与目录做强对账，不是自动发现）。
+- **提交前校验**：改动代码、提示词、工具描述或命令后，必须同步更新相关单测与文档并运行 `pnpm check`（涵盖 `tsc --noEmit`、`tsc -p tsconfig.test.json --noEmit`、`biome lint src test scripts`、`pnpm unit`（即 `vitest run`）、`pnpm check:docs`、`pnpm check:strip-types`）。
+- **测试单轨（Vitest）**：新旧用例**一律写在 `test/**/*.test.ts`**（真正的 `it`/`expect`，静态 `import` `src/` 源码，共享夹具放 `test/helpers/`）；旧 `scripts/unit.mjs` runner 与 `scripts/unit/` 目录已在 Phase 4 退役，禁止复活或在其路径下新增用例（`check:docs` 断言二者不存在）。
 
 ## 仓库索引
 

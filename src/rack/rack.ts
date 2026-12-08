@@ -1401,7 +1401,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	const { session } = entry;
 	try {
 		// 调试钩子：`PI_STEWARD_DEBUG_ABORT_BROKEN=1` 时让 abort 立刻抛错，用来验证
-		// 「abort 失败也必须复位 busy」这条路径（scripts/unit/rack-routing.mjs 用）。
+		// 「abort 失败也必须复位 busy」这条路径（test/rack/rack-routing.test.ts 用）。
 		if (process.env.PI_STEWARD_DEBUG_ABORT_BROKEN === "1") throw new Error(`模拟 abort 失败：${entry.name}`);
 		session.clearQueue();
 		const aborting = session.abort();
