@@ -446,6 +446,14 @@ export function classifyTurnCompression(input: {
 	};
 }
 
+/** 只有「带摘要正文或带 usage 记录」的 entry 才算真的发生了压缩；空对象/残缺回调一律丢弃。 */
+function isCompactionPayload(rec: Record<string, unknown> | undefined): rec is Record<string, unknown> {
+	if (!rec) return false;
+	if (typeof rec.summary === "string" && rec.summary.length > 0) return true;
+	const usage = asRecord(rec.usage);
+	return usage !== undefined && Object.keys(usage).length > 0;
+}
+
 /**
  * 单会话的回合追踪状态机（供 boss 前台与 rack 成员会话共同复用）。
  */
@@ -638,9 +646,11 @@ export class SessionTraceTracker {
 	}
 
 	onCompaction(entry: unknown, opts: { sessionId?: string; now?: number } = {}): TurnTracePayload | undefined {
-		this.pendingPostFold = true;
 		const rec = asRecord(entry);
-		if (!rec) return undefined;
+		// 空/残缺 entry（取消或异常回调）没发生过真实压缩，绝不能污染后续正常回合的 postFoldTurn。
+		if (!isCompactionPayload(rec)) return undefined;
+		// 合法压缩即历史已被改写：即使 usage<=0 不产出 trace，下一轮仍须按 postFoldTurn 记账。
+		this.pendingPostFold = true;
 		const usage = extractRawUsage(rec.usage);
 		if (usage.total <= 0 && usage.cost <= 0) return undefined;
 		const summaryText = typeof rec.summary === "string" ? rec.summary : "";
@@ -657,9 +667,9 @@ export class SessionTraceTracker {
 	}
 
 	onBranchSummary(entry: unknown, opts: { sessionId?: string; now?: number } = {}): TurnTracePayload | undefined {
-		this.pendingPostFold = true;
 		const rec = asRecord(entry);
-		if (!rec) return undefined;
+		if (!isCompactionPayload(rec)) return undefined;
+		this.pendingPostFold = true;
 		const usage = extractRawUsage(rec.usage);
 		if (usage.total <= 0 && usage.cost <= 0) return undefined;
 		const summaryText = typeof rec.summary === "string" ? rec.summary : "";
