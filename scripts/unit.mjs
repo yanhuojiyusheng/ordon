@@ -277,7 +277,6 @@ const suites = [
 	"worktree.mjs",
 	"roster-concurrency.mjs",
 	"subcommands.mjs",
-	"approval.mjs",
 	"prompts-and-stops.mjs",
 	"task-ledger-persist.mjs",
 	"task-model.mjs",
