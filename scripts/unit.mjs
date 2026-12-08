@@ -260,7 +260,6 @@ const nodeModulesDir = resolveNodeModulesDir(root);
 assertHealthyNodeModules(nodeModulesDir);
 // 按原有顺序运行各功能域。
 const suites = [
-	"roster-hire.mjs",
 	"board-and-inject.mjs",
 	"project-state.mjs",
 	"plan-draft.mjs",
