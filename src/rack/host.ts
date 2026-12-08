@@ -315,8 +315,8 @@ export class RackProcess {
 	private sourceEntry = false;
 
 	private readonly cwd: string;
-	private readonly codemode: boolean;
-	private readonly readonlySandbox: boolean;
+	private codemode: boolean;
+	private readonlySandbox: boolean;
 	/** 子进程的 Node 二进制（默认自身；单测可换成发行版 Node 做对照）。 */
 	private readonly execPath: string;
 	/**
@@ -329,7 +329,18 @@ export class RackProcess {
 	/** 本 rack 设计的并发成员容量，用于按比例透传 `PI_CODEMODE_MAX_WORKERS`。 */
 	private readonly rackSize: number;
 	/** 员工会话上下文压缩配置。 */
-	private readonly memberCompaction: MemberCompactionSpec | undefined;
+	private memberCompaction: MemberCompactionSpec | undefined;
+
+	/** 热更新运行期会话级配置（下次 spawn/rebind 帧立即下发到 rack 子进程）。 */
+	updateRuntimeSettings(next: {
+		codemode?: boolean;
+		readonlySandbox?: boolean;
+		memberCompaction?: MemberCompactionSpec;
+	}): void {
+		if (typeof next.codemode === "boolean") this.codemode = next.codemode;
+		if (typeof next.readonlySandbox === "boolean") this.readonlySandbox = next.readonlySandbox;
+		if (next.memberCompaction !== undefined) this.memberCompaction = { ...next.memberCompaction };
+	}
 
 	/**
 	 * `options.execPath` 覆盖子进程用的 Node 二进制，只给单测对照用（真实运行永远是 process.execPath）：
@@ -2028,6 +2039,24 @@ export class RackPool implements Host {
 	/** 已创建过的 rack 进程名。 */
 	rackNames(): string[] {
 		return [...this.racks.keys()];
+	}
+
+	/** 热更新池与全部在运 rack 的会话级设置（不重启进程、不打断在途回合）。 */
+	updateRuntimeSettings(next: {
+		rackSize?: number;
+		codemode?: boolean;
+		readonlySandbox?: boolean;
+		memberCompaction?: MemberCompactionSpec;
+	}): void {
+		if (typeof next.rackSize === "number" && Number.isFinite(next.rackSize) && next.rackSize >= 1) {
+			this.options.rackSize = Math.floor(next.rackSize);
+		}
+		if (typeof next.codemode === "boolean") this.options.codemode = next.codemode;
+		if (typeof next.readonlySandbox === "boolean") this.options.readonlySandbox = next.readonlySandbox;
+		if (next.memberCompaction !== undefined) this.options.memberCompaction = { ...next.memberCompaction };
+		for (const rack of this.racks.values()) {
+			rack.updateRuntimeSettings(next);
+		}
 	}
 
 	/** 成员所在 rack 是否还活着。 */

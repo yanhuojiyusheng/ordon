@@ -1,5 +1,11 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import {
+	hasDedicatedTeamConfig,
+	resolveConfigScopePath,
+	type ConfigPatch,
+	type ConfigScope,
+} from "../project/config.js";
+import {
 	assertNamedTeam,
 	createTeamDir,
 	DEFAULT_TEAM,
@@ -14,8 +20,15 @@ import {
 } from "../project/paths.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import { loadTeam, writeJsonAtomic } from "../team/team.js";
-import type { Role } from "../team/types.js";
+import { DEFAULT_CONFIG, type Role, type StewardConfig } from "../team/types.js";
 import { withDialogGuard } from "../tui/dialog.js";
+import {
+	formatSettingsSummary,
+	openStewardSettingsDialog,
+	parseSettingCliAssignment,
+	type AvailableModelOption,
+	type StewardSettingsBridge,
+} from "../tui/settings.js";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
@@ -473,6 +486,141 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 				: "回执改成 queue：等 boss 这一轮结束再给（不再是 Follow-up 提示）",
 		"info",
 	);
+}
+
+function collectAvailableModels(ctx: StewardCommandDeps["ctx"]): AvailableModelOption[] {
+	const registry = ctx.modelRegistry as
+		| {
+				getAvailable?: () => readonly { provider?: unknown; id?: unknown }[];
+				getAll?: () => readonly { provider?: unknown; id?: unknown }[];
+		  }
+		| undefined;
+	const raw = registry?.getAvailable?.() ?? registry?.getAll?.() ?? [];
+	const out: AvailableModelOption[] = [];
+	for (const item of raw) {
+		if (typeof item?.provider === "string" && item.provider && typeof item?.id === "string" && item.id) {
+			out.push({ provider: item.provider, id: item.id });
+		}
+	}
+	return out;
+}
+
+function scopeShortName(scope: ConfigScope): string {
+	return scope === "global" ? "全局" : scope === "team" ? "当前团队" : "项目";
+}
+
+function fullConfigOf(partial: StewardCommandDeps["runtime"]["config"]): StewardConfig {
+	return {
+		...DEFAULT_CONFIG,
+		...partial,
+		bossDelivery:
+			partial.bossDelivery === "steer" || partial.bossDelivery === "queue" || partial.bossDelivery === "auto"
+				? partial.bossDelivery
+				: DEFAULT_CONFIG.bossDelivery,
+		memberCompaction: {
+			...DEFAULT_CONFIG.memberCompaction,
+			...(partial.memberCompaction ?? {}),
+		},
+	};
+}
+
+export async function handleSettingsCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+	const { runtime, ctx } = deps;
+	const dedicatedTeam = hasDedicatedTeamConfig(runtime.paths);
+	const availableScopes: ConfigScope[] = dedicatedTeam ? ["team", "project", "global"] : ["project", "global"];
+	const defaultScope: ConfigScope = dedicatedTeam ? "team" : "project";
+
+	const applyHotPatch = (patch: ConfigPatch, scope: ConfigScope, label?: string): { ok: boolean; message: string } => {
+		if (typeof runtime.updateConfig !== "function") {
+			return { ok: false, message: "当前运行时不支持热更新配置" };
+		}
+		try {
+			const res = runtime.updateConfig(patch, { scope });
+			deps.onConfigUpdated?.({ codemodeChanged: res.codemodeChanged });
+			const memberNote = res.dirtyMembers > 0 ? ` · ${res.dirtyMembers} 名在岗成员将在下次派活平滑同步` : "";
+			const bossNote = res.codemodeChanged ? " · Boss codemode 已即时热切换" : "";
+			const prefix = label ? `${label}` : "配置已更新";
+			return {
+				ok: true,
+				message: `已保存并热生效（${scopeShortName(res.scope)}）：${prefix}${memberNote}${bossNote}`,
+			};
+		} catch (error) {
+			return { ok: false, message: `保存配置失败：${(error as Error).message}` };
+		}
+	};
+
+	const head = (rest[0] ?? "").toLowerCase();
+	if (head === "--plain" || head === "plain" || head === "list" || head === "show") {
+		const path = resolveConfigScopePath(runtime.paths, defaultScope);
+		const text = formatSettingsSummary(fullConfigOf(runtime.config), path);
+		ctx.ui.notify(text, "info");
+		if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
+		return;
+	}
+
+	if (head === "set") {
+		let scope: ConfigScope = defaultScope;
+		const positional: string[] = [];
+		for (const token of rest.slice(1)) {
+			if (token === "--global" || token === "-g") {
+				scope = "global";
+			} else if (token === "--project" || token === "-p") {
+				scope = "project";
+			} else if (token === "--team" || token === "-t") {
+				if (!dedicatedTeam) {
+					ctx.ui.notify("当前处于默认团队（default），--team 等价于项目配置 .pi/steward/config.json", "info");
+					scope = "project";
+				} else {
+					scope = "team";
+				}
+			} else {
+				positional.push(token);
+			}
+		}
+		const [keyRaw = "", ...valParts] = positional;
+		const parsed = parseSettingCliAssignment(keyRaw, valParts.join(" "));
+		if (!parsed.ok) {
+			ctx.ui.notify(parsed.message, "warning");
+			return;
+		}
+		const applied = applyHotPatch(parsed.patch, scope, parsed.display);
+		ctx.ui.notify(applied.message, applied.ok ? "info" : "error");
+		return;
+	}
+
+	if (rest.length > 0) {
+		ctx.ui.notify(
+			"用法：/steward settings（交互面板）| /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]",
+			"warning",
+		);
+		return;
+	}
+
+	const bridge: StewardSettingsBridge = {
+		getConfig: () => fullConfigOf(runtime.config),
+		getAvailableScopes: () => availableScopes,
+		getInitialScope: () => defaultScope,
+		describeScope: (scope) => {
+			try {
+				return `${scopeShortName(scope)} (${resolveConfigScopePath(runtime.paths, scope)})`;
+			} catch {
+				return scopeShortName(scope);
+			}
+		},
+		getAvailableModels: () => collectAvailableModels(ctx),
+		applyPatch: (patch, scope) => {
+			const res = applyHotPatch(patch, scope);
+			return { ...res, config: fullConfigOf(runtime.config) };
+		},
+	};
+
+	const opened = await openStewardSettingsDialog(ctx as unknown as Parameters<typeof openStewardSettingsDialog>[0], bridge);
+	if (!opened) {
+		const path = resolveConfigScopePath(runtime.paths, defaultScope);
+		const text = formatSettingsSummary(fullConfigOf(runtime.config), path);
+		ctx.ui.notify(text, "info");
+		if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
+	}
 }
 
 export async function handleClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {

@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { DEFAULT_CONFIG, isThinkingLevel, type MemberRole, type StewardConfig, type ThinkingLevel } from "../team/types.js";
+import { DEFAULT_CONFIG, isThinkingLevel, type BossDelivery, type MemberRole, type StewardConfig, type ThinkingLevel } from "../team/types.js";
+import { replaceFileAtomic } from "./atomic-file.js";
 import { globalConfigPath, type StewardPaths } from "./paths.js";
 
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
@@ -293,4 +294,132 @@ export function loadConfig(paths: StewardPaths, globalPath: string | undefined =
 		currentBase = pickConfig(mergedRaw, paths.config, currentBase);
 	}
 	return currentBase;
+}
+
+/** 配置文件写入层级：项目共享、用户全局或命名团队专属。 */
+export type ConfigScope = "project" | "global" | "team";
+
+/** 面向 `/steward settings` 与热更新的局部配置补丁（`null` 表示显式清除覆盖）。 */
+export interface ConfigPatch {
+	bossDelivery?: BossDelivery;
+	codemode?: boolean;
+	readonlySandbox?: boolean;
+	cloneInlineTokenLimit?: number;
+	rackSize?: number;
+	maxTeamSize?: number;
+	maxDepartmentDepth?: number;
+	growthApprovalThreshold?: number;
+	stallTimeoutMs?: number;
+	taskTimeoutMs?: number;
+	maxTaskDurationMs?: number;
+	memberCompaction?: {
+		bili?: boolean;
+		triggerRatio?: number;
+		maxTokens?: number | null;
+	};
+	view?: {
+		motion?: "on" | "off";
+		ascii?: boolean;
+	};
+	roleModels?: Partial<Record<MemberRole, string | null>>;
+	roleThinking?: Partial<Record<MemberRole, ThinkingLevel | null>>;
+}
+
+/** 当前团队是否独立于默认项目配置（命名团队时才展示/启用 `team` 写入层）。 */
+export function hasDedicatedTeamConfig(paths: Pick<StewardPaths, "config"> & { projectConfig?: string }): boolean {
+	const projectPath = paths.projectConfig ?? paths.config;
+	return resolve(paths.config) !== resolve(projectPath);
+}
+
+/** 解析指定配置层级对应的磁盘文件路径。 */
+export function resolveConfigScopePath(
+	paths: Pick<StewardPaths, "config"> & { projectConfig?: string },
+	scope: ConfigScope,
+	globalPathOverride?: string,
+): string {
+	if (scope === "global") {
+		const target = globalPathOverride ?? globalConfigPath();
+		if (!target) throw new Error("无法定位用户全局配置目录（未检测到 HOME）");
+		return target;
+	}
+	if (scope === "project") {
+		return paths.projectConfig ?? paths.config;
+	}
+	return paths.config;
+}
+
+/**
+ * 读取目标 `config.json`、合并补丁并原子写盘（不丢失未修改的用户字段）。
+ *
+ * `clearWithNull` 为 true（项目/团队层覆盖上级时）把显式清除的可选字段写成 `null`，
+ * 以便覆盖全局层既有值；全局层直接删除对应键保持文件整洁。
+ */
+export function patchConfigFile(
+	targetPath: string,
+	patch: ConfigPatch,
+	options?: { clearWithNull?: boolean },
+): Record<string, unknown> {
+	const existing = readRawConfigFile(targetPath) ?? {};
+	const next: Record<string, unknown> = { ...existing };
+	const clearWithNull = options?.clearWithNull === true;
+
+	const scalarKeys = [
+		"bossDelivery",
+		"codemode",
+		"readonlySandbox",
+		"cloneInlineTokenLimit",
+		"rackSize",
+		"maxTeamSize",
+		"maxDepartmentDepth",
+		"growthApprovalThreshold",
+		"stallTimeoutMs",
+		"taskTimeoutMs",
+		"maxTaskDurationMs",
+	] as const;
+	for (const key of scalarKeys) {
+		if (patch[key] !== undefined) next[key] = patch[key];
+	}
+
+	if (patch.memberCompaction) {
+		const prevMc = isRecord(existing.memberCompaction) ? { ...existing.memberCompaction } : {};
+		if (typeof patch.memberCompaction.bili === "boolean") prevMc.bili = patch.memberCompaction.bili;
+		if (typeof patch.memberCompaction.triggerRatio === "number") prevMc.triggerRatio = patch.memberCompaction.triggerRatio;
+		if (patch.memberCompaction.maxTokens === null || patch.memberCompaction.maxTokens === 0) {
+			if (clearWithNull) prevMc.maxTokens = null;
+			else delete prevMc.maxTokens;
+		} else if (typeof patch.memberCompaction.maxTokens === "number") {
+			prevMc.maxTokens = Math.floor(patch.memberCompaction.maxTokens);
+		}
+		next.memberCompaction = prevMc;
+	}
+
+	if (patch.view) {
+		const prevView = isRecord(existing.view) ? { ...existing.view } : {};
+		if (patch.view.motion === "on" || patch.view.motion === "off") prevView.motion = patch.view.motion;
+		if (typeof patch.view.ascii === "boolean") prevView.ascii = patch.view.ascii;
+		next.view = prevView;
+	}
+
+	for (const mapKey of ["roleModels", "roleThinking"] as const) {
+		const mapPatch = patch[mapKey];
+		if (!mapPatch) continue;
+		const prevMap = isRecord(existing[mapKey]) ? { ...existing[mapKey] } : {};
+		for (const role of MEMBER_ROLES) {
+			if (!(role in mapPatch)) continue;
+			const value = mapPatch[role];
+			if (value === null || value === "") {
+				if (clearWithNull) prevMap[role] = null;
+				else delete prevMap[role];
+			} else if (typeof value === "string") {
+				prevMap[role] = value;
+			}
+		}
+		if (Object.keys(prevMap).length === 0) delete next[mapKey];
+		else next[mapKey] = prevMap;
+	}
+
+	replaceFileAtomic(`${targetPath}.${process.pid}.tmp`, targetPath, (tmp) => {
+		writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+	});
+	return next;
 }

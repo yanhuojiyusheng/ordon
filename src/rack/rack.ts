@@ -194,6 +194,7 @@ interface SessionEntry {
 	cwd: string;
 	modelSpec?: string;
 	thinkingSpec?: string;
+	codemode?: boolean;
 	readonlySandbox?: boolean;
 	compactionKey?: string;
 	checkout?: { lockFile: string; db: DatabaseSync };
@@ -689,6 +690,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const lockFile = typeof cmd.worktreeLock === "string" ? cmd.worktreeLock : undefined;
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const thinkingSpec = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
+	const codemode = cmd.codemode !== false;
 	const readonlySandbox = cmd.readonlySandbox !== false;
 	const compactionKey = JSON.stringify(normalizeMemberCompaction(cmd.memberCompaction));
 	const existing = sessions.get(name);
@@ -699,6 +701,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 			existing.checkout?.lockFile === lockFile &&
 			existing.modelSpec === modelSpec &&
 			existing.thinkingSpec === thinkingSpec &&
+			existing.codemode === codemode &&
 			existing.readonlySandbox === readonlySandbox &&
 			existing.compactionKey === compactionKey &&
 			cmd.type !== "rebind"
@@ -755,7 +758,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		const trace = traceFor(name, generation);
 		trace.seedSeenUsageEntries(session.sessionManager.getEntries());
 		const entry: SessionEntry = {
-			name, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, readonlySandbox, compactionKey, checkout,
+			name, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, codemode, readonlySandbox, compactionKey, checkout,
 			trace,
 			pendingSteers: previousSession && existing ? existing.pendingSteers : createSteerQueue(),
 			inflight: previousSession && existing ? existing.inflight : new Map(),

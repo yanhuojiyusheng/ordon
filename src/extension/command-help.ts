@@ -300,6 +300,33 @@ const HELP_ENTRIES = {
 		details: ["`/steward clear` 的兼容旧名，行为完全一致：仅清空当前激活团队的状态与日志。"],
 		aliasOf: "clear",
 	},
+	settings: {
+		group: "模式与会话",
+		summary: "在会话窗口交互式修改 steward 配置并立即热生效（别名 setting）",
+		usage: [
+			"/steward settings                                            打开交互式配置面板（支持搜索、子菜单与热生效）",
+			"/steward settings --plain                                    纯文本打印当前全部生效配置",
+			"/steward settings set <key> <value> [--global|--project|--team]  命令行直接修改并热生效",
+		],
+		details: [
+			"交互界面沿用 Pi 原生 `/settings` 风格（直接输入搜索、↑↓ 选择、Enter/Space 切换或进入子菜单、Esc 返回）。",
+			"支持修改员工压缩策略（`memberCompaction.bili` / `triggerRatio` / `maxTokens`）、克隆/换角蒸馏阈值（`cloneInlineTokenLimit`）、`bossDelivery`、`codemode`、`readonlySandbox`、`roleModels`、`roleThinking`、团队人数/层级/审批阈值、超时项与视图动效。",
+			"所有改动实时原子写入所选层级（全局/项目/团队）的 `config.json` 并原地热生效：Boss `codemode` 与全局策略立刻生效，受影响的成员会话不打断在途回合、在下次派活或重连时自动按新配置重建。",
+		],
+		examples: [
+			"/steward settings",
+			"/steward settings set memberCompaction.bili false",
+			"/steward settings set memberCompaction.triggerRatio 70%",
+			"/steward settings set roleModels.worker openai/gpt-5-mini --global",
+		],
+	},
+	setting: {
+		group: "模式与会话",
+		summary: "同 /steward settings（便捷别名）",
+		usage: ["/steward setting [set <key> <value> | --plain]"],
+		details: ["`/steward settings` 的便捷别名，行为完全一致。"],
+		aliasOf: "settings",
+	},
 	help: {
 		group: "模式与会话",
 		summary: "查看全部 /steward 命令总览或指定子命令帮助",

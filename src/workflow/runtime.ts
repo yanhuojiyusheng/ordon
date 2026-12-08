@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
+import {
+	hasDedicatedTeamConfig,
+	loadConfigForHost,
+	patchConfigFile,
+	resolveConfigScopePath,
+	type ConfigPatch,
+	type ConfigScope,
+	type GlobalConfigNotice,
+} from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
@@ -1406,6 +1414,86 @@ export class StewardRuntime {
 			if (member.role === "boss") continue;
 			if (!member.model && !this.config.roleModels?.[member.role]) this.wire(member);
 		}
+	}
+
+	/**
+	 * 写入配置并原地热生效：
+	 * - 原子更新指定层级（项目 / 全局 / 命名团队）的 `config.json`；
+	 * - 重新按三层继承合并后原地刷新 `this.config`（保持 `StatusTracker` 与全部子控制器引用一致）；
+	 * - 将 `rackSize` / `codemode` / `readonlySandbox` / `memberCompaction` 热同步到 `RackPool` 与全部在运 rack，
+	 *   并将受影响在岗成员标记为待平滑重绑（绝不打断正在运行的回合，下次派活或重连立即按新配置生效）；
+	 * - 若 `roleModels` / `roleThinking` 变化，重新对全员 `wire()` 刷新模型/思考强度绑定。
+	 */
+	updateConfig(
+		patch: ConfigPatch,
+		options?: { scope?: ConfigScope; globalConfigPath?: string },
+	): {
+		config: StewardConfig;
+		path: string;
+		scope: ConfigScope;
+		dirtyMembers: number;
+		codemodeChanged: boolean;
+	} {
+		const scope: ConfigScope = options?.scope ?? (hasDedicatedTeamConfig(this.paths) ? "team" : "project");
+		const targetPath = resolveConfigScopePath(this.paths, scope, options?.globalConfigPath);
+		const prevCodemode = this.config.codemode;
+		const prevSandbox = this.config.readonlySandbox;
+		const prevCompactionKey = JSON.stringify(this.config.memberCompaction);
+		const prevRoleModelsKey = JSON.stringify(this.config.roleModels ?? {});
+		const prevRoleThinkingKey = JSON.stringify(this.config.roleThinking ?? {});
+
+		patchConfigFile(targetPath, patch, { clearWithNull: scope !== "global" });
+		const loaded = loadConfigForHost(this.paths, options?.globalConfigPath);
+		const next = loaded.config;
+
+		// 原地更新 config 对象，确保 StatusTracker 等持有同一引用的子模块立即可见。
+		Object.assign(this.config, next);
+		if (next.roleModels) this.config.roleModels = { ...next.roleModels };
+		else delete this.config.roleModels;
+		if (next.roleThinking) this.config.roleThinking = { ...next.roleThinking };
+		else delete this.config.roleThinking;
+		if (next.view) this.config.view = { ...next.view };
+		else delete this.config.view;
+
+		this.pool.updateRuntimeSettings?.({
+			rackSize: this.config.rackSize,
+			codemode: this.config.codemode,
+			readonlySandbox: this.config.readonlySandbox,
+			memberCompaction: this.config.memberCompaction,
+		});
+
+		const codemodeChanged = this.config.codemode !== prevCodemode;
+		const rackSessionChanged =
+			codemodeChanged ||
+			this.config.readonlySandbox !== prevSandbox ||
+			JSON.stringify(this.config.memberCompaction) !== prevCompactionKey;
+		const roleBindingChanged =
+			JSON.stringify(this.config.roleModels ?? {}) !== prevRoleModelsKey ||
+			JSON.stringify(this.config.roleThinking ?? {}) !== prevRoleThinkingKey;
+
+		let dirtyMembers = 0;
+		const members = Object.values(this.team.members);
+		if (roleBindingChanged) {
+			for (const member of members) {
+				this.wire(member);
+			}
+		}
+		if (rackSessionChanged) {
+			for (const member of members) {
+				this.pool.markRoleDirty?.(member.name);
+				dirtyMembers += 1;
+			}
+		} else if (roleBindingChanged) {
+			dirtyMembers = members.length;
+		}
+		this.options.onChange?.();
+		return {
+			config: this.config,
+			path: targetPath,
+			scope,
+			dirtyMembers,
+			codemodeChanged,
+		};
 	}
 
 	/** 把成员的角色、提示词、代次与 session 文件一起绑到 pool。 */

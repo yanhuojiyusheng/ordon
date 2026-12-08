@@ -2694,3 +2694,147 @@ await check("命令：worktree merge 对嵌套部门目标拒绝 --squash，并�
 	assert(settles[4].options?.strategy === "squash", `软链接根别名 --squash 应传 strategy：${JSON.stringify(settles[4].options)}`);
 	rmSync(aliasDir, { recursive: true, force: true });
 });
+
+await check("/steward settings：支持运行时原地热生效、CLI 快速读写、三层清除与 Pi 风格交互组件按键切换", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { StewardRuntime } = await load("workflow/runtime.js");
+	const { ensureDirs, hireMembers, loadTeam, saveTeam } = await load("team/team.js");
+	const { stewardPaths } = await load("project/paths.js");
+	const { parseStewardCommand, resolveCommandHelp, runStewardCommand } = await load("extension/steward.js");
+	const { StewardSettingsComponent } = await load("tui/settings.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-settings-hot-"));
+	const globalDir = join(dir, "fake-global");
+	mkdirSync(globalDir, { recursive: true });
+	const globalCfg = join(globalDir, "config.json");
+	writeFileSync(globalCfg, JSON.stringify({
+		memberCompaction: { bili: true, triggerRatio: 0.7, maxTokens: 160_000 },
+		roleModels: { worker: "openai/gpt-5-mini" },
+	}));
+
+	try {
+		assert(parseStewardCommand("settings").sub === "settings", "settings 应识别为子命令");
+		assert(parseStewardCommand("setting").sub === "setting", "setting 别名应识别为子命令");
+		assert(resolveCommandHelp("settings -h")?.text.includes("/steward settings"), "settings -h 应返回帮助");
+		assert(resolveCommandHelp("setting -h")?.text.includes("/steward setting"), "setting -h 应返回帮助");
+
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const origConfigRef = rt.config;
+		const poolUpdates = [];
+		const dirtyMarked = [];
+		const origUpdatePool = rt.pool.updateRuntimeSettings.bind(rt.pool);
+		rt.pool.updateRuntimeSettings = (next) => {
+			poolUpdates.push(next);
+			origUpdatePool(next);
+		};
+		const origMarkDirty = rt.pool.markRoleDirty.bind(rt.pool);
+		rt.pool.markRoleDirty = (name, distill) => {
+			dirtyMarked.push(name);
+			origMarkDirty(name, distill);
+		};
+		rt.pool.setContext = async () => {};
+
+		try {
+			// 1) runtime.updateConfig 原地热更新：保留 config 对象引用、写盘、同步池与标脏在岗成员
+			const r1 = rt.updateConfig(
+				{ memberCompaction: { bili: false, triggerRatio: 0.65, maxTokens: null }, stallTimeoutMs: 180_000 },
+				{ scope: "project", globalConfigPath: globalCfg },
+			);
+			assert(rt.config === origConfigRef, "updateConfig 必须原地更新 config 对象以保持 StatusTracker 引用一致");
+			assert(
+				rt.config.memberCompaction.bili === false &&
+				rt.config.memberCompaction.triggerRatio === 0.65 &&
+				rt.config.memberCompaction.maxTokens === undefined &&
+				rt.config.stallTimeoutMs === 180_000,
+				`热更新后内存配置应立即可见并清除全局 maxTokens：${JSON.stringify(rt.config)}`,
+			);
+			assert(r1.dirtyMembers === 1 && dirtyMarked.includes("w1"), `压缩配置变更应标脏在岗成员：${JSON.stringify({ r1, dirtyMarked })}`);
+			assert(poolUpdates.at(-1)?.memberCompaction?.bili === false, "RackPool 应实时同步最新 memberCompaction");
+			const diskCfg = JSON.parse(readFileSync(paths.config, "utf8"));
+			assert(diskCfg.memberCompaction.bili === false && diskCfg.memberCompaction.maxTokens === null, `项目 config.json 应落盘 null 哨兵清除全局值：${JSON.stringify(diskCfg)}`);
+
+			// 2) 通过 runStewardCommand 执行 `/steward setting set ...` 与 `--plain`
+			const notices = [];
+			const configEvents = [];
+			const deps = {
+				runtime: rt,
+				ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+				ctx: {
+					cwd: dir,
+					hasUI: true,
+					ui: {
+						notify(msg, level) { notices.push({ msg, level }); },
+						confirm: async () => true,
+					},
+				},
+				resetAll() {},
+				reviewPendingHire: async () => {},
+				onConfigUpdated: (info) => configEvents.push(info),
+			};
+
+			await runStewardCommand("setting set codemode false", deps);
+			assert(rt.config.codemode === false, "CLI 修改 codemode 应立即热生效");
+			assert(configEvents.at(-1)?.codemodeChanged === true, "codemode 变更必须通知宿主热切换 Boss 工具集");
+
+			await runStewardCommand("settings set cloneInlineTokenLimit 80k", deps);
+			assert(rt.config.cloneInlineTokenLimit === 80_000, `cloneInlineTokenLimit 应解析 80k：${rt.config.cloneInlineTokenLimit}`);
+
+			await runStewardCommand("settings set roleModels.worker anthropic/claude-sonnet-4-5", deps);
+			assert(rt.config.roleModels?.worker === "anthropic/claude-sonnet-4-5", "roleModels.worker 应热更新");
+
+			await runStewardCommand("settings set roleModels.worker clear", deps);
+			assert(rt.config.roleModels?.worker === undefined, "roleModels.worker clear 应清除覆盖");
+
+			await runStewardCommand("settings set roleThinking.reviewer high", deps);
+			assert(rt.config.roleThinking?.reviewer === "high", "roleThinking.reviewer 应热更新");
+
+			await runStewardCommand("settings set unknownKey foo", deps);
+			assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("未知配置项"), "非法键名应温和告警");
+
+			await runStewardCommand("settings --plain", deps);
+			assert(notices.at(-1)?.msg.includes("memberCompaction.bili") && notices.at(-1)?.msg.includes("cloneInlineTokenLimit"), "plain 摘要应列出关键配置项");
+
+			// 3) 交互式 StewardSettingsComponent：渲染、↓ 移动、Enter 实时热切换与 Esc 关闭
+			let closed = false;
+			const comp = new StewardSettingsComponent(
+				{
+					getConfig: () => rt.config,
+					getAvailableScopes: () => ["project", "global"],
+					getInitialScope: () => "project",
+					describeScope: (s) => s,
+					getAvailableModels: () => [{ provider: "openai", id: "gpt-5-mini" }],
+					applyPatch: (patch, scope) => {
+						const res = rt.updateConfig(patch, { scope });
+						return { ok: true, message: `热生效(${res.scope})`, config: rt.config };
+					},
+				},
+				undefined,
+				() => { closed = true; },
+			);
+			const initialScreen = comp.render(100).join("\n");
+			assert(
+				initialScreen.includes("Steward 设置") &&
+				initialScreen.includes("员工启用 Bili 扩展") &&
+				initialScreen.includes("员工原生压缩触发比例"),
+				`设置面板应渲染核心选项：${initialScreen}`,
+			);
+			// 第 0 项是 scope，按 ↓ 移到第 1 项「员工启用 Bili 扩展」（当前 false），按 Enter 切回 true
+			comp.handleInput("\x1b[B");
+			comp.handleInput("\r");
+			assert(rt.config.memberCompaction.bili === true, "交互面板 Enter 切换 bili 应立刻热生效");
+			assert(comp.render(100).join("\n").includes("✓ 热生效(project)"), "底部状态行应展示热生效反馈");
+			// 按 Esc 关闭面板
+			comp.handleInput("\x1b");
+			assert(closed === true, "Esc 应触发关闭回调");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

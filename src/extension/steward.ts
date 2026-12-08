@@ -37,6 +37,7 @@ import {
 	handleDeliveryCommand,
 	handleDeptCommand,
 	handleRecallCommand,
+	handleSettingsCommand,
 	handleSwitchCommand,
 	handleTeamCommand,
 	handleWorktreeCommand,
@@ -107,6 +108,8 @@ const SUBCOMMANDS = new Set([
 	"wipe",
 	"reset",
 	"delivery",
+	"settings",
+	"setting",
 	"switch",
 	"dept",
 	"recall",
@@ -266,8 +269,18 @@ export interface StewardCommandDeps {
 		tokenTraces?(): TokenTraceRecord[];
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
-		config: { bossDelivery: string };
-		paths: { config: string; plan: string; planDraft: string; root: string; teamName?: string };
+		config: { bossDelivery: string } & Partial<import("../team/types.js").StewardConfig>;
+		paths: { config: string; projectConfig?: string; plan: string; planDraft: string; root: string; teamName?: string };
+		updateConfig?(
+			patch: import("../project/config.js").ConfigPatch,
+			options?: { scope?: import("../project/config.js").ConfigScope; globalConfigPath?: string },
+		): {
+			config: import("../team/types.js").StewardConfig;
+			path: string;
+			scope: import("../project/config.js").ConfigScope;
+			dirtyMembers: number;
+			codemodeChanged: boolean;
+		};
 		blockedByDraft(): string | undefined;
 		hireBlock(): string | undefined;
 		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" }): string;
@@ -345,6 +358,8 @@ export interface StewardCommandDeps {
 	writePlanEntry?(entry: PlanEntry): void;
 	/** 用户通过 `/steward` 子命令直接改写外部状态时通知 Boss 下轮立即重锚。 */
 	onExternalStateChange?(): void;
+	/** `/steward settings` 热更新配置后通知宿主同步前台 Boss 工具集与 UI 状态。 */
+	onConfigUpdated?(info: { codemodeChanged: boolean }): void;
 	/** 用户经 `/steward <任务>` 或 `/steward start <任务>` 显式下发任务时，排定下轮单次注入团队招募/编制评估指引。 */
 	queueTaskStaffing?(): void;
 	/** 返回当前会话激活的团队名（默认 `"default"`）。 */
@@ -514,6 +529,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			handleDeliveryCommand(want, deps);
 			return;
 		}
+		case "settings":
+		case "setting":
+			await handleSettingsCommand(rest, deps);
+			return;
 		case "clear":
 		case "wipe":
 		case "reset":
@@ -1302,7 +1321,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队（-h 查看全部用法）：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|switch|plan|worktree|logs|clear|help；其余文字整串当任务",
+			"进入 steward 模式 / 管理团队（-h 查看全部用法）：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const help = resolveCommandHelp(args);
@@ -1331,6 +1350,10 @@ export default function (pi: ExtensionAPI) {
 				},
 				writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
 				onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
+				onConfigUpdated: ({ codemodeChanged }) => {
+					if (codemodeChanged) syncBossCodemode(Boolean(ui?.inMode) && runtime.config.codemode !== false);
+					ui?.refresh();
+				},
 				queueTaskStaffing: () => {
 					pendingTaskStaffing = true;
 				},
