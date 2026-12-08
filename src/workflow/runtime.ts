@@ -2655,6 +2655,9 @@ export class StewardRuntime {
 			state: built.state,
 			scope: built.scope,
 			...(built.lazyScope !== undefined ? { lazyScope: built.lazyScope } : {}),
+			// 纯任务收敛指纹必须原样透传：下游 `attachMemberCwdBlock` / `isPureTaskDrain` 靠这两个字段判定原地保缓存。
+			...(built.taskScopeBase !== undefined ? { taskScopeBase: built.taskScopeBase } : {}),
+			...(built.taskScopeEntries !== undefined ? { taskScopeEntries: built.taskScopeEntries } : {}),
 			...(built.reanchor ? { reanchor: true } : {}),
 		};
 	}
