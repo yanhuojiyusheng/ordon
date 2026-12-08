@@ -2927,13 +2927,15 @@ export class StewardRuntime {
 		return this.worktrees.resolveWorktreeDepartment(record, this.team, this.taskStore);
 	}
 
-	pruneWorktrees(options?: { filter?: (record: WorktreeRecord) => boolean; pruneOrphanBranches?: boolean }): ReturnType<WorktreeCoordinator["pruneWorktrees"]> {
+	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]> {
 		const result = this.worktrees.pruneWorktrees(options);
-		for (const taskId of result.prunedIds) {
-			try {
-				removeFact(this.paths, taskId);
-			} catch {
-				// ignore
+		if (!result.dryRun) {
+			for (const taskId of result.prunedIds) {
+				try {
+					removeFact(this.paths, taskId);
+				} catch {
+					// ignore
+				}
 			}
 		}
 		return result;

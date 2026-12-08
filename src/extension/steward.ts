@@ -328,13 +328,21 @@ export interface StewardCommandDeps {
 		): Promise<{ ok: boolean; message: string }>;
 		settleAllWorktrees?(options?: { force?: boolean }): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string }>;
 		discardAllWorktrees(options?: { force?: boolean }): { ok: boolean; dropped: number; failed: string[]; message: string };
-		pruneWorktrees?(options?: { pruneOrphanBranches?: boolean }): {
+		pruneWorktrees?(options?: {
+			pruneOrphanBranches?: boolean;
+			includeDeletedTeams?: boolean;
+			allTeams?: boolean;
+			includeSquashed?: boolean;
+			dryRun?: boolean;
+		}): {
 			ok: boolean;
 			prunedIds: string[];
 			prunedBranches: string[];
 			prunedLocks?: string[];
 			kept: Array<{ taskId: string; reason: string }>;
+			keptOrphanBranches?: Array<{ branch: string; squashed: boolean }>;
 			failed: string[];
+			dryRun?: boolean;
 			message: string;
 		};
 	};

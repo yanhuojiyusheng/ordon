@@ -1,0 +1,272 @@
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { parseWorktreePruneArgs } from "../../src/extension/commands.js";
+import type { StewardCommandDeps } from "../../src/extension/steward.js";
+import { runStewardCommand } from "../../src/index.js";
+import { createTeamDir, stewardPaths } from "../../src/project/paths.js";
+import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
+import {
+	createWorktree,
+	git,
+	pruneOrphanStewardBranches,
+	pruneTeamOrphanBranches,
+} from "../../src/workflow/worktree.js";
+import { hireApproved } from "../helpers/team-factory.js";
+import { freshRepo } from "./_worktree-fixture.js";
+
+const runCmd = (args: string, deps: unknown): Promise<void> =>
+	runStewardCommand(args, deps as StewardCommandDeps);
+
+it("孤儿分支清理：默认回收当前与已注销团队真祖先分支、标记 squash 分支；--include-squashed 仅清已验证非空 squash", () => {
+	const dir = freshRepo("wt-orphan-branch-cleanup");
+	try {
+		createTeamDir(dir, "live");
+
+		// 1) 当前团队真祖先分支
+		git(dir, ["branch", "steward/t-merged", "HEAD"], false);
+
+		// 2) 已注销团队（无团队目录）的真祖先分支 + squash 分支
+		git(dir, ["branch", "steward-team/gone/t-merged", "HEAD"], false);
+
+		// 3) 另一活跃团队（目录存在）的真祖先分支：默认不碰，allTeams 才扫
+		git(dir, ["branch", "steward-team/live/t-merged", "HEAD"], false);
+
+		// 4) 构造一条有非空改动并 squash 合入主干的孤儿分支（steward/t-squashed 与 steward-team/gone/t-squashed）
+		const wtSq = createWorktree({ root: dir, taskId: "t-sq-src", owner: "w1" });
+		writeFileSync(join(wtSq.path, "squashed.txt"), "real feature change\n");
+		git(wtSq.path, ["add", "squashed.txt"], false);
+		git(wtSq.path, ["commit", "-m", "feat: squashed feature"], false);
+		git(dir, ["branch", "steward/t-squashed", wtSq.branch], false);
+		git(dir, ["branch", "steward-team/gone/t-squashed", wtSq.branch], false);
+		git(dir, ["merge", "--squash", wtSq.branch], false);
+		git(dir, ["commit", "-m", "squash feat"], false);
+		git(dir, ["worktree", "remove", "--force", wtSq.path], false);
+		git(dir, ["branch", "-D", wtSq.branch], false);
+
+		// 5) 构造一条空提交分支：树与基线完全相同，即使传 includeSquashed 也不得误判为已 squash
+		const wtEmpty = createWorktree({ root: dir, taskId: "t-empty-src", owner: "w1" });
+		git(wtEmpty.path, ["commit", "--allow-empty", "-m", "empty commit"], false);
+		git(dir, ["branch", "steward/t-empty-commit", wtEmpty.branch], false);
+		git(dir, ["worktree", "remove", "--force", wtEmpty.path], false);
+		git(dir, ["branch", "-D", wtEmpty.branch], false);
+
+		// 6) 构造一条真正未合入的分支
+		const wtUnmerged = createWorktree({ root: dir, taskId: "t-unmerged-src", owner: "w1" });
+		writeFileSync(join(wtUnmerged.path, "unmerged.txt"), "still pending\n");
+		git(wtUnmerged.path, ["add", "unmerged.txt"], false);
+		git(wtUnmerged.path, ["commit", "-m", "wip"], false);
+		git(dir, ["branch", "steward/t-unmerged", wtUnmerged.branch], false);
+		git(dir, ["worktree", "remove", "--force", wtUnmerged.path], false);
+		git(dir, ["branch", "-D", wtUnmerged.branch], false);
+
+		// 7) 仍被 worktree 检出的分支：即使 allTeams + force 也不得被删
+		const wtCheckedOut = createWorktree({ root: dir, taskId: "t-live-wt", owner: "w1" });
+
+		// 默认保守模式（dryRun 先预览）
+		const preview = pruneOrphanStewardBranches(dir, new Set(), "default", { dryRun: true });
+		expect(preview.prunedMerged.sort()).toEqual(["steward-team/gone/t-merged", "steward/t-merged"]);
+		expect(preview.prunedSquashed).toEqual([]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-merged"]).ok).toBe(true);
+
+		// 默认保守执行：删当前 + 已注销团队的真祖先分支；保留 live 团队、squashed、empty、unmerged、checked-out
+		const conservative = pruneOrphanStewardBranches(dir, new Set(), "default");
+		expect(conservative.prunedMerged.sort()).toEqual(["steward-team/gone/t-merged", "steward/t-merged"]);
+		expect(conservative.prunedSquashed).toEqual([]);
+		expect(conservative.kept.find((item) => item.branch === "steward/t-squashed")?.squashed).toBe(true);
+		expect(conservative.kept.find((item) => item.branch === "steward-team/gone/t-squashed")?.squashed).toBe(true);
+		expect(conservative.kept.find((item) => item.branch === "steward/t-empty-commit")?.squashed).toBe(false);
+		expect(conservative.kept.find((item) => item.branch === "steward/t-unmerged")?.squashed).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/live/t-merged"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-squashed"]).ok).toBe(true);
+
+		// 开启 includeSquashed + allTeams：清掉两个 squashed 分支与 live 团队真祖先分支；empty / unmerged / checked-out 仍保留
+		const aggressive = pruneOrphanStewardBranches(dir, new Set(), "default", {
+			allTeams: true,
+			includeSquashed: true,
+		});
+		expect(aggressive.prunedMerged).toEqual(["steward-team/live/t-merged"]);
+		expect(aggressive.prunedSquashed.sort()).toEqual(["steward-team/gone/t-squashed", "steward/t-squashed"]);
+		expect(aggressive.kept.map((item) => item.branch).sort()).toEqual(["steward/t-empty-commit", "steward/t-unmerged"]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtCheckedOut.branch}`]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-empty-commit"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-unmerged"]).ok).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("Boss 结清最后一条根单（finish_task）时自动安全清理失效 worktree 与已合入分支，并提醒未合入残留", async () => {
+	const dir = freshRepo("wt-finish-root-autoprune");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		// 1) 一个空的失效 worktree（可安全自动清理）
+		const wtEmpty = createWorktree({ root: dir, taskId: "t-stale-empty", owner: "w1" });
+		// 2) 一个有未合入提交的有效 worktree（必须保留并提醒）
+		const wtPending = createWorktree({ root: dir, taskId: "t-still-dirty", owner: "w1" });
+		writeFileSync(join(wtPending.path, "keep.txt"), "must not be dropped\n");
+		git(wtPending.path, ["add", "keep.txt"], false);
+		git(wtPending.path, ["commit", "-m", "keep work"], false);
+		// 3) 一条已合入孤儿分支（可自动清理）与一条未合入孤儿分支（必须保留并提醒）
+		git(dir, ["branch", "steward/t-orphan-done", "HEAD"], false);
+		git(dir, ["branch", "steward/t-orphan-wip", wtPending.branch], false);
+
+		const created = await runtime.createTask("boss", "验证收工自动清理", "boss");
+		expect(created.taskId, JSON.stringify(created)).toBeTruthy();
+		const finished = await runtime.finishTask("boss", created.taskId!, { summary: "全部验收完成" });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(finished.message).toContain("已自动清理 1 项失效 worktree、1 条已合入临时分支");
+		expect(finished.message).toContain("仍有未清理项");
+		expect(finished.message).toContain("t-still-dirty");
+		expect(finished.message).toContain("1 条孤儿临时分支");
+
+		expect(existsSync(wtEmpty.path)).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-orphan-done"]).ok).toBe(false);
+		expect(existsSync(wtPending.path)).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-orphan-wip"]).ok).toBe(true);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("pruneWorktrees dryRun 预览不删除 worktree、分支与事实记录；Boss worktree 工具与 CLI 参数正确透传", async () => {
+	const dir = freshRepo("wt-prune-dryrun-and-cli");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		await hireApproved(runtime, [{ name: "w1", role: "worker" }]);
+		const wtEmpty = createWorktree({ root: dir, taskId: "t-dry-empty", owner: "w1" });
+		git(dir, ["branch", "steward/t-dry-merged", "HEAD"], false);
+
+		const tool = createWorktreeTool(() => runtime);
+		const dryRes = await tool.execute(
+			"call-prune-dry",
+			{ action: "prune", dryRun: true, allTeams: true, includeSquashed: true },
+			undefined,
+			undefined,
+			{ cwd: dir } as never,
+		);
+		const text = dryRes.content[0]?.type === "text" ? dryRes.content[0].text : "";
+		expect(text).toContain("[演练未执行删除]");
+		expect(text).toContain("t-dry-empty");
+		expect(text).toContain("steward/t-dry-merged");
+		expect(existsSync(wtEmpty.path)).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-dry-merged"]).ok).toBe(true);
+
+		expect(parseWorktreePruneArgs(["--all-teams", "--include-squashed", "--dry-run"])).toEqual({
+			allTeams: true,
+			includeSquashed: true,
+			dryRun: true,
+		});
+		expect(parseWorktreePruneArgs(["--bogus"]).error).toContain("不认识的选项");
+
+		const forwarded: Array<Record<string, unknown>> = [];
+		const notes: Array<{ text: string; level?: string }> = [];
+		await runCmd("worktree prune --all-teams --include-squashed --dry-run", {
+			runtime: {
+				members: () => [],
+				lines: () => [],
+				costReport: () => [],
+				focus: undefined,
+				focusOn: () => ({ ok: true, who: "boss" }),
+				config: { bossDelivery: "auto" },
+				paths: stewardPaths(dir),
+				blockedByDraft: () => undefined,
+				getTaskText: () => "当前没有活跃的执行计划。",
+				setTask: () => {},
+				hire: async () => ({ ok: true, message: "" }),
+				fire: async () => ({ ok: true, message: "" }),
+				worktreeList: () => [],
+				inspectWorktree: () => ({ ok: false, message: "" }),
+				mergeWorktree: () => ({ ok: false, message: "" }),
+				discardWorktree: () => ({ ok: false, message: "" }),
+				discardAllWorktrees: () => ({ ok: true, dropped: 0, failed: [], message: "" }),
+				pruneWorktrees: (opts?: Record<string, unknown>) => {
+					forwarded.push(opts ?? {});
+					return { ok: true, prunedIds: [], prunedBranches: [], kept: [], failed: [], dryRun: true, message: "[演练未执行删除]" };
+				},
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: dir, ui: { notify: (msg: string, level?: string) => notes.push({ text: msg, level }), confirm: async () => true } },
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		});
+		expect(forwarded).toEqual([{ pruneOrphanBranches: true, allTeams: true, includeSquashed: true, dryRun: true }]);
+		expect(notes.some((n) => n.text.includes("[演练未执行删除]"))).toBe(true);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("/steward team clear 与 team delete 级联清理团队孤儿分支（非 force 保留未合入，--force 全清）", async () => {
+	const dir = freshRepo("wt-team-clear-branches");
+	try {
+		const pathsAlpha = createTeamDir(dir, "alpha");
+		mkdirSync(pathsAlpha.logs, { recursive: true });
+		writeFileSync(join(pathsAlpha.root, "board.md"), "alpha board\n");
+
+		// 为 alpha 造：1 条真祖先分支、1 条 squash 分支、1 条未合入分支
+		git(dir, ["branch", "steward-team/alpha/t-merged", "HEAD"], false);
+		const wtSq = createWorktree({ root: dir, taskId: "t-alpha-sq", teamName: "alpha" });
+		writeFileSync(join(wtSq.path, "alpha-sq.txt"), "alpha squash\n");
+		git(wtSq.path, ["add", "alpha-sq.txt"], false);
+		git(wtSq.path, ["commit", "-m", "alpha sq"], false);
+		git(dir, ["branch", "steward-team/alpha/t-squashed", wtSq.branch], false);
+		git(dir, ["merge", "--squash", wtSq.branch], false);
+		git(dir, ["commit", "-m", "squash alpha"], false);
+		git(dir, ["worktree", "remove", "--force", wtSq.path], false);
+		git(dir, ["branch", "-D", wtSq.branch], false);
+
+		const wtWip = createWorktree({ root: dir, taskId: "t-alpha-wip", teamName: "alpha" });
+		writeFileSync(join(wtWip.path, "alpha-wip.txt"), "alpha wip\n");
+		git(wtWip.path, ["add", "alpha-wip.txt"], false);
+		git(wtWip.path, ["commit", "-m", "alpha wip"], false);
+		git(dir, ["branch", "steward-team/alpha/t-wip", wtWip.branch], false);
+		git(dir, ["worktree", "remove", "--force", wtWip.path], false);
+		git(dir, ["branch", "-D", wtWip.branch], false);
+		// 清空 worktree-index 以模拟孤儿分支（团队本身无残留 worktree）
+		rmSync(join(pathsAlpha.root, "worktree-index"), { recursive: true, force: true });
+
+		// 1) 非 --force：清掉 merged + squashed，保留未合入
+		const safeRes = pruneTeamOrphanBranches(dir, "alpha", { force: false });
+		expect(safeRes.prunedMerged).toEqual(["steward-team/alpha/t-merged"]);
+		expect(safeRes.prunedSquashed).toEqual(["steward-team/alpha/t-squashed"]);
+		expect(safeRes.kept.map((item) => item.branch)).toEqual(["steward-team/alpha/t-wip"]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/alpha/t-wip"]).ok).toBe(true);
+
+		// 2) team delete alpha --force：通过命令入口级联强删剩余未合入分支
+		const notes: Array<{ text: string; level?: string }> = [];
+		await runCmd("team delete alpha --force", {
+			runtime: {
+				members: () => [],
+				lines: () => [],
+				costReport: () => [],
+				focus: undefined,
+				focusOn: () => ({ ok: true, who: "boss" }),
+				config: { bossDelivery: "auto" },
+				paths: stewardPaths(dir, "default"),
+				blockedByDraft: () => undefined,
+				getTaskText: () => "",
+				setTask: () => {},
+				hire: async () => ({ ok: true, message: "" }),
+				fire: async () => ({ ok: true, message: "" }),
+				worktreeList: () => [],
+				inspectWorktree: () => ({ ok: false, message: "" }),
+				mergeWorktree: () => ({ ok: false, message: "" }),
+				discardWorktree: () => ({ ok: false, message: "" }),
+				discardAllWorktrees: () => ({ ok: true, dropped: 0, failed: [], message: "" }),
+			},
+			currentTeam: () => "default",
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: dir, ui: { notify: (msg: string, level?: string) => notes.push({ text: msg, level }), confirm: async () => true } },
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		});
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/alpha/t-wip"]).ok).toBe(false);
+		expect(notes.some((n) => n.text.includes("已删除团队「alpha」") && n.text.includes("已清 1 条临时分支"))).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -28,6 +28,21 @@ const parameters = Type.Object({
 			description: "仅 drop 可选：设为 true 才允许强制丢弃仍含未提交改动或未合入提交的 worktree（默认 false，安全拦截有效成果）",
 		}),
 	),
+	includeSquashed: Type.Optional(
+		Type.Boolean({
+			description: "仅 prune 可选：设为 true 时连同清理经 git cherry 确认非空净改动已 squash 合入 HEAD 的孤儿临时分支（默认 false）",
+		}),
+	),
+	allTeams: Type.Optional(
+		Type.Boolean({
+			description: "仅 prune 可选：设为 true 时扫描全部 steward 团队分支前缀（仍跳过任意活动 worktree 检出或未合入分支；默认 false 仅当前团队与已注销团队）",
+		}),
+	),
+	dryRun: Type.Optional(
+		Type.Boolean({
+			description: "仅 prune 可选：设为 true 时仅预览将清理与保留的 worktree/分支，不执行删除",
+		}),
+	),
 });
 
 export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -64,10 +79,22 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 						isError: true,
 					};
 				}
-				const result = runtime.pruneWorktrees({ pruneOrphanBranches: true });
+				const result = runtime.pruneWorktrees({
+					pruneOrphanBranches: true,
+					...(params.includeSquashed ? { includeSquashed: true } : {}),
+					...(params.allTeams ? { allTeams: true } : {}),
+					...(params.dryRun ? { dryRun: true } : {}),
+				});
 				return {
 					content: [{ type: "text", text: result.message }],
-					details: { ok: result.ok, action: "prune", prunedIds: result.prunedIds, prunedBranches: result.prunedBranches },
+					details: {
+						ok: result.ok,
+						action: "prune",
+						prunedIds: result.prunedIds,
+						prunedBranches: result.prunedBranches,
+						keptOrphanBranches: result.keptOrphanBranches,
+						...(result.dryRun ? { dryRun: true } : {}),
+					},
 					isError: !result.ok,
 				};
 			}

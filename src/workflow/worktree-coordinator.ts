@@ -20,7 +20,7 @@ import {
 	mergeWorktree,
 	needsIsolation,
 	projectWorktreeNodeModules,
-	pruneMergedOrphanBranches,
+	pruneOrphanStewardBranches,
 	pruneStaleWorktreeArtifacts,
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
@@ -1079,20 +1079,31 @@ export class WorktreeCoordinator {
 	 * 正在执行、持锁中、有未提交改动或有未合入提交的 worktree 一律保留。
 	 */
 	pruneWorktrees(
-		options: { filter?: (record: WorktreeRecord) => boolean; pruneOrphanBranches?: boolean } = {},
+		options: {
+			filter?: (record: WorktreeRecord) => boolean;
+			pruneOrphanBranches?: boolean;
+			includeDeletedTeams?: boolean;
+			allTeams?: boolean;
+			includeSquashed?: boolean;
+			dryRun?: boolean;
+		} = {},
 	): {
 		ok: boolean;
 		prunedIds: string[];
 		prunedBranches: string[];
 		prunedLocks: string[];
 		kept: Array<{ taskId: string; reason: string }>;
+		keptOrphanBranches: Array<{ branch: string; squashed: boolean }>;
 		failed: string[];
+		dryRun?: boolean;
 		message: string;
 	} {
+		const dryRun = options.dryRun === true;
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
 		// 由深到浅：下级先被清理后，空的父工作树才能在同一轮里被安全回收。
 		const records = deepestFirst(this.worktreeList());
 		const prunedIds: string[] = [];
+		const prunedIdSet = new Set<string>();
 		let prunedLocks: string[] = [];
 		const kept: Array<{ taskId: string; reason: string }> = [];
 		const failed: string[] = [];
@@ -1118,7 +1129,7 @@ export class WorktreeCoordinator {
 					kept.push({ taskId: current.taskId, reason: "任务仍在执行中" });
 					continue;
 				}
-				const dependents = this.dependentWorktrees(current.taskId);
+				const dependents = this.dependentWorktrees(current.taskId).filter((entry) => !prunedIdSet.has(entry.taskId));
 				if (dependents.length > 0) {
 					kept.push({ taskId: current.taskId, reason: `仍有下级工作树依赖（${dependents.map((entry) => entry.taskId).join("、")}）` });
 					continue;
@@ -1128,9 +1139,15 @@ export class WorktreeCoordinator {
 					kept.push({ taskId: current.taskId, reason: validity.reason });
 					continue;
 				}
+				if (dryRun) {
+					prunedIds.push(current.taskId);
+					prunedIdSet.add(current.taskId);
+					continue;
+				}
 				const cleaned = removeWorktree(current, { force: !validity.exists, teamName: this.paths.teamName });
 				if (cleaned.ok) {
 					prunedIds.push(current.taskId);
+					prunedIdSet.add(current.taskId);
 					if (removeHeldLockFile(lockPath, release)) {
 						prunedLocks.push(basename(lockPath));
 					}
@@ -1150,16 +1167,27 @@ export class WorktreeCoordinator {
 		}
 
 		let prunedBranches: string[] = [];
+		let keptOrphanBranches: Array<{ branch: string; squashed: boolean }> = [];
 		if (options.pruneOrphanBranches) {
 			const activeBranches = new Set(
 				this.worktreeList()
+					.filter((r) => !prunedIdSet.has(r.taskId))
 					.map((r) => r.branch)
 					.filter(Boolean),
 			);
-			prunedBranches = pruneMergedOrphanBranches(this.cwd, activeBranches, this.paths.teamName);
-			pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName);
+			const branchRes = pruneOrphanStewardBranches(this.cwd, activeBranches, this.paths.teamName, {
+				includeDeletedTeams: options.includeDeletedTeams ?? true,
+				allTeams: options.allTeams ?? false,
+				includeSquashed: options.includeSquashed ?? false,
+				dryRun,
+			});
+			prunedBranches = [...branchRes.prunedMerged, ...branchRes.prunedSquashed];
+			keptOrphanBranches = branchRes.kept;
+			if (!dryRun) {
+				pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName);
+			}
 		}
-		if (!options.filter) {
+		if (!options.filter && !dryRun) {
 			prunedLocks = [
 				...new Set([
 					...prunedLocks,
@@ -1168,20 +1196,35 @@ export class WorktreeCoordinator {
 			].sort();
 		}
 
+		const verb = dryRun ? "将清理" : "已清理";
 		const parts: string[] = [];
 		if (prunedIds.length > 0) {
-			parts.push(`已清理 ${prunedIds.length} 项无效 worktree（${prunedIds.join("、")}）`);
+			parts.push(`${verb} ${prunedIds.length} 项无效 worktree（${prunedIds.join("、")}）`);
 		} else {
 			parts.push("没有可清理的无效 worktree");
 		}
 		if (prunedBranches.length > 0) {
-			parts.push(`已清理 ${prunedBranches.length} 条已合入孤儿分支（${prunedBranches.join("、")}）`);
+			parts.push(`${verb} ${prunedBranches.length} 条已合入孤儿分支（${prunedBranches.join("、")}）`);
 		}
 		if (prunedLocks.length > 0) {
 			parts.push(`已回收 ${prunedLocks.length} 个无主陈旧 worktree 锁`);
 		}
 		if (kept.length > 0) {
 			parts.push(`保留 ${kept.length} 项有效/在途 worktree：\n${kept.map((item) => `- ${item.taskId}：${item.reason}`).join("\n")}`);
+		}
+		if (keptOrphanBranches.length > 0) {
+			const squashedCount = keptOrphanBranches.filter((item) => item.squashed).length;
+			const sqHint =
+				squashedCount > 0 && !options.includeSquashed
+					? `（其中 ${squashedCount} 条净改动已 squash 合入 HEAD，确认后可用 --include-squashed 清理）`
+					: "";
+			const maxShow = 15;
+			const shown = keptOrphanBranches
+				.slice(0, maxShow)
+				.map((item) => `- ${item.branch}${item.squashed ? " [已 squash 合入]" : " [未合入]"}`)
+				.join("\n");
+			const more = keptOrphanBranches.length > maxShow ? `\n- … 另有 ${keptOrphanBranches.length - maxShow} 条未列出` : "";
+			parts.push(`保留 ${keptOrphanBranches.length} 条孤儿临时分支${sqHint}：\n${shown}${more}`);
 		}
 		if (failed.length > 0) {
 			parts.push(`清理失败 ${failed.length} 项：\n${failed.map((item) => `- ${item}`).join("\n")}`);
@@ -1193,8 +1236,10 @@ export class WorktreeCoordinator {
 			prunedBranches,
 			prunedLocks,
 			kept,
+			keptOrphanBranches,
 			failed,
-			message: parts.join("\n"),
+			...(dryRun ? { dryRun: true } : {}),
+			message: dryRun ? `[演练未执行删除]\n${parts.join("\n")}` : parts.join("\n"),
 		};
 	}
 

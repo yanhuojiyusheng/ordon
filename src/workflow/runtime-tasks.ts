@@ -2423,6 +2423,38 @@ export class TaskController {
 			if (remainingBoss.length === 0) {
 				this.host.planState.finished = true;
 			}
+			// 全部根单与子单均已结清收工时，自动跑一次严格保守的安全清理（只清无效 worktree 与真祖先已合入分支），
+			// 并把清理结果及仍保留的未合入 worktree/临时分支直接汇报给 boss，避免收工后忘记收尾。
+			let cleanupNote = "";
+			if (remainingBoss.length === 0 && this.host.assignedTasks.size === 0) {
+				try {
+					const pruned = this.host.pruneWorktrees({ pruneOrphanBranches: true });
+					const notes: string[] = [];
+					if (pruned.prunedIds.length > 0 || pruned.prunedBranches.length > 0) {
+						const cleaned: string[] = [];
+						if (pruned.prunedIds.length > 0) cleaned.push(`${pruned.prunedIds.length} 项失效 worktree`);
+						if (pruned.prunedBranches.length > 0) cleaned.push(`${pruned.prunedBranches.length} 条已合入临时分支`);
+						notes.push(`已自动清理 ${cleaned.join("、")}`);
+					}
+					const orphanBranches = pruned.keptOrphanBranches ?? [];
+					if (pruned.kept.length > 0 || orphanBranches.length > 0) {
+						const remain: string[] = [];
+						if (pruned.kept.length > 0) {
+							const ids = pruned.kept.slice(0, 5).map((item) => item.taskId).join("、");
+							remain.push(`${pruned.kept.length} 项 worktree（${ids}${pruned.kept.length > 5 ? "…" : ""}）`);
+						}
+						if (orphanBranches.length > 0) {
+							const squashedCount = orphanBranches.filter((item) => item.squashed).length;
+							const sqHint = squashedCount > 0 ? `，其中 ${squashedCount} 条净改动已 squash 合入可传 includeSquashed: true 清理` : "";
+							remain.push(`${orphanBranches.length} 条孤儿临时分支${sqHint}`);
+						}
+						notes.push(`仍有未清理项：${remain.join("；")}（可用 worktree list/merge/drop/prune 处理）`);
+					}
+					if (notes.length > 0) cleanupNote = `\n${notes.join("；")}。`;
+				} catch {
+					// 自动收尾清理失败不影响根任务结单。
+				}
+			}
 			this.host.emitViz({
 				kind: "message",
 				from: "boss",
@@ -2442,7 +2474,7 @@ export class TaskController {
 				codename: "boss",
 				outcome,
 				reportPath,
-				message: `已${actionLabel}根任务 ${cleanId}（报告：${reportPath}）。`,
+				message: `已${actionLabel}根任务 ${cleanId}（报告：${reportPath}）。${cleanupNote}`,
 			};
 		}
 

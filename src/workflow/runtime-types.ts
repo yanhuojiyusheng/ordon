@@ -400,7 +400,7 @@ export interface RuntimeHost {
 	writeDepartmentBoard(department: string, content: string): string;
 	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
 	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string };
-	pruneWorktrees(options?: { filter?: (record: WorktreeRecord) => boolean; pruneOrphanBranches?: boolean }): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
+	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;
 	isolationVerdict(target: string, forceIsolate?: boolean): ReturnType<WorktreeCoordinator["isolationVerdict"]>;
 	isolateFor(

@@ -32,7 +32,7 @@ import {
 } from "../tui/settings.js";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
-import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
+import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, pruneTeamOrphanBranches, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
 import type { StewardCommandDeps } from "./steward.js";
 
 /** `/steward hire` 的参数用法：**唯一一份**，命令入口与参数报错共用（不要在 steward.ts 再写一遍）。 */
@@ -729,8 +729,15 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 				if (dropped.dropped > 0) droppedNote = `（含 ${dropped.dropped} 项隔离目录/索引）`;
 			}
 			const { removed } = wipeStewardState(ctx.cwd, teamName);
+			const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
+			const branchNote = formatTeamBranchCleanupNote(branchClean);
 			deps.writePlanEntry?.({ task: undefined, bossPlan: null });
-			ctx.ui.notify(removed.length > 0 ? `已清空团队「${teamName}」：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
+			ctx.ui.notify(
+				removed.length > 0 || branchNote
+					? `已清空团队「${teamName}」${removed.length > 0 ? `：${removed.join("、")}` : ""}${droppedNote}${branchNote}`
+					: "没有可清的状态",
+				"info",
+			);
 		} catch (error) {
 			ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
 		} finally {
@@ -757,10 +764,25 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			if (records.length > 0) droppedNote = `（含 ${records.length} 项隔离目录）`;
 		}
 		const { removed } = wipeStewardState(ctx.cwd, teamName);
-		ctx.ui.notify(removed.length > 0 ? `已清空团队「${teamName}」：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
+		const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
+		const branchNote = formatTeamBranchCleanupNote(branchClean);
+		ctx.ui.notify(
+			removed.length > 0 || branchNote
+				? `已清空团队「${teamName}」${removed.length > 0 ? `：${removed.join("、")}` : ""}${droppedNote}${branchNote}`
+				: "没有可清的状态",
+			"info",
+		);
 	} catch (error) {
 		ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
 	}
+}
+
+function formatTeamBranchCleanupNote(res: ReturnType<typeof pruneTeamOrphanBranches>): string {
+	const prunedCount = res.prunedMerged.length + res.prunedSquashed.length + res.prunedForced.length;
+	const parts: string[] = [];
+	if (prunedCount > 0) parts.push(`已清 ${prunedCount} 条临时分支`);
+	if (res.kept.length > 0) parts.push(`保留 ${res.kept.length} 条未合入临时分支`);
+	return parts.length > 0 ? `（${parts.join("，")}）` : "";
 }
 
 export const TEAM_USAGE = [
@@ -940,8 +962,12 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 				pruneStaleWorktreeLocks(ctx.cwd, { teamName: target });
 			}
 			deleteTeamState(ctx.cwd, target);
+			const branchClean = pruneTeamOrphanBranches(ctx.cwd, target, { force });
+			const branchNote = formatTeamBranchCleanupNote(branchClean);
 			ctx.ui.notify(
-				target === current ? `已删除团队「${target}」，当前已切回「${DEFAULT_TEAM}」` : `已删除团队「${target}」`,
+				target === current
+					? `已删除团队「${target}」${branchNote}，当前已切回「${DEFAULT_TEAM}」`
+					: `已删除团队「${target}」${branchNote}`,
 				"info",
 			);
 		} catch (error) {
@@ -1065,6 +1091,38 @@ export function parseWorktreeDropArgs(args: readonly string[]): {
 	return { taskId, all, force };
 }
 
+export function parseWorktreePruneArgs(args: readonly string[]): {
+	allTeams: boolean;
+	includeSquashed: boolean;
+	dryRun: boolean;
+	error?: string;
+} {
+	let allTeams = false;
+	let includeSquashed = false;
+	let dryRun = false;
+	for (const token of args) {
+		if (token === "--all-teams") {
+			allTeams = true;
+			continue;
+		}
+		if (token === "--include-squashed") {
+			includeSquashed = true;
+			continue;
+		}
+		if (token === "--dry-run") {
+			dryRun = true;
+			continue;
+		}
+		return {
+			allTeams,
+			includeSquashed,
+			dryRun,
+			error: `用法：/steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；不认识的选项：${token}`,
+		};
+	}
+	return { allTeams, includeSquashed, dryRun };
+}
+
 export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const action = rest[0];
@@ -1078,6 +1136,11 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(dropParsed.error, "warning");
 		return;
 	}
+	const pruneParsed = action === "prune" ? parseWorktreePruneArgs(rest.slice(1)) : undefined;
+	if (pruneParsed?.error) {
+		ctx.ui.notify(pruneParsed.error, "warning");
+		return;
+	}
 	const taskId = action === "merge" ? mergeParsed?.taskId : action === "drop" ? dropParsed?.taskId : rest[1];
 	if (!action || action === "list") {
 		const records = runtime.worktreeList();
@@ -1087,7 +1150,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 				: [
 					`共 ${records.length} 个隔离目录：`,
 					...records.map((r) => `${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${r.path}`),
-					"提示：单条处理用 /steward worktree show|merge|drop <taskId>；安全清理失效项用 /steward worktree prune；批量丢弃用 /steward worktree drop --all",
+					"提示：单条处理用 /steward worktree show|merge|drop <taskId>；安全清理失效项用 /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；批量丢弃用 /steward worktree drop --all",
 				].join("\n"),
 			"info",
 		);
@@ -1098,7 +1161,12 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			ctx.ui.notify("当前运行时不支持 worktree prune", "warning");
 			return;
 		}
-		const result = runtime.pruneWorktrees({ pruneOrphanBranches: true });
+		const result = runtime.pruneWorktrees({
+			pruneOrphanBranches: true,
+			...(pruneParsed?.allTeams ? { allTeams: true } : {}),
+			...(pruneParsed?.includeSquashed ? { includeSquashed: true } : {}),
+			...(pruneParsed?.dryRun ? { dryRun: true } : {}),
+		});
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}

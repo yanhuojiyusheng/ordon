@@ -10,6 +10,7 @@ import {
 	STEWARD_LOCK_DIR,
 	stewardPaths,
 	stewardRoot,
+	teamExists,
 	teamStateDirs,
 } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
@@ -2159,26 +2160,187 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 	return { valid: false, reason: "无未提交改动且无未合入提交（空或已合并）", exists: true, dirty: false, aheadCommits: 0 };
 }
 
-/** 清理已合入当前 HEAD 且不再关联任何活动 worktree 的孤儿临时分支（仅限当前团队分支前缀）。 */
+export interface OrphanBranchPruneOptions {
+	/** 同时回收「对应团队目录已不存在」的命名团队孤儿分支（默认 true）。 */
+	includeDeletedTeams?: boolean;
+	/** 扫描全部 steward 团队分支前缀（`steward/*` 与 `steward-team/*`），默认 false。 */
+	allTeams?: boolean;
+	/** 也识别并清理经 `git cherry` 证明非空净改动已 squash 合入 HEAD 的孤儿分支（默认 false，严格保守）。 */
+	includeSquashed?: boolean;
+	/** 仅预览分类，不实际删分支（默认 false）。 */
+	dryRun?: boolean;
+	/** 强制删除全部非活动孤儿分支（仅用于 `/steward team clear --force` / `team delete --force`）。 */
+	force?: boolean;
+}
+
+export interface OrphanBranchPruneResult {
+	/** 已删除（或 dryRun 下计划删除）的祖先已合入孤儿分支。 */
+	prunedMerged: string[];
+	/** 已删除（或 dryRun 下计划删除）的 squash 净改动已合入孤儿分支。 */
+	prunedSquashed: string[];
+	/** 仅 force=true 时强制删除的未合入孤儿分支。 */
+	prunedForced: string[];
+	/** 仍保留的孤儿分支（标注是否检测到净改动已 squash 合入 HEAD）。 */
+	kept: Array<{ branch: string; squashed: boolean }>;
+}
+
+/** 收集当前仓库所有已登记 worktree（含主仓）正在检出的本地分支，避免任何孤儿清理误碰活动分支。 */
+function checkedOutBranches(root: string): Set<string> {
+	const out = new Set<string>();
+	const head = currentBranch(root);
+	if (head) out.add(head);
+	const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
+	if (!listed.ok || !listed.stdout) return out;
+	for (const entry of listed.stdout.split("\0\0")) {
+		for (const field of entry.split("\0")) {
+			if (field.startsWith("branch refs/heads/")) {
+				const name = field.slice("branch refs/heads/".length).trim();
+				if (name) out.add(name);
+			}
+		}
+	}
+	return out;
+}
+
+/**
+ * 判断一条非祖先孤儿分支的非空净改动是否已通过 squash 合并进入 `HEAD`：
+ * - 先取 `base = merge-base(HEAD, branch)`，若 `branch^{tree} === base^{tree}`（空提交或净零改动）直接返回 `false`，绝不误判；
+ * - 再用 `git commit-tree` 构造临时单亲虚拟 squash 提交并用 `git cherry HEAD <sq>` 比对 patch-id，
+ *   仅当 Git 明确返回 `- <sq>` 时才返回 `true`（不改动任何 ref、索引或工作区）。
+ */
+function isSquashMergedIntoHead(root: string, branch: string): boolean {
+	const baseRes = git(root, ["merge-base", "HEAD", `refs/heads/${branch}`]);
+	const base = baseRes.ok ? baseRes.stdout.trim() : "";
+	if (!base) return false;
+	const branchTreeRes = git(root, ["rev-parse", `refs/heads/${branch}^{tree}`]);
+	const baseTreeRes = git(root, ["rev-parse", `${base}^{tree}`]);
+	if (!branchTreeRes.ok || !baseTreeRes.ok) return false;
+	const branchTree = branchTreeRes.stdout.trim();
+	const baseTree = baseTreeRes.stdout.trim();
+	if (!branchTree || !baseTree || branchTree === baseTree) return false;
+	const virtualRes = git(root, ["commit-tree", branchTree, "-p", base, "-m", "_"]);
+	const virtualCommit = virtualRes.ok ? virtualRes.stdout.trim() : "";
+	if (!virtualCommit) return false;
+	const cherry = git(root, ["cherry", "HEAD", virtualCommit]);
+	if (!cherry.ok || !cherry.stdout) return false;
+	return cherry.stdout.split(/\r?\n/).some((line) => line.trim() === `- ${virtualCommit}`);
+}
+
+/**
+ * 扫描并清理不再关联任何活动 worktree 的 Steward 孤儿临时分支。
+ * - 默认严格保守：只删 `HEAD` 的真祖先分支（`git branch -d`），不删未合入或仅外部 squash 的分支；
+ * - 默认同时回收「对应团队目录已不存在」的已注销命名团队的已合入孤儿分支（`includeDeletedTeams: true`）；
+ * - 显式传 `includeSquashed: true` 时，才删经 `git cherry` 确认非空净改动已 squash 合入 `HEAD` 的孤儿分支；
+ * - 显式传 `force: true` 时（仅用于 `--force` 清空/删除团队），强删该团队范围下所有未检出孤儿分支。
+ */
+export function pruneOrphanStewardBranches(
+	dir: string,
+	activeBranches: ReadonlySet<string>,
+	teamName: string = DEFAULT_TEAM,
+	options: OrphanBranchPruneOptions = {},
+): OrphanBranchPruneResult {
+	const empty: OrphanBranchPruneResult = { prunedMerged: [], prunedSquashed: [], prunedForced: [], kept: [] };
+	const root = repoRoot(dir);
+	if (!root) return empty;
+	const protectedBranches = new Set<string>([...activeBranches, ...checkedOutBranches(root)]);
+	const currentPrefix = worktreeBranchPrefix(teamName);
+	const includeDeletedTeams = options.includeDeletedTeams ?? true;
+	const allTeams = options.allTeams ?? false;
+	const includeSquashed = options.includeSquashed ?? false;
+	const dryRun = options.dryRun ?? false;
+	const force = options.force ?? false;
+
+	const listed = git(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads/steward/", "refs/heads/steward-team/"]);
+	if (!listed.ok || !listed.stdout) return empty;
+
+	const prunedMerged: string[] = [];
+	const prunedSquashed: string[] = [];
+	const prunedForced: string[] = [];
+	const kept: Array<{ branch: string; squashed: boolean }> = [];
+
+	for (const line of listed.stdout.split(/\r?\n/)) {
+		const branch = line.trim();
+		if (!branch || protectedBranches.has(branch)) continue;
+		let inScope = false;
+		if (allTeams) {
+			inScope = branch.startsWith("steward/") || branch.startsWith("steward-team/");
+		} else if (branch.startsWith(currentPrefix)) {
+			inScope = true;
+		} else if (includeDeletedTeams && branch.startsWith("steward-team/")) {
+			const otherTeam = branch.slice("steward-team/".length).split("/")[0]?.trim() ?? "";
+			if (otherTeam && !teamExists(dir, otherTeam) && !teamExists(root, otherTeam)) {
+				inScope = true;
+			}
+		}
+		if (!inScope) continue;
+
+		if (git(root, ["merge-base", "--is-ancestor", `refs/heads/${branch}`, "HEAD"]).ok) {
+			if (dryRun) {
+				prunedMerged.push(branch);
+			} else if (git(root, ["branch", "-d", branch]).ok) {
+				prunedMerged.push(branch);
+			} else {
+				kept.push({ branch, squashed: false });
+			}
+			continue;
+		}
+
+		const squashed = isSquashMergedIntoHead(root, branch);
+		if (squashed && includeSquashed) {
+			if (dryRun) {
+				prunedSquashed.push(branch);
+			} else if (git(root, ["branch", "-D", branch]).ok) {
+				prunedSquashed.push(branch);
+			} else {
+				kept.push({ branch, squashed: true });
+			}
+			continue;
+		}
+		if (force) {
+			if (dryRun) {
+				prunedForced.push(branch);
+			} else if (git(root, ["branch", "-D", branch]).ok) {
+				prunedForced.push(branch);
+			} else {
+				kept.push({ branch, squashed });
+			}
+			continue;
+		}
+		kept.push({ branch, squashed });
+	}
+	return { prunedMerged, prunedSquashed, prunedForced, kept };
+}
+
+/** 清理已合入当前 HEAD 且不再关联任何活动 worktree 的孤儿临时分支（兼容旧调用方：仅当前团队前缀）。 */
 export function pruneMergedOrphanBranches(
 	dir: string,
 	activeBranches: ReadonlySet<string>,
 	teamName: string = DEFAULT_TEAM,
 ): string[] {
-	const root = repoRoot(dir);
-	if (!root) return [];
-	const prefix = worktreeBranchPrefix(teamName);
-	const listed = git(root, ["branch", "--merged", "HEAD", "--format=%(refname:short)", "--list", `${prefix}*`]);
-	if (!listed.ok || !listed.stdout) return [];
-	const removed: string[] = [];
-	for (const line of listed.stdout.split(/\r?\n/)) {
-		const branch = line.trim();
-		if (!branch.startsWith(prefix) || activeBranches.has(branch)) continue;
-		if (git(root, ["branch", "-d", branch]).ok) {
-			removed.push(branch);
-		}
-	}
-	return removed;
+	return pruneOrphanStewardBranches(dir, activeBranches, teamName, {
+		includeDeletedTeams: false,
+		allTeams: false,
+		includeSquashed: false,
+	}).prunedMerged;
+}
+
+/**
+ * 清理指定团队名下的孤儿临时分支（供 `/steward team clear` 与 `/steward team delete` 级联回收）：
+ * - 默认非 `--force` 模式：回收已合入及净改动已 squash 合入 HEAD 的分支，保留仍有未合入提交的分支；
+ * - `--force` 模式：强删该团队前缀下所有未检出的临时分支。
+ */
+export function pruneTeamOrphanBranches(
+	dir: string,
+	teamName: string,
+	options: { force?: boolean; includeSquashed?: boolean; dryRun?: boolean } = {},
+): OrphanBranchPruneResult {
+	return pruneOrphanStewardBranches(dir, new Set(), teamName, {
+		includeDeletedTeams: false,
+		allTeams: false,
+		includeSquashed: options.includeSquashed ?? true,
+		force: options.force ?? false,
+		dryRun: options.dryRun ?? false,
+	});
 }
 
 /** 便利函数：任务名 → worktree 目录（单测与 `/steward worktrees` 都用）。 */
