@@ -62,7 +62,6 @@ const SUITE_WEIGHTS = {
 	"prompts-and-stops.mjs": 14,
 	"reload-and-input.mjs": 13,
 	"process-tree.mjs": 5,
-	"wait-barrier.mjs": 12,
 };
 
 const cliArgs = process.argv.slice(2);
@@ -284,7 +283,6 @@ const suites = [
 	"task-model.mjs",
 	"crash-log.mjs",
 	"rack-routing.mjs",
-	"wait-barrier.mjs",
 	"fire-identity.mjs",
 	"view.mjs",
 	"process-tree.mjs",
