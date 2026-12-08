@@ -373,13 +373,17 @@ function formatBossTeam(team: Team): string {
 	const dups = duplicateCodenames(allVisible);
 	const lines: string[] = [];
 	if (direct.length > 0) {
-		const formatDirect = (m: Member): string => {
-			const base = memberLabel(m, m.name, dups);
-			const dept = departmentOf(m);
-			return dept ? `${base}/${dept}` : base;
-		};
-		const label = secondTier.length > 0 ? "直属（优先派活）" : "直属";
-		lines.push(`${label}: ${direct.map(formatDirect).join(" · ")}`);
+		const directStaff = direct.filter((m) => !departmentOf(m));
+		const l1Managers = direct.filter((m) => Boolean(departmentOf(m)));
+		const priority = secondTier.length > 0 ? "（优先派活）" : "";
+		if (directStaff.length > 0) {
+			lines.push(`Boss直属${priority}: ${directStaff.map((m) => memberLabel(m, m.name, dups)).join(" · ")}`);
+		}
+		if (l1Managers.length > 0) {
+			lines.push(
+				`一级部门${priority}: ${l1Managers.map((m) => `${memberLabel(m, m.name, dups)}/${departmentOf(m)}`).join(" · ")}`,
+			);
+		}
 	}
 	for (const tier of secondTier) {
 		lines.push(formatSecondTierDepartmentLine(team, tier, dups));
@@ -624,16 +628,21 @@ export function buildStewardContext(input: InjectInput): string {
 }
 
 /**
- * 按成员角色与部门树裁剪 `[TEAM]` 可见范围：
- * - 部长（manager）：
+ * 按分形组织树裁剪 `[TEAM]` 可见范围（同一套规则递归适用于树的每一层：同一上级下的直属成员与直属子部门部长互为同级）：
+ * - 部长（manager，直属上级为 `parent = parentOf(dept)`，一级部长 `parent === undefined` 即 boss）：
  *   - 向上：直线上级链（父部部长 → … → boss）；
- *   - 平级：同父部门下的兄弟部门现任部长（树形隔离，不含跨分支部门部长）；
+ *   - 平级：同父级下的直属成员（`siblingDirects`：一级部长见 Boss 直属成员，二级部长见父部门直属员工）与兄弟部门现任部长（`otherManagers`）；
  *   - 向下（两级）：本部门直属下属 + 直接子部门部长（第 1 级），以及直接子部门的直属成员/孙部长（第 2 级）；第 3 级透明；
- * - 部门内普通成员：直线上级链（本部长 → 父部长 → … → boss）+ 仅本部门同事（看不到外部门/子部门）；
- * - 直属 boss 成员（`department === ""`）：其他直属 boss 成员 + 一级部门现任部长。
+ * - 部门内普通成员（直属上级为本部门部长）：
+ *   - 向上：直线上级链（本部长 → 父部长 → … → boss）；
+ *   - 平级：本部门同事（`peers`）+ 本部门直接子部门的现任部长（`otherManagers`）；不可见外分支或子部门底层员工；
+ * - Boss 直属成员（`department === ""`）：
+ *   - 向上：`boss`；
+ *   - 平级：其他 Boss 直属成员（`peers`）+ 一级部门现任部长（`otherManagers`）。
  */
 export function visibleTeamMembersFor(member: Member, team: Team): {
 	peers: Member[];
+	siblingDirects: Member[];
 	otherManagers: Member[];
 	ancestors: Array<{ department: string; manager?: Member }>;
 	directReports: Member[];
@@ -645,6 +654,12 @@ export function visibleTeamMembersFor(member: Member, team: Team): {
 
 	if (member.role === "manager" && dept && departmentBy(team, dept)?.manager === member.name) {
 		const peers = membersOf(team, dept);
+		const parentDept = parentOf(team, dept);
+		const siblingDirects = parentDept
+			? membersOf(team, parentDept)
+					.filter((m) => m.name !== departmentBy(team, parentDept)?.manager)
+					.sort((a, b) => a.name.localeCompare(b.name))
+			: all.filter((m) => !departmentOf(m)).sort((a, b) => a.name.localeCompare(b.name));
 		const otherManagers = siblingManagersOf(team, member);
 		const directReports = directReportsOf(team, member.name);
 		const secondTier: Array<{ department: string; members: Member[] }> = [];
@@ -652,7 +667,7 @@ export function visibleTeamMembersFor(member: Member, team: Team): {
 			const list = secondTierOfDept(team, child.name);
 			if (list.length > 0) secondTier.push({ department: child.name, members: list });
 		}
-		return { peers, otherManagers, ancestors, directReports, secondTier };
+		return { peers, siblingDirects, otherManagers, ancestors, directReports, secondTier };
 	}
 
 	if (!dept) {
@@ -661,11 +676,15 @@ export function visibleTeamMembersFor(member: Member, team: Team): {
 			.map((d) => (d.manager ? team.members[d.manager] : undefined))
 			.filter((m): m is Member => Boolean(m && m.name !== member.name && m.role === "manager" && departmentOf(m) === dManagerDeptName(team, m)))
 			.sort((a, b) => a.name.localeCompare(b.name));
-		return { peers, otherManagers: l1Managers, ancestors: [], directReports: [], secondTier: [] };
+		return { peers, siblingDirects: [], otherManagers: l1Managers, ancestors: [], directReports: [], secondTier: [] };
 	}
 
 	const peers = membersOf(team, dept);
-	return { peers, otherManagers: [], ancestors, directReports: [], secondTier: [] };
+	const childManagers = childDepartments(team, dept)
+		.map((d) => (d.manager ? team.members[d.manager] : undefined))
+		.filter((m): m is Member => Boolean(m && m.name !== member.name && m.role === "manager" && departmentOf(m) === dManagerDeptName(team, m)))
+		.sort((a, b) => a.name.localeCompare(b.name));
+	return { peers, siblingDirects: [], otherManagers: childManagers, ancestors, directReports: [], secondTier: [] };
 }
 
 function dManagerDeptName(team: Team, member: Member): string {
@@ -792,10 +811,11 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	];
 	const lines: string[] = [`[STEWARD ACTIVE ${headerFlags.join(" ")}]`];
 
-	const { peers, otherManagers, ancestors, directReports, secondTier } = visibleTeamMembersFor(member, team);
+	const { peers, siblingDirects, otherManagers, ancestors, directReports, secondTier } = visibleTeamMembersFor(member, team);
 	const visibleMap = new Map<string, Member>();
 	for (const m of [
 		...peers,
+		...siblingDirects,
 		...otherManagers,
 		...directReports,
 		...secondTier.flatMap((tier) => tier.members),
@@ -805,47 +825,50 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	}
 	const visibleAll = [...visibleMap.values()];
 	const dups = duplicateCodenames(visibleAll);
-	// 成员侧 `[TEAM]` 只保留稳定协作名单，不塞 boss 实时态与同事在途态，防止他人回合切换击穿本成员前缀缓存。
+	// 成员侧 `[TEAM]` 按分形三层坐标（上级 / 同级 / 下级）展示稳定协作名单，不塞实时态以保缓存。
 	const teamLines: string[] = [];
 	const isHead = Boolean(dept && member.role === "manager" && departmentBy(team, dept)?.manager === member.name);
-	if (ancestors.length > 0 && (isHead || parentOf(team, dept))) {
+	if (ancestors.length > 0) {
 		const chainParts = ancestors.map((item) =>
 			item.manager
 				? `${formatPeerInline(item.manager, member.name, dups)}/${item.department}`
 				: `(空缺)/${item.department}`,
 		);
 		chainParts.push("boss");
-		teamLines.push(`汇报链: ${chainParts.join(" → ")}`);
+		teamLines.push(`上级: ${chainParts.join(" → ")}`);
 	} else {
-		teamLines.push("总协调: boss");
+		teamLines.push("上级: boss");
+	}
+	const parentScope = isHead ? parentOf(team, dept) : dept || undefined;
+	const parentLabel = parentScope || "Boss";
+	const peerDirectStaff = isHead
+		? siblingDirects
+		: dept
+			? peers.filter((p) => !(p.role === "manager" && departmentBy(team, dept)?.manager === p.name))
+			: peers;
+	if (peerDirectStaff.length > 0) {
+		teamLines.push(`同级 · ${parentLabel}直属: ${peerDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
+	}
+	if (otherManagers.length > 0) {
+		const peerDeptLabel = parentScope ? `同级 · ${parentScope}子部门` : "同级 · 一级部门";
+		teamLines.push(
+			`${peerDeptLabel}: ${otherManagers.map((m) => `${formatPeerInline(m, member.name, dups)}/${m.department}`).join(" · ")}`,
+		);
 	}
 	if (isHead) {
-		const directLineMembers = [member, ...directReports];
-		const formatDirect = (p: Member): string => {
-			const base = formatPeerInline(p, member.name, dups);
-			const pDept = departmentOf(p);
-			return pDept && pDept !== dept ? `${base}/${pDept}` : base;
-		};
-		const label = secondTier.length > 0 ? `${dept}直属（优先派活）` : dept;
-		teamLines.push(`${label}: ${directLineMembers.map(formatDirect).join(" · ")}`);
+		const ownDirectStaff = directReports.filter((p) => departmentOf(p) === dept);
+		const ownChildManagers = directReports.filter((p) => departmentOf(p) !== dept);
+		const priority = secondTier.length > 0 ? "（优先派活）" : "";
+		if (ownDirectStaff.length > 0) {
+			teamLines.push(`下级 · ${dept}直属${priority}: ${ownDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
+		}
+		if (ownChildManagers.length > 0) {
+			teamLines.push(
+				`下级 · ${dept}子部门${priority}: ${ownChildManagers.map((p) => `${formatPeerInline(p, member.name, dups)}/${departmentOf(p)}`).join(" · ")}`,
+			);
+		}
 		for (const tier of secondTier) {
 			teamLines.push(formatSecondTierDepartmentLine(team, tier, dups, member.name));
-		}
-		if (otherManagers.length > 0) {
-			const siblingLabel = parentOf(team, dept) ? "同级兄弟部长" : "其他部长";
-			teamLines.push(
-				`${siblingLabel}: ${otherManagers.map((m) => `${formatPeerInline(m, member.name, dups)}/${m.department}`).join(" · ")}`,
-			);
-		}
-	} else {
-		if (peers.length > 0) {
-			const groupLabel = dept || "直属";
-			teamLines.push(`${groupLabel}: ${peers.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
-		}
-		if (otherManagers.length > 0) {
-			teamLines.push(
-				`其他部长: ${otherManagers.map((m) => `${formatPeerInline(m, member.name, dups)}/${m.department}`).join(" · ")}`,
-			);
 		}
 	}
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);

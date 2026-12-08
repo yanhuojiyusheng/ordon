@@ -94,7 +94,7 @@
 ```
 [STEWARD ACTIVE team=2 tasks=1]
 [TEAM]
-直属（优先派活）: 老周(manager)/docs
+一级部门（优先派活）: 老周(manager)/docs
 docs下级（由老周统筹）: worker×1
 [TASKS active=1]
 Current: t-abc1 [active] from=user

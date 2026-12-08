@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "[必填] 成员名或代号（本部门直属成员、直属子部门部长或同父级兄弟部长）" }),
+	target: Type.String({ minLength: 1, description: "[必填] 成员名或代号（本部门直属下属、直接子部门部长或同父级直属成员与兄弟部长）" }),
 	text: Type.String({ minLength: 1, description: "[必填] 交接笔记正文（markdown，带署名追加）" }),
 });
 
@@ -12,7 +12,7 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent, callHo
 		name: "note",
 		label: "Note",
 		exposure: "model-only",
-		description: "向本部门直属成员、直属子部门部长或同父级兄弟部长追加交接笔记（带署名追加），对方下次接任务时自动可见。",
+		description: "向本部门直属下属（含直接子部门部长）或同级成员（同父级直属成员与兄弟部长）追加交接笔记（带署名追加），对方下次接任务时自动可见。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("note");

@@ -281,8 +281,8 @@ await check("task-model/tool-docs：角色差异化 talk/report 描述与 worker
 	const directTalk = createTalkTool(1, "planner", "", () => true);
 	const talkEmitted = [];
 	const deptTalk = createTalkTool(1, "worker", "修复部", (ev) => { talkEmitted.push(ev); return true; });
-	assert(mgrTalk.description.includes("直属子部门部长") && mgrTalk.description.includes("兄弟部长"), `部长 talk 描述应写明树形部门联系范围：${mgrTalk.description}`);
-	assert(directTalk.description.includes("boss 直属成员") && directTalk.description.includes("所有部门的现任部长"), `直属 talk 描述应写明权限：${directTalk.description}`);
+	assert(mgrTalk.description.includes("直接子部门部长") && mgrTalk.description.includes("兄弟部长"), `部长 talk 描述应写明树形部门联系范围：${mgrTalk.description}`);
+	assert(directTalk.description.includes("boss 直属成员") && directTalk.description.includes("一级部门现任部长"), `直属 talk 描述应写明权限：${directTalk.description}`);
 	assert(deptTalk.description.includes("修复部") && deptTalk.description.includes("严禁直接 talk boss"), `部门成员 talk 描述应禁 talk boss：${deptTalk.description}`);
 
 	// member talk 长度与可见字符护栏

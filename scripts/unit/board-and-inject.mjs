@@ -383,7 +383,7 @@ await check("注入：有人有任务时只列稳定编制，不含实时工具�
 	assert(block.startsWith("[STEWARD ACTIVE team=2 tasks=1]"), `头行应只含慢变标记：${block.slice(0, 80)}`);
 	assert(!block.includes("running="), `头行不应带高频 running= 计数：${block}`);
 	assert(
-		block.includes("直属（优先派活）: 老周(manager)/docs") &&
+		block.includes("一级部门（优先派活）: 老周(manager)/docs") &&
 			block.includes("docs下级（由老周统筹）: worker×1") &&
 			!block.includes("阿岩"),
 		`TEAM 行在部长在任时应将二级普通员工折叠为角色编制统计、不暴露下级代号：${block}`,

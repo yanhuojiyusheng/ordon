@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ description: "[必填] 接收人（name 或 codename）：仅限本部门直属成员、直属子部门部长或同父级兄弟部长" }),
+	target: Type.String({ description: "[必填] 接收人（name 或 codename）：仅限本部门直属下属（含直接子部门部长）或同级成员（同父级直属成员与兄弟部长）" }),
 	title: Type.Optional(
 		Type.String({
 			description: "[选填] ≤20 字的简短任务标题（便于任务树、等待树、统计与下级查看上级任务；省略时自动从 goal 提炼）",
@@ -41,8 +41,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			"给本部门直属成员、直属子部门部长或同父级兄弟部长创建任务（生成 taskId 写入对方 [TASKS]）。禁派给 boss 或越级外部门普通成员。",
-		promptSnippet: "向本部门直属成员、直属子部长或兄弟部长下派任务契约。",
+			"给本部门直属下属（含直接子部门部长）或同级成员（同父级直属成员与兄弟部长）创建任务（生成 taskId 写入对方 [TASKS]）。禁派给 boss 或跨级/跨分支外部门普通成员。",
+		promptSnippet: "向本部门直属下属或同级成员（同父级直属成员与兄弟部长）下派任务契约。",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("create_task");

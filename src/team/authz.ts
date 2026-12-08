@@ -95,6 +95,21 @@ function isSiblingManager(team: Team, callerDept: string, target: Member): boole
 }
 
 /**
+ * 成员在分形组织树中所属的直属上级作用域（同一父作用域下的直属员工与直属子部门部长互为同级）：
+ * - 现任部门部长 → 其父部门名（一级部长为 undefined，即归属 boss 顶层）；
+ * - 普通成员 → 其所在部门名（无部门直属成员为 undefined，即归属 boss 顶层）。
+ */
+function parentGroupOf(team: Team, member: Member): string | undefined {
+	const mDept = departmentOf(member);
+	if (isCurrentManager(team, member)) return parentOf(team, mDept);
+	return mDept || undefined;
+}
+
+function isFractalPeer(team: Team, caller: Member, target: Member): boolean {
+	return caller.name !== target.name && parentGroupOf(team, caller) === parentGroupOf(team, target);
+}
+
+/**
  * 判断一次管理或协作动作是否被允许。
  *
  * 纯函数：不读写文件、不改状态，所以单测里可以随便构造花名册。
@@ -169,6 +184,12 @@ export function authorize(team: Team, request: Request): Verdict {
 		}
 		const targetDept = departmentOf(target);
 		const targetIsManager = isCurrentManager(team, target);
+		const peer = isFractalPeer(team, caller, target);
+		const targetOwnerDesc = !targetDept
+			? `${target.codename} 为 Boss 直属成员`
+			: targetIsManager
+				? `${target.codename} 为「${targetDept}」部长`
+				: `${target.codename} 属于「${targetDept}」`;
 		if (callerIsManager) {
 			const isDirectSuperior = Boolean(callerParent && targetIsManager && targetDept === callerParent);
 			const isActingUp = actingSuperiorOfMember(team, caller) === target.name;
@@ -177,32 +198,33 @@ export function authorize(team: Team, request: Request): Verdict {
 				isDirectReportOfManager(team, dept, target) ||
 				isDirectSuperior ||
 				isSiblingManager(team, dept, target) ||
+				peer ||
 				isActingUp ||
 				isActingDown
 			) {
 				return { ok: true };
 			}
 			const scopeDesc = callerParent
-				? `直属上级「${callerParent}」部长、本部门直属下属（含直接子部门部长）或同属「${callerParent}」的兄弟部长`
-				: "boss、本部门直属下属（含直接子部门部长）或其他一级部门现任部长";
+				? `直属上级「${callerParent}」部长、本部门直属下属（含直接子部门部长）、同属「${callerParent}」的直属同事或兄弟部长`
+				: "boss、Boss 直属成员、本部门直属下属（含直接子部门部长）或其他一级部门现任部长";
 			return {
 				ok: false,
-				reason: `拒绝：你作为「${dept}」部长只能 talk 给${scopeDesc}，不能越级或跨分支联系 ${target.codename}`,
+				reason: `拒绝：你作为「${dept}」部长只能 talk 给${scopeDesc}，不能越级或跨分支联系 ${target.codename}（${targetOwnerDesc}）`,
 			};
 		}
 		if (!dept) {
-			// 直属 boss 成员：可与 boss、一级部门现任部长、其他直属成员对话。
-			if (!targetDept || (targetIsManager && !parentOf(team, targetDept))) return { ok: true };
+			// 直属 boss 成员：可与 boss、一级部门现任部长、其他 Boss 直属成员对话。
+			if (peer) return { ok: true };
 			return {
 				ok: false,
-				reason: `拒绝：你是 boss 直属成员，只能 talk 给 boss、各一级部门现任部长或其他直属同事，不能直接联系「${targetDept}」成员 ${target.codename}`,
+				reason: `拒绝：你是 boss 直属成员，只能 talk 给 boss、各一级部门现任部长或其他直属同事，不能直接联系「${targetDept}」成员 ${target.codename}（${targetOwnerDesc}）`,
 			};
 		}
-		// 部门内普通成员：本部门同事与本部门部长；若本部门部长空缺，允许临时 talk 代理上级（父部长/boss）。
-		if (targetDept === dept || actingSuperiorOfMember(team, caller) === target.name) return { ok: true };
+		// 部门内普通成员：本部门部长、本部门同事、本部门直接子部门现任部长（同级）；若本部门部长空缺，允许临时 talk 代理上级（父部长/boss）。
+		if (targetDept === dept || peer || actingSuperiorOfMember(team, caller) === target.name) return { ok: true };
 		return {
 			ok: false,
-			reason: `拒绝：你是「${dept}」成员，只能 talk 给本部门同事或部长，不能直接联系 ${target.codename}`,
+			reason: `拒绝：你是「${dept}」成员，只能 talk 给本部门部长、本部门同事或本部门下属子部门部长，不能直接联系 ${target.codename}（${targetOwnerDesc}，请经由「${dept}」部长或上级协调）`,
 		};
 	}
 
@@ -315,29 +337,29 @@ export function authorize(team: Team, request: Request): Verdict {
 		if (target.role === "boss") return { ok: false, reason: "拒绝：不能给 boss 创建任务，向上级汇报请用 report" };
 		if (
 			isDirectReportOfManager(team, dept, target) ||
-			isSiblingManager(team, dept, target) ||
+			isFractalPeer(team, caller, target) ||
 			actingSuperiorOfMember(team, target) === caller.name
 		) {
 			return { ok: true };
 		}
 		return {
 			ok: false,
-			reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，部长只能给本部门直属下属（含直接子部门部长）或同级兄弟部长 create_task，严禁跨级或跨分支派活`,
+			reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，部长只能给本部门直属下属（含直接子部门部长）或同级成员（同父级直属成员与兄弟部长）create_task，严禁跨级或跨分支派活`,
 		};
 	}
 
-	// `note`：部长可给本部门直属下属（含直接子部门部长）、同级兄弟部长或空缺下属子部门直属成员留笔记；与上级沟通走 talk/report。
+	// `note`：部长可给本部门直属下属（含直接子部门部长）、同级成员（同父级直属成员与兄弟部长）或空缺下属子部门直属成员留笔记；与上级沟通走 talk/report。
 	if (target.role === "boss") return { ok: false, reason: "拒绝：与 boss 沟通请用 talk 或 report" };
 	if (
 		isDirectReportOfManager(team, dept, target) ||
-		isSiblingManager(team, dept, target) ||
+		isFractalPeer(team, caller, target) ||
 		actingSuperiorOfMember(team, target) === caller.name
 	) {
 		return { ok: true };
 	}
 	return {
 		ok: false,
-		reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，只能给本部门直属下属或同级兄弟部长留笔记`,
+		reason: `拒绝：${target.codename} ${departmentOf(target) ? `在「${departmentOf(target)}」` : "直属 boss"}，只能给本部门直属下属或同级成员（同父级直属成员与兄弟部长）留笔记`,
 	};
 }
 
