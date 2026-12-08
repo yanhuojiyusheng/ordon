@@ -232,8 +232,11 @@ function parseDurationLabel(label: string): number {
 	if (sMatch) return Math.round(Number(sMatch[1]) * 1_000);
 	const msMatch = /^(\d+)ms$/.exec(trimmed);
 	if (msMatch) return Number(msMatch[1]);
+	// 只有「非负整数裸数字」才是合法毫秒；其余（`15min`/`abc`/`0.5`/`-5`）一律返回 NaN。
+	// 绝不能静默归 0：0 在 taskTimeoutMs / maxTaskDurationMs 里代表「关闭超时」，那会把输入错误变成关掉保护。
+	if (!/^\d+$/.test(trimmed)) return Number.NaN;
 	const num = Number(trimmed);
-	return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+	return Number.isFinite(num) && num >= 0 ? Math.floor(num) : Number.NaN;
 }
 
 /** 读取指定部门层级的显式部长模型（L1 兼容旧 `roleModels.manager`）。 */
@@ -1820,7 +1823,7 @@ export function parseSettingCliAssignment(
 		}
 		case "stallTimeoutMs": {
 			const ms = parseDurationLabel(val);
-			if (ms < 1) {
+			if (!Number.isFinite(ms) || ms < 1) {
 				return {
 					ok: false,
 					message:
