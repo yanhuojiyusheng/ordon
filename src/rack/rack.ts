@@ -62,7 +62,7 @@ import {
 	type CloneSeedMeta,
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
-import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
+import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { summarizeSessionUsage } from "./model-cost.ts";
 import {
@@ -100,7 +100,13 @@ import {
 	waitBarrierTasks,
 } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
-import { checkWorktreeToolCall, isIsolatedWorktreeDir, managerNeedsReadOnlyBash, rewriteWorktreeBashEnv } from "./worktree-guard.ts";
+import {
+	checkWorktreeToolCall,
+	isIsolatedWorktreeDir,
+	managerNeedsReadOnlyBash,
+	READONLY_TASK_BASH_BLOCK_REASON,
+	rewriteWorktreeBashEnv,
+} from "./worktree-guard.ts";
 
 const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
@@ -235,6 +241,8 @@ function clearTracesOf(name: string): void {
 }
 /** 成员最新动态 `[STEWARD ACTIVE]` 块（由前台推入，不落盘，同 run 内冻结）。 */
 const memberContexts = new Map<string, FreshBlock | null>();
+/** 成员当前在跑任务是否为只读分析单（`create_task({ readOnly: true })` 动态切换，免重建会话）。 */
+const memberReadOnlyTasks = new Map<string, boolean>();
 // 成员池可能配置较大 rackSize（>8）：提高 LRU 上限防止活跃成员互相驱逐导致每轮重锚，停活时由 memberLive.clear(name) 释放。
 const memberLive = new LiveContext({ maxTrackedSessions: 128 });
 let closingSessions: Promise<void> | undefined;
@@ -439,13 +447,43 @@ function createReadOnlySandboxExtension(cwd: string, enabled: boolean) {
  * - 为隔离 worktree（或显式切入 worktree 目录的命令）注入 `pnpm_config_verify_deps_before_run=false`，
  *   避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前触发隐式安装。
  */
-function createWorktreeGuardExtension(cwd: string, hasWorktreeLock: boolean, role: string, projectRoot?: string) {
+function createWorktreeGuardExtension(
+	name: string,
+	cwd: string,
+	hasWorktreeLock: boolean,
+	role: string,
+	projectRoot: string | undefined,
+	enableReadonlySandbox: boolean,
+) {
 	return (pi: ExtensionAPI): void => {
 		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot);
 		pi.on("tool_call", (event) => {
 			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
-			const blocked = checkWorktreeToolCall(record, cwd, isolated ? { isolated: true, role } : { role });
+			const readOnlyTask = memberReadOnlyTasks.get(name) === true;
+			const blocked = checkWorktreeToolCall(
+				record,
+				cwd,
+				isolated
+					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask }
+					: { role, repoRoot: projectRoot, readOnlyTask },
+			);
 			if (blocked) return blocked;
+			if (readOnlyTask && (record.toolName === "bash" || record.toolName === "powershell")) {
+				// 只读分析单的 shell 命令：优先用 Linux bwrap 内核级只读沙箱（允许只读跑 python/node 分析），
+				// 无 bwrap 或关闭沙箱时降级为静态只读白名单拦截写命令并明确告知当前为只读任务。
+				const sandboxed =
+					enableReadonlySandbox &&
+					record.toolName === "bash" &&
+					rewriteReadOnlyBashToolCall(record, cwd, { enabled: true });
+				if (!sandboxed) {
+					const args = record.input ?? record.args;
+					const command = typeof args?.command === "string" ? args.command : "";
+					if (command.trim() && !isReadOnlyCommand(command)) {
+						return { block: true, reason: READONLY_TASK_BASH_BLOCK_REASON };
+					}
+				}
+				return undefined;
+			}
 			rewriteWorktreeBashEnv(record, cwd, { isolated });
 			return undefined;
 		});
@@ -1021,13 +1059,17 @@ async function openMemberSession(
 	if ("initialContext" in cmd) {
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
+	if ("readOnlyTask" in cmd) {
+		if (cmd.readOnlyTask === true) memberReadOnlyTasks.set(name, true);
+		else memberReadOnlyTasks.delete(name);
+	}
 	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd, projectRoot, role),
 		createRoleToolGateExtension(role),
-		createWorktreeGuardExtension(cwd, hasWorktreeLock, role, projectRoot),
+		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox),
 		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot)
 			? [createReadOnlySandboxExtension(cwd, true)]
 			: []),
@@ -1555,6 +1597,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true);
 				return;
 			}
+			case "task-mode": {
+				const name = String(cmd.name);
+				if (cmd.readOnly === true) memberReadOnlyTasks.set(name, true);
+				else memberReadOnlyTasks.delete(name);
+				reply(id, true);
+				return;
+			}
 			case "prompt": {
 				const name = String(cmd.name);
 				const previous = sessions.get(name);
@@ -1702,6 +1751,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					entry.checkout?.db.close();
 					sessions.delete(name);
 					memberContexts.delete(name);
+					memberReadOnlyTasks.delete(name);
 					memberLive.clear(name);
 				});
 				if (busyReason) {
@@ -1786,6 +1836,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					entry.checkout?.db.close();
 					sessions.delete(name);
 					memberContexts.delete(name);
+					memberReadOnlyTasks.delete(name);
 					memberLive.clear(name);
 					clearTracesOf(name);
 				});

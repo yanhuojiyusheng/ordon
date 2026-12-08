@@ -37,7 +37,12 @@ const parameters = Type.Object({
 	),
 	verify: Type.Optional(Type.String({ description: "[选填] 验收命令或判据；纯查询/总结留空" })),
 	isolate: Type.Optional(
-		Type.Boolean({ description: "[选填] 并行写隔离（设为 true 时显式强制分配独立 git worktree）" }),
+		Type.Boolean({ description: "[选填] 并行写隔离（设为 true 时显式强制分配独立 git worktree；与 readOnly: true 互斥）" }),
+	),
+	readOnly: Type.Optional(
+		Type.Boolean({
+			description: "[选填] 只读分析单（设为 true 时不建 git worktree、不占主写锁，支持多 worker 并行调研，运行期仅放行读仓库与写入 .pi/steward/tmp/；与 isolate: true 互斥）",
+		}),
 	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
@@ -88,6 +93,7 @@ export function createCreateTaskTool(
 					boundaries: params.boundaries,
 					verify: params.verify,
 					isolate: params.isolate,
+					readOnly: params.readOnly,
 				});
 				const codename = result.target === "boss" ? "boss" : runtime.codenameOf(result.target);
 				const warnBlock = result.warnings?.length

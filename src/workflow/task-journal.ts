@@ -20,6 +20,7 @@ export interface PendingTask {
 	assignerGeneration?: number;
 	assignerDepartment?: string;
 	isolate?: boolean;
+	readOnly?: boolean;
 	files?: string[];
 }
 
@@ -140,6 +141,7 @@ function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
 		...(rec.assignerGeneration !== undefined ? { assignerGeneration: rec.assignerGeneration } : {}),
 		...(rec.assignerDepartment !== undefined ? { assignerDepartment: rec.assignerDepartment } : {}),
 		...(run.isolate ? { isolate: true } : {}),
+		...(run.readOnly || rec.readOnly ? { readOnly: true } : {}),
 		...(run.files?.length ? { files: run.files } : {}),
 		sessionId: run.sessionId,
 		sender: run.sender,
@@ -221,6 +223,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 				acceptedAt: task.acceptedAt,
 				...(task.started ? { started: task.started } : {}),
 				...(task.isolate ? { isolate: true } : {}),
+				...(task.readOnly ? { readOnly: true } : {}),
 				...(task.files?.length ? { files: task.files } : {}),
 				...(task.reworkPrompt ? { reworkPrompt: task.reworkPrompt } : {}),
 				...(task.reworkWorktree ? { reworkWorktree: task.reworkWorktree } : {}),

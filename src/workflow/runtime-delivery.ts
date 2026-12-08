@@ -1342,7 +1342,10 @@ export class DeliveryController {
 		if (!target) {
 			return { ok: false, text: verdict.reason ?? "create_task refused" };
 		}
-		const brief = event.title || event.parentTaskId || event.files || event.context || event.boundaries || event.verify || event.isolate
+		if (event.readOnly && event.isolate) {
+			return { ok: false, text: "create_task 不能同时指定 readOnly: true 与 isolate: true（只读分析单不建隔离 worktree，请二选一）。" };
+		}
+		const brief = event.title || event.parentTaskId || event.files || event.context || event.boundaries || event.verify || event.isolate || event.readOnly
 			? {
 				...(event.title !== undefined ? { title: event.title } : {}),
 				...(event.parentTaskId?.trim() ? { parentTaskId: event.parentTaskId.trim() } : {}),
@@ -1351,6 +1354,7 @@ export class DeliveryController {
 				boundaries: event.boundaries,
 				verify: event.verify,
 				...(event.isolate ? { isolate: true } : {}),
+				...(event.readOnly ? { readOnly: true } : {}),
 			}
 			: undefined;
 		const goal = event.goal ?? event.task;

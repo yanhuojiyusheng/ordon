@@ -31,7 +31,12 @@ const parameters = Type.Object({
 	),
 	verify: Type.Optional(Type.String({ description: "[选填] 验收命令或判据；纯查询/总结留空" })),
 	isolate: Type.Optional(
-		Type.Boolean({ description: "[选填] 并行写隔离（设为 true 时为写任务强制分配独立 git worktree）" }),
+		Type.Boolean({ description: "[选填] 并行写隔离（设为 true 时为写任务强制分配独立 git worktree；与 readOnly: true 互斥）" }),
+	),
+	readOnly: Type.Optional(
+		Type.Boolean({
+			description: "[选填] 只读分析单（设为 true 时跳过子部门/并行 worktree 隔离与主写锁，运行期仅放行读仓库与写入 .pi/steward/tmp/；与 isolate: true 互斥）",
+		}),
 	),
 });
 
@@ -61,6 +66,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(params.boundaries ? { boundaries: params.boundaries } : {}),
 					...(params.verify ? { verify: params.verify } : {}),
 					...(params.isolate ? { isolate: true } : {}),
+					...(params.readOnly ? { readOnly: true } : {}),
 				},
 				emit,
 				callHost,

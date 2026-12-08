@@ -147,7 +147,7 @@ it("结构化派活：formatTaskBrief 拼装紧凑键值契约（无 steward-map
 		});
 		const events: RackEvent[] = [];
 		const createTaskTool = firstTool(toolViews(createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {})), "create_task");
-		const memberExpectedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate";
+		const memberExpectedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate,readOnly";
 		const bossExpectedKeys = `${memberExpectedKeys},overrideManager`;
 		expect(Object.keys(bossCreate.parameters.properties).join(","), `boss create_task 字段应对齐模板：${Object.keys(bossCreate.parameters.properties)}`).toBe(bossExpectedKeys);
 		expect(Object.keys(createTaskTool.parameters.properties).join(","), `manager create_task 字段应对齐模板：${Object.keys(createTaskTool.parameters.properties)}`).toBe(memberExpectedKeys);

@@ -220,6 +220,8 @@ export class RackProcess {
 	private dirs = new Map<string, MemberDirectory>();
 	/** 成员 → 最新 `[STEWARD ACTIVE]` 动态状态块。 */
 	private contexts = new Map<string, MemberContextBlock | null>();
+	/** 成员 → 当前任务级只读分析单开关（随 spawn/rebind 透传，防子进程重拉丢失）。 */
+	private readOnlyTasks = new Map<string, boolean>();
 	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
 	private spawned = new Set<string>();
 	/** 正在 spawn 的成员，避免并发重复 spawn。 */
@@ -660,6 +662,14 @@ export class RackProcess {
 		await this.send({ type: "context", name, context }, 15_000);
 	}
 
+	/** 同步成员当前任务的只读分析单守卫；进程活着且已 spawn 时立即推送。 */
+	async pushTaskReadOnly(name: string, readOnly: boolean): Promise<void> {
+		if (readOnly) this.readOnlyTasks.set(name, true);
+		else this.readOnlyTasks.delete(name);
+		if (!this.isUp || !this.spawned.has(name)) return;
+		await this.send({ type: "task-mode", name, readOnly }, 15_000);
+	}
+
 	/** 在本进程里 spawn 一个成员（幂等：并发调用共享同一个 promise）。 */
 	spawnMember(name: string): Promise<void> {
 		const inflight = this.spawning.get(name);
@@ -710,6 +720,7 @@ export class RackProcess {
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(this.contexts.has(name) ? { initialContext: this.contexts.get(name) ?? null } : {}),
+			...(this.readOnlyTasks.get(name) ? { readOnlyTask: true } : {}),
 			...(roleDistill ? { roleDistill } : {}),
 		};
 	}
@@ -1241,6 +1252,8 @@ export class RackPool implements Host {
 	private memberDirs = new Map<string, MemberDirectory>();
 	/** 成员 → 最新 `[STEWARD ACTIVE]` 动态状态块（用于惰性 spawn 与热推送）。 */
 	private memberContexts = new Map<string, MemberContextBlock | null>();
+	/** 成员 → 当前任务级只读分析单标记（`create_task({ readOnly: true })`）。 */
+	private memberReadOnlyTasks = new Map<string, boolean>();
 	/** 成员 → 当前/最近一次工具执行摘要（仅存内存，用于在超时 abort 清空状态前抓拍现场）。 */
 	private memberToolState = new Map<string, { toolName: string; toolSummary: string; startedAt: number; active: boolean }>();
 	private bindingChanges = new Map<string, Promise<unknown>>();
@@ -1527,6 +1540,9 @@ export class RackPool implements Host {
 		if (this.memberContexts.has(member)) {
 			void rack.pushContext(member, this.memberContexts.get(member) ?? null).catch(() => {});
 		}
+		if (this.memberReadOnlyTasks.get(member)) {
+			void rack.pushTaskReadOnly(member, true).catch(() => {});
+		}
 		if (this.rolesToRefresh.has(member)) {
 			const distill = this.pendingRoleDistill.get(member);
 			const rebound = await rack.updateBinding(member, distill);
@@ -1783,6 +1799,20 @@ export class RackPool implements Host {
 			await rack.pushContext(member, context);
 		} catch {
 			// 子进程重拉或退出途中丢弃本次推送，下次 ensureMember/spawn 会带最新块。
+		}
+	}
+
+	/** 动态开关成员当前任务的只读分析单守卫（不冷启动空闲子进程，已上线则实时热推送）。 */
+	async setMemberTaskReadOnly(member: string, readOnly: boolean): Promise<void> {
+		if (readOnly) this.memberReadOnlyTasks.set(member, true);
+		else this.memberReadOnlyTasks.delete(member);
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		if (!rack) return;
+		try {
+			await rack.pushTaskReadOnly(member, readOnly);
+		} catch {
+			// 子进程重拉或退出途中丢弃本次推送，下次 ensureMember/spawn 会按 memberReadOnlyTasks 补发。
 		}
 	}
 
@@ -2079,6 +2109,7 @@ export class RackPool implements Host {
 		this.memberRole.delete(member);
 		this.memberDirs.delete(member);
 		this.memberContexts.delete(member);
+		this.memberReadOnlyTasks.delete(member);
 		this.memberToolState.delete(member);
 		this.memberRack.delete(member);
 		// **代次不能在这里删**：`bindGeneration()` 判「代次变了」时才会给 rack 发

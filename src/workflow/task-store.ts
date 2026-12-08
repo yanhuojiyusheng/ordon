@@ -17,6 +17,7 @@ export interface TaskRunSnapshot {
 	acceptedAt: number;
 	started?: TaskStart;
 	isolate?: boolean;
+	readOnly?: boolean;
 	files?: string[];
 	reworkPrompt?: string;
 	reworkWorktree?: WorktreeRecord;
@@ -46,6 +47,8 @@ export interface UnifiedTaskRecord {
 	taskFile?: string;
 	state: TaskLifecycleState;
 	worktreeBranch?: string;
+	/** 只读分析单标记：不建 worktree、不占主写锁，执行期启用只读守卫（仅允许写入 `.pi/steward/tmp/`）。 */
+	readOnly?: boolean;
 	reportPath: string;
 	lastReportText?: string;
 	/** 最近一次 rework_task 打回返工的要求正文（持久化于账本，随 [TASKS] Current 注入防压缩失忆）。 */
@@ -142,6 +145,7 @@ function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRe
 			acceptedAt: task.acceptedAt,
 			...(task.started ? { started: task.started } : {}),
 			...(task.isolate ? { isolate: true } : {}),
+			...(task.readOnly ? { readOnly: true } : {}),
 			...(task.files?.length ? { files: task.files } : {}),
 			...(task.reworkPrompt ? { reworkPrompt: task.reworkPrompt } : {}),
 			...(task.reworkWorktree ? { reworkWorktree: task.reworkWorktree } : {}),
@@ -682,6 +686,7 @@ export function toRunSnapshot(
 		acceptedAt: pending.acceptedAt,
 		...(pending.started ? { started: pending.started } : {}),
 		...(pending.isolate ? { isolate: true } : {}),
+		...(pending.readOnly ? { readOnly: true } : {}),
 		...(pending.files?.length ? { files: pending.files } : {}),
 		...(pending.reworkPrompt ? { reworkPrompt: pending.reworkPrompt } : {}),
 		...(pending.reworkWorktree ? { reworkWorktree: pending.reworkWorktree } : {}),

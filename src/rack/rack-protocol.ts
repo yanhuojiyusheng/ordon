@@ -178,9 +178,13 @@ export type RackCommand =
 			memberCompaction?: MemberCompactionSpec;
 			initialContext?: MemberContextBlock | null;
 			roleDistill?: RoleDistillSpec;
+			/** 当前在跑任务是否为只读分析单（用于 rack 重拉时恢复任务级只读守卫）。 */
+			readOnlyTask?: boolean;
 	  }
 	/** 更新成员的动态 `[STEWARD ACTIVE]` 状态块（不落盘，由 rack 侧 LiveContext 注入）。 */
 	| { id: string; type: "context"; name: string; context: MemberContextBlock | null }
+	/** 动态切换成员当前任务的只读分析单守卫（无需重建会话，保住前缀缓存）。 */
+	| { id: string; type: "task-mode"; name: string; readOnly: boolean }
 	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
 	/** 交接消息写入成员会话后才回复。 */
 	| { id: string; type: "handover"; name: string; text: string; deliveryId: string }
@@ -256,6 +260,7 @@ export type RackEvent =
 			boundaries?: string[] | string;
 			verify?: string;
 			isolate?: boolean;
+			readOnly?: boolean;
 			hire?: Array<{
 				name: string;
 				codename?: string;

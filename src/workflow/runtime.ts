@@ -2268,6 +2268,9 @@ export class StewardRuntime {
 		// 零宽字符不在 `trim()` 的空白集合里，只 trim 会漏过「视觉全空」的正文。
 		// （`insert()` 的兜底仍是 `trim()`，只用来挡住拼完契约后仍为空的内部调用，不外露给用户。）
 		if (!hasVisibleText(text)) throw new Error("任务正文不能为空");
+		if (brief?.readOnly && brief?.isolate) {
+			throw new Error("create_task 不能同时指定 readOnly: true 与 isolate: true（只读分析单不建隔离 worktree，请二选一）。");
+		}
 		const resolved = locate(this.team, target)?.name ?? target;
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(text, brief, this.cwd);
@@ -2279,6 +2282,7 @@ export class StewardRuntime {
 			...(brief?.title !== undefined ? { title: brief.title } : {}),
 			...(brief?.parentTaskId?.trim() ? { parentTaskId: brief.parentTaskId.trim() } : {}),
 			...(brief?.isolate ? { isolate: true } : {}),
+			...(brief?.readOnly ? { readOnly: true } : {}),
 			...(brief?.files?.length ? { files: brief.files } : {}),
 		});
 	}
@@ -2368,6 +2372,7 @@ export class StewardRuntime {
 			title?: string;
 			parentTaskId?: string;
 			isolate?: boolean;
+			readOnly?: boolean;
 			files?: string[];
 			brief?: TaskBrief;
 		} = {},

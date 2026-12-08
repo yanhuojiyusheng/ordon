@@ -978,6 +978,8 @@ export class TaskController {
 				rec.assigner === "boss" ? undefined : rec.assigner,
 				fromLabel,
 				Boolean(wt),
+				undefined,
+				rec.readOnly === true,
 			);
 			// 保留原工单登记的派活部门，防止前部长降职或跨部调任后 newPendingTask 按当前花名册丢掉 assignerDepartment。
 			if (rec.assignerDepartment) reworkPending.assignerDepartment = rec.assignerDepartment;
@@ -2983,12 +2985,16 @@ export class TaskController {
 			title?: string;
 			parentTaskId?: string;
 			isolate?: boolean;
+			readOnly?: boolean;
 			files?: string[];
 			brief?: TaskBrief;
 		} = {},
 	): Promise<TalkResult> {
 		this.host.reload();
 		if (!text.trim()) throw new Error("任务正文不能为空");
+		if (opts.readOnly && opts.isolate) {
+			throw new Error("create_task 不能同时指定 readOnly: true 与 isolate: true（只读分析单不建隔离 worktree，请二选一）。");
+		}
 		// 与展示正文同源落盘：局部更新只改这一个字段，不再反解正文。
 		const storedBrief = toStoredBrief(opts.brief);
 		const normTitle = normalizeTaskTitle(opts.title ?? opts.brief?.title);
@@ -3026,6 +3032,7 @@ export class TaskController {
 					rootTaskId: taskId,
 					text,
 					...(storedBrief ? { brief: storedBrief } : {}),
+					...(opts.readOnly ? { readOnly: true } : {}),
 					...(taskFile ? { taskFile } : {}),
 					state: "active",
 					reportPath,
@@ -3082,7 +3089,7 @@ export class TaskController {
 		if (this.host.hasPausedTask(target)) throw new Error(`${target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
 		const concurrentNonWrite = !this.host.isWriteTask(target) && this.host.taskQueues.has(target);
 		const initialState: TaskLifecycleState = this.host.isWriteTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
-		const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files);
+		const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files, opts.readOnly);
 
 		let running: Promise<void> | undefined;
 		let taskFile: string | undefined;
@@ -3104,6 +3111,7 @@ export class TaskController {
 						assignerDepartment: rec.assignerDepartment,
 						assignerGeneration: rec.assignerGeneration,
 						isolate: rec.run.isolate,
+						...(rec.run.readOnly || rec.readOnly ? { readOnly: true } : {}),
 						files: rec.run.files,
 						sessionId: rec.run.sessionId,
 						sender: rec.run.sender,
@@ -3149,6 +3157,7 @@ export class TaskController {
 					rootTaskId: resolvedLineage.rootTaskId,
 					text,
 					...(storedBrief ? { brief: storedBrief } : {}),
+					...(opts.readOnly ? { readOnly: true } : {}),
 					...(taskFile ? { taskFile } : {}),
 					state: initialState,
 					reportPath,
@@ -3322,6 +3331,7 @@ export class TaskController {
 		sender?: string,
 		isolate?: boolean,
 		files?: string[],
+		readOnly?: boolean,
 	): QueuedTask {
 		const member = assigner ? this.host.team.members[assigner] : undefined;
 		const cleanFiles = files?.map((f) => f.trim()).filter(Boolean);
@@ -3332,6 +3342,7 @@ export class TaskController {
 			assignerGeneration: member?.generation,
 			assignerDepartment: member?.department,
 			...(isolate ? { isolate: true } : {}),
+			...(readOnly ? { readOnly: true } : {}),
 			...(cleanFiles?.length ? { files: cleanFiles } : {}),
 			sender: sender ?? (member?.codename || assigner || "boss"),
 			generation: this.host.team.members[target]?.generation ?? 1,
@@ -3848,14 +3859,26 @@ export class TaskController {
 		// 其余成员（或尚无部门主分支的部长、或正在返工原任务隔离目录的升任部长）照旧在起跑前确认上一个 checkout 已放手。
 		// 先同步判定有无常驻目录：没有时不引入额外 await，起跑时序与原先完全一致。
 		const hasExplicitTaskWorktree = Boolean(pending.reworkWorktree || pending.started?.worktree);
-		const home = hasExplicitTaskWorktree ? undefined : this.host.homeWorktreeOf(target);
+		const home = hasExplicitTaskWorktree
+			? undefined
+			: this.host.homeWorktreeOf(target) ??
+				(pending.readOnly === true
+					? (() => {
+							const dept = this.host.team.members[target]?.department?.trim();
+							const deptWt = dept ? this.host.worktrees.departmentWorktreeOf(dept) : undefined;
+							return deptWt && existsSync(deptWt.path) ? deptWt : undefined;
+						})()
+					: undefined);
 		const homeWarning = home ? await this.host.bindMemberWorktree(target, home) : undefined;
 		if (homeWarning) this.host.onWarning(`${target} 未能驻留部门工作树：${homeWarning}`);
 		if ((!home || homeWarning) && this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
+		// 只读分析单（`readOnly: true`）：跳过子部门/并行 worktree 隔离与主写锁，允许同部门多 worker 并行只读调研，
+		// 由 rack 侧只读守卫硬拦仓库文件改写（仅放行 `.pi/steward/tmp/` 落设计稿）。
+		const effectiveWriteTask = this.host.isWriteTask(target) && pending.readOnly !== true;
 		// 部门 worker 的写任务一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支：
 		// 否则「只有一个写者」时会直接写根主目录、绕过部门主分支与部长验收。它不落主目录，也就不必等主目录写者。
-		const departmentIsolate = this.host.isWriteTask(target) && this.host.requiresDepartmentIsolation(target, pending.assigner ?? "boss");
-		while (active() && this.host.isWriteTask(target) && !pending.isolate && !pending.reworkWorktree && !departmentIsolate && this.host.mainWriter) {
+		const departmentIsolate = effectiveWriteTask && this.host.requiresDepartmentIsolation(target, pending.assigner ?? "boss");
+		while (active() && effectiveWriteTask && !pending.isolate && !pending.reworkWorktree && !departmentIsolate && this.host.mainWriter) {
 			await this.host.mainWriter;
 		}
 		this.host.reload();
@@ -3895,7 +3918,7 @@ export class TaskController {
 		let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
 		let releaseMainWriter: (() => void) | undefined;
 		try {
-			if (this.host.isWriteTask(target) || existing) {
+			if (effectiveWriteTask || existing) {
 				const verdict = this.host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree || departmentIsolate));
 				this.host.worktrees.writers.set(taskId, target);
 				if (existing || (!prior && verdict.isolation)) {
@@ -3963,6 +3986,12 @@ export class TaskController {
 				await this.host.releaseWorktree(target).catch(() => {});
 			}
 			this.host.worktrees.writers.delete(taskId);
+			if (!isolation.isolation && !this.host.stopped && this.host.worktrees.isBound(target)) {
+				const realHome = this.host.homeWorktreeOf(target);
+				if (!realHome || this.host.worktrees.boundDirOf(target) !== realHome.path) {
+					await this.host.reconcileHomeBinding(target).catch(() => {});
+				}
+			}
 			releaseMainWriter?.();
 			throw error;
 		}
@@ -3994,17 +4023,23 @@ export class TaskController {
 			const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
 			const supplemental = keep.join("\n\n").trim();
 			const trigger = `继续任务 ${taskId} 的返工：返工要求以最新契约为准（见下方最新状态块 [TASKS]，需要全文时调用 get_task({ taskId: "${taskId}" }) 读取最新返工要求）。`;
-			const parts = [messageFrom(pending.sender, trigger), supplemental || undefined, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
+			const readOnlyReworkNote = pending.readOnly
+				? "【只读分析单】禁止修改仓库文件（仅允许在 .pi/steward/tmp/ 写入设计稿或临时产物；如需改代码请汇报派活人另派写任务）。"
+				: undefined;
+			const parts = [messageFrom(pending.sender, trigger), readOnlyReworkNote, supplemental || undefined, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
 			return {
 				prompt: parts.join("\n\n"),
 				nextSnapshot: { generation },
 				consumedTimeout,
 			};
 		}
+		const readOnlyNote = pending.readOnly
+			? "【只读分析单】禁止修改仓库文件（仅允许在 .pi/steward/tmp/ 写入设计稿或临时产物；如需改代码请汇报派活人另派写任务）。"
+			: undefined;
 		const trigger = prior
 			? `继续原任务 ${taskId}（先核对中断前的操作结果，完整任务与背景见下方最新状态块 [TASKS]）`
 			: `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`;
-		const body = timeoutNote ? `${trigger}\n\n${timeoutNote}` : trigger;
+		const body = [trigger, readOnlyNote, timeoutNote].filter(Boolean).join("\n\n");
 		return {
 			prompt: messageFrom(pending.sender, body),
 			nextSnapshot: { generation },
@@ -4583,7 +4618,10 @@ export class TaskController {
 				return;
 			}
 			if (isolation.isolation) await this.host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
-			else if (this.host.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.host.cwd);
+			else if (this.host.isWriteTask(target) && pending.readOnly !== true) beforeMainTree = snapshotWorkingTree(this.host.cwd);
+			if (pending.readOnly) {
+				await this.host.pool.setMemberTaskReadOnly?.(target, true);
+			}
 			if (!active()) {
 				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 				return;
@@ -4696,6 +4734,9 @@ export class TaskController {
 				} catch (error) {
 					cleanupWarning = `成员目录未能复位：${(error as Error).message}。隔离目录仍受保护，待成员离开后再验收。`;
 				}
+			}
+			if (pending.readOnly) {
+				await this.host.pool.setMemberTaskReadOnly?.(target, false).catch(() => {});
 			}
 			this.host.worktrees.writers.delete(taskId);
 			if (!isolation.isolation && !this.host.stopped && this.host.worktrees.isBound(target)) {

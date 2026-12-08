@@ -37,6 +37,14 @@ export const MANAGER_ROOT_WRITE_BLOCK_REASON =
 	"部门部长尚未切入本部门主分支隔离 worktree，禁止直接 `write`/`edit` 根仓库主目录（防止多部长并发互踩）：" +
 	"如需动手修改文件，请先调用 `worktree({ action: \"init\" })` 建立本部门主分支并切入部门 worktree，或将修改委派给 `worker`。";
 
+export const READONLY_TASK_WRITE_BLOCK_REASON =
+	"当前任务为只读分析单（readOnly: true），禁止修改仓库文件（仅允许在 `.pi/steward/tmp/` 下写入临时设计稿或验证产物）。" +
+	"如需改动仓库代码，请向派活人说明并另派普通写任务。";
+
+export const READONLY_TASK_BASH_BLOCK_REASON =
+	"当前任务为只读分析单（readOnly: true），禁止通过 shell 执行写入/修改仓库文件的命令。" +
+	"请改用只读查询命令（如 `git log`/`git diff`/`rg`/`cat`/`ls`），如需落盘设计稿请用 `write` 写入 `.pi/steward/tmp/`；如需改动仓库代码，请向派活人说明并另派普通写任务。";
+
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
@@ -762,9 +770,30 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 	return true;
 }
 
+/** 判断只读分析单（`readOnly: true`）下的 `write`/`edit` 目标路径是否落在允许的 `.pi/steward/tmp/**` 临时目录内。 */
+export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
+	const trimmed = rawPath.trim();
+	if (!trimmed) return false;
+	const normalizedRaw = trimmed.replace(/\\/g, "/");
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "");
+	const baseRoot = (
+		repoRoot
+			? canonicalExistingPath(repoRoot)
+			: resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? canonicalExistingPath(cwd)
+	)
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "");
+	if (!abs.startsWith(`${baseRoot}/`)) return false;
+	const rel = abs.slice(baseRoot.length + 1);
+	return /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/.test(rel);
+}
+
 /**
  * 隔离 worktree 与依赖安全的 `tool_call` 守卫：
- * - `write` / `edit`：硬拦目标落入隔离 worktree `node_modules/**`、隔离会话内越界改写主仓根路径或其他任务 worktree，
+ * - `write` / `edit`：硬拦只读分析单（`readOnlyTask: true`）越界写非 `.pi/steward/tmp/**` 路径、
+ *   目标落入隔离 worktree `node_modules/**`、隔离会话内越界改写主仓根路径或其他任务 worktree，
  *   以及 git 仓库中尚未切入部门 worktree 的 `manager` 直接改写根主目录；
  * - `bash` / `powershell`：
  *   - 任意成员会话硬拦整目录软链 `node_modules` / `.pnpm`（含指向 `/tmp` 的整目录软链，防反向改写主仓 `.pnpm`）；
@@ -773,7 +802,7 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean; repoRoot?: string; role?: string } = {},
+	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
@@ -786,6 +815,12 @@ export function checkWorktreeToolCall(
 					: typeof args?.filePath === "string"
 						? args.filePath
 						: undefined;
+		if (options.readOnlyTask) {
+			if (!rawPath || !isReadOnlyTaskAllowedWritePath(rawPath, cwd, options.repoRoot)) {
+				return { block: true, reason: READONLY_TASK_WRITE_BLOCK_REASON };
+			}
+			return undefined;
+		}
 		if (rawPath && isWorktreeNodeModulesWritePath(rawPath, cwd, isolated)) {
 			return { block: true, reason: WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON };
 		}

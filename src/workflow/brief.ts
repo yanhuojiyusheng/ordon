@@ -27,10 +27,12 @@ export interface TaskBrief {
 	verify?: string;
 	/** 设为 true 时为写任务强制分配独立 git worktree，避免交错派活时等待主目录写者。 */
 	isolate?: boolean;
+	/** 设为 true 时声明为只读分析单：跳过 worktree 隔离与主写锁，运行期套用只读守卫（仅允许写 `.pi/steward/tmp/`）。与 `isolate: true` 互斥。 */
+	readOnly?: boolean;
 }
 
 /**
- * 落盘的结构化契约（`TaskBrief` 去掉派活时的 `isolate` 语义）：新工单在账本里同时保存两份——
+ * 落盘的结构化契约（`TaskBrief` 去掉派活时的 `isolate`/`readOnly` 语义）：新工单在账本里同时保存两份——
  * 展示用的紧凑正文 `text` + 这份结构化字段。
  *
  * 为什么要单独存：正文是给人看的扁平格式，靠分隔符（`, `、` | `）和行首字段名还原，天然不可逆——
@@ -38,7 +40,7 @@ export interface TaskBrief {
  * 局部更新（update_task）改从结构化字段合并，只在展示时 `formatTaskBrief` 拼一次，所以再怎么写都无损；
  * 只有旧账本（无此字段）才回落到解析正文。
  */
-export interface StoredBrief extends Omit<TaskBrief, "isolate" | "title" | "parentTaskId"> {
+export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId"> {
 	/**
 	 * 立项时的 goal 原文。必须单独存：goal 允许自带换行，甚至自带 `- verify:` 这种字段样式的行，
 	 * `parseTaskBrief` 只靠正文切分无法把它们和契约段区分开，局部更新时会把 goal 悄悄截断。
@@ -210,7 +212,7 @@ export interface TaskPatchInput {
 }
 
 /** 从已拼装的工单正文中拆回 `goal` 与选填契约字段，供 `update_task` 做局部覆盖合并。 */
-export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<TaskBrief, "isolate" | "title" | "parentTaskId"> } {
+export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId"> } {
 	const { goal, tail } = splitBriefTail(taskText);
 	if (!tail) return { goal, brief: {} };
 	const brief: Omit<TaskBrief, "isolate" | "title" | "parentTaskId"> = {};
