@@ -11,12 +11,14 @@ import {
 	deleteTeamState,
 	listTeamNames,
 	normalizeTeamName,
+	projectTmpDir,
 	stewardPaths,
 	teamExists,
 	wipeStewardState,
 	worktreeArtifacts,
 	writeActiveTeam,
 } from "../project/paths.js";
+import { clearProjectTmpDir } from "../project/tmp-cleanup.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import { loadTeam, writeJsonAtomic } from "../team/team.js";
 import { DEFAULT_CONFIG, type Role, type StewardConfig } from "../team/types.js";
@@ -617,10 +619,59 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 	}
 }
 
-export async function handleClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+function formatBytesCompact(bytes: number): string {
+	if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+	return `${bytes} B`;
+}
+
+/**
+ * `/steward clear`：纯粹的临时文件清理工具（只清空 `.pi/steward/tmp/`，不碰任何团队数据）。
+ * 清空团队状态归口至 `/steward team clear [名称] [--force]`。
+ */
+export function handleClearCommand(rest: string[], deps: StewardCommandDeps): void {
+	const { ctx } = deps;
+	const extra = rest.filter((arg) => arg !== "tmp" && arg !== "--tmp");
+	if (extra.length > 0) {
+		ctx.ui.notify(
+			"/steward clear 仅用于清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据）；如需清空团队请用 /steward team clear [名称] [--force]",
+			"warning",
+		);
+		return;
+	}
+	const tmpDir = projectTmpDir(ctx.cwd);
+	const result = clearProjectTmpDir(tmpDir);
+	if (result.removed.length === 0 && result.errors === 0) {
+		ctx.ui.notify(`临时目录 ${tmpDir} 已是空的，无需清理`, "info");
+		return;
+	}
+	const errNote = result.errors > 0 ? `（另有 ${result.errors} 项清理失败）` : "";
+	ctx.ui.notify(
+		`已清理临时目录 ${tmpDir}：删除 ${result.removed.length} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
+		result.errors > 0 ? "warning" : "info",
+	);
+}
+
+/** 清空指定团队（默认当前激活团队）的全部状态与日志，绝不误删项目级配置或其他团队。 */
+export async function handleTeamClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const force = rest.some((arg) => arg === "--force" || arg === "-f" || arg === "force");
-	const teamName = deps.currentTeam?.() ?? runtime.paths.teamName ?? DEFAULT_TEAM;
+	const explicitRaw = rest.find((arg) => !arg.startsWith("-") && arg !== "force");
+	const currentTeam = deps.currentTeam?.() ?? runtime.paths.teamName ?? DEFAULT_TEAM;
+	let teamName = currentTeam;
+	if (explicitRaw) {
+		try {
+			teamName = normalizeTeamName(explicitRaw);
+		} catch (error) {
+			ctx.ui.notify((error as Error).message, "error");
+			return;
+		}
+		if (!teamExists(ctx.cwd, teamName)) {
+			ctx.ui.notify(`团队「${teamName}」不存在`, "warning");
+			return;
+		}
+	}
+	const isCurrent = teamName === currentTeam;
 	const root = stewardPaths(ctx.cwd, teamName).root;
 	const hasOtherTeams = listTeamNames(ctx.cwd).some((name) => name !== teamName);
 	if (!existsSync(root)) {
@@ -632,12 +683,13 @@ export async function handleClearCommand(rest: string[], deps: StewardCommandDep
 		const more = artifacts.length > head.length ? `\n… 另有 ${artifacts.length - head.length} 项（共 ${artifacts.length} 项）` : "";
 		return `${head.join("\n")}${more}`;
 	};
+	const clearCmdHint = teamName === currentTeam ? "/steward team clear --force" : `/steward team clear ${teamName} --force`;
 	const retainWorktrees = () => {
 		if (force) return false;
 		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
 		if (!artifacts.length) return false;
 		ctx.ui.notify(
-			`有待验收的隔离目录（共 ${artifacts.length} 项）：\n${previewArtifacts(artifacts)}\n\n可先用 /steward worktree list 查看、/steward worktree drop --all 批量丢弃，或直接用 /steward clear --force 连同隔离目录一并强制清理。`,
+			`有待验收的隔离目录（共 ${artifacts.length} 项）：\n${previewArtifacts(artifacts)}\n\n可先用 /steward worktree list 查看、/steward worktree drop --all 批量丢弃，或直接用 ${clearCmdHint} 连同隔离目录一并强制清理。`,
 			"warning",
 		);
 		return true;
@@ -648,14 +700,14 @@ export async function handleClearCommand(rest: string[], deps: StewardCommandDep
 		teamName !== DEFAULT_TEAM
 			? `团队「${teamName}」（不影响其他团队）`
 			: hasOtherTeams
-				? "当前默认团队（保留其他命名团队）"
+				? "默认团队（保留其他命名团队与项目配置）"
 				: "当前团队";
 	const confirmBody = force && pendingArtifacts.length > 0
-		? `将停止${scopeHint}所有成员的任务，强制丢弃 ${pendingArtifacts.length} 项隔离目录/索引及临时分支（未合并改动会丢失），然后清空 ${root}：团队成员、会话记录、日志、报告、笔记、黑板、任务账本与计划。`
-		: `将停止${scopeHint}所有成员的任务，然后清空 ${root}：团队成员、会话记录、日志、报告、笔记、黑板、任务账本与计划。`;
+		? `将${isCurrent ? "停止所有成员任务并" : ""}强制丢弃${scopeHint}的 ${pendingArtifacts.length} 项隔离目录/索引及临时分支（未合并改动会丢失），然后清空 ${root}：团队成员、会话记录、日志、报告、笔记、黑板、任务账本与计划。`
+		: `将${isCurrent ? "停止所有成员任务并" : ""}清空${scopeHint}的 ${root}：团队成员、会话记录、日志、报告、笔记、黑板、任务账本与计划。`;
 	const ok = await withDialogGuard(() =>
 		ctx.ui.confirm(
-			force && pendingArtifacts.length > 0 ? "强制清除当前团队设定与隔离目录？" : "清除当前团队设定？",
+			force && pendingArtifacts.length > 0 ? `强制清空团队「${teamName}」与隔离目录？` : `清空团队「${teamName}」设定？`,
 			confirmBody,
 		),
 	);
@@ -664,36 +716,60 @@ export async function handleClearCommand(rest: string[], deps: StewardCommandDep
 		return;
 	}
 	if (retainWorktrees()) return;
+	if (isCurrent) {
+		try {
+			await runtime.stopAndWait();
+			let droppedNote = "";
+			if (force && worktreeArtifacts(ctx.cwd, teamName).length > 0) {
+				const dropped = runtime.discardAllWorktrees({ force: true });
+				if (!dropped.ok) {
+					ctx.ui.notify(`清理失败：${dropped.message}`, "error");
+					return;
+				}
+				if (dropped.dropped > 0) droppedNote = `（含 ${dropped.dropped} 项隔离目录/索引）`;
+			}
+			const { removed } = wipeStewardState(ctx.cwd, teamName);
+			deps.writePlanEntry?.({ task: undefined, bossPlan: null });
+			ctx.ui.notify(removed.length > 0 ? `已清空团队「${teamName}」：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
+		} catch (error) {
+			ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
+		} finally {
+			// `stopAndWait()` 已经把 RackPool 标成 closed，此时再 discard 失败或抛错若直接 return，
+			// runtime 会挂在已关闭的池上（之后任何 /steward 命令都抛 rack pool is closed）。
+			// 复位必须无条件执行：下一轮命令会按需重建 runtime 与 rack 池。
+			deps.resetAll();
+		}
+		return;
+	}
 	try {
-		await runtime.stopAndWait();
 		let droppedNote = "";
 		if (force && worktreeArtifacts(ctx.cwd, teamName).length > 0) {
-			const dropped = runtime.discardAllWorktrees({ force: true });
-			if (!dropped.ok) {
-				ctx.ui.notify(`清理失败：${dropped.message}`, "error");
-				return;
+			const records = loadWorktrees(ctx.cwd, teamName);
+			for (const record of records) {
+				const rm = removeWorktree(record, { force: true, teamName });
+				if (!rm.ok) {
+					ctx.ui.notify(`清理失败：移除隔离目录 ${record.taskId} 失败（${rm.reason ?? "未知错误"}）`, "error");
+					return;
+				}
 			}
-			if (dropped.dropped > 0) droppedNote = `（含 ${dropped.dropped} 项隔离目录/索引）`;
+			pruneStaleWorktreeArtifacts(ctx.cwd, teamName);
+			pruneStaleWorktreeLocks(ctx.cwd, { teamName });
+			if (records.length > 0) droppedNote = `（含 ${records.length} 项隔离目录）`;
 		}
 		const { removed } = wipeStewardState(ctx.cwd, teamName);
-		deps.writePlanEntry?.({ task: undefined, bossPlan: null });
-		ctx.ui.notify(removed.length > 0 ? `已清除：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
+		ctx.ui.notify(removed.length > 0 ? `已清空团队「${teamName}」：${removed.join("、")}${droppedNote}` : "没有可清的状态", "info");
 	} catch (error) {
 		ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
-	} finally {
-		// `stopAndWait()` 已经把 RackPool 标成 closed，此时再 discard 失败或抛错若直接 return，
-		// runtime 会挂在已关闭的池上（之后任何 /steward 命令都抛 rack pool is closed）。
-		// 复位必须无条件执行：下一轮命令会按需重建 runtime 与 rack 池。
-		deps.resetAll();
 	}
 }
 
 export const TEAM_USAGE = [
 	"用法：",
-	"  /steward team                         列出全部团队（* 表示当前激活）",
-	"  /steward team create <名称> [--stay]  新建独立团队并立即切换（加 --stay 仅创建不切换）",
-	"  /steward team use <名称>              切换到指定团队（自动暂停原团队运行中任务）",
-	"  /steward team delete <名称> [--force] 删除命名团队（不可删 default；--force 强删隔离目录）",
+	"  /steward team                             列出全部团队（* 表示当前激活）",
+	"  /steward team create <名称> [--stay]      新建独立团队并立即切换（加 --stay 仅创建不切换）",
+	"  /steward team use <名称>                  切换到指定团队（自动暂停原团队运行中任务）",
+	"  /steward team clear [名称] [--force]      清空指定团队（默认当前团队）状态与日志（--force 强删隔离目录）",
+	"  /steward team delete <名称> [--force]     删除命名团队（不可删 default；--force 强删隔离目录）",
 ].join("\n");
 
 function teamLogSummary(paths: ReturnType<typeof stewardPaths>): string {
@@ -728,7 +804,13 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			const pausedTag = paused > 0 ? ` · ${paused} 待恢复` : "";
 			return `${mark} ${name}  (${memberCount} 人${pausedTag} · ${teamLogSummary(paths)})  logs: ${paths.logs}`;
 		});
-		ctx.ui.notify([...lines, "", "提示：/steward team create <名称> | use <名称> | delete <名称>"].join("\n"), "info");
+		ctx.ui.notify([...lines, "", "提示：/steward team create <名称> | use <名称> | clear [名称] | delete <名称>"].join("\n"), "info");
+		return;
+	}
+
+	if (action === "clear" || action === "wipe" || action === "reset") {
+		await handleTeamClearCommand(rest.slice(1), deps);
+		deps.onExternalStateChange?.();
 		return;
 	}
 
@@ -802,7 +884,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		try {
 			target = assertNamedTeam(rawName);
 		} catch (error) {
-			ctx.ui.notify(`${(error as Error).message}（如需清空 default 请用 /steward clear）`, "error");
+			ctx.ui.notify(`${(error as Error).message}（如需清空 default 请用 /steward team clear default）`, "error");
 			return;
 		}
 		if (!teamExists(ctx.cwd, target)) {

@@ -12,7 +12,7 @@ import {
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
-import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
+import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
@@ -745,6 +745,11 @@ export class StewardRuntime {
 				});
 			} catch {
 				// 后台清扫绝不影响正常工作。
+			}
+			try {
+				sweepProjectTmpDir(this.paths.tmp);
+			} catch {
+				// 项目临时目录清扫失败不影响正常工作。
 			}
 			try {
 				sweepStaleBossOwnerBuffers(this.paths, { keepSessionId: this.options.sessionId });

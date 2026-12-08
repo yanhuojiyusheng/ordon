@@ -307,3 +307,229 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 
 	return result;
 }
+
+/** 项目 `.pi/steward/tmp/` 过期清扫默认 TTL：24 小时。 */
+export const DEFAULT_PROJECT_TMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** 项目 `.pi/steward/tmp/` 体积兜底上限：200 MiB。 */
+export const DEFAULT_PROJECT_TMP_MAX_BYTES = 200 * 1024 * 1024;
+/** 体积淘汰时的活跃保护窗口：最近 1 小时内有改动的条目绝不提前淘汰。 */
+export const DEFAULT_PROJECT_TMP_ACTIVE_PROTECT_MS = 60 * 60 * 1000;
+
+const PROJECT_TMP_SCAN_MAX_DEPTH = 6;
+const PROJECT_TMP_SCAN_NODE_BUDGET = 500;
+
+export interface SweepProjectTmpOptions {
+	/** 超过该毫秒数未改动的条目按 TTL 清理（默认 24 小时）。 */
+	maxAgeMs?: number;
+	/** 剩余总占用超过该字节数时按最旧 mtime 淘汰超保护窗条目（默认 200 MiB，0 表示关闭体积淘汰）。 */
+	maxBytes?: number;
+	/** 体积淘汰时的活跃保护窗口（默认 1 小时）。 */
+	activeProtectMs?: number;
+	/** 当前时间戳覆写（单测用）。 */
+	now?: number;
+	/** 单次最多删除条目数（默认 200）。 */
+	maxDelete?: number;
+	/** 单次清扫耗时预算毫秒数（默认 100ms）。 */
+	maxDurationMs?: number;
+}
+
+export interface SweepProjectTmpResult {
+	removed: string[];
+	freedBytes: number;
+	skippedActive: number;
+	skippedBudget: number;
+	errors: number;
+}
+
+interface ProjectTmpEntryMeta {
+	path: string;
+	latestMtimeMs: number;
+	bytes: number;
+}
+
+function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefined {
+	let rootStat: ReturnType<typeof lstatSync>;
+	try {
+		rootStat = lstatSync(entryPath);
+	} catch {
+		return undefined;
+	}
+	if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+		return {
+			path: entryPath,
+			latestMtimeMs: rootStat.mtimeMs,
+			bytes: rootStat.isSymbolicLink() ? 0 : Math.max(0, rootStat.size),
+		};
+	}
+
+	let latestMtimeMs = rootStat.mtimeMs;
+	let bytes = 0;
+	let scanned = 0;
+	const stack: Array<{ dir: string; depth: number }> = [{ dir: entryPath, depth: 0 }];
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		let names: string[];
+		try {
+			names = readdirSync(current.dir);
+		} catch {
+			// 目录不可读时保守视为活跃，避免误删。
+			latestMtimeMs = Number.POSITIVE_INFINITY;
+			continue;
+		}
+		for (const name of names) {
+			scanned += 1;
+			if (scanned > PROJECT_TMP_SCAN_NODE_BUDGET) {
+				// 超大子树不继续深挖，按已观测到的最新 mtime 与累计体积估算。
+				return { path: entryPath, latestMtimeMs, bytes };
+			}
+			const child = join(current.dir, name);
+			let st: ReturnType<typeof lstatSync>;
+			try {
+				st = lstatSync(child);
+			} catch {
+				continue;
+			}
+			if (st.mtimeMs > latestMtimeMs) latestMtimeMs = st.mtimeMs;
+			if (st.isSymbolicLink()) continue;
+			if (st.isDirectory()) {
+				if (current.depth < PROJECT_TMP_SCAN_MAX_DEPTH) {
+					stack.push({ dir: child, depth: current.depth + 1 });
+				}
+			} else {
+				bytes += Math.max(0, st.size);
+			}
+		}
+	}
+	return { path: entryPath, latestMtimeMs, bytes };
+}
+
+/**
+ * 后台清扫项目共享临时目录 `.pi/steward/tmp/`：
+ * 1. 先按 TTL（默认 24h）删除超过闲置阈值的一级文件/子目录（递归检查内部最新 mtime，绝不误删在用日志）；
+ * 2. 若剩余体积仍超上限（默认 200 MiB），按最旧 mtime 淘汰超活跃保护窗（默认 1h）的条目；
+ * 3. `lstat` 不跟随符号链接，并受条数与 100ms 耗时预算保护。
+ */
+export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptions = {}): SweepProjectTmpResult {
+	const result: SweepProjectTmpResult = {
+		removed: [],
+		freedBytes: 0,
+		skippedActive: 0,
+		skippedBudget: 0,
+		errors: 0,
+	};
+	let dirStat: ReturnType<typeof lstatSync>;
+	try {
+		dirStat = lstatSync(tmpDir);
+	} catch {
+		return result;
+	}
+	if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return result;
+
+	const now = options.now ?? Date.now();
+	const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_PROJECT_TMP_MAX_AGE_MS);
+	const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_PROJECT_TMP_MAX_BYTES);
+	const activeProtectMs = Math.max(0, options.activeProtectMs ?? DEFAULT_PROJECT_TMP_ACTIVE_PROTECT_MS);
+	const maxDelete = Math.max(0, options.maxDelete ?? DEFAULT_MAX_DELETE);
+	const maxDurationMs = Math.max(1, options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS);
+	const ttlCutoff = now - maxAgeMs;
+	const protectCutoff = now - activeProtectMs;
+	const startedAt = performance.now();
+
+	let names: string[];
+	try {
+		names = readdirSync(tmpDir);
+	} catch {
+		result.errors += 1;
+		return result;
+	}
+
+	const survivors: ProjectTmpEntryMeta[] = [];
+	const budgetHit = (): boolean =>
+		result.removed.length >= maxDelete || performance.now() - startedAt >= maxDurationMs;
+
+	for (const name of names) {
+		if (budgetHit()) {
+			result.skippedBudget += 1;
+			break;
+		}
+		const fullPath = join(tmpDir, name);
+		const meta = inspectProjectTmpEntry(fullPath);
+		if (!meta) {
+			result.errors += 1;
+			continue;
+		}
+		if (meta.latestMtimeMs <= ttlCutoff) {
+			try {
+				rmSync(fullPath, { recursive: true, force: true });
+				result.removed.push(fullPath);
+				result.freedBytes += meta.bytes;
+			} catch {
+				result.errors += 1;
+			}
+		} else {
+			survivors.push(meta);
+		}
+	}
+
+	if (maxBytes > 0) {
+		let totalBytes = survivors.reduce((sum, item) => sum + item.bytes, 0);
+		if (totalBytes > maxBytes) {
+			survivors.sort((a, b) => a.latestMtimeMs - b.latestMtimeMs);
+			for (const item of survivors) {
+				if (totalBytes <= maxBytes) break;
+				if (item.latestMtimeMs > protectCutoff) {
+					result.skippedActive += 1;
+					continue;
+				}
+				if (budgetHit()) {
+					result.skippedBudget += 1;
+					break;
+				}
+				try {
+					rmSync(item.path, { recursive: true, force: true });
+					result.removed.push(item.path);
+					result.freedBytes += item.bytes;
+					totalBytes -= item.bytes;
+				} catch {
+					result.errors += 1;
+				}
+			}
+		}
+	}
+	result.skippedActive = Math.max(
+		result.skippedActive,
+		survivors.filter((item) => !result.removed.includes(item.path)).length,
+	);
+	return result;
+}
+
+/** 手动清空项目共享临时目录 `.pi/steward/tmp/` 内全部条目（保留 `tmp/` 空目录本身，不跟符号链接）。 */
+export function clearProjectTmpDir(tmpDir: string): { removed: string[]; freedBytes: number; errors: number } {
+	const out = { removed: [] as string[], freedBytes: 0, errors: 0 };
+	let dirStat: ReturnType<typeof lstatSync>;
+	try {
+		dirStat = lstatSync(tmpDir);
+	} catch {
+		return out;
+	}
+	if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return out;
+	let names: string[];
+	try {
+		names = readdirSync(tmpDir);
+	} catch {
+		out.errors += 1;
+		return out;
+	}
+	for (const name of names) {
+		const fullPath = join(tmpDir, name);
+		const meta = inspectProjectTmpEntry(fullPath);
+		try {
+			rmSync(fullPath, { recursive: true, force: true });
+			out.removed.push(fullPath);
+			out.freedBytes += meta?.bytes ?? 0;
+		} catch {
+			out.errors += 1;
+		}
+	}
+	return out;
+}

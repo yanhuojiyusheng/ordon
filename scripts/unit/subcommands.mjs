@@ -386,7 +386,7 @@ await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失
 	let resets = 0;
 	let stops = 0;
 	try {
-		await runStewardCommand("clear --force", {
+		await runStewardCommand("team clear --force", {
 			runtime: {
 				members: () => [],
 				lines: () => [],
@@ -2834,6 +2834,134 @@ await check("/steward settings：支持运行时原地热生效、CLI 快速读�
 		} finally {
 			rt.stop();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）职责分离 + 后台 TTL/体积清扫", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { createTeamDir, projectTmpDir, stewardPaths } = await load("project/paths.js");
+	const { clearProjectTmpDir, sweepProjectTmpDir } = await load("project/tmp-cleanup.js");
+	const { ensureDirs } = await load("team/team.js");
+	const { runStewardCommand } = await load("extension/steward.js");
+	const { readdirSync, symlinkSync, utimesSync } = await import("node:fs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-tmp-clear-split-"));
+
+	try {
+		const defPaths = stewardPaths(dir, "default");
+		ensureDirs(defPaths);
+		assert(existsSync(defPaths.tmp) && defPaths.tmp === projectTmpDir(dir), `ensureDirs 应自动创建项目 tmp 目录：${defPaths.tmp}`);
+
+		// 1) 后台清扫：TTL 过期删旧、活跃嵌套文件保护、超体积按最旧淘汰且保护 1h 内活跃条目、不跟外部符号链接
+		const outside = join(dir, "outside-secret.txt");
+		writeFileSync(outside, "KEEP_OUTSIDE", "utf8");
+		const now = 2_000_000_000_000;
+		const hour = 60 * 60 * 1000;
+
+		const expiredDir = join(defPaths.tmp, "old-25h");
+		mkdirSync(expiredDir, { recursive: true });
+		writeFileSync(join(expiredDir, "a.log"), "expired-log");
+		utimesSync(join(expiredDir, "a.log"), (now - 25 * hour) / 1000, (now - 25 * hour) / 1000);
+		utimesSync(expiredDir, (now - 25 * hour) / 1000, (now - 25 * hour) / 1000);
+
+		const nestedFreshDir = join(defPaths.tmp, "dir-old-child-fresh");
+		mkdirSync(nestedFreshDir, { recursive: true });
+		writeFileSync(join(nestedFreshDir, "live.log"), "x".repeat(500));
+		utimesSync(nestedFreshDir, (now - 30 * hour) / 1000, (now - 30 * hour) / 1000);
+		utimesSync(join(nestedFreshDir, "live.log"), (now - 10 * 60 * 1000) / 1000, (now - 10 * 60 * 1000) / 1000);
+
+		const olderBig = join(defPaths.tmp, "mid-5h-big.log");
+		writeFileSync(olderBig, "b".repeat(800));
+		utimesSync(olderBig, (now - 5 * hour) / 1000, (now - 5 * hour) / 1000);
+
+		const linkEntry = join(defPaths.tmp, "ext-link");
+		symlinkSync(outside, linkEntry);
+		const swept = sweepProjectTmpDir(defPaths.tmp, {
+			now,
+			maxAgeMs: 24 * hour,
+			maxBytes: 600,
+			activeProtectMs: hour,
+		});
+		assert(!existsSync(expiredDir), "超过 24h 的旧临时目录必须被 TTL 清扫");
+		assert(!existsSync(olderBig), "超 600B 体积上限且超过 1h 保护窗的旧大文件应被淘汰");
+		assert(existsSync(nestedFreshDir), "内部有 10 分钟前活跃文件的目录绝不可被误删");
+		assert(swept.removed.length >= 2 && swept.freedBytes >= 800, `清扫统计应准确：${JSON.stringify(swept)}`);
+
+		// 2) `/steward clear` 仅清空 `.pi/steward/tmp/`，绝不动团队数据；传 `--force` 给出迁移提示
+		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
+		const alphaPaths = createTeamDir(dir, "alpha");
+		ensureDirs(alphaPaths);
+		writeFileSync(alphaPaths.team, JSON.stringify({ members: { a1: { name: "a1", role: "worker" } } }));
+		const notes = [];
+		let resetCalls = 0;
+		const deps = {
+			runtime: {
+				members: () => ["w1"],
+				lines: () => [],
+				costReport: () => [],
+				focus: undefined,
+				focusOn: () => ({ ok: true, who: "boss" }),
+				config: { bossDelivery: "auto" },
+				paths: defPaths,
+				blockedByDraft: () => undefined,
+				hireBlock: () => undefined,
+				setTask: () => {},
+				hire: async () => ({ ok: true, message: "" }),
+				fire: async () => ({ ok: true, message: "" }),
+				stopWork: async () => ({ ok: true, message: "" }),
+				pendingApproval: () => undefined,
+				createDepartment: async () => ({ ok: true, message: "" }),
+				appointManager: async () => ({ ok: true, message: "" }),
+				departmentLines: () => [],
+				suspendDepartment: async () => ({ ok: true, message: "" }),
+				recall: async () => ({ ok: true, message: "" }),
+				recalls: () => [],
+				directMembers: () => [],
+				codenameOf: (n) => n,
+				stopAndWait: async () => {},
+				worktreeList: () => [],
+				inspectWorktree: () => ({ ok: true, message: "" }),
+				mergeWorktree: () => ({ ok: true, message: "" }),
+				discardWorktree: () => ({ ok: true, message: "" }),
+				discardAllWorktrees: () => ({ ok: true, dropped: 0, droppedIds: [], failed: [], message: "" }),
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: {
+				cwd: dir,
+				ui: {
+					notify: (text, level) => notes.push({ text, level }),
+					confirm: async () => true,
+				},
+			},
+			resetAll: () => { resetCalls += 1; },
+			reviewPendingHire: async () => {},
+			currentTeam: () => "default",
+		};
+
+		await runStewardCommand("clear --force", deps);
+		assert(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("/steward team clear"), `clear --force 应指引改用 team clear：${JSON.stringify(notes.at(-1))}`);
+		assert(existsSync(defPaths.team) && resetCalls === 0, "clear --force 不得触碰团队数据");
+
+		await runStewardCommand("clear", deps);
+		assert(existsSync(defPaths.tmp) && readdirSync(defPaths.tmp).length === 0, "/steward clear 应清空 tmp 内全部条目并保留空 tmp 目录");
+		assert(readFileSync(outside, "utf8") === "KEEP_OUTSIDE", "清理 tmp 里的符号链接绝不得删掉外部目标文件");
+		assert(existsSync(defPaths.team) && existsSync(alphaPaths.team) && resetCalls === 0, "/steward clear 绝不能触碰任何团队花名册或触发 resetAll");
+
+		// 二次 clear 返回空提示
+		await runStewardCommand("clear", deps);
+		assert(notes.at(-1)?.text.includes("已是空的"), `空目录 clear 应友好提示：${notes.at(-1)?.text}`);
+
+		// 3) `/steward team clear alpha` 清空非当前团队（不停止当前团队、不触发 resetAll）
+		await runStewardCommand("team clear alpha", deps);
+		assert(existsSync(alphaPaths.root) && !existsSync(alphaPaths.team), "team clear alpha 应清空 alpha 数据并保留空目录");
+		assert(existsSync(defPaths.team) && resetCalls === 0, "清空非当前团队不应影响当前团队或触发 resetAll");
+
+		// 4) `/steward team clear` 清空当前团队（触发 resetAll，保留 tmp 目录本身）
+		await runStewardCommand("team clear", deps);
+		assert(!existsSync(defPaths.team) && resetCalls === 1, "team clear 应清空当前默认团队并复位");
+		assert(existsSync(defPaths.tmp), "team clear 不应破坏项目 tmp 目录");
+		void clearProjectTmpDir;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -184,7 +184,7 @@ await check("M2：clear 取消在跑和排队的任务，等 rack 退出再清�
 		tasks.push(runtime.executeTask("t-running", "w1", "慢活", join(paths.reports, "t-running.md")));
 		const signal = await launch.promise;
 		tasks.push(runtime.executeTask("t-queued", "w1", "排队的活", join(paths.reports, "t-queued.md")));
-		clear = runStewardCommand("clear", {
+		clear = runStewardCommand("team clear", {
 			runtime,
 			ctx: { cwd: dir, ui: { notify() {}, confirm: async () => true } },
 			resetAll() {},

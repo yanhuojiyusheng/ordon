@@ -34,15 +34,15 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward cost                   # 打开全屏 6 页签成本分析窗口（1 总览/2 成员/3 工具/4 缓存/5 流水/6 目标树；支持 Tab/1-6 切页、Enter 看详情、/steward cost goals --plain 输出目标树纯文本）
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
-/steward clear [--force]        # 确认后停止任务并清空团队、会话、报告等状态；加 --force 连同待验收隔离目录一并强制清理
-/steward wipe                   # 同 clear（旧名字，保留兼容）
-/steward reset                  # 同 clear（旧名字，保留兼容）
+/steward clear                  # 纯粹清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据；后台也会按 24h TTL / 200 MiB 上限自动清扫）
+/steward wipe [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
+/steward reset [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
 /steward switch 1               # 按名单上的编号切换，也认代号或内部 name
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
 /steward plan                   # 打开视图「[3] 计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端输出纯文本；print/JSON 模式正文写 stderr，stdout 只留宿主事件流）
 /steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <标题>] / drop <taskId|--all> [--force] / prune（drop 默认拒绝未验收交付，--force 强制丢弃）
-/steward team [list|create|use|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；仅用户可切换，对 boss 完全透明）
+/steward team [list|create|use|clear|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；team clear 清空指定/当前团队，仅用户可操作，对 boss 完全透明）
 /steward logs [行数|clear]      # 查看（或清空）全局崩溃和运行告警日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
 /steward help [子命令]          # 查看全部专属命令总览或指定子命令用法（也支持 /steward -h、/steward <子命令> -h）
 /steward exit                   # 退出模式（boss 空闲时按一次 esc 也能退；boss 忙时第一下只中断本轮，再按退出）
@@ -334,6 +334,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 .pi/steward/
   config.json                     # 可选：项目级共享配置（全局 → 项目 → 团队 三层继承）
   active-team                     # 当前激活团队指针（默认 default）
+  tmp/                            # 项目共享临时目录（临时日志/验证产物；后台按 24h TTL 与 200 MiB 上限自动清扫，也可用 /steward clear 手动清空）
   teams/<name>/                   # 所有团队统一存放于此（未取名的默认团队即 teams/default/）
     agents/                       # boss.md、角色覆盖 <role>.md 与成员专属人设 <name>.md（可改）
     board.md                      # 根共享看板：boss 写，直属看全文、一级部门看标题大纲
@@ -363,7 +364,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 .pi/steward-locks/teams/<name>/   # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```
 
-一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理当前激活团队，绝不误删项目级配置或其他团队数据与日志。
+一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理 `.pi/steward/tmp/` 临时文件，清空指定或当前团队状态请使用 `/steward team clear [名称] [--force]`（绝不误删项目级配置或其他团队数据与日志）。
 
 两轮审查的处理结果及对应验证见 [结案表](docs/REVIEW-RESOLUTION.md)。`pnpm check:docs` 校验编号和断言引用。
 

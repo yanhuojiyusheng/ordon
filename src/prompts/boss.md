@@ -28,4 +28,4 @@
 ## 3. 安全与环境红线
 
 - 重大不可逆动作先问用户，**绝不主动 `git push`**。
-- Linux 只读沙箱（空团队首建期、`reviewer`）下 `/tmp` 为单条命令私有 tmpfs、**不跨调用保留**，且 cwd 位于 `/tmp`（或 `TMPDIR`）下时同样只读；跨角色复审直接传隔离 `worktree` 路径、分支或 commit，确需落盘中间产物时放入 `.pi/steward/` 等忽略目录并在交付前清理，勿用 `/tmp`。
+- Linux 只读沙箱（空团队首建期、`reviewer`）下 `/tmp` 为单条命令私有 tmpfs、**不跨调用保留**，且 cwd 位于 `/tmp`（或 `TMPDIR`）下时同样只读；跨角色复审直接传隔离 `worktree` 路径、分支或 commit，确需落盘临时日志、验证脚本或中间产物时统一放入 `.pi/steward/tmp/`（勿散落在仓库根或 `.pi/steward/` 根下）并在交付前清理，勿用 `/tmp`。

@@ -39,6 +39,7 @@ import {
 	handleRecallCommand,
 	handleSettingsCommand,
 	handleSwitchCommand,
+	handleTeamClearCommand,
 	handleTeamCommand,
 	handleWorktreeCommand,
 	HIRE_USAGE,
@@ -534,9 +535,11 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			await handleSettingsCommand(rest, deps);
 			return;
 		case "clear":
+			handleClearCommand(rest, deps);
+			return;
 		case "wipe":
 		case "reset":
-			await handleClearCommand(rest, deps);
+			await handleTeamClearCommand(rest, deps);
 			deps.onExternalStateChange?.();
 			return;
 		case "worktree":

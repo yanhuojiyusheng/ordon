@@ -715,8 +715,8 @@ export function isWorktreeOutOfBoundsWritePath(
 	if (!mainRoot) return false;
 	if (abs !== mainRoot && !abs.startsWith(`${mainRoot}/`)) return false;
 	const rel = abs.slice(mainRoot.length + 1);
-	// 仅放行团队共享冻结补丁归档目录（含子目录启动场景 `<subpkg>/.pi/steward[/teams/<team>]/patches/**`），主仓源码、兄弟包、状态账本及其他 worktree 一律硬拦。
-	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/patches(?:\/|$)/.test(rel)) return false;
+	// 仅放行团队共享冻结补丁归档目录与项目临时目录（含子目录启动场景 `<subpkg>/.pi/steward[/teams/<team>]/(patches|tmp)/**`），主仓源码、兄弟包、状态账本及其他 worktree 一律硬拦。
+	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
 	return true;
 }
 

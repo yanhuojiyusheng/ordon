@@ -3203,7 +3203,7 @@ await check("worktree：交付物检测失败不得当成「没有交付物」�
 	}
 });
 
-await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward clear --force 可连同隔离目录与暂停任务一并强制清理", async () => {
+await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward team clear --force 可连同隔离目录与暂停任务一并强制清理", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { runStewardCommand } = await load("extension/steward.js");
 	const { worktreeArtifacts } = await load("project/paths.js");
@@ -3228,17 +3228,17 @@ await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward
 		assert(listed.some((r) => r.taskId === "t-orphan-dir" && r.branch === "steward/cleanup-fail"), `应发现非标准分支孤儿 worktree：${JSON.stringify(listed)}`);
 		assert(listed.some((r) => r.taskId === "t-unregistered"), `应发现未登记残留目录：${JSON.stringify(listed)}`);
 
-		// 2) 不带 --force 的 /steward clear 仍拒绝删除，并给出 drop --all 与 clear --force 提示。
+		// 2) 不带 --force 的 /steward team clear 仍拒绝删除，并给出 drop --all 与 team clear --force 提示。
 		const notes = [];
 		let reset = false;
-		await runStewardCommand("clear", {
+		await runStewardCommand("team clear", {
 			runtime,
 			ctx: { cwd: dir, ui: { notify: (msg) => notes.push(msg), confirm: async () => true } },
 			resetAll() { reset = true; },
 		});
-		assert(!reset && existsSync(normal.path) && existsSync(orphanPath), "普通 clear 不应删除待验收隔离目录");
-		assert(notes.at(-1)?.includes("/steward worktree drop --all") && notes.at(-1)?.includes("/steward clear --force"),
-			`普通 clear 应给出批量丢弃与强制清理指引：${notes.at(-1)}`);
+		assert(!reset && existsSync(normal.path) && existsSync(orphanPath), "普通 team clear 不应删除待验收隔离目录");
+		assert(notes.at(-1)?.includes("/steward worktree drop --all") && notes.at(-1)?.includes("/steward team clear --force"),
+			`普通 team clear 应给出批量丢弃与强制清理指引：${notes.at(-1)}`);
 
 		// 3) /steward worktree drop --all 一次性清理所有隔离目录、steward/* 分支、残留目录与损坏索引。
 		notes.length = 0;
@@ -3252,19 +3252,19 @@ await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward
 		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/cleanup-fail"]).ok, "孤儿 steward/* 分支应删除");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "非 steward/ 用户分支绝不能被删");
 
-		// 4) 再建隔离目录并写一条暂停任务快照：/steward clear --force 确认后应连同隔离目录与状态目录一并清干净。
+		// 4) 再建隔离目录并写一条暂停任务快照：/steward team clear --force 确认后应连同隔离目录与状态目录一并清干净。
 		const again = wt.createWorktree({ root: dir, taskId: "t-force-clear" });
 		writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks: [{ taskId: "t-force-clear", target: "w1", text: "paused", sessionId: "s-old", createdAt: Date.now() }] }));
 		notes.length = 0;
-		await runStewardCommand("clear --force", {
+		await runStewardCommand("team clear --force", {
 			runtime,
 			ctx: { cwd: dir, ui: { notify: (msg) => notes.push(msg), confirm: async () => true } },
 			resetAll() { reset = true; },
 		});
-		assert(reset, `clear --force 应触发 resetAll：${notes.join(" | ")}`);
-		assert(!existsSync(again.path) && !existsSync(paths.root), `clear --force 应清理隔离目录与状态目录：${notes.join(" | ")}`);
-		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", again.branch]).ok, "clear --force 应一并删除 steward/* 分支");
-		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "clear --force 仍不碰用户分支");
+		assert(reset, `team clear --force 应触发 resetAll：${notes.join(" | ")}`);
+		assert(!existsSync(again.path) && !existsSync(paths.root), `team clear --force 应清理隔离目录与状态目录：${notes.join(" | ")}`);
+		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", again.branch]).ok, "team clear --force 应一并删除 steward/* 分支");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "team clear --force 仍不碰用户分支");
 	} finally {
 		runtime?.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -4738,11 +4738,12 @@ await check("worktree 守卫：隔离会话硬拦 write/edit 越界写主仓或�
 				`${toolName} 越界写 ${badPath} 必须拦截：${JSON.stringify(res)}`,
 			);
 		}
-		// 本 worktree 内文件、/tmp 临时文件、以及非 worktrees 的共享 patches 归档放行。
+		// 本 worktree 内文件、/tmp 临时文件、项目 .pi/steward/tmp 以及非 worktrees 的共享 patches 归档放行。
 		for (const okPath of [
 			"src/rack/host.ts",
 			`${wtCwd}/README.md`,
 			"/tmp/my-fix.patch",
+			"/repo/.pi/steward/tmp/check.log",
 			"/repo/.pi/steward/teams/1205/patches/t-guard-self/fix.diff",
 		]) {
 			const res = checkWorktreeToolCall({ toolName, input: { path: okPath } }, wtCwd, { isolated: true });

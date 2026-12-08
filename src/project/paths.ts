@@ -72,6 +72,8 @@ export interface StewardPaths {
 	locks: string;
 	/** 项目共享配置文件（`.pi/steward/config.json`，供三层配置继承）。 */
 	projectConfig: string;
+	/** 项目共享临时文件目录（`.pi/steward/tmp/`，供 Boss 与成员存放临时日志/验证产物，定期按 TTL 清扫，支持 `/steward clear --tmp` 手动清空）。 */
+	tmp: string;
 	/** 角色 prompt，人可改 */
 	agents: string;
 	/** 花名册：departments + members 双表 */
@@ -157,6 +159,11 @@ export function defaultTeamRoot(root: string): string {
 /** 命名团队已存在目录查找（新位置优先、旧位置兜底）。 */
 function namedTeamDir(root: string, teamName: string): string | undefined {
 	return existingTeamDir(root, teamName);
+}
+
+/** 项目级共享临时文件目录路径（`.pi/steward/tmp`）。 */
+export function projectTmpDir(root: string): string {
+	return join(projectStewardRoot(root), "tmp");
 }
 
 /** 项目默认激活团队指针文件路径（`.pi/steward/active-team`）。 */
@@ -262,6 +269,7 @@ export function stewardPaths(root: string, teamName?: string): StewardPaths {
 		root: base,
 		locks,
 		projectConfig: join(projectBase, "config.json"),
+		tmp: join(projectBase, "tmp"),
 		agents: join(base, "agents"),
 		team: join(base, "team.json"),
 		status: join(base, "status"),
