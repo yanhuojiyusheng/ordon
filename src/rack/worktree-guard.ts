@@ -785,7 +785,7 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 	const normRoot = gitRoot.replace(/\\/g, "/").replace(/\/+$/, "");
 	if (abs !== normRoot && !abs.startsWith(`${normRoot}/`)) return false;
 	const rel = abs.slice(normRoot.length + 1);
-	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/patches(?:\/|$)/.test(rel)) return false;
+	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
 	return true;
 }
 
