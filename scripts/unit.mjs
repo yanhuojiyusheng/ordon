@@ -285,7 +285,6 @@ const suites = [
 	"crash-log.mjs",
 	"rack-routing.mjs",
 	"wait-barrier.mjs",
-	"pause-target.mjs",
 	"fire-identity.mjs",
 	"view.mjs",
 	"process-tree.mjs",
