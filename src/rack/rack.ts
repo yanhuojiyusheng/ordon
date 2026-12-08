@@ -62,7 +62,7 @@ import {
 	type CloneSeedMeta,
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
-import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
+import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
 import { summarizeSessionUsage } from "./model-cost.ts";
 import {
@@ -102,9 +102,9 @@ import {
 import { SessionTraceTracker } from "./trace-extract.ts";
 import {
 	checkWorktreeToolCall,
+	guardReadOnlyTaskBashCall,
 	isIsolatedWorktreeDir,
 	managerNeedsReadOnlyBash,
-	READONLY_TASK_BASH_BLOCK_REASON,
 	rewriteWorktreeBashEnv,
 } from "./worktree-guard.ts";
 
@@ -469,20 +469,9 @@ function createWorktreeGuardExtension(
 			);
 			if (blocked) return blocked;
 			if (readOnlyTask && (record.toolName === "bash" || record.toolName === "powershell")) {
-				// 只读分析单的 shell 命令：优先用 Linux bwrap 内核级只读沙箱（允许只读跑 python/node 分析），
-				// 无 bwrap 或关闭沙箱时降级为静态只读白名单拦截写命令并明确告知当前为只读任务。
-				const sandboxed =
-					enableReadonlySandbox &&
-					record.toolName === "bash" &&
-					rewriteReadOnlyBashToolCall(record, cwd, { enabled: true });
-				if (!sandboxed) {
-					const args = record.input ?? record.args;
-					const command = typeof args?.command === "string" ? args.command : "";
-					if (command.trim() && !isReadOnlyCommand(command)) {
-						return { block: true, reason: READONLY_TASK_BASH_BLOCK_REASON };
-					}
-				}
-				return undefined;
+				// 沙箱改写/白名单校验基于原始命令，之后仍要注入隔离 worktree 的 pnpm 环境变量；
+				// 顺序不能颠倒：先注入前缀会让降级路径把 export 自身当成非白名单命令拦下。
+				return guardReadOnlyTaskBashCall(record, cwd, { isolated, enableReadonlySandbox });
 			}
 			rewriteWorktreeBashEnv(record, cwd, { isolated });
 			return undefined;

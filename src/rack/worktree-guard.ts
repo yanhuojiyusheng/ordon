@@ -9,6 +9,7 @@
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 
 export const WORKTREE_STASH_BLOCK_REASON =
 	"隔离 worktree 内禁止使用 `git stash`：所有并行 worktree 共用同一个仓库级 `.git/refs/stash` 栈，并发 stash/pop 会把他人改动串改到当前目录。" +
@@ -866,4 +867,37 @@ export function rewriteWorktreeBashEnv(
 	if (command.startsWith(prefix)) return false;
 	args.command = `${prefix}${command}`;
 	return true;
+}
+
+/**
+ * 只读分析单里 `bash`/`powershell` 命令的完整判定 + 改写（`createWorktreeGuardExtension` 的只读分支）。
+ *
+ * 顺序是这段的要害：**先**针对原始命令做沙箱改写或静态白名单校验，**再**注入 pnpm 环境变量前缀。
+ * 反过来的话，降级路径（无 bwrap）会把注入后的 `export pnpm_config_verify_deps_before_run=false` 当成
+ * 非白名单命令而拦下所有只读调研。bwrap 默认透传环境变量，前置 `export` 能穿过 `--` 进到沙箱内的 shell。
+ */
+export function guardReadOnlyTaskBashCall(
+	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+	cwd: string,
+	options: {
+		isolated?: boolean;
+		enableReadonlySandbox?: boolean;
+		sandboxAvailable?: (dir: string) => boolean;
+	} = {},
+): { block: true; reason: string } | undefined {
+	const args = record.input ?? record.args;
+	const command = typeof args?.command === "string" ? args.command : "";
+	// 只读单的 shell 命令：优先用 Linux bwrap 内核级只读沙箱（允许只读跑 python/node 分析），
+	// 无 bwrap 或关闭沙箱时降级为静态只读白名单拦截写命令并明确告知当前为只读任务。
+	const sandboxed =
+		record.toolName === "bash" &&
+		rewriteReadOnlyBashToolCall(record, cwd, {
+			enabled: options.enableReadonlySandbox !== false,
+			...(options.sandboxAvailable ? { sandboxAvailable: options.sandboxAvailable } : {}),
+		});
+	if (!sandboxed && command.trim() && !isReadOnlyCommand(command)) {
+		return { block: true, reason: READONLY_TASK_BASH_BLOCK_REASON };
+	}
+	rewriteWorktreeBashEnv(record, cwd, options.isolated === undefined ? {} : { isolated: options.isolated });
+	return undefined;
 }

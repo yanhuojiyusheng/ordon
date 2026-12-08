@@ -1,14 +1,16 @@
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import {
 	checkWorktreeToolCall,
+	guardReadOnlyTaskBashCall,
 	isReadOnlyTaskAllowedWritePath,
 	READONLY_TASK_BASH_BLOCK_REASON,
 	READONLY_TASK_WRITE_BLOCK_REASON,
 } from "../../src/rack/worktree-guard.js";
 import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.js";
-import { isReadOnlyCommand } from "../../src/workflow/readonly.js";
+import { isReadOnlyCommand, sandboxAvailable } from "../../src/workflow/readonly.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
 import { git } from "../../src/workflow/worktree.js";
@@ -233,6 +235,55 @@ it("部门已有主分支工作树时，readOnly: true 复用部门目录只读�
 		expect(curDir).toBe(dir);
 	} finally {
 		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("只读分析单的 shell 守卫：先判原始命令再注入 pnpm 环境前缀，隔离 worktree 内不再跳过改写", () => {
+	const prefix = "export pnpm_config_verify_deps_before_run=false\n";
+
+	// 降级路径（无 bwrap）：只读命令放行且注入前缀——旧实现直接 return，前缀永远不会出现
+	const allowed = { toolName: "bash", input: { command: "git status" } };
+	expect(guardReadOnlyTaskBashCall(allowed, "/repo", { isolated: true, sandboxAvailable: () => false })).toBeUndefined();
+	expect(allowed.input?.command).toBe(`${prefix}git status`);
+	// 顺序证据：若先注入再判白名单，`export ...` 不是只读命令，会把只读调研全部误拦
+	expect(isReadOnlyCommand(`${prefix}git status`)).toBe(false);
+
+	// 写命令仍然硬拦，且不改写原命令
+	const blocked = { toolName: "bash", input: { command: "echo bad > src/app.ts" } };
+	expect(guardReadOnlyTaskBashCall(blocked, "/repo", { isolated: true, sandboxAvailable: () => false })?.reason).toBe(
+		READONLY_TASK_BASH_BLOCK_REASON,
+	);
+	expect(blocked.input?.command).toBe("echo bad > src/app.ts");
+
+	// 非隔离目录 + 非 steward worktree 命令：不注入、不改写
+	const plain = { toolName: "bash", input: { command: "rg readOnly src/" } };
+	expect(guardReadOnlyTaskBashCall(plain, "/repo", { isolated: false, sandboxAvailable: () => false })).toBeUndefined();
+	expect(plain.input?.command).toBe("rg readOnly src/");
+
+	// powershell 走同一套顺序，只是前缀变成 $env: 写法
+	const pwsh = { toolName: "powershell", input: { command: "git status" } };
+	expect(guardReadOnlyTaskBashCall(pwsh, "/repo", { isolated: true })).toBeUndefined();
+	expect(pwsh.input?.command).toBe("$env:pnpm_config_verify_deps_before_run = 'false'\ngit status");
+
+	// 空命令：既不拦也不注入
+	expect(guardReadOnlyTaskBashCall({ toolName: "bash", input: {} }, "/repo", { isolated: true })).toBeUndefined();
+});
+
+it("有 bwrap 时只读单命令走内核只读沙箱，且沙箱命令外层仍带 pnpm 环境前缀", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-readonly-sandbox-"));
+	try {
+		// 本机没有可用 bwrap（或容器不许建 user namespace）时降级路径由上一个用例覆盖
+		if (!sandboxAvailable(dir)) return;
+		const record = { toolName: "bash", input: { command: "python3 -c 'print(1)'" } };
+		// python3 不在只读白名单，能放行即证明走了沙箱
+		expect(isReadOnlyCommand("python3 -c 'print(1)'")).toBe(false);
+		expect(guardReadOnlyTaskBashCall(record, dir, { isolated: true })).toBeUndefined();
+		const rewritten = String(record.input?.command);
+		expect(rewritten.startsWith("export pnpm_config_verify_deps_before_run=false\n")).toBe(true);
+		expect(rewritten).toContain("--ro-bind");
+		expect(rewritten).toContain("python3 -c");
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
