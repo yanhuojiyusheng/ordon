@@ -16,7 +16,11 @@ function createOwnedTempFd(tmp: string, mode?: number): { path: string; fd: numb
 		return { path: tmp, fd: openSync(tmp, "wx", mode) };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		if (!lstatSync(tmp).isFile()) throw error;
+		// EEXIST → lstat 之间还有竞态窗口：占位的残留 tmp 可能恰好被并发方（崩溃残留清理、另一个 Steward
+		// 收尾、外部手工清理）删掉。用 `throwIfNoEntry: false` 读「现在还在不在」，不用「读不到就抛」：
+		// 已消失 = 占位不再属于任何一方，按残留分支安全降级到私有随机名继续写，而不是让整次原子写盘失败。
+		const occupied = lstatSync(tmp, { throwIfNoEntry: false });
+		if (occupied && !occupied.isFile()) throw error;
 		const privateTmp = `${tmp}.${randomBytes(4).toString("hex")}`;
 		return { path: privateTmp, fd: openSync(privateTmp, "wx", mode) };
 	}
