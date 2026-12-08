@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -619,9 +620,32 @@ export function bossBufferFile(paths: Pick<StewardPaths, "root">): string {
 	return join(paths.root, "boss-buffer.json");
 }
 
-/** 会话专属的 Boss 待投缓冲文件：非 reload 停机按原会话落盘，只有原会话命中时才重放（同协议，仅归属不同）。 */
+/** owner 文件名里会话标识的最大长度（字符，非字节）。 */
+const OWNER_SESSION_MAX_CHARS = 120;
+
+/** 按 `%XX` 转义边界安全截断：绝不把 `%` 与它的两个十六进制位撕开。 */
+function sliceAtEscapeBoundary(encoded: string, maxChars: number): string {
+	let end = Math.min(encoded.length, Math.max(0, maxChars));
+	const percent = encoded.lastIndexOf("%", end - 1);
+	if (percent >= 0 && end - percent < 3) end = percent;
+	return encoded.slice(0, end);
+}
+
+/**
+ * 会话专属的 Boss 待投缓冲文件：非 reload 停机按原会话落盘，只有原会话命中时才重放（同协议，仅归属不同）。
+ *
+ * 短 sessionId 保持原文件名完全兼容；编码后超过 120 字符时，先按 `%XX` 边界截断，再追加
+ * `sha256(sessionId)` 短哈希——既不会把多字节字符的转义序列截断成半个，也不会让共享前 120 字符的
+ * 不同会话碰撞到同一个 owner 文件（那会让 A 会话的待投内容被 B 会话读取重放）。
+ */
 export function bossBufferOwnerFile(paths: Pick<StewardPaths, "root">, sessionId: string): string {
-	return join(paths.root, `boss-buffer.owner-${encodeURIComponent(sessionId).slice(0, 120)}.json`);
+	const encoded = encodeURIComponent(sessionId);
+	if (encoded.length <= OWNER_SESSION_MAX_CHARS) {
+		return join(paths.root, `boss-buffer.owner-${encoded}.json`);
+	}
+	const digest = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+	const prefix = sliceAtEscapeBoundary(encoded, OWNER_SESSION_MAX_CHARS - digest.length - 1);
+	return join(paths.root, `boss-buffer.owner-${prefix}-${digest}.json`);
 }
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
