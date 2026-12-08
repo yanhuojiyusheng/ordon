@@ -354,11 +354,26 @@ function canonicalDir(dir: string): string {
 	}
 }
 
-function candidateRoots(dir: string): string[] {
+type RootSnapshot = {
+	/** 仓库 toplevel 的 canonical 路径；非 Git 仓库时 undefined。 */
+	root?: string;
+	/** cwd canonical 路径，以及与之不同的仓库 toplevel（存在时）。 */
+	roots: string[];
+};
+
+/**
+ * 一次解析出 cwd 与仓库根：`repoRoot` 是子进程，同一次查询链里只应跑一次。
+ * 不做跨调用缓存：cwd 随时可能被移动或重建，跨调用记忆会读到过期根。
+ */
+function rootSnapshot(dir: string): RootSnapshot {
 	const anchor = canonicalDir(dir);
 	const repo = repoRoot(anchor);
 	const canonRepo = repo ? canonicalDir(repo) : undefined;
-	return canonRepo && canonRepo !== anchor ? [anchor, canonRepo] : [anchor];
+	return { root: canonRepo, roots: canonRepo && canonRepo !== anchor ? [anchor, canonRepo] : [anchor] };
+}
+
+function candidateRoots(dir: string): string[] {
+	return rootSnapshot(dir).roots;
 }
 
 function candidateStateDirs(dir: string, teamName: string): string[] {
@@ -439,22 +454,34 @@ export function pruneStaleWorktreeLocks(
 	return removed;
 }
 
+/**
+ * 部门主分支的 taskId 一律由 `departmentWorktreeId` 生成、以 `dept-` 开头（普通任务恒为 `t-<时间戳>-<哈希>`）。
+ * 索引丢失后这是唯一还能确定的身份线索：没有它，部门树会被当成普通任务树，驻留、嵌套目标与下级保护一并失效。
+ */
+function looksLikeDepartmentId(taskId: string): boolean {
+	return taskId.startsWith("dept-");
+}
+
 function recordFile(path: string): string {
 	return join(dirname(dirname(path)), "worktree-index", `${basename(path)}.json`);
 }
 
 /** 从落盘索引恢复验收入口，兼容没有基线记录的旧 Git worktree。 */
 export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): WorktreeRecord[] {
-	const root = repoRoot(dir);
+	const snapshot = rootSnapshot(dir);
+	const root = snapshot.root;
 	if (!root) return [];
 	const records = new Map<string, WorktreeRecord>();
-	const states = candidateStateDirs(dir, teamName);
-	const stateRootOf = (stateDir: string): string => {
-		for (const r of candidateRoots(dir)) {
-			if (teamStateDirs(r, teamName).includes(stateDir)) return r;
+	const states: string[] = [];
+	const stateRoots = new Map<string, string>();
+	for (const r of snapshot.roots) {
+		for (const state of teamStateDirs(r, teamName)) {
+			if (stateRoots.has(state)) continue;
+			stateRoots.set(state, r);
+			states.push(state);
 		}
-		return root;
-	};
+	}
+	const stateRootOf = (stateDir: string): string => stateRoots.get(stateDir) ?? root;
 	for (const state of states) {
 		const index = join(state, "worktree-index");
 		if (!existsSync(index)) continue;
@@ -498,7 +525,16 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 		const taskId = basename(path);
 		const branchLine = parts.find((line) => line.startsWith("branch refs/heads/"));
 		const actualBranch = branchLine ? branchLine.slice("branch refs/heads/".length) : "";
-		records.set(path, { taskId, root, stateRoot: stateRootOf(matchedState), path, branch: actualBranch, base: "", createdAt: 0 });
+		records.set(path, {
+			taskId,
+			root,
+			stateRoot: stateRootOf(matchedState),
+			path,
+			branch: actualBranch,
+			base: "",
+			createdAt: 0,
+			...(looksLikeDepartmentId(taskId) ? { kind: "department" as const } : {}),
+		});
 	}
 	// 兜底扫盘：捕获未登记在 git worktree 或索引损坏遗留的孤儿目录，避免 /steward clear 永久卡死且无法处理。
 	for (const state of states) {
@@ -513,7 +549,16 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);
 			const branch = detected && isWorktreeBranch(detected, teamName) ? detected : "";
-			records.set(path, { taskId: entry, root, stateRoot, path, branch, base: "", createdAt: 0 });
+			records.set(path, {
+				taskId: entry,
+				root,
+				stateRoot,
+				path,
+				branch,
+				base: "",
+				createdAt: 0,
+				...(looksLikeDepartmentId(entry) ? { kind: "department" as const } : {}),
+			});
 		}
 	}
 	return [...records.values()];
@@ -1403,6 +1448,41 @@ export function pendingGitState(root: string): { kind: PendingState["kind"]; rea
 
 export type WorktreeMergeStrategy = "squash" | "no-ff";
 
+export interface MergeTargetPlan {
+	/** 规范化（真实路径）后的合并目标目录 */
+	targetDir: string;
+	/** 目标是否与登记根目录不同源（嵌套部门主分支） */
+	isNested: boolean;
+	/** 经策略约束后的实际生效策略 */
+	strategy: WorktreeMergeStrategy;
+}
+
+/**
+ * merge 目标与策略的唯一同源判定：实际合并、boss 工具/运行时预检、CLI 预检都必须走这里，
+ * 避免入口各自读 `parentPath` 或裸比较路径而得出不同结论（尤其是旧记录 parentPath 指向根别名）。
+ * 目标目录一律先 canonicalDir（消重复分隔符/软链接）再与 canonical root 比较。
+ */
+export function resolveMergeTarget(
+	record: WorktreeRecord,
+	options: { targetDir?: string; strategy?: WorktreeMergeStrategy } = {},
+): { ok: true; plan: MergeTargetPlan } | { ok: false; reason: string } {
+	const targetDir = options.targetDir
+		? canonicalDir(options.targetDir)
+		: record.parentPath
+			? canonicalDir(record.parentPath)
+			: canonicalDir(record.root);
+	const isNested = canonicalDir(targetDir) !== canonicalDir(record.root);
+	// 嵌套部门目标固定走三路 --no-ff 保基线；显式 squash 无法满足要求，必须在任何 git add/commit/merge
+	// 或目录清理之前就返回，避免「用户以为压平了、实际被静默改成 no-ff」且隔离目录已被快照提交。
+	if (isNested && options.strategy === "squash") {
+		return {
+			ok: false,
+			reason: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
+		};
+	}
+	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };
+}
+
 export function mergeWorktree(
 	record: WorktreeRecord,
 	options: {
@@ -1413,7 +1493,9 @@ export function mergeWorktree(
 		/**
 		 * 合并策略：
 		 * - 嵌套部门目标（`isNestedTarget === true`）固定使用 `"no-ff"` 三路合并，保护在途下属工作树与 `sync` 的公共祖先基线；
+		 *   显式传 `"squash"` 会在任何 Git/目录变更前被拒绝并保留现场，不会静默降级；
 		 * - 根主分支目标（`isNestedTarget === false`）默认使用 `"squash"` 生成 1 条干净的单亲线性提交（也可显式传 `"no-ff"`）。
+		 * 判定统一由 {@link resolveMergeTarget} 给出，与实际预检同源。
 		 */
 		strategy?: WorktreeMergeStrategy;
 		/** 可选提交信息（未传时按工作树类型与 `taskId` 自动生成）。 */
@@ -1422,6 +1504,20 @@ export function mergeWorktree(
 ): {
 	ok: boolean;
 	commit?: string;
+	/**
+	 * 本次成功合并是否真的产出了新提交：
+	 * - squash 由「有没有暂存差异/有没有真的 commit」本地判定，不依赖任何额外读 HEAD；
+	 * - no-ff 只在合并前后都读到可靠完整 OID 时才比较，否则为 `undefined`（状态未知，不影响合并与清理）；
+	 * - `false` 只说明「这次没产生提交」，不能推断该分支历史已合入目标分支。
+	 */
+	newCommit?: boolean;
+	/**
+	 * 合并成功后隔离分支相对基线仍独有的提交数（`base..HEAD`）：
+	 * - `0`：该分支历史已在基线里（正常 no-ff、已是祖先、空分支）；
+	 * - `> 0`：还有独有提交——squash 不改变分支祖先关系，所以「零提交 squash」与「真实 squash」都会大于 0；
+	 * - `undefined`：缺可信基线或查询失败（未证实，调用方按保守处理）。
+	 */
+	unmergedCommits?: number;
 	reason?: string;
 	conflicting?: string[];
 	/** 被 `.gitignore` 挡住、没进入合并提交的交付物（不阻断合并，只决定是否保留现场）。 */
@@ -1432,12 +1528,13 @@ export function mergeWorktree(
 	ignoredOk?: boolean;
 } {
 	if (!record.base) return { ok: false, reason: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。" };
-	const targetDir = options.targetDir
-		? canonicalDir(options.targetDir)
-		: record.parentPath
-			? canonicalDir(record.parentPath)
-			: record.root;
-	const isNestedTarget = canonicalDir(targetDir) !== canonicalDir(record.root);
+	const resolved = resolveMergeTarget(record, {
+		...(options.targetDir ? { targetDir: options.targetDir } : {}),
+		...(options.strategy ? { strategy: options.strategy } : {}),
+	});
+	if (!resolved.ok) return { ok: false, reason: resolved.reason };
+	const targetDir = resolved.plan.targetDir;
+	const isNestedTarget = resolved.plan.isNested;
 	const targetLabel = isNestedTarget ? "上级部门工作树" : "主目录";
 	if (!existsSync(targetDir)) {
 		return { ok: false, reason: `${targetLabel}不存在（${targetDir}），无法合并回 ${record.base}。` };
@@ -1500,7 +1597,7 @@ export function mergeWorktree(
 		committedNow = true;
 	}
 	if (currentBranch(targetDir) !== record.base) return { ok: false, reason: `${targetLabel}已切换分支，请回到 ${record.base} 再合并。` };
-	const effectiveStrategy: WorktreeMergeStrategy = isNestedTarget ? "no-ff" : (options.strategy ?? "squash");
+	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;
 	const customMsg = options.message?.trim();
 	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
 	const defaultSquashMsg =
@@ -1508,23 +1605,52 @@ export function mergeWorktree(
 			? `steward(${record.department}): 合入「${record.department}」部门成果 (${record.taskId})`
 			: `steward: ${record.taskId}`;
 	const commitMessage = customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg);
+	// squash 的真假完全由本地可见的状态（暂存差异 / commit 退出码）判定；no-ff 才需要前后对比完整 OID。
+	// 读 HEAD 只用于展示与 no-ff 的比较，读不到时绝不阻断合并，也不参与 squash 的真假判断。
+	const preOid = effectiveStrategy === "no-ff"
+		? (() => {
+				const headBefore = git(targetDir, ["rev-parse", "HEAD"]);
+				return headBefore.ok ? headBefore.stdout.trim() : undefined;
+			})()
+		: undefined;
+	// 合并后隔离分支相对基线仍独有的提交数：给调用方区分「分支本来就是空的/已合入」与「还有空提交/净零改动这类独有历史」。
+	// squash 不会让分支提交成为基线祖先，因此必须在合并之后重新查，不能复用合并前的值。
+	const unmergedCommits = (): number | undefined => countAheadCommits(record.path, record, "HEAD");
 
 	if (effectiveStrategy === "squash") {
 		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${record.branch}`]);
 		if (squashed.ok) {
-			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet"]).ok;
+			// 只看项目路径：主目录里预暂存的 `.pi/steward/*` 被 dirtyProjectFiles 排除在外，
+			// 若这里按全索引判「有没有暂存」，就会把用户没打算提交的状态文件一并卷进 squash 提交。
+			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]).ok;
 			if (!hasStaged) {
 				const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
 				if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
 					rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
 				}
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
-				return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+				return {
+					ok: true,
+					commit: sha.stdout || undefined,
+					newCommit: false,
+					unmergedCommits: unmergedCommits(),
+					ignored: ignored.files,
+					ignoredMore: ignored.more,
+					ignoredOk: ignored.ok,
+				};
 			}
-			const committed = git(targetDir, ["commit", "-m", commitMessage]);
+			const committed = git(targetDir, ["commit", "--only", "-m", commitMessage, "--", ...PROJECT_PATHS]);
 			if (committed.ok) {
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
-				return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+				return {
+					ok: true,
+					commit: sha.stdout || undefined,
+					newCommit: true,
+					unmergedCommits: unmergedCommits(),
+					ignored: ignored.files,
+					ignoredMore: ignored.more,
+					ignoredOk: ignored.ok,
+				};
 			}
 			git(targetDir, ["reset", "--merge"]);
 			return { ok: false, reason: (committed.stderr || committed.stdout || "squash commit failed").trim(), conflicting: [] };
@@ -1544,7 +1670,19 @@ export function mergeWorktree(
 	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, `refs/heads/${record.branch}`]);
 	if (merged.ok) {
 		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
-		return { ok: true, commit: sha.stdout || undefined, ignored: ignored.files, ignoredMore: ignored.more, ignoredOk: ignored.ok };
+		// 只有前后都读到完整 OID 才敢下结论；任一不可读（如仓库状态损坏）就是「状态未知」。
+		const headAfter = git(targetDir, ["rev-parse", "HEAD"]);
+		const afterOid = headAfter.ok ? headAfter.stdout.trim() : undefined;
+		const newCommit = preOid && afterOid ? afterOid !== preOid : undefined;
+		return {
+			ok: true,
+			commit: sha.stdout || undefined,
+			newCommit,
+			unmergedCommits: unmergedCommits(),
+			ignored: ignored.files,
+			ignoredMore: ignored.more,
+			ignoredOk: ignored.ok,
+		};
 	}
 	// 失败不一定是冲突：脏工作区、hook、权限、Git 配置都会让 merge 退出。
 	// 先按**实际落下的现场**判定，只有真留下 MERGE_HEAD / unmerged 条目才敢说「本次冲突」，
@@ -2010,14 +2148,9 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		return { valid: true, reason: "存在未提交改动", exists: true, dirty: true, aheadCommits: ahead };
 	}
 	if (ahead > 0) {
-		const baseRef = record.base ? `refs/heads/${record.base}` : "";
-		const squashSynced =
-			Boolean(baseRef) &&
-			git(record.root, ["show-ref", "--verify", "--quiet", baseRef]).ok &&
-			git(record.path, ["diff", "--quiet", baseRef, "HEAD", "--", ...PROJECT_PATHS]).ok;
-		if (!squashSynced) {
-			return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
-		}
+		// `countAheadCommits` 已用 `base..HEAD` 证明这段历史不在基线里：直接保留，不再额外查祖先或 diff 树内容。
+		// 空提交、先加后删的净零改动与手工 squash 都可能让树完全一致而提交从未进入基线，越查越容易“证明”错事。
+		return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
 	}
 	const ignored = ignoredArtifacts(record.path);
 	if (shouldKeepWorktree(ignored)) {

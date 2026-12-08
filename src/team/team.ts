@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
+import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
 import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
@@ -13,6 +13,40 @@ export class TeamError extends Error {
 		super(`${message} (${path})`);
 		this.name = "TeamError";
 		this.path = path;
+	}
+}
+
+/** 共享黑板路径的三态：缺失 / 可用的普通文件（含指向普通文件的旧软链）/ 异常占位。 */
+type BoardPathState = { kind: "missing" } | { kind: "file" } | { kind: "abnormal"; reason: string };
+
+/**
+ * 共享黑板路径的体检：一次 `lstat` 给出「缺失 / 有效 / 异常」三态判定。
+ *
+ * 判断依据就是初始化那条 `wx` 创建所依赖的口径，不能先 `existsSync` 再判型：两次检查之间出现坏占位
+ * （目录/悬挂链接/管道）时，`existsSync=true` 会把异常当成「已有看板」静默放过。除普通文件外一律只报不修：
+ * 删掉或覆写用户放在这个路径上的目录、链接不是初始化该做的事。
+ */
+function inspectBoardPath(file: string): BoardPathState {
+	try {
+		const entry = lstatSync(file, { throwIfNoEntry: false });
+		if (!entry) return { kind: "missing" };
+		if (entry.isSymbolicLink()) {
+			// 旧黑板可能是软链：能落到普通文件就算正常看板；悬挂/指向非普通文件的链接点名告警，不删不改。
+			const target = statSync(file, { throwIfNoEntry: false });
+			if (!target) {
+				return { kind: "abnormal", reason: "共享黑板是指向不存在目标的悬挂符号链接，不会自动删除或改写，请手工修复链接或目标文件" };
+			}
+			return target.isFile() ? { kind: "file" } : { kind: "abnormal", reason: "共享黑板的符号链接指向的不是普通文件" };
+		}
+		if (entry.isFile()) return { kind: "file" };
+		return {
+			kind: "abnormal",
+			reason: entry.isDirectory()
+				? "共享黑板路径被目录占用，不是普通文件（不会自动删除该目录）"
+				: "共享黑板路径被特殊文件（管道/设备/套接字等）占用，不是普通文件",
+		};
+	} catch (error) {
+		return { kind: "abnormal", reason: `无法检查共享黑板路径（${(error as Error).message}）` };
 	}
 }
 
@@ -46,11 +80,30 @@ export function ensureDirs(paths: StewardPaths): string[] {
 		}
 	}
 	// 共享黑板：空文件即可，boss 第一次写时再填内容。
-	if (!existsSync(boardFile(paths))) {
+	// 存在检查只是「已有看板免写」的快路径，不是正确性凭据：另一个前台完全可能在我们读到
+	// 「还不存在」之后、落盘之前就写好黑板，裸 `w` 会把它的内容清空。空文件没有半写可见问题，
+	// 所以用 `wx` 独占创建即可——后到者撞 EEXIST 直接让路，属正常重复启动，不产生告警。
+	// 判型只看一次 `lstat` 的三态结果（不再叠 `existsSync`，否则两次检查之间出现的坏占位会被漏掉）；
+	// 异常占位只报不修，异常内容 / 路径 / 原因都在告警里写清楚。
+	const board = boardFile(paths);
+	const state = inspectBoardPath(board);
+	if (state.kind === "abnormal") {
+		warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${state.reason}）`);
+	} else if (state.kind === "missing") {
 		try {
-			writeFileSync(boardFile(paths), "", "utf8");
+			writeFileSync(board, "", { flag: "wx" });
 		} catch (error) {
-			warnings.push(`共享黑板不可用：${boardFile(paths)}（受影响功能已降级：${(error as Error).message}）`);
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST") {
+				// 检查之后别人刚好占了路径：按同一判据复判——普通文件让路（正常重复启动，零告警）；
+				// 目录/悬挂链接/管道等异常占位必须报出来。
+				const raced = inspectBoardPath(board);
+				if (raced.kind === "abnormal") {
+					warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${raced.reason}）`);
+				}
+			} else {
+				warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${(error as Error).message}）`);
+			}
 		}
 	}
 	return warnings;
@@ -73,21 +126,32 @@ export function writeTempFileKeepingMode(tmp: string, target: string, data: stri
 	}
 	const mode = stats.mode & 0o777;
 	writeFileSync(tmp, data, { encoding: "utf8", mode });
-	// mode 选项会被 umask 削减：再 chmod 一次才能逐位沿用原权限。
-	// 权限位只是副产物，写盘本身已经成功：chmod 失败（权限不足等）不得把落盘整体拖成失败。
+	// mode 选项会被 umask 削减：只有临时文件实际权限还没对齐时才 chmod，正常入口不产生
+	// 无谓的 ctime/ACL mask 变动。权限位只是副产物，chmod 失败不得把落盘整体拖成失败。
 	try {
-		chmodSync(tmp, mode);
+		if ((statSync(tmp).mode & 0o777) !== mode) chmodSync(tmp, mode);
 	} catch {
 		// 降级为「沿用不了原权限」，由上层继续 rename。
 	}
 }
 
+/** 写文件：先写临时文件再 rename，避免读到半个文件；失败时不把 `*.tmp` 留在目录里。 */
+export function writeTextAtomic(path: string, data: string): void {
+	const tmp = `${path}.${process.pid}.tmp`;
+	replaceFileAtomic(tmp, path, (tmpPath) => writeTempFileKeepingMode(tmpPath, path, data));
+}
+
+/**
+ * 独占创建：目标已存在绝不覆盖（原子 `link` 的 EEXIST 判定，跨进程同时初始化也只赢一个）。
+ * 返回 true 表示本次创建成功；false 表示目标已由别人建好。
+ */
+export function writeTextAtomicIfAbsent(path: string, data: string): boolean {
+	return writeFileAtomicIfAbsent(path, (_ownedTmp, fd) => writeFileSync(fd, data, "utf8"));
+}
+
 /** 写文件：先写临时文件再 rename，避免读到半个 JSON。 */
 export function writeJsonAtomic(path: string, value: unknown): void {
-	mkdirSync(dirname(path), { recursive: true });
-	const tmp = `${path}.${process.pid}.tmp`;
-	writeTempFileKeepingMode(tmp, path, `${JSON.stringify(value, null, 2)}\n`);
-	renameSync(tmp, path);
+	writeTextAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -665,6 +729,17 @@ export function validateHireMembers(
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
 		if (clash) throw new TeamError(`codename 「${code}」已被 ${clash} 占用，换一个`, paths.team);
+		// 暂离窗口里的人不在 members 里，却随时可能被召回（还回原代号）：同代号新招会让
+		// findCodename/locate 同时命中两人、target 解析到错人。同名的重招不拦（hireMember 会
+		// 顺手摘掉这个人的旧召回条目，等于同一代次槽位换新）。
+		const recalled = liveRecalls(team).find((entry) => entry.name !== name && entry.member.codename === code);
+		if (recalled) {
+			const remainMinutes = Math.max(1, Math.ceil((recalled.deadline - Date.now()) / 60000));
+			throw new TeamError(
+				`codename 「${code}」已被暂离成员 ${recalled.name} 占用（${remainMinutes} 分钟内仍可召回），换一个或等窗口结束`,
+				paths.team,
+			);
+		}
 		names.add(name);
 		codes.set(code, name);
 	}
@@ -738,10 +813,24 @@ export function recallable(team: Team, name: string, now = Date.now()): RecallEn
 	return recallsOf(team, now).find((entry) => entry.name === name);
 }
 
+/** 仍在召回窗口内的暂离记录（只读快照：不清理过期条目，避免校验函数带写副作用）。 */
+function liveRecalls(team: Team, now = Date.now()): RecallEntry[] {
+	return (team.recalls ?? []).filter((entry) => entry.deadline > now);
+}
+
 /** 召回：把成员快照放回花名册并补回部门，然后把它从暂离表摘掉。 */
 export function restoreMember(team: Team, entry: RecallEntry): Member {
 	// 不传路径：这只是「名字已经在花名册上」的语义冲突，TeamError 的第二参可为空。
 	if (team.members[entry.name]) throw new TeamError(`member already active: ${entry.name}`, "");
+	// 召回路径也必须复核代号：新招一侧（validateHireMembers）已经拦同代号，但盘上可能留着
+	// 旧版本造出的「暂离者与在岗者同代号」花名册，直接召回会让两人共存、target 解析到错人。
+	const codenameHolder = findCodename(team, entry.member.codename);
+	if (codenameHolder && codenameHolder !== entry.name) {
+		throw new TeamError(
+			`codename 「${entry.member.codename}」已被在岗成员 ${codenameHolder} 占用，无法召回 ${entry.name}：请先暂离对方或等其离职后再召回`,
+			"",
+		);
+	}
 	const member: Member = { ...entry.member };
 	team.members[member.name] = member;
 	if (team.tombstones) delete team.tombstones[member.name];
@@ -907,44 +996,86 @@ export function teamAt(root: string): { paths: StewardPaths; team: Team } {
 	return { paths, team: loadTeam(paths) };
 }
 
-/** 读共享黑板；不存在时返回空串。 */
-export function readBoard(paths: StewardPaths): string {
+/**
+ * 读看板正文；路径被普通读取可接受的特殊文件占用时返回空串，已存在但读不出来时返回可见告警。
+ *
+ * 不能直接 `readFileSync(path)`：FIFO 上没有写端时会同步阻塞到有写端出现（看板每轮都读，能把整个回合挂死），
+ * 目录则招 EISDIR 被 catch 吞成空串。改为自己打开：POSIX 用带 `O_NONBLOCK` 的只读 open 拿 fd（FIFO 也立即返回），
+ * 再 `fstat` 实际打开的描述符判普通文件——判型与读取看的是同一个 inode，不给「检查后被换掉」留窗口；
+ * Windows 无 FIFO 且 `O_NONBLOCK` 不适用，直接普通打开。
+ *
+ * 读盘失败不能一律静默成空板：路径缺失/FIFO 占位/悬挂软链是既有占位，仍按空板处理且不告警；
+ * 但 `lstat/open/read` 遇上 EACCES/EPERM/EIO 等「已存在却读不动」的错，必须把原因和路径附回正文，
+ * 让 board 工具与状态块注入都能看见，而不是让用户以为看板是空的。
+ */
+type BoardReadResult = { text: string; warning?: string };
+
+function unreadableBoard(file: string, reason: string): BoardReadResult {
+	return { text: "", warning: `看板存在但不可读（${reason}）：${file}` };
+}
+
+function readTextIfRegularFile(file: string): BoardReadResult {
+	let fd: number | undefined;
 	try {
-		return readFileSync(boardFile(paths), "utf8");
-	} catch {
-		return "";
+		const entry = lstatSync(file, { throwIfNoEntry: false });
+		if (!entry) return { text: "" };
+		if (entry.isSymbolicLink()) {
+			// 普通文件软链照常读；悬挂软链仍静默当缺失；指向非普通文件的软链要区别于直接 FIFO 占位，必须告警。
+			const target = statSync(file, { throwIfNoEntry: false });
+			if (!target) return { text: "" };
+			if (!target.isFile()) return unreadableBoard(file, "非普通文件");
+		} else if (entry.isFIFO()) {
+			// 直接 FIFO 占位是读入口的正常空板语义（例如等待写端），不能把它升级成告警。
+			return { text: "" };
+		} else if (!entry.isFile()) {
+			return unreadableBoard(file, "非普通文件");
+		}
+		fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		if (!fstatSync(fd).isFile()) return unreadableBoard(file, "非普通文件");
+		return { text: readFileSync(fd, "utf8") };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// 判型后目标被删（含悬挂软链目标消失）仍按缺失处理；其余 IO 错误不得再伪装成空板。
+		if (code === "ENOENT") return { text: "" };
+		return unreadableBoard(file, code ?? (error as Error).message);
+	} finally {
+		if (fd !== undefined) closeSync(fd);
 	}
+}
+
+function renderBoardRead(result: BoardReadResult): string {
+	return result.warning ? result.warning : result.text;
+}
+
+/** 读共享黑板；不存在或路径被 FIFO/悬挂软链占用时返回空串。 */
+export function readBoard(paths: StewardPaths): string {
+	return renderBoardRead(readTextIfRegularFile(boardFile(paths)));
 }
 
 /** 写共享黑板（boss 用）。 */
 export function writeBoard(paths: StewardPaths, content: string): string {
-	mkdirSync(paths.root, { recursive: true });
 	const file = boardFile(paths);
 	// 同目录临时文件 + rename：注入块每轮读黑板，直接截断写会让读者拿到半个文件。
-	const tmp = `${file}.${process.pid}.tmp`;
-	writeTempFileKeepingMode(tmp, file, content);
-	renameSync(tmp, file);
+	writeTextAtomic(file, content);
 	return file;
 }
 
-/** 读部门级看板；不存在或部门名为空时返回空串。 */
-export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): string {
+/** 读部门级看板（带结构化异常告警，供解散快照/召回区分真实正文与不可读告警）。 */
+export function readDepartmentBoardResult(paths: Pick<StewardPaths, "boards">, department: string): BoardReadResult {
 	const name = department.trim();
-	if (!name) return "";
-	try {
-		return readFileSync(departmentBoardFile(paths, name), "utf8");
-	} catch {
-		return "";
-	}
+	if (!name) return { text: "" };
+	return readTextIfRegularFile(departmentBoardFile(paths, name));
+}
+
+/** 读部门级看板；不存在、部门名为空或路径被 FIFO/悬挂软链占用时返回空串。 */
+export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): string {
+	return renderBoardRead(readDepartmentBoardResult(paths, department));
 }
 
 /** 原子写入部门级看板（对应部门部长用）。 */
 export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string, content: string): string {
-	mkdirSync(paths.boards, { recursive: true });
 	const file = departmentBoardFile(paths, department);
-	const tmp = `${file}.${process.pid}.tmp`;
-	writeTempFileKeepingMode(tmp, file, content);
-	renameSync(tmp, file);
+	writeTextAtomic(file, content);
 	return file;
 }
 

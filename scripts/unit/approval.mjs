@@ -174,6 +174,66 @@ await check("审批：跨进程提交和决定在同一批次上串行", async (
 	}
 });
 
+await check("审批：无 version 的旧申请按姓名+入职时间收敛，成员字段变更不再永久 pending", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	const asked = await runtime.hire([{ name: "legacy1", codename: "阿一", role: "worker", department: "docs" }]);
+	assert(!asked.ok && runtime.pendingApproval(), "首批应先进入待审批");
+	// 模拟升级前的旧申请：没有 version，也没有 hireRequestId；成员已入册，但 codename/role/部门后来被改过。
+	const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
+	delete legacy.version;
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "legacy1", codename: "阿一", role: "worker", department: "docs" }]);
+	team.members.legacy1.codename = "阿甲";
+	team.members.legacy1.role = "reviewer";
+	team.members.legacy1.department = "quality";
+	saveTeam(paths, team);
+	writeFileSync(paths.approval, JSON.stringify(legacy, null, 2));
+	const restarted = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	assert(restarted.pendingApproval() === undefined, "旧申请应在名册+入职时间对上后收敛，不能永久 pending");
+	assert(JSON.parse(readFileSync(paths.approval, "utf8")).status === "approved", "收敛后应落盘 approved");
+	runtime.stop();
+	restarted.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("审批：旧申请对账不把同名成员在新批次重新入册误判为本批已入册", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-rehire-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	let restarted;
+	try {
+		await runtime.hire([{ name: "rehire", codename: "阿复", role: "worker", department: "docs" }]);
+		// 升级前的旧申请：没有 version；名册里同名成员是在别处（新批次）重新入册的。
+		const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
+		delete legacy.version;
+		assert(legacy.status === "pending", "前置：应先将本批落成待审批申请");
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "rehire", codename: "阿别", role: "worker", department: "quality" }]);
+		// 新代码批准时都会写批次号：入职时间已晚于本申请，但批次号是别处的。
+		team.members.rehire.hireRequestId = "hire-other-batch";
+		saveTeam(paths, team);
+		writeFileSync(paths.approval, JSON.stringify(legacy, null, 2));
+		restarted = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+		const pending = restarted.pendingApproval();
+		assert(pending !== undefined, "别处重入册的同名成员不得让旧申请自动收敛为 approved");
+		assert(pending.id === legacy.id && pending.status === "pending", `本批仍应待审批：${JSON.stringify(pending)}`);
+		assert(
+			JSON.parse(readFileSync(paths.approval, "utf8")).status === "pending",
+			"盘上旧申请不得被自动改成 approved",
+		);
+	} finally {
+		restarted?.stop();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("审批：别的实例改过审批文件，本实例读盘就能看到；缺部门的申请按直属 boss 批准", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-appr2-"));

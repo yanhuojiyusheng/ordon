@@ -11,8 +11,10 @@
  * 断言失败 = 文档与代码不一致，直接退出码 1（可接进 CI 或收尾门禁）。
  */
 
-import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 import { fileURLToPath } from "node:url";
 
@@ -239,7 +241,7 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(design.includes("pool.insert"), "DESIGN 要写清主管回执走 pool.insert（followUp 唤醒）");
 	// 并行写：隔离目录必须真的换到成员会话上（审计抓到过只改宿主 Map）。
 	const hostSrc = read("src/rack/host.ts");
-	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\)\)/.test(hostSrc), "host 要等 rack 确认 cwd 帧");
+	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\), [^)]*\)/.test(hostSrc), "host 要等 rack 确认 cwd 帧");
 	assert(/setMemberDir\(member: string, dir: string \| undefined, worktreeLock\?: string\): Promise<void>/.test(hostSrc), "setMemberDir 要返回 promise，并把 checkout 锁一并交给 rack");
 	assert(/await this\.(?:host\.)?pool\.setMemberDir\(target, isolation\.record\.path, isolation\.lockFile\)/.test(runtimeSrc), "隔离派活前要等目录换完并带上 checkout 锁");
 	assert(hostSrc.includes("worktreeLock") && read("src/rack/rack.ts").includes("cmd.worktreeLock"), "rack 要自己持着 checkout 锁，前台退出也不放开");
@@ -371,6 +373,62 @@ check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss�
 	assert(/迁移|迁成|不再/.test(`${readme}${design}`), "general 要出现在「已迁移」的语境里");
 });
 
+// 命名约束：部门是常驻编制，示例必须用职能名。旧帮助曾示范「core / eng / cache / AI Infra」，
+// 把人教成按代码目录建部；这里把「示例里的部门名」当契约钉住：取 /steward 帮助与 README 的
+// --部门/--dept 参数、dept new|move|lead|suspend 位置和 dept 详情里的引号示例，
+// 要求含中文职能词且不含技术名词/代码目录词。
+check("部门：帮助与 README 的部门名示例全是职能名（禁技术名词/代码目录）", () => {
+	const banned = [
+		"core",
+		"eng",
+		"cache",
+		"docs",
+		"src",
+		"runtime",
+		"infra",
+		"运行时",
+		"工作树",
+		"代码",
+		"仓库",
+		"缓存",
+		"文档",
+		"引擎",
+		"框架",
+		"源码",
+	];
+	const value = `("[^"]*"|'[^']*'|<[^>]*>|[^\\s"'<>[\\]]+)`;
+	const flagValue = new RegExp(`(?:--部门|--dept)[=\\s]+${value}`, "g");
+	const deptValue = new RegExp(`dept\\s+(?:new|move|lead|suspend)\\s+${value}`, "g");
+	const detailValue = /例如\s+`"([^"]+)"`/g;
+	const samples = [];
+	for (const [file, text] of [
+		["src/extension/command-help.ts", read("src/extension/command-help.ts")],
+		["README.md", readme],
+	]) {
+		for (const [index, line] of text.replace(/\\"/g, '"').split("\n").entries()) {
+			const where = `${file}:${index + 1}`;
+			for (const pattern of [flagValue, deptValue]) {
+				pattern.lastIndex = 0;
+				for (const match of line.matchAll(pattern)) samples.push({ where, name: match[1] });
+			}
+			detailValue.lastIndex = 0;
+			for (const match of line.matchAll(detailValue)) samples.push({ where, name: match[1] });
+		}
+	}
+	assert(samples.length >= 6, `部门名示例太少（${samples.length}），检查可能没覆盖到帮助/README 示例`);
+	for (const { where, name } of samples) {
+		const dept = name.replace(/^["']|[ "']$/g, "");
+		// usage 里的 <部门名> / <部门名|direct> 是占位符，不是示例名。
+		if (/<|>|\|/.test(name)) continue;
+		assert(
+			/[\u4e00-\u9fa5]/.test(dept),
+			`${where} 的部门名示例「${dept}」不是职能名：请用 研发部/质量部/前端部 这类中文职能名，禁止技术名词或代码目录`,
+		);
+		const hit = banned.find((word) => dept.toLowerCase().includes(word));
+		assert(!hit, `${where} 的部门名示例「${dept}」含技术名词/代码目录词「${hit}」，要改成职能名`);
+	}
+});
+
 // 部门模块的符号必须真实存在（防止有人把实现删了、文档还写着）。
 check("部门：department.ts 的入口函数都在", () => {
 	const src = read("src/team/department.ts");
@@ -497,7 +555,47 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const costAgents = read("src/tui/cost/AGENTS.md");
 	assert(costAgents.includes("中文代号") && costAgents.includes("6 个页签"), "src/tui/cost/AGENTS.md 要说明 6 页签与中文代号显示口径");
 	const viewDoc = read("docs/VIEW.md");
-	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("执行计划") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板、p 执行计划与 timeline.jsonl 持久化");
+	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md 要同步 h 帮助、k 任务面板、p 计划页签与 timeline.jsonl 持久化");
+});
+
+// 视图文档门禁只核对现有键位表与 README 计划入口：避免全文泛词禁用误伤
+//「派活关系 / 等待关系」等正常表述，也不把文档检查绑到生产代码的具体语法。
+check("view：任务面板四页签键位表与 README 计划入口一致", () => {
+	const viewDoc = read("docs/VIEW.md");
+	const tabs = ["任务树", "等待树", "计划", "历史树"];
+	const rows = viewDoc.split("\n").filter((line) => line.trimStart().startsWith("| `"));
+	const row = (key) => rows.find((line) => line.trimStart().startsWith(`| \`${key}\` |`));
+	const violations = [];
+	const kRow = row("k");
+	if (!kRow) violations.push("缺少 `k` 任务面板行");
+	else
+		for (let i = 0; i < tabs.length; i += 1) {
+			const cell = `\`${i + 1}\` ${tabs[i]}`;
+			if (!kRow.includes(cell)) violations.push(`k 行缺少 ${cell}`);
+		}
+	const allRow = row("1`～`4");
+	if (!allRow) violations.push("缺少 `1`～`4` 页签直达行");
+	else for (const tab of tabs) if (!allRow.includes(tab)) violations.push(`1～4 行缺少 ${tab}`);
+	const arrowsRow = row("←` / `→");
+	if (!arrowsRow) violations.push("缺少 `←` / `→` 行");
+	else {
+		if (!arrowsRow.includes("四页签")) violations.push("←/→ 行未写四页签");
+		for (const tab of tabs) if (!arrowsRow.includes(tab)) violations.push(`←/→ 行缺少 ${tab}`);
+	}
+	const pRow = row("p");
+	if (!pRow || !pRow.includes("[3] 计划")) violations.push("p 行未指向 [3] 计划");
+	if (rows.some((line) => line.trimStart().startsWith("| `空格` |")))
+		violations.push("键位表不得再列已删除的空格关系连线");
+	assert(violations.length === 0, `docs/VIEW.md 键位表与四页签契约不符：${violations.join("；")}`);
+
+	const planLines = readme
+		.split("\n")
+		.filter((line) => line.includes("/steward plan") || (line.includes("/steward view") && line.includes("`p`")));
+	assert(planLines.length > 0, "README 应保留 plan 入口说明");
+	for (const line of planLines) {
+		assert(!line.includes("[2] 执行计划") && !line.includes("「执行计划」页签"), `README 计划入口不能残留旧页签：${line}`);
+		assert(line.includes("[3] 计划"), `README 计划入口应指向 [3] 计划：${line}`);
+	}
 });
 
 // 结案表要被 README 指到，否则没人知道它在。
@@ -578,7 +676,16 @@ check("工具契约：rework_task 独立、report.kind 必填、note 统一默�
 	const managerRules = read("src/prompts/manager.md");
 	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 规则都要明确用 rework_task 返工");
 	assert(read("src/tools/boss/rework-task.ts").includes('name: "rework_task"'), "boss 侧缺少 rework_task 工具");
-	assert(read("src/tools/member/rework-task.ts").includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
+	const memberReworkDesc = read("src/tools/member/rework-task.ts");
+	assert(memberReworkDesc.includes('name: "rework_task"'), "member 侧缺少 rework_task 工具");
+	// 成员与 boss 共用 runtime.reworkTask：两侧描述必须同步声明「空闲立即 active、占用先 queued」。
+	for (const [label, src] of [
+		["boss", read("src/tools/boss/rework-task.ts")],
+		["member", memberReworkDesc],
+	]) {
+		assert(src.includes("queued") && src.includes("active"), `${label} rework_task 描述必须写明空闲 active / 占用 queued 契约`);
+	}
+	assert(read("docs/TASK-MODEL.md").includes("先落 \`queued\` 排队"), "TASK-MODEL 的 rework_task 行必须写明 queued 排队契约");
 	const reportSrc = read("src/tools/member/report.ts");
 	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker",\s*"done"\]/.test(reportSrc), "report.ts 的 kind 必须为必填 Type.Enum（不可 Type.Optional）");
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts 不允许默认回退 blocker");
@@ -644,6 +751,243 @@ check("防漂移：返工持久化、成员同步 RPC、直属门禁、空壳解
 	assert(roster.includes("dissolveEmptyDepartment("), "runtime-roster.ts 应实现 dissolveEmptyDepartment 空壳部门安全解散");
 	assert(memberCwd.includes("export const ROLE_PREAMBLES") && memberCwd.includes("export function overrideSystemPreambleSections"), "member-cwd.ts 应导出 ROLE_PREAMBLES 与 overrideSystemPreambleSections");
 	assert(worktreeSrc.includes('"--squash"') && worktreeSrc.includes("SQUASH_MSG"), "worktree.ts 应支持 --squash 合并与 SQUASH_MSG 冲突识别");
+});
+
+// 仓库地图实际写在状态根 `paths.root/map.md`（默认团队 `.pi/steward/`，命名团队 `teams/<name>/`）：
+// 写死 `.pi/steward/map.md` 会让 planner/成员在命名团队里找错文件，这里钉住口径。
+check("仓库地图：文档必须写状态根 `<paths.root>/map.md`，不得再写死 `.pi/steward/map.md`", () => {
+	const promptFiles = readdirSync(join(root, "src/prompts"), { withFileTypes: true })
+		.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+		.map((entry) => `src/prompts/${entry.name}`);
+	for (const file of ["README.md", "docs/DESIGN.md", ...promptFiles]) {
+		assert(
+			!read(file).includes("`.pi/steward/map.md`"),
+			`${file} 仍把仓库地图写死为 \`.pi/steward/map.md\`（实际在状态根 paths.root 下，命名团队在 teams/<name>/）`,
+		);
+	}
+	for (const file of ["README.md", "docs/DESIGN.md", "src/prompts/planner.md"]) {
+		assert(read(file).includes("<paths.root>/map.md"), `${file} 要写明仓库地图在状态根：<paths.root>/map.md`);
+	}
+});
+
+// 仓库级冲突标记扫描：手工解冲突时残留的 `<<<<<<< ` / `=======` / `>>>>>>> ` 能进提交，
+// 而 tsc/biome/unit 都不看这些，只有人眼 grep 能发现（此前 README.md 与 docs/DESIGN.md 就漏过）。
+// 扫描范围是**全部 Git 已跟踪文件**（含 `.github/workflows`、配置与 `scripts/unit` 夹具），
+// 不再按目录排除——真实冲突落在单测夹具里同样是坏提交。
+// 判定口径（务必如实）：列首 7 位 `<<<<<<< ` 起标记与 7 位 `>>>>>>> ` 收标记**各自独立上报**（孤立残留同样要拦）；
+// 只有 7 位 `=======` 分隔行按「块」判定——仅当已在起标记之后才报（块外的 `=======` 可能是 setext 下划线或横幅）。
+// 行内引用（正文中间出现）、8 位及以上标记串都不算冲突。
+const conflictMarkerHits = (file, text) => {
+	const hits = [];
+	let open = false;
+	for (const [index, raw] of text.split("\n").entries()) {
+		const line = raw.replace(/\r$/, "").trimEnd();
+		if (line.startsWith("<<<<<<< ")) {
+			open = true;
+			hits.push(`${file}:${index + 1}`);
+		} else if (open && line === "=".repeat(7)) {
+			// 分隔行只在块内算冲突：块外可能是 setext 下划线或横幅。
+			hits.push(`${file}:${index + 1}`);
+		} else if (line.startsWith(">>>>>>> ")) {
+			open = false;
+			hits.push(`${file}:${index + 1}`);
+		}
+	}
+	return hits;
+};
+
+// 前台进程可能带着 GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE 等变量（如 Rack 里的成员会话），
+// 不清掉的话 `git ls-files` 会去看别的仓。门禁只认 cwd 的那个仓：git 调用一律用净化后的环境。
+const GIT_ENV_KEYS = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_PREFIX",
+];
+const sanitizedGitEnv = () => {
+	const env = { ...process.env };
+	for (const key of GIT_ENV_KEYS) delete env[key];
+	return env;
+};
+
+const conflictScanTargets = (repoRoot = root) => {
+	let listed;
+	try {
+		listed = execFileSync("git", ["ls-files", "-z"], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: sanitizedGitEnv(),
+		});
+	} catch (error) {
+		throw new Error(`无法列出被跟踪文件（需在 git 仓库内运行）：${error.message}`);
+	}
+	return listed.split("\0").filter(Boolean);
+};
+
+// 读被跟踪文件的文本；非普通文件（符号链接、目录/子模块 gitlink）不跟读，二进制（含 NUL）不拆行。
+const readTrackedText = (repoRoot, file) => {
+	const abs = join(repoRoot, file);
+	let stat;
+	try {
+		stat = lstatSync(abs);
+	} catch {
+		// gitlink（子模块路径在工作树里常常根本不存在）等：没有可扫内容，跳过而不是报错。
+		return undefined;
+	}
+	if (!stat.isFile()) return undefined;
+	let buffer;
+	try {
+		buffer = readFileSync(abs);
+	} catch (error) {
+		throw new Error(`无法读取被跟踪文件 ${file}：${error.message}`);
+	}
+	if (buffer.includes(0)) return undefined;
+	return buffer.toString("utf8");
+};
+
+const scanConflictMarkers = (repoRoot = root) =>
+	conflictScanTargets(repoRoot).flatMap((file) => {
+		const text = readTrackedText(repoRoot, file);
+		return text === undefined ? [] : conflictMarkerHits(file, text);
+	});
+
+check("仓库：全部 Git 已跟踪文件不得残留未解决冲突标记（含 workflow/配置/scripts·unit，二进制安全）", () => {
+	const targets = conflictScanTargets();
+	assert(
+		["README.md", "package.json", "biome.json"].every((file) => targets.includes(file)) &&
+			targets.some((file) => file.startsWith(".github/workflows/")) &&
+			targets.some((file) => file.startsWith("scripts/unit/")),
+		`冲突标记扫描范围缺项（必须覆盖 workflow/配置/单测夹具）：${targets.length} 个文件`,
+	);
+	const hits = scanConflictMarkers();
+	assert(hits.length === 0, `发现 Git 冲突标记残留（合并未收尾）：${hits.join("、")}`);
+});
+
+// 合成 Git 仓自测：真实仓里没有冲突，所以用临时仓把「命中」「不误报」「不扫未跟踪」一次钉住。
+// 注意标记串一律用 repeat 拼接，不能在本文件里写出列首字面量（本文件自己也在扫描范围内）。
+// fixture 的 git 操作只碰临时仓的 index（init/add/update-index），不 commit：不依赖用户 hook、签名或身份配置。
+check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/unit，setext·行内·8 位·非普通文件与未跟踪不误报）", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-conflict-selftest-"));
+	try {
+		const write = (file, lines) => {
+			const abs = join(dir, file);
+			mkdirSync(dirname(abs), { recursive: true });
+			writeFileSync(abs, lines.join("\n"));
+		};
+		const git = (...args) =>
+			execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe", env: sanitizedGitEnv() });
+		const mark = (char) => char.repeat(7);
+		const block = (label) => [
+			`${mark("<")} ${label}`,
+			"冲突内容",
+			mark("="),
+			`${mark(">")} other`,
+		];
+		const conflictedFiles = [
+			".github/workflows/ci.yml",
+			"package.json",
+			"scripts/unit/fixture.mjs",
+		];
+		for (const file of conflictedFiles) write(file, block("HEAD"));
+		// 合法字面量：setext 下划线、行内引用、8 位标记串。
+		write("docs/guide.md", [
+			"标题",
+			mark("="),
+			"正文",
+			`正文 ${mark("<")} 只是引用`,
+			"=".repeat(8),
+			`${"<".repeat(8)} 更长`,
+		]);
+		// 二进制：含 NUL 字节，跳过后解析不崩、也不假报。
+		write("assets/blob.bin", ["\u0000" + mark("<") + " HEAD", "\u0000" + mark(">") + " other"]);
+		// 未跟踪：同样带冲突块，但没进索引，不在扫描范围内。
+		write("untracked.md", block("HEAD"));
+		git("init", "-q");
+		git("add", ...conflictedFiles, "docs/guide.md", "assets/blob.bin");
+		// 非普通文件：符号链接（指向仓内合法文件，跟读就会假报）与子模块 gitlink（工作树里没有实体目录）：
+		// 两者都必须在扫描时跳过而不是崩或误报。
+		const symlinkFiles = [];
+		if (process.platform !== "win32") {
+			symlinkSync("scripts/unit/fixture.mjs", join(dir, "link.md"));
+			git("add", "link.md");
+			symlinkFiles.push("link.md");
+		}
+		git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},vendor/sub`);
+
+		// 判据自测（必须如实）：起/收标记行首即报，只有 `=======` 分隔限块内。
+		assert(
+			conflictMarkerHits("<孤立起>", [`${mark("<")} HEAD`, "正文"].join("\n")).length === 1,
+			"孤立起标记（无分隔/无收）必须命中",
+		);
+		assert(
+			conflictMarkerHits("<孤立收>", ["正文", `${mark(">")} other`].join("\n")).length === 1,
+			"孤立收标记必须命中",
+		);
+		assert(
+			conflictMarkerHits("<孤立分隔>", ["标题", mark("="), "正文"].join("\n")).length === 0,
+			"块外的 `=======`（setext）不得误报",
+		);
+		assert(
+			conflictMarkerHits("<完整块>", block("HEAD").join("\n")).length === 3,
+			"完整冲突块必须给出行号 3 条（起·隔·收）",
+		);
+
+		// 前台环境变量隔离：伪造 GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE 指向真实仓，
+		// 扫描必须仍只看临时仓（否则 `git ls-files` 会把真仓 197 个文件当扫描对象）。
+		const savedEnv = {};
+		try {
+			for (const [key, value] of Object.entries({
+				GIT_DIR: join(root, ".git"),
+				GIT_WORK_TREE: root,
+				GIT_INDEX_FILE: join(root, ".git", "index"),
+			})) {
+				savedEnv[key] = process.env[key];
+				process.env[key] = value;
+			}
+			const targets = conflictScanTargets(dir);
+			assert(
+				conflictedFiles.every((file) => targets.includes(file)),
+				`自测前置：三处冲突文件必须在索引里：${targets.join(",")}`,
+			);
+			assert(!targets.includes("README.md"), `伪造 GIT_DIR 时不得扫到真实仓：${targets.join(",")}`);
+			assert(!targets.includes("untracked.md"), "未跟踪文件不得进扫描范围");
+			assert(
+				(targets.includes("vendor/sub") && (symlinkFiles.length === 0 || targets.includes("link.md"))),
+				`自测前置：非普通文件必须已进索引：${targets.join(",")}`,
+			);
+			const hits = scanConflictMarkers(dir);
+			const hitFiles = [...new Set(hits.map((hit) => hit.slice(0, hit.lastIndexOf(":"))))].sort();
+			assert(
+				JSON.stringify(hitFiles) === JSON.stringify([...conflictedFiles].sort()),
+				`自测：必须且只命中 workflow/config/unit 三处：${JSON.stringify(hitFiles)}`,
+			);
+			assert(
+				hits.length === conflictedFiles.length * 3,
+				`自测：每处冲突块要给出行号 3 条（起·隔·收）：${JSON.stringify(hits)}`,
+			);
+			assert(
+				!hits.some(
+					(hit) =>
+						hit.startsWith("docs/guide.md") ||
+						hit.startsWith("assets/") ||
+						hit.startsWith("untracked") ||
+						hit.startsWith("vendor/") ||
+						symlinkFiles.some((file) => hit.startsWith(file)),
+				),
+				`自测：setext/行内/8 位/二进制/非普通文件/未跟踪不得误报：${JSON.stringify(hits)}`,
+			);
+		} finally {
+			for (const [key, value] of Object.entries(savedEnv)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 if (verbose || failed > 0) console.log();

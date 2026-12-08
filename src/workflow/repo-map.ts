@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname, join, relative, sep } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 
@@ -320,10 +320,10 @@ export function buildRepoSkeleton(
 	return lines.join("\n");
 }
 
-/** 将全局仓库骨架写入 `.pi/steward/map.md`，失败静默降级返回 undefined。 */
-export function writeRepoSkeleton(paths: StewardPaths): string | undefined {
+/** 将全局仓库骨架写入状态根 `map.md`（默认团队 `.pi/steward/`，命名团队 `teams/<name>/`），失败静默降级返回 undefined。`root` 供嵌套部门合并后按实际合入目录刷新。 */
+export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot): string | undefined {
 	try {
-		const skeleton = buildRepoSkeleton(paths.projectRoot);
+		const skeleton = buildRepoSkeleton(root);
 		if (!skeleton) return undefined;
 		mkdirSync(paths.root, { recursive: true });
 		const body = [
@@ -336,8 +336,20 @@ export function writeRepoSkeleton(paths: StewardPaths): string | undefined {
 			"```",
 			"",
 		].join("\n");
-		writeFileSync(join(paths.root, "map.md"), body, "utf8");
-		return join(paths.root, "map.md");
+		const target = join(paths.root, "map.md");
+		const tmp = `${target}.${process.pid}.tmp`;
+		try {
+			writeFileSync(tmp, body, "utf8");
+			renameSync(tmp, target);
+		} catch (error) {
+			try {
+				unlinkSync(tmp);
+			} catch {
+				// 临时文件可能尚未创建；清理失败不改变降级语义。
+			}
+			throw error;
+		}
+		return target;
 	} catch {
 		return undefined;
 	}

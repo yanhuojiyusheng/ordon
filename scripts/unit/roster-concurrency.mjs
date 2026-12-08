@@ -987,7 +987,7 @@ await check("停活：晚到结算不写报告、不发回执、不写账本；�
 // 它是「写 `team.json.<pid>.tmp` 再 renameSync」，覆盖只读**文件**不需要它的写权限（已实测确认）。
 // 真正会被挡的是「在状态目录里建新文件」，而临时文件名是确定的
 // （`src/team/team.ts:59` `const tmp = `${path}.${process.pid}.tmp``），
-// 所以预先在该路径放一个**目录**，`writeFileSync` 就会以 EISDIR 失败：
+// 所以预先在该路径放一个**目录**，独占创建（`O_EXCL`）会先以 EEXIST 失败（旧实现是 `writeFileSync` 的 EISDIR）：
 // 只有花名册这一次提交被挡住，别的可写路径（锁库在 `.pi/steward-locks`）都不受影响。
 await check("停活：花名册落盘失败时账本零删除，成员在盘与内存都仍在岗", async () => {
 	const { StewardRuntime } = runtimeModule;
@@ -1009,7 +1009,7 @@ await check("停活：花名册落盘失败时账本零删除，成员在盘与�
 		// 花名册没落盘 = 停活整体失败，回执照旧报失败（和「已落盘但账本没清干净」是两种结局）。
 		assert(!out.ok, `花名册落盘失败时停活必须报失败，实际：${out.message}`);
 		assert(!out.message.includes("账本清理未完成"), `花名册都没落盘，不许谎称「已生效、账本没清干净」：${out.message}`);
-		assert(/EISDIR|illegal operation on a directory/.test(out.message), `回执要带上落盘失败的原错，实际：${out.message}`);
+		assert(/EEXIST|EISDIR|illegal operation on a directory/.test(out.message), `回执要带上落盘失败的原错，实际：${out.message}`);
 		// 靶心：两份账本与停活前逐字节一致（旧实现在此之前就把它们删光了）。
 		const after = ledgerBytes(paths);
 		assert(after.tasks === before.tasks, `花名册落盘失败后 tasks.json 被改写：${ledgerIds(before.tasks)} -> ${ledgerIds(after.tasks)}`);

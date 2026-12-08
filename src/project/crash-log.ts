@@ -9,7 +9,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { clipText, trimHighSurrogateTail, trimLowSurrogateHead } from "../workflow/report.ts";
+import { clipText, redactCommandSecrets, trimHighSurrogateTail, trimLowSurrogateHead } from "../workflow/report.ts";
 import { tryFileLock } from "./lock.ts";
 
 /** 单份崩溃日志上限（默认 2 MiB）；超出后轮转为 `crash.log.1`，最多保留两份。 */
@@ -72,6 +72,9 @@ export function formatErrorDetail(error: unknown): string {
  *
  * 优先匹配 JS/Node 常见异常头（如 `SyntaxError [ERR_...]: ...`、`TypeError: ...`、`Error: ...`），
  * 找不到再回退到首个非空且非纯栈帧/脱字符号的行。
+ *
+ * 出口即脱敏：headline 会被拼进崩溃 summary → `failAll(reason)` → 任务失败正文与报告 `error` 段（两个永久落盘面），
+ * stderr 里夹带的 `Authorization: Bearer …` / `api_key=…` 必须在源头就盖掉；上下文与真实错误原因逐字保留。
  */
 export function extractErrorHeadline(stderr: string): string | undefined {
 	const lines = stderr
@@ -84,7 +87,7 @@ export function extractErrorHeadline(stderr: string): string | undefined {
 	const errorPattern = /\b(SyntaxError|TypeError|ReferenceError|RangeError|URIError|EvalError|AggregateError|Error)\b(?:\s*\[[^\]]+\])?:|ERR_[A-Z0-9_]+|FATAL ERROR/i;
 	const matched = lines.find((line) => errorPattern.test(line));
 	const chosen = matched ?? lines.find((line) => !/^at\s+/.test(line) && !/^[~^]+$/.test(line) && !/^Node\.js\s+v/i.test(line)) ?? lines[0]!;
-	return clipText(chosen, MAX_HEADLINE_CHARS);
+	return clipText(redactCommandSecrets(chosen), MAX_HEADLINE_CHARS);
 }
 
 function clipDetail(text: string): string {
@@ -99,6 +102,17 @@ function clipDetail(text: string): string {
 	return `${head}\n... [省略 ${omitted} 字符] ...\n${tail}`;
 }
 
+/**
+ * 落盘前统一过 M13 脱敏（复用 `workflow/report.ts` 的规则集，不另造平行实现）。
+ *
+ * 崩溃日志是全项目唯一的「跨会话永久落盘」错诊通道：`detail` 是子进程 stderr 原文，
+ * `summary`/`error` 常带 spawn/请求失败的原因串，三者都可能夹着 `Authorization: Bearer …`、
+ * `api_key=…`、`--password …`。只遮蔽凭据值本身：错误原因与栈帧原样保留，便于定位。
+ */
+function redact(text: string): string {
+	return redactCommandSecrets(text);
+}
+
 function formatBlock(entry: CrashLogEntry): string {
 	const header = `===== ${new Date().toISOString()} [${entry.source}] pid=${process.pid} =====`;
 	const meta: string[] = [];
@@ -108,14 +122,14 @@ function formatBlock(entry: CrashLogEntry): string {
 	if (entry.exitCode !== undefined || entry.signal !== undefined) {
 		meta.push(`exit: code=${entry.exitCode ?? "null"} signal=${entry.signal ?? "null"}`);
 	}
-	meta.push(`summary: ${entry.summary}`);
+	meta.push(`summary: ${redact(entry.summary)}`);
 
 	const detailParts: string[] = [];
-	const rawDetail = entry.detail?.trim();
-	if (rawDetail) detailParts.push(rawDetail);
+	const detailText = entry.detail?.trim() ? redact(entry.detail.trim()) : "";
+	if (detailText) detailParts.push(detailText);
 	if (entry.error !== undefined) {
-		const errText = formatErrorDetail(entry.error);
-		if (errText && !rawDetail?.includes(errText)) detailParts.push(errText);
+		const errText = redact(formatErrorDetail(entry.error));
+		if (errText && !detailText.includes(errText)) detailParts.push(errText);
 	}
 
 	const lines = [header, ...meta];

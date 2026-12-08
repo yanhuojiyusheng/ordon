@@ -1,21 +1,27 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { createServer } from "node:http";
+import { pathToFileURL } from "node:url";
 import {
 	LiveContext,
 	ROLE_TOOLS,
 	StewardRuntime,
 	assert,
 	authorize,
+	buildDir,
 	check,
 	ensureDirs,
+	freshProject,
+	handoverModule,
 	hireMembers,
 	hostModule,
 	injectModule,
 	load,
 	loadTeam,
 	root,
+	waitForChildFile,
 	saveTeam,
 	skip,
 	stewardPaths,
@@ -520,6 +526,29 @@ await check("task-model/fallback：成员未调 report(done) 结束回合时自�
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/redact：失败回合的 lastReportText 落盘前必须脱敏（幂等），真实原因保留", async () => {
+	const { dir } = freshProject("tm-fail-redact");
+	buildSampleTeam(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const bearer = "ghp_abcdefghij1234567890";
+	// 失败结局的 error 从宿主侧一路流向账本：这里直接把未脱敏报错喂给执行管道，验证落盘兜底。
+	rt.pool.runTask = async () => ({ status: "failed", text: "", error: `上游 401: Authorization: Bearer ${bearer}` });
+	rt.pool.insert = async () => "";
+	try {
+		const task = await rt.createTask("w1", "调上游失败");
+		await rt.settlePending(3000);
+		const { readTaskLedger } = await load("workflow/task-store.js");
+		const row = readTaskLedger(stewardPaths(dir)).get(task.taskId);
+		const last = row?.lastReportText ?? "";
+		assert(last.includes("[REDACTED]"), `失败正文应留脱敏标记：${last}`);
+		assert(!last.includes(bearer), `失败正文不得带原文凭据：${last}`);
+		assert(last.includes("上游 401"), `真实错误原因必须保留：${last}`);
+		assert(row?.state === "pending_review", `失败终局仍应进 pending_review：${row?.state}`);
+	} finally {
+		rt.stop();
 	}
 });
 
@@ -1223,8 +1252,11 @@ await check("task-model/p1-3-multi-worktree-rework-target：同一成员多个�
 		assert(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state === "pending_review", "显式返工 t1 时 t2 应保持 pending_review");
 		await rt.settlePending(3000);
 		assert(
-			observed.length === 4 && observed[3].memberDir === wt1.path && observed[3].prompt.includes(`(task ${t1.taskId})`),
-			`显式 taskId 返工必须切入 wt1 并在消息头附带 taskId：${JSON.stringify(observed[3])}`,
+			observed.length === 4 &&
+				observed[3].memberDir === wt1.path &&
+				observed[3].prompt.includes(t1.taskId) &&
+				observed[3].prompt.includes("get_task"),
+			`显式 taskId 返工必须切入 wt1，起跑提示须带 taskId 与 get_task 指引：${JSON.stringify(observed[3])}`,
 		);
 		assert(existsSync(join(wt1.path, "round4.txt")) && !existsSync(join(wt2.path, "round4.txt")), "显式返工改动必须只落在 wt1");
 		rt.stop();
@@ -1723,7 +1755,15 @@ await check("task-model/r2-4-normal-rework-recovery：普通（非隔离）工�
 		assert(resumed === 1, `重启应恢复 1 条普通返工任务，实际 ${resumed}`);
 		await rt2.settlePending(2000);
 
-		assert(prompts.length === 1 && prompts[0].includes("请把初稿改成终稿"), `恢复返工应携带原返工指令：${JSON.stringify(prompts)}`);
+		assert(
+			prompts.length === 1 && prompts[0].includes("get_task") && !prompts[0].includes("请把初稿改成终稿"),
+			`恢复返工起跑提示必须指向最新契约、不再重贴旧指令：${JSON.stringify(prompts)}`,
+		);
+		assert(
+			rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.lastReworkText?.includes("请把初稿改成终稿") === true ||
+				readFileSync(t1.reportPath, "utf8").includes("终稿"),
+			"原返工指令必须仍在账本（[TASKS]/get_task 可读）",
+		);
 		const reportFinal = readFileSync(t1.reportPath, "utf8");
 		assert(reportFinal.includes("普通任务返工终稿正文"), `返工完成后报告应更新为终稿：\n${reportFinal}`);
 		assert(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state === "pending_review", "恢复完成后应回到 pending_review");
@@ -2754,7 +2794,7 @@ await check("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（ren
 			return { status: "done", text: "完成" };
 		};
 		rt.start();
-		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY），
+		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY/EEXIST），
 		// 而 mutateAssignedTasks 默认会吞掉这种异常并保留内存态 —— 必须靠 strict 才能 reject 到调用方。
 		const ledgerBackup = existsSync(paths.tasks) ? readFileSync(paths.tasks, "utf8") : undefined;
 		rmSync(paths.tasks, { force: true });
@@ -3088,8 +3128,9 @@ await check("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不
 });
 
 /**
- * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让 `writeFileSync` 报真 `EISDIR`。
- * （别用 chmod：`writeFileSync` + `renameSync` 会绕过权限位。）
+ * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让独占创建（`O_EXCL`）报真 `EEXIST`
+ * （旧实现的 `writeFileSync` 报 `EISDIR`）。
+ * （别用 chmod：`renameSync` 会绕过权限位。）
  */
 function injectLedgerWriteFailure(paths) {
 	const tmp = `${paths.tasks}.${process.pid}.tmp`;
@@ -3098,7 +3139,7 @@ function injectLedgerWriteFailure(paths) {
 }
 
 await check(
-	"task-model/resume-ledger-fails：真 EISDIR 时恢复不得执行、不得删快照、计数如实为 0；修好故障后重试成功且每条只跑一次",
+	"task-model/resume-ledger-fails：真写盘失败时恢复不得执行、不得删快照、计数如实为 0；修好故障后重试成功且每条只跑一次",
 	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "steward-resume-ledger-"));
 		const hold = Promise.withResolvers();
@@ -3309,7 +3350,7 @@ await check(
 			try {
 				await assertRejects(
 					() => rt.executeTask(taskId, "w1", "改 E", reportFile(paths, taskId)),
-					/EISDIR/,
+					/EEXIST|EISDIR/,
 					"账本写不进盘时 executeTask 必须 reject 真因",
 				);
 			} finally {
@@ -5184,6 +5225,8 @@ await check("task-model/rework-early-finish-metrics：首轮已记 metricStatus=
 });
 
 await check("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都指向本团队真实文件，默认与旧账本兼容", async () => {
+	const { readMemberTasksFromDisk } = await load("rack/member-tasks.js");
+	const { readTaskLedger, writeTaskLedger } = await load("workflow/task-store.js");
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-statepaths-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
@@ -5301,12 +5344,130 @@ await check("task-model/state-paths：命名团队的黑板/笔记/超长正文�
 		const shortPath = taskBodyFile(namedPaths, shortRes.taskId);
 		assert(!existsSync(shortPath), "短工单不应落盘正文文件");
 		assert(!rt.assignedTasksOf("w1").find((item) => item.taskId === shortRes.taskId)?.taskFile, "短工单账本不应有 taskFile");
+		const beforeUpdateIno = statSync(writePath).ino;
 		const updated = await rt.updateTask("boss", created.taskId, { goal: `${long}补一句` });
 		assert(updated.ok, `update_task 应成功：${JSON.stringify(updated)}`);
 		assert(readFileSync(writePath, "utf8").includes("补一句"), "更新后长正文应写回同一团队目录");
+		assert(statSync(writePath).ino !== beforeUpdateIno, "更新正文必须原子替换（换 inode），不能原地半写");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "更新成功后不得残留临时文件");
 		const updatedRec = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId);
 		assert(updatedRec?.taskFile === writePath, `更新长正文后账本应仍是本团队绝对路径，实际 ${updatedRec?.taskFile}`);
 		assert(isAbsolute(updatedRec.taskFile), `账本正文路径必须是绝对路径：${updatedRec.taskFile}`);
+
+		// 注入 rename 失败：旧正文逐字节不变，修改返回失败，且可重试；不能账本成功而文件还是旧文。
+		const atomicBody = readFileSync(writePath, "utf8");
+		const fsDefault = (await import("node:fs")).default;
+		const { syncBuiltinESMExports } = await import("node:module");
+		const originalRename = fsDefault.renameSync;
+		let injected = false;
+		fsDefault.renameSync = (from, to) => {
+			if (String(to) === writePath) {
+				injected = true;
+				throw new Error("injected taskFile rename failure");
+			}
+			return originalRename(from, to);
+		};
+		syncBuiltinESMExports();
+		let failed;
+		try {
+			failed = await rt.updateTask("boss", created.taskId, { goal: `${long}失败注入` });
+		} finally {
+			fsDefault.renameSync = originalRename;
+			syncBuiltinESMExports();
+		}
+		assert(injected && failed.ok === false, `taskFile 原子替换失败必须让 update_task 失败：${JSON.stringify(failed)}`);
+		assert(readFileSync(writePath, "utf8") === atomicBody, "原子替换失败必须保留旧正文逐字节不变");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "原子替换失败后不得残留临时文件");
+		const retried = await rt.updateTask("boss", created.taskId, { goal: `${long}重试成功` });
+		assert(retried.ok && readFileSync(writePath, "utf8").includes("重试成功"), "故障恢复后更新应可重试");
+
+		// 账本提交失败：正文与账本必须一起留在旧版本，回执不得成功；补偿仍在同一把锁内。
+		const breakLedger = () => {
+			const tmp = `${rt.paths.tasks}.${process.pid}.tmp`;
+			rmSync(tmp, { recursive: true, force: true });
+			mkdirSync(tmp, { recursive: true });
+			return () => rmSync(tmp, { recursive: true, force: true });
+		};
+		const oldBody = readFileSync(writePath, "utf8");
+		const oldText = rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.text;
+		const repairLong = breakLedger();
+		const failedLong = await rt.updateTask("boss", created.taskId, { goal: `${long}账本失败长` });
+		repairLong();
+		assert(failedLong.ok === false, `账本写失败必须让 update_task 失败：${JSON.stringify(failedLong)}`);
+		assert(readFileSync(writePath, "utf8") === oldBody, "长→长账本失败必须恢复旧正文逐字节不变");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.text === oldText, "长→长账本失败必须保留旧账本正文");
+		assert(!existsSync(`${writePath}.${process.pid}.tmp`), "长→长账本失败后不得残留正文临时文件");
+
+		// 长→短：账本失败时旧账本仍引用旧正文，文件不能被提前 unlink；成功后旧文件清理。
+		const repairShort = breakLedger();
+		const failedShort = await rt.updateTask("boss", created.taskId, { goal: "短契约" });
+		repairShort();
+		assert(failedShort.ok === false, `长→短账本写失败必须失败：${JSON.stringify(failedShort)}`);
+		assert(readFileSync(writePath, "utf8") === oldBody, "长→短账本失败必须保留旧正文文件");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.taskFile === writePath, "长→短账本失败时旧账本必须仍指向旧正文");
+		const shortOk = await rt.updateTask("boss", created.taskId, { goal: "短契约" });
+		assert(shortOk.ok, `长→短成功路径应通过：${JSON.stringify(shortOk)}`);
+		assert(!rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.taskFile, "长→短成功后账本应删除 taskFile");
+		assert(!existsSync(writePath), "长→短成功后旧正文文件应清理");
+
+		// 原本无外置正文 → 长：账本失败不得留下偷跑的正文，成功后才可见。
+		const plain = await rt.createTask("w1", "短任务");
+		const plainPath = taskBodyFile(rt.paths, plain.taskId);
+		assert(!existsSync(plainPath), "前置：短任务不应有外置正文");
+		const repairPlain = breakLedger();
+		const failedPlainLong = await rt.updateTask("boss", plain.taskId, { goal: `${long}无正文账本失败` });
+		repairPlain();
+		assert(failedPlainLong.ok === false, `无正文→长账本写失败必须失败：${JSON.stringify(failedPlainLong)}`);
+		assert(!existsSync(plainPath), "无正文→长账本失败不得留下新正文");
+		assert(rt.assignedTasksOf("w1").find((item) => item.taskId === plain.taskId)?.text === "短任务", "无正文→长账本失败必须保留短账本正文");
+		const plainLongOk = await rt.updateTask("boss", plain.taskId, { goal: `${long}无正文成功` });
+		assert(plainLongOk.ok && existsSync(plainPath), "无正文→长账本成功后正文应可见");
+
+		// 账本是权威：正文文件被留成旧/错版本时，read 指路回退 get_task，不让成员按错文件取契约。
+		const ledgerContract = rt.assignedTasksOf("w1").find((item) => item.taskId === plain.taskId)?.text;
+		writeFileSync(plainPath, "过期正文\n", "utf8");
+		assert(taskBodyHint(rt.paths, plain.taskId, ledgerContract) === undefined, "正文与账本不一致时必须撤销 read 指路");
+
+		// 直属父任务指路：前台与 rack 共用同一契约——本团队派生路径且正文与账本一致；
+		// 旧账本里跨团队的 taskFile 值一律不信。
+		const parent = await rt.createTask("w1", long, undefined, undefined, { title: "父任务指路" });
+		await rt.createTask("m_fix", "子任务", undefined, undefined, {
+			title: "子任务",
+			parentTaskId: parent.taskId,
+		});
+		const parentPath = taskBodyFile(rt.paths, parent.taskId);
+		const parentText = rt.assignedTasksOf("w1").find((item) => item.taskId === parent.taskId)?.text;
+		assert(existsSync(parentPath) && readFileSync(parentPath, "utf8") === parentText, "前置：父任务长正文应存在且与账本一致");
+		const parentState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(parentState.includes(`read ${parentPath}`), `前台父任务指路应指向本团队正文：${parentState.slice(0, 500)}`);
+		const rackParent = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(rackParent.includes(`任务文件：${parentPath}`), `rack 父任务指路应指向本团队正文：${rackParent.slice(0, 500)}`);
+
+		// 把账本 taskFile 改成默认团队的同 ID 正文（内容故意正确），再让本团队正文错配；
+		// 前台与 rack 都必须忽略旧值、且不提示错配文件。
+		const wrongParentPath = taskBodyFile(paths, parent.taskId);
+		mkdirSync(join(paths.root, "tasks"), { recursive: true });
+		writeFileSync(wrongParentPath, parentText, "utf8");
+		const parentLedger = readTaskLedger(rt.paths);
+		const parentRow = parentLedger.get(parent.taskId);
+		if (parentRow) parentRow.taskFile = wrongParentPath;
+		writeTaskLedger(rt.paths, parentLedger);
+		rt.tasks.reloadAssignedTasks(true);
+		writeFileSync(parentPath, "过期父正文\n", "utf8");
+		const mismatchState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(!mismatchState.includes(`read ${parentPath}`) && !mismatchState.includes(`read ${wrongParentPath}`),
+			`前台父正文错配时不得给任何 read 指路：${mismatchState.slice(0, 500)}`);
+		const mismatchRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(!mismatchRack.includes("任务文件："), `rack 父正文错配时不得给任务文件指路：${mismatchRack.slice(0, 500)}`);
+
+		// 恢复正常正文后，两端都只认本团队派生路径，不认账本里默认团队的旧 taskFile。
+		writeFileSync(parentPath, parentText, "utf8");
+		const restoredState = rt.memberContextOf("m_fix", false)?.state ?? "";
+		assert(restoredState.includes(`read ${parentPath}`) && !restoredState.includes(`read ${wrongParentPath}`),
+			`恢复后前台应指回本团队正文：${restoredState.slice(0, 500)}`);
+		const restoredRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
+		assert(restoredRack.includes(`任务文件：${parentPath}`) && !restoredRack.includes(wrongParentPath),
+			`恢复后 rack 应指回本团队正文：${restoredRack.slice(0, 500)}`);
 
 		// 5) 旧 `.steward/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
 		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));
@@ -5342,7 +5503,8 @@ await check("task-model/task-tree-and-title：三级任务树自动继承、显�
 	const { readTaskLedger } = await load("workflow/task-store.js");
 
 	assert(normalizeTaskTitle("  重构缓存模块  ") === "重构缓存模块", "title 应去除首尾空白");
-	assert([...normalizeTaskTitle("一二三四五六七八九十一二三四五六七八九十超长")].length === 20, "超长 title 应按码点截断至 20 字");
+	const clampedTitle = normalizeTaskTitle("一二三四五六七八九十一二三四五六七八九十超长");
+	assert([...clampedTitle].length === 20 && clampedTitle.endsWith("…"), "超长 title 应按码点截断至 20 字并以省略号标记，不能静默腰斩");
 	assert(deriveTaskTitle(undefined, "修好登录态刷新边界问题并补充完整集成回归测试").length <= 20, "缺省 title 应从 goal 自动派生 ≤20 字");
 
 	const dir = mkdtempSync(join(tmpdir(), "steward-task-tree-"));
@@ -5406,6 +5568,90 @@ await check("task-model/task-tree-and-title：三级任务树自动继承、显�
 			assert(
 				metric?.parentTaskId === l1.taskId && metric?.rootTaskId === root.taskId,
 				`metrics.jsonl 应保留父/根任务 ID：${JSON.stringify(metric)}`,
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/parent-default-ambiguity：多活跃父单必须显式指定，排队候选同样拒绝歧义且失败无副作用", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-parent-ambiguity-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		// 让父单保持 active，避免 runTask 立刻完成把第一条父单推进 pending_review。
+		rt.pool.runTask = async () => new Promise(() => {});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		try {
+			// 1) boss 入口：两条活跃根单并存时，省略 parentTaskId 必须拒绝而不是静默挂到最新一条。
+			const rootA = await rt.createTask("boss", "根目标 A");
+			const rootB = await rt.createTask("boss", "根目标 B");
+			const ledgerBeforeBoss = [...readTaskLedger(paths).keys()].sort().join("|");
+			const pendingBeforeBoss = rt.pending.size;
+			const worktreesBeforeBoss = rt.worktreeList().length;
+			let bossErr = "";
+			try {
+				await rt.createTask("w1", "歧义子单", "boss");
+			} catch (error) {
+				bossErr = error.message;
+			}
+			assert(/多个活跃父任务/.test(bossErr), `boss 多活跃根单应拒绝歧义，实际：${JSON.stringify(bossErr)}`);
+			assert(bossErr.includes(rootA.taskId) && bossErr.includes(rootB.taskId), `歧义报错应列出两个候选：${bossErr}`);
+			assert([...readTaskLedger(paths).keys()].sort().join("|") === ledgerBeforeBoss, "歧义拒绝不得写任务账本");
+			assert(rt.pending.size === pendingBeforeBoss, "歧义拒绝不得留下 pending 回合");
+			assert(rt.worktreeList().length === worktreesBeforeBoss, "歧义拒绝不得分配 worktree");
+
+			// 2) manager 入口：名下两条活跃父单并存时同样拒绝；显式指定后父链与下游结单门禁仍按指定父单生效。
+			const root = await rt.createTask("boss", "根目标 C");
+			const parentA = await rt.createTask("m_fix", "父单 A", "boss", undefined, { parentTaskId: root.taskId });
+			const parentB = await rt.createTask("m_fix", "父单 B", "boss", undefined, { parentTaskId: root.taskId });
+			const managerLedger = readTaskLedger(paths);
+			assert(
+				parentA.parentTaskId === root.taskId && parentB.parentTaskId === root.taskId &&
+					managerLedger.get(parentA.taskId)?.state === "active" && managerLedger.get(parentB.taskId)?.state === "active",
+				`应稳定构造两条活跃 manager 父单：${JSON.stringify({ parentA, parentB, stateA: managerLedger.get(parentA.taskId)?.state, stateB: managerLedger.get(parentB.taskId)?.state })}`,
+			);
+			const ledgerBeforeManager = [...readTaskLedger(paths).keys()].sort().join("|");
+			const pendingBeforeManager = rt.pending.size;
+			const worktreesBeforeManager = rt.worktreeList().length;
+			let managerErr = "";
+			try {
+				await rt.createTask("w1", "歧义子单", "m_fix");
+			} catch (error) {
+				managerErr = error.message;
+			}
+			assert(/多个活跃父任务/.test(managerErr), `manager 多活跃父单应拒绝歧义，实际：${JSON.stringify(managerErr)}`);
+			assert(managerErr.includes(parentA.taskId) && managerErr.includes(parentB.taskId), `歧义报错应列出两个候选：${managerErr}`);
+			assert([...readTaskLedger(paths).keys()].sort().join("|") === ledgerBeforeManager && rt.pending.size === pendingBeforeManager, "manager 歧义拒绝不得写账本或 pending");
+			assert(rt.worktreeList().length === worktreesBeforeManager, "manager 歧义拒绝不得分配 worktree");
+
+			const child = await rt.createTask("w1", "显式挂到父单 A", "m_fix", undefined, { parentTaskId: parentA.taskId });
+			assert(child.parentTaskId === parentA.taskId && child.rootTaskId === root.taskId, `显式父链应保持：${JSON.stringify(child)}`);
+			const blockedFinish = await rt.finishTask("boss", parentA.taskId, { outcome: "done" });
+			assert(!blockedFinish.ok && blockedFinish.message.includes(child.taskId), `指定父单仍须被未结子单卡住结单：${blockedFinish.message}`);
+
+			// 3) resolver 语义：活跃优先于排队；唯一候选自动挂载；无活跃时唯一排队回退；多个排队同样拒绝。
+			const row = (taskId, state, createdAt, target = "m_fix") => ({ taskId, target, state, createdAt, rootTaskId: taskId });
+			const lineage = (tasks, explicitParentId) => rt.tasks.resolveTaskLineage("child", "m_fix", false, explicitParentId, tasks);
+			assert(lineage(new Map()).rootTaskId === "child", "无候选时应把自身作为根单");
+			assert(lineage(new Map([["q1", row("q1", "queued", 1)]])).parentTaskId === "q1", "唯一排队父单应自动回退挂载");
+			assert(lineage(new Map([["a1", row("a1", "active", 1)], ["q1", row("q1", "queued", 2)]])).parentTaskId === "a1", "活跃父单应优先于更新的排队父单");
+			assert(lineage(new Map([["a1", row("a1", "active", 1)], ["a2", row("a2", "active", 2)]]), "a1").parentTaskId === "a1", "显式指定应越过活跃歧义按旧父链挂接");
+			await assertRejects(
+				async () => lineage(new Map([["a1", row("a1", "active", 1)], ["a2", row("a2", "active", 2)]])),
+				/多个活跃父任务/,
+				"两个活跃候选不得静默选最新（含旧父链模式）",
+			);
+			await assertRejects(
+				async () => lineage(new Map([["q1", row("q1", "queued", 1)], ["q2", row("q2", "queued", 2)]])),
+				/多个排队父任务/,
+				"没有活跃父单时多个排队候选也不得静默选最新",
 			);
 		} finally {
 			rt.stop();
@@ -5538,7 +5784,10 @@ await check("task-model/rework-task-decoupled：talk 纯净化绝不误激活单
 		assert(!rwRes.isError && rwRes.details?.status === "reworked", `rework_task 应成功打回：${JSON.stringify(rwRes)}`);
 		await rt.settlePending(3000);
 		assert(runs === 2 && observedDirs[1]?.dir === wt.path, `rework_task 必须切回原 worktree 执行：${JSON.stringify(observedDirs)}`);
-		assert(observedDirs[1]?.prompt.includes("[rework from boss]"), `返工消息头应使用 [rework from boss]：${observedDirs[1]?.prompt}`);
+		assert(
+			observedDirs[1]?.prompt.includes("get_task") && !observedDirs[1]?.prompt.includes("补齐空数组边界单测"),
+			`起跑提示必须指向最新契约、不重贴旧返工正文：${observedDirs[1]?.prompt}`,
+		);
 
 		// 3) Manager 侧工具发出 rework_task 事件帧
 		const emitted = [];
@@ -6043,6 +6292,244 @@ await check("rework_task 扩容至 1200 字并持久化 [最新返工要求] 至
 	}
 });
 
+await check("update_task 推送无确认/insert 永不完成：及时回已保存与尽力而为，唤醒指向账本，恢复后下一轮可读", async () => {
+	const { createUpdateTaskTool } = await load("tools/boss/update-task.js");
+	const { createMemberUpdateTaskTool } = await load("tools/member/update-task.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-update-delivery-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-update-delivery", deliverToBoss: () => {} });
+		const originalSync = rt.syncMemberContext;
+		// 合成一个 active 成员工单：insert 先置空，避免真的起回合。
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const task = await rt.createTask("阿岩", "初始契约", "m_fix");
+		assert(typeof task.taskId === "string", `应建立成员工单：${JSON.stringify(task)}`);
+
+		// 1) 正常成员入口：状态块推送永不回执，活动回合 insert 也永不完成；不得等 30s / 完整空闲回合。
+		rt.syncMemberContext = () => new Promise(() => {});
+		rt.pool.insert = () => new Promise(() => {});
+		const emitted = [];
+		const memberTool = createMemberUpdateTaskTool(
+			1,
+			(event) => {
+				emitted.push(event);
+				return true;
+			},
+			(request) => rt.handleMemberRpc("m_fix", request),
+		);
+		const started = Date.now();
+		const memberRes = await memberTool.execute("u-hang", { taskId: task.taskId, goal: "推送未确认后的目标" });
+		const elapsed = Date.now() - started;
+		assert(elapsed < 2000, `推送无确认+insert 永不完成时也必须及时返回，实际 ${elapsed}ms`);
+		const memberText = memberRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+		assert(
+			!memberRes.isError && memberRes.details?.status === "completed"
+				&& memberText.includes("契约已保存到任务账本")
+				&& memberText.includes("尽力而为")
+				&& memberText.includes(`get_task({ taskId: "${task.taskId}" })`)
+				&& memberText.includes("无需重复调用 update_task"),
+			`成员入口应返回已保存但同步未确认：${JSON.stringify(memberRes)}`,
+		);
+		assert(emitted.length === 0, `走同步 RPC 时不得回退单向事件：${JSON.stringify(emitted)}`);
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("推送未确认后的目标"), "账本正文必须已更新");
+
+		// 2) boss 入口同样不被挂起的 insert 拖住。
+		const bossTool = createUpdateTaskTool(() => rt);
+		const bossStarted = Date.now();
+		const bossRes = await bossTool.execute("u-boss-hang", { taskId: task.taskId, goal: "boss 入口未确认后的目标" }, undefined, undefined, { cwd: dir });
+		assert(Date.now() - bossStarted < 2000, "boss 入口也不得等待永不完成的 insert");
+		const bossText = bossRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+		assert(
+			!bossRes.isError && bossRes.details?.status === "updated" && bossRes.details?.state === "active" && bossText.includes("尽力而为") && bossText.includes("无需重复调用 update_task"),
+			`boss 入口应返回尽力而为回执并透出真实 state：${bossText}`,
+		);
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("boss 入口未确认后的目标"), "账本正文必须已更新");
+
+		// 3) 恢复：不再挂起后，下一次同步能重建出账本里的最新契约。
+		rt.syncMemberContext = originalSync;
+		rt.pool.insert = async () => "";
+		await rt.syncMemberContext("w1", true);
+		assert(rt.memberContextOf("w1").state.includes("boss 入口未确认后的目标"), "恢复后下一轮拉取应读到最新契约");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("pending_review 成员 update_task：返工拒绝/永不返回/正常及时均以已保存契约返回 updated，未确认不得硬判或诱导重试", async () => {
+	const { createMemberUpdateTaskTool } = await load("tools/member/update-task.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-update-pending-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-update-pending", deliverToBoss: () => {} });
+		// 合成 pending_review：首轮正常交卷，后续不改口。
+		rt.pool.runTask = async () => ({ status: "done", text: "首轮完成，等待验收" });
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		rt.syncMemberContext = async () => {};
+		const task = await rt.createTask("w1", "待验收的初始契约", "m_fix");
+		await rt.settlePending(2000);
+		const pendingRec = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
+		assert(pendingRec?.state === "pending_review", `前置：任务应进入 pending_review：${JSON.stringify(pendingRec)}`);
+
+		const originalRework = rt.tasks.reworkTask;
+		const runMemberUpdate = async (suffix) => {
+			const tool = createMemberUpdateTaskTool(1, () => true, (request) => rt.handleMemberRpc("m_fix", request));
+			const started = Date.now();
+			const res = await tool.execute(`u-${suffix}`, { taskId: task.taskId, goal: `${suffix} 后的新契约` });
+			return { res, elapsed: Date.now() - started };
+		};
+		const recOf = () => rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
+		const textOf = (res) => res.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+
+		// 1) reworkTask 抛错（契约/返工状态已落盘后才异常）：不得让 RPC 把整个更新报失败。
+		rt.tasks.reworkTask = async () => {
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(task.taskId);
+				if (rec) {
+					rec.state = "active";
+					rec.lastReworkText = "测试异常：同步抛错";
+					markDirty();
+				}
+			});
+			throw new Error("测试异常：同步抛错");
+		};
+		const thrown = await runMemberUpdate("异常拒绝");
+		assert(
+			!thrown.res.isError && thrown.res.details?.status === "completed" && thrown.res.details?.reactivated === undefined
+				&& textOf(thrown.res).includes("契约已保存，返工结果未确认")
+				&& textOf(thrown.res).includes(`get_task({ taskId: "${task.taskId}" })`)
+				&& !textOf(thrown.res).includes("返工已确认")
+				&& !textOf(thrown.res).includes("重试"),
+			`返工抛错应返回 updated 且只报未确认：${JSON.stringify(thrown.res)}`,
+		);
+		assert(recOf()?.state === "active", "返工抛错后账本已落盘的状态不应被回滚");
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("异常拒绝 后的新契约"), "返工抛错时账本正文必须已更新");
+		// 为后续场景恢复待验收前置（抛错模拟本身已经落盘 active）。
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(task.taskId);
+			if (rec) {
+				rec.state = "pending_review";
+				rec.lastReworkText = undefined;
+				markDirty();
+			}
+		});
+
+		// 1b) 明确拒绝（及时返回 ok:false）：账本仍 pending_review，契约已保存；不得报成更新失败。
+		rt.tasks.reworkTask = async () => ({ ok: false, status: "blocked", message: "测试拒绝：归属已改派" });
+		const rejected = await runMemberUpdate("明确拒绝");
+		assert(
+			!rejected.res.isError && rejected.res.details?.status === "completed" && rejected.res.details?.reactivated === undefined
+				&& textOf(rejected.res).includes("契约已保存到任务账本") && textOf(rejected.res).includes("返工未激活") && textOf(rejected.res).includes("测试拒绝：归属已改派")
+				&& !textOf(rejected.res).includes("返工结果未确认"),
+			`明确拒绝应返回 updated 且保留原因：${JSON.stringify(rejected.res)}`,
+		);
+		assert(recOf()?.state === "pending_review", "明确拒绝后账本仍应 pending_review");
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("明确拒绝 后的新契约"), "明确拒绝时账本正文必须已更新");
+
+		// 2) reworkTask 永不返回：边界只短等，不耗尽 RPC；不得硬判成功/失败，也不得诱导重试。
+		rt.tasks.reworkTask = () => new Promise(() => {});
+		const hung = await runMemberUpdate("未确认");
+		assert(hung.elapsed < 2500, `reworkTask 永不返回时必须短等返回，实际 ${hung.elapsed}ms`);
+		assert(
+			!hung.res.isError && hung.res.details?.status === "completed"
+				&& textOf(hung.res).includes("契约已保存，返工结果未确认")
+				&& textOf(hung.res).includes(`get_task({ taskId: "${task.taskId}" })`)
+				&& textOf(hung.res).includes("勿重复触发 rework_task")
+				&& !textOf(hung.res).includes("重试")
+				&& !textOf(hung.res).includes("返工已确认"),
+			`未确认返工应返回 updated 且不诱导重试：${JSON.stringify(hung.res)}`,
+		);
+		assert(recOf()?.state === "pending_review", "未确认时不得擅自改账本状态");
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("未确认 后的新契约"), "未确认时账本正文必须已更新");
+
+		// 3) 正常及时：真实 reworkTask 成功，回报真实状态与已确认。
+		rt.tasks.reworkTask = originalRework;
+		rt.pool.runTask = () => new Promise(() => {});
+		const timely = await runMemberUpdate("已确认");
+		const confirmedRec = recOf();
+		assert(
+			!timely.res.isError && timely.res.details?.status === "completed" && timely.res.details?.reactivated === true
+				&& (confirmedRec?.state === "active" || confirmedRec?.state === "queued")
+				&& textOf(timely.res).includes("返工已确认")
+				&& textOf(timely.res).includes(confirmedRec?.state === "queued" ? "已重新排队为 queued" : "已重激活为 active"),
+			`正常及时返工应返回真实 active/queued 与已确认：${JSON.stringify({ res: timely.res, state: confirmedRec?.state })}`,
+		);
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("已确认 后的新契约"), "正常返工时账本正文必须已更新");
+		// 3b) 确认态为 queued（成员还有回合在跑，返工接在队尾）：回执必须带「已重新排队…自动切回」后缀，不能只报状态值；active 态不得误带该后缀。
+		assert(!textOf(timely.res).includes("自动切回"), `active 起跑回执不得带排队后缀：${textOf(timely.res)}`);
+		const queuedReentry = await (async () => {
+			// 重新造待验收前置，再合成 queued 终态：只有 pending_review 入口才会走返工观察分支。
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(task.taskId);
+				if (rec) {
+					rec.state = "pending_review";
+					rec.lastReworkText = undefined;
+					markDirty();
+				}
+			});
+			rt.tasks.reworkTask = async () => {
+				// 只合成账本终态：返工已落盘为 queued，后续 reload 才能读到。
+				rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(task.taskId);
+					if (rec) {
+							rec.state = "queued";
+							rec.lastReworkText = "排队返工：修复死锁";
+							markDirty();
+						}
+				});
+				return { ok: true, taskId: task.taskId, target: "w1", codename: "阿砚", message: "排队返工已落账" };
+			};
+			return runMemberUpdate("排队");
+		})();
+		assert(
+			!queuedReentry.res.isError && queuedReentry.res.details?.status === "completed" && queuedReentry.res.details?.reactivated === true
+				&& queuedReentry.res.details?.state === "queued"
+				&& recOf()?.state === "queued"
+				&& textOf(queuedReentry.res).includes("状态：已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行")
+				&& textOf(queuedReentry.res).includes("返工已确认"),
+			`queued 确认回执必须带自动切回后缀：${JSON.stringify({ res: queuedReentry.res, state: recOf()?.state })}`,
+		);
+
+		// 4) 返工已落盘、但账本重读失败：回执必须显式标记 stateReloadFailed，不能只留一个缺席的 state 让人误读成「状态正常」。
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(task.taskId);
+			if (rec) {
+				rec.state = "pending_review";
+				rec.lastReworkText = undefined;
+				markDirty();
+			}
+		});
+		const originalReload = rt.tasks.reloadAssignedTasks.bind(rt.tasks);
+		rt.tasks.reworkTask = async () => ({ ok: true, taskId: task.taskId, target: "w1", codename: "阿岩", message: "返工已落账" });
+		let reloadCalls = 0;
+		rt.tasks.reloadAssignedTasks = () => {
+			// 直调 updateTask 的入口链会先来两次「成功」重读（host.reload + 入口 reload），只让返工后的终态重读失败。
+			if (reloadCalls++ < 2) {
+				originalReload();
+				return;
+			}
+			throw new Error("测试重读失败：账本暂时不可读");
+		};
+		try {
+			const reloadFailed = await rt.updateTask("m_fix", task.taskId, { goal: "重读失败 后的新契约" });
+			assert(
+				reloadFailed.ok && reloadFailed.stateReloadFailed === true && reloadFailed.state === undefined
+					&& reloadFailed.message.includes("账本重读失败")
+					&& reloadFailed.message.includes("当前状态未知")
+					&& !reloadFailed.message.includes("返工已确认"),
+				`重读失败必须与正常未确认可区分：${JSON.stringify(reloadFailed)}`,
+			);
+		} finally {
+			rt.tasks.reloadAssignedTasks = originalReload;
+		}
+		assert(rt.getTaskText({ taskId: task.taskId }).includes("重读失败 后的新契约"), "重读失败时账本正文仍必须已更新");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("成员管理工具同步 RPC：当轮返回真实 taskId/看板/diff/报错且零 [from steward] 唤醒，worktree init 与超阈值 hire 不死锁", async () => {
 	const { createMemberTools } = await load("tools/member/index.js");
 	const { toolsForRole } = await load("rack/rack-protocol.js");
@@ -6170,6 +6657,965 @@ await check("成员管理工具同步 RPC：当轮返回真实 taskId/看板/dif
 
 			await rt.stopAndWait();
 		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/notes-unreadable：交接笔记不可读不得阻断派活与状态块，修复文件后下一次刷新恢复笔记", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-unreadable-"));
+	try {
+		buildSampleTeam(dir);
+		const paths = stewardPaths(dir);
+		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-notes-unreadable", deliverToBoss: () => {} });
+		const started = Promise.withResolvers();
+		const hold = Promise.withResolvers();
+		runtime.pool.runTask = async () => {
+			started.resolve();
+			await hold.promise;
+			return { status: "done", text: "笔记坏了也照常完成" };
+		};
+		// 存在但读不出来的笔记（这里用目录占位模拟权限/损坏的读盘失败）：existsSync 为真、readFileSync 必抛。
+		const notePath = notesFile(paths, "w1");
+		mkdirSync(notePath, { recursive: true });
+		try {
+			const task = await runtime.createTask("w1", "笔记不可读也必须照常接活");
+			const ran = await Promise.race([
+				started.promise.then(() => true),
+				new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+			]);
+			assert(ran, `可选交接笔记读盘失败不得阻断正常派活：runTask 未被触发（task=${task.taskId}）`);
+			const ctx = runtime.memberContextOf("w1");
+			assert(ctx.state.includes(task.taskId) && ctx.state.includes("笔记不可读也必须照常接活"), "状态块 [TASKS] 必须照常生成");
+			assert(!ctx.state.includes("[NOTES]"), `笔记读失败时不应伪造笔记段：${ctx.state.slice(0, 200)}`);
+
+			hold.resolve();
+			await runtime.settlePending(3000);
+			const settled = runtime.snapshotReloadTasks().find((item) => item.taskId === task.taskId);
+			assert(!settled, `任务应正常结算退出 pending，而不是卡成失败：${JSON.stringify(settled)}`);
+
+			// 修好文件后，下一次刷新必须能恢复笔记（可选失败只影响本次读，不留粘滞状态）。
+			rmSync(notePath, { recursive: true, force: true });
+			writeFileSync(notePath, "恢复的交接笔记：继续按原计划", "utf8");
+			await runtime.syncMemberContext("w1", true);
+			const recovered = runtime.memberContextOf("w1");
+			assert(recovered.state.includes("[NOTES]") && recovered.state.includes("恢复的交接笔记"), "笔记修好后刷新应恢复 [NOTES] 段");
+		} finally {
+			hold.resolve();
+			await runtime.settlePending(1000).catch(() => {});
+			runtime.stopAndWait?.();
+			runtime.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/report-task-id：显式无效或他人工单编号不得被误接收", async () => {
+	const { createReportTool } = await load("tools/member/report.js");
+	const emitted = [];
+	const own = () => [{ taskId: "t-own-1", state: "active" }];
+	const tool = createReportTool(1, "worker", "修复部", (ev) => { emitted.push(ev); return true; }, undefined, own);
+	const replyOf = (result) => result.content?.map((c) => c.text ?? "").join("") ?? "";
+
+	// 正常入口旧码红证：显式他人工单编号曾被当成本单交卷投递（回执「已提交任务 t-other-9 验收报告」）。
+	const foreign = await tool.execute("r1", { text: "交卷", kind: "done", taskId: "t-other-9" });
+	assert(foreign.isError && emitted.length === 0, `他人工单编号必须拒绝且不投递：${JSON.stringify(foreign)}`);
+	assert(replyOf(foreign).includes("t-other-9") && replyOf(foreign).includes("t-own-1"), `拒绝反馈须点明错误编号与可汇报工单：${replyOf(foreign)}`);
+
+	const missing = await tool.execute("r2", { text: "交卷", kind: "done", taskId: "t-missing" });
+	assert(missing.isError && emitted.length === 0, `不存在编号必须拒绝：${JSON.stringify(missing)}`);
+
+	const badProgress = await tool.execute("r3", { text: "进展", kind: "progress", taskId: "t-other-9" });
+	assert(badProgress.isError && emitted.length === 0, `progress 同样不得借用他人编号投递：${JSON.stringify(badProgress)}`);
+
+	const good = await tool.execute("r4", { text: "交卷", kind: "done", taskId: "t-own-1" });
+	assert(!good.isError && emitted.length === 1 && emitted[0].taskId === "t-own-1", `本人未结单编号必须照常受理：${JSON.stringify(good)}`);
+
+	const auto = await tool.execute("r5", { text: "交卷", kind: "done" });
+	assert(!auto.isError && emitted.length === 2 && emitted[1].taskId === "t-own-1", `未指定且唯一活跃单仍自动绑定：${JSON.stringify(auto)}`);
+});
+/**
+ * 真池覆盖的模型桩：本地 openai-completions 端点 + 隔离的 agentDir（models.json/settings.json）。
+ * 不读真实 auth.json、也不看环境里有哪些 *_API_KEY：成员 rack 子进程只认这个临时目录，
+ * 因此离线或仅有无关凭据的环境不会再假红，且不引入任何外部服务依赖。
+ */
+async function withStubModelAgentDir(fn, inject = {}) {
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	let agentDir;
+	let server;
+	let envApplied = false;
+	const requests = [];
+	try {
+		agentDir = mkdtempSync(join(inject.agentDirParent ?? tmpdir(), "steward-stub-agent-"));
+		server = createServer((req, res) => {
+			// 只记次数（不读请求体，更不回显任何凭据），让真 rack 的投递闭环即可。
+			requests.push(req.url ?? "");
+			const frame = (delta, finish) =>
+				`data: ${JSON.stringify({
+					id: "rpc-dedupe-stub",
+					object: "chat.completion.chunk",
+					model: "rpc-dedupe-stub",
+					choices: [{ index: 0, delta, finish_reason: finish }],
+				})}\n\n`;
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			res.end(frame({ role: "assistant", content: "桩已收到" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+		});
+		await new Promise((resolve, reject) => {
+			// 监听失败要保留原始错误并让 finally 清理目录；成功后立即摘掉这个一次性监听，
+			// 不把它变成 server 上常驻的 error 处理器。
+			const onListenError = (error) => {
+				server.off("error", onListenError);
+				reject(error);
+			};
+			server.once("error", onListenError);
+			server.listen(inject.listenPort ?? 0, "127.0.0.1", () => {
+				server.off("error", onListenError);
+				resolve();
+			});
+		});
+		// 可确定的写失败注入（仅测试传入）：在对应写之前抛，验证两处失败都走同一清理路径。
+		if (inject.failWrite === "models") throw new Error("injected stub write failure: models");
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					stub: {
+						baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+						api: "openai-completions",
+						apiKey: "test",
+						models: [{ id: "rpc-dedupe-stub" }],
+					},
+				},
+			}),
+		);
+		if (inject.failWrite === "settings") throw new Error("injected stub write failure: settings");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "rpc-dedupe-stub" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		envApplied = true;
+		return await fn(agentDir, requests);
+	} finally {
+		if (envApplied) {
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		}
+		if (server) {
+			server.closeAllConnections?.();
+			// listen 失败时 server 还没打开，close 的回调会带 ERR_SERVER_NOT_RUNNING；
+			// 用回调形式等它走完，绝不让清理本身抛出而盖住原始失败。
+			await new Promise((resolve) => server.close(() => resolve()));
+		}
+		if (agentDir) rmSync(agentDir, { recursive: true, force: true });
+	}
+}
+
+// 资源取得失败也必须退出干净：监听失败、models/settings 两处写失败都要保留原错、
+// 关掉已经打开的 server、删掉临时目录并还原环境；这里用可确定的注入覆盖三条路径。
+await check("task-model/模型桩资源失败：listen 与两处写入失败均退出、无残留、环境还原", async () => {
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	// 本用例独占父目录：只检查自己创建的临时目录，异进程并行的同名前缀不会造成假红/掩盖泄漏。
+	const parentDir = mkdtempSync(join(tmpdir(), "steward-stub-resource-"));
+	const blocker = createServer(() => {});
+	await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+	const occupiedPort = blocker.address().port;
+	const failureOf = async (inject) => {
+		try {
+			await withStubModelAgentDir(async () => {}, { agentDirParent: parentDir, ...inject });
+			return null;
+		} catch (error) {
+			return error;
+		}
+	};
+	try {
+		const listenError = await failureOf({ listenPort: occupiedPort });
+		const modelsError = await failureOf({ failWrite: "models" });
+		const settingsError = await failureOf({ failWrite: "settings" });
+		assert(listenError?.code === "EADDRINUSE", `监听失败必须保留原错：${listenError?.message}`);
+		assert(modelsError?.message.includes("injected stub write failure: models"), `models.json 写失败必须保留原错：${modelsError?.message}`);
+		assert(
+			settingsError?.message.includes("injected stub write failure: settings"),
+			`settings.json 写失败必须保留原错：${settingsError?.message}`,
+		);
+	} finally {
+		await new Promise((resolve) => blocker.close(resolve));
+	}
+	assert(readdirSync(parentDir).length === 0, `失败路径不得在独占父目录里残留临时 agentDir：${readdirSync(parentDir).join(",")}`);
+	assert(process.env.PI_CODING_AGENT_DIR === saved, `失败路径必须还原 PI_CODING_AGENT_DIR：${process.env.PI_CODING_AGENT_DIR}`);
+	rmSync(parentDir, { recursive: true, force: true });
+});
+
+// 超时重试重复投递：rack 成员 RPC 的同一操作在重投后只能落盘/投递一次。三层共用同一入口
+// `handleMemberRpc`：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次；
+// 第一次完成后再来的同形调用是真新请求，必须照常执行。
+await check("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模型凭据）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-"));
+	const gate = Promise.withResolvers();
+	let gateOpen = false;
+	let runtime;
+	try {
+		buildSampleTeam(dir);
+		runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} });
+		const inserted = [];
+		// 只验证 RPC 去重层：用假 insert 卡住投递即可，不 spawn 真成员会话。
+		// 旧码把真池塞进这个顶层块，无模型凭据时整域中止且不打印汇总。
+		runtime.pool.insert = (...args) => {
+			inserted.push(args);
+			return gateOpen ? Promise.resolve("") : gate.promise.then(() => "");
+		};
+		const notePath = notesFile(runtime.paths, "w1");
+		const flush = async () => {
+			for (let i = 0; i < 8; i += 1) await Promise.resolve();
+		};
+
+		// A) 同 requestId 的重复 note：第二次必须回放第一次回执，笔记只追加一次（不重复落盘）。
+		const notePayload = { kind: "note", requestId: "note-dup-1", target: "w1", text: "同号重复笔记只能落一次" };
+		const noteFirst = await runtime.handleMemberRpc("m_fix", notePayload);
+		assert(noteFirst.ok, `首条 note 应成功：${noteFirst.text}`);
+		const noteSecond = await runtime.handleMemberRpc("m_fix", { ...notePayload });
+		assert(noteSecond.ok && noteSecond.text === noteFirst.text, `同 requestId 应回放首条回执：${noteSecond.text}`);
+		const noteBody = readFileSync(notePath, "utf8");
+		assert(noteBody.split("同号重复笔记只能落一次").length - 1 === 1, `同 requestId 重投不得重复落盘：${noteBody}`);
+
+		// B) 换号同形 talk：第一次仍挂在投递闸门上时第二路到达，两路都必须拿到同一份成功回执，成员只收到一次。
+		const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
+		const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
+		await flush();
+		const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
+		await flush();
+		assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
+		gateOpen = true;
+		gate.resolve();
+		const [first, second] = await Promise.all([talkFirst, talkSecond]);
+		assert(first.ok && second.ok, `两路都应以成功回执放行：${first.text} / ${second.text}`);
+		assert(second.text === first.text, `在途合并应回放同一回执：${first.text} / ${second.text}`);
+		assert(inserted.length === 1, `同形在途重试只能投递一次：${inserted.length}`);
+
+		// C) 第一次完成之后再来的同形请求是真新请求：必须照常执行，不能被缓存吞掉。
+		const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
+		assert(talkThird.ok, `完成后同形新请求应正常执行：${talkThird.text}`);
+		assert(inserted.length === 2, `完成后同形新请求必须再次投递：${inserted.length}`);
+		assert(String(inserted[1][1]).includes("换号重试只投递一次"), `第二次投递应带原始文本：${String(inserted[1][1])}`);
+
+		// D) 不同代次/失效成员仍走原有校验，不能被去重缓存绕过。
+		const liveGen = runtime.reload().members.m_fix.generation ?? 1;
+		const stale = await runtime.handleMemberRpc("m_fix", { ...notePayload, generation: liveGen + 99 });
+		assert(!stale.ok && stale.text.includes("代次"), `代次不符必须拒绝：${stale.text}`);
+	} finally {
+		gateOpen = true;
+		gate.resolve();
+		await runtime?.stopAndWait?.();
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 真池覆盖：成员 rack 走本地模型桩（隔离 agentDir），不依赖本机真实凭据，也不因无关 *_API_KEY 假红。
+await check("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（本地模型桩）", async () => {
+	await withStubModelAgentDir(async (_agentDir, requests) => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
+		const gate = Promise.withResolvers();
+		let gateOpen = false;
+		let runtime;
+		try {
+			buildSampleTeam(dir);
+			runtime = new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} });
+			const inserted = [];
+			const realInsert = runtime.pool.insert.bind(runtime.pool);
+			runtime.pool.insert = (...args) => {
+				inserted.push(args);
+				return gateOpen ? realInsert(...args) : gate.promise.then(() => realInsert(...args));
+			};
+			const flush = async () => {
+				for (let i = 0; i < 8; i += 1) await Promise.resolve();
+			};
+
+			const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
+			const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" });
+			await flush();
+			const talkSecond = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-2" });
+			await flush();
+			assert(inserted.length === 1, `在途同形重试不得提前重复投递：${inserted.length}`);
+			gateOpen = true;
+			gate.resolve();
+			const [first, second] = await Promise.all([talkFirst, talkSecond]);
+			assert(first.ok && second.ok, `真池两路都应以成功回执放行：${first.text} / ${second.text}`);
+			assert(second.text === first.text, `真池在途合并应回放同一回执：${first.text} / ${second.text}`);
+			assert(inserted.length === 1, `真池同形在途重试只能投递一次：${inserted.length}`);
+
+			const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" });
+			assert(talkThird.ok, `真池完成后同形新请求应正常执行：${talkThird.text}`);
+			assert(inserted.length === 2, `真池完成后同形新请求必须再次投递：${inserted.length}`);
+			assert(String(inserted[1][1]).includes("换号重试只投递一次"), `真池第二次投递应带原始文本：${String(inserted[1][1])}`);
+			// 桩必须真收到模型请求，才证明覆盖走的是完整 rack 会话，而不是被内层短路。
+			// insert 只保证消息进了 rack 队列，模型回合异步启动，因此有界等一小会再断言。
+			const waitStartedAt = Date.now();
+			while (requests.length === 0 && Date.now() - waitStartedAt < 15_000) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			assert(requests.length > 0, `本地模型桩必须收到真实模型请求：${requests.length}`);
+		} finally {
+			gateOpen = true;
+			gate.resolve();
+			await runtime?.stopAndWait?.();
+			runtime?.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+await check("task-model/delegate-empty-hire：空 hire 数组不得静默退回建单", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-empty-hire-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-empty-hire", deliverToBoss: () => {} });
+		const replies = [];
+		rt.pool.insert = async (_name, message) => {
+			replies.push(String(message?.text ?? message ?? ""));
+			return "";
+		};
+		const before = rt.assignedTasksOf("w1").length;
+
+		// 旧码红证：hire 空数组 + target + task 沿 `event.hire?.length` 判空落到建单分支，静默建单。
+		const rpcReply = await rt.handleMemberRpc("m_fix", {
+			kind: "delegate",
+			requestId: "hire-empty-rpc",
+			generation: 1,
+			hire: [],
+			target: "w1",
+			task: "顺带修一处",
+		});
+		assert(!rpcReply.ok && rpcReply.text.includes("hire"), `空 hire 的成员 RPC 必须拒绝并点明 hire：${JSON.stringify(rpcReply)}`);
+		assert(rt.assignedTasksOf("w1").length === before, `空 hire 不得静默建单：${before} -> ${rt.assignedTasksOf("w1").length}`);
+
+		await rt.handleDelegate({ name: "m_fix", generation: 1 }, {
+			kind: "delegate",
+			requestId: "hire-empty-event",
+			hire: [],
+			target: "w1",
+			task: "顺带修一处",
+		});
+		assert(rt.assignedTasksOf("w1").length === before, `单向 delegate 空 hire 同样不得建单：${before} -> ${rt.assignedTasksOf("w1").length}`);
+		assert(replies.some((text) => text.includes("hire")), `单向 delegate 空 hire 应回可读拒绝：${JSON.stringify(replies)}`);
+		await rt.stopAndWait();
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/project-lock-unwritable：锁目录不可写时报可读错误", async () => {
+	const { ProjectBusyError, acquireProjectLock } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lock-ro-"));
+	try {
+		// a) 目录已存在但不可写：DatabaseSync 打开失败（旧码抛原始 SQLite 文本）。
+		const locks = join(dir, "locks");
+		mkdirSync(locks, { recursive: true });
+		chmodSync(locks, 0o555);
+		let sqliteError;
+		try {
+			acquireProjectLock(join(locks, "state.sqlite"), "exclusive");
+		} catch (error) {
+			sqliteError = error;
+		} finally {
+			chmodSync(locks, 0o755);
+		}
+		assert(sqliteError instanceof Error, "不可写锁目录必须抛错而不是静默放行");
+		assert(!sqliteError.message.includes("unable to open database file"), `不得向用户抛原始 SQLite 文本：${sqliteError.message}`);
+		assert(sqliteError.message.includes("锁文件") && sqliteError.message.includes("权限"), `应说明锁目录不可写或无权限：${sqliteError.message}`);
+		assert(!(sqliteError instanceof ProjectBusyError), `权限问题不得误报为进程占用：${sqliteError.message}`);
+
+		// b) 目录都建不出来（父目录不可写）：mkdirSync 的 EACCES 同样必须转可读错误。
+		const readonlyParent = join(dir, "readonly-parent");
+		mkdirSync(readonlyParent, { recursive: true });
+		chmodSync(readonlyParent, 0o555);
+		let mkdirError;
+		try {
+			acquireProjectLock(join(readonlyParent, "locks", "state.sqlite"), "exclusive");
+		} catch (error) {
+			mkdirError = error;
+		} finally {
+			chmodSync(readonlyParent, 0o755);
+		}
+		assert(mkdirError instanceof Error, "无法创建锁目录时必须抛错");
+		assert(mkdirError.message.includes("锁文件") && mkdirError.message.includes("权限"), `mkdir 失败同样应给可读错误：${mkdirError.message}`);
+		assert(!mkdirError.message.includes("unable to open database file"), `mkdir 失败不得混入 SQLite 文本：${mkdirError.message}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 缺陷③：卡死提醒的「可投递性（部长在岗）」检查必须先于 emit，且 insert 抛错不得再往交接簿
+// 补一份同文（`insert` 已落地却抛错时，旧实现 `.catch(() => queueHandover(...))` 会让同一条回执
+// 在补任/重启回放时被投第二次）。
+await check("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后抛错不再补落交接（重启不二次投递）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tm-stuck-route-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const vizEvents = [];
+		const warnings = [];
+		const landed = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			sessionId: "stuck-route",
+			deliverToBoss: () => {},
+			onViz: (ev) => vizEvents.push({ summary: ev.summary, landedAtEmit: landed.length }),
+			onWarning: (msg) => warnings.push(msg),
+		});
+		runtime.pool.insert = async () => "";
+		runtime.start();
+		const task = await runtime.createTask("w1", "修一处缓存，卡住要告警", "m_fix");
+		// 模拟「会话已落地但管道先断」：insert 先记录再抛错 —— 这正是旧实现重复投递的前提。
+		runtime.pool.insert = async (name, text) => {
+			landed.push({ name, text });
+			throw new Error("rack pipe broken after land");
+		};
+		runtime.tracker.begin("w1", task.taskId);
+		const stuck = runtime.tracker.tick(Date.now() + 10_000_000);
+		assert(stuck.length === 1 && stuck[0]?.name === "w1", `应判 w1 卡死：${JSON.stringify(stuck)}`);
+		for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+		const stuckViz = vizEvents.filter((ev) => String(ev.summary).includes("可能卡住了"));
+		const handover = handoverModule.readHandover(paths, "修复部");
+		assert(stuckViz.length === 1, `卡死告警应只 emit 一次：${JSON.stringify(stuckViz)}`);
+		assert(
+			stuckViz[0].landedAtEmit === 1,
+			`emit 必须发生在投递之后（旧码先 emit 再投递，此时本地落地数=0；同期交接簿已多 ${handover.length} 条同文）：${stuckViz[0].landedAtEmit}`,
+		);
+		assert(landed.length === 1 && landed[0].name === "m_fix", `告警应投给在岗部长一次：${JSON.stringify(landed)}`);
+		assert(
+			warnings.some((m) => m.includes("未确认送达 m_fix") && m.includes(task.taskId)),
+			`投递抛错必须留一条指名收件人与工单的可诊断告警：${JSON.stringify(warnings)}`,
+		);
+		assert(
+			handover.length === 0,
+			`insert 抛错不得再补落一条同文交接（旧码在此会多 1 条，重启即二次投递）：${JSON.stringify(handover)}`,
+		);
+		runtime.stopAndWait?.();
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/**
+ * 建一个「report(done) 已登记、回合还没收尾」的现场：runTask 卡在闸门上，成员交卷后
+ * 记账桶在 `reported` 里，而 `settleDeliveredReport` 永远不会先跑（只有放闸才会跑，
+ * 且那时账本已被停活清掉、只能早退）。用来钉死 fire/stop 不得把这一轮用量静默丢掉。
+ */
+async function makeReportedDoneHold(tag) {
+	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	const { paths } = buildSampleTeam(dir);
+	const rt = new StewardRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {}, onWarning: () => {} });
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	let usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	let cost = 0;
+	rt.pool.abort = async () => {};
+	rt.pool.setContext = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	rt.usageOf = () => ({ usage: { ...usage }, cost });
+	rt.pool.runTask = async () => {
+		// 本轮真实用量：只有交卷后才可能有增量，停活前的桶里必须已经记着它。
+		usage = { input: 900, output: 300, cacheRead: 2100, cacheWrite: 0, total: 3300 };
+		cost = 0.042;
+		entered.resolve();
+		await release.promise;
+		return { status: "failed", text: "", error: "cancelled" };
+	};
+	const task = await rt.createTask("w1", "完工后不结单就被停活的工单");
+	await entered.promise;
+	rt.delivery.deliverReport(loadTeam(paths).members.w1, {
+		kind: "report",
+		generation: 1,
+		reportKind: "done",
+		taskId: task.taskId,
+		text: "已完工，等待验收",
+	});
+	assert(rt.assignedTasks.get(task.taskId)?.reportedDone === true, "前置：report(done) 必须已登记到账本");
+	return {
+		dir,
+		paths,
+		rt,
+		taskId: task.taskId,
+		async dispose() {
+			release.resolve();
+			await rt.settlePending(500).catch(() => {});
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		},
+	};
+}
+
+function assertDoneMetric(runtime, taskId, label) {
+	const metrics = runtime.taskMetrics();
+	const metric = metrics.find((rec) => rec.taskId === taskId);
+	assert(metric, `${label}：report(done) 已登记的那一轮用量不得因停活丢 metrics（${JSON.stringify(metrics)}）`);
+	assert(metric.status === "done", `${label}：已交卷轮必须按 done 落指标，实际 ${metric.status}`);
+	assert(metric.usage.total === 3300 && Math.abs(metric.cost - 0.042) < 1e-9, `${label}：用量与费用必须原样记入，实际 ${JSON.stringify(metric)}`);
+}
+
+await check("task-model/stop-keeps-reported-usage：report(done) 登记后未结单就被 stop，该轮用量必须落 metrics", async () => {
+	const { rt, taskId, dispose } = await makeReportedDoneHold("stop-reported-usage");
+	try {
+		const stop = await rt.stopWork("w1");
+		assert(stop.ok, `stop 应成功：${stop.message}`);
+		assert(!rt.assignedTasks.has(taskId), "前置：stop 必须清掉这条已登记但未结单的工单");
+		assertDoneMetric(rt, taskId, "stop");
+		} finally {
+		await dispose();
+	}
+});
+
+await check("task-model/fire-keeps-reported-usage：report(done) 登记后未结单就被 fire，该轮用量必须落 metrics", async () => {
+	const { rt, taskId, dispose } = await makeReportedDoneHold("fire-reported-usage");
+	try {
+		const fired = await rt.fire(["w1"], "boss");
+		assert(fired.ok, `fire 应成功：${fired.message}`);
+		assert(!rt.assignedTasks.has(taskId), "前置：fire 必须清掉这条已登记但未结单的工单");
+		assertDoneMetric(rt, taskId, "fire");
+	} finally {
+		await dispose();
+	}
+});
+
+await check("journal：两个前台进程并发 updateTasks 追加不同工单，一条都不能丢（读改写都在同一把锁内）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-journal-concurrent-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const children = ["a", "b"].map((prefix) =>
+		spawn(process.execPath, [
+			"--input-type=module",
+			"-e",
+			`
+		const [journalModule, pathsModule, cwd, prefix, count] = process.argv.slice(1);
+		const { updateTasks } = await import(journalModule);
+		const { stewardPaths } = await import(pathsModule);
+		const paths = stewardPaths(cwd);
+		for (let i = 0; i < Number(count); i += 1) {
+			updateTasks(paths, (tasks) => [...tasks, {
+					taskId: prefix + "-" + i,
+				target: "w1",
+				text: prefix + " " + i,
+				sessionId: "sess-" + prefix,
+				sender: "阿岩",
+				generation: 1,
+				acceptedAt: 1000 + i,
+			}]);
+		}
+		`,
+			pathToFileURL(join(buildDir, "workflow/task-journal.js")).href,
+			pathToFileURL(join(buildDir, "project/paths.js")).href,
+			dir,
+			prefix,
+			"8",
+		], { stdio: ["ignore", "ignore", "inherit"] },
+		),
+	);
+	try {
+		const exits = children.map((child) => new Promise((resolve) => child.once("exit", (code) => resolve(code))));
+		const codes = await Promise.all(exits);
+		assert(codes.every((code) => code === 0), `并发追加子进程必须全部成功：${JSON.stringify(codes)}`);
+		const { readTaskLedger } = await load("workflow/task-store.js");
+		const ledger = readTaskLedger(paths);
+		const ids = new Set([...ledger.keys()]);
+		const expected = ["a", "b"].flatMap((prefix) => Array.from({ length: 8 }, (_, i) => `${prefix}-${i}`));
+		const missing = expected.filter((id) => !ids.has(id));
+		assert(missing.length === 0, `并发读改写丢了 ${missing.length} 条工单（旧快照覆盖写）：${JSON.stringify(missing)}`);
+		assert(ledger.size === expected.length, `账本条数应为 ${expected.length}，实际 ${ledger.size}`);
+		assert(!readdirSync(dirname(paths.tasks)).some((name) => name.endsWith(".tmp")), "成功落盘不得残留半写 tmp");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("journal：落盘 rename 前被 SIGKILL，账本保持上一版可读、锁不粘死、重放幂等", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-journal-crash-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const { updateTasks } = await load("workflow/task-journal.js");
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	try {
+		updateTasks(paths, (tasks) => [...tasks, {
+			...{
+				taskId: "pre-1",
+				target: "w1",
+				text: "pre",
+				sessionId: "sess-pre",
+				sender: "阿岩",
+				generation: 1,
+				acceptedAt: 1000,
+			},
+		}]);
+		const before = readFileSync(paths.tasks, "utf8");
+		const ready = join(dir, "crash-ready");
+		const release = join(dir, "crash-release");
+		const child = spawn(process.execPath, [
+			"--input-type=module",
+			"-e",
+			`
+		import fs from "node:fs";
+		import { basename } from "node:path";
+		import { syncBuiltinESMExports } from "node:module";
+		const [journalModule, pathsModule, cwd, ready, release] = process.argv.slice(1);
+		let armed = true;
+		const rename = fs.renameSync;
+		fs.renameSync = (source, target) => {
+			if (armed && basename(target) === "tasks.json") {
+				armed = false;
+				fs.writeFileSync(ready, "ready");
+				const pause = new Int32Array(new SharedArrayBuffer(4));
+				const deadline = Date.now() + 15_000;
+				while (!fs.existsSync(release) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 10);
+				if (!fs.existsSync(release)) throw new Error("crash 探针等待超时");
+			}
+			rename(source, target);
+		};
+		syncBuiltinESMExports();
+		const { updateTasks } = await import(journalModule);
+		const { stewardPaths } = await import(pathsModule);
+		updateTasks(stewardPaths(cwd), (tasks) => [...tasks, {
+			taskId: "crash-row",
+			target: "w1",
+			text: "crash",
+			sessionId: "sess-crash",
+			sender: "阿岩",
+			generation: 1,
+			acceptedAt: 1001,
+		}]);
+		`,
+			pathToFileURL(join(buildDir, "workflow/task-journal.js")).href,
+			pathToFileURL(join(buildDir, "project/paths.js")).href,
+			dir,
+			ready,
+			release,
+		], { stdio: ["ignore", "ignore", "inherit"] });
+		const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve(signal ?? code)));
+		await waitForChildFile(ready, child);
+		// 在 rename 落地前杀掉进程：模拟崩溃在「已写 tmp、未发布」这一刻。
+		child.kill("SIGKILL");
+		assert(await exited === "SIGKILL", "崩溃探针应被 SIGKILL 终止");
+		assert(readFileSync(paths.tasks, "utf8") === before, "崩溃不得改变已提交的账本字节");
+		const ledger = readTaskLedger(paths);
+		assert(ledger.has("pre-1") && ledger.size === 1, `崩溃后账本应保持上一版可读（pre-1 单条），实际 ${[...ledger.keys()]}`);
+		assert(!ledger.has("crash-row"), "未发布的写入不得出现在账本里");
+		// 崩溃后锁必须已释放（sqlite 句柄随进程退出关闭），且回放同一份快照幂等。
+		const replay = () => updateTasks(paths, (tasks) => tasks.map((task) => ({ ...task })));
+		replay();
+		const once = readFileSync(paths.tasks, "utf8");
+		replay();
+		assert(readFileSync(paths.tasks, "utf8") === once, "journal 重放必须幂等（两次回放字节一致）");
+		assert(readTaskLedger(paths).size === 1, "重放不得凭空长出工单");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("journal：updateTasks 透传 legacyUnverified（无凭据孤儿不盖章、旧包不删，与 TaskStore 同口径）", async () => {
+	const { readTaskLedgerState } = await load("workflow/task-store.js");
+	const { updateTasks } = await load("workflow/task-journal.js");
+	const { TaskStore } = await load("workflow/task-store.js");
+	// 混合旧包 fixture：v2 账本已存在（哪怕只有一条）+ 旧包里的孤儿行（没在 v2、结单历史也认不出）。
+	// 这种行的迁移证据只能靠“不是无凭据”来证明，任何一次写盘都不许把它当已迁移。
+	const makeFixture = (label) => {
+		const dir = mkdtempSync(join(tmpdir(), `steward-journal-unverified-${label}-`));
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		writeFileSync(paths.tasks, `${JSON.stringify({
+			version: 2,
+			tasks: [{ taskId: "live-1", target: "w1", text: "live", state: "active", assigner: "boss", createdAt: 1000 }],
+		}, null, 2)}\n`);
+		writeFileSync(paths.assignedTasks, `${JSON.stringify({
+			version: 1,
+			tasks: [{ taskId: "orphan-1", target: "w1", text: "orphan" }],
+		}, null, 2)}\n`);
+		return { dir, paths };
+	};
+	const readHeader = (paths) => JSON.parse(readFileSync(paths.tasks, "utf8"));
+	const assertUnproven = (paths, label) => {
+		const header = readHeader(paths);
+		assert(
+			(header.legacyUnverified ?? []).includes("orphan-1"),
+			`${label}：无凭据孤儿必须持久在 legacyUnverified（旧实现会变形）：${JSON.stringify({ legacyMigrated: header.legacyMigrated, legacyUnverified: header.legacyUnverified })}`,
+		);
+		assert(
+			!(header.legacyMigrated ?? []).includes("orphan-1"),
+			`${label}：无凭据孤儿不得被盖章 legacyMigrated（盖章后下次写盘会删旧包、丢修复依据）`,
+		);
+		assert(existsSync(paths.assignedTasks), `${label}：旧包必须保留（至少为了孤儿行）`);
+	};
+	const journalFixture = makeFixture("journal");
+	try {
+			const baseline = readTaskLedgerState(journalFixture.paths);
+			assert(baseline.legacyUnverified.includes("orphan-1"), "前置：本次读应把 orphan-1 判为无凭据孤儿");
+			updateTasks(journalFixture.paths, (tasks) => tasks.map((task) => ({ ...task })));
+			assertUnproven(journalFixture.paths, "journal updateTasks");
+			const reread = readTaskLedgerState(journalFixture.paths);
+			assert(reread.legacyUnverified.includes("orphan-1"), "journal updateTasks：重读仍是无凭据孤儿");
+			assert(reread.tasks.has("orphan-1") && reread.tasks.has("live-1"), "journal updateTasks：孤儿仍可见、活行不丢");
+		} finally {
+			rmSync(journalFixture.dir, { recursive: true, force: true });
+		}
+		// 同 fixture 走 TaskStore（小奚侧已传 legacyUnverified）：两路必须给出同一份头/同一条旧包去留。
+		const storeFixture = makeFixture("store");
+		try {
+			const store = new TaskStore(storeFixture.paths);
+			const added = store.mutate((tasks) => {
+				tasks.set("extra-1", { taskId: "extra-1", target: "w1", text: "extra", state: "active", assigner: "boss", createdAt: 1001 });
+			}, { retry: { attempts: 0, intervalMs: 0 } });
+			assert(added.applied, `前置：TaskStore 写盘应成功：${added.reason ?? ""}`);
+			assertUnproven(storeFixture.paths, "TaskStore");
+		} finally {
+			rmSync(storeFixture.dir, { recursive: true, force: true });
+		}
+});
+
+await check("lock：全仓 withStateLock 调用点不传 async 回调（跨 await 持锁）", async () => {
+	const offenders = [];
+	for (const file of readdirSync(join(root, "src"), { recursive: true })) {
+		if (!String(file).endsWith(".ts")) continue;
+		const text = readFileSync(join(root, "src", String(file)), "utf8");
+		// 只认「锁调用后紧跟的实参里出现 async」：正常回调 `() => {...}`、带 await 的同步块都不会命中。
+		const pattern = /with(?:StateLock|PathLock|FileLock)\([^;]{0,200}?async\s*(?:\(|function|\w+\s*=>)/g;
+		for (const match of text.matchAll(pattern)) {
+			offenders.push(`${file}: ${match[0].split("\n")[0].trim().slice(0, 80)}`);
+		}
+	}
+	assert(offenders.length === 0, `锁回调不得是 async（finally 会在首个 await 处提前解锁）：${JSON.stringify(offenders)}`);
+});
+
+await check("report：笔记原子写 rename 失败只清理本次 tmp，旧笔记与原始错误都保留", async () => {
+	const { writeNoteFile } = await load("workflow/report.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-note-atomic-tmp-"));
+	try {
+		const file = notesFile(stewardPaths(dir), "w1");
+		writeNoteFile(file, "旧笔记");
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			writeNoteFile(file, "新笔记");
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写笔记必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(join(stewardPaths(dir).notes)).some((name) => name.endsWith(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(join(stewardPaths(dir).notes)))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/claim：跨进程 worktreeClaim 以 owner pid 判活——活进程保留、死进程与旧记录可清", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const { dir, paths } = freshProject("claim-liveness");
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	// 死进程：能打印 pid 后正常退出，pid 已释放（ESRCH）。
+	const dead = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
+	const deadPid = Number(String(dead.stdout).trim());
+	assert(Number.isInteger(deadPid) && deadPid > 0, `应取到已退出子进程的 pid：${JSON.stringify(dead.stdout)}`);
+	// 活进程：父进程持有 stdin 管道不放，子进程 `process.stdin.resume()` 就一直活着（不靠墙钟，慢机器也不到点退出）。
+	const alive = spawn(process.execPath, ["-e", "process.stdin.resume();"], { stdio: ["pipe", "ignore", "ignore"] });
+	try {
+		assert(Number.isInteger(alive.pid) && alive.pid > 0, "应取到活子进程 pid");
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const base = { target: "w1", assigner: "m_fix", text: "claim fixture", state: "active" };
+			const claim = (path, ownerPid) => ({ path, createdAt: Date.now(), ...(ownerPid ? { ownerPid } : {}) });
+			tasks.set("t-claim-dead", { ...base, taskId: "t-claim-dead", worktreeClaim: claim("/claim/dead", deadPid) });
+			tasks.set("t-claim-alive", { ...base, taskId: "t-claim-alive", worktreeClaim: claim("/claim/alive", alive.pid) });
+			tasks.set("t-claim-legacy", { ...base, taskId: "t-claim-legacy", worktreeClaim: claim("/claim/legacy") });
+			tasks.set("t-claim-self", { ...base, taskId: "t-claim-self", worktreeClaim: claim("/claim/self", process.pid) });
+			markDirty();
+			return true;
+		});
+
+		rt.resumeTasks();
+
+		const ledger = readTaskLedger(paths);
+		assert(!ledger.get("t-claim-dead")?.worktreeClaim, `拥有者已退出的 claim 必须被清理：${JSON.stringify(ledger.get("t-claim-dead"))}`);
+		assert(ledger.get("t-claim-alive")?.worktreeClaim?.path === "/claim/alive", `活进程的 claim 严禁误清：${JSON.stringify(ledger.get("t-claim-alive"))}`);
+		assert(!ledger.get("t-claim-legacy")?.worktreeClaim, `无 owner 字段的旧记录按旧语义清理：${JSON.stringify(ledger.get("t-claim-legacy"))}`);
+		assert(ledger.get("t-claim-self")?.worktreeClaim?.path === "/claim/self", `本进程自己的 claim 必须保留：${JSON.stringify(ledger.get("t-claim-self"))}`);
+		assert(ledger.get("t-claim-dead")?.state === "active" && ledger.get("t-claim-alive")?.state === "active", "清理只动 claim，不得改任务状态");
+		// 兼容：`ownerPid` 必须随账本落盘往返（读盘对未知字段原样透传，不另改读写通路）。
+		const raw = readFileSync(paths.tasks, "utf8");
+		assert(JSON.parse(raw).tasks.some((t) => t.taskId === "t-claim-alive" && t.worktreeClaim?.ownerPid === alive.pid), `ownerPid 应原样落盘：${raw.slice(0, 200)}`);
+		const rtAgain = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rtAgain.resumeTasks();
+		assert(
+			readTaskLedger(paths).get("t-claim-alive")?.worktreeClaim?.ownerPid === alive.pid,
+			"重新起进程再扫一轮，活进程的 claim 仍必须留着",
+		);
+		// 死进程的目录被释放后必须能重新认领（新登记带新 owner pid，不再被下一轮恢复清理误删）。
+		rtAgain.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get("t-claim-dead");
+			assert(rec !== undefined, "清理只该删 claim，不得删任务行");
+			rec.worktreeClaim = { path: "/claim/dead", createdAt: Date.now(), ownerPid: process.pid };
+			markDirty();
+			return true;
+		});
+		rtAgain.resumeTasks();
+		assert(readTaskLedger(paths).get("t-claim-dead")?.worktreeClaim?.path === "/claim/dead", "释放后的目录必须可被重新认领且不被清掉");
+	} finally {
+		alive.stdin?.destroy();
+		alive.kill("SIGKILL");
+	}
+});
+
+await check("task-model/claim-instance：同进程多实例按 ownerInstanceId 判活——停机主动释放，失活实例可清，活实例保留", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const { dir, paths } = freshProject("claim-instance-liveness");
+	const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		rt1.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-claim-rt1", {
+				taskId: "t-claim-rt1",
+				target: "w1",
+				assigner: "boss",
+				text: "同进程实例认领",
+				state: "active",
+				worktreeClaim: {
+					path: "/claim/rt1",
+					createdAt: Date.now(),
+					ownerPid: process.pid,
+					ownerInstanceId: rt1.instanceId,
+				},
+			});
+			tasks.set("t-claim-dead-inst", {
+				taskId: "t-claim-dead-inst",
+				target: "w1",
+				assigner: "boss",
+				text: "已注销实例残留认领",
+				state: "active",
+				worktreeClaim: {
+					path: "/claim/dead-inst",
+					createdAt: Date.now(),
+					ownerPid: process.pid,
+					ownerInstanceId: "stopped-instance-id",
+				},
+			});
+			markDirty();
+			return true;
+		});
+
+		// rt1 仍在运行时，rt2 的恢复不得误清 rt1 的认领，但必须清掉已注销实例的残留认领。
+		rt2.resumeTasks();
+		const during = readTaskLedger(paths);
+		assert(
+			during.get("t-claim-rt1")?.worktreeClaim?.ownerInstanceId === rt1.instanceId,
+			`同进程活实例的认领必须保留：${JSON.stringify(during.get("t-claim-rt1"))}`,
+		);
+		assert(
+			!during.get("t-claim-dead-inst")?.worktreeClaim,
+			`同进程已停机实例的残留认领必须清理：${JSON.stringify(during.get("t-claim-dead-inst"))}`,
+		);
+
+		// rt1 非暂停停机后，必须主动释放自己无 run 的认领。
+		rt1.stop();
+		const afterStop = readTaskLedger(paths);
+		assert(
+			!afterStop.get("t-claim-rt1")?.worktreeClaim,
+			`实例非暂停停机时必须主动释放本实例 worktreeClaim：${JSON.stringify(afterStop.get("t-claim-rt1"))}`,
+		);
+
+		// 并发落败/join 失败调用 releaseAbandonedPending 时，若同实例仍有活 pending 占着该 taskId，不得误清其 worktreeClaim。
+		rt2.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-claim-rt2-live", {
+				taskId: "t-claim-rt2-live",
+				target: "w1",
+				assigner: "boss",
+				text: "活回合认领",
+				state: "active",
+				worktreeClaim: {
+					path: "/claim/rt2-live",
+					createdAt: Date.now(),
+					ownerPid: process.pid,
+					ownerInstanceId: rt2.instanceId,
+				},
+			});
+			markDirty();
+			return true;
+		});
+		const livePending = { target: "w1", assigner: "boss", text: "live", cancellation: new AbortController() };
+		const loserPending = { target: "w1", assigner: "boss", text: "loser", cancellation: new AbortController() };
+		rt2.pending.set("t-claim-rt2-live", livePending);
+		rt2.tasks.releaseAbandonedPending("t-claim-rt2-live", {
+			pending: loserPending,
+			merge: false,
+			wt: { path: "/claim/rt2-live", createdAt: Date.now() },
+		});
+		assert(
+			readTaskLedger(paths).get("t-claim-rt2-live")?.worktreeClaim?.ownerInstanceId === rt2.instanceId,
+			"并发落败或 join 失败的 releaseAbandonedPending 不得误清同实例另一条活 pending 的 worktreeClaim",
+		);
+		rt2.pending.delete("t-claim-rt2-live");
+	} finally {
+		await rt1.stopAndWait();
+		rt1.stop();
+		await rt2.stopAndWait();
+		rt2.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("task-model/idle-isolated-branch：空闲成员首次隔离任务也必须持久化 worktreeBranch 并在开跑前刷新状态块", async () => {
+	const { readTaskLedger } = await load("workflow/task-store.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-idle-isolated-branch-"));
+	try {
+		buildSampleTeam(dir);
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-idle-wt", deliverToBoss: () => {} });
+		const seenContexts = [];
+		let branchAtRunTime;
+		let contextsBeforeRun = [];
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.setContext = async (name, ctx) => {
+			if (name === "w1" && ctx?.state) seenContexts.push(ctx.state);
+		};
+		rt.worktrees.isolationVerdict = () => ({ isolation: true, repo: dir, reason: "" });
+		rt.worktrees.isolateFor = (taskId) => ({
+			isolation: true,
+			record: {
+				taskId,
+				path: join(dir, ".fake-wt"),
+				branch: `steward/${taskId}`,
+				base: "main",
+				createdAt: Date.now(),
+			},
+			lockFile: join(dir, ".fake-wt.lock"),
+		});
+		rt.pool.runTask = async () => {
+			const ledger = readTaskLedger(rt.paths);
+			branchAtRunTime = [...ledger.values()][0]?.worktreeBranch;
+			contextsBeforeRun = [...seenContexts];
+			return { status: "done", text: "ok" };
+		};
+		try {
+			const created = await rt.createTask("w1", "空闲成员隔离写任务", undefined, undefined, { isolate: true });
+			await rt.settlePending(5_000);
+			assert(
+				branchAtRunTime === `steward/${created.taskId}`,
+				`空闲成员首次隔离任务在开跑前必须已落盘 worktreeBranch：实际 ${JSON.stringify(branchAtRunTime)}`,
+			);
+			const savedBranch = readTaskLedger(rt.paths).get(created.taskId)?.worktreeBranch;
+			assert(savedBranch === `steward/${created.taskId}`, `落盘账本应保留 worktreeBranch：${JSON.stringify(savedBranch)}`);
+			const lastBeforeRun = contextsBeforeRun.at(-1) ?? "";
+			assert(
+				lastBeforeRun.includes(`steward/${created.taskId}`) && lastBeforeRun.includes("tasks=1"),
+				`开跑前最后一次推送的状态块必须已包含最新 worktree 分支与 active 态：${JSON.stringify(contextsBeforeRun)}`,
+			);
+		} finally {
+			await rt.stopAndWait();
 			rt.stop();
 		}
 	} finally {

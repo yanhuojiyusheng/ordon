@@ -21,7 +21,7 @@ const parameters = Type.Object({
 	}),
 	parentTaskId: Type.Optional(
 		Type.String({
-			description: "[选填] 上级任务 taskId（派给成员时默认自动挂载到你当前激活的根任务下；同时推进多个大目标时可显式指定）",
+			description: "[选填] 上级任务 taskId。派给成员时，仅在你名下恰好 1 条活跃父任务（无活跃时仅 1 条排队）时自动挂载；多个候选会拒绝，必须显式指定。",
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[选填] 入口文件、file:line 或 worktree 路径" })),

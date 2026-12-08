@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync, type Stats } from "node:fs";
+import { join, resolve } from "node:path";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
 import type { ThinkingLevel } from "./model-spec.js";
@@ -84,6 +84,8 @@ export interface HostOptions {
 	codemode?: boolean;
 	/** 是否为 reviewer（及 git 仓内尚未驻留部门工作树的 manager）的 bash 启用只读沙箱（默认 true）。 */
 	readonlySandbox?: boolean;
+	/** 非致命状态异常提示（如成员旧隔离目录已失效并被回落），由宿主转给前台。 */
+	onWarning?: (message: string) => void;
 }
 
 interface Pending {
@@ -229,7 +231,7 @@ export class RackProcess {
 		if (spawning) await spawning;
 		const want = { cwd: dir ?? this.cwd, worktreeLock };
 		if (this.spawned.has(member)) {
-			await this.send(this.spawnFrame(member, "cwd", want));
+			await this.send(this.spawnFrame(member, "cwd", want), SET_DIR_TIMEOUT_MS, "setDir(cwd)");
 		}
 		if (dir) this.dirs.set(member, want);
 		else this.dirs.delete(member);
@@ -249,7 +251,7 @@ export class RackProcess {
 	async updateBinding(member: string): Promise<void> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
-		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"));
+		if (this.spawned.has(member)) await this.send(this.spawnFrame(member, "rebind"), UPDATE_BINDING_TIMEOUT_MS, "updateBinding(rebind)");
 	}
 
 	/** 成员在当前活着的 rack 里是否已有活跃会话（用于非冷启动静默投递）。 */
@@ -488,6 +490,9 @@ export class RackProcess {
 			// 只有「当前这个」进程退出才清理；否则会误伤刚重拉起来的新进程。
 			if (this.child !== child) return;
 			if (this.disposed) return;
+			// 这一代已死，但组内孙进程（rack 拉起的 bash）可能还活着继续写同一 worktree：
+			// 结算时补一次组杀（负 PID），把孤儿一并回收；进程组已空时该调用无副作用。
+			this.killChildTree(child);
 			this.child = undefined;
 			// 上一代可能被 SIGKILL 截断在半行 JSON 上：不清缓冲的话，它在新进程首帧到达时
 			// 会拼成 `{...半行}{...first frame}`，JSON.parse 失败被静默丢弃，新代首帧凭空消失。
@@ -676,7 +681,7 @@ export class RackProcess {
 	/** 真正发 spawn 帧的那一半（与「等旧会话丢弃」解耦，避免 promise 自环）。 */
 	#spawnNow(name: string): Promise<void> {
 		if (this.spawned.has(name)) return Promise.resolve();
-		const task = this.send(this.spawnFrame(name, "spawn"))
+		const task = this.send(this.spawnFrame(name, "spawn"), SPAWN_TIMEOUT_MS, "spawnMember(spawn)")
 			.then(() => {
 				this.spawned.add(name);
 				if (!this.pendingRecover.delete(name)) return;
@@ -872,31 +877,49 @@ export class RackProcess {
 	}
 
 	/** 会话管理和既有 RPC 调用沿用默认时限，跟踪式任务显式传入其时限。 */
-	send(cmd: Record<string, unknown>, timeoutMs = 900_000): Promise<Record<string, unknown>> {
+	send(cmd: Record<string, unknown>, timeoutMs = 900_000, timeoutLabel?: string): Promise<Record<string, unknown>> {
 		// 启动失败要变成 rejected promise：`send(...).catch()` 的调用方不少，同步抛出会绕过它们。
 		try {
 			this.ensure();
 		} catch (error) {
 			return Promise.reject(error);
 		}
-		return this.dispatch(cmd, timeoutMs);
+		return this.dispatch(cmd, timeoutMs, timeoutLabel);
 	}
 
-	private dispatch(cmd: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
+	private dispatch(cmd: Record<string, unknown>, timeoutMs: number, timeoutLabel?: string): Promise<Record<string, unknown>> {
 		const child = this.child;
 		const stdin = child?.stdin;
 		if (!child || !stdin) return Promise.reject(new Error(`rack ${this.name} is not running`));
 		const id = `c${++this.seq}`;
 		const line = `${JSON.stringify({ id, ...cmd })}\n`;
-		const label = cmd.type === "prompt" && cmd.promptId ? "prompt delivery"
-			: cmd.type === "wait-settled" ? "wait-settled registration" : String(cmd.type);
+		// label 优先用调用方给的入口名（超时回执要能看出是哪一步超的），否则按 cmd.type 兜底。
+		const label = timeoutLabel ?? (cmd.type === "prompt" && cmd.promptId ? "prompt delivery"
+			: cmd.type === "wait-settled" ? "wait-settled registration" : String(cmd.type));
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s`));
+				// 回执写明入口与当前上限：只看「after 15s」分不清是哪个入口被拖住。
+				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s (limit ${timeoutMs}ms)`));
 			}, timeoutMs);
+			// 长时限的定时器不能自己撑着进程不退出：派活停在没人回帧的 RPC 上时，前台退出要能立刻退。
+			timer.unref?.();
+			// 写入失败要当场结算：以前只在 Promise executor 里裸调 write，同步抛错留下的
+			// pending 与长计时器要等超时才被回收，异步回调错误则完全丢失，调用方白等到时限。
+			const failWrite = (error: Error) => {
+				// 正常答复先到已删掉 pending 时这里让位：同一 id 只结算一次，不能把已完成的请求再拒一次。
+				if (!this.pending.delete(id)) return;
+				clearTimeout(timer);
+				reject(error);
+			};
 			this.pending.set(id, { resolve, reject, timer });
-			stdin.write(line);
+			try {
+				stdin.write(line, (error?: Error | null) => {
+					if (error) failWrite(error);
+				});
+			} catch (error) {
+				failWrite(error instanceof Error ? error : new Error(String(error)));
+			}
 		});
 	}
 
@@ -1055,6 +1078,25 @@ export class RackProcess {
 type PromptSettlement = { text?: string; error?: string; crash?: boolean; timedOut?: boolean; timeoutKind?: "idle" | "max" };
 /** `release-dir` RPC 短超时（ms）：避免卡死工具未响应 `abort` 时按 900s 默认 RPC 超时锁死队列与 worktree 锁。 */
 const RELEASE_DIR_TIMEOUT_MS = 15_000;
+/**
+ * 会话生命周期 RPC 的入口时限（ms）。900s 默认值只留给真正要长等的活；下面几个入口
+ * 只等「投递/重建/重绑」确认，快慢差的是会话冷启，不该让一个死子进程把前台挂 15 分钟。
+ */
+const SPAWN_TIMEOUT_MS = 60_000;
+const SET_DIR_TIMEOUT_MS = 30_000;
+const UPDATE_BINDING_TIMEOUT_MS = 15_000;
+/**
+ * `prompt()` 等的是整轮结果（普通 prompt 不带 streaming/promptId，rack 要等 submitPrompt 跑完才回正文），
+ * 因此沿用 900s 的模型结果预算；只有插入这类「投递确认」才收短。混用时长回合会被 60s 误杀（generation-probe 就走这个入口）。
+ */
+const PROMPT_RESULT_TIMEOUT_MS = 900_000;
+const PROMPT_DELIVERY_TIMEOUT_MS = 60_000;
+/**
+ * 交接 ack 不是纯投递确认：`receiveHandover` 要等成员空闲、把交接消息真正写进会话 JSONL 才回执
+ * （交接簿靠这条凭证去重，提前 ack 会在进程崩溃时丢消息）。所以交接的单列预算与 `insertAndWait`/`settled`
+ * 的 15 分钟默认等待同量级；忙且剩的回合超过这个上限本身已被别处的 900s 收口。
+ */
+const HANDOVER_TIMEOUT_MS = 900_000;
 
 /** 成员还在持续推进工作的事件：每次收到都会刷新无活动超时计时器。 */
 const ACTIVITY_EVENTS = new Set([
@@ -1066,6 +1108,81 @@ const ACTIVITY_EVENTS = new Set([
 	"tool_end",
 	"agent_end",
 ]);
+
+/**
+ * 读一个小型元数据文件；只接受普通文件，且判型与读取共用同一个非阻塞 fd。
+ *
+ * 不能直接 `readFileSync(path)`：`<worktree>/.git` 被 FIFO 占位时读起来会阻塞到有写端为止（前台整轮卡死），
+ * 而「先 `existsSync` 再读」又给并发删除/替换留了窗口（如 team.ts 看板读取算法一致）。
+ * 返回 `undefined` 一律表示「不可当普通文件读」，由调用方按失效处理。
+ */
+function readRegularFile(path: string): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		if (!fstatSync(fd).isFile()) return undefined;
+		return readFileSync(fd, "utf8");
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/**
+ * 目录里的 git 元数据是否真的可用（只看文件系统，不拉 git 子进程）：
+ * - `.git` 是目录（含合法软链到目录）：元数据目录就是 `join(cwd, ".git")` 本身；
+ * - `.git` 是 gitfile（含软链到 gitfile）：`gitdir:` 目标必须是存在的目录；
+ * - 链接工作树（gitfile 的 gitdir 带 `commondir`）：私有 `HEAD` 在 gitdir 里，`objects/`、`refs/` 在公共目录里，
+ *   两处合起来判活，但不额外要求公共目录带 `HEAD`（否则会误拒少见的合法布局）；
+ * - 没有 `commondir` 的 gitdir 按 Git 语义当独立仓库：必须自带 `HEAD` + `objects/` + `refs/`。
+ *
+ * 为什么不能只 `existsSync(.git)`：worktree 被 `git worktree prune`/父仓被删后，目录与指针文件都还在，
+ * 但 git 已拒绝一切操作——这种现场再派活，成员会写进一封永远合不进去的目录，验收时才暴露。
+ */
+function gitWorktreeIntact(cwd: string): boolean {
+	const gitDir = resolveGitDir(cwd);
+	if (!gitDir) return false;
+	if (!existsSync(join(gitDir, "HEAD"))) return false;
+	const common = readRegularFile(join(gitDir, "commondir"));
+	// 独立的 gitdir（无 `commondir`）按 Git 语义就是仓库根，必须自带三件套；linked worktree 删掉
+	// `commondir` 后 gitdir 里没有 `objects/`，自然失效——不看「读不到当正常」。
+	if (common === undefined) return isRepoLayout(gitDir);
+	const target = common.trim();
+	// 空 `commondir` 是损坏的元数据（Git 也读不出根），不是「无此项」。
+	if (!target) return false;
+	const commonDir = resolve(gitDir, target);
+	return existsSync(join(commonDir, "objects")) && existsSync(join(commonDir, "refs"));
+}
+
+/**
+ * 解析 `.git` 指向的元数据目录；`undefined` = 不可用（缺失、坏链、FIFO/设备、链环、指针内容不合法）。
+ *
+ * 只做一次 `statSync` 让内核跟链（`statSync` 跟链、`lstatSync` 不跟），并 catch 一切错误：
+ * 软链成环抛 `ELOOP`、悬挂链抛 `ENOENT`，都按失效处理，不把异常漏给派活路径。
+ */
+function resolveGitDir(cwd: string): string | undefined {
+	const entry = join(cwd, ".git");
+	let stats: Stats | undefined;
+	try {
+		stats = statSync(entry, { throwIfNoEntry: false }) ?? undefined;
+	} catch {
+		return undefined;
+	}
+	if (!stats) return undefined;
+	if (stats.isDirectory()) return entry;
+	if (!stats.isFile()) return undefined;
+	const pointer = /^gitdir:\s*(.+)$/i.exec((readRegularFile(entry) ?? "").trim());
+	const target = pointer?.[1]?.trim();
+	if (!target) return undefined;
+	const gitDir = resolve(cwd, target);
+	return existsSync(gitDir) ? gitDir : undefined;
+}
+
+/** Git 仓库目录的最小结构（`is_git_directory()` 三件套）：`HEAD` + `objects/` + `refs/`，不解析引用本身。 */
+function isRepoLayout(dir: string): boolean {
+	return existsSync(join(dir, "HEAD")) && existsSync(join(dir, "objects")) && existsSync(join(dir, "refs"));
+}
 
 /**
  * rack 池：成员一律按名寻址，池负责决定它落在哪个进程、进程挂了怎么重拉。
@@ -1375,7 +1492,25 @@ export class RackPool implements Host {
 			this.rolesToRefresh.delete(member);
 		}
 		const dir = this.memberDirs.get(member);
-		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, dir?.cwd, dir?.worktreeLock);
+		// 登记目录失联（被删 / 被换成非 git 仓库）时必须 fail-closed：旧行为是把它从登记里删掉、让 `memberDirOf`
+		// 回落 `options.cwd`，成员于是在**根主目录（root 主分支）**里起会话，下一次 bash/write 就直接改到根主分支
+		// 而不报错；调用方（worktree-coordinator / runtime-tasks）只会在下次派活前重新 `setMemberDir`，所以这里
+		// 保留登记、显式告警并拒绝兜底启动，等新目录登记进来后自然恢复。
+		if (dir && !this.dirUsable(dir)) {
+			const stale = dir.cwd;
+			try {
+				await rack.releaseDir(member);
+			} catch (error) {
+				this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 不可用，但旧会话释放失败：${(error as Error).message}`);
+				throw error;
+			}
+			const why = existsSync(stale) ? "存在但 git worktree 元数据已失效" : "已不存在";
+			const message = `成员 ${member} 的隔离目录 ${stale} ${why}：拒绝回落到项目主目录 ${this.options.cwd} 启动会话（避免误写根主分支），请重建 worktree 后重新 setMemberDir 再派活`;
+			this.options.onWarning?.(message);
+			throw new Error(message);
+		}
+		const liveDir = this.memberDirs.get(member);
+		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, liveDir?.cwd, liveDir?.worktreeLock);
 		await rack.spawnMember(member);
 		return rack;
 	}
@@ -1459,6 +1594,14 @@ export class RackPool implements Host {
 	memberDirOf(member: string): string {
 		return this.memberDir(member) ?? this.options.cwd;
 	}
+
+	/** 登记目录还能不能拿来起会话：主目录等价于「未登记」直接放行；登记了 worktreeLock 的必须是真实 git worktree。 */
+	private dirUsable(dir: MemberDirectory): boolean {
+		if (!existsSync(dir.cwd)) return false;
+		if (!dir.worktreeLock || dir.cwd === this.options.cwd) return true;
+		return gitWorktreeIntact(dir.cwd);
+	}
+
 
 	/** 成员当前被指到哪个工作目录（缺省就是项目主目录）。 */
 	memberDir(member: string): string | undefined {
@@ -1586,9 +1729,14 @@ export class RackPool implements Host {
 		}
 		const rack = await this.ensureMember(name, permit.signal);
 		permit.signal.throwIfAborted();
+		// 三类契约不能混用：交接要等写盘凭证（长等待，900s 与 insertAndWait/settled 默认同量级）；
+		// insert 只等投递确认（60s 短预算）；普通 prompt 只有整轮跑完才回正文，必须保留模型结果预算。
+		const delivery = Boolean(streaming);
+		const timeoutMs = deliveryId ? HANDOVER_TIMEOUT_MS : delivery ? PROMPT_DELIVERY_TIMEOUT_MS : PROMPT_RESULT_TIMEOUT_MS;
+		const label = deliveryId ? "sendPrompt(handover)" : streaming ? "sendPrompt(insert)" : "sendPrompt(prompt result)";
 		const data = await rack.send(deliveryId
 			? { type: "handover", name, text, deliveryId }
-			: { type: "prompt", name, text, streaming });
+			: { type: "prompt", name, text, streaming }, timeoutMs, label);
 		return String(data.text ?? "");
 	}
 

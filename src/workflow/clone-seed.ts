@@ -16,8 +16,8 @@
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { replaceFileAtomic } from "../project/atomic-file.ts";
 
 /** 写入新员工 JSONL 的继承知识种子消息类型。 */
 export const CLONE_SEED_TYPE = "steward-clone-seed";
@@ -595,10 +595,10 @@ export function buildCompactedCloneSeed(
 }
 
 function atomicWriteLines(filePath: string, lines: readonly string[]): void {
-	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-	writeFileSync(tmp, `${lines.join("\n")}\n`, "utf8");
-	renameSync(tmp, filePath);
+	replaceFileAtomic(tmp, filePath, (tmpPath) => {
+		writeFileSync(tmpPath, `${lines.join("\n")}\n`, "utf8");
+	});
 }
 
 /** 将提取好的继承知识写入全新的 Pi v3 JSONL 会话文件（零 assistant usage，绝不双算费用）。 */

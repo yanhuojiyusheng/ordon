@@ -43,7 +43,7 @@ import {
 	RECALL_WINDOW_MS,
 	recallsOf,
 	loadTeam,
-	readDepartmentBoard,
+	readDepartmentBoardResult,
 	removeDepartmentBoard,
 	restoreMember,
 	reviveDepartment,
@@ -81,6 +81,7 @@ import {
 	writeArchive,
 	writeDepartmentArchive,
 } from "./suspend.js";
+import { appendTaskMetric } from "./metrics.js";
 import { appendTaskHistory } from "./task-history.js";
 import { readTasks, type PendingTask } from "./task-journal.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
@@ -467,6 +468,11 @@ export class RosterController {
 			});
 			if (moved.length === 0) {
 				return { ok: true, message: "所选成员已在目标归属中，无需调整。", moved: [] };
+			}
+			// 调动已落盘：把该成员仍在跑（或已交卷待结单）的用量桶迁到新部门。
+			// 桶的 `meta.department` 是任务激活时的快照，不迁移会让结单写进 metrics.jsonl 的消耗记到旧部门。
+			for (const name of moved) {
+				this.host.usageTracker.reassignDepartment(name, this.host.team.members[name]?.department ?? "");
 			}
 			for (const vacated of vacatedManagers) {
 				this.host.handoverWaitBarrier(vacated.manager, vacated.department);
@@ -1482,9 +1488,58 @@ export class RosterController {
 			if (seenCancelledIds.has(rec.taskId)) continue;
 			seenCancelledIds.add(rec.taskId);
 			const gen = rec.generation ?? this.host.team.members[rec.target]?.generation ?? 1;
+			// 先按 done 结算已交卷桶，再删桶：账本行马上要没了，这一轮用量只有此刻还能落 metrics。
+			this.settleReportedMetricOnStop(rec);
 			this.host.usageTracker.cancelTask(rec.target, gen, rec.taskId, this.host.usageOf(rec.target));
 		}
 		return removed;
+	}
+
+	/**
+	 * 停活/解雇清账前把「report(done) 已登记、还没 finish」的那一轮用量按 done 落 metrics。
+	 *
+	 * 这批工单的账本行在 `clearStoppedLedger` 里被删除后，`finish_task` 与 `settleDeliveredReport`
+	 * 都不可能再结算它（前者无行可结，后者以 `reportedDone` 行存在为门）；只删桶不落指标，
+	 * 这一轮用量和它的 done 语义就一起永久丢失。只结算 `reported` 桶，仍在 `active` 的活不按 done 记账。
+	 */
+	private settleReportedMetricOnStop(rec: UnifiedTaskRecord): void {
+		if (rec.reportedDone !== true || rec.target === "boss") return;
+		const member = this.host.team.members[rec.target];
+		const gen = rec.generation ?? member?.generation ?? 1;
+		let settled: ReturnType<RuntimeHost["usageTracker"]["consumeReportedTask"]>;
+		try {
+			settled = this.host.usageTracker.consumeReportedTask(rec.target, gen, rec.taskId);
+		} catch {
+			// 记账器内部异常不得阻断停活/解雇，桶已留在内存等待后续清理。
+			return;
+		}
+		if (!settled || (settled.usage.total <= 0 && settled.cost <= 0)) return;
+		const finishedAt = Date.now();
+		const startedAt = Math.min(settled.meta.startedAt, finishedAt);
+		try {
+			appendTaskMetric(this.host.paths, {
+				version: 1,
+				taskId: rec.taskId,
+				member: rec.target,
+				codename: this.host.codenameOf(rec.target),
+				role: settled.meta.role,
+				department: settled.meta.department,
+				status: "done",
+				startedAt,
+				finishedAt,
+				durationMs: Math.max(0, finishedAt - startedAt),
+				usage: settled.usage,
+				cost: settled.cost,
+				worktree: settled.meta.worktree,
+				retries: 0,
+				...(settled.meta.model ? { model: settled.meta.model } : {}),
+				...(rec.title ? { title: rec.title } : {}),
+				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
+				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
+			});
+		} catch {
+			// 指标落盘失败不阻断停活/解雇：账本清理与花名册提交还要继续。
+		}
 	}
 
 	/** 停活/暂离/解散后在主状态锁之外追加任务历史，避免 `task-history.sqlite` 自旋阻塞 `state.sqlite`。 */
@@ -2091,21 +2146,27 @@ export class RosterController {
 				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
 			this.flushStoppedTaskHistory(removedStopped, "部门解散，任务停止");
-			const boardContent = readDepartmentBoard(this.host.paths, department);
+			const boardRead = readDepartmentBoardResult(this.host.paths, department);
+			const boardContent = boardRead.warning ? "" : boardRead.text;
 			const archive = writeDepartmentArchive(
 				this.host.paths,
 				department,
 				this.flushArchives(archives),
 				note || "部门解散，成员整批暂离",
-				{ board: boardContent },
+				{ board: boardRead.warning ?? boardContent },
 			);
 			if (boardContent.trim()) {
 				saveDepartmentBoardSnapshot(this.host.paths, department, boardContent, deadline);
 			} else {
 				removeDepartmentBoardSnapshot(this.host.paths, department);
 			}
-			removeDepartmentBoard(this.host.paths, department);
 			const postCommitWarnings: string[] = [];
+			if (boardRead.warning) {
+				// 看板不可读（权限拒绝/异常占位）时绝不把告警文本存成召回快照，也不误删原文件以便手工恢复。
+				postCommitWarnings.push(boardRead.warning);
+			} else {
+				removeDepartmentBoard(this.host.paths, department);
+			}
 			const worktreeNotice = this.dissolvedWorktreeNotice(department);
 			if (worktreeNotice) postCommitWarnings.push(worktreeNotice);
 			if (manager) {
@@ -2240,7 +2301,8 @@ export class RosterController {
 		if (failure) return { ok: false, message: failure };
 		// 整部门召回且该部门刚被恢复时，从暂离快照恢复原部门看板（在 wire / broadcastMemberContexts 之前，让成员立刻看到）。
 		for (const name of revivedDepartments) {
-			if (readDepartmentBoard(paths, name).trim()) continue;
+			const existingBoard = readDepartmentBoardResult(paths, name);
+			if (existingBoard.warning || existingBoard.text.trim()) continue;
 			const snapshot = takeDepartmentBoardSnapshot(paths, name, recallStartedAt);
 			if (snapshot !== undefined) writeDepartmentBoard(paths, name, snapshot);
 		}

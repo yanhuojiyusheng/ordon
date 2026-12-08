@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
@@ -6,6 +6,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
+import { writeTextAtomic } from "../team/team.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import {
@@ -25,6 +26,7 @@ import { appendTaskHistory, readTaskHistoryAll } from "./task-history.js";
 import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
 	hasVisibleText,
+	isRuntimeInstanceActive,
 	messageFrom,
 	type AssignedTaskRecord,
 	type FinishTaskResult,
@@ -49,9 +51,11 @@ import {
 } from "./task-plan.js";
 import type { BufferedReceipt } from "./wait-barrier.js";
 import {
+	clearTaskRun,
 	isTaskReportSettled,
 	lockTaskSession,
 	readTasks,
+	reportSnapshot,
 	reportStatKey,
 	type StoredTask,
 	type TaskStart,
@@ -62,6 +66,7 @@ import {
 	type TaskLedgerUnpersistedReason,
 	type TaskStoreMutateOptions,
 	type TaskStoreMutation,
+	type WorktreeClaim,
 } from "./task-store.js";
 import {
 	diffWorkingTreeSnapshot,
@@ -114,9 +119,9 @@ type ReworkPlan = {
  * | R2 待启动追加 | `pending_review`、pending 存在未启动、行有 run | 只 `run.reworkPrompt = 合并正文` |
  * | R2b 待启动但无 run | 同上但行没有 run | 只 `state=active`/`reportedDone=false`，不造 run |
  * | R3 原轮仍在跑（目录已就绪） | `pending_review`、pending 已启动且 `dirReady` | 只 state/reportedDone，generation/run 不动 |
- * | R4 隔离切目录 | `active` 且成员不在该 worktree 且本轮未就绪 | 未启动的 pending 才对齐 generation/run，活回合的 run 一律不动 |
+ * | R4 隔离切目录 | `active` 且成员不在该 worktree | 无论本轮是否已开跑都写 `lastReworkText`；未启动的 pending 才对齐 generation/run，活回合的 run 一律不动 |
  * | 窗口（任意 kind） | pending 已 `started` 但还没 `dirReady`（见 `PendingWithDir`） | 正文累加进 `pending.reworkPrompt`，并落进 `run.reworkPrompt`（崩溃边界）；判 `defer`，不投递 |
- * | R5 原地追加 | `active` 且已在该跑的位置（或非隔离） | 锁内什么都不写，根本不进 mutate |
+ * | R5 原地追加 | `active` 且已在该跑的位置（或非隔离） | 锁内什么都不写，根本不进 mutate；投递成功后另起单事务以投递前快照为 CAS 基准补写 `lastReworkText`（锁忙/先登记冲突/换轮都不覆盖、不回滚投递，只写进回执附注） |
  * | R6 行没了/归属不符 | 锁内读不到行或 target/assigner 不符 | 不计入成功；全部落这里就 `ok:false` |
  */
 type ReworkKind = "R1" | "R2" | "R2b" | "R3" | "R4" | "R5" | "R6";
@@ -135,6 +140,37 @@ type ReworkDelivery = "schedule" | "join" | "defer";
 /** 判投递方式只需要的几件事实：都是「此刻内存里能看到的状态」，锁内锁外取法相同。 */
 /** `sendTalk` 一次投递里「没送到」的汇总：理由文案 + 涉及的 taskId。 */
 type DeliveryMisses = { reasons: string[]; ids: Set<string>; ledger: Map<string, AssignedTaskRecord> };
+
+const REWORK_OBSERVE_TIMEOUT_MS = 1_000;
+
+/**
+ * update_task 对待验收工单的返工只做**边界观察**：返工正文/状态已落账本后，reworkTask 还可能卡在 [TASKS]
+ * 推送或活动回合 insert（无确认回执，甚至永不返回）。这里只短期等它给出正常结论：
+ * - 超时/拒绝只结束等待，不取消、不二次触发，也不会留下未处理的 rejection；
+ * - 调用方按「契约已保存、返工结果未确认」回报，绝不把已落盘的契约判成整体失败。
+ */
+type ReworkObservation =
+	| { status: "settled"; result: ReworkTaskResult }
+	| { status: "unconfirmed" };
+
+function observeRework(promise: Promise<ReworkTaskResult>, timeoutMs = REWORK_OBSERVE_TIMEOUT_MS): Promise<ReworkObservation> {
+	return new Promise((resolve) => {
+		let finished = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const finish = (observation: ReworkObservation) => {
+			if (finished) return;
+			finished = true;
+			if (timer) clearTimeout(timer);
+			resolve(observation);
+		};
+		timer = setTimeout(() => finish({ status: "unconfirmed" }), timeoutMs);
+		timer.unref?.();
+		promise.then(
+			(result) => finish({ status: "settled", result }),
+			() => finish({ status: "unconfirmed" }),
+		);
+	});
+}
 
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
@@ -197,6 +233,17 @@ function decideDelivery(input: DeliveryInput): ReworkDelivery {
 function inStartupWindow(pending: PendingWithDir | undefined): boolean {
 	return pending?.started !== undefined && pending.dirReady !== true;
 }
+
+/**
+ * 追加返工正文到 `reworkPrompt`：同一段要求在启动窗口内被换号/重试再次提交时保持幂等。
+ * `reworkMessage` 是「[rework from x] (task id)\n正文」，重复提交的整段完全相同；
+ * 已含本段就不再追加，否则那一轮开跑时会读到同一段要求两遍。
+ */
+function appendReworkPrompt(existing: string | undefined, message: string): string {
+	if (!existing) return message;
+	return existing.includes(message) ? existing : `${existing}\n\n${message}`;
+}
+
 /** 起跑/收尾时锁内发现这一行已不属于本次调度：抛给上层做统一静默收尾（不写报告、不投递、不推状态）。 */
 class OwnershipRefused extends Error {
 	readonly reason: string;
@@ -210,6 +257,20 @@ class OwnershipRefused extends Error {
 
 /** 调度起跑窗口允许的行状态：write 任务排队时是 `queued`，其余是 `active`。 */
 const START_STATES: readonly TaskLifecycleState[] = ["active", "queued"];
+/**
+ * `getTaskText` 显式 taskId 未命中时回执的唯一前缀。
+ *
+ * 工具入口（`src/tools/boss/get-task.ts`）据此把回执标为失败态（`isError`）：
+ * 只有纯文本「找不到任务」而没有错误标记时，模型会把查不到当成成功返回。
+ */
+export const TASK_NOT_FOUND_PREFIX = "找不到任务：";
+/**
+ * 账本文件存在但读不出来时 `getTaskText` 回执的前缀。
+ *
+ * 工具入口（`src/tools/boss/get-task.ts`）据此标 `isError`：读坏绝不能伪装成
+ * 「没有任务」或「找不到任务」，否则模型会以为账本是空的。
+ */
+export const TASK_LEDGER_UNREADABLE_PREFIX = "任务账本损坏";
 /** 收尾窗口允许的行状态：成员已 `report(done)` 会把行翻成 `pending_review`，那也是本次回合的合法终态。 */
 const SETTLE_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
 
@@ -232,6 +293,116 @@ function describeUnpersistedReason(reason: TaskLedgerUnpersistedReason): string 
 			return "任务账本写盘失败";
 		case "callback":
 			return "返工写入撞上了另一个 Steward 进程的锁";
+	}
+}
+
+/**
+ * R5 投递后账本补写的结局。
+ *
+ * `registered`/`unchanged` 是已登记；`conflict` 表示同一工单另一条已接受投递先登记（本条不覆盖）；
+ * `stale` 表示工单已换轮/状态或归属已变；`unpersisted` 表示事务没落盘（锁忙/读坏/写坏）。
+ * 无论哪种，成员都已经收到了正文——调用者必须知道「已送达但哪类补写没登记」。
+ */
+type AcceptedReworkPersist =
+	| { status: "registered" }
+	| { status: "unchanged" }
+	| { status: "conflict"; registered: string }
+	| { status: "stale" }
+	| { status: "unpersisted"; reason: TaskLedgerUnpersistedReason };
+
+/** 这一轮在途回合的稳定身份：复用账本里已有的 run 快照（无 run 时只能靠旧正文 CAS 防陈旧覆盖）。 */
+type ReworkRoundIdentity = string;
+
+/**
+ * 工单的可变归属指纹（投递前快照 → 补写时比对）：换派活人、换部门、换目标或 run 发送人都算归属已变。
+ * 只收账本里实际会变的字段，不引入新字段；JSON 数组只作等值比对，不落盘。
+ */
+function reworkOwnerOf(rec: AssignedTaskRecord): string {
+	return JSON.stringify([
+		rec.target,
+		rec.assigner,
+		rec.assignerDepartment ?? "",
+		rec.assignerGeneration ?? 0,
+		rec.run?.sender ?? "",
+	]);
+}
+
+function reworkRoundIdentityOf(rec: AssignedTaskRecord): ReworkRoundIdentity {
+	const run = rec.run;
+	if (!run) return "no-run";
+	return `${run.sessionId ?? ""}|${run.generation}|${run.acceptedAt}`;
+}
+
+/**
+ * 结单阶段 1 快照 → 阶段 2 锁内复核用的行指纹（只收会随另一前台动作变化的字段）：
+ * 另一前台 `rework_task` 刚把这行重激活（state/run/返工正文变）或成员在该窗口又交了一版报告时，
+ * 本前台的删除依据已过期；指纹不等即放弃结单，绝不用旧快照删掉别人刚重激活的行。
+ */
+function finishRowFingerprint(rec: AssignedTaskRecord): string {
+	return JSON.stringify([
+		rec.state ?? "",
+		rec.reportedDone === true,
+		rec.run ? `${rec.run.sessionId ?? ""}|${rec.run.generation}|${rec.run.acceptedAt}|${rec.run.started?.at ?? ""}` : "no-run",
+		rec.lastReportText ?? "",
+		rec.lastReworkText ?? "",
+	]);
+}
+
+/** R5 补写结局 → 回执附注：投递已成功，但必须让调用方看见哪一类账本补写没登记。 */
+function describeAcceptedReworkPersist(result: AcceptedReworkPersist, deferred = false): string {
+	const deliveredLabel = deferred ? "正文已并入待启动回合" : "正文已送达";
+	switch (result.status) {
+		case "registered":
+		case "unchanged":
+			return "";
+		case "conflict": {
+			const registered = result.registered;
+			const preview = registered.length > 60 ? `${registered.slice(0, 60)}…` : registered;
+			return `（${deliveredLabel}；但本条账本补写未登记：同一工单另一条已接受返工先登记了最新要求，当前记录以先登记文本「${preview || "（空）"}」为准，请先核对 get_task/[TASKS] 再决定是否重发。）`;
+		}
+		case "stale":
+			return `（${deliveredLabel}；但该工单已换轮、状态或归属已变，本条账本补写未登记，请以 get_task/[TASKS] 为准核对后再处理。）`;
+		case "unpersisted":
+			return `（${deliveredLabel}；但账本补写未登记（${describeUnpersistedReason(result.reason)}），最新返工要求暂未落盘，请先核对 get_task/[TASKS]，勿按同一请求盲目重发。）`;
+	}
+}
+
+/** Linux 下僵尸进程（Z/X）已结束运行但 `kill(pid, 0)` 仍返回 0，按已退出判定。 */
+function isLinuxZombieProcess(pid: number): boolean {
+	if (process.platform !== "linux") return false;
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const rparen = stat.lastIndexOf(")");
+		if (rparen === -1) return false;
+		const state = stat.slice(rparen + 2, rparen + 3);
+		return state === "Z" || state === "X";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * claim 认领者的存活判定。
+ *
+ * - 同进程且带 `ownerInstanceId`：本实例自身不在 `keep` 里的残留（`selfInstanceId` 命中）或已停机实例 → 按已结束清理；
+ *   同进程另一仍在运行的实例 → 视为活着，严禁误清。
+ * - 同进程但不带 `ownerInstanceId`（旧账本或手工固件）：保守按活着保留。
+ * - 跨进程：`kill(pid, 0)` 仍能命中（含 `EPERM`）且非 Linux 僵尸态 → 视为活着；`ESRCH` 或僵尸态视为已退出。
+ * - 缺少合法 `ownerPid` 的旧记录按旧语义当孤儿清理。
+ */
+function claimOwnerAlive(claim: WorktreeClaim | undefined, selfInstanceId?: string): boolean {
+	const pid = claim?.ownerPid;
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+	if (pid === process.pid) {
+		if (!claim?.ownerInstanceId) return true;
+		if (selfInstanceId && claim.ownerInstanceId === selfInstanceId) return false;
+		return isRuntimeInstanceActive(claim.ownerInstanceId);
+	}
+	try {
+		process.kill(pid, 0);
+		return !isLinuxZombieProcess(pid);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 }
 
@@ -622,6 +793,42 @@ export class TaskController {
 	}
 
 	/**
+	 * R5 原地追加投递成功后补持久化最新返工正文（独立单事务，不参与投递闸门）。
+	 *
+	 * 投递已经成功，所以任何一类补写失败都不能回滚、不能重发；返回值必须把「哪类没登记」带回回执。
+	 * CAS 同时校验工单行、同一轮 run 身份与旧正文：并发打回/换轮/结单时放弃写入，并以已登记文本报告冲突，
+	 * 绝不用陈旧正文覆盖别人刚登记的新要求。不引入全局序号，也不跨 await 持锁：没有可靠全序时
+	 * 以「先成功登记」的那条为准。
+	 */
+	private persistAcceptedReworkText(
+		taskId: string,
+		target: string,
+		previous: string | undefined,
+		text: string,
+		round: ReworkRoundIdentity,
+		owner: string | undefined,
+	): AcceptedReworkPersist {
+		const mutation = this.mutateAssignedTasks<AcceptedReworkPersist>(
+			(tasks, markDirty) => {
+				const rec = tasks.get(taskId);
+				if (!rec || rec.target !== target || rec.state !== "active") return { status: "stale" };
+				// 归属必须按「投递前」快照比对：投递等待期部长迁移会改派活人/部门/run 发送人，
+				// 此时仍声称 registered 等于把新归属的登记算到旧派活人头上。
+				if (owner !== undefined && reworkOwnerOf(rec) !== owner) return { status: "stale" };
+				if (reworkRoundIdentityOf(rec) !== round) return { status: "stale" };
+				// 同文也不得事务外早退：等待期别人可能已写进不同正文，必须进事务按旧值 CAS 再判一次。
+				if (rec.lastReworkText === text) return { status: "unchanged" };
+				if (rec.lastReworkText !== previous) return { status: "conflict", registered: rec.lastReworkText ?? "" };
+				rec.lastReworkText = text;
+				markDirty();
+				return { status: "registered" };
+			},
+			{ retry: { attempts: 0, intervalMs: 0 } },
+		);
+		return mutation.applied ? mutation.value : { status: "unpersisted", reason: mutation.reason };
+	}
+
+	/**
 	 * 显式工单打回返工原语：
 	 * 按指定 `taskId` 执行事务性账本激活（R1～R6）、隔离 worktree 重挂与投递调度；
 	 * 彻底与 `sendTalk` 解耦，避免纯对话误触发重跑或靠正文猜测意图。
@@ -714,7 +921,7 @@ export class TaskController {
 			if (existingPending && mergeable) {
 				return {
 					pending: existingPending,
-					prompt: existingPending.reworkPrompt ? `${existingPending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage,
+					prompt: appendReworkPrompt(existingPending.reworkPrompt, reworkMessage),
 					...(wt ? { wt } : {}),
 					merge: true,
 					appendOnly: false,
@@ -759,14 +966,19 @@ export class TaskController {
 		if (signal?.aborted) {
 			return { ok: false, status: "blocked", message: "rework_task 已取消。" };
 		}
+		const sessionLockedHere = Boolean(sessionId && needsLedgerWrite && !this.host.releaseTaskSession);
 		if (sessionId && needsLedgerWrite) {
 			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
 		}
 
 		// 一次锁内判定 + 持久化：激活返工所需的 `active`/`reportedDone`/`generation`/`run`（含 `priorReportKey`）
 		// 必须与「这条返工要跑什么」写在同一个账本事务里，落盘成功之后才发消息、才挂内存队列。
-		const mutation = needsLedgerWrite
-			? this.mutateAssignedTasks((tasks, markDirty): ReworkOutcome => {
+		// 复用既有隔离目录的登记必须在目录共享锁内完成（见 `withReusedWorktree`）：否则 prune 的独占锁
+		// 清理能落在「账本快照之后、本次登记落盘之前」，用旧快照把刚复用的目录删掉。
+		let persistedReworkText = false;
+		const writeMutation = () =>
+			this.mutateAssignedTasks((tasks, markDirty): ReworkOutcome => {
+					persistedReworkText = false;
 					const rec = tasks.get(taskId);
 					if (!rec) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "missing" };
@@ -774,9 +986,28 @@ export class TaskController {
 					if (rec.target !== target.name || !this.canReworkRow(from, rec, true)) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "mismatch" };
 					}
+					// 执行凭据：无 sessionId 的返工登记写不出 `run`（`toStoredTask` 只读 sessionId 行），
+					// 用账本上的目录认领代替，让 prune / merge / drop 看见这份活仍占着原隔离目录。
+					// 清理条件与 `run` 完全一致：交卷/失败/停止/结单/恢复清理时由 `clearTaskRun` 删除；
+					// 有 sessionId 的登记仍以 `run` 为凭据，不写认领。
+					if (sessionId) delete rec.worktreeClaim;
+					// 认领带 owner pid 与本进程实例 id：跨进程与同进程切会话恢复都靠它们判活。
+					else if (plan.wt && !rec.run) {
+						rec.worktreeClaim = {
+							path: plan.wt.path,
+							createdAt: plan.wt.createdAt,
+							ownerPid: process.pid,
+							ownerInstanceId: this.host.instanceId,
+						};
+					}
 					const pending = this.host.pending.get(taskId) as PendingWithDir | undefined;
 					const started = pending?.started !== undefined;
 					const dirReady = pending?.dirReady === true;
+					// 同一成员还有在跑的回合时，隔离返工只能接在队尾：这一格必须落 `queued`，
+					// 否则账本会在成员仍停留在 B 的 worktree 时就宣称 A 已 active（rework/update 入口随之谎报）。
+					// 只认隔离返工（`plan.wt`/`reworkWorktree`）：非隔离走 insert 搭车，没有可还原状态的排队回合。
+					const isolatedQueue = plan.wt !== undefined || pending?.reworkWorktree !== undefined;
+					const queuedBehind = isolatedQueue && !started && this.host.taskQueues.has(target.name);
 					const activeOrphan = rec.state === "active" && isFailedOrphan && !pending;
 					const memberDirInLock = this.host.pool.memberDir(target.name);
 					const delivery = decideDelivery({
@@ -791,9 +1022,10 @@ export class TaskController {
 						plan.pending = pending as PendingWithDir;
 						plan.merge = true;
 						plan.appendOnly = true;
-						plan.prompt = pending?.reworkPrompt ? `${pending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage;
+						plan.prompt = appendReworkPrompt(pending?.reworkPrompt, reworkMessage);
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
 						rec.lastReworkText = cleanText;
+						persistedReworkText = true;
 						this.backfillPriorReportKey(rec);
 						markDirty();
 						return { id: taskId, kind: "R5", plan, delivery: "defer" };
@@ -810,7 +1042,7 @@ export class TaskController {
 							plan.pending = pending;
 							plan.merge = true;
 							plan.appendOnly = true;
-							plan.prompt = pending.reworkPrompt ? `${pending.reworkPrompt}\n\n${reworkMessage}` : reworkMessage;
+							plan.prompt = appendReworkPrompt(pending.reworkPrompt, reworkMessage);
 							rec.state = "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
@@ -822,7 +1054,7 @@ export class TaskController {
 						if (pending && rec.run) {
 							plan.pending = pending;
 							plan.merge = true;
-							rec.state = "active";
+							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
 							rec.run.reworkPrompt = plan.prompt;
@@ -834,13 +1066,13 @@ export class TaskController {
 						if (pending) {
 							plan.pending = pending;
 							plan.merge = true;
-							rec.state = "active";
+							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
 							markDirty();
 							return { id: taskId, kind: "R2b", plan, delivery };
 						}
-						rec.state = "active";
+						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.lastReworkText = cleanText;
 						rec.generation = plan.pending.generation;
@@ -849,7 +1081,7 @@ export class TaskController {
 						return { id: taskId, kind: "R1", plan, delivery: "schedule" };
 					}
 					if (activeOrphan) {
-						rec.state = "active";
+						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.lastReworkText = cleanText;
 						rec.generation = plan.pending.generation;
@@ -858,35 +1090,61 @@ export class TaskController {
 						return { id: taskId, kind: "R1", plan, delivery: "schedule" };
 					}
 					if (rec.state === "active" && plan.wt && memberDirInLock !== plan.wt.path) {
+						// 返工指令要等前一条活收尾才轮到，账本不能提前把它写成 active。
+						if (queuedBehind) {
+							rec.state = "queued";
+							markDirty();
+						}
 						const live = this.host.pending.get(taskId) as PendingWithDir | undefined;
 						if (live) {
 							plan.pending = live;
 							if (live.started === undefined) plan.merge = true;
 						}
+						// 无论那一轮是否已经开跑，最新返工要求都要与本次激活写在同一个账本事务里；
+						// 已开跑时只追加正文、不碰 generation/run（活回合的凭据属于它自己）。
+						rec.lastReworkText = cleanText;
+						markDirty();
 						if (!live?.started && sessionId) {
 							rec.generation = plan.pending.generation;
 							rec.run = toRunSnapshot({ ...plan.pending, reworkPrompt: plan.prompt }, sessionId);
-							rec.lastReworkText = cleanText;
 							this.backfillPriorReportKey(rec);
-							markDirty();
 						}
 						return { id: taskId, kind: "R4", plan, delivery };
 					}
 					if (rec.state === "active" && plan.wt && memberDirInLock === plan.wt.path) {
 						const live = this.host.pending.get(taskId) as PendingWithDir | undefined;
-						if (live && live.started === undefined && rec.run) {
+						if (live && live.started === undefined) {
 							plan.pending = live;
 							plan.merge = true;
-							rec.run.reworkPrompt = plan.prompt;
+							if (rec.run) {
+								rec.run.reworkPrompt = plan.prompt;
+								this.backfillPriorReportKey(rec);
+							}
 							rec.lastReworkText = cleanText;
-							this.backfillPriorReportKey(rec);
+							persistedReworkText = true;
 							markDirty();
 						}
 						return { id: taskId, kind: "R5", plan, delivery };
 					}
 					return { id: taskId, kind: "R5", plan, delivery };
-				})
-			: undefined;
+				});
+
+		let mutation: TaskStoreMutation<ReworkOutcome> | undefined;
+		if (needsLedgerWrite) {
+			if (plan.wt) {
+				const guarded = this.host.withReusedWorktree(taskId, plan.wt, writeMutation);
+				if (!guarded.ok) {
+					if (sessionLockedHere) {
+						this.host.releaseTaskSession?.();
+						this.host.releaseTaskSession = undefined;
+					}
+					return { ok: false, status: "blocked", message: guarded.reason };
+				}
+				mutation = guarded.value;
+			} else {
+				mutation = writeMutation();
+			}
+		}
 
 		if (mutation && !mutation.applied) {
 			return {
@@ -905,6 +1163,10 @@ export class TaskController {
 				message: `任务 ${taskId} 的返工正文未发出：账本读失败（${(error as Error).message}）。`,
 			};
 		}
+		// R5 投递后的补写以「投递前」这一版为 CAS 基准：投递期间另一条已接受返工可能先登记，
+		// 用投递后的新快照去比对会把那次登记当成“旧值”而覆盖掉它（并发丢最新要求）。
+		const persistBase = authoritative.get(taskId);
+		const persistRound = persistBase ? reworkRoundIdentityOf(persistBase) : "no-run";
 
 		const outcome: ReworkOutcome = mutation
 			? mutation.value
@@ -1056,6 +1318,22 @@ export class TaskController {
 			return { ok: false, status: "error", message: [...new Set(misses.reasons)].join("；") };
 		}
 
+		// R5 原地追加根本不进基础事务（锁忙绝不能拦住这一轮 steer，见 ReworkKind 表）：投递成功后
+		// 再单独补一次「只写 lastReworkText」的单事务；若本次基础事务已经把 `lastReworkText` 落盘
+		// （`persistedReworkText`），不再重复无重试补写，避免锁忙误报「暂未落盘」。
+		let persistNote = "";
+		if (outcome.kind === "R5" && !outcome.plan.appendOnly && !(persistedReworkText && mutation?.applied)) {
+			const persisted = this.persistAcceptedReworkText(
+				taskId,
+				target.name,
+				persistBase?.lastReworkText,
+				cleanText,
+				persistRound,
+				persistBase ? reworkOwnerOf(persistBase) : undefined,
+			);
+			persistNote = describeAcceptedReworkPersist(persisted, outcome.delivery === "defer");
+		}
+
 		this.host.emitViz({
 			kind: "message",
 			from,
@@ -1066,12 +1344,16 @@ export class TaskController {
 			taskId,
 			summary: cleanText,
 		});
+		// 回执必须是账本上的真实状态：隔离返工接在别人队尾时是 `queued`，不能对派活人谎报「已 active」。
+		const finalState = authoritative.get(taskId)?.state;
+		const stateNote = finalState === "queued" ? "（已排队，等待该成员当前任务结束后自动切回工作树执行）" : "";
 		return {
 			ok: true,
 			taskId,
 			target: target.name,
 			codename: target.codename,
-			message: `已打回 ${target.codename}(${target.name}) 返工任务 ${taskId}。`,
+			...(finalState ? { state: finalState } : {}),
+			message: `已打回 ${target.codename}(${target.name}) 返工任务 ${taskId}${stateNote}。${persistNote}`,
 		};
 	}
 
@@ -1260,14 +1542,36 @@ export class TaskController {
 	 */
 	private releaseAbandonedPending(taskId: string, plan: ReworkPlan): void {
 		if (plan.merge) return;
-		if (this.host.pending.get(taskId) !== plan.pending) return;
-		this.host.pending.delete(taskId);
-		this.host.concurrentTasks.delete(taskId);
-		plan.pending.cancellation.abort();
+		if (this.host.pending.get(taskId) === plan.pending) {
+			this.host.pending.delete(taskId);
+			this.host.concurrentTasks.delete(taskId);
+			plan.pending.cancellation.abort();
+		}
+		// 仅当本实例对该 taskId 已无任何在途/排队 pending 时才释放无 sessionId 认领，
+		// 避免 R5 join 失败或并发落败方误清同实例另一条活回合的 worktreeClaim。
+		if (plan.wt && !this.host.options.sessionId && !this.host.pending.has(taskId)) {
+			try {
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(taskId);
+					if (!rec || rec.run || rec.worktreeClaim?.ownerInstanceId !== this.host.instanceId) return;
+					clearTaskRun(rec);
+					markDirty();
+				});
+			} catch {
+				// 落空释放失败不影响主路径，后续恢复或停机会按 ownerInstanceId 补清。
+			}
+		}
 	}
 
 	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
 		this.host.reload();
+		// 读坏 ≠ 空账本：先回一条可辨认的读错，而不是在空/旧内存快照上回答「找不到任务」。
+		const ledgerFault = this.host.taskStore.readFault;
+		if (ledgerFault) {
+			return ledgerFault.message.startsWith(TASK_LEDGER_UNREADABLE_PREFIX)
+				? ledgerFault.message
+				: `${TASK_LEDGER_UNREADABLE_PREFIX}：${ledgerFault.message}`;
+		}
 		const now = Date.now();
 		const formatInlinePlan = (plan: TaskPlanSnapshot | undefined): string => {
 			if (!plan || plan.steps.length === 0) return "";
@@ -1303,7 +1607,7 @@ export class TaskController {
 			if (pending) {
 				return `[TASK ${cleanId}]\n状态：active\n负责人：${this.host.codenameOf(pending.target)}\n派活人：${pending.sender}\n\n${pending.text}`;
 			}
-			return `找不到任务：${cleanId}`;
+			return `${TASK_NOT_FOUND_PREFIX}${cleanId}`;
 		}
 
 		const allRecords = [...this.host.assignedTasks.values()];
@@ -1482,6 +1786,16 @@ export class TaskController {
 		const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
 
+		// 关闸（进程退出中）：TaskStore 的 closing 分支只改内存不落盘，若照常走两阶段结单，
+		// 对外会回「已结单/已持久化」，而盘上任务仍在、重开后会复活，报告/历史也会与账本撕开。
+		// 退出期不结单：磁盘原样不动，如实回一个「未落盘」的非成功回执，重启后任务仍在、重新结单即可。
+		if (this.host.closing) {
+			return {
+				ok: false,
+				message: `结单未执行：steward 正在退出，本次不会写入任务账本（磁盘保持原样，报告/历史也未落盘）；重启后任务仍在，请在重启后重新结单。`,
+			};
+		}
+
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
 		const checkOpenDescendants = (allOpen: ReadonlyMap<string, AssignedTaskRecord>, liveTarget: string): string | undefined => {
 			if (outcome !== "done") return undefined;
@@ -1563,6 +1877,10 @@ export class TaskController {
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
+		// 阶段 1 快照：Phase 2 锁内复核必须确认「这行还是启动结单时那一行」。
+		// 5s 中止窗口里另一前台可能已 `rework_task` 重激活（state/run/返工正文变）或收到新报告；
+		// 只查行在不在会把刚重激活的行当成旧行删掉（双前台 A 结单 / B 打回丢返工）。
+		const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
 
 		// 跨前台取消保护：若工单正在另一个仍在线的前台会话运行，当前前台无法发 abort 中止对方回合，直接拒绝而非假报取消成功。
 		if (outcome === "cancelled" && !pendingJob) {
@@ -1664,10 +1982,25 @@ export class TaskController {
 				this.host.concurrentTasks.delete(cleanId);
 			}
 		};
+		// 阶段 1 的 await 窗口（最多 5s）里可能刚好进入退出窗口：此时再改账本只会命中 TaskStore
+		// 的 closing 内存分支，外部却拿到成功。先回滚阶段 1 的中止标记，再如实回「退出期未落盘」。
+		if (this.host.closing) {
+			rollbackPhase1Abort();
+			return {
+				ok: false,
+				message: `结单未执行：steward 正在退出，本次不会写入任务账本（磁盘保持原样，报告/历史也未落盘）；重启后任务仍在，请在重启后重新结单。`,
+			};
+		}
 		try {
 			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
 				const live = tasks.get(cleanId);
 				if (!live) return undefined;
+				// 阶段 1→2 行身份复核：等待期被另一前台打回重激活/换轮/改写交付正文或返工正文时，
+				// 本前台的删除依据已失效（参照 persistAcceptedReworkText 的「锁内按快照比对」写法）。
+				if (finishSnapshot !== undefined && finishRowFingerprint(live) !== finishSnapshot) {
+					rejectedReason = `结单复核冲突：任务 ${cleanId} 在结单等待期已被另一个前台打回/重新激活或收到新报告（state、run 轮次或正文已变），本次结单未写入报告、历史与指标，请刷新后重新确认。`;
+					return undefined;
+				}
 				// 阶段 1→2 锁内二次复核权限与未结子单（防止 5s await 窗口内新派子单或换任导致的 TOCTOU）。
 				const liveTeam = this.host.reload();
 				const liveVerdict = authorize(liveTeam, {
@@ -2009,6 +2342,11 @@ export class TaskController {
 		taskIdRaw: string,
 		patch: TaskPatchInput,
 	): Promise<UpdateTaskResult> {
+		if (this.host.closing) {
+			// 关闭期是「只收尾、不落新账」：绝不能走 TaskStore.mutate(closing) 的回调+afterWrite，
+			// 否则长转短会删掉旧账本仍在引用的正文，长转长会写出账本未提交的错配正文却假报成功。
+			return { ok: false, status: "blocked", message: "团队正在关闭，update_task 已拒绝（关闭期不落新账本）。" };
+		}
 		this.host.reload();
 		const cleanId = taskIdRaw.trim();
 		if (!cleanId) return { ok: false, status: "blocked", message: "update_task 的 taskId 不能为空" };
@@ -2044,20 +2382,35 @@ export class TaskController {
 			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 恢复工作后再修改成员任务。" };
 		}
 
-		// 新工单优先用落盘的结构化契约合并（无损）；旧账本没有 `brief` 才回落到解析正文。
-		const merged = mergeTaskBrief(record.text, patch, record.brief);
-		const { text: nextText, files: nextFiles } = merged;
-		const warnings =
-			record.target !== "boss" && patch.files !== undefined
-				? this.collectFileOverlapWarnings(record.target, nextFiles)
-				: [];
-
+		// 锁内基于最新 `rec.text/rec.brief` 重算：锁外快照可能已被另一进程改写，
+		// 拿旧快照拼正文再盲写会把对方刚写入的 context/files 抹掉（跨进程后写覆盖）。
 		let prevState: TaskLifecycleState = record.state;
+		let nextText = record.text;
+		let nextFiles: string[] = [];
+		let warnings: string[] = [];
+		let bodyRollback: { path: string; previous: string | undefined } | undefined;
+		let oldBodyPath: string | undefined;
+		const restoreBody = (): void => {
+			if (!bodyRollback) return;
+			try {
+				if (bodyRollback.previous === undefined) rmSync(bodyRollback.path, { force: true });
+				else writeTextAtomic(bodyRollback.path, bodyRollback.previous);
+			} catch (error) {
+				this.host.onWarning(`更新任务正文失败，且回滚旧正文失败：${(error as Error).message}`);
+			}
+		};
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(cleanId);
 				if (!rec) throw new Error(`任务 ${cleanId} 已不存在`);
 				prevState = rec.state;
+				const merged = mergeTaskBrief(rec.text, patch, rec.brief);
+				nextText = merged.text;
+				nextFiles = merged.files;
+				warnings =
+					rec.target !== "boss" && patch.files !== undefined
+						? this.collectFileOverlapWarnings(rec.target, nextFiles)
+						: [];
 				if (patch.title !== undefined) {
 					const nextTitle = normalizeTaskTitle(patch.title);
 					if (nextTitle) rec.title = nextTitle;
@@ -2065,30 +2418,41 @@ export class TaskController {
 				}
 				rec.text = nextText;
 				rec.brief = merged.brief;
-				if (rec.run) {
+				// `patch.files` 未传时正文里的 files 也可能来自对方刚写入的契约，
+				// 这里只同步正文，绝不顺手改写（或删掉）`run.files`。
+				if (rec.run && patch.files !== undefined) {
 					if (nextFiles.length > 0) rec.run.files = nextFiles;
 					else delete rec.run.files;
 				}
 				const taskFilePath = taskBodyFile(this.host.paths, cleanId);
 				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
-					try {
-						mkdirSync(dirname(taskFilePath), { recursive: true });
-						writeFileSync(taskFilePath, nextText, "utf8");
-						// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
-						rec.taskFile = taskFilePath;
-					} catch {
-						// 落盘失败不阻断修改。
-					}
+					// 账本是权威：先把旧正文留在内存，再原子替换正文并记 rollback，账本写失败时
+					// 在同一把锁内恢复，读者不会看到「新正文 + 旧账本」。
+					const previous = existsSync(taskFilePath) ? readFileSync(taskFilePath, "utf8") : undefined;
+					writeTextAtomic(taskFilePath, nextText);
+					bodyRollback = { path: taskFilePath, previous };
+					// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
+					rec.taskFile = taskFilePath;
 				} else if (rec.taskFile) {
 					delete rec.taskFile;
-					try {
-						unlinkSync(taskFilePath);
-					} catch {
-						// ignore
-					}
+					// 旧正文等账本真正落盘后再删；账本失败时旧账本仍要能指向旧正文。
+					oldBodyPath = taskFilePath;
 				}
 				markDirty();
-			}, { strict: true });
+			}, {
+				strict: true,
+				onFailure: restoreBody,
+				afterWrite: () => {
+					if (!oldBodyPath) return;
+					try {
+						unlinkSync(oldBodyPath);
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+							this.host.onWarning(`任务正文已改短，但旧正文清理失败：${(error as Error).message}`);
+						}
+					}
+				},
+			});
 		} catch (error) {
 			return { ok: false, status: "error", message: `修改任务失败：${(error as Error).message}` };
 		}
@@ -2119,39 +2483,78 @@ export class TaskController {
 				taskId: cleanId,
 				target: "boss",
 				codename: "boss",
-				message: `已更新根任务 ${cleanId}（已同步至最新 [TASKS]）。`,
+				message: `已更新根任务 ${cleanId}（契约已保存到任务账本，下一轮 [TASKS] 会刷新）。`,
 			};
 		}
 
 		const codename = this.host.codenameOf(record.target);
 		// 待验收单的契约修订必须真把工单打回返工（成员才会看到可执行的 Current）；
 		// `sendTalk` 也会拒（暂停/账本未落盘/会话不可用），那时不能对上级假报「已重激活」。
+		// 契约已经落账本；[TASKS] 热推送与活动回合唤醒都只是尽力而为：
+		// setContext 在没有 rack 时直接返回、吞掉 push 错误，insert 也可能等完整个空闲回合（默认 900s）。
+		// 这里只后台发起，不让更新回执等它们，也不把「无人确认」说成「已同步」。
 		let reactivateError: string | undefined;
+		let reworkConfirmed = false;
+		let reworkUnconfirmed = false;
+		let reloadError: string | undefined;
+		let settledState: TaskLifecycleState | undefined;
 		if (prevState === "pending_review") {
-			const reactivated = await this.reworkTask(
-				actor,
-				cleanId,
-				`任务 ${cleanId} 契约已更新，请按最新状态块 [TASKS] 完成调整后重新提交验收。`,
+			// 返工正文/状态可能已经落账，而 reworkTask 还卡在无确认的同步/唤醒上；边界只短期观察，
+			// 超时或异常不能被当成「整个更新失败」，也不能据此再触发一次返工。
+			const observation = await observeRework(
+				this.reworkTask(
+					actor,
+					cleanId,
+					`任务 ${cleanId} 契约已更新，请按最新状态块 [TASKS] 完成调整后重新提交验收。`,
+				),
 			);
-			if (!reactivated.ok) {
-				reactivateError = reactivated.message ?? "返工未激活";
-				await this.host.syncMemberContext(record.target, true).catch(() => {});
+			if (observation.status === "settled") {
+				try {
+					this.reloadAssignedTasks(true);
+					const readFault = this.host.taskStore.readFault;
+					if (readFault) {
+						reloadError = readFault.message;
+					} else {
+						settledState = this.host.assignedTasks.get(cleanId)?.state;
+					}
+				} catch (error) {
+					// 账本读失败不影响已保存的契约：按未确认回报，但必须显式标记「重读失败」——
+					// 只留一个缺席的 `state` 会让调用方把它误读成「状态正常」。
+					reloadError = error instanceof Error ? error.message : String(error);
+				}
+				if (observation.result.ok && (settledState === "active" || settledState === "queued")) {
+					reworkConfirmed = true;
+				} else if (!observation.result.ok && settledState === "pending_review") {
+					// 账本仍停在 pending_review：这是明确拒绝，不是投递异常。
+					reactivateError = observation.result.message ?? "返工未激活";
+					void this.host.syncMemberContext(record.target, true).catch(() => {});
+				} else {
+					// reworkTask 已报错但账本已变成 active/queued，或成功却未见状态：不硬判成功/失败。
+					reworkUnconfirmed = true;
+				}
+			} else {
+				reworkUnconfirmed = true;
 			}
 		} else {
-			await this.host.syncMemberContext(record.target, true).catch(() => {});
+			void this.host.syncMemberContext(record.target, true).catch(() => {});
 			if (prevState === "active") {
 				const targetMember = this.host.team.members[record.target];
 				const streaming = targetMember && isSuperiorOf(this.host.team, actor, targetMember) ? "steer" : "followUp";
+				// 状态块是否已推到活动会话无从确认（也没有确认回执），唤醒必须指向账本而不是未经确认的 [TASKS]。
 				void this.host.pool
 					.insert(
 						record.target,
-						`[from ${actorLabel}]\n任务 ${cleanId} 契约已更新（见下方最新状态块 [TASKS]），请按新契约推进。`,
+						`[from ${actorLabel}]\n任务 ${cleanId} 契约已在账本更新，请调用 get_task({ taskId: "${cleanId}" }) 核对最新正文后按新契约推进。`,
 						undefined,
 						streaming,
 					)
 					.catch(() => {});
 			}
 		}
+		const syncNote = prevState === "active"
+			? `[TASKS] 即时同步与活动回合唤醒均为尽力而为，未确认送达时成员下一轮/重连或 get_task({ taskId: "${cleanId}" }) 会读到最新契约`
+			: `[TASKS] 即时同步为尽力而为，未确认送达时成员下一轮/重连或 get_task({ taskId: "${cleanId}" }) 会读到最新契约`;
+		const confirmedState = settledState === "queued" ? "queued" : "active";
 		this.host.emitViz({
 			kind: "message",
 			from: actor,
@@ -2168,14 +2571,20 @@ export class TaskController {
 			taskId: cleanId,
 			target: record.target,
 			codename,
-			...(prevState === "pending_review" && !reactivateError ? { reactivated: true } : {}),
+			state: prevState === "pending_review" ? settledState : prevState,
+			...(reloadError ? { stateReloadFailed: true as const } : {}),
+			...(reworkConfirmed ? { reactivated: true } : {}),
 			...(warnings.length > 0 ? { warnings } : {}),
 			message:
 				prevState !== "pending_review"
-					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）。`
-					: reactivateError
-						? `已更新 ${codename} 的任务 ${cleanId}，但返工未激活（${reactivateError}）；成员没有按新契约重做，请稍后重试或改派。`
-						: `已更新 ${codename} 的任务 ${cleanId}（状态：已重激活为 active）。`,
+					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）；契约已保存到任务账本，${syncNote}，无需重复调用 update_task。`
+					: reworkConfirmed
+						? `已更新 ${codename} 的任务 ${cleanId}（状态：${confirmedState === "queued" ? "已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行" : "已重激活为 active"}）；契约已保存到任务账本，返工已确认。`
+						: reworkUnconfirmed
+							? reloadError
+								? `已更新 ${codename} 的任务 ${cleanId}，契约已保存，但账本重读失败（${reloadError}），当前状态未知，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
+								: `已更新 ${codename} 的任务 ${cleanId}，契约已保存，返工结果未确认，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
+							: `已更新 ${codename} 的任务 ${cleanId}，契约已保存到任务账本，但返工未激活（${reactivateError}）；如需继续，请核对原因后调用 rework_task 或改派，无需重复调用 update_task。`,
 		};
 	}
 
@@ -2317,12 +2726,18 @@ export class TaskController {
 			const candidates = [...tasks.values()].filter(
 				(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
 			);
-			candidates.sort((a, b) => {
-				const rankA = a.state === "active" ? 0 : 1;
-				const rankB = b.state === "active" ? 0 : 1;
-				return rankA - rankB || b.createdAt - a.createdAt;
-			});
-			parentId = candidates[0]?.taskId;
+			// 活跃优先于排队；只有唯一候选才允许静默挂载。多个候选无法判断真实意图，
+			// 必须让调用方显式指定 parentTaskId，避免“静默选最新”把子单挂到错误父单。
+			const activeCandidates = candidates.filter((rec) => rec.state === "active");
+			const queuedCandidates = candidates.filter((rec) => rec.state === "queued");
+			const pool = activeCandidates.length > 0 ? activeCandidates : queuedCandidates;
+			if (pool.length > 1) {
+				const stateLabel = activeCandidates.length > 0 ? "活跃" : "排队";
+				throw new Error(
+					`发现多个${stateLabel}父任务（${pool.map((rec) => rec.taskId).join("、")}），必须显式指定 parentTaskId 才能挂接子任务。`,
+				);
+			}
+			parentId = pool[0]?.taskId;
 		}
 
 		if (!parentId) return { rootTaskId: taskId };
@@ -2610,7 +3025,7 @@ export class TaskController {
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const row = tasks.get(taskId);
 					if (row?.run) {
-						delete row.run;
+						clearTaskRun(row);
 						markDirty();
 					}
 				});
@@ -2641,7 +3056,7 @@ export class TaskController {
 					this.mutateAssignedTasks((tasks, markDirty) => {
 						const row = tasks.get(taskId);
 						if (row?.run) {
-							delete row.run;
+							clearTaskRun(row);
 							markDirty();
 						}
 					});
@@ -2715,6 +3130,25 @@ export class TaskController {
 	}
 
 	resumeTasks(interrupted?: readonly ReloadTask[]): number {
+		// 账本损坏时整轮崩溃恢复都必须降级成「跳过 + 告警」：724249e 起读坏会抛
+		// TaskLedgerCorruptError，若直接冒到 reload/resume 主链，连后面的 boss 缓冲回放
+		// 一起断掉。fail-closed 口径不变：账本原样不动，读坏由 get_task/状态块继续报错。
+		try {
+			return this.resumeTasksInner(interrupted);
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，本轮中断恢复已暂停并保留现场：${(error as Error).message}`);
+			return 0;
+		}
+	}
+
+	private resumeTasksInner(interrupted?: readonly ReloadTask[]): number {
+		// 崩溃恢复：只写过 `worktreeClaim`、没有 `run` 的行没有可重投的 session 快照，
+		// 但认领会永久挡住 prune/merge/drop。这里在恢复入口先安全释放孤儿认领；
+		// handoff 里仍在内存中的任务必须保留，只有真正无人接管的 claim-only 行才清。
+		this.releaseOrphanedWorktreeClaims(interrupted);
+		// 报告已先于账本发布、但进程在清 run 前被杀：报告新于本轮起跑，即视为已结算，
+		// 清掉残留 run 并推进 pending_review，避免完成后仍占着 worktree 凭据。
+		this.reconcilePublishedRuns(interrupted);
 		const { sessionId } = this.host.options;
 		if (interrupted ? !interrupted.length : !sessionId || !readTasks(this.host.paths).some((t) => t.sessionId === sessionId)) {
 			return 0;
@@ -2734,7 +3168,7 @@ export class TaskController {
 					if (row.state !== "pending_review" && !row.reportedDone && !row.lastReportText) {
 						tasks.delete(id);
 					} else {
-						delete row.run;
+						clearTaskRun(row);
 					}
 					markDirty();
 				}
@@ -2750,6 +3184,128 @@ export class TaskController {
 			resumed += this.resumeOne(taskId, resumingPending, reportFile(this.host.paths, taskId));
 		}
 		return resumed;
+	}
+
+	/**
+	 * 实例停机（非暂停）时释放本实例认领且无 `run` 的 `worktreeClaim`，
+	 * 避免同进程 `/new` 或切团队后遗留假活认领长期锁住隔离工作树。
+	 */
+	releaseOwnWorktreeClaims(): void {
+		if (!existsSync(this.host.paths.tasks)) return;
+		const selfId = this.host.instanceId;
+		const isOwn = (rec: { run?: unknown; worktreeClaim?: WorktreeClaim }): boolean =>
+			rec.worktreeClaim?.ownerInstanceId === selfId && !rec.run;
+		let hasOwn = false;
+		try {
+			hasOwn = [...readTaskLedger(this.host.paths).values()].some(isOwn);
+		} catch {
+			return;
+		}
+		if (!hasOwn) return;
+		try {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				let changed = false;
+				for (const rec of tasks.values()) {
+					if (!isOwn(rec)) continue;
+					clearTaskRun(rec);
+					markDirty();
+					changed = true;
+				}
+				return changed;
+			});
+		} catch {
+			// 锁忙或写盘失败不阻断停机：本实例已从活跃表注销，后续恢复会按 ownerInstanceId 补清。
+		}
+	}
+
+	/**
+	 * 释放没有 `run`、且认领者已经不在的孤儿 `worktreeClaim`；仍在 handoff/pending 里的、
+	 * 以及认领者（`ownerPid`/`ownerInstanceId`）仍活着的任务必须保留。
+	 */
+	private releaseOrphanedWorktreeClaims(interrupted?: readonly ReloadTask[]): void {
+		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
+		for (const taskId of this.host.pending.keys()) keep.add(taskId);
+		const selfId = this.host.instanceId;
+		const orphaned = (rec: { taskId: string; run?: unknown; worktreeClaim?: WorktreeClaim }): boolean =>
+			Boolean(rec.worktreeClaim) && !rec.run && !keep.has(rec.taskId) && !claimOwnerAlive(rec.worktreeClaim, selfId);
+		// 先无锁扫一遍：没有候选时不写账本，避免恢复入口凭空多出一次写盘失败告警。
+		// 读坏时只跳过这一步（后面还有账本读，顶层 resumeTasks 会统一收口告警）。
+		let hasCandidate = false;
+		try {
+			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(orphaned);
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，跳过无主 worktree 认领清理：${(error as Error).message}`);
+			return;
+		}
+		if (!hasCandidate) return;
+		try {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				let changed = false;
+				for (const rec of tasks.values()) {
+					if (!orphaned(rec)) continue;
+					clearTaskRun(rec);
+					markDirty();
+					changed = true;
+				}
+				return changed;
+			});
+		} catch (error) {
+			this.host.onWarning(`清理无主 worktree 认领失败，保留现场供下次恢复：${(error as Error).message}`);
+		}
+	}
+
+	/** 报告已发布但账本还留着旧 run 的崩溃窗口：按「本会话已报完 + 报告新于本轮起跑」补齐 pending_review 并清 run。 */
+	private reconcilePublishedRuns(interrupted?: readonly ReloadTask[]): void {
+		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
+		for (const taskId of this.host.pending.keys()) keep.add(taskId);
+		const isReconcilable = (rec: AssignedTaskRecord): boolean => {
+			const run = rec.run;
+			if (!run || keep.has(rec.taskId)) return false;
+			// 仅 `settleDeliveredReport`（`report(done)` 后）存在「先发布报告、再写账本清 run」的崩溃窗口；
+			// 普通收尾先写账本再在 afterWrite 发布报告，绝不能把未报完的在途回合提前推成 pending_review。
+			if (rec.reportedDone !== true) return false;
+			// 多前台并发下只收口本会话的 run，避免误抢另一活跃前台正在收尾的任务。
+			if (this.host.options.sessionId && run.sessionId && run.sessionId !== this.host.options.sessionId) return false;
+			const startedAt = run.started?.at;
+			if (startedAt === undefined) return false;
+			const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
+			return snap !== undefined && snap.mtimeMs > startedAt;
+		};
+		// 同样先扫候选报告：没有命中行就不进锁写账本。
+		let hasPublished = false;
+		try {
+			hasPublished = [...readTaskLedger(this.host.paths).values()].some(isReconcilable);
+		} catch (error) {
+			this.host.onWarning(`任务账本不可读，跳过已发布报告对齐：${(error as Error).message}`);
+			return;
+		}
+		if (!hasPublished) return;
+		try {
+			this.mutateAssignedTasks((tasks, markDirty) => {
+				let changed = false;
+				for (const rec of tasks.values()) {
+					if (!isReconcilable(rec)) continue;
+					const run = rec.run!;
+					if (run.reworkPrompt || run.reworkWorktree || run.priorReportKey) {
+						if (!isTaskReportSettled(this.host.paths, {
+							taskId: rec.taskId,
+							...(run.reworkPrompt ? { reworkPrompt: run.reworkPrompt } : {}),
+							...(run.reworkWorktree ? { reworkWorktree: run.reworkWorktree } : {}),
+							...(run.priorReportKey ? { priorReportKey: run.priorReportKey } : {}),
+							acceptedAt: run.acceptedAt,
+							...(run.started ? { started: run.started } : {}),
+						})) continue;
+					}
+					rec.state = "pending_review";
+					clearTaskRun(rec);
+					markDirty();
+					changed = true;
+				}
+				return changed;
+			});
+		} catch (error) {
+			this.host.onWarning(`对齐已发布报告失败，保留现场供下次恢复：${(error as Error).message}`);
+		}
 	}
 
 	/** 恢复一条中断的工单：返回是否真的排上了回合（写盘失败/已撤回一律计为未恢复）。 */
@@ -2865,7 +3421,7 @@ export class TaskController {
 					if (!rec) return;
 					if (rec.reportedDone || rec.state === "pending_review") {
 						if (rec.run) {
-							delete rec.run;
+							clearTaskRun(rec);
 							markDirty();
 						}
 					} else {
@@ -2990,12 +3546,16 @@ export class TaskController {
 				: assigner === "boss"
 					? "boss"
 					: this.host.codenameOf(assigner);
-			// strict：这一行是「已开工」的唯一盘上凭据，必须真写进 `tasks.json` 统一账本。
+			// strict：这一行是重启恢复的唯一盘上凭据，必须真写进 `tasks.json` 统一账本。
 			try {
+				const isolatedRework = pending.reworkPrompt !== undefined && pending.reworkWorktree !== undefined;
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const existing = tasks.get(taskId);
 					if (existing) {
-						if (existing.state === "queued" && !previous) {
+						// 隔离返工在恢复时也要等真正切目录；此前保持 queued，避免重启后先亮 active。
+						if (isolatedRework && pending.resuming && existing.state === "active") {
+							existing.state = "queued";
+						} else if (existing.state === "queued" && !previous && !isolatedRework) {
 							existing.state = "active";
 						}
 						markDirty();
@@ -3199,7 +3759,16 @@ export class TaskController {
 			const resumeNote = pending.reworkWorktree
 				? `（注：上次返工因会话中断未完成，请先核对当前 worktree 已有改动再继续完成任务 ${taskId}。）`
 				: `（注：上次返工因会话中断未完成，请先核对已有改动再继续完成任务 ${taskId}。）`;
-			const parts = [pending.reworkPrompt, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
+			// 起跑提示指向最新契约，不重贴排队时暂存的旧正文：最新一段返工正文已由 `reworkTask` 落进
+			// `lastReworkText`（[TASKS] 的「最新返工要求」/`get_task` 可读），开跑那一刻以账本为准；
+			// 更早的合并段账本只保留最后一段，仍随提示词带上，避免窗口期正文被静默吞掉。
+			const latest = this.host.assignedTasks.get(taskId)?.lastReworkText?.trim();
+			const segments = pending.reworkPrompt.split("\n\n");
+			// 只有确认末段就是账本里的最新返工正文才省掉它；对不上（契约又被改过）时宁可整段带上，不静默丢正文。
+			const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
+			const supplemental = keep.join("\n\n").trim();
+			const trigger = `继续任务 ${taskId} 的返工：返工要求以最新契约为准（见下方最新状态块 [TASKS]，需要全文时调用 get_task({ taskId: "${taskId}" }) 读取最新返工要求）。`;
+			const parts = [messageFrom(pending.sender, trigger), supplemental || undefined, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
 			return {
 				prompt: parts.join("\n\n"),
 				nextSnapshot: { generation },
@@ -3246,9 +3815,9 @@ export class TaskController {
 		let refused: string | undefined;
 		let published = false;
 		let wroteMetricDone = false;
-		// 单次 `state.sqlite` 独占锁内先验证归属并原子推进 `tasks.json` 至 `pending_review`，
-		// 待账本提交成功后再在同把锁内的 `afterWrite` 原子落盘报告（`renameSync`）与指标，
-		// 既杜绝跨前台覆写窗口，也避免账本写失败时留下孤立覆写报告。
+		// 单次 `state.sqlite` 独占锁内先验证归属并原子发布报告（`renameSync`），再推进
+		// `tasks.json` 至 `pending_review` 并清 `run`；指标仍留在 `afterWrite`。
+		// 这样两步之间被杀也只会留下「报告在、run 未清」，可在下次启动按报告 mtime 自愈。
 		const mutation = this.mutateAssignedTasks(
 			(tasks, markDirty) => {
 				const rec = tasks.get(taskId);
@@ -3277,14 +3846,15 @@ export class TaskController {
 					outcome: { status: "done", text: "" },
 					cleanupWarning,
 				});
-				// 两阶段提交（同在 `state.sqlite` 独占锁内）：
-				// 1) 先校验目标非目录且暂存 `tmp` 报告文件 —— 若目标占为目录（EISDIR）或 `reports/` 不可写则直接早退不 `markDirty`，保住 `rec.run` 供恢复重结算；
-				// 2) `tasks.json` 原子写盘成功后，在下方 `afterWrite` 内用 `renameSync(tmp, reportPath)` 原子发布终版报告，
-				//    避免账本写盘失败时提前覆写已有报告。
+				// 先在锁内原子发布报告，再推进 `pending_review` 并清 `run`：
+				// 若报告落盘失败，账本保持原样（`run` 仍在）供恢复重结算；
+				// 绝不再出现「账本已清 run、报告还没 rename」的丢报告窗口。
 				try {
 					if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
 					mkdirSync(this.host.paths.reports, { recursive: true });
 					writeFileSync(tmp, body, "utf8");
+					renameSync(tmp, reportPath);
+					published = true;
 				} catch {
 					try {
 						unlinkSync(tmp);
@@ -3303,13 +3873,17 @@ export class TaskController {
 				}
 				if (
 					this.host.options.sessionId &&
-					ownStarted !== undefined &&
 					rec.run?.sessionId === this.host.options.sessionId &&
-					rec.run.started?.at === ownStarted
+					// 排队中（`ownStarted` 还没写）的返工轮也要清：交卷已登记、这一轮不再跑，
+					// 残留 run 只会把这条已可验收的工单钉成「在途」；但不能拿 `ownStarted === undefined`
+					// 去误伤已起跑或已换轮的新 run。
+					(ownStarted === undefined ? rec.run.started === undefined : rec.run.started?.at === ownStarted)
 				) {
 					const live = this.host.pending.get(taskId);
-					if (live === undefined || live.started?.at === ownStarted) {
-						delete rec.run;
+					// 多一个 `live === pending`：`ownStarted` 还没写时，同名工单上可能已经挂了一条**新一轮**登记，
+					// 不能拿「两边都没 started」把它认成自己。
+					if (live === pending || live === undefined || (ownStarted !== undefined && live.started?.at === ownStarted)) {
+						clearTaskRun(rec);
 						markDirty();
 					}
 				}
@@ -3320,15 +3894,9 @@ export class TaskController {
 				onUnpersisted: () => {},
 				afterWrite: (res) => {
 					if (!res) return;
-					try {
-						renameSync(tmp, reportPath);
-						published = true;
-					} catch {
-						try {
-							unlinkSync(tmp);
-						} catch {}
-						return;
-					}
+					// 与成员回合收尾（:3841）同一守卫：进程已在 closing，链路会整体停掉，
+					// 这里补记指标只会和重启后的自愈重结算叠加成重复 done。
+					if (this.host.closing) return;
 					if (wroteMetricDone) {
 						try {
 							const finishedAt = Date.now();
@@ -3399,12 +3967,14 @@ export class TaskController {
 		cleanupWarning: string | undefined;
 		retries: number;
 	}): void {
-		const { taskId, pending, reportPath, startedAt, isolation, outcome, cleanupWarning } = input;
+		const { taskId, pending, reportPath, startedAt, isolation, outcome } = input;
+		const cleanupWarning = input.cleanupWarning ? redactCommandSecrets(input.cleanupWarning) : undefined;
 		const { target, text, assigner } = pending;
 		const route = assigner ?? "boss";
 		const record = isolation.isolation ? isolation.record : undefined;
 		const reply = outcome.text;
-		const error = outcome.status === "failed" ? (outcome.error ?? "failed") : undefined;
+		// M13 脱敏收口：失败错误会进入 tracker 状态、报告、回执与 timeline.jsonl，在入口统一遮蔽凭据。
+		const error = outcome.status === "failed" ? redactCommandSecrets(outcome.error ?? "failed") : undefined;
 
 		// 兼容测试替身或未带 timeoutContext 的超时失败：在 tracker.finish 清空 currentTool 前先尝试兜底抓拍一次。
 		let resolvedTimeoutContext: TimeoutDiagnostic | undefined = outcome.timeoutContext;
@@ -3463,7 +4033,7 @@ export class TaskController {
 				rec.state = "pending_review";
 				if (!reported && reply.trim()) rec.lastReportText = reply;
 				if (!this.host.closing) rec.metricStatus = metricStatus;
-				if (rec.run) delete rec.run;
+				clearTaskRun(rec);
 				markDirty();
 			} else if (rec && error) {
 				// 失败终局同样进 `pending_review`（= 等待派活人决定），这样同 taskId 的 rework_task 打回能真返工，
@@ -3471,9 +4041,13 @@ export class TaskController {
 				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
 				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
-				if (!reported) rec.lastReportText = timeoutDetail ? `失败：${error}；${timeoutDetail}` : `失败：${error}`;
+				// 失败正文也会写进账本（tasks.json）永久落盘：上游 reason 可能带着未脱敏 headline，幂等再盖一遍。
+				if (!reported)
+					rec.lastReportText = timeoutDetail
+						? `失败：${redactCommandSecrets(error)}；${timeoutDetail}`
+						: `失败：${redactCommandSecrets(error)}`;
 				if (!this.host.closing) rec.metricStatus = metricStatus;
-				if (rec.run) delete rec.run;
+				clearTaskRun(rec);
 				markDirty();
 			}
 			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, refused: undefined };
@@ -3521,7 +4095,7 @@ export class TaskController {
 						member: target,
 						codename: this.host.codenameOf(target),
 						role: input.memberRole,
-						department: input.memberDepartment,
+						department: this.host.team.members[target]?.department ?? input.memberDepartment,
 						status: res.metricStatus,
 						startedAt,
 						finishedAt,
@@ -3665,6 +4239,18 @@ export class TaskController {
 		}
 	}
 
+	/** 起跑前发现账本归属已变：告警、摘掉本条占位并通知等待者，绝不补写结果。 */
+	private abandonScheduledRun(taskId: string, pending: QueuedTask, reason: string): void {
+		const target = pending.target;
+		this.host.onWarning(`任务 ${taskId} 本轮未执行：${reason}`);
+		this.releaseQueueSlot(taskId, pending);
+		this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+			kind: "cancelled",
+			reason,
+		});
+		this.host.onChange();
+	}
+
 	private async executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
 		const { target, cancellation } = pending;
 		const active = () => !this.host.stopped && !cancellation.signal.aborted && this.host.pending.get(taskId) === pending;
@@ -3672,7 +4258,14 @@ export class TaskController {
 			if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 			return;
 		}
-		if (!pending.reworkPrompt && !pending.resuming && this.host.assignedTasks.get(taskId)?.reportedDone === true) {
+		const assignedBeforeStart = this.host.assignedTasks.get(taskId);
+		// 交卷已登记（`pending_review` + `reportedDone`）而这一轮还没起跑：再跑一遍就是重跑，且这一轮的
+		// 收尾也永远不会发生 —— 起跑的 `ownershipOfRow(..., START_STATES)` 只认 active/queued，必然拒绝。
+		// 返工档同样走这条短路（原先只短路首跑/恢复）：只补「报告落盘 + 清 run + 摘自己这条 pending」。
+		const deliveredBeforeStart =
+			assignedBeforeStart?.reportedDone === true &&
+			(pending.reworkPrompt === undefined || assignedBeforeStart.state === "pending_review");
+		if (!pending.resuming && deliveredBeforeStart) {
 			// 该排队新单在出队前已被成员提前 report(done) 交卷：补写报告并释放队列槽，
 			// 不再覆写回 active 空转或写入 0-token 假指标。
 			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt: pending.acceptedAt, cleanupWarning: undefined });
@@ -3747,38 +4340,51 @@ export class TaskController {
 			// 提示词必须在**目录就绪之后**才组合：窗口里（`prepareTaskWorkspace` 已置 `started`、还没切目录）
 			// 并进 `pending.reworkPrompt` 的正文，要由这一次组合读进提示词 —— 恰好一次、在正确的目录上。
 			// `composeTaskPrompt` 只读 pending/member，与目录无关，挪到这里是安全的。
-			// 执行期窗口的权威校验（第一处，赶在下面这次 mutate 之前）：从登记到这一刻要跨好几个 await
-			// （`prepareTaskWorkspace`），期间另一个前台完全可能把这一单结单或改派。这次 mutate 会把行写成
-			// `active`，若行已被改派给别人，那就是「把别台刚写下的行强行改回活」—— 所以先校验再写。
+			// 执行期窗口的权威校验（第一处，赶在下面 `syncMemberContext`/`setMemberDir` 之前）：从登记到这一刻要跨好几个 await
+			// （`prepareTaskWorkspace`），期间另一个前台完全可能把这一单结单或改派。这里只做**只读**预检；
+			// 真正写 active 移到目录切换完成之后，避免隔离返工在 worktree 尚未切过去时提前变 active。
 			// 只拦「返工」这一档：`createTask` 首跑、`resume`/`recoverQuiesced` 恢复与普通任务保持老兼容
 			// （返工标记取 `reworkPrompt`：返工一定带正文，首跑与恢复的 pending 不带）。
-			// 写入位也带归属判定：行已被别台改派/结单时绝不能把它写回 `active`（那等于把别人的结果强行改回活）。
-			let refusedState: string | undefined;
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				const assigned = tasks.get(taskId);
-				refusedState = this.ownershipOfRow(assigned, pending, SETTLE_STATES);
-				if (refusedState !== undefined || !assigned) return;
-				assigned.state = "active";
-				if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
-				markDirty();
-			});
-			if (refusedState !== undefined) {
+			const earlyRefusal = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
+			if (earlyRefusal !== undefined) {
 				if (!active()) return;
-				this.host.onWarning(`任务 ${taskId} 本轮未执行：${refusedState}`);
-				this.releaseQueueSlot(taskId, pending);
-				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
-					kind: "cancelled",
-					reason: refusedState,
-				});
-				this.host.onChange();
+				this.abandonScheduledRun(taskId, pending, earlyRefusal);
 				return;
 			}
-			await this.host.syncMemberContext(target, true);
 			if (isolation.isolation) await this.host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
 			else if (this.host.isWriteTask(target)) beforeMainTree = snapshotWorkingTree(this.host.cwd);
+			if (!active()) {
+				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
+				return;
+			}
+			// 目录已切换后再把账本从 queued 翻到 active，并补齐隔离任务的 `worktreeBranch`；
+			// 放在 `syncMemberContext` 与 `dirReady = true` 之前，确保单次推送即带最新 active/worktree，
+			// 且 `dirReady = true` / `beforeRun` 到 `pool.runTask` 之间保持完全同步、无额外 await 窗口。
+			const currentAssigned = this.host.assignedTasks.get(taskId);
+			const needsWorktreeBranch =
+				isolation.isolation && currentAssigned?.worktreeBranch !== isolation.record.branch;
+			const needsActivation =
+				pending.reworkPrompt !== undefined || currentAssigned?.state === "queued" || needsWorktreeBranch;
+			if (needsActivation) {
+				let activateRefusal: string | undefined;
+				this.mutateAssignedTasks((tasks, markDirty) => {
+					const assigned = tasks.get(taskId);
+					activateRefusal = this.ownershipOfRow(assigned, pending, START_STATES);
+					if (activateRefusal !== undefined || !assigned) return;
+					assigned.state = "active";
+					if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
+					markDirty();
+				});
+				if (activateRefusal !== undefined) {
+					if (!active()) return;
+					this.abandonScheduledRun(taskId, pending, activateRefusal);
+					return;
+				}
+			}
+			await this.host.syncMemberContext(target, true);
 			// 目录/上下文都就绪了：从这一刻起，`sendTalk` 的 `started` 才能判成 `join`（正文可以 steer 进这一轮）。
 			(pending as PendingWithDir).dirReady = true;
-			// 执行期窗口的权威校验（第二处，`syncMemberContext`/`setMemberDir` 之后、组合提示词之前）：
+			// 执行期窗口的权威校验（第二处，`setMemberDir`/`syncMemberContext` 之后、组合提示词之前）：
 			// 这两次 await 才是真正的窗口 —— 卡在这里时另一个前台完全可能把行结单或改派。`sendTalk` 的 gate
 			// 管不到（这个回合是 `queueTask` 早就注册好的），所以只认盘上的行：归属/派活人/状态对不上就不跑，
 			// 绝不把旧正文送给已被改派走的成员。读盘失败同样 fail closed（宁可不跑）。
@@ -3792,18 +4398,12 @@ export class TaskController {
 				? "steer"
 				: "followUp";
 			// 第三处（也是最后一处）权威读：每次**真实投递**前各读一次（这里 + 下面首轮异常后的重试）。
-			// 它与前面那次「副作用前预读」隔着 `syncMemberContext`/`setMemberDir`，正是沈岚复现的执行期窗口；
+			// 它与前面那次「副作用前预读」隔着 `setMemberDir`/`syncMemberContext`，正是沈岚复现的执行期窗口；
 			// 只拦返工档（`reworkPrompt` 存在的才算返工），`createTask` 首跑 / `resume` / `recoverQuiesced` 保持老兼容。
 			const beforeRun = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 			if (beforeRun) {
 				if (!active()) return;
-				this.host.onWarning(`任务 ${taskId} 本轮未执行：${beforeRun}`);
-				this.releaseQueueSlot(taskId, pending);
-				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
-					kind: "cancelled",
-					reason: beforeRun,
-				});
-				this.host.onChange();
+				this.abandonScheduledRun(taskId, pending, beforeRun);
 				return;
 			}
 			if (consumedTimeout && this.lastTimeoutByMember.get(target) === consumedTimeout) {

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { tryFileLock, withFileLock } from "../../project/lock.js";
+import { replaceFileAtomic } from "../../project/atomic-file.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
 import type {
@@ -223,21 +224,23 @@ export class ViewFeed {
 							if (parsed) kept.push(JSON.stringify(parsed));
 						}
 						const tmp = `${filePath}.tmp.${process.pid}`;
-						writeFileSync(tmp, `${kept.join("\n")}\n`, "utf8");
-						// 测试注入点：生产环境恒空。放这里等于把「本轮读盘之后才到达的追加」摆到补读之前，
-						// 删掉下面的补尾巴分支用例就会红。
-						this.compactDrainHook?.();
-						// rename 前再读一眼：本轮读盘之后才追加的行（写 timeline 的外进程并不持锁）也要并进产物，
-						// 否则这些行写进的是马上被 rename 覆盖掉的旧 inode，等于凭空消失。
-						const late = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
-						if (late.startsWith(fresh)) {
-							const appended = late.slice(fresh.length);
-							if (appended.trim().length > 0) appendFileSync(tmp, appended, "utf8");
-						}
-						// 测试注入点：生产恒空。这里已经是 rename 前最后一刻——没有锁的追加方会落进旧 inode，
-						// 持锁的追加方则会被挡在锁外，等 rename 之后才写。
-						this.compactRenameHook?.();
-						renameSync(tmp, filePath);
+						// rename 失败（目标被换成目录、权限不足）或钩子/补读抛错时，只清理本次独占创建的 tmp：日志目录不能越积越脏。
+						replaceFileAtomic(tmp, filePath, (tmpPath) => {
+							writeFileSync(tmpPath, `${kept.join("\n")}\n`, "utf8");
+							// 测试注入点：生产环境恒空。放这里等于把「本轮读盘之后才到达的追加」摆到补读之前，
+							// 删掉下面的补尾巴分支用例就会红。
+							this.compactDrainHook?.();
+							// rename 前再读一眼：本轮读盘之后才追加的行（写 timeline 的外进程并不持锁）也要并进产物，
+							// 否则这些行写进的是马上被 rename 覆盖掉的旧 inode，等于凭空消失。
+							const late = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+							if (late.startsWith(fresh)) {
+								const appended = late.slice(fresh.length);
+								if (appended.trim().length > 0) appendFileSync(tmpPath, appended, "utf8");
+							}
+							// 测试注入点：生产恒空。这里已经是 rename 前最后一刻——没有锁的追加方会落进旧 inode，
+							// 持锁的追加方则会被挡在锁外，等 rename 之后才写。
+							this.compactRenameHook?.();
+						});
 						return true;
 					});
 				} catch {

@@ -5,10 +5,13 @@
 // 也永远不生效（每次 send 重 spawn 一次）。这里把三种结局都钉住：
 // 拉不起来、拉起来后被 SIGKILL、主动 shutdown。
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { assert, check, markManagedTempDir, root, skip, hostModule } from "./lib/context.mjs";
+import { assert, check, load, markManagedTempDir, root, skip, hostModule } from "./lib/context.mjs";
+import { isProcessAlive } from "./lib/process-tree.mjs";
 
 const { RackProcess, rackRuntime, typeScriptEnvironmentHint } = hostModule;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -151,6 +154,72 @@ await check("rack-routing：正常启动后被 SIGKILL 仍只报一次崩溃并�
 		assert(await until(() => rack.isUp, 8000), "第一次崩溃应当立刻重拉，不等退避");
 		assert(scope.entries("rack-exit").length === 1, "正常退出的崩溃日志也只该写一条");
 	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+		scope.restore();
+	}
+});
+
+await check("rack-routing：rack 非正常退出后组杀回收孙进程，孤儿不再继续写 worktree", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 没有 POSIX 进程组语义，测不了负 PID 组杀");
+		return;
+	}
+	const scope = crashScope();
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-orphan-"));
+	markManagedTempDir(dir);
+	const heartbeat = join(dir, "grandchild.hb");
+	const leaderClaim = join(dir, "leader.claim");
+	const entry = join(dir, "probe-rack.mjs");
+	// 探针：第一代 leader 拉起孙进程每 100ms 往 heartbeat 追字节（模拟 worktree 内的孤儿 bash）；
+	// 重拉后的新 leader 看到 claim 已存在就不再拉孙进程，免得污染心跳计数。
+	writeFileSync(
+		entry,
+		[
+			'import { spawn } from "node:child_process";',
+			'import { appendFileSync, writeFileSync } from "node:fs";',
+			`const heartbeat = ${JSON.stringify(heartbeat)};`,
+			`const heartbeatPid = ${JSON.stringify(`${heartbeat}.pid`)};`,
+			`const claim = ${JSON.stringify(leaderClaim)};`,
+			"let first = false;",
+			'try { writeFileSync(claim, "1", { flag: "wx" }); first = true; } catch { first = false; }',
+			"if (first) {",
+			"\tconst code = `const fs = require(\"node:fs\"); fs.writeFileSync(${JSON.stringify(heartbeatPid)}, String(process.pid)); setInterval(() => fs.appendFileSync(${JSON.stringify(heartbeat)}, \"x\"), 100); setInterval(() => {}, 1000);`;",
+			'\tspawn(process.execPath, ["-e", code], { stdio: "ignore" });',
+			"}",
+			'process.stdin.resume();',
+			'process.stdin.on("data", () => {});',
+			"setInterval(() => {}, 1000);",
+		].join("\n"),
+	);
+	const rack = new RackProcess("rack-orphan", dir, true, undefined, true, { entry });
+	const crashes = [];
+	rack.onCrash((reason) => crashes.push(reason));
+	try {
+		void rack.send({ type: "hello" }, 500).catch(() => undefined);
+		assert(await until(() => rack.isUp, 8000), "探针 rack 应当能拉起");
+		const pidFile = `${heartbeat}.pid`;
+		assert(await until(() => existsSync(pidFile) && existsSync(heartbeat), 8000), "孙进程应当写出 pid 与心跳");
+		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert(Number.isInteger(grandchildPid) && grandchildPid > 0, `孙进程 pid 非法：${grandchildPid}`);
+		await sleep(300);
+		// 只杀 leader（不碰进程组）：旧实现 settle 不组杀，孙进程会继续写同一个 worktree。
+		rack.child.kill("SIGKILL");
+		assert(await until(() => crashes.length > 0, 8000), "leader 应当先退出并结算一次");
+		const before = readFileSync(heartbeat, "utf8").length;
+		await sleep(800);
+		const after = existsSync(heartbeat) ? readFileSync(heartbeat, "utf8").length : 0;
+		const alive = isProcessAlive(grandchildPid);
+		assert(after === before && !alive, `结算时组杀应回收孙进程且止写：before=${before} after=${after} alive=${alive}`);
+	} finally {
+		const pidFile = `${heartbeat}.pid`;
+		if (existsSync(pidFile)) {
+			try {
+				process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL");
+			} catch {
+				// 已被组杀回收。
+			}
+		}
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 		scope.restore();
@@ -759,5 +828,855 @@ await check("rack-routing：RackProcess 双向处理 member_rpc 帧并通过 std
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：release-dir 被在途成员拒绝时把具体原因回传宿主，并保留会话与目录登记", async () => {
+	// 缺陷现场：rack 以前把拒绝原因塞进 `data.error`，宿主只读 `frame.error`，
+	// 于是「成员仍有在途任务」被折叠成 `rack error`，上层复位提示与报告全丢了原因。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-release-busy-"));
+	markManagedTempDir(dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	// 模型请求故意不回包：成员会一直 busy，release-dir 必须拒绝且不能碰会话与目录。
+	const server = createServer(async (request, response) => {
+		for await (const _chunk of request) {
+			// 读完请求后保持连接不回响应。
+		}
+		void response;
+	});
+	const workdir = join(dir, "wt-1");
+	mkdirSync(workdir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [{ id: "hang", reasoning: false }],
+				},
+			},
+		}));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/hang", thinkingLevel: "low" });
+		await pool.setMemberDir("w1", workdir);
+		const rack = await pool.ensureMember("w1");
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "busy-1" }, 10_000);
+		assert(ack.queued === true, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`);
+		// 直接看 rack 回的失败帧：原因必须在协议 `error` 字段，而不是 `data.error`。
+		let frameError;
+		try {
+			await rack.send({ type: "release-dir", name: "w1" }, 10_000);
+		} catch (error) {
+			frameError = error.message;
+		}
+		assert(
+			frameError?.includes("拒绝释放目录") && frameError?.includes("在途任务"),
+			`release-dir 失败帧必须带具体原因：${JSON.stringify(frameError)}`,
+		);
+		const rel = await pool.releaseMemberDir("w1", workdir);
+		assert(
+			rel && rel.confirmed === false && /拒绝释放目录/.test(rel.reason ?? ""),
+			`拒绝原因必须原样到达宿主：${JSON.stringify(rel)}`,
+		);
+		assert(rack.spawnedNames.includes("w1") && rack.dirOf("w1") === workdir, "拒绝后必须保留成员会话与目录登记");
+	} finally {
+		await pool.abort("w1").catch(() => undefined);
+		pool.shutdown();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正常答复与失败只结算一次", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-write-"));
+	markManagedTempDir(dir);
+	const rack = new RackProcess("rack-write", dir);
+	// dispatch 只认 child.stdin，isUp 只读 exitCode/signalCode：用假 child 精确控制写入结局，
+	// 不必拉真进程去赌管道时序。
+	const fakeChild = (write) => ({ exitCode: null, signalCode: null, stdin: { write } });
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const created = [];
+	const cleared = [];
+	globalThis.setTimeout = (fn, ms, ...rest) => {
+		const timer = realSetTimeout(fn, ms, ...rest);
+		created.push(timer);
+		return timer;
+	};
+	globalThis.clearTimeout = (timer) => {
+		cleared.push(timer);
+		return realClearTimeout(timer);
+	};
+	try {
+		// 1) 同步抛错（流已销毁）：write 直接 throw，必须当场以原错误拒绝并撤销登记、清计时器。
+		const syncError = new Error("EPIPE (sync)");
+		created.length = 0;
+		cleared.length = 0;
+		rack.child = fakeChild(() => {
+			throw syncError;
+		});
+		const rejected = await rack.send({ type: "hello" }, 60_000).then(
+			() => null,
+			(error) => error,
+		);
+		assert(rejected === syncError, `同步写入错误必须原样拒绝：实际 ${rejected}`);
+		assert(rack.pending.size === 0, `同步写入失败后不得留下 pending：${rack.pending.size} 项`);
+		assert(
+			created.length > 0 && created.every((timer) => cleared.includes(timer)),
+			`同步写入失败必须清掉超时计时器：created=${created.length} cleared=${cleared.length}`,
+		);
+
+		// 2) 异步写入错误：从 write 回调送达的错误也必须立刻拒绝，不能白等到超时。
+		const asyncError = new Error("EPIPE (async)");
+		let asyncCallback;
+		rack.child = fakeChild((_line, cb) => {
+			asyncCallback = cb;
+		});
+		const writeError = rack.send({ type: "hello" }, 60_000);
+		asyncCallback(asyncError);
+		const asyncRejected = await writeError.then(
+			() => null,
+			(error) => error,
+		);
+		assert(asyncRejected === asyncError, `异步写入错误必须原样拒绝：实际 ${asyncRejected}`);
+		assert(rack.pending.size === 0, `异步写入错误后不得留下 pending：${rack.pending.size} 项`);
+
+		// 3) 正常答复先到：迟到/重复的写失败回调不得把已成功请求再拒一次。
+		let lateCallback;
+		rack.child = fakeChild((_line, cb) => {
+			lateCallback = cb;
+		});
+		const okPending = rack.send({ type: "hello" }, 60_000);
+		const okId = [...rack.pending.keys()][0];
+		rack.handleLine(JSON.stringify({ id: okId, type: "reply", ok: true, data: { pid: 7 } }));
+		assert((await okPending).pid === 7, "正常 reply 帧必须先结算成功");
+		lateCallback(new Error("late EPIPE"));
+		await sleep(10);
+		assert(rack.pending.size === 0, `迟到的写失败回调不得重建 pending：${rack.pending.size} 项`);
+
+		// 4) 并发请求：只清失败的那一项，另一项照常收答复。
+		const callbacks = new Map();
+		rack.child = fakeChild((line, cb) => {
+			callbacks.set(JSON.parse(line).id, cb);
+		});
+		const first = rack.send({ type: "hello" }, 60_000);
+		const second = rack.send({ type: "hello" }, 60_000);
+		const ids = [...rack.pending.keys()];
+		assert(ids.length === 2, `两个在途请求都应在册：${ids.length}`);
+		callbacks.get(ids[0])(new Error("first EPIPE"));
+		const firstError = await first.then(
+			() => null,
+			(error) => error,
+		);
+		assert(firstError?.message === "first EPIPE", `第一项应以自身写入错误拒绝：${firstError?.message}`);
+		assert(rack.pending.size === 1, `并发请求只清失败的那一项：${rack.pending.size} 项`);
+		rack.handleLine(JSON.stringify({ id: ids[1], type: "reply", ok: true, data: { pid: 8 } }));
+		assert((await second).pid === 8, "未失败的另一项应照常结算");
+	} finally {
+		rack.child = undefined;
+		rack.disposed = true;
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：成员 RPC 等待超时必须回 status:unknown + requestId，区别于明确拒绝与发送前失败", async () => {
+	const proto = await load("rack/rack-protocol.js");
+	const { dispatchMemberRequest } = await load("tools/member/request.js");
+	// 超时回执的形状由协议侧统一生产：宿主 30 秒后仍可能继续执行或已落盘，绝不能塌成普通 error。
+	assert(typeof proto.memberRpcTimeoutReply === "function", "协议侧必须导出 memberRpcTimeoutReply");
+	const timeoutReply = proto.memberRpcTimeoutReply(30_000, "board-timeout-1");
+	assert(timeoutReply.ok === false, `超时回执必须是失败态：${JSON.stringify(timeoutReply)}`);
+	assert(timeoutReply.details?.status === "unknown", `超时必须带 status:unknown：${JSON.stringify(timeoutReply)}`);
+	assert(timeoutReply.details?.timeoutMs === 30_000, `超时回执必须保留时限：${JSON.stringify(timeoutReply)}`);
+	assert(
+		timeoutReply.text.includes("结果未知") && timeoutReply.text.includes("宿主可能") && timeoutReply.text.includes("board-timeout-1"),
+		`超时正文必须讲清结果未知、宿主可能仍在执行，并带上原请求编号：${timeoutReply.text}`,
+	);
+	const fallback = {
+		disconnectedText: "前台没接住这条请求（连接已断），等它回来再试。",
+		submittedText: "已提交。",
+		submittedDetails: {},
+	};
+	const emit = () => false;
+	const request = { kind: "board", requestId: "board-timeout-1", generation: 1 };
+	const timedOut = await dispatchMemberRequest(request, emit, async () => timeoutReply, fallback);
+	assert(timedOut.isError === true, "超时仍是错误回执（不能假装成功）");
+	assert(timedOut.details?.status === "unknown", `tool result 必须保留结果未知语义：${JSON.stringify(timedOut.details)}`);
+	assert(timedOut.details?.requestId === "board-timeout-1", "tool result 必须保留请求编号");
+	assert(
+		timedOut.content[0].text.includes("结果未知") &&
+			timedOut.content[0].text.includes("重试") &&
+			timedOut.content[0].text.includes("board-timeout-1"),
+		`超时正文必须提醒先核对状态、勿盲目重试，且模型可见正文也要带上请求编号：${timedOut.content[0].text}`,
+	);
+
+	// 明确拒绝与发送前失败保持普通 error 回执，避免与超时引起的结果未知混淆。
+	const refusedReply = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "无权限执行该操作" }), fallback);
+	assert(refusedReply.details?.status === "error" && refusedReply.isError === true, "明确拒绝保持 status:error");
+	assert(refusedReply.details?.requestId === "board-timeout-1", "明确拒绝保留请求编号");
+	const unsent = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "前台连接已断开，请求未执行。" }), fallback);
+	assert(unsent.details?.status === "error" && unsent.isError === true, "发送前失败保持 status:error");
+
+	// 审批中仍是 pending 成功态（不改后续审批回执语义）。
+	const pendingReply = await dispatchMemberRequest(
+		request,
+		emit,
+		async () => ({ ok: false, text: "已提交审批", details: { status: "pending", requestId: "appr-1" } }),
+		fallback,
+	);
+	assert(pendingReply.details?.status === "pending" && pendingReply.details?.ok === true, "审批中保持 pending 成功态");
+	// 审批中沿用既有回执语义：details.requestId 是审批编号（reply.details 覆盖 fallback），不改它。
+	assert(pendingReply.details?.requestId === "appr-1", "审批中保持既有审批编号语义");
+});
+
+await check("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误判在途（release-dir 可放行）", async () => {
+	// 缺陷现场：`abortMember` 只在 await 之后才 `entry.busy = false`，abort 自身抛错（管道断、
+	// 会话已释放）就跳过复位，重连后向该成员投递会被当成「仍有在途任务」永远排队。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-abort-broken-"));
+	markManagedTempDir(dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	// 模型请求故意不回包：成员在派活后处于 busy，只有 abort 才能把它摘下来。
+	const server = createServer(async (request, response) => {
+		for await (const _chunk of request) {
+			// 读完请求后保持连接不回响应。
+		}
+		void response;
+	});
+	const workdir = join(dir, "wt-1");
+	mkdirSync(workdir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedAbortHook = process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: {
+				stub: {
+					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+					api: "openai-completions",
+					apiKey: "test",
+					models: [{ id: "hang", reasoning: false }],
+				},
+			},
+		}));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		// 注入 abort 失败：必须早于 ensureMember（子进程继承 spawn 时的环境）。
+		process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = "1";
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/hang", thinkingLevel: "low" });
+		await pool.setMemberDir("w1", workdir);
+		const rack = await pool.ensureMember("w1");
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "abort-broken-1" }, 10_000);
+		assert(ack.queued === true, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`);
+
+		let abortError;
+		try {
+			await rack.send({ type: "abort", name: "w1" }, 10_000);
+		} catch (error) {
+			abortError = error.message;
+		}
+		assert(abortError?.includes("模拟 abort 失败"), `abort 抛错必须原样回到宿主：${abortError}`);
+
+		// busy 必须已复位：否则 release-dir 会以「成员 w1 仍有在途任务或等待态」拒绝。
+		const rel = await pool.releaseMemberDir("w1", workdir);
+		assert(rel?.confirmed === true, `abort 失败后 busy 必须已复位、release-dir 应放行：${JSON.stringify(rel)}`);
+	} finally {
+		// 先撤掉 abort 故障钩子再收尾：否则 finally 里这次 abort 也会抛错，子进程来不及退出。
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedAbortHook === undefined) delete process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
+		else process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = savedAbortHook;
+		await pool.abort("w1").catch(() => undefined);
+		// 必须等子进程真的退出再删临时目录：`shutdown()` 只是发起关闭，子进程还在写文件时
+		// `rmSync` 会偶发 ENOTEMPTY（本用例曾因此间歇性红）。
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
+
+await check("rack-routing：忙成员剩的回合 >60s 时交接不报假失败、落盘恰一次；真卡死仍按 900s 报错", async () => {
+	// 缺陷现场：`receiveHandover` 先 `waitForIdle()` 再写盘才回 ack，宿主却只给 60s；成员忙且剩 >60s
+	// 时交接被误判超时，随后消息照常落盘，交接簿以为没送到而重复投递。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-handover-budget-"));
+	markManagedTempDir(dir);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const sessionFile = join(dir, "sessions", "w1.jsonl");
+	const markerCount = (deliveryId) => {
+		if (!existsSync(sessionFile)) return 0;
+		return (readFileSync(sessionFile, "utf8").match(new RegExp(`\\[steward-handover ${deliveryId}\\]`, "g")) ?? []).length;
+	};
+	// 模型桩：默认闸住不回，`release()` 后才结束回合，用虚拟时钟把它当作「剩 >60s 的慢回合」。
+	let holding = true;
+	let waiters = [];
+	const requests = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		const content = body.messages.at(-1)?.content;
+		requests.push(typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n"));
+		if (holding) await new Promise((resolve) => waiters.push(resolve));
+		const frame = (data, finishReason) => `data: ${JSON.stringify({ id: "handover-probe", object: "chat.completion.chunk", model: "handover-probe", choices: [{ index: 0, delta: data, finish_reason: finishReason }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", content: "回合完成" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+	});
+	const release = () => {
+		holding = false;
+		const queued = waiters;
+		waiters = [];
+		for (const fn of queued) fn();
+	};
+	const workdir = join(dir, "wt-1");
+	mkdirSync(workdir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+			providers: { stub: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "gated", reasoning: false }] } },
+		}));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", sessionFile);
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/gated", thinkingLevel: "low" });
+		await pool.setMemberDir("w1", workdir);
+		const rack = await pool.ensureMember("w1");
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "handover-slow-1" }, 10_000);
+		assert(ack.queued === true, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`);
+		assert(await until(() => requests.length === 1, 10_000), "模型桩必须已收到首个回合请求（成员处于 busy）");
+		// 可控时钟：只记录 RPC 计时器；虚拟推进 61 秒即等价于「剩的回合 >60s 还没结束」。
+		const timers = [];
+		globalThis.setTimeout = (fn, ms, ...args) => {
+			const timer = { fn, ms, args, cleared: false, unref: () => timer, hasRef: () => false, _idleTimeout: ms };
+			timers.push(timer);
+			return timer;
+		};
+		globalThis.clearTimeout = (timer) => {
+			if (timer && typeof timer === "object") timer.cleared = true;
+			else realClearTimeout(timer);
+		};
+		const tick = () => new Promise((resolve) => setImmediate(resolve));
+		const advance = (ms) => {
+			for (const timer of timers) {
+				if (timer.cleared || timer.ms > ms) continue;
+				timer.cleared = true;
+				timer.fn(...timer.args);
+			}
+		};
+		const waitForHandoverTimer = async () => {
+			for (let i = 0; i < 200; i += 1) {
+				const entry = [...rack.pending.values()].find((pending) => (pending.timer?.ms ?? pending.timer?._idleTimeout) === 900_000);
+				if (entry) return entry;
+				await tick();
+			}
+			return undefined;
+		};
+
+		let outcome;
+		const first = pool.insert("w1", "交接正文一", "slow-d1");
+		first.then(() => { outcome = "resolved"; }, (error) => { outcome = `rejected:${error.message}`; });
+		assert(await waitForHandoverTimer(), "交接必须挂上单列的写盘预算计时器");
+		advance(61_000);
+		await tick();
+		assert(outcome === undefined, `忙成员剩的回合 >60s 时交接不得报假失败：${outcome}`);
+		release();
+		assert((await first) === "", "交接写完盘后 ack 应正常返回");
+		assert(outcome === "resolved", "交接 ack 必须正常结算");
+		assert(markerCount("slow-d1") === 1, `慢回合交接必须恰好落盘一次，实际 ${markerCount("slow-d1")} 条`);
+
+		// <60s 空闲路径照常：成员已空闲，交接应很快落盘且仍恰一次。
+		assert((await pool.insert("w1", "交接正文二", "slow-d2")) === "", "空闲交接应正常回执");
+		assert(markerCount("slow-d2") === 1, `空闲交接必须恰好落盘一次，实际 ${markerCount("slow-d2")} 条`);
+
+		// 真卡死：再闸住一个回合，虚拟跑满 900s 后交接必须按时报错且回执点名入口与上限。
+		holding = true;
+		const before = requests.length;
+		const ack2 = await rack.send({ type: "prompt", name: "w1", text: "长任务二", promptId: "handover-slow-2" }, 10_000);
+		assert(ack2.queued === true, `第二次派活也应立刻回执：${JSON.stringify(ack2)}`);
+		for (let i = 0; i < 200 && requests.length === before; i += 1) await tick();
+		assert(requests.length > before, "第二次回合必须已打到模型桩");
+		const stuck = pool.insert("w1", "交接正文三", "slow-d3");
+		stuck.catch(() => undefined);
+		assert(await waitForHandoverTimer(), "卡死交接也必须挂上写盘预算计时器");
+		advance(900_000);
+		const stuckError = await stuck.catch((error) => error);
+		assert(stuckError instanceof Error, `真卡死时交接必须按时超时：${stuckError}`);
+		assert(stuckError.message.includes("timeout on sendPrompt(handover)"), `超时回执要点名入口：${stuckError.message}`);
+		assert(stuckError.message.includes("after 900s"), `超时回执要写明当前上限：${stuckError.message}`);
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		release();
+		await pool.abort("w1").catch(() => undefined);
+		// 必须等子进程真的退出再删临时目录（`shutdown()` 只是发起关闭）。
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
+// P3：会话入口 RPC 不再共用 900s 默认时限，超时回执要说清入口与当前上限；RPC 超时计时器不得挂住进程退出。
+/** 假子进程：只读 stdin、永不回帧，收到 `shutdown` 字样才退。 */
+const silentEntry = "process.stdin.setEncoding('utf8');\nprocess.stdin.on('data', (chunk) => { if (chunk.includes('shutdown')) process.exit(0); });\nprocess.stdin.resume();\n";
+
+async function silentRack(label) {
+	const dir = mkdtempSync(join(tmpdir(), `steward-${label}-`));
+	markManagedTempDir(dir);
+	const driver = join(dir, "entry-stub.mjs");
+	writeFileSync(driver, silentEntry);
+	const rack = new RackProcess(`rack-${label}`, dir, true, undefined, true, { execPath: process.execPath, entry: driver });
+	return { rack, dir };
+}
+
+await check("rack-routing：setDir/updateBinding/spawn 各自收紧时限，超时回执带入口名与当前上限", async () => {
+	const { rack, dir } = await silentRack("entry-timeouts");
+	const seen = [];
+	const realSend = rack.send.bind(rack);
+	// 只劫持投递参数，不真发帧：三个入口的时限与 label 都定死在 `send` 的入参上。
+	rack.send = (cmd, timeoutMs, timeoutLabel) => {
+		seen.push({ type: cmd.type, timeoutMs, timeoutLabel });
+		return Promise.resolve({});
+	};
+	try {
+		await rack.spawnMember("m-entry");
+		await rack.setDir("m-entry", join(dir, "wt"));
+		await rack.updateBinding("m-entry");
+		const pick = (type) => seen.find((entry) => entry.type === type);
+		const spawn = pick("spawn");
+		const cwd = pick("cwd");
+		const rebind = pick("rebind");
+		assert(spawn, "spawn 帧必须发出去");
+		assert(spawn.timeoutLabel === "spawnMember(spawn)", `spawn 超时回执要能认出入口：${spawn.timeoutLabel}`);
+		assert(typeof spawn.timeoutMs === "number" && spawn.timeoutMs <= 60_000, `spawn 时限要收紧到 ≤60s：${spawn.timeoutMs}`);
+		assert(cwd.timeoutLabel === "setDir(cwd)", `cwd 超时回执要能认出入口：${cwd.timeoutLabel}`);
+		assert(typeof cwd.timeoutMs === "number" && cwd.timeoutMs <= 30_000, `setDir 时限要收紧到 ≤30s：${cwd.timeoutMs}`);
+		assert(rebind.timeoutLabel === "updateBinding(rebind)", `rebind 超时回执要能认出入口：${rebind.timeoutLabel}`);
+		assert(typeof rebind.timeoutMs === "number" && rebind.timeoutMs <= 15_000, `updateBinding 时限要收紧到 ≤15s：${rebind.timeoutMs}`);
+	} finally {
+		rack.send = realSend;
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：sendPrompt 投递超时回执点名入口并写明当前上限", async () => {
+	const { rack, dir } = await silentRack("prompt-timeout");
+	try {
+		const error = await rack.send({ type: "hello" }, 1200, "sendPrompt(prompt result)").catch((err) => err);
+		assert(error instanceof Error, `假子进程不回帧时必须超时：${error}`);
+		assert(error.message.includes("timeout on sendPrompt(prompt result)"), `回执要点名入口：${error.message}`);
+		assert(error.message.includes("(limit 1200ms)"), `回执要写明当前上限：${error.message}`);
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：普通 prompt 保留结果预算，insert 仍短预算，交接等写盘凭证单列长预算", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-budget-"));
+	markManagedTempDir(dir);
+	const { RackPool } = hostModule;
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+	const seen = [];
+	// 只截投递参数，不真发帧：三条入口的时限与 label 都定死在 send 入参上。
+	pool.ensureMember = async () => ({
+		send: (cmd, timeoutMs, timeoutLabel) => {
+			seen.push({ type: cmd.type, timeoutMs, timeoutLabel });
+			return Promise.resolve({ text: `${cmd.type}-ok` });
+		},
+	});
+	try {
+		assert((await pool.prompt("m", "等结果")) === "prompt-ok", "普通 prompt 应取回整轮正文");
+		assert((await pool.insert("m", "插队", undefined)) === "prompt-ok", "insert 应取回投递确认回执");
+		assert((await pool.insert("m", "交接", "d1")) === "handover-ok", "交接应取回 ack");
+		const result = seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(prompt result)");
+		assert(result, `普通 prompt 必须带结果预算 label：${JSON.stringify(seen)}`);
+		assert(result.timeoutMs === 900_000, `普通 prompt 结果预算必须保留 900s：${result.timeoutMs}`);
+		const insert = seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(insert)");
+		assert(insert, `insert 必须带投递确认 label：${JSON.stringify(seen)}`);
+		assert(insert.timeoutMs === 60_000, `insert 投递确认必须仍是 60s：${insert.timeoutMs}`);
+		const handover = seen.find((entry) => entry.type === "handover");
+		assert(handover?.timeoutLabel === "sendPrompt(handover)", `交接必须带写盘凭证 label：${JSON.stringify(handover)}`);
+		// 交接 ack 要等成员空闲后真正落盘，忙成员剩的回合可能 >60s：60s 会把合法交接误判成假失败。
+		assert(handover.timeoutMs === 900_000, `交接写盘预算必须与 insertAndWait/settled 的 900s 同量级：${handover.timeoutMs}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：普通 prompt 虚拟跑过 90 秒仍取到整轮结果", async () => {
+	const { rack, dir } = await silentRack("prompt-long-turn");
+	const { RackPool } = hostModule;
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+	pool.ensureMember = async () => rack;
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const timers = [];
+	try {
+		// 可控时钟：只记录 RPC 计时器，不随真实时间推进；用“距上次调用过了 90s”的虚拟额度验预算。
+		globalThis.setTimeout = (fn, ms, ...args) => {
+			const timer = { fn, ms, args, cleared: false, unref: () => timer, hasRef: () => false, _idleTimeout: ms };
+			timers.push(timer);
+			return timer;
+		};
+		globalThis.clearTimeout = (timer) => {
+			if (timer && typeof timer === "object") timer.cleared = true;
+			else realClearTimeout(timer);
+		};
+		const promise = pool.prompt("m", "长回合");
+		// 红证（旧码 60s 预算）时这条会拒；先接住，免得 shutdown 时冒成 unhandled rejection 掩盖断言。
+		promise.catch(() => undefined);
+		// ensure() 在 send 的微任务里才拉起子进程：先让投递真正挂上 RPC，再查计时器。
+		for (let tick = 0; tick < 20 && rack.pending.size === 0; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+		const prompt = [...rack.pending.entries()].find(([, pending]) => pending.timer?.ms === 900_000 || pending.timer?._idleTimeout === 900_000);
+		assert(prompt, `普通 prompt 必须挂起 900s 结果计时器：${JSON.stringify([...rack.pending.values()].map((p) => p.timer?.ms ?? p.timer?._idleTimeout))}`);
+		assert((prompt[1].timer.ms ?? prompt[1].timer._idleTimeout) > 90_000, "普通 prompt 不能被 60s 投递预算盯上：虚拟 90 秒内不得到期");
+		// 虚拟时钟不随真实时间走：让计时器记录的时间额度跑过 90 秒再补一帧答复。
+		const elapsedVirtual = 90_000;
+		for (const timer of timers) {
+			if (timer.cleared || timer.ms > elapsedVirtual) continue;
+			// 只结算本轮 prompt 的计时器；同一次 send 里的 spawn RPC 计时器不动，避免把 spawn 提前判超时。
+			if (timer.ms !== (prompt[1].timer.ms ?? prompt[1].timer._idleTimeout)) continue;
+			timer.fn(...timer.args);
+		}
+		assert(rack.pending.has(prompt[0]), "虚拟跑过 90 秒后普通 prompt 的 RPC 不能被判超时");
+		rack.handleLine(JSON.stringify({ type: "reply", id: prompt[0], ok: true, data: { text: "迟到但有效" } }));
+		assert((await promise) === "迟到但有效", `长回合结果应原样取回：${await promise}`);
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：RPC 超时计时器 unref，不再替派活守住进程退出", async () => {
+	const { rack, dir } = await silentRack("timer-unref");
+	try {
+		// 900s 派活：旧码这个计时器是 ref 的，进程要退也得被它拖住。
+		const send = rack.send({ type: "hello" }, 900_000, "sendPrompt(prompt)");
+		// 先把可能的拒绝挂上处理器：shutdown → failAll 会同步拒掉它，不接会变成 unhandled rejection。
+		const settled = send.catch(() => undefined);
+		const pending = [...rack.pending.values()].at(-1);
+		assert(pending, "send 必须挂起一个 pending");
+		assert(pending.timer.hasRef?.() === false, "RPC 超时计时器必须 unref，否则没人回帧的派活会把前台进程拖到超时");
+		await rack.shutdown();
+		await settled;
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("rack-routing：成员登记目录失联必须显式告警并拒绝在根主目录起会话，重建 worktree 后自动恢复", async () => {
+	// 缺陷现场：`ensureBoundMember` 见登记目录不存在就把它从 Map 删掉，`memberDirOf` 回落 `options.cwd`，
+	// 成员于是悄悄在**根主目录**起会话——下一次 write/bash 直接改到根主分支，前台只看到一句「已回落」。
+	// 修复后：保留登记、告警点名失联目录与根主目录、抛出拒绝；重新 `setMemberDir` 到新 worktree 即恢复。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-stale-dir-"));
+	markManagedTempDir(dir);
+	// 真 git 仓：成员在根主目录写入会留下可检测的脏文件，并且「非 git 目录」分支也要能用真实仓库对照。
+	const git = (...args) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
+	assert(git("init", "-q", "-b", "main").status === 0, "临时仓要能初始化");
+	assert(git("commit", "-q", "--allow-empty", "-m", "init").status === 0, "临时仓要有一个提交");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const stale = join(dir, "wt-stale");
+	mkdirSync(stale, { recursive: true });
+	// 模型只回一个 bash 写文件调用：真的落到哪儿一眼能看出来。
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+		const content = messages.at(-1)?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+		const writing = text.includes("在目录里写");
+		const delta = writing
+			? { tool_calls: [{ index: 0, id: "stale-cwd", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "printf stale > who.txt" }) } }] }
+			: { content: "写入完成" };
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "stale-probe", object: "chat.completion.chunk", model: "stale-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, writing ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+	});
+	const warnings = [];
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions"), onWarning: (message) => warnings.push(message) });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "stale-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "stale-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/stale-probe", thinkingLevel: "low" });
+		// rack 把 worktreeLock 当 SQLite 打开（共享 checkout 释放探针），这里必须是真库文件。
+		const makeLock = (name) => {
+			const file = join(dir, name);
+			new DatabaseSync(file).close();
+			return file;
+		};
+		const lockFile = makeLock("wt-stale.lock");
+		await pool.setMemberDir("w1", stale, lockFile);
+		rmSync(stale, { recursive: true, force: true });
+		// 1. 派活必须失败并点名：不能悄悄落到根主目录。
+		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(refused instanceof Error, `目录失联时派活必须失败：${refused}`);
+		assert(refused.message.includes("拒绝回落到项目主目录"), `拒绝理由要点名安全语义：${refused.message}`);
+		assert(refused.message.includes(stale), `拒绝理由要点到失联目录：${refused.message}`);
+		assert(refused.message.includes(dir), `拒绝理由要点到项目主目录：${refused.message}`);
+		// 告警必须真的走到宿主（RackPool 不注入 onWarning 时才是静默的）。
+		assert(warnings.some((message) => message.includes(stale) && message.includes("拒绝")), `必须显式告警：${warnings.join(" | ")}`);
+		assert(!existsSync(join(dir, "who.txt")), "根主目录里不能出现成员写的文件");
+		assert(git("status", "--porcelain", "--untracked-files=no").stdout.trim() === "", "根主目录必须保持干净（已跟踪文件没有被误写）");
+		// 2. 同一条派活在登记未更新前仍拒绝（不是一次性偶发）。
+		const stillRefused = await pool.ensureMember("w1").catch((error) => error);
+		assert(stillRefused instanceof Error && stillRefused.message.includes("拒绝回落到项目主目录"), `登记未更新前必须持续拒绝：${stillRefused}`);
+		// 3. 存在但不是 git worktree 的登记目录同样拒绝（否则写进一个游离目录，同样丢改动）。
+		const fakeWt = join(dir, "wt-not-git");
+		mkdirSync(fakeWt, { recursive: true });
+		const fakeLock = makeLock("wt-not-git.lock");
+		await pool.setMemberDir("w1", fakeWt, fakeLock);
+		const notGit = await pool.ensureMember("w1").catch((error) => error);
+		assert(notGit instanceof Error && notGit.message.includes("git worktree 元数据已失效"), `非 git 目录必须拒绝：${notGit}`);
+		// 4. 重建 worktree 后重新登记即恢复，痕迹只在隔离目录里。
+		const wt = join(dir, "wt-rebuilt");
+		assert(git("worktree", "add", "-q", "-b", "steward/stale-rebuilt", wt).status === 0, "重建 worktree 要成功");
+		const rebuiltLock = makeLock("wt-rebuilt.lock");
+		await pool.setMemberDir("w1", wt, rebuiltLock);
+		const reply = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof reply === "string", `重建后派活必须恢复：${reply instanceof Error ? reply.message : reply}`);
+		assert(existsSync(join(wt, "who.txt")), "本次写入必须落在新建的 worktree 里");
+		assert(!existsSync(join(dir, "who.txt")), "根主目录里仍不能出现成员写的文件");
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		await pool.abort("w1").catch(() => undefined);
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
+await check("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝派活（不写无法合入的现场）", async () => {
+	// 缺陷现场：`git worktree prune` / 父仓 `.git/worktrees/<name>` 被删后，worktree 目录与它的 `.git`
+	// 指针文件都还在，`existsSync(.git)` 为真 → 池照旧放行，成员把改动写进一个 git 已完全不认的目录，
+	// 直到 merge 才报「不是 git 仓库」。修复后按指针 → gitdir → commondir 三段判活，失效即 fail-closed。
+	const { RackPool } = hostModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-git-meta-"));
+	markManagedTempDir(dir);
+	const git = (...args) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
+	assert(git("init", "-q", "-b", "main").status === 0, "临时仓要能初始化");
+	assert(git("commit", "-q", "--allow-empty", "-m", "init").status === 0, "临时仓要有一个提交");
+	const wt = join(dir, "wt-meta");
+	assert(git("worktree", "add", "-q", "-b", "steward/meta", wt).status === 0, "worktree 要能建出来");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+		const content = messages.at(-1)?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+		const writing = text.includes("在目录里写");
+		const delta = writing
+			? { tool_calls: [{ index: 0, id: "meta-cwd", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "printf meta > who.txt" }) } }] }
+			: { content: "写入完成" };
+		const frame = (data, finish) => `data: ${JSON.stringify({ id: "meta-probe", object: "chat.completion.chunk", model: "meta-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, writing ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+	});
+	const warnings = [];
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const lockFile = join(dir, "wt-meta.lock");
+	new DatabaseSync(lockFile).close();
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions"), onWarning: (message) => warnings.push(message) });
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "meta-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "meta-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/meta-probe", thinkingLevel: "low" });
+		// 1. 良好 worktree 必须照常放行（不误拒）。
+		await pool.setMemberDir("w1", wt, lockFile);
+		const ok = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof ok === "string", `良好 worktree 必须照常派活：${ok instanceof Error ? ok.message : ok}`);
+		assert(existsSync(join(wt, "who.txt")), "写入必须落在 worktree 里");
+		rmSync(join(wt, "who.txt"), { force: true });
+		// 2. 先只删 `commondir`：linked worktree 的 gitdir 建模上依赖它，删后 git 自己也不认这个目录。
+		const gitDir = spawnSync("git", ["rev-parse", "--git-dir"], { cwd: wt, encoding: "utf8" }).stdout.trim();
+		assert(gitDir.includes(".git/worktrees/"), `要能定位到 worktree 的 gitdir：${gitDir}`);
+		const commonFile = join(gitDir, "commondir");
+		const commonText = readFileSync(commonFile, "utf8");
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status === 0, "删 commondir 前 git 必须认这个 worktree");
+		rmSync(commonFile, { force: true });
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status !== 0, "删 commondir 后 git 自己必须拒绝该目录（实据）");
+		const noCommon = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(noCommon instanceof Error && noCommon.message.includes("git worktree 元数据已失效"), `commondir 失效必须拒绝：${noCommon}`);
+		assert(!existsSync(join(wt, "who.txt")), "commondir 失效时不得写入");
+		// 恢复 commondir 后无需重新登记即可放行（每次派活都重新校验）。
+		writeFileSync(commonFile, commonText);
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status === 0, "写回 commondir 后 git 必须重新认识该 worktree");
+		const healed = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof healed === "string", `写回 commondir 后必须放行：${healed instanceof Error ? healed.message : healed}`);
+		rmSync(join(wt, "who.txt"), { force: true });
+		// 3. `.git` 指针被 FIFO 占位：必须立即判失效，不能把前台阻塞在读上（原 existsSync 不阻塞，这是回归防线）。
+		const pointerFile = join(wt, ".git");
+		const pointerText = readFileSync(pointerFile, "utf8");
+		rmSync(pointerFile, { force: true });
+		const fifo = spawnSync("mkfifo", [pointerFile], { encoding: "utf8" });
+		if (fifo.status === 0) {
+			const started = Date.now();
+			const fifoRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+			const elapsed = Date.now() - started;
+			assert(fifoRefused instanceof Error && fifoRefused.message.includes("git worktree 元数据已失效"), `FIFO 占位必须拒绝：${fifoRefused}`);
+			assert(elapsed < 5_000, `FIFO 占位不得把派活阻塞住（耗时 ${elapsed}ms）`);
+			assert(!existsSync(join(wt, "who.txt")), "FIFO 占位时不得写入");
+			rmSync(pointerFile, { force: true });
+		}
+		writeFileSync(pointerFile, pointerText);
+		// 4. 整份 gitdir 被删（目录与 `.git` 指针文件都留着）——上一轮回归的原现场。
+		rmSync(gitDir, { recursive: true, force: true });
+		assert(existsSync(join(wt, ".git")), "`.git` 指针文件必须还在（这才是真正的缺陷现场）");
+		rmSync(join(wt, "who.txt"), { force: true });
+		// 3. 派活必须被拒绝，并点名元数据失效。
+		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(refused instanceof Error, `元数据失效时派活必须失败：${refused}`);
+		assert(refused.message.includes("拒绝回落到项目主目录"), `拒绝理由要点名安全语义：${refused.message}`);
+		assert(refused.message.includes("git worktree 元数据已失效"), `拒绝理由要点到元数据失效：${refused.message}`);
+		assert(warnings.some((message) => message.includes("git worktree 元数据已失效")), `必须显式告警：${warnings.join(" | ")}`);
+		assert(!existsSync(join(wt, "who.txt")), "元数据失效的目录里不能再有成员写入");
+		// 4. 登记保留：同一条派活继续拒绝（不是一次性偶发），恢复靠重新登记。
+		const again = await pool.ensureMember("w1").catch((error) => error);
+		assert(again instanceof Error && again.message.includes("git worktree 元数据已失效"), `登记未更新前必须持续拒绝：${again}`);
+		// 5. 重建并重新登记后恢复。
+		git("worktree", "prune");
+		const wt2 = join(dir, "wt-meta-2");
+		assert(git("worktree", "add", "-q", "-b", "steward/meta-2", wt2).status === 0, "重建 worktree 要成功");
+		const lock2 = join(dir, "wt-meta-2.lock");
+		new DatabaseSync(lock2).close();
+		await pool.setMemberDir("w1", wt2, lock2);
+		const recovered = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof recovered === "string", `重新登记后必须恢复：${recovered instanceof Error ? recovered.message : recovered}`);
+		assert(existsSync(join(wt2, "who.txt")), "恢复后写入必须落在新 worktree 里");
+		// 6. 合法软链：`.git` 软链到 gitfile / 仓库目录时 Git 照常工作（rc=0），门禁必须跟随，不能误拒。
+		const soft = join(dir, "wt-soft");
+		assert(git("worktree", "add", "-q", "-b", "steward/soft", soft).status === 0, "软链用例 worktree 要能建出来");
+		const softLock = join(dir, "wt-soft.lock");
+		new DatabaseSync(softLock).close();
+		const softPointer = readFileSync(join(soft, ".git"), "utf8");
+		const softLink = join(dir, "wt-soft.gitfile");
+		writeFileSync(softLink, softPointer);
+		rmSync(join(soft, ".git"), { force: true });
+		symlinkSync(softLink, join(soft, ".git"));
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: soft, encoding: "utf8" }).status === 0, "软链到 gitfile 时 Git 自己必须认（rc=0）");
+		await pool.setMemberDir("w1", soft, softLock);
+		const viaLink = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof viaLink === "string", `合法 gitfile 软链必须放行：${viaLink instanceof Error ? viaLink.message : viaLink}`);
+		assert(existsSync(join(soft, "who.txt")), "软链 worktree 里必须能写入");
+		// 坏链（悬垂）必须拒绝，并以 Git rc=128 为实据。
+		rmSync(join(soft, ".git"), { force: true });
+		symlinkSync(join(dir, "does-not-exist"), join(soft, ".git"));
+		// Git 会向上找父仓：临时仓本身是仓库，必须用 ceiling 拦住向上回退才看得到「悬垂链=不可用」。
+		const ceiling = { cwd: soft, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir } };
+		assert(spawnSync("git", ["status", "--porcelain"], ceiling).status !== 0, "悬垂软链时 Git 必须拒绝（实据）");
+		const dangling = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(dangling instanceof Error && dangling.message.includes("git worktree 元数据已失效"), `悬垂软链必须拒绝：${dangling}`);
+		// 7. 未出生分支（HEAD 指向尚不存在的引用）是合法 live 仓库：不能因为「引用不存在」被误拒。
+		const unborn = join(dir, "wt-unborn");
+		assert(git("worktree", "add", "-q", "-b", "steward/unborn-base", unborn).status === 0, "未出生分支 worktree 要能建出来");
+		assert(spawnSync("git", ["symbolic-ref", "HEAD", "refs/heads/brand-new"], { cwd: unborn, encoding: "utf8" }).status === 0, "要把 HEAD 指到未出生分支");
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: unborn, encoding: "utf8" }).status === 0, "未出生分支下 Git status 必须 rc=0（实据）");
+		const unbornLock = join(dir, "wt-unborn.lock");
+		new DatabaseSync(unbornLock).close();
+		await pool.setMemberDir("w1", unborn, unbornLock);
+		const unbornOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof unbornOk === "string", `未出生分支必须放行：${unbornOk instanceof Error ? unbornOk.message : unbornOk}`);
+		// 8. HEAD+objects 但缺 refs/ 的「半截 gitdir」：结构判据必须与 Git 一致地拒绝（实据 rc=128）。
+		const half = join(dir, "wt-half");
+		mkdirSync(half, { recursive: true });
+		const halfGitDir = join(dir, "half-gitdir");
+		mkdirSync(halfGitDir, { recursive: true });
+		writeFileSync(join(halfGitDir, "HEAD"), "ref: refs/heads/main\n");
+		mkdirSync(join(halfGitDir, "objects"), { recursive: true });
+		writeFileSync(join(half, ".git"), `gitdir: ${halfGitDir}\n`);
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: half, encoding: "utf8" }).status !== 0, "半截 gitdir 下 Git 必须报 not a git repository（实据）");
+		const halfLock = join(dir, "wt-half.lock");
+		new DatabaseSync(halfLock).close();
+		await pool.setMemberDir("w1", half, halfLock);
+		const halfRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(halfRefused instanceof Error && halfRefused.message.includes("git worktree 元数据已失效"), `半截 gitdir 必须拒绝：${halfRefused}`);
+		assert(!existsSync(join(half, "who.txt")), "半截 gitdir 里不得写入");
+		// 9. 无文件污染的 `git init`（指针目录入口）：`.git` 是目录时元数据目录就是它本身，必须照常放行。
+		const fresh = join(dir, "wt-fresh");
+		assert(git("init", "-q", "-b", "main", fresh).status === 0 && !existsSync(join(fresh, ".git", "refs", "heads", "main")),
+			"fresh 仓必须还没出生任何分支");
+		assert(spawnSync("git", ["status", "--porcelain"], { cwd: fresh, encoding: "utf8" }).status === 0, "空 git init 目录 Git 必须认（实据）");
+		const freshLock = join(dir, "wt-fresh.lock");
+		new DatabaseSync(freshLock).close();
+		await pool.setMemberDir("w1", fresh, freshLock);
+		const freshOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof freshOk === "string", `空 git init 目录必须放行：${freshOk instanceof Error ? freshOk.message : freshOk}`);
+		assert(existsSync(join(fresh, "who.txt")), "写入必须落在该目录");
+		// 10. `.git` 软链到另一个仓库的元数据目录：Git rc=0，门禁必须跟随放行。
+		const metaRepo = join(dir, "meta-repo");
+		assert(git("init", "-q", "-b", "main", metaRepo).status === 0, "目标仓要能初始化");
+		const linkDir = join(dir, "wt-linkdir");
+		mkdirSync(linkDir, { recursive: true });
+		symlinkSync(join(metaRepo, ".git"), join(linkDir, ".git"));
+		const ceilingOf = (target) => ({ cwd: target, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir } });
+		assert(spawnSync("git", ["status", "--porcelain"], ceilingOf(linkDir)).status === 0, "软链到元数据目录时 Git 必须认（实据）");
+		const linkLock = join(dir, "wt-linkdir.lock");
+		new DatabaseSync(linkLock).close();
+		await pool.setMemberDir("w1", linkDir, linkLock);
+		const linkOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		assert(typeof linkOk === "string", `软链目录必须放行：${linkOk instanceof Error ? linkOk.message : linkOk}`);
+		// 11. 软链成环（ELOOP）：拒绝且不抛未捕获异常、不阻塞。
+		const loopDir = join(dir, "wt-loop");
+		mkdirSync(loopDir, { recursive: true });
+		symlinkSync(join(loopDir, ".git"), join(loopDir, ".git"));
+		const loopLock = join(dir, "wt-loop.lock");
+		new DatabaseSync(loopLock).close();
+		// 换目录本身就可能先被 rack 侧 fail-closed 拦下（`worktree 不见了`），错误必须可见而不是抛穿宿主。
+		const loopSet = await pool.setMemberDir("w1", loopDir, loopLock).then(() => undefined, (error) => error);
+		const loopRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		const loopMessage = `${loopSet instanceof Error ? loopSet.message : ""}${loopRefused instanceof Error ? loopRefused.message : ""}`;
+		assert(loopMessage.includes("worktree 不见了") || loopMessage.includes("git worktree 元数据已失效"), `链环必须可见地拒绝：${loopMessage || "没有任何错误"}`);
+		assert(!existsSync(join(loopDir, "who.txt")), "链环目录里不得写入");
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		await pool.abort("w1").catch(() => undefined);
+		await pool.shutdownAndWait().catch(() => undefined);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 	}
 });

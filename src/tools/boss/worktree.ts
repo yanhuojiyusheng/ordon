@@ -15,7 +15,7 @@ const parameters = Type.Object({
 	taskId: Type.Optional(Type.String({ description: "目标任务编号 taskId（show / merge / drop 必填）" })),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff"], {
-			description: "仅 merge 可选：合入根主分支默认 squash（压缩为 1 条干净单亲线性提交）；需保留分支拓扑时显式传 no-ff",
+			description: "仅 merge 可选：合入根主分支默认 squash（压缩为 1 条干净单亲线性提交）；合入嵌套部门主分支固定 no-ff 保基线。需在根分支保留拓扑时显式传 no-ff；对嵌套目标传 squash 会在任何 Git 变更前被拒绝",
 		}),
 	),
 	message: Type.Optional(
@@ -36,8 +36,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		label: "Worktree",
 		exposure: "model-only",
 		description:
-			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（根主分支默认 squash 为单条干净线性提交，不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
-		promptSnippet: "查看、合并（默认 squash 线性单提交）、丢弃或清理隔离 git worktree。",
+			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（根主分支默认 squash 为单条干净线性提交，嵌套部门主分支默认 no-ff 保基线，不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
+		promptSnippet: "查看、合并（根默认 squash、嵌套部门默认 no-ff）、丢弃或清理隔离 git worktree。",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

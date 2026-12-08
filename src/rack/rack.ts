@@ -65,12 +65,18 @@ import {
 	stabilizeMemberSystemPromptOptions,
 	stripSystemCwdSections,
 } from "./member-cwd.ts";
-import { actingVacantDeptsOf, loadDiskTaskRecords, readMemberTasksFromDisk } from "./member-tasks.ts";
+import {
+	actingVacantDeptsOf,
+	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
+	readDiskTaskLedger,
+	readMemberTasksFromDisk,
+} from "./member-tasks.ts";
 import {
 	checkMemberWait,
 	checkReadOnlyRoleToolCall,
 	createPromptGate,
 	createSteerQueue,
+	memberRpcTimeoutReply,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
 	type MemberContextBlock,
@@ -191,7 +197,7 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 	return new Promise<MemberRpcReply>((resolve) => {
 		const timer = setTimeout(() => {
 			pendingHostRpcs.delete(rpcId);
-			resolve({ ok: false, text: `等待前台响应超时（>${Math.round(MEMBER_RPC_TIMEOUT_MS / 1000)}s），请稍后核对状态再试。` });
+			resolve(memberRpcTimeoutReply(MEMBER_RPC_TIMEOUT_MS, request.requestId));
 		}, MEMBER_RPC_TIMEOUT_MS);
 		pendingHostRpcs.set(rpcId, { name, generation, resolve, timer });
 		if (!send({ type: "member_rpc", rpcId, name, request })) {
@@ -891,7 +897,15 @@ async function openMemberSession(
 		(request) => {
 			const entry = requireSession(name);
 			if (entry.stopping) throw new Error(`${name} 正在停活`);
-			const diskTasks = loadDiskTaskRecords(stewardRoot) ?? [];
+			// 账本读不出来就不放行 wait：待等子单存不存在根本不可核，静默按空表会让成员漏等、上级误以为没人。
+			const disk = readDiskTaskLedger(stewardRoot);
+			if (!disk.ok) {
+				return {
+					skipped: true,
+					reason: `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${disk.reason}）：${disk.path}，待等子单无法核对，请修复账本后重试。`,
+				};
+			}
+			const diskTasks = disk.tasks;
 			const actingDepts = role === "manager" ? actingVacantDeptsOf(stewardRoot, name, role) : new Set<string>();
 			const delegatedTasks =
 				role === "manager"
@@ -931,12 +945,21 @@ async function openMemberSession(
 			return undefined;
 		},
 		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
-		() =>
-			(loadDiskTaskRecords(stewardRoot) ?? []).flatMap((r) =>
+		() => {
+			// `plan` 绑单与 `report(done)` 自动绑单都靠这份清单：账本读不出来就不静默回空表，
+			// 直接抛可辨认错误，避免「绑到了错单」或「以为没活可干」。
+			const disk = readDiskTaskLedger(stewardRoot);
+			if (!disk.ok) {
+				throw new Error(
+					`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${disk.reason}）：${disk.path}，无法核对可更新工单，请修复账本后重试。`,
+				);
+			}
+			return disk.tasks.flatMap((r) =>
 				r.target === name && typeof r.taskId === "string" && r.taskId
 					? [{ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) }]
 					: [],
-			),
+			);
+		},
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),
 	);
@@ -1165,6 +1188,9 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	entry.inflight.clear();
 	const { session } = entry;
 	try {
+		// 调试钩子：`PI_STEWARD_DEBUG_ABORT_BROKEN=1` 时让 abort 立刻抛错，用来验证
+		// 「abort 失败也必须复位 busy」这条路径（scripts/unit/rack-routing.mjs 用）。
+		if (process.env.PI_STEWARD_DEBUG_ABORT_BROKEN === "1") throw new Error(`模拟 abort 失败：${entry.name}`);
 		session.clearQueue();
 		const aborting = session.abort();
 		if (entry.promptGate.pending.size === 0) {
@@ -1177,8 +1203,10 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 			});
 			await Promise.all([aborting, abortPreflights]);
 		}
-		entry.busy = false;
 	} finally {
+		// abort 抛错（管道断开、会话已释放）时也必须复位在途标记：此时本轮已不可能再结束，
+		// 留着 busy 会让重连后的每一次投递都被当成「仍在途」而排队，永远等不到结单。
+		entry.busy = false;
 		entry.stopping = false;
 		for (const id of cancelledIds) {
 			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation, id, error: "任务已停止" } });
@@ -1459,7 +1487,9 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					memberLive.clear(name);
 				});
 				if (busyReason) {
-					reply(id, false, { error: busyReason });
+					// 失败原因必须走 reply 的 `error` 字段：宿主按 `frame.error` 还原拒绝原因，
+					// 塞进 `data.error` 只会被统一折叠成「rack error」，上层就丢了具体原因。
+					reply(id, false, undefined, busyReason);
 					return;
 				}
 				reply(id, true, { detached: true });

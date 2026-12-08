@@ -1,10 +1,12 @@
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -15,6 +17,7 @@ import {
 } from "node:path";
 import {
 	assert,
+	buildDir,
 	check,
 	fireMembers,
 	hireMembers,
@@ -1091,6 +1094,12 @@ await check("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优�
 		assert(merged.ok, `合并应成功：${merged.message}`);
 		const mapContent = readFileSync(join(paths.root, "map.md"), "utf8");
 		assert(mapContent.includes("added.ts") && mapContent.includes("newlyMerged"), `合并后应刷新 map.md：${mapContent}`);
+
+		// 4. boss 直改（不经合并/契约变更）后 map 必须重刷；旧实现只在 setTask/根合入时刷。
+		writeFileSync(join(dir, "src/boss-direct.ts"), "export function bossDirect() {}\n", "utf8");
+		runtime.noteSelfEdit("write", join(dir, "src/boss-direct.ts"));
+		const directMap = readFileSync(join(paths.root, "map.md"), "utf8");
+		assert(directMap.includes("bossDirect"), `boss 直改后应刷新 map.md：${directMap}`);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -3156,6 +3165,194 @@ await check("投递规则：boss 运行期间多人 steer 合并为一条并在 
 	}
 });
 
+await check("init 模板：原子创建、不覆盖自定义、注入失败不留半截且可重试", async () => {
+	const { runStewardCommand } = await load("extension/steward.js");
+	const { writeTextAtomicIfAbsent } = await load("team/team.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-init-atomic-"));
+	try {
+		const paths = stewardPaths(dir);
+		const file = join(paths.agents, "boss.md");
+		const notices = [];
+		const deps = {
+			runtime: { paths: { teamName: "default" } },
+			ui: { enter: () => {}, attach: () => {}, exit: () => {}, refresh: () => {} },
+			ctx: {
+				cwd: dir,
+				ui: { notify: (text, level) => notices.push({ text, level }), confirm: async () => true },
+			},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		};
+
+		await runStewardCommand("init", deps);
+		assert(existsSync(file), `init 应创建 ${file}`);
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "init 成功后不得残留临时文件");
+
+		// 已有自定义模板：绝不覆盖，且后续 init 仍给 warning。
+		writeFileSync(file, "自定义模板\n", "utf8");
+		await runStewardCommand("init", deps);
+		assert(readFileSync(file, "utf8") === "自定义模板\n", "init 必须保留已有自定义模板");
+		assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), `已存在时应告警：${JSON.stringify(notices.at(-1))}`);
+
+		// 已存在且 0400：先只读 stat 直接回报已存在，不能继承 0400 的 tmp 再写 EACCES。
+		chmodSync(file, 0o400);
+		await runStewardCommand("init", deps);
+		assert(readFileSync(file, "utf8") === "自定义模板\n", "0400 模板必须原样保留");
+		assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), "0400 已存在时应告警且不尝试写");
+		chmodSync(file, 0o600);
+
+		// 只读目录里已有模板：连 mkdir/临时文件都不应尝试。
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			chmodSync(paths.agents, 0o500);
+			try {
+				await runStewardCommand("init", deps);
+				assert(readFileSync(file, "utf8") === "自定义模板\n", "只读目录中的模板必须原样保留");
+			} finally {
+				chmodSync(paths.agents, 0o700);
+			}
+		}
+
+		// 独占创建的 EEXIST 路径：后到者不能覆盖先到者。
+		rmSync(file, { force: true });
+		assert(writeTextAtomicIfAbsent(file, "先到\n") === true, "首个独占创建应成功");
+		assert(writeTextAtomicIfAbsent(file, "后到\n") === false, "目标已存在时独占创建必须失败");
+		assert(readFileSync(file, "utf8") === "先到\n", "后到者不得覆盖先到者的模板");
+
+		// 新模板仍按 umask 建，不得偷用任何旧目标的权限。
+		const oldUmask = process.umask(0o077);
+		try {
+			rmSync(file, { force: true });
+			await runStewardCommand("init", deps);
+			assert((statSync(file).mode & 0o777) === 0o600, `新模板应遵循 umask 077：${(statSync(file).mode & 0o777).toString(8)}`);
+		} finally {
+			process.umask(oldUmask);
+		}
+
+		// 同目录已有的同名普通 tmp 是别人的残片：本次创建改用私有随机 tmp，成功/失败都不能删它。
+		rmSync(file, { force: true });
+		const staleTmp = `${file}.${process.pid}.tmp`;
+		writeFileSync(staleTmp, "旧残片\n", "utf8");
+		assert(writeTextAtomicIfAbsent(file, "新模板\n") === true, "旧 tmp 残片不应阻止独占创建");
+		assert(readFileSync(staleTmp, "utf8") === "旧残片\n", "不得接管或清理同名旧普通 tmp");
+		assert(
+			readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length === 1,
+			"本次私有 tmp 应清理，目录里只留下旧残片",
+		);
+		rmSync(file, { force: true });
+		rmSync(staleTmp, { force: true });
+
+		// 注入临时文件写失败：目标不出现、不残留 tmp；恢复后同一 init 可自然重试。
+		rmSync(file, { force: true });
+		const fsDefault = (await import("node:fs")).default;
+		const { syncBuiltinESMExports } = await import("node:module");
+		const originalWrite = fsDefault.writeFileSync;
+		fsDefault.writeFileSync = (path, ...args) => {
+			if (typeof path === "number" || String(path).endsWith(".tmp")) throw new Error("injected init write failure");
+			return originalWrite(path, ...args);
+		};
+		syncBuiltinESMExports();
+		let threw = false;
+		try {
+			await runStewardCommand("init", deps);
+		} catch {
+			threw = true;
+		} finally {
+			fsDefault.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		assert(threw, "注入写失败时 init 应失败，不能假装成功");
+		assert(!existsSync(file), "写失败不得留下半截 boss.md");
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "写失败后不得残留临时文件");
+
+		// 部分写入后再抛：旧实现 wroteTmp 尚未置位，会把半截 tmp 留在盘上。
+		fsDefault.writeFileSync = (path, ...args) => {
+			if (typeof path === "number" || String(path).endsWith(".tmp")) {
+				originalWrite(path, "半截模板", "utf8");
+				throw new Error("injected init partial write failure");
+			}
+			return originalWrite(path, ...args);
+		};
+		syncBuiltinESMExports();
+		let partialThrew = false;
+		try {
+			await runStewardCommand("init", deps);
+		} catch {
+			partialThrew = true;
+		} finally {
+			fsDefault.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		assert(partialThrew, "部分写失败时 init 应失败");
+		assert(!existsSync(file), "部分写失败不得留下半截 boss.md");
+		assert(!existsSync(`${file}.${process.pid}.tmp`), "部分写失败后不得残留临时文件");
+		assert(
+			readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length === 0,
+			"部分写失败后目录不得残留任何本次 tmp",
+		);
+
+		// umask 0222 下缺失目标 O_EXCL 得到 0444；必须用已打开的 fd 写入，不能按路径重开 EACCES。
+		rmSync(file, { force: true });
+		const oldInitUmask = process.umask(0o222);
+		try {
+			await runStewardCommand("init", deps);
+			assert(existsSync(file) && readFileSync(file, "utf8").length > 0, "umask 0222 下 init 应正常发布模板");
+			assert((statSync(file).mode & 0o777) === 0o444, `umask 0222 新模板应保持 0444：${(statSync(file).mode & 0o777).toString(8)}`);
+			assert(readdirSync(paths.agents).every((name) => !name.endsWith(".tmp")), "umask 0222 成功后不得残留 tmp");
+		} finally {
+			process.umask(oldInitUmask);
+			if (existsSync(file)) chmodSync(file, 0o600);
+		}
+		await runStewardCommand("init", deps);
+		assert(existsSync(file) && readFileSync(file, "utf8").length > 0, "故障恢复后 init 应可自然重试");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 真并发（两个独立 Node 进程同时起跑）只能有一个 link 成功；后到者必须保留先到者内容。
+await check("init 并发：同目标独占创建只成功一个，内容不混写", async () => {
+	const { spawn } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const dir = mkdtempSync(join(tmpdir(), "steward-init-race-"));
+	try {
+		const target = join(dir, "boss.md");
+		const moduleUrl = pathToFileURL(join(buildDir, "team/team.js")).href;
+		const script = `import { writeTextAtomicIfAbsent } from ${JSON.stringify(moduleUrl)};
+const target = process.env.STEWARD_TEST_TARGET;
+const start = Number(process.env.STEWARD_TEST_START);
+while (Date.now() < start) {}
+const ok = writeTextAtomicIfAbsent(target, process.env.STEWARD_TEST_DATA);
+if (ok && process.platform !== "win32") {
+	const { chmodSync } = await import("node:fs");
+	chmodSync(target, 0o400);
+}
+process.stdout.write(ok ? "true" : "false");`;
+		const start = Date.now() + 800;
+		const runChild = (data) =>
+			new Promise((resolve, reject) => {
+				const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+					env: { ...process.env, STEWARD_TEST_TARGET: target, STEWARD_TEST_START: String(start), STEWARD_TEST_DATA: data },
+				});
+				let out = "";
+				let err = "";
+				child.stdout.on("data", (chunk) => { out += chunk; });
+				child.stderr.on("data", (chunk) => { err += chunk; });
+				child.on("error", reject);
+				child.on("close", (code) => {
+					if (code === 0) resolve(out.trim());
+					else reject(new Error(`并发子进程退出 ${code}：${err}`));
+				});
+			});
+		const results = await Promise.all([runChild("先到者\n"), runChild("后到者\n")]);
+		assert(results.filter((item) => item === "true").length === 1, `并发创建只能成功一个：${results}`);
+		assert(results.includes("false"), `后到者应返回 false：${results}`);
+		const finalText = readFileSync(target, "utf8");
+		assert(finalText === "先到者\n" || finalText === "后到者\n", `目标不得混写：${JSON.stringify(finalText)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("steer 合并：steward turn_end 钩子正常回合冲刷、aborted 跳过，rack createSteerQueue 合并与中止清空", async () => {
 	const { createSteerQueue } = await load("rack/rack-protocol.js");
 	const q = createSteerQueue();
@@ -4306,53 +4503,118 @@ await check("rack 结算切片：助手 stopReason=error 透传真实 error（�
 	];
 	const [r4] = sliceInflightAnswers(interleavedMessages, [["p4", { text: "[task from boss] 执行 6c65ff", from: 0 }]]);
 	assert(r4?.error === undefined && r4?.text === "6c65ff 已完成", `应跳过未跟踪通知并切出目标任务答复：${JSON.stringify(r4)}`);
+
+	// 5) 已追踪但会话里没有对应 user 轮（压缩重建历史/模板展开改写正文/投递前被清队）：
+	//    不得把旁边未跟踪通知的答复当成该任务的结果；cursor 不前进，后续仍能准确对齐。
+	const unmatchedMessages = [
+		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+		{ role: "user", content: [{ type: "text", text: "[task from boss] 执行 bbbb" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "bbbb 已完成" }] },
+	];
+	const [lost, kept] = sliceInflightAnswers(unmatchedMessages, [
+		["lost", { text: "[task from boss] 执行 aaaa", from: 0 }],
+		["kept", { text: "[task from boss] 执行 bbbb", from: 2 }],
+	]);
+	assert(lost?.text === "" && lost?.error === undefined, `未匹配的任务不得借用他人答复：${JSON.stringify(lost)}`);
+	assert(kept?.error === undefined && kept?.text === "bbbb 已完成", `未匹配之后的任务仍需准确归属：${JSON.stringify(kept)}`);
+
+	// 6) 正式空文本 sentinel（wait-settled 登记的任务）没有可匹配正文，维持既有区间语义。
+	const sentinelMessages = [
+		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+	];
+	const [s1] = sliceInflightAnswers(sentinelMessages, [["wait1", { text: "", from: 0 }]]);
+	assert(s1?.error === undefined && s1?.text === "收到旧任务结单通知", `空文本 sentinel 不应按未匹配处理：${JSON.stringify(s1)}`);
+
+	// 7) 相同文本的连续任务：各自切各自的区间，不能因为文本相同就串段。
+	const repeatedMessages = [
+		{ role: "user", content: [{ type: "text", text: "复跑" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第一次结果" }] },
+		{ role: "user", content: [{ type: "text", text: "复跑" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第二次结果" }] },
+	];
+	const [k1, k2] = sliceInflightAnswers(repeatedMessages, [
+		["k1", { text: "复跑", from: 0 }],
+		["k2", { text: "复跑", from: 2 }],
+	]);
+	assert(k1?.text === "第一次结果" && k2?.text === "第二次结果", `相同文本的连续任务应各自归位：${JSON.stringify([k1, k2])}`);
 });
 
 await check("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _startRun 引发 already processing；异常后门控不死锁", async () => {
 	const { createPromptGate } = await load("rack/rack-protocol.js");
 	const gate = createPromptGate();
-	let isStreaming = false;
-	let concurrentStarts = 0;
-	let activeStarts = 0;
+
+	// 全程只用显式阶段同步，不设墙钟计时器：旧用例用 15ms 预检对 40ms 占用窗口，满载调度抖动或
+	// 预检稍慢（>25ms）时第三路会合法地在首轮占用结束后开跑，断言却逼它 queued，于是假红
+	// （曾见 notice:started,6c65ff:queued,628aca:started）。
+	const preparations = Promise.withResolvers(); // 预检里的异步 _preparePrompt，三路都已入队后才放行
+	const releaseWindow = Promise.withResolvers(); // 首轮占用窗口，后两路都判定 queued 后才关
+	const done = new Map();
+	const entered = [];
 	const dispositions = [];
+	let isStreaming = false;
+	let activeStarts = 0;
+	let concurrentStarts = 0;
+	let preflightsInFlight = 0;
 
-	const fakePrompt = (label) => gate.enqueue(async (release) => {
-		// 模拟异步 _preparePrompt（输入钩子 / 鉴权），此时 isStreaming 尚未被本调用置 true。
-		await new Promise((r) => setTimeout(r, 15));
-		if (isStreaming) {
-			dispositions.push(`${label}:queued`);
+	const fakePrompt = (label) => {
+		const finished = Promise.withResolvers();
+		done.set(label, finished);
+		return gate.enqueue(async (release) => {
+			entered.push(label);
+			preflightsInFlight += 1;
+			// 模拟异步 _preparePrompt（输入钩子 / 鉴权），此时 isStreaming 尚未被本调用置 true。
+			await preparations.promise;
+			preflightsInFlight -= 1;
+			if (isStreaming) {
+				// 首轮仍在占用，本路以 queued 放行，不进入 _startRun。
+				dispositions.push(`${label}:queued`);
+				release();
+				finished.resolve();
+				return;
+			}
+			isStreaming = true;
+			activeStarts += 1;
+			if (preflightsInFlight > 0) concurrentStarts += 1;
+			dispositions.push(`${label}:started`);
+			// 进入 _startRun 并同步占住 activeRun 后放开门控，不阻塞整轮 LLM 执行。
 			release();
-			return;
-		}
-		isStreaming = true;
-		activeStarts += 1;
-		if (activeStarts > 1) concurrentStarts += 1;
-		dispositions.push(`${label}:started`);
-		// 进入 _startRun 并同步占住 activeRun 后放开门控，不阻塞整轮 LLM 执行。
-		release();
-		await new Promise((r) => setTimeout(r, 40));
-		activeStarts -= 1;
-		isStreaming = false;
-	});
+			if (label === "notice") await releaseWindow.promise;
+			isStreaming = false;
+			activeStarts -= 1;
+			finished.resolve();
+		});
+	};
 
-	await Promise.all([fakePrompt("notice"), fakePrompt("6c65ff"), fakePrompt("628aca")]);
+	const prompts = [fakePrompt("notice"), fakePrompt("6c65ff"), fakePrompt("628aca")];
+	// 三路同步入队后只 drain 微任务：正确门控下只有首轮能进预检，后两路还挂在 prev 链上。
+	for (let i = 0; i < 4; i += 1) await Promise.resolve();
+	assert(entered.join(",") === "notice", `预检必须串行：后两路不得在首轮预检落地前进入：${entered.join(",")}`);
+	assert(gate.pending.size === 3, `三路都应挂在 pending：${gate.pending.size}`);
+
+	preparations.resolve();
+	await Promise.all([done.get("6c65ff").promise, done.get("628aca").promise]);
 	assert(concurrentStarts === 0, `不得出现并发进入 _startRun：实际 ${concurrentStarts}`);
 	assert(
 		dispositions.join(",") === "notice:started,6c65ff:queued,628aca:queued",
-		`后两条必须在第一条置位 streaming 后以 queued 放行：${dispositions.join(",")}`,
+		`后两条必须在首轮占用期间以 queued 放行：${dispositions.join(",")}`,
 	);
+	assert(activeStarts === 1, `首轮占用期间只允许一条 _startRun 在跑：${activeStarts}`);
+
+	releaseWindow.resolve();
+	await Promise.all(prompts);
 	assert(gate.pending.size === 0, `全部落地后 pending 应清空：${gate.pending.size}`);
 
-	// 异常路径：前一条预检失败不得锁死后续提交。
-	const failed = gate.enqueue(async () => {
-		await new Promise((r) => setTimeout(r, 5));
+	// 异常路径：前一条预检抛错后由门控 finally 放行，后续提交不得锁死。
+	const failing = gate.enqueue(async () => {
 		throw new Error("auth failed");
 	});
 	const next = gate.enqueue(async (release) => {
 		release();
 		return "ok";
 	});
-	const err = await failed.catch((e) => e);
+	const err = await failing.catch((e) => e);
 	assert(err instanceof Error && err.message === "auth failed", `首条应正常透传异常：${err}`);
 	assert((await next) === "ok", "首条预检抛错后后续提交必须正常放行");
 	assert(gate.pending.size === 0, `异常退出后 pending 也必须清空：${gate.pending.size}`);

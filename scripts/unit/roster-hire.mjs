@@ -14,6 +14,7 @@ import {
 	runtimeModule,
 	saveTeam,
 	StewardRuntime,
+	teamModule,
 } from "./lib/context.mjs";
 
 // ---- codename 校验 ----
@@ -68,6 +69,37 @@ await check("批量雇佣：重名 codename 整批不落盘", () => {
 	}
 	assert(/已被 a1 占用/.test(threw), `应报 codename 冲突，实际: ${threw || "(无异常)"}`);
 	assert(Object.keys(team.members).length === 0, "整批失败时不该有人落盘");
+});
+
+await check("批量雇佣：暂离窗口内的同代号也算占用（同名重招除外）", () => {
+	const { paths, team } = freshProject("dupc-recall");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }]);
+	const member = team.members.w1;
+	fireMembers(team, paths, ["w1"]);
+	teamModule.addRecall(team, member, "fire");
+	let threw = "";
+	try {
+		hireMembers(team, paths, [{ name: "w2", codename: "阿岩", role: "worker", department: "d" }]);
+	} catch (error) {
+		threw = error.message;
+	}
+	assert(/暂离成员 w1/.test(threw), `同代号暂离者应拦住新招，实际: ${threw || "(无异常)"}`);
+	assert(!team.members.w2, "被拒时 w2 不该落盘");
+	assert(Object.keys(team.members).length === 0, "整批拒掉后花名册仍为空");
+	// 同名重招不属于冲突：这个槽位本来就会摘掉旧召回条目、换新代次。
+	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }])[0];
+	assert(rehired.generation === 2, `同名重招应为第 2 代，实际 ${rehired.generation}`);
+	assert(!team.recalls?.some((entry) => entry.name === "w1"), "同名重招后旧召回条目应被摘掉");
+});
+
+await check("批量雇佣：暂离窗口逾期后同代号可再次使用", () => {
+	const { paths, team } = freshProject("dupc-recall-expired");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }]);
+	const member = team.members.w1;
+	fireMembers(team, paths, ["w1"]);
+	teamModule.addRecall(team, member, "fire", { now: Date.now() - 31 * 60 * 1000 });
+	const hired = hireMembers(team, paths, [{ name: "w2", codename: "阿岩", role: "worker", department: "d" }]);
+	assert(hired.length === 1 && team.members.w2.codename === "阿岩", "过期记录不应再挡新招");
 });
 
 await check("批量解雇：3 人一次开掉", () => {
@@ -1321,6 +1353,36 @@ await check("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边
 			`源成员离岗后审批通过应降级为空白会话：${approved.message}`);
 	} finally {
 		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文件与原始错误都保留", async () => {
+	const { join } = await import("node:path");
+	const { mkdirSync, readdirSync, rmSync, statSync } = await import("node:fs");
+	const { writeCloneSeedSessionFile } = await load("workflow/clone-seed.js");
+	const { dir } = freshProject("clone-seed-atomic-tmp");
+	const knowledge = { empty: false, seedText: "克隆种子正文", readCount: 2, conclusionCount: 1, estimatedTokens: 8 };
+	const meta = { sourceName: "w1", sourceRole: "worker", targetRole: "worker" };
+	try {
+		const file = join(dir, "clone-seed.jsonl");
+		writeCloneSeedSessionFile(file, dir, undefined, knowledge, meta);
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			writeCloneSeedSessionFile(file, dir, undefined, knowledge, meta);
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写会话文件必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(dir).some((name) => name.endsWith(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(dir))}`,
+		);
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

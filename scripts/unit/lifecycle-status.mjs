@@ -1,8 +1,12 @@
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
+	mkdirSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	join,
@@ -832,4 +836,149 @@ await check("P1 回归：stop() 关停前真正将运行中成员 totalActiveMs 
 	} finally {
 		runtime2.stop();
 	}
+});
+
+// closing 期结单（验收 done / 取消 cancelled）不得对外回「已结单/已持久化」：
+// TaskStore 的 closing 分支只改内存不落盘，若照常返回成功，重启后任务复活、报告/历史与账本撕开。
+async function closingFinishBody(outcome) {
+	{
+		const { dir, paths } = freshProject(`closing-finish-${outcome}`);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" }]);
+		saveTeam(paths, team);
+		const buildRuntime = () => {
+			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+			rt.pool.insert = async () => "";
+			rt.pool.say = async () => {};
+			// 派活永不落定：工单停在 pending/active，可直接走 finish_task。
+			rt.pool.runTask = async () => await new Promise(() => {});
+			rt.start();
+			return rt;
+		};
+		const ledgerRows = () => {
+			try {
+				const data = JSON.parse(readFileSync(paths.tasks, "utf8"));
+				return (data.tasks ?? []).map((row) => row.taskId);
+			} catch {
+				return [];
+			}
+		};
+		const reports = () => {
+			try {
+				return readdirSync(paths.reports).sort();
+			} catch {
+				return [];
+			}
+		};
+		const rt = buildRuntime();
+		try {
+			const task = await rt.createTask("w1", "改钩子防抖");
+			assert(ledgerRows().includes(task.taskId), `建单后盘上必须有活行：${JSON.stringify(ledgerRows())}`);
+			const beforeReports = reports();
+			// 进入退出窗口（等价 stop() 置位）：此后任何状态都不该再落盘。
+			rt.closing = true;
+			const result = await rt.finishTask("boss", task.taskId, { outcome, summary: "退出窗口结单" });
+			console.log(`[closing-finish ${outcome}] ok=${result.ok} ledger=${JSON.stringify(ledgerRows())} report=${existsSync(task.reportPath)} reports=${JSON.stringify(reports())}`);
+			assert(!result.ok, `closing 期结单不得对外回成功（账本没落盘）：${JSON.stringify(result)}`);
+			assert(result.message.includes("退出") || result.message.includes("未落盘"), `回执要明说退出期未落盘：${result.message}`);
+			assert(ledgerRows().includes(task.taskId), `closing 期结单不得改变盘上账本：${JSON.stringify(ledgerRows())}`);
+			assert(!existsSync(task.reportPath), `closing 期结单不得落盘终版报告：${task.reportPath}`);
+			assert(JSON.stringify(reports()) === JSON.stringify(beforeReports), `closing 期结单不得在报告目录留残留：${JSON.stringify(beforeReports)} → ${JSON.stringify(reports())}`);
+			// 重启等价：新 runtime 读到同一账本，任务仍在（不得假结单蒸发）。
+			const rt2 = buildRuntime();
+			try {
+				assert(rt2.assignedTasks.get(task.taskId), `重启后任务必须仍在：${JSON.stringify([...rt2.assignedTasks.keys()])}`);
+			} finally {
+				rt2.stop();
+			}
+		} finally {
+			rt.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+}
+
+await check("closing-finish：closing 期 done 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("done"));
+await check("closing-finish：closing 期 cancelled 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("cancelled"));
+
+// ---------------------------------------------------------------- 启动目录降级
+await check("startup-dirs：status/reports 被普通文件占用时构造期通过 onWarning 报路径与原因，正常目录不告警", () => {
+	const { dir, paths } = freshProject("startup-dirs-");
+	const normal = [];
+	const clean = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => normal.push(message) });
+	try {
+		assert(normal.length === 0, `正常目录不得在构造期告警：${JSON.stringify(normal)}`);
+	} finally {
+		clean.stop();
+	}
+	// 合成坏环境：把 status / reports 目录换成普通文件，模拟单项初始化失败。
+	for (const subdir of [paths.status, paths.reports]) {
+		rmSync(subdir, { recursive: true, force: true });
+		writeFileSync(subdir, "occupied", "utf8");
+	}
+	const degraded = [];
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => degraded.push(message) });
+	try {
+		assert(degraded.length >= 2, `两条目录降级都必须上报：${JSON.stringify(degraded)}`);
+		assert(
+			degraded.some((message) => message.includes("成员状态目录不可用") && message.includes(paths.status)),
+			`状态目录告警必须带路径：${JSON.stringify(degraded)}`,
+		);
+		assert(
+			degraded.some((message) => message.includes("任务报告目录不可用") && message.includes(paths.reports)),
+			`报告目录告警必须带路径：${JSON.stringify(degraded)}`,
+		);
+	} finally {
+		rt.stop();
+	}
+	// 回调自己抛错只丢提示，不得让整个构造失败（否则一条坏回调就能把 steward 挡在门外）。
+	const throwing = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => {},
+		onWarning: () => {
+			throw new Error("warning callback exploded");
+		},
+	});
+	try {
+		assert(throwing.paths.root === paths.root, "回调抛错时构造仍须完成");
+		assert(throwing.members().length === 0, "回调抛错时团队读取仍须可用");
+	} finally {
+		throwing.stop();
+	}
+});
+
+await check("startup-dirs：根看板被目录占用时构造期报明确路径与原因，启动照旧可用", () => {
+	const { dir, paths } = freshProject("startup-board-dir-");
+	// 先把初始化建好的空看板换成目录占位，模拟用户/别的东西把路径占错。
+	rmSync(paths.board, { force: true });
+	mkdirSync(paths.board, { recursive: true });
+	const warned = [];
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => warned.push(message) });
+	try {
+		assert(warned.length === 1, `看板被目录占用必须报一条降级：${JSON.stringify(warned)}`);
+		assert(
+			warned[0].includes("共享黑板不可用") && warned[0].includes(paths.board) && warned[0].includes("目录"),
+			`告警须同时带「共享黑板不可用」、真实路径与占用原因：${warned[0]}`,
+		);
+		// 只降级：目录被占不影响启动与团队读取，占用目录本身也不得被清理。
+		assert(rt.paths.root === paths.root, "看板降级时构造仍须完成");
+		assert(rt.members().length === 0, "看板降级时团队读取仍须可用");
+		assert(lstatSync(paths.board).isDirectory(), "初始化不得删除或覆写占用看板路径的目录");
+	} finally {
+		rt.stop();
+	}
+});
+
+await check("M13：失败回合 reportMd 的 error 段落盘前必须脱敏（幂等），真实原因与栈保留", () => {
+	const { renderReport } = runtimeModule;
+	const bearer = "ghp_abcdefghij1234567890";
+	const err = `upstream failed: Authorization: Bearer ${bearer}\n    at fetchUpstream (/srv/app/x.ts:12)`;
+	const base = { taskId: "t-redact", member: "w1", task: "调上游", startedAt: 1_000, finishedAt: 2_000, sessionFile: "/tmp/x.jsonl", selfEdits: 0 };
+	const md = renderReport({ ...base, reply: "", error: err, outcome: { status: "failed", text: "", error: err } });
+	assert(!md.includes(bearer), `报告 error 段不得带原文凭据：${md}`);
+	assert(md.includes("[REDACTED]"), `凭据位置应留脱敏标记：${md}`);
+	assert(md.includes("upstream failed") && md.includes("at fetchUpstream (/srv/app/x.ts:12)"), `真实原因与栈必须原样保留：${md}`);
+	// 幂等：已脱敏文本再过一遍不得二次变形。
+	const twice = renderReport({ ...base, reply: "", error: md.match(/error: .*$/m)?.[0] ?? err, outcome: { status: "failed", text: "", error: md.match(/error: .*$/m)?.[0] ?? err } });
+	assert(twice.includes("[REDACTED]") && !twice.includes("[[REDACTED]]"), `二次脱敏应保持原样：${twice}`);
 });

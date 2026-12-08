@@ -21,11 +21,22 @@ import { fork } from "node:child_process";
 import { readFileSync, readdirSync, rmSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { assertHealthyNodeModules, pruneOldBuildCaches, resolveNodeModulesDir, resolveUnitBuild } from "./unit/lib/build-cache.mjs";
+import {
+	abortInflightBuild,
+	assertHealthyNodeModules,
+	pruneOldBuildCaches,
+	resolveNodeModulesDir,
+	resolveUnitBuild,
+} from "./unit/lib/build-cache.mjs";
+import { descendantPids, killDescendantTree } from "./unit/lib/process-tree.mjs";
 
 const selfPath = fileURLToPath(import.meta.url);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const SENTINEL_PREFIX = "\x1e__STEWARD_SUITE_END_";
+
+/** 收口写出最多等这么久让 stdout 把字节交给内核（读者卡死时不无限拖延退出）。 */
+const flushGraceMs = () =>
+	Number(process.env.PI_UNIT_FLUSH_GRACE_MS) > 0 ? Number(process.env.PI_UNIT_FLUSH_GRACE_MS) : 5_000;
 const SENTINEL_SUFFIX = "__\x1e\n";
 
 // Rack 子进程会向成员进程注入 `PI_STEWARD_IN_RACK=1` 防止扩展递归加载；
@@ -53,6 +64,7 @@ const SUITE_WEIGHTS = {
 	"roster-concurrency.mjs": 14,
 	"prompts-and-stops.mjs": 14,
 	"reload-and-input.mjs": 13,
+	"process-tree.mjs": 5,
 	"wait-barrier.mjs": 12,
 };
 
@@ -67,6 +79,8 @@ async function runWorkerLoop() {
 	const { state, unsettledCheckEntries } = await import("./unit/lib/context.mjs");
 	const envSnapshot = { ...process.env };
 	const keepEnvKeys = new Set(["STEWARD_UNIT_BUILD", "PI_UNIT_VERBOSE", "PI_UNIT_CHECK_TIMEOUT_MS", "PI_UNIT_KEEP_TMP", "PI_STEWARD_DISABLE_TMP_CLEANUP", "PI_UNIT_SELF_FAIL"]);
+	/** worker 当前正在跑的那个域（供 signal 快照用）。 */
+	let activeRun = null;
 
 	const restoreEnv = () => {
 		for (const key of Object.keys(process.env)) {
@@ -85,17 +99,44 @@ async function runWorkerLoop() {
 		if (msg.type === "shutdown") {
 			process.exit(0);
 		}
+		if (msg.type === "snapshot") {
+			// 协调器收到信号/异常收口时来要一份「当前域已结算多少」的快照：
+			// 不主动推进度，只在被问时答一次，正常路径零额外输出。
+			const run = activeRun;
+			process.send({
+				type: "snapshot",
+				token: run?.token,
+				suite: run?.suite,
+				passed: run ? state.passed - run.before.passed : 0,
+				failed: run ? state.failed - run.before.failed : 0,
+				skipped: run ? state.skipped - run.before.skipped : 0,
+			});
+			return;
+		}
 		if (msg.type !== "run") return;
 		const { suite, token } = msg;
 		const before = { passed: state.passed, failed: state.failed, skipped: state.skipped };
 		const beforeUnsettledIds = new Set(unsettledCheckEntries().map((entry) => entry.id));
+		activeRun = { suite, token, before };
 		try {
 			await import(`./unit/${suite}`);
 		} catch (error) {
-			console.error(`FAIL  测试域 ${suite} 顶层异常: ${error instanceof Error ? error.stack || error.message : String(error)}`);
-			process.exit(1);
+			const errorText = error instanceof Error ? error.stack || error.message : String(error);
+			console.error(`FAIL  测试域 ${suite} 顶层异常: ${errorText}`);
+			const stats = {
+				passed: state.passed - before.passed,
+				failed: state.failed - before.failed,
+				skipped: state.skipped - before.skipped,
+				unsettled: unsettledCheckEntries().filter((entry) => !beforeUnsettledIds.has(entry.id)),
+			};
+			activeRun = null;
+			// 先确认 IPC 送达再退出：直接 process.exit 可能把消息丢掉，协调器就统计不到
+			// 这个域抛出前已经结算的 PASS/FAIL/SKIP（旧码正是这样把已完成用例漏计的）。
+			process.send({ type: "aborted", suite, token, ...stats, error: errorText }, () => process.exit(1));
+			return;
 		}
 		restoreEnv();
+		if (activeRun?.suite === suite) activeRun = null;
 		const sentinel = `${SENTINEL_PREFIX}${token}${SENTINEL_SUFFIX}`;
 		process.stdout.write(sentinel);
 		process.stderr.write(sentinel);
@@ -225,26 +266,6 @@ if (parsedArgs.verbose) {
 
 const nodeModulesDir = resolveNodeModulesDir(root);
 assertHealthyNodeModules(nodeModulesDir);
-// 报告 M14：构建目录要按运行隔离（或按源码内容指纹内容寻址缓存），绝不再把所有并发运行写进同一个固定目录。
-// --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
-const cacheBaseDir = process.env.PI_UNIT_CACHE_DIR || tmpdir();
-const resolvedBuild = await resolveUnitBuild({
-	root,
-	nodeModulesDir,
-	skipBuild,
-	noCache,
-	envBuildDir: process.env.STEWARD_UNIT_BUILD,
-	cacheBaseDir,
-});
-const buildDir = resolvedBuild.buildDir;
-if (resolvedBuild.ephemeral) {
-	process.once("exit", () => {
-		rmSync(buildDir, { recursive: true, force: true });
-	});
-}
-
-process.env.STEWARD_UNIT_BUILD = buildDir;
-
 // 按原有顺序运行各功能域。
 const suites = [
 	"roster-hire.mjs",
@@ -276,6 +297,7 @@ const suites = [
 	"pause-target.mjs",
 	"fire-identity.mjs",
 	"view.mjs",
+	"process-tree.mjs",
 	"fault.mjs",
 	"cost-view.mjs",
 	"task-history.mjs",
@@ -292,54 +314,243 @@ if (unknownFilters.length > 0) {
 	process.exit(1);
 }
 const selectedSuites = requestedSuites.length > 0 ? suites.filter((s) => requestedSuites.includes(s)) : suites;
-const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose, unsettledCheckEntries } =
-	await import("./unit/lib/context.mjs");
-const probeCheck = check;
-const startedAt = Date.now();
+/**
+ * 中断汇总（含冷构建期）用的已结算计数。context.mjs 依赖 STEWARD_UNIT_BUILD，
+ * 只能等构建完成后再加载，所以这里先落一个占位对象，成功后原地换成 `state` 同一引用。
+ */
+let counters = { passed: 0, failed: 0, skipped: 0 };
 
 /** 并行池里回报的「已启动但未结算」用例（跨 worker 累积，供收口对账）。按 `域#id` 去重。 */
 const unsettledFromPool = new Map();
 
+/**
+ * 异常/中断收口用的已结算域记录。正常路径仍然只由 `finishUnitRun` 汇总，
+ * 这里只服务于 worker abort、域顶层抛错与信号中断——避免正常/异常两边重复计数。
+ * `phase` 区分「完整结束」与「已开始未结束」；已结算的 PASS/FAIL/SKIP 无论域是否跑完都要计上。
+ */
+const suiteRecords = new Map();
+/** 已派发（worker）或已开始 import（串行）的域，用来区分「已开始未结束」与「未开始」。 */
+const startedSuites = new Set();
+/** 串行路径当前域；信号/异常时用它补记这个域已结算的部分。 */
+let runningSuite = null;
+let interruptWorkers = async () => {};
+/** 异常收口时把已生成但仍压在 resultsBySuite 里的输出放出来；正常路径由结尾统一冲刷。 */
+let flushAbnormalOutputs = () => {};
+let abnormalStarted = false;
+
+/**
+ * 串行路径（单域 / `--serial` / `-j 1`）没有 worker 进程：域直接在 runner 里 import，用例 spawn 的子进程
+ * 挂在 runner 自己名下。只收 worker 池等于什么都没收——runner 一退出，这些子进程被 init 收养、继续跑
+ * （还占着 stdout/stderr 管道拖住外层命令）。这里复用同一父子关系图 helper 收 runner 的整棵后代，
+ * 与并行路径的「先收 worker 后代再杀 worker」保持同一策略；有界轮询后仍活着的作为 WARN 上报，绝不静默放过。
+ * 已收掉的子进程会短暂停在僵尸态等 runner 回收，轮询到自然消失即返回。
+ */
+async function reapRunnerDescendants() {
+	const warnings = [];
+	const deadline = Date.now() + 300;
+	for (;;) {
+		const killed = killDescendantTree(process.pid);
+		if (killed === 0 && descendantPids(process.pid).length === 0) return warnings;
+		if (Date.now() >= deadline) {
+			const remaining = descendantPids(process.pid);
+			if (remaining.length > 0) {
+				warnings.push(`runner 退出前仍有 ${remaining.length} 个后代未收净（${remaining.slice(0, 5).join("、")}）`);
+			}
+			return warnings;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
+/** 统一异常收口：先取快照，再打印完整结束/已开始未结束/未开始三类域与已结算计数，最后按非 0 码退出。 */
+async function finishAbnormal(status, code) {
+	if (abnormalStarted) return;
+	abnormalStarted = true;
+	// 冷构建期没有 worker，但有编译子进程：先组杀并清掉本次独占的临时编译目录，再汇总。
+	const buildWarnings = await abortInflightBuild();
+	// 能收到的都先收：并行 worker 在信号到达时回报当前域快照，串行直接用本进程 live state。
+	await interruptWorkers();
+	// 并行路径的 worker 已连后代一起收掉；串行路径没有任何 worker，只能用这步收 runner 自己名下的子进程。
+	const reapWarnings = [...buildWarnings, ...(await reapRunnerDescendants())];
+	if (runningSuite && !suiteRecords.has(runningSuite.suite)) {
+		const { suite, before } = runningSuite;
+		suiteRecords.set(suite, {
+			phase: "aborted",
+			passed: counters.passed - before.passed,
+			failed: counters.failed - before.failed,
+			skipped: counters.skipped - before.skipped,
+		});
+	}
+	// 抛出域的原始堆栈/已生成输出不能随 reject 丢掉：先放出来，再打中断汇总。
+	flushAbnormalOutputs();
+	const records = [...suiteRecords.entries()];
+	const doneNames = records.filter(([, stats]) => stats.phase === "done").map(([suite]) => suite);
+	const unfinishedNames = records.filter(([, stats]) => stats.phase !== "done").map(([suite]) => suite);
+	const passed = records.reduce((sum, [, stats]) => sum + stats.passed, 0);
+	const failed = records.reduce((sum, [, stats]) => sum + stats.failed, 0);
+	const skipped = records.reduce((sum, [, stats]) => sum + stats.skipped, 0);
+	const unrun = Math.max(0, selectedSuites.length - startedSuites.size);
+	const listOf = (names) => (names.length ? `（${names.join("、")}）` : "");
+	const lines = [
+		"",
+		...reapWarnings.map((warning) => `WARN  中断收口未完全回收：${warning}`),
+		`FAIL  测试运行${status}：已跑完 ${doneNames.length} 个域${listOf(doneNames)}，开始未结束 ${unfinishedNames.length} 个域${listOf(unfinishedNames)}，未跑 ${unrun} 个域`,
+		`unit: 中断（${status}）· 已通过 ${passed}，失败 ${failed}，跳过 ${skipped}，未跑 ${unrun} 个域`,
+	];
+	process.exit(await flushStdoutThenExit(lines, code));
+}
+
+const onSignal = (sig) => {
+	void finishAbnormal(sig === "SIGINT" ? "收到 SIGINT" : "收到 SIGTERM", sig === "SIGINT" ? 130 : 143);
+};
+// 用常驻监听而不是 once：once 在首次触发后立刻摘掉监听，libuv 随即恢复信号的默认处置；
+// 收口里任何一次真正让出事件循环的 await（组杀编译子进程、冲刷诊断）都可能被随后送达的信号
+// 直接杀掉进程，汇总一个字都出不来。幂等由 finishAbnormal 内的 abnormalStarted 保证。
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
+
+// 报告 M14：构建目录要按运行隔离（或按源码内容指纹内容寻址缓存），绝不再把所有并发运行写进同一个固定目录。
+// --skip-build 想复用上一次的产物时，用 STEWARD_UNIT_BUILD 指过去。
+const cacheBaseDir = process.env.PI_UNIT_CACHE_DIR || tmpdir();
+let resolvedBuild;
+try {
+	resolvedBuild = await resolveUnitBuild({
+		root,
+		nodeModulesDir,
+		skipBuild,
+		noCache,
+		envBuildDir: process.env.STEWARD_UNIT_BUILD,
+		cacheBaseDir,
+	});
+} catch (error) {
+	// 构建被中断时信号收口已在走退出通道，不再把被杀掉的 tsc 当成构建失败二次报告。
+	if (!abnormalStarted) {
+		// 构建准备失败（--skip-build 无缓存、外部快照不可用、tsc 报错）是确定性错误：
+		// 给人一条带操作指引的单行错误，而不是把内部栈直接糊到终端。
+		console.error(`unit: 构建产物不可用：${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
+	}
+	resolvedBuild = null;
+}
+if (resolvedBuild === null) {
+	await new Promise(() => {});
+}
+const buildDir = resolvedBuild.buildDir;
+if (resolvedBuild.ephemeral) {
+	process.once("exit", () => {
+		rmSync(buildDir, { recursive: true, force: true });
+	});
+}
+
+process.env.STEWARD_UNIT_BUILD = buildDir;
+
+const { state, check, assert, skip, statusModule, visibleWidth, load, isVerbose, unsettledCheckEntries } =
+	await import("./unit/lib/context.mjs");
+const probeCheck = check;
+const startedAt = Date.now();
+counters = state;
 /** 多域并行调度：按 LPT（耗时最长优先）喂给常驻 worker 进程池，最终按 selectedSuites 原顺序吐出输出。 */
 async function runSuitesInParallel(targetSuites, workerLimit) {
 	const queue = [...targetSuites].sort((a, b) => (SUITE_WEIGHTS[b] ?? 10) - (SUITE_WEIGHTS[a] ?? 10));
 	const workerCount = Math.min(workerLimit, queue.length);
 	const resultsBySuite = new Map();
 	const workers = new Set();
+	/** worker → 它当前正在跑的 run（供信号快照定位）。 */
+	const runs = new Map();
+	/** `token -> 快照消息`：信号收口时一次问齐，不推高频进度。 */
+	const snapshotsByToken = new Map();
 	let nextTokenSeq = 0;
 	let shuttingDown = false;
 	let aborted = false;
+	let outputFlushed = false;
 
+	/** 异常时只放一次输出（含 worker 原始堆栈与各域已生成的行），正常路径复用同一入口。 */
+	const flushOutputs = () => {
+		if (outputFlushed) return;
+		outputFlushed = true;
+		for (const suite of targetSuites) {
+			const res = resultsBySuite.get(suite);
+			if (!res) continue;
+			if (res.stdout) process.stdout.write(res.stdout);
+			if (res.stderr) process.stderr.write(res.stderr);
+		}
+	};
+	flushAbnormalOutputs = flushOutputs;
+
+	/**
+	 * 收掉 worker 池。顺序是关键：先按父子关系图收掉 worker 派生的子进程（用例里 spawn 的那些），
+	 * 再 SIGKILL worker 本身；反过来会先断掉父子关系，后代被 init 收养后既没人认领也没 pid 可杀，
+	 * 还会继续占着 stdout/stderr 管道拖住外层命令。
+	 */
 	const killAllWorkers = () => {
 		shuttingDown = true;
 		for (const worker of workers) {
+			if (worker.exitCode !== null || worker.signalCode !== null) continue;
+			killDescendantTree(worker.pid);
 			try {
-				if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+				worker.kill("SIGKILL");
 			} catch {
 				// 忽略已退出子进程
 			}
 		}
 	};
-
-	const onSignal = (sig) => {
-		killAllWorkers();
-		process.exit(sig === "SIGINT" ? 130 : 143);
+	/** 信号收口：给每个仍在跑的 worker 要一次快照（最多等 300ms），能收到的计数都要计上。 */
+	const collectSnapshots = async () => {
+		const waiting = [];
+		for (const [worker, run] of runs) {
+			if (!run || suiteRecords.has(run.suite)) continue;
+			waiting.push(run.token);
+			try {
+				if (worker.connected) worker.send({ type: "snapshot" });
+			} catch {
+				// 通道已断就当作收不到，下面按 0 记
+			}
+		}
+		const deadline = Date.now() + 300;
+		while (waiting.some((token) => !snapshotsByToken.has(token)) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		for (const [, run] of runs) {
+			if (!run || suiteRecords.has(run.suite)) continue;
+			const snap = snapshotsByToken.get(run.token);
+			const out = run.readOutputs?.() ?? { stdout: "", stderr: "" };
+			resultsBySuite.set(run.suite, {
+				passed: snap?.passed ?? 0,
+				failed: snap?.failed ?? 0,
+				skipped: snap?.skipped ?? 0,
+				stdout: stripSentinels(out.stdout),
+				stderr: stripSentinels(out.stderr),
+			});
+			suiteRecords.set(run.suite, {
+				phase: "aborted",
+				passed: snap?.passed ?? 0,
+				failed: snap?.failed ?? 0,
+				skipped: snap?.skipped ?? 0,
+			});
+		}
 	};
-	process.once("SIGINT", onSignal);
-	process.once("SIGTERM", onSignal);
+	/** 快照只问一次：异常与信号可能同时到达，两边都必须等同一份在途计数，不能谁先到谁杀。 */
+	let snapshotsPromise = null;
+	const collectOnce = () => (snapshotsPromise ??= collectSnapshots());
+	interruptWorkers = async () => {
+		shuttingDown = true;
+		await collectOnce();
+		killAllWorkers();
+	};
 
 	try {
 		await new Promise((resolveAll, rejectAll) => {
 			let remaining = targetSuites.length;
 
-			const abortOnWorkerCrash = (suite, stdoutText, stderrText, detail) => {
+			const abortOnWorkerCrash = async (suite, detail, alreadyReported = false) => {
 				if (aborted) return;
 				aborted = true;
-				const cleanStdout = stripSentinels(stdoutText);
-				const cleanStderr = stripSentinels(stderrText);
-				if (cleanStdout) process.stdout.write(cleanStdout);
-				if (cleanStderr) process.stderr.write(cleanStderr);
-				if (!cleanStdout.includes("FAIL  ") && !cleanStderr.includes("FAIL  ")) {
+				// 先收在途域的快照（它们已结算的 PASS/FAIL/SKIP 只在 worker 里），再统一清进程；
+				// 收不到的域仍会在 collectSnapshots 里按 0 记「已开始未结束」，不会退化成未跑。
+				await collectOnce();
+				const res = suite ? resultsBySuite.get(suite) : undefined;
+				const captured = `${res?.stdout ?? ""}${res?.stderr ?? ""}`;
+				if (!alreadyReported && !captured.includes("FAIL  ")) {
 					console.error(`FAIL  测试域 ${suite ?? "(未知)"} 异常终止（${detail}）`);
 				}
 				killAllWorkers();
@@ -384,12 +595,15 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 						token,
 						sentinel: `${SENTINEL_PREFIX}${token}${SENTINEL_SUFFIX}`,
 						doneMsg: null,
+						readOutputs: () => ({ stdout: stdoutBuf, stderr: stderrBuf }),
 					};
+					runs.set(child, current);
+					startedSuites.add(suite);
 					child.send({ type: "run", suite, token });
 				};
 
 				const tryComplete = () => {
-					if (!current || !current.doneMsg) return;
+					if (aborted || !current || !current.doneMsg) return;
 					const outIdx = stdoutBuf.indexOf(current.sentinel);
 					const errIdx = stderrBuf.indexOf(current.sentinel);
 					if (outIdx === -1 || errIdx === -1) return;
@@ -402,6 +616,8 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 					const { suite, passed, failed, skipped, unsettled } = current.doneMsg;
 					for (const entry of unsettled ?? []) unsettledFromPool.set(`${suite}#${entry.id}`, entry.name);
 					resultsBySuite.set(suite, { passed, failed, skipped, stdout: suiteStdout, stderr: suiteStderr });
+					suiteRecords.set(suite, { phase: "done", passed, failed, skipped });
+					runs.delete(child);
 					current = null;
 					remaining -= 1;
 					if (remaining === 0) {
@@ -433,31 +649,69 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 						dispatchNext();
 						return;
 					}
+					if (msg.type === "snapshot") {
+						if (msg.token) snapshotsByToken.set(msg.token, msg);
+						return;
+					}
+					if (msg.type === "aborted" && current && msg.token === current.token) {
+						current.abortedMsg = msg;
+						return;
+					}
 					if (msg.type === "done" && current && msg.token === current.token) {
 						current.doneMsg = msg;
 						tryComplete();
 					}
 				});
 				child.on("error", (err) => {
-					abortOnWorkerCrash(current?.suite, stdoutBuf, stderrBuf, `spawn error: ${err.message}`);
+					void abortOnWorkerCrash(current?.suite, `spawn error: ${err.message}`);
 				});
 				child.on("close", (code, signal) => {
 					workers.delete(child);
+					runs.delete(child);
 					if (shuttingDown || aborted) return;
+					const abortedMsg = current?.abortedMsg;
+					if (abortedMsg && current) {
+						const suite = abortedMsg.suite ?? current.suite;
+						for (const entry of abortedMsg.unsettled ?? []) unsettledFromPool.set(`${suite}#${entry.id}`, entry.name);
+						resultsBySuite.set(suite, {
+							passed: abortedMsg.passed ?? 0,
+							failed: abortedMsg.failed ?? 0,
+							skipped: abortedMsg.skipped ?? 0,
+							stdout: stripSentinels(stdoutBuf),
+							stderr: stripSentinels(stderrBuf),
+						});
+						suiteRecords.set(suite, {
+							phase: "aborted",
+							passed: abortedMsg.passed ?? 0,
+							failed: abortedMsg.failed ?? 0,
+							skipped: abortedMsg.skipped ?? 0,
+						});
+						stdoutBuf = "";
+						stderrBuf = "";
+						current = null;
+						void abortOnWorkerCrash(suite, `code=${code}, signal=${signal}`, true);
+						return;
+					}
+					if (current) {
+						// 域已开始但还没汇报过任何结算（如被 SIGKILL）：按 0 记「已开始未结束」，
+						// 已生成的部分输出仍挂到 resultsBySuite，统一由异常收口冲刷，不随 reject 丢掉。
+						resultsBySuite.set(current.suite, {
+							passed: 0,
+							failed: 0,
+							skipped: 0,
+							stdout: stripSentinels(stdoutBuf),
+							stderr: stripSentinels(stderrBuf),
+						});
+						suiteRecords.set(current.suite, { phase: "aborted", passed: 0, failed: 0, skipped: 0 });
+					}
 					if (current || code !== 0 || signal) {
-						abortOnWorkerCrash(current?.suite, stdoutBuf, stderrBuf, `code=${code}, signal=${signal}`);
+						void abortOnWorkerCrash(current?.suite, `code=${code}, signal=${signal}`);
 					}
 				});
 			}
 		});
-	} catch (error) {
-		if (error?.message === "worker-aborted") {
-			process.exit(await flushStdoutThenExit([], 1));
-		}
-		throw error;
 	} finally {
-		process.off("SIGINT", onSignal);
-		process.off("SIGTERM", onSignal);
+		interruptWorkers = async () => {};
 		if (workers.size > 0 && !aborted) {
 			await new Promise((resolve) => {
 				const timer = setTimeout(resolve, 250);
@@ -478,20 +732,16 @@ async function runSuitesInParallel(targetSuites, workerLimit) {
 	for (const suite of targetSuites) {
 		const res = resultsBySuite.get(suite);
 		if (!res) continue;
-		if (res.stdout) process.stdout.write(res.stdout);
-		if (res.stderr) process.stderr.write(res.stderr);
 		state.passed += res.passed;
 		state.failed += res.failed;
 		state.skipped += res.skipped;
 	}
+	flushOutputs();
 }
 
 function stripSentinels(text) {
 	return text.replace(/\x1e__STEWARD_SUITE_END_[^\x1e]*__\x1e\n?/g, "");
 }
-
-/** 收口写出最多等这么久让 stdout 把字节交给内核（读者卡死时不无限拖延退出）。 */
-const FLUSH_GRACE_MS = Number(process.env.PI_UNIT_FLUSH_GRACE_MS) > 0 ? Number(process.env.PI_UNIT_FLUSH_GRACE_MS) : 5_000;
 
 /**
  * 收口诊断走 `process.stdout` 的有序写出并等它真正落盘，不走 `console.log`、也不用 `writeSync`。
@@ -505,7 +755,7 @@ const FLUSH_GRACE_MS = Number(process.env.PI_UNIT_FLUSH_GRACE_MS) > 0 ? Number(p
  *
  * 异步 stream 写入会把内容排进 libuv 队列（天然接在前面的输出之后，顺序不乱），
  * 等 write 回调触发才说明这份字节已被内核接收，此时退出才不截断；
- * 读者始终不消费时最多等 {@link FLUSH_GRACE_MS} 就放行，避免被挂起的用例或卡死的管道拖住进程。
+ * 读者始终不消费时最多等 PI_UNIT_FLUSH_GRACE_MS（默认 5s）就放行，避免被挂起的用例或卡死的管道拖住进程。
  */
 function flushStdoutThenExit(lines, code) {
 	if (lines.length === 0) return Promise.resolve(code);
@@ -522,7 +772,7 @@ function flushStdoutThenExit(lines, code) {
 		// 读端已关闭（EPIPE）、写回调报错、读者卡死都只影响这份诊断，绝不改退出码。
 		// 监听器不摘：EPIPE 可能先由 write 回调报告、再以 'error' 事件重发一次，摘早了就变成未捕获异常。
 		process.stdout.on("error", finish);
-		timer = setTimeout(finish, FLUSH_GRACE_MS);
+		timer = setTimeout(finish, flushGraceMs());
 		try {
 			process.stdout.write(text, finish);
 		} catch {
@@ -531,13 +781,50 @@ function flushStdoutThenExit(lines, code) {
 	});
 }
 
-if (selectedSuites.length > 1 && jobs > 1) {
-	await runSuitesInParallel(selectedSuites, jobs);
-} else {
-	for (const suite of selectedSuites) await import(`./unit/${suite}`);
+let runError;
+try {
+	if (selectedSuites.length > 1 && jobs > 1) {
+		await runSuitesInParallel(selectedSuites, jobs);
+	} else {
+		for (const suite of selectedSuites) {
+			const before = { passed: state.passed, failed: state.failed, skipped: state.skipped };
+			startedSuites.add(suite);
+			runningSuite = { suite, before };
+			await import(`./unit/${suite}`);
+			runningSuite = null;
+			suiteRecords.set(suite, {
+				phase: "done",
+				passed: state.passed - before.passed,
+				failed: state.failed - before.failed,
+				skipped: state.skipped - before.skipped,
+			});
+		}
+	}
+} catch (error) {
+	runError = error;
+	// 串行域顶层抛错：在本进程里已经结算的 PASS/FAIL/SKIP 还在 state 里，
+	// 必须把这个「已开始未结束」域的部分计数补进收口记录，否则异常汇总会少计。
+	if (runningSuite && !suiteRecords.has(runningSuite.suite)) {
+		const { suite, before } = runningSuite;
+		suiteRecords.set(suite, {
+			phase: "aborted",
+			passed: state.passed - before.passed,
+			failed: state.failed - before.failed,
+			skipped: state.skipped - before.skipped,
+		});
+		runningSuite = null;
+	}
+} finally {
+	process.off("SIGINT", onSignal);
+	process.off("SIGTERM", onSignal);
+	if (runError) {
+		const status = runError?.message === "worker-aborted" ? "异常终止" : `域异常：${runError instanceof Error ? runError.message : String(runError)}`;
+		await finishAbnormal(status, 1);
+	}
 }
 
 async function finishUnitRun(targetSuites, includeRunnerChecks) {
+	if (abnormalStarted) return;
 	const { passed, failed, skipped } = state;
 	if (process.env.PI_STEWARD_DISABLE_TMP_CLEANUP !== "1") {
 		pruneOldBuildCaches(cacheBaseDir, buildDir);

@@ -276,3 +276,48 @@ await check("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+await check("crash-log：M13 —— summary/detail/error 里的凭据落盘前必须脱敏，栈与原因原样保留", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-crashlog-m13-"));
+	const file = join(dir, "crash.log");
+	try {
+		const bearer = "ghp_abcdefghij1234567890";
+		const assigned = "AKIAFIXTUREEXAMPLE1234";
+		const sessionToken = "abc123def456789";
+		appendCrashLog(
+			{
+				source: "runtime",
+				summary: `request failed: Authorization: Bearer ${bearer}`,
+				detail: `api_key=${assigned}\n    at handler (/srv/app/handler.ts:42)`,
+				error: new TypeError(`upstream rejected: session_token=${sessionToken}`),
+			},
+			{ path: file },
+		);
+		const content = readFileSync(file, "utf8");
+		for (const secret of [bearer, assigned, sessionToken]) {
+			assert(!content.includes(secret), `崩溃日志不得出现未脱敏凭据 ${secret}：\n${content}`);
+		}
+		assert(content.includes("[REDACTED]"), `凭据位置应留下脱敏标记而不是整段抹掉：\n${content}`);
+		// 保留真实原因与栈（M13 只遮蔽凭据值）。
+		assert(
+			content.includes("TypeError") && content.includes("at handler (/srv/app/handler.ts:42)") && content.includes("request failed"),
+			`错误原因与栈必须原样保留：\n${content}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("crash-log/M13：extractErrorHeadline 出口也要脱敏——stderr 里的 Bearer 不得原样进 headline", () => {
+	// headline 是「永久落盘面」的上游源头：host.ts 拿它拼崩溃 summary → failAll(reason) → 任务失败正文。
+	const bearer = "ghp_abcdefghij1234567890";
+	const stderr = [
+		"node:internal warning: suppressed",
+		`SyntaxError: bad manifest for Authorization: Bearer ${bearer}`,
+		"    at parse (file:///app/parse.ts:12:9)",
+	].join("\n");
+	const headline = extractErrorHeadline(stderr);
+	assert(!headline.includes(bearer), `headline 不得带原文凭据：${headline}`);
+	assert(headline.includes("[REDACTED]"), `凭据位置应留脱敏标记而不是整段抹掉：${headline}`);
+	assert(headline.includes("SyntaxError") && headline.includes("bad manifest"), `真实错误原因必须原样保留：${headline}`);
+});

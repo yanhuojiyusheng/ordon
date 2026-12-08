@@ -3,7 +3,13 @@ import { lstatSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, reportFile, type StewardPaths } from "../project/paths.js";
-import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "./task-store.js";
+import {
+	readTaskLedger,
+	readTaskLedgerState,
+	writeTaskLedger,
+	type LegacyAssignedRead,
+	type UnifiedTaskRecord,
+} from "./task-store.js";
 import type { WorktreeRecord } from "./worktree.js";
 
 /** 任务正文和派活时的汇报关系。 */
@@ -103,6 +109,26 @@ export function isTaskReportSettled(
 	return true;
 }
 
+/**
+ * 已交卷待验收：成员已用 `report(done)` 登记交付（账本行被翻成 `pending_review`）。
+ *
+ * 这种行上的 `run` / `worktreeClaim` 只能是**未回收的残留凭据**：交付登记与收尾是两步，任何一步被跳过
+ * （返工轮尚未起跑就交卷、收尾被归属判定拒绝等）都会把它留在行上。它绝不能再当「在途」用 —— 否则
+ * merge/drop/prune 被「任务 X 还未完成」永久拒绝，重启还会被 `resumeTasks` 当成未结算中断整轮重跑。
+ *
+ * 为什么看「报告文件在盘上」而不看它新旧：`isTaskReportSettled` 回答的是「收尾报告是否**本轮**落盘」，
+ * 报告没刷新的返工轮残留恰好永远为假，而待验收的人已能凭 `lastReportText` 决定返工还是结单。
+ * 但「根本没有报告文件」是另一回事 —— 那是收尾被中断（写失败/abort 还没补写），必须留在在途里让
+ * `resumeTasks` 补一轮写报告，不能当成已交付。
+ */
+export function isDeliveredAwaitingReview(
+	paths: StewardPaths,
+	rec: Pick<UnifiedTaskRecord, "state" | "reportedDone" | "taskId" | "reportPath">,
+): boolean {
+	if (rec.state !== "pending_review" || rec.reportedDone !== true) return false;
+	return reportSnapshot(rec.reportPath ?? reportFile(paths, rec.taskId)) !== undefined;
+}
+
 function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
 	const run = rec.run;
 	if (!run?.sessionId) return undefined;
@@ -131,18 +157,45 @@ export function readTasks(paths: StewardPaths): StoredTask[] {
 	const out: StoredTask[] = [];
 	for (const rec of ledger.values()) {
 		const stored = toStoredTask(rec);
-		if (stored && !isTaskReportSettled(paths, stored)) out.push(stored);
+		if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, stored)) out.push(stored);
 	}
 	return out;
 }
 
+/**
+ * 清掉一份在途执行凭据（`run` 快照 + 无 sessionId 返工登记留下的 `worktreeClaim`）。
+ *
+ * 两者是同一凭据的两种落点，必须同时清除：否则旧 active 行会凭残留凭据永久挡住
+ * prune / merge / drop（僵尸保护）。交卷、失败、停止、恢复清理、结单都走这里。
+ */
+export function clearTaskRun(rec: Pick<UnifiedTaskRecord, "run" | "worktreeClaim">): boolean {
+	let changed = false;
+	if (rec.run !== undefined) {
+		delete rec.run;
+		changed = true;
+	}
+	if (rec.worktreeClaim !== undefined) {
+		delete rec.worktreeClaim;
+		changed = true;
+	}
+	return changed;
+}
+
 export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {
 	withStateLock(paths, () => {
-		const ledger = readTaskLedger(paths);
+		// 同一把锁内读后写：把本次读旧包的凭据与已迁移名单一起交给写盘，
+		// 完整合并后才能正常清理旧包，已删的行也不会被贴上新标记。
+		let legacyRead: LegacyAssignedRead | undefined;
+		const state = readTaskLedgerState(paths, {
+			onLegacyRead: (read) => {
+				legacyRead = read;
+			},
+		});
+		const ledger = state.tasks;
 		const current: StoredTask[] = [];
 		for (const rec of ledger.values()) {
 			const stored = toStoredTask(rec);
-			if (stored && !isTaskReportSettled(paths, stored)) current.push(stored);
+			if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, stored)) current.push(stored);
 		}
 		const next = update(current);
 		const nextMap = new Map(next.map((task) => [task.taskId, task]));
@@ -155,7 +208,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 			if (rec.state !== "pending_review" && !rec.reportedDone && !rec.lastReportText) {
 				ledger.delete(taskId);
 			} else {
-				delete rec.run;
+				clearTaskRun(rec);
 			}
 		}
 
@@ -176,6 +229,8 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 			if (existing) {
 				existing.generation = task.generation;
 				existing.run = run;
+				// 成员会话接跑后 `run` 就是凭据本体，不再留着无 sessionId 时的目录认领。
+				delete existing.worktreeClaim;
 			} else {
 				ledger.set(task.taskId, {
 					taskId: task.taskId,
@@ -194,7 +249,14 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 			}
 		}
 
-		writeTaskLedger(paths, ledger);
+		writeTaskLedger(paths, ledger, {
+			...(legacyRead ? { legacyRead } : {}),
+			legacyMigrated: state.legacyMigrated,
+			// 无凭据孤儿（旧包有、主表没有、结单历史也认不出）读过就得原样交回写盘：漏传会让写侧按
+			// 「回读 v2 头」拿到空名单，再配上本次 `legacyRead` 凭据就把它们盖章成 `legacyMigrated`、
+			// 顺带删掉旧包（孤儿唯一的修复依据跟着没）—— 这一步不可逆。
+			...(state.legacyUnverified.length > 0 ? { legacyUnverified: state.legacyUnverified } : {}),
+		});
 	});
 }
 

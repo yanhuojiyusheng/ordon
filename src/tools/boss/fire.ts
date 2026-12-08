@@ -1,4 +1,5 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
@@ -17,7 +18,15 @@ export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const result = await runtime.fire(params.names);
-			return { content: [{ type: "text", text: result.message }], details: { ok: result.ok } };
+			return {
+				content: [{ type: "text", text: result.message }],
+				details: { ok: result.ok },
+				...(result.ok ? {} : { isError: true }),
+			};
+		},
+		renderResult(result, _options, theme, { outputPad }) {
+			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
 		},
 	};
 }

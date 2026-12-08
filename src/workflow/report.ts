@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { withPathLock } from "../project/lock.ts";
+import { replaceFileAtomic } from "../project/atomic-file.ts";
 import type { TaskOutcome, TimeoutDiagnostic } from "../rack/host.ts";
 
 /** 生成唯一的任务 ID。 */
@@ -52,6 +53,18 @@ const WORKTREE_PNPM_ENV_PREFIX_RE = /^(?:export pnpm_config_verify_deps_before_r
 const SECRET_ASSIGN_RE =
 	/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;|&]+)/gi;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+/**
+ * 取值的敏感长选项：拆成「等号形」与「空格形」两条。
+ *
+ * 合成一条（`(?:=|\s+)` 后接任意非空 token）会被「无值敏感选项」吃掉下一个 flag：
+ * `deploy --no-auth --api-key <密钥>` 里 `--no-auth` 把 `--api-key` 当成自己的值吞掉，
+ * 替换后密钥反而原样留下。空格形因此额外要求「下一个 token 不是 flag」；等号形不受此限
+ * （`--password=-x` 仍是值）。前导 `-` 是必要条件，散文里的「token 说明」不误伤；
+ * `--region cn-north-1` 这类非敏感选项名不命中关键词，原样保留。
+ */
+const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
+const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*(?:"[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
+const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+(?:"[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
 const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,})\b/g;
 const URL_CRED_RE = /(\bhttps?:\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
 
@@ -59,6 +72,8 @@ const URL_CRED_RE = /(\bhttps?:\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
 export function redactCommandSecrets(text: string): string {
 	return text
 		.replace(SECRET_ASSIGN_RE, "$1[REDACTED]")
+		.replace(FLAG_SECRET_EQ_RE, "$1$2=[REDACTED]")
+		.replace(FLAG_SECRET_SPACE_RE, "$1$2=[REDACTED]")
 		.replace(BEARER_RE, "$1 [REDACTED]")
 		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
 		.replace(URL_CRED_RE, "$1[REDACTED]@");
@@ -188,8 +203,9 @@ export function notesLockName(filePath: string): string {
 export function writeNoteFile(filePath: string, content: string): void {
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
+	replaceFileAtomic(tmp, filePath, (tmpPath) => {
+		writeFileSync(tmpPath, content, "utf8");
+	});
 }
 
 /**
@@ -302,7 +318,9 @@ export function renderReport(input: {
 	const seconds = ((input.finishedAt - input.startedAt) / 1000).toFixed(1);
 	// `## Result` 只放正文：正式交付过正文的失败保留交付物，诊断挪进既有 `## Warnings` 段；
 	// 纯失败（没交过正文）保持旧的 `error:` 单段形态，超时失败附一行脱敏现场。
-	const failedBody = input.outcome.error ?? input.error ?? "unknown failure";
+	// 失败结算的报错原样属于「宿主侧口传」：`failAll(reason)` 里可能夹着未脱敏的 stderr headline，
+	// 这里再盖一遍（幂等）：报告是永久落盘面，凭据值必须换掉，真实错误原因与栈帧不动。
+	const failedBody = redactCommandSecrets(input.outcome.error ?? input.error ?? "unknown failure");
 	const timeoutDetail = input.outcome.status === "failed" && input.outcome.timeoutContext
 		? formatTimeoutDiagnostic(input.outcome.timeoutContext)
 		: undefined;
@@ -354,6 +372,13 @@ function isKeySummaryLine(rawLine: string): boolean {
 	return KEY_ZH_RE.test(stripped) || KEY_EN_RE.test(stripped);
 }
 
+/** 在总上限内拼出「主文本 + 固定后缀」：后缀先占预算，主文本不再把回执顶出 limit。 */
+function withReceiptSuffix(text: string, suffix: string, limit: number): string {
+	const budget = limit - suffix.length;
+	if (budget < 1) return clipText(`${text}${suffix}`, limit, "");
+	return `${clipText(text, budget, "").trimEnd()}${suffix}`;
+}
+
 /**
  * 抽取紧凑的回执摘要：短答复或失败报错直接返回；长答复优先抽取结构化要点（兼容中英文与 Markdown 粗体），
  * 超出上限时截断并指向 `reports/<taskId>.md`，避免长输出撑爆上级上下文。
@@ -367,9 +392,9 @@ export function summarizeReceipt(
 	timeoutDetail?: string,
 ): string {
 	if (error) {
-		const base = `[task ${taskId} failed] ${error.trim()}`;
+		const base = `[task ${taskId} failed] ${redactCommandSecrets(error.trim())}`;
 		const raw = timeoutDetail ? `${base}\n${timeoutDetail}` : base;
-		return raw.length <= limit ? raw : `${clipText(raw, limit)}（详见 ${reportFileName}）`;
+		return raw.length <= limit ? raw : withReceiptSuffix(raw, `（详见 ${reportFileName}）`, limit);
 	}
 	const trimmed = reply.trim();
 	if (!trimmed) return `(无正文输出，详见 ${reportFileName})`;
@@ -379,7 +404,7 @@ export function summarizeReceipt(
 	const picked = lines.filter((line) => isKeySummaryLine(line));
 	const source = picked.length >= 2 ? picked.join("\n") : trimmed;
 	if (source.length <= limit) {
-		return `${source}\n…（完整正文见 ${reportFileName}）`;
+		return withReceiptSuffix(source, `\n…（完整正文见 ${reportFileName}）`, limit);
 	}
-	return `${clipText(source, limit, "").trimEnd()}\n…（已摘要，完整正文见 ${reportFileName}）`;
+	return withReceiptSuffix(source, `\n…（已摘要，完整正文见 ${reportFileName}）`, limit);
 }

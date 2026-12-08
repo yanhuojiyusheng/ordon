@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, MEMBER_TASK_NOT_FOUND_PREFIX } from "../../rack/member-tasks.ts";
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -20,10 +21,17 @@ export function createMemberGetTaskTool(
 		promptSnippet: "查看未结单任务列表，或按 taskId 拉取任务/直属上级任务完整正文。",
 		parameters,
 		async execute(_id, params) {
-			const text = readTasks(params.taskId?.trim() || undefined);
+			const taskId = params.taskId?.trim() || undefined;
+			const text = readTasks(taskId);
+			// 显式 taskId 未命中/无权限查看只回一句「找不到你可以查看的未结单任务：…」：
+			// 必须标 isError，否则模型会把查不到当成成功（与 finish_task/worktree/dept 的失败态对齐）。
+			const missing = Boolean(taskId) && text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX);
+			// 账本损坏同样必须失败态：不能把读坏伪装成「没有任务/找不到任务」的成功回执。
+			const unreadable = text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX);
 			return {
 				content: [{ type: "text", text }],
-				details: params.taskId ? { taskId: params.taskId.trim() } : {},
+				details: { ok: !missing && !unreadable, ...(taskId ? { taskId } : {}) },
+				...(missing || unreadable ? { isError: true } : {}),
 			};
 		},
 	};

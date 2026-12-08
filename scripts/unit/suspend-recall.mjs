@@ -102,6 +102,34 @@ await check("暂离：30 分钟窗口按实际时间算，逾期自动离职且�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("暂离：在岗成员占用同代号时拒绝召回，盘面保持原样", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus-dupcode-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
+	const snapshot = team.members.w1;
+	fireMembers(team, paths, ["w1"]);
+	teamModule.addRecall(team, snapshot, "fire");
+	// 旧版本绕过新招校验留下的盘面：同代号的人已经在岗（新招一侧已拦，这里直接造盘面）。
+	team.members.w2 = { ...snapshot, name: "w2", generation: 1, sessionFile: join(paths.sessions, "w2.jsonl") };
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, confirm: async () => true, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.abort = async () => {};
+	const denied = await runtime.recall("w1");
+	assert(!denied.ok, "同代号冲突必须拒绝召回");
+	assert(/占用/.test(denied.message) && /w2/.test(denied.message), `回执要指名冲突者：${denied.message}`);
+	assert(!loadTeam(paths).members.w1, "被拒时不得把 w1 写回盘面");
+	assert(loadTeam(paths).members.w2?.codename === "阿一", "在岗成员不受影响");
+	assert(runtime.recalls().some((r) => r.name === "w1"), "被拒后暂离记录保留");
+	// 按代号召回命中同一条暂离记录，同样要拒。
+	const deniedByCode = await runtime.recall("阿一");
+	assert(!deniedByCode.ok, "按代号召回同样要拒绝");
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
 await check("暂离：解散中文部门整批暂离并返回归档路径，整部门召回恢复部长", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-sus3-"));

@@ -290,6 +290,16 @@ export class TaskUsageTracker {
 		}
 	}
 
+	/** 成员调部门后原地改挂未结算用量桶的归属部门：meta 是激活时快照，不迁移会在结单时把消耗记到旧部门。 */
+	reassignDepartment(member: string, department: string): void {
+		for (const state of this.members.values()) {
+			if (state.member !== member) continue;
+			for (const bucket of [...state.active.values(), ...state.reported.values()]) {
+				bucket.meta = { ...bucket.meta, department };
+			}
+		}
+	}
+
 	/** 判断工单是否仍持有待结算（或已提前交卷待记账）的用量桶。 */
 	hasUnsettledBucket(member: string, generation: number, taskId: string): boolean {
 		const state = this.members.get(memberKey(member, generation));
@@ -358,6 +368,31 @@ export class TaskUsageTracker {
 			}
 		}
 		if (state.lastReportedTaskId === taskId) state.lastReportedTaskId = undefined;
+		return {
+			taskId,
+			meta: { ...rep.meta },
+			usage: { ...rep.accumulated.usage },
+			cost: rep.accumulated.cost,
+		};
+	}
+
+	/**
+	 * 停活/解雇清理前只结算**已交卷**（`reported`）的桶，返回该任务应写 `done` 指标的用量。
+	 *
+	 * 这类工单已经删除了账本行，永远不会再进 `finish_task`，而 `settleDeliveredReport` 又以「账本行仍是
+	 * `reportedDone`」为门，行没了只能早退 —— 不先消费掉这个桶，这一轮用量就随 `cancelTask` 一起蒸发。
+	 * 只认 `reported`：仍在 `active` 的活还没交卷，不能被这里按 done 记账。
+	 */
+	consumeReportedTask(member: string, generation: number, taskId: string): TaskUsageSettlement | undefined {
+		const state = this.findStateForTask(member, generation, taskId);
+		if (!state) return undefined;
+		const rep = state.reported.get(taskId);
+		if (!rep) return undefined;
+		state.reported.delete(taskId);
+		if (state.lastReportedTaskId === taskId) state.lastReportedTaskId = undefined;
+		if (this.taskToMember.get(taskId) === memberKey(state.member, state.generation)) {
+			this.taskToMember.delete(taskId);
+		}
 		return {
 			taskId,
 			meta: { ...rep.meta },

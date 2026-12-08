@@ -95,7 +95,7 @@ const HELP_ENTRIES = {
 			"`--部门` 必须写在所有成员参数之后（也支持 `--dept`）；省略时成员直属 boss。",
 			"空团队首次组队，或满 10 人后单批达现有规模 30% 时触发无时限雇佣审批；其余扩编直接入册。",
 		],
-		examples: ["/steward hire w1:阿岩 w2:小满 --部门 core", '/steward hire r1:老陈 --部门 "AI Infra"'],
+		examples: ["/steward hire w1:阿岩 w2:小满 --部门 研发部", '/steward hire r1:老陈 --部门 "AI 平台部"'],
 	},
 	fire: {
 		group: "团队与部门",
@@ -104,6 +104,7 @@ const HELP_ENTRIES = {
 		details: [
 			"停止目标成员当前工作并将其现场归档，移出在岗花名册。",
 			"30 分钟内可用 `/steward recall <name>` 原样召回；超时自动归档离职。",
+			"不接受任何开关（如 `--force`）：写了未知开关会当场拒绝且零副作用，不会静默当成普通暂离。",
 		],
 		examples: ["/steward fire w1", "/steward fire w1 w2"],
 	},
@@ -119,14 +120,14 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			"支持多级嵌套部门（默认最多 2 级部门，即含 boss 共 3 级管理层，可在 config.json 通过 maxDepartmentDepth 调整）。",
-			"带空格的部门名必须用双引号包裹，例如 `\"AI Infra\"`。",
+			"带空格的部门名必须用双引号包裹，例如 `\"AI 平台部\"`。",
 			"调整部门后会自动刷新受影响成员的身份与编制块并静默通知；部长空缺期间的回执与汇报会自动写入交接簿，补任后按序交付。",
 		],
 		examples: [
-			"/steward dept new eng w1",
-			"/steward dept new cache w2 --parent eng",
-			"/steward dept move cache w3 w4",
-			'/steward dept suspend "AI Infra" 阶段任务已结案',
+			"/steward dept new 研发部 w1",
+			"/steward dept new 平台组 w2 --parent 研发部",
+			"/steward dept move 平台组 w3 w4",
+			'/steward dept suspend "AI 平台部" 阶段任务已结案',
 		],
 	},
 	recall: {
@@ -140,7 +141,7 @@ const HELP_ENTRIES = {
 		details: [
 			"召回仅受在岗硬上限约束，免重新审批；单独召回时若原部门未恢复则暂归直属 boss。",
 		],
-		examples: ["/steward recall", "/steward recall w1", '/steward recall --dept "AI Infra"'],
+		examples: ["/steward recall", "/steward recall w1", '/steward recall --dept "AI 平台部"'],
 	},
 	pause: {
 		group: "任务与控制",
@@ -231,13 +232,15 @@ const HELP_ENTRIES = {
 		usage: [
 			"/steward worktree [list]                列出当前团队全部隔离目录与分支",
 			"/steward worktree show <taskId>         预览该任务的提交、暂存、未暂存与未跟踪 diff",
-			"/steward worktree merge <taskId> [--squash|--no-ff] [-m <说明>]  合回基线分支（根分支默认 squash 线性单提交）并清理",
-			"/steward worktree drop <taskId> [--force]  丢弃改动并删除隔离目录与分支",
+			"/steward worktree merge <taskId> [--squash|--no-ff] [-m \"<说明>\"]  合回基线分支（根分支默认 squash 线性单提交；嵌套部门分支默认 --no-ff 保基线且不支持 --squash）并清理",
+			"/steward worktree drop [--force] <taskId>  丢弃改动并删除隔离目录与分支（一次仅一个编号，--force 可前置或后置）",
 			"/steward worktree drop --all            批量强制丢弃当前团队全部隔离目录",
 			"/steward worktree prune                 安全清理无效/已合并 worktree 与孤儿分支",
 		],
 		details: [
 			"合并冲突时不会静默 abort，会保留现场与冲突文件供人工处理。",
+			"`-m` 只吃紧跟的一个参数，多词说明请用引号括起来；`--squash` 与 `--no-ff` 互斥，同时给出会被拒绝而不是静默取后者。",
+			"嵌套部门目标固定走 `--no-ff` 三路合并；显式 `--squash` 会在任何 Git 变更前拒绝并保留现场。",
 			"多团队模式下仅操作当前激活团队自己的 worktree 与分支，互不干扰。",
 		],
 	},
@@ -250,6 +253,8 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			"崩溃日志位于用户主目录 `~/.pi/steward/logs/crash.log`，不受项目内 `/steward clear` 影响。",
+			"运行期告警（headless 无 UI 时的启动/恢复/关闭降级）写在同文件 `[runtime-warning]` 块：块内 `cwd:` 是项目目录、`summary:` 以 `[team:<名称>]` 开头，可跨团队直接定位。",
+			"`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭；超过 2 MiB 自动轮转 `.1`，`/steward logs clear` 一并清空。",
 			"各团队运行指标与 Token 日志独立保存在 `.pi/steward[/teams/<名称>]/logs/`。",
 		],
 	},

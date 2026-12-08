@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import {
 	agentFile,
 	bossBufferFile,
@@ -10,14 +10,16 @@ import {
 	pauseStateFile,
 	resolveTeamName,
 	stewardPaths,
+	type StewardPaths,
 	teamExists,
 	writeActiveTeam,
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
-import { clearCrashLog, readCrashLogTail } from "../project/crash-log.js";
+import { appendCrashLog, clearCrashLog, formatErrorDetail, readCrashLogTail } from "../project/crash-log.js";
 import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
+import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { buildCostGoalRows, CostOverlayController, parseCostArgs, renderGoalTreePlain, type CostTab } from "../tui/cost/index.js";
@@ -25,6 +27,7 @@ import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab } f
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
 import { shellJoin } from "../workflow/readonly.js";
+import { clipText, redactCommandSecrets } from "../workflow/report.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import type { QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
@@ -52,6 +55,39 @@ import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 
 export const VERSION = "0.5.0";
+
+/**
+ * 运行期告警落盘：复用全局崩溃日志的 `appendCrashLog`（自带 2 MiB 轮转、短锁互斥与异常隔离，
+ * 由 `/steward logs` 查看/清理，`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭）。
+ * 每条带项目目录与团队名，summary/detail/异常栈全部先过 M13 脱敏；
+ * 写盘失败只丢本条日志（返回 undefined，不抛），绝不打断恢复、回放与会话关闭。
+ */
+export function logRuntimeWarning(
+	paths: Pick<StewardPaths, "projectRoot" | "teamName">,
+	message: string,
+	extra: { detail?: string; error?: unknown; path?: string; maxBytes?: number } = {},
+): string | undefined {
+	// 先脱敏再限长折行：先 clip 会把 URL 凭据截在 `@` 前、把 quoted 值截成裸片段，
+	// 脱敏正则再也认不出来，反而把凭据前缀留在日志里。
+	const detailParts: string[] = [];
+	if (extra.detail) detailParts.push(clipText(redactCommandSecrets(extra.detail), 8000));
+	if (extra.error !== undefined) detailParts.push(redactCommandSecrets(formatErrorDetail(extra.error)));
+	return appendCrashLog(
+		{
+			source: "runtime-warning",
+			cwd: paths.projectRoot,
+			summary: clipText(
+				redactCommandSecrets(`[team:${paths.teamName}] ${message}`).replace(/\s+/g, " ").trim(),
+				900,
+			),
+			...(detailParts.length > 0 ? { detail: detailParts.join("\n\n") } : {}),
+		},
+		{
+			...(extra.path ? { path: extra.path } : {}),
+			...(extra.maxBytes !== undefined ? { maxBytes: extra.maxBytes } : {}),
+		},
+	);
+}
 
 /** `/steward` 的子命令白名单：首词命中才当子命令，否则整串当任务。 */
 const SUBCOMMANDS = new Set([
@@ -291,6 +327,8 @@ export interface StewardCommandDeps {
 	ui: { enter(task?: string): void; attach(): void; exit(): void; refresh(): void };
 	ctx: {
 		cwd: string;
+		/** TUI/RPC 为 true；print（`-p`）与 JSON 模式为 false，此时 `ui.notify` 是 no-op。 */
+		hasUI?: boolean;
 		ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> };
 		sessionManager?: { getEntries?: () => readonly unknown[]; getSessionFile?: () => string | undefined; getSessionId?: () => string };
 	};
@@ -350,6 +388,24 @@ export function resolveCommandHelp(raw: string): { text: string; level: "info" |
 	return undefined;
 }
 
+/** 视图无法打开时的统一旧文案：由三个真实调用口按各自边界决定是否/如何提示。 */
+const VIEW_UNAVAILABLE_MESSAGE = "可视化视图需要交互终端（去掉 -p）";
+
+/**
+ * 报表类命令（`plan` / `cost`）的统一出口：TUI/RPC 走 `ui.notify`（RPC 会转成 JSON 协议通知）；
+ * print（`-p`）与 JSON 模式 `hasUI === false`、`notify` 是 no-op，报表正文必须显式写 stderr。
+ * Pi 在非交互模式已把扩展 stdout 重定向到 stderr（`core/output-guard.ts` 的 takeOverStdout），
+ * 这里显式用 stderr 而不是 stdout：即使宿主没接管也绝不污染 JSON 事件流（stdout 只归宿主/机器读流）。
+ */
+function notifyReport(
+	ctx: StewardCommandDeps["ctx"],
+	text: string,
+	level: "info" | "warning" | "error" = "info",
+): void {
+	ctx.ui.notify(text, level);
+	if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
+}
+
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
 	const help = resolveCommandHelp(args);
@@ -400,11 +456,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const paths = stewardPaths(ctx.cwd, teamName);
 			mkdirSync(paths.agents, { recursive: true });
 			const file = agentFile(paths, "boss");
-			if (existsSync(file)) {
+			if (!writeTextAtomicIfAbsent(file, `${BOSS_CUSTOM_TEMPLATE}\n`)) {
 				ctx.ui.notify(`已存在 ${file}，没有覆盖`, "warning");
 				return;
 			}
-			writeFileSync(file, `${BOSS_CUSTOM_TEMPLATE}\n`, "utf8");
 			ctx.ui.notify(`写入 ${file}`, "info");
 			return;
 		}
@@ -469,11 +524,14 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		case "plan": {
 			const wantPlain = restText === "--plain" || restText === "plain";
-			if (!wantPlain && deps.openView?.("plans") === true) {
+			const opened = wantPlain ? undefined : deps.openView?.("plans");
+			if (opened === true) {
 				return;
 			}
+			// 保留原有提示边界：视图拒绝时只在有通知能力处补一条 warning，print 仍只落计划正文。
+			if (opened === false) ctx.ui.notify(VIEW_UNAVAILABLE_MESSAGE, "warning");
 			const text = runtime.getTaskText?.({ section: "plan" }) ?? "当前没有活跃的执行计划。";
-			ctx.ui.notify(text, "info");
+			notifyReport(ctx, text, "info");
 			return;
 		}
 		case "switch":
@@ -494,7 +552,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			if (parsed.tab === "goals") {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
 				const goalLines = renderGoalTreePlain(goalRows);
-				ctx.ui.notify(
+				notifyReport(
+					ctx,
 					goalLines.length > 0 ? goalLines.join("\n") : "暂无可按目标树统计的任务记录",
 					"info",
 				);
@@ -507,10 +566,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				if (goalLines.length > 0) lines.push("", ...goalLines);
 			}
 			if (lines.length === 0) {
-				ctx.ui.notify("还没有人干过活：团队为空或成员没有跑过任务", "info");
+				notifyReport(ctx, "还没有人干过活：团队为空或成员没有跑过任务", "info");
 				return;
 			}
-			ctx.ui.notify(lines.join("\n"), "info");
+			notifyReport(ctx, lines.join("\n"), "info");
 			return;
 		}
 		case "logs": {
@@ -579,21 +638,33 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		}
 		case "fire": {
+			// 未知开关不能静默丢弃：`fire --force` 会让人以为「强制离职」已生效，实际只做了普通暂离。
+			const flags = rest.filter((tok) => tok.startsWith("--"));
+			if (flags.length > 0) {
+				ctx.ui.notify(
+					`fire 不支持开关 ${flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+					"warning",
+				);
+				return;
+			}
 			if (!rest[0]) {
 				ctx.ui.notify("用法：/steward fire <name> [name ...]", "warning");
 				return;
 			}
-			const result = await runtime.fire(rest.filter((r) => !r.startsWith("--")));
+			const result = await runtime.fire(rest);
 			if (result.ok) deps.onExternalStateChange?.();
 			ctx.ui.notify(result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "view": {
 			if (!deps.openView) {
-				ctx.ui.notify("当前环境不支持可视化视图", "warning");
+				notifyReport(ctx, "当前环境不支持可视化视图", "warning");
 				return;
 			}
-			deps.openView();
+			// print/无 UI 宿主的 notify 是 no-op，失败回执必须走 notifyReport 落 stderr；成功则不多提示。
+			if (deps.openView() === false) {
+				notifyReport(ctx, VIEW_UNAVAILABLE_MESSAGE, "warning");
+			}
 			return;
 		}
 		case "team": {
@@ -705,7 +776,7 @@ export default function (pi: ExtensionAPI) {
 		recalls: () => rt.recalls(),
 		worktreeBranches: () => new Map(rt.worktreeList().map((rec) => [rec.taskId, rec.branch])),
 		pendingTasks: () => rt.pendingTaskSummaries(),
-		inFlightTasks: () => rt.inFlightTasks(),
+		inFlightTasks: (worktreeBranches) => rt.inFlightTasks(worktreeBranches),
 		taskHistory: () => rt.taskHistory(),
 		waitingTargets: () => rt.waitingTargetsMap(),
 		resolveMemberModel: (member) => rt.resolvedModelOf(member),
@@ -800,24 +871,51 @@ export default function (pi: ExtensionAPI) {
 			syncBossCodemode(inMode && active.config.codemode !== false);
 		});
 
-	/** 停掉当前会话的等待并恢复界面。rack 退出由调用方收尾。 */
+	/** 释放旧实例引用并恢复界面。旧实例停机由调用方在 detach 返回后收尾（含其失败诊断）。 */
 	const detachRuntime = (): StewardRuntime | undefined => {
+		const previous = runtime;
+		const previousSessionId = runtimeSessionId;
+		const previousCwd = previous?.cwd;
 		cancelBossWait();
 		pendingTaskStaffing = false;
 		syncBossCodemode(false);
-		viewController?.close();
-		unregisterDialogGuard?.();
-		unregisterDialogGuard = undefined;
+		const previousView = viewController;
+		const previousCost = costController;
+		const previousUi = ui;
+		// 先释放引用再拆界面：界面清理抛错时后续交接绝不能命中旧实例（否则会错绑身份、跳过停机）。
 		viewController = undefined;
-		costController?.close();
-		unregisterCostDialogGuard?.();
-		unregisterCostDialogGuard = undefined;
 		costController = undefined;
-		const previous = runtime;
-		ui?.exit();
+		ui = undefined;
 		runtime = undefined;
 		runtimeSessionId = undefined;
-		ui = undefined;
+		unregisterDialogGuard?.();
+		unregisterDialogGuard = undefined;
+		unregisterCostDialogGuard?.();
+		unregisterCostDialogGuard = undefined;
+		// 本函数只做两步：释放引用、拆界面。界面拆除失败只影响显示，留一条独立诊断后照常返回
+		// previous；停机由调用方接着做（成功与否由调用方的诊断决定），绝不能在这里预告。
+		const uiFailures: unknown[] = [];
+		try {
+			previousView?.close();
+		} catch (error) {
+			uiFailures.push(error);
+		}
+		try {
+			previousCost?.close();
+		} catch (error) {
+			uiFailures.push(error);
+		}
+		try {
+			previousUi?.exit();
+		} catch (error) {
+			uiFailures.push(error);
+		}
+		if (uiFailures.length > 0 && previous) {
+			logRuntimeWarning(previous.paths, "旧运行实例界面清理失败，已释放旧实例引用。", {
+				detail: `旧会话：${previousSessionId ?? "(未记录)"}；旧目录：${previousCwd ?? "(未记录)"}`,
+				error: uiFailures[0],
+			});
+		}
 		return previous;
 	};
 	const resetAll = (): void => {
@@ -848,6 +946,8 @@ export default function (pi: ExtensionAPI) {
 		if (!runtime) {
 			const teamName = resolveSessionTeam(ctx.cwd);
 			runtimeSessionId = savedSessionId(ctx);
+			// 构造期就可能发告警（账本读坏等）：路径必须提前备好，不能等 runtime 赋值。
+			const warnPaths = stewardPaths(ctx.cwd, teamName);
 			runtime = new StewardRuntime({
 				cwd: ctx.cwd,
 				teamName,
@@ -874,6 +974,7 @@ export default function (pi: ExtensionAPI) {
 					viewFeed.ingestVizEvent(event, (id) => runtime?.codenameOf(id) ?? id);
 				},
 				onWarning: (message) => {
+					logRuntimeWarning(warnPaths, message);
 					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
 				},
 				getBossSessionEntries: () => (lastCtx ?? ctx).sessionManager?.getEntries?.() ?? [],
@@ -883,13 +984,13 @@ export default function (pi: ExtensionAPI) {
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			viewFeed.hydrateBossTiming(runtime.bossTiming());
 			runtime.start();
-			// 全局配置坏了不该让扩展起不来：降级后只告知一次（不进回合循环，也不写盘）。
+			// 全局配置读失败时继续启动，记录一次降级告警。
 			const configNotice = runtime.configNotice;
 			if (configNotice) {
-				ctx.ui.notify(
-					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`,
-					"warning",
-				);
+				const notice =
+					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`;
+				logRuntimeWarning(runtime.paths, notice);
+				if (ctx.hasUI) ctx.ui.notify(notice, "warning");
 			}
 		}
 		return runtime;
@@ -933,8 +1034,14 @@ export default function (pi: ExtensionAPI) {
 		const previous = detachRuntime();
 		try {
 			await previous?.stopAndWait();
-		} catch {
-			// 停机超时不阻断切团队。
+		} catch (error) {
+			// 停机超时不阻断切团队，但要留一条带上下文的告警，便于事后定位卡在哪个旧实例。
+			if (previous) {
+				logRuntimeWarning(previous.paths, `旧运行实例停机失败，已继续切换团队「${normalized}」。`, {
+					detail: `切换前团队：${prevTeam}；目标团队：${normalized}`,
+					error,
+				});
+			}
 		}
 		viewFeed.clearHistory();
 		activeTeamName = normalized;
@@ -989,10 +1096,23 @@ export default function (pi: ExtensionAPI) {
 		bossTraceSessionKey = traceSessKey;
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
+			// 摘实例会把 runtimeSessionId/cwd 清空：上下文与旧实例都必须先快照。
+			// detachRuntime 已把界面清理异常收口成独立诊断（不再外抛）；这里 catch 的是旧实例
+			// `stopAndWait()` 拒绝（rack 未确认退出），两类失败各自留报告、互不吞并。
+			const staleSessionId = runtimeSessionId;
+			const staleCwd = runtime.cwd;
+			const stale = runtime;
 			try {
-				await detachRuntime()?.stopAndWait();
-			} catch {
-				// 停机 4s 未确认退出会 reject：不能因此中断后续 handoff 回灌（在途任务快照与 boss 缓冲）。
+				detachRuntime();
+				await stale?.stopAndWait();
+			} catch (error) {
+				// 摘离界面已由 detachRuntime 单独收口；这里只剩停机未确认退出。
+				if (stale) {
+					logRuntimeWarning(stale.paths, "切换会话或目录时清理旧运行实例失败，已继续会话交接。", {
+						detail: `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`,
+						error,
+					});
+				}
 			}
 		}
 		if (activeTeamCwd && activeTeamCwd !== ctx.cwd) {
@@ -1028,8 +1148,15 @@ export default function (pi: ExtensionAPI) {
 				ui.attach();
 			}
 			// 若 reload 前团队处于显式暂停态（pause-state.json 已恢复），绝不擅自自动续跑任务。
+			// 账本损坏时恢复只能降级：告警后继续回灌 boss 缓冲，别让一条坏账本把整轮 reload 打断。
 			if (!active.isPaused) {
-				active.resumeTasks(handoff.tasks);
+				try {
+					active.resumeTasks(handoff.tasks);
+				} catch (error) {
+					const notice = `任务账本不可读，中断恢复已跳过：${(error as Error).message}`;
+					logRuntimeWarning(active.paths, notice);
+					if (ctx.hasUI) ctx.ui.notify(notice, "warning");
+				}
 			}
 			// 回灌必须在 resumeTasks 之后：先恢复任务才决定要不要再补回执，否则回执可能在任务真正恢复前就投给 boss。
 			active.restoreBossBuffer(handoff.bossBuffer ?? []);
@@ -1047,7 +1174,8 @@ export default function (pi: ExtensionAPI) {
 				viewFeed.hydrateBossTiming(handoff.bossTiming);
 			}
 			if (handoff.viewOpen && ctx.hasUI) {
-				ensureView().open(ctx);
+				// reload 恢复旧提醒：仍用 notify（不在 print 落 stderr），失败时每次仅一条 warning。
+				if (ensureView().open(ctx) === false) ctx.ui.notify(VIEW_UNAVAILABLE_MESSAGE, "warning");
 			}
 		} else {
 			restoreSessionPlan(ctx);
@@ -1160,8 +1288,14 @@ export default function (pi: ExtensionAPI) {
 		if (handoff) reloadState.__piStewardReload = handoff;
 		try {
 			await previous?.stopAndWait();
-		} catch {
-			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload。
+		} catch (error) {
+			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload；但不能静默失声。
+			if (previous) {
+				logRuntimeWarning(previous.paths, "运行实例停机失败，会话关闭与 reload 继续。", {
+					detail: `关闭原因：${event?.reason ?? "unknown"}；会话：${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(未记录)"}`,
+					error,
+				});
+			}
 		}
 	});
 
@@ -1419,6 +1553,8 @@ export default function (pi: ExtensionAPI) {
 			trace.sessionId = ctx?.sessionManager?.getSessionId?.();
 			emitBossTrace(ctx, trace);
 		}
+		// 写盘已生效后再刷骨架；`tool_call` 阶段写盘尚未发生，不能在那里刷。
+		if (ui?.inMode && !event.isError && (event.toolName === "write" || event.toolName === "edit")) runtime?.refreshRepoMap();
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		bossAwaitingReply = false;

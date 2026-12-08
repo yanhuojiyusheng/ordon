@@ -18,7 +18,7 @@ import type { Role } from "../team/types.js";
 import { withDialogGuard } from "../tui/dialog.js";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
-import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, removeWorktree } from "../workflow/worktree.js";
+import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
 import type { StewardCommandDeps } from "./steward.js";
 
 /** `/steward hire` 的参数用法：**唯一一份**，命令入口与参数报错共用（不要在 steward.ts 再写一遍）。 */
@@ -748,26 +748,45 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 	let taskId: string | undefined;
 	let strategy: "squash" | "no-ff" | undefined;
 	let message: string | undefined;
+	const setStrategy = (next: "squash" | "no-ff"): string | undefined => {
+		// 两个旗标同时出现时以前是「后写的静默胜出」：用户以为拿到了三路合并，实际可能被压成单条。
+		if (strategy && strategy !== next) return "--squash 与 --no-ff 只能二选一，不能同时指定（请去掉一个）";
+		strategy = next;
+		return undefined;
+	};
+	// 旗标token（含 `--message=` 形式）：`-m` 后面跟着它们说明提交说明缺失，不能被当成消息文本。
+	const isOptionToken = (value: string): boolean =>
+		value === "--squash" || value === "--no-ff" || value === "-m" || value === "--message" || value.startsWith("--message=");
 	for (let i = 0; i < args.length; i += 1) {
 		const token = args[i]!;
 		if (token === "--squash") {
-			strategy = "squash";
+			const conflict = setStrategy("squash");
+			if (conflict) return { error: conflict };
 			continue;
 		}
 		if (token === "--no-ff") {
-			strategy = "no-ff";
+			const conflict = setStrategy("no-ff");
+			if (conflict) return { error: conflict };
 			continue;
 		}
 		if (token === "-m" || token === "--message") {
-			const msgTokens: string[] = [];
-			while (i + 1 < args.length && args[i + 1] !== "--squash" && args[i + 1] !== "--no-ff") {
-				i += 1;
-				msgTokens.push(args[i]!);
+			// `-m` 只吃紧跟的一个参数（含被引号括起来的多词消息）：以前它一路吞到下一个旗标，
+			// 把 `-m msg t-xxx` 的 taskId 也吞成了提交说明，任务编号随之丢失。
+			const first = args[i + 1];
+			if (first === undefined || isOptionToken(first)) {
+				return { error: "-m / --message 需要提供提交说明（多词消息请用引号括起来）" };
 			}
-			const joined = stripMatchingQuotes(msgTokens.join(" "));
-			if (!joined) {
-				return { error: "-m / --message 需要提供非空提交说明" };
+			let raw = args[++i]!;
+			const quote = raw.startsWith('"') ? '"' : raw.startsWith("'") ? "'" : undefined;
+			if (quote) {
+				while (!(raw.length >= 2 && raw.endsWith(quote))) {
+					const piece = args[i + 1];
+					if (piece === undefined || isOptionToken(piece)) return { error: `-m / --message 的引号未闭合：${raw}` };
+					raw += ` ${args[++i]!}`;
+				}
 			}
+			const joined = stripMatchingQuotes(raw);
+			if (!joined) return { error: "-m / --message 需要提供非空提交说明" };
 			message = joined;
 			continue;
 		}
@@ -780,15 +799,46 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 		if (token.startsWith("-")) {
 			return { error: `不认识的合并选项：${token}（支持 --squash、--no-ff、-m <提交说明>）` };
 		}
-		if (!taskId) {
-			taskId = token;
+		if (taskId) {
+			return { error: `merge 一次只能处理一个任务编号（收到 ${taskId} 与 ${token}）：多词提交说明请用引号括起来（-m "..."）` };
 		}
+		taskId = token;
 	}
 	return {
 		...(taskId ? { taskId } : {}),
 		...(strategy ? { strategy } : {}),
 		...(message ? { message } : {}),
 	};
+}
+
+export function parseWorktreeDropArgs(args: readonly string[]): {
+	taskId?: string;
+	all?: boolean;
+	force: boolean;
+	error?: string;
+} {
+	let taskId: string | undefined;
+	let all = false;
+	let force = false;
+	for (const token of args) {
+		if (token === "--force") {
+			force = true;
+			continue;
+		}
+		if (token === "--all" || token === "all") {
+			all = true;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return { force, all, error: `用法：drop [--force] <taskId> 或 drop --all；不认识的丢弃选项：${token}` };
+		}
+		if (taskId) {
+			return { force, all, error: `用法：drop 一次只能丢弃一个任务编号（收到 ${taskId} 与 ${token}）；批量请用 drop --all` };
+		}
+		taskId = token;
+	}
+	if (all && taskId) return { force, all, error: `用法：--all 不能与任务编号 ${taskId} 同时使用` };
+	return { taskId, all, force };
 }
 
 export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
@@ -799,7 +849,12 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(mergeParsed.error, "warning");
 		return;
 	}
-	const taskId = action === "merge" ? mergeParsed?.taskId : rest[1];
+	const dropParsed = action === "drop" ? parseWorktreeDropArgs(rest.slice(1)) : undefined;
+	if (dropParsed?.error) {
+		ctx.ui.notify(dropParsed.error, "warning");
+		return;
+	}
+	const taskId = action === "merge" ? mergeParsed?.taskId : action === "drop" ? dropParsed?.taskId : rest[1];
 	if (!action || action === "list") {
 		const records = runtime.worktreeList();
 		ctx.ui.notify(
@@ -823,11 +878,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}
-	if (!taskId) {
-		ctx.ui.notify("用法：/steward worktree list | show <taskId> | merge <taskId> | drop <taskId> | drop --all | prune", "warning");
-		return;
-	}
-	if (action === "drop" && (taskId === "--all" || taskId === "all")) {
+	if (action === "drop" && dropParsed?.all) {
 		const teamName = deps.currentTeam?.() ?? runtime.paths.teamName;
 		const records = runtime.worktreeList();
 		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
@@ -847,18 +898,44 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}
+	if (!taskId) {
+		ctx.ui.notify(
+			action === "merge"
+				? '用法：/steward worktree merge <taskId> [--squash|--no-ff] [-m "提交说明"]（只写 -m 说明时仍需任务编号）'
+				: "用法：/steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
+			"warning",
+		);
+		return;
+	}
 	if (action === "show") {
 		const result = runtime.inspectWorktree(taskId);
 		ctx.ui.notify(result.diff ? `${result.message}\n\n${result.diff}` : result.message, result.ok ? "info" : "error");
 		return;
 	}
 	if (action === "merge" || action === "drop") {
-		const force = action === "drop" && rest.includes("--force");
+		const force = action === "drop" && (dropParsed?.force ?? false);
 		const strategy = mergeParsed?.strategy;
 		const message = mergeParsed?.message;
+		// 嵌套目标（合入部门主分支）固定走三路 --no-ff；在确认与任何 Git/目录变更前就拦住不适用的 squash。
+		// 与实际 merge、boss 工具预检共用 resolveMergeTarget 的 canonical 判定，兼容旧记录 parentPath 指向根别名。
+		const mergeRecord = action === "merge" ? runtime.worktreeList().find((record) => record.taskId === taskId) : undefined;
+		const targetPlan = mergeRecord ? resolveMergeTarget(mergeRecord, strategy ? { strategy } : {}) : undefined;
+		if (targetPlan && !targetPlan.ok) {
+			ctx.ui.notify(targetPlan.reason, "warning");
+			return;
+		}
+		const nestedTarget = targetPlan?.ok === true && targetPlan.plan.isNested;
 		const verb =
 			action === "merge"
-				? `合并回登记的基线分支${strategy === "no-ff" ? "（--no-ff 保留分支合并提交）" : "（默认 squash 线性单提交）"}`
+				? `合并回登记的基线分支${
+					strategy === "no-ff"
+						? "（--no-ff 保留分支合并提交）"
+						: strategy === "squash"
+							? "（--squash 压缩为单条线性提交）"
+							: nestedTarget
+								? "（嵌套部门目标默认 --no-ff 三路合并保基线）"
+								: "（根主分支默认 squash 线性单提交）"
+				}`
 				: "丢弃（改动不要了）";
 		const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
 		if (!ok) {
@@ -867,6 +944,10 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		}
 		// 有安全入口时统一走它（预检通过后才释放部门主分支的驻留部长，失败自动重绑）；旧桩退回同步实现。
 		const mergeOpts = {
+			// CLI 是前台操作者，没有可用成员身份：`runtime.focus` 只是界面焦点，既可能是任意成员、也可能
+			// 被切走，拿它当 requester 等于让任何人借焦点拿到「部长自合并」豁免。此处不传 requester，
+			// 目标部门树的驻留判据按失败关闭处理；只有 runtime-delivery 的 member RPC（已验证代次、
+			// 且成员会话同步等待回执）才可传本人身份豁免。
 			...(strategy ? { strategy } : {}),
 			...(message ? { message } : {}),
 		};

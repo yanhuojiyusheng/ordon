@@ -2,12 +2,11 @@
 import {
 	existsSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { mock } from "node:test";
 import {
 	tmpdir,
 } from "node:os";
@@ -18,6 +17,7 @@ import {
 	pathToFileURL,
 } from "node:url";
 import { fileURLToPath } from "node:url";
+import { killDescendantTree } from "./process-tree.mjs";
 
 export const root = fileURLToPath(new URL("../../..", import.meta.url));
 export const buildDir = process.env.STEWARD_UNIT_BUILD;
@@ -120,97 +120,16 @@ function formatTimeoutDuration(ms) {
 	return `${ms}ms`;
 }
 
-/**
- * 子进程枚举能力：`proc`（Linux 经 `/proc` 枚举 ppid）、`ps`（其它 POSIX 经 `ps -A -o pid= -o ppid=`）、
- * `none`（win32 无此类枚举手段）。
- *
- * `STEWARD_UNIT_TEST_CHILD_ENUM` 仅供单测夹具注入：用来强制走某一条分支
- * （特别是 `none`），否则「无枚举能力的平台」这条路径在本机永远跑不到，
- * 也就永远发现不了它在硬断言“sleeper 已退出”时必然误红。
- */
-export function childEnumMode() {
-	const forced = process.env.STEWARD_UNIT_TEST_CHILD_ENUM?.trim();
-	if (forced === "none" || forced === "proc" || forced === "ps") return forced;
-	if (forced !== undefined && forced !== "" && forced !== "auto") {
-		throw new Error(`STEWARD_UNIT_TEST_CHILD_ENUM 只支持 auto/proc/ps/none，实际 ${JSON.stringify(forced)}`);
-	}
-	if (process.platform === "linux") return "proc";
-	if (process.platform === "win32") return "none";
-	return "ps";
-}
+/** 子进程枚举与整棵后代收尾的能力实现见 `process-tree.mjs`；这里保留导出以兼容既有夹具。 */
+export { childEnumMode } from "./process-tree.mjs";
 
 /**
- * 超时提前退出前，尽力结束本进程直接派生、仍未退出的子进程（Linux 经 `/proc` 枚举 ppid，
+ * 超时提前退出前，尽力结束本进程派生出的整棵子进程树（Linux 经 `/proc` 枚举 ppid，
  * 其它 POSIX 经 `ps` 枚举 ppid；无枚举能力时不做），
  * 防止死锁测试留下的子进程继续占着 stdout/stderr 管道拖住外层 `| tail` 等命令。
  */
-function killDirectChildren() {
-	const myPid = process.pid;
-	try {
-		const mode = childEnumMode();
-		if (mode === "none") return;
-		const pids = mode === "proc" ? directChildrenViaProc(myPid) : directChildrenViaPs(myPid);
-		for (const pid of pids) {
-			try {
-				process.kill(pid, "SIGKILL");
-			} catch {
-				// 进程可能刚退出或无权访问，忽略。
-			}
-		}
-	} catch {
-		// 枚举方式非法（如 STEWARD_UNIT_TEST_CHILD_ENUM=bogus）或 `/proc`/`ps` 不可用时跳过；
-		// 本函数在超时退出的收尾路径上，绝不能抛回调用者，否则清理临时目录与 exit(1) 会被跳过。
-	}
-}
-
-function directChildrenViaProc(myPid) {
-	const out = [];
-	for (const entry of readdirSync("/proc")) {
-		if (!/^\d+$/.test(entry)) continue;
-		const pid = Number(entry);
-		if (pid === myPid) continue;
-		try {
-			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-			const afterComm = stat.slice(stat.lastIndexOf(")") + 2);
-			if (Number(afterComm.split(" ")[1]) === myPid) out.push(pid);
-		} catch {
-			// 进程可能刚退出或无权访问，忽略。
-		}
-	}
-	return out;
-}
-
-// `ps` 是外部命令，可能因机器负载、权限或 PATH 异常而卡住：给一个有限预算，
-// 超时由 execFileSync 杀掉子进程并抛 ETIMEDOUT，由 killDirectChildren 的 catch 跳过清理。
-// 不设预算时 `ps` 挂起会把超时退出路径一起拖住（外层等不到 exit 1）。
-const PS_TIMEOUT_MS = Number(process.env.PI_UNIT_PS_TIMEOUT_MS) > 0 ? Number(process.env.PI_UNIT_PS_TIMEOUT_MS) : 3_000;
-
-/**
- * `ps` 的输出只是文本，pid 必须自己校验：`process.kill` 把 `0` 解释成「本进程所在的整个进程组」、
- * `-1` 解释成「全部可杀进程」，另外小数/超出安全整数范围的值根本不是可寻址 pid。
- * 只收正的安全整数，其余一律丢弃，绝不外传给 `process.kill`。
- */
-function isKillableChildPid(pid) {
-	return Number.isSafeInteger(pid) && pid > 0;
-}
-
-function directChildrenViaPs(myPid) {
-	// macOS / BSD 没有 /proc；`ps -A -o pid= -o ppid=` 输出与 Linux 上的 `ps` 兼容（两列空白分隔）。
-	const raw = execFileSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], {
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "ignore"],
-		timeout: PS_TIMEOUT_MS,
-		killSignal: "SIGKILL",
-	});
-	const out = [];
-	for (const line of raw.split("\n")) {
-		const cols = line.trim().split(/\s+/);
-		if (cols.length !== 2) continue;
-		const pid = Number(cols[0]);
-		if (!isKillableChildPid(pid) || pid === myPid) continue;
-		if (Number(cols[1]) === myPid) out.push(pid);
-	}
-	return out;
+function killChildProcessTree() {
+	killDescendantTree(process.pid);
 }
 
 class CheckTimeoutError extends Error {}
@@ -241,7 +160,7 @@ export const skip = (reason) => {
  * 设置 PI_UNIT_VERBOSE=1（或传 --verbose / -v）恢复逐条实时输出。
  *
  * 单条超时保护：默认 60s（可用 `PI_UNIT_CHECK_TIMEOUT_MS` 或 `options.timeoutMs` 覆盖，`0` 关闭）；
- * 超时后立即吐出缓冲日志与失败原因、清理临时目录并终止残留直接子进程后以退出码 1 提前结束，
+ * 超时后立即吐出缓冲日志与失败原因、清理临时目录并终止残留子进程树后以退出码 1 提前结束，
  * 避免无界轮询或子进程死锁把整轮单测拖死。
  */
 export const check = async (name, fn, options) => {
@@ -291,7 +210,7 @@ export const check = async (name, fn, options) => {
 		outerLog(`FAIL  ${name}: ${error.message}`);
 		if (error instanceof CheckTimeoutError && exitOnTimeout) {
 			if (!verbose) console.log = outerLog;
-			killDirectChildren();
+			killChildProcessTree();
 			cleanupCreatedTempDirs();
 			outerLog(`unit: 因单条用例超时提前终止（已通过 ${state.passed}，跳过 ${state.skipped}，失败 ${state.failed}）`);
 			process.exit(1);
@@ -305,6 +224,45 @@ export const check = async (name, fn, options) => {
 
 export const assert = (cond, message) => {
 	if (!cond) throw new Error(message);
+};
+
+/**
+ * 用 Node 模拟时钟接管该用例内的全局 timer 与 `Date.now()`，返回可精确推进的假时钟。
+ *
+ * 仓库测试里需要断言定时器节奏时统一走这里，避免用真实 `sleep` 赌墙钟抖动：
+ * - `scheduled` 记录每次 `setTimeout`（毫秒数与句柄），用于断言重试间隔；
+ * - `cleared` 记录每次 `clearTimeout`，用于断言关闭/ dispose 整撤销；
+ * - `tick(ms)` 精确推进，`Date.now()` 同步前进，嵌套定时器按到期时间依次触发。
+ *
+ * 用例必须在 finally 调 `restore()`：把被替换的全局全部还原并关闭模拟时钟。
+ */
+export const useMockTimers = ({ now = 1000 } = {}) => {
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	mock.timers.enable({ apis: ["setTimeout", "Date"], now });
+	const mockedSetTimeout = globalThis.setTimeout;
+	const mockedClearTimeout = globalThis.clearTimeout;
+	const scheduled = [];
+	const cleared = [];
+	globalThis.setTimeout = (fn, ms, ...rest) => {
+		const handle = mockedSetTimeout(fn, ms, ...rest);
+		scheduled.push({ handle, ms });
+		return handle;
+	};
+	globalThis.clearTimeout = (handle) => {
+		cleared.push(handle);
+		return mockedClearTimeout(handle);
+	};
+	return {
+		scheduled,
+		cleared,
+		tick: (ms) => mock.timers.tick(ms),
+		restore() {
+			globalThis.setTimeout = realSetTimeout;
+			globalThis.clearTimeout = realClearTimeout;
+			mock.timers.reset();
+		},
+	};
 };
 
 const createdTempDirs = new Set();

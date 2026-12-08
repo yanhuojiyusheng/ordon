@@ -254,6 +254,17 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 	return records;
 }
 
+/** 同一轮指标的完整指纹：旧/现文件各存一份时字段逐项相同，用于去重；返工轮次 start/finish 不同，不会被误合并。 */
+function metricRecordKey(r: TaskMetricRecord): string {
+	return [
+		r.taskId, r.member, r.codename, r.role, r.department, r.status,
+		r.startedAt, r.finishedAt, r.durationMs,
+		r.usage.input, r.usage.output, r.usage.cacheRead, r.usage.cacheWrite, r.usage.total,
+		r.cost, r.retries ? 1 : 0, r.worktree ? 1 : 0,
+		r.model ?? "", r.title ?? "", r.parentTaskId ?? "", r.rootTaskId ?? "",
+	].join("\0");
+}
+
 /** 读取已记录的任务指标（自动合并旧位置 `.pi/steward/metrics.jsonl`）；文件不存在返回空，单行 JSON 损坏跳过，非 ENOENT 读错误抛出。 */
 export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): TaskMetricRecord[] {
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
@@ -263,7 +274,15 @@ export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): 
 	// 合并口径与顺序不变（legacy 在前，仅当 legacy 有记录时拼接），逐条 push 避开实参上限。
 	const merged = legacyRecords.length > 0 ? [legacyRecords, currentRecords] : [currentRecords];
 	const out: TaskMetricRecord[] = [];
-	for (const records of merged) for (const r of records) out.push(cloneMetricRecord(r));
+	const seen = new Set<string>();
+	for (const records of merged) {
+		for (const r of records) {
+			const key = metricRecordKey(r);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			out.push(cloneMetricRecord(r));
+		}
+	}
 	return out;
 }
 
@@ -305,7 +324,12 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		cost: number;
 	}
 	const aggregated = new Map<string, AggregatedTask>();
+	const seen = new Set<string>();
 	for (const r of records) {
+		// 直接调用方（测试/未来调用点）也可能把同一轮重复传入；汇总层再做一次精确去重。
+		const key = metricRecordKey(r);
+		if (seen.has(key)) continue;
+		seen.add(key);
 		const prev = aggregated.get(r.taskId);
 		if (!prev) {
 			aggregated.set(r.taskId, {
@@ -475,6 +499,21 @@ export function renderCostReport(input: {
 		const cache = formatCacheRate(row.usage);
 		const model = row.model ? `  [${row.model}]` : "";
 		lines.push(`${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}  ${cache}${model}`);
+	}
+
+	// 已离队成员不在当前花名册行里，但 byRole 仍会按历史任务列出他们的成本；
+	// 把这类成员的任务用量补进合计，避免同一报表里「合计」漏掉已离队成员。
+	const knownMembers = new Set(input.members.map((row) => row.name).filter((name): name is string => Boolean(name)));
+	if (input.boss) knownMembers.add("boss");
+	if (lines.length > 0) {
+		const seen = new Set<string>();
+		for (const record of input.metrics) {
+			if (knownMembers.has(record.member)) continue;
+			const key = metricRecordKey(record);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			addToTotal(record.usage, record.usage.total, record.cost);
+		}
 	}
 
 	// 即使没有 boss / 成员行，只要历史任务指标可用，也要输出统计而不是直接返回空。

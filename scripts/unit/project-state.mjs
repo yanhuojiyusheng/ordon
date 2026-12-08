@@ -1,10 +1,19 @@
 import {
+	execFileSync,
+	spawnSync,
+} from "node:child_process";
+import {
 	appendFileSync,
 	chmodSync,
+	closeSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
+	readdirSync,
 	readFileSync,
+	readlinkSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -171,10 +180,9 @@ await check("codemode：全角色含 codemode、控制流工具标 model-only、
 
 	const workerPlanTool = createMemberPlanTool(1, () => [], () => true, "worker");
 	assert(workerPlanTool.exposure === "model-only", "member plan 应标为 model-only");
-	assert(!("taskId" in workerPlanTool.parameters.properties), "串行单任务的 worker plan 不应暴露 taskId");
-	for (const multiRole of ["manager", "reviewer", "planner"]) {
+	for (const multiRole of ["manager", "worker", "reviewer", "planner"]) {
 		const multiPlanTool = createMemberPlanTool(1, () => [], () => true, multiRole);
-		assert("taskId" in multiPlanTool.parameters.properties, `并行角色 ${multiRole} 的 plan 应开放可选 taskId`);
+		assert("taskId" in multiPlanTool.parameters.properties, `多活跃/恢复可达的 ${multiRole} 的 plan 应开放可选 taskId`);
 	}
 
 	// rackSpawnEnv：默认按 rackSize 透传 PI_CODEMODE_MAX_WORKERS，避免同 rack 6 人抢 2 槽饿死，且尊重显式配置。
@@ -223,6 +231,71 @@ await check("路径：新目录空壳不遮住旧花名册，已有新花名册�
 		assert(resumed.root === legacy && loadTeam(resumed).members.w1, "只有空壳时仍应读到旧花名册");
 		writeFileSync(join(preferred, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
 		assert(stewardPaths(dir).root === preferred, "已有新花名册时使用新位置，即使团队为空");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("路径：半迁移（旧默认团队 + 新命名团队）不吞旧花名册，完整迁移才切新位置", async () => {
+	const pathsMod = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-half-migration-"));
+	try {
+		// 旧布局：默认团队 w1，另有一个旧版命名团队（当时新位置还不存在，只能建在 .steward/teams/）。
+		const legacy = join(dir, ".steward");
+		mkdirSync(legacy);
+		const oldPaths = stewardPaths(dir);
+		assert(oldPaths.root === legacy, `新位置不存在时默认团队应落旧目录：${oldPaths.root}`);
+		const oldTeam = loadTeam(oldPaths);
+		hireMembers(oldTeam, oldPaths, [{ name: "w1", role: "worker" }]);
+		saveTeam(oldPaths, oldTeam);
+		// 旧布局里新建命名团队仍落旧目录（当时新位置还不存在）；新位置出现后新建的落新位置。
+		assert(stewardPaths(dir, "fresh-foo").root === join(legacy, "teams", "fresh-foo"), "纯旧布局新建命名团队应落旧目录");
+		const legacyNamed = stewardPaths(dir, "legacy-foo");
+		assert(legacyNamed.root === join(legacy, "teams", "legacy-foo"), `旧版命名团队应在旧目录：${legacyNamed.root}`);
+		mkdirSync(legacyNamed.root, { recursive: true });
+		const legacyNamedTeam = loadTeam(legacyNamed);
+		hireMembers(legacyNamedTeam, legacyNamed, [{ name: "lf1", role: "worker" }]);
+		saveTeam(legacyNamed, legacyNamedTeam);
+
+		// 新位置局部就绪：部分迁移建出了 .pi/steward/teams/new-foo，默认团队花名册仍只在旧目录。
+		const preferred = join(dir, ".pi/steward");
+		const newNamedRoot = join(preferred, "teams", "new-foo");
+		mkdirSync(newNamedRoot, { recursive: true });
+		const newNamed = stewardPaths(dir, "new-foo");
+		assert(newNamed.root === newNamedRoot, `已存在的命名团队目录应就地使用：${newNamed.root}`);
+		mkdirSync(newNamed.root, { recursive: true });
+		const newNamedTeam = loadTeam(newNamed);
+		hireMembers(newNamedTeam, newNamed, [{ name: "nf1", role: "worker" }]);
+		saveTeam(newNamed, newNamedTeam);
+
+		// 半迁移重启：默认团队仍读旧目录（旧实现把 teams/ 当迁移证据，花名册 1→0、账本也改指新路径）。
+		const half = stewardPaths(dir);
+		assert(half.root === legacy, `半迁移时默认团队应继续读旧目录：${half.root}`);
+		assert(loadTeam(half).members.w1, "半迁移重启不得把默认团队花名册读空");
+		assert(half.team === join(legacy, "team.json") && half.tasks === join(legacy, "tasks.json"), "花名册与账本整组留在旧目录，不拆开");
+		const names = pathsMod.listTeamNames(dir);
+		assert(names.includes("legacy-foo") && names.includes("new-foo"), `新旧命名团队都要列出来：${names.join(",")}`);
+		assert(stewardPaths(dir, "fresh-bar").root === join(preferred, "teams", "fresh-bar"), "半迁移时新建命名团队应落新位置");
+		assert(pathsMod.teamExists(dir, "legacy-foo") && pathsMod.teamExists(dir, "new-foo"), "两处命名团队都应视为存在");
+		assert(stewardPaths(dir, "legacy-foo").root === legacyNamed.root && loadTeam(stewardPaths(dir, "legacy-foo")).members.lf1, "旧版命名团队入口仍可用");
+		assert(pathsMod.activeTeamFile(dir) === join(preferred, "active-team"), "项目指针属于项目级文件，写在新位置");
+
+		// 激活旧版命名团队：指针写在新位置，但指向旧目录的团队时仍然认得。
+		pathsMod.writeActiveTeam(dir, "legacy-foo");
+		assert(pathsMod.readActiveTeam(dir) === "legacy-foo", "active-team 指向旧目录的命名团队应生效");
+		assert(stewardPaths(dir).root === legacyNamed.root, `按指针解析应落到旧目录命名团队：${stewardPaths(dir).root}`);
+		pathsMod.writeActiveTeam(dir, "default");
+
+		// 完整迁移：新位置有了自己的 team.json → 默认团队切新位置，旧数据原样保留。
+		writeFileSync(join(preferred, "team.json"), JSON.stringify(oldTeam));
+		const migrated = stewardPaths(dir);
+		assert(migrated.root === preferred && loadTeam(migrated).members.w1, "完整迁移后应读新位置花名册");
+		assert(existsSync(join(legacy, "team.json")) && loadTeam(oldPaths).members.w1, "旧数据不得被覆盖或删除");
+
+		// 冲突：新旧各有完整花名册时以新位置为准，旧文件仍原样保留。
+		writeFileSync(join(preferred, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
+		assert(stewardPaths(dir, "default").root === preferred, "冲突数据以新位置为准");
+		assert(loadTeam(oldPaths).members.w1, "冲突时旧花名册不被改写");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -782,6 +855,42 @@ await check("metrics 读取缓存：legacy 与当前文件合并口径/顺序不
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("metrics 去重：legacy 与 current 的同一轮记录只算一次，汇总用量不翻倍", async () => {
+	const { legacyLogFile } = await load("project/paths.js");
+	const { readTaskMetrics, summarizeTaskMetrics } = await load("workflow/metrics.js");
+	const { dir, paths } = freshProject("metrics-dedupe");
+	mkdirSync(paths.logs, { recursive: true });
+	const legacy = legacyLogFile(paths, "metrics.jsonl");
+	const record = metricRecord("t-dupe");
+	writeMetricRows(legacy, [record]);
+	writeMetricRows(paths.metrics, [record]);
+	const rows = readTaskMetrics(paths);
+	assert(rows.length === 1, `同一轮记录跨旧/现文件应只读回一条：${JSON.stringify(rows)}`);
+	const summary = summarizeTaskMetrics([...rows, { ...record, usage: { ...record.usage } }]);
+	assert(summary.totalTasks === 1, `重复记录不得把任务数翻倍：${JSON.stringify(summary)}`);
+	assert(summary.byRole[0]?.usage.total === 15, `重复记录不得把 token 翻倍：${JSON.stringify(summary.byRole)}`);
+	assert(summary.totalWorkMs === 1000 && summary.parallelism === 1, `重复记录不得虚增活跃时长：${JSON.stringify(summary)}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("仓库地图：重写 map.md 走同目录临时文件 + rename，读者不会看到半截", async () => {
+	const { writeRepoSkeleton } = await load("workflow/repo-map.js");
+	const { dir, paths } = freshProject("repo-map-atomic");
+	mkdirSync(join(dir, "src"), { recursive: true });
+	const source = join(dir, "src", "a.ts");
+	writeFileSync(source, "export const a = 1;\n", "utf8");
+	const target = join(paths.root, "map.md");
+	const first = writeRepoSkeleton(paths);
+	assert(first === target && existsSync(target), `仓库地图应写到 ${target}`);
+	const before = statSync(target).ino;
+	writeFileSync(source, "export const a = 2;\n", "utf8");
+	const second = writeRepoSkeleton(paths);
+	assert(second === target, "重写后仍应返回同一路径");
+	assert(statSync(target).ino !== before, "原地 writeFileSync 保持 inode；原子 replace 必须换 inode");
+	assert(!existsSync(`${target}.${process.pid}.tmp`), "成功替换后不得残留临时文件");
+	rmSync(dir, { recursive: true, force: true });
+});
+
 /**
  * 统计「被测代码对某个具体路径」的 `readFileSync` 次数，用来判定「命中缓存时没有真的重读文件」。
  *
@@ -970,6 +1079,86 @@ await check("锁等待：跨进程持锁期间 busy timeout 必须等待并在�
 	}
 });
 
+await check("锁不可用：ENOENT/EEXIST/ENOTDIR 与只读目录(SQLITE_CANTOPEN) 都必须映射成可读文案，不吐原始 syscall/SQLite 文本", async () => {
+	const { acquireProjectLock, LockUnavailableError, ProjectBusyError } = await load("project/lock.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-lock-unavailable-"));
+	const readOnlyDir = join(dir, "readonly");
+	const grab = (lockPath) => {
+		try {
+			acquireProjectLock(lockPath, "exclusive");
+			return undefined;
+		} catch (error) {
+			return error;
+		}
+	};
+	const expect = (error, code, lockPath) => {
+		assert(error instanceof LockUnavailableError, `${code} 必须抛 LockUnavailableError，实际：${error}`);
+		assert(!(error instanceof ProjectBusyError), `${code} 不能被误报成「另一个进程正在使用」`);
+		assert(error.message.includes(code), `必须点名 ${code}：${error.message}`);
+		assert(error.message.includes(lockPath), `必须点名锁路径：${error.message}`);
+		assert(!/mkdir '|file already exists|unable to open database file/i.test(error.message), `不得把原始 syscall/SQLite 文本当错误信息：${error.message}`);
+	};
+	try {
+		// ENOENT：锁目录是悬空符号链接（目标已被删除），建目录阶段就失败。
+		const dangling = join(dir, "dangling");
+		symlinkSync(join(dir, "gone-target"), dangling);
+		const danglingLock = join(dangling, "state.sqlite");
+		expect(grab(danglingLock), "ENOENT", danglingLock);
+
+		// EEXIST：锁目录的父级已被普通文件占位（递归 mkdir 直接读到 EEXIST）。
+		const blocker = join(dir, "blocker");
+		writeFileSync(blocker, "not a dir\n");
+		const occupiedLock = join(blocker, "state.sqlite");
+		expect(grab(occupiedLock), "EEXIST", occupiedLock);
+
+		// ENOTDIR：中间某级父目录不是目录。
+		const notDirLock = join(blocker, "sub", "state.sqlite");
+		expect(grab(notDirLock), "ENOTDIR", notDirLock);
+
+		// SQLITE_CANTOPEN(14)：锁目录存在但不可写（0555），打开锁文件时 SQLite 只报裸文本。
+		mkdirSync(readOnlyDir, { recursive: true });
+		chmodSync(readOnlyDir, 0o555);
+		const unopenableLock = join(readOnlyDir, "state.sqlite");
+		const cantOpen = grab(unopenableLock);
+		assert(cantOpen instanceof LockUnavailableError, `不可写锁目录必须抛 LockUnavailableError，实际：${cantOpen}`);
+		assert(cantOpen.message.includes("SQLITE_CANTOPEN"), `应点名 SQLITE_CANTOPEN：${cantOpen.message}`);
+		assert(cantOpen.message.includes(unopenableLock), `必须点名锁路径：${cantOpen.message}`);
+		assert(
+			!/unable to open database file/i.test(cantOpen.message),
+			`不得把裸 SQLite 文本当错误信息：${cantOpen.message}`,
+		);
+	} finally {
+		if (existsSync(readOnlyDir)) chmodSync(readOnlyDir, 0o755);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("锁不可用：SQLITE_READONLY(errcode 8) 与未知错误码的映射边界（合成错误码）", async () => {
+	const { describeLockUnavailable, LockUnavailableError } = await load("project/lock.js");
+	const lockFile = "/x/state.sqlite";
+	// 合成 SQLite 在只读锁文件/只读挂载上写进 journal 时的真实错误对象（Node sqlite 的 code/errcode 形状）。
+	const readonlyError = Object.assign(new Error("attempt to write a readonly database"), {
+		code: "ERR_SQLITE_ERROR",
+		errcode: 8,
+	});
+	assert(
+		readonlyError.message === "attempt to write a readonly database",
+		"前置：合成错误必须就是 SQLite 的裸文本（旧码会把它原样交给用户）",
+	);
+	const mapped = describeLockUnavailable(lockFile, readonlyError);
+	assert(mapped instanceof LockUnavailableError, `SQLITE_READONLY 必须映射成 LockUnavailableError，实际：${mapped}`);
+	assert(mapped.message.includes("SQLITE_READONLY") && mapped.message.includes(lockFile), `必须点名 SQLITE_READONLY 与锁路径：${mapped.message}`);
+	assert(
+		!/attempt to write a readonly database/i.test(mapped.message),
+		`不得把裸 SQLite 文本当错误信息：${mapped.message}`,
+	);
+	// 认不出的错误原样放过：未知故障不掩盖，抢锁失败（errcode 5/6 = SQLITE_BUSY/LOCKED）绝不能算「锁不可用」。
+	assert(describeLockUnavailable(lockFile, { code: "EWEIRD" }) === undefined, "未知 code 必须返回 undefined");
+	assert(describeLockUnavailable(lockFile, { errcode: 5 }) === undefined, "errcode 5 是抢锁失败，不能算锁不可用");
+	assert(describeLockUnavailable(lockFile, { errcode: 6 }) === undefined, "errcode 6 是抢锁失败，不能算锁不可用");
+	assert(describeLockUnavailable(lockFile, {} ) === undefined, "无 code/errcode 必须原样放过");
+});
+
 await check("多团队：目录、独立日志、锁与 clear/delete 严格隔离", async () => {
 	const { load } = await import("./lib/context.mjs");
 	const {
@@ -1025,9 +1214,11 @@ await check("多团队：目录、独立日志、锁与 clear/delete 严格隔�
 		assert(existsSync(alphaPaths.root) && !existsSync(alphaPaths.tokenTrace), "clear alpha 应清空其日志并保留空团队目录");
 		assert(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clear alpha 不得影响 beta");
 
-		// 删除当前激活的 beta 应移除目录并将 active-team 回退到 default。
+		// 删除当前激活的 beta 应移除目录并将 active-team 回退到 default；saveTeam 落下的常驻锁必须留下。
 		deleteTeamState(dir, "beta");
 		assert(!existsSync(betaPaths.root), "deleteTeamState 应彻底移除 beta 目录");
+		assert(existsSync(join(betaPaths.locks, "state.sqlite")), "常驻 state.sqlite 不得随团队删除被删（同名重建会换 inode 并发双持锁）");
+		assert(existsSync(join(alphaPaths.locks, "state.sqlite")), "删除 beta 不得回收其他团队的锁文件");
 		assert(readActiveTeam(dir) === "default", "删除当前激活团队后 active-team 应回退 default");
 
 		// 禁止删除 default 与非法团队名。
@@ -1045,6 +1236,60 @@ await check("多团队：目录、独立日志、锁与 clear/delete 严格隔�
 			rejectedBad = true;
 		}
 		assert(rejectedBad, "必须拒绝路径穿越团队名");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("多团队：deleteTeamState 不碰锁目录（常驻锁与旁路锁字节/inode 均不变）", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { createTeamDir, deleteTeamState, readActiveTeam, writeActiveTeam } = await load("project/paths.js");
+	const { withStateLock, withWorktreeLockRegistry } = await load("project/lock.js");
+	const { ensureDirs } = await load("team/team.js");
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-team-locks-"));
+	try {
+		const alphaPaths = createTeamDir(dir, "alpha");
+		const betaPaths = createTeamDir(dir, "beta");
+		ensureDirs(alphaPaths);
+		ensureDirs(betaPaths);
+		const inodeOf = (path) => statSync(path).ino;
+
+		// 真实持一次锁，让常驻 state.sqlite / worktree-locks.sqlite 落盘（不是凭空建的空目录）。
+		withStateLock(alphaPaths, () => {});
+		withStateLock(betaPaths, () => {});
+		const stateLock = join(betaPaths.locks, "state.sqlite");
+		const registry = join(betaPaths.locks, "worktree-locks.sqlite");
+		withWorktreeLockRegistry(join(betaPaths.locks, "worktree-seed.sqlite"), () => {});
+		// 旁路锁：注册表之外的逐树锁与单文件锁（包括 sqlite 附属文件）都不属于团队状态，删除团队不得碰。
+		const history = join(betaPaths.locks, "task-history.sqlite");
+		const perWorktree = join(betaPaths.locks, "worktree-abc.sqlite");
+		const journal = `${perWorktree}-journal`;
+		writeFileSync(history, "history-bytes", "utf8");
+		writeFileSync(perWorktree, "worktree-lock-bytes", "utf8");
+		writeFileSync(journal, "journal-bytes", "utf8");
+		const snap = (path) => ({ inode: inodeOf(path), data: readFileSync(path, "utf8") });
+		const watched = { stateLock, registry, history, perWorktree, journal, alpha: join(alphaPaths.locks, "state.sqlite") };
+		const before = Object.fromEntries(Object.entries(watched).map(([key, path]) => [key, snap(path)]));
+
+		writeActiveTeam(dir, "beta");
+		deleteTeamState(dir, "beta");
+		assert(!existsSync(betaPaths.root), "deleteTeamState 必须移除团队状态目录");
+		// 锁目录整体保留：常驻锁、旁路锁、附属文件一律不得删除（也不得换 inode）。
+		for (const [key, path] of Object.entries(watched)) {
+			assert(existsSync(path), `删除团队不得删除锁文件（${key}：${path}）`);
+			const now = snap(path);
+			assert(now.inode === before[key].inode, `锁文件 inode 不得变化（${key}：${before[key].inode} → ${now.inode}）`);
+			assert(now.data === before[key].data, `锁文件字节不得变化（${key}）`);
+		}
+		assert(readActiveTeam(dir) === "default", "删除当前激活团队后 active-team 应回退 default");
+
+		// 同名团队重建：目录新、常驻锁仍是同一文件（同 inode），持锁照常，不会出现双 inode 并发。
+		const betaAgain = createTeamDir(dir, "beta");
+		assert(betaAgain.locks === betaPaths.locks, "同名重建必须回到同一锁目录");
+		assert(inodeOf(stateLock) === before.stateLock.inode, "同名重建必须复用同一常驻锁文件（inode 不变）");
+		withStateLock(betaAgain, () => {});
+		withWorktreeLockRegistry(join(betaAgain.locks, "worktree-new.sqlite"), () => {});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -1539,6 +1784,455 @@ await check("Pause 持久化 + 释放 waitBarriers、PlanEntry 按 teamName 隔�
 		} finally {
 			rt2.stop();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("paths：active-team 指针 rename 失败只清理本次 tmp，旧指针与原始错误都保留", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { writeActiveTeam, activeTeamFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-active-team-tmp-"));
+	try {
+		writeActiveTeam(dir, "alpha");
+		const file = activeTeamFile(dir);
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		rmSync(file);
+		mkdirSync(file, { recursive: true });
+		let failed;
+		try {
+			writeActiveTeam(dir, "beta");
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时写指针必须失败（旧码 rename 抛错但留下 tmp）");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(
+			!readdirSync(join(dir, ".pi/steward")).some((name) => name.includes(".tmp")),
+			`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(join(dir, ".pi/steward")))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// POSIX 默认 ACL 会让 O_EXCL 实际 mode 变成 0640（other::---）；不能用 umask 重算成 0644，
+// 否则写阶段和发布后都会把 other 读权放大。setfacl 缺失时直接用 libacl 设置默认 ACL。
+await check("atomic-file：POSIX 默认 ACL 的缺失目标以 inode 实际 mode 为准，不放大 other 读权", async () => {
+	if (process.platform !== "linux") skip("POSIX ACL 仅在 Linux 覆盖");
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-acl-"));
+	try {
+		const aclScript = [
+			"import ctypes, sys",
+			'lib = ctypes.CDLL("libacl.so.1")',
+			"lib.acl_from_text.restype = ctypes.c_void_p",
+			"lib.acl_from_text.argtypes = [ctypes.c_char_p]",
+			"lib.acl_set_file.restype = ctypes.c_int",
+			"lib.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]",
+			"lib.acl_free.argtypes = [ctypes.c_void_p]",
+			'acl = lib.acl_from_text(b"u::rwx,g::r-x,o::---")',
+			"if lib.acl_set_file(sys.argv[1].encode(), 0x4000, acl) != 0:",
+			"    raise SystemExit(1)",
+			"lib.acl_free(acl)",
+		].join("\n");
+		try {
+			execFileSync("python3", ["-c", aclScript, dir], { stdio: "ignore" });
+		} catch {
+			skip("找不到 python3/libacl，无法构造 POSIX 默认 ACL");
+		}
+		// 旧 O_EXCL 在同一默认 ACL 下的实际权限就是 0640，而不是 umask 022 的 0644。
+		const probe = join(dir, "acl-probe");
+		closeSync(openSync(probe, "wx"));
+		assert((statSync(probe).mode & 0o777) === 0o640, `O_EXCL 实际权限应为 ACL 0640：${(statSync(probe).mode & 0o777).toString(8)}`);
+		rmSync(probe, { force: true });
+
+		const target = join(dir, "acl-target.json");
+		const tmp = join(dir, "acl-target.json.tmp");
+		const seen = [];
+		replaceFileAtomic(tmp, target, (tmpPath) => {
+			seen.push(statSync(tmpPath).mode & 0o777);
+			writeFileSync(tmpPath, "ACL 正文", "utf8");
+		});
+		assert(seen[0] !== undefined, "回调应拿到 owned tmp");
+		assert((seen[0] & 0o007) === 0, `写阶段临时文件不得扩大 other 读权：${seen[0]?.toString(8)}`);
+		assert((statSync(target).mode & 0o777) === 0o640, `发布后应保持 ACL 实际 0640，实际 ${(statSync(target).mode & 0o777).toString(8)}`);
+		assert((statSync(target).mode & 0o007) === 0, "发布后不得扩大 other 读权");
+		assert(readFileSync(target, "utf8") === "ACL 正文", "ACL 目标内容应完整写入");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("atomic-file：默认 ACL 去 owner 写位的缺失目标仍能独占发布 0440", async () => {
+	if (process.platform !== "linux") skip("POSIX ACL 仅在 Linux 覆盖");
+	const { load } = await import("./lib/context.mjs");
+	const { writeFileAtomicIfAbsent } = await load("project/atomic-file.js");
+	const { execFileSync } = await import("node:child_process");
+	const dir = mkdtempSync(join(tmpdir(), "steward-absent-acl-"));
+	try {
+		const aclScript = [
+			"import ctypes, sys",
+			'lib = ctypes.CDLL("libacl.so.1")',
+			"lib.acl_from_text.restype = ctypes.c_void_p",
+			"lib.acl_from_text.argtypes = [ctypes.c_char_p]",
+			"lib.acl_set_file.restype = ctypes.c_int",
+			"lib.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]",
+			"lib.acl_free.argtypes = [ctypes.c_void_p]",
+			'acl = lib.acl_from_text(b"u::r-x,g::r-x,o::---")',
+			"if lib.acl_set_file(sys.argv[1].encode(), 0x4000, acl) != 0:",
+			"    raise SystemExit(1)",
+			"lib.acl_free(acl)",
+		].join("\n");
+		try {
+			execFileSync("python3", ["-c", aclScript, dir], { stdio: "ignore" });
+		} catch {
+			skip("找不到 python3/libacl，无法构造 POSIX 默认 ACL");
+		}
+		const target = join(dir, "absent.json");
+		let seenFd = false;
+		const ok = writeFileAtomicIfAbsent(target, (_tmp, fd) => {
+			seenFd = typeof fd === "number";
+			writeFileSync(fd, "ACL 0440 正文", "utf8");
+		});
+		assert(ok, "缺失目标应独占发布成功");
+		assert(seenFd, "写入应使用 O_EXCL 打开的 fd，不能按路径重开");
+		assert((statSync(target).mode & 0o777) === 0o440, `ACL 缺失目标应保持 0440，实际 ${(statSync(target).mode & 0o777).toString(8)}`);
+		assert(readFileSync(target, "utf8") === "ACL 0440 正文", "ACL 缺失目标内容应完整");
+		assert(readdirSync(dir).every((name) => name === "absent.json"), `不得残留本次 tmp：${JSON.stringify(readdirSync(dir))}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("atomic-file：预存同名 tmp 哨兵不被动，写盘改走本次独占创建的临时名", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-owned-"));
+	try {
+		const target = join(dir, "ledger.json");
+		const tmp = join(dir, "ledger.json.tmp");
+		// 上一条崩溃留下的同名 tmp（或并发写抢先占用）：不是本次创建的，绝不能被接管或删除。
+		writeFileSync(tmp, "预存哨兵");
+		replaceFileAtomic(tmp, target, (ownedTmp) => writeFileSync(ownedTmp, "新内容"));
+		assert(readFileSync(target, "utf8") === "新内容", "写盘结果应落到目标文件");
+		assert(readFileSync(tmp, "utf8") === "预存哨兵", "预存哨兵不是本次创建，必须原样保留");
+		assert(
+			readdirSync(dir).every((name) => name === "ledger.json" || name === "ledger.json.tmp"),
+			`写入后不得留下本次临时文件：${JSON.stringify(readdirSync(dir))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("atomic-file：临时文件写好之后回调抛错也要清掉本次 tmp，原始错误原样抛出", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-throw-"));
+	try {
+		const target = join(dir, "ledger.json");
+		const tmp = join(dir, "ledger.json.tmp");
+		writeFileSync(target, "旧内容");
+		const boom = new Error("补读失败");
+		let failed;
+		try {
+			replaceFileAtomic(tmp, target, (ownedTmp) => {
+				writeFileSync(ownedTmp, "半成品");
+				throw boom;
+			});
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed === boom, "必须原样抛回回调错误，不能伪装成清理失败");
+		assert(readFileSync(target, "utf8") === "旧内容", "写失败不得动旧目标");
+		assert(
+			!readdirSync(dir).some((name) => name !== "ledger.json"),
+			`tmp 已写出后抛错也必须清掉本次临时文件：${JSON.stringify(readdirSync(dir))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目标时沿用旧 umask 语义", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { replaceFileAtomic } = await load("project/atomic-file.js");
+	const { writeActiveTeam, activeTeamFile } = await load("project/paths.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-mode-"));
+	const umaskMode = 0o666 & ~process.umask();
+	try {
+		// 保权限入口（team.ts writeTextAtomic 走同一条 helper）：目标 0o600，临时文件从创建起就是 0o600。
+		const secret = join(dir, "secret.json");
+		writeFileSync(secret, "旧内容", { mode: 0o600 });
+		chmodSync(secret, 0o600);
+		const seen = [];
+		replaceFileAtomic(`${secret}.${process.pid}.tmp`, secret, (tmpPath) => {
+			seen.push(statSync(tmpPath).mode & 0o777);
+			writeFileSync(tmpPath, "敏感正文", "utf8");
+			seen.push(statSync(tmpPath).mode & 0o777);
+		});
+		assert(seen.join(",") === "384,384", `写入前/后临时文件都不得宽于 0o600，实际 ${seen.map((m) => m.toString(8)).join(",")}`);
+		assert((statSync(secret).mode & 0o777) === 0o600, `私有目标最终 mode 必须仍是 0o600，实际 ${(statSync(secret).mode & 0o777).toString(8)}`);
+		assert(readFileSync(secret, "utf8") === "敏感正文", "内容应完整写入");
+
+		// 历史兼容：已有 0400 目标在普通写入口仍应成功并原样保权限；临时文件只多出 owner 写位，
+		// 不能把 group/other 的读写位放大。
+		const readonly = join(dir, "readonly.json");
+		writeFileSync(readonly, "旧只读", { mode: 0o400 });
+		chmodSync(readonly, 0o400);
+		const readonlySeen = [];
+		replaceFileAtomic(`${readonly}.${process.pid}.tmp`, readonly, (tmpPath) => {
+			readonlySeen.push(statSync(tmpPath).mode & 0o777);
+			writeFileSync(tmpPath, "新只读", "utf8");
+		});
+		assert((readonlySeen[0] & 0o077) === 0, `写入途中临时文件不得放大 group/other 权限：${readonlySeen[0].toString(8)}`);
+		assert((statSync(readonly).mode & 0o777) === 0o400, `0400 目标最终 mode 必须原样保留，实际 ${(statSync(readonly).mode & 0o777).toString(8)}`);
+		assert(readFileSync(readonly, "utf8") === "新只读", "0400 目标内容应完整写入");
+
+		// 生产普通写入口 writeTextAtomic 也必须能覆盖 0400 文件并保权限，而不是只有裸 helper 能过。
+		const { writeTextAtomic } = await load("team/team.js");
+		const writeEntry = join(dir, "write-entry.md");
+		writeFileSync(writeEntry, "旧入口正文", { mode: 0o400 });
+		chmodSync(writeEntry, 0o400);
+		writeTextAtomic(writeEntry, "新入口正文");
+		assert((statSync(writeEntry).mode & 0o777) === 0o400, `writeTextAtomic 0400 目标 mode 必须原样保留，实际 ${(statSync(writeEntry).mode & 0o777).toString(8)}`);
+		assert(readFileSync(writeEntry, "utf8") === "新入口正文", "writeTextAtomic 0400 目标内容应完整写入");
+
+		// 新目标在「合法但去掉 owner 写位」的 umask 下也必须先写成功，再发布预期权限。
+		const noOwnerWrite = join(dir, "no-owner-write.json");
+		const savedUmask = process.umask(0o222);
+		try {
+			replaceFileAtomic(`${noOwnerWrite}.${process.pid}.tmp`, noOwnerWrite, (tmpPath) => {
+				writeFileSync(tmpPath, "无 owner 写位也能写", "utf8");
+			});
+		} finally {
+			process.umask(savedUmask);
+		}
+		assert((statSync(noOwnerWrite).mode & 0o777) === 0o444, `无 owner 写位 umask 应发布 0444，实际 ${(statSync(noOwnerWrite).mode & 0o777).toString(8)}`);
+		assert(readFileSync(noOwnerWrite, "utf8") === "无 owner 写位也能写", "内容应完整写入");
+
+		// 普通入口：目标不存在时沿用旧 umask 语义（不强行写死 0o600/0o644）。
+		const plain = join(dir, "plain.json");
+		replaceFileAtomic(`${plain}.${process.pid}.tmp`, plain, (tmpPath) => {
+			writeFileSync(tmpPath, "普通正文", "utf8");
+			seen.push(statSync(tmpPath).mode & 0o777);
+		});
+		assert(seen[2] === umaskMode, `无目标时临时文件应跟随 umask（期望 ${umaskMode.toString(8)}，实际 ${seen[2].toString(8)}）`);
+		assert((statSync(plain).mode & 0o777) === umaskMode, `无目标时最终 mode 应跟随 umask，实际 ${(statSync(plain).mode & 0o777).toString(8)}`);
+
+		// 指针入口（plain）：旧目标 mode 被沿用，至少不会因原子写被放宽。
+		writeActiveTeam(dir, "alpha");
+		chmodSync(activeTeamFile(dir), 0o600);
+		writeActiveTeam(dir, "beta");
+		assert((statSync(activeTeamFile(dir)).mode & 0o777) === 0o600, "active-team 指针写回后不得被放宽权限");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：并发前台先写好黑板时，初始化空看板不得清空已写内容", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { ensureDirs, writeBoard } = await load("team/team.js");
+	const { stewardPaths, boardFile } = await load("project/paths.js");
+	const fsDefault = (await import("node:fs")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-race-"));
+	const fresh = mkdtempSync(join(tmpdir(), "steward-board-fresh-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = boardFile(paths);
+		// 明确闸门：第二个前台先走生产写看板路径完整写入，再把第一个前台的「三态判定」钉成「缺失」，
+		// 复现「先判缺失、`wx` 随后撞 EEXIST」的竞态窗口。钉的是初始化真正依赖的 lstat 判据，
+		// 而不是 existsSync——后者已不再是创建路径上的检查。
+		writeBoard(paths, "# 另一前台写好的黑板\n");
+		const originalLstatSync = fsDefault.lstatSync;
+		let gated = 0;
+		fsDefault.lstatSync = (target, ...rest) => {
+			if (String(target) === board && gated === 0) {
+				gated += 1;
+				return undefined;
+			}
+			return originalLstatSync(target, ...rest);
+		};
+		syncBuiltinESMExports();
+		let warnings;
+		try {
+			warnings = ensureDirs(paths);
+		} finally {
+			fsDefault.lstatSync = originalLstatSync;
+			syncBuiltinESMExports();
+		}
+		assert(
+			readFileSync(board, "utf8") === "# 另一前台写好的黑板\n",
+			`并发写入的黑板内容必须原样保留：${JSON.stringify(readFileSync(board, "utf8"))}`,
+		);
+		// 后到者撞 EEXIST 属正常重复启动：不得产生告警，也不留临时文件。
+		assert(warnings.length === 0, `看板已被别人建好时不得产生告警：${JSON.stringify(warnings)}`);
+		assert(
+			!readdirSync(paths.root).some((name) => name.includes(".tmp")),
+			`独占创建失败让路时不得残留临时文件：${JSON.stringify(readdirSync(paths.root))}`,
+		);
+
+		// 已有看板 + 目录可读不可写：正常重复启动只走免写快路径，不得因「试图原子重写」冒出虚假告警。
+		chmodSync(paths.root, 0o500);
+		try {
+			assert(ensureDirs(paths).length === 0, "看板已存在且目录不可写时不得产生告警");
+		} finally {
+			chmodSync(paths.root, 0o700);
+		}
+		assert(readFileSync(board, "utf8") === "# 另一前台写好的黑板\n", "免写快路径不得改动已有看板");
+		assert(gated === 1, `空看板创建前应恰好命中一次三态判定，实际 ${gated}；看板路径 ${board}`);
+
+		// 原始初始化语义保留：全新状态目录仍建出空看板。
+		assert(ensureDirs(stewardPaths(fresh)).length === 0, "全新目录初始化不应有告警");
+		assert(existsSync(boardFile(stewardPaths(fresh))), "全新目录初始化必须建出黑板");
+		assert(readFileSync(boardFile(stewardPaths(fresh)), "utf8") === "", "全新看板内容应为空串");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(fresh, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：看板路径被目录占用时报明确路径与原因，不删除也不覆写", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-dir-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = paths.board;
+		mkdirSync(join(dir, ".pi/steward/board.md"), { recursive: true });
+		// 目录占位时 `existsSync` 判「已存在」，旧实现直接跳过创建，启动零告警、后续读写 EISDIR。
+		assert(existsSync(board), "目录占位时 existsSync 仍应为 true（旧实现因此静默跳过）");
+		const warnings = ensureDirs(paths);
+		assert(warnings.length === 1, `目录占位必须且只报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(board), `告警须带「共享黑板不可用」与真实路径：${warnings[0]}`);
+		assert(warnings[0].includes("目录"), `告警须说明是被目录占用：${warnings[0]}`);
+		assert(lstatSync(board).isDirectory(), "初始化不得删除或覆写占用路径的目录");
+		assert(readdirSync(board).length === 0, "占用目录内容不得被改动");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：看板路径是悬挂链接（POSIX）时报明确原因且不删不改链接", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-dangling-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = paths.board;
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		const missingTarget = join(dir, "no-such-board-target.md");
+		symlinkSync(missingTarget, board);
+		// POSIX 语义：悬挂链接本身存在（lstat 可见），但跟随链接的 existsSync/stat 报不存在——
+		// 旧实现在这里认为「没看板」，`wx` 撞 EEXIST 后被当作正常重复启动静默吞掉。
+		assert(lstatSync(board).isSymbolicLink(), "悬挂链接本身必须存在");
+		assert(!existsSync(board), "悬挂链接的 existsSync 应为 false（跟随目标失败）");
+		const warnings = ensureDirs(paths);
+		assert(warnings.length === 1, `悬挂链接必须且只报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(board), `告警须带路径：${warnings[0]}`);
+		assert(warnings[0].includes("悬挂") && warnings[0].includes("不存在"), `告警须说明是悬挂链接：${warnings[0]}`);
+		assert(lstatSync(board).isSymbolicLink(), "悬挂链接不得被删除或改写");
+		assert(readlinkSync(board) === missingTarget, `链接指向不得被改动：${readlinkSync(board)}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：看板是指向普通文件的有效旧链接时保持兼容（免写零告警）", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-link-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = paths.board;
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		const real = join(dir, "real-board.md");
+		writeFileSync(real, "# 旧黑板\n", "utf8");
+		symlinkSync(real, board);
+		assert(ensureDirs(paths).length === 0, "指向普通文件的有效链接属正常已有看板，不得告警");
+		assert(lstatSync(board).isSymbolicLink(), "有效链接不得被替换成普通文件");
+		assert(readFileSync(real, "utf8") === "# 旧黑板\n", "有效链接目标内容不得被改动");
+		assert(readBoard(paths) === "# 旧黑板\n", "有效链接的看板正文必须可读回");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("ensureDirs：三态判定之后坏占位才抢进来时，EEXIST 复判仍报明确原因", async () => {
+	const { load } = await import("./lib/context.mjs");
+	const { ensureDirs } = await load("team/team.js");
+	const { stewardPaths, boardFile } = await load("project/paths.js");
+	const fsDefault = (await import("node:fs")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-race-bad-"));
+	try {
+		const paths = stewardPaths(dir);
+		const board = boardFile(paths);
+		// 竞态：第一次判型看到「缺失」，随后目录占位在 `wx` 之前抢进同一路径（命中 EEXIST）。
+		const originalLstatSync = fsDefault.lstatSync;
+		let gated = 0;
+		fsDefault.lstatSync = (target, ...rest) => {
+			if (String(target) === board && gated === 0) {
+				gated += 1;
+				rmSync(board, { force: true });
+				mkdirSync(board, { recursive: true });
+				return undefined;
+			}
+			return originalLstatSync(target, ...rest);
+		};
+		syncBuiltinESMExports();
+		let warnings;
+		try {
+			warnings = ensureDirs(paths);
+		} finally {
+			fsDefault.lstatSync = originalLstatSync;
+			syncBuiltinESMExports();
+		}
+		assert(gated === 1, `竞态闸门应恰好命中一次判型，实际 ${gated}`);
+		assert(warnings.length === 1, `EEXIST 复判发现的坏占位必须报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(board) && warnings[0].includes("目录"), `告警须带路径与占用原因：${warnings[0]}`);
+		assert(lstatSync(board).isDirectory(), "复判只报不修：抢进来的目录不得被删除或覆写");
+	} finally {
+		fsDefault.lstatSync = (await import("node:fs")).default.lstatSync;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("readBoard／readDepartmentBoard：FIFO 占位在真实读入口不阻塞，初始化只告警不改占位", () => {
+	if (process.platform === "win32") {
+		skip("mkfifo 仅在 POSIX 可用");
+		return;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "steward-board-fifo-"));
+	try {
+		const paths = stewardPaths(dir);
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		rmSync(paths.board, { force: true });
+		execFileSync("mkfifo", [paths.board]);
+		assert(lstatSync(paths.board).isFIFO(), "fixture 应为 FIFO 占位");
+		mkdirSync(paths.boards, { recursive: true });
+		const deptBoard = join(paths.boards, "docs.md");
+		execFileSync("mkfifo", [deptBoard]);
+		// 真子进程 + kill timeout：旧实现 readFileSync(FIFO) 会同步阻塞到有写端出现，把整个回合挂死。
+		const probe = join(dir, "read-probe.mjs");
+		writeFileSync(
+			probe,
+			`import { readBoard, readDepartmentBoard } from ${JSON.stringify(join(buildDir, "team/team.js"))};\n` +
+				`import { stewardPaths } from ${JSON.stringify(join(buildDir, "project/paths.js"))};\n` +
+				`const paths = stewardPaths(${JSON.stringify(dir)});\n` +
+				`process.stdout.write(JSON.stringify({ board: readBoard(paths), dept: readDepartmentBoard(paths, "docs") }));\n`,
+			"utf8",
+		);
+		const child = spawnSync(process.execPath, [probe], { timeout: 5000, killSignal: "SIGKILL", encoding: "utf8" });
+		assert(
+			child.error === undefined && child.status === 0,
+			`FIFO 上读看板不得阻塞被 kill：${child.error?.message ?? `status ${child.status}`} / ${child.stderr}`,
+		);
+		const out = JSON.parse(child.stdout);
+		assert(out.board === "", `根看板被 FIFO 占用时应返回空串，实际 ${JSON.stringify(out.board)}`);
+		assert(out.dept === "", `部门看板被 FIFO 占用时应返回空串，实际 ${JSON.stringify(out.dept)}`);
+		// 初始化：只报带路径与原因（特殊文件）的降级，FIFO 占位原样保留。
+		const warnings = ensureDirs(paths);
+		assert(warnings.length === 1, `FIFO 占位必须且只报一条降级：${JSON.stringify(warnings)}`);
+		assert(warnings[0].includes("共享黑板不可用") && warnings[0].includes(paths.board) && warnings[0].includes("特殊文件"), `告警须带路径与原因：${warnings[0]}`);
+		assert(lstatSync(paths.board).isFIFO(), "初始化不得删除或改写 FIFO 占位");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

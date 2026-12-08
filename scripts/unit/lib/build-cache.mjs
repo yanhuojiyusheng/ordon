@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	cpSync,
@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { isProcessGroupAlive } from "./process-tree.mjs";
 
 export const CACHE_PREFIX = "steward-unit-cache-";
 export const CACHE_READY_MARKER = ".steward-unit-ready.json";
@@ -228,6 +229,24 @@ export function isCacheReady(cacheDir) {
 	}
 }
 
+/**
+ * 校验外部提供的构建目录真的可复用：必须是目录且含编译产物 `index.js`。
+ * 不校验 `node_modules`：链接缺失时由 `ensureNodeModulesLink` 补建，但目录本身不能是空的。
+ * 失败抛出带操作指引的错误，而不是靠后续 `symlinkSync` 撞出一个裸 ENOENT 栈。
+ */
+function assertReusableBuildDir(buildDir, source) {
+	let st;
+	try {
+		st = statSync(buildDir);
+	} catch (error) {
+		throw new Error(`${source} 指向的构建目录不可用（${error.code ?? error.message}）：${buildDir}`);
+	}
+	if (!st.isDirectory()) throw new Error(`${source} 指向的不是目录：${buildDir}`);
+	if (!existsSync(join(buildDir, "index.js"))) {
+		throw new Error(`${source} 指向的目录缺少编译产物 index.js，请先完整跑一次构建：${buildDir}`);
+	}
+}
+
 export function touchCacheDir(cacheDir) {
 	try {
 		const now = new Date();
@@ -237,12 +256,172 @@ export function touchCacheDir(cacheDir) {
 	}
 }
 
-export function compileIntoDir(targetDir, projectRoot, modulesDir) {
-	execFileSync(
-		join(modulesDir, ".bin", tscBin),
-		["--noEmit", "false", "--outDir", targetDir, "--declaration", "false", "--sourceMap", "false"],
-		{ cwd: projectRoot, stdio: "inherit" },
-	);
+/**
+ * 中断收口要收拾的两类现场：
+ * - `inflightCompile`：正在跑的编译子进程（POSIX 下 detached 建组，组长 pid 就是它的 pid）；
+ * - `inflightStage`：本次进程独占、尚未发布的临时编译目录（`owned` 显式记录归属，
+ *   不靠路径字符串猜：缓存目录自己在 `node_modules` 下的真实场景也必须清干净，
+ *   而外部 `STEWARD_UNIT_BUILD` 与共享缓存一律保留）。
+ */
+let inflightCompile;
+let inflightStage;
+
+/**
+ * 显式子进程闸门（仅测试用）：把真实编译包进一层等待进程，收到测试放行文件前一直活着，
+ * 让「编译子进程仍在跑」这一刻可被确定命中，不靠 sleep 猜窗口。
+ */
+const COMPILE_GATE_WRAPPER = [
+	'const fs = require("node:fs");',
+	'const { spawn } = require("node:child_process");',
+	'const ready = process.env.PI_UNIT_GATE_READY;',
+	'const go = process.env.PI_UNIT_GATE_GO;',
+	'const cmd = JSON.parse(process.env.PI_UNIT_GATE_CMD);',
+	"const parentPid = process.ppid;",
+	'const handshakeMs = Number(process.env.PI_UNIT_GATE_TIMEOUT_MS || 2500);',
+	"const startedAt = Date.now();",
+	'fs.writeFileSync(ready, String(process.pid), "utf8");',
+	"let spawned = null;",
+	"const timer = setInterval(() => {",
+	"\t// 闸门被弃置：父进程（单测 runner）被杀或已退出时变成孤儿进程，必须自愈退出，",
+	"\t// 并把已经拉起的编译子进程一起带走，别让对方长期驻留继续写构建目录。",
+	"\tif (process.ppid !== parentPid) {",
+	"\t\tclearInterval(timer);",
+	'\t\ttry { spawned?.kill("SIGKILL"); } catch {}',
+	"\t\tprocess.exit(0);",
+	"\t}",
+	"\t// 闸门被弃置的另一种形态：runner 还活着（被挂起或调度停滞）但握手迟迟不到，同样要自愈退出；",
+	"\t// 以非 0 退出码收场，避免空产物被当成编译成功发布。",
+	"\tif (!spawned && Date.now() - startedAt > handshakeMs) {",
+	"\t\tclearInterval(timer);",
+	'\t\tprocess.stderr.write("闸门握手超时（" + handshakeMs + "ms 内未收到 go），自适应退出\\n");',
+	"\t\tprocess.exit(2);",
+	"\t}",
+	'\tif (spawned || !fs.existsSync(go)) return;',
+	'\tspawned = spawn(cmd.bin, cmd.args, { stdio: "inherit" });',
+	'\tspawned.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));',
+	'\tspawned.on("error", () => process.exit(1));',
+	"}, 25);",
+].join("\n");
+
+/** 子进程 pid 是否真的是一个进程组的组长（负 PID 组杀的前提）；组长已退但组内还有活口时也返回 true。 */
+function groupAlive(pid) {
+	return isProcessGroupAlive(pid);
+}
+
+/**
+ * 按进程组收掉编译子进程：先确认子进程就是组长再发负 PID 信号，
+ * 避免把宿主的进程组一起打掉；组不可用时回退为收掉子进程本身，并把「未完全回收」报给调用方。
+ */
+function killProcessGroup(child) {
+	if (!child) return true;
+	if (process.platform === "win32") {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// 已退出。
+		}
+		return true;
+	}
+	const leader = groupAlive(child.pid);
+	if (leader) {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {
+			// 信号到达前组已退出。
+		}
+		return true;
+	}
+	try {
+		child.kill("SIGKILL");
+	} catch {
+		// 已退出。
+	}
+	return child.exitCode !== null || child.signalCode !== null;
+}
+
+/**
+ * 组杀之后组内成员（尤其孙进程）不会瞬时消失：退出信号与「退组」之间还有调度窗口。
+ * 这里按 25ms 退避、总时长 ≤300ms 有界轮询，等组真正散掉再判定，避免把正常回收误报成孤儿。
+ */
+async function waitForGroupGone(pid, timeoutMs = 300) {
+	if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return true;
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!groupAlive(pid)) return true;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	return !groupAlive(pid);
+}
+
+function waitForExit(child, timeoutMs = 2_000) {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve(false), timeoutMs);
+		child.once("exit", () => {
+			clearTimeout(timer);
+			resolve(true);
+		});
+	});
+}
+
+/**
+ * 中断收口：先杀编译子进程组，再清掉仅属于本次进程的临时编译目录。
+ * 返回未能确认回收的告警（调用方把它们并进中断汇总）；共享缓存与外部 `STEWARD_UNIT_BUILD`
+ * 只杀子进程、不删目录。
+ */
+export async function abortInflightBuild() {
+	const warnings = [];
+	const inflight = inflightCompile;
+	inflightCompile = undefined;
+	if (inflight) {
+		const { child } = inflight;
+		const killedByGroup = killProcessGroup(child);
+		const exited = await waitForExit(child);
+		const groupGone = process.platform === "win32" ? true : await waitForGroupGone(child.pid);
+		if (!exited || !groupGone || (!killedByGroup && process.platform !== "win32")) {
+			warnings.push(`编译子进程未能确认回收（pid=${child.pid ?? "unknown"}）：中断收口可能遗留孤儿`);
+		}
+	}
+	const stage = inflightStage;
+	inflightStage = undefined;
+	if (stage?.owned) {
+		try {
+			rmSync(stage.dir, { recursive: true, force: true });
+		} catch {
+			warnings.push(`临时编译目录未能清理：${stage.dir}`);
+		}
+	}
+	return warnings;
+}
+
+export async function compileIntoDir(targetDir, projectRoot, modulesDir) {
+	const bin = join(modulesDir, ".bin", tscBin);
+	const args = ["--noEmit", "false", "--outDir", targetDir, "--declaration", "false", "--sourceMap", "false"];
+	const gate = process.env.PI_UNIT_COMPILE_GATE;
+	// POSIX 下统一 detached 建组（子进程即组长），中断收口才能一次收掉它拉起的 tsc / 包装进程。
+	const detached = process.platform !== "win32";
+	const child = gate
+		? spawn(process.execPath, ["-e", COMPILE_GATE_WRAPPER], {
+				cwd: projectRoot,
+				stdio: "inherit",
+				detached,
+				env: {
+					...process.env,
+					PI_UNIT_GATE_READY: `${gate}.ready`,
+					PI_UNIT_GATE_GO: `${gate}.go`,
+					PI_UNIT_GATE_CMD: JSON.stringify({ bin, args }),
+				},
+			})
+		: spawn(bin, args, { cwd: projectRoot, stdio: "inherit", detached });
+	// 建组失败时 pid 不是组长，收口改走单进程信号，并在汇总里报「未完全回收」。
+	const groupLeader = detached ? groupAlive(child.pid) : true;
+	inflightCompile = { child, groupLeader };
+	const exit = await new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", (code, signal) => resolve({ code, signal }));
+	});
+	inflightCompile = undefined;
+	if (exit.code !== 0) throw new Error(`tsc 编译失败（exit ${exit.code ?? exit.signal}）`);
 	const promptsSrc = join(projectRoot, "src/prompts");
 	const promptsDst = join(targetDir, "prompts");
 	for (const name of readdirSync(promptsSrc)) {
@@ -305,7 +484,9 @@ export function pruneOldBuildCaches(cacheBaseDir, activeBuildDir, options = {}) 
 
 /**
  * 解析并准备本次单测的编译产物目录：
- * - 显式传 `--skip-build` 或 `STEWARD_UNIT_BUILD` 时沿用既有外部/跳过路径；
+ * - `STEWARD_UNIT_BUILD` 指向的既有快照只复用、不重编（目录归调用方所有，中断时也不删）；
+ * - `--skip-build` 只复用最近一次指纹命中的构建缓存，命中不了就明确报错，绝不在固定路径上
+ *   造一个空目录或悬空软链冒充“构建产物”；
  * - `--no-cache` 时走临时独占目录（调用方在退出时清理）；
  * - 默认按源码内容指纹命中或原子发布共享构建缓存，并发运行互不踩踏。
  */
@@ -322,25 +503,41 @@ export async function resolveUnitBuild(options) {
 		onBeforePublish,
 	} = options;
 
-	if (skipBuild || envBuildDir) {
-		const buildDir = envBuildDir ?? (skipBuild ? join(tmpdir(), "steward-unit") : mkdtempSync(join(tmpdir(), "steward-unit-")));
-		if (!skipBuild) {
-			compile(buildDir, root, nodeModulesDir);
-		} else {
-			ensureNodeModulesLink(buildDir, nodeModulesDir);
+	if (envBuildDir) {
+		// 外部指定的构建目录归调用方所有：只校验、不重编，中断时只杀子进程，不删这份既有快照。
+		assertReusableBuildDir(envBuildDir, "STEWARD_UNIT_BUILD");
+		ensureNodeModulesLink(envBuildDir, nodeModulesDir);
+		return { buildDir: envBuildDir, ephemeral: false, cacheHit: false };
+	}
+
+	const fingerprint = computeBuildFingerprint(root, nodeModulesDir);
+	const cacheDir = join(cacheBaseDir, `${CACHE_PREFIX}${fingerprint}`);
+	if (skipBuild) {
+		// 「跳过编译」的唯一合法语义是复用已有产物：按指纹找回上次发布的那份缓存。
+		// 以前这里落到写死的 /tmp/steward-unit，构建缓存改为内容寻址后它永远是空目录，
+		// 于是 ensureNodeModulesLink 对着不存在的目录 symlinkSync，抛出裸 ENOENT 栈。
+		if (isCacheReady(cacheDir)) {
+			touchCacheDir(cacheDir);
+			return { buildDir: cacheDir, ephemeral: false, cacheHit: true, fingerprint };
 		}
-		return { buildDir, ephemeral: false, cacheHit: false };
+		throw new Error(
+			`--skip-build 未找到可复用的构建产物（按源码指纹期望缓存 ${cacheDir}）。请先不带 --skip-build 跑一次以生成缓存，或用 STEWARD_UNIT_BUILD 指向既有构建目录`,
+		);
 	}
 
 	if (noCache) {
 		const buildDir = mkdtempSync(join(tmpdir(), "steward-unit-"));
 		await markTempDir(buildDir);
-		compile(buildDir, root, nodeModulesDir);
+		// 本次进程独占这份临时产物：中断收口可以整份删掉。
+		inflightStage = { dir: buildDir, owned: true };
+		try {
+			await compile(buildDir, root, nodeModulesDir);
+		} finally {
+			inflightStage = undefined;
+		}
 		return { buildDir, ephemeral: true, cacheHit: false };
 	}
 
-	const fingerprint = computeBuildFingerprint(root, nodeModulesDir);
-	const cacheDir = join(cacheBaseDir, `${CACHE_PREFIX}${fingerprint}`);
 	if (isCacheReady(cacheDir)) {
 		touchCacheDir(cacheDir);
 		return { buildDir: cacheDir, ephemeral: false, cacheHit: true, fingerprint };
@@ -350,7 +547,12 @@ export async function resolveUnitBuild(options) {
 	let cleanupStage = true;
 	try {
 		await markTempDir(stageDir);
-		compile(stageDir, root, nodeModulesDir);
+		inflightStage = { dir: stageDir, owned: true };
+		try {
+			await compile(stageDir, root, nodeModulesDir);
+		} finally {
+			inflightStage = undefined;
+		}
 		writeFileSync(
 			join(stageDir, CACHE_READY_MARKER),
 			`${JSON.stringify({ version: 1, fingerprint, createdAt: new Date().toISOString() })}\n`,

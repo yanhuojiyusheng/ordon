@@ -450,7 +450,6 @@ function drawBusLine(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): 
 
 /**
  * 总线右端的标签位：
- * - 空格连线打开时显示图例（档位、条数、线型含义；没有关系时直说「暂无」）；
  * - 有消息在飞时显示最新一条的「发送方 → 接收方 · 类型」，颜色与箭头一致；
  * - 其余时候显示「消息总线」。
  */
@@ -601,7 +600,7 @@ function drawMemberCard(
 	allDeptNames: readonly string[],
 	glowingIds: ReadonlySet<string>,
 	flashingIds: ReadonlySet<string>,
-	/** 空格关系连线打开时，与任何连线无关的卡片调暗，让相关的人一眼凸显。 */
+	/** 无关键卡片调暗（主视图恒传 false，保留布局接口）。 */
 	dimmed = false,
 ): void {
 	const tr = snapshot.transitions[member.name];
@@ -1648,7 +1647,7 @@ function drawBottomBar(
 	canvas.setCell(w - 1, y, palette.ascii ? "+" : "╯", borderStyle);
 
 	// [按键, 说明, 优先级]：0 为必留项（当前页的关闭 / 返回键），数字越大越先整项让位。
-	// 让位顺序固定：`Esc`（恒留）→ `h 帮助` → `空格 连线` → `k 任务` → 其余附加提示。
+	// 让位顺序固定：`Esc`（恒留）→ `h 帮助` → `k 任务` → 其余附加提示。
 	// 每个词组都是「键 + 空格 + 完整说明」整体入座或整体让位，任何宽度下都不切半截。
 	// 详情页（成员详情 / 任务详情）的 `q` 与 `Esc` 一样只是返回上一层，故并进必留项，
 	// 省下的宽度留给下面真正可能需要让位的提示。
@@ -1793,7 +1792,11 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		undefined,
 		...legend.map(([key, text]): [string, string, CellStyle] => [key, text, palette.style("success", { bold: true })]),
 	];
-	for (let i = 0; i < Math.min(lines.length, boxH - 2); i++) {
+	// 矮终端放不下全部快捷键时，最后一行要明说还有多少行没显示：默默截断会让人以为已经看全。
+	const innerRows = boxH - 2;
+	const overflow = lines.length - innerRows;
+	const visible = overflow > 0 ? innerRows - 1 : innerRows;
+	for (let i = 0; i < Math.min(lines.length, visible); i++) {
 		const line = lines[i];
 		if (!line) continue;
 		const [key, text, keyStyle] = line;
@@ -1803,6 +1806,10 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		if (remainW > 0) {
 			canvas.drawText(textStart, y + 1 + i, text, palette.style("text"), remainW, true, palette.ascii);
 		}
+	}
+	if (overflow > 0) {
+		const hidden = lines.length - visible;
+		canvas.drawText(x + 2, y + boxH - 2, `… 还有 ${hidden} 行放不下`, palette.style("muted"), innerW, true, palette.ascii);
 	}
 }
 

@@ -5,6 +5,7 @@ import {
 	readFileSync,
 	chmodSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import {
@@ -28,6 +29,7 @@ import {
 	skip,
 	stewardPaths,
 } from "./lib/context.mjs";
+import { isProcessAlive, isProcessGroupAlive } from "./lib/process-tree.mjs";
 
 // ---------------------------------------------------------------- M7：批量解雇零副作用
 await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 报错）", async () => {
@@ -67,6 +69,96 @@ await check("M7：fire 目标重复时零副作用（不去重就只删一个 + 
 	assert(loadTeam(paths).members["w2"] !== undefined, "预检失败时 w2 必须还在");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
+});
+
+// ───────────────────────── fire：未知开关必须当场拒绝 ─────────────────────────
+// 旧码 `rest.filter((r) => !r.startsWith("--"))` 把任何开关静默吃掉：`fire --force w1`
+// 会当成普通暂离直接执行，用户以为「强制离职」已经生效——最坏的是丢人丢得莫名其妙。
+await check("M7c：/steward fire 未知开关当场拒绝且零副作用", async () => {
+	const notes = [];
+	const fired = [];
+	const deps = {
+		runtime: {
+			fire: async (names) => {
+				fired.push(names);
+				return { ok: true, message: "fired" };
+			},
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, ui: { notify: (text, level) => notes.push({ text, level }) } },
+	};
+	await runStewardCommand("fire --force w1", deps);
+	assert(fired.length === 0, `未知开关必须在调 runtime.fire 之前拦下，实际调用了 ${JSON.stringify(fired)}`);
+	assert(
+		notes.length === 1 && notes[0].level === "warning" && notes[0].text.includes("--force") && notes[0].text.includes("用法"),
+		`应提示不支持该开关并给出用法：${JSON.stringify(notes)}`,
+	);
+	// 正常路径不受影响：多目标照旧整批交给 runtime。
+	await runStewardCommand("fire w1 w2", deps);
+	assert(fired.length === 1 && fired[0].length === 2 && fired[0][0] === "w1" && fired[0][1] === "w2", `正常 fire 应原样传两个目标：${JSON.stringify(fired)}`);
+});
+
+// ───────────────────────── fire 失败回执的错误标记 ─────────────────────────
+// 旧码 `fire({ names: ["不存在"] })` 只回 `details.ok=false`，工具层没有 isError：
+// 模型与界面会把这次失败回执当成成功回执。这里直接钉工具入口（含成功态回归）。
+await check("M7b：fire 失败回执带 isError，成功态不带", async () => {
+	const { createFireTool } = await load("tools/boss/fire.js");
+	let seen;
+	const tool = createFireTool(() => ({
+		async fire(names) {
+			seen = names;
+			return names.includes("nobody")
+				? { ok: false, message: "unknown member: nobody" }
+				: { ok: true, message: "已暂离 w1" };
+		},
+	}));
+	const failed = await tool.execute("fire-fail", { names: ["nobody"] }, undefined, undefined, {});
+	assert(seen.join() === "nobody", `fire 应把 names 原样交给 runtime，实际 ${seen}`);
+	assert(failed.details.ok === false, "失败回执 details.ok 应为 false");
+	assert(failed.isError === true, `失败回执必须带 isError（旧码为 ${failed.isError}）`);
+	assert(failed.content[0].text === "unknown member: nobody", "失败文案不变");
+	const okRes = await tool.execute("fire-ok", { names: ["w1"] }, undefined, undefined, {});
+	assert(okRes.details.ok === true, "成功回执 details.ok 应为 true");
+	assert(!okRes.isError, `成功回执不应带 isError，实际 ${okRes.isError}`);
+	assert(okRes.content[0].text === "已暂离 w1", "成功文案不变");
+});
+
+// ───────────────────────── get_task 未命中的错误标记 ─────────────────────────
+// 旧码传不存在/他人 taskId 只回「找不到任务：…」/「找不到你可以查看的未结单任务：…」，没有 isError：
+// 模型会把失败当成功。两侧只读入口都必须在未命中时标失败态，命中与列表态保持成功。
+await check("M7c：get_task 未命中带 isError，命中与列表态不带", async () => {
+	const { createGetTaskTool } = await load("tools/boss/get-task.js");
+	const { createMemberGetTaskTool } = await load("tools/member/get-task.js");
+	// 前缀取生产端导出的同一常量，文案漂移时用例与工具同步失效，而不是静默漏判。
+	const { TASK_NOT_FOUND_PREFIX } = await load("workflow/runtime-tasks.js");
+	const { MEMBER_TASK_NOT_FOUND_PREFIX } = await load("rack/member-tasks.js");
+	const bossMiss = `${TASK_NOT_FOUND_PREFIX}t-missing`;
+	const memberMiss = `${MEMBER_TASK_NOT_FOUND_PREFIX}t-missing`;
+	const boss = createGetTaskTool(() => ({
+		getTaskText: (options = {}) =>
+			options.taskId === "t-live" ? "[TASK t-live]\n状态：active" : bossMiss,
+	}));
+	const member = createMemberGetTaskTool((taskId) =>
+		taskId === undefined
+			? "[MY TASKS]\n暂时无未结单任务。"
+			: taskId === "t-live"
+				? "[TASK t-live]\n状态：queued"
+				: memberMiss,
+	);
+	const bossMissing = await boss.execute("boss-miss", { taskId: "t-missing" }, undefined, undefined, {});
+	assert(bossMissing.isError === true, `boss 未命中必须带 isError（旧码为 ${bossMissing.isError}）`);
+	assert(bossMissing.details.ok === false, "boss 未命中 details.ok 应为 false");
+	assert(bossMissing.content[0].text === bossMiss, "boss 失败文案不变");
+	const bossHit = await boss.execute("boss-hit", { taskId: "t-live" }, undefined, undefined, {});
+	assert(!bossHit.isError && bossHit.details.ok === true, `boss 命中应为成功，实际 isError=${bossHit.isError}`);
+	const memberMissing = await member.execute("member-miss", { taskId: "t-missing" });
+	assert(memberMissing.isError === true, `成员未命中必须带 isError（旧码为 ${memberMissing.isError}）`);
+	assert(memberMissing.details.ok === false, "成员未命中 details.ok 应为 false");
+	assert(memberMissing.content[0].text === memberMiss, "成员失败文案不变");
+	const memberHit = await member.execute("member-hit", { taskId: "t-live" });
+	assert(!memberHit.isError && memberHit.details.ok === true, `成员命中应为成功，实际 isError=${memberHit.isError}`);
+	const memberList = await member.execute("member-list", {});
+	assert(!memberList.isError, `不传 taskId 的列表态不应带 isError，实际 ${memberList.isError}`);
 });
 
 // ───────────────────────── M12：/steward 的子命令参数 ─────────────────────────
@@ -403,6 +495,107 @@ await check("/steward worktree prune 安全清理汇总 + R-01 clear --force 失
 	}
 });
 
+await check("/steward worktree drop 的 --force 前置或后置解析成同一任务，批量与无编号路径保持", async () => {
+	const makeDeps = () => {
+		const dropped = [];
+		const discardedAll = [];
+		const confirms = [];
+		const notes = [];
+		const deps = {
+			runtime: {
+				members: () => [],
+				lines: () => [],
+				costReport: () => [],
+				focus: undefined,
+				focusOn: () => ({ ok: true, who: "boss" }),
+				config: { bossDelivery: "auto" },
+				paths: stewardPaths(root),
+				blockedByDraft: () => undefined,
+				getTaskText: () => "当前没有活跃的执行计划。",
+				setTask: () => {},
+				hire: async () => ({ ok: true, message: "" }),
+				fire: async () => ({ ok: true, message: "" }),
+				worktreeList: () => [{ taskId: "t-batch", branch: "steward/t-batch", base: "main", path: "/tmp/t-batch" }],
+				inspectWorktree: () => ({ ok: false, message: "" }),
+				mergeWorktree: () => ({ ok: false, message: "" }),
+				discardWorktree: (taskId, opts) => {
+					dropped.push({ taskId, opts });
+					return { ok: true, message: `已丢弃 ${taskId}` };
+				},
+				discardAllWorktrees: () => {
+					discardedAll.push(true);
+					return { ok: true, dropped: 1, droppedIds: ["t-batch"], failed: [], message: "已批量丢弃" };
+				},
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: {
+				cwd: root,
+				ui: {
+					notify: (text, level) => notes.push({ text, level }),
+					confirm: async (title, body) => {
+						confirms.push({ title, body });
+						return true;
+					},
+				},
+			},
+			currentTeam: () => "default",
+			setTask: () => {},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		};
+		return { deps, dropped, discardedAll, confirms, notes };
+	};
+
+	for (const c of [
+		{ cmd: "worktree drop --force t-synth1", id: "t-synth1", force: true },
+		{ cmd: "worktree drop t-synth2 --force", id: "t-synth2", force: true },
+		{ cmd: "worktree drop t-synth3", id: "t-synth3", force: false },
+	]) {
+		const { deps, dropped, confirms } = makeDeps();
+		await runStewardCommand(c.cmd, deps);
+		assert(
+			dropped.length === 1 && dropped[0].taskId === c.id && dropped[0].opts.force === c.force,
+			`${c.cmd} 应只丢弃任务 ${c.id}（force=${c.force}）：${JSON.stringify(dropped)}`,
+		);
+		assert(confirms.length === 1 && confirms[0].body.includes(c.id), `${c.cmd} 确认文案应指向真实任务编号：${JSON.stringify(confirms)}`);
+	}
+
+	// 破坏性命令只接受一个目标：多目标、未知开关、--all 混目标都必须零副作用并回用法。
+	for (const cmd of [
+		"worktree drop t-synth4 t-synth5",
+		"worktree drop --force t-synth4 t-synth5",
+		"worktree drop t-synth4 --bogus",
+		"worktree drop --bogus t-synth4",
+		"worktree drop --all t-synth4",
+		"worktree drop t-synth4 --all",
+	]) {
+		const invalid = makeDeps();
+		await runStewardCommand(cmd, invalid.deps);
+		assert(
+			invalid.dropped.length === 0 && invalid.discardedAll.length === 0 && invalid.confirms.length === 0,
+			`${cmd} 不得产生任何丢弃/确认动作：${JSON.stringify({ dropped: invalid.dropped, all: invalid.discardedAll, confirms: invalid.confirms })}`,
+		);
+		assert(invalid.notes.some((n) => n.text.includes("用法")), `${cmd} 应明确回用法：${JSON.stringify(invalid.notes)}`);
+	}
+
+	// 批量入口保持：drop --all 与旧别名 drop all 都走全量确认与批量丢弃，不误入单任务分支。
+	for (const cmd of ["worktree drop --all", "worktree drop all"]) {
+		const batch = makeDeps();
+		await runStewardCommand(cmd, batch.deps);
+		assert(batch.dropped.length === 0 && batch.discardedAll.length === 1, `${cmd} 应走批量丢弃：${JSON.stringify({ dropped: batch.dropped, all: batch.discardedAll })}`);
+		assert(batch.confirms.length === 1 && batch.confirms[0].body.includes("全部"), `${cmd} 应保留批量确认门槛：${JSON.stringify(batch.confirms)}`);
+	}
+
+	// 无编号：不确认、不丢弃，只回用法。
+	const missing = makeDeps();
+	await runStewardCommand("worktree drop --force", missing.deps);
+	assert(
+		missing.dropped.length === 0 && missing.discardedAll.length === 0 && missing.confirms.length === 0,
+		`无编号的 drop 不得产生任何丢弃动作：${JSON.stringify({ dropped: missing.dropped, all: missing.discardedAll, confirms: missing.confirms })}`,
+	);
+	assert(missing.notes.some((n) => n.text.includes("用法")), `无编号的 drop 应回用法：${JSON.stringify(missing.notes)}`);
+});
+
 await check("unit runner：支持按功能域筛选并准确对账条数，未知域直接失败", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { buildDir } = await import("./lib/context.mjs");
@@ -564,6 +757,61 @@ await check("专属命令帮助：/steward -h 与全部子命令 -h/--help 输�
 	}
 });
 
+await check("view：打开失败必须有可见回执（有通知能力走 notify、无 UI 走 stderr），成功不多提示", async () => {
+	const notes = [];
+	const base = {
+		runtime: { members: () => [] },
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		resetAll() {},
+		reviewPendingHire: async () => {},
+	};
+	const runView = async (hasUI, openView) => {
+		notes.length = 0;
+		await runStewardCommand("view", {
+			...base,
+			ctx: { cwd: tmpdir(), hasUI, ui: { notify: (text, level) => notes.push({ text, level }), confirm: async () => true } },
+			openView,
+		});
+		return notes;
+	};
+
+	const okNotes = await runView(true, () => true);
+	assert(okNotes.length === 0, `成功打开视图不应有任何额外提示：${JSON.stringify(okNotes)}`);
+
+	const rpcNotes = await runView(true, () => false);
+	assert(
+		rpcNotes.length === 1 && rpcNotes[0].level === "warning" && rpcNotes[0].text.includes("可视化视图需要交互终端"),
+		`有通知能力但宿主拒绝打开时，命令必须给出 warning 回执：${JSON.stringify(rpcNotes)}`,
+	);
+
+	const stderr = [];
+	const originalWrite = process.stderr.write;
+	process.stderr.write = (chunk) => {
+		stderr.push(String(chunk));
+		return true;
+	};
+	try {
+		const noUiNotes = await runView(false, () => false);
+		assert(noUiNotes.length === 1, `无 UI 时 notify 仍应被调用一次（真实宿主为 no-op）：${JSON.stringify(noUiNotes)}`);
+	} finally {
+		process.stderr.write = originalWrite;
+	}
+	assert(stderr.join("").includes("可视化视图需要交互终端"), `print/无 UI 模式下必须把失败写到 stderr：${JSON.stringify(stderr)}`);
+
+	// plan 的原有提示边界：视图拒绝时保留一条 warning + 文本回退（共 2 条，不重复）。
+	notes.length = 0;
+	await runStewardCommand("plan", {
+		...base,
+		runtime: { ...base.runtime, getTaskText: () => "任务计划正文" },
+		ctx: { cwd: tmpdir(), hasUI: true, ui: { notify: (text, level) => notes.push({ text, level }), confirm: async () => true } },
+		openView: () => false,
+	});
+	assert(
+		notes.length === 2 && notes[0].level === "warning" && notes[0].text.includes("可视化视图需要交互终端") && notes[1].level === "info" && notes[1].text.includes("任务计划正文"),
+		`plan 打开失败应保留一条 warning 并回退计划正文：${JSON.stringify(notes)}`,
+	);
+});
+
 // 复现「模块加载吃掉 5s+ 仍须通过」：`STEWARD_UNIT_TEST_CHILD_START_DELAY_MS=6500 node scripts/unit.mjs subcommands`。
 // 复现「无子进程枚举能力的平台（win32）」：`STEWARD_UNIT_TEST_CHILD_ENUM=none node scripts/unit.mjs subcommands`。
 // 复现「调度慢」：`STEWARD_UNIT_TEST_CHILD_FN_DELAY_MS=2000 node scripts/unit.mjs subcommands`
@@ -697,6 +945,75 @@ console.log("不应继续执行到后续用例");
 					process.kill(sleeperPid, "SIGKILL");
 				} catch {}
 			}
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// 旧实现只枚举 ppid === 本进程的直接子进程：夹具用 `sh -c "… &"` 再派生一层时，中间层被
+// SIGKILL 后孙进程被 init 收养，之后再也没有 pid 可杀，跑完单测仍驻留。这条用例把孙进程
+// pid 落盘，等 runner 超时退出后按有界轮询确认它真的被收掉。
+await check("unit runner：单条 check 超时也会收掉 sh 后台拉起的孙进程", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 无 /proc、ps 父子枚举与 POSIX 后台作业语义，收树按 POSIX 校验");
+		return;
+	}
+	const { spawnSync } = await import("node:child_process");
+	const { pathToFileURL } = await import("node:url");
+	const { buildDir, childEnumMode } = await import("./lib/context.mjs");
+	if (childEnumMode() === "none") {
+		skip("无子进程枚举能力时收树路径不启用，孙进程无从定位");
+		return;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-grandchild-"));
+	const pidFile = join(dir, "grandchild.pid");
+	const contextUrl = pathToFileURL(join(root, "scripts/unit/lib/context.mjs")).href;
+	const script = `
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const { check: runCheck } = await import(${JSON.stringify(contextUrl)});
+await runCheck("模拟后台孙进程死锁", async () => {
+	// 孙进程（sleep）的父进程是 sh，不是 runner：只有按父子关系图收整棵树才够得着它。
+	spawn("sh", ["-c", \`sleep 60 & echo $! > ${"$"}{${JSON.stringify(pidFile)}}; wait\`], { stdio: "inherit" });
+	while (true) await new Promise((resolve) => setTimeout(resolve, 20));
+}, { timeoutMs: ${WATCHDOG_TIMEOUT_MS} });
+`;
+	let text = "";
+	try {
+		const env = { ...process.env, STEWARD_UNIT_BUILD: buildDir };
+		delete env.PI_UNIT_VERBOSE;
+		delete env.PI_UNIT_CHECK_TIMEOUT_MS;
+		const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		text = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+		assert(res.status === 1 && !res.error, `超时应以退出码 1 结束：status=${res.status} err=${res.error?.message} out=${text}`);
+		assert(text.includes("因单条用例超时提前终止"), `必须走超时收口路径：${text}`);
+		assert(await waitForFile(pidFile, 5_000), `孙进程 pid 未落盘，无法验证回收：${text}`);
+		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert(Number.isInteger(grandchildPid) && grandchildPid > 0, `pid 文件应为正整数，实际 ${JSON.stringify(readFileSync(pidFile, "utf8"))}`);
+		const goneOrZombie = () => {
+			if (!pidAlive(grandchildPid)) return true;
+			try {
+				const stat = readFileSync(`/proc/${grandchildPid}/stat`, "utf8");
+				const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+				return state === "Z" || state === "X";
+			} catch {
+				return true;
+			}
+		};
+		const deadline = Date.now() + 5_000;
+		while (!goneOrZombie() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert(goneOrZombie(), `超时收口应连孙进程(${grandchildPid})一起收掉，不得留孤儿`);
+	} finally {
+		try {
+			const pid = Number(readFileSync(pidFile, "utf8").trim());
+			if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+		} catch {
+			// 已经收掉或未写出 pid 文件。
 		}
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -1349,6 +1666,727 @@ await check("unit runner：已启动但未完成的用例不会被算成全量�
 	}
 });
 
+await check("unit runner：异常/中断路径准确汇总已结算计数，区分完整/已开始未结束/未开始，正常路径不重复", async () => {
+	const { rmSync, mkdtempSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join: joinPath } = await import("node:path");
+	const { buildDir } = await import("./lib/context.mjs");
+	const header = 'import { check, skip } from "./lib/context.mjs";\n';
+	const passFixture = `${header}${fixtureCheck("夹具：崩溃前通过", "\t// 正常结算")}`;
+	const crashFixture = 'throw new Error("夹具：域内异常（顶层）");\n';
+	// 域内先结算 PASS×2 + SKIP×1 再抛错：这些计数必须进异常汇总（旧码只累计已完成域，全丢）。
+	const partialCrashFixture = `${header}${fixtureCheck("夹具：崩溃前通过1", "\t// 正常结算")}\n${fixtureCheck("夹具：崩溃前通过2", "\t// 正常结算")}\n${fixtureCheck("夹具：崩溃前跳过", '\tskip("夹具：跳过");')}\nthrow new Error("夹具：结算后域内异常");\n`;
+	// 信号夹具：结算 1 条 PASS 后落里程碑文件再长睡。里程碑落在磁盘上，串行/并行池外都能观测，
+	// 不依赖被协调器缓冲的子进程 stdout 决定 SIGINT 时机。
+	const signalFixture = (marker) => `import { check } from "./lib/context.mjs";\nimport { writeFileSync } from "node:fs";\nimport { join } from "node:path";\n${fixtureCheck(`夹具：${marker} 通过`, "\t// 正常结算")}\nwriteFileSync(join(process.env.FIXTURE_MILESTONE_DIR, "${marker}"), "ok");\nawait new Promise((resolve) => setTimeout(resolve, 5000));\n`;
+	// 并发异常夹具：先结算 PASS×2 + SKIP×1，等另一个域落里程碑（证明它已有 1 条 PASS 且在跑）再顶层抛错。
+	const abortFixture = `import { check, skip } from "./lib/context.mjs";\nimport { existsSync } from "node:fs";\nimport { join } from "node:path";\n${fixtureCheck("夹具：并发异常前通过1", "\t// 正常结算")}\n${fixtureCheck("夹具：并发异常前通过2", "\t// 正常结算")}\n${fixtureCheck("夹具：并发异常前跳过", '\tskip("夹具：跳过");')}\nwhile (!existsSync(join(process.env.FIXTURE_MILESTONE_DIR, "A"))) await new Promise((resolve) => setTimeout(resolve, 10));\nthrow new Error("夹具：并发域内异常（顶层）");\n`;
+	const box = await buildUnsettledSandbox({
+		"fault.mjs": passFixture,
+		"zz-crash.mjs": crashFixture,
+		"zz-partial.mjs": partialCrashFixture,
+		"zz-abort.mjs": abortFixture,
+		"zz-slow-a.mjs": signalFixture("A"),
+		"zz-slow-b.mjs": signalFixture("B"),
+	});
+	const milestoneDir = mkdtempSync(joinPath(tmpdir(), "steward-unit-milestone-"));
+	// 并发异常夹具需要独立里程碑，否则 A 标记会提前满足后续 SIGINT 用例，把信号打在启动前。
+	const abortMilestoneDir = mkdtempSync(joinPath(tmpdir(), "steward-unit-abort-milestone-"));
+	try {
+		// 串行域顶层抛错（该域未结算过用例）：已跑完 1、开始未结束 1、未跑 0。
+		const serial = await runUnsettledCli(box.proj, ["--serial", "fault", "zz-crash"], buildDir);
+		assert(serial.status === 1, `域内异常应以 1 退出：${serial.out}`);
+		assert(serial.out.includes("FAIL  测试运行域异常"), `异常收口应点名域异常：${serial.out}`);
+		assert(
+			serial.out.includes("已跑完 1 个域（fault.mjs）") && serial.out.includes("开始未结束 1 个域（zz-crash.mjs）") && serial.out.includes("未跑 0 个域"),
+			`应区分完整结束/已开始未结束/未开始：${serial.out}`,
+		);
+		assert(serial.out.includes("unit: 中断"), `应打印中断状态：${serial.out}`);
+		assert(serial.out.split("unit: 中断").length - 1 === 1, `正常/异常汇总不得重复：${serial.out}`);
+
+		// 串行：抛错域内已结算的 PASS/SKIP 必须计上（旧码这里是 已通过 1 / 跳过 0）。
+		const serialPartial = await runUnsettledCli(box.proj, ["--serial", "fault", "zz-partial"], buildDir);
+		assert(serialPartial.status === 1, `串行域内异常应以 1 退出：${serialPartial.out}`);
+		assert(serialPartial.out.includes("开始未结束 1 个域（zz-partial.mjs）"), `应把抛错域归为已开始未结束：${serialPartial.out}`);
+		assert(
+			serialPartial.out.includes("已通过 3，失败 0，跳过 1，未跑 0 个域"),
+			`串行异常要计上域内已结算的 PASS/SKIP：${serialPartial.out}`,
+		);
+		assert(serialPartial.out.split("unit: 中断").length - 1 === 1, `串行异常汇总不得重复：${serialPartial.out}`);
+
+		// 并行池 worker 异常退出：另一域已在跑且有结算时，先取快照再清进程；抛出域的原始堆栈必须可见。
+		process.env.FIXTURE_MILESTONE_DIR = abortMilestoneDir;
+		const parallel = await runUnsettledCli(box.proj, ["-j", "2", "zz-abort", "zz-slow-a"], buildDir);
+		delete process.env.FIXTURE_MILESTONE_DIR;
+		assert(parallel.status === 1, `worker 异常应以 1 退出：${parallel.out}`);
+		assert(
+			parallel.out.includes("已通过 3，失败 0，跳过 1，未跑 0 个域"),
+			`worker 异常要计上两域已结算的 PASS/SKIP（快照 2+1+1）：${parallel.out}`,
+		);
+		assert(
+			parallel.out.includes("开始未结束 2 个域（zz-abort.mjs、zz-slow-a.mjs）"),
+			`并发的两个域都应归为已开始未结束：${parallel.out}`,
+		);
+		assert(parallel.out.includes("夹具：并发域内异常（顶层）"), `不能丢抛出域的原始顶层堆栈：${parallel.out}`);
+		assert(parallel.out.includes("unit: 中断"), `worker abort 应汇总中断：${parallel.out}`);
+		assert(parallel.out.split("unit: 中断").length - 1 === 1, `worker abort 汇总不得重复：${parallel.out}`);
+
+		// 信号中断必须保留 SIGINT 的 130 退出码，且串行/并行都要保留信号到达前已结算的 PASS。
+		if (process.platform !== "win32") {
+			const serialSignal = await runSignalCli(box.proj, ["--serial", "zz-slow-a"], buildDir, milestoneDir, ["A"]);
+			assert(serialSignal.code === 130, `SIGINT 应以 130 退出：code=${serialSignal.code} signal=${serialSignal.signal} out=${serialSignal.out}`);
+			assert(serialSignal.out.includes("unit: 中断（收到 SIGINT）"), `SIGINT 应打印中断汇总：${serialSignal.out}`);
+			assert(
+				serialSignal.out.includes("开始未结束 1 个域（zz-slow-a.mjs）") && serialSignal.out.includes("已通过 1，失败 0，跳过 0，未跑 0 个域"),
+				`串行中断要计上信号前已结算的 PASS：${serialSignal.out}`,
+			);
+			assert(serialSignal.out.split("unit: 中断").length - 1 === 1, `SIGINT 汇总不得重复：${serialSignal.out}`);
+
+			const parallelSignal = await runSignalCli(box.proj, ["-j", "2", "zz-slow-a", "zz-slow-b"], buildDir, milestoneDir, ["A", "B"]);
+			assert(parallelSignal.code === 130, `并行池 SIGINT 应以 130 退出：code=${parallelSignal.code} signal=${parallelSignal.signal} out=${parallelSignal.out}`);
+			assert(parallelSignal.out.includes("unit: 中断（收到 SIGINT）"), `并行池 SIGINT 应打印中断汇总：${parallelSignal.out}`);
+			assert(
+				parallelSignal.out.includes("已通过 2，失败 0，跳过 0，未跑 0 个域") && parallelSignal.out.includes("开始未结束 2 个域"),
+				`并行池中断要按 worker 快照计上两域各 1 条 PASS：${parallelSignal.out}`,
+			);
+			assert(parallelSignal.out.split("unit: 中断").length - 1 === 1, `并行池 SIGINT 汇总不得重复：${parallelSignal.out}`);
+		}
+	} finally {
+		rmSync(box.sandbox, { recursive: true, force: true });
+		rmSync(milestoneDir, { recursive: true, force: true });
+		rmSync(abortMilestoneDir, { recursive: true, force: true });
+	}
+});
+
+// worker 池里的用例自己 spawn 的子进程，父进程是 worker 而不是 runner。旧 `killAllWorkers`
+// 只 SIGKILL worker：孙进程立刻被 init 收养，既没人认领也没 pid 可杀，还继承着 worker 的
+// stdout/stderr 管道。信号收口必须先按父子关系图收掉 worker 的后代，再杀 worker 本身。
+await check("unit runner：中断收口连 worker 里派生的孙进程一起收掉", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 无 /proc、ps 父子枚举，按 POSIX 校验");
+		return;
+	}
+	const { readFileSync, rmSync, mkdtempSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join: joinPath } = await import("node:path");
+	const { buildDir, childEnumMode } = await import("./lib/context.mjs");
+	if (childEnumMode() === "none") {
+		skip("无子进程枚举能力时收树路径不启用");
+		return;
+	}
+	const spawnFixture = `import { spawn } from "node:child_process";\nimport { writeFileSync } from "node:fs";\nimport { join } from "node:path";\nimport { check } from "./lib/context.mjs";\nawait check("夹具：worker 内派生孙进程", async () => {\n\tconst child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });\n\twriteFileSync(join(process.env.FIXTURE_MILESTONE_DIR, "spawn.pid"), String(child.pid));\n\tawait new Promise((resolve) => setTimeout(resolve, 5000));\n});\n`;
+	const quickFixture = `import { check } from "./lib/context.mjs";\nawait check("夹具：陪跑的快速域", async () => {});\n`;
+	const box = await buildUnsettledSandbox({ "zz-spawn.mjs": spawnFixture, "zz-quick.mjs": quickFixture });
+	const milestoneDir = mkdtempSync(joinPath(tmpdir(), "steward-unit-spawn-milestone-"));
+	let grandchildPid = 0;
+	try {
+		const res = await runSignalCli(box.proj, ["-j", "2", "zz-spawn", "zz-quick"], buildDir, milestoneDir, ["spawn.pid"]);
+		assert(res.code === 130, `并行池 SIGINT 应以 130 退出：code=${res.code} signal=${res.signal} out=${res.out}`);
+		assert(res.out.includes("unit: 中断（收到 SIGINT）"), `应打印中断汇总：${res.out}`);
+		grandchildPid = Number(readFileSync(joinPath(milestoneDir, "spawn.pid"), "utf8").trim());
+		assert(Number.isInteger(grandchildPid) && grandchildPid > 0, `孙进程 pid 应为正整数：${grandchildPid}`);
+		const goneOrZombie = () => {
+			if (!pidAlive(grandchildPid)) return true;
+			try {
+				const stat = readFileSync(`/proc/${grandchildPid}/stat`, "utf8");
+				const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+				return state === "Z" || state === "X";
+			} catch {
+				return true;
+			}
+		};
+		const deadline = Date.now() + 5_000;
+		while (!goneOrZombie() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert(goneOrZombie(), `中断收口应连 worker 派生的孙进程(${grandchildPid})一起收掉`);
+	} finally {
+		if (grandchildPid > 0) {
+			try {
+				process.kill(grandchildPid, "SIGKILL");
+			} catch {
+				// 已经收掉。
+			}
+		}
+		rmSync(box.sandbox, { recursive: true, force: true });
+		rmSync(milestoneDir, { recursive: true, force: true });
+	}
+});
+
+async function runSignalCli(proj, args, buildDir, milestoneDir, markers) {
+	const { spawn } = await import("node:child_process");
+	const { existsSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const child = spawn(process.execPath, [join(proj, "scripts", "unit.mjs"), "--skip-build", ...args], {
+		cwd: proj,
+		env: {
+			...process.env,
+			STEWARD_UNIT_BUILD: buildDir,
+			PI_UNIT_VERBOSE: "",
+			FIXTURE_MILESTONE_DIR: milestoneDir,
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => { out += chunk; });
+	child.stderr.on("data", (chunk) => { out += chunk; });
+	// 里程碑文件全部出现后才发 SIGINT，避免负载抖动下把信号打在用例结算之前。
+	const deadline = Date.now() + 10_000;
+	const poll = setInterval(() => {
+		if (markers.every((marker) => existsSync(join(milestoneDir, marker)) || Date.now() >= deadline)) {
+			clearInterval(poll);
+			child.kill("SIGINT");
+		}
+	}, 20);
+	const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+	return await new Promise((resolve) => {
+		child.on("close", (code, signal) => {
+			clearInterval(poll);
+			clearTimeout(killer);
+			resolve({ code, signal, out });
+		});
+		child.on("error", (error) => {
+			clearInterval(poll);
+			clearTimeout(killer);
+			resolve({ code: null, signal: null, out: `${out}${error.message}` });
+		});
+	});
+}
+
+function groupAlive(pid) {
+	return isProcessGroupAlive(pid);
+}
+
+async function runColdBuildInterrupt(signal, code, options = {}) {
+	const { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } = await import("node:fs");
+	const { spawn } = await import("node:child_process");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { root } = await import("./lib/context.mjs");
+	const cacheBase = options.cacheBase ?? mkdtempSync(join(tmpdir(), "steward-unit-cold-"));
+	const gate = join(cacheBase, "gate");
+	const readyFile = `${gate}.ready`;
+	const domain = options.domain ?? "plan-draft";
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), domain], {
+		cwd: root,
+		env: {
+			...process.env,
+			STEWARD_UNIT_BUILD: "",
+			PI_UNIT_CACHE_DIR: cacheBase,
+			PI_UNIT_COMPILE_GATE: gate,
+			PI_UNIT_VERBOSE: "",
+			// 夹具自己的就绪/信号预算是 15s+20s，远大于包装进程默认 2.5s 的握手超时：
+			// 机器一抖，父端还停在「ready 之后、信号之前」，包装进程就先握手超时自愈退出，
+			// 于是把「构建期中断」测成「构建失败」，误报成夹具竞态。这里把该夹具的握手预算
+			// 显式抬到全夹具预算之上（生产默认值 2500ms 不变，自清理语义仍由专门用例守着）。
+			PI_UNIT_GATE_TIMEOUT_MS: "60000",
+			...(options.env ?? {}),
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => {
+		out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		out += chunk;
+	});
+	// 先监听退出，等待就绪期间提前退出也能拿到完整输出。
+	const settled = new Promise((resolve) => {
+		child.on("close", (exitCode, exitSignal) => resolve({ exitCode, exitSignal }));
+		child.on("error", (error) => resolve({ exitCode: null, exitSignal: null, error }));
+	});
+	// 冷构建等包装进程落 ready。复用外部快照时没有包装进程，改等用例输出。
+	let wrapperPid = 0;
+	const deadline = Date.now() + (options.gateWaitMs ?? 15_000);
+	const milestone = () => (options.waitForOut ? out.includes(options.waitForOut) : existsSync(readyFile));
+	while (!milestone() && Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	if (existsSync(readyFile)) wrapperPid = Number(readFileSync(readyFile, "utf8").trim());
+	// 包装进程若已先退（典型是握手超时自愈），就不要再假装「被信号打断」：不 kill，直接等同一结算，
+	// 由用例断言它不该早退，并保留完整输出作为真错因。
+	const exitedEarly = child.exitCode !== null || child.signalCode !== null;
+	const wrapperGroupBefore = !exitedEarly && groupAlive(wrapperPid);
+	if (!exitedEarly) child.kill(signal);
+	const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+	const result = await settled;
+	clearTimeout(killer);
+	const leftovers = readdirSync(cacheBase).filter((name) => name.startsWith("steward-unit-build-"));
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	const wrapperGroupAfter = groupAlive(wrapperPid);
+	const wrapperAlive = isProcessAlive(wrapperPid);
+	rmSync(cacheBase, { recursive: true, force: true });
+	return { ...result, out, wrapperPid, wrapperGroupBefore, wrapperGroupAfter, wrapperAlive, leftovers, code, exitedEarly };
+}
+
+await check("unit runner：冷构建期收到 SIGINT/SIGTERM 也走中断汇总，并清掉编译子进程与临时现场", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	for (const [signal, expectedCode] of [
+		["SIGINT", 130],
+		["SIGTERM", 143],
+	]) {
+		const res = await runColdBuildInterrupt(signal, expectedCode);
+		assert(res.wrapperPid > 0, `${signal}：应先命中冷构建闸门（READY 文件）才发信号：out=${res.out}`);
+		assert(
+			res.exitCode === expectedCode,
+			`${signal}：应以 ${expectedCode} 退出：code=${res.exitCode} signal=${res.exitSignal} out=${res.out}`,
+		);
+		assert(
+			res.out.includes(`unit: 中断（收到 ${signal}）`),
+			`${signal}：冷构建期也必须打印中断汇总：out=${res.out}`,
+		);
+		assert(
+			res.out.includes("已跑完 0 个域") && res.out.includes("未跑 1 个域"),
+			`${signal}：冷构建期尚未启动任何域，汇总要按已跑完 0/未跑 1 分类：out=${res.out}`,
+		);
+		assert(
+			res.out.includes("已通过 0，失败 0，跳过 0，未跑 1 个域"),
+			`${signal}：未结算任何用例前计数应为 0：out=${res.out}`,
+		);
+		assert(
+			!res.exitedEarly,
+			`${signal}：包装进程不得在收到信号前退出（真实原因多半是握手超时，此时不是「构建期中断」）：out=${res.out}`,
+		);
+		assert(res.wrapperGroupBefore, `${signal}：detached 拉起的编译子进程必须就是进程组长（pid=${res.wrapperPid}）：out=${res.out}`);
+		assert(!res.wrapperAlive, `${signal}：编译包装子进程必须被组杀回收（pid=${res.wrapperPid}）：out=${res.out}`);
+		assert(!res.wrapperGroupAfter, `${signal}：整个编译进程组都必须收净（pid=${res.wrapperPid}）：out=${res.out}`);
+		assert(
+			res.leftovers.length === 0,
+			`${signal}：本次独占的临时编译目录必须清掉，实际残留 ${res.leftovers.join(", ")}`,
+		);
+		assert(
+			!res.out.includes("闸门握手超时"),
+			`${signal}：夹具预算必须盖过包装进程握手预算，不得把「构建期中断」误判成「构建失败」：out=${res.out}`,
+		);
+		assert(
+			!res.out.includes("中断收口未完全回收"),
+			`${signal}：正常组杀可能短暂误报，但有界退避轮询后不得再出现在汇总里：out=${res.out}`,
+		);
+	}
+});
+
+await check("unit runner：--no-cache 冷编译期中断同样无回收误报，现场收净", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	for (const signal of ["SIGINT", "SIGTERM"]) {
+		const res = await runColdBuildInterrupt(signal, signal === "SIGINT" ? 130 : 143, { args: ["--no-cache"] });
+		assert(res.wrapperPid > 0, `${signal}/--no-cache：应先命中闸门才发信号：out=${res.out}`);
+		assert(res.exitCode === (signal === "SIGINT" ? 130 : 143), `${signal}/--no-cache：退出码不符：${res.exitCode}`);
+		assert(res.out.includes("unit: 中断（收到 " + signal + "）"), `${signal}/--no-cache：必须打印中断汇总：out=${res.out}`);
+		assert(!res.out.includes("中断收口未完全回收"), `${signal}/--no-cache：不得出现回收误报：out=${res.out}`);
+		assert(!res.wrapperGroupAfter && !res.wrapperAlive, `${signal}/--no-cache：编译进程与进程组必须收净`);
+		assert(res.leftovers.length === 0, `${signal}/--no-cache：独占临时目录必须清掉，残留 ${res.leftovers.join(", ")}`);
+	}
+});
+
+await check("unit runner：缓存目录自身位于 node_modules 下时，仍按归属清掉独占的临时编译目录", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	const { mkdirSync, mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const parent = mkdtempSync(join(tmpdir(), "steward-node-modules-parent-"));
+	// 反证：路径里带 node_modules 不能被当成「共享缓存」放过，归属必须来自显式独占标记。
+	const cacheBase = join(parent, "node_modules", "cache");
+	mkdirSync(cacheBase, { recursive: true });
+	try {
+		const res = await runColdBuildInterrupt("SIGINT", 130, { cacheBase });
+		assert(res.exitCode === 130, `缓存目录在 node_modules 下也应以 130 退出：code=${res.exitCode} out=${res.out}`);
+		assert(res.out.includes("unit: 中断（收到 SIGINT）"), `必须打印中断汇总：out=${res.out}`);
+		assert(res.leftovers.length === 0, `独占的临时编译目录必须清掉，实际残留 ${res.leftovers.join(", ")}`);
+		assert(!res.wrapperGroupAfter, "编译进程组必须收净");
+		assert(!res.out.includes("中断收口未完全回收"), `本路径不应出现回收告警：out=${res.out}`);
+	} finally {
+		rmSync(parent, { recursive: true, force: true });
+	}
+});
+
+// --skip-build 的旧实现落到写死的 /tmp/steward-unit（内容寻址缓存改造后永远是空目录），
+// 于是对着不存在的目录 symlinkSync，把人一大段裸 ENOENT 栈糊到终端。正确语义只有一条：
+// 按源码指纹复用已有构建缓存；找不到就给可执行的操作指引。
+await check("unit runner：--skip-build 复用指纹缓存，无缓存时给操作指引而不是裸 ENOENT", async () => {
+	const { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { CACHE_PREFIX, CACHE_READY_MARKER, computeBuildFingerprint, resolveNodeModulesDir, resolveUnitBuild } = await import(
+		"./lib/build-cache.mjs"
+	);
+	const nodeModulesDir = resolveNodeModulesDir(root);
+	const cacheRoot = mkdtempSync(join(tmpdir(), "steward-unit-skipbuild-"));
+	const fingerprint = computeBuildFingerprint(root, nodeModulesDir);
+	try {
+		let message = "";
+		try {
+			await resolveUnitBuild({ root, nodeModulesDir, skipBuild: true, cacheBaseDir: cacheRoot });
+		} catch (error) {
+			message = error.message;
+		}
+		assert(message.includes("未找到可复用的构建产物"), `无缓存时要点明找不到构建产物：${message}`);
+		assert(message.includes("STEWARD_UNIT_BUILD") && message.includes("--skip-build"), `错误信息要给操作指引：${message}`);
+		assert(readdirSync(cacheRoot).length === 0, `--skip-build 无缓存时不得凭空造目录：${readdirSync(cacheRoot)}`);
+
+		const cacheDir = join(cacheRoot, `${CACHE_PREFIX}${fingerprint}`);
+		mkdirSync(cacheDir, { recursive: true });
+		writeFileSync(join(cacheDir, "index.js"), "export {};\n", "utf8");
+		writeFileSync(join(cacheDir, CACHE_READY_MARKER), JSON.stringify({ version: 1, fingerprint }), "utf8");
+		symlinkSync(nodeModulesDir, join(cacheDir, "node_modules"), "dir");
+		const reused = await resolveUnitBuild({
+			root,
+			nodeModulesDir,
+			skipBuild: true,
+			cacheBaseDir: cacheRoot,
+			compile: () => {
+				throw new Error("--skip-build 命中缓存后不得再编译");
+			},
+		});
+		assert(reused.buildDir === cacheDir && reused.cacheHit && !reused.ephemeral, `应复用指纹命中的缓存目录：${JSON.stringify(reused)}`);
+		assert(existsSync(join(cacheDir, "index.js")), "复用缓存不得删除已有产物");
+	} finally {
+		rmSync(cacheRoot, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：外部 STEWARD_UNIT_BUILD 既有快照在中途中断时绝不删除", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，冷构建中断按 POSIX 校验");
+		return;
+	}
+	const { cpSync, existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { buildDir } = await import("./lib/context.mjs");
+	const { resolveNodeModulesDir } = await import("./lib/build-cache.mjs");
+	const external = mkdtempSync(join(tmpdir(), "steward-unit-external-"));
+	// 真快照：复用外部构建目录要求目录本身可复用（含 index.js），否则 runner 会明确报错而不是空跑。
+	// node_modules 用链接指向工作区依赖（像标准缓存目录一样），其余产物整份拷过去。
+	for (const entry of readdirSync(buildDir)) {
+		if (entry === "node_modules") continue;
+		cpSync(join(buildDir, entry), join(external, entry), { recursive: true });
+	}
+	symlinkSync(resolveNodeModulesDir(root), join(external, "node_modules"), "dir");
+	writeFileSync(join(external, "keep.txt"), "keep", "utf8");
+	try {
+		// 外部快照只复用不重编，第 1 秒就已在跑用例：闸门不会出现，等待上限压到 500ms。
+		// 外部快照复用不编译，用 verbose 第一条 PASS 当「已在跑用例」的里程碑再发信号。
+		const res = await runColdBuildInterrupt("SIGINT", 130, {
+			env: { STEWARD_UNIT_BUILD: external, PI_UNIT_VERBOSE: "1" },
+			args: ["--verbose"],
+			domain: "authz",
+			waitForOut: "PASS  ",
+			gateWaitMs: 10_000,
+		});
+		assert(res.exitCode === 130, `外部构建目录被中断时也应以 130 退出：code=${res.exitCode} out=${res.out}`);
+		assert(res.out.includes("unit: 中断（收到 SIGINT）"), `必须打印中断汇总：out=${res.out}`);
+		assert(existsSync(join(external, "keep.txt")), `外部构建快照必须原样保留（归属不属于本次进程）：out=${res.out}`);
+		assert(existsSync(join(external, "index.js")), `外部构建快照的编译产物不得被删：out=${res.out}`);
+		assert(!res.wrapperGroupAfter, "编译进程组必须收净");
+	} finally {
+		rmSync(external, { recursive: true, force: true });
+	}
+});
+
+// 串行路径没有 worker：域直接在 runner 里 import，用例 spawn 的子进程挂在 runner 名下。
+// 旧实现只收 worker 池（串行时是 no-op），runner 退出后 sh 与 sleep 被 init 收养、继续持住管道。
+await check("unit runner：串行入口收到 SIGINT/SIGTERM 也收掉 runner 自己派生的后代，且不误伤无关进程", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程树与信号语义不同，串行中断按 POSIX 校验");
+		return;
+	}
+	const { childEnumMode } = await import("./lib/process-tree.mjs");
+	if (childEnumMode() === "none") {
+		skip("无子进程枚举能力时收树路径不启用，无法验证后代回收");
+		return;
+	}
+	for (const [args, signal, expectedCode] of [
+		[["--serial"], "SIGINT", 130],
+		[["-j", "1"], "SIGTERM", 143],
+	]) {
+		const res = await runSerialInterrupt(signal, args);
+		const label = `${args.join(" ")} + ${signal}`;
+		assert(!res.exitCodeEarly, `${label}：runner 不得在信号前退出：out=${res.out}`);
+		assert(
+			res.exitCode === expectedCode,
+			`${label}：应以 ${expectedCode} 退出（signal=${res.exitSignal}）：out=${res.out}`,
+		);
+		assert(res.out.includes(`unit: 中断（收到 ${signal}）`), `${label}：必须打印中断汇总：out=${res.out}`);
+		assert(
+			res.out.includes("开始未结束 1 个域（process-tree.mjs）") && res.out.includes("未跑 0 个域"),
+			`${label}：合成域已开始未结束、没有其它域，汇总要如实分类：out=${res.out}`,
+		);
+		assert(!res.out.includes("中断收口未完全回收"), `${label}：收口后不得残留 WARN：out=${res.out}`);
+		assert(res.grandchildGone, `${label}：sh 后台拉起的孙进程(${res.grandchildPid})必须被收掉，不得被 init 收养`);
+		assert(res.shellGone, `${label}：中间层 sh(${res.shellPid})必须被收掉，否则后代失去可追踪的父链`);
+		assert(res.bystanderAlive, `${label}：与 runner 无关的旁观进程必须仍存活（收口不得误杀进程树之外的东西）`);
+	}
+});
+
+/**
+ * 串行真实入口的中断夹具：`--serial` / `-j 1` 时域在 runner 进程内 import，用例的子进程直接挂在 runner 名下。
+ * 合成域 `scripts/unit/process-tree.mjs` 在 `PI_UNIT_SIGNAL_FIXTURE_DIR` 下派生 sh 后台 sleep 并永久挂住，
+ * 落盘 `shell.pid` / `grandchild.pid` / `started` 作为显式握手；握手齐了才发信号，不按时间猜窗口。
+ * 另起一个与本进程（进而与 runner）都无父子关系的旁观进程，证明收口只收 runner 自己那棵树。
+ */
+async function runSerialInterrupt(signal, args) {
+	const { spawn } = await import("node:child_process");
+	const { mkdirSync, mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { buildDir, root } = await import("./lib/context.mjs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-unit-serial-"));
+	const fixture = join(dir, "fixture");
+	mkdirSync(fixture, { recursive: true });
+	const bystander = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), ...args, "process-tree"], {
+		cwd: root,
+		env: { ...process.env, STEWARD_UNIT_BUILD: buildDir, PI_UNIT_SIGNAL_FIXTURE_DIR: fixture, PI_UNIT_VERBOSE: "" },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => {
+		out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		out += chunk;
+	});
+	let shellPid = 0;
+	let grandchildPid = 0;
+	let handedOff = false;
+	try {
+		const ready = await Promise.all([
+			waitForFile(join(fixture, "shell.pid"), 15_000),
+			waitForFile(join(fixture, "grandchild.pid"), 15_000),
+			waitForFile(join(fixture, "started"), 15_000),
+		]);
+		handedOff = ready.every(Boolean);
+		assert(handedOff, `合成域未完成握手（shell/grandchild/started），无法确定信号打在「后代已派生」这一刻：out=${out}`);
+		shellPid = Number(readFileSync(join(fixture, "shell.pid"), "utf8").trim());
+		grandchildPid = Number(readFileSync(join(fixture, "grandchild.pid"), "utf8").trim());
+		assert(Number.isSafeInteger(shellPid) && shellPid > 0, `shell.pid 应为正整数：${shellPid}`);
+		assert(Number.isSafeInteger(grandchildPid) && grandchildPid > 0, `grandchild.pid 应为正整数：${grandchildPid}`);
+		const exitedEarly = child.exitCode !== null || child.signalCode !== null;
+		if (!exitedEarly) child.kill(signal);
+		const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+		const result = await new Promise((resolve) => {
+			child.on("close", (exitCode, exitSignal) => resolve({ exitCode, exitSignal }));
+			child.on("error", (error) => resolve({ exitCode: null, exitSignal: null, error }));
+		});
+		clearTimeout(killer);
+		const goneOrZombie = (pid) => {
+			if (!pidAlive(pid)) return true;
+			if (process.platform !== "linux") return false;
+			try {
+				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+				return state === "Z" || state === "X";
+			} catch {
+				return true;
+			}
+		};
+		const deadline = Date.now() + 5_000;
+		while ((!goneOrZombie(shellPid) || !goneOrZombie(grandchildPid)) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		return {
+			...result,
+			out,
+			shellPid,
+			grandchildPid,
+			shellGone: goneOrZombie(shellPid),
+			grandchildGone: goneOrZombie(grandchildPid),
+			bystanderAlive: pidAlive(bystander.pid),
+			exitCodeEarly: exitedEarly,
+			args,
+		};
+	} finally {
+		// 握手失败时合成域还在永久挂住：必须把 runner 一起杀掉，否则失败用例会留下一个挂死的进程。
+		if (child.exitCode === null && child.signalCode === null) {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// 已退出。
+			}
+		}
+		try {
+			bystander.kill("SIGKILL");
+		} catch {
+			// 已退出。
+		}
+		for (const pid of [shellPid, grandchildPid]) {
+			if (pid > 0) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {
+					// 已收掉。
+				}
+			}
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+async function spawnUnitWithGate(options = {}) {
+	const { mkdtempSync } = await import("node:fs");
+	const { spawn } = await import("node:child_process");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { root } = await import("./lib/context.mjs");
+	const cacheBase = mkdtempSync(join(tmpdir(), "steward-unit-gate-"));
+	const gate = join(cacheBase, "gate");
+	const child = spawn(process.execPath, [join(root, "scripts", "unit.mjs"), "--serial", ...(options.args ?? []), "plan-draft"], {
+		cwd: root,
+		env: {
+			...process.env,
+			STEWARD_UNIT_BUILD: "",
+			PI_UNIT_CACHE_DIR: cacheBase,
+			PI_UNIT_COMPILE_GATE: gate,
+			PI_UNIT_VERBOSE: "",
+			...(options.env ?? {}),
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let out = "";
+	child.stdout.on("data", (chunk) => {
+		out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		out += chunk;
+	});
+	const closed = new Promise((resolve) => {
+		child.on("close", (code, signal) => resolve({ code, signal }));
+		child.on("error", (error) => resolve({ code: null, signal: null, error }));
+	});
+	return { child, closed, gate, cacheBase, out: () => out };
+}
+
+async function waitForFile(file, timeoutMs) {
+	const { existsSync } = await import("node:fs");
+	const deadline = Date.now() + timeoutMs;
+	while (!existsSync(file) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+	return existsSync(file);
+}
+
+function pidAlive(pid) {
+	return isProcessAlive(pid);
+}
+
+await check("unit runner：闸门被弃置（runner 被硬杀）时包装进程随父自愈退出，不留孤儿", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，闸门自愈按 POSIX 校验");
+		return;
+	}
+	const { readFileSync, rmSync } = await import("node:fs");
+	const g = await spawnUnitWithGate();
+	try {
+		assert(await waitForFile(`${g.gate}.ready`, 15_000), `应先落 ready 文件：out=${g.out()}`);
+		const wrapperPid = Number(readFileSync(`${g.gate}.ready`, "utf8").trim());
+		assert(pidAlive(wrapperPid), `包装进程应在等握手（pid=${wrapperPid}）`);
+		// 模拟 runner 被硬杀：SIGKILL 给不了清理机会，包装进程必须靠父死检测自愈。
+		g.child.kill("SIGKILL");
+		await g.closed;
+		const deadline = Date.now() + 4_000;
+		while (pidAlive(wrapperPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+		assert(!pidAlive(wrapperPid), `包装进程应在父进程死后自愈退出（pid=${wrapperPid}）`);
+		assert(!groupAlive(wrapperPid), `包装进程组必须收净（pid=${wrapperPid}）`);
+	} finally {
+		rmSync(g.cacheBase, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：闸门迟迟收不到 go 时按握手超时自愈，空产物不会被当成编译成功", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，闸门自愈按 POSIX 校验");
+		return;
+	}
+	const { rmSync } = await import("node:fs");
+	const g = await spawnUnitWithGate({ env: { PI_UNIT_GATE_TIMEOUT_MS: "600" } });
+	try {
+		assert(await waitForFile(`${g.gate}.ready`, 15_000), `应先落 ready 文件：out=${g.out()}`);
+		// 故意不写 go：等握手超时发生，runner 必须明确失败而不是发布空产物。
+		const { code } = await g.closed;
+		assert(code !== 0, `握手超时必须让构建失败而不是继续：code=${code} out=${g.out()}`);
+		assert(g.out().includes("闸门握手超时"), `应打印握手超时诊断：out=${g.out()}`);
+		assert(!g.out().includes("项全部通过"), `握手超时不得进入用例执行：out=${g.out()}`);
+	} finally {
+		rmSync(g.cacheBase, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：闸门正常握手的冷编译不受自愈影响", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，闸门自愈按 POSIX 校验");
+		return;
+	}
+	const { rmSync, writeFileSync } = await import("node:fs");
+	const g = await spawnUnitWithGate({ env: { PI_UNIT_GATE_TIMEOUT_MS: "600" } });
+	try {
+		assert(await waitForFile(`${g.gate}.ready`, 15_000), `应先落 ready 文件：out=${g.out()}`);
+		writeFileSync(`${g.gate}.go`, "", "utf8");
+		const { code } = await g.closed;
+		assert(code === 0, `正常握手必须完整编译并跑完：code=${code} out=${g.out()}`);
+		assert(g.out().includes("项全部通过"), `应正常结算用例：out=${g.out()}`);
+		assert(!g.out().includes("闸门握手超时"), `正常握手不应自愈退出：out=${g.out()}`);
+	} finally {
+		rmSync(g.cacheBase, { recursive: true, force: true });
+	}
+});
+
+await check("unit runner：人造真残留（信号投递失败）仍报 WARN，不被退避轮询吞掉", async () => {
+	if (process.platform === "win32") {
+		skip("Windows 的进程组与信号语义不同，残留告警按 POSIX 校验");
+		return;
+	}
+	const { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { root } = await import("./lib/context.mjs");
+	const { compileIntoDir, abortInflightBuild } = await import("./lib/build-cache.mjs");
+	const sandbox = mkdtempSync(join(tmpdir(), "steward-residual-"));
+	const modules = join(sandbox, "node_modules");
+	mkdirSync(join(modules, ".bin"), { recursive: true });
+	writeFileSync(join(modules, ".bin", "tsc"), "#!/bin/sh\nexec sleep 30\n", "utf8");
+	chmodSync(join(modules, ".bin", "tsc"), 0o755);
+	const targetDir = join(sandbox, "build");
+	mkdirSync(targetDir, { recursive: true });
+	const build = compileIntoDir(targetDir, root, modules).catch((error) => error);
+	let pid = 0;
+	const originalKill = process.kill;
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		// 模拟信号投递失败（EPERM 一类）：组杀与单进程杀都打不进去，child 不会退出。
+		process.kill = (target, signal) => {
+			if (signal === "SIGKILL" || signal === 0) {
+				const error = new Error("EPERM: simulated");
+				error.code = "EPERM";
+				throw error;
+			}
+			return originalKill.call(process, target, signal);
+		};
+		const warnings = await abortInflightBuild();
+		assert(
+			warnings.some((line) => line.includes("编译子进程未能确认回收")),
+			`真残留必须报警：warnings=${JSON.stringify(warnings)}`,
+		);
+		pid = Number((warnings.join(" ").match(/pid=(\d+)/) ?? [])[1]);
+	} finally {
+		process.kill = originalKill;
+		if (pid > 0) {
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				// 已退出
+			}
+		}
+		await build;
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
 await check("命令：/steward dept 支持 --parent 建子部门、move 调人与完整多级树形展示（含 renderRoster 缩进）", async () => {
 	const { handleDeptCommand, renderRoster } = await load("extension/commands.js");
 	const calls = [];
@@ -1417,4 +2455,242 @@ await check("命令：/steward dept 支持 --parent 建子部门、move 调人�
 		rendered.includes("  ▸ 3. 阿岩(w1)"),
 		`renderRoster 应按完整树序缩进并保留连续编号：\n${rendered}`,
 	);
+});
+
+// ───────── M13：非交互（print/JSON）纯文本报表输出 ─────────
+// Pi 在 print（`-p`）与 JSON 模式下 `hasUI === false`，`ui.notify` 是 no-op（真实宿主的 noOpUIContext），
+// 报表正文必须走 stderr；stdout 只归宿主事件流。TUI/RPC 仍只走 notify，不写 stderr。
+await check("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，stdout 零污染", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-m13-"));
+	const { deps } = makeCmdDeps(dir);
+	deps.runtime.costReport = () => [
+		{ who: "阿岩", tokens: 1200, cost: 0.25, usage: { input: 600, output: 600, cacheRead: 0, cacheWrite: 0, total: 1200 } },
+	];
+	const stderr = [];
+	const stdout = [];
+	const exits = [];
+	const notify = [];
+	const original = { err: process.stderr.write, out: process.stdout.write, exit: process.exit, notify: deps.ctx.ui.notify };
+	process.stderr.write = (chunk) => { stderr.push(String(chunk)); return true; };
+	process.stdout.write = (chunk) => { stdout.push(String(chunk)); return true; };
+	process.exit = (code) => { exits.push(code); throw new Error(`报表命令不应直接退出进程（code=${code}）`); };
+	try {
+		// print / JSON：真宿主 noOpUI + hasUI=false，notify 收不到东西
+		deps.ctx.hasUI = false;
+		deps.ctx.ui.notify = () => {};
+		await runStewardCommand("plan", deps);
+		await runStewardCommand("plan --plain", deps);
+		await runStewardCommand("cost", deps);
+		await runStewardCommand("cost --plain", deps);
+		await runStewardCommand("cost detail --plain", deps);
+		await runStewardCommand("cost goals", deps);
+		assert(
+			stderr.join("").includes("当前没有活跃的执行计划。") && stderr.join("").includes("阿岩"),
+			`无 UI 时 plan/cost 必须把正文写 stderr：${stderr.join("")}`,
+		);
+		assert(stderr.join("").includes("暂无可按目标树统计的任务记录"), `cost goals 也要写 stderr：${stderr.join("")}`);
+		assert(stdout.length === 0, `print/JSON 下扩展不得写 stdout（会污染事件流）：${stdout.join("")}`);
+
+		// TUI / RPC：hasUI=true，只走 notify，碰都不碰 stderr
+		const stderrBefore = stderr.length;
+		deps.ctx.hasUI = true;
+		deps.ctx.ui.notify = (text) => notify.push(text);
+		await runStewardCommand("plan", deps);
+		await runStewardCommand("cost --plain", deps);
+		assert(notify.length === 2 && notify[0].includes("执行计划") && notify[1].includes("阿岩"), `TUI/RPC 必须保留 notify：${JSON.stringify(notify)}`);
+		assert(stderr.length === stderrBefore, `TUI/RPC 不得额外写 stderr：${stderr.slice(stderrBefore).join("")}`);
+	} finally {
+		process.stderr.write = original.err;
+		process.stdout.write = original.out;
+		process.exit = original.exit;
+		deps.ctx.ui.notify = original.notify;
+	}
+	assert(exits.length === 0, `报表命令不应调用 process.exit：${JSON.stringify(exits)}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () => {
+	const { parseWorktreeMergeArgs } = await load("extension/commands.js");
+	// 旧码 `-m` 一路吞到下一个旗标：`-m msg t-xxx` 的 taskId 被吞进提交说明，合并目标丢失。
+	const before = parseWorktreeMergeArgs(["-m", "msg", "t-123"]);
+	assert(before.taskId === "t-123", `-m 后面的任务编号必须归位 taskId，实际 ${JSON.stringify(before)}`);
+	assert(before.message === "msg", `-m 只吃紧跟的一个词，实际 ${JSON.stringify(before)}`);
+	const quoted = parseWorktreeMergeArgs(["-m", '"fix lock"', "t-123"]);
+	assert(quoted.taskId === "t-123" && quoted.message === "fix lock", `引号多词消息后仍要认出 taskId：${JSON.stringify(quoted)}`);
+	const reordered = parseWorktreeMergeArgs(["t-123", "--no-ff", "-m", '"fix(lock): 修复锁重入"']);
+	assert(reordered.taskId === "t-123" && reordered.strategy === "no-ff" && reordered.message === "fix(lock): 修复锁重入", `taskId 在前/引号消息应保持解析：${JSON.stringify(reordered)}`);
+	const missingMsg = parseWorktreeMergeArgs(["-m", "--squash", "t-123"]);
+	assert(missingMsg.error?.includes("需要提供提交说明"), `-m 紧邻旗标应报缺消息：${JSON.stringify(missingMsg)}`);
+	const extra = parseWorktreeMergeArgs(["-m", "msg", "t-123", "extra"]);
+	assert(extra.error?.includes("只能处理一个任务编号"), `多余裸词不能静默丢弃：${JSON.stringify(extra)}`);
+	const unclosed = parseWorktreeMergeArgs(["-m", '"fix', "--squash", "t-123"]);
+	assert(unclosed.error?.includes("引号未闭合"), `未闭合引号不能被当成消息吞掉旗标：${JSON.stringify(unclosed)}`);
+
+	// 端到端：`merge -m msg t-xxx` 必须进入确认并把 taskId 传给 settle，而不是只回用法。
+	const notices = [];
+	const confirms = [];
+	const settles = [];
+	const deps = {
+		ctx: {
+			cwd: root,
+			ui: {
+				notify: (msg, level) => notices.push({ msg, level }),
+				confirm: async (title, body) => {
+					confirms.push({ title, body });
+					return true;
+				},
+			},
+		},
+		runtime: {
+			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+			settleWorktree: async (taskId, action, options) => {
+				settles.push({ taskId, action, options });
+				return { ok: true, message: "ok" };
+			},
+		},
+	};
+	await runStewardCommand('worktree merge -m "fix lock" t-123', deps);
+	assert(confirms.length === 1 && settles.length === 1, `-m 在前仍应进入确认与合并：${JSON.stringify({ notices, confirms, settles })}`);
+	assert(settles[0].taskId === "t-123" && settles[0].options?.message === "fix lock", `taskId 与消息都要传到运行时：${JSON.stringify(settles[0])}`);
+});
+
+await check("命令：worktree merge 双策略旗标冲突给出可读拒绝而不是静默选择", async () => {
+	const { parseWorktreeMergeArgs } = await load("extension/commands.js");
+	// 旧码后写的静默胜出（用户以为拿到三路合并，实际可能被压成单条），新码整条拒绝。
+	for (const order of [["--squash", "--no-ff"], ["--no-ff", "--squash"]]) {
+		const conflict = parseWorktreeMergeArgs(["t-123", ...order]);
+		assert(conflict.error?.includes("二选一") && !conflict.strategy, `${order.join("/")} 应拒绝：${JSON.stringify(conflict)}`);
+	}
+	const notices = [];
+	const confirms = [];
+	const settles = [];
+	const deps = {
+		ctx: {
+			cwd: root,
+			ui: {
+				notify: (msg, level) => notices.push({ msg, level }),
+				confirm: async (title, body) => {
+					confirms.push({ title, body });
+					return true;
+				},
+			},
+		},
+		runtime: {
+			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+			settleWorktree: async (taskId, action, options) => {
+				settles.push({ taskId, action, options });
+				return { ok: true, message: "ok" };
+			},
+		},
+	};
+	await runStewardCommand("worktree merge t-123 --squash --no-ff", deps);
+	assert(confirms.length === 0 && settles.length === 0, `双旗标冲突不得弹确认或合并：${JSON.stringify({ confirms, settles })}`);
+	assert(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("二选一"), `双旗标应给可读拒绝：${JSON.stringify(notices.at(-1))}`);
+});
+
+await check("命令：worktree merge 不把界面 focus 当发起人身份（CLI 无自合并豁免）", async () => {
+	for (const focus of ["m1", "w1", undefined]) {
+		const notices = [];
+		const settles = [];
+		const deps = {
+			ctx: {
+				cwd: root,
+				ui: {
+					notify: (msg, level) => notices.push({ msg, level }),
+					confirm: async () => true,
+				},
+			},
+			runtime: {
+				focus,
+				worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+				settleWorktree: async (taskId, action, options) => {
+					settles.push({ taskId, action, options });
+					return { ok: true, message: "ok" };
+				},
+			},
+		};
+		await runStewardCommand("worktree merge t-123", deps);
+		assert(settles.length === 1 && settles[0].action === "merge", `focus=${focus} 时 merge 应正常进入运行时：${JSON.stringify(settles)}`);
+		assert(
+			settles[0].options?.requester === undefined,
+			`CLI 不得把界面 focus 当 requester（否则任意成员可借焦点冒充驻留部长）：focus=${focus} → ${JSON.stringify(settles[0].options)}`,
+		);
+	}
+});
+
+await check("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认文案区分根/嵌套默认策略", async () => {
+	const notices = [];
+	const confirms = [];
+	const settles = [];
+	// 旧记录可能把 parentPath 写成根目录的别名（重复分隔符 / 软链接）：必须与实际 merge 同源按 canonical 目标判定为根，
+	// 不得因 parentPath 非空就误当嵌套部门而拒绝合法的 --squash。
+	const aliasDir = mkdtempSync(join(tmpdir(), "st-root-alias-"));
+	const aliasPath = join(aliasDir, "repo");
+	symlinkSync(root, aliasPath);
+	const records = [
+		{ taskId: "t-sub", branch: "steward/t-sub", base: "steward/dept", path: join(tmpdir(), "wt-sub"), root, parentPath: join(tmpdir(), "dept") },
+		{ taskId: "t-root", branch: "steward/t-root", base: "main", path: join(tmpdir(), "wt-root"), root },
+		{ taskId: "t-root-alias", branch: "steward/t-root-alias", base: "main", path: join(tmpdir(), "wt-root-alias"), root, parentPath: `${root}//` },
+		{ taskId: "t-root-symlink", branch: "steward/t-root-symlink", base: "main", path: join(tmpdir(), "wt-root-symlink"), root, parentPath: aliasPath },
+	];
+	const deps = {
+		ctx: {
+			cwd: root,
+			ui: {
+				notify: (msg, level) => notices.push({ msg, level }),
+				confirm: async (title, body) => {
+					confirms.push({ title, body });
+					return true;
+				},
+			},
+		},
+		runtime: {
+			worktreeList: () => records,
+			settleWorktree: async (taskId, action, options) => {
+				settles.push({ taskId, action, options });
+				return { ok: true, message: "ok" };
+			},
+			mergeWorktree: () => ({ ok: true, message: "ok" }),
+		},
+	};
+
+	// 1) 嵌套部门目标 + 显式 --squash：必须在确认与任何合并动作之前就清楚拒绝。
+	await runStewardCommand("worktree merge t-sub --squash", deps);
+	assert(confirms.length === 0 && settles.length === 0, `嵌套 squash 不应弹确认或进入合并：${JSON.stringify({ confirms, settles })}`);
+	assert(
+		notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("未改动"),
+		`嵌套 squash 应给出清楚反馈并说明现场未改动：${JSON.stringify(notices.at(-1))}`,
+	);
+
+	// 2) 嵌套目标默认按三路 no-ff，确认文案不得再写成「默认 squash」。
+	await runStewardCommand("worktree merge t-sub", deps);
+	assert(confirms.length === 1 && settles.length === 1, `嵌套默认合并应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`);
+	assert(
+		confirms[0].body.includes("--no-ff") && !confirms[0].body.includes("默认 squash"),
+		`嵌套默认确认文案应写明 no-ff 而非 squash：${confirms[0].body}`,
+	);
+	assert(settles[0].options?.strategy === undefined && settles[0].options?.force === false, `未显式传策略时不应臆造 strategy：${JSON.stringify(settles[0].options)}`);
+
+	// 3) 根主分支默认仍为 squash 线性单提交。
+	await runStewardCommand("worktree merge t-root", deps);
+	assert(confirms.length === 2 && settles.length === 2, "根默认合并应正常进入确认与合并");
+	assert(confirms[1].body.includes("默认 squash"), `根默认确认文案应保留 squash：${confirms[1].body}`);
+
+	// 4) 根目标显式 --squash 仍然允许并标注为显式压缩。
+	await runStewardCommand("worktree merge t-root --squash", deps);
+	assert(confirms.length === 3 && settles.length === 3, "根显式 squash 应正常进入确认与合并");
+	assert(confirms[2].body.includes("--squash"), `根显式 squash 确认文案应标注用户选择：${confirms[2].body}`);
+	assert(settles[2].options?.strategy === "squash", `根显式 squash 应把 strategy 传到运行时：${JSON.stringify(settles[2].options)}`);
+
+	// 5) 旧记录 parentPath 为根别名（重复分隔符）：仍是根目标，--squash 必须放行。
+	await runStewardCommand("worktree merge t-root-alias --squash", deps);
+	assert(confirms.length === 4 && settles.length === 4, `根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`);
+	assert(confirms[3].body.includes("--squash"), `根别名确认文案应标注显式压缩：${confirms[3].body}`);
+	assert(settles[3].options?.strategy === "squash", `根别名 --squash 应传 strategy 且不按嵌套拒绝：${JSON.stringify(settles[3].options)}`);
+
+	// 6) 旧记录 parentPath 为软链接指向根：canonical 后同源，同样必须放行。
+	await runStewardCommand("worktree merge t-root-symlink --squash", deps);
+	assert(confirms.length === 5 && settles.length === 5, `软链接根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`);
+	assert(settles[4].options?.strategy === "squash", `软链接根别名 --squash 应传 strategy：${JSON.stringify(settles[4].options)}`);
+	rmSync(aliasDir, { recursive: true, force: true });
 });

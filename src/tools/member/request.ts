@@ -11,9 +11,10 @@ export function nextRequestId(kind: string): string {
 
 export type MemberRequestDetails =
 	| ({ status: "completed" | "pending" | "submitted"; requestId: string; ok?: boolean } & Record<string, unknown>)
+	| ({ status: "unknown"; ok: false; requestId: string } & Record<string, unknown>)
 	| { status: "error"; ok: false; requestId?: string };
 
-/** 统一形状：请求未能送达或被前台拒绝。 */
+/** 统一形状：请求未能送达或前台返回明确失败。 */
 export function refused(message: string, requestId?: string) {
 	return {
 		content: [{ type: "text" as const, text: message }],
@@ -40,6 +41,20 @@ export async function dispatchMemberRequest(
 	if (callHost) {
 		const reply = await callHost(request);
 		if (!reply.ok) {
+			// 等待超时只丢了 rack 本地等待项，宿主可能仍在执行或已落盘：必须把「结果未知」单独回给上层，
+			// 保留请求编号并提示先核对状态，避免它被当成明确拒绝后按新请求重试而重复执行。
+			if (reply.details?.status === "unknown") {
+				return {
+					content: [{ type: "text" as const, text: reply.text }],
+					details: {
+						...reply.details,
+						status: "unknown" as const,
+						ok: false as const,
+						requestId: request.requestId,
+					} as MemberRequestDetails,
+					isError: true,
+				};
+			}
 			if (reply.details?.status === "pending") {
 				return {
 					content: [{ type: "text" as const, text: reply.text }],

@@ -10,6 +10,59 @@ export class ProjectBusyError extends Error {
 }
 
 /**
+ * 锁路径本身不可用（建不了锁目录、锁路径被非目录文件占位、锁文件只读/只读挂载）：与「另一个进程正在持锁」
+ * 严格区分开 —— 这类故障等多久都不会自己好，必须直接给出可读的处理提示，而不是把 SQLite 的
+ * `unable to open database file` / `attempt to write a readonly database` 原样甩给用户。
+ */
+export class LockUnavailableError extends Error {
+	constructor(path: string, detail: string) {
+		super(`无法使用 Steward 状态锁文件（${path}）：${detail}。请确认该路径存在且可写，或改用可写目录。`);
+		this.name = "LockUnavailableError";
+	}
+}
+
+/**
+ * 把「锁路径不可用」类异常映射成可读错误；认不出的返回 `undefined`，由调用方原样挑出 ——
+ * 未知故障绝不掩盖，锁竞争（errcode 5/6）仍照旧归 `ProjectBusyError`。
+ *
+ * 文件系统码来自 `mkdirSync` 与打开锁文件本身：ENOENT（锁目录或其符号链接目标已不存在）、
+ * EEXIST（锁路径已被非目录文件占位/类型不对，部分平台回调 EEXIST）、ENOTDIR（中间父级不是目录）、
+ * EACCES/EPERM/EROFS（无权限或只读挂载）。SQLite 侧只认主码（低 8 位）：
+ * 8 = SQLITE_READONLY（打开成功但写不进去，如锁文件 0444）、14 = SQLITE_CANTOPEN（目录不可写/路径不是普通文件）。
+ */
+export function describeLockUnavailable(path: string, error: unknown): LockUnavailableError | undefined {
+	const code = (error as { code?: unknown }).code;
+	if (typeof code === "string") {
+		switch (code) {
+			case "ENOENT":
+				return new LockUnavailableError(path, "锁目录或锁文件不存在（ENOENT，指向它的符号链接目标可能已被删除）");
+			case "EEXIST":
+				return new LockUnavailableError(path, "锁路径已被非目录文件占用或类型不对（EEXIST）");
+			case "ENOTDIR":
+				return new LockUnavailableError(path, "锁路径的某一级父目录不是目录（ENOTDIR）");
+			case "EACCES":
+			case "EPERM":
+			case "EROFS":
+				return new LockUnavailableError(path, `锁目录不可写或没有权限（${code}）`);
+			default:
+				break;
+		}
+	}
+	const errcode = (error as { errcode?: unknown }).errcode;
+	if (typeof errcode === "number") {
+		switch (errcode & 0xff) {
+			case 8:
+				return new LockUnavailableError(path, "锁文件只读，没有写权限（SQLITE_READONLY）");
+			case 14:
+				return new LockUnavailableError(path, "无法打开锁文件（SQLITE_CANTOPEN，通常是锁目录不可写或没有权限，或锁路径不是普通文件）");
+			default:
+				break;
+		}
+	}
+	return undefined;
+}
+
+/**
  * SQLite 的文件锁由操作系统在进程退出时释放。锁文件本身应保留。
  *
  * `timeoutMs` 是 busy timeout：默认 0 = 抢不到当场报 `ProjectBusyError`；
@@ -17,8 +70,14 @@ export class ProjectBusyError extends Error {
  */
 export function acquireProjectLock(path: string, mode: "shared" | "exclusive", timeoutMs = 0): () => void {
 	if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw new RangeError(`busy timeout 必须是非负整数毫秒：${timeoutMs}`);
-	mkdirSync(dirname(path), { recursive: true });
-	const db = new DatabaseSync(path);
+	let db: DatabaseSync;
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+		db = new DatabaseSync(path);
+	} catch (error) {
+		// 建目录与打开锁文件也可能先撞上文件系统码（ENOENT/EEXIST/ENOTDIR…）：与拿锁竞争必须分开报。
+		throw describeLockUnavailable(path, error) ?? (error instanceof Error ? error : new Error(String(error)));
+	}
 	try {
 		// `new DatabaseSync(path, { timeout })` 是 Node 24 才有的选项，engines 仍声明 >=22.19.0，
 		// Node 22 上直接传会被忽略（拿不到等待），所以统一用 SQLite 自身的 PRAGMA，跨版本语义一致。
@@ -30,7 +89,9 @@ export function acquireProjectLock(path: string, mode: "shared" | "exclusive", t
 		db.close();
 		const code = (error as { errcode?: number }).errcode;
 		if (code !== undefined && ((code & 0xff) === 5 || (code & 0xff) === 6)) throw new ProjectBusyError(path);
-		throw error;
+		// 打开成功但写不进去（锁文件 0444 / 只读挂载）：`BEGIN EXCLUSIVE` 抛 SQLITE_READONLY(8)，
+		// 同样要映射成可读文案，不能把 `attempt to write a readonly database` 原样交给用户。
+		throw describeLockUnavailable(path, error) ?? error;
 	}
 	return () => db.close();
 }

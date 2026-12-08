@@ -2071,7 +2071,11 @@ await check("scoped-board 工具与权限：部长读写本部门看板、上级
 			assert(!bossReadL1.isError && bossReadL1.content[0].text.includes("按期交付"), `boss 应能只读查看直属一级部门看板：${bossReadL1.content[0].text}`);
 
 			const bossWriteL1 = await bossBoardTool.execute("boss-w1", { department: "研发部", content: "越权覆盖" }, undefined, undefined, {});
-			assert(bossWriteL1.isError && bossWriteL1.content[0].text.includes("拒绝"), "boss 不应直接改写部门看板");
+			assert(bossWriteL1.isError, "boss 不应直接改写部门看板");
+			assert(
+				bossWriteL1.content[0].text.includes("不能同时传 content"),
+				`同时传 department 与 content 应直接报参数互斥，而不是「看板应由该部门部长维护」这种权限文案：${bossWriteL1.content[0].text}`,
+			);
 
 			const bossReadL2 = await bossBoardTool.execute("boss-r2", { department: "前端组" }, undefined, undefined, {});
 			assert(bossReadL2.isError && bossReadL2.content[0].text.includes("子部门"), `boss 不应越级查看在任二级子部门看板：${bossReadL2.content[0].text}`);
@@ -2276,6 +2280,72 @@ await check("Boss 直属指挥门禁与空缺自动展开：拦截绕过在任�
 			rt.stop();
 		}
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("用量归集：成员任务执行中调离部门，结单指标不再归到旧部门", async () => {
+	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = await import("./lib/context.mjs");
+	const { dir, paths } = freshProject("usage-dept-move");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "乙一", role: "worker", department: "eng" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.start();
+	try {
+		// 真实时序：任务激活时用量桶按旧部门 eng 快照；执行中成员被调为直属（部门 ""），结单必须按新归属记账。
+		runtime.pool.say = async () => {};
+		runtime.pool.runTask = async () => {
+			const moved = await runtime.moveMembers("", ["w1"]);
+			assert(moved.ok && moved.moved?.includes("w1"), `执行中调动应成功：${JSON.stringify(moved)}`);
+			for (const handler of runtime.pool.eventHandlers) {
+				handler("w1", {
+					kind: "usage",
+					generation: 1,
+					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 },
+					cost: 0.001,
+				});
+			}
+			return { status: "done", text: "完工" };
+		};
+		await runtime.executeTask("t-usage-move", "w1", "测归集", `${paths.reports}/t-usage-move.md`);
+		const rec = runtime.taskMetrics().find((m) => m.taskId === "t-usage-move");
+		assert(rec, `应写入指标：${JSON.stringify(runtime.taskMetrics())}`);
+		assert(rec.department === "", `调为直属后结单指标应归直属（旧部门 eng 的桶必须已迁移）：${JSON.stringify(rec)}`);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("部门解散：部门看板不可读时不得将告警文本存入召回快照，且保留原占位文件", async () => {
+	const { existsSync, mkdirSync } = await import("node:fs");
+	const { departmentBoardFile } = await load("project/paths.js");
+	const { takeDepartmentBoardSnapshot } = await load("workflow/suspend.js");
+	const { dir, paths } = freshProject("dept-dissolve-unreadable-board");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "甲一", role: "manager", department: "eng" },
+		{ name: "w1", codename: "乙一", role: "worker", department: "eng" },
+	]);
+	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
+	saveTeam(paths, team);
+	const boardPath = departmentBoardFile(paths, "eng");
+	mkdirSync(boardPath, { recursive: true });
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+	try {
+		const res = await rt.suspendDepartment("eng", "测试不可读看板解散");
+		assert(res.ok, `解散应成功：${JSON.stringify(res)}`);
+		assert(res.message.includes("不可读"), `解散回执应显式告警看板不可读：${res.message}`);
+		assert(existsSync(boardPath), "不可读占位路径不得在解散时被静默删除");
+		const snapshot = takeDepartmentBoardSnapshot(paths, "eng", Date.now());
+		assert(snapshot === undefined, `不可读告警文本不得被保存为部门看板召回快照：${JSON.stringify(snapshot)}`);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

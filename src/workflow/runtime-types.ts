@@ -18,6 +18,7 @@ import type { TaskPlanSnapshot } from "./task-plan.js";
 import type { TaskUsageTracker } from "./task-usage.js";
 import type { FollowUpBatcher, QueuedFollowUp, SteerBatcher } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
+import type { TaskLifecycleState } from "./inject.js";
 import type { PlanState } from "./plan-state.js";
 import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
@@ -49,7 +50,7 @@ export type FinishTaskResult =
 	| { ok: false; message: string };
 
 export type UpdateTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; warnings?: string[]; message: string }
+	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; state?: TaskLifecycleState; stateReloadFailed?: true; warnings?: string[]; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export type UpdatePlanResult =
@@ -61,7 +62,7 @@ export type SendTalkResult =
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export type ReworkTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; message: string }
+	| { ok: true; taskId: string; target: string; codename: string; state?: TaskLifecycleState; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export interface PauseResult {
@@ -178,8 +179,14 @@ export function replyRoute(pending: PendingTask | undefined, team: Team): "boss"
 	return assigner;
 }
 
+/**
+ * 零宽字符集合（正则字符类源码，不含方括号）：判空与状态块行首防伪共用同一口径，
+ * 避免「判空认零宽、行首格式化不认」的字符集漂移。
+ */
+export const INVISIBLE_CHARS = "\\u200b\\u200c\\u200d\\u2060";
+
 /** 零宽集合：U+200B 零宽空格、U+200C 零宽非连接符、U+200D 零宽连接符、U+2060 词连接符（BOM 已被 trim 剥掉）。 */
-const INVISIBLE = /[\u200b\u200c\u200d\u2060]/gu;
+const INVISIBLE = new RegExp(`[${INVISIBLE_CHARS}]`, "gu");
 
 /**
  * 正文里有没有可见字符。
@@ -192,6 +199,21 @@ export function hasVisibleText(text: string): boolean {
 	return text.replace(INVISIBLE, "").trim().length > 0;
 }
 
+/** 当前进程内仍活跃的 StewardRuntime 实例集合，供同进程 `worktreeClaim` 判活区分已停机实例。 */
+const activeRuntimeInstances = new Set<string>();
+
+export function registerRuntimeInstance(instanceId: string): void {
+	activeRuntimeInstances.add(instanceId);
+}
+
+export function unregisterRuntimeInstance(instanceId: string): void {
+	activeRuntimeInstances.delete(instanceId);
+}
+
+export function isRuntimeInstanceActive(instanceId: string): boolean {
+	return activeRuntimeInstances.has(instanceId);
+}
+
 
 /**
  * 运行时子控制器（Roster / Delivery / Tasks）与 `StewardRuntime` 主壳共享的受控上下文。
@@ -199,6 +221,7 @@ export function hasVisibleText(text: string): boolean {
  * 保持单一真相：所有可变状态仍驻留在 `StewardRuntime` 实例上，通过强类型宿主接口读写。
  */
 export interface RuntimeHost {
+	readonly instanceId: string;
 	readonly cwd: string;
 	readonly paths: StewardPaths;
 	readonly config: StewardConfig;
@@ -333,10 +356,11 @@ export interface RuntimeHost {
 	settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
+		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string },
 	): Promise<{ ok: boolean; message: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
+	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string };
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined;
 	ensureDepartmentWorktree(
 		department: string,

@@ -19,5 +19,6 @@
 ## 开发规范与硬约束
 
 - **事务、锁序与 Fail-Closed**：`TaskStore.mutate`、花名册、交接与归档必须遵循同步短锁与固定锁序（`task-history.sqlite → state.sqlite(timeoutMs: 0)`）；`finish_task` 校验未结后代时若历史损毁一律 fail-closed 阻断结单（兄弟部长互派免死锁）。
+- **锁内工作量**：任务历史的压缩判定必须保持 O(行数) 的字节扫描（`countHistoryNewlines`），严禁在 `task-history.sqlite` 锁内整本 UTF-8 解码/切分历史：追加是热路径，锁内 ~3MB 解码会让锁饱和，多进程结单时 500ms 重试预算整轮落空并放弃写入（有告警但不静默）。
 - **缓存与状态机边界**：`Plan` 与 `facts` 严禁纳入 `LiveContext` 的 `scope`/`lazyScope` 指纹；`rework_task` 不重置成员既有 `plan`；`talk` 绝不触发返工状态机；停机 `stopScheduling` 须在置 `stopped`/`closing` 前先执行 `preserveFollowUps()` 与 `flushActiveDurations()`。
 - **Worktree 与 M13 安全**：合并/丢弃/清理 worktree 前必须确认目标不在运行中、无他进程或 rack 共享锁且无未合并子 worktree；合并始终仅在本地执行（内部部门主分支与 `syncWorktree` 走三路 `--no-ff` 保基线，根主分支默认走 `--squash` 线性单提交，同时识别 `MERGE_HEAD` 与 `.git/SQUASH_MSG` 冲突现场）且过滤 Steward 状态目录；状态落盘严禁含未脱敏工具参数，`hydrate()` 只写内存不回写 `status/*.json`。

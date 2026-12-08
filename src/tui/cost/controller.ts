@@ -15,6 +15,8 @@ import { renderCostView } from "./render.js";
 import type { CostAgentRow, CostSnapshot, CostSnapshotInput, CostTab, CostViewState } from "./types.js";
 
 const LIVE_THROTTLE_MS = 250;
+const ERROR_RETRY_INITIAL_MS = 500; // 读盘失败后的首次自动重试间隔
+const ERROR_RETRY_MAX_MS = 2000; // 持续故障时的重试间隔上限（限频，避免空转读盘）
 
 export interface CostHostBridge {
 	getCtx(): ExtensionContext | undefined;
@@ -162,6 +164,8 @@ export class CostOverlayComponent implements Component {
 	private disposed = false;
 	private dirty = true;
 	private lastRefreshAt = 0;
+	/** 错误画面自动重试的当前间隔：失败一次翻倍，成功读盘后复位。 */
+	private errorRetryDelay = ERROR_RETRY_INITIAL_MS;
 	private lastHeight = 24;
 
 	private snapshot: CostSnapshot | undefined;
@@ -220,9 +224,9 @@ export class CostOverlayComponent implements Component {
 
 	invalidate(): void {}
 
-	private scheduleRefresh(): void {
+	private scheduleRefresh(delay = LIVE_THROTTLE_MS): void {
 		if (this.disposed || this.timer) return;
-		const wait = Math.max(0, LIVE_THROTTLE_MS - (Date.now() - this.lastRefreshAt));
+		const wait = Math.max(0, delay - (Date.now() - this.lastRefreshAt));
 		this.timer = setTimeout(() => {
 			this.timer = undefined;
 			if (!this.disposed) this.tui.requestRender();
@@ -248,6 +252,8 @@ export class CostOverlayComponent implements Component {
 			this.loadError = undefined;
 			this.dirty = false;
 			this.lastRefreshAt = Date.now();
+			// 读盘已恢复：重试间隔复位，避免下次偶发失败直接跳到上限。
+			this.errorRetryDelay = ERROR_RETRY_INITIAL_MS;
 		} catch (error) {
 			this.snapshot = undefined;
 			this.clearDetail();
@@ -267,11 +273,27 @@ export class CostOverlayComponent implements Component {
 		);
 	}
 
+	/**
+	 * 错误画面的限频自动重试：失败一次把间隔翻倍（上限 ERROR_RETRY_MAX_MS）。
+	 *
+	 * 无按键、无订阅事件时也能在数据修好后自动恢复；复用 `scheduleRefresh` 的定时器句柄，
+	 * 已经排着刷新帧时不重复挂，`dispose()` 统一撤销。
+	 */
+	private scheduleErrorRetry(): void {
+		if (this.disposed || this.timer) return;
+		const delay = this.errorRetryDelay;
+		this.errorRetryDelay = Math.min(ERROR_RETRY_MAX_MS, this.errorRetryDelay * 2);
+		this.scheduleRefresh(delay);
+	}
+
 	render(width: number): string[] {
 		const height = Math.max(10, this.tui.terminal?.rows || 24);
 		this.lastHeight = height;
 		const snapshot = this.ensureSnapshot();
-		if (!snapshot) return this.errorLines(width, height);
+		if (!snapshot) {
+			this.scheduleErrorRetry();
+			return this.errorLines(width, height);
+		}
 		const cfg = this.bridge.getViewConfig();
 		const palette = createPalette(this.theme, Boolean(cfg?.ascii));
 		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents);

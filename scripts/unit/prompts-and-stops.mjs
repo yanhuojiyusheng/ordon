@@ -3,6 +3,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -438,6 +439,173 @@ await check("prompts：/steward 下发任务时按花名册单次隐藏注入建
 
 		await handlers.get("session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("状态块：段落标记缩进统一识别 Unicode 空白与既有零宽集合，普通正文、断行与字符逐字保持", async () => {
+	const { sanitizeSectionPayload } = await load("workflow/inject.js");
+	// 行首非可见空白后的段落标记一律缩进两格；既有零宽字符必须原样保留，不做清洗。
+	const invisibleHeads = [" ", "\t", "\u00a0", "\u3000", "\ufeff", "\u200b", "\u200c", "\u200d", "\u2060"];
+	for (const ch of invisibleHeads) {
+		const input = `${ch}[body]\n${ch}</note>\n普通正文`;
+		assert(
+			sanitizeSectionPayload(input) === `  ${ch}[body]\n  ${ch}</note>\n普通正文`,
+			`行首 ${JSON.stringify(ch)} 后的段落标记应统一缩进两格且字符逐字保留：${JSON.stringify(sanitizeSectionPayload(input))}`,
+		);
+	}
+
+	const mixed = "第一段\r\n第二段\n  [body]\n\t</note>\n第三段 \u200b 正文";
+	assert(
+		sanitizeSectionPayload(mixed) === "第一段\n第二段\n    [body]\n  \t</note>\n第三段 \u200b 正文",
+		`CRLF 归一、既有缩进保留与断行行为应稳定：${JSON.stringify(sanitizeSectionPayload(mixed))}`,
+	);
+	const inline = "保留行内 [inline] 与 </x> 标记，不因缩进而破坏正文";
+	assert(sanitizeSectionPayload(inline) === inline, `行内标记不得被缩进：${JSON.stringify(sanitizeSectionPayload(inline))}`);
+	const zeroWidthBody = "夹杂\u200b零宽的普通正文";
+	assert(sanitizeSectionPayload(zeroWidthBody) === zeroWidthBody, "正文中的零宽字符必须逐字节保留");
+});
+
+await check("Persona：rename 失败只清本次独占的 tmp，占位目标与临时哨兵都原样保留", async () => {
+	const { join } = await import("node:path");
+	const { tmpdir } = await import("node:os");
+	const { stewardPaths } = await load("project/paths.js");
+	const { writeMemberPersona } = await load("prompts/roles.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-persona-atomic-"));
+	try {
+		const paths = stewardPaths(dir);
+		mkdirSync(paths.agents, { recursive: true });
+		const file = join(paths.agents, "w1.md");
+		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		mkdirSync(file, { recursive: true });
+		writeFileSync(join(file, "keep.txt"), "占位目录里的旧内容");
+		const sentinel = `${file}.${process.pid}.tmp`;
+		writeFileSync(sentinel, "预存哨兵");
+		let failed;
+		try {
+			writeMemberPersona(paths, "w1", "新人设");
+		} catch (error) {
+			failed = error;
+		}
+		assert(failed, "目标被目录占住时人设写入必须失败");
+		assert(statSync(file).isDirectory(), "写失败不得动旧目标");
+		assert(readFileSync(join(file, "keep.txt"), "utf8") === "占位目录里的旧内容", "旧目标内容必须原样保留");
+		assert(readFileSync(sentinel, "utf8") === "预存哨兵", "预存同名 tmp 不是本次创建，必须原样保留");
+		assert(
+			readdirSync(paths.agents).every((name) => name === "w1.md" || name === `w1.md.${process.pid}.tmp`),
+			`rename 失败不得残留本次 tmp：${JSON.stringify(readdirSync(paths.agents))}`,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("回执摘要：失败回执与长答复都把「详见」后缀算进 600 上限，主文本与后缀仍可读", async () => {
+	const { summarizeReceipt } = await load("workflow/report.js");
+	const reportFileName = "t-report-limit.md";
+	const error = `E${"x".repeat(620)}`;
+	const failure = summarizeReceipt("", error, "t-error-limit", reportFileName, 600);
+	assert(failure.length <= 600, `失败回执不得超过 600，实际 ${failure.length}`);
+	assert(failure.includes("详见") && failure.includes(reportFileName), `失败回执必须保留详见后缀：${failure}`);
+	assert(failure.startsWith(`[task t-error-limit failed] E`), `失败回执必须保留主文本开头：${failure}`);
+
+	const longReply = `结论：${"正文".repeat(305)}`;
+	const long = summarizeReceipt(longReply, undefined, "t-long-limit", reportFileName, 600);
+	assert(long.length <= 600, `长答复回执不得超过 600，实际 ${long.length}`);
+	assert(long.includes("已摘要") && long.includes(reportFileName), `长答复回执必须保留详见后缀：${long}`);
+	assert(long.startsWith("结论：正文"), `长答复回执必须保留主文本开头：${long}`);
+});
+
+await check("M13：`--password/--api-key` 这类空格取值的命令行参数也要脱敏，不得原样进超时诊断", () => {
+	// 超时诊断（toolSummary）最终会写进报告与回执：M13 只认 `KEY=value` 赋值式，
+	// 空格传值的长选项（`deploy --password <明文>`）会整串原样落盘。
+	const command = "deploy --password hunter2plain --api-key AKIA1234567890 --region cn-north-1";
+	const summary = hostModule.describeToolForTimeout("bash", { command }).toolSummary;
+	assert(!summary.includes("hunter2plain"), `超时摘要不得含 --password 的明文：${summary}`);
+	assert(!summary.includes("AKIA1234567890"), `超时摘要不得含 --api-key 的明文：${summary}`);
+	assert(summary.includes("deploy") && summary.includes("--password"), `参数名与命令头要保留可读性：${summary}`);
+
+	const redacted = hostModule.redactCommandSecrets(command);
+	assert(!redacted.includes("hunter2plain") && !redacted.includes("AKIA1234567890"), `redactCommandSecrets 应遮蔽空格取值：${redacted}`);
+	assert(redacted.includes("--region cn-north-1"), `非敏感选项不该被误伤：${redacted}`);
+});
+
+await check("M13：相邻 flag 不得被前一个无值敏感选项吞掉，值型空格/等号/引号与幂等一并对齐", () => {
+	// `--no-auth --api-key <值>`：`--no-auth` 自身带 AUTH 关键词但没有值，合成一条正则时它会把
+	// `--api-key` 当成自己的值吞掉，真正的密钥反而原样留在摘要里。
+	const secret = "AKIAZXCVBNM12345678";
+	const command = `deploy --no-auth --api-key ${secret} --region cn-north-1`;
+	const redacted = hostModule.redactCommandSecrets(command);
+	assert(!redacted.includes(secret), `相邻 flag 之后的 --api-key 值必须脱敏：${redacted}`);
+	assert(redacted.includes("--no-auth"), `无值的敏感选项名本身原样保留：${redacted}`);
+	assert(redacted.includes("--region cn-north-1"), `非敏感选项不该被误伤：${redacted}`);
+	const summary = hostModule.describeToolForTimeout("bash", { command }).toolSummary;
+	assert(!summary.includes(secret), `超时摘要同样不得含相邻 flag 后的明文：${summary}`);
+	// 值型：等号 / 双引号 / 单引号 都要盖，且不得二次变形（幂等）。
+	const eq = hostModule.redactCommandSecrets(`--password=${secret}`);
+	const quoted = hostModule.redactCommandSecrets(`--token "${secret}"`);
+	const single = hostModule.redactCommandSecrets(`--secret-key '${secret}'`);
+	assert(!eq.includes(secret) && !quoted.includes(secret) && !single.includes(secret), `等号/引号形取值都要脱敏：${eq} | ${quoted} | ${single}`);
+	for (const once of [eq, quoted, single, redacted]) {
+		assert(hostModule.redactCommandSecrets(once) === once, `二次脱敏必须幂等：${once}`);
+	}
+	// 无值尾部 flag 与普通散文不误伤。
+	assert(hostModule.redactCommandSecrets("deploy --api-key") === "deploy --api-key", "没有取值的敏感选项保持原样");
+	assert(hostModule.redactCommandSecrets("token 说明见文档") === "token 说明见文档", "散文里的 token 不是命令行参数");
+	// 多行日志：无值敏感选项后的换行不得跨行吞掉下一行报错头；同行 Tab 分隔值仍须脱敏。
+	const multiline = "deploy --no-auth\nError: connection refused\nNext: retry";
+	assert(hostModule.redactCommandSecrets(multiline) === multiline, `换行不得被 --no-auth 跨行吞并：${hostModule.redactCommandSecrets(multiline)}`);
+	const tabSecret = hostModule.redactCommandSecrets(`deploy --api-key\t${secret}`);
+	assert(!tabSecret.includes(secret), `同行 Tab 分隔的敏感参数值仍应脱敏：${tabSecret}`);
+});
+
+await check("M13：任务失败结算的回执、tracker 与 timeline.jsonl 一律脱敏，不得泄露命令行密钥", async () => {
+	const { summarizeReceipt } = await load("workflow/report.js");
+	const secret = "sk-stewardleaktest987654321";
+	const rawErr = `curl --token ${secret} --password=plainpass99 failed`;
+	const summary = summarizeReceipt("", rawErr, "t-m13-receipt", "t-m13-receipt.md");
+	assert(!summary.includes(secret) && !summary.includes("plainpass99"), `summarizeReceipt 不得泄露失败原因中的密钥：${summary}`);
+
+	const { dir, paths } = freshProject("m13-settle-viz");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "乙一", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const receipts = [];
+	const vizEvents = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-m13-settle",
+		deliverToBoss: (text) => receipts.push(text),
+		onViz: (event) => vizEvents.push(event),
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+	rt.pool.runTask = async () => ({ status: "failed", text: "", error: rawErr });
+	try {
+		const created = await rt.createTask("w1", "触发失败脱敏测试");
+		await rt.settlePending(5_000);
+		assert(receipts.length > 0, "应向 boss 投递失败回执");
+		const joinedReceipts = receipts.join("\n");
+		assert(
+			!joinedReceipts.includes(secret) && !joinedReceipts.includes("plainpass99"),
+			`失败回执不得泄露密钥：${joinedReceipts}`,
+		);
+		const receiptViz = vizEvents.filter((event) => event.kind === "message" && event.messageKind === "receipt" && event.taskId === created.taskId);
+		assert(receiptViz.length > 0, `onViz 应收到本次失败回执事件（将写入 timeline.jsonl）：${JSON.stringify(vizEvents)}`);
+		const serializedViz = JSON.stringify(receiptViz);
+		assert(
+			!serializedViz.includes(secret) && !serializedViz.includes("plainpass99"),
+			`timeline.jsonl 落盘事件不得泄露未脱敏密钥：${serializedViz}`,
+		);
+		const statusNote = rt.tracker.get("w1")?.note ?? "";
+		assert(
+			!statusNote.includes(secret) && !statusNote.includes("plainpass99"),
+			`tracker 状态备注不得泄露密钥：${statusNote}`,
+		);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

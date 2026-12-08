@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
 	DEFAULT_CONFIG,
@@ -14,6 +14,7 @@ import {
 	runStewardCommand,
 	saveTeam,
 	statusModule,
+	useMockTimers,
 	visibleWidth,
 } from "./lib/context.mjs";
 
@@ -668,6 +669,96 @@ await check("view/controller：团队数据读失败出可读错误行、数据�
 	}
 });
 
+await check("view/controller：错误画面按 500/1000/2000ms 限频重试、无输入自动恢复、关闭即撤定时器", () => {
+	const clock = useMockTimers();
+	const feed = new ViewFeed();
+	const base = makeSnapshotSource(makeTeamFixture(1, 2));
+	let broken = true;
+	let failedReads = 0;
+	const source = {
+		...base,
+		handoverCounts: () => {
+			if (broken) {
+				failedReads += 1;
+				throw new Error("loadHandover failed: handover.json 解析失败");
+			}
+			return new Map();
+		},
+	};
+	let frames = 0;
+	let lastText = "";
+	let comp;
+	comp = new StewardViewComponent(
+		{
+			terminal: { rows: 28, columns: 100 },
+			requestRender() {
+				frames += 1;
+				lastText = stripTerminalSequences(comp.render(100).join("\n"));
+			},
+		},
+		fakeTheme("dark"),
+		feed,
+		{
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: true }),
+		},
+		[],
+		() => {},
+	);
+	try {
+		// 1. 冷启动失败：可读错误行 + 只挂一个 500ms 重试（不是同步递归渲染）。
+		const errText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(errText.includes("读取团队数据失败"), `初始失败应出错误画面：${errText.slice(0, 120)}`);
+		assert(frames === 0 && failedReads === 1, `首次失败只应读盘一次、不递归渲染：frames=${frames} reads=${failedReads}`);
+		assert(clock.scheduled.length === 1 && clock.scheduled[0].ms === 500, `首次重试应在 500ms：${JSON.stringify(clock.scheduled)}`);
+
+		// 2. 持续故障：间隔精确按 500 → 1000 → 2000 → 2000 翻倍限频，500ms 前不得重试。
+		clock.tick(499);
+		assert(frames === 0, `500ms 前不得重试，实际已渲染 ${frames} 次`);
+		clock.tick(1);
+		assert(frames === 1 && failedReads === 2 && lastText.includes("读取团队数据失败"), "500ms 应重试一次并保持错误画面");
+		assert(clock.scheduled[1]?.ms === 1000, `第二次重试应拉长到 1000ms：${JSON.stringify(clock.scheduled)}`);
+		clock.tick(1000);
+		assert(frames === 2 && failedReads === 3, `1000ms 后应再次重试：frames=${frames}`);
+		assert(clock.scheduled[2]?.ms === 2000, `第三次重试应拉长到 2000ms：${JSON.stringify(clock.scheduled)}`);
+		clock.tick(2000);
+		assert(frames === 3 && failedReads === 4, `2000ms 后应再次重试：frames=${frames}`);
+		clock.tick(2000);
+		assert(frames === 4 && failedReads === 5, `持续故障恒定 2000ms 上限：frames=${frames}`);
+		assert(clock.scheduled[3]?.ms === 2000 && clock.scheduled[4]?.ms === 2000, `上限后间隔应恒为 2000ms：${JSON.stringify(clock.scheduled)}`);
+
+		// 3. 数据恢复：不按任何键、不发任何事件，下一次重试把画面自动带回正常视图。
+		broken = false;
+		clock.tick(2000);
+		assert(frames === 5, `恢复后应再重试一帧：frames=${frames}`);
+		assert(!lastText.includes("读取团队数据失败") && lastText.includes("前端部"), `自动恢复后应渲染正常画面：${lastText.slice(0, 200)}`);
+
+		// 4. 恢复后再次失败：间隔从 500ms 重新起算，而不是沿用 2000ms。
+		broken = true;
+		const refailText = stripTerminalSequences(comp.render(100).join("\n"));
+		assert(refailText.includes("读取团队数据失败"), "恢复后再次失败应重新出错误画面");
+		assert(clock.scheduled.at(-1).ms === 500, `再次失败应从 500ms 起算：${JSON.stringify(clock.scheduled)}`);
+		clock.tick(499);
+		assert(frames === 5, `再次失败后 500ms 前不得重试：frames=${frames}`);
+		clock.tick(1);
+		assert(frames === 6 && clock.scheduled.at(-1).ms === 1000, `500ms 重试后下一间应为 1000ms：frames=${frames}`);
+
+		// 5. 错误态定时器仍挂着就 dispose：应清掉该句柄，推进时钟不再新帧。
+		const pending = clock.scheduled.at(-1).handle;
+		const framesBeforeDispose = frames;
+		comp.dispose();
+		assert(clock.cleared.includes(pending), "dispose 应清掉挂着的错误重试定时器");
+		clock.tick(5000);
+		assert(frames === framesBeforeDispose, `dispose 后推进时钟不应再渲染：${frames - framesBeforeDispose} 次`);
+	} finally {
+		comp.dispose();
+		clock.restore();
+	}
+});
+
 await check("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回与系统消息", async () => {
 	const { dir } = freshProject("view-runtime-viz");
 	const events = [];
@@ -1057,6 +1148,70 @@ await check("view/tasks-persistence：在途任务与结单/停止历史跨重�
 	} finally {
 		await rt1.stopAndWait();
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("view/snapshot-frame：正常入口每帧只加载一次工作树映射且下一帧分支可见", async () => {
+	const { dir, paths } = freshProject("view-snapshot-worktree-once");
+	const team = makeTeamFixture(1, 2);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-view-snapshot-frame", deliverToBoss: () => {} });
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	rt.pool.abort = async () => {};
+	const activeTask = "t-frame-worktree";
+	let loads = 0;
+	let branch = `steward/${activeTask}`;
+	let realWorktreeList;
+	try {
+		rt.reload();
+		// 进入正常视图入口前写入一条在途任务；分支故意不写进账本，强制快照回查工作树映射。
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set(activeTask, {
+				taskId: activeTask,
+				target: "w1_1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "验证帧内工作树快照",
+				state: "active",
+				createdAt: 1,
+			});
+			markDirty();
+		});
+
+		realWorktreeList = rt.worktrees.worktreeList.bind(rt.worktrees);
+		// 只替身索引读取本身：每次真实快照入口应只经过这里一次；下一帧必须能读回新分支。
+		rt.worktrees.worktreeList = () => {
+			loads += 1;
+			return [{ taskId: activeTask, branch }];
+		};
+		const statuses = new Map([["w1_1", { state: "running", taskId: activeTask }]]);
+		const source = {
+			...makeSnapshotSource(team),
+			statuses: () => statuses,
+			worktreeBranches: () => new Map(rt.worktreeList().map((rec) => [rec.taskId, rec.branch])),
+			inFlightTasks: (worktreeBranches) => rt.inFlightTasks(worktreeBranches),
+			pendingTasks: () => new Map(),
+			reload: () => rt.reload(),
+		};
+		const feed = new ViewFeed();
+		const snapshotCtx = { inMode: true, bossCost: 0, bossTokens: 0, now: 1 };
+		const memberOf = (snapshot) => snapshot.departments.flatMap((dept) => dept.members).find((member) => member.name === "w1_1");
+
+		const first = buildViewSnapshot(source, feed, snapshotCtx);
+		assert(loads === 1, `同一帧应只加载一次工作树映射，实际 ${loads} 次`);
+		assert(memberOf(first)?.worktreeBranch === branch, `成员卡应共享帧内工作树分支：${JSON.stringify(memberOf(first))}`);
+		assert(first.tasks.find((task) => task.taskId === activeTask)?.worktreeBranch === branch, `在途任务应共享帧内工作树分支：${JSON.stringify(first.tasks)}`);
+
+		branch = `steward/${activeTask}-next`;
+		loads = 0;
+		const second = buildViewSnapshot(source, feed, { ...snapshotCtx, now: 2 });
+		assert(loads === 1, `下一帧应重新加载一次工作树映射，实际 ${loads} 次`);
+		assert(memberOf(second)?.worktreeBranch === branch, `下一帧成员卡应看到新分支：${JSON.stringify(memberOf(second))}`);
+		assert(second.tasks.find((task) => task.taskId === activeTask)?.worktreeBranch === branch, `下一帧在途任务应看到新分支：${JSON.stringify(second.tasks)}`);
+	} finally {
+		if (realWorktreeList) rt.worktrees.worktreeList = realWorktreeList;
+		await rt.stopAndWait();
 	}
 });
 
@@ -1650,6 +1805,58 @@ await check("view/timeline-compact：压缩读盘之后、rename 之前到达的
 	assert(!existsSync(`${paths.timeline}.tmp.${process.pid}`), "压缩临时文件应已被 rename 消费");
 });
 
+await check("view/timeline-compact：rename 失败只清理本次 tmp，原目标不动且不阻塞启动", () => {
+	const { paths } = freshProject("view-timeline-compact-rename-fail");
+	const line = (i) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
+	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
+	const feed = new ViewFeed();
+	let hooked = 0;
+	// 注入点在 rename 前一瞬：把目标换成目录，制造可重复的 rename 失败。
+	feed.compactRenameHook = () => {
+		hooked += 1;
+		rmSync(paths.timeline);
+		mkdirSync(paths.timeline, { recursive: true });
+	};
+	try {
+		feed.attachTimeline(paths.timeline);
+	} finally {
+		feed.compactRenameHook = undefined;
+	}
+	assert(hooked === 1, `压缩应恰好经注入点一次，实际 ${hooked}`);
+	assert(statSync(paths.timeline).isDirectory(), "写失败不得动原目标");
+	assert(
+		!readdirSync(dirname(paths.timeline)).some((name) => name.includes(".tmp")),
+		`rename 失败不得残留 tmp：${JSON.stringify(readdirSync(dirname(paths.timeline)))}`,
+	);
+	assert(feed.messages.length === 500, `压缩失败不得阻塞启动（应仍载入最近 500 条）：${feed.messages.length}`);
+});
+
+await check("view/timeline-compact：tmp 写好之后补读/追加抛错也要清掉本次 tmp，原错误不外泄", () => {
+	const { paths } = freshProject("view-timeline-compact-throw");
+	const line = (i) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
+	const seed = Array.from({ length: 502 }, (_, i) => line(i)).join("\n");
+	writeFileSync(paths.timeline, `${seed}\n`, "utf8");
+	const feed = new ViewFeed();
+	let hooked = 0;
+	feed.compactDrainHook = () => {
+		hooked += 1;
+		// tmp 已经写成功，此刻补读/追加/钩子抛错：旧 helper 认为「没创建」，tmp 会残留。
+		throw new Error("补读失败");
+	};
+	try {
+		feed.attachTimeline(paths.timeline);
+	} finally {
+		feed.compactDrainHook = undefined;
+	}
+	assert(hooked === 1, `压缩应恰好走到补读钩子一次，实际 ${hooked}`);
+	assert(
+		!readdirSync(dirname(paths.timeline)).some((name) => name.includes(".tmp")),
+		`tmp 已写出后再抛错也不得残留：${JSON.stringify(readdirSync(dirname(paths.timeline)))}`,
+	);
+	assert(readFileSync(paths.timeline, "utf8") === `${seed}\n`, "压缩失败不得改写原时间线");
+	assert(feed.messages.length === 500, `压缩失败不得阻塞启动（应仍载入最近 500 条）：${feed.messages.length}`);
+});
+
 await check("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁，窗口内到达的行一条不丢（R-29）", async () => {
 	const { spawn } = await import("node:child_process");
 	const { paths } = freshProject("view-timeline-append-lock");
@@ -2140,6 +2347,41 @@ await check("view：流水线主日志缺尾换行时自动补分隔，28 列帮
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+await check("view：矮终端帮助浮层截断时给出未显示行数，高窗口不误报", async () => {
+	const feed = new ViewFeed();
+	const snap = buildViewSnapshot(makeSnapshotSource(makeTeamFixture(0, 0)), feed, {
+		inMode: true,
+		bossCost: 0,
+		bossTokens: 0,
+		now: 2000,
+	});
+	const renderHelp = (w, h) => {
+		const layout = computeLayout(snap, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
+		const geo = helpOverlayGeometry(layout, false);
+		const lines = renderViewLines(snap, layout, createPalette(undefined, false), {
+			now: 2000,
+			selectedId: "boss",
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: true,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			linkMode: "none",
+			arrows: [],
+		}).map((l) => stripTerminalSequences(l));
+		return { geo, lines };
+	};
+	const short = renderHelp(28, 12);
+	assert(short.geo, "28×12 下帮助浮层应存在");
+	const lastRow = short.lines[short.geo.y + short.geo.boxH - 2] ?? "";
+	assert(/… 还有 \d+ 行放不下/.test(lastRow), `矮终端最后一行应提示未显示行数：${JSON.stringify(lastRow)}`);
+	assert(short.lines[short.geo.y + short.geo.boxH - 2].includes("│"), "提示行不得覆盖左右边框");
+	const tall = renderHelp(80, 40);
+	assert(tall.geo && !tall.lines.some((l) => l.includes("放不下")), "高窗口放得下全部行时不得写截断提示");
+	assert(tall.lines.some((l) => l.includes("淡点线")), "高窗口应完整画出最后一条图例");
 });
 
 await check("view：多级树形部门全量展示（不按两级裁剪）、树序排列且列头/列表/详情均显示父子层级", async () => {

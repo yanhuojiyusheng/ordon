@@ -4,8 +4,8 @@ import { ProjectBusyError } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
-import { readTasks } from "./task-journal.js";
-import type { TaskStore } from "./task-store.js";
+import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
+import { readTaskLedger, type TaskStore } from "./task-store.js";
 import {
 	acquireWorktreeLock,
 	createWorktree,
@@ -26,16 +26,27 @@ import {
 	removeHeldLockFile,
 	removeWorktree,
 	repoRoot,
+	resolveMergeTarget,
 	reviewBaseOf,
 	shouldIsolateTask,
 	shouldKeepWorktree,
 	syncWorktree,
 	worktreeGitLockFile,
 	worktreeLockFile,
+	type MergeTargetPlan,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
 } from "./worktree.js";
 import { departmentBy, parentOf } from "../team/department.js";
+
+/** 部门主分支懒建的并发等待窗口：`git worktree add` 通常几百毫秒，留足另一个前台把目录与登记落盘。 */
+const DEPARTMENT_CREATE_WAIT_MS = 4_000;
+const DEPARTMENT_CREATE_POLL_MS = 150;
+
+/** 同步小睡：懒建是同步入口，跨进程等待只能阻塞轮询（窗口短、只在失败路径上，不进热路径）。 */
+function sleepMs(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 /**
  * 协调并行写任务的隔离 worktree：分配锁、切换目录、预览、合并与丢弃。
@@ -321,27 +332,115 @@ export class WorktreeCoordinator {
 	}
 
 	private dependentsRefusal(taskId: string, verb: string, records?: WorktreeRecord[]): string | undefined {
-		const dependents = this.dependentWorktrees(taskId, records);
-		if (dependents.length === 0) return undefined;
-		return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+		const list = records ?? this.worktreeList();
+		const dependents = this.dependentWorktrees(taskId, list);
+		if (dependents.length > 0) {
+			return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+		}
+		return this.unknownBaselineRefusal(list.find((entry) => entry.taskId === taskId), verb, list);
 	}
 
-	private inFlightRefusal(taskId: string): string | undefined {
-		return readTasks(this.paths).some((task) => task.taskId === taskId)
-			? `任务 ${taskId} 还未完成。请恢复原会话继续任务，或先停止该任务。`
-			: undefined;
+	/**
+	 * 索引丢过之后重建的下级记录只剩 taskId 与分支：`base` 与 `parentTaskId` 都没了。它们**可能**仍是该部门分支
+	 * 的下级，只是没有任何字段能证实；而部门分支一旦被删，这些记录就永久失去合并目标（`mergeWorktree` 对缺基线
+	 * 的记录一律拒绝，也不替人猜目标）。所以宁可拒绝，也不拿猜测换一次「看起来成功」的清理。
+	 */
+	private unknownBaselineRefusal(
+		record: WorktreeRecord | undefined,
+		verb: string,
+		records: readonly WorktreeRecord[],
+	): string | undefined {
+		if (!record || !isDepartmentWorktree(record)) return undefined;
+		const stateOf = (entry: WorktreeRecord) => entry.stateRoot ?? this.cwd;
+		const unknowns = records.filter(
+			(entry) => entry.taskId !== record.taskId && entry.base === "" && stateOf(entry) === stateOf(record),
+		);
+		if (unknowns.length === 0) return undefined;
+		return `拒绝${verb} ${record.taskId}：同一状态目录还有 ${unknowns.length} 项工作树缺少基线记录（${unknowns.map((entry) => entry.taskId).join("、")}），无法确认它们是否以下级身份依赖该部门分支；请先恢复 worktree 索引（或逐项核对后单独处理），否则这些下级会永久失去基线分支与合并目标。`;
+	}
+
+	/**
+	 * 执行凭据：账本行上仍挂着未结算的执行快照 `run`（在途/排队/返工登记），或无 sessionId 返工登记
+	 * 写下的目录认领 `worktreeClaim`。两者是同一凭据的两种落点，由 `clearTaskRun` 在交卷/失败/停止/
+	 * 结单/恢复清理时同时清除。prune / merge / drop 三个入口共用这一个判据：旧 `active` 行若已无凭据
+	 * （如旧版本的失败单），就不得再挡住验收与清理。
+	 *
+	 * 已交卷待验收（`pending_review` 且 `reportedDone`）的行不算凭据：交付登记与收尾是两步，任一步被
+	 * 跳过都会留下残留 `run`（如返工轮尚未起跑就收到 `report(done)`），它一旦被当凭据就会永久拒绝验收。
+	 */
+	private executionClaimRefusal(taskId: string): string | undefined {
+		const row = readTaskLedger(this.paths).get(taskId);
+		if (!row) return undefined;
+		if (isDeliveredAwaitingReview(this.paths, row)) return undefined;
+		if (!row.run && !row.worktreeClaim) return undefined;
+		const where = row.run?.reworkWorktree?.path ?? row.run?.started?.worktree?.path ?? row.worktreeClaim?.path;
+		// 交卷登记已落盘（待验收 / reportedDone）但 run 还在：`settleDeliveredReport` 的收尾（重命名报告、摘 run）
+		// 可能在另一个前台或刚要发生。这不是「仍在执行」，而是随时会结束的发布窗口，文案必须可重试。
+		if (row.reportedDone === true || row.state === "pending_review") {
+			return `任务 ${taskId} 的交付报告正在发布${where ? `（执行凭据仍占用 ${where}）` : ""}，该窗口通常瞬间结束。请稍后重试验收/清理；若持续存在，先用 worktree show 与任务状态核对报告与交卷是否已落盘。`;
+		}
+		return `任务 ${taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`;
 	}
 
 	private discardValidityRefusal(record: WorktreeRecord): string | undefined {
 		const validity = inspectWorktreeValidity(record);
 		if (!validity.valid) return undefined;
-		return `拒绝丢弃 ${record.taskId}：隔离目录仍有未合入有效内容（${validity.reason}）。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
+		// 「缺少基线记录」是**无法判定**，不是「确有未合入内容」：把它说成后者会让人以为只能 force 硬删。
+		const unknownBaseline = record.base === "" || validity.reason.includes("缺少基线记录") || validity.reason.includes("基线未知");
+		const why = unknownBaseline
+			? `无法确认该目录是否还有未合入内容（${validity.reason}），恢复基线记录后可重新判定`
+			: `隔离目录仍有未合入有效内容（${validity.reason}）`;
+		return `拒绝丢弃 ${record.taskId}：${why}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
 	}
 
-	private mainWriterRefusal(record: WorktreeRecord | undefined, options: { mainWriter?: string; targetDir?: string }): string | undefined {
-		const mergesIntoRoot = !options.targetDir && !record?.parentPath;
-		if (!mergesIntoRoot || !options.mainWriter) return undefined;
+	private mainWriterRefusal(isNested: boolean, options: { mainWriter?: string }): string | undefined {
+		// 是否合入根主分支必须用与实际 merge 同源的 canonical target 判定：
+		// 旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍属根目标，不得误当嵌套部门而跳过主目录写者互斥。
+		if (isNested || !options.mainWriter) return undefined;
 		return `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`;
+	}
+
+	/**
+	 * 返工/恢复复用**既有隔离目录**的登记守卫：短同步区间内先取该目录共享锁，复查索引与目录仍在，
+	 * 再执行 `run`（账本登记）并立即释放；不得跨 `await` 持锁。
+	 *
+	 * 与 `pruneWorktrees` 的目录独占锁构成真正的互斥：
+	 * - 先登记：登记在共享锁内落盘，prune 拿到独占锁后重读账本 → 保留；
+	 * - 先清理：prune 已删目录并释放独占锁，这里复查发现索引/目录失联 → 明确拒绝，`run` 不执行
+	 *   （因此没有账本写入、没有返工消息）；
+	 * - 目录被合并/丢弃/验收独占时同样当场拒绝，不排队等待。
+	 */
+	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string } {
+		const lockPath = worktreeLockFile(expected.stateRoot ?? this.cwd, taskId, this.paths.teamName);
+		let release: () => void;
+		try {
+			release = acquireWorktreeLock(lockPath, "shared");
+		} catch (error) {
+			if (error instanceof ProjectBusyError) {
+				return {
+					ok: false,
+					reason: `原任务的隔离目录正在被合并、丢弃或验收占用（${expected.path}），本轮返工未登记、未发出。请等该操作结束或稍后重试。`,
+				};
+			}
+			throw error;
+		}
+		try {
+			const current = this.worktreeOf(taskId);
+			if (!current || current.path !== expected.path || current.createdAt !== expected.createdAt || !existsSync(expected.path)) {
+				return {
+					ok: false,
+					reason: `原任务的 worktree 已不存在或已被替换（${expected.path}），本轮返工未登记、未发出。请重新派活，或先恢复该隔离目录。`,
+				};
+			}
+			return { ok: true, value: run() };
+		} finally {
+			release();
+		}
+	}
+
+	/** 驻留成员在途的统一文案：源记录与 targetDir 对应记录共用，保证 merge/drop 判据同源。 */
+	private residentHoldersNote(activeHolders: string[], verb: string): string {
+		return `驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
 	}
 
 	/**
@@ -351,23 +450,70 @@ export class WorktreeCoordinator {
 	precheckSettle(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; mainWriter?: string; targetDir?: string; isMemberActive?: (member: string) => boolean } = {},
+		options: {
+			force?: boolean;
+			mainWriter?: string;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
+			isMemberActive?: (member: string) => boolean;
+			/**
+			 * 本次操作发起人的**已验证成员身份**，且仅限于「该成员会话同步等待回执」的入口
+			 * （`runtime-delivery` 的 member RPC：已核对花名册代次）。
+			 *
+			 * 目标部门树的驻留判据需要区分「发起人自合并」与「他人驻留」：部长在自己的回合里
+			 * 合入下属分支时 `isMemberActive(部长)` 必为真，若不做区分，部门主流程会被自己的
+			 * 在途态挡住。发起人确实是该目录的驻留者时，本次合并由它同步发起、它自己的会话正
+			 * 阻塞等待回执，不存在与其并发写入该目录的另一个自己，因此放行；其余驻留者仍拒绝。
+			 *
+			 * **CLI / boss 工具不得传**：前台没有可验证的成员身份，`focus` 之类的界面状态不是
+			 * actor，拿它填 requester 会让人借焦点冒充驻留部长；省略即失败关闭。
+			 */
+			requester?: string;
+		} = {},
 	): string | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
+		let resolved: ReturnType<typeof resolveMergeTarget> | undefined;
+		let targetRecord: WorktreeRecord | undefined;
 		if (action === "merge") {
-			const writer = this.mainWriterRefusal(record, options);
+			// 策略/目标参数冲突必须在弹确认、release-dir 与其他变更之前就拒绝（与 mergeWorktree 同一判定）。
+			resolved = resolveMergeTarget(record, {
+				...(options.targetDir ? { targetDir: options.targetDir } : {}),
+				...(options.strategy ? { strategy: options.strategy } : {}),
+			});
+			if (!resolved.ok) return resolved.reason;
+			const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 			if (writer) return writer;
+			// 嵌套合并会就地改写 targetDir 目录；目标若是受管部门工作树，必须与 drop 同一驻留判据：
+			// 驻留部长仍在执行/等待时合入会直接踩进其活目录（merge 只持 shared 锁，与驻留兼容），
+			// 所以驻留保护必须同时覆盖「源记录」和「目标记录」，不能只拦删树不拦改写。
+			targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 		}
 		if (action === "merge" || !options.force) {
-			const inFlight = this.inFlightRefusal(taskId);
-			if (inFlight) return inFlight;
+			const claim = this.executionClaimRefusal(taskId);
+			if (claim) return claim;
 		}
-		if (isDepartmentWorktree(record) && options.isMemberActive) {
-			const activeHolders = this.holdersOf(record.path).filter((member) => options.isMemberActive!(member));
-			if (activeHolders.length > 0) {
-				const verb = action === "merge" ? "合并" : "丢弃";
-				return `拒绝${verb} ${taskId}：驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
+		if (options.isMemberActive) {
+			const activeHoldersOf = (dir: string): string[] =>
+				this.holdersOf(dir).filter((member) => options.isMemberActive!(member));
+			if (isDepartmentWorktree(record)) {
+				const activeHolders = activeHoldersOf(record.path);
+				if (activeHolders.length > 0) {
+					const verb = action === "merge" ? "合并" : "丢弃";
+					return `拒绝${verb} ${taskId}：${this.residentHoldersNote(activeHolders, verb)}`;
+				}
+			}
+			if (
+				action === "merge" &&
+				targetRecord &&
+				targetRecord.taskId !== record.taskId &&
+				isDepartmentWorktree(targetRecord)
+			) {
+				// 发起人自身不是「他人驻留」：部长自合并由其同步发起且正等待回执，不会与自己并发写目录。
+				const otherHolders = activeHoldersOf(targetRecord.path).filter((member) => member !== options.requester);
+				if (otherHolders.length > 0) {
+					return `拒绝合并 ${taskId}：合并目标 ${targetRecord.taskId}（${targetRecord.path}）${this.residentHoldersNote(otherHolders, "合并")}`;
+				}
 			}
 		}
 		const dependents = this.dependentsRefusal(taskId, action === "merge" ? "合并" : "丢弃");
@@ -390,7 +536,10 @@ export class WorktreeCoordinator {
 			force?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
+			/** 操作发起人（见 `precheckSettle`）：仅用于豁免「发起人本人驻留」的目标树，不放宽他人驻留。 */
+			requester?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
 	): Promise<{ ok: boolean; message: string }> {
@@ -408,8 +557,13 @@ export class WorktreeCoordinator {
 			released.push(member);
 		}
 		const result = run();
-		if (result.ok || released.length === 0) return result;
-		return { ...result, message: `${result.message}${await this.rebindHolders(released, taskId, options.shouldRebind)}` };
+		if (released.length === 0) return result;
+		const restoreNote = await this.rebindHolders(released, taskId, options.shouldRebind);
+		// 成功不等于现场已清理：零提交 squash、被忽略的交付物、`strategy: "no-ff"` 保留历史都会留下目录与分支。
+		// 此时把部长静默挪回主目录会让它在根仓直写（manager 守卫生效）时无从下手，回执也必须交代归属。
+		const rebound = released.filter((member) => this.boundWorktrees.has(member));
+		const reboundNote = rebound.length > 0 ? `\n现场保留，驻留成员已重新绑定：${rebound.join("、")}` : "";
+		return { ...result, message: `${result.message}${reboundNote}${restoreNote}` };
 	}
 
 	/** 操作失败后把仍具资格的驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
@@ -447,6 +601,22 @@ export class WorktreeCoordinator {
 		if (!name) return undefined;
 		const id = departmentWorktreeId(name);
 		return this.worktreeList().find((record) => record.taskId === id && (isDepartmentWorktree(record) || record.department === name));
+	}
+
+	/**
+	 * 等并发赢家把部门主分支落到盘上（目录已 checkout、分支与记录一致）。
+	 *
+	 * 只在建树失败后调用：此时记录里还没有就绪的部门树，所以重新读到就绪记录必然是别人的成果，
+	 * 按 `created:false` 幂等返回即可，不必让调用方人工重试。
+	 */
+	private awaitRacedDepartmentWorktree(taskId: string): WorktreeRecord | undefined {
+		const deadline = Date.now() + DEPARTMENT_CREATE_WAIT_MS;
+		for (;;) {
+			const record = this.worktreeOf(taskId);
+			if (record && existsSync(record.path) && (!record.branch || currentBranch(record.path) === record.branch)) return record;
+			if (Date.now() >= deadline) return undefined;
+			sleepMs(DEPARTMENT_CREATE_POLL_MS);
+		}
 	}
 
 	/**
@@ -550,6 +720,17 @@ export class WorktreeCoordinator {
 				message: `已为部门「${name}」建立主分支 ${record.branch}（基线 ${record.base}，目录 ${record.path}）`,
 			};
 		} catch (error) {
+			// 走到这里说明调用前还没有就绪记录：此刻重新读到的就绪部门树必然来自并发赢家（另一个前台/进程正在
+			// `git worktree add`）。部门主分支是幂等资源，落败方不该让派活或 `worktree init` 因一次抢占位失败而整体失败。
+			const raced = this.awaitRacedDepartmentWorktree(deptId);
+			if (raced) {
+				return {
+					ok: true,
+					record: raced,
+					created: false,
+					message: `部门「${name}」主分支已由并发进程建成就绪：${raced.branch}（目录 ${raced.path}）`,
+				};
+			}
 			return { ok: false, message: `建立部门「${name}」主分支失败：${(error as Error).message}` };
 		}
 	}
@@ -649,18 +830,18 @@ export class WorktreeCoordinator {
 	}
 
 	/** 查找合并目标对应的受管工作树（合入根仓库时返回 undefined）。 */
-	private targetWorktreeFor(record: WorktreeRecord, targetDir?: string): WorktreeRecord | undefined {
+	private targetWorktreeFor(record: WorktreeRecord, plan: MergeTargetPlan, explicitTarget: boolean): WorktreeRecord | undefined {
+		// 只锁实际生效的规范目标：根目标（含 parentPath 指向根别名）没有受管工作树可锁。
+		if (!plan.isNested) return undefined;
 		const records = this.worktreeList();
-		if (targetDir) {
-			const byDir = records.find((entry) => entry.path === targetDir);
-			if (byDir) return byDir;
-		}
+		// 记录 path 建树时已 canonicalDir 规范化，这里直接与规范化目标比较，避免二次 realpath 抖动。
+		const byDir = records.find((entry) => entry.path === plan.targetDir);
+		if (byDir) return byDir;
+		// 显式覆盖了合并目标时，不得回落到原父任务/父目录：那会把不相干的目录锁住（甚至锁在错误的 git 锁上）。
+		if (explicitTarget) return undefined;
 		if (record.parentTaskId) {
 			const byId = records.find((entry) => entry.taskId === record.parentTaskId);
 			if (byId) return byId;
-		}
-		if (record.parentPath) {
-			return records.find((entry) => entry.path === record.parentPath);
 		}
 		return undefined;
 	}
@@ -669,13 +850,21 @@ export class WorktreeCoordinator {
 		taskId: string,
 		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
 	): { ok: boolean; message: string } {
-		const writer = this.mainWriterRefusal(this.worktreeOf(taskId), options);
+		const record = this.worktreeOf(taskId);
+		// 无记录时直接明说没有隔离 checkout，不再用「有无 targetDir/parentPath」的旧分类兜底判目标。
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		const resolved = resolveMergeTarget(record, {
+			...(options.targetDir ? { targetDir: options.targetDir } : {}),
+			...(options.strategy ? { strategy: options.strategy } : {}),
+		});
+		if (!resolved.ok) return { ok: false, message: resolved.reason };
+		const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 		if (writer) return { ok: false, message: writer };
 		return this.reviewWorktree(taskId, "合并", (record) => {
 			// 嵌套合并（如子任务/子部门 → 父部门主分支）期间，对目标工作树再加一把 shared 锁：
 			// - 与驻留该目录的部长 shared 锁兼容；
 			// - 与上级/另一进程对目标工作树的 exclusive merge/drop/prune 互斥，防止合到一半目标被删除。
-			const targetRecord = this.targetWorktreeFor(record, options.targetDir);
+			const targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 			let releaseTarget: (() => void) | undefined;
 			let releaseTargetGit: (() => void) | undefined;
 			if (targetRecord && targetRecord.taskId !== record.taskId) {
@@ -710,7 +899,7 @@ export class WorktreeCoordinator {
 					...(options.strategy ? { strategy: options.strategy } : {}),
 					...(options.message ? { message: options.message } : {}),
 				});
-				const mergeDestination = options.targetDir ?? record.parentPath ?? record.root;
+				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {
 					const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
 					return {
@@ -718,23 +907,53 @@ export class WorktreeCoordinator {
 						message: `合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
 					};
 				}
-				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
-				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
-					const detected = merged.ignoredOk === false
-						? "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。"
-						: `以下文件在被忽略的路径下，没有进入合并提交（共 ${merged.ignored?.length ?? 0} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
-					const listed = (merged.ignored ?? []).map((file) => `- ${file}`).join("\n");
+				// 零提交/未知都不得写成「已合并回（SHA）」，否则调用方会把旧 HEAD 当成这次新增的提交。
+				// 中性措辞：只说「本次没有创建新提交」；树内容相同或没有新提交都不能证明该分支历史已合入。
+				const mergeOutcome = merged.newCommit === true
+					? `已合并回 ${record.base}（${merged.commit ?? "?"}）`
+					: merged.newCommit === false
+						? `本次没有创建新提交（目标 HEAD ${merged.commit ?? "?"}），不能证明该分支历史已合入 ${record.base}`
+						: `无法确认本次是否创建新提交（目标 HEAD ${merged.commit ?? "未知"}）`;
+				// 零提交合并虽然「成功」，却不代表分支的独有历史进了基线：空提交、净零改动或手工 squash
+				// 都会让 squash 无暂存差异，而 `base..HEAD` 仍留着未合入提交。此时必须保留现场。
+				// no-ff 成功（含已是祖先）独有提交数为 0，会正常清理；OID 读不到的未知态按合入已成功的真实凭据清理。
+				const unmergedCommits = merged.unmergedCommits;
+				const keepsUnmergedHistory = merged.newCommit === false && (unmergedCommits === undefined || unmergedCommits > 0);
+				// 被忽略交付物的统一回执口径：检测失败也要如实声明清单不完整，不能替用户断定「没有」。
+				const ignoredDelivery = (): string => {
+					const files = merged.ignored ?? [];
+					if (merged.ignoredOk === false) return "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。";
+					const listed = files.map((file) => `- ${file}`).join("\n");
+					const head = `以下文件在被忽略的路径下，没有进入合并提交（共 ${files.length} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
+					return `${head}${listed ? `\n${listed}` : ""}`;
+				};
+				if (keepsUnmergedHistory) {
+					const basis = unmergedCommits === undefined
+						? "无法确认该分支是否仍有未合入提交（缺可信基线或查询失败），已保守保留"
+						: `该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里（squash 零提交不会带入这些独有历史），已保留`;
+					// 保留现场同时也会挡住交付物取回：必须点名被忽略文件，否则 force drop 会连成果一起删。
+					const hasIgnored = shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] });
+					const delivery = hasIgnored
+						? `\n${ignoredDelivery()}\n这些交付物没有进入任何提交，drop 传 force: true 会连同它们一起删除；要取回请先从隔离目录移走。`
+						: "";
 					return {
 						ok: true,
-						message: `已合并回 ${record.base}（${merged.commit ?? "?"}）。\n${detected}${listed ? `\n${listed}` : ""}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。取回所需文件后，用 action=drop 清理。`,
+						message: `${mergeOutcome}。\n${basis}工作树与分支：${record.path}（分支 ${record.branch}）。${delivery}\n下一步：要保留这段历史可改用 strategy: "no-ff" 合入；确认这些提交可废弃后再 drop 并传 force: true。`,
+					};
+				}
+				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
+				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
+					return {
+						ok: true,
+						message: `${mergeOutcome}。\n${ignoredDelivery()}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若此前只做过 squash、该分支仍带未合入提交，重试会继续保留现场：要保历史改用 strategy: "no-ff"，确认可废弃再传 force: true。`,
 					};
 				}
 				const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
 				return {
 					ok: cleaned.ok,
 					message: cleaned.ok
-						? `已合并回 ${record.base}（${merged.commit ?? "?"}），worktree 与分支已清理。`
-						: `已合并回 ${record.base}（${merged.commit ?? "?"}），但清理没干净：${cleaned.reason ?? "未知"}`,
+						? `${mergeOutcome}，worktree 与分支已清理。`
+						: `${mergeOutcome}，但清理没干净：${cleaned.reason ?? "未知"}`,
 				};
 			} finally {
 				releaseTargetGit?.();
@@ -774,6 +993,12 @@ export class WorktreeCoordinator {
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
 		for (const record of records) {
+			// 仍有成员驻留（持有共享锁）的目录：批量清理要跳过并说清是谁占着，而不是把它报成一句「正在使用」的忙碌错误。
+			const holders = this.holdersOf(record.path);
+			if (holders.length > 0) {
+				failed.push(`${record.taskId}：仍有成员驻留该工作树（${holders.join("、")}），批量清理已跳过；请先让这些成员离开或用单条 drop 处理。`);
+				continue;
+			}
 			const res = this.discardWorktree(record.taskId, options);
 			if (res.ok) droppedIds.push(record.taskId);
 			else failed.push(`${record.taskId}：${res.message}`);
@@ -884,6 +1109,15 @@ export class WorktreeCoordinator {
 				release = acquireWorktreeLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
+				// 快照是拿锁前读的：另一进程可能在「快照」与「独占锁」之间把这条 worktree 重新登记为
+				// 返工/恢复的必需目录（如 pending_review 打回 active 并挂上原 reworkWorktree）。
+				// 必须在独占锁内重读台账，否则会拿旧快照把刚复用的目录清掉，随后 isolateFor 报「原任务的 worktree 已不存在」。
+				const claim = this.executionClaimRefusal(current.taskId);
+				if (claim) {
+					inFlightIds.add(current.taskId);
+					kept.push({ taskId: current.taskId, reason: "任务仍在执行中" });
+					continue;
+				}
 				const dependents = this.dependentWorktrees(current.taskId);
 				if (dependents.length > 0) {
 					kept.push({ taskId: current.taskId, reason: `仍有下级工作树依赖（${dependents.map((entry) => entry.taskId).join("、")}）` });
@@ -981,8 +1215,8 @@ export class WorktreeCoordinator {
 				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
 			}
 			if (!options.force) {
-				const inFlight = this.inFlightRefusal(taskId);
-				if (inFlight) return { ok: false, message: inFlight };
+				const claim = this.executionClaimRefusal(taskId);
+				if (claim) return { ok: false, message: claim };
 			}
 			// 无论是否 force，都不允许留下失去基线与合并目标的孤儿下级。
 			const dependents = this.dependentsRefusal(taskId, verb);

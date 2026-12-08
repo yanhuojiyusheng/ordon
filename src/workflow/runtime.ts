@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { loadConfigForHost, type GlobalConfigNotice } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -45,8 +45,11 @@ import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.j
 import { TaskController } from "./runtime-tasks.js";
 import {
 	hasVisibleText,
+	isRuntimeInstanceActive,
 	messageFrom,
+	registerRuntimeInstance,
 	replyRoute,
+	unregisterRuntimeInstance,
 	type AssignedTaskRecord,
 	type DelegateEvent,
 	type FinishTaskResult,
@@ -76,7 +79,7 @@ import {
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { TaskStore } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type WaitMode, type WaitRequest } from "./wait-barrier.js";
-import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
+import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
@@ -94,7 +97,7 @@ export type {
 	UpdateTaskResult,
 } from "./runtime-types.js";
 export type { PendingTask } from "./task-journal.js";
-export { messageFrom, replyRoute };
+export { isRuntimeInstanceActive, messageFrom, replyRoute };
 
 /** 取文件的轻量元数据签名（inode + mtime + size）；writeJsonAtomic 每次换新 inode，跨进程即时感知变更。 */
 function fileStatKey(path: string): string {
@@ -109,6 +112,31 @@ function fileStatKey(path: string): string {
 /** 会话专属 Boss 缓冲文件（`boss-buffer.owner-*.json`）的过期清扫阈值：7 天无更新视为废弃会话残留。 */
 export const DEFAULT_STALE_OWNER_BUFFER_MS = 7 * 24 * 60 * 60 * 1000;
 const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
+
+/** 成员 RPC 已完成回执缓存上限：只够覆盖重投窗口，超出按插入顺序淘汰，不落盘。 */
+const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
+
+/**
+ * 成员 RPC 的「同形请求」键：成员 + 除 `requestId` 外的完整载荷（键序归一）。
+ *
+ * `requestId` 每次工具调用都会换新（tools/member/request.ts 的 `nextRequestId`），模型超时后重发同样
+ * 参数时编号不复用，所以只按 requestId 去重挡不住重试；同形键让仍在执行的第一次请求直接吸收第二次。
+ * 只做在途合并、不缓存完成后的同形请求，完成之后再来的同形调用仍按真正的新请求执行。
+ */
+function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
+	const canonical = (value: unknown, depth: number): unknown => {
+		if (depth > 3 || value === null || typeof value !== "object") return value;
+		if (Array.isArray(value)) return value.map((item) => canonical(item, depth + 1));
+		const out: Record<string, unknown> = {};
+		const rec = value as Record<string, unknown>;
+		for (const key of Object.keys(rec).sort()) {
+			if (key === "requestId") continue;
+			out[key] = canonical(rec[key], depth + 1);
+		}
+		return out;
+	};
+	return `${member}\u0000${JSON.stringify(canonical(request, 0))}`;
+}
 
 /**
  * 清扫长期废弃会话遗留的 `boss-buffer.owner-*.json`：
@@ -190,6 +218,7 @@ export function sweepStaleBossOwnerBuffers(
 export class StewardRuntime {
 	readonly paths: StewardPaths;
 	/** 这个运行时绑定的项目根：换目录要重建，否则会写进上一个项目的团队。 */
+	readonly instanceId = randomUUID();
 	readonly cwd: string;
 	readonly config: StewardConfig;
 	/** 全局配置读取失败的记录；只在启动时算一次，不进回合循环。 */
@@ -221,6 +250,10 @@ export class StewardRuntime {
 	private readonly waitBarriers = new WaitBarrierManager();
 	private readonly awaitingReplyTargets = new Map<string, Set<string>>();
 	private readonly talkDeliveriesInFlight = new Map<string, number>();
+	/** 已完成成员 RPC 回执（`member\u0000requestId` → 同形键位与回执），同编号重投直接回放。 */
+	private readonly memberRpcReplies = new Map<string, { shape: string; reply: MemberRpcReply }>();
+	/** 在途成员 RPC（同形键 → 首轮 Promise），换号重试合并到这一轮，不再重复落盘/投递。 */
+	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
 	private readonly wakingWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly steerBatcher = new SteerBatcher();
@@ -279,7 +312,15 @@ export class StewardRuntime {
 		this.config = loaded.config;
 		this.configNotice = loaded.globalError;
 		this.defaultModel = options.defaultModel;
-		ensureDirs(this.paths);
+		// 目录降级（status/reports 被占成普通文件等）不是致命错误：按条交给前台告警，
+		// 否则启动看起来正常、功能却静默缺席。回调自己抛错也要逐条隔离，绝不能挡住构造。
+		for (const warning of ensureDirs(this.paths)) {
+			try {
+				this.options.onWarning?.(warning);
+			} catch {
+				// 告警回调坏了只丢这条提示，启动继续。
+			}
+		}
 		this.team = loadTeam(this.paths);
 		if (migrateDirect(this.team)) alignDepartments(this.team);
 		this.teamStatKey = fileStatKey(this.paths.team);
@@ -292,6 +333,7 @@ export class StewardRuntime {
 			stewardRoot: this.paths.root,
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
+			onWarning: (message) => this.options.onWarning?.(message),
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
@@ -319,7 +361,11 @@ export class StewardRuntime {
 		);
 
 		const host = this.createHostBridge();
-		this.taskStore = new TaskStore(this.paths);
+		this.taskStore = new TaskStore(this.paths, {
+			// 启动时账本已存在但读不出来（0 字节/坏 JSON/缺字段）必须立刻告警，
+			// 不能静默当成空账本等第一次写盘才暴露。
+			onReadFault: (message) => this.options.onWarning?.(message),
+		});
 		this.assignedTasks = this.taskStore.records;
 		this.roster = new RosterController(host);
 		this.delivery = new DeliveryController(host);
@@ -328,11 +374,13 @@ export class StewardRuntime {
 		this.loadPauseState();
 		this.hydratePersistedBossBuffer();
 		this.pool.onMemberRpc((member, request) => this.handleMemberRpc(member, request));
+		registerRuntimeInstance(this.instanceId);
 	}
 
 	private createHostBridge(): RuntimeHost {
 		const rt = this;
 		return {
+			get instanceId() { return rt.instanceId; },
 			get cwd() { return rt.cwd; },
 			get paths() { return rt.paths; },
 			get config() { return rt.config; },
@@ -447,6 +495,7 @@ export class StewardRuntime {
 			settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
+			withReusedWorktree: <T>(taskId: string, expected: WorktreeRecord, run: () => T) => rt.withReusedWorktree(taskId, expected, run),
 			departmentWorktreeOf: (department) => rt.departmentWorktreeOf(department),
 			ensureDepartmentWorktree: (department, options) => rt.ensureDepartmentWorktree(department, options),
 			mergeWorktree: (taskId, options) => rt.mergeWorktree(taskId, options),
@@ -706,7 +755,10 @@ export class StewardRuntime {
 
 	private stopScheduling(): void {
 		// 第一行、早于 `stopped/closing` 置位：落盘路径绕过 `queueHandover`（它两个标志都挡），
-		// 且 `flushActiveDurations()` 依赖 `persistMemberActiveMs()`（`closing=true` 后会早退）。
+		// 且 `flushActiveDurations()` 依赖 `persistMemberActiveMs()`（`closing=true` 后会早退）；
+		// 同时先释放本实例未暂停的 worktreeClaim，避免同进程切会话/停机后长期锁死隔离目录。
+		unregisterRuntimeInstance(this.instanceId);
+		if (!this.paused) this.tasks.releaseOwnWorktreeClaims();
 		this.roster.preserveFollowUps();
 		this.tracker.flushActiveDurations();
 		this.stopped = true;
@@ -1942,10 +1994,48 @@ export class StewardRuntime {
 			return { ok: false, text: "成员会话已失效或代次已过期" };
 		}
 		const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
+		// 重投去重只做两件事：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次。
+		// 迟到回帧仍交给调用方正常写回，这里不吞回帧、不改代次/权限校验顺序。
+		const requestId = typeof request.requestId === "string" ? request.requestId : "";
+		const shape = memberRpcShapeKey(member, request);
+		const replyKey = `${member}\u0000${requestId}`;
+		if (requestId) {
+			const cached = this.memberRpcReplies.get(replyKey);
+			if (cached && cached.shape === shape) return cached.reply;
+		}
+		const flying = this.memberRpcInFlight.get(shape);
+		if (flying) {
+			const reply = await flying;
+			this.rememberMemberRpcReply(replyKey, shape, reply);
+			return reply;
+		}
+		const pending = this.executeMemberRpc(actor, request);
+		this.memberRpcInFlight.set(shape, pending);
+		try {
+			const reply = await pending;
+			this.rememberMemberRpcReply(replyKey, shape, reply);
+			return reply;
+		} finally {
+			if (this.memberRpcInFlight.get(shape) === pending) this.memberRpcInFlight.delete(shape);
+		}
+	}
+
+	private async executeMemberRpc(actor: MemberIdentity, request: MemberRpcPayload): Promise<MemberRpcReply> {
 		if (request.kind === "note") {
 			return this.executeMemberNote(actor, request);
 		}
 		return this.delivery.handleMemberRpc(actor, request);
+	}
+
+	private rememberMemberRpcReply(replyKey: string, shape: string, reply: MemberRpcReply): void {
+		if (replyKey.endsWith("\u0000")) return;
+		this.memberRpcReplies.delete(replyKey);
+		this.memberRpcReplies.set(replyKey, { shape, reply });
+		while (this.memberRpcReplies.size > MEMBER_RPC_REPLY_CACHE_LIMIT) {
+			const oldest = this.memberRpcReplies.keys().next().value;
+			if (oldest === undefined) break;
+			this.memberRpcReplies.delete(oldest);
+		}
 	}
 
 	private handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void> {
@@ -2014,7 +2104,17 @@ export class StewardRuntime {
 		taskId: string,
 		patch: TaskPatchInput,
 	): Promise<UpdateTaskResult> {
-		return this.tasks.updateTask(actor, taskId, patch);
+		return this.tasks.updateTask(actor, taskId, patch).then((result) => {
+			// boss 契约变更可能夹带直接写盘：成功后按最新工作树刷新骨架。
+			if (result.ok && actor === "boss") {
+				try {
+					writeRepoSkeleton(this.paths);
+				} catch {
+					// ignore
+				}
+			}
+			return result;
+		});
 	}
 
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
@@ -2206,6 +2306,8 @@ export class StewardRuntime {
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
 		const member = this.team.members[name];
 		if (!member) return null;
+		// 账本读坏状态必须每轮从盘上刷新：成员块的任务区也要显式标注「读不到」，修复后立刻退回正常块。
+		this.tasks.reloadAssignedTasks();
 		const dept = departmentOf(member);
 		let board: string;
 		let boardPath: string;
@@ -2242,7 +2344,7 @@ export class StewardRuntime {
 			const live = this.assignedTasks.get(parentTaskId);
 			if (live) {
 				const parentTitle = deriveTaskTitle(live.title, live.text);
-				const parentTaskFile = live.taskFile && existsSync(live.taskFile) ? live.taskFile : undefined;
+				const parentTaskFile = taskBodyHint(this.paths, live.taskId, live.text);
 				return {
 					...(parentTitle ? { parentTitle } : {}),
 					...(parentTaskFile ? { parentTaskFile } : {}),
@@ -2290,6 +2392,8 @@ export class StewardRuntime {
 			facts: factsText,
 			tasks,
 			reanchor,
+			tasksReadFault: this.taskStore.readFault !== undefined,
+			ledgerLoadedOnce: this.taskStore.hasLoadedLedger,
 		});
 		return {
 			state: built.state,
@@ -2409,9 +2513,16 @@ export class StewardRuntime {
 	private resumableDiskTasks(): ReloadTask[] {
 		const { sessionId } = this.options;
 		if (!sessionId) return [];
-		return readTasks(this.paths).filter(
-			(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
-		);
+		// 账本损坏时按「没有待恢复任务」降级：状态提示与 `/steward resume` 都不该被一条
+		// 坏 JSON 抛断，账本本身仍原样不动，读坏继续由 get_task/状态块显式报错。
+		try {
+			return readTasks(this.paths).filter(
+				(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
+			);
+		} catch (error) {
+			this.options.onWarning?.(`任务账本不可读，暂按无待恢复任务处理：${(error as Error).message}`);
+			return [];
+		}
 	}
 
 	snapshotReloadTasks(): ReloadTask[] {
@@ -2442,6 +2553,10 @@ export class StewardRuntime {
 
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
 		return this.worktrees.worktreeOf(taskId);
+	}
+
+	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string } {
+		return this.worktrees.withReusedWorktree(taskId, expected, run);
 	}
 
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined {
@@ -2504,7 +2619,7 @@ export class StewardRuntime {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
+		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string } = {},
 	): Promise<{ ok: boolean; message: string }> {
 		const targetDir = action === "merge" ? options.targetDir : undefined;
 		const strategy = action === "merge" ? options.strategy : undefined;
@@ -2532,7 +2647,9 @@ export class StewardRuntime {
 			{
 				...(force ? { force } : {}),
 				...(targetDir ? { targetDir } : {}),
+				...(strategy ? { strategy } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
+				...(options.requester ? { requester: options.requester } : {}),
 				isMemberActive,
 				shouldRebind: (member, record) => {
 					try {
@@ -2585,7 +2702,15 @@ export class StewardRuntime {
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
 	): { ok: boolean; message: string } {
 		const record = this.worktrees.worktreeOf(taskId);
-		const mergesIntoRoot = !options?.targetDir && !record?.parentPath;
+		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		// 目标判定必须与实际合并同源：旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍是根目标，
+		// 默认提交名与 map.md 刷新不得被跳过；嵌套 squash 也在任何 git/目录变更前就拒绝。
+		const resolved = resolveMergeTarget(record, {
+			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
+			...(options?.strategy ? { strategy: options.strategy } : {}),
+		});
+		if (!resolved.ok) return { ok: false, message: resolved.reason };
+		const mergesIntoRoot = !resolved.plan.isNested;
 		const resolvedMessage =
 			options?.message?.trim() || (mergesIntoRoot ? this.defaultMergeCommitMessage(taskId, record) : undefined);
 		const result = this.worktrees.mergeWorktree(taskId, {
@@ -2600,12 +2725,12 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
-			if (mergesIntoRoot) {
-				try {
-					writeRepoSkeleton(this.paths);
-				} catch {
-					// ignore
-				}
+			// 合并目标可能是根仓，也可能是嵌套部门工作树：按实际合入目录刷新地图，
+			// 避免只刷根仓时部门主分支的新文件永远进不了规划师骨架。
+			try {
+				writeRepoSkeleton(this.paths, resolved.plan.targetDir);
+			} catch {
+				// ignore
 			}
 		}
 		return result;
@@ -2727,9 +2852,18 @@ export class StewardRuntime {
 		return path;
 	}
 
+	/**
+	 * 读取交接笔记（可选上下文）。文件缺失或读盘失败（权限、损坏、被目录占位）都返回 `undefined`：
+	 * 笔记只是可选提示，绝不能因为一次读失败就拖垮状态块生成与派活；下一次刷新重新读，文件修好后自然恢复。
+	 */
 	readNotes(name: string): string | undefined {
 		const path = notesFile(this.paths, name);
-		return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+		if (!existsSync(path)) return undefined;
+		try {
+			return readFileSync(path, "utf8");
+		} catch {
+			return undefined;
+		}
 	}
 
 	// ---- 用量与指标 ----
@@ -3021,6 +3155,17 @@ export class StewardRuntime {
 
 	noteSelfEdit(tool: string, path?: string): void {
 		this.planState.noteSelfEdit(tool, path);
+		// boss 直接写盘不经过任务契约变更；立刻重刷骨架，避免 map 停在上一份快照。
+		this.refreshRepoMap();
+	}
+
+	/** 按当前项目根重刷仓库骨架；供 boss 直写后的 tool_result 钩子与测试调用。 */
+	refreshRepoMap(): void {
+		try {
+			writeRepoSkeleton(this.paths);
+		} catch {
+			// ignore
+		}
 	}
 
 	recentSelfEdit(): { tool: string; path?: string } | undefined {
@@ -3183,6 +3328,8 @@ export class StewardRuntime {
 
 	stewardState(): StewardState | undefined {
 		this.tasks.reloadAssignedTasks();
+		const tasksReadFault = this.taskStore.readFault !== undefined;
+		const ledgerLoadedOnce = this.taskStore.hasLoadedLedger;
 		const pendingReview = new Map<string, string[]>();
 		for (const rec of this.assignedTasks.values()) {
 			if (rec.target === "boss" || rec.state !== "pending_review") continue;
@@ -3206,6 +3353,8 @@ export class StewardRuntime {
 			paths: this.paths,
 			board: this.readBoard(),
 			bossTasks,
+			tasksReadFault,
+			ledgerLoadedOnce,
 			tasks: new Map([...this.pending].map(([id, job]) => [id, job.text])),
 			pendingReview,
 			lastRequest: this.lastRequest,
@@ -3289,10 +3438,14 @@ export class StewardRuntime {
 		return out;
 	}
 
-	/** 返回当前全部未结单的在途/待验收任务明细（持久化于 `tasks.json`，支持跨重启查看）。 */
-	inFlightTasks(): InFlightTaskRecord[] {
+	/**
+	 * 返回当前全部未结单的在途/待验收任务明细（持久化于 `tasks.json`，支持跨重启查看）。
+	 * 视图构建可传入本帧已读出的工作树分支映射，避免同一帧再次扫描工作树索引；
+	 * 不传时仍自行读取，保留其它调用方的现行为。
+	 */
+	inFlightTasks(worktreeBranches?: ReadonlyMap<string, string>): InFlightTaskRecord[] {
 		this.tasks.reloadAssignedTasks();
-		const worktreeMap = new Map(this.worktreeList().map((rec) => [rec.taskId, rec.branch]));
+		const worktreeMap = worktreeBranches ?? new Map(this.worktreeList().map((rec) => [rec.taskId, rec.branch]));
 		const resolveAssignerLabel = (assigner: string, fallback?: string): string => {
 			if (assigner === "boss") return "boss";
 			if (assigner === "user") return "用户";

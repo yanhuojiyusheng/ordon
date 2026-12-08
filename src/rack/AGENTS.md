@@ -16,5 +16,6 @@
 ## 开发规范与硬约束
 
 - **源码直跑与 Amaro 预检红线**：`rack.ts` 及本目录所有运行时依赖模块必须保持 `--experimental-strip-types` 直跑安全（相对值导入用 `.ts` 后缀，不得引入 `.js` 相对值依赖或重宿主依赖）。`host.ts` 的 `typescriptSupported()` 只读编译期 `process.config.variables.node_use_amaro`（禁读受父进程标志影响的 `process.features.typescript`）；仅子进程非零退出且输出完整 `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support` 时停止重拉。
+- **超时预算三条契约**：`RackPool.prompt()` 的普通 prompt 没有 streaming/promptId，rack 要等 `submitPrompt` 跑完整轮才回正文，因此沿用 900s **模型结果预算**（`PROMPT_RESULT_TIMEOUT_MS`）；`insert` 只等「投递确认」ack，用 60s 短预算；**交接（`deliveryId`）不是投递确认**——`receiveHandover` 要等成员空闲后把消息真正写进会话 JSONL 才回执（交接簿靠这条凭证去重），因此单列 900s 预算（`HANDOVER_TIMEOUT_MS`，与 `insertAndWait`/`settled` 默认等待同量级），否则忙成员的合法交接会被 60s 误判成假失败并激励重复投递。跟踪式派活的投递 ack 与收口仍由 `settled` 走原契约，不得混用时限。
 - **锁与重绑安全**：成员位于隔离 checkout 时，rack 独立持共享锁直到换出、`release-dir` 或进程退出（前台退出不释放）；运行中变更角色/上级只标脏（`markRoleDirty`），严禁强杀在途回合，等空闲后复用原会话文件重绑。
 - **交接与 `wait`/`steer` 契约**：交接带持久化 ID，rack 确认落盘后去重；`wait` 期间暂停执行超时计时，非等待期按活跃事件续期；`abort` 必须同步清空 `pendingSteers`，`release-dir`/`wait-settled` 须校验 `pendingSteers` 已清空。

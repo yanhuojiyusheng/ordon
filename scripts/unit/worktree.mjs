@@ -8,6 +8,7 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -23,6 +24,9 @@ import {
 	createServer,
 } from "node:http";
 import {
+	tmpdir,
+} from "node:os";
+import {
 	dirname,
 	join,
 } from "node:path";
@@ -35,6 +39,7 @@ import {
 	assert,
 	buildDir,
 	check,
+	ensureDirs,
 	freshProject,
 	freshRepo,
 	handoverModule,
@@ -130,7 +135,246 @@ await check("worktree：并行写建独立 checkout，合并回分支后清理�
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await check("worktree：分支已有 Steward 状态的历史时拒绝自动合并", () => {
+await check("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD 当成新提交", async () => {
+	const dir = freshRepo("wt-no-new-commit");
+	let runtime;
+	try {
+		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
+		const mainCount = wt.git(dir, ["rev-list", "--count", "HEAD"]).stdout.trim();
+
+		// 1) 根 squash：隔离分支没有任何改动 → merge --squash 成功但不产生提交，HEAD 不动。
+		const squashRecord = wt.createWorktree({ root: dir, taskId: "t-zero-squash" });
+		const squashed = wt.mergeWorktree(squashRecord);
+		assert(squashed.ok, `空分支 squash 应成功：${JSON.stringify(squashed)}`);
+		assert(squashed.newCommit === false, `无暂存差异的 squash 必须报 newCommit:false：${JSON.stringify(squashed)}`);
+		assert(squashed.commit === mainHead, `回执 HEAD 应是未变化的主分支 HEAD：${JSON.stringify(squashed)}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "零提交合并不得移动 HEAD");
+		assert(wt.git(dir, ["rev-list", "--count", "HEAD"]).stdout.trim() === mainCount, "零提交合并不得新增提交");
+		const cleanedOnce = wt.removeWorktree(squashRecord);
+		assert(cleanedOnce.ok, `清理应成功：${JSON.stringify(cleanedOnce)}`);
+
+		// 2) 净零树：分支确实多了提交，但树与基线完全一致 → squash 无暂存差异，仍没有产生提交。
+		const netZeroRecord = wt.createWorktree({ root: dir, taskId: "t-zero-net" });
+		writeFileSync(join(netZeroRecord.path, "tmp.txt"), "temp\n");
+		wt.git(netZeroRecord.path, ["add", "tmp.txt"], false);
+		wt.git(netZeroRecord.path, ["commit", "-m", "add temp"], false);
+		rmSync(join(netZeroRecord.path, "tmp.txt"));
+		wt.git(netZeroRecord.path, ["add", "-A"], false);
+		wt.git(netZeroRecord.path, ["commit", "-m", "remove temp"], false);
+		assert(wt.git(netZeroRecord.path, ["diff", "--quiet", netZeroRecord.baseCommit, "HEAD"]).ok, "前置：净零树与基线完全一致");
+		const netZero = wt.mergeWorktree(netZeroRecord);
+		assert(netZero.ok, `净零树 squash 应成功：${JSON.stringify(netZero)}`);
+		assert(netZero.newCommit === false, `净零树不能猜成有新提交：${JSON.stringify(netZero)}`);
+		assert(netZero.commit === mainHead, `净零树回执 HEAD 应未变：${JSON.stringify(netZero)}`);
+		assert(netZero.unmergedCommits === 2, `净零树合并后分支仍应留下 2 个未合入提交：${JSON.stringify(netZero)}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "净零树合并不得移动 HEAD");
+		const cleanedNetZero = wt.removeWorktree(netZeroRecord);
+		assert(cleanedNetZero.ok, `清理应成功：${JSON.stringify(cleanedNetZero)}`);
+
+		// 3) no-ff：分支已是目标祖先 → merge --no-ff 只报 Already up to date，也不产生提交。
+		const noFfRecord = wt.createWorktree({ root: dir, taskId: "t-zero-noff" });
+		const noFf = wt.mergeWorktree(noFfRecord, { strategy: "no-ff" });
+		assert(noFf.ok, `已是祖先时 no-ff 应成功：${JSON.stringify(noFf)}`);
+		assert(noFf.newCommit === false, `已是祖先的 no-ff 必须报 newCommit:false：${JSON.stringify(noFf)}`);
+		assert(noFf.commit === mainHead, `回执 HEAD 应保持主分支 HEAD：${JSON.stringify(noFf)}`);
+		assert(noFf.unmergedCommits === 0, `已是祖先时独有提交数应为 0：${JSON.stringify(noFf)}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "已祖先时 no-ff 不得移动 HEAD");
+		const cleanedNoFf = wt.removeWorktree(noFfRecord);
+		assert(cleanedNoFf.ok, `清理应成功：${JSON.stringify(cleanedNoFf)}`);
+
+		// 合成 PATH shim：只让指定形态的 `rev-parse` 失败，不干扰真实 merge。
+		const makeGitShim = (mode) => {
+			// 放在仓外：仓内目录会被当成未提交改动而拒绝合并。
+			const shimDir = mkdtempSync(join(tmpdir(), `steward-git-shim-${mode}-`));
+			const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+			const guard = mode === "full" ? '[ "$2" = "HEAD" ]' : '[ "$2" = "--short" ] && [ "$3" = "HEAD" ]';
+			writeFileSync(join(shimDir, "git"), `#!/bin/sh\nif [ "$1" = "rev-parse" ] && ${guard}; then echo "shim: 读不到 HEAD" >&2; exit 128; fi\nexec "${realGit}" "$@"\n`);
+			chmodSync(join(shimDir, "git"), 0o755);
+			const previous = process.env.PATH;
+			process.env.PATH = `${shimDir}:${previous}`;
+			return () => {
+				process.env.PATH = previous;
+				rmSync(shimDir, { recursive: true, force: true });
+			};
+		};
+
+		// 4) 正常入口回执：squash 零提交用中性措辞，带当前 HEAD 与实际清理结果，且不宣称历史已合入。
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		wt.createWorktree({ root: dir, taskId: "t-zero-squash-receipt" });
+		const receipt = runtime.mergeWorktree("t-zero-squash-receipt");
+		assert(receipt.ok, `合并应成功：${receipt.message}`);
+		assert(receipt.message.includes("本次没有创建新提交"), `必须说明没有创建新提交：${receipt.message}`);
+		assert(receipt.message.includes(mainHead), `必须保留当前 HEAD：${receipt.message}`);
+		assert(receipt.message.includes("不能证明该分支历史已合入"), `零提交不得暗示历史已合入：${receipt.message}`);
+		assert(receipt.message.includes("worktree 与分支已清理"), `必须如实给出清理结果：${receipt.message}`);
+		assert(!receipt.message.includes("已合并回"), `零提交不能写成「已合并回（SHA）」：${receipt.message}`);
+		assert(!existsSync(wt.worktreePath(dir, "t-zero-squash-receipt")), "回执说已清理就应真的清掉");
+
+		// 5) 已祖先的 no-ff 走同一套中性回执语义。
+		wt.createWorktree({ root: dir, taskId: "t-zero-noff-receipt" });
+		const noFfReceipt = runtime.mergeWorktree("t-zero-noff-receipt", { strategy: "no-ff" });
+		assert(noFfReceipt.ok, `no-ff 合并应成功：${noFfReceipt.message}`);
+		assert(noFfReceipt.message.includes("本次没有创建新提交") && noFfReceipt.message.includes(mainHead), `no-ff 零提交回执：${noFfReceipt.message}`);
+
+		// 6) no-ff 前后 OID 读不到 → 状态未知，但真实合并与清理照常完成。
+		const unknownRecord = wt.createWorktree({ root: dir, taskId: "t-unknown-head" });
+		writeFileSync(join(unknownRecord.path, "README.md"), "真交付但读不到 HEAD\n");
+		wt.git(unknownRecord.path, ["add", "README.md"], false);
+		wt.git(unknownRecord.path, ["commit", "-m", "real delivery"], false);
+		const restoreFull = makeGitShim("full");
+		let unknownReceipt;
+		try {
+			unknownReceipt = runtime.mergeWorktree("t-unknown-head", { strategy: "no-ff" });
+		} finally {
+			restoreFull();
+		}
+		assert(unknownReceipt.ok, `HEAD 读不到也不能阻断合并：${unknownReceipt.message}`);
+		assert(unknownReceipt.message.includes("无法确认本次是否创建新提交"), `未知状态必须明确：${unknownReceipt.message}`);
+		assert(unknownReceipt.message.includes("worktree 与分支已清理"), `未知状态也要如实给出清理结果：${unknownReceipt.message}`);
+		assert(!existsSync(unknownRecord.path), "未知状态不影响清理");
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() !== mainHead, "真实合并已照常发生");
+
+		// 7) squash 只读展示 HEAD 失败：真假不再依赖它，合并不被阻断。
+		wt.createWorktree({ root: dir, taskId: "t-zero-nohead" });
+		const restoreShort = makeGitShim("short");
+		let shortReceipt;
+		try {
+			shortReceipt = runtime.mergeWorktree("t-zero-nohead");
+		} finally {
+			restoreShort();
+		}
+		assert(shortReceipt.ok, `展示用 HEAD 读不到也不能阻断合并：${shortReceipt.message}`);
+		assert(shortReceipt.message.includes("本次没有创建新提交") && shortReceipt.message.includes("worktree 与分支已清理"), `展示失败仍应正常收尾：${shortReceipt.message}`);
+		assert(!existsSync(wt.worktreePath(dir, "t-zero-nohead")), "展示失败也要完成清理");
+
+		// 8) 真有新提交时保持原回执语义，不能被这次修正误伤。
+		const realRecord = wt.createWorktree({ root: dir, taskId: "t-real-commit" });
+		writeFileSync(join(realRecord.path, "README.md"), "真交付\n");
+		const real = runtime.mergeWorktree("t-real-commit");
+		assert(real.ok, `真实提交合并应成功：${real.message}`);
+		assert(real.message.includes("已合并回 main（"), `真新增提交保留原回执：${real.message}`);
+		assert(!real.message.includes("本次没有创建新提交"), `真提交不能再说没创建：${real.message}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() !== mainHead, "真提交应移动 HEAD");
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：零提交 squash 的独有历史从正常 merge 入口留存，空分支/已祖先/未知 OID 照常清理", async () => {
+	const dir = freshRepo("wt-squash-history");
+	let runtime;
+	try {
+		writeFileSync(join(dir, ".gitignore"), "dist/\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-m", "ignore rules"], false);
+		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
+
+		// 1) 空提交：squash 零暂存差异但仍留独有历史 → 保留现场并解释依据与下一步。
+		const empty = wt.createWorktree({ root: dir, taskId: "t-squash-empty" });
+		wt.git(empty.path, ["commit", "--allow-empty", "-m", "empty work"], false);
+		const emptyReceipt = runtime.mergeWorktree("t-squash-empty");
+		assert(emptyReceipt.ok, `合并本身应成功：${emptyReceipt.message}`);
+		assert(emptyReceipt.message.includes("本次没有创建新提交") && emptyReceipt.message.includes(mainHead), `零提交回执：${emptyReceipt.message}`);
+		assert(emptyReceipt.message.includes("1 个提交不在 main 里"), `必须解释保留依据：${emptyReceipt.message}`);
+		assert(emptyReceipt.message.includes('no-ff') && emptyReceipt.message.includes("force: true"), `必须给出 no-ff/force 两条下一步：${emptyReceipt.message}`);
+		assert(!emptyReceipt.message.includes("已合并回"), `不得把旧 HEAD 当成新提交：${emptyReceipt.message}`);
+		assert(!emptyReceipt.message.includes("worktree 与分支已清理") && existsSync(empty.path), `独有历史必须保留现场：${emptyReceipt.message}`);
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${empty.branch}`]).ok, "保留现场时分支也必须留着");
+		assert(!runtime.discardWorktree("t-squash-empty").ok && existsSync(empty.path), "非 force drop 不得删保留的独有历史");
+
+		// 1b) 独有历史 + 被忽略交付物：保留现场的回执必须点名交付物，并说清 force drop 会一并删除。
+		const both = wt.createWorktree({ root: dir, taskId: "t-squash-empty-delivery" });
+		wt.git(both.path, ["commit", "--allow-empty", "-m", "empty work"], false);
+		mkdirSync(join(both.path, "dist"), { recursive: true });
+		writeFileSync(join(both.path, "dist/report.txt"), "交付报告\n");
+		const bothReceipt = runtime.mergeWorktree("t-squash-empty-delivery");
+		assert(bothReceipt.ok, `合并本身应成功：${bothReceipt.message}`);
+		assert(bothReceipt.message.includes("1 个提交不在 main 里"), `仍要解释保留依据：${bothReceipt.message}`);
+		assert(bothReceipt.message.includes("dist/report.txt"), `保留独有历史的回执必须点名被忽略交付物：${bothReceipt.message}`);
+		assert(bothReceipt.message.includes('force: true') && bothReceipt.message.includes("一起删除"), `必须提示 force drop 会删掉未纳入提交的交付物：${bothReceipt.message}`);
+		assert(existsSync(both.path) && !existsSync(join(dir, "dist/report.txt")), "独有历史与交付物现场都要保留");
+
+		// 2) 净零树从正常入口：保留现场；改用 no-ff 后历史真进基线并正常清理。
+		const net = wt.createWorktree({ root: dir, taskId: "t-squash-net" });
+		writeFileSync(join(net.path, "tmp.txt"), "temp\n");
+		wt.git(net.path, ["add", "tmp.txt"], false);
+		wt.git(net.path, ["commit", "-m", "add temp"], false);
+		rmSync(join(net.path, "tmp.txt"));
+		wt.git(net.path, ["add", "-A"], false);
+		wt.git(net.path, ["commit", "-m", "remove temp"], false);
+		assert(wt.git(net.path, ["diff", "--quiet", net.baseCommit, "HEAD"]).ok, "前置：净零树与基线完全一致");
+		const netReceipt = runtime.mergeWorktree("t-squash-net");
+		assert(netReceipt.ok && netReceipt.message.includes("2 个提交不在 main 里"), `净零树必须点名 2 个独有提交：${netReceipt.message}`);
+		assert(existsSync(net.path), "净零树的独有历史不得被静默删掉");
+		const netNoFf = runtime.mergeWorktree("t-squash-net", { strategy: "no-ff" });
+		assert(netNoFf.ok && netNoFf.message.includes("已合并回 main（"), `no-ff 应真实带入历史：${netNoFf.message}`);
+		assert(!existsSync(net.path) && netNoFf.message.includes("worktree 与分支已清理"), "no-ff 合入后正常清理");
+		const history = wt.git(dir, ["log", "--format=%s", `${mainHead}..HEAD`]).stdout;
+		assert(history.includes("add temp") && history.includes("remove temp"), `no-ff 后净零历史必须在基线里：${history}`);
+
+		// 3) 空分支：没有任何独有提交 → 照常清理，不因新保护一律留存。
+		const clean = wt.createWorktree({ root: dir, taskId: "t-squash-empty-branch" });
+		const cleanReceipt = runtime.mergeWorktree("t-squash-empty-branch");
+		assert(cleanReceipt.ok && cleanReceipt.message.includes("worktree 与分支已清理"), `空分支应正常清理：${cleanReceipt.message}`);
+		assert(!existsSync(clean.path), "空分支清理应真的发生");
+
+		// 4) 真实 squash 有新提交 → 按原约定报「已合并回」并清理。
+		const real = wt.createWorktree({ root: dir, taskId: "t-squash-real" });
+		writeFileSync(join(real.path, "README.md"), "真 squash 交付\n");
+		const realReceipt = runtime.mergeWorktree("t-squash-real");
+		assert(realReceipt.ok && realReceipt.message.includes("已合并回 main（"), `真实 squash 保持原回执：${realReceipt.message}`);
+		assert(!existsSync(real.path), "真实 squash 后正常清理");
+
+		// 5) 已先前 squash 集成过、又留着被忽略交付物：取回后重试不假称历史已合，给出 no-ff/force 收尾。
+		const prior = wt.createWorktree({ root: dir, taskId: "t-squash-prior" });
+		writeFileSync(join(prior.path, "README.md"), "第一次 squash\n");
+		wt.git(prior.path, ["add", "README.md"], false);
+		wt.git(prior.path, ["commit", "-m", "prior squash work"], false);
+		mkdirSync(join(prior.path, "dist"), { recursive: true });
+		writeFileSync(join(prior.path, "dist/report.txt"), "交付报告\n");
+		const priorReceipt = runtime.mergeWorktree("t-squash-prior");
+		assert(priorReceipt.ok && priorReceipt.message.includes("已合并回 main（"), `真实 squash 仍应成功：${priorReceipt.message}`);
+		assert(priorReceipt.message.includes("移走需保留的文件后可重试 merge") && priorReceipt.message.includes('no-ff') && priorReceipt.message.includes("force: true"), `保留交付物回执要精确交代收尾：${priorReceipt.message}`);
+		assert(existsSync(prior.path) && !existsSync(join(dir, "dist/report.txt")), "交付物现场应保留");
+		rmSync(join(prior.path, "dist"), { recursive: true, force: true });
+		const priorRetry = runtime.mergeWorktree("t-squash-prior");
+		assert(priorRetry.ok, `重试 merge 应成功：${priorRetry.message}`);
+		assert(priorRetry.message.includes("本次没有创建新提交") && priorRetry.message.includes("不能证明该分支历史已合入"), `重试不得假称历史已合：${priorRetry.message}`);
+		assert(priorRetry.message.includes('no-ff') && priorRetry.message.includes("force: true"), `重试要给可执行收尾：${priorRetry.message}`);
+		assert(existsSync(prior.path), "已先前 squash 的独有历史仍要保留，等显式 no-ff 或 force");
+		const priorNoFf = runtime.mergeWorktree("t-squash-prior", { strategy: "no-ff" });
+		assert(priorNoFf.ok && !existsSync(prior.path) && priorNoFf.message.includes("worktree 与分支已清理"), `no-ff 收尾应成功：${priorNoFf.message}`);
+		const priorHistory = wt.git(dir, ["log", "--format=%s", "HEAD"]).stdout;
+		assert(priorHistory.includes("prior squash work"), "no-ff 后该分支历史必须真实进入基线");
+
+		// 6) 主分支预暂存了 `.pi/steward/*`（dirtyProjectFiles 把它们排除在「脏」之外）：
+		// squash 提交必须只收项目路径，不能把用户还没打算提交的状态文件一并卷进去。
+		const stagedState = wt.createWorktree({ root: dir, taskId: "t-squash-staged-state" });
+		writeFileSync(join(stagedState.path, "NOTES.md"), "带预暂存状态文件的 squash\n");
+		// 建完 worktree 再暂存：手工 createWorktree 会拒绝主目录脏（状态文件也不例外），
+		// 但合并前置的 dirtyProjectFiles 把 `.pi/steward/*` 排除在外——这就是缺陷的入口。
+		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		writeFileSync(join(dir, ".pi/steward/board.md"), "staged-only\n");
+		wt.git(dir, ["add", ".pi/steward/board.md"], false);
+		const stagedReceipt = runtime.mergeWorktree("t-squash-staged-state");
+		assert(stagedReceipt.ok, `合并本身应成功：${stagedReceipt.message}`);
+		assert(stagedReceipt.message.includes("已合并回 main（"), `真实 squash 应报新提交：${stagedReceipt.message}`);
+		const commitFiles = wt.git(dir, ["show", "--name-only", "--format=", "HEAD"]).stdout;
+		assert(commitFiles.includes("NOTES.md"), `squash 必须收进项目改动：${commitFiles}`);
+		assert(!commitFiles.includes(".pi/steward/board.md"), `squash 提交不得混入预暂存的状态文件：${commitFiles}`);
+		assert(
+			wt.git(dir, ["diff", "--cached", "--name-only"]).stdout.includes(".pi/steward/board.md"),
+			"状态文件应仍是用户自己的 staged 改动，不被 squash 提交偷走",
+		);
+	} finally {
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：分支有 Steward 状态的历史时拒绝自动合并", () => {
 	const dir = freshRepo("wt-state-history");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-state-history" });
@@ -2250,6 +2494,108 @@ await check("worktree：真 rack 里换目录后，成员在隔离目录写、�
 	}
 });
 
+await check("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目录并在重绑后恢复", async () => {
+	const dir = freshRepo("wt-stale-dir");
+	const wt = join(dir, "wt-stale-one");
+	mkdirSync(wt, { recursive: true });
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const sessionsDir = join(dir, "sessions");
+	mkdirSync(sessionsDir, { recursive: true });
+	const toolResults = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+		const last = messages.at(-1);
+		const content = last?.content;
+		const text = typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join("\n");
+		if (last?.role === "tool") toolResults.push(text);
+		let delta;
+		let finish = "stop";
+		if (last?.role === "user" && text.includes("write in worktree")) {
+			delta = { tool_calls: [{ index: 0, id: "stale-wt", type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > sentinel.txt" }),
+			} }] };
+			finish = "tool_calls";
+		} else if (last?.role === "user" && text.includes("write after delete")) {
+			// 与首次派活同一个 sentinel 写入刺激：若失效后仍回落主目录起会话，这里就会在根目录落下 sentinel.txt。
+			delta = { tool_calls: [{ index: 0, id: "stale-after-delete", type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > sentinel.txt" }),
+			} }] };
+			finish = "tool_calls";
+		} else if (last?.role === "user" && text.includes("write after rebind")) {
+			delta = { tool_calls: [{ index: 0, id: "rebind-wt", type: "function", function: {
+				name: "bash", arguments: JSON.stringify({ command: "printf %s wt > sentinel.txt" }),
+			} }] };
+			finish = "tool_calls";
+		} else {
+			delta = { content: "写入完成" };
+		}
+		const frame = (data, finishReason) => `data: ${JSON.stringify({ id: "stale-dir-probe", object: "chat.completion.chunk", model: "stale-dir-probe", choices: [{ index: 0, delta: data, finish_reason: finishReason }] })}\n\n`;
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, finish) + "data: [DONE]\n\n");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const warnings = [];
+	const toolErrors = [];
+	const pool = new hostModule.RackPool({
+		cwd: dir,
+		rackSize: 1,
+		sessionsDir,
+		onWarning: (message) => warnings.push(message),
+	});
+	pool.onMemberEvent((_name, event) => {
+		if (event.kind === "tool_end" && event.isError) toolErrors.push(event.tool);
+	});
+	try {
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+			baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "test", models: [{ id: "stale-dir-probe" }],
+		} } }));
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "stale-dir-probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(sessionsDir, "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { model: "stub/stale-dir-probe" });
+		await pool.setMemberDir("w1", wt);
+		const first = await pool.runTask("w1", "write in worktree", 20_000);
+		assert(first.status === "done" && readFileSync(join(wt, "sentinel.txt"), "utf8").trim() === "wt", `前置：首轮必须真在隔离目录写成功：${JSON.stringify(first)}`);
+		rmSync(wt, { recursive: true, force: true });
+		// 登记目录被删后不得再起会话：不拦就会落回根主目录（root 主分支）直接改代码，验收时才暴露。
+		let refusal;
+		try {
+			refusal = await pool.runTask("w1", "write after delete", 20_000);
+		} catch (error) {
+			refusal = error;
+		}
+		// 拒绝意味着第二条提示根本没进 rack：同一 sentinel 的写入刺激不会落到根目录。旧回落若回归，这里先是根目录多出 sentinel.txt。
+		assert(!existsSync(join(dir, "sentinel.txt")), `失效目录后不得回落到主目录执行：${toolResults.join("\n---\n")}`);
+		assert(refusal instanceof Error, `删除目录后派活必须被拒绝：${JSON.stringify(refusal)}`);
+		assert(refusal.message.includes(wt) && refusal.message.includes("拒绝回落"), `拒绝原因必须点名失效目录：${refusal.message}`);
+		assert(toolErrors.length === 0, `失联目录不得先跑起会话再报 cwd 失效：${toolResults.join("\n---\n")}`);
+		// 拒绝发生在派活前：整轮只应有首轮那一次工具执行，不得再跑任何工具。
+		assert(toolResults.length === 1, `失联目录后不得再执行任何工具：${toolResults.join("\n---\n")}`);
+		assert(
+			warnings.some((message) => message.includes(wt) && message.includes("拒绝回落到项目主目录")),
+			`失效目录必须明确告警：${JSON.stringify(warnings)}`,
+		);
+		// 重建并重新登记同一路径后必须恢复正常派活（不靠回落到主目录）。
+		mkdirSync(wt, { recursive: true });
+		await pool.setMemberDir("w1", wt);
+		const reborn = await pool.runTask("w1", "write after rebind", 20_000);
+		assert(reborn.status === "done", `重绑后派活应正常完成：${JSON.stringify(reborn)}`);
+		assert(readFileSync(join(wt, "sentinel.txt"), "utf8").trim() === "wt", `重绑后必须写回隔离目录：${existsSync(join(wt, "sentinel.txt"))}`);
+		assert(!existsSync(join(dir, "sentinel.txt")), `重绑后写入也只能落在隔离目录：${toolResults.join("\n---\n")}`);
+	} finally {
+		await pool.shutdownAndWait();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：/steward worktree 子命令能被解析（list/show/merge/drop）", async () => {
 	const { parseStewardCommand } = await load("extension/steward.js");
 	assert(parseStewardCommand("worktree").sub === "worktree", "worktree 应识为子命令");
@@ -2791,12 +3137,16 @@ await check("worktree：只有被忽略的交付物、没有 tracked 改动时�
 		writeFileSync(join(record.path, "run.log"), "只有日志\n");
 		assert(wt.git(record.path, ["status", "--porcelain"]).stdout.trim() === "", "测试前提：没有 tracked 改动时 status 为空");
 
+		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
 		const receipt = runtime.mergeWorktree("t-keep-only");
 		assert(receipt.ok, `合并应成功：${receipt.message}`);
+		assert(receipt.message.includes("本次没有创建新提交") && receipt.message.includes(mainHead), `零提交的保留现场回执也要说明 HEAD 未变：${receipt.message}`);
+		assert(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim() === mainHead, "零提交保留现场也不得移动 HEAD");
 		assert(existsSync(record.path), `没有任何 tracked 改动也必须保留交付物现场：${receipt.message}`);
 		assert(receipt.message.includes("dist/report.txt") && receipt.message.includes("run.log"), `回执要点名两份交付物：${receipt.message}`);
 		assert(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`);
 		assert(!receipt.message.includes("worktree 与分支已清理"), `此时不能清理：${receipt.message}`);
+		assert(receipt.message.includes("移走需保留的文件后可重试 merge") && receipt.message.includes('no-ff') && receipt.message.includes("force: true"), `保留现场回执要给出可执行的收尾：${receipt.message}`);
 		assert(readFileSync(join(record.path, "dist/report.txt"), "utf8") === "只交报告\n", "交付物必须仍可读取");
 		assert(!existsSync(join(dir, "dist/report.txt")) && !existsSync(join(dir, "run.log")), "被忽略文件不该出现在主目录");
 
@@ -2921,6 +3271,52 @@ await check("worktree：孤儿隔离目录可被识别并批量丢弃，/steward
 	}
 });
 
+await check("worktree：loadWorktrees 单次调用只探测一次 Git 根与一次 worktree 列表", () => {
+	const dir = freshRepo("wt-git-probe");
+	const paths = stewardPaths(dir);
+	try {
+		const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+		const baseCommit = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
+		const index = join(paths.root, "worktree-index");
+		mkdirSync(index, { recursive: true });
+		for (let i = 0; i < 20; i += 1) {
+			const taskId = `t-git-probe-${i}`;
+			writeFileSync(join(index, `${taskId}.json`), JSON.stringify({ taskId, base: "main", baseCommit, createdAt: 0 }));
+		}
+		const binDir = join(dir, ".git-probe-bin");
+		const logPath = join(dir, ".git-probe.log");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(join(binDir, "git"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GIT_PROBE_LOG\"\nexec \"$GIT_PROBE_REAL\" \"$@\"\n");
+		chmodSync(join(binDir, "git"), 0o755);
+		writeFileSync(logPath, "");
+		const previousPath = process.env.PATH;
+		const previousLog = process.env.GIT_PROBE_LOG;
+		const previousReal = process.env.GIT_PROBE_REAL;
+		process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+		process.env.GIT_PROBE_LOG = logPath;
+		process.env.GIT_PROBE_REAL = realGit;
+		try {
+			const records = wt.loadWorktrees(dir);
+			const commands = readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
+			const rootProbes = commands.filter((line) => line === "rev-parse --show-toplevel").length;
+			const listProbes = commands.filter((line) => line === "worktree list --porcelain -z").length;
+			assert(rootProbes === 1, `20 个索引也应只探测 1 次 Git 根，实际 ${rootProbes}：${commands.join(" | ")}`);
+			assert(listProbes === 1, `单次 loadWorktrees 应只枚举 1 次 worktree，实际 ${listProbes}：${commands.join(" | ")}`);
+			assert(records.length === 20, `应恢复全部 20 条索引：${records.length}`);
+			assert(records.every((record) => record.stateRoot === dir), `索引应归属实际仓库根：${JSON.stringify({ actual: records[0]?.stateRoot, expected: dir })}`);
+		} finally {
+			if (previousPath === undefined) delete process.env.PATH;
+			else process.env.PATH = previousPath;
+			if (previousLog === undefined) delete process.env.GIT_PROBE_LOG;
+			else process.env.GIT_PROBE_LOG = previousLog;
+			if (previousReal === undefined) delete process.env.GIT_PROBE_REAL;
+			else process.env.GIT_PROBE_REAL = previousReal;
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 await check("worktree：prune 安全清理无效/已合并/缺失目录与已合入孤儿分支，保留未提交、未合入与在途目录", async () => {
 	const dir = freshRepo("wt-prune");
 	const paths = stewardPaths(dir);
@@ -2938,16 +3334,25 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 	writeFileSync(join(wtCommitted.path, "README.md"), "committed change\n");
 	wt.git(wtCommitted.path, ["add", "README.md"], false);
 	wt.git(wtCommitted.path, ["commit", "-m", "work commit"], false);
-	// 3) 未提交脏改动 worktree → 有效，必须保留
+	// 2b) 只有空提交（树未变）的 worktree → 仍有独有提交，必须保留
+	const wtEmptyCommit = wt.createWorktree({ root: dir, taskId: "t-empty-commit", owner: "w1", department: "core" });
+	wt.git(wtEmptyCommit.path, ["commit", "--allow-empty", "-m", "empty work"], false);
 	const wtDirty = wt.createWorktree({ root: dir, taskId: "t-dirty", owner: "w2", department: "core" });
 	writeFileSync(join(wtDirty.path, "dirty.txt"), "uncommitted\n");
-	// 4) 已合入但目录残留的 worktree → 无效，应被清理
+	// 4) 已合入（no-ff 真实祖先）但目录残留的 worktree → 无效，应被清理
 	const wtMerged = wt.createWorktree({ root: dir, taskId: "t-merged", owner: "w2", department: "core" });
 	writeFileSync(join(wtMerged.path, "merged.txt"), "merged work\n");
 	wt.git(wtMerged.path, ["add", "merged.txt"], false);
 	wt.git(wtMerged.path, ["commit", "-m", "merged work"], false);
-	const mergedRes = wt.mergeWorktree(wtMerged);
+	const mergedRes = wt.mergeWorktree(wtMerged, { strategy: "no-ff" });
 	assert(mergedRes.ok, `前置 merge 应成功：${JSON.stringify(mergedRes)}`);
+	// 4b) squash 集成过、但提交不是基线祖先：没有可证实的提交关系，只能保守保留（不得凭树内容相同判无效）
+	const wtSquashed = wt.createWorktree({ root: dir, taskId: "t-squash-merged", owner: "w1", department: "core" });
+	writeFileSync(join(wtSquashed.path, "squashed.txt"), "squashed work\n");
+	wt.git(wtSquashed.path, ["add", "squashed.txt"], false);
+	wt.git(wtSquashed.path, ["commit", "-m", "squashed work"], false);
+	const squashedRes = wt.mergeWorktree(wtSquashed);
+	assert(squashedRes.ok && squashedRes.newCommit === true, `前置 squash merge 应成功：${JSON.stringify(squashedRes)}`);
 	// 5) 在途任务 worktree → 即使暂无改动也仍在跑，必须保留
 	const wtActive = wt.createWorktree({ root: dir, taskId: "t-inflight", owner: "w1", department: "core" });
 	writeFileSync(
@@ -2968,9 +3373,10 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 			}],
 		}),
 	);
-	// 6) 一条已合入孤儿 steward/* 分支 + 一条未合入孤儿 steward/* 分支
+	// 6) 一条已合入孤儿 steward/* 分支 + 一条未合入孤儿 steward/* 分支 + 一条只有 squash 记录（非祖先）的孤儿分支
 	wt.git(dir, ["branch", "steward/orphan-merged", "HEAD"], false);
 	wt.git(dir, ["branch", "steward/orphan-unmerged", wtCommitted.branch], false);
+	wt.git(dir, ["branch", "steward/orphan-squash", wtSquashed.branch], false);
 	// 7) 隔离目录被异常删除、但未合入提交还在分支上：索引必须保留，分支不得被清
 	const wtGone = wt.createWorktree({ root: dir, taskId: "t-gone", owner: "w2", department: "core" });
 	writeFileSync(join(wtGone.path, "gone.txt"), "unmerged work\n");
@@ -2991,15 +3397,23 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 		assert(wt.inspectWorktreeValidity(wtCommitted).valid === true, "有未合入提交的 worktree 应判有效");
 		assert(wt.inspectWorktreeValidity(wtDirty).valid === true, "有未提交改动的 worktree 应判有效");
 		assert(wt.inspectWorktreeValidity(wtMerged).valid === false, "已合入无残留改动的 worktree 应判无效");
+		// squash 集成后分支提交不是基线祖先：没有可证实的提交关系，只能保守保留；旧记录缺 base 时回退 baseCommit。
+		assert(wt.inspectWorktreeValidity(wtSquashed).valid === true && wt.inspectWorktreeValidity(wtSquashed).reason.includes("未合入"), `squash 集成的分支不得凭树内容相同判无效：${JSON.stringify(wt.inspectWorktreeValidity(wtSquashed))}`);
+		assert(wt.inspectWorktreeValidity({ ...wtSquashed, base: undefined }).valid === true, "旧记录缺基线名时应回退 baseCommit 判据并保留");
+		assert(wt.inspectWorktreeValidity(wtEmptyCommit).valid === true && wt.inspectWorktreeValidity(wtEmptyCommit).reason.includes("1 个未合入"), `空提交也是独有历史：${JSON.stringify(wt.inspectWorktreeValidity(wtEmptyCommit))}`);
+		assert(!runtime.discardWorktree("t-squash-merged").ok && existsSync(wtSquashed.path), "非 force drop 不得删 squash 集成的独有历史");
 
 		const pruned = runtime.pruneWorktrees({ pruneOrphanBranches: true });
 		assert(pruned.ok, `prune 应成功：${pruned.message}`);
 		assert(pruned.prunedIds.includes("t-empty") && pruned.prunedIds.includes("t-merged"), `应清理空与已合入 worktree：${JSON.stringify(pruned)}`);
 		assert(!pruned.prunedIds.includes("t-unmerged") && !pruned.prunedIds.includes("t-dirty") && !pruned.prunedIds.includes("t-inflight"), "有效与在途 worktree 不得被清理");
+		assert(!pruned.prunedIds.includes("t-squash-merged") && existsSync(wtSquashed.path), "prune 不得凭树内容相同删掉 squash 集成的独有历史");
+		assert(!pruned.prunedIds.includes("t-empty-commit") && existsSync(wtEmptyCommit.path), "prune 不得删掉空提交留下的独有历史");
 		assert(!existsSync(wtEmpty.path) && !existsSync(wtMerged.path), "已清理 worktree 目录应消失");
 		assert(existsSync(wtCommitted.path) && existsSync(wtDirty.path) && existsSync(wtActive.path), "被保留的 worktree 目录必须仍在");
 		assert(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-merged"]).ok, "已合入孤儿 steward 分支应被清理");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-unmerged"]).ok, "未合入孤儿 steward 分支绝不能被删");
+		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-squash"]).ok, "只有 squash 记录的孤儿分支不是祖先，不得回收");
 		assert(!pruned.prunedIds.includes("t-gone") && runtime.worktreeOf("t-gone"), "目录丢失但分支未合入的 worktree 索引不得被清理");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtGone.branch}`]).ok, "其未合入临时分支也必须保留");
 		assert(pruned.prunedIds.includes("t-gone-empty") && !runtime.worktreeOf("t-gone-empty"), `目录丢失的空 worktree 应连索引一起清掉：${JSON.stringify(pruned)}`);
@@ -3007,6 +3421,401 @@ await check("worktree：prune 安全清理无效/已合并/缺失目录与已合
 		const registered = wt.git(dir, ["worktree", "list", "--porcelain"]).stdout;
 		assert(registered.includes(userCheckout), "公开 prune 不得清掉用户挪走的普通工作树登记");
 		assert(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-side"]).ok, "用户工作树分支不得被牵连");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sessionId）：先登记保留，先清理/独占明确拒绝且无账本副作用", async () => {
+	const dir = freshRepo("wt-prune-rework-race");
+	const paths = stewardPaths(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const store = await load("workflow/task-store.js");
+	const ledgerRow = (taskId, state, claim) => ({
+		taskId,
+		target: "w1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "重新登记的返工",
+		state,
+		...(claim ? { worktreeClaim: { path: claim.path, createdAt: claim.createdAt } } : {}),
+		reportPath: join(paths.reports, `${taskId}.md`),
+		createdAt: Date.now(),
+	});
+	let child;
+	try {
+		mkdirSync(dirname(paths.tasks), { recursive: true });
+		const wtRace = wt.createWorktree({ root: dir, taskId: "t-race-rework" });
+		const wtGone = wt.createWorktree({ root: dir, taskId: "t-race-gone" });
+
+		// 先登记：prune 入口已读完任务快照，filter 回调里才把返工登记落盘（同一 runtime、无 sessionId：
+		// 账本只有 state=active，没有 journal 的 run 快照——只查 readTasks 的实现会漏掉并误删目录）。
+		let registerSideEffects = 0;
+		const pruned = runtime.pruneWorktrees({
+			pruneOrphanBranches: true,
+			filter: (record) => {
+				if (record.taskId !== "t-race-rework") return true;
+				const guarded = runtime.withReusedWorktree("t-race-rework", wtRace, () => {
+					registerSideEffects += 1;
+					store.writeTaskLedger(paths, new Map([["t-race-rework", ledgerRow("t-race-rework", "active", wtRace)]]));
+					return "registered";
+				});
+				assert(guarded.ok === true, `先登记必须成功：${JSON.stringify(guarded)}`);
+				return true;
+			},
+		});
+		assert(registerSideEffects === 1, "登记回调必须恰好执行一次");
+		assert(pruned.ok, `prune 不该失败：${pruned.message}`);
+		assert(!pruned.prunedIds.includes("t-race-rework"), `快照后登记的返工目录不得被清理：${JSON.stringify(pruned)}`);
+		assert(existsSync(wtRace.path), "返工目录必须原样保留，否则后续 isolateFor 会报原 worktree 不存在");
+		assert(
+			pruned.kept.some((item) => item.taskId === "t-race-rework" && item.reason === "任务仍在执行中"),
+			`独占锁内应重读账本并保留：${JSON.stringify(pruned.kept)}`,
+		);
+
+		// 先清理：普通 prune 已把空目录清掉并释放独占锁，晚到的返工登记复查发现索引/目录失联 → 明确拒绝，
+		// 登记回调不得执行（无账本写入、无返工消息）。
+		assert(pruned.prunedIds.includes("t-race-gone"), `无登记的空目录应先被清理：${JSON.stringify(pruned)}`);
+		assert(!existsSync(wtGone.path), "先清理阶段目录应已消失");
+		const registerAfterClean = runtime.withReusedWorktree("t-race-gone", wtGone, () => {
+			registerSideEffects += 100;
+			store.writeTaskLedger(paths, new Map([["t-race-gone", ledgerRow("t-race-gone", "active", wtGone)]]));
+			return "registered";
+		});
+		assert(registerAfterClean.ok === false, `目录已清理后登记必须拒绝：${JSON.stringify(registerAfterClean)}`);
+		assert(registerAfterClean.reason.includes("已不存在或已被替换"), `拒绝文案须说明目录失联：${registerAfterClean.reason}`);
+		assert(registerSideEffects === 1, "拒绝时登记回调不得执行（无账本/通知副作用）");
+		assert(!store.readTaskLedger(paths).has("t-race-gone"), "拒绝时不得写账本");
+
+		// 独占（验收/合并）中的目录：共享锁当场被拒（ProjectBusyError），同样零副作用。
+		const wtBusy = wt.createWorktree({ root: dir, taskId: "t-race-busy" });
+		const busyLock = wt.worktreeLockFile(dir, "t-race-busy");
+		const busySignal = join(dir, "busy-signal");
+		const busyAck = join(dir, "busy-ack");
+		const busyScript = `import { existsSync, writeFileSync } from "node:fs"; import { pathToFileURL } from "node:url"; const lockMod = await import(pathToFileURL(${JSON.stringify(join(buildDir, "project/lock.js"))}).href); const [lock, signal, ack] = process.argv.slice(1); const release = lockMod.acquireProjectLock(lock, "exclusive", 0); writeFileSync(signal, "held"); while (!existsSync(ack)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); release();`;
+		child = spawn(process.execPath, ["--input-type=module", "-e", busyScript, busyLock, busySignal, busyAck], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const closed = new Promise((resolve) => child.on("close", resolve));
+		await waitForChildFile(busySignal, child, { label: "worktree 独占锁持有者" });
+		const prunedBusy = runtime.pruneWorktrees();
+		assert(existsSync(wtBusy.path), "持锁中的 worktree 必须保留");
+		assert(
+			prunedBusy.kept.some((item) => item.taskId === "t-race-busy" && item.reason === "隔离目录正在使用或验收中"),
+			`持锁目录应报告占用保留：${JSON.stringify(prunedBusy.kept)}`,
+		);
+		const registerBusy = runtime.withReusedWorktree("t-race-busy", wtBusy, () => {
+			registerSideEffects += 1000;
+			return "registered";
+		});
+		assert(registerBusy.ok === false, `独占中的目录登记必须拒绝：${JSON.stringify(registerBusy)}`);
+		assert(registerBusy.reason.includes("正在被合并、丢弃或验收占用"), `拒绝文案须说明占用：${registerBusy.reason}`);
+		assert(registerSideEffects === 1, "独占拒绝时不得执行登记回调");
+		writeFileSync(busyAck, "release");
+		await closed;
+		child = undefined;
+	} finally {
+		if (child?.exitCode === null) child.kill();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prune；queued 不误保护、旧 active 僵尸可验收、清空凭据后正常收尾", async () => {
+	const dir = freshRepo("wt-execution-claim");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿青", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+	runtime.pool.runTask = async () => ({ status: "done", text: "返工完成" });
+	runtime.start();
+	const store = await load("workflow/task-store.js");
+	const journal = await load("workflow/task-journal.js");
+	let child;
+	try {
+		mkdirSync(dirname(paths.tasks), { recursive: true });
+		const row = (taskId, extra = {}) => ({
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "执行凭据探针",
+			state: "active",
+			reportPath: join(paths.reports, `${taskId}.md`),
+			createdAt: Date.now(),
+			...extra,
+		});
+		const writeRows = (...rows) => store.writeTaskLedger(paths, new Map(rows.map((entry) => [entry.taskId, entry])));
+		const readRow = (taskId) => store.readTaskLedger(paths).get(taskId);
+		const seedCommit = (record) => {
+			// 前面的 merge 会把种子文件合进主分支，后面的工作树从 HEAD 建 → 每次用与任务同名的独立文件。
+			writeFileSync(join(record.path, `${record.taskId}.txt`), "work\n");
+			const added = wt.git(record.path, ["add", "-A"]);
+			const committed = wt.git(record.path, ["commit", "-qm", "work"]);
+			assert(added.ok && committed.ok, `种子提交失败：${JSON.stringify({ added, committed, path: record.path })}`);
+		};
+
+		// 1) 无 sessionId 返工登记只有 worktreeClaim（无 run）：merge / drop / prune 三入口同一凭据拒绝。
+		const wtClaim = wt.createWorktree({ root: dir, taskId: "t-claim-nosession" });
+		seedCommit(wtClaim);
+		writeRows(row("t-claim-nosession", { worktreeClaim: { path: wtClaim.path, createdAt: wtClaim.createdAt } }));
+		const merged = runtime.mergeWorktree("t-claim-nosession");
+		assert(!merged.ok && merged.message.includes("还未完成"), `有认领凭据时 merge 必须拒绝：${merged.message}`);
+		assert(merged.message.includes(wtClaim.path), `拒绝文案须指明仍在认领的目录：${merged.message}`);
+		const dropped = runtime.discardWorktree("t-claim-nosession");
+		assert(!dropped.ok && dropped.message.includes("还未完成"), `有认领凭据时 drop 必须拒绝：${dropped.message}`);
+		const prunedClaim = runtime.pruneWorktrees();
+		assert(
+			!prunedClaim.prunedIds.includes("t-claim-nosession") && existsSync(wtClaim.path),
+			`认领中的目录 prune 必须保留：${JSON.stringify(prunedClaim)}`,
+		);
+		assert(
+			prunedClaim.kept.some((item) => item.taskId === "t-claim-nosession" && item.reason === "任务仍在执行中"),
+			`认领凭据应报任务仍在执行：${JSON.stringify(prunedClaim.kept)}`,
+		);
+
+		// 交卷/停止：凭据与 run 同生命周期（clearTaskRun），清掉后目录可正常验收。
+		const claimRec = readRow("t-claim-nosession");
+		assert(journal.clearTaskRun(claimRec) === true, "清理应同时摘掉目录认领");
+		claimRec.state = "pending_review";
+		writeRows(claimRec);
+		const mergedAfterClear = runtime.mergeWorktree("t-claim-nosession");
+		assert(mergedAfterClear.ok, `凭据清除后 merge 应放行：${mergedAfterClear.message}`);
+		assert(!existsSync(wtClaim.path), "merge 成功后目录应被收尾");
+
+		// 1c) 崩溃恢复：只有 worktreeClaim、没有 run 的 queued 行，重启时没有可重投的 session 快照；
+		// 必须在 resumeTasks 里安全释放孤儿认领，否则目录会被永久挡住。
+		const wtOrphanClaim = wt.createWorktree({ root: dir, taskId: "t-claim-orphan" });
+		seedCommit(wtOrphanClaim);
+		writeRows(
+			row("t-claim-orphan", {
+				state: "queued",
+				worktreeClaim: { path: wtOrphanClaim.path, createdAt: wtOrphanClaim.createdAt },
+			}),
+		);
+		const resumedOrphan = runtime.resumeTasks();
+		assert(resumedOrphan === 0, `无 session 的 claim-only 行不应被误重投：${resumedOrphan}`);
+		const orphanRec = readRow("t-claim-orphan");
+		assert(orphanRec?.worktreeClaim === undefined, `重启后必须释放无主 worktreeClaim：${JSON.stringify(orphanRec?.worktreeClaim)}`);
+		const mergedOrphan = runtime.mergeWorktree("t-claim-orphan");
+		assert(mergedOrphan.ok, `释放无主认领后 merge 必须放行：${mergedOrphan.message}`);
+		assert(!existsSync(wtOrphanClaim.path), "merge 成功后孤儿目录应被收尾");
+
+		// 1b) 真入口：无 sessionId 的 rework_task 必须写出目录认领（而不是只翻 active、无凭据）。
+		const wtReal = wt.createWorktree({ root: dir, taskId: "t-claim-real" });
+		seedCommit(wtReal);
+		writeRows(row("t-claim-real", { state: "pending_review", reportPath: join(paths.reports, "t-claim-real.md") }));
+		writeFileSync(join(paths.reports, "t-claim-real.md"), "- status: done\n- member: w1\n");
+		const reworked = await runtime.reworkTask("boss", "t-claim-real", "继续改：补写证据");
+		assert(reworked.ok, `无 sessionId 的返工应能真登记：${JSON.stringify(reworked)}`);
+		const realRec = readRow("t-claim-real");
+		assert(realRec?.state === "active" && realRec.run === undefined, `无 sessionId 返工不得留下 run 快照：${JSON.stringify(realRec?.run)}`);
+		assert(
+			realRec?.worktreeClaim?.path === wtReal.path && realRec.worktreeClaim.createdAt === wtReal.createdAt,
+			`无 sessionId 返工必须写出目录认领：${JSON.stringify(realRec?.worktreeClaim)}`,
+		);
+		const mergedReal = runtime.mergeWorktree("t-claim-real");
+		assert(!mergedReal.ok && mergedReal.message.includes("还未完成"), `真入口登记的认领必须挡住 merge：${mergedReal.message}`);
+		const prunedReal = runtime.pruneWorktrees();
+		assert(
+			!prunedReal.prunedIds.includes("t-claim-real") && existsSync(wtReal.path),
+			`真入口登记的认领必须挡住 prune：${JSON.stringify(prunedReal)}`,
+		);
+		const realCleared = readRow("t-claim-real");
+		journal.clearTaskRun(realCleared);
+		realCleared.state = "pending_review";
+		writeRows(realCleared);
+		const droppedReal = runtime.discardWorktree("t-claim-real", { force: true });
+		assert(droppedReal.ok, `凭据清掉后显式 force 丢弃应放行：${droppedReal.message}`);
+		assert(!existsSync(wtReal.path), "drop 成功后目录应消失");
+
+		// 2) 82e304c 的 queued 行（run.reworkWorktree）：不能因旧判据只看 state 而误放过，也不能永久挡清理。
+		const wtQueued = wt.createWorktree({ root: dir, taskId: "t-claim-queued" });
+		seedCommit(wtQueued);
+		writeRows(
+			row("t-claim-queued", {
+				state: "queued",
+				run: { sessionId: "s-queued", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkWorktree: wtQueued },
+			}),
+		);
+		const mergedQueued = runtime.mergeWorktree("t-claim-queued");
+		assert(!mergedQueued.ok && mergedQueued.message.includes("还未完成"), `排队返工目录不得被合并：${mergedQueued.message}`);
+		const droppedQueued = runtime.discardWorktree("t-claim-queued");
+		assert(!droppedQueued.ok && droppedQueued.message.includes("还未完成"), `排队返工目录不得被丢弃：${droppedQueued.message}`);
+		const prunedQueued = runtime.pruneWorktrees();
+		assert(
+			!prunedQueued.prunedIds.includes("t-claim-queued") && existsSync(wtQueued.path),
+			`queued 的返工目录 prune 必须保留：${JSON.stringify(prunedQueued)}`,
+		);
+		const queuedRec = readRow("t-claim-queued");
+		journal.clearTaskRun(queuedRec);
+		queuedRec.state = "pending_review";
+		writeRows(queuedRec);
+		const prunedQueuedAfter = runtime.pruneWorktrees();
+		assert(
+			prunedQueuedAfter.prunedIds.includes("t-claim-queued") ||
+				prunedQueuedAfter.kept.find((item) => item.taskId === "t-claim-queued")?.reason.includes("未合入") === true,
+			`凭据清掉后 queued 不得再报「任务仍在执行中」（否则就是永久僵尸保护）：${JSON.stringify(prunedQueuedAfter)}`,
+		);
+		assert(
+			!prunedQueuedAfter.kept.some((item) => item.taskId === "t-claim-queued" && item.reason === "任务仍在执行中"),
+			`凭据清掉后不得再用凭据理由保留：${JSON.stringify(prunedQueuedAfter.kept)}`,
+		);
+		const droppedQueuedAfter = runtime.discardWorktree("t-claim-queued", { force: true });
+		assert(droppedQueuedAfter.ok && !existsSync(wtQueued.path), `凭据清掉后显式 force 丢弃应放行：${droppedQueuedAfter.message}`);
+
+		// 3) 旧 active 僵尸（报告 failed、无 run / 无认领）：可以直接验收，不再被 state===active 永久挡住。
+		const wtZombieMerge = wt.createWorktree({ root: dir, taskId: "t-claim-zombie-merge" });
+		seedCommit(wtZombieMerge);
+		writeRows(row("t-claim-zombie-merge"));
+		writeFileSync(join(paths.reports, "t-claim-zombie-merge.md"), "- status: failed\n- member: w1\n");
+		const mergedZombie = runtime.mergeWorktree("t-claim-zombie-merge");
+		assert(mergedZombie.ok, `旧 active 无凭据的失败单必须可正常合并验收：${mergedZombie.message}`);
+		const wtZombie = wt.createWorktree({ root: dir, taskId: "t-claim-zombie" });
+		writeRows(row("t-claim-zombie"));
+		writeFileSync(join(paths.reports, "t-claim-zombie.md"), "- status: failed\n- member: w1\n");
+		const prunedZombie = runtime.pruneWorktrees();
+		assert(
+			prunedZombie.prunedIds.includes("t-claim-zombie") && !existsSync(wtZombie.path),
+			`旧 active 无凭据的僵尸目录应被清理：${JSON.stringify(prunedZombie)}`,
+		);
+
+		// 4) 在途（R5：成员已在同一目录执行，run.started.worktree）：merge / drop 拒绝；交卷后目录可清理。
+		const wtRunning = wt.createWorktree({ root: dir, taskId: "t-claim-running" });
+		writeRows(
+			row("t-claim-running", {
+				state: "active",
+				run: {
+					sessionId: "s-running",
+					sender: "boss",
+					generation: 1,
+					acceptedAt: Date.now(),
+					started: { at: Date.now(), worktree: { path: wtRunning.path, createdAt: wtRunning.createdAt } },
+				},
+			}),
+		);
+		const mergedRunning = runtime.mergeWorktree("t-claim-running");
+		assert(!mergedRunning.ok && mergedRunning.message.includes("还未完成"), `在途目录不得被合并：${mergedRunning.message}`);
+		const droppedRunning = runtime.discardWorktree("t-claim-running");
+		assert(!droppedRunning.ok && droppedRunning.message.includes("还未完成"), `在途目录不得被丢弃：${droppedRunning.message}`);
+		const prunedRunning = runtime.pruneWorktrees();
+		assert(
+			!prunedRunning.prunedIds.includes("t-claim-running") && existsSync(wtRunning.path),
+			`在途目录 prune 必须保留：${JSON.stringify(prunedRunning)}`,
+		);
+		const runningRec = readRow("t-claim-running");
+		journal.clearTaskRun(runningRec);
+		runningRec.state = "pending_review";
+		writeRows(runningRec);
+		const prunedRunningAfter = runtime.pruneWorktrees();
+		assert(
+			!prunedRunningAfter.kept.some((item) => item.taskId === "t-claim-running" && item.reason === "任务仍在执行中"),
+			`失败/交卷后凭据清掉，不得再以凭据理由永久保留：${JSON.stringify(prunedRunningAfter.kept)}`,
+		);
+		const droppedRunningAfter = existsSync(wtRunning.path)
+			? runtime.discardWorktree("t-claim-running", { force: true })
+			: { ok: prunedRunningAfter.prunedIds.includes("t-claim-running"), message: "prune 已收尾" };
+		assert(droppedRunningAfter.ok && !existsSync(wtRunning.path), `凭据清掉后显式 force 丢弃应放行：${droppedRunningAfter.message}`);
+
+		// 5) 验收占用（prune/合并的独占锁持在别的进程）：merge / drop 的文案必须点明占用，不能伪装成凭据拒绝。
+		wt.createWorktree({ root: dir, taskId: "t-claim-busy" });
+		const busyLock = wt.worktreeLockFile(dir, "t-claim-busy");
+		const busySignal = join(dir, "claim-busy-signal");
+		const busyAck = join(dir, "claim-busy-ack");
+		const busyScript = `import { existsSync, writeFileSync } from "node:fs"; import { pathToFileURL } from "node:url"; const lockMod = await import(pathToFileURL(${JSON.stringify(join(buildDir, "project/lock.js"))}).href); const [lock, signal, ack] = process.argv.slice(1); const release = lockMod.acquireProjectLock(lock, "exclusive", 0); writeFileSync(signal, "held"); while (!existsSync(ack)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); release();`;
+		child = spawn(process.execPath, ["--input-type=module", "-e", busyScript, busyLock, busySignal, busyAck], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const closed = new Promise((resolve) => child.on("close", resolve));
+		await waitForChildFile(busySignal, child, { label: "验收占用锁持有者" });
+		const mergedBusy = runtime.mergeWorktree("t-claim-busy");
+		assert(!mergedBusy.ok && mergedBusy.message.includes("正在使用或验收"), `占用时 merge 文案须点明占用：${mergedBusy.message}`);
+		const droppedBusy = runtime.discardWorktree("t-claim-busy");
+		assert(!droppedBusy.ok && droppedBusy.message.includes("正在使用或验收"), `占用时 drop 文案须点明占用：${droppedBusy.message}`);
+		writeFileSync(busyAck, "release");
+		await closed;
+		child = undefined;
+	} finally {
+		if (child?.exitCode === null) child.kill();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("worktree：交卷登记已落盘、报告尚未完成发布（run 未清）时，凭据拒绝文案必须可重试而不是「未完成」", async () => {
+	const dir = freshRepo("wt-report-window-claim");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿青", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const store = await load("workflow/task-store.js");
+	const taskId = "t-window-claim";
+	const startedAt = Date.now();
+	mkdirSync(dirname(paths.tasks), { recursive: true });
+	const wtWindow = wt.createWorktree({ root: dir, taskId });
+	// 真实窗口：成员已交卷（账本 `pending_review` + `reportedDone` + `lastReportText`），报告发布收尾（rename + 摘 run）
+	// 还没发生（可能在另一个前台里进行），于是 run 仍在盘上、报告文件也还没出现。
+	writeFileSync(join(wtWindow.path, `${taskId}.txt`), "work\n");
+	wt.git(wtWindow.path, ["add", "-A"], false);
+	wt.git(wtWindow.path, ["commit", "-qm", "work"], false);
+	store.writeTaskLedger(paths, new Map([[
+		taskId,
+		{
+			taskId,
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "窗口任务",
+			state: "active",
+			reportPath: join(paths.reports, `${taskId}.md`),
+			createdAt: startedAt,
+			generation: 1,
+			run: { sessionId: "sess-old-front", sender: "boss", generation: 1, acceptedAt: startedAt, started: { at: startedAt } },
+		},
+	]]));
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.pool.insert = async () => "";
+	runtime.pool.say = async () => {};
+	runtime.pool.runTask = async () => ({ status: "done", text: "窗口任务" });
+	runtime.start();
+	try {
+		const member = runtime.team.members.w1;
+		// 1) 交卷登记（真实入口）：runtime-delivery 锁内写 state=pending_review / reportedDone=true / lastReportText，不动 run。
+		runtime.delivery.deliverReport(member, {
+			kind: "report",
+			generation: 1,
+			escalate: false,
+			reportKind: "done",
+			taskId,
+			text: "结论：窗口交付完成",
+		});
+		// 2) 这里故意不调 `settleDeliveredReport`：报告尚未 rename 到盘上，正是「已交卷登记、收尾未完成」的瞬间。
+		const windowRow = store.readTaskLedger(paths).get(taskId);
+		assert(windowRow?.state === "pending_review" && windowRow.reportedDone === true, `前置：账本必须已交卷：${JSON.stringify(windowRow)}`);
+		assert(windowRow?.run !== undefined, "前置：交卷登记不摘 run，发布收尾才摘（窗口里 run 必须还在）");
+		assert(!existsSync(join(paths.reports, `${taskId}.md`)), "前置：报告还没发布到盘上");
+
+		// 凭据闸：这是可重试的短暂窗口，不能回「任务还未完成…请恢复原会话继续任务」让人以为要重跑。
+		const droppedWindow = runtime.discardWorktree(taskId);
+		assert(!droppedWindow.ok, `报告未发布时 drop 仍应拒绝：${droppedWindow.message}`);
+		assert(
+			droppedWindow.message.includes("正在发布") && droppedWindow.message.includes("稍后重试"),
+			`已交卷行的残留 run 必须回可重试文案：${droppedWindow.message}`,
+		);
+		assert(!droppedWindow.message.includes("还未完成"), `可重试窗口不得写成「还未完成」：${droppedWindow.message}`);
+		const mergedWindow = runtime.mergeWorktree(taskId);
+		assert(!mergedWindow.ok, `报告未发布时 merge 仍应拒绝：${mergedWindow.message}`);
+		assert(
+			mergedWindow.message.includes("正在发布") && mergedWindow.message.includes("稍后重试"),
+			`merge 在发布窗口也必须回可重试文案：${mergedWindow.message}`,
+		);
+		assert(existsSync(wtWindow.path), "窗口拒绝不得先拆目录（重试时现场还在）");
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -5239,7 +6048,128 @@ await check("departmentWorktreeId 边界：含大写防大小写碰撞，git 非
 	}
 });
 
-await check("嵌套合入不误重写根仓代码骨架：未传 targetDir 但记录带 parentPath 时跳过 writeRepoSkeleton，合入根主分支才刷新", async () => {
+await check("嵌套合并驻留保护：部长本人 RPC 自合并放行，他人驻留与 CLI focus 不获豁免，drop 判据不变", async () => {
+	const dir = freshRepo("wt-target-resident");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const dirOps = [];
+		rt.pool.setMemberDir = async (member, targetDir) => dirOps.push({ op: "set", member, targetDir });
+		rt.pool.releaseMemberDir = async (member, expectedDir) => {
+			dirOps.push({ op: "release", member, expectedDir });
+			return { confirmed: true };
+		};
+		try {
+			const dept = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(dept.ok, dept.message);
+			const deptWt = dept.record;
+			await rt.bindMemberWorktree("m1", deptWt);
+			rt.tracker.begin("m1", "t-mgr-active");
+			const makeChild = async (taskId, file) => {
+				const iso = rt.worktrees.isolateFor(taskId, "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+				assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应以部门主分支为基线：${JSON.stringify(iso)}`);
+				writeFileSync(join(iso.record.path, file), `${file}\n`, "utf8");
+				await rt.worktrees.releaseWorktree("w1");
+			};
+
+			// 1) 部长在途且驻留目标部门树，但发起人就是它本人（已验证 RPC）→ 自合并必须放行
+			await makeChild("t-nested-child", "child.txt");
+			dirOps.length = 0;
+			const selfMerge = await rt.settleWorktree("t-nested-child", "merge", { targetDir: deptWt.path, requester: "m1" });
+			assert(selfMerge.ok && readFileSync(join(deptWt.path, "child.txt"), "utf8").trim() === "child.txt", `部长在途自合并应成功：${selfMerge.message}`);
+			assert(!rt.worktreeOf("t-nested-child"), "自合并后子任务工作树应已清理");
+
+			// 1b) 真实入口：部长在途时经 member_rpc 合入下属分支，delivery 带已验证代次与本人口令
+			await makeChild("t-nested-child3", "child3.txt");
+			const replies = [];
+			rt.delivery.replyToManager = async (_actor, text) => replies.push(text);
+			await rt.delivery.handleMemberWorktree(
+				{ name: "m1", generation: 1 },
+				{ kind: "worktree", requestId: "r-self-merge", generation: 1, action: "merge", taskId: "t-nested-child3" },
+			);
+			assert(
+				replies.at(-1)?.includes("已合并回") && readFileSync(join(deptWt.path, "child3.txt"), "utf8").trim() === "child3.txt",
+				`部长在途经 delivery 自合并应成功：${replies.at(-1)}`,
+			);
+
+			// 2) CLI 前台入口：界面 focus 不得充当发起人身份（旧码把 focus 当 requester 会放过自合并）
+			await makeChild("t-nested-child2", "child2.txt");
+			const { handleWorktreeCommand } = await load("extension/commands.js");
+			const cliNotices = [];
+			const cliDeps = (focus) => ({
+				ctx: {
+					cwd: dir,
+					ui: {
+						notify: (msg, level) => cliNotices.push({ msg, level }),
+						confirm: async () => true,
+					},
+				},
+				runtime: {
+					focus,
+					worktreeList: () => rt.worktreeList(),
+					settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options ?? {}),
+					inspectWorktree: (taskId) => rt.inspectWorktree(taskId),
+				},
+			});
+			dirOps.length = 0;
+			for (const focus of ["m1", "w1"]) {
+				cliNotices.length = 0;
+				await handleWorktreeCommand(["merge", "t-nested-child2"], cliDeps(focus));
+				assert(
+					cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("拒绝合并"),
+					`CLI focus=${focus} 不得绕过驻留保护：${JSON.stringify(cliNotices.at(-1))}`,
+				);
+			}
+			assert(!existsSync(join(deptWt.path, "child2.txt")), "CLI 被拒后目标部门树不得被改写");
+			assert(dirOps.length === 0, `CLI 被拒后不得释放任何驻留成员：${JSON.stringify(dirOps)}`);
+
+			// 3) 另有他人在途驻留同一目标部门树 → 发起人与驻留者不同，仍必须拒绝且不就地改写
+			await rt.bindMemberWorktree("w1", deptWt);
+			rt.tracker.begin("w1", "t-w1-active");
+			dirOps.length = 0;
+			const blockedMerge = await rt.settleWorktree("t-nested-child2", "merge", { targetDir: deptWt.path, requester: "m1" });
+			assert(
+				!blockedMerge.ok &&
+					blockedMerge.message.includes("合并目标") &&
+					blockedMerge.message.includes(deptWt.taskId) &&
+					blockedMerge.message.includes("w1") &&
+					blockedMerge.message.includes("仍在执行或等待中"),
+				`他人驻留时合入应拒绝并点名驻留者：${blockedMerge.message}`,
+			);
+			assert(!existsSync(join(deptWt.path, "child2.txt")), "被拒的嵌套合并不得就地改写他人驻留目录");
+			assert(dirOps.length === 0, `被拒合并不得释放任何驻留成员：${JSON.stringify(dirOps)}`);
+
+			// 4) 源记录侧维持原判据：drop 目标部门树（驻留成员在途）仍拒绝，不因 requester 放宽
+			const blockedDrop = await rt.settleWorktree(deptWt.taskId, "drop", { force: true, requester: "m1" });
+			assert(
+				!blockedDrop.ok && blockedDrop.message.includes("驻留成员") && blockedDrop.message.includes("仍在执行或等待中"),
+				`drop 的驻留判据不得被 requester 放宽：${blockedDrop.message}`,
+			);
+			cliNotices.length = 0;
+			await handleWorktreeCommand(["drop", deptWt.taskId, "--force"], cliDeps("m1"));
+			assert(
+				cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("驻留成员"),
+				`CLI 自身 drop 仍受原驻留约束：${JSON.stringify(cliNotices.at(-1))}`,
+			);
+			assert(rt.worktreeOf("t-nested-child2") && rt.worktreeOf(deptWt.taskId), "被拒后两棵树都应保留");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("嵌套合入刷新 repo-map：未合并子 worktree 不进骨架，合入部门主分支后按实际目录刷新，合入根再刷新", async () => {
 	const { ensureDirs } = await load("team/team.js");
 	const dir = freshRepo("wt-skeleton-nested");
 	try {
@@ -5264,11 +6194,16 @@ await check("嵌套合入不误重写根仓代码骨架：未传 targetDir 但�
 			writeFileSync(join(iso.record.path, "mod.ts"), "export function nestedOnly() { return 1; }\n", "utf8");
 			await rt.worktrees.releaseWorktree("w1");
 
-			// 1) 未显式传 targetDir 合并带 parentPath 的子任务 → 实际合入部门工作树，根仓未变，不应生成 map.md
+			// 1) 未显式传 targetDir 合并带 parentPath 的子任务 → 实际合入部门工作树：
+			// 未合并 worktree 不扫描，但合入后必须按实际部门目录刷新地图。
 			const mapFile = join(paths.root, "map.md");
+			assert(!existsSync(mapFile), "未合并 worktree 不应提前写入根骨架");
 			const nestedMerge = rt.mergeWorktree("t-skel-child");
 			assert(nestedMerge.ok, nestedMerge.message);
-			assert(!existsSync(mapFile), "合并带 parentPath 的嵌套记录时根目录未变，不应重写 map.md");
+			assert(
+				existsSync(mapFile) && readFileSync(mapFile, "utf8").includes("nestedOnly"),
+				"嵌套合入部门主分支后应按部门工作树刷新 map.md",
+			);
 
 			// 2) 合入根主分支 → 根目录变更，应刷新 map.md
 			const rootMerge = rt.mergeWorktree(dept.record.taskId);
@@ -5642,6 +6577,464 @@ await check("分层合并策略：内部部门主分支走三路 no-ff 保基线
 			rt.stop();
 		}
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("分层合并策略：嵌套部门目标显式 squash 必须在任何 Git 变更前被拒绝并保住工作树现场", async () => {
+	const dir = freshRepo("wt-nested-squash-refusal");
+	try {
+		const paths = stewardPaths(dir);
+		const { ensureDirs } = await load("team/team.js");
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		try {
+			const deptEnsured = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(deptEnsured.ok, `应能创建研发部主分支：${deptEnsured.message}`);
+			const deptWt = deptEnsured.record;
+			const subWt = wt.createWorktree({
+				root: dir,
+				taskId: "t-sub-squash",
+				owner: "w1",
+				department: "研发部",
+				baseDir: deptWt.path,
+				parentTaskId: deptWt.taskId,
+			});
+			writeFileSync(join(subWt.path, "mod-x.ts"), "export const x = 1;\n", "utf8");
+			const subHeadBefore = wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const deptHeadBefore = wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+
+			const res = await rt.settleWorktree("t-sub-squash", "merge", { targetDir: deptWt.path, strategy: "squash" });
+			assert(!res.ok, `嵌套部门目标不支持 squash，应拒绝而不是静默降级：${res.message}`);
+			assert(
+				res.message.includes("no-ff") && res.message.includes("未改动"),
+				`拒绝信息应说明固定走 no-ff 且现场未改动：${res.message}`,
+			);
+			const subHeadAfter = wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const deptHeadAfter = wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			assert(subHeadAfter === subHeadBefore, `拒绝前不得快照提交隔离目录：${subHeadBefore} -> ${subHeadAfter}`);
+			assert(deptHeadAfter === deptHeadBefore, `拒绝时不得改动部门主分支 HEAD：${deptHeadBefore} -> ${deptHeadAfter}`);
+			assert(
+				wt.git(subWt.path, ["status", "--porcelain"]).stdout.includes("mod-x.ts"),
+				"拒绝后隔离目录的未提交改动必须原样保留",
+			);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("分层合并策略：两级部门闲置驻留时显式 squash 在预检即拒绝，release/重绑均 0，且显式 no-ff 与根默认 squash 语义保持", async () => {
+	const { ensureDirs } = await load("team/team.js");
+	const { createWorktreeTool } = await load("tools/boss/worktree.js");
+	const dir = freshRepo("wt-nested-precheck-idle");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "e" },
+			{ name: "m2", codename: "周舟", role: "manager", department: "c" },
+		]);
+		team.departments = [
+			{ name: "e", manager: "m1", members: ["m1"] },
+			{ name: "c", parent: "e", manager: "m2", members: ["m2"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const released = [];
+		const bound = [];
+		rt.pool.setContext = async () => {};
+		rt.pool.say = async () => true;
+		rt.pool.rebindRole = async () => {};
+		rt.pool.setMemberDir = async (member, targetDir) => {
+			bound.push({ member, targetDir });
+		};
+		rt.pool.releaseMemberDir = async (member) => {
+			released.push(member);
+			return { confirmed: true };
+		};
+		try {
+			const child = rt.ensureDepartmentWorktree("c");
+			assert(child.ok, `子部门主分支应连同父部门懒建：${child.message}`);
+			const parent = rt.departmentWorktreeOf("e");
+			assert(parent && child.record.parentTaskId === parent.taskId, "子部门主分支应挂在父部门主分支下");
+			await rt.bindMemberWorktree("m1", parent);
+			await rt.bindMemberWorktree("m2", child.record);
+			assert(
+				rt.tracker.get("m1")?.state !== "running" && rt.tracker.get("m2")?.state !== "running",
+				"前置：两级部长应处于闲置驻留（无在途任务）",
+			);
+			released.length = 0;
+			bound.length = 0;
+
+			writeFileSync(join(child.record.path, "child.txt"), "child\n", "utf8");
+			const childHeadBefore = wt.git(child.record.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const bossTool = createWorktreeTool(() => rt);
+			const rejected = await bossTool.execute(
+				"b-nested-squash-idle",
+				{ action: "merge", taskId: child.record.taskId, strategy: "squash" },
+				undefined,
+				undefined,
+				{ cwd: dir },
+			);
+			assert(
+				rejected.isError && rejected.content[0].text.includes("no-ff") && rejected.content[0].text.includes("未改动"),
+				`嵌套 squash 应在只读预检拒绝：${rejected.content[0].text}`,
+			);
+			assert(
+				released.length === 0 && bound.length === 0,
+				`拒绝时 release-dir 与重绑都必须为 0：${JSON.stringify({ released, bound })}`,
+			);
+			assert(
+				existsSync(child.record.path) && rt.worktrees.boundDirOf("m2") === child.record.path,
+				"拒绝后子部门目录与闲置驻留必须原样保留",
+			);
+			assert(wt.git(child.record.path, ["rev-parse", "HEAD"]).stdout.trim() === childHeadBefore, "拒绝前不得产生快照提交");
+
+			// 显式 no-ff 仍照常合入父部门主分支（嵌套固定三路合并）
+			const merged = await bossTool.execute(
+				"b-nested-noff-idle",
+				{ action: "merge", taskId: child.record.taskId, strategy: "no-ff" },
+				undefined,
+				undefined,
+				{ cwd: dir },
+			);
+			assert(!merged.isError, `显式 no-ff 合入上级部门应成功：${merged.content[0].text}`);
+			const parentParents = wt.git(parent.path, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(
+				parentParents.length === 3 && readFileSync(join(parent.path, "child.txt"), "utf8").trim() === "child",
+				`嵌套显式 no-ff 应产出双亲提交并落地产物：${parentParents.join(",")}`,
+			);
+
+			// 根主分支默认仍为 squash 线性单提交
+			const rootBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			const rootMerged = await bossTool.execute("b-root-default-squash", { action: "merge", taskId: parent.taskId }, undefined, undefined, { cwd: dir });
+			assert(!rootMerged.isError, `根默认 squash 应成功：${rootMerged.content[0].text}`);
+			const rootParents = wt.git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(
+				rootParents.length === 2 && rootParents[1] === rootBefore,
+				`根默认 squash 必须保留单亲线性提交：${rootParents.join(",")}`,
+			);
+			assert(readFileSync(join(dir, "child.txt"), "utf8").trim() === "child", "子部门产物应随父部门合入根主分支");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await check("分层合并策略：runtime 入口按 canonical 目标判定——root 别名补默认提交名/map 刷新、主目录写者互斥、显式 target 生效、无效策略零写入", async () => {
+	const dir = freshRepo("wt-runtime-merge-target");
+	let rt;
+	try {
+		const paths = stewardPaths(dir);
+		const { ensureDirs } = await load("team/team.js");
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+			{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		]);
+		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+		saveTeam(paths, team);
+		// map.md 骨架需要仓库里有可收集的源文件。
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n", "utf8");
+		wt.git(dir, ["add", "-A"]);
+		wt.git(dir, ["commit", "-q", "-m", "seed"]);
+
+		rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		const patchParentPath = (taskId, parentPath) => {
+			const indexFile = join(paths.root, "worktree-index", `${taskId}.json`);
+			const raw = JSON.parse(readFileSync(indexFile, "utf8"));
+			writeFileSync(indexFile, JSON.stringify({ ...raw, parentPath }, null, 2), "utf8");
+		};
+		try {
+			// 1) 旧记录 parentPath 写成根别名：canonical 后仍属根目标 → 默认 squash、默认提交名、map.md 刷新都要走到。
+			const aliasWt = wt.createWorktree({ root: dir, taskId: "t-alias-root" });
+			patchParentPath("t-alias-root", `${dir}//`);
+			// 任务标题让 runtime 的默认提交名可被区分（底层兜底只会写 `steward: <taskId>`）。
+			const history = await load("workflow/task-history.js");
+			const at = Date.now();
+			history.appendTaskHistory(paths, {
+				version: 1,
+				taskId: "t-alias-root",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "阿岩",
+				department: "研发部",
+				title: "feat: 别名根合并",
+				text: "feat: 别名根合并",
+				outcome: "done",
+				createdAt: at,
+				finishedAt: at,
+				durationMs: 0,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			});
+			writeFileSync(join(aliasWt.path, "alias-change.ts"), "export const alias = 1;\n", "utf8");
+			const rootHeadBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			const mergedRoot = rt.mergeWorktree("t-alias-root");
+			assert(mergedRoot.ok, `根别名应能正常合并：${mergedRoot.message}`);
+			const parents = wt.git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(parents.length === 2, `根别名默认策略必须是 squash 单亲提交：${parents.join(" ")}`);
+			assert(
+				wt.git(dir, ["log", "-1", "--pretty=%s"]).stdout.trim() === "feat: 别名根合并 (t-alias-root)",
+				`根别名合并必须走 runtime 默认提交名（任务标题），不得因 parentPath 非空而跳过：${wt.git(dir, ["log", "-1", "--pretty=%s"]).stdout.trim()}`,
+			);
+			assert(existsSync(join(paths.root, "map.md")), "根目标合并成功后必须刷新 map.md");
+			assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim() !== rootHeadBefore, "根主分支应前进");
+
+			// 2) 同一 canonical 判定用于主目录写者互斥：根别名不得被当成嵌套而放过并发合并。
+			const mutexWt = wt.createWorktree({ root: dir, taskId: "t-alias-mutex" });
+			patchParentPath("t-alias-mutex", `${dir}//`);
+			writeFileSync(join(mutexWt.path, "mutex-change.ts"), "export const mutex = 1;\n", "utf8");
+			const mutexHeadBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			rt.mainWriterMember = "w1";
+			const refused = rt.mergeWorktree("t-alias-mutex");
+			assert(!refused.ok && refused.message.includes("禁止并发合并"), `根别名应受主目录写者互斥约束：${refused.message}`);
+			assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim() === mutexHeadBefore, "被拒时根主分支不得前进");
+			assert(existsSync(mutexWt.path), "被拒时隔离目录必须保留");
+			rt.mainWriterMember = undefined;
+
+			// 3) 真嵌套 + 无效策略：runtime 入口在任何 git/目录变更前拒绝，零写入。
+			const deptEnsured = rt.ensureDepartmentWorktree("研发部", { owner: "m1" });
+			assert(deptEnsured.ok, `应能创建部门主分支：${deptEnsured.message}`);
+			const deptWt = deptEnsured.record;
+			const subWt = wt.createWorktree({
+				root: dir,
+				taskId: "t-sub-explicit",
+				owner: "w1",
+				department: "研发部",
+				baseDir: deptWt.path,
+				parentTaskId: deptWt.taskId,
+			});
+			writeFileSync(join(subWt.path, "sub-change.ts"), "export const sub = 1;\n", "utf8");
+			const subHeadBefore = wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const deptHeadBefore = wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim();
+			const invalidStrategy = rt.mergeWorktree("t-sub-explicit", { strategy: "squash" });
+			assert(!invalidStrategy.ok && invalidStrategy.message.includes("no-ff"), `嵌套 squash 应在入口即拒绝：${invalidStrategy.message}`);
+			assert(wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim() === subHeadBefore, "无效策略不得快照提交隔离目录");
+			assert(wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim() === deptHeadBefore, "无效策略不得改动部门主分支");
+
+			// 4) 显式 target 生效：合并进传入的部门目录（三路 no-ff），根主分支不动。
+			const rootBeforeExplicit = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+			const explicitMerge = rt.mergeWorktree("t-sub-explicit", { targetDir: deptWt.path });
+			assert(explicitMerge.ok, `显式 target 应合入部门主分支：${explicitMerge.message}`);
+			const deptParents = wt.git(deptWt.path, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+			assert(deptParents.length === 3, `真嵌套必须三路 no-ff 保基线：${deptParents.join(" ")}`);
+			assert(wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim() === rootBeforeExplicit, "显式 target 合并不得改动根主分支");
+
+			// 5) 无记录直接明说没有隔离 checkout，不再走旧分类兜底。
+			const missing = rt.mergeWorktree("t-no-such-worktree");
+			assert(!missing.ok && missing.message.includes("没有隔离 checkout"), `无记录应明确报错：${missing.message}`);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rt?.stop?.();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/** 记一份「团队 + 部门」最小现场，供本轮新增的幂等/驻留/恢复用例复用。 */
+async function deptFixture(dir, tag) {
+	const { ensureDirs } = await load("team/team.js");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
+		{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+	]);
+	team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+	return { paths, team, rt, tag };
+}
+
+const deptIndexFile = (paths, wt, taskId = wt.departmentWorktreeId("研发部")) => join(paths.root, "worktree-index", `${taskId}.json`);
+
+await check("dept-lazy-create：索引丢失（等同并发落败现场）时已就绪的部门主分支必须按 created:false 幂等返回", async () => {
+	const dir = freshRepo("wt-dept-idempotent");
+	const fixture = await deptFixture(dir, "dept-idempotent");
+	const { paths, rt } = fixture;
+	try {
+		const first = rt.ensureDepartmentWorktree("研发部");
+		assert(first.ok && first.created === true, `首次懒建应成功：${first.message}`);
+		const indexFile = deptIndexFile(paths, wt);
+		assert(existsSync(indexFile), `部门主分支索引应落盘：${indexFile}`);
+		// 索引丢失 = 并发落败方最常看到的现场（赢家还没把登记写盘 / 索引被清理）；部门树是幂等资源，不能报失败。
+		rmSync(indexFile, { force: true });
+		const again = rt.ensureDepartmentWorktree("研发部");
+		assert(again.ok === true, `索引丢失后再次懒建必须幂等成功，不得报「已有待验收 worktree」：${again.message}`);
+		assert(again.created === false, `已存在的部门主分支不得重复创建：${JSON.stringify(again)}`);
+		assert(again.record?.path === first.record.path && existsSync(again.record.path), `必须复用原部门工作树：${again.record?.path}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dept-lazy-create：并发懒建落败方按就绪返回（两个前台同时 ensure 都 ok）", async () => {
+	const dir = freshRepo("wt-dept-concurrent");
+	const fixture = await deptFixture(dir, "dept-concurrent");
+	const { rt } = fixture;
+	try {
+		const script = `import { StewardRuntime } from ${JSON.stringify(pathToFileURL(join(buildDir, "workflow/runtime.js")).href)}; const [dir, tag] = process.argv.slice(1); const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }); rt.pool.setMemberDir = async () => {}; rt.pool.releaseMemberDir = async () => ({ confirmed: true }); try { const r = rt.ensureDepartmentWorktree("研发部"); process.stdout.write(JSON.stringify({ ok: r.ok, created: r.created, path: r.record?.path, message: r.message })); } catch (error) { process.stdout.write(JSON.stringify({ ok: false, message: error.message })); }`;
+		const run = () =>
+			new Promise((resolve, reject) => {
+				const child = spawn(process.execPath, ["--input-type=module", "-e", script, dir, "x"], { stdio: ["ignore", "pipe", "pipe"] });
+				let out = "";
+				child.stdout.on("data", (chunk) => {
+					out += chunk;
+				});
+				child.on("error", reject);
+				child.on("close", () => {
+					try {
+						resolve(JSON.parse(out.trim()));
+					} catch {
+						reject(new Error(`子进程输出不是 JSON：${out}`));
+					}
+				});
+			});
+		const results = await Promise.all([run(), run()]);
+		assert(results.every((result) => result.ok === true), `两个前台同时懒建部门主分支都应成功（幂等）：${JSON.stringify(results)}`);
+		assert(results.filter((result) => result.created === true).length <= 1, `最多一个进程报告新建：${JSON.stringify(results)}`);
+		assert(results.every((result) => result.path === results[0].path), `两个进程必须指向同一部门工作树：${JSON.stringify(results)}`);
+		const listed = rt.worktreeList().filter((record) => record.taskId === wt.departmentWorktreeId("研发部"));
+		assert(listed.length === 1, `部门主分支只应有一条记录：${listed.map((record) => record.taskId).join(",")}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("adopt：索引丢失后仍须恢复部门身份（kind=department），不得退化成普通任务树", async () => {
+	const dir = freshRepo("wt-adopt-kind");
+	const fixture = await deptFixture(dir, "adopt-kind");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptId = ensured.record.taskId;
+		rmSync(deptIndexFile(paths, wt, deptId), { force: true });
+		const loaded = wt.loadWorktrees(dir).find((record) => record.taskId === deptId);
+		assert(loaded !== undefined, "索引丢失后仍应靠 git/扫盘找回部门工作树");
+		assert(wt.isDepartmentWorktree(loaded), `索引丢失后不得丢掉部门身份：${JSON.stringify(loaded)}`);
+		assert(rt.departmentWorktreeOf("研发部")?.path === ensured.record.path, "部门树查找必须仍能命中（否则派活会重复建树）");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dependents-guard：索引丢失的下级（基线未知）存在时，部门主分支不得被丢弃", async () => {
+	const dir = freshRepo("wt-dept-unknown-child");
+	const fixture = await deptFixture(dir, "unknown-child");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const iso = rt.worktrees.isolateFor("t-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1");
+		assert(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应挂在部门主分支下：${JSON.stringify(iso)}`);
+		writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
+		execFileSync("git", ["add", "child.txt"], { cwd: iso.record.path });
+		execFileSync("git", ["commit", "-q", "-m", "child work"], { cwd: iso.record.path });
+		await rt.worktrees.releaseWorktree("w1");
+		// 索引丢失：下级记录剩下的信息无法证明「它碰巧不是该部门的下级」。
+		rmSync(join(paths.root, "worktree-index", "t-child.json"), { force: true });
+		assert(rt.worktrees.dependentWorktrees(deptWt.taskId).length === 0, "索引丢失后依赖关系本就不可见（这是缺陷的成因）");
+		const dropped = rt.discardWorktree(deptWt.taskId);
+		assert(dropped.ok === false, `基线未知的下级仍在时，部门主分支绝不能被丢弃：${dropped.message}`);
+		assert(dropped.message.includes("基线") && dropped.message.includes("t-child"), `拒绝文案必须点名基线未知的下级：${dropped.message}`);
+		assert(existsSync(deptWt.path) && rt.worktreeOf("t-child"), "父子现场都应原样保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("drop-refusal：基线未知时文案不得谎称「仍有未合入有效内容」", async () => {
+	const dir = freshRepo("wt-drop-unknown-baseline");
+	const fixture = await deptFixture(dir, "drop-unknown-baseline");
+	const { paths, rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部");
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		writeFileSync(join(deptWt.path, "mgr.txt"), "mgr\n", "utf8");
+		execFileSync("git", ["add", "mgr.txt"], { cwd: deptWt.path });
+		execFileSync("git", ["commit", "-q", "-m", "mgr work"], { cwd: deptWt.path });
+		rmSync(deptIndexFile(paths, wt, deptWt.taskId), { force: true });
+		const dropped = rt.discardWorktree(deptWt.taskId);
+		assert(dropped.ok === false, `缺基线记录时必须拒绝丢弃：${dropped.message}`);
+		assert(dropped.message.includes("缺少基线记录"), `拒绝文案必须点明缺基线：${dropped.message}`);
+		assert(!dropped.message.includes("仍有未合入有效内容"), `不得把「无法判定」说成「有未合入内容」：${dropped.message}`);
+		assert(existsSync(deptWt.path), "被拒时现场必须保留");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dept-settle：零提交 squash 保留现场时不得静默释放驻留部长", async () => {
+	const dir = freshRepo("wt-dept-zero-commit");
+	const fixture = await deptFixture(dir, "dept-zero-commit");
+	const { rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部", rt.team, { owner: "m1" });
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const bound = await rt.worktrees.bindMemberWorktree("m1", deptWt);
+		assert(bound === undefined && rt.worktrees.isBound("m1"), `部长应驻留在部门主分支：${bound}`);
+		// 部门分支与根各留一条内容等价的空提交：squash 无差异 → 不产出新提交 → 现场（目录与分支）必须保留。
+		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "root empty"], { cwd: dir });
+		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "dept empty"], { cwd: deptWt.path });
+		const merged = await rt.worktrees.settleWorktree(deptWt.taskId, "merge", () => rt.mergeWorktree(deptWt.taskId), {
+			isMemberActive: () => false,
+		});
+		assert(merged.ok, `零提交 squash 应保留现场并返回成功：${merged.message}`);
+		assert(existsSync(deptWt.path), `零提交 squash 必须保留工作树目录：${merged.message}`);
+		assert(rt.worktrees.isBound("m1"), `现场仍在时部长必须重新驻留，不得被静默挪回主目录：${merged.message}`);
+		assert(merged.message.includes("重新绑定"), `回执必须交代驻留成员的归属：${merged.message}`);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+await check("dept-settle：批量丢弃跳过仍有成员驻留的目录并给出可读文案", async () => {
+	const dir = freshRepo("wt-dept-batch-resident");
+	const fixture = await deptFixture(dir, "dept-batch-resident");
+	const { rt } = fixture;
+	try {
+		const ensured = rt.ensureDepartmentWorktree("研发部", rt.team, { owner: "m1" });
+		assert(ensured.ok, `应能懒建部门主分支：${ensured.message}`);
+		const deptWt = ensured.record;
+		const bound = await rt.worktrees.bindMemberWorktree("m1", deptWt);
+		assert(bound === undefined && rt.worktrees.isBound("m1"), `部长应驻留在部门主分支：${bound}`);
+		const all = rt.discardAllWorktrees();
+		assert(all.ok === false && all.failed.length === 1, `驻留中的目录不得被批量清理：${all.message}`);
+		assert(all.failed[0].includes("驻留") && all.failed[0].includes("m1"), `跳过文案必须点明驻留成员而不是忙碌错误：${all.failed[0]}`);
+		assert(existsSync(deptWt.path) && rt.worktrees.isBound("m1"), "驻留现场与绑定都必须原样保留");
+	} finally {
+		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

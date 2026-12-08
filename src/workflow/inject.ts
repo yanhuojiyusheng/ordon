@@ -21,6 +21,7 @@ import {
 } from "../team/department.js";
 import type { Member, MemberStatus, Team } from "../team/types.js";
 import { extractTaskGoal } from "./brief.js";
+import { INVISIBLE_CHARS } from "./runtime-types.js";
 import { clipText } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 
@@ -71,6 +72,10 @@ export interface InjectInput {
 	pausedReason?: string;
 	/** 非 Boss 主体（如 manager 自主招人/离职/调部）引起的外部组织变更版本号，纳入 Boss 强一致 scope 立即重锚。 */
 	externalRevision?: number;
+	/** 任务账本当前读不出来（`TaskStore.readFault`）：任务区必须显式标注，不得当成空闲/零任务。 */
+	tasksReadFault?: boolean;
+	/** 本进程此前成功读过账本（`TaskStore.hasLoadedLedger`）：读坏且内存为空时用它区分「曾读到空」与冷启动。 */
+	ledgerLoadedOnce?: boolean;
 }
 
 /** 块 + 它属于哪个 scope（`scope` 变立刻重锚，`lazyScope` 变走搭便车与 33 轮兜底）。 */
@@ -88,6 +93,13 @@ export function escapePromptPayload(text: string): string {
 }
 
 /**
+ * 行首「非可见空白 + 段落标记」判据：Unicode 空白（`\s`，含 NBSP / BOM / 全角空格）与
+ * `runtime-types.ts` 的零宽集合共用同一字符集口径；命中后缩进两格，防止自由文本伪造顶层
+ * `[SECTION]` / XML 闭合分段。
+ */
+const SECTION_HEAD_RE = new RegExp(`^[\\s${INVISIBLE_CHARS}]*(?:\\[|<\\/[A-Za-z])`);
+
+/**
  * 纯 `[SECTION]` 载荷防逃逸：把行首以 `[` 开头或 XML 闭合标签行缩进，
  * 防止自由文本伪造顶层 `[NOW]` / `[TASKS]` / `[TEAM]` 分段，同时保留代码里的 `<T>` / `a > b`。
  */
@@ -95,7 +107,7 @@ export function sanitizeSectionPayload(text: string): string {
 	return text
 		.replace(/\r\n/g, "\n")
 		.split("\n")
-		.map((line) => (/^\s*(?:\[|<\/[A-Za-z])/.test(line) ? `  ${line}` : line))
+		.map((line) => (SECTION_HEAD_RE.test(line) ? `  ${line}` : line))
 		.join("\n");
 }
 
@@ -160,6 +172,10 @@ export interface MemberInjectInput {
 	paths?: StatePaths;
 	/** 强制删老块并在最新位置重锚（如刚收到新任务或刚结单）。 */
 	reanchor?: boolean;
+	/** 任务账本当前读不出来：任务区必须显式标注，不得当成空闲/零任务。 */
+	tasksReadFault?: boolean;
+	/** 本进程此前成功读过账本：读坏且内存为空时用它区分「曾读到空」与冷启动。 */
+	ledgerLoadedOnce?: boolean;
 }
 
 /**
@@ -381,16 +397,22 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const bossTasks = input.bossTasks ?? [];
 	const taskText = (input.task ?? "").trim();
 
+	const tasksFault = input.tasksReadFault === true;
+	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
+	const staleSnapshot = tasksFault && bossTasks.length > 0;
+
 	// 强一致 scope：空团队首建切换（0 ↔ N）、审批状态切换、卡死告警及非 Boss 主体引发的组织变更会立刻重锚；
 	// 收尾终态（finished）与其余由 Boss 自身工具触发的变更归入 lazyScope，保住前缀缓存。
+	// 账本读坏同样进 scope：告警必须立刻出现在这一轮，不能等 lazy 兜底（修好后也会立刻退回正常块）。
 	const scope = [
 		members.length === 0 ? "empty" : "has-team",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
+		tasksFault ? "ledger:corrupt" : "ledger:ok",
 		input.approval ?? "-",
 		`ext=${input.externalRevision ?? 0}`,
 	].join("|");
 
-	if (input.finished && bossTasks.length === 0) {
+	if (!tasksFault && input.finished && bossTasks.length === 0) {
 		return {
 			state: "[STEWARD WRAPPING UP]\n当前根任务已结单收尾。只有用户提出新需求时再建立新任务。",
 			scope,
@@ -399,6 +421,15 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	}
 
 	const next: string[] = [];
+	if (tasksFault) {
+		next.unshift(
+			staleSnapshot
+				? "任务账本损坏、当前读不到最新任务：下方任务区是上一次成功读取的旧快照（可能已过期）。修复账本前不得据此判定空闲、零任务或已结单；修复后用 get_task 核对。"
+				: ledgerLoadedOnce
+					? "任务账本损坏、当前无法确认任务列表：上一次成功读取时账本还是空的，但这之后可能有新任务。修复账本前不得据此判定空闲、零任务或已结单；修复后用 get_task 核对。"
+					: "任务账本损坏、无法读取任务列表：当前不宣称空闲或零任务；请先修复任务账本（任务目录下的 tasks.json），再用 get_task 核对。",
+		);
+	}
 	if (members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
@@ -411,7 +442,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 				"团队当前为空（直接改文件与向成员派活已拦截，bash 走只读沙箱）：有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），再调 hire 发起首批雇佣申请等用户批准入册。",
 			);
 		}
-	} else if (bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
+	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
 		next.push(
 			"团队已就绪但尚未建立根任务：闲聊直接回复；有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（需求变化用 update_task），再通过 create_task 委派直属梯队执行，全部子单验收结清后调 finish_task 结单。",
 		);
@@ -431,7 +462,8 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const activeBossCount = bossTasks.filter((t) => t.state === "active").length;
 	const flags = [
 		`team=${members.length}`,
-		...(activeBossCount > 0 ? [`tasks=${activeBossCount}`] : []),
+		...(tasksFault ? [] : activeBossCount > 0 ? [`tasks=${activeBossCount}`] : []),
+		...(tasksFault ? ["ledger=corrupt"] : []),
 		...(input.paused ? ["paused=yes"] : []),
 	];
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
@@ -446,8 +478,10 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		lines.push(`[TEAM]\n${formatBossTeam(team)}`);
 	}
 
-	if (bossTasks.length > 0) {
-		lines.push(formatMemberTasks(bossTasks, input.paths));
+	if (bossTasks.length > 0 || tasksFault) {
+		lines.push(
+			formatMemberTasks(bossTasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
+		);
 	}
 
 	const board = (input.board ?? "").trim();
@@ -467,13 +501,15 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		.join(",");
 	// 其余由 Boss 自身工具触发的编制/黑板/根任务/暂停/收尾终态变化（tool_result 已在上下文尾部）归入 lazyScope，
 	// 走压缩/TTL 免费搭便车 + 33 轮兜底（plan 更新仍不进入任一 scope）。
+	const bossSlots = taskRenderSlots(bossTasks);
 	const lazyScope = [
 		input.paused ? "paused" : "active",
 		input.finished ? "finished" : "open",
 		rosterSig,
-		shortHash(board),
-		bossTasks.length === 0 ? shortHash(taskText) : "",
-		bossTasks.map((t) => `${t.taskId}:${t.state}:${shortHash(t.text)}`).join(","),
+		renderedSignature(board, BOARD_MAX_CHARS),
+		// [GOAL] 的截断提示只写 `get_task()` 指路、不写字数：纯长度变化块里看不出来。
+		bossTasks.length === 0 ? visibleBodySignature(taskText, GOAL_MAX_CHARS) : "",
+		bossTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, bossSlots)}`).join(","),
 	].join("|");
 
 	return {
@@ -482,6 +518,67 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		lazyScope,
 		...(stalled.length > 0 ? { reanchor: true } : {}),
 	};
+}
+
+/**
+ * 注入指纹口径：只对「真正渲染进块里的那部分」取指纹。
+ *
+ * `scope`/`lazyScope` 一漂移就立即重锚，而块本身只渲染截断后的前若干字（目标 300 / 黑板 600 /
+ * 任务正文 1200 / 笔记 800）。指纹若取未截断全文，截断线之后的改动会让 scope 判定「强一致变更」
+ * 而重锚——可块里一个字都没变（连「共 N 字」提示也不变），纯白丢一次前缀缓存。
+ * 截断后的可见文本 + 截断提示里的总字数才是「块里看得见的东西」，指纹就只跟这两者走。
+ */
+function renderedSignature(text: string, maxChars: number): string {
+	const cut = truncateLines(text, maxChars);
+	return cut.truncated ? `${shortHash(cut.text)}#${cut.totalChars}` : shortHash(cut.text);
+}
+
+/**
+ * 同 `renderedSignature`，但用于「提示只写『已截断』、不写字数」的块（`[GOAL]` / `[NOTES]`）：
+ * 指纹 = 可见截断正文 + 是否被截断这一布尔。跨过截断阈值时提示行会凭空多出一行——那是块里真看得见的变化，
+ * 必须失效；两边都已截断时，截断线之后的总字数变化块里看不出来，一律忽略。
+ */
+function visibleBodySignature(text: string, maxChars: number): string {
+	const cut = truncateLines(text, maxChars);
+	return cut.truncated ? `${shortHash(cut.text)}#truncated` : shortHash(cut.text);
+}
+
+/** 块里根本不渲染任何截断提示（最新返工要求）：只签裁剪后的正文，截断与否都不可见。 */
+function trimmedBodySignature(text: string, maxChars: number): string {
+	return shortHash(truncateLines(text, maxChars).text);
+}
+
+/**
+ * `formatMemberTasks` 的逐条渲染口径：渲染与指纹共用这一处判定，避免「渲染改了、指纹没跟」的漂移。
+ * Current = `active` 里第一条（其后接 `queued`），Next = 第二条，其余条目在块里只剩计数/省略行。
+ */
+function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
+	current: MemberTaskEntry | undefined;
+	next: MemberTaskEntry | undefined;
+} {
+	// 渲染口径 = `[...active, ...queued]` 的前两条：active 全排在前，没有 active 时 queued 补位（q1 → Current、q2 → Next）。
+	const actionable = [...tasks.filter((t) => t.state === "active"), ...tasks.filter((t) => t.state === "queued")];
+	return { current: actionable[0], next: actionable[1] };
+}
+
+/**
+ * 单条工单在块里「真正可见」的字段指纹，与 `formatMemberTasks` 的渲染物一一对应：
+ * - Current 渲染标题、上级任务编号、正文（截断提示带「共 N 字」）与最新返工要求（无任何截断提示）；
+ * - Next 只渲染标题或目标首行（120 字）；
+ * - 其余条目只剩计数/省略行——正文、标题、上级编号与上级标题一个字节都不出现。
+ */
+function renderedTaskSignature(
+	t: MemberTaskEntry,
+	slots: ReturnType<typeof taskRenderSlots>,
+): string {
+	if (t === slots.current) {
+		return `${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${trimmedBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
+	}
+	if (t === slots.next) {
+		const summary = t.title ? t.title : oneLine(extractTaskGoal(t.text), NEXT_TASK_LINE_MAX);
+		return shortHash(sanitizeSectionPayload(summary));
+	}
+	return "";
 }
 
 function shortHash(text: string): string {
@@ -513,11 +610,12 @@ function taskBodyHintPath(
 	paths: StatePaths | undefined,
 	taskId: string,
 	recorded?: string,
+	expected?: string,
 ): string | undefined {
 	// 拿不到 `paths` 的纯文案调用点保留旧行为（账本原值）；有 `paths` 时只认本团队实际存在的正文，
 	// 缺失一律不给 read 指路（`get_task` 仍然可用，绝不把 read 引到别的团队的同 ID 正文）。
 	if (!paths) return recorded;
-	return taskBodyHint(paths, taskId);
+	return taskBodyHint(paths, taskId, expected);
 }
 
 /** 兼容旧调用点：只要块文本。 */
@@ -579,23 +677,42 @@ function formatPeerInline(m: Member, selfName: string, dups: ReadonlySet<string>
 	return memberLabel(m, m.name, dups, selfName);
 }
 
-function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths): string {
-	if (tasks.length === 0) {
+function formatMemberTasks(
+	tasks: readonly MemberTaskEntry[],
+	paths?: StatePaths,
+	ledger: { fault?: boolean; stale?: boolean; loadedOnce?: boolean } = {},
+): string {
+	const fault = ledger.fault === true;
+	const stale = fault && ledger.stale === true;
+	const loadedOnce = fault && ledger.loadedOnce === true;
+	if (tasks.length === 0 && !fault) {
 		return "[TASKS]\n暂时无任务，可保持空闲（idle）。";
 	}
 	const active = tasks.filter((t) => t.state === "active");
 	const queued = tasks.filter((t) => t.state === "queued");
 	const review = tasks.filter((t) => t.state === "pending_review");
 
+	// 故障时任务计数不可靠（可能只是没读到），一律省略 0 计数，只保留 ledger 标注。
 	const headerFlags = [
-		`active=${active.length}`,
-		...(queued.length > 0 ? [`queued=${queued.length}`] : []),
-		...(review.length > 0 ? [`review=${review.length}`] : []),
+		...(fault ? ["ledger=corrupt"] : [`active=${active.length}`]),
+		...(fault ? [] : queued.length > 0 ? [`queued=${queued.length}`] : []),
+		...(fault ? [] : review.length > 0 ? [`review=${review.length}`] : []),
 	];
 	const lines = [`[TASKS ${headerFlags.join(" ")}]`];
+	if (fault) {
+		lines.push(
+			stale
+				? "任务账本损坏，当前读不到最新任务：以下为上一次成功读取的旧快照（可能已过期），勿据此宣称空闲、零任务或已结单；修复账本后用 get_task 核对。"
+				: loadedOnce
+					? "任务账本损坏，当前无法确认任务列表：上一次成功读取时尚无任务，但这之后可能有新任务，勿据此宣称空闲、零任务或已结单；修复账本后用 get_task 核对。"
+					: "任务账本损坏，无法读取任何任务：不宣称空闲或零任务；请先修复任务账本，再用 get_task 核对。",
+		);
+		if (!stale) return lines.join("\n");
+	}
 
 	const actionable = [...active, ...queued];
-	const [current, next, ...restActionable] = actionable;
+	const { current, next } = taskRenderSlots(tasks);
+	const restActionable = actionable.slice(2);
 
 	if (current) {
 		const wt = current.worktreeBranch ? ` worktree=${current.worktreeBranch}` : "";
@@ -608,7 +725,7 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths
 			.join("\n");
 		lines.push(indented);
 		if (body.truncated) {
-			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile);
+			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile, current.text);
 			const fileHint = bodyPath ? ` 或 read ${bodyPath}` : "";
 			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
 		}
@@ -659,14 +776,19 @@ function formatMemberTasks(tasks: readonly MemberTaskEntry[], paths?: StatePaths
 export function buildMemberState(input: MemberInjectInput): StewardState {
 	const { member, team, tasks } = input;
 	const dept = (member.department ?? "").trim();
+	const tasksFault = input.tasksReadFault === true;
+	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
+	const staleSnapshot = tasksFault && tasks.length > 0;
 	const activeCount = tasks.filter((t) => t.state === "active").length;
+	const queuedCount = tasks.filter((t) => t.state === "queued").length;
 	const reviewCount = tasks.filter((t) => t.state === "pending_review").length;
 
 	const headerFlags = [
 		`role=${member.role}`,
 		`dept=${dept || "直属"}`,
-		`tasks=${activeCount}`,
-		...(reviewCount > 0 ? [`review=${reviewCount}`] : []),
+		...(tasksFault ? ["ledger=corrupt"] : [`tasks=${activeCount}`]),
+		...(!tasksFault && queuedCount > 0 ? [`queued=${queuedCount}`] : []),
+		...(!tasksFault && reviewCount > 0 ? [`review=${reviewCount}`] : []),
 	];
 	const lines: string[] = [`[STEWARD ACTIVE ${headerFlags.join(" ")}]`];
 
@@ -766,22 +888,28 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		lines.push(`[FACTS]\n${sanitizeSectionPayload(facts)}`);
 	}
 
-	lines.push(formatMemberTasks(tasks, input.paths));
+	lines.push(
+			formatMemberTasks(tasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
+	);
 
 	// 成员侧双层 scope：
 	// - 强一致 scope：自身角色/部门、个人交接笔记、本级看板正文（[BOARD]）与自身工单变化时立刻重锚；
 	// - 慢变 lazyScope：同事名单（[TEAM]）、上级任务标题与上一级看板大纲走搭便车 + 33 轮兜底（改上级正文不动标题零重锚）；
 	// - [FACTS] 与 plan 不进任一 scope（下次自然重锚/切单时顺带刷新，避免并行多 worker 任一人完工把全员在途缓存集体打穿）。
+	const slots = taskRenderSlots(tasks);
 	const scope = [
 		member.role,
 		dept,
-		shortHash(notes),
-		shortHash(board),
-		tasks.map((t) => `${t.taskId}:${t.state}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${shortHash(t.text)}:${shortHash(t.lastReworkText ?? "")}`).join(","),
+		tasksFault ? "ledger:corrupt" : "ledger:ok",
+		// [NOTES] 的截断提示只指路文件、不写字数：纯长度变化不该漂移。
+		visibleBodySignature(notes, MEMBER_NOTES_MAX_CHARS),
+		renderedSignature(board, BOARD_MAX_CHARS),
+		tasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, slots)}`).join(","),
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
-		tasks.map((t) => t.parentTitle ?? "").join(","),
+		// 上级任务标题只对 Current 渲染（"上级任务: … · 标题"），其余条目看不到它。
+		slots.current?.parentTitle ?? "",
 		shortHash(parentOutline),
 	].join("|");
 

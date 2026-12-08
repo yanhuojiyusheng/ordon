@@ -1,6 +1,10 @@
 import {
+	existsSync,
+	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	tmpdir,
@@ -644,6 +648,567 @@ await check("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// ---------------------------------------------------------------- 损坏账本：reload 恢复只降级，不阻断缓冲回放
+await check("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完成", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const registerSteward = (await load("extension/steward.js")).default;
+	const { mergeFollowUpTexts } = await load("workflow/followup-batch.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-reload-corrupt-"));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	ensureDirs(paths);
+	const notices = [];
+	const started = [];
+	const originalStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	const ctxFor = (sessionId) => ({
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const microtaskBoundary = async () => {
+		for (let round = 0; round < 3; round += 1) await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		const sent = [];
+		const { handlers: h1, pi: pi1 } = makePi(sent);
+		registerSteward(pi1);
+		await h1.get("session_start")({ reason: "startup" }, ctxFor("sess-corrupt-reload"));
+		await h1.get("cmd:steward")("status", ctxFor("sess-corrupt-reload"));
+		const rt1 = started.at(-1);
+		assert(rt1, "应能拿到扩展内部的运行时实例");
+		rt1.followUpBatcher.enqueue("boss", { text: "待投回执：账本坏了也要到达" });
+		await h1.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
+		const handoff = globalThis.__piStewardReload;
+		assert(
+			handoff && handoff.sessionId === "sess-corrupt-reload" && handoff.bossBuffer?.length === 1,
+			`reload handoff 应带本会话与 1 条 boss 缓冲：${JSON.stringify(handoff)}`,
+		);
+		// 崩溃窗口：账本被写坏成 0 字节，旧码在 resumeTasks 里抛错 → 后面的缓冲回放整段断掉。
+		writeFileSync(paths.tasks, "", "utf8");
+		notices.length = 0;
+		const { handlers: h2, pi: pi2 } = makePi(sent);
+		registerSteward(pi2);
+		await h2.get("session_start")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
+		await microtaskBoundary();
+		assert(sent.length === 1, `坏账本不得阻断 boss 缓冲回放，实际收到 ${sent.length} 条：${JSON.stringify(sent)}`);
+		assert(
+			sent[0] === mergeFollowUpTexts([{ text: "待投回执：账本坏了也要到达" }]),
+			`回放正文必须原样：${JSON.stringify(sent[0])}`,
+		);
+		assert(
+			notices.some((notice) => notice.level === "warning" && notice.text.includes("账本") && notice.text.includes("不可读")),
+			`坏账本必须向用户告警恢复已降级：${JSON.stringify(notices)}`,
+		);
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		delete globalThis.__piStewardReload;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- headless：坏账本告警不依赖 UI
+await check("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示一次，缓冲仍回放一次", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const extension = await load("extension/steward.js");
+	const registerSteward = extension.default;
+	const { logRuntimeWarning } = extension;
+	const { clearCrashLog } = await load("project/crash-log.js");
+	const dir = mkdtempSync(join(tmpdir(), "steward-headless-warn-"));
+	const paths = stewardPaths(dir);
+	const crashFile = join(dir, "crash", "crash.log");
+	// 单测默认把全局崩溃日志设为 none（见 lib/context.mjs）：这里显式指到临时目录，走生产同一条环境配置。
+	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
+	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	ensureDirs(paths);
+	const started = [];
+	const originalStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const ctxFor = (sessionId, hasUI, notices) => ({
+		cwd: dir,
+		hasUI,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	// 崩溃日志按 `===== <ts> [source]` 分块：只取本任务写的 runtime-warning 块，并解析出团队上下文。
+	const warningBlocks = (file = crashFile) => {
+		if (!existsSync(file)) return [];
+		return readFileSync(file, "utf8")
+			.split(/^===== /m)
+			.filter((block) => block.includes("[runtime-warning]"))
+			.map((block) => ({
+				raw: `===== ${block}`,
+				cwd: /^cwd: (.*)$/m.exec(block)?.[1] ?? "",
+				summary: /^summary: (.*)$/m.exec(block)?.[1] ?? "",
+			}));
+	};
+	const microtaskBoundary = async () => {
+		for (let round = 0; round < 3; round += 1) await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		// ---- 阶段 1：有 UI 的前台只 toast 一次，正文必须同时已经落盘 ----
+		const uiNotices = [];
+		const sent = [];
+		const { handlers: h1, pi: pi1 } = makePi(sent);
+		registerSteward(pi1);
+		await h1.get("session_start")({ reason: "startup" }, ctxFor("sess-headless-warn", true, uiNotices));
+		await h1.get("cmd:steward")("status", ctxFor("sess-headless-warn", true, uiNotices));
+		const rt1 = started.at(-1);
+		assert(rt1, "应能拿到扩展内部的运行时实例");
+		rt1.followUpBatcher.enqueue("boss", { text: "回放恰好一次" });
+		await h1.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
+		writeFileSync(paths.tasks, "", "utf8");
+		uiNotices.length = 0;
+		const { handlers: h2, pi: pi2 } = makePi(sent);
+		registerSteward(pi2);
+		await h2.get("session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
+		await microtaskBoundary();
+		assert(sent.length === 1, `坏账本不得阻断回放，实际投出 ${sent.length} 条`);
+		const uiLedger = uiNotices.filter((notice) => notice.text.includes("任务账本"));
+		const loggedLedger = warningBlocks().filter((block) => block.summary.includes("任务账本"));
+		assert(uiLedger.length > 0, `坏账本必须先向 UI 告警：${JSON.stringify(uiNotices)}`);
+		assert(
+			loggedLedger.length === uiLedger.length,
+			`每条 UI 告警恰好落盘一次、日志不得反过来增加 toast：ui=${uiLedger.length}, log=${loggedLedger.length}`,
+		);
+		assert(
+			uiLedger.length === new Set(uiLedger.map((notice) => notice.text)).size,
+			`UI 不得重复弹同一告警：${JSON.stringify(uiNotices)}`,
+		);
+		assert(
+			loggedLedger.some((block) => block.summary.includes("中断恢复已跳过") || block.summary.includes("暂按无待恢复任务处理")),
+			`恢复入口的降级必须可在 logs 定位：${JSON.stringify(warningBlocks())}`,
+		);
+		assert(
+			loggedLedger.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")),
+			`告警必须带项目和团队上下文：${JSON.stringify(warningBlocks())}`,
+		);
+
+		// ---- 阶段 2：同一恢复入口换成 headless 前台，只靠落盘可定位 ----
+		started.at(-1).followUpBatcher.enqueue("boss", { text: "headless 回放恰好一次" });
+		await h2.get("session_shutdown")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
+		sent.length = 0;
+		const headlessNotices = [];
+		const beforeHeadless = warningBlocks().length;
+		const { handlers: h3, pi: pi3 } = makePi(sent);
+		registerSteward(pi3);
+		await h3.get("session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", false, headlessNotices));
+		await microtaskBoundary();
+		assert(sent.length === 1, `headless 下缓冲仍必须恰好回放一次，实际 ${sent.length} 条`);
+		assert(headlessNotices.length === 0, `headless 不得尝试 toast：${JSON.stringify(headlessNotices)}`);
+		const headlessBlocks = warningBlocks().slice(beforeHeadless);
+		assert(
+			headlessBlocks.some((block) => block.summary.includes("任务账本")),
+			`headless 的恢复告警必须能从 logs 读到：${JSON.stringify(warningBlocks())}`,
+		);
+		assert(
+			headlessBlocks.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")),
+			`headless 告警也必须可定位到项目与团队：${JSON.stringify(headlessBlocks)}`,
+		);
+
+		// ---- 阶段 3：扭转到崩溃日志的既有轮转/清理，并验证脱敏与失败隔离 ----
+		// 令牌在运行时拼接：源码里不存完整形态，避免测试桩自身成为泄漏点。
+		const secret = ["sk", "abcdefgh", "12345678"].join("-");
+		const rotating = join(dir, "rotating", "crash.log");
+		const padding = "x".repeat(400);
+		// 小阈值合成环境：第二条必须把第一条轮转到 `.1`（appendCrashLog 自带 2 MiB 轮转同一实现）。
+		logRuntimeWarning(paths, `轮转甲 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
+		logRuntimeWarning(paths, `轮转乙 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
+		assert(existsSync(`${rotating}.1`), "超过 maxBytes 必须轮转出 .1，避免日志无界增长");
+		for (const file of [rotating, `${rotating}.1`]) {
+			const text = readFileSync(file, "utf8");
+			assert(!text.includes(secret), `${file} 不得落盘原始令牌`);
+			assert(text.includes("[REDACTED]"), `${file} 必须保留脱敏标记`);
+		}
+		// ---- 边界回归：脱敏必须先于限长，截断点落在凭据中间也不能漏前缀 ----
+		const boundary = join(dir, "boundary", "crash.log");
+		// summary 900：让截断边正好落在 URL 密码中段（clip-first 会留下 `https://user:s3`）。
+		logRuntimeWarning(paths, `${"A".repeat(860)} https://user:s3cr3tpass@host/x`, {
+			path: boundary,
+			maxBytes: 64 * 1024 * 1024,
+		});
+		// detail 8000：让截断边落在 `token=` 赋值的中段（clip-first 会留下裸值片段）。
+		logRuntimeWarning(paths, "边界 detail 脱敏", {
+			path: boundary,
+			maxBytes: 64 * 1024 * 1024,
+			detail: `${"B".repeat(7980)} token=s3cr3tvalue1234567890 and more padding here`,
+		});
+		const boundaryText = readFileSync(boundary, "utf8");
+		// 截断点落在凭据中段：只有「先脱敏」时，截出来的才是 [REDACTED] 的前缀而不是裸凭据。
+		assert(
+			boundaryText.includes("https://[REDACTED]@hos") && !boundaryText.includes("https://user:"),
+			`URL 凭据截断处必须已替换成 [REDACTED]：${boundaryText.match(/https:\/\/[^…]*/) ?? "(无)"}`,
+		);
+		assert(
+			boundaryText.includes("token=[REDACTED] ") && !boundaryText.includes("token=s3cr3tvalue1234567890"),
+			`token= 赋值截断处必须已替换成 [REDACTED]：${boundaryText.match(/token=[^ ]*/) ?? "(无)"}`,
+		);
+
+		// 失败隔离：禁用（none）与路径不可写都只返回 undefined，绝不抛错。
+		process.env.PI_STEWARD_CRASH_LOG = "none";
+		assert(logRuntimeWarning(paths, `禁用配置 ${secret}`) === undefined, "PI_STEWARD_CRASH_LOG=none 时必须静默跳过");
+		process.env.PI_STEWARD_CRASH_LOG = crashFile;
+		const blocked = join(dir, "blocked");
+		mkdirSync(blocked, { recursive: true });
+		// 把 path 指向目录：appendFileSync 必败（EISDIR），走既有异常隔离返回 undefined。
+		assert(logRuntimeWarning(paths, "不可写路径", { path: blocked }) === undefined, "日志落盘失败必须静默隔离");
+		// 既有清理：/steward logs clear 同款 clearCrashLog 能清掉主文件与轮转备份。
+		assert(clearCrashLog(crashFile) !== undefined, "既有清理入口应能清空崩溃日志");
+		assert(!existsSync(crashFile), "清理后主日志必须消失");
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		delete globalThis.__piStewardReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- stopAndWait：停机失败的告警缺口
+await check("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告警并继续收尾，正常启停不刷日志", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { createTeamDir, teamExists } = await load("project/paths.js");
+	const extension = await load("extension/steward.js");
+	const registerSteward = extension.default;
+	const dir = mkdtempSync(join(tmpdir(), "steward-stop-warn-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	saveTeam(paths, loadTeam(paths));
+	const crashFile = join(dir, "crash", "crash.log");
+	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
+	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	// 令牌在运行时拼接：源码里不存完整形态，避免测试桩自身成为泄漏点。
+	const leak = ["sk", "deadbeef", "cafe"].join("-");
+	const originalStart = StewardRuntime.prototype.start;
+	const originalStopAndWait = StewardRuntime.prototype.stopAndWait;
+	const started = [];
+	let rejectStop = false;
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	StewardRuntime.prototype.stopAndWait = function patched(...args) {
+		if (rejectStop) return Promise.reject(new Error(`rack 4s 未确认退出，残留 token=${leak}`));
+		return originalStopAndWait.apply(this, args);
+	};
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const notices = [];
+	const ctxFor = (sessionId, reason = "startup") => ({
+		reason,
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	const warningBlocks = () => {
+		if (!existsSync(crashFile)) return [];
+		return readFileSync(crashFile, "utf8")
+			.split(/^===== /m)
+			.filter((block) => block.includes("[runtime-warning]"));
+	};
+	try {
+		const sent = [];
+		const { handlers: h, pi } = makePi(sent);
+		registerSteward(pi);
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-a"));
+		await h.get("cmd:steward")("status", ctxFor("sess-stop-a"));
+		assert(started.at(-1), "前置：应先启动实例");
+
+		// ---- 1) session_start 摘旧实例（同 cwd 换 session）停机失败：继续恢复链路 ----
+		rejectStop = true;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-b"));
+		const afterDetach = warningBlocks();
+		assert(
+			afterDetach.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")),
+			`会话切换停机失败必须留告警：${JSON.stringify(afterDetach)}`,
+		);
+		const detachBlock = afterDetach.find((block) => block.includes("切换会话或目录时清理旧运行实例失败"));
+		assert(detachBlock?.includes("旧会话：sess-stop-a") && detachBlock?.includes("新会话：sess-stop-b"),
+			`告警必须带会话上下文：${detachBlock}`);
+		assert(detachBlock?.includes("[REDACTED]") && !detachBlock?.includes(leak),
+			`停机失败告警必须走 M13 脱敏：${detachBlock}`);
+
+		// ---- 2) 切团队停机失败：切队照常完成 ----
+		createTeamDir(dir, "beta");
+		assert(teamExists(dir, "beta"), "前置：命名团队必须已建好");
+		await h.get("cmd:steward")("status", ctxFor("sess-stop-b"));
+		notices.length = 0;
+		await h.get("cmd:steward")("team use beta", ctxFor("sess-stop-b"));
+		assert(
+			notices.some((notice) => notice.text.includes("已切换到团队「beta」")),
+			`停机失败不得阻断切团队：${JSON.stringify(notices)}`,
+		);
+		const switchBlock = warningBlocks().find((block) => block.includes("已继续切换团队「beta」"));
+		assert(switchBlock, `切团队停机失败必须留告警：${JSON.stringify(warningBlocks())}`);
+		assert(switchBlock.includes("切换前团队：default") && switchBlock.includes("目标团队：beta"),
+			`切团队告警必须带前后团队：${switchBlock}`);
+
+		// ---- 3) 会话关闭停机失败：关闭与 reload 快照照常完成 ----
+		rejectStop = true;
+		const beforeClose = warningBlocks().length;
+		await h.get("session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-b"));
+		const closeBlock = warningBlocks().slice(beforeClose).find((block) => block.includes("会话关闭与 reload 继续"));
+		assert(closeBlock, `关闭期停机失败必须留告警：${JSON.stringify(warningBlocks().slice(beforeClose))}`);
+		assert(closeBlock.includes("关闭原因：shutdown") && closeBlock.includes("会话：sess-stop-b"),
+			`关闭告警必须带原因与会话：${closeBlock}`);
+
+		// ---- 3b) detach 本身抛错（UI 清理异常）：必须留在保护域内，且旧实例仍要停机、后续恢复不被截断 ----
+		// 测试桩的 ctx.ui 没有 setEditorComponent：attach 后 detachRuntime 的 ui.exit 必抛。
+		rejectStop = false;
+		await h.get("cmd:steward")("attach", ctxFor("sess-stop-b"));
+		const beforeDetachThrow = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-e"));
+		const detachBlocks = warningBlocks().slice(beforeDetachThrow);
+		const detachThrowBlock = detachBlocks.find((block) => block.includes("旧运行实例界面清理失败"));
+		assert(detachThrowBlock, `detach 清理异常必须留告警：${JSON.stringify(detachBlocks)}`);
+		assert(
+			detachThrowBlock.includes("setEditorComponent") || detachThrowBlock.includes("is not a function"),
+			`detach 异常必须带真实错误：${detachThrowBlock}`,
+		);
+		assert(
+			detachThrowBlock.includes("旧会话：sess-stop-b") && detachThrowBlock.includes("旧目录："),
+			`界面清理告警必须带旧会话/旧目录：${detachThrowBlock}`,
+		);
+		assert(
+			!detachBlocks.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")),
+			`停机本身成功时不得误报停机失败：${JSON.stringify(detachBlocks)}`,
+		);
+		notices.length = 0;
+		await h.get("cmd:steward")("status", ctxFor("sess-stop-e"));
+		assert(
+			notices.some((notice) => notice.text.includes("团队为空") || notice.text.includes("成员在线") || notice.text.includes("steward")),
+			`detach 抛错后恢复链路必须还能继续：${JSON.stringify(notices)}`,
+		);
+
+		// ---- 4) 正常重复启停：不得平白刷告警（只有真实失败才落盘）----
+		rejectStop = false;
+		const beforeNormal = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-stop-c"));
+		await h.get("session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-c"));
+		assert(warningBlocks().length === beforeNormal, `正常启停不得新增停机告警：${JSON.stringify(warningBlocks().slice(beforeNormal))}`);
+	} finally {
+		rejectStop = false;
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		StewardRuntime.prototype.stopAndWait = originalStopAndWait;
+		delete globalThis.__piStewardReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
+// ---------------------------------------------------------------- detach 异常：界面清理抛错不能留下旧实例
+await check("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，交接后绑定新会话身份", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const extension = await load("extension/steward.js");
+	const registerSteward = extension.default;
+	const dir = mkdtempSync(join(tmpdir(), "steward-detach-ui-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	saveTeam(paths, loadTeam(paths));
+	const crashFile = join(dir, "crash", "crash.log");
+	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
+	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	const originalStart = StewardRuntime.prototype.start;
+	const originalStopAndWait = StewardRuntime.prototype.stopAndWait;
+	const started = [];
+	const stopped = [];
+	let stopStub = "off";
+	StewardRuntime.prototype.start = function patched(...args) {
+		started.push(this);
+		return originalStart.apply(this, args);
+	};
+	StewardRuntime.prototype.stopAndWait = function patched(...args) {
+		if (stopStub !== "off") {
+			stopped.push(this);
+			return stopStub === "reject" ? Promise.reject(new Error("rack 未确认退出")) : Promise.resolve();
+		}
+		return originalStopAndWait.apply(this, args);
+	};
+	const makePi = (sent) => {
+		const handlers = new Map();
+		const pi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, def) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: (def) => handlers.set(`tool:${def.name}`, def),
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text) => sent.push(text),
+		};
+		return { handlers, pi };
+	};
+	const notices = [];
+	// 测试桩故意不带 setEditorComponent：attach 能进模式，ui.exit 还原编辑器时必抛。
+	const ctxFor = (sessionId) => ({
+		reason: "startup",
+		cwd: dir,
+		hasUI: true,
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (_color, text) => text },
+		},
+		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
+	});
+	const warningBlocks = () => {
+		if (!existsSync(crashFile)) return [];
+		return readFileSync(crashFile, "utf8")
+			.split(/^===== /m)
+			.filter((block) => block.includes("[runtime-warning]"));
+	};
+	try {
+		const sent = [];
+		const { handlers: h, pi } = makePi(sent);
+		registerSteward(pi);
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-ui-old"));
+		await h.get("cmd:steward")("attach", ctxFor("sess-ui-old"));
+		const old = started.at(-1);
+		assert(old, "前置：attach 应先启动旧实例");
+		stopStub = "resolve";
+		const before = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-ui-new"));
+		const blocks = warningBlocks().slice(before);
+		assert(stopped.length === 1 && stopped[0] === old, `界面清理抛错后旧实例必须恰停一次：${stopped.length} 次`);
+		const uiBlock = blocks.find((block) => block.includes("界面清理失败"));
+		assert(uiBlock, `界面清理异常必须单独留诊断：${JSON.stringify(blocks)}`);
+		assert(
+			uiBlock.includes("setEditorComponent") || uiBlock.includes("is not a function"),
+			`界面诊断必须带真实错误：${uiBlock}`,
+		);
+		assert(
+			!blocks.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")),
+			`停机成功时不得报停机失败：${JSON.stringify(blocks)}`,
+		);
+		// 交接后必须绑新身份：旧实例不得被 ensureRuntime 复用。
+		await h.get("cmd:steward")("status", ctxFor("sess-ui-new"));
+		assert(started.at(-1) !== old, "旧实例被复用：交接后仍命中旧 runtime");
+		assert(started.at(-1).options.sessionId === "sess-ui-new", `新实例必须绑新会话：${started.at(-1).options.sessionId}`);
+		assert(stopped.length === 1, `交接后不得再停旧实例：${stopped.length} 次`);
+
+		// 双失败：界面清理抛错 + stopAndWait 拒绝。两类诊断必须各一条，界面日志不得预告停机结果。
+		await h.get("cmd:steward")("attach", ctxFor("sess-ui-new"));
+		const old2 = started.at(-1);
+		stopStub = "reject";
+		const beforeDouble = warningBlocks().length;
+		await h.get("session_start")({ reason: "startup" }, ctxFor("sess-ui-new2"));
+		const doubleBlocks = warningBlocks().slice(beforeDouble);
+		const uiOnly = doubleBlocks.find((block) => block.includes("旧运行实例界面清理失败"));
+		const stopOnly = doubleBlocks.find((block) => block.includes("切换会话或目录时清理旧运行实例失败"));
+		assert(uiOnly && stopOnly, `双失败必须两类诊断各一条：${JSON.stringify(doubleBlocks)}`);
+		assert(!uiOnly.includes("停机"), `界面日志不得预告停机结果：${uiOnly}`);
+		assert(
+			stopOnly.includes("旧会话：sess-ui-new") && stopOnly.includes("新会话：sess-ui-new2"),
+			`停机失败诊断必须带新旧会话：${stopOnly}`,
+		);
+		assert(stopped.length === 2 && stopped.at(-1) === old2, `双失败下旧实例仍须恰停一次：${stopped.length} 次`);
+		await h.get("cmd:steward")("status", ctxFor("sess-ui-new2"));
+		assert(started.at(-1).options.sessionId === "sess-ui-new2", `双失败后交接仍须绑新会话：${started.at(-1)?.options.sessionId}`);
+	} finally {
+		stopStub = "off";
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// 已停过就算了。
+			}
+		}
+		StewardRuntime.prototype.start = originalStart;
+		StewardRuntime.prototype.stopAndWait = originalStopAndWait;
+		delete globalThis.__piStewardReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 
 // ---------------------------------------------------------------- boss 直投失败：三处都不能吞掉回执
 await check("deliverBossDirect：前台投递失败时三处都必须把回执留在缓冲里，恢复后按原序合成一次投出", async () => {

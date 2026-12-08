@@ -43,22 +43,261 @@ interface DiskHistoryParent {
 	summary?: string;
 }
 
-export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
-	const readTasksArray = (path: string): DiskTaskRecord[] | undefined => {
-		try {
-			if (!existsSync(path)) return undefined;
-			const raw = JSON.parse(readFileSync(path, "utf8")) as { version?: number; tasks?: DiskTaskRecord[] };
-			if ((raw?.version !== 1 && raw?.version !== 2) || !Array.isArray(raw.tasks)) return [];
-			return raw.tasks;
-		} catch {
-			return undefined;
+/**
+ * 账本合法状态：与 `src/workflow/task-store.ts` 的 `TASK_LEDGER_STATES` 同一集合。
+ *
+ * rack 子进程钩 `--experimental-strip-types`，只能值导入带 `.ts` 后缀的模块，`task-store.ts` 的值导入
+ * 全带 `.js` 后缀，导不进来；两处各置一份字面量，由 `scripts/unit/task-ledger-persist.mjs` 的 F 系列用例
+ * 锁住「同一账本两侧判定一致」。
+ */
+const DISK_LEDGER_STATES: readonly string[] = ["active", "queued", "pending_review"];
+
+/**
+ * 账本读取结果。判定按**文件角色**，不按 version 分支：
+ *
+ * - 主账本 `tasks.json` 严格：坏 JSON / 未知版本 / `tasks` 非数组 / 单条记录缺 `taskId`·`target` / `state` 值非法
+ *   → `ok:false`（整份报坏，调用方必须显式呈现，绝不当空表；丢一条会让下一次写盘把它永久抹掉）。
+ * - 旧包 `assigned-tasks.json` 容错（与前台 `readLegacyAssigned` 同一口径）：解析不出结构只记一条
+ *   「读不出来」诊断、记录级非法只记一条「未能完整合并」诊断，**有效行照旧合并**，诊断绝不遮住有效工单；
+ *   但合并受 v2 头 `legacyMigrated` 权威边界约束 —— 已迁入过、随后被结单/停活从主表删掉的行，旧包再留着
+ *   也不得复活（与前台 `readTaskLedgerState` 的 `migrated` 过滤同一口径），旧包只补「从未迁入」的行。
+ *
+ * `diagnostics` 非空时必须随回执一起呈现（前台走 `onLegacyFault` 告警，rack 侧走 `get_task` 回执末段）。
+ */
+export type DiskLedgerRead =
+	| { ok: true; tasks: DiskTaskRecord[]; diagnostics: string[] }
+	| { ok: false; reason: string; path: string };
+
+type LegacyDiskRead =
+	| { status: "absent" }
+	| { status: "parsed"; records: DiskTaskRecord[]; invalid: string[] }
+	| { status: "broken"; reason: string };
+
+/** 主账本读。`version: 1` 旧运行快照的记录级非法 state 进 `diagnostics`；`version: 2` 一条非法就整份报坏。 */
+function readStrictTaskLedger(path: string):
+	| { ok: true; version: 1 | 2; tasks: DiskTaskRecord[]; migrated: string[]; diagnostics: string[] }
+	| { ok: false; reason: string; path: string } {
+	let rawText: string;
+	try {
+		rawText = readFileSync(path, "utf8");
+	} catch (error) {
+		return { ok: false, path, reason: `文件读取失败：${(error as Error).message}` };
+	}
+	if (rawText.trim().length === 0) return { ok: false, path, reason: "文件存在但是 0 字节，没有可解析的内容" };
+	let raw: unknown;
+	try {
+		raw = JSON.parse(rawText);
+	} catch (error) {
+		return { ok: false, path, reason: `JSON 解析失败：${(error as Error).message}` };
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		return { ok: false, path, reason: "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）" };
+	}
+	const envelope = raw as { version?: unknown; tasks?: unknown };
+	if ((envelope.version !== 1 && envelope.version !== 2) || !Array.isArray(envelope.tasks)) {
+		return { ok: false, path, reason: "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）" };
+	}
+	const version = envelope.version as 1 | 2;
+	// v2 头 `legacyMigrated` = 「这些旧包编号迁入过」的持久证据：主表里没有它们只可能是结单/停活删掉的，
+	// 旧包不得再补位（否则前台 finish 掉的任务会在 rack 侧复活）。头里写了垃圾只忽略，不报坏主账本。
+	const migrated: string[] = [];
+	const rawMigrated = (envelope as { legacyMigrated?: unknown }).legacyMigrated;
+	if (version === 2 && Array.isArray(rawMigrated)) {
+		for (const taskId of rawMigrated) {
+			if (typeof taskId === "string" && taskId.trim()) migrated.push(taskId.trim());
 		}
-	};
+	}
+	const tasks: DiskTaskRecord[] = [];
+	const snapshotInvalid: string[] = [];
+	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
+		const where = `第 ${index + 1} 条记录`;
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+			return { ok: false, path, reason: `${where}不是对象` };
+		}
+		const rec = entry as DiskTaskRecord;
+		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		if (!taskId) return { ok: false, path, reason: `${where}缺少 taskId` };
+		if (typeof rec.target !== "string" || !rec.target.trim()) {
+			return { ok: false, path, reason: `${where}（taskId=${taskId}）缺少 target` };
+		}
+		// 旧快照与旧包迁移残留行天然没有 state：归一成 `active`，否则状态块与列表会把它整条隐去。
+		// v1 写了非法值属手改/迁移残留：按迁移兼容只跳该行 + 一条诊断（与前台 v1 分支同口径）；
+		// v2 是唯一真相源，一条非法就整份报坏 —— 丢一行会让下一次写盘把它永久抹掉。
+		const state = rec.state === undefined ? "active" : rec.state;
+		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
+			const detail = `${where}（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}`;
+			if (version === 2) return { ok: false, path, reason: `${detail}（合法值：${DISK_LEDGER_STATES.join("/")}）` };
+			snapshotInvalid.push(detail);
+			continue;
+		}
+		tasks.push({ ...rec, state });
+	}
+	const diagnostics = snapshotInvalid.length > 0 ? [snapshotUnmergedMessage(path, snapshotInvalid)] : [];
+	return { ok: true, version, tasks, migrated, diagnostics };
+}
+
+/** 旧包容错读：结构坏（0 字节/坏 JSON/顶层不对/version 不是 1/tasks 非数组）与记录级非法分开记。 */
+function readLegacyTaskLedger(path: string): LegacyDiskRead {
+	if (!existsSync(path)) return { status: "absent" };
+	let rawText: string;
+	try {
+		rawText = readFileSync(path, "utf8");
+	} catch (error) {
+		return { status: "broken", reason: `文件读取失败：${(error as Error).message}` };
+	}
+	if (rawText.trim().length === 0) return { status: "broken", reason: "文件存在但是 0 字节，没有可解析的内容" };
+	let raw: unknown;
+	try {
+		raw = JSON.parse(rawText);
+	} catch (error) {
+		return { status: "broken", reason: `JSON 解析失败：${(error as Error).message}` };
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { status: "broken", reason: "顶层不是对象" };
+	const envelope = raw as { version?: unknown; tasks?: unknown };
+	if (envelope.version !== 1) return { status: "broken", reason: `version 不是 1（读到 ${String(envelope.version)}）` };
+	if (!Array.isArray(envelope.tasks)) return { status: "broken", reason: "tasks 不是数组" };
+	const records: DiskTaskRecord[] = [];
+	const invalid: string[] = [];
+	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
+		const where = `第 ${index + 1} 条记录`;
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+			invalid.push(`${where}不是对象`);
+			continue;
+		}
+		const rec = entry as DiskTaskRecord;
+		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		if (!taskId) {
+			invalid.push(`${where}缺少 taskId`);
+			continue;
+		}
+		if (typeof rec.target !== "string" || !rec.target.trim()) {
+			invalid.push(`${where}（taskId=${taskId}）缺少 target`);
+			continue;
+		}
+		// 旧包行天然没有 state：归一 active；显式写坏了只让这一条非法，不连累整包。
+		const state = rec.state === undefined ? "active" : rec.state;
+		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
+			invalid.push(`${where}（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}`);
+			continue;
+		}
+		records.push({ ...rec, taskId, state });
+	}
+	return { status: "parsed", records, invalid };
+}
+
+/**
+ * 已结单/停止的任务历史（`task-history.jsonl`，兼容旧位置文件）里的 taskId 集合。
+ *
+ * 前台 `settledTaskIds()`（`src/workflow/task-store.ts`）的镜像：rack 子进程走 strip-types 不能值导入重逻辑，
+ * 只能自解析，由 `scripts/unit/task-ledger-persist.mjs` 的两侧断言锁一致。
+ * 证据边界：只认**终结态**（`done`/`cancelled`/`stopped`）；普通/非终结历史行不得把有效旧单隐去；
+ * 历史缺失或读不出 = 没有证据，按「从未迁入」照常补位。taskId 全仓唯一不回收，角色/target 不参与判定。
+ */
+function settledHistoryTaskIds(stewardRoot: string): Set<string> {
+	const ids = new Set<string>();
+	for (const file of [join(stewardRoot, "task-history.jsonl"), join(stewardRoot, "logs", "task-history.jsonl")]) {
+		if (!existsSync(file)) continue;
+		let raw: string;
+		try {
+			raw = readFileSync(file, "utf8");
+		} catch {
+			continue;
+		}
+		// 与前台 `settledTaskIds` 同口径：文件首个字符是 BOM 就剥掉，否则首行那条终结证据会被 JSON.parse 丢光。
+		const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+		for (const line of text.split(/\r?\n/)) {
+			if (!line.trim()) continue;
+			let row: Record<string, unknown>;
+			try {
+				row = JSON.parse(line) as Record<string, unknown>;
+			} catch {
+				continue;
+			}
+			if (!row || typeof row !== "object") continue;
+			if (row.outcome !== "done" && row.outcome !== "cancelled" && row.outcome !== "stopped") continue;
+			const taskId = typeof row.taskId === "string" ? row.taskId.trim() : "";
+			if (taskId) ids.add(taskId);
+		}
+	}
+	return ids;
+}
+
+function legacyBrokenMessage(path: string, reason: string): string {
+	return `旧任务账本 assigned-tasks.json 读不出来（${reason}），已保留原文件、不参与合并；有效工单仍按主账本照常列出：${path}`;
+}
+
+function legacyUnmergedMessage(path: string, invalid: readonly string[]): string {
+	return `旧任务账本 assigned-tasks.json 未能完整合并（${invalid.length} 条记录非法（${invalid.join("；")}），有效记录已并入主账本），已保留原文件待人工确认：${path}`;
+}
+
+/** v1 旧快照被迁移兼容跳过的行（与前台 `task-store.ts` 的 `snapshotUnmergedMessage` 同句）。 */
+function snapshotUnmergedMessage(path: string, invalid: readonly string[]): string {
+	return `旧快照 tasks.json（v1）有 ${invalid.length} 条记录的 state 非法（${invalid.join("；")}），按迁移兼容跳过这些行、其余照常加载；按 v2 落盘时不再包含它们：${path}`;
+}
+
+export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 	const primaryPath = join(stewardRoot, "tasks.json");
-	if (existsSync(primaryPath)) return readTasksArray(primaryPath);
 	const legacyPath = join(stewardRoot, "assigned-tasks.json");
-	if (existsSync(legacyPath)) return readTasksArray(legacyPath);
-	return [];
+	let tasks: DiskTaskRecord[] = [];
+	let version: 0 | 1 | 2 = 0;
+	const migrated = new Set<string>();
+	const primaryDiagnostics: string[] = [];
+	if (existsSync(primaryPath)) {
+		const primary = readStrictTaskLedger(primaryPath);
+		if (!primary.ok) return { ok: false, path: primary.path, reason: primary.reason };
+		tasks = primary.tasks;
+		version = primary.version;
+		for (const taskId of primary.migrated) migrated.add(taskId);
+		primaryDiagnostics.push(...primary.diagnostics);
+	}
+	const diagnostics: string[] = [...primaryDiagnostics];
+	const legacy = readLegacyTaskLedger(legacyPath);
+	if (legacy.status === "broken") {
+		// 旧包结构坏：只诊断不报坏 —— 主账本有效工单要照常可见（与前台 `legacyBrokenMessage` 同一条路）。
+		diagnostics.push(legacyBrokenMessage(legacyPath, legacy.reason));
+	} else if (legacy.status === "parsed") {
+		const merged = new Map(tasks.map((rec) => [rec.taskId as string, rec]));
+		// 升级首读（旧版本写的 v2 头没有 `legacyMigrated`）：旧包里已结单/停止、v2 已删掉的行，
+		// 靠结单历史认出「迁入过且已终结」，与前台 `readTaskLedgerState` 同口径；只在有孤儿行时才读历史。
+		const orphans = legacy.records.filter((rec) => !merged.has(rec.taskId as string) && !migrated.has(rec.taskId as string));
+		if (orphans.length > 0) {
+			const settled = settledHistoryTaskIds(stewardRoot);
+			for (const rec of orphans) {
+				if (settled.has(rec.taskId as string)) migrated.add(rec.taskId as string);
+			}
+		}
+		for (const rec of legacy.records) {
+			const existing = merged.get(rec.taskId as string);
+			if (!existing) {
+				// 权威边界：主表没有、但 v2 头记着「迁入过」→ 那是结单/停活后有意删掉的，保留的旧包不得复活。
+				if (migrated.has(rec.taskId as string)) continue;
+				merged.set(rec.taskId as string, rec);
+				continue;
+			}
+			// 主账本 v2 是统一真相源，不被旧包覆盖；主账本缺失或旧快照时才由旧包补位（保留 generation/run）。
+			if (version === 2) continue;
+			merged.set(rec.taskId as string, {
+				...rec,
+				...(existing.assigner !== undefined && rec.assigner === undefined ? { assigner: existing.assigner } : {}),
+				...(existing.assignerLabel !== undefined && rec.assignerLabel === undefined
+					? { assignerLabel: existing.assignerLabel }
+					: {}),
+			});
+		}
+		tasks = [...merged.values()];
+		if (legacy.invalid.length > 0) diagnostics.push(legacyUnmergedMessage(legacyPath, legacy.invalid));
+	}
+	return { ok: true, tasks, diagnostics };
+}
+
+/**
+ * 兼容旧调用方的薄包装：`undefined` = 主账本 `tasks.json` 存在但读不出来（真损坏）。
+ *
+ * 新代码请直接用 [`readDiskTaskLedger`]：这里既丢掉「哪坏了」，也丢掉旧包诊断。
+ */
+export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
+	const read = readDiskTaskLedger(stewardRoot);
+	return read.ok ? read.tasks : undefined;
 }
 
 function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
@@ -136,9 +375,33 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 	return actingVacantDepts;
 }
 
+/**
+ * 成员侧 `get_task` 显式 taskId 未命中时回执的唯一前缀。
+ *
+ * 工具入口（`src/tools/member/get-task.ts`）据此把回执标为失败态（`isError`）：
+ * 只有纯文本「找不到你可以查看的未结单任务」而没有错误标记时，模型会把查不到当成成功返回。
+ */
+export const MEMBER_TASK_NOT_FOUND_PREFIX = "找不到你可以查看的未结单任务：";
+/**
+ * 成员侧账本文件存在但读不出来（0 字节/坏 JSON）时回执的前缀。
+ *
+ * 工具入口（`src/tools/member/get-task.ts`）据此标 `isError`：读坏不能当成「暂无任务」，
+ * 否则成员会把账本损坏误认为上游没给自己派活。
+ */
+export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "任务账本损坏";
+
 export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
-	const all = loadDiskTaskRecords(stewardRoot);
-	if (!all) return "暂时无法读取任务账本。";
+	const read = readDiskTaskLedger(stewardRoot);
+	if (!read.ok) {
+		// 与前台 `TaskLedgerCorruptError` 同一判定与同一原因文案：坏 JSON / 未知版本 / tasks 非数组 /
+		// 缺 taskId·target / state 非法都不能读成「暂无任务」，否则成员会把账本损坏当成上游没派活。
+		return `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${read.reason}）：${read.path}，原文件未被改动，请修复后重试。`;
+	}
+	const all = read.tasks;
+	// 旧包诊断（解析不出结构 / 有非法行）随回执一起给出：**有效工单照常列出，诊断只追加在末尾**，
+	// 绝不替换或遮住有效单 —— 与前台 `onLegacyFault` 的一次告警同一口径。
+	const withDiagnostics = (text: string): string =>
+		read.diagnostics.length > 0 ? `${text}\n\n[LEDGER DIAGNOSTICS]\n${read.diagnostics.join("\n")}` : text;
 	const byId = new Map<string, DiskTaskRecord>();
 	for (const r of all) {
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
@@ -189,7 +452,9 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 						return `\n\n[PLAN ${c.done}/${c.total}]\n${renderPlanTreeLines(parsedPlan).join("\n")}`;
 					})()
 				: "";
-			return `[TASK ${found.taskId}]${titleLine}\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${planPart}`;
+			return withDiagnostics(
+				`[TASK ${found.taskId}]${titleLine}\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${planPart}`,
+			);
 		}
 
 		// 允许按 taskId 只读查看自己未结单任务的直属上一级父任务（严格限 1 层，禁止越级或跨分支）。
@@ -197,18 +462,33 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 			const pLive = byId.get(taskId);
 			if (pLive) {
 				const pTitle = deriveTaskTitle(pLive.title, String(pLive.text ?? ""));
-				const fileLine = pLive.taskFile && existsSync(pLive.taskFile) ? `\n任务文件：${pLive.taskFile}` : "";
-				return `[PARENT TASK ${pLive.taskId}]（直属上级任务 · 只读参考）\n标题：${pTitle}\n状态：${pLive.state ?? "active"}\n负责人：${pLive.target ?? "boss"}\n派活人：${pLive.assignerLabel ?? pLive.assigner ?? "boss"}${fileLine}\n\n${pLive.text ?? ""}`;
+				// 直属父任务指路必须按当前团队目录派生，且正文与账本逐字节一致才提示。
+				// 不读 `pLive.taskFile`：旧账本可能记着默认团队/绝对路径，跨队 read 会把成员引到错的契约。
+				const pText = String(pLive.text ?? "");
+				const pBody = join(stewardRoot, "tasks", `${pLive.taskId}.md`);
+				let fileLine = "";
+				if (existsSync(pBody)) {
+					try {
+						if (readFileSync(pBody, "utf8") === pText) fileLine = `\n任务文件：${pBody}`;
+					} catch {
+						// 读不到正文文件时只保留 get_task 指路。
+					}
+				}
+				return withDiagnostics(
+					`[PARENT TASK ${pLive.taskId}]（直属上级任务 · 只读参考）\n标题：${pTitle}\n状态：${pLive.state ?? "active"}\n负责人：${pLive.target ?? "boss"}\n派活人：${pLive.assignerLabel ?? pLive.assigner ?? "boss"}${fileLine}\n\n${pLive.text ?? ""}`,
+				);
 			}
 			const pHist = findParentInHistory(stewardRoot, taskId);
 			if (pHist) {
 				const pTitle = deriveTaskTitle(pHist.title, String(pHist.text ?? ""));
 				const summaryPart = pHist.summary ? `\n\n[结单摘要]\n${pHist.summary}` : "";
-				return `[PARENT TASK ${pHist.taskId}]（直属上级任务 · 已结单 ${pHist.outcome ?? "done"}）\n标题：${pTitle}\n负责人：${pHist.target ?? "boss"}\n派活人：${pHist.assignerLabel ?? pHist.assigner ?? "boss"}\n\n${pHist.text ?? ""}${summaryPart}`;
+				return withDiagnostics(
+					`[PARENT TASK ${pHist.taskId}]（直属上级任务 · 已结单 ${pHist.outcome ?? "done"}）\n标题：${pTitle}\n负责人：${pHist.target ?? "boss"}\n派活人：${pHist.assignerLabel ?? pHist.assigner ?? "boss"}\n\n${pHist.text ?? ""}${summaryPart}`,
+				);
 			}
 		}
 
-		return `找不到你可以查看的未结单任务：${taskId}`;
+		return withDiagnostics(`${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`);
 	}
 
 	const formatDiskInlinePlan = (raw: unknown): string => {
@@ -240,5 +520,5 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 		}
 		sections.push(lines.join("\n"));
 	}
-	return sections.join("\n\n");
+	return withDiagnostics(sections.join("\n\n"));
 }
