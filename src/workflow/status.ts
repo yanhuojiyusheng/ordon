@@ -1023,7 +1023,15 @@ export class StatusTracker {
 		if (note) status.note = safeStatusNote(note) ?? "last task failed";
 		if (sessionStopped || !this.activeSessions.has(name)) {
 			const now = Date.now();
-			if (status.state === "interrupted" && !note && status.note === "已暂停（等待 resume 恢复）") delete status.note;
+			if (
+				status.state === "interrupted" &&
+				!note &&
+				(status.note === "已暂停（等待 resume 恢复）" ||
+					status.note === "上一轮中断（进程重启，无法对账）" ||
+					status.note === "成员进程已中断")
+			) {
+				delete status.note;
+			}
 			finishFocusLine(status);
 			status.state = "idle";
 			status.lastEventAt = now;

@@ -1053,11 +1053,16 @@ export class StewardRuntime {
 			retryNames.length === 0 &&
 			diskTasks.length === 0
 		) {
+			const resetIdle = this.clearIdleInterruptedMembers();
+			if (resetIdle > 0) this.options.onChange?.();
 			return {
 				ok: true,
 				resumedTasks: 0,
 				resumedMembers: [],
-				message: "当前没有已暂停的工作需要恢复。",
+				message:
+					resetIdle > 0
+						? `当前没有已暂停的工作需要恢复；已将 ${resetIdle} 名无在途工单的遗留中断成员复位为 idle。`
+						: "当前没有已暂停的工作需要恢复。",
 			};
 		}
 
@@ -1068,7 +1073,7 @@ export class StewardRuntime {
 		this.persistPauseState();
 
 		const beforePending = new Set(this.pending.keys());
-		const resumedTasks = savedTasks.length > 0 ? this.resumeTasks(savedTasks) : this.resumeTasks();
+		const resumedTasks = this.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
 		const resumedMemberSet = new Set<string>();
 		for (const [taskId, task] of this.pending) {
 			if (!beforePending.has(taskId)) resumedMemberSet.add(task.target);
@@ -1178,22 +1183,10 @@ export class StewardRuntime {
 			}
 		}
 
-		// 暂停快照里出现过、但暂停期间任务已被上级结单/取消的成员：既不在 pending，也没有在途账本，
-		// 靠上面两条来源都捞不回来，`markPaused` 写下的 interrupted 会永久穿越 resume。
-		// 这里只把状态复位成 idle：不 insert/say/runTask，不写 tasks.json，避免多余唤醒。
+		// 恢复收口：凡当前处于 `interrupted`（不论来自 pause 快照还是上轮崩溃重启）且已无在途工单、
+		// 无 pending、不在唤醒重试名单的空闲成员，一律复位为 `idle` 并清掉中断文案，避免与「空闲成员保持 idle」语义冲突。
 		// `pending_review` 是「已交卷待验收」，不算在途 —— 此时成员手上没有活，不能继续挂着中断态。
-		const idleCandidates = new Set<string>();
-		for (const task of savedTasks) idleCandidates.add(task.target);
-		for (const name of savedTalkMembers) idleCandidates.add(name);
-		for (const name of idleCandidates) {
-			if (!this.team.members[name]) continue;
-			if (this.retryMembers.has(name)) continue;
-			if (resumedMemberSet.has(name)) continue;
-			if (this.tracker.get(name)?.state !== "interrupted") continue;
-			if ([...this.pending.values()].some((task) => task.target === name)) continue;
-			if (this.assignedTasksOf(name).some((rec) => rec.state === "active" || rec.state === "queued")) continue;
-			this.tracker.finish(name, undefined, true);
-		}
+		this.clearIdleInterruptedMembers(resumedMemberSet);
 
 
 		// `resumeTasks` 只在真的续跑了任务时才 replay 交接簿；零任务续跑（暂停期间任务被结单、只有 talk）
@@ -2386,9 +2379,32 @@ export class StewardRuntime {
 		return this.tasks.executeTask(taskId, target, text, reportPath, assigner, sender);
 	}
 
-	resumeTasks(interrupted?: readonly ReloadTask[]): number {
+	/** 将已无在途/排队工单且未挂重试的 `interrupted` 空闲成员复位为 `idle`（不唤醒会话，不改账本）。 */
+	private clearIdleInterruptedMembers(skip?: ReadonlySet<string>): number {
+		let cleared = 0;
+		for (const name of Object.keys(this.team.members)) {
+			if (skip?.has(name)) continue;
+			if (this.retryMembers.has(name)) continue;
+			if (this.tracker.get(name)?.state !== "interrupted") continue;
+			if ([...this.pending.values()].some((task) => task.target === name)) continue;
+			if (this.assignedTasksOf(name).some((rec) => rec.state === "active" || rec.state === "queued")) continue;
+			this.tracker.finish(name, undefined, true);
+			cleared += 1;
+		}
+		return cleared;
+	}
+
+	private resumeTasksCore(interrupted?: readonly ReloadTask[]): number {
 		const resumed = this.tasks.resumeTasks(interrupted);
 		if (resumed > 0) this.roster.replayHandovers();
+		return resumed;
+	}
+
+	resumeTasks(interrupted?: readonly ReloadTask[]): number {
+		const resumed = this.resumeTasksCore(interrupted);
+		if (!this.paused && this.pausedTalkMembers.length === 0 && this.retryMembers.size === 0) {
+			this.clearIdleInterruptedMembers();
+		}
 		return resumed;
 	}
 
@@ -2645,6 +2661,16 @@ export class StewardRuntime {
 		const affected: string[] = [];
 		for (const member of members) {
 			if (!this.team.members[member]) continue;
+			const cur = this.tracker.get(member);
+			const wasBusy =
+				cur?.state === "running" ||
+				cur?.state === "waiting" ||
+				cur?.state === "stuck" ||
+				Boolean(cur?.taskId) ||
+				[...this.pending.values()].some((task) => task.target === member) ||
+				this.assignedTasksOf(member).some((rec) => rec.state === "active" || rec.state === "queued");
+			// 原本已空闲（无在途/排队工单）的成员后台子进程退出不标 dead，避免重启后被误折成 interrupted 产生歧义。
+			if (!wasBusy) continue;
 			this.tracker.markDead(member);
 			affected.push(this.codenameOf(member));
 		}
