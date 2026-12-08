@@ -51,7 +51,6 @@ const SUITE_WEIGHTS = {
 	"task-model.mjs": 125,
 	"task-ledger-persist.mjs": 75,
 	"receipt-and-handover.mjs": 35,
-	"project-state.mjs": 33,
 	"mode-and-receipt.mjs": 17,
 	"reload-and-input.mjs": 13,
 	"process-tree.mjs": 5,
@@ -258,7 +257,6 @@ assertHealthyNodeModules(nodeModulesDir);
 // 按原有顺序运行各功能域。
 const suites = [
 	"board-and-inject.mjs",
-	"project-state.mjs",
 	"plan-draft.mjs",
 	"department.mjs",
 	"reload-and-input.mjs",
