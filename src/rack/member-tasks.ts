@@ -300,6 +300,19 @@ export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | und
 	return read.ok ? read.tasks : undefined;
 }
 
+/**
+ * 逐个 JSONL 行解析：截断/半写的坏行只当「这一行没有证据」，不得让整份历史扫描提前跳出。
+ * 历史日志是崩溃现场最容易留下半行的地方（进程被杀/磁盘满），一行坏行不该把更早的有效父任务记录全部遮死。
+ */
+function parseHistoryLine(raw: string): Partial<DiskHistoryParent> | undefined {
+	try {
+		const parsed = JSON.parse(raw) as Partial<DiskHistoryParent> | null;
+		return parsed && typeof parsed === "object" ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
 	const candidates = [join(stewardRoot, "logs", "task-history.jsonl"), join(stewardRoot, "task-history.jsonl")];
 	for (const file of candidates) {
@@ -309,8 +322,8 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
 			for (let i = lines.length - 1; i >= 0; i -= 1) {
 				const raw = lines[i]?.trim();
 				if (!raw) continue;
-				const parsed = JSON.parse(raw) as Partial<DiskHistoryParent>;
-				if (parsed.taskId === parentId) {
+				const parsed = parseHistoryLine(raw);
+				if (parsed?.taskId === parentId) {
 					return {
 						taskId: parsed.taskId,
 						target: typeof parsed.target === "string" ? parsed.target : undefined,
